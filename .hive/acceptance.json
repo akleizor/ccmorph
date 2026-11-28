@@ -1,0 +1,109 @@
+[
+  {
+    "criterion": "The Endpoint prompt answers at its own prompt before the key: blank keeps the default, an explicit http(s) URL is accepted as typed, and a bare dotted host with port/path is normalized to https:// with port and path kept.",
+    "pass": true,
+    "evidence": "PASS: test_add_endpoint_reasks_at_its_own_prompt_issue_1030; All 1 tests passed; command exited 0 Revised wizard test on the previous branch: FAIL: test_add_endpoint_reasks_at_its_own_prompt_issue_1030 (exit 1).",
+    "edge_cases": [
+      "blank answer",
+      "https://api.example.invalid",
+      "http://plain.invalid",
+      "gateway.invalid:8443/v1",
+      "api.example.invalid/a b (bare host, NBSP in path)",
+      "https://api.example.invalid/a b (explicit scheme, NBSP in path)"
+    ],
+    "test": "CCMORPH_TEST_FILTER=test_add_endpoint_reasks_at_its_own_prompt_issue_1030 zsh tests/ccmorph_test.zsh"
+  },
+  {
+    "criterion": "Space- and NBSP-padded endpoint answers, with and without a scheme, are cleaned or refused by name at the endpoint prompt.",
+    "pass": true,
+    "evidence": "PASS: test_add_endpoint_reasks_at_its_own_prompt_issue_1030; All 1 tests passed; command exited 0 Revised wizard test on the previous branch: FAIL: test_add_endpoint_reasks_at_its_own_prompt_issue_1030 (exit 1).",
+    "edge_cases": [
+      "  api.example.invalid  ",
+      " https://api.example.invalid ",
+      "http://gw .invalid (internal space)",
+      "gateway.invalid/a b (internal space)"
+    ],
+    "test": "CCMORPH_TEST_FILTER=test_add_endpoint_reasks_at_its_own_prompt_issue_1030 zsh tests/ccmorph_test.zsh"
+  },
+  {
+    "criterion": "A wrong scheme, an unparseable URL and a hostless URL are refused at the endpoint prompt by the kind of problem, echoing none of the answer, and the same question re-asks; after a good answer the wizard completes, and the key prompt names the accepted endpoint through shownEndpoint.",
+    "pass": true,
+    "evidence": "ok  \tgithub.com/akleizor/ccmorph/cli\t0.012s; PASS: test_add_endpoint_reasks_at_its_own_prompt_issue_1030; All 1 tests passed; PASS: test_add_reports_a_rejected_key_in_the_same_step_issue_254; All 1 tests passed; command exited 0 Revised wizard test on the previous branch: FAIL: test_add_endpoint_reasks_at_its_own_prompt_issue_1030 (exit 1).",
+    "edge_cases": [
+      "ftp://example.invalid (refused, 'ftp://example.invalid' absent from output)",
+      "javascript:alert(1) (refused, text absent from output)",
+      "not a url (refused, text absent from output)",
+      "gateway.invalid/a b (refused, text absent from output)",
+      "https://gateway.invalid:nope/v1 (parse refusal, text absent)",
+      "https://gateway.invalid/%zz (parse refusal, text absent)",
+      "https://:8443/v1, https://, https:///v1 ('an endpoint needs a host')",
+      "user:<secret>@gateway.invalid (scheme-less non-endpoint, #254 test asserts 'that answer is not an endpoint')",
+      "three refusals then api.example.invalid completes with one key prompt"
+    ],
+    "test": "go test ./cli -run '^(TestEndpointAnswerJudgesTheNormalizedURL|TestEndpointRefusalEchoesNoneOfTheAnswer)$' -count=1 && CCMORPH_TEST_FILTER=test_add_endpoint_reasks_at_its_own_prompt_issue_1030 zsh tests/ccmorph_test.zsh && CCMORPH_TEST_FILTER=test_add_reports_a_rejected_key_in_the_same_step_issue_254 zsh tests/ccmorph_test.zsh"
+  },
+  {
+    "criterion": "No hidden key prompt and no listing probe runs before a valid endpoint answer.",
+    "pass": true,
+    "evidence": "PASS: test_add_endpoint_reasks_at_its_own_prompt_issue_1030; All 1 tests passed; command exited 0 Revised wizard test on the previous branch: FAIL: test_add_endpoint_reasks_at_its_own_prompt_issue_1030 (exit 1).",
+    "edge_cases": [
+      "three refused answers then a good one",
+      "EOF after a refused endpoint"
+    ],
+    "test": "CCMORPH_TEST_FILTER=test_add_endpoint_reasks_at_its_own_prompt_issue_1030 zsh tests/ccmorph_test.zsh"
+  },
+  {
+    "criterion": "Redaction holds (#1038): a synthetic URL secret never appears in the receipt, the refusal or the diagnostics.",
+    "pass": true,
+    "evidence": "ok  \tgithub.com/akleizor/ccmorph/cli\t0.021s; PASS: test_add_endpoint_reasks_at_its_own_prompt_issue_1030; All 1 tests passed; PASS: test_endpoint_password_never_printed_gh_1038; All 1 tests passed; command exited 0 Before the fix: FAIL: TestEndpointRefusalEchoesNoneOfTheAnswer and FAIL: TestShownEndpointNamesASchemeOnlyAtTheStart/credential-shaped_scheme_without_a_query. Revised wizard test on the previous branch: FAIL: test_add_endpoint_reasks_at_its_own_prompt_issue_1030 (exit 1). Existing PTY password receipt: 1 passed in 8.33s using an isolated uv environment.",
+    "edge_cases": [
+      "ftp://user:<secret>@gateway.invalid/v1",
+      "ftp://gateway.invalid/v1?token=<secret>",
+      "user:<secret>@gateway.invalid",
+      "https://bob:<secret>@gw.example.invalid/y accepted endpoint",
+      "bare endpoint query/fragment with nested https://, including malformed %zz path",
+      "malformed absolute endpoint with a query @ before a host-shaped secret",
+      "ambiguous @ outside the authority of a ported endpoint",
+      "explicit uppercase scheme with nested https:// in the query (keep host/path only)",
+      "gateway.invalid/%zz?token=<secret>&next=https://example.invalid (refusal #1 repro, through the wizard)",
+      "gateway.invalid/%zz?token=<secret> with an https:// nested in the query value (refusal #2 repro)",
+      "gateway.invalid/%zz?next=https://example.invalid&token=<secret> (secret after the nested URL)",
+      "gateway.invalid/%zz#<secret>/https://example.invalid (nested URL in a fragment)",
+      "<secret>://gateway.invalid/v1?x=1 (the text before :// is itself the secret)",
+      "https://gateway.invalid/%zz?token=<secret>&next=https://example.invalid (explicit scheme, unparseable: host/path only)",
+      "https:<secret>@gateway.invalid and https:/<secret>@gateway.invalid (opaque / one-slash forms)",
+      "https://<secret>@gateway.invalid?next=https://<secret>@x.invalid (two @)",
+      "https://user:{<secret>}@gateway.invalid/y (userinfo Go's url.Parse rejects: host/path still named)",
+      "<secret>://gateway.invalid/v1 (credential-shaped scheme, NO query: refusal #3 repro, through the wizard and through shownEndpoint)",
+      "https://user:<secret>/v1 (missing @, parse fails, no @?# marker)",
+      "<secret>:gateway.invalid (opaque scheme-ish, no //)",
+      "<secret> alone as the answer",
+      "receipt (endpointReceipt) of every refused answer above prints no secret",
+      "receipt of https://bob:<secret>@gw.example.invalid/y is https://gw.example.invalid/y",
+      "receipt of api.example.invalid is https://api.example.invalid; receipt of blank/whitespace is api.anthropic.com"
+    ],
+    "test": "go test ./cli -run '^(TestShownEndpointNeverPrintsACredential|TestShownEndpointNamesASchemeOnlyAtTheStart|TestNoRendererPrintsAPasswordInTheEndpoint|TestEndpointRefusalEchoesNoneOfTheAnswer|TestEndpointReceiptNamesOnlyAnAcceptedEndpoint)$' -count=1 && CCMORPH_TEST_FILTER=test_add_endpoint_reasks_at_its_own_prompt_issue_1030 zsh tests/ccmorph_test.zsh && CCMORPH_TEST_FILTER=test_endpoint_password_never_printed_gh_1038 zsh tests/ccmorph_test.zsh"
+  },
+  {
+    "criterion": "The three named test commands pass: go test ./cli -run '^TestEndpointAnswerJudgesTheNormalizedURL$' -count=1 (cli/add_test.go); CCMORPH_TEST_FILTER=test_add_endpoint_reasks_at_its_own_prompt_issue_1030 zsh tests/ccmorph_test.zsh; CCMORPH_TEST_FILTER=test_endpoint_password_never_printed_gh_1038 zsh tests/ccmorph_test.zsh.",
+    "pass": true,
+    "evidence": "ok  \tgithub.com/akleizor/ccmorph/cli\t0.014s; PASS: test_add_endpoint_reasks_at_its_own_prompt_issue_1030; All 1 tests passed; PASS: test_endpoint_password_never_printed_gh_1038; All 1 tests passed; command exited 0 Revised wizard test on the previous branch: FAIL: test_add_endpoint_reasks_at_its_own_prompt_issue_1030 (exit 1).",
+    "edge_cases": [
+      "make shim built first",
+      "modified test_add_reports_a_rejected_key_in_the_same_step_issue_254 rerun"
+    ],
+    "test": "make shim && go test ./cli -run '^TestEndpointAnswerJudgesTheNormalizedURL$' -count=1 && CCMORPH_TEST_FILTER=test_add_endpoint_reasks_at_its_own_prompt_issue_1030 zsh tests/ccmorph_test.zsh && CCMORPH_TEST_FILTER=test_endpoint_password_never_printed_gh_1038 zsh tests/ccmorph_test.zsh"
+  },
+  {
+    "criterion": "REVIEW.md gate rule 3: every shell test this branch adds or changes for the endpoint prompt hides the operator's security(1) behind the fixture stub, so no Keychain call can leave the test home.",
+    "pass": true,
+    "evidence": "PASS: test_add_endpoint_reasks_at_its_own_prompt_issue_1030; All 1 tests passed; PASS: test_add_reports_a_rejected_key_in_the_same_step_issue_254; All 1 tests passed; command exited 0",
+    "edge_cases": [
+      "test_add_endpoint_reasks_at_its_own_prompt_issue_1030 calls stub_security_in_home right after setup_home and fails (rc=1, returns) when it does not resolve first",
+      "test_add_reports_a_rejected_key_in_the_same_step_issue_254 (changed by this branch) does the same",
+      "a logging security(1) put first on PATH before the run records zero calls"
+    ],
+    "test": "for f in test_add_endpoint_reasks_at_its_own_prompt_issue_1030 test_add_reports_a_rejected_key_in_the_same_step_issue_254; do awk \"/^${f}\\\\(\\\\)/,/^}/\" tests/ccmorph_test.zsh | grep -q stub_security_in_home || exit 1; done && d=$(mktemp -d) && printf '#!/bin/sh\\necho \"$@\" >> \"%s/calls\"\\nexit 0\\n' \"$d\" > \"$d/security\" && chmod +x \"$d/security\" && PATH=\"$d:$PATH\" CCMORPH_TEST_FILTER=test_add_endpoint_reasks_at_its_own_prompt_issue_1030 zsh tests/ccmorph_test.zsh && PATH=\"$d:$PATH\" CCMORPH_TEST_FILTER=test_add_reports_a_rejected_key_in_the_same_step_issue_254 zsh tests/ccmorph_test.zsh && [ ! -s \"$d/calls\" ]",
+    "test_only": true
+  }
+]

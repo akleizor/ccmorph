@@ -10633,6 +10633,11 @@ test_add_reports_a_rejected_key_in_the_same_step_issue_254() {
   local test_home rc=0 out rc_die code url n=0 canary=canary835 host=gateway.invalid
   test_home=$(mktemp -d)
   setup_home "$test_home"
+  stub_security_in_home || {
+    print -u2 -- 'the fixture security stub must be first on PATH'
+    rm -rf "$test_home"
+    return 1
+  }
   export _CCMORPH_PROFILE_DIRS="$HOME/.config/ccmorph/profiles"
   source "$CCMORPH_SOURCE"
   # A gateway that answers the listing: 401 for a key it refuses, 200 plus a
@@ -10737,8 +10742,8 @@ exit 1'
   out=$(print -l apikey custom "user:$canary@$host" | ccmorph add "canary$n" 2>&1)
   rc_die=$?
   (( rc_die != 0 )) || { print -u2 -- 'a non-endpoint must stop the add at its prompt'; rc=1; }
-  assert_contains "$out" '<redacted> is not an endpoint' \
-    'the refusal must name the answer without its login part' || rc=1
+  assert_contains "$out" 'that answer is not an endpoint' \
+    'the refusal must name the problem without echoing the answer' || rc=1
   assert_not_contains "$out" 'API key for' \
     'the refused endpoint must never reach the key prompt' || rc=1
   assert_not_contains "$out" "$canary" 'no part of a URL credential may reach stdout' || rc=1
@@ -10915,6 +10920,11 @@ test_add_endpoint_reasks_at_its_own_prompt_issue_1030() {
   local test_home rc=0 out st
   test_home=$(mktemp -d)
   setup_home "$test_home"
+  stub_security_in_home || {
+    print -u2 -- 'the fixture security stub must be first on PATH'
+    rm -rf "$test_home"
+    return 1
+  }
   export _CCMORPH_PROFILE_DIRS="$HOME/.config/ccmorph/profiles"
   source "$CCMORPH_SOURCE"
   # The surviving endpoint answers the listing with 200, so the completed add
@@ -10927,12 +10937,12 @@ print -- "{\"object\":\"list\",\"data\":[]}"; print -- "__CCMORPH_STATUS__200"'
   out=$(print -l apikey custom 'not a url' 'ftp://example.invalid' 'javascript:alert(1)' \
     api.example.invalid sk-gw-not-real | ccmorph add ok1030 2>&1) \
     || { print -u2 -- 're-asked endpoint answers must not lose the wizard: '"$out"; rc=1; }
-  assert_contains "$out" 'not a url is not an endpoint' \
-    'the first doomed answer must be named at the endpoint prompt' || rc=1
-  assert_contains "$out" 'ftp://example.invalid is not an endpoint' \
-    'a wrong scheme must be named and sent back to the same question' || rc=1
-  assert_contains "$out" 'javascript:alert(1) is not an endpoint' \
-    'a scheme that is no address must be refused the same way' || rc=1
+  [[ $(print -r -- "$out" | grep -c 'that answer is not an endpoint') -eq 3 ]] \
+    || { print -u2 -- 'each invalid answer must re-ask at the endpoint prompt'; rc=1; }
+  local refused
+  for refused in 'not a url' 'ftp://example.invalid' 'javascript:alert(1)'; do
+    assert_not_contains "$out" "$refused" 'the refusal must not echo the answer' || rc=1
+  done
   assert_contains "$out" 'use http:// or https://' \
     'the refusal must name the only schemes an endpoint can use' || rc=1
   assert_not_contains "$out" 'did not answer, so the API key was not checked' \
@@ -11068,8 +11078,10 @@ print -- "{\"object\":\"list\",\"data\":[]}"; print -- "__CCMORPH_STATUS__200"'
   out=$(print -l apikey custom 'gateway.invalid/a b' https://api.example.invalid sk-space-not-real \
     | ccmorph add space1030 2>&1) \
     || { print -u2 -- 'a space inside a bare address must not lose the wizard'; rc=1; }
-  assert_contains "$out" 'gateway.invalid/a b is not an endpoint' \
+  assert_contains "$out" 'that answer is not an endpoint' \
     'a space inside a bare address must be refused at the endpoint prompt' || rc=1
+  assert_not_contains "$out" 'gateway.invalid/a b' \
+    'the refusal must not echo the address with a space' || rc=1
   assert_contains "$out" 'API key for space1030 — https://api.example.invalid (hidden)' \
     'the corrected address must be accepted before the key prompt' || rc=1
   # A refusal never echoes what a rejected URL carries: neither a login nor a
@@ -11079,6 +11091,8 @@ print -- "{\"object\":\"list\",\"data\":[]}"; print -- "__CCMORPH_STATUS__200"'
   # A nested URL in a query or fragment is not the endpoint's scheme.
   for url in "ftp://user:${canary}@gateway.invalid/v1" "ftp://gateway.invalid/v1?token=${canary}" \
     "${canary}://gateway.invalid/v1?x=1" \
+    "${canary}://gateway.invalid" "https://user:${canary}/v1" \
+    "${canary}:gateway.invalid" "${canary}" \
     "gateway.invalid/%zz?token=${canary}&next=https://example.invalid" \
     "gateway.invalid/%zz#${canary}/https://example.invalid" \
     "https://gateway.invalid:nope/v1?value=x${at}${canary}.invalid"; do

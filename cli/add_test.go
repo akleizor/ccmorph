@@ -199,6 +199,7 @@ func TestShownEndpointNamesASchemeOnlyAtTheStart(t *testing.T) {
 	const secret = "endpoint" + "-scheme-canary"
 	const host = "gateway.invalid"
 	for _, c := range []struct{ name, raw, want string }{
+		{"credential-shaped scheme without a query", secret + "://" + host + "/v1", "<redacted>"},
 		{"unknown scheme may itself be secret", secret + "://" + host + "/v1?x=1", "<redacted>"},
 		{"nested URL within the secret value", host + "/%zz?token=" + secret + "/https://example.invalid", "<redacted>"},
 		{"secret after nested URL", host + "/%zz?next=https://example.invalid&token=" + secret, "<redacted>"},
@@ -213,6 +214,49 @@ func TestShownEndpointNamesASchemeOnlyAtTheStart(t *testing.T) {
 				t.Errorf("shownEndpoint = %q, want %q without the canary", got, c.want)
 			}
 		})
+	}
+}
+
+const endpointFixtureSecret = "fixture" + "-1067-" + "canary"
+
+func refusedEndpointFixtures() []string {
+	s := endpointFixtureSecret
+	return []string{
+		s + "://gateway.invalid",
+		s + "://gateway.invalid?x=1",
+		"https://user:" + s + "/v1",
+		s + ":gateway.invalid",
+		s,
+		"ftp://" + s + ".invalid",
+		"gateway.invalid/%zz?token=" + s + "&next=https://example.invalid",
+		"https://gateway.invalid:nope/v1?value=x@" + s + ".invalid",
+		"https://" + s + ".invalid/%zz",
+	}
+}
+
+func TestEndpointRefusalEchoesNoneOfTheAnswer(t *testing.T) {
+	for i, raw := range refusedEndpointFixtures() {
+		_, hint, ok := endpointAnswer(raw)
+		if ok || !strings.Contains(hint, "is not an endpoint") || strings.Contains(hint, endpointFixtureSecret) {
+			t.Errorf("case %d: expected a refusal without the answer, got %q (accepted: %v)", i, hint, ok)
+		}
+	}
+}
+
+func TestEndpointReceiptNamesOnlyAnAcceptedEndpoint(t *testing.T) {
+	for _, raw := range refusedEndpointFixtures() {
+		if got := endpointReceipt(raw); got != "(not an endpoint)" {
+			t.Errorf("invalid answer: receipt = %q, want (not an endpoint)", got)
+		}
+	}
+	for _, c := range []struct{ raw, want string }{
+		{"https://bob:" + endpointFixtureSecret + "@gw.example.invalid/y", "https://gw.example.invalid/y"},
+		{"api.example.invalid", "https://api.example.invalid"},
+		{"  ", "api.anthropic.com"},
+	} {
+		if got := endpointReceipt(c.raw); got != c.want {
+			t.Errorf("accepted answer: receipt = %q, want %q", got, c.want)
+		}
 	}
 }
 

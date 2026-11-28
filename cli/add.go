@@ -203,14 +203,12 @@ func looksLikeURL(s string) bool {
 	return strings.Contains(s, "://") || urlHostShape.MatchString(s)
 }
 
-// endpointRefusal names an answer that is no endpoint, so the question can be
-// asked again. The answer goes through shownEndpoint: an endpoint can carry a
-// login, and a refusal that echoes one back is a credential in the output
-// (INTENT promise 5).
-func endpointRefusal(v string) string {
-	return fmt.Sprintf("%s is not an endpoint — use http:// or https://, or blank for api.anthropic.com",
-		shownEndpoint(v))
-}
+// A refusal names the problem, never the answer: even an invalid endpoint
+// can contain a credential (INTENT promise 5, #1067).
+const (
+	endpointNotHTTP  = "that answer is not an endpoint — use http:// or https://, or blank for api.anthropic.com"
+	endpointUnparsed = "that address is not an endpoint — its port or a %-escape does not parse; fix it, or blank for api.anthropic.com"
+)
 
 // endpointAnswer is the Endpoint prompt's own verdict on its answer, given
 // before the hidden key is asked for (#1030) so a malformed endpoint re-asks
@@ -234,7 +232,7 @@ func endpointAnswer(v string) (endpoint, hint string, ok bool) {
 	case urlHostShape.MatchString(v):
 		endpoint = "https://" + v
 	default:
-		return "", endpointRefusal(v), false
+		return "", endpointNotHTTP, false
 	}
 	if credentialSpace(endpoint) {
 		return "", "endpoint contains whitespace — copy it again as one piece", false
@@ -244,12 +242,22 @@ func endpointAnswer(v string) (endpoint, hint string, ok bool) {
 		// A scheme is not a URL: a port that is no number, an escape that is
 		// no escape — the store would save text nothing can dial, and the
 		// failure would surface only after the key.
-		return "", endpointRefusal(v), false
+		return "", endpointUnparsed, false
 	}
 	if u.Hostname() == "" {
 		return "", "an endpoint needs a host — e.g. https://api.example.com, or blank for api.anthropic.com", false
 	}
 	return endpoint, "", true
+}
+
+// The terminal receipt names only an accepted endpoint, using the same
+// cleaning and judgement as the prompt itself.
+func endpointReceipt(v string) string {
+	endpoint, _, ok := endpointAnswer(cleanCredential(v))
+	if !ok {
+		return "(not an endpoint)"
+	}
+	return shownEndpoint(endpoint)
 }
 
 // rollback removes a half-made profile: private state, its live lock and conf.
@@ -632,7 +640,7 @@ func (l *launcher) addAPIKey(name string) int {
 		// doomed endpoint re-asks its own question instead of speaking only
 		// after the secret was typed for it (#1030).
 		for {
-			v, rc := uiInputShown("Endpoint (blank = api.anthropic.com): ", false, shownEndpoint)
+			v, rc := uiInputShown("Endpoint (blank = api.anthropic.com): ", false, endpointReceipt)
 			if rc != 0 {
 				return 1
 			}
@@ -728,13 +736,16 @@ func shownEndpoint(raw string) string {
 	if raw == "" {
 		return "api.anthropic.com"
 	}
-	if !strings.ContainsAny(raw, "@?#") {
-		return raw
-	}
 	// Only a leading HTTP(S) scheme is safe to retain. An arbitrary
 	// prefix before :// may itself be a secret, and a nested URL in a
 	// query or fragment is not the endpoint's scheme.
 	scheme := endpointScheme.FindStringIndex(raw)
+	if scheme == nil && strings.Contains(raw, "://") {
+		return "<redacted>"
+	}
+	if !strings.ContainsAny(raw, "@?#") {
+		return raw
+	}
 	if scheme == nil {
 		return "<redacted>"
 	}
