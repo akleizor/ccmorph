@@ -2,6 +2,7 @@ package util
 
 import (
 	"context"
+	"errors"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -45,14 +46,30 @@ func processTableWithin(ctx context.Context) map[int]psRow {
 // flush the grace pays for is the pipe's own.
 const psPipeGrace = 100 * time.Millisecond
 
-// psCmd is one ps pass under ctx. WaitDelay closes the pass's pipe at
-// psPipeGrace when the pass exits but something it started still holds the
-// other end, so an orphan cannot outlive the bound; a pass that pays the grace
-// returns ErrWaitDelay and its output is discarded with the error.
-func psCmd(ctx context.Context, args ...string) *exec.Cmd {
+// psOutput is one ps pass under ctx and the only reader of ps output in the
+// codebase: it runs `ps args...` with WaitDelay closing the pass's pipe at
+// psPipeGrace, and hands back what the pass flushed plus whether it paid the
+// grace. A pass that exits 0 while a process it started still holds the pipe
+// reports ErrWaitDelay — but it had already written its whole table before
+// exiting, the grace is the pipe's own (#449) — so the flushed output comes
+// back with graced=true and no error. Discarding it makes a consumer act on
+// nothing, which is the miss #1072 fixes; each consumer keeps its own verdict
+// on graced (hop and a nested launch use the flushed rows; GCStale's scan
+// keeps #1064's cannot-tell). A pass that exits non-zero is a failed read
+// either way: exec reports the ExitError, which wins over the grace, so err
+// says so and graced is false. env nil inherits the environment; the lstart
+// pass pins LC_ALL for its one date layout.
+func psOutput(ctx context.Context, env []string, args ...string) (raw []byte, graced bool, err error) {
 	cmd := exec.CommandContext(ctx, "ps", args...)
 	cmd.WaitDelay = psPipeGrace
-	return cmd
+	if env != nil {
+		cmd.Env = env
+	}
+	raw, err = cmd.Output()
+	if errors.Is(err, exec.ErrWaitDelay) {
+		return raw, true, nil
+	}
+	return raw, false, err
 }
 
 // psProcessTable is processTable through ps. The start times come from a read
@@ -61,7 +78,10 @@ func psCmd(ctx context.Context, args ...string) *exec.Cmd {
 // Every pass runs under ctx, so a stalled ps is killed with the caller's
 // deadline rather than outliving the read.
 func psProcessTable(ctx context.Context) map[int]psRow {
-	raw, err := psCmd(ctx, "-axo", "pid=,ppid=,comm=").Output()
+	// The skeleton pass answers from a graced flush too (#1072): the pass
+	// exited 0 with its whole table written, so hop and a nested launch act
+	// on the rows it named, not on a discard that reads as "no such process".
+	raw, _, err := psOutput(ctx, nil, "-axo", "pid=,ppid=,comm=")
 	if err != nil {
 		return nil
 	}
@@ -77,7 +97,11 @@ func psProcessTable(ctx context.Context) map[int]psRow {
 			rows[pid] = psRow{ppid: ppid, comm: strings.Join(f[2:], " ")}
 		}
 	}
-	if raw, err := psCmd(ctx, "-axo", "pid=,command=").Output(); err == nil {
+	// argv and start times are enrichment: a pass that fails or pays the
+	// grace degrades as it did before #1072 — rows keep the cannot-tell empty
+	// args and zero start, which their readers already treat as unknown —
+	// while the skeleton the read already made stands.
+	if raw, graced, err := psOutput(ctx, nil, "-axo", "pid=,command="); err == nil && !graced {
 		for _, l := range strings.Split(string(raw), "\n") {
 			l = strings.TrimSpace(l)
 			p, rest, _ := strings.Cut(l, " ")
@@ -91,9 +115,7 @@ func psProcessTable(ctx context.Context) map[int]psRow {
 	// lstart is "Mon Jan _2 15:04:05 2006" in the locale's words, so the read
 	// pins LC_ALL and the fields are joined back for the one layout parsed. A
 	// ps that lacks lstart prints an error and exits non-zero: no times.
-	lstart := psCmd(ctx, "-axo", "pid=,lstart=")
-	lstart.Env = append(os.Environ(), "LC_ALL=C")
-	if raw, err := lstart.Output(); err == nil {
+	if raw, graced, err := psOutput(ctx, append(os.Environ(), "LC_ALL=C"), "-axo", "pid=,lstart="); err == nil && !graced {
 		for _, l := range strings.Split(string(raw), "\n") {
 			f := strings.Fields(l)
 			if len(f) < 6 {
