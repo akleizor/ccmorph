@@ -16,8 +16,9 @@ import (
 // (GH-1064): ps exiting non-zero is a failed scan that names nothing, so the
 // old ones go; a scan past the deadline cannot tell, so they stay and the
 // launch goes on (#185); and a pass that exits 0 but pays the pipe grace — a
-// grandchild inherited the pipe (#449) — has its complete table discarded with
-// exec.ErrWaitDelay, so it too cannot tell and they stay (#1064).
+// grandchild inherited the pipe (#449) — cannot tell either: the sweep is the
+// consumer that keeps a graced scan's candidates (#1064; #1072 pins the split
+// so hop's consumers use the flush and this one does not).
 func TestGCOverlaysAndBridgesScanProcessesOnlyWhenSomethingIsOld(t *testing.T) {
 	for _, c := range []struct {
 		name        string
@@ -53,7 +54,7 @@ func TestGCOverlaysAndBridgesScanProcessesOnlyWhenSomethingIsOld(t *testing.T) {
 		}
 		// The #449 shape: the pass flushes the table and exits 0, but the
 		// backgrounded sleep inherited the stdout pipe, so exec pays
-		// psPipeGrace and discards the table with ErrWaitDelay.
+		// psPipeGrace and the pass is graced — for this scan, cannot-tell.
 		grace := ""
 		if c.psGraces {
 			grace = "sleep 5 &\n"

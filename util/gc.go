@@ -2,9 +2,7 @@ package util
 
 import (
 	"context"
-	"errors"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"strconv"
 	"strings"
@@ -205,13 +203,15 @@ func GCStale(state, profiles, tmp string) {
 			// gcScanLimit cannot tell, so it keeps them all for the next
 			// launch: the launch never waits on a stalled ps (#185). A
 			// pass that exits 0 but pays the pipe grace — a grandchild
-			// inherited the pipe, psCmd's own #449 — cannot tell either:
-			// exec returns ErrWaitDelay and discards the complete table
-			// with it, and reaping on information thrown away would take
-			// a live session's overlay and bridge dir (#1064).
+			// inherited the pipe, psOutput's own #449 — cannot tell either
+			// (#1064): psOutput hands this scan the flush back with graced,
+			// and the sweep is the one consumer that must not use it — a
+			// stale candidate kept for one more launch costs nothing, a
+			// live session's overlay and bridge dir reaped on an edge-case
+			// scan costs the session.
 			ctx, cancel := context.WithTimeout(context.Background(), gcScanLimit)
-			raw, err := psCmd(ctx, "-axo", "command").Output()
-			unknown = ctx.Err() != nil || errors.Is(err, exec.ErrWaitDelay)
+			raw, graced, err := psOutput(ctx, nil, "-axo", "command")
+			unknown = ctx.Err() != nil || graced
 			cancel()
 			if unknown {
 				return true

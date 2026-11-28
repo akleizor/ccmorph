@@ -31,7 +31,7 @@ override MAIN_COMMIT := $(call exact_commit,$(MAIN_REF))
 DIST := dist
 TARBALL := $(DIST)/ccmorph-$(TAG).tar.gz
 
-.PHONY: help shim test test-go gate gate-launch gate-install gate-configure gate-py check-version tag-on-main dist release clean
+.PHONY: help shim test test-go gate gate-launch gate-install gate-configure gate-py check-psgrace check-version tag-on-main dist release clean
 
 help:
 	@echo "ccmorph $(VERSION)"
@@ -114,7 +114,7 @@ test-go:
 # The Hive's gate on every landing, and what `make test` runs. Each suite works in
 # its own scratch homes and mostly waits on process spawns, so they overlap: 185 s
 # one after another, about a minute at once on a quiet host. Never chain them.
-gate: shim
+gate: shim check-psgrace
 	@$(MAKE) -j5 gate-launch gate-install gate-configure gate-py test-go
 
 gate-launch:
@@ -128,6 +128,12 @@ gate-configure:
 
 gate-py:
 	@CCMORPH_LIB_DIR="$$PWD/lib" uv run python -m pytest tests/ -q
+
+# Only the body of psOutput owns the ps spawn and pipe grace (#1064/#1072).
+# The Go parser guard in util/psgrace_guard_test.go sees function scope: a
+# file-wide exemption also let callers in util/hop.go bypass the shared read.
+check-psgrace:
+	@go test ./util/ -run '^TestPsGrace' -count=1 || { printf '%s\n' 'ERROR (#1072): ps grace guard failed; see the finding above. Fix: call psOutput and use its graced result to make only the consumer’s own decision.'; exit 1; }
 
 # Three places state the version and nothing checked they agree: the assignment
 # the installer greps, the changelog a reader trusts, and the tag a package

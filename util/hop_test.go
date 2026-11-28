@@ -514,9 +514,15 @@ func TestPsProcessTableReadsStartTimes(t *testing.T) {
 // fake ps hands its stdout to a background sleep and exits, so the pipe outlives
 // it by seconds; without the grace, Output waits for the sleep's own end.
 func TestPsProcessTableDoesNotWaitOnAGrandchildHoldingThePipe(t *testing.T) {
+	orig := sysctlTable
+	sysctlTable = func() (map[int]psRow, bool) { return nil, false }
+	t.Cleanup(func() { sysctlTable = orig })
+
 	dir := t.TempDir()
-	pidFile := filepath.Join(dir, "sleep.pid")
-	script := "#!/bin/sh\n/bin/sleep 5 &\necho $! > '" + pidFile + "'\nexit 0\n"
+	pidFile := filepath.Join(dir, "sleep.pids")
+	// Every pass of the read takes this ps, so every pass backgrounds a sleep
+	// that inherits the pipe: the read pays the grace three times.
+	script := "#!/bin/sh\n/bin/sleep 5 &\necho $! >> '" + pidFile + "'\nexit 0\n"
 	if err := os.WriteFile(filepath.Join(dir, "ps"), []byte(script), 0o755); err != nil {
 		t.Fatal(err)
 	}
@@ -526,20 +532,130 @@ func TestPsProcessTableDoesNotWaitOnAGrandchildHoldingThePipe(t *testing.T) {
 		if err != nil {
 			return
 		}
-		if pid, err := strconv.Atoi(strings.TrimSpace(string(b))); err == nil {
-			syscall.Kill(pid, syscall.SIGKILL)
+		for _, l := range strings.Fields(string(b)) {
+			if pid, err := strconv.Atoi(l); err == nil {
+				syscall.Kill(pid, syscall.SIGKILL)
+			}
 		}
 	})
 
-	ctx, cancel := context.WithTimeout(context.Background(), 500*time.Millisecond)
+	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
 	defer cancel()
 	start := time.Now()
-	if got := psProcessTable(ctx); got != nil {
-		t.Fatalf("a pass whose pipe is closed at the grace must yield no table, got %d rows", len(got))
+	// The grace does not un-happen the read (#1072): the passes flushed their
+	// (here: empty) tables and exited 0, so the read answers with the table it
+	// made, not a nil discard.
+	if got := processTableWithin(ctx); got == nil {
+		t.Fatal("a graced read is a read: it must answer with the table it flushed, got nil")
 	}
-	// The sleep outlives the bound by seconds: an answer at the bound can only
-	// come from the pipe's grace, not from the subprocess ending.
+	// The sleeps outlive the bound by seconds: an answer at the bound can only
+	// come from the pipe's grace, not from the subprocesses ending.
 	if elapsed := time.Since(start); elapsed > 2*time.Second {
 		t.Fatalf("a grandchild holding the pipe kept the read for %v; WaitDelay must close it", elapsed)
+	}
+	b, err := os.ReadFile(pidFile)
+	if err != nil {
+		t.Fatalf("the process-table read did not reach the ps fixture: %v", err)
+	}
+	if n := len(strings.Fields(string(b))); n != 3 {
+		t.Fatalf("want all three ps passes to hold the pipe, got %d", n)
+	}
+}
+
+// #1072: #1064 taught GCStale that a graced pass is cannot-tell but left the
+// discard in the shared read: psProcessTable read err alone and threw away a
+// table its pass had already flushed complete, so hop and a nested launch
+// acted on nothing. The rows a graced skeleton pass flushed are the rows the
+// consumers must use; the enrichment passes (command=, lstart) keep their
+// degradation. The sysctl read is stubbed so the ps fallback is forced — on
+// darwin the kernel's read never fails and no PATH double reaches this code.
+func TestPsProcessTableKeepsTheRowsAGracedPassFlushed(t *testing.T) {
+	orig := sysctlTable
+	sysctlTable = func() (map[int]psRow, bool) { return nil, false }
+	t.Cleanup(func() { sysctlTable = orig })
+
+	for _, tc := range []struct {
+		name, graceOn string
+		fail          bool
+	}{
+		{name: "the comm pass graces", graceOn: "comm"},
+		{name: "the command pass graces", graceOn: "command"},
+		{name: "the lstart pass graces", graceOn: "lstart"},
+		{name: "the comm pass fails with the pipe held", graceOn: "comm", fail: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			pidFile := filepath.Join(dir, "sleep.pids")
+			grace := func(tag string) string {
+				if tag != tc.graceOn {
+					return ""
+				}
+				return "/bin/sleep 5 & echo $! >> '" + pidFile + "'\n"
+			}
+			// The #449 shape per pass: the table is flushed, a backgrounded
+			// sleep inherits the pipe, and exec pays psPipeGrace. A successful
+			// pass reports ErrWaitDelay; a failed pass still reports ExitError.
+			exit := "exit 0\n"
+			if tc.fail {
+				exit = "exit 1\n"
+			}
+			script := "#!/bin/sh\ncase \"$*\" in\n" +
+				"*command=*) " + grace("command") + "printf '1001 claude --settings /s.json\\n1002 node /srv/app/index.js\\n' ;;\n" +
+				"*comm=*) " + grace("comm") + "printf '1001 1 claude\\n1002 1001 node\\n' ;;\n" +
+				"*lstart=*) " + grace("lstart") + "printf '1001 Mon Jan  2 15:04:05 2006\\n1002 Mon Jan  2 15:04:05 2006\\n' ;;\n" +
+				"esac\n" + exit
+			if err := os.WriteFile(filepath.Join(dir, "ps"), []byte(script), 0o755); err != nil {
+				t.Fatal(err)
+			}
+			t.Setenv("PATH", dir)
+			t.Cleanup(func() {
+				b, err := os.ReadFile(pidFile)
+				if err != nil {
+					return
+				}
+				for _, l := range strings.Fields(string(b)) {
+					if pid, err := strconv.Atoi(l); err == nil {
+						syscall.Kill(pid, syscall.SIGKILL)
+					}
+				}
+			})
+
+			if tc.fail {
+				if got := runningAdapter("demo"); got != "__UNKNOWN__" {
+					t.Fatalf("a non-zero ps exit with the pipe held must read as __UNKNOWN__, got %q", got)
+				}
+				if b, err := os.ReadFile(pidFile); err != nil || len(strings.Fields(string(b))) != 1 {
+					t.Fatalf("want one failed ps pass holding the pipe, got %q (%v)", b, err)
+				}
+				return
+			}
+
+			tab := processTableWithin(context.Background())
+			r, ok := tab[1002]
+			if !ok || r.ppid != 1001 || r.comm != "node" {
+				t.Fatalf("the rows the graced pass flushed must come back, got %+v (present=%v)", r, ok)
+			}
+			if c := tab[1001]; c.ppid != 1 || c.comm != "claude" {
+				t.Fatalf("every flushed row must land, got %+v", c)
+			}
+			if !underClaude(tab, 1002) {
+				t.Fatal("the pid the discarded table placed under claude must read as under claude")
+			}
+			if got := HopTarget(tab, 1, 1002); got != 1001 {
+				t.Fatalf("hop must find the Claude process in the flushed table, got %d", got)
+			}
+			// Clean enrichment passes fill their fields even if another pass
+			// graced. A graced enrichment pass leaves its own field unknown.
+			wantArgs := "claude --settings /s.json"
+			if tc.graceOn == "command" {
+				wantArgs = ""
+			}
+			if got := tab[1001].args; got != wantArgs {
+				t.Fatalf("got argv %q, want %q", got, wantArgs)
+			}
+			if got := tab[1001].start; got.IsZero() != (tc.graceOn == "lstart") {
+				t.Fatalf("lstart must be unknown only when that pass graces, got %v", got)
+			}
+		})
 	}
 }
