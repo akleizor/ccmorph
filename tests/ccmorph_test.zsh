@@ -11061,15 +11061,25 @@ print -- "{\"object\":\"list\",\"data\":[]}"; print -- "__CCMORPH_STATUS__200"'
     || { print -u2 -- 'an explicit http:// endpoint must keep its scheme'; rc=1; }
   # A refusal never echoes what a rejected URL carries: neither a login nor a
   # query secret reaches the output (INTENT promise 5).
-  local canary=canary1030secret
-  for url in "ftp://user:${canary}@gateway.invalid/v1" "ftp://gateway.invalid/v1?token=${canary}"; do
-    out=$(print -l apikey custom "$url" | ccmorph add "rej$((++st))" 2>&1)
+  local canary=canary1030secret at='@' url attempt=0
+  local before_refusals="$(<"$HOME/curl.argv")"
+  # A nested URL in a query or fragment is not the endpoint's scheme.
+  for url in "ftp://user:${canary}@gateway.invalid/v1" "ftp://gateway.invalid/v1?token=${canary}" \
+    "gateway.invalid/%zz?token=${canary}&next=https://example.invalid" \
+    "gateway.invalid/%zz#${canary}/https://example.invalid" \
+    "https://gateway.invalid:nope/v1?value=x${at}${canary}.invalid"; do
+    (( ++attempt ))
+    st=0
+    out=$(print -l apikey custom "$url" | ccmorph add "rej$attempt" 2>&1) || st=$?
     assert_contains "$out" 'is not an endpoint' \
-      'the wrong-scheme URL must be refused at the prompt' || rc=1
+      'the rejected URL must be refused at the prompt' || rc=1
     assert_not_contains "$out" "$canary" 'a refused URL must not echo its secret' || rc=1
-    [[ ! -e "$HOME/.config/ccmorph/rej$st.conf" ]] \
-      || { print -u2 -- 'a refused URL must save nothing'; rc=1; }
+    assert_not_contains "$out" 'API key for' 'a refused URL must not reach the key prompt' || rc=1
+    [[ $st -eq 1 && ! -e "$HOME/.config/ccmorph/rej$attempt.conf" ]] \
+      || { print -u2 -- 'EOF after a refused URL must exit 1 and save nothing'; rc=1; }
   done
+  [[ "$(<"$HOME/curl.argv")" == "$before_refusals" ]] \
+    || { print -u2 -- 'EOF after a refused URL must not run a listing probe'; rc=1; }
   # An accepted scheme-less gateway keeps a query secret in the saved endpoint
   # but never prints it: the key prompt and every status line go through
   # shownEndpoint.
