@@ -175,6 +175,13 @@ func TestShownEndpointNeverPrintsACredential(t *testing.T) {
 		{"login without a scheme, with a port and a path", login + "@" + host + ":8080/v1", "<redacted>"},
 		{"query without a scheme", host + "/v1?key=canary835", "<redacted>"},
 		{"fragment without a scheme", host + "#canary835", "<redacted>"},
+		{"query at sign after a port", "https://" + host + ":8443?token=foo" + "@" + "canary835.invalid:8080", "<redacted>"},
+		{"ambiguous login or path after a port", "https://" + host + ":8443/value" + "@" + "canary835.invalid:8080", "<redacted>"},
+		{"nested URL in a bare endpoint query", host + "/v1?token=canary835&next=https://example.invalid", "<redacted>"},
+		{"nested URL in a bare endpoint fragment", host + "#canary835/https://example.invalid", "<redacted>"},
+		{"malformed bare endpoint with a nested URL", host + "/%zz?token=canary835&next=https://example.invalid", "<redacted>"},
+		{"malformed absolute endpoint with an at sign in the query", "https://" + host + ":nope/v1?token=fixture@canary835.invalid", "<redacted>"},
+		{"absolute endpoint with a nested URL in its query", "HTTPS://" + host + "/v1?token=canary835&next=https://example.invalid", "https://" + host + "/v1"},
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			got := shownEndpoint(c.url)
@@ -237,6 +244,7 @@ func TestEndpointAnswerJudgesTheNormalizedURL(t *testing.T) {
 		{"api.example.invalid", "https://api.example.invalid", ""},
 		{"gateway.invalid:8443/v1", "https://gateway.invalid:8443/v1", ""},
 		{"http://gateway.invalid:8443/v1", "http://gateway.invalid:8443/v1", ""},
+		{"gateway.invalid/a b", "", "not an endpoint"},
 		{"api.example.invalid/a b", "", "contains whitespace"},
 		{"https://api.example.invalid/a b", "", "contains whitespace"},
 		{"https://gateway.invalid:nope/v1", "", "not an endpoint"},

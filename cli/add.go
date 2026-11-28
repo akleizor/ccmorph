@@ -716,23 +716,34 @@ func (l *launcher) addAPIKey(name string) int {
 	return 0
 }
 
+var endpointScheme = regexp.MustCompile(`^[A-Za-z][A-Za-z0-9+.-]*://`)
+
 // shownEndpoint is an endpoint as every human-facing line prints it — add's
 // own, the profile menu's, list's, inspect's and config's (GH-1038). Without
 // @, ? or # there is no login, query or fragment to hide, so show the endpoint
 // as stored without changing the host's case or the path's spelling. With any
-// of those markers, use RedactURL if there is a scheme and redact the whole
-// value otherwise (INTENT promise 5). Blank means the default endpoint.
-// Scripted reads (get base_url, get --json) return the stored value instead.
-func shownEndpoint(url string) string {
-	switch {
-	case url == "":
+// of those markers, only redact parts of an unambiguous URL (INTENT promise 5).
+// Blank means the default endpoint. Scripted reads return the stored value.
+func shownEndpoint(raw string) string {
+	if raw == "" {
 		return "api.anthropic.com"
-	case !strings.ContainsAny(url, "@?#"):
-		return url
-	case strings.Contains(url, "://"):
-		return profile.RedactURL(url)
 	}
-	return "<redacted>"
+	if !strings.ContainsAny(raw, "@?#") {
+		return raw
+	}
+	// A nested URL in a query or fragment is not the endpoint's scheme.
+	scheme := endpointScheme.FindStringIndex(raw)
+	if scheme == nil {
+		return "<redacted>"
+	}
+	// RedactURL also recovers malformed userinfo for stored proxy URLs.
+	// Here an @ outside the authority is ambiguous: don't let that recovery
+	// mistake part of a path, query or fragment for the host.
+	rest := raw[scheme[1]:]
+	if end := strings.IndexAny(rest, "/?#"); end >= 0 && strings.LastIndexByte(rest, '@') > end {
+		return "<redacted>"
+	}
+	return profile.RedactURL(raw)
 }
 
 // checkKey asks the endpoint the listing question doctor asks — the only
