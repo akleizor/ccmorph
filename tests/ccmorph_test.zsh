@@ -11059,12 +11059,26 @@ print -- "{\"object\":\"list\",\"data\":[]}"; print -- "__CCMORPH_STATUS__200"'
     || { print -u2 -- 'an explicit http:// endpoint must complete: '"$out"; rc=1; }
   [[ "$(<"$HOME/.config/ccmorph/plain.conf")" == *'base_url=http://plain.invalid'* ]] \
     || { print -u2 -- 'an explicit http:// endpoint must keep its scheme'; rc=1; }
+  out=$(print -l apikey custom '' sk-default-not-real | ccmorph add def1030 2>&1) \
+    || { print -u2 -- 'a blank endpoint must complete with the default'; rc=1; }
+  assert_contains "$out" 'API key for def1030 — api.anthropic.com (hidden)' \
+    'a blank endpoint must name the default before asking for the key' || rc=1
+  assert_contains "$out" 'Added def1030 (API key → api.anthropic.com)' \
+    'a blank endpoint must keep the default' || rc=1
+  out=$(print -l apikey custom 'gateway.invalid/a b' https://api.example.invalid sk-space-not-real \
+    | ccmorph add space1030 2>&1) \
+    || { print -u2 -- 'a space inside a bare address must not lose the wizard'; rc=1; }
+  assert_contains "$out" 'gateway.invalid/a b is not an endpoint' \
+    'a space inside a bare address must be refused at the endpoint prompt' || rc=1
+  assert_contains "$out" 'API key for space1030 — https://api.example.invalid (hidden)' \
+    'the corrected address must be accepted before the key prompt' || rc=1
   # A refusal never echoes what a rejected URL carries: neither a login nor a
   # query secret reaches the output (INTENT promise 5).
   local canary=canary1030secret at='@' url attempt=0
   local before_refusals="$(<"$HOME/curl.argv")"
   # A nested URL in a query or fragment is not the endpoint's scheme.
   for url in "ftp://user:${canary}@gateway.invalid/v1" "ftp://gateway.invalid/v1?token=${canary}" \
+    "${canary}://gateway.invalid/v1?x=1" \
     "gateway.invalid/%zz?token=${canary}&next=https://example.invalid" \
     "gateway.invalid/%zz#${canary}/https://example.invalid" \
     "https://gateway.invalid:nope/v1?value=x${at}${canary}.invalid"; do
