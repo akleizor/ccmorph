@@ -716,7 +716,7 @@ func (l *launcher) addAPIKey(name string) int {
 	return 0
 }
 
-var endpointScheme = regexp.MustCompile(`^[A-Za-z][A-Za-z0-9+.-]*://`)
+var endpointScheme = regexp.MustCompile(`^(?i:https?)://`)
 
 // shownEndpoint is an endpoint as every human-facing line prints it — add's
 // own, the profile menu's, list's, inspect's and config's (GH-1038). Without
@@ -731,7 +731,9 @@ func shownEndpoint(raw string) string {
 	if !strings.ContainsAny(raw, "@?#") {
 		return raw
 	}
-	// A nested URL in a query or fragment is not the endpoint's scheme.
+	// Only a leading HTTP(S) scheme is safe to retain. An arbitrary
+	// prefix before :// may itself be a secret, and a nested URL in a
+	// query or fragment is not the endpoint's scheme.
 	scheme := endpointScheme.FindStringIndex(raw)
 	if scheme == nil {
 		return "<redacted>"

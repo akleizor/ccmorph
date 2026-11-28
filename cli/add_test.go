@@ -195,6 +195,27 @@ func TestShownEndpointNeverPrintsACredential(t *testing.T) {
 	}
 }
 
+func TestShownEndpointNamesASchemeOnlyAtTheStart(t *testing.T) {
+	const secret = "endpoint" + "-scheme-canary"
+	const host = "gateway.invalid"
+	for _, c := range []struct{ name, raw, want string }{
+		{"unknown scheme may itself be secret", secret + "://" + host + "/v1?x=1", "<redacted>"},
+		{"nested URL within the secret value", host + "/%zz?token=" + secret + "/https://example.invalid", "<redacted>"},
+		{"secret after nested URL", host + "/%zz?next=https://example.invalid&token=" + secret, "<redacted>"},
+		{"explicit scheme with invalid path", "https://" + host + "/%zz?token=" + secret + "&next=https://example.invalid", "https://" + host + "/%zz"},
+		{"opaque HTTP spelling", "https:" + secret + "@" + host, "<redacted>"},
+		{"one-slash HTTP spelling", "https:/" + secret + "@" + host, "<redacted>"},
+		{"userinfo and nested userinfo", "https://" + secret + "@" + host + "?next=https://" + secret + "@x.invalid", "<redacted>"},
+		{"malformed userinfo with an unambiguous authority", "https://user:{" + secret + "}@" + host + "/y", "https://" + host + "/y"},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			if got := shownEndpoint(c.raw); got != c.want || strings.Contains(got, secret) {
+				t.Errorf("shownEndpoint = %q, want %q without the canary", got, c.want)
+			}
+		})
+	}
+}
+
 // #852: the credential scan globs the per-provider auth dir under the
 // profile root, which is user-settable and must stay literal. A root with
 // an unclosed `[` made the joined pattern invalid, the ignored error answered
