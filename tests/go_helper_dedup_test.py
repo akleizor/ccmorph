@@ -445,17 +445,170 @@ def test_the_window_marker_is_spelled_once_issue_544():
 # Claude Code's own directory is built on paths.Home through
 # paths.ClaudeHome: a raw $HOME join made it relative to the cwd when HOME
 # was unset (#138), and each copy was one more place to change.
+#
+# Issue #1065: raw HOME can arrive in an earlier assignment or, for
+# NormalizePluginIndex, as install.sh's "$HOME" argument. Joining either when
+# HOME is unset can touch the caller's cwd. Keep the existing exact ".claude"
+# check for direct reads; the assigned-home check also covers ".claude-profiles".
 RAW_CLAUDE_HOME = re.compile(r'Getenv\("HOME"\),\s*"\.claude"')
+GETENV_HOME = re.compile(r'os\.Getenv\("HOME"\)')
+# One name on the left of an assignment: the home a $HOME read can flow into.
+ONE_NAME = re.compile(r'\w+')
 
 
-def test_claude_home_is_built_once():
-    offenders = [f"{path.relative_to(ROOT)}:{n}"
-                 for path in go_sources() if not path.name.endswith("_test.go")
-                 for n, line in enumerate(path.read_text().splitlines(), 1)
-                 if RAW_CLAUDE_HOME.search(line)]
+def home_names(line):
+    """Names line assigned the result of a raw $HOME read, index-matched.
+
+    `home, profiles := filepath.Clean(os.Getenv("HOME")), dir` binds home and not
+    profiles, and a read wrapped in a call binds too."""
+    m = re.search(r'([\w.,\s]+?)\s*:?=(?!=)\s*(.+)', line)
+    if not m or not GETENV_HOME.search(m.group(2)):
+        return []
+    names = [n.strip() for n in m.group(1).split(",")]
+    parts = [p.strip() for p in m.group(2).split(",")]
+    return [names[i] for i, part in enumerate(parts) if i < len(names) and GETENV_HOME.search(part)
+            and ONE_NAME.fullmatch(names[i])]
+
+
+def installer_home_names(lines):
+    """Track the installer-supplied home in NormalizePluginIndex's prologue.
+
+    install.sh forwards "$HOME" as homeDir; filepath.Clean alone turns an
+    empty argument into '.', not an absolute path. Recognize the fallback
+    before any join, rather than looking for a Go Getenv the caller never made.
+    This is a check of the repair's prologue, not general Go dataflow analysis.
+    """
+    in_repair = False
+    for n, line in enumerate(lines):
+        if line.startswith("func NormalizePluginIndex("):
+            in_repair = True
+        elif line == "}":
+            in_repair = False
+        if not in_repair:
+            continue
+        bind = re.match(r'\s*(\w+)\s*,\s*\w+\s*:=\s*filepath\.Clean\(homeDir\)\s*,', line)
+        if not bind:
+            continue
+        home = bind.group(1)
+        fallback = [f"if !filepath.IsAbs({home}) {{", f"{home} = filepath.Clean(paths.Home())", "}"]
+        if [line.strip() for line in lines[n + 1:n + 4]] != fallback:
+            yield n, home
+
+
+def raw_home_claude_joins(text):
+    """Line numbers of .claude joins on raw HOME reads or installer input."""
+    lines = text.splitlines()
+    hits, assigned = set(), list(installer_home_names(lines))
+    for n, line in enumerate(lines):
+        if line.lstrip().startswith("//"):
+            continue
+        if RAW_CLAUDE_HOME.search(line):
+            hits.add(n + 1)
+        assigned += [(n, name) for name in home_names(line)]
+    for n, name in assigned:
+        joined = re.compile(r'Join\(\s*' + re.escape(name) + r'\s*,\s*"\.claude')
+        for later in range(n + 1, len(lines)):
+            if lines[later] == "}":  # End of the gofmt-formatted function.
+                break
+            if lines[later].lstrip().startswith("//"):
+                continue
+            if joined.search(lines[later]):
+                hits.add(later + 1)
+    return sorted(hits)
+
+
+def assert_claude_home_is_built_once(root, sources):
+    # util/paths owns Home and ClaudeHome: it is where the join is allowed.
+    offenders = [f"{path.relative_to(root)}:{n}"
+                 for path in sources
+                 if not path.name.endswith("_test.go") and root / "util" / "paths" not in path.parents
+                 for n in raw_home_claude_joins(path.read_text())]
     assert not offenders, (
         "~/.claude is joined on a raw $HOME instead of paths.ClaudeHome: "
         + "; ".join(offenders))
+
+
+def test_claude_home_is_built_once():
+    assert_claude_home_is_built_once(ROOT, go_sources())
+
+
+# Revert one fix at a time in copies of the real sources. In particular, the
+# installer mutation deletes only the fallback: there is no Getenv to restore.
+@pytest.mark.parametrize("path, fixed, original", [
+    pytest.param("cli/main.go",
+                 '\tlegacyHome := filepath.Join(paths.Home(), ".claude-profiles")',
+                 '\thome := os.Getenv("HOME")\n'
+                 '\tlegacyHome := filepath.Join(home, ".claude-profiles")',
+                 id="legacy-profile-home"),
+    pytest.param("cli/main.go",
+                 '\thome := paths.Home()\n'
+                 '\tfor _, name := range []string{"known_marketplaces.json", "installed_plugins.json"} {\n'
+                 '\t\tb, err := os.ReadFile(filepath.Join(paths.ClaudeHome(), "plugins", name))',
+                 '\thome := os.Getenv("HOME")\n'
+                 '\tfor _, name := range []string{"known_marketplaces.json", "installed_plugins.json"} {\n'
+                 '\t\tb, err := os.ReadFile(filepath.Join(home, ".claude", "plugins", name))',
+                 id="launch-plugin-index"),
+    pytest.param("util/misc.go",
+                 '\tif !filepath.IsAbs(home) {\n\t\thome = filepath.Clean(paths.Home())\n\t}\n',
+                 '', id="installer-plugin-index"),
+])
+def test_claude_home_guard_rejects_source_reversion_issue_1065(tmp_path, path, fixed, original):
+    source = (ROOT / path).read_text()
+    assert source.count(fixed) == 1, f"update the reversion for {path}"
+    candidate = tmp_path / path
+    candidate.parent.mkdir(parents=True)
+    candidate.write_text(source)
+    assert_claude_home_is_built_once(tmp_path, [candidate])
+    candidate.write_text(source.replace(fixed, original, 1))
+    with pytest.raises(AssertionError, match=re.escape(path) + r":\d+") as caught:
+        assert_claude_home_is_built_once(tmp_path, [candidate])
+    print(caught.value.args[0])
+
+
+RAW_HOME_SITES = {
+    "installer repair with the fallback after the join": '''
+func NormalizePluginIndex(homeDir, profileDir string) bool {
+	home, profileRoot := filepath.Clean(homeDir), filepath.Clean(profileDir)
+	plugins := filepath.Join(home, ".claude", "plugins")
+	if !filepath.IsAbs(home) {
+		home = filepath.Clean(paths.Home())
+	}
+}
+''',
+    "the same read cleaned where it is read": '''
+	home, profileRoot := filepath.Clean(os.Getenv("HOME")), filepath.Clean(profileDir)
+	plugins := filepath.Join(home, ".claude", "plugins")
+''',
+    "a direct read joined with .claude": '''
+	plugins := filepath.Join(os.Getenv("HOME"), ".claude", "plugins")
+''',
+}
+
+EXEMPT_HOME_SHAPES = {
+    "paths.ClaudeHome's one definition":
+        'func ClaudeHome() string { return filepath.Join(Home(), ".claude") }\n',
+    "paths.InstallerSpelling's raw read, joined on .config":
+        'home := os.Getenv("HOME")\n\t\troot = home + "/.config"\n',
+    "doctor's ZDOTDIR rc path, a display file no one migrates":
+        'zdot = os.Getenv("HOME")\n\trcFile := filepath.Join(zdot, ".zshrc")\n',
+    "doctor's ~ spelling of that path":
+        'if home := os.Getenv("HOME"); home != "" {\n'
+        '\t\tif rest, ok := strings.CutPrefix(rcFile, home+"/"); ok {\n',
+    "a home resolved through the helper":
+        'home := paths.Home()\n\tlegacyHome := filepath.Join(home, ".claude-profiles")\n',
+    "the guard's own comment about a join":
+        '\t// filepath.Join(home, ".claude") was the old shape\n',
+}
+
+
+@pytest.mark.parametrize("shape", sorted(RAW_HOME_SITES))
+def test_a_raw_home_claude_join_is_named_issue_1065(shape):
+    assert raw_home_claude_joins(RAW_HOME_SITES[shape]), f"{shape} is no longer named"
+
+
+@pytest.mark.parametrize("shape", sorted(EXEMPT_HOME_SHAPES))
+def test_a_legitimate_home_shape_stays_exempt_issue_1065(shape):
+    assert raw_home_claude_joins(EXEMPT_HOME_SHAPES[shape]) == [], f"{shape} is named"
 
 
 # Every ps pass goes through util.psCmd, which runs it under a deadline with
