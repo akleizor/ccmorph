@@ -448,9 +448,10 @@ def test_the_window_marker_is_spelled_once_issue_544():
 #
 # Issue #1065: raw HOME can arrive in an earlier assignment or, for
 # NormalizePluginIndex, as install.sh's "$HOME" argument. Joining either when
-# HOME is unset can touch the caller's cwd. Keep the existing exact ".claude"
-# check for direct reads; the assigned-home check also covers ".claude-profiles".
-RAW_CLAUDE_HOME = re.compile(r'Getenv\("HOME"\),\s*"\.claude"')
+# HOME is unset can touch the caller's cwd. Both halves cover every ".claude"
+# prefix, ".claude-profiles" included: the direct-read check matches the prefix,
+# not a quoted whole, so a one-line read-and-join cannot slip past (#1076).
+RAW_CLAUDE_HOME = re.compile(r'Getenv\("HOME"\),\s*"\.claude')
 GETENV_HOME = re.compile(r'os\.Getenv\("HOME"\)')
 # One name on the left of an assignment: the home a $HOME read can flow into.
 ONE_NAME = re.compile(r'\w+')
@@ -581,6 +582,9 @@ func NormalizePluginIndex(homeDir, profileDir string) bool {
 ''',
     "a direct read joined with .claude": '''
 	plugins := filepath.Join(os.Getenv("HOME"), ".claude", "plugins")
+''',
+    "a direct read joined with .claude-profiles": '''
+	legacy := filepath.Join(os.Getenv("HOME"), ".claude-profiles")
 ''',
 }
 

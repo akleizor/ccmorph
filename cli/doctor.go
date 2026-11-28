@@ -70,7 +70,7 @@ func (l *launcher) doctorVerb(args []string) int {
 	if len(args) > 1 {
 		return l.extraArg("doctor", args[1])
 	}
-	legacy := filepath.Join(os.Getenv("HOME"), ".claude-profiles")
+	legacy := filepath.Join(paths.Home(), ".claude-profiles")
 	if _, err := os.Lstat(l.profileDirs); err != nil && paths.IsDir(legacy) && !paths.IsSymlink(legacy) {
 		l.profileDirs = legacy
 	}
