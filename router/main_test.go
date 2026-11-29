@@ -665,11 +665,11 @@ func TestAcceptRefusalLocatesTheLedgerAndNamesTheLister(t *testing.T) {
 // route subagents" — routing across nothing. The answer now says the router
 // has nothing to route and how to change that.
 func TestOnWithoutProfilesSaysThereIsNothingToRoute(t *testing.T) {
-	run := func(t *testing.T) string {
+	run := func(t *testing.T, verb string) string {
 		t.Helper()
 		var out, errOut bytes.Buffer
-		if code := Main([]string{"on"}, strings.NewReader(""), &out, &errOut); code != 0 {
-			t.Fatalf("on exit %d: %s", code, errOut.String())
+		if code := Main([]string{verb}, strings.NewReader(""), &out, &errOut); code != 0 {
+			t.Fatalf("%s exit %d: %s", verb, code, errOut.String())
 		}
 		return out.String()
 	}
@@ -678,15 +678,24 @@ func TestOnWithoutProfilesSaysThereIsNothingToRoute(t *testing.T) {
 		if err := os.Remove(filepath.Join(paths.ProfileRoot(), "here.conf")); err != nil {
 			t.Fatal(err)
 		}
-		page := run(t)
+		page := run(t, "on")
 		if !strings.HasPrefix(page, "Router on.") || !strings.Contains(page, "No profiles yet") || !strings.Contains(page, "ccmorph add") {
 			t.Fatalf("\"router on\" across no profiles still promises routing:\n%s", page)
 		}
 	})
 	t.Run("with profiles the promise stands alone", func(t *testing.T) {
 		oneProfile(t)
-		if page := run(t); strings.Contains(page, "No profiles yet") {
+		if page := run(t, "on"); strings.Contains(page, "No profiles yet") {
 			t.Fatalf("the no-profiles line printed with a profile present:\n%s", page)
+		}
+	})
+	t.Run("off with no profiles", func(t *testing.T) {
+		oneProfile(t)
+		if err := os.Remove(filepath.Join(paths.ProfileRoot(), "here.conf")); err != nil {
+			t.Fatal(err)
+		}
+		if page := run(t, "off"); strings.Contains(page, "No profiles yet") {
+			t.Fatalf("the no-profiles line printed when turning the router off:\n%s", page)
 		}
 	})
 }
