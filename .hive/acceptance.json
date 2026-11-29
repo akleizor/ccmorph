@@ -1,0 +1,85 @@
+[
+  {
+    "criterion": "`ccmorph doctor`: every zsh-completion INFO state opens with its own `completion:` subject, so neither line reads as part of the row above it (e.g. a `WARN gateway:` row).",
+    "pass": true,
+    "evidence": "Go: \"--- PASS: TestDoctorCompletionSaysOnlyWhatANewZshStillMisses\" (including \"brew-fpath-no-compinit-gh363\") and \"--- PASS: TestDoctorCompletionHintFitsInTwoShortLines\". Focused completion and inspect pytest: \"3 passed, 458 deselected\". Before the change (updated tests against main), Go reported \"--- FAIL: TestDoctorCompletionSaysOnlyWhatANewZshStillMisses\" and pytest reported \"FAILED tests/doctor_test.py::test_bare_doctor_names_both_completion_lines_gh363\".",
+    "test": "make shim && go test ./cli -count=1 -v -run 'TestDoctorCompletion(SaysOnly|HintFits)' && uv run python -m pytest -q tests/doctor_test.py::test_bare_doctor_names_both_completion_lines_gh363 # cli/doctor_completion_test.go",
+    "edge_cases": [
+      "both lines missing, non-Homebrew install: first line is `completion: add both lines to <rc>:`, the compinit line carries no `# add both lines` comment",
+      "Homebrew install with only the compinit line missing: the line still opens with `completion:`",
+      "the completion rows printed directly after a WARN row: no completion row starts bare (without `completion:`) directly under it",
+      "every state still fits an 80-column terminal"
+    ]
+  },
+  {
+    "criterion": "The bare `ccmorph` page keeps a `Start here:` line once profiles exist: `ccmorph run <default>` when the default is a real profile, else `ccmorph use <profile>`.",
+    "pass": true,
+    "evidence": "Focused help pytest: \"2 passed\". Go: \"--- PASS: TestHelpOverviewRowsDoNotDependOnSavedProfiles\". Against the old CLI, pytest reported \"FAILED tests/cli_messages_test.py::test_help_is_concise_truthful_and_read_only\".",
+    "test": "make shim && uv run python -m pytest -q tests/cli_messages_test.py::test_help_is_concise_truthful_and_read_only && go test ./cli -count=1 -v -run '^TestHelpOverviewRowsDoNotDependOnSavedProfiles$' # cli/help_wrap_test.go",
+    "edge_cases": [
+      "zero profiles: the newcomer Start-here line as before",
+      "profiles, no default file: `Start here: ccmorph use <profile>`",
+      "profiles and a default naming a saved profile: `Start here: ccmorph run <that name>`",
+      "a default file naming a deleted profile or an invalid name: never printed as a command; `ccmorph use <profile>` instead",
+      "the page writes nothing (stays read-only)"
+    ]
+  },
+  {
+    "criterion": "`ccmorph inspect`: the masking-off row and the `protocol automatic` row read without prior context — no `secrets reach the endpoint as they are`, no `cached compatibility or validation at launch`.",
+    "pass": true,
+    "evidence": "Focused completion and inspect pytest: \"3 passed, 458 deselected\". Shell: \"PASS: test_inspect_names_masking_for_every_profile\" and \"PASS: test_inspect_names_the_model_question_for_a_gateway\". Against the old CLI both GH-1080 inspect tests failed.",
+    "test": "make shim && uv run python -m pytest -q tests/behaviour_coverage_test.py -k gh_1080 && CCMORPH_TEST_FILTER=inspect zsh tests/ccmorph_test.zsh",
+    "edge_cases": [
+      "masking off (no CCMORPH_MASK): row says it is Claude Code's own behaviour and names env.CCMORPH_MASK=1",
+      "masking on: row unchanged",
+      "protocol automatic: row names what ccmorph does, not the cache mechanism",
+      "an explicitly set protocol: row unchanged"
+    ]
+  },
+  {
+    "criterion": "`ccmorph help probe` names only profile types the add menu offers (API-key and provider); the legacy `proxy` alias appears nowhere in the page.",
+    "pass": true,
+    "evidence": "Focused help pytest: \"2 passed\"; against the old CLI, \"FAILED tests/cli_messages_test.py::test_help_probe_names_no_proxy_type_gh_1080\".",
+    "test": "make shim && uv run python -m pytest -q tests/cli_messages_test.py::test_help_probe_names_no_proxy_type_gh_1080",
+    "edge_cases": [
+      "`ccmorph help probe` and `ccmorph probe --help` both",
+      "the word `proxy` as a profile type absent from the whole probe page"
+    ]
+  },
+  {
+    "criterion": "`ccmorph router on` with zero profiles prints, after `Router on.`, a line saying there is nothing to route and naming `ccmorph add`; with a profile it prints only the Router-on line.",
+    "pass": true,
+    "evidence": "Go: \"--- PASS: TestOnWithoutProfilesSaysThereIsNothingToRoute\" with \"no_profiles\", \"with_profiles_the_promise_stands_alone\", and \"off_with_no_profiles\". The warning is already on the base via GH-1032; this slice only adds the off-path assertion and does not change router runtime code. Three router mutants failed in the matching subtests: \"no_profiles\", \"with_profiles_the_promise_stands_alone\", and \"off_with_no_profiles\".",
+    "test": "go test ./router -count=1 -v -run '^TestOnWithoutProfilesSaysThereIsNothingToRoute$' # router/main_test.go",
+    "edge_cases": [
+      "zero profiles: warning line present, exit 0",
+      "one profile: no warning line",
+      "`router off` with zero profiles: no warning"
+    ]
+  },
+  {
+    "criterion": "A profile picker with no terminal (`run -i`, `inspect`, `use -i`, `login -i`, `config`, `doctor -i`, `probe -i`, `models`) still lists the bare profile names and the `selection needs a terminal...` line, then ends with `ccmorph: name the profile instead, for example: ccmorph <verb> <name>` where <name> is a profile from that listing. Pickers that do not take a profile (`get`, `set <slot> <value>`, `context`, `set <p> model`, the native `_ui select`) keep their words unchanged. cli/ui.go is not changed.",
+    "pass": true,
+    "evidence": "Python: \"9 passed, 85 deselected, 23 subtests passed\". Go: \"--- PASS: TestProfileExampleNamesOnlyVerbsThatTakeAProfile\" and \"--- PASS: TestNoTerminalRefusalListsBareIDsOnly\". With pre-fix code all eight verb subtests failed. Mutations of dispatch, launch, cancellation, empty-example, empty-rows and the allowlist were caught.",
+    "test": "make shim && uv run python -m pytest -q -n0 tests/cli_picker_test.py -k 'gh_1080 or issue_971 or issue_840' && go test ./cli -count=1 -v -run 'TestProfileExample|TestNoTerminal' # cli/menus_test.go, cli/ui_test.go",
+    "edge_cases": [
+      "each of the eight verbs above with no fzf on PATH: last stderr line matches `for example: ccmorph <verb> <name>`, <name> appears as its own line in the listing, stdout empty, non-zero exit",
+      "`run -i` with fzf on PATH but no terminal: line before the example is `ccmorph: selection needs a terminal; pass the value directly`",
+      "`run -i` without fzf: line before the example is `ccmorph: selection needs a terminal or fzf; pass the value directly`",
+      "`get`, `set effort high`, `context` headless: stderr contains `pass the value directly` and no `for example:` line",
+      "`set demo model` headless: last line is still the selection-needs-a-terminal line (GH-840 test unchanged)",
+      "helper with an empty row list, an empty verb, `help`, `hop`, `set`: returns \"\"",
+      "no `\\t` anywhere in the refusal stderr"
+    ]
+  },
+  {
+    "criterion": "CHANGELOG.md `## Unreleased` / `### Fixed` carries one bullet per finding above, each citing (#1080) and never #1041; docs/guide.md's no-terminal sentence names the example line the profile pickers add.",
+    "pass": true,
+    "evidence": "Documentation check: \"CHANGELOG.md: 6 first-contact entries\" and \"`ccmorph: name the profile instead, for example: ccmorph run demo`.\" No entries for the other slices were added. Full make gate is blocked separately: gate-install reports \"Read-only file system\" for its hardcoded /tmp templates; the requested Python run had eight adapter-detection failures, all reproduced on main.",
+    "test": "test \"$(grep -c '#1080' CHANGELOG.md)\" -eq 6 && grep -F 'ccmorph: name the profile instead, for example: ccmorph run demo' docs/guide.md",
+    "edge_cases": [
+      "six bullets: doctor completion subject, Start here footer, inspect rows, help probe types, router on with no profiles, headless picker example",
+      "no bullet for slices 1/3/4 (use already-default, login, usage exporter, add --type, quota --json, set Saved line, run dead endpoint)"
+    ]
+  }
+]
