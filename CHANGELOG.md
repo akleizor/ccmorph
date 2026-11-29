@@ -5,7 +5,7 @@
 > predecessor — so a reader following an old entry types the command that exists
 > today. The former spelling still dispatches, undocumented.
 
-## Unreleased
+## v0.5.43 — 2026-11-30
 
 ### Changed
 
@@ -13,6 +13,7 @@
 
 ### Fixed
 
+- A gateway profile that also holds a Claude sign-in shows its gateway models in `/model` again. Claude Code rewrites its `.claude.json` model cache from the account, which dropped every projected row; the rows now go to `modelPicker` in the profile's settings layer, which Claude Code reads and never rewrites.
 - `ccmorph add --type apikey x` blames the option `--type`, and `ccmorph add -- x` blames the separator `--`. Both now exit with status 1 (#1082).
 - `ccmorph quota --json` carries `plan`, `error`, `spend` and `balance` on every row, including a dead gateway's, as the guide says (#1082).
 - The cliproxyapi-missing answer on a machine without brew names `brew install cliproxyapi` beside the project page, so a brew-first reader has the command (#1081).
