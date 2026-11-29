@@ -1469,8 +1469,9 @@ class PickerTTYTest(unittest.TestCase):
         """#358: a terminal saw the Saved sentence and then the value again on a
         line of its own: the sentence went to stderr, the value to stdout, and a
         terminal shows both streams. stdout still carries the value alone for a
-        script; on the terminal that shows the sentence, that line folds into it
-        (#361), so a person reads one confirming line."""
+        script; where a person reads the sentence, the bare line is not written
+        at all (GH-1079: it used to be written and folded away, which a stream
+        reader still saw), so one confirming line names the saved value."""
         env = self.env()
         self.profile()
         # A script capturing set reads the saved value alone; stderr stays empty.
@@ -1490,7 +1491,15 @@ class PickerTTYTest(unittest.TestCase):
                 self.assertEqual(self.field('demo', key), value, out)
                 self.assertEqual(screen(out),
                                  ['Saved demo %s = %s (new sessions)' % (key, value)], out)
-        # A value wider than the terminal wraps; the fold takes every row it used.
+                # GH-1079: the screen's one line is the whole stream too. The
+                # fold used to WRITE the bare value and erase it after: erased
+                # on screen, it was still the stream's first line — a recorder,
+                # a log or a slow terminal read it as unrelated output before
+                # the note. The note is now the only line the stream carries,
+                # so no echo is written and no erase is needed.
+                self.assertEqual(out.count(value), 1, out)
+                self.assertNotIn('\x1b[1A', out, out)  # no cursor-up erase
+        # A value wider than the terminal wraps; the note alone took the rows.
         with self.subTest(columns=10):
             self.profile()
             rc, out, missed = run_pty('ccmorph set demo model picker-alpha', env, size=(24, 10))
@@ -1498,6 +1507,8 @@ class PickerTTYTest(unittest.TestCase):
             self.assertEqual(rc, 0, out)
             self.assertEqual(''.join(screen(out, columns=10)),
                              'Saved demo model = picker-alpha (new sessions)', out)
+            self.assertEqual(out.count('picker-alpha'), 1, out)
+            self.assertNotIn('\x1b[2A', out, out)  # no erase of wrapped rows
         # A capture inside a terminal session: the person reads Saved once,
         # and the script still gets the value.
         with self.subTest(stdout='captured'):
@@ -1514,8 +1525,8 @@ class PickerTTYTest(unittest.TestCase):
             self.assertIsNone(missed, out)
             self.assertEqual(rc, 0, out)
             self.assertEqual(screen(out), ['high'], out)
-        # A dumb terminal cannot fold and sees no cursor codes (#387): the
-        # sentence alone, the bare value left out.
+        # A dumb terminal sees no cursor codes (#387): the sentence alone, the
+        # bare value never written.
         with self.subTest(term='dumb'):
             self.profile()
             rc, out, missed = run_pty('ccmorph set demo effort high', {**env, 'TERM': 'dumb'})
@@ -1599,9 +1610,11 @@ class PickerTTYTest(unittest.TestCase):
         # The model picker leaves the same one summary line as every picker
         # (#361): the row's own label, not fzf's echoed line or its description.
         self.assertIn('  Default model — demo › picker-beta', '\n'.join(screen(out)), out)
-        # stdout carries the value alone on its own line; stderr's "Saved …" line
-        # and whatever the shell prints after it share the pty.
-        self.assertIn('picker-beta', [line.strip() for line in out.splitlines()], out)
+        # GH-1079: the Saved note is what names the saved value on the stream;
+        # no bare value line is written beside it (it used to be echoed and
+        # folded, and the echo was still the stream's own line).
+        self.assertIn('Saved demo model = picker-beta (new sessions)', '\n'.join(screen(out)), out)
+        self.assertNotIn('picker-beta', [line.strip() for line in out.splitlines()], out)
 
     def test_one_long_model_id_leaves_the_names_readable_issue_385(self):
         """A search picker keeps every name in sight beside one very long model id.
