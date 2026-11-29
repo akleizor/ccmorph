@@ -808,6 +808,10 @@ func TestDispatchCancelDuringContinuation(t *testing.T) {
 
 func TestDispatchKeepsADefiniteFailureBehindAWrongTypedField(t *testing.T) {
 	for _, tc := range []struct{ name, result, out, failure string }{
+		{"wrong answer type with explicit error", `{"type":"result","result":42,"is_error":true,"errors":["permission denied"],"session_id":"` + sessA + `"}`, "", "error"},
+		{"ordinary result text with auth error", `{"type":"result","is_error":true,"result":"all done","errors":["Unauthorized"],"session_id":"` + sessA + `"}`, "all done", "auth"},
+		{"wrong message type with auth error", `{"type":"result","message":false,"result":"","errors":["Unauthorized"],"session_id":"` + sessA + `"}`, "", "auth"},
+		{"unreadable answer with no error flag", `{"type":"result","result":[],"session_id":"` + sessA + `"}`, "", "error"},
 		{"wrong session type", `{"type":"result","subtype":"success","is_error":true,"result":"API Error: 401 Unauthorized","session_id":42}`, "API Error: 401 Unauthorized", "auth"},
 		{"wrong error flag type", `{"type":"result","is_error":"true","result":"all done","session_id":"` + sessA + `"}`, "all done", "error"},
 		{"wrong errors type", `{"type":"result","errors":"boom","result":"all done","session_id":"` + sessA + `"}`, "all done", "error"},
@@ -822,11 +826,44 @@ func TestDispatchKeepsADefiniteFailureBehindAWrongTypedField(t *testing.T) {
 			if got := len(logCalls(t, path)); got != 1 {
 				t.Errorf("got %d launches, want one", got)
 			}
-			if code == 0 || out.String() != tc.out || strings.Contains(errOut.String(), "retry the same brief") {
+			if code != 1 || out.String() != tc.out || strings.Contains(errOut.String(), "retry the same brief") {
 				t.Errorf("want definite failure without replay advice: exit %d, out %q, err %q", code, out.String(), errOut.String())
 			}
-			if rows := readRows(ledgerPath()); len(rows) != 1 || rows[0]["caller_id"] != "job-9" || rows[0]["outcome"] != "error" || rows[0]["failure"] != tc.failure {
+			if tc.name == "wrong answer type with explicit error" && !strings.Contains(errOut.String(), "permission denied") {
+				t.Errorf("worker diagnostic was lost: %q", errOut.String())
+			}
+			if rows := readRows(ledgerPath()); len(rows) != 1 || rows[0]["caller_id"] != "job-9" || rows[0]["outcome"] != "error" || rows[0]["failure"] != tc.failure || rows[0]["exit_code"] != float64(code) {
 				t.Errorf("want one %s failure on the original job: %v", tc.failure, rows)
+			}
+		})
+	}
+}
+
+func TestDispatchDoesNotResumeA500WithCompetingStatus(t *testing.T) {
+	for _, tc := range []struct{ name, flag, errors, processExit, failure string }{
+		{"false flag with auth errors", `,"is_error":false`, `["Unauthorized"]`, "0", "auth"},
+		{"missing flag with quota errors", "", `["quota exceeded"]`, "0", "quota"},
+		{"true flag with other errors", `,"is_error":true`, `["permission denied"]`, "0", "error"},
+		{"unreadable flag with auth errors", `,"is_error":"true"`, `["Unauthorized"]`, "0", "auth"},
+		{"missing flag without errors", "", `[]`, "1", "error"},
+		{"false flag without errors", `,"is_error":false`, `[]`, "1", "error"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			hookEnv(t, true)
+			result := `{"type":"result","result":"API Error: 500 gateway","session_id":"` + sessA + `"` + tc.flag + `,"errors":` + tc.errors + `}`
+			fresh := shStream(evInit(sessA), evUse("toolu_a", sessA), evGot("toolu_a", sessA), result) + "exit " + tc.processExit
+			resume := shStream(evInit(sessA), evResult("should not recover", false, sessA)) + "exit 0"
+			log := twoModeWorker(t, fresh, resume)
+			var out, errOut bytes.Buffer
+			code := Main([]string{"dispatch", "--id", "job-9", "--kind", "code", "--tier", "small", "brief"}, strings.NewReader(""), &out, &errOut)
+			if got := len(logCalls(t, log)); got != 1 {
+				t.Errorf("competing status permitted recovery: %d launches, want one", got)
+			}
+			if code != 1 || out.String() != "API Error: 500 gateway" || strings.Contains(errOut.String(), "retry the same brief") {
+				t.Errorf("want nonzero failure with the original result and no replay advice: exit %d, out %q, err %q", code, out.String(), errOut.String())
+			}
+			if rows := readRows(ledgerPath()); len(rows) != 1 || rows[0]["failure"] != tc.failure || rows[0]["exit_code"] != float64(code) {
+				t.Errorf("want one %s failure with the caller's exit status: %v", tc.failure, rows)
 			}
 		})
 	}

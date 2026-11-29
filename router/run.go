@@ -309,10 +309,13 @@ func Dispatch(ctx context.Context, r Request, cwd string) Outcome {
 		case w.status == 124 || w.status == 137:
 			hard = "timeout"
 		default:
-			hard = hardFailure(w.said(), w.status != 0, "")
+			hard = hardFailure(w.said(), w.status != 0 || w.stream.isError, "")
 		}
 		if hard == "" && (w.status != 0 || w.stream.isError) {
 			hard = "error" // an explicit structured error is no answer, whatever the OS said
+		}
+		if hard != "" && w.status == 0 {
+			w.status = 1 // the caller, diagnostic and ledger must agree on a failed exit
 		}
 		o.Out, o.Status = w.out, w.status
 		if hard != "" {
@@ -328,9 +331,6 @@ func Dispatch(ctx context.Context, r Request, cwd string) Outcome {
 			}
 			if last := w.said(); last != "" {
 				attempts = append(attempts, "worker said:\n"+last)
-			}
-			if o.Status == 0 {
-				o.Status = 1
 			}
 			if resumed || !accountRefusal(hard) || acted {
 				break // the model answered, ran out of time, or acted, or the one continuation is spent: a fresh run would pay twice or repeat it
@@ -395,12 +395,12 @@ type workerRun struct {
 	stream               workerStream
 }
 
-// said is a failed worker's report to the caller: its result text, the
-// stream's error strings when the result carried none, and its stderr.
+// said is a failed worker's report to the caller: its result text, any
+// independent stream error strings, and its stderr.
 func (w workerRun) said() string {
 	text := strings.TrimSpace(w.answer)
-	if text == "" && w.stream.errs != "" {
-		text = w.stream.errs
+	if w.stream.errs != "" && w.stream.errs != text {
+		text = strings.TrimSpace(text + "\n" + w.stream.errs)
 	}
 	return strings.TrimSpace(text + "\n" + w.errText)
 }
@@ -557,7 +557,7 @@ func readStream(raw string) workerStream {
 	s := workerStream{}
 	open, answered := map[string]bool{}, map[string]bool{}
 	tools, init, first, conflict := 0, "", "", false
-	sawInit, ended := false, false
+	sawInit, ended, explicitDrop := false, false, false
 	for _, line := range strings.Split(raw, "\n") {
 		if strings.TrimSpace(line) == "" {
 			continue
@@ -575,10 +575,19 @@ func readStream(raw string) workerStream {
 				} `json:"content"`
 			} `json:"message"`
 		}
-		if json.Unmarshal(b, &ev) != nil || ev.Type == "" {
+		readable := json.Unmarshal(b, &ev) == nil && ev.Type != ""
+		if !readable {
 			s.bad = true
 			s.toolRan = s.toolRan || observedToolUse(b)
-			continue
+			// Recover only the event tag, not an answer, from a malformed
+			// view. A result's failure status does not depend on its payload.
+			var tag struct {
+				Type string `json:"type"`
+			}
+			if json.Unmarshal(b, &tag) != nil || tag.Type != "result" {
+				continue
+			}
+			ev.Type, ev.Result = tag.Type, ""
 		}
 		s.ok = true
 		switch ev.Type {
@@ -594,14 +603,16 @@ func readStream(raw string) workerStream {
 				IsError *bool    `json:"is_error"`
 				Errors  []string `json:"errors"`
 			}
-			if json.Unmarshal(b, &status) != nil {
+			statusOK := json.Unmarshal(b, &status) == nil
+			if !statusOK {
 				s.bad = true
-				s.isError = true // an unreadable status cannot be taken as success
-				s.errs = ""
-			} else {
-				s.isError = status.IsError != nil && *status.IsError || len(status.Errors) > 0
-				s.errs = strings.Join(status.Errors, "; ")
 			}
+			explicitError := status.IsError != nil && *status.IsError
+			// A failed result is not necessarily the verified gateway drop.
+			// A competing error list disqualifies recovery even with the flag.
+			s.isError = !readable || !statusOK || explicitError || len(status.Errors) > 0
+			s.errs = strings.Join(status.Errors, "; ")
+			explicitDrop = statusOK && explicitError && len(status.Errors) == 0
 		}
 
 		var proof struct {
@@ -676,7 +687,7 @@ func readStream(raw string) workerStream {
 	if canonicalID.MatchString(init) && !conflict && first == init {
 		s.session = init
 	}
-	s.safe500 = s.ok && !s.bad && s.hasResult && s.isError && tools > 0 &&
+	s.safe500 = s.ok && !s.bad && s.hasResult && explicitDrop && tools > 0 &&
 		s.session != "" && apiError500.MatchString(s.answer)
 	return s
 }
