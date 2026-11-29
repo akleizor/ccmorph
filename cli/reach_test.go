@@ -26,7 +26,15 @@ func launchCurl(t *testing.T, body string) {
 // gatewayProfile writes one gateway profile with no saved model.
 func gatewayProfile(t *testing.T, name, conf string) (state, profiles string) {
 	t.Helper()
-	state, profiles = t.TempDir(), t.TempDir()
+	return gatewayProfileIn(t, t.TempDir(), name, conf)
+}
+
+// gatewayProfileIn writes the same profile with its state and profile dirs
+// under parent, so a test can name part of the path the launch will print.
+func gatewayProfileIn(t *testing.T, parent, name, conf string) (state, profiles string) {
+	t.Helper()
+	state, profiles = filepath.Join(parent, "state"), filepath.Join(parent, "profiles")
+	os.MkdirAll(state, 0o755)
 	os.MkdirAll(filepath.Join(profiles, name), 0o755)
 	if err := os.WriteFile(filepath.Join(state, name+".conf"), []byte(conf), 0o600); err != nil {
 		t.Fatal(err)
@@ -228,13 +236,39 @@ func TestRunProbeSkipsALaunchThatOpensNoSessionAndHidesTheURLsCredential(t *test
 		t.Fatalf("a --help launch asked the gateway %d time(s)", asked)
 	}
 
+	// The password must be a spelling no OS-issued path can carry: Go builds
+	// its temp-dir suffix from a uint32 rendered in base 10, so a digits-only
+	// password could match the launch's own Log path under this test's
+	// t.TempDir() home and redden the pass on its own evidence (GH-1084, CI of
+	// 3aedaa51 on macOS). Letters put the whole password out of that reach,
+	// so a real leak still fails.
 	launchCurl(t, "printf '%s\\n' 'curl: (7) Failed to connect to 127.0.0.1 port 9: Connection refused' >&2; exit 7")
-	state, profiles = gatewayProfile(t, "gwpw", "type=apikey\nbase_url=http://alice:2024/ss@127.0.0.1:9\napi_key=k")
+	state, profiles = gatewayProfile(t, "gwpw", "type=apikey\nbase_url=http://alice:pw2024k/ss@127.0.0.1:9\napi_key=k")
 	libexec, _ = coreCalls(t)
 	_, out := launchAs(t, false, state, profiles, libexec, "gwpw", []string{"--model", "m", "-p", "hi"})
-	if !strings.Contains(out, "connection refused: 127.0.0.1 port 9") || strings.Contains(out, "alice") || strings.Contains(out, "2024") {
+	if !strings.Contains(out, "connection refused: 127.0.0.1 port 9") || strings.Contains(out, "alice") || strings.Contains(out, "pw2024k") {
 		t.Fatalf("the cause must name the redacted host only:\n%s", out)
 	}
+
+	// GH-1084: the refusal ends with the adapter's `Log:` path, built from the
+	// state dir the test hands the launcher, so the credential-absence assert
+	// reads the test's own paths. Plant the state under a dir named for the
+	// password's digits: the refusal must still name the redacted host only.
+	// With the digits-only password this block is red at 3aedaa51, matching
+	// the planted `2024` in its own Log line; the letter in `pw2024k` is what
+	// a digits-only OS or planted path can never carry.
+	t.Run("a planted path segment carrying the password's digits", func(t *testing.T) {
+		planted := filepath.Join(t.TempDir(), "2024")
+		state, profiles := gatewayProfileIn(t, planted, "gwpw", "type=apikey\nbase_url=http://alice:pw2024k/ss@127.0.0.1:9\napi_key=k")
+		libexec, _ := coreCalls(t)
+		_, out := launchAs(t, false, state, profiles, libexec, "gwpw", []string{"--model", "m", "-p", "hi"})
+		if !strings.Contains(out, "Log: "+planted) {
+			t.Fatalf("the refusal must carry the planted path for this to prove anything:\n%s", out)
+		}
+		if !strings.Contains(out, "connection refused: 127.0.0.1 port 9") || strings.Contains(out, "alice") || strings.Contains(out, "pw2024k") {
+			t.Fatalf("a planted path may not change the cause or leak the credential:\n%s", out)
+		}
+	})
 }
 
 // A key Claude Code was told to refuse stops the launch before any request
