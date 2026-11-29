@@ -552,7 +552,13 @@ func (l *launcher) runLaunch(p *launchPlan) (*relayNext, int) {
 				// route never speaks the pass ends naming it, in the class a caller
 				// can tell from a crash — never with the picker's config message.
 				if !l.awaitListing(name, base, key) {
-					l.err(listingFailureWhy(name, profile.RedactURL(base), 0, p.reachWhy))
+					// GH-1079: when the probe already named this pass's cause, the
+					// wait's ending says it once more for the same outage — the
+					// sentence twice for one silence. A cause nobody named yet
+					// (no probe, a probe that stayed silent) is named here.
+					if p.reachWhy == "" {
+						l.err(listingFailureWhy(name, profile.RedactURL(base), 0, p.reachWhy))
+					}
 					fmt.Fprintf(os.Stderr, "  Check the route: ccmorph doctor %s\n", name)
 					return nil, util.RCGatewayDown
 				}
@@ -581,7 +587,7 @@ func (l *launcher) runLaunch(p *launchPlan) (*relayNext, int) {
 				if !ok {
 					return nil, 1
 				}
-				if !l.adapterStart(name, model) {
+				if !l.adapterStart(name, model, p.reachWhy) {
 					return fail()
 				}
 			}
@@ -1933,7 +1939,15 @@ func (l *launcher) adapterModel(name string, penv []string, explicit, defaultMod
 	return resolved, true
 }
 
-func (l *launcher) adapterStart(name, model string) bool {
+// adapterStart brings up the profile's adapter and waits for readiness.
+// reachWhy is the cause the launch's reach probe already named for this pass,
+// if it named one; a non-empty value means the cause is on screen already, so
+// a bare adapter death must not re-probe and say the identical sentence again
+// under its own line (GH-1079): the probe named it, the death adds only the
+// route check. An empty reachWhy (no probe ran — the direct --adapter-start
+// stage, or a route the probe stays silent about) leaves the #286 plain words
+// to the re-probe, as they were.
+func (l *launcher) adapterStart(name, model, reachWhy string) bool {
 	bin := filepath.Join(l.libexec, "ccmorph-core")
 	if fi, err := os.Stat(bin); err != nil || fi.Mode().Perm()&0o111 == 0 {
 		l.err("profile '" + name + "' needs an adapter but " + bin + " is not executable")
@@ -1947,10 +1961,13 @@ func (l *launcher) adapterStart(name, model string) bool {
 		// that repairs it — is the whole message: the route checks would repeat
 		// the cause and name a command that disagrees with it (#374). A bare
 		// death or a timeout still gets plain words first when the cause is the
-		// route itself (#286), then the one command that diagnoses the route.
+		// route itself (#286), then the one command that diagnoses the route —
+		// unless the reach probe already said those words this pass (GH-1079).
 		if !sa.Refused {
-			if why := l.routeRefusal(name); why != "" {
-				fmt.Fprintln(os.Stderr, "  "+why+".")
+			if reachWhy == "" {
+				if why := l.routeRefusal(name); why != "" {
+					fmt.Fprintln(os.Stderr, "  "+why+".")
+				}
 			}
 			fmt.Fprintln(os.Stderr, "  Check the route: ccmorph doctor "+name)
 		}

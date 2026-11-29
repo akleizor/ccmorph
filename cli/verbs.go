@@ -449,12 +449,28 @@ func (l *launcher) use(args []string) int {
 	if !ok || !l.setupDir(name, f["type"], liveSilent) {
 		return 1
 	}
+	if l.activeHolds(name) {
+		fmt.Println("Already on " + l.bold + name + l.reset + " — nothing changed")
+		return 0
+	}
 	if err := atomicWrite(filepath.Join(l.dir, "active"), name+"\n"); err != nil {
 		l.err("could not set default profile")
 		return 1
 	}
 	fmt.Println(l.accent + "Default set" + l.reset + " to " + l.bold + name + l.reset)
 	return 0
+}
+
+// activeHolds reports, silently, whether active is already a regular 0600
+// file holding exactly name+"\n", so use need not rewrite it (GH-1079).
+func (l *launcher) activeHolds(name string) bool {
+	f := filepath.Join(l.dir, "active")
+	fi, err := os.Lstat(f)
+	if err != nil || !fi.Mode().IsRegular() || fi.Mode().Perm() != 0o600 {
+		return false
+	}
+	b, err := os.ReadFile(f)
+	return err == nil && string(b) == name+"\n"
 }
 
 // atomicWrite is _ccm_atomic_write_unlocked: a 0600 temp beside the target, renamed over it.

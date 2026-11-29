@@ -148,6 +148,18 @@ def test_use_sets_the_default_and_bare_use_reports_it(box):
     assert done.stdout == 'Default set to tok\n', done.stdout
     assert box.active == 'tok'
     assert box.run('use').stdout.strip() == 'tok'
+    # GH-1079: using the profile that is already the default says what happened:
+    # nothing changed. The setter's sentence would report a change this run
+    # never made; the answer follows hop's established same-target words.
+    active_file = box.state / 'active'
+    st = active_file.stat()
+    same = box.run('use', 'tok')
+    assert same.returncode == 0, same.stderr
+    assert same.stdout == 'Already on tok — nothing changed\n', same.stdout
+    assert 'Default set' not in same.stdout
+    assert box.active == 'tok'
+    after = active_file.stat()
+    assert (after.st_ino, after.st_mtime_ns) == (st.st_ino, st.st_mtime_ns)
 
 
 def test_use_refuses_an_unknown_or_invalid_profile_and_keeps_the_default(box):
@@ -158,6 +170,47 @@ def test_use_refuses_an_unknown_or_invalid_profile_and_keeps_the_default(box):
     bad = box.run('use', 'bad/name')
     assert bad.returncode != 0 and 'invalid profile name' in bad.stderr
     assert box.active == 'work'
+
+    # An existing default may have been edited since it was selected. A
+    # no-op must still report the config error, not claim success.
+    box.conf('work', 'type=sub\nnoequals\n')
+    malformed = box.run('use', 'work')
+    assert malformed.returncode == 1, malformed.stdout
+    assert 'malformed config' in malformed.stderr, malformed.stderr
+    assert malformed.stdout == ''
+    assert box.active == 'work'
+
+    box.conf('work', 'type=sub\nemail=w@example.com\n')
+    (box.state / 'profiles' / 'work' / '.claude.json').write_text('{')
+    broken_home = box.run('use', 'work')
+    assert broken_home.returncode == 1, broken_home.stdout
+    assert "profile setup failed for 'work'" in broken_home.stderr, broken_home.stderr
+    assert broken_home.stdout == ''
+    assert box.active == 'work'
+
+
+def test_use_over_an_empty_default_sets_it_without_an_error_gh_1079(box):
+    seed(box)
+    (box.state / 'active').write_text('')
+    result = box.run('use', 'work')
+    assert result.returncode == 0, result.stderr
+    assert result.stdout == 'Default set to work\n'
+    assert 'invalid active profile' not in result.stderr
+    assert box.active == 'work'
+
+
+@pytest.mark.parametrize('contents', ['TOK\n', 'tok\n\n'])
+def test_use_rewrites_a_noncanonical_default_gh_1079(box, contents):
+    seed(box)
+    selected = box.run('use', 'tok')
+    assert selected.returncode == 0, selected.stderr
+    active = box.state / 'active'
+    active.write_text(contents)
+    result = box.run('use', 'tok')
+    assert result.returncode == 0, result.stderr
+    assert result.stdout == 'Default set to tok\n'
+    assert active.read_text() == 'tok\n'
+    assert active.stat().st_mode & 0o777 == 0o600
 
 
 @pytest.mark.parametrize('verb', ['use', 'rm', 'run'])
@@ -525,6 +578,22 @@ def test_login_for_an_api_key_profile_records_the_approval_again(box):
     assert out.returncode == 0, out.stderr
     doc = json.loads((box.state / 'profiles' / 'gw' / '.claude.json').read_text())
     assert doc['customApiKeyResponses']['approved'] == [key[-20:]], doc
+    # GH-1079: nothing had ever been refused here — the walk's fresh profile was
+    # only asked for the key once — so the sentence follows what the key did:
+    # it will be used, and "again" (an earlier refusal) is not claimed.
+    assert out.stdout == ("Claude Code will use the API key of 'gw'. "
+                          'Start it: ccmorph run gw\n'), out.stdout
+    # A key that WAS refused is what "again" belongs to: refuse it, and the
+    # same command restores it, saying so.
+    doc['customApiKeyResponses'] = {'approved': [], 'rejected': [key[-20:]]}
+    (box.state / 'profiles' / 'gw' / '.claude.json').write_text(json.dumps(doc))
+    back = box.run('login', 'gw')
+    assert back.returncode == 0, back.stderr
+    assert back.stdout == ("Claude Code will use the API key of 'gw' again. "
+                           'Start it: ccmorph run gw\n'), back.stdout
+    doc = json.loads((box.state / 'profiles' / 'gw' / '.claude.json').read_text())
+    assert doc['customApiKeyResponses']['approved'] == [key[-20:]], doc
+    assert doc['customApiKeyResponses']['rejected'] == [], doc
     # login still refuses what it cannot serve: a token profile has no sign-in
     # to renew, so the refusal names the command that replaces its credential.
     bad = box.run('login', 'tok')

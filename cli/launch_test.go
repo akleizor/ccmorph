@@ -2124,7 +2124,7 @@ func TestAnAdapterRefusalStandsAlone(t *testing.T) { // issue #374
 			saved := os.Stderr
 			os.Stderr = w
 			l := &launcher{dir: state, profileDirs: profiles, libexec: libexec, launcherPID: os.Getpid()}
-			ok := l.adapterStart("gw374b", "")
+			ok := l.adapterStart("gw374b", "", "")
 			w.Close()
 			os.Stderr = saved
 			outB, _ := io.ReadAll(r)
@@ -2145,6 +2145,33 @@ func TestAnAdapterRefusalStandsAlone(t *testing.T) { // issue #374
 				}
 			} else if !strings.Contains(out, "Check the route: ccmorph doctor gw374b") {
 				t.Fatalf("a bare death still names the route check, got: %s", out)
+			}
+		})
+	}
+}
+
+func TestAdapterStartNamesTheRouteCauseOnlyWhenNoProbeDid(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
+	launchCurl(t, "printf '%s\\n' 'curl: (7) Failed to connect to 127.0.0.1 port 9: Connection refused' >&2; exit 7")
+	for _, tc := range []struct {
+		name, reachWhy string
+		wantCount      int
+	}{
+		{"no earlier cause", "", 1},
+		{"cause already named", "could not reach 'http://127.0.0.1:9' — connection refused: 127.0.0.1 port 9", 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			state, profiles := gatewayProfile(t, "gw374b", "type=apikey\nbase_url=http://127.0.0.1:9\napi_key=k")
+			libexec := t.TempDir()
+			body := "#!/bin/sh\nprintf '%s\\n' 'ccmorph: gw374b: adapter exited before readiness; session not started.' >&2\nexit 1\n"
+			if err := os.WriteFile(filepath.Join(libexec, "ccmorph-core"), []byte(body), 0o755); err != nil {
+				t.Fatal(err)
+			}
+			l := &launcher{dir: state, profileDirs: profiles, libexec: libexec, launcherPID: os.Getpid()}
+			var ok bool
+			out := captureStderr(t, func() { ok = l.adapterStart("gw374b", "", tc.reachWhy) })
+			if ok || strings.Count(out, "could not reach") != tc.wantCount || !strings.Contains(out, "Check the route: ccmorph doctor gw374b") {
+				t.Fatalf("want failed start with %d route causes and a route check; ok=%v, stderr:\n%s", tc.wantCount, ok, out)
 			}
 		})
 	}
@@ -2751,11 +2778,41 @@ func TestARunOnAGatewayThatNeverAnswersExitsTheGatewayClass(t *testing.T) {
 		if !strings.Contains(out, "could not reach") || !strings.Contains(out, "ccmorph doctor gw723") {
 			t.Fatalf("the failure must name the unreachable route and its check: %s", out)
 		}
+		// GH-1079: the wait's ending used to re-state the cause the probe had
+		// already named — the same sentence twice for one outage. The probe
+		// names it once; the wait keeps its own line and the route check.
+		if n := strings.Count(out, "could not reach"); n != 1 {
+			t.Fatalf("the reach cause appears %d times, want once: %s", n, out)
+		}
 		if !strings.Contains(out, "Waiting for 'gw723' gateway") {
 			t.Fatalf("the pass must wait on the listing before giving up on it: %s", out)
 		}
 		if b, _ := os.ReadFile(log); adapterStarted(string(b)) || strings.Contains(string(b), "--\n") {
 			t.Fatalf("the launch reached the route or claude despite the outage:\n%s", b)
+		}
+	})
+}
+
+func TestListingWaitNamesTheCauseWhenTheReachProbeStayedSilent(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		t.Setenv("HOME", t.TempDir())
+		launchCurl(t, "exit 7")
+		state, profiles := gatewayProfile(t, "gw723", "type=apikey\nbase_url=http://127.0.0.1:9\nexcluded_models=blocked\napi_key=k")
+		if err := os.WriteFile(filepath.Join(profiles, "gw723", ".claude.json"), []byte(`{"additionalModelOptionsCache":[]}`), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		l := &launcher{dir: state, profileDirs: profiles, libexec: t.TempDir(), memo: map[string]string{}}
+		// Start the process half with no earlier reach cause, as when the
+		// first probe could not classify the failure.
+		plan := &launchPlan{
+			name: "gw723", needsAdapter: true, opensSession: true,
+			penv: []string{"ANTHROPIC_BASE_URL=http://127.0.0.1:9", "ANTHROPIC_API_KEY=k"},
+		}
+		var rc int
+		out := captureStderr(t, func() { _, rc = l.runLaunch(plan) })
+		if rc != util.RCGatewayDown || strings.Count(out, "could not reach 'http://127.0.0.1:9' — no model list came back") != 1 ||
+			!strings.Contains(out, "Check the route: ccmorph doctor gw723") {
+			t.Fatalf("want the gateway exit class, one listing fallback cause, and the route check; rc=%d, stderr:\n%s", rc, out)
 		}
 	})
 }

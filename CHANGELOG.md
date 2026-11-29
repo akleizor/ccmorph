@@ -9,6 +9,10 @@
 
 ### Fixed
 
+- **`ccmorph use <profile>` on the profile that is already the default says nothing changed** (#1079): it answered `Default set to <p>`, reporting a set that never happened. It now gives hop's words for a same target — `Already on <p> — nothing changed` — and rewrites nothing.
+- **`ccmorph run` names a dead endpoint's reach cause once** (#1079): the reach probe said the cause in its own sentence, and when the launch then died — the adapter before readiness, or the picker's wait on the listing — the same sentence was said again under that failure's line. The failure keeps its own words, the route check and the log, but never re-states a cause the probe already named.
+- **`ccmorph login` on an API-key profile claims only the refusal that happened** (#1079): a key that was never refused still read "will use the API key of x again". "again" belongs to a key Claude Code actually refused; a key whose answer was merely waiting is said to be what it now is — the key Claude Code will use.
+- **`ccmorph set`'s save note is the one line that names the saved value** (#1079): on a shared terminal the bare value was written and erased before the note, so a recorder, a log or a slow terminal read an unrelated value line ahead of it. The note already carries the value, so a shared terminal never sees the bare line; a captured stdout still carries it alone for scripts.
 - `ccmorph hop` in a session that joined a shared adapter names its profile again and answers `Already on … — nothing changed` (#1022), even when the profile sets `env.CLAUDE_CONFIG_DIR`, and a subagent pick's shared adapter never replaces the profile the session itself runs on.
 
 ## v0.5.42 — 2026-11-28
