@@ -1,0 +1,46 @@
+[
+  {
+    "criterion": "A test using a generated curl stub cannot skip the warm: `launchCurl` (`cli/reach_test.go`) and `reachCurl` (`util/reach_test.go`) each put the guard line `[ \"${1:-}\" = --warm ] && exit 0` first in the stub they generate (right after the shebang, before reachCurl's recorder preamble) and run the stub through that guard once before returning — isolated `HOME`, empty stdin, output discarded, a non-zero warm status fails the test, and no `request` record or log line left behind. The probe never passes `--warm`, and argv-pattern stub bodies (e.g. `case \" $* \" in *' -f '*`) never see a warm run.",
+    "pass": false,
+    "evidence": "",
+    "edge_cases": [
+      "body that never exits on its own (`exec sleep 30`): the warm returns at once and never runs the body",
+      "recorder/log-writing body: after the warm the request record and log file do not exist",
+      "argv-pattern body: a real call with `-f` still records exactly as before the change",
+      "`--warm` appears in no non-test Go file (grep of product code is empty)"
+    ]
+  },
+  {
+    "criterion": "Both #1119 tests keep every assertion and pass: `TestReachGatewayStatusAsksTheDestinationTheLaunchAsks` is byte-identical to 9571dc3d; in `TestHopGatewaySendsItsCredentialsOnCurlStdin` the only change is in the instant-DNS-failure phase (after the silent phase's `.reswitch` check, before the third `launchCurl`): it resets `CCMORPH_REACH_BOUND` and `CCMORPH_REACH_PROGRESS` to \"\" and swaps the cli `reachGatewayStatus` seam for a wrapper that calls the real one with a nil progress func, restored by `t.Cleanup` — the #891 rule that a test about what an instant failure says holds the progress line back instead of racing a loaded scheduler. The first two phases and every existing assertion line are byte-identical.",
+    "pass": false,
+    "evidence": "",
+    "edge_cases": [
+      "`git diff 9571dc3d -- util/reach_test.go` touches only reachCurl and its doc, never the #1119 test body",
+      "`git diff be5e1cb -- cli/hop_test.go` adds lines only, all between the `.reswitch` check and the instant-phase `launchCurl`",
+      "silent phase still runs with BOUND 0.6 / PROGRESS 0.2 and the real progress func",
+      "the seam is restored after the test: later tests in package cli see `util.ReachGatewayStatus`",
+      "instant phase still asserts no `Checking`, `name not found: 10.0.0.5 port 8080`, `This session keeps running.`, `ccmorph doctor gwcurl` and no credential canary"
+    ]
+  },
+  {
+    "criterion": "Regression proof on this branch: (a) a curl exec delay is simulated by a scratch edit, never committed, that prefixes the instant-phase stub body with `sleep 0.5; ` — on be5e1cb's `cli/hop_test.go` the hop test fails at the instant phase (`Checking` printed), and on the fixed `cli/hop_test.go` it passes; both outputs are saved under `.hive/evidence/`; (b) after the fix, `go test -run TestHopGatewaySendsItsCredentialsOnCurlStdin -count=30 ./cli/` and `go test -run TestReachGatewayStatusAsksTheDestinationTheLaunchAsks -count=30 ./util/` are green on this branch idle and under 4×nproc CPU-burner load, outputs saved under `.hive/evidence/`; the merge gate reruns the same two commands on macOS before landing.",
+    "pass": false,
+    "evidence": "",
+    "edge_cases": [
+      "delay shorter than the old 0.2 s progress bound is not the case to prove; 0.5 s is past 0.2 s and inside the 0.6 s old bound, so the pre-fix failure is the progress line, not the bound",
+      "pre-fix delayed run fails with `instant DNS failure must refuse without progress`; post-fix delayed run passes",
+      "after the scratch runs, `git status --short cli/` is empty (the scratch edit is gone)",
+      "load runs: both commands 30/30 while 4×nproc busy loops run, burners killed afterwards"
+    ]
+  },
+  {
+    "criterion": "No product-code change: the branch diff against 9571dc3d names only `cli/reach_test.go`, `util/reach_test.go`, `cli/hop_test.go` and `.hive/` files; `util/reach.go`, `cli/hop.go` and `cli/run.go` are untouched; `reachCurlScript` is byte-exact and `warmCurl` and its call sites are unchanged.",
+    "pass": false,
+    "evidence": "",
+    "edge_cases": [
+      "`git diff --stat 9571dc3d -- ':!.hive'` lists exactly the three test files",
+      "`git diff 9571dc3d -- util/reach.go cli/hop.go cli/run.go` is empty",
+      "reachCurlScript and warmCurl lie outside every util/reach_test.go hunk"
+    ]
+  }
+]
