@@ -1374,6 +1374,108 @@ func TestReachGatewayStatusReadsTheFinalStatusOfACompletedBlock(t *testing.T) {
 	}
 }
 
+func TestReachGatewayStatusRequiresATunnelThroughAForwardProxy(t *testing.T) {
+	if _, err := exec.LookPath("curl"); err != nil {
+		t.Skip("curl is required")
+	}
+	for _, status := range []int{http.StatusForbidden, http.StatusProxyAuthRequired, http.StatusBadGateway, http.StatusGatewayTimeout} {
+		t.Run(strconv.Itoa(status), func(t *testing.T) {
+			noProxy(t)
+			t.Setenv("NO_PROXY", "")
+			t.Setenv("no_proxy", "")
+			t.Setenv("HOME", t.TempDir())
+			method := make(chan string, 1)
+			proxy := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				method <- r.Method
+				w.WriteHeader(status)
+			}))
+			defer proxy.Close()
+
+			for _, profileProxy := range []bool{true, false} {
+				via := proxy.URL
+				if !profileProxy {
+					t.Setenv("http_proxy", proxy.URL)
+					via = ""
+				}
+				v := ReachGatewayStatus("http://gateway.invalid", "k", via, nil, nil)
+				select {
+				case got := <-method:
+					if got != http.MethodConnect || v.Code != 0 {
+						t.Errorf("proxy got %s; verdict %+v; want CONNECT and no destination status", got, v)
+					}
+				default:
+					t.Fatal("curl never contacted the proxy")
+				}
+			}
+		})
+	}
+}
+
+func TestReachGatewayStatusReadsAResponseInsideTheTunnel(t *testing.T) {
+	if _, err := exec.LookPath("curl"); err != nil {
+		t.Skip("curl is required")
+	}
+	noProxy(t)
+	t.Setenv("NO_PROXY", "")
+	t.Setenv("no_proxy", "")
+	t.Setenv("HOME", t.TempDir())
+	proxy := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodConnect {
+			w.WriteHeader(http.StatusBadGateway)
+			return
+		}
+		conn, pipe, err := w.(http.Hijacker).Hijack()
+		if err != nil {
+			t.Error(err)
+			return
+		}
+		defer conn.Close()
+		conn.SetDeadline(time.Now().Add(5 * time.Second))
+		fmt.Fprint(pipe, "HTTP/1.1 200 Connection Established\r\n\r\n")
+		if err := pipe.Flush(); err != nil {
+			t.Error(err)
+			return
+		}
+		req, err := http.ReadRequest(pipe.Reader)
+		if err != nil {
+			t.Error(err)
+			return
+		}
+		defer req.Body.Close()
+		if req.URL.Path != "/v1/models" {
+			t.Errorf("tunneled request path = %q, want /v1/models", req.URL.Path)
+		}
+		fmt.Fprint(pipe, "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n")
+		if err := pipe.Flush(); err != nil {
+			t.Error(err)
+		}
+	}))
+	defer proxy.Close()
+	if v := ReachGatewayStatus("http://gateway.invalid", "k", proxy.URL, nil, nil); v.Code != 404 {
+		t.Fatalf("verdict %+v, want the tunneled response, not CONNECT's 200", v)
+	}
+}
+
+func TestReachGatewayStatusStreamsLargeHeaderBlocks(t *testing.T) {
+	noProxy(t)
+	for _, complete := range []bool{true, false} {
+		t.Run(strconv.FormatBool(complete), func(t *testing.T) {
+			body := `printf 'HTTP/1.1 103 Early Hints\r\n\r\nHTTP/1.1 200 OK\r\n'` + "\n" +
+				`awk 'BEGIN {for (i=0; i<90; i++) printf "X-Padding: %1000s\r\n", "x"}'`
+			want := 0
+			if complete {
+				body += "\nprintf '\\r\\n'"
+				want = 200
+			}
+			dir := reachCurlScript(t, body)
+			warmCurl(t, dir)
+			if v := ReachGatewayStatus("http://gateway.invalid", "k", "", nil, nil); v.Code != want {
+				t.Fatalf("large header block (complete=%v): verdict %+v, want status %d", complete, v, want)
+			}
+		})
+	}
+}
+
 // Everything else is unconfirmed, not answered: curl leaving 0 on nothing, a
 // status it complained about with no block in hand, bytes that are no header
 // block, a status line still in transit, an informational reply with no final

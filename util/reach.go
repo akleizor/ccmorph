@@ -311,7 +311,8 @@ type GatewayVerdict struct {
 
 // ReachGatewayStatus is the strict sibling of ReachListing for a caller that is
 // about to end something it cannot un-end: the same request, route,
-// timers, retry, progress and redaction as the launch's own question, but the
+// timers, retry, progress and redaction as the launch's own question. HTTP
+// proxies must establish a tunnel before any response can count. The
 // answer must be something the endpoint actually sent — a completed HTTP header
 // block whose final status line is read. The body is discarded, so a stalled
 // transfer cannot hide a status that arrived, and a status that arrived is kept
@@ -445,7 +446,9 @@ func reachDial(p reachProbe, connect, window time.Duration, retryAfter bool, pro
 		"--connect-timeout", seconds(connect), "--max-time", seconds(window)}
 	config := p.config
 	if p.strict {
-		args = append(args, "-o", os.DevNull)
+		// Forwarded HTTP responses do not identify their sender. Require a
+		// tunnel so a proxy's refusal cannot look like a destination response.
+		args = append(args, "--proxytunnel", "-o", os.DevNull)
 	}
 	if p.strict && strings.Contains(p.listing, "@") {
 		// The endpoint URL itself can carry credentials. Keep it off argv
@@ -515,7 +518,7 @@ func reachDial(p reachProbe, connect, window time.Duration, retryAfter bool, pro
 	// leaving 0, not the status curl -f complained about with no block in
 	// hand, not a byte of body.
 	if p.strict {
-		if code = got.finalStatus(); code != 0 {
+		if code = got.code; code != 0 {
 			return Reach{}, code, 0
 		}
 	} else {
@@ -559,82 +562,68 @@ func reachDial(p reachProbe, connect, window time.Duration, retryAfter bool, pro
 	return Reach{Why: why, Waited: why != "" && (exit == 28 || exit == -1)}, 0, again
 }
 
-// httpBlocks is curl's -D - stdout, read both ways the two probes need: every
-// byte is counted (one byte is an answer for the launch's own question, which
-// also sees the listing that follows the headers), and a bounded copy is kept so
-// a strict verdict can read a *completed* header block's status. The copy stops
-// at 64 KiB: curl's stdout is the gateway's, not a place to grow a buffer.
+// httpBlocks counts stdout for the launch probe. For a strict probe it
+// also tracks complete header blocks without buffering header values.
 type httpBlocks struct {
 	keep  bool
 	count int64
-	buf   []byte
+	code  int // last completed non-informational status
+
+	status     int // pending status; zero until the first line ends
+	inHeaders  bool
+	linePrefix [32]byte // enough for the HTTP version, status, and separator
+	prefixLen  int
+	lineLen    int
 }
-
-const httpBlocksKeep = 64 << 10
-
-// the two blank lines that close a header block: CRLF-terminated as HTTP spells
-// it, and a bare-LF one a hand-written stub may send.
-var (
-	crlfcrlf = []byte("\r\n\r\n")
-	lflf     = []byte("\n\n")
-)
 
 func (h *httpBlocks) Write(p []byte) (int, error) {
-	h.count += int64(len(p))
-	if free := httpBlocksKeep - int64(len(h.buf)); h.keep && free > 0 {
-		h.buf = append(h.buf, p[:min(int64(len(p)), free)]...)
+	n := len(p)
+	h.count += int64(n)
+	if !h.keep {
+		return n, nil
 	}
-	return len(p), nil
-}
-
-// finalStatus is the status of the last completed header block that is no
-// informational reply: a status line still in transit, a stray byte and a 1xx
-// answer are each no answer yet.
-func (h *httpBlocks) finalStatus() int {
-	code, rest := 0, h.buf
-	for {
-		block, more, ok := nextBlock(rest)
-		if !ok {
-			return code
+	for len(p) > 0 {
+		line, rest, ended := bytes.Cut(p, []byte("\n"))
+		// Beyond the prefix, only the distinction between an empty line
+		// and a header value matters, even across writes.
+		h.prefixLen += copy(h.linePrefix[h.prefixLen:], line)
+		h.lineLen = min(2, h.lineLen+len(line))
+		if !ended {
+			break
 		}
-		if n := statusLine(block); n != 0 && n/100 != 1 {
-			code = n
+		switch {
+		case !h.inHeaders:
+			h.status = statusLine(h.linePrefix[:h.prefixLen])
+			h.inHeaders = true
+		case h.lineLen == 0 || (h.lineLen == 1 && h.linePrefix[0] == '\r'):
+			if h.status >= 200 {
+				h.code = h.status
+			}
+			h.inHeaders = false
 		}
-		rest = more
+		h.prefixLen, h.lineLen = 0, 0
+		p = rest
 	}
+	return n, nil
 }
 
-// nextBlock cuts the first completed header block off b, ending at the blank
-// line that closes it, and says where the rest begins. A block with no blank
-// line yet is no block at all.
-func nextBlock(b []byte) (block, rest []byte, ok bool) {
-	crlf, lf := bytes.Index(b, crlfcrlf), bytes.Index(b, lflf)
-	switch {
-	case crlf < 0 && lf < 0:
-		return nil, nil, false
-	case crlf < 0:
-		return b[:lf], b[lf+2:], true
-	case lf < 0:
-		return b[:crlf], b[crlf+4:], true
-	case lf < crlf:
-		return b[:lf], b[lf+2:], true
-	}
-	return b[:crlf], b[crlf+4:], true
-}
-
-// statusLine is one header block's first line read for its status:
-// "HTTP/1.1 404 Not Found" is 404, and anything else — no status line, a
-// version with no room for one, a number that is not three digits — is no
-// status. A proxy's CONNECT reply never reaches here: the dial asks with
-// --suppress-connect-headers.
-func statusLine(block []byte) int {
-	line, _, _ := bytes.Cut(block, []byte("\n"))
-	fields := bytes.Fields(bytes.TrimRight(line, "\r"))
-	if len(fields) < 2 || !bytes.HasPrefix(fields[0], []byte("HTTP/")) || len(fields[1]) != 3 {
+func statusLine(line []byte) int {
+	fields := bytes.Fields(line)
+	if len(fields) < 2 || len(fields[1]) != 3 {
 		return 0
 	}
-	n, err := strconv.Atoi(string(fields[1]))
-	if err != nil || n < 100 || n > 599 {
+	switch string(fields[0]) {
+	case "HTTP/1.0", "HTTP/1.1", "HTTP/2", "HTTP/3":
+	default:
+		return 0
+	}
+	for _, digit := range fields[1] {
+		if digit < '0' || digit > '9' {
+			return 0
+		}
+	}
+	n, _ := strconv.Atoi(string(fields[1]))
+	if n < 100 || n > 599 {
 		return 0
 	}
 	return n

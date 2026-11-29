@@ -4879,7 +4879,9 @@ case $url in
         while [ ! -e "$CCMORPH_TEST_GATE_DIR/release" ] && [ "$i" -lt 600 ]; do
           i=$((i + 1)); sleep 0.01
         done
-        reach_200 ;;
+        printf 'HTTP/1.1 200 OK\r\n'
+        awk 'BEGIN {for (i=0; i<90; i++) printf "X-Padding: %1000s\r\n", "x"}'
+        printf '\r\n'; exit 0 ;;
     esac
     printf '%s' '{"object":"list","data":[{"id":"target-model"}]}'; exit 0 ;;
 esac
