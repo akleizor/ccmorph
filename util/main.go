@@ -29,6 +29,8 @@ func init() {
 		"normalize-plugin-index": normalizePluginIndexVerb,
 		"compinit-runs":          compinitRunsVerb,
 		"fpath-bound":            fpathBoundVerb,
+		"rc-conf":                rcConf,
+		"rc-probe":               rcProbe,
 	}
 	// The shapes a v0.4.6 launcher still execs on the on-disk core (#162).
 	for name, v := range v046Verbs {

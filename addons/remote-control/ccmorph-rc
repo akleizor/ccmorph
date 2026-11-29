@@ -174,6 +174,48 @@ def switch_edge(edges):
         raise CoreUnavailable("{} util rc-switch-edge: no count in {!r}".format(CORE, lines))
     return int(lines[0]), (json.loads(lines[1]) if len(lines) > 1 else None)
 
+
+def probe(pid):
+    """How the process at `pid` answers a liveness probe: "alive", "gone" or
+    "unknown" -- the core's util/proc.Probe, the one Go liveness rule, which
+    every caller below reads instead of spelling its own `os.kill(pid, 0)`.
+
+    "unknown" is a real answer, not a failure: a process this user may not
+    signal (EPERM), or a probe the OS refused for another reason. Each caller
+    says in its own words how it reads one; the probe does not decide for them
+    (ADR 0001). A core that cannot be asked at all raises CoreUnavailable, which
+    is the OSError every caller of a rule here already handles (#845)."""
+    return core_line("rc-probe", pid)
+
+
+def profile_fields(profile, *fields):
+    """The named fields of `profile`'s conf, read the way the launch reads it
+    (the core's profile.Read, whose syntax is profile.ParseConf), as a dict; a
+    field the conf does not carry is "".
+
+    This script's own reader took the first `key=` line and stripped the value,
+    so it read a conf the launch refuses -- a CR, a line without '=', a
+    duplicate key, a whitespace key -- as if it were fine, and could count a
+    profile the launch would not run as an account. The strict reader is the one
+    that decides now, and a conf it refuses is no field at all: the cause is
+    printed once and every field reads "", which is the answer this script's
+    callers already handle (GH-845: one damaged profile file must not end the
+    supervisor's tick, and must not take the launcher down either).
+
+    A secret is never asked for and the verb would refuse one: nothing here
+    needs api_key or token, and a value that left the core could reach a log or
+    a `ps` row."""
+    try:
+        lines = core_line("rc-conf", profile, *fields)
+    except CoreUnavailable as e:
+        # The refusal itself, named once per lookup, as the hand-rolled reader
+        # named an unreadable file. stderr is merged into rc-hosts.log, so the
+        # supervisor's own log carries it.
+        print("ccmorph-rc: {}".format(e), file=sys.stderr)
+        return {f: "" for f in fields}
+    read = dict(line.split("=", 1) for line in lines.splitlines() if "=" in line)
+    return {f: read.get(f, "") for f in fields}
+
 # Same state-root resolution as ccmorph-adapter; profile .conf files live here.
 STATE_ROOT = Path(os.environ.get("CCMORPH_STATE_DIR") or
                   Path(os.environ.get("XDG_CONFIG_HOME") or Path.home() / ".config") / "ccmorph")
@@ -348,27 +390,8 @@ def pinned_tiers(base) -> dict[str, str]:
             if k in MODEL_ENV and k.startswith("ANTHROPIC_DEFAULT_") and v}
 
 
-def profile_field(profile: str, field: str) -> str:
-    """One `field=value` from the profile's conf, or "" when the file is missing
-    or cannot be read as text. An unreadable (mode 000) or undecodable conf is no
-    field, not a crash: the hosts supervisor resolves its account through here at
-    every config reload, so one damaged profile file ended it every time and
-    launchd restarted it into the same crash (GH-845). The cause reaches the
-    supervisor's log (stderr is merged into rc-hosts.log) once per lookup."""
-    conf = STATE_ROOT / f"{profile}.conf"
-    try:
-        text = conf.read_text() if conf.exists() else ""
-    except (OSError, UnicodeDecodeError) as e:
-        print(f"ccmorph-rc: {conf}: unreadable ({e}); treating it as no {field}", file=sys.stderr)
-        return ""
-    for line in text.splitlines():
-        if line.startswith(field + "="):
-            return line.split("=", 1)[1].strip()
-    return ""
-
-
 def profile_type(profile: str) -> str:
-    return profile_field(profile, "type")
+    return profile_fields(profile, "type")["type"]
 
 
 def account_candidates() -> list[str]:
@@ -495,7 +518,7 @@ def start_adapter(route: str, parent: int, env: dict[str, str]) -> str:
     # --model, as a normal ccmorph launch passes it: the adapter then verifies one
     # (cached) model. Without it every launch re-probes the whole gateway inventory,
     # which overruns the adapter's 30s budget as soon as a few bridges start at once.
-    model = profile_field(route, "model")
+    model = profile_fields(route, "model")["model"]
     # The adapter outlives this command; an inherited stderr would hold the caller's
     # pipe open (`ccmorph-rc X --switch 2>&1 | tail` never returned), so it gets a log.
     (STATE / "logs").mkdir(parents=True, exist_ok=True)
@@ -573,9 +596,10 @@ def _retire(pid: int) -> None:
         except OSError:
             pass                          # cannot signal it: the probe below decides
         for _ in range(tries):
-            try:
-                os.kill(pid, 0)
-            except ProcessLookupError:
+            # "unknown" keeps waiting, as the bare probe's `except OSError: pass`
+            # did: a process this user cannot signal has not been proved gone, and
+            # the refusal below is the safe end of the wait (#595).
+            if probe(pid) == "gone":
                 return
             time.sleep(0.1)
     die(f"sidecar adapter {pid} will not exit; the switch is refused rather than doubled (issue #595)")
@@ -655,17 +679,15 @@ def _edge_gone(pid: int, started) -> bool:
     """Proof that the edge process `started` at `pid` is gone: no process holds the
     pid, or the one that does started at another moment. A start that merely cannot
     be read this once proves nothing, so the handoff of a live edge is never taken
-    away on it (REVIEW.md: a shared resource torn down on transient evidence)."""
+    away on it (REVIEW.md: a shared resource torn down on transient evidence).
+
+    Only "gone" is proof. "unknown" is not: the bare probe's `except OSError:
+    pass` already read it that way, and this function's whole job is to refuse
+    to act on evidence that is merely missing."""
     now = edge_started(pid)
     if now is not None:
         return now != started
-    try:
-        os.kill(pid, 0)
-    except ProcessLookupError:
-        return True
-    except OSError:
-        pass
-    return False
+    return probe(pid) == "gone"
 
 
 def _taker_replaced(path: Path, pid: int) -> bool:
@@ -701,13 +723,12 @@ def sweep_orphans(parent: Path) -> None:
             with suppress(OSError):
                 path.unlink()
             continue
-        try:
-            os.kill(int(pid), 0)
+        # Only a pid proved gone has its files swept. "unknown" keeps them, as
+        # the bare probe's `except PermissionError: continue` did: a file is
+        # removed on proof that its writer has ended, never on a probe this user
+        # was not allowed to make.
+        if probe(int(pid)) != "gone":
             continue
-        except PermissionError:
-            continue
-        except ProcessLookupError:
-            pass
         if path.is_dir():
             shutil.rmtree(path, ignore_errors=True)
         else:

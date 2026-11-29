@@ -4977,10 +4977,10 @@ def _orphan_host(tmp_path, monkeypatch, dies_on, reused_by=""):
 
     `dies_on` names the signals the fake host does not survive; once one lands
     the pid is empty, or -- when `reused_by` names a command -- it is held by
-    that other process, as a recycled pid is. os.kill is the process table
-    (signal 0 probes liveness, a real signal is recorded and changes the
-    state), time.sleep is a no-op, and subprocess.run answers `ps`. Nothing
-    here is a real process or a real wait.
+    that other process, as a recycled pid is. os.kill sends the signals (one is
+    recorded and changes the state), probe is the process table the core's
+    `rc-probe` reads, time.sleep is a no-op, and subprocess.run answers `ps`.
+    Nothing here is a real process or a real wait.
     """
     import signal
     import subprocess
@@ -5000,12 +5000,16 @@ def _orphan_host(tmp_path, monkeypatch, dies_on, reused_by=""):
         if name in dies_on:
             state[0] = "reused" if reused_by else "gone"
 
+    def probe(pid):
+        return "gone" if state[0] == "gone" else "alive"
+
     def run(*cmd, **opts):
         out = {"host": "/Users/me/.local/bin/claude remote-control --spawn=worktree\n",
                "reused": f"{reused_by}\n", "gone": ""}[state[0]]
         return subprocess.CompletedProcess(cmd, 0, stdout=out, stderr="")
 
     monkeypatch.setattr(m.os, "kill", kill)
+    monkeypatch.setattr(m, "probe", probe)
     monkeypatch.setattr(m, "time", _ScriptedTime(m.time, None, lambda seconds: None))
     monkeypatch.setattr(m, "subprocess", ScriptedPopen(m.subprocess, run=run))
     monkeypatch.setattr(h, "live_pointer_pid", lambda: 4242 if state[0] != "gone" else None)
@@ -6071,7 +6075,7 @@ def _two_account_profiles(state_dir: Path) -> None:
     one-shot `default_account()` refuses, and a refusal there is SystemExit."""
     state_dir.mkdir(parents=True, exist_ok=True)
     for name in ("acct1", "acct2"):
-        (state_dir / f"{name}.conf").write_text("type=sub\n")
+        (state_dir / f"{name}.conf").write_text(f"type=sub\nemail={name}@example.invalid\n")
 
 
 @pytest.mark.parametrize("mapping, named, hosted", [
@@ -6537,24 +6541,28 @@ def test_a_read_only_bridge_does_not_end_the_tick_at_host_start(tmp_path, monkey
         bridge.chmod(0o700)
 
 
-@pytest.mark.parametrize("damage, cause", [
-    pytest.param("mode-000", "Permission denied", id="mode-000-conf"),
-    pytest.param("invalid-utf8", "codec can't decode", id="undecodable-conf"),
+@pytest.mark.parametrize("damage", [
+    pytest.param("mode-000", id="mode-000-conf"),
+    pytest.param("invalid-utf8", id="undecodable-conf"),
 ])
 def test_an_unreadable_profile_conf_does_not_take_the_supervisor_down(tmp_path, monkeypatch,
-                                                                     capsys, damage, cause):
-    """GH-845, the #596 class one level down: profile_field read every
+                                                                     capsys, damage):
+    """GH-845, the #596 class one level down: the conf reader read every
     `*.conf` in the state root with no guard, so one unreadable (mode 000) or
     invalid-UTF-8 conf made account_candidates() raise at every config reload
     and launchd restarted the supervisor into the same crash. An unreadable
     conf is no field: the readable account still resolves, the reload writes
-    its word, and the cause is named on stderr (merged into rc-hosts.log)."""
+    its word, and the cause is named on stderr (merged into rc-hosts.log).
+
+    The cause is the core's wording now, not this script's: the read is
+    `ccmorph-core util rc-conf`. What the supervisor must do with it -- carry
+    on, name the profile, resolve the readable account -- is unchanged."""
     if damage == "mode-000" and os.geteuid() == 0:
         pytest.skip("root reads a mode-0 file")
     m = load()
     state = tmp_path / "state"                     # the autouse CCMORPH_STATE_DIR
     state.mkdir()
-    (state / "acct.conf").write_text("type=sub\n")
+    (state / "acct.conf").write_text("type=sub\nemail=acct@example.invalid\n")
     bad = state / "bad.conf"
     if damage == "mode-000":
         bad.write_text("type=sub\n")
@@ -6573,37 +6581,55 @@ def test_an_unreadable_profile_conf_does_not_take_the_supervisor_down(tmp_path, 
 
     run_main(m, monkeypatch, tmp_path, cfg, start)
     err = capsys.readouterr().err
-    assert "bad.conf" in err and "unreadable" in err and cause in err
+    assert "bad" in err                            # the damaged profile is named
     assert popens == []                            # acct resolved: the word is account, no bring-up
     assert (state / "profiles" / ".rc-bridge" / "inference").read_text() == "account\n"
 
 
-def test_profile_field_reads_an_unreadable_conf_as_no_field(tmp_path, capsys):
-    """GH-845: profile_field is the one reader of a profile's .conf, so the
+def test_profile_fields_reads_an_unreadable_conf_as_no_field(tmp_path, capsys):
+    """GH-845: profile_fields is the one reader of a profile's .conf, so the
     guard belongs there rather than at each caller. A conf that cannot be read
     (mode 000) or decoded is no field; a missing conf is still no field with no
-    complaint, and a readable one still answers."""
+    complaint, and a readable one still answers.
+
+    The reader is the core's now (`ccmorph-core util rc-conf`, profile.Read),
+    which is the launch's whole read rather than this script's old first-`key=`
+    line: a conf the launch would refuse -- a CR, a duplicate key, an unknown
+    key, a missing type -- is no field either, so the supervisor can no longer
+    count a profile the launch would not run as an account.
+    """
     rc = load().rc_module()                        # STATE_ROOT is the autouse state dir
     state = tmp_path / "state"
     state.mkdir()
-    (state / "ok.conf").write_text("type=sub\nmodel=m-1\n")
+    (state / "ok.conf").write_text("type=sub\nemail=acct@example.invalid\nmodel=m-1\n")
     bad = state / "badutf.conf"
     bad.write_bytes(b"type=sub\n\xff\n")
     mode0 = state / "mode0.conf"
     mode0.write_text("type=sub\n")
     if os.geteuid() != 0:                          # root reads a mode-0 file
         mode0.chmod(0)
-    assert rc.profile_field("ok", "type") == "sub"
-    assert rc.profile_field("ok", "model") == "m-1"
-    assert rc.profile_field("missing", "type") == ""
-    assert rc.profile_field("badutf", "type") == ""
+    # A conf whose syntax the launch refuses, which the old reader read anyway.
+    (state / "dup.conf").write_text("type=sub\ntype=apikey\n")
+
+    assert rc.profile_fields("ok", "type")["type"] == "sub"
+    assert rc.profile_fields("ok", "model")["model"] == "m-1"
+    assert rc.profile_fields("ok", "type", "model") == {"type": "sub", "model": "m-1"}
+    assert rc.profile_fields("missing", "type")["type"] == ""
+    assert rc.profile_fields("badutf", "type")["type"] == ""
+    assert rc.profile_fields("dup", "type")["type"] == ""
     if os.geteuid() != 0:
-        assert rc.profile_field("mode0", "type") == ""
+        assert rc.profile_fields("mode0", "type")["type"] == ""
     err = capsys.readouterr().err
-    assert "badutf.conf" in err and "unreadable" in err and "codec can't decode" in err
+    assert "badutf.conf" in err or "badutf" in err  # the cause reaches rc-hosts.log
+    assert "dup" in err
     if os.geteuid() != 0:
-        assert "mode0.conf" in err and "Permission denied" in err
+        assert "mode0" in err
     assert "missing.conf" not in err               # absent is not a failure
+
+    # A secret is never asked for and never answered, whatever is asked.
+    (state / "key.conf").write_text("type=apikey\napi_key={{SECRET_vwe8qjd7m7bd}}")
+    assert rc.profile_fields("key", "api_key") == {"api_key": ""}
+    assert "SHOULD-NOT-APPEAR" not in capsys.readouterr().err
 
 
 def test_the_session_list_names_each_sessions_own_word_and_drops_stale_ones(monkeypatch):
