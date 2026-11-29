@@ -1183,9 +1183,9 @@ prefix, not in ~/.local/bin. Remove it with Homebrew instead:
 Needs the install.sh that sits beside the library.`},
 	"probe": {"ccmorph probe [profile] [options]", `Look up each model's context window size, the most tokens one session can hold,
 in what the gateway publishes and in the model catalogue, and save the sizes for
-new sessions. Omit the profile to look up every API-key, proxy and provider
-profile. A model with no size found still works, at Claude Code's 200,000-token
-default. No inference request is made unless --allow-inference.
+new sessions. Omit the profile to look up every
+API-key and provider profile. A model with no size found still works, at Claude
+Code's 200,000-token default. No inference request is made unless --allow-inference.
 
 Options:
   -i                         Choose the profile from a list

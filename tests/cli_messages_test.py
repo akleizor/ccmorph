@@ -672,3 +672,14 @@ def test_run_without_claude_names_the_problem_and_the_path_it_searched(tmp_path)
     assert CLAUDE_MISSING in result.stderr, result.stderr
     assert f'PATH searched: {bindir}' in result.stderr, result.stderr
     assert 'command not found' not in result.stderr, result.stderr
+
+
+def test_help_probe_names_no_proxy_type_gh_1080(tmp_path):
+    # GH-1080: `proxy` is a legacy alias the add menu no longer offers, so the
+    # probe page's newcomer text names only the types the menu does offer.
+    out = subprocess.run([str(ROOT / "bin/ccmorph"), 'help', 'probe'],
+                         env={**os.environ, 'HOME': str(tmp_path / 'home'),
+                              'CCMORPH_LIB_DIR': str(ROOT / "lib"),
+                              'CCMORPH_STATE_DIR': str(tmp_path / 'state')},
+                         capture_output=True, text=True, timeout=HANG_TIMEOUT).stdout
+    assert 'API-key and provider profile' in out and 'proxy' not in out
