@@ -588,11 +588,15 @@ func TestResumeWorkerOwnsTheContinuationArgs(t *testing.T) {
 	hookEnv(t, true)
 	rec := t.TempDir()
 	fakeWorker(t, `printf '%s\n' "$@" >> `+rec+`/calls
-pwd >> `+rec+`/calls
+pwd -P >> `+rec+`/calls
 echo "task=$CCMORPH_TASK worker=$CCMORPH_ROUTER_WORKER deadline=$CCMORPH_DEADLINE" >> `+rec+`/calls
 echo "stdin=[$(cat)]" >> `+rec+`/calls`)
 	pick := &Option{Profile: "here", Model: "m1", Effort: "high"}
 	deadline := time.Now().Add(time.Hour)
+	recDir, err := filepath.EvalSymlinks(rec)
+	if err != nil {
+		t.Fatal(err)
+	}
 
 	cancelled, cancel := context.WithCancel(context.Background())
 	cancel()
@@ -628,7 +632,7 @@ echo "stdin=[$(cat)]" >> `+rec+`/calls`)
 		"--disable-slash-commands",
 		"--settings", `{"disableAllHooks":true}`,
 		"-p", continuationPrompt,
-	}, rec, "task=delegate-1 worker=1 deadline="+strconv.FormatInt(deadline.Unix(), 10), "stdin=[]")
+	}, recDir, "task=delegate-1 worker=1 deadline="+strconv.FormatInt(deadline.Unix(), 10), "stdin=[]")
 	if !slices.Equal(got, want) {
 		t.Fatalf("continuation argv, cwd, env and stdin\ngot:  %#v\nwant: %#v", got, want)
 	}
