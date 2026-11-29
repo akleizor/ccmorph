@@ -97,6 +97,50 @@ class _ScriptedTime:
         return getattr(self._real, name)
 
 
+class ScriptedPopen:
+    """`subprocess` as one loaded script sees it: the names a test scripts are its
+    stand-ins and every other name is the real module's.
+
+    A test that watches a script's spawns means that script's own children -- a
+    host under a pty, an adapter, a `ps`, a `--switch` -- and patched
+    `module.subprocess.Popen` (or `.run`) to see them. `module.subprocess` IS the
+    one stdlib module, so that patch reached every caller in the process, this
+    script's reads of rules among them: the add-on asks `ccmorph-core util rc-*`
+    for the edge rules it used to keep a second copy of, and those reads then
+    went to a stand-in written to answer for a host or a `ps`, which has neither
+    the answer nor the shape the caller reads. A test patches this onto the
+    script's own name for `subprocess`, the way _ScriptedTime is patched onto its
+    `time`, so each stand-in sees the calls the test is about and nothing else.
+
+    A rule read always reaches the real module: it is `<core> util rc-<verb>`,
+    the one shape a test never means by "watch this script's spawns". The core
+    binary is also the adapter and the CLI, so the words after it tell the two
+    apart -- a test that scripts `ccmorph-core cli get` still sees it."""
+
+    def __init__(self, real, popen=None, run=None):
+        self._real = real
+        if popen is not None:
+            self.Popen = self._scripted(popen, real.Popen)
+        if run is not None:
+            self.run = self._scripted(run, real.run)
+
+    @staticmethod
+    def _is_rule_read(cmd):
+        """`<core> util rc-<verb>`, whatever the core's path on this run is."""
+        if not cmd or isinstance(cmd, (str, bytes)):
+            return False
+        words = [str(c) for c in cmd]
+        return len(words) > 2 and words[1] == "util" and words[2].startswith("rc-")
+
+    def _scripted(self, fake, real):
+        def call(cmd, *a, **kw):
+            return (real if self._is_rule_read(cmd) else fake)(cmd, *a, **kw)
+        return call
+
+    def __getattr__(self, name):
+        return getattr(self._real, name)
+
+
 # The one sentence, with the one link, for a claude no PATH search can find
 # (#282). The installer, `ccmorph run` and `ccmorph doctor` print these same
 # bytes, so a missing Claude Code meets a person with one answer wherever it

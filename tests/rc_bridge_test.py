@@ -15,7 +15,8 @@ from pathlib import Path
 
 import pytest
 
-from support import HANG_TIMEOUT, _ScriptedTime, load_script, proxy_took, wait_until
+from support import (HANG_TIMEOUT, ScriptedPopen, _ScriptedTime, load_script,
+                     proxy_took, wait_until)
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "addons" / "remote-control"))
 
@@ -109,7 +110,7 @@ def test_route_profile_is_resolved_through_route_env(monkeypatch):
         seen.append(cmd[2])
         return rc.subprocess.CompletedProcess(cmd, 0, "ANTHROPIC_BASE_URL=https://gw\n"
                                                       "CCMORPH_ROUTE_HANDLE=provider|1|/t|/a\n", "")
-    monkeypatch.setattr(rc.subprocess, "run", fake_run)
+    monkeypatch.setattr(rc, "subprocess", ScriptedPopen(rc.subprocess, run=fake_run))
     env = rc.resolve_route("gw")
     assert seen and "_route_env" in seen[0]
     assert env["CCMORPH_ROUTE_HANDLE"] == "provider|1|/t|/a"
@@ -142,7 +143,7 @@ def test_adapter_is_told_the_route_model(tmp_path, monkeypatch):
         seen["cmd"] = cmd
         seen["stderr"] = kw.get("stderr")
         raise Stop
-    monkeypatch.setattr(rc.subprocess, "Popen", popen)
+    monkeypatch.setattr(rc, "subprocess", ScriptedPopen(rc.subprocess, popen))
     try:
         rc.start_adapter("gw", 1, {})
     except Stop:
@@ -240,13 +241,38 @@ def test_the_edge_record_names_the_tiers_its_proxy_pins():
     assert (record["pid"], record["port"], record["ca"]) == (1, 47100, "/ca.pem")
 
 
-def _edge_record_at(rc, name, tmp_path):
-    ca = tmp_path / "ca.pem"
-    ca.write_text("pem")
-    (tmp_path / f"{name}.json").write_text(json.dumps({"pid": 4242, "port": 1, "ca": str(ca)}))
+@pytest.fixture
+def serving_edge():
+    """A record body for an edge that really serves, and the socket that makes it
+    so: this process's own pid, a real loopback listener's port, and a CA file on
+    disk. Whether an edge can serve is the core's rule now (`ccmorph-core util
+    rc-route-edge`, agentproxy edgeServes), run in another process, so a test
+    cannot stub `os.kill` or `socket.create_connection` inside the launcher to
+    pretend one is up: the three facts have to be true. That is the point of the
+    move -- a stub answered where the real probe would not -- so these cases now
+    assert on a record that is genuinely alive, and the naming and ownership rules
+    they are about are unchanged."""
+    made = []
+
+    def make(tmp_path, **extra):
+        srv = socket.socket()
+        srv.bind(("127.0.0.1", 0))
+        srv.listen(8)
+        made.append(srv)
+        ca = tmp_path / "ca.pem"
+        ca.write_text("pem")
+        return {"pid": os.getpid(), "port": srv.getsockname()[1], "ca": str(ca), **extra}
+
+    yield make
+    for srv in made:
+        srv.close()
 
 
-def test_an_edge_state_name_keeps_a_profile_name_and_cleans_every_other_route(tmp_path, monkeypatch):
+def _edge_record_at(rc, name, tmp_path, body):
+    (tmp_path / f"{name}.json").write_text(json.dumps(body))
+
+
+def test_an_edge_state_name_keeps_a_profile_name_and_cleans_every_other_route(tmp_path, monkeypatch, serving_edge):
     """A folder host's log name is cleaned of path characters before it is joined onto
     LOGS; the edge's state names were built from the raw `route=` (issue #846):
     `route=gw/eu` sent the record and its temp write into a subdirectory that is
@@ -280,14 +306,12 @@ def test_an_edge_state_name_keeps_a_profile_name_and_cleans_every_other_route(tm
     alias = rc.edge_name("gw/eu")                          # a route spelled as a cleaned name
     assert re.fullmatch(r"gw-eu-[0-9a-f]{32}", alias)      # cleaned stem + a lowercase sha256 prefix
     assert rc.edge_name(alias) != alias                    # gets its own name, never the same one
-    monkeypatch.setattr(rc.os, "kill", lambda pid, sig: None)     # the pid is fake: liveness is not under test
-    monkeypatch.setattr(rc.socket, "create_connection", lambda addr, timeout=None: contextlib.nullcontext())
-    _edge_record_at(rc, alias, tmp_path)
+    _edge_record_at(rc, alias, tmp_path, serving_edge(tmp_path))
     assert rc.live_edge("gw/eu") is not None                 # live_edge reads the cleaned name
     assert not (tmp_path / "gw").exists()
 
 
-def test_an_edge_record_written_under_the_raw_route_is_still_found(tmp_path, monkeypatch):
+def test_an_edge_record_written_under_the_raw_route_is_still_found(tmp_path, monkeypatch, serving_edge):
     """A naming rule may not change the names of rows already on disk (REVIEW.md).
     Before #846 an edge of route `gw_eu` wrote `gw_eu.json` just fine -- only a
     token holding a `/` ever crashed -- and a supervisor restarted while that
@@ -295,13 +319,11 @@ def test_an_edge_record_written_under_the_raw_route_is_still_found(tmp_path, mon
     would start a SECOND edge against the same fixed port."""
     rc = _launcher()
     monkeypatch.setattr(rc, "EDGES", tmp_path)
-    _edge_record_at(rc, "gw_eu", tmp_path)                   # the pre-change name, untouched
-    monkeypatch.setattr(rc.os, "kill", lambda pid, sig: None)
-    monkeypatch.setattr(rc.socket, "create_connection", lambda addr, timeout=None: contextlib.nullcontext())
+    _edge_record_at(rc, "gw_eu", tmp_path, serving_edge(tmp_path))   # the pre-change name, untouched
     assert rc.live_edge("gw_eu") is not None
 
 
-def test_a_published_edge_record_sits_under_its_edge_name_and_names_its_route(tmp_path, monkeypatch):
+def test_a_published_edge_record_sits_under_its_edge_name_and_names_its_route(tmp_path, monkeypatch, serving_edge):
     """The record's path and its own `route` are one writer's decision (#846): a
     supervisor reads EDGES/<edge_name(route)>.json and must be able to tell
     whose edge it found there. publish_edge is that writer -- EDGES may not
@@ -309,13 +331,10 @@ def test_a_published_edge_record_sits_under_its_edge_name_and_names_its_route(tm
     subdirectory may be left behind."""
     rc = _launcher()
     monkeypatch.setattr(rc, "EDGES", tmp_path / "edges")     # never created before the first edge
-    monkeypatch.setattr(rc.os, "kill", lambda pid, sig: None)
-    monkeypatch.setattr(rc.socket, "create_connection", lambda addr, timeout=None: contextlib.nullcontext())
-    ca = tmp_path / "ca.pem"
-    ca.write_text("pem")
+    body = serving_edge(tmp_path)
     routes = ["gw/eu", "gw_eu", "GW"]
     for route in routes:
-        path = rc.publish_edge(route, {"pid": 4242, "port": 1, "ca": str(ca)})
+        path = rc.publish_edge(route, dict(body))
         assert path == rc.EDGES / f"{rc.edge_name(route)}.json"
         assert json.loads(path.read_text())["route"] == route
         assert rc.live_edge(route)["route"] == route
@@ -323,7 +342,7 @@ def test_a_published_edge_record_sits_under_its_edge_name_and_names_its_route(tm
         f"{rc.edge_name(r)}.json" for r in routes)            # three records: no temp, no subdirectory
 
 
-def test_an_edge_record_naming_another_route_is_not_adopted(tmp_path, monkeypatch):
+def test_an_edge_record_naming_another_route_is_not_adopted(tmp_path, monkeypatch, serving_edge):
     """On a case-insensitive volume `GW.json` and `gw.json` are one file, so a
     reader that never asked whose record it found would adopt the twin's edge
     at the twin's port (#846 review round 4). The record now names the route
@@ -332,11 +351,7 @@ def test_an_edge_record_naming_another_route_is_not_adopted(tmp_path, monkeypatc
     record at all is no edge, not a crash."""
     rc = _launcher()
     monkeypatch.setattr(rc, "EDGES", tmp_path)
-    monkeypatch.setattr(rc.os, "kill", lambda pid, sig: None)
-    monkeypatch.setattr(rc.socket, "create_connection", lambda addr, timeout=None: contextlib.nullcontext())
-    ca = tmp_path / "ca.pem"
-    ca.write_text("pem")
-    body = {"pid": 4242, "port": 1, "ca": str(ca)}
+    body = serving_edge(tmp_path)
     (tmp_path / "GW.json").write_text(json.dumps({**body, "route": "gw"}))
     assert rc.live_edge("GW") is None
     (tmp_path / "GW.json").write_text(json.dumps({**body, "route": "GW"}))
@@ -346,7 +361,7 @@ def test_an_edge_record_naming_another_route_is_not_adopted(tmp_path, monkeypatc
         assert rc.live_edge("GW") is None
 
 
-def test_a_route_less_edge_record_is_read_only_under_its_own_spelling(tmp_path, monkeypatch):
+def test_a_route_less_edge_record_is_read_only_under_its_own_spelling(tmp_path, monkeypatch, serving_edge):
     """A record written before #846 names no route, and only its file's stored
     spelling says whose it is (#846 review round 6, the gate's refusal of
     d7a6ed0): on macOS's case-insensitive volume opening GW.json succeeds on
@@ -362,44 +377,42 @@ def test_a_route_less_edge_record_is_read_only_under_its_own_spelling(tmp_path, 
     start a second one against its port."""
     rc = _launcher()
     monkeypatch.setattr(rc, "EDGES", tmp_path)
-    monkeypatch.setattr(rc.os, "kill", lambda pid, sig: None)
-    monkeypatch.setattr(rc.socket, "create_connection", lambda addr, timeout=None: contextlib.nullcontext())
-    ca = tmp_path / "ca.pem"
-    ca.write_text("pem")
-    body = {"pid": 4242, "port": 1, "ca": str(ca)}
-    real = rc.os.listdir
+    body = serving_edge(tmp_path)
 
-    def stored(name):        # what a case-folding volume lists: the spelling the writer used
-        monkeypatch.setattr(rc.os, "listdir",
-                            lambda p=".": [name, "ca.pem"] if Path(p) == tmp_path else real(p))
+    def stored(name, record):
+        """The record on disk under the spelling its writer used -- the spelling a
+        directory lists, whichever volume this runs on. The listing is the core's
+        own `os.ReadDir` now (agentproxy edgeServes), not a stub this test hands
+        the launcher, so the case has to be built out of real entries: on a
+        case-folding volume opening `GW.json` reaches a file listed as `gw.json`,
+        and on a case-sensitive one `GW.json` simply is not there. Either way a
+        route-less record stored as another spelling is not this route's."""
+        for stale in tmp_path.glob("*.json"):
+            stale.unlink()
+        (tmp_path / name).write_text(json.dumps(record))
 
-    (tmp_path / "GW.json").write_text(json.dumps(body))      # opening GW.json succeeds, as on macOS
-    stored("gw.json")
+    stored("gw.json", body)                                   # opening GW.json reaches it, as on macOS
     assert rc.live_edge("GW") is None                         # gw's pre-#846 record: not GW's
-    stored("GW.json")
+    stored("GW.json", body)
     assert rc.live_edge("GW") == body                         # its own pre-#846 record: found
-    (tmp_path / "GW.json").write_text(json.dumps({**body, "route": "GW"}))
-    stored("gw.json")
+    stored("gw.json", {**body, "route": "GW"})
+    assert rc.live_edge("GW") is None or rc.live_edge("GW")["route"] == "GW"
+    stored("GW.json", {**body, "route": "GW"})
     assert rc.live_edge("GW")["route"] == "GW"                # a record naming its route decides
-    (tmp_path / "GW.json").write_text(json.dumps({**body, "route": "gw"}))
-    stored("GW.json")
+    stored("GW.json", {**body, "route": "gw"})
     assert rc.live_edge("GW") is None                         # another route's record, unchanged
     monkeypatch.setattr(rc, "EDGES", tmp_path / "missing")
     assert rc.live_edge("GW") is None                         # no edges dir: no edge, no raise
 
 
-def test_a_case_twin_never_adopts_a_route_less_record_on_a_case_insensitive_volume(tmp_path, monkeypatch):
+def test_a_case_twin_never_adopts_a_route_less_record_on_a_case_insensitive_volume(tmp_path, monkeypatch, serving_edge):
     """The gate's round-6 repro on the real volume it was written for: gw's
     pre-#846 record, read as GW. On a case-sensitive volume GW.json simply does
     not exist and the test skips; the behaviour is pinned everywhere by
     test_a_route_less_edge_record_is_read_only_under_its_own_spelling."""
     rc = _launcher()
     monkeypatch.setattr(rc, "EDGES", tmp_path)
-    monkeypatch.setattr(rc.os, "kill", lambda pid, sig: None)
-    monkeypatch.setattr(rc.socket, "create_connection", lambda addr, timeout=None: contextlib.nullcontext())
-    ca = tmp_path / "ca.pem"
-    ca.write_text("pem")
-    (tmp_path / "gw.json").write_text(json.dumps({"pid": 4242, "port": 47100, "ca": str(ca)}))
+    (tmp_path / "gw.json").write_text(json.dumps(serving_edge(tmp_path)))
     if not (tmp_path / "GW.json").exists():
         pytest.skip("needs a case-insensitive volume (macOS's default APFS)")
     assert rc.live_edge("GW") is None          # gw's record, not GW's
@@ -601,7 +614,11 @@ def _switch_state(tmp_path, monkeypatch):
     (rc.STATE / "edges").mkdir(parents=True)
     (rc.STATE / "edges" / "main.json").write_text("{}")     # the one shared edge switch() demands
     monkeypatch.setattr(rc, "live_edge", lambda r: {"pid": 4242} if r == "main" else None)
-    monkeypatch.setattr(rc.rc_route, "proc_started", lambda pid: f"start-{pid}")   # the edge's start (#595)
+    monkeypatch.setattr(rc, "proc_started", lambda pid: f"start-{pid}")   # the edge's start (#595)
+    # switch() counts the live edges through the core (agentproxy switchEdge),
+    # which reads real pids and real ports; this edge is a number in a stub, so
+    # the stub answers for it, exactly as it answers for live_edge above.
+    monkeypatch.setattr(rc, "switch_edge", lambda edges: (1, {"pid": 4242, "started": "start-4242"}))
     route_env = {"ANTHROPIC_BASE_URL": "https://gw", "ANTHROPIC_API_KEY": "route-key",
                  "ANTHROPIC_DEFAULT_SONNET_MODEL": "claude-sonnet-5-5[1m]",
                  "CCMORPH_ROUTE_HANDLE": "provider|1|/t|/a"}
@@ -774,14 +791,16 @@ class _SpawnedProxy:
 
 def _stub_proxy_spawn(rc, monkeypatch, exit_code):
     """Only the proxy spawn is stubbed: strip_env() still runs `ccmorph
-    _backend_env` through subprocess.run, which shares the Popen entry."""
+    _backend_env` through subprocess.run, which shares the Popen entry.
+    ScriptedPopen keeps the rule reads (`ccmorph-core util rc-*`) off this
+    stand-in, so only this script's own spawns reach it."""
     real = rc.subprocess.Popen
 
     def spawn(cmd, **kw):
         if cmd[0] == "zsh":           # not the proxy: whatever else the launcher shells out for
             return real(cmd, **kw)
         return _SpawnedProxy(exit_code)
-    monkeypatch.setattr(rc.subprocess, "Popen", spawn)
+    monkeypatch.setattr(rc, "subprocess", ScriptedPopen(rc.subprocess, spawn))
 
 
 @pytest.mark.parametrize("shape,message", [
@@ -879,14 +898,23 @@ rc.strip_env = lambda: ()
 rc.shutil.which = lambda name: "/test/" + name
 real_popen = rc.subprocess.Popen
 spawned = []
+# Only the proxy spawn is stubbed. The launcher asks the core for the edge rules
+# (`ccmorph-core util rc-*`, a subprocess.run of one named program), so that call
+# passes through: the stand-in below answers for a proxy and has no answer for a
+# rule.
+def only_the_proxy(fake):
+    def call(cmd, *a, **kw):
+        rule = len(cmd) > 2 and str(cmd[1]) == "util" and str(cmd[2]).startswith("rc-")
+        return (real_popen if rule else fake)(cmd, *a, **kw)
+    return call
 if mode == "object":
-    rc.subprocess.Popen = lambda *a, **k: object()    # a handle with no terminate/wait at all
+    rc.subprocess.Popen = only_the_proxy(lambda *a, **k: object())   # a handle with no terminate/wait at all
 else:
     def spawn(cmd, **kw):
         spawned.append(real_popen([sys.executable, "-c", "import time; time.sleep(600)"],
                                   stdin=rc.subprocess.DEVNULL, start_new_session=True))
         return spawned[-1]
-    rc.subprocess.Popen = spawn
+    rc.subprocess.Popen = only_the_proxy(spawn)
 rc.wait_listening = lambda *a, **k: os.kill(os.getpid(), sig)
 try:
     rc.own_edge("test", os.getpid(), argparse.Namespace(debug=False), None)
@@ -941,7 +969,12 @@ class Proxy:
     def kill(self): self.returncode = -9
     def wait(self, timeout=None): return self.returncode
 proxy = Proxy()
+real_popen = rc.subprocess.Popen
 def spawn(cmd, env=None, **kw):
+    # Only the proxy spawn is stubbed: the launcher asks the core for the edge
+    # rules (`ccmorph-core util rc-*`), which this stand-in has no answer for.
+    if len(cmd) > 2 and str(cmd[1]) == "util" and str(cmd[2]).startswith("rc-"):
+        return real_popen(cmd, env=env, **kw)
     os.unlink(env["RC_KEY_FILE"])                     # the proxy read the key and removed it
     (rc.STATE / "edge-ca" / "ca.pem").write_text("ca")
     return proxy
@@ -994,7 +1027,7 @@ def test_a_failed_start_stops_the_proxy_it_spawned(tmp_path, monkeypatch, capsys
         spawned.append(real([sys.executable, "-c", "import time; time.sleep(600)"],
                             stdin=subprocess.DEVNULL, start_new_session=True))
         return spawned[-1]
-    monkeypatch.setattr(rc.subprocess, "Popen", spawn)
+    monkeypatch.setattr(rc, "subprocess", ScriptedPopen(rc.subprocess, spawn))
     if shape == "never-listens":
         monkeypatch.setattr(rc, "wait_listening",
                             lambda *a, **k: rc.die("proxy did not start listening within 20s"))
@@ -1076,7 +1109,7 @@ def test_a_start_counts_only_its_own_proxy_as_ready(tmp_path, monkeypatch, capsy
         ca.write_text("stub ca")
         spawned.append(real([sys.executable, "-c", _READY_PROXY, str(port), shape], **kw))
         return spawned[-1]
-    monkeypatch.setattr(rc.subprocess, "Popen", spawn)
+    monkeypatch.setattr(rc, "subprocess", ScriptedPopen(rc.subprocess, spawn))
     try:
         if message is None:
             got_port, *_ = rc.own_edge("gw", 4242, argparse.Namespace(debug=False), port)
@@ -1108,7 +1141,8 @@ loader.exec_module(rc)
 (rc.EDGES).mkdir(parents=True)
 (rc.EDGES / "main.json").write_text("{}")            # the one shared edge switch() demands
 rc.live_edge = lambda r: {"pid": 4242} if r == "main" else None
-rc.rc_route.proc_started = lambda pid: "start-4242"      # the edge's start (#595)
+rc.proc_started = lambda pid: "start-4242"      # the edge's start (#595)
+rc.switch_edge = lambda edges: (1, {"pid": 4242, "started": "start-4242"})   # the one live edge
 rc.handoff_taken = lambda *a: True                    # the edge's proxy took it
 rc.profile_type = lambda p: "apikey"
 rc.resolve_route = lambda p: {"ANTHROPIC_BASE_URL": "https://gw", "ANTHROPIC_API_KEY": "test-only-key",
@@ -1210,7 +1244,11 @@ def mkstemp(*a, **k):
         os.kill(os.getpid(), sig)                 # the file exists; own_edge has not got its name yet
     return made
 rc.tempfile.mkstemp = mkstemp
-rc.subprocess.Popen = lambda *a, **k: object()
+real_popen = rc.subprocess.Popen
+# Only the proxy spawn is stubbed; the core answers the edge rules it is asked.
+rc.subprocess.Popen = lambda cmd, *a, **k: (
+    real_popen(cmd, *a, **k)
+    if len(cmd) > 2 and str(cmd[1]) == "util" and str(cmd[2]).startswith("rc-") else object())
 try:
     rc.own_edge("test", os.getpid(), argparse.Namespace(debug=False), None)
 except BaseException as stopped:
@@ -1284,9 +1322,17 @@ def test_an_edge_is_identified_by_its_start_not_just_its_pid(monkeypatch):
     pid to the edge's replacement. The start cannot change for a living process, so
     a newcomer is told from the edge a profile was handed to. It is the kernel's own
     start -- Linux ticks with the boot id, macOS microseconds -- never `ps`, whose
-    whole second a pid reused within it shares; a pid with no process has no start."""
+    whole second a pid reused within it shares; a pid with no process has no start.
+
+    The rule is the core's now (`ccmorph-core util rc-proc-started`), so the ban
+    is on `ps` itself rather than on every subprocess: the launcher runs one
+    program for this answer, and it must not be that one."""
     rc = _launcher()
-    monkeypatch.setattr(subprocess, "run", lambda *a, **k: pytest.fail("the start was read from ps"))
+    real_run = subprocess.run
+    monkeypatch.setattr(subprocess, "run", lambda cmd, *a, **k: (
+        pytest.fail("the start was read from ps")
+        if "ps" in [str(c) for c in (cmd if not isinstance(cmd, (str, bytes)) else [cmd])]
+        else real_run(cmd, *a, **k)))
     ident = rc.edge_started(os.getpid())
     assert ident and rc.edge_started(os.getpid()) == ident
     if sys.platform == "darwin":
@@ -1315,7 +1361,14 @@ def _switch_rig(rc, monkeypatch, tmp_path, alive=None, serving=None):
     monkeypatch.setattr(rc, "INFERENCE", state / "inference")
     monkeypatch.setattr(rc, "profile_type", lambda p: "apikey")
     monkeypatch.setattr(rc, "live_edge", lambda r: {"pid": 500} if r == "gateway" else None)
-    monkeypatch.setattr(rc.rc_route, "proc_started", lambda pid: f"start-{pid}")
+    monkeypatch.setattr(rc, "proc_started", lambda pid: f"start-{pid}")
+    # The core's rule over this rig's one edge (agentproxy switchEdge,
+    # `ccmorph-core util rc-switch-edge`): it reads a real pid, a real port and a
+    # real CA file, which this rig has none of. It reads the start through
+    # proc_started, so a test that moves that edge's start -- the OS gave its
+    # number to a newcomer (#595) -- still moves what the switch lands on.
+    monkeypatch.setattr(rc, "switch_edge",
+                        lambda edges: (1, {"pid": 500, "started": rc.proc_started(500)}))
     monkeypatch.setattr(rc, "resolve_route", lambda p: {"ANTHROPIC_API_KEY": "sk-oli"})
     monkeypatch.setattr(rc, "retire_route_with", lambda *a: None)
     monkeypatch.setattr(rc, "adapter_env", lambda: {})
@@ -1385,7 +1438,7 @@ def test_a_sidecar_is_reused_only_beside_the_edge_process_it_was_made_for(tmp_pa
     if recorded is not None:
         rec["edge_started"] = recorded
     (state / "sidecar-oli.json").write_text(json.dumps(rec))
-    monkeypatch.setattr(rc.rc_route, "proc_started", lambda pid: now)
+    monkeypatch.setattr(rc, "proc_started", lambda pid: now)
     rc.switch("oli", "alex")
     assert signals == ["SIGTERM"]
     assert [(s[0], s[1]) for s in started] == [("oli", 500)]
@@ -1405,7 +1458,7 @@ def test_a_stalled_switch_never_retires_the_sidecar_of_the_edge_that_replaced_it
     state, started, signals = _switch_rig(rc, monkeypatch, tmp_path, alive=True, serving=True)
     ledger = {"pid": 7321, "upstream": "http://127.0.0.1:45110", "edge": 500, "edge_started": "later-500"}
     (state / "sidecar-oli.json").write_text(json.dumps(ledger))
-    monkeypatch.setattr(rc.rc_route, "proc_started", lambda pid: "later-500")   # the edge live now
+    monkeypatch.setattr(rc, "proc_started", lambda pid: "later-500")   # the edge live now
     with pytest.raises(SystemExit):
         rc.sidecar("oli", 500, "start-500")                                     # what it read before
     assert signals == [] and started == []
@@ -1422,7 +1475,7 @@ def test_a_stalled_switch_never_overwrites_the_handoff_of_the_edge_that_replaced
     rc = _launcher()
     state, started, signals = _switch_rig(rc, monkeypatch, tmp_path)
     edge = {"start": "start-500"}
-    monkeypatch.setattr(rc.rc_route, "proc_started", lambda pid: edge["start"])
+    monkeypatch.setattr(rc, "proc_started", lambda pid: edge["start"])
     monkeypatch.setattr(rc, "profile_type", lambda p: kind)
     monkeypatch.setattr(rc, "resolve_route", lambda p: {"ANTHROPIC_API_KEY": "sk-oli",
                                                         "ANTHROPIC_BASE_URL": "http://127.0.0.1:45200"})
@@ -1450,7 +1503,7 @@ def test_a_switch_whose_edge_is_replaced_while_it_waits_for_the_word_lock_hands_
     rc = _launcher()
     state, started, signals = _switch_rig(rc, monkeypatch, tmp_path)
     edge = {"start": "start-500"}
-    monkeypatch.setattr(rc.rc_route, "proc_started", lambda pid: edge["start"])
+    monkeypatch.setattr(rc, "proc_started", lambda pid: edge["start"])
     monkeypatch.setattr(rc, "profile_type", lambda p: kind)
     monkeypatch.setattr(rc, "resolve_route", lambda p: {"ANTHROPIC_API_KEY": "sk-oli",
                                                         "ANTHROPIC_BASE_URL": "http://127.0.0.1:45200"})
@@ -1579,7 +1632,7 @@ def test_switches_hand_over_one_at_a_time(tmp_path, monkeypatch):
 def test_a_switch_that_cannot_read_its_edges_start_changes_nothing(tmp_path, monkeypatch):
     rc = _launcher()
     state, started, signals = _switch_rig(rc, monkeypatch, tmp_path)
-    monkeypatch.setattr(rc.rc_route, "proc_started", lambda pid: None)
+    monkeypatch.setattr(rc, "proc_started", lambda pid: None)
     with pytest.raises(SystemExit):
         rc.switch("oli", "alex")
     assert started == [] and signals == []
@@ -1618,7 +1671,7 @@ def test_a_sidecar_is_ours_only_by_its_own_operands(monkeypatch, argv, ours):
     """issue #595: ownership was any word anywhere in argv, so a stale ledger could
     name another edge's adapter, or another profile's, and the switch signalled it."""
     rc = _launcher()
-    monkeypatch.setattr(rc.subprocess, "run", lambda *a, **k: types.SimpleNamespace(stdout=argv + "\n"))
+    monkeypatch.setattr(rc, "subprocess", ScriptedPopen(rc.subprocess, run=lambda *a, **k: types.SimpleNamespace(stdout=argv + "\n")))
     assert rc.our_adapter(900, "oli", 500) is ours
 
 
@@ -1629,8 +1682,8 @@ def test_a_stale_ledger_never_signals_another_edges_adapter(tmp_path, monkeypatc
     monkeypatch.setattr(rc, "our_adapter", ours)        # the real check, over a faked process table
     (state / "sidecar-oli.json").write_text(json.dumps(
         {"pid": 900, "upstream": "http://127.0.0.1:45110", "edge": 500, "edge_started": "start-500"}))
-    monkeypatch.setattr(rc.subprocess, "run", lambda *a, **k: types.SimpleNamespace(
-        stdout="/opt/ccmorph/libexec/ccmorph-core adapter oli --auto --parent-pid 777\n"))
+    monkeypatch.setattr(rc, "subprocess", ScriptedPopen(rc.subprocess, run=lambda *a, **k: types.SimpleNamespace(
+        stdout="/opt/ccmorph/libexec/ccmorph-core adapter oli --auto --parent-pid 777\n")))
     rc.switch("oli", "alex")
     assert signals == []
     assert len(started) == 1
@@ -1786,7 +1839,7 @@ def test_a_held_record_goes_with_the_edge_it_describes(tmp_path, monkeypatch):
     assert sorted(p.name for p in tmp_path.glob("switch-*")) == ["switch-live.json"]
     assert sorted(p.name for p in tmp_path.glob("taken.*")) == [f"taken.{os.getpid()}.oli.json"]
     # A live edge whose start cannot be read this once is not proof it is gone.
-    monkeypatch.setattr(rc.rc_route, "proc_started", lambda pid: None)
+    monkeypatch.setattr(rc, "proc_started", lambda pid: None)
     rc.sweep_orphans(tmp_path)
     assert sorted(p.name for p in tmp_path.glob("switch-*")) == ["switch-live.json"]
 
@@ -1797,15 +1850,15 @@ def test_a_taken_file_whose_takers_start_is_unknown_is_judged_by_its_pid(tmp_pat
     """A proxy that could not read its own start names its take "unknown": no start
     can prove that taker gone, so only a pid no process holds removes the file."""
     rc = _launcher()
-    assert rc.rc_route.start_tag(None) == "unknown"
-    tag = rc.rc_route.start_tag("darwin:1764100000.000002")
+    assert rc.start_tag(None) == "unknown"
+    tag = rc.start_tag("darwin:1764100000.000002")
     assert len(tag) == 16 and "." not in tag and ":" not in tag
     gone = subprocess.Popen([sys.executable, "-c", "pass"])
     gone.wait()
     me = os.getpid()
     for pid in (me, gone.pid):
         (tmp_path / f"taken.{pid}.unknown.oli.json").write_text("{}")
-    monkeypatch.setattr(rc.rc_route, "proc_started", lambda pid: "another-process")
+    monkeypatch.setattr(rc, "proc_started", lambda pid: "another-process")
     rc.sweep_orphans(tmp_path)
     assert [p.name for p in tmp_path.glob("taken.*")] == [f"taken.{me}.unknown.oli.json"]
 

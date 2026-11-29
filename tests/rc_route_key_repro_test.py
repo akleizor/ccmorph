@@ -34,7 +34,11 @@ with tempfile.TemporaryDirectory() as root:
                           start_adapter=lambda *a: 'http://127.0.0.1:1',
                           wait_listening=lambda *a, **k: os.kill(os.getpid(), signal.SIGTERM))
                 rc['ADAPTER'] = rc['Path']('/bin/sh')   # any existing file: Popen below is stubbed
-                rc['subprocess'].Popen = lambda *a, **k: object()
+                real_popen = rc['subprocess'].Popen     # the core still answers the edge rules it is asked
+                rc['subprocess'].Popen = lambda cmd, *a, **k: (
+                    real_popen(cmd, *a, **k)
+                    if len(cmd) > 2 and str(cmd[1]) == 'util' and str(cmd[2]).startswith('rc-')
+                    else object())
             return stub_start_dependencies
         sys.settrace(stub_start_dependencies)
         runpy.run_path('addons/remote-control/ccmorph-rc', run_name='__main__')
@@ -70,8 +74,9 @@ with tempfile.TemporaryDirectory() as state:
               profile_type=lambda p: "apikey", adapter_env=lambda: {},
               resolve_route=lambda p: {"ANTHROPIC_API_KEY": "test-only-key"},
               retire_route_with=lambda *a: None, start_adapter=lambda *a: "http://127.0.0.1:1",
-              get_tiers=lambda p: None, handoff_taken=lambda *a: True)
-    rc["rc_route"].proc_started = lambda pid: "start-42"   # the edge is known by its start (#595)
+              get_tiers=lambda p: None, handoff_taken=lambda *a: True,
+              proc_started=lambda pid: "start-42",   # the edge is known by its start (#595)
+              switch_edge=lambda edges: (1, {"pid": 42, "started": "start-42"}))
     real_replace, real_path_replace = os.replace, Path.replace
     staged, resume = threading.Event(), threading.Event()
     errors = []

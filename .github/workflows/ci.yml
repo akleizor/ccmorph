@@ -154,7 +154,12 @@ jobs:
       - run: make shim
       - run: |
           python -m pip install pytest pytest-timeout "backports.zoneinfo; python_version < '3.9'"
-          python -m py_compile addons/remote-control/ccmorph-rc addons/remote-control/ccmorph-rc-hosts addons/remote-control/*.py
+          # Every Python file the add-on ships, however it is named: the two
+          # commands have no extension, and `addons/remote-control/*.py` matched
+          # nothing once the shared rules moved into the Go core, which an
+          # unmatched glob turns into a file name py_compile cannot open.
+          python -m py_compile $(git ls-files 'addons/remote-control/*.py') \
+            addons/remote-control/ccmorph-rc addons/remote-control/ccmorph-rc-hosts
           python -m pytest tests/ -q
 
   install-check:

@@ -53,6 +53,11 @@ var commands = map[string]func(args []string){
 	"quota":         func(a []string) { os.Exit(quota.Main(a, os.Stdin, os.Stdout, os.Stderr)) },
 }
 
+// The Remote Control edge rules the add-on asks for by word. They live in
+// agentproxy, which imports util, so util cannot reach them; this binary
+// imports both and is where the two meet (ADR 0001).
+func init() { util.Register(agentproxy.RCVerbs) }
+
 func usage() string {
 	return "usage: ccmorph-core " + strings.Join(slices.Sorted(maps.Keys(commands)), "|") + " ..."
 }

@@ -55,13 +55,125 @@ from contextlib import suppress
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
-# the routing decision beside this script, however it was loaded (test, install, exec)
-sys.path.insert(0, str(HERE))
-from rc_route import SESSION_ID, edge_name, route_edge, switch_edge  # noqa: E402
-import rc_route  # noqa: E402  (rc_route.proc_started: the one start identity, looked up per call)
 LIB_DIR = Path(os.environ.get("CCMORPH_LIB_DIR") or HERE.parent.parent / "lib")
 CCMORPH = LIB_DIR / "ccmorph.sh"
 ADAPTER = LIB_DIR.parent / "libexec" / "ccmorph-core"
+# The same binary under the name the rule reads use. They are two uses of one
+# core: ADAPTER is the program this script STARTS (the edge proxy, the sidecar
+# adapter), CORE the one it ASKS (`util rc-*`, the edge rules below). A caller
+# that stands a stub in for one is not standing it in for the other.
+CORE = LIB_DIR.parent / "libexec" / "ccmorph-core"
+# A session id names a file under sessions/: only a plain id, no path.
+SESSION_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]{0,127}")
+
+
+# How this script asks the core, spelled in each of the two commands. They share
+# no Python: naming a file must not load the other script (#845, and the import
+# that rule replaced). What they share is the core itself -- the rules below are
+# one implementation in Go, asked by word -- so the two wrappers cannot drift the
+# way two copies of a rule did.
+RAISE = object()   # core_line's default `absent`: no answer the caller can use
+
+
+class CoreUnavailable(OSError):
+    """`ccmorph-core util` could not be asked, or answered something no caller can
+    read. It is an OSError because every caller of a rule below already treats an
+    unreadable edge as "not up" through that class (#845): a partial or broken
+    install answers the question it can, never a traceback out of a tick."""
+
+
+def core_line(verb, *args, **kw):
+    """The single line `ccmorph-core util <verb> <args...>` prints, or `absent`
+    (default: raise) when the verb exits non-zero without a usage error.
+
+    The edge-naming, process-start and edge-serving rules all live in the Go core
+    (agentproxy/edgeroute.go), which the launcher, the supervisor and the proxy's
+    own fallback note already follow. This add-on asked them of a hand-written
+    copy beside it (rc_route.py), and two copies of one rule drift: the Python
+    copy gave a pid of 0 or less no start, the Go one read macOS's kern.proc.pid
+    for pid 0 and answered with the kernel's own mark. It asks the owner now, as
+    #555 made the installer ask the core for the completion scan.
+
+    `stdin` is the one operand argv cannot carry: a route is any word a person may
+    write into rc-hosts, and a NUL or a lone surrogate in one must still get a
+    name rather than raise where the Python copy answered (#846: a route nothing
+    could name escaped the supervisor's tick). It is sent as bytes, surrogates
+    passed through, so the core reads back exactly what was written.
+
+    Exit 2 is a wrong call, never an answer: it raises whatever `absent` says.
+    `absent` may itself be None -- "no start to name" is proc_started's answer,
+    not a failure -- so the default is the RAISE sentinel, never None.
+    (**kw, not a keyword-only parameter: the 3.8 floor this add-on declares takes
+    `*args` before one, but spelling it out keeps the floor guard's job simple.)
+    """
+    absent = kw.pop("absent", RAISE)
+    stdin = kw.pop("stdin", None)
+    assert not kw, kw
+    try:
+        done = subprocess.run([str(CORE), "util", verb, *(str(a) for a in args)],
+                              input=b"" if stdin is None else stdin.encode("utf-8", "surrogatepass"),
+                              stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=30)
+    except (OSError, ValueError, subprocess.SubprocessError) as e:
+        raise CoreUnavailable("{} util {}: {}".format(CORE, verb, e))
+    if done.returncode == 0:
+        return done.stdout.decode("utf-8", "surrogatepass").rstrip("\n")
+    if done.returncode == 2 or absent is RAISE:
+        raise CoreUnavailable("{} util {} exited {}: {}".format(
+            CORE, verb, done.returncode,
+            done.stderr.decode("utf-8", "replace").strip() or "no answer"))
+    return absent
+
+
+def edge_name(route):
+    """The route as the file-name part of its edge's log and state file -- the one
+    rule both scripts name edges by. A valid profile name keeps its name WHOLE (a
+    rule that renames `gw_eu` moves a record already on disk, blinding a restarted
+    supervisor to its live edge); every other route is cleaned and carries a
+    sha256 digest of the whole route, so no two share one file (#846). The core
+    owns it (agentproxy edgeName)."""
+    return core_line("rc-edge-name", stdin=route)
+
+
+def proc_started(pid):
+    """When the process at `pid` started, exactly enough that no later process the
+    OS gives the same number can share it (#595, #926); None when no process runs
+    there or this OS has no exact start (the core's procStarted, which is
+    util.ProcStartToken: /proc/<pid>/stat on Linux, kern.proc.pid on macOS)."""
+    return core_line("rc-proc-started", pid, absent=None) or None
+
+
+def start_tag(started):
+    """A process start as one file-name part: the first 16 hex digits of its
+    sha256, or "unknown" when the start could not be read (the core's startTag).
+    A start itself holds ':' and '.', and a name read by splitting on '.' must
+    keep its pid where it was (#595)."""
+    return core_line("rc-start-tag", *([started] if started else []))
+
+
+def route_edge(edges, route):
+    """`route`'s shared edge under `edges` if it can serve now: its process is
+    alive, its proxy answers on loopback and its CA file is still there, and the
+    record is that route's own (#846). The core owns the rule (agentproxy
+    routeEdge), so the proxy's fallback note can never count an edge a --switch
+    would refuse (#595)."""
+    line = core_line("rc-route-edge", edges, stdin=route, absent="")
+    return json.loads(line) if line else None
+
+
+def switch_edge(edges):
+    """The shared edge `ccmorph-rc <profile> --switch` hands a profile to: (how
+    many edges under `edges` serve, that edge's record with its "started" added --
+    or None unless exactly one serves and its start can be read). --switch, the
+    supervisor and the fallback note all ask this one rule (agentproxy
+    switchEdge), so the note can never name a switch that lands elsewhere. The
+    count is always an answer, so it is always the first line: a caller that had
+    to tell "no record" from "no answer" by the exit status would read a broken
+    core as "no edges serve" and wait forever for one."""
+    lines = core_line("rc-switch-edge", edges).splitlines()
+    if not lines or not lines[0].isdigit():
+        raise CoreUnavailable("{} util rc-switch-edge: no count in {!r}".format(CORE, lines))
+    return int(lines[0]), (json.loads(lines[1]) if len(lines) > 1 else None)
+
 # Same state-root resolution as ccmorph-adapter; profile .conf files live here.
 STATE_ROOT = Path(os.environ.get("CCMORPH_STATE_DIR") or
                   Path(os.environ.get("XDG_CONFIG_HOME") or Path.home() / ".config") / "ccmorph")
@@ -91,7 +203,7 @@ def live_edge(route: str) -> dict | None:
     GH-259 rule), because on a case-insensitive volume opening `GW.json`
     succeeds on gw's old `gw.json`. A record that names its route is decided by
     that field alone: a rename on a case-folding volume may keep a twin's old
-    spelling. The rule itself is rc_route.route_edge, which the proxy's fallback
+    spelling. The rule itself is the core's route_edge, which the proxy's fallback
     note counts with too, so the note never names a --switch this refuses (#595).
     """
     return route_edge(EDGES, route)
@@ -429,10 +541,10 @@ def our_adapter(pid: int, profile: str, edge: int) -> bool:
 
 def edge_started(pid: int) -> str | None:
     """The identity of the edge process at `pid`, beyond its number: the moment it
-    started (rc_route.proc_started). It cannot change while the process lives, and
+    started (proc_started). It cannot change while the process lives, and
     the next process the OS gives that number starts at another moment, so nothing
     made beside an edge is taken for the next edge's (issue #595)."""
-    return rc_route.proc_started(pid)
+    return proc_started(pid)
 
 
 def _listening(upstream: str) -> bool:
@@ -559,15 +671,15 @@ def _edge_gone(pid: int, started) -> bool:
 def _taker_replaced(path: Path, pid: int) -> bool:
     """Proof that the proxy which was taking a handoff (taken.<pid>.<start tag>.
     <profile>.json) is gone though its pid runs: the process at that pid started at
-    another moment (rc_route.start_tag). A tag of "unknown", a name without a tag,
+    another moment (start_tag). A tag of "unknown", a name without a tag,
     or a start that cannot be read proves nothing, and the pid check decides (issue
     #595 review: a proxy killed mid-take kept its key on disk once the OS gave its
     pid to another process)."""
     parts = path.name.split(".")
     if len(parts) < 5 or parts[2] == "unknown":
         return False
-    now = rc_route.proc_started(pid)
-    return now is not None and rc_route.start_tag(now) != parts[2]
+    now = proc_started(pid)
+    return now is not None and start_tag(now) != parts[2]
 
 
 def sweep_orphans(parent: Path) -> None:
@@ -1032,7 +1144,7 @@ def switch(profile: str, account: str, session: str | None = None, rehand: bool 
         if profile_type(profile) == "sub":
             die(f"'{profile}' is a Claude account profile, but the hosts sign in as '{account}'")
         # One shared edge (rc-hosts runs one route); the fallback note counts the same way.
-        n, edge = switch_edge(EDGES, lambda f: live_edge(f.stem))
+        n, edge = switch_edge(EDGES)
         if n != 1:
             die(f"--switch needs exactly one live shared edge, found {n}")
         if edge is None:
