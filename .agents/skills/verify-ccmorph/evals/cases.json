@@ -78,7 +78,7 @@
    "id": "version-not-a-number",
    "feature": "help",
    "file": "lib/ccmorph.sh",
-   "old": "_CCMORPH_VERSION=\"0.5.42\"",
+   "old": "_CCMORPH_VERSION=\"0.5.43\"",
    "new": "_CCMORPH_VERSION=\"dev\"",
    "red": [
     "version_is_a_number"
