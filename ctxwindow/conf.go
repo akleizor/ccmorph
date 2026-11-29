@@ -164,11 +164,20 @@ var textOf = func(b []byte, path string) (string, error) {
 }
 
 // parseConf is conf text as key=value fields, read by profile.ParseConf, the
-// syntax a launch reads: a conf it refuses is refused here too.
+// syntax a launch reads: a conf it refuses is refused here too. This reader
+// stores every parsed key, removed ones included, so its callback refuses any
+// repeated key: a launch-only warning keeps a real field here, and two values
+// for one field must not silently pick the later line (GH-1090).
 func parseConf(path, text string) (map[string]string, error) {
+	name := strings.TrimSuffix(filepath.Base(path), ".conf")
 	fields := map[string]string{}
-	err := profile.ParseConf(strings.TrimSuffix(filepath.Base(path), ".conf"), text,
-		func(k, v string) error { fields[k] = v; return nil })
+	err := profile.ParseConf(name, text, func(k, v string) error {
+		if _, twice := fields[k]; twice {
+			return profile.DuplicateKeyError(name, k)
+		}
+		fields[k] = v
+		return nil
+	})
 	if err != nil {
 		return nil, err
 	}

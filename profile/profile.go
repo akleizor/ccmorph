@@ -294,14 +294,26 @@ func readConf(state, name string, secure bool, lists Lists, warn func(string), c
 	return fields, checkType(name, fields, lists)
 }
 
-// ParseConf is the one syntax of a profile conf, which every reader shares:
-// a line is empty, a '#' comment, or key=value with no carriage return, a key
-// with no whitespace, and no key twice (a removed key may repeat: the launch
-// only warns about it and never reads it, so no reader can disagree on its
-// value). each sees the pairs in file order; the
-// first fault, or each's own error, stops the read. A launch refuses a conf
-// that breaks it, so the router, the picker and the windows refuse it too,
-// rather than reading half of it (maintainer decision 2026-11-29).
+// DuplicateKeyError is the refusal a reader gives a key it kept twice: the
+// message names the key and the profile. The launch's reader gets it from
+// ParseConf itself; ctxwindow, which stores every parsed key, raises it in
+// its own callback for any repeat (GH-1090).
+func DuplicateKeyError(name, key string) error {
+	return fail("duplicate key '%s' in '%s'", key, name)
+}
+
+// ParseConf is the one line syntax of a profile conf, which every reader
+// shares: a line is empty, a '#' comment, or key=value with no carriage
+// return, a key with no whitespace, and no live key twice — a removed key
+// may repeat, because the launch warns about each of its lines and keeps no
+// value for it, so no reader can disagree on one. The callback each runs
+// once per line, in file order; the first fault, or each's own error, stops
+// the read. Repeats split by what a reader keeps: the launch refuses a key
+// it kept twice, while ctxwindow stores every parsed key, removed ones
+// included, so its callback (ctxwindow/conf.go) refuses any repeat. A launch
+// refuses a conf that breaks the syntax, so the router, the picker and the
+// windows refuse it too, rather than reading half of it (maintainer decision
+// 2026-11-29).
 func ParseConf(name, text string, each func(k, v string) error) error {
 	seen := map[string]bool{}
 	for _, line := range strings.Split(strings.TrimSuffix(text, "\n"), "\n") {
@@ -316,7 +328,7 @@ func ParseConf(name, text string, each func(k, v string) error) error {
 			return fail("invalid key in '%s'", name)
 		}
 		if _, gone := removed[k]; seen[k] && !gone {
-			return fail("duplicate key '%s' in '%s'", k, name)
+			return DuplicateKeyError(name, k)
 		}
 		seen[k] = true
 		if err := each(k, v); err != nil {
