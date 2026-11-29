@@ -239,7 +239,7 @@ func TestHopInANativeSessionIgnoresASubagentsAdapter(t *testing.T) {
 
 // hopGateRun runs one hop's pre-cutover check on the conf fields hop reads for
 // that target, with everything it prints captured. It is the check alone: the
-// question, its route and its words, without a live session to end (#1119).
+// question, its route and its words, without a live session to end.
 func hopGateRun(t *testing.T, l *launcher, name string) (bool, string) {
 	t.Helper()
 	f, ok := l.read(name)
@@ -271,7 +271,7 @@ func hideRouteEnv(t *testing.T) {
 	}
 }
 
-// TestHopGatewayWaitsForTheDestinationsOwnAnswer is #1119: the session a hop is
+// TestHopGatewayWaitsForTheDestinationsOwnAnswer checks that the session a hop is
 // about to end cannot be un-ended, so a gateway target is asked the launch's own
 // request before anything moves, and only an HTTP status the endpoint sent counts
 // as an answer. Which status decides it is the launch's own rule — a key rejection
@@ -359,7 +359,7 @@ func TestHopGatewayWaitsForTheDestinationsOwnAnswer(t *testing.T) {
 	}
 }
 
-// TestHopGatewayAsksTheTargetsOwnRoute is #580 at the hop's new gate: the route
+// TestHopGatewayAsksTheTargetsOwnRoute checks that the route
 // is the target profile's own — its endpoint, its stored key, its
 // env.CCMORPH_UPSTREAM_PROXY — never the shell's knob, which belongs to the
 // profile the session is leaving; and inside the Remote Control edge the request
@@ -416,7 +416,7 @@ func TestHopGatewayAsksTheTargetsOwnRoute(t *testing.T) {
 }
 
 // The key Claude Code was told to refuse stops a hop before any request, as it
-// stops a launch (#236): the destination is never asked, so nothing about the
+// stops a launch: the destination is never asked, so nothing about the
 // route is spent on a target that could not start anyway.
 func TestHopGatewayAsksNothingWithARefusedKey(t *testing.T) {
 	t.Setenv("HOME", t.TempDir())
@@ -444,8 +444,8 @@ func TestHopGatewayAsksNothingWithARefusedKey(t *testing.T) {
 
 // TestHopGatewaySendsItsCredentialsOnCurlStdin runs the gate over the real
 // transport: the key and the profile's proxy, password included, travel on
-// curl's stdin configuration and never in its argument vector (#5, #260), and an
-// endpoint that answers nothing says so in words that carry neither (#260).
+// curl's stdin configuration and never in its argument vector, and an
+// endpoint that answers nothing says so in words that carry neither.
 func TestHopGatewaySendsItsCredentialsOnCurlStdin(t *testing.T) {
 	t.Setenv("HOME", t.TempDir())
 	hideRouteEnv(t)

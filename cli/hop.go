@@ -194,7 +194,7 @@ func privateViewProfile(cfg string) string {
 // makes the write land, and the hint a failed write prints belongs to a session
 // about to start — a hop that ends nothing starts none (#380).
 //
-// A gateway target is asked the launch's own question, and strictly (#1119):
+// A gateway target is asked the launch's own question, and strictly:
 // the session a hop ends cannot be un-ended, so the cutover waits for the
 // endpoint's HTTP answer rather than trusting a quicker question the launch
 // never asks. f is the target's own conf, read by hop for the same fields
@@ -231,7 +231,7 @@ func (l *launcher) hopCheck(name string, f map[string]string) bool {
 	return true
 }
 
-// hopGateway is a hop's pre-cutover question to a destination gateway (#1119):
+// hopGateway is a hop's pre-cutover question to a destination gateway:
 // the launch's own request, bounds, route and redaction, but answered only by
 // an HTTP status the endpoint sent. Anything else — silence, a reply that never
 // completed, a request that never started — leaves the route unconfirmed, and an
@@ -241,8 +241,7 @@ func (l *launcher) hopCheck(name string, f map[string]string) bool {
 // The endpoint, key and proxy are the target's own conf fields, the ones
 // resolveLaunch builds its route from; this process's environment belongs to
 // the profile the session runs on, and its knob is not the destination's route
-// (#580). A key Claude Code was told to refuse was refused before anything was
-// asked.
+// instead. Check the stored key refusal before asking the gateway.
 func (l *launcher) hopGateway(name, base, key, via string) bool {
 	v := reachGatewayStatus(base, key, via, l.gatewayStrip(), gatewayProgress(name))
 	code := strconv.Itoa(v.Code)

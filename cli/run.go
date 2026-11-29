@@ -45,14 +45,14 @@ var probeListing = util.ProbeListing
 // test can answer it without a network.
 var reachListing = util.ReachListing
 
-// reachGatewayStatus is the strict sibling of reachListing (#1119), asked by a
+// reachGatewayStatus is the strict sibling of reachListing, asked by a
 // hop before it ends a live session: the same route and bounds, but only an
 // HTTP status the endpoint actually sent is an answer. A package var for the
 // same reason.
 var reachGatewayStatus = util.ReachGatewayStatus
 
 // gatewayProgress is the one line a gateway reachability wait says while it is
-// still waiting, shared by the launch's question and a hop's (#260, #1119).
+// still waiting, shared by the launch's question and a hop's.
 func gatewayProgress(name string) func() {
 	return func() {
 		fmt.Fprintf(os.Stderr, "ccmorph: Checking '%s' gateway (up to %ds); Ctrl-C to cancel.\n", name, util.ReachBoundSeconds())

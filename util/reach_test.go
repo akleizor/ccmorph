@@ -1295,12 +1295,12 @@ func TestReachListingKeepsAnAnswerThatArrivedBeforeTheStop(t *testing.T) {
 	}
 }
 
-// GH-1119: a hop ends a live session on this verdict, so the strict question
+// A hop ends a live session on this verdict, so the strict question
 // reads only what the endpoint itself sent — the status line of a header block
 // the gateway finished. The body is discarded, so a transfer that stalls after
 // the headers keeps the status the endpoint already gave: here the stub writes
 // its headers, marks the file that is the test's stop, and then hangs, and the
-// status must survive being cut short (#1119).
+// status must survive being cut short.
 func TestReachGatewayStatusKeepsTheFinalStatusOfAStoppedTransfer(t *testing.T) {
 	noProxy(t)
 	answered := filepath.Join(t.TempDir(), "answered")
@@ -1378,7 +1378,7 @@ func TestReachGatewayStatusReadsTheFinalStatusOfACompletedBlock(t *testing.T) {
 // status it complained about with no block in hand, bytes that are no header
 // block, a status line still in transit, an informational reply with no final
 // one, and a probe that never started. A launch may go on beside each of these;
-// a hop must not end a session onto one of them (#1119).
+// a hop must not end a session onto one of them.
 func TestReachGatewayStatusCallsAnythingElseUnconfirmed(t *testing.T) {
 	noProxy(t)
 	t.Setenv("CCMORPH_REACH_BOUND", "0.8")
@@ -1418,13 +1418,11 @@ func TestReachGatewayStatusLeavesAProbeThatNeverStartedUnconfirmed(t *testing.T)
 
 // The strict question is the launch's own: doctor's bounds, one progress line,
 // the named cause of silence, the profile's proxy on curl's stdin with the key,
-// the gateway's exemption kept, and neither secret on the command line (#1119,
-// #260, INTENT promise 5).
+// the gateway's exemption kept, and neither secret on the command line.
 func TestReachGatewayStatusAsksTheDestinationTheLaunchAsks(t *testing.T) {
 	noProxy(t)
 	// The exemptions are part of the route the question must take, so they are
-	// pinned too: an operator's own NO_PROXY would exempt the test's host
-	// (#774).
+	// pinned too: an operator's own NO_PROXY would exempt the test's host.
 	t.Setenv("NO_PROXY", "")
 	t.Setenv("no_proxy", "")
 	t.Setenv("CCMORPH_REACH_PROGRESS", "0.2")

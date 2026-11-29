@@ -662,10 +662,8 @@ setup_home() {
 
   # Default launcher probes are hermetically reachable. Tests for discovery,
   # published metadata, and transport failure replace this stub explicitly. The
-  # route probe (-w) answers with the __CCMORPH_STATUS__ marker doctor's probe
-  # reads, and the reachability request (-D -, #260) with a header block the
-  # strict hop check can read (#1119): a healthy route is one that sends a
-  # status line, which is exactly what a hop waits for before it ends a session.
+  # The status probe (-w) reads a marker; the reachability probe (-D -)
+  # reads a complete HTTP header block.
   printf '%s\n' \
     '#!/bin/sh' \
     'for arg do [ "$arg" = "-w" ] && { printf "__CCMORPH_STATUS__200"; exit 0; }; done' \
@@ -720,16 +718,8 @@ make_fake_curl_status() {
   warm_curl_stub
 }
 
-# make_fake_curl_reach <status>: the installed stub answers the reachability
-# request with a completed HTTP header block carrying that status — the shape
-# -D - writes the response headers to stdout, which the launch's probe (#260)
-# and a hop's pre-cutover check (#1119) send. A strict verdict reads only a
-# block that finished, so this is the shape a fixture must answer to mean "the
-# gateway spoke": the -w status marker is the route probe's different question,
-# and the two may and do answer differently for one endpoint (the #1119 report:
-# a route that answered the status probe and then stalled the launch's own
-# request cost the session its terminal). The exit follows curl -f: 0 for a
-# 2xx, 22 for an error status, whose headers curl had already written.
+# Answer -D - with complete HTTP headers; leave other curl requests alone.
+# Match curl -f: write the headers even when an HTTP error returns exit 22.
 make_fake_curl_reach() {
   local code="$1" reason=Rejected rc=22
   case "$code" in
@@ -4240,9 +4230,7 @@ test_mapped_model_resume_and_hop_keep_servable_identity() {
     > "$HOME/.config/ccmorph/mapped.conf"
   write_curl_mock 'for a do case "$a" in *http_code*) print -r -- __CCMORPH_STATUS__200; exit 0 ;; esac; done
 print -r -- '\''{"has_more":false,"data":[{"id":"gpt-6.1-sol"},{"id":"other-default"}]}'\'''
-  # A hop now asks the launch's own request (#1119), so this gateway answers
-  # that shape with a header block too; the listing body above stays what the
-  # model_map checks read.
+  # Keep the model listing fixture separate from the reachability headers.
   make_fake_curl_reach 200
   source "$CCMORPH_SOURCE"
 
@@ -4786,10 +4774,8 @@ test_hop_refuses_to_end_the_session_when_the_target_cannot_start() {
       ;;
     *)
       if [[ "$cause" == native-rejected ]]; then target=anth; fi
-      # A gateway hop is now refused by the answer to the launch's own request
-      # (#1119), so this fixture answers that shape too: headers with the 401
-      # in them, as curl -f leaves them. The -w status marker stays answered for
-      # the native arm, whose launch asks that question and no other.
+      # The gateway arm reads the completed 401 header block. The native
+      # arm reads the status marker.
       printf '%s\n' '#!/bin/sh' \
         'for arg do [ "$arg" = "-w" ] && { printf "__CCMORPH_STATUS__401"; exit 0; }; done' \
         'for a do [ "$a" = -D ] && { printf "HTTP/1.1 401 Unauthorized\r\n\r\n"; exit 22; }; done' \
@@ -4865,15 +4851,8 @@ test_hop_refuses_to_end_the_session_when_the_target_cannot_start() {
   return $rc
 }
 
-# GH-1119's fixtures: the two questions one dead gateway answers differently.
-#
-# The destination's answers, split by which request they are. The route probe
-# (-w ...%{http_code}) says the endpoint is fine — that is the report's first
-# hop attempt, refused for the right reason by a check that asked this question.
-# The launch's own request (-D -, the response headers on stdout) is the one a
-# hop must now wait for, and it is the one that hangs: `dead` never answers it,
-# `slow` answers only once the test releases it. The source profile's requests
-# all answer normally, so the only silence in the fixture is the destination's.
+# The status probe succeeds for both arms. The reachability probe stays
+# silent in the dead arm and waits for the release file in the slow arm.
 write_hop_gate_curl() {
   cat > "$HOME/bin/curl" <<'CURL'
 #!/bin/sh
@@ -4914,9 +4893,8 @@ CURL
   warm_curl_stub
 }
 
-# The state both GH-1119 arms run on: a gateway destination whose endpoint is
-# silent.invalid, and a session with a conversation and a model the destination
-# serves, so a hop that is allowed to land carries both.
+# Seed a conversation and a model the destination lists so the successful
+# hop can verify both are carried.
 hop_gate_setup() { # $1: dead | slow
   printf '%s\n' 'type=apikey' 'base_url=http://silent.invalid' 'api_key=silent-key' 'model=target-model' \
     > "$HOME/.config/ccmorph/silent.conf"
@@ -4932,7 +4910,7 @@ hop_gate_setup() { # $1: dead | slow
   write_hop_gate_curl
 }
 
-# A stand-in Claude Code for GH-1119. It hops the way /ccmorph:hop does, with
+# The stand-in invokes /ccmorph:hop with
 # TERM blocked while hop runs and only logged once it is unblocked, so a TERM
 # cannot race what the test reads afterwards. Its own report is written before
 # it ends anything: its pid, hop's exit status, and whether a switch request
@@ -5016,13 +4994,8 @@ hop_gate_read() {
 }
 
 test_hop_gh1119_silent_gateway_keeps_source() {
-  # GH-1119: one mistake, two outcomes. A destination that refused at once was
-  # refused by the hop; a destination that hung instead had already ended the
-  # live session by the time the same route failed, because the check before the
-  # TERM asked the endpoint a different question than its launch asks. The hop
-  # now waits for the answer to that very request, bounded: a destination that
-  # cannot answer it ends nothing, and one that answers late still resumes the
-  # same conversation.
+  # Keep the same source process on silence; allow cutover only after a
+  # complete response arrives.
   local rc=0 test_home out st line last_arg launcher hopout log
   local -i waited st_status
   local -a left target_arg gate_fields
@@ -5121,7 +5094,7 @@ test_hop_gh1119_silent_gateway_keeps_source() {
     command sleep 0.05
   done
   # The answer is outstanding: the source is still running, nothing is queued,
-  # and the session has not been ended. Only now does the test let it answer.
+  # and the session has not been ended. Check those before releasing the answer.
   log="$(<"$CCMORPH_TEST_LOG")"
   [[ "$log" != *$'\nTERM'* ]] || { print -u2 -- '[slow] the session was ended while the answer was outstanding'; rc=1; }
   [[ "$log" != *'HOP '* ]] || {

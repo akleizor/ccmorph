@@ -310,7 +310,7 @@ type GatewayVerdict struct {
 }
 
 // ReachGatewayStatus is the strict sibling of ReachListing for a caller that is
-// about to end something it cannot un-end (#1119): the same request, route,
+// about to end something it cannot un-end: the same request, route,
 // timers, retry, progress and redaction as the launch's own question, but the
 // answer must be something the endpoint actually sent — a completed HTTP header
 // block whose final status line is read. The body is discarded, so a stalled
@@ -377,7 +377,7 @@ func reachListing(base, key, via string, strip []string, progress func(), now fu
 
 // reachRoute asks the gateway the launch's question once, or twice when one
 // dial's own connect timeout spent its bound inside a window still open
-// (#1021), and returns what the probe met plus the final HTTP status a strict
+// and returns what the probe met plus the final HTTP status a strict
 // dial read. strict keeps only a completed header block as an answer: see
 // ReachGatewayStatus.
 func reachRoute(base, key, via string, strip []string, progress func(), now func() time.Time, strict bool) (Reach, int) {
@@ -531,7 +531,7 @@ func reachDial(p reachProbe, connect, window time.Duration, retryAfter bool, pro
 		if got.count > 0 {
 			// the gateway had begun to answer — its headers are in hand — no matter
 			// whose timeout ended curl: ours, or its own with a count of zero body
-			// bytes (low speed, --max-time just beating the stop) (#260, #1021).
+			// bytes (low speed, --max-time just beating the stop).
 			return Reach{}, 0, 0
 		}
 	}
