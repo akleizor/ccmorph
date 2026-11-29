@@ -1703,23 +1703,38 @@ exit 1
 """
 
 
-def test_router_dispatch_resumes_an_acted_gateway_failure_without_replay(box, tmp_path):
+@pytest.mark.parametrize('malformed_quota', [False, True], ids=['gateway-500', 'malformed-tool-quota'])
+def test_router_dispatch_resumes_an_acted_gateway_failure_without_replay(box, tmp_path, malformed_quota):
     fake, cwd = tmp_path / 'fake', tmp_path / 'work'
     fake.mkdir()
     cwd.mkdir()
     sess = '2f4dd9f8-1e5a-4c3b-9a7d-6b0c8d2e4f10'
     box.env['XDG_STATE_HOME'] = str(box.home / '.local/state')
+    box.env['PATH'] = os.pathsep.join(filter(None, (str(box.home / 'bin'),
+                                                  path_without('fzf', 'cliproxyapi', 'claude'))))
     box.conf('tok', 'type=token\ntoken=sk-ant-api03-fixture-not-a-login\n')
     box.conf('tok2', 'type=token\ntoken=sk-ant-api03-fixture-not-a-login-two\n')
     (box.state / 'router.json').write_text('{"enabled": true}')
     claude = box.home / 'bin' / 'claude'
-    claude.write_text(FAKE_CLAUDE_500.replace('@@FAKE@@', str(fake)).replace('@@SESS@@', sess))
+    script = FAKE_CLAUDE_500
+    if malformed_quota:
+        # A readable tool call with invalid recovery metadata still bars replay.
+        script = '\n'.join(line.replace('"session_id":"@@SESS@@"', '"session_id":42')
+                           if '"type":"tool_use"' in line else line
+                           for line in script.split('\n'))
+        script = script.replace('API Error: 500 upstream gateway closed the stream', 'quota exceeded')
+    claude.write_text(script.replace('@@FAKE@@', str(fake)).replace('@@SESS@@', sess))
     claude.chmod(claude.stat().st_mode | stat.S_IXUSR)
     (box.home / 'bin' / 'ccmorph').symlink_to(ROOT / 'bin' / 'ccmorph')
     brief = 'fix the parser\nand keep its public grammar\n'
     result = box.run('router', 'dispatch', '--id', 'job-7', '--kind', 'code', '--tier', 'mid',
                      '--profile', 'tok', '--model', 'claude-fake', '--effort', 'low',
                      '--cwd', str(cwd), answer=brief, cwd=str(cwd))
+    if malformed_quota:
+        assert result.returncode == 1 and result.stdout == 'quota exceeded', result
+        assert (fake / 'actions').read_text().splitlines() == ['acted']
+        assert 'retry the same brief' not in result.stderr, result.stderr
+        return
     assert result.returncode == 0, (result.stdout, result.stderr)
     assert result.stdout == 'the recovered answer', result.stdout
     calls = []

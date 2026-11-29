@@ -338,6 +338,9 @@ func Dispatch(ctx context.Context, r Request, cwd string) Outcome {
 			continue
 		}
 		if hint := complete(c, job, w.answer, ""); hint != "" {
+			if acted {
+				hint = "router: quality fail after tool use; review the result without rerunning the brief."
+			}
 			o.Hints = append(o.Hints, hint)
 		}
 		ledgerUpdate(job, Row{"exit_code": w.status})
@@ -505,8 +508,9 @@ func runWorker(ctx context.Context, pick *Option, in workerInput, cwd, job strin
 		return w
 	}
 	w.stream = readStream(w.out)
+	w.toolRan = w.stream.toolRan
 	if w.stream.ok {
-		w.out, w.answer, w.toolRan = w.stream.answer, w.stream.answer, w.stream.toolRan
+		w.out, w.answer = w.stream.answer, w.stream.answer
 	}
 	return w
 }
@@ -520,6 +524,30 @@ var (
 	// boundary keeps a 5002 from reading as one.
 	apiError500 = regexp.MustCompile(`^API Error: 500(\D|$)`)
 )
+
+// observedToolUse reads only the tags needed to bar a fresh replay. A field
+// used by the recovery proof (or a malformed sibling block) must not hide an
+// otherwise readable tool call. This is not evidence that the tool completed.
+func observedToolUse(line []byte) bool {
+	var ev struct {
+		Type    string `json:"type"`
+		Message struct {
+			Content []json.RawMessage `json:"content"`
+		} `json:"message"`
+	}
+	if json.Unmarshal(line, &ev) != nil || ev.Type != "assistant" {
+		return false
+	}
+	for _, raw := range ev.Message.Content {
+		var block struct {
+			Type string `json:"type"`
+		}
+		if json.Unmarshal(raw, &block) == nil && block.Type == "tool_use" {
+			return true
+		}
+	}
+	return false
+}
 
 // readStream reads Claude Code's stream-json output: the result event's text,
 // whether any assistant turn called a tool, and the recovery evidence beside
@@ -553,6 +581,7 @@ func readStream(raw string) workerStream {
 		}
 		if json.Unmarshal([]byte(line), &ev) != nil || ev.Type == "" {
 			s.bad = true // the answer may still be readable; no proof can lean on a stream that breaks mid-line
+			s.toolRan = s.toolRan || observedToolUse([]byte(line))
 			continue
 		}
 		s.ok = true

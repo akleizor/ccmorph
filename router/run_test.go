@@ -329,6 +329,43 @@ echo '{"type":"result","is_error":true,"result":"quota exceeded"}'; exit 1`)
 	}
 }
 
+// Broken recovery metadata must not hide a readable tool call from dispatch.
+func TestDispatchDoesNotReplayAfterToolUseWithMalformedMetadata(t *testing.T) {
+	const malformed = `{"type":"assistant","session_id":42,"message":{"content":[{"type":"tool_use","id":"toolu_a"}]}}`
+	for _, tool := range []struct {
+		name, event string
+		stderrQuota bool
+	}{
+		{"numeric session id", malformed, false},
+		{"malformed tool block and sibling", `{"type":"assistant","message":{"content":[{"type":42},{"type":"tool_use","id":42}]}}`, false},
+		{"only malformed stream event", malformed, true},
+	} {
+		t.Run(tool.name, func(t *testing.T) {
+			hookEnv(t, true)
+			quotaSnapshot(t, map[string]float64{"here": 0.1, "there": 0.2})
+			fresh := shStream(tool.event, evResult("quota exceeded", true, sessA))
+			wantOut := "quota exceeded"
+			if tool.stderrQuota {
+				fresh = shStream(tool.event) + "echo 'quota exceeded' >&2\n"
+				wantOut = tool.event + "\n"
+			}
+			logPath := twoModeWorker(t, fresh+"exit 1", "exit 9")
+			var out, errOut bytes.Buffer
+			code := Main([]string{"dispatch", "--id", "job-9", "--kind", "code", "--tier", "small", "brief"},
+				strings.NewReader(""), &out, &errOut)
+			if got := len(logCalls(t, logPath)); got != 1 {
+				t.Errorf("malformed metadata hid a tool call: %d launches, want 1", got)
+			}
+			if code != 1 || out.String() != wantOut || strings.Contains(errOut.String(), "retry the same brief") {
+				t.Errorf("want the original refusal without replay advice: exit %d, out %q, err %q", code, out.String(), errOut.String())
+			}
+			if rows := readRows(ledgerPath()); len(rows) != 1 || rows[0]["failure"] != "quota" || rows[0]["caller_id"] != "job-9" {
+				t.Errorf("want one quota failure on the original job: %v", rows)
+			}
+		})
+	}
+}
+
 // A decider that never answers cannot hold a dispatch past its deadline (#759).
 func TestDispatchDeadlineBoundsRouting(t *testing.T) {
 	hookEnv(t, true)
@@ -409,6 +446,19 @@ func TestReadStreamRecoveryEvidence(t *testing.T) {
 		{"conflicting ids",
 			drop(evInit(sessA), acted, evResult("API Error: 500 upstream gateway closed", true, sessB)),
 			false, true, "", "API Error: 500 upstream gateway closed", ""},
+		{"wrong-typed tool session cannot prove recovery",
+			drop(evInit(sessA), `{"type":"assistant","session_id":42,"message":{"content":[{"type":"tool_use","id":"toolu_a"}]}}`,
+				evGot("toolu_a", sessA), evResult("API Error: 500 gateway", true, sessA)),
+			false, true, sessA, "API Error: 500 gateway", ""},
+		{"a non-assistant tool_use block is not an observed call",
+			drop(`{"type":"user","session_id":42,"message":{"content":[{"type":"tool_use"}]}}`),
+			false, false, "", "", ""},
+		{"an assistant text block is not an observed call",
+			drop(`{"type":"assistant","session_id":42,"message":{"content":[{"type":"text","text":"tool_use"}]}}`),
+			false, false, "", "", ""},
+		{"invalid JSON is not an observed call",
+			drop(`{"type":"assistant","message":{"content":[{"type":"tool_use"}]}`),
+			false, false, "", "", ""},
 		{"truncated acted stream",
 			drop(evInit(sessA), acted, `{"type":"result","is_error":true,"resu`),
 			false, true, sessA, "", ""},
@@ -573,6 +623,38 @@ func TestDispatchResumeSettlement(t *testing.T) {
 	}
 	if _, err := os.Stat(filepath.Join(routerDir(), "unavailable")); !os.IsNotExist(err) {
 		t.Errorf("a recovered drop backed the route off: %v", err)
+	}
+}
+
+func TestDispatchWrongAnswerAfterToolUseDoesNotRecommendReplay(t *testing.T) {
+	for _, resumed := range []bool{false, true} {
+		t.Run(fmt.Sprintf("resumed=%v", resumed), func(t *testing.T) {
+			hookEnv(t, true)
+			if err := writeJSON(ConfigPath(), Config{Enabled: true, Decider: fakeGrader(t, "wrong")}); err != nil {
+				t.Fatal(err)
+			}
+			answer := evResult("a wrong answer", false, sessA)
+			fresh := shStream(evInit(sessA), evUse("toolu_a", sessA), evGot("toolu_a", sessA), answer) + "exit 0"
+			wantCalls := 1
+			if resumed {
+				fresh = shStream(acted500(sessA)...) + "exit 1"
+				wantCalls = 2
+			}
+			logPath := twoModeWorker(t, fresh, shStream(evInit(sessA), answer)+"exit 0")
+			var out, errOut bytes.Buffer
+			code := Main([]string{"dispatch", "--id", "job-7", "--kind", "code", "--tier", "mid", "--profile", "here", "--model", "sonnet", "brief"},
+				strings.NewReader(""), &out, &errOut)
+			if code != 0 || out.String() != "a wrong answer" || len(logCalls(t, logPath)) != wantCalls {
+				t.Fatalf("unexpected dispatch: exit %d, out %q, err %q", code, out.String(), errOut.String())
+			}
+			if !strings.Contains(errOut.String(), "quality fail") || strings.Contains(errOut.String(), "rerun the same") {
+				t.Errorf("want a quality warning without replay advice: %q", errOut.String())
+			}
+			rows := readRows(ledgerPath())
+			if len(rows) != 1 || rows[0]["outcome"] != "quality_fail" || rows[0]["verdict"] != "wrong" || rows[0]["quality"] != false {
+				t.Fatalf("the quality verdict was not preserved: %v", rows)
+			}
+		})
 	}
 }
 
