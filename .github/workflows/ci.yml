@@ -95,6 +95,9 @@ jobs:
             printf '%s\n' "$unformatted" | xargs gofmt -d
             exit 1
           fi
+      - name: import boundaries (.go-arch-lint.yml)
+        if: runner.os == 'Linux'
+        run: make check-arch
       - name: go vet, build and test; build libexec/ccmorph-core for the suites below
         run: |
           # A second filesystem for the cross-volume merge test; Linux has /dev/shm.

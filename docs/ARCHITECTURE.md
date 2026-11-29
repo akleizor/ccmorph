@@ -90,6 +90,24 @@ beside itself. `CCMORPH_LIB_DIR` names the `lib/` directory.
 | `util/` | The small verbs the CLI and launch share: config store, profile setup, migrations, listings, process readers. |
 | `util/paths`, `util/modelid`, `util/proc` | Leaf packages every layer imports: the file layout and its locks; the model-id spellings (tier words, the `[1m]` window marker, the tier env key); whether a recorded pid is alive, gone or cannot be told (EPERM). See [ADR 0001](adr/0001-leaf-packages-own-shared-rules.md). |
 
+### Import boundaries
+
+`.go-arch-lint.yml` (go-arch-lint, `make check-arch`, a `make gate` step and a CI step) holds the Go import graph to
+these tiers. A package imports its own tier and the tiers below it; test files are not judged.
+
+| Tier | Packages | May import |
+|---|---|---|
+| leaf | `netroute`, `ordjson`, `util/*` leaves | leaves |
+| domain | `profile`, `ctxwindow`, `settingscompose` | leaf |
+| util | `util` | leaf, domain |
+| engine | `shim`, `quota`, `agentproxy`, `router` | leaf, domain, util |
+| gateway | `quirks`, `adapter` | the tiers above; `adapter` also `quirks` |
+| cli | `cli` | everything but `quirks` |
+| cmd | `cmd/ccmorph-core` | everything |
+
+The core stays generic: nothing below the gateway tier imports `quirks` or `adapter`, and `shim` takes the quirks as hooks
+that `cmd` hands it. A new package joins a tier in `.go-arch-lint.yml` in the commit that adds it.
+
 ## 1. Profile model
 
 A profile's editable configuration is `<name>.conf`, holding `key=value` lines.
