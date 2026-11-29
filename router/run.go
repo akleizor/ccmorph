@@ -408,9 +408,9 @@ func (w workerRun) said() string {
 // workerStream is what a streamed worker's output proves: the answer for the
 // caller, whether any tool ran, and whether the stream is the one transient
 // drop a same-session continuation may recover (GH-1073) — a completed tool
-// action followed by Claude Code's API Error: 500. bad marks evidence no
-// continuation may be trusted onto: malformed lines, unknown, repeated or
-// failed tool results, and missing or conflicting session ids. session is the
+// action followed by Claude Code's API Error: 500. bad vetoes recovery for
+// malformed or misordered events, unknown, repeated or failed tool results,
+// and missing or conflicting session ids. session is the
 // canonical id system/init named and every evidence event kept, "" unless one
 // did; toolRan is tracked apart from the proof, so broken metadata can never
 // talk a later dispatch into replaying an action it saw.
@@ -549,27 +549,64 @@ func observedToolUse(line []byte) bool {
 	return false
 }
 
-// readStream reads Claude Code's stream-json output: the result event's text,
-// whether any assistant turn called a tool, and the recovery evidence beside
-// them (see workerStream). ok is false when the output is not a stream (a
-// worker that died before claude started, or another program); the answer and
-// the tool tracking stay useful on a stream too broken to prove anything, the
-// proof never is.
+// readStream keeps the original stream view (answer, tool use, recognition)
+// independent of the recovery proof. Recovery metadata can veto a continuation
+// but cannot erase an answer or a tool call. The proof requires init before
+// assistant/user/result events and exactly one terminal result.
 func readStream(raw string) workerStream {
 	s := workerStream{}
 	open, answered := map[string]bool{}, map[string]bool{}
 	tools, init, first, conflict := 0, "", "", false
+	sawInit, ended := false, false
 	for _, line := range strings.Split(raw, "\n") {
 		if strings.TrimSpace(line) == "" {
 			continue
 		}
+		if ended {
+			s.bad = true // nothing, including another result, may follow a terminal result
+		}
+		b := []byte(line)
 		var ev struct {
-			Type      string   `json:"type"`
-			Subtype   string   `json:"subtype"`
-			SessionID string   `json:"session_id"`
-			Result    string   `json:"result"`
-			IsError   *bool    `json:"is_error"`
-			Errors    []string `json:"errors"`
+			Type    string `json:"type"`
+			Result  string `json:"result"`
+			Message struct {
+				Content []struct {
+					Type string `json:"type"`
+				} `json:"content"`
+			} `json:"message"`
+		}
+		if json.Unmarshal(b, &ev) != nil || ev.Type == "" {
+			s.bad = true
+			s.toolRan = s.toolRan || observedToolUse(b)
+			continue
+		}
+		s.ok = true
+		switch ev.Type {
+		case "assistant":
+			for _, block := range ev.Message.Content {
+				s.toolRan = s.toolRan || block.Type == "tool_use"
+			}
+		case "result":
+			ended = true
+			s.hasResult = true
+			s.answer = ev.Result
+			var status struct {
+				IsError *bool    `json:"is_error"`
+				Errors  []string `json:"errors"`
+			}
+			if json.Unmarshal(b, &status) != nil {
+				s.bad = true
+				s.isError = true // an unreadable status cannot be taken as success
+				s.errs = ""
+			} else {
+				s.isError = status.IsError != nil && *status.IsError || len(status.Errors) > 0
+				s.errs = strings.Join(status.Errors, "; ")
+			}
+		}
+
+		var proof struct {
+			Subtype   string `json:"subtype"`
+			SessionID string `json:"session_id"`
 			Message   struct {
 				Content []struct {
 					Type      string `json:"type"`
@@ -579,37 +616,38 @@ func readStream(raw string) workerStream {
 				} `json:"content"`
 			} `json:"message"`
 		}
-		if json.Unmarshal([]byte(line), &ev) != nil || ev.Type == "" {
-			s.bad = true // the answer may still be readable; no proof can lean on a stream that breaks mid-line
-			s.toolRan = s.toolRan || observedToolUse([]byte(line))
+		if json.Unmarshal(b, &proof) != nil {
+			s.bad = true
 			continue
 		}
-		s.ok = true
-		if ev.SessionID != "" {
+		if proof.SessionID != "" {
 			if first == "" {
-				first = ev.SessionID
-			} else if first != ev.SessionID {
+				first = proof.SessionID
+			} else if first != proof.SessionID {
 				conflict = true // two sessions in one stream: whose history would a continuation open?
 				s.bad = true
 			}
 		}
 		switch ev.Type {
 		case "system":
-			if ev.Subtype == "init" {
-				init = ev.SessionID
+			if proof.Subtype == "init" {
+				if sawInit {
+					s.bad = true
+				}
+				sawInit = true
+				init = proof.SessionID
 			}
 		case "assistant", "user", "result":
-			if ev.SessionID == "" {
-				s.bad = true // an evidence event with no id names no session
+			if !sawInit || proof.SessionID == "" {
+				s.bad = true // evidence must follow init and name the session
 			}
 		}
 		switch ev.Type {
 		case "assistant":
-			for _, b := range ev.Message.Content {
+			for _, b := range proof.Message.Content {
 				if b.Type != "tool_use" {
 					continue
 				}
-				s.toolRan = true
 				if b.ID == "" || open[b.ID] || answered[b.ID] {
 					s.bad = true // an unnamed or repeated call: nothing later can prove its end
 					continue
@@ -618,7 +656,7 @@ func readStream(raw string) workerStream {
 				tools++
 			}
 		case "user":
-			for _, b := range ev.Message.Content {
+			for _, b := range proof.Message.Content {
 				if b.Type != "tool_result" {
 					continue
 				}
@@ -630,15 +668,10 @@ func readStream(raw string) workerStream {
 				delete(open, b.ToolUseID)
 				answered[b.ToolUseID] = true
 			}
-		case "result":
-			s.hasResult = true
-			s.answer = ev.Result
-			s.isError = ev.IsError != nil && *ev.IsError || len(ev.Errors) > 0
-			s.errs = strings.Join(ev.Errors, "; ")
 		}
 	}
-	if len(open) > 0 {
-		s.bad = true // a call whose result never arrived: whether its action completed stays unknown
+	if !ended || len(open) > 0 {
+		s.bad = true // no terminal result or a tool whose completion is unproven
 	}
 	if canonicalID.MatchString(init) && !conflict && first == init {
 		s.session = init

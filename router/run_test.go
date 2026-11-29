@@ -3,6 +3,7 @@ package router
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"fmt"
 	"io"
 	"net/http"
@@ -347,7 +348,7 @@ func TestDispatchDoesNotReplayAfterToolUseWithMalformedMetadata(t *testing.T) {
 			wantOut := "quota exceeded"
 			if tool.stderrQuota {
 				fresh = shStream(tool.event) + "echo 'quota exceeded' >&2\n"
-				wantOut = tool.event + "\n"
+				wantOut = ""
 			}
 			logPath := twoModeWorker(t, fresh+"exit 1", "exit 9")
 			var out, errOut bytes.Buffer
@@ -392,6 +393,62 @@ func TestDispatchRefusesASecondSeparatorAndAPrintBundle(t *testing.T) {
 	}
 }
 
+// parentReadStream is the stream view on e30fe32, before recovery metadata.
+func parentReadStream(raw string) (answer string, toolRan, ok bool) {
+	for _, line := range strings.Split(raw, "\n") {
+		var ev struct {
+			Type    string `json:"type"`
+			Result  string `json:"result"`
+			Message struct {
+				Content []struct {
+					Type string `json:"type"`
+				} `json:"content"`
+			} `json:"message"`
+		}
+		if json.Unmarshal([]byte(line), &ev) != nil || ev.Type == "" {
+			continue
+		}
+		ok = true
+		switch ev.Type {
+		case "assistant":
+			for _, b := range ev.Message.Content {
+				toolRan = toolRan || b.Type == "tool_use"
+			}
+		case "result":
+			answer = ev.Result
+		}
+	}
+	return answer, toolRan, ok
+}
+
+func TestReadStreamKeepsTheParentView(t *testing.T) {
+	action := evUse("toolu_a", sessA)
+	got := evGot("toolu_a", sessA)
+	failure := evResult("API Error: 500 gateway", true, sessA)
+	for _, tc := range []struct {
+		name, action, got, result string
+	}{
+		{"numeric result session", action, got, strings.Replace(failure, `"`+sessA+`"`, `42`, 1)},
+		{"object result session", action, got, strings.Replace(failure, `"`+sessA+`"`, `{}`, 1)},
+		{"numeric result subtype", action, got, strings.Replace(failure, `"success"`, `7`, 1)},
+		{"numeric assistant session", strings.Replace(action, `"`+sessA+`"`, `42`, 1), got, failure},
+		{"numeric tool id", strings.Replace(action, `"toolu_a"`, `42`, 1), got, failure},
+		{"unreadable tool result flag", action, strings.Replace(got, `false`, `"no"`, 1), failure},
+		{"object user session", action, strings.Replace(got, `"`+sessA+`"`, `{}`, 1), failure},
+		{"unreadable result flag", action, got, strings.Replace(failure, `:true`, `:"true"`, 1)},
+		{"unreadable result errors", action, got, strings.TrimSuffix(failure, `}`) + `,"errors":"boom"}`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			raw := strings.Join([]string{evInit(sessA), tc.action, tc.got, tc.result}, "\n")
+			answer, toolRan, ok := parentReadStream(raw)
+			s := readStream(raw)
+			if s.answer != answer || s.toolRan != toolRan || s.ok != ok || s.safe500 || !s.isError {
+				t.Fatalf("stream %+v; want parent view answer=%q toolRan=%v ok=%v, with an error and no recovery", s, answer, toolRan, ok)
+			}
+		})
+	}
+}
+
 // The one transient drop a same-session continuation may recover (GH-1073):
 // the worker completed a tool action and Claude Code then ended on its
 // gateway's API Error: 500. The proof needs one session id named by init and
@@ -412,6 +469,30 @@ func TestReadStreamRecoveryEvidence(t *testing.T) {
 				`{"type":"assistant","message":{"content":[]},"error":"server_error","session_id":"`+sessA+`"}`,
 				evResult("API Error: 500 upstream gateway closed the stream", true, sessA)),
 			true, true, sessA, "API Error: 500 upstream gateway closed the stream", ""},
+		{"system non-init before init",
+			drop(`{"type":"system","subtype":"status"}`, evInit(sessA), acted, evResult("API Error: 500 gateway", true, sessA)),
+			true, true, sessA, "API Error: 500 gateway", ""},
+		{"result before the action",
+			drop(evInit(sessA), evResult("API Error: 500 gateway", true, sessA), acted),
+			false, true, sessA, "API Error: 500 gateway", ""},
+		{"valid line after result",
+			drop(evInit(sessA), acted, evResult("API Error: 500 gateway", true, sessA), `{"type":"system","subtype":"status"}`),
+			false, true, sessA, "API Error: 500 gateway", ""},
+		{"malformed line after result",
+			drop(evInit(sessA), acted, evResult("API Error: 500 gateway", true, sessA), `{"x`),
+			false, true, sessA, "API Error: 500 gateway", ""},
+		{"success then 500",
+			drop(evInit(sessA), acted, evResult("done", false, sessA), evResult("API Error: 500 gateway", true, sessA)),
+			false, true, sessA, "API Error: 500 gateway", ""},
+		{"500 then success",
+			drop(evInit(sessA), acted, evResult("API Error: 500 gateway", true, sessA), evResult("done", false, sessA)),
+			false, true, sessA, "done", ""},
+		{"second init",
+			drop(evInit(sessA), acted, evInit(sessA), evResult("API Error: 500 gateway", true, sessA)),
+			false, true, sessA, "API Error: 500 gateway", ""},
+		{"evidence before init",
+			drop(acted, evInit(sessA), evResult("API Error: 500 gateway", true, sessA)),
+			false, true, sessA, "API Error: 500 gateway", ""},
 		{"parallel results reversed",
 			drop(evInit(sessA), evUse("toolu_a", sessA)+"\n"+evUse("toolu_b", sessA),
 				evGot("toolu_b", sessA)+"\n"+evGot("toolu_a", sessA),
