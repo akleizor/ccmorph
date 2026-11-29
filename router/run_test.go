@@ -806,6 +806,32 @@ func TestDispatchCancelDuringContinuation(t *testing.T) {
 	}
 }
 
+func TestDispatchKeepsADefiniteFailureBehindAWrongTypedField(t *testing.T) {
+	for _, tc := range []struct{ name, result, out, failure string }{
+		{"wrong session type", `{"type":"result","subtype":"success","is_error":true,"result":"API Error: 401 Unauthorized","session_id":42}`, "API Error: 401 Unauthorized", "auth"},
+		{"wrong error flag type", `{"type":"result","is_error":"true","result":"all done","session_id":"` + sessA + `"}`, "all done", "error"},
+		{"wrong errors type", `{"type":"result","errors":"boom","result":"all done","session_id":"` + sessA + `"}`, "all done", "error"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			hookEnv(t, true)
+			fresh := shStream(evInit(sessA), evUse("toolu_a", sessA), evGot("toolu_a", sessA), tc.result) +
+				"echo 'Warning: using auth source from settings' >&2\nexit 0"
+			path := twoModeWorker(t, fresh, "exit 9")
+			var out, errOut bytes.Buffer
+			code := Main([]string{"dispatch", "--id", "job-9", "--kind", "code", "--tier", "small", "brief"}, strings.NewReader(""), &out, &errOut)
+			if got := len(logCalls(t, path)); got != 1 {
+				t.Errorf("got %d launches, want one", got)
+			}
+			if code == 0 || out.String() != tc.out || strings.Contains(errOut.String(), "retry the same brief") {
+				t.Errorf("want definite failure without replay advice: exit %d, out %q, err %q", code, out.String(), errOut.String())
+			}
+			if rows := readRows(ledgerPath()); len(rows) != 1 || rows[0]["caller_id"] != "job-9" || rows[0]["outcome"] != "error" || rows[0]["failure"] != tc.failure {
+				t.Errorf("want one %s failure on the original job: %v", tc.failure, rows)
+			}
+		})
+	}
+}
+
 // Everything else stays a plain failure (GH-1073): proof too weak to promise a
 // completed action, a caller who steers claude itself, failures that are not
 // the verified transient, and continuations that answer nothing usable — none
@@ -813,6 +839,8 @@ func TestDispatchCancelDuringContinuation(t *testing.T) {
 func TestDispatchDoesNotResumeUnsafeOrDefiniteFailures(t *testing.T) {
 	acted := shStream(acted500(sessA)...)
 	weak := map[string]string{
+		"result before the action":  shStream(evInit(sessA), evResult("API Error: 500 gateway", true, sessA), evUse("toolu_a", sessA), evGot("toolu_a", sessA)),
+		"result then trailing line": acted + shStream(`{"type":"system","subtype":"status"}`),
 		"no session id": shStream(`{"type":"system","subtype":"init"}`,
 			`{"type":"assistant","message":{"content":[{"type":"tool_use","id":"toolu_a"}]}}`,
 			`{"type":"user","message":{"content":[{"type":"tool_result","tool_use_id":"toolu_a","is_error":false}]}}`,
@@ -841,6 +869,8 @@ func TestDispatchDoesNotResumeUnsafeOrDefiniteFailures(t *testing.T) {
 		wantErr  []string
 	}{
 		// weak or absent proof, whatever else the stream says:
+		{name: "result before the action", fresh: weak["result before the action"] + "exit 1"},
+		{name: "result then trailing line", fresh: weak["result then trailing line"] + "exit 1"},
 		{name: "no session id", fresh: weak["no session id"] + "exit 1"},
 		{name: "non-canonical id", fresh: weak["non-canonical id"] + "exit 1"},
 		{name: "conflicting ids", fresh: weak["conflicting ids"] + "exit 1"},
