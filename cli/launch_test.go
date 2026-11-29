@@ -2150,6 +2150,33 @@ func TestAnAdapterRefusalStandsAlone(t *testing.T) { // issue #374
 	}
 }
 
+func TestAdapterStartNamesTheRouteCauseOnlyWhenNoProbeDid(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
+	launchCurl(t, "printf '%s\\n' 'curl: (7) Failed to connect to 127.0.0.1 port 9: Connection refused' >&2; exit 7")
+	for _, tc := range []struct {
+		name, reachWhy string
+		wantCount      int
+	}{
+		{"no earlier cause", "", 1},
+		{"cause already named", "could not reach 'http://127.0.0.1:9' — connection refused: 127.0.0.1 port 9", 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			state, profiles := gatewayProfile(t, "gw374b", "type=apikey\nbase_url=http://127.0.0.1:9\napi_key=k")
+			libexec := t.TempDir()
+			body := "#!/bin/sh\nprintf '%s\\n' 'ccmorph: gw374b: adapter exited before readiness; session not started.' >&2\nexit 1\n"
+			if err := os.WriteFile(filepath.Join(libexec, "ccmorph-core"), []byte(body), 0o755); err != nil {
+				t.Fatal(err)
+			}
+			l := &launcher{dir: state, profileDirs: profiles, libexec: libexec, launcherPID: os.Getpid()}
+			var ok bool
+			out := captureStderr(t, func() { ok = l.adapterStart("gw374b", "", tc.reachWhy) })
+			if ok || strings.Count(out, "could not reach") != tc.wantCount || !strings.Contains(out, "Check the route: ccmorph doctor gw374b") {
+				t.Fatalf("want failed start with %d route causes and a route check; ok=%v, stderr:\n%s", tc.wantCount, ok, out)
+			}
+		})
+	}
+}
+
 // A launch whose arguments open no session — a Claude subcommand, or a
 // print-and-exit --help/-v — has no session for a gateway to serve: it starts
 // neither the adapter nor the bridge, asks the route nothing, and execs claude
