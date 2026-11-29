@@ -1460,6 +1460,28 @@ class PickerTTYTest(unittest.TestCase):
         self.assertNotIn('--prompt Effort — demo>', log)  # and was not re-asked as a slot menu
         self.assertEqual(self.field('demo', 'effort'), 'medium')
 
+    def test_set_into_one_log_or_pipe_writes_the_note_alone_gh_1079(self):
+        env = self.env()
+        self.profile()
+        log = self.tmp / 'save.log'
+        for key, value, redirect, expected in (
+            ('effort', 'high', '>"$2" 2>&1', ''),
+            ('model', 'picker-alpha', '2>&1 | command cat',
+             'Saved demo model = picker-alpha (new sessions)\n'),
+            ('effort', 'low', '', 'low\n'),
+        ):
+            with self.subTest(redirect=redirect):
+                result = subprocess.run(
+                    ['zsh', '-fce', f'setopt pipefail\nsource "$1"\nccmorph set demo {key} {value} {redirect}',
+                     'test', str(CCMORPH), str(log)], env=env, stdin=subprocess.DEVNULL,
+                    capture_output=True, text=True, timeout=HANG_TIMEOUT)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(result.stdout, expected)
+                self.assertEqual(result.stderr, '')
+                self.assertEqual(self.field('demo', key), value)
+                if redirect.startswith('>'):
+                    self.assertEqual(log.read_text(), 'Saved demo effort = high (new sessions)\n')
+
     # GH-932: nine children — one `subprocess.run` and eight `run_pty`, each a
     # zsh that sources lib/ccmorph.sh, HANG_TIMEOUT (120 s) bounded; on the
     # night gate's saturated host they crossed the 60 s ceiling. Per-test
