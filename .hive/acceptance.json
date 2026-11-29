@@ -1,0 +1,52 @@
+[
+  {
+    "criterion": "A hop to an API-key gateway that gives no HTTP response refuses before writing a switch request or sending TERM; the same source Claude child can continue after refusal, and the wrapper does not attempt a target launch.",
+    "pass": true,
+    "test": "test_hop_gh1119_silent_gateway_keeps_source: make shim && CCMORPH_TEST_FILTER=hop_gh1119 zsh tests/ccmorph_test.zsh",
+    "evidence": "On HEAD before the fix: '[dead] a refused hop must queue no switch request, relay=yes' and '[dead] a refused hop must end nothing, TERM seen 1 time(s)'; wrapper exited 75. On the fix the same stand-in PID continues with nonzero hop status, no relay or TERM and no target child. TestReachGatewayStatusCallsAnythingElseUnconfirmed and TestReachGatewayStatusLeavesAProbeThatNeverStartedUnconfirmed cover incomplete/missing replies and fork failure; the DNS arm of TestHopGatewaySendsItsCredentialsOnCurlStdin checks instant refusal without progress. Accepting an unknown verdict fails with 'check passed=true, want false'.",
+    "edge_cases": [
+      "instant DNS failure",
+      "silent gateway through the full bounded preflight, even when the old status-only request answers",
+      "probe cannot start or returns no conclusive HTTP response",
+      "slash-command invocation inside a real launcher with a stand-in Claude child"
+    ]
+  },
+  {
+    "criterion": "A reachability refusal is bounded and actionable: it names the destination and redacted cause, says the session keeps running, and points to doctor for that destination without announcing a switch or offering a resume command.",
+    "pass": true,
+    "test": "TestHopGatewayWaitsForTheDestinationsOwnAnswer and TestHopGatewaySendsItsCredentialsOnCurlStdin: go test ./cli -run 'TestHopGateway(WaitsForTheDestinationsOwnAnswer|SendsItsCredentialsOnCurlStdin)$'",
+    "evidence": "The pre-fix shell test reported '[dead] a slow destination must not leave the wait silent' and '[dead] a session that was never ended is offered no way back'. The fixed test checks the single progress/refusal/survival/doctor sequence, with no switch or recovery announcement. Disabling the HTTP 401/403 or 407 refusals fails with 'check passed=true, want false'. TestHopGatewaySendsItsCredentialsOnCurlStdin verifies URL userinfo, key and proxy credentials stay on stdin for the probe and out of diagnostics; moving the URL to argv fails with 'the key, proxy and credential-bearing URL must reach curl on its stdin'.",
+    "edge_cases": [
+      "immediate failure without progress",
+      "silent wait with one bounded progress line",
+      "HTTP 401 and 403",
+      "HTTP 407 from a proxy",
+      "canary URL userinfo, API key and profile proxy password"
+    ]
+  },
+  {
+    "criterion": "Hop waits for a positive reachability verdict on the destination launch route before cutover, and an answering eligible gateway still resumes the same conversation with its served model and effort.",
+    "pass": true,
+    "test": "test_hop_gh1119_silent_gateway_keeps_source: make shim && CCMORPH_TEST_FILTER=hop_gh1119 zsh tests/ccmorph_test.zsh",
+    "evidence": "On HEAD before the fix: '[slow] the session was ended while the answer was outstanding'. With the fix, the slow arm waits without relay or TERM, then sends one TERM and resumes hop-session with target-model and high effort. TestReachGatewayStatusKeepsTheFinalStatusOfAStoppedTransfer catches dropping a completed 200 on timeout ('want the 200 whose headers arrived before the stop'); TestReachGatewayStatusReadsTheFinalStatusOfACompletedBlock covers 404, 407 and interim headers. TestHopGatewayAsksTheTargetsOwnRoute and TestReachGatewayStatusAsksTheDestinationTheLaunchAsks check profile proxy, NO_PROXY and edge stripping, with the shell-proxy mutation exposing port 3999 instead of 3128. TestHopGatewayAsksNothingWithARefusedKey and existing native, provider and model/effort tests pass in the hop suites. The prescribed macOS test-guard executable was absent. In the substitute run with main's original shell fixtures, test_hop_relays_model_and_effort and test_mapped_model_resume_and_hop_keep_servable_identity refused because their fake curl supplied no final headers. These fixtures now emit headers on the reach probe only; their original assertions pass unchanged. The substitute run timed out after those findings; all 20 hop cases pass with the updated transport stubs.",
+    "edge_cases": [
+      "delayed successful answer, with no TERM or relay while the request is outstanding",
+      "final HTTP headers received before a stalled body",
+      "non-auth HTTP status such as 404",
+      "destination profile proxy differing from the source or shell override",
+      "NO_PROXY and loopback exemptions and Remote Control edge proxy stripping",
+      "stored rejected key sends no request; native and provider preflight behavior stays unchanged"
+    ]
+  },
+  {
+    "criterion": "The launch's own gateway check is unchanged: util.ReachListing keeps its signature and verdicts for standalone launches and relay passes, and a genuine failure after cutover still prints the existing source resume hint.",
+    "pass": true,
+    "test": "test_hop_gh1119_silent_gateway_keeps_source: make shim && CCMORPH_TEST_FILTER=hop_gh1119 zsh tests/ccmorph_test.zsh",
+    "evidence": "Planner rerun on this branch (2026-11-30), uncommitted diff: go vet ./cli ./util ok; go test -count=1 ./cli ./util ok under default, umask 077, NO_PROXY='*' no_proxy='*', and ANTHROPIC_BASE_URL/https_proxy=http://127.0.0.1:1. zsh tests/ccmorph_test.zsh rc=0 (full launch suite, incl. _ccm_launch -a cases, test_hop_failure_names_the_way_back_to_the_source_profile, test_hop_falls_back_when_the_target_cannot_serve_the_model). zsh tests/cli_configure_test.zsh rc=0. TestPsGrace ok. pytest (UV_PROJECT_ENVIRONMENT=$TMPDIR/venv): 35 failed + 6 errors, the identical 41 ids also fail on a clean `git archive HEAD` copy with its own shim (sandbox denies models.dev/api.anthropic.com/loopback), so none are from this diff. Not runnable in this sandbox: tests/install_test.zsh (hardcodes mktemp /tmp/..., /tmp read-only; diff touches no installer file) and check-arch (go-arch-lint download denied; diff adds only stdlib \"bytes\" import to util/reach.go, no cross-package import).",
+    "edge_cases": [
+      "existing util Reach tests pass unchanged",
+      "existing hop failure and fallback shell tests pass unchanged",
+      "NO_PROXY='*' rerun of the Go tests"
+    ]
+  }
+]

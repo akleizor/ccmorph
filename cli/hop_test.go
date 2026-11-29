@@ -236,3 +236,289 @@ func TestHopInANativeSessionIgnoresASubagentsAdapter(t *testing.T) {
 		t.Fatalf("hop must ignore the joined subagent adapter: rc=%d output=%q", rc, out)
 	}
 }
+
+// hopGateRun runs one hop's pre-cutover check on the conf fields hop reads for
+// that target, with everything it prints captured. It is the check alone: the
+// question, its route and its words, without a live session to end (#1119).
+func hopGateRun(t *testing.T, l *launcher, name string) (bool, string) {
+	t.Helper()
+	f, ok := l.read(name)
+	if !ok {
+		t.Fatalf("hop could not read the target's conf")
+	}
+	r, w, err := os.Pipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	saved := os.Stderr
+	os.Stderr = w
+	passed := l.hopCheck(name, f)
+	w.Close()
+	os.Stderr = saved
+	out, _ := io.ReadAll(r)
+	r.Close()
+	return passed, string(out)
+}
+
+// hideRouteEnv pins every proxy key the test's own environment could carry: a
+// proxy the test runner happens to use is not the route under test, and would
+// otherwise decide the answer (gate rule 3, the environment a test probes).
+func hideRouteEnv(t *testing.T) {
+	t.Helper()
+	for _, name := range []string{"HTTP_PROXY", "http_proxy", "HTTPS_PROXY", "https_proxy",
+		"ALL_PROXY", "all_proxy", "NO_PROXY", "no_proxy", "CCMORPH_UPSTREAM_PROXY", "CCMORPH_EDGE_ROUTE_ENV"} {
+		t.Setenv(name, "")
+	}
+}
+
+// TestHopGatewayWaitsForTheDestinationsOwnAnswer is #1119: the session a hop is
+// about to end cannot be un-ended, so a gateway target is asked the launch's own
+// request before anything moves, and only an HTTP status the endpoint sent counts
+// as an answer. Which status decides it is the launch's own rule — a key rejection
+// and a proxy refusal refuse, any other answer is reachability — and every
+// refusal keeps the session, says so once, and names the one command that checks
+// the route. Silence, an answer that never completed, and a request that never
+// started are all unconfirmed, and end nothing.
+func TestHopGatewayWaitsForTheDestinationsOwnAnswer(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
+	t.Setenv("CCMORPH_REACH_BOUND", "1")
+	hideRouteEnv(t)
+	const progress = "ccmorph: Checking 'gwto' gateway (up to 1s); Ctrl-C to cancel.\n"
+	for _, c := range []struct {
+		name    string
+		answer  util.GatewayVerdict
+		want    bool
+		says    []string
+		silent  bool // the wait said nothing: the answer came at once
+		ordered bool // the progress line came before the refusal
+	}{
+		{"an endpoint that answers", util.GatewayVerdict{Code: 200}, true, nil, true, false},
+		{"an endpoint that answers with an error page", util.GatewayVerdict{Code: 404}, true, nil, true, false},
+		{"a key the endpoint rejects", util.GatewayVerdict{Code: 401}, false,
+			[]string{"not switching to 'gwto': the endpoint rejected the API key (HTTP 401)"}, true, false},
+		{"a key the endpoint forbids", util.GatewayVerdict{Code: 403}, false,
+			[]string{"not switching to 'gwto': the endpoint rejected the API key (HTTP 403)"}, true, false},
+		{"a proxy that refuses", util.GatewayVerdict{Code: 407}, false,
+			[]string{"not switching to 'gwto': the proxy in front of the endpoint refused the request (HTTP 407)"}, true, false},
+		{"an endpoint that never answers", util.GatewayVerdict{Why: "no answer from 10.0.0.5 port 8080 after 1 second " +
+			util.PrivateNetworkAdvice, Waited: true}, false,
+			[]string{"not switching to 'gwto': could not reach 'http://10.0.0.5:8080' — no answer from 10.0.0.5 port 8080",
+				"  This session keeps running.", "  Check the route: ccmorph doctor gwto"}, false, true},
+		{"an answer that never started", util.GatewayVerdict{}, false,
+			[]string{"not switching to 'gwto': could not confirm reachability: the endpoint http://10.0.0.5:8080 did not answer the probe",
+				"  This session keeps running.", "  Check the route: ccmorph doctor gwto"}, true, false},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			state, profiles := gatewayProfile(t, "gwto", "type=apikey\nbase_url=http://10.0.0.5:8080\napi_key=gate-key-1119-a")
+			l := &launcher{dir: state, profileDirs: profiles}
+			saved := reachGatewayStatus
+			asked := 0
+			reachGatewayStatus = func(base, key, via string, strip []string, prog func()) util.GatewayVerdict {
+				asked++
+				if c.answer.Waited {
+					prog() // the way a route still thinking does, once, inside the bound
+				}
+				return c.answer
+			}
+			t.Cleanup(func() { reachGatewayStatus = saved })
+			passed, out := hopGateRun(t, l, "gwto")
+			if asked != 1 {
+				t.Fatalf("the destination was asked %d time(s), want once:\n%s", asked, out)
+			}
+			if passed != c.want {
+				t.Fatalf("check passed=%v, want %v:\n%s", passed, c.want, out)
+			}
+			for _, want := range c.says {
+				if !strings.Contains(out, want) {
+					t.Fatalf("want %q in:\n%s", want, out)
+				}
+			}
+			if n := strings.Count(out, "This session keeps running."); n > 1 {
+				t.Fatalf("survival said %d time(s), want at most once:\n%s", n, out)
+			}
+			if n := strings.Count(out, "Check the route"); n > 1 {
+				t.Fatalf("the route check named %d time(s), want at most once:\n%s", n, out)
+			}
+			if strings.Contains(out, "Switching") {
+				t.Fatalf("a hop that did not confirm the route announced a switch:\n%s", out)
+			}
+			if c.ordered {
+				if !strings.Contains(out, progress) {
+					t.Fatalf("a wait that outlived the progress bound said nothing:\n%s", out)
+				}
+				if strings.Index(out, progress) > strings.Index(out, "not switching to") {
+					t.Fatalf("the wait must be announced before the refusal:\n%s", out)
+				}
+			} else if strings.Contains(out, "Checking") {
+				t.Fatalf("an answer that came at once was announced as a wait:\n%s", out)
+			}
+			if left, _ := filepath.Glob(filepath.Join(state, ".reswitch.*")); len(left) != 0 {
+				t.Fatalf("a check that did not confirm the route queued a switch: %v", left)
+			}
+		})
+	}
+}
+
+// TestHopGatewayAsksTheTargetsOwnRoute is #580 at the hop's new gate: the route
+// is the target profile's own — its endpoint, its stored key, its
+// env.CCMORPH_UPSTREAM_PROXY — never the shell's knob, which belongs to the
+// profile the session is leaving; and inside the Remote Control edge the request
+// sheds the edge's proxy keys, the way the target's own launch does.
+func TestHopGatewayAsksTheTargetsOwnRoute(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
+	hideRouteEnv(t)
+	for _, c := range []struct {
+		name  string
+		conf  string
+		shell string
+		edge  string
+		proxy string // HTTPS_PROXY, which only the edge sheds
+		via   string
+		strip string
+	}{
+		{"the profile's proxy, not the shell's",
+			"type=apikey\nbase_url=http://10.0.0.5:8080\napi_key=gate-key-1119-a\nenv.CCMORPH_UPSTREAM_PROXY=http://127.0.0.1:3128",
+			"http://127.0.0.1:3999", "", "", "http://127.0.0.1:3128", ""},
+		{"no proxy of the shell's becomes one",
+			"type=apikey\nbase_url=http://10.0.0.5:8080\napi_key=gate-key-1119-a",
+			"http://127.0.0.1:3999", "", "", "", ""},
+		{"a loopback endpoint is asked like any other",
+			"type=apikey\nbase_url=http://127.0.0.1:9\napi_key=gate-key-1119-a",
+			"", "", "", "", ""},
+		{"inside the edge, its proxy keys are shed",
+			"type=apikey\nbase_url=http://10.0.0.5:8080\napi_key=gate-key-1119-a\nenv.CCMORPH_UPSTREAM_PROXY=http://127.0.0.1:3128",
+			"", "HTTPS_PROXY", "http://127.0.0.1:8123", "http://127.0.0.1:3128", strings.Join(edgeEnv, ",")},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			hideRouteEnv(t)
+			state, profiles := gatewayProfile(t, "gwroute", c.conf)
+			l := &launcher{dir: state, profileDirs: profiles}
+			t.Setenv("CCMORPH_UPSTREAM_PROXY", c.shell)
+			t.Setenv("CCMORPH_EDGE_ROUTE_ENV", c.edge)
+			t.Setenv("HTTPS_PROXY", c.proxy)
+			saved := reachGatewayStatus
+			var got []string
+			reachGatewayStatus = func(base, key, via string, strip []string, prog func()) util.GatewayVerdict {
+				got = append(got, base+" "+key+" "+via+" ["+strings.Join(strip, ",")+"]")
+				return util.GatewayVerdict{Code: 200}
+			}
+			t.Cleanup(func() { reachGatewayStatus = saved })
+			passed, out := hopGateRun(t, l, "gwroute")
+			want := strings.Split(c.conf, "\n")[1][len("base_url="):] + " gate-key-1119-a " + c.via + " [" + c.strip + "]"
+			if len(got) != 1 || got[0] != want {
+				t.Fatalf("asked %v, want [%q]:\n%s", got, want, out)
+			}
+			if !passed {
+				t.Fatalf("an endpoint that answers must let the hop through:\n%s", out)
+			}
+		})
+	}
+}
+
+// The key Claude Code was told to refuse stops a hop before any request, as it
+// stops a launch (#236): the destination is never asked, so nothing about the
+// route is spent on a target that could not start anyway.
+func TestHopGatewayAsksNothingWithARefusedKey(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
+	hideRouteEnv(t)
+	key := "gate-key-1119-refused-abcdefghij"
+	state, profiles := gatewayProfile(t, "gwrefused", "type=apikey\nbase_url=http://10.0.0.5:8080\napi_key="+key)
+	os.WriteFile(filepath.Join(profiles, "gwrefused", ".claude.json"),
+		[]byte(`{"customApiKeyResponses":{"approved":[],"rejected":["`+key[len(key)-20:]+`"]}}`), 0o600)
+	l := &launcher{dir: state, profileDirs: profiles}
+	saved := reachGatewayStatus
+	asked := 0
+	reachGatewayStatus = func(base, key, via string, strip []string, prog func()) util.GatewayVerdict {
+		asked++
+		return util.GatewayVerdict{Code: 200}
+	}
+	t.Cleanup(func() { reachGatewayStatus = saved })
+	passed, out := hopGateRun(t, l, "gwrefused")
+	if passed || asked != 0 {
+		t.Fatalf("a refused key must end the check before any request (asked %d):\n%s", asked, out)
+	}
+	if !strings.Contains(out, "This session keeps running.") || strings.Contains(out, "doctor") {
+		t.Fatalf("a refused key names login, not doctor, and keeps the session:\n%s", out)
+	}
+}
+
+// TestHopGatewaySendsItsCredentialsOnCurlStdin runs the gate over the real
+// transport: the key and the profile's proxy, password included, travel on
+// curl's stdin configuration and never in its argument vector (#5, #260), and an
+// endpoint that answers nothing says so in words that carry neither (#260).
+func TestHopGatewaySendsItsCredentialsOnCurlStdin(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
+	hideRouteEnv(t)
+	key := "zzhopgate" + "key9k"
+	pw := "zzhopgate" + "pw4t"
+	urlUserinfo := "zzendpoint:" + "zzendpointpw7k"
+	log := filepath.Join(t.TempDir(), "requests")
+	conf := "type=apikey\nbase_url=http://" + urlUserinfo + "@10.0.0.5:8080\napi_key=" + key +
+		"\nenv.CCMORPH_UPSTREAM_PROXY=http://zzuser:" + pw + "@127.0.0.1:3128"
+
+	launchCurl(t, "{ printf 'ARGS %s\\n' \"$*\"; cat; printf '.\\n'; } >> '"+log+"'\n"+
+		"printf 'HTTP/1.1 200 OK\\r\\n\\r\\n'\nexit 0")
+	state, profiles := gatewayProfile(t, "gwcurl", conf)
+	l := &launcher{dir: state, profileDirs: profiles}
+	passed, out := hopGateRun(t, l, "gwcurl")
+	if !passed {
+		t.Fatalf("an endpoint that answers a completed header block must let the hop through:\n%s", out)
+	}
+	b, err := os.ReadFile(log)
+	if err != nil {
+		t.Fatalf("the destination was asked nothing:\n%s", out)
+	}
+	got := string(b)
+	if !strings.Contains(got, "proxy = \"http://zzuser:"+pw+"@127.0.0.1:3128\"") ||
+		!strings.Contains(got, "x-api-key: "+key) ||
+		!strings.Contains(got, "url = \"http://"+urlUserinfo+"@10.0.0.5:8080/v1/models?limit=1000\"") {
+		t.Fatal("the key, proxy and credential-bearing URL must reach curl on its stdin")
+	}
+	canaries := []string{key, pw, "zzuser", "zzendpoint", "zzendpointpw7k"}
+	for _, line := range strings.Split(got, "\n") {
+		if !strings.HasPrefix(line, "ARGS ") {
+			continue
+		}
+		for _, canary := range canaries {
+			if strings.Contains(line, canary) {
+				t.Fatal("a credential reached curl's argv")
+			}
+		}
+	}
+
+	// The same route, silent: the refusal names the redacted host and carries
+	// neither the key nor the proxy's credential.
+	launchCurl(t, "exec sleep 30")
+	t.Setenv("CCMORPH_REACH_BOUND", "0.6")
+	t.Setenv("CCMORPH_REACH_PROGRESS", "0.2")
+	state, profiles = gatewayProfile(t, "gwcurl", conf)
+	l = &launcher{dir: state, profileDirs: profiles}
+	passed, out = hopGateRun(t, l, "gwcurl")
+	if passed {
+		t.Fatalf("an endpoint that answers nothing must not be switched onto:\n%s", out)
+	}
+	if !strings.Contains(out, "no answer from 10.0.0.5 port 8080") {
+		t.Fatalf("the refusal must name the cause:\n%s", out)
+	}
+	for _, leak := range canaries {
+		if strings.Contains(out, leak) {
+			t.Fatalf("the refusal carried %q:\n%s", leak, out)
+		}
+	}
+	if left, _ := filepath.Glob(filepath.Join(state, ".reswitch.*")); len(left) != 0 {
+		t.Fatalf("a silent destination queued a switch: %v", left)
+	}
+
+	launchCurl(t, "printf '%s\\n' 'curl: (6) Could not resolve host' >&2; exit 6")
+	passed, out = hopGateRun(t, l, "gwcurl")
+	if passed || strings.Contains(out, "Checking") ||
+		!strings.Contains(out, "name not found: 10.0.0.5 port 8080") ||
+		!strings.Contains(out, "This session keeps running.") || !strings.Contains(out, "ccmorph doctor gwcurl") {
+		t.Fatalf("instant DNS failure must refuse without progress:\n%s", out)
+	}
+	for _, leak := range canaries {
+		if strings.Contains(out, leak) {
+			t.Fatal("the DNS failure carried a credential")
+		}
+	}
+}
