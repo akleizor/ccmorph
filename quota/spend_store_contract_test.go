@@ -21,20 +21,23 @@ func kind42Receipt(field, stamp string) []byte {
 // kind42WantSpend is the one contract every kind 42 fixture checks: one
 // response, counted once by its receipt, wherever its names put it. Its
 // failure names the cause and the repair, and prints both totals.
-func kind42WantSpend(t *testing.T, label, cause string, got *Spend, wantToday bool) {
+func kind42WantSpend(t *testing.T, label, cause string, got *Spend, wantMonth, wantToday bool) {
 	t.Helper()
-	const wantTurns, wantTokens, wantUSD = 1, int64(15), 1.5
+	wantTurns, wantTokens, wantUSD := 0, int64(0), 0.0
+	if wantMonth {
+		wantTurns, wantTokens, wantUSD = 1, 15, 1.5
+	}
 	wantTodayTurns, wantTodayTokens, wantTodayUSD := 0, int64(0), 0.0
 	if wantToday {
 		wantTodayTurns, wantTodayTokens, wantTodayUSD = wantTurns, wantTokens, wantUSD
 	}
 	if got == nil {
-		t.Fatalf("%s: cause: %s. fix: derive the id-less key from the decoded receipt, share dedupe across the store's surfaces, and re-read old cache entries without identity. observed: no spend; want month %d turns, %d tokens, $%.2f; today %d turns, %d tokens, $%.2f",
+		t.Fatalf("%s: cause: %s. fix: derive the id-less key from the decoded receipt, share dedupe across the store's surfaces, and re-read old cache entries without identity, and bucket rows by their receipt timestamp, not the folder or archive day. observed: no spend; want month %d turns, %d tokens, $%.2f; today %d turns, %d tokens, $%.2f",
 			label, cause, wantTurns, wantTokens, wantUSD, wantTodayTurns, wantTodayTokens, wantTodayUSD)
 	}
 	if got.MonthTurns != wantTurns || got.MonthTokens != wantTokens || got.MonthUSD != wantUSD ||
 		got.TodayTurns != wantTodayTurns || got.TodayTokens != wantTodayTokens || got.TodayUSD != wantTodayUSD {
-		t.Fatalf("%s: cause: %s. fix: derive the id-less key from the decoded receipt, share dedupe across the store's surfaces, and re-read old cache entries without identity. observed: month %d turns, %d tokens, $%.2f; today %d turns, %d tokens, $%.2f; want month %d turns, %d tokens, $%.2f; today %d turns, %d tokens, $%.2f",
+		t.Fatalf("%s: cause: %s. fix: derive the id-less key from the decoded receipt, share dedupe across the store's surfaces, and re-read old cache entries without identity, and bucket rows by their receipt timestamp, not the folder or archive day. observed: month %d turns, %d tokens, $%.2f; today %d turns, %d tokens, $%.2f; want month %d turns, %d tokens, $%.2f; today %d turns, %d tokens, $%.2f",
 			label, cause,
 			got.MonthTurns, got.MonthTokens, got.MonthUSD,
 			got.TodayTurns, got.TodayTokens, got.TodayUSD,
@@ -72,7 +75,7 @@ func TestKind42QuotaStoreContract(t *testing.T) {
 		{"shard only", false, true},
 		{"both names", true, true},
 	}
-	fixture := func(t *testing.T, body []byte, dir string, flat, shard bool) {
+	fixture := func(t *testing.T, body []byte, dirs ...string) string {
 		t.Helper()
 		home, state := t.TempDir(), t.TempDir()
 		t.Setenv("HOME", home)
@@ -87,19 +90,24 @@ func TestKind42QuotaStoreContract(t *testing.T) {
 				t.Fatal(err)
 			}
 		}
-		if flat {
-			write(filepath.Join(usage, "receipt.json"))
-		}
-		if shard {
+		for _, dir := range dirs {
 			write(filepath.Join(usage, dir, "receipt.json"))
 		}
+		return state
 	}
 	for _, id := range idForms {
 		for _, day := range days {
 			for _, place := range places {
 				t.Run(id.name+"/"+day.name+"/"+place.name, func(t *testing.T) {
 					body := kind42Receipt(id.field, day.stamp)
-					fixture(t, body, day.dir, place.flat, place.shard)
+					var dirs []string
+					if place.flat {
+						dirs = append(dirs, "") // flat store
+					}
+					if place.shard {
+						dirs = append(dirs, day.dir)
+					}
+					fixture(t, body, dirs...)
 					cause := ""
 					if place.flat && place.shard {
 						cause = "name aliases: one receipt sits under both the flat name and the day-folder name, and the reader counted the two names as two responses"
@@ -107,10 +115,10 @@ func TestKind42QuotaStoreContract(t *testing.T) {
 						cause = "the reader missed a receipt the store holds under only one name, because it trusted a cache or a layout instead of reading the receipt"
 					}
 					label := id.name + ", " + day.name + ", " + place.name
-					kind42WantSpend(t, label, cause, spendEntry("gw", "").Spend, day.today)
+					kind42WantSpend(t, label, cause, spendEntry("gw", "").Spend, true, day.today)
 					// A warm reread may answer from the memo or the cache; it must
 					// still answer the same one response.
-					kind42WantSpend(t, label+" (warm reread)", cause, spendEntry("gw", "").Spend, day.today)
+					kind42WantSpend(t, label+" (warm reread)", cause, spendEntry("gw", "").Spend, true, day.today)
 				})
 			}
 		}
@@ -136,8 +144,7 @@ func TestKind42QuotaStoreContract(t *testing.T) {
 	for _, tc := range cacheCases {
 		t.Run(tc.name, func(t *testing.T) {
 			body := kind42Receipt("", "2026-10-18T09:00:00Z")
-			fixture(t, body, "2026-10-18", true, true)
-			state := os.Getenv("XDG_STATE_HOME")
+			state := fixture(t, body, "", "2026-10-18")
 			usage := filepath.Join(state, "ccmorph", "usage")
 			shard := filepath.Join(usage, "2026-10-18", "receipt.json")
 			info, err := os.Stat(shard)
@@ -163,8 +170,34 @@ func TestKind42QuotaStoreContract(t *testing.T) {
 			}
 			cause := "keyless cached row: a pre-#536 closed-day cache carries a row with no identity key, and the reader trusted it beside the receipt it names"
 			label := tc.name + ", both names"
-			kind42WantSpend(t, label, cause, spendEntry("gw", "").Spend, false)
-			kind42WantSpend(t, label+" (warm reread)", cause, spendEntry("gw", "").Spend, false)
+			kind42WantSpend(t, label, cause, spendEntry("gw", "").Spend, true, false)
+			kind42WantSpend(t, label+" (warm reread)", cause, spendEntry("gw", "").Spend, true, false)
 		})
+	}
+
+	// The move shards by mtime day, which can be later than the receipt's
+	// stamp day. Only the stamp determines the reporting window.
+	for _, boundary := range []struct {
+		name, stamp, stampDay, moveDay string
+		wantMonth                      bool
+	}{
+		{"month", "2026-09-30T23:30:00Z", "2026-09-30", "2026-10-01", false},
+		{"today", "2026-10-19T23:30:00Z", "2026-10-19", "2026-10-20", true},
+	} {
+		for _, layout := range []struct {
+			name string
+			dirs []string
+		}{
+			{"mtime shard only", []string{boundary.moveDay}},
+			{"stamp and mtime shards", []string{boundary.stampDay, boundary.moveDay}},
+			{"flat and mtime shard", []string{"", boundary.moveDay}},
+		} {
+			t.Run("boundary/"+boundary.name+"/"+boundary.stampDay+"/"+layout.name, func(t *testing.T) {
+				fixture(t, kind42Receipt("", boundary.stamp), layout.dirs...)
+				cause := "the move files by mtime day, which can be after the receipt stamp; counting by folder date misbuckets the receipt across the " + boundary.name + " boundary"
+				kind42WantSpend(t, layout.name, cause, spendEntry("gw", "").Spend, boundary.wantMonth, false)
+				kind42WantSpend(t, layout.name+" (warm reread)", cause, spendEntry("gw", "").Spend, boundary.wantMonth, false)
+			})
+		}
 	}
 }
