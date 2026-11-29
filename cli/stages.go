@@ -65,7 +65,7 @@ var stages = map[string]func(l *launcher, args []string) int{
 	},
 	"--adapter-start": func(l *launcher, args []string) int { // <profile> [model]
 		a := pad(args[1:], 2)
-		return rc(l.adapterStart(a[0], a[1]))
+		return rc(l.adapterStart(a[0], a[1], ""))
 	},
 	"--invariant": func(l *launcher, args []string) int { // <profile> [pct] [max-output] [no-1m] [budget] [pct-in-env]
 		a := pad(args[1:], 6)

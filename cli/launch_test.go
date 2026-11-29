@@ -2124,7 +2124,7 @@ func TestAnAdapterRefusalStandsAlone(t *testing.T) { // issue #374
 			saved := os.Stderr
 			os.Stderr = w
 			l := &launcher{dir: state, profileDirs: profiles, libexec: libexec, launcherPID: os.Getpid()}
-			ok := l.adapterStart("gw374b", "")
+			ok := l.adapterStart("gw374b", "", "")
 			w.Close()
 			os.Stderr = saved
 			outB, _ := io.ReadAll(r)
@@ -2750,6 +2750,12 @@ func TestARunOnAGatewayThatNeverAnswersExitsTheGatewayClass(t *testing.T) {
 		}
 		if !strings.Contains(out, "could not reach") || !strings.Contains(out, "ccmorph doctor gw723") {
 			t.Fatalf("the failure must name the unreachable route and its check: %s", out)
+		}
+		// GH-1079: the wait's ending used to re-state the cause the probe had
+		// already named — the same sentence twice for one outage. The probe
+		// names it once; the wait keeps its own line and the route check.
+		if n := strings.Count(out, "could not reach"); n != 1 {
+			t.Fatalf("the reach cause appears %d times, want once: %s", n, out)
 		}
 		if !strings.Contains(out, "Waiting for 'gw723' gateway") {
 			t.Fatalf("the pass must wait on the listing before giving up on it: %s", out)

@@ -129,6 +129,13 @@ func TestRunNamesARefusedGatewayTheSameWithAndWithoutATerminal(t *testing.T) {
 		if !strings.HasPrefix(out, "ccmorph: "+cause+"\n") {
 			t.Fatalf("terminal=%v: the cause must be the launch's first words:\n%s", terminal, out)
 		}
+		// GH-1079: the adapter's death then repeated the very same sentence,
+		// re-indented under "adapter exited before readiness" — the screen said
+		// it twice. The probe named the cause once; the failure path keeps its
+		// own death line, the route check and the log, never a second copy.
+		if n := strings.Count(out, cause); n != 1 {
+			t.Fatalf("terminal=%v: the reach cause appears %d times, want once:\n%s", terminal, n, out)
+		}
 		if strings.Contains(out, "network") || strings.Contains(out, "did not answer") || strings.Contains(out, "Checking") {
 			t.Fatalf("terminal=%v: a refused port is not a network problem and needs no wait:\n%s", terminal, out)
 		}
