@@ -709,7 +709,7 @@ def test_a_held_store_lock_bounds_quota_and_export(tmp_path):
         quota_run = subprocess.run([str(CORE), "quota", "--json"],
                                    input="ledger\tgateway\t\t\n", env=env,
                                    capture_output=True, text=True, timeout=HANG_TIMEOUT)
-        export_run = subprocess.run([sys.executable, str(EXPORTER), "--source", str(store),
+        export_run = subprocess.run([str(EXPORTER), "--source", str(store),
                                      "--output", str(tmp_path / "out")], env=env,
                                     capture_output=True, text=True, timeout=HANG_TIMEOUT)
     assert quota_run.returncode == 1, (quota_run.returncode, quota_run.stderr)

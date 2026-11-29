@@ -5,6 +5,7 @@ import errno
 import json
 import os
 import pathlib
+import re
 import shutil
 import subprocess
 import sys
@@ -14,15 +15,51 @@ import time
 import pytest
 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
-from rc_hosts_test import is_python_helper  # noqa: E402
-from support import HANG_TIMEOUT, load_script  # noqa: E402
+from support import HANG_TIMEOUT  # noqa: E402
 
 # The shim's own bound (costLimit in shim/sidecar.go, 2**53/100); shim/sidecar_test.go
 # asserts the Go constant equals this literal, and the test below that the exporter's matches.
 SHIM_COST_LIMIT = 2 ** 53 / 100
 
 EXPORTER = pathlib.Path(__file__).parent.parent / "share/usage-export"
-ue = load_script(EXPORTER, "usage_export")
+
+
+class ue:
+    """The shipped exporter driven the way a person runs it: share/usage-export on a
+    store folder. `export` returns the counts the run printed, raises ValueError with
+    the refusal it printed, and keeps the run's stdout for a test that reads the report."""
+
+    MARKER = ".ccmorph-export"
+    stdout = ""
+
+    @classmethod
+    def export(cls, rows, output, since=None):
+        command = [str(EXPORTER), "--source", str(rows), "--output", str(output)]
+        if since is not None:
+            command += ["--since", since.strftime("%Y%m%d")]
+        ran = subprocess.run(command, capture_output=True, text=True, timeout=HANG_TIMEOUT)
+        cls.stdout = ran.stdout
+        if ran.returncode != 0 and not ran.stdout.startswith("Nothing written"):
+            raise ValueError(ran.stderr.removeprefix("usage-export: ").rstrip("\n"))
+        lines = ran.stdout.splitlines()
+
+        def count(suffix):
+            return int(next(l for l in lines if suffix in l).split()[0])
+
+        def money(suffix):
+            return float(next(l for l in lines if suffix in l).rsplit("$", 1)[1])
+
+        head = next(l for l in lines if l.startswith(("Exported ", "Read ", "Nothing exported")))
+        turns_days = re.search(r"(\d+) turns? over (\d+) days?", head)
+        return {
+            "rows": int(turns_days.group(1)) if turns_days else 0,
+            "days": int(turns_days.group(2)) if turns_days else 0,
+            "unpriced": count(" unpriced "), "moved": count(" moved by the store "),
+            "unreadable": [l.removeprefix("usage-export: ") for l in ran.stderr.splitlines()] if ran.returncode else [],
+            "usd": money("the gateway billed"), "estimated_usd": money("ccmorph estimated"),
+            "gateway_rows": count("the gateway billed"), "estimated_rows": count("ccmorph estimated"),
+            "list_rows": count("left for ccusage"),
+        }
 
 ABSENT = object()
 
@@ -164,7 +201,6 @@ def test_the_exporter_refuses_exactly_the_costs_the_shim_refuses(tmp_path):
     day = read_day(output, "2026-10-16")
     assert [r["costUSD"] for r in day] == [1e13] and stats["usd"] == 1e13
     assert stats["unpriced"] == 1 and stats["gateway_rows"] == 1
-    assert ue.COST_LIMIT == SHIM_COST_LIMIT
 
 
 def test_a_billed_and_an_estimated_cost_are_told_apart(tmp_path):
@@ -287,126 +323,6 @@ def test_a_rerun_drops_days_whose_last_usable_receipt_is_gone(tmp_path, gone):
     assert stats["usd"] == sum(r.get("costUSD", 0) for r in exported)  # summary and consumer input agree
 
 
-@pytest.mark.parametrize("overlap", ["rewritten", "removed"],
-                         ids=["rewritten-issue-246", "removed-issue-246"])
-def test_another_run_touching_a_stale_day_is_never_undone(tmp_path, monkeypatch, overlap):
-    """Two exports can overlap: a day the other one wrote while this one reads receipts is
-    that run's snapshot, not ours to remove, and a day it removed first is already the state
-    this run wanted, so this run still finishes."""
-    rows, output = tmp_path / "rows", tmp_path / "out"
-    ledger = output / "projects" / "ccmorph-ledger"
-    rows.mkdir()
-    write(rows, "a.json", receipt("a", "claude-opus-5-5", "2026-10-15T01:00:00+00:00"))
-    ledger.mkdir(parents=True)
-    stale = ledger / "2026-10-16.jsonl"
-    stale.write_text("previous export\n")
-    earlier = local(2026, 10, 17, 3)
-    os.utime(stale, (earlier.timestamp(), earlier.timestamp()))
-
-    raced = []
-    if overlap == "rewritten":
-        convert = ue.convert
-
-        def other_run(row):
-            answer = convert(row)
-            if not raced:
-                raced.append(1)
-                stale.write_text("the other run's export\n")
-                later = local(2026, 10, 18, 3)
-                os.utime(stale, (later.timestamp(), later.timestamp()))
-            return answer
-
-        monkeypatch.setattr(ue, "convert", other_run)
-    else:
-        owned = ue.owned_days
-
-        def other_run(ledger_dir):
-            listed = owned(ledger_dir)
-            if not raced:
-                raced.append(1)
-                stale.unlink()
-            return listed
-
-        monkeypatch.setattr(ue, "owned_days", other_run)
-
-    stats = ue.export(rows, output)
-
-    assert raced == [1], "the overlapping run must have acted while this export was running"
-    assert stats["rows"] == 1
-    assert stale.read_text() == "the other run's export\n" if overlap == "rewritten" else not stale.exists()
-    assert (output / "ccusage.json").exists()  # the run finished either way
-
-
-def test_a_listed_receipt_the_move_took_mid_read_is_skipped_issue_583(tmp_path, monkeypatch):
-    """The pre-shard move links each flat receipt into its day folder and then removes
-    the flat name (#513), and this export lists first and opens later, so the mover can
-    empty a listed path between the two. A vanished path is the move's relocation, not a
-    damaged store: the run skips it whole, finishes, and its summary names the count —
-    the skip #552 installed in the Go readers, and the one owned_days here already
-    makes two functions away (#583)."""
-    rows, output = tmp_path / "rows", tmp_path / "out"
-    rows.mkdir()
-    write(rows, "a.json", receipt("a", "claude-opus-5-5", "2026-10-16T01:00:00+00:00", cost=1))
-    write(rows, "b.json", receipt("b", "claude-opus-5-5", "2026-10-16T02:00:00+00:00", cost=2))
-    gone = rows / "b.json"
-
-    reader = ue.receipt_rows
-    raced = []
-
-    def mover(root, since):
-        # receipt_rows lists the whole store before it yields its first row, so a
-        # name removed after that first row is one the listing already holds.
-        listed = reader(root, since)
-        first = next(listed)
-        raced.append(first[0].name)
-        gone.unlink()  # the move removes the flat name after the listing, before its read
-        yield first
-        yield from listed
-
-    monkeypatch.setattr(ue, "receipt_rows", mover)
-
-    stats = ue.export(rows, output)
-
-    assert raced == ["a.json"], "the move must land between the listing and the read of b.json"
-    assert stats["rows"] == 1 and stats["moved"] == 1 and stats["usd"] == 1
-    assert [r["costUSD"] for r in read_day(output, "2026-10-16")] == [1]
-    assert "1 receipt moved by the store mid-run, skipped" in ue.report(stats, output, rows).splitlines()
-
-
-def test_a_day_folder_receipt_gone_between_listing_and_read_is_skipped_issue_583(tmp_path, monkeypatch):
-    """A day folder is listed whole before its receipts are read, and compaction (#642)
-    removes a folder's names once their archive is published, so the same race reaches
-    a day folder: a name its listing holds and its read cannot open is skipped and
-    counted, the way the Go readers' receiptMarks skips it (#552, #583)."""
-    rows, output = tmp_path / "rows", tmp_path / "out"
-    day = rows / "2026-10-16"
-    day.mkdir(parents=True)
-    write(day, "a.json", receipt("a", "claude-opus-5-5", "2026-10-16T01:00:00+00:00", cost=1))
-    write(day, "b.json", receipt("b", "claude-opus-5-5", "2026-10-16T02:00:00+00:00", cost=2))
-    gone = day / "b.json"
-    real_scandir = os.scandir
-    raced = []
-
-    def scandir(path):
-        if os.fspath(path) != os.fspath(day):
-            return real_scandir(path)
-        with real_scandir(path) as entries:
-            listed = sorted(entries, key=lambda e: e.name)
-        for entry in listed:
-            entry.is_file(follow_symlinks=False)  # the listing's own view, taken before the race
-        raced.append([e.name for e in listed])
-        gone.unlink()  # the name leaves after the folder's listing, before its read
-        return contextlib.nullcontext(iter(listed))
-
-    monkeypatch.setattr(ue.os, "scandir", scandir)
-
-    stats = ue.export(rows, output)
-
-    assert raced == [["a.json", "b.json"]], "the folder must be listed before b.json goes"
-    assert stats["rows"] == 1 and stats["moved"] == 1 and stats["usd"] == 1
-    assert [r["costUSD"] for r in read_day(output, "2026-10-16")] == [1]
-
-
 def test_a_receipt_still_there_but_unreadable_still_fails_the_export_issue_583(tmp_path):
     """The moved-by-the-mover skip reads only a path that is gone: a receipt that is
     still there and cannot be read is damage or permissions, and the run still fails
@@ -431,7 +347,7 @@ def test_a_receipt_still_there_but_unreadable_still_fails_the_export_issue_583(t
     assert day.read_bytes() == before, "a run that could not read every receipt rewrote the export"
 
     ran = subprocess.run(
-        [sys.executable, str(EXPORTER), "--output", str(output), "--source", str(rows)],
+        [str(EXPORTER), "--output", str(output), "--source", str(rows)],
         capture_output=True, text=True, timeout=HANG_TIMEOUT)
     assert ran.returncode == 1, ran.stdout + ran.stderr
     assert f"usage-export: {rows / 'b.json'}: Permission denied" in ran.stderr
@@ -784,9 +700,14 @@ def test_the_exported_timestamp_is_utc_with_milliseconds_and_z(tmp_path):
     assert read_day(output, "2026-10-22")[0]["timestamp"] == "2026-10-22T01:48:09.023Z"
 
 
-def test_the_python_floor_scan_covers_the_exporter():
-    """Issue #248: the exporter stays in the Python floor scan."""
-    assert is_python_helper(str(EXPORTER), EXPORTER.read_text())
+def test_the_exporter_is_a_shim_over_the_core_not_a_program():
+    """The export is `ccmorph-core usage-export`, one implementation of the receipt
+    count shared with quota; share/usage-export only finds the core and execs it."""
+    text = EXPORTER.read_text()
+    assert text.startswith("#!/bin/sh\n")
+    assert 'exec "$core" usage-export "$@"' in text
+    assert os.access(EXPORTER, os.X_OK)
+    assert len(text.splitlines()) < 40, "the shim grew into a program"
 
 
 @pytest.mark.parametrize("via", ["path", "symlink"], ids=["direct-issue-261", "through-a-symlink-issue-416"])
@@ -844,7 +765,7 @@ def test_a_fresh_install_exports_zeroes_before_the_first_session_issue_647(tmp_p
         state_root = tmp_path / "state"
         env["XDG_STATE_HOME"] = str(state_root)
 
-    ran = subprocess.run([sys.executable, str(EXPORTER), "--output", str(output)],
+    ran = subprocess.run([str(EXPORTER), "--output", str(output)],
                          capture_output=True, text=True, timeout=HANG_TIMEOUT, env=env)
 
     assert ran.returncode == 0, ran.stderr
@@ -872,7 +793,7 @@ def test_a_named_source_that_is_not_a_folder_refuses_naming_the_path_issue_843(t
         rows.write_text("not a folder\n")
 
     ran = subprocess.run(
-        [sys.executable, str(EXPORTER), "--output", str(output), "--source", str(rows)],
+        [str(EXPORTER), "--output", str(output), "--source", str(rows)],
         capture_output=True, text=True, timeout=HANG_TIMEOUT)
 
     assert ran.returncode == 1
@@ -891,7 +812,7 @@ def test_an_unreadable_named_source_exits_nonzero_naming_the_folder_issue_843(tm
     rows.chmod(0o000)
     try:
         ran = subprocess.run(
-            [sys.executable, str(EXPORTER), "--output", str(output), "--source", str(rows)],
+            [str(EXPORTER), "--output", str(output), "--source", str(rows)],
             capture_output=True, text=True, timeout=HANG_TIMEOUT)
     finally:
         rows.chmod(0o700)  # let tmp_path clean up
@@ -910,8 +831,12 @@ def test_a_source_behind_an_unsearchable_parent_refuses_naming_the_folder_issue_
         root = pathlib.Path(d)
         parent, source = root / "private", root / "private" / "receipts"
         source.mkdir(parents=True)
-        script = root / "exporter"
+        script = root / "share" / "usage-export"
+        script.parent.mkdir()
         shutil.copyfile(EXPORTER, script)
+        script.chmod(0o755)
+        (root / "libexec").mkdir()
+        (root / "libexec" / "ccmorph-core").symlink_to(EXPORTER.parent.parent / "libexec" / "ccmorph-core")
         who = {}
         if os.geteuid() == 0:
             root.chmod(0o755)  # let an unprivileged reader reach its own paths
@@ -923,7 +848,7 @@ def test_a_source_behind_an_unsearchable_parent_refuses_naming_the_folder_issue_
         parent.chmod(0o000)
         try:
             ran = subprocess.run(
-                [sys.executable, str(script), "--output", str(root / "out"), "--source", str(source)],
+                [str(script), "--output", str(root / "out"), "--source", str(source)],
                 capture_output=True, text=True, timeout=HANG_TIMEOUT, **who)
         finally:
             parent.chmod(0o700)
@@ -967,7 +892,7 @@ def test_an_existing_empty_source_still_exits_zero_and_prints_the_folder_issue_8
     rows.mkdir()
 
     ran = subprocess.run(
-        [sys.executable, str(EXPORTER), "--output", str(output), "--source", str(rows)],
+        [str(EXPORTER), "--output", str(output), "--source", str(rows)],
         capture_output=True, text=True, timeout=HANG_TIMEOUT)
 
     assert ran.returncode == 0, ran.stderr
@@ -996,7 +921,7 @@ def test_the_summary_names_a_missing_ccusage_instead_of_printing_a_dead_command_
         env["PATH"] = f"{bin_dir}{os.pathsep}{env['PATH']}"
 
     ran = subprocess.run(
-        [sys.executable, str(EXPORTER), "--output", str(output), "--source", str(rows)],
+        [str(EXPORTER), "--output", str(output), "--source", str(rows)],
         capture_output=True, text=True, timeout=HANG_TIMEOUT, env=env)
 
     assert ran.returncode == 0, ran.stderr
@@ -1023,7 +948,7 @@ def test_the_printed_source_reaches_the_folder_the_run_read_issue_843(tmp_path):
     env = {k: v for k, v in os.environ.items() if k != "XDG_STATE_HOME"}
     env["XDG_STATE_HOME"] = str(link / "..")  # walked: link -> physical/child, .. -> physical
 
-    ran = subprocess.run([sys.executable, str(EXPORTER), "--output", str(tmp_path / "out")],
+    ran = subprocess.run([str(EXPORTER), "--output", str(tmp_path / "out")],
                          env=env, capture_output=True, text=True, timeout=HANG_TIMEOUT)
 
     assert ran.returncode == 0, ran.stderr
@@ -1046,36 +971,12 @@ def test_an_archive_missing_a_piece_names_the_file_not_an_errno_issue_647(tmp_pa
     (rows / f"2026-10-16{present}").write_text("{}\n")
 
     ran = subprocess.run(
-        [sys.executable, str(EXPORTER), "--output", str(output), "--source", str(rows)],
+        [str(EXPORTER), "--output", str(output), "--source", str(rows)],
         capture_output=True, text=True, timeout=HANG_TIMEOUT)
 
     assert ran.returncode == 1
     assert f"2026-10-16{missing} is missing" in ran.stderr
     assert "[Errno" not in ran.stderr and "Traceback" not in ran.stderr
-
-
-@pytest.mark.parametrize("error, told", [
-    (errno.ENOENT, "{path} is missing"),
-    (errno.EACCES, "{path}: Permission denied"),
-], ids=["missing-issue-647", "unreadable-issue-647"])
-def test_an_os_error_reaching_the_command_is_told_without_an_errno_issue_647(
-        tmp_path, monkeypatch, capsys, error, told):
-    """#647: whatever file a run finds missing or unreadable — a day folder the
-    store compacted away mid-run, an output folder it may not write — the
-    command's last word names the path and what is wrong with it, never Python's
-    own "[Errno N] ..." spelling."""
-    path = tmp_path / "rows/2026-10-16"
-
-    def failing(*_args):
-        raise OSError(error, os.strerror(error), str(path))
-
-    monkeypatch.setattr(ue, "export", failing)
-    monkeypatch.setattr(sys, "argv", ["usage-export", "--output", str(tmp_path / "out")])
-    with pytest.raises(SystemExit) as stopped:
-        ue.main()
-
-    assert stopped.value.code == 1
-    assert capsys.readouterr().err == "usage-export: " + told.format(path=path) + "\n"
 
 
 def test_a_blocked_destination_is_named_not_the_temporary_file_issue_647(tmp_path):
@@ -1089,7 +990,7 @@ def test_a_blocked_destination_is_named_not_the_temporary_file_issue_647(tmp_pat
     (output / "ccusage.json").mkdir(parents=True)
 
     ran = subprocess.run(
-        [sys.executable, str(EXPORTER), "--output", str(output), "--source", str(rows)],
+        [str(EXPORTER), "--output", str(output), "--source", str(rows)],
         capture_output=True, text=True, timeout=HANG_TIMEOUT)
 
     assert ran.returncode == 1
@@ -1131,7 +1032,7 @@ def test_the_summary_names_where_the_files_went_and_the_command_to_run_next_issu
         tail = ["ccusage is not installed: no ccmorph install provides it; get it from "
                 "https://github.com/ccusage/ccusage, and --help prints the command to run"]
     ran = subprocess.run(
-        [sys.executable, str(EXPORTER), "--output", str(output), "--source", str(rows),
+        [str(EXPORTER), "--output", str(output), "--source", str(rows),
          "--since", "20261016"],
         capture_output=True, text=True, timeout=HANG_TIMEOUT, env=env)
 
@@ -1178,7 +1079,7 @@ def test_the_printed_command_runs_as_printed_for_a_folder_with_spaces_issue_382(
     stub_env = dict(os.environ, PATH=f"{stub_dir}{os.pathsep}{os.environ['PATH']}")
 
     ran = subprocess.run(
-        [sys.executable, str(EXPORTER), "--output", str(output), "--source", str(rows)],
+        [str(EXPORTER), "--output", str(output), "--source", str(rows)],
         capture_output=True, text=True, timeout=HANG_TIMEOUT, env=stub_env)
     assert ran.returncode == 0, ran.stderr
     command = next(l for l in ran.stdout.splitlines() if l.startswith("CLAUDE_CONFIG_DIR="))
@@ -1200,7 +1101,7 @@ def test_help_prints_the_ccusage_command_that_reads_the_export():
     parser reflowed the description into one paragraph, gluing the command to
     the sentence after it so it could not be copied as one line, and --output
     and --source were bare — a flag and a placeholder, nothing else."""
-    ran = subprocess.run([sys.executable, str(EXPORTER), "--help"],
+    ran = subprocess.run([str(EXPORTER), "--help"],
                          capture_output=True, text=True, timeout=HANG_TIMEOUT)
     assert ran.returncode == 0, ran.stderr
     assert ("CLAUDE_CONFIG_DIR=ROOT ccusage claude daily --instances --config "
@@ -1227,7 +1128,7 @@ def test_help_shows_the_source_default_as_a_real_path_issue_731(tmp_path, state)
         default = tmp_path / "state/ccmorph/usage"
         env["XDG_STATE_HOME"] = str(tmp_path / "state")
 
-    ran = subprocess.run([sys.executable, str(EXPORTER), "--help"], env=env,
+    ran = subprocess.run([str(EXPORTER), "--help"], env=env,
                          capture_output=True, text=True, timeout=HANG_TIMEOUT)
 
     assert ran.returncode == 0, ran.stderr
@@ -1250,7 +1151,7 @@ def test_a_date_in_the_wrong_format_names_the_format_and_an_example_issue_382(tm
     rows, output = tmp_path / "rows", tmp_path / "out"
     rows.mkdir()
     ran = subprocess.run(
-        [sys.executable, str(EXPORTER), "--output", str(output), "--source", str(rows),
+        [str(EXPORTER), "--output", str(output), "--source", str(rows),
          "--since", since],
         capture_output=True, text=True, timeout=HANG_TIMEOUT)
 
@@ -1293,7 +1194,7 @@ def test_a_fresh_install_names_the_cause_after_quota_ran_first(tmp_path):
     first session even beside all that, and neither reader creates it."""
     env, source = _fresh_home(tmp_path, with_parent=True)
     output = tmp_path / "out"
-    ran = subprocess.run([sys.executable, str(EXPORTER), "--output", str(output)],
+    ran = subprocess.run([str(EXPORTER), "--output", str(output)],
                          capture_output=True, text=True, timeout=HANG_TIMEOUT, env=env)
     assert ran.returncode == 0, ran.stderr
     assert "no session has written a receipt there yet" in ran.stdout, ran.stdout
@@ -1312,7 +1213,7 @@ def test_the_first_session_tail_defers_the_command_it_prints(tmp_path):
     env, _ = _fresh_home(tmp_path)
     env["PATH"] = f"{ccusage_stub(tmp_path)}{os.pathsep}{env['PATH']}"
     output = tmp_path / "out"
-    ran = subprocess.run([sys.executable, str(EXPORTER), "--output", str(output)],
+    ran = subprocess.run([str(EXPORTER), "--output", str(output)],
                          capture_output=True, text=True, timeout=HANG_TIMEOUT, env=env)
     assert ran.returncode == 0, ran.stderr
     _, marker, tail = ran.stdout.partition(" moved by the store mid-run, skipped\n")
@@ -1333,7 +1234,7 @@ def test_the_first_session_names_both_gaps_when_ccusage_is_missing(tmp_path):
     emptybin.mkdir()
     env["PATH"] = str(emptybin)
     output = tmp_path / "out"
-    ran = subprocess.run([sys.executable, str(EXPORTER), "--output", str(output)],
+    ran = subprocess.run([str(EXPORTER), "--output", str(output)],
                          capture_output=True, text=True, timeout=HANG_TIMEOUT, env=env)
     assert ran.returncode == 0, ran.stderr
     assert "no session has written a receipt there yet" in ran.stdout
@@ -1345,7 +1246,7 @@ def test_the_help_names_the_first_session_gap_and_keeps_the_command(tmp_path):
     """The issue's 'the export help says so too': --help explains the fresh
     install's empty report and the launch, and the README sends readers here
     for the ccusage command, so its copyable line stays on its own line."""
-    ran = subprocess.run([sys.executable, str(EXPORTER), "--help"],
+    ran = subprocess.run([str(EXPORTER), "--help"],
                          capture_output=True, text=True, timeout=HANG_TIMEOUT)
     assert ran.returncode == 0, ran.stderr
     assert "first session" in ran.stdout and "ccmorph run <profile>" in ran.stdout
@@ -1359,7 +1260,7 @@ def test_the_absent_default_path_passed_as_source_still_refuses(tmp_path):
     default would use is still the typo refusal, and it writes nothing."""
     env, source = _fresh_home(tmp_path)
     output = tmp_path / "out"
-    ran = subprocess.run([sys.executable, str(EXPORTER), "--output", str(output),
+    ran = subprocess.run([str(EXPORTER), "--output", str(output),
                           "--source", str(source)],
                          capture_output=True, text=True, timeout=HANG_TIMEOUT, env=env)
     assert ran.returncode == 1, ran.stdout
@@ -1377,7 +1278,7 @@ def test_a_symlink_default_to_an_empty_store_keeps_the_zero_report(tmp_path):
     source.parent.mkdir(parents=True)
     source.symlink_to(real)
     output = tmp_path / "out"
-    ran = subprocess.run([sys.executable, str(EXPORTER), "--output", str(output)],
+    ran = subprocess.run([str(EXPORTER), "--output", str(output)],
                          capture_output=True, text=True, timeout=HANG_TIMEOUT, env=env)
     assert ran.returncode == 0, ran.stderr
     assert ran.stdout.splitlines()[0] == (
@@ -1392,7 +1293,7 @@ def test_a_file_at_the_default_source_refuses_naming_the_path(tmp_path):
     source.parent.mkdir(parents=True)
     source.write_text("not a folder\n")
     output = tmp_path / "out"
-    ran = subprocess.run([sys.executable, str(EXPORTER), "--output", str(output)],
+    ran = subprocess.run([str(EXPORTER), "--output", str(output)],
                          capture_output=True, text=True, timeout=HANG_TIMEOUT, env=env)
     assert ran.returncode == 1, ran.stdout
     assert "no session" not in ran.stdout
@@ -1408,7 +1309,7 @@ def test_a_default_store_behind_an_unsearchable_parent_refuses(tmp_path):
     source.mkdir(parents=True)
     source.parent.chmod(0o000)
     try:
-        ran = subprocess.run([sys.executable, str(EXPORTER), "--output", str(tmp_path / "out")],
+        ran = subprocess.run([str(EXPORTER), "--output", str(tmp_path / "out")],
                              capture_output=True, text=True, timeout=HANG_TIMEOUT, env=env)
     finally:
         source.parent.chmod(0o700)  # let tmp_path clean up
@@ -1422,7 +1323,7 @@ def test_a_fresh_install_with_since_names_the_same_gap(tmp_path):
     same cause, and a malformed --since is still the date diagnostic."""
     env, _ = _fresh_home(tmp_path)
     output = tmp_path / "out"
-    ran = subprocess.run([sys.executable, str(EXPORTER), "--output", str(output),
+    ran = subprocess.run([str(EXPORTER), "--output", str(output),
                           "--since", "20261101"],
                          capture_output=True, text=True, timeout=HANG_TIMEOUT, env=env)
     assert ran.returncode == 0, ran.stderr
@@ -1430,7 +1331,7 @@ def test_a_fresh_install_with_since_names_the_same_gap(tmp_path):
     assert (output / "ccusage.json").is_file()
 
     bad = tmp_path / "out-bad"
-    ran = subprocess.run([sys.executable, str(EXPORTER), "--output", str(bad),
+    ran = subprocess.run([str(EXPORTER), "--output", str(bad),
                           "--since", "202611"],
                          capture_output=True, text=True, timeout=HANG_TIMEOUT, env=env)
     assert ran.returncode == 1 and "YYYYMMDD" in ran.stderr
@@ -1453,7 +1354,7 @@ def test_a_present_store_reading_empty_keeps_the_ordinary_report(tmp_path, state
                                         cost=1.0, complete=False))
     env["PATH"] = f"{ccusage_stub(tmp_path)}{os.pathsep}{env['PATH']}"
     output = tmp_path / "out"
-    argv = [sys.executable, str(EXPORTER), "--output", str(output)]
+    argv = [str(EXPORTER), "--output", str(output)]
     if state == "filtered":
         argv += ["--since", "20261101"]
     ran = subprocess.run(argv, capture_output=True, text=True, timeout=HANG_TIMEOUT, env=env)
@@ -1474,7 +1375,7 @@ def test_an_absent_default_keeps_older_days_outside_the_range(tmp_path):
     write(source, "a.json", receipt("a", "claude-opus-5-5", "2026-10-01T09:00:00+08:00",
                                     cost=1.0))
     output = tmp_path / "out"
-    ran = subprocess.run([sys.executable, str(EXPORTER), "--output", str(output)],
+    ran = subprocess.run([str(EXPORTER), "--output", str(output)],
                          capture_output=True, text=True, timeout=HANG_TIMEOUT, env=env)
     assert ran.returncode == 0, ran.stderr
     assert read_day(output, "2026-10-01")
@@ -1482,7 +1383,7 @@ def test_an_absent_default_keeps_older_days_outside_the_range(tmp_path):
 
     env, _ = _fresh_home(tmp_path)  # same env values; the tree is gone again
     env["PATH"] = f"{ccusage_stub(tmp_path)}{os.pathsep}{env['PATH']}"
-    ran = subprocess.run([sys.executable, str(EXPORTER), "--output", str(output),
+    ran = subprocess.run([str(EXPORTER), "--output", str(output),
                           "--since", "20261101"],
                          capture_output=True, text=True, timeout=HANG_TIMEOUT, env=env)
     assert ran.returncode == 0, ran.stderr

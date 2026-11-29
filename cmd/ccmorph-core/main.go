@@ -51,6 +51,8 @@ var commands = map[string]func(args []string){
 	},
 	"context-probe": func(a []string) { os.Exit(ctxwindow.ProbeMain(a, os.Stdin, os.Stdout, os.Stderr)) },
 	"quota":         func(a []string) { os.Exit(quota.Main(a, os.Stdin, os.Stdout, os.Stderr)) },
+	// the ccusage export of the receipt store; share/usage-export execs it
+	"usage-export": func(a []string) { os.Exit(quota.ExportMain(a, os.Stdout, os.Stderr)) },
 }
 
 func usage() string {

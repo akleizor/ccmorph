@@ -30,6 +30,12 @@ func readUsageDay(dir string) ([]storedUsageRow, error) {
 // and the export do (#654). A row gone between listing and read is the store's
 // own relocation and is skipped without a word, as every reader skips it.
 func readUsageDayNoting(dir string, unreadable func(path string, err error)) ([]storedUsageRow, error) {
+	return readUsageDayNotes(dir, unreadable, nil)
+}
+
+// readUsageDayNotes is readUsageDayNoting that also tells moved about each
+// listed row gone before its read, for the reader that counts them.
+func readUsageDayNotes(dir string, unreadable func(path string, err error), moved func(path string)) ([]storedUsageRow, error) {
 	entries, err := os.ReadDir(dir)
 	if err != nil && !errors.Is(err, os.ErrNotExist) {
 		return nil, err
@@ -46,7 +52,11 @@ func readUsageDayNoting(dir string, unreadable func(path string, err error)) ([]
 			// owned by someone else — never stops the day: a hook pass is a
 			// reading of what can be read. A row still there is told to the
 			// caller, which decides whether a total can stand without it.
-			if unreadable != nil && !errors.Is(err, os.ErrNotExist) {
+			if errors.Is(err, os.ErrNotExist) {
+				if moved != nil {
+					moved(path)
+				}
+			} else if unreadable != nil {
 				unreadable(path, err)
 			}
 			continue
@@ -56,7 +66,10 @@ func readUsageDayNoting(dir string, unreadable func(path string, err error)) ([]
 	archivePath := dir + ".jsonl"
 	archived, err := paths.ReadUsageArchive(archivePath)
 	if err != nil {
-		return nil, err
+		if !indexOverNoContent(archivePath, dir) {
+			return nil, err
+		}
+		archived = nil // the folder holds the day whole; the damaged name is left as it is
 	}
 	for i, row := range archived {
 		key := row.Name
@@ -81,6 +94,23 @@ func readUsageDayNoting(dir string, unreadable func(path string, err error)) ([]
 		out = append(out, rows[key])
 	}
 	return out, nil
+}
+
+// indexOverNoContent is a day whose index is there as something a reader cannot
+// open (a FIFO under its name) over no content, with the day's folder beside it:
+// the first-publication leftover ReadUsageArchive heals when the index is a
+// file, here read as the folder alone and never removed, so every reader of the
+// store, the export included, answers the day from its folder (#804). The
+// compactor reads the pair through ReadUsageArchive itself and names the damage.
+func indexOverNoContent(archivePath, dir string) bool {
+	if _, err := os.Lstat(archivePath); !errors.Is(err, os.ErrNotExist) {
+		return false
+	}
+	if _, err := os.Lstat(archivePath + ".idx"); err != nil {
+		return false
+	}
+	info, err := os.Stat(dir)
+	return err == nil && info.IsDir()
 }
 
 // usageRowsNamed is readUsageDay limited to the given names: under each, the
@@ -210,6 +240,22 @@ func usageRowsFor(dir, responseID, turnID string, allSpills, legacy bool) ([]sto
 	return rows, nil
 }
 
+// UsageReceipt is one stored receipt: the path it was read from and its bytes.
+type UsageReceipt struct {
+	Path string
+	Raw  []byte
+}
+
+// ReceiptNotes are the two things a read of the store tells its caller about
+// a receipt it does not return. Either may be nil.
+type ReceiptNotes struct {
+	// Unreadable is a receipt still there that could not be read.
+	Unreadable func(path string, err error)
+	// Moved is a listed receipt gone before its read: the store's own
+	// relocation, not damage (#583).
+	Moved func(path string)
+}
+
 // ReadUsageWindow is every receipt the store holds in its flat top level and in
 // the UTC days [first, last], read the way the report reads them: the flat
 // receipts first, then each day's live folder merged with its archive by the
@@ -225,18 +271,42 @@ func usageRowsFor(dir, responseID, turnID string, allSpills, legacy bool) ([]sto
 // see every receipt, so a month with an unreadable receipt is the total the
 // report and the export give (#654). The caller holds the store's shared lock.
 func ReadUsageWindow(base, first, last string, unreadable func(path string, err error)) ([][]byte, error) {
+	receipts, err := ReadUsageReceipts(base, first, last, ReceiptNotes{Unreadable: unreadable})
+	if err != nil {
+		return nil, err
+	}
+	out := make([][]byte, len(receipts))
+	for i, r := range receipts {
+		out[i] = r.Raw
+	}
+	return out, nil
+}
+
+// ReadUsageReceipts is ReadUsageWindow with each receipt's path, and with the
+// receipts that moved mid-read told to notes.Moved. share/usage-export reads
+// the store through it, so the export, the report and quota walk one store the
+// one way.
+func ReadUsageReceipts(base, first, last string, notes ReceiptNotes) ([]UsageReceipt, error) {
+	unreadable := notes.Unreadable
+	if unreadable == nil {
+		unreadable = func(string, error) {}
+	}
 	if err := searchable(base); err != nil {
 		if errors.Is(err, os.ErrNotExist) {
 			return nil, nil
 		}
 		return nil, err
 	}
-	var out, flat [][]byte
+	var out, flat []UsageReceipt
 	for _, path := range flatRowFiles(base) {
 		data, _, err := readRowFile(path)
 		if err == nil {
-			flat = append(flat, data)
-		} else if !errors.Is(err, os.ErrNotExist) {
+			flat = append(flat, UsageReceipt{path, data})
+		} else if errors.Is(err, os.ErrNotExist) {
+			if notes.Moved != nil {
+				notes.Moved(path)
+			}
+		} else {
 			unreadable(path, err)
 		}
 	}
@@ -248,16 +318,16 @@ func ReadUsageWindow(base, first, last string, unreadable func(path string, err 
 				return nil, fmt.Errorf("%s: %w", dir, err)
 			}
 			for _, row := range archived {
-				out = append(out, row.Data)
+				out = append(out, UsageReceipt{filepath.Join(dir, row.Name), row.Data})
 			}
 			continue
 		}
-		rows, err := readUsageDayNoting(dir, unreadable)
+		rows, err := readUsageDayNotes(dir, unreadable, notes.Moved)
 		if err != nil {
 			return nil, err
 		}
 		for _, row := range rows {
-			out = append(out, row.Data)
+			out = append(out, UsageReceipt{filepath.Join(dir, row.Name), row.Data})
 		}
 	}
 	return append(out, flat...), nil
@@ -267,5 +337,8 @@ func ReadUsageWindow(base, first, last string, unreadable func(path string, err 
 // folder that lists but cannot be searched (mode 0400) names receipts no read
 // can reach, which is the folder's damage, not one receipt's (#545).
 func searchable(dir string) error {
-	return syscall.Access(dir, 0x4|0x1) // R_OK|X_OK
+	if err := syscall.Access(dir, 0x4|0x1); err != nil { // R_OK|X_OK
+		return &os.PathError{Op: "access", Path: dir, Err: err} // named, so a caller can tell the person which folder
+	}
+	return nil
 }

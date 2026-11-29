@@ -74,6 +74,29 @@ func billable(v *float64) bool {
 	return v != nil && !math.IsInf(*v, 0) && !math.IsNaN(*v) && *v >= 0 && *v < costLimit
 }
 
+// priceKind is how a receipt's turn was priced.
+type priceKind int
+
+const (
+	unpriced  priceKind = iota // no billable price in the receipt
+	billed                     // the gateway's own cost
+	estimated                  // the shim's models.dev list price, never billed
+)
+
+// priceOf is the one pricing rule of every reader of a receipt: the billed
+// cost when it is billable, else the estimate when that is, else the turn is
+// unpriced. quota's month read and share/usage-export both take it from here,
+// so a turn is billed, estimated or unpriced the same way in each.
+func priceOf(cost, estimate *float64) (float64, priceKind) {
+	switch {
+	case billable(cost):
+		return *cost, billed
+	case billable(estimate):
+		return *estimate, estimated
+	}
+	return 0, unpriced
+}
+
 // spendEntry is a gateway or budget profile's row. It reads the receipts the
 // profile's own turns wrote; it never makes a request, so it costs nothing. A
 // store the read could not see whole is not an empty month: the entry carries
@@ -323,11 +346,8 @@ func decodeRow(raw []byte) *spendRow {
 	} else {
 		out.Key = hashKey(r.contentKey())
 	}
-	switch {
-	case billable(r.Usage.Cost):
-		out.Cost, out.Priced = *r.Usage.Cost, true
-	case billable(r.Usage.EstimatedCost):
-		out.Cost, out.Priced, out.Estimated = *r.Usage.EstimatedCost, true, true
+	if cost, kind := priceOf(r.Usage.Cost, r.Usage.EstimatedCost); kind != unpriced {
+		out.Cost, out.Priced, out.Estimated = cost, true, kind == estimated
 	}
 	return out
 }

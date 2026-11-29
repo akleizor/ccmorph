@@ -7,6 +7,10 @@
 
 ## Unreleased
 
+### Changed
+
+- The usage export is Go: `share/usage-export` is a short sh script over `ccmorph-core usage-export`, so no Python runs in it and `python3` is no longer needed for the export. It counts a receipt through the code quota counts it with (`util.ResponseKey`, one pricing rule), so the two cannot drift. One behaviour follows quota: a turn whose billed cost is damaged but whose estimate is good now exports as an estimate, where it was counted unpriced. Same flags, files, messages and exit codes otherwise.
+
 ### Fixed
 
 - The cliproxyapi-missing answer on a machine without brew names `brew install cliproxyapi` beside the project page, so a brew-first reader has the command (#1081).
