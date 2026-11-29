@@ -752,15 +752,29 @@ if [[ "${1:-}" == "--uninstall" ]]; then
   [[ -d "$CONFIG_DIR" ]] && (( _un_redirected )) && print -r -- "  $_un_code_dir  ($_un_code)"
   (( ${#_un_hist} )) && print -r -- "  ${(j:, :)_un_hist}  (shared session history, shared with claude)"
   (( _un_has_state )) && print -r -- "  $_un_state_named  (usage receipts)"
-  (( ${#_un_keychain} )) && print -r -- "  login keychain  (${#_un_keychain} ccmorph item(s))"
+  (( ${#_un_keychain} )) && print -r -- "  macOS keychains  (${#_un_keychain} ccmorph item(s))"
   if (( ${#_un_rm} + ${#_un_keychain} )); then
     print -r -- "To remove those too:"
   fi
   if (( ${#_un_rm} )); then
     print -r -- "  rm -rf" "${(q-)_un_rm[@]}"
   fi
+  _un_login_keychain=
+  if (( ${#${(M)_un_keychain:#login.*}} )); then
+    if _un_login_keychain=$(command security login-keychain 2>/dev/null); then
+      _un_login_keychain=${_un_login_keychain#*\"}
+      _un_login_keychain=${_un_login_keychain%\"}
+    fi
+    [[ $_un_login_keychain == /* && $_un_login_keychain != *$'\n'* ]] || _un_login_keychain=
+  fi
   for _un_ref in "${_un_keychain[@]}"; do
-    print -r -- "  security delete-generic-password -s ccmorph -a ${(q-)_un_ref}"
+    if [[ $_un_ref != login.* ]]; then
+      print -r -- "  security delete-generic-password -s ccmorph -a ${(q-)_un_ref}"
+    elif [[ -n $_un_login_keychain ]]; then
+      print -r -- "  security delete-generic-password -s ccmorph -a ${(q-)_un_ref} ${(q-)_un_login_keychain}"
+    else
+      print -r -- "  In Keychain Access, remove service ccmorph, account $_un_ref, from the login keychain."
+    fi
   done
   (( ${#_un_links} )) && print -rl -- "${_un_links[@]}"
   print -r -- "Plugins installed from a profile live in $HOME/.claude/plugins and keep working in claude."

@@ -17,6 +17,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/akleizor/ccmorph/ctxwindow"
 	"github.com/akleizor/ccmorph/profile"
 )
 
@@ -34,12 +35,12 @@ func TestKeychainDeleteRefusesALongStemWithoutTouchingTheKeychain(t *testing.T) 
 	calls := filepath.Join(state, "calls")
 
 	long := strings.Repeat("a", profile.MaxNameLen+1)
-	KeychainDelete(long)
+	KeychainDelete(long, map[string]string{"api_key": keychainRef(long, "api_key")})
 	if data, err := os.ReadFile(calls); err == nil {
 		t.Fatalf("KeychainDelete ran security for a %d-byte name: %s", len(long), data)
 	}
 
-	KeychainDelete("delete_probe")
+	KeychainDelete("delete_probe", map[string]string{"api_key": "keychain:delete_probe.api_key", "token": "keychain:delete_probe.token"})
 	data, err := os.ReadFile(calls)
 	want := "delete-generic-password -s ccmorph -a delete_probe.api_key\n" +
 		"delete-generic-password -s ccmorph -a delete_probe.token\n"
@@ -71,11 +72,8 @@ func TestKeychainMigrateMovesThePlainKeyAndReadsItBack(t *testing.T) {
 	if err := KeychainMigrate(dir); err != nil {
 		t.Fatal(err)
 	}
-	data, _ := os.ReadFile(conf)
-	if !strings.Contains(string(data), "api_key=keychain:"+name+".api_key") || strings.Contains(string(data), "sk-") {
-		t.Fatal(string(data))
-	}
-	if got, err := profile.KeychainGet("keychain:" + name + ".api_key"); err != nil || got != secret {
+	ref := savedLoginRef(t, conf, name)
+	if got, err := profile.KeychainGet(ref); err != nil || got != secret {
 		t.Fatalf("got %q %v", got, err)
 	}
 }
@@ -114,14 +112,9 @@ func TestKeychainWalkMigratesEveryConfUnderABracketedRoot(t *testing.T) {
 	if err := keychainWalk(root); err != nil {
 		t.Fatal(err)
 	}
+	refs := map[string]string{}
 	for _, name := range []string{"a", "b"} {
-		data, err := os.ReadFile(filepath.Join(root, name+".conf"))
-		if err != nil {
-			t.Fatal(err)
-		}
-		if !strings.Contains(string(data), "api_key=keychain:"+name+".api_key") {
-			t.Fatalf("%s.conf was not migrated under a root holding `[`: %s", name, data)
-		}
+		refs[name] = strings.TrimPrefix(savedLoginRef(t, filepath.Join(root, name+".conf"), name), "keychain:")
 	}
 
 	// The keychain saw exactly the a and b writes, once each: one store per
@@ -129,11 +122,11 @@ func TestKeychainWalkMigratesEveryConfUnderABracketedRoot(t *testing.T) {
 	// The add log, not the final store, because -U makes a second add
 	// overwrite the first: main counted the stdin commands and this count
 	// holds the same line, so a duplicate write is caught again.
-	if adds, want := fakeSecurityAdds(t, state), []string{"ccmorph\ta.api_key", "ccmorph\tb.api_key"}; fmt.Sprint(adds) != fmt.Sprint(want) {
+	if adds, want := fakeSecurityAdds(t, state), []string{"ccmorph\t" + refs["a"], "ccmorph\t" + refs["b"]}; fmt.Sprint(adds) != fmt.Sprint(want) {
 		t.Fatalf("the walk issued %d adds %q, want exactly %q; it migrated nothing, a skipped conf, or wrote one twice", len(adds), adds, want)
 	}
 	stored := fakeSecurityStored(t, state)
-	if len(stored) != 2 || stored["a.api_key"] != "sk-plain-a" || stored["b.api_key"] != "sk-plain-b" {
+	if len(stored) != 2 || stored[refs["a"]] != "sk-plain-a" || stored[refs["b"]] != "sk-plain-b" {
 		t.Fatalf("the walk stored %v, want exactly a and b's api_key; the walk migrated nothing or a skipped conf", stored)
 	}
 
@@ -151,6 +144,119 @@ func TestKeychainWalkMigratesEveryConfUnderABracketedRoot(t *testing.T) {
 		!strings.Contains(string(data), "api_key=sk-plain-c") {
 		t.Fatalf("the link's target was rewritten, so the walk visited c.conf: %s (%v)", data, err)
 	}
+}
+
+// GH-1085: add stores the key of the one profile it just wrote, before the
+// next launch's state-wide migration could see it. The helper must touch only
+// the matching <name>.conf: a sibling's plain key stays exactly as it was, and
+// a name or path that is not the profile's is refused before any keychain
+// command runs.
+func TestKeychainMigrateProfileTouchesOnlyItsOwnConf(t *testing.T) {
+	state := stubSecurity(t)
+	dir := t.TempDir()
+	name := "own1085"
+	conf := filepath.Join(dir, name+".conf")
+	secret := "sk-own-1085"
+	legacyRef := keychainRef(name, "api_key")
+	const legacySecret = "{{SECRET_pq2js6xjwsh3}}"
+	if err := keychainPut(legacyRef, legacySecret, fakeLoginPath(state)); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(conf, []byte("type=apikey\napi_key="+secret+"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	sibling := filepath.Join(dir, "sibling.conf")
+	siblingText := "type=apikey\napi_key=sk-sibling-1085"
+	if err := os.WriteFile(sibling, []byte(siblingText), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := KeychainMigrateProfile(conf, name); err != nil {
+		t.Fatal(err)
+	}
+	first := savedLoginRef(t, conf, name)
+	other := filepath.Join(t.TempDir(), name+".conf")
+	const otherSecret = "sk-other-root-1085"
+	if err := os.WriteFile(other, []byte(fmt.Sprintf("type=apikey\napi_key=%s\n", otherSecret)), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := KeychainMigrateProfile(other, name); err != nil {
+		t.Fatal(err)
+	}
+	second := savedLoginRef(t, other, name)
+	if first == second {
+		t.Error("same-named profiles in different roots share a keychain item")
+	}
+	for _, tc := range []struct{ ref, want string }{{first, secret}, {second, otherSecret}, {legacyRef, legacySecret}} {
+		if got, err := profile.KeychainGet(tc.ref); err != nil || got != tc.want {
+			t.Errorf("keychain read did not return the profile's own credential: %v", err)
+		}
+	}
+	// A renamed conf still owns exactly the item it referenced before mv.
+	renamed := filepath.Join(dir, "renamed.conf")
+	if err := os.Rename(conf, renamed); err != nil {
+		t.Fatal(err)
+	}
+	if err := keychainMove(renamed, "renamed", "", name); err != nil {
+		t.Fatal(err)
+	}
+	if got := savedLoginRef(t, renamed, name); got != first {
+		t.Fatal("rename changed an independent keychain account")
+	}
+	keychainDeleteFields("renamed", map[string]string{"api_key": first})
+	if _, err := profile.KeychainGet(first); err == nil {
+		t.Fatal("removal left the referenced item")
+	}
+	if got, err := profile.KeychainGet(second); err != nil || got != otherSecret {
+		t.Fatal("removal touched the other root's keychain item")
+	}
+	if got, err := os.ReadFile(sibling); err != nil || string(got) != siblingText {
+		t.Fatalf("the sibling conf was rewritten: %q (%v)", got, err)
+	}
+	// A fresh add whose first write failed is retried by the ordinary walk.
+	// That retry may not fall back to the global legacy account either.
+	if err := os.WriteFile(conf, []byte("type=apikey\napi_key="+secret+"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := keychainWalk(dir); err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct{ ref, want string }{{savedLoginRef(t, conf, name), secret}, {second, otherSecret}, {legacyRef, legacySecret}} {
+		if got, err := profile.KeychainGet(tc.ref); err != nil || got != tc.want {
+			t.Errorf("first-use retry did not preserve that profile's credential: %v", err)
+		}
+	}
+	calls, err := os.ReadFile(filepath.Join(state, "calls"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	before := string(calls)
+	link := filepath.Join(dir, "link.conf")
+	if err := os.Symlink(conf, link); err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct{ name, conf, profile string }{
+		{"invalid name", conf, "not-valid"},
+		{"another profile's file", sibling, name},
+		{"symlinked conf", link, "link"},
+		{"absent conf", filepath.Join(dir, "absent.conf"), "absent"},
+	} {
+		if err := KeychainMigrateProfile(tc.conf, tc.profile); err == nil {
+			t.Errorf("%s: the helper accepted a file it does not own", tc.name)
+		}
+	}
+	if after, err := os.ReadFile(filepath.Join(state, "calls")); err != nil || string(after) != before {
+		t.Fatalf("a refused profile still reached the keychain: %q (%v)", after, err)
+	}
+}
+
+func savedLoginRef(t *testing.T, conf, name string) string {
+	t.Helper()
+	_, f, err := ctxwindow.ReadConf(conf)
+	ref := f["api_key"]
+	if err != nil || !strings.HasPrefix(ref, "keychain:login.") || !strings.HasSuffix(ref, "."+name+".api_key") {
+		t.Fatalf("conf does not hold its login keychain reference: %v", err)
+	}
+	return ref
 }
 
 // keychainPut and profile.KeychainGet carry no darwin gate of their own, so
@@ -183,8 +289,8 @@ func TestKeychainPutGetRoundTripsTheQuotedSecret(t *testing.T) {
 		"sk-\"",
 	}
 	for i, secret := range secrets {
-		ref := keychainRef(fmt.Sprintf("stubprobe%d", i), "api_key")
-		if err := keychainPut(ref, secret); err != nil {
+		ref := fmt.Sprintf("keychain:login.stubprobe%d.api_key", i)
+		if err := keychainPut(ref, secret, fakeLoginPath(state)); err != nil {
 			t.Fatalf("put %q: %v", secret, err)
 		}
 		got, err := profile.KeychainGet(ref)
@@ -192,17 +298,16 @@ func TestKeychainPutGetRoundTripsTheQuotedSecret(t *testing.T) {
 			t.Fatalf("put %q: got %q %v", secret, got, err)
 		}
 	}
-	// -U is delete-then-create; without it the fake answers -25299 for the
-	// existing item, as the real CLI does.
-	ref := keychainRef("stubprobe0", "api_key")
-	if err := keychainPut(ref, "sk-second"); err != nil {
-		t.Fatalf("second put to stubprobe0: %v", err)
+	// The fake refuses duplicates, and the original credential must survive.
+	ref := "keychain:login.stubprobe0.api_key"
+	if err := keychainPut(ref, "sk-second", fakeLoginPath(state)); err == nil {
+		t.Fatal("duplicate write was accepted")
 	}
-	if got, err := profile.KeychainGet(ref); err != nil || got != "sk-second" {
-		t.Fatalf("re-put: got %q %v", got, err)
+	if got, err := profile.KeychainGet(ref); err != nil || got != secrets[0] {
+		t.Fatalf("duplicate changed the original item: %v", err)
 	}
 	out, _ := exec.Command("security", "find-generic-password", "-s", profile.KeychainService,
-		"-a", "stubprobe0.api_key").Output()
+		"-a", "login.stubprobe0.api_key", fakeLoginPath(state)).Output()
 	if strings.Contains(string(out), "sk-") {
 		t.Fatalf("the fake printed the password without -w, so a KeychainGet that dropped -w could not fail: %q", out)
 	}
@@ -251,7 +356,7 @@ func stubSecurity(t *testing.T) string {
 // fakeSecurity answers the three commands util/keychain.go and
 // profile.KeychainGet ask of the real CLI, storing items in files under state:
 //
-//	default-keychain               answers "a login keychain exists"
+//	login-keychain                 reports a different path than default-keychain
 //	-i                             runs add-generic-password scripts, one command
 //	                               per line, parsed by securityWords
 //	find-generic-password -w       prints the stored secret; without -w it
@@ -273,8 +378,11 @@ func fakeSecurity(state string, args []string, in io.Reader, out, errw io.Writer
 		return 2
 	}
 	switch args[0] {
+	case "login-keychain":
+		fmt.Fprintf(out, "    \"%s\"\n", fakeLoginPath(state))
+		return 0
 	case "default-keychain":
-		fmt.Fprintf(out, "    %q\n", filepath.Join(state, "login.keychain-db"))
+		fmt.Fprintf(out, "    %q\n", filepath.Join(state, "default.keychain-db"))
 		return 0
 	case "-i":
 		return fakeSecurityCommands(state, in, errw)
@@ -286,6 +394,9 @@ func fakeSecurity(state string, args []string, in io.Reader, out, errw io.Writer
 		if err != nil {
 			fmt.Fprintf(errw, "fake security: %v\n", err)
 			return 2
+		}
+		if strings.HasPrefix(acct, "login.") && args[len(args)-1] != fakeLoginPath(state) {
+			return 44
 		}
 		secret, err := os.ReadFile(fakeSecurityItem(state, svc, acct))
 		if err != nil {
@@ -304,6 +415,9 @@ func fakeSecurity(state string, args []string, in io.Reader, out, errw io.Writer
 		if err != nil {
 			fmt.Fprintf(errw, "fake security: %v\n", err)
 			return 2
+		}
+		if strings.HasPrefix(acct, "login.") && args[len(args)-1] != fakeLoginPath(state) {
+			return 44
 		}
 		if err := os.Remove(fakeSecurityItem(state, svc, acct)); err != nil {
 			fmt.Fprintln(errw, "security: SecKeychainSearchCopyNext: The specified item could not be found in the keychain.")
@@ -346,13 +460,16 @@ func fakeSecurityCommands(state string, in io.Reader, errw io.Writer) int {
 	}
 }
 
-// fakeSecurityAdd stores one item. Like the real CLI, an existing item is an
-// error unless -U is given: -U is delete-then-create, so dropping -U from
-// keychainPut must fail the tests. Every parsed add is recorded in
-// <state>/adds — the service and account only, never the secret — so a test
-// can count the writes a run issued: -U makes a duplicate overwrite its item,
-// which the final store alone cannot show.
+func fakeLoginPath(state string) string { return filepath.Join(state, "login with spaces.keychain-db") }
+
+// fakeSecurityAdd stores one item and logs its service and account, never its
+// password. Like security, it rejects an existing item unless -U is given.
 func fakeSecurityAdd(state string, words []string, errw io.Writer) int {
+	if len(words) == 0 || words[len(words)-1] != fakeLoginPath(state) {
+		fmt.Fprintln(errw, "fake security: write must target the login keychain, not the default")
+		return 2
+	}
+	words = words[:len(words)-1]
 	svc, acct, secret := "", "", ""
 	hasSecret, update := false, false
 	for i := 0; i < len(words); i++ {
@@ -646,11 +763,11 @@ func TestKeychainChildHoldsItsOwnItem(t *testing.T) {
 	if barrier == "" || secret == "" {
 		t.Fatal("the child env is incomplete")
 	}
-	stubSecurity(t)
+	state := stubSecurity(t)
 	// The account every run shared before #830: the fake gives each process
 	// its own item, so the fixed name is no longer a shared identity.
-	ref := keychainRef("ccmtest001", "api_key")
-	if err := keychainPut(ref, secret); err != nil {
+	ref := "keychain:login.ccmtest001.api_key"
+	if err := keychainPut(ref, secret, fakeLoginPath(state)); err != nil {
 		t.Fatal(err)
 	}
 	if err := os.WriteFile(filepath.Join(barrier, secret+".ready"), nil, 0o600); err != nil {

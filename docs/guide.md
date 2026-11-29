@@ -162,7 +162,7 @@ the version, `zsh`, `claude`, `fzf`, `cliproxyapi`, and whether
 tool is missing or too old. After you add a profile, `ccmorph doctor <profile>`
 checks that profile, including whether its token or API key is accepted. A
 Claude-account sign-in is checked the same way where Claude Code keeps it in
-the profile home; where it does not (macOS keeps it in the login keychain),
+the profile home; where it does not (on macOS the item can be in the keychain),
 the report says the sign-in was not checked rather than vouching for it. Its
 last line says whether the profile is ready to run or which lines to fix;
 `--verbose` adds a running adapter's processes and ports. The exit code agrees
@@ -195,8 +195,13 @@ maps Claude Code's opus, sonnet and haiku tiers to its models; *Custom endpoint*
 asks for the endpoint first (blank = api.anthropic.com), so the key prompt can
 name the service it belongs to. The endpoint is then asked
 whether it accepts the pasted key — in this step, not at first launch — and a
-refused key is asked for again rather than saved. A pasted Claude token is
-judged the same way: a paste without a token's shape is refused at the prompt,
+refused key is asked for again rather than saved; when the endpoint does not
+answer, or answers without a verdict, the profile is saved unchecked and the
+add says so. On macOS a new API-key profile tries the login keychain at add:
+the success line names the login keychain item, and with no usable keychain the
+key stays in the mode-`600` conf and the line names that path instead. A pasted
+Claude token is judged the same way: a paste without a token's shape is refused
+at the prompt,
 and a shaped one is offered to Anthropic — Bearer-only, like the launch that
 will spend it — before it is saved. Adding a profile also seeds the shared
 Claude Code home `~/.claude`: the harness layer and session history every
@@ -410,7 +415,7 @@ install at `"$(brew --prefix ccmorph)/libexec/share/profile.conf.example"`, and
 | `context_window.<model>` | Pinned token limit; beats discovery |
 | `model_defaults=1` | This profile owns its model defaults (written once; keep it) |
 | `model_source=claude-settings` | Written by ccmorph: the saved model was imported from `~/.claude/settings.json`; `list`, `inspect`, `doctor` and `run` name that source. Dropped when you save a model with `set` or answer `config`'s model step; kept when `config` keeps the model |
-| `api_key=keychain:<name>.api_key` | On macOS the key lives in the login keychain; ccmorph moves a plain key there on first use |
+| `api_key=keychain:<name>.api_key` | On macOS a new API key is stored in the login keychain when `ccmorph add` saves it; a plain key already in a conf moves there on first use, and with no usable login keychain it stays in this file, mode `600` |
 
 The model-mapping keys in the table are the `env.ANTHROPIC_*` names listed in the
 template's second section. Add only overrides you need; leave unused fields absent rather than blank or

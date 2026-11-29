@@ -154,3 +154,23 @@ func TestConfigAnExplicitModelAnswerDropsTheImportedSourceIssue862(t *testing.T)
 		})
 	}
 }
+
+// Saving defaults must not turn a retained keychain credential into plaintext.
+func TestConfigKeepsTheStoredKeychainReference(t *testing.T) {
+	const ref = "keychain:" + "login.fixture.demo.api_key"
+	const resolved = "{{SECRET_b4eyqomtyepy}}"
+	f := newAddReceiptFixture(t, securityLogsItsCalls+addTestKeychainPaths+
+		"[ \"$1\" = find-generic-password ] && printf '%s\\n' '"+resolved+"'\n")
+	if err := os.WriteFile(f.l.conf("demo"), []byte("type=apikey\napi_key="+ref+"\nmodel=opus\nmodel_defaults=1\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("CCMORPH_CONTEXT_LOCKED", "demo")
+	pipeAddAnswers(t, "", "n", "", "")
+	if _, rc := readerOutput(t, func() int { return f.l.config([]string{"demo"}) }); rc != 0 {
+		t.Fatalf("config rc = %d", rc)
+	}
+	saved, err := os.ReadFile(f.l.conf("demo"))
+	if err != nil || !strings.Contains(string(saved), "api_key="+ref) || strings.Contains(string(saved), resolved) {
+		t.Fatalf("configuration did not preserve the keychain reference: %v", err)
+	}
+}

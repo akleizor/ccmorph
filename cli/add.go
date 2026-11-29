@@ -15,6 +15,7 @@ import (
 	"syscall"
 	"unicode"
 
+	"github.com/akleizor/ccmorph/ctxwindow"
 	"github.com/akleizor/ccmorph/profile"
 	"github.com/akleizor/ccmorph/util"
 	"github.com/akleizor/ccmorph/util/modelid"
@@ -514,6 +515,50 @@ func tierColumns(tiers []string) []string {
 	return lines
 }
 
+// credentialLocation says where a profile's credential is kept, read from the
+// raw conf: the keychain account when the conf carries only its
+// "keychain:" reference, no account with known for a plaintext value, and
+// not-known when the conf cannot be read or the field is absent or empty. The
+// reference is the conf's own spelling — the caller's resolved fields hold the
+// value, never this answer — and the value itself never appears (INTENT
+// promise 5).
+func credentialLocation(conf, field string) (account string, known bool) {
+	_, raw, err := ctxwindow.ReadConf(conf)
+	if err != nil {
+		return "", false
+	}
+	value := raw[field]
+	switch {
+	case value == "":
+		return "", false
+	case strings.HasPrefix(value, "keychain:"):
+		if account = strings.TrimPrefix(value, "keychain:"); account == "" {
+			return "", false
+		}
+		return account, true
+	}
+	return "", true
+}
+
+// apiKeyStorageSuffix is the Added line's clause naming where the saved key
+// rests: the keychain item by service and account, the conf path when the key
+// is plaintext, and an honest admission when the raw conf cannot answer. It
+// never carries the key.
+func apiKeyStorageSuffix(conf, field string) string {
+	account, known := credentialLocation(conf, field)
+	switch {
+	case !known:
+		return " — could not confirm where the API key is stored"
+	case account != "":
+		location := "a keychain"
+		if profile.IsLoginKeychainRef("keychain:" + account) {
+			location = "the login keychain"
+		}
+		return " — API key stored in " + location + " (service " + profile.KeychainService + ", account " + account + ")"
+	}
+	return " — API key stored in " + conf + " (plaintext)"
+}
+
 func (l *launcher) addAPIKey(name string) int {
 	presets := l.presets()
 	// Anthropic's own API leads the list: the sign-in menu promises "Anthropic or
@@ -625,7 +670,21 @@ func (l *launcher) addAPIKey(name string) int {
 		l.rollback(name)
 		return 1
 	}
-	fmt.Println(l.accent + "Added" + l.reset + " " + name + " (API key → " + shownEndpoint(url) + ")")
+	// GH-1085: secureDirs ran its state-wide migration before this profile
+	// existed, so a new plain key would wait for the next launch to move it and
+	// the success line could not say where the key rests. Try the login keychain
+	// now, on the one profile just written — never the walk: a sibling is not
+	// this add's to rewrite. A failed attempt is best effort: the command's
+	// error is not printed (it can carry the key), the add does not fail, and
+	// the classification below reads what the conf actually holds.
+	if isDarwin() {
+		_ = util.KeychainMigrateProfile(l.conf(name), name)
+	}
+	delete(l.confReads, name)
+	delete(l.storeReads, name)
+	receipt := l.accent + "Added" + l.reset + " " + name + " (API key → " + shownEndpoint(url) + ")"
+	receipt += apiKeyStorageSuffix(l.conf(name), "api_key")
+	fmt.Println(receipt)
 	if url != "" {
 		l.probeNudge(name)
 	}

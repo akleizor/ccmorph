@@ -1032,8 +1032,9 @@ Native Claude help: ccmorph run <profile> --help`},
 	"add": {"ccmorph add <profile>", `Choose how to sign in. Only the selected method asks for credentials:
   Claude account: sign in to Claude with your browser.
   Claude token: a long-lived token for scripts/CI; quota cannot read plan usage.
-  API key: credential presented to Anthropic or a gateway, checked with that
-  endpoint before the profile is saved. The provider list opens with Anthropic
+  API key: sent to Anthropic or a gateway. The key is checked before saving
+  only if the endpoint answers with a verdict. Otherwise the profile can be
+  saved unchecked, and add says so. The provider list opens with Anthropic
   itself, then known gateways.
 
 Credentials are hidden while typing. Ctrl-C cancels setup.`},
