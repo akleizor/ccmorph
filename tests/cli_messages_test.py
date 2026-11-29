@@ -541,9 +541,10 @@ def test_add_help_indents_every_sign_in_method_the_same_way_gh_364(tmp_path):
 
 def test_add_more_signins_names_the_machines_own_install_step_gh_369(tmp_path):
     """#369: the step More sign-ins names is the machine's own — the brew
-    command where Homebrew is on PATH, the project page the installer gives
-    where it is not — never a command the machine cannot run. The numbered
-    menu (piped stdin) drives the same answer the picker does."""
+    command where Homebrew is on PATH; where it is not, that command beside
+    the project page the installer gives too (GH-1041), so a brew-first
+    reader who has not put brew on this PATH yet still has the command. The
+    numbered menu (piped stdin) drives the same answer the picker does."""
     state, home, bindir, tmp = (tmp_path / d for d in ('state', 'home', 'bin', 'tmp'))
     for d in (state, home, bindir, tmp):
         d.mkdir()
@@ -560,7 +561,7 @@ def test_add_more_signins_names_the_machines_own_install_step_gh_369(tmp_path):
                             input='more\n', capture_output=True, text=True, timeout=HANG_TIMEOUT)
     assert result.returncode == 1, result.stdout + result.stderr
     assert 'https://github.com/router-for-me/CLIProxyAPI' in result.stdout, result.stdout
-    assert 'brew install' not in result.stdout, result.stdout
+    assert 'brew install cliproxyapi' in result.stdout, result.stdout
     assert 'ccmorph add demo' in result.stdout, result.stdout
     assert not (state / 'demo.conf').exists()
     # The same machine with Homebrew on PATH: the command, not the page.

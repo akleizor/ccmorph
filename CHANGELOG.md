@@ -9,6 +9,8 @@
 
 ### Fixed
 
+- The cliproxyapi-missing answer on a machine without brew names `brew install cliproxyapi` beside the project page, so a brew-first reader has the command (#1081).
+- The usage exporter names where ccusage comes from when it is not installed (#1081).
 - `ccmorph hop` in a session that joined a shared adapter names its profile again and answers `Already on … — nothing changed` (#1022), even when the profile sets `env.CLAUDE_CONFIG_DIR`, and a subagent pick's shared adapter never replaces the profile the session itself runs on.
 
 ## v0.5.42 — 2026-11-28

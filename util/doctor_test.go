@@ -93,7 +93,8 @@ func stepPATH(t *testing.T, brew bool) {
 // sends no request, so the test needs no curl; the profile name matches no
 // real process, so no running session is reported either. The install step the
 // FAIL wording names is the machine's own (#369): brew's command where brew is
-// on PATH, the project page the installer gives where it is not.
+// on PATH; where it is not, that command beside the project page the installer
+// gives too (GH-1041), so a brew-first reader still has the command.
 func TestDoctorRouteAdapterLine(t *testing.T) {
 	cases := []struct {
 		name string
@@ -107,7 +108,7 @@ func TestDoctorRouteAdapterLine(t *testing.T) {
 		{"needed and not installed, brew on PATH", TranslatorNeed{Known: true, Needed: true}, true, "FAIL",
 			"adapter: this endpoint needs a translator; cliproxyapi is not installed; install it: brew install cliproxyapi"},
 		{"needed and not installed, no brew", TranslatorNeed{Known: true, Needed: true}, false, "FAIL",
-			"adapter: this endpoint needs a translator; cliproxyapi is not installed; install it: https://github.com/router-for-me/CLIProxyAPI"},
+			"adapter: this endpoint needs a translator; cliproxyapi is not installed; install it: brew install cliproxyapi (or see https://github.com/router-for-me/CLIProxyAPI)"},
 		{"not needed", TranslatorNeed{Known: true}, true, "OK",
 			"adapter: this endpoint needs no translator"},
 		{"unknown, translator installed", TranslatorNeed{Installed: true}, true, "", ""},
@@ -143,7 +144,7 @@ func TestDoctorRouteAdapterLine(t *testing.T) {
 			}
 			wantFix := ""
 			if c.kind == "FAIL" {
-				step := "https://github.com/router-for-me/CLIProxyAPI"
+				step := "brew install cliproxyapi (or see https://github.com/router-for-me/CLIProxyAPI)"
 				if c.brew {
 					step = "brew install cliproxyapi"
 				}
@@ -264,7 +265,7 @@ func TestAdapterLine(t *testing.T) {
 		{"needed, not installed, brew on PATH", "", "", "", TranslatorNeed{Known: true, Needed: true}, true, "FAIL",
 			"adapter: this endpoint needs a translator; cliproxyapi is not installed; install it: brew install cliproxyapi"},
 		{"needed, not installed, no brew", "", "", "", TranslatorNeed{Known: true, Needed: true}, false, "FAIL",
-			"adapter: this endpoint needs a translator; cliproxyapi is not installed; install it: https://github.com/router-for-me/CLIProxyAPI"},
+			"adapter: this endpoint needs a translator; cliproxyapi is not installed; install it: brew install cliproxyapi (or see https://github.com/router-for-me/CLIProxyAPI)"},
 		{"needed, installed, in use", "", "", translatorSession, TranslatorNeed{Known: true, Needed: true, Installed: true}, true, "OK",
 			"adapter: this endpoint needs a translator; cliproxyapi is installed; an open session on this profile is using one now"},
 		{"not needed", "", "", "", TranslatorNeed{Known: true}, true, "OK",

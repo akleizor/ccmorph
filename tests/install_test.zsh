@@ -2004,11 +2004,14 @@ fi
 d=$(pm_env pm_none); pm_run "$d"; rc=$?
 (( rc == 0 )) && grep -qF 'fzf not found' "$d/out" && ! grep -qF 'Run yourself' "$d/out" \
   && ok "no manager: fzf is named and no command is invented" || { fail "no manager: wrong output (rc=$rc)"; cat "$d/out"; }
-# No manager means no brew, so cliproxyapi's step is the project page — and the
-# core binary embeds the same page (#369), so add and doctor answer a no-brew
-# machine exactly as the installer does.
+# No manager means no brew, so cliproxyapi's step is the brew command beside the
+# project page (GH-1041: a brew-first reader gets the command the README names) —
+# and the core binary embeds the same answer (#369), so add and doctor answer a
+# no-brew machine exactly as the installer does.
 grep -qF 'github.com/router-for-me/CLIProxyAPI' "$d/out" \
   && ok "no manager: cliproxyapi is named with its project page" || { fail "no manager: the project page is missing"; cat "$d/out"; }
+grep -qF 'brew install cliproxyapi' "$d/out" \
+  && ok "no manager: the note names the brew command beside the page" || { fail "no manager: the note lost the brew command"; cat "$d/out"; }
 if [[ "$(<"$REPO/libexec/ccmorph-core")" == *"https://github.com/router-for-me/CLIProxyAPI"* ]]; then
   ok "no manager: the core binary carries the same page"
 else
