@@ -24,6 +24,12 @@ SHIM_COST_LIMIT = 2 ** 53 / 100
 EXPORTER = pathlib.Path(__file__).parent.parent / "share/usage-export"
 
 
+def _unprefixed(text):
+    # str.removeprefix is 3.9+; the suite runs on the 3.8 floor too.
+    prefix = "usage-export: "
+    return text[len(prefix):] if text.startswith(prefix) else text
+
+
 class ue:
     """The shipped exporter driven the way a person runs it: share/usage-export on a
     store folder. `export` returns the counts the run printed, raises ValueError with
@@ -40,7 +46,7 @@ class ue:
         ran = subprocess.run(command, capture_output=True, text=True, timeout=HANG_TIMEOUT)
         cls.stdout = ran.stdout
         if ran.returncode != 0 and not ran.stdout.startswith("Nothing written"):
-            raise ValueError(ran.stderr.removeprefix("usage-export: ").rstrip("\n"))
+            raise ValueError(_unprefixed(ran.stderr).rstrip("\n"))
         lines = ran.stdout.splitlines()
 
         def count(suffix):
@@ -55,7 +61,7 @@ class ue:
             "rows": int(turns_days.group(1)) if turns_days else 0,
             "days": int(turns_days.group(2)) if turns_days else 0,
             "unpriced": count(" unpriced "), "moved": count(" moved by the store "),
-            "unreadable": [l.removeprefix("usage-export: ") for l in ran.stderr.splitlines()] if ran.returncode else [],
+            "unreadable": [_unprefixed(l) for l in ran.stderr.splitlines()] if ran.returncode else [],
             "usd": money("the gateway billed"), "estimated_usd": money("ccmorph estimated"),
             "gateway_rows": count("the gateway billed"), "estimated_rows": count("ccmorph estimated"),
             "list_rows": count("left for ccusage"),
