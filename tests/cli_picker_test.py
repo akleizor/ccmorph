@@ -2369,10 +2369,11 @@ class PickerTTYTest(unittest.TestCase):
         self.assertFalse((self.state / 'demo.conf').exists())
 
     def test_add_without_brew_answers_with_the_project_page_gh_369(self):
-        # Issue #369: `brew install cliproxyapi` cannot be run on a machine
-        # with no Homebrew, yet that is what More sign-ins used to say there.
-        # The installer's own answer on such a machine is the project page,
-        # and add gives the same one.
+        # Issue #369: More sign-ins once said `brew install cliproxyapi`
+        # alone on a machine with no Homebrew. The installer's answer there
+        # is the project page, and add gives the same one — and since
+        # GH-1041 the page comes with the brew command beside it, so a
+        # brew-first reader still has the command.
         env = self.env(fzf=True)
         entries = [e for e in env['PATH'].split(os.pathsep)
                    if not (Path(e) / 'cliproxyapi').exists()
@@ -2390,7 +2391,7 @@ class PickerTTYTest(unittest.TestCase):
         plain = re.sub(r'\x1b\[[0-?]*[ -/]*[@-~]', '', out)
         self.assertIn('More sign-ins', plain)
         self.assertIn('https://github.com/router-for-me/CLIProxyAPI', plain)
-        self.assertNotIn('brew install', plain)
+        self.assertIn('brew install cliproxyapi', plain)
         self.assertIn('ccmorph add demo', plain)
         self.assertFalse((self.state / 'demo.conf').exists())
 

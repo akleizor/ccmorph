@@ -865,7 +865,7 @@ if ! command -v cliproxyapi >/dev/null 2>&1; then
   if command -v brew >/dev/null 2>&1; then
     _offer brew install cliproxyapi || true
   else
-    c_dim "  No brew on PATH — see https://github.com/router-for-me/CLIProxyAPI"
+    c_dim "  No brew on PATH — brew install cliproxyapi (or see https://github.com/router-for-me/CLIProxyAPI)"
   fi
 fi
 

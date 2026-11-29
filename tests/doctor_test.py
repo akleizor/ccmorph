@@ -2024,7 +2024,8 @@ def test_doctor_asks_whether_a_provider_bridge_can_start_issue_787(tmp_path, cas
                 in result.stdout), result.stdout
         assert last == "OK ready: start it with ccmorph run demo", result.stdout
         return
-    why = ("cliproxyapi not found — install it: https://github.com/router-for-me/CLIProxyAPI"
+    why = ("cliproxyapi not found — install it: brew install cliproxyapi "
+           "(or see https://github.com/router-for-me/CLIProxyAPI)"
            if case == "bridge-missing" else
            "no auth directory for 'demo' — run: ccmorph login demo")
     assert result.returncode == 1, result.stdout
@@ -2051,6 +2052,9 @@ def test_doctor_ignores_the_operators_zsh_startup_files(tmp_path, monkeypatch):
     result, _, _ = run_doctor(tmp_path, "type=provider\nprovider=antigravity\n",
                               env_extra={"PATH": path})
     assert result.returncode == 1, result.stdout
+    # The whole no-brew answer, page and all: the project page rides it alone,
+    # so a hostile .zshenv that put brew back on PATH would name the bare
+    # command instead and fail this assert exactly as the old absence did.
     assert ("FAIL not ready: cliproxyapi not found — install it: "
-            "https://github.com/router-for-me/CLIProxyAPI") in result.stdout, result.stdout
-    assert "brew install cliproxyapi" not in result.stdout, result.stdout
+            "brew install cliproxyapi (or see "
+            "https://github.com/router-for-me/CLIProxyAPI)") in result.stdout, result.stdout
