@@ -320,10 +320,11 @@ func completionSpelling(dir string) string {
 // still missing. Doctor calls the two together, so the whole hint goes quiet
 // only when a new zsh answers that it completes the ccmorph command (see
 // completionBound) — a shell that cannot answer is never a working verdict.
-// The whole hint fits in two short lines at an 80-column terminal. Like the
-// PATH row it reports and never edits. Homebrew links the file into its own
-// share/zsh/site-functions, which `brew shellenv` puts on fpath; there the
-// missing half, if any, is only the line that starts completions.
+// Each state opens with its own short subject and fits in three short rows at
+// an 80-column terminal. Like the PATH row it reports and never edits. Homebrew
+// links the file into its own share/zsh/site-functions, which `brew shellenv`
+// puts on fpath; there the missing half, if any, is only the line that starts
+// completions.
 func (l *launcher) doctorCompletion() zshCompletion {
 	dir := filepath.Join(filepath.Dir(l.libDir), "share", "zsh", "site-functions")
 	c := zshCompletion{dir: dir, shown: completionSpelling(dir)}
@@ -365,6 +366,10 @@ func (l *launcher) doctorCompletion() zshCompletion {
 		l.status("INFO", "completion: add to "+c.rcName+", above compinit (or Oh My Zsh):")
 		l.status("INFO", "  fpath=("+c.fpathWord()+" $fpath)")
 	default:
+		// GH-1080: neither half is in place, and the two lines sat bare under
+		// whatever row ran before them — under a gateway WARN they read as part
+		// of that fix. Every state of the hint now opens with its own subject.
+		l.status("INFO", "completion: add both lines to "+c.rcName+":")
 		l.status("INFO", "  fpath=("+c.fpathWord()+" $fpath)")
 	}
 	return c
@@ -374,7 +379,7 @@ func (l *launcher) doctorCompletion() zshCompletion {
 // doctorCompletion read: nothing when a new zsh completes ccmorph or the
 // .zshrc already runs compinit, the compinit line under a short lead when the
 // directory is on fpath, or — when the fpath half printed its line — the
-// compinit line carrying the lead as a comment, so the two read as one hint.
+// compinit line alone, under the subject doctorCompletion named.
 func (l *launcher) doctorCompinit(c zshCompletion) {
 	switch {
 	case !c.ask || c.bound || c.compinit:
@@ -382,7 +387,9 @@ func (l *launcher) doctorCompinit(c zshCompletion) {
 		l.status("INFO", "completion: nothing in "+c.rcName+" runs compinit — add:")
 		l.status("INFO", "  autoload -Uz compinit && compinit")
 	default:
-		l.status("INFO", "  autoload -Uz compinit && compinit # add both lines to "+c.rcName)
+		// GH-1080: doctorCompletion already named both lines under a subject,
+		// so the lead no longer rides here as a comment on the second line.
+		l.status("INFO", "  autoload -Uz compinit && compinit")
 	}
 }
 
