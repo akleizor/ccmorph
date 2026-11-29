@@ -133,8 +133,11 @@ def test_adapter_keeps_the_ambient_proxy_but_no_inherited_credential(monkeypatch
 def test_adapter_is_told_the_route_model(tmp_path, monkeypatch):
     """Without --model the adapter sweeps the whole gateway inventory on every launch."""
     rc = _launcher()
-    (tmp_path / "gw.conf").write_text("type=apikey\nmodel=claude-opus-5-5\n")
+    (tmp_path / "gw.conf").write_text("type=apikey\nmodel=a-model\n")
     monkeypatch.setattr(rc, "STATE_ROOT", tmp_path)
+    # The conf is read by the core now, which resolves its own root from the
+    # environment rather than from this module's STATE_ROOT.
+    monkeypatch.setenv("CCMORPH_STATE_DIR", str(tmp_path))
     monkeypatch.setattr(rc, "STATE", tmp_path / "bridge")
     seen = {}
     class Stop(Exception):
@@ -148,7 +151,7 @@ def test_adapter_is_told_the_route_model(tmp_path, monkeypatch):
         rc.start_adapter("gw", 1, {})
     except Stop:
         pass
-    assert seen["cmd"][-2:] == ["--model", "claude-opus-5-5"]
+    assert seen["cmd"][-2:] == ["--model", "a-model"]
     # the long-lived adapter must not inherit the caller's stderr (a --switch pipe hung on it)
     assert seen["stderr"].name.endswith("adapter-gw.log")
 
@@ -497,7 +500,8 @@ def test_session_keeps_claude_prompt_prefix_stable_behind_the_adapter():
     # Issue #276: with no Claude account profile there is nothing to pass --as, so
     # the refusal must name the command that creates one instead.
     pytest.param({}, ["Claude account profiles found", "ccmorph add"], ["--as"], id="none-names-add-issue-276"),
-    pytest.param({"a.conf": "type=sub\n", "b.conf": "type=sub\n"}, ["--as", "a", "b"], [],
+    pytest.param({"a.conf": "type=sub\nemail=a@example.invalid\n",
+                  "b.conf": "type=sub\nemail=b@example.invalid\n"}, ["--as", "a", "b"], [],
                  id="two-still-ask-for-as"),
 ])
 def test_the_account_refusal_names_a_step_that_can_be_taken(tmp_path, monkeypatch, capsys,
@@ -1388,12 +1392,17 @@ def _switch_rig(rc, monkeypatch, tmp_path, alive=None, serving=None):
     monkeypatch.setattr(rc, "start_adapter", start)
     living = {7321}
     def kill(pid, sig):
+        # Signals only: liveness is the core's probe below, so a signal to a pid
+        # this rig never made live still has to be refused the way the OS does.
         if sig:
             signals.append(sig.name)
             living.discard(pid)                      # it takes the signal and dies
         if pid not in living:
             raise ProcessLookupError
     monkeypatch.setattr(rc.os, "kill", kill)
+    # The core's liveness rule over this rig's processes, which are records
+    # rather than real pids (`ccmorph-core util rc-probe`, util/proc.Probe).
+    monkeypatch.setattr(rc, "probe", lambda pid: "alive" if pid in living else "gone")
     return state, started, signals
 
 
@@ -1647,6 +1656,7 @@ def test_a_sidecar_that_refuses_to_die_aborts_the_switch_instead_of_doubling(tmp
     rc = _launcher()
     state, started, signals = _switch_rig(rc, monkeypatch, tmp_path, alive=True, serving=False)
     monkeypatch.setattr(rc.os, "kill", lambda pid, s: signals.append(s) or 0)   # never dies
+    monkeypatch.setattr(rc, "probe", lambda pid: "alive")   # and every probe still finds it
     monkeypatch.setattr(rc, "time", _ScriptedTime(rc.time, None, lambda _: None))  # the wait, scripted
     with pytest.raises(SystemExit):
         rc.switch("oli", "alex")

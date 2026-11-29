@@ -240,6 +240,19 @@ def switch_edge(edges):
     return int(lines[0]), (json.loads(lines[1]) if len(lines) > 1 else None)
 
 
+def probe(pid):
+    """How the process at `pid` answers a liveness probe: "alive", "gone" or
+    "unknown" -- the core's util/proc.Probe, the one Go liveness rule, which
+    every caller below reads instead of spelling its own `os.kill(pid, 0)`.
+
+    "unknown" is a real answer, not a failure: a process this user may not
+    signal (EPERM), or a probe the OS refused for another reason. Each caller
+    says in its own words how it reads one; the probe does not decide for them
+    (ADR 0001). A core that cannot be asked at all raises CoreUnavailable, which
+    is the OSError every caller of a rule here already handles (#845)."""
+    return core_line("rc-probe", pid)
+
+
 _unread_edges: set[str] = set()   # routes whose edge read failed and was logged
 
 
@@ -815,12 +828,11 @@ class Host:
             pid = data.get("pid")
             if not isinstance(pid, int) or pid == os.getpid():
                 continue
-            try:
-                os.kill(pid, 0)             # signal 0 = liveness probe only
-            except ProcessLookupError:
-                continue                    # stale pointer: the host is gone
-            except PermissionError:
-                return pid                  # alive, owned by another user
+            # Only a pid proved gone is a stale pointer. "unknown" is a pointer
+            # writer still there, owned by another user, which is what the bare
+            # probe's `except PermissionError: return pid` already said.
+            if probe(pid) == "gone":
+                continue
             return pid
         return None
 
@@ -1349,16 +1361,16 @@ def gone_within(pid: int, seconds: float) -> bool:
     The wait is counted in STOP_POLL sleeps, never read from the clock: the
     tests freeze time, and a deadline read from a frozen clock would never
     expire while a real stop still has to wait real seconds.
+
+    Only "gone" ends the wait. "unknown" keeps waiting, as the bare probe's
+    `except OSError: pass` did: another user's process is alive, and not ours to
+    wait out.
     """
     for i in range(int(seconds / STOP_POLL) + 1):
         if i:
             time.sleep(STOP_POLL)
-        try:
-            os.kill(pid, 0)
-        except ProcessLookupError:
+        if probe(pid) == "gone":
             return True
-        except OSError:
-            pass                    # another user's process: alive, and not ours to wait out
     return False
 
 
@@ -1406,13 +1418,11 @@ def host_at(pid: int) -> str:
         if argv is None and "remote-control" in row.split():
             return "unknown"        # unproved, no argv: a retry, never a stop on a guess (#297)
         return "gone"               # ps answered with another command: reused
-    try:
-        os.kill(pid, 0)
-    except ProcessLookupError:
-        return "gone"
-    except OSError:
-        return "unknown"            # EPERM: alive, but not readable as the host
-    return "unknown"                # ps named nothing while the pid lives: no proof
+    # ps named nothing. Only a pid proved gone is "gone"; both of the probe's
+    # other answers are "no proof", which is what this function's own word
+    # "unknown" means -- alive but unreadable as the host, or not probeable at
+    # all (EPERM). A stop is never taken on a guess (#297).
+    return "gone" if probe(pid) == "gone" else "unknown"
 
 
 def stop_orphan(pid: int) -> bool:

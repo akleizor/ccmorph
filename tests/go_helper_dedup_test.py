@@ -992,3 +992,106 @@ def test_a_go_file_created_after_a_walk_is_seen(tmp_path, monkeypatch):
     test_the_consolidated_helpers_are_not_hand_written_again()
     place_copy(repo, "shim/late.go", "untracked")
     assert_both_guards_fail("shim/late.go")
+
+
+# The Remote Control add-on is Python on a 3.8 floor and, until the two changes
+# that deleted rc_route.py and profile_field, kept its own readers for two rules
+# the Go core owns. The Go guards above cannot see those files, so a reader that
+# came back in Python would come back unseen. These two walk the add-on instead.
+#
+# Both rules are asked of the core by word now (`ccmorph-core util rc-probe`,
+# `... rc-conf`), so each guard bans the hand-rolled shape and nothing else: a
+# signal-sending kill is not a probe, and a line a script reads for any reason
+# other than a conf field is not a conf reader.
+ADDON = ROOT / "addons" / "remote-control"
+
+# `os.kill(pid, 0)` in every spelling: signal 0 is a probe, never a signal. The
+# whole argument is matched loosely because a pid is written as `pid`,
+# `int(pid)`, `data["pid"]` and `self.proc.pid` across these files; only the
+# trailing `, 0)` makes it a probe.
+PY_BARE_LIVENESS = re.compile(r'os\.kill\(\s*[^,]+?\s*,\s*0\s*\)')
+PY_COMMENT = re.compile(r'#[^\n]*')
+PY_DOCSTRING = re.compile(r'"""(?:[^\\]|\\.)*?"""|\'\'\'(?:[^\\]|\\.)*?\'\'\'', re.S)
+
+
+def addon_sources():
+    """The add-on's two commands, which have no .py extension, and any module
+    beside them. Named by what they are, so a third command added later is
+    walked without an edit here."""
+    return sorted(p for p in ADDON.iterdir()
+                  if p.is_file() and (p.suffix == ".py" or p.name.startswith("ccmorph-rc")))
+
+
+def _code_only(text):
+    """Python source with comments and docstrings blanked, newlines kept, so a
+    line number still points at the line it came from and prose quoting a banned
+    shape is not read as one."""
+    blank = lambda m: re.sub(r'[^\n]', ' ', m.group())
+    return PY_COMMENT.sub(blank, PY_DOCSTRING.sub(blank, text))
+
+
+def py_bare_liveness(text):
+    """Line numbers of the liveness probes in Python source text."""
+    code = _code_only(text)
+    return [code.count("\n", 0, m.start()) + 1 for m in PY_BARE_LIVENESS.finditer(code)]
+
+
+def test_the_addon_liveness_guard_reads_every_spelling():
+    for probe in ['os.kill(pid, 0)', 'os.kill(int(pid), 0)',
+                  'os.kill(data["pid"], 0)', 'os.kill( self.proc.pid , 0 )']:
+        assert py_bare_liveness("x = " + probe + "\n"), probe
+    for quiet in ['x = y  # os.kill(pid, 0) was here\n',
+                  '"""os.kill(pid, 0)"""\n',
+                  'os.kill(pid, signal.SIGTERM)\n',          # a signal, not a probe
+                  'os.kill(os.getpid(), sig)\n']:
+        assert not py_bare_liveness(quiet), quiet
+
+
+def test_addon_liveness_is_probed_only_through_the_core():
+    offenders = [f"{path.relative_to(ROOT)}:{n}"
+                 for path in addon_sources()
+                 for n in py_bare_liveness(path.read_text())]
+    assert not offenders, (
+        "os.kill(pid, 0) in the Remote Control add-on: ask the core instead "
+        "(`ccmorph-core util rc-probe <pid>`, which is util/proc.Probe), and say "
+        "at the call site how that site reads \"unknown\": " + "; ".join(offenders))
+
+
+# A conf field read by matching `<field>=` at the start of a line: the shape
+# profile_field had. It took the first such line and stripped the value, so it
+# read a conf the launch refuses (a CR, a line without '=', a duplicate key, a
+# whitespace key) as if it were fine. profile.ParseConf is the one syntax; the
+# add-on asks for it by word.
+PY_CONF_READER = re.compile(
+    r'\.startswith\(\s*(?:[A-Za-z_][A-Za-z0-9_]*|f?["\'][^"\']*["\'])\s*\+\s*["\']=["\']\s*\)'
+    r'|\.startswith\(\s*f["\'][^"\']*\{[^}]+\}=["\']\s*\)')
+
+
+def py_conf_readers(text):
+    """Line numbers of the hand-rolled conf-field reads in Python source text."""
+    code = _code_only(text)
+    return [code.count("\n", 0, m.start()) + 1 for m in PY_CONF_READER.finditer(code)]
+
+
+def test_the_addon_conf_guard_reads_every_spelling():
+    for reader in ['if line.startswith(field + "="):',
+                   "if line.startswith(field + '='):",
+                   'if line.startswith("type" + "="):',
+                   'if line.startswith(f"{field}="):']:
+        assert py_conf_readers(reader + "\n"), reader
+    for quiet in ['x = y  # line.startswith(field + "=")\n',
+                  '"""line.startswith(field + \'=\')"""\n',
+                  'if line.startswith("#"):\n',               # a comment line, not a field
+                  'if name.startswith("rc-"):\n']:
+        assert not py_conf_readers(quiet), quiet
+
+
+def test_the_addon_reads_a_conf_only_through_the_core():
+    offenders = [f"{path.relative_to(ROOT)}:{n}"
+                 for path in addon_sources()
+                 for n in py_conf_readers(path.read_text())]
+    assert not offenders, (
+        "a profile conf is read line by line in the Remote Control add-on: ask "
+        "the core instead (`ccmorph-core util rc-conf <profile> <field>...`, "
+        "which is profile.Read over profile.ParseConf, the launch's own "
+        "syntax): " + "; ".join(offenders))
