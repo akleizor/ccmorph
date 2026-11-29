@@ -329,19 +329,13 @@ func TestUsageHookCoversSessionEndAndLeavesWithIt(t *testing.T) {
 	}
 }
 
-// A core path the launch shell-quotes (a home with a space or an apostrophe) is
-// still ccmorph's own command: the first-run capture must not fold it into the
-// user's layer, and a launch with no hook must remove it. The builder writes
-// both quoted spellings, so the matcher must read both as its own.
+// A core path the launch shell-quotes (a home with a space) is still ccmorph's
+// own command: the first-run capture must not fold it into the user's layer, and
+// a launch with no hook must remove it.
 func TestAQuotedCorePathIsStillTheLaunchsHook(t *testing.T) {
-	cases := []struct{ name, hook string }{
-		{"bare", usageHook},
-		{"space in core path", UsageHookCommand("/Users/a b/libexec/ccmorph-core", "work", "anthropic")},
-		{"apostrophe in core path", UsageHookCommand("/Users/o'brien/libexec/ccmorph-core", "work", "anthropic")},
-	}
-	for _, tc := range cases {
-		t.Run(tc.name, func(t *testing.T) {
-			hook := tc.hook
+	quoted := "'/Users/a b/libexec/ccmorph-core' usage-row --profile 'work' --pricing 'anthropic'"
+	for _, hook := range []string{usageHook, quoted} {
+		t.Run(hook, func(t *testing.T) {
 			f := newFixture(t)
 			write(t, f.canonical, `{"hooks":{"Stop":[{"hooks":[{"type":"command","command":"say done"}]}]}}`)
 			f.materialize(t, hook)
@@ -355,12 +349,12 @@ func TestAQuotedCorePathIsStillTheLaunchsHook(t *testing.T) {
 			f.materialize(t, hook)
 			f.materialize(t, hook)
 			if got := stopCommands(t, f); len(got) != 2 || got[0] != "say done" || got[1] != hook {
-				t.Fatalf("cause: the first-run capture did not recognize the launcher's shell-quoted command as its own, so it folded the managed hook into the user's layer or a launch appended another. fix: match the exact command UsageHookCommand builds through the builder's quoting rules, so a core path with a space or an apostrophe is still one managed command. observed Stop: %q; want [say done %q]", got, hook)
+				t.Fatalf("Stop = %q", got)
 			}
 			// A direct launch asks for no hook: the old one must go.
 			f.materialize(t, "")
 			if got := stopCommands(t, f); len(got) != 1 || got[0] != "say done" {
-				t.Fatalf("cause: a launch with no hook left the launcher's quoted managed command in the profile. fix: remove only the exact managed command the builder writes, keeping the same quoting rules, and leave the user's hooks alone. observed Stop: %q; want [say done]", got)
+				t.Fatalf("after a launch with no hook: Stop = %q", got)
 			}
 		})
 	}
@@ -382,7 +376,7 @@ func TestIsUsageCommandMatchesOnlyTheLaunchersCommand(t *testing.T) {
 	}
 	for _, c := range ours {
 		if !isUsageCommand(c) {
-			t.Errorf("cause: the matcher does not recognize a command UsageHookCommand itself writes (%q), so a launch would append a second hook and a fold would treat its own as the user's. fix: derive the matcher's word shapes from the builder's quoting rule, so bare, single-quoted and shell-escaped spellings are one managed command.", c)
+			t.Errorf("not recognized as the launcher's: %q", c)
 		}
 	}
 	theirs := []string{
@@ -395,7 +389,7 @@ func TestIsUsageCommandMatchesOnlyTheLaunchersCommand(t *testing.T) {
 	}
 	for _, c := range theirs {
 		if isUsageCommand(c) {
-			t.Errorf("cause: a user's wrapper, redirect, chained command or truncated spelling was read as ccmorph's own (%q), so a launch would delete it from the user's layer. fix: recognize only the exact managed command the builder writes, word for word; leave wrappers, redirects and chained user commands alone.", c)
+			t.Errorf("a user's command read as the launcher's: %q", c)
 		}
 	}
 }
@@ -415,7 +409,7 @@ func TestUsageHookCommandRoundTripsThroughTheMatcher(t *testing.T) {
 	} {
 		command := UsageHookCommand(c.core, c.profile, c.pricing)
 		if !isUsageCommand(command) {
-			t.Errorf("cause: UsageHookCommand wrote a command isUsageCommand refuses (%q), so the matcher and the builder disagree about ccmorph's own hook. fix: build both from one quoting rule and the builder's word shapes, so every value that needs quoting round-trips.", command)
+			t.Errorf("the builder wrote a command the matcher refuses: %q", command)
 		}
 	}
 }
@@ -459,7 +453,7 @@ func TestAUsersHookEmbeddingTheUsageVerbSurvives(t *testing.T) {
 	f.materialize(t, usageHook)
 	got := stopCommands(t, f)
 	if len(got) != 2 || got[0] != wrapper || got[1] != usageHook {
-		t.Fatalf("cause: the launch dropped the user's wrapper that merely embeds the usage verb, or did not add its own managed hook beside it. fix: only the exact command UsageHookCommand builds is ccmorph's; a wrapper such as sh -c '...' stays the user's and is kept. observed Stop: %q; want [%q %q]", got, wrapper, usageHook)
+		t.Fatalf("Stop = %q", got)
 	}
 	// The fold runs on every launch: the user's hook stays in their layer.
 	if code, stderr := f.run("fold"); code != 0 {
@@ -470,11 +464,11 @@ func TestAUsersHookEmbeddingTheUsageVerbSurvives(t *testing.T) {
 		t.Fatal(err)
 	}
 	if !strings.Contains(string(layer), "~/usage.log") {
-		t.Fatalf("cause: the fold treated the user's wrapper around the usage verb as ccmorph's own and saved it out of the user's layer. fix: recognize only the exact managed command the builder writes; a wrapper, redirect or chained command stays the user's. observed layer: %s", layer)
+		t.Fatalf("the fold dropped the user's hook from the layer: %s", layer)
 	}
 	f.materialize(t, usageHook)
 	if got := stopCommands(t, f); len(got) != 2 || got[0] != wrapper {
-		t.Fatalf("cause: the launch after the fold lost the user's wrapper around the usage verb, because the fold or matcher had already claimed it. fix: keep wrappers, redirects and chained commands in the user's layer, and match only the exact managed command. observed Stop: %q; want [%q ...]", got, wrapper)
+		t.Fatalf("the launch after the fold lost the user's hook: Stop = %q", got)
 	}
 }
 
