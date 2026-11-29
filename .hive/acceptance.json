@@ -2,7 +2,7 @@
   {
     "criterion": "`ccmorph doctor`: every zsh-completion INFO state opens with its own `completion:` subject, so neither line reads as part of the row above it (e.g. a `WARN gateway:` row).",
     "pass": true,
-    "evidence": "Go: \"--- PASS: TestDoctorCompletionSaysOnlyWhatANewZshStillMisses\" (including \"brew-fpath-no-compinit-gh363\") and \"--- PASS: TestDoctorCompletionHintFitsInTwoShortLines\". Focused completion and inspect pytest: \"3 passed, 458 deselected\". Before the change (updated tests against main), Go reported \"--- FAIL: TestDoctorCompletionSaysOnlyWhatANewZshStillMisses\" and pytest reported \"FAILED tests/doctor_test.py::test_bare_doctor_names_both_completion_lines_gh363\".",
+    "evidence": "Current run: \"--- PASS: TestDoctorCompletionSaysOnlyWhatANewZshStillMisses (29.47s)\"; \"--- PASS: TestDoctorCompletionSaysOnlyWhatANewZshStillMisses/empty-home-gh363 (0.13s)\"; \"--- PASS: TestDoctorCompletionSaysOnlyWhatANewZshStillMisses/fpath-line-only-gh363 (0.12s)\"; \"--- PASS: TestDoctorCompletionSaysOnlyWhatANewZshStillMisses/fpath-and-compinit (6.90s)\"; \"--- PASS: TestDoctorCompletionSaysOnlyWhatANewZshStillMisses/compinit-only (7.57s)\"; \"--- PASS: TestDoctorCompletionSaysOnlyWhatANewZshStillMisses/fpath-below-compinit-gh363 (6.86s)\"; \"--- PASS: TestDoctorCompletionSaysOnlyWhatANewZshStillMisses/fpath-from-env-only-gh363 (0.04s)\"; \"--- PASS: TestDoctorCompletionSaysOnlyWhatANewZshStillMisses/brew-fpath-no-compinit-gh363 (0.17s)\"; \"--- PASS: TestDoctorCompletionSaysOnlyWhatANewZshStillMisses/brew-rc-compinit (7.64s)\"; \"--- PASS: TestDoctorCompletionSaysOnlyWhatANewZshStillMisses/fish-login-shell (0.00s)\"; \"--- PASS: TestDoctorCompletionSaysOnlyWhatANewZshStillMisses/no-shell-both-halves (0.01s)\"; \"--- PASS: TestDoctorCompletionSaysOnlyWhatANewZshStillMisses/no-shell-fpath-only-gh363 (0.01s)\"; \"--- PASS: TestDoctorCompletionHintFitsInTwoShortLines (20.12s)\"; \"1 passed in 12.49s\". Prior evidence: Go: \"--- PASS: TestDoctorCompletionSaysOnlyWhatANewZshStillMisses\" (including \"brew-fpath-no-compinit-gh363\") and \"--- PASS: TestDoctorCompletionHintFitsInTwoShortLines\". Focused completion and inspect pytest: \"3 passed, 458 deselected\". Before the change (updated tests against main), Go reported \"--- FAIL: TestDoctorCompletionSaysOnlyWhatANewZshStillMisses\" and pytest reported \"FAILED tests/doctor_test.py::test_bare_doctor_names_both_completion_lines_gh363\".",
     "test": "make shim && go test ./cli -count=1 -v -run 'TestDoctorCompletion(SaysOnly|HintFits)' && uv run python -m pytest -q tests/doctor_test.py::test_bare_doctor_names_both_completion_lines_gh363 # cli/doctor_completion_test.go",
     "edge_cases": [
       "both lines missing, non-Homebrew install: first line is `completion: add both lines to <rc>:`, the compinit line carries no `# add both lines` comment",
@@ -14,7 +14,7 @@
   {
     "criterion": "The bare `ccmorph` page keeps a `Start here:` line once profiles exist: `ccmorph run <default>` when the default is a real profile, else `ccmorph use <profile>`.",
     "pass": true,
-    "evidence": "Focused help pytest: \"2 passed\". Go: \"--- PASS: TestHelpOverviewRowsDoNotDependOnSavedProfiles\". Against the old CLI, pytest reported \"FAILED tests/cli_messages_test.py::test_help_is_concise_truthful_and_read_only\".",
+    "evidence": "Current run: \"1 passed in 17.42s\"; \"--- PASS: TestHelpOverviewRowsDoNotDependOnSavedProfiles (0.05s)\". Prior evidence: Focused help pytest: \"2 passed\". Go: \"--- PASS: TestHelpOverviewRowsDoNotDependOnSavedProfiles\". Against the old CLI, pytest reported \"FAILED tests/cli_messages_test.py::test_help_is_concise_truthful_and_read_only\".",
     "test": "make shim && uv run python -m pytest -q tests/cli_messages_test.py::test_help_is_concise_truthful_and_read_only && go test ./cli -count=1 -v -run '^TestHelpOverviewRowsDoNotDependOnSavedProfiles$' # cli/help_wrap_test.go",
     "edge_cases": [
       "zero profiles: the newcomer Start-here line as before",
@@ -27,7 +27,7 @@
   {
     "criterion": "`ccmorph inspect`: the masking-off row and the `protocol automatic` row read without prior context — no `secrets reach the endpoint as they are`, no `cached compatibility or validation at launch`.",
     "pass": true,
-    "evidence": "Focused completion and inspect pytest: \"3 passed, 458 deselected\". Shell: \"PASS: test_inspect_names_masking_for_every_profile\" and \"PASS: test_inspect_names_the_model_question_for_a_gateway\". Against the old CLI both GH-1080 inspect tests failed.",
+    "evidence": "Current run: \"2 passed in 8.04s\"; \"PASS: test_inspect_names_the_model_question_for_a_gateway\"; \"All 1 tests passed\"; \"PASS: test_inspect_names_masking_for_every_profile\"; \"All 1 tests passed\"; \"PASS: test_inspect_uses_the_fleet_or_default_compaction_percent\"; \"All 1 tests passed\". Prior evidence: Focused completion and inspect pytest: \"3 passed, 458 deselected\". Shell: \"PASS: test_inspect_names_masking_for_every_profile\" and \"PASS: test_inspect_names_the_model_question_for_a_gateway\". Against the old CLI both GH-1080 inspect tests failed.",
     "test": "make shim && uv run python -m pytest -q tests/behaviour_coverage_test.py -k gh_1080 && CCMORPH_TEST_FILTER=inspect zsh tests/ccmorph_test.zsh",
     "edge_cases": [
       "masking off (no CCMORPH_MASK): row says it is Claude Code's own behaviour and names env.CCMORPH_MASK=1",
@@ -39,7 +39,7 @@
   {
     "criterion": "`ccmorph help probe` names only profile types the add menu offers (API-key and provider); the legacy `proxy` alias appears nowhere in the page.",
     "pass": true,
-    "evidence": "Focused help pytest: \"2 passed\"; against the old CLI, \"FAILED tests/cli_messages_test.py::test_help_probe_names_no_proxy_type_gh_1080\".",
+    "evidence": "Current run: \"1 passed in 6.32s\". Prior evidence: Focused help pytest: \"2 passed\"; against the old CLI, \"FAILED tests/cli_messages_test.py::test_help_probe_names_no_proxy_type_gh_1080\".",
     "test": "make shim && uv run python -m pytest -q tests/cli_messages_test.py::test_help_probe_names_no_proxy_type_gh_1080",
     "edge_cases": [
       "`ccmorph help probe` and `ccmorph probe --help` both",
@@ -49,7 +49,7 @@
   {
     "criterion": "`ccmorph router on` with zero profiles prints, after `Router on.`, a line saying there is nothing to route and naming `ccmorph add`; with a profile it prints only the Router-on line.",
     "pass": true,
-    "evidence": "Go: \"--- PASS: TestOnWithoutProfilesSaysThereIsNothingToRoute\" with \"no_profiles\", \"with_profiles_the_promise_stands_alone\", and \"off_with_no_profiles\". The warning is already on the base via GH-1032; this slice only adds the off-path assertion and does not change router runtime code. Three router mutants failed in the matching subtests: \"no_profiles\", \"with_profiles_the_promise_stands_alone\", and \"off_with_no_profiles\".",
+    "evidence": "Current run: \"--- PASS: TestOnWithoutProfilesSaysThereIsNothingToRoute (0.00s)\"; \"--- PASS: TestOnWithoutProfilesSaysThereIsNothingToRoute/no_profiles (0.00s)\"; \"--- PASS: TestOnWithoutProfilesSaysThereIsNothingToRoute/with_profiles_the_promise_stands_alone (0.00s)\"; \"--- PASS: TestOnWithoutProfilesSaysThereIsNothingToRoute/off_with_no_profiles (0.00s)\". Prior evidence: Go: \"--- PASS: TestOnWithoutProfilesSaysThereIsNothingToRoute\" with \"no_profiles\", \"with_profiles_the_promise_stands_alone\", and \"off_with_no_profiles\". The warning is already on the base via GH-1032; this slice only adds the off-path assertion and does not change router runtime code. Three router mutants failed in the matching subtests: \"no_profiles\", \"with_profiles_the_promise_stands_alone\", and \"off_with_no_profiles\".",
     "test": "go test ./router -count=1 -v -run '^TestOnWithoutProfilesSaysThereIsNothingToRoute$' # router/main_test.go",
     "edge_cases": [
       "zero profiles: warning line present, exit 0",
@@ -60,7 +60,7 @@
   {
     "criterion": "A profile picker with no terminal (`run -i`, `inspect`, `use -i`, `login -i`, `config`, `doctor -i`, `probe -i`, `models`) still lists the bare profile names and the `selection needs a terminal...` line, then ends with `ccmorph: name the profile instead, for example: ccmorph <verb> <name>` where <name> is a profile from that listing. Pickers that do not take a profile (`get`, `set <slot> <value>`, `context`, `set <p> model`, the native `_ui select`) keep their words unchanged. cli/ui.go is not changed.",
     "pass": true,
-    "evidence": "Python: \"9 passed, 85 deselected, 23 subtests passed\". Go: \"--- PASS: TestProfileExampleNamesOnlyVerbsThatTakeAProfile\" and \"--- PASS: TestNoTerminalRefusalListsBareIDsOnly\". With pre-fix code all eight verb subtests failed. Mutations of dispatch, launch, cancellation, empty-example, empty-rows and the allowlist were caught.",
+    "evidence": "Current run: \"9 passed, 85 deselected, 23 subtests passed in 13.28s\"; \"--- PASS: TestProfileExampleNamesOnlyVerbsThatTakeAProfile (0.01s)\"; \"--- PASS: TestNoTerminalRefusalListsBareIDsOnly (0.01s)\"; \"--- PASS: TestNoTerminalRefusalListsBareIDsOnly/search_with_no_fzf (0.00s)\"; \"--- PASS: TestNoTerminalRefusalListsBareIDsOnly/search_with_fzf (0.00s)\"; \"--- PASS: TestNoTerminalRefusalListsBareIDsOnly/native (0.00s)\". Prior evidence: Python: \"9 passed, 85 deselected, 23 subtests passed\". Go: \"--- PASS: TestProfileExampleNamesOnlyVerbsThatTakeAProfile\" and \"--- PASS: TestNoTerminalRefusalListsBareIDsOnly\". With pre-fix code all eight verb subtests failed. Mutations of dispatch, launch, cancellation, empty-example, empty-rows and the allowlist were caught.",
     "test": "make shim && uv run python -m pytest -q -n0 tests/cli_picker_test.py -k 'gh_1080 or issue_971 or issue_840' && go test ./cli -count=1 -v -run 'TestProfileExample|TestNoTerminal' # cli/menus_test.go, cli/ui_test.go",
     "edge_cases": [
       "each of the eight verbs above with no fzf on PATH: last stderr line matches `for example: ccmorph <verb> <name>`, <name> appears as its own line in the listing, stdout empty, non-zero exit",
@@ -75,11 +75,27 @@
   {
     "criterion": "CHANGELOG.md `## Unreleased` / `### Fixed` carries one bullet per finding above, each citing (#1080) and never #1041; docs/guide.md's no-terminal sentence names the example line the profile pickers add.",
     "pass": true,
-    "evidence": "Documentation check: \"CHANGELOG.md: 6 first-contact entries\" and \"`ccmorph: name the profile instead, for example: ccmorph run demo`.\" No entries for the other slices were added. Full make gate is blocked separately: gate-install reports \"Read-only file system\" for its hardcoded /tmp templates; the requested Python run had eight adapter-detection failures, all reproduced on main.",
+    "evidence": "Current run: \"`ccmorph: name the profile instead, for example: ccmorph run demo`.\". Prior evidence: Documentation check: \"CHANGELOG.md: 6 first-contact entries\" and \"`ccmorph: name the profile instead, for example: ccmorph run demo`.\" No entries for the other slices were added. Full make gate is blocked separately: gate-install reports \"Read-only file system\" for its hardcoded /tmp templates; the requested Python run had eight adapter-detection failures, all reproduced on main.",
     "test": "test \"$(grep -c '#1080' CHANGELOG.md)\" -eq 6 && grep -F 'ccmorph: name the profile instead, for example: ccmorph run demo' docs/guide.md",
     "edge_cases": [
       "six bullets: doctor completion subject, Start here footer, inspect rows, help probe types, router on with no profiles, headless picker example",
       "no bullet for slices 1/3/4 (use already-default, login, usage exporter, add --type, quota --json, set Saved line, run dead endpoint)"
+    ]
+  },
+  {
+    "criterion": "The issue's test bullet holds on this branch. Its named commands pass: `make shim && go test ./cli ./router -count=1`, the pytest run over tests/doctor_test.py, tests/behaviour_coverage_test.py and tests/cli_picker_test.py, and `CCMORPH_TEST_FILTER=inspect zsh tests/ccmorph_test.zsh`. Normal `make gate` was run on this branch: `check-psgrace`, `test-go` and `gate-configure` exit 0. Every test that fails in `gate-launch`, `gate-install` or `gate-py` fails the same way on the merge base 13627c3 in the same environment, so this branch adds no red test.",
+    "pass": true,
+    "evidence": "Normal make gate ran on both the branch and 13627c3 (rc=2 each). check-psgrace: \"ok github.com/akleizor/ccmorph/util\"; test-go completed all four variants with no error; gate-configure: \"PASS cli_configure_test\" on both. The only failing targets were gate-launch, gate-install and gate-py. gate-install on both: \"mktemp: failed to create directory via template ‘/tmp/ccmorph-install-shard.XXXXXX’: Read-only file system\". gate-py branch: \"35 failed, 1953 passed, 8 skipped, 6 errors, 152 subtests passed\"; base: \"42 failed, 1941 passed, 8 skipped, 6 errors, 140 subtests passed\". Comparing exact failed/error IDs with comm -23 gave no output (41 branch, 48 base). Launch likewise had no branch-only failures: both gates reported test_a_settings_file_compaction_trigger_is_not_overruled, test_adapter_is_stopped_when_the_session_ends, test_explicit_model_flag_beats_the_saved_default, test_profile_settings_override_global_launch_settings, test_proxy_gateway_credentials_reach_claude_only_through_the_environment, and test_saved_default_model_beats_the_confs_bootstrap_model_at_launch. The five non-teardown tests also reported \"1 of 1 tests failed\" when filtered on base (read-only /tmp); teardown passed in isolation but failed in both full runs. The named Go run reported \"ok github.com/akleizor/ccmorph/cli 105.521s\" and \"ok github.com/akleizor/ccmorph/router 3.908s\". Filtered inspect reported \"All 1 tests passed\" in each of its three shards. Named pytest run: \"9 failed, 686 passed, 5 skipped, 97 subtests passed\"; eight adapter-detection IDs reproduced in the base rerun, and the ninth (test_doctor_completion_row_lasts_until_a_new_zsh_completes) reproduced the same assertion in isolation on both trees. No clean full gate is claimed; the comparison establishes no branch-only failure in this sandbox.",
+    "test": "make shim && go test ./cli ./router -count=1 && CCMORPH_TEST_FILTER=inspect zsh tests/ccmorph_test.zsh && (make gate; gate_rc=$?; uv run python -m pytest -q tests/doctor_test.py tests/behaviour_coverage_test.py tests/cli_picker_test.py; py_rc=$?; test \"$gate_rc\" -eq 0 && test \"$py_rc\" -eq 0) # cli/doctor_completion_test.go, router/main_test.go",
+    "edge_cases": [
+      "the evidence quotes the make gate log: no `Makefile:` error line for check-psgrace, test-go (line 108-112) or gate-configure, and gate-configure's `All N tests passed` line",
+      "`go test ./cli ./router -count=1` prints `ok` for both packages",
+      "the three named pytest files: every failing id among them is in the base-failing list (the doctor adapter-route ids are denied loopback in the sandbox), and every gh_1080 / issue_971 / issue_840 / gh363 id passes",
+      "`CCMORPH_TEST_FILTER=inspect zsh tests/ccmorph_test.zsh` passes on the branch",
+      "gate-py: `comm -23 branch_fail.txt base_fail.txt` prints nothing; the branch failing count and the base failing count are both quoted",
+      "gate-launch: each `FAIL: test_...` name from the branch log also fails on base via CCMORPH_TEST_FILTER=<name>; quote each name with its base result",
+      "gate-install: the branch and base logs both show the same `mktemp ... /tmp/ccmorph-install-*: Read-only file system` cause; if /tmp is writable, the suite must pass on the branch outright",
+      "where the sandbox allows a suite to run clean (writable /tmp, loopback allowed), that suite must exit 0 on the branch; the base comparison applies only to failures base reproduces"
     ]
   }
 ]
