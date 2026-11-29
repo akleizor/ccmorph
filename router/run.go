@@ -296,7 +296,7 @@ func Dispatch(ctx context.Context, r Request, cwd string) Outcome {
 		case w.status == 124 || w.status == 137:
 			hard = "timeout"
 		default:
-			hard = hardFailure(w.answer+"\n"+w.errText, w.status != 0, "")
+			hard = hardFailure(w.said(), w.status != 0, "")
 		}
 		if hard == "" && w.status != 0 {
 			hard = "error"
@@ -308,7 +308,7 @@ func Dispatch(ctx context.Context, r Request, cwd string) Outcome {
 			}
 			ledgerUpdate(job, Row{"outcome": "error", "failure": hard, "exit_code": w.status})
 			attempts = append(attempts, fmt.Sprintf("%s/%s: %s (exit %d)", d.Pick.Profile, d.Pick.Model, hard, w.status))
-			if last := strings.TrimSpace(w.answer + "\n" + w.errText); last != "" {
+			if last := w.said(); last != "" {
 				attempts = append(attempts, "worker said:\n"+last)
 			}
 			if o.Status == 0 {
@@ -365,11 +365,44 @@ func withHints(answer string, hints []string) string {
 }
 
 // workerRun is one attempt: its stdout as the caller asked for it, the final
-// answer within it, its stderr, its exit status, and whether it ran a tool.
+// answer within it, its stderr, its exit status, whether it ran a tool, and
+// the stream's own recovery evidence.
 type workerRun struct {
 	out, answer, errText string
 	status               int
 	toolRan              bool
+	stream               workerStream
+}
+
+// said is a failed worker's report to the caller: its result text, the
+// stream's error strings when the result carried none, and its stderr.
+func (w workerRun) said() string {
+	text := strings.TrimSpace(w.answer)
+	if text == "" && w.stream.errs != "" {
+		text = w.stream.errs
+	}
+	return strings.TrimSpace(text + "\n" + w.errText)
+}
+
+// workerStream is what a streamed worker's output proves: the answer for the
+// caller, whether any tool ran, and whether the stream is the one transient
+// drop a same-session continuation may recover (GH-1073) — a completed tool
+// action followed by Claude Code's API Error: 500. bad marks evidence no
+// continuation may be trusted onto: malformed lines, unknown, repeated or
+// failed tool results, and missing or conflicting session ids. session is the
+// canonical id system/init named and every evidence event kept, "" unless one
+// did; toolRan is tracked apart from the proof, so broken metadata can never
+// talk a later dispatch into replaying an action it saw.
+type workerStream struct {
+	ok        bool
+	answer    string
+	hasResult bool
+	isError   bool
+	errs      string
+	toolRan   bool
+	session   string
+	bad       bool
+	safe500   bool
 }
 
 // runWorker runs one attempt in its own process group, killed whole on timeout,
@@ -419,40 +452,119 @@ func runWorker(ctx context.Context, pick *Option, prompt, cwd, job string, deadl
 		w.toolRan = true // a format the caller chose hides the tool calls: never assume none ran
 		return w
 	}
-	if answer, toolRan, ok := readStream(w.out); ok {
-		w.out, w.answer, w.toolRan = answer, answer, toolRan
+	w.stream = readStream(w.out)
+	if w.stream.ok {
+		w.out, w.answer, w.toolRan = w.stream.answer, w.stream.answer, w.stream.toolRan
 	}
 	return w
 }
 
+var (
+	// canonicalID is the session id shape Claude Code names on init; nothing
+	// else is an id a continuation may address, and nothing that could read
+	// as a flag may reach the worker's argv.
+	canonicalID = regexp.MustCompile(`^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$`)
+	// apiError500 is Claude Code's own line for a gateway 500; the non-digit
+	// boundary keeps a 5002 from reading as one.
+	apiError500 = regexp.MustCompile(`^API Error: 500(\D|$)`)
+)
+
 // readStream reads Claude Code's stream-json output: the result event's text,
-// and whether any assistant turn called a tool. ok is false when the output is
-// not a stream (a worker that died before claude started, or another program).
-func readStream(raw string) (answer string, toolRan, ok bool) {
+// whether any assistant turn called a tool, and the recovery evidence beside
+// them (see workerStream). ok is false when the output is not a stream (a
+// worker that died before claude started, or another program); the answer and
+// the tool tracking stay useful on a stream too broken to prove anything, the
+// proof never is.
+func readStream(raw string) workerStream {
+	s := workerStream{}
+	open, answered := map[string]bool{}, map[string]bool{}
+	tools, init, first, conflict := 0, "", "", false
 	for _, line := range strings.Split(raw, "\n") {
+		if strings.TrimSpace(line) == "" {
+			continue
+		}
 		var ev struct {
-			Type    string `json:"type"`
-			Result  string `json:"result"`
-			Message struct {
+			Type      string   `json:"type"`
+			Subtype   string   `json:"subtype"`
+			SessionID string   `json:"session_id"`
+			Result    string   `json:"result"`
+			IsError   *bool    `json:"is_error"`
+			Errors    []string `json:"errors"`
+			Message   struct {
 				Content []struct {
-					Type string `json:"type"`
+					Type      string `json:"type"`
+					ID        string `json:"id"`
+					ToolUseID string `json:"tool_use_id"`
+					IsError   bool   `json:"is_error"`
 				} `json:"content"`
 			} `json:"message"`
 		}
 		if json.Unmarshal([]byte(line), &ev) != nil || ev.Type == "" {
+			s.bad = true // the answer may still be readable; no proof can lean on a stream that breaks mid-line
 			continue
 		}
-		ok = true
+		s.ok = true
+		if ev.SessionID != "" {
+			if first == "" {
+				first = ev.SessionID
+			} else if first != ev.SessionID {
+				conflict = true // two sessions in one stream: whose history would a continuation open?
+				s.bad = true
+			}
+		}
+		switch ev.Type {
+		case "system":
+			if ev.Subtype == "init" {
+				init = ev.SessionID
+			}
+		case "assistant", "user", "result":
+			if ev.SessionID == "" {
+				s.bad = true // an evidence event with no id names no session
+			}
+		}
 		switch ev.Type {
 		case "assistant":
 			for _, b := range ev.Message.Content {
-				toolRan = toolRan || b.Type == "tool_use"
+				if b.Type != "tool_use" {
+					continue
+				}
+				s.toolRan = true
+				if b.ID == "" || open[b.ID] || answered[b.ID] {
+					s.bad = true // an unnamed or repeated call: nothing later can prove its end
+					continue
+				}
+				open[b.ID] = true
+				tools++
+			}
+		case "user":
+			for _, b := range ev.Message.Content {
+				if b.Type != "tool_result" {
+					continue
+				}
+				// results match calls by tool_use_id, never by order
+				if !open[b.ToolUseID] || answered[b.ToolUseID] || b.IsError {
+					s.bad = true // unknown, repeated or failed: no completed action to continue from
+					continue
+				}
+				delete(open, b.ToolUseID)
+				answered[b.ToolUseID] = true
 			}
 		case "result":
-			answer = ev.Result
+			s.hasResult = true
+			s.answer = ev.Result
+			s.isError = ev.IsError != nil && *ev.IsError || len(ev.Errors) > 0
+			s.errs = strings.Join(ev.Errors, "; ")
 		}
 	}
-	return answer, toolRan, ok
+	if len(open) > 0 {
+		s.bad = true // a call whose result never arrived: whether its action completed stays unknown
+	}
+	if canonicalID.MatchString(init) && !conflict && first == init {
+		s.session = init
+	}
+	s.safe500 = s.ok && !s.bad && s.hasResult && s.isError && tools > 0 &&
+		s.session != "" && apiError500.MatchString(s.answer)
+	return s
 }
 
 var (

@@ -264,3 +264,124 @@ func TestDispatchRefusesASecondSeparatorAndAPrintBundle(t *testing.T) {
 		}
 	}
 }
+
+// The one transient drop a same-session continuation may recover (GH-1073):
+// the worker completed a tool action and Claude Code then ended on its
+// gateway's API Error: 500. The proof needs one session id named by init and
+// kept by every evidence event, and a successful tool_result for every
+// tool_use id, matched by id and not by order. Tool tracking stays separate
+// from the proof: a call whose metadata is broken still bars a fresh replay.
+func TestReadStreamRecoveryEvidence(t *testing.T) {
+	const sessA = "2f4dd9f8-1e5a-4c3b-9a7d-6b0c8d2e4f10"
+	const sessB = "7b1c0d9e-2a3f-4c5d-9e6b-0f1a9d8c7b6a"
+	initLine := func(sess string) string {
+		return `{"type":"system","subtype":"init","session_id":"` + sess + `"}`
+	}
+	use := func(id, sess string) string {
+		return `{"type":"assistant","message":{"content":[{"type":"tool_use","id":"` + id +
+			`","name":"Bash","input":{}}]},"session_id":"` + sess + `"}`
+	}
+	got := func(id, sess string) string {
+		return `{"type":"user","message":{"content":[{"type":"tool_result","tool_use_id":"` + id +
+			`","is_error":false,"content":"done"}]},"session_id":"` + sess + `"}`
+	}
+	failed := func(id, sess string) string {
+		return `{"type":"user","message":{"content":[{"type":"tool_result","tool_use_id":"` + id +
+			`","is_error":true,"content":"boom"}]},"session_id":"` + sess + `"}`
+	}
+	dead := func(text string, isErr bool, sess string) string {
+		return `{"type":"result","subtype":"success","is_error":` + boolJSON(isErr) +
+			`,"result":"` + text + `","session_id":"` + sess + `"}`
+	}
+	acted := use("toolu_a", sessA) + "\n" + got("toolu_a", sessA)
+	drop := func(lines ...string) string { return strings.Join(lines, "\n") + "\n" }
+	for _, tc := range []struct {
+		name                  string
+		raw                   string
+		safe, toolRan         bool
+		session, answer, errs string
+	}{
+		{"the observed drop",
+			drop(initLine(sessA), acted,
+				`{"type":"assistant","message":{"content":[]},"error":"server_error","session_id":"`+sessA+`"}`,
+				dead("API Error: 500 upstream gateway closed the stream", true, sessA)),
+			true, true, sessA, "API Error: 500 upstream gateway closed the stream", ""},
+		{"parallel results reversed",
+			drop(initLine(sessA), use("toolu_a", sessA)+"\n"+use("toolu_b", sessA),
+				got("toolu_b", sessA)+"\n"+got("toolu_a", sessA),
+				dead("API Error: 500 upstream gateway closed", true, sessA)),
+			true, true, sessA, "API Error: 500 upstream gateway closed", ""},
+		{"result never came",
+			drop(initLine(sessA), use("toolu_a", sessA),
+				dead("API Error: 500 upstream gateway closed", true, sessA)),
+			false, true, sessA, "API Error: 500 upstream gateway closed", ""},
+		{"mismatched tool result id",
+			drop(initLine(sessA), use("toolu_a", sessA), got("toolu_x", sessA),
+				dead("API Error: 500 upstream gateway closed", true, sessA)),
+			false, true, sessA, "API Error: 500 upstream gateway closed", ""},
+		{"duplicate tool result",
+			drop(initLine(sessA), acted, got("toolu_a", sessA),
+				dead("API Error: 500 upstream gateway closed", true, sessA)),
+			false, true, sessA, "API Error: 500 upstream gateway closed", ""},
+		{"failed tool result",
+			drop(initLine(sessA), use("toolu_a", sessA), failed("toolu_a", sessA),
+				dead("API Error: 500 upstream gateway closed", true, sessA)),
+			false, true, sessA, "API Error: 500 upstream gateway closed", ""},
+		{"no session id at all",
+			drop(`{"type":"system","subtype":"init"}`,
+				`{"type":"assistant","message":{"content":[{"type":"tool_use","id":"toolu_a"}]}}`,
+				`{"type":"user","message":{"content":[{"type":"tool_result","tool_use_id":"toolu_a","is_error":false}]}}`,
+				dead("API Error: 500 upstream gateway closed", true, sessA)),
+			false, true, "", "API Error: 500 upstream gateway closed", ""},
+		{"not a canonical id",
+			drop(initLine("s1"), use("toolu_a", "s1"), got("toolu_a", "s1"),
+				dead("API Error: 500 upstream gateway closed", true, "s1")),
+			false, true, "", "API Error: 500 upstream gateway closed", ""},
+		{"conflicting ids",
+			drop(initLine(sessA), acted, dead("API Error: 500 upstream gateway closed", true, sessB)),
+			false, true, "", "API Error: 500 upstream gateway closed", ""},
+		{"truncated acted stream",
+			drop(initLine(sessA), acted, `{"type":"result","is_error":true,"resu`),
+			false, true, sessA, "", ""},
+		{"500 with no action",
+			drop(initLine(sessA), dead("API Error: 500 upstream gateway closed", true, sessA)),
+			false, false, sessA, "API Error: 500 upstream gateway closed", ""},
+		{"a success that mentions 500",
+			drop(initLine(sessA), acted, dead("deployed; note API Error: 500 was seen and retried natively", false, sessA)),
+			false, true, sessA, "deployed; note API Error: 500 was seen and retried natively", ""},
+		{"500 that is not a 500",
+			drop(initLine(sessA), acted, dead("API Error: 5002 upstream", true, sessA)),
+			false, true, sessA, "API Error: 5002 upstream", ""},
+		{"an error result with only errors strings",
+			drop(initLine(sessA), acted,
+				`{"type":"result","subtype":"error_during_execution","is_error":true,"errors":["upstream exploded"],"session_id":"`+sessA+`"}`),
+			false, true, sessA, "", "upstream exploded"},
+		{"not a stream", "plain text\n", false, false, "", "", ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s := readStream(tc.raw)
+			if s.safe500 != tc.safe {
+				t.Errorf("safe500 = %v, want %v", s.safe500, tc.safe)
+			}
+			if s.toolRan != tc.toolRan {
+				t.Errorf("toolRan = %v, want %v", s.toolRan, tc.toolRan)
+			}
+			if s.session != tc.session {
+				t.Errorf("session = %q, want %q", s.session, tc.session)
+			}
+			if tc.answer != "" && (s.answer != tc.answer || !s.hasResult) {
+				t.Errorf("answer = %q hasResult = %v, want %q from a result", s.answer, s.hasResult, tc.answer)
+			}
+			if tc.errs != "" && s.errs != tc.errs {
+				t.Errorf("errs = %q, want %q", s.errs, tc.errs)
+			}
+		})
+	}
+}
+
+func boolJSON(b bool) string {
+	if b {
+		return "true"
+	}
+	return "false"
+}
