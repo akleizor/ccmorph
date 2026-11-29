@@ -9,6 +9,12 @@
 
 ### Fixed
 
+- `ccmorph doctor` opens both zsh completion lines with their own `completion:` subject (#1080).
+- The bare `ccmorph` page keeps a `Start here:` line once profiles exist, and names a default only when it is a real profile (#1080).
+- `ccmorph inspect` explains the masking-off and protocol rows in plain words (#1080).
+- `ccmorph help probe` no longer names a proxy profile type no menu offers (#1080).
+- `ccmorph router on` with no profiles says there is nothing to route yet (#1080).
+- A profile picker with no terminal ends with a command to type, for example `ccmorph run <name>` (#1080).
 - `ccmorph hop` in a session that joined a shared adapter names its profile again and answers `Already on … — nothing changed` (#1022), even when the profile sets `env.CLAUDE_CONFIG_DIR`, and a subagent pick's shared adapter never replaces the profile the session itself runs on.
 
 ## v0.5.42 — 2026-11-28

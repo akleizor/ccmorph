@@ -360,8 +360,10 @@ line when the list is long (`q` cancels). Fixed menus always use native arrow ke
 whether `fzf` is installed; `TERM=dumb` uses the numbered fallback. Scripts should pass explicit arguments: a picker that finds no terminal — a pipe, a
 redirected stdin, a CI job — is not opened at all, and the command refuses by name
 (`ccmorph: selection needs a terminal; pass the value directly`) with the choices
-and a non-zero status, never waiting for keys that cannot arrive. `rm` and `mv`
-stay explicit — destructive operations should not be a menu selection.
+and a non-zero status, never waiting for keys that cannot arrive. A profile picker
+then ends with the command to type, for example
+`ccmorph: name the profile instead, for example: ccmorph run demo`.
+`rm` and `mv` stay explicit — destructive operations should not be a menu selection.
 
 `set` writes the profile's saved model or effort default. Native `/model` and
 `/effort` choices affect the current session, not the next ccmorph launch.
