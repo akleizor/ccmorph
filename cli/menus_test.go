@@ -10,6 +10,28 @@ import (
 	"github.com/akleizor/ccmorph/profile"
 )
 
+func TestProfileExampleNamesOnlyVerbsThatTakeAProfile(t *testing.T) {
+	rows := []string{"demo\tAPI key\t\t", "other\tAPI key\t\t"}
+	for _, tc := range []struct{ verb, want string }{
+		{"run", "ccmorph run demo"},
+		{"inspect", "ccmorph inspect demo"},
+		{"use", "ccmorph use demo"},
+		{"login", "ccmorph login demo"},
+		{"config", "ccmorph config demo"},
+		{"doctor", "ccmorph doctor demo"},
+		{"probe", "ccmorph probe demo"},
+		{"models", "ccmorph models demo"},
+		{"get", ""}, {"set", ""}, {"context", ""}, {"hop", ""}, {"help", ""}, {"", ""},
+	} {
+		if got := profileExample(tc.verb, rows); got != tc.want {
+			t.Errorf("profileExample(%q, rows) = %q, want %q", tc.verb, got, tc.want)
+		}
+	}
+	if got := profileExample("run", nil); got != "" {
+		t.Errorf("profileExample(run, nil) = %q, want no example", got)
+	}
+}
+
 // The effort picker and the help name the levels the conf validator accepts, in
 // order: #264 had both stop at xhigh while effort=max loaded fine.
 func TestTheEffortPickerAndHelpNameTheConfLevels(t *testing.T) {

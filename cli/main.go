@@ -94,6 +94,7 @@ func (l *launcher) dispatch(args []string) int {
 	if len(args) > 0 {
 		first = args[0]
 	}
+	l.verbWord = first
 	switch first {
 	case "", "-h", "--help", "help":
 		rest := args[min(1, len(args)):]

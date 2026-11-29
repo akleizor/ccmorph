@@ -35,6 +35,7 @@ type launcher struct {
 	tuning, profileEnv, launchEnv, backend, mapping    []string
 	logSet                                             bool
 	launcherPID                                        int
+	verbWord                                           string // the command word dispatch read (GH-1080)
 	liveProfile                                        string // whose live lock this process holds (#205)
 
 	red, yellow, bold, dim, accent, cyan, reset string
@@ -95,6 +96,7 @@ func Main(args []string) int {
 }
 
 func (l *launcher) launchMain(args []string) int {
+	l.verbWord = "run" // the profile picker names this verb in its no-terminal example (GH-1080)
 	sigs := make(chan os.Signal, 4)
 	signal.Notify(sigs, syscall.SIGINT, syscall.SIGTERM, syscall.SIGHUP, syscall.SIGQUIT)
 	go l.signals(sigs)

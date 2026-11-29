@@ -134,6 +134,20 @@ func (l *launcher) profileRows(active string, types []string, accept func(map[st
 	return rows
 }
 
+// profileExample names a direct invocation only for verbs whose first operand
+// is the profile. The picker has already listed those profile IDs on stderr.
+func profileExample(verb string, rows []string) string {
+	if len(rows) == 0 {
+		return ""
+	}
+	switch verb {
+	case "run", "inspect", "use", "login", "config", "doctor", "probe", "models":
+		return "ccmorph " + verb + " " + rowID(rows[0])
+	default:
+		return ""
+	}
+}
+
 // menuProfile is _ccm_menu_profile: the profile chooser, limited to types when given.
 func (l *launcher) menuProfile(types ...string) (string, bool) {
 	rows := l.profileRows(l.active(), types, nil)
@@ -149,6 +163,11 @@ func (l *launcher) menuProfile(types ...string) (string, bool) {
 		return "", false
 	}
 	v, rc := uiSelect("search", "Profile", strings.Join(rows, "\n"), "all")
+	if rc == 2 {
+		if ex := profileExample(l.verbWord, rows); ex != "" {
+			l.err("name the profile instead, for example: " + ex)
+		}
+	}
 	return v, rc == 0 && v != ""
 }
 

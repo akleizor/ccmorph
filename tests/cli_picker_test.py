@@ -1349,6 +1349,52 @@ class PickerTTYTest(unittest.TestCase):
                     # it (#840).
                     self.assertIn('picker-alpha', result.stderr, result.stderr)
 
+    def test_a_headless_profile_refusal_shows_a_command_to_type_gh_1080(self):
+        """GH-1080: "pass the value directly" named no value and no place to
+        put it. A profile picker without a terminal ends with the command a
+        direct invocation needs, naming the verb that was run and a profile
+        from the listing above it; pickers that do not pick a profile keep
+        their own words."""
+        self.profile()
+        self.profile('other')
+        for verb in ('run -i', 'inspect', 'use -i', 'login -i', 'config', 'doctor -i',
+                     'probe -i', 'models'):
+            with self.subTest(verb=verb):
+                result = subprocess.run(
+                    ['zsh', '-fc', 'source "$1"\nccmorph ' + verb, 'test', str(CCMORPH)],
+                    env=self.env(fzf=False), stdin=subprocess.DEVNULL, capture_output=True,
+                    text=True, timeout=HANG_TIMEOUT, start_new_session=True)
+                word = verb.split()[0]
+                lines = result.stderr.rstrip('\n').splitlines()
+                assert result.stdout == '', result.stdout
+                assert result.returncode != 0
+                assert '\t' not in result.stderr
+                m = re.fullmatch(r'ccmorph: name the profile instead, for example: ccmorph %s (\S+)' % word,
+                                 lines[-1])
+                assert m and m.group(1) in lines[:-2], result.stderr
+                assert lines[-2].startswith('ccmorph: selection needs a terminal'), result.stderr
+        for verb in ('get', 'set effort high', 'context', 'hop -i'):
+            with self.subTest(verb=verb):
+                env = self.env(fzf=False)
+                if verb == 'hop -i':
+                    # Reach hop's profile picker without starting a real session.
+                    env.update(CLAUDE_CODE_SESSION_ID='test', CCMORPH_RELAY_ID='123.test')
+                result = subprocess.run(
+                    ['zsh', '-fc', 'source "$1"\nccmorph ' + verb, 'test', str(CCMORPH)],
+                    env=env, stdin=subprocess.DEVNULL, capture_output=True,
+                    text=True, timeout=HANG_TIMEOUT, start_new_session=True)
+                assert 'pass the value directly' in result.stderr, result.stderr
+                assert 'for example:' not in result.stderr, result.stderr
+
+    def test_cancelling_a_profile_picker_does_not_suggest_an_example_gh_1080(self):
+        self.profile()
+        rc, out, missed = run_pty('source "$1"\nccmorph inspect', self.env(),
+                                  [(b'(q to cancel):', b'q')])
+        assert missed is None, out
+        assert rc != 0, out
+        assert 'Cancelled' in out, out
+        assert 'for example:' not in out, out
+
     def test_a_headless_refusal_lists_the_bare_values_issue_971(self):
         """GH-971: `run -i` and `set <p> model` with no terminal dumped each
         menu's whole row — id, label, kind and endpoint, tab-separated — above
@@ -1379,8 +1425,9 @@ class PickerTTYTest(unittest.TestCase):
             result = headless('ccmorph run -i', self.env(fzf=False))
             assert result.returncode != 0
             # Rows follow the profile name here; one bare ID a line, no tab.
-            assert sorted(listing(result, 'ccmorph: selection needs a terminal or fzf; '
-                                           'pass the value directly')) == demo_rows, result.stderr
+            rows = listing(result, 'ccmorph: name the profile instead, for example: ccmorph run demo')
+            assert rows[-1] == 'ccmorph: selection needs a terminal or fzf; pass the value directly'
+            assert sorted(rows[:-1]) == demo_rows, result.stderr
             assert '\t' not in result.stderr
         for curl in ('ok', 'fail'):
             with self.subTest(command='set demo model, catalogue ' + curl):
@@ -1397,8 +1444,9 @@ class PickerTTYTest(unittest.TestCase):
         # the terminal it cannot reach (#725) and still lists the values.
         with self.subTest(command='run -i, fzf on PATH'):
             result = headless('ccmorph run -i', self.env(fzf=True))
-            assert sorted(listing(result, 'ccmorph: selection needs a terminal; '
-                                           'pass the value directly')) == demo_rows, result.stderr
+            rows = listing(result, 'ccmorph: name the profile instead, for example: ccmorph run demo')
+            assert rows[-1] == 'ccmorph: selection needs a terminal; pass the value directly'
+            assert sorted(rows[:-1]) == demo_rows, result.stderr
             assert '\t' not in result.stderr
         # The inline native menu refuses in the picker's words, not fzf's,
         # because it never wanted fzf: the same bare listing ends it.
