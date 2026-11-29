@@ -205,6 +205,35 @@ func TestTheMovePutsFlatRowsIntoTheirMtimeDayFolder(t *testing.T) {
 	}
 }
 
+// A filesystem without hardlinks keeps every row flat, as the move's contract
+// says: link(2) refuses and the flat name is the row's only name, so a move
+// that removed it would delete the response. The flat bytes and the absence of
+// a dated receipt are the contract (#514, shim/report.go).
+func TestTheMoveLeavesFlatRowsWhenHardlinksAreUnsupported(t *testing.T) {
+	withoutHardlinks(t)
+	dir := stateHome(t)
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	yday := time.Now().UTC().AddDate(0, 0, -1)
+	body := []byte(`{"response_id":"flat"}`)
+	flat := filepath.Join(dir, "flat.json")
+	if err := os.WriteFile(flat, body, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chtimes(flat, yday, yday); err != nil {
+		t.Fatal(err)
+	}
+	moveFlatRows()
+	if got, err := os.ReadFile(flat); err != nil || string(got) != string(body) {
+		t.Fatalf("cause: the move treated a refused hardlink as a completed move, so it removed or rewrote the flat row a filesystem without hardlinks must keep. fix: leave the flat row in place when link(2) fails with any error other than EEXIST, and never remove a name the link did not create. observed flat=%q err=%v; want %q", got, err, body)
+	}
+	dated, _ := filepath.Glob(filepath.Join(dir, yday.Format("2006-01-02"), "*.json"))
+	if len(dated) != 0 {
+		t.Fatalf("cause: a refused hardlink still produced a dated receipt, so a no-hardlink filesystem holds a name the move cannot have made. fix: create no day receipt unless link(2) succeeds or the name is this very file's second name. observed dated receipts: %v", dated)
+	}
+}
+
 // A move stopped between its link and its remove (killed, or a remove that
 // failed) must leave each row in one place, and the next run finishes it: a
 // row read from the flat store and a day folder is counted twice (#298).
@@ -480,13 +509,13 @@ func TestRecordTranscriptRetriesARowItCouldNotWrite(t *testing.T) {
 	path := writeTranscript(t, transcriptLine("u1", "msg_1", "claude-opus-5-5", "2026-11-05T10:00:00Z",
 		`{"input_tokens":10,"output_tokens":25}`))
 	if n := RecordTranscript("sub", "anthropic", path); n != 0 {
-		t.Fatalf("an unwritable usage dir wrote %d rows", n)
+		t.Fatalf("cause: a store the hook cannot write accepted a row count anyway, or the pass mistook a failed write for success. fix: treat every failed row write as not written and hold the cursor at that response. observed rows written %d; want 0", n)
 	}
 	if err := os.Remove(dir); err != nil {
 		t.Fatal(err)
 	}
 	if n := RecordTranscript("sub", "anthropic", path); n != 1 {
-		t.Fatalf("the next pass wrote %d rows; the cursor passed a row it could not write", n)
+		t.Fatalf("cause: a failed row write advanced the cursor past the response, so the response was lost for good. fix: hold the cursor at the first line of a response whose row is not on disk, and advance only past a saved or verified duplicate receipt. observed: the next pass wrote %d rows; want 1", n)
 	}
 	if all := rows(t, dir); len(all) != 1 {
 		t.Fatalf("%v", all)
@@ -527,10 +556,10 @@ func TestARecycledIdsSpillRowNeverShrinks(t *testing.T) {
 		}
 	}
 	if spilled == nil {
-		t.Fatalf("the second response's row is gone: %v", rows(t, dir))
+		t.Fatalf("cause: the second response's row was neither kept under its spill name nor found there, so a later pass replaced it. fix: read the writer's primary, current and legacy spill names and fold by request identity with a per-bucket maximum, never by profile or a time window. observed rows: %v", rows(t, dir))
 	}
 	if got := spilled["usage"].(map[string]any)["output_tokens"]; got != float64(40) {
-		t.Fatalf("a later pass shrank the spill row: output_tokens = %v, want 40", got)
+		t.Fatalf("cause: a later pass wrote into the primary row or a fresh name instead of folding the spill the writer created, so the response's row shrank to the last block's numbers. fix: read the writer's primary, current and legacy spill names, and fold by request identity with a per-bucket maximum, never by profile or a time window. observed output_tokens = %v; want 40", got)
 	}
 }
 
@@ -621,10 +650,10 @@ func TestAnotherRoutesRowForTheSameId(t *testing.T) {
 			path := writeTranscript(t, transcriptLine("u1", "resp_1", model, "2026-11-05T10:00:00Z",
 				`{"input_tokens":10,"output_tokens":25}`))
 			if n := RecordTranscript(c.hook, "anthropic", path); n != c.wantWritten {
-				t.Fatalf("rows written %d, want %d", n, c.wantWritten)
+				t.Fatalf("cause: the hook or adapter named the response by profile, store placement or a time window, so a reply in another turn's spill was written again or a distinct recycled-id response was folded away. fix: read the writer's primary, current and legacy spill names (archived rows included) and merge by request identity and per-bucket maximum, never by profile or a time window. observed rows written %d; want %d", n, c.wantWritten)
 			}
 			if got := len(rows(t, dir)); got != c.wantRows {
-				t.Fatalf("rows on disk %d, want %d", got, c.wantRows)
+				t.Fatalf("cause: the store holds the wrong number of rows for a recycled id: a reply in a spill was written again or a distinct response was folded into another. fix: read the writer's primary, current and legacy spill names (archived rows included) and merge by request identity and per-bucket maximum, never by profile or a time window. observed rows on disk %d; want %d", got, c.wantRows)
 			}
 		})
 	}
@@ -981,13 +1010,13 @@ func TestAReplyTheAdapterSpilledIsNotWrittenAgain(t *testing.T) {
 	path := writeTranscript(t, transcriptLine("u1", "resp_1", model, "2026-11-05T10:00:00Z",
 		`{"input_tokens":10,"output_tokens":25}`))
 	if n := RecordTranscript("codex", "anthropic", path); n != 0 {
-		t.Fatalf("the hook rewrote a reply the adapter had recorded in a spill: %d", n)
+		t.Fatalf("cause: the hook scanned only the primary name while the adapter's reply sat in a spill, so it wrote the same response a second time. fix: read the writer's primary, current and legacy spill names and match the request by identity and its counts, never by profile or a time window. observed rows written %d; want 0", n)
 	}
 	if got := len(rows(t, dir)); got != 2 {
-		t.Fatalf("rows = %d, want 2: %v", got, rows(t, dir))
+		t.Fatalf("cause: the store holds one row per writer instead of one per response, because the hook did not find the adapter's spill. fix: read the writer's primary, current and legacy spill names and dedupe by request identity, never by profile or a time window. observed rows: %v; want 2", rows(t, dir))
 	}
 	if out := reportOutput(t, 3650); !strings.Contains(out, "over 2 rows") {
-		t.Fatalf("the report does not sum the response once: %s", out)
+		t.Fatalf("cause: the same response is stored twice, so the report sums both rows. fix: make the hook find the writer's spill by request identity and merge by bucket, so one row holds the response. report output: %s", out)
 	}
 }
 
@@ -1021,13 +1050,13 @@ func TestAReplySpilledBeforeTheRenameIsStillFound(t *testing.T) {
 	path := writeTranscript(t, transcriptLine("u1", "resp_1", model, "2026-11-05T10:00:00Z",
 		`{"input_tokens":10,"output_tokens":25}`))
 	if n := RecordTranscript("codex", "anthropic", path); n != 0 {
-		t.Fatalf("the hook rewrote a reply spilled before the rename: %d", n)
+		t.Fatalf("cause: the hook read only the #633 spill names and missed the row a build before #633 spilled under the joined-key hash, so it wrote the response again. fix: read the writer's primary, current and legacy spill names with request identity, archived rows included, instead of deriving only the current name. observed rows written %d; want 0", n)
 	}
 	if got := len(rows(t, dir)); got != 2 {
-		t.Fatalf("rows = %d, want 2: %v", got, rows(t, dir))
+		t.Fatalf("cause: a reply spilled under the pre-#633 name was not found, so the hook wrote a second row beside it. fix: read the writer's primary, current and legacy spill names and merge by request identity, archived rows included. observed rows: %v; want 2", rows(t, dir))
 	}
 	if out := reportOutput(t, 3650); !strings.Contains(out, "over 2 rows") {
-		t.Fatalf("the report does not sum the response once: %s", out)
+		t.Fatalf("cause: the same response is stored under an old and a new spill name, so the report sums both rows. fix: have the reader find the pre-#633 spill by request identity and merge by bucket. report output: %s", out)
 	}
 }
 
@@ -1073,16 +1102,16 @@ func TestAnOldSpillInAnArchivedDayIsStillFound(t *testing.T) {
 	path := writeTranscript(t, transcriptLine("u1", "resp_1", model, day+"T10:00:00Z",
 		`{"input_tokens":10,"output_tokens":25}`))
 	if n := RecordTranscript("codex", "anthropic", path); n != 0 {
-		t.Fatalf("the hook rewrote a reply spilled before the rename: %d", n)
+		t.Fatalf("cause: the hook read only the primary and current spill names, missing the old-name spill the archive still holds, so it wrote the response again. fix: read the writer's primary, current and legacy spill names, archived rows included, and match the request by identity. observed rows written %d; want 0", n)
 	}
 	if got := len(rowFilesOf(dir)); got != 0 {
-		t.Fatalf("the hook wrote %d row files beside the archive", got)
+		t.Fatalf("cause: the hook wrote row files beside an archive that already holds the response, because it did not find the archived spill. fix: read primary, current and legacy spill names in every day folder and the archive, matching request identity and merging by bucket. observed %d row files; want 0", got)
 	}
 	if after, err := os.ReadFile(archive); err != nil || string(before) != string(after) {
-		t.Fatalf("the hook touched the archive: %v", err)
+		t.Fatalf("cause: the hook re-wrote or re-filed an archived row it should only read. fix: leave the hash-verified archive untouched; find the response there by request identity instead of writing a new row. archive read: %v", err)
 	}
 	if out := reportOutput(t, 3650); !strings.Contains(out, "over 2 rows") {
-		t.Fatalf("the report does not sum the response once: %s", out)
+		t.Fatalf("cause: the same response is held in the archive and a second row, so the report sums both. fix: find the archived spill by request identity and merge by bucket. report output: %s", out)
 	}
 }
 
@@ -1554,7 +1583,7 @@ func TestAResumedTranscriptChargesOnlyTheNewTurns(t *testing.T) {
 	}
 	all := rows(t, dir)
 	if len(all) != 1 || decodeRow(t, all[0])["response_id"] != "msg_new" {
-		t.Fatalf("a resumed transcript charged its prior history: %v", all)
+		t.Fatalf("cause: a transcript with no cursor was read from offset 0, so its pre-launch history was charged to the resuming profile. fix: SessionStart records the transcript's end as the offset and its start stamp as Since; RecordTranscript reads only after that offset and skips lines stamped before Since. observed rows: %v", all)
 	}
 }
 
@@ -1580,7 +1609,7 @@ func TestAForkedTranscriptsCopiedHistoryIsNotCharged(t *testing.T) {
 	}
 	all := rows(t, dir)
 	if len(all) != 1 || decodeRow(t, all[0])["response_id"] != "msg_new" {
-		t.Fatalf("a fork charged its copied history: %v", all)
+		t.Fatalf("cause: a fork copies history into a file created after SessionStart, so the offset alone cannot separate old lines from new and the copied history was charged. fix: record the start stamp with the offset and skip lines stamped before it, even in a file created after the mark. observed rows: %v", all)
 	}
 }
 
@@ -1610,7 +1639,7 @@ func TestSessionStartKeepsAnExistingCursor(t *testing.T) {
 	}
 	UsageRowMain([]string{"--profile", "sub", "--pricing", "anthropic"}, strings.NewReader(stop))
 	if all := rows(t, dir); len(all) != 2 {
-		t.Fatalf("a compact's SessionStart moved the cursor: %v", all)
+		t.Fatalf("cause: SessionStart moved a cursor an earlier pass had saved, losing the read position it had not consumed. fix: SessionStart leaves an existing cursor alone; only a transcript with no cursor gets the end offset and start stamp. observed rows: %v", all)
 	}
 }
 
