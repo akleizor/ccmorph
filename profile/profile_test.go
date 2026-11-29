@@ -223,8 +223,73 @@ func TestReadAcceptsOnlyTheClaudeSettingsModelSourceIssue862(t *testing.T) {
 
 func TestRemovedKeysWarnAndAreDropped(t *testing.T) {
 	f, warned, err := read(t, "type=apikey\napi_key=k\ntransport=x\n")
-	if err != nil || len(warned) != 1 || !strings.Contains(warned[0], "transport= was removed") || f["transport"] != "" {
+	if _, kept := f["transport"]; err != nil || len(warned) != 1 || !strings.Contains(warned[0], "transport= was removed") || kept {
 		t.Fatal(f, warned, err)
+	}
+}
+
+// A removed key written twice loads with a warning per line, as it did before
+// ParseConf: the launch warns about each line and never keeps the value, so no
+// reader can disagree on it. Every key in removed is tried, so the next
+// removal is covered the day it lands. A key the launch kept twice stays
+// refused.
+func TestARemovedKeyMayRepeatButALiveKeyMayNot(t *testing.T) {
+	for k := range removed {
+		f, warned, err := read(t, "type=sub\nemail=a@b\n"+k+"=1\n"+k+"=1\n")
+		if _, kept := f[k]; err != nil || f["type"] != "sub" || kept || len(warned) != 2 ||
+			!strings.Contains(warned[0], k+"= was removed") || !strings.Contains(warned[1], k+"= was removed") {
+			t.Fatalf("removed key %q twice: err=%v type=%q kept=%t warned=%q; want a load with two warnings and no removed field",
+				k, err, f["type"], kept, warned)
+		}
+	}
+	if _, _, err := read(t, "type=sub\nemail=a@b\nemail=c@d\n"); err == nil ||
+		!strings.Contains(err.Error(), "duplicate key 'email'") {
+		t.Fatalf("a live key twice: err=%v", err)
+	}
+}
+
+// The launch's whole accept/refuse set through Read, pinned as one table
+// (GH-1090): the day a parser unification or syntax move shifts one verdict,
+// its named row fails. A kept key twice is refused; a removed key twice loads
+// with a warning per line and the key stays out of the fields; the three line
+// faults are refused; a value keeps the trailing space the launch read.
+func TestTheLaunchAcceptAndRefuseSetThroughRead(t *testing.T) {
+	for _, c := range []struct {
+		name, conf string
+		refuse     string // the fault a refusal must name; "" when the conf must load
+		warn       string // when set, both occurrences must warn about this key
+		key, want  string // a field a load must carry, when named
+	}{
+		{"a kept key twice", "type=sub\nemail=a@b\nemail=c@d\n", "duplicate key 'email'", "", "", ""},
+		{"a removed key twice", "type=sub\nemail=a@b\ntransport=x\ntransport=y\n", "", "transport", "", ""},
+		{"a line without =", "type=sub\nemail=a@b\nnoequals\n", "malformed config", "", "", ""},
+		{"a carriage return", "type=apikey\r\napi_key=k\r\n", "malformed config", "", "", ""},
+		{"an indented key", "type=sub\nemail=a@b\n model=m\n", "invalid key", "", "", ""},
+		{"a trailing space is part of the value", "type=sub\nemail=a@b\nmodel=m \n", "", "", "model", "m "},
+	} {
+		f, warned, err := read(t, c.conf)
+		if c.refuse != "" {
+			if err == nil || !strings.Contains(err.Error(), c.refuse) {
+				t.Errorf("%s: err=%v, want a refusal naming %q", c.name, err, c.refuse)
+			}
+			continue
+		}
+		if err != nil {
+			t.Errorf("%s: err=%v, want a load", c.name, err)
+			continue
+		}
+		if c.warn != "" {
+			_, kept := f[c.warn]
+			if kept || len(warned) != 2 || !strings.Contains(warned[0], c.warn+"= was removed") ||
+				!strings.Contains(warned[1], c.warn+"= was removed") {
+				t.Errorf("%s: kept=%t warned=%q, want %q absent with two removal warnings", c.name, kept, warned, c.warn)
+			}
+		} else if len(warned) != 0 {
+			t.Errorf("%s: warned=%q, want no warnings", c.name, warned)
+		}
+		if got, kept := f[c.key]; c.key != "" && (!kept || got != c.want) {
+			t.Errorf("%s: %s=%q present=%t, want %s=%q", c.name, c.key, got, kept, c.key, c.want)
+		}
 	}
 }
 
@@ -413,19 +478,5 @@ func TestKindPhraseGivesEveryKindLabelItsArticle(t *testing.T) {
 		if got := KindPhrase(c.typ, c.provider); got != c.want {
 			t.Errorf("KindPhrase(%q, %q) = %q, want %q", c.typ, c.provider, got, c.want)
 		}
-	}
-}
-
-// A removed key written twice loads with a warning per line, as it did before
-// ParseConf: the launch never reads its value, so no reader can disagree on it.
-// A live key twice stays refused.
-func TestARemovedKeyMayRepeatButALiveKeyMayNot(t *testing.T) {
-	f, warned, err := read(t, "type=sub\nemail=a@b\nlean=1\nlean=1\n")
-	if err != nil || f["type"] != "sub" || len(warned) != 2 {
-		t.Fatalf("err=%v type=%q warned=%d; want a load with two warnings", err, f["type"], len(warned))
-	}
-	if _, _, err := read(t, "type=sub\nemail=a@b\nemail=c@d\n"); err == nil ||
-		!strings.Contains(err.Error(), "duplicate key 'email'") {
-		t.Fatalf("a live key twice: err=%v", err)
 	}
 }

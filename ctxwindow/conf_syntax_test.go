@@ -24,6 +24,7 @@ func TestReadConfUsesTheLaunchSyntax(t *testing.T) {
 		{"trailing space is part of the value", "type=proxy\nmodel=m \n", false, "m "},
 		{"a line without =", "type=proxy\nmodel\n", true, ""},
 		{"a key twice", "model=a\nmodel=b\n", true, ""},
+		{"a removed key twice", "type=proxy\nmodel=m\ntransport=x\ntransport=y\n", true, ""},
 		{"a carriage return", "type=proxy\r\nmodel=m\r\n", true, ""},
 		{"an indented key", "type=proxy\n model=m\n", true, ""},
 		{"an empty key", "type=proxy\n=m\n", true, ""},
