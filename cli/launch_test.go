@@ -2793,6 +2793,30 @@ func TestARunOnAGatewayThatNeverAnswersExitsTheGatewayClass(t *testing.T) {
 	})
 }
 
+func TestListingWaitNamesTheCauseWhenTheReachProbeStayedSilent(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		t.Setenv("HOME", t.TempDir())
+		launchCurl(t, "exit 7")
+		state, profiles := gatewayProfile(t, "gw723", "type=apikey\nbase_url=http://127.0.0.1:9\nexcluded_models=blocked\napi_key=k")
+		if err := os.WriteFile(filepath.Join(profiles, "gw723", ".claude.json"), []byte(`{"additionalModelOptionsCache":[]}`), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		l := &launcher{dir: state, profileDirs: profiles, libexec: t.TempDir(), memo: map[string]string{}}
+		// Start the process half with no earlier reach cause, as when the
+		// first probe could not classify the failure.
+		plan := &launchPlan{
+			name: "gw723", needsAdapter: true, opensSession: true,
+			penv: []string{"ANTHROPIC_BASE_URL=http://127.0.0.1:9", "ANTHROPIC_API_KEY=k"},
+		}
+		var rc int
+		out := captureStderr(t, func() { _, rc = l.runLaunch(plan) })
+		if rc != util.RCGatewayDown || strings.Count(out, "could not reach 'http://127.0.0.1:9' — no model list came back") != 1 ||
+			!strings.Contains(out, "Check the route: ccmorph doctor gw723") {
+			t.Fatalf("want the gateway exit class, one listing fallback cause, and the route check; rc=%d, stderr:\n%s", rc, out)
+		}
+	})
+}
+
 // #747: a 200 whose body is not a listing is no answer, so the wait must ask
 // the gateway again rather than re-read the memoized error object. A route that
 // answered wrongly once and then serves a listing has to recover in the wait
