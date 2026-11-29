@@ -229,6 +229,44 @@ func warmCurl(t *testing.T, dir string) {
 	os.Remove(filepath.Join(dir, "request"))
 }
 
+// lateStop forwards a timer fire after the injected delay. The unbuffered
+// send must complete before we sample the delivery time, so the sample is an
+// upper bound on when the probe took the fire, not the timer's scheduled time.
+// The caller reads delivered after timing the probe, so a preempted forwarder
+// cannot race the check or add its publication time to the measured return.
+func lateStop(fire <-chan time.Time, stop func() bool, inject time.Duration) (<-chan time.Time, func() bool, <-chan time.Time) {
+	forward := make(chan time.Time)
+	quit := make(chan struct{})
+	delivered := make(chan time.Time, 1)
+	go func() {
+		defer close(delivered)
+		var firedAt time.Time
+		select {
+		case firedAt = <-fire:
+		case <-quit:
+			return
+		}
+		if inject > 0 {
+			timer := time.NewTimer(inject)
+			defer timer.Stop()
+			select {
+			case <-timer.C:
+			case <-quit:
+				return
+			}
+		}
+		select {
+		case forward <- firedAt:
+			delivered <- time.Now()
+		case <-quit:
+		}
+	}()
+	return forward, func() bool {
+		close(quit)
+		return stop()
+	}, delivered
+}
+
 // holdReachTimers takes the clock out of a test about what the probe says, not
 // when (#891): the progress tick never comes, and the stop waits 20 s, which
 // only ends a stub that never exits. The bound tests keep the real timers and
@@ -567,19 +605,21 @@ func TestReachListingCountsCapturedHeadersAsAnAnswerWhicheverTimeoutEndsCurl(t *
 // clocks — so the scheduler delay between the test's start and the probe's
 // own went straight into the sum and reddened both arms under load. The
 // injected pre-call preemption below reproduces that failure on d87c0d94
-// and cannot move the one-clock guard. The probe also returns within the
-// later of the stop and the held start's completion, plus the reap grace;
-// the stop is bounded on this test's clock by the seam's entry plus stopAt,
-// because the probe captured its own start before the seam was entered, so
-// a preemption before the call moves the bound with the stop.
+// and cannot move the one-clock guard. GH-1100: a late timer delivery can
+// spend the fixed return grace before the probe can even send Kill. Inject
+// that delay through reachStop and start the grace no earlier than delivery.
+// The arm still has to use the original deadline, and a stub left alive after
+// the stop still exceeds the grace.
 func TestReachListingDoesNotBlameAGatewayForAStarvedStart(t *testing.T) {
 	for _, held := range []time.Duration{700 * time.Millisecond, 1200 * time.Millisecond} {
 		for _, c := range []struct {
 			name    string
 			preempt time.Duration
+			inject  time.Duration
 		}{
-			{"a start the scheduler held", 0},
-			{"a pre-call preemption", 50 * time.Millisecond},
+			{"a start the scheduler held", 0, 0},
+			{"a pre-call preemption", 50 * time.Millisecond, 0},
+			{"a stop whose fire arrived late", 0, 1200 * time.Millisecond},
 		} {
 			t.Run(held.String()+"/"+c.name, func(t *testing.T) {
 				reachCurl(t, "exec sleep 30")
@@ -592,7 +632,8 @@ func TestReachListingDoesNotBlameAGatewayForAStarvedStart(t *testing.T) {
 				entered := false
 				var enteredAt time.Duration // when the start seam was first entered
 				var startedAt time.Duration // when the scheduler let the last start complete
-				var armed []time.Duration   // how long each dial then armed the stop for
+				var armedFor time.Duration  // how long the probe armed the stop for
+				var deliveries []<-chan time.Time
 				reachStart = func(cmd *exec.Cmd) error {
 					if !entered {
 						entered, enteredAt = true, time.Since(start)
@@ -603,8 +644,11 @@ func TestReachListingDoesNotBlameAGatewayForAStarvedStart(t *testing.T) {
 					return err
 				}
 				reachStop = func(d time.Duration) (<-chan time.Time, func() bool) {
-					armed = append(armed, d)
-					return savedStop(d)
+					armedFor = d
+					fire, stop := savedStop(d)
+					forward, cancel, delivered := lateStop(fire, stop, c.inject)
+					deliveries = append(deliveries, delivered)
+					return forward, cancel
 				}
 				time.Sleep(c.preempt) // the scheduler's hole between the caller's clock and the probe's own start
 				r := ReachListing("http://127.0.0.1:9", "k", "", nil, nil)
@@ -612,25 +656,23 @@ func TestReachListingDoesNotBlameAGatewayForAStarvedStart(t *testing.T) {
 				// One clock, the probe's own: the seam was entered only after
 				// the probe captured its start, so the held start is the only
 				// part of the window the stop may still arm.
-				if len(armed) == 0 {
-					t.Fatalf("the probe armed no stop: the start seam was entered, so a dial must have armed one")
+				if len(deliveries) != 1 {
+					t.Fatalf("the probe armed %d stops, want one for the silent dial", len(deliveries))
 				}
-				for _, armedFor := range armed {
-					if armedFor > stopAt-held {
-						t.Fatalf("the stop was armed for %v after a start held %v: the deadline leaves only %v, never a fresh %v window — a held start is scheduler time, not a fresh window",
-							armedFor, held, stopAt-held, stopAt)
-					}
+				if armedFor > stopAt-held {
+					t.Fatalf("the stop was armed for %v after a start held %v: the deadline leaves only %v, never a fresh %v window — a held start is scheduler time, not a fresh window",
+						armedFor, held, stopAt-held, stopAt)
 				}
 				deadline := enteredAt + stopAt // the stop, at latest: the probe's start precedes the seam's entry
 				if held > stopAt && startedAt <= deadline {
 					t.Fatalf("the held start completed at %v, before the stop can be due at %v: this case must run with the stop already due", startedAt, deadline)
 				}
-				limit := deadline // the stop, at latest
-				if startedAt > limit {
-					limit = startedAt // the stop cannot fire before the held start completes
+				deliveredAt, ok := <-deliveries[0]
+				if !ok {
+					t.Fatalf("the probe returned after %v without taking its stop from the seam", took)
 				}
-				if limit += reachWaitDelay; took > limit {
-					t.Fatalf("returned after %v, past the later of the stop (%v: the seam's entry plus the bound) and the held start (%v) plus the %v wait delay", took, deadline, startedAt, reachWaitDelay)
+				if limit := max(deadline, startedAt, deliveredAt.Sub(start)) + reachWaitDelay; took > limit {
+					t.Fatalf("returned after %v, past %v (stop delivered by %v plus reap grace)", took, limit, deliveredAt.Sub(start))
 				}
 				if r != (Reach{}) {
 					t.Fatalf("got %+v, want nothing to say: the request never got half its window", r)
