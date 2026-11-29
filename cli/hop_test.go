@@ -32,6 +32,7 @@ func hopFixture(t *testing.T) (*launcher, string) {
 	t.Setenv("CLAUDE_CODE_SESSION_ID", "hop-session")
 	t.Setenv("CCMORPH_RELAY_ID", strconv.Itoa(os.Getpid())+".0_000000.0")
 	t.Setenv("CLAUDE_CONFIG_DIR", filepath.Join(profiles, "other"))
+	t.Setenv("CCMORPH_PROFILE", "")
 	return &launcher{dir: state, profileDirs: profiles}, state
 }
 
@@ -168,6 +169,17 @@ func TestHopWithoutAHoldFallsBackToTheConfigDir(t *testing.T) {
 	}
 }
 
+func TestHopInAPrivateViewMarksTheProfileFromCCMORPH_PROFILE(t *testing.T) {
+	l, _ := hopFixture(t)
+	t.Setenv("CLAUDE_CONFIG_DIR", filepath.Join(t.TempDir(), "ccmorph-private.x", "gw"))
+	t.Setenv("CCMORPH_PROFILE", "gw")
+
+	rc, out := hopRun(t, l)
+	if rc != 0 || !strings.Contains(out, "(now on gw): other") {
+		t.Fatalf("hop must mark the private session's profile and list only other profiles: rc=%d output=%q", rc, out)
+	}
+}
+
 // TestHopInANativeSessionIgnoresASubagentsAdapter is #1022's second half: the
 // session launcher's router acquires shared adapters for subagent picks, and
 // that hold is a child of the same launcher. It must never answer for the
@@ -230,6 +242,7 @@ func TestHopInANativeSessionIgnoresASubagentsAdapter(t *testing.T) {
 	t.Setenv("CLAUDE_CODE_SESSION_ID", "native-session")
 	t.Setenv("CCMORPH_RELAY_ID", strconv.Itoa(os.Getpid())+".0")
 	t.Setenv("CLAUDE_CONFIG_DIR", filepath.Join(profiles, "native"))
+	t.Setenv("CCMORPH_PROFILE", "")
 
 	rc, out := hopRun(t, l, "native")
 	if rc != 0 || !strings.Contains(out, "Already on native — nothing changed") {

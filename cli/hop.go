@@ -61,17 +61,7 @@ func (l *launcher) hop(args []string) int {
 	// the choices and to notice a hop that would change nothing. It never picks
 	// the destination — GH-257: a hop without a profile used to fill this in and
 	// restart the session on the profile it was already on.
-	current := ""
-	var table util.ProcTable // one read, when the first question needs it
-	if relay != "" {
-		if n, err := strconv.Atoi(relayPID); err == nil {
-			table = util.ProcessTable()
-			current = util.SessionAdapter(table, n)
-		}
-		if current == "" {
-			current = l.configDirProfile()
-		}
-	}
+	current, table := l.sessionCurrent(relay)
 	if name == "" {
 		if session == "" {
 			l.err("usage: " + usageLine("hop"))
@@ -219,17 +209,45 @@ func (l *launcher) refuseHop(name, why string) {
 	fmt.Fprintln(os.Stderr, "  This session keeps running.")
 }
 
+// sessionCurrent names the profile a running session is on when it can be
+// told: the relay's session marker first (the adapter or hold process the
+// record's launcher runs), then the session's own profile (CCMORPH_PROFILE,
+// then config dir). With no relay there is no session to ask. It hands back
+// the process table it read on the way, so a caller makes one read and not
+// two, and it never picks a destination.
+func (l *launcher) sessionCurrent(relay string) (string, util.ProcTable) {
+	if relay == "" {
+		return "", nil
+	}
+	relayPID, _, _ := strings.Cut(relay, ".")
+	var table util.ProcTable // one read, when the first question needs it
+	current := ""
+	if n, err := strconv.Atoi(relayPID); err == nil {
+		table = util.ProcessTable()
+		current = util.SessionAdapter(table, n)
+	}
+	if current == "" {
+		current = l.sessionProfile()
+	}
+	return current, table
+}
+
 // hopChoices is the answer to a hop that named no profile: the profiles worth
 // hopping to, with the one this session runs on marked.
 func (l *launcher) hopChoices(current string) {
+	fmt.Println(l.hopChoicesText(current))
+}
+
+// hopChoicesText is that answer as one string, for `ccmorph hop` to print and
+// for the bare /ccmorph:hop hook to block with (#1118). Colours come from the
+// caller's theme: a hook's stdout is a pipe, so its reason arrives plain.
+func (l *launcher) hopChoicesText(current string) string {
 	names := l.confNames()
 	if current == "" {
 		if len(names) == 0 {
-			fmt.Println("No profiles yet — run: ccmorph add <name>")
-			return
+			return "No profiles yet — run: ccmorph add <name>"
 		}
-		fmt.Println("Name a profile to hop to: " + strings.Join(names, " "))
-		return
+		return "Name a profile to hop to: " + strings.Join(names, " ")
 	}
 	var others []string
 	for _, n := range names {
@@ -238,10 +256,9 @@ func (l *launcher) hopChoices(current string) {
 		}
 	}
 	if len(others) == 0 {
-		fmt.Println(current + " is the only profile — add another with: ccmorph add <name>")
-		return
+		return current + " is the only profile — add another with: ccmorph add <name>"
 	}
-	fmt.Println("Name a profile to hop to (now on " + l.bold + current + l.reset + "): " + strings.Join(others, " "))
+	return "Name a profile to hop to (now on " + l.bold + current + l.reset + "): " + strings.Join(others, " ")
 }
 
 // sessionState is _ccm_session_state: the transcript's last model and effort.

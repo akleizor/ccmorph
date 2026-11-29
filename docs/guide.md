@@ -693,6 +693,15 @@ Claude Code session`, and a session started by plain `claude` (bypassing the
 launcher) reports `this session was not launched by the ccmorph relay` — start
 it with `ccmorph` and hop from there.
 
+Both informational in-prompt forms — bare `/ccmorph:hop` and `/ccmorph:profile`
+— answer without a model turn: the plugin ships a `UserPromptSubmit` hook that
+displays ccmorph's own local answer the moment you submit them, so Claude
+Code's `UserPromptSubmit operation blocked by hook` label is how the answer is
+rendered — expected, not an error. Named hops and ordinary prompts pass the
+hook untouched. With plugin hooks disabled Claude Code never asks the hook,
+so use `! ccmorph hop` and `! ccmorph profile` there for guaranteed local
+output.
+
 Which profile a session runs on is visible without running anything: every
 launch gives the session a status line reading `profile: <name>`, and a hop
 changes it with the profile it resumes on. A `statusLine` of your own, wherever
