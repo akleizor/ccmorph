@@ -309,6 +309,7 @@ type reachProbe struct {
 	start   time.Time     // when the probe began
 	stopAt  time.Time     // the deadline every dial shares
 	bound   time.Duration // the promise the progress line advertises
+	now     func() time.Time
 }
 
 // ReachListing is the launch's early question to a gateway (#260): a listing
@@ -332,7 +333,12 @@ type reachProbe struct {
 // by a second dial given the rest of that window whole; the question, however
 // many dials, stays inside the bound the progress line advertised.
 func ReachListing(base, key, via string, strip []string, progress func()) Reach {
-	start := time.Now()
+	return reachListing(base, key, via, strip, progress, time.Now)
+}
+
+// Use one clock for the shared deadline and every dial's elapsed time.
+func reachListing(base, key, via string, strip []string, progress func(), now func() time.Time) Reach {
+	start := now()
 	bound := reachBound()
 	listing := ctxwindow.APIURL(base, "/v1/models?limit=1000")
 	config, viaProxy := keyedConfig(key), false
@@ -367,7 +373,7 @@ func ReachListing(base, key, via string, strip []string, progress func()) Reach 
 	// returned, curl reaped, within the bound: never later than doctor's own
 	// request, in one dial or two.
 	p := reachProbe{listing: listing, config: config, base: base, via: viaProxy, env: env,
-		start: start, stopAt: start.Add(bound - bound/20), bound: bound}
+		start: start, stopAt: start.Add(bound - bound/20), bound: bound, now: now}
 	r, again := reachDial(p, min(bound, 2*time.Second), bound, false, progress)
 	if again <= 0 {
 		return r
@@ -402,7 +408,7 @@ func reachDial(p reachProbe, connect, window time.Duration, retryAfter bool, pro
 	if p.env != nil {
 		cmd.Env = p.env
 	}
-	dialStart := time.Now()
+	dialStart := p.now()
 	if err := reachStart(cmd); err != nil {
 		return Reach{}, 0
 	}
@@ -413,14 +419,14 @@ func reachDial(p reachProbe, connect, window time.Duration, retryAfter bool, pro
 	// against a 142 ms window left 38 ms of curl's own run and no answer
 	// (#935). That is the scheduler's time, not the gateway's silence, so the
 	// stop below withholds its verdict when less than half the window was left.
-	requestStart := time.Now()
+	requestStart := p.now()
 	done := make(chan error, 1)
 	go func() { done <- cmd.Wait() }()
 	// Both timers count from the call, not from curl's start.
-	tick := time.NewTimer(reachProgressAfter() - time.Since(p.start))
+	tick := time.NewTimer(reachProgressAfter() - p.now().Sub(p.start))
 	defer tick.Stop()
 	ticked := reachProgressTick(tick)
-	stop, stopTimer := reachStop(p.stopAt.Sub(time.Now()))
+	stop, stopTimer := reachStop(p.stopAt.Sub(p.now()))
 	defer stopTimer()
 	killed, told := false, false
 	var err error
@@ -477,11 +483,11 @@ func reachDial(p reachProbe, connect, window time.Duration, retryAfter bool, pro
 	if retryAfter && (exit == 28 || exit == -1) {
 		words = "" // the whole probe's wait counts, not one dial's curl count (#1021)
 	}
-	why := whyUnreachableWithin(p.base, exit, words, time.Since(p.start), p.via, p.bound+reachWaitDelay)
+	why := whyUnreachableWithin(p.base, exit, words, p.now().Sub(p.start), p.via, p.bound+reachWaitDelay)
 	// A dial's own connect timeout spent the connect bound, not the promise:
 	// the second dial gets what the shared deadline still holds (#1021).
 	if !retryAfter && exit == 28 {
-		again = reachRetryWindow(time.Until(p.stopAt), p.bound)
+		again = reachRetryWindow(p.stopAt.Sub(p.now()), p.bound)
 	}
 	return Reach{Why: why, Waited: why != "" && (exit == 28 || exit == -1)}, again
 }

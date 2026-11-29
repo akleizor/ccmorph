@@ -469,43 +469,63 @@ func TestReachListingStartsNoDialPastTheProbesDeadline(t *testing.T) {
 	}
 }
 
-// GH-1021 (gate finding): a start the scheduler held is not the gateway's
-// silence, so it must not spend the patience the retry is made of. Under the
-// default 5 s bound a start held 1.9 s and then curl's own 2 s connect timeout
-// leaves 0.85 s before the stop; that remainder is still the gateway's budget,
-// and a gateway answering the retry within it keeps the launch.
+// GH-1021 / GH-1011: retry flags use the exact remainder at the decision,
+// not the remainder at either timer arm. Advance the probe's clock at the
+// seams so a real child can report a connect timeout without racing a timer.
+// The first stop was already sampled when the 50 ms preemption happens;
+// another 10 ms passes after the retry flags were chosen, before its stop.
 func TestReachListingRetryKeepsTheBudgetASchedulerHeldStartLeft(t *testing.T) {
-	t.Setenv("CCMORPH_REACH_PROGRESS", "")
-	t.Setenv("CCMORPH_REACH_BOUND", "")
-	dials := filepath.Join(t.TempDir(), "dials")
-	t.Setenv("REACH_DIALS", dials)
-	warmCurl(t, reachCurl(t, `n=$(cat "$REACH_DIALS" 2>/dev/null || echo 0); n=$((n+1)); echo "$n" > "$REACH_DIALS"
-if [ "$n" = 1 ]; then sleep 2; printf '%s\n' 'curl: (28) Failed to connect to 127.0.0.1 port 9 after 2003 ms: Timeout was reached' >&2; exit 28; fi
+	for _, preempt := range []time.Duration{0, 50 * time.Millisecond} {
+		t.Run(preempt.String(), func(t *testing.T) {
+			t.Setenv("CCMORPH_REACH_PROGRESS", "")
+			t.Setenv("CCMORPH_REACH_BOUND", "")
+			t.Setenv("REACH_DIAL", "")
+			warmCurl(t, reachCurlScript(t, `if [ "$REACH_DIAL" = 1 ]; then
+    printf '%s\n' 'curl: (28) Failed to connect to 127.0.0.1 port 9 after 1000 ms: Timeout was reached' >&2
+    exit 28
+fi
 printf '{"data":[]}'`))
-	os.Remove(dials)
-	saved := reachStart
-	t.Cleanup(func() { reachStart = saved })
-	type bounds struct{ connect, total float64 }
-	var seen []bounds
-	reachStart = func(cmd *exec.Cmd) error {
-		c, m := reachDialFlags(t, cmd.Args)
-		seen = append(seen, bounds{c, m})
-		if len(seen) == 1 {
-			time.Sleep(1900 * time.Millisecond) // the scheduler held the fork/exec
-		}
-		return saved(cmd)
-	}
-	start := time.Now()
-	r := ReachListing("http://127.0.0.1:9", "k", "", nil, nil)
-	took := time.Since(start)
-	if len(seen) != 2 {
-		t.Fatalf("the probe dialed %d times in %v: a start the scheduler held is not the gateway's budget, the retry still takes the 0.85 s left — verdict %+v", len(seen), took, r)
-	}
-	if b := seen[1]; b.connect != b.total || b.connect <= 0 || b.connect > 0.9 {
-		t.Fatalf("the retry was given connect %v and total %v, want one equal window in (0, 0.9]: the rest of the deadline used whole", b.connect, b.total)
-	}
-	if r != (Reach{}) || took > 5*time.Second+reachWaitDelay {
-		t.Fatalf("got %+v after %v, want no verdict (the retry answered) within the default bound plus the reap grace", r, took)
+			savedStart, savedStop := reachStart, reachStop
+			t.Cleanup(func() { reachStart, reachStop = savedStart, savedStop })
+			const held, silence, retrySetup = time.Second, time.Second, 10 * time.Millisecond
+			const stopAt = 4750 * time.Millisecond // default 5 s less a twentieth
+			clock := time.Unix(0, 0)
+			type bounds struct{ connect, total float64 }
+			var seen []bounds
+			var armed []time.Duration
+			reachStart = func(cmd *exec.Cmd) error {
+				c, m := reachDialFlags(t, cmd.Args)
+				seen = append(seen, bounds{c, m})
+				cmd.Env = append(cmd.Environ(), "REACH_DIAL="+strconv.Itoa(len(seen)))
+				if len(seen) == 1 {
+					clock = clock.Add(held)
+				} else {
+					clock = clock.Add(retrySetup)
+				}
+				return savedStart(cmd)
+			}
+			reachStop = func(d time.Duration) (<-chan time.Time, func() bool) {
+				armed = append(armed, d)
+				if len(armed) == 1 {
+					clock = clock.Add(preempt + silence)
+				}
+				return nil, func() bool { return true } // the stub exits; no real timer races it
+			}
+			r := reachListing("http://127.0.0.1:9", "k", "", nil, nil, func() time.Time { return clock })
+			if len(seen) != 2 {
+				t.Fatalf("the probe dialed %d times, want the retry while time remains (verdict %+v)", len(seen), r)
+			}
+			want := stopAt - held - preempt - silence
+			if b := seen[1]; b.connect != want.Seconds() || b.total != want.Seconds() {
+				t.Fatalf("retry flags: connect %v s, total %v s; want exactly %v left at the decision", b.connect, b.total, want)
+			}
+			if len(armed) != 2 || armed[0] != stopAt-held || armed[1] != want-retrySetup {
+				t.Fatalf("stop arms %v, want [%v %v] from the same deadline", armed, stopAt-held, want-retrySetup)
+			}
+			if r != (Reach{}) {
+				t.Fatalf("got %+v, want no verdict: the retry answered", r)
+			}
+		})
 	}
 }
 
@@ -539,77 +559,124 @@ func TestReachListingCountsCapturedHeadersAsAnAnswerWhicheverTimeoutEndsCurl(t *
 // delay past the deadline turns the old from-call limit red while the probe
 // behaved — the macOS overrun's breakdown is that modeled shape, not a
 // measurement taken there. What the probe still owes, checked without a
-// scheduler fudge: it arms the stop to fire no later than the deadline the
-// call promised (a start that finished after it may only arm an already-due
-// timer — arming a fresh window after the start is what GH-935's gate
-// finding forbade, and a fresh 950 ms window fits inside the reap budget a
-// wall bound alone would allow), and it returns within the later of the
-// deadline and the held start's completion, plus the reap grace.
+// scheduler fudge: it arms the stop from the call's deadline, not a fresh
+// window — after a start held `held`, the stop can be armed for no more than
+// the deadline less that hold, and every term is the probe's own clock.
+// GH-1011: the guard GH-984 landed added the test's `startedAt` to the
+// probe's `armedFor` and compared the sum with a literal stopAt — two
+// clocks — so the scheduler delay between the test's start and the probe's
+// own went straight into the sum and reddened both arms under load. The
+// injected pre-call preemption below reproduces that failure on d87c0d94
+// and cannot move the one-clock guard. The probe also returns within the
+// later of the stop and the held start's completion, plus the reap grace;
+// the stop is bounded on this test's clock by the seam's entry plus stopAt,
+// because the probe captured its own start before the seam was entered, so
+// a preemption before the call moves the bound with the stop.
 func TestReachListingDoesNotBlameAGatewayForAStarvedStart(t *testing.T) {
 	for _, held := range []time.Duration{700 * time.Millisecond, 1200 * time.Millisecond} {
-		t.Run(held.String(), func(t *testing.T) {
-			reachCurl(t, "exec sleep 30")
-			t.Setenv("CCMORPH_REACH_PROGRESS", "0.02")
-			t.Setenv("CCMORPH_REACH_BOUND", "1")
-			stopAt := time.Second - time.Second/20 // the stop: the 1 s bound less its twentieth, from the call
-			savedStart, savedStop := reachStart, reachStop
-			t.Cleanup(func() { reachStart, reachStop = savedStart, savedStop })
-			start := time.Now()
-			var startedAt time.Duration // when the scheduler let the start complete
-			var armedFor time.Duration  // how long the probe then armed the stop for
-			reachStart = func(cmd *exec.Cmd) error {
-				time.Sleep(held) // the scheduler held the start into the bound
-				err := cmd.Start()
-				startedAt = time.Since(start)
-				return err
-			}
-			reachStop = func(d time.Duration) (<-chan time.Time, func() bool) {
-				armedFor = d
-				return savedStop(d)
-			}
-			r := ReachListing("http://127.0.0.1:9", "k", "", nil, nil)
-			took := time.Since(start)
-			if fired := startedAt + armedFor; fired > stopAt {
-				t.Fatalf("the stop was armed at %v for %v: it fires at %v, past the deadline %v the call promised — a held start is scheduler time, not a fresh window",
-					startedAt, armedFor, fired, stopAt)
-			}
-			if held > stopAt && startedAt <= stopAt {
-				t.Fatalf("the held start completed at %v, before the %v stop: this case must run with the stop already due", startedAt, stopAt)
-			}
-			limit := stopAt + reachWaitDelay // the call's deadline and the reap grace
-			if startedAt > stopAt {
-				limit = startedAt + reachWaitDelay // the stop cannot fire before the held start completes
-			}
-			if took > limit {
-				t.Fatalf("returned after %v, past the later of the stop and the held start (%v) plus the %v wait delay", took, startedAt, reachWaitDelay)
-			}
-			if r != (Reach{}) {
-				t.Fatalf("got %+v, want nothing to say: the request never got half its window", r)
-			}
-		})
+		for _, c := range []struct {
+			name    string
+			preempt time.Duration
+		}{
+			{"a start the scheduler held", 0},
+			{"a pre-call preemption", 50 * time.Millisecond},
+		} {
+			t.Run(held.String()+"/"+c.name, func(t *testing.T) {
+				reachCurl(t, "exec sleep 30")
+				t.Setenv("CCMORPH_REACH_PROGRESS", "0.02")
+				t.Setenv("CCMORPH_REACH_BOUND", "1")
+				stopAt := time.Second - time.Second/20 // the stop: the 1 s bound less its twentieth, from the probe's own start
+				savedStart, savedStop := reachStart, reachStop
+				t.Cleanup(func() { reachStart, reachStop = savedStart, savedStop })
+				start := time.Now()
+				entered := false
+				var enteredAt time.Duration // when the start seam was first entered
+				var startedAt time.Duration // when the scheduler let the last start complete
+				var armed []time.Duration   // how long each dial then armed the stop for
+				reachStart = func(cmd *exec.Cmd) error {
+					if !entered {
+						entered, enteredAt = true, time.Since(start)
+					}
+					time.Sleep(held) // the scheduler held the start into the bound
+					err := cmd.Start()
+					startedAt = time.Since(start)
+					return err
+				}
+				reachStop = func(d time.Duration) (<-chan time.Time, func() bool) {
+					armed = append(armed, d)
+					return savedStop(d)
+				}
+				time.Sleep(c.preempt) // the scheduler's hole between the caller's clock and the probe's own start
+				r := ReachListing("http://127.0.0.1:9", "k", "", nil, nil)
+				took := time.Since(start)
+				// One clock, the probe's own: the seam was entered only after
+				// the probe captured its start, so the held start is the only
+				// part of the window the stop may still arm.
+				if len(armed) == 0 {
+					t.Fatalf("the probe armed no stop: the start seam was entered, so a dial must have armed one")
+				}
+				for _, armedFor := range armed {
+					if armedFor > stopAt-held {
+						t.Fatalf("the stop was armed for %v after a start held %v: the deadline leaves only %v, never a fresh %v window — a held start is scheduler time, not a fresh window",
+							armedFor, held, stopAt-held, stopAt)
+					}
+				}
+				deadline := enteredAt + stopAt // the stop, at latest: the probe's start precedes the seam's entry
+				if held > stopAt && startedAt <= deadline {
+					t.Fatalf("the held start completed at %v, before the stop can be due at %v: this case must run with the stop already due", startedAt, deadline)
+				}
+				limit := deadline // the stop, at latest
+				if startedAt > limit {
+					limit = startedAt // the stop cannot fire before the held start completes
+				}
+				if limit += reachWaitDelay; took > limit {
+					t.Fatalf("returned after %v, past the later of the stop (%v: the seam's entry plus the bound) and the held start (%v) plus the %v wait delay", took, deadline, startedAt, reachWaitDelay)
+				}
+				if r != (Reach{}) {
+					t.Fatalf("got %+v, want nothing to say: the request never got half its window", r)
+				}
+			})
+		}
 	}
 }
 
 // GH-935 (gate finding): the call's deadline still holds. A silent gateway
 // behind a start the scheduler held 2 s against a 2.5 s bound is not named
-// late: the probe returns at main's deadline — 2.375 s from the call plus the
-// reap grace — never after a fresh bound counted from curl's own start. Less
-// than half the window is left, so it has no evidence and says nothing.
+// late: the probe returns at main's deadline — 2.375 s from the probe's own
+// start plus the reap grace — never after a fresh bound counted from curl's
+// own start. Less than half the window is left, so it has no evidence and
+// says nothing. GH-1011: the return is bounded the way the starved-start
+// sibling above bounds it — the later of the stop and the held start's
+// completion, plus the reap grace — instead of the from-call bound alone,
+// which charged cmd.Start()'s own scheduling to the call. The stop is bounded
+// on this test's clock by the seam's entry plus the deadline, because the
+// probe captured its own start before the seam was entered.
 func TestReachListingKeepsTheCallsDeadlineForASilentGatewayBehindASlowStart(t *testing.T) {
 	reachCurl(t, "exec sleep 30")
 	t.Setenv("CCMORPH_REACH_PROGRESS", "0.1")
 	t.Setenv("CCMORPH_REACH_BOUND", "2.5")
+	stopAt := 2500*time.Millisecond - 2500*time.Millisecond/20 // the stop: the 2.5 s bound less its twentieth, from the probe's own start
 	saved := reachStart
 	t.Cleanup(func() { reachStart = saved })
 	const held = 2 * time.Second
-	reachStart = func(cmd *exec.Cmd) error {
-		time.Sleep(held) // the scheduler held the start, but not past the bound
-		return cmd.Start()
-	}
 	start := time.Now()
+	var enteredAt, startedAt time.Duration // the seam's entry and the held start's completion
+	reachStart = func(cmd *exec.Cmd) error {
+		enteredAt = time.Since(start)
+		time.Sleep(held) // the scheduler held the start, but not past the bound
+		err := cmd.Start()
+		startedAt = time.Since(start)
+		return err
+	}
 	r := ReachListing("http://10.255.255.1:8080", "k", "", nil, nil)
-	if took, limit := time.Since(start), 2500*time.Millisecond+reachWaitDelay; took > limit {
-		t.Fatalf("returned after %v, past the call's 2.5 s bound plus the %v wait delay", took, reachWaitDelay)
+	took := time.Since(start)
+	deadline := enteredAt + stopAt // the stop, at latest: the probe's start precedes the seam's entry
+	limit := deadline
+	if startedAt > limit {
+		limit = startedAt // the stop cannot fire before the held start completes
+	}
+	if limit += reachWaitDelay; took > limit {
+		t.Fatalf("returned after %v, past the later of the stop (%v: the seam's entry plus the call's deadline) and the held start (%v) plus the %v wait delay", took, deadline, startedAt, reachWaitDelay)
 	}
 	if r != (Reach{}) {
 		t.Fatalf("got %+v, want no verdict: less than half the window was left", r)
