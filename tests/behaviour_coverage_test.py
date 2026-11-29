@@ -171,6 +171,15 @@ def test_use_refuses_an_unknown_or_invalid_profile_and_keeps_the_default(box):
     assert bad.returncode != 0 and 'invalid profile name' in bad.stderr
     assert box.active == 'work'
 
+    # An existing default may have been edited since it was selected. A
+    # no-op must still report the config error, not claim success.
+    box.conf('work', 'type=sub\nnoequals\n')
+    malformed = box.run('use', 'work')
+    assert malformed.returncode == 1, malformed.stdout
+    assert 'malformed config' in malformed.stderr, malformed.stderr
+    assert malformed.stdout == ''
+    assert box.active == 'work'
+
 
 @pytest.mark.parametrize('verb', ['use', 'rm', 'run'])
 def test_a_wrong_case_name_is_refused_with_the_real_spelling_gh_259(box, verb):

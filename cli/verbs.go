@@ -445,15 +445,16 @@ func (l *launcher) use(args []string) int {
 	if !l.requireProfile(&name, "use") {
 		return 1
 	}
-	// GH-1079: using the profile that is already the default changes nothing,
-	// so the sentence says that instead of reporting a set this run never
-	// made — the same words a hop onto the session's own profile gives (hop.go).
+	f, ok := l.read(name)
+	if !ok {
+		return 1
+	}
+	// GH-1079: a valid profile that is already the default needs no update.
 	if l.active() == name {
 		fmt.Println("Already on " + l.bold + name + l.reset + " — nothing changed")
 		return 0
 	}
-	f, ok := l.read(name)
-	if !ok || !l.setupDir(name, f["type"], liveSilent) {
+	if !l.setupDir(name, f["type"], liveSilent) {
 		return 1
 	}
 	if err := atomicWrite(filepath.Join(l.dir, "active"), name+"\n"); err != nil {
