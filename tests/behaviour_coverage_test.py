@@ -86,9 +86,9 @@ class Box:
             'exit 0\n')
         claude.chmod(claude.stat().st_mode | stat.S_IXUSR)
 
-    def run(self, *args, answer=None):
+    def run(self, *args, answer=None, cwd=None):
         return subprocess.run([str(ROOT / "bin/ccmorph"), *args], env=self.env, input=answer or '',
-                              capture_output=True, text=True, timeout=HANG_TIMEOUT)
+                              capture_output=True, text=True, timeout=HANG_TIMEOUT, cwd=cwd)
 
     @property
     def active(self):
@@ -1652,3 +1652,121 @@ def test_inspect_lists_excluded_models_gh_862(box, conf, shown):
         assert len(rows) == 1, out.stdout
         assert shown in rows[0] and 'excluded_models' in rows[0], rows[0]
     assert (box.state / 'p.conf').read_bytes() == before
+
+
+
+# GH-1073: an unattended dispatch whose worker completed a tool action and then
+# died on the gateway's API Error: 500 must not be replayed (the action already
+# happened) and must not be left failed. The router answers that one verified
+# drop with a single same-session continuation, and nothing else changes.
+FAKE_CLAUDE_500 = """#!/bin/sh
+# One fake Claude for one dispatch. A fresh launch appends its one side-effect
+# line, streams one completed tool action, then the gateway 500, and exits 1.
+# A continuation of the exact dropped session is answered, and only when it is
+# answer-only: the same UUID with the fixed continuation words last.
+# Every real call records its cwd, argv and worker env; `--help` discovery is
+# not a launch and is not recorded. Argv newlines are encoded as ~ per line.
+[ "$1" = --help ] && exit 0
+D=@@FAKE@@
+resume=
+brief=
+prev=
+for a in "$@"; do
+  [ "$prev" = --resume ] && resume=$a
+  [ "$prev" = -p ] && brief=$a
+  prev=$a
+done
+{
+  echo "== $PWD"
+  for a in "$@"; do printf 'argv [%s]\\n' "$(printf '%s' "$a" | tr '\\n' '~')"; done
+  echo "env task=[$CCMORPH_TASK] worker=[$CCMORPH_ROUTER_WORKER] deadline=[$CCMORPH_DEADLINE] cfg=[$CLAUDE_CONFIG_DIR]"
+} >> "$D/calls"
+if [ -z "$resume" ]; then
+  echo acted >> "$D/actions"
+  printf '%s\\n' \\
+    '{"type":"system","subtype":"init","session_id":"@@SESS@@"}' \\
+    '{"type":"assistant","message":{"content":[{"type":"tool_use","id":"toolu_01","name":"Bash","input":{}}]},"session_id":"@@SESS@@"}' \\
+    '{"type":"user","message":{"content":[{"type":"tool_result","tool_use_id":"toolu_01","is_error":false,"content":"done"}]},"session_id":"@@SESS@@"}' \\
+    '{"type":"assistant","message":{"content":[]},"error":"server_error","session_id":"@@SESS@@"}' \\
+    '{"type":"result","subtype":"success","is_error":true,"result":"API Error: 500 upstream gateway closed the stream","session_id":"@@SESS@@"}'
+  exit 1
+fi
+if [ "$resume" = "@@SESS@@" ] \\
+   && [ "$brief" = "Continue from the last completed tool result without repeating any completed action." ]; then
+  printf '%s\\n' \\
+    '{"type":"system","subtype":"init","session_id":"@@SESS@@"}' \\
+    '{"type":"result","subtype":"success","is_error":false,"result":"the recovered answer","session_id":"@@SESS@@"}'
+  exit 0
+fi
+printf '%s\\n' '{"type":"result","subtype":"error_during_execution","is_error":true,"errors":["No conversation found"],"result":"","session_id":"@@SESS@@"}'
+exit 1
+"""
+
+
+@pytest.mark.parametrize('malformed_quota', [False, True], ids=['gateway-500', 'malformed-tool-quota'])
+def test_router_dispatch_resumes_an_acted_gateway_failure_without_replay(box, tmp_path, malformed_quota):
+    fake, cwd = tmp_path / 'fake', tmp_path / 'work'
+    fake.mkdir()
+    cwd.mkdir()
+    sess = '2f4dd9f8-1e5a-4c3b-9a7d-6b0c8d2e4f10'
+    box.env['XDG_STATE_HOME'] = str(box.home / '.local/state')
+    box.env['PATH'] = os.pathsep.join(filter(None, (str(box.home / 'bin'),
+                                                  path_without('fzf', 'cliproxyapi', 'claude'))))
+    box.conf('tok', 'type=token\ntoken=sk-ant-api03-fixture-not-a-login\n')
+    box.conf('tok2', 'type=token\ntoken=sk-ant-api03-fixture-not-a-login-two\n')
+    (box.state / 'router.json').write_text('{"enabled": true}')
+    claude = box.home / 'bin' / 'claude'
+    script = FAKE_CLAUDE_500
+    if malformed_quota:
+        # A readable tool call with invalid recovery metadata still bars replay.
+        script = '\n'.join(line.replace('"session_id":"@@SESS@@"', '"session_id":42')
+                           if '"type":"tool_use"' in line else line
+                           for line in script.split('\n'))
+        script = script.replace('API Error: 500 upstream gateway closed the stream', 'quota exceeded')
+    claude.write_text(script.replace('@@FAKE@@', str(fake)).replace('@@SESS@@', sess))
+    claude.chmod(claude.stat().st_mode | stat.S_IXUSR)
+    (box.home / 'bin' / 'ccmorph').symlink_to(ROOT / 'bin' / 'ccmorph')
+    brief = 'fix the parser\nand keep its public grammar\n'
+    result = box.run('router', 'dispatch', '--id', 'job-7', '--kind', 'code', '--tier', 'mid',
+                     '--profile', 'tok', '--model', 'claude-fake', '--effort', 'low',
+                     '--cwd', str(cwd), answer=brief, cwd=str(cwd))
+    if malformed_quota:
+        assert result.returncode == 1 and result.stdout == 'quota exceeded', result
+        assert (fake / 'actions').read_text().splitlines() == ['acted']
+        assert 'retry the same brief' not in result.stderr, result.stderr
+        return
+    assert result.returncode == 0, (result.stdout, result.stderr)
+    assert result.stdout == 'the recovered answer', result.stdout
+    calls = []
+    for line in (fake / 'calls').read_text().splitlines():
+        if line.startswith('== '):
+            calls.append({'cwd': line.removeprefix('== '), 'argv': [], 'env': ''})
+        elif line.startswith('argv [') and calls:
+            calls[-1]['argv'].append(line[6:-1])
+        elif line.startswith('env ') and calls:
+            calls[-1]['env'] = line[4:]
+    assert len(calls) == 2, calls
+    first, second = calls
+    encoded = brief.replace('\n', '~')  # the fake encodes argv newlines per line
+    assert first['argv'][first['argv'].index('-p') + 1] == encoded
+    assert '--resume' not in first['argv'] and encoded not in second['argv']
+    route = ['--model', 'claude-fake', '--effort', 'low', '--output-format', 'stream-json', '--verbose']
+    assert first['argv'][:len(route)] == route and second['argv'][:len(route)] == route, \
+        (first['argv'], second['argv'])
+    assert second['argv'][second['argv'].index('--resume') + 1] == sess
+    assert second['argv'][second['argv'].index('--tools') + 1] == ''
+    assert '--strict-mcp-config' in second['argv'] and '--disable-slash-commands' in second['argv']
+    assert second['argv'][second['argv'].index('--settings') + 1] == '{"disableAllHooks":true}'
+    assert second['argv'][second['argv'].index('-p') + 1] == (
+        'Continue from the last completed tool result without repeating any completed action.')
+    assert first['cwd'] == second['cwd'] == str(cwd)
+    assert first['env'] == second['env'], (first['env'], second['env'])
+    assert f"cfg=[{box.state}/profiles/tok]" in first['env']  # the named profile served both
+    assert 'worker=[1]' in first['env']  # CCMORPH_TASK lands on the adapter tag, not this env
+    assert int(first['env'].split('deadline=[')[1].split(']')[0]) > 0  # the original worker deadline
+    assert (fake / 'actions').read_text().splitlines() == ['acted']  # one action, run once
+    rows = [json.loads(line) for line in
+            (box.home / '.local/state/ccmorph/router/ledger.jsonl').read_text().splitlines() if line.strip()]
+    assert len(rows) == 1, rows
+    assert rows[0]['caller_id'] == 'job-7' and rows[0]['outcome'] == 'completed'
+    assert rows[0]['exit_code'] == 0 and rows[0]['profile'] == 'tok' and rows[0]['model'] == 'claude-fake'

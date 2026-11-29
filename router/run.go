@@ -212,8 +212,12 @@ func Delegate(ctx context.Context, r Request, cwd string) string {
 // and every one of them routes this dispatch as surely as it routes
 // `dispatch --dry-run`. One deadline bounds routing and every attempt. An
 // account refusal (quota, auth) is retried once at the same tier, and only when
-// the worker ran no tool: a retry never repeats a side effect. A pinned profile
-// or model is retried as named, never swapped. Cancelling ctx kills the worker.
+// the worker ran no tool: a retry never repeats a side effect. The one
+// transient drop that may follow an action — Claude Code's post-tool API
+// Error: 500 — is answered instead by at most one same-session continuation
+// (GH-1073): the same route and deadline, no replayed brief, no rerun action;
+// every other failure settles as it did, nonzero. A pinned profile or model is
+// retried as named, never swapped. Cancelling ctx kills the worker.
 func Dispatch(ctx context.Context, r Request, cwd string) Outcome {
 	fail := func(msg string) Outcome { return Outcome{Err: msg, Status: 1} }
 	if strings.TrimSpace(r.Prompt) == "" {
@@ -284,42 +288,59 @@ func Dispatch(ctx context.Context, r Request, cwd string) Outcome {
 			caller = Row{"caller_id": r.ID} // the caller's name for the run, so `router accept` can settle it later
 		}
 		reserve(job, d, prompt, caller)
-		w := runWorker(ctx, d.Pick, prompt, cwd, job, deadline, r.ClaudeArgs)
+		w := runWorker(ctx, d.Pick, workerInput{prompt: prompt}, cwd, job, deadline, r.ClaudeArgs)
+		acted := w.toolRan
+		dropped, resumed := w, false
+		if ctx.Err() == nil && resumable(dropped, prompt, r.ClaudeArgs) {
+			w = runWorker(ctx, d.Pick, workerInput{resumeID: dropped.stream.session}, cwd, job, deadline, nil)
+			resumed = true
+		}
 		if ctx.Err() == context.DeadlineExceeded {
 			w.status = 124
 		} else if ctx.Err() != nil {
 			ledgerUpdate(job, Row{"outcome": "error", "failure": "aborted", "finished": nowSec()})
 			return Outcome{Aborted: true, Out: w.out, Status: 130}
 		}
+		if resumed && !usableContinuation(w, dropped.stream.session) && w.status == 0 {
+			w.status = 1 // an exit zero that left no same-session answer is not a recovery
+		}
 		hard := ""
 		switch {
 		case w.status == 124 || w.status == 137:
 			hard = "timeout"
 		default:
-			hard = hardFailure(w.answer+"\n"+w.errText, w.status != 0, "")
+			hard = hardFailure(w.said(), w.status != 0 || w.stream.isError, "")
 		}
-		if hard == "" && w.status != 0 {
-			hard = "error"
+		if hard == "" && (w.status != 0 || w.stream.isError) {
+			hard = "error" // an explicit structured error is no answer, whatever the OS said
+		}
+		if hard != "" && w.status == 0 {
+			w.status = 1 // the caller, diagnostic and ledger must agree on a failed exit
 		}
 		o.Out, o.Status = w.out, w.status
 		if hard != "" {
-			if hint := complete(c, job, "", hard); hint != "" {
-				o.Hints = append(o.Hints, hint)
+			if hint := complete(c, job, "", hard); hint != "" && !acted {
+				o.Hints = append(o.Hints, hint) // after an action the retry advice is itself the harm: keep the bookkeeping, drop it
 			}
 			ledgerUpdate(job, Row{"outcome": "error", "failure": hard, "exit_code": w.status})
 			attempts = append(attempts, fmt.Sprintf("%s/%s: %s (exit %d)", d.Pick.Profile, d.Pick.Model, hard, w.status))
-			if last := strings.TrimSpace(w.answer + "\n" + w.errText); last != "" {
+			if resumed {
+				if was := dropped.said(); was != "" {
+					attempts = append(attempts, "the dropped attempt said:\n"+was)
+				}
+			}
+			if last := w.said(); last != "" {
 				attempts = append(attempts, "worker said:\n"+last)
 			}
-			if o.Status == 0 {
-				o.Status = 1
-			}
-			if !accountRefusal(hard) || w.toolRan {
-				break // the model answered, ran out of time, or acted: a second run would pay twice or repeat it
+			if resumed || !accountRefusal(hard) || acted {
+				break // the model answered, ran out of time, or acted, or the one continuation is spent: a fresh run would pay twice or repeat it
 			}
 			continue
 		}
 		if hint := complete(c, job, w.answer, ""); hint != "" {
+			if acted {
+				hint = "router: quality fail after tool use; review the result without rerunning the brief."
+			}
 			o.Hints = append(o.Hints, hint)
 		}
 		ledgerUpdate(job, Row{"exit_code": w.status})
@@ -365,26 +386,93 @@ func withHints(answer string, hints []string) string {
 }
 
 // workerRun is one attempt: its stdout as the caller asked for it, the final
-// answer within it, its stderr, its exit status, and whether it ran a tool.
+// answer within it, its stderr, its exit status, whether it ran a tool, and
+// the stream's own recovery evidence.
 type workerRun struct {
 	out, answer, errText string
 	status               int
 	toolRan              bool
+	stream               workerStream
 }
+
+// said is a failed worker's report to the caller: its result text, any
+// independent stream error strings, and its stderr.
+func (w workerRun) said() string {
+	text := strings.TrimSpace(w.answer)
+	if w.stream.errs != "" && w.stream.errs != text {
+		text = strings.TrimSpace(text + "\n" + w.stream.errs)
+	}
+	return strings.TrimSpace(text + "\n" + w.errText)
+}
+
+// workerStream is what a streamed worker's output proves: the answer for the
+// caller, whether any tool ran, and whether the stream is the one transient
+// drop a same-session continuation may recover (GH-1073) — a completed tool
+// action followed by Claude Code's API Error: 500. bad vetoes recovery for
+// malformed or misordered events, unknown, repeated or failed tool results,
+// and missing or conflicting session ids. session is the
+// canonical id system/init named and every evidence event kept, "" unless one
+// did; toolRan is tracked apart from the proof, so broken metadata can never
+// talk a later dispatch into replaying an action it saw.
+type workerStream struct {
+	ok        bool
+	answer    string
+	hasResult bool
+	isError   bool
+	errs      string
+	toolRan   bool
+	session   string
+	bad       bool
+	safe500   bool
+}
+
+// workerInput is what one worker launch receives: a fresh brief, or the
+// answer-only continuation of the session it names (GH-1073). Both modes
+// share the route, cwd, job identity and deadline; only the words and the
+// claude arguments differ.
+type workerInput struct {
+	prompt   string
+	resumeID string // when set: continue this session, do not submit a brief
+}
+
+// continuationPrompt is the whole brief of a same-session continuation: it
+// replays none of the original words and asks for no new action, only the
+// answer the dropped stream never printed.
+const continuationPrompt = "Continue from the last completed tool result without repeating any completed action."
 
 // runWorker runs one attempt in its own process group, killed whole on timeout,
 // cancel or exit: ccmorph can leave children behind. A caller's CCMORPH_TASK
 // stays the worker's, so its spend lands on the caller's tag; CCMORPH_DEADLINE
 // tells the worker when it is killed, in epoch seconds. Unless the caller chose
 // an output format, the worker streams JSON so the router sees every tool call,
-// and the caller gets the final answer alone, as plain -p prints it.
-func runWorker(ctx context.Context, pick *Option, prompt, cwd, job string, deadline time.Time, claudeArgs []string) workerRun {
+// and the caller gets the final answer alone, as plain -p prints it. A
+// continuation is router-owned through and through: only a validated session
+// id reaches its argv, the session answers without means to act — built-in
+// tools, MCP servers, slash commands and hooks are off — the caller's claude
+// arguments are not forwarded into it, and a context already past its
+// deadline or cancelled never spawns it.
+func runWorker(ctx context.Context, pick *Option, in workerInput, cwd, job string, deadline time.Time, claudeArgs []string) workerRun {
 	argv := []string{"run", pick.Profile, "--model", pick.Model, "--", "--effort", pick.Effort}
-	stream := !slices.ContainsFunc(claudeArgs, func(a string) bool { return a == "--output-format" || strings.HasPrefix(a, "--output-format=") })
-	if stream {
-		argv = append(argv, "--output-format", "stream-json", "--verbose")
+	stream := true
+	switch {
+	case in.resumeID != "":
+		if ctx.Err() != nil || !canonicalID.MatchString(in.resumeID) {
+			return workerRun{errText: "the continuation may not start", status: 1}
+		}
+		argv = append(argv, "--output-format", "stream-json", "--verbose",
+			"--resume", in.resumeID,
+			"--tools", "",
+			"--strict-mcp-config",
+			"--disable-slash-commands",
+			"--settings", `{"disableAllHooks":true}`,
+			"-p", continuationPrompt)
+	default:
+		stream = !slices.ContainsFunc(claudeArgs, func(a string) bool { return a == "--output-format" || strings.HasPrefix(a, "--output-format=") })
+		if stream {
+			argv = append(argv, "--output-format", "stream-json", "--verbose")
+		}
+		argv = append(append(argv, claudeArgs...), "-p", in.prompt)
 	}
-	argv = append(append(argv, claudeArgs...), "-p", prompt)
 	cmd := exec.Command("ccmorph", argv...)
 	cmd.Dir = cwd
 	task := os.Getenv("CCMORPH_TASK")
@@ -419,17 +507,65 @@ func runWorker(ctx context.Context, pick *Option, prompt, cwd, job string, deadl
 		w.toolRan = true // a format the caller chose hides the tool calls: never assume none ran
 		return w
 	}
-	if answer, toolRan, ok := readStream(w.out); ok {
-		w.out, w.answer, w.toolRan = answer, answer, toolRan
+	w.stream = readStream(w.out)
+	w.toolRan = w.stream.toolRan
+	if w.stream.ok {
+		w.out, w.answer = w.stream.answer, w.stream.answer
 	}
 	return w
 }
 
-// readStream reads Claude Code's stream-json output: the result event's text,
-// and whether any assistant turn called a tool. ok is false when the output is
-// not a stream (a worker that died before claude started, or another program).
-func readStream(raw string) (answer string, toolRan, ok bool) {
+var (
+	// canonicalID is the session id shape Claude Code names on init; nothing
+	// else is an id a continuation may address, and nothing that could read
+	// as a flag may reach the worker's argv.
+	canonicalID = regexp.MustCompile(`^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$`)
+	// apiError500 is Claude Code's own line for a gateway 500; the non-digit
+	// boundary keeps a 5002 from reading as one.
+	apiError500 = regexp.MustCompile(`^API Error: 500(\D|$)`)
+)
+
+// observedToolUse reads only the tags needed to bar a fresh replay. A field
+// used by the recovery proof (or a malformed sibling block) must not hide an
+// otherwise readable tool call. This is not evidence that the tool completed.
+func observedToolUse(line []byte) bool {
+	var ev struct {
+		Type    string `json:"type"`
+		Message struct {
+			Content []json.RawMessage `json:"content"`
+		} `json:"message"`
+	}
+	if json.Unmarshal(line, &ev) != nil || ev.Type != "assistant" {
+		return false
+	}
+	for _, raw := range ev.Message.Content {
+		var block struct {
+			Type string `json:"type"`
+		}
+		if json.Unmarshal(raw, &block) == nil && block.Type == "tool_use" {
+			return true
+		}
+	}
+	return false
+}
+
+// readStream keeps the original stream view (answer, tool use, recognition)
+// independent of the recovery proof. Recovery metadata can veto a continuation
+// but cannot erase an answer or a tool call. The proof requires init before
+// assistant/user/result events and exactly one terminal result.
+func readStream(raw string) workerStream {
+	s := workerStream{}
+	open, answered := map[string]bool{}, map[string]bool{}
+	tools, init, first, conflict := 0, "", "", false
+	sawInit, ended, explicitDrop := false, false, false
 	for _, line := range strings.Split(raw, "\n") {
+		if strings.TrimSpace(line) == "" {
+			continue
+		}
+		if ended {
+			s.bad = true // nothing, including another result, may follow a terminal result
+		}
+		b := []byte(line)
 		var ev struct {
 			Type    string `json:"type"`
 			Result  string `json:"result"`
@@ -439,20 +575,140 @@ func readStream(raw string) (answer string, toolRan, ok bool) {
 				} `json:"content"`
 			} `json:"message"`
 		}
-		if json.Unmarshal([]byte(line), &ev) != nil || ev.Type == "" {
-			continue
+		readable := json.Unmarshal(b, &ev) == nil && ev.Type != ""
+		if !readable {
+			s.bad = true
+			s.toolRan = s.toolRan || observedToolUse(b)
+			// Recover only the event tag, not an answer, from a malformed
+			// view. A result's failure status does not depend on its payload.
+			var tag struct {
+				Type string `json:"type"`
+			}
+			if json.Unmarshal(b, &tag) != nil || tag.Type != "result" {
+				continue
+			}
+			ev.Type, ev.Result = tag.Type, ""
 		}
-		ok = true
+		s.ok = true
 		switch ev.Type {
 		case "assistant":
-			for _, b := range ev.Message.Content {
-				toolRan = toolRan || b.Type == "tool_use"
+			for _, block := range ev.Message.Content {
+				s.toolRan = s.toolRan || block.Type == "tool_use"
 			}
 		case "result":
-			answer = ev.Result
+			ended = true
+			s.hasResult = true
+			s.answer = ev.Result
+			var status struct {
+				IsError *bool    `json:"is_error"`
+				Errors  []string `json:"errors"`
+			}
+			statusOK := json.Unmarshal(b, &status) == nil
+			if !statusOK {
+				s.bad = true
+			}
+			explicitError := status.IsError != nil && *status.IsError
+			// A failed result is not necessarily the verified gateway drop.
+			// A competing error list disqualifies recovery even with the flag.
+			s.isError = !readable || !statusOK || explicitError || len(status.Errors) > 0
+			s.errs = strings.Join(status.Errors, "; ")
+			explicitDrop = statusOK && explicitError && len(status.Errors) == 0
+		}
+
+		var proof struct {
+			Subtype   string `json:"subtype"`
+			SessionID string `json:"session_id"`
+			Message   struct {
+				Content []struct {
+					Type      string `json:"type"`
+					ID        string `json:"id"`
+					ToolUseID string `json:"tool_use_id"`
+					IsError   bool   `json:"is_error"`
+				} `json:"content"`
+			} `json:"message"`
+		}
+		if json.Unmarshal(b, &proof) != nil {
+			s.bad = true
+			continue
+		}
+		if proof.SessionID != "" {
+			if first == "" {
+				first = proof.SessionID
+			} else if first != proof.SessionID {
+				conflict = true // two sessions in one stream: whose history would a continuation open?
+				s.bad = true
+			}
+		}
+		switch ev.Type {
+		case "system":
+			if proof.Subtype == "init" {
+				if sawInit {
+					s.bad = true
+				}
+				sawInit = true
+				init = proof.SessionID
+			}
+		case "assistant", "user", "result":
+			if !sawInit || proof.SessionID == "" {
+				s.bad = true // evidence must follow init and name the session
+			}
+		}
+		switch ev.Type {
+		case "assistant":
+			for _, b := range proof.Message.Content {
+				if b.Type != "tool_use" {
+					continue
+				}
+				if b.ID == "" || open[b.ID] || answered[b.ID] {
+					s.bad = true // an unnamed or repeated call: nothing later can prove its end
+					continue
+				}
+				open[b.ID] = true
+				tools++
+			}
+		case "user":
+			for _, b := range proof.Message.Content {
+				if b.Type != "tool_result" {
+					continue
+				}
+				// results match calls by tool_use_id, never by order
+				if !open[b.ToolUseID] || answered[b.ToolUseID] || b.IsError {
+					s.bad = true // unknown, repeated or failed: no completed action to continue from
+					continue
+				}
+				delete(open, b.ToolUseID)
+				answered[b.ToolUseID] = true
+			}
 		}
 	}
-	return answer, toolRan, ok
+	if !ended || len(open) > 0 {
+		s.bad = true // no terminal result or a tool whose completion is unproven
+	}
+	if canonicalID.MatchString(init) && !conflict && first == init {
+		s.session = init
+	}
+	s.safe500 = s.ok && !s.bad && s.hasResult && explicitDrop && tools > 0 &&
+		s.session != "" && apiError500.MatchString(s.answer)
+	return s
+}
+
+// resumable is the one drop a same-session continuation may recover (GH-1073):
+// the verified post-tool gateway 500 — which carries its own explicit error
+// flag — exiting as Claude Code exits (1, or 0 under that flag), on the
+// router's own stream (no caller claude arguments to honor or to guess
+// through), with a brief that is not itself the fixed continuation words.
+func resumable(w workerRun, prompt string, claudeArgs []string) bool {
+	return w.stream.safe500 && (w.status == 0 || w.status == 1) &&
+		len(claudeArgs) == 0 && strings.TrimSpace(prompt) != continuationPrompt
+}
+
+// usableContinuation counts a continuation's answer: the same session, exit
+// zero, a real result with no error flag, a tool call of none its own, and no
+// evidence a continuation could not be trusted onto.
+func usableContinuation(w workerRun, session string) bool {
+	s := w.stream
+	return w.status == 0 && s.ok && !s.bad && s.hasResult && !s.isError &&
+		strings.TrimSpace(s.answer) != "" && s.session == session && !s.toolRan
 }
 
 var (
