@@ -321,7 +321,8 @@ type Snapshot struct {
 
 // profileSnapshot reads a profile's conf and sidecar once. A symlink or an
 // unreadable conf is (nil, ReadConf's error); text the conf cannot carry (invalid
-// UTF-8) still pins the identity, but is an error, like ReadConf.
+// UTF-8, or a line the launch syntax refuses) still pins the identity, but is an
+// error with no fields, like ReadConf.
 func profileSnapshot(profile string) (*Snapshot, error) {
 	path, err := ProfilePath(profile)
 	if err != nil {

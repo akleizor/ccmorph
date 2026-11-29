@@ -9,9 +9,23 @@ import (
 	"strings"
 	"syscall"
 
+	"github.com/akleizor/ccmorph/profile"
 	"github.com/akleizor/ccmorph/util/modelid"
 	"github.com/akleizor/ccmorph/util/paths"
 )
+
+// skipRefused reports a conf the launch syntax refuses and says whether err
+// was that refusal. One hand-edited conf must not stop every other profile's
+// migration, nor every verb behind it: that profile's legacy data stays where
+// it is until its conf is fixed and the migration runs again.
+func skipRefused(stderr io.Writer, err error) bool {
+	var refused *profile.Error
+	if !errors.As(err, &refused) {
+		return false
+	}
+	fmt.Fprintf(stderr, "ccmorph: %s; its context data is kept for the next migration\n", err)
+	return true
+}
 
 // confScan lists dir's *.conf files as paths; ReadDir returns them sorted by name.
 func confScan(dir string) []string {
@@ -177,7 +191,7 @@ func migrateLocked(state string, stderr io.Writer) (int, error) {
 			}
 		}
 	}
-	moved, err := moveInlineDiscovered(state)
+	moved, err := moveInlineDiscovered(state, stderr)
 	if err != nil {
 		return 0, err
 	}
@@ -194,11 +208,16 @@ func migrateLocked(state string, stderr io.Writer) (int, error) {
 		}
 	}
 	var profiles []string
+	refused := false
 	for _, conf := range confScan(state) {
 		if conf[strings.LastIndex(conf, "/")+1:] == "model-registry.conf" || paths.IsSymlink(conf) || !ValidProfileName(stem(conf)) {
 			continue
 		}
 		_, fields, err := ReadConf(conf)
+		if skipRefused(stderr, err) {
+			refused = true
+			continue
+		}
 		if err != nil {
 			return 0, err
 		}
@@ -262,7 +281,9 @@ func migrateLocked(state string, stderr io.Writer) (int, error) {
 			return 0, err
 		}
 	}
-	if paths.Exists(legacy) {
+	// A refused profile's rows may be in the legacy registry: it stays live
+	// so the next migration, after the conf is fixed, can still apply them.
+	if paths.Exists(legacy) && !refused {
 		if err := archive(legacy); err != nil {
 			return 0, err
 		}
@@ -293,6 +314,9 @@ func RecoverCacheBackups(stderr io.Writer) (int, error) {
 		}
 		if len(values) > 0 {
 			saved, err := SaveDiscovered(s, values, ProfileIdentity(s), false, nil, nil)
+			if skipRefused(stderr, err) {
+				continue
+			}
 			if err != nil {
 				return 0, err
 			}
@@ -308,7 +332,7 @@ func RecoverCacheBackups(stderr io.Writer) (int, error) {
 // moveInlineDiscovered moves each conf's inline context_discovered line to its
 // models.json and removes the retired <name>.conf.lock files. It returns how
 // many profiles moved.
-func moveInlineDiscovered(state string) (int, error) {
+func moveInlineDiscovered(state string, stderr io.Writer) (int, error) {
 	moved := 0
 	for _, conf := range confScan(state) {
 		s := stem(conf)
@@ -325,6 +349,9 @@ func moveInlineDiscovered(state string) (int, error) {
 			if serr != nil {
 				if os.IsNotExist(serr) {
 					return nil // the conf vanished mid-migration; nothing to move
+				}
+				if skipRefused(stderr, serr) {
+					return nil
 				}
 				return serr
 			}

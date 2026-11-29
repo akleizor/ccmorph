@@ -652,16 +652,39 @@ def test_the_settings_file_names_are_spelled_once():
 # Whether a recorded pid is alive is read through proc.Probe, which names the
 # EPERM answer (Unknown) instead of folding it into alive at some sites and
 # gone at others; each caller then writes which way it reads Unknown.
-BARE_LIVENESS = re.compile(r'Kill\([^,()]+(?:\([^)]*\))?,\s*0\)')
+# The probe is matched in every spelling Go offers for signal 0 — a literal
+# or syscall.Signal(0), on one line or split over several, or os.Process's
+# Signal — with comments stripped first, so a note quoting the old call is
+# not a probe.
+ZERO_SIGNAL = r'(?:0|syscall\.Signal\(\s*0\s*\))'
+BARE_LIVENESS = re.compile(
+    r'Kill\(\s*[^,()]+(?:\([^)]*\))?\s*,\s*' + ZERO_SIGNAL + r'\s*\)'
+    r'|\.Signal\(\s*' + ZERO_SIGNAL + r'\s*\)')
+GO_COMMENT = re.compile(r'/\*.*?\*/|//[^\n]*', re.S)
 LIVENESS_HOME = ROOT / "util" / "proc" / "proc.go"
+
+
+def bare_liveness(text):
+    """Line numbers of the probes in Go source text, comments blanked."""
+    code = GO_COMMENT.sub(lambda m: re.sub(r'[^\n]', ' ', m.group()), text)
+    return [code.count("\n", 0, m.start()) + 1 for m in BARE_LIVENESS.finditer(code)]
+
+
+def test_the_liveness_guard_reads_every_spelling():
+    probes = ["syscall.Kill(pid, 0)", "syscall.Kill(int(p), syscall.Signal(0))",
+              "syscall.Kill(pid,\n\t0)", "p.Signal(syscall.Signal(0))"]
+    for probe in probes:
+        assert bare_liveness("x := " + probe + "\n"), probe
+    for quiet in ["x := y // was syscall.Kill(pid, 0)\n", "/* Kill(pid, 0) */\n",
+                  "syscall.Kill(pid, syscall.SIGTERM)\n"]:
+        assert not bare_liveness(quiet), quiet
 
 
 def test_liveness_is_probed_only_through_proc():
     offenders = [f"{path.relative_to(ROOT)}:{n}"
                  for path in go_sources()
                  if not path.name.endswith("_test.go") and path != LIVENESS_HOME
-                 for n, line in enumerate(path.read_text().splitlines(), 1)
-                 if not line.lstrip().startswith("//") and BARE_LIVENESS.search(line)]
+                 for n in bare_liveness(path.read_text())]
     assert not offenders, "kill(pid, 0) outside proc.Probe: " + "; ".join(offenders)
 
 

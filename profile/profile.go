@@ -296,7 +296,9 @@ func readConf(state, name string, secure bool, lists Lists, warn func(string), c
 
 // ParseConf is the one syntax of a profile conf, which every reader shares:
 // a line is empty, a '#' comment, or key=value with no carriage return, a key
-// with no whitespace, and no key twice. each sees the pairs in file order; the
+// with no whitespace, and no key twice (a removed key may repeat: the launch
+// only warns about it and never reads it, so no reader can disagree on its
+// value). each sees the pairs in file order; the
 // first fault, or each's own error, stops the read. A launch refuses a conf
 // that breaks it, so the router, the picker and the windows refuse it too,
 // rather than reading half of it (maintainer decision 2026-11-29).
@@ -313,7 +315,7 @@ func ParseConf(name, text string, each func(k, v string) error) error {
 		if k == "" || strings.ContainsAny(k, " \t\v\f") {
 			return fail("invalid key in '%s'", name)
 		}
-		if seen[k] {
+		if _, gone := removed[k]; seen[k] && !gone {
 			return fail("duplicate key '%s' in '%s'", k, name)
 		}
 		seen[k] = true

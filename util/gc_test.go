@@ -5,6 +5,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strconv"
+	"syscall"
 	"testing"
 	"time"
 )
@@ -130,6 +131,11 @@ func TestGCReapsWhatAKilledLaunchLeaves(t *testing.T) {
 	// that no clock could call the holder later, is still not the claude: the
 	// marks differ, and the view goes (#218).
 	lateView := view(tmp, "ccmorph-private.9", strconv.Itoa(recycled.Process.Pid), self)
+	// An owner kill(2) answers EPERM for may be a live session in another
+	// sandbox: its view stays, as any cannot-tell does (#189). Only a runner
+	// where pid 1 is another user's can show it.
+	unsignalled := view(tmp, "ccmorph-private.11", "1", self)
+	os.Chtimes(unsignalled, ancient, ancient)
 	late := time.Now().Add(-time.Hour)
 	for _, d := range []string{deadViewTmp, deadViewRun, recycledView, skewedView, legacyView} {
 		os.Chtimes(d, past, past)
@@ -157,6 +163,9 @@ func TestGCReapsWhatAKilledLaunchLeaves(t *testing.T) {
 		if _, err := os.Stat(f); err == nil {
 			t.Fatalf("%s must go: a killed launch left it behind", f)
 		}
+	}
+	if _, err := os.Stat(unsignalled); err != nil && syscall.Kill(1, 0) == syscall.EPERM {
+		t.Fatal("a view whose owner cannot be signalled was reaped on a guess")
 	}
 	for _, d := range []string{deadViewTmp, deadViewRun, recycledView, lateView} {
 		if _, err := os.Stat(d); err == nil {
