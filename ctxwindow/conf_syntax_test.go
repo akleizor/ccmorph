@@ -1,13 +1,17 @@
 package ctxwindow
 
 import (
+	"errors"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
+
+	"github.com/akleizor/ccmorph/profile"
 )
 
-// The windows read a conf by the launch's own syntax (profile.ParseConf): a
-// conf the launch refuses is refused here, never read in half, and a value is
+// The windows read a conf by the launch's own line syntax (profile.ParseConf):
+// a conf that syntax refuses is refused here, never read in half, and a value is
 // the bytes the launch reads, trailing space included.
 func TestReadConfUsesTheLaunchSyntax(t *testing.T) {
 	for _, c := range []struct {
@@ -22,6 +26,9 @@ func TestReadConfUsesTheLaunchSyntax(t *testing.T) {
 		{"a key twice", "model=a\nmodel=b\n", true, ""},
 		{"a carriage return", "type=proxy\r\nmodel=m\r\n", true, ""},
 		{"an indented key", "type=proxy\n model=m\n", true, ""},
+		{"an empty key", "type=proxy\n=m\n", true, ""},
+		{"a value holding =", "type=proxy\nmodel=a=b\n", false, "a=b"},
+		{"no final newline", "type=proxy\nmodel=m", false, "m"},
 	} {
 		path := filepath.Join(t.TempDir(), "p.conf")
 		if err := os.WriteFile(path, []byte(c.text), 0o600); err != nil {
@@ -35,5 +42,27 @@ func TestReadConfUsesTheLaunchSyntax(t *testing.T) {
 		if !c.refused && fields["model"] != c.model {
 			t.Errorf("%s: model=%q, want %q", c.name, fields["model"], c.model)
 		}
+	}
+}
+
+// The snapshot every discovery write starts from refuses the same conf: the
+// identity stays pinned, the fields stay empty, and nothing is written.
+func TestSnapshotRefusesWhatTheLaunchRefuses(t *testing.T) {
+	e := setup(t)
+	text := read(t, e.a) + "type=apikey\n"
+	write(t, e.a, text)
+	snap, err := profileSnapshot("a")
+	var refused *profile.Error
+	if !errors.As(err, &refused) || !strings.Contains(err.Error(), "duplicate key 'type' in 'a'") {
+		t.Fatalf("snapshot err = %v, want the launch's duplicate-key refusal", err)
+	}
+	if snap == nil || snap.ID == nil || len(snap.Fields) != 0 {
+		t.Fatalf("snapshot = %+v, want a pinned identity and no fields", snap)
+	}
+	if _, err := SaveDiscovered("a", one("m", 300000), ProfileIdentity("a"), false, nil, nil); err == nil {
+		t.Fatal("a discovery write went ahead on a refused conf")
+	}
+	if read(t, e.a) != text {
+		t.Fatal("a refused conf was rewritten")
 	}
 }

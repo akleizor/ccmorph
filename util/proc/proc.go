@@ -2,7 +2,10 @@
 // is a leaf (ADR 0001): adapter, shim, agentproxy, cli and util all ask it.
 package proc
 
-import "syscall"
+import (
+	"math"
+	"syscall"
+)
 
 // State is what kill(pid, 0) can tell about a pid.
 type State int
@@ -16,16 +19,20 @@ const (
 	// the probe failed some other way. Every process ccmorph starts is the
 	// user's own, so this is either the pid reused by another user (the
 	// recorded process is gone) or a sandbox refusing the signal (it may be
-	// alive). Each caller decides which mistake it can afford: a reaper or a
-	// watcher of its own child reads it as gone; a check that would tear down
-	// shared state another session uses reads it as alive.
+	// alive). Each caller decides which mistake it can afford: a process
+	// watching its parent, or a reaper of disposable files, reads it as gone;
+	// a check that would delete or tear down state a live session may still
+	// use reads it as alive.
 	Unknown
 )
 
-// Probe is kill(pid, 0) read as a State. The pid is passed through as is:
-// pid 0 and negative pids name process groups, so callers pass a recorded
-// positive pid.
+// Probe is kill(pid, 0) read as a State. A number no process can hold is
+// Gone: kill(2) would read 0 and a negative pid as a process group, and the
+// kernel would cut a pid past MaxInt32 down to some other process's.
 func Probe(pid int) State {
+	if pid <= 0 || pid > math.MaxInt32 {
+		return Gone
+	}
 	switch err := syscall.Kill(pid, 0); err {
 	case nil:
 		return Alive

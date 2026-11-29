@@ -1152,7 +1152,11 @@ func (l *launcher) legacyContextState() (legacy []string, plain bool) {
 func (l *launcher) migrateContextPaths(legacy []string) bool {
 	for _, p := range legacy {
 		if _, err := os.Lstat(p); err == nil {
-			if _, _, rc := l.core([]string{"CCMORPH_STATE_DIR=" + l.dir}, "", "model-window", "--migrate"); rc != 0 {
+			// A migration that ran is silent; one that failed passes on the
+			// core's reason, the one a person needs to fix it.
+			_, notes, rc := l.core([]string{"CCMORPH_STATE_DIR=" + l.dir}, "", "model-window", "--migrate")
+			if rc != 0 {
+				io.WriteString(os.Stderr, notes)
 				l.err("context migration incomplete; original data kept for retry")
 				return false
 			}

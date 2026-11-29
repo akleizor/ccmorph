@@ -171,7 +171,10 @@ func GCStale(state, profiles, tmp string) {
 		if perr != nil || pid <= 0 || !old(d, time.Minute) {
 			continue // unreadable owner, or under a minute
 		}
-		if proc.Probe(pid) == proc.Alive {
+		switch proc.Probe(pid) {
+		case proc.Unknown:
+			continue // a pid that cannot be signalled may be the live owner: never on a guess
+		case proc.Alive:
 			want, merr := os.ReadFile(filepath.Join(d, privateOwnerStart))
 			cur, ok := ProcStartToken(pid)
 			if merr != nil || strings.TrimSpace(string(want)) == "" || !ok || cur == strings.TrimSpace(string(want)) {

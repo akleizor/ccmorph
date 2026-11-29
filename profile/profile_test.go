@@ -415,3 +415,17 @@ func TestKindPhraseGivesEveryKindLabelItsArticle(t *testing.T) {
 		}
 	}
 }
+
+// A removed key written twice loads with a warning per line, as it did before
+// ParseConf: the launch never reads its value, so no reader can disagree on it.
+// A live key twice stays refused.
+func TestARemovedKeyMayRepeatButALiveKeyMayNot(t *testing.T) {
+	f, warned, err := read(t, "type=sub\nemail=a@b\nlean=1\nlean=1\n")
+	if err != nil || f["type"] != "sub" || len(warned) != 2 {
+		t.Fatalf("err=%v type=%q warned=%d; want a load with two warnings", err, f["type"], len(warned))
+	}
+	if _, _, err := read(t, "type=sub\nemail=a@b\nemail=c@d\n"); err == nil ||
+		!strings.Contains(err.Error(), "duplicate key 'email'") {
+		t.Fatalf("a live key twice: err=%v", err)
+	}
+}

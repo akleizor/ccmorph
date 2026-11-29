@@ -48,8 +48,14 @@ name the leaf; `util` does not re-export it.
   reserve, the window-registry walk and the route ceiling.
 - `util/proc`: whether a recorded pid is alive (`Probe`): `Alive`, `Gone`, or
   `Unknown` when kill(pid, 0) answers EPERM. Each caller writes how it reads
-  `Unknown`: reapers and watchers of their own children as gone; checks that
-  would tear down another session's shared state as alive.
+  `Unknown`: a process watching its parent, or a reaper of disposable files,
+  as gone; a check that would delete or tear down state a live session may
+  still use as alive.
+- `profile.ParseConf` (not a leaf: `profile` imports only leaves, and every
+  conf reader can reach it): the one line syntax of a profile conf. A line is
+  empty, a `#` comment, or `key=value` with no CR, a key with no whitespace,
+  and no live key twice. Every reader refuses what the launch refuses, rather
+  than reading half of it (maintainer decision 2026-11-29: strict).
 - `ordjson`: ordered JSON and the scalar predicates (#423).
 - `netroute`: proxy and CA routing for outbound HTTP.
 
