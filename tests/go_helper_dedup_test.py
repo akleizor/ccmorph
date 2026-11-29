@@ -710,6 +710,30 @@ def test_the_response_identity_key_is_spelled_once():
         f"{IDENTITY_HOME.relative_to(ROOT)}")
 
 
+# The ccusage export (`ccmorph-core usage-export`, quota/export.go) counts a
+# receipt the way quota's month read does. Its two halves of that rule are
+# util.ResponseKey (which response a row is) and quota's priceOf (billed,
+# estimated or unpriced). This guard fails when either reader stops calling the
+# one definition, which is how a second copy of the rule starts: a reader that
+# prices or keys a row its own way, and the two totals drift apart.
+RECEIPT_READERS = [ROOT / "quota" / "spend.go", ROOT / "quota" / "export.go"]
+
+
+def test_quota_and_the_export_count_a_receipt_by_one_rule():
+    for path in RECEIPT_READERS:
+        text = path.read_text()
+        for shared in ("util.ResponseKey(", "priceOf("):
+            assert shared in text, (
+                f"{path.relative_to(ROOT)} no longer counts through {shared[:-1]}: "
+                "a second copy of the receipt-counting rule is the way quota and "
+                "the export stop agreeing")
+    export = RECEIPT_READERS[1].read_text()
+    assert "costLimit" not in export and "EstimatedCost" not in export, (
+        "quota/export.go prices a receipt by its own cost bound; priceOf owns it")
+    # The export reads the store through the one reader the report and quota use.
+    assert "shim.ReadUsageReceipts(" in export, "the export walks the store its own way"
+
+
 # #521: the write-temp-then-rename dance — a temp in the target's own
 # directory, written, closed, chmod'ed and renamed over the target, the temp
 # removed on every failure — was hand-rolled beside the two exported

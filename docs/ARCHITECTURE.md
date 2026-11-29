@@ -73,12 +73,12 @@ itself run in `ccmorph-core`, and the environment-name lists live there too, in
 The repository and the installed copy under `~/.config/ccmorph` share one layout:
 `bin/ccmorph` (the command), `lib/` (`ccmorph.sh` and `ccmorph-launch.zsh`), `libexec/`
 (internal executable: `ccmorph-core`, Go, built by `make shim`, from `cmd/ccmorph-core/`;
-`ccmorph-core <cli|launch|adapter|shim|settings-compose|model-window|context-probe|util>`
+`ccmorph-core <cli|launch|adapter|shim|settings-compose|model-window|context-probe|quota|usage-export|util>`
 is the one binary every launch, install and zsh caller runs;
 `model-window` and `context-probe` are one Go package, `ctxwindow/`;
 `ccmorph-core shim` is the standalone stock shim, for a script that runs it directly.
-No Python runs in the core: `python3` is needed only by the Remote Control launcher in `addons/remote-control/`) and `share/` (data:
-`model-catalogue.json`, `window-sources.json`). `lib/` finds `libexec/` and `share/`
+No Python runs in the core or the usage export: `python3` is needed only by the Remote Control launcher in `addons/remote-control/`. `share/` holds data (
+`model-catalogue.json`, `window-sources.json`) and `usage-export`, a POSIX sh script that execs `ccmorph-core usage-export`. `lib/` finds `libexec/` and `share/`
 beside itself. `CCMORPH_LIB_DIR` names the `lib/` directory.
 
 | Part | Purpose |
@@ -951,10 +951,10 @@ and the report. A third reader this section described from the first release —
 usage-summary over a sqlite index — never shipped; #69 took the description out, and the
 suite now fails if the document names a `scripts/` path the repo does not ship.
 
-**The export.** `share/usage-export` turns the receipts into a ccusage config dir, so the
+**The export.** `ccmorph-core usage-export` (`quota/export.go`) turns the receipts into a ccusage config dir, so the
 ledger is ccusage and not a report tool of our own. It lives in `share/`, the one tree
 every delivery path copies, so a Homebrew or one-liner install has it too, not only a
-checkout (#261); a checkout's `scripts/usage-export` only forwards to it. Run it as `share/usage-export --output ROOT [--since YYYYMMDD]`;
+checkout (#261); `share/usage-export` is a short sh script that finds `libexec/ccmorph-core` beside it and execs the verb, and a checkout's `scripts/usage-export` only forwards to it. Run it as `share/usage-export --output ROOT [--since YYYYMMDD]`;
 `--source` defaults to the state root's `usage/`, every `*.json` in it is parsed — the day
 folders at or after the range's first day beside the flat rows, every folder when no range
 is given — and it writes one project per profile, named with the profile alone so a
@@ -965,8 +965,8 @@ not own is never reconciled and never written into — a destination such a fold
 already holds fails the whole export before anything is written, naming the folder,
 exactly like a malformed receipt **[test]** — one `YYYY-MM-DD.jsonl` per local-time day,
 and a `ccusage.json` that prices a billed or estimated cost as is and leaves every other
-turn to ccusage's own list prices. It is stdlib only, starts no service, and reads no
-transcript and no credential. Each receipt's own `timestamp` decides
+turn to ccusage's own list prices. It runs no Python, starts no service, and reads no
+transcript and no credential. It reads the store through `shim.ReadUsageReceipts`, the reader the report and quota use, keys a response with `util.ResponseKey` and prices it with quota's `priceOf`, so a turn is one turn, and billed, estimated or unpriced the same way, in all three; `tests/go_helper_dedup_test.py` fails if the export or quota stops calling them. The export is stricter than quota on one point: a complete receipt it cannot place fails the whole export, where quota skips it. Each receipt's own `timestamp` decides
 its day and its range, never the file's mtime **[test]**, and the exported stamp is UTC
 milliseconds with a `Z`, the one spelling ccusage reads **[test]**. A turn the gateway
 billed exports that billed `cost` (`costSource: gateway`); a turn the shim priced itself
@@ -974,7 +974,7 @@ exports its `estimated_cost` (`costSource: estimate`); a turn with neither expor
 (`costSource: list`) and ccusage prices it **[test]**. A mapped row — the served id
 differing from the requested one past one trailing `[1m]` either side — groups under the
 served model, and every recorded identity stays in the row's `ccmorph` metadata **[test]**.
-A damaged price — in `cost` or `estimated_cost` — a number no writer could have stored
+A damaged price — in `cost` or `estimated_cost`, with no good one beside it (a good estimate beside a damaged `cost` is used, as quota uses it) — a number no writer could have stored
 (too large for a float, at or above the shim's own `COST_LIMIT`, negative, or not a
 number at all), counts `unpriced` and exports nothing — never a corrupt number, never
 fatal **[test]** — while a malformed receipt (another schema, an impossible

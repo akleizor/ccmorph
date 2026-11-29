@@ -71,6 +71,14 @@ func rawString(raw json.RawMessage) (string, bool) {
 // only a price — while Go's own ParseFloat happily re-produces them. String
 // bodies are scanned past, so no stored text is ever rewritten.
 func NonFiniteToNull(b []byte) []byte {
+	return NonFiniteTo(b, "null")
+}
+
+// NonFiniteTo is NonFiniteToNull with the replacement the caller names, for a
+// reader that must tell such a token from an absent member: share/usage-export
+// writes a JSON string there, which no price or count accepts, so a row whose
+// cost was a bare NaN is counted unpriced instead of left for ccusage to price.
+func NonFiniteTo(b []byte, replacement string) []byte {
 	out := make([]byte, 0, len(b))
 	for i := 0; i < len(b); {
 		if b[i] == '"' {
@@ -82,7 +90,7 @@ func NonFiniteToNull(b []byte) []byte {
 		matched := false
 		for _, tok := range []string{"-Infinity", "Infinity", "NaN"} {
 			if bytes.HasPrefix(b[i:], []byte(tok)) {
-				out = append(out, "null"...)
+				out = append(out, replacement...)
 				i += len(tok)
 				matched = true
 				break

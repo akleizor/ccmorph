@@ -40,8 +40,8 @@ ccmorph run  ------+--> personal   API key             -->  Anthropic API
 ## Requirements
 
 - `zsh` and the `claude` CLI. The installer names the command to install a missing
-  one for your package manager, and stops. `python3` 3.8 or newer is needed by the
-  usage export and the optional Remote Control add-on.
+  one for your package manager, and stops. `python3` 3.8 or newer is needed only by the
+  optional Remote Control add-on.
 - A release ships `ccmorph-core` prebuilt for macOS and Linux (arm64, amd64).
   Installing from a clone needs Go to build it (`make shim`).
 - Optional: `cliproxyapi` for non-Anthropic endpoints and for `provider` profiles

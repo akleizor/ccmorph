@@ -1,0 +1,207 @@
+package quota
+
+import (
+	"bytes"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"io/fs"
+	"os"
+	"path/filepath"
+	"strings"
+	"syscall"
+	"testing"
+	"time"
+
+	"github.com/akleizor/ccmorph/util"
+)
+
+func exportReceiptJSON(id, stamp string, usage string) string {
+	return `{"schema":1,"response_id":"` + id + `","response_model":"claude-opus-5-5","timestamp":"` + stamp +
+		`","profile":"ledger","complete":true,"usage":` + usage + `}`
+}
+
+func exportOnce(t *testing.T, store, output string) (exportStats, error) {
+	t.Helper()
+	t.Setenv("TZ", "UTC")
+	return runExport(store, output, time.Time{})
+}
+
+// The export counts and prices a turn the way quota's month read does: the
+// same identity spelling, the same pricing rule. A response the store holds
+// twice is one turn in both.
+func TestExportCountsAResponseTheWayQuotaDoes(t *testing.T) {
+	tmp := t.TempDir()
+	store, out := filepath.Join(tmp, "usage"), filepath.Join(tmp, "out")
+	row := exportReceiptJSON("r1", "2026-10-16T01:00:00Z", `{"input_tokens":5,"cost":1.5}`)
+	writeSpendFixture(t, filepath.Join(store, "2026-10-16", "a.json"), row)
+	writeSpendFixture(t, filepath.Join(store, "b.json"), row) // the same response under a flat name
+
+	stats, err := exportOnce(t, store, out)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if stats.Rows != 1 || stats.GatewayRows != 1 || stats.USD != 1.5 {
+		t.Fatalf("stats = %+v", stats)
+	}
+	// quota's key for the row is the first half of the export's requestId.
+	q := decodeRow([]byte(row))
+	sum := sha256.Sum256([]byte(util.ResponseKey("r1", "2026-10-16T01:00:00Z", "")))
+	if q == nil || q.Key != hex.EncodeToString(sum[:16]) || q.Cost != 1.5 || q.Estimated {
+		t.Fatalf("quota row = %+v", q)
+	}
+	day, err := os.ReadFile(filepath.Join(out, "projects", "ledger", "2026-10-16.jsonl"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var rec struct{ RequestID string }
+	if err := json.Unmarshal(day, &rec); err != nil || rec.RequestID != hex.EncodeToString(sum[:]) {
+		t.Fatalf("record = %s (%v)", day, err)
+	}
+}
+
+// One pricing rule: a damaged billed cost falls through to a billable estimate
+// in quota and in the export alike; a price that is there and unusable, with no
+// other to fall to, is unpriced; no price at all is left for ccusage.
+func TestExportPricesATurnByQuotasRule(t *testing.T) {
+	for _, tc := range []struct {
+		name, usage                  string
+		gateway, estimate, list, bad int
+	}{
+		{"billed", `{"cost":2}`, 1, 0, 0, 0},
+		{"estimated", `{"estimated_cost":0.5}`, 0, 1, 0, 0},
+		{"billed over estimated", `{"cost":2,"estimated_cost":0.5}`, 1, 0, 0, 0},
+		{"damaged cost, billable estimate", `{"cost":-1,"estimated_cost":0.5}`, 0, 1, 0, 0},
+		{"damaged cost alone", `{"cost":"12.50"}`, 0, 0, 0, 1},
+		{"damaged estimate alone", `{"estimated_cost":1e14}`, 0, 0, 0, 1},
+		{"no price", `{"input_tokens":3}`, 0, 0, 1, 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			tmp := t.TempDir()
+			store := filepath.Join(tmp, "usage")
+			writeSpendFixture(t, filepath.Join(store, "a.json"), exportReceiptJSON("r", "2026-10-16T01:00:00Z", tc.usage))
+			stats, err := exportOnce(t, store, filepath.Join(tmp, "out"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			if stats.GatewayRows != tc.gateway || stats.EstimatedRows != tc.estimate || stats.ListRows != tc.list || stats.Unpriced != tc.bad {
+				t.Fatalf("stats = %+v", stats)
+			}
+			// quota prices the same receipt the same way, when it can read it.
+			if q := decodeRow([]byte(exportReceiptJSON("r", "2026-10-16T01:00:00Z", tc.usage))); q != nil {
+				if q.Priced != (tc.gateway+tc.estimate == 1) || q.Estimated != (tc.estimate == 1) {
+					t.Fatalf("quota priced %+v, export %+v", q, stats)
+				}
+			}
+		})
+	}
+}
+
+// A bare NaN token is a damaged price, counted unpriced, never left for ccusage.
+func TestExportCountsANonFiniteCostUnpriced(t *testing.T) {
+	tmp := t.TempDir()
+	store := filepath.Join(tmp, "usage")
+	writeSpendFixture(t, filepath.Join(store, "a.json"), exportReceiptJSON("r", "2026-10-16T01:00:00Z", `{"cost":NaN}`))
+	stats, err := exportOnce(t, store, filepath.Join(tmp, "out"))
+	if err != nil || stats.Unpriced != 1 || stats.Rows != 0 {
+		t.Fatalf("stats = %+v, err = %v", stats, err)
+	}
+}
+
+// The bound a cost is refused at is quota's, which is the shim writer's.
+func TestExportCostLimitIsTheWritersLimit(t *testing.T) {
+	if costLimit != float64(1<<53)/100 {
+		t.Fatalf("costLimit = %v", costLimit)
+	}
+}
+
+// A day another run wrote between this run's listing of its own days and its
+// reconciliation is that run's snapshot, never removed; a day it removed first
+// is already the wanted state and the run still finishes (#246).
+func TestExportNeverUndoesAnotherRunsDay(t *testing.T) {
+	for _, overlap := range []string{"rewritten", "removed"} {
+		t.Run(overlap, func(t *testing.T) {
+			tmp := t.TempDir()
+			store, out := filepath.Join(tmp, "usage"), filepath.Join(tmp, "out")
+			writeSpendFixture(t, filepath.Join(store, "a.json"), exportReceiptJSON("a", "2026-10-15T01:00:00Z", `{"cost":1}`))
+			stale := filepath.Join(out, "projects", "ccmorph-ledger", "2026-10-16.jsonl")
+			writeSpendFixture(t, stale, "previous export\n")
+			old := time.Date(2026, 10, 17, 3, 0, 0, 0, time.UTC)
+			if err := os.Chtimes(stale, old, old); err != nil {
+				t.Fatal(err)
+			}
+			raced := 0
+			exportHook = func(step string) {
+				if step != "listed" || raced > 0 {
+					return
+				}
+				raced++
+				if overlap == "removed" {
+					os.Remove(stale)
+					return
+				}
+				os.WriteFile(stale, []byte("the other run's export\n"), 0o600)
+				later := time.Date(2026, 10, 18, 3, 0, 0, 0, time.UTC)
+				os.Chtimes(stale, later, later)
+			}
+			t.Cleanup(func() { exportHook = nil })
+
+			stats, err := exportOnce(t, store, out)
+			if err != nil || raced != 1 || stats.Rows != 1 {
+				t.Fatalf("stats = %+v, err = %v, raced = %d", stats, err, raced)
+			}
+			got, rerr := os.ReadFile(stale)
+			if overlap == "rewritten" && string(got) != "the other run's export\n" {
+				t.Fatalf("the other run's day was undone: %q (%v)", got, rerr)
+			}
+			if overlap == "removed" && !errors.Is(rerr, fs.ErrNotExist) {
+				t.Fatalf("the removed day is back: %q", got)
+			}
+			if _, err := os.Stat(filepath.Join(out, "ccusage.json")); err != nil {
+				t.Fatal("the run did not finish: ", err)
+			}
+		})
+	}
+}
+
+// Whatever file a run finds missing or unreadable, the last word names the path
+// and what is wrong with it, never an errno spelling (#647).
+func TestExportTellsAnOSErrorPlainly(t *testing.T) {
+	for _, tc := range []struct {
+		err  error
+		want string
+	}{
+		{&fs.PathError{Op: "open", Path: "/s/2026-10-16", Err: syscall.ENOENT}, "/s/2026-10-16 is missing"},
+		{&fs.PathError{Op: "open", Path: "/s/2026-10-16", Err: syscall.EACCES}, "/s/2026-10-16: Permission denied"},
+		{&os.LinkError{Op: "rename", Old: "/o/.usage-1", New: "/o/ccusage.json", Err: syscall.EISDIR},
+			"/o/.usage-1 -> /o/ccusage.json: Is a directory"},
+	} {
+		if got := exportPlain(tc.err); got != tc.want || strings.Contains(got, "errno") {
+			t.Errorf("exportPlain = %q, want %q", got, tc.want)
+		}
+	}
+}
+
+func TestExportMainRefusals(t *testing.T) {
+	t.Setenv("TZ", "UTC")
+	for _, tc := range []struct {
+		name string
+		args []string
+		code int
+		err  string
+	}{
+		{"no output", nil, 2, "--output"},
+		{"bad date", []string{"--output", t.TempDir(), "--since", "2026111"}, 1, "YYYYMMDD"},
+		{"missing source", []string{"--output", t.TempDir(), "--source", "/nonexistent-usage-store"}, 1, "no receipts folder at /nonexistent-usage-store"},
+	} {
+		var out, errb bytes.Buffer
+		if code := ExportMain(tc.args, &out, &errb); code != tc.code || !strings.Contains(errb.String(), tc.err) {
+			t.Errorf("%s: code %d, stderr %q", tc.name, code, errb.String())
+		}
+	}
+	var out bytes.Buffer
+	if code := ExportMain([]string{"--help"}, &out, &bytes.Buffer{}); code != 0 || !strings.Contains(out.String(), "CLAUDE_CONFIG_DIR=ROOT ccusage claude daily") {
+		t.Errorf("help: code %d", code)
+	}
+}

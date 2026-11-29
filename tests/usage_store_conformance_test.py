@@ -153,7 +153,7 @@ def report(root):
 
 def export(tmp_path, root):
     usage = root / "ccmorph" / "usage"
-    return run([sys.executable, str(EXPORTER), "--source", str(usage),
+    return run([str(EXPORTER), "--source", str(usage),
                 "--output", str(tmp_path / "out")], root)
 
 
