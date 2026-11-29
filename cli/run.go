@@ -45,6 +45,30 @@ var probeListing = util.ProbeListing
 // test can answer it without a network.
 var reachListing = util.ReachListing
 
+// reachGatewayStatus is the strict sibling of reachListing, asked by a
+// hop before it ends a live session: the same route and bounds, but only an
+// HTTP status the endpoint actually sent is an answer. A package var for the
+// same reason.
+var reachGatewayStatus = util.ReachGatewayStatus
+
+// gatewayProgress is the one line a gateway reachability wait says while it is
+// still waiting, shared by the launch's question and a hop's.
+func gatewayProgress(name string) func() {
+	return func() {
+		fmt.Fprintf(os.Stderr, "ccmorph: Checking '%s' gateway (up to %ds); Ctrl-C to cancel.\n", name, util.ReachBoundSeconds())
+	}
+}
+
+// gatewayStrip names the environment keys a gateway request must not carry:
+// inside the Remote Control edge, its proxy belongs to the edge's own route and
+// a named profile never dials through it (see resolveLaunch).
+func (l *launcher) gatewayStrip() []string {
+	if l.inEdge() {
+		return edgeEnv
+	}
+	return nil
+}
+
 // probeStatus is util.ProbeStatus, and probeVerdict is util.ProbeVerdict: the
 // one status switch every probe of a credential reads (#488 spelled it once in
 // cli; #516 moved it down so doctor's four route checks read the same one).
@@ -1897,14 +1921,7 @@ func (l *launcher) reachGateway(name, base, key, via string) (why string, down b
 	if util.KeyResponse(filepath.Join(l.profileDirs, name), key) == util.KeyRefused {
 		return "", false
 	}
-	var strip []string
-	if l.inEdge() {
-		strip = edgeEnv // a named profile never dials through the edge (see resolveLaunch)
-	}
-	progress := func() {
-		fmt.Fprintf(os.Stderr, "ccmorph: Checking '%s' gateway (up to %ds); Ctrl-C to cancel.\n", name, util.ReachBoundSeconds())
-	}
-	r := reachListing(base, key, via, strip, progress)
+	r := reachListing(base, key, via, l.gatewayStrip(), gatewayProgress(name))
 	if r.Why == "" {
 		return "", false
 	}

@@ -1294,3 +1294,309 @@ func TestReachListingKeepsAnAnswerThatArrivedBeforeTheStop(t *testing.T) {
 		t.Fatalf("got %+v, want nothing to say about a command that answered before the stop", r)
 	}
 }
+
+// A hop ends a live session on this verdict, so the strict question
+// reads only what the endpoint itself sent — the status line of a header block
+// the gateway finished. The body is discarded, so a transfer that stalls after
+// the headers keeps the status the endpoint already gave: here the stub writes
+// its headers, marks the file that is the test's stop, and then hangs, and the
+// status must survive being cut short.
+func TestReachGatewayStatusKeepsTheFinalStatusOfAStoppedTransfer(t *testing.T) {
+	noProxy(t)
+	answered := filepath.Join(t.TempDir(), "answered")
+	t.Setenv("REACH_ANSWERED", answered)
+	reachCurlScript(t, `printf 'HTTP/1.1 200 OK\r\ncontent-type: application/json\r\n\r\n'`+
+		`; : > "$REACH_ANSWERED"; exec sleep 30`)
+	t.Setenv("CCMORPH_REACH_PROGRESS", "0.2")
+	t.Setenv("CCMORPH_REACH_BOUND", "0.8")
+	stopWhenAnswered(t, answered)
+	v := ReachGatewayStatus("http://10.255.255.1:8080", "k", "", nil, nil)
+	if v != (GatewayVerdict{Code: 200}) {
+		t.Fatalf("verdict %+v, want the 200 whose headers arrived before the stop", v)
+	}
+}
+
+// stopWhenAnswered makes the probe's stop a readiness mark, not a clock: the
+// stub above answers as its first action, and the stop fires the moment that
+// mark exists, so a cold exec or a starved start cannot land the kill first.
+// The 20 s give-up only ends a stub that never runs.
+func stopWhenAnswered(t *testing.T, answered string) {
+	t.Helper()
+	saved := reachStop
+	t.Cleanup(func() { reachStop = saved })
+	reachStop = func(time.Duration) (<-chan time.Time, func() bool) {
+		fire, quit := make(chan time.Time, 1), make(chan struct{})
+		go func() {
+			for giveUp := time.After(20 * time.Second); ; {
+				if _, err := os.Stat(answered); err == nil {
+					fire <- time.Now()
+					return
+				}
+				select {
+				case <-quit:
+					return
+				case <-giveUp:
+					fire <- time.Now()
+					return
+				case <-time.After(5 * time.Millisecond):
+				}
+			}
+		}()
+		return fire, func() bool { close(quit); return true }
+	}
+}
+
+// The statuses a strict verdict reads: a block the gateway completed is its own
+// word, whatever curl then did. A 404 answers the reachability question without
+// saying anything about which models the route serves, and a proxy's 407 is the
+// credential verdict a hop must not switch past.
+func TestReachGatewayStatusReadsTheFinalStatusOfACompletedBlock(t *testing.T) {
+	noProxy(t)
+	t.Setenv("CCMORPH_REACH_BOUND", "0.8")
+	for _, c := range []struct{ name, status, body string }{
+		{"a plain answer", "200", `printf 'HTTP/1.1 200 OK\r\ncontent-type: application/json\r\n\r\n{"data":[]}'`},
+		{"a rejected key", "401", `printf 'HTTP/1.1 401 Unauthorized\r\n\r\n'; exit 22`},
+		{"a forbidden key", "403", `printf 'HTTP/1.1 403 Forbidden\r\n\r\n'; exit 22`},
+		{"no such path", "404", `printf 'HTTP/1.1 404 Not Found\r\n\r\n'; exit 22`},
+		{"a proxy that wants auth", "407", `printf 'HTTP/1.1 407 Proxy Authentication Required\r\n\r\n'; exit 22`},
+		{"an informational block, then the answer", "200",
+			`printf 'HTTP/1.1 100 Continue\r\n\r\nHTTP/1.1 200 OK\r\n\r\n'`},
+		{"an older curl's bare-LF block", "200", `printf 'HTTP/1.0 200 OK\n\n'`},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			dir := reachCurlScript(t, c.body)
+			warmCurl(t, dir)
+			want, _ := strconv.Atoi(c.status)
+			if v := ReachGatewayStatus("http://10.255.255.1:8080", "k", "", nil, nil); v != (GatewayVerdict{Code: want}) {
+				t.Fatalf("verdict %+v, want status %s and nothing else", v, c.status)
+			}
+		})
+	}
+}
+
+func TestReachGatewayStatusRequiresATunnelThroughAForwardProxy(t *testing.T) {
+	if _, err := exec.LookPath("curl"); err != nil {
+		t.Skip("curl is required")
+	}
+	for _, status := range []int{http.StatusForbidden, http.StatusProxyAuthRequired, http.StatusBadGateway, http.StatusGatewayTimeout} {
+		t.Run(strconv.Itoa(status), func(t *testing.T) {
+			noProxy(t)
+			t.Setenv("NO_PROXY", "")
+			t.Setenv("no_proxy", "")
+			t.Setenv("HOME", t.TempDir())
+			method := make(chan string, 1)
+			proxy := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				method <- r.Method
+				w.WriteHeader(status)
+			}))
+			defer proxy.Close()
+
+			for _, profileProxy := range []bool{true, false} {
+				via := proxy.URL
+				if !profileProxy {
+					t.Setenv("http_proxy", proxy.URL)
+					via = ""
+				}
+				v := ReachGatewayStatus("http://gateway.invalid", "k", via, nil, nil)
+				select {
+				case got := <-method:
+					if got != http.MethodConnect || v.Code != 0 {
+						t.Errorf("proxy got %s; verdict %+v; want CONNECT and no destination status", got, v)
+					}
+				default:
+					t.Fatal("curl never contacted the proxy")
+				}
+			}
+		})
+	}
+}
+
+func TestReachGatewayStatusReadsAResponseInsideTheTunnel(t *testing.T) {
+	if _, err := exec.LookPath("curl"); err != nil {
+		t.Skip("curl is required")
+	}
+	noProxy(t)
+	t.Setenv("NO_PROXY", "")
+	t.Setenv("no_proxy", "")
+	t.Setenv("HOME", t.TempDir())
+	proxy := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodConnect {
+			w.WriteHeader(http.StatusBadGateway)
+			return
+		}
+		conn, pipe, err := w.(http.Hijacker).Hijack()
+		if err != nil {
+			t.Error(err)
+			return
+		}
+		defer conn.Close()
+		conn.SetDeadline(time.Now().Add(5 * time.Second))
+		fmt.Fprint(pipe, "HTTP/1.1 200 Connection Established\r\n\r\n")
+		if err := pipe.Flush(); err != nil {
+			t.Error(err)
+			return
+		}
+		req, err := http.ReadRequest(pipe.Reader)
+		if err != nil {
+			t.Error(err)
+			return
+		}
+		defer req.Body.Close()
+		if req.URL.Path != "/v1/models" {
+			t.Errorf("tunneled request path = %q, want /v1/models", req.URL.Path)
+		}
+		fmt.Fprint(pipe, "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n")
+		if err := pipe.Flush(); err != nil {
+			t.Error(err)
+		}
+	}))
+	defer proxy.Close()
+	if v := ReachGatewayStatus("http://gateway.invalid", "k", proxy.URL, nil, nil); v.Code != 404 {
+		t.Fatalf("verdict %+v, want the tunneled response, not CONNECT's 200", v)
+	}
+}
+
+func TestReachGatewayStatusStreamsLargeHeaderBlocks(t *testing.T) {
+	noProxy(t)
+	for _, complete := range []bool{true, false} {
+		t.Run(strconv.FormatBool(complete), func(t *testing.T) {
+			body := `printf 'HTTP/1.1 103 Early Hints\r\n\r\nHTTP/1.1 200 OK\r\n'` + "\n" +
+				`awk 'BEGIN {for (i=0; i<90; i++) printf "X-Padding: %1000s\r\n", "x"}'`
+			want := 0
+			if complete {
+				body += "\nprintf '\\r\\n'"
+				want = 200
+			}
+			dir := reachCurlScript(t, body)
+			warmCurl(t, dir)
+			if v := ReachGatewayStatus("http://gateway.invalid", "k", "", nil, nil); v.Code != want {
+				t.Fatalf("large header block (complete=%v): verdict %+v, want status %d", complete, v, want)
+			}
+		})
+	}
+}
+
+// Everything else is unconfirmed, not answered: curl leaving 0 on nothing, a
+// status it complained about with no block in hand, bytes that are no header
+// block, a status line still in transit, an informational reply with no final
+// one, and a probe that never started. A launch may go on beside each of these;
+// a hop must not end a session onto one of them.
+func TestReachGatewayStatusCallsAnythingElseUnconfirmed(t *testing.T) {
+	noProxy(t)
+	t.Setenv("CCMORPH_REACH_BOUND", "0.8")
+	for _, c := range []struct{ name, body string }{
+		{"nothing at all", `exit 0`},
+		{"bytes that are no header block", `printf 'gone wrong'; exit 0`},
+		{"a status line still in transit", `printf 'HTTP/1.1 200 OK'; exit 0`},
+		{"only an informational reply", `printf 'HTTP/1.1 100 Continue\r\n\r\n'; exit 0`},
+		{"an error status curl failed with no block",
+			`printf '%s\n' 'curl: (22) The requested URL returned error: 404' >&2; exit 22`},
+		{"a body with no headers", `printf '{"data":[]}'; exit 0`},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			dir := reachCurlScript(t, c.body)
+			warmCurl(t, dir)
+			if v := ReachGatewayStatus("http://10.255.255.1:8080", "k", "", nil, nil); v != (GatewayVerdict{}) {
+				t.Fatalf("verdict %+v, want an unconfirmed route: no status, no cause", v)
+			}
+		})
+	}
+}
+
+// A probe the scheduler never started says nothing about the route: the strict
+// verdict leaves it unconfirmed rather than naming the gateway dead, and the
+// plain launch's question keeps going on beside it.
+func TestReachGatewayStatusLeavesAProbeThatNeverStartedUnconfirmed(t *testing.T) {
+	noProxy(t)
+	t.Setenv("CCMORPH_REACH_BOUND", "0.8")
+	reachCurlScript(t, `printf 'HTTP/1.1 200 OK\r\n\r\n'`)
+	saved := reachStart
+	t.Cleanup(func() { reachStart = saved })
+	reachStart = func(*exec.Cmd) error { return errors.New("no fork left") }
+	if v := ReachGatewayStatus("http://10.255.255.1:8080", "k", "", nil, nil); v != (GatewayVerdict{}) {
+		t.Fatalf("verdict %+v, want an unconfirmed route", v)
+	}
+}
+
+// The strict question is the launch's own: doctor's bounds, one progress line,
+// the named cause of silence, the profile's proxy on curl's stdin with the key,
+// the gateway's exemption kept, and neither secret on the command line.
+func TestReachGatewayStatusAsksTheDestinationTheLaunchAsks(t *testing.T) {
+	noProxy(t)
+	// The exemptions are part of the route the question must take, so they are
+	// pinned too: an operator's own NO_PROXY would exempt the test's host.
+	t.Setenv("NO_PROXY", "")
+	t.Setenv("no_proxy", "")
+	t.Setenv("CCMORPH_REACH_PROGRESS", "0.2")
+	t.Setenv("CCMORPH_REACH_BOUND", "0.8")
+	dir := reachCurl(t, "exec sleep 30")
+	said := 0
+	start := time.Now()
+	v := ReachGatewayStatus("http://10.0.0.5:8080", "sk-strict-1119-canary", "http://user:pw@127.0.0.1:3128", nil, func() { said++ })
+	if v.Code != 0 || !v.Waited || !strings.HasPrefix(v.Why, "no answer from 10.0.0.5 port 8080 after 1 second") {
+		t.Fatalf("verdict %+v, want the waited no-answer the launch's question gives", v)
+	}
+	if took := time.Since(start); took > 3*time.Second {
+		t.Fatalf("the strict question ran %v, past the 0.8s bound", took)
+	}
+	if said != 1 {
+		t.Fatalf("progress ran %d times, want once", said)
+	}
+	b, err := os.ReadFile(filepath.Join(dir, "request"))
+	if err != nil {
+		t.Fatalf("read the request record: %v", err)
+	}
+	request := string(b)
+	for _, arg := range []string{"ARG=-D\nARG=-\n", "ARG=--suppress-connect-headers\n", "ARG=-o\nARG=" + os.DevNull + "\n"} {
+		if !strings.Contains(request, arg) {
+			t.Fatalf("strict probe is missing %q", arg)
+		}
+	}
+	if !strings.Contains(request, `proxy = "http://user:pw@127.0.0.1:3128"`) {
+		t.Fatalf("the strict question did not take the profile's proxy route:\n%s", request)
+	}
+	if !strings.Contains(request, `x-api-key: sk-strict-1119-canary`) {
+		t.Fatalf("the strict question sent no key:\n%s", request)
+	}
+	for _, secret := range []string{"sk-strict-1119-canary", "pw@"} {
+		if argLineHas(request, secret) {
+			t.Fatalf("the strict question put %q on curl's command line:\n%s", secret, request)
+		}
+	}
+	t.Run("an exempt gateway is dialed direct", func(t *testing.T) {
+		t.Setenv("NO_PROXY", "10.0.0.5")
+		dir := reachCurl(t, "printf 'HTTP/1.1 200 OK\r\n\r\n'")
+		warmCurl(t, dir)
+		if v := ReachGatewayStatus("http://10.0.0.5:8080", "k", "http://127.0.0.1:3128", nil, nil); v != (GatewayVerdict{Code: 200}) {
+			t.Fatalf("verdict %+v, want the exempt gateway's own answer", v)
+		}
+		b, err := os.ReadFile(filepath.Join(dir, "request"))
+		if err != nil || !strings.Contains(string(b), `noproxy = "*"`) {
+			t.Fatalf("the exempt gateway was dialed through the proxy:\n%s %v", b, err)
+		}
+	})
+	t.Run("a stripped edge proxy is not carried", func(t *testing.T) {
+		t.Setenv("HTTPS_PROXY", "http://127.0.0.1:31337")
+		dir := reachCurl(t, "printf 'HTTP/1.1 200 OK\r\n\r\n'")
+		warmCurl(t, dir)
+		if v := ReachGatewayStatus("http://10.0.0.5:8080", "k", "", []string{"HTTPS_PROXY"}, nil); v != (GatewayVerdict{Code: 200}) {
+			t.Fatalf("verdict %+v, want the answer of a request the edge proxy was stripped from", v)
+		}
+		b, err := os.ReadFile(filepath.Join(dir, "request"))
+		if err != nil || !strings.Contains(string(b), "PROXY=<unset>") {
+			t.Fatalf("the edge's proxy rode along:\n%s %v", b, err)
+		}
+	})
+}
+
+// argLineHas is whether one of curl's recorded argv lines carries s: the
+// stdin config and the recorded PROXY= line are the probe's own channels, and a
+// secret on an ARG= line is the leak.
+func argLineHas(request, s string) bool {
+	for _, line := range strings.Split(request, "\n") {
+		if strings.HasPrefix(line, "ARG=") && strings.Contains(line, s) {
+			return true
+		}
+	}
+	return false
+}
