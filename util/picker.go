@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"io"
 	"path/filepath"
+	"slices"
 	"strings"
 
 	"github.com/akleizor/ccmorph/ctxwindow"
@@ -68,8 +69,9 @@ const (
 
 const RCGatewayDown = 75
 
-// ProjectPicker writes the profile's own /model rows into its .claude.json and the
-// allowlist into its settings layer. Reasons for a refusal go to errw; a pass the
+// ProjectPicker writes the profile's own /model rows (modelPicker, which Claude
+// Code reads from user settings and never rewrites) and the allowlist into its
+// settings layer. Reasons for a refusal go to errw; a pass the
 // gateway's silence made undecidable returns PickerUnreached worded by no one,
 // because the route — not this profile — is what failed (#723).
 func ProjectPicker(in PickerIn, errw io.Writer) PickerResult {
@@ -115,31 +117,18 @@ func ProjectPicker(in PickerIn, errw io.Writer) PickerResult {
 		if len(excluded) == 0 {
 			return PickerDone
 		}
-		v, lerr := loadJSON(filepath.Join(home, ".claude.json"))
-		if lerr != nil {
+		// The rows a launch projected last are the profile's own record of what
+		// the route served; Claude Code's .claude.json cache is not, since
+		// Claude Code rewrites it from its own account bootstrap.
+		v, lerr := loadJSON(layer)
+		if lerr != nil && paths.Exists(layer) {
 			fmt.Fprintln(errw, lerr.Error())
 			return PickerRefused
 		}
-		cached := []any{}
-		if o := asObj(v); o != nil {
-			if c, has := o.Get("additionalModelOptionsCache"); has {
-				items, ok := iterItems(c)
-				if !ok {
-					fmt.Fprintln(errw, "TypeError: object is not iterable")
-					return PickerRefused
-				}
-				cached = items
-			}
-		} else {
-			fmt.Fprintln(errw, "AttributeError: object has no attribute 'get'")
-			return PickerRefused
-		}
-		for _, r := range cached {
-			if value, ok := getKey(asObj(r), "value").(string); ok {
-				row := ordjson.New()
-				row.Set("id", value)
-				served = append(served, row)
-			}
+		for _, model := range pickerModels(asObj(v)) {
+			row := ordjson.New()
+			row.Set("id", model)
+			served = append(served, row)
 		}
 	}
 
@@ -201,7 +190,7 @@ func ProjectPicker(in PickerIn, errw io.Writer) PickerResult {
 			}
 		}
 		row := ordjson.New()
-		row.Set("value", real)
+		row.Set("model", real)
 		row.Set("label", real)
 		row.Set("description", tagText)
 		rows = append(rows, row)
@@ -226,21 +215,40 @@ func ProjectPicker(in PickerIn, errw io.Writer) PickerResult {
 	// The profile is the home itself, so the lock is the one ApproveKey and a
 	// session of this profile take for the same files (#861).
 	profiles, name := filepath.Dir(home), filepath.Base(home)
+	// Claude Code owns additionalModelOptionsCache and rewrites it from its
+	// account bootstrap; a row an older launch left there for a value the
+	// picker now carries would show twice.
 	rewriteJSON(profiles, name, filepath.Join(home, ".claude.json"), func(doc *ordjson.Obj) bool {
-		if cur, has := doc.Get("additionalModelOptionsCache"); has && ordjson.Equal(cur, rows) {
+		cur, has := doc.Get("additionalModelOptionsCache")
+		items, ok := cur.([]any)
+		if !has || !ok {
 			return false
 		}
-		doc.Set("additionalModelOptionsCache", rows)
+		kept := []any{}
+		for _, r := range items {
+			if v, _ := getKey(asObj(r), "value").(string); !slices.Contains(values, v) {
+				kept = append(kept, r)
+			}
+		}
+		if len(kept) == len(items) {
+			return false
+		}
+		doc.Set("additionalModelOptionsCache", kept)
 		return true
 	})
 
 	rewriteJSON(profiles, name, layer, func(doc *ordjson.Obj) bool {
 		beforeModels, _ := doc.Get("availableModels")
 		beforeModel, _ := doc.Get("model")
+		beforePicker, _ := doc.Get("modelPicker")
+		picker := ordjson.New()
+		picker.Set("options", rows)
+		doc.Set("modelPicker", picker)
 		changed := func() bool {
 			am, _ := doc.Get("availableModels")
 			md, _ := doc.Get("model")
-			return !ordjson.Equal(am, beforeModels) || !ordjson.Equal(md, beforeModel)
+			return !ordjson.Equal(am, beforeModels) || !ordjson.Equal(md, beforeModel) ||
+				!ordjson.Equal(picker, beforePicker)
 		}
 		stored, _ := doc.Get("model")
 		if s, ok := stored.(string); ok && disguised.MatchString(s) {
@@ -330,6 +338,17 @@ func ProjectPicker(in PickerIn, errw io.Writer) PickerResult {
 		return changed()
 	})
 	return PickerDone
+}
+
+// pickerModels are the model ids of a settings document's modelPicker rows.
+func pickerModels(doc *ordjson.Obj) (models []string) {
+	rows, _ := getKey(asObj(getKey(doc, "modelPicker")), "options").([]any)
+	for _, r := range rows {
+		if m, ok := getKey(asObj(r), "model").(string); ok && m != "" {
+			models = append(models, m)
+		}
+	}
+	return models
 }
 
 func toAny(ss []string) []any {

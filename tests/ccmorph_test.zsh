@@ -4297,7 +4297,7 @@ test_a_hop_reads_the_catalogue_afresh() {
   source "$CCMORPH_SOURCE"
 
   _ccm_launch -a gw >/dev/null 2>&1 || rc=1
-  projected="$(<"$HOME/.config/ccmorph/profiles/next/.claude.json")"
+  projected="$(jq -c .modelPicker "$HOME/.config/ccmorph/profiles/next/settings.json")"
   [[ "$projected" == *beta-chat* ]] || {
     print -u2 -- "the second pass must read the catalogue afresh, projected: ${(qqq)projected}"
     rc=1
@@ -9520,9 +9520,8 @@ test_launch_projects_picker_rows_with_our_own_tag() {
     'JSON' > "$HOME/bin/curl"
   chmod +x "$HOME/bin/curl"
   mkdir -p "$HOME/.config/ccmorph/profiles/gw"
-  print -r -- '{"additionalModelOptionsCache":[{"value":"stale","label":"Stale","description":"x"}]}' \
-    > "$HOME/.config/ccmorph/profiles/gw/.claude.json"
-  print -r -- '{"availableModels":["opus","fable","claude-opus-4-8","claude-sonnet-4-6","glm-5.2","glm-5.2"]}' \
+  print -r -- '{}' > "$HOME/.config/ccmorph/profiles/gw/.claude.json"
+  print -r -- '{"availableModels":["opus","fable","claude-opus-4-8","claude-sonnet-4-6","glm-5.2","glm-5.2"],"modelPicker":{"options":[{"model":"stale","label":"Stale","description":"x"}]}}' \
     > "$HOME/.config/ccmorph/profiles/gw/settings.json"
   printf '%s\n' 'type=apikey' 'base_url=http://gw.invalid' 'api_key=sk_t' 'model=claude-opus-4-8' \
     > "$HOME/.config/ccmorph/gw.conf"
@@ -9532,9 +9531,9 @@ test_launch_projects_picker_rows_with_our_own_tag() {
   local rc=0
   _ccm_project_picker gw http://gw.invalid sk_t
 
-  local state="$(<"$HOME/.config/ccmorph/profiles/gw/.claude.json")"
-  # Claude Code reads value/label/description from this cache verbatim, which is the
-  # only row source whose description is not hardcoded to "From gateway".
+  local state="$(<"$HOME/.config/ccmorph/profiles/gw/settings.json")"
+  # Claude Code reads modelPicker's model/label/description from user settings
+  # verbatim, and never rewrites it, unlike its .claude.json bootstrap cache.
   assert_contains "$state" '"description": "Gateway"' \
     'a projected row must carry our concise tag, not the built-in one' || rc=1
   assert_contains "$state" '"label": "glm-5.2"' \
@@ -9590,7 +9589,7 @@ test_projected_row_carries_the_profiles_own_tag() {
   local rc=0
     _ccm_project_picker gw http://gw.invalid sk_t "" "Alt Gateway"
 
-  local state="$(<"$HOME/.config/ccmorph/profiles/gw/.claude.json")"
+  local state="$(<"$HOME/.config/ccmorph/profiles/gw/settings.json")"
   assert_contains "$state" '"description": "Alt Gateway"' \
     'a projected row must carry the tag the caller supplied' || rc=1
   assert_not_contains "$state" '"description": "Gateway"' \
@@ -9599,7 +9598,7 @@ test_projected_row_carries_the_profiles_own_tag() {
   # An absent tag falls back to the concise built-in, so old callers keep working.
   print -r -- '{}' > "$HOME/.config/ccmorph/profiles/gw/.claude.json"
     _ccm_project_picker gw http://gw.invalid sk_t
-  assert_contains "$(<"$HOME/.config/ccmorph/profiles/gw/.claude.json")" '"description": "Gateway"' \
+  assert_contains "$(<"$HOME/.config/ccmorph/profiles/gw/settings.json")" '"description": "Gateway"' \
     'an omitted tag must fall back to the built-in default' || rc=1
 
   rm -rf "$test_home"
@@ -9613,9 +9612,9 @@ test_projection_leaves_everything_alone_when_the_endpoint_is_down() {
   printf '%s\n' '#!/bin/sh' 'exit 7' > "$HOME/bin/curl"
   chmod +x "$HOME/bin/curl"
   mkdir -p "$HOME/.config/ccmorph/profiles/gw"
-  print -r -- '{"additionalModelOptionsCache":[{"value":"keep","label":"Keep","description":"Gateway"}]}' \
-    > "$HOME/.config/ccmorph/profiles/gw/.claude.json"
-  print -r -- '{"availableModels":["keep"]}' > "$HOME/.config/ccmorph/profiles/gw/settings.json"
+  print -r -- '{}' > "$HOME/.config/ccmorph/profiles/gw/.claude.json"
+  print -r -- '{"availableModels":["keep"],"modelPicker":{"options":[{"model":"keep","label":"Keep","description":"Gateway"}]}}' \
+    > "$HOME/.config/ccmorph/profiles/gw/settings.json"
   printf '%s\n' 'type=apikey' 'base_url=http://gw.invalid' 'api_key=sk_t' 'model=claude-opus-4-8' \
     > "$HOME/.config/ccmorph/gw.conf"
   write_profile_context gw glm-5.2=700000
@@ -9626,7 +9625,7 @@ test_projection_leaves_everything_alone_when_the_endpoint_is_down() {
 
   # An unreachable endpoint must not empty the picker. Yesterday's rows are still
   # true -- a model list changes far less often than a network does.
-  assert_contains "$(<"$HOME/.config/ccmorph/profiles/gw/.claude.json")" 'Keep' \
+  assert_contains "$(<"$HOME/.config/ccmorph/profiles/gw/settings.json")" 'Keep' \
     'a failed projection must leave the previous rows in place' || rc=1
   rm -rf "$test_home"
   return $rc
@@ -9665,7 +9664,7 @@ test_projection_undisguises_ids_and_labels_every_row_with_the_id() {
 
   local rc=0
     _ccm_project_picker gw http://gw.invalid sk_t
-  local state="$(<"$HOME/.config/ccmorph/profiles/gw/.claude.json")"
+  local state="$(<"$HOME/.config/ccmorph/profiles/gw/settings.json")"
 
   # The label is the bare name -- the statusline shows the live window -- so no ceiling
   # appears in a row at all. The launch advisory and opt-in withhold own live safety.
@@ -9838,9 +9837,7 @@ test_relay_relaunch_keeps_a_mapped_alias_allowed() {
   printf '%s\n' "${gw_conf[@]}" 'excluded_models=embed-only' \
     > "$HOME/.config/ccmorph/gw.conf"
   mkdir -p "$HOME/.config/ccmorph/profiles/gw"
-  print -r -- '{"additionalModelOptionsCache":[{"value":"plain-model"}]}' \
-    > "$HOME/.config/ccmorph/profiles/gw/.claude.json"
-  print -r -- '{"availableModels":["sonnet","plain-model","embed-only"]}' \
+  print -r -- '{"availableModels":["sonnet","plain-model","embed-only"],"modelPicker":{"options":[{"model":"plain-model"}]}}' \
     > "$HOME/.config/ccmorph/profiles/gw/settings.json"
   source "$CCMORPH_SOURCE"
   : > "$CCMORPH_TEST_LOG"
@@ -9890,12 +9887,12 @@ test_projected_rows_use_the_real_model_id() {
 
   local rc=0
     _ccm_project_picker gw http://gw.invalid sk_t gpt-5.6-sol
-  local state="$(<"$HOME/.config/ccmorph/profiles/gw/.claude.json")"
+  local state="$(<"$HOME/.config/ccmorph/profiles/gw/settings.json")"
   local settings="$(<"$HOME/.config/ccmorph/profiles/gw/settings.json")"
 
-  assert_contains "$state" '"value": "gpt-5.6-sol-xhigh"' \
+  assert_contains "$state" '"model": "gpt-5.6-sol-xhigh"' \
     'a projected row must carry the real id, so the full window applies' || rc=1
-  assert_not_contains "$state" '"value": "claude-fable-5-dd' \
+  assert_not_contains "$state" '"model": "claude-fable-5-dd' \
     'a cloaked value would cap the session at 200,000' || rc=1
   # Superseded by rewriting the stored id outright: the session keeps the same model,
   # addressed by the name that gets the full window, and that name is allowed.
@@ -9969,12 +9966,12 @@ test_the_picker_offers_a_model_whatever_its_siblings_declare() {
 
   local rc=0 state
     _ccm_project_picker gw http://gw.invalid sk_t
-  state="$(<"$HOME/.config/ccmorph/profiles/gw/.claude.json")"
-  assert_contains "$state" '"value": "a"' \
+  state="$(<"$HOME/.config/ccmorph/profiles/gw/settings.json")"
+  assert_contains "$state" '"model": "a"' \
     'a declared model must be offered' || rc=1
-  assert_contains "$state" '"value": "b"' \
+  assert_contains "$state" '"model": "b"' \
     'a model declaring the same window as a sibling must be offered' || rc=1
-  assert_contains "$state" '"value": "c"' \
+  assert_contains "$state" '"model": "c"' \
     'a model declaring no window at all must be offered too' || rc=1
   rm -rf "$test_home"
   return $rc
@@ -10004,8 +10001,8 @@ test_picker_follows_gateway_chat_capabilities() {
 
   local rc=0 state
     _ccm_project_picker gw http://gw.invalid sk_t
-  state="$(<"$HOME/.config/ccmorph/profiles/gw/.claude.json")"
-  assert_contains "$state" '"value": "gpt-5.6-sol"' \
+  state="$(<"$HOME/.config/ccmorph/profiles/gw/settings.json")"
+  assert_contains "$state" '"model": "gpt-5.6-sol"' \
     'a real chat model with this exact capability block must still be offered' || rc=1
   assert_contains "$state" 'text-embedding-3-large' \
     'explicit chat capability must be honored even for an embedding-shaped name' || rc=1
@@ -10039,7 +10036,7 @@ test_picker_skips_a_malformed_non_string_model_id() {
 
   local rc=0
     _ccm_project_picker gw http://gw.invalid sk_t
-  assert_contains "$(<"$HOME/.config/ccmorph/profiles/gw/.claude.json")" '"value": "valid"' \
+  assert_contains "$(<"$HOME/.config/ccmorph/profiles/gw/settings.json")" '"model": "valid"' \
     'one malformed id must not abort every valid picker row' || rc=1
   rm -rf "$test_home"
   return $rc
@@ -10061,7 +10058,7 @@ test_picker_uses_a_route_scoped_registry_probe() {
 
   local rc=0
     _ccm_project_picker gw http://gw.invalid sk_t
-  assert_contains "$(<"$HOME/.config/ccmorph/profiles/gw/.claude.json")" '"value": "route-only"' \
+  assert_contains "$(<"$HOME/.config/ccmorph/profiles/gw/settings.json")" '"model": "route-only"' \
     'the picker must use the canonical route-scoped registry probe' || rc=1
   rm -rf "$test_home"
   return $rc
@@ -10182,7 +10179,7 @@ test_projection_omits_models_that_cannot_serve_a_session() {
 
   local rc=0
     _ccm_project_picker gw http://gw.invalid sk_t gpt-5.6-sol
-  local state="$(<"$HOME/.config/ccmorph/profiles/gw/.claude.json")"
+  local state="$(<"$HOME/.config/ccmorph/profiles/gw/settings.json")"
 
   assert_not_contains "$state" 'Image' \
     'a model that cannot answer /v1/messages must not be offered' || rc=1
@@ -12072,9 +12069,9 @@ test_picker_without_a_registry_offers_rows_and_spawns_nothing() {
   local rc=0
   # No registry file exists under this isolated state root.
   _ccm_project_picker gw http://gw.invalid sk_t
-  local state="$(<"$HOME/.config/ccmorph/profiles/gw/.claude.json")"
+  local state="$(<"$HOME/.config/ccmorph/profiles/gw/settings.json")"
 
-  assert_contains "$state" '"value": "glm-5.3"' \
+  assert_contains "$state" '"model": "glm-5.3"' \
     'with no registry a served model must still be offered -- an absent registry costs
      the [1m] suffix on claude rows, never the rows themselves' || rc=1
   local calls=0
@@ -12111,11 +12108,11 @@ test_picker_projects_a_derived_1m_row_for_a_probed_claude() {
 
   local rc=0
     _ccm_project_picker gw http://gw.invalid sk_t
-  local state="$(<"$HOME/.config/ccmorph/profiles/gw/.claude.json")"
+  local state="$(<"$HOME/.config/ccmorph/profiles/gw/settings.json")"
 
-  assert_contains "$state" '"value": "claude-opus-5[1m]"' \
+  assert_contains "$state" '"model": "claude-opus-5[1m]"' \
     'a claude model probed at 1M must be offered with its [1m] id' || rc=1
-  assert_not_contains "$state" '"value": "claude-opus-5"' \
+  assert_not_contains "$state" '"model": "claude-opus-5"' \
     'the bare id would budget 200k against a 1M route' || rc=1
   assert_not_contains "$state" 'claude-haiku-4-5[1m]' \
     'haiku-4-5 is probed at 200k: [1m] would report 1M against a 200k wall' || rc=1
@@ -12127,7 +12124,7 @@ test_picker_projects_a_derived_1m_row_for_a_probed_claude() {
   print -r -- '{}' > "$HOME/.config/ccmorph/profiles/gw/.claude.json"
   printf '%s\n' 'type=apikey' 'base_url=http://gw.invalid' 'api_key=sk_t' > "$HOME/.config/ccmorph/gw.conf"
   _ccm_project_picker gw http://gw.invalid sk_t
-  state="$(<"$HOME/.config/ccmorph/profiles/gw/.claude.json")"
+  state="$(<"$HOME/.config/ccmorph/profiles/gw/settings.json")"
   assert_contains "$state" 'claude-opus-5' \
     'no recorded window must preserve catalogue visibility without adding a derived suffix' || rc=1
   rm -rf "$test_home"
@@ -13753,7 +13750,7 @@ test_picker_projection_is_complete_before_claude_entry() {
   local test_home; test_home=$(mktemp -d); setup_home "$test_home"
   printf '%s\n' 'type=proxy' 'base_url=http://gw.invalid' 'api_key=test-key' 'model=opaque-model' > "$HOME/.config/ccmorph/gw.conf"
   mkdir -p "$HOME/.config/ccmorph/profiles/gw"
-  printf '%s\n' '{"additionalModelOptionsCache":[{"value":"opaque-model","label":"Cosmetic","description":"stale"}]}' > "$HOME/.config/ccmorph/profiles/gw/.claude.json"
+  printf '%s\n' '{"modelPicker":{"options":[{"model":"opaque-model","label":"Cosmetic","description":"stale"}]}}' > "$HOME/.config/ccmorph/profiles/gw/settings.json"
   printf '%s\n' \
     '#!/bin/sh' \
     '{ printf "curl" ; for a do printf " %s" "$a"; done ; printf "\n"; } >> "$HOME/curl.calls"' \
@@ -13769,7 +13766,7 @@ test_picker_projection_is_complete_before_claude_entry() {
   chmod +x "$HOME/bin/curl"
   warm_curl_stub
   printf '%s\n' '#!/bin/sh' \
-    'python3 -c '\''import json,os,sys; d=json.load(open(os.environ["CLAUDE_CONFIG_DIR"]+"/.claude.json")); rows=d["additionalModelOptionsCache"]; bad=[r for r in rows if r["label"] != r["value"]]; print("picker rows at claude entry:", json.dumps(rows)); sys.exit(("unprojected picker rows at claude entry: "+json.dumps(bad)) if bad else 0)'\'' > "$HOME/fake-claude.check" 2>&1' \
+    'python3 -c '\''import json,os,sys; d=json.load(open(os.environ["CLAUDE_CONFIG_DIR"]+"/settings.json")); rows=d["modelPicker"]["options"]; bad=[r for r in rows if r["label"] != r["model"]]; print("picker rows at claude entry:", json.dumps(rows)); sys.exit(("unprojected picker rows at claude entry: "+json.dumps(bad)) if bad else 0)'\'' > "$HOME/fake-claude.check" 2>&1' \
     > "$HOME/bin/claude"
   chmod +x "$HOME/bin/claude"
   source "$CCMORPH_SOURCE"
@@ -14104,10 +14101,10 @@ test_picker_uses_gateway_before_adapter_and_settings_overlay() {
   fake_adapter_picker_port
   source "$CCMORPH_SOURCE"
   _ccm_launch -a gw prompt >/dev/null 2>&1
-  local rc=$? state="$(<"$HOME/.config/ccmorph/profiles/gw/.claude.json")" logged="$(<"$CCMORPH_TEST_LOG")"
+  local rc=$? state="$(<"$HOME/.config/ccmorph/profiles/gw/settings.json")" logged="$(<"$CCMORPH_TEST_LOG")"
   assert_contains "$state" 'new-chat' 'picker must use upstream not one-model adapter' || rc=1
   assert_contains "$state" 'claude-new-9' 'unknown Claude models stay visible' || rc=1
-  assert_not_contains "$state" '"value": "embedding"' 'explicit non-chat models excluded' || rc=1
+  assert_not_contains "$state" '"model": "embedding"' 'explicit non-chat models excluded' || rc=1
   assert_contains "$logged" 'new-chat' 'launch settings must include newly discovered rows on first launch' || rc=1
   assert_contains "$logged" 'BASE_URL=http://127.0.0.1:49123' 'inference must still use the adapter' || rc=1
   rm -rf "$test_home"

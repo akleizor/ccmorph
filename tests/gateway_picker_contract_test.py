@@ -257,7 +257,7 @@ def test_launch_projects_filtered_rows_and_keeps_discovery_off(tmp_path):
     assert '-p hi' in claude_calls(tmp_path)
     assert 'GATEWAY_MODEL_DISCOVERY' not in (tmp_path / 'claude.env').read_text()
     home = state / 'profiles/demo'
-    rows = [x['value'] for x in json.loads((home / '.claude.json').read_text())['additionalModelOptionsCache']]
+    rows = [x['model'] for x in json.loads((home / 'settings.json').read_text())['modelPicker']['options']]
     assert rows == ['allowed', 'future-model']
     assert 'blocked' not in json.loads((home / 'settings.json').read_text())['availableModels']
 

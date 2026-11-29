@@ -72,19 +72,27 @@ func TestProjectPickerReadsTheCatalogueOnceForEveryClaudeModel(t *testing.T) {
 	if reads != 1 {
 		t.Fatalf("the picker read the bundled catalogue %d times for 12 claude models; it must read it once", reads)
 	}
-	state, err := os.ReadFile(filepath.Join(home, ".claude.json"))
+	state := strings.Join(layerPickerModels(t, filepath.Join(home, "settings.profile.json")), ",")
+	if !strings.Contains(state, "claude-model-7[1m]") {
+		t.Fatalf("a probed 1M claude model must keep its derived [1m] row: %s", state)
+	}
+	if !strings.Contains(state, "glm-5") {
+		t.Fatalf("the non-claude row must stay: %s", state)
+	}
+	if strings.Contains(state, "embed-only") {
+		t.Fatalf("a row the endpoint denies for chat must not be offered: %s", state)
+	}
+}
+
+// layerPickerModels are the model ids of the modelPicker rows in the settings
+// layer at path.
+func layerPickerModels(t *testing.T, path string) []string {
+	t.Helper()
+	doc, err := loadObj(path, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !strings.Contains(string(state), `"value": "claude-model-7[1m]"`) {
-		t.Fatalf("a probed 1M claude model must keep its derived [1m] row: %s", state)
-	}
-	if !strings.Contains(string(state), `"value": "glm-5"`) {
-		t.Fatalf("the non-claude row must stay: %s", state)
-	}
-	if strings.Contains(string(state), "embed-only") {
-		t.Fatalf("a row the endpoint denies for chat must not be offered: %s", state)
-	}
+	return pickerModels(doc)
 }
 
 // A 200 whose body is not a listing — a proxy's error object, a null or
@@ -130,16 +138,23 @@ func TestProjectPickerTreatsA200ThatIsNotAListingAsNoListing(t *testing.T) {
 				"type=apikey\nbase_url=http://gw.invalid\napi_key=k\nexcluded_models=blocked\n"), 0o600); err != nil {
 				t.Fatal(err)
 			}
-			cached := make([]map[string]string, len(tc.cached))
+			// The rows a launch projected last are the profile's record; the
+			// .claude.json cache is Claude Code's, rewritten by its bootstrap,
+			// and is never read back as what the route served.
+			rows := make([]map[string]string, len(tc.cached))
 			for i, v := range tc.cached {
-				cached[i] = map[string]string{"value": v}
+				rows[i] = map[string]string{"model": v}
 			}
-			state, err := json.Marshal(map[string]any{"additionalModelOptionsCache": cached})
+			layer, err := json.Marshal(map[string]any{"modelPicker": map[string]any{"options": rows}})
 			if err != nil {
 				t.Fatal(err)
 			}
-			statePath := filepath.Join(home, ".claude.json")
-			if err := os.WriteFile(statePath, state, 0o600); err != nil {
+			layerPath := filepath.Join(home, "settings.profile.json")
+			if err := os.WriteFile(layerPath, layer, 0o600); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(filepath.Join(home, ".claude.json"),
+				[]byte(`{"additionalModelOptionsCache":[{"value":"bootstrap-only"}]}`), 0o600); err != nil {
 				t.Fatal(err)
 			}
 
@@ -158,22 +173,7 @@ func TestProjectPickerTreatsA200ThatIsNotAListingAsNoListing(t *testing.T) {
 				}
 				return
 			}
-			after, err := os.ReadFile(statePath)
-			if err != nil {
-				t.Fatal(err)
-			}
-			var doc struct {
-				Cache []struct {
-					Value string `json:"value"`
-				} `json:"additionalModelOptionsCache"`
-			}
-			if err := json.Unmarshal(after, &doc); err != nil {
-				t.Fatal(err)
-			}
-			var values []string
-			for _, row := range doc.Cache {
-				values = append(values, row.Value)
-			}
+			values := layerPickerModels(t, layerPath)
 			if strings.Join(values, ",") != strings.Join(tc.wantCache, ",") {
 				t.Fatalf("cache rows %v, want %v: a fallback must judge the cached rows", values, tc.wantCache)
 			}
