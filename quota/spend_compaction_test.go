@@ -120,7 +120,8 @@ func TestQuotaSpendArchiveMixedStoreTotals(t *testing.T) {
 			e := spendEntry("gw", "")
 			want := Spend{MonthUSD: 33, TodayUSD: 16, MonthTurns: 6, TodayTurns: 2, MonthTokens: 335, TodayTokens: 165, UnpricedTurns: 1}
 			if e.Error != "" || e.Spend == nil || *e.Spend != want {
-				t.Fatalf("%s store totals: %+v, want %+v (error %q)", form, e.Spend, want, e.Error)
+				t.Fatalf("cause: the %s store read merged its flat, day-folder and archive surfaces by placement or basename instead of by receipt identity, so it lost a row or counted one twice. fix: merge every surface by the identity the receipt carries, dedupe across day boundaries, and count the flat row even when a folder holds the same basename. observed: %+v (error %q); want: %+v",
+					form, e.Spend, e.Error, want)
 			}
 		})
 	}
