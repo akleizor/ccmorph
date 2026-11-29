@@ -18,6 +18,7 @@ import (
 
 	"github.com/akleizor/ccmorph/quirks"
 	"github.com/akleizor/ccmorph/shim"
+	pidstate "github.com/akleizor/ccmorph/util/proc"
 )
 
 // logf writes the adapter's one stderr line format.
@@ -397,7 +398,7 @@ func Tether(args []string) {
 		}
 		close(read)
 	}()
-	alive := func(pid int) bool { return syscall.Kill(pid, 0) == nil }
+	alive := func(pid int) bool { return pidstate.Probe(pid) == pidstate.Alive }
 	for os.Getppid() == adapter {
 		time.Sleep(2 * time.Second)
 		// A child that exited on its own is never signalled later, when its pid

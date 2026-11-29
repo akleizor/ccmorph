@@ -649,6 +649,22 @@ def test_the_settings_file_names_are_spelled_once():
         "a settings file name is spelled outside settingscompose: " + "; ".join(offenders))
 
 
+# Whether a recorded pid is alive is read through proc.Probe, which names the
+# EPERM answer (Unknown) instead of folding it into alive at some sites and
+# gone at others; each caller then writes which way it reads Unknown.
+BARE_LIVENESS = re.compile(r'Kill\([^,()]+(?:\([^)]*\))?,\s*0\)')
+LIVENESS_HOME = ROOT / "util" / "proc" / "proc.go"
+
+
+def test_liveness_is_probed_only_through_proc():
+    offenders = [f"{path.relative_to(ROOT)}:{n}"
+                 for path in go_sources()
+                 if not path.name.endswith("_test.go") and path != LIVENESS_HOME
+                 for n, line in enumerate(path.read_text().splitlines(), 1)
+                 if not line.lstrip().startswith("//") and BARE_LIVENESS.search(line)]
+    assert not offenders, "kill(pid, 0) outside proc.Probe: " + "; ".join(offenders)
+
+
 # #539: the response-identity Key — id, stamp and turn joined on NULs — was
 # spelled twice, writer and reader (shim's rowIdentity, quota's readRow),
 # both citing #298 and flagged in #514's handoff as belonging to that fix.

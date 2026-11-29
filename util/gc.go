@@ -6,10 +6,10 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
-	"syscall"
 	"time"
 
 	"github.com/akleizor/ccmorph/util/paths"
+	"github.com/akleizor/ccmorph/util/proc"
 )
 
 // GCStale is `util gc-stale <state dir> <profiles dir> <tmp dir>`: best-effort reaping of
@@ -57,7 +57,7 @@ func GCStale(state, profiles, tmp string) {
 	var tab map[int]psRow
 	read := false
 	holds := func(pid int, since time.Time) bool {
-		if syscall.Kill(pid, 0) != nil {
+		if proc.Probe(pid) != proc.Alive {
 			return false
 		}
 		if !read {
@@ -86,7 +86,7 @@ func GCStale(state, profiles, tmp string) {
 			continue
 		}
 		if serr != nil {
-			if syscall.Kill(pid, 0) == nil {
+			if proc.Probe(pid) == proc.Alive {
 				continue
 			}
 		} else if holds(pid, time.Unix(sec, int64(usec)*1000)) {
@@ -171,7 +171,7 @@ func GCStale(state, profiles, tmp string) {
 		if perr != nil || pid <= 0 || !old(d, time.Minute) {
 			continue // unreadable owner, or under a minute
 		}
-		if syscall.Kill(pid, 0) == nil {
+		if proc.Probe(pid) == proc.Alive {
 			want, merr := os.ReadFile(filepath.Join(d, privateOwnerStart))
 			cur, ok := ProcStartToken(pid)
 			if merr != nil || strings.TrimSpace(string(want)) == "" || !ok || cur == strings.TrimSpace(string(want)) {
@@ -187,7 +187,7 @@ func GCStale(state, profiles, tmp string) {
 	// keeps the dir: the sweep never takes live state on a guess (#189).
 	for _, d := range agentRuns {
 		pid, err := strconv.Atoi(strings.TrimPrefix(filepath.Base(d), "agent-proxy."))
-		if err == nil && pid > 0 && paths.IsDir(d) && old(d, time.Minute) && syscall.Kill(pid, 0) == syscall.ESRCH {
+		if err == nil && pid > 0 && paths.IsDir(d) && old(d, time.Minute) && proc.Probe(pid) == proc.Gone {
 			_ = os.RemoveAll(d)
 		}
 	}

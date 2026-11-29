@@ -8,11 +8,11 @@ import (
 	"regexp"
 	"strconv"
 	"strings"
-	"syscall"
 	"time"
 
 	"github.com/akleizor/ccmorph/netroute"
 	"github.com/akleizor/ccmorph/util"
+	"github.com/akleizor/ccmorph/util/proc"
 )
 
 func die(msg string) {
@@ -163,7 +163,7 @@ func Main(h Hooks) {
 		go func() {
 			for {
 				time.Sleep(2 * time.Second)
-				if syscall.Kill(watched, 0) != nil {
+				if proc.Probe(watched) != proc.Alive {
 					os.Exit(0)
 				}
 			}

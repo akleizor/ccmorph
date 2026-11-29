@@ -32,17 +32,13 @@ effect are recorded as ADRs in `docs/adr/`.
 | 7 | `cmd/ccmorph-core`: the usage string named 7 of 13 commands. One `commands` table now holds them, and the usage line is built from its keys. | the usage line is derived, so it cannot drift | done |
 | 8 | Settings file names: `settings.profile.json`, `cache/settings.base.json` and `settings.json` were literals in `cli` and `util`, and `cli` decided on its own which file is the profile's layer. `settingscompose` exports `GeneratedFile`, `LayerFile`, `BaseFile` and `ProfileLayer`; every site uses them. | `TestProfileLayerFollowsTheComposedState`; dedup guard `test_the_settings_file_names_are_spelled_once` | done |
 | 9 | cli-only util files: `claudehelp.go`, `launchargv.go` and `launchflags.go` (and their tests) had no caller but `cli` and called nothing else in `util`; they now live in `cli`, unexported. `compinit.go` stays (zsh calls its verbs through `ccmorph-core util`), and so does `doctor.go` (`util/masking.go` calls `NativeBase`). | the moved tests run in `cli` | done |
+| 10 | Process liveness: 18 `kill(pid, 0)` checks read EPERM two ways, 11 as gone and 7 as alive, each by its own spelling. `util/proc.Probe` returns `Alive`, `Gone` or `Unknown`; every site now states which way it reads `Unknown`, with no change in behaviour (maintainer decision 2026-11-29: option C). | `TestProbeTellsTheThreeAnswersApart`; dedup guard `test_liveness_is_probed_only_through_proc` (mutation-checked) | done |
+| 11 | Profile conf syntax: `ctxwindow` read confs leniently (trimmed, skipped lines without `=`, last duplicate won, CR read as newline) while the launch refused all of these, so the router and picker could read half of a conf the launch would not run. `profile.ParseConf` is the one syntax; `profile`'s read and `ctxwindow.ReadConf`/`Snapshot` both use it (maintainer decision 2026-11-29: strict). | `TestReadConfUsesTheLaunchSyntax` (5 cases fail under the old parser) | done |
 
 ## Task pool (ranked by value and risk)
 
-The pool has no open high-value item; see the pending decisions below.
+The pool has no open high-value item.
 
 ## Pending a maintainer's decision
 
-- **Two `.conf` parsers:** `ctxwindow.ReadConf` is lenient. It trims, skips
-  lines without `=`, and the last duplicate wins. `profile.readConf` is
-  strict and rejects all three. One parser would change which confs load.
-  Choose the strict or the lenient rule.
-- **Process liveness on EPERM:** eight `kill(pid, 0)` checks treat EPERM as
-  dead, and three treat it as alive. One helper needs one answer. The two
-  groups protect different things: reaping files versus keeping an edge.
+None open.

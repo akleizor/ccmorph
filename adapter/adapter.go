@@ -51,6 +51,7 @@ import (
 	"github.com/akleizor/ccmorph/util"
 	"github.com/akleizor/ccmorph/util/modelid"
 	"github.com/akleizor/ccmorph/util/paths"
+	pidstate "github.com/akleizor/ccmorph/util/proc"
 )
 
 // Timings, overridable for tests (the Python tests rewrote the constants in a
@@ -387,7 +388,7 @@ func (a *cliArgs) releasePort() {
 }
 
 func (a *cliArgs) checkParent(shutdown func(int)) {
-	if a.parentPID != 0 && syscall.Kill(a.parentPID, 0) != nil {
+	if a.parentPID != 0 && pidstate.Probe(a.parentPID) != pidstate.Alive {
 		logf("parent gone, shutting down")
 		shutdown(0)
 	}

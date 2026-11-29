@@ -7,7 +7,7 @@ Status: accepted (2026-11-29)
 The Go packages form one acyclic graph (Go refuses a cycle):
 
 ```
-leaves:  netroute  ordjson  util/paths  util/modelid  util/modelsdev
+leaves:  netroute  ordjson  util/paths  util/modelid  util/modelsdev  util/proc
          util/argparse -> ordjson
          profile       -> ordjson, util/modelid
          ctxwindow     -> profile, util/*
@@ -46,6 +46,10 @@ name the leaf; `util` does not re-export it.
   `CutWindowMarker` cuts at the first marker found anywhere in the id, the
   way Claude Code's engine reads it; only the engine mirrors use it: the
   reserve, the window-registry walk and the route ceiling.
+- `util/proc`: whether a recorded pid is alive (`Probe`): `Alive`, `Gone`, or
+  `Unknown` when kill(pid, 0) answers EPERM. Each caller writes how it reads
+  `Unknown`: reapers and watchers of their own children as gone; checks that
+  would tear down another session's shared state as alive.
 - `ordjson`: ordered JSON and the scalar predicates (#423).
 - `netroute`: proxy and CA routing for outbound HTTP.
 

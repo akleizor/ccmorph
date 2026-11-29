@@ -18,6 +18,7 @@ import (
 	"time"
 
 	"github.com/akleizor/ccmorph/ctxwindow"
+	"github.com/akleizor/ccmorph/util/proc"
 )
 
 // bridgeStart is `util bridge-start <profile> <cliproxyapi> <auth dir> <log>`: run
@@ -153,7 +154,7 @@ func waitGone(pid int, d time.Duration) bool {
 	for end := time.Now().Add(d); time.Now().Before(end); time.Sleep(50 * time.Millisecond) {
 		var ws syscall.WaitStatus
 		_, _ = syscall.Wait4(pid, &ws, syscall.WNOHANG, nil)
-		if syscall.Kill(pid, 0) != nil {
+		if proc.Probe(pid) != proc.Alive {
 			return true
 		}
 	}
