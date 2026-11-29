@@ -3,6 +3,7 @@ package cli
 import (
 	"io"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"regexp"
 	"strings"
@@ -13,14 +14,37 @@ import (
 	"github.com/akleizor/ccmorph/util"
 )
 
-// launchCurl puts a curl on PATH that runs body for every request.
+// launchCurl puts a curl on PATH that runs body for every request. The stub
+// carries a --warm guard as its first line and the helper runs it through that
+// guard before returning, so no test can pay macOS's first-exec scan inside a
+// probe bound (#1126; the warmCurl docstring in util/reach_test.go names the
+// mechanism, #875, #891). The guard exits before body runs, so the warm leaves
+// no request record and a blocking body cannot hold the test; the real probe
+// never passes --warm, so its argv is unchanged.
 func launchCurl(t *testing.T, body string) {
 	t.Helper()
 	dir := t.TempDir()
-	if err := os.WriteFile(filepath.Join(dir, "curl"), []byte("#!/bin/sh\n"+body+"\n"), 0o755); err != nil {
+	script := "#!/bin/sh\n" + "[ \"${1:-}\" = --warm ] && exit 0\n" + body + "\n"
+	if err := os.WriteFile(filepath.Join(dir, "curl"), []byte(script), 0o755); err != nil {
 		t.Fatal(err)
 	}
+	warmCurlGuard(t, filepath.Join(dir, "curl"))
 	t.Setenv("PATH", dir+":"+os.Getenv("PATH"))
+}
+
+// warmCurlGuard warms a guard-carrying stub: one run through the --warm guard,
+// in an isolated HOME with empty stdin and its output discarded. The guard
+// exits 0 before the body, so any other status means the warm reached the body
+// — a broken guard, which is the failure this helper exists to make impossible.
+func warmCurlGuard(t *testing.T, path string) {
+	t.Helper()
+	cmd := exec.Command(path, "--warm")
+	cmd.Env = append(os.Environ(), "HOME="+t.TempDir())
+	cmd.Stdin = strings.NewReader("")
+	cmd.Stdout, cmd.Stderr = io.Discard, io.Discard
+	if err := cmd.Run(); err != nil {
+		t.Fatalf("warm %s: %v", path, err)
+	}
 }
 
 // gatewayProfile writes one gateway profile with no saved model.

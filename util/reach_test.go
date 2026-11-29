@@ -177,19 +177,44 @@ func TestWhyUnreachableConnectsOnlyWhenCurlDoesNotSay(t *testing.T) {
 }
 
 // reachCurl puts a curl on PATH that logs its arguments and environment and
-// then runs body.
+// then runs body. The guard on the stub's first line and the warm through it
+// pay macOS's first-exec scan outside every probe bound (#1126; warmCurl names
+// the mechanism, #875, #891): the guard exits before the recorder preamble, so
+// the warm leaves no request record, and a body that blocks — `exec sleep 30` —
+// cannot hold the warm, which is the shape warmCurl's contract cannot warm.
+// The real probe never passes --warm, so its argv and record are unchanged.
 func reachCurl(t *testing.T, body string) string {
 	t.Helper()
 	dir := t.TempDir()
 	script := "#!/bin/sh\n" +
+		"[ \"${1:-}\" = --warm ] && exit 0\n" +
 		"printf 'PROXY=%s\\n' \"${HTTPS_PROXY-<unset>}\" >> '" + dir + "/request'\n" +
 		"for a do printf 'ARG=%s\\n' \"$a\"; done >> '" + dir + "/request'\n" +
 		"cat >> '" + dir + "/request'\n" + body + "\n"
 	if err := os.WriteFile(filepath.Join(dir, "curl"), []byte(script), 0o755); err != nil {
 		t.Fatal(err)
 	}
+	warmCurlGuard(t, dir)
 	t.Setenv("PATH", dir+":"+os.Getenv("PATH"))
 	return dir
+}
+
+// warmCurlGuard warms a guard-carrying stub (reachCurl): one run through its
+// --warm guard, in an isolated HOME with empty stdin and its output discarded.
+// The guard exits 0 before the recorder preamble, so any other status means
+// the warm reached the body — a broken guard, the failure this makes
+// impossible. Unlike warmCurl it needs no request-record cleanup and tolerates
+// a body that never exits on its own, because a warm never reaches the body.
+func warmCurlGuard(t *testing.T, dir string) {
+	t.Helper()
+	path := filepath.Join(dir, "curl")
+	cmd := exec.Command(path, "--warm")
+	cmd.Env = append(os.Environ(), "HOME="+t.TempDir())
+	cmd.Stdin = strings.NewReader("")
+	cmd.Stdout, cmd.Stderr = io.Discard, io.Discard
+	if err := cmd.Run(); err != nil {
+		t.Fatalf("warm %s: %v", path, err)
+	}
 }
 
 // reachCurlScript puts a curl on PATH whose script is exactly body: no argv
