@@ -136,6 +136,9 @@ func TestRunNamesARefusedGatewayTheSameWithAndWithoutATerminal(t *testing.T) {
 		if n := strings.Count(out, cause); n != 1 {
 			t.Fatalf("terminal=%v: the reach cause appears %d times, want once:\n%s", terminal, n, out)
 		}
+		if !strings.Contains(out, "Check the route: ccmorph doctor gw260") || !strings.Contains(out, "Log: ") {
+			t.Fatalf("terminal=%v: the failure must keep its route check and log:\n%s", terminal, out)
+		}
 		if strings.Contains(out, "network") || strings.Contains(out, "did not answer") || strings.Contains(out, "Checking") {
 			t.Fatalf("terminal=%v: a refused port is not a network problem and needs no wait:\n%s", terminal, out)
 		}
