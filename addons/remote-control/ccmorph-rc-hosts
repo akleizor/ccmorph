@@ -116,18 +116,19 @@ from datetime import datetime
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
-# the edge-name rule lives beside this script, however it was loaded (test,
-# install, exec) -- and naming a file must not load the launcher (#845: a
-# partial install's reload must survive).
-sys.path.insert(0, str(HERE))
-from rc_route import edge_name, proc_started, safe_part  # noqa: E402
+# The core that owns the edge rules, found the way this add-on finds every other
+# installed ccmorph file -- and naming a file must not load the launcher (#845: a
+# partial install's reload must survive), which asking a separate program keeps
+# true however this script was loaded (test, install, exec).
+CORE = Path(os.environ.get("CCMORPH_LIB_DIR") or
+            HERE.parent.parent / "lib").parent / "libexec" / "ccmorph-core"
 STATE_ROOT = Path(os.environ.get("CCMORPH_STATE_DIR") or
                   Path(os.environ.get("XDG_CONFIG_HOME") or Path.home() / ".config") / "ccmorph")
 LOGS = STATE_ROOT / "profiles" / ".rc-bridge" / "logs"
 EDGES = STATE_ROOT / "profiles" / ".rc-bridge" / "edges"
 INFERENCE = STATE_ROOT / "profiles" / ".rc-bridge" / "inference"   # ccmorph-rc reads the same file
 WANTED = STATE_ROOT / "profiles" / ".rc-bridge" / "inference-wanted"   # the inference= value last applied, as written
-SWITCH_WORD = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]*")   # a profile word, as rc_route reads one
+SWITCH_WORD = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]*")   # a profile word, as ccmorph-rc reads one
 SESSION_WORDS = INFERENCE.parent / "sessions"      # one session's own word: ccmorph-rc --switch --session
 # {"routes": what parse() hosts, "overrides": the tier. pins, "supervisor": who
 # wrote it}: the answer this supervisor alone can give, written at every config
@@ -138,6 +139,105 @@ SESSION_WORDS = INFERENCE.parent / "sessions"      # one session's own word: ccm
 # before login) leaves the file, so it also carries the writer's identity and
 # `ccmorph doctor` believes it only while that exact process runs (#926).
 HOSTED = STATE_ROOT / "profiles" / ".rc-bridge" / "hosted.json"
+
+
+# How this script asks the core, spelled in each of the two commands. They share
+# no Python: naming a file must not load the other script (#845, and the import
+# that rule replaced). What they share is the core itself -- the rules below are
+# one implementation in Go, asked by word -- so the two wrappers cannot drift the
+# way two copies of a rule did.
+RAISE = object()   # core_line's default `absent`: no answer the caller can use
+
+
+class CoreUnavailable(OSError):
+    """`ccmorph-core util` could not be asked, or answered something no caller can
+    read. It is an OSError because every caller of a rule below already treats an
+    unreadable edge as "not up" through that class (#845): a partial or broken
+    install answers the question it can, never a traceback out of a tick."""
+
+
+def core_line(verb, *args, **kw):
+    """The single line `ccmorph-core util <verb> <args...>` prints, or `absent`
+    (default: raise) when the verb exits non-zero without a usage error.
+
+    The edge-naming, process-start and edge-serving rules all live in the Go core
+    (agentproxy/edgeroute.go), which the launcher, the supervisor and the proxy's
+    own fallback note already follow. This add-on asked them of a hand-written
+    copy beside it (rc_route.py), and two copies of one rule drift: the Python
+    copy gave a pid of 0 or less no start, the Go one read macOS's kern.proc.pid
+    for pid 0 and answered with the kernel's own mark. It asks the owner now, as
+    #555 made the installer ask the core for the completion scan.
+
+    `stdin` is the one operand argv cannot carry: a route is any word a person may
+    write into rc-hosts, and a NUL or a lone surrogate in one must still get a
+    name rather than raise where the Python copy answered (#846: a route nothing
+    could name escaped the supervisor's tick). It is sent as bytes, surrogates
+    passed through, so the core reads back exactly what was written.
+
+    Exit 2 is a wrong call, never an answer: it raises whatever `absent` says.
+    `absent` may itself be None -- "no start to name" is proc_started's answer,
+    not a failure -- so the default is the RAISE sentinel, never None.
+    (**kw, not a keyword-only parameter: the 3.8 floor this add-on declares takes
+    `*args` before one, but spelling it out keeps the floor guard's job simple.)
+    """
+    absent = kw.pop("absent", RAISE)
+    stdin = kw.pop("stdin", None)
+    assert not kw, kw
+    try:
+        done = subprocess.run([str(CORE), "util", verb, *(str(a) for a in args)],
+                              input=b"" if stdin is None else stdin.encode("utf-8", "surrogatepass"),
+                              stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=30)
+    except (OSError, ValueError, subprocess.SubprocessError) as e:
+        raise CoreUnavailable("{} util {}: {}".format(CORE, verb, e))
+    if done.returncode == 0:
+        return done.stdout.decode("utf-8", "surrogatepass").rstrip("\n")
+    if done.returncode == 2 or absent is RAISE:
+        raise CoreUnavailable("{} util {} exited {}: {}".format(
+            CORE, verb, done.returncode,
+            done.stderr.decode("utf-8", "replace").strip() or "no answer"))
+    return absent
+
+
+def edge_name(route):
+    """The route as the file-name part of its edge's log and state file -- the one
+    rule both scripts name edges by. A valid profile name keeps its name WHOLE (a
+    rule that renames `gw_eu` moves a record already on disk, blinding a restarted
+    supervisor to its live edge); every other route is cleaned and carries a
+    sha256 digest of the whole route, so no two share one file (#846). The core
+    owns it (agentproxy edgeName)."""
+    return core_line("rc-edge-name", stdin=route)
+
+
+def safe_part(value):
+    """Any token as one file-name part: every run of characters a path segment
+    cannot hold becomes a single dash (the core's safePart). Folder log names have
+    always cleaned this way; the edge's names did not, so `route=gw/eu` opened its
+    log inside a directory nothing creates and its FileNotFoundError escaped the
+    supervisor's tick, which launchd restarted into the same crash (#846)."""
+    return core_line("rc-safe-part", stdin=value)
+
+
+def proc_started(pid):
+    """When the process at `pid` started, exactly enough that no later process the
+    OS gives the same number can share it (#595, #926); None when no process runs
+    there or this OS has no exact start (the core's procStarted, which is
+    util.ProcStartToken: /proc/<pid>/stat on Linux, kern.proc.pid on macOS)."""
+    return core_line("rc-proc-started", pid, absent=None) or None
+
+
+def switch_edge(edges):
+    """The shared edge `ccmorph-rc <profile> --switch` hands a profile to: (how
+    many edges under `edges` serve, that edge's record with its "started" added --
+    or None unless exactly one serves and its start can be read). --switch, the
+    supervisor and the fallback note all ask this one rule (agentproxy
+    switchEdge), so the note can never name a switch that lands elsewhere. The
+    count is always an answer, so it is always the first line: a caller that had
+    to tell "no record" from "no answer" by the exit status would read a broken
+    core as "no edges serve" and wait forever for one."""
+    lines = core_line("rc-switch-edge", edges).splitlines()
+    if not lines or not lines[0].isdigit():
+        raise CoreUnavailable("{} util rc-switch-edge: no count in {!r}".format(CORE, lines))
+    return int(lines[0]), (json.loads(lines[1]) if len(lines) > 1 else None)
 
 
 _unread_edges: set[str] = set()   # routes whose edge read failed and was logged
@@ -2459,17 +2559,11 @@ class Switcher:
 
     def edge(self):
         """(how many shared edges serve, the one --switch would hand to or None):
-        ccmorph-rc's switch_edge -- the rule --switch counts with -- over edge_ready."""
-        def serving(f: Path) -> dict | None:
-            if not edge_ready(f.stem):
-                return None
-            try:
-                rec = json.loads(f.read_text())
-                int(rec["pid"])
-                return rec
-            except (OSError, ValueError, KeyError, TypeError):
-                return None
-        return rc_module().switch_edge(EDGES, serving)
+        the core's switch_edge -- the rule --switch counts with. It used to run
+        over edge_ready, which is the same rule reached by loading the launcher;
+        the count and the record are the core's own now, so the supervisor and
+        --switch cannot disagree about which edge is the one (#595)."""
+        return switch_edge(EDGES)
 
     def held(self, word: str, edge) -> bool:
         """Whether the live edge's proxy holds `word`'s endpoint (ccmorph-rc hand_held)."""

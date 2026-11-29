@@ -61,9 +61,20 @@ func truncate(s string, n int) string {
 }
 
 // procStarted is when the process at pid started, exactly enough that no later
-// process the OS gives the same number can share it, spelled as ccmorph-rc's
-// proc_started spells it ("darwin:<sec>.<usec>", "<boot id>:<ticks>").
+// process the OS gives the same number can share it, spelled as the Remote
+// Control add-on spells it ("darwin:<sec>.<usec>", "<boot id>:<ticks>").
+//
+// A number no process can hold has no start, the way proc.Probe answers Gone
+// for one: on macOS `kern.proc.pid` with pid 0 describes the kernel itself and
+// returned a mark for it, so a record naming pid 0 — one written before a pid
+// was known, or a truncated one read as 0 — compared equal to that mark on
+// every later read and passed for a live edge's identity. The add-on's own
+// copy of this rule refused pid <= 0 and the Go rule did not; the refusal is
+// the right one and is now the only one (#595: identity is pid and start).
 func procStarted(pid int) (string, bool) {
+	if pid <= 0 {
+		return "", false
+	}
 	tok, ok := util.ProcStartToken(pid)
 	if !ok {
 		return "", false

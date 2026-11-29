@@ -808,7 +808,8 @@ func (l *launcher) doctor(name string, verbose bool) int {
 
 // hostedSupervisor is the identity a supervisor stamps into hosted.json since
 // #926: the pid it wrote the record from, and that process's start mark
-// exactly as the record's writer spelled it (rc_route.proc_started). Both
+// exactly as the record's writer spelled it (`ccmorph-core util
+// rc-proc-started`, which is agentproxy procStarted). Both
 // halves together are the identity — the OS hands a dead process's number to a
 // later one, which answers to the pid alone (#206).
 type hostedSupervisor struct {

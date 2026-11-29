@@ -1,6 +1,7 @@
 """ccmorph-rc-hosts: config parsing and the relaunch policy."""
 import json
 import os
+import subprocess
 import threading
 import time
 import types
@@ -9,7 +10,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from support import (HANG_TIMEOUT, _ScriptedTime, load_script, needs_loopback,
+from support import (HANG_TIMEOUT, ScriptedPopen, _ScriptedTime, load_script, needs_loopback,
                      port_outside_the_ephemeral_pool, proxy_took)
 
 SCRIPT = Path(__file__).resolve().parent.parent / "addons" / "remote-control" / "ccmorph-rc-hosts"
@@ -20,11 +21,18 @@ def load():
 
 
 def rc_start_mark(pid):
-    """rc_route.proc_started, loaded by path: the stamp's own reader, so this
-    test can name the mark it expects on the tree before #926, where rc-hosts
-    does not re-export it -- the regression must fail on the published record,
-    never on an AttributeError in its own fixture."""
-    return load_script(SCRIPT.parent / "rc_route.py", "rc_route").proc_started(pid)
+    """The core's own `util rc-proc-started`, run as a command: the stamp's owner,
+    so this test can name the mark it expects on the tree before #926, where
+    rc-hosts does not re-export it -- the regression must fail on the published
+    record, never on an AttributeError in its own fixture. The script's own
+    proc_started() asks this same command; running it here keeps the fixture
+    independent of the script under test."""
+    core = Path(__file__).resolve().parents[1] / "libexec" / "ccmorph-core"
+    if not core.exists():
+        pytest.skip(f"{core} is not built: run `make shim` first")
+    done = subprocess.run([str(core), "util", "rc-proc-started", str(pid)],
+                          capture_output=True, text=True, timeout=HANG_TIMEOUT)
+    return done.stdout.rstrip("\n") if done.returncode == 0 else None
 
 
 @pytest.fixture(autouse=True)
@@ -748,12 +756,65 @@ def run_main(m, monkeypatch, tmp_path, cfg, start, sleep=None,
     switch bring-up before any Host.start created LOGS (issue #596).
     `profile_tiers` answers for `ccmorph get <route> --json`'s tier map.
     `exits=False` lets main() return its own exit code instead: a tick that
-    asks for a clean stop (the SIGTERM handler) ends the loop and returns."""
+    asks for a clean stop (the SIGTERM handler) ends the loop and returns.
+
+    `switch_edge` and the launcher's `live_edge` are stubbed over the same
+    records `edge_ready` answers for. Both rules live in the Go core now
+    (`ccmorph-core util rc-switch-edge` and `rc-route-edge`, agentproxy
+    switchEdge and routeEdge), and each reads a real pid, a real listening port
+    and a real CA file; a scripted main() writes none of those, so the answers
+    they would give come from the same place its `edge_ready` does -- the edge
+    records `_live_edge` left on disk, each with the start a test pinned."""
     monkeypatch.setattr(m, "LOGS", tmp_path / "logs")
     monkeypatch.setattr(m, "read_profile_tiers", profile_tiers, raising=False)
     if logs:
         (tmp_path / "logs").mkdir(exist_ok=True)
     monkeypatch.setattr(m, "edge_ready", edge_ready)
+
+    def records():
+        """(file name, record) for every readable edge on disk, each record with a
+        start: a test that pinned one keeps it, and the rest get one per pid, as
+        the core would read for a process that is up. The file name is the edge's
+        route, as edge_name spelled it."""
+        found = []
+        for f in sorted(Path(m.EDGES).glob("*.json")) if Path(m.EDGES).is_dir() else ():
+            try:
+                rec = json.loads(f.read_text())
+                int(rec["pid"])
+            except (OSError, ValueError, KeyError, TypeError):
+                continue
+            found.append((f.stem, dict(rec, started=rec.get("started", "start-{}".format(rec["pid"])))))
+        return found
+
+    def switch_edge(edges):
+        live = [r for r in records() if edge_ready(r[0])]
+        return (1, live[0][1]) if len(live) == 1 else (len(live), None)
+    monkeypatch.setattr(m, "switch_edge", switch_edge)
+
+    def live_edge(route):
+        """The route's OWN edge, by the name the core files it under -- the rule
+        the supervisor reaches through rc.inference_word, which asks whether an
+        edge really answers for that profile before it names "route" (#595). A
+        profile with no edge of its own gets None, however many others serve.
+
+        It does not consult this run's `edge_ready`: the supervisor's edge_ready
+        is built ON this rule (it is the launcher's live_edge), so a test that
+        keeps the real one would send the two round each other forever."""
+        name = m.edge_name(route)
+        return next((rec for stem, rec in records() if stem == name), None)
+
+    # Patched on the launcher the supervisor itself loads, when it loads one:
+    # rc_module() reads HERE, and a test of a partial install moves HERE to a
+    # directory with no launcher in it (#845). Loading one here to patch would
+    # raise that test's own FileNotFoundError before main() could handle it, and
+    # fill the cache with the module the later, repaired tick must load fresh.
+    real_rc_module = m.rc_module
+    def rc_module():
+        module = real_rc_module()
+        if getattr(module, "live_edge", None) is not live_edge:
+            module.live_edge = live_edge
+        return module
+    monkeypatch.setattr(m, "rc_module", rc_module)
     monkeypatch.setattr(m.Host, "start", start)
     if sleep is None:
         ticks = [0]
@@ -923,7 +984,7 @@ def test_host_stdin_stays_open(tmp_path, monkeypatch):
     def popen(cmd, **kw):
         seen.update(kw); return P()
     monkeypatch.setattr(m.Host, "ensure_repo", lambda self: None)   # argv test: git is separate
-    monkeypatch.setattr(m.subprocess, "Popen", popen)
+    monkeypatch.setattr(m, "subprocess", ScriptedPopen(m.subprocess, popen))
     monkeypatch.setattr(m, "LOGS", tmp_path)
     m.Host(str(tmp_path), "profile").start()
     assert seen["stdin"] is m.subprocess.PIPE
@@ -940,7 +1001,7 @@ def test_a_started_host_logs_nowhere_under_the_users_config(tmp_path, monkeypatc
     monkeypatch.setenv("XDG_CONFIG_HOME", str(home / ".config"))
     m = load()
     monkeypatch.setattr(m.Host, "ensure_repo", lambda self: None)   # argv test: git is separate
-    monkeypatch.setattr(m.subprocess, "Popen", lambda cmd, **kw: FakeProc())
+    monkeypatch.setattr(m, "subprocess", ScriptedPopen(m.subprocess, lambda cmd, **kw: FakeProc()))
     (tmp_path / "repo").mkdir()
     m.Host(str(tmp_path / "repo"), "gw").start()
     # parents, not Path.is_relative_to: that is 3.9+, and CI runs this suite on 3.8.
@@ -955,7 +1016,7 @@ def test_session_args_reach_ccmorph_rc_after_a_separator(tmp_path, monkeypatch):
         pid = 1
         def poll(self): return None
     monkeypatch.setattr(m.Host, "ensure_repo", lambda self: None)   # argv test: git is separate
-    monkeypatch.setattr(m.subprocess, "Popen", lambda cmd, **kw: seen.setdefault("cmd", cmd) and P())
+    monkeypatch.setattr(m, "subprocess", ScriptedPopen(m.subprocess, lambda cmd, **kw: seen.setdefault("cmd", cmd) and P()))
     monkeypatch.setattr(m, "LOGS", tmp_path)
     m.Host(str(tmp_path), "profile", ("--session-id", "session_01X")).start()
     assert seen["cmd"][-5:-1] == ["profile", "--", "--session-id", "session_01X"]
@@ -1373,7 +1434,7 @@ def test_a_folder_with_a_live_host_is_not_duplicated(tmp_path, monkeypatch):
     assert h.live_pointer_pid() == me
     started = []
     monkeypatch.setattr(m.Host, "ensure_repo", lambda self: None)   # argv test: git is separate
-    monkeypatch.setattr(m.subprocess, "Popen", lambda *a, **k: started.append(1) or FakeProc())
+    monkeypatch.setattr(m, "subprocess", ScriptedPopen(m.subprocess, lambda *a, **k: started.append(1) or FakeProc()))
     h.start()
     assert not started and h.proc is None        # refused to duplicate
     proj.joinpath("bridge-pointer.json").write_text(m.json.dumps({"pid": 999999}))
@@ -1525,10 +1586,10 @@ def test_the_profile_tiers_are_read_from_ccmorph_get(monkeypatch):
     def run(cmd, **kw):
         seen.append(cmd)
         return SimpleNamespace(returncode=0, stdout='{"profile": "gw", "tiers": {"haiku": "x"}}')
-    monkeypatch.setattr(m.subprocess, "run", run)
+    monkeypatch.setattr(m, "subprocess", ScriptedPopen(m.subprocess, run=run))
     assert m.read_profile_tiers("gw") == {"haiku": "x"}
     assert seen[0][1:] == ["cli", "get", "gw", "--json"]
-    monkeypatch.setattr(m.subprocess, "run", lambda cmd, **kw: SimpleNamespace(returncode=1, stdout=""))
+    monkeypatch.setattr(m, "subprocess", ScriptedPopen(m.subprocess, run=lambda cmd, **kw: SimpleNamespace(returncode=1, stdout="")))
     assert m.read_profile_tiers("gw") is None
 
 
@@ -1666,7 +1727,7 @@ def test_a_host_carries_its_tier_into_the_child_environment(tmp_path, monkeypatc
     if ambient_opus is not None:
         monkeypatch.setenv("ANTHROPIC_DEFAULT_OPUS_MODEL", ambient_opus)
     monkeypatch.setattr(m.Host, "ensure_repo", lambda self: None)   # argv test: git is separate
-    monkeypatch.setattr(m.subprocess, "Popen", lambda cmd, **kw: seen.update(kw) or P())
+    monkeypatch.setattr(m, "subprocess", ScriptedPopen(m.subprocess, lambda cmd, **kw: seen.update(kw) or P()))
     m.Host(str(tmp_path), "gateway", tiers={"fable": "gpt-6-astra"}).start()
     assert seen["env"]["ANTHROPIC_DEFAULT_FABLE_MODEL"] == "gpt-6-astra"   # configured beats the parent
     if ambient_opus is None:
@@ -1689,7 +1750,7 @@ def test_permission_mode_reaches_spawned_sessions(tmp_path, monkeypatch):
         pid = 1
         def poll(self): return None
     monkeypatch.setattr(m.Host, "ensure_repo", lambda self: None)   # argv test: git is separate
-    monkeypatch.setattr(m.subprocess, "Popen", lambda cmd, **kw: seen.update(cmd=cmd) or P())
+    monkeypatch.setattr(m, "subprocess", ScriptedPopen(m.subprocess, lambda cmd, **kw: seen.update(cmd=cmd) or P()))
     m.Host(str(tmp_path), "gateway", permission="bypassPermissions").start()
     assert "--permission-mode=bypassPermissions" in seen["cmd"]
 
@@ -1836,7 +1897,7 @@ def test_the_permission_flag_goes_after_the_separator(tmp_path, monkeypatch):
         pid = 1
         def poll(self): return None
     monkeypatch.setattr(m.Host, "ensure_repo", lambda self: None)   # argv test: git is separate
-    monkeypatch.setattr(m.subprocess, "Popen", lambda cmd, **kw: seen.update(cmd=cmd) or P())
+    monkeypatch.setattr(m, "subprocess", ScriptedPopen(m.subprocess, lambda cmd, **kw: seen.update(cmd=cmd) or P()))
 
     m.Host(str(tmp_path), "gateway", permission="bypassPermissions").start()
     cmd = seen["cmd"]
@@ -1867,7 +1928,7 @@ def test_a_worktree_host_keeps_a_debug_log(tmp_path, monkeypatch):
         pid = 1
         def poll(self): return None
     monkeypatch.setattr(m.Host, "ensure_repo", lambda self: None)
-    monkeypatch.setattr(m.subprocess, "Popen", lambda cmd, **kw: seen.update(cmd=cmd) or P())
+    monkeypatch.setattr(m, "subprocess", ScriptedPopen(m.subprocess, lambda cmd, **kw: seen.update(cmd=cmd) or P()))
 
     m.Host(str(tmp_path), "gateway").start()
     cmd = seen["cmd"]
@@ -1901,8 +1962,8 @@ def test_a_retired_conversation_has_its_host_deleted(tmp_path, monkeypatch):
         def profile_env(p): return {"CLAUDE_CONFIG_DIR": "/x/acct"}
 
     monkeypatch.setattr(m, "rc_module", lambda: FakeRc)
-    monkeypatch.setattr(m.subprocess, "run", lambda *a, **k: type(
-        "R", (), {"stdout": '{"claudeAiOauth": {"accessToken": "tok"}}'})())
+    monkeypatch.setattr(m, "subprocess", ScriptedPopen(m.subprocess, run=lambda *a, **k: type(
+        "R", (), {"stdout": '{"claudeAiOauth": {"accessToken": "tok"}}'})()))
 
     class Resp:
         def __enter__(self): return self
@@ -2037,7 +2098,7 @@ def test_a_live_edge_from_a_previous_supervisor_is_reused(tmp_path, monkeypatch,
             **({} if recorded is None else {"tiers": recorded})}
     monkeypatch.setattr(m, "edge_ready", lambda route: live)
     monkeypatch.setattr(m, "is_our_edge", lambda pid, route: True)
-    monkeypatch.setattr(m.subprocess, "Popen", lambda *a, **k: (_ for _ in ()).throw(AssertionError("started")))
+    monkeypatch.setattr(m, "subprocess", ScriptedPopen(m.subprocess, lambda *a, **k: (_ for _ in ()).throw(AssertionError("started"))))
     kills = []
     monkeypatch.setattr(m.os, "kill", lambda pid, sig: kills.append((pid, sig)))
     e.start()
@@ -2054,7 +2115,7 @@ def test_a_record_naming_a_pid_that_is_not_an_edge_is_left_alone(tmp_path, monke
     monkeypatch.setattr(m, "edge_ready", lambda route: {"pid": 4242, "port": 1, "ca": "x",
                                                         "upstream": "u", "tiers": {"fable": "old-model"}})
     monkeypatch.setattr(m, "is_our_edge", lambda pid, route: False)
-    monkeypatch.setattr(m.subprocess, "Popen", lambda *a, **k: (_ for _ in ()).throw(AssertionError("started")))
+    monkeypatch.setattr(m, "subprocess", ScriptedPopen(m.subprocess, lambda *a, **k: (_ for _ in ()).throw(AssertionError("started"))))
     kills = []
     monkeypatch.setattr(m.os, "kill", lambda pid, sig: kills.append((pid, sig)))
     e = m.Host(str(tmp_path), "gw", tiers={"fable": "new-model"})
@@ -2070,7 +2131,7 @@ def test_an_edge_on_a_fresh_state_dir_makes_the_bridge_dir_and_starts(tmp_path, 
     every folder host, each gated on edge readiness, waited with it (issue #419)."""
     m = load()
     monkeypatch.setattr(m.Host, "ensure_repo", lambda self: None)   # argv test: git is separate
-    monkeypatch.setattr(m.subprocess, "Popen", lambda cmd, **kw: FakeProc())
+    monkeypatch.setattr(m, "subprocess", ScriptedPopen(m.subprocess, lambda cmd, **kw: FakeProc()))
     e = m.Host(str(m.EDGES.parent), "gw")        # the folder main() gives an edge
     e.edge = True
     e.start()
@@ -2091,9 +2152,9 @@ def test_only_this_routes_own_edge_process_is_signalled(monkeypatch, command, ou
     """A record's pid can be recycled by anything, so the signal waits for the
     process to say, in its own argv, that it is this route's `--edge` run."""
     m = load()
-    monkeypatch.setattr(m.subprocess, "run", lambda *a, **k: type("R", (), {"stdout": command})())
+    monkeypatch.setattr(m, "subprocess", ScriptedPopen(m.subprocess, run=lambda *a, **k: type("R", (), {"stdout": command})()))
     assert m.is_our_edge(4242, "gw") is ours
-    monkeypatch.setattr(m.subprocess, "run", lambda *a, **k: (_ for _ in ()).throw(OSError("no ps")))
+    monkeypatch.setattr(m, "subprocess", ScriptedPopen(m.subprocess, run=lambda *a, **k: (_ for _ in ()).throw(OSError("no ps"))))
     assert m.is_our_edge(4242, "gw") is False   # no verdict without the lookup
 
 
@@ -2113,7 +2174,7 @@ def test_a_created_edge_leaves_no_git_repo_in_the_state_dir(tmp_path, monkeypatc
     real_popen = m.subprocess.Popen
     def popen(cmd, **kw):          # ensure_repo's git runs for real through run(); only
         return real_popen(cmd, **kw) if cmd[0] == "git" else FakeProc()   # the spawn is faked
-    monkeypatch.setattr(m.subprocess, "Popen", popen)
+    monkeypatch.setattr(m, "subprocess", ScriptedPopen(m.subprocess, popen))
     e.start()
     assert e.proc is not None                          # the edge started ...
     assert not (m.EDGES.parent / ".git").exists()      # ... without a repo in the state dir
@@ -2133,7 +2194,7 @@ def test_a_slashed_route_gets_a_cleaned_edge_log_and_survives_the_tick(tmp_path,
     (tmp_path / "a").mkdir()
     # the real Host.start, with only the spawn faked: the open() that raised is
     # the one this tick runs, and main() must outlive it.
-    monkeypatch.setattr(m.subprocess, "Popen", lambda cmd, **kw: FakeProc())
+    monkeypatch.setattr(m, "subprocess", ScriptedPopen(m.subprocess, lambda cmd, **kw: FakeProc()))
     run_main(m, monkeypatch, tmp_path, cfg, m.Host.start, edge_ready=lambda route: False)
     assert "started via gw/eu" in capsys.readouterr().out
     logs = sorted(p.name for p in (tmp_path / "logs").glob("edge-*.log"))
@@ -2160,7 +2221,7 @@ def test_two_routes_that_clean_alike_open_their_own_edge_logs(tmp_path, monkeypa
         if "--edge" in cmd:
             logs.append(Path(kw["stdout"].name))
         return FakeProc()
-    monkeypatch.setattr(m.subprocess, "Popen", spawn)
+    monkeypatch.setattr(m, "subprocess", ScriptedPopen(m.subprocess, spawn))
     run_main(m, monkeypatch, tmp_path, cfg, m.Host.start, edge_ready=lambda route: False)
     assert len(logs) == 2 and len(set(logs)) == 2       # one log per edge, never one shared log
     assert all(p.parent == tmp_path / "logs" for p in logs)   # both directly under LOGS
@@ -2177,7 +2238,7 @@ def test_a_second_route_pushed_onto_an_owned_edge_name_is_refused_in_the_log(tmp
     cfg.write_text(f"route=first\n{tmp_path}/a\n{tmp_path}/b route=second\n")
     for d in "ab":
         (tmp_path / d).mkdir()
-    monkeypatch.setattr(m.subprocess, "Popen", lambda cmd, **kw: FakeProc())
+    monkeypatch.setattr(m, "subprocess", ScriptedPopen(m.subprocess, lambda cmd, **kw: FakeProc()))
     run_main(m, monkeypatch, tmp_path, cfg, m.Host.start, edge_ready=lambda route: False)
     out = capsys.readouterr().out
     assert "refused" in out and "one-name" in out and "second" in out
@@ -2222,7 +2283,7 @@ def test_routes_that_differ_only_by_letter_case_run_one_edge(tmp_path, monkeypat
     cfg.write_text(f"route=gw\n{tmp_path}/a\n{tmp_path}/b\n{tmp_path}/c route=GW\n")
     for d in "abc":
         (tmp_path / d).mkdir()
-    monkeypatch.setattr(m.subprocess, "Popen", lambda cmd, **kw: FakeProc())
+    monkeypatch.setattr(m, "subprocess", ScriptedPopen(m.subprocess, lambda cmd, **kw: FakeProc()))
     run_main(m, monkeypatch, tmp_path, cfg, _recording_start(m, started))
     assert [r for r, edge, _ in started if edge] == ["gw"]       # one edge, the owner
     assert not [f for f, edge, _ in started if not edge and f.endswith("/c")]
@@ -2244,7 +2305,7 @@ def test_a_running_edge_keeps_its_name_when_a_case_twin_arrives_with_more_folder
     cfg.write_text(f"route=gw\n{tmp_path}/a\n")
     for d in "abc":
         (tmp_path / d).mkdir()
-    monkeypatch.setattr(m.subprocess, "Popen", lambda cmd, **kw: FakeProc())
+    monkeypatch.setattr(m, "subprocess", ScriptedPopen(m.subprocess, lambda cmd, **kw: FakeProc()))
     ticks = [0]
     def sleep(_):
         ticks[0] += 1
@@ -2279,7 +2340,7 @@ def test_a_route_spelled_as_another_routes_cleaned_name_gets_its_own_edge_log(tm
         if "--edge" in cmd:
             logs.append(Path(kw["stdout"].name))
         return FakeProc()
-    monkeypatch.setattr(m.subprocess, "Popen", spawn)
+    monkeypatch.setattr(m, "subprocess", ScriptedPopen(m.subprocess, spawn))
     run_main(m, monkeypatch, tmp_path, cfg, m.Host.start, edge_ready=lambda route: False)
     assert len(logs) == 2 and len(set(logs)) == 2       # a name of its own, never the first's
     assert all(p.parent == tmp_path / "logs" for p in logs)
@@ -3064,7 +3125,7 @@ def test_a_repo_host_restart_keeps_its_session_debug_logs(tmp_path, monkeypatch)
     logs.mkdir()
     monkeypatch.setattr(m, "LOGS", logs)
     monkeypatch.setattr(m.Host, "ensure_repo", lambda self: None)
-    monkeypatch.setattr(m.subprocess, "Popen", lambda cmd, **kw: FakeProc())
+    monkeypatch.setattr(m, "subprocess", ScriptedPopen(m.subprocess, lambda cmd, **kw: FakeProc()))
     repo = tmp_path / "repo"
     repo.mkdir()
     h = m.Host(str(repo), "gw")
@@ -3088,7 +3149,7 @@ def test_a_repo_host_rotates_an_oversized_debug_log_at_start(tmp_path, monkeypat
     logs.mkdir()
     monkeypatch.setattr(m, "LOGS", logs)
     monkeypatch.setattr(m.Host, "ensure_repo", lambda self: None)
-    monkeypatch.setattr(m.subprocess, "Popen", lambda cmd, **kw: FakeProc())
+    monkeypatch.setattr(m, "subprocess", ScriptedPopen(m.subprocess, lambda cmd, **kw: FakeProc()))
     repo = tmp_path / "repo"
     repo.mkdir()
     h = m.Host(str(repo), "gw")
@@ -3124,7 +3185,7 @@ def test_a_pinned_host_does_not_rotate_its_debug_log_into_a_leftover(tmp_path, m
     logs = tmp_path / "logs"
     logs.mkdir()
     monkeypatch.setattr(m, "LOGS", logs)
-    monkeypatch.setattr(m.subprocess, "Popen", lambda cmd, **kw: FakeProc())
+    monkeypatch.setattr(m, "subprocess", ScriptedPopen(m.subprocess, lambda cmd, **kw: FakeProc()))
     repo = tmp_path / "repo"
     repo.mkdir()
     h = m.Host(str(repo), "gw", ("--session-id", "session_01X"))
@@ -3222,7 +3283,12 @@ def _ps_table(monkeypatch, m, table, code=0, argv=None):
     `pid=,command=` read gives each line a pid, as ps does: its own leading one,
     else 1000 plus the line's index; a `-o command=` read gets the lines as
     written. proc_argv() answers from `argv` ({pid: [arguments]}) and None for
-    any other pid, so no test reads a real process's argv by a made-up pid."""
+    any other pid, so no test reads a real process's argv by a made-up pid.
+
+    Scripted onto this script's own `subprocess`: the edge rules are read by
+    running `ccmorph-core util rc-*`, which ScriptedPopen passes to the core --
+    a subprocess.run this `ps` stand-in has no answer for (#555, and the rules
+    the add-on used to keep its own copy of)."""
     import subprocess
     numbered = "".join(
         (line if not line.strip() or line.split()[0].isdigit() else f"{1000 + i} {line}") + "\n"
@@ -3232,7 +3298,8 @@ def _ps_table(monkeypatch, m, table, code=0, argv=None):
         out = numbered if any("pid=" in str(c) for c in cmd) else table
         return subprocess.CompletedProcess(cmd, code, stdout=out, stderr="")
 
-    monkeypatch.setattr(m.subprocess, "run", run)
+    monkeypatch.setattr(m, "subprocess",
+                        ScriptedPopen(m.subprocess, run=run))
     monkeypatch.setattr(m, "proc_argv", lambda pid: list((argv or {}).get(pid, [])) or None,
                         raising=False)
 
@@ -3281,10 +3348,10 @@ def test_process_table_keeps_rows_whole_and_refuses_a_failed_ps(monkeypatch):
     assert m.process_table() is None          # a nonzero exit is unread, partial rows or not
     _ps_table(monkeypatch, m, "")
     assert m.process_table() is None
-    monkeypatch.setattr(m.subprocess, "run", lambda cmd, **kw: subprocess.CompletedProcess(
-        cmd, 0, stdout="/usr/bin/vim x\n", stderr=""))
+    monkeypatch.setattr(m, "subprocess", ScriptedPopen(m.subprocess, run=lambda cmd, **kw: subprocess.CompletedProcess(
+        cmd, 0, stdout="/usr/bin/vim x\n", stderr="")))
     assert m.process_table() is None          # a line with no pid in front is not the table asked for
-    monkeypatch.setattr(m.subprocess, "run", lambda cmd, **kw: (_ for _ in ()).throw(OSError("no ps")))
+    monkeypatch.setattr(m, "subprocess", ScriptedPopen(m.subprocess, run=lambda cmd, **kw: (_ for _ in ()).throw(OSError("no ps"))))
     assert m.process_table() is None
 
 
@@ -3494,7 +3561,7 @@ def test_a_switch_log_handed_to_a_child_outlives_the_sweep_and_then_ages_out(tmp
         children.append(os.fdopen(os.dup(kw["stderr"].fileno()), "a"))   # the child's stderr
         return FakeProc()
 
-    monkeypatch.setattr(m.subprocess, "Popen", popen)
+    monkeypatch.setattr(m, "subprocess", ScriptedPopen(m.subprocess, popen))
     for _ in range(2):
         if launched:
             m.start_switch("ds")
@@ -3532,7 +3599,7 @@ def test_main_stamps_the_switch_log_it_hands_a_bring_up(tmp_path, monkeypatch):
     before = os.stat(switch).st_mtime - 2 * 86400     # inside the week: the boot sweep keeps it
     os.utime(switch, (before, before))
     popens = []
-    monkeypatch.setattr(m.subprocess, "Popen", lambda cmd, **kw: popens.append((cmd, kw)) or FakeProc())
+    monkeypatch.setattr(m, "subprocess", ScriptedPopen(m.subprocess, lambda cmd, **kw: popens.append((cmd, kw)) or FakeProc()))
 
     def start(self):
         self.proc, self.started = FakeProc(), m.time.time()
@@ -4094,8 +4161,8 @@ def test_a_failed_ps_leaves_the_records_for_the_next_check(tmp_path, monkeypatch
     logs.mkdir()
     monkeypatch.setattr(m, "LOGS", logs)
     table = "/x/claude --session-id cse_01LIVE --sdk-url wss://x\n"
-    monkeypatch.setattr(m.subprocess, "run", lambda cmd, **kw: subprocess.CompletedProcess(
-        cmd, 1, stdout=table, stderr="ps: partial"))
+    monkeypatch.setattr(m, "subprocess", ScriptedPopen(m.subprocess, run=lambda cmd, **kw: subprocess.CompletedProcess(
+        cmd, 1, stdout=table, stderr="ps: partial")))
     hosts = _running_host(m, tmp_path / "repo", [time.time()])
     old = logs / "bridge-transcript-cse_01OLD.jsonl"
     old.write_text("x")
@@ -4169,14 +4236,26 @@ def test_a_script_row_running_a_shell_keeps_no_dead_record(tmp_path, monkeypatch
     assert all(f.exists() for f in own)
 
 
-def _spaced_install(tmp_path):
+def _spaced_install(tmp_path, lib_dir=None):
     """The add-on loaded from a copy under a path with spaces, beside ccmorph-rc
-    and the modules it imports, so HERE and rc_module() both read that path."""
+    so HERE and rc_module() both read that path.
+
+    `lib_dir` is the CCMORPH_LIB_DIR the test set: the real core is linked into
+    its libexec, because the add-on asks that binary for the edge rules now and
+    a path with spaces is exactly what this file is about -- a core the add-on
+    cannot run would answer every rule "not up" and hide the thing under test."""
     import shutil
     here = tmp_path / "Application Support" / "cc morph" / "remote-control"
     here.mkdir(parents=True)
-    for name in ("ccmorph-rc-hosts", "ccmorph-rc", "rc_route.py"):
+    for name in ("ccmorph-rc-hosts", "ccmorph-rc"):
         shutil.copy(SCRIPT.parent / name, here / name)
+    if lib_dir is not None:
+        libexec = Path(lib_dir).parent / "libexec"
+        libexec.mkdir(parents=True, exist_ok=True)
+        real = SCRIPT.parent.parent.parent / "libexec" / "ccmorph-core"
+        if not real.exists():
+            pytest.skip("the core is not built; run `make shim`")
+        (libexec / "ccmorph-core").symlink_to(real)
     return load_script(here / "ccmorph-rc-hosts", "rc_hosts")
 
 
@@ -4190,8 +4269,9 @@ def test_the_periodic_sweep_reads_a_live_pin_and_adapter_under_a_path_with_space
     their aged records and log were unlinked while the processes still wrote
     them. The rows the supervisor's own commands make are matched by their whole
     start. The pin here is in no config, so only its ps row can hold it."""
-    monkeypatch.setenv("CCMORPH_LIB_DIR", str(tmp_path / "lib dir" / "lib"))
-    m = _spaced_install(tmp_path)
+    lib = tmp_path / "lib dir" / "lib"
+    monkeypatch.setenv("CCMORPH_LIB_DIR", str(lib))
+    m = _spaced_install(tmp_path, lib)
     logs = tmp_path / "logs"
     logs.mkdir()
     monkeypatch.setattr(m, "LOGS", logs)
@@ -4223,7 +4303,7 @@ def test_a_pinned_host_start_removes_its_stale_bridge_transcript(tmp_path, monke
     logs = tmp_path / "logs"
     logs.mkdir()
     monkeypatch.setattr(m, "LOGS", logs)
-    monkeypatch.setattr(m.subprocess, "Popen", lambda cmd, **kw: FakeProc())
+    monkeypatch.setattr(m, "subprocess", ScriptedPopen(m.subprocess, lambda cmd, **kw: FakeProc()))
     repo = tmp_path / "repo"
     repo.mkdir()
     mine = logs / "bridge-transcript-session_01X.jsonl"
@@ -4699,7 +4779,7 @@ def test_a_lost_login_counts_only_when_this_run_of_the_host_wrote_it(tmp_path, m
     logs.mkdir()
     monkeypatch.setattr(m, "LOGS", logs)
     monkeypatch.setattr(m.Host, "ensure_repo", lambda self: None)
-    monkeypatch.setattr(m.subprocess, "Popen", lambda cmd, **kw: FakeProc())
+    monkeypatch.setattr(m, "subprocess", ScriptedPopen(m.subprocess, lambda cmd, **kw: FakeProc()))
     repo = tmp_path / "repo"
     repo.mkdir()
     h = m.Host(str(repo), "gw")
@@ -4727,7 +4807,7 @@ def test_a_failure_line_is_detected_however_much_output_follows_it(tmp_path, mon
     logs.mkdir()
     monkeypatch.setattr(m, "LOGS", logs)
     monkeypatch.setattr(m.Host, "ensure_repo", lambda self: None)
-    monkeypatch.setattr(m.subprocess, "Popen", lambda cmd, **kw: FakeProc())
+    monkeypatch.setattr(m, "subprocess", ScriptedPopen(m.subprocess, lambda cmd, **kw: FakeProc()))
     repo = tmp_path / "repo"
     repo.mkdir()
     h = m.Host(str(repo), "gw")
@@ -4752,7 +4832,7 @@ def test_a_failure_line_the_writer_had_not_finished_is_still_detected(tmp_path, 
     logs.mkdir()
     monkeypatch.setattr(m, "LOGS", logs)
     monkeypatch.setattr(m.Host, "ensure_repo", lambda self: None)
-    monkeypatch.setattr(m.subprocess, "Popen", lambda cmd, **kw: FakeProc())
+    monkeypatch.setattr(m, "subprocess", ScriptedPopen(m.subprocess, lambda cmd, **kw: FakeProc()))
     repo = tmp_path / "repo"
     repo.mkdir()
     h = m.Host(str(repo), "gw")
@@ -4779,7 +4859,7 @@ def test_a_rejected_route_key_is_not_a_lost_account_login(tmp_path, monkeypatch,
     logs.mkdir()
     monkeypatch.setattr(m, "LOGS", logs)
     monkeypatch.setattr(m.Host, "ensure_repo", lambda self: None)
-    monkeypatch.setattr(m.subprocess, "Popen", lambda cmd, **kw: FakeProc())
+    monkeypatch.setattr(m, "subprocess", ScriptedPopen(m.subprocess, lambda cmd, **kw: FakeProc()))
     repo = tmp_path / "repo"
     repo.mkdir()
     h = m.Host(str(repo), "gw")
@@ -4798,7 +4878,7 @@ def test_a_debug_log_truncated_after_start_is_read_from_its_start(tmp_path, monk
     logs.mkdir()
     monkeypatch.setattr(m, "LOGS", logs)
     monkeypatch.setattr(m.Host, "ensure_repo", lambda self: None)
-    monkeypatch.setattr(m.subprocess, "Popen", lambda cmd, **kw: FakeProc())
+    monkeypatch.setattr(m, "subprocess", ScriptedPopen(m.subprocess, lambda cmd, **kw: FakeProc()))
     repo = tmp_path / "repo"
     repo.mkdir()
     h = m.Host(str(repo), "gw")
@@ -4823,7 +4903,7 @@ def test_a_capped_log_regrown_past_its_old_position_is_read_from_its_head_issue_
     monkeypatch.setattr(m, "LOGS", logs)
     monkeypatch.setattr(m, "LOG_CAP", 4_000)
     monkeypatch.setattr(m.Host, "ensure_repo", lambda self: None)
-    monkeypatch.setattr(m.subprocess, "Popen", lambda cmd, **kw: FakeProc())
+    monkeypatch.setattr(m, "subprocess", ScriptedPopen(m.subprocess, lambda cmd, **kw: FakeProc()))
     repo = tmp_path / "repo"
     repo.mkdir()
     h = m.Host(str(repo), "gw")
@@ -4927,7 +5007,7 @@ def _orphan_host(tmp_path, monkeypatch, dies_on, reused_by=""):
 
     monkeypatch.setattr(m.os, "kill", kill)
     monkeypatch.setattr(m, "time", _ScriptedTime(m.time, None, lambda seconds: None))
-    monkeypatch.setattr(m.subprocess, "run", run)
+    monkeypatch.setattr(m, "subprocess", ScriptedPopen(m.subprocess, run=run))
     monkeypatch.setattr(h, "live_pointer_pid", lambda: 4242 if state[0] != "gone" else None)
     monkeypatch.setattr(m, "proc_argv", lambda pid: None)   # the text decides: no real pid 4242's argv
     h.debugfile.write_text("[bridge:token] No OAuth token available for refresh (failure 1/3)\n")
@@ -5084,7 +5164,7 @@ def _login_refresh(monkeypatch):
 
         def wait(self, timeout=None):
             return self.returncode
-    monkeypatch.setattr(m.subprocess, "Popen", Proc)
+    monkeypatch.setattr(m, "subprocess", ScriptedPopen(m.subprocess, Proc))
     return m, left, reads, runs
 
 
@@ -5212,7 +5292,7 @@ def test_a_ps_that_cannot_show_the_live_orphan_does_not_record_a_stop(
     def silent(*cmd, **opts):
         return subprocess.CompletedProcess(cmd, returncode, stdout="", stderr="ps: unreadable")
 
-    monkeypatch.setattr(m.subprocess, "run", silent)
+    monkeypatch.setattr(m, "subprocess", ScriptedPopen(m.subprocess, run=silent))
     first = m.restart_logged_out({repo: h}, clock[0])
     second = m.restart_logged_out({repo: h}, clock[0] + m.RECOVER_EVERY)
     assert (first, second) == ([], [])
@@ -5275,7 +5355,24 @@ def _switcher(m, monkeypatch, tmp_path):
     monkeypatch.setattr(m, "account_name", lambda: "alex")
     monkeypatch.setattr(m, "edge_ready", lambda r: {"pid": live[r]} if r in live else None)
     monkeypatch.setattr(rc, "live_edge", lambda r: {"pid": live[r]} if r in live else None)
-    monkeypatch.setattr(rc.rc_route, "proc_started", lambda pid: started.get(pid))
+    monkeypatch.setattr(rc, "proc_started", lambda pid: started.get(pid))
+
+    def switch_edge(edges):
+        """The core's rule over this fixture's edges: how many serve, and the one
+        --switch hands to with its start, when exactly one does and its start can
+        be read. The rule itself lives in the Go core now (agentproxy switchEdge,
+        `ccmorph-core util rc-switch-edge`), which reads real pids and real ports;
+        these edges are numbers in a dict, so the fixture answers for them here
+        exactly as it already answers for edge_ready and live_edge above."""
+        if len(live) != 1:
+            return len(live), None
+        pid = next(iter(live.values()))
+        start = started.get(pid)
+        if start is None:
+            return 1, None
+        return 1, {"pid": pid, "port": 8080, "started": start}
+    monkeypatch.setattr(m, "switch_edge", switch_edge)
+    monkeypatch.setattr(rc, "switch_edge", switch_edge)
     monkeypatch.setattr(rc, "_listening", lambda upstream: True)
     monkeypatch.setattr(rc, "get_tiers", lambda p: {})
     took = proxy_took(rc)
@@ -5296,7 +5393,7 @@ def _switcher(m, monkeypatch, tmp_path):
         child.started = started.get(child.edge)   # the edge --switch would hand to at this moment
         children.append(child)
         return child
-    monkeypatch.setattr(m.subprocess, "Popen", popen)
+    monkeypatch.setattr(m, "subprocess", ScriptedPopen(m.subprocess, popen))
     def finish(child, rc_=0):
         if rc_ == 0:
             word = "route" if child.word in live else child.word
@@ -5545,12 +5642,12 @@ def test_a_profile_is_brought_up_once_its_edge_is_live_and_the_outcome_is_logged
     (tmp_path / "a").mkdir()
     cfg.write_text(f"route=gateway\ninference=oli\n{tmp_path}/a\n")
     _account(m, monkeypatch)
-    monkeypatch.setattr(m.rc_module().rc_route, "proc_started", lambda pid: f"start-{pid}")
+    monkeypatch.setattr(m.rc_module(), "proc_started", lambda pid: f"start-{pid}")
     order, fires = [], []
     def popen(cmd, **kw):
         fires.append(cmd[-2])
         return FakeProc(rc=0)
-    monkeypatch.setattr(m.subprocess, "Popen", popen)
+    monkeypatch.setattr(m, "subprocess", ScriptedPopen(m.subprocess, popen))
     def start(self):
         self.proc, self.started = FakeProc(), 0.0
         order.append("edge" if self.edge else self.folder)
@@ -5574,13 +5671,13 @@ def test_a_failed_bring_up_retries_until_it_lands(tmp_path, monkeypatch, capsys)
     cfg.write_text("route=gateway\ninference=oli\n")
     _account(m, monkeypatch)
     _live_edge(m, "gateway", 500)
-    monkeypatch.setattr(m.rc_module().rc_route, "proc_started", lambda pid: f"start-{pid}")
+    monkeypatch.setattr(m.rc_module(), "proc_started", lambda pid: f"start-{pid}")
     children = iter([FakeProc(rc=1), FakeProc(rc=0)])          # first attempt dies, the retry lands
     fires = []
     def popen(cmd, **kw):
         fires.append(cmd[-2])
         return next(children, FakeProc())
-    monkeypatch.setattr(m.subprocess, "Popen", popen)
+    monkeypatch.setattr(m, "subprocess", ScriptedPopen(m.subprocess, popen))
     def start(self):
         self.proc, self.started = FakeProc(), 0.0
     clock, ticks = [0.0], [0]
@@ -5616,7 +5713,7 @@ def test_a_reload_overrules_a_manual_switch_only_when_its_own_target_moved(
     cfg = tmp_path / "rc-hosts"
     cfg.write_text("route=gateway\n")
     _account(m, monkeypatch)
-    monkeypatch.setattr(m.subprocess, "Popen", lambda cmd, **kw: FakeProc())   # a re-hand of oli waits
+    monkeypatch.setattr(m, "subprocess", ScriptedPopen(m.subprocess, lambda cmd, **kw: FakeProc()))   # a re-hand of oli waits
     words = []
     real_write = m.rc_module().write_inference
     def spy(word, path):
@@ -6000,7 +6097,7 @@ def test_a_config_reload_never_dies_on_account_resolution(tmp_path, monkeypatch,
     cfg = tmp_path / "rc-hosts"
     cfg.write_text(f"route=gateway\n{repo}\n{mapping}\n")
     popens = []
-    monkeypatch.setattr(m.subprocess, "Popen", lambda cmd, **kw: popens.append(cmd) or FakeProc())
+    monkeypatch.setattr(m, "subprocess", ScriptedPopen(m.subprocess, lambda cmd, **kw: popens.append(cmd) or FakeProc()))
 
     def start(self):
         self.proc, self.started = FakeProc(), m.time.time()
@@ -6128,8 +6225,8 @@ def test_two_account_profiles_still_retry_the_login_refresh(tmp_path, monkeypatc
         return {"expiresAt": 1_300_000.0, "refreshToken": "refresh"}   # 300 s left
     monkeypatch.setattr(m, "account_login", login)
     runs = []
-    monkeypatch.setattr(m.subprocess, "Popen", lambda *a, **kw: runs.append(a) or pytest.fail(
-        "no refresh turn can run without a nameable account"))
+    monkeypatch.setattr(m, "subprocess", ScriptedPopen(m.subprocess, lambda *a, **kw: runs.append(a) or pytest.fail(
+        "no refresh turn can run without a nameable account")))
     clock = m.Clock()
     m.keep_login_fresh(clock, 0.0)
     out = capsys.readouterr().out
@@ -6204,7 +6301,7 @@ def test_a_first_config_with_inference_creates_its_switch_log(tmp_path, monkeypa
     cfg = tmp_path / "rc-hosts"
     cfg.write_text(f"route=gateway\n{repo}\ninference=oli\n")
     popens = []
-    monkeypatch.setattr(m.subprocess, "Popen", lambda cmd, **kw: popens.append(cmd) or FakeProc())
+    monkeypatch.setattr(m, "subprocess", ScriptedPopen(m.subprocess, lambda cmd, **kw: popens.append(cmd) or FakeProc()))
 
     def start(self):
         self.proc, self.started = FakeProc(), m.time.time()
@@ -6328,8 +6425,7 @@ def test_a_missing_switch_launcher_does_not_take_the_supervisor_down(tmp_path, m
         ticks[0] += 1
         if ticks[0] == 3:                          # the launcher returns after two more ticks
             monkeypatch.setattr(m, "HERE", real_here)
-            monkeypatch.setattr(m.subprocess, "Popen",
-                                lambda cmd, **kw: popens.append(cmd) or FakeProc())
+            monkeypatch.setattr(m, "subprocess", ScriptedPopen(m.subprocess, lambda cmd, **kw: popens.append(cmd) or FakeProc()))
             monkeypatch.setattr(m, "edge_ready", lambda route: True)   # the fake edge, now readable
         if ticks[0] > 5:
             raise SystemExit
@@ -6377,8 +6473,7 @@ def test_a_missing_switch_launcher_at_bring_up_is_logged_and_retried(tmp_path, m
         if ticks[0] == 3:                          # the launcher returns after two more tries
             refused_mtime.append(os.stat(switch).st_mtime)
             monkeypatch.setattr(m, "HERE", real_here)
-            monkeypatch.setattr(m.subprocess, "Popen",
-                                lambda cmd, **kw: popens.append(cmd) or FakeProc())
+            monkeypatch.setattr(m, "subprocess", ScriptedPopen(m.subprocess, lambda cmd, **kw: popens.append(cmd) or FakeProc()))
         if ticks[0] > 5:
             raise SystemExit
 
@@ -6418,7 +6513,7 @@ def test_a_read_only_bridge_does_not_end_the_tick_at_host_start(tmp_path, monkey
     monkeypatch.setattr(m, "read_profile_tiers", lambda route: {}, raising=False)
     monkeypatch.setattr(m, "BACKOFF_MIN", 0)       # every tick may retry, no clock to wait on
     popens = []
-    monkeypatch.setattr(m.subprocess, "Popen", lambda cmd, **kw: popens.append(cmd) or FakeProc())
+    monkeypatch.setattr(m, "subprocess", ScriptedPopen(m.subprocess, lambda cmd, **kw: popens.append(cmd) or FakeProc()))
     ticks = [0]
     def sleep(_):
         ticks[0] += 1
@@ -6471,7 +6566,7 @@ def test_an_unreadable_profile_conf_does_not_take_the_supervisor_down(tmp_path, 
     cfg = tmp_path / "rc-hosts"
     cfg.write_text(f"route=gateway\n{repo}\ninference=acct\n")
     popens = []
-    monkeypatch.setattr(m.subprocess, "Popen", lambda cmd, **kw: popens.append(cmd) or FakeProc())
+    monkeypatch.setattr(m, "subprocess", ScriptedPopen(m.subprocess, lambda cmd, **kw: popens.append(cmd) or FakeProc()))
 
     def start(self):
         self.proc, self.started = FakeProc(), m.time.time()

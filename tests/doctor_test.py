@@ -1267,11 +1267,16 @@ def rc_state(hosts=RC_HOSTS, tiers=None, route="demo", supervisor=None):
 
 
 def rc_start_mark(pid):
-    """rc_route.proc_started, loaded by path: the stamp's own reader, so a fixture
-    builds the same record on the tree before #926, where rc-hosts does not
-    re-export it -- the regression must fail on what doctor prints, never on a
-    fixture that could not build its case."""
-    return load_script(RC_HOSTS_SCRIPT.parent / "rc_route.py", "rc_route").proc_started(pid)
+    """The core's own `util rc-proc-started`, run as a command: the stamp's owner,
+    so a fixture builds the same record on the tree before #926, where rc-hosts
+    does not re-export it -- the regression must fail on what doctor prints, never
+    on a fixture that could not build its case."""
+    core = ROOT / "libexec" / "ccmorph-core"
+    if not core.exists():
+        pytest.skip(f"{core} is not built: run `make shim` first")
+    done = subprocess.run([str(core), "util", "rc-proc-started", str(pid)],
+                          capture_output=True, text=True, timeout=HANG_TIMEOUT)
+    return done.stdout.rstrip("\n") if done.returncode == 0 else None
 
 
 def a_gone_supervisor():

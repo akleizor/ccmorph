@@ -36,6 +36,21 @@ func init() {
 	}
 }
 
+// Register adds verbs this package cannot reach itself. `util` sits above
+// `profile`, `ctxwindow` and `settingscompose` and below `agentproxy`, which
+// imports it, so a rule agentproxy owns cannot be spelled here without copying
+// it. cmd/ccmorph-core, which imports both, registers those words instead: the
+// rule keeps its one home and `util <verb>` keeps its one verb surface (ADR
+// 0001). A name already taken is a programming error and panics at start-up.
+func Register(more map[string]func(args []string, in io.Reader, out, errw io.Writer) int) {
+	for name, v := range more {
+		if verbs[name] != nil {
+			panic("util: verb " + name + " is registered twice")
+		}
+		verbs[name] = v
+	}
+}
+
 // Main runs `util <verb> args...` and returns its exit status.
 func Main(args []string, in io.Reader, out, errw io.Writer) int {
 	if len(args) == 0 || verbs[args[0]] == nil {
