@@ -12121,9 +12121,9 @@ test_inspect_names_masking_for_every_profile() {
   # name the switch that changes it. GH-1080: the words give the state its
   # context -- Claude Code's own behaviour, and only the profile's own
   # endpoint sees them -- instead of alarming on first contact.
-  assert_contains "$actual" "Claude Code's own behaviour: only the endpoint above sees them" \
-    'the off line must say whose behaviour off is and who sees them' || rc=1
-  assert_contains "$actual" 'env.CCMORPH_MASK=1 sends them as placeholders' \
+  assert_contains "$actual" "Claude Code's usual behaviour: ccmorph does not mask secrets in requests" \
+    'the off line must say that ccmorph does not mask secrets' || rc=1
+  assert_contains "$actual" 'env.CCMORPH_MASK=1 replaces secrets with placeholders' \
     'the off line must say what masking is and how to turn it on' || rc=1
   actual=$(ccmorph inspect gw) || { rm -rf "$test_home"; return 1; }
   assert_contains "$actual" 'masking    on' \

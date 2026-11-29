@@ -161,10 +161,8 @@ func (l *launcher) inspect(args []string) int {
 	case maskable && maskBad:
 		grid(10, "masking", "env.CCMORPH_MASK="+maskVal+"  "+l.dim+"— a launch refuses this value (must be 1 or 0)"+l.reset)
 	case maskable:
-		// GH-1080: the bare "secrets reach the endpoint as they are" alarmed
-		// without context; the row now says this is Claude Code's own
-		// behaviour and which endpoint sees them — the one named above.
-		grid(10, "masking", "off  "+l.dim+"— Claude Code's own behaviour: only the endpoint above sees them; env.CCMORPH_MASK=1 sends them as placeholders"+l.reset)
+		// Describe what is sent, not which processes on the route can see it.
+		grid(10, "masking", "off  "+l.dim+"— Claude Code's usual behaviour: ccmorph does not mask secrets in requests; env.CCMORPH_MASK=1 replaces secrets with placeholders"+l.reset)
 	case maskOn:
 		grid(10, "masking", "env.CCMORPH_MASK="+maskVal+"  "+l.dim+"— not available on this route, nothing is masked"+l.reset)
 	default:

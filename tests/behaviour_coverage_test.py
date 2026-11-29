@@ -906,13 +906,13 @@ def test_inspect_protocol_row_reads_at_first_contact_gh_1080(box):
 
 def test_inspect_masking_off_reads_at_first_contact_gh_1080(box):
     # GH-1080: "secrets reach the endpoint as they are" alarmed with no
-    # context; the row says whose behaviour off is and which endpoint sees
-    # them — the one named above the row.
+    # context; name what ccmorph leaves unmasked without making claims about
+    # which processes can read requests along a route.
     seed(box)
     out = box.run('inspect', 'gw')
     assert out.returncode == 0, out.stderr
-    assert "Claude Code's own behaviour: only the endpoint above sees them" in out.stdout, out.stdout
-    assert 'env.CCMORPH_MASK=1 sends them as placeholders' in out.stdout, out.stdout
+    assert "Claude Code's usual behaviour: ccmorph does not mask secrets in requests" in out.stdout, out.stdout
+    assert 'env.CCMORPH_MASK=1 replaces secrets with placeholders' in out.stdout, out.stdout
 
 
 def test_inspect_shows_a_profile_whose_conf_fails_validation_gh_113(box):
