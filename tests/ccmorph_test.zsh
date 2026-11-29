@@ -3596,6 +3596,86 @@ test_add_never_asks_how_to_reach_the_endpoint() {
   return $rc
 }
 
+# GH-1082: add takes one name, and a leading option or the `--` separator
+# before it used to be swallowed as the name, so the refusal blamed the word
+# after it (`apikey`, `fl16`) instead of the word that was misused. Both must
+# exit 1 before provisioning state; other refusals keep their statuses.
+test_add_refusals_name_the_misused_word_gh_1082() {
+  local test_home rc=0 out st
+  test_home=$(mktemp -d)
+  setup_home "$test_home"
+  local -x CCMORPH_STATE_DIR="$test_home/fresh-state"
+  source "$CCMORPH_SOURCE"
+
+  out=$(ccmorph add --type apikey fl10 2>&1); st=$?
+  (( st == 1 )) || {
+    print -u2 -- "add --type apikey fl10 must exit 1 (exit $st: $out)"
+    rc=1
+  }
+  assert_contains "$out" "unknown option '--type'" \
+    'the refusal must name the option that took the name slot' || rc=1
+  assert_not_contains "$out" 'apikey' \
+    'the refusal must not blame the option value for the eaten name slot' || rc=1
+  assert_contains "$out" 'usage: ccmorph add <profile>' \
+    'the refusal must keep the usage line' || rc=1
+
+  out=$(ccmorph add -- fl16 2>&1); st=$?
+  (( st == 1 )) || {
+    print -u2 -- "add -- fl16 must exit 1 (exit $st: $out)"
+    rc=1
+  }
+  assert_contains "$out" "unexpected argument '--'" \
+    'the refusal must name the separator, not the name it pushed out' || rc=1
+  assert_not_contains "$out" 'fl16' \
+    'the refusal must not blame the name the separator pushed out' || rc=1
+  assert_contains "$out" 'usage: ccmorph add <profile>' \
+    'the separator refusal must keep the usage line' || rc=1
+
+  out=$(ccmorph add --type apikey 2>&1); st=$?
+  (( st == 1 )) || {
+    print -u2 -- "add --type apikey must exit 1 (exit $st: $out)"
+    rc=1
+  }
+  assert_contains "$out" "unknown option '--type'" \
+    'the option is still the mistake when there is no name' || rc=1
+
+  [[ ! -e "$CCMORPH_STATE_DIR" ]] || {
+    print -u2 -- 'a misused add option or separator must not provision state'
+    rc=1
+  }
+
+  # The other refusal paths keep their own status and words.
+  local name
+  for name in --type -x; do
+    out=$(ccmorph add "$name" 2>&1); st=$?
+    (( st == 1 )) || {
+      print -u2 -- "add $name must keep its invalid-name exit 1 (exit $st: $out)"
+      rc=1
+    }
+    assert_contains "$out" "invalid profile name '$name'" \
+      'a lone option-shaped name is still the name slot' || rc=1
+    [[ ! -e "$CCMORPH_STATE_DIR" ]] || {
+      print -u2 -- "add $name must not provision state"
+      rc=1
+    }
+  done
+  out=$(ccmorph add a b 2>&1); st=$?
+  (( st == 2 )) || {
+    print -u2 -- "add a b must keep its extra-word exit 2 (exit $st: $out)"
+    rc=1
+  }
+  assert_contains "$out" "unexpected argument 'b'" \
+    'an ordinary extra word is still named' || rc=1
+
+  local -a confs=("$CCMORPH_STATE_DIR"/*.conf(N))
+  (( ! ${#confs} )) || {
+    print -u2 -- 'a refused add must not create a profile'
+    rc=1
+  }
+  rm -rf "$test_home"
+  return $rc
+}
+
 test_add_apikey_preset_fills_endpoint_and_tiers() {
   # A preset is picked by id (or number) and fills the endpoint and the tier
   # models; only the key is asked. Every preset row names six fields.
@@ -13393,6 +13473,7 @@ run_test test_proxy_model_is_bootstrap_fallback
 run_test test_proxy_context_limit_reaches_claude
 # Adapter choice is automatic at launch; add only persists profile credentials.
 run_test test_add_never_asks_how_to_reach_the_endpoint
+run_test test_add_refusals_name_the_misused_word_gh_1082
 run_test test_add_apikey_preset_fills_endpoint_and_tiers
 run_test test_add_apikey_lists_anthropic_first
 run_test test_add_apikey_native_endpoint_skips_adapter

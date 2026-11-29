@@ -77,6 +77,29 @@ def _claims_outside_removed(needles):
             for line in body.splitlines() if any(needle in line.lower() for needle in lowered)]
 
 
+def test_quota_json_row_contract_is_documented_issue_1082():
+    guide = GUIDE.read_text(encoding="utf-8")
+    quota = _flatten(guide.split("`ccmorph quota --json` prints", 1)[1].split("\n\n", 1)[0])
+    assert re.search(r"`plan`, `error`, `spend` and `balance` (?:are|appear) on every row", quota)
+    assert "`null` for missing `spend`" in quota
+    assert "for a gateway profile whose endpoint was probed, `checked`" in quota
+
+
+def test_changelog_records_the_two_fixes_issue_1082():
+    # The notes may move out of Unreleased together when the fix ships.
+    text = CHANGELOG.read_text(encoding="utf-8")
+    sections = re.split(r"^## ", text, flags=re.M)
+    notes = [[line for line in section.splitlines() if line.startswith("- ") and "(#1082)" in line]
+             for section in sections[1:]]
+    bullets = sorted(line for section in notes for line in section)
+    assert len(bullets) == 2, bullets
+    add, quota = bullets
+    assert any(sorted(section) == bullets for section in notes)
+    assert all(word in add for word in ("ccmorph add", "`--type`", "`--`", "status 1")), add
+    assert all(word in quota for word in ("quota --json", "`plan`", "`error`", "`spend`", "`balance`", "every row")), quota
+    assert not re.search(r"\bcloses\s+#1041\b", add + "\n" + quota, re.I)
+
+
 def test_unreleased_has_at_most_one_changed_heading():
     headings = [heading for heading, _ in _sections(_unreleased()) if heading]
     # A release empties Unreleased, so zero is valid; two is the defect.

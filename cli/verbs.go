@@ -24,6 +24,25 @@ func Verb(args []string) int {
 		return 2
 	}
 	if args[0] == "main" {
+		// Reject a malformed add before dispatch provisions state. Help
+		// still wins, and an empty name can still open the interactive prompt.
+		if len(args) >= 3 && args[1] == "add" && !helpAsked(args[2:]) {
+			name := args[2]
+			if len(args) == 3 {
+				if name != "" && !profile.ValidName(name) {
+					return l.badName("add", name)
+				}
+			} else if strings.HasPrefix(name, "-") {
+				// Blame the token that took the name slot, not its extra words.
+				if name == "--" {
+					l.err("unexpected argument '--'")
+				} else {
+					l.err("unknown option '" + name + "'")
+				}
+				l.err("usage: " + usageLine("add"))
+				return 1
+			}
+		}
 		return l.dispatch(args[1:])
 	}
 	return l.verb(args)
