@@ -151,11 +151,15 @@ def test_use_sets_the_default_and_bare_use_reports_it(box):
     # GH-1079: using the profile that is already the default says what happened:
     # nothing changed. The setter's sentence would report a change this run
     # never made; the answer follows hop's established same-target words.
+    active_file = box.state / 'active'
+    st = active_file.stat()
     same = box.run('use', 'tok')
     assert same.returncode == 0, same.stderr
     assert same.stdout == 'Already on tok — nothing changed\n', same.stdout
     assert 'Default set' not in same.stdout
     assert box.active == 'tok'
+    after = active_file.stat()
+    assert (after.st_ino, after.st_mtime_ns) == (st.st_ino, st.st_mtime_ns)
 
 
 def test_use_refuses_an_unknown_or_invalid_profile_and_keeps_the_default(box):
