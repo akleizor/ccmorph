@@ -1019,7 +1019,8 @@ func TestQuotaSpendCountsAResponseInBothStoresOnce(t *testing.T) {
 	}
 	s := spendEntry("gw", "").Spend
 	if s.MonthUSD != 2 || s.MonthTurns != 2 || s.TodayUSD != 2 || s.TodayTurns != 2 {
-		t.Fatalf("a response in both stores was not counted exactly once: %+v", s)
+		t.Fatalf("cause: a response the store holds under two names was counted twice, or a distinct recycled-id turn was folded away. fix: name each row by the response identity its writer and reader share, and dedupe that identity across the flat store and every day folder. observed: month %d turns/$%.2f, today %d turns/$%.2f; want month 2 turns/$2.00, today 2 turns/$2.00",
+			s.MonthTurns, s.MonthUSD, s.TodayTurns, s.TodayUSD)
 	}
 }
 
@@ -1106,7 +1107,8 @@ func TestQuotaSpendCountsDifferentIDLessResponsesApart(t *testing.T) {
 			}
 			s := spendEntry("gw", "").Spend
 			if s.MonthUSD != 3 || s.MonthTurns != 2 || s.MonthTokens != 30 {
-				t.Fatalf("two different id-less responses were not counted apart: %+v", s)
+				t.Fatalf("cause: the reader's id-less key ignores the turn or token-bucket fields that tell two responses apart, so distinct responses collapsed into one. fix: derive the id-less key from the whole decoded receipt, so any field the reader counts keeps two rows distinct. observed: month %d turns, %d tokens, $%.2f; want month 2 turns, 30 tokens, $3.00",
+					s.MonthTurns, s.MonthTokens, s.MonthUSD)
 			}
 		})
 	}
@@ -1185,7 +1187,8 @@ func TestQuotaSpendCountsAFlatRowTheMoveLeavesInPlace(t *testing.T) {
 		"resp_1", "turn_b", "2026-10-18T10:00:00Z", 0.5, time.Date(2026, 10, 18, 12, 0, 0, 0, time.UTC))
 	s := spendEntry("gw", "").Spend
 	if s.MonthUSD != 2 || s.MonthTurns != 2 || s.TodayUSD != 0 || s.TodayTurns != 0 {
-		t.Fatalf("a flat row left by a name collision was not counted: %+v", s)
+		t.Fatalf("cause: the reader skipped a flat row because a day folder held another row under the same name, though the move leaves that flat row in place (a recycled id sharded first, or a filesystem without hardlinks). fix: read the flat store and every day folder and count each response by its identity, never by the basename it happens to share. observed: month %d turns/$%.2f, today %d turns/$%.2f; want month 2 turns/$2.00, today 0 turns/$0.00",
+			s.MonthTurns, s.MonthUSD, s.TodayTurns, s.TodayUSD)
 	}
 }
 
@@ -1203,7 +1206,8 @@ func TestQuotaSpendCountsAResponseInTwoClosedDaysOnce(t *testing.T) {
 		"resp_9", "turn_c", "2026-10-16T09:00:00Z", 1.5, time.Date(2026, 10, 18, 8, 0, 0, 0, time.UTC))
 	s := spendEntry("gw", "").Spend
 	if s.MonthUSD != 1.5 || s.MonthTurns != 1 || s.TodayUSD != 0 || s.TodayTurns != 0 {
-		t.Fatalf("a response in two closed days was not counted exactly once: %+v", s)
+		t.Fatalf("cause: the reader deduped only within one day folder, so a response the move placed in two closed days (mtime day and stamp day) counted twice. fix: dedupe each response's identity across every day folder and the flat store, not inside one folder. observed: month %d turns/$%.2f, today %d turns/$%.2f; want month 1 turn/$1.50, today 0 turns/$0.00",
+			s.MonthTurns, s.MonthUSD, s.TodayTurns, s.TodayUSD)
 	}
 }
 
