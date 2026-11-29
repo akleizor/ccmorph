@@ -662,12 +662,13 @@ setup_home() {
 
   # Default launcher probes are hermetically reachable. Tests for discovery,
   # published metadata, and transport failure replace this stub explicitly. The
-  # route probe (-w) answers with the __CCMORPH_STATUS__ marker doctor's probe
-  # reads, so a hop's pre-close check sees a healthy route.
+  # The status probe (-w) reads a marker; the reachability probe (-D -)
+  # reads a complete HTTP header block.
   printf '%s\n' \
     '#!/bin/sh' \
     'for arg do [ "$arg" = "-w" ] && { printf "__CCMORPH_STATUS__200"; exit 0; }; done' \
     'for arg do case "$arg" in *messages*) printf "200"; exit 0 ;; esac; done' \
+    'for arg do [ "$arg" = -D ] && { printf "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\n\r\n"; exit 0; }; done' \
     'exit 1' \
     > "$HOME/bin/curl"
   chmod +x "$HOME/bin/curl"
@@ -712,6 +713,26 @@ make_fake_curl_status() {
   local f="$HOME/bin/curl"
   { print -r -- '#!/bin/sh'
     print -r -- 'for a do case "$a" in *http_code*) printf "\n__CCMORPH_STATUS__'"$1"'"; exit 0 ;; esac; done'
+    tail -n +2 "$f"; } > "$f.new" && mv "$f.new" "$f"
+  chmod +x "$f"
+  warm_curl_stub
+}
+
+# Answer -D - with complete HTTP headers; leave other curl requests alone.
+# Match curl -f: write the headers even when an HTTP error returns exit 22.
+make_fake_curl_reach() {
+  local code="$1" reason=Rejected rc=22
+  case "$code" in
+    2*) reason=OK rc=0 ;;
+  esac
+  local f="$HOME/bin/curl"
+  { head -n 1 "$f" # the interpreter the installed stub chose; the lines below speak both sh and zsh
+    print -r -- 'for a do'
+    print -r -- '  [ "$a" = -D ] || continue'
+    print -r -- "  printf \"HTTP/1.1 $code $reason\\r\\ncontent-type: application/json\\r\\n\\r\\n\""
+    print -r -- "  printf %s '{\"object\":\"list\",\"data\":[]}'"
+    print -r -- "  exit $rc"
+    print -r -- 'done'
     tail -n +2 "$f"; } > "$f.new" && mv "$f.new" "$f"
   chmod +x "$f"
   warm_curl_stub
@@ -765,6 +786,7 @@ fake_gateway() {
     '# record the invocation so tests can assert on url and auth' \
     'for a do printf "%s\n" "$a" >> "$HOME/curl.args"; done' \
     '[ "${1-}" = -K ] && cat >> "$HOME/curl.args"' \
+    'for a do [ "$a" = -D ] && { printf "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\n\r\n"; printf "{\"object\":\"list\",\"data\":[]}"; exit 0; }; done' \
     'cat <<JSON' \
     '{"object":"list","data":[' \
     '{"id":"zeta-chat","owned_by":"vendor-b","capabilities":{"chat_completion":true}},' \
@@ -4208,6 +4230,8 @@ test_mapped_model_resume_and_hop_keep_servable_identity() {
     > "$HOME/.config/ccmorph/mapped.conf"
   write_curl_mock 'for a do case "$a" in *http_code*) print -r -- __CCMORPH_STATUS__200; exit 0 ;; esac; done
 print -r -- '\''{"has_more":false,"data":[{"id":"gpt-6.1-sol"},{"id":"other-default"}]}'\'''
+  # Keep the model listing fixture separate from the reachability headers.
+  make_fake_curl_reach 200
   source "$CCMORPH_SOURCE"
 
   transcript="$HOME/.claude/projects/project/$session_id.jsonl"
@@ -4750,8 +4774,11 @@ test_hop_refuses_to_end_the_session_when_the_target_cannot_start() {
       ;;
     *)
       if [[ "$cause" == native-rejected ]]; then target=anth; fi
+      # The gateway arm reads the completed 401 header block. The native
+      # arm reads the status marker.
       printf '%s\n' '#!/bin/sh' \
         'for arg do [ "$arg" = "-w" ] && { printf "__CCMORPH_STATUS__401"; exit 0; }; done' \
+        'for a do [ "$a" = -D ] && { printf "HTTP/1.1 401 Unauthorized\r\n\r\n"; exit 22; }; done' \
         'exit 1' > "$HOME/bin/curl"
       ;;
     esac
@@ -4820,6 +4847,296 @@ test_hop_refuses_to_end_the_session_when_the_target_cannot_start() {
     esac
   done
   unset CLAUDE_CODE_SESSION_ID CCMORPH_RELAY_ID
+  rm -rf "$test_home"
+  return $rc
+}
+
+# The status probe succeeds for both arms. The reachability probe stays
+# silent in the dead arm and waits for the release file in the slow arm.
+write_hop_gate_curl() {
+  cat > "$HOME/bin/curl" <<'CURL'
+#!/bin/sh
+url='' shape=body
+[ "$1" = -K ] && cat >/dev/null
+for a in "$@"; do
+  case $a in
+    *http_code*) shape=status ;;
+    -D) shape=reach ;;
+    http://*|https://*) url=$a ;;
+  esac
+done
+reach_200() { printf 'HTTP/1.1 200 OK\r\ncontent-type: application/json\r\n\r\n'; exit 0; }
+case $url in
+  *silent.invalid*)
+    case $shape in
+      status) printf '__CCMORPH_STATUS__200'; exit 0 ;;
+      reach)
+        n=$(cat "$CCMORPH_TEST_GATE_DIR/reach" 2>/dev/null || echo 0)
+        n=$((n + 1)); echo "$n" > "$CCMORPH_TEST_GATE_DIR/reach"
+        [ "${CCMORPH_TEST_GATE}" = dead ] && exec sleep 30
+        [ "$n" -gt 1 ] && reach_200
+        i=0
+        while [ ! -e "$CCMORPH_TEST_GATE_DIR/release" ] && [ "$i" -lt 600 ]; do
+          i=$((i + 1)); sleep 0.01
+        done
+        printf 'HTTP/1.1 200 OK\r\n'
+        awk 'BEGIN {for (i=0; i<90; i++) printf "X-Padding: %1000s\r\n", "x"}'
+        printf '\r\n'; exit 0 ;;
+    esac
+    printf '%s' '{"object":"list","data":[{"id":"target-model"}]}'; exit 0 ;;
+esac
+case $shape in
+  status) printf '__CCMORPH_STATUS__200'; exit 0 ;;
+  reach) reach_200 ;;
+esac
+printf '%s' '{"object":"list","data":[{"id":"target-model"},{"id":"bootstrap-model"}]}'; exit 0
+CURL
+  chmod +x "$HOME/bin/curl"
+  warm_curl_stub
+}
+
+# Seed a conversation and a model the destination lists so the successful
+# hop can verify both are carried.
+hop_gate_setup() { # $1: dead | slow
+  printf '%s\n' 'type=apikey' 'base_url=http://silent.invalid' 'api_key=silent-key' 'model=target-model' \
+    > "$HOME/.config/ccmorph/silent.conf"
+  seed_session_transcript hop-session 'spoken before the hop'
+  printf '%s\n' \
+    '{"type":"assistant","isSidechain":false,"effort":"high","message":{"role":"assistant","model":"target-model","content":[]}}' \
+    >> "$HOME/.claude/projects/p/hop-session.jsonl"
+  export CCMORPH_TEST_GATE="$1" CCMORPH_TEST_GATE_DIR="$HOME/gate"
+  mkdir -p "$CCMORPH_TEST_GATE_DIR"
+  # The wait is the subject, so it is the short one: 3 s to answer, a progress
+  # line after a fifth of a second. Never a longer wait than the product allows.
+  export CCMORPH_REACH_BOUND=3 CCMORPH_REACH_PROGRESS=0.2
+  write_hop_gate_curl
+}
+
+# The stand-in invokes /ccmorph:hop with
+# TERM blocked while hop runs and only logged once it is unblocked, so a TERM
+# cannot race what the test reads afterwards. Its own report is written before
+# it ends anything: its pid, hop's exit status, and whether a switch request
+# exists at the moment hop returns — then it waits for the TERM a cutover sends
+# or the release file the slow arm writes. hop's output goes to $HOME/hop.out,
+# apart from what the launcher prints later: a session that ends on its own is
+# still owed its resume line, and that line is not a hop refusal.
+install_hop_gate_claude() { # $@: the arguments for `ccmorph hop`
+  export CCMORPH_TEST_SOURCE="$CCMORPH_SOURCE"
+  export CCMORPH_TEST_HOP_ARGS="$*"
+  export CCMORPH_TEST_TESTS_DIR="$REPO_ROOT/tests"
+  cat > "$HOME/bin/claude" <<'PY'
+#!/usr/bin/env python3
+import os, signal, subprocess, sys, time
+sys.path.insert(0, os.environ["CCMORPH_TEST_TESTS_DIR"])
+from support import HANG_TIMEOUT
+home, log = os.environ["HOME"], os.environ["CCMORPH_TEST_LOG"]
+def line(text):
+    with open(log, "a") as handle:
+        handle.write(text + "\n")
+argv = sys.argv[1:]
+if "--help" in argv:
+    sys.exit(0)
+line("SELF %d" % os.getpid())
+line("ARG\t" + "\t".join(argv))
+line("CFG=" + os.path.basename(os.environ.get("CLAUDE_CONFIG_DIR", "")))
+line("PROFILE=" + os.environ.get("CCMORPH_PROFILE", "<unset>"))
+hopped = os.path.join(home, "hopped")
+if os.path.exists(hopped):
+    sys.exit(0)  # the pass that resumed the conversation: it only records its argv
+open(hopped, "w").close()
+signal.pthread_sigmask(signal.SIG_BLOCK, {signal.SIGTERM})
+env = dict(os.environ, CLAUDE_CODE_SESSION_ID="hop-session", NO_COLOR="1")
+with open(os.path.join(home, "hop.out"), "wb") as out:
+    ran = subprocess.run(["zsh", "-c", 'source "$1"; shift; ccmorph hop "$@"', "zsh",
+                          os.environ["CCMORPH_TEST_SOURCE"],
+                          *os.environ["CCMORPH_TEST_HOP_ARGS"].split()],
+                         env=env, stdout=out, stderr=subprocess.STDOUT, timeout=HANG_TIMEOUT)
+state = os.path.join(home, ".config/ccmorph")
+queued = any(f.startswith(".reswitch.") for f in os.listdir(state))
+line("HOP %d" % ran.returncode)
+line("RELAY " + ("yes" if queued else "no"))
+line("CONT %d" % os.getpid())
+def ended(*_):
+    line("TERM")
+    os._exit(143)
+signal.signal(signal.SIGTERM, ended)
+signal.pthread_sigmask(signal.SIG_UNBLOCK, {signal.SIGTERM})
+release = os.path.join(home, "release")
+for _ in range(int(HANG_TIMEOUT * 20)):
+    if os.path.exists(release):
+        sys.exit(0)  # the session ends on its own, the way /exit ends one
+    time.sleep(0.05)
+line("NO-TERM")
+sys.exit(0)
+PY
+  chmod +x "$HOME/bin/claude"
+}
+
+# One pass at the stand-in's report, as one space-separated line the caller
+# splits: the pid it started as and the pid still running when hop returned,
+# hop's exit status, whether a switch request existed then, the TERMs and target
+# invocations it counted, and how many times the destination's own request was
+# made. $1 is the log.
+hop_gate_read() {
+  local -a lines=("${(@f)1}")
+  local self='' cont='' hopst='' relay='' line
+  local -i nterm=0 ntarget=0 gate=0
+  for line in "${lines[@]}"; do
+    case "$line" in
+      'SELF '*) self="${line#SELF }" ;;
+      'CONT '*) cont="${line#CONT }" ;;
+      'HOP '*) hopst="${line#HOP }" ;;
+      'RELAY '*) relay="${line#RELAY }" ;;
+      TERM) (( ++nterm )) ;;
+      CFG=silent) (( ++ntarget )) ;;
+    esac
+  done
+  [[ -e "$CCMORPH_TEST_GATE_DIR/reach" ]] && gate="$(<"$CCMORPH_TEST_GATE_DIR/reach")"
+  print -- "$self $cont $hopst $relay $nterm $ntarget $gate"
+}
+
+test_hop_gh1119_silent_gateway_keeps_source() {
+  # Keep the same source process on silence; allow cutover only after a
+  # complete response arrives.
+  local rc=0 test_home out st line last_arg launcher hopout log
+  local -i waited st_status
+  local -a left target_arg gate_fields
+  local -i nterm ntarget gate
+  local self cont hopst relay
+
+  # --- a destination that never answers: the session survives, untouched. ---
+  test_home=$(mktemp -d)
+  setup_home "$test_home"
+  hop_gate_setup dead
+  source "$CCMORPH_SOURCE"
+  install_hop_gate_claude --slash silent
+  : > "$HOME/release" # the stand-in may end itself as soon as it is done reporting
+  _ccm_launch -a proxy >"$test_home/launch.out" 2>&1 &
+  launcher=$!
+  waited=0
+  while ! grep -q '^HOP ' "$CCMORPH_TEST_LOG" 2>/dev/null; do
+    kill -0 "$launcher" 2>/dev/null || {
+      print -u2 -- '[dead] the launch ended before hop came back'; rc=1; break; }
+    (( ++waited < CCMORPH_TEST_HANG_TIMEOUT * 10 )) || {
+      print -u2 -- '[dead] hop never came back from the destination'; rc=1; break; }
+    command sleep 0.1
+  done
+  wait "$launcher"; st_status=$?
+  out="$(<"$test_home/launch.out")"
+  hopout="$(<"$HOME/hop.out")"
+  log="$(<"$CCMORPH_TEST_LOG")"
+  gate_fields=( ${(s: :)$(hop_gate_read "$log")} )
+  self="$gate_fields[1]"; cont="$gate_fields[2]"; hopst="$gate_fields[3]"
+  relay="$gate_fields[4]"; nterm="$gate_fields[5]"; ntarget="$gate_fields[6]"; gate="$gate_fields[7]"
+
+  # The hop is the one that said no, and it said no about the destination's own
+  # request: the record of that request is the proof it was actually asked.
+  assert_contains "$hopout" "not switching to 'silent':" \
+    '[dead] hop must refuse by name' || rc=1
+  assert_contains "$hopout" 'no answer from silent.invalid port 80 after' \
+    '[dead] the refusal must name the cause of the destination silence' || rc=1
+  assert_contains "$hopout" 'This session keeps running.' \
+    '[dead] the refusal must say the session survives' || rc=1
+  assert_contains "$hopout" 'ccmorph doctor silent' \
+    '[dead] the refusal must point at the one command that checks that route' || rc=1
+  assert_contains "$hopout" "Checking 'silent' gateway (up to 3s); Ctrl-C to cancel." \
+    '[dead] a slow destination must not leave the wait silent' || rc=1
+  [[ "$hopout" == *'gateway (up to 3s)'*"not switching to 'silent'"* ]] || {
+    print -u2 -- "[dead] the progress line must come before the refusal: ${(qqq)hopout}"; rc=1; }
+  [[ "$(grep -c 'gateway (up to 3s)' <<< "$hopout")" == 1 ]] || {
+    print -u2 -- "[dead] the wait is announced once: ${(qqq)hopout}"; rc=1; }
+  [[ "$(grep -c 'This session keeps running.' <<< "$hopout")" == 1 ]] || {
+    print -u2 -- "[dead] the survival is said once: ${(qqq)hopout}"; rc=1; }
+  [[ "$(grep -c 'Check the route' <<< "$hopout")" == 1 ]] || {
+    print -u2 -- "[dead] the route check is named once: ${(qqq)hopout}"; rc=1; }
+  [[ "$hopout" != *'Switching'* ]] || {
+    print -u2 -- "[dead] a refused hop must not announce a switch: ${(qqq)hopout}"; rc=1; }
+  # What the session looks like from the inside, read before the stand-in exited.
+  [[ "$hopst" != 0 && -n "$hopst" ]] || {
+    print -u2 -- "[dead] hop must answer nonzero, got '${hopst:-<none>}'"; rc=1; }
+  [[ -n "$self" && "$self" == "$cont" ]] || {
+    print -u2 -- "[dead] the session must still be the same process after the refusal (self='${self}' cont='${cont}')"; rc=1; }
+  [[ "$relay" == no ]] || {
+    print -u2 -- "[dead] a refused hop must queue no switch request, relay=$relay"; rc=1; }
+  (( nterm == 0 )) || {
+    print -u2 -- "[dead] a refused hop must end nothing, TERM seen $nterm time(s)"; rc=1; }
+  (( ntarget == 0 )) || {
+    print -u2 -- "[dead] a refused hop must start no target process, saw $ntarget"; rc=1; }
+  (( gate == 1 )) || {
+    print -u2 -- "[dead] the destination's own request must be asked exactly once, saw $gate"; rc=1; }
+  left=("$HOME"/.config/ccmorph/.reswitch.*(N))
+  (( ${#left} == 0 )) || { print -u2 -- '[dead] no switch request may be left behind'; rc=1; }
+  # The wrapper never entered the switch, so it prints neither half of a failed
+  # one: no resuming line, no undo line, no resume command for a session that
+  # was never ended.
+  assert_not_contains "$out" 'resuming as silent' \
+    '[dead] the relay must never run for a refused hop' || rc=1
+  assert_not_contains "$out" 'did not finish' \
+    '[dead] a hop that refused has no failed switch to report' || rc=1
+  assert_not_contains "$out" 'Resume it there' \
+    '[dead] a session that was never ended is offered no way back' || rc=1
+  (( st_status == 0 )) || {
+    print -u2 -- "[dead] the session must end as one does, not as a failed switch: rc $st_status\n$out"; rc=1; }
+  rm -rf "$test_home"
+
+  # --- a destination that answers late: the wait holds, then it lands. ---
+  test_home=$(mktemp -d)
+  setup_home "$test_home"
+  hop_gate_setup slow
+  source "$CCMORPH_SOURCE"
+  install_hop_gate_claude --slash silent
+  _ccm_launch -a proxy >"$test_home/launch.out" 2>&1 &
+  launcher=$!
+  waited=0
+  while ! grep -q '^1$' "$CCMORPH_TEST_GATE_DIR/reach" 2>/dev/null; do
+    kill -0 "$launcher" 2>/dev/null || {
+      print -u2 -- '[slow] the launch ended before the destination was asked'; rc=1; break; }
+    (( ++waited < CCMORPH_TEST_HANG_TIMEOUT * 10 )) || {
+      print -u2 -- '[slow] the hop never asked the destination its own question'; rc=1; break; }
+    command sleep 0.05
+  done
+  # The answer is outstanding: the source is still running, nothing is queued,
+  # and the session has not been ended. Check those before releasing the answer.
+  log="$(<"$CCMORPH_TEST_LOG")"
+  [[ "$log" != *$'\nTERM'* ]] || { print -u2 -- '[slow] the session was ended while the answer was outstanding'; rc=1; }
+  [[ "$log" != *'HOP '* ]] || {
+    print -u2 -- '[slow] hop returned before the destination answered: the wait did not hold'; rc=1; }
+  left=("$HOME"/.config/ccmorph/.reswitch.*(N))
+  (( ${#left} == 0 )) || { print -u2 -- '[slow] no switch request while the answer is outstanding'; rc=1; }
+  kill -0 "$launcher" 2>/dev/null || { print -u2 -- '[slow] the launch ended while the answer was outstanding'; rc=1; }
+  : > "$CCMORPH_TEST_GATE_DIR/release"
+  : > "$HOME/release"
+  wait "$launcher"; st_status=$?
+  out="$(<"$test_home/launch.out")"
+  hopout="$(<"$HOME/hop.out")"
+  log="$(<"$CCMORPH_TEST_LOG")"
+  gate_fields=( ${(s: :)$(hop_gate_read "$log")} )
+  cont="$gate_fields[2]"; hopst="$gate_fields[3]"; relay="$gate_fields[4]"
+  nterm="$gate_fields[5]"; ntarget="$gate_fields[6]"; gate="$gate_fields[7]"
+
+  assert_contains "$hopout" 'Switching' \
+    '[slow] a destination that answers must be switched to' || rc=1
+  [[ "$hopst" == 0 ]] || { print -u2 -- "[slow] an answering hop must succeed, got '$hopst'"; rc=1; }
+  [[ "$relay" == yes ]] || { print -u2 -- '[slow] an answering hop must queue the switch'; rc=1; }
+  assert_contains "$out" 'resuming as silent' \
+    '[slow] the answered switch must resume on the destination' || rc=1
+  (( nterm == 1 )) || { print -u2 -- "[slow] an answered hop ends the session exactly once, saw $nterm"; rc=1; }
+  (( ntarget == 1 )) || { print -u2 -- "[slow] the resumed session must start once, saw $ntarget"; rc=1; }
+  (( gate == 2 )) || { print -u2 -- "[slow] expect preflight and the unchanged relay launch check, saw $gate request(s)"; rc=1; }
+  target_arg=()
+  for line in "${(@f)log}"; do
+    [[ "$line" == ARG* ]] && target_arg+=("$line")
+  done
+  last_arg="${target_arg[-1]}"
+  assert_contains "$last_arg" $'--resume\thop-session' \
+    '[slow] the answered hop must resume the same conversation' || rc=1
+  assert_contains "$last_arg" $'--model\ttarget-model' \
+    '[slow] the answered hop must carry the model the destination serves' || rc=1
+  assert_contains "$last_arg" $'--effort\thigh' \
+    '[slow] the answered hop must carry the session effort' || rc=1
+  (( st_status == 0 )) || { print -u2 -- "[slow] the resumed session ends its own run: rc $st_status\n$out"; rc=1; }
+  unset CCMORPH_TEST_SOURCE CCMORPH_TEST_HOP_ARGS CCMORPH_TEST_TESTS_DIR
+  unset CCMORPH_TEST_GATE CCMORPH_TEST_GATE_DIR CCMORPH_REACH_BOUND CCMORPH_REACH_PROGRESS
   rm -rf "$test_home"
   return $rc
 }
@@ -13612,6 +13929,7 @@ run_test test_hop_before_the_first_message_starts_a_new_conversation_issue_288
 run_test test_failed_switch_with_no_conversation_does_not_offer_a_resume_issue_288
 run_test test_a_hop_reads_the_catalogue_afresh
 run_test test_hop_refuses_to_end_the_session_when_the_target_cannot_start
+run_test test_hop_gh1119_silent_gateway_keeps_source
 run_test test_hop_refuses_a_key_claude_code_was_told_to_refuse
 run_test test_hop_refuses_to_switch_away_from_a_private_profile
 run_test test_launch_failure_names_the_cause_and_the_doctor_command

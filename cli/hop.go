@@ -89,7 +89,8 @@ func (l *launcher) hop(args []string) int {
 		l.noProfile(name)
 		return 1
 	}
-	if _, ok := l.read(name); !ok {
+	f, ok := l.read(name)
+	if !ok {
 		return 1
 	}
 	if session == "" {
@@ -124,7 +125,7 @@ func (l *launcher) hop(args []string) int {
 		l.err("cannot find the Claude Code process to end. Run hop from the Claude Code prompt (/ccmorph:hop or ! ccmorph hop)")
 		return 1
 	}
-	if !l.hopCheck(name) {
+	if !l.hopCheck(name, f) {
 		return 1
 	}
 	signal := "profile=" + name + "\nsession=" + session
@@ -136,6 +137,12 @@ func (l *launcher) hop(args []string) int {
 				l.yellow, l.reset, l.bold, model, l.reset, l.bold, name, l.reset)
 		}
 		signal += "\neffort=" + effort
+	}
+	// The gateway and model checks can wait seconds. Re-read the ancestry just
+	// before publishing the switch; the original Claude must still own the hop.
+	if util.HopTarget(util.ProcessTable(), relayN, os.Getppid()) != pid {
+		l.err("the Claude Code this hop ran from is gone, so nothing was switched")
+		return 1
 	}
 	file := filepath.Join(l.dir, ".reswitch."+relay)
 	if atomicWrite(file, signal+"\n") != nil {
@@ -176,7 +183,13 @@ func privateViewProfile(cfg string) string {
 // recording a key answer is the relay pass's own step, after the setup that
 // makes the write land, and the hint a failed write prints belongs to a session
 // about to start — a hop that ends nothing starts none (#380).
-func (l *launcher) hopCheck(name string) bool {
+//
+// A gateway target is asked the launch's own question, and strictly:
+// the session a hop ends cannot be un-ended, so the cutover waits for the
+// endpoint's HTTP answer rather than trusting a quicker question the launch
+// never asks. f is the target's own conf, read by hop for the same fields
+// resolveLaunch routes on.
+func (l *launcher) hopCheck(name string, f map[string]string) bool {
 	typ, env, err := util.ProfileEnv(l.dir, l.profileDirs, name, func(string) {})
 	if err != nil {
 		return true // the target's own launch reports this in its own words
@@ -195,12 +208,49 @@ func (l *launcher) hopCheck(name string) bool {
 			return false
 		}
 	}
+	if typ == "apikey" && f["api_key"] != "" && f["base_url"] != "" {
+		if _, native := nativeBase(f["base_url"]); !native {
+			return l.hopGateway(name, f["base_url"], f["api_key"], f["env.CCMORPH_UPSTREAM_PROXY"])
+		}
+	}
 	if why := l.routeRefusal(name); why != "" {
 		l.refuseHop(name, why)
 		fmt.Fprintln(os.Stderr, "  Check the route: ccmorph doctor "+name)
 		return false
 	}
 	return true
+}
+
+// hopGateway is a hop's pre-cutover question to a destination gateway:
+// the launch's own request, bounds, route and redaction, but answered only by
+// an HTTP status the endpoint sent. Anything else — silence, a reply that never
+// completed, a request that never started — leaves the route unconfirmed, and an
+// unconfirmed route ends nothing: the session keeps running, in the same words
+// an instant failure uses, with the one command that checks the route.
+//
+// The endpoint, key and proxy are the target's own conf fields, the ones
+// resolveLaunch builds its route from; this process's environment belongs to
+// the profile the session runs on, and its knob is not the destination's route
+// instead. Check the stored key refusal before asking the gateway.
+func (l *launcher) hopGateway(name, base, key, via string) bool {
+	v := reachGatewayStatus(base, key, via, l.gatewayStrip(), gatewayProgress(name))
+	code := strconv.Itoa(v.Code)
+	switch {
+	case v.Code == 0:
+		if v.Why == "" {
+			l.refuseHop(name, "could not confirm reachability: the endpoint "+profile.RedactURL(base)+" did not answer the probe")
+		} else {
+			l.refuseHop(name, "could not reach '"+profile.RedactURL(base)+"' — "+v.Why)
+		}
+	case probeVerdict(code) == probeRejected:
+		l.refuseHop(name, "the endpoint rejected the API key (HTTP "+code+")")
+	case v.Code == 407:
+		l.refuseHop(name, "the proxy in front of the endpoint refused the request (HTTP 407)")
+	default:
+		return true // reachability, not which models are served
+	}
+	fmt.Fprintln(os.Stderr, "  Check the route: ccmorph doctor "+name)
+	return false
 }
 
 // refuseHop is a hop refused before the session it runs in was ended.
