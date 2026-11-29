@@ -17,6 +17,11 @@ module_files=("$REPO"/lib/ccmorph-*.zsh(N:t))   # not `modules`: a readonly zsh 
 [[ -x "$REPO/libexec/ccmorph-core" ]] || make -C "$REPO" shim >/dev/null 2>&1
 [[ -x "$REPO/libexec/ccmorph-core" ]] || { print -r -- "FAIL: no libexec/ccmorph-core and 'make shim' did not build it (needs Go)"; exit 1 }
 
+# The fixtures compare paths spelled by zsh and the Go core. Use a physical
+# scratch parent with no trailing slash so a macOS TMPDIR such as /var/.../T/
+# does not introduce an extra path alias or a double slash into every fixture.
+_tmp_parent=$(cd -P -- "${TMPDIR:-/tmp}" && pwd -P) || exit 1
+
 # --- shards -------------------------------------------------------------------
 # Every case builds its own scratch home, so the suite runs as N shards at once
 # (CCMORPH_INSTALL_JOBS=1 runs it serially). It is wait-bound — a hundred real
@@ -51,6 +56,7 @@ typeset -gA _unit_cost=(
   path       9   # 12
   footer     4   # 13
   selfupdate 17  # 14
+  homerefusal 1  # 15: a HOME-less run refuses at the door (#1077)
 )
 _own() {  # true when this process runs the unit; records it for the parent's check
   (( ${+_unit_cost[$1]} )) || { print -u2 -- "FAIL: unit '$1' is not in _unit_cost"; exit 1 }
@@ -70,7 +76,7 @@ if [[ -z "${CCMORPH_INSTALL_SHARD:-}" ]] && (( ${CCMORPH_INSTALL_JOBS:-$_jobs_de
     _load[$_best]=$(( ${_load[$_best]:-0} + _unit_cost[$_u] ))
     _deal[$_best]="${_deal[$_best]:-}$_u "
   done
-  _run=$(mktemp -d /tmp/ccmorph-install-shard.XXXXXX)
+  _run=$(mktemp -d "${_tmp_parent%/}/ccmorph-install-shard.XXXXXX") || exit 1
   trap 'rm -rf "$_run"' EXIT
   for (( _s = 0; _s < _jobs; _s++ )); do
     CCMORPH_INSTALL_SHARD="$_s" CCMORPH_INSTALL_RUN_DIR="$_run" \
@@ -98,7 +104,7 @@ if [[ -z "${CCMORPH_INSTALL_SHARD:-}" ]] && (( ${CCMORPH_INSTALL_JOBS:-$_jobs_de
 fi
 typeset -ga _mine=(${=CCMORPH_INSTALL_UNITS:-})
 
-TMP=$(mktemp -d /tmp/ccmorph-install-test.XXXXXX)
+TMP=$(mktemp -d "${_tmp_parent%/}/ccmorph-install-test.XXXXXX") || exit 1
 trap 'rm -rf "$TMP"' EXIT
 
 passed=0; failed=0
@@ -2573,6 +2579,94 @@ for verb in update uninstall; do
     && ok "$verb --help: shows its help and runs nothing" || { fail "$verb --help: rc=$rc"; cat "$d/out" "$d/err" }
 done
 [[ -x "$d/home/.local/bin/ccmorph" ]] && ok "help: asking for help removed nothing" || fail "help: uninstall --help removed the command"
+fi
+
+# --- 15. a HOME-less run refuses at the door (#1077) --------------------------
+# The installer joins $HOME for the code root, the command directory and the
+# plugin roots; with HOME empty every one of them names the filesystem root,
+# so update and uninstall would silently target /.config/ccmorph. The refusal
+# carries the core's own one reason (util/paths.Home) so the two seams cannot
+# drift: the sentence is read from that file rather than restated here.
+if _own homerefusal; then
+home_reason=$(grep -oE 'ccmorph: HOME is unset and no home directory is known; set HOME' \
+              "$REPO/util/paths/paths.go" | head -1)
+[[ -n "$home_reason" ]] \
+  && ok "nohome: the core's reason sentence is where this test can read it" \
+  || fail "nohome: paths.Home no longer prints the reason this test pins — update both seams together"
+
+d=$(fresh_env homerefusal)
+mkdir -p "$d/zdot" "$d/tmp" "$d/uninstall/ccmorph/lib"
+# Keep the pre-guard uninstaller from discovering an installed core outside
+# the fixture, even if a previous broken install wrote a record under /.
+: > "$d/uninstall/ccmorph/lib/ccmorph.sh"
+# On a pre-fix sh-to-zsh handoff, keep the synthesized HOME in the fixture.
+# Leave an explicitly empty HOME alone so it still exercises the guard.
+printf '[ -z "${HOME:-}" ] || export HOME=%s\n' "${(q)d}/home" > "$d/zdot/.zshenv"
+# A refusal must precede even a failed mktemp, not just leave no files behind.
+# Block download and writes so this also runs safely against the broken installer.
+for tool in mktemp curl wget tar mkdir rm; do
+  printf '#!/bin/sh\nprintf "%%s\\n" "%s" >> "%s"\nexit 97\n' \
+    "$tool" "$d/touched" > "$d/bin/$tool"
+  chmod +x "$d/bin/$tool"
+done
+printf '%s\n' "$home_reason" > "$d/expected"
+home_refusal_run() {
+  local label="$1"; shift
+  rm -f "$d/touched"
+  env -i ZDOTDIR="$d/zdot" PATH="$d/bin:/usr/bin:/bin" TMPDIR="$d/tmp" \
+    "$@" >"$d/out" 2>"$d/err"; local rc=$?
+  if (( rc == 1 )) && cmp -s "$d/expected" "$d/err" && [[ ! -s "$d/out" && ! -e "$d/touched" ]]; then
+    ok "nohome: $label refuses before scratch, download or writes"
+  else
+    fail "nohome: $label did not refuse at the door (rc=$rc)"
+    cat "$d/out" "$d/err"
+    [[ ! -e "$d/touched" ]] || { print -r -- 'unexpected commands:'; cat "$d/touched"; }
+  fi
+}
+home_refusal_run 'empty / executable' HOME= "$REPO/install.sh" </dev/null
+home_refusal_run 'empty / uninstall with XDG' HOME= XDG_CONFIG_HOME="$d/uninstall" \
+  "$REPO/install.sh" --uninstall </dev/null
+home_refusal_run 'empty / --remote' HOME= "$REPO/install.sh" --remote </dev/null
+home_refusal_run 'empty / zsh --remote' HOME= zsh -f "$REPO/install.sh" --remote </dev/null
+home_refusal_run 'empty / zsh --uninstall' HOME= XDG_CONFIG_HOME="$d/uninstall" \
+  zsh -f "$REPO/install.sh" --uninstall </dev/null
+if PATH=/usr/bin:/bin command -v bash >/dev/null; then
+  home_refusal_run 'empty / bash' HOME= bash "$REPO/install.sh" </dev/null
+else
+  ok 'nohome: empty / bash skipped: no bash'
+fi
+home_refusal_run 'empty / sh -c bootstrap' HOME= sh -c "$(<"$REPO/install.sh")" </dev/null
+home_refusal_run 'empty / piped bootstrap' HOME= sh < "$REPO/install.sh"
+home_refusal_run 'absent / sh script' sh "$REPO/install.sh" </dev/null
+home_refusal_run 'absent / sh -c bootstrap' sh -c "$(<"$REPO/install.sh")" </dev/null
+home_refusal_run 'absent / piped bootstrap' sh < "$REPO/install.sh"
+
+# zsh populates HOME before line 1. Compare it to the core's account lookup
+# as data only. Never proceed past mktemp or run a local install in this case.
+: > "$d/zdot/.zshenv"
+printf '#!/bin/sh\nprintf "mktemp\\n" >> "%s"\nprintf "%%s" "$HOME" > "%s"\nexit 97\n' \
+  "$d/touched" "$d/seen-home" > "$d/bin/mktemp"
+want=$(env -i PATH=/usr/bin:/bin "$REPO/libexec/ccmorph-core" util home)
+for entry in zsh executable; do
+  entry_argv=("$REPO/install.sh" --remote)
+  [[ "$entry" != zsh ]] || entry_argv=(zsh -f "${entry_argv[@]}")
+  rm -f "$d/touched" "$d/seen-home"
+  env -i ZDOTDIR="$d/zdot" PATH="$d/bin:/usr/bin:/bin" TMPDIR="$d/tmp" \
+    "${entry_argv[@]}" >"$d/out" 2>"$d/err" </dev/null; rc=$?
+  if (( rc == 1 )) && [[ -n "$want" && "$want" != / && -f "$d/seen-home" ]] \
+    && printf '%s' "$want" | cmp -s - "$d/seen-home" \
+    && printf 'mktemp\n' | cmp -s - "$d/touched" && [[ ! -s "$d/out" && ! -s "$d/err" ]]; then
+    ok "nohome: absent / $entry resolves the account home like paths.Home"
+  else
+    fail "nohome: absent / $entry did not resolve like paths.Home and stop at mktemp (rc=$rc)"
+    cat "$d/out" "$d/err"
+  fi
+done
+printf 'unset HOME\n' > "$d/zdot/.zshenv"
+home_refusal_run 'HOME unset by zsh startup' HOME="$d/home" "$REPO/install.sh" </dev/null
+[[ -z "$(ls -A "$d/home")" && -z "$(ls -A "$d/tmp")" ]] \
+  && ok "nohome: fixture home and scratch stayed empty" \
+  || fail "nohome: the installer wrote files in the fixture"
 fi
 
 # A shard reports its counts to the parent, which prints the one summary; a

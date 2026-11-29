@@ -5,10 +5,10 @@ package util
 
 import (
 	"fmt"
-	"github.com/akleizor/ccmorph/ctxwindow"
 	"io"
 	"os"
 
+	"github.com/akleizor/ccmorph/ctxwindow"
 	"github.com/akleizor/ccmorph/ordjson"
 	"github.com/akleizor/ccmorph/util/paths"
 )
@@ -23,6 +23,7 @@ func init() {
 		"route-hold":             routeHold,
 		"adapter-start":          adapterStart,
 		"launch-env":             launchEnv,
+		"home":                   homeVerb,
 		"claude-session":         claudeSession,
 		"profile-read":           profileRead,
 		"profile-env":            profileEnv,
@@ -43,6 +44,12 @@ func Main(args []string, in io.Reader, out, errw io.Writer) int {
 		return 2
 	}
 	return verbs[args[0]](args[1:], in, out, errw)
+}
+
+// homeVerb lets the shell resolve HOME before it derives paths of its own.
+func homeVerb(_ []string, _ io.Reader, out, _ io.Writer) int {
+	fmt.Fprint(out, paths.Home())
+	return 0
 }
 
 // jsonOut is the compact JSON a shell caller parses.

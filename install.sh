@@ -24,6 +24,18 @@ case "$(uname -s 2>/dev/null)" in
     exit 1 ;;
 esac
 
+# Refuse before remote setup (#1077). Under sh an absent or empty HOME stops
+# here. At startup zsh fills in an absent HOME from the account record, the
+# same record util/paths.AccountHome reads. Recheck after the zsh handoff in
+# case a startup file unset HOME. Keep the diagnostic identical to paths.Home.
+_ccm_require_home() {
+  if [ -z "${HOME:-}" ]; then
+    printf '%s\n' 'ccmorph: HOME is unset and no home directory is known; set HOME' >&2
+    exit 1
+  fi
+}
+_ccm_require_home
+
 # Remote mode. `sh -c "$(curl -fsSL .../install.sh)"` and `curl ... | sh` run this
 # script with $0 = sh and no repo beside it, so everything below that reads the
 # tree (the copies, the manifest) would fail on a path that does not exist. Fetch
@@ -144,6 +156,8 @@ emulate -L zsh
 setopt bare_glob_qual
 unsetopt ignore_braces ignore_close_braces extended_glob
 set -eu
+
+_ccm_require_home
 
 # This installer keeps code and state in ONE directory, which is right for a
 # clone-install: an upgrade replaces the components and leaves everything else

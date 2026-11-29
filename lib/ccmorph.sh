@@ -11,9 +11,6 @@ _CCMORPH_VERSION="0.5.42"
 # touch). An install breaks that coincidence — install.sh replaces the code
 # wholesale on every update — so code and state must name themselves separately.
 #
-# STATE. Honours XDG_CONFIG_HOME, which the hardcoded path silently ignored.
-_CCMORPH_DIR="${CCMORPH_STATE_DIR:-${XDG_CONFIG_HOME:-$HOME/.config}/ccmorph}"
-#
 # CODE: wherever this file is, its helpers sit beside it — in a clone or
 # ~/.config. Derived rather than declared, so a copy of the runtime
 # runs from where it was put instead of reaching back to a path that may hold a
@@ -22,6 +19,17 @@ _CCMORPH_DIR="${CCMORPH_STATE_DIR:-${XDG_CONFIG_HOME:-$HOME/.config}/ccmorph}"
 _CCMORPH_LIB_DIR="${CCMORPH_LIB_DIR:-${${(%):-%x}:A:h}}"
 # Internal executables and data files sit beside lib/ (bin/, lib/, libexec/, share/).
 _CCMORPH_LIBEXEC_DIR="${_CCMORPH_LIB_DIR:h}/libexec"
+
+# Resolve HOME before joining state or policy paths (#1077). Ask the core's
+# paths.Home rather than expanding ~user: zsh named directories can shadow
+# account names. Re-export the result so every child sees the same home.
+if [[ -z ${HOME:-} ]]; then
+  HOME=$("$_CCMORPH_LIBEXEC_DIR/ccmorph-core" util home) || return 1
+  export HOME
+fi
+
+# STATE. Honours XDG_CONFIG_HOME, which the hardcoded path silently ignored.
+_CCMORPH_DIR="${CCMORPH_STATE_DIR:-${XDG_CONFIG_HOME:-$HOME/.config}/ccmorph}"
 _CCMORPH_PROFILE_DIRS="$_CCMORPH_DIR/profiles"
 _CCMORPH_CONTEXT_POLICY="${CCMORPH_CONTEXT_POLICY:-$HOME/.agents/runtime/policies/context.json}"
 _CCMORPH_LOG="${TMPDIR:-/tmp}/ccmorph-${UID}.log"
