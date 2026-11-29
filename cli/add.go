@@ -880,7 +880,8 @@ func (l *launcher) providerLogin(name, provider string) bool {
 
 // login is `ccmorph login [profile]`: sign a profile in again — a Claude
 // account profile with its browser login, a provider-backed profile with its
-// own, or an API-key profile by letting Claude Code use the key it refused.
+// own, or an API-key profile by letting Claude Code use its key, again if it
+// had refused that key.
 func (l *launcher) login(args []string) int {
 	name := ""
 	if len(args) > 0 {
@@ -923,6 +924,15 @@ func (l *launcher) login(args []string) int {
 		if !l.setupDir(name, "apikey", liveSilent) {
 			return 1
 		}
+		// GH-1079: "again" is a claim about the past — Claude Code refused this
+		// key once and is being turned back to it. Read the stored answer while
+		// it still stands, before ApproveKey rewrites it: a key that was never
+		// refused (the first-launch question was merely waiting) is simply said
+		// to be what it now is, the key Claude Code will use.
+		again := ""
+		if util.KeyResponse(filepath.Join(l.profileDirs, name), f["api_key"]) == util.KeyRefused {
+			again = " again"
+		}
 		if err := util.ApproveKey(l.profileDirs, name, f["api_key"]); err != nil {
 			if errors.Is(err, util.ErrProfileInUse) {
 				// A session or launch of the profile is open and rewrites the
@@ -939,7 +949,7 @@ func (l *launcher) login(args []string) int {
 			return 1
 		}
 		util.DropApproval(l.profileDirs, name, f["api_key"])
-		fmt.Println("Claude Code will use the API key of '" + name + "' again. Start it: ccmorph run " + name)
+		fmt.Println("Claude Code will use the API key of '" + name + "'" + again + ". Start it: ccmorph run " + name)
 		return 0
 	}
 	if f["type"] != "provider" {

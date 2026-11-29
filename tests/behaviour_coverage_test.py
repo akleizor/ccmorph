@@ -533,6 +533,22 @@ def test_login_for_an_api_key_profile_records_the_approval_again(box):
     assert out.returncode == 0, out.stderr
     doc = json.loads((box.state / 'profiles' / 'gw' / '.claude.json').read_text())
     assert doc['customApiKeyResponses']['approved'] == [key[-20:]], doc
+    # GH-1079: nothing had ever been refused here — the walk's fresh profile was
+    # only asked for the key once — so the sentence follows what the key did:
+    # it will be used, and "again" (an earlier refusal) is not claimed.
+    assert out.stdout == ("Claude Code will use the API key of 'gw'. "
+                          'Start it: ccmorph run gw\n'), out.stdout
+    # A key that WAS refused is what "again" belongs to: refuse it, and the
+    # same command restores it, saying so.
+    doc['customApiKeyResponses'] = {'approved': [], 'rejected': [key[-20:]]}
+    (box.state / 'profiles' / 'gw' / '.claude.json').write_text(json.dumps(doc))
+    back = box.run('login', 'gw')
+    assert back.returncode == 0, back.stderr
+    assert back.stdout == ("Claude Code will use the API key of 'gw' again. "
+                           'Start it: ccmorph run gw\n'), back.stdout
+    doc = json.loads((box.state / 'profiles' / 'gw' / '.claude.json').read_text())
+    assert doc['customApiKeyResponses']['approved'] == [key[-20:]], doc
+    assert doc['customApiKeyResponses']['rejected'] == [], doc
     # login still refuses what it cannot serve: a token profile has no sign-in
     # to renew, so the refusal names the command that replaces its credential.
     bad = box.run('login', 'tok')
