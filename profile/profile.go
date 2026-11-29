@@ -462,13 +462,47 @@ func ValidModelMap(s string) bool {
 	return true
 }
 
-// KeychainService is the login-keychain service every profile credential uses.
+// KeychainService is the service every profile credential uses.
 const KeychainService = "ccmorph"
+
+// LoginKeychainAccountPrefix distinguishes accounts explicitly stored in the
+// login keychain from legacy accounts resolved through the search list.
+const LoginKeychainAccountPrefix = "login."
+
+// IsLoginKeychainRef recognizes a reference written explicitly to the login keychain.
+func IsLoginKeychainRef(ref string) bool {
+	return strings.HasPrefix(ref, "keychain:"+LoginKeychainAccountPrefix)
+}
+
+// LoginKeychainPath reads the path printed by security login-keychain. Apple
+// prints the raw path between quotes (not a Go or shell string literal).
+func LoginKeychainPath() (string, error) {
+	out, err := exec.Command("security", "login-keychain").Output()
+	if err != nil {
+		return "", err
+	}
+	line := strings.TrimSpace(string(out))
+	if len(line) >= 2 && line[0] == '"' && line[len(line)-1] == '"' {
+		path := line[1 : len(line)-1]
+		if filepath.IsAbs(path) && !strings.ContainsAny(path, "\x00\r\n") {
+			return path, nil
+		}
+	}
+	return "", errors.New("security did not identify a login keychain")
+}
 
 // KeychainGet returns the secret behind a keychain:<account> reference.
 func KeychainGet(ref string) (string, error) {
-	b, err := exec.Command("security", "find-generic-password", "-s", KeychainService,
-		"-a", strings.TrimPrefix(ref, "keychain:"), "-w").Output()
+	account := strings.TrimPrefix(ref, "keychain:")
+	args := []string{"find-generic-password", "-s", KeychainService, "-a", account, "-w"}
+	if strings.HasPrefix(account, LoginKeychainAccountPrefix) {
+		path, err := LoginKeychainPath()
+		if err != nil {
+			return "", err
+		}
+		args = append(args, path)
+	}
+	b, err := exec.Command("security", args...).Output()
 	return strings.TrimSuffix(string(b), "\n"), err
 }
 

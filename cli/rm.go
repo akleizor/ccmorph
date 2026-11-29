@@ -11,6 +11,7 @@ import (
 	"path/filepath"
 	"strings"
 
+	"github.com/akleizor/ccmorph/ctxwindow"
 	"github.com/akleizor/ccmorph/profile"
 )
 
@@ -141,12 +142,13 @@ func (l *launcher) rm(args []string) int {
 		l.err("could not remove credential directory for '" + name + "'")
 		return 1
 	}
+	_, rawConf, _ := ctxwindow.ReadConf(l.conf(name))
 	if err := os.Remove(l.conf(name)); err != nil && !os.IsNotExist(err) {
 		l.err("could not remove profile '" + name + "'")
 		return 1
 	}
 	delete(l.confReads, name) // what was removed must not be read back (GH-561)
-	util.KeychainDelete(name)
+	util.KeychainDelete(name, rawConf)
 	os.Remove(filepath.Join(l.profileDirs, "..", ".locks", name+".lock"))
 	// A saved approval waits for a session that may never end now (#299).
 	util.DropApprovals(l.profileDirs, name)

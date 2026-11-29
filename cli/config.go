@@ -396,6 +396,7 @@ func (l *launcher) config(args []string) int {
 			}
 		}
 	}
+	credentialChanged := false
 	if section != "defaults" && (typ == "apikey" || typ == "token") {
 		replace := section == "connection"
 		if !replace {
@@ -410,8 +411,9 @@ func (l *launcher) config(args []string) int {
 			if !ok {
 				return 1
 			}
-			if answer != "" {
+			if answer != "" && answer != credential {
 				credential = answer
+				credentialChanged = true
 			}
 		}
 		if strings.ContainsAny(credential, "\r\n") {
@@ -453,7 +455,7 @@ func (l *launcher) config(args []string) int {
 	}
 	say("Model: " + valueOrUnsaved(model, "model", typ, endpoint) + " · Effort: " + valueOrUnsaved(effort, "effort", typ, endpoint))
 	save := l.storeArgs("configure", name, "")
-	change := util.StoreChange{Effort: effort, Snapshot: snapshot, Type: typ, Endpoint: endpoint, Credential: credential}
+	change := util.StoreChange{Effort: effort, Snapshot: snapshot, Type: typ, Endpoint: endpoint, Credential: credential, KeepCredential: !credentialChanged}
 	if !modelKept {
 		change.Model = model
 	}

@@ -378,6 +378,43 @@ func TestDoctorEffortRowMigratesLegacyCacheIssue556(t *testing.T) {
 // environment a fresh install can check: an empty default is "no profile
 // selected" to doctor, its own reading of the shared read — never the
 // launch's refusal of an invalid active file.
+// GH-1085: doctor's credential row names the storage choice. A plain value in
+// the conf is INFO with its consequence — not an OK that reads as "plaintext is
+// fine" — a keychain reference is the OK row, and a conf the raw read cannot
+// answer for says so. The three states are pinned here so the branch cannot
+// regress to a single blanket row.
+func TestDoctorCredentialStorageRow(t *testing.T) {
+	dir := t.TempDir()
+	write := func(name, text string) string {
+		t.Helper()
+		path := filepath.Join(dir, name)
+		if err := os.WriteFile(path, []byte(text), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		return path
+	}
+	plain := "credentials: keeping the credential in the conf instead of the login keychain " +
+		"leaves it unencrypted; a copy of the conf includes it (value hidden)"
+	for _, tc := range []struct{ name, conf, field, kind, msg string }{
+		{"plaintext in the conf", write("plain.conf", "type=apikey\napi_key={{SECRET_7qf2hknzpv4m}}\n"), "api_key", "INFO", plain},
+		{"legacy keychain reference", write("ref.conf", "type=apikey\napi_key="+"keychain:"+"demo.api_key\n"), "api_key", "OK",
+			"credentials: present in a keychain (value hidden)"},
+		{"login keychain reference", write("login.conf", "type=apikey\napi_key="+"keychain:"+"login.fixture.demo.api_key\n"), "api_key", "OK",
+			"credentials: present in the login keychain (value hidden)"},
+		{"field absent", write("absent.conf", "type=apikey\n"), "api_key", "INFO",
+			"credentials: cannot tell where the credential is stored (value hidden)"},
+	} {
+		kind, msg := credentialStorageRow(tc.conf, tc.field)
+		if kind != tc.kind || msg != tc.msg {
+			t.Errorf("%s: row = %s %q, want %s %q", tc.name, kind, msg, tc.kind, tc.msg)
+		}
+	}
+	if kind, msg := credentialStorageRow(filepath.Join(dir, "missing.conf"), "api_key"); kind != "INFO" ||
+		msg != "credentials: cannot tell where the credential is stored (value hidden)" {
+		t.Errorf("missing conf: row = %s %q, want the cannot-tell INFO row", kind, msg)
+	}
+}
+
 func TestDoctorReportsTheEnvironmentWhenTheDefaultIsEmpty(t *testing.T) {
 	state := t.TempDir()
 	if err := os.WriteFile(filepath.Join(state, "active"), nil, 0o600); err != nil {

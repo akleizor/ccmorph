@@ -602,6 +602,13 @@ setup_home() {
     "$HOME/.config/ccmorph/lib" "$HOME/.config/ccmorph/libexec" "$HOME/.config/ccmorph/share" \
     "$HOME/.claude/projects" \
     "$HOME/.agents/runtime/policies"
+  # A scratch HOME does not isolate macOS's login keychain: a fixture conf's
+  # plain key would be migrated into the operator's keychain by the first-use
+  # migration, and add's own store would follow it (GH-915, GH-1085). The
+  # fixture's security fails every call, so "no login keychain" is its state;
+  # a test that needs one writes its own stub first on this PATH.
+  printf '%s\n' '#!/bin/sh' 'exit 1' > "$HOME/bin/security"
+  chmod 700 "$HOME/bin/security"
   print -r -- '{"schemaVersion":1,"autoCompactAtPercent":80}' \
     > "$HOME/.agents/runtime/policies/context.json"
   # Context lookup now uses the shipped canonical resolver, never a shell copy
@@ -3816,8 +3823,10 @@ test_help_teaches_credential_type_not_gateway_shape() {
   source "$CCMORPH_SOURCE"
 
   local help="$(ccmorph help add)" rc=0
-  assert_contains "$help" 'API key: credential presented to Anthropic or a gateway' \
+  assert_contains "$help" 'API key: sent to Anthropic or a gateway' \
     'help must teach the one API-key credential type' || rc=1
+  assert_contains "$help" 'only if the endpoint answers with a verdict' 'help must condition the key check on the endpoint answering (GH-1085)' || rc=1
+  assert_not_contains "$help" 'before the profile is saved' 'help must not promise an unconditional check (GH-1085)' || rc=1
   assert_not_contains "$help" 'OAuth token' \
     'help must name a Claude token, not an OAuth token' || rc=1
   assert_not_contains "$help" 'Subscription' \

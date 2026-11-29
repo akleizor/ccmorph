@@ -1,6 +1,7 @@
 package util
 
 import (
+	"crypto/rand"
 	"errors"
 	"fmt"
 	"io"
@@ -14,38 +15,65 @@ import (
 	"github.com/akleizor/ccmorph/profile"
 )
 
-// A credential held in the login keychain is written in the conf as
-// "keychain:<name>.<key>": the generic password whose service is ccmorph and
-// whose account is that reference. Nothing else in the conf changes.
+// A credential held in a keychain is written in the conf as "keychain:<account>",
+// a generic password under service ccmorph. Legacy accounts use the profile
+// name; new writes allocate a fresh login account even for same-named profiles.
 const keychainService = profile.KeychainService
 
 func keychainRef(profile, key string) string { return "keychain:" + profile + "." + key }
 
 // keychainPut stores secret under ref. The secret goes through security's
 // stdin script, never argv, so ps never shows it.
-func keychainPut(ref, secret string) error {
-	if strings.ContainsAny(secret, "\r\n") {
-		return fmt.Errorf("a credential cannot contain CR/LF")
+func keychainPut(ref, secret, path string) error {
+	if strings.ContainsAny(secret, "\x00\r\n") {
+		return errors.New("a credential cannot contain NUL or CR/LF")
 	}
 	q := func(s string) string { return `"` + strings.NewReplacer(`\`, `\\`, `"`, `\"`).Replace(s) + `"` }
+	script := "add-generic-password -s " + keychainService + " -a " +
+		q(strings.TrimPrefix(ref, "keychain:")) + " -w " + q(secret) + " " + q(path)
 	cmd := exec.Command("security", "-i")
-	cmd.Stdin = strings.NewReader("add-generic-password -U -s " + keychainService + " -a " +
-		q(strings.TrimPrefix(ref, "keychain:")) + " -w " + q(secret) + "\n")
+	cmd.Stdin = strings.NewReader(script + "\n")
 	if out, err := cmd.CombinedOutput(); err != nil || len(strings.TrimSpace(string(out))) > 0 {
-		return fmt.Errorf("security add-generic-password failed: %s", strings.TrimSpace(string(out)))
+		// The tool can echo its input, which includes the secret.
+		return errors.New("security add-generic-password failed")
 	}
 	return nil
 }
 
-// KeychainDelete removes the profile's keychain items (macOS only, best effort).
-func KeychainDelete(name string) {
-	if !ctxwindow.ValidProfileName(name) || runtime.GOOS != "darwin" {
-		return
+// KeychainDelete removes the items actually referenced by the removed conf.
+// A plain or missing conf does not establish ownership of a legacy account.
+func KeychainDelete(name string, raw map[string]string) {
+	if ctxwindow.ValidProfileName(name) && runtime.GOOS == "darwin" {
+		keychainDeleteFields(name, raw)
 	}
+}
+
+func keychainDeleteFields(name string, raw map[string]string) {
 	for _, key := range []string{"api_key", "token"} {
-		exec.Command("security", "delete-generic-password", "-s", keychainService,
-			"-a", strings.TrimPrefix(keychainRef(name, key), "keychain:")).Run()
+		ref := raw[key]
+		if ref == keychainRef(name, key) || profile.IsLoginKeychainRef(ref) {
+			keychainDeleteRef(ref)
+		}
 	}
+}
+
+func keychainDeleteRef(ref string) {
+	var path string
+	if profile.IsLoginKeychainRef(ref) {
+		var err error
+		if path, err = profile.LoginKeychainPath(); err != nil {
+			return
+		}
+	}
+	deleteKeychainItem(ref, path)
+}
+
+func deleteKeychainItem(ref, path string) {
+	args := []string{"delete-generic-password", "-s", keychainService, "-a", strings.TrimPrefix(ref, "keychain:")}
+	if path != "" {
+		args = append(args, path)
+	}
+	_ = exec.Command("security", args...).Run()
 }
 
 // KeychainRename moves a renamed profile's items and rewrites its conf references.
@@ -54,9 +82,10 @@ func KeychainRename(state, old, renamed string) error {
 	if runtime.GOOS != "darwin" {
 		return nil
 	}
-	return keychainMove(filepath.Join(state, renamed+".conf"), renamed, func(key string) string {
-		return keychainRef(old, key)
-	})
+	conf := filepath.Join(state, renamed+".conf")
+	// New references travel with the conf unchanged. Convert only legacy
+	// name-based references, as those were tied to the previous profile name.
+	return keychainMove(conf, renamed, "", old)
 }
 
 // KeychainMigrate moves every plain api_key and token under state into the login
@@ -66,10 +95,38 @@ func KeychainMigrate(state string) error {
 	if runtime.GOOS != "darwin" {
 		return nil
 	}
-	if exec.Command("security", "default-keychain").Run() != nil {
-		return nil // no login keychain (a CI or scratch $HOME): the conf stays 0600
-	}
 	return keychainWalk(state)
+}
+
+// KeychainMigrateProfile stores one newly written profile's plain api_key and
+// token in the login keychain and rewrites that conf to the reference, if the
+// machine has a login keychain. It is add's own step for a profile the
+// state-wide migration cannot have seen: secureDirs migrates before add writes,
+// so without this the new key would stay plain until the next launch. Only
+// <name>.conf — a valid name, a regular non-symlinked file — is touched, so one
+// add never rewrites a sibling. A key that cannot be stored keeps its plain
+// value: the conf stays 0600 and nothing is lost. The OS gate is the caller's
+// (add asks on darwin); this preflight is what answers whether a keychain is
+// actually usable, so the same code runs against a test's fake on any host.
+func KeychainMigrateProfile(conf, name string) error {
+	if !ctxwindow.ValidProfileName(name) {
+		return fmt.Errorf("ccmorph: invalid profile name")
+	}
+	if filepath.Base(conf) != name+".conf" {
+		return fmt.Errorf("ccmorph: %s is not '%s' profile file", conf, name)
+	}
+	fi, err := os.Lstat(conf)
+	if err != nil {
+		return fmt.Errorf("ccmorph: %s: %v", name, err)
+	}
+	if !fi.Mode().IsRegular() || fi.Mode()&os.ModeSymlink != 0 {
+		return fmt.Errorf("ccmorph: %s is not a regular profile file", conf)
+	}
+	path, err := profile.LoginKeychainPath()
+	if err != nil {
+		return nil // no usable login keychain: keep the mode-0600 conf
+	}
+	return keychainMove(conf, name, path, "")
 }
 
 // keychainWalk migrates every valid, non-symlinked conf under state. Split from
@@ -77,53 +134,70 @@ func KeychainMigrate(state string) error {
 // quoted) is testable where no security(1) binary answers; the fake on PATH
 // stands in for it there.
 func keychainWalk(state string) error {
+	path, err := profile.LoginKeychainPath()
+	if err != nil {
+		return nil // no usable login keychain: keep the mode-0600 confs
+	}
 	var errs []error
 	for _, conf := range ValidConfs(state) {
 		name := strings.TrimSuffix(filepath.Base(conf), ".conf")
-		if err := keychainMove(conf, name, nil); err != nil {
+		if err := keychainMove(conf, name, path, ""); err != nil {
 			errs = append(errs, err)
 		}
 	}
 	return errors.Join(errs...)
 }
 
-// keychainMove rewrites conf's api_key and token as keychain references for
-// profile name. A plain value is stored first; a reference from (a rename) is
-// copied. The conf is rewritten only after every item is stored.
-func keychainMove(conf, name string, from func(string) string) error {
-	data, err := os.ReadFile(conf)
+// keychainMove stores plain credentials, or converts legacy references from
+// old on rename. New items are create-only and use a fresh account: neither a
+// same-named profile nor a later key replacement can overwrite a live item.
+func keychainMove(conf, name, path, old string) error {
+	text, before, err := ctxwindow.ReadConf(conf)
 	if err != nil {
 		return nil
 	}
-	lines := strings.Split(string(data), "\n")
-	changed := false
+	lines := strings.Split(text, "\n")
+	var created, replaced []string
+	committed := false
+	defer func() {
+		if !committed {
+			for _, ref := range created {
+				deleteKeychainItem(ref, path)
+			}
+		}
+	}()
 	for i, line := range lines {
 		key, value, ok := strings.Cut(line, "=")
 		if !ok || (key != "api_key" && key != "token") || value == "" {
 			continue
 		}
-		ref := keychainRef(name, key)
 		secret := value
-		if strings.HasPrefix(value, "keychain:") {
-			if from == nil || value != from(key) {
+		if old != "" {
+			if value != keychainRef(old, key) {
 				continue
 			}
 			if secret, err = profile.KeychainGet(value); err != nil {
 				return fmt.Errorf("ccmorph: %s: %s is missing from the keychain", name, value)
 			}
-		} else if from != nil {
+			replaced = append(replaced, value)
+		} else if strings.HasPrefix(value, "keychain:") {
 			continue
 		}
-		if err := keychainPut(ref, secret); err != nil {
-			return fmt.Errorf("ccmorph: %s keeps its plain %s: %v", name, key, err)
+		if path == "" {
+			if path, err = profile.LoginKeychainPath(); err != nil {
+				return err
+			}
 		}
+		ref := "keychain:" + profile.LoginKeychainAccountPrefix + rand.Text() + "." + name + "." + key
+		if err := keychainPut(ref, secret, path); err != nil {
+			return fmt.Errorf("ccmorph: %s keeps its existing %s: %v", name, key, err)
+		}
+		created = append(created, ref)
 		lines[i] = key + "=" + ref
-		changed = true
 	}
-	if !changed {
+	if len(created) == 0 {
 		return nil
 	}
-	_, before, _ := ctxwindow.ReadConf(conf)
 	fi, err := os.Stat(conf)
 	if err != nil {
 		return fmt.Errorf("ccmorph: %s: %v", name, err)
@@ -131,12 +205,13 @@ func keychainMove(conf, name string, from func(string) string) error {
 	if err := AtomicWrite(conf, ".keychain-tmp.", []byte(strings.Join(lines, "\n")), fi.Mode().Perm(), true); err != nil {
 		return fmt.Errorf("ccmorph: %s: %v", name, err)
 	}
+	committed = true
 	// The key is part of the route fingerprint; the same key under a new
 	// spelling must not orphan the profile's discovered windows.
 	_, after, _ := ctxwindow.ReadConf(conf)
 	ctxwindow.Restamp(conf, ctxwindow.RouteFingerprint(before), ctxwindow.RouteFingerprint(after))
-	if from != nil {
-		KeychainDelete(strings.TrimSuffix(strings.TrimPrefix(from("api_key"), "keychain:"), ".api_key"))
+	for _, ref := range replaced {
+		deleteKeychainItem(ref, "")
 	}
 	return nil
 }

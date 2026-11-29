@@ -213,6 +213,14 @@ printf '%s\n' '{"data":[{"id":"m-1"}]}'
 printf '%s\n' '__CCMORPH_STATUS__200'
 """
 
+# GH-1085: a credential in the conf is a choice with a consequence, reported as
+# INFO — never an OK that reads as "plaintext is fine", and never a WARN that
+# reads as "something is wrong". A keychain reference keeps its OK row.
+PLAINTEXT_STORAGE_ROW = (
+    "INFO credentials: keeping the credential in the conf instead of the login keychain "
+    "leaves it unencrypted; a copy of the conf includes it (value hidden)")
+KEYCHAIN_STORAGE_ROW = "OK credentials: present in a keychain (value hidden)"
+
 
 @pytest.mark.parametrize("conf_line, marked", [("private=1\n", True), ("", False)],
                          ids=["private", "keeps-history"])
@@ -223,35 +231,42 @@ def test_doctor_names_the_history_a_private_profile_deletes_gh_292(tmp_path, con
     result, _, _ = run_doctor(tmp_path, conf, OK_CURL)
     assert result.returncode == 0, result.stderr
     assert ("history: deleted when the session ends (private=1)" in result.stdout) == marked
-@pytest.mark.parametrize(
-    "conf,security_stub,expected",
-    [("type=apikey\napi_key=plain-demo-key\n", None,
-      "OK credentials: present in the conf file, unencrypted (value hidden)"),
-     ("type=apikey\napi_key=keychain:demo.api_key\n", "sk-issue-262-keychain-key",
-      "OK credentials: present in the login keychain (value hidden)")],
-    ids=["plain-in-the-conf", "keychain-reference"])
-def test_doctor_names_where_the_credential_is_stored_issue_262(tmp_path, conf, security_stub, expected):
-    """#262: a person deciding whether to trust ccmorph with a key must be able
-    to learn from doctor itself whether a profile's credential is in the login
-    keychain or in the conf file, without the value ever being shown. The
-    keychain reference is resolved through a `security` double, so the test says
-    nothing about the host and touches no real keychain."""
-    if security_stub is not None:
-        bindir = tmp_path / "bin"
-        bindir.mkdir(parents=True, exist_ok=True)
-        security = bindir / "security"
-        security.write_text(
-            "#!/bin/sh\n"
-            "[ \"$1\" = find-generic-password ] && [ \"$2\" = -s ] && [ \"$3\" = ccmorph ]"
-            " && [ \"$4\" = -a ] && [ \"$5\" = demo.api_key ] && [ \"$6\" = -w ]"
-            f" && printf '%s\\n' '{security_stub}' && exit 0\n"
-            "exit 1\n")
-        security.chmod(0o755)
-    result, _, _ = run_doctor(tmp_path, conf, OK_CURL)
+@pytest.mark.parametrize("account", [None, "demo.api_key", "login.fixture.demo.api_key"],
+                         ids=["plaintext", "legacy-reference", "login-reference"])
+def test_doctor_names_where_the_credential_is_stored_issue_262(tmp_path, account):
+    """A plaintext choice is INFO; a resolved reference is OK and read-only."""
+    canary = "fixture-only-doctor-canary"
+    conf = "type=apikey\napi_key=" + ("keychain:" + account if account else canary)
+    login = bool(account and account.startswith("login."))
+    login_path = "/fixture/login with spaces.keychain-db"
+    bindir = tmp_path / "bin"
+    bindir.mkdir(parents=True, exist_ok=True)
+    calls = tmp_path / "security.calls"
+    script = "#!/bin/sh\nprintf '%s\\n' \"$*\" >> \"$SECURITY_CALLS\"\n"
+    expected_calls = []
+    if login:
+        script += "[ \"$1\" = login-keychain ] && printf '    \"%s\"\\n' '" + login_path + "' && exit 0\n"
+        expected_calls.append("login-keychain")
+    if account:
+        lookup = f"find-generic-password -s ccmorph -a {account} -w"
+        if login:
+            lookup += " " + login_path
+        expected_calls.append(lookup)
+        script += ("[ \"$*\" = '" + lookup + "' ] && printf '%s\\n' '" + canary + "' && exit 0\n")
+    script += "exit 1\n"
+    (bindir / "security").write_text(script)
+    (bindir / "security").chmod(0o755)
+    result, path, _ = run_doctor(tmp_path, conf, OK_CURL,
+                                 env_extra={"SECURITY_CALLS": str(calls)})
     assert result.returncode == 0, result.stdout + result.stderr
-    assert expected in result.stdout, result.stdout
-    if security_stub is not None:
-        assert security_stub not in result.stdout + result.stderr
+    expected = ("OK credentials: present in the login keychain (value hidden)" if login else
+                KEYCHAIN_STORAGE_ROW if account else PLAINTEXT_STORAGE_ROW)
+    storage_rows = [line for line in result.stdout.splitlines() if "credentials:" in line]
+    assert storage_rows == [expected], result.stdout
+    assert path.read_text() == conf
+    assert canary not in result.stdout + result.stderr
+    seen = calls.read_text().splitlines() if calls.exists() else []
+    assert seen == expected_calls, seen
 
 
 def test_doctor_reports_the_profile_default_model_whatever_its_origin(tmp_path):
@@ -1027,7 +1042,7 @@ printf '%s\\n' '__CCMORPH_STATUS__{code}'
     else:
         assert result.returncode == 0, result.stdout
         assert "OK endpoint: Anthropic accepted the API key (HTTP 200)" in result.stdout
-        assert "OK credentials: present in the conf file, unencrypted (value hidden)" in result.stdout, result.stdout
+        assert PLAINTEXT_STORAGE_ROW in result.stdout, result.stdout
 
 
 @pytest.mark.parametrize("code", ["401", "200", "none"])
@@ -1057,12 +1072,12 @@ printf '%s\\n' '__CCMORPH_STATUS__{code}'
     elif code == "200":
         assert result.returncode == 0, result.stdout
         assert "OK credentials: Anthropic accepted the token (HTTP 200)" in result.stdout
-        assert "OK credentials: present in the conf file, unencrypted (value hidden)" in result.stdout, result.stdout
+        assert PLAINTEXT_STORAGE_ROW in result.stdout, result.stdout
     else:
         assert "WARN endpoint: Anthropic did not answer, so the token was not checked" in result.stdout
         assert "rejected the token" not in result.stdout
         # An unanswered probe is not a rejection: the credential is still present.
-        assert "OK credentials: present in the conf file, unencrypted (value hidden)" in result.stdout, result.stdout
+        assert PLAINTEXT_STORAGE_ROW in result.stdout, result.stdout
     # However it answered, the request itself is the one a launch sends: the
     # token as a Bearer against Anthropic's listing, never an x-api-key, never
     # on a command line.

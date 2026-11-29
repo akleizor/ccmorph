@@ -107,13 +107,19 @@ whole-file rewrite ccmorph makes of the profile's `config.json` or `.claude.json
 answers) or, by the picker, of its settings layer
 holds it exclusively from its read to its rename. A conf from before this
 split still carrying an inline `context_discovered=`
-line is read as before and moved out by the next migration. On macOS `api_key` and
-`token` move to the login keychain (service `ccmorph`) on first use; the conf keeps
-`keychain:<name>.<key>` and `profile.Read` resolves it, so no caller sees the reference.
+line is read as before and moved out by the next migration. On macOS a new
+API-key profile stores its key in the login keychain (service `ccmorph`) when
+`add` saves it, and keeps the mode-`0600` conf if that fails; plain `api_key` and
+`token` values already in a conf move there on first use. The conf keeps
+`keychain:<account>` and `profile.Read` resolves it, so no caller sees the reference.
+New accounts are unique per item, not derived solely from the profile name.
+New references target the login keychain explicitly; older name-based references
+still use the keychain search list.
 There is no separate shared registry file: `rm` and `mv` move or delete the
 `.conf` and the profile directory together, discovered data, keychain items and
 the shared bridge's `auth/.<name>.bridge*` files included, with no registry-prefix
-bookkeeping. `add`
+bookkeeping. A login keychain reference travels with the renamed conf and `rm`
+deletes the item it references. `add`
 refuses orphaned private state left by a manually deleted configuration. Shared
 conversation history survives profile removal. All `*.conf` are gitignored: they
 carry credentials and never enter history.

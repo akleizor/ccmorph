@@ -506,6 +506,28 @@ def _help_add(tmp_path, bridge, providers='claude antigravity codex'):
     return result.stdout + result.stderr
 
 
+def test_add_help_conditions_the_key_check_gh_1085(tmp_path):
+    """GH-1085: help add promised the key is "checked with that endpoint before
+    the profile is saved", while an endpoint that never answered still saved
+    the profile with only a dim note. The page now conditions the check on a
+    verdict and says the save can be unchecked — with and without the bridge,
+    whose conditional sign-in rows are unchanged."""
+    claim = ("API key: sent to Anthropic or a gateway. The key is checked before saving "
+             "only if the endpoint answers with a verdict. Otherwise the profile can be "
+             "saved unchecked, and add says so.")
+    for bridge in (False, True):
+        out = _help_add(tmp_path, bridge=bridge)
+        flat = re.sub(r"\s+", " ", out)
+        assert claim in flat, flat
+        assert "checked with that endpoint before the profile is saved" not in flat, flat
+        if bridge:
+            assert ("Antigravity, Codex: sign in to that service with your browser "
+                    "(through cliproxyapi).") in flat, flat
+        else:
+            assert "sign in to that service" not in flat, flat
+            assert "cliproxyapi" not in flat, flat
+
+
 def test_add_help_names_provider_logins_only_when_the_bridge_is_installed(tmp_path):
     without = _help_add(tmp_path, bridge=False)
     assert 'cliproxyapi' not in without

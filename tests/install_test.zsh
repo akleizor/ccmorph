@@ -684,6 +684,21 @@ else
 fi
 grep -qxF "  security delete-generic-password -s ccmorph -a team.api_key" "$d/out" \
   && ok "state-dir uninstall: keychain refs are read off the redirected confs" || { fail "state-dir uninstall: keychain line missing"; cat "$d/out" }
+# A login-scoped item needs an explicit keychain even if it is not in the
+# search list. The legacy command above still uses that list.
+printf 'type=apikey\napi_key=%s\n' 'keychain:login.fixture.team.api_key' > "$state/team.conf"
+command tee "$d/bin/security" >/dev/null <<'SECURITY_STUB'
+#!/bin/sh
+[ "$1" = login-keychain ] || exit 1
+printf '    "/fixture/login with spaces.keychain-db"\n'
+SECURITY_STUB
+chmod +x "$d/bin/security"
+env -i HOME="$d/home" ZDOTDIR="$d/home" PATH="$d/bin:/usr/bin:/bin" CCMORPH_STATE_DIR="$state" \
+  zsh "$REPO/install.sh" --uninstall >"$d/login-out" 2>&1
+login_delete="  security delete-generic-password -s ccmorph -a login.fixture.team.api_key '/fixture/login with spaces.keychain-db'"
+grep -qxF "$login_delete" "$d/login-out" \
+  && ok "state-dir uninstall: explicitly targets the login keychain" \
+  || { fail "state-dir uninstall: login keychain target missing"; cat "$d/login-out"; }
 grep -qF "\"$d/home/.claude/plugins/marketplaces/example\"" "$d/home/.claude/plugins/known_marketplaces.json" \
   && ok "state-dir uninstall: the plugin repair walks the redirected profile homes" \
   || { fail "state-dir uninstall: plugin index still spelled through the profile"; cat "$d/home/.claude/plugins/known_marketplaces.json" }

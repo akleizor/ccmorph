@@ -27,6 +27,14 @@ class Box:
         self.state = home / state
         (self.state / 'profiles').mkdir(parents=True)
         (home / 'bin').mkdir()
+        # A scratch HOME does not isolate macOS's login keychain: the first-use
+        # migration and add's own store would write fixture keys into the
+        # operator's keychain (GH-915, GH-1085). The fixture's own security
+        # fails every call, so "no login keychain" is its state; a test that
+        # needs one replaces this stub.
+        security = home / 'bin/security'
+        security.write_text('#!/bin/sh\nexit 1\n')
+        security.chmod(0o755)
         (home / '.claude/projects').mkdir(parents=True)
         claude = home / 'bin/claude'
         claude.write_text(
@@ -292,6 +300,61 @@ def test_add_done_messages_use_display_names(box):
     assert out.returncode == 0, out.stderr
     assert 'Added nat1 (API key → https://api.anthropic.com)' in out.stdout
     assert 'Each launch asks which model' not in out.stdout + out.stderr
+
+
+def test_add_reports_the_actual_conf_path_gh_1085(tmp_path):
+    """GH-1085: add's Added line named the endpoint alone, while a differently
+    built install could move the same key into the login keychain. The success
+    line now names where the key actually rests: here, no login keychain, so
+    the exact redirected conf path, in plaintext. The key reaches the file and
+    nowhere else."""
+    box = Box(tmp_path, 'state [redirected]')
+    curl = box.home / 'bin/curl'
+    curl.write_text("#!/bin/sh\nprintf '%s\\n' '{\"data\":[]}' '__CCMORPH_STATUS__200'\n")
+    curl.chmod(0o755)
+    key = 'add1085-canary-key'
+    out = box.run('add', 'work', answer='3\nanthropic\n' + key + '\n')
+    assert out.returncode == 0, out.stderr
+    conf = box.state / 'work.conf'
+    receipt = f'Added work (API key → api.anthropic.com) — API key stored in {conf} (plaintext)'
+    assert out.stdout.count('Added ') == 1, out.stdout
+    assert receipt in out.stdout, out.stdout
+    assert key not in out.stdout + out.stderr
+    assert key in conf.read_text()
+    assert stat.S_IMODE(conf.stat().st_mode) == 0o600
+
+
+# GH-1085: the help page promised the key is "checked with that endpoint before
+# the profile is saved", while an endpoint that never answered still saved the
+# profile with only a dim note. The four answers below pin the actual contract:
+# a 2xx accepts and saves, 401 refuses and saves nothing, and 403 or silence
+# saves unchecked and says so.
+@pytest.mark.parametrize('body,row,rc,saved,accepted', [
+    ("printf '%s\\n' '{\"data\":[]}' '__CCMORPH_STATUS__200'\n",
+     'accepted the API key (HTTP 200)', 0, True, True),
+    ("printf '%s\\n' '' '__CCMORPH_STATUS__401'\n",
+     'rejected the API key (HTTP 401)', 1, False, False),
+    ("printf '%s\\n' '' '__CCMORPH_STATUS__403'\n",
+     'listing not allowed (HTTP 403) — the key was not checked', 0, True, False),
+    ('exit 28\n', 'did not answer, so the API key was not checked', 0, True, False),
+], ids=['accepted', 'rejected', 'listing-not-allowed', 'no-answer'])
+def test_add_endpoint_verdict_controls_the_save_gh_1085(box, body, row, rc, saved, accepted):
+    """The 401 case is followed by EOF at the re-ask, so the add ends without a
+    profile: a refusal is never a save, and no answer is a save said aloud."""
+    curl = box.home / 'bin/curl'
+    curl.write_text('#!/bin/sh\n' + body)
+    curl.chmod(0o755)
+    key = 'add1085-endpoint-key'
+    out = box.run('add', 'demo', answer='3\nanthropic\n' + key + '\n')
+    assert out.returncode == rc, out.stdout + out.stderr
+    assert row in out.stdout + out.stderr, out.stdout + out.stderr
+    conf = box.state / 'demo.conf'
+    assert conf.exists() == saved, out.stdout + out.stderr
+    if saved:
+        assert key in conf.read_text()
+    else:
+        assert 'Added' not in out.stdout, out.stdout
+    assert ('accepted the API key' in out.stdout + out.stderr) == accepted
 
 
 def test_add_menu_names_each_kind_and_explains_a_provider_login(box):

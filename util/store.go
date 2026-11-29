@@ -8,6 +8,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"strings"
 	"unicode"
@@ -117,7 +118,10 @@ func refuse(format string, a ...any) error { return &refusal{fmt.Sprintf(format,
 // StoreChange is what a set or configure operation saves; a Snapshot, when set,
 // must still match the profile's files. Type, Endpoint and Credential are read by
 // configure only.
-type StoreChange struct{ Model, Effort, Snapshot, Type, Endpoint, Credential string }
+type StoreChange struct {
+	Model, Effort, Snapshot, Type, Endpoint, Credential string
+	KeepCredential                                      bool
+}
 
 // StoreArgs is one operation of the profile's configuration store (get, snapshot,
 // model-settings, seed-model-defaults, prepare-launch, set, configure) over its
@@ -496,13 +500,17 @@ func configStoreRun(a StoreArgs, layerWrite bool, out, errw io.Writer) (int, str
 	}
 	changes := ordjson.Clone(defaults).(*ordjson.Obj)
 	changes.Set("model_defaults", "1")
+	credentialField := ""
 	if op == "configure" {
 		switch a.Change.Type {
 		case "apikey":
 			changes.Set("base_url", a.Change.Endpoint)
-			changes.Set("api_key", a.Change.Credential)
+			credentialField = "api_key"
 		case "token":
-			changes.Set("token", a.Change.Credential)
+			credentialField = "token"
+		}
+		if credentialField != "" && !a.Change.KeepCredential {
+			changes.Set(credentialField, a.Change.Credential)
 		}
 	}
 	for _, name := range changes.Keys() {
@@ -637,6 +645,16 @@ func configStoreRun(a StoreArgs, layerWrite bool, out, errw io.Writer) (int, str
 		return 0, "", cerr
 	}
 	cleanup()
+	// A replacement stops referencing the old login item. Remove it only
+	// after the new conf is committed; a failed save still needs the old item.
+	if runtime.GOOS == "darwin" && !a.Change.KeepCredential && credentialField != "" {
+		for _, line := range lines {
+			key, old, _ := strings.Cut(line, "=")
+			if key == credentialField && old != a.Change.Credential && profile.IsLoginKeychainRef(old) {
+				keychainDeleteRef(old)
+			}
+		}
+	}
 	switch {
 	case op == "prepare-launch":
 		if materialize == "" {

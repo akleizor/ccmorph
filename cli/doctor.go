@@ -386,16 +386,23 @@ func (l *launcher) doctorCompinit(c zshCompletion) {
 	}
 }
 
-// credentialStorage says where a profile's credential is kept: the login
-// keychain when the conf carries only its keychain reference, the conf file
-// when it holds the value itself. The caller's read has already resolved the
-// reference into the value, so the raw conf is what answers; the value never
-// appears in the answer.
-func credentialStorage(conf, field string) string {
-	if _, raw, err := ctxwindow.ReadConf(conf); err == nil && strings.HasPrefix(raw[field], "keychain:") {
-		return "in the login keychain"
+// credentialStorageRow is doctor's one line about where a present credential
+// rests. A conf-held credential is a choice with a consequence, reported as
+// INFO — never an OK that reads as "plaintext is fine", and never a WARN that
+// reads as "something is wrong" (GH-1085). A keychain reference keeps its OK
+// row, and a raw conf that cannot answer says so rather than guessing.
+func credentialStorageRow(conf, field string) (kind, msg string) {
+	account, known := credentialLocation(conf, field)
+	switch {
+	case !known:
+		return "INFO", "credentials: cannot tell where the credential is stored (value hidden)"
+	case account != "":
+		if profile.IsLoginKeychainRef("keychain:" + account) {
+			return "OK", "credentials: present in the login keychain (value hidden)"
+		}
+		return "OK", "credentials: present in a keychain (value hidden)"
 	}
-	return "in the conf file, unencrypted"
+	return "INFO", "credentials: keeping the credential in the conf instead of the login keychain leaves it unencrypted; a copy of the conf includes it (value hidden)"
 }
 
 func (l *launcher) doctor(name string, verbose bool) int {
@@ -685,9 +692,12 @@ func (l *launcher) doctor(name string, verbose bool) int {
 	rows, _, keyRejected, listing := util.DoctorRoute(name, typ, base, model, f["model_map"], need, key, home, verbose)
 	if key != "" {
 		// The endpoint refused it (a FAIL row below): "present" would call a
-		// rejected credential fine above its FAIL (GH-272).
+		// rejected credential fine above its FAIL (GH-272). A conf-held
+		// credential is a choice with a consequence, not an OK line: plaintext
+		// is neither the healthy state nor a broken one (GH-1085).
 		if !keyRejected {
-			report("OK", "credentials: present "+credentialStorage(conf, keyField)+" (value hidden)")
+			kind, msg := credentialStorageRow(conf, keyField)
+			report(kind, msg)
 		}
 	} else {
 		switch typ {

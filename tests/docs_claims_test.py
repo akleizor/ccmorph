@@ -143,17 +143,28 @@ def test_security_tells_one_credential_storage_story_issue_262():
     keychain while a later section denied any keychain integration — a reader
     could not tell where a key would live. The one story, both halves: the
     login keychain on macOS when there is one, the conf file otherwise, and
-    what each does and does not defend against."""
+    what each does and does not defend against.
+
+    #1085: a new API-key profile stores its key when `add` saves it, while an
+    existing plain key or token moves on first use — two moments, one story,
+    pinned separately so neither can stand in for the other."""
     flat = _flatten(SECURITY.read_text(encoding="utf-8"))
     assert "There is no keychain integration" not in flat, (
         "SECURITY.md still denies the keychain integration the product has")
     assert "Credentials are stored unencrypted" not in flat, (
         "SECURITY.md still states the pre-keychain blanket claim")
-    assert "move to the login keychain on first use" in flat, (
-        "SECURITY.md no longer states the macOS keychain half of the story")
-    assert "no login keychain" in flat, (
+    assert ("a new API-key profile stores its key in the login keychain "
+            "when `add` saves it" in flat), (
+        "SECURITY.md no longer states where a new API key is stored at add time")
+    assert "a plain key or token already in a conf moves there on first use" in flat, (
+        "SECURITY.md no longer states the first-use move of an existing plain credential")
+    assert "no usable login keychain" in flat, (
         "SECURITY.md no longer states the fallback half: with no login keychain "
         "the credential stays in the conf")
+    assert "copy of the file is the credential itself" in flat, (
+        "SECURITY.md no longer says a copied plaintext conf carries the key")
+    assert "New items are created explicitly in the login keychain under fresh accounts" in flat, (
+        "SECURITY.md no longer distinguishes the login destination and account isolation")
     assert "not a boundary inside your own session" in flat, (
         "SECURITY.md no longer says what the login keychain does not defend against")
 
@@ -310,6 +321,32 @@ def _add_paragraph(text):
         if ADD_PROMPT_MARKER in para:
             return _flatten(para)
     raise AssertionError(f"docs/guide.md has no paragraph containing {ADD_PROMPT_MARKER!r}")
+
+
+# GH-1085: add's docs must describe the save the code performs: the key is
+# checked only on a verdict, an unchecked save is said aloud, and the success
+# line names where the key actually rests — at add time on macOS, versus the
+# first-use migration an existing plain credential waits for.
+def test_add_docs_describe_the_storage_and_unchecked_save_gh_1085():
+    para = _add_paragraph(GUIDE.read_text(encoding="utf-8"))
+    assert "a refused key is asked for again rather than saved" in para, para
+    assert ("when the endpoint does not answer, or answers without a verdict, "
+            "the profile is saved unchecked and the add says so") in para, para
+    assert "tries the login keychain at add" in para, para
+    assert "the success line names the login keychain item" in para, para
+    assert "the line names that path instead" in para, para
+    guide = _flatten(GUIDE.read_text(encoding="utf-8"))
+    assert ("On macOS a new API key is stored in the login keychain "
+            "when `ccmorph add` saves it" in guide), (
+        "the guide's .conf table no longer distinguishes a new API key's add-time storage")
+    assert "a plain key already in a conf moves there on first use" in guide, (
+        "the guide's .conf table no longer names the first-use migration")
+    architecture = _flatten(ARCHITECTURE.read_text(encoding="utf-8"))
+    assert "a new API-key profile stores its key in the login keychain" in architecture, (
+        "ARCHITECTURE.md no longer states add-time API-key storage")
+    assert ("plain `api_key` and `token` values already in a conf "
+            "move there on first use" in architecture), (
+        "ARCHITECTURE.md no longer distinguishes the first-use migration")
 
 
 def test_guide_add_names_the_shared_home_issue_1037():

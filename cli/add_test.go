@@ -10,6 +10,8 @@ import (
 	"syscall"
 	"testing"
 	"time"
+
+	"github.com/akleizor/ccmorph/util"
 )
 
 // Issue #283: every browser-login row names the product or plan it signs in to,
@@ -220,5 +222,310 @@ func TestProviderLoginFindsTheCredentialUnderABracketedRoot(t *testing.T) {
 	}
 	if _, err := os.Stat(filepath.Join(dir, "auth", "demo", "cred.json")); err != nil {
 		t.Fatalf("the written credential was not found by the scan: %v", err)
+	}
+}
+
+// GH-1085: add's receipt and doctor both answer where a credential rests from
+// the raw conf, not from the resolved value and not from the OS: a plain value
+// is a stored credential in the conf, a keychain reference names its account,
+// and an absent or empty field answers nothing. The plaintext value itself is
+// never the answer.
+func TestCredentialLocationReadsTheRawConf(t *testing.T) {
+	dir := t.TempDir()
+	write := func(name, text string) string {
+		t.Helper()
+		path := filepath.Join(dir, name)
+		if err := os.WriteFile(path, []byte(text), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		return path
+	}
+	const canary = "sk-ant-api03-location-canary"
+	plain := write("plain.conf", "type=apikey\napi_key="+canary+"\n")
+	if account, known := credentialLocation(plain, "api_key"); account != "" || !known {
+		t.Fatalf("plaintext: account %q known %v; want no account and known", account, known)
+	}
+	ref := write("ref.conf", "type=apikey\napi_key="+"keychain:"+"demo.api_key\n")
+	if account, known := credentialLocation(ref, "api_key"); account != "demo.api_key" || !known {
+		t.Fatalf("keychain reference: account %q known %v; want demo.api_key and known", account, known)
+	}
+	if account, known := credentialLocation(filepath.Join(dir, "absent.conf"), "api_key"); account != "" || known {
+		t.Fatalf("absent conf: account %q known %v; want no answer", account, known)
+	}
+	missing := write("missing.conf", "type=apikey\n")
+	if account, known := credentialLocation(missing, "api_key"); account != "" || known {
+		t.Fatalf("absent field: account %q known %v; want no answer", account, known)
+	}
+	empty := write("empty.conf", "type=apikey\napi_key=keychain:\n")
+	if account, known := credentialLocation(empty, "api_key"); account != "" || known {
+		t.Fatalf("empty reference: account %q known %v; want no answer", account, known)
+	}
+	account, _ := credentialLocation(plain, "api_key")
+	if strings.Contains(account, canary) {
+		t.Fatalf("the location answer carried the plaintext value: %q", account)
+	}
+}
+
+// GH-1085: the receipt's storage clause answers from the raw conf and names
+// each of the three outcomes, never the key and never a guess.
+func TestAPIKeyStorageSuffix(t *testing.T) {
+	dir := t.TempDir()
+	write := func(name, text string) string {
+		t.Helper()
+		path := filepath.Join(dir, name)
+		if err := os.WriteFile(path, []byte(text), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		return path
+	}
+	plain := write("plain.conf", "type=apikey\napi_key=sk-ant-api03-1085-add-canary\n")
+	if got, want := apiKeyStorageSuffix(plain, "api_key"), " — API key stored in "+plain+" (plaintext)"; got != want {
+		t.Errorf("plaintext suffix = %q, want %q", got, want)
+	}
+	ref := write("ref.conf", "type=apikey\napi_key="+"keychain:"+"demo.api_key\n")
+	want := " — API key stored in a keychain (service ccmorph, account demo.api_key)"
+	if got := apiKeyStorageSuffix(ref, "api_key"); got != want {
+		t.Errorf("keychain suffix = %q, want %q", got, want)
+	}
+	if got, want := apiKeyStorageSuffix(filepath.Join(dir, "missing.conf"), "api_key"),
+		" — could not confirm where the API key is stored"; got != want {
+		t.Errorf("unreadable conf suffix = %q, want %q", got, want)
+	}
+}
+
+// addReceiptFixture is one isolated add: a redirected state root carrying a
+// space and brackets, its own profiles dir, an empty libexec (so no sizing
+// probe follows the save), and a PATH whose first entry holds this test's curl
+// and security doubles — a scratch HOME alone does not isolate a macOS login
+// keychain.
+type addReceiptFixture struct {
+	l                *launcher
+	state, profiles  string
+	bin, calls, item string
+}
+
+func newAddReceiptFixture(t *testing.T, securityBody string) *addReceiptFixture {
+	t.Helper()
+	t.Setenv("HOME", t.TempDir())
+	root := t.TempDir()
+	f := &addReceiptFixture{
+		state:    filepath.Join(root, "state [redirected]"),
+		profiles: filepath.Join(root, "profiles"),
+		bin:      filepath.Join(root, "bin"),
+		calls:    filepath.Join(root, "security.calls"),
+		item:     filepath.Join(root, "security.stdin"),
+	}
+	for _, d := range []string{f.state, f.profiles, f.bin, filepath.Join(root, "libexec"), filepath.Join(root, "tmp")} {
+		if err := os.MkdirAll(d, 0o700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	t.Setenv("TMPDIR", filepath.Join(root, "tmp"))
+	t.Setenv("SECURITY_CALLS", f.calls)
+	t.Setenv("SECURITY_STDIN", f.item)
+	curl := "#!/bin/sh\nprintf '%s\\n' '{\"data\":[]}' '__CCMORPH_STATUS__200'\n"
+	if err := os.WriteFile(filepath.Join(f.bin, "curl"), []byte(curl), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if securityBody != "" {
+		if err := os.WriteFile(filepath.Join(f.bin, "security"), []byte(securityBody), 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	t.Setenv("PATH", f.bin+string(os.PathListSeparator)+os.Getenv("PATH"))
+	f.l = &launcher{dir: f.state, profileDirs: f.profiles, libexec: filepath.Join(root, "libexec")}
+	return f
+}
+
+const addTestLoginKeychain = "/fixture/login with spaces.keychain-db"
+const addTestKeychainPaths = `case "$1" in
+login-keychain) printf '    "%s"\n' '` + addTestLoginKeychain + `'; exit 0 ;;
+default-keychain) printf '    "/fixture/not-the-login.keychain-db"\n'; exit 0 ;;
+esac
+`
+
+// securityLogsItsCalls records argv separately from the fake’s answer.
+const securityLogsItsCalls = "#!/bin/sh\nprintf '%s\\n' \"$*\" >> \"$SECURITY_CALLS\"\n"
+
+// pipeAddAnswers feeds the piped add wizard answers and makes every prompt
+// non-interactive; restored after the test.
+func pipeAddAnswers(t *testing.T, answers ...string) {
+	t.Helper()
+	in, w, err := os.Pipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := w.WriteString(strings.Join(answers, "\n") + "\n"); err != nil {
+		w.Close()
+		t.Fatal(err)
+	}
+	w.Close()
+	oldIn, oldTTY := os.Stdin, isTTY
+	os.Stdin, isTTY = in, func(int) bool { return false }
+	t.Cleanup(func() { os.Stdin, isTTY = oldIn, oldTTY; in.Close() })
+}
+
+// GH-1085: the Added line names where the key actually rests. A keychain that
+// takes the key leaves a reference in the conf and names the item; one that
+// refuses, or no keychain at all, leaves the mode-0600 conf and names that
+// path. The add-time store is scoped to the new profile, and no command error
+// (which can carry the key) reaches the screen.
+func TestAddAPIKeyReportsTheSavedCredentialLocation(t *testing.T) {
+	// Nonparallel: it pins the package's goos seam and os.Stdin.
+	const name = "demo"
+	const key = "sk-ant-api03-1085-add-canary"
+	const endpointSecret = "1085-endpoint-canary"
+	const url = "https://user:" + endpointSecret + "@gw.example.invalid/v1?key=" + endpointSecret
+	const shown = "https://gw.example.invalid/v1"
+	// A sibling conf the add must never touch: its key is plain, and it would be
+	// migrated by a walk this add may not run.
+	sibling := "type=apikey\napi_key=sk-sibling-plain-1085\n"
+	answers := []string{"custom", url, key}
+	for _, tc := range []struct {
+		name          string
+		security      string
+		linux         bool
+		writeFails    bool
+		wantPlaintext bool
+		wantCalls     string
+		wantStdin     bool
+		wantRC        int
+	}{
+		{
+			name: "keychain takes the key",
+			security: securityLogsItsCalls +
+				addTestKeychainPaths +
+				"if [ \"$1\" = -i ]; then IFS= read -r line; printf '%s\\n' \"$line\" >> \"$SECURITY_STDIN\"; exit 0; fi\nexit 1\n",
+			wantCalls: "login-keychain\n-i\n",
+			wantStdin: true,
+			wantRC:    0,
+		},
+		{
+			name: "keychain refuses the key",
+			security: securityLogsItsCalls +
+				addTestKeychainPaths +
+				"if [ \"$1\" = -i ]; then IFS= read -r line; printf '%s\\n' \"$line\" >> \"$SECURITY_STDIN\"; printf 'refused %s\\n' \"$line\" >&2; exit 1; fi\nexit 1\n",
+			wantPlaintext: true,
+			wantCalls:     "login-keychain\n-i\n",
+			wantStdin:     true,
+			wantRC:        0,
+		},
+		{
+			name:          "no login keychain even when a default exists",
+			security:      securityLogsItsCalls + "[ \"$1\" = default-keychain ] && printf '    \"/fixture/default.keychain-db\"\\n' && exit 0\nexit 1\n",
+			wantPlaintext: true,
+			wantCalls:     "login-keychain\n",
+			wantRC:        0,
+		},
+		{
+			// The keychain attempt is add's darwin step: off darwin it must not
+			// run, even when a security on PATH would happily take the key.
+			name: "another OS never reaches a keychain",
+			security: securityLogsItsCalls +
+				addTestKeychainPaths +
+				"if [ \"$1\" = -i ]; then IFS= read -r line; printf '%s\\n' \"$line\" >> \"$SECURITY_STDIN\"; exit 0; fi\nexit 1\n",
+			linux:         true,
+			wantPlaintext: true,
+			wantRC:        0,
+		},
+		{
+			name:       "conf write fails",
+			security:   securityLogsItsCalls + "exit 0\n",
+			writeFails: true,
+			wantRC:     1,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			oldGOOS := goos
+			goos = "darwin"
+			if tc.linux {
+				goos = "linux"
+			}
+			t.Cleanup(func() { goos = oldGOOS })
+			f := newAddReceiptFixture(t, tc.security)
+			t.Cleanup(func() { util.ReleaseLive(f.l.profileDirs, name) })
+			if err := os.WriteFile(f.l.conf("sibling"), []byte(sibling), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			if tc.writeFails {
+				// A file where the state root should be: the conf write is the
+				// first step that fails, and no keychain attempt follows it.
+				blocked := filepath.Join(t.TempDir(), "state-is-a-file")
+				if err := os.WriteFile(blocked, []byte("x"), 0o600); err != nil {
+					t.Fatal(err)
+				}
+				f.l.dir = blocked
+			}
+			pipeAddAnswers(t, answers...)
+			out, rc := readerOutput(t, func() int { return f.l.addAPIKey(name) })
+			if rc != tc.wantRC {
+				t.Fatalf("add rc %d, want %d; output:\n%s", rc, tc.wantRC, out)
+			}
+			if strings.Contains(out, key) || strings.Contains(out, endpointSecret) {
+				t.Fatalf("the add printed a credential or the endpoint's login/query: %q", out)
+			}
+			calls, _ := os.ReadFile(f.calls)
+			if got := string(calls); got != tc.wantCalls {
+				t.Fatalf("security was run %q, want %q", got, tc.wantCalls)
+			}
+			if tc.writeFails {
+				if strings.Contains(out, "Added") {
+					t.Fatalf("a failed conf write printed a success line: %q", out)
+				}
+				if _, err := os.Stat(f.item); !os.IsNotExist(err) {
+					t.Fatalf("a failed conf write reached the keychain: %v", err)
+				}
+				return
+			}
+			conf, err := os.ReadFile(f.l.conf(name))
+			if err != nil {
+				t.Fatal(err)
+			}
+			account, known := credentialLocation(f.l.conf(name), "api_key")
+			if !known || (account == "") != tc.wantPlaintext || (!tc.wantPlaintext && !strings.HasSuffix(account, "."+name+".api_key")) {
+				t.Fatal("the conf does not identify the expected storage")
+			}
+			wantPrefix := "type=apikey\napi_key=keychain:" + account + "\n"
+			if tc.wantPlaintext {
+				wantPrefix = "type=apikey\napi_key=" + key + "\n"
+			}
+			if got := string(conf); !strings.HasPrefix(got, wantPrefix) || !strings.Contains(got, "base_url="+url+"\n") {
+				t.Fatalf("conf = %q, want it to start %q and carry the endpoint", got, wantPrefix)
+			}
+			receipt := "Added " + name + " (API key → " + shown + ")"
+			if tc.wantPlaintext {
+				receipt += " — API key stored in " + f.l.conf(name) + " (plaintext)"
+			} else {
+				receipt += " — API key stored in the login keychain (service ccmorph, account " + account + ")"
+			}
+			if !strings.Contains(out, receipt) {
+				t.Fatalf("the Added line does not name where the key rests; want %q in:\n%s", receipt, out)
+			}
+			if got := strings.Count(out, "Added "); got != 1 {
+				t.Fatalf("the add printed %d Added lines, want one: %q", got, out)
+			}
+			if tc.wantStdin {
+				item, err := os.ReadFile(f.item)
+				if err != nil {
+					t.Fatalf("the keychain received no item: %v", err)
+				}
+				// A refusal leaves no reference; still require the submitted item
+				// to have the account shape and the exact credential and destination.
+				if tc.wantPlaintext {
+					_, tail, _ := strings.Cut(string(item), ` -a "`)
+					account, _, _ = strings.Cut(tail, `"`)
+				}
+				want := `add-generic-password -s ccmorph -a "` + account + `" -w "` + key + `" "` + addTestLoginKeychain + "\"\n"
+				if string(item) != want || !strings.HasPrefix(account, "login.") || !strings.HasSuffix(account, "."+name+".api_key") {
+					t.Fatal("add did not target the login keychain explicitly with a create-only write")
+				}
+			} else if _, err := os.Stat(f.item); !os.IsNotExist(err) {
+				t.Fatalf("a keychain write ran without a usable keychain: %v", err)
+			}
+			// The add-time store touches exactly the one conf it wrote.
+			if got, err := os.ReadFile(f.l.conf("sibling")); err != nil || string(got) != sibling {
+				t.Fatalf("the sibling conf was rewritten by the add: %q (%v)", got, err)
+			}
+		})
 	}
 }
