@@ -490,8 +490,9 @@ func TestHelpOverviewStillTeachesEveryRunUse(t *testing.T) {
 }
 
 // GH-1034: the map is the same map before and after the first profile exists
-// — a saved profile changes the footer's Start here line (an example, not a
-// row), never the commands on offer.
+// — a saved profile changes the footer's Start here line (GH-1080: the first
+// profile example becomes the command that sets a default), never the
+// commands on offer.
 func TestHelpOverviewRowsDoNotDependOnSavedProfiles(t *testing.T) {
 	t.Setenv("PATH", t.TempDir())
 	empty, saved := t.TempDir(), t.TempDir()
@@ -504,7 +505,10 @@ func TestHelpOverviewRowsDoNotDependOnSavedProfiles(t *testing.T) {
 		if !strings.Contains(fresh, "Start here: ccmorph add work") {
 			t.Errorf("help %q with no profile does not say where to start:\n%s", topic, fresh)
 		}
-		if strings.Contains(after, "Start here") {
+		if !strings.Contains(after, "Start here: ccmorph use <profile>") {
+			t.Errorf("help %q with a saved profile does not name the command that makes a default:\n%s", topic, after)
+		}
+		if strings.Contains(after, "add work") {
 			t.Errorf("help %q with a saved profile still sends a started reader to a first profile:\n%s", topic, after)
 		}
 		if got, want := overviewRows(after), overviewRows(fresh); !reflect.DeepEqual(got, want) {
