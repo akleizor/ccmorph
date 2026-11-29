@@ -1614,7 +1614,9 @@ class PickerTTYTest(unittest.TestCase):
         # no bare value line is written beside it (it used to be echoed and
         # folded, and the echo was still the stream's own line).
         self.assertIn('Saved demo model = picker-beta (new sessions)', '\n'.join(screen(out)), out)
-        self.assertNotIn('picker-beta', [line.strip() for line in out.splitlines()], out)
+        # One occurrence in the picker summary and one in Saved, even if
+        # cursor escapes would obscure an extra value from a line-wise check.
+        self.assertEqual(out.count('picker-beta'), 2, out)
 
     def test_one_long_model_id_leaves_the_names_readable_issue_385(self):
         """A search picker keeps every name in sight beside one very long model id.
