@@ -14,12 +14,9 @@ import (
 
 func interactive(a string) bool { return a == "-i" || a == "--interactive" }
 
-// sameTerminal reports whether a and b are one terminal: the screen a person
-// reads both on.
-func sameTerminal(a, b *os.File) bool {
-	if !isTTY(int(a.Fd())) || !isTTY(int(b.Fd())) {
-		return false
-	}
+// oneStream reports whether a and b share a destination, such as one
+// terminal, one log file, or one pipe.
+func oneStream(a, b *os.File) bool {
 	sa, errA := a.Stat()
 	sb, errB := b.Stat()
 	return errA == nil && errB == nil && os.SameFile(sa, sb)
@@ -287,18 +284,14 @@ func (l *launcher) getSet(verb string, args []string) int {
 	if _, rc := l.runStore(set, os.Stderr); rc != 0 {
 		return 1
 	}
-	// stdout carries the value alone on its own line only when it is not the
-	// screen a person reads: that is how a script captures it. On the screen
-	// the Saved sentence already names the value it saved, so the bare line is
-	// never written there — the #358 fold wrote it and erased it, and the echo
-	// was still the stream's first line: a recorder, a log, or a slow terminal
-	// read it as unrelated output before the note (GH-1079). Hidden stderr
-	// leaves the value as the one line that prints; a shared terminal, dumb or
-	// not, sees the note alone.
-	if !sameTerminal(os.Stdout, os.Stderr) {
+	// A shared stream gets the save note alone (GH-1079). Separate stdout
+	// still carries the bare value for scripts; a terminal on stderr gets
+	// the note even when stdout is being captured elsewhere.
+	shared := oneStream(os.Stdout, os.Stderr)
+	if !shared {
 		fmt.Println(value)
 	}
-	if isTTY(2) {
+	if shared || isTTY(2) {
 		fmt.Fprintf(os.Stderr, "%sSaved%s %s %s = %s%s%s %s(new sessions)%s\n",
 			l.accent, l.reset, name, key, l.bold, value, l.reset, l.dim, l.reset)
 	}
