@@ -455,7 +455,7 @@ func (l *launcher) runVerb(args []string) int {
 func (l *launcher) probeVerb(args []string) int {
 	var a []string
 	if len(args) > 0 && (args[0] == "-i" || args[0] == "--interactive") {
-		p, ok := l.menuProfile()
+		p, ok := l.menuProfile("apikey", "provider")
 		if !ok {
 			return 1
 		}

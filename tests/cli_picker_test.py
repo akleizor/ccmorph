@@ -1386,6 +1386,34 @@ class PickerTTYTest(unittest.TestCase):
                 assert 'pass the value directly' in result.stderr, result.stderr
                 assert 'for example:' not in result.stderr, result.stderr
 
+    def test_headless_probe_example_names_a_profile_probe_accepts_gh_1080(self):
+        (self.state / 'acct.conf').write_text('type=sub\nemail=demo@example.com\n')
+        (self.state / 'bearer.conf').write_text('type=token\ntoken=sample\n')
+        self.profile('gateway')
+        provider = self.state / 'provider.conf'
+        provider.write_text('type=provider\nprovider=mockprov\n')
+
+        def probe():
+            return subprocess.run(
+                ['zsh', '-fc', 'source "$1"\nccmorph probe -i', 'test', str(CCMORPH)],
+                env=self.env(fzf=False), stdin=subprocess.DEVNULL, capture_output=True,
+                text=True, timeout=HANG_TIMEOUT, start_new_session=True)
+
+        result = probe()
+        assert result.returncode != 0
+        lines = result.stderr.splitlines()
+        assert 'gateway' in lines, result.stderr
+        assert lines[-1] == 'ccmorph: name the profile instead, for example: ccmorph probe gateway', result.stderr
+        (self.state / 'gateway.conf').unlink()
+        result = probe()
+        assert result.returncode != 0
+        assert result.stderr.splitlines()[-1].endswith('ccmorph probe provider'), result.stderr
+        provider.unlink()
+        result = probe()
+        assert result.returncode != 0
+        assert 'no compatible profiles' in result.stderr, result.stderr
+        assert 'for example:' not in result.stderr, result.stderr
+
     def test_cancelling_a_profile_picker_does_not_suggest_an_example_gh_1080(self):
         self.profile()
         rc, out, missed = run_pty('source "$1"\nccmorph inspect', self.env(),
