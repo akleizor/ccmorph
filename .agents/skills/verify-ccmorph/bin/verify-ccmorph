@@ -33,7 +33,6 @@ import time
 
 ROOT = os.path.realpath(os.path.join(os.path.dirname(os.path.realpath(__file__)), *[".."] * 4))
 CCMORPH = os.path.join(ROOT, "bin", "ccmorph")
-CCMORPH_CORE = os.path.join(ROOT, "libexec", "ccmorph-core")
 
 # A stub standing in for the native `claude`: it records the profile home and the argv a
 # launch handed it, so `run` is proven by what the launch actually passed, not by its own words.
@@ -260,30 +259,6 @@ def touched(paths):
     return [f for f in GATE_SAFE if f in hit]
 
 
-def ensure_core():
-    """Build the Go core when the tree has none.
-
-    Every driver runs bin/ccmorph, which execs libexec/ccmorph-core. A landing
-    tree is a fresh worktree with no build artifacts, so a driver that assumed
-    `make shim` had run died 127 before it could prove anything. The build is
-    the gate's documented precondition (SKILL.md -> Merge gate); the driver now
-    enforces it itself. A core the tree already carries is used as is.
-    """
-    if os.access(CCMORPH_CORE, os.X_OK):
-        return None
-    try:
-        p = subprocess.run(["make", "shim"], cwd=ROOT, capture_output=True,
-                           text=True, timeout=120)
-    except (OSError, subprocess.TimeoutExpired) as exc:
-        return f"cannot build {CCMORPH_CORE}: {exc}"
-    if p.returncode != 0:
-        detail = (p.stderr or p.stdout).strip().splitlines()
-        return f"make shim failed (exit {p.returncode}): {detail[-1] if detail else 'no output'}"
-    if not os.access(CCMORPH_CORE, os.X_OK):
-        return f"make shim did not produce {CCMORPH_CORE}"
-    return None
-
-
 def drive(feature, evidence):
     home = Home()
     t0 = time.time()
@@ -340,10 +315,6 @@ def main():
         print(f"verify-ccmorph: no {CCMORPH}; run this from the checkout", file=sys.stderr)
         return 2
     os.makedirs(a.evidence, exist_ok=True)
-    err = ensure_core()
-    if err:
-        print(f"verify-ccmorph: {err}", file=sys.stderr)
-        return 2
     return 0 if all([drive(f, a.evidence) for f in features]) else 1
 
 

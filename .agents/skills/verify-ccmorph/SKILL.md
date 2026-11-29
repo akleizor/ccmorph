@@ -18,11 +18,8 @@ make shim                                                   # builds libexec/ccm
 .agents/skills/verify-ccmorph/bin/verify-ccmorph all --evidence dist/verify/run1
 ```
 
-The driver also runs `make shim` itself when `libexec/ccmorph-core` is missing, so a fresh
-landing tree with no build artifacts drives too instead of failing 127 in the first verb.
-
-Ready = every line reads `PASS`. The whole `all` run is about 2 s once the core is built: seven
-features, each in its own disposable home.
+Ready = every line reads `PASS`. The whole `all` run is about 2 s: seven features, each in its own
+disposable home.
 
 ## Isolation
 
@@ -122,11 +119,7 @@ make shim
 .agents/skills/verify-ccmorph/bin/verify-ccmorph --changed <paths> --evidence <dir>
 ```
 
-If the tree carries no `libexec/ccmorph-core` (a fresh landing worktree), the driver builds it
-with `make shim` before the first feature, so the proof runs instead of dying 127 on a missing
-core. A build failure is reported as the driver's reason and exits 2.
-
 Exit 1 refuses the landing; `<dir>/<feature>.json` joins the reviewer's evidence. Every gate-safe
-feature is offline, credential-free and operator-isolated, and the whole `--changed` run is about 2 s
-once the core is built, far under the 120 s budget. This does not replace `make gate`: the four suites are the repo's own
+feature is offline, credential-free and operator-isolated, and the whole `--changed` run is about 2 s,
+far under the 120 s budget. This does not replace `make gate`: the four suites are the repo's own
 verification, and this skill proves the user-facing commands on top of them.
