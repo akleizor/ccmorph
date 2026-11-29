@@ -50,6 +50,80 @@ func TestJSONLastMovesTheFlagBehindTheProfile(t *testing.T) {
 	}
 }
 
+// GH-1082: only a leading option or separator with extra words gets the
+// name-slot diagnostic. Help, other verbs and other add refusals are unchanged.
+func TestAddRefusalNamesTheMisusedWord(t *testing.T) {
+	for _, c := range []struct {
+		words []string
+		code  int
+		msg   string
+		usage bool
+	}{
+		{[]string{"add", "--type", "apikey", "fl10"}, 1, "unknown option '--type'", true},
+		{[]string{"add", "--type", "apikey"}, 1, "unknown option '--type'", true},
+		{[]string{"add", "--", "fl16"}, 1, "unexpected argument '--'", true},
+		{[]string{"add", "a", "b"}, 2, "unexpected argument 'b'", true},
+		{[]string{"add", "a", "--type"}, 2, "unexpected argument '--type'", true},
+		{[]string{"add", "--type"}, 1, "invalid profile name '--type':", false},
+		{[]string{"add", "-x"}, 1, "invalid profile name '-x':", false},
+		{[]string{"add", "a.b"}, 1, "invalid profile name 'a.b':", false},
+		{[]string{"add", "a.b", "extra"}, 2, "unexpected argument 'extra'", true},
+		{[]string{"add", "--help"}, 0, "", false},
+		{[]string{"add", "--type", "apikey", "--help"}, 0, "", false},
+		{[]string{"login", "--type", "apikey"}, 2, "unexpected argument 'apikey'", false},
+	} {
+		t.Run(strings.Join(c.words, " "), func(t *testing.T) {
+			home := t.TempDir()
+			state := filepath.Join(home, "state")
+			t.Setenv("HOME", home)
+			t.Setenv("_CCMORPH_DIR", state)
+			t.Setenv("_CCMORPH_PROFILE_DIRS", filepath.Join(state, "profiles"))
+			t.Setenv("_CCMORPH_LOG", "")
+			var code int
+			stderr := captureStderr(t, func() {
+				captureStdout(t, func() int {
+					code = Verb(append([]string{"main"}, c.words...))
+					return code
+				})
+			})
+			if code != c.code {
+				t.Errorf("exit %d, want %d: %s", code, c.code, stderr)
+			}
+			if c.msg != "" && !strings.HasPrefix(stderr, "ccmorph: "+c.msg) {
+				t.Errorf("stderr %q, want diagnostic %q", stderr, c.msg)
+			}
+			if c.usage && !strings.Contains(stderr, "usage: ccmorph add <profile>") {
+				t.Errorf("stderr %q, missing add usage", stderr)
+			}
+			if _, err := os.Lstat(state); !os.IsNotExist(err) {
+				t.Errorf("state root should not exist: lstat error = %v", err)
+			}
+		})
+	}
+	// A valid or omitted name goes to dispatch, which must secure state
+	// before it can open the picker or prompt. A file blocks setup here.
+	for _, words := range [][]string{{"add", "work"}, {"add", ""}, {"add"}} {
+		t.Run(strings.Join(words, " "), func(t *testing.T) {
+			state := filepath.Join(t.TempDir(), "not-a-directory")
+			if err := os.WriteFile(state, nil, 0o600); err != nil {
+				t.Fatal(err)
+			}
+			t.Setenv("HOME", filepath.Dir(state))
+			t.Setenv("_CCMORPH_DIR", state)
+			t.Setenv("_CCMORPH_PROFILE_DIRS", filepath.Join(state, "profiles"))
+			t.Setenv("_CCMORPH_LOG", "")
+			stderr := captureStderr(t, func() {
+				if got := Verb(append([]string{"main"}, words...)); got != 1 {
+					t.Errorf("exit %d, want 1", got)
+				}
+			})
+			if !strings.Contains(stderr, "cannot secure ccmorph directories") {
+				t.Errorf("stderr %q, want state setup refusal", stderr)
+			}
+		})
+	}
+}
+
 // GH-862 review: a config pass that keeps the saved model (enter through the
 // prompts) is not a model preference. It must leave the imported model_source
 // marker alone, or list and inspect would start calling the person's Claude

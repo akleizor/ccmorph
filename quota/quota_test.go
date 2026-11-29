@@ -1568,6 +1568,86 @@ func TestQuotaUnreachableGatewayIsNotAZeroMonth(t *testing.T) {
 	}
 }
 
+// GH-1082: the guide promises every row carries plan, error, spend and
+// balance, so a tool that reads a key by name never gets a KeyError on the row
+// a dead gateway leaves. checked stays the one key only a gateway row with an
+// endpoint carries.
+func TestQuotaJSONRowsCarryTheDocumentedKeys(t *testing.T) {
+	useClock(t, time.Date(2026, 10, 20, 12, 0, 0, 0, time.UTC))
+	t.Setenv("XDG_STATE_HOME", t.TempDir())
+	useTransport(t, func(r *http.Request) (*http.Response, error) {
+		if r.URL.Host == "gw-down.example" {
+			return nil, fmt.Errorf("dial gw-down.example: no answer")
+		}
+		return reply(200, `{"data":[]}`), nil
+	})
+	in := "gw-down\tgateway\thttps://gw-down.example\t\tk1\n" +
+		"gw-up\tgateway\thttps://gw-up.example\t\tk2\n" +
+		"gw-none\tgateway\t\t\tk3"
+	jout, errOut, code := run(t, []string{"--json"}, in)
+	if code != 0 {
+		t.Fatalf("exit %d: %s", code, errOut)
+	}
+	var doc struct {
+		Profiles []map[string]json.RawMessage `json:"profiles"`
+	}
+	if err := json.Unmarshal([]byte(jout), &doc); err != nil {
+		t.Fatalf("%v: %s", err, jout)
+	}
+	if len(doc.Profiles) != 3 {
+		t.Fatalf("rows %d: %s", len(doc.Profiles), jout)
+	}
+	checked := map[string]string{`"gw-down"`: "false", `"gw-up"`: "true", `"gw-none"`: ""}
+	for _, row := range doc.Profiles {
+		for _, k := range []string{"profile", "kind", "windows", "read_at", "age_seconds", "stale", "spend"} {
+			if _, ok := row[k]; !ok {
+				t.Errorf("row %s lacks %q: %s", row["profile"], k, jout)
+			}
+		}
+		for _, k := range []string{"plan", "error", "balance"} {
+			if got := string(row[k]); got != `""` {
+				t.Errorf("row %s %s = %q, want empty JSON string", row["profile"], k, got)
+			}
+		}
+		name := string(row["profile"])
+		if want, ok := checked[name]; !ok || string(row["checked"]) != want {
+			t.Errorf("row %s checked = %q, want %q", name, row["checked"], want)
+		}
+		delete(checked, name)
+	}
+	for _, tc := range []struct {
+		entry Entry
+		want  map[string]string
+	}{
+		{Entry{Profile: "p", Kind: "claude", Plan: "Pro"}, map[string]string{
+			"plan": `"Pro"`, "error": `""`, "spend": "null", "balance": `""`, "checked": "",
+		}},
+		{Entry{Profile: "gw", Kind: "gateway", Error: "partial receipts", Spend: &Spend{MonthUSD: 5}, Balance: "¥40.75"}, map[string]string{
+			"plan": `""`, "error": `"partial receipts"`, "balance": `"¥40.75"`,
+		}},
+	} {
+		b, err := json.Marshal(tc.entry)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var m map[string]json.RawMessage
+		if err := json.Unmarshal(b, &m); err != nil {
+			t.Fatal(err)
+		}
+		for k, want := range tc.want {
+			if got := string(m[k]); got != want {
+				t.Errorf("%s: %s = %q, want %q", tc.entry.Profile, k, got, want)
+			}
+		}
+		if tc.entry.Spend != nil {
+			var spend Spend
+			if err := json.Unmarshal(m["spend"], &spend); err != nil || spend.MonthUSD != tc.entry.Spend.MonthUSD {
+				t.Errorf("spend = %s, want month_usd 5: %v", m["spend"], err)
+			}
+		}
+	}
+}
+
 // #726: the reachability probe answers once and goes nowhere else. Go drops
 // Authorization across a cross-host redirect but not a custom x-api-key, so
 // following a gateway's redirect would hand the profile's credential to the

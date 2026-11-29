@@ -182,6 +182,10 @@ argument. Adding another never changes the default; `ccmorph list` marks it and
 `ccmorph use <profile>` moves it. With no profiles, `ccmorph run` tells you to
 run `ccmorph add`.
 
+`ccmorph add <profile>` takes the profile name directly, without a `--`
+separator or a `--type` option. If either is used before the name, `add` names
+that token and exits with status 1 without creating a profile.
+
 `ccmorph add` asks which kind of profile (see *Profile types* below) and prompts
 only for what that kind needs: a Claude account opens the normal browser login, a
 Claude token asks you to paste one, an API key asks which provider and then only for
@@ -782,8 +786,10 @@ never sent to any other host.
 
 `ccmorph quota --json` prints the same data for tools (profile, kind, plan, windows with
 `used` as a fraction and `resets_at` as a Unix second, `read_at`, `age_seconds`, `stale`,
-`error`, `spend`, `balance`, and, on a gateway row, `checked`: `false` when the endpoint
-answered nothing this run, so the spend beside it is local receipts only).
+`error`, `spend`, `balance`, and, for a gateway profile whose endpoint was probed,
+`checked`: `false` when the endpoint answered nothing this run, so the spend beside it
+is local receipts only). `plan`, `error`, `spend` and `balance` are on every row:
+empty strings for missing `plan`, `error` or `balance`, and `null` for missing `spend`.
 
 ## What is isolated, and what is shared
 
