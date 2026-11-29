@@ -217,16 +217,23 @@ def f_help(h):
 #              with a stub claude. Touches nothing of the operator's and needs no credential.
 # gate: no  -> opt-in only. Needs a real credential, a real gateway, a terminal or a network.
 FEATURES = {
+    # A path may be missing from a feature's entry only if no check of that feature reads
+    # code under it: --changed answers from these paths alone, so a gap is a silent bypass.
+    # The eval's round-trip test (tests/verify_evals_test.py) pins the invariant. Three
+    # files the checks read but the table once missed: list() renders in cli/verbs.go,
+    # inspect's origin line lives in util/modelblock.go, the launch's settings.json is
+    # composed in settingscompose/.
     "profiles": {"fn": f_profiles, "gate": True,
-                 "paths": ("lib/", "cli/list.go", "cli/config.go", "cli/main.go", "profile/")},
+                 "paths": ("lib/", "cli/list.go", "cli/verbs.go", "cli/config.go",
+                           "cli/main.go", "profile/")},
     "default": {"fn": f_default, "gate": True,
-                "paths": ("lib/", "cli/main.go", "cli/config.go")},
+                "paths": ("lib/", "cli/main.go", "cli/config.go", "cli/verbs.go")},
     "settings": {"fn": f_settings, "gate": True,
                  "paths": ("lib/", "cli/config.go", "cli/inspect.go", "cli/models.go",
-                           "settingscompose/", "profile/")},
+                           "settingscompose/", "util/", "profile/")},
     "launch": {"fn": f_launch, "gate": True,
                "paths": ("lib/", "cli/launch.go", "cli/launchargv.go", "cli/launchflags.go",
-                         "bin/ccmorph", "libexec/")},
+                         "settingscompose/", "bin/ccmorph", "libexec/")},
     "doctor": {"fn": f_doctor, "gate": True,
                "paths": ("lib/", "cli/doctor.go", "cli/check.go", "quirks/")},
     "router": {"fn": f_router, "gate": True, "paths": ("router/", "cli/main.go")},
