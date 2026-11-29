@@ -14046,7 +14046,7 @@ run_test test_login_repairs_a_sub_profile_that_never_got_an_email
 run_test test_one_interactive_flag_is_the_only_way_to_ask
 run_test test_every_credential_type_states_how_it_authenticates
 
-# Bootstrap must observe the projected cache, not race a background refresh.
+# Bootstrap must observe the projected rows, not race a background refresh.
 # The launch asks the gateway more than once: the reach probe first
 # (util/reach.go, a five-second bound), the key probe next (util/fetch.go
 # probeListing), and the picker's own listing fetch later (LaunchListing).
@@ -14064,27 +14064,98 @@ run_test test_every_credential_type_states_how_it_authenticates
 # guessed. The stub keeps each request's own exit status and logs "request
 # answered" only when the command succeeded, so the trace never calls a failed
 # listing a success.
+# The gateway's served listing is the picker's only source of truth;
+# additionalModelOptionsCache is Claude Code's own field, which a signed-in
+# bootstrap replaces wholesale. Rows must therefore reach Claude through the
+# settings layer's modelPicker, so the fake claude performs that replacement
+# at entry and the row comparison runs again after it: rows that live only in
+# the cache, and rows a stale layer left behind, cannot pass. The catalogue
+# is three chat models and the comparison is sorted-list, not set: a missing,
+# extra or duplicated row fails as hard as an unprojected one.
 test_picker_projection_is_complete_before_claude_entry() {
   local test_home; test_home=$(mktemp -d); setup_home "$test_home"
-  printf '%s\n' 'type=proxy' 'base_url=http://gw.invalid' 'api_key=test-key' 'model=opaque-model' > "$HOME/.config/ccmorph/gw.conf"
+  # Pin the state root to the scratch home and drop an inherited
+  # CLAUDE_CONFIG_DIR: the fake claude asserts the directory the launch
+  # exports, so neither side of the comparison may ride an ambient value.
+  local -x CCMORPH_STATE_DIR="$HOME/.config/ccmorph"
+  unset CLAUDE_CONFIG_DIR
+  # The fake gateway's configured catalogue: three chat models, none with a
+  # context window, and no exclusions in the conf. The stub's listing branch
+  # serves this exact file, so the checker's expectations and the launch's
+  # answer come from one list. A distinct display_name checks that the picker
+  # label uses the model ID even when the gateway provides a display name.
+  printf '%s\n' \
+    '{"object":"list","data":[' \
+    '{"id":"qwen3-coder","display_name":"Cosmetic","capabilities":{"chat_completion":true}},' \
+    '{"id":"kimi-k2","capabilities":{"chat_completion":true}},' \
+    '{"id":"glm-5","capabilities":{"chat_completion":true}}]}' \
+    > "$HOME/gateway-models.json"
+  printf '%s\n' 'type=proxy' 'base_url=http://gw.invalid' 'api_key=test-key' 'model=qwen3-coder' > "$HOME/.config/ccmorph/gw.conf"
   mkdir -p "$HOME/.config/ccmorph/profiles/gw"
-  printf '%s\n' '{"modelPicker":{"options":[{"model":"opaque-model","label":"Cosmetic","description":"stale"}]}}' > "$HOME/.config/ccmorph/profiles/gw/settings.json"
+  # A stale projected row in the layer and an account-only row in the cache:
+  # neither the old catalogue's row nor either cache row may stand at entry.
+  printf '%s\n' '{"modelPicker":{"options":[{"model":"stale-model","label":"Cosmetic","description":"stale"}]}}' > "$HOME/.config/ccmorph/profiles/gw/settings.json"
+  printf '%s\n' '{"additionalModelOptionsCache":[{"value":"account-before"}]}' > "$HOME/.config/ccmorph/profiles/gw/.claude.json"
   printf '%s\n' \
     '#!/bin/sh' \
     '{ printf "curl" ; for a do printf " %s" "$a"; done ; printf "\n"; } >> "$HOME/curl.calls"' \
     'for a do case "$a" in *http_code*) printf 200; rc=$?; if [ "$rc" -eq 0 ]; then printf "  request answered\n"; else printf "  request failed (exit %s)\n" "$rc"; fi >> "$HOME/curl.calls"; exit "$rc" ;; esac; done' \
     'sleep 1' \
-    'cat <<JSON' \
-    '{"object":"list","data":[{"id":"opaque-model","display_name":"Cosmetic","capabilities":{"chat_completion":true}}]}' \
-    'JSON' \
+    'cat "$HOME/gateway-models.json"' \
     'listing_rc=$?' \
     'if [ "$listing_rc" -eq 0 ]; then printf "  request answered\n"; else printf "  request failed (exit %s)\n" "$listing_rc"; fi >> "$HOME/curl.calls"' \
     'exit "$listing_rc"' \
     > "$HOME/bin/curl"
   chmod +x "$HOME/bin/curl"
   warm_curl_stub
+  cat > "$HOME/picker-check.py" <<'PY'
+import json, os, sys
+
+home = os.environ["HOME"]
+want_cfg = os.path.join(home, ".config", "ccmorph", "profiles", "gw")
+cfg = os.environ.get("CLAUDE_CONFIG_DIR", "")
+if cfg != want_cfg:
+    sys.exit("claude entered with CLAUDE_CONFIG_DIR=%s, want %s" % (cfg, want_cfg))
+with open(os.path.join(home, "gateway-models.json")) as handle:
+    expected = sorted(m["id"] for m in json.load(handle)["data"])
+settings_path = os.path.join(cfg, "settings.json")
+cache_path = os.path.join(cfg, ".claude.json")
+
+def check_rows(when):
+    with open(settings_path) as handle:
+        settings = json.load(handle)
+    options = (settings.get("modelPicker") or {}).get("options") or []
+    unprojected = [r for r in options if r.get("label") != r.get("model")]
+    if unprojected:
+        sys.exit("unprojected picker rows at claude entry (%s): %s" % (when, json.dumps(unprojected)))
+    actual = sorted(r.get("model") for r in options)
+    if actual != expected:
+        sys.exit("picker rows at claude entry (%s): expected %s, got %s"
+                 % (when, json.dumps(expected), json.dumps(actual)))
+    print("picker rows at claude entry (%s): %s" % (when, json.dumps(options)))
+
+def cache_values():
+    with open(cache_path) as handle:
+        doc = json.load(handle)
+    return doc, [c.get("value") for c in doc.get("additionalModelOptionsCache") or []]
+
+check_rows("entry")
+doc, held = cache_values()
+if held != ["account-before"]:
+    sys.exit("account cache at claude entry: expected [\"account-before\"], got %s" % json.dumps(held))
+# Claude Code's signed-in bootstrap owns the cache and replaces it wholesale.
+# The fake does that here; the gateway rows must not live in the cache, so
+# this rewrite must leave them exactly as they were.
+doc["additionalModelOptionsCache"] = [{"value": "account-after"}]
+with open(cache_path, "w") as handle:
+    json.dump(doc, handle)
+_, held = cache_values()
+if held != ["account-after"]:
+    sys.exit("account cache after the bootstrap rewrite: expected [\"account-after\"], got %s" % json.dumps(held))
+check_rows("after the account cache rewrite")
+PY
   printf '%s\n' '#!/bin/sh' \
-    'python3 -c '\''import json,os,sys; d=json.load(open(os.environ["CLAUDE_CONFIG_DIR"]+"/settings.json")); rows=d["modelPicker"]["options"]; bad=[r for r in rows if r["label"] != r["model"]]; print("picker rows at claude entry:", json.dumps(rows)); sys.exit(("unprojected picker rows at claude entry: "+json.dumps(bad)) if bad else 0)'\'' > "$HOME/fake-claude.check" 2>&1' \
+    'python3 "$HOME/picker-check.py" > "$HOME/fake-claude.check" 2>&1' \
     > "$HOME/bin/claude"
   chmod +x "$HOME/bin/claude"
   source "$CCMORPH_SOURCE"
