@@ -180,6 +180,38 @@ def test_use_refuses_an_unknown_or_invalid_profile_and_keeps_the_default(box):
     assert malformed.stdout == ''
     assert box.active == 'work'
 
+    box.conf('work', 'type=sub\nemail=w@example.com\n')
+    (box.state / 'profiles' / 'work' / '.claude.json').write_text('{')
+    broken_home = box.run('use', 'work')
+    assert broken_home.returncode == 1, broken_home.stdout
+    assert "profile setup failed for 'work'" in broken_home.stderr, broken_home.stderr
+    assert broken_home.stdout == ''
+    assert box.active == 'work'
+
+
+def test_use_over_an_empty_default_sets_it_without_an_error_gh_1079(box):
+    seed(box)
+    (box.state / 'active').write_text('')
+    result = box.run('use', 'work')
+    assert result.returncode == 0, result.stderr
+    assert result.stdout == 'Default set to work\n'
+    assert 'invalid active profile' not in result.stderr
+    assert box.active == 'work'
+
+
+@pytest.mark.parametrize('contents', ['TOK\n', 'tok\n\n'])
+def test_use_rewrites_a_noncanonical_default_gh_1079(box, contents):
+    seed(box)
+    selected = box.run('use', 'tok')
+    assert selected.returncode == 0, selected.stderr
+    active = box.state / 'active'
+    active.write_text(contents)
+    result = box.run('use', 'tok')
+    assert result.returncode == 0, result.stderr
+    assert result.stdout == 'Default set to tok\n'
+    assert active.read_text() == 'tok\n'
+    assert active.stat().st_mode & 0o777 == 0o600
+
 
 @pytest.mark.parametrize('verb', ['use', 'rm', 'run'])
 def test_a_wrong_case_name_is_refused_with_the_real_spelling_gh_259(box, verb):
