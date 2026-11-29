@@ -22,6 +22,87 @@ const (
 	sessB = "7b1c0d9e-2a3f-4c5d-9e6b-0f1a9d8c7b6a"
 )
 
+// The stream-json events a worker's proof is built of.
+func evInit(sess string) string {
+	return `{"type":"system","subtype":"init","session_id":"` + sess + `"}`
+}
+
+func evUse(id, sess string) string {
+	return `{"type":"assistant","message":{"content":[{"type":"tool_use","id":"` + id +
+		`","name":"Bash","input":{}}]},"session_id":"` + sess + `"}`
+}
+
+func evGot(id, sess string) string {
+	return `{"type":"user","message":{"content":[{"type":"tool_result","tool_use_id":"` + id +
+		`","is_error":false,"content":"done"}]},"session_id":"` + sess + `"}`
+}
+
+func evFailed(id, sess string) string {
+	return `{"type":"user","message":{"content":[{"type":"tool_result","tool_use_id":"` + id +
+		`","is_error":true,"content":"boom"}]},"session_id":"` + sess + `"}`
+}
+
+func evResult(text string, isErr bool, sess string) string {
+	flag := "false"
+	if isErr {
+		flag = "true"
+	}
+	return `{"type":"result","subtype":"success","is_error":` + flag +
+		`,"result":"` + text + `","session_id":"` + sess + `"}`
+}
+
+// acted500 is the observed drop: one completed tool action, then Claude Code's
+// gateway 500 on the named session (GH-1073).
+func acted500(sess string) []string {
+	return []string{evInit(sess), evUse("toolu_a", sess), evGot("toolu_a", sess),
+		evResult("API Error: 500 upstream gateway closed the stream", true, sess)}
+}
+
+// shStream prints the stream-json lines from a here-document in a fake worker.
+func shStream(lines ...string) string {
+	return "cat <<'JSON'\n" + strings.Join(lines, "\n") + "\nJSON\n"
+}
+
+// twoModeWorker puts a fake ccmorph on PATH that logs every call it receives
+// (argv and the worker's task, worker marker, deadline and cwd) and runs the
+// fresh or the resume body per mode; each body must end in its own exit.
+func twoModeWorker(t *testing.T, fresh, resume string) string {
+	t.Helper()
+	dir := t.TempDir()
+	fakeWorker(t, `LOG=`+dir+`/log
+resume=
+for a in "$@"; do [ "$a" = --resume ] && resume=1; done
+{ printf 'call'; for a in "$@"; do printf ' [%s]' "$a"; done; echo
+  printf 'env task=[%s] worker=[%s] deadline=[%s] pwd=[%s]\n' "$CCMORPH_TASK" "$CCMORPH_ROUTER_WORKER" "$CCMORPH_DEADLINE" "$PWD"; } >> "$LOG"
+if [ -n "$resume" ]; then
+`+resume+`
+fi
+`+fresh+`
+`)
+	return filepath.Join(dir, "log")
+}
+
+// logCalls splits a twoModeWorker log into its per-call pairs of lines.
+func logCalls(t *testing.T, path string) [][2]string {
+	t.Helper()
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	lines := strings.Split(strings.TrimSuffix(string(raw), "\n"), "\n")
+	if len(lines)%2 != 0 {
+		t.Fatalf("worker log lost its env line: %q", raw)
+	}
+	var calls [][2]string
+	for i := 0; i < len(lines); i += 2 {
+		if !strings.HasPrefix(lines[i], "call ") || !strings.HasPrefix(lines[i+1], "env ") {
+			t.Fatalf("worker log malformed: %q", raw)
+		}
+		calls = append(calls, [2]string{lines[i], lines[i+1]})
+	}
+	return calls
+}
+
 // fakeWorker puts a ccmorph on PATH that runs body, so Delegate's worker meets
 // a predictable process without launching a model.
 func fakeWorker(t *testing.T, body string) {
@@ -281,26 +362,7 @@ func TestDispatchRefusesASecondSeparatorAndAPrintBundle(t *testing.T) {
 // tool_use id, matched by id and not by order. Tool tracking stays separate
 // from the proof: a call whose metadata is broken still bars a fresh replay.
 func TestReadStreamRecoveryEvidence(t *testing.T) {
-	initLine := func(sess string) string {
-		return `{"type":"system","subtype":"init","session_id":"` + sess + `"}`
-	}
-	use := func(id, sess string) string {
-		return `{"type":"assistant","message":{"content":[{"type":"tool_use","id":"` + id +
-			`","name":"Bash","input":{}}]},"session_id":"` + sess + `"}`
-	}
-	got := func(id, sess string) string {
-		return `{"type":"user","message":{"content":[{"type":"tool_result","tool_use_id":"` + id +
-			`","is_error":false,"content":"done"}]},"session_id":"` + sess + `"}`
-	}
-	failed := func(id, sess string) string {
-		return `{"type":"user","message":{"content":[{"type":"tool_result","tool_use_id":"` + id +
-			`","is_error":true,"content":"boom"}]},"session_id":"` + sess + `"}`
-	}
-	dead := func(text string, isErr bool, sess string) string {
-		return `{"type":"result","subtype":"success","is_error":` + boolJSON(isErr) +
-			`,"result":"` + text + `","session_id":"` + sess + `"}`
-	}
-	acted := use("toolu_a", sessA) + "\n" + got("toolu_a", sessA)
+	acted := evUse("toolu_a", sessA) + "\n" + evGot("toolu_a", sessA)
 	drop := func(lines ...string) string { return strings.Join(lines, "\n") + "\n" }
 	for _, tc := range []struct {
 		name                  string
@@ -309,58 +371,58 @@ func TestReadStreamRecoveryEvidence(t *testing.T) {
 		session, answer, errs string
 	}{
 		{"the observed drop",
-			drop(initLine(sessA), acted,
+			drop(evInit(sessA), acted,
 				`{"type":"assistant","message":{"content":[]},"error":"server_error","session_id":"`+sessA+`"}`,
-				dead("API Error: 500 upstream gateway closed the stream", true, sessA)),
+				evResult("API Error: 500 upstream gateway closed the stream", true, sessA)),
 			true, true, sessA, "API Error: 500 upstream gateway closed the stream", ""},
 		{"parallel results reversed",
-			drop(initLine(sessA), use("toolu_a", sessA)+"\n"+use("toolu_b", sessA),
-				got("toolu_b", sessA)+"\n"+got("toolu_a", sessA),
-				dead("API Error: 500 upstream gateway closed", true, sessA)),
+			drop(evInit(sessA), evUse("toolu_a", sessA)+"\n"+evUse("toolu_b", sessA),
+				evGot("toolu_b", sessA)+"\n"+evGot("toolu_a", sessA),
+				evResult("API Error: 500 upstream gateway closed", true, sessA)),
 			true, true, sessA, "API Error: 500 upstream gateway closed", ""},
 		{"result never came",
-			drop(initLine(sessA), use("toolu_a", sessA),
-				dead("API Error: 500 upstream gateway closed", true, sessA)),
+			drop(evInit(sessA), evUse("toolu_a", sessA),
+				evResult("API Error: 500 upstream gateway closed", true, sessA)),
 			false, true, sessA, "API Error: 500 upstream gateway closed", ""},
 		{"mismatched tool result id",
-			drop(initLine(sessA), use("toolu_a", sessA), got("toolu_x", sessA),
-				dead("API Error: 500 upstream gateway closed", true, sessA)),
+			drop(evInit(sessA), evUse("toolu_a", sessA), evGot("toolu_x", sessA),
+				evResult("API Error: 500 upstream gateway closed", true, sessA)),
 			false, true, sessA, "API Error: 500 upstream gateway closed", ""},
 		{"duplicate tool result",
-			drop(initLine(sessA), acted, got("toolu_a", sessA),
-				dead("API Error: 500 upstream gateway closed", true, sessA)),
+			drop(evInit(sessA), acted, evGot("toolu_a", sessA),
+				evResult("API Error: 500 upstream gateway closed", true, sessA)),
 			false, true, sessA, "API Error: 500 upstream gateway closed", ""},
 		{"failed tool result",
-			drop(initLine(sessA), use("toolu_a", sessA), failed("toolu_a", sessA),
-				dead("API Error: 500 upstream gateway closed", true, sessA)),
+			drop(evInit(sessA), evUse("toolu_a", sessA), evFailed("toolu_a", sessA),
+				evResult("API Error: 500 upstream gateway closed", true, sessA)),
 			false, true, sessA, "API Error: 500 upstream gateway closed", ""},
 		{"no session id at all",
 			drop(`{"type":"system","subtype":"init"}`,
 				`{"type":"assistant","message":{"content":[{"type":"tool_use","id":"toolu_a"}]}}`,
 				`{"type":"user","message":{"content":[{"type":"tool_result","tool_use_id":"toolu_a","is_error":false}]}}`,
-				dead("API Error: 500 upstream gateway closed", true, sessA)),
+				evResult("API Error: 500 upstream gateway closed", true, sessA)),
 			false, true, "", "API Error: 500 upstream gateway closed", ""},
 		{"not a canonical id",
-			drop(initLine("s1"), use("toolu_a", "s1"), got("toolu_a", "s1"),
-				dead("API Error: 500 upstream gateway closed", true, "s1")),
+			drop(evInit("s1"), evUse("toolu_a", "s1"), evGot("toolu_a", "s1"),
+				evResult("API Error: 500 upstream gateway closed", true, "s1")),
 			false, true, "", "API Error: 500 upstream gateway closed", ""},
 		{"conflicting ids",
-			drop(initLine(sessA), acted, dead("API Error: 500 upstream gateway closed", true, sessB)),
+			drop(evInit(sessA), acted, evResult("API Error: 500 upstream gateway closed", true, sessB)),
 			false, true, "", "API Error: 500 upstream gateway closed", ""},
 		{"truncated acted stream",
-			drop(initLine(sessA), acted, `{"type":"result","is_error":true,"resu`),
+			drop(evInit(sessA), acted, `{"type":"result","is_error":true,"resu`),
 			false, true, sessA, "", ""},
 		{"500 with no action",
-			drop(initLine(sessA), dead("API Error: 500 upstream gateway closed", true, sessA)),
+			drop(evInit(sessA), evResult("API Error: 500 upstream gateway closed", true, sessA)),
 			false, false, sessA, "API Error: 500 upstream gateway closed", ""},
 		{"a success that mentions 500",
-			drop(initLine(sessA), acted, dead("deployed; note API Error: 500 was seen and retried natively", false, sessA)),
+			drop(evInit(sessA), acted, evResult("deployed; note API Error: 500 was seen and retried natively", false, sessA)),
 			false, true, sessA, "deployed; note API Error: 500 was seen and retried natively", ""},
 		{"500 that is not a 500",
-			drop(initLine(sessA), acted, dead("API Error: 5002 upstream", true, sessA)),
+			drop(evInit(sessA), acted, evResult("API Error: 5002 upstream", true, sessA)),
 			false, true, sessA, "API Error: 5002 upstream", ""},
 		{"an error result with only errors strings",
-			drop(initLine(sessA), acted,
+			drop(evInit(sessA), acted,
 				`{"type":"result","subtype":"error_during_execution","is_error":true,"errors":["upstream exploded"],"session_id":"`+sessA+`"}`),
 			false, true, sessA, "", "upstream exploded"},
 		{"not a stream", "plain text\n", false, false, "", "", ""},
@@ -384,13 +446,6 @@ func TestReadStreamRecoveryEvidence(t *testing.T) {
 			}
 		})
 	}
-}
-
-func boolJSON(b bool) string {
-	if b {
-		return "true"
-	}
-	return "false"
 }
 
 // The continuation is router-owned through and through (GH-1073): the same
@@ -469,5 +524,246 @@ func TestFreshWorkerStillBuildsItsOwnArgv(t *testing.T) {
 	}, "\n") + "\n"
 	if string(calls) != want {
 		t.Fatalf("fresh argv changed:\ngot  %q\nwant %q", calls, want)
+	}
+}
+
+// The verified post-tool 500 is answered once, on the same session, before
+// anything settles (GH-1073): one ledger row that completes, the continuation's
+// stdout as the caller's answer, the brief delivered exactly once, the same
+// route, task tag and deadline on both workers, and no backoff for a drop that
+// was recovered.
+func TestDispatchResumeSettlement(t *testing.T) {
+	hookEnv(t, true)
+	t.Setenv("CCMORPH_TASK", "log-triage")
+	logPath := twoModeWorker(t,
+		shStream(acted500(sessA)...)+`exit 1`,
+		shStream(evInit(sessA), evResult("the recovered answer", false, sessA))+`exit 0`)
+	var out, errOut bytes.Buffer
+	code := Main([]string{"dispatch", "--id", "job-7", "--kind", "code", "--tier", "mid", "fix the parser"},
+		strings.NewReader(""), &out, &errOut)
+	if code != 0 {
+		t.Fatalf("exit %d: %s", code, errOut.String())
+	}
+	if out.String() != "the recovered answer" {
+		t.Fatalf("the caller must get the recovered answer alone: %q", out.String())
+	}
+	calls := logCalls(t, logPath)
+	if len(calls) != 2 {
+		t.Fatalf("want the brief once and one continuation, got %q calls", calls)
+	}
+	if !strings.Contains(calls[0][0], " [-p] [fix the parser]") || strings.Contains(calls[0][0], " [--resume]") {
+		t.Errorf("the fresh worker changed: %s", calls[0][0])
+	}
+	if !strings.Contains(calls[1][0], " [--resume] ["+sessA+"]") ||
+		!strings.Contains(calls[1][0], "["+continuationPrompt+"]") ||
+		strings.Contains(calls[1][0], "fix the parser") {
+		t.Errorf("the continuation did not continue the same session without the brief: %s", calls[1][0])
+	}
+	if calls[0][1] != calls[1][1] || !strings.Contains(calls[1][1], "task=[log-triage]") ||
+		!strings.Contains(calls[1][1], "worker=[1]") {
+		t.Errorf("route identity or deadline changed:\n%s\n%s", calls[0][1], calls[1][1])
+	}
+	rows := readRows(ledgerPath())
+	if len(rows) != 1 {
+		t.Fatalf("the pair reserved or settled more than once: %v", rows)
+	}
+	row := rows[0]
+	if row["caller_id"] != "job-7" || row["outcome"] != "completed" || row["exit_code"] != 0.0 || row["failure"] != nil {
+		t.Fatalf("the row settled wrong: %v", row)
+	}
+	if _, err := os.Stat(filepath.Join(routerDir(), "unavailable")); !os.IsNotExist(err) {
+		t.Errorf("a recovered drop backed the route off: %v", err)
+	}
+}
+
+// The continuation inherits the original worker deadline, not a fresh one: a
+// continuation that outlives the dispatch dies at the deadline with 124, the
+// ledger's timeout, and never a third launch. The dropped attempt's own words
+// stay in the report while the 500 stays out of the failure class.
+func TestDispatchResumeUsesOriginalDeadline(t *testing.T) {
+	hookEnv(t, true)
+	logPath := twoModeWorker(t, shStream(acted500(sessA)...)+`exit 1`, `exec sleep 30`)
+	start := time.Now()
+	var errOut bytes.Buffer
+	code := Main([]string{"dispatch", "--kind", "code", "--tier", "small", "--timeout", "1", "brief"},
+		strings.NewReader(""), io.Discard, &errOut)
+	if code != 124 || time.Since(start) > 10*time.Second {
+		t.Fatalf("exit %d after %s: %q", code, time.Since(start), errOut.String())
+	}
+	calls := logCalls(t, logPath)
+	if len(calls) != 2 || calls[0][1] != calls[1][1] {
+		t.Fatalf("want one continuation at the same deadline, got %q", calls)
+	}
+	rows := readRows(ledgerPath())
+	if len(rows) != 1 || rows[0]["failure"] != "timeout" || rows[0]["exit_code"] != 124.0 {
+		t.Fatalf("the deadline did not settle the row: %v", rows)
+	}
+	if !strings.Contains(errOut.String(), "API Error: 500") {
+		t.Errorf("the dropped attempt's words were lost: %q", errOut.String())
+	}
+}
+
+// Cancelling while the continuation runs aborts the dispatch the way a cancel
+// during any attempt does: the group dies, the row records the abort, exit 130.
+func TestDispatchCancelDuringContinuation(t *testing.T) {
+	hookEnv(t, true)
+	dir := t.TempDir()
+	logPath := twoModeWorker(t, shStream(acted500(sessA)...)+`exit 1`,
+		`: > `+dir+`/ready; exec sleep 30`)
+	ctx, cancel := context.WithCancel(context.Background())
+	type result struct{ o Outcome }
+	done := make(chan result, 1)
+	go func() { done <- result{Dispatch(ctx, Request{Prompt: "brief", Kind: "code", Tier: "small"}, dir)} }()
+	ready := filepath.Join(dir, "ready")
+	deadline := time.Now().Add(10 * time.Second)
+	for {
+		if _, err := os.Stat(ready); err == nil {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("the continuation never started")
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	cancel()
+	select {
+	case r := <-done:
+		if !r.o.Aborted || r.o.Status != 130 {
+			t.Fatalf("cancel during continuation: %+v", r.o)
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatal("the cancelled continuation outlived its group kill")
+	}
+	rows := readRows(ledgerPath())
+	if len(rows) != 1 || rows[0]["failure"] != "aborted" {
+		t.Fatalf("the abort did not settle the row: %v", rows)
+	}
+	if got := len(logCalls(t, logPath)); got != 2 {
+		t.Errorf("a cancelled continuation launched %d workers, want the pair only", got)
+	}
+}
+
+// Everything else stays a plain failure (GH-1073): proof too weak to promise a
+// completed action, a caller who steers claude itself, failures that are not
+// the verified transient, and continuations that answer nothing usable — none
+// gets a replay of the brief, none recommends one, and each settles one row.
+func TestDispatchDoesNotResumeUnsafeOrDefiniteFailures(t *testing.T) {
+	acted := shStream(acted500(sessA)...)
+	weak := map[string]string{
+		"no session id": shStream(`{"type":"system","subtype":"init"}`,
+			`{"type":"assistant","message":{"content":[{"type":"tool_use","id":"toolu_a"}]}}`,
+			`{"type":"user","message":{"content":[{"type":"tool_result","tool_use_id":"toolu_a","is_error":false}]}}`,
+			evResult("API Error: 500 gateway", true, sessA)),
+		"non-canonical id": shStream(evInit("s1"), evUse("toolu_a", "s1"), evGot("toolu_a", "s1"),
+			evResult("API Error: 500 gateway", true, "s1")),
+		"conflicting ids": shStream(evInit(sessA), evUse("toolu_a", sessA), evGot("toolu_a", sessA),
+			evResult("API Error: 500 gateway", true, sessB)),
+		"no tool ran":    shStream(evInit(sessA), evResult("API Error: 500 gateway", true, sessA)),
+		"result missing": shStream(evInit(sessA), evUse("toolu_a", sessA), evResult("API Error: 500 gateway", true, sessA)),
+		"result mismatch": shStream(evInit(sessA), evUse("toolu_a", sessA), evGot("toolu_x", sessA),
+			evResult("API Error: 500 gateway", true, sessA)),
+		"result failed": shStream(evInit(sessA), evUse("toolu_a", sessA), evFailed("toolu_a", sessA), evResult("API Error: 500 gateway", true, sessA)),
+		"truncated stream": shStream(evInit(sessA), evUse("toolu_a", sessA), evGot("toolu_a", sessA),
+			`{"type":"result","is_error":true,"resu`),
+	}
+	for _, tc := range []struct {
+		name     string
+		fresh    string
+		resume   string // empty: the fresh worker must be the only launch
+		args     []string
+		prompt   string
+		launches int
+		success  bool
+		noAction bool // no observed tool action: a retry note may still guide the caller
+		wantErr  []string
+	}{
+		// weak or absent proof, whatever else the stream says:
+		{name: "no session id", fresh: weak["no session id"] + "exit 1"},
+		{name: "non-canonical id", fresh: weak["non-canonical id"] + "exit 1"},
+		{name: "conflicting ids", fresh: weak["conflicting ids"] + "exit 1"},
+		{name: "no tool ran", fresh: weak["no tool ran"] + "exit 1", noAction: true},
+		{name: "result missing", fresh: weak["result missing"] + "exit 1"},
+		{name: "result mismatch", fresh: weak["result mismatch"] + "exit 1"},
+		{name: "result failed", fresh: weak["result failed"] + "exit 1"},
+		{name: "truncated stream", fresh: weak["truncated stream"] + "exit 1"},
+		// definite failures:
+		{name: "acted quota refusal", fresh: shStream(evInit(sessA), evUse("toolu_a", sessA), evGot("toolu_a", sessA),
+			evResult("quota exceeded", true, sessA)) + "exit 1"},
+		{name: "acted other terminal failure", fresh: shStream(evInit(sessA), evUse("toolu_a", sessA), evGot("toolu_a", sessA),
+			evResult("the model refused the task", true, sessA)) + "exit 1"},
+		{name: "bare stderr naming 500", noAction: true,
+			fresh: `echo 'gateway hiccup 500' >&2; echo 'half a sentence'; exit 1`},
+		{name: "structured error on exit zero", fresh: shStream(evInit(sessA), evUse("toolu_a", sessA), evGot("toolu_a", sessA),
+			evResult("the model refused", true, sessA)) + "exit 0"},
+		// a caller that steers claude keeps its own deal with it:
+		{name: "caller claude flags", fresh: acted + "exit 1", args: []string{"--", "--tools", "Read"}},
+		{name: "caller chose the output format", fresh: acted + "exit 1", args: []string{"--", "--output-format", "json"}},
+		{name: "brief is the continuation", fresh: acted + "exit 1", prompt: continuationPrompt},
+		// continuations that answer nothing usable stop at two launches:
+		{name: "continuation second 500", fresh: acted + "exit 1", resume: acted + "exit 1", launches: 2},
+		{name: "continuation lost the conversation", fresh: acted + "exit 1",
+			resume: shStream(evInit(sessA), evResult("No conversation found with session ID: 2f4dd9f8", true, sessA)) + "exit 1", launches: 2},
+		{name: "continuation other failure", fresh: acted + "exit 1",
+			resume: `echo 'claude died oddly' >&2; exit 7`, launches: 2,
+			wantErr: []string{"API Error: 500", "oddly"}},
+		{name: "continuation zero without result", fresh: acted + "exit 1", resume: shStream(evInit(sessA)) + "exit 0", launches: 2},
+		{name: "continuation zero with error flag", fresh: acted + "exit 1",
+			resume: shStream(evInit(sessA), evResult("still down", true, sessA)) + "exit 0", launches: 2},
+		{name: "continuation zero wrong session", fresh: acted + "exit 1",
+			resume: shStream(evInit(sessB), evResult("done", false, sessB)) + "exit 0", launches: 2},
+		{name: "continuation zero emitting a tool", fresh: acted + "exit 1",
+			resume: shStream(evInit(sessA), evUse("toolu_c", sessA), evResult("done", false, sessA)) + "exit 0", launches: 2},
+		// the success that merely mentions 500 stays itself:
+		{name: "success mentioning 500", success: true,
+			fresh: shStream(evInit(sessA), evUse("toolu_a", sessA), evGot("toolu_a", sessA),
+				evResult("noted: API Error: 500 can happen", false, sessA)) + "exit 0"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			hookEnv(t, true)
+			prompt := tc.prompt
+			if prompt == "" {
+				prompt = "brief"
+			}
+			resume := tc.resume
+			if resume == "" {
+				resume = `echo 'a second launch should not have happened' >&2; exit 9`
+			}
+			logPath := twoModeWorker(t, tc.fresh, resume)
+			args := []string{"dispatch", "--id", "job-9", "--kind", "code", "--tier", "small", prompt}
+			args = append(args, tc.args...) // claude flags belong after the brief and the --
+			var out, errOut bytes.Buffer
+			code := Main(args, strings.NewReader(""), &out, &errOut)
+			want := 1
+			if tc.launches > 0 {
+				want = tc.launches
+			}
+			if got := len(logCalls(t, logPath)); got != want {
+				t.Fatalf("%d launches, want %d", got, want)
+			}
+			rows := readRows(ledgerPath())
+			if len(rows) != 1 {
+				t.Fatalf("one row per dispatch: %v", rows)
+			}
+			if tc.success {
+				if code != 0 || out.String() != "noted: API Error: 500 can happen" || rows[0]["outcome"] != "completed" {
+					t.Fatalf("a plain success changed: exit %d out %q rows %v", code, out.String(), rows)
+				}
+				return
+			}
+			if code == 0 {
+				t.Fatalf("a failure was taken as success: out %q", out.String())
+			}
+			if rows[0]["outcome"] != "error" || rows[0]["failure"] == nil || rows[0]["caller_id"] != "job-9" {
+				t.Fatalf("the failed row: %v", rows[0])
+			}
+			if !tc.noAction && strings.Contains(errOut.String(), "retry the same brief") {
+				t.Errorf("a failure after an action recommended replaying the brief: %q", errOut.String())
+			}
+			for _, want := range tc.wantErr {
+				if !strings.Contains(errOut.String(), want) {
+					t.Errorf("the report lost %q: %q", want, errOut.String())
+				}
+			}
+		})
 	}
 }

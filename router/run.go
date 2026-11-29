@@ -212,8 +212,12 @@ func Delegate(ctx context.Context, r Request, cwd string) string {
 // and every one of them routes this dispatch as surely as it routes
 // `dispatch --dry-run`. One deadline bounds routing and every attempt. An
 // account refusal (quota, auth) is retried once at the same tier, and only when
-// the worker ran no tool: a retry never repeats a side effect. A pinned profile
-// or model is retried as named, never swapped. Cancelling ctx kills the worker.
+// the worker ran no tool: a retry never repeats a side effect. The one
+// transient drop that may follow an action — Claude Code's post-tool API
+// Error: 500 — is answered instead by at most one same-session continuation
+// (GH-1073): the same route and deadline, no replayed brief, no rerun action;
+// every other failure settles as it did, nonzero. A pinned profile or model is
+// retried as named, never swapped. Cancelling ctx kills the worker.
 func Dispatch(ctx context.Context, r Request, cwd string) Outcome {
 	fail := func(msg string) Outcome { return Outcome{Err: msg, Status: 1} }
 	if strings.TrimSpace(r.Prompt) == "" {
@@ -285,11 +289,20 @@ func Dispatch(ctx context.Context, r Request, cwd string) Outcome {
 		}
 		reserve(job, d, prompt, caller)
 		w := runWorker(ctx, d.Pick, workerInput{prompt: prompt}, cwd, job, deadline, r.ClaudeArgs)
+		acted := w.toolRan
+		dropped, resumed := w, false
+		if ctx.Err() == nil && resumable(dropped, prompt, r.ClaudeArgs) {
+			w = runWorker(ctx, d.Pick, workerInput{resumeID: dropped.stream.session}, cwd, job, deadline, nil)
+			resumed = true
+		}
 		if ctx.Err() == context.DeadlineExceeded {
 			w.status = 124
 		} else if ctx.Err() != nil {
 			ledgerUpdate(job, Row{"outcome": "error", "failure": "aborted", "finished": nowSec()})
 			return Outcome{Aborted: true, Out: w.out, Status: 130}
+		}
+		if resumed && !usableContinuation(w, dropped.stream.session) && w.status == 0 {
+			w.status = 1 // an exit zero that left no same-session answer is not a recovery
 		}
 		hard := ""
 		switch {
@@ -298,24 +311,29 @@ func Dispatch(ctx context.Context, r Request, cwd string) Outcome {
 		default:
 			hard = hardFailure(w.said(), w.status != 0, "")
 		}
-		if hard == "" && w.status != 0 {
-			hard = "error"
+		if hard == "" && (w.status != 0 || w.stream.isError) {
+			hard = "error" // an explicit structured error is no answer, whatever the OS said
 		}
 		o.Out, o.Status = w.out, w.status
 		if hard != "" {
-			if hint := complete(c, job, "", hard); hint != "" {
-				o.Hints = append(o.Hints, hint)
+			if hint := complete(c, job, "", hard); hint != "" && !acted {
+				o.Hints = append(o.Hints, hint) // after an action the retry advice is itself the harm: keep the bookkeeping, drop it
 			}
 			ledgerUpdate(job, Row{"outcome": "error", "failure": hard, "exit_code": w.status})
 			attempts = append(attempts, fmt.Sprintf("%s/%s: %s (exit %d)", d.Pick.Profile, d.Pick.Model, hard, w.status))
+			if resumed {
+				if was := dropped.said(); was != "" {
+					attempts = append(attempts, "the dropped attempt said:\n"+was)
+				}
+			}
 			if last := w.said(); last != "" {
 				attempts = append(attempts, "worker said:\n"+last)
 			}
 			if o.Status == 0 {
 				o.Status = 1
 			}
-			if !accountRefusal(hard) || w.toolRan {
-				break // the model answered, ran out of time, or acted: a second run would pay twice or repeat it
+			if resumed || !accountRefusal(hard) || acted {
+				break // the model answered, ran out of time, or acted, or the one continuation is spent: a fresh run would pay twice or repeat it
 			}
 			continue
 		}
@@ -599,6 +617,25 @@ func readStream(raw string) workerStream {
 	s.safe500 = s.ok && !s.bad && s.hasResult && s.isError && tools > 0 &&
 		s.session != "" && apiError500.MatchString(s.answer)
 	return s
+}
+
+// resumable is the one drop a same-session continuation may recover (GH-1073):
+// the verified post-tool gateway 500 — which carries its own explicit error
+// flag — exiting as Claude Code exits (1, or 0 under that flag), on the
+// router's own stream (no caller claude arguments to honor or to guess
+// through), with a brief that is not itself the fixed continuation words.
+func resumable(w workerRun, prompt string, claudeArgs []string) bool {
+	return w.stream.safe500 && (w.status == 0 || w.status == 1) &&
+		len(claudeArgs) == 0 && strings.TrimSpace(prompt) != continuationPrompt
+}
+
+// usableContinuation counts a continuation's answer: the same session, exit
+// zero, a real result with no error flag, a tool call of none its own, and no
+// evidence a continuation could not be trusted onto.
+func usableContinuation(w workerRun, session string) bool {
+	s := w.stream
+	return w.status == 0 && s.ok && !s.bad && s.hasResult && !s.isError &&
+		strings.TrimSpace(s.answer) != "" && s.session == session && !s.toolRan
 }
 
 var (
