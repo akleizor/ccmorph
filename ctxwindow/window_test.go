@@ -739,7 +739,7 @@ func TestMigrationMovesInlineDiscoveredToModelsJSON(t *testing.T) {
 func TestMigrationKeepsAPinAddedAfterItsReadIssue485(t *testing.T) {
 	e := setup(t)
 	base := read(t, e.a)
-	record := `context_discovered={"route":"` + RouteFingerprint(parseConf(base)) + `","models":{"m":321000}}`
+	record := `context_discovered={"route":"` + RouteFingerprint(mustParseConf(t, base)) + `","models":{"m":321000}}`
 	v1 := base + record + "\n"
 	if err := os.Remove(e.a); err != nil {
 		t.Fatal(err)
@@ -962,4 +962,13 @@ func TestResolveStripsEitherMarkerCaseOnceIssue544(t *testing.T) {
 	if got := in.Resolve("vendor[beta]"); got.SendID != "vendor[beta]" {
 		t.Fatalf("vendor[beta] cut: %+v", got)
 	}
+}
+
+func mustParseConf(t *testing.T, text string) map[string]string {
+	t.Helper()
+	f, err := parseConf("test.conf", text)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return f
 }

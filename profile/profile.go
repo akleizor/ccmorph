@@ -263,33 +263,23 @@ func readConf(state, name string, secure bool, lists Lists, warn func(string), c
 		return nil, fail("invalid profile file for '%s'", name)
 	}
 	fields := map[string]string{}
-	text := strings.TrimSuffix(string(data), "\n")
-	for _, line := range strings.Split(text, "\n") {
-		if line == "" || line[0] == '#' {
-			continue
-		}
-		k, v, ok := strings.Cut(line, "=")
-		if strings.Contains(line, "\r") || !ok {
-			return nil, fail("malformed config for '%s'", name)
-		}
-		if k == "" || strings.ContainsAny(k, " \t\v\f") {
-			return nil, fail("invalid key in '%s'", name)
-		}
-		if _, dup := fields[k]; dup {
-			return nil, fail("duplicate key '%s' in '%s'", k, name)
-		}
+	err = ParseConf(name, string(data), func(k, v string) error {
 		if msg, ok := removed[k]; ok {
 			warn("ccmorph: " + msg)
-			continue
+			return nil
 		}
 		checkV := v
 		if ov, ok := changes[k]; ok {
 			checkV = ov
 		}
 		if err := checkKey(name, k, checkV, lists); err != nil {
-			return nil, err
+			return err
 		}
 		fields[k] = v
+		return nil
+	})
+	if err != nil {
+		return nil, err
 	}
 	for _, k := range []string{"api_key", "token"} {
 		if ref := fields[k]; strings.HasPrefix(ref, "keychain:") {
@@ -302,6 +292,36 @@ func readConf(state, name string, secure bool, lists Lists, warn func(string), c
 		}
 	}
 	return fields, checkType(name, fields, lists)
+}
+
+// ParseConf is the one syntax of a profile conf, which every reader shares:
+// a line is empty, a '#' comment, or key=value with no carriage return, a key
+// with no whitespace, and no key twice. each sees the pairs in file order; the
+// first fault, or each's own error, stops the read. A launch refuses a conf
+// that breaks it, so the router, the picker and the windows refuse it too,
+// rather than reading half of it (maintainer decision 2026-11-29).
+func ParseConf(name, text string, each func(k, v string) error) error {
+	seen := map[string]bool{}
+	for _, line := range strings.Split(strings.TrimSuffix(text, "\n"), "\n") {
+		if line == "" || line[0] == '#' {
+			continue
+		}
+		k, v, ok := strings.Cut(line, "=")
+		if strings.Contains(line, "\r") || !ok {
+			return fail("malformed config for '%s'", name)
+		}
+		if k == "" || strings.ContainsAny(k, " \t\v\f") {
+			return fail("invalid key in '%s'", name)
+		}
+		if seen[k] {
+			return fail("duplicate key '%s' in '%s'", k, name)
+		}
+		seen[k] = true
+		if err := each(k, v); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 func checkKey(name, k, v string, lists Lists) error {

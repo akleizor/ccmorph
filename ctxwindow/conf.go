@@ -114,7 +114,10 @@ func ReadConf(path string) (string, map[string]string, error) {
 	if err != nil {
 		return "", nil, err
 	}
-	fields := parseConf(text)
+	fields, err := parseConf(path, text)
+	if err != nil {
+		return "", nil, err
+	}
 	// Machine-written windows live beside the profile; a conf that still carries
 	// the old inline record wins until the next save moves it out.
 	if _, inline := fields["context_discovered"]; !inline {
@@ -131,11 +134,6 @@ func confText(path string) (string, error) {
 	if paths.IsSymlink(path) {
 		return "", errors.New("profile configuration must not be a symlink")
 	}
-	return readText(path)
-}
-
-// readText is a file's text with "\r\n" and "\r" read as "\n".
-func readText(path string) (string, error) {
 	b, err := os.ReadFile(path)
 	if err != nil {
 		return "", err
@@ -143,28 +141,38 @@ func readText(path string) (string, error) {
 	return textOf(b, path)
 }
 
-// textOf is bytes as a conf's text with "\r\n" and "\r" read as "\n".
+// readText is a legacy cache file's text with "\r\n" and "\r" read as "\n".
+func readText(path string) (string, error) {
+	b, err := os.ReadFile(path)
+	if err != nil {
+		return "", err
+	}
+	text, err := textOf(b, path)
+	if err != nil {
+		return "", err
+	}
+	return strings.ReplaceAll(strings.ReplaceAll(text, "\r\n", "\n"), "\r", "\n"), nil
+}
+
+// textOf is bytes as a conf's text, unchanged: a carriage return is a fault
+// profile.ParseConf names, never read as a newline the launch would refuse.
 var textOf = func(b []byte, path string) (string, error) {
 	if !utf8.Valid(b) {
 		return "", fmt.Errorf("%s is not valid UTF-8", path)
 	}
-	text := string(b)
-	if strings.Contains(text, "\r") {
-		text = strings.ReplaceAll(strings.ReplaceAll(text, "\r\n", "\n"), "\r", "\n")
-	}
-	return text, nil
+	return string(b), nil
 }
 
-// parseConf is conf text as key=value fields.
-func parseConf(text string) map[string]string {
+// parseConf is conf text as key=value fields, read by profile.ParseConf, the
+// syntax a launch reads: a conf it refuses is refused here too.
+func parseConf(path, text string) (map[string]string, error) {
 	fields := map[string]string{}
-	for _, line := range strings.Split(text, "\n") {
-		key, value, ok := strings.Cut(strings.Trim(line, " \t\r"), "=")
-		if ok && !strings.HasPrefix(key, "#") {
-			fields[key] = value
-		}
+	err := profile.ParseConf(strings.TrimSuffix(filepath.Base(path), ".conf"), text,
+		func(k, v string) error { fields[k] = v; return nil })
+	if err != nil {
+		return nil, err
 	}
-	return fields
+	return fields, nil
 }
 
 // DiscoveredPath is where a conf's discovered windows are kept:
@@ -348,7 +356,10 @@ func snapshotOf(path string) (*Snapshot, error) {
 	if terr != nil {
 		return &Snapshot{ID: id}, terr
 	}
-	fields := parseConf(text)
+	fields, perr := parseConf(path, text)
+	if perr != nil {
+		return &Snapshot{ID: id}, perr
+	}
 	if _, inline := fields["context_discovered"]; !inline && sidecar != nil {
 		fields["context_discovered"] = string(sidecar)
 	}
