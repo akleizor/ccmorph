@@ -2,15 +2,24 @@ package router
 
 import (
 	"bytes"
+	"context"
 	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"slices"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
+)
+
+// Session ids shaped exactly as Claude Code names them.
+const (
+	sessA = "2f4dd9f8-1e5a-4c3b-9a7d-6b0c8d2e4f10"
+	sessB = "7b1c0d9e-2a3f-4c5d-9e6b-0f1a9d8c7b6a"
 )
 
 // fakeWorker puts a ccmorph on PATH that runs body, so Delegate's worker meets
@@ -272,8 +281,6 @@ func TestDispatchRefusesASecondSeparatorAndAPrintBundle(t *testing.T) {
 // tool_use id, matched by id and not by order. Tool tracking stays separate
 // from the proof: a call whose metadata is broken still bars a fresh replay.
 func TestReadStreamRecoveryEvidence(t *testing.T) {
-	const sessA = "2f4dd9f8-1e5a-4c3b-9a7d-6b0c8d2e4f10"
-	const sessB = "7b1c0d9e-2a3f-4c5d-9e6b-0f1a9d8c7b6a"
 	initLine := func(sess string) string {
 		return `{"type":"system","subtype":"init","session_id":"` + sess + `"}`
 	}
@@ -384,4 +391,83 @@ func boolJSON(b bool) string {
 		return "true"
 	}
 	return "false"
+}
+
+// The continuation is router-owned through and through (GH-1073): the same
+// route, cwd, job identity and deadline as the fresh launch, but no brief of
+// the caller, none of the caller's claude arguments, tools, MCP, slash
+// commands and hooks off, stdin at EOF, and a context already dead never
+// spawns it. The fresh mode still builds the argv it always built.
+func TestResumeWorkerOwnsTheContinuationArgs(t *testing.T) {
+	hookEnv(t, true)
+	rec := t.TempDir()
+	fakeWorker(t, `printf '%s\n' "$@" >> `+rec+`/calls
+pwd >> `+rec+`/calls
+echo "task=$CCMORPH_TASK worker=$CCMORPH_ROUTER_WORKER deadline=$CCMORPH_DEADLINE" >> `+rec+`/calls
+echo "stdin=[$(cat)]" >> `+rec+`/calls`)
+	pick := &Option{Profile: "here", Model: "m1", Effort: "high"}
+	deadline := time.Now().Add(time.Hour)
+
+	cancelled, cancel := context.WithCancel(context.Background())
+	cancel()
+	expired, expCancel := context.WithDeadline(context.Background(), time.Now().Add(-time.Hour))
+	defer expCancel()
+	for _, dead := range []struct {
+		name string
+		ctx  context.Context
+	}{{"cancelled", cancelled}, {"expired", expired}} {
+		if w := runWorker(dead.ctx, pick, workerInput{resumeID: sessA}, rec, "delegate-1", deadline, nil); w.status == 0 {
+			t.Errorf("%s context let the continuation run: %+v", dead.name, w)
+		}
+	}
+	if _, err := os.ReadFile(filepath.Join(rec, "calls")); !os.IsNotExist(err) {
+		t.Fatalf("a dead context spawned a worker: %v", err)
+	}
+
+	w := runWorker(context.Background(), pick, workerInput{resumeID: sessA}, rec, "delegate-1", deadline, []string{"--tools", "Read"})
+	if w.status != 0 {
+		t.Fatalf("continuation exit %d: %s", w.status, w.errText)
+	}
+	calls, err := os.ReadFile(filepath.Join(rec, "calls"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	got := strings.Split(strings.TrimSuffix(string(calls), "\n"), "\n")
+	want := append([]string{
+		"run", "here", "--model", "m1", "--", "--effort", "high",
+		"--output-format", "stream-json", "--verbose",
+		"--resume", sessA,
+		"--tools", "", // no tool may answer a continuation
+		"--strict-mcp-config",
+		"--disable-slash-commands",
+		"--settings", `{"disableAllHooks":true}`,
+		"-p", continuationPrompt,
+	}, rec, "task=delegate-1 worker=1 deadline="+strconv.FormatInt(deadline.Unix(), 10), "stdin=[]")
+	if !slices.Equal(got, want) {
+		t.Fatalf("continuation argv, cwd, env and stdin\ngot:  %#v\nwant: %#v", got, want)
+	}
+}
+
+// A fresh launch's argv is the bytes it always was: the mode must not disturb it.
+func TestFreshWorkerStillBuildsItsOwnArgv(t *testing.T) {
+	hookEnv(t, true)
+	rec := t.TempDir()
+	fakeWorker(t, `printf '%s\n' "$@" >> `+rec+`/calls`)
+	pick := &Option{Profile: "here", Model: "m1", Effort: "high"}
+	w := runWorker(context.Background(), pick, workerInput{prompt: "brief one\nline two"}, rec, "delegate-1",
+		time.Now().Add(time.Hour), []string{"--tools", "Read"})
+	if w.status != 0 {
+		t.Fatalf("fresh worker exit %d: %s", w.status, w.errText)
+	}
+	calls, err := os.ReadFile(filepath.Join(rec, "calls"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := strings.Join([]string{
+		"run", "here", "--model", "m1", "--", "--effort", "high",
+		"--output-format", "stream-json", "--verbose", "--tools", "Read", "-p", "brief one", "line two",
+	}, "\n") + "\n"
+	if string(calls) != want {
+		t.Fatalf("fresh argv changed:\ngot  %q\nwant %q", calls, want)
+	}
 }

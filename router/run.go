@@ -284,7 +284,7 @@ func Dispatch(ctx context.Context, r Request, cwd string) Outcome {
 			caller = Row{"caller_id": r.ID} // the caller's name for the run, so `router accept` can settle it later
 		}
 		reserve(job, d, prompt, caller)
-		w := runWorker(ctx, d.Pick, prompt, cwd, job, deadline, r.ClaudeArgs)
+		w := runWorker(ctx, d.Pick, workerInput{prompt: prompt}, cwd, job, deadline, r.ClaudeArgs)
 		if ctx.Err() == context.DeadlineExceeded {
 			w.status = 124
 		} else if ctx.Err() != nil {
@@ -405,19 +405,53 @@ type workerStream struct {
 	safe500   bool
 }
 
+// workerInput is what one worker launch receives: a fresh brief, or the
+// answer-only continuation of the session it names (GH-1073). Both modes
+// share the route, cwd, job identity and deadline; only the words and the
+// claude arguments differ.
+type workerInput struct {
+	prompt   string
+	resumeID string // when set: continue this session, do not submit a brief
+}
+
+// continuationPrompt is the whole brief of a same-session continuation: it
+// replays none of the original words and asks for no new action, only the
+// answer the dropped stream never printed.
+const continuationPrompt = "Continue from the last completed tool result without repeating any completed action."
+
 // runWorker runs one attempt in its own process group, killed whole on timeout,
 // cancel or exit: ccmorph can leave children behind. A caller's CCMORPH_TASK
 // stays the worker's, so its spend lands on the caller's tag; CCMORPH_DEADLINE
 // tells the worker when it is killed, in epoch seconds. Unless the caller chose
 // an output format, the worker streams JSON so the router sees every tool call,
-// and the caller gets the final answer alone, as plain -p prints it.
-func runWorker(ctx context.Context, pick *Option, prompt, cwd, job string, deadline time.Time, claudeArgs []string) workerRun {
+// and the caller gets the final answer alone, as plain -p prints it. A
+// continuation is router-owned through and through: only a validated session
+// id reaches its argv, the session answers without means to act — built-in
+// tools, MCP servers, slash commands and hooks are off — the caller's claude
+// arguments are not forwarded into it, and a context already past its
+// deadline or cancelled never spawns it.
+func runWorker(ctx context.Context, pick *Option, in workerInput, cwd, job string, deadline time.Time, claudeArgs []string) workerRun {
 	argv := []string{"run", pick.Profile, "--model", pick.Model, "--", "--effort", pick.Effort}
-	stream := !slices.ContainsFunc(claudeArgs, func(a string) bool { return a == "--output-format" || strings.HasPrefix(a, "--output-format=") })
-	if stream {
-		argv = append(argv, "--output-format", "stream-json", "--verbose")
+	stream := true
+	switch {
+	case in.resumeID != "":
+		if ctx.Err() != nil || !canonicalID.MatchString(in.resumeID) {
+			return workerRun{errText: "the continuation may not start", status: 1}
+		}
+		argv = append(argv, "--output-format", "stream-json", "--verbose",
+			"--resume", in.resumeID,
+			"--tools", "",
+			"--strict-mcp-config",
+			"--disable-slash-commands",
+			"--settings", `{"disableAllHooks":true}`,
+			"-p", continuationPrompt)
+	default:
+		stream = !slices.ContainsFunc(claudeArgs, func(a string) bool { return a == "--output-format" || strings.HasPrefix(a, "--output-format=") })
+		if stream {
+			argv = append(argv, "--output-format", "stream-json", "--verbose")
+		}
+		argv = append(append(argv, claudeArgs...), "-p", in.prompt)
 	}
-	argv = append(append(argv, claudeArgs...), "-p", prompt)
 	cmd := exec.Command("ccmorph", argv...)
 	cmd.Dir = cwd
 	task := os.Getenv("CCMORPH_TASK")
