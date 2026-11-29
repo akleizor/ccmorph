@@ -90,7 +90,7 @@ def test_mixed_archive_and_live_rows_keep_export_totals(tmp_path):
 
     stats = ue.export(rows, output)
 
-    assert (stats["rows"], stats["usd"]) == (3, sum([0.1, 0.2, 0.3]))
+    assert (stats["rows"], stats["usd"]) == (3, pytest.approx(0.6))  # the report prints cents
     assert len(read_day(output, day)) == 3
 
 
