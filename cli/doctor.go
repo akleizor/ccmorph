@@ -320,7 +320,7 @@ func completionSpelling(dir string) string {
 // still missing. Doctor calls the two together, so the whole hint goes quiet
 // only when a new zsh answers that it completes the ccmorph command (see
 // completionBound) — a shell that cannot answer is never a working verdict.
-// Each state opens with its own short subject and fits in three short rows at
+// Each state opens with its own short subject and fits in two short rows at
 // an 80-column terminal. Like the PATH row it reports and never edits. Homebrew
 // links the file into its own share/zsh/site-functions, which `brew shellenv`
 // puts on fpath; there the missing half, if any, is only the line that starts
@@ -369,7 +369,9 @@ func (l *launcher) doctorCompletion() zshCompletion {
 		// GH-1080: neither half is in place, and the two lines sat bare under
 		// whatever row ran before them — under a gateway WARN they read as part
 		// of that fix. Every state of the hint now opens with its own subject.
-		l.status("INFO", "completion: add both lines to "+c.rcName+":")
+		// Keep the subject and compinit on one row so the long fpath can
+		// have the second row to itself. Name the order the rc file needs.
+		l.status("INFO", "completion: add to "+c.rcName+" after fpath: autoload -Uz compinit && compinit")
 		l.status("INFO", "  fpath=("+c.fpathWord()+" $fpath)")
 	}
 	return c
@@ -377,18 +379,13 @@ func (l *launcher) doctorCompletion() zshCompletion {
 
 // doctorCompinit prints the compinit half of the completion hint from what
 // doctorCompletion read: nothing when a new zsh completes ccmorph or the
-// .zshrc already runs compinit, the compinit line under a short lead when the
-// directory is on fpath, or — when the fpath half printed its line — the
-// compinit line alone, under the subject doctorCompletion named.
+// .zshrc already runs compinit, or doctorCompletion already showed both
+// lines. When only compinit is missing, print it under a short lead.
 func (l *launcher) doctorCompinit(c zshCompletion) {
 	switch {
 	case !c.ask || c.bound || c.compinit:
 	case c.onFpath:
 		l.status("INFO", "completion: nothing in "+c.rcName+" runs compinit — add:")
-		l.status("INFO", "  autoload -Uz compinit && compinit")
-	default:
-		// GH-1080: doctorCompletion already named both lines under a subject,
-		// so the lead no longer rides here as a comment on the second line.
 		l.status("INFO", "  autoload -Uz compinit && compinit")
 	}
 }

@@ -1893,9 +1893,7 @@ def test_bare_doctor_names_both_completion_lines_gh363(tmp_path):
     # GH-1080: the two lines sit under their own "completion:" subject, so they
     # cannot read as part of the row above them.
     result, _ = run_bare_doctor(tmp_path)
-    assert "INFO completion: add both lines to ~/.zshrc:" in result.stdout, result.stdout
-    assert "INFO   fpath=(" in result.stdout, result.stdout
-    assert "INFO   autoload -Uz compinit && compinit" in result.stdout, result.stdout
+    assert "INFO completion: add to ~/.zshrc after fpath: autoload -Uz compinit && compinit\nINFO   fpath=(" in result.stdout, result.stdout
     assert "# add both lines to" not in result.stdout, result.stdout
 
 

@@ -207,7 +207,7 @@ func TestDoctorCompletionSaysOnlyWhatANewZshStillMisses(t *testing.T) {
 			// GH-1080: both lines sit under their own subject, so they cannot
 			// read as part of the row printed above them.
 			id:      "empty-home-gh363",
-			want:    []string{"completion: add both lines to ~/.zshrc:", fpathLine, compinitLine},
+			want:    []string{"INFO completion: add to ~/.zshrc after fpath: " + compinitLine + "\nINFO   " + fpathLine},
 			notWant: []string{"# add both lines to ~/.zshrc"},
 		},
 		{
@@ -416,20 +416,7 @@ func TestDoctorCompletionHintFitsInTwoShortLines(t *testing.T) {
 	dir := filepath.Join(root, "share", "zsh", "site-functions")
 	fpathLine := "fpath=(" + dir + " $fpath)"
 	compinitLine := "autoload -Uz compinit && compinit"
-	// maxRows is the hint's row budget for each state: one subject plus the
-	// lines still missing. GH-1080 gives the both-missing state its own
-	// subject, so it runs one row over the old two; every other state keeps
-	// the two-row shape.
-	for _, c := range []struct {
-		rc      string
-		maxRows int
-	}{
-		{"", 3},                  // nothing set up: subject plus both halves
-		{fpathLine + "\n", 2},    // the directory, no compinit
-		{compinitLine + "\n", 2}, // compinit, no directory
-		{compinitLine + "\n" + fpathLine + "\n", 2}, // the fpath line below compinit
-	} {
-		rc := c.rc
+	for _, rc := range []string{"", fpathLine + "\n", compinitLine + "\n", compinitLine + "\n" + fpathLine + "\n"} {
 		home := t.TempDir()
 		if rc != "" {
 			if err := os.WriteFile(filepath.Join(home, ".zshrc"), []byte(rc), 0o644); err != nil {
@@ -445,8 +432,8 @@ func TestDoctorCompletionHintFitsInTwoShortLines(t *testing.T) {
 		if got != "" {
 			rows = strings.Split(strings.TrimRight(got, "\n"), "\n")
 		}
-		if len(rows) > c.maxRows {
-			t.Errorf("rc %q: doctor hint is %d rows, want at most %d:\n%s", rc, len(rows), c.maxRows, got)
+		if len(rows) > 2 {
+			t.Errorf("rc %q: doctor hint is %d rows, want at most 2:\n%s", rc, len(rows), got)
 		}
 		for _, row := range rows {
 			if n := utf8.RuneCountInString(row); n > 80 {
