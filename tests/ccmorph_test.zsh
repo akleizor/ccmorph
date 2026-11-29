@@ -56,6 +56,23 @@ readonly CCMORPH_SOURCE="$REPO_ROOT/tests/core_lib.zsh"
     }
   done
 }
+# A plain (un-`-x`ed) `local` TMPDIR in this file never reaches exec'd children:
+# zsh strips the shadowed, unexported value from the environment, so the adapter
+# and the claude stub fall back to the machine's /tmp — the test's isolated-home
+# promise silently false, and on any host with a read-only /tmp every launch
+# test dies in mktemp, alone and at the base (#1102; it blocked #1082's landing
+# evidence). Refuse at the door, like the empty env-key list above (#141): the
+# fix is the same on every line, add `-x`. The anchor keeps comments and message
+# text out of the match; only a statement line can start with `local`.
+() {
+  local bare
+  bare="$(grep -nE '^[[:space:]]*local[[:space:]]+TMPDIR=' "$SCRIPT_DIR/ccmorph_test.zsh")"
+  [[ -z "$bare" ]] || {
+    print -u2 -- "unexported TMPDIR local in ccmorph_test.zsh — a plain local never reaches exec'd children; use 'local -x TMPDIR=' (#1102):"
+    print -ru2 -- "$bare"
+    exit 1
+  }
+}
 # The library text: the loader plus every module split out of it. Not the UI
 # module, which was never part of it. Text checks read all of it.
 typeset -a _ccmorph_library=("$REPO_ROOT/lib/ccmorph.sh" "$REPO_ROOT"/lib/ccmorph-*.zsh(N))
@@ -1419,7 +1436,7 @@ test_a_bridged_path_entry_keeps_its_coresident_tools_issue_476() {
 test_saved_default_model_beats_the_confs_bootstrap_model_at_launch() {
   local test_home
   test_home=$(mktemp -d)
-  local TMPDIR="$test_home/tmp"
+  local -x TMPDIR="$test_home/tmp"
   mkdir -p "$TMPDIR"
   setup_home "$test_home"
   mkdir -p "$HOME/.config/ccmorph/profiles/proxy"
@@ -1449,7 +1466,7 @@ test_saved_default_model_beats_the_confs_bootstrap_model_at_launch() {
 test_explicit_model_flag_beats_the_saved_default() {
   local test_home
   test_home=$(mktemp -d)
-  local TMPDIR="$test_home/tmp"
+  local -x TMPDIR="$test_home/tmp"
   mkdir -p "$TMPDIR"
   setup_home "$test_home"
   mkdir -p "$HOME/.config/ccmorph/profiles/proxy"
@@ -11559,7 +11576,7 @@ test_source_names_no_machine_local_files() {
 test_subscription_profile_settings_override_global_launch_settings() {
   local test_home
   test_home=$(mktemp -d)
-  local TMPDIR="$test_home/tmp"
+  local -x TMPDIR="$test_home/tmp"
   mkdir -p "$TMPDIR"
   setup_home "$test_home"
   printf '%s\n' 'type=sub' 'email=test@example.invalid' \
@@ -11602,7 +11619,7 @@ test_subscription_profile_settings_override_global_launch_settings() {
 test_profile_settings_override_global_launch_settings() {
   local test_home
   test_home=$(mktemp -d)
-  local TMPDIR="$test_home/tmp"
+  local -x TMPDIR="$test_home/tmp"
   mkdir -p "$TMPDIR"
   setup_home "$test_home"
   printf '%s\n' \
@@ -11642,7 +11659,7 @@ test_profile_settings_override_global_launch_settings() {
 test_proxy_gateway_credentials_reach_claude_only_through_the_environment() {
   local test_home
   test_home=$(mktemp -d)
-  local TMPDIR="$test_home/tmp"
+  local -x TMPDIR="$test_home/tmp"
   mkdir -p "$TMPDIR"
   setup_home "$test_home"
   printf '%s\n' '{"env":{"CANONICAL_SETTING":"kept"},"permissions":{"allow":["Read"]}}' \
@@ -12382,7 +12399,7 @@ test_launch_compacts_at_fleet_percent_unless_the_conf_overrules() {
 test_a_settings_file_compaction_trigger_is_not_overruled() {
   local test_home
   test_home=$(mktemp -d)
-  local TMPDIR="$test_home/tmp"
+  local -x TMPDIR="$test_home/tmp"
   mkdir -p "$TMPDIR"
   setup_home "$test_home"
   # The user's own trigger, set where /autocompact and a hand edit both land.
@@ -14301,7 +14318,7 @@ test_private_session_is_removed_when_hop_notice_hits_closed_stdout() {
   # no reader (SIGPIPE) must neither leave the view behind nor stop the launch (issue 226).
   local test_home; test_home=$(mktemp -d); setup_home "$test_home"
   local prof="$test_home/prof" rc=0 st=0 r w
-  local TMPDIR="$test_home/tmp"
+  local -x TMPDIR="$test_home/tmp"
   mkdir -p "$prof" "$TMPDIR" && print '{}' > "$prof/.claude.json"
   printf '%s\n' '#!/bin/sh' ': > "$HOME/claude-started"' > "$HOME/bin/claude"
   chmod +x "$HOME/bin/claude"
@@ -14329,7 +14346,7 @@ test_private_session_is_removed_when_the_end_notice_hits_closed_stderr() {
   # SIGPIPE catch would mask the end notice's, and this test is its only guard.
   local test_home; test_home=$(mktemp -d); setup_home "$test_home"
   local prof="$test_home/prof" rc=0 st=0 r w
-  local TMPDIR="$test_home/tmp"
+  local -x TMPDIR="$test_home/tmp"
   mkdir -p "$prof" "$TMPDIR" && print '{}' > "$prof/.claude.json"
   printf '%s\n' '#!/bin/sh' ': > "$HOME/claude-started"' > "$HOME/bin/claude"
   chmod +x "$HOME/bin/claude"
@@ -15796,6 +15813,47 @@ test_the_suite_refuses_an_empty_env_key_list() {
   return $rc
 }
 run_test test_the_suite_refuses_an_empty_env_key_list
+
+# A TMPDIR scoped with a plain local is invisible to exec'd children: zsh
+# exports only -x'd locals, so the launch's adapter and stub fell back to the
+# machine /tmp — and on a host with a read-only /tmp every launch test died in
+# mktemp, alone and at the base, for any change (#1102; it blocked #1082's
+# landing evidence across several rounds). The door check above refuses such a
+# line. Use an automatic worker that owns no copy of a matched test (#614):
+# it runs zero tests and exits 0 unless a door guard refuses the run. A typo'd
+# filter would exit 1 on its own and mask the guard's exit status.
+test_the_suite_refuses_an_unexported_tmpdir_local() {
+  local rc=0 out st repo
+  local -x CCMORPH_TEST_FILTER=test_the_launcher_fifo_reads_are_bounded
+  local -x CCMORPH_TEST_SHARD=1/2 CCMORPH_TEST_SHARD_AUTO=1 CCMORPH_TEST_JOBS=1
+  repo="$(mktemp -d)/repo"
+  # A worktree's .git is a file, so this copies the sources only.
+  cp -R "$REPO_ROOT" "$repo"
+  out=$(zsh "$repo/tests/ccmorph_test.zsh" 2>&1) || {
+    print -ru2 -- "the unmodified fixture must exit 0: $out"
+    rm -rf "$repo:h"
+    return 1
+  }
+  assert_not_contains "$out" 'PASS: ' \
+    'the automatic worker must own no copy of the matched test' || rc=1
+  sed 's/^[[:space:]]*local -x TMPDIR=/  local TMPDIR=/' \
+    "$repo/tests/ccmorph_test.zsh" > "$repo/.t2" && mv "$repo/.t2" "$repo/tests/ccmorph_test.zsh"
+  grep -cEq '^[[:space:]]*local[[:space:]]+TMPDIR=' "$repo/tests/ccmorph_test.zsh" || {
+    print -u2 -- 'the fixture holds no bare local statement to refuse: the mutation did not land'
+    rm -rf "$repo:h"
+    return 1
+  }
+  out=$(zsh "$repo/tests/ccmorph_test.zsh" 2>&1)
+  st=$?
+  rm -rf "$repo:h"
+  (( st == 1 )) || { print -u2 -- "the TMPDIR guard must exit 1, got $st"; rc=1 }
+  assert_contains "$out" "use 'local -x TMPDIR='" \
+    'an unexported TMPDIR local must be refused at the door, naming the fix' || rc=1
+  assert_not_contains "$out" 'PASS: ' \
+    'no test may run once a local TMPDIR is unexported' || rc=1
+  return $rc
+}
+run_test test_the_suite_refuses_an_unexported_tmpdir_local
 
 # GH-614: a filter or shard that matched no test ended the run exactly like a
 # green one -- nothing printed, exit 0 -- so the documented per-iteration unit
