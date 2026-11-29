@@ -1,0 +1,152 @@
+{
+ "skill": "verify-ccmorph",
+ "build": [
+  "make",
+  "shim"
+ ],
+ "features": [
+  "profiles",
+  "default",
+  "settings",
+  "launch",
+  "doctor",
+  "router",
+  "help"
+ ],
+ "mutations": [
+  {
+   "id": "list-drops-backend-name",
+   "feature": "profiles",
+   "file": "profile/profile.go",
+   "old": "return \"API key\"",
+   "new": "return \"Key\"",
+   "red": [
+    "names_the_backend"
+   ]
+  },
+  {
+   "id": "use-marks-no-default",
+   "feature": "default",
+   "file": "cli/verbs.go",
+   "old": "marker, nameFmt = l.accent+\"*\"+l.reset, l.bold+d.name+l.reset",
+   "new": "marker, nameFmt = \" \", d.name",
+   "red": [
+    "one_profile_marked_default"
+   ]
+  },
+  {
+   "id": "inspect-hides-origin",
+   "feature": "settings",
+   "file": "util/modelblock.go",
+   "old": "return \"saved in this profile\"",
+   "new": "return \"from the profile\"",
+   "red": [
+    "inspect_says_where_it_came_from"
+   ]
+  },
+  {
+   "id": "launch-status-line-loses-profile",
+   "feature": "launch",
+   "file": "settingscompose/compose.go",
+   "old": "line.Set(\"command\", \"printf 'profile: \"+name+\"'\")",
+   "new": "line.Set(\"command\", \"printf 'user: \"+name+\"'\")",
+   "red": [
+    "status_line_names_the_profile"
+   ]
+  },
+  {
+   "id": "doctor-drops-claude-row",
+   "feature": "doctor",
+   "file": "cli/doctor.go",
+   "old": "l.status(\"OK\", \"claude executable: \"+p)",
+   "new": "l.status(\"OK\", \"claude binary: \"+p)",
+   "red": [
+    "names_the_claude_executable"
+   ]
+  },
+  {
+   "id": "router-status-misnames-the-off-state",
+   "feature": "router",
+   "file": "router/main.go",
+   "old": "state := \"off\"",
+   "new": "state := \"idle\"",
+   "red": [
+    "off_by_default"
+   ]
+  },
+  {
+   "id": "version-not-a-number",
+   "feature": "help",
+   "file": "lib/ccmorph.sh",
+   "old": "_CCMORPH_VERSION=\"0.5.42\"",
+   "new": "_CCMORPH_VERSION=\"dev\"",
+   "red": [
+    "version_is_a_number"
+   ]
+  }
+ ],
+ "changed": [
+  {
+   "paths": [
+    "router/main.go"
+   ],
+   "features": [
+    "router"
+   ]
+  },
+  {
+   "paths": [
+    "cli/doctor.go"
+   ],
+   "features": [
+    "doctor"
+   ]
+  },
+  {
+   "paths": [
+    "cli/launch.go"
+   ],
+   "features": [
+    "launch"
+   ]
+  },
+  {
+   "paths": [
+    "profile/profile.go"
+   ],
+   "features": [
+    "profiles",
+    "settings"
+   ]
+  },
+  {
+   "paths": [
+    ".agents/skills/verify-ccmorph/SKILL.md"
+   ],
+   "features": [
+    "profiles",
+    "launch"
+   ]
+  },
+  {
+   "paths": [
+    "cli/quota.go"
+   ],
+   "features": []
+  },
+  {
+   "paths": [
+    "README.md"
+   ],
+   "features": []
+  }
+ ],
+ "tasks": [
+  {
+   "feature": "launch"
+  },
+  {
+   "feature": "router"
+  }
+ ]
+}
