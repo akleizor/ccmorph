@@ -5904,6 +5904,93 @@ test_code_and_state_are_separate_directories() {
   return $rc
 }
 
+test_the_shell_seam_falls_back_to_the_account_home() (
+  # #1077: pin the account lookup to a disposable home. The stub validates
+  # every exported path before letting the real core touch state.
+  local d out case_name rc=0
+  local reason='ccmorph: HOME is unset and no home directory is known; set HOME'
+  d=$(mktemp -d) || return 1
+  trap 'rm -rf -- "$d"' EXIT
+  mkdir -p "$d/bin" "$d/zdot" "$d/prefix/lib" "$d/prefix/libexec" "$d/home" "$d/named"
+  ln -s "$REPO_ROOT/lib/ccmorph-launch.zsh" "$d/prefix/lib/ccmorph-launch.zsh"
+  # Keep the refused implementation's `id -un` lookup off the host account too.
+  printf '#!/bin/sh\nprintf "%%s\\n" "ccmorph-fixture-1077"\n' > "$d/bin/id"
+  chmod +x "$d/bin/id"
+  local -a clean=(env -i PATH="$d/bin:/usr/bin:/bin" ZDOTDIR="$d/zdot" TMPDIR="$d" NO_COLOR=1
+                  CCMORPH_DOCTOR_READONLY=1)
+
+  local -a fixture=("${clean[@]}" CCMORPH_LIB_DIR="$d/prefix/lib" TEST_HOME="$d/home"
+                    TEST_CORE="$REPO_ROOT/libexec/ccmorph-core" TEST_REASON="$reason")
+  # Replace only the lookup. Guard the actual child environment before exec so
+  # even an unfixed wrapper cannot send a writer to / or the real account home.
+  print -r -- '#!/bin/sh
+if [ "$1:$2" = util:home ]; then
+  if [ "$TEST_CASE" = preset ]; then
+    printf "FAIL: lookup called despite non-empty HOME\n" >&2
+    exit 1
+  fi
+  if [ "${TEST_NO_ACCOUNT:-0}" = 1 ]; then
+    printf "%s\n" "$TEST_REASON" >&2
+    exit 1
+  fi
+  printf "%s" "$TEST_HOME"
+  exit 0
+fi
+if [ "$HOME" != "$TEST_HOME" ] || [ "$_CCMORPH_DIR" != "$TEST_STATE" ] ||
+   [ "$_CCMORPH_PROFILE_DIRS" != "$TEST_STATE/profiles" ] ||
+   [ "$_CCMORPH_CONTEXT_POLICY" != "$TEST_HOME/.agents/runtime/policies/context.json" ]; then
+  printf "FAIL: %s: wrapper did not export the fixture HOME, state, profiles and policy\n" "$TEST_CASE" >&2
+  exit 1
+fi
+exec "$TEST_CORE" "$@"' > "$d/prefix/libexec/ccmorph-core"
+  chmod +x "$d/prefix/libexec/ccmorph-core"
+
+  local state initial_home
+  local -a overrides
+  for case_name in empty absent named-directory state-override xdg-override preset; do
+    state="$d/home/.config/ccmorph"
+    initial_home=
+    overrides=()
+    case $case_name in
+      state-override) state="$d/state"; overrides=(CCMORPH_STATE_DIR="$state" XDG_CONFIG_HOME="$d/unused") ;;
+      xdg-override) state="$d/xdg/ccmorph"; overrides=(XDG_CONFIG_HOME="$d/xdg") ;;
+      preset) initial_home="$d/home" ;;
+    esac
+    if out=$("${fixture[@]}" HOME="$initial_home" TEST_CASE="$case_name" TEST_STATE="$state" "${overrides[@]}" zsh -f -c '
+      # Force the absent case in the running shell: some zsh versions refill
+      # HOME at startup. Unexport it too, so the fallback has to re-export it.
+      [[ $TEST_CASE == preset ]] || typeset +x HOME
+      case $TEST_CASE in
+        absent) unset HOME ;;
+        named-directory) hash -d "$(id -un)=$TEST_HOME/../named"; unset HOME ;;
+      esac
+      source "$1" || exit
+      ccmorph use
+    ' _ "$REPO_ROOT/lib/ccmorph.sh" 2>&1) &&
+       [[ $out == 'No profiles yet — run: ccmorph add <name>' && -d "$state/profiles" ]]; then
+      print -r -- "$case_name: $out (secured fixture state with wrapper exports)"
+      rmdir -- "$state/profiles" || return 1
+    else
+      print -u2 -r -- "FAIL: $case_name: ccmorph use did not secure fixture state: $out"
+      rc=1
+    fi
+  done
+  if out=$("${fixture[@]}" HOME= TEST_CASE=no-account TEST_NO_ACCOUNT=1 zsh -f -c '
+    source "$1" && exit 2
+    [[ -z ${_CCMORPH_DIR+x}${_CCMORPH_PROFILE_DIRS+x}${_CCMORPH_CONTEXT_POLICY+x} ]] || exit 3
+    exit 1
+  ' _ "$REPO_ROOT/lib/ccmorph.sh" 2>&1); then
+    print -u2 -r -- 'FAIL: successful test command without HOME or an account home'
+    rc=1
+  elif [[ $? == 1 && $out == "$reason" ]]; then
+    print -r -- "no account: $out"
+  else
+    print -u2 -r -- "FAIL: wrong no-account diagnostic: $out"
+    rc=1
+  fi
+  return $rc
+)
+
 test_source_carries_no_host_specific_defaults() {
   # B47 + the machine-neutrality law: vanilla-shippable source must not bake in
   # this host's layout. Host specifics arrive via local.sh (gitignored) as env
@@ -13541,6 +13628,7 @@ run_test test_every_module_is_sourced_once_and_defines_its_own_functions
 run_test test_runtime_data_never_looks_like_a_profile
 run_test test_one_models_listing_per_launch_is_shared
 run_test test_code_and_state_are_separate_directories
+run_test test_the_shell_seam_falls_back_to_the_account_home
 run_test test_source_carries_no_host_specific_defaults
 run_test test_an_unreachable_endpoint_names_the_network_not_an_exception
 run_test test_models_names_each_cause_of_an_unreachable_gateway_issue_260
