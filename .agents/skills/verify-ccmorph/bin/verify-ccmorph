@@ -297,7 +297,7 @@ def main():
         ap.error("give one feature, `all`, or --changed PATH...")
 
     if a.changed:
-        features = touched([p.lstrip("./") for p in a.changed])
+        features = touched([p[2:] if p.startswith("./") else p for p in a.changed])
         if not features:
             return 0  # no gate-safe feature touched: say nothing, change nothing
     elif a.feature == "all":
