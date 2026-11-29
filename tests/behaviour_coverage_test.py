@@ -148,14 +148,12 @@ def test_use_sets_the_default_and_bare_use_reports_it(box):
     assert done.stdout == 'Default set to tok\n', done.stdout
     assert box.active == 'tok'
     assert box.run('use').stdout.strip() == 'tok'
-    # GH-1079: using the profile that is already the default says what happened:
-    # nothing changed. The setter's sentence would report a change this run
-    # never made; the answer follows hop's established same-target words.
+    # GH-1079: the sentence describes the default, not profile setup.
     active_file = box.state / 'active'
     st = active_file.stat()
     same = box.run('use', 'tok')
     assert same.returncode == 0, same.stderr
-    assert same.stdout == 'Already on tok — nothing changed\n', same.stdout
+    assert same.stdout == 'Default unchanged: tok is already the default\n', same.stdout
     assert 'Default set' not in same.stdout
     assert box.active == 'tok'
     after = active_file.stat()
@@ -189,9 +187,10 @@ def test_use_refuses_an_unknown_or_invalid_profile_and_keeps_the_default(box):
     assert box.active == 'work'
 
 
-def test_use_over_an_empty_default_sets_it_without_an_error_gh_1079(box):
+@pytest.mark.parametrize('contents', ['', 'bad/name\n'])
+def test_use_over_an_empty_or_invalid_default_sets_it_without_an_error_gh_1079(box, contents):
     seed(box)
-    (box.state / 'active').write_text('')
+    (box.state / 'active').write_text(contents)
     result = box.run('use', 'work')
     assert result.returncode == 0, result.stderr
     assert result.stdout == 'Default set to work\n'
@@ -200,7 +199,7 @@ def test_use_over_an_empty_default_sets_it_without_an_error_gh_1079(box):
 
 
 @pytest.mark.parametrize('contents', ['TOK\n', 'tok\n\n'])
-def test_use_rewrites_a_noncanonical_default_gh_1079(box, contents):
+def test_use_reads_a_legacy_spelling_of_the_default_as_unchanged_gh_1079(box, contents):
     seed(box)
     selected = box.run('use', 'tok')
     assert selected.returncode == 0, selected.stderr
@@ -208,9 +207,23 @@ def test_use_rewrites_a_noncanonical_default_gh_1079(box, contents):
     active.write_text(contents)
     result = box.run('use', 'tok')
     assert result.returncode == 0, result.stderr
-    assert result.stdout == 'Default set to tok\n'
+    assert result.stdout == 'Default unchanged: tok is already the default\n'
+    assert 'Default set' not in result.stdout
     assert active.read_text() == 'tok\n'
     assert active.stat().st_mode & 0o777 == 0o600
+
+
+def test_use_on_the_default_still_provisions_its_profile_dir_gh_1079(box):
+    seed(box)
+    selected = box.run('use', 'tok')
+    assert selected.returncode == 0, selected.stderr
+    home = box.state / 'profiles' / 'tok'
+    assert home.is_dir()
+    shutil.rmtree(home)
+    result = box.run('use', 'tok')
+    assert result.returncode == 0, result.stderr
+    assert result.stdout == 'Default unchanged: tok is already the default\n'
+    assert home.is_dir()
 
 
 @pytest.mark.parametrize('verb', ['use', 'rm', 'run'])
