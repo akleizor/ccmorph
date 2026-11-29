@@ -12,6 +12,7 @@ import (
 
 	"github.com/akleizor/ccmorph/profile"
 	"github.com/akleizor/ccmorph/util/paths"
+	"github.com/akleizor/ccmorph/util/proc"
 )
 
 // The shared harness layer (skills, plugins, hooks, memory, keybindings...) belongs
@@ -610,7 +611,7 @@ func liveSessions(dir string) []int {
 		if err != nil || pid <= 0 {
 			continue
 		}
-		if err := syscall.Kill(pid, 0); err == nil || errors.Is(err, syscall.EPERM) {
+		if proc.Probe(pid) != proc.Gone {
 			live = append(live, pid)
 		}
 	}

@@ -11,6 +11,8 @@ import (
 	"strings"
 	"syscall"
 	"time"
+
+	"github.com/akleizor/ccmorph/util/proc"
 )
 
 // ErrBridgeNotStarted is AcquireBridge's answer when start failed; it has
@@ -156,7 +158,7 @@ func owns(pid int, tmp string) (yours, known bool) {
 	if ok {
 		return strings.Contains(strings.Join(argv, " "), filepath.Join(tmp, "config.yaml")), true
 	}
-	if syscall.Kill(pid, 0) == syscall.ESRCH {
+	if proc.Probe(pid) == proc.Gone {
 		return false, true // the pid is gone: dead, not doubt
 	}
 	return false, false
@@ -240,7 +242,7 @@ func retirable(pid, tmp string) (n int, ok bool) {
 	if yours, _ := owns(n, tmp); yours {
 		return n, true
 	}
-	if n > 0 && syscall.Kill(n, 0) != syscall.ESRCH {
+	if n > 0 && proc.Probe(n) != proc.Gone {
 		return 0, false
 	}
 	return 0, true
@@ -461,7 +463,7 @@ func EndRouteHold(holder, users string) {
 	}
 	syscall.Kill(n, syscall.SIGTERM)
 	for range 200 { // ~2s
-		if syscall.Kill(n, 0) != nil {
+		if proc.Probe(n) != proc.Alive {
 			return
 		}
 		if users != "" && !othersHold(users) {

@@ -15,7 +15,6 @@ import (
 	"strconv"
 	"strings"
 	"sync"
-	"syscall"
 	"time"
 
 	"github.com/akleizor/ccmorph/agentproxy"
@@ -24,6 +23,7 @@ import (
 	"github.com/akleizor/ccmorph/router"
 	"github.com/akleizor/ccmorph/util"
 	"github.com/akleizor/ccmorph/util/modelid"
+	"github.com/akleizor/ccmorph/util/proc"
 )
 
 // agentHop is one session's agent proxy (package agentproxy): started for one
@@ -58,7 +58,7 @@ type target struct {
 // adapterGone: the adapter a cached target names has exited, so the target is
 // resolved again (a new adapter) instead of failing every later request.
 func adapterGone(sa *util.SharedAdapter) bool {
-	return sa != nil && sa.PID > 0 && syscall.Kill(sa.PID, 0) == syscall.ESRCH
+	return sa != nil && sa.PID > 0 && proc.Probe(sa.PID) == proc.Gone
 }
 
 const failureKept = time.Minute

@@ -16,10 +16,10 @@ import (
 	"strconv"
 	"strings"
 	"sync"
-	"syscall"
 	"time"
 
 	"github.com/akleizor/ccmorph/util/paths"
+	"github.com/akleizor/ccmorph/util/proc"
 )
 
 // Edge is the Remote Control edge's side of the proxy: the same proxy as a
@@ -407,7 +407,7 @@ func (e *Edge) Run(done <-chan struct{}, stop func()) {
 				case <-done:
 					return
 				case <-t.C:
-					if err := syscall.Kill(e.Parent, 0); errors.Is(err, syscall.ESRCH) {
+					if proc.Probe(e.Parent) == proc.Gone {
 						stop()
 						return
 					}

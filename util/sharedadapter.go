@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"github.com/akleizor/ccmorph/util/modelid"
+	"github.com/akleizor/ccmorph/util/proc"
 )
 
 // A gateway profile's adapter is shared by every session that asks for the same
@@ -115,7 +116,7 @@ func endSessionHold(holder int, users string) {
 	}
 	syscall.Kill(holder, syscall.SIGTERM)
 	for range 200 { // ~2s
-		if syscall.Kill(holder, 0) != nil {
+		if proc.Probe(holder) != proc.Alive {
 			return
 		}
 		time.Sleep(10 * time.Millisecond)
@@ -210,7 +211,7 @@ func adapterOwns(pid int, base string) (yours, known bool) {
 		}
 		return false, true
 	}
-	if syscall.Kill(pid, 0) == syscall.ESRCH {
+	if proc.Probe(pid) == proc.Gone {
 		return false, true
 	}
 	return false, false
@@ -233,7 +234,7 @@ func stopProcess(pid int) {
 	if pid <= 0 {
 		return
 	}
-	alive := func() bool { return syscall.Kill(pid, 0) == nil }
+	alive := func() bool { return proc.Probe(pid) == proc.Alive }
 	syscall.Kill(pid, syscall.SIGTERM)
 	for i := 0; alive() && i < 240; i++ {
 		time.Sleep(50 * time.Millisecond)

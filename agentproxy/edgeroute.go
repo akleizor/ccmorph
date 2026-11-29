@@ -14,11 +14,11 @@ import (
 	"sort"
 	"strconv"
 	"strings"
-	"syscall"
 	"time"
 
 	"github.com/akleizor/ccmorph/util"
 	"github.com/akleizor/ccmorph/util/paths"
+	"github.com/akleizor/ccmorph/util/proc"
 )
 
 // The Remote Control edge's routing rules that need no request: which words
@@ -118,7 +118,7 @@ func edgeServes(record, route string) map[string]any {
 	pid, ok1 := edge["pid"].(float64)
 	port, ok2 := edge["port"].(float64)
 	ca, ok3 := edge["ca"].(string)
-	if !ok1 || !ok2 || !ok3 || syscall.Kill(int(pid), 0) != nil {
+	if !ok1 || !ok2 || !ok3 || proc.Probe(int(pid)) != proc.Alive {
 		return nil
 	}
 	c, err := net.DialTimeout("tcp", net.JoinHostPort("127.0.0.1", strconv.Itoa(int(port))), time.Second)
