@@ -1740,7 +1740,7 @@ def test_router_dispatch_resumes_an_acted_gateway_failure_without_replay(box, tm
     calls = []
     for line in (fake / 'calls').read_text().splitlines():
         if line.startswith('== '):
-            calls.append({'cwd': line.removeprefix('== '), 'argv': [], 'env': ''})
+            calls.append({'cwd': line[len('== '):], 'argv': [], 'env': ''})
         elif line.startswith('argv [') and calls:
             calls[-1]['argv'].append(line[6:-1])
         elif line.startswith('env ') and calls:
