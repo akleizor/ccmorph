@@ -142,7 +142,11 @@ To switch a running session, type in the Claude Code prompt:
 
 `! ccmorph hop personal` does the same. `/ccmorph:hop` with no profile names the
 other profiles to choose from; hopping to the profile the session already runs
-on changes nothing.
+on changes nothing. Both informational forms — bare `/ccmorph:hop` and
+`/ccmorph:profile` — answer from ccmorph itself with no model turn: a plugin
+hook displays ccmorph's local answer the moment you submit, so Claude Code's
+"blocked by hook" label is expected, not an error. With plugin hooks disabled,
+use `! ccmorph hop` and `! ccmorph profile`, which print locally either way.
 
 The session's status line names the profile it runs on, and changes with a hop.
 `/ccmorph:profile` (or `! ccmorph profile`) prints the name.

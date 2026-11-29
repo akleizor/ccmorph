@@ -82,6 +82,10 @@ func (l *launcher) verb(args []string) int {
 		return l.hop(args[1:])
 	case "profile":
 		return l.profileVerb(args[1:])
+	case "_slash_prompt":
+		// The plugin's UserPromptSubmit hook (#1118). Hidden, like hop's
+		// --slash flag: never in help, usage or a public manifest.
+		return l.slashPrompt()
 	case "quota":
 		return l.quota(args[1:])
 	case "price":
