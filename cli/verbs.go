@@ -449,13 +449,18 @@ func (l *launcher) use(args []string) int {
 	if !ok || !l.setupDir(name, f["type"], liveSilent) {
 		return 1
 	}
-	if l.activeHolds(name) {
-		fmt.Println("Already on " + l.bold + name + l.reset + " — nothing changed")
-		return 0
+	// GH-1079: read the selected default after setup and before writing. The
+	// message describes the default only; setup may have provisioned files.
+	was, _ := l.readActiveFile()
+	if !l.activeHolds(name) {
+		if err := atomicWrite(filepath.Join(l.dir, "active"), name+"\n"); err != nil {
+			l.err("could not set default profile")
+			return 1
+		}
 	}
-	if err := atomicWrite(filepath.Join(l.dir, "active"), name+"\n"); err != nil {
-		l.err("could not set default profile")
-		return 1
+	if was == name {
+		fmt.Println(l.accent + "Default unchanged" + l.reset + ": " + l.bold + name + l.reset + " is already the default")
+		return 0
 	}
 	fmt.Println(l.accent + "Default set" + l.reset + " to " + l.bold + name + l.reset)
 	return 0
