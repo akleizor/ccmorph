@@ -294,6 +294,101 @@ def test_add_done_messages_use_display_names(box):
     assert 'Each launch asks which model' not in out.stdout + out.stderr
 
 
+PLAIN_HTTP_WARNING = 'warning: {host} is plain http — the API key crosses the network unencrypted'
+
+
+def add_core_direct(box, endpoint, keys):
+    """`ccmorph add lan` through the built core, so the warning can be pinned
+    without the zsh wrapper's own answers. `_CCMORPH_LIBEXEC_DIR` names a
+    directory with no core in it, so the post-save sizing probe starts nothing:
+    the wrapper would put its own libexec back on the way through."""
+    env = dict(box.env)
+    env['_CCMORPH_LIBEXEC_DIR'] = str(box.home / 'absent-libexec')
+    env['TMPDIR'] = str(box.home)
+    answer = '3\ncustom\n' + endpoint + '\n' + ''.join(k + '\n' for k in keys)
+    return subprocess.run([str(ROOT / 'libexec/ccmorph-core'), 'cli', 'main', 'add', 'lan'],
+                          env=env, input=answer, capture_output=True, text=True, timeout=HANG_TIMEOUT)
+
+
+def stub_add_curl(box):
+    """The listing probe's curl: a 401 for the rejected key, a one-model list
+    otherwise. The key arrives in curl's stdin config, so the stub reads it."""
+    curl = box.home / 'bin/curl'
+    curl.write_text(
+        '#!/bin/sh\n'
+        'config=$(cat)\n'
+        'case "$config" in\n'
+        '  *rejected-canary-key*) printf \'%s\\n\' \'__CCMORPH_STATUS__401\' ;;\n'
+        '  *) printf \'%s\\n\' \'{"data":[{"id":"m-1"}]}\' \'__CCMORPH_STATUS__200\' ;;\n'
+        'esac\n')
+    curl.chmod(0o755)
+
+
+@pytest.mark.parametrize('endpoint,host', [
+    ('http://10.0.0.1:8080', '10.0.0.1'),
+    ('http://login-canary:p^ss@10.0.0.1:8080/path-canary', '10.0.0.1'),
+    ('http://gw.example.invalid/p@th', 'gw.example.invalid'),
+    ('http://login-canary:p^ss@gw.example.invalid/p@th', 'gw.example.invalid'),
+    ('', None),
+    ('http://LOCALHOST.:8080', None),
+    ('http://gw.localhost:8080', None),
+    ('http://127.42.0.9:8080', None),
+    ('http://127.1:8080', None),
+    ('http://[::1]:8080', None),
+    ('http://[fe80::1234%en0]:8080', 'fe80::1234'),
+    ('http://gw|x.invalid:8080', 'gw|x.invalid'),
+    ('http://[::1%lo0]:8080', None),
+    ('https://gw.example.invalid:8443', None),
+], ids=['remote-ipv4', 'recovered-userinfo', 'at-in-path', 'userinfo-at-in-path',
+        'blank-default', 'localhost', 'localhost-subdomain', 'loopback-127-8',
+        'loopback-ipv4-shorthand', 'loopback-ipv6', 'ipv6-raw-zone',
+        'host-go-refuses', 'loopback-ipv6-raw-zone', 'https'])
+def test_add_plain_http_transport_warning_gh_1086(box, endpoint, host):
+    """GH-1086: a key pasted for a non-loopback http endpoint crosses the
+    network unencrypted, and add used to save it silently. One warning before
+    the first key prompt, naming only the host; loopback http and https stay
+    silent. The login, password and key never reach either output stream."""
+    stub_add_curl(box)
+    out = add_core_direct(box, endpoint, ['accepted-canary-key'])
+    text = out.stdout + out.stderr
+    assert out.returncode == 0, text
+    assert 'Added lan' in out.stdout, text
+    lines = out.stdout.splitlines() + out.stderr.splitlines()
+    if host is None:
+        assert not any('is plain http' in line for line in lines), text
+        assert 'warning:' not in text, text
+    else:
+        warning = PLAIN_HTTP_WARNING.format(host=host)
+        assert [line for line in lines if 'is plain http' in line] == [warning], text
+        assert out.stderr.index(warning) < out.stderr.index('API key for lan'), out.stderr
+    assert 'login-canary' not in text and 'p^ss' not in text, text
+    assert 'accepted-canary-key' not in text, text
+    saved = (box.state / 'lan.conf').read_text()
+    assert 'api_key=accepted-canary-key' in saved, saved
+
+
+def test_add_plain_http_transport_warning_retry_gh_1086(box):
+    """GH-1086: the warning belongs before the first key prompt, never inside
+    the retry loop — a key the endpoint refuses is asked for again, and the
+    person is told about the transport once, not once per paste."""
+    stub_add_curl(box)
+    out = add_core_direct(box, 'http://10.0.0.1:8080',
+                          ['rejected-canary-key', 'accepted-canary-key'])
+    text = out.stdout + out.stderr
+    assert out.returncode == 0, text
+    assert 'Added lan' in out.stdout, text
+    warning = PLAIN_HTTP_WARNING.format(host='10.0.0.1')
+    assert (out.stdout + out.stderr).splitlines().count(warning) == 1, text
+    assert out.stderr.index(warning) < out.stderr.index('API key for lan'), out.stderr
+    assert out.stderr.count('API key for lan') == 2, out.stderr
+    assert 'rejected the API key (HTTP 401)' in out.stderr, out.stderr
+    assert 'rejected-canary-key' not in text, text
+    assert 'accepted-canary-key' not in text, text
+    saved = (box.state / 'lan.conf').read_text()
+    assert 'api_key=accepted-canary-key' in saved, saved
+    assert 'rejected-canary-key' not in saved, saved
+
+
 def test_add_menu_names_each_kind_and_explains_a_provider_login(box):
     fake = box.home / 'bin/cliproxyapi'
     fake.write_text('#!/bin/sh\n'

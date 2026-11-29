@@ -585,6 +585,19 @@ func (l *launcher) addAPIKey(name string) int {
 		url = cleanCredential(v)
 		prompt += " — " + shownEndpoint(url)
 	}
+	// A plain-http endpoint away from this machine carries the key in the clear,
+	// and the key is asked for next: say so once, before the first prompt, so
+	// nothing is sent before the person knows (GH-1086). Loopback http is the
+	// ordinary local-gateway case and stays silent, as https does. Only the host
+	// is named: the endpoint itself may carry a login, path or query.
+	if host, unencrypted := util.PlainHTTPHost(url); unencrypted {
+		if !isTTY(0) {
+			// The piped endpoint prompt above is still open on stderr; end its
+			// line so the warning is one whole line.
+			fmt.Fprintln(os.Stderr)
+		}
+		fmt.Fprintln(os.Stderr, "warning: "+host+" is plain http — the API key crosses the network unencrypted")
+	}
 	// The endpoint is asked the listing question doctor asks, in this step: a
 	// key it refuses is named here and asked for again, not saved as Added and
 	// discovered at launch. The endpoint was answered once, before the key; a

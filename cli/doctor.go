@@ -682,6 +682,17 @@ func (l *launcher) doctor(name string, verbose bool) int {
 		needed, known := adapter.TranslatorVerdict(base, l.profileDirs, classified, listing)
 		return util.TranslatorNeed{Known: known, Needed: needed, Installed: translatorInstalled()}
 	}
+	// A key bound for a plain-http endpoint away from this machine crosses the
+	// network in the clear; say it once (GH-1086). The profile can still start,
+	// so this is an advisory row, never a reported subject: doctor's verdict and
+	// exit status stay exactly what its checks made them. Loopback http is the
+	// local-gateway case and stays silent, as https does; only the host is
+	// named, because the endpoint may carry a login, path or query.
+	if typ == "apikey" && key != "" {
+		if host, unencrypted := util.PlainHTTPHost(base); unencrypted {
+			l.status("WARN", "transport: "+host+" is plain http — the API key crosses the network unencrypted")
+		}
+	}
 	rows, _, keyRejected, listing := util.DoctorRoute(name, typ, base, model, f["model_map"], need, key, home, verbose)
 	if key != "" {
 		// The endpoint refused it (a FAIL row below): "present" would call a

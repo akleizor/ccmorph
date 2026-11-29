@@ -170,6 +170,118 @@ def test_doctor_exit_status_is_its_verdict_gh_970(tmp_path, case):
     assert (result.returncode != 0) == (case == "may-not-start"), result.stdout
 
 
+PLAIN_HTTP_WARNING = "WARN transport: {host} is plain http — the API key crosses the network unencrypted"
+
+
+def plain_http_doctor_env(tmp_path):
+    """A hermetic doctor env for the GH-1086 rows: the fixture's own bin (its
+    curl and claude stubs), no host fzf or bridge, no proxy answer but an
+    explicit unreachable one, and every NO_PROXY spelling exempting everything
+    — being exempt from a proxy does not make a LAN endpoint loopback."""
+    return {
+        "PATH": os.pathsep.join([str(tmp_path / "bin"), path_without()]),
+        "SHELL": "/bin/bash",
+        "HTTP_PROXY": "http://127.0.0.1:1", "HTTPS_PROXY": "http://127.0.0.1:1",
+        "http_proxy": "http://127.0.0.1:1", "https_proxy": "http://127.0.0.1:1",
+        "NO_PROXY": "*", "no_proxy": "*",
+    }
+
+
+def plain_http_ps_stub(state):
+    """`runningAdapter` reads a process table; a ps that cannot answer keeps
+    the host's own adapters out of the report."""
+    ps = state.parent / "bin" / "ps"
+    ps.write_text("#!/bin/sh\nexit 1\n")
+    ps.chmod(0o755)
+
+
+@pytest.mark.parametrize("endpoint,host", [
+    ("http://10.0.0.1:8080", "10.0.0.1"),
+    ("http://login-canary:p^ss@10.0.0.1:8080/path-canary", "10.0.0.1"),
+    ("http://gw.example.invalid/p@th", "gw.example.invalid"),
+    ("http://login-canary:p^ss@gw.example.invalid/p@th", "gw.example.invalid"),
+    ("", None),
+    ("http://LOCALHOST.:8080", None),
+    ("http://gw.localhost:8080", None),
+    ("http://127.42.0.9:8080", None),
+    ("http://127.1:8080", None),
+    ("http://[::1]:8080", None),
+    ("http://[fe80::1234%en0]:8080", "fe80::1234"),
+    ("http://gw|x.invalid:8080", "gw|x.invalid"),
+    ("http://[::1%lo0]:8080", None),
+    ("https://gw.example.invalid:8443", None),
+], ids=["remote-ipv4", "recovered-userinfo", "at-in-path", "userinfo-at-in-path",
+        "blank-default", "localhost", "localhost-subdomain", "loopback-127-8",
+        "loopback-ipv4-shorthand", "loopback-ipv6", "ipv6-raw-zone",
+        "host-go-refuses", "loopback-ipv6-raw-zone", "https"])
+def test_doctor_plain_http_transport_warning_gh_1086(tmp_path, endpoint, host):
+    """GH-1086: a saved API-key profile bound for a non-loopback http endpoint
+    gets one advisory transport row naming only the host, without changing the
+    readiness verdict; loopback http and https print none. Nothing echoes the
+    login, password or stored key, and doctor leaves the conf byte-identical."""
+    key = "stored-canary-key"
+    conf = "type=apikey\n" + (f"base_url={endpoint}\n" if endpoint else "") + f"api_key={key}\n"
+    before = conf.encode()
+    result, path, _ = run_doctor(
+        tmp_path, conf, OK_CURL, profile="plainhttp", setup=plain_http_ps_stub,
+        env_extra=plain_http_doctor_env(tmp_path))
+    text = result.stdout + result.stderr
+    assert result.returncode == 0, text
+    assert result.stdout.splitlines()[-1] == (
+        "OK ready: start it with ccmorph run plainhttp"), result.stdout
+    rows = [line for line in result.stdout.splitlines() if line.startswith("WARN transport:")]
+    if host is None:
+        assert rows == [], result.stdout
+        assert "transport:" not in text, text
+        assert "is plain http" not in text, text
+    else:
+        assert [line for line in text.splitlines() if 'is plain http' in line] == [
+            PLAIN_HTTP_WARNING.format(host=host)], text
+        assert rows == [PLAIN_HTTP_WARNING.format(host=host)], result.stdout
+    assert "login-canary" not in text and "p^ss" not in text, text
+    assert key not in text, text
+    assert path.read_bytes() == before, "doctor rewrote the conf"
+
+
+def test_doctor_plain_http_transport_warning_needs_a_stored_key_gh_1086(tmp_path):
+    """GH-1086: with no stored key nothing crosses the network, so a keyless
+    apikey profile bound for plain http gets no transport row. base_url is
+    allowed on apikey profiles alone, so the type guard cannot change what a
+    schema-valid conf prints."""
+    result, _, _ = run_doctor(
+        tmp_path, "type=apikey\nbase_url=http://10.0.0.1:8080\n", OK_CURL,
+        profile="plainhttp", setup=plain_http_ps_stub, env_extra=plain_http_doctor_env(tmp_path))
+    text = result.stdout + result.stderr
+    assert "transport:" not in text, text
+    assert "is plain http" not in text, text
+
+
+def test_doctor_plain_http_transport_warning_survives_connection_refused_gh_1086(tmp_path):
+    """GH-1086: the transport warning is independent of the probe's outcome.
+    A plain-http endpoint curl cannot reach still warns once, while the gateway
+    row, the may-not-start verdict and the nonzero exit stay exactly as they
+    were — the advisory is not the verdict's subject."""
+    curl = ("#!/bin/sh\n"
+            "printf 'curl: (7) Failed to connect to 10.0.0.1 port 8080: "
+            "Connection refused\\n' >&2\nexit 7\n")
+    key = "stored-canary-key"
+    conf = f"type=apikey\nbase_url=http://10.0.0.1:8080\napi_key={key}"
+    result, path, _ = run_doctor(
+        tmp_path, conf, curl, profile="plainhttp", setup=plain_http_ps_stub,
+        env_extra=plain_http_doctor_env(tmp_path))
+    out = result.stdout + result.stderr
+    assert key not in out, out
+    assert result.returncode != 0, out
+    assert [line for line in result.stdout.splitlines() if line.startswith("WARN transport:")] == [
+        PLAIN_HTTP_WARNING.format(host="10.0.0.1")], result.stdout
+    assert "WARN gateway: connection refused: 10.0.0.1 port 8080" in result.stdout, result.stdout
+    verdict = result.stdout.splitlines()[-1]
+    assert verdict == ("WARN may not start: check gateway (see above); "
+                       "if the endpoint is wrong, change it: ccmorph config plainhttp"), verdict
+    assert "transport" not in verdict, verdict
+    assert path.read_bytes() == conf.encode()
+
+
 def test_doctor_reports_a_refused_api_key(tmp_path):
     # Claude Code stores a refusal in the profile's .claude.json; the credential
     # is still there, so only the stored answer tells doctor why a launch would
