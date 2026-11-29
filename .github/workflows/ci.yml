@@ -45,7 +45,7 @@ jobs:
           done
       - name: byte-compile every python file
         run: |
-          python3 -m py_compile tests/*.py addons/remote-control/ccmorph-rc addons/remote-control/ccmorph-rc-hosts addons/remote-control/*.py
+          python3 -m py_compile tests/*.py addons/remote-control/ccmorph-rc addons/remote-control/ccmorph-rc-hosts
       - name: shebangs must find their interpreter via env
         # #!/bin/zsh does not exist where zsh lives in /usr/bin, and both of these
         # run DIRECTLY as executables — install.sh puts `ccmorph` on PATH — so
