@@ -17,10 +17,10 @@ def project(tmp_path, served, excluded='blocked', *, offline=False, cached=None,
         'type=apikey\napi_key=synthetic\nbase_url=https://example.invalid\n'
         'env.ANTHROPIC_DEFAULT_OPUS_MODEL=blocked\n'
         f'excluded_models={excluded}\n')
-    rows = cached if cached is not None else [{'value': 'blocked'}, {'value': 'allowed'}]
-    (home / '.claude.json').write_text(json.dumps({'additionalModelOptionsCache': rows, 'other': True}))
+    rows = cached if cached is not None else [{'model': 'blocked'}, {'model': 'allowed'}]
+    (home / '.claude.json').write_text(json.dumps({'other': True}))
     settings = {'model': 'blocked', 'availableModels': current or ['blocked', 'allowed', 'opus'],
-                'permissions': {'deny': ['Bash(rm *)']}}
+                'permissions': {'deny': ['Bash(rm *)']}, 'modelPicker': {'options': rows}}
     (home / 'settings.json').write_text(json.dumps(settings))
     env = {**os.environ, 'HOME': str(tmp_path), 'CCMORPH_STATE_DIR': str(state),
            'CCMORPH_LIB_DIR': str(ROOT / "lib"), 'LISTING': json.dumps({'data': [{'id': m} for m in served]}),
@@ -35,10 +35,14 @@ _ccm_project_picker demo https://example.invalid synthetic blocked Test
     return result, json.loads((home / '.claude.json').read_text()), json.loads((home / 'settings.json').read_text())
 
 
+def picker_rows(settings):
+    return [row['model'] for row in settings['modelPicker']['options']]
+
+
 def test_exclusions_remove_saved_model_alias_and_derived_id(tmp_path):
     result, cache, settings = project(tmp_path, ['blocked', 'blocked[1m]', 'allowed', 'new-model'])
     assert result.returncode == 0, result.stderr
-    assert [row['value'] for row in cache['additionalModelOptionsCache']] == ['allowed', 'new-model']
+    assert picker_rows(settings) == ['allowed', 'new-model']
     assert settings['availableModels'] == ['allowed', 'new-model']
     assert settings['model'] == 'blocked'  # filtering never silently changes the user's default
     assert settings['permissions'] == {'deny': ['Bash(rm *)']}
@@ -56,7 +60,7 @@ def test_offline_refresh_filters_cached_rows_and_preserves_other_choices(tmp_pat
     result, cache, settings = project(tmp_path, [], offline=True,
                                      current=['blocked', 'allowed', 'other', 'opus'])
     assert result.returncode == 0, result.stderr
-    assert [r['value'] for r in cache['additionalModelOptionsCache']] == ['allowed']
+    assert picker_rows(settings) == ['allowed']
     assert settings['availableModels'] == ['allowed', 'other']
 
 
@@ -85,7 +89,7 @@ def test_exclusions_are_exact_case_sensitive_ids(tmp_path):
 
 def test_cli_pickers_filter_but_catalogue_stays_unfiltered(tmp_path):
     ids = ['blocked', 'blocked[1m]', 'opus', 'allowed', 'future-model']
-    result, cache, _ = project(tmp_path, ids)
+    result, _, settings = project(tmp_path, ids)
     assert result.returncode == 0
     bindir = tmp_path / 'bin'
     bindir.mkdir()
@@ -131,7 +135,7 @@ ccmorph models demo
                         '_', str(ROOT / 'lib/ccmorph.sh')], env=env, text=True,
                        capture_output=True, timeout=HANG_TIMEOUT)
     assert r.returncode == 0, r.stderr
-    assert {line.split('\t')[0] for line in r.stdout.splitlines()} == {row['value'] for row in cache['additionalModelOptionsCache']}
+    assert {line.split('\t')[0] for line in r.stdout.splitlines()} == set(picker_rows(settings))
 
 
 def test_malformed_exclusion_list_is_rejected(tmp_path):

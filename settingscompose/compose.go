@@ -63,7 +63,7 @@ const (
 )
 
 var (
-	ownedTop = []string{"model", "effortLevel", "availableModels"}
+	ownedTop = []string{"model", "effortLevel", "availableModels", "modelPicker"}
 	ownedEnv = []string{"ANTHROPIC_MODEL", "CLAUDE_CODE_EFFORT_LEVEL"}
 	// Deny rules only ever accumulate.
 	permissionLists = [][]string{{"permissions", "deny"}}

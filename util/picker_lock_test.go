@@ -13,7 +13,9 @@ import (
 )
 
 // pickerLockFixture is profile gw's home under a fresh profiles dir, with a
-// .claude.json and a settings layer the picker has a change to make in.
+// .claude.json and a settings layer the picker has a change to make in: the
+// .claude.json still holds the row an older launch projected there for glm-5,
+// beside one Claude Code wrote from its own bootstrap.
 func pickerLockFixture(t *testing.T) (in PickerIn, profiles, state, layer string) {
 	t.Helper()
 	root := t.TempDir()
@@ -30,7 +32,7 @@ func pickerLockFixture(t *testing.T) (in PickerIn, profiles, state, layer string
 		t.Fatal(err)
 	}
 	state = filepath.Join(home, ".claude.json")
-	if err := os.WriteFile(state, []byte(`{"numStartups":3}`), 0o600); err != nil {
+	if err := os.WriteFile(state, []byte(pickerLockState), 0o600); err != nil {
 		t.Fatal(err)
 	}
 	layer = filepath.Join(home, "settings.profile.json")
@@ -40,6 +42,22 @@ func pickerLockFixture(t *testing.T) (in PickerIn, profiles, state, layer string
 	in = PickerIn{Home: home, Conf: conf, Tag: "Gateway", Profile: "gw", Layer: layer,
 		ModelsJSON: `{"data":[{"id":"glm-5"}]}`}
 	return in, profiles, state, layer
+}
+
+const pickerLockState = `{"numStartups":3,"additionalModelOptionsCache":[` +
+	`{"value":"glm-5","label":"glm-5","description":"Gateway"},` +
+	`{"value":"claude-fable-5-2[1m]","label":"Fable","description":"bootstrap"}]}`
+
+// assertPickerLanded checks the rows reached the layer's modelPicker and the
+// older launch's duplicate left .claude.json, while Claude Code's own row stayed.
+func assertPickerLanded(t *testing.T, state, layer string) {
+	t.Helper()
+	if got := mustRead(t, layer); !strings.Contains(got, `"modelPicker"`) || !strings.Contains(got, "glm-5") {
+		t.Fatalf("%s: the picker's rows did not land: %s", layer, got)
+	}
+	if got := mustRead(t, state); strings.Contains(got, "glm-5") || !strings.Contains(got, "claude-fable-5-2[1m]") {
+		t.Fatalf("%s: only the duplicate row may leave: %s", state, got)
+	}
 }
 
 func takeLive(t *testing.T, profiles, name string, how int) bool {
@@ -106,10 +124,8 @@ func TestProjectPickerKeepsAWriteMadeBetweenItsReadAndItsRename(t *testing.T) {
 		if v, _ := doc.Get("otherWriter"); v != true {
 			t.Fatalf("%s: the write made between the picker's read and its rename was lost: %s", path, mustRead(t, path))
 		}
-		if !strings.Contains(mustRead(t, path), "glm-5") {
-			t.Fatalf("%s: the picker's own rows were lost: %s", path, mustRead(t, path))
-		}
 	}
+	assertPickerLanded(t, state, layer)
 }
 
 func TestProjectPickerHoldsTheLiveLockAloneWhileItRewrites(t *testing.T) {
@@ -154,7 +170,7 @@ func TestProjectPickerUnderALiveSessionLeavesBothFilesAlone(t *testing.T) {
 	if got := ProjectPicker(in, &errw); got != PickerDone || errw.Len() != 0 {
 		t.Fatalf("picker %d (%s): an open session must not stop the launch", got, errw.String())
 	}
-	if got := mustRead(t, state); got != `{"numStartups":3}` {
+	if got := mustRead(t, state); got != pickerLockState {
 		t.Fatalf(".claude.json was rewritten under the session: %s", got)
 	}
 	if got := mustRead(t, layer); got != `{"effortLevel":"high"}` {
@@ -164,11 +180,7 @@ func TestProjectPickerUnderALiveSessionLeavesBothFilesAlone(t *testing.T) {
 	if got := ProjectPicker(in, &errw); got != PickerDone {
 		t.Fatalf("picker %d: %s", got, errw.String())
 	}
-	for _, p := range []string{state, layer} {
-		if !strings.Contains(mustRead(t, p), "glm-5") {
-			t.Fatalf("%s: the rows did not land once the session ended: %s", p, mustRead(t, p))
-		}
-	}
+	assertPickerLanded(t, state, layer)
 }
 
 func TestProjectPickerInALaunchKeepsTheLaunchsSharedLock(t *testing.T) {

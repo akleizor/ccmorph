@@ -159,7 +159,9 @@ def test_a_v046_launcher_still_lists_models_and_projects_the_picker(box):
     picked = core({**env, '_CCM_MODELS_JSON': listing}, 'project-picker', str(home), str(state / 'k.conf'),
                   '', 'Gateway', 'k', str(home / 'settings.profile.json'), '')
     assert picked.returncode == 0, picked.stderr
-    assert '"label": "glm-5.2"' in (home / '.claude.json').read_text()
+    # The rows land in the layer's modelPicker: Claude Code rewrites its own
+    # .claude.json cache from the account bootstrap.
+    assert '"label": "glm-5.2"' in (home / 'settings.profile.json').read_text()
 
 
 def test_a_v046_launcher_still_gets_its_launch_diagnostics_and_advisories(box):

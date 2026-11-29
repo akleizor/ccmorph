@@ -1589,12 +1589,18 @@ Claude Code builds a row three ways and only one lets a description through **[s
 |---|---|---|
 | built-in catalogue | its own | its own |
 | gateway discovery (`u5r`) | **ours**, from `display_name` | hardcoded `"From gateway"` |
-| `additionalModelOptionsCache` (`F1e`) | **ours** | **ours** |
+| `modelPicker.options` (user settings) | **ours** | **ours** |
 
-The third reads `{value, label, description}` back verbatim from the profile's own
-`.claude.json`, and was already in use there — the stray `Fable` row came through it.
-So `_ccm_project_picker` writes the rows at every launch and discovery stays **off** for
-such a profile: discovery is added first, and its hardcoded string would win the dedupe.
+The third reads `{model, label, description}` verbatim from user settings, so the
+picker projection writes the rows into the profile's settings layer (`modelPicker` is
+profile-owned, like `availableModels`) at every launch, and discovery stays **off** for
+such a profile: discovery keeps only ids that name Claude, and its hardcoded string
+would win the dedupe. The rows once went to `additionalModelOptionsCache` in the
+profile's `.claude.json`; Claude Code owns that cache and rewrites it from its account
+bootstrap whenever the profile also holds a Claude sign-in (as Remote Control needs),
+which left the picker with the account's own rows and none of the gateway's
+**[src][wire]**. A projection removes from that cache only a row whose value it now
+carries, so a row an older launch left there does not show twice.
 Keeping discovery off also keeps it out of the launch/add critical path; the background
 helper may refresh the cached model inventory for the next launch.
 
