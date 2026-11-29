@@ -5,7 +5,8 @@ This is the maintained source for driving the CLI: read the index, then the feat
 
 ## Baseline preconditions
 
-- Your own worktree off main. `make shim` has run (the Go core at `libexec/ccmorph-core`).
+- Your own worktree off main. `make shim` has run (the Go core at `libexec/ccmorph-core`); the
+  driver builds it with `make shim` itself if it is missing, so a fresh landing tree drives too.
 - Driver: `.agents/skills/verify-ccmorph/bin/verify-ccmorph <feature>|all|--changed PATH...`.
 - Every feature runs in its own disposable home, offline, with a stub `claude` on `PATH`. The
   operator's `~/.config/ccmorph`, profiles, credentials and settings are never read or written.
