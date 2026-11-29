@@ -1,0 +1,68 @@
+# Import boundaries for the Go module (docs/ARCHITECTURE.md "Import boundaries"). `make check-arch` runs this
+# under go-arch-lint; `make gate` runs it, so CI and the Hive's landing gate refuse a forbidden import and name it.
+# Tiers, lowest first; a tier imports only the tiers listed under it. Test files are out of scope.
+#
+#   leaf     one rule, one owner (ADR 0001): imports the standard library and other leaves
+#   domain   profile, context windows, settings composition: no process, no network, no backend
+#   util     the small verbs the CLI and launch share
+#   engine   shim, quota, agent proxy, router: generic, any Anthropic-compatible route
+#   gateway  quirks and adapter: the code that exists for a particular gateway or backend
+#   cli      the command: composition of everything above
+#   cmd      the binary
+#
+# "Core stays generic": nothing below the gateway tier imports quirks or adapter; the shim takes quirks as hooks
+# handed in by cmd, and only cli (not util, not an engine) starts an adapter.
+version: 3
+workdir: .
+allow:
+  depOnAnyVendor: true
+excludeFiles:
+  - '^.*_test\.go$'
+components:
+  leaf:
+    in:
+      - netroute
+      - ordjson
+      - util/paths
+      - util/modelid
+      - util/modelsdev
+      - util/proc
+      - util/argparse
+  domain:
+    in:
+      - profile
+      - ctxwindow
+      - settingscompose
+  util:
+    in: util
+  engine:
+    in:
+      - shim
+      - quota
+      - agentproxy
+      - router
+  quirks:
+    in: quirks
+  adapter:
+    in: adapter
+  cli:
+    in: cli
+  cmd:
+    in: cmd/**
+deps:
+  leaf:
+    mayDependOn: [leaf]
+  domain:
+    mayDependOn: [leaf, domain]
+  util:
+    mayDependOn: [leaf, domain]
+  engine:
+    mayDependOn: [engine, leaf, domain, util]
+  quirks:
+    mayDependOn: [leaf, domain, util, engine]
+  adapter:
+    mayDependOn: [leaf, domain, util, engine, quirks]
+  cli:
+    mayDependOn: [leaf, domain, util, engine, adapter]
+  cmd:
+    mayDependOn: [leaf, domain, util, engine, quirks, adapter, cli]
