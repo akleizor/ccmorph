@@ -5299,7 +5299,14 @@ def test_every_shipped_python_helper_uses_nothing_newer_than_the_python_38_floor
                             bad.append(f"{name} line {node.lineno}: PEP 604 | annotation "
                                        f"without the annotations future import")
     assert len(seen) >= 8, seen
-    assert not bad, bad
+    assert not bad, (
+        "cause: a shipped Python file uses an API newer than the add-on's Python 3.8 floor, so "
+        "the Remote Control launcher or a hosts module raises at import on that floor: "
+        + "; ".join(bad) +
+        ". fix: use the 3.8-safe spelling — prefix/suffix checks plus slicing for "
+        "str.removeprefix/removesuffix, functools.lru_cache(maxsize=None) for functools.cache, "
+        "dict unpacking/update for dict | dict — and for a PEP 585/604 annotation put "
+        "`from __future__ import annotations` at the top of the file")
 
 
 def test_no_shipped_python_helper_loads_a_module_with_load_module():

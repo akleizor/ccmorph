@@ -556,6 +556,53 @@ def test_default_account_names_claude_account_profiles(tmp_path, monkeypatch, ca
     assert "subscription" not in err
 
 
+@pytest.mark.parametrize("tail", [[], ["--session-id", "session_01PIN", "--spawn=worktree"]],
+                         ids=["no-tail", "native-args-after-dash-dash"])
+def test_remote_control_does_not_inject_saved_effort(tmp_path, monkeypatch, tail):
+    """The launcher execs `claude remote-control` plus exactly what the caller
+    typed after `--`: a saved effort=high rides the session env, never the argv,
+    and explicit native arguments keep their order."""
+    home, state, cwd = tmp_path / "home", tmp_path / "state", tmp_path / "repo"
+    for d in (home, state, cwd):
+        d.mkdir()
+    monkeypatch.setenv("HOME", str(home))
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(home / ".config"))
+    monkeypatch.setenv("CCMORPH_STATE_DIR", str(state))
+    monkeypatch.chdir(cwd)
+    account = state / "account.conf"
+    account.write_text("type=sub\neffort=high\nemail=a@example.invalid\n")
+    route = state / "route.conf"
+    route.write_text("type=apikey\napi_key=test-key\neffort=high\n")
+    os.chmod(account, 0o600)
+    os.chmod(route, 0o600)
+    rc = _launcher()          # after the env: STATE_ROOT and the core path are import-time
+    if not rc.ADAPTER.exists():
+        pytest.skip(f"{rc.ADAPTER} is not built: run `make shim` first")
+    real_which = rc.shutil.which
+    monkeypatch.setattr(rc.shutil, "which",
+                        lambda name: "/stub/bin/claude" if name == "claude" else real_which(name))
+    monkeypatch.setattr(rc, "raise_nofile", lambda: None)
+    monkeypatch.setattr(rc, "live_edge", lambda r: {
+        "port": 12345, "ca": str(tmp_path / "fake-ca"), "upstream": "http://127.0.0.1:1"})
+    calls = []
+    def execve(path, argv, env):
+        calls.append((path, list(argv)))
+        raise SystemExit(0)
+    monkeypatch.setattr(rc.os, "execve", execve)
+    with pytest.raises(SystemExit) as done:
+        rc.main(["route", *(["--", *tail] if tail else [])])
+    assert done.value.code == 0
+    assert len(calls) == 1, calls
+    path, argv = calls[0]
+    claude = "/stub/bin/claude"
+    assert path == claude and argv == [claude, "remote-control", *tail], (
+        "cause: `claude remote-control` rejects a synthesized --effort, so a saved effort= in "
+        "the account profile must not become Remote Control argv; fix: exec exactly "
+        "`claude remote-control` plus the arguments the caller "
+        "typed after `--`, in their order — the saved effort belongs to the session env, not the "
+        f"argv. got path={path!r} argv={argv!r}")
+
+
 
 
 

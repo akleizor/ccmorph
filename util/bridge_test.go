@@ -208,24 +208,49 @@ func TestBridgeRenderVersionGate(t *testing.T) {
 				t.Fatalf("the stub was never started with -config: %v", err)
 			}
 			if has := strings.Contains(string(rendered), "sensitive-patterns-replace"); has != tc.wantRules {
-				t.Fatalf("sensitive-patterns-replace present=%v, want %v; config:\n%s", has, tc.wantRules, rendered)
+				if !tc.wantRules {
+					t.Fatalf("sensitive-patterns-replace present=%v, want %v (fixture banner %q); "+
+						"cause: this cliproxyapi is below the 8.0.70 floor and decodes its config with plain "+
+						"yaml.Unmarshal, which drops the unknown antigravity.sensitive-patterns-replace section "+
+						"without a word, so the bridge starts, lists models, and every Antigravity request answers "+
+						"429 RESOURCE_EXHAUSTED with nothing naming the cause; fix: read the same executable's -h "+
+						"banner before rendering, omit antigravity.sensitive-patterns-replace below 8.0.70, and "+
+						"print `upgrade cliproxyapi`", has, tc.wantRules, tc.banner)
+				}
+				t.Fatalf("sensitive-patterns-replace present=%v, want %v (fixture banner %q); "+
+					"cause: the gate withheld antigravity.sensitive-patterns-replace at or above the 8.0.70 "+
+					"floor (or for an unparseable banner), so the Claude Code lines Antigravity refuses reach "+
+					"it and answer 429; fix: write the section at/above the floor and when the banner cannot be "+
+					"read", has, tc.wantRules, tc.banner)
 			}
 			notice := errw.String()
 			if got := strings.Contains(notice, "upgrade cliproxyapi"); got != tc.wantNotice {
-				t.Fatalf("stderr %q, want the upgrade notice=%v", notice, tc.wantNotice)
+				t.Fatalf("stderr %q: upgrade notice=%v, want %v; "+
+					"cause: the notice belongs to the below-floor bridge alone — printed there so a silent 429 "+
+					"has a repair, absent at and above the floor so a current bridge is not told to fix what is "+
+					"fine; fix: print `upgrade cliproxyapi` only when BannerBelow(banner, 8, 0, 70) says the "+
+					"bridge is older", notice, got, tc.wantNotice)
 			}
 			if tc.wantNotice && !(strings.Contains(notice, "8.0.70") && strings.Contains(notice, "429")) {
-				t.Fatalf("notice must name the floor and the 429: %q", notice)
+				t.Fatalf("notice %q must name the 8.0.70 floor and the 429 it prevents; "+
+					"cause: a repair that names neither the version that first reads the section nor the failure "+
+					"it avoids gives an operator nothing to upgrade to and no reason to; "+
+					"fix: name 8.0.70 and 429 RESOURCE_EXHAUSTED", notice)
 			}
 			// Every provider's bridge prints this notice, so its 429 must be
 			// Antigravity's alone (INTENT #8: a truthful reason).
 			if tc.wantNotice && (!strings.Contains(notice, "an Antigravity request") || strings.Contains(notice, "every turn")) {
-				t.Fatalf("notice must scope the 429 to Antigravity requests: %q", notice)
+				t.Fatalf("notice %q must scope the 429 to Antigravity requests; "+
+					"cause: every provider's bridge prints this notice, so an unscoped 429 claims codex and qwen "+
+					"turns fail too, which is false; fix: name `an Antigravity request` and never `every turn`", notice)
 			}
 			// The version is read once, before rendering.
 			reads, _ := os.ReadFile(asked)
 			if n := strings.Count(string(reads), "h"); n != 1 {
-				t.Fatalf("-h read %d times, want 1", n)
+				t.Fatalf("-h read %d times, want 1; "+
+					"cause: the version must be read once, before rendering, so the gate's decision cannot "+
+					"change between a check and the render and a bridge start spends one -h spawn; "+
+					"fix: keep one banner read per bridgeStart and pass it to bridgeConfig", n)
 			}
 		})
 	}
