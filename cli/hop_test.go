@@ -523,7 +523,23 @@ func TestHopGatewaySendsItsCredentialsOnCurlStdin(t *testing.T) {
 	}
 
 	launchCurl(t, "printf '%s\\n' 'curl: (6) Could not resolve host' >&2; exit 6")
-	passed, out = hopGateRun(t, l, "gwcurl")
+	// "Instant" is the host's to grant, not the stub's (#1126): the progress
+	// line is the product's word that the probe outlasted the 0.2 s set above,
+	// and a loaded host can hold any one run's fork and exec past it. The
+	// identical call is asked again until a run returns inside that bound — one
+	// whose timer cannot have fired — and that run is judged below, with the
+	// real timer and the real progress line.
+	const instant = 200 * time.Millisecond // CCMORPH_REACH_PROGRESS above
+	for try := 1; ; try++ {
+		began := time.Now()
+		passed, out = hopGateRun(t, l, "gwcurl")
+		if time.Since(began) < instant {
+			break
+		}
+		if try == 10 {
+			t.Fatalf("no instant DNS failure in %d runs: each outlasted the %v progress bound; last:\n%s", try, instant, out)
+		}
+	}
 	if passed || strings.Contains(out, "Checking") ||
 		!strings.Contains(out, "name not found: 10.0.0.5 port 8080") ||
 		!strings.Contains(out, "This session keeps running.") || !strings.Contains(out, "ccmorph doctor gwcurl") {
