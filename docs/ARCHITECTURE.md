@@ -2212,6 +2212,10 @@ One route, in order:
 4. Order: the user's `order` list, then free, subscriptions behind pace, ahead
    of pace, paid; then largest slack; inside the profile the cheapest model by
    `ccmorph price` (3 input : 1 output); the kind's family rank breaks ties.
+   A pick that leaves the session's own profile, or names a model that profile
+   does not run as a Claude Code alias, is priced with one extra call at 1.25x
+   list: its prompt cache starts cold, and its first request writes the whole
+   prefix (measured on this machine: 30–80k tokens a spawn, median 38k) **[test]**.
    Top tier keeps the kind's first two families; `only` limits a tier to named
    models with no fallback.
 

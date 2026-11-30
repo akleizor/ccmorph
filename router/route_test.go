@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/akleizor/ccmorph/quota"
+	"github.com/akleizor/ccmorph/util/modelid"
 )
 
 // The month bar borrows quota's all-unpriced answer (#301): a month whose every
@@ -370,5 +371,84 @@ func TestChineseWritingPrefersDeepseekOnAFreeProfile(t *testing.T) {
 		if err != nil || d.Pick == nil || d.Pick.Model != want {
 			t.Errorf("%q: pick %+v err %v, want %s", brief, d.Pick, err, want)
 		}
+	}
+}
+
+// 2026-12-01: routed subagents spawn cold — prompt cache is per account and
+// model, so a pick that leaves the session's own aliases writes its whole
+// prefix again (measured: spawn warm rate 70% before the router, 42% after).
+// A cold pick therefore compares at list price plus that write.
+func TestAColdPickPaysItsPrefixWrite(t *testing.T) {
+	warm := Option{Profile: "home", Model: "warm", Class: "api", Price: 10, Rank: 1}
+	cold := Option{Profile: "other", Model: "cold", Class: "api", Price: 10, Rank: 1, Cold: true}
+	if got := Choose([]Option{cold, warm}, nil)[0]; got.Model != "warm" {
+		t.Fatalf("got %s: at one price the warm route goes first", got.Model)
+	}
+	cold.Price = 4 // 4 × 2.25 = 9, under warm's 10
+	if got := Choose([]Option{cold, warm}, nil)[0]; got.Model != "cold" {
+		t.Fatalf("got %s: a cold route dear by less than the write still wins", got.Model)
+	}
+	cold.Price = 5 // 5 × 2.25 = 11.25, over warm's 10
+	if got := Choose([]Option{cold, warm}, nil)[0]; got.Model != "warm" {
+		t.Fatalf("got %s: past the write it loses again", got.Model)
+	}
+	if effPrice(Option{Class: "subscription", Price: 5, Cold: true}) != 5 {
+		t.Fatal("a subscription spends quota, not money, on the write")
+	}
+	if coldMoney(Option{Class: "api", Price: 1}) != coldWrite*callMoney(Option{Class: "api", Price: 1}) {
+		t.Fatal("the write is one call at 1.25x list")
+	}
+}
+
+func TestMarkColdWarmsOnlyTheSessionsOwnModel(t *testing.T) {
+	t.Setenv(modelid.TierEnvKey("sonnet"), "claude-sonnet-5-5")
+	opts := []Option{
+		{Profile: "home", Model: "claude-sonnet-5-5"},
+		{Profile: "home", Model: "claude-opus-5-5"},
+		{Profile: "other", Model: "claude-sonnet-5-5"},
+	}
+	// No reading of the session's model: its profile's aliases stand in.
+	markCold("home", "", opts)
+	if opts[0].Cold {
+		t.Fatal("the session's own alias is warm")
+	}
+	if !opts[1].Cold || !opts[2].Cold {
+		t.Fatalf("another model or another account is cold: %+v", opts)
+	}
+	// The transcript names the model the last turn ran: only that one is warm.
+	markCold("home", "claude-opus-5-5", opts)
+	if !opts[0].Cold || opts[1].Cold || !opts[2].Cold {
+		t.Fatalf("only the model the session ran, on its own profile, is warm: %+v", opts)
+	}
+	markCold("", "claude-opus-5-5", opts)
+	if opts[0].Cold || opts[1].Cold || opts[2].Cold {
+		t.Fatal("a run with no session has no cache to miss")
+	}
+}
+
+func TestSessionModelReadsTheLastAssistantTurn(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "t.jsonl")
+	lines := `{"type":"user","message":{"role":"user","content":"hi"}}
+{"type":"assistant","message":{"role":"assistant","model":"claude-sonnet-5-5","content":[]}}
+{"type":"assistant","message":{"role":"assistant","model":"claude-opus-5-5","content":[]}}
+`
+	if err := os.WriteFile(path, []byte(lines), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if got := sessionModel(path); got != "claude-opus-5-5" {
+		t.Fatalf("got %q, want the last turn's model", got)
+	}
+	// A transcript past the tail window still answers from its own end.
+	pad := strings.Repeat(`{"type":"user","message":{"role":"user","content":"`+strings.Repeat("x", 2000)+`"}}`+"\n", 200)
+	tail := `{"type":"assistant","message":{"role":"assistant","model":"claude-haiku-5-5","content":[]}}` + "\n"
+	if err := os.WriteFile(path, []byte(pad+tail), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if got := sessionModel(path); got != "claude-haiku-5-5" {
+		t.Fatalf("got %q, want the model past the tail window", got)
+	}
+	if got := sessionModel(filepath.Join(dir, "absent.jsonl")); got != "" {
+		t.Fatalf("got %q, want nothing for a transcript that cannot be read", got)
 	}
 }

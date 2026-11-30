@@ -78,6 +78,11 @@ type Option struct {
 	Rank         int     `json:"rank"`
 	QuotaUnknown bool    `json:"quota_unknown"`
 	Price        float64 `json:"-"`
+	// Cold is a route that shares no prompt cache with the caller: another
+	// profile, or a model its profile does not run as one of Claude Code's
+	// aliases. Its first request writes the whole prefix to a cache that
+	// account and model have never seen.
+	Cold bool `json:"cold,omitempty"`
 }
 
 // Pin is what the caller or config fixed: a profile, a model, an allowed set
@@ -307,7 +312,7 @@ func Choose(opts []Option, order []string) []Option {
 			float64(classRank(a) - classRank(b)),
 			b.Slack - a.Slack,
 			freeRank(a, b),
-			cmpInf(a.Price, b.Price),
+			cmpInf(effPrice(a), effPrice(b)),
 			float64(a.Rank - b.Rank),
 		} {
 			if d != 0 {
@@ -326,6 +331,36 @@ func freeRank(a, b Option) float64 {
 		return 0
 	}
 	return float64(a.Rank - b.Rank)
+}
+
+// effPrice is the price a pick compares at: its list price, plus the prefix
+// write when the route is cold. In the same per-million terms as Price.
+func effPrice(o Option) float64 {
+	if !o.Cold || callMoney(o) == 0 { // free and subscription spend no money on a write
+		return o.Price
+	}
+	return o.Price * (1 + coldWrite)
+}
+
+// markCold marks the options that share no prompt cache with the caller: only
+// the model the session's last turn ran, on the session's own profile, is
+// warm. With no reading of that model, the profile's own aliases stand in, as
+// every one of them may be the session's. A caller with no Home marks nothing:
+// a separate run has no cache to miss.
+func markCold(home, homeModel string, opts []Option) {
+	for i := range opts {
+		opts[i].Cold = home != "" && !warmOn(home, homeModel, opts[i])
+	}
+}
+
+func warmOn(home, homeModel string, o Option) bool {
+	if o.Profile != home {
+		return false
+	}
+	if homeModel != "" {
+		return modelid.TrimWindowMarker(o.Model) == modelid.TrimWindowMarker(homeModel)
+	}
+	return aliasFor(home, modelid.TrimWindowMarker(o.Model)) != ""
 }
 
 func cmpInf(a, b float64) float64 {

@@ -205,6 +205,16 @@ func callMoney(o Option) float64 {
 	return o.Price * tokensPerCall / 1e6
 }
 
+// coldWrite is what a cold route pays on top of one call: its first request
+// writes the whole prefix as a cache entry, at 1.25x list input. The entry is
+// about one call's tokens (measured 2026-12-01: a subagent's first request
+// wrote 30–80k tokens, median 38k, against this constant's 50k).
+const coldWrite = 1.25
+
+// coldMoney is what a cold pick pays on top of its calls, in dollars. A free
+// or subscription pick spends no money on it, as it spends none on a call.
+func coldMoney(o Option) float64 { return callMoney(o) * coldWrite }
+
 // shadowPick samples each arm's belief once, so a model two profiles serve
 // draws one p, and returns the cheapest expected passed task; nil when there
 // is no option or no finite cost.
@@ -223,7 +233,7 @@ func shadowPick(c Config, opts []Option, t Task, s banditStats, rng *rand.Rand) 
 			p = betaSample(rng, b.pass+e.pass, b.fail+e.fail)
 			sampled[o.Model] = p
 		}
-		cost := (callMoney(o) + s.minutes(a)*timeValue) / max(p, 1e-6)
+		cost := (callMoney(o) + coldMoney(o) + s.minutes(a)*timeValue) / max(p, 1e-6)
 		if math.IsInf(cost, 0) || math.IsNaN(cost) {
 			continue // a cost JSON cannot hold would cost the route its reservation
 		}

@@ -33,6 +33,8 @@ type Request struct {
 	ClaudeArgs             []string          // passed to the worker's claude before -p
 	Only                   []string          // profiles this route may use; nil for any
 	Keep                   func(Option) bool // when set, only options it accepts may be picked
+	Home                   string            // the caller session's own profile: the only warm route
+	HomeModel              string            // the model that session's last turn ran, when known
 	Deadline               time.Time         // the hook's budget: cached quota, no decider past it
 }
 
@@ -117,6 +119,7 @@ func Decide(c Config, r Request) (Decision, error) {
 		return d, err
 	}
 	opts = slices.DeleteFunc(opts, r.drops)
+	markCold(r.Home, r.HomeModel, opts)
 	d.Dropped = dropped
 	d.Shortlist = Choose(opts, c.Order)
 	if len(d.Shortlist) == 0 {
@@ -131,7 +134,9 @@ func Decide(c Config, r Request) (Decision, error) {
 		if err != nil {
 			return nil
 		}
-		return shadowPick(c, slices.DeleteFunc(all, r.drops), task, loadBanditStats(readBanditRows(ledgerPath())), shadowRand())
+		all = slices.DeleteFunc(all, r.drops)
+		markCold(r.Home, r.HomeModel, all)
+		return shadowPick(c, all, task, loadBanditStats(readBanditRows(ledgerPath())), shadowRand())
 	})
 	return d, nil
 }
