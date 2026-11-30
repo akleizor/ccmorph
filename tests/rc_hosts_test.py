@@ -5067,6 +5067,154 @@ def test_malformed_session_list_diagnostics_share_a_cooldown(tmp_path, monkeypat
     assert len(requests) - before == 4                          # lookup + purge, each two pages
 
 
+page_limit = 100    # the reader's page bound, kept test-local so this file also runs on a reader without it
+
+
+@pytest.mark.parametrize("cursor, requests_made", [
+    pytest.param("same-cursor-forever", 2, id="ordinary"),
+    pytest.param("&same-cursor-forever", 2, id="leading-ampersand"),
+    pytest.param("\ud800", 1, id="lone-surrogate"),
+])
+def test_a_repeating_next_cursor_is_malformed_not_a_forever_poll(tmp_path, monkeypatch, capsys,
+                                                                 cursor, requests_made):
+    """#1136 probe: a responder answering every page 200 with the same
+    non-empty next_cursor paged the poll forever -- each request succeeded,
+    each page was well-formed, nothing bounded the requests or the rows held
+    for them, and launchd cannot restart a hang. The cursor is opaque: one
+    beginning with `&` is data, not another query field, and it reaches the
+    responder percent-encoded; one carrying a lone surrogate cannot be
+    encoded at all, so it never forms a URL. A cursor the pass has already
+    used, or cannot carry, is the malformed case #1129 established: one
+    diagnostic, nothing acted on."""
+    m = load()
+    row = {"id": "cse_01A", "environment_id": "env_01R"}
+    page = json.dumps({"data": [row], "next_cursor": cursor}).encode()
+    n = [0]
+
+    def answer(req):
+        # The non-JSON page stops a reader that loops instead of raising at
+        # the bound, so the test fails on its own count assertion.
+        n[0] += 1
+        if n[0] > page_limit:
+            return ListAnswer(200, b"not JSON after the fixture page limit", "application/json")
+        return ListAnswer(200, page, "application/json")
+    requests = serve_lists(m, monkeypatch, answer)
+
+    with pytest.raises(m.MalformedSessionList) as raised:
+        m.sessions("tok", "active")
+    assert raised.value.status == 200                # the looping page was an HTTP success
+    assert len(requests) == requests_made            # the repeat, or an uncarryable cursor, ends it
+    if requests_made > 1:                            # a cursor that can be carried reached a URL
+        continuation = urllib.parse.parse_qs(urllib.parse.urlsplit(requests[1].full_url).query)
+        assert continuation["cursor"] == [cursor]    # one value: the raw cursor, percent-encoded
+
+    monkeypatch.setattr(m, "host_envs", lambda folders: {"env_01R": "repo"})
+    monkeypatch.setattr(m, "account_token", lambda: "tok")
+    assert m.host_sessions(["repo"], "active") == ("", [])   # fails this poll only: no token, no rows
+    out = capsys.readouterr().out
+    assert out.count("malformed session list answer") == 1   # the whole episode is one line
+    assert "session check failed" not in out                 # the diagnostic is the answer's own
+
+
+@pytest.mark.parametrize("prefix", ["", "&"], ids=["ordinary", "leading-ampersand"])
+def test_a_fresh_cursor_on_every_page_ends_the_pass_at_the_page_bound(tmp_path, monkeypatch, capsys,
+                                                                      prefix):
+    """Freshness alone cannot bound a responder that answers every page with a
+    new cursor: the named whole-pass bound (LIST_PAGE_LIMIT, checked every
+    round) ends that flood through the same malformed path. The continuation
+    URL carries the cursor percent-encoded, never raw, so a leading `&` stays
+    one cursor value and the reader sees the next page as a continuation."""
+    m = load()
+    row = {"id": "cse_01A", "environment_id": "env_01R"}
+    n, raw = [0], []
+
+    def answer(req):
+        # The non-JSON page stops a reader that loops instead of raising at
+        # the bound, so the test fails on its own count assertion.
+        n[0] += 1
+        if n[0] > page_limit:
+            return ListAnswer(200, b"not JSON after the fixture page limit", "application/json")
+        fresh = f"{prefix}cursor-{n[0]}"
+        raw.append(fresh)
+        body = json.dumps({"data": [row], "next_cursor": fresh}).encode()
+        return ListAnswer(200, body, "application/json")
+    requests = serve_lists(m, monkeypatch, answer)
+
+    with pytest.raises(m.MalformedSessionList):
+        m.sessions("tok", "active")
+    assert len(requests) == page_limit               # the named bound ends the pass
+    for preceding, request in zip(raw, requests[1:]):
+        query = urllib.parse.parse_qs(urllib.parse.urlsplit(request.full_url).query)
+        assert query["cursor"] == [preceding]        # one value: the preceding raw cursor
+
+    monkeypatch.setattr(m, "host_envs", lambda folders: {"env_01R": "repo"})
+    monkeypatch.setattr(m, "account_token", lambda: "tok")
+    n[0], raw[:] = 0, []
+    assert m.host_sessions(["repo"], "active") == ("", [])   # the flood fails only this poll
+    assert capsys.readouterr().out.count("malformed session list answer") == 1
+
+
+@pytest.mark.parametrize("cursor, stops", [
+    pytest.param(42, False, id="an-int"),
+    pytest.param(True, False, id="a-boolean"),
+    pytest.param({"next": "c"}, False, id="an-object"),
+    pytest.param(["c"], False, id="an-array"),
+    pytest.param("", False, id="an-empty-string"),
+    pytest.param(None, True, id="null-stops-the-pass"),
+])
+def test_sessions_formats_only_a_string_next_cursor(tmp_path, monkeypatch, capsys, cursor, stops):
+    """Only a fresh non-empty string may continue the pass: every other shape
+    is one malformed answer and no second request, except null, the stop the
+    real API sends on its last page."""
+    m = load()
+    row = {"id": "cse_01A", "environment_id": "env_01R"}
+    body = json.dumps({"data": [row], "next_cursor": cursor}).encode()
+    n = [0]
+
+    def answer(req):
+        # The non-JSON page stops a reader that loops instead of raising at
+        # the bound, so the test fails on its own count assertion.
+        n[0] += 1
+        if n[0] > page_limit:
+            return ListAnswer(200, b"not JSON after the fixture page limit", "application/json")
+        return ListAnswer(200, body, "application/json")
+    requests = serve_lists(m, monkeypatch, answer)
+    if stops:
+        assert m.sessions("tok", "active") == [row]
+        assert "malformed" not in capsys.readouterr().out
+    else:
+        with pytest.raises(m.MalformedSessionList):
+            m.sessions("tok", "active")
+        assert capsys.readouterr().out.count("malformed session list answer") == 1
+    assert len(requests) == 1                        # a bad cursor never forms a URL
+
+
+def test_a_non_string_next_cursor_on_an_empty_page(tmp_path, monkeypatch, capsys):
+    """A non-string cursor is the malformed case whether the page carries rows
+    or is empty: cursor validation comes before the empty-page stop, so a
+    responder cannot end a pass on `data: []` while handing back a value no
+    URL can carry. host_sessions discards the token and the rows already
+    read, exactly as it does for any malformed page."""
+    m = load()
+    row = {"id": "cse_01A", "environment_id": "env_01R"}
+
+    def answer(req):
+        query = urllib.parse.parse_qs(urllib.parse.urlsplit(req.full_url).query)
+        body = (json.dumps({"data": [], "next_cursor": 42}).encode() if "cursor" in query
+                else json.dumps({"data": [row], "next_cursor": "next"}).encode())
+        return ListAnswer(200, body, "application/json")
+    requests = serve_lists(m, monkeypatch, answer)
+
+    with pytest.raises(m.MalformedSessionList):
+        m.sessions("tok", "active")
+    assert len(requests) == 2                        # page two is the malformed answer
+
+    monkeypatch.setattr(m, "host_envs", lambda folders: {"env_01R": "repo"})
+    monkeypatch.setattr(m, "account_token", lambda: "tok")
+    assert m.host_sessions(["repo"], "active") == ("", [])   # not the token and page-one rows
+    assert capsys.readouterr().out.count("malformed session list answer") == 1
+
+
 def test_purge_days_is_a_setting_not_a_folder():
     m = load()
     text = "route=gw\nidle_days=1\npurge_days=7\n~/proj\n"

@@ -1284,6 +1284,7 @@ LIST_STATUSES = ("active", "archived")
 LIST_DIAGNOSTIC_EVERY = 60.0      # seconds between malformed-list lines, per status filter
 LIST_SAMPLE = 64                  # bytes of an unreadable answer the diagnostic quotes
 LIST_MEDIA = 128                  # bytes of its media type the diagnostic quotes
+LIST_PAGE_LIMIT = 100             # a pass with more pages has a responder that is not advancing
 
 
 class MalformedSessionList(ValueError):
@@ -1428,6 +1429,68 @@ def list_page(path: str, token: str, status: int | None, headers, data: bytes) -
     raise MalformedSessionList(status)
 
 
+_list_passes: dict[str, tuple[int, set]] = {}   # pages read and cursors used, per stream
+
+
+def usable_cursor(cursor) -> bool:
+    """Whether a page's `next_cursor` can continue the pass.
+
+    It must be a non-empty string, and one percent-encoding can carry: a
+    JSON escape may decode to a lone surrogate, which UTF-8 cannot encode,
+    so `quote()` would raise out of the next request instead of this answer
+    taking the malformed path (#1136).
+    """
+    if not isinstance(cursor, str) or not cursor:
+        return False
+    try:
+        cursor.encode("utf-8")
+    except UnicodeEncodeError:
+        return False
+    return True
+
+
+def list_pass_page(path: str, token: str, status: int | None, headers,
+                   data: bytes, page: dict) -> dict:
+    """A healthy page checked against the whole pass that asked for it.
+
+    sessions() is the list's only reader: a pass begins at the request that
+    carries no cursor and continues with the cursor the previous page
+    returned, so the reader of a page sees the whole pass. A `next_cursor`
+    that is not a fresh non-empty string — repeated, empty, a JSON value
+    that is no string at all, or one UTF-8 cannot encode — is the malformed
+    case, and it is checked before the page's rows so an empty last page
+    cannot hide it. A null
+    cursor is the ordinary stop, and a valid cursor on an empty page also
+    ends the pass. A pass that would continue at LIST_PAGE_LIMIT pages is
+    malformed too: nothing else bounds a responder whose cursors are all
+    distinct, and every one of its pages is a 200 the poll would append
+    forever — nothing else bounds the requests, the rows or the time the
+    poll is gone, and a hang is not something launchd can restart. That is
+    the same broken Code Sessions answer #1129 answers with one named line,
+    so it takes that treatment (#1136); only a checked string ever reaches
+    the next URL, and a pass that ends normally is forgotten.
+    """
+    stream = list_filter(path)
+    sent = query_value(path, "cursor")
+    pages, used = _list_passes.pop(stream, (0, set())) if sent else (0, set())
+    pages += 1
+    if sent:
+        used.add(urllib.parse.unquote(sent))
+    cursor = page.get("next_cursor")
+    if cursor is None:
+        return page                      # the pass ends here: nothing carries on
+    if not usable_cursor(cursor) or cursor in used:
+        report_malformed(path, token, status, headers, data)
+        raise MalformedSessionList(status)
+    if not page.get("data"):
+        return page                      # a valid cursor on an empty page ends the pass
+    if pages >= LIST_PAGE_LIMIT:
+        report_malformed(path, token, status, headers, data)
+        raise MalformedSessionList(status)
+    _list_passes[stream] = (pages, used | {cursor})
+    return page
+
+
 def api(method: str, path: str, token: str, body: dict | None = None) -> dict:
     req = urllib.request.Request(
         API + path, method=method, data=None if body is None else json.dumps(body).encode(),
@@ -1455,7 +1518,8 @@ def api(method: str, path: str, token: str, body: dict | None = None) -> dict:
                 e.close()
         list_page(path, token, status, headers, data)   # a JSON error keeps its HTTPError
         raise
-    return list_page(path, token, status, headers, data)
+    return list_pass_page(path, token, status, headers, data,
+                          list_page(path, token, status, headers, data))
 
 
 def host_envs(folders: list[str]) -> dict[str, str]:
@@ -1470,14 +1534,21 @@ def host_envs(folders: list[str]) -> dict[str, str]:
 
 
 def sessions(token: str, status: str) -> list[dict]:
-    """Every session of the account with this status (the list pages by cursor)."""
+    """Every session of the account with this status (the list pages by cursor).
+
+    The cursor is opaque: `&`, `#` or `=` in it is data, so it is
+    percent-encoded into the next query rather than pasted in, and the reader
+    that checks each page (list_pass_page, #1136) refuses anything but a
+    fresh non-empty string or a pass at LIST_PAGE_LIMIT pages, raising
+    MalformedSessionList out of api instead of paging here.
+    """
     out, cursor = [], None
     while True:
         page = api("GET", f"/v1/code/sessions?limit=100&statuses={status}"
-                   + (f"&cursor={cursor}" if cursor else ""), token)
+                   + (f"&cursor={urllib.parse.quote(cursor, safe='')}" if cursor else ""), token)
         out += page.get("data") or []
         cursor = page.get("next_cursor")
-        if not cursor or not page.get("data"):
+        if cursor is None or not page.get("data"):
             return out
 
 
