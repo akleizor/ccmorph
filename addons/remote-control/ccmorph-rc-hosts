@@ -339,6 +339,7 @@ GRACE_TERM = 5         # seconds more before SIGKILL, if the interrupt was ignor
 STOP_POLL = 0.1        # seconds between liveness probes while a stop waits for its pid
 TREE_GRACE = GRACE_TERM   # seconds a worker's tree gets per round: TERM, wait, KILL, wait (#1128)
 TREE_POLL = 0.5        # seconds between censuses while a park waits for its tree (one core call per look)
+TREE_EVERY = 10        # steady-state seconds between worktree process censuses
 IDLE_CHECK = 600
 LOG_CAP = 5_000_000   # a log past this is rotated to .log.1 (at start, and while running)
 LOG_KEEP_DAYS = 7     # session records stay a week: enough to debug a turn, and nothing reads an older file
@@ -1942,6 +1943,7 @@ class TreeWatch:
 
     def __init__(self) -> None:
         self.trees: "dict[tuple, Tree]" = {}   # Tree.key -> Tree
+        self.next_at = float("-inf")
 
     # -- one tracked identity, read against a census ---------------------------
 
@@ -1964,6 +1966,8 @@ class TreeWatch:
         row = rows.get(pid)
         if row is None:
             return "ended" if probe(pid) == "gone" else "unknown"
+        if not row["start"]:
+            return "unknown"
         if row["start"] != token:
             return "ended"                   # a different process holds the pid now
         if row["zombie"]:
@@ -2097,6 +2101,9 @@ class TreeWatch:
                  if not getattr(h, "edge", False) and not getattr(h, "session_id", None)}
         if not hosts and not self.trees:
             return                           # no repo hosts and nothing outstanding: no census
+        if now < self.next_at and not any(t.ending for t in self.trees.values()):
+            return
+        self.next_at = now + TREE_EVERY
         before = {f: self._live(h) for f, h in hosts.items()}   # wrapper poll BEFORE
         census = proc_census()
         if census is None:
@@ -2133,11 +2140,14 @@ class TreeWatch:
         tree, and latch the trees whose worker identity is proved ended."""
         roots_by_pid = {pid: f for f, pid in roots.items()}
         claude, node = claude_paths(), node_paths()
-        workers: "dict[int, tuple]" = {}     # worker pid -> (folder, sid, start)
+        known = {(t.folder, t.pid, t.start) for t in self.trees.values()}
+        workers: "dict[int, tuple]" = {}     # newly proved worker pid -> (folder, sid, start)
         for pid, row in rows.items():
             folder = roots_by_pid.get(pid) or self._root_of(pid, roots_by_pid, rows)
             if folder is None or pid in roots_by_pid or row["zombie"] or not row["start"]:
                 continue
+            if (folder, pid, row["start"]) in known:
+                continue                     # already proved by argv and start; the census matches
             argv = proc_argv(pid)            # the kernel's argv, never ps's joined text, decides
             if not argv:
                 continue

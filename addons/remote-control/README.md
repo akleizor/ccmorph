@@ -73,8 +73,12 @@ back to its folder's host within ~20s, so a message never waits on a dead sessio
 server answers three times without ever starting it is parked until its next message (or
 until it is opened) instead of being handed back every ten minutes, and the supervisor
 keeps that count in memory, so a restart starts it over. An idle session with no
-event for `park_hours` (default 6, `park_hours=0` keeps every process) is parked: its process ends to free
-memory, and its next message wakes it within ~20s. An archived session's kept worktree is removed
+event for `park_hours` (default 6, `park_hours=0` disables idle parking) is parked: the worker and
+its observed descendants stop to free memory, and its next message wakes it within ~20s.
+Even with parking off, the supervisor starts cleaning up a dead worker's observed descendants
+on its next successful process scan (normally within about 10 seconds). It never targets a process
+that detached before its parentage was observed, including trees orphaned before this fix.
+An archived session's kept worktree is removed
 after `idle_days` (unarchiving still resumes it), and the session itself is deleted
 after `purge_days` (default 7); either step skips a worktree holding uncommitted or
 unmerged work. A days value that is not a valid number falls back to its default,
