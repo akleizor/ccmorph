@@ -2663,10 +2663,6 @@ def test_an_idle_session_parks_and_wakes_only_on_input(tmp_path, monkeypatch):
     m.recover_processless([str(repo)], done, {str(repo)}, None, parked)
     assert posts == ["cse_01OLD"] and parked == {}   # handed back: it wakes
 
-    # #1128, the same park through the supervisor's TreeWatch: the child the worker
-    # started stops with it, and the park is recorded only once every tracked
-    # identity settled. Before this the watcher existed, a park SIGTERM'd pid 41
-    # alone and its child 42 (a dev server) reparented to init and ran on.
     active[0]["connection_status"] = "connected"    # idle again, the same old event
     watch = m.TreeWatch()
     tree = m.Tree(str(repo), "cse_01OLD", 41, "tok41")
@@ -6771,13 +6767,8 @@ def test_session_titles_degrades_when_the_login_or_reply_dies(monkeypatch, capsy
 
 
 # ---------------------------------------------------------------------------
-# #1128: a worktree worker's owned process tree ends with it — at park, and
-# after the worker is lost. These tests run REAL fixture processes: ownership
-# here is kernel parentage and the kernel's start mark, and no made-up table
-# can prove either. The fixture speaks roles on its stdout and dies exactly as
-# its spec says (ignoring TERM, changing process group, respawning), and every
-# identity the watcher may signal is the pid plus the mark rc-proc-census and
-# rc-proc-started answer for it, read from the real core.
+# Use real fixture processes to test kernel parentage and start tokens. The
+# fixture reports roles on stdout and can ignore TERM, change groups or respawn.
 # ---------------------------------------------------------------------------
 
 # One script runs every fixture process. Its own configuration is env (role,
@@ -6883,8 +6874,7 @@ def _census_by_pid(m):
 def _ended(m, pid):
     """What the watcher itself reads as settled: no row left and the probe says
     gone, or the row says the process exited and only waits to be reaped. A
-    sandbox whose init does not reap leaves zombies for good — and a zombie
-    runs nothing, which is the promise #1128 makes."""
+    zombie counts as ended even in a sandbox whose init does not reap."""
     row = _census_by_pid(m).get(pid)
     return bool((row or {}).get("zombie")) or m.probe(pid) == "gone"
 
@@ -6905,15 +6895,9 @@ def _session_spec(tmp_path, sid, role="worker", kids=(), ign=False, pgrp=False, 
 
 
 def test_park_idle_stops_the_owned_worktree_tree(tmp_path, monkeypatch):
-    """A parked stark worktree session left its vite tree reparented to init
-    (2026-11-29, bridge-cse_01UYCe7VgA4zfT7F69tPH5ih): park_idle SIGTERM'd the
-    worker's top PID alone, and the dev server under it burned ~5 CPU-hours in
-    three days with no owner. Park now stops the tree it proved it owns — the
-    npm child, the vite grandchild that ignores SIGTERM, a grandchild below
-    that, and a child in its own process group — and records the park only
-    once every identity settled. A second session worker sharing the target's
-    process group, and the host wrapper that is its parent, stay alive: the
-    tree is a chain of proven parentage, never a group."""
+    """Park waits for every owned descendant, including one that ignores TERM
+    and one in a different process group. The parent host and a sibling worker
+    in the target's process group both survive."""
     m = load()
     monkeypatch.setattr(m, "TREE_EVERY", 0)
     tb = tmp_path / "fixture-bin"
@@ -6994,15 +6978,9 @@ def test_park_idle_stops_the_owned_worktree_tree(tmp_path, monkeypatch):
 
 
 def test_cycle_reaps_observed_orphans_after_worker_loss(tmp_path, monkeypatch):
-    """The other half of #1128: a worktree worker killed outside a park (an
-    update, a crash, a Ctrl-C) left its dev-server tree live under PPID 1 with
-    nothing supervising it, and park_hours=0 left no path to it at all. The
-    supervisor's next healthy census latches the loss, and bounded cleanup
-    passes end exactly the processes that worker was observed owning: a
-    reparented live child is followed, a SIGTERM-ignoring grandchild is
-    KILLed, and the tree retires only when every recorded identity settled.
-    The replacement worker for the same session id, another session's worker,
-    and a process that merely looks like the orphaned tree are untouched."""
+    """Loss cleanup follows observed descendants after reparenting, even with
+    parking disabled. A replacement for the same session, a sibling, and an
+    unowned lookalike all survive."""
     import signal
     import sys
     m = load()
@@ -7074,9 +7052,7 @@ def test_cycle_reaps_observed_orphans_after_worker_loss(tmp_path, monkeypatch):
         def reparented():
             row = _census_by_pid(m).get(pids["npmdev"])
             return row is not None and row["ppid"] != pids["worker"]
-        # polled without a tick: the cleanup's own TERM would end the child before
-        # a ticking wait could ever see it live and reparented (that is the fix,
-        # not the race — the leak was that nothing ended it at all).
+        # Establish that the child survived reparenting before driving cleanup.
         assert wait_until(reparented, 30), "the worker's child never read as reparented"
         assert m.probe(pids["vite"]) == "alive"     # live, orphaned, and nobody's business yet
 

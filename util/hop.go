@@ -155,11 +155,8 @@ type ProcTable map[int]psRow
 // CensusRow is one row of ProcCensus: a process the kernel census saw, its
 // parent, the kernel's own mark of when it started in ProcStartToken's spelling
 // ("" when the read has no start to name for it), and whether it has exited and
-// only waits for its parent to reap it. A census is the shape the rc-hosts
-// supervisor needs to own a worker's whole tree (#1128): pid, parent and
-// identity for every process in one core call, argv left out because reading
-// every process's argv to find a few descendants is a sweep by what a command
-// line looks like, which this project never kills on.
+// only waits for its parent to reap it. Parentage and identity support tree
+// tracking without reading argv for every process.
 type CensusRow struct {
 	PID    int    `json:"pid"`
 	PPID   int    `json:"ppid"`

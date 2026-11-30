@@ -98,11 +98,8 @@ func TestRCProcStartedSaysWhetherItKnows(t *testing.T) {
 	}
 }
 
-// TestRCProcCensusSeesAChildUnderItsRealParent: the add-on's tree walker
-// (#1128) keys every process it may signal on this verb's rows — parentage and
-// the start read from one kernel table, spelled like rc-proc-started spells it.
-// A row whose start differs from rc-proc-started's answer for the same pid
-// would make the walker TERM one process and re-check another.
+// TestRCProcCensusSeesAChildUnderItsRealParent checks kernel parentage and
+// that the start token matches rc-proc-started for the same PID.
 func TestRCProcCensusSeesAChildUnderItsRealParent(t *testing.T) {
 	child := exec.Command("/bin/sleep", "30")
 	if err := child.Start(); err != nil {

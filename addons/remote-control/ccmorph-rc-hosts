@@ -57,8 +57,8 @@ used lately".
 An active phone session keeps a process until it has had no event for
 park_hours (default 6, 0 = never): then an idle one's process is ended and the
 session is parked, so it holds no memory; its next message wakes it in about
-RECOVER_EVERY seconds (below). What the process had started ends with it
-(#1128): the supervisor keeps a census-built record of each worktree worker's
+RECOVER_EVERY seconds (below). The supervisor keeps a census-built record of
+each worktree worker's
 tree -- ownership by kernel ancestry and start marks, never by command line,
 port or process group -- and a park ends the worker and every process proved
 below it before the park is recorded; a tree whose stop cannot be confirmed is
@@ -244,9 +244,8 @@ def proc_census():
     for that pid, and "zombie" that the process exited and only waits to be
     reaped. None when the census could not be read at all, which a caller reads
     as "this tick knows nothing" — never as "no process holds those pids": a
-    process missing from a census or unreadable in it is not proof of death
-    (#1128). A process that exited while the read walked the table may simply
-    be absent."""
+    process missing from a census or unreadable in it is not proof of death. A process that exited
+    while the read walked the table may simply be absent."""
     out = core_line("rc-proc-census", absent=None)
     if not out:
         return None
@@ -337,7 +336,7 @@ REHAND_NOT_HELD = 3   # ccmorph-rc's REHAND_NOT_HELD (kept equal by tests/rc_hos
 GRACE_INTERRUPT = 12   # seconds for a host to deregister and exit on SIGINT
 GRACE_TERM = 5         # seconds more before SIGKILL, if the interrupt was ignored
 STOP_POLL = 0.1        # seconds between liveness probes while a stop waits for its pid
-TREE_GRACE = GRACE_TERM   # seconds a worker's tree gets per round: TERM, wait, KILL, wait (#1128)
+TREE_GRACE = GRACE_TERM   # seconds to confirm exit after each signal round
 TREE_POLL = 0.5        # seconds between censuses while a park waits for its tree (one core call per look)
 TREE_EVERY = 10        # steady-state seconds between worktree process censuses
 IDLE_CHECK = 600
@@ -1898,13 +1897,9 @@ class Tree:
     """One worktree worker of a repo host and every process proved below it,
     keyed by the worker's exact identity: (folder, session id, pid, start token).
 
-    The key is the whole of #1128: a parked or dead worker's tree is acted on
-    only through members this record proved it owned while the ancestry was
-    visible, so a process that merely looks like `npm run dev` or that sits
-    under PPID 1 is never a target, a replacement worker for the same session
-    is a separate Tree, and a member the kernel later reparents keeps its place
-    -- it was proved before it moved, and reparenting does not move its start
-    token."""
+    A replacement worker for the same session gets a separate tree. Observed
+    members stay recorded after reparenting, which does not change their start
+    tokens."""
 
     def __init__(self, folder: str, sid: str, pid: int, start: str):
         self.folder, self.sid, self.pid, self.start = folder, sid, pid, start
@@ -1920,13 +1915,9 @@ class Tree:
 
 
 class TreeWatch:
-    """Who owns which processes below each repo host's worker, and the one
-    owner of the promise that a session's tree ends with the session (#1128).
+    """Track and stop the observed process trees of worktree workers.
 
-    A parked session used to end with `os.kill(pid, SIGTERM)` on the worker's
-    top PID alone, and everything it had started -- a dev server, a watcher --
-    was reparented to init and ran on with no owner: one such tree burned ~5
-    CPU-hours in three days. This class owns a tree only by ancestry: roots are
+    Ownership is proved only by ancestry: roots are
     the live wrapper Popen of a configured repo host (or, for a host an earlier
     supervisor left running, a pointer pid that passed the full adoption proof),
     and a member is a process whose census parentage reaches a worker whose own
@@ -2092,11 +2083,8 @@ class TreeWatch:
 
     def observe(self, hosts: "dict[str, object]", now: float) -> None:
         """One supervisor tick: refresh what every live repo host's workers own,
-        and advance the cleanup of every latched tree. Call it before the
-        reconnect and recovery steps and whatever `park_hours` says: a worker
-        can exit while parking is off, and its tree is the leak this class
-        exists for. An unread census owns nothing and settles nothing -- the
-        next healthy census retries."""
+        and advance cleanup of latched trees. An unread census neither proves
+        new ownership nor settles any identity; the next census retries."""
         hosts = {h.folder: h for h in hosts.values()
                  if not getattr(h, "edge", False) and not getattr(h, "session_id", None)}
         if not hosts and not self.trees:
@@ -2279,15 +2267,10 @@ def park_idle(folders: list[str], now: float, parked: dict[str, tuple], limit: f
     input. Only an idle
     worker is parked: one running or waiting on a permission prompt keeps its process.
 
-    With the supervisor's TreeWatch (`trees`, #1128) the whole owned tree ends,
-    not just the worker's top PID: a dev server or watcher the session started
-    used to be reparented to init and burn CPU for days with no owner. The park
-    is recorded, and its success line logged, only once every tracked identity
-    settled; a tree whose stop could not be confirmed is logged as unconfirmed,
-    is NOT parked, and stays under the watcher for the supervisor's ticks to
-    finish; a session whose worker is not unambiguously owned gets no signal at
-    all — there is no bare-PID or group fallback on this path. Without a watcher
-    this is the rule as it was: the worker's own pid, TERM and gone.
+    With a watcher, record a park only after every tracked identity has settled.
+    Unconfirmed stops stay with the watcher for retry. Ambiguous ownership never
+    permits a bare-PID or group fallback. Without a watcher, only the worker's
+    own PID receives TERM and must exit before parking is recorded.
 
     shortcut: `parked` lives in memory, so a supervisor restart respawns parked
     sessions once and they park again after `limit`; persist it if restarts get frequent.
@@ -3187,16 +3170,15 @@ class Clock:
         self.last_refresh = float("-inf")
         self.refresher_started = 0.0   # when the running refresh turn was started
         self.next_login_check = float("-inf")   # no keychain read before this: the token was fresh
-        self.trees = TreeWatch()       # observed worktree workers and the trees they own (#1128)
+        self.trees = TreeWatch()
 
 
 def cycle(hosts: "dict[str, Host]", repos: list[str], now: float, clock: Clock) -> bool:
     """The recovery and log-cap part of one main-loop tick. True when the idle
     check is due: main() then runs the archived-session cleanup."""
-    clock.trees.observe(hosts, now)   # first, whatever park_hours says: a worker that
-    # exited is the leak (#1128), and its tree needs owning on this tick before any
-    # hand-back can start a replacement worker beside the orphaned one. Skips the
-    # census when there are neither repo hosts nor outstanding trees.
+    # Observe before hand-back can start a replacement. Loss cleanup is independent
+    # of idle parking and also runs when park_hours is zero.
+    clock.trees.observe(hosts, now)
     if now - clock.last_recover >= RECOVER_EVERY:     # a session with no process: bring it back
         clock.last_recover = now
         keep_login_fresh(clock, now)     # nothing else refreshes the account login (route sessions)

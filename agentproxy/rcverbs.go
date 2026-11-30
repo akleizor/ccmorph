@@ -126,7 +126,7 @@ var procCensus = util.ProcCensus
 // array never happens, because the caller's next question is "is the process I
 // tracked still this process", and a failed read must not answer that with
 // "there was no process there at all" — missing or unread evidence is not
-// proof of death (#1128).
+// proof of death.
 func rcProcCensus(args []string, _ io.Reader, out, errw io.Writer) int {
 	if len(args) != 0 {
 		fmt.Fprintln(errw, "usage: ccmorph-core util rc-proc-census")

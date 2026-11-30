@@ -7,12 +7,8 @@ import (
 	"time"
 )
 
-// TestProcCensusSeesThisTree pins what the rc-hosts supervisor owns a parked
-// session's tree with (#1128): the census names this process under its parent
-// and the child it started under this process, each carrying exactly the mark
-// ProcStartToken answers for it — so a token recorded from one read is
-// re-checkable against the next, which is the whole basis for signalling a
-// pid the census says is still the same process.
+// TestProcCensusSeesThisTree checks this process and its child's parentage and
+// verifies that both start marks match ProcStartToken.
 func TestProcCensusSeesThisTree(t *testing.T) {
 	child := exec.Command("/bin/sleep", "30")
 	if err := child.Start(); err != nil {
