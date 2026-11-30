@@ -41,6 +41,9 @@ Every driver's CLI:
   verify-<repo> --list                               each feature, whether the gate drives it, whether it has a probe
   verify-<repo> --route PATH...                      one line per PATH: PATH, a tab, then the features (gate or not)
                                                       whose paths cover it, space-separated; none: nothing after the tab
+  verify-<repo> --check-cases CASES                  every mutation in CASES (the skill's evals/cases.json) routes
+                                                      to its own feature, so the gate drives the feature a regression
+                                                      there flips; exit 1 naming each one that does not
 
 Evidence: DIR/<feature>.json (CONTRACT's keys, then seconds and the probe's extra) and DIR/<feature>.log.
 DIR defaults to <repo root>/.verify/<UTC stamp>.
@@ -133,14 +136,27 @@ def covers(entry, path):
     return path == entry or (entry.endswith("/") and path.startswith(entry))
 
 
-def route(paths, features, self_proves):
-    """The features (gate or not) whose paths cover any of PATHS, in table order; a path under the skill dir routes
-    to SELF_PROVES."""
+def route(paths, features, self_proves, skill_rel=SKILL_REL):
+    """The features (gate or not) whose paths cover any of PATHS, in table order; a path under the skill dir
+    (SKILL_REL, repo-relative with a trailing "/") routes to SELF_PROVES."""
     paths = [p.removeprefix("./") for p in paths]
     hit = {f["name"] for f in features if any(covers(e, p) for p in paths for e in f["paths"])}
-    if any(p.startswith(SKILL_REL) for p in paths):
+    if any(p.startswith(skill_rel) for p in paths):
         hit.update(self_proves)
     return [f["name"] for f in features if f["name"] in hit]
+
+
+def case_routing(mutations, features, self_proves, skill_rel=SKILL_REL):
+    """Each eval mutation ({"id", "feature", "file", ...}, the shape of evals/cases.json) whose file does not route to
+    its own feature, as a plain problem string; empty = the gate drives the feature each planted regression flips."""
+    bad = []
+    for m in mutations:
+        routed = route([m.get("file") or ""], features, self_proves, skill_rel)
+        if m.get("feature") not in routed:
+            bad.append(f"{m.get('id', '?')}: {m.get('file')} routes to {', '.join(routed) or 'nothing'}, not "
+                       f"{m.get('feature')}; add the path to {m.get('feature')}'s paths in features.json, or the gate "
+                       "lands a regression there with no evidence")
+    return bad
 
 
 def drive(name, probe, evidence):
@@ -183,11 +199,23 @@ def main(probes, argv=None):
     ap.add_argument("--changed", nargs="+", metavar="PATH", help="drive every gate feature these paths touch")
     ap.add_argument("--route", nargs="+", metavar="PATH", help="print each PATH, a tab, the features covering it")
     ap.add_argument("--list", action="store_true", help="print each feature, gate yes/no, probe yes/no")
+    ap.add_argument("--check-cases", metavar="CASES", type=Path,
+                    help="exit 1 naming each mutation in CASES (evals/cases.json) whose file misses its feature")
     ap.add_argument("--evidence", metavar="DIR", type=Path,
                     default=ROOT / ".verify" / time.strftime("%Y%m%dT%H%M%SZ", time.gmtime()))
     a = ap.parse_args(argv)
-    if sum((bool(a.feature), bool(a.changed), bool(a.route), a.list)) != 1:
-        ap.error("give one of: FEATURE, all, --changed PATH..., --route PATH..., --list")
+    if sum((bool(a.feature), bool(a.changed), bool(a.route), a.list, a.check_cases is not None)) != 1:
+        ap.error("give one of: FEATURE, all, --changed PATH..., --route PATH..., --check-cases CASES, --list")
+    if a.check_cases is not None:
+        try:
+            mutations = json.loads(a.check_cases.read_text(encoding="utf-8")).get("mutations", [])
+        except (OSError, ValueError, AttributeError) as e:
+            print(f"{prog}: {a.check_cases} is not an eval cases file ({e})", file=sys.stderr)
+            return 2
+        bad = case_routing(mutations, features, self_proves)
+        print("\n".join(bad) or f"every mutation in {a.check_cases} routes to its own feature",
+              file=sys.stderr if bad else sys.stdout)
+        return 1 if bad else 0
     if a.list:
         for n in names:
             print(f"{n:16} gate: {'yes' if n in gate else 'no':4} driven here: {'yes' if n in probes else 'no'}")
