@@ -5979,7 +5979,7 @@ test_installers_are_portable_and_leak_nothing() {
     '# <<< ccmorph <<<' 'export KEEP_AFTER=2' > "$d/.zshrc"
   chmod 500 "$d"
   env -i HOME="$d" ZDOTDIR="$d" PATH=/usr/bin:/bin \
-    zsh "$REPO_ROOT/install.sh" >/dev/null 2>&1
+    sh "$REPO_ROOT/install.sh" >/dev/null 2>&1
   chmod 700 "$d"
   local leaked
   leaked=$(ls -a "$d" | grep -c 'ccmorph-\(repl\|tmp\)')

@@ -33,9 +33,15 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - run: sudo apt-get -o Acquire::Retries=3 -o Acquire::http::Timeout=30 update && sudo apt-get install -y zsh
+      - name: parse install.sh as POSIX sh
+        # The installer must never need zsh: sh -n is its only syntax gate, and
+        # the install-check job below runs it with no zsh on the machine.
+        run: |
+          sh -n install.sh
+          echo "ok  install.sh"
       - name: parse every zsh file
         run: |
-          for f in install.sh tests/harness/ccmorph.sh tests/harness/ccmorph-launch.zsh \
+          for f in tests/harness/ccmorph.sh tests/harness/ccmorph-launch.zsh \
                    tests/ccmorph_test.zsh tests/install_test.zsh; do
             # Bare, not `zsh -n "$f" && echo ok`: under Actions' default
             # bash -e a command followed by && is errexit-exempt, so a
@@ -47,12 +53,12 @@ jobs:
         run: |
           python3 -m py_compile tests/*.py addons/remote-control/ccmorph-rc addons/remote-control/ccmorph-rc-hosts
       - name: shebangs must find their interpreter via env
-        # #!/bin/zsh does not exist where zsh lives in /usr/bin, and install.sh
-        # runs DIRECTLY as an executable, so its shebang is load-bearing on any
-        # machine that is not macOS. bin/ccmorph is a link to the core.
+        # install.sh runs DIRECTLY as an executable on macOS and Linux, and
+        # /bin/sh is where both put a shell; zsh is never required to install.
+        # bin/ccmorph is a link to the core.
         run: |
-          head -1 install.sh | grep -qx '#!/usr/bin/env zsh' \
-            || { echo "install.sh: shebang must be '#!/usr/bin/env zsh'"; exit 1; }
+          head -1 install.sh | grep -qx '#!/bin/sh' \
+            || { echo "install.sh: shebang must be '#!/bin/sh'"; exit 1; }
           test "$(readlink bin/ccmorph)" = ../libexec/ccmorph-core
 
   test:
@@ -178,7 +184,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - if: runner.os == 'Linux'
-        run: sudo apt-get -o Acquire::Retries=3 -o Acquire::http::Timeout=30 update && sudo apt-get install -y zsh python3 curl
+        run: sudo apt-get -o Acquire::Retries=3 -o Acquire::http::Timeout=30 update && sudo apt-get install -y python3 curl
       - name: stub the claude CLI (the installer requires it, npm is not the point here)
         run: |
           mkdir -p "$HOME/.local/bin"
@@ -190,6 +196,15 @@ jobs:
           go-version-file: go.mod
       - name: build the ccmorph-core binary a checkout installs
         run: make shim
+      - if: runner.os == 'Linux'
+        name: prove the installer needs no zsh, by taking it away
+        run: |
+          sudo apt-get remove -y zsh >/dev/null 2>&1 || true
+          if command -v zsh >/dev/null 2>&1; then
+            echo "zsh is still present; the install below would not prove anything"
+            exit 1
+          fi
+          echo "no zsh on this machine"
       - name: install non-interactively, then verify what it placed
         run: |
           touch "$HOME/.zshrc"

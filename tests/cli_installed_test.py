@@ -71,7 +71,7 @@ class InstalledCliTest(unittest.TestCase):
         cls.env = _isolated_env(home)
         cls.cli = str(home / '.local/bin/ccmorph')
 
-        installed = cls._run_cli(['zsh', str(ROOT / 'install.sh')])
+        installed = cls._run_cli(['sh', str(ROOT / 'install.sh')])
         assert installed.returncode == 0, installed.stdout + installed.stderr
         # --help is answered by the fresh install, before any profile exists.
         help_result = cls._run_cli([cls.cli, '--help'])
@@ -162,10 +162,10 @@ class InstalledCliTest(unittest.TestCase):
             native_before = Path(os.readlink(native))
             native_bytes = native_before.read_bytes()
             env = _isolated_env(home)
-            installed = _run(['zsh', str(ROOT / 'install.sh')], env)
+            installed = _run(['sh', str(ROOT / 'install.sh')], env)
             self.assertEqual(installed.returncode, 0, installed.stdout + installed.stderr)
             self.assertEqual(Path(os.readlink(native)), native_before)
-            removed = _run(['zsh', str(ROOT / 'install.sh'), '--uninstall'], env)
+            removed = _run(['sh', str(ROOT / 'install.sh'), '--uninstall'], env)
             self.assertEqual(removed.returncode, 0, removed.stderr)
             self.assertEqual(Path(os.readlink(native)), native_before)
             self.assertEqual(native_before.read_bytes(), native_bytes)
