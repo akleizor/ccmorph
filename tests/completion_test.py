@@ -54,7 +54,7 @@ def home(tmp_path):
 
 def help_all_verbs(env):
     proc = subprocess.run(
-        ["zsh", str(ROOT / "bin/ccmorph"), "help", "all"],
+        [str(ROOT / "bin/ccmorph"), "help", "all"],
         env={**env, "CCMORPH_LIB_DIR": str(ROOT / "lib")},
         capture_output=True, text=True, timeout=HANG_TIMEOUT)
     assert proc.returncode == 0, proc.stderr

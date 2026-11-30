@@ -107,7 +107,7 @@ def test_route_profile_is_resolved_through_route_env(monkeypatch):
     seen = []
 
     def fake_run(cmd, **kw):
-        seen.append(cmd[2])
+        seen.append(cmd[1])
         return rc.subprocess.CompletedProcess(cmd, 0, "ANTHROPIC_BASE_URL=https://gw\n"
                                                       "CCMORPH_ROUTE_HANDLE=provider|1|/t|/a\n", "")
     monkeypatch.setattr(rc, "subprocess", ScriptedPopen(rc.subprocess, run=fake_run))

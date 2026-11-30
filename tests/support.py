@@ -390,6 +390,19 @@ def helper_cmd(name, binary=None):
     return [str(binary or CORE), name]
 
 
+def stub_core(lib):
+    """Stand a fake `ccmorph` command in beside `lib` (a CCMORPH_LIB_DIR):
+    the core callers now run is ../libexec/ccmorph-core under the name
+    "ccmorph", so this one sources lib/ccmorph.sh — where a test writes its
+    `ccmorph() { ... }` stand-in — and calls it with the same arguments."""
+    core = Path(lib).parent / "libexec" / "ccmorph-core"
+    core.parent.mkdir(parents=True, exist_ok=True)
+    core.write_text('#!/usr/bin/env zsh\n'
+                    'source "${CCMORPH_LIB_DIR:-${0:A:h:h}/lib}/ccmorph.sh" && ccmorph "$@"\n')
+    core.chmod(0o755)
+    return core
+
+
 def proxy_took(rc):
     """ccmorph-rc's handoff_taken as the shared edge's proxy answers it (issue #595):
     the proxy says it holds the handoff -- held.<edge>.json names its id, as the Go edge

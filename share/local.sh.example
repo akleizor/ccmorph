@@ -5,9 +5,12 @@
 # gitignored and never ships: a fresh install has no local.sh, every opt-in
 # below defaults off, and no tracked source names any host's layout.
 #
-# Trust: this file is executable zsh, sourced by ccmorph in its own process.
-# It grants no privilege beyond writing lib/ccmorph.sh beside it. A bug here is a
-# host configuration error; ccmorph does not manage the user's shell startup.
+# Format: NAME=value lines, optionally behind `export`, quoted as in a shell
+# ('single' is literal; "double" and bare values expand $NAME and ${NAME}; a bare
+# value may start with ~/). Names other than CCMORPH_* need `export` to reach
+# Claude Code.
+# ccmorph READS this file, it never runs it: if any line needs a shell ($(...),
+# if/fi, ${NAME:-x}), that line is named and none of the file is applied.
 
 # ── Context windows ───────────────────────────────────────────────────────
 # Each profile owns manual and discovered limits in its .conf file.

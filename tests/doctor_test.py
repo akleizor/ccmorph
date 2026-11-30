@@ -1899,7 +1899,7 @@ def run_bare_doctor(tmp_path, confs=(), claude=True, python=None, rc_hosts=False
 def test_doctor_on_a_fresh_install_reports_the_environment(tmp_path):
     result, state = run_bare_doctor(tmp_path)
     assert result.returncode == 0, result.stdout + result.stderr
-    for row in ("no profiles yet", "ccmorph add <name>", "claude executable:", "zsh:"):
+    for row in ("no profiles yet", "ccmorph add <name>", "claude executable:"):
         assert row in result.stdout, result.stdout
     assert "FAIL" not in result.stdout
     assert "python" not in result.stdout, result.stdout

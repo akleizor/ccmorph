@@ -39,8 +39,9 @@ ccmorph run  ------+--> personal   API key             -->  Anthropic API
 
 ## Requirements
 
-- `zsh` and the `claude` CLI. The installer names the command to install a missing
-  one for your package manager, and stops. `python3` 3.8 or newer is needed only by the
+- The `claude` CLI. `ccmorph` itself is one Go binary; the `install.sh` route also
+  needs `zsh` to run the installer (Homebrew does not). The installer names the
+  command to install a missing one for your package manager, and stops. `python3` 3.8 or newer is needed only by the
   optional Remote Control add-on.
 - A release ships `ccmorph-core` prebuilt for macOS and Linux (arm64, amd64).
   Installing from a clone needs Go to build it (`make shim`).
@@ -110,7 +111,7 @@ leaves your profiles alone; it lists what it left and the commands that remove i
 A fresh install has no profiles.
 
 ```sh
-ccmorph doctor           # check zsh, claude and PATH
+ccmorph doctor           # check claude and PATH
 ccmorph add work         # create a profile: login or credential paste
 ccmorph run              # launch Claude Code on it
 ```

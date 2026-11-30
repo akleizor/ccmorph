@@ -1,16 +1,17 @@
 // Package paths holds the installed layout's durable contracts: where
 // machine-local state lives, where profiles and the registry live, where the
-// driver script lives, the file predicates and the symlink resolver every
+// core binary lives, the file predicates and the symlink resolver every
 // package asks of a path, and the atomic write every state file goes through.
 // Each was a small helper hand-written in every package that needed it, and
 // copies drift (#303, #422, #521, #523, #520); each has this one definition
-// instead. The zsh layer resolves the same state and script paths in
-// lib/ccmorph.sh and bin/ccmorph.
+// instead. The test library lib/ccmorph.sh spells the same state path.
 package paths
 
 import (
+	"context"
 	"fmt"
 	"os"
+	"os/exec"
 	"os/user"
 	"path/filepath"
 	"strings"
@@ -84,8 +85,7 @@ func ClaudeHome() string { return filepath.Join(Home(), ".claude") }
 // $XDG_CONFIG_HOME/ccmorph, else ~/.config/ccmorph over Home — the ladder
 // lib/ccmorph.sh spells as
 // _CCMORPH_DIR="${CCMORPH_STATE_DIR:-${XDG_CONFIG_HOME:-$HOME/.config}/ccmorph}".
-// bin/ccmorph keeps a deliberately-parallel derivation of its own: it must
-// find lib/ccmorph.sh from zsh before any Go code can run. The three Go
+// The three Go
 // spellings this replaced (#523) agreed only under a launch, and answered
 // two different nonexistent roots when the core ran on its own with HOME
 // unset.
@@ -133,8 +133,17 @@ func LibDir() string {
 	return filepath.Join(filepath.Dir(filepath.Dir(exe)), "lib")
 }
 
-// Script is the driver script, the runtime's only entry point: lib/ccmorph.sh.
-func Script() string { return filepath.Join(LibDir(), "ccmorph.sh") }
+// Core is the install's ccmorph-core: libexec/ beside LibDir. Run under the
+// name "ccmorph" (argv[0]) it is the `ccmorph` command itself.
+func Core() string { return filepath.Join(filepath.Dir(LibDir()), "libexec", "ccmorph-core") }
+
+// Ccmorph is the `ccmorph` command as a child: the install's core under that
+// name, so it reads the host's local.sh exactly as the command does.
+func Ccmorph(ctx context.Context, args ...string) *exec.Cmd {
+	cmd := exec.CommandContext(ctx, Core(), args...)
+	cmd.Args[0] = "ccmorph"
+	return cmd
+}
 
 // Exists reports whether path can be stat'ed at all.
 func Exists(path string) bool { _, err := os.Stat(path); return err == nil }

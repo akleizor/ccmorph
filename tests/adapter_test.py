@@ -27,7 +27,7 @@ from weakref import WeakKeyDictionary
 
 import pytest
 
-from support import (CORE, FAKE_SERVER_NO_DNS, HANG_TIMEOUT, adapter_cmd,
+from support import (CORE, stub_core, FAKE_SERVER_NO_DNS, HANG_TIMEOUT, adapter_cmd,
                      needs_loopback, port_outside_the_ephemeral_pool, wait_until)
 
 REPO = Path(__file__).resolve().parent.parent
@@ -398,6 +398,7 @@ class AdapterTest(unittest.TestCase):
             f'  print "ANTHROPIC_BASE_URL={self.base}"\n'
             '  print "ANTHROPIC_API_KEY=stub-key"\n'
             "}\n")
+        stub_core(cc / "lib")
         self.profiles = self.home / "profiles"
         self.profiles.mkdir()
         self.path_bin = self.home / "bin"

@@ -103,9 +103,9 @@ Know these before trusting the tool with a key.
 - **`ccmorph cred <profile>` prints a stored credential to stdout** by design,
   for piping into another command. Redirect them deliberately; a shell that logs
   command output will capture the value.
-- **`local.sh` is trusted executable zsh**, sourced into ccmorph's process on
-  launch. Anyone who can write it can already write `lib/ccmorph.sh` beside it, so it
-  grants no new privilege — but it is code, not configuration. Read anything you
+- **`local.sh` is read, never run.** ccmorph takes `NAME=value` lines from it
+  and skips anything a shell would have to evaluate, naming the line on stderr.
+  It still sets the environment Claude Code runs with, so read anything you
   copy into it.
 - **`--uninstall` deliberately leaves your profiles in place**, credentials and
   per-profile runtime state included. Removing the state root

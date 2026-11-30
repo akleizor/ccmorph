@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"maps"
 	"os"
+	"path/filepath"
 	"slices"
 	"strings"
 
@@ -65,6 +66,10 @@ func usage() string {
 }
 
 func main() {
+	// bin/ccmorph is a link to this binary: under that name it is the command.
+	if filepath.Base(os.Args[0]) == "ccmorph" {
+		os.Exit(cli.Entry(os.Args[1:], os.Stderr))
+	}
 	if len(os.Args) < 2 {
 		fmt.Fprintln(os.Stderr, usage())
 		os.Exit(2)

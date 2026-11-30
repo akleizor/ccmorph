@@ -4,19 +4,21 @@ Everything but the Remote Control launcher (addons/remote-control)
 is zsh and the compiled `ccmorph-core`. This pins that: no core file names python3,
 and nothing in the core path runs the Python helper files that step 5 deletes.
 """
+import os
 import re
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
-CORE_FILES = sorted([*ROOT.glob("lib/*.zsh"), *ROOT.glob("lib/*.sh"), *ROOT.glob("bin/*"),
-                     ROOT / "install.sh"])
+CORE_FILES = sorted([*ROOT.glob("lib/*.zsh"), *ROOT.glob("lib/*.sh"), ROOT / "install.sh"])
 PYTHON_HELPERS = re.compile(r"LIBEXEC_DIR/(model-window|settings-compose|ccmorph-adapter|refresh-model-registry)\b")
 
 
 def test_the_core_files_exist():
-    # The zsh layer is the entry and its launch hand-off; the rest is ccmorph-core.
+    # The command is ccmorph-core itself (bin/ccmorph links to it); the shell
+    # files left are the installer and the library the zsh tests source.
+    assert os.readlink(ROOT / "bin/ccmorph") == "../libexec/ccmorph-core"
     assert {f.relative_to(ROOT).as_posix() for f in CORE_FILES} >= {
-        "bin/ccmorph", "lib/ccmorph.sh", "lib/ccmorph-launch.zsh", "install.sh"}
+        "lib/ccmorph.sh", "lib/ccmorph-launch.zsh", "install.sh"}
 
 
 def test_no_core_file_mentions_python3():

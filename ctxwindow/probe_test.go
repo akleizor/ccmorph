@@ -94,6 +94,16 @@ func put(t *testing.T, path, text string) {
 	}
 }
 
+// stubCore stands body in for the install's core (state puts CCMORPH_LIB_DIR
+// at dir/lib). A script cannot see the argv[0] it was run under, so the name
+// is checked on the command itself in TestCcmorphRunsTheCoreAsTheCommand.
+func stubCore(t *testing.T, dir, body string) {
+	t.Helper()
+	core := filepath.Join(dir, "libexec", "ccmorph-core")
+	put(t, core, "#!/bin/sh\n"+body+"\n")
+	os.Chmod(core, 0o755)
+}
+
 // stubs replaces the discovery seams; restore is automatic.
 func stubs(t *testing.T, env func(string) (map[string]string, error), list func(base string) ([]string, map[string]int64, []obj, error)) {
 	t.Helper()
@@ -344,7 +354,7 @@ func TestDeadlineDuringCleanupKeepsValuesAndTriesCleanup(t *testing.T) {
 func TestCancelInsideRouteStopStillRetiresTheRoute(t *testing.T) {
 	dir := state(t)
 	stops := filepath.Join(dir, "stops")
-	put(t, filepath.Join(dir, "lib", "ccmorph.sh"), `ccmorph() { print -r -- "$*" >> '`+stops+`'; }`+"\n")
+	stubCore(t, dir, `echo "$*" >> '`+stops+`'`)
 	realStop := routeStop
 	stubs(t, func(string) (map[string]string, error) {
 		return map[string]string{"ANTHROPIC_API_KEY": "k", "CCMORPH_ROUTE_HANDLE": "handle"}, nil
@@ -1076,12 +1086,12 @@ func TestNewModelWritePreservesExistingValuesAndManualPin(t *testing.T) {
 // Python: AmbientProxyIsUsed.test_env_asks_ccmorph_for_the_route and CCMorphEnv.
 func TestRouteEnvGoesThroughRouteEnvWithPositionalArgs(t *testing.T) {
 	dir := state(t)
-	put(t, filepath.Join(dir, "lib", "ccmorph.sh"), `ccmorph() { printf "%s\n" "ARGS=$1" "KEY=value"; }`+"\n")
+	stubCore(t, dir, `printf "%s\n" "ARGS=$1" "KEY=value"`)
 	env, err := ccmorphEnv(context.Background(), "name; touch /tmp/pwned")
 	if err != nil || env["KEY"] != "value" || env["ARGS"] != "_route_env" {
 		t.Fatal(env, err)
 	}
-	put(t, filepath.Join(dir, "lib", "ccmorph.sh"), `ccmorph() { echo "ccmorph: nope" >&2; return 1; }`+"\n")
+	stubCore(t, dir, `echo "ccmorph: nope" >&2; exit 1`)
 	_, err = ccmorphEnv(context.Background(), "gw")
 	var ru *RouteUnavailable
 	if !errors.As(err, &ru) || ru.Msg != "ccmorph: nope" {

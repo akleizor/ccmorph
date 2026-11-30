@@ -41,8 +41,8 @@ it reports those for the user to remove.
 **Platforms:** macOS and Linux. Windows shells (Git Bash, MSYS, Cygwin) are
 refused with a pointer to WSL; install inside a WSL distribution instead.
 
-**Required:** `zsh` and the `claude` CLI (`python3` only for the remote-control add-on) — the installer
-refuses without them. It never installs them: they need root or belong to another
+**Required:** the `claude` CLI, and `zsh` to run `install.sh` (`ccmorph` itself is one
+Go binary; `python3` only for the remote-control add-on) — the installer refuses without them. It never installs them: they need root or belong to another
 vendor. It names the command for the package manager it finds (the first of
 `brew`, `apt-get`, `dnf`, `apk`, `pacman`, `zypper`) and stops. Claude Code gets
 a link to its setup page instead of a command.
@@ -157,7 +157,7 @@ ccmorph doctor
 ```
 
 With no profiles yet, `doctor` reports the machine instead of a profile:
-the version, `zsh`, `claude`, `fzf`, `cliproxyapi`, and whether
+the version, `claude`, `fzf`, `cliproxyapi`, and whether
 `ccmorph` is on your `PATH`. It changes nothing, and fails only when a required
 tool is missing or too old. After you add a profile, `ccmorph doctor <profile>`
 checks that profile, including whether its token or API key is accepted. A

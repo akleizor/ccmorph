@@ -1,0 +1,107 @@
+package cli
+
+import (
+	"bytes"
+	"fmt"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+)
+
+func TestReadOnlyRequestsSkipTheHostOptIns(t *testing.T) {
+	for _, c := range []struct {
+		args []string
+		want bool
+	}{
+		{nil, true}, {[]string{"doctor"}, true}, {[]string{"--version"}, true}, {[]string{"help"}, true},
+		{[]string{"run", "--help"}, true}, {[]string{"ls", "-h"}, true},
+		{[]string{"run", "gw", "--help"}, false}, // Claude Code's own help
+		{[]string{"_env", "--help"}, false},
+		{[]string{"run", "gw"}, false}, {[]string{"ls"}, false},
+	} {
+		if got := readOnlyRequest(c.args); got != c.want {
+			t.Errorf("%q: %v, want %v", c.args, got, c.want)
+		}
+	}
+}
+
+// local.sh is read as assignments, never run: the shell spellings a host
+// writes come through, exported as a shell would export them.
+func TestLoadLocalReadsAssignments(t *testing.T) {
+	dir := t.TempDir()
+	t.Setenv("HOME", dir)
+	t.Setenv("BASE", "/b")
+	for _, k := range []string{"A", "B", "C", "D", "G", "H", "CCMORPH_X"} {
+		t.Setenv(k, "")
+	}
+	os.Unsetenv("PRIV")
+	local := filepath.Join(dir, "local.sh")
+	os.WriteFile(local, []byte(strings.Join([]string{
+		"# a comment",
+		`export A="$BASE/x"`,
+		`B='$BASE/$(y)' # literal`,
+		"C=~/bin/pre # trailing comment",
+		"PRIV=p",
+		"CCMORPH_X=$PRIV",
+		"export\tD=${BASE}/$PRIV",
+		"G=",
+		`H="${A}"`,
+	}, "\n")), 0o600)
+	var errw bytes.Buffer
+	loadLocal(local, &errw)
+	want := map[string]string{"A": "/b/x", "B": "$BASE/$(y)", "C": dir + "/bin/pre", "D": "/b/p", "G": "", "H": "/b/x", "CCMORPH_X": "p"}
+	for k, v := range want {
+		if got := os.Getenv(k); got != v {
+			t.Errorf("%s=%q, want %q", k, got, v)
+		}
+	}
+	if _, ok := os.LookupEnv("PRIV"); ok {
+		t.Error("a plain new NAME= reached the environment")
+	}
+	if errw.Len() != 0 {
+		t.Errorf("warned: %q", errw.String())
+	}
+}
+
+// A line only a shell could evaluate stops the whole file: nothing runs, no
+// assignment around it applies, and each such line is named.
+func TestLoadLocalRunsNothingAndAppliesNothingWhenALineNeedsAShell(t *testing.T) {
+	dir := t.TempDir()
+	t.Setenv("HOME", dir)
+	t.Setenv("A", "")
+	ran := filepath.Join(dir, "ran")
+	local := filepath.Join(dir, "local.sh")
+	bad := []string{
+		"if [ -x /opt/pre ]; then",
+		"E=$(touch " + ran + ")",
+		"touch " + ran,
+		"F=a b",
+		`G="${HOME:-/x}"`,
+		`H="a\"b"`,
+		"CCMORPH_STATE_DIR=/elsewhere",
+		"fi",
+	}
+	os.WriteFile(local, []byte("export A=1\n"+strings.Join(bad, "\n")), 0o600)
+	var errw bytes.Buffer
+	loadLocal(local, &errw)
+	if os.Getenv("A") != "" {
+		t.Error("an assignment beside a shell-only line was applied")
+	}
+	if _, err := os.Stat(ran); err == nil {
+		t.Fatal("a local.sh line was run")
+	}
+	for i := range bad {
+		if !strings.Contains(errw.String(), fmt.Sprintf("%s:%d ", local, i+2)) {
+			t.Errorf("line %d not named: %q", i+2, errw.String())
+		}
+	}
+}
+
+func TestEntryRefusesAWrongLibDir(t *testing.T) {
+	t.Setenv("CCMORPH_LIB_DIR", filepath.Join(t.TempDir(), "nowhere"))
+	var errw bytes.Buffer
+	if rc := Entry([]string{"--version"}, &errw); rc != 1 || !strings.Contains(errw.String(), "CCMORPH_LIB_DIR is set but") {
+		t.Fatalf("rc %d: %s", rc, errw.String())
+	}
+}

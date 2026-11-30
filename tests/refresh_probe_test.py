@@ -29,7 +29,7 @@ import urllib.error
 import urllib.request
 from pathlib import Path
 
-from support import HANG_TIMEOUT, helper_cmd, needs_loopback
+from support import HANG_TIMEOUT, helper_cmd, needs_loopback, stub_core
 
 
 
@@ -50,11 +50,13 @@ class MetadataCompatibility(unittest.TestCase):
     def test_real_route_subprocess_is_killed_on_deadline(self):
         import subprocess
         with tempfile.TemporaryDirectory() as tmp:
-            script = Path(tmp) / "ccmorph.sh"
-            script.write_text('ccmorph() { exec sleep 30; }\n')
+            lib = Path(tmp) / "lib"
+            lib.mkdir()
+            (lib / "ccmorph.sh").write_text('ccmorph() { exec sleep 30; }\n')
+            stub_core(lib)
             # The outer wait includes cold interpreter startup; the deadline must
             # interrupt the blocking route, not benchmark the host's scheduler.
-            env = {**os.environ, "CCMORPH_LIB_DIR": tmp,
+            env = {**os.environ, "CCMORPH_LIB_DIR": str(lib),
                    "CCMORPH_STATE_DIR": tmp}
             result = subprocess.run([*helper_cmd("context-probe"), "--profile", "gw",
                                      "--deadline", "0.2"], env=env,
@@ -108,13 +110,15 @@ class DiscoveryHTTP(unittest.TestCase):
         self.addCleanup(tmp.cleanup)
         self.root = Path(tmp.name)
         self.base = f"http://127.0.0.1:{self.server.server_port}"
-        self.script = self.root / "ccmorph.sh"
+        (self.root / "lib").mkdir()
+        self.script = self.root / "lib" / "ccmorph.sh"
         self.script.write_text(
             'ccmorph() { printf "%s\\n" "ANTHROPIC_API_KEY=canary" '
             f'"ANTHROPIC_BASE_URL={self.base}"; }}\n')
+        stub_core(self.root / "lib")
         self.conf = self.root / "gw.conf"
         self.conf.write_text("type=apikey\napi_key=canary\n")
-        self.env = {**os.environ, "CCMORPH_LIB_DIR": tmp.name,
+        self.env = {**os.environ, "CCMORPH_LIB_DIR": str(self.root / "lib"),
                     "CCMORPH_STATE_DIR": tmp.name}
         self.command = [*helper_cmd("context-probe"), "--profile", "gw"]
 

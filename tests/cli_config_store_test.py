@@ -84,7 +84,7 @@ class ConfigurationSaveTest(unittest.TestCase):
         self.env.pop('CCMORPH_CONTEXT_LOCKED', None)
 
     def run_cli(self, *args, input='', env=None):
-        return subprocess.run(['zsh', str(ROOT / "bin/ccmorph"), *args], input=input,
+        return subprocess.run([str(ROOT / "bin/ccmorph"), *args], input=input,
                               text=True, capture_output=True, env=env or self.env,
                               timeout=HANG_TIMEOUT)
 
