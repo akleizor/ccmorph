@@ -5,6 +5,12 @@
 > predecessor — so a reader following an old entry types the command that exists
 > today. The former spelling still dispatches, undocumented.
 
+## v0.5.46 — 2026-12-01
+
+### Fixed
+
+- `ccmorph update` works from an install made by 0.5.44 or earlier. Those installers look for `lib/ccmorph.sh` in the download and hand off only when they find it; 0.5.45's tree no longer carries `lib/`, so they refused it. The release tarball now carries a marker at that path. Nothing installs it.
+
 ## v0.5.45 — 2026-12-01
 
 ### Changed
