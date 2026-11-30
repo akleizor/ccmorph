@@ -89,9 +89,11 @@ func (l *launcher) describeProfiles(active string, types []string, accept func(m
 // skipNotice is the one line a listing says for a conf it cannot read: the
 // name it skipped and the repair that would load it again (GH-839). quota
 // says it too, so no verb drops a configured profile from its report in
-// silence (GH-915).
+// silence (GH-915). The sentence is util.SkipNotice's, spelled once for every
+// reader that names a refused conf — cli listings, quota, the router's notes
+// and its hook's stderr (GH-1138); the "ccmorph: " prefix stays this surface's.
 func (l *launcher) skipNotice(n string, err error) string {
-	return "ccmorph: skipping invalid profile '" + n + "' — " + l.repair(n, err)
+	return "ccmorph: " + util.SkipNotice(n, l.repair(n, err))
 }
 
 // repair is profile.Repair, except for a stem with no private state of its

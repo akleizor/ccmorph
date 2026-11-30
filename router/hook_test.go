@@ -6,20 +6,22 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"github.com/akleizor/ccmorph/agentproxy"
-	"github.com/akleizor/ccmorph/util/modelid"
 	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"slices"
+	"strconv"
 	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
 
+	"github.com/akleizor/ccmorph/agentproxy"
 	"github.com/akleizor/ccmorph/quota"
+	"github.com/akleizor/ccmorph/util"
+	"github.com/akleizor/ccmorph/util/modelid"
 )
 
 func TestTheMCPServerListsDelegateAndRefusesAnEmptyPrompt(t *testing.T) {
@@ -649,4 +651,63 @@ func TestRCHoldAsksCCMorphRCToStopWithTermAtTheDeadline(t *testing.T) {
 	if _, err := os.Stat(marker); err != nil {
 		t.Fatal("the deadline must TERM ccmorph-rc so it can finish its handoff, not SIGKILL it")
 	}
+}
+
+// GH-1138: profileTier dropped the refusal of a conf whose tier env it came to
+// read: the tier defaulted silently while the launch names the very same conf.
+// It now says the skip line on the hook's stderr path — never the event's
+// stdout, which the PreToolUse contract gives to the JSON answer — at most
+// once per profile per process, in the one sentence every reader shares.
+func TestAHookNamesARefusedConfOncePerProfileOnTheHooksStderrPath(t *testing.T) {
+	root := t.TempDir()
+	t.Setenv("CCMORPH_STATE_DIR", root)
+	t.Setenv("XDG_STATE_HOME", t.TempDir())
+	t.Setenv("MODEL_WINDOW_PROFILE_CONF", "")
+	for name, body := range map[string]string{
+		"broken": "email=a@b.c\r\n", // a CR on a line: the launch refuses this conf
+		"good":   "type=sub\nenv.ANTHROPIC_DEFAULT_OPUS_MODEL=opus-x\n",
+	} {
+		if err := os.WriteFile(filepath.Join(root, name+".conf"), []byte(body), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	resetTierRefusals()
+	t.Cleanup(resetTierRefusals)
+	var stderr bytes.Buffer
+	old := hookStderr
+	hookStderr = &stderr
+	t.Cleanup(func() { hookStderr = old })
+
+	for _, tier := range modelid.TierWords {
+		if got := profileTier("broken", tier); got != "" {
+			t.Fatalf(`profileTier("broken", %q) = %q, want ""`, tier, got)
+		}
+	}
+	if got := profileTier("good", "opus"); got != "opus-x" {
+		t.Fatalf(`profileTier("good", "opus") = %q, want the env value`, got)
+	}
+	want := util.SkipNotice("broken", "fix broken.conf, or delete it: ccmorph rm broken")
+	t.Run("override", func(t *testing.T) {
+		override := filepath.Join(root, "broken.conf")
+		t.Setenv("MODEL_WINDOW_PROFILE_CONF", override)
+		for _, tier := range modelid.TierWords {
+			if got := profileTier("good", tier); got != "" {
+				t.Fatalf(`profileTier("good", %q) = %q, want "" with a refused override`, tier, got)
+			}
+		}
+		wantOverride := "skipping invalid profile 'good' — MODEL_WINDOW_PROFILE_CONF=" + strconv.Quote(override) +
+			": malformed config for 'broken'; fix that file or unset MODEL_WINDOW_PROFILE_CONF"
+		lines := strings.Split(strings.TrimSuffix(stderr.String(), "\n"), "\n")
+		if !slices.Equal(lines, []string{want, wantOverride}) {
+			t.Fatalf("hook stderr = %q, want exactly %q and %q", stderr.String(), want, wantOverride)
+		}
+	})
+}
+
+// resetTierRefusals starts the once-per-process refusal memo fresh, so each
+// test sees its first notice for its own names.
+func resetTierRefusals() {
+	tierRefusalMu.Lock()
+	defer tierRefusalMu.Unlock()
+	tierRefusalSeen = map[string]bool{}
 }

@@ -149,3 +149,26 @@ func TestTheUnlistedModelWarningNeverCutsAWordAtEightyColumns(t *testing.T) {
 		t.Errorf("an empty warning prints nothing: %q", lines)
 	}
 }
+
+// GH-1138: the set form's warning dropped the refusals its reads returned —
+// readQuiet swallowed a conf the save accepted but the validator refuses (an
+// unknown key), and the merged provider record swallowed its own read error.
+// A model the route does not carry was then pinned with no word, while
+// `ccmorph quota` gives that same conf the skip line. The warning now names
+// the refused conf (INTENT 8): the set path tells the truth the drop hid.
+func TestTheUnlistedModelWarningNamesAProfileWhoseConfItCannotRead(t *testing.T) {
+	dir := t.TempDir()
+	body := "type=provider\nprovider=codex\nbogus_key=x\n" // the save takes it; the validator refuses it
+	if err := os.WriteFile(filepath.Join(dir, "b.conf"), []byte(body), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	l := &launcher{dir: dir}
+	if _, ok := l.readQuiet("b"); ok {
+		t.Fatal("the probe's premise: this conf must be one the reader refuses")
+	}
+	msg := l.unlistedWarning("b", "nosuch-model", "100000")
+	want := "skipping invalid profile 'b' — remove the unknown key 'bogus_key' from b.conf, or delete it: ccmorph rm b"
+	if msg != want {
+		t.Fatalf("refused conf answers %q, want the skip line %q", msg, want)
+	}
+}
