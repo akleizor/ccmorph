@@ -358,12 +358,10 @@ func warmOn(home, homeModel string, o Option) bool {
 		return false
 	}
 	if homeModel != "" {
-		return trim1m(o.Model) == trim1m(homeModel)
+		return modelid.TrimWindowMarker(o.Model) == modelid.TrimWindowMarker(homeModel)
 	}
-	return aliasFor(home, trim1m(o.Model)) != ""
+	return aliasFor(home, modelid.TrimWindowMarker(o.Model)) != ""
 }
-
-func trim1m(model string) string { return strings.TrimSuffix(model, "[1m]") }
 
 func cmpInf(a, b float64) float64 {
 	if a == b {
