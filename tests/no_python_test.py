@@ -15,7 +15,7 @@ PYTHON_HELPERS = re.compile(r"LIBEXEC_DIR/(model-window|settings-compose|ccmorph
 def test_the_core_files_exist():
     # The command is ccmorph-core itself (bin/ccmorph links to it); the shell
     # files left are the installer and the library the zsh tests source.
-    assert (ROOT / "bin/ccmorph").readlink().as_posix() == "../libexec/ccmorph-core"
+    assert os.readlink(ROOT / "bin/ccmorph") == "../libexec/ccmorph-core"
     assert {f.relative_to(ROOT).as_posix() for f in CORE_FILES} >= {
         "lib/ccmorph.sh", "lib/ccmorph-launch.zsh", "install.sh"}
 
