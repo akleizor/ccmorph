@@ -1601,6 +1601,14 @@ bootstrap whenever the profile also holds a Claude sign-in (as Remote Control ne
 which left the picker with the account's own rows and none of the gateway's
 **[src][wire]**. A projection removes from that cache only a row whose value it now
 carries, so a row an older launch left there does not show twice.
+A profile with a session open never frees its live lock, so the projection does not wait
+for one (#1113, maintainer decision 2026-11-30): when the locked rewrite is refused for
+an open session, it edits only the keys it owns (`modelPicker`, `availableModels`, a
+disguised `model`) in the layer and in the generated `settings.json`, and renames each
+file only if it is still the file it read; a write that lands in between starts that
+file's pass again. It holds the live lock shared on its own descriptor while it does,
+so it still waits out a fold or any other writer that holds the lock exclusively.
+`.claude.json` is left for a launch with no session open.
 Keeping discovery off also keeps it out of the launch/add critical path; the background
 helper may refresh the cached model inventory for the next launch.
 

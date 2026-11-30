@@ -1,11 +1,13 @@
 package util
 
 import (
+	"errors"
 	"fmt"
 	"io"
 	"path/filepath"
 	"slices"
 	"strings"
+	"syscall"
 
 	"github.com/akleizor/ccmorph/ctxwindow"
 	"github.com/akleizor/ccmorph/ordjson"
@@ -237,7 +239,7 @@ func ProjectPicker(in PickerIn, errw io.Writer) PickerResult {
 		return true
 	})
 
-	rewriteJSON(profiles, name, layer, func(doc *ordjson.Obj) bool {
+	layerEdit := func(doc *ordjson.Obj) bool {
 		beforeModels, _ := doc.Get("availableModels")
 		beforeModel, _ := doc.Get("model")
 		beforePicker, _ := doc.Get("modelPicker")
@@ -336,7 +338,27 @@ func ProjectPicker(in PickerIn, errw io.Writer) PickerResult {
 		}
 		doc.Set("availableModels", merged)
 		return changed()
-	})
+	}
+	if err := rewriteJSON(profiles, name, layer, layerEdit); errors.Is(err, ErrProfileInUse) {
+		// A profile with a session open never frees its live lock, so the rows
+		// would never land. The edit touches only the keys ccmorph owns
+		// (modelPicker, availableModels, a disguised model), so it goes in
+		// optimistically, into the layer and the generated settings.json a
+		// session reads (#1113). It holds the lock shared on a descriptor of
+		// its own, the way a session does, so it still waits out a fold or
+		// another whole-file writer that holds it exclusively.
+		lock, err := paths.TakeLive(paths.LiveLockPath(profiles, name), syscall.LOCK_SH, nil, nil)
+		if err != nil {
+			fmt.Fprintln(errw, "ccmorph: the /model rows were not written: "+err.Error())
+			return PickerDone
+		}
+		defer lock.Close()
+		for _, path := range []string{layer, filepath.Join(home, settingscompose.GeneratedFile)} {
+			if err := rewriteWhileOpen(path, layerEdit); err != nil {
+				fmt.Fprintln(errw, "ccmorph: the /model rows were not written: "+err.Error())
+			}
+		}
+	}
 	return PickerDone
 }
 
