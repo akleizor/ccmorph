@@ -14,10 +14,17 @@ profiles, credentials and settings are never read and never written. Nothing is
 installed; `install.sh` is never run (CONTRIBUTING: never against a real home).
 
 The routing table is features.json; the CLI (FEATURE, all, --changed, --list, --route),
-the evidence dir and the exit codes are verify_core.py's. Each disposable home is
+the evidence dir and exits 0, 1 and 2 are verify_core.py's. Each disposable home is
 removed when its feature ends; the evidence is not.
+
+A --changed directory operand represents the mapped paths under that directory.
+Silent exit 0 means no feature mapped. If a feature maps but the checkout has
+no executable libexec/ccmorph-core, print one PRECONDITION line on stdout and
+exit 3 without driving any feature or writing evidence files. The driver never
+builds: run make shim first.
 """
 import os
+import posixpath
 import shutil
 import subprocess
 import sys
@@ -25,7 +32,7 @@ import tempfile
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "bin"))
-from verify_core import Result, main
+from verify_core import ROOT, SKILL_REL, Result, load_table, main
 
 
 # A stub standing in for the native `claude`: it records the profile home and the argv a
@@ -206,9 +213,17 @@ def f_help(h):
     }, out + err + ver + err2)
 
 
+PRECONDITION = "PRECONDITION: no libexec/ccmorph-core — run make shim"
+
+
 def in_a_home(fn):
     """The probe verify_core drives: FN run in a fresh disposable home, removed when it returns or raises."""
     def probe(root, evidence):
+        core = root / "libexec" / "ccmorph-core"
+        if not (core.is_file() and os.access(core, os.X_OK)):
+            # SystemExit stops the run before the shared driver writes a feature verdict.
+            print(PRECONDITION, flush=True)
+            raise SystemExit(3)
         home = Home(root)
         try:
             return fn(home)
@@ -221,5 +236,31 @@ PROBES = {name: in_a_home(fn) for name, fn in (
     ("profiles", f_profiles), ("default", f_default), ("settings", f_settings), ("launch", f_launch),
     ("doctor", f_doctor), ("router", f_router), ("help", f_help))}
 
+def _directory_operand(operand, entries):
+    """Keep the operand and add the routing entries under a checkout directory."""
+    path = posixpath.normpath(operand)
+    if path.startswith(("/", "../")) or path == ".." or not (ROOT / path).is_dir():
+        return [operand]
+    prefix = "" if path == "." else path + "/"
+    return [operand] + [entry for entry in entries if entry.startswith(prefix)]
+
+
+def expand_changed(argv):
+    """Expand only --changed operands; leave argument validation to the shared CLI."""
+    if "--changed" not in argv:
+        return argv
+    try:
+        features, _ = load_table(PROBES)
+    except ValueError:
+        return argv
+    entries = sorted({SKILL_REL, *(entry for feature in features for entry in feature["paths"])})
+    out, changed = [], False
+    for token in argv:
+        if token.startswith("-"):
+            changed = token == "--changed"
+        out.extend(_directory_operand(token, entries) if changed and token != "--changed" else [token])
+    return out
+
+
 if __name__ == "__main__":
-    sys.exit(main(PROBES))
+    sys.exit(main(PROBES, expand_changed(sys.argv[1:])))
