@@ -4685,6 +4685,14 @@ def secret_spellings(token, cursor):
     pytest.param(200, b"Infinity", "application/json", False, "tok", None, id="decoder-infinity"),
     pytest.param(200, b"null", "application/json", False, "tok", None, id="json-null"),
     pytest.param(200, b"[]", "application/json", False, "tok", None, id="json-array"),
+    # GH-1132: a JSON object that decodes but cannot be read as rows is the
+    # same malformed case -- the incident responder's mistyped pages.
+    pytest.param(200, b'{"data": "upstream unavailable", "next_cursor": null}',
+                 "application/json", False, "tok", None, id="data-a-string"),
+    pytest.param(200, b'{"data": 42}', "application/json", False, "tok", None,
+                 id="data-an-int"),
+    pytest.param(200, b'{"data": ["cse_01A"]}', "application/json", False, "tok", None,
+                 id="data-rows-not-objects"),
 ])
 def test_malformed_session_list_diagnostic(tmp_path, monkeypatch, capsys,
                                            status, body, content_type, via_error, token, cursor):
@@ -4744,26 +4752,40 @@ def test_session_list_keeps_http_error_and_empty_mutation_semantics(tmp_path, mo
     assert m.sessions("tok", "active") == [row]
     assert "malformed" not in capsys.readouterr().out
 
-    m = load()      # a legitimate empty list is JSON, unlike the blank answer above
-    serve_lists(m, monkeypatch, lambda req: ListAnswer(200, b'{"data": []}', "application/json"))
-    assert m.sessions("tok", "active") == []
-    assert "malformed" not in capsys.readouterr().out
+    # A page with no rows is legal in each spelling: the shape rule refuses
+    # only rows that cannot be read, never an empty page (GH-1132).
+    for empty in (b"{}", b'{"data": null}', b'{"data": []}'):
+        m = load()      # a legitimate empty page is JSON, unlike the blank answer above
+        serve_lists(m, monkeypatch,
+                    lambda req, body=empty: ListAnswer(200, body, "application/json"))
+        assert m.sessions("tok", "active") == []
+        assert "malformed" not in capsys.readouterr().out
 
-    # Reject non-JSON numeric constants and non-object pages before session
-    # handling so a malformed response fails only the current poll.
-    for bad in (b"NaN", b"Infinity", b"null", b"[]"):
+    # Reject non-JSON numeric constants, non-object pages and pages whose
+    # `data` is present but not a list of objects (GH-1132: those raised a
+    # TypeError/AttributeError no caller's catch names, and the poll took the
+    # supervisor down with the hosted sessions) before session handling, so a
+    # malformed response fails only the current poll.
+    for bad in (b"NaN", b"Infinity", b"null", b"[]",
+                b'{"data": "upstream unavailable", "next_cursor": null}',
+                b'{"data": 42}', b'{"data": ["cse_01A"]}'):
         m = load()
         serve_lists(m, monkeypatch,
                     lambda req, body=bad: ListAnswer(200, body, "application/json"))
         with pytest.raises(m.MalformedSessionList):
             m.sessions("tok", "active")
         assert "malformed session list answer" in capsys.readouterr().out
-    m = load()
-    monkeypatch.setattr(m, "host_envs", lambda folders: {"env_01R": "repo"})
-    monkeypatch.setattr(m, "account_token", lambda: "tok")
-    serve_lists(m, monkeypatch, lambda req: ListAnswer(200, b"NaN", "application/json"))
-    assert m.host_sessions(["repo"], "active") == ("", [])   # the poll survives it
-    assert "malformed session list answer" in capsys.readouterr().out
+    for bad in (b"NaN", b'{"data": "upstream unavailable", "next_cursor": null}',
+                b'{"data": 42}', b'{"data": ["cse_01A"]}'):
+        m = load()
+        monkeypatch.setattr(m, "host_envs", lambda folders: {"env_01R": "repo"})
+        monkeypatch.setattr(m, "account_token", lambda: "tok")
+        serve_lists(m, monkeypatch,
+                    lambda req, body=bad: ListAnswer(200, body, "application/json"))
+        assert m.host_sessions(["repo"], "active") == ("", [])   # the poll survives it
+        out = capsys.readouterr().out
+        assert out.count("malformed session list answer") == 1   # one answer, one line
+        assert "session check failed" not in out                 # the diagnostic is the answer
 
     m = load()      # a JSON HTTP error keeps its HTTPError
     serve_lists(m, monkeypatch, lambda req: http_error(
