@@ -162,7 +162,7 @@ func PreToolUse(in io.Reader, w io.Writer) {
 	if alias == "" && session != "" { // decide again among what this session runs natively
 		d2, err := Decide(c, Request{Prompt: str("prompt"), Effort: str("effort"), Kind: d.Task.Kind, Tier: d.Task.Tier, Only: []string{session}, Home: session,
 			HomeModel: sessionModel(ev.TranscriptPath),
-			Keep: func(o Option) bool { return aliasFor(session, o.Model) != "" }, Deadline: deadline})
+			Keep:      func(o Option) bool { return aliasFor(session, o.Model) != "" }, Deadline: deadline})
 		if err == nil && d2.Pick != nil {
 			d2.Task = d.Task
 			d, alias = d2, aliasFor(session, d2.Pick.Model)
