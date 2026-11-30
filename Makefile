@@ -234,6 +234,13 @@ tag-on-main:
 dist: tag-on-main
 	@rm -rf $(DIST)/stage && mkdir -p $(STAGE)
 	git archive --format=tar "$(TAG_COMMIT)" | tar -x -C $(STAGE)
+	# An installer from a release before 0.5.46 checks for lib/ccmorph.sh in the
+	# download before it hands off, and 0.5.45's tree no longer has lib/. Without
+	# this marker, `ccmorph update` on such an install refuses the release with
+	# "not a ccmorph source tree". Nothing installs it: the downloaded installer
+	# places only bin/, libexec/ and share/. Drop it once no supported install
+	# predates 0.5.45.
+	@mkdir -p $(STAGE)/lib && printf '%s\n' 'ccmorph: this file only tells an older installer that this is a ccmorph tree; nothing installs it.' > $(STAGE)/lib/ccmorph.sh
 	@pids=""; fail=0; for p in $(PLATFORMS); do \
 	  os=$${p%/*}; arch=$${p#*/}; \
 	  (cd $(STAGE) && CGO_ENABLED=0 GOOS=$$os GOARCH=$$arch \
