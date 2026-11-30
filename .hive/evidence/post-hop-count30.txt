@@ -1,0 +1,1 @@
+ok  	github.com/akleizor/ccmorph/cli	17.607s

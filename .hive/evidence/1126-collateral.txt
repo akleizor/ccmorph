@@ -1,0 +1,8 @@
+go test ./cli/... ./util/...
+ok  	github.com/akleizor/ccmorph/cli	80.357s
+ok  	github.com/akleizor/ccmorph/util	117.954s
+ok  	github.com/akleizor/ccmorph/util/argparse	0.035s
+ok  	github.com/akleizor/ccmorph/util/modelid	0.017s
+?   	github.com/akleizor/ccmorph/util/modelsdev	[no test files]
+ok  	github.com/akleizor/ccmorph/util/paths	1.290s
+ok  	github.com/akleizor/ccmorph/util/proc	0.079s

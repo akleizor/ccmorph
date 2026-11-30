@@ -1,0 +1,2 @@
+16 busy loops (4 x nproc)
+ok  	github.com/akleizor/ccmorph/cli	20.444s

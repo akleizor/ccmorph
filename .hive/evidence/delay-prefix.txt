@@ -1,0 +1,10 @@
+Pre-fix: be5e1cb hop fixture with only sleep 0.5 inserted before DNS stderr; go test -overlay ... -run ^TestHopGatewaySendsItsCredentialsOnCurlStdin$ -count=1 ./cli/ (exit 1)
+--- FAIL: TestHopGatewaySendsItsCredentialsOnCurlStdin (1.11s)
+    hop_test.go:530: instant DNS failure must refuse without progress:
+        ccmorph: Checking 'gwcurl' gateway (up to 1s); Ctrl-C to cancel.
+        ccmorph: not switching to 'gwcurl': could not reach 'http://10.0.0.5:8080' — name not found: 10.0.0.5 port 8080
+          This session keeps running.
+          Check the route: ccmorph doctor gwcurl
+FAIL
+FAIL	github.com/akleizor/ccmorph/cli	1.134s
+FAIL
