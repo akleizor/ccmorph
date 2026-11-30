@@ -77,7 +77,10 @@ event for `park_hours` (default 6, `park_hours=0` disables idle parking) is park
 its observed descendants stop to free memory, and its next message wakes it within ~20s.
 Even with parking off, the supervisor starts cleaning up a dead worker's observed descendants
 on its next successful process scan (normally within about 10 seconds). It never targets a process
-that detached before its parentage was observed, including trees orphaned before this fix.
+that detached before its parentage was observed, even if it forks and reparents during parking.
+After deployment, run `python3 scripts/check-rc-orphans.py` from the checkout on the RC host
+as the account running the supervisor. This read-only check reports possible orphaned
+`npm run dev` and Vite processes for manual inspection; it does not claim or stop them.
 An archived session's kept worktree is removed
 after `idle_days` (unarchiving still resumes it), and the session itself is deleted
 after `purge_days` (default 7); either step skips a worktree holding uncommitted or

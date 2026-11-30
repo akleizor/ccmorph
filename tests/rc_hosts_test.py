@@ -2669,6 +2669,7 @@ def test_an_idle_session_parks_and_wakes_only_on_input(tmp_path, monkeypatch):
     tree.members = {41: "tok41", 42: "tok42"}       # 42 was observed under 41
     watch.trees[tree.key] = tree
     dead = set()
+    monkeypatch.setattr(m, "proc_argv", lambda pid: ["fixture"])
     monkeypatch.setattr(m, "proc_census", lambda: [
         {"pid": 41, "ppid": 9, "start": "tok41", "zombie": 41 in dead},
         {"pid": 42, "ppid": 41, "start": "tok42", "zombie": 42 in dead}])
@@ -7100,6 +7101,7 @@ def _park_fixture(m, monkeypatch, folder, members, alive_of, tokens):
         {"pid": p, "ppid": 9 if p == tree_pid else tree_pid, "start": tokens.get(p, ""),
          "zombie": p in members and not alive_of(p)} for p in members])
     monkeypatch.setattr(m, "proc_started", lambda pid: tokens.get(pid))
+    monkeypatch.setattr(m, "proc_argv", lambda pid: ["fixture"])
     monkeypatch.setattr(m, "probe", lambda pid: "alive" if alive_of(pid) else "gone")
     monkeypatch.setattr(m.os, "kill", lambda pid, sig: killed.append((pid, sig)))
     logged = []
@@ -7141,12 +7143,17 @@ def test_a_latched_tree_owns_a_child_forked_after_the_latch(monkeypatch):
     assert tree.members[43] == "tok43"
 
 
-def test_a_worker_does_not_own_another_worker_below_it(monkeypatch):
+@pytest.mark.parametrize("known", [True, False])
+def test_a_worker_does_not_own_another_worker_below_it(monkeypatch, known):
     m = load()
     watch = m.TreeWatch()
     parent = m.Tree("/repo", "cse_01A", 41, "tok41")
     child = m.Tree("/repo", "cse_01B", 42, "tok42")
-    watch.trees = {t.key: t for t in (parent, child)}
+    watch.trees = {t.key: t for t in ((parent, child) if known else (parent,))}
+    monkeypatch.setattr(m, "claude_paths", lambda: ())
+    monkeypatch.setattr(m, "node_paths", lambda: ())
+    monkeypatch.setattr(m, "proc_argv", lambda pid: [
+        "claude", "--session-id", child.sid, "--sdk-url", "fixture"] if pid == child.pid else ["fixture"])
     rows = {p: {"pid": p, "ppid": p - 1, "start": f"tok{p}", "zombie": False}
             for p in (41, 42, 43)}
     monkeypatch.setattr(m, "proc_census", lambda: list(rows.values()))
@@ -7355,15 +7362,18 @@ def test_an_unread_census_never_settles_and_the_next_healthy_one_advances(tmp_pa
     watch.trees[tree.key] = tree
     reads = [None]                                     # the census this tick knows nothing
 
-    def census():
+    def run(cmd, **kwargs):
+        assert cmd[-1] == "rc-proc-census"
         if reads[0] is None:
-            return None
+            raise subprocess.TimeoutExpired(cmd, kwargs["timeout"])
         if reads[0] == "gone":
-            return []                                    # the KILL landed; the probe proves it
-        return [{"pid": 42, "ppid": 41, "start": "tB", "zombie": False}]   # 41's row is gone
+            rows = [{"pid": 10, "ppid": 1, "start": "other", "zombie": False}]
+        else:
+            rows = [{"pid": 42, "ppid": 41, "start": "tB", "zombie": False}]
+        return subprocess.CompletedProcess(cmd, 0, stdout=json.dumps(rows).encode())
 
     killed, now = [], 1000.0
-    monkeypatch.setattr(m, "proc_census", census)
+    monkeypatch.setattr(m.subprocess, "run", run)
     monkeypatch.setattr(m, "proc_started", lambda pid: "tB" if pid == 42 else None)
     monkeypatch.setattr(m, "probe", lambda pid: "gone" if pid == 41 else "alive")
     monkeypatch.setattr(m.os, "kill", lambda pid, sig: killed.append((pid, sig)))
@@ -7524,3 +7534,19 @@ def test_an_adopted_host_is_a_root_only_on_the_full_proof(tmp_path, monkeypatch)
     watch.observe({folder: h}, 1000.0)
     assert any(t.folder == folder and t.sid == "cse_01OLD" and t.pid == 7781
                for t in watch.trees.values())
+
+
+def test_live_snapshot_reports_only_unowned_worktree_dev_server_candidates():
+    import runpy
+
+    check = runpy.run_path(str(SCRIPT.parents[2] / "scripts" / "check-rc-orphans.py"))
+    snapshot = """1 0 Ss init
+10 1 S /bin/claude --session-id cse_live --sdk-url fixture
+11 10 S npm run dev
+12 1 S npm run dev
+13 12 S node /repo/.claude/worktrees/bridge-cse_old/node_modules/.bin/vite
+14 1 Z node /repo/.claude/worktrees/bridge-cse_old/node_modules/.bin/vite
+15 1 S npm run dev
+"""
+    paths = {12: "/repo/.claude/worktrees/bridge-cse_old", 15: "/unrelated"}
+    assert sorted(check["candidates"](snapshot, paths.__getitem__)) == [12, 13]
