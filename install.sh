@@ -172,7 +172,9 @@ LIBS=(lib/ccmorph.sh ${MODULES/#/lib/})
 # `ccmorph uninstall` have the installer to run without a clone or a URL. The usage
 # exporter ships in share/ — the README's export step runs it from there, so every
 # install route places it, not only a checkout (#261).
-EXECUTABLES=(bin/ccmorph install.sh share/usage-export)
+# bin/ccmorph is not among them: it is a link to libexec/ccmorph-core, placed
+# as a link below, never copied.
+EXECUTABLES=(install.sh share/usage-export)
 DATA_FILES=(share/model-catalogue.json share/window-sources.json share/provider-presets.tsv
   share/claude-plugin/.claude-plugin/plugin.json
   share/claude-plugin/commands/hop.md share/claude-plugin/commands/profile.md
@@ -217,6 +219,12 @@ if [[ "${1:-}" == "--uninstall" ]]; then
   # record still pointing at the old root must not resurrect it. A record that
   # is unreadable, relative, or names no readable ccmorph.sh is not an install
   # and changes nothing.
+  # The command is a link to the install's core: its target names the root.
+  if [[ ! -r "$CONFIG_DIR/lib/ccmorph.sh" && -L "$BIN_DIR/ccmorph" ]]; then
+    _un_core="$(readlink -- "$BIN_DIR/ccmorph")"
+    [[ "$_un_core" == /*/libexec/ccmorph-core && -r "${_un_core:h:h}/lib/ccmorph.sh" ]] && CONFIG_DIR="${_un_core:h:h}"
+  fi
+  # An older release recorded the root in a file beside the command (#834).
   if [[ ! -r "$CONFIG_DIR/lib/ccmorph.sh" && -r "$BIN_DIR/.ccmorph-libdir" ]]; then
     _un_rec=""
     { read -r _un_rec < "$BIN_DIR/.ccmorph-libdir" } 2>/dev/null || :
@@ -964,7 +972,19 @@ if [[ "$SRC" != "$CONFIG_REAL" ]]; then
   mkdir -p "$CONFIG_DIR"/{bin,lib,libexec,share/claude-plugin/{.claude-plugin,commands,hooks},share/claude-plugin-router/{.claude-plugin,hooks,skills/router},share/zsh/site-functions}
   for _f in "${COMPONENTS[@]}"; do _replace "$SRC/$_f" "$CONFIG_DIR/$_f"; done
 fi
-_replace "$SRC/bin/ccmorph" "$BIN_DIR/ccmorph"
+# _link TARGET DST: make DST a symlink to TARGET by a rename, the way _replace
+# places a file. DST itself is replaced, link or not: following a link to a file
+# would, on a re-install, turn the core it already names into a link to itself.
+_link() {
+  local tmp="${2:h}/.${2:t}.new.$$"
+  { ln -s "$1" "$tmp" && mv -f "$tmp" "$2"; } \
+    || { rm -f "$tmp"; print -u2 -- "ccmorph install: could not place $2"; return 1; }
+}
+# The command is the core itself, run under the name ccmorph: links, so the core
+# finds lib/, libexec/ and share/ from where it really lives. The install root's
+# own bin/ccmorph is relative, so the tree still works when it is moved whole.
+[[ "$SRC" == "$CONFIG_REAL" ]] || _link ../libexec/ccmorph-core "$CONFIG_DIR/bin/ccmorph"
+_link "$CONFIG_DIR/libexec/ccmorph-core" "$BIN_DIR/ccmorph"
 # The opt-in reference, so a host can see every seam without reading the source.
 # Copied, never activated: local.sh itself stays absent until someone writes it.
 # Same directory guard as above: in-place, this is a copy onto itself.
@@ -983,14 +1003,9 @@ for _name in ccmorph-core; do
     || _replace "$_shim" "$CONFIG_DIR/libexec/$_name"
   chmod +x "$CONFIG_DIR/libexec/$_name"
 done
-chmod +x "$BIN_DIR/ccmorph"
-# Record where the runtime lives, beside the command that must find it. The
-# launcher searches this root after the one the CURRENT environment names, so
-# exporting XDG_CONFIG_HOME later — or unexporting it after an install made
-# under it — cannot hide the runtime from `ccmorph` itself (#834). A hidden
-# dotfile: the command directory holds commands, and this is the command's own
-# wiring, not a command; the uninstall below removes it with the command.
-_replace =(print -r -- "$CONFIG_DIR/lib") "$BIN_DIR/.ccmorph-libdir"
+# The command now finds its install by following its own link, so the record
+# an older release kept beside it (#834) is dead wiring.
+rm -f "$BIN_DIR/.ccmorph-libdir"
 # Move profile homes through the same guarded owner used by normal launches.
 # The SOURCE tree's lib, for the reason the migrate below states: same bytes,
 # but macOS validates a freshly copied binary's signature on its first exec,
@@ -999,8 +1014,8 @@ _replace =(print -r -- "$CONFIG_DIR/lib") "$BIN_DIR/.ccmorph-libdir"
 # ccmorph-core there; only then does this step run the placed copy.
 _secure_lib="$SRC/lib"
 [[ -x "$SRC/libexec/ccmorph-core" ]] || _secure_lib="$CONFIG_DIR/lib"
-CCMORPH_STATE_DIR="$CONFIG_DIR" CCMORPH_LIB_DIR="$_secure_lib" zsh -fc \
-  'source "$CCMORPH_LIB_DIR/ccmorph.sh"; ccmorph _secure' || exit 1
+CCMORPH_STATE_DIR="$CONFIG_DIR" CCMORPH_LIB_DIR="$_secure_lib" \
+  "${_secure_lib:h}/libexec/ccmorph-core" cli main _secure || exit 1
 # Consolidate legacy context state only after the owning tool is installed.
 # The migration runs the SOURCE binary, not the copy just placed — same bytes,
 # but macOS validates a freshly copied binary's signature on its first exec

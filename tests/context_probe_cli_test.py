@@ -14,7 +14,7 @@ from pathlib import Path
 
 import pytest
 
-from support import (FAKE_SERVER_NO_DNS, HANG_TIMEOUT, LOOPBACK_SKIP,  # noqa: F401
+from support import (stub_core, FAKE_SERVER_NO_DNS, HANG_TIMEOUT, LOOPBACK_SKIP,  # noqa: F401
                      can_bind_loopback, helper_cmd,
                      port_outside_the_ephemeral_pool)
 
@@ -65,6 +65,7 @@ class Fixture:
         (self.lib / "ccmorph.sh").write_text(
             'ccmorph() { printf "%s\\n" "ANTHROPIC_API_KEY=canary" '
             f'"ANTHROPIC_BASE_URL={self.base}"; }}\n')
+        stub_core(self.lib)
         self.conf = self.state / "gw.conf"
         self.conf.write_text("type=apikey\napi_key=canary\n")
         self.env = {k: v for k, v in os.environ.items() if not k.upper().endswith("_PROXY")}

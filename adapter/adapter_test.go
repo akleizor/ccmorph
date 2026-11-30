@@ -1839,21 +1839,20 @@ func TestTetherWatchesEveryChildOfOneAdapter(t *testing.T) { // test_sigkilled_a
 	}
 }
 
-func TestProfileEnvSourcesThePackagedScript(t *testing.T) { // test_profile_env_sources_the_packaged_ccmorph_script
+func TestProfileEnvRunsThePackagedCommand(t *testing.T) { // test_profile_env_sources_the_packaged_ccmorph_script
 	var argv []string
-	swap(t, &runCommand, func(_ time.Duration, name string, args ...string) (string, string, int) {
-		argv = append([]string{name}, args...)
+	var path string
+	swap(t, &runCommand, func(_ time.Duration, cmd *exec.Cmd) (string, string, int) {
+		path, argv = cmd.Path, cmd.Args
 		return "ANTHROPIC_API_KEY=k\n", "", 0
 	})
 	got := profileEnv("p; nope")
 	if !reflect.DeepEqual(got, map[string]string{"ANTHROPIC_API_KEY": "k"}) {
 		t.Fatalf("env %v", got)
 	}
-	n := len(argv)
-	// The profile is a positional argument, never interpolated into the script.
-	if !reflect.DeepEqual(argv[n-3:], []string{"ccmorph-adapter", paths.Script(), "p; nope"}) ||
-		!strings.Contains(argv[2], `source "$1"`) || !strings.Contains(argv[2], `ccmorph _env "$2"`) {
-		t.Fatalf("argv %q", argv)
+	// The install's core, as the `ccmorph` command, with the profile one argument.
+	if path != paths.Core() || !reflect.DeepEqual(argv, []string{"ccmorph", "_env", "p; nope"}) {
+		t.Fatalf("path %q argv %q", path, argv)
 	}
 }
 

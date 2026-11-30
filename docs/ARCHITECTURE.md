@@ -63,15 +63,17 @@ Installer preservation tests and the public command manifest enforce the boundar
 
 ## Code layout
 
-`lib/ccmorph.sh` is the runtime's only entry point: the `ccmorph` command, the helpers
-and agent dispatch (`source lib/ccmorph.sh && _ccm_launch -a …`) load the library through
-it and nothing else. It resolves the state and code paths, sources `local.sh`, then
-`ccmorph-launch.zsh`. That is the whole zsh layer: every verb, menu, check and the launch
-itself run in `ccmorph-core`, and the environment-name lists live there too, in
-`profile/envkeys.go`.
+The `ccmorph` command is `ccmorph-core` itself: `bin/ccmorph` is a link to
+`libexec/ccmorph-core`, and the binary run under the name `ccmorph` (`cli/entry.go`)
+finds its install by following that link, reads the host's `local.sh` as `NAME=value`
+lines (read, never run), and dispatches the verb. No shell runs between the person and
+the core, and the core's own callers (the adapter, the context probe, the Remote Control
+add-on) run it the same way, under that name. `lib/ccmorph.sh` and
+`ccmorph-launch.zsh` remain only as the version's one home and a library the zsh tests
+source; nothing at run time loads them.
 
 The repository and the installed copy under `~/.config/ccmorph` share one layout:
-`bin/ccmorph` (the command), `lib/` (`ccmorph.sh` and `ccmorph-launch.zsh`), `libexec/`
+`bin/ccmorph` (the command, a link to the core), `lib/` (`ccmorph.sh` and `ccmorph-launch.zsh`), `libexec/`
 (internal executable: `ccmorph-core`, Go, built by `make shim`, from `cmd/ccmorph-core/`;
 `ccmorph-core <cli|launch|adapter|shim|settings-compose|model-window|context-probe|quota|usage-export|util>`
 is the one binary every launch, install and zsh caller runs;
@@ -83,8 +85,8 @@ beside itself. `CCMORPH_LIB_DIR` names the `lib/` directory.
 
 | Part | Purpose |
 |---|---|
-| `lib/ccmorph.sh` | Paths, `local.sh`. |
-| `lib/ccmorph-launch.zsh` | `ccmorph()` hands every verb to `ccmorph-core cli main`; `_ccm_launch` runs `ccmorph-core launch` as a child TERM and HUP reach (fork and forward). |
+| `cli/entry.go` | The `ccmorph` command: install lookup, `local.sh`, verb dispatch. |
+| `lib/ccmorph.sh` | The version (`_CCMORPH_VERSION`); a library only tests source. |
 | `cli/` | The command: dispatch, help, every verb, doctor, the menus (`ui.go`, `menus.go`) and the launch (profile and model resolution, bridge and adapter, settings projection, the claude child, the relay loop). |
 | `profile/` | Reading and validating a profile's conf, and the environment-name lists (`envkeys.go`). |
 | `util/` | The small verbs the CLI and launch share: config store, profile setup, migrations, listings, process readers. |
@@ -451,7 +453,9 @@ Two consequences worth holding:
 
 ### Host opt-ins live in `local.sh`, never in shipped source
 
-`ccmorph.sh` sources `~/.config/ccmorph/local.sh` at load if it exists. That file
+The `ccmorph` command reads `~/.config/ccmorph/local.sh` if it exists: `NAME=value`
+lines, optionally behind `export`, quoted as in a shell; a line only a shell could
+evaluate is named and skipped, never run. Help, version and doctor skip the file. That file
 is gitignored and never ships — it is the single seam where a host's own tooling
 opts into optional behavior without the product carrying any knowledge of that
 tooling. Host opt-ins via `local.sh`: `CCMORPH_PRELAUNCH`, naming an executable
@@ -464,18 +468,17 @@ source names this host's layout; `test_source_carries_no_host_specific_defaults`
 pins that. A hardcoded institution path in shipped code is contamination; an
 env var read from `local.sh` is the fix.
 
-**Trust boundary.** `local.sh` is *trusted executable zsh*, not sandboxed
-configuration — it is sourced into the ccmorph process alongside the library
-itself, and anyone who can write it can already write `ccmorph.sh` beside it, so
-it grants no new privilege. It follows that a bug in your own `local.sh` (a stray
-`set -e`, a bad `export`) is a config error to fix in that file. Under ordinary
-interactive zsh options, a
-*parse* error in it does not brick ccmorph — zsh contains the failed nested
-`source`, so the outer source succeeds and the launchers defined after the source
-line still load (proven by `test_broken_local_sh_does_not_abort_the_source`, which
-asserts both the source's exit status and the final launcher). This guarantee is
-scoped to default options; a `local.sh` that turns on `ERR_EXIT` and then fails is
-the "config error to fix in that file" case above, not a supported input.
+**Trust boundary.** `local.sh` is configuration, not code: the `ccmorph`
+command reads it as `NAME=value` lines (optionally behind `export`) and never
+runs it. Single quotes are literal; double quotes and bare words expand `$NAME`
+and `${NAME}`, and a bare word expands a leading `~`. A line that only a shell
+could evaluate (a command, control flow, `$(...)`, `${NAME:-x}`, a backslash,
+an unquoted space) is named on stderr and the whole file is left unapplied,
+because the assignments around it may depend on it; nothing in it ever runs.
+`CCMORPH_*` opt-ins, `export`ed names and names already in the environment
+reach the process; other plain assignments only feed later lines. `help`, `--version` and `doctor` skip it, and it cannot move the
+state root. `TestLoadLocalRunsNothingAndAppliesNothingWhenALineNeedsAShell`
+pins this.
 
 ### Runtime logging is ephemeral and optional
 

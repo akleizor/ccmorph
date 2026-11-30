@@ -161,6 +161,9 @@ func claudeSession(args []string, _ io.Reader, out, errw io.Writer) int {
 // slash before any "=", so it is never mistaken for an entry (#137).
 var envName = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_]*$`)
 
+// IsEnvName reports whether s can name an environment variable.
+func IsEnvName(s string) bool { return envName.MatchString(s) }
+
 // envAssignment reports whether s is an inline KEY=value entry rather than the
 // path of the launch environment file.
 func envAssignment(s string) bool {

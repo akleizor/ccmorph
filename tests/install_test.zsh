@@ -184,7 +184,7 @@ run_installer "$d"; rc=$?
 # an installer that drops it must fail here, not in a user's terminal.
 (( ${#module_files} )) || fail "no ccmorph-*.zsh module found beside ccmorph.sh — the manifest below would be silently short"
 want=(bin/ccmorph lib/ccmorph.sh ${module_files/#/lib/} libexec/ccmorph-core share/model-catalogue.json share/window-sources.json share/provider-presets.tsv share/usage-export share/claude-plugin/.claude-plugin/plugin.json share/claude-plugin/commands/hop.md share/claude-plugin/commands/profile.md share/claude-plugin/hooks/hooks.json share/claude-plugin-router/.mcp.json share/claude-plugin-router/.claude-plugin/plugin.json share/claude-plugin-router/hooks/hooks.json share/claude-plugin-router/skills/router/SKILL.md local.sh.example profile.conf.example install.sh profiles)
-got=(${(f)"$(cd "$d/home/.config/ccmorph" && print -l *(N) {bin,lib,libexec,share}/*(N.) share/claude-plugin/*/*(ND.) share/claude-plugin-router/*(ND.) share/claude-plugin-router/*/*(ND.) share/claude-plugin-router/skills/*/*(ND.) | grep -vxE 'bin|lib|libexec|share')"})
+got=(${(f)"$(cd "$d/home/.config/ccmorph" && print -l *(N) {bin,lib,libexec,share}/*(N-.) share/claude-plugin/*/*(ND.) share/claude-plugin-router/*(ND.) share/claude-plugin-router/*/*(ND.) share/claude-plugin-router/skills/*/*(ND.) | grep -vxE 'bin|lib|libexec|share')"})
 extra=(${got:|want}); missing=(${want:|got})
 (( ${#extra} == 0 && ${#missing} == 0 )) \
   && ok "install places exactly its own manifest" \
@@ -797,30 +797,20 @@ env -i HOME="$d/home" ZDOTDIR="$d/home" PATH="$d/bin:/usr/bin:/bin:/opt/homebrew
 [[ -f "$d/home/otherxdg/ccmorph/lib/ccmorph.sh" && ! -e "$d/home/.config/ccmorph/lib/ccmorph.sh" ]] \
   && ok "xdg-install: the runtime lives only under the exported root" \
   || fail "xdg-install: runtime not where the exported XDG_CONFIG_HOME put it"
-grep -qxF "$d/home/otherxdg/ccmorph/lib" "$d/home/.local/bin/.ccmorph-libdir" 2>/dev/null \
-  && ok "xdg-install: the install recorded where it put the runtime" \
-  || fail "xdg-install: no record of the runtime location beside the command"
+[[ "$(readlink "$d/home/.local/bin/ccmorph")" == "$d/home/otherxdg/ccmorph/libexec/ccmorph-core" ]] \
+  && ok "xdg-install: the command links to the core where the install put it" \
+  || fail "xdg-install: the command does not link to the installed core"
 run_version "$d"; rc=$?
 (( rc == 0 )) && grep -qE '^ccmorph [0-9]' "$d/out" \
   && ok "xdg-install: --version answers with the variable gone" \
   || { fail "xdg-install: --version died with the variable gone (rc=$rc)"; cat "$d/err"; }
 
-# (c) nothing installed anywhere: the failure names every root searched — the
-# recorded one (the install's promise) and the default (the README's) — and
-# roots spelling ONE directory are named once.
+# (c) the runtime removed from under the command: the link dangles and the
+# command fails rather than running some other install.
 rm -rf "$d/home/otherxdg"
 run_version "$d"; rc=$?
-(( rc != 0 )) && grep -qF 'cannot find ccmorph.sh' "$d/err" \
+(( rc != 0 )) \
   && ok "xdg-missing: a runtime nowhere fails" || fail "xdg-missing: no failure with no runtime (rc=$rc)"
-grep -qF "$d/home/otherxdg/ccmorph/lib" "$d/err" \
-  && ok "xdg-missing: the looked-in list names the recorded root" \
-  || { fail "xdg-missing: recorded root not named"; cat "$d/err"; }
-grep -qF "$d/home/.config/ccmorph/lib" "$d/err" \
-  && ok "xdg-missing: the looked-in list names the default root" \
-  || { fail "xdg-missing: default root not named"; cat "$d/err"; }
-(( $(grep -cF "$d/home/.config/ccmorph/lib" "$d/err") == 1 )) \
-  && ok "xdg-missing: XDG-unset roots that are one directory are named once" \
-  || { fail "xdg-missing: one directory named twice"; cat "$d/err"; }
 
 # (d) uninstall with the variable gone: the report resolves the install root
 # through the record BEFORE the record leaves with the command, so the profile
@@ -2376,11 +2366,6 @@ cp -R "$TMP/stage/ccmorph-v1.2.3" "$TMP/stage99/ccmorph-main"
 cp "$REPO/libexec/ccmorph-core" "$TMP/stage99/ccmorph-main/libexec/ccmorph-core"
 sed 's/^_CCMORPH_VERSION=.*/_CCMORPH_VERSION="9.9.9"/' "$REPO/lib/ccmorph.sh" > "$TMP/stage99/ccmorph-main/lib/ccmorph.sh"
 grep -qxF '_CCMORPH_VERSION="9.9.9"' "$TMP/stage99/ccmorph-main/lib/ccmorph.sh" || fail "update: could not stage the 9.9.9 tree"
-# A launcher whose bytes differ from the installed one, as every real release's
-# do: `update` runs from the file it replaces, so an install that rewrites it in
-# place leaves the running zsh reading new bytes at old offsets.
-{ sed -n 1p "$REPO/bin/ccmorph"; print -r -- "# 9.9.9 launcher: a line the installed one lacks, so every later byte moves"; sed 1d "$REPO/bin/ccmorph" } \
-  > "$TMP/stage99/ccmorph-main/bin/ccmorph"
 tar -czf "$TMP/src99.tar.gz" -C "$TMP/stage99" ccmorph-main
 
 # The GitHub archive shape of a tag: a source tree whose libexec/ carries only

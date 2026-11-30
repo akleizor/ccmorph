@@ -3084,7 +3084,7 @@ test_only_the_current_vocabulary_is_taught() {
   # it is the discoverable spelling of the bare form, kept deliberately because a word
   # that appears in help and tab completion is findable where a bare invocation is not.
   local help_all
-  help_all=$(command env -i HOME="$HOME" PATH="$PATH" NO_COLOR=1 zsh "$REPO_ROOT/bin/ccmorph" help all 2>&1)
+  help_all=$(command env -i HOME="$HOME" PATH="$PATH" NO_COLOR=1 "$REPO_ROOT/bin/ccmorph" help all 2>&1)
   if grep -qE '^  ccmorph (menu|pick|model|effort|key|token|rename|creds|start) ' <<< "$help_all"; then
     print -u2 -- 'help must not teach a retired verb'
     rc=1
@@ -3150,7 +3150,7 @@ test_only_the_current_vocabulary_is_taught() {
   # And help must teach the set verb. The help is rendered through `_ccm_help` rows,
   # not literal `print "  ccmorph …"` lines, so the check matches the call shape.
   local help_all
-  help_all=$(command env -i HOME="$HOME" PATH="$PATH" NO_COLOR=1 zsh "$REPO_ROOT/bin/ccmorph" help all 2>&1)
+  help_all=$(command env -i HOME="$HOME" PATH="$PATH" NO_COLOR=1 "$REPO_ROOT/bin/ccmorph" help all 2>&1)
   if [[ "$help_all" != *'ccmorph set [profile] [model|effort] [value]'* ]]; then
     print -u2 -- 'help must teach the set verb'
     rc=1
@@ -6363,6 +6363,7 @@ test_source_carries_no_host_specific_defaults() {
   local f n hits
   for f in ${(f)"$(cd "$REPO_ROOT" && git ls-files)"}; do
     [[ "$f" == tests/ccmorph_test.zsh ]] && continue   # this file holds the needles
+    [[ -L "$REPO_ROOT/$f" ]] && continue   # a link (bin/ccmorph) is not text; its target is scanned as itself
     for n in "${needles[@]}"; do
       hits=$(grep -Fil -- "$n" "$REPO_ROOT/$f" 2>/dev/null) || continue
       print -u2 -- "FAIL: tracked file '$f' names '$n' — shipped source and docs must carry no org, host, or private-port identifier"
@@ -12016,7 +12017,7 @@ test_the_installer_wires_no_shell_and_installs_managed_commands() {
   local installer="$(<"$REPO_ROOT/install.sh")"
   local rc=0
 
-  assert_contains "$installer" '_replace "$SRC/bin/ccmorph" "$BIN_DIR/ccmorph"' \
+  assert_contains "$installer" '_link "$CONFIG_DIR/libexec/ccmorph-core" "$BIN_DIR/ccmorph"' \
     'installer must place ccmorph on PATH' || rc=1
   assert_not_contains "$installer" 'cp "$SRC/claude" "$BIN_DIR/claude"' \
     'installer must not install a claude wrapper' || rc=1
@@ -12047,7 +12048,7 @@ test_the_command_resolves_its_library_and_forwards_every_argument() {
     > "$test_home/lib/ccmorph.sh"
 
   HOME="$test_home" CCMORPH_LIB_DIR="$test_home/lib" \
-    zsh "$REPO_ROOT/bin/ccmorph" hop latest || {
+    "$REPO_ROOT/bin/ccmorph" hop latest || {
       print -u2 -- 'the command must load the library and run it'
       rm -rf "$test_home"
       return 1
@@ -12067,7 +12068,7 @@ test_the_command_resolves_its_library_and_forwards_every_argument() {
     'ccmorph() { printf "%s\\n" "$CCMORPH_LIB_DIR" > "$HOME/libdir.log" }' \
     > "$test_home/lib/ccmorph.sh"
   HOME="$test_home" CCMORPH_LIB_DIR="$test_home/lib" \
-    zsh "$REPO_ROOT/bin/ccmorph" list >/dev/null
+    "$REPO_ROOT/bin/ccmorph" list >/dev/null
   [[ "$(<"$test_home/libdir.log")" == "$test_home/lib" ]] || {
     print -u2 -- 'the launcher must export the library directory it resolved'
     rc=1
@@ -12088,7 +12089,7 @@ test_the_command_reports_a_library_it_cannot_load() {
   # A library that exists but fails to load: one actionable line, not zsh's noise.
   printf '%s\n' 'return 1' > "$test_home/lib/ccmorph.sh"
   output=$(HOME="$test_home" CCMORPH_LIB_DIR="$test_home/lib" \
-    zsh "$REPO_ROOT/bin/ccmorph" list 2>&1)
+    "$REPO_ROOT/bin/ccmorph" list 2>&1)
   exit_status=$?
   [[ $exit_status -ne 0 ]] || {
     print -u2 -- 'the command must fail when its library cannot be loaded'
@@ -12102,7 +12103,7 @@ test_the_command_reports_a_library_it_cannot_load() {
   # the caller named, which is how a debugging session ends up reasoning about the
   # wrong file.
   output=$(HOME="$test_home" CCMORPH_LIB_DIR="$test_home/nowhere" \
-    zsh "$REPO_ROOT/bin/ccmorph" list 2>&1)
+    "$REPO_ROOT/bin/ccmorph" list 2>&1)
   exit_status=$?
   [[ $exit_status -ne 0 ]] || {
     print -u2 -- 'an explicit but wrong CCMORPH_LIB_DIR must not fall back silently'
@@ -13283,7 +13284,7 @@ test_one_interactive_flag_is_the_only_way_to_ask() {
   # Taught on the LAUNCH line, whatever that line's verb is: `-i` has to be
   # discoverable where a reader is looking for how to launch.
   local help_text
-  help_text=$(command env -i HOME="$HOME" PATH="$PATH" NO_COLOR=1 zsh "$REPO_ROOT/bin/ccmorph" help 2>&1)
+  help_text=$(command env -i HOME="$HOME" PATH="$PATH" NO_COLOR=1 "$REPO_ROOT/bin/ccmorph" help 2>&1)
   [[ "$help_text" == *'  ccmorph run -i '* ]] || {
     print -u2 -- 'FAIL: help must teach -i on the launch line'
     rc=1

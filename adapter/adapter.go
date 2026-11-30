@@ -26,6 +26,7 @@
 package adapter
 
 import (
+	"context"
 	"crypto/rand"
 	"crypto/sha256"
 	"encoding/base64"
@@ -191,12 +192,8 @@ func TranslatorVerdict(base, cacheDir, model, listing string) (needed, known boo
 // the same discovery a launch uses.
 func TranslatorInstalled() bool { return executable(translatorBinary()) }
 
-// profileEnv returns the endpoint and credential, from the profile and nowhere
-// else. The profile name is a positional argument, never interpolated into the
-// script: it reaches this process from a caller's command line and `zsh -c`
-// would otherwise execute anything it contains.
-var runCommand = func(timeout time.Duration, name string, args ...string) (string, string, int) {
-	cmd := exec.Command(name, args...)
+// runCommand runs cmd to its end or the timeout: stdout, stderr, exit code.
+var runCommand = func(timeout time.Duration, cmd *exec.Cmd) (string, string, int) {
 	var stdout, stderr strings.Builder
 	cmd.Stdout, cmd.Stderr = &stdout, &stderr
 	if cmd.Start() != nil {
@@ -214,9 +211,10 @@ var runCommand = func(timeout time.Duration, name string, args ...string) (strin
 	return stdout.String(), stderr.String(), cmd.ProcessState.ExitCode()
 }
 
+// profileEnv returns the endpoint and credential, from the profile and nowhere
+// else: the `ccmorph _env` command, the profile name one argument of it.
 func profileEnv(profile string) map[string]string {
-	out, errText, code := runCommand(90*time.Second, "zsh", "-c", `source "$1" && ccmorph _env "$2"`,
-		"ccmorph-adapter", paths.Script(), profile)
+	out, errText, code := runCommand(90*time.Second, paths.Ccmorph(context.Background(), "_env", profile))
 	if code != 0 {
 		die("ccmorph _env %s failed: %s", profile, strings.TrimSpace(errText))
 	}

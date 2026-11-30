@@ -1,0 +1,215 @@
+package cli
+
+import (
+	"fmt"
+	"io"
+	"os"
+	"path/filepath"
+	"slices"
+	"strings"
+
+	"github.com/akleizor/ccmorph/util"
+	"github.com/akleizor/ccmorph/util/paths"
+)
+
+// Entry is the `ccmorph` command: the core run under that name (bin/ccmorph is
+// a link to it). It finds the install's lib/ directory, applies the host's
+// local.sh, and runs the verb. No shell sits between the person and the core,
+// so the install needs no zsh at run time.
+func Entry(args []string, errw io.Writer) int {
+	lib, ok := entryLibDir(errw)
+	if !ok {
+		return 1
+	}
+	// A child session's `! ccmorph hop` reaches the same install that launched it.
+	os.Setenv("CCMORPH_LIB_DIR", lib)
+	if !readOnlyRequest(args) && os.Getenv("CCMORPH_DOCTOR_READONLY") != "1" {
+		loadLocal(filepath.Join(paths.ProfileRoot(), "local.sh"), errw)
+	}
+	return Verb(append([]string{"main"}, args...))
+}
+
+// readOnlyRequest reports whether args only ask for help, the version or the
+// doctor: those never apply the host's opt-ins. A help flag anywhere is a
+// help request, except after a run profile, where the words are Claude Code's.
+func readOnlyRequest(args []string) bool {
+	if i := slices.Index(args, "--"); i >= 0 {
+		args = args[:i] // the words after -- are Claude Code's
+	}
+	first := ""
+	if len(args) > 0 {
+		first = args[0]
+	}
+	switch first {
+	case "doctor", "", "-h", "--help", "help", "-v", "-V", "--version", "version":
+		return true
+	case "run":
+		return len(args) > 1 && (args[1] == "-h" || args[1] == "--help")
+	}
+	if strings.HasPrefix(first, "_") {
+		return false
+	}
+	return slices.Contains(args, "-h") || slices.Contains(args, "--help")
+}
+
+// entryLibDir is the install's lib/ directory. An explicit CCMORPH_LIB_DIR is
+// authoritative and fails when wrong rather than quietly running another
+// install; otherwise it is the lib/ beside the libexec/ holding this binary.
+func entryLibDir(errw io.Writer) (string, bool) {
+	lib, explicit := os.LookupEnv("CCMORPH_LIB_DIR")
+	explicit = explicit && lib != ""
+	if !explicit {
+		lib = paths.LibDir()
+	}
+	if paths.Exists(filepath.Join(lib, "ccmorph.sh")) {
+		return lib, true
+	}
+	if explicit {
+		fmt.Fprintln(errw, "ccmorph: CCMORPH_LIB_DIR is set but has no readable ccmorph.sh")
+	} else {
+		fmt.Fprintln(errw, "ccmorph: cannot find ccmorph.sh near this command")
+	}
+	fmt.Fprintln(errw, "  looked in: "+lib)
+	fmt.Fprintln(errw, "  Set CCMORPH_LIB_DIR to the directory holding ccmorph.sh.")
+	return "", false
+}
+
+// loadLocal applies the host's local.sh: NAME=value lines, optionally behind
+// `export`. It is read, never run, and applied whole or not at all: when any
+// line is one only a shell could evaluate (a command, control flow, `$(...)`,
+// `${NAME:-x}`, a backslash), every such line is named on errw and nothing is
+// applied, since the assignments around it may depend on it. Values follow
+// the shell's quoting: single quotes are literal, double quotes and bare words
+// expand $NAME and ${NAME}, and a bare word drops a trailing # comment and
+// expands a leading ~. As in a shell, `export NAME=` and a NAME already in the
+// environment reach the process, and so do ccmorph's own CCMORPH_* opt-ins,
+// which the library always read unexported; any other plain NAME= only feeds
+// later lines.
+// The state root and the install are fixed before local.sh is read, so it
+// cannot move them.
+func loadLocal(path string, errw io.Writer) {
+	b, err := os.ReadFile(path)
+	if err != nil {
+		return
+	}
+	type set struct {
+		name, val string
+		export    bool
+	}
+	var sets []set
+	local := map[string]string{}
+	lookup := func(k string) (string, bool) {
+		if v, ok := local[k]; ok {
+			return v, true
+		}
+		return os.LookupEnv(k)
+	}
+	bad := false
+	for i, line := range strings.Split(string(b), "\n") {
+		s := strings.TrimSpace(line)
+		if s == "" || s[0] == '#' {
+			continue
+		}
+		export := false
+		if rest, ok := strings.CutPrefix(s, "export"); ok && rest != "" && (rest[0] == ' ' || rest[0] == '\t') {
+			s, export = strings.TrimSpace(rest), true
+		}
+		name, raw, ok := strings.Cut(s, "=")
+		val, valid := localValue(raw, lookup)
+		if !ok || !util.IsEnvName(name) || !valid || name == "CCMORPH_STATE_DIR" || name == "CCMORPH_LIB_DIR" {
+			fmt.Fprintf(errw, "ccmorph: %s:%d is not a NAME=value line ccmorph can apply\n", path, i+1)
+			bad = true
+			continue
+		}
+		_, inEnv := os.LookupEnv(name)
+		local[name] = val
+		sets = append(sets, set{name, val, export || inEnv || strings.HasPrefix(name, "CCMORPH_")})
+	}
+	if bad {
+		fmt.Fprintf(errw, "ccmorph: %s not applied (it is read, not run); fix the lines above\n", path)
+		return
+	}
+	for _, v := range sets {
+		if v.export {
+			os.Setenv(v.name, v.val)
+		}
+	}
+}
+
+// localValue is one assignment's value, or false when only a shell could
+// evaluate it.
+func localValue(raw string, lookup func(string) (string, bool)) (string, bool) {
+	if len(raw) > 0 && raw[0] == '\'' {
+		end := strings.IndexByte(raw[1:], '\'')
+		if end < 0 || !commentOnly(raw[2+end:]) {
+			return "", false
+		}
+		return raw[1 : 1+end], true
+	}
+	if strings.ContainsAny(raw, "`\\") {
+		return "", false
+	}
+	if len(raw) > 0 && raw[0] == '"' {
+		end := strings.IndexByte(raw[1:], '"')
+		if end < 0 || !commentOnly(raw[2+end:]) {
+			return "", false
+		}
+		return expandLocal(raw[1:1+end], lookup)
+	}
+	if i := strings.Index(raw, " #"); i >= 0 {
+		raw = raw[:i]
+	}
+	raw = strings.TrimSpace(raw)
+	if strings.ContainsAny(raw, " \t;|&<>'\"(){}*?[]") && !plainBraces(raw) {
+		return "", false
+	}
+	if raw == "~" || strings.HasPrefix(raw, "~/") {
+		raw = paths.Home() + raw[1:]
+	}
+	return expandLocal(raw, lookup)
+}
+
+func commentOnly(tail string) bool {
+	tail = strings.TrimSpace(tail)
+	return tail == "" || tail[0] == '#'
+}
+
+// plainBraces reports whether every special character in a bare word is the
+// brace of a ${NAME} reference, which expandLocal checks.
+func plainBraces(raw string) bool {
+	return !strings.ContainsAny(strings.NewReplacer("${", "", "}", "").Replace(raw), " \t;|&<>'\"(){}*?[]")
+}
+
+// expandLocal expands $NAME and ${NAME}; any other $ form ($(...), ${NAME:-x},
+// $1, $?) needs a shell, so the value is refused rather than guessed.
+func expandLocal(s string, lookup func(string) (string, bool)) (string, bool) {
+	var out strings.Builder
+	for {
+		i := strings.IndexByte(s, '$')
+		if i < 0 {
+			out.WriteString(s)
+			return out.String(), true
+		}
+		out.WriteString(s[:i])
+		s = s[i+1:]
+		var name string
+		if strings.HasPrefix(s, "{") {
+			end := strings.IndexByte(s, '}')
+			if end < 0 {
+				return "", false
+			}
+			name, s = s[1:end], s[end+1:]
+		} else {
+			n := 0
+			for n < len(s) && util.IsEnvName(s[:n+1]) {
+				n++
+			}
+			name, s = s[:n], s[n:]
+		}
+		if !util.IsEnvName(name) {
+			return "", false
+		}
+		v, _ := lookup(name)
+		out.WriteString(v)
+	}
+}

@@ -16,7 +16,7 @@ import (
 )
 
 // Verb is `ccmorph-core cli <verb> [args]`: the `ccmorph` verbs that run in the
-// core. The zsh dispatcher has already secured the state dirs.
+// core. Entry, or the test library's dispatcher, calls it.
 func Verb(args []string) int {
 	l := fromEnv()
 	l.theme()

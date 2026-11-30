@@ -58,10 +58,10 @@ func runWithDeadline(parent context.Context, seconds float64, fn func(ctx contex
 	return false
 }
 
-// runZsh runs a zsh snippet that sources lib/ccmorph.sh; the whole process
-// group dies with the context, so a route that hangs cannot outlive its deadline.
-func runZsh(ctx context.Context, script string, args ...string) (stdout, stderr string, code int, err error) {
-	cmd := exec.CommandContext(ctx, "zsh", append([]string{"-c", script, "context-probe"}, args...)...)
+// runCcmorph runs the `ccmorph` command; the whole process group dies with
+// the context, so a route that hangs cannot outlive its deadline.
+func runCcmorph(ctx context.Context, args ...string) (stdout, stderr string, code int, err error) {
+	cmd := paths.Ccmorph(ctx, args...)
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
 	cmd.Cancel = func() error { return syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL) }
 	cmd.WaitDelay = time.Second
@@ -83,7 +83,7 @@ var ccmorphEnv = func(ctx context.Context, profile string) (map[string]string, e
 	// Starting a provider bridge is not a local read.
 	cctx, cancel := context.WithTimeout(ctx, 180*time.Second)
 	defer cancel()
-	out, errOut, code, err := runZsh(cctx, `source "$1" && ccmorph _route_env "$2"`, paths.Script(), profile)
+	out, errOut, code, err := runCcmorph(cctx, "_route_env", profile)
 	check(ctx)
 	if err != nil || cctx.Err() != nil {
 		if cctx.Err() != nil {
@@ -120,7 +120,7 @@ var routeStop = func(ctx context.Context, handle string) {
 	}
 	cctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 30*time.Second)
 	defer cancel()
-	runZsh(cctx, `source "$1" && ccmorph _route_stop "$2"`, paths.Script(), handle)
+	runCcmorph(cctx, "_route_stop", handle)
 	check(ctx)
 }
 

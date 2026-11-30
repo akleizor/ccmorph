@@ -5,6 +5,14 @@
 > predecessor — so a reader following an old entry types the command that exists
 > today. The former spelling still dispatches, undocumented.
 
+## Unreleased
+
+### Changed
+
+- `ccmorph` is now the Go binary itself (`bin/ccmorph` links to `libexec/ccmorph-core`), so running it needs no zsh. The adapter, the context probe and the Remote Control add-on call it directly instead of through `zsh -c 'source ccmorph.sh'`. Only `install.sh` still needs zsh.
+- `local.sh` is read, not run: `NAME=value` lines (optionally behind `export`, quoted as in a shell) are applied; if any line needs a shell (`$(...)`, `if`, `${NAME:-x}`), it is named and the file is not applied. `CCMORPH_*` opt-ins and `export`ed names reach ccmorph; other plain names only feed later lines. The only documented opt-in, `CCMORPH_PRELAUNCH`, is an assignment, so it keeps working.
+- `doctor` no longer reports a zsh version.
+
 ## v0.5.44 — 2026-11-30
 
 ### Fixed

@@ -39,11 +39,11 @@ type launcher struct {
 
 	red, yellow, bold, dim, accent, cyan, reset string
 
-	memo                map[string]string
-	storeReads          map[string]*storeMemo // one profile's store, parsed once per command (#478)
-	confReads           map[string]*confMemo  // one profile's conf, parsed once per command (GH-561)
-	version, zshVersion string
-	migrated            bool
+	memo       map[string]string
+	storeReads map[string]*storeMemo // one profile's store, parsed once per command (#478)
+	confReads  map[string]*confMemo  // one profile's conf, parsed once per command (GH-561)
+	version    string
+	migrated   bool
 
 	adapterPID              int
 	sharedAdapter           *util.SharedAdapter
@@ -86,8 +86,9 @@ type relayNext struct {
 	crossed, fresh   bool
 }
 
-// Main runs one `ccmorph run`: the zsh wrapper exports the paths and env-key
-// lists it owns as _CCMORPH_* and the run's own state as _CCMORPH_LAUNCH_*.
+// Main runs one `ccmorph run`. Paths and env-key lists come from _CCMORPH_*
+// when a caller exported them, else from defaults; the run's own state is
+// _CCMORPH_LAUNCH_*.
 func Main(args []string) int {
 	l := fromEnv()
 	l.theme()
@@ -170,7 +171,6 @@ func fromEnv() *launcher {
 	l.backend, l.mapping = profile.BackendEnv, profile.MappingEnv
 	l.notice = get("_CCMORPH_NOTICE")
 	l.version = get("_CCMORPH_VERSION")
-	l.zshVersion = get("_CCMORPH_ZSH_VERSION")
 	l.defaultPaths()
 	l.launcherPID, _ = strconv.Atoi(get("_CCMORPH_LAUNCHER_PID"))
 	if l.launcherPID <= 0 {
@@ -195,6 +195,14 @@ func (l *launcher) defaultPaths() {
 	home := paths.Home() // $HOME, else the account's own, re-exported for every later reader
 	if l.dir == "" {
 		l.dir = paths.ProfileRoot()
+	}
+	if l.libexec == "" && l.libDir == "" {
+		// An install named by CCMORPH_LIB_DIR keeps its own spelling of the
+		// path (Homebrew's opt/ link, which outlives an upgrade); the
+		// executable's resolved path would name the versioned Cellar.
+		if v := os.Getenv("CCMORPH_LIB_DIR"); v != "" {
+			l.libexec = filepath.Join(filepath.Dir(v), "libexec")
+		}
 	}
 	if l.libexec == "" {
 		if exe, err := os.Executable(); err == nil {

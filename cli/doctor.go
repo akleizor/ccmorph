@@ -120,9 +120,6 @@ func (l *launcher) doctorClaude() bool {
 func (l *launcher) doctorEnvironment() int {
 	failed := 0
 	l.status("OK", "ccmorph: "+l.version)
-	if v := l.zshVersion; v != "" {
-		l.status("OK", "zsh: "+v)
-	}
 	if _, err := os.Lstat(filepath.Join(l.dir, "rc-hosts")); err == nil {
 		v, ok := util.RCInterpreter()
 		switch {

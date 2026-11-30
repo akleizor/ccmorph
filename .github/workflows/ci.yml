@@ -35,7 +35,7 @@ jobs:
       - run: sudo apt-get -o Acquire::Retries=3 -o Acquire::http::Timeout=30 update && sudo apt-get install -y zsh
       - name: parse every zsh file
         run: |
-          for f in bin/ccmorph lib/ccmorph.sh lib/ccmorph-*.zsh install.sh \
+          for f in lib/ccmorph.sh lib/ccmorph-*.zsh install.sh \
                    tests/ccmorph_test.zsh tests/install_test.zsh; do
             # Bare, not `zsh -n "$f" && echo ok`: under Actions' default
             # bash -e a command followed by && is errexit-exempt, so a
@@ -47,14 +47,13 @@ jobs:
         run: |
           python3 -m py_compile tests/*.py addons/remote-control/ccmorph-rc addons/remote-control/ccmorph-rc-hosts
       - name: shebangs must find their interpreter via env
-        # #!/bin/zsh does not exist where zsh lives in /usr/bin, and both of these
-        # run DIRECTLY as executables — install.sh puts `ccmorph` on PATH — so
-        # their shebangs are load-bearing on any machine that is not macOS.
+        # #!/bin/zsh does not exist where zsh lives in /usr/bin, and install.sh
+        # runs DIRECTLY as an executable, so its shebang is load-bearing on any
+        # machine that is not macOS. bin/ccmorph is a link to the core.
         run: |
-          for f in bin/ccmorph install.sh; do
-            head -1 "$f" | grep -qx '#!/usr/bin/env zsh' \
-              || { echo "$f: shebang must be '#!/usr/bin/env zsh'"; exit 1; }
-          done
+          head -1 install.sh | grep -qx '#!/usr/bin/env zsh' \
+            || { echo "install.sh: shebang must be '#!/usr/bin/env zsh'"; exit 1; }
+          test "$(readlink bin/ccmorph)" = ../libexec/ccmorph-core
 
   test:
     strategy:
