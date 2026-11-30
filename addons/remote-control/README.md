@@ -74,13 +74,15 @@ server answers three times without ever starting it is parked until its next mes
 until it is opened) instead of being handed back every ten minutes, and the supervisor
 keeps that count in memory, so a restart starts it over. An idle session with no
 event for `park_hours` (default 6, `park_hours=0` disables idle parking) is parked: the worker and
-its observed descendants stop to free memory, and its next message wakes it within ~20s.
-Even with parking off, the supervisor starts cleaning up a dead worker's observed descendants
-on its next successful process scan (normally within about 10 seconds). It never targets a process
-that detached before its parentage was observed, even if it forks and reparents during parking.
+its observed descendants are frozen and then killed without running shutdown handlers, and
+its next message wakes it within ~20s. Even with parking off, the supervisor starts the same
+cleanup for a dead worker's observed descendants at its next successful scan (normally within
+about 10 seconds). It never targets a process whose ancestry was not observed, including one
+that forked and reparented between scans before an unexpected worker death.
 After deployment, run `python3 scripts/check-rc-orphans.py` from the checkout on the RC host
 as the account running the supervisor. This read-only check reports possible orphaned
 `npm run dev` and Vite processes for manual inspection; it does not claim or stop them.
+An operator must verify and stop any tree that was already orphaned before deployment.
 An archived session's kept worktree is removed
 after `idle_days` (unarchiving still resumes it), and the session itself is deleted
 after `purge_days` (default 7); either step skips a worktree holding uncommitted or

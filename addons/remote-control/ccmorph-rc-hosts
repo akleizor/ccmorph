@@ -236,7 +236,7 @@ def proc_started(pid):
 
 def proc_census():
     """Every process the kernel census can see, as one list of rows —
-    {"pid", "ppid", "start", "zombie"} — from ONE core call (rc-proc-census:
+    {"pid", "ppid", "start", "zombie", "stopped"} — from ONE core call (rc-proc-census:
     kern.proc.all on macOS, one stat record per numeric /proc entry on Linux,
     and nobody's argv). A row's "start" is the same mark proc_started() answers
     for that pid, and "zombie" that the process exited and only waits to be
@@ -249,7 +249,8 @@ def proc_census():
         if not out:
             return None
         rows = [{"pid": int(r["pid"]), "ppid": int(r["ppid"]),
-                 "start": str(r["start"]), "zombie": bool(r["zombie"])}
+                 "start": str(r["start"]), "zombie": bool(r["zombie"]),
+                 "stopped": bool(r.get("stopped", False))}
                 for r in json.loads(out)]
     except (CoreUnavailable, ValueError, TypeError, KeyError):
         return None
@@ -334,7 +335,7 @@ REHAND_NOT_HELD = 3   # ccmorph-rc's REHAND_NOT_HELD (kept equal by tests/rc_hos
 GRACE_INTERRUPT = 12   # seconds for a host to deregister and exit on SIGINT
 GRACE_TERM = 5         # seconds more before SIGKILL, if the interrupt was ignored
 STOP_POLL = 0.1        # seconds between liveness probes while a stop waits for its pid
-TREE_GRACE = GRACE_TERM   # seconds to confirm exit after each signal round
+TREE_GRACE = GRACE_TERM   # seconds per freeze or exit confirmation round
 TREE_POLL = 0.5        # seconds between censuses while a park waits for its tree (one core call per look)
 TREE_EVERY = 10        # steady-state seconds between worktree process censuses
 IDLE_CHECK = 600
@@ -1903,7 +1904,6 @@ class Tree:
         self.folder, self.sid, self.pid, self.start = folder, sid, pid, start
         self.members = {pid: start}      # proven members: pid -> its start token
         self.ending = False              # the worker identity is proved ended: cleanup latched
-        self.term_at: "float | None" = None   # last TERM round, on the supervisor's clock
         self.kill_at: "float | None" = None   # last KILL round
         self.said = False                # the unconfirmed-stop line is logged once per episode
 
@@ -1954,7 +1954,10 @@ class TreeWatch:
             return "unknown"                 # never a signal target, never a verdict
         row = rows.get(pid)
         if row is None:
-            return "ended" if probe(pid) == "gone" else "unknown"
+            try:
+                return "ended" if probe(pid) == "gone" else "unknown"
+            except CoreUnavailable:
+                return "unknown"
         if not row["start"]:
             return "unknown"
         if row["start"] != token:
@@ -1975,9 +1978,9 @@ class TreeWatch:
             return
         if (rows.get(pid) or {}).get("zombie"):
             return
-        if proc_started(pid) != token:
-            return                           # recycled, replaced, unreadable or gone
         try:
+            if proc_started(pid) != token:
+                return                       # recycled, replaced, unreadable or gone
             os.kill(pid, sig)
         except OSError:                      # gone between the read and the kill, or not ours
             pass
@@ -2167,11 +2170,7 @@ class TreeWatch:
                 self._refresh(tree, rows)
 
     def _advance(self, rows: "dict[int, dict]", now: float) -> None:
-        """Move every latched tree one step, on the supervisor's clock and with
-        no sleep of its own: retire what settled, TERM the live members once,
-        KILL the survivors past the grace, and past a second grace report the
-        tree once and keep working on it. A tree retires only when every
-        recorded process settled -- unknown is not settled."""
+        """Confirm exits and retry unresolved trees at most once per grace."""
         for key, tree in list(self.trees.items()):
             if not tree.ending:
                 continue
@@ -2183,24 +2182,16 @@ class TreeWatch:
                 log(f"{tree.folder}: {tree.sid}: worker gone; the tree it owned is stopped "
                     f"({len(states)} process(es) followed)")
                 continue
-            alive = {p: tree.members[p] for p, s in states.items() if s == "alive"}
-            if tree.term_at is None:
-                tree.term_at = now
-                for p in sorted(alive):
-                    self._signal(rows, p, alive[p], signal.SIGTERM)
-            elif tree.kill_at is None and now - tree.term_at >= TREE_GRACE:
-                tree.kill_at = now           # one KILL round per grace, never a KILL per tick
-                for p in sorted(alive):
-                    self._signal(rows, p, alive[p], signal.SIGKILL)
-            elif tree.kill_at is not None and now - tree.kill_at >= TREE_GRACE:
-                if not tree.said:            # the unresolved tree is reported once, not per tick
+            if tree.kill_at is not None:
+                if now - tree.kill_at < TREE_GRACE:
+                    continue
+                if not tree.said:
                     tree.said = True
-                    left = sorted(p for p, s in states.items() if s != "ended")
+                    left = sorted(p for p, state in states.items() if state != "ended")
                     log(f"{tree.folder}: {tree.sid}: stop unconfirmed; still unaccounted: {left}; "
                         "retrying each grace")
-                tree.kill_at = now
-                for p in sorted(alive):
-                    self._signal(rows, p, alive[p], signal.SIGKILL)
+            self._freeze_and_kill(tree, rows)
+            tree.kill_at = now
 
     # -- the park, which waits ---------------------------------------------------
 
@@ -2225,44 +2216,75 @@ class TreeWatch:
         rows = self._rows(census)
         if self._settle(rows, tree.pid, tree.start) != "alive":
             return None                      # loss cleanup is not a successful idle park
-        if proc_started(tree.pid) != tree.start:
+        try:
+            if proc_started(tree.pid) != tree.start:
+                return None
+        except CoreUnavailable:
             return None
-        tree.ending = True                   # later ticks clean up, never re-park
-        if self._round(tree, signal.SIGTERM, rows):
-            self.trees.pop(tree.key, None)
-            return True
-        tree.term_at = now
-        if self._round(tree, signal.SIGKILL):
-            self.trees.pop(tree.key, None)
-            return True
-        tree.kill_at = now                   # observe() retries the unconfirmed tree
-        return False
-
-    def _round(self, tree: Tree, sig, first_rows: "dict[int, dict] | None" = None) -> bool:
-        """One signal round: a fresh census, expand to every newly observed
-        descendant, signal each still-alive member only after re-reading its
-        identity, then poll (census per look, bounded by TREE_GRACE) until every
-        member settled. Returns whether they all did."""
-        sent = set()
-        for i in range(int(TREE_GRACE / TREE_POLL) + 2):
-            if i > 1:
-                time.sleep(TREE_POLL)
-            rows = first_rows if i == 0 else None
-            if rows is None:
+        tree.ending = True
+        for _ in range(2):
+            self._freeze_and_kill(tree, rows)
+            tree.kill_at = now
+            for i in range(int(TREE_GRACE / TREE_POLL) + 1):
+                if i:
+                    time.sleep(TREE_POLL)
                 census = proc_census()
                 if census is None:
-                    continue                 # an unread census proves nothing
+                    continue
                 rows = self._rows(census)
-            self._refresh(tree, rows)
-            states = {p: self._settle(rows, p, tok) for p, tok in tree.members.items()}
-            if all(s == "ended" for s in states.values()):
-                return True
-            alive = {p: tree.members[p] for p, s in states.items() if s == "alive"}
-            for p, token in sorted(alive.items()):
-                if (p, token) not in sent:
-                    self._signal(rows, p, token, sig)
-                    sent.add((p, token))
+                self._refresh(tree, rows)
+                if all(self._settle(rows, p, token) == "ended" for p, token in tree.members.items()):
+                    self.trees.pop(tree.key, None)
+                    return True
         return False
+
+    def _freeze_and_kill(self, tree: Tree, rows: "dict[int, dict]") -> None:
+        """Freeze observed ancestry before KILL, which runs no shutdown handler.
+
+        Keep the last live evidence for each STOP target even if later reads are
+        incomplete. Always attempt KILL in this call; each signal independently
+        rechecks the identity. A failed read or signal never confirms an exit.
+        """
+        sent = set()
+        targets = {}
+        stable = False
+        try:
+            for i in range(int(TREE_GRACE / TREE_POLL) + 2):
+                if i:
+                    if i > 1:
+                        time.sleep(TREE_POLL)
+                    census = proc_census()
+                    if census is None:
+                        stable = False
+                        continue
+                    rows = self._rows(census)
+                before = set(tree.members)
+                self._refresh(tree, rows)
+                running = False
+                unknown = False
+                for pid, token in sorted(tree.members.items()):
+                    key = (pid, token)
+                    state = self._settle(rows, pid, token)
+                    if state == "ended":
+                        targets.pop(key, None)
+                    elif state == "unknown":
+                        unknown = True
+                    else:
+                        targets[key] = rows[pid]
+                        if not rows[pid].get("stopped"):
+                            running = True
+                            if key not in sent:
+                                sent.add(key)
+                                self._signal(rows, pid, token, signal.SIGSTOP)
+                # A census can enumerate PIDs before reading their states. Check
+                # membership again after observing that all known members stopped.
+                closed = not running and not unknown and before == set(tree.members)
+                if i and stable and closed:
+                    break
+                stable = closed
+        finally:
+            for (pid, token), row in sorted(targets.items()):
+                self._signal({pid: row}, pid, token, signal.SIGKILL)
 
 
 def park_idle(folders: list[str], now: float, parked: dict[str, tuple], limit: float,
@@ -2273,7 +2295,8 @@ def park_idle(folders: list[str], now: float, parked: dict[str, tuple], limit: f
     input. Only an idle
     worker is parked: one running or waiting on a permission prompt keeps its process.
 
-    With a watcher, record a park only after every tracked identity has settled.
+    With a watcher, freeze and KILL the owned tree without running TERM handlers.
+    Record a park only after every tracked identity has settled.
     Unconfirmed stops stay with the watcher for retry. Ambiguous ownership never
     permits a bare-PID or group fallback. Without a watcher, only the worker's
     own PID receives TERM and must exit before parking is recorded.

@@ -2668,18 +2668,18 @@ def test_an_idle_session_parks_and_wakes_only_on_input(tmp_path, monkeypatch):
     tree = m.Tree(str(repo), "cse_01OLD", 41, "tok41")
     tree.members = {41: "tok41", 42: "tok42"}       # 42 was observed under 41
     watch.trees[tree.key] = tree
-    dead = set()
+    dead, stopped = set(), set()
     monkeypatch.setattr(m, "proc_argv", lambda pid: ["fixture"])
     monkeypatch.setattr(m, "proc_census", lambda: [
-        {"pid": 41, "ppid": 9, "start": "tok41", "zombie": 41 in dead},
-        {"pid": 42, "ppid": 41, "start": "tok42", "zombie": 42 in dead}])
+        {"pid": 41, "ppid": 9, "start": "tok41", "zombie": 41 in dead, "stopped": 41 in stopped},
+        {"pid": 42, "ppid": 41, "start": "tok42", "zombie": 42 in dead, "stopped": 42 in stopped}])
     monkeypatch.setattr(m, "proc_started", lambda pid: {41: "tok41", 42: "tok42"}.get(pid))
     monkeypatch.setattr(m, "probe", lambda pid: "gone" if pid in dead else "alive")
     killed2 = []
 
     def kill2(pid, sig):
         killed2.append((pid, sig))
-        dead.add(pid)
+        (stopped if sig == m.signal.SIGSTOP else dead).add(pid)
     monkeypatch.setattr(m.os, "kill", kill2)         # over the part-1 stub
     monkeypatch.setattr(m, "TREE_GRACE", 0.2)
     monkeypatch.setattr(m, "TREE_POLL", 0.05)
@@ -2689,7 +2689,7 @@ def test_an_idle_session_parks_and_wakes_only_on_input(tmp_path, monkeypatch):
     assert m.park_idle([str(repo)], now, parked2, 0, watch) == []
     assert killed2 == [] and parked2 == {}
     assert m.park_idle([str(repo)], now, parked2, m.park_hours("") * 3600, watch) == ["cse_01OLD"]
-    assert killed2 == [(41, m.signal.SIGTERM), (42, m.signal.SIGTERM)]   # the child too
+    assert killed2 == [(p, sig) for sig in (m.signal.SIGSTOP, m.signal.SIGKILL) for p in (41, 42)]
     assert list(parked2) == ["cse_01OLD"] and parked2["cse_01OLD"][0] == 5
     assert watch.trees == {}
     assert any("process and its tree ended" in line for line in logged)
@@ -6793,10 +6793,19 @@ def launch(spec):
                F_ROLE=spec["role"], F_NAME=spec["name"],
                F_ARGS=json.dumps(spec.get("args", [])),
                F_KIDS=json.dumps(spec.get("kids", [])),
-               F_IGN_TERM="1" if spec.get("ign") else "")
+               F_IGN_TERM="1" if spec.get("ign") else "",
+               F_FORK_ON_TERM=json.dumps(spec.get("fork_on_term")))
     kw = {"preexec_fn": os.setpgrp} if spec.get("pgrp") else {}
     return subprocess.Popen([spec["name"], me] + spec.get("args", []),
                             executable=PY, env=env, **kw)
+
+fork_spec = json.loads(os.environ.get("F_FORK_ON_TERM", "null"))
+if fork_spec:
+    def on_term(*_):
+        child = launch(fork_spec)
+        print(json.dumps({"role": "escapee", "pid": child.pid, "ppid": os.getpid()}), flush=True)
+        os._exit(0)
+    signal.signal(signal.SIGTERM, on_term)
 
 live = [launch(s) for s in kids]
 print(json.dumps({"role": os.environ["F_ROLE"], "pid": os.getpid(),
@@ -6837,7 +6846,7 @@ def _start_fixture(m, monkeypatch, tmp_path, specs):
     monkeypatch.setattr(m.shutil, "which",
                         lambda name, *a, **k: str(bin_ / "claude") if name == "claude" else None)
     env = dict(os.environ, F_ROLE="host", F_NAME=str(bin_ / "rc-host"), F_ARGS="[]",
-               F_KIDS=json.dumps(specs), F_IGN_TERM="", F_ME=str(script),
+               F_KIDS=json.dumps(specs), F_IGN_TERM="", F_FORK_ON_TERM="null", F_ME=str(script),
                F_PY=sys.executable)
     wrapper = subprocess.Popen([str(bin_ / "rc-host"), str(script)],
                                executable=sys.executable, env=env,
@@ -6949,7 +6958,7 @@ def test_park_idle_stops_the_owned_worktree_tree(tmp_path, monkeypatch):
             return {"data": active}
         monkeypatch.setattr(m, "api", api)
         monkeypatch.setattr(m, "account_token", lambda: "tok")
-        monkeypatch.setattr(m, "TREE_GRACE", 1.5)   # the TERM round must burn once for vite
+        monkeypatch.setattr(m, "TREE_GRACE", 1.5)   # bounded freeze and exit confirmation
         monkeypatch.setattr(m, "TREE_POLL", 0.1)
         logged = []
         monkeypatch.setattr(m, "log", logged.append)
@@ -7062,8 +7071,7 @@ def test_cycle_reaps_observed_orphans_after_worker_loss(tmp_path, monkeypatch):
             return k is not None and state.trees.trees[k].ending
         assert until(latched), "the worker's loss never latched cleanup"
         assert until(lambda: _ended(m, pids["npmdev"])), "the reparented child was never stopped"
-        assert m.probe(pids["vite"]) == "alive"     # it ignored TERM: its grace must still run
-        assert until(lambda: _ended(m, pids["vite"])), "the TERM-ignoring grandchild survived"
+        assert until(lambda: _ended(m, pids["vite"])), "the grandchild survived"
         assert until(lambda: not any(k[:3] == old for k in state.trees.trees)), \
             "the tree never retired"
         assert any("worker gone; the tree it owned is stopped" in line for line in logged)
@@ -7086,6 +7094,77 @@ def test_cycle_reaps_observed_orphans_after_worker_loss(tmp_path, monkeypatch):
         _fixture_stop(wrapper, seen + [lookalike.pid])
 
 
+def test_a_park_lets_no_member_fork_on_its_way_out(tmp_path, monkeypatch):
+    m = load()
+    monkeypatch.setattr(m, "TREE_EVERY", 0)
+    monkeypatch.setattr(m, "TREE_GRACE", 1.5)
+    monkeypatch.setattr(m, "TREE_POLL", 0.1)
+    worker = _session_spec(tmp_path, "cse_01OLD", kids=[
+        {"role": "npmdev", "name": str(tmp_path / "fixture-bin/npm"), "args": ["run", "dev"]}])
+    worker["fork_on_term"] = {"role": "escapee", "name": str(tmp_path / "fixture-bin/helper")}
+    wrapper, pids, seen = _start_fixture(m, monkeypatch, tmp_path, [
+        worker, _session_spec(tmp_path, "cse_01SIB", role="sibling")])
+    try:
+        assert wait_until(lambda: {"worker", "npmdev", "sibling"} <= pids.keys(), 10)
+        h = m.Host(str(tmp_path), "route")
+        h.proc = wrapper
+        watch = m.TreeWatch()
+        watch.observe({h.folder: h}, 100)
+        assert any({pids["worker"], pids["npmdev"]} <= t.members.keys() for t in watch.trees.values())
+        assert watch.park(h.folder, "cse_01OLD", 100) is True
+        assert not wait_until(lambda: "escapee" in pids, 1)
+        assert {pid for pid in seen if not _ended(m, pid)} == {wrapper.pid, pids["sibling"]}
+    finally:
+        _fixture_stop(wrapper, seen)
+
+
+@pytest.mark.parametrize("loss, report_stopped", [(False, True), (True, True), (False, False)],
+                         ids=["park", "loss", "unconfirmed-freeze"])
+def test_tree_cleanup_freezes_before_it_kills(monkeypatch, loss, report_stopped):
+    m = load()
+    watch = m.TreeWatch()
+    tree = m.Tree("/repo", "cse_01OLD", 41, "tok41")
+    watch.trees[tree.key] = tree
+    if loss:
+        tree.members[42] = "tok42"
+        tree.ending = True
+    stopped, dead, signals = set(), ({41} if loss else set()), []
+
+    def census():
+        return [{"pid": p, "ppid": p - 1, "start": f"tok{p}", "zombie": p in dead,
+                 "stopped": report_stopped and p in stopped}
+                for p in ([41, 42, 43] if 42 in stopped else [41, 42])]
+
+    def kill(pid, sig):
+        signals.append((pid, sig))
+        if sig == m.signal.SIGSTOP:
+            stopped.add(pid)
+        elif sig == m.signal.SIGKILL:
+            dead.add(pid)
+
+    monkeypatch.setattr(m, "proc_census", census)
+    monkeypatch.setattr(m, "proc_started", lambda pid: f"tok{pid}")
+    monkeypatch.setattr(m, "proc_argv", lambda pid: ["fixture"])
+    monkeypatch.setattr(m.os, "kill", kill)
+    monkeypatch.setattr(m, "TREE_GRACE", 0.1)
+    monkeypatch.setattr(m, "TREE_POLL", 0.02)
+    if loss:
+        watch.observe({}, 100)
+        assert tree.kill_at == 100
+    else:
+        assert watch.park("/repo", tree.sid, 100) is True
+    expected = [42, 43] if loss else [41, 42, 43]
+    assert signals == [(p, sig) for sig in (m.signal.SIGSTOP, m.signal.SIGKILL) for p in expected]
+
+
+def test_proc_census_preserves_stopped_and_defaults_missing_to_false(monkeypatch):
+    m = load()
+    row = {"pid": 41, "ppid": 9, "start": "token", "zombie": False}
+    monkeypatch.setattr(m, "core_line", lambda *a, **k: json.dumps([
+        row, {**row, "pid": 42, "stopped": True}]))
+    assert [r["stopped"] for r in m.proc_census()] == [False, True]
+
+
 def _park_fixture(m, monkeypatch, folder, members, alive_of, tokens):
     """A TreeWatch holding one live tree with `members` ({pid: token}), the
     census/proc_started/probe/os.kill reads answered from test tables, and a
@@ -7096,50 +7175,58 @@ def _park_fixture(m, monkeypatch, folder, members, alive_of, tokens):
     tree = m.Tree(folder, "cse_01OLD", tree_pid := next(iter(members)), tokens[tree_pid])
     tree.members = dict(members)
     watch.trees[tree.key] = tree
-    killed = []
+    killed, stopped = [], set()
     monkeypatch.setattr(m, "proc_census", lambda: [
         {"pid": p, "ppid": 9 if p == tree_pid else tree_pid, "start": tokens.get(p, ""),
-         "zombie": p in members and not alive_of(p)} for p in members])
+         "zombie": p in members and not alive_of(p), "stopped": p in stopped} for p in members])
     monkeypatch.setattr(m, "proc_started", lambda pid: tokens.get(pid))
     monkeypatch.setattr(m, "proc_argv", lambda pid: ["fixture"])
     monkeypatch.setattr(m, "probe", lambda pid: "alive" if alive_of(pid) else "gone")
-    monkeypatch.setattr(m.os, "kill", lambda pid, sig: killed.append((pid, sig)))
+    def kill(pid, sig):
+        killed.append((pid, sig))
+        if sig == m.signal.SIGSTOP:
+            stopped.add(pid)
+
+    monkeypatch.setattr(m.os, "kill", kill)
     logged = []
     monkeypatch.setattr(m, "log", logged.append)
     monkeypatch.setattr(m, "TREE_GRACE", 0.2)
     monkeypatch.setattr(m, "TREE_POLL", 0.05)
-    return watch, killed, logged
+    return watch, killed, logged, stopped
 
 
-def test_a_park_terms_a_descendant_first_seen_in_its_own_census(monkeypatch):
+def test_a_park_stops_a_descendant_first_seen_in_its_own_census(monkeypatch):
     m = load()
     tokens = {41: "tok41", 42: "tok42"}
     live = set(tokens)
-    watch, killed, _ = _park_fixture(m, monkeypatch, "/repo", {41: "tok41"},
+    watch, killed, _, stopped = _park_fixture(m, monkeypatch, "/repo", {41: "tok41"},
                                      live.__contains__, tokens)
     monkeypatch.setattr(m, "proc_census", lambda: [
-        {"pid": p, "ppid": p - 1, "start": tokens[p], "zombie": False} for p in sorted(live)])
+        {"pid": p, "ppid": p - 1, "start": tokens[p], "zombie": False, "stopped": p in stopped} for p in sorted(live)])
 
     def kill(pid, sig):
         killed.append((pid, sig))
-        live.remove(pid)
+        if sig == m.signal.SIGSTOP:
+            stopped.add(pid)
+        else:
+            live.remove(pid)
 
     monkeypatch.setattr(m.os, "kill", kill)
     assert watch.park("/repo", "cse_01OLD", 100) is True
-    assert (42, m.signal.SIGTERM) in killed
+    assert (42, m.signal.SIGSTOP) in killed and (42, m.signal.SIGKILL) in killed
 
 
 def test_a_latched_tree_owns_a_child_forked_after_the_latch(monkeypatch):
     m = load()
     tokens = {41: "tok41", 42: "tok42", 43: "tok43"}
-    watch, killed, _ = _park_fixture(m, monkeypatch, "/repo", {41: "tok41", 42: "tok42"},
+    watch, killed, _, stopped = _park_fixture(m, monkeypatch, "/repo", {41: "tok41", 42: "tok42"},
                                      lambda pid: pid != 41, tokens)
     tree = next(iter(watch.trees.values()))
     tree.ending = True
     monkeypatch.setattr(m, "proc_census", lambda: [
-        {"pid": p, "ppid": p - 1, "start": tok, "zombie": p == 41} for p, tok in tokens.items()])
+        {"pid": p, "ppid": p - 1, "start": tok, "zombie": p == 41, "stopped": p in stopped} for p, tok in tokens.items()])
     watch.observe({}, 100)
-    assert (43, m.signal.SIGTERM) in killed
+    assert (43, m.signal.SIGSTOP) in killed and (43, m.signal.SIGKILL) in killed
     assert tree.members[43] == "tok43"
 
 
@@ -7159,15 +7246,18 @@ def test_a_worker_does_not_own_another_worker_below_it(monkeypatch, known):
     monkeypatch.setattr(m, "proc_census", lambda: list(rows.values()))
     monkeypatch.setattr(m, "proc_started", lambda pid: f"tok{pid}")
     monkeypatch.setattr(m, "probe", lambda pid: "gone" if pid not in rows else "alive")
-    killed = []
+    killed, stopped = [], set()
 
     def kill(pid, sig):
         killed.append((pid, sig))
-        del rows[pid]
+        if sig == m.signal.SIGSTOP:
+            rows[pid]["stopped"] = True
+        else:
+            del rows[pid]
 
     monkeypatch.setattr(m.os, "kill", kill)
     assert watch.park("/repo", parent.sid, 100) is True
-    assert killed == [(41, m.signal.SIGTERM)]
+    assert killed == [(41, m.signal.SIGSTOP), (41, m.signal.SIGKILL)]
     assert set(rows) == {42, 43}
 
 
@@ -7191,6 +7281,7 @@ def test_the_tree_census_is_throttled_unless_a_tree_is_ending(monkeypatch):
     watch.observe({}, 100 + m.TREE_EVERY)
     assert len(calls) == 2
     tree.ending = True
+    tree.kill_at = 100 + m.TREE_EVERY  # confirmation tick, not a new freeze round
     watch.observe({}, 100 + m.TREE_EVERY + 0.5)
     assert len(calls) == 3
 
@@ -7232,7 +7323,7 @@ def test_a_park_that_cannot_confirm_the_tree_stop_does_not_park(tmp_path, monkey
     m = load()
     monkeypatch.setattr(m, "TREE_EVERY", 0)
     folder = str(tmp_path / "repo")
-    watch, killed, logged = _park_fixture(
+    watch, killed, logged, _ = _park_fixture(
         m, monkeypatch, folder, {41: "tA", 42: "tB"}, lambda pid: True,
         {41: "tA", 42: "tB"})
     now = 100_000.0
@@ -7246,13 +7337,12 @@ def test_a_park_that_cannot_confirm_the_tree_stop_does_not_park(tmp_path, monkey
     parked = {}
     assert m.park_idle([folder], now, parked, 3600, watch) == []
     assert parked == {}                                   # never parked on an unconfirmed stop
-    assert sorted({sig for _, sig in killed}) == sorted([m.signal.SIGTERM, m.signal.SIGKILL])
+    assert sorted({sig for _, sig in killed}) == sorted([m.signal.SIGSTOP, m.signal.SIGKILL])
     assert {p for p, _ in killed} == {41, 42}
     assert any("tree stop unconfirmed" in line and "not parked" in line for line in logged)
     assert m.park_idle([folder], now + 1, parked, 3600, watch) == []   # never re-parked
     assert sum("unconfirmed" in line for line in logged) == 1          # nor re-logged
-    # the supervisor's next ticks: TERM was tried, the grace passed — one KILL round,
-    # then the once-per-episode report, and the tree is kept, not quietly dropped.
+    # The supervisor retries KILL, reports unresolved identities once and keeps the tree.
     watch.observe({}, now + 0.5)
     assert watch.trees and next(iter(watch.trees.values())).kill_at is not None
     watch.observe({}, now + 1.0)
@@ -7264,7 +7354,7 @@ def test_a_park_that_cannot_confirm_the_tree_stop_does_not_park(tmp_path, monkey
 @pytest.mark.parametrize("unread", [False, True])
 def test_stale_or_unread_worker_ownership_does_not_park(monkeypatch, unread):
     m = load()
-    watch, killed, _ = _park_fixture(m, monkeypatch, "/repo", {41: "tok41"},
+    watch, killed, _, _ = _park_fixture(m, monkeypatch, "/repo", {41: "tok41"},
                                       lambda pid: False, {41: "tok41"})
     monkeypatch.setattr(m, "proc_census", lambda: None if unread else [
         {"pid": 41, "ppid": 9, "start": "replacement", "zombie": False}])
@@ -7351,7 +7441,7 @@ def test_the_watcher_only_signals_an_identity_it_just_read(monkeypatch):
 def test_an_unread_census_never_settles_and_the_next_healthy_one_advances(tmp_path, monkeypatch):
     """One tick's census failing owns nothing and settles nothing: no signal, no
     latch, no retire. The next healthy census takes the cleanup from there —
-    TERM, one KILL round a grace later, the unconfirmed report once, and the
+    STOP and KILL, then another KILL round a grace later, the unconfirmed report once, and the
     tree retired only when the last identity actually settled."""
     m = load()
     monkeypatch.setattr(m, "TREE_EVERY", 0)
@@ -7369,7 +7459,8 @@ def test_an_unread_census_never_settles_and_the_next_healthy_one_advances(tmp_pa
         if reads[0] == "gone":
             rows = [{"pid": 10, "ppid": 1, "start": "other", "zombie": False}]
         else:
-            rows = [{"pid": 42, "ppid": 41, "start": "tB", "zombie": False}]
+            rows = [{"pid": 42, "ppid": 41, "start": "tB", "zombie": False,
+                     "stopped": (42, m.signal.SIGSTOP) in killed}]
         return subprocess.CompletedProcess(cmd, 0, stdout=json.dumps(rows).encode())
 
     killed, now = [], 1000.0
@@ -7384,11 +7475,11 @@ def test_an_unread_census_never_settles_and_the_next_healthy_one_advances(tmp_pa
     watch.observe({}, now)                             # unread census: the tree stands as it was
     assert killed == [] and not tree.ending and watch.trees
     reads[0] = "ok"
-    watch.observe({}, now + 1)                         # healthy: the loss latches and TERM goes
-    assert tree.ending and killed == [(42, m.signal.SIGTERM)]
+    watch.observe({}, now + 1)                         # healthy: the loss latches and cleanup starts
+    assert tree.ending and killed == [(42, m.signal.SIGSTOP), (42, m.signal.SIGKILL)]
     watch.observe({}, now + 1.2)                       # one KILL round, on the next grace
-    assert killed == [(42, m.signal.SIGTERM), (42, m.signal.SIGKILL)]
-    assert not any("still unaccounted" in line for line in logged)
+    assert killed == [(42, m.signal.SIGSTOP), (42, m.signal.SIGKILL), (42, m.signal.SIGKILL)]
+    assert sum("still unaccounted" in line for line in logged) == 1
     watch.observe({}, now + 2.0)                       # and the survivor is reported, once
     assert sum("stop unaccounted" in line or "still unaccounted" in line
                for line in logged) == 1
@@ -7410,7 +7501,8 @@ def test_a_recycled_pid_and_a_zombie_settle_without_a_signal(monkeypatch):
     killed = []
     monkeypatch.setattr(m.os, "kill", lambda pid, sig: killed.append((pid, sig)))
     monkeypatch.setattr(m, "TREE_GRACE", 0.1)
-    # reuse before TERM: 41's row carries a different mark; 42 is live for the TERM
+    monkeypatch.setattr(m, "TREE_POLL", 0.02)
+    # 41 was reused before STOP; 42 will be reused before KILL.
     tree = m.Tree("/r", "cse_01OLD", 41, "tOld")
     tree.ending = True
     tree.members = {41: "tOld", 42: "tB"}
@@ -7422,15 +7514,15 @@ def test_a_recycled_pid_and_a_zombie_settle_without_a_signal(monkeypatch):
                       {"pid": 42, "ppid": 41, "start": "tAlsoReused", "zombie": False}]}
     reads = [rows["pid41"]]
     monkeypatch.setattr(m, "proc_census", lambda: reads[0])
-    monkeypatch.setattr(m, "proc_started", lambda pid: {41: "tReused", 42: "tB"}.get(pid))
+    monkeypatch.setattr(m, "proc_started", lambda pid: "tB" if pid == 42 and not killed else "replacement")
     monkeypatch.setattr(m, "probe", lambda pid: "alive")
     monkeypatch.setattr(m, "log", lambda *_: None)
-    watch._advance(watch._rows(reads[0]), 10.0)         # TERM round: only 42, and only once
-    assert killed == [(42, m.signal.SIGTERM)]
+    watch._advance(watch._rows(reads[0]), 10.0)         # Only the original 42 receives STOP.
+    assert killed == [(42, m.signal.SIGSTOP)]
     reads[0] = rows["pid42"]
     monkeypatch.setattr(m, "proc_started", lambda pid: {41: "tReused", 42: "tReu2"}.get(pid))
     watch._advance(watch._rows(reads[0]), 11.0)         # all settled: retired, KILL owed to none
-    assert killed == [(42, m.signal.SIGTERM)] and watch.trees == {}
+    assert killed == [(42, m.signal.SIGSTOP)] and watch.trees == {}
     # a zombie settles: nothing to signal and nothing to wait for
     watch2 = m.TreeWatch()
     t2 = m.Tree("/r", "cse_01OLD", 43, "tZ")
@@ -7438,7 +7530,7 @@ def test_a_recycled_pid_and_a_zombie_settle_without_a_signal(monkeypatch):
     watch2.trees[t2.key] = t2
     zrows = [{"pid": 43, "ppid": 9, "start": "tZ", "zombie": True}]
     watch2._advance(watch2._rows(zrows), 10.0)
-    assert watch2.trees == {} and killed == [(42, m.signal.SIGTERM)]   # no signal was spent
+    assert watch2.trees == {} and killed == [(42, m.signal.SIGSTOP)]   # no signal was spent
     # an unknown (no row, probe cannot name it) never retires and is never signalled
     watch3 = m.TreeWatch()
     t3 = m.Tree("/r", "cse_01OLD", 44, "tU")
@@ -7451,7 +7543,7 @@ def test_a_recycled_pid_and_a_zombie_settle_without_a_signal(monkeypatch):
     monkeypatch.setattr(m, "probe", lambda pid: "unknown")
     for step in range(4):
         watch3._advance({}, 10.0 + step)
-    assert watch3.trees and killed == [(42, m.signal.SIGTERM)]
+    assert watch3.trees and killed == [(42, m.signal.SIGSTOP)]
     assert sum("still unaccounted: [44]" in line for line in logged) == 1
 
 
