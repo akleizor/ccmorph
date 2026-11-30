@@ -1287,7 +1287,8 @@ LIST_MEDIA = 128                  # bytes of its media type the diagnostic quote
 
 
 class MalformedSessionList(ValueError):
-    """A Code Sessions list answer that is not JSON.
+    """A Code Sessions list answer that is not JSON, or whose `data` is
+    present but not a list of session objects (issue #1132).
 
     The one line naming the responder is written where the answer is read, so
     each caller returns its ordinary failure value without a second, vaguer
@@ -1406,8 +1407,11 @@ def list_page(path: str, token: str, status: int | None, headers, data: bytes) -
     Blank bytes, a JSON syntax error, bytes that are not UTF-8, the decoder's
     NaN/Infinity extensions and any JSON that is not an object are the
     malformed cases: each is reported once and raised as MalformedSessionList.
-    A page's own fields are not schema-checked here -- a missing or mistyped
-    `data` stays `sessions()`' problem, exactly as before.
+    A page's own fields are not schema-checked here except `data`: absent or
+    null means an empty page, but a `data` that is present and is not a list
+    of objects is the same malformed case -- iterating such rows raises a
+    TypeError/AttributeError that is in no caller's catch, taking the poll,
+    the supervisor and the hosted sessions down with it (issue #1132).
     """
     if data:
         try:
@@ -1416,7 +1420,10 @@ def list_page(path: str, token: str, status: int | None, headers, data: bytes) -
             pass
         else:
             if isinstance(page, dict):
-                return page
+                rows = page.get("data")
+                if rows is None or (isinstance(rows, list)
+                                    and all(isinstance(row, dict) for row in rows)):
+                    return page
     report_malformed(path, token, status, headers, data)
     raise MalformedSessionList(status)
 
