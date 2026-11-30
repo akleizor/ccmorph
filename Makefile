@@ -31,12 +31,15 @@ override MAIN_COMMIT := $(call exact_commit,$(MAIN_REF))
 DIST := dist
 TARBALL := $(DIST)/ccmorph-$(TAG).tar.gz
 
-.PHONY: help shim test test-go gate gate-launch gate-install gate-configure gate-py check-psgrace check-arch check-version tag-on-main dist release clean
+.PHONY: help shim test test-go test-file verify gate gate-launch gate-install gate-configure gate-py check-psgrace boundaries check-version tag-on-main dist release clean
 
 help:
 	@echo "ccmorph $(VERSION)"
 	@echo "  make shim           build libexec/ccmorph-core (needs Go)"
 	@echo "  make test           run every suite"
+	@echo "  make test-file FILES=...  run the named python test files"
+	@echo "  make verify         drive every gate feature of verify-ccmorph"
+	@echo "  make boundaries     check the Go import boundaries"
 	@echo "  make check-version  version, changelog and tag must agree"
 	@echo "  make release        verify, then build $(TARBALL) + the stable ccmorph.tar.gz"
 
@@ -114,7 +117,7 @@ test-go:
 # The Hive's gate on every landing, and what `make test` runs. Each suite works in
 # its own scratch homes and mostly waits on process spawns, so they overlap: 185 s
 # one after another, about a minute at once on a quiet host. Never chain them.
-gate: shim check-psgrace check-arch
+gate: shim check-psgrace boundaries
 	@$(MAKE) -j5 gate-launch gate-install gate-configure gate-py test-go
 
 gate-launch:
@@ -129,11 +132,20 @@ gate-configure:
 gate-py:
 	@CCMORPH_LIB_DIR="$$PWD/lib" uv run python -m pytest tests/ -q
 
+# The named python test files only, with gate-py's runner: test-guard runs a change's own tests through this.
+test-file:
+	@CCMORPH_LIB_DIR="$$PWD/lib" uv run python -m pytest -q $(FILES)
+
+# The real CLI, feature by feature, in disposable homes (.agents/skills/verify-ccmorph): every gate feature.
+# Evidence lands in .verify/<UTC stamp>/.
+verify: shim
+	@.agents/skills/verify-ccmorph/bin/verify-ccmorph all
+
 # Import boundaries (.go-arch-lint.yml, docs/ARCHITECTURE.md "Import boundaries"): a package imports only
 # the tiers below it, and nothing below the gateway tier imports quirks or adapter. A violation prints the
 # component and the import. The tool is pinned and run by version, so the module's go.mod gains nothing.
 GO_ARCH_LINT := github.com/fe3dback/go-arch-lint@v1.19.3
-check-arch:
+boundaries:
 	@go run $(GO_ARCH_LINT) check || { echo "ERROR: an import crosses a boundary in .go-arch-lint.yml. Fix: import from the tier below, or move the code; see docs/ARCHITECTURE.md \"Import boundaries\"."; exit 1; }
 
 # Only the body of psOutput owns the ps spawn and pipe grace (#1064/#1072).

@@ -80,6 +80,8 @@ dist/
 # libexec/ holds only build output (`make shim`, `make dist`); a stray binary here once shipped in v0.4.0.
 /libexec/*
 !/libexec/.gitkeep
+# verify-ccmorph's evidence (`make verify`, the merge gate): one dir per run, cited, never shipped.
+.verify/
 # Python bytecode and pytest state.
 __pycache__/
 .pytest_cache/

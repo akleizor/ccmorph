@@ -92,7 +92,7 @@ beside itself. `CCMORPH_LIB_DIR` names the `lib/` directory.
 
 ### Import boundaries
 
-`.go-arch-lint.yml` (go-arch-lint, `make check-arch`, a `make gate` step and a CI step) holds the Go import graph to
+`.go-arch-lint.yml` (go-arch-lint, `make boundaries`, a `make gate` step and a CI step) holds the Go import graph to
 these tiers. A package imports its own tier and the tiers below it; test files are not judged.
 
 | Tier | Packages | May import |

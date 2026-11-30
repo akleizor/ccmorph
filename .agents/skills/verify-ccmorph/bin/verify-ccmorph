@@ -1,10 +1,6 @@
 #!/usr/bin/env python3
 """verify-ccmorph: drive the real ccmorph CLI in a disposable home and write evidence.
 
-usage: verify-ccmorph <feature>|all [--evidence DIR]
-       verify-ccmorph --changed PATH... --evidence DIR   (the merge gate)
-       verify-ccmorph --list
-
 ccmorph's surface is a CLI that picks a backend for `claude`. So a proof here is the
 real `bin/ccmorph` run as a person runs it, with a profile it made itself, and the
 observable end state read back: the conf on disk, the listing, the env the launch
@@ -17,22 +13,20 @@ port so nothing reaches the network. The operator's own `~/.config/ccmorph`,
 profiles, credentials and settings are never read and never written. Nothing is
 installed; `install.sh` is never run (CONTRIBUTING: never against a real home).
 
-Exit 0 when every driven feature passed (and when no feature was touched, with no
-output at all). Exit 1 when a driven feature failed.
-Evidence: DIR/<feature>.json ({feature, entry_point, cmd, exit, checks, passed})
-and DIR/<feature>.log. DIR survives cleanup; each disposable home does not.
+The routing table is features.json; the CLI (FEATURE, all, --changed, --list, --route),
+the evidence dir and the exit codes are verify_core.py's. Each disposable home is
+removed when its feature ends; the evidence is not.
 """
-import argparse
-import json
 import os
 import shutil
 import subprocess
 import sys
 import tempfile
-import time
+from pathlib import Path
 
-ROOT = os.path.realpath(os.path.join(os.path.dirname(os.path.realpath(__file__)), *[".."] * 4))
-CCMORPH = os.path.join(ROOT, "bin", "ccmorph")
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "bin"))
+from verify_core import Result, main
+
 
 # A stub standing in for the native `claude`: it records the profile home and the argv a
 # launch handed it, so `run` is proven by what the launch actually passed, not by its own words.
@@ -52,7 +46,8 @@ CONF_APIKEY = "type=apikey\n" + "api_key=" + FAKE_KEY + "\n"
 class Home:
     """A disposable ccmorph home. Made in TMPDIR, removed when the feature ends."""
 
-    def __init__(self):
+    def __init__(self, root):
+        self.root = str(root)
         self.dir = tempfile.mkdtemp(prefix="verify-ccmorph-")
         self.state = os.path.join(self.dir, "state")
         self.native = os.path.join(self.dir, "native")
@@ -81,7 +76,7 @@ class Home:
             "HOME": self.dir, "ZDOTDIR": self.dir,
             "XDG_CONFIG_HOME": os.path.join(self.dir, ".config"),
             "XDG_STATE_HOME": os.path.join(self.dir, ".local", "state"),
-            "CCMORPH_STATE_DIR": self.state, "CCMORPH_LIB_DIR": os.path.join(ROOT, "lib"),
+            "CCMORPH_STATE_DIR": self.state, "CCMORPH_LIB_DIR": os.path.join(self.root, "lib"),
             "PATH": os.pathsep.join([self.native, "/usr/bin", "/bin", "/usr/sbin", "/sbin"]),
             "TERM": "dumb", "LANG": "C.UTF-8",
             "HTTP_PROXY": "http://127.0.0.1:1", "HTTPS_PROXY": "http://127.0.0.1:1",
@@ -89,8 +84,8 @@ class Home:
         }
 
     def run(self, *argv, stdin=""):
-        p = subprocess.run([CCMORPH, *argv], env=self.env, cwd=self.dir, input=stdin,
-                           capture_output=True, text=True, timeout=90)
+        p = subprocess.run([os.path.join(self.root, "bin", "ccmorph"), *argv], env=self.env, cwd=self.dir,
+                           input=stdin, capture_output=True, text=True, timeout=90)
         return p.returncode, p.stdout, p.stderr
 
     def close(self):
@@ -98,15 +93,15 @@ class Home:
 
 
 # ---- the features -----------------------------------------------------------------
-# Each returns (entry_point, cmd, exit, checks, transcript). A check is a named boolean
-# read off the real end state: a file on disk, a listing, the argv a launch handed claude.
+# Each takes a fresh Home and returns a Result(entry_point, cmd, exit, checks, log). A check is a
+# named boolean read off the real end state: a file on disk, a listing, the argv a launch handed claude.
 
 def f_profiles(h):
     """A person adds profiles and reads them back: `ccmorph list` names each with its backend."""
     h.profile("work", CONF_APIKEY)
     h.profile("gw", CONF_APIKEY + "model=claude-opus-4-1\n")
     rc, out, err = h.run("list")
-    return ("ccmorph list", "ccmorph list", rc, {
+    return Result("ccmorph list", "ccmorph list", rc, {
         "exit_0": rc == 0,
         "names_each_profile": "work" in out and "gw" in out,
         "names_the_backend": "API key" in out,
@@ -122,7 +117,7 @@ def f_default(h):
     rc, out, err = h.run("use", "gw")
     rc2, listing, err2 = h.run("list")
     marked = [l for l in listing.splitlines() if l.lstrip().startswith("*")]
-    return ("ccmorph use gw", "ccmorph use gw && ccmorph list", rc or rc2, {
+    return Result("ccmorph use gw", "ccmorph use gw && ccmorph list", rc or rc2, {
         "use_exit_0": rc == 0,
         "list_exit_0": rc2 == 0,
         "one_profile_marked_default": len(marked) == 1,
@@ -136,8 +131,8 @@ def f_settings(h):
     rc, out, err = h.run("set", "work", "model", "claude-haiku-4-5")
     conf = open(os.path.join(h.state, "work.conf"), encoding="utf-8").read()
     rc2, shown, err2 = h.run("inspect", "work")
-    return ("ccmorph set work model claude-haiku-4-5", "ccmorph set work model ... && ccmorph inspect work",
-            rc or rc2, {
+    return Result("ccmorph set work model claude-haiku-4-5", "ccmorph set work model ... && ccmorph inspect work",
+                  rc or rc2, {
                 "set_exit_0": rc == 0,
                 "conf_holds_the_new_model": "model=claude-haiku-4-5" in conf,
                 "old_model_gone_from_conf": "model=claude-sonnet-4-5" not in conf,
@@ -160,7 +155,7 @@ def f_launch(h):
     if home:
         at = os.path.join(home, "settings.json")
         settings = open(at, encoding="utf-8").read() if os.path.exists(at) else ""
-    return ("ccmorph run work", "ccmorph run work", rc, {
+    return Result("ccmorph run work", "ccmorph run work", rc, {
         "exit_0": rc == 0,
         "claude_was_launched": bool(home),
         "on_this_profiles_own_home": home.endswith(os.path.join("profiles", "work")),
@@ -177,7 +172,7 @@ def f_doctor(h):
     """`ccmorph doctor <profile>` answers why a profile would not work, and hides the credential."""
     h.profile("work", CONF_APIKEY)
     rc, out, err = h.run("doctor", "work")
-    return ("ccmorph doctor work", "ccmorph doctor work", rc, {
+    return Result("ccmorph doctor work", "ccmorph doctor work", rc, {
         "exit_not_crash": rc in (0, 1),
         "names_the_profile": "work" in out,
         "names_the_claude_executable": "claude executable" in out,
@@ -191,7 +186,7 @@ def f_router(h):
     h.profile("work", CONF_APIKEY)
     h.profile("gw", CONF_APIKEY)
     rc, out, err = h.run("router", "status")
-    return ("ccmorph router status", "ccmorph router status", rc, {
+    return Result("ccmorph router status", "ccmorph router status", rc, {
         "exit_0": rc == 0,
         "off_by_default": "Router off" in out,
         "names_each_profile": "work" in out and "gw" in out,
@@ -203,7 +198,7 @@ def f_help(h):
     """`ccmorph --help` answers without sourcing a host opt-in, on a home with no profile at all."""
     rc, out, err = h.run("--help")
     rc2, ver, err2 = h.run("--version")
-    return ("ccmorph --help", "ccmorph --help && ccmorph --version", rc or rc2, {
+    return Result("ccmorph --help", "ccmorph --help && ccmorph --version", rc or rc2, {
         "help_exit_0": rc == 0,
         "help_names_run": "run" in out,
         "version_exit_0": rc2 == 0,
@@ -211,119 +206,20 @@ def f_help(h):
     }, out + err + ver + err2)
 
 
-# The gate's one table: a feature, its driver, and the source paths whose change it proves.
-#
-# gate: yes -> driven by `all` and `--changed`. Runs the real CLI in a disposable home, offline,
-#              with a stub claude. Touches nothing of the operator's and needs no credential.
-# gate: no  -> opt-in only. Needs a real credential, a real gateway, a terminal or a network.
-FEATURES = {
-    # A path may be missing from a feature's entry only if no check of that feature reads
-    # code under it: --changed answers from these paths alone, so a gap is a silent bypass.
-    # The eval's round-trip test (tests/verify_evals_test.py) pins the invariant. Three
-    # files the checks read but the table once missed: list() renders in cli/verbs.go,
-    # inspect's origin line lives in util/modelblock.go, the launch's settings.json is
-    # composed in settingscompose/.
-    "profiles": {"fn": f_profiles, "gate": True,
-                 "paths": ("lib/", "cli/list.go", "cli/verbs.go", "cli/config.go",
-                           "cli/main.go", "profile/")},
-    "default": {"fn": f_default, "gate": True,
-                "paths": ("lib/", "cli/main.go", "cli/config.go", "cli/verbs.go")},
-    "settings": {"fn": f_settings, "gate": True,
-                 "paths": ("lib/", "cli/config.go", "cli/inspect.go", "cli/models.go",
-                           "settingscompose/", "util/", "profile/")},
-    "launch": {"fn": f_launch, "gate": True,
-               "paths": ("lib/", "cli/launch.go", "cli/launchargv.go", "cli/launchflags.go",
-                         "settingscompose/", "bin/ccmorph", "libexec/")},
-    "doctor": {"fn": f_doctor, "gate": True,
-               "paths": ("lib/", "cli/doctor.go", "cli/check.go", "quirks/")},
-    "router": {"fn": f_router, "gate": True, "paths": ("router/", "cli/main.go")},
-    "help": {"fn": f_help, "gate": True,
-             "paths": ("lib/", "cli/claudehelp.go", "cli/help_wrap.go", "cli/menus.go", "bin/ccmorph")},
-    # Opt-in: each needs something a landing tree has no business holding.
-    # quota    reads a live plan's usage over the network with a real credential.
-    # picker   needs a real fzf on a real tty (tests/native_picker_smoke.py drives it under a pty).
-    # hop      moves a RUNNING Claude Code session; there is none in a gate run.
-    # adapter  starts a translating adapter against a real non-Anthropic gateway.
-    "quota": {"fn": None, "gate": False, "paths": ("quota/",)},
-    "picker": {"fn": None, "gate": False, "paths": ("cli/picker.go", "cli/menus.go")},
-    "hop": {"fn": None, "gate": False, "paths": ("cli/hop.go",)},
-    "adapter": {"fn": None, "gate": False, "paths": ("adapter/", "agentproxy/", "shim/")},
-    # The skill itself: a change to it must still drive the fast features.
-    "_self": {"fn": None, "gate": True, "paths": (".agents/skills/verify-ccmorph/",)},
-}
-SELF_PROVES = ("profiles", "launch")
-GATE_SAFE = [f for f, d in FEATURES.items() if d["gate"] and d["fn"]]
+def in_a_home(fn):
+    """The probe verify_core drives: FN run in a fresh disposable home, removed when it returns or raises."""
+    def probe(root, evidence):
+        home = Home(root)
+        try:
+            return fn(home)
+        finally:
+            home.close()  # the disposable home goes; the evidence verify_core writes stays
+    return probe
 
 
-def touched(paths):
-    hit = set()
-    for feature, d in FEATURES.items():
-        if any(p == pre or p.startswith(pre) for p in paths for pre in d["paths"]):
-            if feature == "_self":
-                hit.update(SELF_PROVES)
-            elif d["gate"] and d["fn"]:
-                hit.add(feature)
-    return [f for f in GATE_SAFE if f in hit]
-
-
-def drive(feature, evidence):
-    home = Home()
-    t0 = time.time()
-    try:
-        entry, cmd, rc, checks, transcript = FEATURES[feature]["fn"](home)
-    finally:
-        home.close()  # the disposable home goes; the evidence below stays
-    passed = all(v for v in checks.values())
-    rec = {"feature": feature, "entry_point": entry, "cmd": cmd, "exit": rc,
-           "checks": checks, "passed": passed, "seconds": round(time.time() - t0, 1)}
-    with open(os.path.join(evidence, feature + ".json"), "w", encoding="utf-8") as fh:
-        json.dump(rec, fh, indent=1)
-        fh.write("\n")
-    with open(os.path.join(evidence, feature + ".log"), "w", encoding="utf-8") as fh:
-        fh.write(f"$ {cmd}\n\n{transcript}\n--- exit {rc}\n")
-    print(f"{'PASS' if passed else 'FAIL'} {feature} -> {evidence}/{feature}.json")
-    return passed
-
-
-def main():
-    ap = argparse.ArgumentParser(prog="verify-ccmorph", description=__doc__.split("\n\n")[0])
-    ap.add_argument("feature", nargs="?", choices=sorted(FEATURES) + ["all"])
-    ap.add_argument("--changed", nargs="+", metavar="PATH",
-                    help="drive every gate-safe feature these paths touch")
-    ap.add_argument("--evidence", metavar="DIR",
-                    default=os.path.join(ROOT, "dist", "verify", time.strftime("%Y%m%dT%H%M%SZ", time.gmtime())))
-    ap.add_argument("--list", action="store_true", help="print each feature and whether the gate drives it")
-    a = ap.parse_args()
-
-    if a.list:
-        for f, d in FEATURES.items():
-            if f != "_self":
-                print(f"{f:10} gate: {'yes' if d['gate'] and d['fn'] else 'no'}")
-        return 0
-    if bool(a.feature) == bool(a.changed):
-        ap.error("give one feature, `all`, or --changed PATH...")
-
-    if a.changed:
-        features = touched([p[2:] if p.startswith("./") else p for p in a.changed])
-        if not features:
-            return 0  # no gate-safe feature touched: say nothing, change nothing
-    elif a.feature == "all":
-        features = GATE_SAFE
-    elif a.feature in ("_self",):
-        features = list(SELF_PROVES)
-    else:
-        if not FEATURES[a.feature]["fn"]:
-            print(f"verify-ccmorph: {a.feature} has no driver here: it needs a real credential, a real "
-                  f"gateway, a tty or a running session. See features/README.md.", file=sys.stderr)
-            return 2
-        features = [a.feature]
-
-    if not os.path.exists(CCMORPH):
-        print(f"verify-ccmorph: no {CCMORPH}; run this from the checkout", file=sys.stderr)
-        return 2
-    os.makedirs(a.evidence, exist_ok=True)
-    return 0 if all([drive(f, a.evidence) for f in features]) else 1
-
+PROBES = {name: in_a_home(fn) for name, fn in (
+    ("profiles", f_profiles), ("default", f_default), ("settings", f_settings), ("launch", f_launch),
+    ("doctor", f_doctor), ("router", f_router), ("help", f_help))}
 
 if __name__ == "__main__":
-    sys.exit(main())
+    sys.exit(main(PROBES))
