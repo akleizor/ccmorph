@@ -97,7 +97,7 @@ jobs:
           fi
       - name: import boundaries (.go-arch-lint.yml)
         if: runner.os == 'Linux'
-        run: make check-arch
+        run: make boundaries
       - name: go vet, build and test; build libexec/ccmorph-core for the suites below
         run: |
           # A second filesystem for the cross-volume merge test; Linux has /dev/shm.

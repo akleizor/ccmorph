@@ -7,6 +7,8 @@ This is the maintained source for driving the CLI: read the index, then the feat
 
 - Your own worktree off main. `make shim` has run (the Go core at `libexec/ccmorph-core`).
 - Driver: `.agents/skills/verify-ccmorph/bin/verify-ccmorph <feature>|all|--changed PATH...`.
+- Which source paths each feature proves, and whether the gate drives it: [`../features.json`](../features.json),
+  the one routing table. `verify-ccmorph --route PATH` answers for one path.
 - Every feature runs in its own disposable home, offline, with a stub `claude` on `PATH`. The
   operator's `~/.config/ccmorph`, profiles, credentials and settings are never read or written.
   See `SKILL.md` → Isolation for the exact environment.

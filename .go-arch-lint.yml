@@ -1,4 +1,4 @@
-# Import boundaries for the Go module (docs/ARCHITECTURE.md "Import boundaries"). `make check-arch` runs this
+# Import boundaries for the Go module (docs/ARCHITECTURE.md "Import boundaries"). `make boundaries` runs this
 # under go-arch-lint; `make gate` runs it, so CI and the Hive's landing gate refuse a forbidden import and name it.
 # Tiers, lowest first; a tier imports only the tiers listed under it. Test files are out of scope.
 #

@@ -6073,6 +6073,7 @@ test_every_state_file_is_gitignored() {
     ccmorph.sh.bak-20260713  # hand-made copy of the runtime, mode 0600
     ccmorph.sh.orig          # a merge/patch leftover of the same
     dist/ccmorph-v1.0.0.tar.gz   # release artifact
+    .verify/20260101T000000Z/launch.json  # verify-ccmorph evidence
     .pi/tasks/session/result.output  # local background-check evidence
     .DS_Store                 # OS dropping, in a dir one `git add -A` from a key
   )

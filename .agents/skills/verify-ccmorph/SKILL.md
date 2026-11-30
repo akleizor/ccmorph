@@ -14,8 +14,7 @@ disk, the listing, the `settings.json` the launch wrote into the profile's own h
 No server, no daemon. Build the Go core once per worktree, then drive:
 
 ```sh
-make shim                                                   # builds libexec/ccmorph-core
-.agents/skills/verify-ccmorph/bin/verify-ccmorph all --evidence dist/verify/run1
+make verify          # builds libexec/ccmorph-core (make shim), then drives every gate feature
 ```
 
 Ready = every line reads `PASS`. The whole `all` run is about 2 s: seven features, each in its own
@@ -59,15 +58,17 @@ safe anywhere. If `--version` fails, run `make shim` before driving anything.
 ## Drive
 
 ```sh
-verify-ccmorph --list                      # every feature and whether the gate drives it
+verify-ccmorph --list                      # every feature, whether the gate drives it, whether it has a probe
 verify-ccmorph all [--evidence DIR]        # every gate-safe feature
 verify-ccmorph <feature> [--evidence DIR]  # one, e.g. launch
-verify-ccmorph --changed PATH... --evidence DIR     # the merge gate
+verify-ccmorph --changed PATH... [--evidence DIR]   # the merge gate
+verify-ccmorph --route PATH                # the features whose paths cover PATH, gate or not
 ```
 
 `--changed` drives every gate-safe feature whose source paths the given paths fall under. The source
-globs live in **one table**, `FEATURES` in `bin/verify-ccmorph`. With nothing touched it prints
-nothing and exits 0.
+paths live in **one table**, [`features.json`](features.json); a change under this skill's own
+directory drives its `self_proves` features (`profiles`, `launch`). With nothing touched it prints
+nothing and exits 0. The CLI, the evidence writer and the exit codes are `bin/verify_core.py`'s.
 
 Gate-safe (`gate: yes`): `profiles`, `default`, `settings`, `launch`, `doctor`, `router`, `help`.
 See [`features/README.md`](features/README.md) for what each drives and proves.
@@ -86,8 +87,7 @@ proof it cannot give.
 
 ## Evidence
 
-`DIR/<feature>.json` and `DIR/<feature>.log`; default `dist/verify/<UTC stamp>/` (`dist/` is
-gitignored). The JSON carries `{feature, entry_point, cmd, exit, checks, passed, seconds}`; each check
+`DIR/<feature>.json` and `DIR/<feature>.log`; default `.verify/<UTC stamp>/` (gitignored). The JSON carries `{feature, entry_point, cmd, exit, checks, passed, seconds}`; each check
 is one named boolean read off the real end state. Cite the JSON path as the evidence for a criterion.
 
 Proof standards: the real `bin/ccmorph`, the verbs a person types, and the **observable end state** —
@@ -107,7 +107,7 @@ process is started that outlives the run: the stub `claude` writes two files and
 you started; never `pkill claude` or `pkill ccmorph` on this Mac, where the operator's own sessions run
 under those names.
 
-Cleanup removes no evidence: `--evidence DIR` survives. Delete only your own `dist/verify/<stamp>`
+Cleanup removes no evidence: `--evidence DIR` survives. Delete only your own `.verify/<stamp>`
 once the proof it holds is no longer cited.
 
 ## Merge gate
