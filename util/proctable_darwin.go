@@ -34,8 +34,9 @@ const (
 	// (the start token does), and a wrong value would only misfile a live row
 	// as waiting-to-be-reaped — which its reader never signals — where the
 	// pid and parent offsets name who to kill.
-	kinfoStat   = 36
-	kinfoZombie = 5 // SZOMB, as xnu's sys/proc.h numbers it
+	kinfoStat    = 36
+	kinfoStopped = 4 // SSTOP
+	kinfoZombie  = 5 // SZOMB, as xnu's sys/proc.h numbers it
 )
 
 // startToken is a start read from a kinfo_proc record in ProcStartToken's
@@ -235,9 +236,10 @@ func procCensus() ([]CensusRow, bool) {
 		pid := int(int32(binary.LittleEndian.Uint32(rec[kinfoPID:])))
 		s := startTime(rec)
 		rows = append(rows, CensusRow{
-			PID:    pid,
-			PPID:   int(int32(binary.LittleEndian.Uint32(rec[kinfoPPID:]))),
-			Zombie: rec[kinfoStat] == kinfoZombie,
+			PID:     pid,
+			PPID:    int(int32(binary.LittleEndian.Uint32(rec[kinfoPPID:]))),
+			Zombie:  rec[kinfoStat] == kinfoZombie,
+			Stopped: rec[kinfoStat] == kinfoStopped,
 		})
 		if !s.IsZero() {
 			rows[len(rows)-1].Start = startToken(s)

@@ -3,6 +3,7 @@ package util
 import (
 	"os"
 	"os/exec"
+	"syscall"
 	"testing"
 	"time"
 )
@@ -68,4 +69,33 @@ func TestProcCensusFlagsAZombie(t *testing.T) {
 		t.Fatalf("the exited child (pid %d) must read as a zombie in the census until it is reaped",
 			child.Process.Pid)
 	}
+}
+
+func TestProcCensusFlagsAStoppedChild(t *testing.T) {
+	child := exec.Command("/bin/sleep", "30")
+	if err := child.Start(); err != nil {
+		t.Fatal(err)
+	}
+	defer func() { child.Process.Kill(); child.Wait() }()
+	row := func() (CensusRow, bool) {
+		rows, _ := ProcCensus()
+		for _, r := range rows {
+			if r.PID == child.Process.Pid {
+				return r, true
+			}
+		}
+		return CensusRow{}, false
+	}
+	if r, ok := row(); !ok || r.Stopped {
+		t.Fatalf("expected a live running child, got %+v", r)
+	}
+	if err := child.Process.Signal(syscall.SIGSTOP); err != nil {
+		t.Fatal(err)
+	}
+	for deadline := time.Now().Add(5 * time.Second); time.Now().Before(deadline); time.Sleep(20 * time.Millisecond) {
+		if r, ok := row(); ok && r.Stopped && !r.Zombie {
+			return
+		}
+	}
+	t.Fatal("census did not report the stopped child")
 }

@@ -115,6 +115,18 @@ func TestRCProcCensusSeesAChildUnderItsRealParent(t *testing.T) {
 	if err := json.Unmarshal([]byte(out), &rows); err != nil {
 		t.Fatalf("not one JSON array: %q (%v)", out, err)
 	}
+	var wire []struct {
+		PID     int   `json:"pid"`
+		Stopped *bool `json:"stopped"`
+	}
+	if err := json.Unmarshal([]byte(out), &wire); err != nil {
+		t.Fatal(err)
+	}
+	for _, r := range wire {
+		if r.PID == child.Process.Pid && (r.Stopped == nil || *r.Stopped) {
+			t.Fatal("live child must carry stopped=false on the wire")
+		}
+	}
 	by := map[int]util.CensusRow{}
 	for _, r := range rows {
 		by[r.PID] = r

@@ -158,14 +158,15 @@ type ProcTable map[int]psRow
 // only waits for its parent to reap it. Parentage and identity support tree
 // tracking without reading argv for every process.
 type CensusRow struct {
-	PID    int    `json:"pid"`
-	PPID   int    `json:"ppid"`
-	Start  string `json:"start"`
-	Zombie bool   `json:"zombie"`
+	PID     int    `json:"pid"`
+	PPID    int    `json:"ppid"`
+	Start   string `json:"start"`
+	Zombie  bool   `json:"zombie"`
+	Stopped bool   `json:"stopped"`
 }
 
 // ProcCensus is one bounded read of the kernel's process census: every process
-// the kernel would list, with its parent, start mark and zombie flag, but not
+// the kernel would list, with its parent, start mark, zombie flag and stopped flag, but not
 // its argv (hop's table asks argv because it reads command lines; a census
 // caller must not). False when the census cannot be read at all, and never
 // with an empty table standing in for a failed read: a caller that lost its

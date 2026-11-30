@@ -28,7 +28,7 @@ import (
 //	rc-edge-name                   <route on stdin>   0: the edge's file-name part
 //	rc-safe-part                   <token on stdin>   0: the token as one file-name part
 //	rc-proc-started <pid>                             0: the start; 1: no exact start here
-//	rc-proc-census                                      0: one JSON array of {pid, ppid, start, zombie}; 1: no census
+//	rc-proc-census                                      0: one JSON array of {pid, ppid, start, zombie, stopped}; 1: no census
 //	rc-start-tag [<started>]                          0: the start as one file-name part
 //	rc-route-edge <edges dir>      <route on stdin>   0: the record, one JSON line; 1: it cannot serve
 //	rc-switch-edge <edges dir>                        0: "<n>", and the record on a second line when there is one
@@ -119,7 +119,7 @@ func rcProcStarted(args []string, _ io.Reader, out, errw io.Writer) int {
 var procCensus = util.ProcCensus
 
 // rcProcCensus prints the kernel's census of every process — pid, parent, the
-// start in procStarted's own spelling and the zombie flag, one JSON array —
+// start in procStarted's own spelling and zombie and stopped flags, one JSON array —
 // from one bounded read of the kernel's table, never a subprocess per row and
 // never anyone's argv. A census that cannot be read exits 1 and prints nothing:
 // the add-on reads that as "this tick knows nothing". An exit 0 with an empty

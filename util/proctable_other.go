@@ -101,7 +101,7 @@ func procCensus() ([]CensusRow, bool) {
 			continue // left mid-walk, or unreadable: no row, and never a verdict
 		}
 		rows = append(rows, CensusRow{PID: pid, PPID: st.ppid,
-			Start: boot + st.ticks, Zombie: st.state == 'Z'})
+			Start: boot + st.ticks, Zombie: st.state == 'Z', Stopped: st.state == 'T' || st.state == 't'})
 	}
 	if len(rows) == 0 {
 		return nil, false
