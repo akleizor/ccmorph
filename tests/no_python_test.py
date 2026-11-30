@@ -4,6 +4,7 @@ Everything but the Remote Control launcher (addons/remote-control)
 is zsh and the compiled `ccmorph-core`. This pins that: no core file names python3,
 and nothing in the core path runs the Python helper files that step 5 deletes.
 """
+import os
 import re
 from pathlib import Path
 
