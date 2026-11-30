@@ -3,6 +3,8 @@ package router
 import (
 	"bytes"
 	"encoding/json"
+	"errors"
+	"fmt"
 	"io"
 	"math"
 	"os"
@@ -45,22 +47,48 @@ func profileNames() []string {
 	return names
 }
 
-// readServed is one profile's class and served IDs, from ccmorph's own files (no network).
-func readServed(name string) (served, bool) {
+// confOverrideError preserves the file that failed, not the nominal profile.
+// Removing the nominal profile would not repair a refused override.
+type confOverrideError struct {
+	path string
+	err  error
+}
+
+func (e *confOverrideError) Error() string { return e.err.Error() }
+func (e *confOverrideError) Unwrap() error { return e.err }
+
+func readProfileConf(name string) (map[string]string, error) {
 	path, err := ctxwindow.ProfilePath(name)
 	if err != nil {
-		return served{}, false
+		return nil, err
 	}
-	_, f, err := ctxwindow.ReadConf(path)
+	_, fields, err := ctxwindow.ReadConf(path)
+	if err != nil && path != filepath.Join(paths.ProfileRoot(), name+".conf") {
+		return nil, &confOverrideError{path: path, err: err}
+	}
+	return fields, err
+}
+
+func profileRefusalNotice(name string, err error) string {
+	var override *confOverrideError
+	if errors.As(err, &override) {
+		return util.SkipNotice(name, fmt.Sprintf("MODEL_WINDOW_PROFILE_CONF=%q: %v; fix that file or unset MODEL_WINDOW_PROFILE_CONF", override.path, override.err))
+	}
+	return util.SkipNotice(name, profile.Repair(err, name))
+}
+
+// readServed reads one profile's class and served IDs without using the network.
+func readServed(name string) (served, error) {
+	f, err := readProfileConf(name)
 	if err != nil {
-		return served{}, false
+		return served{}, err
 	}
 	s := served{name: name, class: "api"}
 	typ := f["type"]
 	switch {
 	case typ == "sub" || typ == "token":
 		s.class, s.models = "subscription", subscriptionModels
-		return s, true
+		return s, nil
 	case typ == "provider" && (f["provider"] == "codex" || f["provider"] == "antigravity"):
 		s.class = "subscription"
 	case f["monthly_budget_usd"] != "":
@@ -84,7 +112,7 @@ func readServed(name string) (served, bool) {
 	if len(s.models) == 0 && f["provider"] == "codex" {
 		s.models = []string{"luna", "terra", "sol"}
 	}
-	return s, true
+	return s, nil
 }
 
 type snapshot struct {
@@ -173,8 +201,9 @@ func Profiles(c Config, refresh, cachedOnly bool, only []string) ([]Profile, []s
 	var out []Profile
 	var notes []string
 	for _, n := range names {
-		s, ok := readServed(n)
-		if !ok {
+		s, err := readServed(n)
+		if err != nil {
+			notes = append(notes, profileRefusalNotice(n, err))
 			continue
 		}
 		pc := c.Profiles[n]

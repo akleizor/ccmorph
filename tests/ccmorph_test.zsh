@@ -1672,6 +1672,19 @@ PY
   assert_not_contains "$out" 'skipping invalid profile' \
     'a repaired profile must not be skipped' || rc=1
 
+  # GH-1138: router status must name the actual conf it read, not recommend
+  # removing the healthy profile whose read was redirected to the override.
+  local override="$test_home/router override.conf"
+  printf 'type=apikey\napi_key=sk-test\r\n' > "$override"
+  out=$(CCMORPH_STATE_DIR="$HOME/.config/ccmorph" XDG_STATE_HOME="$test_home/state" \
+    MODEL_WINDOW_PROFILE_CONF="$override" ccmorph router status) || rc=1
+  assert_contains "$out" "MODEL_WINDOW_PROFILE_CONF=\"$override\"" \
+    'router status must identify the override file that was refused' || rc=1
+  assert_contains "$out" "malformed config for 'router override'" \
+    'router status must name the refusal' || rc=1
+  assert_not_contains "$out" 'ccmorph rm vp' \
+    'router status must not prescribe removal of a healthy profile' || rc=1
+
   rm -rf "$test_home"
   return $rc
 }

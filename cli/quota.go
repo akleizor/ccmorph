@@ -141,14 +141,23 @@ func contextAnswer(name, model string, n int64, label string, unprobed bool) str
 // warned about like a made-up name. "" says nothing: a non-numeric value pins
 // no limit, a listing that cannot be read does not rule the model out, and a
 // provider is asked through the record its probe fills, not the listing its own
-// credentials cannot read.
+// credentials cannot read. A conf this warning cannot read names itself with
+// the skip line every reader shares (GH-1138): the save kept the pin, so the
+// set path says why the listing question goes unanswered — on main the drops
+// below left a refused conf pinning its model in silence (INTENT 8).
 func (l *launcher) unlistedWarning(name, model, value string) string {
 	if _, numeric := ctxwindow.ParseTokens(value); !numeric {
 		return ""
 	}
-	f, _ := l.readQuiet(name)
+	f, err := l.readProfile(name, func(string) {})
+	if err != nil {
+		return util.SkipNotice(name, l.repair(name, err))
+	}
 	if f["type"] == "provider" {
-		_, merged, _ := ctxwindow.ReadConf(l.conf(name)) // carries the probe's record
+		_, merged, err := ctxwindow.ReadConf(l.conf(name)) // carries the probe's record
+		if err != nil {
+			return util.SkipNotice(name, l.repair(name, err))
+		}
 		if ctxwindow.RouteKnown(merged, model) {
 			return ""
 		}

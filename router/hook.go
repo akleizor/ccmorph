@@ -4,19 +4,19 @@ import (
 	"bufio"
 	"encoding/json"
 	"fmt"
-	"github.com/akleizor/ccmorph/agentproxy"
-	"github.com/akleizor/ccmorph/util/modelid"
-	"github.com/akleizor/ccmorph/util/paths"
 	"io"
 	"os"
 	"path/filepath"
 	"regexp"
 	"slices"
 	"strings"
+	"sync"
 	"time"
 
-	"github.com/akleizor/ccmorph/ctxwindow"
+	"github.com/akleizor/ccmorph/agentproxy"
 	"github.com/akleizor/ccmorph/ordjson"
+	"github.com/akleizor/ccmorph/util/modelid"
+	"github.com/akleizor/ccmorph/util/paths"
 )
 
 // The Claude Code hooks. Each reads one event on stdin and never fails the
@@ -59,13 +59,39 @@ func aliasFor(profile, model string) string {
 	return ""
 }
 
-func profileTier(profile, tier string) string {
-	path, err := ctxwindow.ProfilePath(profile)
-	if err != nil {
-		return ""
+// hookStderr is where the hook says what the event's answer must not carry:
+// stdout belongs to the PreToolUse contract's JSON, so a conf the hook cannot
+// read is named here — for `ccmorph router hook pre` that is the process's
+// stderr, where a hook's diagnostics belong (GH-1138). A variable so a test
+// can read it.
+var hookStderr io.Writer = os.Stderr
+
+// tierRefusalSeen remembers the profiles this process has already named a tier
+// refusal for: aliasFor reads a profile's tiers up to three times per route,
+// and a notice on each reading is noise — every refused profile is named once
+// per process (GH-1138).
+var (
+	tierRefusalMu   sync.Mutex
+	tierRefusalSeen = map[string]bool{}
+)
+
+// noteTierRefusal says the skip line every reader shares — the one util spells
+// — for a profile whose conf the tier read could not, once per profile per
+// process (GH-1138).
+func noteTierRefusal(name string, err error) {
+	tierRefusalMu.Lock()
+	defer tierRefusalMu.Unlock()
+	if tierRefusalSeen[name] {
+		return
 	}
-	_, f, err := ctxwindow.ReadConf(path)
+	tierRefusalSeen[name] = true
+	fmt.Fprintln(hookStderr, profileRefusalNotice(name, err))
+}
+
+func profileTier(name, tier string) string {
+	f, err := readProfileConf(name)
 	if err != nil {
+		noteTierRefusal(name, err)
 		return ""
 	}
 	return f["env."+modelid.TierEnvKey(tier)]
