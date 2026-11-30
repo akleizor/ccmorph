@@ -1,8 +1,9 @@
 """verify_core: the driver core every Hive repo's verification skill runs on.
 
 A repo's bin/verify-<repo> holds only its probes; this file holds the rest and is byte-identical in every Hive repo
-(agents-harness templates/hive-repo is its home: `hive stamp` writes it, `hive contract` holds it there). Stdlib only
-and no import from the harness, because a public repo runs it on hosted runners.
+(agents-harness templates/hive-repo is its home: `hive stamp` writes it, `hive contract` holds it there). Stdlib only,
+Python 3.8 (the oldest any Hive repo's CI runs), and no import from the harness, because a public repo runs it on
+hosted runners.
 
 A driver:
 
@@ -139,7 +140,7 @@ def covers(entry, path):
 def route(paths, features, self_proves, skill_rel=SKILL_REL):
     """The features (gate or not) whose paths cover any of PATHS, in table order; a path under the skill dir
     (SKILL_REL, repo-relative with a trailing "/") routes to SELF_PROVES."""
-    paths = [p.removeprefix("./") for p in paths]
+    paths = [p[2:] if p.startswith("./") else p for p in paths]
     hit = {f["name"] for f in features if any(covers(e, p) for p in paths for e in f["paths"])}
     if any(p.startswith(skill_rel) for p in paths):
         hit.update(self_proves)
@@ -149,8 +150,13 @@ def route(paths, features, self_proves, skill_rel=SKILL_REL):
 def case_routing(mutations, features, self_proves, skill_rel=SKILL_REL):
     """Each eval mutation ({"id", "feature", "file", ...}, the shape of evals/cases.json) whose file does not route to
     its own feature, as a plain problem string; empty = the gate drives the feature each planted regression flips."""
+    gates = {f["name"] for f in features if f.get("gate")}
     bad = []
     for m in mutations:
+        if m.get("feature") not in gates:
+            bad.append(f"{m.get('id', '?')}: {m.get('feature')} is no gate feature, so the gate never drives it; mark it "
+                       '"gate": true in features.json, or drop the case')
+            continue
         routed = route([m.get("file") or ""], features, self_proves, skill_rel)
         if m.get("feature") not in routed:
             bad.append(f"{m.get('id', '?')}: {m.get('file')} routes to {', '.join(routed) or 'nothing'}, not "
@@ -185,7 +191,7 @@ def drive(name, probe, evidence):
 
 def main(probes, argv=None):
     """The driver: parse ARGV (default sys.argv[1:]), drive PROBES {feature: probe(root, evidence) -> Result}."""
-    prog = "verify-" + SKILL.name.removeprefix("verify-")
+    prog = SKILL.name if SKILL.name.startswith("verify-") else "verify-" + SKILL.name
     try:
         features, self_proves = load_table(probes)
     except ValueError as e:
