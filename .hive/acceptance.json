@@ -12,8 +12,8 @@
   },
   {
     "criterion": "Both #1119 tests keep every assertion and pass: `TestReachGatewayStatusAsksTheDestinationTheLaunchAsks` is byte-identical to 9571dc3d; in `TestHopGatewaySendsItsCredentialsOnCurlStdin` the only change is in the instant-DNS-failure phase (after the silent phase's `.reswitch` check, before the third `launchCurl`): it resets `CCMORPH_REACH_BOUND` and `CCMORPH_REACH_PROGRESS` to \"\" and swaps the cli `reachGatewayStatus` seam for a wrapper that calls the real one with a nil progress func, restored by `t.Cleanup` — the #891 rule that a test about what an instant failure says holds the progress line back instead of racing a loaded scheduler. The first two phases and every existing assertion line are byte-identical.",
-    "pass": true,
-    "evidence": "git diff --numstat be5e1cb -- cli/hop_test.go reports 11 additions and zero deletions; the sole hunk inserts the planned block after the silent .reswitch check. Both env knobs are reset for that phase only; the real transport still runs, with nil progress, and t.Cleanup restores the seam. The silent phase still uses 0.6/0.2 s; every assertion and the reach test are untouched. gofmt and go vet ./cli/ passed; see the repeated-run evidence in criterion 3.",
+    "pass": false,
+    "evidence": "Removed the rejected nil-progress wrapper and the environment resets. cli/hop_test.go is byte-identical to 9571dc3d, and the #1119 reach test body remains untouched. Both tests pass 30/30 on Linux with their real timers (restored-hop-linux.txt and restored-reach-linux.txt). The revised plan’s wrapper is no longer present; the gate’s original macOS requirement remains unverified. The prior macOS gate found that guarding first exec alone did not keep the hop test within 0.2 s under load.",
     "edge_cases": [
       "`git diff 9571dc3d -- util/reach_test.go` touches only reachCurl and its doc, never the #1119 test body",
       "`git diff be5e1cb -- cli/hop_test.go` adds lines only, all between the `.reswitch` check and the instant-phase `launchCurl`",
@@ -24,8 +24,8 @@
   },
   {
     "criterion": "Regression proof on this branch: (a) a curl exec delay is simulated by a scratch edit, never committed, that prefixes the instant-phase stub body with `sleep 0.5; ` — on be5e1cb's `cli/hop_test.go` the hop test fails at the instant phase (`Checking` printed), and on the fixed `cli/hop_test.go` it passes; both outputs are saved under `.hive/evidence/`; (b) after the fix, `go test -run TestHopGatewaySendsItsCredentialsOnCurlStdin -count=30 ./cli/` and `go test -run TestReachGatewayStatusAsksTheDestinationTheLaunchAsks -count=30 ./util/` are green on this branch idle and under 4×nproc CPU-burner load, outputs saved under `.hive/evidence/`; the merge gate reruns the same two commands on macOS before landing.",
-    "pass": true,
-    "evidence": "The same 500 ms delay, injected only into the DNS stub with a temporary Go source overlay, produced Checking and the expected assertion failure against be5e1cb, then passed with the fix (.hive/evidence/delay-prefix.txt and delay-post.txt). The checkout remained clean under cli/. Both named tests passed 30/30 idle and 30/30 with sixteen concurrent busy loops (4 x nproc; cleaned up on exit). See .hive/evidence/post-{hop,reach}-count30.txt and load2-{hop,reach}.txt. These are Linux results; the pre-landing macOS rerun is pending at the merge gate as specified.",
+    "pass": false,
+    "evidence": "The gate rejected Linux delay injection as a substitute for the original macOS comparison. Its earlier run reproduced the pre-fix hop failure but not the pre-fix reach failure; the guarded-helper revision still failed the hop test on macOS. On this Linux builder, both restored tests passed the exact -count=30 commands, recorded in .hive/evidence/restored-{hop,reach}-linux.txt. No macOS runner or rig is available in this workspace, so neither the required baseline nor a green macOS run for this revision is claimed.",
     "edge_cases": [
       "delay shorter than the old 0.2 s progress bound is not the case to prove; 0.5 s is past 0.2 s and inside the 0.6 s old bound, so the pre-fix failure is the progress line, not the bound",
       "pre-fix delayed run fails with `instant DNS failure must refuse without progress`; post-fix delayed run passes",
@@ -36,7 +36,7 @@
   {
     "criterion": "No product-code change: the branch diff against 9571dc3d names only `cli/reach_test.go`, `util/reach_test.go`, `cli/hop_test.go` and `.hive/` files; `util/reach.go`, `cli/hop.go` and `cli/run.go` are untouched; `reachCurlScript` is byte-exact and `warmCurl` and its call sites are unchanged.",
     "pass": true,
-    "evidence": "git diff --name-only origin/main...HEAD lists only the three test files and .hive evidence. The direct comparison to 9571dc3d additionally lists tests/ccmorph_test.zsh, inherited unchanged from main via 7e50a59 (#1125); git diff 9571dc3d..origin/main names only that file. The diff against 9571dc3d for util/reach.go, cli/hop.go and cli/run.go is empty. reachCurlScript, warmCurl, their call sites and the #1119 reach test lie outside the only util hunk.",
+    "evidence": "The issue branch now changes only cli/reach_test.go and util/reach_test.go outside .hive/. The direct comparison to 9571dc3d also lists tests/ccmorph_test.zsh, inherited from main at 7e50a59 (#1125). The diff against 9571dc3d is empty for cli/hop_test.go, cli/hop.go, cli/run.go and util/reach.go. reachCurlScript, warmCurl, their call sites and the reach test body are outside the helper hunk.",
     "edge_cases": [
       "`git diff --stat 9571dc3d -- ':!.hive'` lists exactly the three test files",
       "`git diff 9571dc3d -- util/reach.go cli/hop.go cli/run.go` is empty",
@@ -46,6 +46,6 @@
   {
     "criterion": "Checks not run",
     "pass": true,
-    "evidence": "Not run: check-arch could not start because the sandbox makes the Go module cache read-only (go-arch-lint download); make gate stopped there, so its launch, installer, configure and Python suites did not run in this turn. macOS repetitions are pending at the pre-landing merge gate; this builder runs Linux. Ran gofmt, go vet ./cli/, go test ./cli/... ./util/..., make test-go (vet and all four Go rounds), and verify-ccmorph --changed (settings PASS). The Go runs passed despite denied optional models.dev network requests."
+    "evidence": "Not run: full make gate stopped before the suites when check-arch could not download go-arch-lint to the sandbox’s read-only Go module cache. The two macOS baselines and repeats were not run in this Linux workspace (rig is not installed). The exact two Linux -count=30 commands passed with the original test bodies and real progress callback."
   }
 ]

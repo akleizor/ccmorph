@@ -522,17 +522,6 @@ func TestHopGatewaySendsItsCredentialsOnCurlStdin(t *testing.T) {
 		t.Fatalf("a silent destination queued a switch: %v", left)
 	}
 
-	// What an instant failure says, not when (#891, #1126): the progress line
-	// is held back and the bound left at doctor's own, so a loaded host's exec
-	// delay can race neither the progress line nor the verdict.
-	t.Setenv("CCMORPH_REACH_BOUND", "")
-	t.Setenv("CCMORPH_REACH_PROGRESS", "")
-	transport := reachGatewayStatus
-	reachGatewayStatus = func(base, key, via string, strip []string, _ func()) util.GatewayVerdict {
-		return transport(base, key, via, strip, nil)
-	}
-	t.Cleanup(func() { reachGatewayStatus = transport })
-
 	launchCurl(t, "printf '%s\\n' 'curl: (6) Could not resolve host' >&2; exit 6")
 	passed, out = hopGateRun(t, l, "gwcurl")
 	if passed || strings.Contains(out, "Checking") ||
