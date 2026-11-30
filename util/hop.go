@@ -152,6 +152,31 @@ const launcherComm = "ccmorph-core"
 // answers both. The zero value is an empty table.
 type ProcTable map[int]psRow
 
+// CensusRow is one row of ProcCensus: a process the kernel census saw, its
+// parent, the kernel's own mark of when it started in ProcStartToken's spelling
+// ("" when the read has no start to name for it), and whether it has exited and
+// only waits for its parent to reap it. A census is the shape the rc-hosts
+// supervisor needs to own a worker's whole tree (#1128): pid, parent and
+// identity for every process in one core call, argv left out because reading
+// every process's argv to find a few descendants is a sweep by what a command
+// line looks like, which this project never kills on.
+type CensusRow struct {
+	PID    int    `json:"pid"`
+	PPID   int    `json:"ppid"`
+	Start  string `json:"start"`
+	Zombie bool   `json:"zombie"`
+}
+
+// ProcCensus is one bounded read of the kernel's process census: every process
+// the kernel would list, with its parent, start mark and zombie flag, but not
+// its argv (hop's table asks argv because it reads command lines; a census
+// caller must not). False when the census cannot be read at all, and never
+// with an empty table standing in for a failed read: a caller that lost its
+// census reads "unknown", never "no process was there". A process that left
+// while the read walked the table may simply be absent — absence in a census is
+// not proof of death, only a liveness probe's own answer is.
+func ProcCensus() ([]CensusRow, bool) { return procCensus() }
+
 // ProcessTable is one read of the process table.
 func ProcessTable() ProcTable { return processTable() }
 

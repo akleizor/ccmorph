@@ -4,10 +4,13 @@ import (
 	"encoding/json"
 	"net"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strconv"
 	"strings"
 	"testing"
+
+	"github.com/akleizor/ccmorph/util"
 )
 
 // run is one `ccmorph-core util <verb>` call: its exit status and what it wrote
@@ -92,6 +95,83 @@ func TestRCProcStartedSaysWhetherItKnows(t *testing.T) {
 	}
 	if rc, _ := runVerb(t, "rc-proc-started", ""); rc != 2 {
 		t.Errorf("no pid must be a usage error, got %d", rc)
+	}
+}
+
+// TestRCProcCensusSeesAChildUnderItsRealParent: the add-on's tree walker
+// (#1128) keys every process it may signal on this verb's rows — parentage and
+// the start read from one kernel table, spelled like rc-proc-started spells it.
+// A row whose start differs from rc-proc-started's answer for the same pid
+// would make the walker TERM one process and re-check another.
+func TestRCProcCensusSeesAChildUnderItsRealParent(t *testing.T) {
+	child := exec.Command("/bin/sleep", "30")
+	if err := child.Start(); err != nil {
+		t.Skipf("cannot start a child here: %v", err)
+	}
+	t.Cleanup(func() { child.Process.Kill(); child.Wait() })
+
+	rc, out := runVerb(t, "rc-proc-census", "")
+	if rc != 0 {
+		t.Fatalf("the census must answer here, exit %d", rc)
+	}
+	var rows []util.CensusRow
+	if err := json.Unmarshal([]byte(out), &rows); err != nil {
+		t.Fatalf("not one JSON array: %q (%v)", out, err)
+	}
+	by := map[int]util.CensusRow{}
+	for _, r := range rows {
+		by[r.PID] = r
+	}
+	for _, pid := range []int{os.Getpid(), child.Process.Pid} {
+		r, ok := by[pid]
+		if !ok {
+			t.Fatalf("the census does not list pid %d", pid)
+		}
+		want, ok := procStarted(pid)
+		if !ok || r.Start != want {
+			t.Errorf("pid %d: census start %q, rc-proc-started %q", pid, r.Start, want)
+		}
+	}
+	if by[os.Getpid()].PPID != os.Getppid() {
+		t.Errorf("this process sits under %d in the census, %d in truth",
+			by[os.Getpid()].PPID, os.Getppid())
+	}
+	if c := by[child.Process.Pid]; c.PPID != os.Getpid() || c.Zombie {
+		t.Errorf("the fixture child must be listed under this process, alive, got %+v", c)
+	}
+}
+
+// TestRCProcCensusNeverAnswersAFailedReadAsEmpty: exit 1 says "this tick knows
+// nothing", which every rc-hosts reader treats as unknown. An exit 0 with no
+// rows would read as "the census saw no such processes" — and the tree walker
+// settles a tracked process as gone only on a probe's answer, but a caller with
+// this verb alone must never be handed silence dressed as an answer.
+func TestRCProcCensusNeverAnswersAFailedReadAsEmpty(t *testing.T) {
+	old := procCensus
+	t.Cleanup(func() { procCensus = old })
+	type read struct {
+		r []util.CensusRow
+		k bool
+	}
+	for _, rows := range []read{{r: nil, k: false}, {r: []util.CensusRow{}, k: true}} {
+		procCensus = func() ([]util.CensusRow, bool) { return rows.r, rows.k }
+		if rc, out := runVerb(t, "rc-proc-census", ""); rc != 1 || out != "" {
+			t.Errorf("census (%v, %v) = %d %q; want 1 and nothing", rows.r, rows.k, rc, out)
+		}
+	}
+	// A census that can answer is not re-summarised on the way out: every row
+	// reaches the caller.
+	procCensus = func() ([]util.CensusRow, bool) {
+		return []util.CensusRow{{PID: 4, PPID: 1, Start: "x", Zombie: true}}, true
+	}
+	rc, out := runVerb(t, "rc-proc-census", "")
+	if rc != 0 {
+		t.Fatalf("a census that answers must exit 0, got %d", rc)
+	}
+	var rows []util.CensusRow
+	if err := json.Unmarshal([]byte(out), &rows); err != nil || len(rows) != 1 ||
+		rows[0].PID != 4 || !rows[0].Zombie {
+		t.Fatalf("row lost on the way out: %q (%v)", out, err)
 	}
 }
 
@@ -197,6 +277,7 @@ func TestRCVerbsRefuseAWrongCallWithoutAnswering(t *testing.T) {
 	for verb, args := range map[string][]string{
 		"rc-edge-name": {"on-argv"}, "rc-safe-part": {"on-argv"},
 		"rc-route-edge": {}, "rc-switch-edge": {}, "rc-start-tag": {"a", "b"},
+		"rc-proc-census": {"extra"},
 	} {
 		if rc, out := runVerb(t, verb, "", args...); rc != 2 || out != "" {
 			t.Errorf("%s %v = %d %q; a wrong call is exit 2 and no answer", verb, args, rc, out)

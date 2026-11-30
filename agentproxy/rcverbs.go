@@ -6,6 +6,8 @@ import (
 	"io"
 	"strconv"
 	"strings"
+
+	"github.com/akleizor/ccmorph/util"
 )
 
 // The Remote Control add-on's half of the edge rules, as `ccmorph-core util
@@ -14,8 +16,9 @@ import (
 // the Python copy refused a pid of 0 or less a start and the Go one read
 // macOS's kern.proc.pid for pid 0 and answered with the kernel's own mark. The
 // owner of each rule is the Go code right above these wrappers — edgeName,
-// safePart, procStarted, startTag, edgeServes, routeEdge, switchEdge — so this
-// file adds no rule, only a line-oriented spelling of their answers that
+// safePart, procStarted, startTag, edgeServes, routeEdge, switchEdge, and util
+// ProcCensus for the census — so this file adds no rule, only a line-oriented
+// spelling of their answers that
 // Python 3.8 reads with str.splitlines(). Precedent: #555, where the installer
 // stopped re-spelling the completion scan and asked the core.
 //
@@ -25,6 +28,7 @@ import (
 //	rc-edge-name                   <route on stdin>   0: the edge's file-name part
 //	rc-safe-part                   <token on stdin>   0: the token as one file-name part
 //	rc-proc-started <pid>                             0: the start; 1: no exact start here
+//	rc-proc-census                                      0: one JSON array of {pid, ppid, start, zombie}; 1: no census
 //	rc-start-tag [<started>]                          0: the start as one file-name part
 //	rc-route-edge <edges dir>      <route on stdin>   0: the record, one JSON line; 1: it cannot serve
 //	rc-switch-edge <edges dir>                        0: "<n>", and the record on a second line when there is one
@@ -43,6 +47,7 @@ var RCVerbs = map[string]func(args []string, in io.Reader, out, errw io.Writer) 
 	"rc-edge-name":    rcEdgeName,
 	"rc-safe-part":    rcSafePart,
 	"rc-proc-started": rcProcStarted,
+	"rc-proc-census":  rcProcCensus,
 	"rc-start-tag":    rcStartTag,
 	"rc-route-edge":   rcRouteEdge,
 	"rc-switch-edge":  rcSwitchEdge,
@@ -106,6 +111,42 @@ func rcProcStarted(args []string, _ io.Reader, out, errw io.Writer) int {
 		return 1
 	}
 	fmt.Fprintln(out, started)
+	return 0
+}
+
+// procCensus is util.ProcCensus, a variable so a test can answer with a table
+// it wrote, as util's sysctlTable and sysctlRaw are.
+var procCensus = util.ProcCensus
+
+// rcProcCensus prints the kernel's census of every process — pid, parent, the
+// start in procStarted's own spelling and the zombie flag, one JSON array —
+// from one bounded read of the kernel's table, never a subprocess per row and
+// never anyone's argv. A census that cannot be read exits 1 and prints nothing:
+// the add-on reads that as "this tick knows nothing". An exit 0 with an empty
+// array never happens, because the caller's next question is "is the process I
+// tracked still this process", and a failed read must not answer that with
+// "there was no process there at all" — missing or unread evidence is not
+// proof of death (#1128).
+func rcProcCensus(args []string, _ io.Reader, out, errw io.Writer) int {
+	if len(args) != 0 {
+		fmt.Fprintln(errw, "usage: ccmorph-core util rc-proc-census")
+		return 2
+	}
+	rows, ok := procCensus()
+	if !ok || len(rows) == 0 {
+		return 1
+	}
+	for i := range rows {
+		if rows[i].Start != "" { // "" is "no start to name": it matches nothing, and stays itself
+			rows[i].Start = spellStarted(rows[i].Start)
+		}
+	}
+	b, err := json.Marshal(rows)
+	if err != nil {
+		fmt.Fprintln(errw, "rc-proc-census: the census cannot be written as JSON:", err)
+		return 1
+	}
+	fmt.Fprintln(out, string(b))
 	return 0
 }
 

@@ -27,7 +27,23 @@ const (
 	kinfoComm    = 243
 	kinfoCommLen = 17
 	kinfoPPID    = 560
+	// kinfoStat is p_stat, the int8 process state between P_flag (ends at 36)
+	// and P_pid (40) in the same ExternProc these other offsets read, and
+	// kinfoZombie is SZOMB: the process has exited and only waits for its
+	// parent to reap it. A census row's identity does not ride on this byte
+	// (the start token does), and a wrong value would only misfile a live row
+	// as waiting-to-be-reaped — which its reader never signals — where the
+	// pid and parent offsets name who to kill.
+	kinfoStat   = 36
+	kinfoZombie = 5 // SZOMB, as xnu's sys/proc.h numbers it
 )
+
+// startToken is a start read from a kinfo_proc record in ProcStartToken's
+// spelling: seconds.microseconds. ProcStartToken and the census format through
+// here so a mark recorded from one read matches the other's.
+func startToken(s time.Time) string {
+	return fmt.Sprintf("%d.%06d", s.Unix(), s.Nanosecond()/1000)
+}
 
 // startTime is when the record's process started, from p_starttime; zero when
 // the record carries no time.
@@ -194,5 +210,50 @@ func ProcStartToken(pid int) (string, bool) {
 	if s.IsZero() {
 		return "", false
 	}
-	return fmt.Sprintf("%d.%06d", s.Unix(), s.Nanosecond()/1000), true
+	return startToken(s), true
+}
+
+// procCensus is ProcCensus on darwin: one kern.proc.all read — the same read
+// and record layout sysctlProcessTable uses, and gated the same way: the
+// kinfoLayoutOK mark says this kernel's kinfo_proc is the layout these offsets
+// describe, and this process must read in the table itself under its real
+// parent with a start in the past, exactly as the table's own check insists.
+// argv is not read for anybody: a census answers parentage and identity, and a
+// reader that needs a command line asks one pid.
+func procCensus() ([]CensusRow, bool) {
+	if !kinfoLayoutOK() {
+		return nil, false
+	}
+	raw, ok := sysctlRaw([]int32{1, 14, 0}, nil) // kern.proc.all
+	if !ok || len(raw) == 0 || len(raw)%kinfoSize != 0 {
+		return nil, false
+	}
+	rows := make([]CensusRow, 0, len(raw)/kinfoSize)
+	self := -1
+	for off := 0; off+kinfoSize <= len(raw); off += kinfoSize {
+		rec := raw[off : off+kinfoSize]
+		pid := int(int32(binary.LittleEndian.Uint32(rec[kinfoPID:])))
+		s := startTime(rec)
+		rows = append(rows, CensusRow{
+			PID:    pid,
+			PPID:   int(int32(binary.LittleEndian.Uint32(rec[kinfoPPID:]))),
+			Zombie: rec[kinfoStat] == kinfoZombie,
+		})
+		if !s.IsZero() {
+			rows[len(rows)-1].Start = startToken(s)
+		}
+		if pid == os.Getpid() {
+			self = len(rows) - 1
+		}
+	}
+	// The table read must answer for this process as the single-record check
+	// did: under its real parent, with a start it really has. A read that
+	// cannot say that is not a census of this layout.
+	if self < 0 || rows[self].PPID != os.Getppid() || rows[self].Start == "" {
+		return nil, false
+	}
+	if selftok, ok := ProcStartToken(os.Getpid()); !ok || selftok != rows[self].Start {
+		return nil, false // the two reads spell this process's start apart: not one layout
+	}
+	return rows, true
 }

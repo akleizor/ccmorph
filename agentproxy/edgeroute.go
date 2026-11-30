@@ -79,10 +79,19 @@ func procStarted(pid int) (string, bool) {
 	if !ok {
 		return "", false
 	}
+	return spellStarted(tok), true
+}
+
+// spellStarted puts a util start token into the add-on's spelling: the darwin
+// prefix marks the family of the mark, so a Linux boot:ticks token can never
+// textually collide with a macOS seconds.microseconds one. procStarted and the
+// census verb spell through here, so every mark a caller records and every mark
+// it later re-reads are one string.
+func spellStarted(tok string) string {
 	if runtime.GOOS == "darwin" {
-		return "darwin:" + tok, true
+		return "darwin:" + tok
 	}
-	return tok, true
+	return tok
 }
 
 // startTag is a process start as one file-name part: the first 16 hex digits
