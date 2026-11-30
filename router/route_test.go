@@ -11,7 +11,7 @@ import (
 	"time"
 
 	"github.com/akleizor/ccmorph/quota"
-	"github.com/akleizor/ccmorph/util"
+	"github.com/akleizor/ccmorph/util/modelid"
 )
 
 // The month bar borrows quota's all-unpriced answer (#301): a month whose every
@@ -401,7 +401,7 @@ func TestAColdPickPaysItsPrefixWrite(t *testing.T) {
 }
 
 func TestMarkColdWarmsOnlyTheSessionsOwnModel(t *testing.T) {
-	t.Setenv(util.TierEnvKey("sonnet"), "claude-sonnet-5-5")
+	t.Setenv(modelid.TierEnvKey("sonnet"), "claude-sonnet-5-5")
 	opts := []Option{
 		{Profile: "home", Model: "claude-sonnet-5-5"},
 		{Profile: "home", Model: "claude-opus-5-5"},
