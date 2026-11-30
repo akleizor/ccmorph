@@ -400,22 +400,55 @@ func TestAColdPickPaysItsPrefixWrite(t *testing.T) {
 	}
 }
 
-func TestMarkColdWarmsOnlyTheSessionsOwnAliases(t *testing.T) {
+func TestMarkColdWarmsOnlyTheSessionsOwnModel(t *testing.T) {
 	t.Setenv(util.TierEnvKey("sonnet"), "claude-sonnet-5-5")
 	opts := []Option{
 		{Profile: "home", Model: "claude-sonnet-5-5"},
 		{Profile: "home", Model: "claude-opus-5-5"},
 		{Profile: "other", Model: "claude-sonnet-5-5"},
 	}
-	markCold("home", opts)
+	// No reading of the session's model: its profile's aliases stand in.
+	markCold("home", "", opts)
 	if opts[0].Cold {
 		t.Fatal("the session's own alias is warm")
 	}
 	if !opts[1].Cold || !opts[2].Cold {
 		t.Fatalf("another model or another account is cold: %+v", opts)
 	}
-	markCold("", opts)
-	if opts[1].Cold || opts[2].Cold {
+	// The transcript names the model the last turn ran: only that one is warm.
+	markCold("home", "claude-opus-5-5", opts)
+	if !opts[0].Cold || opts[1].Cold || !opts[2].Cold {
+		t.Fatalf("only the model the session ran, on its own profile, is warm: %+v", opts)
+	}
+	markCold("", "claude-opus-5-5", opts)
+	if opts[0].Cold || opts[1].Cold || opts[2].Cold {
 		t.Fatal("a run with no session has no cache to miss")
+	}
+}
+
+func TestSessionModelReadsTheLastAssistantTurn(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "t.jsonl")
+	lines := `{"type":"user","message":{"role":"user","content":"hi"}}
+{"type":"assistant","message":{"role":"assistant","model":"claude-sonnet-5-5","content":[]}}
+{"type":"assistant","message":{"role":"assistant","model":"claude-opus-5-5","content":[]}}
+`
+	if err := os.WriteFile(path, []byte(lines), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if got := sessionModel(path); got != "claude-opus-5-5" {
+		t.Fatalf("got %q, want the last turn's model", got)
+	}
+	// A transcript past the tail window still answers from its own end.
+	pad := strings.Repeat(`{"type":"user","message":{"role":"user","content":"`+strings.Repeat("x", 2000)+`"}}`+"\n", 200)
+	tail := `{"type":"assistant","message":{"role":"assistant","model":"claude-haiku-5-5","content":[]}}` + "\n"
+	if err := os.WriteFile(path, []byte(pad+tail), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if got := sessionModel(path); got != "claude-haiku-5-5" {
+		t.Fatalf("got %q, want the model past the tail window", got)
+	}
+	if got := sessionModel(filepath.Join(dir, "absent.jsonl")); got != "" {
+		t.Fatalf("got %q, want nothing for a transcript that cannot be read", got)
 	}
 }

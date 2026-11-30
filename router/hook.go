@@ -2,6 +2,7 @@ package router
 
 import (
 	"bufio"
+	"bytes"
 	"encoding/json"
 	"fmt"
 	"github.com/akleizor/ccmorph/agentproxy"
@@ -81,10 +82,11 @@ var hookBudget = 16 * time.Second
 // call left as written. The hook never denies a call. An explicit model or a fork stays the caller's.
 func PreToolUse(in io.Reader, w io.Writer) {
 	var ev struct {
-		SessionID string         `json:"session_id"`
-		ToolName  string         `json:"tool_name"`
-		ToolInput map[string]any `json:"tool_input"`
-		ToolUseID string         `json:"tool_use_id"`
+		SessionID      string         `json:"session_id"`
+		ToolName       string         `json:"tool_name"`
+		ToolInput      map[string]any `json:"tool_input"`
+		ToolUseID      string         `json:"tool_use_id"`
+		TranscriptPath string         `json:"transcript_path"`
 	}
 	if json.NewDecoder(in).Decode(&ev) != nil || ev.ToolName != "Agent" && ev.ToolName != "Task" {
 		return
@@ -114,7 +116,8 @@ func PreToolUse(in io.Reader, w io.Writer) {
 	// that follows, so the second route shares the window the hook started
 	// with instead of re-arming it (#873).
 	deadline := time.Now().Add(hookBudget)
-	d, err := Decide(c, Request{Prompt: str("prompt"), Effort: str("effort"), Only: only, Home: session, Deadline: deadline})
+	d, err := Decide(c, Request{Prompt: str("prompt"), Effort: str("effort"), Only: only, Home: session,
+		HomeModel: sessionModel(ev.TranscriptPath), Deadline: deadline})
 	if err != nil || d.Pick == nil { // the router picks a model; it never blocks the call
 		reason := "no profile serves this agent's kind and tier"
 		if err != nil {
@@ -158,6 +161,7 @@ func PreToolUse(in io.Reader, w io.Writer) {
 	}
 	if alias == "" && session != "" { // decide again among what this session runs natively
 		d2, err := Decide(c, Request{Prompt: str("prompt"), Effort: str("effort"), Kind: d.Task.Kind, Tier: d.Task.Tier, Only: []string{session}, Home: session,
+			HomeModel: sessionModel(ev.TranscriptPath),
 			Keep: func(o Option) bool { return aliasFor(session, o.Model) != "" }, Deadline: deadline})
 		if err == nil && d2.Pick != nil {
 			d2.Task = d.Task
@@ -263,6 +267,47 @@ func SubagentStop(in io.Reader, w io.Writer) {
 	if hint := complete(c, id, text, hard); hint != "" {
 		hookOut(w, map[string]any{"systemMessage": hint})
 	}
+}
+
+// sessionModel is the model the session's last assistant turn ran, read from
+// the tail of its transcript: the hook is handed the path, and that model is
+// the only one whose prompt cache is warm for a spawn. "" when it cannot be
+// read, and the caller then falls back to the profile's aliases.
+func sessionModel(path string) string {
+	f, err := os.Open(path)
+	if err != nil {
+		return ""
+	}
+	defer f.Close()
+	const tail = 256 << 10
+	off := int64(0)
+	if fi, err := f.Stat(); err == nil && fi.Size() > tail {
+		off = fi.Size() - tail
+	}
+	if _, err := f.Seek(off, io.SeekStart); err != nil {
+		return ""
+	}
+	b, err := io.ReadAll(f)
+	if err != nil {
+		return ""
+	}
+	if off > 0 { // the seek may land mid-line: drop the fragment
+		if i := bytes.IndexByte(b, '\n'); i >= 0 {
+			b = b[i+1:]
+		}
+	}
+	lines := bytes.Split(b, []byte{'\n'})
+	for _, line := range slices.Backward(lines) {
+		var e struct {
+			Message struct {
+				Model string `json:"model"`
+			} `json:"message"`
+		}
+		if json.Unmarshal(line, &e) == nil && e.Message.Model != "" {
+			return e.Message.Model
+		}
+	}
+	return ""
 }
 
 func lastAssistant(path string) string {

@@ -342,16 +342,28 @@ func effPrice(o Option) float64 {
 	return o.Price * (1 + coldWrite)
 }
 
-// markCold marks the options that share no prompt cache with the caller: a
-// hook that names its session's profile (Request.Home) warms only that
-// profile's own aliases. A caller with no Home marks nothing: a separate run
-// has no cache to miss.
-func markCold(home string, opts []Option) {
+// markCold marks the options that share no prompt cache with the caller: only
+// the model the session's last turn ran, on the session's own profile, is
+// warm. With no reading of that model, the profile's own aliases stand in, as
+// every one of them may be the session's. A caller with no Home marks nothing:
+// a separate run has no cache to miss.
+func markCold(home, homeModel string, opts []Option) {
 	for i := range opts {
-		opts[i].Cold = home != "" &&
-			(opts[i].Profile != home || aliasFor(home, strings.TrimSuffix(opts[i].Model, "[1m]")) == "")
+		opts[i].Cold = home != "" && !warmOn(home, homeModel, opts[i])
 	}
 }
+
+func warmOn(home, homeModel string, o Option) bool {
+	if o.Profile != home {
+		return false
+	}
+	if homeModel != "" {
+		return trim1m(o.Model) == trim1m(homeModel)
+	}
+	return aliasFor(home, trim1m(o.Model)) != ""
+}
+
+func trim1m(model string) string { return strings.TrimSuffix(model, "[1m]") }
 
 func cmpInf(a, b float64) float64 {
 	if a == b {
