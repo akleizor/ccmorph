@@ -1,10 +1,13 @@
 """ccmorph-rc-hosts: config parsing and the relaunch policy."""
+import io
 import json
 import os
 import subprocess
 import threading
 import time
 import types
+import urllib.error
+import urllib.parse
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -4594,6 +4597,452 @@ def test_a_truncated_api_reply_does_not_stop_the_supervisor(tmp_path, monkeypatc
     assert len(seen) >= 3, (
         f"only {len(seen)} request(s) reached the listener: each of the three calls must "
         "read the truncated reply through api() for the 2026-10-14 exit to be guarded at all")
+
+
+class ListAnswer:
+    """A Code Sessions answer as the fake opener returns it: status, headers and
+    body. The requests recorded beside it prove a refused answer was still one
+    request, never a retry loop."""
+
+    def __init__(self, status, body=b"", content_type=None):
+        self.status = status
+        self.headers = {} if content_type is None else {"Content-Type": content_type}
+        self.body = body
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *a):
+        pass
+
+    def read(self):
+        return self.body
+
+
+def list_request(status="active", cursor=None):
+    return (f"/v1/code/sessions?limit=100&statuses={status}"
+            + (f"&cursor={cursor}" if cursor else ""))
+
+
+def serve_lists(m, monkeypatch, answer):
+    """`DIRECT.open` answers from `answer(request)`: a ListAnswer is returned, an
+    exception is raised (standing in for urllib's HTTPError)."""
+    requests = []
+
+    def open_(req, timeout):
+        requests.append(req)
+        got = answer(req)
+        if isinstance(got, Exception):
+            raise got
+        return got
+    monkeypatch.setattr(m.DIRECT, "open", open_)
+    return requests
+
+
+def http_error(status, body=b"", content_type=None, fp=None):
+    headers = {} if content_type is None else {"Content-Type": content_type}
+    return urllib.error.HTTPError("https://api.anthropic.com/v1/code/sessions", status,
+                                  "upstream said no", headers,
+                                  fp if fp is not None else io.BytesIO(body))
+
+
+def secret_spellings(token, cursor):
+    """Every spelling a responder may reflect: the bearer as sent, and the
+    cursor both as typed in the query and as a query parser decodes it."""
+    out = [token] if token else []
+    if cursor:
+        out.append(cursor)
+        for decoded in (urllib.parse.unquote(cursor), urllib.parse.unquote_plus(cursor)):
+            if decoded and decoded not in out:
+                out.append(decoded)
+    return out
+
+
+@pytest.mark.parametrize("status, body, content_type, via_error, token, cursor", [
+    pytest.param(200, b"<!DOCTYPE html><title>Bad gateway</title>", "text/html; charset=UTF-8",
+                 False, "tok", None, id="200-html"),
+    pytest.param(503, b"<html><body>Service Unavailable</body></html>", "text/html; charset=UTF-8",
+                 True, "tok", None, id="urllib-http-error-503-html"),
+    pytest.param(200, b"<html>untyped</html>", None, False, "tok", None, id="missing-content-type"),
+    pytest.param(200, b"", "application/json", False, "tok", None, id="blank-body"),
+    pytest.param(200, b"\xff\xfe\r\n<html>" + b"A" * 300, "text/html", False, "tok", None,
+                 id="long-control-non-utf8"),
+    pytest.param(200, b"<html>" + b"B" * 300, "text/html\r\nX-Forged: yes", False, "tok", None,
+                 id="escaped-media-type"),
+    pytest.param(200, b"denied tok-secret-canary here", "text/html", False,
+                 "tok-secret-canary", None, id="reflected-bearer"),
+    pytest.param(200, b"denied cur-secret-canary here", "text/html", False,
+                 "tok", "cur-secret-canary", id="reflected-cursor"),
+    pytest.param(200, b"x" * 60 + b"tok-secret-canary" + b"-tail", "application/json", False,
+                 "tok-secret-canary", None, id="bearer-crossing-the-cutoff"),
+    pytest.param(200, b"y" * 58 + b"cur-secret-canary" + b"-tail", "application/json", False,
+                 "tok", "cur-secret-canary", id="cursor-crossing-the-cutoff"),
+    pytest.param(200, b"reflected cursor+canary here", "text/html", False,
+                 "tok", "cursor%2Bcanary", id="percent-decoded-cursor"),
+    pytest.param(200, b"reflected cursor canary here", "text/html", False,
+                 "tok", "cursor+canary", id="plus-decoded-cursor"),
+    pytest.param(200, b"NaN", "application/json", False, "tok", None, id="decoder-nan"),
+    pytest.param(200, b"Infinity", "application/json", False, "tok", None, id="decoder-infinity"),
+    pytest.param(200, b"null", "application/json", False, "tok", None, id="json-null"),
+    pytest.param(200, b"[]", "application/json", False, "tok", None, id="json-array"),
+])
+def test_malformed_session_list_diagnostic(tmp_path, monkeypatch, capsys,
+                                           status, body, content_type, via_error, token, cursor):
+    """The 2026-11-30 outage logged only `Expecting value: line 1 column 1`, 29
+    times: no status, media type or body, so an upstream error page could not be
+    told from a local decoding bug. One line must now name the responder --
+    and only from a bounded, escaped sample with this request's bearer and
+    cursor redacted before either field is cut."""
+    m = load()
+    answer = (http_error(status, body, content_type) if via_error
+              else ListAnswer(status, body, content_type))
+    requests = serve_lists(m, monkeypatch, lambda req: answer)
+    with pytest.raises(m.MalformedSessionList) as raised:
+        m.api("GET", list_request("active", cursor), token)
+    assert isinstance(raised.value, ValueError)     # LOGIN_ERRORS catches it
+    assert raised.value.status == status
+    assert str(raised.value) == "malformed session list answer"   # the body is not interpolated
+    assert len(requests) == 1
+
+    out = capsys.readouterr().out
+    lines = [line for line in out.splitlines() if "malformed session list answer" in line]
+    assert len(lines) == 1, out
+    line = lines[0]
+    assert "GET /v1/code/sessions statuses=active:" in line
+    assert f"HTTP {status}" in line
+    assert "limit=100" not in line and "cursor=" not in line     # never the raw URL
+    spellings = secret_spellings(token, cursor)
+    for secret in spellings:
+        assert secret not in out
+    assert "charset" not in line                                 # media parameters dropped
+    if content_type is None:
+        assert "content-type <missing>" in line
+    elif "X-Forged" in content_type:
+        # escaped: the header's CRLF is two characters in the log, not a forged line
+        assert "content-type text/html\\r\\nX-Forged: yes" in line
+        assert "\r" not in line
+    else:
+        assert f"content-type {content_type.split(';', 1)[0].strip()}" in line
+    sample = body
+    for secret in sorted(set(spellings), key=len, reverse=True):
+        sample = sample.replace(secret.encode(), b"[redacted]")
+    assert f"body {sample[:m.LIST_SAMPLE]!r}" in line
+    if b"[redacted]" in sample[:m.LIST_SAMPLE]:
+        assert "[redacted]" in line
+
+
+def test_session_list_keeps_http_error_and_empty_mutation_semantics(tmp_path, monkeypatch, capsys):
+    """Diagnostics must not change what an answer means: a JSON list under a
+    misleading media type is still a list, a JSON HTTP error is still an
+    HTTPError (the login and mutation routes read its code), a malformed 401
+    still asks for a login once, and an empty mutation answer is still `{}`."""
+    row = {"id": "cse_01R", "environment_id": "env_01R"}
+
+    m = load()      # a JSON body wins over the advertised type
+    serve_lists(m, monkeypatch, lambda req: ListAnswer(
+        200, json.dumps({"data": [row]}).encode(), "text/plain"))
+    assert m.sessions("tok", "active") == [row]
+    assert "malformed" not in capsys.readouterr().out
+
+    m = load()      # a legitimate empty list is JSON, unlike the blank answer above
+    serve_lists(m, monkeypatch, lambda req: ListAnswer(200, b'{"data": []}', "application/json"))
+    assert m.sessions("tok", "active") == []
+    assert "malformed" not in capsys.readouterr().out
+
+    # Reject non-JSON numeric constants and non-object pages before session
+    # handling so a malformed response fails only the current poll.
+    for bad in (b"NaN", b"Infinity", b"null", b"[]"):
+        m = load()
+        serve_lists(m, monkeypatch,
+                    lambda req, body=bad: ListAnswer(200, body, "application/json"))
+        with pytest.raises(m.MalformedSessionList):
+            m.sessions("tok", "active")
+        assert "malformed session list answer" in capsys.readouterr().out
+    m = load()
+    monkeypatch.setattr(m, "host_envs", lambda folders: {"env_01R": "repo"})
+    monkeypatch.setattr(m, "account_token", lambda: "tok")
+    serve_lists(m, monkeypatch, lambda req: ListAnswer(200, b"NaN", "application/json"))
+    assert m.host_sessions(["repo"], "active") == ("", [])   # the poll survives it
+    assert "malformed session list answer" in capsys.readouterr().out
+
+    m = load()      # a JSON HTTP error keeps its HTTPError
+    serve_lists(m, monkeypatch, lambda req: http_error(
+        500, b'{"error": {"type": "api_error"}}', "text/plain"))
+    with pytest.raises(urllib.error.HTTPError) as failure:
+        m.sessions("tok", "active")
+    assert failure.value.code == 500
+    assert "malformed" not in capsys.readouterr().out
+
+    m = load()      # an unreadable error body keeps the HTTPError, never masks it
+    class Broken(io.BytesIO):
+        def read(self, *a):
+            raise m.http.client.IncompleteRead(b"partial")
+    serve_lists(m, monkeypatch, lambda req: http_error(503, content_type="text/html", fp=Broken()))
+    with pytest.raises(urllib.error.HTTPError) as failure:
+        m.sessions("tok", "active")
+    assert failure.value.code == 503
+    assert "malformed" not in capsys.readouterr().out
+
+    m = load()      # a malformed 401 keeps the once-per-episode signed-out hint
+    monkeypatch.setattr(m, "host_envs", lambda folders: {"env_01R": "repo"})
+    monkeypatch.setattr(m, "account_token", lambda: "tok")
+    monkeypatch.setattr(m, "account_login", lambda: {})          # no refreshToken
+    monkeypatch.setattr(m, "account_name", lambda: "acct")
+    serve_lists(m, monkeypatch, lambda req: http_error(401, b"<html>denied</html>", "text/html"))
+    for _ in range(2):
+        assert m.host_sessions(["repo"], "active") == ("", [])
+    out = capsys.readouterr().out
+    assert out.count("active session check failed: HTTP 401; fix: ccmorph login acct") == 1
+    assert out.count("malformed session list answer") >= 1     # one answer, one diagnostic
+    assert m.signed_out_session_reported is True
+
+    m = load()      # a JSON 401 keeps the HTTPError's own reason, and the hint is once only
+    monkeypatch.setattr(m, "host_envs", lambda folders: {"env_01R": "repo"})
+    monkeypatch.setattr(m, "account_token", lambda: "tok")
+    monkeypatch.setattr(m, "account_login", lambda: {})
+    monkeypatch.setattr(m, "account_name", lambda: "acct")
+    serve_lists(m, monkeypatch, lambda req: http_error(
+        401, b'{"error": {"type": "authentication_error"}}', "text/plain"))
+    for _ in range(2):
+        assert m.host_sessions(["repo"], "active") == ("", [])
+    out = capsys.readouterr().out
+    assert out.count(
+        "active session check failed: HTTP Error 401: upstream said no; "
+        "fix: ccmorph login acct") == 1
+    assert "malformed session list" not in out
+
+    m = load()      # successful empty mutations are unchanged
+    serve_lists(m, monkeypatch, lambda req: ListAnswer(200, b""))
+    assert m.api("DELETE", "/v1/code/sessions/cse_01A", "tok") == {}
+    assert m.api("POST", "/v1/environments/env_01R/bridge/reconnect", "tok",
+                 {"session_id": "cse_01R"}) == {}
+    assert "malformed" not in capsys.readouterr().out
+
+
+def test_malformed_session_list_keeps_state_and_recovers(tmp_path, monkeypatch, capsys):
+    """A non-JSON active list is this poll's failure, not an empty account: BUSY,
+    the park/retry/failure state and every host stay exactly as they were and
+    nothing is stopped or handed back. The next due recovery check uses its
+    first complete list normally, with one hand-back and its usual state."""
+    m = load()
+    monkeypatch.setattr(m, "BUSY", tmp_path / "busy.json")
+    repo = tmp_path / "repo"
+    (repo / ".claude").mkdir(parents=True)
+    (repo / ".claude" / "rc-host.json").write_text(json.dumps({"environmentId": "env_01R"}))
+    m.BUSY.write_text(json.dumps({"cse_01B": "busy"}))
+
+    malformed, requests = [True], []
+
+    def open_(req, timeout):
+        requests.append(req)
+        if req.get_method() == "POST":
+            return ListAnswer(200, b"")
+        if malformed[0]:
+            return ListAnswer(200, b"<html>edge page, not JSON</html>", "text/html")
+        return ListAnswer(200, json.dumps({"data": [{
+            "id": "cse_01B", "environment_id": "env_01R",
+            "connection_status": "disconnected"}]}).encode(), "application/json")
+    monkeypatch.setattr(m.DIRECT, "open", open_)
+    monkeypatch.setattr(m, "account_token", lambda: "tok")
+    monkeypatch.setattr(m, "keep_login_fresh", lambda clock, now: None)
+    monkeypatch.setattr(m, "restart_logged_out", lambda hosts, now: None)
+    clock = [1000.0]
+    monkeypatch.setattr(m, "time", _ScriptedTime(m.time, clock, m.time.sleep))
+    h = m.Host(str(repo), "profile")
+    proc, starts, stops = FakeProc(), [], []
+    h.proc, h.started = proc, 0.0
+    monkeypatch.setattr(h, "start", lambda: starts.append(1))
+    monkeypatch.setattr(h, "stop", lambda: stops.append(1))
+    hosts = {str(repo): h}
+    state = m.Clock()
+    state.last_recover, state.last_idle_check = -m.RECOVER_EVERY, clock[0]
+    state.parked = {"cse_01P": (0, 0.0, 0)}
+    state.recovered = {("cse_01Q", 0): 0.0}
+    state.hand_back_failed = {("cse_01F", 0)}
+    state.hand_back_tries = {("cse_01T", 0): 2}
+    frozen = (dict(state.recovered), set(state.hand_back_failed),
+              dict(state.parked), dict(state.hand_back_tries))
+
+    for _ in range(3):                      # three recovery checks, two active readers each
+        m.cycle(hosts, [str(repo)], clock[0], state)
+        clock[0] += m.RECOVER_EVERY
+
+    assert len(requests) == 6
+    assert all(r.get_method() == "GET" for r in requests)
+    assert (starts, stops) == ([], [])
+    assert h.proc is proc
+    assert m.BUSY.read_text() == json.dumps({"cse_01B": "busy"})
+    assert (state.recovered, state.hand_back_failed,
+            state.parked, state.hand_back_tries) == frozen
+    assert capsys.readouterr().out.count("malformed session list answer") >= 1
+
+    malformed[0] = False                    # the API answers JSON again
+    m.cycle(hosts, [str(repo)], clock[0], state)
+    posts = [r for r in requests if r.get_method() == "POST"]
+    assert len(posts) == 1
+    assert json.loads(posts[0].data) == {"session_id": "cse_01B"}
+    assert state.recovered[("cse_01B", 0)] == clock[0]
+    assert state.hand_back_tries[("cse_01B", 0)] == 1
+    assert json.loads(m.BUSY.read_text()) == {"cse_01B": "requeued"}
+
+
+def test_malformed_later_session_page_is_not_actionable(tmp_path, monkeypatch, capsys):
+    """Pagination is all-or-nothing: page one holds a parkable idle session, a
+    removable archived worktree, a purge-eligible bridge record and a pinned
+    host row, but malformed page two means none of them is acted on. The first
+    complete answer afterwards handles the same records normally, so the
+    failure was never latched."""
+    m = load()
+    repo = tmp_path / "repo"
+    (repo / ".claude").mkdir(parents=True)
+    (repo / ".claude" / "rc-host.json").write_text(json.dumps({"environmentId": "env_01R"}))
+    (repo / ".claude" / "worktrees" / "bridge-cse_01A").mkdir(parents=True)
+    monkeypatch.setattr(m, "account_token", lambda: "tok")
+    old = "2020-01-01T00:00:00Z"
+    now, limit, purge = m.stamp(old) + 400 * 86400, 86400, 7 * 86400
+    active = [{"id": "cse_01P", "environment_id": "env_01R", "connection_status": "connected",
+               "worker_status": "idle", "last_event_at": old, "user_message_count": 1}]
+    archived = [
+        {"id": "cse_01A", "environment_id": "env_01R", "updated_at": old},
+        {"id": "cse_01G", "environment_id": "env_01G", "environment_kind": "bridge",
+         "updated_at": old},
+        {"id": "cse_01H", "environment_id": "env_01H", "environment_kind": "bridge",
+         "updated_at": old},
+    ]
+    malformed, deletes, git_runs = [True], [], []
+
+    def answer(req):
+        path = req.full_url[len(m.API):]
+        if req.get_method() != "GET":
+            deletes.append(path)
+            return ListAnswer(200, b"")
+        if malformed[0] and "cursor=p2" in path:
+            return ListAnswer(200, b"<html>second page is not JSON</html>", "text/html")
+        rows = archived if "statuses=archived" in path else active
+        if malformed[0]:
+            return ListAnswer(200, json.dumps({"data": rows, "next_cursor": "p2"}).encode(),
+                              "application/json")
+        return ListAnswer(200, json.dumps({"data": [
+            row for row in rows if row["id"] == "cse_01G"]}).encode(), "application/json")
+    serve_lists(m, monkeypatch, answer)
+    killed = []
+
+    class NoKill:
+        def __getattr__(self, name):
+            return getattr(os, name)
+
+        def kill(self, pid, sig):
+            killed.append((pid, sig))
+    monkeypatch.setattr(m, "os", NoKill())
+    monkeypatch.setattr(m, "session_pid", lambda sid: os.getpid())
+    monkeypatch.setattr(m, "gone_within", lambda pid, seconds: False)
+    monkeypatch.setattr(m, "subprocess", ScriptedPopen(
+        m.subprocess, run=lambda cmd, *a, **kw: git_runs.append(cmd) or SimpleNamespace(
+            returncode=1, stdout="", stderr="")))
+
+    parked = {}
+    m.park_idle([str(repo)], now, parked, 3600)
+    m.clean_archived([str(repo)], now, limit, purge, pinned=("session_01H",))
+    settled = m.delete_host(m.Host(str(tmp_path / "bridge"), "", ("--session-id", "session_01H")))
+
+    assert killed == [] and git_runs == [] and deletes == []
+    assert parked == {}
+    assert settled is False                 # the pin waits for a complete list
+
+    malformed[0] = False                    # a complete answer is not held back
+    m.purge_archived([str(repo)], now, purge)
+    assert deletes == ["/v1/code/sessions/cse_01G"]
+    assert "archived > 7 days; session deleted" in capsys.readouterr().out
+
+
+class FakeMonotonic:
+    """The loaded module's own `time`, with monotonic under the test's control.
+    Only that module's binding is replaced: the shared stdlib clock stays real
+    for any leaked thread (#982, GH-1002)."""
+
+    def __init__(self):
+        self.mono, self.wall = 0.0, 1_700_000_000.0
+
+    def monotonic(self):
+        return self.mono
+
+    def time(self):
+        return self.wall
+
+    def __getattr__(self, name):
+        return getattr(time, name)
+
+
+def test_malformed_session_list_diagnostics_share_a_cooldown(tmp_path, monkeypatch, capsys):
+    """The 2026-11-30 run wrote 29 identical lines in 4.5 minutes. One
+    diagnostic per status stream per 60 monotonic seconds is enough to name the
+    responder: the changing page, the cursor and wall time cannot bring the
+    per-poll flood back, no read is skipped, and a healthy answer inside the
+    window is processed without resetting the cooldown."""
+    m = load()
+    repo = tmp_path / "repo"
+    (repo / ".claude").mkdir(parents=True)
+    (repo / ".claude" / "rc-host.json").write_text(json.dumps({"environmentId": "env_01R"}))
+    monkeypatch.setattr(m, "account_token", lambda: "tok")
+    clock = FakeMonotonic()
+    monkeypatch.setattr(m, "time", clock)
+    requests, flip, healthy = [], [0], [False]
+    row = {"id": "cse_01R", "environment_id": "env_01R"}
+
+    def answer(req):
+        requests.append(req)
+        path = req.full_url[len(m.API):]
+        if req.get_method() != "GET":
+            return ListAnswer(200, b"")
+        flip[0] += 1
+        if "statuses=archived" in path:
+            if "cursor=" not in path:
+                return ListAnswer(200, json.dumps({
+                    "data": [{"id": "cse_01A", "environment_id": "env_01R",
+                              "updated_at": "2026-01-01T00:00:00Z"}],
+                    "next_cursor": f"arch-{flip[0]}"}).encode(), "application/json")
+            return ListAnswer(200, f"<html>archived page {flip[0]}</html>".encode(), "text/html")
+        if "cursor=" not in path and healthy[0]:
+            return ListAnswer(200, json.dumps({"data": [row]}).encode(), "application/json")
+        if "cursor=" not in path:
+            return ListAnswer(200, json.dumps({
+                "data": [row], "next_cursor": f"cur-{flip[0]}"}).encode(), "application/json")
+        return ListAnswer(200, f"<html>active page {flip[0]}</html>".encode(), "text/html")
+    serve_lists(m, monkeypatch, answer)
+
+    times = [0.0, 0.0, 30.0, 30.0, 45.0, 45.0, 59.0, 60.0,
+             80.0, 80.0, 100.0, 100.0, 120.0, 120.0, 140.0, 140.0,
+             160.0, 160.0, 180.0, 180.0, 200.0, 200.0, 220.0, 220.0,
+             240.0, 240.0, 260.0, 260.0, 265.0]
+    assert len(times) == 29 and times[-1] - times[0] == 265
+    outputs = []
+    for i, when in enumerate(times):
+        clock.mono = when
+        clock.wall += 3600.0                     # a wall jump must not gate the cooldown
+        if i == 8:                               # t=80: a complete answer inside the window
+            healthy[0] = True
+            assert m.host_sessions([str(repo)], "active") == ("tok", [(str(repo), row)])
+            healthy[0] = False
+        else:
+            assert m.host_sessions([str(repo)], "active") == ("", [])
+        outputs.append(capsys.readouterr().out)
+
+    active = "".join(outputs)
+    assert active.count("GET /v1/code/sessions statuses=active: malformed") == 5
+    assert "malformed session list answer" in outputs[0]        # first line is immediate
+    assert "malformed session list answer" not in outputs[1]    # same timestamp: shared line
+    assert "malformed session list answer" not in outputs[6]    # 59 s: suppressed
+    assert "malformed session list answer" in outputs[7]        # 60 s: emitted
+    assert len(requests) == 57          # 28 malformed reads x 2 pages + one healthy read
+    cursors = {r.full_url for r in requests if "statuses=active" in r.full_url and "cursor=" in r.full_url}
+    assert len(cursors) > 1             # the page, cursor and wall time all changed
+
+    before = len(requests)
+    m.clean_archived([str(repo)], m.stamp("2026-01-01T00:00:00Z") + 100 * 86400, 86400, 7 * 86400)
+    out = capsys.readouterr().out
+    assert out.count("GET /v1/code/sessions statuses=archived: malformed") == 1
+    assert "statuses=active: malformed" not in out              # its own cooldown, still held
+    assert len(requests) - before == 4                          # lookup + purge, each two pages
 
 
 def test_purge_days_is_a_setting_not_a_folder():
