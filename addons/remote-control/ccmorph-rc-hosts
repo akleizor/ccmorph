@@ -57,7 +57,18 @@ used lately".
 An active phone session keeps a process until it has had no event for
 park_hours (default 6, 0 = never): then an idle one's process is ended and the
 session is parked, so it holds no memory; its next message wakes it in about
-RECOVER_EVERY seconds (below). A session's
+RECOVER_EVERY seconds (below). What the process had started ends with it
+(#1128): the supervisor keeps a census-built record of each worktree worker's
+tree -- ownership by kernel ancestry and start marks, never by command line,
+port or process group -- and a park ends the worker and every process proved
+below it before the park is recorded; a tree whose stop cannot be confirmed is
+logged unconfirmed and retried on the supervisor's ticks, and the session is
+not recorded as parked until its tree settles. A worker that exits while its
+session stays (a crash, an idle exit) is noticed on the next census and the
+same cleanup reaps its observed descendants, so a dev server started by a
+session cannot outlive it as an orphan under init; the limit is honest: a
+process that detached before any census saw it under its worker was never
+owned by this record and is never chased. A session's
 process can end while it stays active (archive then unarchive, an idle exit, a
 crash), and neither Claude Code nor the server reliably restarts it, so the app
 would show it working forever. Every RECOVER_EVERY seconds the supervisor lists
@@ -225,6 +236,29 @@ def proc_started(pid):
     return core_line("rc-proc-started", pid, absent=None) or None
 
 
+def proc_census():
+    """Every process the kernel census can see, as one list of rows —
+    {"pid", "ppid", "start", "zombie"} — from ONE core call (rc-proc-census:
+    kern.proc.all on macOS, one stat record per numeric /proc entry on Linux,
+    and nobody's argv). A row's "start" is the same mark proc_started() answers
+    for that pid, and "zombie" that the process exited and only waits to be
+    reaped. None when the census could not be read at all, which a caller reads
+    as "this tick knows nothing" — never as "no process holds those pids": a
+    process missing from a census or unreadable in it is not proof of death
+    (#1128). A process that exited while the read walked the table may simply
+    be absent."""
+    out = core_line("rc-proc-census", absent=None)
+    if not out:
+        return None
+    try:
+        rows = [{"pid": int(r["pid"]), "ppid": int(r["ppid"]),
+                 "start": str(r["start"]), "zombie": bool(r["zombie"])}
+                for r in json.loads(out)]
+    except (ValueError, TypeError, KeyError) as e:
+        raise CoreUnavailable("{} util rc-proc-census: unreadable census ({})".format(CORE, e))
+    return rows or None
+
+
 def switch_edge(edges):
     """The shared edge `ccmorph-rc <profile> --switch` hands a profile to: (how
     many edges under `edges` serve, that edge's record with its "started" added --
@@ -303,6 +337,8 @@ REHAND_NOT_HELD = 3   # ccmorph-rc's REHAND_NOT_HELD (kept equal by tests/rc_hos
 GRACE_INTERRUPT = 12   # seconds for a host to deregister and exit on SIGINT
 GRACE_TERM = 5         # seconds more before SIGKILL, if the interrupt was ignored
 STOP_POLL = 0.1        # seconds between liveness probes while a stop waits for its pid
+TREE_GRACE = GRACE_TERM   # seconds a worker's tree gets per round: TERM, wait, KILL, wait (#1128)
+TREE_POLL = 0.5        # seconds between censuses while a park waits for its tree (one core call per look)
 IDLE_CHECK = 600
 LOG_CAP = 5_000_000   # a log past this is rotated to .log.1 (at start, and while running)
 LOG_KEEP_DAYS = 7     # session records stay a week: enough to debug a turn, and nothing reads an older file
@@ -1712,16 +1748,16 @@ def claude_rest(row: str, claude: "tuple[str, ...]", node: "tuple[str, ...]" = (
 
 
 def session_child_id(row: str, claude: "tuple[str, ...]", node: "tuple[str, ...]" = (),
-                     pid: "int | None" = None) -> "str | None":
+                     pid: "int | None" = None, argv: "list[str] | None" = None) -> "str | None":
     """The --session-id a repo host's session child serves, read from its whole
     ps row (and `pid`'s argv, for node), or None when the row is no session
     child: claude itself (claude_rest()) carrying `--session-id <id>` and
     `--sdk-url`. The flags alone prove nothing: they can sit in any other
     command's arguments (`/bin/sh -c sleep --session-id x --sdk-url y`) (#758)."""
-    words = row.split()
+    words = argv if argv is not None else row.split()
     if "--sdk-url" not in words or "--session-id" not in words:
         return None                     # before claude_rest(), which may read argv
-    words = claude_rest(row, claude, node, pid) or []
+    words = claude_rest(row, claude, node, pid, argv=argv) or []
     if "--sdk-url" not in words or "--session-id" not in words:
         return None
     i = words.index("--session-id") + 1
@@ -1850,12 +1886,398 @@ def woke(s: dict, mark: tuple) -> bool:
     return (s.get("user_message_count") or 0) > count or (stamp(s.get("last_event_at")) or 0) > last
 
 
-def park_idle(folders: list[str], now: float, parked: dict[str, tuple], limit: float) -> list[str]:
+def _sid_body(sid: str) -> str:
+    """A session id as one comparison form: the body after the prefix, since the
+    same conversation is session_... in a pin and cse_... on the server (the rule
+    served_session() and record_session() already read by)."""
+    return sid.split("_", 1)[-1] or sid
+
+
+class Tree:
+    """One worktree worker of a repo host and every process proved below it,
+    keyed by the worker's exact identity: (folder, session id, pid, start token).
+
+    The key is the whole of #1128: a parked or dead worker's tree is acted on
+    only through members this record proved it owned while the ancestry was
+    visible, so a process that merely looks like `npm run dev` or that sits
+    under PPID 1 is never a target, a replacement worker for the same session
+    is a separate Tree, and a member the kernel later reparents keeps its place
+    -- it was proved before it moved, and reparenting does not move its start
+    token."""
+
+    def __init__(self, folder: str, sid: str, pid: int, start: str):
+        self.folder, self.sid, self.pid, self.start = folder, sid, pid, start
+        self.members = {pid: start}      # proven members: pid -> its start token
+        self.ending = False              # the worker identity is proved ended: cleanup latched
+        self.term_at: "float | None" = None   # last TERM round, on the supervisor's clock
+        self.kill_at: "float | None" = None   # last KILL round
+        self.said = False                # the unconfirmed-stop line is logged once per episode
+
+    @property
+    def key(self):
+        return (self.folder, self.sid, self.pid, self.start)
+
+
+class TreeWatch:
+    """Who owns which processes below each repo host's worker, and the one
+    owner of the promise that a session's tree ends with the session (#1128).
+
+    A parked session used to end with `os.kill(pid, SIGTERM)` on the worker's
+    top PID alone, and everything it had started -- a dev server, a watcher --
+    was reparented to init and ran on with no owner: one such tree burned ~5
+    CPU-hours in three days. This class owns a tree only by ancestry: roots are
+    the live wrapper Popen of a configured repo host (or, for a host an earlier
+    supervisor left running, a pointer pid that passed the full adoption proof),
+    and a member is a process whose census parentage reaches a worker whose own
+    kernel argv proves the session it serves. Every identity is the kernel's
+    start mark, re-read immediately before every signal.
+
+    What it cannot do, by design: it never sweeps by command line, CWD, port,
+    process group or "PPID 1", and it cannot own a process that forked away
+    before any census saw it under its worker -- so an already-orphaned tree is
+    invisible here, and no future tick of this class will ever chase one.
+    Unconfirmed is never reported as stopped: a tree whose members did not all
+    settle is logged as an unconfirmed stop and retried, and the session whose
+    park timed out is not recorded as parked."""
+
+    def __init__(self) -> None:
+        self.trees: "dict[tuple, Tree]" = {}   # Tree.key -> Tree
+
+    # -- one tracked identity, read against a census ---------------------------
+
+    @staticmethod
+    def _rows(census) -> "dict[int, dict]":
+        return {r["pid"]: r for r in census or []}
+
+    @staticmethod
+    def _settle(rows: "dict[int, dict]", pid: int, token: str) -> str:
+        """What this census says about the process the record (pid, token) names:
+        "alive" when the row carries that very token and is no zombie, "ended"
+        when the identity is proved over -- a replacement holds the pid, the row
+        says it exited and only waits to be reaped, or a probe proved it gone --
+        and "unknown" when the row is absent and no probe answered, or the
+        record has no token to prove anything with. Unknown settles nothing: it
+        neither signals nor retires. Only an explicit probe of "gone" settles a
+        missing row; a row that cannot be read is never read as a death."""
+        if pid <= 1 or not token:
+            return "unknown"                 # never a signal target, never a verdict
+        row = rows.get(pid)
+        if row is None:
+            return "ended" if probe(pid) == "gone" else "unknown"
+        if row["start"] != token:
+            return "ended"                   # a different process holds the pid now
+        if row["zombie"]:
+            return "ended"                   # exited; only the reaping is left
+        return "alive"
+
+    @staticmethod
+    def _signal(rows: "dict[int, dict]", pid: int, token: str, sig) -> None:
+        """One signal to one identity: the pid must hold the very process the
+        record names, re-read through proc_started() immediately before the
+        kill, and must be no zombie in this census. The token read and kill(2)
+        are not one atomic act -- a pid can be recycled in between -- which is
+        why only a census from this same tick may feed a signal, and why doubt
+        of any kind means no signal."""
+        if pid <= 1 or not token:
+            return
+        if (rows.get(pid) or {}).get("zombie"):
+            return
+        if proc_started(pid) != token:
+            return                           # recycled, replaced, unreadable or gone
+        try:
+            os.kill(pid, sig)
+        except OSError:                      # gone between the read and the kill, or not ours
+            pass
+
+    @staticmethod
+    def _expand(rows: "dict[int, dict]", members: "dict[int, str]",
+                blocked: "set[int]") -> "dict[int, str]":
+        """Every census row whose parent chain reaches a tracked member: a
+        freshly forked child of the tree belongs to the tree the moment the
+        census can prove it, and a reparented member's new children follow the
+        member, which keeps its place in the record. Seeds are the caller's
+        already-matching members only -- an identity that settled as ended (a
+        replacement holds its pid) must not adopt that replacement's children."""
+        out = dict(members)
+        changed = True
+        while changed:                       # chains forked in one second land together
+            changed = False
+            for pid, row in rows.items():
+                if pid <= 1 or pid in out or pid in blocked or not row["start"]:
+                    continue
+                if row["ppid"] in out:
+                    out[pid] = row["start"]
+                    changed = True
+        return out
+
+    def _refresh(self, tree: Tree, rows: "dict[int, dict]") -> None:
+        # Never use a missing/replaced member as a seed or cross into another
+        # observed worker's tree (including its reparented members).
+        seeds = {p: tok for p, tok in tree.members.items() if self._settle(rows, p, tok) == "alive"}
+        blocked = set(tree.members) - seeds.keys()
+        for other in self.trees.values():
+            if other is not tree:
+                blocked.update(p for p, tok in other.members.items()
+                               if (rows.get(p) or {}).get("start") == tok)
+        for p in blocked:
+            seeds.pop(p, None)
+        tree.members.update(self._expand(rows, seeds, blocked))
+
+    # -- roots: what a repo host provably is -----------------------------------
+
+    @staticmethod
+    def _live(h) -> bool:
+        """Whether this host's wrapper Popen is up right now (a fixture proc
+        without poll() is taken as up; its missing pid fails the root check)."""
+        proc = getattr(h, "proc", None)
+        if proc is None:
+            return False
+        poll = getattr(proc, "poll", None)
+        return poll() is None if callable(poll) else True
+
+    def _adopted_root(self, h, rows: "dict[int, dict]") -> "int | None":
+        """The host pid an earlier supervisor left on this folder, accepted as
+        the folder's root only on the full proof, and only when exactly one
+        candidate carries it: the folder's own `.claude/rc-host.json` names its
+        environment; the pointer names that same environment; the pid's kernel
+        argv proves an unpinned `claude
+        remote-control ... --spawn=worktree` host; its start token reads the
+        same on both sides of the argv read and matches this census; and no
+        other pointer on the folder passes. Anything short of that leaves the
+        folder unowned: an adopted wrapper is the base of every ownership claim
+        made under it, and a wrapper never proved has never a proved tree."""
+        try:
+            env_id = json.loads(Path(h.folder, ".claude", "rc-host.json").read_text())["environmentId"]
+        except (OSError, ValueError, KeyError, TypeError):
+            return None
+        if not env_id:
+            return None
+        claude, node = claude_paths(), node_paths()
+        found, seen = [], set()
+        for d in project_dirs(h.folder):
+            try:
+                data = json.loads((d / "bridge-pointer.json").read_text())
+            except (OSError, ValueError):
+                continue
+            if not isinstance(data, dict):
+                continue
+            pid = data.get("pid")
+            if not isinstance(pid, int) or pid <= 1 or pid in seen or pid == os.getpid():
+                continue
+            row = rows.get(pid)
+            if row is None or row["zombie"] or not row["start"]:
+                continue
+            pointer_env = data.get("environment_id") or data.get("environmentId")
+            if pointer_env != env_id:
+                continue
+            seen.add(pid)
+            start1 = proc_started(pid)
+            if start1 != row["start"]:
+                continue
+            argv = proc_argv(pid)
+            rest = claude_rest(" ".join(argv), claude, node, argv=argv) if argv else None
+            if proc_started(pid) != start1:          # the mark moved across the read
+                continue
+            if not rest or rest[:1] != ["remote-control"] or "--spawn=worktree" not in rest \
+                    or "--session-id" in rest:
+                continue
+            found.append(pid)
+        return found[0] if len(found) == 1 else None
+
+    # -- the supervisor's tick --------------------------------------------------
+
+    def observe(self, hosts: "dict[str, object]", now: float) -> None:
+        """One supervisor tick: refresh what every live repo host's workers own,
+        and advance the cleanup of every latched tree. Call it before the
+        reconnect and recovery steps and whatever `park_hours` says: a worker
+        can exit while parking is off, and its tree is the leak this class
+        exists for. An unread census owns nothing and settles nothing -- the
+        next healthy census retries."""
+        hosts = {h.folder: h for h in hosts.values()
+                 if not getattr(h, "edge", False) and not getattr(h, "session_id", None)}
+        if not hosts and not self.trees:
+            return                           # no repo hosts and nothing outstanding: no census
+        before = {f: self._live(h) for f, h in hosts.items()}   # wrapper poll BEFORE
+        census = proc_census()
+        if census is None:
+            return
+        rows = self._rows(census)
+        roots: "dict[str, int]" = {}         # folder -> proved root pid
+        for f, h in hosts.items():
+            if before.get(f) and self._live(h):                 # and AFTER discovery
+                pid = getattr(h.proc, "pid", None)
+                if isinstance(pid, int) and pid > 1 and (rows.get(pid) or {}).get("start"):
+                    roots[f] = pid
+            elif getattr(h, "proc", None) is None:
+                pid = self._adopted_root(h, rows)
+                if pid is not None:
+                    roots[f] = pid
+        self._attribute(roots, rows, now)
+        self._advance(rows, now)
+
+    def _root_of(self, pid: int, roots_by_pid: "dict[int, str]", rows: "dict[int, dict]") -> "str | None":
+        """The folder of the root this pid's ancestry reaches, or None: a walk
+        up the census itself, so a reparented process (its parent now outside
+        any root) is no longer under a root -- which is exactly why members are
+        retained by record and never re-derived here."""
+        cur, seen = pid, set()
+        while cur in rows and cur not in seen and len(seen) < 64:
+            if cur in roots_by_pid:
+                return roots_by_pid[cur]
+            seen.add(cur)
+            cur = rows[cur]["ppid"]
+        return None
+
+    def _attribute(self, roots: "dict[str, int]", rows: "dict[int, dict]", now: float) -> None:
+        """Find every session worker under a proved root, refresh each observed
+        tree, and latch the trees whose worker identity is proved ended."""
+        roots_by_pid = {pid: f for f, pid in roots.items()}
+        claude, node = claude_paths(), node_paths()
+        workers: "dict[int, tuple]" = {}     # worker pid -> (folder, sid, start)
+        for pid, row in rows.items():
+            folder = roots_by_pid.get(pid) or self._root_of(pid, roots_by_pid, rows)
+            if folder is None or pid in roots_by_pid or row["zombie"] or not row["start"]:
+                continue
+            argv = proc_argv(pid)            # the kernel's argv, never ps's joined text, decides
+            if not argv:
+                continue
+            sid = session_child_id("", claude, node, argv=argv)
+            if not sid:
+                continue
+            if proc_started(pid) != row["start"]:
+                continue                     # the argv was read for a pid someone else holds now
+            workers[pid] = (folder, sid, row["start"])
+        for wpid, (folder, sid, start) in workers.items():
+            tree = self.trees.get((folder, sid, wpid, start))
+            if tree is None:
+                tree = self.trees[(folder, sid, wpid, start)] = Tree(folder, sid, wpid, start)
+        for tree in self.trees.values():
+            if tree.ending:
+                continue
+            if self._settle(rows, tree.pid, tree.start) == "ended":
+                tree.ending = True           # latched: _advance takes the cleanup from here
+            else:
+                # Keep following proved identities even after their host is removed.
+                tree.members = {p: tok for p, tok in tree.members.items()
+                                if self._settle(rows, p, tok) != "ended"}
+                self._refresh(tree, rows)
+
+    def _advance(self, rows: "dict[int, dict]", now: float) -> None:
+        """Move every latched tree one step, on the supervisor's clock and with
+        no sleep of its own: retire what settled, TERM the live members once,
+        KILL the survivors past the grace, and past a second grace report the
+        tree once and keep working on it. A tree retires only when every
+        recorded process settled -- unknown is not settled."""
+        for key, tree in list(self.trees.items()):
+            if not tree.ending:
+                continue
+            if rows:
+                self._refresh(tree, rows)
+            states = {p: self._settle(rows, p, tok) for p, tok in tree.members.items()}
+            if all(s == "ended" for s in states.values()):
+                del self.trees[key]          # retired only now: every recorded process settled
+                log(f"{tree.folder}: {tree.sid}: worker gone; the tree it owned is stopped "
+                    f"({len(states)} process(es) followed)")
+                continue
+            alive = {p: tree.members[p] for p, s in states.items() if s == "alive"}
+            if tree.term_at is None:
+                tree.term_at = now
+                for p in sorted(alive):
+                    self._signal(rows, p, alive[p], signal.SIGTERM)
+            elif tree.kill_at is None and now - tree.term_at >= TREE_GRACE:
+                tree.kill_at = now           # one KILL round per grace, never a KILL per tick
+                for p in sorted(alive):
+                    self._signal(rows, p, alive[p], signal.SIGKILL)
+            elif tree.kill_at is not None and now - tree.kill_at >= TREE_GRACE:
+                if not tree.said:            # the unresolved tree is reported once, not per tick
+                    tree.said = True
+                    left = sorted(p for p, s in states.items() if s != "ended")
+                    log(f"{tree.folder}: {tree.sid}: stop unconfirmed; still unaccounted: {left}; "
+                        "retrying each grace")
+                tree.kill_at = now
+                for p in sorted(alive):
+                    self._signal(rows, p, alive[p], signal.SIGKILL)
+
+    # -- the park, which waits ---------------------------------------------------
+
+    def park(self, folder: str, sid: str, now: float) -> "bool | None":
+        """End one session's proven tree and wait for it, as gone_within() waited
+        for the worker alone. True only once every tracked identity settled, so
+        the caller records the park against a stopped tree and nothing else;
+        False when the bound passed with any identity unconfirmed -- the tree
+        stays recorded and observe() finishes it on later ticks, and the caller
+        must log an unconfirmed stop and NOT park; None when the session has no
+        single unambiguous owned worker right now -- nothing is signalled and
+        nothing is parked on a guess, as before: no bare-PID and no group
+        fallback exists on this path at all."""
+        live = [t for t in self.trees.values()
+                if t.folder == folder and _sid_body(t.sid) == _sid_body(sid) and not t.ending]
+        if len(live) != 1:
+            return None
+        tree = live[0]
+        census = proc_census()
+        if census is None:
+            return None
+        rows = self._rows(census)
+        if self._settle(rows, tree.pid, tree.start) != "alive":
+            return None                      # loss cleanup is not a successful idle park
+        if proc_started(tree.pid) != tree.start:
+            return None
+        tree.ending = True                   # later ticks clean up, never re-park
+        if self._round(tree, signal.SIGTERM, rows):
+            self.trees.pop(tree.key, None)
+            return True
+        tree.term_at = now
+        if self._round(tree, signal.SIGKILL):
+            self.trees.pop(tree.key, None)
+            return True
+        tree.kill_at = now                   # observe() retries the unconfirmed tree
+        return False
+
+    def _round(self, tree: Tree, sig, first_rows: "dict[int, dict] | None" = None) -> bool:
+        """One signal round: a fresh census, expand to every newly observed
+        descendant, signal each still-alive member only after re-reading its
+        identity, then poll (census per look, bounded by TREE_GRACE) until every
+        member settled. Returns whether they all did."""
+        sent = set()
+        for i in range(int(TREE_GRACE / TREE_POLL) + 2):
+            if i > 1:
+                time.sleep(TREE_POLL)
+            rows = first_rows if i == 0 else None
+            if rows is None:
+                census = proc_census()
+                if census is None:
+                    continue                 # an unread census proves nothing
+                rows = self._rows(census)
+            self._refresh(tree, rows)
+            states = {p: self._settle(rows, p, tok) for p, tok in tree.members.items()}
+            if all(s == "ended" for s in states.values()):
+                return True
+            alive = {p: tree.members[p] for p, s in states.items() if s == "alive"}
+            for p, token in sorted(alive.items()):
+                if (p, token) not in sent:
+                    self._signal(rows, p, token, sig)
+                    sent.add((p, token))
+        return False
+
+
+def park_idle(folders: list[str], now: float, parked: dict[str, tuple], limit: float,
+              trees: "TreeWatch | None" = None) -> list[str]:
     """End the process of every idle repo-host session with no event for `limit`
     seconds and remember it in `parked` ({session id: (user messages, last event,
     unarchived epoch)}), so recover_processless leaves it processless until it gets
     input. Only an idle
     worker is parked: one running or waiting on a permission prompt keeps its process.
+
+    With the supervisor's TreeWatch (`trees`, #1128) the whole owned tree ends,
+    not just the worker's top PID: a dev server or watcher the session started
+    used to be reparented to init and burn CPU for days with no owner. The park
+    is recorded, and its success line logged, only once every tracked identity
+    settled; a tree whose stop could not be confirmed is logged as unconfirmed,
+    is NOT parked, and stays under the watcher for the supervisor's ticks to
+    finish; a session whose worker is not unambiguously owned gets no signal at
+    all — there is no bare-PID or group fallback on this path. Without a watcher
+    this is the rule as it was: the worker's own pid, TERM and gone.
 
     shortcut: `parked` lives in memory, so a supervisor restart respawns parked
     sessions once and they park again after `limit`; persist it if restarts get frequent.
@@ -1868,6 +2290,20 @@ def park_idle(folders: list[str], now: float, parked: dict[str, tuple], limit: f
         sid, last = s.get("id", ""), stamp(s.get("last_event_at"))
         if (sid in parked or s.get("connection_status") != "connected"
                 or s.get("worker_status") != "idle" or last is None or now - last < limit):
+            continue
+        if trees is not None:
+            stopped = trees.park(folder, sid, now)
+            if stopped is None:
+                continue          # no unambiguously owned worker: never a signal or a park on a guess
+            if not stopped:
+                log(f"{folder}: {sid} idle {(now - last) / 3600:.0f}h; tree stop unconfirmed; "
+                    f"not parked, the supervisor keeps working on it")
+                continue
+            parked[sid] = (s.get("user_message_count") or 0, last,
+                           (s.get("external_metadata") or {}).get("unarchived_epoch") or 0)
+            out.append(sid)
+            log(f"{folder}: {sid} idle {(now - last) / 3600:.0f}h; process and its tree ended, "
+                f"parked until its next message")
             continue
         pid = session_pid(sid)
         if pid is None:
@@ -2741,11 +3177,16 @@ class Clock:
         self.last_refresh = float("-inf")
         self.refresher_started = 0.0   # when the running refresh turn was started
         self.next_login_check = float("-inf")   # no keychain read before this: the token was fresh
+        self.trees = TreeWatch()       # observed worktree workers and the trees they own (#1128)
 
 
 def cycle(hosts: "dict[str, Host]", repos: list[str], now: float, clock: Clock) -> bool:
     """The recovery and log-cap part of one main-loop tick. True when the idle
     check is due: main() then runs the archived-session cleanup."""
+    clock.trees.observe(hosts, now)   # first, whatever park_hours says: a worker that
+    # exited is the leak (#1128), and its tree needs owning on this tick before any
+    # hand-back can start a replacement worker beside the orphaned one. Skips the
+    # census when there are neither repo hosts nor outstanding trees.
     if now - clock.last_recover >= RECOVER_EVERY:     # a session with no process: bring it back
         clock.last_recover = now
         keep_login_fresh(clock, now)     # nothing else refreshes the account login (route sessions)
@@ -2949,7 +3390,7 @@ def main(argv: list[str]) -> int:
         # mtime (indefinitely, while the file stays unreadable: fail closed)
         # and retries on its next interval once one does.
         if idle_due:
-            park_idle(repos, now, clock.parked, park_hours(text) * 3600)
+            park_idle(repos, now, clock.parked, park_hours(text) * 3600, clock.trees)
         if idle_due and mtime_of(config) == seen:
             limit = idle_days(text) * 86400
             clean_archived(repos, now, limit, purge_days(text) * 86400,

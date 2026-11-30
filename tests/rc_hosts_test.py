@@ -11,7 +11,7 @@ from types import SimpleNamespace
 import pytest
 
 from support import (HANG_TIMEOUT, ScriptedPopen, _ScriptedTime, load_script, needs_loopback,
-                     port_outside_the_ephemeral_pool, proxy_took)
+                     port_outside_the_ephemeral_pool, proxy_took, wait_until)
 
 SCRIPT = Path(__file__).resolve().parent.parent / "addons" / "remote-control" / "ccmorph-rc-hosts"
 
@@ -2632,6 +2632,8 @@ def test_an_idle_session_parks_and_wakes_only_on_input(tmp_path, monkeypatch):
                "worker_status": "idle", "last_event_at": old, "user_message_count": 4},
               {"id": "cse_01BUSY", "environment_id": "env_01R", "connection_status": "connected",
                "worker_status": "running", "last_event_at": old},
+              {"id": "cse_01WAIT", "environment_id": "env_01R", "connection_status": "connected",
+               "worker_status": "waiting_on_permission", "last_event_at": old},
               {"id": "cse_01NEW", "environment_id": "env_01R", "connection_status": "connected",
                "worker_status": "idle", "last_event_at": fresh}]
     posts, killed = [], []
@@ -2644,12 +2646,15 @@ def test_an_idle_session_parks_and_wakes_only_on_input(tmp_path, monkeypatch):
     monkeypatch.setattr(m, "api", api)
     monkeypatch.setattr(m, "account_token", lambda: "tok")
     monkeypatch.setattr(m, "time", _ScriptedTime(m.time, [now], m.time.sleep))
-    monkeypatch.setattr(m, "session_pid", lambda sid: {"cse_01OLD": 41, "cse_01BUSY": 42, "cse_01NEW": 43}[sid])
+    monkeypatch.setattr(m, "session_pid",
+                        lambda sid: {"cse_01OLD": 41, "cse_01BUSY": 42, "cse_01NEW": 43,
+                                     "cse_01WAIT": 44}[sid])
     monkeypatch.setattr(m.os, "kill", lambda pid, sig: killed.append(pid))
     monkeypatch.setattr(m, "gone_within", lambda pid, s: True)
     parked = {}
     assert m.park_idle([str(repo)], now, parked, m.park_hours("") * 3600) == ["cse_01OLD"]
-    assert killed == [41]                       # not the running one, not the recent one
+    assert killed == [41]                       # not the running one, not the one waiting on a
+    #                                               permission prompt, not the recent one
     active[0]["connection_status"] = "disconnected"
     done = {}
     m.recover_processless([str(repo)], done, {str(repo)}, None, parked)
@@ -2657,6 +2662,38 @@ def test_an_idle_session_parks_and_wakes_only_on_input(tmp_path, monkeypatch):
     active[0]["user_message_count"] = 5         # Alex sent a message
     m.recover_processless([str(repo)], done, {str(repo)}, None, parked)
     assert posts == ["cse_01OLD"] and parked == {}   # handed back: it wakes
+
+    # #1128, the same park through the supervisor's TreeWatch: the child the worker
+    # started stops with it, and the park is recorded only once every tracked
+    # identity settled. Before this the watcher existed, a park SIGTERM'd pid 41
+    # alone and its child 42 (a dev server) reparented to init and ran on.
+    active[0]["connection_status"] = "connected"    # idle again, the same old event
+    watch = m.TreeWatch()
+    tree = m.Tree(str(repo), "cse_01OLD", 41, "tok41")
+    tree.members = {41: "tok41", 42: "tok42"}       # 42 was observed under 41
+    watch.trees[tree.key] = tree
+    dead = set()
+    monkeypatch.setattr(m, "proc_census", lambda: [
+        {"pid": 41, "ppid": 9, "start": "tok41", "zombie": 41 in dead},
+        {"pid": 42, "ppid": 41, "start": "tok42", "zombie": 42 in dead}])
+    monkeypatch.setattr(m, "proc_started", lambda pid: {41: "tok41", 42: "tok42"}.get(pid))
+    monkeypatch.setattr(m, "probe", lambda pid: "gone" if pid in dead else "alive")
+    killed2 = []
+
+    def kill2(pid, sig):
+        killed2.append((pid, sig))
+        dead.add(pid)
+    monkeypatch.setattr(m.os, "kill", kill2)         # over the part-1 stub
+    monkeypatch.setattr(m, "TREE_GRACE", 0.2)
+    monkeypatch.setattr(m, "TREE_POLL", 0.05)
+    logged = []
+    monkeypatch.setattr(m, "log", logged.append)
+    parked2 = {}
+    assert m.park_idle([str(repo)], now, parked2, m.park_hours("") * 3600, watch) == ["cse_01OLD"]
+    assert killed2 == [(41, m.signal.SIGTERM), (42, m.signal.SIGTERM)]   # the child too
+    assert list(parked2) == ["cse_01OLD"] and parked2["cse_01OLD"][0] == 5
+    assert watch.trees == {}
+    assert any("process and its tree ended" in line for line in logged)
 
 
 def test_park_hours_zero_keeps_every_process(monkeypatch):
@@ -6729,3 +6766,724 @@ def test_session_titles_degrades_when_the_login_or_reply_dies(monkeypatch, capsy
     out = capsys.readouterr()
     assert out.out == ""
     assert "ccmorph-rc-hosts: the sessions could not be read" in out.err
+
+
+# ---------------------------------------------------------------------------
+# #1128: a worktree worker's owned process tree ends with it — at park, and
+# after the worker is lost. These tests run REAL fixture processes: ownership
+# here is kernel parentage and the kernel's start mark, and no made-up table
+# can prove either. The fixture speaks roles on its stdout and dies exactly as
+# its spec says (ignoring TERM, changing process group, respawning), and every
+# identity the watcher may signal is the pid plus the mark rc-proc-census and
+# rc-proc-started answer for it, read from the real core.
+# ---------------------------------------------------------------------------
+
+# One script runs every fixture process. Its own configuration is env (role,
+# argv[0] to show, extra argv, ignored SIGTERM, new process group, children,
+# respawn tag) — env, not argv, because python reads argv[1] as the script
+# itself: the kernel argv the tests check is [shown name, script, args...],
+# while the script's own sys.argv starts at the script. It reports
+# {"role","pid","ppid"} on stdout once its children are started and its signal
+# handlers are in place, reaps its own children so a killed one settles as
+# gone, and reports a respawned child under its tag.
+_FIXTURE_SCRIPT = '''
+import json, os, signal, subprocess, threading, time
+me = os.environ["F_ME"]
+PY = os.environ["F_PY"]
+if os.environ.get("F_IGN_TERM"):
+    signal.signal(signal.SIGTERM, signal.SIG_IGN)
+kids = json.loads(os.environ.get("F_KIDS", "[]"))
+
+def launch(spec):
+    env = dict(os.environ,
+               F_ROLE=spec["role"], F_NAME=spec["name"],
+               F_ARGS=json.dumps(spec.get("args", [])),
+               F_KIDS=json.dumps(spec.get("kids", [])),
+               F_IGN_TERM="1" if spec.get("ign") else "")
+    kw = {"preexec_fn": os.setpgrp} if spec.get("pgrp") else {}
+    return subprocess.Popen([spec["name"], me] + spec.get("args", []),
+                            executable=PY, env=env, **kw)
+
+live = [launch(s) for s in kids]
+print(json.dumps({"role": os.environ["F_ROLE"], "pid": os.getpid(),
+                  "ppid": os.getppid()}), flush=True)
+
+def mind(spec, p):
+    while True:
+        p.wait()                          # reap: a killed child must settle gone
+        tag = spec.get("respawn")
+        if not tag:
+            return
+        p = launch(spec)
+        print(json.dumps({"role": tag, "pid": p.pid, "ppid": os.getpid()}), flush=True)
+
+for s, p in zip(kids, live):
+    threading.Thread(target=mind, args=(s, p), daemon=True).start()
+while True:
+    time.sleep(0.05)
+'''
+
+
+def _start_fixture(m, monkeypatch, tmp_path, specs):
+    """Run `specs` (see _FIXTURE_SCRIPT) under a fake repo-host wrapper, and
+    return (wrapper Popen, reported pids {role: first pid seen}, every pid the
+    fixture ever reported). argv[0] is what the kernel sees: the worker roles
+    name a `claude` in the fixture bin, so session_child_id() reads them as
+    session children exactly as it reads a real one. `claude` resolves through
+    this fixture alone — a claude on the test machine's PATH cannot enter —
+    and the wrapper starts its own session, so no group signal of any kind can
+    reach the test runner."""
+    import sys
+    script = tmp_path / "fixture-proc.py"
+    script.write_text(_FIXTURE_SCRIPT)
+    bin_ = tmp_path / "fixture-bin"
+    bin_.mkdir(exist_ok=True)
+    for name in ("claude", "npm", "vite", "helper", "rc-host"):
+        (bin_ / name).write_text("")
+    monkeypatch.setattr(m.shutil, "which",
+                        lambda name, *a, **k: str(bin_ / "claude") if name == "claude" else None)
+    env = dict(os.environ, F_ROLE="host", F_NAME=str(bin_ / "rc-host"), F_ARGS="[]",
+               F_KIDS=json.dumps(specs), F_IGN_TERM="", F_ME=str(script),
+               F_PY=sys.executable)
+    wrapper = subprocess.Popen([str(bin_ / "rc-host"), str(script)],
+                               executable=sys.executable, env=env,
+                               stdout=subprocess.PIPE, text=True, start_new_session=True)
+    pids, seen = {}, []
+
+    def reader():
+        for line in wrapper.stdout:
+            rec = json.loads(line)
+            seen.append(rec["pid"])
+            pids.setdefault(rec["role"], rec["pid"])
+    threading.Thread(target=reader, daemon=True).start()
+    return wrapper, pids, seen
+
+
+def _fixture_stop(wrapper, seen):
+    """Kill every fixture pid the run reported. Per pid, never by group: the
+    fixture's own groups are what the tests prove the watcher does not use."""
+    for pid in seen:
+        try:
+            os.kill(pid, 9)
+        except OSError:
+            pass
+    try:
+        wrapper.kill()
+        wrapper.wait(timeout=10)
+    except Exception:
+        pass
+
+
+def _census_by_pid(m):
+    return {r["pid"]: r for r in (m.proc_census() or [])}
+
+
+def _ended(m, pid):
+    """What the watcher itself reads as settled: no row left and the probe says
+    gone, or the row says the process exited and only waits to be reaped. A
+    sandbox whose init does not reap leaves zombies for good — and a zombie
+    runs nothing, which is the promise #1128 makes."""
+    row = _census_by_pid(m).get(pid)
+    return bool((row or {}).get("zombie")) or m.probe(pid) == "gone"
+
+
+def _session_spec(tmp_path, sid, role="worker", kids=(), ign=False, pgrp=False, respawn=None):
+    spec = {"role": role, "name": str(tmp_path / "fixture-bin" / "claude"),
+            "args": ["--print", "--session-id", sid,
+                     "--sdk-url", f"wss://api.anthropic.com/v1/code/sessions/{sid}"]}
+    if kids:
+        spec["kids"] = list(kids)
+    if ign:
+        spec["ign"] = True
+    if pgrp:
+        spec["pgrp"] = True
+    if respawn:
+        spec["respawn"] = respawn
+    return spec
+
+
+def test_park_idle_stops_the_owned_worktree_tree(tmp_path, monkeypatch):
+    """A parked stark worktree session left its vite tree reparented to init
+    (2026-11-29, bridge-cse_01UYCe7VgA4zfT7F69tPH5ih): park_idle SIGTERM'd the
+    worker's top PID alone, and the dev server under it burned ~5 CPU-hours in
+    three days with no owner. Park now stops the tree it proved it owns — the
+    npm child, the vite grandchild that ignores SIGTERM, a grandchild below
+    that, and a child in its own process group — and records the park only
+    once every identity settled. A second session worker sharing the target's
+    process group, and the host wrapper that is its parent, stay alive: the
+    tree is a chain of proven parentage, never a group."""
+    m = load()
+    tb = tmp_path / "fixture-bin"
+    tb.mkdir(exist_ok=True)
+    for name in ("claude", "npm", "vite", "helper"):
+        (tb / name).write_text("")
+    tree_specs = [
+        _session_spec(tmp_path, "cse_01OLD", kids=[
+            {"role": "npmdev", "name": str(tb / "npm"), "args": ["run", "dev", "--port", "5199"],
+             "kids": [{"role": "vite", "name": str(tb / "vite"), "args": [], "ign": True,
+                       "kids": [{"role": "helper2", "name": str(tb / "helper"), "args": []}]}]},
+            {"role": "helper", "name": str(tb / "helper"), "args": [], "pgrp": True}]),
+        _session_spec(tmp_path, "cse_01SIB", role="sibling"),
+    ]
+    wrapper, pids, seen = _start_fixture(m, monkeypatch, tmp_path, tree_specs)
+    repo = tmp_path / "repo"
+    (repo / ".claude").mkdir(parents=True)
+    (repo / ".claude" / "rc-host.json").write_text(json.dumps({"environmentId": "env_01R"}))
+    try:
+        assert wait_until(lambda: len(pids) >= 7, 30)
+        h = m.Host(str(repo), "route")
+        h.proc, h.started = wrapper, time.time()
+        watch = m.TreeWatch()
+
+        def owned():
+            watch.observe({h.folder: h}, time.time())
+            t = [t for t in watch.trees.values() if t.sid == "cse_01OLD"]
+            return bool(t) and {pids[r] for r in ("worker", "npmdev", "vite",
+                                                  "helper", "helper2")} <= set(t[0].members)
+        assert wait_until(owned, 30), "the watcher never proved the worker's whole tree"
+        tree = next(t for t in watch.trees.values() if t.sid == "cse_01OLD")
+        assert pids["sibling"] not in tree.members
+        # the guard against the easy wrong answer, visible in the table first:
+        assert os.getpgid(pids["sibling"]) == os.getpgid(pids["worker"])   # same PGID: survives
+        assert os.getpgid(pids["helper"]) != os.getpgid(pids["worker"])    # other PGID: dies
+
+        # the scan names only the old session idle: the sibling's server state is
+        # no part of this park, and its live worker must not be touched.
+        active = [{"id": "cse_01OLD", "environment_id": "env_01R",
+                   "connection_status": "connected", "worker_status": "idle",
+                   "last_event_at": "1970-01-01T00:00:00Z", "user_message_count": 4}]
+        posts = []
+
+        def api(method, path, token, body=None):
+            if method == "POST":
+                posts.append(body["session_id"])
+                return {}
+            return {"data": active}
+        monkeypatch.setattr(m, "api", api)
+        monkeypatch.setattr(m, "account_token", lambda: "tok")
+        monkeypatch.setattr(m, "TREE_GRACE", 1.5)   # the TERM round must burn once for vite
+        monkeypatch.setattr(m, "TREE_POLL", 0.1)
+        logged = []
+        monkeypatch.setattr(m, "log", logged.append)
+        parked = {}
+        got = m.park_idle([str(repo)], time.time(), parked, 3600, watch)
+        assert got == ["cse_01OLD"] and set(parked) == {"cse_01OLD"}   # parked: the tree settled
+        assert all(_ended(m, pids[r]) for r in
+                   ("worker", "npmdev", "vite", "helper", "helper2"))   # every member of it
+        assert any("process and its tree ended" in line for line in logged)
+        assert not any("unconfirmed" in line for line in logged)
+        # the next snapshot: nothing of the old tree runs. Everything fixture-side
+        # that is still a live census row is the wrapper and the other session.
+        rows = _census_by_pid(m)
+        alive = {p for p in seen if p in rows and not rows[p]["zombie"]}
+        assert alive == {wrapper.pid, pids["sibling"]}
+        assert m.probe(pids["sibling"]) == "alive"
+        assert wrapper.poll() is None
+        assert any(t.sid == "cse_01SIB" and not t.ending for t in watch.trees.values())
+        # and it still wakes on its next message: the server sees the stopped
+        # session as processless, and input on it goes out at once
+        active[0]["connection_status"] = "disconnected"
+        active[0]["user_message_count"] = 5
+        m.recover_processless([str(repo)], {}, {str(repo)}, None, parked)
+        assert posts == ["cse_01OLD"] and parked == {}
+    finally:
+        _fixture_stop(wrapper, seen)
+
+
+def test_cycle_reaps_observed_orphans_after_worker_loss(tmp_path, monkeypatch):
+    """The other half of #1128: a worktree worker killed outside a park (an
+    update, a crash, a Ctrl-C) left its dev-server tree live under PPID 1 with
+    nothing supervising it, and park_hours=0 left no path to it at all. The
+    supervisor's next healthy census latches the loss, and bounded cleanup
+    passes end exactly the processes that worker was observed owning: a
+    reparented live child is followed, a SIGTERM-ignoring grandchild is
+    KILLed, and the tree retires only when every recorded identity settled.
+    The replacement worker for the same session id, another session's worker,
+    and a process that merely looks like the orphaned tree are untouched."""
+    import signal
+    import sys
+    m = load()
+    repo = tmp_path / ".claude" / "worktrees" / "bridge-cse_01GONE"
+    (repo / ".claude").mkdir(parents=True)
+    (repo / ".claude" / "rc-host.json").write_text(json.dumps({"environmentId": "env_01R"}))
+    tb = tmp_path / "fixture-bin"
+    tb.mkdir(exist_ok=True)
+    for name in ("claude", "npm", "vite", "helper"):
+        (tb / name).write_text("")
+    specs = [
+        _session_spec(tmp_path, "cse_01GONE", respawn="replacement", kids=[
+            {"role": "npmdev", "name": str(tb / "npm"), "args": ["run", "dev", "--port", "5199"],
+             "kids": [{"role": "vite", "name": str(tb / "vite"), "args": [], "ign": True}]}]),
+        _session_spec(tmp_path, "cse_01STAY", role="sibling"),
+    ]
+    wrapper, pids, seen = _start_fixture(m, monkeypatch, tmp_path, specs)
+    # an already-orphaned lookalike: same argv shapes as the tree above, a child
+    # of nobody the supervisor owns. It is invisible to the watcher by design,
+    # and this test's final census is where "invisible" must not read as "dead".
+    lookalike = subprocess.Popen([str(tb / "npm"), str(tmp_path / "fixture-proc.py"),
+                                  "run", "dev", "--port", "5200"],
+                                 executable=sys.executable,
+                                 env=dict(os.environ, F_ROLE="lookalike", F_KIDS="[]",
+                                          F_NAME=str(tb / "npm"), F_ARGS="[]", F_IGN_TERM="",
+                                          F_ME=str(tmp_path / "fixture-proc.py"),
+                                          F_PY=sys.executable))
+    seen.append(lookalike.pid)
+    try:
+        assert wait_until(lambda: len(pids) >= 5, 30)
+        h = m.Host(str(repo), "route")
+        h.proc, h.started = wrapper, time.time()
+        for name in ("keep_login_fresh", "restart_logged_out", "recover_interrupted"):
+            monkeypatch.setattr(m, name, lambda *a, **k: None)
+        monkeypatch.setattr(m, "recover_processless", lambda *a, **k: {})
+        monkeypatch.setattr(m, "TREE_GRACE", 0.1)
+        state = m.Clock()
+        now = [time.time()]
+        logged = []
+        monkeypatch.setattr(m, "log", logged.append)
+
+        def tick():
+            m.cycle({h.folder: h}, [str(repo)], now[0], state)
+            now[0] += 0.05                 # the scripted clock steps one census per tick
+
+        def until(pred, ticks=200):
+            for _ in range(ticks):
+                tick()
+                if pred():
+                    return True
+                time.sleep(0.05)
+            return pred()
+
+        old = (str(repo), "cse_01GONE", pids["worker"])
+
+        def healthy():
+            t = next((t for k, t in state.trees.trees.items() if k[:3] == old and not t.ending),
+                     None)
+            return t is not None and {pids["npmdev"], pids["vite"]} <= set(t.members)
+        assert until(healthy), "the watcher never proved the worker's tree while it was alive"
+        assert state.parked == {}               # no park was ever asked for: the loss must
+        #                                             be reaped on its own, park_hours=0 or not
+        assert m.park_idle([str(repo)], now[0], state.parked, 0, state.trees) == []
+        assert state.parked == {}               # parking disabled changes nothing about the reap
+
+        os.kill(pids["worker"], signal.SIGKILL)
+
+        def reparented():
+            row = _census_by_pid(m).get(pids["npmdev"])
+            return row is not None and row["ppid"] != pids["worker"]
+        # polled without a tick: the cleanup's own TERM would end the child before
+        # a ticking wait could ever see it live and reparented (that is the fix,
+        # not the race — the leak was that nothing ended it at all).
+        assert wait_until(reparented, 30), "the worker's child never read as reparented"
+        assert m.probe(pids["vite"]) == "alive"     # live, orphaned, and nobody's business yet
+
+        def latched():
+            k = next((k for k in state.trees.trees if k[:3] == old), None)
+            return k is not None and state.trees.trees[k].ending
+        assert until(latched), "the worker's loss never latched cleanup"
+        assert until(lambda: _ended(m, pids["npmdev"])), "the reparented child was never stopped"
+        assert m.probe(pids["vite"]) == "alive"     # it ignored TERM: its grace must still run
+        assert until(lambda: _ended(m, pids["vite"])), "the TERM-ignoring grandchild survived"
+        assert until(lambda: not any(k[:3] == old for k in state.trees.trees)), \
+            "the tree never retired"
+        assert any("worker gone; the tree it owned is stopped" in line for line in logged)
+
+        assert wait_until(lambda: "replacement" in pids, 30)
+        rep = pids["replacement"]
+        assert rep != pids["worker"]
+        assert until(lambda: any(k[:2] == old[:2] and k[2] == rep and not t.ending
+                                 for k, t in state.trees.trees.items()), ticks=60), \
+            "the replacement worker for the same session is not its own identity"
+
+        def untouched():
+            rows = _census_by_pid(m)
+            return (rows.get(rep, {"zombie": True})["zombie"] is False
+                    and rows.get(lookalike.pid, {"zombie": True})["zombie"] is False
+                    and m.probe(pids["sibling"]) == "alive"
+                    and all(lookalike.pid not in t.members for t in state.trees.trees.values()))
+        assert until(untouched), "the cleanup reached a process it never owned"
+    finally:
+        _fixture_stop(wrapper, seen + [lookalike.pid])
+
+
+def _park_fixture(m, monkeypatch, folder, members, alive_of, tokens):
+    """A TreeWatch holding one live tree with `members` ({pid: token}), the
+    census/proc_started/probe/os.kill reads answered from test tables, and a
+    log capture. `alive_of(pid)` answers the census row's alive/zombie state,
+    `tokens` the start marks rc-proc-started would answer; os.kill records and
+    never delivers."""
+    watch = m.TreeWatch()
+    tree = m.Tree(folder, "cse_01OLD", tree_pid := next(iter(members)), tokens[tree_pid])
+    tree.members = dict(members)
+    watch.trees[tree.key] = tree
+    killed = []
+    monkeypatch.setattr(m, "proc_census", lambda: [
+        {"pid": p, "ppid": 9 if p == tree_pid else tree_pid, "start": tokens.get(p, ""),
+         "zombie": p in members and not alive_of(p)} for p in members])
+    monkeypatch.setattr(m, "proc_started", lambda pid: tokens.get(pid))
+    monkeypatch.setattr(m, "probe", lambda pid: "alive" if alive_of(pid) else "gone")
+    monkeypatch.setattr(m.os, "kill", lambda pid, sig: killed.append((pid, sig)))
+    logged = []
+    monkeypatch.setattr(m, "log", logged.append)
+    monkeypatch.setattr(m, "TREE_GRACE", 0.2)
+    monkeypatch.setattr(m, "TREE_POLL", 0.05)
+    return watch, killed, logged
+
+
+def test_a_park_terms_a_descendant_first_seen_in_its_own_census(monkeypatch):
+    m = load()
+    tokens = {41: "tok41", 42: "tok42"}
+    live = set(tokens)
+    watch, killed, _ = _park_fixture(m, monkeypatch, "/repo", {41: "tok41"},
+                                     live.__contains__, tokens)
+    monkeypatch.setattr(m, "proc_census", lambda: [
+        {"pid": p, "ppid": p - 1, "start": tokens[p], "zombie": False} for p in sorted(live)])
+
+    def kill(pid, sig):
+        killed.append((pid, sig))
+        live.remove(pid)
+
+    monkeypatch.setattr(m.os, "kill", kill)
+    assert watch.park("/repo", "cse_01OLD", 100) is True
+    assert (42, m.signal.SIGTERM) in killed
+
+
+def test_a_latched_tree_owns_a_child_forked_after_the_latch(monkeypatch):
+    m = load()
+    tokens = {41: "tok41", 42: "tok42", 43: "tok43"}
+    watch, killed, _ = _park_fixture(m, monkeypatch, "/repo", {41: "tok41", 42: "tok42"},
+                                     lambda pid: pid != 41, tokens)
+    tree = next(iter(watch.trees.values()))
+    tree.ending = True
+    monkeypatch.setattr(m, "proc_census", lambda: [
+        {"pid": p, "ppid": p - 1, "start": tok, "zombie": p == 41} for p, tok in tokens.items()])
+    watch.observe({}, 100)
+    assert (43, m.signal.SIGTERM) in killed
+    assert tree.members[43] == "tok43"
+
+
+def test_a_worker_does_not_own_another_worker_below_it(monkeypatch):
+    m = load()
+    watch = m.TreeWatch()
+    parent = m.Tree("/repo", "cse_01A", 41, "tok41")
+    child = m.Tree("/repo", "cse_01B", 42, "tok42")
+    watch.trees = {t.key: t for t in (parent, child)}
+    rows = {p: {"pid": p, "ppid": p - 1, "start": f"tok{p}", "zombie": False}
+            for p in (41, 42, 43)}
+    monkeypatch.setattr(m, "proc_census", lambda: list(rows.values()))
+    monkeypatch.setattr(m, "proc_started", lambda pid: f"tok{pid}")
+    monkeypatch.setattr(m, "probe", lambda pid: "gone" if pid not in rows else "alive")
+    killed = []
+
+    def kill(pid, sig):
+        killed.append((pid, sig))
+        del rows[pid]
+
+    monkeypatch.setattr(m.os, "kill", kill)
+    assert watch.park("/repo", parent.sid, 100) is True
+    assert killed == [(41, m.signal.SIGTERM)]
+    assert set(rows) == {42, 43}
+
+
+def test_a_park_that_cannot_confirm_the_tree_stop_does_not_park(tmp_path, monkeypatch):
+    """A survivor the grace could not bring down is an unconfirmed stop: the
+    session is not recorded parked (it still runs something), the line says so,
+    and the watcher keeps working on the tree on later ticks — reported once,
+    retried every grace, never parked."""
+    m = load()
+    folder = str(tmp_path / "repo")
+    watch, killed, logged = _park_fixture(
+        m, monkeypatch, folder, {41: "tA", 42: "tB"}, lambda pid: True,
+        {41: "tA", 42: "tB"})
+    now = 100_000.0
+    repo = tmp_path / "repo"
+    (repo / ".claude").mkdir(parents=True)
+    (repo / ".claude" / "rc-host.json").write_text(json.dumps({"environmentId": "env_01R"}))
+    active = [{"id": "cse_01OLD", "environment_id": "env_01R", "connection_status": "connected",
+               "worker_status": "idle", "last_event_at": "1970-01-01T00:00:00Z"}]
+    monkeypatch.setattr(m, "api", lambda method, path, token, body=None: {"data": active})
+    monkeypatch.setattr(m, "account_token", lambda: "tok")
+    parked = {}
+    assert m.park_idle([folder], now, parked, 3600, watch) == []
+    assert parked == {}                                   # never parked on an unconfirmed stop
+    assert sorted({sig for _, sig in killed}) == sorted([m.signal.SIGTERM, m.signal.SIGKILL])
+    assert {p for p, _ in killed} == {41, 42}
+    assert any("tree stop unconfirmed" in line and "not parked" in line for line in logged)
+    assert m.park_idle([folder], now + 1, parked, 3600, watch) == []   # never re-parked
+    assert sum("unconfirmed" in line for line in logged) == 1          # nor re-logged
+    # the supervisor's next ticks: TERM was tried, the grace passed — one KILL round,
+    # then the once-per-episode report, and the tree is kept, not quietly dropped.
+    watch.observe({}, now + 0.5)
+    assert watch.trees and next(iter(watch.trees.values())).kill_at is not None
+    watch.observe({}, now + 1.0)
+    assert sum("stop unconfirmed; still unaccounted" in line for line in logged) == 1
+    watch.observe({}, now + 2.0)
+    assert sum("stop unconfirmed; still unaccounted" in line for line in logged) == 1
+
+
+@pytest.mark.parametrize("unread", [False, True])
+def test_stale_or_unread_worker_ownership_does_not_park(monkeypatch, unread):
+    m = load()
+    watch, killed, _ = _park_fixture(m, monkeypatch, "/repo", {41: "tok41"},
+                                      lambda pid: False, {41: "tok41"})
+    monkeypatch.setattr(m, "proc_census", lambda: None if unread else [
+        {"pid": 41, "ppid": 9, "start": "replacement", "zombie": False}])
+    assert watch.park("/repo", "cse_01OLD", 100) is None
+    assert not killed
+    assert not next(iter(watch.trees.values())).ending
+
+
+def test_no_signal_and_no_park_without_exactly_one_owned_worker(tmp_path, monkeypatch):
+    """A session the watcher cannot point at one live owned worker gets nothing:
+    no signal, no park, no unconfirmed line. A tree under another folder, a
+    tree for another session, and two live workers for the same session (an
+    observed replacement beside a not-yet-retired old identity) are all the
+    same answer: None, which park_idle must not turn into a guess."""
+    m = load()
+    folder = str(tmp_path / "repo")
+    for trees, sid in (
+            ([("/other", "cse_01OLD", 41, "t")], "cse_01OLD"),        # another folder's
+            ([(folder, "cse_01SIB", 42, "t")], "cse_01OLD"),          # another session's
+            ([(folder, "cse_01OLD", 41, "ta"), (folder, "cse_01OLD", 42, "tb")],
+             "cse_01OLD"),                                            # ambiguous: two live
+    ):
+        watch = m.TreeWatch()
+        for f, s, p, tok in trees:
+            t = m.Tree(f, s, p, tok)
+            watch.trees[t.key] = t
+        killed = []
+        monkeypatch.setattr(m.os, "kill", lambda pid, sig: killed.append((pid, sig)))
+        monkeypatch.setattr(m, "proc_census", lambda: [])
+        assert watch.park(folder, sid, 0.0) is None
+        logged = []
+        monkeypatch.setattr(m, "log", logged.append)
+        repo = tmp_path / "repo"
+        (repo / ".claude").mkdir(parents=True, exist_ok=True)
+        (repo / ".claude" / "rc-host.json").write_text(json.dumps({"environmentId": "env_01R"}))
+        active = [{"id": "cse_01OLD", "environment_id": "env_01R",
+                   "connection_status": "connected", "worker_status": "idle",
+                   "last_event_at": "1970-01-01T00:00:00Z"}]
+        monkeypatch.setattr(m, "api", lambda method, path, token, body=None: {"data": active})
+        monkeypatch.setattr(m, "account_token", lambda: "tok")
+        parked = {}
+        assert m.park_idle([folder], 100_000.0, parked, 3600, watch) == []
+        assert killed == [] and parked == {} and logged == []
+
+
+def test_the_watcher_only_signals_an_identity_it_just_read(monkeypatch):
+    """Every rule that turns a census row into a signal or a verdict, pinned at
+    the boundary: a pid below 2, a record with no token, and a row the probe
+    cannot settle answer "unknown" — which neither signals nor retires. The
+    start mark re-read immediately before the kill must be the mark recorded:
+    a recycled pid, a zombie, and a row for a different process get no signal
+    at all, and doubt of any kind means doubt."""
+    m = load()
+    watch = m.TreeWatch()
+    monkeypatch.setattr(m, "probe", lambda pid: "alive")
+    alive = {42: {"pid": 42, "ppid": 41, "start": "tok", "zombie": False}}
+    assert watch._settle({}, 0, "tok") == "unknown"          # pid 0/1: never a target, never a
+    assert watch._settle({}, 1, "tok") == "unknown"          #                       verdict
+    assert watch._settle(alive, 42, "") == "unknown"         # a record with no token proves nothing
+    assert watch._settle({}, 42, "tok") == "unknown"         # no row, probe says alive: unknown
+    assert watch._settle({}, 43, "tok") == "unknown"         # ... and one the probe cannot name
+    killed = []
+    monkeypatch.setattr(m.os, "kill", lambda pid, sig: killed.append((pid, sig)))
+    monkeypatch.setattr(m, "probe", lambda pid: "gone" if pid == 43 else "alive")
+    assert watch._settle({}, 43, "tok") == "ended"           # a row missing and a probe "gone"
+    #                                                   is the only proof of a missing row
+    mismatch = {42: {"pid": 42, "ppid": 41, "start": "other", "zombie": False}}
+    assert watch._settle(mismatch, 42, "tok") == "ended"     # a replacement holds the pid
+    zombie = {42: {"pid": 42, "ppid": 41, "start": "tok", "zombie": True}}
+    assert watch._settle(zombie, 42, "tok") == "ended"       # exited; only the reaping is left
+    monkeypatch.setattr(m, "proc_started", lambda pid: "tok" if pid == 42 else None)
+    watch._signal(alive, 1, "tok", m.signal.SIGTERM)         # pid 1 is never signalled
+    watch._signal(alive, 42, "gone-between-reads", m.signal.SIGTERM)   # recycled: no signal
+    watch._signal(zombie, 42, "tok", m.signal.SIGKILL)       # a zombie: no signal
+    watch._signal(alive, 42, "", m.signal.SIGKILL)           # a record with no token: none either
+    assert killed == []
+    assert watch._settle(alive, 42, "tok") == "alive"
+    watch._signal(alive, 42, "tok", m.signal.SIGTERM)        # the one case that may signal
+    assert killed == [(42, m.signal.SIGTERM)]
+
+
+def test_an_unread_census_never_settles_and_the_next_healthy_one_advances(tmp_path, monkeypatch):
+    """One tick's census failing owns nothing and settles nothing: no signal, no
+    latch, no retire. The next healthy census takes the cleanup from there —
+    TERM, one KILL round a grace later, the unconfirmed report once, and the
+    tree retired only when the last identity actually settled."""
+    m = load()
+    folder = str(tmp_path / "repo")
+    watch = m.TreeWatch()
+    tree = m.Tree(folder, "cse_01OLD", 41, "tA")
+    tree.members = {41: "tA", 42: "tB"}
+    watch.trees[tree.key] = tree
+    reads = [None]                                     # the census this tick knows nothing
+
+    def census():
+        if reads[0] is None:
+            return None
+        if reads[0] == "gone":
+            return []                                    # the KILL landed; the probe proves it
+        return [{"pid": 42, "ppid": 41, "start": "tB", "zombie": False}]   # 41's row is gone
+
+    killed, now = [], 1000.0
+    monkeypatch.setattr(m, "proc_census", census)
+    monkeypatch.setattr(m, "proc_started", lambda pid: "tB" if pid == 42 else None)
+    monkeypatch.setattr(m, "probe", lambda pid: "gone" if pid == 41 else "alive")
+    monkeypatch.setattr(m.os, "kill", lambda pid, sig: killed.append((pid, sig)))
+    logged = []
+    monkeypatch.setattr(m, "log", logged.append)
+    monkeypatch.setattr(m, "TREE_GRACE", 0.1)
+
+    watch.observe({}, now)                             # unread census: the tree stands as it was
+    assert killed == [] and not tree.ending and watch.trees
+    reads[0] = "ok"
+    watch.observe({}, now + 1)                         # healthy: the loss latches and TERM goes
+    assert tree.ending and killed == [(42, m.signal.SIGTERM)]
+    watch.observe({}, now + 1.2)                       # one KILL round, on the next grace
+    assert killed == [(42, m.signal.SIGTERM), (42, m.signal.SIGKILL)]
+    assert not any("still unaccounted" in line for line in logged)
+    watch.observe({}, now + 2.0)                       # and the survivor is reported, once
+    assert sum("stop unaccounted" in line or "still unaccounted" in line
+               for line in logged) == 1
+    killed[:] = []
+    reads[0] = "gone"                                   # the KILL landed: no rows left...
+    monkeypatch.setattr(m, "probe", lambda pid: "gone")  # ...and the probe proves it
+    watch.observe({}, now + 3.0)
+    assert watch.trees == {} and killed == []           # retired without another signal
+    assert any("the tree it owned is stopped" in line for line in logged)
+
+
+def test_a_recycled_pid_and_a_zombie_settle_without_a_signal(monkeypatch):
+    """PID reuse and zombies are settled identities, not targets: the old tree
+    must neither spend a signal on the process now holding the number nor wait
+    for it — while an "unknown" (probe cannot name it, row unread) holds the
+    tree open instead, and is never signalled either."""
+    m = load()
+    watch = m.TreeWatch()
+    killed = []
+    monkeypatch.setattr(m.os, "kill", lambda pid, sig: killed.append((pid, sig)))
+    monkeypatch.setattr(m, "TREE_GRACE", 0.1)
+    # reuse before TERM: 41's row carries a different mark; 42 is live for the TERM
+    tree = m.Tree("/r", "cse_01OLD", 41, "tOld")
+    tree.ending = True
+    tree.members = {41: "tOld", 42: "tB"}
+    watch.trees[tree.key] = tree
+    rows = {"pid41": [{"pid": 41, "ppid": 9, "start": "tReused", "zombie": False},
+                      {"pid": 42, "ppid": 41, "start": "tB", "zombie": False}],
+            # reuse before KILL: 42 changed hands too — its KILL round finds nothing owed
+            "pid42": [{"pid": 41, "ppid": 9, "start": "tReused", "zombie": False},
+                      {"pid": 42, "ppid": 41, "start": "tAlsoReused", "zombie": False}]}
+    reads = [rows["pid41"]]
+    monkeypatch.setattr(m, "proc_census", lambda: reads[0])
+    monkeypatch.setattr(m, "proc_started", lambda pid: {41: "tReused", 42: "tB"}.get(pid))
+    monkeypatch.setattr(m, "probe", lambda pid: "alive")
+    monkeypatch.setattr(m, "log", lambda *_: None)
+    watch._advance(watch._rows(reads[0]), 10.0)         # TERM round: only 42, and only once
+    assert killed == [(42, m.signal.SIGTERM)]
+    reads[0] = rows["pid42"]
+    monkeypatch.setattr(m, "proc_started", lambda pid: {41: "tReused", 42: "tReu2"}.get(pid))
+    watch._advance(watch._rows(reads[0]), 11.0)         # all settled: retired, KILL owed to none
+    assert killed == [(42, m.signal.SIGTERM)] and watch.trees == {}
+    # a zombie settles: nothing to signal and nothing to wait for
+    watch2 = m.TreeWatch()
+    t2 = m.Tree("/r", "cse_01OLD", 43, "tZ")
+    t2.ending = True
+    watch2.trees[t2.key] = t2
+    zrows = [{"pid": 43, "ppid": 9, "start": "tZ", "zombie": True}]
+    watch2._advance(watch2._rows(zrows), 10.0)
+    assert watch2.trees == {} and killed == [(42, m.signal.SIGTERM)]   # no signal was spent
+    # an unknown (no row, probe cannot name it) never retires and is never signalled
+    watch3 = m.TreeWatch()
+    t3 = m.Tree("/r", "cse_01OLD", 44, "tU")
+    t3.ending = True
+    t3.members = {44: "tU"}
+    watch3.trees[t3.key] = t3
+    logged = []
+    monkeypatch.setattr(m, "log", logged.append)
+    monkeypatch.setattr(m, "proc_census", lambda: [])
+    monkeypatch.setattr(m, "probe", lambda pid: "unknown")
+    for step in range(4):
+        watch3._advance({}, 10.0 + step)
+    assert watch3.trees and killed == [(42, m.signal.SIGTERM)]
+    assert sum("still unaccounted: [44]" in line for line in logged) == 1
+
+
+def test_an_adopted_host_is_a_root_only_on_the_full_proof(tmp_path, monkeypatch):
+    """A host an earlier supervisor left running is a folder's root — the base
+    of every ownership claim under it — only on the full proof: the folder's
+    own rc-host.json names an environment, the pointer's environment (where it
+    names one) is that environment, the pid's kernel argv is an unpinned
+    `claude remote-control --spawn=worktree`, its start mark reads the same on
+    both sides of that read and matches this census, and exactly one pointer
+    passes. Anything short of that, the folder is unowned and a session worker
+    under its pid is nobody's tree — never a signal target."""
+    import re
+    m = load()
+    folder = str(tmp_path / "repo")
+    (Path(folder) / ".claude").mkdir(parents=True)
+    (Path(folder) / ".claude" / "rc-host.json").write_text(
+        json.dumps({"environmentId": "env_01R"}))
+    claude = str(tmp_path / "claude")
+    (tmp_path / "claude").write_text("")
+    monkeypatch.setattr(m.shutil, "which",
+                        lambda name, *a, **k: claude if name == "claude" else None)
+    slug = re.sub(r"[^A-Za-z0-9]", "-", folder)
+    host_argv = ["claude", "remote-control", "--spawn=worktree"]
+    rows = {7771: {"pid": 7771, "ppid": 1, "start": "tH", "zombie": False},
+            7772: {"pid": 7772, "ppid": 1, "start": "tI", "zombie": False}}
+    argvs = {7771: list(host_argv), 7772: list(host_argv)}
+
+    def pointer(pid, env=None, where="prof"):
+        d = tmp_path / "state" / "profiles" / where / "projects" / slug
+        d.mkdir(parents=True, exist_ok=True)
+        body = {"pid": pid}
+        if env is not None:
+            body["environment_id"] = env
+        (d / "bridge-pointer.json").write_text(json.dumps(body))
+
+    def stub_tokens(stable=True):
+        calls = []
+
+        def started(pid):
+            if stable:
+                return "tH" if pid == 7771 else "tI"
+            calls.append(pid)
+            return "tH" if (pid == 7771 and len(calls) <= 1) else "moved"
+        return started
+
+    h = m.Host(folder, "route")                        # proc None: the adoption path
+    watch = m.TreeWatch()
+    monkeypatch.setattr(m, "proc_argv", lambda pid: list(argvs.get(pid, [])) or None)
+    monkeypatch.setattr(m, "proc_started", stub_tokens())
+
+    pointer(7771)                                     # no environment proof
+    assert watch._adopted_root(h, rows) is None
+    pointer(7771, env="env_02OTHER")                   # another environment's pointer
+    assert watch._adopted_root(h, rows) is None
+    pointer(7771, env="env_01R", where="prof")
+    assert watch._adopted_root(h, rows) == 7771
+    argvs[7771] = ["claude", "remote-control"]         # not a worktree host
+    assert watch._adopted_root(h, rows) is None
+    argvs[7771] = host_argv + ["--session-id", "session_01X"]     # a pinned host is not this one
+    assert watch._adopted_root(h, rows) is None
+    argvs[7771] = list(host_argv)
+    pointer(7772, env="env_01R", where="prof2")        # two pointers pass: which is the host?
+    assert watch._adopted_root(h, rows) is None
+    (tmp_path / "state" / "profiles" / "prof2" / "projects" / slug / "bridge-pointer.json"
+     ).unlink()
+    monkeypatch.setattr(m, "proc_started", stub_tokens(stable=False))
+    assert watch._adopted_root(h, rows) is None        # the mark moved across the argv read
+    monkeypatch.setattr(m, "proc_started", stub_tokens())
+
+    # and the full proof opens the path: a session worker under the adopted root
+    # is observed and owned; park_idle would stop its tree.
+    rows[7781] = {"pid": 7781, "ppid": 7771, "start": "tW", "zombie": False}
+    argvs[7781] = [claude, "--print", "--session-id", "cse_01OLD",
+                   "--sdk-url", "wss://api.anthropic.com/v1/code/sessions/cse_01OLD"]
+    monkeypatch.setattr(m, "proc_census", lambda: list(rows.values()))
+    monkeypatch.setattr(m, "proc_started",
+                        lambda pid: {7771: "tH", 7781: "tW"}.get(pid))
+    h.proc = None
+    watch.observe({folder: h}, 1000.0)
+    assert any(t.folder == folder and t.sid == "cse_01OLD" and t.pid == 7781
+               for t in watch.trees.values())
