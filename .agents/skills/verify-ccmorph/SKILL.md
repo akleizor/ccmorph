@@ -53,7 +53,9 @@ test -x libexec/ccmorph-core && bin/ccmorph --version   # the core is built and 
 ```
 
 `bin/ccmorph --version` and `--help` take the read-only path (no host opt-in is sourced), so they are
-safe anywhere. If `--version` fails, run `make shim` before driving anything.
+safe anywhere. If `--version` fails, run `make shim` before driving anything. When a feature is
+selected but `libexec/ccmorph-core` is missing or not executable, the driver prints one
+`PRECONDITION:` line on stdout and exits 3 before driving anything. It never builds.
 
 ## Drive
 
@@ -68,7 +70,8 @@ verify-ccmorph --route PATH                # the features whose paths cover PATH
 `--changed` drives every gate-safe feature whose source paths the given paths fall under. The source
 paths live in **one table**, [`features.json`](features.json); a change under this skill's own
 directory drives its `self_proves` features (`profiles`, `launch`). With nothing touched it prints
-nothing and exits 0. The CLI, the evidence writer and the exit codes are `bin/verify_core.py`'s.
+nothing and exits 0. A directory operand (`lib`, `cli`) represents the mapped paths under it.
+The shared CLI owns exits 0, 1 and 2; the repo driver owns exit 3 (`PRECONDITION:`).
 
 Gate-safe (`gate: yes`): `profiles`, `default`, `settings`, `launch`, `doctor`, `router`, `help`.
 See [`features/README.md`](features/README.md) for what each drives and proves.
@@ -112,14 +115,17 @@ once the proof it holds is no longer cited.
 
 ## Merge gate
 
-The gate calls, on the landing tree:
+The landing runner builds the checkout before invoking the driver:
 
 ```sh
 make shim
 .agents/skills/verify-ccmorph/bin/verify-ccmorph --changed <paths> --evidence <dir>
 ```
 
-Exit 1 refuses the landing; `<dir>/<feature>.json` joins the reviewer's evidence. Every gate-safe
+Exit 1 means a feature failed. Exit 0 with no output means no gate-safe feature mapped. Exit 3
+with one `PRECONDITION:` line on stdout means the core cannot run: run `make shim` and retry.
+No feature ran and no evidence files were written. `<dir>/<feature>.json` joins the reviewer's
+evidence when a feature runs. Every gate-safe
 feature is offline, credential-free and operator-isolated, and the whole `--changed` run is about 2 s,
 far under the 120 s budget. This does not replace `make gate`: the four suites are the repo's own
 verification, and this skill proves the user-facing commands on top of them.

@@ -54,7 +54,8 @@ than read a diff. Where a feature here is `gate: no`, the suite file that covers
 
 - Every artifact names its feature ID and entry point (the JSON's `entry_point` carries the verb).
 - A feature not driven is reported "not driven", never "verified" through another command.
-- A failing precondition is a failure with its reason in that feature's `Gotchas`. Never weaken a
-  check to make a run pass.
+- A missing or non-executable core gives one stdout `PRECONDITION:` line and exit 3 before any
+  probe runs (`SKILL.md` → Merge gate). A feature failure still reports its own reason. Never
+  weaken a check to make a run pass.
 - A `gate: no` feature named on the command line refuses with its reason and exits 2, rather than
   inventing a proof it cannot give.
