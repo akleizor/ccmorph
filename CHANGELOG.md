@@ -5,6 +5,12 @@
 > predecessor — so a reader following an old entry types the command that exists
 > today. The former spelling still dispatches, undocumented.
 
+## Unreleased
+
+### Fixed
+
+- A launch writes the profile's `/model` rows even while other sessions of the profile are open. It used to wait for the profile's lock, which an open session never frees, so a busy gateway profile never got its rows. It now edits only the keys it owns and renames the file only if nothing wrote it in between (#1113).
+
 ## v0.5.43 — 2026-11-30
 
 ### Changed

@@ -154,8 +154,17 @@ func TestProjectPickerHoldsTheLiveLockAloneWhileItRewrites(t *testing.T) {
 	}
 }
 
-func TestProjectPickerUnderALiveSessionLeavesBothFilesAlone(t *testing.T) {
+// An open session holds the live lock shared for its whole life, so a profile
+// that is never idle would never get its rows (#1113). Under a session the
+// picker still writes the keys it owns into the layer and the settings.json the
+// session reads, keeps every other key, and leaves .claude.json, which Claude
+// Code writes as a whole, alone.
+func TestProjectPickerUnderALiveSessionStillWritesItsOwnKeys(t *testing.T) {
 	in, profiles, state, layer := pickerLockFixture(t)
+	settings := filepath.Join(filepath.Dir(layer), "settings.json")
+	if err := os.WriteFile(settings, []byte(`{"effortLevel":"high","theme":"dark"}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
 	f, err := os.OpenFile(paths.LiveLockPath(profiles, "gw"), os.O_CREATE|os.O_RDWR, 0o600)
 	if err != nil {
 		t.Fatal(err)
@@ -173,14 +182,51 @@ func TestProjectPickerUnderALiveSessionLeavesBothFilesAlone(t *testing.T) {
 	if got := mustRead(t, state); got != pickerLockState {
 		t.Fatalf(".claude.json was rewritten under the session: %s", got)
 	}
-	if got := mustRead(t, layer); got != `{"effortLevel":"high"}` {
-		t.Fatalf("the layer was rewritten under the session: %s", got)
+	for path, kept := range map[string]string{layer: "effortLevel", settings: "theme"} {
+		doc, err := loadObj(path, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, ok := doc.Get(kept); !ok {
+			t.Fatalf("%s lost %s: %s", path, kept, mustRead(t, path))
+		}
+		if got := pickerModels(doc); len(got) != 1 || got[0] != "glm-5" {
+			t.Fatalf("%s: the rows did not land under an open session: %s", path, mustRead(t, path))
+		}
 	}
-	syscall.Flock(int(f.Fd()), syscall.LOCK_UN)
-	if got := ProjectPicker(in, &errw); got != PickerDone {
-		t.Fatalf("picker %d: %s", got, errw.String())
+}
+
+// A session's own write that lands between the picker's read and its rename
+// is never replaced: the pass reads the file again and keeps that write.
+func TestRewriteWhileOpenKeepsAWriteMadeBetweenItsReadAndItsRename(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "settings.json")
+	if err := os.WriteFile(path, []byte(`{"model":"a"}`), 0o600); err != nil {
+		t.Fatal(err)
 	}
-	assertPickerLanded(t, state, layer)
+	old := profileJSONRead
+	t.Cleanup(func() { profileJSONRead = old })
+	reads := 0
+	profileJSONRead = func(string) {
+		reads++
+		if reads == 1 {
+			if err := os.WriteFile(path, []byte(`{"model":"b","theme":"dark"}`), 0o600); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	if err := rewriteWhileOpen(path, func(doc *ordjson.Obj) bool { doc.Set("modelPicker", "rows"); return true }); err != nil {
+		t.Fatal(err)
+	}
+	if err := rewriteWhileOpen(filepath.Join(t.TempDir(), "absent.json"), func(*ordjson.Obj) bool { return true }); err != nil {
+		t.Fatalf("a file not there yet is nothing to edit, not a failure: %v", err)
+	}
+	if reads != 2 {
+		t.Fatalf("the pass read the file %d times; a write under it must start it again", reads)
+	}
+	if got := mustRead(t, path); !strings.Contains(got, `"model": "b"`) || !strings.Contains(got, "dark") ||
+		!strings.Contains(got, "rows") {
+		t.Fatalf("the session's write or the picker's edit was lost: %s", got)
+	}
 }
 
 func TestProjectPickerInALaunchKeepsTheLaunchsSharedLock(t *testing.T) {

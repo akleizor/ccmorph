@@ -3,6 +3,7 @@ package util
 import (
 	"errors"
 	"fmt"
+	"os"
 	"syscall"
 
 	"github.com/akleizor/ccmorph/ordjson"
@@ -160,4 +161,47 @@ func rewriteProfileJSON(profiles, name, path string, edit func(doc *ordjson.Obj)
 		return err
 	}
 	return saveErr
+}
+
+// errChangedUnderWrite is why rewriteWhileOpen gave up: another writer changed
+// the file between every read and the rename that would have replaced it.
+var errChangedUnderWrite = errors.New("the file kept changing while it was being rewritten")
+
+// rewriteWhileOpen is the picker's rewrite of a file an open session of the
+// profile may also write, for when that session's live lock rules out
+// rewriteProfileJSON: it reads, edits and writes a temp, and renames it over the
+// file only when the file is still the one it read; a write that landed in
+// between starts the pass again (#1113). Only keys ccmorph owns may be edited
+// this way. An edit that changes nothing, or a file not there, writes nothing.
+func rewriteWhileOpen(path string, edit func(doc *ordjson.Obj) bool) error {
+	for attempt := 0; attempt < paths.LiveLockTries; attempt++ {
+		before, err := os.Stat(path)
+		if os.IsNotExist(err) {
+			return nil // nothing generated yet: the next launch with the lock free composes it
+		}
+		if err != nil {
+			return err
+		}
+		doc, err := loadObj(path, nil)
+		if err != nil {
+			return err
+		}
+		profileJSONRead(path)
+		if !edit(doc) {
+			return nil
+		}
+		err = paths.AtomicWrite(paths.WriteIn{Path: path, Temp: ".proj.*", Data: ordjson.Marshal(doc, true),
+			Mode: 0o600, Guard: func() error {
+				after, err := os.Stat(path)
+				if err != nil || !os.SameFile(before, after) || !after.ModTime().Equal(before.ModTime()) ||
+					after.Size() != before.Size() {
+					return errChangedUnderWrite
+				}
+				return nil
+			}})
+		if !errors.Is(err, errChangedUnderWrite) {
+			return err
+		}
+	}
+	return errChangedUnderWrite
 }
