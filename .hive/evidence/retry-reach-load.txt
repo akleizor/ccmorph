@@ -1,0 +1,2 @@
+16 CPU burners (4 x nproc)
+ok  	github.com/akleizor/ccmorph/util	26.754s

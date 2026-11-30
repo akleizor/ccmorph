@@ -1,0 +1,5 @@
+--- FAIL: TestReachGatewayStatusAsksTheDestinationTheLaunchAsks (1.01s)
+    reach_test.go:1547: read the request record: open /tmp/cc-iaiymzn5/claude-1001/TestReachGatewayStatusAsksTheDestinationTheLaunchAsks939427681/001/request: no such file or directory
+FAIL
+FAIL	github.com/akleizor/ccmorph/util	1.052s
+FAIL

@@ -1,0 +1,7 @@
+ok  	github.com/akleizor/ccmorph/cli	15.825s
+ok  	github.com/akleizor/ccmorph/util	76.215s
+ok  	github.com/akleizor/ccmorph/util/argparse	0.011s
+ok  	github.com/akleizor/ccmorph/util/modelid	0.006s
+?   	github.com/akleizor/ccmorph/util/modelsdev	[no test files]
+ok  	github.com/akleizor/ccmorph/util/paths	1.084s
+ok  	github.com/akleizor/ccmorph/util/proc	0.009s

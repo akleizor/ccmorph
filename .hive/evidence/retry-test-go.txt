@@ -1,0 +1,81 @@
+go vet ./...
+go test ./...
+ok  	github.com/akleizor/ccmorph/adapter	1.860s
+ok  	github.com/akleizor/ccmorph/agentproxy	4.707s
+ok  	github.com/akleizor/ccmorph/cli	(cached)
+?   	github.com/akleizor/ccmorph/cmd/ccmorph-core	[no test files]
+ok  	github.com/akleizor/ccmorph/ctxwindow	8.015s
+ok  	github.com/akleizor/ccmorph/netroute	0.151s
+ok  	github.com/akleizor/ccmorph/ordjson	0.009s
+ok  	github.com/akleizor/ccmorph/profile	0.033s
+ok  	github.com/akleizor/ccmorph/quirks	0.027s
+ok  	github.com/akleizor/ccmorph/quota	1.488s
+ok  	github.com/akleizor/ccmorph/router	2.812s
+ok  	github.com/akleizor/ccmorph/settingscompose	0.319s
+ok  	github.com/akleizor/ccmorph/shim	5.907s
+ok  	github.com/akleizor/ccmorph/util	(cached)
+ok  	github.com/akleizor/ccmorph/util/argparse	(cached)
+ok  	github.com/akleizor/ccmorph/util/modelid	(cached)
+?   	github.com/akleizor/ccmorph/util/modelsdev	[no test files]
+ok  	github.com/akleizor/ccmorph/util/paths	(cached)
+ok  	github.com/akleizor/ccmorph/util/proc	(cached)
+umask 077 && go test -count=1 ./...
+ok  	github.com/akleizor/ccmorph/adapter	1.877s
+ok  	github.com/akleizor/ccmorph/agentproxy	4.323s
+ok  	github.com/akleizor/ccmorph/cli	14.708s
+?   	github.com/akleizor/ccmorph/cmd/ccmorph-core	[no test files]
+ok  	github.com/akleizor/ccmorph/ctxwindow	7.516s
+ok  	github.com/akleizor/ccmorph/netroute	0.110s
+ok  	github.com/akleizor/ccmorph/ordjson	0.007s
+ok  	github.com/akleizor/ccmorph/profile	0.017s
+ok  	github.com/akleizor/ccmorph/quirks	0.026s
+ok  	github.com/akleizor/ccmorph/quota	1.452s
+ok  	github.com/akleizor/ccmorph/router	2.742s
+ok  	github.com/akleizor/ccmorph/settingscompose	0.183s
+ok  	github.com/akleizor/ccmorph/shim	6.054s
+ok  	github.com/akleizor/ccmorph/util	75.388s
+ok  	github.com/akleizor/ccmorph/util/argparse	0.007s
+ok  	github.com/akleizor/ccmorph/util/modelid	0.008s
+?   	github.com/akleizor/ccmorph/util/modelsdev	[no test files]
+ok  	github.com/akleizor/ccmorph/util/paths	1.100s
+ok  	github.com/akleizor/ccmorph/util/proc	0.024s
+NO_PROXY='*' no_proxy='*' go test -count=1 ./... || { echo "red under a hostile proxy env (NO_PROXY='*'): env is a tool too — a test that reads the operator's proxy env is the same failure as a test that sees the operator's bridge binary; fix it with t.Setenv in the test, not by scrubbing this line (#774, REVIEW.md)"; exit 1; }
+ok  	github.com/akleizor/ccmorph/adapter	1.894s
+ok  	github.com/akleizor/ccmorph/agentproxy	4.506s
+ok  	github.com/akleizor/ccmorph/cli	14.406s
+?   	github.com/akleizor/ccmorph/cmd/ccmorph-core	[no test files]
+ok  	github.com/akleizor/ccmorph/ctxwindow	7.318s
+ok  	github.com/akleizor/ccmorph/netroute	0.108s
+ok  	github.com/akleizor/ccmorph/ordjson	0.009s
+ok  	github.com/akleizor/ccmorph/profile	0.018s
+ok  	github.com/akleizor/ccmorph/quirks	0.025s
+ok  	github.com/akleizor/ccmorph/quota	1.506s
+ok  	github.com/akleizor/ccmorph/router	2.753s
+ok  	github.com/akleizor/ccmorph/settingscompose	0.210s
+ok  	github.com/akleizor/ccmorph/shim	5.938s
+ok  	github.com/akleizor/ccmorph/util	74.637s
+ok  	github.com/akleizor/ccmorph/util/argparse	0.006s
+ok  	github.com/akleizor/ccmorph/util/modelid	0.006s
+?   	github.com/akleizor/ccmorph/util/modelsdev	[no test files]
+ok  	github.com/akleizor/ccmorph/util/paths	1.079s
+ok  	github.com/akleizor/ccmorph/util/proc	0.007s
+ANTHROPIC_BASE_URL=http://127.0.0.1:1 https_proxy=http://127.0.0.1:1 go test -count=1 ./... || { echo "red under a hostile session env (ANTHROPIC_BASE_URL, https_proxy): env is a tool too — a test that reads the operator's session env is the same failure as a test that sees the operator's bridge binary; fix it with t.Setenv in the test, not by scrubbing this line (#973)"; exit 1; }
+ok  	github.com/akleizor/ccmorph/adapter	1.862s
+ok  	github.com/akleizor/ccmorph/agentproxy	4.509s
+ok  	github.com/akleizor/ccmorph/cli	14.424s
+?   	github.com/akleizor/ccmorph/cmd/ccmorph-core	[no test files]
+ok  	github.com/akleizor/ccmorph/ctxwindow	7.422s
+ok  	github.com/akleizor/ccmorph/netroute	0.101s
+ok  	github.com/akleizor/ccmorph/ordjson	0.008s
+ok  	github.com/akleizor/ccmorph/profile	0.017s
+ok  	github.com/akleizor/ccmorph/quirks	0.026s
+ok  	github.com/akleizor/ccmorph/quota	1.456s
+ok  	github.com/akleizor/ccmorph/router	2.717s
+ok  	github.com/akleizor/ccmorph/settingscompose	0.179s
+ok  	github.com/akleizor/ccmorph/shim	5.940s
+ok  	github.com/akleizor/ccmorph/util	75.075s
+ok  	github.com/akleizor/ccmorph/util/argparse	0.007s
+ok  	github.com/akleizor/ccmorph/util/modelid	0.006s
+?   	github.com/akleizor/ccmorph/util/modelsdev	[no test files]
+ok  	github.com/akleizor/ccmorph/util/paths	1.078s
+ok  	github.com/akleizor/ccmorph/util/proc	0.010s
