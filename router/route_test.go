@@ -401,7 +401,12 @@ func TestAColdPickPaysItsPrefixWrite(t *testing.T) {
 }
 
 func TestMarkColdWarmsOnlyTheSessionsOwnModel(t *testing.T) {
+	// aliasFor reads all three tier aliases from the process env, and the
+	// launcher exports all three for every session: pin the other two, or the
+	// run inherits the operator's models and calls one of them warm (#1146).
+	t.Setenv(modelid.TierEnvKey("haiku"), "gpt-haiku")
 	t.Setenv(modelid.TierEnvKey("sonnet"), "claude-sonnet-5-5")
+	t.Setenv(modelid.TierEnvKey("opus"), "gpt-opus")
 	opts := []Option{
 		{Profile: "home", Model: "claude-sonnet-5-5"},
 		{Profile: "home", Model: "claude-opus-5-5"},
