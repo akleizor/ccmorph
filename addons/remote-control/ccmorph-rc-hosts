@@ -110,6 +110,7 @@ import sys
 import tempfile
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 from contextlib import redirect_stdout, suppress
 from datetime import datetime
@@ -1278,14 +1279,176 @@ def keep_login_fresh(clock: "Clock", now: float) -> None:
         log(f"account login refresh: {e}")
 
 
+LIST_PATH = "/v1/code/sessions"   # the sessions API's list endpoint
+LIST_STATUSES = ("active", "archived")
+LIST_DIAGNOSTIC_EVERY = 60.0      # seconds between malformed-list lines, per status filter
+LIST_SAMPLE = 64                  # bytes of an unreadable answer the diagnostic quotes
+LIST_MEDIA = 128                  # bytes of its media type the diagnostic quotes
+
+
+class MalformedSessionList(ValueError):
+    """A Code Sessions list answer that is not JSON.
+
+    The one line naming the responder is written where the answer is read, so
+    each caller returns its ordinary failure value without a second, vaguer
+    line (INTENT 8: a truthful reason, and only one). The status is kept for
+    host_sessions' 401 signed-out check; the message stays static because the
+    body belongs to the diagnostic, not to whatever each caller logs.
+    """
+
+    def __init__(self, status: int | None = None) -> None:
+        super().__init__("malformed session list answer")
+        self.status = status
+
+
+_list_diagnosed: dict[str, float] = {}
+
+
+def query_value(path: str, name: str) -> str:
+    """A query parameter's literal value in `path`, or "" when it has none."""
+    for field in path.partition("?")[2].split("&"):
+        key, sep, value = field.partition("=")
+        if sep and key == name:
+            return value
+    return ""
+
+
+def list_filter(path: str) -> str:
+    """The statuses filter a list path asks for, named only when it is one of
+    the two this supervisor sends: no caller text reaches the log."""
+    wanted = query_value(path, "statuses")
+    return wanted if wanted in LIST_STATUSES else "other"
+
+
+def query_spellings(value: str) -> tuple[str, ...]:
+    """Every spelling a query value reaches the responder as: the literal text
+    this process sends, and the values query parsing decodes it to (percent
+    escapes, and `+` as space). A responder reflects what it parsed, so
+    redacting only the spelling we typed would leak the cursor."""
+    if not value:
+        return ()
+    out: list[str] = []
+    pending = [value]
+    while pending:
+        text = pending.pop()
+        if text in out:
+            continue
+        out.append(text)
+        for decoded in (urllib.parse.unquote(text), urllib.parse.unquote_plus(text)):
+            if decoded and decoded not in out:
+                pending.append(decoded)
+    return tuple(out)
+
+
+def redaction_secrets(token: str, cursor: str) -> tuple[str, ...]:
+    """The bearer and every cursor spelling, longest first so a short one
+    cannot break a longer match or eat the marker left by an earlier one."""
+    return tuple(sorted(({token, *query_spellings(cursor)} - {""}), key=len, reverse=True))
+
+
+def redact(text: str, token: str, cursor: str) -> str:
+    """`text` with every spelling of this request's bearer and cursor removed."""
+    for secret in redaction_secrets(token, cursor):
+        text = text.replace(secret, "[redacted]")
+    return text
+
+
+def media_type(headers, token: str, cursor: str) -> str:
+    """The answer's media type: parameters dropped, escaped, bounded, or
+    <missing>. Escaped because a header must never forge a log line."""
+    value = headers.get("Content-Type") if headers is not None else None
+    if isinstance(value, bytes):
+        value = value.decode("latin-1")
+    if not value:
+        return "<missing>"
+    media = redact(value.split(";", 1)[0].strip(), token, cursor)
+    return media.encode("unicode_escape").decode("ascii")[:LIST_MEDIA] or "<missing>"
+
+
+def report_malformed(path: str, token: str, status: int | None, headers, data: bytes) -> None:
+    """Name the responder of a Code Sessions list answer this process could not
+    read, once per LIST_DIAGNOSTIC_EVERY per status filter.
+
+    2026-11-30: an edge answered every poll with a page that was not JSON and
+    the log said only `Expecting value: line 1 column 1 (char 0)`, 29 times in
+    4.5 minutes -- no status, media type or body, so the responder could not be
+    told from a local decoding bug, and the repeat buried the incident. The
+    line names the request path and its status filter (never the raw URL: it
+    carries the pagination cursor), the HTTP status, the media type and a
+    bounded repr of the answer's leading bytes. This request's bearer and
+    cursor are redacted before either field is escaped or cut, so a responder
+    that reflects them cannot put them in the log.
+    """
+    stream = list_filter(path)
+    now = time.monotonic()
+    seen = _list_diagnosed.get(stream)
+    if seen is not None and now - seen < LIST_DIAGNOSTIC_EVERY:
+        return
+    _list_diagnosed[stream] = now
+    cursor = query_value(path, "cursor")
+    sample = data
+    for secret in redaction_secrets(token, cursor):
+        sample = sample.replace(secret.encode(), b"[redacted]")
+    log(f"GET {LIST_PATH} statuses={stream}: malformed session list answer: "
+        f"HTTP {status if status is not None else '<missing>'}, "
+        f"content-type {media_type(headers, token, cursor)}, body {sample[:LIST_SAMPLE]!r}")
+
+
+def strict_constant(token: str) -> None:
+    """Refuse the decoder's non-JSON extensions (`NaN`, `Infinity`): a list
+    answer carrying one is malformed, not a page `sessions()` can read."""
+    raise ValueError(token)
+
+
+def list_page(path: str, token: str, status: int | None, headers, data: bytes) -> dict:
+    """A list page decoded from its bytes, whatever media type it claims.
+
+    Blank bytes, a JSON syntax error, bytes that are not UTF-8, the decoder's
+    NaN/Infinity extensions and any JSON that is not an object are the
+    malformed cases: each is reported once and raised as MalformedSessionList.
+    A page's own fields are not schema-checked here -- a missing or mistyped
+    `data` stays `sessions()`' problem, exactly as before.
+    """
+    if data:
+        try:
+            page = json.loads(data, parse_constant=strict_constant)
+        except ValueError:          # JSONDecodeError and UnicodeDecodeError
+            pass
+        else:
+            if isinstance(page, dict):
+                return page
+    report_malformed(path, token, status, headers, data)
+    raise MalformedSessionList(status)
+
+
 def api(method: str, path: str, token: str, body: dict | None = None) -> dict:
     req = urllib.request.Request(
         API + path, method=method, data=None if body is None else json.dumps(body).encode(),
         headers={"Authorization": f"Bearer {token}", "anthropic-version": "2023-06-01",
                  "anthropic-beta": "environments-2025-11-01", "content-type": "application/json"})
-    with DIRECT.open(req, timeout=10) as r:   # the loop also relaunches dead hosts
-        data = r.read()
-    return json.loads(data) if data else {}
+    if method != "GET" or path.split("?", 1)[0] != LIST_PATH:
+        with DIRECT.open(req, timeout=10) as r:   # the loop also relaunches dead hosts
+            data = r.read()
+        return json.loads(data) if data else {}
+    try:
+        with DIRECT.open(req, timeout=10) as r:
+            data, status = r.read(), getattr(r, "status", None)
+            headers = getattr(r, "headers", None)
+    except urllib.error.HTTPError as e:
+        # A list answer is read for its bytes even when it is an error: a
+        # non-JSON error page is what this handling exists for. The body is
+        # read before the stream closes; if that read fails transiently, the
+        # HTTP error itself is what the caller has always seen.
+        try:
+            data, status, headers = e.read(), e.code, e.headers
+        except TRANSIENT:
+            raise e
+        finally:
+            with suppress(OSError):
+                e.close()
+        list_page(path, token, status, headers, data)   # a JSON error keeps its HTTPError
+        raise
+    return list_page(path, token, status, headers, data)
 
 
 def host_envs(folders: list[str]) -> dict[str, str]:
@@ -1336,7 +1499,16 @@ def host_sessions(folders: list[str], status: str) -> tuple[str, list[tuple[str,
         token = account_token()
         found = sessions(token, status)
     except LOGIN_ERRORS as e:
-        if status == "active" and isinstance(e, urllib.error.HTTPError) and e.code == 401:
+        malformed = isinstance(e, MalformedSessionList)
+        # Only these two carry an HTTP status: SystemExit also has a `code`,
+        # and a helper's exit status is not the server's answer.
+        if malformed:
+            code = e.status
+        elif isinstance(e, urllib.error.HTTPError):
+            code = e.code
+        else:
+            code = None
+        if status == "active" and code == 401:
             try:
                 signed_out = not account_login().get("refreshToken")
             except LOGIN_ERRORS:
@@ -1346,9 +1518,14 @@ def host_sessions(folders: list[str], status: str) -> tuple[str, list[tuple[str,
                     profile = account_name()
                     fix = (f"fix: ccmorph login {profile}" if profile
                            else "fix: ccmorph login")
-                    log(f"{status} session check failed: {e}; {fix}")
+                    # The body was named by report_malformed; this line is about
+                    # the login alone, so a malformed answer says only HTTP 401.
+                    log(f"{status} session check failed: "
+                        f"{'HTTP 401' if malformed else e}; {fix}")
                     signed_out_session_reported = True
                 return "", []
+        if malformed:
+            return "", []          # its one diagnostic is the answer's own line
         log(f"{status} session check failed: {e}")
         return "", []
     return token, [(envs[s["environment_id"]], s) for s in found
@@ -2010,7 +2187,8 @@ def session_titles() -> dict | None:
                     out[s["id"]] = {"title": s.get("title") or "", "archived": status == "archived"}
         return out
     except LOGIN_ERRORS as e:
-        log(f"session titles: {e}")
+        if not isinstance(e, MalformedSessionList):
+            log(f"session titles: {e}")
         return None
 
 
@@ -2213,7 +2391,8 @@ def purge_archived(folders: list[str], now: float, purge: float,
         token = account_token()
         found = sessions(token, "archived")
     except LOGIN_ERRORS as e:
-        log(f"archived session purge failed: {e}")
+        if not isinstance(e, MalformedSessionList):
+            log(f"archived session purge failed: {e}")
         return
     for s in found:
         sid = s.get("id", "")
@@ -2269,7 +2448,8 @@ def delete_host(h: "Host") -> bool:
         token = account_token()
         found = sessions(token, "archived")
     except LOGIN_ERRORS as e:
-        log(f"{h.folder}: host not deleted: {e}")
+        if not isinstance(e, MalformedSessionList):
+            log(f"{h.folder}: host not deleted: {e}")
         return False
     env_id = next((s.get("environment_id") for s in found
                    if same_session(s.get("id"), h.session_id)), None)
