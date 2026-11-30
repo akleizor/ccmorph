@@ -114,7 +114,7 @@ func PreToolUse(in io.Reader, w io.Writer) {
 	// that follows, so the second route shares the window the hook started
 	// with instead of re-arming it (#873).
 	deadline := time.Now().Add(hookBudget)
-	d, err := Decide(c, Request{Prompt: str("prompt"), Effort: str("effort"), Only: only, Deadline: deadline})
+	d, err := Decide(c, Request{Prompt: str("prompt"), Effort: str("effort"), Only: only, Home: session, Deadline: deadline})
 	if err != nil || d.Pick == nil { // the router picks a model; it never blocks the call
 		reason := "no profile serves this agent's kind and tier"
 		if err != nil {
@@ -157,7 +157,7 @@ func PreToolUse(in io.Reader, w io.Writer) {
 		}
 	}
 	if alias == "" && session != "" { // decide again among what this session runs natively
-		d2, err := Decide(c, Request{Prompt: str("prompt"), Effort: str("effort"), Kind: d.Task.Kind, Tier: d.Task.Tier, Only: []string{session},
+		d2, err := Decide(c, Request{Prompt: str("prompt"), Effort: str("effort"), Kind: d.Task.Kind, Tier: d.Task.Tier, Only: []string{session}, Home: session,
 			Keep: func(o Option) bool { return aliasFor(session, o.Model) != "" }, Deadline: deadline})
 		if err == nil && d2.Pick != nil {
 			d2.Task = d.Task
