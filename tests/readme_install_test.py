@@ -128,7 +128,7 @@ class ReadmeInstallTest(unittest.TestCase):
         cls.env = {"HOME": str(home), "ZDOTDIR": str(home),
                    "XDG_CONFIG_HOME": str(home / ".config"),
                    "PATH": f"{stubs}:/usr/bin:/bin"}
-        installed = subprocess.run(["zsh", str(ROOT / "install.sh")], env=cls.env,
+        installed = subprocess.run(["sh", str(ROOT / "install.sh")], env=cls.env,
                                    input="", text=True, capture_output=True,
                                    timeout=HANG_TIMEOUT)
         assert installed.returncode == 0, installed.stdout + installed.stderr

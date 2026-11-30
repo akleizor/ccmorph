@@ -5969,16 +5969,21 @@ test_a_failed_migration_is_loud() {
 
 
 test_installers_are_portable_and_leak_nothing() {
-  # 1. `#!/bin/zsh` assumes a path that is not universal: zsh lives at
-  # /usr/bin/zsh on several Linux distributions, where the installer would fail
-  # with "command not found" for an interpreter the machine has installed.
+  # 1. The installer is POSIX sh and must never need zsh: /bin/sh exists on
+  # every supported machine, and a zsh shebang (or an exec into zsh) would make
+  # a zsh-less install impossible — which is what the installer promises not to
+  # be. zsh ships only for the completion file.
   local rc=0 f
   for f in "$REPO_ROOT/install.sh"; do
     [[ -r "$f" ]] || continue
     local shebang
     shebang=$(head -1 "$f")
-    [[ "$shebang" == '#!/usr/bin/env zsh' ]] || {
-      print -u2 -- "FAIL: ${f:t} must find zsh via env, got: $shebang"
+    [[ "$shebang" == '#!/bin/sh' ]] || {
+      print -u2 -- "FAIL: ${f:t} must run under /bin/sh, got: $shebang"
+      rc=1
+    }
+    grep -qE '^[^#]*\bexec[^#]*\bzsh\b' "$f" && {
+      print -u2 -- "FAIL: ${f:t} still execs into zsh"
       rc=1
     }
   done
@@ -5992,7 +5997,7 @@ test_installers_are_portable_and_leak_nothing() {
     '# <<< ccmorph <<<' 'export KEEP_AFTER=2' > "$d/.zshrc"
   chmod 500 "$d"
   env -i HOME="$d" ZDOTDIR="$d" PATH=/usr/bin:/bin \
-    zsh "$REPO_ROOT/install.sh" >/dev/null 2>&1
+    sh "$REPO_ROOT/install.sh" >/dev/null 2>&1
   chmod 700 "$d"
   local leaked
   leaked=$(ls -a "$d" | grep -c 'ccmorph-\(repl\|tmp\)')

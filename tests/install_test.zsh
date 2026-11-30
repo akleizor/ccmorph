@@ -105,8 +105,8 @@ fresh_env() {  # $1 = case dir; prints nothing, sets HOME/ZDOTDIR/PATH stubs
   for t in zsh claude fzf; do
     printf '#!/bin/sh\nexit 0\n' > "$d/bin/$t"; chmod +x "$d/bin/$t"
   done
-  # zsh stub would break the installer's own shebang usage — the installer is
-  # invoked via `zsh $REPO/install.sh`, so PATH stubs only shadow checks.
+  # No zsh stub: the installer is POSIX sh and must not need one — the suite
+  # runs it via `sh $REPO/install.sh`, and this dir is the front of PATH.
   rm -f "$d/bin/zsh"
   print -r -- "$d"
 }
@@ -115,8 +115,11 @@ run_installer() {  # $1 = case dir
   # </dev/null: the installer OFFERS missing optional deps
   # interactively. A test must neither block on that prompt nor let a suite
   # `brew install` anything on the machine running it.
+  # SHELL is pinned: bash (what /bin/sh is on macOS) assigns and exports it
+  # from the passwd entry when unset, which would otherwise hand the installer
+  # the CI runner's own login shell instead of the one this suite models.
   env -i HOME="$1/home" ZDOTDIR="$1/home" PATH="$1/bin:/usr/bin:/bin:/opt/homebrew/bin" \
-    zsh "$REPO/install.sh" >"$1/out" 2>&1 </dev/null
+    SHELL=/bin/zsh sh "$REPO/install.sh" >"$1/out" 2>&1 </dev/null
 }
 
 # The download the remote-mode cases (§8, §9) and the self-update cases (§14)
@@ -125,7 +128,7 @@ run_installer() {  # $1 = case dir
 # writes — so the remote block must accept it whatever the tag names. Built
 # here, before the units, because those sections land on different shards.
 mkdir -p "$TMP/stage/ccmorph-v1.2.3"
-(cd "$REPO" && cp -R bin lib libexec share install.sh "$TMP/stage/ccmorph-v1.2.3/")
+(cd "$REPO" && cp -R bin libexec share install.sh "$TMP/stage/ccmorph-v1.2.3/")
 # The staged core binary is a stub: these cases assert the installer's
 # orchestration (URL picked, tree unpacked, its installer run, state kept) and
 # never run the downloaded code, while the 13 MB real one would put a
@@ -229,7 +232,7 @@ d=$(fresh_env nobinary)
 mkdir -p "$d/src"
 (cd "$REPO" && tar --exclude=./.git --exclude=./.claude --exclude=./dist --exclude='./libexec/ccmorph-core*' -cf - .) | tar -xf - -C "$d/src"
 env -i HOME="$d/home" ZDOTDIR="$d/home" PATH="$d/bin:/usr/bin:/bin:/opt/homebrew/bin" \
-  zsh "$d/src/install.sh" >"$d/out" 2>&1 </dev/null; rc=$?
+  sh "$d/src/install.sh" >"$d/out" 2>&1 </dev/null; rc=$?
 (( rc != 0 )) && ok "install without a ccmorph-core binary exits non-zero" || fail "install without a binary exited 0"
 grep -qF 'No ccmorph-core binary for' "$d/out" && grep -qF "make shim" "$d/out" \
   && ok "the missing binary is named, with the fix" || { fail "no clear message for a missing binary"; cat "$d/out" }
@@ -262,7 +265,7 @@ if _own options; then
 opt_stage() {  # $1 = case dir, $2 = stage name, rest = installer args
   local d="$1" st="$2"; shift 2
   env -i HOME="$d/home" ZDOTDIR="$d/home" PATH="$d/bin:/usr/bin:/bin:/opt/homebrew/bin" \
-    zsh "$REPO/install.sh" "$@" >"$d/out.$st" 2>&1 </dev/null
+    sh "$REPO/install.sh" "$@" >"$d/out.$st" 2>&1 </dev/null
   print -r -- $? > "$d/rc.$st"
   (cd "$d/home" && find . -mindepth 1 ! -path ./.zshenv | LC_ALL=C sort) > "$d/tree.$st"
 }
@@ -355,7 +358,7 @@ for f in bin/ccmorph libexec/ccmorph-core share/model-catalogue.json share/windo
 done
 env -i HOME="$d/home" ZDOTDIR="$d/home" \
   PATH="$d/bin:/usr/bin:/bin:/opt/homebrew/bin" \
-  zsh "$target/install.sh" >"$d/out2" 2>&1
+  sh "$target/install.sh" >"$d/out2" 2>&1
 rc=$?
 [[ $rc -eq 0 ]] && ok "in-place install exits 0" \
   || { fail "in-place install rc=$rc"; cat "$d/out2" }
@@ -425,7 +428,7 @@ print '# >>> ccmorph >>>' >> "$d/home/.zshrc"
 print 'export TAIL=1' >> "$d/home/.zshrc"
 original=$(<"$d/home/.zshrc")
 env -i HOME="$d/home" ZDOTDIR="$d/home" PATH="$d/bin:/usr/bin:/bin" \
-  zsh "$REPO/install.sh" --uninstall >/dev/null 2>&1
+  sh "$REPO/install.sh" --uninstall >/dev/null 2>&1
 [[ "$(<"$d/home/.zshrc")" == "$original" ]] && ok "uninstall leaves rc byte-identical" || fail "uninstall edited rc"
 [[ ! -e "$d/home/.local/bin/ccmorph" ]] && ok "uninstall removes the command" || fail "uninstall left the command on PATH"
 # The shared history as a symlinked store: `~/.claude/projects` spelling a real
@@ -436,7 +439,7 @@ mkdir -p "$d/moved-store/projects" "$d/home/.claude"
 ln -s "$d/moved-store/projects" "$d/home/.claude/projects"
 printf '{"type":"user"}\n' > "$d/moved-store/projects/session.jsonl"
 env -i HOME="$d/home" ZDOTDIR="$d/home" PATH="$d/bin:/usr/bin:/bin" \
-  zsh "$REPO/install.sh" --uninstall >"$d/out.hist" 2>&1
+  sh "$REPO/install.sh" --uninstall >"$d/out.hist" 2>&1
 grep -qF "${d:A}/moved-store/projects" "$d/out.hist" \
   && ok "uninstall: a symlinked shared store is named by its target" \
   || { fail "uninstall: symlinked shared store not named by target"; cat "$d/out.hist"; }
@@ -450,7 +453,7 @@ rm "$d/home/.claude/projects"
 ln -s "$d/moved-store/projects" "$d/home/.claude/projects"
 rm -rf "$d/moved-store/projects"
 env -i HOME="$d/home" ZDOTDIR="$d/home" PATH="$d/bin:/usr/bin:/bin" \
-  zsh "$REPO/install.sh" --uninstall >"$d/out.dang" 2>&1
+  sh "$REPO/install.sh" --uninstall >"$d/out.dang" 2>&1
 grep -qF "$d/home/.claude/projects is a symlink to" "$d/out.dang" \
   && grep -qF "$d/home/.claude/projects" "$d/out.dang" \
   && ok "uninstall: a dangling shared store is named and its link is on the rm" \
@@ -464,7 +467,7 @@ ln -s . "$d/home/.claude/projects"
 touch "$d/home/.claude/settings.json"
 mkdir -p "$d/home/.claude/plugins"
 env -i HOME="$d/home" ZDOTDIR="$d/home" PATH="$d/bin:/usr/bin:/bin" \
-  zsh "$REPO/install.sh" --uninstall >"$d/out.selflink" 2>&1
+  sh "$REPO/install.sh" --uninstall >"$d/out.selflink" 2>&1
 ! grep -F '  rm -rf ' "$d/out.selflink" | grep -Eq 'home/[.]claude/?([[:space:]]|$)' \
   && [[ -f "$d/home/.claude/settings.json" && -d "$d/home/.claude/plugins" ]] \
   && grep -qF "$d/home/.claude/projects is a symlink to ${d:A}/home/.claude, which this report cannot vouch for as session history" "$d/out.selflink" \
@@ -480,7 +483,7 @@ touch "$d/home/native-claude/settings.json"
 ln -s "$d/home/native-claude" "$d/home/.claude"
 ln -s . "$d/home/.claude/projects"
 env -i HOME="$d/home" ZDOTDIR="$d/home" PATH="$d/bin:/usr/bin:/bin" \
-  zsh "$REPO/install.sh" --uninstall >"$d/out.clink" 2>&1
+  sh "$REPO/install.sh" --uninstall >"$d/out.clink" 2>&1
 ! grep -F '  rm -rf ' "$d/out.clink" | grep -qF "$d/home/native-claude" \
   && [[ -f "$d/home/native-claude/settings.json" && -d "$d/home/native-claude/plugins" ]] \
   && grep -qF "$d/home/.claude/projects is a symlink to ${d:A}/home/native-claude, which this report cannot vouch for as session history" "$d/out.clink" \
@@ -502,7 +505,7 @@ for layer_case in layer home inside root; do
     root) ln -s / "$link"; resolved=/ ;;
   esac
   env -i HOME="$d/home" ZDOTDIR="$d/home" PATH="$d/bin:/usr/bin:/bin" \
-    zsh "$REPO/install.sh" --uninstall >"$d/out.rootlink" 2>&1
+    sh "$REPO/install.sh" --uninstall >"$d/out.rootlink" 2>&1
   [[ "$(grep -F '  rm -rf ' "$d/out.rootlink")" == "  rm -rf $link" ]] \
     && grep -qF "$link is a symlink to $resolved, which sits inside ~/.claude or contains it" "$d/out.rootlink" \
     && [[ -f "$d/home/.claude/settings.json" && -d "$d/home/.claude/plugins" ]] \
@@ -519,7 +522,7 @@ if (( EUID != 0 )); then
   ln -s ../.claude/locked/.. "$link"
   chmod 000 "$d/home/.claude/locked"
   env -i HOME="$d/home" ZDOTDIR="$d/home" PATH="$d/bin:/usr/bin:/bin" \
-    zsh "$REPO/install.sh" --uninstall >"$d/out.rootunread" 2>&1
+    sh "$REPO/install.sh" --uninstall >"$d/out.rootunread" 2>&1
   chmod 755 "$d/home/.claude/locked"
   [[ "$(grep -F '  rm -rf ' "$d/out.rootunread")" == "  rm -rf $link" ]] \
     && grep -qF "$link is a symlink to" "$d/out.rootunread" \
@@ -556,7 +559,7 @@ printf '{"display":"seeded prompt"}\n' > "$d/home/.claude/history.jsonl"
 printf 'seeded paste' > "$d/home/.claude/paste-cache/abcd1234"
 printf '#!/bin/sh\necho Darwin\n' > "$d/bin/uname"; chmod +x "$d/bin/uname"
 env -i HOME="$d/home" ZDOTDIR="$d/home" PATH="$d/bin:/usr/bin:/bin" \
-  zsh "$REPO/install.sh" --uninstall >"$d/out" 2>&1; rc=$?
+  sh "$REPO/install.sh" --uninstall >"$d/out" 2>&1; rc=$?
 (( rc == 0 )) && ok "uninstall: exits 0 with residue to report" || { fail "uninstall rc=$rc"; cat "$d/out" }
 [[ ! -e "$d/home/.local/bin/ccmorph" && -e "$d/home/.local/bin/ccrelay" ]] \
   && ok "uninstall: removes the command and nothing else in ~/.local/bin" || fail "uninstall: touched more than ccmorph in ~/.local/bin"
@@ -589,7 +592,7 @@ run_installer "$d"; rc=$?
 printf 'type=apikey\napi_key=keychain:work.api_key\n' > "$d/home/.config/ccmorph/work.conf"
 printf '#!/bin/sh\necho Linux\n' > "$d/bin/uname"; chmod +x "$d/bin/uname"
 env -i HOME="$d/home" ZDOTDIR="$d/home" PATH="$d/bin:/usr/bin:/bin" \
-  zsh "$REPO/install.sh" --uninstall >"$d/out" 2>&1
+  sh "$REPO/install.sh" --uninstall >"$d/out" 2>&1
 grep -qxF "  $d/home/.config/ccmorph  (1 profiles, their credentials and session history, and ccmorph's own program files: bin, libexec, share, install.sh)" "$d/out" \
   && ok "uninstall: a bare home's state root line names the installed code too" || { fail "uninstall: bare state root line wrong"; cat "$d/out" }
 grep -qxF "  rm -rf $d/home/.config/ccmorph" "$d/out" && ! grep -q 'usage receipts\|keychain\|shared session history' "$d/out" \
@@ -602,7 +605,7 @@ run_installer "$d"; rc=$?
 printf 'type=token\ntoken=canary\n' > "$d/home/.config/ccmorph/work.conf"
 printf '#!/bin/sh\necho Darwin\n' > "$d/bin/uname"; chmod +x "$d/bin/uname"
 env -i HOME="$d/home" ZDOTDIR="$d/home" PATH="$d/bin:/usr/bin:/bin" \
-  zsh "$REPO/install.sh" --uninstall >"$d/out" 2>&1; rc=$?
+  sh "$REPO/install.sh" --uninstall >"$d/out" 2>&1; rc=$?
 (( rc == 0 )) && grep -qF 'profiles' "$d/out" && grep -qxF "  rm -rf $d/home/.config/ccmorph" "$d/out" && ! grep -q keychain "$d/out" \
   && ok "uninstall: macOS with no keychain refs still reports in full and exits 0" || { fail "uninstall: macOS without keychain refs rc=$rc"; cat "$d/out" }
 fi
@@ -631,7 +634,7 @@ print -r -- '{"example": {"source": {"source": "github", "repo": "owner/repo"}, 
   > "$d/home/.claude/plugins/known_marketplaces.json"
 printf '#!/bin/sh\necho Darwin\n' > "$d/bin/uname"; chmod +x "$d/bin/uname"
 env -i HOME="$d/home" ZDOTDIR="$d/home" PATH="$d/bin:/usr/bin:/bin" CCMORPH_STATE_DIR="$state" \
-  zsh "$REPO/install.sh" --uninstall >"$d/out" 2>&1; rc=$?
+  sh "$REPO/install.sh" --uninstall >"$d/out" 2>&1; rc=$?
 (( rc == 0 )) && ok "state-dir uninstall: exits 0" || { fail "state-dir uninstall rc=$rc"; cat "$d/out" }
 [[ -f "$state/team.conf" && -f "$state/home.conf" ]] \
   && ok "state-dir uninstall: leaves the redirected state in place" || fail "state-dir uninstall: deleted redirected state"
@@ -662,7 +665,7 @@ printf '    "/fixture/login with spaces.keychain-db"\n'
 SECURITY_STUB
 chmod +x "$d/bin/security"
 env -i HOME="$d/home" ZDOTDIR="$d/home" PATH="$d/bin:/usr/bin:/bin" CCMORPH_STATE_DIR="$state" \
-  zsh "$REPO/install.sh" --uninstall >"$d/login-out" 2>&1
+  sh "$REPO/install.sh" --uninstall >"$d/login-out" 2>&1
 login_delete="  security delete-generic-password -s ccmorph -a login.fixture.team.api_key '/fixture/login with spaces.keychain-db'"
 grep -qxF "$login_delete" "$d/login-out" \
   && ok "state-dir uninstall: explicitly targets the login keychain" \
@@ -695,7 +698,7 @@ print -r -- '{"example": {"source": {"source": "github", "repo": "owner/repo"}, 
   > "$d/home/.claude/plugins/known_marketplaces.json"
 printf '#!/bin/sh\necho Darwin\n' > "$d/bin/uname"; chmod +x "$d/bin/uname"
 env -i HOME="$d/home" ZDOTDIR="$d/home" PATH="$d/bin:/usr/bin:/bin" CCMORPH_STATE_DIR="$state" \
-  zsh "$REPO/install.sh" --uninstall >"$d/out" 2>&1; rc=$?
+  sh "$REPO/install.sh" --uninstall >"$d/out" 2>&1; rc=$?
 (( rc == 0 )) && ok "prior-profiles uninstall: exits 0" || { fail "prior-profiles uninstall rc=$rc"; cat "$d/out" }
 [[ -f "$cfg/team.conf" && -d "$cfg/profiles/team" ]] \
   && ok "prior-profiles uninstall: leaves the pre-override profile in place" || fail "prior-profiles uninstall: deleted the pre-override profile"
@@ -760,7 +763,7 @@ run_version "$d" XDG_CONFIG_HOME="$d/home/otherxdg"; rc=$?
 # (b) the mirrored case: install under an exported root, run without the variable.
 d=$(fresh_env xdg_install_moved)
 env -i HOME="$d/home" ZDOTDIR="$d/home" PATH="$d/bin:/usr/bin:/bin:/opt/homebrew/bin" \
-  XDG_CONFIG_HOME="$d/home/otherxdg" zsh "$REPO/install.sh" >"$d/out" 2>&1 </dev/null; rc=$?
+  XDG_CONFIG_HOME="$d/home/otherxdg" sh "$REPO/install.sh" >"$d/out" 2>&1 </dev/null; rc=$?
 (( rc == 0 )) || { fail "xdg-install: install rc=$rc"; cat "$d/out"; }
 [[ -x "$d/home/otherxdg/ccmorph/libexec/ccmorph-core" && ! -e "$d/home/.config/ccmorph/libexec" ]] \
   && ok "xdg-install: the runtime lives only under the exported root" \
@@ -787,7 +790,7 @@ run_version "$d"; rc=$?
 # review finding: the launcher honoured the record and uninstall forgot it).
 d=$(fresh_env xdg_uninstall)
 env -i HOME="$d/home" ZDOTDIR="$d/home" PATH="$d/bin:/usr/bin:/bin:/opt/homebrew/bin" \
-  XDG_CONFIG_HOME="$d/home/otherxdg" zsh "$REPO/install.sh" >"$d/out" 2>&1 </dev/null; rc=$?
+  XDG_CONFIG_HOME="$d/home/otherxdg" sh "$REPO/install.sh" >"$d/out" 2>&1 </dev/null; rc=$?
 (( rc == 0 )) || { fail "xdg-uninstall: install rc=$rc"; cat "$d/out"; }
 state="$d/home/otherxdg/ccmorph"
 printf 'type=apikey\napi_key=keychain:team.api_key\n' > "$state/team.conf"
@@ -849,7 +852,7 @@ for spell in slash link leaf; do
     > "$d/home/.claude/plugins/known_marketplaces.json"
   printf '#!/bin/sh\necho Darwin\n' > "$d/bin/uname"; chmod +x "$d/bin/uname"
   env -i HOME="$d/home" ZDOTDIR="$d/home" PATH="$d/bin:/usr/bin:/bin" CCMORPH_STATE_DIR="$state" \
-    zsh "$REPO/install.sh" --uninstall >"$d/out" 2>&1; rc=$?
+    sh "$REPO/install.sh" --uninstall >"$d/out" 2>&1; rc=$?
   (( rc == 0 )) && ok "equiv-$spell uninstall: exits 0" || { fail "equiv-$spell uninstall rc=$rc"; cat "$d/out" }
   [[ -f "$cfg/team.conf" ]] \
     && ok "equiv-$spell uninstall: leaves the profile in place" || fail "equiv-$spell uninstall: deleted the profile"
@@ -916,7 +919,7 @@ for spell in state slash chain config equiv usage; do
       > "$d/home/.claude/plugins/known_marketplaces.json"
   fi
   env -i HOME="$d/home" ZDOTDIR="$d/home" PATH="$d/bin:/usr/bin:/bin" "${state_env[@]}" \
-    zsh "$REPO/install.sh" --uninstall >"$d/out" 2>&1; rc=$?
+    sh "$REPO/install.sh" --uninstall >"$d/out" 2>&1; rc=$?
   (( rc == 0 )) && ok "rm-$spell uninstall: exits 0" || { fail "rm-$spell uninstall rc=$rc"; cat "$d/out" }
   grep -qF "  $real  $label" "$d/out" \
     && ok "rm-$spell uninstall: the report names the directory the link leads to" \
@@ -960,7 +963,7 @@ for dspell in plain slash broken; do
   want="$d/unmounted/state"
   [[ "$dspell" == broken ]] && want="an unreadable target"
   env -i HOME="$d/home" ZDOTDIR="$d/home" PATH="$d/bin:/usr/bin:/bin" CCMORPH_STATE_DIR="$dstate" \
-    zsh "$REPO/install.sh" --uninstall >"$d/out" 2>&1; rc=$?
+    sh "$REPO/install.sh" --uninstall >"$d/out" 2>&1; rc=$?
   (( rc == 0 )) && grep -qF "$d/state-link is a symlink to $want, which does not exist now" "$d/out" \
     && ok "dangling-$dspell uninstall: names where the link led and exits 0" \
     || { fail "dangling-$dspell uninstall rc=$rc"; cat "$d/out" }
@@ -984,7 +987,7 @@ link="$d/home/.local/state/ccmorph"
 mkdir -p "${link:h}"
 ln -s "$d/unmounted/usage" "$link"
 env -i HOME="$d/home" ZDOTDIR="$d/home" PATH="$d/bin:/usr/bin:/bin" \
-  zsh "$REPO/install.sh" --uninstall >"$d/out" 2>&1; rc=$?
+  sh "$REPO/install.sh" --uninstall >"$d/out" 2>&1; rc=$?
 (( rc == 0 )) && grep -qxF "  $link  (usage receipts)" "$d/out" \
   && ok "dangling-usage uninstall: names the usage link on the report" \
   || { fail "dangling-usage uninstall rc=$rc"; cat "$d/out" }
@@ -1015,7 +1018,7 @@ if [[ -r "$d/locked" ]]; then
   ok "unreached-link uninstall: not run, this user reads through mode 000"
 else
   env -i HOME="$d/home" ZDOTDIR="$d/home" PATH="$d/bin:/usr/bin:/bin" CCMORPH_STATE_DIR="$d/state-link" \
-    zsh "$REPO/install.sh" --uninstall >"$d/out" 2>&1; rc=$?
+    sh "$REPO/install.sh" --uninstall >"$d/out" 2>&1; rc=$?
   chmod 755 "$d/locked"   # before any assert: the case dir must stay deletable
   (( rc == 0 )) && ok "unreached-link uninstall: exits 0" || { fail "unreached-link uninstall rc=$rc"; cat "$d/out" }
   grep -qxF "$d/state-link is a symlink to $data, which could not be reached (EACCES): nothing in it could be read or counted above, and the rm names it unread; the link stays: it is yours to remove." "$d/out" \
@@ -1057,7 +1060,7 @@ hl_case() {  # $1 = case name; prints a fresh case dir holding home/.claude
 hl_run() {  # $1 = case dir: uninstall on its home; report in $1/out, rm line in $1/rm
   local rc
   env -i HOME="$1/home" ZDOTDIR="$1/home" PATH=/usr/bin:/bin \
-    zsh "$REPO/install.sh" --uninstall >"$1/out" 2>&1; rc=$?
+    sh "$REPO/install.sh" --uninstall >"$1/out" 2>&1; rc=$?
   (( rc == 0 )) || { fail "histlink: ${1:t}: uninstall rc=$rc"; cat "$1/out" }
   grep -F '  rm -rf ' "$1/out" >"$1/rm" || :
 }
@@ -1170,7 +1173,7 @@ rg_case() {  # $1 = case name; prints a fresh case dir: home/.claude with settin
 rg_run() {  # $1 = case dir, rest = env assignments: uninstall; report in $1/out, rm line in $1/rm
   local c="$1" rc; shift
   env -i HOME="$c/home" ZDOTDIR="$c/home" PATH=/usr/bin:/bin "$@" \
-    zsh "$REPO/install.sh" --uninstall >"$c/out" 2>&1; rc=$?
+    sh "$REPO/install.sh" --uninstall >"$c/out" 2>&1; rc=$?
   (( rc == 0 )) || { fail "rmguard: ${c:t}: uninstall rc=$rc"; cat "$c/out" }
   grep -F '  rm -rf ' "$c/out" >"$c/rm" || :
 }
@@ -1646,7 +1649,7 @@ rm -f "$d/bin/fzf"
 printf '#!/bin/sh\necho "STUB BREW CALLED" >&2\nexit 1\n' > "$d/bin/brew"
 chmod +x "$d/bin/brew"
 env -i HOME="$d/home" ZDOTDIR="$d/home" PATH="$d/bin:/usr/bin:/bin" \
-  zsh "$REPO/install.sh" >"$d/out" 2>&1 </dev/null
+  sh "$REPO/install.sh" >"$d/out" 2>&1 </dev/null
 rc=$?
 [[ $rc -eq 0 ]] && ok "missing optional deps do not fail the install" || { fail "optional dep aborted install rc=$rc"; cat "$d/out" }
 grep -qF 'cliproxyapi' "$d/out" && ok "absent translator is named" || fail "absent translator not mentioned"
@@ -1755,7 +1758,7 @@ grep -qiF 'not a ccmorph source tree' "$d/err" \
 d=$(remote_env remote_local "$TMP/src.tar.gz")
 rm -f "$d/curl.argv"
 env -i HOME="$d/home" ZDOTDIR="$d/home" PATH="$d/bin:/usr/bin:/bin" TMPDIR="$d/tmp" \
-  zsh "$REPO/install.sh" >"$d/out" 2>&1 </dev/null; rc=$?
+  sh "$REPO/install.sh" >"$d/out" 2>&1 </dev/null; rc=$?
 (( rc == 0 )) && ok "remote: a local zsh install still exits 0" || { fail "local install rc=$rc"; cat "$d/out" }
 [[ ! -e "$d/curl.argv" ]] && ok "remote: a local install never calls curl" || fail "local install called curl"
 rm -f "$d/curl.argv"
@@ -1838,8 +1841,8 @@ fi
 
 # --- 9. Windows shells are named and sent to WSL before anything else ----------
 if _own windows; then
-# Git Bash / MSYS / Cygwin have no zsh, and the failure they got was about zsh,
-# not about Windows. A stub uname stands in for the platform; the message must
+# Git Bash / MSYS / Cygwin are not a supported platform, and the failure must
+# name Windows, not a missing tool. A stub uname stands in for the platform; the message must
 # come before remote mode (so no download happens) and before any write to HOME.
 for plat in MINGW64_NT-10.0 MSYS_NT-10.0 CYGWIN_NT-10.0; do
   d=$(remote_env "windows_${plat%%_*}" "$TMP/src.tar.gz")
@@ -1867,9 +1870,9 @@ fi
 
 # --- 10. one install command for the package manager that is there -----------
 if _own hint; then
-# The zsh-missing message sits in the POSIX preamble, before any zsh exists, so its
-# table is POSIX sh and is tested the same way: the function is cut out of
-# install.sh (no process substitution: that is not POSIX and dash rejects it) and
+# The package hint sits in the POSIX preamble (the fzf offer and the footer use
+# it), so its table is POSIX sh and is tested the same way: the function is cut
+# out of install.sh (no process substitution: that is not POSIX and dash rejects it) and
 # sourced by a bare sh. PATH holds ONLY the stubs, so the answer cannot depend on
 # which package manager the machine running the suite happens to have.
 d="$TMP/hint"; mkdir -p "$d"
@@ -1900,25 +1903,24 @@ hint_for() {  # $1 = package, rest = package managers present (as stubs); prints
   && ok "hint: pacman outranks zypper" || fail "hint: pacman did not win"
 [[ "$(hint_for zsh apt-get)" != *'STUB'* ]] && ok "hint: a stub manager is only detected, never run" || fail "hint: ran a package manager"
 
-# The same table, end to end: a PATH with a shell and no zsh. The installer must
-# print ONE command, run nothing, and write nothing.
-nozsh_run() {  # $1 = case dir, rest = package managers present
-  local d="$1"; shift
-  rm -rf "$d/pbin"; mkdir -p "$d/pbin" "$d/home"
-  for t in sh dirname uname; do ln -s "$(command -v $t)" "$d/pbin/$t"; done
-  for m in "$@"; do printf '#!/bin/sh\necho "STUB %s CALLED" >&2\nexit 1\n' "$m" > "$d/pbin/$m"; chmod +x "$d/pbin/$m"; done
-  env -i HOME="$d/home" ZDOTDIR="$d/home" PATH="$d/pbin" "$(command -v sh)" "$REPO/install.sh" >"$d/out" 2>"$d/err" </dev/null
+# The same table, end to end, and zsh is OPTIONAL: a PATH holding every tool
+# but zsh installs, and claims no zsh requirement anywhere.
+nozsh_run() {  # $1 = case dir
+  local d="$1" f t
+  rm -rf "$d/sys" "$d/bin"; mkdir -p "$d/sys" "$d/bin" "$d/home"
+  # The one required dependency, stubbed; nothing named zsh anywhere on PATH.
+  printf '#!/bin/sh\nexit 0\n' >"$d/bin/claude"; chmod +x "$d/bin/claude"
+  for f in /usr/bin/*(N) /bin/*(N); do
+    t=${f:t}
+    [[ "$t" == zsh ]] && continue
+    [[ -e "$d/sys/$t" || -L "$d/sys/$t" ]] || ln -s "$f" "$d/sys/$t"
+  done
+  env -i HOME="$d/home" ZDOTDIR="$d/home" PATH="$d/bin:$d/sys" sh "$REPO/install.sh" >"$d/out" 2>&1 </dev/null
 }
-d="$TMP/nozsh_dnf"; nozsh_run "$d" dnf; rc=$?
-(( rc == 1 )) && ok "no zsh: exits 1" || fail "no zsh: rc=$rc (want 1)"
-grep -qxF '  sudo dnf install -y zsh' "$d/err" \
-  && ok "no zsh: names the one command for the manager found" || { fail "no zsh: dnf command missing"; cat "$d/err"; }
-grep -qF 'apt install zsh' "$d/err" && fail "no zsh: still prints the three-distro list beside a known manager" || ok "no zsh: a known manager gets one command, not three"
-grep -qF 'STUB' "$d/err" "$d/out" && fail "no zsh: ran the package manager" || ok "no zsh: the command is printed, never run"
-[[ -z "$(print -rl -- "$d"/home/*(N) "$d"/home/.[a-z]*(N))" ]] && ok "no zsh: nothing written under HOME" || fail "no zsh: wrote under HOME"
-d="$TMP/nozsh_none"; nozsh_run "$d"; rc=$?
-(( rc == 1 )) && grep -qF 'apt install zsh' "$d/err" && grep -qF 'dnf install zsh' "$d/err" && grep -qF 'apk add zsh' "$d/err" \
-  && ok "no zsh: with no package manager the three-distro list is the fallback" || { fail "no zsh: fallback list missing (rc=$rc)"; cat "$d/err"; }
+d="$TMP/nozsh_install"; nozsh_run "$d"; rc=$?
+(( rc == 0 )) && ok "no zsh: the install succeeds" || { fail "no zsh: rc=$rc (want 0)"; cat "$d/out"; }
+[[ -x "$d/home/.local/bin/ccmorph" ]] && ok "no zsh: the command is placed" || fail "no zsh: no command placed"
+grep -qiF 'requires zsh' "$d/out" && fail "no zsh: still claims zsh is required" || ok "no zsh: no zsh requirement stated"
 fi
 
 # --- 11. optional deps are offered through any package manager; required ones named
@@ -1943,7 +1945,7 @@ pm_env() {  # $1 = case, rest = package managers to stub; fzf, cliproxyapi absen
 }
 pm_run() {  # $1 = case dir
   env -i HOME="$1/home" ZDOTDIR="$1/home" PATH="$1/bin:$TMP/sys" \
-    zsh "$REPO/install.sh" >"$1/out" 2>&1 </dev/null
+    sh "$REPO/install.sh" >"$1/out" 2>&1 </dev/null
 }
 
 for pm_case in "apt-get|sudo apt-get install -y fzf" "dnf|sudo dnf install -y fzf" "apk|sudo apk add fzf" \
@@ -2024,9 +2026,11 @@ if _own path; then
 path_run() {  # $1 = case, $2 = SHELL value ("" = unset), $3 = uname output ("" = real uname), $4 = ZDOTDIR override ("" = home)
   local d; d=$(fresh_env "$1")
   if [[ -n "$3" ]]; then printf '#!/bin/sh\necho %s\n' "$3" > "$d/bin/uname"; chmod +x "$d/bin/uname"; fi
-  local -a sh_env; [[ -n "$2" ]] && sh_env=(SHELL="$2")
+  # Always an explicit assignment: under bash an unset SHELL is replaced from
+  # the passwd entry, so "no login shell" must be spelled SHELL=.
+  local -a sh_env; sh_env=(SHELL="${2:-}")
   env -i HOME="$d/home" ZDOTDIR="${4:-$d/home}" PATH="$d/bin:/usr/bin:/bin" "${sh_env[@]}" \
-    zsh "$REPO/install.sh" >"$d/out" 2>&1 </dev/null
+    sh "$REPO/install.sh" >"$d/out" 2>&1 </dev/null
   print -r -- "$d"
 }
 no_rc_written() {  # $1 = case dir
@@ -2207,14 +2211,18 @@ grep -qxF "  autoload -Uz compinit && compinit" "$d/out" \
   && fail "path: the compinit behind a quoted # is told the compinit line again" \
   || ok "path: the compinit behind a quoted # is not told the compinit line again"
 
-# The fpath half is doctor's rule, asked of the core (#638): a .zshenv that
-# exports FPATH with the installed directory puts it on fpath for every zsh the
-# user starts, without the .zshrc naming the literal. The old grep of .zshrc
-# could not see that and told the user to add a line already in effect.
+# The fpath half is doctor's rule, asked of the core (#638): an FPATH naming
+# the installed directory — what a zsh parent exports for a .zshenv that sets
+# it — puts it on fpath without the .zshrc naming the literal. The installer is
+# POSIX sh and never reads .zshenv itself (that file is zsh's); the value is
+# inherited from the shell that starts it, which is what the env line models.
 d=$(fresh_env path_comp_live_fpath)
 print 'autoload -Uz compinit; compinit' > "$d/home/.zshrc"
 print "export FPATH=$d/home/.config/ccmorph/share/zsh/site-functions" > "$d/home/.zshenv"
-d=$(path_run path_comp_live_fpath /bin/zsh Linux)
+printf '#!/bin/sh\necho Linux\n' > "$d/bin/uname"; chmod +x "$d/bin/uname"
+env -i HOME="$d/home" ZDOTDIR="$d/home" PATH="$d/bin:/usr/bin:/bin" SHELL=/bin/zsh \
+  FPATH="$d/home/.config/ccmorph/share/zsh/site-functions" \
+  sh "$REPO/install.sh" >"$d/out" 2>&1 </dev/null
 grep -qF 'fpath=(' "$d/out" \
   && fail "path: a live FPATH from .zshenv is told the fpath line again" \
   || ok "path: a live FPATH from .zshenv needs no fpath hint"
@@ -2236,7 +2244,7 @@ mkdir -p "$d/src"
 printf '#!/bin/sh\n[ "$1 $2" = "util compinit-runs" ] && exit 2\nexit 0\n' > "$d/src/libexec/ccmorph-core"
 chmod +x "$d/src/libexec/ccmorph-core"
 env -i HOME="$d/home" ZDOTDIR="$d/home" PATH="$d/bin:/usr/bin:/bin:/opt/homebrew/bin" \
-  zsh "$d/src/install.sh" > "$d/out" 2>&1 </dev/null; rc=$?
+  SHELL=/bin/zsh sh "$d/src/install.sh" > "$d/out" 2>&1 </dev/null; rc=$?
 (( rc == 0 )) && ok "path: an install whose compinit scan could not run still succeeds" \
   || { fail "path: a failed compinit scan failed the install (rc=$rc)"; cat "$d/out"; }
 grep -qxF "  autoload -Uz compinit && compinit" "$d/out" \
@@ -2274,7 +2282,7 @@ if _own footer; then
 end_run() {  # $1 = case dir, $2 = "onpath" | "offpath"
   local extra=""; [[ "$2" == onpath ]] && extra="$1/home/.local/bin:"
   env -i HOME="$1/home" ZDOTDIR="$1/home" PATH="$extra$1/bin:/usr/bin:/bin" \
-    zsh "$REPO/install.sh" >"$1/out" 2>&1 </dev/null
+    sh "$REPO/install.sh" >"$1/out" 2>&1 </dev/null
 }
 
 d=$(fresh_env end_fresh_on); end_run "$d" onpath; rc=$?
