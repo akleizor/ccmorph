@@ -91,7 +91,7 @@ class ConfigurationSaveTest(unittest.TestCase):
     def store(self, *args, env=None):
         """Call the core's config-store directly, for the operations no verb exposes."""
         script = 'source "$1"; shift; ' + STORE_FN + '_ccm_config_store "$@"'
-        return subprocess.run(['zsh', '-fc', script, '_', str(ROOT / 'lib/ccmorph.sh'), *args],
+        return subprocess.run(['zsh', '-fc', script, '_', str(ROOT / 'tests/harness/ccmorph.sh'), *args],
                               env=env or self.env, text=True, capture_output=True, timeout=HANG_TIMEOUT)
 
     def conf_fields(self):
@@ -171,7 +171,7 @@ class ConfigurationSaveTest(unittest.TestCase):
             'enabledPlugins': {'test@example': True},
             'permissions': {'deny': ['Bash(rm *)']}}))
         result = subprocess.run(['zsh', '-fc', 'source "$1"; _ccm_launch_core --project model-settings demo --acw none --',
-                                 '_', str(ROOT / 'lib/ccmorph.sh')],
+                                 '_', str(ROOT / 'tests/harness/ccmorph.sh')],
                                 env=self.env, capture_output=True, text=True, timeout=HANG_TIMEOUT)
         self.assertEqual(result.returncode, 0, result.stderr)
         saved = json.loads(self.settings.read_text())
@@ -218,7 +218,7 @@ class ConfigurationSaveTest(unittest.TestCase):
         # GH-327: a seed failure remains fatal even when launch captures stdout.
         result = subprocess.run(
             ['zsh', '-fc', 'source "$1"; _ccm_launch -a demo --model',
-             '_', str(ROOT / 'lib/ccmorph.sh')],
+             '_', str(ROOT / 'tests/harness/ccmorph.sh')],
             env=self.env, text=True, capture_output=True, timeout=HANG_TIMEOUT)
         self.assertEqual(result.returncode, 1)
         self.assertEqual(result.stdout, '')
@@ -238,7 +238,7 @@ class ConfigurationSaveTest(unittest.TestCase):
              'printf "%s\\n" "#!/bin/sh" "real=\'$_CCMORPH_LIBEXEC_DIR/ccmorph-core\'" '
              '\'[ "$1" = util ] && printf "%s\\n" "$2" >> "$TEST_CORE_CALLS"\' '
              '\'exec "$real" "$@"\' > "$HOME/core/ccmorph-core"; chmod +x "$HOME/core/ccmorph-core"; '
-             '_CCMORPH_LIBEXEC_DIR="$HOME/core"; _ccm_launch -a demo --model', '_', str(ROOT / 'lib/ccmorph.sh')],
+             '_CCMORPH_LIBEXEC_DIR="$HOME/core"; _ccm_launch -a demo --model', '_', str(ROOT / 'tests/harness/ccmorph.sh')],
             env={**self.env, 'TEST_CORE_CALLS': str(calls)}, text=True,
             capture_output=True, timeout=HANG_TIMEOUT)
         self.assertEqual(result.returncode, 2, result.stderr)
@@ -326,7 +326,7 @@ class ConfigurationSaveTest(unittest.TestCase):
         with the same options and launch environment."""
         script = 'source "$1"; shift; _ccm_launch_core --project "$1" demo "${@:2}"'
         return subprocess.run(
-            ['zsh', '-fc', script, '_', str(ROOT / 'lib/ccmorph.sh'), style,
+            ['zsh', '-fc', script, '_', str(ROOT / 'tests/harness/ccmorph.sh'), style,
              *opts, '--', *penv],
             env=env or self.env, text=True, capture_output=True, timeout=HANG_TIMEOUT)
 

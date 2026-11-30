@@ -29,9 +29,7 @@ import pytest
 from support import HANG_TIMEOUT, wait_until
 
 ROOT = Path(__file__).resolve().parents[1]
-LIB_FILES = ('lib/ccmorph.sh',
-             *sorted(f'lib/{p.name}' for p in (ROOT / 'lib').glob('ccmorph-*.zsh')),
-             'share/window-sources.json', 'share/model-catalogue.json')
+LIB_FILES = ('share/window-sources.json', 'share/model-catalogue.json')
 
 # The exact default the launch path installs for every adapter route.
 ROUTE_DEFAULT = '-mid_conv_system,-mid_conv_tool_change,-per_turn_effort'

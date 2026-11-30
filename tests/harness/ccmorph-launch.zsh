@@ -72,7 +72,7 @@ _ccm_core_env() {
     _CCMORPH_CONTEXT_POLICY="$_CCMORPH_CONTEXT_POLICY"
     _CCMORPH_LOG="${_CCMORPH_LOG:-}"
     _CCMORPH_LAUNCHER_PID=$$
-    _CCMORPH_VERSION="$_CCMORPH_VERSION"
+    _CCMORPH_VERSION="${_CCMORPH_VERSION:-}"
     _CCMORPH_NOTICE="${_ccm_pending_cache_notice:-}"
     _CCMORPH_LAUNCH_PROFILE="${_CCMORPH_LAUNCH_PROFILE:-}"
     _CCMORPH_INTERACTIVE="${_CCMORPH_INTERACTIVE:-0}"
@@ -82,11 +82,25 @@ _ccm_core_env() {
   )
 }
 
-# Run ccmorph-core with that view.
+# The install's own `ccmorph` command: bin/ccmorph beside libexec, or the core
+# with the `ccmorph` word a fixture's wrapper passes through — either way the
+# front door that reads local.sh, never the core's bare first-word dispatch.
+_ccm_cmd() {
+  local c="${_CCMORPH_LIBEXEC_DIR:h}/bin/ccmorph"
+  if [[ -x $c ]]; then
+    reply=("$c")
+  else
+    reply=("$_CCMORPH_LIBEXEC_DIR/ccmorph-core" ccmorph)
+  fi
+}
+
+# Run ccmorph with this shell's view of the run.
 _ccm_core() {
   local -a reply
   _ccm_core_env
-  command env "${reply[@]}" "$_CCMORPH_LIBEXEC_DIR/ccmorph-core" "$@"
+  export "${reply[@]}"
+  _ccm_cmd
+  "${reply[@]}" "$@"
 }
 
 _ccm_launch_core() {
@@ -100,7 +114,9 @@ _ccm_launch() { _ccm_fork_forward _ccm_launch_core "$@"; }
 _ccm_main_exec() {
   local -a reply
   _ccm_core_env
-  exec env "${reply[@]}" "$_CCMORPH_LIBEXEC_DIR/ccmorph-core" cli main "$@"
+  export "${reply[@]}"
+  _ccm_cmd
+  exec "${reply[@]}" "$@"
 }
 
 # One stage of the launch each, for callers that need only that stage: Claude Code
@@ -125,7 +141,7 @@ ccmorph() {
   fi
   local before="" rc
   [[ "${1:-}" == rm && -f "$_CCMORPH_DIR/active" && ! -L "$_CCMORPH_DIR/active" ]] && before=$(<"$_CCMORPH_DIR/active")
-  _ccm_core cli main "$@"
+  _ccm_core "$@"
   rc=$?
   # A new sign-in, or a removed default, must not keep this shell's old token.
   (( rc == 0 )) && [[ "${1:-}" == add || ( "${1:-}" == rm && -n "$before" && "$before" == "${2:-}" ) ]] &&

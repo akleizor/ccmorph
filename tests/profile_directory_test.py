@@ -16,7 +16,7 @@ def run(home, state, script='ccmorph _secure', extra=None):
                CCMORPH_LIB_DIR=str(ROOT / "lib"))
     env.update(extra or {})
     return subprocess.run(['zsh', '-fc', 'source "$1"; ' + script, '_',
-                           str(ROOT / 'lib/ccmorph.sh')], env=env, text=True,
+                           str(ROOT / 'tests/harness/ccmorph.sh')], env=env, text=True,
                           capture_output=True, timeout=HANG_TIMEOUT)
 
 

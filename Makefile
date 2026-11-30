@@ -14,7 +14,7 @@
 # origin/main contains.
 
 SHELL := /bin/sh
-VERSION := $(shell grep -m1 '^_CCMORPH_VERSION=' lib/ccmorph.sh | cut -d'"' -f2)
+VERSION := $(shell sed -n 's/^const Version = "\(.*\)"$$/\1/p' cli/version.go)
 TAG := v$(VERSION)
 # The one name both release guards read for main (check-version, tag-on-main).
 MAIN_REF := refs/remotes/origin/main
@@ -166,7 +166,7 @@ check-psgrace:
 # next Unreleased bullet would have blocked `make release` (#610).
 #
 # The tag main carries is not the newest release: a skipped sync leaves
-# `_CCMORPH_VERSION` behind and every check above agrees with itself (#928).
+# `cli.Version` behind and every check above agrees with itself (#928).
 # Resolve the newest v* tag in version order and pass only when that tag's
 # commit is reachable from origin/main. Main carrying the tag's version and its
 # `## vX` section is not enough: main lands squashed, so a release record
@@ -174,7 +174,7 @@ check-psgrace:
 # main. There is no fallback to HEAD when origin/main is missing; the guard
 # refuses and names the fetch.
 check-version:
-	@test -n "$(VERSION)" || { echo "no _CCMORPH_VERSION in lib/ccmorph.sh"; exit 1; }
+	@test -n "$(VERSION)" || { echo "no Version const in cli/version.go"; exit 1; }
 	@grep -q '^## $(TAG) ' CHANGELOG.md || { \
 	  echo "CHANGELOG.md has no '## $(TAG)' section"; exit 1; }
 	@awk '/^## /{ if (!n++ && $$0 == "## Unreleased") next; print; exit }' CHANGELOG.md | \

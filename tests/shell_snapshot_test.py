@@ -31,6 +31,7 @@ def env(tmp_path):
         'HOME': str(tmp_path),
         'XDG_CONFIG_HOME': str(tmp_path / '.config'),
         'CCMORPH_STATE_DIR': str(state), 'CCMORPH_LIB_DIR': str(ROOT / "lib"),
+        'CCMORPH_HARNESS': str(ROOT / 'tests/harness/ccmorph.sh'),
         'PATH': f'{ROOT / "bin"}{os.pathsep}{os.environ["PATH"]}',
         'CLAUDE_CODE_SESSION_ID': 'snapshot-test', 'CCMORPH_RELAY_ID': f'{os.getpid()}.456.789',
     }
@@ -38,7 +39,7 @@ def env(tmp_path):
 
 @pytest.mark.parametrize('args', ['--help', 'hop demo', 'hop missing'])
 def test_public_function_survives_without_private_helpers(env, args):
-    captured = shell('source "$CCMORPH_LIB_DIR/ccmorph.sh"; functions ccmorph', env)
+    captured = shell('source "$CCMORPH_HARNESS"; functions ccmorph', env)
     assert captured.returncode == 0, captured.stderr
     # Claude replays public functions, not their private helpers/globals, and
     # disables bare glob qualifiers in its command shell.
@@ -68,7 +69,7 @@ def test_the_slash_command_answers_on_stdout_gh_257(env, arg, answer):
     # wrong or missing name on stdout with exit 0, and switches nothing.
     text = (ROOT / 'share/claude-plugin/commands/hop.md').read_text()
     line = re.search(r'!`([^`]*)`', text).group(1).replace('$ARGUMENTS', arg)
-    captured = shell('source "$CCMORPH_LIB_DIR/ccmorph.sh"; functions ccmorph', env)
+    captured = shell('source "$CCMORPH_HARNESS"; functions ccmorph', env)
     assert captured.returncode == 0, captured.stderr
     result = shell(captured.stdout + '\nunsetopt bareglobqual\n' + line, env)
     assert result.returncode == 0, result.stderr
@@ -79,7 +80,7 @@ def test_the_slash_command_answers_on_stdout_gh_257(env, arg, answer):
 
 def test_sourced_function_restores_options_without_changing_callers(env):
     result = shell('''
-source "$CCMORPH_LIB_DIR/ccmorph.sh"
+source "$CCMORPH_HARNESS"
 unsetopt bareglobqual
 ccmorph --help || exit $?
 [[ -o bareglobqual ]] && exit 9
@@ -103,7 +104,7 @@ alias rm='false'
 alias python3='false'
 alias sed='false'
 alias tr='false'
-source "$CCMORPH_LIB_DIR/ccmorph.sh"
+source "$CCMORPH_HARNESS"
 ccmorph help all
 printf 'y\n' | ccmorph rm demo
 ''', env)

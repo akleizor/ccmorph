@@ -52,25 +52,27 @@ func readOnlyRequest(args []string) bool {
 	return slices.Contains(args, "-h") || slices.Contains(args, "--help")
 }
 
-// entryLibDir is the install's lib/ directory. An explicit CCMORPH_LIB_DIR is
-// authoritative and fails when wrong rather than quietly running another
-// install; otherwise it is the lib/ beside the libexec/ holding this binary.
+// entryLibDir is the install's lib/ directory, <root>/lib: an explicit
+// CCMORPH_LIB_DIR is authoritative and fails when it is not one, rather than
+// quietly running another install; otherwise it is the lib/ beside the
+// libexec/ holding this binary. An install is recognized by its libexec/
+// (ccmorph-core itself), the one directory every install and checkout has.
 func entryLibDir(errw io.Writer) (string, bool) {
 	lib, explicit := os.LookupEnv("CCMORPH_LIB_DIR")
 	explicit = explicit && lib != ""
 	if !explicit {
 		lib = paths.LibDir()
 	}
-	if paths.Exists(filepath.Join(lib, "ccmorph.sh")) {
+	if paths.Exists(filepath.Join(filepath.Dir(lib), "libexec")) {
 		return lib, true
 	}
 	if explicit {
-		fmt.Fprintln(errw, "ccmorph: CCMORPH_LIB_DIR is set but has no readable ccmorph.sh")
+		fmt.Fprintln(errw, "ccmorph: CCMORPH_LIB_DIR is set but is not an install's lib/")
 	} else {
-		fmt.Fprintln(errw, "ccmorph: cannot find ccmorph.sh near this command")
+		fmt.Fprintln(errw, "ccmorph: cannot find the install near this command")
 	}
-	fmt.Fprintln(errw, "  looked in: "+lib)
-	fmt.Fprintln(errw, "  Set CCMORPH_LIB_DIR to the directory holding ccmorph.sh.")
+	fmt.Fprintln(errw, "  looked for: "+filepath.Join(filepath.Dir(lib), "libexec"))
+	fmt.Fprintln(errw, "  Set CCMORPH_LIB_DIR to the install's lib/ directory.")
 	return "", false
 }
 

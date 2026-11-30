@@ -36,8 +36,7 @@ ROOT = Path(__file__).resolve().parents[1]
 FULL = "claude-sonnet-5-5[1m]"
 BARE = "claude-sonnet-5-5"
 LIB_FILES = (
-    "bin/ccmorph", "lib/ccmorph.sh", *sorted(f"lib/{p.name}" for p in (ROOT / "lib").glob("ccmorph-*.zsh")),
-    "libexec/ccmorph-core",
+    "bin/ccmorph", "libexec/ccmorph-core",
     "share/window-sources.json", "share/model-catalogue.json",
 )
 

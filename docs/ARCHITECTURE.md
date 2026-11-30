@@ -68,25 +68,26 @@ The `ccmorph` command is `ccmorph-core` itself: `bin/ccmorph` is a link to
 finds its install by following that link, reads the host's `local.sh` as `NAME=value`
 lines (read, never run), and dispatches the verb. No shell runs between the person and
 the core, and the core's own callers (the adapter, the context probe, the Remote Control
-add-on) run it the same way, under that name. `lib/ccmorph.sh` and
-`ccmorph-launch.zsh` remain only as the version's one home and a library the zsh tests
-source; nothing at run time loads them.
+add-on) run it the same way, under that name. No zsh library ships: the tests source
+`tests/harness/`, which only curries that vocabulary onto the core.
 
 The repository and the installed copy under `~/.config/ccmorph` share one layout:
-`bin/ccmorph` (the command, a link to the core), `lib/` (`ccmorph.sh` and `ccmorph-launch.zsh`), `libexec/`
+`bin/ccmorph` (the command, a link to the core), `libexec/`
 (internal executable: `ccmorph-core`, Go, built by `make shim`, from `cmd/ccmorph-core/`;
 `ccmorph-core <cli|launch|adapter|shim|settings-compose|model-window|context-probe|quota|usage-export|util>`
 is the one binary every launch, install and zsh caller runs;
 `model-window` and `context-probe` are one Go package, `ctxwindow/`;
 `ccmorph-core shim` is the standalone stock shim, for a script that runs it directly.
+The install is recognized by its `libexec/`: the command finds it beside itself.
 No Python runs in the core or the usage export: `python3` is needed only by the Remote Control launcher in `addons/remote-control/`. `share/` holds data (
-`model-catalogue.json`, `window-sources.json`) and `usage-export`, a POSIX sh script that execs `ccmorph-core usage-export`. `lib/` finds `libexec/` and `share/`
-beside itself. `CCMORPH_LIB_DIR` names the `lib/` directory.
+`model-catalogue.json`, `window-sources.json`) and `usage-export`, a POSIX sh script that execs `ccmorph-core usage-export`.
+`CCMORPH_LIB_DIR` still names the `lib/` beside it: the anchor every caller and
+older release spells, kept empty by the installer.
 
 | Part | Purpose |
 |---|---|
 | `cli/entry.go` | The `ccmorph` command: install lookup, `local.sh`, verb dispatch. |
-| `lib/ccmorph.sh` | The version (`_CCMORPH_VERSION`); a library only tests source. |
+| `cli/version.go` | The version (`cli.Version`), the one place it is written. |
 | `cli/` | The command: dispatch, help, every verb, doctor, the menus (`ui.go`, `menus.go`) and the launch (profile and model resolution, bridge and adapter, settings projection, the claude child, the relay loop). |
 | `profile/` | Reading and validating a profile's conf, and the environment-name lists (`envkeys.go`). |
 | `util/` | The small verbs the CLI and launch share: config store, profile setup, migrations, listings, process readers. |
@@ -408,7 +409,7 @@ dark-theme roles; native ANSI and fzf colors derive from the same values. Profil
 single `fzf` adapter, including Claude aliases and unavailable-list keep/custom
 choices. Both adapters share label rendering, column widths, and theme tokens.
 Only the module handles key reads, terminal modes, cursor movement, and fzf argv.
-The source installer ships it beside `lib/ccmorph.sh`.
+The source installer ships it beside `libexec/`.
 
 `TERM=dumb` and search without fzf use the module's numbered renderer. `NO_COLOR`
 removes styling. A selection needs a terminal: when neither stdin nor `/dev/tty`

@@ -66,7 +66,7 @@ def test_adapter_decline_surfaces_actionable_reason():
                'CCMORPH_LIB_DIR': str(lib)}
         result = subprocess.run(['zsh', '-c', 'source "$1"; _ccm_core_env; '
                                  'exec env "${reply[@]}" "$2" launch --adapter-start demo',
-                                 'test', str(ROOT / 'lib/ccmorph.sh'), str(ROOT / 'libexec/ccmorph-core')], env=env,
+                                 'test', str(ROOT / 'tests/harness/ccmorph.sh'), str(ROOT / 'libexec/ccmorph-core')], env=env,
                                 capture_output=True, text=True, timeout=HANG_TIMEOUT)
         assert result.returncode != 0
         assert 'set a model and retry' in result.stderr
@@ -85,7 +85,7 @@ def test_adapter_failure_reports_observation_not_guessed_cause():
         env = {**os.environ, 'HOME': tmp, 'CCMORPH_LIB_DIR': str(lib)}
         result = subprocess.run(['zsh', '-c', 'source "$1"; _ccm_core_env; '
                                  'exec env "${reply[@]}" "$2" launch --adapter-start demo known',
-                                 'test', str(ROOT / 'lib/ccmorph.sh'), str(ROOT / 'libexec/ccmorph-core')], env=env,
+                                 'test', str(ROOT / 'tests/harness/ccmorph.sh'), str(ROOT / 'libexec/ccmorph-core')], env=env,
                                 capture_output=True, text=True, timeout=HANG_TIMEOUT)
         assert result.returncode != 0
         assert 'adapter exited before readiness' in result.stderr
@@ -334,8 +334,6 @@ def test_update_and_uninstall_under_homebrew_name_the_brew_command(tmp_path):
     # A brew install keeps the library under the Cellar with no installer beside it.
     root = tmp_path / 'Cellar/ccmorph/0.2.0/libexec'
     (root / 'lib').mkdir(parents=True)
-    for f in (ROOT / 'lib').iterdir():
-        (root / 'lib' / f.name).write_bytes(f.read_bytes())
     # A brew install ships the core beside the library, as every install does.
     (root / 'libexec').mkdir()
     shutil.copy2(ROOT / 'libexec/ccmorph-core', root / 'libexec/ccmorph-core')
@@ -353,8 +351,6 @@ def _keg(tmp_path, rel):
     lib/, the core beside it. Returns the install root, the dir lib/'s parent."""
     root = tmp_path / rel
     (root / 'lib').mkdir(parents=True)
-    for f in (ROOT / 'lib').iterdir():
-        (root / 'lib' / f.name).write_bytes(f.read_bytes())
     (root / 'libexec').mkdir()
     shutil.copy2(ROOT / 'libexec/ccmorph-core', root / 'libexec/ccmorph-core')
     return root
