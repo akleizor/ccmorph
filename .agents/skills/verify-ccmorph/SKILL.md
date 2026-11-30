@@ -1,6 +1,6 @@
 ---
 name: verify-ccmorph
-description: Prove a change to ccmorph (the CLI that puts every Claude account, API key and gateway behind one command) by running the real `bin/ccmorph` in a disposable home with a stub `claude`, and keeping the evidence. Use after editing lib/, cli/ or bin/, before claiming a command works, or when a review needs proof instead of a diff.
+description: Prove a change to ccmorph (the CLI that puts every Claude account, API key and gateway behind one command) by running the real `bin/ccmorph` in a disposable home with a stub `claude`, and keeping the evidence. Use after editing cli/, libexec/ or bin/, before claiming a command works, or when a review needs proof instead of a diff.
 ---
 
 # verify-ccmorph
@@ -32,7 +32,7 @@ Every feature gets a fresh `mktemp -d` home, and the child process sees **only**
 | `HOME`, `ZDOTDIR` | the disposable dir | no startup file of the operator's is read |
 | `XDG_CONFIG_HOME`, `XDG_STATE_HOME` | inside it | config and the usage receipts stay in the dir |
 | `CCMORPH_STATE_DIR` | its `state/` | profiles, conf, registry and router settings land there |
-| `CCMORPH_LIB_DIR` | this checkout's `lib/` | the code under test, not an installed copy |
+| `CCMORPH_LIB_DIR` | this checkout's `lib/` | the install the command runs from (its `libexec/` is the code under test), not an installed copy |
 | `PATH` | `<dir>/native` first, then the system dirs | a **stub `claude`** answers, never the real one |
 | `HTTP(S)_PROXY`, `http(s)_proxy` | `127.0.0.1:1` | nothing reaches the network; an endpoint check answers "not checked" |
 

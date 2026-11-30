@@ -4,7 +4,7 @@
 // package asks of a path, and the atomic write every state file goes through.
 // Each was a small helper hand-written in every package that needed it, and
 // copies drift (#303, #422, #521, #523, #520); each has this one definition
-// instead. The test library lib/ccmorph.sh spells the same state path.
+// instead. The test harness tests/harness/ccmorph.sh spells the same state path.
 package paths
 
 import (
@@ -83,7 +83,7 @@ func ClaudeHome() string { return filepath.Join(Home(), ".claude") }
 // ProfileRoot is where profiles and the registry live, the ladder every
 // builder of that root answers: $CCMORPH_STATE_DIR, else
 // $XDG_CONFIG_HOME/ccmorph, else ~/.config/ccmorph over Home — the ladder
-// lib/ccmorph.sh spells as
+// tests/harness/ccmorph.sh spells as
 // _CCMORPH_DIR="${CCMORPH_STATE_DIR:-${XDG_CONFIG_HOME:-$HOME/.config}/ccmorph}".
 // The three Go
 // spellings this replaced (#523) agreed only under a launch, and answered

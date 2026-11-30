@@ -34,6 +34,9 @@ var commands = map[string]func(args []string){
 	"model-window":     func(a []string) { os.Exit(ctxwindow.WindowMain(a, os.Stdout, os.Stderr)) },
 	// `ccmorph run`: the launch and relaunch loop
 	"launch": func(a []string) { os.Exit(cli.Main(a)) },
+	// the command itself, for a caller that reaches the core by path: bin/ccmorph
+	// is the same program, and the first word is what it would be under that name
+	"ccmorph": func(a []string) { os.Exit(cli.Entry(a, os.Stderr)) },
 	// the `ccmorph` verbs that run in the core
 	"cli":  func(a []string) { os.Exit(cli.Verb(a)) },
 	"util": func(a []string) { os.Exit(util.Main(a, os.Stdin, os.Stdout, os.Stderr)) },
@@ -69,6 +72,12 @@ func main() {
 	// bin/ccmorph is a link to this binary: under that name it is the command.
 	if filepath.Base(os.Args[0]) == "ccmorph" {
 		os.Exit(cli.Entry(os.Args[1:], os.Stderr))
+	}
+	// The core answers its own version, whatever name it was run under: the
+	// installer reads it from this path, with no lib/ or command in place yet.
+	if len(os.Args) == 2 && (os.Args[1] == "--version" || os.Args[1] == "-v" || os.Args[1] == "-V" || os.Args[1] == "version") {
+		fmt.Println("ccmorph " + cli.Version)
+		os.Exit(0)
 	}
 	if len(os.Args) < 2 {
 		fmt.Fprintln(os.Stderr, usage())

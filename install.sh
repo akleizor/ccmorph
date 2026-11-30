@@ -27,14 +27,14 @@ esac
 # Remote mode. `sh -c "$(curl -fsSL .../install.sh)"` and `curl ... | sh` run this
 # script with $0 = sh and no repo beside it, so everything below that reads the
 # tree (the copies, the manifest) would fail on a path that does not exist. Fetch
-# the tree and hand over to ITS installer instead: the downloaded copy has
-# lib/ccmorph.sh beside it, takes the local path below, and never comes back here.
+# the tree and hand over to ITS installer instead: the downloaded copy carries
+# libexec/ beside it, takes the local path below, and never comes back here.
 # `--remote` forces this from inside a tree; `ccmorph update` runs the installed copy with it.
 # POSIX-only syntax in this block, and it runs first: no zsh yet, no `set -eu`.
 _ccm_local=0
 case "$0" in
   */install.sh|install.sh)
-    [ -r "$0" ] && [ -r "$(dirname "$0")/lib/ccmorph.sh" ] && _ccm_local=1 ;;
+    [ -r "$0" ] && [ -d "$(dirname "$0")/libexec" ] && _ccm_local=1 ;;
 esac
 if [ "$_ccm_local" = 0 ] || [ "${1:-}" = "--remote" ]; then
   [ "${1:-}" = "--remote" ] && shift
@@ -61,7 +61,7 @@ if [ "$_ccm_local" = 0 ] || [ "${1:-}" = "--remote" ]; then
   tar -xzf "$_ccm_tmp/src.tar.gz" -C "$_ccm_tmp" || _ccm_fail "could not unpack $_ccm_url"
   _ccm_src=""
   for _ccm_d in "$_ccm_tmp"/*/; do
-    [ -r "${_ccm_d}lib/ccmorph.sh" ] && [ -r "${_ccm_d}install.sh" ] && _ccm_src="$_ccm_d"
+    [ -d "${_ccm_d}libexec" ] && [ -r "${_ccm_d}install.sh" ] && _ccm_src="$_ccm_d"
   done
   [ -n "$_ccm_src" ] || _ccm_fail "the download is not a ccmorph source tree: $_ccm_url"
   # The download must carry the core binary its own installer will place. A
@@ -137,9 +137,8 @@ fi
 # for. zsh reads the user's ~/.zshenv before the first line of any script, and
 # options set there change this file's own syntax: `unsetopt bareglobqual` made
 # the (N:t) module glob below fatal, and `setopt ignorebraces` broke the
-# layout's brace list and every `{ ...; break }` (#778). The same reset as
-# bin/ccmorph and lib/ccmorph-launch.zsh:15-18; the setopt lines name what this
-# file relies on.
+# layout's brace list and every `{ ...; break }` (#778). The setopt lines
+# name what this file relies on.
 emulate -L zsh
 setopt bare_glob_qual
 unsetopt ignore_braces ignore_close_braces extended_glob
@@ -147,11 +146,11 @@ set -eu
 
 # This installer keeps code and state in ONE directory, which is right for a
 # clone-install: an upgrade replaces the components and leaves everything else
-# alone, and ccmorph.sh derives its own library path, so it finds its helpers
-# beside it either way. A package manager separates them instead — the library
-# lands in a read-only prefix and only this path stays writable. Both work
-# because the runtime no longer assumes they are the same place.
-# XDG_CONFIG_HOME is honoured here exactly as ccmorph.sh honours it, or the two
+# alone, and the command finds its helpers beside it either way. A package
+# manager separates them instead — the code lands in a read-only prefix and only
+# this path stays writable. Both work because the runtime never assumes they are
+# the same place.
+# XDG_CONFIG_HOME is honoured here exactly as the runtime honours it, or the two
 # would disagree about where profiles live on a machine that sets it.
 CONFIG_DIR="${XDG_CONFIG_HOME:-$HOME/.config}/ccmorph"
 BIN_DIR="$HOME/.local/bin"
@@ -161,13 +160,10 @@ SRC="${0:A:h}"                       # dir this script lives in (the repo root)
 # listed, so a new module ships with no edit here (only ccmorph.sh's own loader
 # block has to name it). (N) keeps a standalone install.sh — which has no module
 # beside it — working.
-MODULES=("$SRC"/lib/ccmorph-*.zsh(N:t))
-
 # Every tracked runtime component the launcher depends on — one list; data
 # files (no exec bit) are subtracted to derive EXECUTABLES, so a new component
-# is added exactly once. Modules are data: they are sourced, never run.
-# Paths are relative to the repo root and installed with the same structure.
-LIBS=(lib/ccmorph.sh ${MODULES/#/lib/})
+# is added exactly once. Paths are relative to the repo root and installed with
+# the same structure. No zsh library ships: the command is the Go core.
 # install.sh ships too (an executable at the install root), so `ccmorph update` and
 # `ccmorph uninstall` have the installer to run without a clone or a URL. The usage
 # exporter ships in share/ — the README's export step runs it from there, so every
@@ -182,7 +178,7 @@ DATA_FILES=(share/model-catalogue.json share/window-sources.json share/provider-
   share/claude-plugin-router/.claude-plugin/plugin.json share/claude-plugin-router/.mcp.json
   share/claude-plugin-router/hooks/hooks.json share/claude-plugin-router/skills/router/SKILL.md
   share/zsh/site-functions/_ccmorph)
-COMPONENTS=($LIBS $EXECUTABLES $DATA_FILES)
+COMPONENTS=($EXECUTABLES $DATA_FILES)
 
 # ---- uninstall ------------------------------------------------------------
 # A standalone install.sh (no library beside it) must still be able to remove the command.
@@ -194,7 +190,7 @@ COMPONENTS=($LIBS $EXECUTABLES $DATA_FILES)
 # is NAMED, with the command that removes it, rather than deleted here or left
 # for them to discover later (#810).
 if [[ "${1:-}" == "--uninstall" ]]; then
-  # The state root the RUNTIME uses, derived exactly as lib/ccmorph.sh derives
+  # The state root the RUNTIME uses, derived exactly as the core derives
   # it: CCMORPH_STATE_DIR, else XDG_CONFIG_HOME/ccmorph, else ~/.config/ccmorph.
   # On a host that sets the override, the profiles, credentials and session
   # history live under the redirected root while CONFIG_DIR holds only the
@@ -217,18 +213,18 @@ if [[ "${1:-}" == "--uninstall" ]]; then
   # The environment's own root wins whenever it holds the runtime: moving the
   # config dir and re-exporting the variable is an environment fact, and a
   # record still pointing at the old root must not resurrect it. A record that
-  # is unreadable, relative, or names no readable ccmorph.sh is not an install
-  # and changes nothing.
+  # is unreadable, relative, or names no libexec/ is not an install and changes
+  # nothing.
   # The command is a link to the install's core: its target names the root.
-  if [[ ! -r "$CONFIG_DIR/lib/ccmorph.sh" && -L "$BIN_DIR/ccmorph" ]]; then
+  if [[ ! -d "$CONFIG_DIR/libexec" && -L "$BIN_DIR/ccmorph" ]]; then
     _un_core="$(readlink -- "$BIN_DIR/ccmorph")"
-    [[ "$_un_core" == /*/libexec/ccmorph-core && -r "${_un_core:h:h}/lib/ccmorph.sh" ]] && CONFIG_DIR="${_un_core:h:h}"
+    [[ "$_un_core" == /*/libexec/ccmorph-core && -d "${_un_core:h:h}/libexec" ]] && CONFIG_DIR="${_un_core:h:h}"
   fi
   # An older release recorded the root in a file beside the command (#834).
-  if [[ ! -r "$CONFIG_DIR/lib/ccmorph.sh" && -r "$BIN_DIR/.ccmorph-libdir" ]]; then
+  if [[ ! -d "$CONFIG_DIR/libexec" && -r "$BIN_DIR/.ccmorph-libdir" ]]; then
     _un_rec=""
     { read -r _un_rec < "$BIN_DIR/.ccmorph-libdir" } 2>/dev/null || :
-    [[ "$_un_rec" == /* && -r "$_un_rec/ccmorph.sh" ]] && CONFIG_DIR="${_un_rec:h}"
+    [[ "$_un_rec" == /* && -d "$_un_rec/../libexec" ]] && CONFIG_DIR="${_un_rec:h}"
   fi
   # Whether the state root was redirected is a question about DIRECTORIES, not
   # strings — the same rule the copy step's CONFIG_REAL comparison applies
@@ -746,8 +742,8 @@ if [[ "${1:-}" == "--uninstall" ]]; then
   # the runnable program copy sits beside the profiles. Its kept line says so,
   # or a person told "only your data stays" either deletes the profiles with
   # the code or keeps a runnable ccmorph they believe is gone (#810).
-  if (( ! _un_redirected )) && [[ -f "$CONFIG_DIR/lib/ccmorph.sh" ]]; then
-    _un_root_label="$_un_root_label, and ccmorph's own program files: bin, lib, libexec, share, install.sh"
+  if (( ! _un_redirected )) && [[ -d "$CONFIG_DIR/libexec" ]]; then
+    _un_root_label="$_un_root_label, and ccmorph's own program files: bin, libexec, share, install.sh"
   fi
   (( ${_un_unread[(Ie)$_un_named]:-0} )) && _un_root_label="not read, so its profiles, credentials and session history are not counted"
   print -r -- "Kept, because they are yours:"
@@ -801,15 +797,24 @@ c_dim(){ print -r -- "${_ccm_gray:-}$*${_ccm_reset:-}"; }
 # machine as it was on arrival, so the closing report can name what was
 # preserved — a re-run that prints "fresh install" over someone's eight live
 # profiles reads as data loss and teaches them never to update again.
+# The version is the core's own answer. An install older than this change kept
+# it in lib/ccmorph.sh, so that line is read when no core answers.
 PRIOR_VERSION=""
-if [[ -r "$CONFIG_DIR/lib/ccmorph.sh" ]]; then
-  # Grep the assignment rather than sourcing: the installed copy may be older
-  # or newer than this one, and sourcing it here would run its whole init.
+if [[ -x "$CONFIG_DIR/libexec/ccmorph-core" ]]; then
+  PRIOR_VERSION="$("$CONFIG_DIR/libexec/ccmorph-core" --version 2>/dev/null)" || PRIOR_VERSION=""
+  PRIOR_VERSION="${PRIOR_VERSION#ccmorph }"   # the command's own answer is "ccmorph <v>"
+elif [[ -r "$CONFIG_DIR/lib/ccmorph.sh" ]]; then
   PRIOR_VERSION="$(grep -m1 '^_CCMORPH_VERSION=' "$CONFIG_DIR/lib/ccmorph.sh" 2>/dev/null)"
   PRIOR_VERSION="${${PRIOR_VERSION#*=}//\"/}"
 fi
-NEW_VERSION="$(grep -m1 '^_CCMORPH_VERSION=' "$SRC/lib/ccmorph.sh" 2>/dev/null)"
-NEW_VERSION="${${NEW_VERSION#*=}//\"/}"
+NEW_VERSION=""
+if [[ -x "$SRC/libexec/ccmorph-core" ]]; then
+  NEW_VERSION="$("$SRC/libexec/ccmorph-core" --version 2>/dev/null)" || NEW_VERSION=""
+  NEW_VERSION="${NEW_VERSION#ccmorph }"
+fi
+if [[ -z "$NEW_VERSION" && -r "$SRC/cli/version.go" ]]; then
+  NEW_VERSION="$(sed -n 's/^const Version = "\(.*\)"$/\1/p' "$SRC/cli/version.go")"
+fi
 
 # Profiles are the thing a user fears losing, so they are counted, not guessed.
 # (N) so an empty or absent dir yields zero matches instead of a literal glob.
@@ -1014,8 +1019,12 @@ rm -f "$BIN_DIR/.ccmorph-libdir"
 # ccmorph-core there; only then does this step run the placed copy.
 _secure_lib="$SRC/lib"
 [[ -x "$SRC/libexec/ccmorph-core" ]] || _secure_lib="$CONFIG_DIR/lib"
+# The command's own front door, as every caller now uses it: bin/ccmorph beside
+# lib/, or the core with the `ccmorph` word a wrapper forwards.
+_secure_cmd="${_secure_lib:h}/bin/ccmorph"
+[[ -x "$_secure_cmd" ]] || _secure_cmd="${_secure_lib:h}/libexec/ccmorph-core ccmorph"
 CCMORPH_STATE_DIR="$CONFIG_DIR" CCMORPH_LIB_DIR="$_secure_lib" \
-  "${_secure_lib:h}/libexec/ccmorph-core" cli main _secure || exit 1
+  ${=_secure_cmd} _secure || exit 1
 # Consolidate legacy context state only after the owning tool is installed.
 # The migration runs the SOURCE binary, not the copy just placed — same bytes,
 # but macOS validates a freshly copied binary's signature on its first exec

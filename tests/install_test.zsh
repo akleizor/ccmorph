@@ -6,11 +6,6 @@ set -u
 emulate -L zsh
 
 REPO="${0:A:h:h}"
-# Derived, never hand-listed: install.sh enumerates this same glob, so a module
-# added beside ccmorph.sh is covered here with no edit — and a module dropped
-# from the repo cannot leave a stale name behind in the manifest below.
-module_files=("$REPO"/lib/ccmorph-*.zsh(N:t))   # not `modules`: a readonly zsh special
-
 # ccmorph-core is compiled, so a checkout has none until
 # `make shim` builds them; the installer copies those binaries and refuses to run
 # without them. Before the shard fan-out below, so it runs once, not per shard.
@@ -33,7 +28,6 @@ typeset -gA _unit_cost=(
   options    4   # 1c: hostile .zshenv options, clean and flipped runs
   inplace    1   # 2b
   migrate    1   # 2c
-  module     1   # 2d
   symlink    1   # 3
   uninstall  1   # 4
   residue    4   # 5
@@ -139,7 +133,7 @@ mkdir -p "$TMP/stage/ccmorph-v1.2.3"
 # Section 14 runs the downloaded code, so it stages the real binary itself.
 printf '#!/bin/sh\nexit 0\n' > "$TMP/stage/ccmorph-v1.2.3/libexec/ccmorph-core"
 tar -czf "$TMP/src.tar.gz" -C "$TMP/stage" ccmorph-v1.2.3
-# Not a ccmorph tree: one top dir with no lib/ccmorph.sh in it.
+# Not a ccmorph tree: one top dir with no libexec/ in it.
 mkdir -p "$TMP/stage-empty/not-ccmorph"; print x > "$TMP/stage-empty/not-ccmorph/README"
 tar -czf "$TMP/empty.tar.gz" -C "$TMP/stage-empty" not-ccmorph
 
@@ -182,8 +176,7 @@ run_installer "$d"; rc=$?
 # The plugin subtree is pinned one level deeper than the rest of share/:
 # its hooks file is what carries a session's end to the launcher (#285), so
 # an installer that drops it must fail here, not in a user's terminal.
-(( ${#module_files} )) || fail "no ccmorph-*.zsh module found beside ccmorph.sh — the manifest below would be silently short"
-want=(bin/ccmorph lib/ccmorph.sh ${module_files/#/lib/} libexec/ccmorph-core share/model-catalogue.json share/window-sources.json share/provider-presets.tsv share/usage-export share/claude-plugin/.claude-plugin/plugin.json share/claude-plugin/commands/hop.md share/claude-plugin/commands/profile.md share/claude-plugin/hooks/hooks.json share/claude-plugin-router/.mcp.json share/claude-plugin-router/.claude-plugin/plugin.json share/claude-plugin-router/hooks/hooks.json share/claude-plugin-router/skills/router/SKILL.md local.sh.example profile.conf.example install.sh profiles)
+want=(bin/ccmorph libexec/ccmorph-core share/model-catalogue.json share/window-sources.json share/provider-presets.tsv share/usage-export share/claude-plugin/.claude-plugin/plugin.json share/claude-plugin/commands/hop.md share/claude-plugin/commands/profile.md share/claude-plugin/hooks/hooks.json share/claude-plugin-router/.mcp.json share/claude-plugin-router/.claude-plugin/plugin.json share/claude-plugin-router/hooks/hooks.json share/claude-plugin-router/skills/router/SKILL.md local.sh.example profile.conf.example install.sh profiles)
 got=(${(f)"$(cd "$d/home/.config/ccmorph" && print -l *(N) {bin,lib,libexec,share}/*(N-.) share/claude-plugin/*/*(ND.) share/claude-plugin-router/*(ND.) share/claude-plugin-router/*/*(ND.) share/claude-plugin-router/skills/*/*(ND.) | grep -vxE 'bin|lib|libexec|share')"})
 extra=(${got:|want}); missing=(${want:|got})
 (( ${#extra} == 0 && ${#missing} == 0 )) \
@@ -339,7 +332,7 @@ for opt_case opt_line in ignorebraces 'setopt ignorebraces' bareglobqual 'unseto
   for layout in $opt_layout; do
     [[ -d "$d/home/.config/ccmorph/$layout" ]] || opt_missing+=("$layout")
   done
-  (( rc == 0 )) && [[ -f "$d/home/.config/ccmorph/lib/ccmorph.sh" && -x "$d/home/.local/bin/ccmorph" ]] \
+  (( rc == 0 )) && [[ -x "$d/home/.config/ccmorph/libexec/ccmorph-core" && -x "$d/home/.local/bin/ccmorph" ]] \
     && (( ${#opt_missing} == 0 )) && ! grep -q '[{}]' "$d/tree" \
     && ok "options remote $opt_case: the downloaded installer installs the whole layout" \
     || { fail "options remote $opt_case: rc=$rc, missing: ${opt_missing[*]:-none}"; cat "$d/out" "$d/err" }
@@ -356,8 +349,8 @@ if _own inplace; then
 d=$(fresh_env inplace)
 target="$d/home/.config/ccmorph"
 mkdir -p "$target"
-mkdir -p "$target"/{bin,lib,libexec,share}
-for f in bin/ccmorph lib/ccmorph.sh ${module_files/#/lib/} libexec/ccmorph-core share/model-catalogue.json share/window-sources.json share/usage-export share/local.sh.example share/profile.conf.example install.sh; do
+mkdir -p "$target"/{bin,libexec,share}
+for f in bin/ccmorph libexec/ccmorph-core share/model-catalogue.json share/window-sources.json share/usage-export share/local.sh.example share/profile.conf.example install.sh; do
   cp "$REPO/$f" "$target/$f"
 done
 env -i HOME="$d/home" ZDOTDIR="$d/home" \
@@ -408,31 +401,6 @@ run_installer "$d"; rc=$?
 [[ ! -e "$d/home/.config/ccmorph/model-registry" && ! -e "$d/home/.config/ccmorph/model-registry.conf" ]] \
   && ok "a second install does not resurrect the legacy registry" \
   || fail "a second install re-created the legacy registry"
-fi
-
-# --- 2d. a module added beside ccmorph.sh ships with no installer edit -------
-if _own module; then
-# The whole point of deriving the module set: parts 3–4 of the module split add
-# more ccmorph-*.zsh files, and a name missed in the installer's manifest means
-# a module that never ships — the library then fails to source at launch, in the
-# operator's profile home, where no test can see it. The probe is inert: the
-# loader names its modules explicitly, so nothing sources this one.
-d=$(fresh_env probe)
-mkdir -p "$d/src"
-mkdir -p "$d/src"
-(cd "$REPO" && cp -R bin lib libexec share *(.) "$d/src/")
-print -r -- '# a module that exists only in this test' > "$d/src/lib/ccmorph-zz-probe.zsh"
-env -i HOME="$d/home" ZDOTDIR="$d/home" PATH="$d/bin:/usr/bin:/bin:/opt/homebrew/bin" \
-  zsh "$d/src/install.sh" >"$d/out" 2>&1 </dev/null
-rc=$?
-(( rc == 0 )) && ok "install from a tree with an extra module exits 0" \
-  || { fail "probe install rc=$rc"; cat "$d/out"; }
-[[ -f "$d/home/.config/ccmorph/lib/ccmorph-zz-probe.zsh" ]] \
-  && ok "a module added beside ccmorph.sh ships with no installer edit" \
-  || fail "an extra ccmorph-*.zsh was not installed — the module list is hand-copied again"
-[[ ! -x "$d/home/.config/ccmorph/lib/ccmorph-zz-probe.zsh" ]] \
-  && ok "an installed module is data, not an executable" \
-  || fail "an installed module carries the exec bit"
 fi
 
 # --- 3. symlinked and partial startup files remain untouched ------------------
@@ -602,8 +570,8 @@ grep -qF "\"$d/home/.claude/plugins/marketplaces/example\"" "$d/home/.claude/plu
 grep -qF "$cfg  (2 profiles," "$d/out" && ok "uninstall: names the state root and counts its profiles" || { fail "uninstall: state root not named"; cat "$d/out" }
 # The default state root is the install directory: its line names the runnable
 # program copy beside the profiles, and the copy is still there (#810).
-grep -qxF "  $cfg  (2 profiles, their credentials and session history, and ccmorph's own program files: bin, lib, libexec, share, install.sh)" "$d/out" \
-  && [[ -x "$cfg/bin/ccmorph" && -f "$cfg/lib/ccmorph.sh" ]] \
+grep -qxF "  $cfg  (2 profiles, their credentials and session history, and ccmorph's own program files: bin, libexec, share, install.sh)" "$d/out" \
+  && [[ -x "$cfg/bin/ccmorph" && -x "$cfg/libexec/ccmorph-core" ]] \
   && ok "uninstall: the state root's line names the installed code it holds" || { fail "uninstall: the state root's line hides the installed code"; cat "$d/out" }
 grep -qF "$d/home/.claude/history.jsonl, $d/home/.claude/projects, $d/home/.claude/paste-cache  (shared session history" "$d/out" \
   && ok "uninstall: names the shared session history under ~/.claude" || { fail "uninstall: shared session history not named"; cat "$d/out" }
@@ -622,7 +590,7 @@ printf 'type=apikey\napi_key=keychain:work.api_key\n' > "$d/home/.config/ccmorph
 printf '#!/bin/sh\necho Linux\n' > "$d/bin/uname"; chmod +x "$d/bin/uname"
 env -i HOME="$d/home" ZDOTDIR="$d/home" PATH="$d/bin:/usr/bin:/bin" \
   zsh "$REPO/install.sh" --uninstall >"$d/out" 2>&1
-grep -qxF "  $d/home/.config/ccmorph  (1 profiles, their credentials and session history, and ccmorph's own program files: bin, lib, libexec, share, install.sh)" "$d/out" \
+grep -qxF "  $d/home/.config/ccmorph  (1 profiles, their credentials and session history, and ccmorph's own program files: bin, libexec, share, install.sh)" "$d/out" \
   && ok "uninstall: a bare home's state root line names the installed code too" || { fail "uninstall: bare state root line wrong"; cat "$d/out" }
 grep -qxF "  rm -rf $d/home/.config/ccmorph" "$d/out" && ! grep -q 'usage receipts\|keychain\|shared session history' "$d/out" \
   && ok "uninstall: lists only what exists (no usage dir, no shared history, no keychain off macOS)" || { fail "uninstall: listed residue that is not there"; cat "$d/out" }
@@ -641,7 +609,7 @@ fi
 
 # --- 5b. CCMORPH_STATE_DIR moves the profiles: the report names the redirected root
 if _own statedir; then
-# The runtime derives the state root from CCMORPH_STATE_DIR (lib/ccmorph.sh), so
+# The runtime derives the state root from CCMORPH_STATE_DIR, so
 # on a host that sets it the confs, credentials and profile homes live under the
 # redirected root, while ~/.config/ccmorph holds only the installed code. The
 # uninstall names what it leaves: the redirected root as the state root (its
@@ -754,7 +722,7 @@ if _own xdg; then
 # the installer wrote the runtime under the config dir as it saw it AT INSTALL
 # TIME, so a later run that exports the variable elsewhere searched a root
 # holding nothing and never the one holding everything, and every command —
-# even `ccmorph --version` — died with "cannot find ccmorph.sh". The install
+# even `ccmorph --version` — died with "cannot find the library". The install
 # records where it put the runtime, beside the command that must find it, and
 # the documented default root stays searched, so the variable moves state
 # (5b–5e) and never breaks discovery.
@@ -768,7 +736,7 @@ run_version() {  # $1 = case dir; remaining args: extra env assignments
 d=$(fresh_env xdg_run_moved)
 run_installer "$d"; rc=$?
 (( rc == 0 )) || { fail "xdg-run: install rc=$rc"; cat "$d/out"; }
-[[ -f "$d/home/.config/ccmorph/lib/ccmorph.sh" ]] \
+[[ -x "$d/home/.config/ccmorph/libexec/ccmorph-core" ]] \
   && ok "xdg-run: install placed the runtime under ~/.config" || fail "xdg-run: no runtime under ~/.config"
 run_version "$d" XDG_CONFIG_HOME="$d/home/otherxdg"; rc=$?
 (( rc == 0 )) && grep -qE '^ccmorph [0-9]' "$d/out" \
@@ -794,7 +762,7 @@ d=$(fresh_env xdg_install_moved)
 env -i HOME="$d/home" ZDOTDIR="$d/home" PATH="$d/bin:/usr/bin:/bin:/opt/homebrew/bin" \
   XDG_CONFIG_HOME="$d/home/otherxdg" zsh "$REPO/install.sh" >"$d/out" 2>&1 </dev/null; rc=$?
 (( rc == 0 )) || { fail "xdg-install: install rc=$rc"; cat "$d/out"; }
-[[ -f "$d/home/otherxdg/ccmorph/lib/ccmorph.sh" && ! -e "$d/home/.config/ccmorph/lib/ccmorph.sh" ]] \
+[[ -x "$d/home/otherxdg/ccmorph/libexec/ccmorph-core" && ! -e "$d/home/.config/ccmorph/libexec" ]] \
   && ok "xdg-install: the runtime lives only under the exported root" \
   || fail "xdg-install: runtime not where the exported XDG_CONFIG_HOME put it"
 [[ "$(readlink "$d/home/.local/bin/ccmorph")" == "$d/home/otherxdg/ccmorph/libexec/ccmorph-core" ]] \
@@ -1710,8 +1678,8 @@ if _own remote; then
 d=$(remote_env remote_c "$TMP/src.tar.gz")
 remote_run "$d" cmd; rc=$?
 (( rc == 0 )) && ok "remote: sh -c \"\$(cat install.sh)\" exits 0" || { fail "remote sh -c rc=$rc"; cat "$d/out" "$d/err" }
-[[ -f "$d/home/.config/ccmorph/lib/ccmorph.sh" ]] \
-  && ok "remote: sh -c installs the library" || fail "remote sh -c did not install lib/ccmorph.sh"
+[[ -x "$d/home/.config/ccmorph/libexec/ccmorph-core" ]] \
+  && ok "remote: sh -c installs the core" || fail "remote sh -c did not install libexec/ccmorph-core"
 [[ -x "$d/home/.local/bin/ccmorph" ]] \
   && ok "remote: sh -c installs the command" || fail "remote sh -c did not install ~/.local/bin/ccmorph"
 # The one-liner runs the downloaded tree's installer, so it ships the completion
@@ -1727,14 +1695,14 @@ grep -qxF "$url_release" "$d/curl.argv" 2>/dev/null \
 d=$(remote_env remote_pipe "$TMP/src.tar.gz")
 remote_run "$d" pipe; rc=$?
 (( rc == 0 )) && ok "remote: cat install.sh | sh exits 0" || { fail "remote pipe rc=$rc"; cat "$d/out" "$d/err" }
-[[ -f "$d/home/.config/ccmorph/lib/ccmorph.sh" && -x "$d/home/.local/bin/ccmorph" ]] \
+[[ -x "$d/home/.config/ccmorph/libexec/ccmorph-core" && -x "$d/home/.local/bin/ccmorph" ]] \
   && ok "remote: pipe installs library and command" || fail "remote pipe did not install"
 # ...and into zsh, which the re-exec block alone would not have covered. Run from
 # the case dir: with $0 = zsh the old code took the CWD for the source tree.
 d=$(remote_env remote_zsh "$TMP/src.tar.gz")
 (cd "$d" && cat "$REPO/install.sh" | env -i HOME="$d/home" ZDOTDIR="$d/home" PATH="$d/bin:/usr/bin:/bin" TMPDIR="$d/tmp" \
   zsh >"$d/out" 2>"$d/err"); rc=$?
-(( rc == 0 )) && [[ -f "$d/home/.config/ccmorph/lib/ccmorph.sh" ]] && grep -qxF "$url_release" "$d/curl.argv" 2>/dev/null \
+(( rc == 0 )) && [[ -x "$d/home/.config/ccmorph/libexec/ccmorph-core" ]] && grep -qxF "$url_release" "$d/curl.argv" 2>/dev/null \
   && ok "remote: cat install.sh | zsh downloads and installs" || { fail "remote zsh pipe rc=$rc"; cat "$d/out" "$d/err" }
 
 # 8.3 CCMORPH_REF picks the archive.
@@ -2362,10 +2330,31 @@ run_installer "$d"; rc=$?
 mkdir -p "$TMP/stage99"
 cp -R "$TMP/stage/ccmorph-v1.2.3" "$TMP/stage99/ccmorph-main"
 # The downloaded code is RUN here (update, --version, uninstall), so the 9.9.9
-# tree carries the real binary, not the stub the section-8 tarball staged.
-cp "$REPO/libexec/ccmorph-core" "$TMP/stage99/ccmorph-main/libexec/ccmorph-core"
-sed 's/^_CCMORPH_VERSION=.*/_CCMORPH_VERSION="9.9.9"/' "$REPO/lib/ccmorph.sh" > "$TMP/stage99/ccmorph-main/lib/ccmorph.sh"
-grep -qxF '_CCMORPH_VERSION="9.9.9"' "$TMP/stage99/ccmorph-main/lib/ccmorph.sh" || fail "update: could not stage the 9.9.9 tree"
+# tree carries a working core: a forwarder that answers --version as 9.9.9 and
+# runs everything else on the real core. The name it was invoked under decides
+# the front door — bin/ccmorph is the command (whose `ccmorph` word Entry
+# dispatches), libexec/ccmorph-core is the core's own words (launch,
+# model-window, cli). A shell cannot pass argv0 on, so the name in $0 is the one
+# signal both installed callers give it; the install root is the link's target
+# (bin/ccmorph -> <root>/libexec/ccmorph-core), because the global command in
+# ~/.local/bin is a link too and "$0/.." would name the home.
+cat > "$TMP/stage99/ccmorph-main/libexec/ccmorph-core" <<EOF
+#!/bin/sh
+[ "\$1" = --version ] && { echo "ccmorph 9.9.9"; exit 0; }
+case "\${0##*/}" in
+  ccmorph)
+    _t=\$(readlink -- "\$0" 2>/dev/null) || _t=
+    case "\$_t" in
+      /*) ;;
+      *) _t=\$(dirname -- "\$0")/\$_t ;;
+    esac
+    _root=\$(CDPATH= cd -- "\$(dirname -- "\$_t")/.." && pwd) || exit 1
+    CCMORPH_LIB_DIR="\$_root/lib" exec '$REPO/libexec/ccmorph-core' ccmorph "\$@" ;;
+esac
+exec '$REPO/libexec/ccmorph-core' "\$@"
+EOF
+chmod +x "$TMP/stage99/ccmorph-main/libexec/ccmorph-core"
+"$TMP/stage99/ccmorph-main/libexec/ccmorph-core" --version | grep -qx 'ccmorph 9.9.9' || fail "update: could not stage the 9.9.9 tree"
 tar -czf "$TMP/src99.tar.gz" -C "$TMP/stage99" ccmorph-main
 
 # The GitHub archive shape of a tag: a source tree whose libexec/ carries only
@@ -2377,8 +2366,6 @@ tar -czf "$TMP/src99.tar.gz" -C "$TMP/stage99" ccmorph-main
 mkdir -p "$TMP/stage-nocore"
 cp -R "$TMP/stage/ccmorph-v1.2.3" "$TMP/stage-nocore/ccmorph-v9.8.7"
 rm -f "$TMP/stage-nocore/ccmorph-v9.8.7/libexec/ccmorph-core"
-sed 's/^_CCMORPH_VERSION=.*/_CCMORPH_VERSION="9.8.7"/' "$REPO/lib/ccmorph.sh" > "$TMP/stage-nocore/ccmorph-v9.8.7/lib/ccmorph.sh"
-grep -qxF '_CCMORPH_VERSION="9.8.7"' "$TMP/stage-nocore/ccmorph-v9.8.7/lib/ccmorph.sh" || fail "update: could not stage the no-core tree"
 cat > "$TMP/stage-nocore/ccmorph-v9.8.7/install.sh" <<'STUB'
 #!/bin/sh
 # An older release's installer. Its uninstall needs no core: it removes the command.
@@ -2388,7 +2375,7 @@ if [ "${1:-}" = "--uninstall" ]; then
   exit 0
 fi
 # Its install writes before it checks, as v0.5.26 did.
-printf '\n# the downloaded installer ran\n' >> "$HOME/.config/ccmorph/lib/ccmorph.sh"
+printf 'ran\n' >> "$HOME/.config/ccmorph/canary"
 echo "No ccmorph-core binary for test in the tree." >&2
 exit 1
 STUB
@@ -2435,17 +2422,17 @@ cmd_run() {  # $1 = case dir, rest = ccmorph arguments; the installed command, h
 # 14.1 update: no ref is the latest release (the one-liner's default), new code
 # live, user state byte-identical.
 d=$(upd_env upd_main) || fail "upd_main setup install rc!=0 (output above)"
-# A file held open across the update, as the running launcher and library are:
+# A file held open across the update, as a running session holds the core:
 # a replacement by rename leaves the open file its old bytes and gives the path
 # the new ones; a write in place would show the new bytes through the open file.
-exec {_held}<"$d/home/.config/ccmorph/lib/ccmorph.sh"
+exec {_held}<"$d/home/.config/ccmorph/libexec/ccmorph-core"
 cmd_run "$d" update; rc=$?
 (( rc == 0 )) && ok "update: exits 0" || { fail "update rc=$rc"; cat "$d/out" "$d/err" }
 _held_bytes="$(cat <&$_held)"; exec {_held}<&-
-[[ "$_held_bytes" != *'_CCMORPH_VERSION="9.9.9"'* ]] \
-  && grep -qxF '_CCMORPH_VERSION="9.9.9"' "$d/home/.config/ccmorph/lib/ccmorph.sh" \
-  && ok "update: an open library keeps its old bytes, the path gets the new" \
-  || fail "update: the library was rewritten in place, under its open readers"
+[[ "$_held_bytes" != *'ccmorph 9.9.9'* ]] \
+  && grep -qF 'ccmorph 9.9.9' "$d/home/.config/ccmorph/libexec/ccmorph-core" \
+  && ok "update: an open core keeps its old bytes, the path gets the new" \
+  || fail "update: the core was rewritten in place, under its open readers"
 grep -qxF "$url_release" "$d/curl.argv" 2>/dev/null \
   && ok "update: no ref downloads the latest release" || { fail "update: curl argv lacks the latest release"; cat "$d/curl.argv" 2>&1 }
 # An exported CCMORPH_REF does not redirect the bare command; only an argument does.

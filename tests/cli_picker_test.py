@@ -32,7 +32,7 @@ except ModuleNotFoundError:  # GH-932: this file also runs as a standalone stdli
 from support import HANG_TIMEOUT, path_without, stdin_a_terminal, wait_until
 
 ROOT = Path(__file__).resolve().parents[1]
-CCMORPH = ROOT / 'lib/ccmorph.sh'
+CCMORPH = ROOT / 'tests/harness/ccmorph.sh'
 # The menu primitives under their old zsh names, now answered by the Go UI.
 UI_SHIM = ('ccm_ui_select() { ccmorph _ui select "$@"; }\n'
            'ccm_ui_confirm() { ccmorph _ui confirm "$@"; }\n'
@@ -301,10 +301,16 @@ def run_pty(command, env, exchanges=(), size=(24, 100), library=CCMORPH):
 # it was asked for as its refusal (the launch prints it on stderr) and fails, all
 # else the real core.
 ADAPTER_BOUNDARY = r'''mkdir -p "$HOME/core"
-printf '%s\n' '#!/bin/sh' "real='$_CCMORPH_LIBEXEC_DIR/ccmorph-core'" \
+real="$_CCMORPH_LIBEXEC_DIR/ccmorph-core"
+printf '%s\n' '#!/bin/sh' "real='$real'" \
   'if [ "$1" = adapter ]; then m=; p=; for a in "$@"; do [ "$p" = --model ] && m=$a; p=$a; done; printf "EXIT=SELECTED=<%s>\n" "$m"; exit 1; fi' \
   'exec "$real" "$@"' > "$HOME/core/ccmorph-core"
 chmod +x "$HOME/core/ccmorph-core"
+mkdir -p "$HOME/bin"
+# The command is bin/ccmorph beside libexec, as every install has it: under
+# that name the core reads local.sh and dispatches; the wrapper above serves
+# only the launches it makes itself.
+ln -sfn "$real" "$HOME/bin/ccmorph"
 _CCMORPH_LIBEXEC_DIR="$HOME/core"
 '''
 
@@ -733,11 +739,13 @@ class PickerTTYTest(unittest.TestCase):
             'print local-sh-noise\nprint ran >> "$HOME/local-sh-runs"\n')
         rc, out, missed = run_pty(ADAPTER_BOUNDARY + 'ccmorph run demo -i', env)
         self.assertIsNone(missed, out)
-        # The picker's captured answer is the picked name, not local.sh's echo.
+        # The picker's captured answer is the picked name, not local.sh's echo:
+        # local.sh is read as assignments, so a shell line never runs — it is
+        # named on stderr and the whole file is left unapplied.
         self.assertIn('SELECTED=<picker-beta>', out)
-        # The launching shell sourced local.sh once; the picker shell must not.
-        runs = self.tmp / 'home' / 'local-sh-runs'
-        self.assertEqual(len(runs.read_text().splitlines()), 1, out)
+        self.assertNotIn('local-sh-noise', out)
+        self.assertIn('is not a NAME=value line', out)
+        self.assertFalse((self.tmp / 'home' / 'local-sh-runs').exists())
 
     def test_headless_picker_answer_stays_clean_when_local_sh_prints(self):
         # Headless here means stdout and stderr are pipes a caller parses. Since
@@ -755,8 +763,10 @@ class PickerTTYTest(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertNotIn('model id is invalid', result.stderr)
         self.assertIn('demo: picker-beta', result.stdout, result.stdout + result.stderr)
-        runs = self.tmp / 'home' / 'local-sh-runs'
-        self.assertEqual(len(runs.read_text().splitlines()), 1, result.stdout + result.stderr)
+        # local.sh cannot print: its shell lines are refused as a whole, named
+        # on stderr, so the answer on stdout is the only thing a caller parses.
+        self.assertIn('is not a NAME=value line', result.stderr)
+        self.assertFalse((self.tmp / 'home' / 'local-sh-runs').exists())
 
     def test_headless_picker_refuses_by_name_and_takes_no_answer(self):
         # GH-725: with no terminal the picker is not offered at all — the
@@ -778,13 +788,11 @@ class PickerTTYTest(unittest.TestCase):
         self.assertNotEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertIn('needs a terminal', result.stderr, result.stdout + result.stderr)
         self.assertNotIn('model id is invalid', result.stderr)
-        # No pick was taken: a caller parsing stdout gets no model id, only the
-        # local.sh noise this checkout prints on every command.
+        # No pick was taken: a caller parsing stdout gets no model id, and
+        # local.sh's shell lines are refused (named on stderr), never run.
         self.assertNotIn('picker-beta', result.stdout, result.stdout + result.stderr)
-        # The refusal did not cost the prelaunch hook its once-only contract:
-        # the launching shell sources local.sh exactly once, as it always did.
-        runs = self.tmp / 'home' / 'local-sh-runs'
-        self.assertEqual(len(runs.read_text().splitlines()), 1, result.stdout + result.stderr)
+        self.assertIn('is not a NAME=value line', result.stderr)
+        self.assertFalse((self.tmp / 'home' / 'local-sh-runs').exists())
 
     def test_models_names_a_rejected_key_and_keeps_the_network_for_silence(self):
         self.profile()

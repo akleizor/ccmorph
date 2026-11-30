@@ -29,7 +29,7 @@ def run(home, state, verb, input=""):
                http_proxy='http://127.0.0.1:1', https_proxy='http://127.0.0.1:1')
     env.pop('NO_PROXY', None)
     env.pop('no_proxy', None)
-    return subprocess.run(["zsh", "-fc", f'. "$1"; ccmorph {verb}', "_", str(ROOT / "lib/ccmorph.sh")],
+    return subprocess.run(["zsh", "-fc", f'. "$1"; ccmorph {verb}', "_", str(ROOT / "tests/harness/ccmorph.sh")],
                           env=env, input=input, text=True, capture_output=True, timeout=HANG_TIMEOUT)
 
 

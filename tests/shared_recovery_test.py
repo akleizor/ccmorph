@@ -27,7 +27,7 @@ def migrate(tmp_path, name):
            if not k.startswith(("CCMORPH_", "_CCMORPH_", "CLAUDE_", "ANTHROPIC_"))}
     env.update(HOME=str(tmp_path), ZDOTDIR=str(tmp_path),
                CCMORPH_STATE_DIR=str(state), CCMORPH_LIB_DIR=str(ROOT / "lib"))
-    argv = ["zsh", "-fc", '. "$1"; ccmorph _env gw', "_", str(ROOT / "lib/ccmorph.sh")]
+    argv = ["zsh", "-fc", '. "$1"; ccmorph _env gw', "_", str(ROOT / "tests/harness/ccmorph.sh")]
     result = subprocess.run(argv, env=env, text=True, capture_output=True, timeout=HANG_TIMEOUT)
     return result, original, shared
 
@@ -96,7 +96,7 @@ def test_a_profile_with_its_own_agents_directory_launches(tmp_path):
     result = subprocess.run(
         ["zsh", "-fc",
          'source "$1"; ccmorph _env gw >/dev/null', "_",
-         str(ROOT / "lib/ccmorph.sh")],
+         str(ROOT / "tests/harness/ccmorph.sh")],
         env=env, text=True, capture_output=True, timeout=HANG_TIMEOUT)
 
     assert result.returncode == 0, result.stderr
@@ -130,7 +130,7 @@ def provision_agents(tmp_path, build, *, state_link=False, script=None):
     env.update(HOME=str(home), ZDOTDIR=str(home), XDG_CONFIG_HOME=str(home / ".config"),
                CCMORPH_STATE_DIR=str(state), CCMORPH_LIB_DIR=str(ROOT / "lib"))
     script = script or 'source "$1"; ccmorph _env gw >/dev/null'
-    result = subprocess.run(["zsh", "-fc", script, "_", str(ROOT / "lib/ccmorph.sh")],
+    result = subprocess.run(["zsh", "-fc", script, "_", str(ROOT / "tests/harness/ccmorph.sh")],
                             env=env, text=True, capture_output=True, timeout=HANG_TIMEOUT)
     return result, home, profile
 

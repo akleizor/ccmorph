@@ -30,7 +30,7 @@ mkdir -p "$HOME/fakebin" && printf '%s\\n' '#!/bin/sh' '[ "$OFFLINE" = 1 ] && ex
 ccmorph _env demo >/dev/null || exit
 _ccm_project_picker demo https://example.invalid synthetic blocked Test
 '''
-    result = subprocess.run(['zsh', '-fc', script, '_', str(ROOT / 'lib/ccmorph.sh')],
+    result = subprocess.run(['zsh', '-fc', script, '_', str(ROOT / 'tests/harness/ccmorph.sh')],
                             env=env, capture_output=True, text=True, timeout=HANG_TIMEOUT)
     return result, json.loads((home / '.claude.json').read_text()), json.loads((home / 'settings.json').read_text())
 
@@ -111,7 +111,7 @@ ccmorph models demo
     # The two pickers need a terminal (#725); stdin is a pty and stdout/stderr
     # stay pipes, so the listing lines below are still read apart from the rest.
     with stdin_a_terminal() as tty:
-        r = subprocess.run(['zsh', '-fc', script, '_', str(ROOT / 'lib/ccmorph.sh')],
+        r = subprocess.run(['zsh', '-fc', script, '_', str(ROOT / 'tests/harness/ccmorph.sh')],
                            env=env, stdin=tty, text=True, capture_output=True, timeout=HANG_TIMEOUT)
     assert r.returncode == 0, r.stderr
     # The fzf fixture returns every input line; picker functions return its first ID.
@@ -120,19 +120,19 @@ ccmorph models demo
     assert set(catalogue) == set(ids)
     filtered = subprocess.run(
         ['zsh', '-fc', 'source "$1"; ccmorph models demo --filtered',
-         '_', str(ROOT / 'lib/ccmorph.sh')],
+         '_', str(ROOT / 'tests/harness/ccmorph.sh')],
         env=env, text=True, capture_output=True, timeout=HANG_TIMEOUT)
     assert filtered.returncode == 0, filtered.stderr
     assert {line.split('\t')[0] for line in filtered.stdout.splitlines()} == {'allowed', 'future-model'}
     filtered_json = subprocess.run(
         ['zsh', '-fc', 'source "$1"; ccmorph models demo --filtered-json',
-         '_', str(ROOT / 'lib/ccmorph.sh')],
+         '_', str(ROOT / 'tests/harness/ccmorph.sh')],
         env=env, text=True, capture_output=True, timeout=HANG_TIMEOUT)
     assert filtered_json.returncode == 0, filtered_json.stderr
     assert {row['id'] for row in json.loads(filtered_json.stdout)['data']} == {'allowed', 'future-model'}
     # Both selection surfaces derive the same visible IDs, unlike the raw catalogue.
     r = subprocess.run(['zsh', '-fc', 'source "$1"; ccmorph models demo --filtered',
-                        '_', str(ROOT / 'lib/ccmorph.sh')], env=env, text=True,
+                        '_', str(ROOT / 'tests/harness/ccmorph.sh')], env=env, text=True,
                        capture_output=True, timeout=HANG_TIMEOUT)
     assert r.returncode == 0, r.stderr
     assert {line.split('\t')[0] for line in r.stdout.splitlines()} == set(picker_rows(settings))

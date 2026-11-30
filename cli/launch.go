@@ -186,7 +186,7 @@ func (l *launcher) handoff() []string {
 		"_CCMORPH_CONTEXT_POLICY=" + l.policy, "_CCMORPH_LOG=" + l.logPath}
 }
 
-// defaultPaths fills what no shell handed over, the way lib/ccmorph.sh derives it, so
+// defaultPaths fills what no caller handed over, so
 // the core also runs on its own: state from the one profile-root ladder
 // (paths.ProfileRoot, which carries the account-home fallback and the HOME
 // re-export #138 put there), code beside this executable (libexec/ccmorph-core,
@@ -220,11 +220,8 @@ func (l *launcher) defaultPaths() {
 	if l.profileDirs == "" {
 		l.profileDirs = filepath.Join(l.dir, "profiles")
 	}
-	if l.version == "" { // lib/ccmorph.sh is the one place the version is written
-		b, _ := os.ReadFile(filepath.Join(l.libDir, "ccmorph.sh"))
-		if _, v, ok := strings.Cut(string(b), "\n_CCMORPH_VERSION=\""); ok {
-			l.version, _, _ = strings.Cut(v, "\"")
-		}
+	if l.version == "" { // cli.Version is the one place the version is written
+		l.version = Version
 	}
 	if l.policy == "" {
 		if l.policy = os.Getenv("CCMORPH_CONTEXT_POLICY"); l.policy == "" {

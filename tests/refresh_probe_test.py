@@ -191,7 +191,7 @@ class DiscoveryHTTP(unittest.TestCase):
     _route_stop)
       unfunction ccmorph
       export CCMORPH_LIB_DIR="{repo}/lib"
-      source "{repo}/lib/ccmorph.sh" && ccmorph _route_stop "$2"
+      source "{repo}/tests/harness/ccmorph.sh" && ccmorph _route_stop "$2"
       ;;
   esac
 }}

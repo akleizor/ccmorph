@@ -73,9 +73,9 @@ readonly CCMORPH_SOURCE="$REPO_ROOT/tests/core_lib.zsh"
     exit 1
   }
 }
-# The library text: the loader plus every module split out of it. Not the UI
-# module, which was never part of it. Text checks read all of it.
-typeset -a _ccmorph_library=("$REPO_ROOT/lib/ccmorph.sh" "$REPO_ROOT"/lib/ccmorph-*.zsh(N))
+# The zsh text the suites read: the test harness only. The product ships no
+# zsh library.
+typeset -a _ccmorph_library=("$REPO_ROOT/tests/harness/ccmorph.sh" "$REPO_ROOT"/tests/harness/ccmorph-*.zsh(N))
 readonly -a CCMORPH_LIBRARY=(${_ccmorph_library:#*/lib/ccmorph-ui.zsh})
 readonly ORIGINAL_PATH="$PATH"
 # Where bridgeless_path's mirror dirs live. Captured at suite start because a
@@ -5591,8 +5591,6 @@ test_relay_resume_preserves_dangerous_permission_mode() {
     > "$HOME/bin/claude"
   chmod +x "$HOME/bin/claude"
   source "$CCMORPH_SOURCE"
-  cp "$REPO_ROOT/lib/ccmorph.sh" "$HOME/.config/ccmorph/lib/ccmorph.sh"
-  cp "$REPO_ROOT"/lib/ccmorph-*.zsh "$HOME/.config/ccmorph/lib/"
   printf '%s\n' ': > "$HOME/startup-sourced"' 'exit 99' > "$HOME/.zshrc"
   cp "$HOME/.zshrc" "$HOME/startup-before"
 
@@ -5749,22 +5747,24 @@ printf "%s %s %s\n" "$1" "$2" "$CLAUDE_CONFIG_DIR" > "$HOME/ran"; echo noise' > 
   return $rc
 }
 
-test_local_sh_loads_and_its_exports_take_effect() {
+test_local_sh_belongs_to_the_command_not_the_source() {
   local test_home
   test_home=$(mktemp -d)
   setup_home "$test_home"
 
-  # The load-time seam: a host's gitignored local.sh sets an opt-in variable
-  # before the rest of ccmorph runs. Written BEFORE sourcing so the source
-  # itself is what loads it — not the test reaching in afterward.
+  # local.sh is the command's, read by bin/ccmorph for the process it starts:
+  # sourcing the test harness must not read it, or a shell that sources the
+  # harness once would carry one run's opt-in into the next. The command's own
+  # read is covered in Go (cli/entry_test.go) and end to end by the picker's
+  # unexported-prelaunch case.
   printf '%s\n' 'export CCMORPH_PRELAUNCH="/host/rendered/step"' \
     > "$HOME/.config/ccmorph/local.sh"
 
   unset CCMORPH_PRELAUNCH
   source "$CCMORPH_SOURCE"
 
-  assert_contains "[${CCMORPH_PRELAUNCH:-<unset>}]" "[/host/rendered/step]" \
-    'sourcing ccmorph must load local.sh so its opt-in exports take effect'
+  assert_contains "[${CCMORPH_PRELAUNCH:-<unset>}]" "[<unset>]" \
+    'sourcing the harness must not read local.sh; each ccmorph process does'
   local rc=$?
   unset CCMORPH_PRELAUNCH
   rm -rf "$test_home"
@@ -6047,8 +6047,8 @@ test_every_state_file_is_gitignored() {
     orphaned-profiles/x/y     # profile dir left by a deleted conf
     run/ccmorph-session-env.abc   # launch env when TMPDIR is unwritable
     run/ccmorph-private.abc       # the private session's view, same fallback root (#140)
-    ccmorph.sh.bak-20260713  # hand-made copy of the runtime, mode 0600
-    ccmorph.sh.orig          # a merge/patch leftover of the same
+    version.go.bak-20260713  # hand-made copy of a source file, mode 0600
+    version.go.orig          # a merge/patch leftover of the same
     dist/ccmorph-v1.0.0.tar.gz   # release artifact
     .verify/20260101T000000Z/launch.json  # verify-ccmorph evidence
     .pi/tasks/session/result.output  # local background-check evidence
@@ -6065,100 +6065,13 @@ test_every_state_file_is_gitignored() {
   # change could silently stop shipping it. The modules are derived from the same
   # glob install.sh enumerates — a name listed here by hand is a name a later
   # module can be forgotten from, which is the drift this whole split is about.
-  local -a shipped=(ccmorph claude ccmorph.sh install.sh "$REPO_ROOT"/lib/ccmorph-*.zsh(N:t))
+  local -a shipped=(bin/ccmorph install.sh tests/harness/ccmorph.sh cli/version.go)
   for f in "${shipped[@]}"; do
     if git -C "$REPO_ROOT" check-ignore -q --no-index "$f"; then
       print -u2 -- "FAIL: shipped component '$f' is gitignored"
       rc=1
     fi
   done
-  return $rc
-}
-
-test_every_module_is_sourced_once_and_defines_its_own_functions() {
-  # Now that the module set is derived everywhere else — install.sh enumerates
-  # the glob, publish ships it, this harness sources it — nothing is left that
-  # would notice a module which stops loading. Three such failures are invisible
-  # in the source tree and reach an operator's profile home instead: a module no
-  # loader line names (its functions are simply undefined), a loader line naming
-  # a file that is gone (sourcing dies part-way through the library), and one
-  # function copied into a second module (the later source wins, so the code you
-  # read is not the code that runs). Pin all three here, where the source tree is
-  # in front of us.
-  local rc=0 f m n
-  local loader="$REPO_ROOT/lib/ccmorph.sh" arch="$REPO_ROOT/docs/ARCHITECTURE.md"
-  # The library as the harness already defines it: the loader plus every module
-  # split out of it.
-  local -a files=("${_ccmorph_library[@]}")
-  local -a modules=("$REPO_ROOT"/lib/ccmorph-*.zsh(N:t))
-  if (( ! ${#modules} )); then
-    print -u2 -- 'FAIL: no ccmorph-*.zsh module beside ccmorph.sh — every check here would be vacuous'
-    return 1
-  fi
-
-  # The live loader lines, read once: leading whitespace is allowed, a comment
-  # marker is not, because a commented-out source line leaves the module
-  # unloaded — the very failure this check exists to catch.
-  local -a sourced=(${(@f)$(grep -hoE '^[[:space:]]*source "\$_CCMORPH_LIB_DIR/[^"]+"' "$loader" |
-    sed -E 's|^[[:space:]]*source "\$_CCMORPH_LIB_DIR/||; s|"$||')})
-  sourced=(${sourced:#})
-  (( ${#sourced} )) || {
-    print -u2 -- "FAIL: no live loader source line found in ${loader:t} — every check here would be vacuous"
-    rc=1
-  }
-
-  # Sourced exactly once: twice redefines every function the module owns, and
-  # never means it ships without ever running.
-  for m in "${modules[@]}"; do
-    n=${#${(M)sourced:#$m}}
-    (( n == 1 )) || {
-      print -u2 -- "FAIL: ccmorph.sh sources $m $n time(s) — expected exactly once"
-      rc=1
-    }
-  done
-
-  # Everything the loader sources is really beside it. A stale name here is a
-  # launch that dies mid-library, in the user's own home.
-  for f in "${sourced[@]}"; do
-    [[ -e "$REPO_ROOT/lib/$f" ]] || {
-      print -u2 -- "FAIL: ccmorph.sh sources _CCMORPH_LIB_DIR/$f, which does not exist beside it"
-      rc=1
-    }
-  done
-
-  # And the module map still names every one of them, or the one document that
-  # says what each file is for has silently fallen behind the tree.
-  for m in "${modules[@]}"; do
-    grep -qF "\`$m\`" "$arch" || {
-      print -u2 -- "FAIL: ARCHITECTURE.md does not name $m — the module map is hand-copied again"
-      rc=1
-    }
-  done
-
-  # No top-level function defined in two places: the second source wins, so a
-  # copy-paste between modules is a change nobody can see by reading either file.
-  # Non-emptiness over the WHOLE library is what keeps the extraction honest — a
-  # pattern that stopped matching would let the duplicate check pass on an empty
-  # set. It is deliberately not asked of each file: the split has progressed to
-  # where ccmorph.sh is a loader and defines nothing itself, and every
-  # definition lives in a module, so a per-file form fails on a healthy tree.
-  # Both spellings zsh accepts, `name() {` and `function name {` (with or
-  # without the parentheses): a definition the pattern cannot see is a
-  # duplicate this check would pass over.
-  local defre='^(function +[A-Za-z_][A-Za-z0-9_]* *(\(\))? *\{|[A-Za-z_][A-Za-z0-9_]* *\(\) *\{)'
-  local -a all defs
-  all=("${(@f)$(grep -hEo "$defre" "${files[@]}" |
-    sed -E 's/^function +//; s/[[:space:]]*(\(\))?[[:space:]]*\{$//; s/[[:space:]]*\{$//')}")
-  all=(${all:#})
-  (( ${#all} )) || {
-    print -u2 -- 'FAIL: no top-level function definition found across the library — the duplicate check would be blind to all of it'
-    rc=1
-  }
-  defs=("${(@f)$(printf '%s\n' "${all[@]}" | sort | uniq -d)}")
-  [[ -z "${defs[1]:-}" ]] || {
-    print -u2 -- "FAIL: defined in more than one place: ${(j:, :)defs}"
-    rc=1
-  }
   return $rc
 }
 
@@ -6248,46 +6161,9 @@ test_code_and_state_are_separate_directories() {
   local test_home rc=0
   test_home=${$(mktemp -d):A}   # :A — the runtime resolves symlinks too
 
-  # 1. The library path is DERIVED from where ccmorph.sh actually is, so a copy
-  #    of the runtime uses its own helpers rather than reaching back to a path
-  #    that may hold a different version.
-  mkdir -p "$test_home/prefix/lib" "$test_home/prefix/libexec" "$test_home/state"
-  cp "$REPO_ROOT/lib/ccmorph.sh" "$test_home/prefix/lib/ccmorph.sh"
-  cp "$REPO_ROOT"/lib/ccmorph-*.zsh "$test_home/prefix/lib/"
-  print -r -- 'print "helper-from-prefix"' > "$test_home/prefix/libexec/model-window"
-  chmod +x "$test_home/prefix/libexec/model-window"
-
-  local got
-  got=$(HOME="$test_home" CCMORPH_STATE_DIR="$test_home/state" CCMORPH_LIB_DIR= \
-        zsh -c "unset CCMORPH_LIB_DIR
-                source '$test_home/prefix/lib/ccmorph.sh' >/dev/null 2>&1
-                print -r -- \"\$_CCMORPH_LIB_DIR\"")
-  [[ "$got" == "$test_home/prefix/lib" ]] || {
-    print -u2 -- "FAIL: lib dir must derive from the sourced file, got '$got'"
-    rc=1
-  }
-
-  # 2. State does NOT follow the library — it stays where the state seam says.
-  got=$(HOME="$test_home" CCMORPH_STATE_DIR="$test_home/state" \
-        zsh -c "source '$test_home/prefix/lib/ccmorph.sh' >/dev/null 2>&1
-                print -r -- \"\$_CCMORPH_DIR\"")
-  [[ "$got" == "$test_home/state" ]] || {
-    print -u2 -- "FAIL: state dir must be independent of the library, got '$got'"
-    rc=1
-  }
-
-  # 3. XDG_CONFIG_HOME is honoured. The old hardcoded path ignored it, so a
-  #    machine that sets it had profiles written somewhere its owner never chose.
-  got=$(HOME="$test_home" XDG_CONFIG_HOME="$test_home/xdg" \
-        zsh -c "source '$test_home/prefix/lib/ccmorph.sh' >/dev/null 2>&1
-                print -r -- \"\$_CCMORPH_DIR\"")
-  [[ "$got" == "$test_home/xdg/ccmorph" ]] || {
-    print -u2 -- "FAIL: XDG_CONFIG_HOME must place state, got '$got'"
-    rc=1
-  }
-
   # 4. The resolver reads the registry from state, not from beside
   #    themselves — the bug that only worked while both were one directory.
+  mkdir -p "$test_home/state"
   printf 'type=apikey\ncontext_window.pinned=424242\n' > "$test_home/state/someprofile.conf"
   # Scrubbed exactly as _ccm_model_window scrubs it: rung 1 of the resolver's
   # precedence is an author's env/conf pin, and every ccmorph-launched shell
@@ -12018,7 +11894,7 @@ test_the_command_resolves_its_library_and_forwards_every_argument() {
   test_home=$(mktemp -d)
   out=$(HOME="$test_home" CCMORPH_STATE_DIR="$test_home/state" \
     CCMORPH_LIB_DIR="$REPO_ROOT/lib" "$REPO_ROOT/bin/ccmorph" --version 2>&1) || rc=1
-  assert_contains "$out" "$(grep -m1 '^_CCMORPH_VERSION=' "$REPO_ROOT/lib/ccmorph.sh" | cut -d'"' -f2)" \
+  assert_contains "$out" "$(sed -n 's/^const Version = "\(.*\)"$/\1/p' "$REPO_ROOT/cli/version.go")" \
     'the command must run the core and answer --version' || rc=1
   out=$(HOME="$test_home" CCMORPH_STATE_DIR="$test_home/state" \
     CCMORPH_LIB_DIR="$REPO_ROOT/lib" "$REPO_ROOT/bin/ccmorph" help config 2>&1) || rc=1
@@ -12039,7 +11915,7 @@ test_the_command_reports_a_library_it_cannot_load() {
     print -u2 -- 'an explicit but wrong CCMORPH_LIB_DIR must not fall back silently'
     rc=1
   }
-  assert_contains "$output" 'CCMORPH_LIB_DIR is set but has no readable ccmorph.sh' \
+  assert_contains "$output" "CCMORPH_LIB_DIR is set but is not an install's lib/" \
     'a wrong CCMORPH_LIB_DIR must say so by name' || rc=1
   rm -rf "$test_home"
   return $rc
@@ -12278,8 +12154,6 @@ install_model_window() {
     "exec '$REPO_ROOT/libexec/ccmorph-core' \"\$sub\" \"\$@\"" \
     > "$HOME/.config/ccmorph/libexec/ccmorph-core"
   # A test stub named libexec/model-window shadows the dispatch, so tests that stub it do so after.
-  cp "$REPO_ROOT/lib/ccmorph.sh" "$HOME/.config/ccmorph/lib/ccmorph.sh"
-  cp "$REPO_ROOT"/lib/ccmorph-*.zsh "$HOME/.config/ccmorph/lib/"
   chmod +x "$HOME/.config/ccmorph/libexec/ccmorph-core"
 }
 
@@ -13879,7 +13753,7 @@ run_test test_relay_to_a_wrong_case_name_is_refused_gh_259
 run_test test_relay_settings_preflight_omits_cache_notice_issue_226
 run_test test_relay_provider_preflight_omits_cache_notice_issue_226
 run_test test_prelaunch_runs_configured_step_silently
-run_test test_local_sh_loads_and_its_exports_take_effect
+run_test test_local_sh_belongs_to_the_command_not_the_source
 run_test test_absent_local_sh_is_a_clean_noop
 run_test test_broken_local_sh_does_not_abort_the_source
 run_test test_shipped_surface_never_names_the_transport_product
@@ -13890,7 +13764,6 @@ run_test test_a_failed_migration_is_loud
 run_test test_installers_are_portable_and_leak_nothing
 run_test test_a_renamed_state_file_migrates_itself
 run_test test_every_state_file_is_gitignored
-run_test test_every_module_is_sourced_once_and_defines_its_own_functions
 run_test test_runtime_data_never_looks_like_a_profile
 run_test test_one_models_listing_per_launch_is_shared
 run_test test_code_and_state_are_separate_directories

@@ -163,7 +163,7 @@ def claude_calls(tmp_path):
 
 def zsh(script, env, stdin=subprocess.DEVNULL):
     return subprocess.run(['zsh', '-fc', 'source "$1"\n' + script, '_',
-                           str(Path(env['CCMORPH_LIB_DIR']) / 'ccmorph.sh')],
+                           str(ROOT / 'tests/harness/ccmorph.sh')],
                           env=env, text=True, capture_output=True, timeout=HANG_TIMEOUT, stdin=stdin)
 
 
@@ -350,8 +350,8 @@ def shim_checkout(tmp_path, go_body, codesign_body):
     `codesign` runs `codesign_body` with $last set to the file it signs."""
     checkout = tmp_path / 'checkout'
     (checkout / 'libexec').mkdir(parents=True)
-    (checkout / 'lib').mkdir()
-    (checkout / 'lib/ccmorph.sh').write_text('_CCMORPH_VERSION="0.0.0"\n')
+    (checkout / 'cli').mkdir()
+    (checkout / 'cli/version.go').write_text('package cli\n\nconst Version = "0.0.0"\n')
     shutil.copy2(ROOT / 'Makefile', checkout / 'Makefile')
     stubs = tmp_path / 'stubs'
     stubs.mkdir()
@@ -502,7 +502,7 @@ def test_copied_lib_copies_source_not_the_checkouts_incidental_contents_issue_22
     finally:
         sock.close()
         shutil.rmtree(planted, ignore_errors=True)
-    assert (lib / 'ccmorph.sh').is_file()            # the source itself is copied
+    assert (lib.parent / 'libexec').is_dir()  # the runtime is copied
     assert not (lib.parent / planted.name).exists()  # the planted tool data is not
     # The filing machine's case: a live .codegraph database in the root. Absent
     # elsewhere, where this holds vacuously.

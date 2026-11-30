@@ -35,7 +35,7 @@ jobs:
       - run: sudo apt-get -o Acquire::Retries=3 -o Acquire::http::Timeout=30 update && sudo apt-get install -y zsh
       - name: parse every zsh file
         run: |
-          for f in lib/ccmorph.sh lib/ccmorph-*.zsh install.sh \
+          for f in install.sh tests/harness/ccmorph.sh tests/harness/ccmorph-launch.zsh \
                    tests/ccmorph_test.zsh tests/install_test.zsh; do
             # Bare, not `zsh -n "$f" && echo ok`: under Actions' default
             # bash -e a command followed by && is errexit-exempt, so a
@@ -196,7 +196,7 @@ jobs:
           ./install.sh </dev/null
           # No shell wiring: the startup file must be untouched.
           grep -qF 'ccmorph' "$HOME/.zshrc" && exit 1
-          test -r "$HOME/.config/ccmorph/lib/ccmorph.sh"
+          test -x "$HOME/.config/ccmorph/libexec/ccmorph-core"
           test -x "$HOME/.local/bin/ccmorph"
       - name: the installed ccmorph-core starts
         # The shim prints its listening banner first; it exits on its own once
@@ -226,7 +226,7 @@ jobs:
           cp libexec/ccmorph-core "$RUNNER_TEMP/stage/ccmorph-main/libexec/ccmorph-core-$os-$arch"
           tar -czf "$RUNNER_TEMP/stage/src.tar.gz" -C "$RUNNER_TEMP/stage" ccmorph-main
           CCMORPH_INSTALL_URL="file://$RUNNER_TEMP/stage/src.tar.gz" sh -c "$(cat install.sh)" </dev/null
-          test -r "$HOME/.config/ccmorph/lib/ccmorph.sh"
+          test -x "$HOME/.config/ccmorph/libexec/ccmorph-core"
           test -x "$HOME/.local/bin/ccmorph"
           sh -c 'ccmorph --version'
           test -x "$HOME/.config/ccmorph/libexec/ccmorph-core"

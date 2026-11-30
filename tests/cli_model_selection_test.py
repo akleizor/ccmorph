@@ -28,9 +28,7 @@ import fake_adapter
 from support import HANG_TIMEOUT, helper_cmd, stdin_a_terminal
 
 ROOT = Path(__file__).resolve().parents[1]
-LIB_FILES = ('lib/ccmorph.sh',
-             *sorted(f'lib/{p.name}' for p in (ROOT / 'lib').glob('ccmorph-*.zsh')),
-             'share/window-sources.json', 'share/model-catalogue.json')
+LIB_FILES = ('share/window-sources.json', 'share/model-catalogue.json')
 
 CLAUDE = '''#!/bin/sh
 case "$1" in --help) exit 0 ;; esac

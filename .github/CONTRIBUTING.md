@@ -28,7 +28,7 @@ a smoke test.
 - Every patch ships with a regression test in `tests/` that fails before the
   fix; an untested change does not merge.
 - Never run `install.sh` against a real home; tests use isolated homes.
-- `source lib/ccmorph.sh && _ccm_launch -a <profile> <args>` is a stable entry
+- `source tests/harness/ccmorph.sh && _ccm_launch -a <profile> <args>` is a stable entry
   point that other tools call. The `_ccm_launch -a` cases in
   `tests/ccmorph_test.zsh` guard it and must keep passing unchanged.
 

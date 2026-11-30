@@ -77,9 +77,9 @@
   {
    "id": "version-not-a-number",
    "feature": "help",
-   "file": "lib/ccmorph.sh",
-   "old": "_CCMORPH_VERSION=\"",
-   "new": "_CCMORPH_VERSION=\"dev-",
+   "file": "cli/version.go",
+   "old": "const Version = \"",
+   "new": "const Version = \"dev-",
    "red": [
     "version_is_a_number"
    ]

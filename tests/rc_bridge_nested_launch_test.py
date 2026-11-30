@@ -123,7 +123,7 @@ def test_a_users_own_loopback_proxy_is_kept(box):
 def test_a_profileless_launch_honours_a_route_that_serves_the_advisor(box):
     env = box.session({'CLAUDE_CODE_DISABLE_ADVISOR_TOOL': '0'})
     out = subprocess.run(
-        ['zsh', '-c', 'source "$CCMORPH_LIB_DIR/ccmorph.sh" && _ccm_launch -p ok'],
+        ['zsh', '-c', f'source "{ROOT}/tests/harness/ccmorph.sh" && _ccm_launch -p ok'],
         env=env, input='', capture_output=True, text=True, timeout=HANG_TIMEOUT)
     assert out.returncode == 0, out.stderr
     assert 'DISABLE_ADVISOR=0' in box.log(), (box.log(), out.stderr)
@@ -155,10 +155,9 @@ def test_a_profile_with_its_own_endpoint_is_left_alone(box, tmp_path):
     lib = tmp_path / 'lib'
     lib.mkdir()
     (tmp_path / 'libexec').mkdir()
-    for sub_dir, target in (('lib', lib), ('libexec', tmp_path / 'libexec')):
-        for entry in (ROOT / sub_dir).iterdir():
-            if entry.name != 'ccmorph-core':
-                (target / entry.name).symlink_to(entry)
+    for entry in (ROOT / 'libexec').iterdir():
+        if entry.name != 'ccmorph-core':
+            (tmp_path / 'libexec' / entry.name).symlink_to(entry)
     stub = lib.parent / 'libexec/ccmorph-core'
     stub.write_text('#!/bin/sh\n' + fake_adapter.CORE_DISPATCH + 'echo PORT=1\nsleep 30\n')
     stub.chmod(0o755)
@@ -188,7 +187,7 @@ def test_a_profileless_nested_launch_keeps_the_route_flags(box):
     env.pop('CLAUDE_CODE_DISABLE_ADVISOR_TOOL', None)
     env['CCMORPH_EDGE_ROUTE_ENV'] = 'CLAUDE_CODE_DISABLE_ADVISOR_TOOL=1'
     out = subprocess.run(
-        ['zsh', '-c', 'source "$CCMORPH_LIB_DIR/ccmorph.sh" && _ccm_launch -p ok'],
+        ['zsh', '-c', f'source "{ROOT}/tests/harness/ccmorph.sh" && _ccm_launch -p ok'],
         env=env, input='', capture_output=True, text=True, timeout=HANG_TIMEOUT)
     assert out.returncode == 0, out.stderr
     assert 'DISABLE_ADVISOR=1' in box.log(), (box.log(), out.stderr)
@@ -200,10 +199,9 @@ def _stub_adapter_lib(tmp_path):
     lib = tmp_path / 'lib'
     lib.mkdir()
     (tmp_path / 'libexec').mkdir()
-    for sub_dir, target in (('lib', lib), ('libexec', tmp_path / 'libexec')):
-        for entry in (ROOT / sub_dir).iterdir():
-            if entry.name != 'ccmorph-core':
-                (target / entry.name).symlink_to(entry)
+    for entry in (ROOT / 'libexec').iterdir():
+        if entry.name != 'ccmorph-core':
+            (tmp_path / 'libexec' / entry.name).symlink_to(entry)
     stub = lib.parent / 'libexec/ccmorph-core'
     stub.write_text('#!/bin/sh\n' + fake_adapter.CORE_DISPATCH + 'echo PORT=1\nsleep 30\n')
     stub.chmod(0o755)

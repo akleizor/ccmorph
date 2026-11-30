@@ -200,7 +200,7 @@ def test_the_addon_strips_exactly_the_launchers_backend_list_plus_proxies(tmp_pa
     monkeypatch.setenv('HOME', str(tmp_path))
     monkeypatch.delenv('CCMORPH_STATE_DIR', raising=False)
     rc = _rc()
-    listed = subprocess.run(['zsh', '-c', 'source "$1" && ccmorph _backend_env', 'x', str(ROOT / 'lib/ccmorph.sh')],
+    listed = subprocess.run(['zsh', '-c', 'source "$1" && ccmorph _backend_env', 'x', str(ROOT / 'tests/harness/ccmorph.sh')],
                             capture_output=True, text=True, check=True, timeout=HANG_TIMEOUT).stdout.split()
     assert listed and set(listed) >= set(BACKEND)
     assert set(rc.strip_env()) == set(listed) | set(rc.PROXY_ENV)

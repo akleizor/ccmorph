@@ -17,8 +17,6 @@ mkdir -p "$TMP/state/profiles/demo" "$TMP/home/.agents/runtime/policies"
 print -r -- '{"schemaVersion":1,"autoCompactAtPercent":80}' > "$TMP/home/.agents/runtime/policies/context.json"
 mkdir -p "$TMP/lib" "$TMP/libexec"
 cp "$ROOT/libexec/ccmorph-core" "$TMP/libexec/"
-cp "$ROOT/lib/ccmorph.sh" "$TMP/lib/ccmorph.sh"
-cp "$ROOT"/lib/ccmorph-*.zsh "$TMP/lib/"
 export HOME="$TMP/home" CCMORPH_STATE_DIR="$TMP/state" CCMORPH_LIB_DIR="$TMP/lib"
 readonly CONF="$TMP/state/demo.conf"
 readonly SETTINGS="$TMP/state/profiles/demo/settings.json"
@@ -28,7 +26,7 @@ base_url=https://old.example
 adapter=true
 tag=keep-me' > "$CONF"
 print -r -- '{"model":"old-model","effortLevel":"low","modelSettings":{"custom":{"effortLevel":"high"}},"other":{"keep":true}}' > "$SETTINGS"
-source "$ROOT/lib/ccmorph.sh"
+source "$ROOT/tests/harness/ccmorph.sh"
 
 fail() { print -u2 -- "FAIL: $1"; exit 1; }
 assert_eq() { [[ "$1" == "$2" ]] || fail "$3 (got ${(qqq)1}, expected ${(qqq)2})"; }

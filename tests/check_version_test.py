@@ -55,11 +55,11 @@ def _scratch(changelog, version, main_tag=None, side_tag=None,
     """
     d = tempfile.mkdtemp(prefix="ccmorph-check-version.")
     try:
-        os.mkdir(os.path.join(d, "lib"))
+        os.makedirs(os.path.join(d, "cli"))
         with open(os.path.join(d, "CHANGELOG.md"), "w", encoding="utf-8") as f:
             f.write(changelog)
-        with open(os.path.join(d, "lib", "ccmorph.sh"), "w") as f:
-            f.write('_CCMORPH_VERSION="%s"\n' % version)
+        with open(os.path.join(d, "cli", "version.go"), "w") as f:
+            f.write('package cli\n\nconst Version = "%s"\n' % version)
         _git(d, "init", "-q")
         _git(d, "add", "-A")
         _git(d, "commit", "-qm", "fixture")
@@ -141,9 +141,9 @@ class CheckVersionTest(unittest.TestCase):
     def test_the_real_changelog_names_the_current_version_issue_610(self):
         with open(os.path.join(ROOT, "CHANGELOG.md"), encoding="utf-8") as f:
             text = f.read()
-        with open(os.path.join(ROOT, "lib", "ccmorph.sh"),
+        with open(os.path.join(ROOT, "cli", "version.go"),
                   encoding="utf-8") as f:
-            version = next(l for l in f if l.startswith("_CCMORPH_VERSION="))
+            version = next(l for l in f if l.startswith("const Version = "))
         version = version.split('"')[1]
         rc, out = _run(text, version)
         self.assertEqual(rc, 0, out)
@@ -354,9 +354,9 @@ class ExactRefTest(unittest.TestCase):
     def test_make_help_outside_a_git_repo_prints_no_git_error_issue_928(self):
         d = tempfile.mkdtemp(prefix="ccmorph-check-version.")
         try:
-            os.mkdir(os.path.join(d, "lib"))
-            with open(os.path.join(d, "lib", "ccmorph.sh"), "w") as f:
-                f.write('_CCMORPH_VERSION="0.9.0"\n')
+            os.makedirs(os.path.join(d, "cli"))
+            with open(os.path.join(d, "cli", "version.go"), "w") as f:
+                f.write('package cli\n\nconst Version = "0.9.0"\n')
             rc, out = _make(d, "help")
             self.assertEqual(rc, 0, out)
             self.assertNotIn("fatal", out)
