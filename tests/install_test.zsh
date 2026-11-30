@@ -115,8 +115,11 @@ run_installer() {  # $1 = case dir
   # </dev/null: the installer OFFERS missing optional deps
   # interactively. A test must neither block on that prompt nor let a suite
   # `brew install` anything on the machine running it.
+  # SHELL is pinned: bash (what /bin/sh is on macOS) assigns and exports it
+  # from the passwd entry when unset, which would otherwise hand the installer
+  # the CI runner's own login shell instead of the one this suite models.
   env -i HOME="$1/home" ZDOTDIR="$1/home" PATH="$1/bin:/usr/bin:/bin:/opt/homebrew/bin" \
-    sh "$REPO/install.sh" >"$1/out" 2>&1 </dev/null
+    SHELL=/bin/zsh sh "$REPO/install.sh" >"$1/out" 2>&1 </dev/null
 }
 
 # The download the remote-mode cases (§8, §9) and the self-update cases (§14)
@@ -2023,7 +2026,9 @@ if _own path; then
 path_run() {  # $1 = case, $2 = SHELL value ("" = unset), $3 = uname output ("" = real uname), $4 = ZDOTDIR override ("" = home)
   local d; d=$(fresh_env "$1")
   if [[ -n "$3" ]]; then printf '#!/bin/sh\necho %s\n' "$3" > "$d/bin/uname"; chmod +x "$d/bin/uname"; fi
-  local -a sh_env; [[ -n "$2" ]] && sh_env=(SHELL="$2")
+  # Always an explicit assignment: under bash an unset SHELL is replaced from
+  # the passwd entry, so "no login shell" must be spelled SHELL=.
+  local -a sh_env; sh_env=(SHELL="${2:-}")
   env -i HOME="$d/home" ZDOTDIR="${4:-$d/home}" PATH="$d/bin:/usr/bin:/bin" "${sh_env[@]}" \
     sh "$REPO/install.sh" >"$d/out" 2>&1 </dev/null
   print -r -- "$d"
@@ -2239,7 +2244,7 @@ mkdir -p "$d/src"
 printf '#!/bin/sh\n[ "$1 $2" = "util compinit-runs" ] && exit 2\nexit 0\n' > "$d/src/libexec/ccmorph-core"
 chmod +x "$d/src/libexec/ccmorph-core"
 env -i HOME="$d/home" ZDOTDIR="$d/home" PATH="$d/bin:/usr/bin:/bin:/opt/homebrew/bin" \
-  sh "$d/src/install.sh" > "$d/out" 2>&1 </dev/null; rc=$?
+  SHELL=/bin/zsh sh "$d/src/install.sh" > "$d/out" 2>&1 </dev/null; rc=$?
 (( rc == 0 )) && ok "path: an install whose compinit scan could not run still succeeds" \
   || { fail "path: a failed compinit scan failed the install (rc=$rc)"; cat "$d/out"; }
 grep -qxF "  autoload -Uz compinit && compinit" "$d/out" \

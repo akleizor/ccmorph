@@ -1438,7 +1438,9 @@ CCMORPH_STATE_DIR="$CONFIG_DIR" "$_core_src" model-window --migrate
 # with a message about gateway availability that names neither the update nor
 # the restart (#52). The old copy costs only disk now that lib/ no longer calls
 # it, and no installer ever writes the path again, so it can simply stay.
-rm -f "$CONFIG_DIR"/libexec/{model-window,settings-compose,refresh-model-registry,gateway-shim}
+for _f in model-window settings-compose refresh-model-registry gateway-shim; do
+  rm -f "$CONFIG_DIR/libexec/$_f"
+done
 c_ok "Installed infrastructure to $CONFIG_DIR and the ccmorph command to $BIN_DIR"
 
 # Startup files are user-owned. Older releases may have left a managed block;
