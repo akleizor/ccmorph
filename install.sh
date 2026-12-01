@@ -1341,8 +1341,9 @@ CONFIG_REAL=$REPLY
 # a parse error at exit 1; the rename leaves the running shell its old file. A
 # symlinked DST, dangling or not, keeps its link: the chain is followed and its
 # last target replaced, staged beside it so the rename stays on one filesystem.
-# An existing DST keeps its exact mode; a new one takes SRC's. A failed step
-# leaves no temp file, DST untouched, and fails the install.
+# Copy the existing DST mode, or report that it could not be kept. A new DST
+# takes SRC's mode subject to umask. A failed placement leaves DST untouched
+# and cleans up the staging file.
 _replace() {
   local src="$1" dst="$2" tmp link hops=0 h mode
   while [ -L "$dst" ] && [ "$hops" -lt 40 ]; do
@@ -1356,8 +1357,15 @@ _replace() {
   tmp="$h/.$REPLY.new.$$"
   if cp "$src" "$tmp"; then
     if [ -e "$dst" ]; then
-      mode=$(LC_ALL=C ls -ld -- "$dst" 2>/dev/null | cut -c2-10) || mode=""
-      [ -z "$mode" ] || chmod "$mode" "$tmp" || :
+      # Use octal on both GNU and BSD: it preserves special bits and avoids
+      # chmod interpreting a permission listing as a symbolic mode.
+      mode=$(stat -c '%a' -- "$dst" 2>/dev/null) \
+        || mode=$(stat -f '%Lp' -- "$dst" 2>/dev/null) \
+        || mode=""
+      case $mode in ''|*[!0-7]*) mode="" ;; esac
+      if [ -z "$mode" ] || ! chmod -- "$mode" "$tmp" 2>/dev/null; then
+        c_dim "  could not copy the mode of $dst to the updated file"
+      fi
     fi
     if mv -f "$tmp" "$dst"; then return 0; fi
   fi

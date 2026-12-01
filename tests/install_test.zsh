@@ -37,6 +37,7 @@ typeset -gA _unit_cost=(
   histlink   2   # 5f: shared-history store links and the rm line (#810)
   rmguard    5   # 5g: no printed rm reaches native claude, its chain, plugins or the home (#810)
   rerun      1   # 6
+  updatemode 2   # 6d: an update keeps the placed file's mode
   priorversion 1 # 6b: a core that cannot answer --version falls back to lib/
   spaces      2  # 6c: a $HOME path with a space does not split _secure's argv
   optdeps    2   # 7
@@ -1716,6 +1717,54 @@ env -i HOME="$home/home" ZDOTDIR="$home/home" PATH="$home/bin:/usr/bin:/bin" TMP
 (( rc == 0 )) && grep -qx "ccmorph $new_version" "$home/version" \
   && ok "space home: the installed command runs from the spaced path" \
   || { fail "space home: installed command rc=$rc: $(<"$home/version")"; }
+fi
+
+# --- 6d. an update keeps the mode of the file it replaces --------------------
+if _own updatemode; then
+# Check data files: executables also get +x after placement, which would
+# mix that rule into the mode-preservation assertion.
+d=$(fresh_env updatemode)
+run_installer "$d"; rc=$?
+(( rc == 0 )) || { fail "updatemode install rc=$rc"; cat "$d/out" }
+cfg="$d/home/.config/ccmorph"
+chmod 640 "$cfg/share/model-catalogue.json"
+# Use 0620 rather than 0600 so a plain copy under umask 077 cannot pass.
+chmod 620 "$cfg/share/window-sources.json"
+run_installer "$d"; rc=$?
+(( rc == 0 )) && ok "updatemode: an update over distinctive modes exits 0" \
+  || { fail "updatemode: update rc=$rc"; cat "$d/out" }
+for fmode in "share/model-catalogue.json:rw-r-----" "share/window-sources.json:rw--w----"; do
+  f="${fmode%%:*}"; want="${fmode#*:}"
+  got="$(LC_ALL=C ls -ld -- "$cfg/$f" | cut -c2-10)"
+  [[ "$got" == "$want" ]] \
+    && ok "updatemode: the update kept $f's mode ($want)" \
+    || { fail "updatemode: $f reads $got, want $want — the update replaced the mode"; cat "$d/out"; }
+done
+# A mode copy that fails still lands the file, but SAYS so. A PATH stub chmod
+# refuses only the mode copy (its `chmod -- <mode>` form) and passes the
+# install's own `chmod +x` calls to the real chmod, so only the promise under
+# test degrades.
+d=$(fresh_env updatemode_fail)
+run_installer "$d"; rc=$?
+(( rc == 0 )) || { fail "updatemode-fail install rc=$rc"; cat "$d/out" }
+chmod 640 "$d/home/.config/ccmorph/share/model-catalogue.json"
+command tee "$d/bin/chmod" >/dev/null <<'CHMOD_STUB'
+#!/bin/sh
+if [ "$1" = "--" ]; then
+  printf '%s\n' "chmod: stub refuses the mode copy" >&2
+  exit 1
+fi
+exec /bin/chmod "$@"
+CHMOD_STUB
+chmod +x "$d/bin/chmod"
+run_installer "$d"; rc=$?
+(( rc == 0 )) && ok "updatemode-fail: a refused mode copy does not fail the install" \
+  || { fail "updatemode-fail: refused copy failed the install (rc=$rc)"; cat "$d/out" }
+grep -qF "could not copy the mode of $d/home/.config/ccmorph/share/model-catalogue.json" "$d/out" \
+  && ok "updatemode-fail: the refused mode copy is reported, not swallowed" \
+  || { fail "updatemode-fail: the refused mode copy was silent"; cat "$d/out"; }
+[[ -f "$d/home/.config/ccmorph/share/model-catalogue.json" ]] \
+  && ok "updatemode-fail: the file still lands" || fail "updatemode-fail: the file did not land"
 fi
 
 # --- 7. missing optional deps warn, and never install unattended ------------
