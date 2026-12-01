@@ -21,11 +21,11 @@ removes the feature (see [Boundary](#boundary)).
 
 ## Install
 
-The add-on runs from a ccmorph clone, and only from one: neither of the other install
-routes puts it on disk — Homebrew installs no `addons` folder, and the one-line
-installer unpacks its download into a temporary directory it deletes afterwards. From
-either of those, clone first. This is the clone route of the main README's
-[Install](../../README.md#install) section, plus the add-on's own installer:
+The add-on is installed from a ccmorph clone but does not run from one: neither of the
+other install routes puts it on disk — Homebrew installs no `addons` folder, and the
+one-line installer unpacks its download into a temporary directory it deletes
+afterwards. From either of those, clone first. This is the clone route of the main
+README's [Install](../../README.md#install) section, plus the add-on's own installer:
 
 ```sh
 git clone https://github.com/akleizor/ccmorph && cd ccmorph
@@ -34,9 +34,37 @@ make shim                          # build libexec/ccmorph-core (needs Go)
 addons/remote-control/install.sh   # the add-on: commands on PATH + supervisor LaunchAgent
 ```
 
-`addons/remote-control/install.sh --uninstall` stops the supervisor and removes what
-the installer added. The commands are symlinked into `~/.local/bin` and run from this
-tree, so the clone must stay; `git pull` and `make shim` update the add-on with it.
+The installer copies the two commands, the core you just built and the `share/` runtime
+files into an immutable generation named for its SHA-256 under
+`~/.local/libexec/ccmorph-rc-runtime/`, binds the LaunchAgent to that generation's
+absolute path, and points the commands in `~/.local/bin` through
+`~/.local/libexec/ccmorph-rc-runtime/current`. Day-to-day operation needs no clone:
+`git pull`, a moved clone or a deleted clone cannot reach the running add-on. (It used
+to run straight from the checkout, and an update under a running supervisor swapped the
+files its future children exec'd, then deleted one it still loaded — every session
+handoff of a job that had not restarted failed; issue #1156.)
+
+To update the add-on: `git pull`, `make shim`, then run
+`addons/remote-control/install.sh` again. The reinstall restarts the supervisor, so
+hosted sessions are interrupted (they resume from their rows) — run it when that is
+fine. To ask whether the running job still matches the checkout:
+
+```sh
+addons/remote-control/install.sh --check   # read-only; names the repair when not green
+```
+
+`--check` reads launchd's own report for the running supervisor and compares that
+generation's digest with the checkout's; it is green only for a running generation that
+matches and is intact, and it fails for a stale generation, a stopped or not-loaded
+job, an old checkout-linked install (nothing stamps what such a job loaded, so it is
+unverifiable), or a launchd it cannot read. The clone is needed for these updates and
+checks — never for day-to-day operation.
+
+`addons/remote-control/install.sh --uninstall` stops the supervisor, removes this
+installer's links and its job. Installed generations are kept under
+`~/.local/libexec/ccmorph-rc-runtime/` (a session may still be running from one;
+nothing prunes them), as are `rc-hosts` and all profile state; the install prints where
+they live.
 
 ## First use
 

@@ -117,6 +117,18 @@ from datetime import datetime
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
+# The installed copy (#1156): install.sh stages this script into a digest-named
+# generation under ~/.local/libexec/ccmorph-rc-runtime whose marker says the tree
+# is self-contained -- its core and share data live beside it. That anchor
+# outranks an inherited CCMORPH_LIB_DIR: a checkout override a caller carries
+# must not point an installed session back at the checkout the add-on no longer
+# runs from (the failure that made this: a running supervisor kept naming a
+# checkout file a later commit deleted). Setting it in os.environ carries the
+# same choice to every child. From a direct source invocation the marker is
+# absent and the override rule is unchanged.
+_GEN_ROOT = HERE.parent.parent
+if (_GEN_ROOT / ".ccmorph-rc-runtime").is_file():
+    os.environ["CCMORPH_LIB_DIR"] = str(_GEN_ROOT / "lib")
 # The core that owns the edge rules, found the way this add-on finds every other
 # installed ccmorph file -- and naming a file must not load the launcher (#845: a
 # partial install's reload must survive), which asking a separate program keeps
