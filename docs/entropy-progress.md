@@ -41,10 +41,6 @@ effect are recorded as ADRs in `docs/adr/`.
 1. **Silent refusals:** the router (`readServed`, `profileTier`) and the quota
    warning turn a conf refusal into a default without a word; only a launch
    names it (INTENT 8).
-2. **Keychain restamp:** `KeychainMigrate` fingerprints the route from two
-   strict reads; when only the "before" read is refused (a CR on the
-   `api_key` line), the windows lose their stamp and are discovered again.
-   Nothing else is lost.
 
 ## Pending a maintainer's decision
 

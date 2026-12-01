@@ -5,6 +5,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -787,5 +788,109 @@ func TestKeychainChildHoldsItsOwnItem(t *testing.T) {
 	got, err := profile.KeychainGet(ref)
 	if err != nil || got != secret {
 		t.Fatalf("got %q %v, want %q: the two processes share one item", got, err, secret)
+	}
+}
+
+// GH-1163: the restamp's after-fields are derived from the parsed before-fields
+// with the migrated keys set to their refs — no second read stands between the
+// write and Restamp, so no refused read can hand Restamp the empty route and
+// silently rebind the profile's discovered windows, paid for by probes, away
+// from the real one. The record must end bound to exactly the fingerprint the
+// next strict read computes for the conf as written.
+func TestKeychainMigrateRestampsTheDiscoveredRecordToTheNewRoute(t *testing.T) {
+	stubSecurity(t)
+	dir := t.TempDir()
+	name := "stamp1163"
+	conf := filepath.Join(dir, name+".conf")
+	text := "type=apikey\nbase_url=https://route.test\napi_key=sk-plain-1163\ntoken=tk-plain-1163\n"
+	if err := os.WriteFile(conf, []byte(text), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	_, before, err := ctxwindow.ReadConf(conf)
+	if err != nil {
+		t.Fatal(err)
+	}
+	record := ctxwindow.DiscoveredPath(conf)
+	if err := os.MkdirAll(filepath.Dir(record), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	seed := `{"route":"` + ctxwindow.RouteFingerprint(before) + `","models":{"paid-for-model":123456}}` + "\n"
+	if err := os.WriteFile(record, []byte(seed), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := keychainWalk(dir); err != nil {
+		t.Fatal(err)
+	}
+	_, fields, err := ctxwindow.ReadConf(conf)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if fields["api_key"] == "sk-plain-1163" || fields["token"] == "tk-plain-1163" {
+		t.Fatalf("the walk did not migrate the conf: %v", fields)
+	}
+	data, err := os.ReadFile(record)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var doc map[string]any
+	if err := json.Unmarshal(data, &doc); err != nil {
+		t.Fatal(err)
+	}
+	if got, want := fmt.Sprint(doc["route"]), ctxwindow.RouteFingerprint(fields); got != want {
+		t.Fatalf("the record names route %s, want the fingerprint the next ReadConf reports (%s); the empty route is %s",
+			got, want, ctxwindow.RouteFingerprint(nil))
+	}
+	if models, ok := doc["models"].(map[string]any); !ok {
+		t.Fatalf("the record lost its models: %s", data)
+	} else if w, ok := models["paid-for-model"].(float64); !ok || w != 123456 {
+		t.Fatalf("the record lost the paid-for window: %s", data)
+	}
+}
+
+// GH-1163: a conf ValidConfs admits but the strict reader refuses — here a CR
+// in a line, which profile.ParseConf refuses on any line — must be named, not
+// silently skipped. Mirrors ctxwindow's
+// TestMigrationSkipsARefusedConfAndMigratesTheRest: the walk's joined error
+// carries a per-conf notice naming the profile and its repair, the rest of the
+// root still migrates, the refused conf's bytes stay untouched, and the launch
+// prints the error through its existing stderr path (cli/run.go).
+func TestKeychainWalkNamesARefusedConfAndMigratesTheRest(t *testing.T) {
+	state := stubSecurity(t)
+	root := t.TempDir()
+	const refused = "type=apikey\r\napi_key=sk-plain-refused"
+	for name, text := range map[string]string{
+		"good":    "type=apikey\napi_key=sk-plain-good",
+		"refused": refused,
+	} {
+		if err := os.WriteFile(filepath.Join(root, name+".conf"), []byte(text), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// The launch migration names this refusal, but rename has no legacy
+	// Keychain reference to report and must not trigger its move warning.
+	refusedConf := filepath.Join(root, "refused.conf")
+	if err := keychainMove(refusedConf, "refused", "", "old"); err != nil {
+		t.Errorf("rename reported a Keychain move failure for a refused plaintext conf: %v", err)
+	}
+	err := keychainWalk(root)
+	if err == nil {
+		t.Fatal("keychainWalk returned nil: the refused conf was skipped without a word")
+	}
+	msg := err.Error()
+	if !strings.Contains(msg, "malformed config for 'refused'") {
+		t.Fatalf("the refused conf is not named: %q", msg)
+	}
+	if !strings.Contains(msg, "ccmorph rm refused") {
+		t.Fatalf("the notice does not name the repair: %q", msg)
+	}
+	// The keychain stored exactly the good conf's key: nothing for the
+	// refused one, and the good one migrated despite its sibling.
+	goodRef := savedLoginRef(t, filepath.Join(root, "good.conf"), "good")
+	if stored := fakeSecurityStored(t, state); len(stored) != 1 ||
+		stored[strings.TrimPrefix(goodRef, "keychain:")] != "sk-plain-good" {
+		t.Fatalf("the keychain stored %v, want exactly good's api_key", stored)
+	}
+	if data, err := os.ReadFile(filepath.Join(root, "refused.conf")); err != nil || string(data) != refused {
+		t.Fatalf("the refused conf was rewritten: %q (%v)", data, err)
 	}
 }
