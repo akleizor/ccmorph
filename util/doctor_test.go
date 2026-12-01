@@ -180,6 +180,23 @@ func TestRunningAdapterMatchesArgvAcrossSpaces(t *testing.T) {
 	}
 }
 
+// ps truncates its command column to COLUMNS whenever the reader exports it —
+// a terminal's width reaches ccmorph's child as an environment variable, and
+// the pytest host exports 80. An adapter whose exec path is longer than that
+// then names no profile in the table, and doctor reads a live session as none.
+// The read must ask ps for unlimited width: COLUMNS=80 and a command line past
+// it must still match.
+func TestRunningAdapterReadsPastACallerWidthLimit(t *testing.T) {
+	t.Setenv("COLUMNS", "80")
+	profile := "rw" + strconv.Itoa(os.Getpid())
+	long := filepath.Join(t.TempDir(), strings.Repeat("d", 70), "ccmorph-core")
+	cmd := holdProc(t, os.Args[0], BridgeFiles(t.TempDir(), "p")[2], long, "adapter", profile)
+	want := fmt.Sprintf("%d\t%d:shim", cmd.Process.Pid, cmd.Process.Pid)
+	if got := runningAdapter(profile); got != want {
+		t.Fatalf("got %q, want %q", got, want)
+	}
+}
+
 // A ps that stalls past runningAdapter's one-second bound is work, not only an
 // unanswered question (GH-515): the read runs in a goroutine nothing can join,
 // so the ps that goroutine is in must end with the answer. The fake ps records
