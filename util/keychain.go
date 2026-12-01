@@ -141,20 +141,35 @@ func keychainWalk(state string) error {
 	var errs []error
 	for _, conf := range ValidConfs(state) {
 		name := strings.TrimSuffix(filepath.Base(conf), ".conf")
-		if err := keychainMove(conf, name, path, ""); err != nil {
+		text, before, err := ctxwindow.ReadConf(conf)
+		if err != nil {
+			errs = append(errs, fmt.Errorf("ccmorph: skipping keychain migration for '%s': %w; %s", name, err, profile.Repair(err, name)))
+			continue
+		}
+		if err := keychainMoveFields(conf, name, path, "", text, before); err != nil {
 			errs = append(errs, err)
 		}
 	}
 	return errors.Join(errs...)
 }
 
-// keychainMove stores plain credentials, or converts legacy references from
-// old on rename. New items are create-only and use a fresh account: neither a
-// same-named profile nor a later key replacement can overwrite a live item.
+// keychainMove is the best-effort single-profile path for add and rename.
 func keychainMove(conf, name, path, old string) error {
 	text, before, err := ctxwindow.ReadConf(conf)
 	if err != nil {
-		return nil
+		return nil // a refused read does not establish a legacy item to move
+	}
+	return keychainMoveFields(conf, name, path, old, text, before)
+}
+
+// keychainMoveFields stores plain credentials or converts legacy references
+// from old on rename. New items use fresh, create-only accounts.
+func keychainMoveFields(conf, name, path, old, text string, before map[string]string) error {
+	// Derive the written route from the parsed fields and the refs below,
+	// without depending on another read after the write (GH-1163).
+	after := make(map[string]string, len(before))
+	for k, v := range before {
+		after[k] = v
 	}
 	lines := strings.Split(text, "\n")
 	var created, replaced []string
@@ -172,6 +187,7 @@ func keychainMove(conf, name, path, old string) error {
 			continue
 		}
 		secret := value
+		var err error
 		if old != "" {
 			if value != keychainRef(old, key) {
 				continue
@@ -194,6 +210,7 @@ func keychainMove(conf, name, path, old string) error {
 		}
 		created = append(created, ref)
 		lines[i] = key + "=" + ref
+		after[key] = ref
 	}
 	if len(created) == 0 {
 		return nil
@@ -208,7 +225,6 @@ func keychainMove(conf, name, path, old string) error {
 	committed = true
 	// The key is part of the route fingerprint; the same key under a new
 	// spelling must not orphan the profile's discovered windows.
-	_, after, _ := ctxwindow.ReadConf(conf)
 	ctxwindow.Restamp(conf, ctxwindow.RouteFingerprint(before), ctxwindow.RouteFingerprint(after))
 	for _, ref := range replaced {
 		deleteKeychainItem(ref, "")
