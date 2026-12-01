@@ -368,6 +368,9 @@ def session_env(base, route_env: dict, route_models: bool) -> dict:
     # `tier.<alias>=<model>` in rc-hosts): forwarding an alias the route cannot serve is
     # the caller's call, and it names the alias explicitly.
     env = {k: v for k, v in base.items() if k not in strip_env()}
+    # This anchor belongs to RC's helpers, not to ccmorph commands nested in Claude.
+    if (_GEN_ROOT / ".ccmorph-rc-runtime").is_file() and env.get("CCMORPH_LIB_DIR") == str(_GEN_ROOT / "lib"):
+        env.pop("CCMORPH_LIB_DIR")
     env.update({k: route_env[k] for k in ROUTE_ENV if k in route_env})
     # Message threads: on a first-party login Claude Code may send only the newest
     # turn plus `thread: continue`, trusting Anthropic's server to hold the rest. A
@@ -1341,7 +1344,7 @@ def main(argv: list[str]) -> None:
                NO_PROXY="localhost,127.0.0.1,::1",
                NODE_EXTRA_CA_CERTS=str(ca))
     # ccmorph's own plugin and, while it is on, the router's: the core owns the rule.
-    env["CLAUDE_CODE_PLUGIN_DIRS"] = plugin_dirs(env)
+    env["CLAUDE_CODE_PLUGIN_DIRS"] = plugin_dirs({**env, "CCMORPH_LIB_DIR": str(LIB_DIR)})
     seed_trust(account_dir, os.getcwd())
     print(f"ccmorph-rc: Remote Control as '{account}', inference via '{route}' ({upstream})",
           file=sys.stderr)

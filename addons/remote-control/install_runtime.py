@@ -486,25 +486,28 @@ def parse_launchd_report(out: str) -> "tuple[int, list[str]]":
     supervisor, and --check never guesses."""
     pid = None
     args = []
-    in_args = False
+    args_indent = None
+    closed_args = False
     for line in out.splitlines():
         stripped = line.strip()
-        if pid is None:
+        if args_indent is not None and not closed_args:
+            if line == args_indent + "}":
+                closed_args = True
+            elif line.startswith(args_indent + "\t") and stripped:
+                indexed = re.match(r"^\d+\s*=\s*(.+)$", stripped)
+                args.append(indexed.group(1) if indexed else stripped)
+            else:
+                raise ValueError("the `arguments` block has no matching close")
+        elif stripped == "arguments = {" and not closed_args:
+            args_indent = line[:len(line) - len(line.lstrip("\t"))]
+        elif pid is None:
             m = re.match(r"^pid = (\d+)$", stripped)
             if m:
                 pid = int(m.group(1))
-                continue
-        if in_args:
-            if stripped == "}":
-                in_args = False
-                continue
-            args.append(stripped)
-        elif re.match(r"^arguments = \{$", stripped):
-            in_args = True
     if pid is None:
         raise ValueError("the report names no `pid`")
-    if not in_args and not args and re.search(r"^arguments = \{$", out, re.M) is None:
-        raise ValueError("the report has no `arguments` block")
+    if not closed_args:
+        raise ValueError("the report has no complete `arguments` block")
     return pid, args
 
 
@@ -533,8 +536,7 @@ def do_check() -> int:
         print("check: could not verify: launchctl printed a report without "
               "an answer ({})".format(e), file=sys.stderr)
         return 1
-    tcc = tcc_launcher()
-    if tcc and args and args[0] == str(tcc):
+    if len(args) >= 2 and Path(args[0]).name == "tcc-host":
         args = args[1:]
     if not args:
         print("check: could not verify: the job's arguments name no supervisor",

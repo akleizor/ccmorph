@@ -492,6 +492,31 @@ def test_check_is_green_only_for_the_running_matching_generation(tmp_path):
     assert [c.split()[0] for c in launchd_calls(home)] == ["print", "bootstrap", "print", "print"]
 
 
+@pytest.mark.parametrize("indexed", [False, True])
+def test_check_reads_wrapped_arguments_even_after_the_wrapper_is_removed(tmp_path, indexed):
+    checkout, home, state, gen = installed(tmp_path, tag="with {braces}")
+    supervisor = gen / "addons/remote-control/ccmorph-rc-hosts"
+    wrapper = home / ".local/libexec/tcc-host"
+    assert not wrapper.exists()  # launchd remembers the wrapper even if the file is gone
+    status = report(supervisor, tcc=str(wrapper))
+    if indexed:
+        status = status.replace(f"\t\t{wrapper}", f"\t\t0 = {wrapper}")
+        status = status.replace(f"\t\t{supervisor}", f"\t\t1 = {supervisor}")
+    set_state(home, status)
+    done = run_installer(checkout, home, state, ["--check"])
+    assert done.returncode == 0, done.stdout + done.stderr
+    assert "fresh" in done.stdout
+
+
+def test_check_rejects_arguments_without_a_matching_close(tmp_path):
+    checkout, home, state, gen = installed(tmp_path)
+    supervisor = gen / "addons/remote-control/ccmorph-rc-hosts"
+    status = report(supervisor).replace("\n\t}\n", "\n\t\t}\n")
+    set_state(home, status)
+    done = run_installer(checkout, home, state, ["--check"])
+    assert done.returncode != 0 and "could not verify" in done.stderr
+
+
 def test_check_fails_for_each_way_the_running_code_can_lag(tmp_path):
     cases = []
 
@@ -613,7 +638,9 @@ def test_a_reconnect_handoff_on_the_installed_generation_starts_its_child(tmp_pa
                       "import sys, os, json\n"
                       "json.dump({'argv': sys.argv[1:],\n"
                       "            'config': os.environ.get('CLAUDE_CONFIG_DIR'),\n"
-                      "            'proxy': os.environ.get('HTTPS_PROXY')},\n"
+                      "            'proxy': os.environ.get('HTTPS_PROXY'),\n"
+                      "            'lib': os.environ.get('CCMORPH_LIB_DIR'),\n"
+                      "            'plugins': os.environ.get('CLAUDE_CODE_PLUGIN_DIRS')},\n"
                       "          open(os.environ['CHILD_FILE'], 'w'))\n")
     claude.chmod(0o755)
 
@@ -693,6 +720,8 @@ def test_a_reconnect_handoff_on_the_installed_generation_starts_its_child(tmp_pa
         assert seen["argv"] == ["remote-control", "--session-id", "cse_01BACK"]
         assert seen["config"] == str(account_dir)
         assert seen["proxy"] == f"http://127.0.0.1:{listener.getsockname()[1]}"
+        assert seen["lib"] is None
+        assert seen["plugins"] == str(gen / "share/claude-plugin")
 
         # an unknown account names its problem and starts no child.
         child.unlink()
