@@ -285,8 +285,3 @@ func sessionTarget(sessions, session string) string {
 func isFirstPartyHost(host string) bool {
 	return strings.EqualFold(strings.TrimSuffix(host, "."), anthropicHost)
 }
-
-// isEventUpload is whether a request is the host's upload of session events.
-func isEventUpload(host, path string) bool {
-	return isFirstPartyHost(host) && eventsPath.MatchString(path)
-}

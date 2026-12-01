@@ -1549,7 +1549,7 @@ func TestCredentialIsNeverForwardedAcrossARedirect(t *testing.T) { // test_crede
 	}))
 	defer bounce.Close()
 
-	if _, err := inventory(bounce.URL, "SECRET-KEY", nil); err == nil {
+	if _, _, err := inventoryListing(bounce.URL, "SECRET-KEY", nil); err == nil {
 		t.Error("a cross-origin redirect was followed")
 	}
 	// A refused redirect reads as a transport error: indeterminate, never cached.
@@ -1575,7 +1575,7 @@ func TestCredentialIsNeverForwardedAcrossARedirect(t *testing.T) { // test_crede
 		jsonReply(w, map[string]any{"data": []any{map[string]any{"id": "same-origin-ok"}}})
 	}))
 	defer same.Close()
-	if ids, err := inventory(same.URL, "k", nil); err != nil || !reflect.DeepEqual(ids, []string{"same-origin-ok"}) {
+	if _, ids, err := inventoryListing(same.URL, "k", nil); err != nil || !reflect.DeepEqual(ids, []string{"same-origin-ok"}) {
 		t.Fatalf("same-origin redirect: %v %v", ids, err)
 	}
 }
@@ -1934,7 +1934,7 @@ func TestLoopbackInventoryBypassesAmbientProxy(t *testing.T) { // InventoryLoopb
 	proxy, hits := decoy(t)
 	t.Setenv("http_proxy", proxy)
 	t.Setenv("HTTP_PROXY", proxy)
-	ids, err := inventory(inventoryFixture(t), "k", loopback)
+	_, ids, err := inventoryListing(inventoryFixture(t), "k", loopback)
 	if err != nil || !reflect.DeepEqual(ids, []string{"m1"}) || hits() != 0 {
 		t.Fatalf("ids %v err %v proxy hits %d", ids, err, hits())
 	}
@@ -1948,13 +1948,11 @@ func TestEnsureConfigPollBypassesAmbientProxy(t *testing.T) { // InventoryLoopba
 	conf := filepath.Join(t.TempDir(), "config.yaml")
 	writeFile(t, conf, "old", 0o600)
 	up, key := "http://gateway.invalid", "k"
-	realInventory := inventory
 	swap(t, &inventoryFn, func(b, k string, c *http.Client) ([]any, []string, error) {
 		if b == up {
 			return nil, []string{"m1"}, nil
 		}
-		ids, err := realInventory(b, k, c)
-		return nil, ids, err
+		return inventoryListing(b, k, c)
 	})
 	swap(t, &classifyFn, func(_, _, _, _ string, _ bool) ([]Row, error) { return nil, nil })
 	port, _ := strconv.Atoi(translator[strings.LastIndex(translator, ":")+1:])
@@ -1985,7 +1983,7 @@ func TestLoopbackInventoryRefusesCrossOriginRedirect(t *testing.T) { // Inventor
 		http.Redirect(w, r, other.URL+"/v1/models", http.StatusFound)
 	}))
 	defer redir.Close()
-	if _, err := inventory(redir.URL, "k", loopback); err == nil {
+	if _, _, err := inventoryListing(redir.URL, "k", loopback); err == nil {
 		t.Error("LOOPBACK followed a cross-origin redirect")
 	}
 	mu.Lock()

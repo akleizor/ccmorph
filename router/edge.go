@@ -87,9 +87,6 @@ func edgeWord(profile string, deadline time.Time) (string, bool) {
 	return profile, true
 }
 
-// promptKey names a pending pick: agentproxy.PromptKey.
-func promptKey(prompt string) string { return agentproxy.PromptKey(prompt) }
-
 func edgeAgents() string { return filepath.Join(rcBridge(), "agents") }
 
 // leavePick leaves the pick for the agent whose prompt this is, in its session's

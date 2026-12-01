@@ -381,19 +381,6 @@ func isInference(path string) bool {
 	return path == "/v1/messages" || strings.HasPrefix(path, "/v1/messages/")
 }
 
-// isLoopbackHost reports whether a request target (a bare host, as
-// url.URL.Hostname gives it) names this machine. The adapters ccmorph
-// starts for picked profiles are served on loopback, and the session's
-// upstream proxy cannot serve them: a real proxy refuses the absolute URI
-// or resolves it against its own host, so those dial direct.
-func isLoopbackHost(host string) bool {
-	if strings.EqualFold(strings.TrimSuffix(host, "."), "localhost") {
-		return true
-	}
-	ip := net.ParseIP(host)
-	return ip != nil && ip.IsLoopback()
-}
-
 // connect answers CONNECT: api.anthropic.com is served here over TLS with the
 // CA's certificate; any other host is a tunnel whose bytes are never read.
 func (p *Proxy) connect(w http.ResponseWriter, r *http.Request) {

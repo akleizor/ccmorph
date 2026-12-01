@@ -265,12 +265,6 @@ func inventoryListing(base, key string, c *http.Client) ([]any, []string, error)
 	return data, listedModels(data, true), nil
 }
 
-// inventory lists the usable chat model ids.
-func inventory(base, key string, c *http.Client) ([]string, error) {
-	_, ids, err := inventoryListing(base, key, c)
-	return ids, err
-}
-
 // truthy is Python truthiness for decoded JSON. It is not ordjson.Truthy: this
 // package decodes with encoding/json, so numbers are float64 and objects
 // map[string]any rather than json.Number and *ordjson.Obj.
