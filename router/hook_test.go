@@ -208,10 +208,10 @@ func TestAHookPathQuotaReadNeverRunsTheLiveSweep(t *testing.T) {
 		t.Fatal(err)
 	}
 	if calls != 0 {
-		t.Fatalf("the hook started the live quota sweep %d time(s)", calls)
+		t.Fatalf("kind 16: the hook started the live quota sweep %d time(s) — a cold cache made the hook path run unbounded work it cannot finish inside its deadline; fix: keep the hook cached-only even when no snapshot exists, and answer the missing reading without sweeping", calls)
 	}
 	if notes := strings.Join(d.Notes, "\n"); !strings.Contains(notes, "no stored quota reading") {
-		t.Fatalf("the missing reading is not named in the notes: %v", d.Notes)
+		t.Fatalf("kind 16: the missing reading is not named in the notes: %v — a cold cache must be answered cached-only, not by a live sweep the hook cannot bound; fix: keep the hook cached-only even when no snapshot exists and name the missing reading", d.Notes)
 	}
 }
 
@@ -382,8 +382,9 @@ func TestPreToolUseDecidesAgainAmongNativeAliasesWhenThePickHasNone(t *testing.T
 // documented as an absolute window under the host's 20 s kill, and Decide
 // stores its deadline as the process's ledger-lock budget, so a second Decide
 // that re-arms it lets the hook run past the kill mid-ledger-write (#873).
-// The assertion reads the stored ledgerDeadline and the value the first route
-// armed, so it pins the arithmetic, not a timing race.
+// The assertion reads the stored ledgerDeadline at the first route's
+// classification and after the fallback, so it pins the arithmetic, not a
+// timing race.
 func TestPreToolUseHandsBothRoutesOneBudget(t *testing.T) {
 	root := hookEnv(t, true)
 	gateProfile(t, root)
@@ -425,14 +426,18 @@ func TestPreToolUseHandsBothRoutesOneBudget(t *testing.T) {
 	if !asked.Load() {
 		t.Fatal("the stub decider never answered: the first route never ran, and the test proves nothing")
 	}
-	got := ledgerDeadline.Load()
-	if windowEnd := time.Unix(0, askedAt.Load()).Add(hookBudget); time.Unix(0, got).After(windowEnd) {
-		t.Fatalf("the ledger deadline %v runs past the hook's start plus hookBudget (%v): the second route re-armed the window the first route started",
-			time.Unix(0, got), windowEnd)
+	first, got := firstArmed.Load(), ledgerDeadline.Load()
+	if first == 0 {
+		t.Fatalf("kind 16: the first route's classification ran with no ledger deadline armed (first %v, final %v) — a deadline only cooperative steps honour does not bound the work; fix: arm one absolute deadline once at the hook's entry and hand it to both Decide calls",
+			time.Unix(0, first), time.Unix(0, got))
 	}
-	if armed := firstArmed.Load(); got != armed {
-		t.Fatalf("the second route re-armed the hook's ledger budget: stored %v, the first route armed %v",
-			time.Unix(0, got), time.Unix(0, armed))
+	if got != first {
+		t.Fatalf("kind 16: the fallback route re-armed the hook's ledger budget (first %v, final %v) — rearming a relative budget for the fallback route extends the ledger-lock wait past the host's hook window, and a hook killed mid-reserve leaves a torn line and no updatedInput, so the Agent call runs on the parent's model; fix: compute one absolute deadline at the hook's entry and pass it to both Decide calls",
+			time.Unix(0, first), time.Unix(0, got))
+	}
+	if windowEnd := time.Unix(0, askedAt.Load()).Add(hookBudget); time.Unix(0, got).After(windowEnd) {
+		t.Fatalf("kind 16: the ledger deadline %v runs past the hook's start plus hookBudget (%v) (first %v, final %v) — rearming a relative budget for the fallback route extends the ledger-lock wait past the host's hook window, and a hook killed mid-write never prints its updatedInput, so the Agent call runs on the parent's model; fix: compute one absolute deadline at the hook's entry and pass it to both Decide calls",
+			time.Unix(0, got), windowEnd, time.Unix(0, first), time.Unix(0, got))
 	}
 }
 

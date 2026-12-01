@@ -442,13 +442,13 @@ func TestHeldProfileLockCannotOutliveTheDeadline(t *testing.T) {
 	case <-time.After(10 * time.Second):
 		syscall.Flock(int(lock.Fd()), syscall.LOCK_UN)
 		<-done
-		t.Fatal("the registry run outlived its 0.5s deadline behind a held lock")
+		t.Fatal("kind 16: the registry run outlived its 0.5s deadline behind a held lock — a blocking profile lock waits past the deadline the caller honours only between steps; fix: pass the probe's context into the nonblocking lock loop and refuse the save at ctx.Done")
 	}
 	if code != 1 || !strings.Contains(errb.String(), "Save deadline reached") {
-		t.Fatalf("code %d stderr %q", code, errb.String())
+		t.Fatalf("kind 16: code %d stderr %q — a held profile lock must end the save at --deadline with exit 1 and a named deadline, not block or write late; fix: poll the profile lock nonblocking against the probe's context and write nothing after expiry", code, errb.String())
 	}
 	if _, fields, _ := ReadConf(filepath.Join(dir, "gw.conf")); fields["context_discovered"] != "" {
-		t.Fatal("a value was written past the deadline")
+		t.Fatal("kind 16: a value was written past the deadline — the lock wait outlived --deadline and the save still ran; fix: cancel the nonblocking lock loop at ctx.Done and skip the write once the deadline has passed")
 	}
 }
 
@@ -1758,28 +1758,28 @@ func TestListingStdinGivesUpOnAHeldProfileLockIssue757(t *testing.T) {
 		// goroutine parked in flock, then fail: the deadline was ignored.
 		held.Close()
 		<-done
-		t.Fatal("still waiting on a held profile lock after 3s; the sizing pass ignored its --deadline")
+		t.Fatal("kind 16: still waiting on a held profile lock after 3s; the sizing pass ignored its --deadline — a blocking profile lock outlives the deadline the caller stopped waiting at; fix: pass the sizing context into the nonblocking lock loop and give up at ctx.Done")
 	}
 	if elapsed := time.Since(start); elapsed > 3*time.Second {
-		t.Fatalf("the pass took %v; its --deadline was 2s", elapsed)
+		t.Fatalf("kind 16: the pass took %v; its --deadline was 2s — a blocking profile lock outlived the deadline the pass claims to honour; fix: poll the profile lock nonblocking against the sizing context and return at ctx.Done", elapsed)
 	}
 	if code != 1 {
-		t.Fatalf("exit %d, want 1: a save that timed out writes nothing", code)
+		t.Fatalf("kind 16: exit %d, want 1: a save that timed out writes nothing — the work must obey the same --deadline the caller stops waiting at; fix: refuse the save at ctx.Done instead of writing past expiry", code)
 	}
 	after, err := os.ReadFile(conf)
 	if err != nil {
 		t.Fatal(err)
 	}
 	if string(after) != string(before) {
-		t.Fatalf("a timed-out save rewrote the conf:\nbefore: %q\nafter:  %q", before, after)
+		t.Fatalf("kind 16: a timed-out save rewrote the conf:\nbefore: %q\nafter:  %q — a blocking profile lock let the work run past --deadline; fix: pass the sizing context into the nonblocking lock loop and write nothing after expiry", before, after)
 	}
 	if _, err := os.Stat(DiscoveredPath(conf)); !os.IsNotExist(err) {
-		t.Fatalf("a timed-out save wrote a discovered record: %v", err)
+		t.Fatalf("kind 16: a timed-out save wrote a discovered record: %v — a write after the deadline is the work outliving the caller; fix: refuse at ctx.Done and write nothing once the deadline has passed", err)
 	}
 	// The model the save would have sized is still unknown, which is what
 	// makes the next launch's ListingHasUnsized pass the listing to the sizer.
 	if _, sized := windowsOf("gw")["new"]; sized {
-		t.Fatal("the model must stay unsized, so the next launch retries the sizing pass")
+		t.Fatal("kind 16: the model must stay unsized, so the next launch retries the sizing pass — a save that ran past --deadline recorded work the caller had abandoned; fix: cancel the lock wait at ctx.Done and write nothing after expiry")
 	}
 }
 

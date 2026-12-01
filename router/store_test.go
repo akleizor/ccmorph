@@ -69,11 +69,11 @@ func TestASpentBudgetRefusesTheLedgerWriteEvenWhenTheLockIsFree(t *testing.T) {
 	armLock(time.Now().Add(-time.Millisecond))
 	ran := false
 	if withLock(func() { ran = true }) || ran {
-		t.Fatal("a spent budget still ran the write under a free lock")
+		t.Fatal("kind 16: a spent budget still ran the write under a free lock — checking the budget only when the nonblocking flock fails lets the work outlive the caller's deadline; fix: poll LOCK_EX|LOCK_NB against the same absolute deadline, recheck the budget after every attempt, and refuse even a free lock once it is spent")
 	}
 	ledgerAppend(Row{"id": "late"})
 	if rows := readRows(ledgerPath()); len(rows) != 0 {
-		t.Fatalf("a spent budget wrote %d ledger row(s)", len(rows))
+		t.Fatalf("kind 16: a spent budget wrote %d ledger row(s) — the write ran after the deadline the caller stopped waiting at; fix: recheck the absolute deadline before writing and refuse instead of writing past it", len(rows))
 	}
 }
 
@@ -128,13 +128,13 @@ func TestAHookPathLedgerWriteReturnsWithinTheHooksBudgetWhileAnotherProcessHolds
 	select {
 	case waited = <-returned:
 	case <-time.After(bound + 10*hookBudget): // only a write that never returns at all lands here
-		t.Fatalf("a held ledger.lock never released the hook: still inside PreToolUse %v after its budget started (budget %v, bound %v)", time.Since(wake), hookBudget, bound)
+		t.Fatalf("kind 16: a held ledger.lock never released the hook: still inside PreToolUse %v after its budget started (budget %v, bound %v) — a blocking flock waits past the hook's deadline, so the work outlives the caller that stopped waiting; fix: poll LOCK_EX|LOCK_NB inside the route's budget and refuse the write rather than park", time.Since(wake), hookBudget, bound)
 	}
 	if waited > bound {
-		t.Fatalf("a held ledger.lock kept the hook past its %v budget (returned after %v, bound %v)", hookBudget, waited, bound)
+		t.Fatalf("kind 16: a held ledger.lock kept the hook past its %v budget (returned after %v, bound %v) — a blocking flock outlives the hook's deadline; fix: poll LOCK_EX|LOCK_NB against the same absolute deadline, recheck it after every attempt, and refuse rather than wait past it", hookBudget, waited, bound)
 	}
 	if rows := readRows(ledgerPath()); len(rows) != 0 {
-		t.Fatalf("a refused write left %d ledger row(s)", len(rows))
+		t.Fatalf("kind 16: a refused write left %d ledger row(s) — a spent budget must not write; fix: recheck the absolute deadline before writing and refuse instead of running the write unprotected", len(rows))
 	}
 }
 
@@ -145,9 +145,9 @@ func TestALockThatCannotBeOpenedRefusesTheWriteInsteadOfRunningItUnlocked(t *tes
 	}
 	ran := false
 	if withLock(func() { ran = true }) {
-		t.Fatal("withLock answered success without taking a lock")
+		t.Fatal("kind 16: withLock answered success without taking a lock — a lock file that cannot be opened must refuse the write, not run it unprotected past the caller's deadline; fix: treat an unopenable ledger.lock as the same refusal as an expired budget")
 	}
 	if ran {
-		t.Fatal("withLock ran its write unlocked")
+		t.Fatal("kind 16: withLock ran its write unlocked — the blocking lock could not be taken safely, so the work escaped the deadline that was supposed to bound it; fix: refuse the write when the lock cannot be acquired inside the absolute deadline")
 	}
 }
