@@ -233,12 +233,12 @@ func TestRunningAdapterEndsAPsStalledPastItsBound(t *testing.T) {
 
 	start := time.Now()
 	if got := runningAdapter("stall-" + strconv.Itoa(os.Getpid())); got != "__UNKNOWN__" {
-		t.Fatalf("a stalled ps must be answered __UNKNOWN__, got %q", got)
+		t.Fatalf("kind 16: a stalled ps must be answered __UNKNOWN__, got %q — a timeout around the channel does not stop the actual child, so the work outlives the caller's bound; fix: run every ps pass under the caller's context and cancel it on return", got)
 	}
 	// The ps cannot finish inside the bound, so only the bound can answer: an
 	// answer sooner means the fake never stalled and the check below is empty.
 	if elapsed := time.Since(start); elapsed < 900*time.Millisecond || elapsed > 1500*time.Millisecond {
-		t.Fatalf("a ps stalled past the bound must be answered at it, took %v", elapsed)
+		t.Fatalf("kind 16: a ps stalled past the bound must be answered at it, took %v — a caller-side timeout that leaves the child running is not a deadline the work obeys; fix: pass the caller's context into every ps pass and cancel it on return", elapsed)
 	}
 
 	// The fake names the process the read started; it must not outlive the
@@ -260,7 +260,7 @@ func TestRunningAdapterEndsAPsStalledPastItsBound(t *testing.T) {
 	limit = time.Now().Add(2 * time.Second)
 	for !errors.Is(syscall.Kill(pid, 0), syscall.ESRCH) {
 		if time.Now().After(limit) {
-			t.Fatalf("the stalled ps (pid %d) still runs after runningAdapter returned", pid)
+			t.Fatalf("kind 16: the stalled ps (pid %d) still runs after runningAdapter returned — the caller's bound stopped waiting but the child kept working; fix: run every ps pass under the caller's context and cancel it on return", pid)
 		}
 		time.Sleep(10 * time.Millisecond)
 	}
