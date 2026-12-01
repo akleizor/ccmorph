@@ -37,6 +37,8 @@ typeset -gA _unit_cost=(
   histlink   2   # 5f: shared-history store links and the rm line (#810)
   rmguard    5   # 5g: no printed rm reaches native claude, its chain, plugins or the home (#810)
   rerun      1   # 6
+  priorversion 1 # 6b: a core that cannot answer --version falls back to lib/
+  spaces      2  # 6c: a $HOME path with a space does not split _secure's argv
   optdeps    2   # 7
   remote    12   # 8, incl. the make-dist release build
   windows    1   # 9
@@ -1635,6 +1637,87 @@ grep -qF '# >>> ccmorph >>>' "$d/home/.zshrc" \
   && fail "re-run wired the rc" || ok "re-run leaves the rc alone"
 fi
 
+# --- 6b. a pre-0.5.45 install's version is read from lib/ccmorph.sh ----------
+if _own priorversion; then
+# An install made before the Go port kept the version in lib/ccmorph.sh, and
+# its core predates `--version` — an unknown command: exit 2, nothing on
+# stdout. The fallback must fire on the EMPTY ANSWER, not only on a missing
+# core, or exactly the installs it exists for report a generic in-place run
+# (or, worse, "fresh install") instead of naming both versions.
+d=$(fresh_env priorversion)
+cfg="$d/home/.config/ccmorph"
+mkdir -p "$cfg/libexec" "$cfg/lib"
+printf '#!/bin/sh\nexit 2\n' > "$cfg/libexec/ccmorph-core"
+chmod +x "$cfg/libexec/ccmorph-core"
+printf '_CCMORPH_VERSION="0.5.44"\n' > "$cfg/lib/ccmorph.sh"
+new_version=$(sed -n 's/^const Version = "\(.*\)"$/\1/p' "$REPO/cli/version.go")
+run_installer "$d"; rc=$?
+(( rc == 0 )) && ok "prior version: an update whose core cannot answer --version exits 0" \
+  || { fail "prior version: rc=$rc"; cat "$d/out"; }
+grep -qxF "Updating ccmorph 0.5.44 -> $new_version" "$d/out" \
+  && ok "prior version: the banner names both versions, read from lib/ccmorph.sh" \
+  || { fail "prior version: no cross-version banner (want 'Updating ccmorph 0.5.44 -> $new_version')"; cat "$d/out"; }
+grep -qxF "Done. Updated ccmorph 0.5.44 -> $new_version." "$d/out" \
+  && ok "prior version: the closing report names both versions" \
+  || { fail "prior version: closing report does not name the move"; cat "$d/out"; }
+grep -qiF 'fresh install' "$d/out" && fail "prior version: an old install is reported as fresh" || ok "prior version: not reported as a fresh install"
+
+# A core that DOES answer wins over the file: the stale line must not name the
+# move when the installed core already says what it is.
+d=$(fresh_env priorversion_answer)
+cfg="$d/home/.config/ccmorph"
+mkdir -p "$cfg/libexec" "$cfg/lib"
+printf '#!/bin/sh\necho "ccmorph 0.5.44"\n' > "$cfg/libexec/ccmorph-core"
+chmod +x "$cfg/libexec/ccmorph-core"
+printf '_CCMORPH_VERSION="0.5.30"\n' > "$cfg/lib/ccmorph.sh"
+run_installer "$d"; rc=$?
+(( rc == 0 )) && ok "prior version: an answering core still installs" || { fail "prior version answer: rc=$rc"; cat "$d/out"; }
+grep -qxF "Updating ccmorph 0.5.44 -> $new_version" "$d/out" \
+  && ok "prior version: the core's answer outranks the file" \
+  || { fail "prior version: the stale file overrode the core's answer"; cat "$d/out"; }
+
+# A readable lib file without the version line must not end the install under
+# `set -e` (a no-match grep in an assignment): it just leaves the version empty.
+d=$(fresh_env priorversion_noline)
+cfg="$d/home/.config/ccmorph"
+mkdir -p "$cfg/libexec" "$cfg/lib"
+printf '#!/bin/sh\nexit 2\n' > "$cfg/libexec/ccmorph-core"
+chmod +x "$cfg/libexec/ccmorph-core"
+printf '# a pre-version line library\n' > "$cfg/lib/ccmorph.sh"
+run_installer "$d"; rc=$?
+(( rc == 0 )) && ok "prior version: a version-less lib/ccmorph.sh does not abort the install" \
+  || { fail "prior version no-line: rc=$rc"; cat "$d/out"; }
+fi
+
+# --- 6c. a $HOME path with a space does not split _secure's argv -------------
+if _own spaces; then
+# The release shape (a per-platform core, no plain libexec/ccmorph-core) is the
+# one that runs `_secure` through the PLACED bin/ccmorph, so the command's path
+# carries $HOME. The source tree sits outside the spaced home, so the only
+# space under test is HOME's. A string-built command would split on it into a
+# nonexistent program plus an argument and abort the install mid-run.
+src="$TMP/space-src"
+rm -rf "$src"; mkdir -p "$src"
+(cd "$REPO" && tar --exclude=./.git --exclude=./.claude --exclude=./dist --exclude='./libexec/ccmorph-core*' -cf - .) | tar -xf - -C "$src"
+_rel_os="${$(uname -s):l}"; _rel_arch="$(uname -m)"
+case "$_rel_arch" in x86_64) _rel_arch=amd64 ;; aarch64) _rel_arch=arm64 ;; esac
+cp "$REPO/libexec/ccmorph-core" "$src/libexec/ccmorph-core-$_rel_os-$_rel_arch"
+new_version=$(sed -n 's/^const Version = "\(.*\)"$/\1/p' "$REPO/cli/version.go")
+home="$TMP/space home"
+rm -rf "$home"; mkdir -p "$home/home" "$home/bin" "$home/tmp"
+printf '#!/bin/sh\nexit 0\n' > "$home/bin/claude"; chmod +x "$home/bin/claude"
+env -i HOME="$home/home" ZDOTDIR="$home/home" PATH="$home/bin:/usr/bin:/bin" TMPDIR="$home/tmp" \
+  sh "$src/install.sh" >"$home/out" 2>&1 </dev/null; rc=$?
+(( rc == 0 )) && ok "space home: the install exits 0" || { fail "space home: rc=$rc"; cat "$home/out"; }
+[[ -x "$home/home/.config/ccmorph/libexec/ccmorph-core" && -x "$home/home/.local/bin/ccmorph" ]] \
+  && ok "space home: the core and the command are installed" || fail "space home: the install tree is incomplete"
+# The installed command runs from the spaced path and speaks for itself.
+"$home/home/.local/bin/ccmorph" --version >"$home/version" 2>&1; rc=$?
+(( rc == 0 )) && grep -qx "ccmorph $new_version" "$home/version" \
+  && ok "space home: the installed command runs from the spaced path" \
+  || { fail "space home: installed command rc=$rc: $(<"$home/version")"; }
+fi
+
 # --- 7. missing optional deps warn, and never install unattended ------------
 if _own optdeps; then
 # The offer must degrade to a decline when there is no tty: a piped or CI run
@@ -1837,6 +1920,46 @@ relsetup=$(export LC_ALL=C LANGUAGE=; release_clone "$TMP/relsrc-empty" "$TMP/re
   && [[ "$relsetup" == *'cloned an empty repository'* ]] \
   && ok "release: an empty clone fails release_clone, naming the empty clone" \
   || { fail "release_clone accepted an empty source rc=$rc: $relsetup"; }
+
+# 8.9 the release tarball must stay acceptable to a pre-0.5.45 installer.
+# `ccmorph update` runs the INSTALLED installer with --remote, and a pre-0.5.45
+# installer accepts a download only when lib/ccmorph.sh sits in it (v0.5.44
+# install.sh:37,64). The tree has no lib/, so `make dist` stages the marker;
+# without it every such update dies "not a ccmorph source tree". Run the real
+# v0.5.44 installer from its tag against the tarball just built.
+if [[ -s "$TMP/reldist/ccmorph.tar.gz" ]]; then
+  if tar tzf "$TMP/reldist/ccmorph.tar.gz" | grep -qxF "ccmorph-$reltag/lib/ccmorph.sh"; then
+    ok "mixed-version: make dist stages the lib/ccmorph.sh marker an older installer requires"
+  else
+    fail "mixed-version: the release tree has no lib/ccmorph.sh — every <=0.5.44 update will be refused"
+  fi
+  mkdir -p "$TMP/v0.5.44"
+  if git -C "$REPO" show v0.5.44:install.sh > "$TMP/v0.5.44/install.sh" 2>/dev/null; then
+    d=$(remote_env mixed_version "$TMP/reldist/ccmorph.tar.gz")
+    # The home as a <=0.5.44 install left it: the version in lib/ccmorph.sh, and
+    # a core that predates --version (unknown command: exit 2, empty stdout).
+    mkdir -p "$d/home/.config/ccmorph/libexec" "$d/home/.config/ccmorph/lib"
+    printf '#!/bin/sh\nexit 2\n' > "$d/home/.config/ccmorph/libexec/ccmorph-core"
+    chmod +x "$d/home/.config/ccmorph/libexec/ccmorph-core"
+    git -C "$REPO" show v0.5.44:lib/ccmorph.sh > "$d/home/.config/ccmorph/lib/ccmorph.sh"
+    zsh_bin=$(command -v zsh)
+    env -i HOME="$d/home" ZDOTDIR="$d/home" PATH="$d/bin:/usr/bin:/bin" TMPDIR="$d/tmp" \
+      CCMORPH_INSTALL_URL="file://$TMP/reldist/ccmorph.tar.gz" \
+      "$zsh_bin" "$TMP/v0.5.44/install.sh" --remote >"$d/out" 2>"$d/err" </dev/null; rc=$?
+    (( rc == 0 )) && ok "mixed-version: v0.5.44's installer accepts the release and installs it" \
+      || { fail "mixed-version: v0.5.44 --remote rc=$rc"; cat "$d/out" "$d/err"; }
+    grep -qF 'not a ccmorph source tree' "$d/err" \
+      && fail "mixed-version: the older installer refused the release tree" \
+      || ok "mixed-version: the older installer does not refuse the release tree"
+    [[ -x "$d/home/.local/bin/ccmorph" && -x "$d/home/.config/ccmorph/libexec/ccmorph-core" ]] \
+      && ok "mixed-version: the update leaves a working command and core" \
+      || fail "mixed-version: the update did not install the command and core"
+  else
+    fail "mixed-version: the v0.5.44 tag is not in this clone (git fetch --tags origin)"
+  fi
+else
+  fail "mixed-version: no release tarball to hand the older installer"
+fi
 fi
 
 # --- 9. Windows shells are named and sent to WSL before anything else ----------

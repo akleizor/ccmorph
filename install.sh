@@ -1179,13 +1179,19 @@ c_dim(){ printf '%s\n' "${_ccm_gray:-}$*${_ccm_reset:-}"; }
 # preserved — a re-run that prints "fresh install" over someone's eight live
 # profiles reads as data loss and teaches them never to update again.
 # The version is the core's own answer. An install older than this change kept
-# it in lib/ccmorph.sh, so that line is read when no core answers.
+# it in lib/ccmorph.sh, so that line is read whenever the answer is empty — a
+# missing core, or a core that predates `--version` and exits 2 with nothing on
+# stdout. Testing the ANSWER, not which file exists, is what names a
+# cross-version update instead of an in-place re-run.
 PRIOR_VERSION=""
 if [ -x "$CONFIG_DIR/libexec/ccmorph-core" ]; then
   PRIOR_VERSION="$("$CONFIG_DIR/libexec/ccmorph-core" --version 2>/dev/null)" || PRIOR_VERSION=""
   PRIOR_VERSION="${PRIOR_VERSION#ccmorph }"   # the command's own answer is "ccmorph <v>"
-elif [ -r "$CONFIG_DIR/lib/ccmorph.sh" ]; then
-  PRIOR_VERSION="$(grep -m1 '^_CCMORPH_VERSION=' "$CONFIG_DIR/lib/ccmorph.sh" 2>/dev/null)"
+fi
+if [ -z "$PRIOR_VERSION" ] && [ -r "$CONFIG_DIR/lib/ccmorph.sh" ]; then
+  # `|| true`: the file may predate the line, and under `set -e` a no-match grep
+  # in an assignment would end the install instead of leaving the version empty.
+  PRIOR_VERSION="$(grep -m1 '^_CCMORPH_VERSION=' "$CONFIG_DIR/lib/ccmorph.sh" 2>/dev/null || true)"
   PRIOR_VERSION="${PRIOR_VERSION#*=}"
   PRIOR_VERSION=$(printf '%s' "$PRIOR_VERSION" | tr -d '"')
 fi
@@ -1419,12 +1425,20 @@ rm -f "$BIN_DIR/.ccmorph-libdir"
 _secure_lib="$SRC/lib"
 [ -x "$SRC/libexec/ccmorph-core" ] || _secure_lib="$CONFIG_DIR/lib"
 # The command's own front door, as every caller now uses it: bin/ccmorph beside
-# lib/, or the core with the `ccmorph` word a wrapper forwards.
+# lib/, or the core with the `ccmorph` word a wrapper forwards. Its words are
+# passed as separate argv elements (a shell function's "$@"), never built into
+# one string: an unquoted string splits on spaces, so a $HOME with a space
+# would turn the command into a nonexistent path plus an argument and abort the
+# install. POSIX sh has no arrays; "$@" is its argv array.
 _p_h "$_secure_lib"
-_secure_cmd="$REPLY/bin/ccmorph"
-[ -x "$_secure_cmd" ] || _secure_cmd="$REPLY/libexec/ccmorph-core ccmorph"
-CCMORPH_STATE_DIR="$CONFIG_DIR" CCMORPH_LIB_DIR="$_secure_lib" \
-  $_secure_cmd _secure || exit 1
+_secure_run() {
+  CCMORPH_STATE_DIR="$CONFIG_DIR" CCMORPH_LIB_DIR="$_secure_lib" "$@" || exit 1
+}
+if [ -x "$REPLY/bin/ccmorph" ]; then
+  _secure_run "$REPLY/bin/ccmorph" _secure
+else
+  _secure_run "$REPLY/libexec/ccmorph-core" ccmorph _secure
+fi
 # Consolidate legacy context state only after the owning tool is installed.
 # The migration runs the SOURCE binary, not the copy just placed — same bytes,
 # but macOS validates a freshly copied binary's signature on its first exec
