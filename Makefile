@@ -113,12 +113,13 @@ test-go:
 	umask 077 && go test -count=1 ./...
 	NO_PROXY='*' no_proxy='*' go test -count=1 ./... || { echo "red under a hostile proxy env (NO_PROXY='*'): env is a tool too — a test that reads the operator's proxy env is the same failure as a test that sees the operator's bridge binary; fix it with t.Setenv in the test, not by scrubbing this line (#774, REVIEW.md)"; exit 1; }
 	ANTHROPIC_BASE_URL=http://127.0.0.1:1 https_proxy=http://127.0.0.1:1 go test -count=1 ./... || { echo "red under a hostile session env (ANTHROPIC_BASE_URL, https_proxy): env is a tool too — a test that reads the operator's session env is the same failure as a test that sees the operator's bridge binary; fix it with t.Setenv in the test, not by scrubbing this line (#973)"; exit 1; }
-# And the router suite, whose subject resolves tier aliases, once more under
-# the aliases a live ccmorph session carries: the launcher exports
-# ANTHROPIC_DEFAULT_{HAIKU,SONNET,OPUS}_MODEL for every run, so a test whose
-# subject reads them must pin them; a test that skips a pin is red here, not
-# only on the machine that carries the launcher's models.
-	ANTHROPIC_DEFAULT_HAIKU_MODEL=claude-haiku-5-5 ANTHROPIC_DEFAULT_SONNET_MODEL=claude-sonnet-5-5 ANTHROPIC_DEFAULT_OPUS_MODEL=claude-opus-5-5 go test -count=1 ./router/ || { echo "red under the tier env a live ccmorph session carries (ANTHROPIC_DEFAULT_HAIKU/SONNET/OPUS_MODEL): env is a tool too — the launcher exports these for every session, so a test whose subject resolves tier aliases goes red on any machine that launched it; fix it by pinning with t.Setenv in the test every tier env the subject reads, not by scrubbing this line (#1146, REVIEW.md)"; exit 1; }
+# And the whole suite once more under the aliases a live ccmorph session
+# carries: the launcher exports ANTHROPIC_DEFAULT_{HAIKU,SONNET,OPUS}_MODEL
+# for every run, and every package's tests inherit them. Tests stay
+# independent of the machine that runs them: pin with t.Setenv every tier key
+# the subject reads, and pay a stub's first exec before the probe, so a test
+# that would redden on an operator's machine reddens here too.
+	ANTHROPIC_DEFAULT_HAIKU_MODEL=claude-haiku-5-5 ANTHROPIC_DEFAULT_SONNET_MODEL=claude-sonnet-5-5 ANTHROPIC_DEFAULT_OPUS_MODEL=claude-opus-5-5 go test -count=1 ./... || { echo "red under the tier env a live ccmorph session carries (ANTHROPIC_DEFAULT_HAIKU/SONNET/OPUS_MODEL): env is a tool too — the launcher exports these for every session, so every package's tests run on the machine that carries them; fix it by pinning with t.Setenv every tier env the subject reads and by paying a stub's first exec in the test, not by scrubbing this line (#1146, #1155, REVIEW.md)"; exit 1; }
 
 # The Hive's gate on every landing, and what `make test` runs. Each suite works in
 # its own scratch homes and mostly waits on process spawns, so they overlap: 185 s
