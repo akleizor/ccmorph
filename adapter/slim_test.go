@@ -97,7 +97,7 @@ func TestInventorySkipsUnsafeIDs(t *testing.T) { // the inventory half of the sa
 		return []any{map[string]any{"id": "m-evil\"\nport: 1\n"}, map[string]any{"id": "m-evil ok:"}, map[string]any{"id": "m-evil.safe-1"}}
 	})
 	output := captureStdio(t)
-	got, err := inventory(base, "k", http.DefaultClient)
+	_, got, err := inventoryListing(base, "k", http.DefaultClient)
 	if err != nil || len(got) != 1 || got[0] != "m-evil.safe-1" || !strings.Contains(output(), "unsafe characters") {
 		t.Fatal(got, err, output())
 	}

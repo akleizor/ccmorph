@@ -271,7 +271,7 @@ func TestAnInterruptedMoveLeavesEveryRowInOnePlace(t *testing.T) {
 		return old(path)
 	}
 	moveFlatRows()
-	if got := append(flatRowFiles(dir), dayRowFiles(dir, time.Time{}, time.Now())...); len(got) != 2 {
+	if got := append(flatRowFiles(dir), looseDayRows(t, dir, time.Time{}, time.Now())...); len(got) != 2 {
 		t.Fatalf("a row is read from two stores: %v", got)
 	}
 	if _, err := os.Stat(killed); !os.IsNotExist(err) {
@@ -289,7 +289,7 @@ func TestAnInterruptedMoveLeavesEveryRowInOnePlace(t *testing.T) {
 	if _, err := os.Stat(stuck); !os.IsNotExist(err) {
 		t.Fatalf("the re-run did not complete the move: %v", err)
 	}
-	if got := append(flatRowFiles(dir), dayRowFiles(dir, time.Time{}, time.Now())...); len(got) != 2 {
+	if got := append(flatRowFiles(dir), looseDayRows(t, dir, time.Time{}, time.Now())...); len(got) != 2 {
 		t.Fatalf("after the re-run: %v", got)
 	}
 }
@@ -917,6 +917,33 @@ func TestTheReportsModelColumnStripsTheMarkersOtherCase(t *testing.T) {
 	}
 }
 
+// looseDayRows is the test oracle for the store's loose day rows, read
+// through the report's live reader rather than a copy of its rules: every
+// folder paths.DayNames — the store's one day walk, which the report and
+// quota reads take too — lists for the window [since, now] (a zero since
+// reads every day folder) is read by readUsageDay, and each row whose bytes
+// came from a folder file, not the day's hash-bound archive, is named. The
+// walk's window and calendar rule decide the folders; readUsageDay decides
+// which loose files are rows and which — like the atomic writer's in-flight
+// tmp — it never reads. Nothing here filters a second time.
+func looseDayRows(t *testing.T, base string, since, now time.Time) []string {
+	t.Helper()
+	first, last := since.UTC().Format(paths.DayLayout), now.UTC().Format(paths.DayLayout)
+	var out []string
+	for _, name := range paths.DayNames(base, first, last) {
+		rows, err := readUsageDay(filepath.Join(base, name))
+		if err != nil {
+			t.Fatalf("readUsageDay(%s): %v", name, err)
+		}
+		for _, row := range rows {
+			if row.file.archive == "" {
+				out = append(out, filepath.Join(base, name, row.Name))
+			}
+		}
+	}
+	return out
+}
+
 // The store's row files a windowed read takes: the flat rows plus the day
 // folders whose day falls inside it, and nothing else — an older day folder, a
 // newer one, a folder that is no day shard, the atomic writer's in-flight tmp.
@@ -944,8 +971,8 @@ func TestAWindowedReadTakesTheFlatRowsAndTheDayFoldersItTouches(t *testing.T) {
 	if got := flatRowFiles(base); len(got) != 1 || got[0] != flat {
 		t.Fatalf("flatRowFiles = %v, want [%s]", got, flat)
 	}
-	if got := dayRowFiles(base, since, now); len(got) != 1 || got[0] != inWindow {
-		t.Fatalf("dayRowFiles = %v, want [%s]", got, inWindow)
+	if got := looseDayRows(t, base, since, now); len(got) != 1 || got[0] != inWindow {
+		t.Fatalf("looseDayRows = %v, want [%s]", got, inWindow)
 	}
 }
 
@@ -971,9 +998,9 @@ func TestAWindowedReadRulesOutAFolderThatIsNoCalendarDate(t *testing.T) {
 	last := write(filepath.Join("2026-03-01", "b.json"))
 	since := time.Date(2026, 2, 28, 18, 0, 0, 0, time.UTC)
 	now := time.Date(2026, 3, 1, 9, 0, 0, 0, time.UTC)
-	got := dayRowFiles(base, since, now)
+	got := looseDayRows(t, base, since, now)
 	if len(got) != 2 || got[0] != first || got[1] != last {
-		t.Fatalf("dayRowFiles = %v, want [%s %s]", got, first, last)
+		t.Fatalf("looseDayRows = %v, want [%s %s]", got, first, last)
 	}
 }
 

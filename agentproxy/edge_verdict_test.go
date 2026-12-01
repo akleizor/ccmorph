@@ -32,8 +32,12 @@ func TestEveryTurnAnswersWhichUpstreamServedIt(t *testing.T) {
 		{"::1 in another spelling", gw, false, "::1", 54505, "[0:0:0:0:0:0:0:1]:54505", "route     <- 200 /v1/messages asked=gw served-by=[0:0:0:0:0:0:0:1]:54505"},
 		{"no evidence is no match", gw, false, "127.0.0.1", 54505, "", "unverified <- 200 /v1/messages asked=gw served-by=127.0.0.1:54505"},
 	} {
-		if got := verdict(c.es, 200, "/v1/messages", c.firstParty, c.host, c.port, c.dialed); got != c.want {
+		miss, got := judge(c.es, 200, "/v1/messages", c.firstParty, c.host, c.port, c.dialed)
+		if got != c.want {
 			t.Errorf("%s:\n got %q\nwant %q", c.name, got, c.want)
+		}
+		if miss != strings.HasPrefix(c.want, "miss") {
+			t.Errorf("%s: the outcome says miss=%v, the line says %q", c.name, miss, got)
 		}
 	}
 }
@@ -55,7 +59,7 @@ func TestWhichUpstreamServedComparesANamedUpstreamByHost(t *testing.T) {
 		{8443, "gw.example:443"},   // the pick's name, another port
 		{443, "GW.Example.:443"},   // the same name, spelled otherwise
 	} {
-		line := verdict(named, 200, "/v1/messages", false, "gw.example", c.port, c.dialed)
+		_, line := judge(named, 200, "/v1/messages", false, "gw.example", c.port, c.dialed)
 		if !strings.Contains(line, "asked=named served-by="+c.dialed) {
 			t.Errorf("%q does not name the endpoint that answered", line)
 		}

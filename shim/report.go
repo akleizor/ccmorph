@@ -527,31 +527,6 @@ func flatRowFiles(base string) []string {
 	return out
 }
 
-// dayRowFiles is every row file the day folders of the window [since, now]
-// hold — a zero since reads every day folder, for a task read that has no
-// lower bound. A row always sits in a folder at or after its stamp's UTC day
-// — the writer places it there, and the move by an mtime no row's writer
-// lets run before its stamp — so no folder before the window's first day can
-// hold a row the window counts. The folders come from paths.DayNames, the
-// store's one day walk, which quota's month read takes too. Anything else in
-// the store — a folder for another day, a name that is not a day, the atomic
-// writer's in-flight tmp — is not read. The folders, then each folder's
-// files, keep ReadDir's name order, and a day name is fixed-width, so the
-// rows arrive in name order with no sort of the walk's own (#546).
-func dayRowFiles(base string, since, now time.Time) []string {
-	first, last := since.UTC().Format(paths.DayLayout), now.UTC().Format(paths.DayLayout)
-	var out []string
-	for _, name := range paths.DayNames(base, first, last) {
-		sub, _ := os.ReadDir(filepath.Join(base, name))
-		for _, f := range sub {
-			if !f.IsDir() && strings.HasSuffix(f.Name(), ".json") {
-				out = append(out, filepath.Join(base, name, f.Name()))
-			}
-		}
-	}
-	return out
-}
-
 // fileID is the file a row's bytes were read from. The move's two names for
 // one row — its flat name and its day folder's — are hardlinks and share it;
 // two row files never do, whatever bytes they hold.

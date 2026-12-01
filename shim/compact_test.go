@@ -696,7 +696,7 @@ func TestArchivedTranscriptUpdateKeepsOriginalDayAndSpill(t *testing.T) {
 	if !found {
 		t.Fatal("archived transcript row lost")
 	}
-	if got := dayRowFiles(base, time.Time{}, time.Now()); len(got) != 1 || !strings.Contains(got[0], day) {
+	if got := looseDayRows(t, base, time.Time{}, time.Now()); len(got) != 1 || !strings.Contains(got[0], day) {
 		t.Fatalf("cross-day duplicate %v", got)
 	}
 }

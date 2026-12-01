@@ -246,17 +246,22 @@ func TestEventUploadsKeepOnlyWhatThePhoneShows(t *testing.T) {
 	}
 }
 
+// The live rule (Edge.decide): a first-party request whose path the edge's
+// own eventsPath regexp names is the host's upload of session events.
 func TestEventUploadPath(t *testing.T) {
+	isUpload := func(host, path string) bool {
+		return isFirstPartyHost(host) && eventsPath.MatchString(path)
+	}
 	for path, want := range map[string]bool{
 		"/v1/code/sessions/cse_01Ab/worker/events":        true,
 		"/v1/code/sessions/cse_01Ab/worker/events/stream": false,
 		"/v1/code/sessions/cse_01Ab/worker/heartbeat":     false,
 	} {
-		if isEventUpload("api.anthropic.com", path) != want {
+		if isUpload("api.anthropic.com", path) != want {
 			t.Errorf("%s: want %v", path, want)
 		}
 	}
-	if isEventUpload("evil.example", "/v1/code/sessions/a/worker/events") {
+	if isUpload("evil.example", "/v1/code/sessions/a/worker/events") {
 		t.Fatal("another host's upload")
 	}
 }

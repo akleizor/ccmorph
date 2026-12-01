@@ -6,6 +6,7 @@ import (
 	"crypto/x509"
 	"encoding/json"
 	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -14,6 +15,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/akleizor/ccmorph/netroute"
 )
 
 type seen struct {
@@ -269,22 +272,35 @@ func TestALoopbackTargetIsDialedDirectly(t *testing.T) {
 	}
 }
 
-func TestIsLoopbackHost(t *testing.T) {
+// The adapters ccmorph starts for picked profiles are served on loopback,
+// and the session's upstream proxy cannot serve them: a real proxy refuses
+// the absolute URI or resolves it against its own host, so those dial
+// direct. netroute's one resolver answers the question with net/http's own
+// rules (GH-580/#773): the loopback word is the exact lowercase "localhost"
+// or a loopback address — an odd spelling of the name takes the proxy, as
+// net/http itself sends it — while anything that merely reads like a
+// loopback host does not dial direct. Hosts arrive as url.URL.Hostname
+// gives them, and the answer below is netroute's own, pinned from the
+// owner (httpproxy), not from the deleted local predicate.
+func TestLoopbackHostsDialDirect(t *testing.T) {
+	t.Setenv("NO_PROXY", "")
+	t.Setenv("no_proxy", "")
 	for host, want := range map[string]bool{
 		"127.0.0.1":          true,
 		"127.0.0.53":         true,
 		"::1":                true,
 		"localhost":          true,
-		"LOCALHOST":          true,
-		"localhost.":         true,
+		"LOCALHOST":          false, // net/http's word is exact lowercase
+		"localhost.":         false, // and carries no trailing dot
 		"127.0.0.1.evil.com": false,
 		"localhost.evil.com": false,
 		"api.anthropic.com":  false,
 		"10.0.0.8":           false,
 		"":                   false,
 	} {
-		if got := isLoopbackHost(host); got != want {
-			t.Errorf("isLoopbackHost(%q)=%v want %v", host, got, want)
+		u := &url.URL{Scheme: "http", Host: net.JoinHostPort(host, "80")}
+		if got := netroute.Exempt(u); got != want {
+			t.Errorf("netroute.Exempt(%q)=%v want %v", host, got, want)
 		}
 	}
 }

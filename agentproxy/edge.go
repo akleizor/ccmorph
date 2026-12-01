@@ -735,24 +735,19 @@ func sameHost(a, b string) bool {
 	return strings.EqualFold(strings.TrimSuffix(a, "."), strings.TrimSuffix(b, "."))
 }
 
-// verdict is the log line for one turn's reply: requested-vs-served, so the
-// profile the pick set must be the one that replies, and a turn answered by
-// anything else says so, never a quiet success. Anthropic stamps its
-// organization on every response; that is the proof of which upstream
-// answered. A routed call must not carry it; an account call must. A profile
-// the proxy holds no endpoint for falls back to the edge's route, and the reply
-// is then the route's, not the pick's: a miss, with the fallback's own warning
-// above it. dialed is the address the answering connection was dialled for,
-// "" when there is none to read (the turn left through the session's own
-// proxy): a routed turn is then "unverified", never a match.
-func verdict(es *edgeState, status int, path string, firstParty bool, host string, port int, dialed string) string {
-	_, line := judge(es, status, path, firstParty, host, port, dialed)
-	return line
-}
-
-// judge is verdict with its decision: whether the turn was a miss (served by
-// anything but the endpoint its pick chose) and the line that says so. The
-// outcome record counts the decision, never the line's words (GH-977).
+// judge answers one turn's reply: whether the turn was a miss (served by
+// anything but the endpoint its pick chose) and the log line that says so.
+// The line is requested-vs-served, so the profile the pick set must be the
+// one that replies, and a turn answered by anything else says so, never a
+// quiet success. Anthropic stamps its organization on every response; that is
+// the proof of which upstream answered. A routed call must not carry it; an
+// account call must. A profile the proxy holds no endpoint for falls back to
+// the edge's route, and the reply is then the route's, not the pick's: a miss,
+// with the fallback's own warning above it. dialed is the address the
+// answering connection was dialled for, "" when there is none to read (the
+// turn left through the session's own proxy): a routed turn is then
+// "unverified", never a match. The outcome record counts the decision, never
+// the line's words (GH-977).
 func judge(es *edgeState, status int, path string, firstParty bool, host string, port int, dialed string) (bool, string) {
 	served := dialed
 	if served == "" {

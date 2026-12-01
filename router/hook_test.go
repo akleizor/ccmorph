@@ -451,7 +451,7 @@ func TestPreToolUseInAnEdgeSessionRunsTheRoutesPickThroughTheEdge(t *testing.T) 
 	if !strings.Contains(out.String(), "→ gate · kimi-k3") || !strings.Contains(out.String(), "through the edge") {
 		t.Fatalf("the route's pick runs through the edge: %q", out.String())
 	}
-	b, err := os.ReadFile(filepath.Join(root, "profiles", ".rc-bridge", "agents", "pending", "s1", promptKey("Fix the bug in parse()")+".json"))
+	b, err := os.ReadFile(filepath.Join(root, "profiles", ".rc-bridge", "agents", "pending", "s1", agentproxy.PromptKey("Fix the bug in parse()")+".json"))
 	if err != nil || string(b) != `{"model":"kimi-k3","word":"route"}` {
 		t.Fatalf("the pick names the route word and its model: %s %v", b, err)
 	}
@@ -503,7 +503,7 @@ func TestPreToolUseHandsAnotherProfilesPickToTheEdgeProxy(t *testing.T) {
 	if !slices.Equal(held, []string{"there@here"}) {
 		t.Fatalf("the proxy is asked to hold the pick's profile for the account: %v", held)
 	}
-	pending := filepath.Join(root, "profiles", ".rc-bridge", "agents", "pending", "s1", promptKey(" Fix the bug in parse()\n")+".json")
+	pending := filepath.Join(root, "profiles", ".rc-bridge", "agents", "pending", "s1", agentproxy.PromptKey(" Fix the bug in parse()\n")+".json")
 	var pick map[string]string
 	if b, err := os.ReadFile(pending); err != nil || json.Unmarshal(b, &pick) != nil || pick["word"] != "there" || pick["model"] == "" {
 		t.Fatalf("the pick waits for its agent under the prompt's key: %v %v", pick, err)
@@ -579,7 +579,7 @@ func TestPreToolUseHandsAnotherProfilesPickToTheAgentProxy(t *testing.T) {
 // The pending key is agentproxy.PromptKey: sha256 of the stripped prompt, the
 // value Python's hashlib gives for "say hi".
 func TestPromptKeyMatchesTheProxys(t *testing.T) {
-	if got := promptKey("  say hi\n"); got != "53eae7058490affdf5ca03d9cc9f08b34b7f408f21f6f8a5e397068709243ede" {
+	if got := agentproxy.PromptKey("  say hi\n"); got != "53eae7058490affdf5ca03d9cc9f08b34b7f408f21f6f8a5e397068709243ede" {
 		t.Fatal(got)
 	}
 }
@@ -590,7 +590,7 @@ func TestPromptKeyMatchesTheProxys(t *testing.T) {
 func TestTheEdgePickNamesItsSession(t *testing.T) {
 	root := hookEnv(t, true)
 	prompt := " Fix the bug in parse()\n"
-	key := promptKey(prompt)
+	key := agentproxy.PromptKey(prompt)
 	want := map[string]string{"s1": "m1", "s2": "m2"}
 	for session, model := range want {
 		if err := leavePick(session, prompt, "there", model); err != nil {
