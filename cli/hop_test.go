@@ -522,12 +522,15 @@ func TestHopGatewaySendsItsCredentialsOnCurlStdin(t *testing.T) {
 		t.Fatalf("a silent destination queued a switch: %v", left)
 	}
 
-	launchCurl(t, "printf '%s\\n' 'curl: (6) Could not resolve host' >&2; exit 6")
+	// The stub is warmed before the probe: macOS validates a freshly written
+	// executable on first use, and a scan held past the 0.2 s progress bound
+	// would announce this instant failure as a wait.
+	warmCurl(t, launchCurl(t, "printf '%s\\n' 'curl: (6) Could not resolve host' >&2; exit 6"))
 	passed, out = hopGateRun(t, l, "gwcurl")
 	if passed || strings.Contains(out, "Checking") ||
 		!strings.Contains(out, "name not found: 10.0.0.5 port 8080") ||
 		!strings.Contains(out, "This session keeps running.") || !strings.Contains(out, "ccmorph doctor gwcurl") {
-		t.Fatalf("instant DNS failure must refuse without progress:\n%s", out)
+		t.Fatalf("instant DNS failure must refuse without progress (a progress line here means the stub's first exec outlasted the 0.2 s bound: warm it):\n%s", out)
 	}
 	for _, leak := range canaries {
 		if strings.Contains(out, leak) {

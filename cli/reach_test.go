@@ -1,8 +1,10 @@
 package cli
 
 import (
+	"errors"
 	"io"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"regexp"
 	"strings"
@@ -13,14 +15,38 @@ import (
 	"github.com/akleizor/ccmorph/util"
 )
 
-// launchCurl puts a curl on PATH that runs body for every request.
-func launchCurl(t *testing.T, body string) {
+// launchCurl puts a curl on PATH that runs body for every request, and names
+// the stub so a test whose answer must come at once can pay its first exec
+// with warmCurl before the probe's bounds start.
+func launchCurl(t *testing.T, body string) string {
 	t.Helper()
 	dir := t.TempDir()
 	if err := os.WriteFile(filepath.Join(dir, "curl"), []byte("#!/bin/sh\n"+body+"\n"), 0o755); err != nil {
 		t.Fatal(err)
 	}
 	t.Setenv("PATH", dir+":"+os.Getenv("PATH"))
+	return dir
+}
+
+// warmCurl pays a stub's first exec outside the probe's bounds: macOS
+// validates a freshly written executable on first use, and a loaded machine
+// can hold that scan past a shortened progress bound, so a stub that answers
+// at once would still be announced as a wait. Only stubs whose bodies exit on
+// their own may be warmed: one that blocks would hold the test here.
+func warmCurl(t *testing.T, dir string) {
+	t.Helper()
+	cmd := exec.Command(filepath.Join(dir, "curl"))
+	cmd.Env = append(os.Environ(), "HOME="+t.TempDir())
+	cmd.Stdin = strings.NewReader("")
+	cmd.Stdout, cmd.Stderr = io.Discard, io.Discard
+	if err := cmd.Run(); err != nil {
+		// The warmed stubs exit 6, 7 and so on by design; only a start
+		// failure is the test's.
+		var exit *exec.ExitError
+		if !errors.As(err, &exit) {
+			t.Fatalf("warm %s: %v", filepath.Join(dir, "curl"), err)
+		}
+	}
 }
 
 // gatewayProfile writes one gateway profile with no saved model.
@@ -110,7 +136,7 @@ func TestRunGivesUpOnASilentGatewayWithAProgressLine(t *testing.T) {
 // on the same words, and neither blames a network.
 func TestRunNamesARefusedGatewayTheSameWithAndWithoutATerminal(t *testing.T) {
 	t.Setenv("HOME", t.TempDir())
-	launchCurl(t, "printf '%s\\n' 'curl: (7) Failed to connect to 127.0.0.1 port 9: Connection refused' >&2; exit 7")
+	warmCurl(t, launchCurl(t, "printf '%s\\n' 'curl: (7) Failed to connect to 127.0.0.1 port 9: Connection refused' >&2; exit 7"))
 	cause := "could not reach 'http://127.0.0.1:9' — connection refused: 127.0.0.1 port 9"
 	outs, rcs := map[bool]string{}, map[bool]int{}
 	for _, terminal := range []bool{false, true} {
@@ -153,7 +179,7 @@ func TestRunNamesARefusedGatewayTheSameWithAndWithoutATerminal(t *testing.T) {
 // the saved model -i was asked to replace.
 func TestRunInteractiveOnAnUnreachableGatewayEndsOnTheRouteCheck(t *testing.T) {
 	t.Setenv("HOME", t.TempDir())
-	launchCurl(t, "printf '%s\\n' 'curl: (7) Failed to connect to 127.0.0.1 port 9: Connection refused' >&2; exit 7")
+	warmCurl(t, launchCurl(t, "printf '%s\\n' 'curl: (7) Failed to connect to 127.0.0.1 port 9: Connection refused' >&2; exit 7"))
 	want := "ccmorph: could not reach 'http://127.0.0.1:9' — connection refused: 127.0.0.1 port 9\n" +
 		"  Check the route: ccmorph doctor gwi\n"
 	for _, conf := range []string{
