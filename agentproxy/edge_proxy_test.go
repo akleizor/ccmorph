@@ -10,6 +10,7 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"encoding/pem"
+	"fmt"
 	"io"
 	"math/big"
 	"net"
@@ -23,6 +24,8 @@ import (
 	"sync"
 	"testing"
 	"time"
+
+	"github.com/akleizor/ccmorph/ordjson"
 )
 
 type syncBuf struct {
@@ -42,22 +45,76 @@ func (s *syncBuf) String() string {
 	return s.b.String()
 }
 
-// got is one request a stub endpoint received.
+// rigProofHeader marks a request as one a rig's own client sent. newEdgeRig's
+// client stamps every request with it and the proxy forwards it untouched, so
+// a capture that carries the rig's proof is the test's own; anything else is a
+// stranger on the listener and must never be read as the test's request.
+const rigProofHeader = "X-Ccmorph-Test-Rig"
+
+// got is one request a stub endpoint received, with the sender's peer address
+// and proof: attributed is whether this rig sent it.
 type got struct {
 	path, query, auth, key, beta, session, agent, encoding string
 	raw                                                    []byte
 	body                                                   map[string]any
+	peer                                                   string // r.RemoteAddr of the sender
+	proof                                                  string // the sender's rigProofHeader, "" for a stranger
+	attributed                                             bool   // the proof is this rig's own
 }
 
-func stub(t *testing.T, tlsServer bool, org string) (*httptest.Server, chan got) {
+// strangerLog keeps the requests a stub received that this rig did not send.
+// A stranger never enters the capture queue — a queue it filled would block
+// the rig's own request before its response — and the log is an unbounded
+// slice under a mutex, so the handler never blocks either. wake tells a
+// waiting expect or quiet that a stranger has arrived.
+type strangerLog struct {
+	mu   sync.Mutex
+	seen []got
+	wake chan struct{}
+}
+
+func newStrangerLog() *strangerLog { return &strangerLog{wake: make(chan struct{}, 1)} }
+
+func (l *strangerLog) add(g got) {
+	l.mu.Lock()
+	l.seen = append(l.seen, g)
+	l.mu.Unlock()
+	select {
+	case l.wake <- struct{}{}:
+	default:
+	}
+}
+
+func (l *strangerLog) first() (got, bool) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if len(l.seen) == 0 {
+		return got{}, false
+	}
+	return l.seen[0], true
+}
+
+func stub(t *testing.T, tlsServer bool, org, proof string) (*httptest.Server, chan got, *strangerLog) {
 	t.Helper()
 	ch := make(chan got, 16)
+	strangers := newStrangerLog()
 	h := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		raw, _ := io.ReadAll(r.Body)
 		var body map[string]any
 		json.Unmarshal(raw, &body)
-		ch <- got{r.URL.Path, r.URL.RawQuery, r.Header.Get("Authorization"), r.Header.Get("X-Api-Key"), r.Header.Get("Anthropic-Beta"),
-			r.Header.Get(SessionHeader), r.Header.Get(AgentHeader), r.Header.Get("Content-Encoding"), raw, body}
+		sent := r.Header.Get(rigProofHeader)
+		g := got{
+			path: r.URL.Path, query: r.URL.RawQuery, auth: r.Header.Get("Authorization"), key: r.Header.Get("X-Api-Key"),
+			beta: r.Header.Get("Anthropic-Beta"), session: r.Header.Get(SessionHeader), agent: r.Header.Get(AgentHeader),
+			encoding: r.Header.Get("Content-Encoding"), raw: raw, body: body,
+			peer: r.RemoteAddr, proof: sent, attributed: proof != "" && sent == proof,
+		}
+		if !g.attributed {
+			strangers.add(g)
+			http.Error(w, "agentproxy rig: this request is not this rig's", http.StatusForbidden)
+			return
+		}
+		ch <- g
 		if org != "" {
 			w.Header().Set("anthropic-organization-id", org)
 		}
@@ -70,29 +127,35 @@ func stub(t *testing.T, tlsServer bool, org string) (*httptest.Server, chan got)
 		s = httptest.NewServer(h)
 	}
 	t.Cleanup(s.Close)
-	return s, ch
+	return s, ch, strangers
 }
 
 type edgeRig struct {
-	p      *Proxy
-	e      *Edge
-	client *http.Client
-	bridge string
-	first  chan got // api.anthropic.com: the account
-	route  chan got // the edge's route
-	other  chan got // a profile brought up beside it
-	otherU string
-	log    *syncBuf
-	ca     *CA
+	p         *Proxy
+	e         *Edge
+	client    *http.Client
+	bridge    string
+	first     chan got // api.anthropic.com: the account
+	route     chan got // the edge's route
+	other     chan got // a profile brought up beside it
+	otherU    string
+	firstSrv  *httptest.Server          // the account's endpoint, for a test that posts a stranger to it
+	proof     string                    // the per-rig proof every request this rig sends carries
+	strangers map[chan got]*strangerLog // what each capture channel's listener refused
+	log       *syncBuf
+	ca        *CA
 }
 
 func newEdgeRig(t *testing.T, mutate func(*Edge, *edgeRig)) *edgeRig {
 	t.Helper()
 	t.Setenv("HTTPS_PROXY", "")
 	t.Setenv("https_proxy", "")
-	first, firstCh := stub(t, true, "org-1")
-	route, routeCh := stub(t, false, "")
-	other, otherCh := stub(t, false, "")
+	nonce := make([]byte, 18)
+	rand.Read(nonce)
+	proof := base64.RawURLEncoding.EncodeToString(nonce)
+	first, firstCh, firstStrangers := stub(t, true, "org-1", proof)
+	route, routeCh, routeStrangers := stub(t, false, "", proof)
+	other, otherCh, otherStrangers := stub(t, false, "", proof)
 	fu, _ := url.Parse(first.URL)
 	old := firstParty
 	firstParty = fu
@@ -102,7 +165,9 @@ func newEdgeRig(t *testing.T, mutate func(*Edge, *edgeRig)) *edgeRig {
 		t.Fatal(err)
 	}
 	ru, _ := url.Parse(route.URL)
-	rig := &edgeRig{bridge: t.TempDir(), first: firstCh, route: routeCh, other: otherCh, otherU: other.URL, log: &syncBuf{}, ca: ca}
+	rig := &edgeRig{bridge: t.TempDir(), first: firstCh, route: routeCh, other: otherCh, otherU: other.URL,
+		firstSrv: first, proof: proof, log: &syncBuf{}, ca: ca,
+		strangers: map[chan got]*strangerLog{firstCh: firstStrangers, routeCh: routeStrangers, otherCh: otherStrangers}}
 	rig.e = NewEdge(&Edge{Upstream: ru, Key: "route-key", Tiers: map[string]string{"opus": "route-opus", "fable": "gpt-6-astra"},
 		Inference: filepath.Join(rig.bridge, "inference"), Log: rig.log})
 	if mutate != nil {
@@ -138,6 +203,7 @@ func (r *edgeRig) post(t *testing.T, path, session, agent, model, prompt string)
 func (r *edgeRig) send(t *testing.T, path, session, agent string, body []byte, extra map[string]string) (int, http.Header) {
 	t.Helper()
 	req, _ := http.NewRequest("POST", "https://api.anthropic.com"+path, bytes.NewReader(body))
+	req.Header.Set(rigProofHeader, r.proof)
 	req.Header.Set("Authorization", "Bearer ACCOUNT-SECRET")
 	req.Header.Set("Anthropic-Beta", "oauth-2025-04-20,fine-grained-tool-streaming-2025-05-14")
 	if session != "" {
@@ -158,23 +224,167 @@ func (r *edgeRig) send(t *testing.T, path, session, agent string, body []byte, e
 	return resp.StatusCode, resp.Header
 }
 
-func (r *edgeRig) expect(t *testing.T, ch chan got, what string) got {
-	t.Helper()
-	select {
-	case g := <-ch:
-		return g
-	case <-time.After(5 * time.Second):
-		t.Fatalf("%s never received the request", what)
-	}
-	return got{}
+// stranger is the failure a rig test reads instead of a capture it did not
+// send: the request's full bytes and peer, its cause, and the fix. A body that
+// happens to look like the test's is not evidence enough to read as its own.
+func (r *edgeRig) stranger(what string, g got) string {
+	return fmt.Sprintf("%s received a request this rig never sent: peer %s, path %s, %d bytes, proof %q: %q. "+
+		"Cause: a client this rig never started reached its loopback listener (a sibling test or a process handed a recycled port). "+
+		"Fix: every rig request carries the rig's own %s proof and the listener is bound to a port the rig alone holds; never assert on a body the test did not send.",
+		what, g.peer, g.path, len(g.raw), g.proof, g.raw, rigProofHeader)
 }
 
-func (r *edgeRig) quiet(t *testing.T, ch chan got, what string) {
+// refuseStranger fails the test when ch's listener logged a request this rig
+// did not send; it reports nothing and returns false when none has.
+func (r *edgeRig) refuseStranger(t testing.TB, ch chan got, what string) bool {
+	log := r.strangers[ch]
+	if log == nil {
+		return false
+	}
+	g, ok := log.first()
+	if !ok {
+		return false
+	}
+	t.Fatalf("%s", r.stranger(what, g))
+	return true
+}
+
+func (r *edgeRig) expect(t testing.TB, ch chan got, what string) got {
 	t.Helper()
+	deadline := time.After(5 * time.Second)
+	for {
+		if r.refuseStranger(t, ch, what) {
+			return got{}
+		}
+		var wake <-chan struct{}
+		if log := r.strangers[ch]; log != nil {
+			wake = log.wake
+		}
+		select {
+		case g := <-ch:
+			if r.refuseStranger(t, ch, what) {
+				return got{}
+			}
+			return g
+		case <-wake:
+			// a stranger arrived: read the log at the top
+		case <-deadline:
+			t.Fatalf("%s never received the request", what)
+			return got{}
+		}
+	}
+}
+
+func (r *edgeRig) quiet(t testing.TB, ch chan got, what string) {
+	t.Helper()
+	if r.refuseStranger(t, ch, what) {
+		return
+	}
 	select {
 	case g := <-ch:
 		t.Fatalf("%s received a request: %+v", what, g)
 	default:
+	}
+}
+
+// rigAssertPanic is what failureTB's Fatalf throws, so a test can read a rig
+// assert's failure without a second test function.
+type rigAssertPanic struct{}
+
+// failureTB records an assert's failure instead of ending the test.
+type failureTB struct {
+	testing.TB
+	failed string
+}
+
+func (f *failureTB) Helper() {}
+
+func (f *failureTB) Fatalf(format string, args ...any) {
+	f.failed = fmt.Sprintf(format, args...)
+	panic(rigAssertPanic{})
+}
+
+// rigFailure runs a rig assert on a T that records the failure instead of
+// ending the test, and returns what it said ("" when it did not fail).
+func rigFailure(t *testing.T, call func(testing.TB)) string {
+	t.Helper()
+	caught := &failureTB{TB: t}
+	func() {
+		defer func() {
+			if p := recover(); p != nil {
+				if _, ok := p.(rigAssertPanic); !ok {
+					panic(p)
+				}
+			}
+		}()
+		call(caught)
+	}()
+	return caught.failed
+}
+
+// strangerRequest posts body to the rig's account listener directly, without
+// the rig's proof: a request the test never sent.
+func strangerRequest(t *testing.T, r *edgeRig, body string) *http.Response {
+	t.Helper()
+	req, _ := http.NewRequest("POST", r.firstSrv.URL+"/v1/messages", strings.NewReader(body))
+	resp, err := r.firstSrv.Client().Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	io.Copy(io.Discard, resp.Body)
+	resp.Body.Close()
+	return resp
+}
+
+// A request this rig did not send never comes back from expect or quiet as
+// the test's request: the listener refuses it, and both fail with its full
+// bytes and peer, naming cause and fix. On the old rig the stranger entered
+// the capture queue and was handed back as the test's own.
+func TestARigRefusesARequestItDidNotSend(t *testing.T) {
+	r := newEdgeRig(t, nil)
+	const foreign = `{"model":"a body this test never sent"}`
+	for name, assert := range map[string]func(testing.TB){
+		"expect": func(tb testing.TB) { r.expect(tb, r.first, "the account") },
+		"quiet":  func(tb testing.TB) { r.quiet(tb, r.first, "the account") },
+	} {
+		if resp := strangerRequest(t, r, foreign); resp.StatusCode != http.StatusForbidden {
+			t.Fatalf("%s: a stranger was answered %d, want the rig to refuse it", name, resp.StatusCode)
+		}
+		failed := rigFailure(t, assert)
+		if failed == "" {
+			t.Fatalf("%s handed back a request this test never sent", name)
+		}
+		for _, want := range []string{"a body this test never sent", "127.0.0.1:", "never sent", "Cause:", "Fix:", rigProofHeader} {
+			if !strings.Contains(failed, want) {
+				t.Fatalf("%s's stranger failure does not name %q: %s", name, want, failed)
+			}
+		}
+	}
+}
+
+// Strangers never touch the capture queue: a flood more than twice its buffer
+// leaves the rig's own request answered and captured, and expect names the
+// first stranger instead of blocking behind a full queue.
+func TestAStrangerFloodNeverBlocksTheRigsOwnRequest(t *testing.T) {
+	r := newEdgeRig(t, nil)
+	for i := 0; i < 32; i++ {
+		strangerRequest(t, r, `{"model":"a flood this test never sent"}`)
+	}
+	r.word(t, "account")
+	if code, _ := r.post(t, msgs, "s1", "", "claude-opus-5-5", "mine"); code != 200 {
+		t.Fatalf("the rig's own request was answered %d", code)
+	}
+	failed := rigFailure(t, func(tb testing.TB) { r.expect(tb, r.first, "the account") })
+	if failed == "" || !strings.Contains(failed, "never sent") {
+		t.Fatalf("expect did not name the stranger: %q", failed)
+	}
+	select {
+	case g := <-r.first:
+		if !g.attributed || !strings.Contains(string(g.raw), `"mine"`) {
+			t.Fatalf("the rig's own request was not captured as its own: %+v", g)
+		}
+	default:
+		t.Fatal("the rig's own request never reached the capture queue")
 	}
 }
 
@@ -384,6 +594,54 @@ func TestEverythingElseReachesAnthropicUntouched(t *testing.T) {
 	}
 }
 
+// signatureSurvived reports whether the parsed upload still carries a
+// thinking signature. It walks the document instead of searching the bytes:
+// the kept tool output is random base64 and can spell any run of the
+// signature's letter — the old 4-run probe fired once in ~4 200 runs (#1154),
+// and even 64 S's are just the bytes 49 24 92 repeated — so the body is read
+// as it is, never grepped.
+func signatureSurvived(v any) bool {
+	switch t := v.(type) {
+	case map[string]any:
+		for k, e := range t {
+			if k == "signature" {
+				if s, ok := e.(string); ok {
+					if s != "" {
+						return true
+					}
+				} else if e != nil {
+					return true
+				}
+			}
+			if signatureSurvived(e) {
+				return true
+			}
+		}
+	case []any:
+		for _, e := range t {
+			if signatureSurvived(e) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// unslimmed is why raw is not this test's slimmed event upload, "" when it is:
+// over half the sent body, not JSON at all (a request this test did not send),
+// or a thinking signature the slim did not empty.
+func unslimmed(raw []byte, sent int, body map[string]any) string {
+	switch {
+	case len(raw) >= sent/2:
+		return fmt.Sprintf("%d of %d bytes: the cut did not happen", len(raw), sent)
+	case body == nil:
+		return "not JSON: a request this test did not send"
+	case signatureSurvived(body):
+		return "the thinking signature survived"
+	}
+	return ""
+}
+
 // The phone's event uploads are lightened; the model's own transcript never is.
 func TestEventUploadsAreSlimmedOnTheWay(t *testing.T) {
 	r := newEdgeRig(t, nil)
@@ -395,8 +653,8 @@ func TestEventUploadsAreSlimmedOnTheWay(t *testing.T) {
 	path := "/v1/code/sessions/cse_01Ab/worker/events"
 	r.send(t, path, "s1", "", []byte(body), nil)
 	g := r.expect(t, r.first, "Anthropic")
-	if len(g.raw) >= len(body)/2 || strings.Contains(string(g.raw), "SSSS") || g.body == nil {
-		t.Fatalf("not slimmed: %d of %d bytes", len(g.raw), len(body))
+	if why := unslimmed(g.raw, len(body), g.body); why != "" {
+		t.Fatalf("not slimmed: %s", why)
 	}
 	if !strings.Contains(r.log.String(), "events    ") {
 		t.Fatal(r.log)
@@ -422,6 +680,57 @@ func TestEventUploadsAreSlimmedOnTheWay(t *testing.T) {
 	r.send(t, path+"/stream", "s1", "", []byte(body), nil)
 	if g = r.expect(t, r.first, "Anthropic"); len(g.raw) != len(body) {
 		t.Fatal("a non-events upload was changed")
+	}
+}
+
+// The kept tool output is random base64 and can spell any run of S's: even a
+// 64-char run is just the bytes 49 24 92 repeated. The check reads the
+// signature field, so a correctly slimmed body that spells the run is clean,
+// while a signature the slimmer left in is still named.
+func TestTheSignatureCheckReadsTheFieldNotTheBytes(t *testing.T) {
+	spell := base64.StdEncoding.EncodeToString(bytes.Repeat([]byte{0x49, 0x24, 0x92}, 16))
+	if spell != strings.Repeat("S", 64) {
+		t.Fatalf("the fixture does not spell the collision: %q", spell)
+	}
+	long := spell + strings.Repeat("A", 8000)
+	body := []byte(`{"events":[{"payload":{"type":"assistant","message":{"content":[{"type":"thinking","signature":"` + strings.Repeat("S", 900) + `"}]}}},` +
+		`{"payload":{"type":"user","message":{"content":[{"type":"tool_result","tool_use_id":"u","content":"` + long + `"}]}}}]}`)
+	v, err := ordjson.Parse(body)
+	if err != nil {
+		t.Fatal(err)
+	}
+	shrink := func(string, string) (string, string, bool) {
+		t.Fatal("the fixture holds no image")
+		return "", "", false
+	}
+	if !slimEvents(v, shrink) {
+		t.Fatal("the fixture was not slimmed")
+	}
+	slim := ordjson.Marshal(v, false)
+	if !strings.Contains(string(slim), strings.Repeat("S", 64)) {
+		t.Fatal("the fixture's collision is not in the kept output")
+	}
+	var parsed map[string]any
+	if err := json.Unmarshal(slim, &parsed); err != nil {
+		t.Fatal(err)
+	}
+	if why := unslimmed(slim, len(body), parsed); why != "" {
+		t.Fatalf("a correctly slimmed body reads as unslimmed: %s", why)
+	}
+	// teeth: a signature the slimmer did not empty is still named, and so are
+	// an uncut body and one that is not JSON.
+	var kept map[string]any
+	if err := json.Unmarshal([]byte(`{"events":[{"payload":{"message":{"content":[{"type":"thinking","signature":"`+strings.Repeat("S", 900)+`"}]}}}]}`), &kept); err != nil {
+		t.Fatal(err)
+	}
+	if why := unslimmed([]byte(`{"events":[]}`), 100, kept); !strings.Contains(why, "signature") {
+		t.Fatalf("a surviving signature is not named: %q", why)
+	}
+	if why := unslimmed(make([]byte, 60), 100, nil); !strings.Contains(why, "cut") {
+		t.Fatalf("an uncut body is not named: %q", why)
+	}
+	if why := unslimmed([]byte(`not json`), 100, nil); !strings.Contains(why, "not JSON") {
+		t.Fatalf("a non-JSON body is not named: %q", why)
 	}
 }
 
