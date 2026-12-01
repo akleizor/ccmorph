@@ -1,6 +1,7 @@
 package util
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -574,6 +575,66 @@ func transcript(path string) (recs []*ordjson.Obj, ok bool) {
 
 func notSidechain(r *ordjson.Obj) bool { return getKey(r, "isSidechain") != true }
 
+// transcriptModelOf is the one record-selection rule of a transcript's model:
+// an assistant record and role, never a sidechain, and a model name that is
+// real -- never "" and never Claude Code's "<synthetic>", which a turn ending
+// in an error or refusal writes and which matches no route option. ResumeModel,
+// SessionState and TranscriptModel all answer through it.
+func transcriptModelOf(r *ordjson.Obj) (string, bool) {
+	msg := asObj(getKey(r, "message"))
+	if getKey(r, "type") != "assistant" || !notSidechain(r) || msg == nil || getKey(msg, "role") != "assistant" {
+		return "", false
+	}
+	m, ok := getKey(msg, "model").(string)
+	if !ok || m == "" || m == "<synthetic>" {
+		return "", false
+	}
+	return m, true
+}
+
+// TranscriptModel is the model the session's last real assistant turn ran, read
+// from the last 256 KB of its transcript. It answers through the record rule
+// ResumeModel and SessionState share (transcriptModelOf), so a synthetic,
+// non-assistant, wrong-role or sidechain record never names it. The tail bound
+// keeps a PreToolUse hook off a conversation's whole length; "" when the tail
+// cannot be read or holds no such turn, and the caller then falls back to the
+// profile's aliases.
+func TranscriptModel(path string) string {
+	f, err := os.Open(path)
+	if err != nil {
+		return ""
+	}
+	defer f.Close()
+	const tail = 256 << 10
+	off := int64(0)
+	if fi, err := f.Stat(); err == nil && fi.Size() > tail {
+		off = fi.Size() - tail
+	}
+	if _, err := f.Seek(off, io.SeekStart); err != nil {
+		return ""
+	}
+	b, err := io.ReadAll(f)
+	if err != nil {
+		return ""
+	}
+	if off > 0 { // the seek may land mid-line: drop the fragment
+		if i := bytes.IndexByte(b, '\n'); i >= 0 {
+			b = b[i+1:]
+		}
+	}
+	for _, line := range slices.Backward(bytes.Split(b, []byte{'\n'})) {
+		v, err := ordjson.Parse(line)
+		r := asObj(v)
+		if err != nil || r == nil {
+			continue
+		}
+		if m, ok := transcriptModelOf(r); ok {
+			return m
+		}
+	}
+	return ""
+}
+
 // ResumeModel is the model a transcript's session last used: its last /model
 // command, else its last assistant turn. ok is false for an unreadable transcript.
 func ResumeModel(path string) (model string, ok bool) {
@@ -584,12 +645,10 @@ func ResumeModel(path string) (model string, ok bool) {
 	var commandModel, assistantModel string
 	sawCommand := false
 	for _, r := range recs {
-		msg := asObj(getKey(r, "message"))
-		if getKey(r, "type") == "assistant" && notSidechain(r) && msg != nil && getKey(msg, "role") == "assistant" {
-			if m, ok := getKey(msg, "model").(string); ok && m != "" && m != "<synthetic>" {
-				assistantModel = m
-			}
+		if m, ok := transcriptModelOf(r); ok {
+			assistantModel = m
 		}
+		msg := asObj(getKey(r, "message"))
 		if getKey(r, "type") != "user" || !notSidechain(r) || msg == nil || getKey(msg, "role") != "user" {
 			continue
 		}
@@ -621,15 +680,15 @@ func SessionState(path string) (model, effort string, ok bool) {
 		return "", "", false
 	}
 	for _, r := range recs {
-		msg := asObj(getKey(r, "message"))
-		if getKey(r, "type") != "assistant" || !notSidechain(r) || msg == nil || getKey(msg, "role") != "assistant" {
+		m, ok := transcriptModelOf(r)
+		if !ok {
 			continue
 		}
-		m, e := getKey(msg, "model"), getKey(r, "effort")
-		if m == nil || m == "" || m == "<synthetic>" || e == nil || e == "" {
+		e := getKey(r, "effort")
+		if e == nil || e == "" {
 			continue
 		}
-		model, effort = pyStr(m), pyStr(e)
+		model, effort = m, pyStr(e)
 	}
 	if model == "" || effort == "" || strings.ContainsAny(model+effort, "\t\r\n") {
 		return "", "", false

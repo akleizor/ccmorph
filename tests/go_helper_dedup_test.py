@@ -1095,3 +1095,125 @@ def test_the_addon_reads_a_conf_only_through_the_core():
         "the core instead (`ccmorph-core util rc-conf <profile> <field>...`, "
         "which is profile.Read over profile.ParseConf, the launch's own "
         "syntax): " + "; ".join(offenders))
+
+
+# A transcript's model — the model that names a session's warm prompt cache —
+# has one reader, util.TranscriptModel. It keeps the owner rule's edges the three
+# util readers share through transcriptModelOf (assistant type and role,
+# non-sidechain, never Claude Code's "<synthetic>"), so a synthetic record names
+# no session's model and a pick's warm option stays the last real turn's. This
+# guard fails on a second read of the record's model outside util, whatever Go
+# names the copy chose: the tell is the transcript record's own JSON shape
+# (`message` carrying `model`) and the field read, not a Go identifier, so
+# renaming the struct field does not hide the copy.
+#
+# shim/usagerow.go names each line's own model to attribute that line's usage to
+# it — every line answers for itself, synthetic turns included — so it is a
+# different rule, not this scan's second spelling. quota/export.go writes the
+# ccusage export record; it reads no transcript.
+TRANSCRIPT_MODEL_READ = re.compile(r"\bMessage\.Model\b")
+TRANSCRIPT_RECORD_TAGS = ('json:"message"', 'json:"model"')
+# The same record read through ordjson or a decoded map: the message object and
+# the model key by name, whichever accessor the copy chooses.
+TRANSCRIPT_MESSAGE_KEY = re.compile(r'Get\(\s*"message"\s*\)|\[\s*"message"\s*\]')
+TRANSCRIPT_MODEL_KEY = re.compile(r'Get\(\s*"model"\s*\)|\[\s*"model"\s*\]')
+TRANSCRIPT_MODEL_HOME = ROOT / "util" / "misc.go"
+TRANSCRIPT_MODEL_OTHER_RULES = {
+    "shim/usagerow.go": "it attributes each line's usage to the model that line names; "
+                        "every line answers for itself, not the session's one model",
+    "quota/export.go": "it writes a ccusage export record; it reads no transcript",
+}
+
+
+def transcript_model_scans(text):
+    """Line numbers of a transcript record's model being read, comments blanked.
+
+    A copy is the record's JSON shape — a `message` object carrying a `model`
+    field, whatever the Go fields are called — or that field read by name."""
+    code = GO_COMMENT.sub(lambda m: re.sub(r'[^\n]', ' ', m.group()), text)
+    hits = [code.count("\n", 0, m.start()) + 1 for m in TRANSCRIPT_MODEL_READ.finditer(code)]
+    if all(tag in code for tag in TRANSCRIPT_RECORD_TAGS):
+        hits += [code.count("\n", 0, code.index(tag)) + 1 for tag in TRANSCRIPT_RECORD_TAGS]
+    if TRANSCRIPT_MESSAGE_KEY.search(code) and TRANSCRIPT_MODEL_KEY.search(code):
+        hits += [code.count("\n", 0, m.start()) + 1
+                 for m in TRANSCRIPT_MODEL_KEY.finditer(code)]
+    return sorted(set(hits))
+
+
+def test_a_transcripts_model_is_scanned_only_through_util_issue_1147():
+    offenders = []
+    for path in go_sources():
+        if path.name.endswith("_test.go"):
+            continue
+        rel = path.relative_to(ROOT).as_posix()
+        if rel in TRANSCRIPT_MODEL_OTHER_RULES:
+            continue
+        offenders += [f"{rel}:{n}" for n in transcript_model_scans(path.read_text())]
+    assert not offenders, (
+        "a transcript's model is scanned outside util.TranscriptModel (#1147): "
+        "read it through util's reader, which carries the owner rule's edges "
+        "(assistant type and role, non-sidechain, never \"<synthetic>\"): "
+        + "; ".join(offenders))
+    assert "func TranscriptModel(" in TRANSCRIPT_MODEL_HOME.read_text(), (
+        "util.TranscriptModel (#1147) is no longer in "
+        f"{TRANSCRIPT_MODEL_HOME.relative_to(ROOT)}")
+
+
+def test_the_router_asks_util_for_the_sessions_model_issue_1147():
+    hook = (ROOT / "router" / "hook.go").read_text()
+    assert "util.TranscriptModel(" in hook, (
+        "router/hook.go no longer reads the session's model through "
+        "util.TranscriptModel (#1147): a second transcript scan drops the "
+        "owner rule's edges")
+    assert not transcript_model_scans(hook), (
+        "router/hook.go scans transcript lines for message.model itself (#1147)")
+
+
+# The copy the guard must keep seeing, with its Go fields renamed: the JSON
+# shape still names the transcript record (`message` carrying `model`), which
+# is the tell that survives a rename. The fixture test plants it outside util
+# and proves the walk fails.
+UNFILTERED_TRANSCRIPT_MODEL_SCAN = '''
+func sessionModel(path string) string {
+	var e struct {
+		Envelope struct {
+			Value string `json:"model"`
+		} `json:"message"`
+	}
+	if json.Unmarshal(line, &e) == nil && e.Envelope.Value != "" {
+		return e.Envelope.Value
+	}
+	return ""
+}
+'''
+
+
+ACCESSOR_TRANSCRIPT_MODEL_SCAN = '''
+func sessionModel(path string) string {
+	v, _ := ordjson.Parse(line)
+	msg, _ := v.Get("message")
+	model, _ := msg.Get("model")
+	return model.(string)
+}
+'''
+
+
+def test_the_transcript_model_guard_sees_an_unfiltered_scan_issue_1147():
+    assert transcript_model_scans(UNFILTERED_TRANSCRIPT_MODEL_SCAN), (
+        "the guard no longer sees an unfiltered sessionModel scan (#1147)")
+    assert transcript_model_scans(ACCESSOR_TRANSCRIPT_MODEL_SCAN), (
+        "the guard no longer sees an accessor-style transcript-model scan (#1147)")
+    for quiet in ["// e.Message.Model is not read by this walk\n",
+                  'x := struct{ Message Role string `json:"message"` }{}\n',
+                  'x := struct{ Model string `json:"model"` }{}\n']:
+        assert not transcript_model_scans(quiet), quiet
+
+
+def test_a_planted_transcript_model_scan_fails_the_guard_issue_1147(tmp_path, monkeypatch):
+    repo = checkout(tmp_path)
+    planted = repo / "router" / "hook.go"
+    planted.parent.mkdir(parents=True)
+    planted.write_text("package router\n\n" + UNFILTERED_TRANSCRIPT_MODEL_SCAN)
+    monkeypatch.setattr(sys.modules[__name__], "ROOT", repo)
+    with pytest.raises(AssertionError, match=r"router/hook\.go:\d+"):
+        test_a_transcripts_model_is_scanned_only_through_util_issue_1147()
