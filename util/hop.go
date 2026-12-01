@@ -60,7 +60,11 @@ const psPipeGrace = 100 * time.Millisecond
 // says so and graced is false. env nil inherits the environment; the lstart
 // pass pins LC_ALL for its one date layout.
 func psOutput(ctx context.Context, env []string, args ...string) (raw []byte, graced bool, err error) {
-	cmd := exec.CommandContext(ctx, "ps", args...)
+	// -ww asks for unlimited width. ps otherwise truncates its command column
+	// to COLUMNS, which a terminal — or a caller that exports a width, like the
+	// pytest host's workers — hands this child; a long exec path would then cut
+	// off before the words doctor and hop match.
+	cmd := exec.CommandContext(ctx, "ps", append([]string{"-ww"}, args...)...)
 	cmd.WaitDelay = psPipeGrace
 	if env != nil {
 		cmd.Env = env
