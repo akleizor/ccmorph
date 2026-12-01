@@ -2,7 +2,6 @@ package router
 
 import (
 	"bufio"
-	"bytes"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -16,6 +15,7 @@ import (
 
 	"github.com/akleizor/ccmorph/agentproxy"
 	"github.com/akleizor/ccmorph/ordjson"
+	"github.com/akleizor/ccmorph/util"
 	"github.com/akleizor/ccmorph/util/modelid"
 	"github.com/akleizor/ccmorph/util/paths"
 )
@@ -295,46 +295,12 @@ func SubagentStop(in io.Reader, w io.Writer) {
 	}
 }
 
-// sessionModel is the model the session's last assistant turn ran, read from
-// the tail of its transcript: the hook is handed the path, and that model is
-// the only one whose prompt cache is warm for a spawn. "" when it cannot be
-// read, and the caller then falls back to the profile's aliases.
-func sessionModel(path string) string {
-	f, err := os.Open(path)
-	if err != nil {
-		return ""
-	}
-	defer f.Close()
-	const tail = 256 << 10
-	off := int64(0)
-	if fi, err := f.Stat(); err == nil && fi.Size() > tail {
-		off = fi.Size() - tail
-	}
-	if _, err := f.Seek(off, io.SeekStart); err != nil {
-		return ""
-	}
-	b, err := io.ReadAll(f)
-	if err != nil {
-		return ""
-	}
-	if off > 0 { // the seek may land mid-line: drop the fragment
-		if i := bytes.IndexByte(b, '\n'); i >= 0 {
-			b = b[i+1:]
-		}
-	}
-	lines := bytes.Split(b, []byte{'\n'})
-	for _, line := range slices.Backward(lines) {
-		var e struct {
-			Message struct {
-				Model string `json:"model"`
-			} `json:"message"`
-		}
-		if json.Unmarshal(line, &e) == nil && e.Message.Model != "" {
-			return e.Message.Model
-		}
-	}
-	return ""
-}
+// sessionModel is the model the session's last assistant turn ran: the hook is
+// handed the path, and that model is the only one whose prompt cache is warm
+// for a spawn. util.TranscriptModel owns the scan and the owner rule's edges;
+// "" when it cannot be read, and the caller then falls back to the profile's
+// aliases.
+func sessionModel(path string) string { return util.TranscriptModel(path) }
 
 func lastAssistant(path string) string {
 	f, err := os.Open(path)

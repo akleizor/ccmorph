@@ -457,3 +457,35 @@ func TestSessionModelReadsTheLastAssistantTurn(t *testing.T) {
 		t.Fatalf("got %q, want nothing for a transcript that cannot be read", got)
 	}
 }
+
+// A turn that ends in an error or refusal leaves a synthetic assistant record
+// last (#1147). The session's model must stay the last real turn's: read as
+// "<synthetic>", it matches no route option, and the cold-mark prices the
+// session's own warm model as a cold write. Only that real model's option is
+// warm.
+func TestSessionModelSkipsSyntheticTurn(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "t.jsonl")
+	lines := `{"type":"user","message":{"role":"user","content":"hi"}}
+{"type":"assistant","message":{"role":"assistant","model":"claude-opus-5-5","content":[]}}
+{"type":"assistant","message":{"role":"assistant","model":"<synthetic>","content":[]}}
+`
+	if err := os.WriteFile(path, []byte(lines), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	got := sessionModel(path)
+	if got != "claude-opus-5-5" {
+		t.Fatalf("sessionModel = %q, want the last real turn's model", got)
+	}
+	opts := []Option{
+		{Profile: "home", Model: "claude-opus-5-5"},
+		{Profile: "home", Model: "claude-haiku-5-5"},
+	}
+	markCold("home", got, opts)
+	if opts[0].Cold {
+		t.Fatal("the session's own warm model is cold-marked by a synthetic tail")
+	}
+	if !opts[1].Cold {
+		t.Fatal("another model on the profile is cold")
+	}
+}
