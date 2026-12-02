@@ -488,22 +488,15 @@ def test_copied_lib_copies_source_not_the_checkouts_incidental_contents_issue_22
     # checkout, and the socket still lands inside the checkout, where the
     # copy must not reach it.
     monkeypatch.chdir(planted)
-    refused = ("this runner refuses unix-socket binds; the landing gate "
-               "runs this test outside any sandbox")
     sock = None
     try:
-        # A sandboxed runner answers this permission question at the socket's
-        # creation as readily as at its bind: the same refusal that skips
-        # temp_hygiene's witnesses there, one step earlier. The landing gate
-        # runs outside any sandbox.
-        sock = socket.socket(socket.AF_UNIX)
         try:
+            sock = socket.socket(socket.AF_UNIX)
             sock.bind('daemon.sock')
         except PermissionError:
-            pytest.skip(refused)
+            pytest.skip("this runner refuses Unix socket creation or binds; "
+                        "the landing gate runs this test outside any sandbox")
         lib = copied_lib(tmp_path)
-    except PermissionError:
-        pytest.skip(refused)
     finally:
         if sock is not None:
             sock.close()
