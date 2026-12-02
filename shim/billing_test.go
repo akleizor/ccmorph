@@ -13,13 +13,15 @@ import (
 // The billing header a 2.1.33x client writes: ten request-varying assignments
 // among the ones that stay.
 const (
-	billingStable = "x-anthropic-billing-header: cc_version=2.1.332.a1b; cc_entrypoint=sdk-cli; cc_workload=cron;"
-	billingTurnA  = "x-anthropic-billing-header: cc_version=2.1.332.a1b; cch=1111; cc_prev_req=req_A; " +
+	billingStable = "x-anthropic-billing-header: cc_version=2.1.332.a1b; cc_entrypoint=sdk-cli; " +
+		"vendor-cc_prev_msg=keep; cc_prev_msg_extra=keep; meta=cc_prev_msg=keep; cc_workload=cron;"
+	billingTurnA = "x-anthropic-billing-header: cc_version=2.1.332.a1b; cch=1111; cc_prev_req=req_A; " +
 		"cc_prompt_id=p_A; cc_turn_origin=user; cc_prompt_index=0; cc_turn_index=1; cc_prev_msg=m_A; " +
 		"cc_prev_prompt_index=0; cc_prev_turn_index=1; cc_dispatch_entrypoint=cli; " +
-		"cc_entrypoint=sdk-cli; cc_workload=cron;"
+		"cc_entrypoint=sdk-cli; vendor-cc_prev_msg=keep; cc_prev_msg_extra=keep; meta=cc_prev_msg=keep; cc_workload=cron;"
 	billingTurnB = "x-anthropic-billing-header: cc_version=2.1.332.a1b; cch=2222; cc_prompt_id=p_B; " +
-		"cc_turn_origin=agent; cc_turn_index=9; cc_entrypoint=sdk-cli; cc_workload=cron;"
+		"cc_turn_origin=agent; cc_turn_index=9; cc_entrypoint=sdk-cli; vendor-cc_prev_msg=keep; " +
+		"cc_prev_msg_extra=keep; meta=cc_prev_msg=keep; cc_workload=cron;"
 )
 
 func spacedBillingBody(text string) string {
