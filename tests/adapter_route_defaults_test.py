@@ -112,6 +112,7 @@ class Launch:
         self.state = home / '.config/ccmorph'
         self.state.mkdir(parents=True)
         (home / 'bin').mkdir()
+        (home / 'tmp').mkdir()
         (home / '.claude').mkdir()
         for name, body in (('claude', CLAUDE), ('curl', CURL)):
             (home / 'bin' / name).write_text(body)
@@ -130,6 +131,7 @@ class Launch:
         # /usr/bin on every host this repo runs its suites on, and both are here.
         self.env = {'HOME': str(home), 'PATH': f'{home}/bin:/usr/bin:/bin',
                     'LANG': 'C.UTF-8', 'XDG_CONFIG_HOME': str(home / '.config'),
+                    'TMPDIR': str(home / 'tmp'),
                     'CCMORPH_STATE_DIR': str(self.state), 'CCMORPH_LIB_DIR': str(self.state / 'lib')}
         assert shutil.which('zsh', path=self.env['PATH']), f'no zsh on {self.env["PATH"]}'
         self.last = None
