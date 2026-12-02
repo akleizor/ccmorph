@@ -284,7 +284,7 @@ func (h *agentHop) resolver(l *launcher) func(agentproxy.Pick) (agentproxy.Targe
 		case "provider":
 			// The profile's bridge, joined or started as its own launch does,
 			// and held for this session until it ends.
-			b, err := acquireBridge(dir, filepath.Dir(core), logPath, pick.Word, io.Discard)
+			b, err := acquireBridgeFor(dir, filepath.Dir(core), logPath, pick.Word, io.Discard)
 			if err != nil {
 				return agentproxy.Target{}, err
 			}

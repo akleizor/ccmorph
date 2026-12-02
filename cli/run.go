@@ -1736,6 +1736,11 @@ func bridgeRefusal(dir, name string) string {
 	return ""
 }
 
+// acquireBridgeFor starts or joins the profile's bridge. A test may replace
+// it to count resolver fills in-process; such tests must run serially and
+// restore it after all resolver goroutines finish.
+var acquireBridgeFor = acquireBridge
+
 // acquireBridge starts or joins the profile's shared bridge and holds this
 // caller's use of it until the returned bridge is released. It reads no
 // launcher state, so the agent proxy's goroutines may call it; the bridge's own
