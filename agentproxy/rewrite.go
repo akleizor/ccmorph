@@ -2,10 +2,10 @@ package agentproxy
 
 import (
 	"github.com/akleizor/ccmorph/ordjson"
+	"github.com/akleizor/ccmorph/util/billingheader"
 	"github.com/akleizor/ccmorph/util/modelid"
 	"net/http"
 	"net/url"
-	"regexp"
 	"strings"
 )
 
@@ -79,9 +79,6 @@ func servedModel(pick string, asked string, tiers map[string]string) string {
 // The session believes it talks to api.anthropic.com, so it sends request
 // fields only first party accepts; another endpoint gets their portable form
 // (makePortable holds the reasons, case by case).
-var turnFields = regexp.MustCompile(`\s*\b(?:cch|cc_prev_req|cc_prompt_id|cc_turn_origin|cc_prompt_index|cc_turn_index)=[^;\s]*;?`)
-
-const billingHeader = "x-anthropic-billing-header:"
 
 // rewriteBody points the body at the served model and, for an endpoint that
 // is not first party, drops what only first party accepts. It returns the body
@@ -145,8 +142,8 @@ func makePortable(p *ordjson.Obj, serverTools bool) bool {
 	}
 	for _, b := range list(p, "system") {
 		if m, ok := b.(*ordjson.Obj); ok {
-			if s, ok := str(m, "text"); ok && strings.HasPrefix(s, billingHeader) {
-				if stable := turnFields.ReplaceAllString(s, ""); stable != s {
+			if s, ok := str(m, "text"); ok {
+				if stable := billingheader.Stable(s); stable != s {
 					m.Set("text", stable)
 					changed = true
 				}

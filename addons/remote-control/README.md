@@ -89,11 +89,14 @@ its summarized mode costs ~2.5s per Opus turn on the measured gateway).
 
 Billing header: a claude.ai login makes Claude Code write per-request fields
 (`cch`, `cc_prev_req`, `cc_prompt_id`, `cc_turn_origin`, `cc_prompt_index`,
-`cc_turn_index`) into the `x-anthropic-billing-header:` block at `system[0]`, so every
-turn's body differed from the last and a route caching on the request prefix never hit:
-the ledger showed turns writing 100k+ tokens of prompt again while reading almost none
-back. The proxy drops those six and keeps the header, which is what a gateway launch of
-the same Claude Code sends.
+`cc_turn_index`, `cc_prev_msg`, `cc_prev_prompt_index`, `cc_prev_turn_index`,
+`cc_dispatch_entrypoint`) into the `x-anthropic-billing-header:` block at
+`system[0]`, so every turn's body differed from the last and a route caching on the
+request prefix never hit: the ledger showed turns writing 100k+ tokens of prompt
+again while reading almost none back. A routed turn drops those ten and keeps the
+header, `cc_version` and `cc_entrypoint`; `util/billingheader` owns the one rule,
+which the shim applies to a direct gateway and the proxy applies only to a target
+that is not first party. The account path keeps the text as sent.
 
 Models: `fable`/`opus`/`sonnet`/`haiku` mean the real Claude models, 1:1, served by
 the route; none is substituted. A tier pinned by the caller (`ANTHROPIC_DEFAULT_FABLE_MODEL=gpt-6-astra`)

@@ -88,9 +88,21 @@ func harness(t *testing.T) (*Proxy, *http.Client, chan seen, chan seen, *httptes
 
 func itoa(n int) string { b, _ := json.Marshal(n); return string(b) }
 
+// The billing attribution a 2.1.33x client writes: ten request-varying
+// assignments among the identity fields a routed request must keep.
+const (
+	billingOriginal = "x-anthropic-billing-header: cc_version=2.1.332.a1b; cch=abc; " +
+		"cc_prev_req=req_011CAbc; cc_prompt_id=p_011CAbc; cc_turn_origin=user; " +
+		"cc_prompt_index=0; cc_turn_index=3; cc_prev_msg=msg_011CAbc; " +
+		"cc_prev_prompt_index=0; cc_prev_turn_index=2; cc_dispatch_entrypoint=cli; " +
+		"cc_entrypoint=sdk-cli; vendor-cc_prev_msg=keep; cc_workload=cron;"
+	billingPortable = "x-anthropic-billing-header: cc_version=2.1.332.a1b; " +
+		"cc_entrypoint=sdk-cli; vendor-cc_prev_msg=keep; cc_workload=cron;"
+)
+
 func send(t *testing.T, c *http.Client, agent, prompt string) {
 	t.Helper()
-	body := `{"model":"claude-opus-5-5","thinking":{"display":"updates"},"system":[{"type":"text","text":"x-anthropic-billing-header: cc_version=2; cch=abc; cc_turn_index=3;","cache_control":{"type":"ephemeral","scope":"global"}}],"tools":[{"name":"Read","input_schema":{"type":"object"}},{"type":"web_search_20250305","name":"web_search"}],"messages":[{"role":"user","content":[{"type":"text","text":` + quote(prompt) + `}]}]}`
+	body := `{"model":"claude-opus-5-5","thinking":{"display":"updates"},"system":[{"type":"text","text":"` + billingOriginal + `","cache_control":{"type":"ephemeral","scope":"global"}}],"tools":[{"name":"Read","input_schema":{"type":"object"}},{"type":"web_search_20250305","name":"web_search"}],"messages":[{"role":"user","content":[{"type":"text","text":` + quote(prompt) + `}]}]}`
 	req, _ := http.NewRequest("POST", "https://api.anthropic.com/v1/messages?beta=true", strings.NewReader(body))
 	req.Header.Set("Authorization", "Bearer sk-ant-oat-session")
 	req.Header.Set("Anthropic-Beta", "oauth-2025-04-20,fine-grained-tool-streaming-2025-05-14")
@@ -121,6 +133,9 @@ func TestMainThreadPassesThroughUntouched(t *testing.T) {
 	if len(got.body["tools"].([]any)) != 2 || got.body["model"] != "claude-opus-5-5" || got.body["thinking"].(map[string]any)["display"] != "updates" {
 		t.Fatalf("body changed: %v", got.body)
 	}
+	if sys := got.body["system"].([]any)[0].(map[string]any); sys["text"] != billingOriginal {
+		t.Fatalf("first-party billing text changed: %v", sys["text"])
+	}
 	select {
 	case g := <-gw:
 		t.Fatalf("gateway was called: %+v", g)
@@ -148,7 +163,7 @@ func TestPickedAgentGoesToItsProfile(t *testing.T) {
 		t.Fatalf("server tools kept: %v", tools)
 	}
 	sys := got.body["system"].([]any)[0].(map[string]any)
-	if strings.Contains(sys["text"].(string), "cch=") || sys["cache_control"].(map[string]any)["scope"] != nil {
+	if sys["text"] != billingPortable || sys["cache_control"].(map[string]any)["scope"] != nil {
 		t.Fatalf("first-party fields kept: %v", sys)
 	}
 	// The binding holds for the agent's later turns; another agent stays home.

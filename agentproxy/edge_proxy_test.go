@@ -195,7 +195,7 @@ func (r *edgeRig) word(t *testing.T, w string) { t.Helper(); write(t, r.e.Infere
 // header naming its session (and agent), the first message carrying the prompt.
 func (r *edgeRig) post(t *testing.T, path, session, agent, model, prompt string) (int, http.Header) {
 	t.Helper()
-	body := `{"model":"` + model + `","thinking":{"display":"updates"},"system":[{"type":"text","text":"x-anthropic-billing-header: cc_version=2; cch=abc;","cache_control":{"type":"ephemeral","scope":"global"}}],` +
+	body := `{"model":"` + model + `","thinking":{"display":"updates"},"system":[{"type":"text","text":"` + billingOriginal + `","cache_control":{"type":"ephemeral","scope":"global"}}],` +
 		`"messages":[{"role":"user","content":[{"type":"text","text":"<system-reminder>x</system-reminder>"},{"type":"text","text":` + quote(prompt) + `}]}]}`
 	return r.send(t, path, session, agent, []byte(body), nil)
 }
@@ -404,6 +404,9 @@ func TestTheAccountWordLeavesTheCallOnTheAccountAndTheRouteWordNeverCarriesIt(t 
 	if g.body["thinking"].(map[string]any)["display"] != "updates" { // untouched but for its model
 		t.Fatalf("an account body was made portable: %v", g.body)
 	}
+	if sys := g.body["system"].([]any)[0].(map[string]any); sys["text"] != billingOriginal {
+		t.Fatalf("the account's billing text changed: %v", sys["text"])
+	}
 	r.quiet(t, r.route, "the route")
 
 	r.word(t, "route")
@@ -417,6 +420,9 @@ func TestTheAccountWordLeavesTheCallOnTheAccountAndTheRouteWordNeverCarriesIt(t 
 	}
 	if g.path != "/v1/messages" || g.query != "beta=true" || g.body["model"] != "route-opus" || g.body["thinking"].(map[string]any)["display"] != "omitted" {
 		t.Fatalf("routed body or path: %+v", g)
+	}
+	if sys := g.body["system"].([]any)[0].(map[string]any); sys["text"] != billingPortable {
+		t.Fatalf("the route's billing text: %v", sys["text"])
 	}
 	r.quiet(t, r.first, "the account")
 }

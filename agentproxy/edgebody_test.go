@@ -66,8 +66,11 @@ func turn(t *testing.T, tail, messages string) *ordjson.Obj {
 // on the request prefix, so turn 2's body must literally start with turn 1's.
 func TestConsecutiveTurnsShareACacheablePrefix(t *testing.T) {
 	asked := `[{"role":"user","content":[{"type":"text","text":"q"}]}`
-	t1 := turn(t, " cch=1f2e3; cc_prompt_id=11111111-1111-4111-8111-111111111111; cc_turn_origin=user; cc_prompt_index=0; cc_turn_index=1;", asked+`]`)
-	t2 := turn(t, " cch=9a8b7; cc_prev_req=req_011CAbc; cc_prompt_id=22222222-2222-4222-8222-222222222222; cc_turn_origin=user; cc_prompt_index=1; cc_turn_index=2;",
+	// Both turns carry all ten 2.1.33x per-request assignments; turn 1 omits the
+	// four that only a later turn can name, and the lookalikes stay.
+	const kept = " vendor-cc_prev_msg=keep; cc_prev_msg_extra=keep;"
+	t1 := turn(t, kept+" cch=1f2e3; cc_prompt_id=11111111-1111-4111-8111-111111111111; cc_turn_origin=user; cc_prompt_index=0; cc_turn_index=1;", asked+`]`)
+	t2 := turn(t, kept+" cch=9a8b7; cc_prev_req=req_011CAbc; cc_prompt_id=22222222-2222-4222-8222-222222222222; cc_turn_origin=user; cc_prompt_index=1; cc_turn_index=2; cc_prev_msg=msg_011CAbc; cc_prev_prompt_index=0; cc_prev_turn_index=1; cc_dispatch_entrypoint=sdk-cli;",
 		asked+`,{"role":"assistant","content":[{"type":"text","text":"a"}]},{"role":"user","content":[{"type":"text","text":"q2"}]}]`)
 	if !normalizeBody(t1, modelRule{}) || !normalizeBody(t2, modelRule{}) {
 		t.Fatal("a turn was left as it was")
@@ -76,7 +79,7 @@ func TestConsecutiveTurnsShareACacheablePrefix(t *testing.T) {
 	if !strings.HasPrefix(j2, j1[:len(j1)-2]) || j2[len(j1)-2] != ',' {
 		t.Fatalf("turn 2 does not open with turn 1:\n%s\n%s", j1, j2)
 	}
-	if got, _ := str(list(t2, "system")[0].(*ordjson.Obj), "text"); got != "x-anthropic-billing-header: cc_version=2.1.302.a1b; cc_entrypoint=sdk-cli;" {
+	if got, _ := str(list(t2, "system")[0].(*ordjson.Obj), "text"); got != "x-anthropic-billing-header: cc_version=2.1.302.a1b; cc_entrypoint=sdk-cli;"+kept {
 		t.Fatal(got)
 	}
 }
