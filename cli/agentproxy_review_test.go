@@ -4,9 +4,12 @@ import (
 	"net/url"
 	"os"
 	"os/exec"
+	"path/filepath"
+	"runtime"
+	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
-	"time"
 
 	"github.com/akleizor/ccmorph/agentproxy"
 	"github.com/akleizor/ccmorph/router"
@@ -70,26 +73,52 @@ func TestTheRunDirIsRegisteredBeforeTheProxyStarts(t *testing.T) {
 	}
 }
 
-// Concurrent requests for one pick, failing and resolved again, share the
-// cache without a data race (run under -race).
+// Concurrent requests for one pick, with the cache emptied between rounds,
+// share the fill: the fixture's bridge-start seam counts every resolve this
+// process runs, so 20 rounds of 8 must write 20 lines, not one per call.
+// The gate keeps the race verdict by running this under -race (make test-go).
 func TestConcurrentResolvesShareTheCacheWithoutARace(t *testing.T) {
-	l, h, _ := proxyFixture(t, map[string]string{"gw": "type=provider\nprovider=codex\nmodel=m1\n"})
+	l, h, count := proxyFixture(t, map[string]string{"gw": "type=provider\nprovider=codex\nmodel=m1\n"})
+	if err := os.MkdirAll(filepath.Join(l.dir, "auth", "gw"), 0o700); err != nil {
+		t.Fatal(err)
+	}
 	resolve := h.resolver(l)
+	spinners := 0                  // two resolvers never yield at the door, so two enter the
+	if runtime.GOMAXPROCS(0) > 1 { // fill truly together; the rest make room
+		spinners = 2
+	}
 	for range 20 {
 		var wg sync.WaitGroup
-		for range 8 {
+		var arrived atomic.Int64
+		for i := range 8 {
 			wg.Add(1)
-			go func() {
+			go func(spins bool) {
 				defer wg.Done()
-				resolve(agentproxy.Pick{Word: "gw", Model: "m1"}) // no sign-in: a refusal, kept
-			}()
+				arrived.Add(1)
+				if spins {
+					for arrived.Load() < 8 {
+					}
+				} else {
+					for arrived.Load() < 8 {
+						runtime.Gosched()
+					}
+				}
+				if _, err := resolve(agentproxy.Pick{Word: "gw", Model: "m1"}); err != nil {
+					t.Errorf("the fixture's bridge starts for this pick: %v", err)
+				}
+			}(i < spinners)
 		}
 		wg.Wait()
 		h.mu.Lock()
-		for _, e := range h.targets {
-			e.at = time.Now().Add(-2 * failureKept) // expired: the next round resolves it again
-		}
+		h.targets = map[string]*target{} // emptied: the next round's eight race the fill
 		h.mu.Unlock()
+	}
+	// One lookup per round, not one per call. Deleting the h.mu pair around
+	// h.targets lets several goroutines of a round see the empty slot and
+	// fill it separately; not recording the fill makes every call resolve —
+	// either way this count reddens without -race (#1185).
+	if b, _ := os.ReadFile(count); strings.Count(string(b), "x") != 20 {
+		t.Fatalf("20 rounds of 8 concurrent resolves share one lookup each: %q", b)
 	}
 }
 
