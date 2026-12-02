@@ -73,6 +73,9 @@ func TestAProviderPickJoinsItsBridgeOnceAndLetsGoWithTheSession(t *testing.T) {
 			if err != nil || tg.Base.String() != "http://127.0.0.1:4242" || tg.Key != "k-bridge" || tg.OAuth != "" {
 				t.Errorf("provider target: %+v %v", tg, err)
 			}
+			if tg.Provider != "codex" || tg.Hop != "bridge" {
+				t.Errorf("provider/hop = %q/%q, want codex/bridge", tg.Provider, tg.Hop)
+			}
 		}()
 	}
 	wg.Wait()
@@ -94,6 +97,20 @@ func TestAProviderPickJoinsItsBridgeOnceAndLetsGoWithTheSession(t *testing.T) {
 	h.stop()
 	if usersHeld(users) {
 		t.Fatal("the session's use of the bridge ends with it")
+	}
+}
+
+func TestAnApiKeyPickNamesItsRoute(t *testing.T) {
+	l, h, _ := proxyFixture(t, map[string]string{
+		"default":  "type=apikey\napi_key=k\n",
+		"explicit": "type=apikey\nbase_url=https://api.anthropic.com\napi_key=k\n",
+	})
+	resolve := h.resolver(l)
+	for _, word := range []string{"default", "explicit"} {
+		tg, err := resolve(agentproxy.Pick{Word: word, Model: "not-a-provider-id"})
+		if err != nil || tg.Provider != "anthropic" || tg.Hop != "direct" {
+			t.Errorf("%s: provider/hop = %q/%q, err=%v; want anthropic/direct", word, tg.Provider, tg.Hop, err)
+		}
 	}
 }
 

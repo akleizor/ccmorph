@@ -260,14 +260,14 @@ func agentProxyServes(typ string) bool {
 func (h *agentHop) resolver(l *launcher) func(agentproxy.Pick) (agentproxy.Target, error) {
 	dir, profiles, core, logPath := l.dir, l.profileDirs, filepath.Join(l.libexec, "ccmorph-core"), l.logOrNull()
 	resolve := func(pick agentproxy.Pick, held **util.SharedAdapter) (agentproxy.Target, error) {
-		typ, env, err := util.ProfileEnv(dir, profiles, pick.Word, func(string) {})
+		typ, provider, env, err := util.ProfileEnvWithProvider(dir, profiles, pick.Word, func(string) {})
 		if err != nil {
 			return agentproxy.Target{}, err
 		}
 		if !agentProxyServes(typ) {
 			return agentproxy.Target{}, errNotServed
 		}
-		t := agentproxy.Target{Base: anthropicURL, Tiers: map[string]string{}}
+		t := agentproxy.Target{Base: anthropicURL, Tiers: map[string]string{}, Provider: "anthropic", Hop: "direct"}
 		for _, tier := range modelid.TierWords {
 			if v, ok := envGet(env, modelid.TierEnvKey(tier)); ok && v != "" {
 				t.Tiers[tier] = v
@@ -293,6 +293,7 @@ func (h *agentHop) resolver(l *launcher) func(agentproxy.Pick) (agentproxy.Targe
 			h.bridges, h.auth = append(h.bridges, b), append(h.auth, auth)
 			h.mu.Unlock()
 			t.Base, t.Key = &url.URL{Scheme: "http", Host: "127.0.0.1:" + b.Port}, b.Key
+			t.Provider, t.Hop = provider, "bridge"
 			return t, nil
 		case "token":
 			if t.OAuth, _ = envGet(env, "CLAUDE_CODE_OAUTH_TOKEN"); t.OAuth == "" {
@@ -309,6 +310,7 @@ func (h *agentHop) resolver(l *launcher) func(agentproxy.Pick) (agentproxy.Targe
 		if native {
 			return t, nil
 		}
+		t.Provider = t.Base.Host
 		// The adapter is the one every session of this profile and model shares,
 		// held for this session until it ends. It is a subagent's route, not the
 		// profile this session runs on, so its hold must never answer `ccmorph hop`
@@ -330,6 +332,7 @@ func (h *agentHop) resolver(l *launcher) func(agentproxy.Pick) (agentproxy.Targe
 			*held = sa
 		}
 		if port != "" { // else the endpoint serves this model as it is
+			t.Hop = "adapter"
 			t.Base = &url.URL{Scheme: "http", Host: "127.0.0.1:" + port}
 		}
 		return t, nil
