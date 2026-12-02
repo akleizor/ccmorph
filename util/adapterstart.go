@@ -5,6 +5,7 @@ import (
 	"io"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"strings"
 	"syscall"
 	"time"
@@ -12,8 +13,9 @@ import (
 	"github.com/akleizor/ccmorph/util/modelid"
 )
 
-// Refused is the line adapter-start prints on its stdout when the adapter
-// itself refused with a complete cause-and-repair line: the launcher adds
+// Refused is the line adapter-start prints on its stdout when the start already
+// ended on a complete cause-and-repair line — the adapter's own refusal, or a
+// cause this file met before the adapter existed (#1176): the launcher adds
 // nothing to it, where a bare death or a timeout still gets the route checks
 // (#374). The exit status stays 1 either way; only this line says "refused".
 const Refused = "REFUSED"
@@ -83,8 +85,23 @@ func spawnAdapter(core, profile, model string, lifetime []string, detach bool, l
 		logf, _ = os.OpenFile(os.DevNull, os.O_WRONLY, 0)
 	}
 	defer logf.Close()
-	ready, err := os.CreateTemp(os.Getenv("TMPDIR"), "ccmorph-adapter-ready.")
-	if err != nil {
+	// The ready file is this launcher's own scratch: the adapter writes its
+	// readiness to its stdout, which is this file, and the path is read nowhere
+	// else. So it goes wherever this launcher can write — the temporary directory
+	// first, as it always has, then the directory of this adapter's log, which is
+	// a directory the caller already named for this adapter. Without the second
+	// choice a host with no writable temporary directory (a read-only /tmp with no
+	// TMPDIR, a full one) died here without a word, and the launch went on to
+	// guess a cause it had never met: "the endpoint ... did not answer" (#1176).
+	scratch := filepath.Dir(logPath)
+	ready, tmpErr := os.CreateTemp(os.Getenv("TMPDIR"), "ccmorph-adapter-ready.")
+	if ready == nil {
+		ready, err = os.CreateTemp(scratch, "ccmorph-adapter-ready.")
+	}
+	if ready == nil {
+		fmt.Fprintln(out, Refused)
+		fmt.Fprintf(errw, "ccmorph: '%s': no writable place for the adapter's ready file (TMPDIR %q: %v; %s: %v); a launch needs a writable TMPDIR or a writable log directory\n",
+			profile, os.Getenv("TMPDIR"), tmpErr, scratch, err)
 		return 1
 	}
 	defer os.Remove(ready.Name())

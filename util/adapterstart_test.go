@@ -245,3 +245,47 @@ func TestAdapterStartNamesTheBareModelInItsProgressLine(t *testing.T) {
 		})
 	}
 }
+
+// #1176: the launcher made the adapter's ready file only where TMPDIR (or /tmp)
+// pointed, and returned 1 without a word when that was unwritable — a builder
+// sandbox with no TMPDIR and a read-only /tmp, or any host whose temporary
+// directory is full. The launch then guessed, and printed a cause it had not
+// met: "the endpoint ... did not answer". The ready file is the launcher's own
+// scratch, read nowhere else, so it lands beside the adapter's log — a directory
+// the launcher was already given for this adapter — and when even that cannot
+// hold it, the launch names that cause and marks it Refused, which is what keeps
+// the launcher's route guess out of the message (#374).
+func TestAdapterStartNeedsNoWritableTempDir(t *testing.T) {
+	base := t.TempDir()
+	// Every CreateTemp inside this fails: a regular file is not a directory.
+	// Made before TMPDIR moves, so the suite's own temporary dirs are unaffected.
+	blocked := filepath.Join(base, "not-a-directory")
+	if err := os.WriteFile(blocked, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	loggable := filepath.Join(base, "logs")
+	if err := os.MkdirAll(loggable, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("TMPDIR", blocked)
+	core := fakeCore(t, `echo PORT=4242; sleep 5`)
+	for _, tc := range []struct {
+		name    string
+		log     string
+		wantRC  int
+		wantOut string
+		wantErr string
+	}{
+		{"the adapter's log directory answers for the ready file",
+			filepath.Join(loggable, "a.log"), 0, "PORT=4242", ""},
+		{"nothing writable: the launch names its own cause, not the route's",
+			filepath.Join(blocked, "a.log"), 1, Refused, "ready file"},
+	} {
+		var out, errw bytes.Buffer
+		rc := adapterStart([]string{core, "p", "m", "1", tc.log}, nil, &out, &errw)
+		if rc != tc.wantRC || !strings.Contains(out.String(), tc.wantOut) ||
+			!strings.Contains(errw.String(), tc.wantErr) {
+			t.Errorf("%s: rc %d (want %d), out %q, stderr %q", tc.name, rc, tc.wantRC, out.String(), errw.String())
+		}
+	}
+}
