@@ -5,7 +5,6 @@ import (
 	"io"
 	"os"
 	"os/exec"
-	"path/filepath"
 	"strings"
 	"syscall"
 	"time"
@@ -86,14 +85,7 @@ func spawnAdapter(core, profile, model string, lifetime []string, detach bool, l
 	defer logf.Close()
 	ready, err := os.CreateTemp(os.Getenv("TMPDIR"), "ccmorph-adapter-ready.")
 	if err != nil {
-		// The ready file only hands one line from the adapter to this process,
-		// so it asks for no particular directory: when the temp dir cannot be
-		// written (TMPDIR unset and /tmp not writable), the directory holding
-		// the adapter's log was just opened and holds it just as well.
-		if ready, err = os.CreateTemp(filepath.Dir(logPath), "ccmorph-adapter-ready."); err != nil {
-			fmt.Fprintf(errw, "ccmorph: '%s': no writable place for the adapter's ready file; session not started.\n", profile)
-			return 1
-		}
+		return 1
 	}
 	defer os.Remove(ready.Name())
 	defer ready.Close()

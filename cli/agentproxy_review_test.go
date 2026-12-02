@@ -101,12 +101,14 @@ func TestConcurrentResolvesShareTheCacheWithoutARace(t *testing.T) {
 			}
 			h.mu.Unlock()
 		}
-		var wg sync.WaitGroup
-		goNow := make(chan struct{}) // all 256 leave together, into the fill
+		var ready, done sync.WaitGroup
+		ready.Add(256)
+		done.Add(256)
+		goNow := make(chan struct{})
 		for range 256 {
-			wg.Add(1)
 			go func() {
-				defer wg.Done()
+				defer done.Done()
+				ready.Done()
 				<-goNow
 				for range 2 { // a second pass joins the refusal, never re-starts it
 					if _, err := resolve(agentproxy.Pick{Word: "gw", Model: "m1"}); !errors.Is(err, util.ErrBridgeNotStarted) {
@@ -115,8 +117,9 @@ func TestConcurrentResolvesShareTheCacheWithoutARace(t *testing.T) {
 				}
 			}()
 		}
+		ready.Wait()
 		close(goNow)
-		wg.Wait()
+		done.Wait()
 		if got, want := fills.Load(), int64(r+1); got != want {
 			t.Fatalf("after round %d: got %d provider fills, want %d (one per round)", r+1, got, want)
 		}

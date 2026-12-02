@@ -255,6 +255,10 @@ func agentProxyServes(typ string) bool {
 	return typ == "token" || typ == "apikey" || typ == "proxy" || typ == "provider" || typ == "sub"
 }
 
+// acquireBridgeFor is the provider resolver’s in-process fill seam. Tests
+// replacing it must run serially and restore it after the callers join.
+var acquireBridgeFor = acquireBridge
+
 // resolver is where a pick's profile is served. Only the launcher's state is
 // read, never a method that changes it: this runs on the proxy's goroutines.
 func (h *agentHop) resolver(l *launcher) func(agentproxy.Pick) (agentproxy.Target, error) {
