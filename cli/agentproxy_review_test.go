@@ -5,11 +5,10 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
-	"runtime"
 	"strings"
 	"sync"
-	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/akleizor/ccmorph/agentproxy"
 	"github.com/akleizor/ccmorph/router"
@@ -73,52 +72,57 @@ func TestTheRunDirIsRegisteredBeforeTheProxyStarts(t *testing.T) {
 	}
 }
 
-// Concurrent requests for one pick, with the cache emptied between rounds,
-// share the fill: the fixture's bridge-start seam counts every resolve this
-// process runs, so 20 rounds of 8 must write 20 lines, not one per call.
-// The gate keeps the race verdict by running this under -race (make test-go).
+// Concurrent requests for one pick race the replacement of an expired, kept
+// refusal — the branch that shares or splits the fill — and share it: every
+// fill calls `bridge-start`, because the fixture's start fails while its
+// fail file stands and a failed start records no bridge for a later fill to
+// join, so 20 rounds of 256 callers resolving twice must count 20 lookups,
+// one per round, not one per call. The count is read after every round: a
+// split fill reddens there even when a later round's unsynchronized map write
+// would abort the process first. 512 passes through the cache in a round is
+// what makes a split fill happen in practice, not by luck: deleting the h.mu
+// pair around h.targets lets rounds split the fill and reddens this count
+// without -race (#1185); the gate keeps the race verdict by running this
+// under -race (make test-go).
 func TestConcurrentResolvesShareTheCacheWithoutARace(t *testing.T) {
 	l, h, count := proxyFixture(t, map[string]string{"gw": "type=provider\nprovider=codex\nmodel=m1\n"})
 	if err := os.MkdirAll(filepath.Join(l.dir, "auth", "gw"), 0o700); err != nil {
 		t.Fatal(err)
 	}
+	if err := os.WriteFile(filepath.Join(l.dir, "bridge-start-fails"), nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
 	resolve := h.resolver(l)
-	spinners := 0                  // two resolvers never yield at the door, so two enter the
-	if runtime.GOMAXPROCS(0) > 1 { // fill truly together; the rest make room
-		spinners = 2
-	}
-	for range 20 {
-		var wg sync.WaitGroup
-		var arrived atomic.Int64
-		for i := range 8 {
-			wg.Add(1)
-			go func(spins bool) {
-				defer wg.Done()
-				arrived.Add(1)
-				if spins {
-					for arrived.Load() < 8 {
-					}
-				} else {
-					for arrived.Load() < 8 {
-						runtime.Gosched()
-					}
-				}
-				if _, err := resolve(agentproxy.Pick{Word: "gw", Model: "m1"}); err != nil {
-					t.Errorf("the fixture's bridge starts for this pick: %v", err)
-				}
-			}(i < spinners)
+	for r := range 20 {
+		if r > 0 {
+			h.mu.Lock()
+			for _, e := range h.targets {
+				e.at = time.Now().Add(-2 * failureKept) // expired: the round races the replacement
+			}
+			h.mu.Unlock()
 		}
+		var wg sync.WaitGroup
+		goNow := make(chan struct{}) // all 256 leave together, into the fill
+		for range 256 {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				<-goNow
+				for range 2 { // a second pass joins the refusal, never re-starts it
+					if _, err := resolve(agentproxy.Pick{Word: "gw", Model: "m1"}); err == nil {
+						t.Errorf("the failing bridge start must keep the refusal: round %d", r)
+					}
+				}
+			}()
+		}
+		close(goNow)
 		wg.Wait()
-		h.mu.Lock()
-		h.targets = map[string]*target{} // emptied: the next round's eight race the fill
-		h.mu.Unlock()
+		if b, _ := os.ReadFile(count); strings.Count(string(b), "x") != r+1 {
+			t.Fatalf("%d rounds of 256 concurrent resolves share one lookup each: %q", r+1, b)
+		}
 	}
-	// One lookup per round, not one per call. Deleting the h.mu pair around
-	// h.targets lets several goroutines of a round see the empty slot and
-	// fill it separately; not recording the fill makes every call resolve —
-	// either way this count reddens without -race (#1185).
-	if b, _ := os.ReadFile(count); strings.Count(string(b), "x") != 20 {
-		t.Fatalf("20 rounds of 8 concurrent resolves share one lookup each: %q", b)
+	if len(h.bridges) != 0 || len(h.adapters) != 0 {
+		t.Errorf("a failed start holds no bridge or adapter: %d bridges, %d adapters", len(h.bridges), len(h.adapters))
 	}
 }
 

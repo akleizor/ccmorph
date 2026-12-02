@@ -24,8 +24,14 @@ func TestAgentProxyServesProvidersAndAccounts(t *testing.T) {
 }
 
 // proxyFixture is a launcher whose state dir holds the named profiles, with a
-// stand-in cliproxyapi on PATH and a core whose `util bridge-start` answers a
-// fixed handle and counts its calls.
+// stand-in cliproxyapi on PATH and a core whose `util bridge-start` counts its
+// calls in a file, names port 1, and fails after counting while a test puts
+// <dir>/bridge-start-fails in place. Port 1 is a port no service of the
+// operator's can hold to answer the listing probe: a listing answered before
+// the ownership check would let a later lookup join the record and skip the
+// counted start (#1185). A failing start records no bridge either, so every
+// later lookup attempts its own start and the count stands at one per call,
+// never fewer.
 func proxyFixture(t *testing.T, confs map[string]string) (*launcher, *agentHop, string) {
 	t.Helper()
 	dir, libexec, bin := t.TempDir(), t.TempDir(), t.TempDir()
@@ -35,8 +41,8 @@ func proxyFixture(t *testing.T, confs map[string]string) (*launcher, *agentHop, 
 		}
 	}
 	count := filepath.Join(libexec, "starts")
-	core := "#!/bin/sh\n[ \"$2\" = bridge-start ] || exit 1\necho x >> '" + count + "'\n" +
-		"printf 'PID=%s\\nPORT=4242\\nKEY=k-bridge\\nTMPDIR=%s\\n' $$ '" + libexec + "/ccmorph-bridge-x'\n"
+	core := "#!/bin/sh\n[ \"$2\" = bridge-start ] || exit 1\necho x >> '" + count + "'\n[ -e '" + dir + "/bridge-start-fails' ] && exit 1\n" +
+		"printf 'PID=%s\\nPORT=1\\nKEY=k-bridge\\nTMPDIR=%s\\n' $$ '" + libexec + "/ccmorph-bridge-x'\n"
 	if err := os.WriteFile(filepath.Join(libexec, "ccmorph-core"), []byte(core), 0o755); err != nil {
 		t.Fatal(err)
 	}
@@ -70,7 +76,7 @@ func TestAProviderPickJoinsItsBridgeOnceAndLetsGoWithTheSession(t *testing.T) {
 		go func() {
 			defer wg.Done()
 			tg, err := resolve(agentproxy.Pick{Word: "gw", Model: "m1"})
-			if err != nil || tg.Base.String() != "http://127.0.0.1:4242" || tg.Key != "k-bridge" || tg.OAuth != "" {
+			if err != nil || tg.Base.String() != "http://127.0.0.1:1" || tg.Key != "k-bridge" || tg.OAuth != "" {
 				t.Errorf("provider target: %+v %v", tg, err)
 			}
 		}()
