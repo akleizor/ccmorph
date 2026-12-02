@@ -99,6 +99,21 @@ func TestKind50DoctorReadinessContract(t *testing.T) {
 			}
 			t.Setenv("PATH", bin)
 			t.Setenv("HOME", t.TempDir())
+			// Env is a tool too (REVIEW.md gate rule 3). Doctor's completion
+			// row can start the inherited SHELL against the inherited ZDOTDIR
+			// even though PATH is stub-only, and the probe's deadline comes
+			// from CCMORPH_REACH_BOUND: pin every one this doctor reads, with a
+			// shell stub of our own, an empty temp ZDOTDIR and FPATH, and the
+			// shipped reach deadline, so no host value can decide the verdict.
+			shell := filepath.Join(bin, "shell")
+			if err := os.WriteFile(shell, []byte("#!/bin/sh\nexit 0\n"), 0o755); err != nil {
+				t.Fatal(err)
+			}
+			t.Setenv("SHELL", shell)
+			t.Setenv("ZDOTDIR", t.TempDir())
+			t.Setenv("FPATH", "")
+			t.Setenv("CCMORPH_REACH_BOUND", "5")
+			t.Setenv("CCMORPH_REACH_PROGRESS", "1")
 			// The machine's own cliproxyapi must not decide the row this test
 			// is about: the incident's route has no translator installed.
 			old := translatorInstalled
@@ -106,9 +121,15 @@ func TestKind50DoctorReadinessContract(t *testing.T) {
 			t.Cleanup(func() { translatorInstalled = old })
 			step := util.ClipInstallStep()
 
-			// A fresh launcher and fresh profile dirs per row, so no
-			// classification cache can answer for the listing this row sends.
-			l := &launcher{dir: state, profileDirs: filepath.Join(t.TempDir(), "profiles")}
+			// A fresh launcher, profile dirs and libDir per row: no
+			// classification cache can answer for the listing this row sends,
+			// and with no share/zsh/site-functions/_ccmorph under libDir the
+			// completion probe cannot run at all.
+			l := &launcher{
+				dir:         state,
+				libDir:      filepath.Join(t.TempDir(), "lib"),
+				profileDirs: filepath.Join(t.TempDir(), "profiles"),
+			}
 			out, rc := doctorOutput(t, l, "gw412")
 
 			wantAdapter := "FAIL adapter: this endpoint needs a translator; cliproxyapi is not installed; install it: " + step
