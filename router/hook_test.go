@@ -322,8 +322,9 @@ func edgeSession(t *testing.T, root, word string, ports map[string]int) {
 }
 
 // A Remote Control edge session keeps the account profile as its config dir
-// while inference goes where the edge's switch word says; the router must
-// route for the latter (2026-11-24: 160 Agent calls ran on the parent's Opus).
+// while inference goes where the edge's word says — believed as the edge's
+// proxy believes it, a name only with its published hold; the router must
+// route for that answer (2026-11-24: 160 Agent calls ran on the parent's Opus).
 func TestSessionProfileInAnEdgeSessionIsWhereInferenceRuns(t *testing.T) {
 	root := hookEnv(t, true)
 	t.Setenv("HTTPS_PROXY", "http://127.0.0.1:47670") // a user's own loopback proxy is not an edge
@@ -338,14 +339,15 @@ func TestSessionProfileInAnEdgeSessionIsWhereInferenceRuns(t *testing.T) {
 		{"route", map[string]int{"llmgate": 47670, "other": 47100}, "llmgate"},
 		{"", map[string]int{"llmgate": 47670}, "llmgate"}, // a missing switch file is "route"
 		{"account", map[string]int{"llmgate": 47670}, "here"},
-		{"there", map[string]int{"llmgate": 47670}, "there"},
+		// #1187 (kind 59): a name is not its own proof. The edge's proxy serves
+		// a switched-in profile only while it has published holding one, and a
+		// word left behind by a restart answers the route — the stale-word
+		// divergence #595 and #873 pinned is closed. The positive case (a word
+		// the edge has published) belongs to the word's owner: see
+		// agentproxy.TestEdgeSessionProfileUsesTheOwnersSelectionAndHeldEvidence.
+		{"there", map[string]int{"llmgate": 47670}, "llmgate"},
 		{"route", map[string]int{"other": 47100}, ""},
-		// #595: the stale-word answer, pinned. the edge proxy trusts this word only
-		// while the --switch handoff exists and falls back to the route once it
-		// is gone (unlinked after the first request) — a state no on-disk
-		// reader can see, so this port still names switched_in though the edge
-		// serves llmgate. #595's fix must update this row.
-		{"switched_in", map[string]int{"llmgate": 47670}, "switched_in"},
+		{"switched_in", map[string]int{"llmgate": 47670}, "llmgate"},
 	} {
 		os.RemoveAll(filepath.Join(root, "profiles", ".rc-bridge"))
 		edgeSession(t, root, c.word, c.ports)
@@ -467,7 +469,7 @@ func TestPreToolUseInAnEdgeSessionRunsTheRoutesPickThroughTheEdge(t *testing.T) 
 // literal. A root with an unclosed `[` made the joined pattern invalid, the
 // ignored error enumerated no records, and SessionProfile failed to find the
 // matching edge profile for an edge session.
-func TestEdgeInferenceProfileReadsEdgesUnderABracketedRoot(t *testing.T) {
+func TestSessionProfileReadsEdgesUnderABracketedRoot(t *testing.T) {
 	root := filepath.Join(t.TempDir(), "state[6")
 	bridge := filepath.Join(root, "profiles", ".rc-bridge")
 	if err := os.MkdirAll(filepath.Join(bridge, "edges"), 0o700); err != nil {
@@ -478,8 +480,41 @@ func TestEdgeInferenceProfileReadsEdgesUnderABracketedRoot(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Setenv("CCMORPH_STATE_DIR", root)
-	if got := edgeInferenceProfile("here", 47670); got != "llmgate" {
+	t.Setenv("CLAUDE_CONFIG_DIR", filepath.Join(root, "profiles", "here"))
+	t.Setenv("CCMORPH_EDGE_ROUTE_ENV", "CLAUDE_CODE_DISABLE_ADVISOR_TOOL=1")
+	t.Setenv("HTTPS_PROXY", "http://127.0.0.1:47670")
+	t.Setenv("https_proxy", "")
+	if got := SessionProfile(); got != "llmgate" {
 		t.Fatalf("edge record under a root holding `[`: got %q, want llmgate", got)
+	}
+}
+
+// #1187: the hook asks the edge's owner with this session's own id, so
+// `--switch --session`'s word decides the session profile exactly as it
+// decides the proxy's routing. Here the shared word would answer the account
+// profile "here" while the session's own word answers the route "there": only
+// a hook that passed ev.SessionID can tell them apart, and the pick is made
+// among the session's profiles, so the routing context names the one chosen.
+func TestPreToolUseFollowsTheSessionsOwnEdgeWord(t *testing.T) {
+	root := hookEnv(t, true)
+	edgeSession(t, root, "account", map[string]int{"there": 47670})
+	sessions := filepath.Join(root, "profiles", ".rc-bridge", "sessions")
+	if err := os.MkdirAll(sessions, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(sessions, "s1"), []byte("route\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	quotaSnapshot(t, map[string]float64{"here": 0.9, "there": 0.1})
+	// "worker" is defined nowhere in this fixture, so the call is decided among
+	// the session's profiles only, which makes the session answer observable.
+	var out bytes.Buffer
+	PreToolUse(strings.NewReader(`{"session_id":"s1","tool_name":"Agent","tool_use_id":"tu9","tool_input":{"prompt":"Fix the bug in parse()","subagent_type":"worker"}}`), &out)
+	if !strings.Contains(out.String(), `"updatedInput"`) || !strings.Contains(out.String(), "→ there · ") {
+		t.Fatalf("kind 59: the session's own edge word must decide the profile the hook routes for: %s", out.String())
+	}
+	if strings.Contains(out.String(), "→ here") {
+		t.Fatalf("the shared word answered where the session's own word says otherwise: %s", out.String())
 	}
 }
 

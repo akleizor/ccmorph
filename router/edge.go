@@ -2,12 +2,10 @@ package router
 
 import (
 	"context"
-	"encoding/json"
 	"github.com/akleizor/ccmorph/agentproxy"
 	"os"
 	"os/exec"
 	"path/filepath"
-	"strings"
 	"syscall"
 	"time"
 
@@ -30,18 +28,6 @@ func edgePort() (int, bool) {
 		return 0, false
 	}
 	return util.LoopbackProxyPort()
-}
-
-// edgeRoute is the route whose edge record holds this proxy port; "" when none does.
-func edgeRoute(bridge string, port int) string {
-	records, _ := filepath.Glob(filepath.Join(paths.GlobQuote(bridge), "edges", "*.json"))
-	for _, f := range records {
-		var rec struct{ Port int }
-		if b, err := os.ReadFile(f); err == nil && json.Unmarshal(b, &rec) == nil && rec.Port == port {
-			return strings.TrimSuffix(filepath.Base(f), ".json")
-		}
-	}
-	return ""
 }
 
 // rcHold makes the edge's proxy hold profile without changing any switch word
@@ -76,7 +62,7 @@ func edgeWord(profile string, deadline time.Time) (string, bool) {
 	switch profile {
 	case account:
 		return "account", true
-	case edgeRoute(rcBridge(), port):
+	case agentproxy.EdgeRoute(rcBridge(), port):
 		return "route", true
 	}
 	ctx, cancel := context.WithDeadline(context.Background(), deadline.Add(-rcWaitDelay))

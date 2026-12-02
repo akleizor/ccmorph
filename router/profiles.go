@@ -14,6 +14,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/akleizor/ccmorph/agentproxy"
 	"github.com/akleizor/ccmorph/ctxwindow"
 	"github.com/akleizor/ccmorph/profile"
 	"github.com/akleizor/ccmorph/quota"
@@ -300,44 +301,26 @@ func labeler(c Config, profiles []Profile, d *Decider, deadline time.Time) func(
 
 // SessionProfile is the profile this Claude Code session's inference runs on.
 // Its config dir names the Claude account profile; inside a Remote Control edge
-// session the edge's switch word decides (ccmorph-rc's inference_target): the
-// account profile, the edge's own route, or a profile switched in beside it.
-func SessionProfile() string {
+// session the edge's word decides, asked of its owner: agentproxy's shared
+// switch selection answers this session's own word when it has one, and
+// believes a switched-in profile's word only on that edge's published hold
+// (held.<pid>.json), so a word a restart left behind answers the edge's route,
+// never a profile whose aliases the hook would build for nothing (#1187; the
+// ported reader this replaced was kind 59's 2026-11-24 incident). The hold is
+// the proxy's last published snapshot, not a live lock: a handoff that waits
+// after this read, or a pin inside a running loop, stays the proxy's to
+// honour on the request itself.
+func SessionProfile() string { return sessionProfile("") }
+
+// sessionProfile is SessionProfile asked for one session id, so the hook's
+// answer honours `--switch --session` the way the proxy's own routing does.
+func sessionProfile(sessionID string) string {
 	n := filepath.Base(os.Getenv("CLAUDE_CONFIG_DIR"))
 	if port, ok := edgePort(); ok {
-		n = edgeInferenceProfile(n, port)
+		n = agentproxy.EdgeSessionProfile(rcBridge(), sessionID, n, port)
 	}
 	if profile.ValidName(n) {
 		return n
 	}
 	return ""
-}
-
-// edgeInferenceProfile is the profile a switch word names: "account" the
-// account profile; "route", no file or a word that is not a name the route whose
-// edge record holds this session's proxy port; any other word that profile. A
-// route no record names answers "".
-//
-// A word naming a profile is believed on its name alone, and that is a known
-// divergence from the word's owner: the edge proxy gates the same word on _switched,
-// which reads and unlinks the --switch handoff on the first request, so after
-// boot, a config reload or an edge restart — states #595 is open for — it logs
-// "was never brought up" and serves the edge's own route, while this reader
-// still answers the word and the hook builds aliases from a profile the edge no
-// longer serves. The proxy's live map is memory-only, so no on-disk signal here
-// can see that state; until #595 persists it, this is the ported rule's known
-// limit, pinned by the stale-word case in TestSessionProfileInAnEdgeSessionIsWhereInferenceRuns.
-func edgeInferenceProfile(account string, port int) string {
-	bridge := rcBridge()
-	word := "route"
-	if b, err := os.ReadFile(filepath.Join(bridge, "inference")); err == nil {
-		word = strings.TrimSpace(string(b))
-	}
-	switch {
-	case word == "account":
-		return account
-	case word != "route" && profile.ValidName(word):
-		return word
-	}
-	return edgeRoute(bridge, port)
 }
