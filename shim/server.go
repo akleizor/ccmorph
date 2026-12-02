@@ -19,10 +19,13 @@
 // the random half is load-bearing (see uniqueID).
 //
 // Requests keep the client's schema: body, metadata, the User-Agent and every
-// header go upstream exactly as sent, except one per-profile opt-in:
-// --random-device-id swaps the device_id inside metadata.user_id for a random
-// 64-hex value minted once per session. Per-profile rewrites come from Hooks,
-// compiled into a private main that calls Main.
+// header go upstream exactly as sent, except one per-profile opt-in and one
+// gateway edit: --random-device-id swaps the device_id inside metadata.user_id
+// for a random 64-hex value minted once per session, and a direct gateway gets
+// the per-request assignments of Claude Code's billing header removed from the
+// system text (util/billingheader), so its prompt cache stays warm across
+// turns. Per-profile rewrites come from Hooks, compiled into a private main
+// that calls Main.
 package shim
 
 import (
@@ -523,6 +526,14 @@ func (s *Server) relay(rq *request) {
 	swap := s.RandomDeviceID && isPost && (rq.path == pathMessages || rq.path == pathCount)
 	if len(body) > 0 && (swap || s.Hooks.RepairRequest != nil || s.Hooks.OutboundHeaders != nil) {
 		body, d = s.cleanRequest(body, docOf(), swap, &rq.session)
+	}
+	// Claude Code's per-request billing attribution sits in the cached prefix,
+	// so a direct gateway would rewrite its warm prompt cache every turn. The
+	// translator and Anthropic itself keep the body as sent.
+	if isMessagePost && len(body) > 0 && !s.behindTranslator() && directGateway(s.Target) {
+		if out, changed := stabilizeBilling(docOf()); changed {
+			body, d = out, reparse(out, d)
+		}
 	}
 	// Last, so hooks and routing read what the session wrote; the 400 resend
 	// starts from these bytes too.

@@ -565,6 +565,34 @@ ROUTE_SPEC = json.dumps({
     "key_sha256": hashlib.sha256(b"k").hexdigest()})
 REQUEST_BODY = json.dumps({"model": "m", "messages": []}).encode()
 
+# Claude Code 2.1.33x writes request-varying attribution into the billing
+# header at system[0]; a gateway caching on the forwarded prefix then rewrites
+# its warm prompt cache every turn.
+BILLING_STABLE = ("x-anthropic-billing-header: cc_version=2.1.332.a1b; "
+                  "cc_entrypoint=sdk-cli; cc_workload=cron;")
+BILLING_TURN_A = ("x-anthropic-billing-header: cc_version=2.1.332.a1b; cch=1111; "
+                  "cc_prev_req=req_A; cc_prompt_id=p_A; cc_turn_origin=user; "
+                  "cc_prompt_index=0; cc_turn_index=1; cc_prev_msg=m_A; "
+                  "cc_prev_prompt_index=0; cc_prev_turn_index=1; "
+                  "cc_dispatch_entrypoint=cli; cc_entrypoint=sdk-cli; cc_workload=cron;")
+BILLING_TURN_B = ("x-anthropic-billing-header: cc_version=2.1.332.a1b; cch=2222; "
+                  "cc_prompt_id=p_B; cc_turn_origin=agent; cc_turn_index=9; "
+                  "cc_entrypoint=sdk-cli; cc_workload=cron;")
+
+
+def billing_body(text):
+    """A deliberately spaced request with a 1h breakpoint, tools and messages."""
+    return ("{\n"
+            '  "model": "m",\n'
+            '  "max_tokens": 7,\n'
+            '  "tools": [ {"name": "Read", "input_schema": {"type": "object"}} ],\n'
+            '  "system": [\n'
+            '    {"type": "text", "text": ' + json.dumps(text) + ', "cache_control": {"type": "ephemeral", "ttl": "1h"}},\n'
+            '    {"type": "text", "text": "You are Claude Code."}\n'
+            '  ],\n'
+            '  "messages": [ {"role": "user", "content": [ {"type": "text", "text": "hi", "cache_control": {"type": "ephemeral", "ttl": "1h"}} ]} ]\n'
+            "}\n").encode()
+
 # The response id is the join key, so it must survive capture untouched — the
 # tool_use id beside it is the one id the shim DOES rewrite.
 CAPTURE_JSON = json.dumps({
@@ -1001,6 +1029,28 @@ class UsageSidecarTest(unittest.TestCase):
         with self.post(port) as r:
             self.assertEqual(upstream_bytes(self, r.read()), CAPTURE_JSON)
         self.assertFalse((self.state / "ccmorph" / "usage").exists())
+
+    def test_plain_shim_stabilizes_billing_prefix(self):
+        """The live llmgate route is the plain shim, which strips nothing else:
+        two turns whose bodies differ only in billing attribution must reach the
+        gateway as one byte-identical body (#986)."""
+        seen = []
+        CaptureUpstream.on_body = staticmethod(seen.append)
+        self.addCleanup(setattr, CaptureUpstream, "on_body", None)
+        # Pin everything the shim resolves outside the body, so the operator's
+        # own environment cannot decide what this test forwards.
+        env = {"CCMORPH_MODEL_ROUTE": "", "CCMORPH_INBOUND": "", "CCMORPH_MASK": "",
+               "CCMORPH_UPSTREAM_PROXY": "",
+               "HTTP_PROXY": "", "HTTPS_PROXY": "", "http_proxy": "", "https_proxy": "",
+               "NO_PROXY": "", "no_proxy": ""}
+        port = self.shim(env=env)
+        for text in (BILLING_TURN_A, BILLING_TURN_B):
+            with self.post(port, body=billing_body(text)) as r:
+                r.read()
+        self.assertEqual(len(seen), 2)
+        expected = billing_body(BILLING_STABLE)
+        self.assertEqual(seen[0], expected)
+        self.assertEqual(seen[1], expected)
 
     def test_unwritable_state_directory_never_changes_the_response(self):
         # A file where the sidecar wants its directory: every write fails.

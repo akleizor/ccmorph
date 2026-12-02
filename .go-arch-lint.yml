@@ -28,6 +28,7 @@ components:
       - util/modelsdev
       - util/proc
       - util/argparse
+      - util/billingheader
   domain:
     in:
       - profile

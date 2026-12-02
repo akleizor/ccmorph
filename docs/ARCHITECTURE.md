@@ -91,7 +91,7 @@ older release spells, kept empty by the installer.
 | `cli/` | The command: dispatch, help, every verb, doctor, the menus (`ui.go`, `menus.go`) and the launch (profile and model resolution, bridge and adapter, settings projection, the claude child, the relay loop). |
 | `profile/` | Reading and validating a profile's conf, and the environment-name lists (`envkeys.go`). |
 | `util/` | The small verbs the CLI and launch share: config store, profile setup, migrations, listings, process readers. |
-| `util/paths`, `util/modelid`, `util/proc` | Leaf packages every layer imports: the file layout and its locks; the model-id spellings (tier words, the `[1m]` window marker, the tier env key); whether a recorded pid is alive, gone or cannot be told (EPERM). See [ADR 0001](adr/0001-leaf-packages-own-shared-rules.md). |
+| `util/paths`, `util/modelid`, `util/proc`, `util/billingheader` | Leaf packages every layer imports: the file layout and its locks; the model-id spellings (tier words, the `[1m]` window marker, the tier env key); whether a recorded pid is alive, gone or cannot be told (EPERM); the per-request assignments of Claude Code's `x-anthropic-billing-header` block, which the shim, the agent proxy and the Remote Control edge remove before forwarding to a gateway. See [ADR 0001](adr/0001-leaf-packages-own-shared-rules.md). |
 
 ### Import boundaries
 
