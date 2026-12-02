@@ -1018,6 +1018,19 @@ that format and an example, never a parse error **[test]**, and the help page ke
 authored lines — the ccusage command on its own line, ready to copy — with every option
 described **[test]**.
 
+**The prompt-cache audit.** `libexec/ccmorph-core prompt-cache [--store DIR] [--window 24h]
+[--expect-old YYYY-MM-DD]` counts and scans the full receipt store through the export's
+locked reader, including compacted days. It uses complete receipts and compares a
+zero-read, positive-write call to an earlier write on the same route with the same
+head and a shared, unexpired breakpoint digest. The breakpoint position may change
+as messages are appended. Findings name the later receipt, not its prompt. This is
+receipt evidence, not a guarantee about the upstream account or the gateway's cache.
+Exit 1 means both calls are inside the rolling window or a receipt from `--expect-old`
+is still inside it. A matching pair outside the window is reported without failing it.
+Exit 3 means the scan could not establish a verdict (for example, no usable lineage
+in the window or no receipt from the expected UTC date); exit 2 means invalid arguments.
+The audit neither contacts a gateway nor modifies receipts.
+
 **The report.** `ccmorph-core shim report [--days N]` is the spend window over
 the same receipts plus the outcome log, one day by default and wider with `--days`
 **[test]**. It reads the outcome log first, then the day folders its rows need, beside

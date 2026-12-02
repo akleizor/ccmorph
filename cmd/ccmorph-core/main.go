@@ -57,6 +57,7 @@ var commands = map[string]func(args []string){
 	"quota":         func(a []string) { os.Exit(quota.Main(a, os.Stdin, os.Stdout, os.Stderr)) },
 	// the ccusage export of the receipt store; share/usage-export execs it
 	"usage-export": func(a []string) { os.Exit(quota.ExportMain(a, os.Stdout, os.Stderr)) },
+	"prompt-cache": func(a []string) { os.Exit(quota.PromptCacheMain(a, os.Stdout, os.Stderr)) },
 }
 
 // The Remote Control edge rules the add-on asks for by word. They live in
