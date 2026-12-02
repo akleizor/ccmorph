@@ -1564,6 +1564,20 @@ def same_session(record_id: str | None, pin_id: str | None) -> bool:
     return bool(left) and left == right
 
 
+_active_poll: dict | None = None   # None until a registered repo's active list is checked
+
+
+def note_active_poll(status: str, reason: str | None = None) -> None:
+    if status != "active":
+        return
+    global _active_poll
+    if reason is None:
+        _active_poll = {"failed": False}
+    elif not _active_poll or _active_poll.get("reason") != reason:
+        since = _active_poll["since"] if _active_poll and _active_poll["failed"] else int(time.time())
+        _active_poll = {"failed": True, "since": since, "reason": reason}
+
+
 def host_sessions(folders: list[str], status: str) -> tuple[str, list[tuple[str, dict]]]:
     """(token, [(repo folder, session)]) for the repo hosts' sessions with `status`.
 
@@ -1592,6 +1606,7 @@ def host_sessions(folders: list[str], status: str) -> tuple[str, list[tuple[str,
             except LOGIN_ERRORS:
                 signed_out = False
             if signed_out:
+                note_active_poll(status, "HTTP 401 (account signed out)")
                 if not signed_out_session_reported:
                     profile = account_name()
                     fix = (f"fix: ccmorph login {profile}" if profile
@@ -1602,10 +1617,17 @@ def host_sessions(folders: list[str], status: str) -> tuple[str, list[tuple[str,
                         f"{'HTTP 401' if malformed else e}; {fix}")
                     signed_out_session_reported = True
                 return "", []
+        # This record is read by doctor: never include a response sample,
+        # raw exception, or URL. The supervisor log has the responder detail.
         if malformed:
+            suffix = f" (HTTP {code})" if code is not None else ""
+            note_active_poll(status, "malformed session list answer" + suffix)
             return "", []          # its one diagnostic is the answer's own line
+        note_active_poll(status, f"HTTP {code}" if code is not None else
+                         "could not read the account login or session list")
         log(f"{status} session check failed: {e}")
         return "", []
+    note_active_poll(status)
     return token, [(envs[s["environment_id"]], s) for s in found
                    if s.get("environment_id") in envs]
 
@@ -3004,6 +3026,9 @@ class Clock:
 def cycle(hosts: "dict[str, Host]", repos: list[str], now: float, clock: Clock) -> bool:
     """The recovery and log-cap part of one main-loop tick. True when the idle
     check is due: main() then runs the archived-session cleanup."""
+    global _active_poll
+    if not repos:
+        _active_poll = None
     if now - clock.last_recover >= RECOVER_EVERY:     # a session with no process: bring it back
         clock.last_recover = now
         keep_login_fresh(clock, now)     # nothing else refreshes the account login (route sessions)
@@ -3012,6 +3037,8 @@ def cycle(hosts: "dict[str, Host]", repos: list[str], now: float, clock: Clock) 
         handed_back = recover_processless(repos, clock.recovered, up, clock.hand_back_failed,
                                           clock.parked, clock.hand_back_tries)
         recover_interrupted(repos, up, handed_back)
+        if _active_poll is not None and not host_envs(repos):
+            _active_poll = None
     if now - clock.last_idle_check < IDLE_CHECK:
         return False
     for h in hosts.values():
@@ -3083,7 +3110,10 @@ def main(argv: list[str]) -> int:
     inference_routes: set[str] = set()   # routes the loaded config names: their profiles' tiers reload too
     clock = Clock()
     stopping = []
-    pending = None   # a hosted record not yet written
+    global _active_poll
+    _active_poll = None
+    hosted = None
+    published = None
     signal.signal(signal.SIGTERM, lambda *_: stopping.append(1))
     signal.signal(signal.SIGINT, lambda *_: stopping.append(1))
     log(f"watching {config}")
@@ -3151,7 +3181,7 @@ def main(argv: list[str]) -> int:
                         log(f"edge: {route} refused, {owner} already owns the name "
                             f"{edge_name(owner)}{why}; its folders are not hosted")
                         refused.add(route)
-                pending = hosted_record(routes - refused, text)
+                hosted = hosted_record(routes - refused, text)
                 for route in sorted(routes):   # edges first: bridges start only once theirs is up
                     if route not in refused and f"edge:{route}" not in hosts:
                         e = Host(str(EDGES.parent), route, tiers=tiers[route])
@@ -3169,8 +3199,6 @@ def main(argv: list[str]) -> int:
         # or read-only config is retried rather than abandoned (the state is
         # in-memory: a supervisor restarted before it lands starts that one
         # conversation again, #355).
-        if pending is not None and publish_hosted(pending):
-            pending = None
         for folder in sorted(unrecorded):
             after = edit_config(config, folder, loaded=text)
             if after is None:                  # unreadable or read-only still: retry next tick
@@ -3228,6 +3256,10 @@ def main(argv: list[str]) -> int:
                 if after is not None and after[1] is not None:  # acknowledged: our own edit
                     text, seen = after             # (unacknowledged: `text` stays the loaded config)
                 log(f"{folder}: {sid} archived and idle > {limit / 86400:g} days; line retired")
+        if hosted is not None:
+            record = hosted if _active_poll is None else dict(hosted, poll=_active_poll)
+            if record != published and publish_hosted(record):
+                published = record
         time.sleep(TICK)
     for h in hosts.values():
         h.stop()

@@ -874,6 +874,7 @@ func (l *launcher) doctorRemoteControl(name string, f map[string]string) {
 		Routes     []string          `json:"routes"`
 		Overrides  map[string]string `json:"overrides"`
 		Supervisor *hostedSupervisor `json:"supervisor"`
+		Poll       json.RawMessage   `json:"poll"`
 	}
 	if json.Unmarshal(raw, &hosted) != nil || !slices.Contains(hosted.Routes, name) {
 		return
@@ -883,6 +884,19 @@ func (l *launcher) doctorRemoteControl(name string, f map[string]string) {
 			strconv.Itoa(hosted.Supervisor.Pid)+", which is not running — start it with "+
 			"launchctl kickstart -k gui/$(id -u)/com.ccmorph.rc-hosts")
 		return
+	}
+	// A malformed optional field cannot hide the rest of the hosting record.
+	// Unlike legacy tier information, a poll warning requires a live writer.
+	var poll struct {
+		Failed bool   `json:"failed"`
+		Since  int64  `json:"since"`
+		Reason string `json:"reason"`
+	}
+	pollFailed := hosted.Supervisor != nil && json.Unmarshal(hosted.Poll, &poll) == nil &&
+		poll.Failed && poll.Since > 0 && poll.Reason != ""
+	if pollFailed {
+		l.status("WARN", fmt.Sprintf("remote control: Code Sessions poll failed since %s: %s; see ~/Library/Logs/ccmorph/rc-hosts.log",
+			time.Unix(poll.Since, 0).UTC().Format(time.RFC3339), poll.Reason))
 	}
 	overrides := hosted.Overrides
 	// The served side is what the launcher published about its own edge; a
@@ -939,7 +953,9 @@ func (l *launcher) doctorRemoteControl(name string, f map[string]string) {
 		// Nothing to compare: no edge has published for this route (or only a
 		// twin's record, which is no one's live edge), and a fresh edge starts
 		// on the current map — nothing is stale yet.
-		l.status("INFO", "remote control: hosted; no edge record to compare (a running edge publishes one)")
+		if !pollFailed {
+			l.status("INFO", "remote control: hosted; no edge record to compare (a running edge publishes one)")
+		}
 		return
 	}
 	// GH-977: every session turn's reply answers asked-vs-served (the #920 audit),
@@ -1006,5 +1022,7 @@ func (l *launcher) doctorRemoteControl(name string, f map[string]string) {
 			"launchctl kickstart -k gui/$(id -u)/com.ccmorph.rc-hosts")
 		return
 	}
-	l.status("OK", "remote control: hosted; the edge pins the tiers this profile maps")
+	if !pollFailed {
+		l.status("OK", "remote control: hosted; the edge pins the tiers this profile maps")
+	}
 }

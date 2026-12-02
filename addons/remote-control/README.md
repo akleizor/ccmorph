@@ -190,6 +190,8 @@ At every config load the supervisor publishes the routes it hosts and those over
 `profiles/.rc-bridge/hosted.json` (removed when it stops cleanly), stamped with its pid
 and start so a record a killed supervisor left behind is never believed; `ccmorph doctor
 <profile>` compares that profile's edge against it.
+If the app shows an error, run `ccmorph doctor <route>` to check for a failed Code
+Sessions poll and see `~/Library/Logs/ccmorph/rc-hosts.log` for responder details.
 
 ## How it works
 

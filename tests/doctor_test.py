@@ -1463,6 +1463,45 @@ def test_doctor_reports_a_hosted_edge_only_when_its_pins_are_the_question_gh_881
         assert rows == [], result.stdout
 
 
+@pytest.mark.parametrize("case", ["failed", "healthy", "legacy", "not-object",
+                                  "not-boolean", "dead", "unstamped", "other-route"])
+def test_issue_1193_doctor_names_a_failing_session_poll(tmp_path, case):
+    tiers = {"fable": "gpt-6-astra", "haiku": "deepseek-v4.1-flash"}
+    hosts = RC_HOSTS.replace("route=demo", "route=other") if case == "other-route" else RC_HOSTS
+    make = rc_state(hosts=hosts, tiers=tiers,
+                    supervisor=a_gone_supervisor if case == "dead" else None)
+    poll = {"failed": True, "since": 1796000428,
+            "reason": "malformed session list answer (HTTP 200)"}
+
+    def setup(state):
+        make(state)
+        path = state / "profiles" / ".rc-bridge" / "hosted.json"
+        record = json.loads(path.read_text())
+        if case != "legacy":
+            record["poll"] = {"healthy": {"failed": False}, "not-object": "failed",
+                              "not-boolean": dict(poll, failed="true")}.get(case, poll)
+        if case == "unstamped":
+            record.pop("supervisor", None)
+        path.write_text(json.dumps(record))
+
+    result, _, _ = run_doctor(tmp_path, RC_GATEWAY_CONF, OK_CURL, setup=setup,
+                              env_extra={"TMPDIR": str(tmp_path), "NO_PROXY": "*", "no_proxy": "*",
+                                         **dict.fromkeys(("HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY",
+                                                          "http_proxy", "https_proxy", "all_proxy"), "")})
+    assert result.returncode == 0, result.stdout
+    assert result.stdout.splitlines()[-1] == "OK ready: start it with ccmorph run demo"
+    rows = [line for line in result.stdout.splitlines() if "remote control:" in line]
+    if case == "failed":
+        assert rows == ["WARN remote control: Code Sessions poll failed since 2026-11-30T01:00:28Z: "
+                        "malformed session list answer (HTTP 200); see ~/Library/Logs/ccmorph/rc-hosts.log"]
+    elif case == "dead":
+        assert len(rows) == 1 and rows[0].startswith("INFO remote control: not hosted;")
+    elif case == "other-route":
+        assert rows == []
+    else:
+        assert rows == ["OK remote control: hosted; the edge pins the tiers this profile maps"]
+
+
 @pytest.mark.parametrize("case", [
     "miss",       # the live edge recorded misses: a WARN names them and keeps its last line
     "clean",      # turns served as picked: an INFO says so

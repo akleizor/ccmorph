@@ -4845,6 +4845,90 @@ def test_session_list_keeps_http_error_and_empty_mutation_semantics(tmp_path, mo
     assert "malformed" not in capsys.readouterr().out
 
 
+def test_issue_1193_poll_health_is_published_and_cleared(tmp_path, monkeypatch, capsys):
+    """The #1129 HTML response is an outage, not evidence about the missing screenshot."""
+    for key, value in {"HOME": tmp_path, "TMPDIR": tmp_path, "NO_PROXY": "*",
+                       "no_proxy": "*"}.items():
+        monkeypatch.setenv(key, str(value))
+    for key in ("HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "http_proxy", "https_proxy", "all_proxy"):
+        monkeypatch.delenv(key, raising=False)
+    m = load()
+    cfg = tmp_path / "rc-hosts"
+    repo = tmp_path / "repo"
+    registration = repo / ".claude" / "rc-host.json"
+    registration.parent.mkdir(parents=True)
+    cfg.write_text(f"route=gw\n{repo}\n")
+    monkeypatch.setattr(m, "account_token", lambda: "private-test-bearer")
+    monkeypatch.setattr(m, "account_login", lambda: {})
+    monkeypatch.setattr(m, "account_name", lambda: "account")
+    monkeypatch.setattr(m, "keep_login_fresh", lambda *args: None)
+    monkeypatch.setattr(m, "restart_logged_out", lambda *args: None)
+    monkeypatch.setattr(m.Host, "stop", lambda self: None)
+    monkeypatch.setattr(m, "BUSY", tmp_path / "busy.json")
+
+    clock = [1000]
+    tick = [0]
+    private = b"private-test-bearer private-cursor private-body cse_01PRIVATE"
+
+    def respond(req):
+        if tick[0] <= 2:
+            return ListAnswer(200, b"<html>" + private + b"</html>", "text/html")
+        if tick[0] == 3:
+            return http_error(401, b'{"error":"' + private + b'"}')
+        if tick[0] <= 6:
+            return http_error(500, b'{"error":"' + private + b'"}')
+        return ListAnswer(200, b'{"data": []}', "application/json")
+
+    requests = serve_lists(m, monkeypatch, respond)
+    original_publish = m.publish_hosted
+    publications, records = [], []
+
+    def publish(record):
+        landed = original_publish(record)
+        publications.append((tick[0], landed))
+        return landed
+
+    monkeypatch.setattr(m, "publish_hosted", publish)
+    blocked = m.HOSTED.parent.with_suffix(".blocked")
+
+    def sleep(_):
+        records.append(json.loads(m.HOSTED.read_text()) if m.HOSTED.exists() else None)
+        if tick[0] == 0:
+            assert not requests, "an unregistered repo must not poll"
+            registration.write_text('{"environmentId":"env_01R"}')
+        elif tick[0] == 3:
+            m.HOSTED.parent.rename(blocked)
+            m.HOSTED.parent.touch()  # block the real writer across two ticks
+        elif tick[0] == 5:
+            m.HOSTED.parent.unlink()
+            blocked.rename(m.HOSTED.parent)
+        elif tick[0] == 8:
+            m.signal.getsignal(m.signal.SIGTERM)(m.signal.SIGTERM, None)
+        tick[0] += 1
+        clock[0] += m.RECOVER_EVERY
+
+    def start(host):
+        host.proc, host.started = FakeProc(), clock[0]
+
+    assert run_main(m, monkeypatch, tmp_path, cfg, start, sleep=sleep,
+                    clock=clock, exits=False) == 0
+    base = m.hosted_record({"gw"}, cfg.read_text())
+    assert records[0] == base
+    onset = 1000 + m.RECOVER_EVERY
+    assert records[1].get("poll") == {
+        "failed": True, "since": onset, "reason": "malformed session list answer (HTTP 200)"}
+    assert records[2] == records[1]
+    assert records[3]["poll"] == {"failed": True, "since": onset,
+                                  "reason": "HTTP 401 (account signed out)"}
+    assert records[4:6] == [None, None]
+    assert records[6]["poll"] == {"failed": True, "since": onset, "reason": "HTTP 500"}
+    assert records[7] == records[8] == dict(base, poll={"failed": False})
+    assert publications == [(0, True), (1, True), (3, True), (4, False), (5, False),
+                            (6, True), (7, True)]
+    assert capsys.readouterr().out.count("cannot publish") == 1
+    assert not m.HOSTED.exists()
+
+
 def test_malformed_session_list_keeps_state_and_recovers(tmp_path, monkeypatch, capsys):
     """A non-JSON active list is this poll's failure, not an empty account: BUSY,
     the park/retry/failure state and every host stay exactly as they were and
