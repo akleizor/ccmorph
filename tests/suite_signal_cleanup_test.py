@@ -272,18 +272,28 @@ class Case:
                 stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=env,
                 start_new_session=True)
 
-    def read_pid(self, name):
-        return int((self.oob / name).read_text().strip())
+    def read_pid(self, name, why):
+        """Wait for the recorded pid to be *said*, not merely opened: the
+        redirect creates the file a moment before zsh writes the number, and an
+        empty read is that moment, not a missing registration."""
+        found = []
+
+        def _ready():
+            try:
+                found.append(int((self.oob / name).read_text().strip()))
+            except (OSError, ValueError):
+                return False
+            return True
+
+        assert wait_until(_ready, HANG_TIMEOUT), why
+        return found[0]
 
     def arm_and_release(self):
         """Wait for the fixture children and the bystander separately,
         prefill the selected pipes, then release the worker into its print."""
-        assert wait_until(lambda: (self.oob / "child_pid").exists(), HANG_TIMEOUT), \
-            "the armed child never recorded its pid"
-        self.child_pid = self.read_pid("child_pid")
-        assert wait_until(lambda: (self.oob / "grand_pid").exists(), HANG_TIMEOUT), \
-            "the TERM-ignoring grandchild never armed"
-        self.grand_pid = self.read_pid("grand_pid")
+        self.child_pid = self.read_pid("child_pid", "the armed child never recorded its pid")
+        self.grand_pid = self.read_pid(
+            "grand_pid", "the TERM-ignoring grandchild never armed")
 
         self.alive_file = self.oob / "bystander_alive"
         self.term_file = self.oob / "bystander_term"
