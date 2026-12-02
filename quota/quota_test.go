@@ -2175,10 +2175,10 @@ func TestQuotaSpendCountsARowAMoveRelocatesBetweenItsListingAndReads(t *testing.
 	read := func() Entry { tallyMemo.key = ""; return spendEntry("gw", "") }
 	e := read()
 	if e.Error != "" || e.Spend == nil {
-		t.Fatalf("a receipt the move relocated mid-read was answered as an unreadable store: %+v", e)
+		t.Fatalf("kind 58: a receipt the move relocated between the flat listing and its read was answered as an unreadable store (observed %+v, want no error and a spend): the mover's ENOENT at stat or open is relocation, not a permissions verdict; repair: skip the vanished name without marking the store unreadable or partial, so the day name the move's link made still counts the row", e)
 	}
 	if s := e.Spend; s.MonthUSD != 4 || s.MonthTurns != 3 || s.TodayUSD != 1 || s.TodayTurns != 1 {
-		t.Fatalf("a row a move relocated between the listing and the reads was lost: %+v", s)
+		t.Fatalf("kind 58: a row a move relocated between the listing and the reads was lost or double-counted (observed month $%.2f/%d turns, today $%.2f/%d turns; want month $4.00/3 turns, today $1.00/1 turn): the flat name left after the listing and its day name was created only after it, so a name-keyed read loses the row or counts both names; repair: skip the vanished flat name without a verdict and count the row through the day name the move's link made", s.MonthUSD, s.MonthTurns, s.TodayUSD, s.TodayTurns)
 	}
 	if hookErr != nil {
 		t.Fatal(hookErr)
@@ -2201,13 +2201,13 @@ func TestQuotaSpendSkipsANameThatLeftBeforeItsStat(t *testing.T) {
 	t.Cleanup(func() { receiptsListed = nil })
 	marks, partial, ok := receiptMarks(dir)
 	if !ok {
-		t.Fatal("a folder whose receipt left before its stat was not readable")
+		t.Fatal("kind 58: a folder whose receipt left between the listing and its stat was answered as unreadable (observed ok=false, want ok=true): the mover's remove is relocation, not a permissions fault; repair: treat a name gone at stat as skipped, never as an unreadable folder")
 	}
 	if partial {
-		t.Fatal("a name that left before its stat marked the read partial")
+		t.Fatal("kind 58: a name that left before its stat marked the read partial (observed partial=true, want false): the mover's remove is relocation, not an unreadable receipt; repair: skip the vanished name without a partial verdict")
 	}
 	if len(marks) != 0 {
-		t.Fatalf("a name that left before its stat was kept: %+v", marks)
+		t.Fatalf("kind 58: a name that left before its stat was kept as a receipt (observed marks %+v, want none): the listing saw a name the mover removed before its stat; repair: skip it as gone, never as a receipt or an unreadable one", marks)
 	}
 }
 
@@ -2268,13 +2268,13 @@ func TestQuotaSpendRetriesAFlatReceiptItCouldNotRead(t *testing.T) {
 	// export give the same store (#654).
 	if e := read(); !strings.Contains(e.Error, "a.json") || e.Spend == nil ||
 		e.Spend.MonthTurns != 0 || e.Spend.UnreadableReceipts != 1 {
-		t.Fatalf("an unreadable receipt was not skipped and named: %+v %+v", e, e.Spend)
+		t.Fatalf("kind 58: a genuinely unreadable receipt was not skipped and named (observed entry %+v, spend %+v; want the error to name a.json, 0 month turns and 1 unreadable receipt): a permissions error is a real unreadable receipt, not the mover's ENOENT; repair: skip it, name it, and leave it out of the totals without caching absence", e, e.Spend)
 	}
 	if err := os.Chmod(path, 0o600); err != nil {
 		t.Fatal(err)
 	}
 	if s := read().Spend; s.MonthUSD != 2 || s.MonthTurns != 1 {
-		t.Fatalf("a receipt that could not be read was remembered as absent: %+v", s)
+		t.Fatalf("kind 58: a receipt that could not be read was remembered as absent (observed %+v, want month $2.00/1 turn): an unreadable receipt's absence must not be cached; repair: re-read the name once the permission returns, so its bytes still count", s)
 	}
 }
 
@@ -2304,15 +2304,15 @@ func TestQuotaSpendRetriesAFlatReceiptTheMoveTook(t *testing.T) {
 	t.Cleanup(func() { receiptsMarked = nil })
 	read := func() Entry { tallyMemo.key = ""; return spendEntry("gw", "") }
 	if e := read(); e.Error != "" || e.Spend == nil {
-		t.Fatalf("a receipt the move took mid-read was answered as an unreadable store: %+v", e)
+		t.Fatalf("kind 58: a receipt the move took between the flat listing and its read was answered as an unreadable store (observed %+v, want no error and a spend): the mover's ENOENT at open is relocation, not a permissions verdict; repair: skip the vanished name without marking the store unreadable or caching absence", e)
 	}
 	if s := read().Spend; s.MonthUSD != 0 || s.MonthTurns != 0 {
-		t.Fatalf("a store whose one receipt was moved out was not empty: %+v", s)
+		t.Fatalf("kind 58: a store whose one receipt a move took mid-read was not empty (observed %+v, want month $0.00/0 turns): the moved name is gone, not unreadable; repair: skip it without a verdict and cache no absence", s)
 	}
 	// The name returns with the very bytes and times it left with.
 	writeReceipt(t, flat, "resp_a", "turn_a", "2026-10-18T09:00:00Z", 2, when)
 	if s := read().Spend; s.MonthUSD != 2 || s.MonthTurns != 1 {
-		t.Fatalf("a receipt that returned after a mid-read move was remembered as absent: %+v", s)
+		t.Fatalf("kind 58: a receipt that returned after a mid-read move was remembered as absent (observed %+v, want month $2.00/1 turn): a name the move took must not be cached as absent; repair: re-read the name when it returns with the same bytes and times", s)
 	}
 }
 
