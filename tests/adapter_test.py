@@ -1465,14 +1465,19 @@ class AdapterTest(unittest.TestCase):
         # Linux a wildcard bind probe conflicts with such a listener even
         # though the loopback endpoint is free; the occupancy check asks the
         # endpoint address directly instead.
-        finder = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-        try:
-            finder.connect(("10.255.255.255", 1))   # picks the route; sends nothing
-            lan = finder.getsockname()[0]
-        finally:
-            finder.close()
-        if lan in ("0.0.0.0", "127.0.0.1"):
-            self.skipTest("no second address on this machine")
+        if sys.platform.startswith("linux"):
+            # The loopback block supplies a second address even in a network
+            # namespace with no LAN route. Keep the real bind/assertion below.
+            lan = "127.0.0.2"
+        else:
+            finder = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+            try:
+                finder.connect(("10.255.255.255", 1))   # picks the route; sends nothing
+                lan = finder.getsockname()[0]
+            finally:
+                finder.close()
+            if lan in ("0.0.0.0", "127.0.0.1"):
+                self.skipTest("no second address on this machine")
         other, p = listener_outside_the_ephemeral_pool(lan)
         other.listen(8)
         self.addCleanup(other.close)
