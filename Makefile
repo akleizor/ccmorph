@@ -120,6 +120,12 @@ test-go:
 # the subject reads, and pay a stub's first exec before the probe, so a test
 # that would redden on an operator's machine reddens here too.
 	ANTHROPIC_DEFAULT_HAIKU_MODEL=claude-haiku-5-5 ANTHROPIC_DEFAULT_SONNET_MODEL=claude-sonnet-5-5 ANTHROPIC_DEFAULT_OPUS_MODEL=claude-opus-5-5 go test -count=1 ./... || { echo "red under the tier env a live ccmorph session carries (ANTHROPIC_DEFAULT_HAIKU/SONNET/OPUS_MODEL): env is a tool too — the launcher exports these for every session, so every package's tests run on the machine that carries them; fix it by pinning with t.Setenv every tier env the subject reads and by paying a stub's first exec in the test, not by scrubbing this line (#1146, #1155, REVIEW.md)"; exit 1; }
+# A test whose verdict is the race detector cannot fail unless something runs
+# it with -race: this step is that something, so CI (macos+ubuntu, make
+# test-go) enforces what a Concurrent* test's comment promises. The name
+# pattern is how a future Concurrent* test joins this step without an edit
+# here; keep -race to this named set, not to the full-suite lines above.
+	go test -race -count=1 -run 'Concurrent' ./cli || { echo "red under -race (Concurrent* in ./cli): a test whose verdict is the race detector cannot fail when nothing runs it under -race — its own assertions prove the sharing, this step proves the race; fix it by restoring the guards the shared state needs, not by dropping -race from this step (#1185)"; exit 1; }
 
 # The Hive's gate on every landing, and what `make test` runs. Each suite works in
 # its own scratch homes and mostly waits on process spawns, so they overlap: 185 s
