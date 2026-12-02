@@ -277,3 +277,20 @@ func TestLongTextIsCutByCharacters(t *testing.T) {
 		t.Fatal("text at the limit was cut")
 	}
 }
+
+// test_the_edge_shared_normalization_never_appends_after_a_prefill_tail
+//
+// #1190: answering a backend that refuses requests ending with a model turn is
+// the launcher's routed-turn decision, not part of the portable form the edge
+// shares. The edge's normalization leaves a prefill tail exactly as written.
+func TestTheEdgeNormalizationNeverAppendsAfterAPrefillTail(t *testing.T) {
+	for _, body := range []string{
+		`{"messages":[{"role":"assistant","content":"here is the running summary"}]}`,
+		`{"messages":[{"role":"assistant","content":[{"type":"text","text":"here it comes"}]}]}`,
+	} {
+		p := mustObj(t, body)
+		if normalizeBody(p, modelRule{}) || enc(t, p) != body {
+			t.Fatalf("the edge answered a prefill tail: %s -> %s", body, enc(t, p))
+		}
+	}
+}

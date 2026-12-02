@@ -479,3 +479,232 @@ func TestACompressedAgentTurnInASessionIsClaimedAndStaysCompressed(t *testing.T)
 		t.Fatalf("the gzipped first turn was not claimed and sent on gzipped: enc=%q err=%v %.200s", g.enc, err, body)
 	}
 }
+
+// test_a_routed_prefill_turn_is_answered_before_the_backend_refuses_it
+//
+// #1190: a subagent's loop can end with Claude Code writing the model's next
+// reply's first words for it (an assistant prefill), and a backend that will
+// not answer its own last turn refuses that request ("requests ending with a
+// model turn"). The proxy answers exactly that request — a routed POST to the
+// messages endpoint of an endpoint that is not first party — with a user turn
+// of its own before the body leaves.
+func TestARoutedPrefillTurnIsAnsweredBeforeTheBackendRefusesIt(t *testing.T) {
+	prefill := `{"model":"claude-opus-5-5","messages":[{"role":"user","content":"walk the screens"},{"role":"assistant","content":"Three screens walked; here is"}]}`
+	sendTurn := func(t *testing.T, c *http.Client, agent, path, body string) {
+		t.Helper()
+		req, _ := http.NewRequest("POST", "https://api.anthropic.com"+path, strings.NewReader(body))
+		if agent != "" {
+			req.Header.Set(AgentHeader, agent)
+		}
+		req.Header.Set(SessionHeader, "s1")
+		resp, err := c.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		io.ReadAll(resp.Body)
+		resp.Body.Close()
+	}
+	endsOnTheModel := func(b map[string]any) bool {
+		msgs := b["messages"].([]any)
+		last := msgs[len(msgs)-1].(map[string]any)
+		return last["role"] == "assistant"
+	}
+	p, c, first, gw, _ := harness(t)
+	if err := LeavePick(p.Dir, "s1", "walk the screens", Pick{Word: "ds", Model: "deepseek-v5"}); err != nil {
+		t.Fatal(err)
+	}
+
+	sendTurn(t, c, "agent1", "/v1/messages", prefill)
+	got := <-gw
+	msgs := got.body["messages"].([]any)
+	last := msgs[len(msgs)-1].(map[string]any)
+	if last["role"] != "user" || last["content"] != continueTurn {
+		t.Fatalf("no continuation turn was appended: %v", msgs)
+	}
+	if prev := msgs[len(msgs)-2].(map[string]any); prev["role"] != "assistant" || prev["content"] != "Three screens walked; here is" {
+		t.Fatalf("the prefill did not stay second to last: %v", prev)
+	}
+
+	// The gate's guards. The session's own thread is never a routed turn: its
+	// prefill reaches first party as it was written.
+	sendTurn(t, c, "", "/v1/messages", prefill)
+	if g := <-first; !endsOnTheModel(g.body) || len(g.body["messages"].([]any)) != 2 {
+		t.Fatalf("the main thread's turn was changed: %v", g.body)
+	}
+	// An agent no pick was left for is still on the session's route: unchanged
+	// there too.
+	sendTurn(t, c, "agent-unbound", "/v1/messages", prefill)
+	if g := <-first; !endsOnTheModel(g.body) || len(g.body["messages"].([]any)) != 2 {
+		t.Fatalf("an unbound agent's turn was changed: %v", g.body)
+	}
+	// count_tokens answers from a body that never goes as a turn: the bound
+	// agent's prefill is still counted exactly as written.
+	sendTurn(t, c, "agent1", "/v1/messages/count_tokens", prefill)
+	if g := <-gw; !endsOnTheModel(g.body) || len(g.body["messages"].([]any)) != 2 {
+		t.Fatalf("a count_tokens body was repaired: %v", g.body)
+	}
+}
+
+// test_the_prefill_repair_follows_only_a_plain_text_assistant_tail
+//
+// Only a tail of plain model text is answered: one holding a tool_use is an
+// outstanding call, one holding thinking is signed reasoning, and one holding
+// anything else is not a prefill. Those, and every tail that is not the
+// model's own, leave byte for byte.
+func TestAPrefillRepairFollowsOnlyAPlainTextAssistantTail(t *testing.T) {
+	gwTarget := Target{Base: &url.URL{Scheme: "https", Host: "gw.example"}}
+	const appended = `,{"role":"user","content":"Continue from the preceding assistant message."}]}`
+	for _, tc := range []struct{ name, pick, body, want string }{
+		{"string prefill", "",
+			`{"messages":[{"role":"user","content":"go"},{"role":"assistant","content":"here is the summary:"}]}`,
+			`{"messages":[{"role":"user","content":"go"},{"role":"assistant","content":"here is the summary:"}` + appended},
+		{"one text block", "",
+			`{"messages":[{"role":"assistant","content":[{"type":"text","text":"here it comes"}]}]}`,
+			`{"messages":[{"role":"assistant","content":[{"type":"text","text":"here it comes"}]}` + appended},
+		{"two text blocks", "",
+			`{"messages":[{"role":"assistant","content":[{"type":"text","text":"a"},{"type":"text","text":"b"}]}]}`,
+			`{"messages":[{"role":"assistant","content":[{"type":"text","text":"a"},{"type":"text","text":"b"}]}` + appended},
+		{"a loop's history keeps every id", "",
+			`{"messages":[{"role":"user","content":"go"},{"role":"assistant","content":[{"type":"thinking","thinking":"hmm","signature":"sig-1"},{"type":"tool_use","id":"toolu_1","name":"Bash","input":{}}]},{"role":"user","content":[{"type":"tool_result","tool_use_id":"toolu_1","content":"ok"}]},{"role":"assistant","content":"so far"}]}`,
+			`{"messages":[{"role":"user","content":"go"},{"role":"assistant","content":[{"type":"thinking","thinking":"hmm","signature":"sig-1"},{"type":"tool_use","id":"toolu_1","name":"Bash","input":{}}]},{"role":"user","content":[{"type":"tool_result","tool_use_id":"toolu_1","content":"ok"}]},{"role":"assistant","content":"so far"}` + appended},
+		{"a model swap and the repair in one body", "picked",
+			`{"model":"asked","messages":[{"role":"assistant","content":"opening line"}]}`,
+			`{"model":"picked","messages":[{"role":"assistant","content":"opening line"}` + appended},
+		{"user tail", "", `{"messages":[{"role":"user","content":"your turn"}]}`, `{"messages":[{"role":"user","content":"your turn"}]}`},
+		{"tool_use tail", "",
+			`{"messages":[{"role":"assistant","content":[{"type":"tool_use","id":"toolu_1","name":"Bash","input":{}}]}]}`,
+			`{"messages":[{"role":"assistant","content":[{"type":"tool_use","id":"toolu_1","name":"Bash","input":{}}]}]}`},
+		{"thinking tail", "",
+			`{"messages":[{"role":"assistant","content":[{"type":"thinking","thinking":"hmm","signature":"sig-1"}]}]}`,
+			`{"messages":[{"role":"assistant","content":[{"type":"thinking","thinking":"hmm","signature":"sig-1"}]}]}`},
+		{"text then tool_use", "",
+			`{"messages":[{"role":"assistant","content":[{"type":"text","text":"calling"},{"type":"tool_use","id":"toolu_1","name":"Bash","input":{}}]}]}`,
+			`{"messages":[{"role":"assistant","content":[{"type":"text","text":"calling"},{"type":"tool_use","id":"toolu_1","name":"Bash","input":{}}]}]}`},
+		{"redacted_thinking tail", "",
+			`{"messages":[{"role":"assistant","content":[{"type":"redacted_thinking","data":"blob"}]}]}`,
+			`{"messages":[{"role":"assistant","content":[{"type":"redacted_thinking","data":"blob"}]}]}`},
+		{"empty block array", "", `{"messages":[{"role":"assistant","content":[]}]}`, `{"messages":[{"role":"assistant","content":[]}]}`},
+		{"null content", "", `{"messages":[{"role":"assistant","content":null}]}`, `{"messages":[{"role":"assistant","content":null}]}`},
+		{"no content", "", `{"messages":[{"role":"assistant"}]}`, `{"messages":[{"role":"assistant"}]}`},
+		{"tail not an object", "", `{"messages":[42]}`, `{"messages":[42]}`},
+		{"no messages", "", `{"model":"m"}`, `{"model":"m"}`},
+		{"empty messages", "", `{"messages":[]}`, `{"messages":[]}`},
+		{"null messages", "", `{"messages":null}`, `{"messages":null}`},
+		{"messages not an array", "", `{"messages":"x"}`, `{"messages":"x"}`},
+		{"not JSON", "", `nope`, `nope`},
+	} {
+		got := string(rewriteBody([]byte(tc.body), tc.pick, gwTarget, true))
+		if got != tc.want {
+			t.Errorf("%s: got %s want %s", tc.name, got, tc.want)
+		}
+	}
+	// Once answered, the turn is never answered twice: the continuation tail is
+	// a user turn, so a second pass leaves the body alone.
+	once := rewriteBody([]byte(`{"messages":[{"role":"assistant","content":"x"}]}`), "", gwTarget, true)
+	if twice := rewriteBody(once, "", gwTarget, true); !bytes.Equal(once, twice) {
+		t.Fatalf("the repair applied twice: %s", twice)
+	}
+}
+
+// test_the_prefill_repair_gate_is_a_routed_messages_post
+func TestThePrefillRepairGateIsARoutedMessagesPost(t *testing.T) {
+	first := Target{Base: &url.URL{Scheme: "https", Host: anthropicHost}}
+	gw := Target{Base: &url.URL{Scheme: "https", Host: "gw.example", Path: "/anthropic"}}
+	if !wantsTailRepair(http.MethodPost, gw, "/v1/messages") {
+		t.Fatal("a routed messages POST is exactly what the repair answers")
+	}
+	for _, guard := range []struct {
+		what, method, path string
+		t                  Target
+	}{
+		{"first party", http.MethodPost, "/v1/messages", first},
+		{"a GET", http.MethodGet, "/v1/messages", gw},
+		{"count_tokens", http.MethodPost, "/v1/messages/count_tokens", gw},
+		{"a messages subpath", http.MethodPost, "/v1/messages/batches", gw},
+		{"another endpoint", http.MethodPost, "/v1/models", gw},
+	} {
+		if wantsTailRepair(guard.method, guard.t, guard.path) {
+			t.Fatalf("the repair fired for %s", guard.what)
+		}
+	}
+}
+
+// test_a_repaired_prefill_stays_compressed_end_to_end
+//
+// The repair reads the body decoded and the request goes on in the coding it
+// came in: the repaired bytes are gzipped again for the wire, and a turn that
+// needs no repair never has its bytes re-encoded at all.
+func TestAPrefillRepairKeepsTheRequestCompressed(t *testing.T) {
+	type got struct {
+		enc  string
+		body []byte
+	}
+	seenc := make(chan got, 2)
+	gw := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		b, _ := io.ReadAll(r.Body)
+		seenc <- got{r.Header.Get("Content-Encoding"), b}
+	}))
+	defer gw.Close()
+	ca, err := LoadCA(filepath.Join(t.TempDir(), "ca"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	origin, _ := url.Parse("http://127.0.0.1:1") // the session's own route: never reached
+	gwURL, _ := url.Parse(gw.URL)
+	dir := filepath.Join(t.TempDir(), "agents")
+	p, err := Start(ca, Options{Dir: dir, Origin: origin, Logf: t.Logf,
+		Resolve: func(Pick) (Target, error) { return Target{Base: gwURL, Key: "k"}, nil }})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer p.Close()
+	send := func(t *testing.T, prompt, body string) []byte {
+		t.Helper()
+		if err := LeavePick(dir, "s1", prompt, Pick{Word: "gw", Model: "picked-model"}); err != nil {
+			t.Fatal(err)
+		}
+		wire := encodeBody([]byte(body), gzipCoding)
+		req, _ := http.NewRequest("POST", "http://127.0.0.1:"+itoa(p.Port())+"/v1/messages", bytes.NewReader(wire))
+		req.Header.Set("Content-Encoding", "gzip")
+		req.Header.Set(AgentHeader, "agent-1")
+		req.Header.Set(SessionHeader, "s1")
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		resp.Body.Close()
+		select {
+		case g := <-seenc:
+			if g.enc != "gzip" {
+				t.Fatalf("the turn lost its coding on the way: %q", g.enc)
+			}
+			return g.body
+		case <-time.After(10 * time.Second):
+			t.Fatal("the agent's turn never reached its pick's endpoint")
+			return nil
+		}
+	}
+	decoded := func(wire []byte) string {
+		h := http.Header{}
+		h.Set("Content-Encoding", "gzip")
+		plain, _, err := decodeBody(wire, h, 1<<20)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return string(plain)
+	}
+	// The model already matches the pick, so the appended turn is the only
+	// change: the gateway reads it gzipped, with the continuation last, on a
+	// wire that is not the bytes the agent sent.
+	pre := `{"model":"picked-model","messages":[{"role":"user","content":"walk the screens"},{"role":"assistant","content":"Three screens walked;"}]}`
+	out := send(t, "walk the screens", pre)
+	if s := decoded(out); !strings.HasSuffix(s, `{"role":"user","content":"Continue from the preceding assistant message."}]}`) {
+		t.Fatalf("the repaired turn did not arrive gzipped and repaired: %s", s)
+	}
+	// A turn needing no repair, asking the model the pick serves, is sent on
+	// byte for byte: the wire the gateway reads is the wire the agent wrote.
+	untouched := `{"model":"picked-model","messages":[{"role":"user","content":"one more screen"}]}`
+	if out := send(t, "one more screen", untouched); decoded(out) != untouched {
+		t.Fatalf("a no-op rewrite re-encoded the body: %s", decoded(out))
+	}
+}

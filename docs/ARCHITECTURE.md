@@ -2167,7 +2167,15 @@ credential (a Claude token, or another Claude account's keychain sign-in, as OAu
 adapter started for that profile and model and tied to the Claude process; a provider profile through its shared bridge, joined or started as its own launch does and released when the session ends), its
 model set to the pick, and, off first party, the fields only first party
 accepts made portable as the edge does. Main-thread requests pass through
-untouched. An expired account sign-in is renewed by Claude Code itself (`claude auth status`), never by a token call of ccmorph's. The hook leaves a pick only for a profile the proxy can carry
+untouched. One routed turn is answered before it leaves: a POST whose origin-relative path is
+exactly `/v1/messages` to an endpoint that is not first party, whose last message is the model's
+own plain text (Claude Code's prefill of the subagent's next reply), gets a user turn appended
+asking to continue from it — a backend that refuses "requests ending with a model turn" would
+otherwise kill the loop mid-task (#1190). Only that gate and that shape: a tail holding a
+`tool_use` or a `thinking` block carries an outstanding call or signed reasoning and is never
+followed by an appended turn, and first party, `count_tokens`, the session's own thread and the
+edge's shared normalization all keep the request as written. An expired account sign-in is
+renewed by Claude Code itself (`claude auth status`), never by a token call of ccmorph's. The hook leaves a pick only for a profile the proxy can carry
 (`token`, `apikey`, `proxy`, `provider`, `sub`); any other falls back to the session's aliases.
 
 **The Remote Control edge is the same proxy in edge mode** (`agentproxy/edge*.go`,

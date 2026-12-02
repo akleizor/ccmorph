@@ -349,7 +349,8 @@ func (p *Proxy) route(r *http.Request, d *decision, pick Pick) error {
 	}
 	// The body is read decoded and goes on in the coding it came in: byte for
 	// byte when nothing changed.
-	if out := rewriteBody(d.plain, pick.Model, t); !bytes.Equal(out, d.plain) {
+	repair := wantsTailRepair(r.Method, t, strings.TrimPrefix(d.url.Path, originPath(p.Origin)))
+	if out := rewriteBody(d.plain, pick.Model, t, repair); !bytes.Equal(out, d.plain) {
 		d.body = encodeBody(out, d.coding)
 	}
 	out := join(t.Base, &url.URL{Path: strings.TrimPrefix(d.url.Path, originPath(p.Origin)), RawQuery: d.url.RawQuery})

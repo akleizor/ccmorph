@@ -84,9 +84,11 @@ var turnFields = regexp.MustCompile(`\s*\b(?:cch|cc_prev_req|cc_prompt_id|cc_tur
 const billingHeader = "x-anthropic-billing-header:"
 
 // rewriteBody points the body at the served model and, for an endpoint that
-// is not first party, drops what only first party accepts. It returns the body
-// unchanged when nothing changed or it is not a JSON object.
-func rewriteBody(body []byte, pick string, t Target) []byte {
+// is not first party, drops what only first party accepts. With repairTail it
+// also answers a backend that refuses requests ending with a model turn
+// (appendAfterPrefill). It returns the body unchanged when nothing changed or
+// it is not a JSON object.
+func rewriteBody(body []byte, pick string, t Target, repairTail bool) []byte {
 	v, err := ordjson.Parse(body)
 	p, ok := v.(*ordjson.Obj)
 	if err != nil || !ok {
@@ -101,7 +103,71 @@ func rewriteBody(body []byte, pick string, t Target) []byte {
 	if !t.FirstParty() {
 		changed = makePortable(p, true) || changed
 	}
+	if repairTail && appendAfterPrefill(p) {
+		changed = true
+	}
 	return reencode(body, p, changed)
+}
+
+// continueTurn is the user turn that follows a repaired prefill.
+const continueTurn = "Continue from the preceding assistant message."
+
+// wantsTailRepair is the whole gate for appendAfterPrefill: only a POST whose
+// origin-relative path is exactly the messages endpoint of an endpoint that is
+// not first party is a turn that backend may refuse. First party takes the
+// session's request as it is; count_tokens answers from a body it never sends
+// as a turn; anything else keeps its shape.
+func wantsTailRepair(method string, t Target, path string) bool {
+	return method == http.MethodPost && !t.FirstParty() && path == "/v1/messages"
+}
+
+// appendAfterPrefill answers a routed backend that refuses "requests ending
+// with a model turn" (#1190). Claude Code sometimes opens a subagent's turn by
+// writing the model's next reply's first words for it (an assistant prefill);
+// the request then ends on an assistant turn and such a backend will not
+// answer its own last turn. When the request's last message is the model's own
+// plain text — a string, or text blocks only — a user turn asking for the
+// continuation is appended, so the turn ends on the user as the backend
+// demands and the prefill stays where it was, second to last. No other tail
+// is touched: one holding a tool_use or a thinking block carries an
+// outstanding call or signed reasoning, and appending after it would falsify
+// the conversation the model has to answer. It reports whether it changed p.
+func appendAfterPrefill(p *ordjson.Obj) bool {
+	v, _ := p.Get("messages")
+	msgs, ok := v.([]any)
+	if !ok || len(msgs) == 0 {
+		return false
+	}
+	last, ok := msgs[len(msgs)-1].(*ordjson.Obj)
+	if !ok {
+		return false
+	}
+	if role, _ := str(last, "role"); role != "assistant" {
+		return false
+	}
+	switch c := field(last, "content").(type) {
+	case string:
+	case []any:
+		if len(c) == 0 {
+			return false
+		}
+		for _, b := range c {
+			m, ok := b.(*ordjson.Obj)
+			if !ok {
+				return false
+			}
+			if t, _ := str(m, "type"); t != "text" {
+				return false
+			}
+		}
+	default: // null, missing, or not content a turn ends on
+		return false
+	}
+	u := ordjson.New()
+	u.Set("role", "user")
+	u.Set("content", continueTurn)
+	p.Set("messages", append(msgs, u))
+	return true
 }
 
 // reencode is p as bytes when it changed, else the original body.
