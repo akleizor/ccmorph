@@ -261,6 +261,13 @@ func profileRead(args []string, _ io.Reader, out, errw io.Writer) int {
 // VAR=value per entry, with its type. A refusal is the error; removed-key notices
 // go to notice.
 func ProfileEnv(state, profiles, name string, notice func(string)) (typ string, env []string, err error) {
+	typ, _, env, err = ProfileEnvWithProvider(state, profiles, name, notice)
+	return
+}
+
+// ProfileEnvWithProvider also returns the configured provider from the same
+// validated profile as the launch environment.
+func ProfileEnvWithProvider(state, profiles, name string, notice func(string)) (typ, provider string, env []string, err error) {
 	f, err := profile.Read(state, name, true, profile.Defaults(), notice)
 	if err == nil {
 		err = profile.Validate(name, f)
@@ -269,9 +276,9 @@ func ProfileEnv(state, profiles, name string, notice func(string)) (typ string, 
 		env, err = profile.Env(name, profiles, f)
 	}
 	if err != nil {
-		return "", nil, err
+		return "", "", nil, err
 	}
-	return f["type"], env, nil
+	return f["type"], f["provider"], env, nil
 }
 
 // profileEnv is `util profile-env <state dir> <profiles dir> <name>`: ProfileEnv as

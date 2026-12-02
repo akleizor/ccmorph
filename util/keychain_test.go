@@ -13,6 +13,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"strconv"
 	"strings"
 	"testing"
@@ -21,6 +22,30 @@ import (
 	"github.com/akleizor/ccmorph/ctxwindow"
 	"github.com/akleizor/ccmorph/profile"
 )
+
+func TestProfileEnvWithProviderReadsTheConfiguredProvider(t *testing.T) {
+	state := t.TempDir()
+	profiles := filepath.Join(state, "profiles")
+	for _, tc := range []struct{ typ, provider, conf string }{
+		{"provider", "codex", "type=provider\nprovider=codex\nmodel=m1\n"},
+		{"apikey", "", "type=apikey\napi_key=fixture\n"},
+	} {
+		t.Run(tc.typ, func(t *testing.T) {
+			if err := os.WriteFile(filepath.Join(state, "pick.conf"), []byte(tc.conf), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			notice := func(string) {}
+			typ, provider, env, err := ProfileEnvWithProvider(state, profiles, "pick", notice)
+			if err != nil || typ != tc.typ || provider != tc.provider {
+				t.Fatalf("profile = %q/%q, err=%v; want %q/%q", typ, provider, err, tc.typ, tc.provider)
+			}
+			oldType, oldEnv, err := ProfileEnv(state, profiles, "pick", notice)
+			if err != nil || oldType != typ || !slices.Equal(oldEnv, env) {
+				t.Fatalf("ProfileEnv changed type or environment: type=%q, err=%v", oldType, err)
+			}
+		})
+	}
+}
 
 // GH-638: a legacy stem over MaxNameLen can still reach rm through
 // profile.RemovableName, and rm reaches KeychainDelete. The gate that refuses
