@@ -193,7 +193,13 @@ def _proc_detail(pid):
         return "gone"
     try:
         body = stat.read_text()
-        return f"state {body.split(') ', 1)[1].split()[0]}, cmd {Path(f'/proc/{pid}/cmdline').read_bytes().replace(b'\\0', b' ').decode(errors='replace')[:120]}"
+        # Plain statements, not one f-string: the CI matrix still runs 3.8, where
+        # a backslash inside an f-string expression is a syntax error, and the
+        # words only ever print on a failure. cmd lines are NUL-separated.
+        state = body.split(") ", 1)[1].split()[0]
+        raw = Path("/proc/" + str(pid) + "/cmdline").read_bytes()
+        cmd = raw.replace(b"\0", b" ").decode(errors="replace")[:120]
+        return "state " + state + ", cmd " + cmd
     except OSError as exc:
         return f"unreadable: {exc}"
 
