@@ -35,9 +35,8 @@ import pytest
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from behaviour_coverage_test import Box  # noqa: E402
 
-# Two real adapter bring-ups (a fork+exec and a readiness poll each) plus a
-# 21-request loop through proxy, shim and fake: the same spawn-bound headroom
-# #932 gave the adapter-route launches, not a loosened bound.
+# Allow for two real adapter bring-ups (a fork+exec and readiness poll each)
+# and 21 sequential requests through the proxy, shim and fake.
 pytestmark = pytest.mark.timeout(300)
 
 SESSION_MODEL = 'session-fixture'
@@ -48,6 +47,7 @@ PROMPT = 'walk every screen and name what each one shows CANARY-PROMPT-51d'
 PREFILL = 'Three screens walked; here is the running summary so far:'
 CONTINUATION = 'Continue from the preceding assistant message.'
 TOOL_CANARY = 'CANARY-TOOLPAYLOAD-88c'
+UPSTREAM_CANARY = 'CANARY-UPSTREAMBODY-13e'
 TOOL_ROUNDS = 20
 AGENT = 'walker-1'
 SESSION = 's1'
@@ -75,10 +75,12 @@ class Backend:
     Strict the way the incident's backend was: a request whose messages end on
     an assistant turn gets the issue's 400; the tool loop gets one tool_use per
     request; the request holding all TOOL_ROUNDS results (plus the prefill,
-    repaired or not) gets the final message_stop.
+    repaired or not) gets the final message_stop — unless refuse_final, which
+    stands for an unrelated upstream refusal on the now user-ending request.
     """
 
-    def __init__(self):
+    def __init__(self, refuse_final=False):
+        self.refuse_final = refuse_final
         self.lock = threading.Lock()
         self.pick_requests = []   # one dict per loop POST that reached the pick
         self.home_requests = []   # loop-shaped POSTs that reached the session origin
@@ -148,9 +150,13 @@ class Backend:
                     return
                 results = sum(1 for m in msgs if isinstance(m, dict) and _tool_results(m))
                 if results >= TOOL_ROUNDS:
-                    rec['status'] = 200
+                    rec['status'] = 400 if outer.refuse_final else 200
                     outer._record(rec)
-                    self._send(200, _sse_final().encode(), 'text/event-stream')
+                    if outer.refuse_final:
+                        self._send(400, json.dumps({'type': 'error', 'error': {
+                            'type': 'api_error', 'message': f'content filter: {UPSTREAM_CANARY}'}}).encode())
+                    else:
+                        self._send(200, _sse_final().encode(), 'text/event-stream')
                     return
                 rec['status'] = 200
                 outer._record(rec)
@@ -308,8 +314,8 @@ class Routed:
     """One box: fake backend, two seeded apikey profiles, the router on, a stub
     Claude that walks the tool loop through the launcher's agent proxy."""
 
-    def __init__(self, tmp_path):
-        self.backend = Backend()
+    def __init__(self, tmp_path, refuse_final=False):
+        self.backend = Backend(refuse_final=refuse_final)
         base = f'http://127.0.0.1:{self.backend.port}'
         self.home_base, self.pick_base = base + '/home', base + '/pick'
         self.box = Box(tmp_path)
@@ -371,6 +377,12 @@ def routed(tmp_path):
     r.close()
 
 
+@pytest.fixture
+def routed_refused(tmp_path):
+    r = Routed(tmp_path, refuse_final=True)
+    yield r
+    r.close()
+
 
 def test_a_routed_subagent_tool_loop_ends_on_a_model_turn_and_survives_it(routed):
     out = routed.run()
@@ -417,3 +429,49 @@ def test_a_routed_subagent_tool_loop_ends_on_a_model_turn_and_survives_it(routed
     assert final['tools'][0]['name'] == 'Bash', context
 
 
+def test_a_routed_refusal_names_the_hop_the_profile_and_the_shape_it_sent(routed_refused):
+    out = routed_refused.run()
+    lines = routed_refused.stub_lines()
+    b = routed_refused.backend
+    context = (f'rc={out.returncode}\nstdout={out.stdout}\nstderr={out.stderr}\n'
+               f'stub={lines}\nlog={routed_refused.launcher_log()}')
+
+    # The refusal reaches the caller as it stands: the caller's one request
+    # gets the upstream's 400 and body. The only second visit at the backend is
+    # the stock shim's default thinking-strip resend after a 400 (quirks): the
+    # caller still sees one exchange, and the repair is not undone.
+    assert out.returncode != 0, context
+    errors = [x for x in lines if x['kind'] == 'request' and x['status'] == 400]
+    assert len(errors) == 1, context
+    assert UPSTREAM_CANARY in errors[-1]['detail'], context
+    kinds = [(r_['tail'], r_['status']) for r_ in b.pick_requests]
+    assert kinds[:TOOL_ROUNDS] == [('user', 200)] * TOOL_ROUNDS, context
+    assert kinds[TOOL_ROUNDS:] == [('user', 400), ('user', 400)], context
+    assert b.home_requests == [], context
+    assert [x['kind'] for x in lines].count('session') == 1, context
+    assert errors[0]['n'] == TOOL_ROUNDS + 1, context
+    original, stripped = [r_['body']['messages'] for r_ in b.pick_requests[-2:]]
+    for msgs in (original, stripped):
+        assert msgs[-2:] == [{'role': 'assistant', 'content': PREFILL},
+                             {'role': 'user', 'content': CONTINUATION}], context
+    def thinking_in(msgs):
+        return [block for m in msgs if isinstance(m.get('content'), list)
+                for block in m['content'] if block['type'] == 'thinking']
+    assert len(thinking_in(original)) == TOOL_ROUNDS, context
+    assert thinking_in(stripped) == [], context
+
+    log = routed_refused.launcher_log()
+    refused = [line for line in log.splitlines() if 'agent proxy: upstream refused' in line]
+    assert len(refused) == 1, context
+    line = refused[0]
+    # The responding hop, the picked profile, and the shape actually sent —
+    # after the repair: a user tail with the continuation counted in.
+    assert ' status=400' in line, line
+    assert ' profile="pick"' in line, line
+    assert f' provider="127.0.0.1:{routed_refused.backend.port}"' in line, line
+    assert ' hop=adapter host=127.0.0.1:' in line, line
+    assert f' host=127.0.0.1:{routed_refused.backend.port}' not in line, line
+    assert f' messages={1 + 2 * TOOL_ROUNDS + 2} tail=user content=string' in line, line
+    # And nothing of the conversation, the keys or the upstream's words.
+    for canary in (SESSION_KEY, PICK_KEY, PROMPT, TOOL_CANARY, UPSTREAM_CANARY, PREFILL):
+        assert canary not in line, line

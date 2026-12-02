@@ -2177,6 +2177,11 @@ followed by an appended turn, and first party, `count_tokens`, the session's own
 edge's shared normalization all keep the request as written. An expired account sign-in is
 renewed by Claude Code itself (`claude auth status`), never by a token call of ccmorph's. The hook leaves a pick only for a profile the proxy can carry
 (`token`, `apikey`, `proxy`, `provider`, `sub`); any other falls back to the session's aliases.
+A routed HTTP 400–599 adds one launcher refusal record with the profile, resolved provider
+(or gateway authority), responding hop and the shape sent after rewrites. It names the
+bridge or adapter that answered, not a downstream service the launcher cannot observe.
+The record includes no conversation content, credentials or upstream error text; the
+response still passes through to Claude Code.
 
 **The Remote Control edge is the same proxy in edge mode** (`agentproxy/edge*.go`,
 started as `ccmorph-core edge-proxy` by `ccmorph-rc`). One option set, not a second
