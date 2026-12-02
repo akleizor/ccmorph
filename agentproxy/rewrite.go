@@ -17,6 +17,15 @@ type Target struct {
 	Key, OAuth string
 	// Tiers is the profile's {alias: model}, for a pick that names an alias.
 	Tiers map[string]string
+	// Provider and Hop say, in fixed words set by the resolver that built this
+	// target and from the profile's own validated fields, whose endpoint this
+	// is ("anthropic" for first party, the profile's configured provider id
+	// for a provider bridge, the resolved gateway authority for any other
+	// route) and how a request reaches it: the endpoint itself ("direct"), the
+	// profile's bridge ("bridge") or the profile's adapter ("adapter"). They
+	// are never inferred from a model id, a header, a pick word or the hop's
+	// dial address.
+	Provider, Hop string
 }
 
 // FirstParty is whether the target is Anthropic's own API, which takes the
@@ -87,12 +96,12 @@ const billingHeader = "x-anthropic-billing-header:"
 // is not first party, drops what only first party accepts. With repairTail it
 // also answers a backend that refuses requests ending with a model turn
 // (appendAfterPrefill). It returns the body unchanged when nothing changed or
-// it is not a JSON object.
-func rewriteBody(body []byte, pick string, t Target, repairTail bool) []byte {
+// it is not a JSON object, and the bounded shape (shapeOf) of what leaves.
+func rewriteBody(body []byte, pick string, t Target, repairTail bool) ([]byte, wireShape) {
 	v, err := ordjson.Parse(body)
 	p, ok := v.(*ordjson.Obj)
 	if err != nil || !ok {
-		return body
+		return body, wireShape{tail: "unknown", content: "unknown"}
 	}
 	changed := false
 	asked, _ := str(p, "model")
@@ -106,7 +115,54 @@ func rewriteBody(body []byte, pick string, t Target, repairTail bool) []byte {
 	if repairTail && appendAfterPrefill(p) {
 		changed = true
 	}
-	return reencode(body, p, changed)
+	return reencode(body, p, changed), shapeOf(p)
+}
+
+// wireShape is the bounded words a routed request's body leaves as — how many
+// messages and what the last turn is, never what any of them say. Every field
+// is a count or a word from a fixed allowlist; a body that is not a request
+// the proxy can read is "unknown".
+type wireShape struct {
+	messages int
+	tail     string // user, assistant or unknown
+	content  string // string, blocks or unknown
+	blocks   int    // content blocks of the last message
+	toolRes  bool   // a tool_result block among them
+}
+
+// shapeOf reads the shape of a rewritten request body.
+func shapeOf(p *ordjson.Obj) wireShape {
+	s := wireShape{tail: "unknown", content: "unknown"}
+	v, _ := p.Get("messages")
+	msgs, ok := v.([]any)
+	if !ok {
+		return s
+	}
+	s.messages = len(msgs)
+	if len(msgs) == 0 {
+		return s
+	}
+	last, ok := msgs[len(msgs)-1].(*ordjson.Obj)
+	if !ok {
+		return s
+	}
+	switch role, _ := str(last, "role"); role {
+	case "user", "assistant":
+		s.tail = role
+	}
+	switch c := field(last, "content").(type) {
+	case string:
+		s.content = "string"
+	case []any:
+		s.content = "blocks"
+		s.blocks = len(c)
+		for _, b := range c {
+			if m, ok := b.(*ordjson.Obj); ok && field(m, "type") == "tool_result" {
+				s.toolRes = true
+			}
+		}
+	}
+	return s
 }
 
 // continueTurn is the user turn that follows a repaired prefill.
@@ -157,6 +213,9 @@ func appendAfterPrefill(p *ordjson.Obj) bool {
 				return false
 			}
 			if t, _ := str(m, "type"); t != "text" {
+				return false
+			}
+			if _, ok := str(m, "text"); !ok {
 				return false
 			}
 		}

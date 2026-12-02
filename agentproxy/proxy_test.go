@@ -2,9 +2,11 @@ package agentproxy
 
 import (
 	"bytes"
+	"compress/gzip"
 	"crypto/tls"
 	"crypto/x509"
 	"encoding/json"
+	"fmt"
 	"io"
 	"net"
 	"net/http"
@@ -13,6 +15,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -22,6 +25,7 @@ import (
 type seen struct {
 	auth, key, beta, agent, path string
 	body                         map[string]any
+	wire                         string
 }
 
 func recorder(t *testing.T, tlsServer bool, org string) (*httptest.Server, chan seen) {
@@ -29,8 +33,9 @@ func recorder(t *testing.T, tlsServer bool, org string) (*httptest.Server, chan 
 	got := make(chan seen, 4)
 	h := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		var body map[string]any
-		json.NewDecoder(r.Body).Decode(&body)
-		got <- seen{r.Header.Get("Authorization"), r.Header.Get("X-Api-Key"), r.Header.Get("Anthropic-Beta"), r.Header.Get(AgentHeader), r.URL.Path, body}
+		wire, _ := io.ReadAll(r.Body)
+		json.Unmarshal(wire, &body)
+		got <- seen{r.Header.Get("Authorization"), r.Header.Get("X-Api-Key"), r.Header.Get("Anthropic-Beta"), r.Header.Get(AgentHeader), r.URL.Path, body, string(wire)}
 		if org != "" {
 			w.Header().Set("anthropic-organization-id", org)
 		}
@@ -504,11 +509,6 @@ func TestARoutedPrefillTurnIsAnsweredBeforeTheBackendRefusesIt(t *testing.T) {
 		io.ReadAll(resp.Body)
 		resp.Body.Close()
 	}
-	endsOnTheModel := func(b map[string]any) bool {
-		msgs := b["messages"].([]any)
-		last := msgs[len(msgs)-1].(map[string]any)
-		return last["role"] == "assistant"
-	}
 	p, c, first, gw, _ := harness(t)
 	if err := LeavePick(p.Dir, "s1", "walk the screens", Pick{Word: "ds", Model: "deepseek-v5"}); err != nil {
 		t.Fatal(err)
@@ -528,20 +528,21 @@ func TestARoutedPrefillTurnIsAnsweredBeforeTheBackendRefusesIt(t *testing.T) {
 	// The gate's guards. The session's own thread is never a routed turn: its
 	// prefill reaches first party as it was written.
 	sendTurn(t, c, "", "/v1/messages", prefill)
-	if g := <-first; !endsOnTheModel(g.body) || len(g.body["messages"].([]any)) != 2 {
+	if g := <-first; g.wire != prefill {
 		t.Fatalf("the main thread's turn was changed: %v", g.body)
 	}
 	// An agent no pick was left for is still on the session's route: unchanged
 	// there too.
 	sendTurn(t, c, "agent-unbound", "/v1/messages", prefill)
-	if g := <-first; !endsOnTheModel(g.body) || len(g.body["messages"].([]any)) != 2 {
+	if g := <-first; g.wire != prefill {
 		t.Fatalf("an unbound agent's turn was changed: %v", g.body)
 	}
 	// count_tokens answers from a body that never goes as a turn: the bound
 	// agent's prefill is still counted exactly as written.
-	sendTurn(t, c, "agent1", "/v1/messages/count_tokens", prefill)
-	if g := <-gw; !endsOnTheModel(g.body) || len(g.body["messages"].([]any)) != 2 {
-		t.Fatalf("a count_tokens body was repaired: %v", g.body)
+	pickedPrefill := strings.Replace(prefill, `"claude-opus-5-5"`, `"deepseek-v5"`, 1)
+	sendTurn(t, c, "agent1", "/v1/messages/count_tokens", pickedPrefill)
+	if g := <-gw; g.wire != pickedPrefill {
+		t.Fatalf("a count_tokens body was changed: %s", g.wire)
 	}
 }
 
@@ -593,16 +594,26 @@ func TestAPrefillRepairFollowsOnlyAPlainTextAssistantTail(t *testing.T) {
 		{"messages not an array", "", `{"messages":"x"}`, `{"messages":"x"}`},
 		{"not JSON", "", `nope`, `nope`},
 	} {
-		got := string(rewriteBody([]byte(tc.body), tc.pick, gwTarget, true))
-		if got != tc.want {
+		body, _ := rewriteBody([]byte(tc.body), tc.pick, gwTarget, true)
+		if got := string(body); got != tc.want {
 			t.Errorf("%s: got %s want %s", tc.name, got, tc.want)
 		}
 	}
 	// Once answered, the turn is never answered twice: the continuation tail is
 	// a user turn, so a second pass leaves the body alone.
-	once := rewriteBody([]byte(`{"messages":[{"role":"assistant","content":"x"}]}`), "", gwTarget, true)
-	if twice := rewriteBody(once, "", gwTarget, true); !bytes.Equal(once, twice) {
+	once, _ := rewriteBody([]byte(`{"messages":[{"role":"assistant","content":"x"}]}`), "", gwTarget, true)
+	if twice, _ := rewriteBody(once, "", gwTarget, true); !bytes.Equal(once, twice) {
 		t.Fatalf("the repair applied twice: %s", twice)
+	}
+}
+
+func TestPrefillRepairRejectsMalformedTextBlocks(t *testing.T) {
+	for _, block := range []string{`{"type":"text"}`, `{"type":"text","text":null}`, `{"type":"text","text":5}`} {
+		body := `{"messages":[{"role":"assistant","content":[{"type":"text","text":"valid"},` + block + `]}]}`
+		p := mustObj(t, body)
+		if appendAfterPrefill(p) || enc(t, p) != body {
+			t.Errorf("malformed text block was treated as a prefill: %s", block)
+		}
 	}
 }
 
@@ -704,7 +715,150 @@ func TestAPrefillRepairKeepsTheRequestCompressed(t *testing.T) {
 	// A turn needing no repair, asking the model the pick serves, is sent on
 	// byte for byte: the wire the gateway reads is the wire the agent wrote.
 	untouched := `{"model":"picked-model","messages":[{"role":"user","content":"one more screen"}]}`
-	if out := send(t, "one more screen", untouched); decoded(out) != untouched {
-		t.Fatalf("a no-op rewrite re-encoded the body: %s", decoded(out))
+	if out := send(t, "one more screen", untouched); !bytes.Equal(out, encodeBody([]byte(untouched), gzipCoding)) {
+		t.Fatalf("a no-op rewrite changed the wire body: %s", decoded(out))
+	}
+}
+
+func TestTheWireShapeNamesOnlyTheTailItSent(t *testing.T) {
+	unknown := wireShape{tail: "unknown", content: "unknown"}
+	for _, tc := range []struct {
+		name, body string
+		repair     bool
+		want       wireShape
+	}{
+		{"invalid JSON", `{"messages":`, false, unknown},
+		{"missing messages", `{}`, false, unknown},
+		{"null messages", `{"messages":null}`, false, unknown},
+		{"non-array messages", `{"messages":{}}`, false, unknown},
+		{"empty messages", `{"messages":[]}`, false, unknown},
+		{"non-object tail", `{"messages":[null]}`, false, wireShape{1, "unknown", "unknown", 0, false}},
+		{"unknown role", `{"messages":[{"role":"system","content":"x"}]}`, false, wireShape{1, "unknown", "string", 0, false}},
+		{"assistant blocks", `{"messages":[{"role":"assistant","content":[{"type":"thinking"}]}]}`, false, wireShape{1, "assistant", "blocks", 1, false}},
+		{"tool result", `{"messages":[{"role":"user","content":[{"type":"tool_result"},{"type":"text","text":"x"}]}]}`, true, wireShape{1, "user", "blocks", 2, true}},
+		{"repaired text", `{"messages":[{"role":"assistant","content":"prefill"}]}`, true, wireShape{2, "user", "string", 0, false}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			_, got := rewriteBody([]byte(tc.body), "", Target{Base: &url.URL{Host: "gw.example"}}, tc.repair)
+			if got != tc.want {
+				t.Fatalf("shape = %+v, want %+v", got, tc.want)
+			}
+		})
+	}
+}
+
+func TestARoutedRefusalNamesTheHopAndTheShapeItSent(t *testing.T) {
+	const prefill = `{"model":"model-canary","messages":[{"role":"user","content":"prompt-canary"},{"role":"assistant","content":[{"type":"thinking","thinking":"thinking-canary","signature":"sig"},{"type":"tool_use","id":"id","name":"tool","input":{"arg":"tool-canary"}}]},{"role":"user","content":[{"type":"tool_result","tool_use_id":"id","content":"result-canary"}]},{"role":"assistant","content":"prefill-canary"}]}`
+	const results = `{ "model":"model-canary", "messages": [{"role":"user","content":[{"type":"tool_result","tool_use_id":"id","content":"result-canary"}]}] }`
+	const nonArray = `{"model":"model-canary","messages":false}`
+	const reply = `{"error":{"message":"upstream-body-canary"}}`
+	for _, tc := range []struct {
+		name, body, sent, provider, hop, summary string
+		code                                     int
+		coding                                   coding
+	}{
+		{"repaired gzip", prefill, strings.TrimSuffix(prefill, `]}`) + `,{"role":"user","content":"` + continueTurn + `"}]}`, "gw.example", "adapter", "messages=5 tail=user content=string blocks=0 tool_results=false coding=gzip", 400, gzipCoding},
+		{"unchanged result", results, results, "gw.example", "adapter", "messages=1 tail=user content=blocks blocks=1 tool_results=true coding=gzip", 400, gzipCoding},
+		{"malformed body", `{"messages":`, `{"messages":`, "codex", "bridge", "messages=0 tail=unknown content=unknown blocks=0 tool_results=false coding=", 503, identity},
+		{"non-array messages", nonArray, nonArray, "anthropic", "direct", "messages=0 tail=unknown content=unknown blocks=0 tool_results=false coding=", 599, identity},
+		{"success", results, results, "gw.example", "adapter", "", 200, identity},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			// Unchanged compressed requests use an alternate valid gzip encoding
+			// (with a header name), so a needless re-encode would be observable.
+			wire := []byte(tc.body)
+			if tc.coding == gzipCoding {
+				var b bytes.Buffer
+				zw := gzip.NewWriter(&b)
+				zw.Name = "fixture.json"
+				zw.Write(wire)
+				if err := zw.Close(); err != nil {
+					t.Fatal(err)
+				}
+				wire = b.Bytes()
+			}
+			gw := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				got, err := io.ReadAll(r.Body)
+				if err != nil || r.ContentLength != int64(len(got)) {
+					t.Errorf("wire length: got %d, header %d, err=%v", len(got), r.ContentLength, err)
+				}
+				if r.Header.Get("Content-Encoding") != string(tc.coding) {
+					t.Errorf("Content-Encoding = %q, want %q", r.Header.Get("Content-Encoding"), tc.coding)
+				}
+				plain, _, err := decodeBody(got, r.Header, inferenceMax)
+				if err != nil || string(plain) != tc.sent {
+					t.Errorf("outbound body = %s, err=%v; want %s", plain, err, tc.sent)
+				}
+				if tc.body == tc.sent && !bytes.Equal(wire, got) {
+					t.Error("unchanged request was re-encoded")
+				}
+				w.Header().Set("X-Upstream", "upstream-header-canary")
+				w.WriteHeader(tc.code)
+				io.WriteString(w, reply)
+			}))
+			defer gw.Close()
+			base, _ := url.Parse(gw.URL + "/path-canary")
+			base.User = url.UserPassword("userinfo-canary", "password-canary")
+			ca, err := LoadCA(filepath.Join(t.TempDir(), "ca"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			dir := t.TempDir()
+			if err := os.WriteFile(filepath.Join(dir, "agent-canary.json"), []byte(`{"word":"gw","model":"model-canary"}`), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			var mu sync.Mutex
+			var refusals []string
+			p, err := Start(ca, Options{Dir: dir, Origin: &url.URL{Scheme: "http", Host: "127.0.0.1:1"},
+				Resolve: func(Pick) (Target, error) {
+					return Target{Base: base, Key: "picked-key-canary", Provider: tc.provider, Hop: tc.hop}, nil
+				},
+				Logf: func(format string, args ...any) {
+					if strings.HasPrefix(format, "agent proxy: upstream refused") {
+						mu.Lock()
+						refusals = append(refusals, fmt.Sprintf(format, args...))
+						mu.Unlock()
+					}
+				},
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer p.Close()
+			req, _ := http.NewRequest("POST", "http://127.0.0.1:"+itoa(p.Port())+"/v1/messages?q=query-canary", bytes.NewReader(wire))
+			if tc.coding != identity {
+				req.Header.Set("Content-Encoding", string(tc.coding))
+			}
+			req.Header.Set(AgentHeader, "agent-canary")
+			req.Header.Set(SessionHeader, "session-canary")
+			req.Header.Set("Authorization", "Bearer incoming-auth-canary")
+			req.Header.Set("X-Test-Header", "request-header-canary")
+			client := &http.Client{Timeout: 5 * time.Second, Transport: &http.Transport{}}
+			defer client.CloseIdleConnections()
+			resp, err := client.Do(req)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer resp.Body.Close()
+			body, err := io.ReadAll(resp.Body)
+			if err != nil || resp.StatusCode != tc.code || string(body) != reply || resp.Header.Get("X-Upstream") != "upstream-header-canary" {
+				t.Fatalf("upstream reply changed: status=%d body=%q err=%v", resp.StatusCode, body, err)
+			}
+			mu.Lock()
+			defer mu.Unlock()
+			if tc.code == 200 {
+				if len(refusals) != 0 {
+					t.Fatalf("success logged a refusal: %q", refusals)
+				}
+				return
+			}
+			want := fmt.Sprintf("agent proxy: upstream refused status=%d profile=\"gw\" provider=%q hop=%s host=%s %s", tc.code, tc.provider, tc.hop, base.Host, tc.summary)
+			if len(refusals) != 1 || refusals[0] != want {
+				t.Fatalf("refusals = %q, want one record %q", refusals, want)
+			}
+			if strings.Contains(refusals[0], "-canary") {
+				t.Fatalf("private input in refusal: %q", refusals[0])
+			}
+		})
 	}
 }

@@ -81,6 +81,9 @@ type decision struct {
 	// that answered was dialled for ("" when none can be read).
 	edge   *edgeState
 	dialed string
+	// The bounded shape of the body a routed request left as (zero before any
+	// rewrite has run).
+	shape wireShape
 }
 
 // dialedConn is a connection that remembers the address it was dialled for:
@@ -178,6 +181,19 @@ func Start(ca *CA, o Options) (*Proxy, error) {
 					served = "ANTHROPIC (not routed!)"
 				}
 				p.Logf("agent proxy: <- %d %s via %s served-by=%s", r.StatusCode, r.Request.URL.Path, d.pick.Word, served)
+				// A refused routed turn (#1190) is named once, in bounded
+				// words: which hop answered, whose profile and endpoint it
+				// is, how the request was reached, and the shape it left as
+				// (the repair included). Never a URL path, query or userinfo,
+				// a credential, a header value, the request's or the error's
+				// body, the model, or an agent or session id — the refusal
+				// must be readable in the launcher's log without the log
+				// holding a copy of the conversation.
+				if r.StatusCode >= 400 && r.StatusCode <= 599 {
+					p.Logf("agent proxy: upstream refused status=%d profile=%.255q provider=%.255q hop=%s host=%.255s messages=%d tail=%s content=%s blocks=%d tool_results=%t coding=%s",
+						r.StatusCode, d.pick.Word, d.target.Provider, d.target.Hop, r.Request.URL.Host,
+						d.shape.messages, d.shape.tail, d.shape.content, d.shape.blocks, d.shape.toolRes, string(d.coding))
+				}
 			}
 			return nil
 		},
@@ -349,11 +365,13 @@ func (p *Proxy) route(r *http.Request, d *decision, pick Pick) error {
 	}
 	// The body is read decoded and goes on in the coding it came in: byte for
 	// byte when nothing changed.
-	repair := wantsTailRepair(r.Method, t, strings.TrimPrefix(d.url.Path, originPath(p.Origin)))
-	if out := rewriteBody(d.plain, pick.Model, t, repair); !bytes.Equal(out, d.plain) {
-		d.body = encodeBody(out, d.coding)
+	path := strings.TrimPrefix(d.url.Path, originPath(p.Origin))
+	plain, shape := rewriteBody(d.plain, pick.Model, t, wantsTailRepair(r.Method, t, path))
+	d.shape = shape
+	if !bytes.Equal(plain, d.plain) {
+		d.body = encodeBody(plain, d.coding)
 	}
-	out := join(t.Base, &url.URL{Path: strings.TrimPrefix(d.url.Path, originPath(p.Origin)), RawQuery: d.url.RawQuery})
+	out := join(t.Base, &url.URL{Path: path, RawQuery: d.url.RawQuery})
 	d.url, d.target, d.pick = out, &t, pick
 	p.Logf("agent proxy: route %s %s via %s", r.Method, out.Path, pick.Word)
 	return nil
