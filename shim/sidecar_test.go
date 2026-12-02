@@ -2,8 +2,10 @@ package shim
 
 import (
 	"bufio"
+	"bytes"
 	"crypto/sha256"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"io"
 	"io/fs"
@@ -787,4 +789,136 @@ func TestRowsCorrelateTheWarmCacheLineageFromMetadataOnly(t *testing.T) {
 			})
 		}
 	})
+}
+
+// A gateway caches on the forwarded prefix, so a billing-only change must not
+// move it (#986): an append-only follow-up whose attribution differs reaches
+// the gateway as the bytes the cold call sent, and its row reads the same head
+// and breakpoint digests. A real edit of the cacheable system text still
+// misses and moves the digest at the edited breakpoint. The fake upstream
+// decides read versus creation from the bytes it received, never the call
+// number.
+func TestBillingAttributionDoesNotRewriteWarmGatewayPrefix(t *testing.T) {
+	dir := stateHome(t)
+	s := NewServer("http://up.invalid")
+	const cc = `{"type":"ephemeral","ttl":"1h"}`
+	const probe = "probe-alpha-warm986"
+	var mu sync.Mutex
+	var warmPrefix []byte
+	calls := 0
+	s.remote = &http.Client{Transport: roundTrip(func(r *http.Request) *http.Response {
+		body, _ := io.ReadAll(r.Body)
+		mu.Lock()
+		defer mu.Unlock()
+		calls++
+		warm := warmPrefix != nil && bytes.HasPrefix(body, warmPrefix)
+		if warmPrefix == nil {
+			// A's own bytes through the content array's closing bracket; the
+			// delimiter is synthetic, so the shim cannot have supplied it.
+			if i := bytes.Index(body, []byte(probe)); i >= 0 {
+				if j := bytes.IndexByte(body[i:], ']'); j >= 0 {
+					warmPrefix = append([]byte(nil), body[:i+j+1]...)
+				}
+			}
+			if warmPrefix == nil {
+				t.Error("the first request did not carry the probe block")
+			}
+		}
+		creation, read := 8192, 0
+		if warm {
+			creation, read = 0, 4096
+		}
+		resp := `{"id":"msg_lin_` + strconv.Itoa(calls) + `","model":"m","usage":{"input_tokens":1,` +
+			`"output_tokens":1,"cache_creation_input_tokens":` + strconv.Itoa(creation) +
+			`,"cache_read_input_tokens":` + strconv.Itoa(read) + `}}`
+		return &http.Response{StatusCode: 200, Status: "200 OK",
+			Header:        http.Header{"Content-Type": []string{"application/json"}},
+			Body:          io.NopCloser(strings.NewReader(resp)),
+			ContentLength: int64(len(resp))}
+	})}
+	sum := sha256.Sum256([]byte("k"))
+	spec := `{"profile":"p","identity":"i","upstream":"http://up.invalid","timeout":1,"key_sha256":"` + hex.EncodeToString(sum[:]) + `"}`
+	routes, err := newModelRoutes(spec, s.remote)
+	if err != nil {
+		t.Fatal(err)
+	}
+	routes.usage.prices = nil
+	s.Routes = routes
+
+	billingA := `x-anthropic-billing-header: cc_version=2.1.332.a1b; cch=aaa; cc_prev_req=req_A; ` +
+		`cc_prompt_id=p_A; cc_turn_origin=user; cc_prompt_index=0; cc_turn_index=1; ` +
+		`cc_dispatch_entrypoint=cli; cc_entrypoint=sdk-cli;`
+	billingB := `x-anthropic-billing-header: cc_version=2.1.332.a1b; cch=bbb; ` +
+		`cc_prompt_id=p_B; cc_turn_origin=agent; cc_turn_index=2; cc_prev_msg=msg_B; ` +
+		`cc_prev_prompt_index=1; cc_prev_turn_index=1; cc_dispatch_entrypoint=sdk-cli; ` +
+		`cc_entrypoint=sdk-cli;`
+	system := func(billing string) string {
+		return `"tools":[{"name":"t"}],"system":[` +
+			`{"type":"text","text":` + string(Quote(billing)) + `,"cache_control":` + cc + `},` +
+			`{"type":"text","text":"sys-alpha","cache_control":` + cc + `}],`
+	}
+	msgA := `{"role":"user","content":[{"type":"text","text":` + string(Quote(probe)) + `,"cache_control":` + cc + `}]}`
+	callA := `{"model":"m",` + system(billingA) + `"messages":[` + msgA + `]}`
+	callB := `{"model":"m",` + system(billingB) + `"messages":[` + msgA + `,` +
+		`{"role":"assistant","content":[{"type":"text","text":"reply-beta"}]},` +
+		`{"role":"user","content":[{"type":"text","text":"probe-gamma"}]}]}`
+	callC := strings.Replace(callB, "sys-alpha", "sys-beta", 1)
+	for _, body := range []string{callA, callB, callC} {
+		rq := httptest.NewRequest("POST", "/v1/messages", strings.NewReader(body))
+		rq.Header.Set("x-api-key", "k")
+		rec := httptest.NewRecorder()
+		s.ServeHTTP(rec, rq)
+		if rec.Code != 200 {
+			t.Fatalf("relay: %d %s", rec.Code, rec.Body.String())
+		}
+	}
+	got := map[string]string{}
+	for _, row := range rows(t, dir) {
+		var v struct {
+			ResponseID string `json:"response_id"`
+		}
+		if json.Unmarshal([]byte(row), &v) == nil && v.ResponseID != "" {
+			got[v.ResponseID] = row
+		}
+	}
+	ra, rb, rc := got["msg_lin_1"], got["msg_lin_2"], got["msg_lin_3"]
+	if ra == "" || rb == "" || rc == "" {
+		t.Fatalf("rows for the three calls: %v", got)
+	}
+	// The follow-up read the saved prefix: no creation, a positive read.
+	if !strings.Contains(rb, `"cache_read_input_tokens":4096`) || !strings.Contains(rb, `"cache_creation_input_tokens":0`) {
+		t.Fatalf("the billing-only follow-up did not read the warm cache: %s", rb)
+	}
+	if !strings.Contains(ra, `"cache_creation_input_tokens":8192`) || !strings.Contains(ra, `"cache_read_input_tokens":0`) {
+		t.Fatalf("the cold call did not create: %s", ra)
+	}
+	// The real edit misses: creation again, no read.
+	if !strings.Contains(rc, `"cache_creation_input_tokens":8192`) || !strings.Contains(rc, `"cache_read_input_tokens":0`) {
+		t.Fatalf("the edited system text did not miss: %s", rc)
+	}
+	ha, hb, hc := rowField(t, ra, "head_sha256"), rowField(t, rb, "head_sha256"), rowField(t, rc, "head_sha256")
+	if ha == "" || ha != hb || hc == hb {
+		t.Fatalf("head digests: cold %q, warm %q, edited %q", ha, hb, hc)
+	}
+	ea, names := lineageEntries(t, ra)
+	eb, _ := lineageEntries(t, rb)
+	for _, name := range names {
+		if eb[name] != ea[name] {
+			t.Fatalf("the warm pair disagrees at %q: %q vs %q", name, ea[name], eb[name])
+		}
+	}
+	ec, _ := lineageEntries(t, rc)
+	if ec["s1:1h"] == eb["s1:1h"] {
+		t.Fatal("the edited system block left its breakpoint digest unchanged")
+	}
+	if ec["s0:1h"] != eb["s0:1h"] {
+		t.Fatal("an edit below system[0] moved its digest")
+	}
+	for _, row := range []string{ra, rb, rc} {
+		for _, needle := range []string{billingA, billingB, "x-anthropic-billing-header", probe, "sys-alpha", "sys-beta", "reply-beta"} {
+			if strings.Contains(row, needle) {
+				t.Fatalf("a row carries %q: %s", needle, row)
+			}
+		}
+	}
 }
