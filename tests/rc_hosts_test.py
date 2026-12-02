@@ -2104,6 +2104,7 @@ def test_a_live_edge_from_a_previous_supervisor_is_reused(tmp_path, monkeypatch,
     monkeypatch.setattr(m, "subprocess", ScriptedPopen(m.subprocess, lambda *a, **k: (_ for _ in ()).throw(AssertionError("started"))))
     kills = []
     monkeypatch.setattr(m.os, "kill", lambda pid, sig: kills.append((pid, sig)))
+    monkeypatch.setattr(m, "probe", lambda pid: "gone" if kills else "alive")
     e.start()
     assert e.proc is None
     assert kills == ([(4242, m.signal.SIGTERM)] if killed else [])
@@ -2121,6 +2122,7 @@ def test_a_record_naming_a_pid_that_is_not_an_edge_is_left_alone(tmp_path, monke
     monkeypatch.setattr(m, "subprocess", ScriptedPopen(m.subprocess, lambda *a, **k: (_ for _ in ()).throw(AssertionError("started"))))
     kills = []
     monkeypatch.setattr(m.os, "kill", lambda pid, sig: kills.append((pid, sig)))
+    monkeypatch.setattr(m, "probe", lambda pid: "gone" if kills else "alive")
     e = m.Host(str(tmp_path), "gw", tiers={"fable": "new-model"})
     e.edge = True
     e.start()
@@ -2649,6 +2651,7 @@ def test_an_idle_session_parks_and_wakes_only_on_input(tmp_path, monkeypatch):
     monkeypatch.setattr(m, "time", _ScriptedTime(m.time, [now], m.time.sleep))
     monkeypatch.setattr(m, "session_pid", lambda sid: {"cse_01OLD": 41, "cse_01BUSY": 42, "cse_01NEW": 43}[sid])
     monkeypatch.setattr(m.os, "kill", lambda pid, sig: killed.append(pid))
+    monkeypatch.setattr(m, "probe", lambda pid: "gone" if pid in killed else "alive")
     monkeypatch.setattr(m, "gone_within", lambda pid, s: True)
     parked = {}
     assert m.park_idle([str(repo)], now, parked, m.park_hours("") * 3600) == ["cse_01OLD"]
@@ -3843,6 +3846,7 @@ def test_host_at_reads_the_exact_native_claude_under_a_folder_named_like_node(tm
             state[0] = "gone"
 
     monkeypatch.setattr(m.os, "kill", kill)
+    monkeypatch.setattr(m, "probe", lambda pid: "gone" if state[0] == "gone" else "alive")
     monkeypatch.setattr(m, "time", _ScriptedTime(m.time, None, lambda seconds: None))
     _counted_argv(monkeypatch, m, None)
     assert m.stop_orphan(4242) is True
@@ -7355,3 +7359,75 @@ def test_session_titles_degrades_when_the_login_or_reply_dies(monkeypatch, capsy
     out = capsys.readouterr()
     assert out.out == ""
     assert "ccmorph-rc-hosts: the sessions could not be read" in out.err
+
+
+def _kill_stub_without_probe_offenders(source):
+    """Test functions in `source` that stub `m.os.kill` without also stubbing
+    `m.probe`, as `"name:line"` per miss (the kill stub's line).
+
+    #1099 moved the add-on's liveness rule from `os.kill` to the core's probe:
+    host_at() answers an empty ps row through probe(), and gone_within() polls
+    it for every wait, so an `os.kill` stub no longer witnesses "gone" — the
+    verdict goes to the real `ccmorph-core util rc-probe`, which reads the
+    runner's own process table. Such a test is green only on a runner where
+    its pid happens to be free. Walks only the source it is handed (this
+    file's own text), never another file."""
+    import ast
+    offenders = []
+    tree = ast.parse(source)
+    for fn in [n for n in tree.body
+               if isinstance(n, ast.FunctionDef) and n.name.startswith("test_")]:
+        kill = probe = None
+        for call in ast.walk(fn):
+            if not (isinstance(call, ast.Call) and isinstance(call.func, ast.Attribute)
+                    and call.func.attr == "setattr" and len(call.args) >= 2
+                    and isinstance(call.args[1], ast.Constant)
+                    and isinstance(call.args[1].value, str)):
+                continue
+            target, name = call.args[0], call.args[1].value
+            if name == "probe" and isinstance(target, ast.Name) and target.id == "m":
+                probe = probe or call.lineno
+            elif name in ("os.kill", "m.os.kill"):
+                kill = kill or call.lineno
+            elif name == "kill" and (isinstance(target, ast.Name) and target.id == "os"
+                                     or isinstance(target, ast.Attribute)
+                                     and target.attr == "os"):
+                # spelled on the module itself: bare `os` or any `x.os`.
+                # Structurally, not with ast.unparse: this suite's floor is
+                # python 3.8, which has no unparse (python-floor 3.8).
+                kill = kill or call.lineno
+        if kill and not probe:
+            offenders.append(f"{fn.name}:{kill}")
+    return offenders
+
+
+@pytest.mark.parametrize("target, attribute, offenders", [
+    pytest.param("m", "probe", [], id="core-probe"),
+    pytest.param("other", "probe", ["test_stop:2"], id="other-module"),
+    pytest.param("m.os", "probe", ["test_stop:2"], id="os-module"),
+    pytest.param("other", "m.probe", ["test_stop:2"], id="dotted-attribute-on-object"),
+])
+def test_kill_stub_guard_requires_the_probe_on_the_module(target, attribute, offenders):
+    source = ('def test_stop(monkeypatch):\n'
+              '    monkeypatch.setattr(m.os, "kill", fake_kill)\n'
+              f'    monkeypatch.setattr({target}, {attribute!r}, fake_probe, raising=False)\n')
+    assert _kill_stub_without_probe_offenders(source) == offenders
+
+
+def test_no_kill_stub_forgets_the_core_probe():
+    """#1174: pid 4242 taken on the macOS runner turned all four params of
+    test_host_at_reads_the_exact_native_claude_under_a_folder_named_like_node
+    red at once — the test stubbed os.kill but not probe, so its "gone" verdict
+    was the runner's own process table's answer, not the test's. Every
+    kill-stubbing test in this file must stub the liveness rule it means to
+    fake; this guard fails the miss's kind, naming each offender, so no later
+    test repeats it."""
+    source = Path(__file__).resolve().read_text()
+    offenders = _kill_stub_without_probe_offenders(source)
+    assert not offenders, (
+        "kill stub with no probe stub: " + ", ".join(offenders)
+        + " — #1099 moved the liveness rule from os.kill to the core's probe "
+        "(host_at and gone_within ask probe(), which reads the runner's real "
+        "process table), so an os.kill stub no longer witnesses \"gone\". "
+        "Fix: stub m.probe too, as _orphan_host's probe stub does — a lambda "
+        "over the test's own state.")
