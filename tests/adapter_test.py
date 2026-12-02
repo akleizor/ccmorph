@@ -1467,7 +1467,10 @@ class AdapterTest(unittest.TestCase):
         # endpoint address directly instead.
         finder = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
         try:
-            finder.connect(("10.255.255.255", 1))   # picks the route; sends nothing
+            try:
+                finder.connect(("10.255.255.255", 1))   # picks the route; sends nothing
+            except OSError:
+                self.skipTest("no second address on this machine")
             lan = finder.getsockname()[0]
         finally:
             finder.close()
