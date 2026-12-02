@@ -1,12 +1,14 @@
 package cli
 
 import (
+	"errors"
+	"io"
 	"net/url"
 	"os"
 	"os/exec"
 	"path/filepath"
-	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -72,25 +74,23 @@ func TestTheRunDirIsRegisteredBeforeTheProxyStarts(t *testing.T) {
 	}
 }
 
-// Concurrent requests for one pick race the replacement of an expired, kept
-// refusal — the branch that shares or splits the fill — and share it: every
-// fill calls `bridge-start`, because the fixture's start fails while its
-// fail file stands and a failed start records no bridge for a later fill to
-// join, so 20 rounds of 256 callers resolving twice must count 20 lookups,
-// one per round, not one per call. The count is read after every round: a
-// split fill reddens there even when a later round's unsynchronized map write
-// would abort the process first. 512 passes through the cache in a round is
-// what makes a split fill happen in practice, not by luck: deleting the h.mu
-// pair around h.targets lets rounds split the fill and reddens this count
-// without -race (#1185); the gate keeps the race verdict by running this
-// under -race (make test-go).
+// Concurrent callers share one provider fill when replacing an expired
+// refusal. Count at bridge acquisition inside this process, without a child
+// or a network endpoint. The count checks sharing; make test-go runs this
+// under -race to check synchronization as well.
 func TestConcurrentResolvesShareTheCacheWithoutARace(t *testing.T) {
-	l, h, count := proxyFixture(t, map[string]string{"gw": "type=provider\nprovider=codex\nmodel=m1\n"})
-	if err := os.MkdirAll(filepath.Join(l.dir, "auth", "gw"), 0o700); err != nil {
+	dir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dir, "gw.conf"), []byte("type=provider\nprovider=codex\nmodel=m1\n"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile(filepath.Join(l.dir, "bridge-start-fails"), nil, 0o600); err != nil {
-		t.Fatal(err)
+	l := &launcher{dir: dir, profileDirs: filepath.Join(dir, "profiles")}
+	h := &agentHop{targets: map[string]*target{}}
+	var fills atomic.Int64
+	original := acquireBridgeFor
+	t.Cleanup(func() { acquireBridgeFor = original })
+	acquireBridgeFor = func(_, _, _, _ string, _ io.Writer) (*util.SharedBridge, error) {
+		fills.Add(1)
+		return nil, util.ErrBridgeNotStarted
 	}
 	resolve := h.resolver(l)
 	for r := range 20 {
@@ -109,16 +109,16 @@ func TestConcurrentResolvesShareTheCacheWithoutARace(t *testing.T) {
 				defer wg.Done()
 				<-goNow
 				for range 2 { // a second pass joins the refusal, never re-starts it
-					if _, err := resolve(agentproxy.Pick{Word: "gw", Model: "m1"}); err == nil {
-						t.Errorf("the failing bridge start must keep the refusal: round %d", r)
+					if _, err := resolve(agentproxy.Pick{Word: "gw", Model: "m1"}); !errors.Is(err, util.ErrBridgeNotStarted) {
+						t.Errorf("round %d: got %v, want bridge start refusal", r+1, err)
 					}
 				}
 			}()
 		}
 		close(goNow)
 		wg.Wait()
-		if b, _ := os.ReadFile(count); strings.Count(string(b), "x") != r+1 {
-			t.Fatalf("%d rounds of 256 concurrent resolves share one lookup each: %q", r+1, b)
+		if got, want := fills.Load(), int64(r+1); got != want {
+			t.Fatalf("after round %d: got %d provider fills, want %d (one per round)", r+1, got, want)
 		}
 	}
 	if len(h.bridges) != 0 || len(h.adapters) != 0 {
