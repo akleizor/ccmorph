@@ -8,6 +8,7 @@ behaviour rather than a vendor's.
 
 from __future__ import annotations
 
+import errno
 import io
 import json
 import os
@@ -1466,9 +1467,18 @@ class AdapterTest(unittest.TestCase):
         # though the loopback endpoint is free; the occupancy check asks the
         # endpoint address directly instead.
         finder = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        lan = "0.0.0.0"
         try:
-            finder.connect(("10.255.255.255", 1))   # picks the route; sends nothing
-            lan = finder.getsockname()[0]
+            try:
+                finder.connect(("10.255.255.255", 1))   # picks the route; sends nothing
+                lan = finder.getsockname()[0]
+            except OSError as reach:
+                # A runner whose private network holds no route answers that
+                # way where a capable machine answers with an address: the
+                # guard below's "no second address", not a failure. Anything
+                # else keeps its own face.
+                if reach.errno not in (errno.ENETUNREACH, errno.ENETDOWN, errno.EACCES, errno.EPERM):
+                    raise
         finally:
             finder.close()
         if lan in ("0.0.0.0", "127.0.0.1"):
