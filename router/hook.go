@@ -132,7 +132,7 @@ func PreToolUse(in io.Reader, w io.Writer) {
 	if err != nil || !c.Enabled {
 		return
 	}
-	session := SessionProfile()
+	session := sessionProfile(ev.SessionID)
 	var only []string
 	if !portableAgent(str("subagent_type")) {
 		only = []string{session}

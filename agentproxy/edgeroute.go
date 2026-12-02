@@ -16,6 +16,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/akleizor/ccmorph/profile"
 	"github.com/akleizor/ccmorph/util"
 	"github.com/akleizor/ccmorph/util/paths"
 	"github.com/akleizor/ccmorph/util/proc"
@@ -224,7 +225,9 @@ func inferenceTarget(switchFile string) string {
 	if switchFile == "" {
 		return "route"
 	}
-	b, err := os.ReadFile(switchFile)
+	// Nonblocking: a FIFO planted under the switch name is not the word, and
+	// the hook's read of this owner must never wait on one.
+	b, err := paths.ReadRegularFile(switchFile)
 	if err != nil {
 		return "route"
 	}
@@ -269,7 +272,7 @@ func sessionTarget(sessions, session string) string {
 	}
 	for _, e := range entries {
 		if n := e.Name(); n == session || headerID(n) == session {
-			b, err := os.ReadFile(filepath.Join(sessions, n))
+			b, err := paths.ReadRegularFile(filepath.Join(sessions, n))
 			if err != nil {
 				continue
 			}
@@ -284,4 +287,134 @@ func sessionTarget(sessions, session string) string {
 
 func isFirstPartyHost(host string) bool {
 	return strings.EqualFold(strings.TrimSuffix(host, "."), anthropicHost)
+}
+
+// sessionsBeside is the per-session words' folder beside a switch file; ""
+// when there is no switch file to be beside.
+func sessionsBeside(switchFile string) string {
+	if switchFile == "" {
+		return ""
+	}
+	return filepath.Join(filepath.Dir(switchFile), "sessions")
+}
+
+// switchSelection is the word's one owner: where a turn goes by the words on
+// disk — this session's own word when it has one, else the word every host
+// shares — with the via word that names the choice. Edge.route and the hook's
+// EdgeSessionProfile both ask it, so a switch word has one meaning on this
+// machine (#1187: the hook had ported the words without this reader).
+func switchSelection(switchFile, session string) (word, via string) {
+	if own := sessionTarget(sessionsBeside(switchFile), session); own != "" {
+		return own, " (session)"
+	}
+	return inferenceTarget(switchFile), ""
+}
+
+// edgeAtPort is the edge whose record holds this proxy port, named as the
+// record names itself: its route and its pid. A record declaring a route
+// counts only when that name is a valid profile name and the record's own
+// file base — one naming another route is a case twin's, not this edge's —
+// and a legacy record with no route counts only under a valid file base.
+// Naming the port's edge is not proof of life: no pid check or dial is asked
+// here, because a route's name is all a reader needs to name it, while proof
+// a named profile was brought up beside it is edgeHolds' question, asked of a
+// pid that must be readable. Two usable rows claiming the port name no route.
+func edgeAtPort(bridge string, port int) (route string, pid int, ok bool) {
+	files, _ := filepath.Glob(filepath.Join(paths.GlobQuote(bridge), "edges", "*.json"))
+	sort.Strings(files)
+	claim := 0
+	for _, f := range files {
+		b, err := paths.ReadRegularFile(f)
+		if err != nil {
+			continue
+		}
+		var rec struct {
+			Port  int     `json:"port"`
+			PID   int     `json:"pid"`
+			Route *string `json:"route"`
+		}
+		if json.Unmarshal(b, &rec) != nil || rec.Port != port {
+			continue
+		}
+		base := strings.TrimSuffix(filepath.Base(f), ".json")
+		if rec.Route != nil {
+			if !profileName.MatchString(*rec.Route) || *rec.Route != base {
+				continue
+			}
+		} else if !profileName.MatchString(base) {
+			continue
+		}
+		switch claim {
+		case 0:
+			route, pid = base, rec.PID
+		case 1:
+			return "", 0, false // two usable rows claim this port: no single route
+		}
+		claim++
+	}
+	return route, pid, claim == 1
+}
+
+// EdgeRoute is the route whose edge record alone holds this proxy port, ""
+// when no single usable record claims it — the one port lookup, read by the
+// hook's router as well as by EdgeSessionProfile below (#1187).
+func EdgeRoute(bridge string, port int) string {
+	route, _, _ := edgeAtPort(bridge, port)
+	return route
+}
+
+// edgeHolds is whether the edge the record at this port describes has
+// acknowledged word's handoff: held.<pid>.json — published by that edge's own
+// proxy (PublishHeld) — naming that exact pid and the start it has right now,
+// with a nonempty handoff id for word. Missing, malformed, stale or empty
+// evidence is no hold: the word then names a profile this proxy stopped
+// serving or never started. A pending handoff (switch-<profile>.json) is not
+// proof either — no proxy has said it took one — and is never read here.
+func edgeHolds(bridge, word string, pid int, started string) bool {
+	b, err := paths.ReadRegularFile(filepath.Join(bridge, "held."+strconv.Itoa(pid)+".json"))
+	if err != nil {
+		return false
+	}
+	var h struct {
+		Edge        int            `json:"edge"`
+		EdgeStarted string         `json:"edge_started"`
+		Profiles    map[string]any `json:"profiles"`
+	}
+	if json.Unmarshal(b, &h) != nil || started == "" {
+		return false
+	}
+	id, isStr := h.Profiles[word].(string)
+	return h.Edge == pid && h.EdgeStarted == started && isStr && id != ""
+}
+
+// EdgeSessionProfile is the hook's read-only view of where this edge's proxy
+// answers inference, decided with the evidence a request-free reader can see:
+// the word switchSelection reads (this session's own word when it has one,
+// else the switch every host shares) — "account" the account profile; a name
+// the edge's proxy published a hold for, that profile; "route", a missing or
+// malformed word, a word that is not a profile name, and a name with no held
+// evidence, the route whose record holds this proxy port ("" when no single
+// record does). It dials nothing, takes no handoff, starts nothing and reads
+// no credential: the hold is the proxy's published snapshot, its last word on
+// what it took, not a live guarantee — a handoff that waits after this read
+// or a pin inside a running loop stays the proxy's to honour on the request,
+// as it is today.
+func EdgeSessionProfile(bridge, session, account string, port int) string {
+	word, _ := switchSelection(filepath.Join(bridge, "inference"), session)
+	if word == "account" {
+		return account
+	}
+	route, pid, have := edgeAtPort(bridge, port)
+	if !have {
+		return ""
+	}
+	if word == "route" || !profile.ValidName(word) {
+		return route
+	}
+	if pid > 0 {
+		if started, ok := procStarted(pid); ok && edgeHolds(bridge, word, pid, started) {
+			return word
+		}
+	}
+	return route
 }

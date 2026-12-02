@@ -107,13 +107,6 @@ func (e *Edge) AgentsDir() string {
 	return filepath.Join(e.bridge(), "agents")
 }
 
-func (e *Edge) sessionsDir() string {
-	if e.Inference == "" {
-		return ""
-	}
-	return filepath.Join(e.bridge(), "sessions")
-}
-
 func (e *Edge) logf(format string, args ...any) {
 	if e.Log == nil {
 		return
@@ -522,11 +515,10 @@ func (e *Edge) route(r *http.Request, u *url.URL, d *decision, word, via, model 
 	es := d.edge
 	target := word
 	if target == "" {
-		if own := sessionTarget(e.sessionsDir(), r.Header.Get(SessionHeader)); own != "" {
-			target, via = own, " (session)"
-		} else {
-			target = inferenceTarget(e.Inference)
-		}
+		// switchSelection is the word's one owner, shared with the hook's
+		// read-only EdgeSessionProfile so both readers answer one question
+		// the same way (#1187).
+		target, via = switchSelection(e.Inference, r.Header.Get(SessionHeader))
 		target, via = e.pinned(r, d, target, via)
 	}
 	if target == "account" {
