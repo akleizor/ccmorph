@@ -1469,10 +1469,6 @@ class AdapterTest(unittest.TestCase):
         try:
             finder.connect(("10.255.255.255", 1))   # picks the route; sends nothing
             lan = finder.getsockname()[0]
-        except OSError:
-            # No route out at all (a sandboxed runner's private network): the
-            # machine has no second address, same skip the loopback answer gets.
-            self.skipTest("no second address on this machine")
         finally:
             finder.close()
         if lan in ("0.0.0.0", "127.0.0.1"):
