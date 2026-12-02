@@ -28,20 +28,19 @@ var perRequest = map[string]bool{
 	"cc_dispatch_entrypoint": true,
 }
 
-// Stable returns text with the per-request assignments removed when text is a
-// billing header block, and text itself otherwise. Assignments are split on
-// semicolons and ASCII whitespace, and the key is the part before the first
-// "="; a token with no "=" is not an assignment. A removed assignment takes
-// the whitespace immediately before it and one following semicolon, so the
-// fields around it keep their order and spacing. Values, lookalike keys
-// (vendor-cc_prev_msg, cc_prev_msg_extra) and unknown keys stay byte for byte.
-func Stable(text string) string {
+// Span is a half-open range of decoded text bytes.
+type Span struct{ Start, End int }
+
+// Removals returns the decoded-text ranges Stable deletes, in increasing order
+// and non-overlapping, or nil when text is not a billing block or carries no
+// per-request assignment. A caller that edits a string literal in place (the
+// shim) uses these ranges so every retained byte keeps the spelling the
+// client sent.
+func Removals(text string) []Span {
 	if !strings.HasPrefix(text, Marker) {
-		return text
+		return nil
 	}
-	var b strings.Builder
-	b.Grow(len(text))
-	b.WriteString(Marker)
+	var out []Span
 	i := len(Marker)
 	for i < len(text) {
 		ws := i
@@ -49,11 +48,9 @@ func Stable(text string) string {
 			i++
 		}
 		if i == len(text) {
-			b.WriteString(text[ws:])
 			break
 		}
 		if text[i] == ';' {
-			b.WriteString(text[ws : i+1])
 			i++
 			continue
 		}
@@ -66,10 +63,32 @@ func Stable(text string) string {
 			if i < len(text) && text[i] == ';' {
 				i++ // the assignment's own separator
 			}
-			continue // ws before it and the token itself go too
+			out = append(out, Span{ws, i}) // ws before it and the token go too
 		}
-		b.WriteString(text[ws:i])
 	}
+	return out
+}
+
+// Stable returns text with the per-request assignments removed when text is a
+// billing header block, and text itself otherwise. Assignments are split on
+// semicolons and ASCII whitespace, and the key is the part before the first
+// "="; a token with no "=" is not an assignment. A removed assignment takes
+// the whitespace immediately before it and one following semicolon, so the
+// fields around it keep their order and spacing. Values, lookalike keys
+// (vendor-cc_prev_msg, cc_prev_msg_extra) and unknown keys stay byte for byte.
+func Stable(text string) string {
+	rs := Removals(text)
+	if len(rs) == 0 {
+		return text
+	}
+	var b strings.Builder
+	b.Grow(len(text))
+	at := 0
+	for _, r := range rs {
+		b.WriteString(text[at:r.Start])
+		at = r.End
+	}
+	b.WriteString(text[at:])
 	return b.String()
 }
 

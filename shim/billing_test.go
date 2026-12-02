@@ -160,6 +160,29 @@ func TestShimForwardsStableBillingAttribution(t *testing.T) {
 		}
 	})
 
+	t.Run("a billing-only change keeps the client's own escape spelling", func(t *testing.T) {
+		// The stable turn spells the marker's space and an unknown value with
+		// \u escapes. Removing the assignment from the other turn must leave
+		// those spellings exactly as sent, or the forwarded bodies still differ
+		// although only a per-request field changed.
+		stable := `{"model":"m","system":[{"type":"text","text":"x-anthropic-billing-header:\u0020cc_version=1; cc_entrypoint=sdk-cli; cc_workload=caf\u00e9;"}],"messages":[{"role":"user","content":"hi"}]}`
+		changed := `{"model":"m","system":[{"type":"text","text":"x-anthropic-billing-header:\u0020cc_version=1; cc_entrypoint=sdk-cli; cch=a; cc_workload=caf\u00e9;"}],"messages":[{"role":"user","content":"hi"}]}`
+		if got := forwardOnce(t, NewServer("http://up.invalid"), "/v1/messages", stable, nil); string(got) != stable {
+			t.Fatalf("an already-stable literal was rewritten:\n got %q\nwant %q", got, stable)
+		}
+		if got := forwardOnce(t, NewServer("http://up.invalid"), "/v1/messages", changed, nil); string(got) != stable {
+			t.Fatalf("the retained escapes moved with the removed field:\n got %q\nwant %q", got, stable)
+		}
+
+		// The removed field itself may be spelled with escapes, whitespace
+		// included; deleting its raw bytes must leave no separator behind.
+		plain := `{"model":"m","system":[{"type":"text","text":"x-anthropic-billing-header: cc_version=1;"}],"messages":[]}`
+		escaped := `{"model":"m","system":[{"type":"text","text":"x-anthropic-billing-header: cc_version=1;\u0020c\u0063h=a;"}],"messages":[]}`
+		if got := forwardOnce(t, NewServer("http://up.invalid"), "/v1/messages", escaped, nil); string(got) != plain {
+			t.Fatalf("an escaped assignment was not removed whole:\n got %q\nwant %q", got, plain)
+		}
+	})
+
 	t.Run("a billing block outside the system array is not touched", func(t *testing.T) {
 		body := `{"model":"m","system":[{"type":"text","text":` + quoteJSON(billingStable) + `}],` +
 			`"messages":[{"role":"user","content":[{"type":"text","text":` + quoteJSON(billingTurnA) + `}]}]}`
