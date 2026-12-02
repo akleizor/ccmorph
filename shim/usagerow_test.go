@@ -830,7 +830,7 @@ func TestAReportCountsARowAMoveRelocatesAfterItsListing(t *testing.T) {
 	}
 	t.Cleanup(func() { rowsListed = old })
 	if out := reportOutput(t, 1); !strings.Contains(out, "total spend $7.00") {
-		t.Fatalf("a row a concurrent move relocated between the listing and the opens was lost: %s", out)
+		t.Fatalf("kind 58: a row a concurrent move relocated between the listing and the opens was lost (observed %q, want total spend $7.00): the report listed both stores' names in one snapshot and opened those paths afterwards, so a flat row whose day link landed after the listing and whose flat name the move then removed was read from neither name; repair: read the flat rows before listing the day folders, so whichever moment between the two reads the move lands in, one of the reads holds the row", out)
 	}
 }
 
@@ -871,7 +871,7 @@ func TestAReportCountsOnceARowAMoveRelocatesAfterItsRead(t *testing.T) {
 	}
 	t.Cleanup(func() { flatRowsRead = old })
 	if out := reportOutput(t, 1); !strings.Contains(out, "total spend $7.00") {
-		t.Fatalf("a row a concurrent move relocated after its read was not counted exactly once: %s", out)
+		t.Fatalf("kind 58: a row a concurrent move relocated after its read was not counted exactly once (observed %q, want total spend $7.00): the flat read counted it and the move's day link then exposed the same id-less row under a second name, so a reader keyed by name counts it twice; repair: name an id-less row by the file it was read from — the move's two names are hardlinks to one file — so the two reads count it once", out)
 	}
 }
 
@@ -1356,7 +1356,7 @@ func TestASpillAddedBetweenTwoScansIsFound(t *testing.T) {
 	// predates the spill; if the pass answers from it, the hook writes a
 	// second row for this response and the cursor moves on.
 	if held, err := recordedElsewhere("resp_1", hook.routeID, "turn_hook", timestamp, usage, false); !held || err != nil {
-		t.Fatalf("second scan = %v, %v: want true, the spill landed between the scans", held, err)
+		t.Fatalf("kind 58: the spill the relay added between two scans was missed (observed held=%v err=%v, want true, nil): the first scan's cached listing predates the spill and the second scan answered no from it, so the hook writes its own row and advances the cursor past the response — a permanent duplicate; repair: a cached listing may answer yes but never no — re-list before returning a cached miss", held, err)
 	}
 }
 
@@ -1410,7 +1410,7 @@ func TestACachedSpillThatIsNotOursIsCheckedAgainstAFreshListing(t *testing.T) {
 	// The second scan's cached listing predates this spill and holds only the
 	// non-matching one; answering from it leaves the hook writing a second row.
 	if held, err := recordedElsewhere("resp_1", hook.routeID, "turn_hook", timestamp, usage, false); !held || err != nil {
-		t.Fatalf("second scan = %v, %v: want true, the spill landed while the cache held only the other row", held, err)
+		t.Fatalf("kind 58: the spill the relay added beside a cached nonmatching spill was missed (observed held=%v err=%v, want true, nil): the cached listing was not empty, so a scan that re-lists only an empty glob trusted it and answered no, and the hook writes a second row for the response and advances the cursor past it — a permanent duplicate; repair: a cached listing can prove a matching spill exists but cannot prove absence — re-list before returning a cached miss", held, err)
 	}
 }
 
@@ -1433,10 +1433,10 @@ func TestTheSpillScanNeverReReadsThePrimary(t *testing.T) {
 		}
 	}
 	if seen != 1 {
-		t.Fatalf("the spill scan read the primary %d times, want once: %v", seen, names)
+		t.Fatalf("kind 58: the spill scan read the primary %d times, want once (names %v): the spill prefix is the primary's stem plus a dot, so the primary's own name matches it and the scan returned it to a caller that already reads it; repair: exclude the exact primary name from the spill scan", seen, names)
 	}
 	if len(names) != 2 {
-		t.Fatalf("the scan = %v, want the primary and %s", names, spillName)
+		t.Fatalf("kind 58: the scan = %v, want exactly the primary and %s: the prefix matches the primary's own name, so a scan that drops names by prefix rather than by the exact primary name misnames the folder's rows; repair: exclude only the exact primary name from the spill scan", names, spillName)
 	}
 }
 
@@ -1458,14 +1458,14 @@ func TestAFailedListingIsNotRemembered(t *testing.T) {
 	}
 	prefix := strings.TrimSuffix(primaryName, ".json") + "."
 	if got := spillsIn(day, prefix, primaryName); len(got) != 0 {
-		t.Fatalf("the failed listing reported %v: it saw nothing", got)
+		t.Fatalf("kind 58: a failed listing returned spills %v, want none: the first ReadDir failed, and names from a listing that failed cannot answer for the folder now; repair: surface the failure and drop the cached names", got)
 	}
 	for _, path := range spillsIn(day, prefix, primaryName) {
 		if filepath.Base(path) == spillName {
 			return
 		}
 	}
-	t.Fatalf("the failed first listing hid the spill from the second call")
+	t.Fatalf("kind 58: a transient listing failure was remembered as the folder's contents, so the spill %s stayed hidden: one failed ReadDir must not hide every spill for the life of the process — the caller must not remember the miss; repair: drop the failed listing so the next call lists the folder again", spillName)
 }
 
 func TestMaxUsageKeepsTheLargerNumberPerKey(t *testing.T) {
