@@ -77,11 +77,9 @@ type signinBackend interface {
 
 // signinKeychain is one opened keychain.
 type signinKeychain interface {
-	// find answers the item filed under exactly this service and account.
-	// absent is true only where the keychain positively answered that no
-	// such item exists; any other failure arrives as an error that forbids
-	// the move, because "I cannot answer" is not "there is none".
-	find(service, account string) (item signinItem, absent bool, err error)
+	// find returns owned item references for the service, or an empty slice
+	// only when the search positively reports absence. On error it owns cleanup.
+	find(service string) ([]signinItem, error)
 	release()
 }
 
@@ -93,94 +91,84 @@ type signinItem interface {
 	release()
 }
 
-// SigninMoved is one profile's Claude Code sign-in item whose service name
-// mv changed in place. It holds the live keychain and item references until
-// mv has finished with the rename: Commit releases them, Undo reverses the
-// service change — but only while the old name is still vacant, so a rollback
-// never replaces an item that arrived under the old name meanwhile. A nil
-// *SigninMoved is a move with nothing to do, and its methods answer nil.
+// SigninMoved holds the keychains and the items moved for one profile until
+// the filesystem move commits or rolls back. A nil move has nothing to undo.
 type SigninMoved struct {
-	kc      signinKeychain
-	item    signinItem
-	account string
-	oldSvc  string
-	// restore re-enables the keychain interaction the whole held window
-	// turned off, so mv's undo — a second modify — is non-interactive too.
-	restore func()
-	done    bool
+	keychains []signinKeychain
+	items     []signinItem
+	oldSvc    string
+	restore   func()
+	done      bool
 }
 
-// Commit releases the references the move held. mv calls it once the whole
-// rename has landed.
+func releaseSigninItems(items []signinItem) {
+	for _, item := range items {
+		item.release()
+	}
+}
+
+// Commit releases the references without changing any service names.
 func (m *SigninMoved) Commit() {
 	if m == nil || m.done {
 		return
 	}
 	m.done = true
-	m.item.release()
-	m.kc.release()
-	if m.restore != nil {
-		m.restore()
+	releaseSigninItems(m.items)
+	for _, kc := range m.keychains {
+		kc.release()
 	}
+	m.restore()
 }
 
-// Undo reverses the service change and releases the references. It returns
-// the refusal to roll back rather than overwrite a new occupant of the old
-// name; mv's own line then names the state it could not restore.
+// Undo checks the old name across all accounts before restoring any item.
 func (m *SigninMoved) Undo() error {
 	if m == nil || m.done {
 		return nil
 	}
-	m.done = true
-	defer func() {
-		m.item.release()
-		m.kc.release()
-		if m.restore != nil {
-			m.restore()
+	defer m.Commit()
+	for _, kc := range m.keychains {
+		items, err := kc.find(m.oldSvc)
+		if err != nil {
+			return fmt.Errorf("could not re-check the keychain: %w", err)
 		}
-	}()
-	_, absent, err := m.kc.find(m.oldSvc, m.account)
-	if err != nil {
-		return fmt.Errorf("could not re-check the keychain: %v", err)
+		releaseSigninItems(items)
+		if len(items) != 0 {
+			return errors.New("the old sign-in name is taken again; the moved items were left where they are")
+		}
 	}
-	if !absent {
-		return errors.New("the old sign-in name is taken again; the moved item was left where it is")
-	}
-	if err := m.item.renameService(m.oldSvc); err != nil {
-		return fmt.Errorf("could not restore the item's sign-in name: %v", err)
-	}
-	return nil
+	return restoreSigninItems(m.items, m.oldSvc)
 }
 
-// SigninMove renames a moved profile's Claude Code sign-in item in place:
-// from the service hashed from oldDir to the one hashed from newDir, with
-// the same payload and the same access, under the account a session would
-// read it with. It is the darwin move; everywhere else a profile's sign-in
-// is the .credentials.json that already travels with its directory, so this
-// answers (nil, nil) and runs no external command.
+// Restore every changed item, even if one restore is denied. The native
+// modify refuses duplicate items rather than replacing them.
+func restoreSigninItems(items []signinItem, service string) error {
+	var failure error
+	for i := len(items) - 1; i >= 0; i-- {
+		if err := items[i].renameService(service); err != nil && failure == nil {
+			failure = fmt.Errorf("could not restore an item's sign-in name: %w", err)
+		}
+	}
+	return failure
+}
+
+// SigninMove retitles every Claude Code item under the profile's old
+// service, without reading payloads or changing access. Off macOS the profile's
+// .credentials.json travels with the directory and no command is needed.
 func SigninMove(oldDir, newDir string) (*SigninMoved, error) {
 	if runtime.GOOS != "darwin" {
 		return nil, nil
 	}
-	return moveSignin(newSigninBackend, signinKeychainPaths, oldDir, newDir, signinAccount())
+	return moveSignin(newSigninBackend, signinKeychainPaths, oldDir, newDir)
 }
 
-// moveSignin is the whole decision, on an injected backend and search list,
-// so every refusal and every undo is testable off a Mac.
-func moveSignin(newBackend func() (signinBackend, error), listPaths func() ([]string, error), oldDir, newDir, account string) (*SigninMoved, error) {
+func moveSignin(newBackend func() (signinBackend, error), listPaths func() ([]string, error), oldDir, newDir string) (*SigninMoved, error) {
 	oldSvc, newSvc := signinService(oldDir), signinService(newDir)
 	if oldSvc == newSvc {
 		return nil, errors.New("the two profile directories hash to one sign-in service name")
 	}
-	if account == "" {
-		return nil, errors.New("no account name is available to find the sign-in item by")
-	}
 	paths, err := listPaths()
-	if err != nil {
+	if err != nil || len(paths) == 0 {
 		return nil, err
-	}
-	if len(paths) == 0 {
-		return nil, nil // a successful listing that named no keychain holds no items
 	}
 	be, err := newBackend()
 	if err != nil {
@@ -190,65 +178,47 @@ func moveSignin(newBackend func() (signinBackend, error), listPaths func() ([]st
 	if err != nil {
 		return nil, err
 	}
+	move := &SigninMoved{oldSvc: oldSvc, restore: restore}
 	held := false
 	defer func() {
 		if !held {
-			restore()
+			move.Commit()
 		}
 	}()
-
-	type openedKeychain struct {
-		kc    signinKeychain
-		items []signinItem
-	}
-	var opened []*openedKeychain
-	keep := &openedKeychain{} // every reference the result does not adopt is released on the way out
-	defer func() {
-		for _, o := range opened {
-			if o == keep {
-				continue
-			}
-			for _, it := range o.items {
-				it.release()
-			}
-			o.kc.release()
-		}
-	}()
-
-	var source *openedKeychain
-	var sourceItem signinItem
-	for _, p := range paths {
-		kc, err := be.open(p)
+	for _, path := range paths {
+		kc, err := be.open(path)
 		if err != nil {
-			return nil, fmt.Errorf("could not open a listed keychain: %v", err)
+			return nil, fmt.Errorf("could not open a listed keychain: %w", err)
 		}
-		o := &openedKeychain{kc: kc}
-		opened = append(opened, o)
-		for _, svc := range []string{oldSvc, newSvc} {
-			it, absent, err := kc.find(svc, account)
-			if err != nil {
-				return nil, fmt.Errorf("a listed keychain could not answer about its sign-in items: %v", err)
+		move.keychains = append(move.keychains, kc)
+		src, err := kc.find(oldSvc)
+		if err != nil {
+			return nil, fmt.Errorf("a listed keychain could not answer about its sign-in items: %w", err)
+		}
+		if len(src) != 0 {
+			if len(move.items) != 0 {
+				releaseSigninItems(src)
+				return nil, errors.New("more than one keychain holds items under the profile's sign-in name; the search is ambiguous")
 			}
-			if absent {
-				continue
-			}
-			o.items = append(o.items, it)
-			if svc == newSvc {
-				return nil, fmt.Errorf("the renamed profile's sign-in name is already taken in %s", p)
-			}
-			if source != nil {
-				return nil, fmt.Errorf("more than one keychain holds an item under the profile's sign-in name; the search is ambiguous")
-			}
-			source, sourceItem = o, it
+			move.items = src
+		}
+		dst, err := kc.find(newSvc)
+		if err != nil {
+			return nil, fmt.Errorf("a listed keychain could not answer about its sign-in items: %w", err)
+		}
+		releaseSigninItems(dst)
+		if len(dst) != 0 {
+			return nil, fmt.Errorf("the renamed profile's sign-in name is already taken in %s", path)
 		}
 	}
-	if source == nil {
-		return nil, nil // positively absent on both sides: the profile is signed out
+	if len(move.items) == 0 {
+		return nil, nil
 	}
-	if err := sourceItem.renameService(newSvc); err != nil {
-		return nil, fmt.Errorf("could not move the sign-in item: %v", err)
+	for i, item := range move.items {
+		if err := item.renameService(newSvc); err != nil {
+			return nil, errors.Join(fmt.Errorf("could not move the sign-in item: %w", err), restoreSigninItems(move.items[:i], oldSvc))
+		}
 	}
-	keep = source
 	held = true
-	return &SigninMoved{kc: source.kc, item: sourceItem, account: account, oldSvc: oldSvc, restore: restore}, nil
+	return move, nil
 }

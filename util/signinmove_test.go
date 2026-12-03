@@ -5,6 +5,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"sort"
 	"strings"
 	"testing"
 )
@@ -17,7 +18,6 @@ import (
 
 type fakeItem struct {
 	svc        string
-	kc         *fakeKeychain
 	renamed    []string
 	released   bool
 	renameFail error
@@ -28,10 +28,6 @@ func (i *fakeItem) renameService(to string) error {
 		return i.renameFail
 	}
 	i.renamed = append(i.renamed, to)
-	if i.kc != nil { // the item answers find under its service, like the real one
-		delete(i.kc.items, i.svc)
-		i.kc.items[to] = i
-	}
 	i.svc = to
 	return nil
 }
@@ -45,32 +41,27 @@ type fakeKeychain struct {
 	released bool
 }
 
-func (k *fakeKeychain) find(service, account string) (signinItem, bool, error) {
+func (k *fakeKeychain) find(service string) ([]signinItem, error) {
 	if k.findFail != nil {
-		return nil, false, k.findFail
+		return nil, k.findFail
 	}
-	if account == "" {
-		return nil, false, errors.New("find asked with no account")
+	keys := make([]string, 0, len(k.items))
+	for key := range k.items {
+		keys = append(keys, key)
 	}
-	it, ok := k.items[service]
-	if !ok {
-		return nil, true, nil
+	sort.Strings(keys)
+	var found []signinItem
+	for _, key := range keys {
+		if item := k.items[key]; item.svc == service {
+			found = append(found, item)
+		}
 	}
-	return it, false, nil
+	return found, nil
 }
 
 func (k *fakeKeychain) release() { k.released = true }
 
-// fakeKC files the items in the keychain the way the fake answers find: a
-// rename moves the item's slot, so a moved item is only found under its
-// current service.
-func fakeKC(items map[string]*fakeItem) *fakeKeychain {
-	kc := &fakeKeychain{items: items}
-	for _, it := range items {
-		it.kc = kc
-	}
-	return kc
-}
+func fakeKC(items map[string]*fakeItem) *fakeKeychain { return &fakeKeychain{items: items} }
 
 type fakeBackend struct {
 	kcs      map[string]*fakeKeychain
@@ -106,9 +97,9 @@ const (
 	fakeDirB = "/spelled root/profiles/b"
 )
 
-func fakeMove(b *fakeBackend, paths []string, oldDir, newDir, account string) (*SigninMoved, error) {
+func fakeMove(b *fakeBackend, paths []string, oldDir, newDir string) (*SigninMoved, error) {
 	return moveSignin(func() (signinBackend, error) { return b, nil },
-		func() ([]string, error) { return paths, nil }, oldDir, newDir, account)
+		func() ([]string, error) { return paths, nil }, oldDir, newDir)
 }
 
 // TestSigninMoveSignedOutProfileMovesNothing: both names are positively
@@ -117,7 +108,7 @@ func fakeMove(b *fakeBackend, paths []string, oldDir, newDir, account string) (*
 func TestSigninMoveSignedOutProfileMovesNothing(t *testing.T) {
 	kc := fakeKC(map[string]*fakeItem{})
 	b := &fakeBackend{kcs: map[string]*fakeKeychain{"/kc/login": kc}}
-	moved, err := fakeMove(b, []string{"/kc/login"}, fakeDirA, fakeDirB, "me")
+	moved, err := fakeMove(b, []string{"/kc/login"}, fakeDirA, fakeDirB)
 	if err != nil || moved != nil {
 		t.Fatalf("a signed-out profile must answer no move and no error, got %v, %v", moved, err)
 	}
@@ -134,7 +125,7 @@ func TestSigninMoveSignedOutProfileMovesNothing(t *testing.T) {
 func TestSigninMoveEmptyListingIsSignedOut(t *testing.T) {
 	loaded := false
 	_, err := moveSignin(func() (signinBackend, error) { loaded = true; return nil, errors.New("must not load") },
-		func() ([]string, error) { return nil, nil }, fakeDirA, fakeDirB, "me")
+		func() ([]string, error) { return nil, nil }, fakeDirA, fakeDirB)
 	if err != nil {
 		t.Fatalf("an empty successful listing is signed out, not a refusal: %v", err)
 	}
@@ -151,7 +142,7 @@ func TestSigninMoveMovesOneItemInPlace(t *testing.T) {
 	item := &fakeItem{svc: oldSvc}
 	kc := fakeKC(map[string]*fakeItem{oldSvc: item})
 	b := &fakeBackend{kcs: map[string]*fakeKeychain{"/kc/login": kc}}
-	moved, err := fakeMove(b, []string{"/kc/login"}, fakeDirA, fakeDirB, "me")
+	moved, err := fakeMove(b, []string{"/kc/login"}, fakeDirA, fakeDirB)
 	if err != nil || moved == nil {
 		t.Fatalf("the one eligible item must move: %v, %v", moved, err)
 	}
@@ -182,7 +173,7 @@ func TestSigninMoveCommitKeepsTheMove(t *testing.T) {
 	item := &fakeItem{svc: oldSvc}
 	kc := fakeKC(map[string]*fakeItem{oldSvc: item})
 	b := &fakeBackend{kcs: map[string]*fakeKeychain{"/kc/login": kc}}
-	moved, err := fakeMove(b, []string{"/kc/login"}, fakeDirA, fakeDirB, "me")
+	moved, err := fakeMove(b, []string{"/kc/login"}, fakeDirA, fakeDirB)
 	if err != nil || moved == nil {
 		t.Fatalf("move failed: %v, %v", err, moved)
 	}
@@ -205,7 +196,7 @@ func TestSigninMoveRefusesADuplicateSource(t *testing.T) {
 	kc1 := fakeKC(map[string]*fakeItem{oldSvc: it1})
 	kc2 := fakeKC(map[string]*fakeItem{oldSvc: it2})
 	b := &fakeBackend{kcs: map[string]*fakeKeychain{"/kc/a": kc1, "/kc/b": kc2}}
-	moved, err := fakeMove(b, []string{"/kc/a", "/kc/b"}, fakeDirA, fakeDirB, "me")
+	moved, err := fakeMove(b, []string{"/kc/a", "/kc/b"}, fakeDirA, fakeDirB)
 	if err == nil || moved != nil {
 		t.Fatal("two sources must be a refusal")
 	}
@@ -240,7 +231,7 @@ func TestSigninMoveRefusesAnOccupiedDestination(t *testing.T) {
 		}
 		kc := fakeKC(items)
 		b := &fakeBackend{kcs: map[string]*fakeKeychain{"/kc/login": kc}}
-		moved, err := fakeMove(b, []string{"/kc/login"}, fakeDirA, fakeDirB, "me")
+		moved, err := fakeMove(b, []string{"/kc/login"}, fakeDirA, fakeDirB)
 		if err == nil || moved != nil {
 			t.Fatalf("an occupied destination (source present: %v) must be a refusal", withSource)
 		}
@@ -262,9 +253,9 @@ func TestSigninMoveRefusesAnOccupiedDestination(t *testing.T) {
 func TestSigninMoveRefusesWhereTheKeychainCannotAnswer(t *testing.T) {
 	oldSvc := signinService(fakeDirA)
 	t.Run("search", func(t *testing.T) {
-		kc := &fakeKeychain{findFail: errors.New("SecKeychainFindGenericPassword: OSStatus -25308")}
+		kc := &fakeKeychain{findFail: errors.New("SecKeychainSearchCopyNext: OSStatus -25308")}
 		b := &fakeBackend{kcs: map[string]*fakeKeychain{"/kc/login": kc}}
-		if moved, err := fakeMove(b, []string{"/kc/login"}, fakeDirA, fakeDirB, "me"); err == nil || moved != nil {
+		if moved, err := fakeMove(b, []string{"/kc/login"}, fakeDirA, fakeDirB); err == nil || moved != nil {
 			t.Fatal("a keychain that cannot answer must refuse the move")
 		}
 		if !kc.released || b.entered != b.restored {
@@ -275,7 +266,7 @@ func TestSigninMoveRefusesWhereTheKeychainCannotAnswer(t *testing.T) {
 		it := &fakeItem{svc: oldSvc, renameFail: errors.New("SecKeychainItemModifyAttributesAndData: OSStatus -25293")}
 		kc := fakeKC(map[string]*fakeItem{oldSvc: it})
 		b := &fakeBackend{kcs: map[string]*fakeKeychain{"/kc/login": kc}}
-		moved, err := fakeMove(b, []string{"/kc/login"}, fakeDirA, fakeDirB, "me")
+		moved, err := fakeMove(b, []string{"/kc/login"}, fakeDirA, fakeDirB)
 		if err == nil || moved != nil {
 			t.Fatal("a denied modify must refuse")
 		}
@@ -291,7 +282,7 @@ func TestSigninMoveRefusesWhereTheKeychainCannotAnswer(t *testing.T) {
 	})
 	t.Run("enter", func(t *testing.T) {
 		b := &fakeBackend{kcs: map[string]*fakeKeychain{}, enterErr: errors.New("SecKeychainSetUserInteractionAllowed: OSStatus -25299")}
-		if moved, err := fakeMove(b, []string{"/kc/login"}, fakeDirA, fakeDirB, "me"); err == nil || moved != nil {
+		if moved, err := fakeMove(b, []string{"/kc/login"}, fakeDirA, fakeDirB); err == nil || moved != nil {
 			t.Fatal("a keychain that will not go quiet must refuse")
 		}
 		if len(b.opens) != 0 {
@@ -305,7 +296,7 @@ func TestSigninMoveRefusesWhereTheKeychainCannotAnswer(t *testing.T) {
 // worse, an in-place argument. It is refused before any keychain opens.
 func TestSigninMoveRefusesOneServiceForBothDirs(t *testing.T) {
 	b := &fakeBackend{kcs: map[string]*fakeKeychain{}}
-	moved, err := fakeMove(b, []string{"/kc/login"}, fakeDirA, fakeDirA, "me")
+	moved, err := fakeMove(b, []string{"/kc/login"}, fakeDirA, fakeDirA)
 	if err == nil || moved != nil {
 		t.Fatal("two spellings hashing to one service name must be a refusal")
 	}
@@ -314,12 +305,21 @@ func TestSigninMoveRefusesOneServiceForBothDirs(t *testing.T) {
 	}
 }
 
-// TestSigninMoveRefusesWithoutAnAccount: an item can only be claimed by its
-// exact account; without one, the search would ask every login at once.
-func TestSigninMoveRefusesWithoutAnAccount(t *testing.T) {
-	b := &fakeBackend{kcs: map[string]*fakeKeychain{}}
-	if moved, err := fakeMove(b, []string{"/kc/login"}, fakeDirA, fakeDirB, ""); err == nil || moved != nil {
-		t.Fatal("no account must be a refusal")
+func TestSigninMoveRollsBackEarlierItemsWhenALaterModifyFails(t *testing.T) {
+	oldSvc, newSvc := signinService(fakeDirA), signinService(fakeDirB)
+	first := &fakeItem{svc: oldSvc}
+	second := &fakeItem{svc: oldSvc, renameFail: errors.New("modify denied")}
+	kc := fakeKC(map[string]*fakeItem{"first": first, "second": second})
+	b := &fakeBackend{kcs: map[string]*fakeKeychain{"/kc/login": kc}}
+	moved, err := fakeMove(b, []string{"/kc/login"}, fakeDirA, fakeDirB)
+	if moved != nil || err == nil || !strings.Contains(err.Error(), "modify denied") {
+		t.Fatalf("expected a refused move, got %v, %v", moved, err)
+	}
+	if strings.Join(first.renamed, ",") != newSvc+","+oldSvc || second.svc != oldSvc {
+		t.Fatal("did not undo the first item after the second modify failed")
+	}
+	if !first.released || !second.released || !kc.released || b.entered != b.restored {
+		t.Fatal("a partial failure left handles or interaction state behind")
 	}
 }
 
@@ -331,12 +331,12 @@ func TestSigninMoveUndoNeverReplacesAnOccupant(t *testing.T) {
 	movedItem := &fakeItem{svc: oldSvc}
 	kc := fakeKC(map[string]*fakeItem{oldSvc: movedItem})
 	b := &fakeBackend{kcs: map[string]*fakeKeychain{"/kc/login": kc}}
-	moved, err := fakeMove(b, []string{"/kc/login"}, fakeDirA, fakeDirB, "me")
+	moved, err := fakeMove(b, []string{"/kc/login"}, fakeDirA, fakeDirB)
 	if err != nil || moved == nil {
 		t.Fatalf("move failed: %v, %v", err, moved)
 	}
 	foreign := &fakeItem{svc: oldSvc}
-	kc.items[oldSvc] = foreign // a new item took the old name
+	kc.items["another account"] = foreign // a new item took the old name
 	if err := moved.Undo(); err == nil {
 		t.Fatal("the undo must refuse to overwrite the new occupant")
 	}
@@ -346,7 +346,7 @@ func TestSigninMoveUndoNeverReplacesAnOccupant(t *testing.T) {
 	if movedItem.svc != newSvc {
 		t.Fatalf("the moved item stays under the new name, not %q", movedItem.svc)
 	}
-	if !movedItem.released || !kc.released {
+	if !foreign.released || !movedItem.released || !kc.released {
 		t.Fatal("the failed undo still releases the references")
 	}
 }
@@ -358,11 +358,11 @@ func TestSigninMoveUndoRefusesWhenTheCheckFails(t *testing.T) {
 	item := &fakeItem{svc: oldSvc}
 	kc := fakeKC(map[string]*fakeItem{oldSvc: item})
 	b := &fakeBackend{kcs: map[string]*fakeKeychain{"/kc/login": kc}}
-	moved, err := fakeMove(b, []string{"/kc/login"}, fakeDirA, fakeDirB, "me")
+	moved, err := fakeMove(b, []string{"/kc/login"}, fakeDirA, fakeDirB)
 	if err != nil || moved == nil {
 		t.Fatalf("move failed: %v, %v", err, moved)
 	}
-	kc.findFail = errors.New("SecKeychainFindGenericPassword: OSStatus -25308")
+	kc.findFail = errors.New("SecKeychainSearchCopyNext: OSStatus -25308")
 	if err := moved.Undo(); err == nil {
 		t.Fatal("a keychain that cannot re-check must refuse the rollback")
 	}

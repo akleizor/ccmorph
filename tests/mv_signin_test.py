@@ -29,6 +29,7 @@ needs_mac_keychain = pytest.mark.skipif(
     reason='the macOS sign-in move needs macOS and /usr/bin/security (runs on the macOS CI matrix)')
 
 ACCOUNT = 'ccmorph-mv-signin-tester'
+MCP_ACCOUNT = 'ccmorph-mv-mcp-tester'
 
 
 def sha_service(dir_spelled: str) -> str:
@@ -137,23 +138,24 @@ class Keychain:
         subprocess.run(security_argv('unlock-keychain', '-p', self.password, str(self.path)),
                        check=True, capture_output=True, timeout=HANG_TIMEOUT)
 
-    def add(self, service, secret):
+    def add(self, service, secret, account=ACCOUNT):
         # Allow the ad-hoc test core to access this dummy item without a UI
         # prompt. Set the ACL on the generic password itself, not on keys.
-        subprocess.run(security_argv('add-generic-password', '-a', ACCOUNT, '-s', service,
+        subprocess.run(security_argv('add-generic-password', '-a', account, '-s', service,
                                      '-l', 'ccmorph test dummy', '-A', '-w', secret,
                                      str(self.path)),
                        check=True, capture_output=True, timeout=HANG_TIMEOUT)
 
-    def expect_secret(self, service, expected):
-        got = self.find(service)
+    def expect_secret(self, service, expected, account=ACCOUNT):
+        got = self.find(service, account)
         if got.returncode != 0 or got.stdout != expected.encode() + b'\n':
             pytest.fail('the item is missing or its payload differs', pytrace=False)
 
-    def find(self, service):
-        return subprocess.run(security_argv('find-generic-password', '-a', ACCOUNT, '-s', service,
+    def find(self, service, account=ACCOUNT):
+        return subprocess.run(security_argv('find-generic-password', '-a', account, '-s', service,
                                             '-w', str(self.path)),
-                              capture_output=True, timeout=HANG_TIMEOUT)
+                              capture_output=True, timeout=HANG_TIMEOUT,
+                              env={**os.environ, 'LC_ALL': 'C'})
 
     def delete(self):
         subprocess.run(security_argv('delete-keychain', str(self.path)),
@@ -192,18 +194,24 @@ def seed_signed_in(box, name, secret):
 @needs_mac_keychain
 class TestMvMovesTheSigninItem:
 
-    def test_the_secret_arrives_under_the_new_service_and_the_old_item_is_gone(self, macbox):
-        secret = 'ccm-dummy-' + secrets.token_hex(8)
-        old_service = seed_signed_in(macbox, 'a', secret)
+    @pytest.mark.parametrize('accounts', [(ACCOUNT,), (MCP_ACCOUNT,), (ACCOUNT, MCP_ACCOUNT)],
+                             ids=['login', 'mcp-only', 'login-and-mcp'])
+    def test_the_secret_arrives_under_the_new_service_and_the_old_item_is_gone(self, macbox, accounts):
+        kc = macbox.kcs[0]
+        old_service = sha_service(str(macbox.profile('a')))
+        payloads = {account: 'ccm-dummy-' + secrets.token_hex(8) for account in accounts}
+        for account, secret in payloads.items():
+            kc.add(old_service, secret, account)
         done = macbox.mv('a', 'b')
         assert done.returncode == 0, 'the sign-in move failed'
         assert 'Renamed' in done.stdout
         new_service = sha_service(str(macbox.profile('b')))
-        macbox.kcs[0].expect_secret(new_service, secret)
-        assert macbox.kcs[0].find(old_service).returncode != 0, 'the old item remained'
-        assert 'list-keychains' in macbox.calls()
-        for line in macbox.calls().splitlines():
-            assert line == 'list-keychains', f'mv asked security for something else: {line}'
+        for account, secret in payloads.items():
+            kc.expect_secret(new_service, secret, account)
+            old = kc.find(old_service, account)
+            if old.returncode == 0 or b'could not be found' not in old.stderr:
+                pytest.fail('source is not positively absent', pytrace=False)
+        assert macbox.calls().splitlines() == ['list-keychains']
 
     def test_a_signed_out_profile_moves_and_creates_no_item(self, macbox):
         # Nothing is filed under either name: the positively absent source and
@@ -214,14 +222,15 @@ class TestMvMovesTheSigninItem:
         assert not (macbox.state / 'a.conf').exists()
         assert (macbox.state / 'b.conf').exists()
 
-    def test_an_occupied_target_is_never_overwritten_and_mv_says_no(self, macbox):
+    @pytest.mark.parametrize('account', [ACCOUNT, MCP_ACCOUNT], ids=['login', 'mcp-only'])
+    def test_an_occupied_target_is_never_overwritten_and_mv_says_no(self, macbox, account):
         occupant = 'occupant-' + secrets.token_hex(8)
         new_service = sha_service(str(macbox.profile('b')))
-        macbox.kcs[0].add(new_service, occupant)
+        macbox.kcs[0].add(new_service, occupant, account)
         done = macbox.mv('a', 'b')
         assert done.returncode != 0
         assert 'Renamed' not in done.stdout
-        macbox.kcs[0].expect_secret(new_service, occupant)
+        macbox.kcs[0].expect_secret(new_service, occupant, account)
         assert (macbox.state / 'a.conf').exists() and not (macbox.state / 'b.conf').exists()
 
     def test_both_existing_is_a_refusal_and_neither_item_changes(self, macbox):
@@ -229,12 +238,12 @@ class TestMvMovesTheSigninItem:
         old_service = seed_signed_in(macbox, 'a', src_secret)
         dst_secret = 'target-' + secrets.token_hex(8)
         new_service = sha_service(str(macbox.profile('b')))
-        macbox.kcs[0].add(new_service, dst_secret)
+        macbox.kcs[0].add(new_service, dst_secret, MCP_ACCOUNT)
         done = macbox.mv('a', 'b')
         assert done.returncode != 0
         assert 'Renamed' not in done.stdout
         macbox.kcs[0].expect_secret(old_service, src_secret)
-        macbox.kcs[0].expect_secret(new_service, dst_secret)
+        macbox.kcs[0].expect_secret(new_service, dst_secret, MCP_ACCOUNT)
         assert (macbox.state / 'a.conf').exists() and not (macbox.state / 'b.conf').exists()
 
     def test_two_keychains_holding_the_source_is_an_ambiguous_search(self, macbox):

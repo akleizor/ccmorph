@@ -284,10 +284,9 @@ state, or launch.
 
 `ccmorph mv <old> <new>` moves a profile's conf, config directory, bridge
 state and default marker together. On macOS it also moves the profile's Claude
-Code sign-in with it: the generic password filed under the old config
-directory's name is retitled in place to the new one, keeping the secret, the
-keychain and the access Claude Code gave it — mv changes the item's name and
-nothing else. Close any session running either name first: mv takes both
+Code sign-in with it: generic-password items filed under the old config
+directory's service, including MCP sign-ins, are retitled in place to the
+new service. Their payloads, keychain and access permissions are unchanged. Close any session running either name first: mv takes both
 profiles' live locks and refuses, touching no file and no item, while a
 session holds one. A locked or unreadable keychain, an ambiguous search (one
 sign-in name held by two keychains), or a new name that already has its own
