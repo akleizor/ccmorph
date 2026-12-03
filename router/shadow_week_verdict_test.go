@@ -321,6 +321,7 @@ func TestShadowWeekVerdictFile(t *testing.T) {
 	}
 	var v struct {
 		Acquisition string   `json:"acquisition"`
+		Comparison  string   `json:"real_week_comparison"`
 		Issue       int      `json:"issue"`
 		Decision    string   `json:"decision"`
 		Why         []string `json:"why"`
@@ -349,8 +350,8 @@ func TestShadowWeekVerdictFile(t *testing.T) {
 	if err := json.Unmarshal(b, &v); err != nil {
 		t.Fatal(err)
 	}
-	if v.Issue != 945 || v.Acquisition != "missing" || v.Decision != weekVerdictRemove {
-		t.Fatalf("the checked-in verdict must record removal with missing acquisition: %+v", v)
+	if v.Issue != 945 || v.Acquisition != "missing" || v.Comparison != "not_measured" || v.Decision != weekVerdictRemove {
+		t.Fatalf("the checked-in verdict must record the missing-input fallback without claiming a real-week comparison: %+v", v)
 	}
 	if again, _ := weekVerdict(emptyWeekReport(v.Acquisition)); v.Decision != again {
 		t.Errorf("the file records %q, the rule for %s acquisition says %q", v.Decision, v.Acquisition, again)

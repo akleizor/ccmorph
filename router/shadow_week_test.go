@@ -50,21 +50,50 @@ const (
 // KnownPrice separates "this paid model prices at X" from "no price is
 // known", which the report must never read as free.
 type weekMeta struct {
-	Class      string  `json:"class"`
-	Price      float64 `json:"price,omitempty"` // $ per 1M tokens, blended
-	KnownPrice bool    `json:"known_price"`
-	Family     string  `json:"family,omitempty"`
+	Class      string   `json:"class"`
+	Price      *float64 `json:"price,omitempty"` // $ per 1M tokens, blended
+	KnownPrice bool     `json:"known_price"`
+	Family     string   `json:"family,omitempty"`
 }
 
 func (m weekMeta) paid() bool { return m.Class != "free" && m.Class != "subscription" }
 
+// callDollars distinguishes a supplied zero price from missing paid metadata.
+func (m weekMeta) callDollars() (float64, bool) {
+	if !m.paid() {
+		return 0, true
+	}
+	if !m.KnownPrice || m.Price == nil || !validWeekNumber(*m.Price) {
+		return 0, false
+	}
+	dollars := callMoney(Option{Class: m.Class, Price: *m.Price})
+	return dollars, validWeekNumber(dollars)
+}
+
+func validWeekNumber(n float64) bool {
+	return n >= 0 && !math.IsInf(n, 0)
+}
+
+type weekSamples []*float64
+
+func (samples weekSamples) durations() ([]float64, bool) {
+	ms := make([]float64, 0, len(samples))
+	for _, sample := range samples {
+		if sample == nil || !validWeekNumber(*sample) {
+			return nil, false
+		}
+		ms = append(ms, *sample)
+	}
+	return ms, true
+}
+
 // weekInputs is the supplied metadata: option prices, the time value, and
 // the paired Decide timing samples (size -> tier -> mode -> milliseconds).
 type weekInputs struct {
-	Acquisition string                                     `json:"acquisition"` // supplied | missing
-	TimeValue   float64                                    `json:"time_value,omitempty"`
-	Options     map[string]weekMeta                        `json:"options"`
-	Benchmarks  map[string]map[string]map[string][]float64 `json:"benchmarks,omitempty"`
+	Acquisition string                                       `json:"acquisition"` // supplied | missing
+	TimeValue   float64                                      `json:"time_value,omitempty"`
+	Options     map[string]weekMeta                          `json:"options"`
+	Benchmarks  map[string]map[string]map[string]weekSamples `json:"benchmarks,omitempty"`
 }
 
 const (
@@ -358,7 +387,8 @@ func (in weekInputs) estimateSide(profile, model, kind, tier string, sAll, sDur 
 	if !ok {
 		return weekEstimate{Reason: "unknown_class"}
 	}
-	if m.paid() && !m.KnownPrice {
+	d, priced := m.callDollars()
+	if !priced {
 		return weekEstimate{Reason: "unknown_price"}
 	}
 	mins, timed := weekMinutes(sDur, arm{model, kind, tier})
@@ -369,26 +399,59 @@ func (in weekInputs) estimateSide(profile, model, kind, tier string, sAll, sDur 
 	if !has || p <= 0 {
 		return weekEstimate{Reason: "no_pass_evidence"} // a zero or unknown p is unscoreable, never a free pass
 	}
-	d := callMoney(Option{Class: m.Class, Price: m.Price})
 	if cold && m.paid() {
-		d += callMoney(Option{Class: m.Class, Price: m.Price}) * coldWrite
+		d += d * coldWrite
 	}
 	return weekEstimate{Dollars: d, Minutes: mins, P: p}
 }
 
 // --- the report ---
 
+// weekLedgerRow contains every ledger field the report consumes. Validation
+// and reporting share this decoder so an unreadable row cannot disappear from
+// the report while leaving the snapshot marked supplied.
+type weekLedgerRow struct {
+	banditRow
+	ID         string   `json:"id"`
+	Profile    string   `json:"profile"`
+	AcceptedAt *float64 `json:"accepted_at"`
+	Shadow     *struct {
+		Profile string `json:"profile"`
+		Model   string `json:"model"`
+	} `json:"shadow"` // sampled p and cost are deliberately ignored
+	Edge  json.RawMessage `json:"edge"`
+	Proxy json.RawMessage `json:"proxy"`
+}
+
+func decodeWeekRow(b []byte) (row weekLedgerRow, ok bool) {
+	if err := json.Unmarshal(b, &row); err != nil {
+		return row, false
+	}
+	return row, row.TS != nil && row.ID != "" && row.Profile != "" && row.Model != "" &&
+		row.Kind != "" && slices.Contains(Tiers, row.Tier) &&
+		(row.Shadow == nil || row.Shadow.Profile != "" && row.Shadow.Model != "")
+}
+
 func shadowWeekReport(rows []Row, in weekInputs) *weekReport {
+	var decoded []weekLedgerRow
+	for _, raw := range rows {
+		b, err := json.Marshal(raw)
+		if err != nil {
+			continue
+		}
+		if row, ok := decodeWeekRow(b); ok {
+			decoded = append(decoded, row)
+		}
+	}
+	return reportWeekRows(decoded, in)
+}
+
+func reportWeekRows(rows []weekLedgerRow, in weekInputs) *weekReport {
 	r := emptyWeekReport(in.Acquisition)
 	type parsed struct {
-		id             string
-		ts             float64
-		kind, tier     string
-		profile, model string
-		shadow         *Shadow
-		edge, proxy    bool
-		dry            bool
-		b              banditRow
+		weekLedgerRow
+		ts  float64
+		dry bool
 	}
 	var week []parsed
 	var events, strongEvents, durEvents []weekEvent
@@ -401,45 +464,19 @@ func shadowWeekReport(rows []Row, in weekInputs) *weekReport {
 			strongEvents = append(strongEvents, weekEvent{t: t, arm: a, kt: kt, pass: pass, weight: wgt, add: add})
 		}
 	}
-	for _, raw := range rows {
-		var p parsed
-		b, err := json.Marshal(raw)
-		if err != nil {
-			continue
-		}
-		if err := json.Unmarshal(b, &p.b); err != nil {
-			continue
-		}
-		p.id, _ = raw["id"].(string)
-		ts, ok := raw["ts"].(float64)
-		p.ts = ts
-		p.kind, _ = raw["kind"].(string)
-		p.tier, _ = raw["tier"].(string)
-		p.profile, _ = raw["profile"].(string)
-		p.model, _ = raw["model"].(string)
-		if sh, ok := raw["shadow"].(map[string]any); ok {
-			p.shadow = &Shadow{}
-			p.shadow.Profile, _ = sh["profile"].(string)
-			p.shadow.Model, _ = sh["model"].(string)
-		}
-		_, p.edge = raw["edge"]
-		_, p.proxy = raw["proxy"]
-		if !ok || p.b.TS == nil {
-			continue // a reservation without a ts is not history and not a route
-		}
+	for _, row := range rows {
+		ts := *row.TS
+		p := parsed{weekLedgerRow: row, ts: ts, dry: strings.HasPrefix(row.ID, "route-")}
 		// Evidence and duration events come from every row usable as history
 		// — pre-week and in-week alike — never from refusals, cancels, or
 		// dry-run reservations, which ran nothing and earn nothing; nor from
 		// edge/proxy rows, which are attribution only and cannot prove which
 		// model served them, so they train nothing either.
-		if strings.HasPrefix(p.id, "route-") {
-			p.dry = true
-		}
-		if p.b.Model != "" && p.b.Kind != "" && p.b.Tier != "" && !p.b.notTheModels() && !p.dry && !p.edge && !p.proxy {
-			a, kt := arm{p.b.Model, p.b.Kind, p.b.Tier}, [2]string{p.b.Kind, p.b.Tier}
-			settled := p.b.Finished > *p.b.TS
+		if p.Model != "" && p.Kind != "" && p.Tier != "" && !p.notTheModels() && !p.dry && p.Edge == nil && p.Proxy == nil {
+			a, kt := arm{p.Model, p.Kind, p.Tier}, [2]string{p.Kind, p.Tier}
+			settled := p.Finished > *p.TS
 			if settled {
-				durEvents = append(durEvents, weekEvent{t: p.b.Finished, arm: a, kt: kt, mins: (p.b.Finished - *p.b.TS) / 60, dur: true})
+				durEvents = append(durEvents, weekEvent{t: p.Finished, arm: a, kt: kt, mins: (p.Finished - *p.TS) / 60, dur: true})
 			}
 			// An outcome trains nothing at a time the export cannot establish:
 			// a verdict's time is its settle time, and an acceptance is only
@@ -447,31 +484,30 @@ func shadowWeekReport(rows []Row, in weekInputs) *weekReport {
 			// invalid stamps place no event, so a pick is never trained by a
 			// result that the export cannot show was available before it.
 			acceptedAt, atOK := 0.0, false
-			if p.b.Accepted != nil {
-				if v, ok := raw["accepted_at"].(float64); ok && v > *p.b.TS {
-					acceptedAt, atOK = v, true
+			if p.Accepted != nil {
+				if v := p.AcceptedAt; v != nil && *v > *p.TS {
+					acceptedAt, atOK = *v, true
 				}
 			}
-			base := p.b
+			base := p.banditRow
 			base.Accepted = nil // the settle verdict before any acceptance overrides it
 			if pass, wgt, ok := base.evidence(); ok && settled {
-				addEvidence(p.b.Finished, a, kt, pass, wgt, true)
+				addEvidence(p.Finished, a, kt, pass, wgt, true)
 				if atOK {
 					addEvidence(acceptedAt, a, kt, pass, wgt, false) // the replace: undo the verdict
-					addEvidence(acceptedAt, a, kt, *p.b.Accepted, acceptedWeight, true)
+					addEvidence(acceptedAt, a, kt, *p.Accepted, acceptedWeight, true)
 				}
 			} else if atOK {
-				addEvidence(acceptedAt, a, kt, *p.b.Accepted, acceptedWeight, true)
+				addEvidence(acceptedAt, a, kt, *p.Accepted, acceptedWeight, true)
 			}
 		}
 		if ts < shadowWeekStart {
 			r.PreWeekHistoryRows++
 			continue
 		}
-		if ts >= shadowWeekEnd || p.tier == "" || !slices.Contains(Tiers, p.tier) {
-			continue // after the snapshot, or no tier to report it under
+		if ts >= shadowWeekEnd {
+			continue // after the snapshot
 		}
-		p.dry = strings.HasPrefix(p.id, "route-")
 		week = append(week, p)
 	}
 	sort.SliceStable(week, func(a, b int) bool { return week[a].ts < week[b].ts })
@@ -479,27 +515,27 @@ func shadowWeekReport(rows []Row, in weekInputs) *weekReport {
 	allE, strongE, dur := newWeekTimeline(events), newWeekTimeline(strongEvents), newWeekTimeline(durEvents)
 	tv := in.timeValue()
 	for _, p := range week {
-		tc, pass, cost, exp, reg := r.TierCounts[p.tier], r.Pass[p.tier], r.Cost[p.tier], r.Explore[p.tier], r.Regret[p.tier]
+		tc, pass, cost, exp, reg := r.TierCounts[p.Tier], r.Pass[p.Tier], r.Cost[p.Tier], r.Explore[p.Tier], r.Regret[p.Tier]
 		tc.WindowRows++
 		switch {
 		case p.dry:
 			tc.DryRun++ // a --dry-run reservation ran nothing: no execution metric reads it
 			continue
-		case p.edge || p.proxy:
+		case p.Edge != nil || p.Proxy != nil:
 			tc.EdgeProxy++ // pick attribution only: the row cannot prove which model served it
 			pass.Missing.EdgeProxy++
 			continue
 		}
 		tc.Execution++
 		sAll, sStrong, sDur := allE.asOf(p.ts), strongE.asOf(p.ts), dur.asOf(p.ts)
-		if p.shadow == nil {
+		if p.Shadow == nil {
 			tc.MissingShadow++
 			exp.MissingShadow++
 			pass.Missing.NoShadow++
 		} else {
 			tc.WithShadow++
-			sa := arm{p.shadow.Model, p.kind, p.tier}
-			if p.shadow.Profile == p.profile && p.shadow.Model == p.model {
+			sa := arm{p.Shadow.Model, p.Kind, p.Tier}
+			if p.Shadow.Profile == p.Profile && p.Shadow.Model == p.Model {
 				tc.Agreement++
 			}
 			exp.Picks++
@@ -507,12 +543,12 @@ func shadowWeekReport(rows []Row, in weekInputs) *weekReport {
 				exp.Exploring++
 			}
 		}
-		evPass, evW, evOK := p.b.evidence()
+		evPass, evW, evOK := p.evidence()
 		if !evOK {
 			switch {
-			case p.b.notTheModels():
+			case p.notTheModels():
 				pass.Missing.Refused++
-			case p.b.Verdict == "format":
+			case p.Verdict == "format":
 				pass.Missing.Format++
 			default:
 				pass.Missing.Unsettled++
@@ -522,8 +558,8 @@ func shadowWeekReport(rows []Row, in weekInputs) *weekReport {
 			pass.RealAllSettled.Passes += evW * b2f(evPass)
 			pass.RealAllSettled.Weight += evW
 		}
-		if evOK && p.shadow != nil {
-			sa := arm{p.shadow.Model, p.kind, p.tier}
+		if evOK && p.Shadow != nil {
+			sa := arm{p.Shadow.Model, p.Kind, p.Tier}
 			sp, ok := earnedMean(sAll, sa)
 			if !ok {
 				pass.Missing.ShadowNoEvidence++
@@ -554,10 +590,10 @@ func shadowWeekReport(rows []Row, in weekInputs) *weekReport {
 			}
 		}
 		// The cost and regret estimators run the same function on both sides.
-		if evOK && p.shadow != nil {
-			realEst := in.estimateSide(p.profile, p.model, p.kind, p.tier, sAll, sDur, false)
-			shadEst := in.estimateSide(p.shadow.Profile, p.shadow.Model, p.kind, p.tier, sAll, sDur, false)
-			agree := p.shadow.Profile == p.profile && p.shadow.Model == p.model
+		if evOK && p.Shadow != nil {
+			realEst := in.estimateSide(p.Profile, p.Model, p.Kind, p.Tier, sAll, sDur, false)
+			shadEst := in.estimateSide(p.Shadow.Profile, p.Shadow.Model, p.Kind, p.Tier, sAll, sDur, false)
+			agree := p.Shadow.Profile == p.Profile && p.Shadow.Model == p.Model
 			bump := func(est weekEstimate) {
 				switch est.Reason {
 				case "unknown_price":
@@ -586,7 +622,7 @@ func shadowWeekReport(rows []Row, in weekInputs) *weekReport {
 				}
 				reg.MeanGap += gap
 				// The decision rule's adverse bound: real warm, shadow cold.
-				ssCold := in.estimateSide(p.shadow.Profile, p.shadow.Model, p.kind, p.tier, sAll, sDur, true)
+				ssCold := in.estimateSide(p.Shadow.Profile, p.Shadow.Model, p.Kind, p.Tier, sAll, sDur, true)
 				gapBound := (ssCold.Dollars+ssCold.Minutes*tv)/ssCold.P - (realEst.Dollars+realEst.Minutes*tv)/realEst.P
 				if agree {
 					gapBound = 0
@@ -603,8 +639,8 @@ func shadowWeekReport(rows []Row, in weekInputs) *weekReport {
 				// Cost per passed policy: one total over the same routes, never
 				// an average of per-route ratios.
 				addCost := func(pair *weekCostPair, coldReal, coldShadow bool) {
-					rr := in.estimateSide(p.profile, p.model, p.kind, p.tier, sAll, sDur, coldReal)
-					ss := in.estimateSide(p.shadow.Profile, p.shadow.Model, p.kind, p.tier, sAll, sDur, coldShadow)
+					rr := in.estimateSide(p.Profile, p.Model, p.Kind, p.Tier, sAll, sDur, coldReal)
+					ss := in.estimateSide(p.Shadow.Profile, p.Shadow.Model, p.Kind, p.Tier, sAll, sDur, coldShadow)
 					for _, e := range []struct {
 						blk *weekCostBlock
 						est weekEstimate
@@ -624,16 +660,13 @@ func shadowWeekReport(rows []Row, in weekInputs) *weekReport {
 		}
 		// The observed baseline: attempts that actually ran and settled with a
 		// valid duration; failed attempts spend money and minutes and pass none.
-		if evOK && p.b.Finished > *p.b.TS {
-			m, ok := in.meta(p.profile, p.model)
-			if !ok || (m.paid() && !m.KnownPrice) {
-				// Untimed or unpriced work never enters a dollars baseline:
-				// counting it as free would make the real policy look cheap.
-			} else {
+		if evOK && p.Finished > *p.TS {
+			m, ok := in.meta(p.Profile, p.Model)
+			if dollars, priced := m.callDollars(); ok && priced {
 				cost.Observed.Status = "measured"
 				cost.Observed.Attempts++
-				cost.Observed.Dollars += callMoney(Option{Class: m.Class, Price: m.Price})
-				cost.Observed.Minutes += (p.b.Finished - *p.b.TS) / 60
+				cost.Observed.Dollars += dollars
+				cost.Observed.Minutes += (p.Finished - *p.TS) / 60
 				cost.Observed.Passes += evW * b2f(evPass)
 			}
 		}
@@ -714,7 +747,13 @@ func shadowWeekReport(rows []Row, in weekInputs) *weekReport {
 				lat.Sizes[sz] = weekLatencySize{Status: "unavailable", Reason: "unpaired sample counts: the modes ran a different number of runs", Samples: min(len(with), len(without))}
 				continue
 			}
-			pw, pn := nearestRankP95(with), nearestRankP95(without)
+			w, validWith := with.durations()
+			n, validWithout := without.durations()
+			if !validWith || !validWithout {
+				lat.Sizes[sz] = weekLatencySize{Status: "unavailable", Reason: "invalid timing sample: expected finite nonnegative milliseconds in both modes"}
+				continue
+			}
+			pw, pn := nearestRankP95(w), nearestRankP95(n)
 			lat.Sizes[sz] = weekLatencySize{Status: "measured", P95WithShadow: pw, P95WithoutShadow: pn, WithMinus: pw - pn, Samples: len(with)}
 		}
 		if len(sizes) == 0 {
@@ -922,14 +961,14 @@ func loadShadowWeekSnapshot(ledgerPath, confPath, inputsPath string) (*weekRepor
 	if err != nil {
 		return nil, fmt.Errorf("ledger: %v", err)
 	}
-	var rows []Row
+	var rows []weekLedgerRow
 	malformed := 0
 	for _, line := range strings.Split(string(lb), "\n") {
 		if strings.TrimSpace(line) == "" {
 			continue
 		}
-		var r Row
-		if json.Unmarshal([]byte(line), &r) != nil {
+		r, ok := decodeWeekRow([]byte(line))
+		if !ok {
 			malformed++
 			continue
 		}
@@ -973,10 +1012,10 @@ func loadShadowWeekSnapshot(ledgerPath, confPath, inputsPath string) (*weekRepor
 	}
 	if got < claimed {
 		in.Acquisition = []string{"missing", "partial", "supplied"}[got]
-	} else if in.Acquisition == "" {
-		in.Acquisition = "supplied"
+	} else {
+		in.Acquisition = []string{"missing", "partial", "supplied"}[claimed]
 	}
-	return shadowWeekReport(rows, in), nil
+	return reportWeekRows(rows, in), nil
 }
 
 func TestShadowWeekOptInRealPaths(t *testing.T) {

@@ -41,5 +41,6 @@
     "where": "issue #945 re-checked the same day: the owner's posts carry the day-zero benchmark only; no window export exists",
     "runtime": "the shadow picker is removed from production; the report and policy are test-only"
   },
-  "acquisition": "missing"
+  "acquisition": "missing",
+  "real_week_comparison": "not_measured"
 }

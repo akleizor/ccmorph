@@ -27,8 +27,8 @@ func suppliedMeta() weekInputs {
 	for _, m := range []string{"cheap", "good", "bad", "src", "pick", "never", "ghost", "quiet", "free1", "under5", "at5", "later", "dear2"} {
 		free["gw/"+m] = weekMeta{Class: "free", KnownPrice: true}
 	}
-	free["gw/priced"] = weekMeta{Class: "api", Price: 10, KnownPrice: true}
-	free["gw/dear"] = weekMeta{Class: "api", Price: 40, KnownPrice: true}
+	free["gw/priced"] = weekMeta{Class: "api", Price: new(10.0), KnownPrice: true}
+	free["gw/dear"] = weekMeta{Class: "api", Price: new(40.0), KnownPrice: true}
 	free["gw/nopric"] = weekMeta{Class: "api", KnownPrice: false}
 	free["gw/sub"] = weekMeta{Class: "subscription", KnownPrice: true}
 	return weekInputs{Acquisition: "supplied", Options: free}
@@ -474,14 +474,14 @@ func TestShadowWeekStrongRatesShareOneRouteSet(t *testing.T) {
 // never yield a measured pair labelled with the smaller count.
 func TestShadowWeekP95RequiresEqualSampleCounts(t *testing.T) {
 	in := suppliedMeta()
-	ladder := func(n int) []float64 {
-		s := make([]float64, n)
+	ladder := func(n int) weekSamples {
+		s := make(weekSamples, n)
 		for i := range s {
-			s[i] = float64(i)
+			s[i] = new(float64(i))
 		}
 		return s
 	}
-	in.Benchmarks = map[string]map[string]map[string][]float64{
+	in.Benchmarks = map[string]map[string]map[string]weekSamples{
 		"regular": {"mid": {modeWithShadow: ladder(20), modeNoShadow: ladder(20)}},
 		"scaled":  {"mid": {modeWithShadow: ladder(20), modeNoShadow: ladder(19)}},
 	}
@@ -540,7 +540,7 @@ func TestShadowWeekConfigTimeValueMovesTheMoney(t *testing.T) {
 // Acquisition is classified from what arrived, through the runner itself: an
 // empty ledger, an inputs file without option metadata, and dropped malformed
 // lines reach the verdict as missing or partial — never a silent "supplied",
-// and never a switch or a remove.
+// and never a switch.
 func TestShadowWeekSnapshotAcquisitionIsWhatArrived(t *testing.T) {
 	W := shadowWeekStart
 	good, _ := json.Marshal(weekRow("native-g1", W+100, "code", "mid", "gw", "good", Row{
@@ -596,5 +596,139 @@ func TestShadowWeekSnapshotAcquisitionIsWhatArrived(t *testing.T) {
 				t.Fatalf("incomplete acquisition (%s) decided %s %v, want remove", sc.want, decision, notes)
 			}
 		})
+	}
+}
+
+func TestShadowWeekDamagedWinningSnapshotCannotSwitch(t *testing.T) {
+	dir := t.TempDir()
+	write := func(name string, data []byte) string {
+		t.Helper()
+		path := filepath.Join(dir, name)
+		if err := os.WriteFile(path, data, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		return path
+	}
+	var ledger strings.Builder
+	add := func(row Row) {
+		t.Helper()
+		b, err := json.Marshal(row)
+		if err != nil {
+			t.Fatal(err)
+		}
+		ledger.Write(b)
+		ledger.WriteByte('\n')
+	}
+	in := suppliedMeta()
+	in.Benchmarks = map[string]map[string]map[string]weekSamples{"regular": {}}
+	for _, tier := range Tiers {
+		in.Benchmarks["regular"][tier] = map[string]weekSamples{modeWithShadow: {new(2.0)}, modeNoShadow: {new(1.0)}}
+		for i := range 25 {
+			ts := shadowWeekStart - 1000 + float64(i)
+			for _, model := range []string{"priced", "cheap"} {
+				add(weekRow("native-hist", ts, "code", tier, "gw", model, Row{"accepted": true, "accepted_at": ts + 20, "finished": ts + 10}))
+			}
+			ts += 1100
+			add(weekRow("native-week", ts, "code", tier, "gw", "priced", Row{"accepted": true, "accepted_at": ts + 20,
+				"finished": ts + 10, "shadow": Row{"profile": "gw", "model": "cheap"}}))
+		}
+	}
+	meta, err := json.Marshal(in)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ip := write("inputs.json", meta)
+	cp := write("config.json", []byte(`{}`))
+	load := func(extra string) *weekReport {
+		t.Helper()
+		rep, err := loadShadowWeekSnapshot(write("ledger.jsonl", []byte(ledger.String()+extra)), cp, ip)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return rep
+	}
+	if decision, reasons := weekVerdict(load("")); decision != weekVerdictSwitch {
+		t.Fatalf("control should switch: %s %v", decision, reasons)
+	}
+	for _, damage := range []struct{ field, value string }{
+		{"model", `4`}, {"tier", `"unknown"`}, {"ts", `null`}, {"id", `null`},
+		{"accepted_at", `"soon"`}, {"finished", `[]`}, {"shadow", `{"model":"cheap"}`},
+		{"shadow", `{"profile":"gw","model":17}`},
+	} {
+		t.Run(damage.field+damage.value, func(t *testing.T) {
+			row := Row{"id": "native-bad", "profile": "gw", "model": "priced", "ts": shadowWeekStart + 5, "kind": "code", "tier": "mid"}
+			row[damage.field] = json.RawMessage(damage.value)
+			b, err := json.Marshal(row)
+			if err != nil {
+				t.Fatal(err)
+			}
+			rep := load(string(b) + "\n")
+			if decision, notes := weekVerdict(rep); rep.Acquisition != "partial" || decision != weekVerdictRemove {
+				t.Fatalf("damaged export: acquisition %s, decision %s %v", rep.Acquisition, decision, notes)
+			}
+		})
+	}
+}
+
+func TestShadowWeekPaidPriceMustBeExplicitAndValid(t *testing.T) {
+	w := shadowWeekStart
+	rows := append(historyOf("priced", true, 6, 1, w-1000), historyOf("cheap", true, 6, 1, w-1000)...)
+	rows = append(rows, weekRow("native-priced", w+100, "code", "mid", "gw", "priced", Row{
+		"accepted": true, "accepted_at": w + 120, "finished": w + 110, "shadow": Row{"profile": "gw", "model": "cheap"},
+	}))
+	for _, tc := range []struct {
+		field string
+		valid bool
+	}{
+		{"", false}, {`,"price":null`, false}, {`,"price":-1`, false}, {`,"price":0`, true}, {`,"price":10`, true},
+	} {
+		t.Run(tc.field, func(t *testing.T) {
+			var m weekMeta
+			if err := json.Unmarshal([]byte(`{"class":"api","known_price":true`+tc.field+`}`), &m); err != nil {
+				t.Fatal(err)
+			}
+			in := suppliedMeta()
+			in.Options["gw/priced"] = m
+			r := shadowWeekReport(rows, in)
+			c := r.Cost["mid"]
+			if (c.PairedRows == 1) != tc.valid || (c.Observed.Attempts == 1) != tc.valid || (r.Regret["mid"].Scoreable == 1) != tc.valid {
+				t.Fatalf("priced=%v: cost %+v, regret %+v", tc.valid, c, r.Regret["mid"])
+			}
+			if !tc.valid && c.Unavailable.UnknownPrice != 1 {
+				t.Fatalf("missing price was not reported: %+v", c.Unavailable)
+			}
+		})
+	}
+}
+
+func TestShadowWeekTimingRequiresValidDurationsInBothModes(t *testing.T) {
+	for _, bad := range []string{`null`, `-1`} {
+		for _, mode := range []string{modeWithShadow, modeNoShadow} {
+			t.Run(mode+bad, func(t *testing.T) {
+				var samples weekSamples
+				if err := json.Unmarshal([]byte(`[0,`+bad+`,2]`), &samples); err != nil {
+					t.Fatal(err)
+				}
+				in := suppliedMeta()
+				valid := weekSamples{new(0.0), new(1.0), new(2.0)}
+				modes := map[string]weekSamples{modeWithShadow: valid, modeNoShadow: valid}
+				modes[mode] = samples
+				in.Benchmarks = map[string]map[string]map[string]weekSamples{"regular": {"mid": modes}}
+				lat := shadowWeekReport(nil, in).Latency["mid"].Sizes["regular"]
+				if lat.Status != "unavailable" || !strings.Contains(lat.Reason, "invalid timing sample") {
+					t.Fatalf("invalid pair measured: %+v", lat)
+				}
+				winning := favourableWeek()
+				winning.Latency["mid"].Sizes["regular"] = lat
+				if got, why := weekVerdict(winning); got != weekVerdictRemove {
+					t.Fatalf("invalid timing allowed a switch: %s %v", got, why)
+				}
+			})
+		}
+	}
+	for _, n := range []float64{math.NaN(), math.Inf(1), math.Inf(-1)} {
+		if _, ok := (weekSamples{&n}).durations(); ok {
+			t.Errorf("accepted non-finite timing %v", n)
+		}
 	}
 }

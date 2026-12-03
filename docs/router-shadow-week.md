@@ -57,7 +57,11 @@ CCMORPH_SHADOW_WEEK_LEDGER=<copy> CCMORPH_SHADOW_WEEK_CONFIG=<sanitized copy> \
 The real-path runner takes **copies**; briefs, tokens, raw profile files, and
 real-home probing are out of scope. Inputs JSON: option metadata keyed
 `profile/model` (`class`, `price`, `known_price`, `family`) and benchmark
-samples keyed `size/tier/mode`; `"acquisition": "supplied"`.
+samples keyed `size/tier/mode`; `"acquisition": "supplied"`. For a paid model,
+`known_price: true` requires an explicit finite, nonnegative `price`; zero is
+valid, but missing or null is not zero. Every elapsed sample in both modes
+must be a finite, nonnegative number of milliseconds. A missing or invalid
+sample makes the pair unavailable; samples are never dropped to make a pair.
 
 ## The decision rule
 
@@ -79,9 +83,12 @@ the reservation — rows without those stamps train nothing — and edge/proxy
 rows, attribution-only, never train an arm. A complete supplied snapshot with
 a failed gate — including a measurement that could not be made — is `remove`.
 Missing or partial acquisition is also **`remove`**: it cannot show the
-shadow winning. The opt-in runner classifies acquisition from what arrived: an empty
-ledger or an inputs file without option metadata is missing; dropped malformed
-lines make it partial.
+shadow winning. The opt-in runner classifies acquisition from what arrived.
+No usable ledger rows or no option metadata means missing. When some rows
+are usable, invalid JSON, wrong types in consumed fields, missing route
+identity, and malformed shadow picks make acquisition partial. Valid older
+rows with no shadow pick or outcome timing still count as rows; the missing
+evidence is reported separately.
 
 ## The verdict as of 2026-12-03
 
@@ -91,7 +98,10 @@ issue, the day-zero replay, put the shadow below the current router on top
 (0.446 ± 0.092 vs. 0.557, about 21 counted shadow routes); every tier must
 pass. The same post reported terra taking 13 of 20 live shadow picks despite
 thin timing evidence. These observations are not a substitute for the week.
-The synthetic fixture illustrates the gates but does not justify the verdict.
+**The real-week comparison remains unmeasured.** The artifact records only
+what the missing-acquisition rule returns. To complete the comparison, run
+the opt-in command above on the owner's sanitized ledger, config, and paired
+timing inputs. The synthetic fixture validates the report, not the verdict.
 Legacy selection stays in place, and #910 stays **open**.
 
 ## Caveats on real-week data
