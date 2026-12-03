@@ -7458,3 +7458,45 @@ def test_no_kill_stub_forgets_the_core_probe():
         "process table), so an os.kill stub no longer witnesses \"gone\". "
         "Fix: stub m.probe too, as _orphan_host's probe stub does — a lambda "
         "over the test's own state.")
+
+
+def test_a_bypass_host_passes_a_settings_file_that_holds_threads_in_bypass(
+        tmp_path, monkeypatch):
+    """A project thread is held to auto by the CLI, so --permission-mode alone never
+    reaches it: the host must also pass a settings file that turns auto off and picks
+    bypassPermissions, or every thread prompts again."""
+    m = load()
+    h = m.Host(str(tmp_path), "profile", permission="bypassPermissions")
+    argv = []
+
+    class Recording(FakeProc):
+        args = ()
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *exc):
+            return False
+
+        def communicate(self, input=None, timeout=None):
+            return b"", b""
+
+        def kill(self):
+            self.rc = -9
+
+        def wait(self, timeout=None):
+            return self.rc or 0
+
+    monkeypatch.setattr(m.subprocess, "Popen",
+                        lambda args, **kw: (argv.append(list(args)), Recording())[1])
+    monkeypatch.setattr(m.Host, "child_env", lambda self: {})
+    monkeypatch.setattr(m.Host, "ensure_repo", lambda self: None)
+    monkeypatch.setattr(m.Host, "mark_logs", lambda self: None)
+    h.start()
+
+    assert "--permission-mode=bypassPermissions" in argv[0]
+    flags = [a for a in argv[0] if a.startswith("--settings=")]
+    assert flags, argv[0]
+    doc = json.loads(Path(flags[0].split("=", 1)[1]).read_text())
+    assert doc == {"disableAutoMode": "disable",
+                   "permissions": {"defaultMode": "bypassPermissions"}}
