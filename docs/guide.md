@@ -255,11 +255,14 @@ refuse is re-allowed by `ccmorph login <profile>` instead.
 
 A provider bridge runs on the product's own model catalogue. For Antigravity,
 the installed cliproxyapi can lose the account's model families when its remote
-catalogue refresh drops them — 8.0.76-akleizor.7 registers ten and answers
-`unknown provider for model` for the rest of the account's list — so the bridge
-hands its translator CLIProxyAPI's own embedded Antigravity catalogue on every
-start. Every model that build can route is then listed and answerable from the
-first second, not just the survivors of a refresh.
+catalogue refresh drops them — 8.0.76-akleizor.7 had registered ten and answered
+`unknown provider for model` for the rest of the account's list — so a bridge
+whose sign-ins are all Antigravity starts on CLIProxyAPI's wider Antigravity
+catalogue instead. Every model that build can route is then listed and
+answerable from the first second, not just the survivors of a refresh. A bridge
+that also holds another provider's sign-in keeps the binary's own catalogue:
+`models.catalog` replaces every section, and that provider's models would be
+lost.
 
 `proxy` is a legacy alias retained only so existing profile files keep working.
 New profiles use `apikey`; endpoint, dialect, network route, model, and effort are

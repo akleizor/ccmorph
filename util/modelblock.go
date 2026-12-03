@@ -94,23 +94,29 @@ type UnservedMapping struct {
 	Key, Model string
 }
 
-// mappingEnvKeys are the conf env keys that pin a model, in the order a person
-// meets them: the four tier defaults, then the small/fast helper and the main
-// model. modelid.TierEnvKey is the one spelling of the tier keys.
-func mappingEnvKeys() []string {
-	keys := make([]string, 0, len(modelid.TierWords)+2)
-	for _, tier := range modelid.TierWords {
-		keys = append(keys, modelid.TierEnvKey(tier))
+// mappingEnvKeys are the conf env keys that pin a model: profile.MappingEnv
+// (the one spelling every launch, read and sweep uses) without the display-name
+// and description keys, plus the main model. Built once, so a key added to
+// profile.MappingEnv is judged here too.
+var mappingEnvKeys = func() []string {
+	keys := make([]string, 0, len(profile.MappingEnv)+1)
+	for _, k := range profile.MappingEnv {
+		if strings.HasSuffix(k, "_NAME") || strings.HasSuffix(k, "_DESCRIPTION") {
+			continue
+		}
+		keys = append(keys, k)
 	}
-	return append(keys, "ANTHROPIC_SMALL_FAST_MODEL", "ANTHROPIC_MODEL")
-}
+	return append(keys, "ANTHROPIC_MODEL")
+}()
 
 // UnservedMappings reads a conf and returns every model mapping whose value is
 // a concrete id the listing does not serve, in mappingEnvKeys order. A value
-// that is empty, or that is still a tier word, is no mapping and is skipped;
-// the window marker is not part of the id a route serves. Nil when the conf
-// cannot be read, when the body is not a listing, or when the listing serves
-// nothing — a transient answer proves nothing, so it never names a defect.
+// that is empty, or that is still a tier word, is no mapping and is skipped.
+// The verdict is util.ServedByListing's, the same reader the picker and the
+// explicit --model refusal use: it translates model_map, does not read a paged
+// page as an answer, and answers "cannot tell" where nothing proved absence —
+// which never names a defect. Nil when the conf cannot be read, when the body
+// is not a listing, or when the listing serves nothing.
 func UnservedMappings(conf, listing string) []UnservedMapping {
 	fields, err := readConf(conf)
 	if err != nil {
@@ -120,17 +126,13 @@ func UnservedMappings(conf, listing string) []UnservedMapping {
 	if !ok || len(rows) == 0 {
 		return nil
 	}
-	served := make(map[string]bool, len(rows))
-	for _, r := range rows {
-		served[modelid.TrimWindowMarker(r.ID)] = true
-	}
 	var out []UnservedMapping
-	for _, key := range mappingEnvKeys() {
+	for _, key := range mappingEnvKeys {
 		v := strings.TrimSpace(fields["env."+key])
 		if v == "" || modelid.IsTier(modelid.TierWord(v)) {
 			continue
 		}
-		if !served[modelid.TrimWindowMarker(v)] {
+		if ServedByListing(listing, modelid.TrimWindowMarker(v), fields["model_map"]) == ServedNo {
 			out = append(out, UnservedMapping{Key: key, Model: v})
 		}
 	}
@@ -140,7 +142,7 @@ func UnservedMappings(conf, listing string) []UnservedMapping {
 // UnservedMappingNote is the launch's one line for such a mapping: what it
 // names, why it fails, and the one place to repair it.
 func UnservedMappingNote(name, conf string, m UnservedMapping) string {
-	return name + " maps env." + m.Key + "=" + m.Model + ", which this route does not serve; that tier fails when Claude Code uses it — set a served id on env." +
+	return name + " maps env." + m.Key + "=" + m.Model + ", which this route does not serve; that mapping fails when Claude Code uses it — set a served id on env." +
 		m.Key + " in " + conf + " (ccmorph models " + name + " lists what it serves)"
 }
 

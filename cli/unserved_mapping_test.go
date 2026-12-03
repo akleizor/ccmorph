@@ -1,7 +1,6 @@
 package cli
 
 import (
-	"io"
 	"os"
 	"path/filepath"
 	"strings"
@@ -24,21 +23,8 @@ func TestLaunchNamesAStaleTierMappingBeforeClaudeStarts(t *testing.T) {
 	}
 	listing := `{"data":[{"id":"claude-sonnet-5-5-high"},{"id":"gemini-4-carbon-high"}]}`
 
-	r, w, err := os.Pipe()
-	if err != nil {
-		t.Fatal(err)
-	}
-	old := os.Stderr
-	os.Stderr = w
 	l := &launcher{dir: dir}
-	l.noteUnservedMappings("prov", listing)
-	w.Close()
-	os.Stderr = old
-	out, err := io.ReadAll(r)
-	if err != nil {
-		t.Fatal(err)
-	}
-	got := string(out)
+	got := captureStderr(t, func() { l.noteUnservedMappings("prov", listing) })
 	for _, want := range []string{
 		"ANTHROPIC_DEFAULT_OPUS_MODEL=claude-opus-4-6-thinking",
 		"does not serve",

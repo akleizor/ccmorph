@@ -51,61 +51,14 @@ func bridgeStart(args []string, _ io.Reader, out, errw io.Writer) int {
 	// the version once, from the binary about to start, before rendering.
 	banner := ClipBanner(bin)
 	conf := filepath.Join(tmp, "config.yaml")
-	// spawn writes the rendered config and starts the bridge on it.
-	spawn := func(text string) (*exec.Cmd, chan struct{}, error) {
-		if err := os.WriteFile(conf, []byte(text), 0o600); err != nil {
-			return nil, nil, err
-		}
-		logf, err := os.OpenFile(logPath, os.O_WRONLY|os.O_APPEND|os.O_CREATE, 0o600)
-		if err != nil {
-			logf, _ = os.Open(os.DevNull)
-		}
-		cmd := exec.Command(bin, "-config", conf)
-		// SharedBridge owns this process, not the job whose launch happened to start it.
-		cmd.SysProcAttr = &syscall.SysProcAttr{Setsid: true}
-		cmd.Env = slices.DeleteFunc(os.Environ(), func(entry string) bool {
-			return strings.HasPrefix(entry, "AGENT_DISPATCH_JOB=")
-		})
-		cmd.Stdout, cmd.Stderr = logf, logf
-		startErr := cmd.Start()
-		logf.Close()
-		if startErr != nil {
-			return nil, nil, startErr
-		}
-		died := make(chan struct{})
-		go func() { _ = cmd.Wait(); close(died) }()
-		return cmd, died, nil
-	}
-	// A bound port is not a ready router: it listens before its model catalogue
-	// loads, and a fresh login (antigravity) answers 200 with no models while it
-	// registers them. Only a 200 naming a model is ready: the launch's picker and
-	// sizer read this listing once. No proxy: an ambient HTTPS_PROXY answers for
-	// loopback while the bridge is fine.
-	ready := func(cmd *exec.Cmd, died chan struct{}) bool {
-		deadline := time.Now().Add(30 * time.Second)
-		for time.Now().Before(deadline) {
-			select {
-			case <-died:
-				return false
-			default:
-			}
-			if listsModel(strconv.Itoa(port), key) {
-				return true
-			}
-			time.Sleep(200 * time.Millisecond)
-		}
-		return false
-	}
-	// An Antigravity bridge is started on the account's own model catalogue from
-	// the first second. 8.0.76-akleizor.7 registers only the models its remote
-	// catalogue refresh left behind (on this machine: ten of the account's
-	// families), and with no usable remote catalogue it lists nothing at all for
-	// the whole readiness window — so a session either waits forever or answers
-	// "unknown provider for model" for the levels the account advertises. The
-	// embedded catalogue is the same list the fixed translator ships, and
-	// models.catalog is what it routes in full. Other providers never carry it.
+	// 8.0.76-akleizor.7's own embedded catalogue carries 14 Antigravity models
+	// while its translator routes 22, and its remote refresh registers only the
+	// ten it last saw; the catalogue below is the wider list, so the bridge is
+	// started on it. Only a bridge whose sign-ins are all Antigravity takes it:
+	// models.catalog replaces the whole catalogue, and a mixed bridge would
+	// blank its other providers' sections.
 	catalog := ""
-	if hasAntigravitySignIn(authDir) {
+	if antigravityOnly(authDir) {
 		if p := filepath.Join(tmp, "antigravity-models.json"); os.WriteFile(p, antigravityCatalogJSON, 0o600) == nil {
 			catalog = p
 		}
@@ -114,23 +67,95 @@ func bridgeStart(args []string, _ io.Reader, out, errw io.Writer) int {
 	if notice != "" {
 		fmt.Fprintln(errw, notice)
 	}
-	cmd, died, err := spawn(yaml)
+	if err := os.WriteFile(conf, []byte(yaml), 0o600); err != nil {
+		os.RemoveAll(tmp)
+		return fail("bridge for '" + profile + "': cannot write its config " + conf + ": " + err.Error())
+	}
+	logf, err := os.OpenFile(logPath, os.O_WRONLY|os.O_APPEND|os.O_CREATE, 0o600)
 	if err != nil {
+		logf, _ = os.Open(os.DevNull)
+	}
+	cmd := exec.Command(bin, "-config", conf)
+	// SharedBridge owns this process, not the job whose launch happened to start it.
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setsid: true}
+	cmd.Env = slices.DeleteFunc(os.Environ(), func(entry string) bool {
+		return strings.HasPrefix(entry, "AGENT_DISPATCH_JOB=")
+	})
+	cmd.Stdout, cmd.Stderr = logf, logf
+	startErr := cmd.Start()
+	logf.Close()
+	if startErr != nil {
 		os.RemoveAll(tmp)
 		return fail("bridge for '" + profile + "' exited before becoming ready")
 	}
-	if !ready(cmd, died) {
+	died := make(chan struct{})
+	go func() { _ = cmd.Wait(); close(died) }()
+	// A bound port is not a ready router: it listens before its model catalogue
+	// loads, and a fresh login (antigravity) answers 200 with no models while it
+	// registers them. Only a 200 naming a model is ready: the launch's picker and
+	// sizer read this listing once. No proxy: an ambient HTTPS_PROXY answers for
+	// loopback while the bridge is fine.
+	deadline := time.Now().Add(30 * time.Second)
+	for {
 		select {
 		case <-died:
 			bridgeStop(cmd.Process.Pid, tmp, authDir)
 			return fail("bridge for '" + profile + "' exited before becoming ready")
 		default:
+		}
+		if listsModel(strconv.Itoa(port), key) {
+			break
+		}
+		if !time.Now().Before(deadline) {
 			bridgeStop(cmd.Process.Pid, tmp, authDir)
 			return fail(fmt.Sprintf("bridge for '%s' on port %d: /v1/models served no model within 30s", profile, port))
 		}
+		time.Sleep(200 * time.Millisecond)
 	}
 	fmt.Fprintf(out, "PID=%d\nPORT=%d\nKEY=%s\nTMPDIR=%s\n", cmd.Process.Pid, port, key, tmp)
 	return 0
+}
+
+// antigravityCatalogJSON is the Antigravity model catalogue CLIProxyAPI's fixed
+// build ships, from the same registry file (34 entries at the revision that
+// routes them all; 8.0.76-akleizor.7 embeds 14 and its translator routes 22).
+// A translator whose remote catalogue refresh dropped these entries still
+// routes them when they arrive through models.catalog.
+//
+//go:embed antigravity_catalog.json
+var antigravityCatalogJSON []byte
+
+// antigravityOnly is whether every sign-in in the dir is an Antigravity one,
+// which is the one case the catalogue is handed over: models.catalog replaces
+// the binary's whole catalogue, so a mixed bridge would lose the other
+// providers' sections. A sign-in is named by its account (no extension); kv.db
+// beside it is SQLite, and bridge records and dotfiles are not sign-ins.
+func antigravityOnly(authDir string) bool {
+	entries, err := os.ReadDir(authDir)
+	if err != nil {
+		return false
+	}
+	found := false
+	for _, e := range entries {
+		if e.IsDir() || e.Name() == "kv.db" || strings.HasPrefix(e.Name(), ".") {
+			continue
+		}
+		raw, err := os.ReadFile(filepath.Join(authDir, e.Name()))
+		if err != nil {
+			continue
+		}
+		var doc struct {
+			Type string `json:"type"`
+		}
+		if json.Unmarshal(raw, &doc) != nil {
+			continue
+		}
+		if doc.Type != "antigravity" {
+			return false
+		}
+		found = true
+	}
+	return found
 }
 
 // listsModel is whether the bridge on port answers /v1/models with a served
@@ -202,65 +227,6 @@ func pickPort() (int, error) {
 	return l.Addr().(*net.TCPAddr).Port, nil
 }
 
-// antigravityCatalogJSON is the model catalogue the Antigravity translator
-// routes in full, from CLIProxyAPI's own embedded catalogue. A translator whose
-// remote catalogue refresh dropped these entries still routes them when they
-// arrive through models.catalog, so the bridge hands it this list instead of
-// leaving the account's families unroutable (8.0.76-akleizor.7 answers
-// "unknown provider for model" for each).
-//
-//go:embed antigravity_catalog.json
-var antigravityCatalogJSON []byte
-
-// antigravityProbeID is a model the account's own sign-in advertises and the
-// embedded catalogue carries; the tests pin both halves, so a catalogue without
-// it is a catalogue that cannot serve the family this repair exists for.
-const antigravityProbeID = "gemini-4-carbon-low"
-
-// antigravitySignIn is the model ids the auth dir's Antigravity sign-in
-// advertises, and whether one is there at all. found is true for a sign-in
-// whose hints are empty too: the profile kind, not the hint list, decides
-// whether the embedded catalogue is read.
-func antigravitySignIn(authDir string) (ids map[string]bool, found bool) {
-	entries, err := os.ReadDir(authDir)
-	if err != nil {
-		return nil, false
-	}
-	for _, e := range entries {
-		// A sign-in is named by its account (no extension); kv.db beside it is
-		// SQLite, and bridge records and dotfiles are not sign-ins.
-		if e.IsDir() || e.Name() == "kv.db" || strings.HasPrefix(e.Name(), ".") {
-			continue
-		}
-		raw, err := os.ReadFile(filepath.Join(authDir, e.Name()))
-		if err != nil {
-			continue
-		}
-		var doc struct {
-			Type  string `json:"type"`
-			Hints struct {
-				ModelIDs []string `json:"model_ids"`
-			} `json:"antigravity_capability_hints"`
-		}
-		if json.Unmarshal(raw, &doc) != nil || doc.Type != "antigravity" {
-			continue
-		}
-		ids = map[string]bool{}
-		for _, id := range doc.Hints.ModelIDs {
-			ids[id] = true
-		}
-		return ids, true
-	}
-	return nil, false
-}
-
-// hasAntigravitySignIn is whether the dir holds an Antigravity sign-in, which
-// is the one profile kind that reads the embedded catalogue.
-func hasAntigravitySignIn(authDir string) bool {
-	_, found := antigravitySignIn(authDir)
-	return found
-}
-
 // antigravityRewrite is one Claude Code system-prompt line that Antigravity
 // answers with 429 RESOURCE_EXHAUSTED while the rest of the prompt passes
 // (gpro bisects: identity lines 2026-11-12, the security line 2026-11-15,
@@ -284,9 +250,9 @@ var antigravityRewrites = []antigravityRewrite{
 
 // bridgeConfig is the cliproxyapi config a bridge runs with. catalog, when not
 // empty, is an absolute path to a model catalogue the translator reads instead
-// of its embedded one (the Antigravity repair for a translator that cannot
-// route the account's own model list). The Antigravity rewrite is written only
-// when the bridge reads it:
+// of its own (the Antigravity repair for a translator whose catalogue cannot
+// name what it routes). The Antigravity rewrite is written only when the bridge
+// reads it:
 // antigravity.sensitive-patterns-replace first exists in cliproxyapi 8.0.70,
 // and older builds decode their config with plain yaml.Unmarshal, dropping the
 // unknown section without a word — so the bridge starts, lists models, and

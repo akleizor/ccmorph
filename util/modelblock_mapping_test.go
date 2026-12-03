@@ -4,6 +4,7 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"strings"
 	"testing"
 )
 
@@ -33,13 +34,26 @@ func TestUnservedMappingsNamesOnlyMappingsTheListingDoesNotServe(t *testing.T) {
 			want:    []UnservedMapping{{Key: "ANTHROPIC_DEFAULT_OPUS_MODEL", Model: "claude-opus-4-6-thinking"}},
 		},
 		{
-			name:    "the helper and main models are judged too",
-			conf:    "env.ANTHROPIC_SMALL_FAST_MODEL=gemini-4-hydrogen-medium\nenv.ANTHROPIC_MODEL=gemini-4-carbon\n",
+			name:    "the helper, subagent and main models are judged too",
+			conf:    "env.ANTHROPIC_SMALL_FAST_MODEL=gemini-4-hydrogen-medium\nenv.CLAUDE_CODE_SUBAGENT_MODEL=gemini-4-carbon\nenv.ANTHROPIC_MODEL=gemini-4-carbon\n",
 			listing: listing,
 			want: []UnservedMapping{
 				{Key: "ANTHROPIC_SMALL_FAST_MODEL", Model: "gemini-4-hydrogen-medium"},
+				{Key: "CLAUDE_CODE_SUBAGENT_MODEL", Model: "gemini-4-carbon"},
 				{Key: "ANTHROPIC_MODEL", Model: "gemini-4-carbon"},
 			},
+		},
+		{
+			name:    "a model_map that lands on a served id is served",
+			conf:    "model_map={\"claude-opus-4-6-thinking\":\"claude-opus-5-5-high\"}\nenv.ANTHROPIC_DEFAULT_OPUS_MODEL=claude-opus-4-6-thinking\n",
+			listing: listing,
+			want:    nil,
+		},
+		{
+			name:    "a paged listing proves nothing",
+			conf:    "env.ANTHROPIC_DEFAULT_OPUS_MODEL=claude-opus-4-6-thinking\n",
+			listing: `{"data":[{"id":"claude-sonnet-5-5-high"}],"has_more":true}`,
+			want:    nil,
 		},
 		{
 			name:    "an empty mapping and a tier word are no mapping",
@@ -89,21 +103,8 @@ func TestUnservedMappingNoteNamesTheKeyAndTheRepair(t *testing.T) {
 		"/home/u/.config/ccmorph/gultra.conf",
 		"ccmorph models gultra",
 	} {
-		if !contains(got, want) {
+		if !strings.Contains(got, want) {
 			t.Fatalf("note %q does not name %q", got, want)
 		}
 	}
-}
-
-func contains(s, sub string) bool {
-	return len(sub) == 0 || (len(s) >= len(sub) && indexOf(s, sub) >= 0)
-}
-
-func indexOf(s, sub string) int {
-	for i := 0; i+len(sub) <= len(s); i++ {
-		if s[i:i+len(sub)] == sub {
-			return i
-		}
-	}
-	return -1
 }

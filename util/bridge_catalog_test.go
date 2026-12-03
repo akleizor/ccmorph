@@ -9,8 +9,8 @@ import (
 )
 
 // TestAntigravityCatalogueIsTheRoutableFamily: the embedded catalogue is what a
-// translator that lost its remote entries still routes, so it must parse, carry
-// the account families, and name the probe model the detection reads.
+// translator that lost its remote entries still routes, so it must parse and
+// carry the account families the repair exists for.
 func TestAntigravityCatalogueIsTheRoutableFamily(t *testing.T) {
 	var cat struct {
 		Antigravity []struct {
@@ -28,7 +28,7 @@ func TestAntigravityCatalogueIsTheRoutableFamily(t *testing.T) {
 		}
 		ids[m.ID] = true
 	}
-	for _, want := range []string{antigravityProbeID, "gemini-4-carbon-high", "claude-sonnet-5-5-high"} {
+	for _, want := range []string{"gemini-4-carbon-low", "gemini-4-carbon-high", "claude-sonnet-5-5-high"} {
 		if !ids[want] {
 			t.Fatalf("embedded catalogue does not carry %s", want)
 		}
@@ -54,36 +54,35 @@ func TestBridgeConfigWritesTheCatalogueOnlyWhenGiven(t *testing.T) {
 	}
 }
 
-// TestAntigravitySignInReadsTheAccountAndIgnoresOtherProviders: the catalogue
-// is read for an Antigravity sign-in and for no other profile, and a sign-in
-// with no hints still counts (the profile kind decides, not the hint list).
-func TestAntigravitySignInReadsTheAccountAndIgnoresOtherProviders(t *testing.T) {
+// TestAntigravityOnlyGuardsTheCatalogue: models.catalog replaces the binary's
+// whole catalogue, so it is handed over only when every sign-in is Antigravity;
+// a mixed dir keeps its other providers' sections. The real auth directory
+// names the sign-in by account and carries a SQLite kv.db beside it.
+func TestAntigravityOnlyGuardsTheCatalogue(t *testing.T) {
 	dir := t.TempDir()
-	if err := os.WriteFile(filepath.Join(dir, "a"), []byte(`{"type":"claude","antigravity_capability_hints":{"model_ids":["gemini-4-carbon-low"]}}`), 0o600); err != nil {
+	write := func(name, body string) {
+		t.Helper()
+		if err := os.WriteFile(filepath.Join(dir, name), []byte(body), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	write("kv.db", "\x00SQLite format 3\x00")
+	write("a", `{"type":"antigravity","antigravity_capability_hints":{"model_ids":["gemini-4-carbon-low"]}}`)
+	if !antigravityOnly(dir) {
+		t.Fatal("an Antigravity-only auth dir was refused the catalogue")
+	}
+	write("b", `{"type":"claude"}`)
+	if antigravityOnly(dir) {
+		t.Fatal("a mixed auth dir was handed the catalogue")
+	}
+	if err := os.Remove(filepath.Join(dir, "b")); err != nil {
 		t.Fatal(err)
 	}
-	if _, found := antigravitySignIn(dir); found {
-		t.Fatal("a Claude sign-in was read as an Antigravity one")
+	write("c", `{"type":"antigravity"}`)
+	if !antigravityOnly(dir) {
+		t.Fatal("a hintless Antigravity sign-in was refused the catalogue")
 	}
-	// The real auth directory names the sign-in by account and carries a SQLite
-	// kv.db beside it; neither may hide the sign-in.
-	if err := os.WriteFile(filepath.Join(dir, "kv.db"), []byte("\x00SQLite format 3\x00"), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(filepath.Join(dir, "b"), []byte(`{"type":"antigravity","antigravity_capability_hints":{"model_ids":["gemini-4-carbon-low","gemini-4-carbon-high"]}}`), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	ids, found := antigravitySignIn(dir)
-	if !found || !ids["gemini-4-carbon-low"] || !ids["gemini-4-carbon-high"] {
-		t.Fatalf("antigravity sign-in = %v, %v", ids, found)
-	}
-	if err := os.WriteFile(filepath.Join(dir, "c"), []byte(`{"type":"antigravity"}`), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	if !hasAntigravitySignIn(dir) {
-		t.Fatal("an Antigravity sign-in with no hints was not recognized")
-	}
-	if _, found := antigravitySignIn(t.TempDir()); found {
-		t.Fatal("an empty auth dir reported a sign-in")
+	if antigravityOnly(t.TempDir()) {
+		t.Fatal("an empty auth dir was handed the catalogue")
 	}
 }
