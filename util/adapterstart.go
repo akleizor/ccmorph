@@ -5,7 +5,6 @@ import (
 	"io"
 	"os"
 	"os/exec"
-	"path/filepath"
 	"strings"
 	"syscall"
 	"time"
@@ -84,19 +83,8 @@ func spawnAdapter(core, profile, model string, lifetime []string, detach bool, l
 		logf, _ = os.OpenFile(os.DevNull, os.O_WRONLY, 0)
 	}
 	defer logf.Close()
-	// The readiness file is a rendezvous between this verb and the adapter it
-	// just started, so it goes where the repo puts every such pair: beside the
-	// file that outlives the verb — the adapter's own log — when the machine's
-	// temp dir cannot hold it. A hardened host with TMPDIR unset and /tmp
-	// mounted read-only used to answer every adapter launch with "exited
-	// before readiness": the file could not be made at all, and the launch
-	// died naming the route instead of the file.
 	ready, err := os.CreateTemp(os.Getenv("TMPDIR"), "ccmorph-adapter-ready.")
 	if err != nil {
-		ready, err = os.CreateTemp(filepath.Dir(logPath), "ccmorph-adapter-ready.")
-	}
-	if err != nil {
-		fmt.Fprintf(errw, "ccmorph: '%s': no place to put the adapter readiness file: %v\n", profile, err)
 		return 1
 	}
 	defer os.Remove(ready.Name())

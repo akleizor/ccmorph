@@ -585,8 +585,8 @@ func TestMvSigninMovesOnBothLiveLocksBeforeTheFirstRename(t *testing.T) {
 	seen := map[string]bool{}
 	committed, undone := false, false
 	l.signinMove = func(oldDir, newDir string) (func(), func() error, error) {
-		seen["oldDir"] = oldDir == profile.ConfigDir(l.profileDirs, "a")
-		seen["newDir"] = newDir == profile.ConfigDir(l.profileDirs, "b")
+		seen["oldDir"] = oldDir == l.profileDirs+"/a"
+		seen["newDir"] = newDir == l.profileDirs+"/b"
 		seen["conf-moves-after"] = paths.Lexists(l.conf("a"))
 		seen["dir-moves-after"] = paths.Lexists(filepath.Join(l.profileDirs, "a"))
 		for _, who := range []string{"a", "b"} {

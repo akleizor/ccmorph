@@ -1467,14 +1467,8 @@ class AdapterTest(unittest.TestCase):
         # endpoint address directly instead.
         finder = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
         try:
-            try:
-                finder.connect(("10.255.255.255", 1))   # picks the route; sends nothing
-                lan = finder.getsockname()[0]
-            except OSError:
-                # No route reaches any range that could name a second address —
-                # a runner on a private loopback-only network. That is the same
-                # absence the check below skips on, met one call earlier.
-                self.skipTest("no second address on this machine")
+            finder.connect(("10.255.255.255", 1))   # picks the route; sends nothing
+            lan = finder.getsockname()[0]
         finally:
             finder.close()
         if lan in ("0.0.0.0", "127.0.0.1"):

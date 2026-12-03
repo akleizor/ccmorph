@@ -15,11 +15,8 @@ func ReadSigninKeychain(service, account string) ([]byte, error) {
 	return exec.Command("/usr/bin/security", "find-generic-password", "-a", account, "-s", service, "-w").Output()
 }
 
-// signinAccount is the account Claude Code files a profile's generic password
-// under: the process's own name, the first of its name envs that answers, and
-// the account's own when none does. mv reads it through the same helper the
-// reader uses, so a rename looks the item up under the one account name a
-// session would find it under.
+// signinAccount names the user account for credential reads. The move instead
+// searches by service so it also preserves MCP items owned by other accounts.
 func signinAccount() string {
 	account := ""
 	for _, k := range []string{"LOGNAME", "USER", "LNAME", "USERNAME"} {

@@ -103,6 +103,9 @@ class SigninBox:
     def list_keychains(self, keychains):
         (self.tmp / 'keychain-paths').write_text(''.join(f'{path}\n' for path in keychains))
 
+    def service(self, name):
+        return sha_service(self.env['_CCMORPH_PROFILE_DIRS'] + '/' + name)
+
     def profile(self, name):
         return self.profile_dirs / name
 
@@ -186,7 +189,7 @@ def _mac_box(tmp_path, kcs):
 
 
 def seed_signed_in(box, name, secret):
-    service = sha_service(str(box.profile(name)))
+    service = box.service(name)
     box.kcs[0].add(service, secret)
     return service
 
@@ -196,16 +199,18 @@ class TestMvMovesTheSigninItem:
 
     @pytest.mark.parametrize('accounts', [(ACCOUNT,), (MCP_ACCOUNT,), (ACCOUNT, MCP_ACCOUNT)],
                              ids=['login', 'mcp-only', 'login-and-mcp'])
-    def test_the_secret_arrives_under_the_new_service_and_the_old_item_is_gone(self, macbox, accounts):
+    @pytest.mark.parametrize('root_suffix', ['', '/'], ids=['plain-root', 'trailing-slash'])
+    def test_the_secret_arrives_under_the_new_service_and_the_old_item_is_gone(self, macbox, accounts, root_suffix):
+        macbox.env['_CCMORPH_PROFILE_DIRS'] += root_suffix
         kc = macbox.kcs[0]
-        old_service = sha_service(str(macbox.profile('a')))
+        old_service = macbox.service('a')
         payloads = {account: 'ccm-dummy-' + secrets.token_hex(8) for account in accounts}
         for account, secret in payloads.items():
             kc.add(old_service, secret, account)
         done = macbox.mv('a', 'b')
         assert done.returncode == 0, 'the sign-in move failed'
         assert 'Renamed' in done.stdout
-        new_service = sha_service(str(macbox.profile('b')))
+        new_service = macbox.service('b')
         for account, secret in payloads.items():
             kc.expect_secret(new_service, secret, account)
             old = kc.find(old_service, account)
@@ -218,14 +223,14 @@ class TestMvMovesTheSigninItem:
         # destination answer "signed out", and the move must not mint an item.
         done = macbox.mv('a', 'b')
         assert done.returncode == 0, done.stderr
-        assert macbox.kcs[0].find(sha_service(str(macbox.profile('b')))).returncode != 0
+        assert macbox.kcs[0].find(macbox.service('b')).returncode != 0
         assert not (macbox.state / 'a.conf').exists()
         assert (macbox.state / 'b.conf').exists()
 
     @pytest.mark.parametrize('account', [ACCOUNT, MCP_ACCOUNT], ids=['login', 'mcp-only'])
     def test_an_occupied_target_is_never_overwritten_and_mv_says_no(self, macbox, account):
         occupant = 'occupant-' + secrets.token_hex(8)
-        new_service = sha_service(str(macbox.profile('b')))
+        new_service = macbox.service('b')
         macbox.kcs[0].add(new_service, occupant, account)
         done = macbox.mv('a', 'b')
         assert done.returncode != 0
@@ -237,7 +242,7 @@ class TestMvMovesTheSigninItem:
         src_secret = 'source-' + secrets.token_hex(8)
         old_service = seed_signed_in(macbox, 'a', src_secret)
         dst_secret = 'target-' + secrets.token_hex(8)
-        new_service = sha_service(str(macbox.profile('b')))
+        new_service = macbox.service('b')
         macbox.kcs[0].add(new_service, dst_secret, MCP_ACCOUNT)
         done = macbox.mv('a', 'b')
         assert done.returncode != 0

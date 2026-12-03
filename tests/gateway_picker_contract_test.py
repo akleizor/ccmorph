@@ -488,16 +488,7 @@ def test_copied_lib_copies_source_not_the_checkouts_incidental_contents_issue_22
     # checkout, and the socket still lands inside the checkout, where the
     # copy must not reach it.
     monkeypatch.chdir(planted)
-    try:
-        sock = socket.socket(socket.AF_UNIX)
-    except PermissionError:
-        # The same refusal the bind guard below answers, met one call earlier:
-        # a runner whose seccomp profile refuses AF_UNIX sockets outright
-        # cannot plant the socket this test is about, and the landing gate
-        # runs this test outside any sandbox.
-        shutil.rmtree(planted, ignore_errors=True)
-        pytest.skip("this runner refuses unix sockets themselves; the landing gate "
-                    "runs this test outside any sandbox")
+    sock = socket.socket(socket.AF_UNIX)
     try:
         try:
             sock.bind('daemon.sock')

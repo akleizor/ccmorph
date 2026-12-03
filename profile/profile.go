@@ -666,17 +666,11 @@ func KindPhrase(typ, provider string) string {
 	return "a " + label
 }
 
-// ConfigDir is a profile's own Claude Code config directory. It is the one
-// spelling every reader answers the same question about: the launch hands it
-// as CLAUDE_CONFIG_DIR, the sign-in item's service hashes it (util's sign-in
-// reader joins it the same way), and mv hashes both names of a rename with it
-// so a moved profile is looked up under the spelling its sessions saw
-// (GH-1194). A join, never a concatenation, so a state root spelled with a
-// trailing or doubled separator cannot make two spellings of one directory —
-// and never a resolved path: the directory the profile lives behind a link is
-// hashed as its sessions name it, link and all.
+// ConfigDir returns the exact CLAUDE_CONFIG_DIR spelling for a profile.
+// Keychain service names hash these bytes, so keep separators and symlinks
+// as spelled rather than treating equivalent paths as equivalent identities.
 func ConfigDir(profiles, name string) string {
-	return filepath.Join(profiles, name)
+	return profiles + "/" + name
 }
 
 // Env is the launch environment a profile's fields produce, in the order `ccmorph
