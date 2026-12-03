@@ -9,7 +9,8 @@
 
 ### Fixed
 
-- A tier or helper mapping that names a model the route no longer serves is named before the session starts: the launch prints the conf key, the id, the conf to repair and the command that lists what is served. A provider login that drops model levels (Antigravity serving only some `-high`/`-xhigh` levels, say) left `opus`, `sonnet` and their subagents answering `unknown provider for model` on first use; the session still starts, so the line is a warning rather than a refusal.
+- A provider bridge for Antigravity starts on CLIProxyAPI's own embedded Antigravity catalogue. 8.0.76-akleizor.7's remote catalogue refresh left ten of the account's models registered and answered `unknown provider for model` for the rest; the bridge now lists and routes every model that build understands from its first second. Other providers carry no catalogue.
+ that names a model the route no longer serves is named before the session starts: the launch prints the conf key, the id, the conf to repair and the command that lists what is served. A provider login that drops model levels (Antigravity serving only some `-high`/`-xhigh` levels, say) left `opus`, `sonnet` and their subagents answering `unknown provider for model` on first use; the session still starts, so the line is a warning rather than a refusal.
 - An explicit `ccmorph run <profile> --model <id>` on a provider profile is judged against the bridge's own listing like a gateway route's, so an id the bridge does not carry is refused with the served models before Claude Code opens, instead of failing as a 400 on the first message.
 
 ## v0.5.46 — 2026-12-01
