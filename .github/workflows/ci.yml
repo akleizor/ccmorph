@@ -72,8 +72,18 @@ jobs:
         # for any one diff, and Python 3.8 has no 26.04 build either (the floor
         # job below pins its image for that reason). The same suites still run;
         # nothing is skipped.
-        os: [ubuntu-24.04, macos-latest]
-    runs-on: ${{ matrix.os }}
+        #
+        # The macOS arm64 pool can leave a queued job with no runner and GitHub
+        # then cancels it before a step runs, so the job reports no verdict at
+        # all. A leg's matrix name is the check main's verdict carries, so the
+        # name stays while the runner is the x64 image the pool does acquire.
+        include:
+          - os: ubuntu-24.04
+            runner: ubuntu-24.04
+          - os: macos-latest
+            runner: macos-15-intel
+    name: test (${{ matrix.os }})
+    runs-on: ${{ matrix.runner }}
     # A healthy run takes under 10 minutes. Without a cap, one hung test holds the
     # runner for GitHub's 6-hour default and its log stays unreadable until then.
     timeout-minutes: 30
