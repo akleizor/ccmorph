@@ -1,10 +1,11 @@
 {
   "issue": 945,
   "decided": "2026-12-03",
-  "decision": "blocked",
+  "decision": "remove",
   "why": [
-    "the owner's sanitized ledger/config export for the window never arrived on the issue, and no real router home was read: acquisition of the judged week is missing, and missing or partial acquisition is blocked, not remove",
-    "the only snapshot the rule has been run against in this branch is the synthetic fixture under router/testdata/, which is not real-week evidence and must not carry a switch or remove verdict"
+    "no complete week export was available by the 2026-12-03 due date; without evidence that the shadow won, the rule does not favour it",
+    "the only measurement on #945, the day-zero replay, put the shadow below the current router on the top tier: 0.446 ± 0.092 vs 0.557 on about 21 counted shadow routes; every tier must pass",
+    "terra accounted for 13 of 20 live shadow picks in the day-zero measurement, which had thin timing evidence"
   ],
   "week": {
     "start": "2026-11-26T00:00:00Z",
@@ -25,11 +26,10 @@
     "hook_budget_ms": 16000,
     "switch_needs": "every tier passes and at least one strictly improves",
     "complete_snapshot_missing_a_measurement": "the tier fails its gate",
-    "missing_or_partial_acquisition": "blocked"
+    "missing_or_partial_acquisition": "remove"
   },
   "run": {
     "report": "go test ./router -run '^TestShadowWeek' -count=1",
-    "paired_latency": "CCMORPH_SHADOW_WEEK_BENCH_OUT=<path> go test ./router -run '^TestShadowWeekPairedBenchmarkOptIn$' -count=1",
     "real_snapshot": "CCMORPH_SHADOW_WEEK_LEDGER=<ledger> CCMORPH_SHADOW_WEEK_CONFIG=<config> CCMORPH_SHADOW_WEEK_INPUTS=<inputs> go test ./router -run '^TestShadowWeekOptInRealPaths$' -count=1"
   },
   "synthetic_fixture": {
@@ -39,6 +39,7 @@
   "checked": {
     "for_the_window_export_on": "2026-12-03",
     "where": "issue #945 re-checked the same day: the owner's posts carry the day-zero benchmark only; no window export exists",
-    "blocked_means_in_runtime": "production is unchanged while blocked — Decide still makes the legacy pick and records the shadow beside it, implemented and pinned by TestShadowWeekSeamDefaultIsProductionShadow and router/shadow_week_branch_test.go; no switch or removal ships without a supplied complete snapshot"
-  }
+    "runtime": "the shadow picker is removed from production; the report and policy are test-only"
+  },
+  "acquisition": "missing"
 }

@@ -916,7 +916,7 @@ func weekConfigTimeValue(path string) (float64, error) {
 // inputs file is an error, an empty ledger or an inputs file without option
 // metadata is missing acquisition, and silently dropping malformed ledger
 // lines makes the snapshot partial. A claimed "supplied" never survives that
-// evidence — blocked, not remove, is the only route for incomplete data.
+// evidence — incomplete data cannot favour the shadow.
 func loadShadowWeekSnapshot(ledgerPath, confPath, inputsPath string) (*weekReport, error) {
 	lb, err := os.ReadFile(ledgerPath)
 	if err != nil {

@@ -3,10 +3,7 @@ package router
 // The step-3 decision rule and the verdict it produced on 2026-12-03.
 //
 //	switch — every tier clears every gate and at least one strictly improves.
-//	remove — a complete supplied snapshot where some tier failed a gate, or
-//	         nothing strictly improved: the shadow stays unproven, drop it.
-//	blocked — missing or partial acquisition: the rule does not judge
-//	          incomplete data, and day-zero numbers are not a week.
+//	remove — any other result, including missing or partial acquisition.
 //
 // The gate set, per tier, all required: paired coverage ≥ 50% of the tier's
 // execution rows with a recorded shadow; ≥ 20 paired evidence-weight units
@@ -16,7 +13,7 @@ package router
 // nonpositive mean regret under that same bound; and p95 no more than 25 ms
 // behind the no-shadow run on every fixture size, staying under the 16 s
 // hook budget. A supplied snapshot missing a measurement is a failed gate —
-// unproven is not proven — while incomplete acquisition overall is blocked.
+// unproven is not favoured.
 
 import (
 	"encoding/json"
@@ -31,9 +28,8 @@ import (
 )
 
 const (
-	weekVerdictSwitch  = "switch"
-	weekVerdictRemove  = "remove"
-	weekVerdictBlocked = "blocked"
+	weekVerdictSwitch = "switch"
+	weekVerdictRemove = "remove"
 )
 
 const (
@@ -133,7 +129,7 @@ func mapsKeys[V any](m map[string]V) []string {
 // weekVerdict applies the decision rule to a report.
 func weekVerdict(r *weekReport) (string, []string) {
 	if r.Acquisition != "supplied" {
-		return weekVerdictBlocked, []string{"acquisition is " + r.Acquisition + ": the rule judges a complete owner-supplied week; missing or partial acquisition is blocked, not remove"}
+		return weekVerdictRemove, []string{"acquisition is " + r.Acquisition + ": no complete week shows the shadow winning, so it is not favoured"}
 	}
 	var fails []string
 	strict := 0
@@ -276,16 +272,16 @@ func TestShadowWeekDecisionRuleScenarios(t *testing.T) {
 		r := favourableWeek()
 		r.Acquisition = acq
 		got, notes := weekVerdict(r)
-		if got != weekVerdictBlocked || len(notes) == 0 {
-			t.Errorf("acquisition %s: got %s %v, want blocked with a reason", acq, got, notes)
+		if got != weekVerdictRemove || len(notes) == 0 {
+			t.Errorf("acquisition %s: got %s %v, want remove with a reason", acq, got, notes)
 		}
 	}
 }
 
 // The synthetic fixture is not a real week — and the rule says so on its own:
 // the checked-in snapshot cannot clear the evidence-weight gate, so it judges
-// remove. The shipped verdict is blocked for a different reason (the real
-// export never arrived), which the next test pins.
+// remove. The real export never arrived, so the shipped verdict uses the
+// missing-acquisition branch instead.
 func TestShadowWeekDecisionOnTheSyntheticSnapshot(t *testing.T) {
 	rows, in, _ := loadShadowWeekFixture(t)
 	decision, notes := weekVerdict(shadowWeekReport(rows, in))
@@ -303,10 +299,11 @@ func TestShadowWeekVerdictFile(t *testing.T) {
 		t.Fatal(err)
 	}
 	var v struct {
-		Issue    int      `json:"issue"`
-		Decision string   `json:"decision"`
-		Why      []string `json:"why"`
-		Week     struct {
+		Acquisition string   `json:"acquisition"`
+		Issue       int      `json:"issue"`
+		Decision    string   `json:"decision"`
+		Why         []string `json:"why"`
+		Week        struct {
 			Start string `json:"start"`
 			End   string `json:"end"`
 		} `json:"week"`
@@ -320,9 +317,8 @@ func TestShadowWeekVerdictFile(t *testing.T) {
 			HookBudgetMS       float64 `json:"hook_budget_ms"`
 		} `json:"decision_rule"`
 		Run struct {
-			Report        string `json:"report"`
-			PairedLatency string `json:"paired_latency"`
-			RealSnapshot  string `json:"real_snapshot"`
+			Report       string `json:"report"`
+			RealSnapshot string `json:"real_snapshot"`
 		} `json:"run"`
 		Synthetic struct {
 			Decision string `json:"decision"`
@@ -332,8 +328,17 @@ func TestShadowWeekVerdictFile(t *testing.T) {
 	if err := json.Unmarshal(b, &v); err != nil {
 		t.Fatal(err)
 	}
-	if v.Issue != 945 || v.Decision != weekVerdictBlocked || len(v.Why) == 0 {
-		t.Fatalf("the checked-in verdict is not a reasoned block: %+v", v)
+	if v.Issue != 945 || v.Acquisition != "missing" || v.Decision != weekVerdictRemove {
+		t.Fatalf("the checked-in verdict must record removal with missing acquisition: %+v", v)
+	}
+	if again, _ := weekVerdict(emptyWeekReport(v.Acquisition)); v.Decision != again {
+		t.Errorf("the file records %q, the rule for %s acquisition says %q", v.Decision, v.Acquisition, again)
+	}
+	reasons := strings.Join(v.Why, "\n")
+	for _, want := range []string{"2026-12-03", "no complete week export", "top tier", "0.446", "0.557"} {
+		if !strings.Contains(reasons, want) {
+			t.Errorf("verdict reasons omit %q: %v", want, v.Why)
+		}
 	}
 	if v.Issue910 != "leave_open" {
 		t.Errorf("#910 disposition is %q; the switch never ran, it stays open", v.Issue910)
@@ -360,7 +365,7 @@ func TestShadowWeekVerdictFile(t *testing.T) {
 			t.Errorf("recorded %s bound %v, the rule uses %v", chk.name, chk.got, chk.want)
 		}
 	}
-	for _, cmd := range []string{v.Run.Report, v.Run.PairedLatency, v.Run.RealSnapshot} {
+	for _, cmd := range []string{v.Run.Report, v.Run.RealSnapshot} {
 		if !strings.Contains(cmd, "TestShadowWeek") {
 			t.Errorf("a recorded command must name its test: %q", cmd)
 		}

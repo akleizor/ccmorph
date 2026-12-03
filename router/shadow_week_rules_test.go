@@ -592,8 +592,8 @@ func TestShadowWeekSnapshotAcquisitionIsWhatArrived(t *testing.T) {
 				}
 				return
 			}
-			if decision != "blocked" {
-				t.Fatalf("incomplete acquisition (%s) decided %s %v, want blocked", sc.want, decision, notes)
+			if decision != weekVerdictRemove {
+				t.Fatalf("incomplete acquisition (%s) decided %s %v, want remove", sc.want, decision, notes)
 			}
 		})
 	}

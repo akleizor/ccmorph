@@ -1,14 +1,12 @@
 # Judging the shadow picker on a week (#945)
 
-The shadow bandit records a pick beside every routed task but acts on nothing.
-This page is how a week of that traffic is turned into one of three verdicts —
-**switch**, **remove**, or **blocked** — and what was recorded on 2026-12-03.
+The shadow bandit recorded a pick beside routed tasks but acted on nothing.
+This page explains the offline comparison and its two outcomes: **switch** or
+**remove**. The verdict on 2026-12-03 was **remove**. The shipped router no
+longer runs the shadow picker; the report and historical policy are test-only.
 
-Everything is measured **offline**: tests under `router/` read fixture or
-supplied copies and never touch a live home, telemetry, or the shipped
-selection path. The only runtime line is `decideShadow` in `router/run.go`,
-a variable seam whose default **is** `shadowWithin`; the no-shadow mode of the
-latency benchmark replaces it on a test-only path, never in a build.
+Tests under `router/` read fixtures or supplied copies. They never touch a
+live home or telemetry.
 
 ## The judged window
 
@@ -42,16 +40,15 @@ and an observation usable exactly at a pick's second trains nothing for it.
 Dry-run `route-` reservations train nothing and are excluded from execution
 metrics; edge/proxy rows are attribution only; a shadow row for a model
 different from the real pick is never credited with the real result. Latency
-is **paired offline benchmark samples** (`Decide` timed with and without the
-shadow on identical cached inputs — no decider, no worker, no live quota),
-nearest-rank p95 per fixture size; it is never historical route duration.
+uses only **supplied paired benchmark samples** (`Decide` timed with and
+without the shadow on identical cached inputs). The offline report computes
+nearest-rank p95 per tier and fixture size; it never times the live picker or
+uses historical route duration.
 
 ## Running it
 
 ```
 go test ./router -run '^TestShadowWeek' -count=1     # fixtures, rules, golden, decision
-CCMORPH_SHADOW_WEEK_BENCH_OUT=$HOME/bench.json \
-  go test ./router -run '^TestShadowWeekPairedBenchmarkOptIn$' -count=1   # 60 paired runs per tier per size
 CCMORPH_SHADOW_WEEK_LEDGER=<copy> CCMORPH_SHADOW_WEEK_CONFIG=<sanitized copy> \
   CCMORPH_SHADOW_WEEK_INPUTS=<options/benchmarks> \
   go test ./router -run '^TestShadowWeekOptInRealPaths$' -count=1          # the owner's snapshot
@@ -81,20 +78,21 @@ only from its settle time and an acceptance only from an `accepted_at` after
 the reservation — rows without those stamps train nothing — and edge/proxy
 rows, attribution-only, never train an arm. A complete supplied snapshot with
 a failed gate — including a measurement that could not be made — is `remove`.
-Missing or partial acquisition is **`blocked`, not `remove`**, and the
-opt-in runner classifies acquisition from what actually arrived: an empty
+Missing or partial acquisition is also **`remove`**: it cannot show the
+shadow winning. The opt-in runner classifies acquisition from what arrived: an empty
 ledger or an inputs file without option metadata is missing; dropped malformed
 lines make it partial.
 
 ## The verdict as of 2026-12-03
 
-`router/testdata/shadow_week_verdict.json` records **blocked**: the owner's
-sanitized export for the window never arrived, and #910 stays **open**. The
-same rule run on the checked-in synthetic fixture says `remove` — recorded to
-show the gates fire on thin evidence — but step 3 is not judged on synthetic
-or day-zero numbers, and nothing ships on the strength of it. While the
-verdict is blocked, `shadow_week_branch_test.go` pins that the legacy gates
-still veto production eligibility and that `Decide` still records the shadow.
+`router/testdata/shadow_week_verdict.json` records **remove**. No complete
+sanitized week export arrived by the due date. The only measurement on the
+issue, the day-zero replay, put the shadow below the current router on top
+(0.446 ± 0.092 vs. 0.557, about 21 counted shadow routes); every tier must
+pass. The same post reported terra taking 13 of 20 live shadow picks despite
+thin timing evidence. These observations are not a substitute for the week.
+The synthetic fixture illustrates the gates but does not justify the verdict.
+Legacy selection stays in place, and #910 stays **open**.
 
 ## Caveats on real-week data
 
