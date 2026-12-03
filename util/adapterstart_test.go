@@ -245,3 +245,30 @@ func TestAdapterStartNamesTheBareModelInItsProgressLine(t *testing.T) {
 		})
 	}
 }
+
+func TestAdapterStartPutsTheRendezvousBesideTheLogWhenTempRefuses(t *testing.T) {
+	// The readiness file is the pair of the adapter log: a host with no
+	// usable machine-wide temp dir — TMPDIR pointing somewhere unreadable,
+	// or unset on a host whose /tmp is mounted read-only — must still be
+	// served, with the file made in the state directory beside the log that
+	// already proved it takes writes. The launch names the file it could not
+	// make, never the route.
+	core := fakeCore(t, `echo PORT=4242; sleep 5`)
+	dir := t.TempDir()
+	unusable := filepath.Join(dir, "no-temp")
+	if err := os.Mkdir(unusable, 0o555); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("TMPDIR", unusable)
+	logPath := filepath.Join(dir, ".p.adapter.log")
+	var out, errw bytes.Buffer
+	if rc := adapterStart([]string{core, "p", "", "1", logPath}, nil, &out, &errw); rc != 0 {
+		t.Fatalf("rc %d: %s", rc, errw.String())
+	}
+	if !strings.Contains(out.String(), "PORT=4242") {
+		t.Fatalf("out %q", out.String())
+	}
+	if errw.Len() != 0 {
+		t.Fatalf("stderr %q", errw.String())
+	}
+}
