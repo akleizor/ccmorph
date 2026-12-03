@@ -27,8 +27,22 @@ class ProfileCommands(unittest.TestCase):
             registry.write_text('gw:m=123456\nother:m=222222\n')
             (state / 'other.conf').write_text('type=apikey\napi_key=other\n')
             env = {k: v for k, v in os.environ.items() if not k.startswith(('CCMORPH', '_CCMORPH', 'CLAUDE_', 'MODEL_WINDOW'))}
+            # mv reads the macOS keychain search list before moving a profile
+            # (GH-1194); a scratch HOME does not isolate the keychain, so the
+            # host's security(1) must not answer this box. Exactly
+            # `list-keychains` succeeds with an empty listing — no keychains
+            # to search, the same answer "no keychain" gives — and every other
+            # call fails, keeping "no login keychain" the fixture's own state.
+            stub = home / 'bin'
+            stub.mkdir()
+            sec = stub / 'security'
+            sec.write_text('#!/bin/sh\n'
+                           'if [ "$1" = list-keychains ] && [ "$#" -eq 1 ]; then exit 0; fi\n'
+                           'exit 1\n')
+            sec.chmod(0o755)
             env.update(HOME=tmp, XDG_CONFIG_HOME=str(home / '.config'),
-                       CCMORPH_STATE_DIR=str(state), CCMORPH_LIB_DIR=str(ROOT / "lib"))
+                       CCMORPH_STATE_DIR=str(state), CCMORPH_LIB_DIR=str(ROOT / "lib"),
+                       PATH=os.pathsep.join([str(stub), env.get('PATH', '')]))
             def run(*args, answer=None):
                 return subprocess.run([str(ROOT / 'bin/ccmorph'), *args], env=env,
                                       input=answer, capture_output=True, text=True, timeout=HANG_TIMEOUT)

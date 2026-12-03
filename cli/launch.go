@@ -59,6 +59,12 @@ type launcher struct {
 	usageHook               string
 	agents                  *agentHop // the agent proxy, once a session needed it
 
+	// signinMove is mv's seam for the macOS sign-in move: nil everywhere
+	// but a test that needs the Mac's order — live locks, the keychain
+	// move, the disk moves — off a Mac (GH-1194). A test sets it; no
+	// production path, env or flag, does.
+	signinMove func(oldDir, newDir string) (commit func(), undo func() error, err error)
+
 	mu        sync.Mutex
 	child     *os.Process
 	probes    []*exec.Cmd // sizing probes this pass started, joined before it returns

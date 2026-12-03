@@ -3,13 +3,17 @@ package cli
 import (
 	"errors"
 	"fmt"
-	"github.com/akleizor/ccmorph/util"
-	"github.com/akleizor/ccmorph/util/paths"
 	"io/fs"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
+	"sort"
 	"strings"
+	"syscall"
+
+	"github.com/akleizor/ccmorph/util"
+	"github.com/akleizor/ccmorph/util/paths"
 
 	"github.com/akleizor/ccmorph/ctxwindow"
 	"github.com/akleizor/ccmorph/profile"
@@ -316,6 +320,95 @@ func moveBridgeFiles(root, from, to string) bool {
 	return true
 }
 
+// mvHolds is what mv takes before the first write and keeps until the last
+// one lands: the two profiles' live locks, and the sign-in move's commit or
+// undo. Every exit from mv closes the locks and settles the keychain one way
+// or the other (GH-1194).
+type mvHolds struct {
+	locks  []*os.File
+	commit func()
+	undo   func() error
+}
+
+func (h *mvHolds) closeLocks() {
+	if h == nil {
+		return
+	}
+	for _, f := range h.locks {
+		f.Close() // never an unlink: the lock file is another launch's cover
+	}
+}
+
+// finish settles the move: the sign-in change stays, the locks go.
+func (h *mvHolds) finish() {
+	if h == nil {
+		return
+	}
+	if h.commit != nil {
+		h.commit()
+	}
+	h.closeLocks()
+}
+
+// rollback reverses the sign-in move and closes the locks, answering the
+// failure to restore the keychain, if there was one.
+func (h *mvHolds) rollback() error {
+	if h == nil {
+		return nil
+	}
+	defer h.closeLocks()
+	if h.undo == nil {
+		return nil
+	}
+	return h.undo()
+}
+
+// nativeSigninMove is mv's macOS sign-in move, in the shape its seam holds.
+func nativeSigninMove(oldDir, newDir string) (func(), func() error, error) {
+	m, err := util.SigninMove(oldDir, newDir)
+	if m == nil {
+		return nil, nil, err
+	}
+	return m.Commit, m.Undo, err
+}
+
+// mvSigninHolds takes both profiles' live locks and moves the sign-in item
+// before mv touches the filesystem, so a keychain refusal leaves every file
+// as it was and a session running either profile cannot watch its sign-in
+// move out from under it. The locks go in sorted order, so two crossing mv
+// invocations cannot hold-and-wait on each other; LockWait bounds the wait
+// (#185), and a held or unusable lock is a refusal.
+func (l *launcher) mvSigninHolds(from, to string) (*mvHolds, error) {
+	mover := l.signinMove
+	if mover == nil {
+		mover = nativeSigninMove
+	}
+	type lock struct {
+		path, owner string
+	}
+	reqs := []lock{{paths.LiveLockPath(l.profileDirs, from), from}, {paths.LiveLockPath(l.profileDirs, to), to}}
+	sort.Slice(reqs, func(i, j int) bool { return reqs[i].path < reqs[j].path })
+	h := &mvHolds{}
+	for _, r := range reqs {
+		f, err := paths.TakeLive(r.path, syscall.LOCK_EX, nil, nil)
+		if err != nil {
+			h.closeLocks()
+			if errors.Is(err, paths.ErrLiveHeld) {
+				return nil, fmt.Errorf("another launch of '%s' still holds its live lock: %s", r.owner, r.path)
+			}
+			return nil, fmt.Errorf("could not take the live lock of '%s': %v", r.owner, err)
+		}
+		h.locks = append(h.locks, f)
+	}
+	commit, undo, err := mover(profile.ConfigDir(l.profileDirs, from), profile.ConfigDir(l.profileDirs, to))
+	if err != nil {
+		h.closeLocks()
+		return nil, err
+	}
+	h.commit, h.undo = commit, undo
+	return h, nil
+}
+
 // mv is `ccmorph mv <old> <new>`, rolled back whole on any failure.
 func (l *launcher) mv(args []string) int {
 	raw := args
@@ -363,16 +456,39 @@ func (l *launcher) mv(args []string) int {
 		l.err("profile directory '" + to + "' already exists — remove it first")
 		return 1
 	}
+	// An occupied auth directory is refused before anything moves (GH-1194):
+	// the rename that rolled back after reaching for it was a refusal that
+	// had already rearranged the state directory once.
+	oldA, newA := filepath.Join(l.dir, "auth", from), filepath.Join(l.dir, "auth", to)
+	if fi, err := os.Stat(oldA); err == nil && fi.IsDir() && paths.Lexists(newA) {
+		l.err("auth directory for '" + to + "' already exists: " + newA + " — remove it first")
+		return 1
+	}
+	// The sign-in move and both live locks come next, before the first
+	// filesystem rename: a keychain refusal or a held lock then leaves every
+	// file as it was, and the undo is held until every disk move (the active
+	// file included) has landed (GH-1194).
+	var holds *mvHolds
+	if l.signinMove != nil || runtime.GOOS == "darwin" {
+		var err error
+		if holds, err = l.mvSigninHolds(from, to); err != nil {
+			l.err("kept '" + from + "' where it is: " + err.Error())
+			return 1
+		}
+	}
 	movedP := false
 	if paths.Lexists(oldP) {
-		if os.Rename(oldP, newP) != nil {
-			l.err("could not rename profile directory")
+		if err := os.Rename(oldP, newP); err != nil {
+			if rb := holds.rollback(); rb != nil {
+				l.err("could not rename profile directory; could not restore the sign-in item: " + rb.Error())
+			} else {
+				l.err("could not rename profile directory")
+			}
 			return 1
 		}
 		movedP = true
 	}
 	ok := os.Rename(l.conf(from), l.conf(to)) == nil
-	oldA, newA := filepath.Join(l.dir, "auth", from), filepath.Join(l.dir, "auth", to)
 	movedA := false
 	if fi, err := os.Stat(oldA); ok && err == nil && fi.IsDir() {
 		if paths.Lexists(newA) {
@@ -393,21 +509,38 @@ func (l *launcher) mv(args []string) int {
 		ok = atomicWrite(filepath.Join(l.dir, "active"), to+"\n") == nil
 	}
 	if !ok {
+		var stuck []string
 		if paths.Lexists(l.conf(to)) {
-			os.Rename(l.conf(to), l.conf(from))
+			if err := os.Rename(l.conf(to), l.conf(from)); err != nil {
+				stuck = append(stuck, "the profile conf")
+			}
 		}
 		if movedB {
-			moveBridgeFiles(authRoot, to, from)
+			if !moveBridgeFiles(authRoot, to, from) {
+				stuck = append(stuck, "the bridge files")
+			}
 		}
 		if movedA {
-			os.Rename(newA, oldA)
+			if err := os.Rename(newA, oldA); err != nil {
+				stuck = append(stuck, "the auth directory")
+			}
 		}
 		if movedP {
-			os.Rename(newP, oldP)
+			if err := os.Rename(newP, oldP); err != nil {
+				stuck = append(stuck, "the profile directory")
+			}
 		}
-		l.err("could not rename profile")
+		if err := holds.rollback(); err != nil {
+			stuck = append(stuck, "the sign-in item ("+err.Error()+")")
+		}
+		if len(stuck) > 0 {
+			l.err("could not rename profile; could not restore " + strings.Join(stuck, ", "))
+		} else {
+			l.err("could not rename profile")
+		}
 		return 1
 	}
+	holds.finish()
 	if util.KeychainRename(l.dir, from, to) != nil {
 		l.err("renamed, but '" + to + "' still reads its credential from the keychain item of '" + from + "'")
 	}

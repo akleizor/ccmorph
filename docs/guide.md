@@ -280,6 +280,33 @@ command takes is refused. `ccmorph run <profile> --help` still opens Claude's
 native help. Help and version requests do not load host overrides, migrate
 state, or launch.
 
+### Renaming a profile
+
+`ccmorph mv <old> <new>` moves a profile's conf, config directory, bridge
+state and default marker together. On macOS it also moves the profile's Claude
+Code sign-in with it: the generic password filed under the old config
+directory's name is retitled in place to the new one, keeping the secret, the
+keychain and the access Claude Code gave it — mv changes the item's name and
+nothing else. Close any session running either name first: mv takes both
+profiles' live locks and refuses, touching no file and no item, while a
+session holds one. A locked or unreadable keychain, an ambiguous search (one
+sign-in name held by two keychains), or a new name that already has its own
+item are refusals too — mv never renames one profile's sign-in into somebody
+else's login, and a refused rename leaves the filesystem exactly as it was;
+fix the conflict and run mv again.
+
+A profile renamed before this move existed keeps its sign-in under the old
+directory's name, so its sessions look under a name nothing is filed at. Use
+Claude Code's supported login path for the renamed profile — `ccmorph run
+<new>` and sign in through Claude Code (the same `claude mcp login`-style
+re-auth the account flow offers) — and the item is created under the new name.
+
+`scripts/check-live-mv-mcp` is an operator-host probe, not an installed
+command: run it on the machine whose profiles were renamed. It execs
+`harness-doctor --json` (or says the tool is missing) so you can read the
+doctor's MCP results for the renamed profile and its servers; it changes
+nothing, and live profiles should not be mutated to manufacture a pass.
+
 In a terminal, `config` asks what you want to change: **model and effort** or
 **connection/sign-in details**, where applicable. Changing a model does not ask
 for a URL or credential; replacing a key does not fetch or ask for models.

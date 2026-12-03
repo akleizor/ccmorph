@@ -1,0 +1,15 @@
+#!/bin/sh
+# check-live-mv-mcp: an operator-host probe, not an installed command.
+#
+# After landing the macOS sign-in move that travels with `ccmorph mv`
+# (issue #1194), the live check is that the MCP servers a renamed profile
+# uses show no auth failures on the host that reported them. This wrapper
+# runs the operator's own doctor for that: it execs `harness-doctor --json`
+# and adds nothing of its own. Read the answer's MCP section for the renamed
+# profile (the credential report named `gultra`) and the four servers it
+# reported; do not mutate live profiles to manufacture a pass.
+if ! command -v harness-doctor >/dev/null 2>&1; then
+	echo "check-live-mv-mcp: harness-doctor is not on PATH — run this probe on the operator host the credential report came from" >&2
+	exit 127
+fi
+exec harness-doctor --json

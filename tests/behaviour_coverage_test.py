@@ -31,9 +31,14 @@ class Box:
         # migration and add's own store would write fixture keys into the
         # operator's keychain (GH-915, GH-1085). The fixture's own security
         # fails every call, so "no login keychain" is its state; a test that
-        # needs one replaces this stub.
+        # needs one replaces this stub. mv (GH-1194) reads the keychain search
+        # list before moving a profile, so exactly `list-keychains` answers
+        # success with an empty listing — "no keychains to search", the same
+        # state the failure answers — and every other call still fails.
         security = home / 'bin/security'
-        security.write_text('#!/bin/sh\nexit 1\n')
+        security.write_text('#!/bin/sh\n'
+                            'if [ "$1" = list-keychains ] && [ "$#" -eq 1 ]; then exit 0; fi\n'
+                            'exit 1\n')
         security.chmod(0o755)
         (home / '.claude/projects').mkdir(parents=True)
         claude = home / 'bin/claude'

@@ -7,9 +7,11 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"syscall"
 	"testing"
 
 	"github.com/akleizor/ccmorph/profile"
+	"github.com/akleizor/ccmorph/util/paths"
 )
 
 // answerRmPrompt holds os.Stdin at a pipe carrying `answer` for a whole rm:
@@ -510,5 +512,237 @@ func TestRmNamesTheWayOnWhenTheLastProfileGoes(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+// mvOut runs mv in-process with stdout and stderr captured, the way a person
+// sees them, so a test can tell "Renamed" from a refusal.
+func mvOut(t *testing.T, l *launcher, from, to string) (string, string, int) {
+	t.Helper()
+	oldOut, oldErr := os.Stdout, os.Stderr
+	ro, wo, err := os.Pipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	re, we, err := os.Pipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	os.Stdout, os.Stderr = wo, we
+	rc := l.mv([]string{from, to})
+	wo.Close()
+	we.Close()
+	os.Stdout, os.Stderr = oldOut, oldErr
+	ob, err := io.ReadAll(ro)
+	if err != nil {
+		t.Fatal(err)
+	}
+	eb, err := io.ReadAll(re)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return string(ob), string(eb), rc
+}
+
+// mvFixture seeds one profile with everything mv carries: conf, profile dir,
+// bridge handle, and the default.
+func mvFixture(t *testing.T) (*launcher, string) {
+	t.Helper()
+	state, home := t.TempDir(), t.TempDir()
+	t.Setenv("HOME", home)
+	stubKeychain(t)
+	l := &launcher{dir: state, profileDirs: filepath.Join(home, ".claude") + string(filepath.Separator)}
+	if err := os.WriteFile(l.conf("a"), []byte("type=sub\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Join(l.profileDirs, "a"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Join(state, "auth"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(state, "auth", ".a.bridge"), []byte("handle"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(state, "active"), []byte("a\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	// Already inside the two-name context lock: the re-exec would start a core.
+	t.Setenv("CCMORPH_CONTEXT_LOCKED", lockKey("a", "b"))
+	return l, state
+}
+
+// GH-1194: mv must move the Claude Code sign-in item with the profile — on
+// the two profiles' live locks, before the first filesystem rename, hashed
+// from the same config-dir spelling the launch hands its session. On a
+// refusal nothing moves at all, and a later disk failure runs the keychain
+// undo. The seam stands in for the macOS move so the order is checked off a
+// Mac too; tests/mv_signin_test.py drives the real keychain on one.
+func TestMvSigninMovesOnBothLiveLocksBeforeTheFirstRename(t *testing.T) {
+	l, _ := mvFixture(t)
+	restore := paths.SetLockWait(20 * 1000 * 1000)
+	defer restore()
+	seen := map[string]bool{}
+	committed, undone := false, false
+	l.signinMove = func(oldDir, newDir string) (func(), func() error, error) {
+		seen["oldDir"] = oldDir == profile.ConfigDir(l.profileDirs, "a")
+		seen["newDir"] = newDir == profile.ConfigDir(l.profileDirs, "b")
+		seen["conf-moves-after"] = paths.Lexists(l.conf("a"))
+		seen["dir-moves-after"] = paths.Lexists(filepath.Join(l.profileDirs, "a"))
+		for _, who := range []string{"a", "b"} {
+			p := paths.LiveLockPath(l.profileDirs, who)
+			f, err := os.OpenFile(p, os.O_RDONLY, 0)
+			if err != nil {
+				continue
+			}
+			seen["held-"+who] = !paths.FlockWithin(f, syscall.LOCK_EX|syscall.LOCK_NB)
+			f.Close()
+		}
+		return func() { committed = true }, func() error { undone = true; return nil }, nil
+	}
+	stdout, stderr, rc := mvOut(t, l, "a", "b")
+	if rc != 0 {
+		t.Fatalf("mv failed: %s %s", stdout, stderr)
+	}
+	for want, got := range map[string]bool{
+		"oldDir": true, "newDir": true, "conf-moves-after": true, "dir-moves-after": true,
+		"held-a": true, "held-b": true,
+	} {
+		if seen[want] != got {
+			t.Fatalf("%s: got %v (seen %v)", want, seen[want], seen)
+		}
+	}
+	if !committed || undone {
+		t.Fatalf("a landed rename commits the sign-in move (commit %v, undo %v)", committed, undone)
+	}
+	if !strings.Contains(stdout, "Renamed") || !paths.Lexists(l.conf("b")) {
+		t.Fatalf("the rename did not land: %s", stdout)
+	}
+	// The locks were closed, never unlinked: the files are there and takeable.
+	for _, who := range []string{"a", "b"} {
+		p := paths.LiveLockPath(l.profileDirs, who)
+		if !paths.Lexists(p) {
+			t.Fatalf("mv unlinked the live lock %s", p)
+		}
+		f, err := os.OpenFile(p, os.O_RDONLY, 0)
+		if err != nil {
+			continue // removed between the checks: it was never held by anyone else
+		}
+		if !paths.FlockWithin(f, syscall.LOCK_EX|syscall.LOCK_NB) {
+			f.Close()
+			t.Fatalf("mv still holds %s after returning", p)
+		}
+		f.Close()
+	}
+}
+
+// GH-1194: a sign-in move that refuses (locked keychain, ambiguous search,
+// occupied destination) leaves every file exactly where it was — conf,
+// profile dir, bridge handle, default — and says why.
+func TestMvSigninRefusalLeavesEveryFileAsItWas(t *testing.T) {
+	l, state := mvFixture(t)
+	restore := paths.SetLockWait(20 * 1000 * 1000)
+	defer restore()
+	l.signinMove = func(oldDir, newDir string) (func(), func() error, error) {
+		return nil, nil, errors.New("SecKeychainItemModifyAttributesAndData: OSStatus -25293")
+	}
+	stdout, stderr, rc := mvOut(t, l, "a", "b")
+	if rc == 0 || strings.Contains(stdout, "Renamed") {
+		t.Fatalf("a refused sign-in move must not report success: %d, %s", rc, stdout)
+	}
+	if !strings.Contains(stderr, "OSStatus -25293") {
+		t.Fatalf("the refusal must name its reason: %s", stderr)
+	}
+	if !paths.Lexists(l.conf("a")) || paths.Lexists(l.conf("b")) {
+		t.Fatal("the conf moved despite the refusal")
+	}
+	if !paths.Lexists(filepath.Join(l.profileDirs, "a")) || paths.Lexists(filepath.Join(l.profileDirs, "b")) {
+		t.Fatal("the profile directory moved despite the refusal")
+	}
+	if !paths.Lexists(filepath.Join(state, "auth", ".a.bridge")) {
+		t.Fatal("the bridge handle moved despite the refusal")
+	}
+	if got, _ := l.readActiveFile(); got != "a" {
+		t.Fatalf("the default is now %q", got)
+	}
+}
+
+// GH-1194: a disk move that fails after the service change runs the keychain
+// undo and puts conf, profile dir, bridge handle and default back under the
+// old name; when the undo itself fails, mv names that state as unrestorable
+// and still never echoes the item's payload.
+func TestMvSigninUndoRunsAfterAFailedDiskMove(t *testing.T) {
+	for _, undoFails := range []bool{false, true} {
+		l, state := mvFixture(t)
+		restore := paths.SetLockWait(20 * 1000 * 1000)
+		secret := "SECRET-never-echoed-0e8f21"
+		if err := os.WriteFile(filepath.Join(l.profileDirs, "a", ".credentials.json"), []byte(secret), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		committed, undone := false, false
+		l.signinMove = func(oldDir, newDir string) (func(), func() error, error) {
+			return func() { committed = true },
+				func() error {
+					undone = true
+					if undoFails {
+						return errors.New("SecKeychainItemModifyAttributesAndData: OSStatus -25293")
+					}
+					return nil
+				}, nil
+		}
+		// The conf rename is the first write into the state directory; with
+		// the directory read-only it fails right after the sign-in moved.
+		if err := os.Chmod(state, 0o500); err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { os.Chmod(state, 0o700); restore() })
+		stdout, stderr, rc := mvOut(t, l, "a", "b")
+		if rc == 0 || strings.Contains(stdout, "Renamed") {
+			t.Fatalf("mv reported success over a failed rename (undoFails %v): %s %s", undoFails, stdout, stderr)
+		}
+		if !undone || committed {
+			t.Fatalf("the keychain undo must run after a failed disk move (undo %v, commit %v)", undone, committed)
+		}
+		if !paths.Lexists(filepath.Join(l.profileDirs, "a", ".credentials.json")) {
+			t.Fatal("the profile directory was not restored under the old name")
+		}
+		if strings.Contains(stdout+stderr, secret) {
+			t.Fatal("mv echoed a credential payload")
+		}
+		if undoFails {
+			if !strings.Contains(stderr, "the sign-in item") {
+				t.Fatalf("the refusal must name the state it could not restore: %s", stderr)
+			}
+		} else if !paths.Lexists(l.conf("a")) {
+			t.Fatal("the conf was not restored under the old name")
+		}
+	}
+}
+
+// GH-1194: a session on either name is the reason mv waits for the live
+// locks; a held one is a refusal taken before the sign-in is touched.
+func TestMvRefusesWhileASessionHoldsEitherLiveLock(t *testing.T) {
+	for _, who := range []string{"a", "b"} {
+		l, _ := mvFixture(t)
+		restore := paths.SetLockWait(20 * 1000 * 1000)
+		caller := filepath.Dir(paths.LiveLockPath(l.profileDirs, who))
+		holder, err := paths.TakeLive(paths.LiveLockPath(l.profileDirs, who), syscall.LOCK_EX, nil, nil)
+		if err != nil {
+			t.Fatalf("seating the holder for %s: %v", who, err)
+		}
+		called := false
+		l.signinMove = func(oldDir, newDir string) (func(), func() error, error) {
+			called = true
+			return nil, nil, nil
+		}
+		stdout, stderr, rc := mvOut(t, l, "a", "b")
+		holder.Close()
+		restore()
+		if rc == 0 || called || strings.Contains(stdout, "Renamed") {
+			t.Fatalf("mv moved a profile whose live lock %s holds: rc %d, sign-in touched %v", who, rc, called)
+		}
+		if !strings.Contains(stderr, "'"+who+"'") || !strings.Contains(stderr, caller) {
+			t.Fatalf("the refusal must name the held lock and its holder: %s", stderr)
+		}
 	}
 }

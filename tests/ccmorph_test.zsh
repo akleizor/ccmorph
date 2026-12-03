@@ -290,8 +290,13 @@ setup_home() {
   # plain key would be migrated into the operator's keychain by the first-use
   # migration, and add's own store would follow it (GH-915, GH-1085). The
   # fixture's security fails every call, so "no login keychain" is its state;
-  # a test that needs one writes its own stub first on this PATH.
-  printf '%s\n' '#!/bin/sh' 'exit 1' > "$HOME/bin/security"
+  # a test that needs one writes its own stub first on this PATH. mv (GH-1194)
+  # reads the keychain search list before moving a profile: exactly
+  # `list-keychains` answers success with an empty listing — no keychains to
+  # search, the same state the failure answers — and every other call fails.
+  printf '%s\n' '#!/bin/sh' \
+    'if [ "$1" = list-keychains ] && [ "$#" -eq 1 ]; then exit 0; fi' \
+    'exit 1' > "$HOME/bin/security"
   chmod 700 "$HOME/bin/security"
   print -r -- '{"schemaVersion":1,"autoCompactAtPercent":80}' \
     > "$HOME/.agents/runtime/policies/context.json"
@@ -1360,9 +1365,13 @@ PY
 # macOS, and a scratch HOME does not isolate the login keychain: the
 # security(1) on PATH would add-or-update the fixture's keys there. A
 # home-local stub that fails every call makes "no login keychain" the
-# fixture's own state, as tests/rm_legacy_name_test.py's stub does.
+# fixture's own state, as tests/rm_legacy_name_test.py's stub does. Exactly
+# `list-keychains` answers success with an empty listing for the same reason:
+# mv reads the search list before it moves a profile (GH-1194).
 stub_security_in_home() {
-  printf '%s\n' '#!/bin/sh' 'exit 1' > "$HOME/bin/security"
+  printf '%s\n' '#!/bin/sh' \
+    'if [ "$1" = list-keychains ] && [ "$#" -eq 1 ]; then exit 0; fi' \
+    'exit 1' > "$HOME/bin/security"
   chmod 700 "$HOME/bin/security"
   # The fixture owns the PATH it hands its children: whichever order setup_home
   # left, the stub comes first, so no child can reach the operator's security(1).

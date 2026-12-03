@@ -480,3 +480,23 @@ func TestKindPhraseGivesEveryKindLabelItsArticle(t *testing.T) {
 		}
 	}
 }
+
+// GH-1194: the config dir a session is handed and the one mv hashes for the
+// sign-in item are one spelling. A profile root spelled with a trailing or
+// doubled separator must not make two directories — the launch env, the
+// sign-in reader and mv all answer through ConfigDir, which joins.
+func TestConfigDirIsTheOneSpellingEnvHands(t *testing.T) {
+	want := ConfigDir("/state/profiles", "a")
+	for _, root := range []string{"/state/profiles", "/state/profiles/", "/state//profiles"} {
+		env, err := Env("a", root, map[string]string{"type": "sub"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if env[0] != "CLAUDE_CONFIG_DIR="+want {
+			t.Fatalf("root %q: the launch spells %q, ConfigDir spells %q", root, env[0], want)
+		}
+		if got := ConfigDir(root, "a"); got != want {
+			t.Fatalf("root %q: ConfigDir answered %q, not %q", root, got, want)
+		}
+	}
+}

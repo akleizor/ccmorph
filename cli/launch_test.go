@@ -2450,9 +2450,13 @@ func TestOneCommandParsesAProfileConfOnceIssue561(t *testing.T) {
 // and rm and mv's removal and rename.
 func TestAReadAfterTheSameCommandsConfWriteSeesTheNewValueIssue561(t *testing.T) {
 	// rm and mv ask the keychain on macOS; a no-op security keeps the test off
-	// the real one.
+	// the real one. mv (GH-1194) reads the keychain search list first, so
+	// exactly `list-keychains` answers success with an empty listing — no
+	// keychains, so the sign-in move finds no items and the rename runs;
+	// every other call keeps the same no-op answer.
 	bin := t.TempDir()
-	if err := os.WriteFile(filepath.Join(bin, "security"), []byte("#!/bin/sh\nexit 0\n"), 0o755); err != nil {
+	stub := "#!/bin/sh\nif [ \"$1\" = list-keychains ] && [ \"$#\" -eq 1 ]; then exit 0; fi\nexit 0\n"
+	if err := os.WriteFile(filepath.Join(bin, "security"), []byte(stub), 0o755); err != nil {
 		t.Fatal(err)
 	}
 	t.Setenv("PATH", bin+string(os.PathListSeparator)+os.Getenv("PATH"))
