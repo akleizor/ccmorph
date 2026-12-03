@@ -129,7 +129,7 @@ func Decide(c Config, r Request) (Decision, error) {
 	d.Shortlist = d.Shortlist[:min(8, len(d.Shortlist))]
 	pin.AnyTier = true
 	task := d.Task // the caller may change d after a hook stops waiting
-	d.Shadow = shadowWithin(r.Deadline, func() *Shadow {
+	d.Shadow = decideShadow(r.Deadline, func() *Shadow {
 		all, _, err := Options(task, profiles, labels, c.Kinds, nowSec(), pin)
 		if err != nil {
 			return nil
@@ -145,6 +145,11 @@ func Decide(c Config, r Request) (Decision, error) {
 func (r Request) drops(o Option) bool {
 	return r.Family != "" && o.Family != r.Family || r.Keep != nil && !r.Keep(o)
 }
+
+// decideShadow runs the shadow picker beside Decide. Production Decide always
+// runs shadowWithin through it; the offline week report times Decide with and
+// without the shadow by replacing it on a test-only path, never in a build.
+var decideShadow = shadowWithin
 
 // shadowWithin runs the shadow picker after the real pick is made. A hook's
 // route never waits for it past half of what its budget has left: the

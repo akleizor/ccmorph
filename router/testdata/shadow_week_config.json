@@ -1,0 +1,84 @@
+{
+  "enabled": true,
+  "kinds": {
+    "writing": [
+      "gemini",
+      "claude",
+      "gpt"
+    ],
+    "writing_zh": [
+      "deepseek",
+      "gemini",
+      "claude",
+      "gpt"
+    ],
+    "mechanical": [
+      "qwen",
+      "deepseek"
+    ],
+    "code": [
+      "claude",
+      "gpt"
+    ],
+    "design": [
+      "claude",
+      "gpt"
+    ],
+    "search": [
+      "grok",
+      "gemini-flash",
+      "qwen"
+    ],
+    "vision": [
+      "gemini",
+      "gemini-flash",
+      "claude",
+      "gpt"
+    ],
+    "x": [
+      "grok"
+    ]
+  },
+  "labels": {
+    "qwen-small": {
+      "tier": "small",
+      "family": "qwen"
+    },
+    "terra-mid": {
+      "tier": "mid",
+      "family": "gpt"
+    },
+    "sol-mid": {
+      "tier": "mid",
+      "family": "gpt"
+    },
+    "flash-mid": {
+      "tier": "mid",
+      "family": "gemini-flash"
+    },
+    "opus-top": {
+      "tier": "top",
+      "family": "claude"
+    },
+    "sol-top": {
+      "tier": "top",
+      "family": "gpt"
+    },
+    "gamma-s": {
+      "tier": "small",
+      "family": "deepseek"
+    },
+    "delta-s": {
+      "tier": "small",
+      "family": "deepseek"
+    },
+    "newcomer": {
+      "tier": "small",
+      "family": "gpt"
+    },
+    "unknown-x": {
+      "tier": "mid",
+      "family": "gpt"
+    }
+  }
+}
