@@ -57,7 +57,6 @@ class SigninBox:
     def __init__(self, tmp_path, keychains=()):
         self.tmp = tmp_path
         self.stub_calls = tmp_path / 'security-calls.log'
-        self.keychains = [str(k) for k in keychains]
 
         home = tmp_path / 'home'
         (home / 'bin').mkdir(parents=True)
@@ -72,7 +71,7 @@ class SigninBox:
         stub_dir = tmp_path / 'stub-bin'
         stub_dir.mkdir()
         paths_file = tmp_path / 'keychain-paths'
-        paths_file.write_text(''.join(p + '\n' for p in self.keychains))
+        self.list_keychains(keychains)
         stub = stub_dir / 'security'
         stub.write_text(
             '#!/bin/sh\n'
@@ -100,6 +99,9 @@ class SigninBox:
                    http_proxy='http://127.0.0.1:1', https_proxy='http://127.0.0.1:1')
         self.env = env
 
+    def list_keychains(self, keychains):
+        (self.tmp / 'keychain-paths').write_text(''.join(f'{path}\n' for path in keychains))
+
     def profile(self, name):
         return self.profile_dirs / name
 
@@ -121,9 +123,9 @@ class SigninBox:
 class Keychain:
     """One disposable keychain: created, unlocked and seeded only through the
     absolute /usr/bin/security with this file's own dummy credentials, and
-    deleted by name in the fixture's teardown. It is never the default
-    keychain and never on anyone's search list; set-key-partition-list only
-    ever addresses this file."""
+    deleted by name in the fixture's teardown. Searches always name the
+    disposable file explicitly; the fixture does not set a default or a
+    search list."""
 
     def __init__(self, path: Path):
         self.path = path
@@ -135,19 +137,18 @@ class Keychain:
         subprocess.run(security_argv('unlock-keychain', '-p', self.password, str(self.path)),
                        check=True, capture_output=True, timeout=HANG_TIMEOUT)
 
-    def allow_unsigned_access(self):
-        # The core under test is ad-hoc signed; without this every access to a
-        # `security`-created item would stop at a UI prompt no CI can answer,
-        # and mv would (correctly) refuse instead of exercising the move.
-        subprocess.run(security_argv('set-key-partition-list', '-S', 'apple-tool:,apple:,unsigned:',
-                                     '-s', '-k', self.password, str(self.path)),
-                       check=True, capture_output=True, timeout=HANG_TIMEOUT)
-
     def add(self, service, secret):
+        # Allow the ad-hoc test core to access this dummy item without a UI
+        # prompt. Set the ACL on the generic password itself, not on keys.
         subprocess.run(security_argv('add-generic-password', '-a', ACCOUNT, '-s', service,
-                                     '-l', 'ccmorph test dummy', '-T', '', '-w', secret,
+                                     '-l', 'ccmorph test dummy', '-A', '-w', secret,
                                      str(self.path)),
                        check=True, capture_output=True, timeout=HANG_TIMEOUT)
+
+    def expect_secret(self, service, expected):
+        got = self.find(service)
+        if got.returncode != 0 or got.stdout != expected.encode() + b'\n':
+            pytest.fail('the item is missing or its payload differs', pytrace=False)
 
     def find(self, service):
         return subprocess.run(security_argv('find-generic-password', '-a', ACCOUNT, '-s', service,
@@ -164,25 +165,16 @@ class Keychain:
 def macbox(tmp_path):
     """A box whose list-keychains answers one or two disposable keychains,
     with a signed-in profile `a` reached through the space-and-symlink root."""
-    default_before = subprocess.run(security_argv('default-keychain'),
-                                    capture_output=True, text=True, timeout=HANG_TIMEOUT)
     kcs = [Keychain(tmp_path / 'disposable.keychain'),
            Keychain(tmp_path / 'second.keychain')]
-    kcs[0].create()
-    kcs[0].allow_unsigned_access()
-    box = _mac_box(tmp_path, kcs[:1])
-    box.kcs = kcs
-
-    yield box
-
-    if default_before.returncode == 0:
-        now = subprocess.run(security_argv('default-keychain'),
-                             capture_output=True, text=True, timeout=HANG_TIMEOUT)
-        if now.stdout.strip() != default_before.stdout.strip():
-            subprocess.run(security_argv('default-keychain', '-s', default_before.stdout.strip()),
-                           capture_output=True, timeout=HANG_TIMEOUT)
-    for kc in kcs:
-        kc.delete()
+    try:
+        kcs[0].create()
+        box = _mac_box(tmp_path, kcs[:1])
+        box.kcs = kcs
+        yield box
+    finally:
+        for kc in kcs:
+            kc.delete()
 
 
 def _mac_box(tmp_path, kcs):
@@ -201,13 +193,13 @@ def seed_signed_in(box, name, secret):
 class TestMvMovesTheSigninItem:
 
     def test_the_secret_arrives_under_the_new_service_and_the_old_item_is_gone(self, macbox):
-        old_service = seed_signed_in(macbox, 'a', 'ccm-dummy-' + secrets.token_hex(8))
+        secret = 'ccm-dummy-' + secrets.token_hex(8)
+        old_service = seed_signed_in(macbox, 'a', secret)
         done = macbox.mv('a', 'b')
-        assert done.returncode == 0, done.stderr
+        assert done.returncode == 0, 'the sign-in move failed'
         assert 'Renamed' in done.stdout
         new_service = sha_service(str(macbox.profile('b')))
-        got = macbox.kcs[0].find(new_service)
-        assert got.returncode == 0, 'the password did not arrive under the new service'
+        macbox.kcs[0].expect_secret(new_service, secret)
         assert macbox.kcs[0].find(old_service).returncode != 0, 'the old item remained'
         assert 'list-keychains' in macbox.calls()
         for line in macbox.calls().splitlines():
@@ -229,33 +221,29 @@ class TestMvMovesTheSigninItem:
         done = macbox.mv('a', 'b')
         assert done.returncode != 0
         assert 'Renamed' not in done.stdout
-        kept = macbox.kcs[0].find(new_service)
-        assert kept.returncode == 0 and kept.stdout.rstrip(b'\n') == occupant.encode(), \
-            'the foreign item was changed'
+        macbox.kcs[0].expect_secret(new_service, occupant)
         assert (macbox.state / 'a.conf').exists() and not (macbox.state / 'b.conf').exists()
 
     def test_both_existing_is_a_refusal_and_neither_item_changes(self, macbox):
-        seed_signed_in(macbox, 'a', 'source-' + secrets.token_hex(8))
+        src_secret = 'source-' + secrets.token_hex(8)
+        old_service = seed_signed_in(macbox, 'a', src_secret)
         dst_secret = 'target-' + secrets.token_hex(8)
         new_service = sha_service(str(macbox.profile('b')))
         macbox.kcs[0].add(new_service, dst_secret)
         done = macbox.mv('a', 'b')
         assert done.returncode != 0
         assert 'Renamed' not in done.stdout
-        assert macbox.kcs[0].find(sha_service(str(macbox.profile('a')))).stdout.rstrip(b'\n') != b'', \
-            'the source item lost its payload'
-        assert macbox.kcs[0].find(new_service).stdout.rstrip(b'\n') == dst_secret.encode()
+        macbox.kcs[0].expect_secret(old_service, src_secret)
+        macbox.kcs[0].expect_secret(new_service, dst_secret)
         assert (macbox.state / 'a.conf').exists() and not (macbox.state / 'b.conf').exists()
 
     def test_two_keychains_holding_the_source_is_an_ambiguous_search(self, macbox):
         secret = 'dup-' + secrets.token_hex(8)
         service = seed_signed_in(macbox, 'a', secret)
         macbox.kcs[1].create()
-        macbox.kcs[1].allow_unsigned_access()
         macbox.kcs[1].add(service, secret)
-        box = _mac_box(macbox.tmp, macbox.kcs)  # the stub now lists both keychains
-        box.kcs = macbox.kcs
-        done = box.mv('a', 'b')
+        macbox.list_keychains(kc.path for kc in macbox.kcs)
+        done = macbox.mv('a', 'b')
         assert done.returncode != 0
         assert 'Renamed' not in done.stdout
         assert macbox.kcs[0].find(service).returncode == 0
