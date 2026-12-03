@@ -1,11 +1,5 @@
 package router
 
-// What the blocked verdict freezes until the week is judged: production
-// eligibility is still the legacy gated shortlist, and the shapes a later
-// switch would rely on behave as the plan pinned them. These tests fail if
-// someone switches the picker over, deletes a gate, or stops recording the
-// shadow — each is a change that must wait for a switch verdict.
-
 import (
 	"math/rand/v2"
 	"slices"
@@ -20,7 +14,7 @@ func weekLabels(ls map[string]Label) func(string, string) (Label, bool) {
 // The legacy gates still veto in production eligibility: tier equality, the
 // kind's top-two families on a top task, disabled/reserved/unavailable/
 // spent-pool profiles, and one model per family.
-func TestShadowWeekBlockedVerdictKeepsTheLegacyGates(t *testing.T) {
+func TestShadowWeekRemovalKeepsTheLegacyGates(t *testing.T) {
 	kinds := map[string][]string{"code": {"claude", "gpt", "gemini"}}
 	labels := weekLabels(map[string]Label{
 		"terra-mid":  {Tier: "mid", Family: "gpt"},
@@ -77,53 +71,6 @@ func TestShadowWeekBlockedVerdictKeepsTheLegacyGates(t *testing.T) {
 	}
 }
 
-// The switch-mode shape (the shadow pool, pin.AnyTier) stays as pinned: every
-// usable model whatever its tier, each served version its own arm, while
-// only/model pins and usability still filter. If a switch ever lands, this is
-// the eligibility it must keep.
-func TestShadowWeekSwitchModeListStaysFrozenUntilASwitch(t *testing.T) {
-	kinds := map[string][]string{"code": {"claude", "gpt"}}
-	labels := weekLabels(map[string]Label{
-		"qwen-small": {Tier: "small", Family: "qwen"},
-		"flash-old":  {Tier: "mid", Family: "gemini-flash"},
-		"flash-new":  {Tier: "mid", Family: "gemini-flash"},
-	})
-	profiles := []Profile{{Name: "gw", Class: "free", Enabled: true,
-		Models: []string{"qwen-small", "flash-old", "flash-new"}}}
-	out, _, err := Options(Task{Kind: "code", Tier: "top"}, profiles, labels, kinds, 1000, Pin{AnyTier: true})
-	if err != nil {
-		t.Fatal(err)
-	}
-	for _, m := range []string{"qwen-small", "flash-old", "flash-new"} {
-		if !slices.ContainsFunc(out, func(o Option) bool { return o.Model == m }) {
-			t.Errorf("the shadow pool lost %s: %v", m, out)
-		}
-	}
-	// Production (no AnyTier) still collapses to one per family and keeps the
-	// newest: the freeze is about the shadow pool, not a licence to widen Decide.
-	out, _, err = Options(Task{Kind: "code", Tier: "mid"}, profiles, labels, kinds, 1000, Pin{})
-	if err != nil {
-		t.Fatal(err)
-	}
-	gemini := 0
-	for _, o := range out {
-		if o.Family == "gemini-flash" {
-			gemini++
-		}
-	}
-	if gemini != 1 {
-		t.Errorf("production eligibility kept %d models of one family", gemini)
-	}
-	// Pins still bind inside the shadow pool.
-	out, _, err = Options(Task{Kind: "code", Tier: "top"}, profiles, labels, kinds, 1000, Pin{AnyTier: true, Only: []string{"flash-old"}})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if len(out) != 1 || out[0].Model != "flash-old" {
-		t.Errorf("pin.Only did not bind the shadow pool: %v", out)
-	}
-}
-
 // Evidence, not labels, moves the pick: an older served model with earned
 // passes beats an unseen newer one at equal cost, and a label that only
 // changes the prior never removes an arm from eligibility.
@@ -142,13 +89,13 @@ func TestShadowWeekEvidencePicksTheOlderModelWhenHistorySaysSo(t *testing.T) {
 	task := Task{Kind: "code", Tier: "mid"}
 	c := Config{Labels: map[string]Label{"flash-old": {Tier: "mid", Family: "gemini-flash"},
 		"flash-new": {Tier: "mid", Family: "gemini-flash"}}}
-	got := shadowPick(c, []Option{opt("flash-new"), opt("flash-old")}, task, s, rand.New(rand.NewPCG(1, 1)))
+	got := shadowPick(0, c, []Option{opt("flash-new"), opt("flash-old")}, task, s, rand.New(rand.NewPCG(1, 1)))
 	if got == nil || got.Model != "flash-old" {
 		t.Fatalf("six earned passes did not beat an unseen newer model of equal cost: %+v", got)
 	}
 	// The same arm lowered in the labels: the prior moves, eligibility does not.
 	c.Labels["flash-old"] = Label{Tier: "small", Family: "gemini-flash"}
-	lowered := shadowPick(c, []Option{opt("flash-new"), opt("flash-old")}, task, s, rand.New(rand.NewPCG(1, 1)))
+	lowered := shadowPick(0, c, []Option{opt("flash-new"), opt("flash-old")}, task, s, rand.New(rand.NewPCG(1, 1)))
 	if lowered == nil {
 		t.Fatal("a lowered label removed an arm from the picker")
 	}

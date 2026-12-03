@@ -1,13 +1,10 @@
 package router
 
 import (
-	"encoding/json"
 	"math"
 	"math/rand/v2"
-	"os"
 	"path/filepath"
 	"testing"
-	"time"
 )
 
 // Acceptance outranks the decider, which counts half; an account's refusal and
@@ -87,7 +84,7 @@ func TestAModelServedTwiceDrawsOnce(t *testing.T) {
 	wins := 0
 	const n = 4000
 	for range n {
-		if shadowPick(Config{}, opts, task, loadBanditStats(nil), rng).Model == "twice" {
+		if shadowPick(0, Config{}, opts, task, loadBanditStats(nil), rng).Model == "twice" {
 			wins++
 		}
 	}
@@ -96,40 +93,9 @@ func TestAModelServedTwiceDrawsOnce(t *testing.T) {
 	}
 	dear := []Option{{Profile: "api", Model: "m", Class: "paid", Price: 20}, {Profile: "gw", Model: "m", Class: "free"}}
 	for range 200 {
-		if got := shadowPick(Config{}, dear, task, loadBanditStats(nil), rng); got.Profile != "gw" {
+		if got := shadowPick(0, Config{}, dear, task, loadBanditStats(nil), rng); got.Profile != "gw" {
 			t.Fatalf("a dearer profile beat the free one serving the same model: %+v", got)
 		}
-	}
-}
-
-// A time value so large the cost overflows leaves no shadow pick, and the
-// route's reservation is written whole.
-func TestAnInfiniteShadowCostNeverCostsTheReservation(t *testing.T) {
-	hookEnv(t, true)
-	s := loadBanditStats(banditRows(t, Row{"model": "m", "kind": "code", "tier": "mid", "ts": 0.0, "finished": 120.0}))
-	opts := []Option{{Profile: "gw", Model: "m", Class: "free"}}
-	sh := shadowPick(Config{TimeValue: 1e308}, opts, Task{Kind: "code", Tier: "mid"}, s, rand.New(rand.NewPCG(1, 1)))
-	if sh != nil {
-		t.Fatalf("an infinite cost became a pick: %+v", sh)
-	}
-	reserve("route-1", Decision{Task: Task{Kind: "code", Tier: "mid"}, Pick: &opts[0], Shadow: sh}, "brief", nil)
-	if rows := readRows(ledgerPath()); len(rows) != 1 || rows[0]["model"] != "m" {
-		t.Fatalf("the reservation was lost: %v", rows)
-	}
-	if _, err := json.Marshal(Shadow{Cost: math.Inf(1)}); err == nil {
-		t.Fatal("json now encodes +Inf; the guard above is no longer needed")
-	}
-}
-
-// A hook's route never waits past half its remaining budget for the shadow.
-func TestAHookNeverWaitsOnTheShadow(t *testing.T) {
-	start := time.Now()
-	got := shadowWithin(time.Now().Add(200*time.Millisecond), func() *Shadow {
-		time.Sleep(2 * time.Second)
-		return &Shadow{}
-	})
-	if got != nil || time.Since(start) > time.Second {
-		t.Fatalf("waited %v for the shadow (%+v)", time.Since(start), got)
 	}
 }
 
@@ -146,13 +112,13 @@ func TestShadowPickTakesTheCheapestExpectedPass(t *testing.T) {
 	s := loadBanditStats(banditRows(t, rows...))
 	rng := rand.New(rand.NewPCG(1, 2))
 	for range 50 {
-		if got := shadowPick(Config{}, []Option{free("bad"), free("good")}, task, s, rng); got.Model != "good" {
+		if got := shadowPick(0, Config{}, []Option{free("bad"), free("good")}, task, s, rng); got.Model != "good" {
 			t.Fatalf("picked %+v over a model that passes", got)
 		}
 	}
 	paid := Option{Profile: "api", Model: "good", Class: "paid", Family: "good", Price: 20}
 	for range 50 {
-		if got := shadowPick(Config{}, []Option{paid, free("good")}, task, s, rng); got.Profile != "gw" {
+		if got := shadowPick(0, Config{}, []Option{paid, free("good")}, task, s, rng); got.Profile != "gw" {
 			t.Fatalf("paid for the same model a free gateway serves: %+v", got)
 		}
 	}
@@ -175,36 +141,6 @@ func TestAFewShortRunsDoNotMakeAModelLookFast(t *testing.T) {
 	}
 	if unseen := s.minutes(arm{"new", "code", "mid"}); unseen < 9 {
 		t.Fatalf("an untimed model reads %.2f min, not the kind's mean", unseen)
-	}
-}
-
-// Decide records the shadow pick from every usable model, any tier, and leaves
-// the real pick to the current rules.
-func TestDecideRecordsAShadowPickAcrossTiersAndActsOnTheRealOne(t *testing.T) {
-	root, state := t.TempDir(), t.TempDir()
-	t.Setenv("CCMORPH_STATE_DIR", root)
-	t.Setenv("XDG_STATE_HOME", state)
-	conf := "type=apikey\nbase_url=http://127.0.0.1:9\nmodel=claude-sonnet-5-5\nenv.ANTHROPIC_DEFAULT_HAIKU_MODEL=claude-haiku-5-5\n"
-	if err := os.WriteFile(filepath.Join(root, "gw.conf"), []byte(conf), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	for range 40 { // the small model keeps passing mid code tasks
-		ledgerAppend(Row{"model": "claude-haiku-5-5", "kind": "code", "tier": "mid", "accepted": true})
-		ledgerAppend(Row{"model": "claude-sonnet-5-5", "kind": "code", "tier": "mid", "accepted": false})
-	}
-	c, _ := LoadConfig()
-	c.Profiles = map[string]ProfileConfig{"gw": {Class: "free"}}
-	d, err := Decide(c, Request{Prompt: "fix the bug", Kind: "code", Tier: "mid", NoDecider: true})
-	if err != nil || d.Pick == nil || d.Pick.Model != "claude-sonnet-5-5" {
-		t.Fatalf("the real pick moved: %+v %v", d.Pick, err)
-	}
-	if d.Shadow == nil || d.Shadow.Model != "claude-haiku-5-5" {
-		t.Fatalf("shadow %+v, want the small model the evidence favours", d.Shadow)
-	}
-	reserve("route-x", d, "fix the bug", nil)
-	rows := readRows(ledgerPath())
-	if sh, _ := rows[len(rows)-1]["shadow"].(map[string]any); sh["model"] != "claude-haiku-5-5" {
-		t.Fatalf("the ledger did not record the shadow pick: %v", rows[len(rows)-1])
 	}
 }
 

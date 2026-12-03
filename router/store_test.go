@@ -3,11 +3,13 @@ package router
 import (
 	"bufio"
 	"bytes"
+	"encoding/json"
 	"fmt"
 	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strings"
 	"syscall"
 	"testing"
@@ -149,5 +151,31 @@ func TestALockThatCannotBeOpenedRefusesTheWriteInsteadOfRunningItUnlocked(t *tes
 	}
 	if ran {
 		t.Fatal("kind 16: withLock ran its write unlocked — the blocking lock could not be taken safely, so the work escaped the deadline that was supposed to bound it; fix: refuse the write when the lock cannot be acquired inside the absolute deadline")
+	}
+}
+
+func TestARouterConfigWithTimeValueStillLoads(t *testing.T) {
+	t.Setenv("CCMORPH_STATE_DIR", t.TempDir())
+	t.Setenv("XDG_STATE_HOME", t.TempDir())
+	if err := os.MkdirAll(filepath.Dir(ConfigPath()), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(ConfigPath(), []byte(`{"enabled":true,"time_value":0.1,"order":["m1"]}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	c, err := LoadConfig()
+	if err != nil || !c.Enabled || !slices.Equal(c.Order, []string{"m1"}) {
+		t.Fatalf("legacy config did not load: %+v %v", c, err)
+	}
+	if err := SetEnabled(false); err != nil {
+		t.Fatal(err)
+	}
+	b, err := os.ReadFile(ConfigPath())
+	if err != nil {
+		t.Fatal(err)
+	}
+	var raw map[string]any
+	if err := json.Unmarshal(b, &raw); err != nil || raw["time_value"] != 0.1 || raw["enabled"] != false {
+		t.Fatalf("toggle did not preserve time_value: %s %v", b, err)
 	}
 }

@@ -646,6 +646,39 @@ func TestReportRecentRoutesCoverOpenEmptyAndMany(t *testing.T) {
 	})
 }
 
+func TestReportReadsHistoricalShadowWithoutRewritingIt(t *testing.T) {
+	apiProfile(t)
+	t.Setenv("MODEL_WINDOW_PROFILE_CONF", "")
+	row := Row{"id": "route-historical", "ts": nowSec(), "kind": "code", "tier": "mid",
+		"profile": "gw", "model": "m", "outcome": "completed"}
+	run := func() (int, string) {
+		t.Helper()
+		before, err := os.ReadFile(ledgerPath())
+		if err != nil {
+			t.Fatal(err)
+		}
+		var out bytes.Buffer
+		code := report([]string{"--since", "24h"}, &out, io.Discard)
+		after, err := os.ReadFile(ledgerPath())
+		if err != nil || !bytes.Equal(before, after) {
+			t.Fatalf("report rewrote the ledger: %v", err)
+		}
+		return code, out.String()
+	}
+	ledgerAppend(row)
+	wantCode, want := run()
+	if err := os.Remove(ledgerPath()); err != nil {
+		t.Fatal(err)
+	}
+	row["shadow"] = Row{"profile": "p", "model": "m", "p": 0.5, "cost": 1}
+	ledgerAppend(row)
+	code, page := run()
+	if wantCode != 0 || code != wantCode || !strings.Contains(page, "route-historical") ||
+		strings.Contains(page, "shadow picker:") || page != want {
+		t.Fatalf("historical shadow changed report (exit %d, want %d):\n%s\nwant:\n%s", code, wantCode, page, want)
+	}
+}
+
 // GH-1032: "no route 999 in the ledger" named a store no screen had located
 // or listable. The refusal now says where route ids live and how to list them.
 func TestAcceptRefusalLocatesTheLedgerAndNamesTheLister(t *testing.T) {

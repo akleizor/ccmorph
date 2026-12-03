@@ -44,9 +44,6 @@ type Decision struct {
 	Shortlist []Option `json:"shortlist"`
 	Dropped   []string `json:"dropped"`
 	Notes     []string `json:"notes"`
-	// Shadow is the bandit's pick over every usable model, any tier or family.
-	// It is recorded, never run.
-	Shadow *Shadow `json:"shadow,omitempty"`
 }
 
 // Decide picks where one task runs.
@@ -127,45 +124,12 @@ func Decide(c Config, r Request) (Decision, error) {
 	}
 	d.Pick = &d.Shortlist[0]
 	d.Shortlist = d.Shortlist[:min(8, len(d.Shortlist))]
-	pin.AnyTier = true
-	task := d.Task // the caller may change d after a hook stops waiting
-	d.Shadow = decideShadow(r.Deadline, func() *Shadow {
-		all, _, err := Options(task, profiles, labels, c.Kinds, nowSec(), pin)
-		if err != nil {
-			return nil
-		}
-		all = slices.DeleteFunc(all, r.drops)
-		markCold(r.Home, r.HomeModel, all)
-		return shadowPick(c, all, task, loadBanditStats(readBanditRows(ledgerPath())), shadowRand())
-	})
 	return d, nil
 }
 
 // drops is an option the request's family or keep filter rules out.
 func (r Request) drops(o Option) bool {
 	return r.Family != "" && o.Family != r.Family || r.Keep != nil && !r.Keep(o)
-}
-
-// decideShadow runs the shadow picker beside Decide. Production Decide always
-// runs shadowWithin through it; the offline week report times Decide with and
-// without the shadow by replacing it on a test-only path, never in a build.
-var decideShadow = shadowWithin
-
-// shadowWithin runs the shadow picker after the real pick is made. A hook's
-// route never waits for it past half of what its budget has left: the
-// reservation that follows needs the rest. Without a deadline it runs inline.
-func shadowWithin(deadline time.Time, pick func() *Shadow) *Shadow {
-	if deadline.IsZero() {
-		return pick()
-	}
-	ch := make(chan *Shadow, 1)
-	go func() { ch <- pick() }()
-	select {
-	case s := <-ch:
-		return s
-	case <-time.After(time.Until(deadline) / 2):
-		return nil
-	}
 }
 
 // accountRefusal is a hard failure the account caused (quota, auth), not the model.
@@ -183,9 +147,6 @@ func reserve(id string, d Decision, brief string, extra Row) {
 		"brief": brief, "outcome": nil}
 	if d.Task.Lang != "" {
 		row["lang"] = d.Task.Lang
-	}
-	if d.Shadow != nil {
-		row["shadow"] = d.Shadow
 	}
 	for k, v := range extra {
 		row[k] = v

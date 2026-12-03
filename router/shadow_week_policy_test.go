@@ -4,24 +4,18 @@ import (
 	"bufio"
 	"encoding/json"
 	"errors"
-	"fmt"
 	"math"
 	"math/rand/v2"
 	"os"
 	"slices"
 )
 
-// The shadow picker is a Thompson-sampling bandit. It runs beside Choose and
-// acts on nothing: the ledger records its pick next to the real one, so a week
-// of traffic shows whether it would pass more tasks for less.
-//
-// Each (model, kind, tier) has a Beta belief that the model passes such a task.
-// The pick samples one success chance p per usable option and takes the lowest
-// expected cost of a passed task: (money + minutes × TimeValue) / p.
+// The historical shadow picker is preserved for offline research. It samples
+// a Beta belief per (model, kind, tier) and chooses the lowest expected cost
+// of a passed task: (money + minutes × TimeValue) / p.
 
 // TimeValue is US dollars per minute a caller waits: the one price that turns
-// time into money. A default the user approved (2026-11-26); router.json's
-// time_value replaces it.
+// time into money. A supplied router.json time_value replaces it.
 const TimeValue = 0.05
 
 // Evidence weights. An accepted result (merged, tests passed) is what the
@@ -32,10 +26,6 @@ const (
 	acceptedWeight = 1.0
 	deciderWeight  = 0.5
 )
-
-// tokensPerCall prices a paid call when nothing better is known: list prices
-// are per 1M tokens, and a delegated task reads and writes on this order.
-const tokensPerCall = 50_000
 
 // shadowRand is one decision's generator: a *rand.Rand is not safe to share
 // between two concurrent Decides.
@@ -196,21 +186,6 @@ type Shadow struct {
 	Cost    float64 `json:"cost"`
 }
 
-// callMoney is what one call costs in dollars: nothing on a free gateway or a
-// subscription's perishable quota, list price on a paid API.
-func callMoney(o Option) float64 {
-	if o.Class == "free" || o.Class == "subscription" || math.IsInf(o.Price, 1) {
-		return 0
-	}
-	return o.Price * tokensPerCall / 1e6
-}
-
-// coldWrite is what a cold route pays on top of one call: its first request
-// writes the whole prefix as a cache entry, at 1.25x list input. The entry is
-// about one call's tokens (measured 2026-12-01: a subagent's first request
-// wrote 30–80k tokens, median 38k, against this constant's 50k).
-const coldWrite = 1.25
-
 // coldMoney is what a cold pick pays on top of its calls, in dollars. A free
 // or subscription pick spends no money on it, as it spends none on a call.
 func coldMoney(o Option) float64 { return callMoney(o) * coldWrite }
@@ -218,10 +193,9 @@ func coldMoney(o Option) float64 { return callMoney(o) * coldWrite }
 // shadowPick samples each arm's belief once, so a model two profiles serve
 // draws one p, and returns the cheapest expected passed task; nil when there
 // is no option or no finite cost.
-func shadowPick(c Config, opts []Option, t Task, s banditStats, rng *rand.Rand) *Shadow {
-	timeValue := TimeValue
-	if c.TimeValue > 0 {
-		timeValue = c.TimeValue
+func shadowPick(timeValue float64, c Config, opts []Option, t Task, s banditStats, rng *rand.Rand) *Shadow {
+	if timeValue <= 0 {
+		timeValue = TimeValue
 	}
 	sampled := map[string]float64{}
 	var best *Shadow
@@ -269,24 +243,4 @@ func gammaSample(rng *rand.Rand, k float64) float64 {
 			return d * v
 		}
 	}
-}
-
-// shadowSummary is report's line on the shadow picker: how often it agreed
-// with the real pick. "" when no route carries a shadow pick.
-func shadowSummary(rows []Row) string {
-	n, same := 0, 0
-	for _, r := range rows {
-		sh, ok := r["shadow"].(map[string]any)
-		if !ok {
-			continue
-		}
-		n++
-		if sh["profile"] == r["profile"] && sh["model"] == r["model"] {
-			same++
-		}
-	}
-	if n == 0 {
-		return ""
-	}
-	return fmt.Sprintf("shadow picker: %d routes, agreed with the real pick on %d (%.0f%%)", n, same, 100*float64(same)/float64(n))
 }

@@ -91,9 +91,6 @@ type Pin struct {
 	Profile, Model, Effort string
 	Only                   []string
 	Order                  []string
-	// AnyTier keeps every usable model whatever its tier or family rank: the
-	// shadow picker's pool. Usability (disabled, quota, modality) still filters.
-	AnyTier bool
 }
 
 func drawsOn(w Window, model string) bool {
@@ -202,7 +199,7 @@ func Options(t Task, profiles []Profile, labels func(profile, model string) (Lab
 			switch {
 			case !ok || l.Family == "" || Efforts[l.Tier] == "":
 				reason = "no family/tier label"
-			case l.Tier != t.Tier && !chosen && !pin.AnyTier:
+			case l.Tier != t.Tier && !chosen:
 				reason = "not " + t.Tier + " tier"
 			case (t.Kind == "search" || t.Kind == "x" || t.Kind == "image_gen") && !slices.Contains(capable, l.Family):
 				reason = "no " + t.Kind + " capability in config"
@@ -212,7 +209,7 @@ func Options(t Task, profiles []Profile, labels func(profile, model string) (Lab
 				reason = "cannot read images"
 			// Mechanical work wants the cheapest families, which many profiles
 			// do not serve at all: its order ranks a top pick, never empties it.
-			case t.Tier == "top" && t.Kind != "mechanical" && !pin.AnyTier && len(order) > 0 && !slices.Contains(order[:min(2, len(order))], l.Family):
+			case t.Tier == "top" && t.Kind != "mechanical" && len(order) > 0 && !slices.Contains(order[:min(2, len(order))], l.Family):
 				reason = "outside the kind's top two families"
 			case poolSpent(p, m, now):
 				reason = "its quota pool is used up"
@@ -223,9 +220,6 @@ func Options(t Task, profiles []Profile, labels func(profile, model string) (Lab
 			}
 			// One model per family, the newest.
 			key := l.Family
-			if pin.AnyTier { // the shadow pool weighs every usable model, each version its own
-				key += "/" + m
-			}
 			prev, seen := newest[key]
 			// The user's order outranks a newer version of the same family:
 			// when both are ordered, the earlier entry wins; a newer model
@@ -332,6 +326,25 @@ func freeRank(a, b Option) float64 {
 	}
 	return float64(a.Rank - b.Rank)
 }
+
+// tokensPerCall prices a paid call when nothing better is known: list prices
+// are per 1M tokens, and a delegated task reads and writes on this order.
+const tokensPerCall = 50_000
+
+// callMoney is what one call costs in dollars: nothing on a free gateway or a
+// subscription's perishable quota, list price on a paid API.
+func callMoney(o Option) float64 {
+	if o.Class == "free" || o.Class == "subscription" || math.IsInf(o.Price, 1) {
+		return 0
+	}
+	return o.Price * tokensPerCall / 1e6
+}
+
+// coldWrite is what a cold route pays on top of one call: its first request
+// writes the whole prefix as a cache entry, at 1.25x list input. The entry is
+// about one call's tokens (measured 2026-12-01: a subagent's first request
+// wrote 30–80k tokens, median 38k, against this constant's 50k).
+const coldWrite = 1.25
 
 // effPrice is the price a pick compares at: its list price, plus the prefix
 // write when the route is cold. In the same per-million terms as Price.

@@ -2,6 +2,7 @@ package router
 
 import (
 	"bytes"
+	"encoding/json"
 	"fmt"
 	"io"
 	"net/http"
@@ -261,6 +262,51 @@ func TestDispatchRefusesASecondSeparatorAndAPrintBundle(t *testing.T) {
 	for _, bad := range []string{"--", "-cp", "-pc"} {
 		if Main([]string{"dispatch", "x", "--", "--tools", "Read", bad}, strings.NewReader(""), io.Discard, io.Discard) != 2 {
 			t.Errorf("%q after -- must be refused", bad)
+		}
+	}
+}
+
+func TestDecideKeepsTheLegacyPickAndRecordsNoShadow(t *testing.T) {
+	root := t.TempDir()
+	t.Setenv("CCMORPH_STATE_DIR", root)
+	t.Setenv("XDG_STATE_HOME", t.TempDir())
+	t.Setenv("MODEL_WINDOW_PROFILE_CONF", "")
+	t.Cleanup(func() { armLock(time.Time{}) })
+	conf := "type=apikey\nbase_url=http://127.0.0.1:9\nmodel=claude-sonnet-5-5\nenv.ANTHROPIC_DEFAULT_HAIKU_MODEL=claude-haiku-5-5\n"
+	if err := os.WriteFile(filepath.Join(root, "gw.conf"), []byte(conf), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	for range 40 {
+		ledgerAppend(Row{"model": "claude-haiku-5-5", "kind": "code", "tier": "mid", "accepted": true})
+		ledgerAppend(Row{"model": "claude-sonnet-5-5", "kind": "code", "tier": "mid", "accepted": false})
+	}
+	c, err := LoadConfig()
+	if err != nil {
+		t.Fatal(err)
+	}
+	c.Profiles = map[string]ProfileConfig{"gw": {Class: "free"}}
+	for _, deadline := range []time.Time{{}, time.Now().Add(16 * time.Second)} {
+		kept := 0
+		d, err := Decide(c, Request{Prompt: "fix the bug", Kind: "code", Tier: "mid", NoDecider: true, Deadline: deadline,
+			Keep: func(Option) bool { kept++; return true }})
+		if kept != 1 {
+			t.Errorf("one legacy candidate should reach Keep once, got %d calls", kept)
+		}
+		if err != nil || d.Pick == nil || d.Pick.Profile != "gw" || d.Pick.Model != "claude-sonnet-5-5" {
+			t.Fatalf("the legacy pick moved: %+v %v", d.Pick, err)
+		}
+		b, err := json.Marshal(d)
+		if err != nil || bytes.Contains(b, []byte(`"shadow"`)) {
+			t.Errorf("decision still records shadow or failed to encode: %s %v", b, err)
+		}
+		before := len(readRows(ledgerPath()))
+		reserve("route-x", d, "fix the bug", nil)
+		rows := readRows(ledgerPath())
+		if len(rows) != before+1 || rows[before]["id"] != "route-x" {
+			t.Fatal("missing reservation")
+		}
+		if _, ok := rows[before]["shadow"]; ok {
+			t.Errorf("reservation still records shadow: %v", rows[before])
 		}
 	}
 }

@@ -150,6 +150,13 @@ func weekVerdict(r *weekReport) (string, []string) {
 	}
 }
 
+func weekIssue910Disposition(decision string) string {
+	if decision == weekVerdictSwitch {
+		return "close"
+	}
+	return "leave_open"
+}
+
 // favourableWeek is a complete supplied snapshot that clears every gate with
 // a strict improvement on every tier; the scenario table breaks one gate at a
 // time and expects each break to change the decision.
@@ -293,6 +300,20 @@ func TestShadowWeekDecisionOnTheSyntheticSnapshot(t *testing.T) {
 	}
 }
 
+func TestShadowWeekIssue910ClosesOnlyOnSwitch(t *testing.T) {
+	winning := favourableWeek()
+	missing := emptyWeekReport("missing")
+	for _, tc := range []struct {
+		report *weekReport
+		want   string
+	}{{winning, "close"}, {missing, "leave_open"}} {
+		decision, _ := weekVerdict(tc.report)
+		if got := weekIssue910Disposition(decision); got != tc.want {
+			t.Errorf("%s: issue disposition = %q, want %q", decision, got, tc.want)
+		}
+	}
+}
+
 func TestShadowWeekVerdictFile(t *testing.T) {
 	b, err := os.ReadFile(filepath.Join("testdata", "shadow_week_verdict.json"))
 	if err != nil {
@@ -340,7 +361,7 @@ func TestShadowWeekVerdictFile(t *testing.T) {
 			t.Errorf("verdict reasons omit %q: %v", want, v.Why)
 		}
 	}
-	if v.Issue910 != "leave_open" {
+	if v.Issue910 != "leave_open" || v.Issue910 != weekIssue910Disposition(v.Decision) {
 		t.Errorf("#910 disposition is %q; the switch never ran, it stays open", v.Issue910)
 	}
 	if want := time.Unix(int64(shadowWeekStart), 0).UTC().Format(time.RFC3339); v.Week.Start != want {

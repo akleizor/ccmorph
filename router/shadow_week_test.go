@@ -9,7 +9,7 @@ package router
 // sanitized effective config and option/benchmark metadata, and writes a
 // report. Pre-window rows are training history only.
 //
-// The rules it holds to, matching router/bandit.go:
+// The rules it holds to, matching the historical shadow policy:
 //   - production evidence weights (acceptance 1.0 over the decider's 0.5;
 //     timeout/error/empty a strong fail; format and refusals and cancels
 //     count nothing; unsettled counts nothing);
