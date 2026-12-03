@@ -5,6 +5,13 @@
 > predecessor — so a reader following an old entry types the command that exists
 > today. The former spelling still dispatches, undocumented.
 
+## Unreleased
+
+### Fixed
+
+- A tier or helper mapping that names a model the route no longer serves is named before the session starts: the launch prints the conf key, the id, the conf to repair and the command that lists what is served. A provider login that drops model levels (Antigravity serving only some `-high`/`-xhigh` levels, say) left `opus`, `sonnet` and their subagents answering `unknown provider for model` on first use; the session still starts, so the line is a warning rather than a refusal.
+- An explicit `ccmorph run <profile> --model <id>` on a provider profile is judged against the bridge's own listing like a gateway route's, so an id the bridge does not carry is refused with the served models before Claude Code opens, instead of failing as a 400 on the first message.
+
 ## v0.5.46 — 2026-12-01
 
 ### Fixed

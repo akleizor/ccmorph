@@ -431,6 +431,14 @@ the tier mean a model you chose on merit. Either way the alias, not just the
 picker row, resolves to it: helper calls and subagents follow, so a cross-family
 mapping answers from a different model than the row's name suggests.
 
+A launch whose route answers its listing names, before Claude Code starts, each
+mapping the listing does not carry — the conf key, the id, the conf to repair and
+the command that lists what is served. The session still starts; the line is
+there because a subagent or `/model` on that tier would otherwise answer the
+gateway's error on first use. The same listing refuses an explicit
+`ccmorph run <profile> --model <id>` a provider bridge does not carry, before the
+session opens.
+
 A mapping does **not** grant the 1M window. For a `claude-*` id the window comes
 from the id itself, and ccmorph adds the `[1m]` suffix only to an explicit launch
 target — never to a tier alias — so a mapped `opus` still runs at 200,000. For 1M,

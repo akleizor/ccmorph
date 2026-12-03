@@ -5,6 +5,7 @@ import (
 
 	"github.com/akleizor/ccmorph/ctxwindow"
 	"github.com/akleizor/ccmorph/profile"
+	"github.com/akleizor/ccmorph/util/modelid"
 )
 
 // ModelOrigin says where a profile's shown model came from; source is the
@@ -84,6 +85,63 @@ func ExclusionsFix(name, conf string) string {
 // ExclusionsRefusal is the launch's refusal for that state, and doctor's row.
 func ExclusionsRefusal(name, conf string) string {
 	return "no cached or served picker models remain after excluded_models, which removes every model this gateway serves; " + ExclusionsFix(name, conf)
+}
+
+// UnservedMapping is one env mapping in a profile's conf whose value names a
+// concrete model id the route's listing does not carry: the conf env key and
+// the id it points at.
+type UnservedMapping struct {
+	Key, Model string
+}
+
+// mappingEnvKeys are the conf env keys that pin a model, in the order a person
+// meets them: the four tier defaults, then the small/fast helper and the main
+// model. modelid.TierEnvKey is the one spelling of the tier keys.
+func mappingEnvKeys() []string {
+	keys := make([]string, 0, len(modelid.TierWords)+2)
+	for _, tier := range modelid.TierWords {
+		keys = append(keys, modelid.TierEnvKey(tier))
+	}
+	return append(keys, "ANTHROPIC_SMALL_FAST_MODEL", "ANTHROPIC_MODEL")
+}
+
+// UnservedMappings reads a conf and returns every model mapping whose value is
+// a concrete id the listing does not serve, in mappingEnvKeys order. A value
+// that is empty, or that is still a tier word, is no mapping and is skipped;
+// the window marker is not part of the id a route serves. Nil when the conf
+// cannot be read, when the body is not a listing, or when the listing serves
+// nothing — a transient answer proves nothing, so it never names a defect.
+func UnservedMappings(conf, listing string) []UnservedMapping {
+	fields, err := readConf(conf)
+	if err != nil {
+		return nil
+	}
+	rows, ok := GwModels(conf, false, listing)
+	if !ok || len(rows) == 0 {
+		return nil
+	}
+	served := make(map[string]bool, len(rows))
+	for _, r := range rows {
+		served[modelid.TrimWindowMarker(r.ID)] = true
+	}
+	var out []UnservedMapping
+	for _, key := range mappingEnvKeys() {
+		v := strings.TrimSpace(fields["env."+key])
+		if v == "" || modelid.IsTier(modelid.TierWord(v)) {
+			continue
+		}
+		if !served[modelid.TrimWindowMarker(v)] {
+			out = append(out, UnservedMapping{Key: key, Model: v})
+		}
+	}
+	return out
+}
+
+// UnservedMappingNote is the launch's one line for such a mapping: what it
+// names, why it fails, and the one place to repair it.
+func UnservedMappingNote(name, conf string, m UnservedMapping) string {
+	return name + " maps env." + m.Key + "=" + m.Model + ", which this route does not serve; that tier fails when Claude Code uses it — set a served id on env." +
+		m.Key + " in " + conf + " (ccmorph models " + name + " lists what it serves)"
 }
 
 // NoUsableModelFix is the repair when the gateway's model list names no chat

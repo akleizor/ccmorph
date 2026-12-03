@@ -334,6 +334,19 @@ func (l *launcher) err(msg string) {
 	l.log("ERROR " + msg)
 }
 
+// noteUnservedMappings names, once per launch and before Claude starts, every
+// tier/helper mapping the route's live listing does not carry. A stale mapping
+// is no reason to refuse the session — its other tiers still work — but every
+// subagent or /model that uses that alias would answer the gateway's 400, so
+// the line is said before it does (util.UnservedMappings is the reader).
+func (l *launcher) noteUnservedMappings(name, listing string) {
+	for _, m := range util.UnservedMappings(l.conf(name), listing) {
+		note := util.UnservedMappingNote(name, l.conf(name), m)
+		fmt.Fprintf(os.Stderr, "%sccmorph:%s %s\n", l.yellow, l.reset, note)
+		l.log("WARN " + note)
+	}
+}
+
 // log is _ccm_log: best effort, 0600, rotated to its last 500 lines past 100KB.
 func (l *launcher) log(msg string) {
 	if l.logPath == "" {

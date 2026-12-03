@@ -534,12 +534,16 @@ func (l *launcher) runLaunch(p *launchPlan) (*relayNext, int) {
 		// A gateway that answers its listing knows what it serves. Refusing the
 		// request here keeps the failure before Claude opens, where the first
 		// message would otherwise fail with the gateway's own confusing words
-		// (#267). A --model given to `ccmorph run` is judged with or without
-		// --resume. `_ccm_launch -a ... --resume` is the relaunch entry point other
-		// tools call, whose unserved id still starts Claude Code, and an in-process
-		// hop already judged its model in cli/hop.go. A subcommand's --model belongs
-		// to claude's own verb, as does a printout's (#650).
-		if askedModel != "" && needsAdapter && opensSession && (resume == "" || native) {
+		// (#267). A provider route's bridge answers the same listing, so its
+		// explicit --model is judged the same way: the tier word resolves
+		// through the env, and a concrete id the bridge does not carry is a
+		// session that would 400 on its first message. A --model given to
+		// `ccmorph run` is judged with or without --resume. `_ccm_launch -a ...
+		// --resume` is the relaunch entry point other tools call, whose unserved
+		// id still starts Claude Code, and an in-process hop already judged its
+		// model in cli/hop.go. A subcommand's --model belongs to claude's own
+		// verb, as does a printout's (#650).
+		if askedModel != "" && (needsAdapter || isProvider) && opensSession && (resume == "" || native) {
 			if cf, ok := l.readQuiet(name); ok {
 				if listing, ok := l.listing(base, key); ok {
 					if msg, refuse := util.ServedRefusal(listing, askedModel, cf["model_map"], name); refuse {
@@ -554,6 +558,7 @@ func (l *launcher) runLaunch(p *launchPlan) (*relayNext, int) {
 		// so a dead endpoint cannot stall or refuse it (#650).
 		if opensSession {
 			if listing, ok := l.listing(base, key); ok {
+				l.noteUnservedMappings(name, listing)
 				if unsized, ok := try(l, "listing-has-unsized", func() bool { return util.ListingHasUnsized(l.conf(name), listing) }); !ok || unsized {
 					l.logInit()
 					// The sizing save waits on the profile lock, which a person at
