@@ -1592,7 +1592,16 @@ func monthRead(key string, maintain bool, usageDir string, today, monthStart, to
 	// same instant handed to the compactor above: a day this read calls open is
 	// a day the walk will not fold, whatever the local calendar says.
 	openFrom := paths.UsageOpenFrom(today)
-	monthUnix, todayUnix := monthStart.Unix(), todayStart.Unix()
+	// The month's floor is the day its window opens, in the same UTC day names
+	// the walk uses (#804): a zone east of UTC starts its local month on an
+	// instant named by the previous UTC day, and a reader that walks that day's
+	// folder must count what it finds there — an opened day that answers zero
+	// is exactly the empty-month lie the day walk exists to prevent. The floor
+	// is therefore the UTC start of `first`'s day, never the local instant
+	// that named it.
+	firstDay := monthStart.UTC()
+	monthUnix := time.Date(firstDay.Year(), firstDay.Month(), firstDay.Day(), 0, 0, 0, 0, time.UTC).Unix()
+	todayUnix := todayStart.Unix()
 
 	// The memo check decodes no row and sweeps nothing it may not need: the
 	// flat receipts' states are sampled first, then the day folders are listed
