@@ -1,0 +1,39 @@
+{
+  "issue": 945,
+  "decided": "2026-12-03",
+  "decision": "blocked",
+  "why": [
+    "the owner's sanitized ledger/config export for the window never arrived on the issue, and no real router home was read: acquisition of the judged week is missing, and missing or partial acquisition is blocked, not remove",
+    "the only snapshot the rule has been run against in this branch is the synthetic fixture under router/testdata/, which is not real-week evidence and must not carry a switch or remove verdict"
+  ],
+  "week": {
+    "start": "2026-11-26T00:00:00Z",
+    "end": "2026-12-03T00:00:00Z"
+  },
+  "issue_910_disposition": "leave_open",
+  "decision_rule": {
+    "per_tier_all_required": true,
+    "paired_coverage_min": 0.5,
+    "paired_weight_min": 20,
+    "strong_units_min": 5,
+    "strong_peer_units_min": 5,
+    "pass_rate_drop_max": 0,
+    "strong_only_pass_rate_drop_max": 0,
+    "cost_per_pass_must_be": "non-increasing under the adverse cold bound (real warm, shadow cold)",
+    "mean_regret_under_bound_max": 0,
+    "latency_margin_ms": 25,
+    "hook_budget_ms": 16000,
+    "switch_needs": "every tier passes and at least one strictly improves",
+    "complete_snapshot_missing_a_measurement": "the tier fails its gate",
+    "missing_or_partial_acquisition": "blocked"
+  },
+  "run": {
+    "report": "go test ./router -run '^TestShadowWeek' -count=1",
+    "paired_latency": "CCMORPH_SHADOW_WEEK_BENCH_OUT=<path> go test ./router -run '^TestShadowWeekPairedBenchmarkOptIn$' -count=1",
+    "real_snapshot": "CCMORPH_SHADOW_WEEK_LEDGER=<ledger> CCMORPH_SHADOW_WEEK_CONFIG=<config> CCMORPH_SHADOW_WEEK_INPUTS=<inputs> go test ./router -run '^TestShadowWeekOptInRealPaths$' -count=1"
+  },
+  "synthetic_fixture": {
+    "decision": "remove",
+    "note": "the rule applied to the synthetic fixture, recorded only to show the gates fire on thin evidence; step 3 is not judged on synthetic or day-zero numbers"
+  }
+}

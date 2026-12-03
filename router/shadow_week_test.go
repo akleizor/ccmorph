@@ -182,15 +182,19 @@ type weekTierExplore struct {
 }
 
 type weekTierRegret struct {
-	Status      string  `json:"status"`
-	Reason      string  `json:"reason,omitempty"`
-	PairedRows  int     `json:"paired_rows"`
-	Scoreable   int     `json:"scoreable"`
-	MeanGap     float64 `json:"mean_gap_dollars_per_pass"`
-	Zero        int     `json:"zero_agreement"`
-	Positive    int     `json:"positive"`
-	Negative    int     `json:"negative"`
-	Unscoreable struct {
+	Status     string  `json:"status"`
+	Reason     string  `json:"reason,omitempty"`
+	PairedRows int     `json:"paired_rows"`
+	Scoreable  int     `json:"scoreable"`
+	MeanGap    float64 `json:"mean_gap_dollars_per_pass"`
+	// MeanGapBound is the same mean with the adverse cold bound: the real arm
+	// warm, the shadow arm charged the cold prefix. This is what the decision
+	// rule judges; agreement still scores exactly zero.
+	MeanGapBound float64 `json:"mean_gap_dollars_per_pass_real_warm_shadow_cold"`
+	Zero         int     `json:"zero_agreement"`
+	Positive     int     `json:"positive"`
+	Negative     int     `json:"negative"`
+	Unscoreable  struct {
 		UnknownPrice   int `json:"unknown_price"`
 		UnknownClass   int `json:"unknown_class"`
 		UntimedArms    int `json:"untimed"`
@@ -578,6 +582,13 @@ func shadowWeekReport(rows []Row, in weekInputs) *weekReport {
 					gap = 0 // the same pick is exactly zero by definition
 				}
 				reg.MeanGap += gap
+				// The decision rule's adverse bound: real warm, shadow cold.
+				ssCold := in.estimateSide(p.shadow.Profile, p.shadow.Model, p.kind, p.tier, sAll, sDur, true)
+				gapBound := (ssCold.Dollars+ssCold.Minutes*tv)/ssCold.P - (realEst.Dollars+realEst.Minutes*tv)/realEst.P
+				if agree {
+					gapBound = 0
+				}
+				reg.MeanGapBound += gapBound
 				switch {
 				case gap == 0:
 					reg.Zero++
@@ -675,6 +686,7 @@ func shadowWeekReport(rows []Row, in weekInputs) *weekReport {
 			reg.Status = "measured"
 			reg.Reason = ""
 			reg.MeanGap /= float64(reg.Scoreable)
+			reg.MeanGapBound /= float64(reg.Scoreable)
 		} else if reg.PairedRows > 0 {
 			reg.Reason = "no paired scoreable rows"
 		}
@@ -754,6 +766,7 @@ func roundWeek(r *weekReport) *weekReport {
 		}
 		r.Explore[tier].Share = f(r.Explore[tier].Share)
 		r.Regret[tier].MeanGap = f(r.Regret[tier].MeanGap)
+		r.Regret[tier].MeanGapBound = f(r.Regret[tier].MeanGapBound)
 	}
 	return r
 }
@@ -891,6 +904,9 @@ func TestShadowWeekOptInRealPaths(t *testing.T) {
 	if _, err := os.ReadFile(conf); err != nil {
 		t.Fatal(err) // the sanitized config must at least exist beside the ledger
 	}
-	out, _ := json.MarshalIndent(shadowWeekReport(rows, in), "", "  ")
+	rep := shadowWeekReport(rows, in)
+	out, _ := json.MarshalIndent(rep, "", "  ")
 	t.Log("\n" + string(out))
+	decision, notes := weekVerdict(rep)
+	t.Logf("decision: %s %v", decision, notes) // the rule applied to the supplied snapshot
 }
