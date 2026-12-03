@@ -791,16 +791,9 @@ def test_quota_never_waits_on_a_fifo_in_a_closed_day(tmp_path):
     day = day_date.strftime("%Y-%m-%d")
     folder = store / day
     folder.mkdir(parents=True)
-    # The stamp must land inside the window the reader opens, not merely under
-    # a day named inside it: quota steps the month from a local midnight as an
-    # instant, so east of UTC that instant begins the first named day partway
-    # through its UTC date, and an early-UTC stamp of that day is outside the
-    # month this branch pins. 23:30Z is after every such instant a zone can
-    # mint for that day, and no zone's window ends before it on a day this far
-    # from today.
     (folder / "row.json").write_text(json.dumps({
         "schema": 1, "response_id": "r", "turn_id": "t",
-        "timestamp": f"{day}T23:30:00Z", "profile": "ledger", "complete": True,
+        "timestamp": f"{day}T09:00:00Z", "profile": "ledger", "complete": True,
         "usage": {"input_tokens": 10, "cost": 0.01}}))
     os.mkfifo(folder / "unusable.json", 0o600)
     env = {**os.environ, "XDG_STATE_HOME": str(tmp_path)}

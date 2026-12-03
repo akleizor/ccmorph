@@ -268,26 +268,20 @@ var claudeStatusRE = regexp.MustCompile(`"loggedIn":\s*(true|false)`)
 // child owns the wait and a terminal sends it the signals too — so the child
 // exits, the caller's failure path runs, and Ctrl-C cancels setup as the help
 // promises instead of leaving a half-made profile and its lock behind (GH-837).
-func handSignInSignals(start func() (*os.Process, error)) (release func(), err error) {
+func handSignInSignals(child *os.Process) (release func()) {
 	sigs := make(chan os.Signal, 1)
-	// Catch cancellation before the child can run. A signal arriving during
-	// Start stays queued until we have the process to forward it to.
 	signal.Notify(sigs, syscall.SIGHUP, syscall.SIGTERM, syscall.SIGINT)
-	release = func() {
+	go func() {
+		for s := range sigs {
+			if sig, ok := s.(syscall.Signal); ok {
+				_ = child.Signal(sig) // the child may already be gone
+			}
+		}
+	}()
+	return func() {
 		signal.Stop(sigs) // returns once no more signals can arrive
 		close(sigs)
 	}
-	child, err := start()
-	if err != nil {
-		release()
-		return nil, err
-	}
-	go func() {
-		for s := range sigs {
-			_ = child.Signal(s) // the child may already be gone
-		}
-	}()
-	return release, nil
 }
 
 // subBrowserLogin runs Claude Code's browser sign-in against the profile's
@@ -298,15 +292,12 @@ func (l *launcher) subBrowserLogin(name string) (string, bool) {
 	fmt.Println(l.dim + "Opening your browser to sign in — Ctrl-C to cancel." + l.reset)
 	login := l.claudeAuth(dir, "login")
 	login.Stdin, login.Stdout, login.Stderr = os.Stdin, os.Stdout, os.Stderr
-	release, err := handSignInSignals(func() (*os.Process, error) {
-		err := login.Start()
-		return login.Process, err
-	})
-	if err != nil {
+	if login.Start() != nil {
 		l.err("login failed")
 		return "", false
 	}
-	err = login.Wait()
+	release := handSignInSignals(login.Process)
+	err := login.Wait()
 	release()
 	if err != nil {
 		l.err("login failed")

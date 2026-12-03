@@ -1467,13 +1467,8 @@ class AdapterTest(unittest.TestCase):
         # endpoint address directly instead.
         finder = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
         try:
-            try:
-                finder.connect(("10.255.255.255", 1))   # picks the route; sends nothing
-                lan = finder.getsockname()[0]
-            except OSError:
-                # A runner with no route at all cannot pick an address; that is
-                # the no-second-address case below, answered by the kernel.
-                self.skipTest("this runner has no network route to pick an address from")
+            finder.connect(("10.255.255.255", 1))   # picks the route; sends nothing
+            lan = finder.getsockname()[0]
         finally:
             finder.close()
         if lan in ("0.0.0.0", "127.0.0.1"):

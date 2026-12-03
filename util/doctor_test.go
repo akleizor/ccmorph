@@ -192,11 +192,7 @@ func TestRunningAdapterReadsPastACallerWidthLimit(t *testing.T) {
 	long := filepath.Join(t.TempDir(), strings.Repeat("d", 70), "ccmorph-core")
 	cmd := holdProc(t, os.Args[0], BridgeFiles(t.TempDir(), "p")[2], long, "adapter", profile)
 	want := fmt.Sprintf("%d\t%d:shim", cmd.Process.Pid, cmd.Process.Pid)
-	// Exercise the real width-sensitive ps fallback without testing how fast
-	// it can scan the host. The deadline has its own stalled-ps test below.
-	ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
-	defer cancel()
-	if got := adapterSession(psProcessTable(ctx), profile); got != want {
+	if got := runningAdapter(profile); got != want {
 		t.Fatalf("got %q, want %q", got, want)
 	}
 }

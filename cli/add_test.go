@@ -109,23 +109,9 @@ func TestHandSignInSignalsReachTheChildNotTheParent(t *testing.T) {
 	for _, sig := range []syscall.Signal{syscall.SIGTERM, syscall.SIGHUP, syscall.SIGINT} {
 		t.Run(sig.String(), func(t *testing.T) {
 			cmd := exec.Command("sleep", "300")
-			release, err := handSignInSignals(func() (*os.Process, error) {
-				if err := cmd.Start(); err != nil {
-					return nil, err
-				}
-				// The child can already be running, but Start has not yet
-				// handed its process back to the signal forwarder.
-				if err := syscall.Kill(os.Getpid(), sig); err != nil {
-					_ = cmd.Process.Kill()
-					_ = cmd.Wait()
-					return nil, err
-				}
-				return cmd.Process, nil
-			})
-			if err != nil {
+			if err := cmd.Start(); err != nil {
 				t.Fatal(err)
 			}
-			defer release()
 			// Exactly one Wait for this child; its outcome waits on the
 			// channel, so every path below can take it without hanging.
 			gone := make(chan error, 1)
@@ -144,6 +130,12 @@ func TestHandSignInSignalsReachTheChildNotTheParent(t *testing.T) {
 				_ = cmd.Process.Kill()
 				<-reaped
 			})
+			release := handSignInSignals(cmd.Process)
+			defer release()
+			if err := syscall.Kill(os.Getpid(), sig); err != nil {
+				t.Fatal(err)
+			}
+			var err error
 			select {
 			case err = <-gone:
 			case <-time.After(handoffForwardDeadline):

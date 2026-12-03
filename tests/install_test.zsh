@@ -67,10 +67,7 @@ if [[ -z "${CCMORPH_INSTALL_SHARD:-}" ]] && (( ${CCMORPH_INSTALL_JOBS:-$_jobs_de
     _load[$_best]=$(( ${_load[$_best]:-0} + _unit_cost[$_u] ))
     _deal[$_best]="${_deal[$_best]:-}$_u "
   done
-  # Honour TMPDIR so a host with a read-only /tmp can run the suite at all,
-  # and refuse at the door rather than hand every shard an empty root.
-  _run=$(mktemp -d "${TMPDIR:-/tmp}/ccmorph-install-shard.XXXXXX") ||
-    { print -u2 -- "install tests: cannot mktemp under ${TMPDIR:-/tmp} — a writable TMPDIR is required"; exit 1; }
+  _run=$(mktemp -d /tmp/ccmorph-install-shard.XXXXXX)
   trap 'rm -rf "$_run"' EXIT
   for (( _s = 0; _s < _jobs; _s++ )); do
     CCMORPH_INSTALL_SHARD="$_s" CCMORPH_INSTALL_RUN_DIR="$_run" \
@@ -98,10 +95,7 @@ if [[ -z "${CCMORPH_INSTALL_SHARD:-}" ]] && (( ${CCMORPH_INSTALL_JOBS:-$_jobs_de
 fi
 typeset -ga _mine=(${=CCMORPH_INSTALL_UNITS:-})
 
-# Refuse at the door, like the shard root above: an empty TMP turns every case
-# path into an absolute /..., so one mktemp must never reach the cases.
-TMP=$(mktemp -d "${TMPDIR:-/tmp}/ccmorph-install-test.XXXXXX") ||
-  { print -u2 -- "install tests: cannot mktemp under ${TMPDIR:-/tmp} — a writable TMPDIR is required"; exit 1; }
+TMP=$(mktemp -d /tmp/ccmorph-install-test.XXXXXX)
 trap 'rm -rf "$TMP"' EXIT
 
 passed=0; failed=0
