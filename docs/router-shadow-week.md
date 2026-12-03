@@ -65,13 +65,26 @@ samples keyed `size/tier/mode`; `"acquisition": "supplied"`.
 ## The decision rule
 
 `switch` needs **every** tier to pass **every** gate and at least one tier to
-strictly improve. A gate is: paired coverage ≥ 50 %; ≥ 20 paired weight units
-with ≥ 5 strong real and ≥ 5 strong peer units; no weighted or strong-only
-pass-rate drop; cost per passed task non-increasing under the adverse cold
-bound; nonpositive mean bound-regret; p95 ≤ no-shadow p95 + 25 ms on every
-fixture size and under the 16 s hook budget. A complete supplied snapshot with
+strictly improve — and a strict improvement means better pass rate or cheaper
+cost per passed task **and** negative bound regret: a rate tick paid for by
+zero-or-worse regret proves nothing. A gate is: paired coverage ≥ 50 %; ≥ 20
+paired weight units with ≥ 5 strong units on the paired set; no weighted or
+strong-only pass-rate drop (both sides share one route set — a strong row
+whose shadow arm lacks strong as-of history counts toward neither rate); cost
+per passed task non-increasing under the adverse cold bound; nonpositive mean
+bound-regret; p95 ≤ no-shadow p95 + 25 ms on every fixture size and under the
+16 s hook budget, from **equal-count** paired samples (unequal counts are
+unavailable, never a measured pair). Money is measured at the supplied
+router config's `time_value` when it states one; an unreadable config or a
+nonpositive value is an error. Training is strict as-of: a verdict is usable
+only from its settle time and an acceptance only from an `accepted_at` after
+the reservation — rows without those stamps train nothing — and edge/proxy
+rows, attribution-only, never train an arm. A complete supplied snapshot with
 a failed gate — including a measurement that could not be made — is `remove`.
-Missing or partial acquisition is **`blocked`, not `remove`**.
+Missing or partial acquisition is **`blocked`, not `remove`**, and the
+opt-in runner classifies acquisition from what actually arrived: an empty
+ledger or an inputs file without option metadata is missing; dropped malformed
+lines make it partial.
 
 ## The verdict as of 2026-12-03
 

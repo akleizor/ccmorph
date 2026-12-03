@@ -35,5 +35,10 @@
   "synthetic_fixture": {
     "decision": "remove",
     "note": "the rule applied to the synthetic fixture, recorded only to show the gates fire on thin evidence; step 3 is not judged on synthetic or day-zero numbers"
+  },
+  "checked": {
+    "for_the_window_export_on": "2026-12-03",
+    "where": "issue #945 re-checked the same day: the owner's posts carry the day-zero benchmark only; no window export exists",
+    "blocked_means_in_runtime": "production is unchanged while blocked — Decide still makes the legacy pick and records the shadow beside it, implemented and pinned by TestShadowWeekSeamDefaultIsProductionShadow and router/shadow_week_branch_test.go; no switch or removal ships without a supplied complete snapshot"
   }
 }

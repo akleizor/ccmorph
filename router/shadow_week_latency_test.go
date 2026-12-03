@@ -31,6 +31,7 @@ func shadowWeekHome(t *testing.T) (state string) {
 	state, xdg := t.TempDir(), t.TempDir()
 	t.Setenv("CCMORPH_STATE_DIR", state)
 	t.Setenv("XDG_STATE_HOME", xdg)
+	t.Setenv("MODEL_WINDOW_PROFILE_CONF", "") // an operator's conf redirect must not reach the fixture
 	conf := "type=apikey\nbase_url=http://127.0.0.1:9\nmodel=terra-mid\n" +
 		"env.ANTHROPIC_DEFAULT_HAIKU_MODEL=qwen-small\nenv.ANTHROPIC_DEFAULT_OPUS_MODEL=opus-top\n"
 	if err := os.WriteFile(filepath.Join(state, "gw.conf"), []byte(conf), 0o600); err != nil {
@@ -114,23 +115,32 @@ func TestShadowWeekPairedBenchmarkOptIn(t *testing.T) {
 	if out == "" {
 		t.Skip("set CCMORPH_SHADOW_WEEK_BENCH_OUT to a path to run 60 paired Decide runs per tier and emit the report's latency samples")
 	}
-	state := shadowWeekHome(t)
+	shadowWeekHome(t)
 	c := shadowWeekConfig()
+	if _, err := os.Stat(ledgerPath()); err != nil {
+		t.Fatalf("the fixture ledger is not where the router reads it (%s): %v", ledgerPath(), err)
+	}
 	old := decideShadow
 	defer func() { decideShadow = old }()
-	sizes := map[string]func(){
-		"regular": func() {},
-		"scaled": func() { // a ledger one order bigger: the shadow's cost grows with it
+	// Ordered, not a map: regular runs on the small ledger first, then the
+	// scaled pass grows the very ledger the router reads, so "regular" can
+	// never measure the grown file.
+	sizes := []struct {
+		name string
+		grow func()
+	}{
+		{"regular", func() {}},
+		{"scaled", func() { // a ledger one order bigger: the shadow's cost grows with it
 			for i := range 3000 {
 				ledgerAppend(Row{"model": "terra-mid", "kind": "code", "tier": "mid", "ts": 2000.0 + float64(i),
 					"accepted": true, "accepted_at": 2001.0 + float64(i), "finished": 2060.0 + float64(i)})
 			}
-		},
+		}},
 	}
 	report := map[string]map[string]map[string][]float64{}
-	for size, grow := range sizes {
-		grow()
-		report[size] = map[string]map[string][]float64{}
+	for _, sz := range sizes {
+		sz.grow()
+		report[sz.name] = map[string]map[string][]float64{}
 		for _, tier := range Tiers {
 			samples := map[string][]float64{modeWithShadow: {}, modeNoShadow: {}}
 			for i := range 60 { // alternating: the same inputs, each mode, back to back
@@ -140,10 +150,10 @@ func TestShadowWeekPairedBenchmarkOptIn(t *testing.T) {
 				dWithout := timeDecide(c, req)
 				decideShadow = old
 				if dWith.pick != dWithout.pick {
-					t.Fatalf("%s/%s/%d: paired runs picked %s and %s", size, tier, i, dWith.pick, dWithout.pick)
+					t.Fatalf("%s/%s/%d: paired runs picked %s and %s", sz.name, tier, i, dWith.pick, dWithout.pick)
 				}
 				if dWith.shadow == nil || dWithout.shadow != nil {
-					t.Fatalf("%s/%s/%d: the modes were not the modes: shadow %+v/%v", size, tier, i, dWith.shadow, dWithout.shadow)
+					t.Fatalf("%s/%s/%d: the modes were not the modes: shadow %+v/%v", sz.name, tier, i, dWith.shadow, dWithout.shadow)
 				}
 				samples[modeWithShadow] = append(samples[modeWithShadow], dWith.ms)
 				samples[modeNoShadow] = append(samples[modeNoShadow], dWithout.ms)
@@ -151,13 +161,16 @@ func TestShadowWeekPairedBenchmarkOptIn(t *testing.T) {
 			for _, name := range []string{modeWithShadow, modeNoShadow} {
 				for _, ms := range samples[name] {
 					if ms <= 0 {
-						t.Fatalf("%s/%s/%s: a Decide run timed at %v ms", size, tier, name, ms)
+						t.Fatalf("%s/%s/%s: a Decide run timed at %v ms", sz.name, tier, name, ms)
 					}
 				}
 			}
-			report[size][tier] = samples
+			if len(samples[modeWithShadow]) != len(samples[modeNoShadow]) {
+				t.Fatalf("%s/%s: modes ran %d and %d runs — not paired", sz.name, tier,
+					len(samples[modeWithShadow]), len(samples[modeNoShadow]))
+			}
+			report[sz.name][tier] = samples
 		}
-		_ = os.Remove(filepath.Join(state, "router", "ledger.jsonl")) // reset for the next size
 	}
 	b, err := json.MarshalIndent(report, "", "  ")
 	if err != nil {
@@ -189,6 +202,7 @@ func BenchmarkShadowWeekDecide(b *testing.B) {
 	state := b.TempDir()
 	b.Setenv("CCMORPH_STATE_DIR", state)
 	b.Setenv("XDG_STATE_HOME", b.TempDir())
+	b.Setenv("MODEL_WINDOW_PROFILE_CONF", "") // an operator's conf redirect must not reach the fixture
 	if err := os.WriteFile(filepath.Join(state, "gw.conf"),
 		[]byte("type=apikey\nbase_url=http://127.0.0.1:9\nmodel=terra-mid\nenv.ANTHROPIC_DEFAULT_HAIKU_MODEL=qwen-small\nenv.ANTHROPIC_DEFAULT_OPUS_MODEL=opus-top\n"), 0o600); err != nil {
 		b.Fatal(err)

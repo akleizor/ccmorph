@@ -56,15 +56,15 @@
       },
       "shadow_estimated": {
         "rows": 8,
-        "passes": 5.633193,
+        "passes": 5.694737,
         "weight": 6.5,
-        "rate": 0.866645
+        "rate": 0.876113
       },
       "strong_only_real": {
-        "rows": 5,
-        "passes": 4,
-        "weight": 5,
-        "rate": 0.8
+        "rows": 4,
+        "passes": 3,
+        "weight": 4,
+        "rate": 0.75
       },
       "strong_only_shadow": {
         "rows": 4,
@@ -103,10 +103,10 @@
         "rate": 1
       },
       "strong_only_real": {
-        "rows": 4,
-        "passes": 2,
-        "weight": 4,
-        "rate": 0.5
+        "rows": 1,
+        "passes": 1,
+        "weight": 1,
+        "rate": 1
       },
       "strong_only_shadow": {
         "rows": 1,
@@ -176,88 +176,88 @@
         "real": {
           "status": "measured",
           "call_dollars": 1.5,
-          "time_dollars": 3.299364,
-          "dollars": 4.799364,
-          "minutes": 65.987275,
-          "expected_passes": 5.356361,
-          "dollars_per_pass": 0.896012,
-          "dollars_per_minute": 0.072732
+          "time_dollars": 3.372551,
+          "dollars": 4.872551,
+          "minutes": 67.451025,
+          "expected_passes": 5.45209,
+          "dollars_per_pass": 0.893703,
+          "dollars_per_minute": 0.072238
         },
         "shadow": {
           "status": "measured",
           "call_dollars": 1,
-          "time_dollars": 3.028221,
-          "dollars": 4.028221,
-          "minutes": 60.564428,
-          "expected_passes": 5.361625,
-          "dollars_per_pass": 0.751306,
-          "dollars_per_minute": 0.066511
+          "time_dollars": 3.060644,
+          "dollars": 4.060644,
+          "minutes": 61.212887,
+          "expected_passes": 5.382237,
+          "dollars_per_pass": 0.754453,
+          "dollars_per_minute": 0.066336
         }
       },
       "sensitivity_both_cold_1_25x_call": {
         "real": {
           "status": "measured",
           "call_dollars": 3.375,
-          "time_dollars": 3.299364,
-          "dollars": 6.674364,
-          "minutes": 65.987275,
-          "expected_passes": 5.356361,
-          "dollars_per_pass": 1.246063,
-          "dollars_per_minute": 0.101146
+          "time_dollars": 3.372551,
+          "dollars": 6.747551,
+          "minutes": 67.451025,
+          "expected_passes": 5.45209,
+          "dollars_per_pass": 1.237608,
+          "dollars_per_minute": 0.100036
         },
         "shadow": {
           "status": "measured",
           "call_dollars": 2.25,
-          "time_dollars": 3.028221,
-          "dollars": 5.278221,
-          "minutes": 60.564428,
-          "expected_passes": 5.361625,
-          "dollars_per_pass": 0.984444,
-          "dollars_per_minute": 0.087151
+          "time_dollars": 3.060644,
+          "dollars": 5.310644,
+          "minutes": 61.212887,
+          "expected_passes": 5.382237,
+          "dollars_per_pass": 0.986698,
+          "dollars_per_minute": 0.086757
         }
       },
       "bound_only_real_cold": {
         "real": {
           "status": "measured",
           "call_dollars": 3.375,
-          "time_dollars": 3.299364,
-          "dollars": 6.674364,
-          "minutes": 65.987275,
-          "expected_passes": 5.356361,
-          "dollars_per_pass": 1.246063,
-          "dollars_per_minute": 0.101146
+          "time_dollars": 3.372551,
+          "dollars": 6.747551,
+          "minutes": 67.451025,
+          "expected_passes": 5.45209,
+          "dollars_per_pass": 1.237608,
+          "dollars_per_minute": 0.100036
         },
         "shadow": {
           "status": "measured",
           "call_dollars": 1,
-          "time_dollars": 3.028221,
-          "dollars": 4.028221,
-          "minutes": 60.564428,
-          "expected_passes": 5.361625,
-          "dollars_per_pass": 0.751306,
-          "dollars_per_minute": 0.066511
+          "time_dollars": 3.060644,
+          "dollars": 4.060644,
+          "minutes": 61.212887,
+          "expected_passes": 5.382237,
+          "dollars_per_pass": 0.754453,
+          "dollars_per_minute": 0.066336
         }
       },
       "bound_only_shadow_cold": {
         "real": {
           "status": "measured",
           "call_dollars": 1.5,
-          "time_dollars": 3.299364,
-          "dollars": 4.799364,
-          "minutes": 65.987275,
-          "expected_passes": 5.356361,
-          "dollars_per_pass": 0.896012,
-          "dollars_per_minute": 0.072732
+          "time_dollars": 3.372551,
+          "dollars": 4.872551,
+          "minutes": 67.451025,
+          "expected_passes": 5.45209,
+          "dollars_per_pass": 0.893703,
+          "dollars_per_minute": 0.072238
         },
         "shadow": {
           "status": "measured",
           "call_dollars": 2.25,
-          "time_dollars": 3.028221,
-          "dollars": 5.278221,
-          "minutes": 60.564428,
-          "expected_passes": 5.361625,
-          "dollars_per_pass": 0.984444,
-          "dollars_per_minute": 0.087151
+          "time_dollars": 3.060644,
+          "dollars": 5.310644,
+          "minutes": 61.212887,
+          "expected_passes": 5.382237,
+          "dollars_per_pass": 0.986698,
+          "dollars_per_minute": 0.086757
         }
       },
       "observed_duration_baseline": {
@@ -558,8 +558,8 @@
       "status": "measured",
       "paired_rows": 8,
       "scoreable": 6,
-      "mean_gap_dollars_per_pass": -0.134853,
-      "mean_gap_dollars_per_pass_real_warm_shadow_cold": -0.030686,
+      "mean_gap_dollars_per_pass": -0.127574,
+      "mean_gap_dollars_per_pass_real_warm_shadow_cold": -0.023407,
       "zero_agreement": 2,
       "positive": 1,
       "negative": 3,

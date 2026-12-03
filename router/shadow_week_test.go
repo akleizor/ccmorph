@@ -28,6 +28,7 @@ package router
 
 import (
 	"encoding/json"
+	"fmt"
 	"math"
 	"os"
 	"path/filepath"
@@ -428,39 +429,39 @@ func shadowWeekReport(rows []Row, in weekInputs) *weekReport {
 		}
 		// Evidence and duration events come from every row usable as history
 		// — pre-week and in-week alike — never from refusals, cancels, or
-		// dry-run reservations, which ran nothing and earn nothing.
+		// dry-run reservations, which ran nothing and earn nothing; nor from
+		// edge/proxy rows, which are attribution only and cannot prove which
+		// model served them, so they train nothing either.
 		if strings.HasPrefix(p.id, "route-") {
 			p.dry = true
 		}
-		if p.b.Model != "" && p.b.Kind != "" && p.b.Tier != "" && !p.b.notTheModels() && !p.dry {
+		if p.b.Model != "" && p.b.Kind != "" && p.b.Tier != "" && !p.b.notTheModels() && !p.dry && !p.edge && !p.proxy {
 			a, kt := arm{p.b.Model, p.b.Kind, p.b.Tier}, [2]string{p.b.Kind, p.b.Tier}
-			settled := false
-			if p.b.Finished > *p.b.TS {
+			settled := p.b.Finished > *p.b.TS
+			if settled {
 				durEvents = append(durEvents, weekEvent{t: p.b.Finished, arm: a, kt: kt, mins: (p.b.Finished - *p.b.TS) / 60, dur: true})
-				settled = true
+			}
+			// An outcome trains nothing at a time the export cannot establish:
+			// a verdict's time is its settle time, and an acceptance is only
+			// usable from an accepted_at after the reservation. Missing or
+			// invalid stamps place no event, so a pick is never trained by a
+			// result that the export cannot show was available before it.
+			acceptedAt, atOK := 0.0, false
+			if p.b.Accepted != nil {
+				if v, ok := raw["accepted_at"].(float64); ok && v > *p.b.TS {
+					acceptedAt, atOK = v, true
+				}
 			}
 			base := p.b
 			base.Accepted = nil // the settle verdict before any acceptance overrides it
-			if pass, wgt, ok := base.evidence(); ok {
-				st := p.b.Finished
-				if !settled {
-					st = *p.b.TS
+			if pass, wgt, ok := base.evidence(); ok && settled {
+				addEvidence(p.b.Finished, a, kt, pass, wgt, true)
+				if atOK {
+					addEvidence(acceptedAt, a, kt, pass, wgt, false) // the replace: undo the verdict
+					addEvidence(acceptedAt, a, kt, *p.b.Accepted, acceptedWeight, true)
 				}
-				addEvidence(st, a, kt, pass, wgt, true)
-				if p.b.Accepted != nil {
-					at := *p.b.TS
-					if v, ok := raw["accepted_at"].(float64); ok && v > at {
-						at = v
-					}
-					addEvidence(at, a, kt, pass, wgt, false) // the replace: undo the verdict
-					addEvidence(at, a, kt, *p.b.Accepted, acceptedWeight, true)
-				}
-			} else if p.b.Accepted != nil {
-				at := *p.b.TS
-				if v, ok := raw["accepted_at"].(float64); ok && v > at {
-					at = v
-				}
-				addEvidence(at, a, kt, *p.b.Accepted, acceptedWeight, true)
+			} else if atOK {
+				addEvidence(acceptedAt, a, kt, *p.b.Accepted, acceptedWeight, true)
 			}
 		}
 		if ts < shadowWeekStart {
@@ -520,11 +521,6 @@ func shadowWeekReport(rows []Row, in weekInputs) *weekReport {
 			pass.RealAllSettled.Rows++
 			pass.RealAllSettled.Passes += evW * b2f(evPass)
 			pass.RealAllSettled.Weight += evW
-			if evW == 1.0 {
-				pass.StrongReal.Rows++
-				pass.StrongReal.Passes += b2f(evPass)
-				pass.StrongReal.Weight += 1
-			}
 		}
 		if evOK && p.shadow != nil {
 			sa := arm{p.shadow.Model, p.kind, p.tier}
@@ -540,10 +536,17 @@ func shadowWeekReport(rows []Row, in weekInputs) *weekReport {
 				pass.ShadowPaired.Passes += evW * sp
 				pass.ShadowPaired.Weight += evW
 				if evW == 1.0 {
+					// Both sides of the strong-only comparison move over the
+					// same routes: a strong row whose shadow arm has no
+					// strong as-of history contributes to neither rate, so
+					// the rates can never differ by coverage alone.
 					if sps, ok := earnedMean(sStrong, sa); ok {
 						pass.StrongShadow.Rows++
 						pass.StrongShadow.Passes += sps
 						pass.StrongShadow.Weight += 1
+						pass.StrongReal.Rows++
+						pass.StrongReal.Passes += b2f(evPass)
+						pass.StrongReal.Weight += 1
 					} else {
 						pass.Missing.StrongShadowNoEvidence++
 					}
@@ -704,8 +707,15 @@ func shadowWeekReport(rows []Row, in weekInputs) *weekReport {
 				lat.Sizes[sz] = weekLatencySize{Status: "unavailable", Reason: "no paired samples supplied for this tier"}
 				continue
 			}
+			if len(with) != len(without) {
+				// Paired means one run per side per round: unequal counts
+				// would compare two different p95s and label the result with
+				// the smaller sample count.
+				lat.Sizes[sz] = weekLatencySize{Status: "unavailable", Reason: "unpaired sample counts: the modes ran a different number of runs", Samples: min(len(with), len(without))}
+				continue
+			}
 			pw, pn := nearestRankP95(with), nearestRankP95(without)
-			lat.Sizes[sz] = weekLatencySize{Status: "measured", P95WithShadow: pw, P95WithoutShadow: pn, WithMinus: pw - pn, Samples: min(len(with), len(without))}
+			lat.Sizes[sz] = weekLatencySize{Status: "measured", P95WithShadow: pw, P95WithoutShadow: pn, WithMinus: pw - pn, Samples: len(with)}
 		}
 		if len(sizes) == 0 {
 			lat.Sizes["none"] = weekLatencySize{Status: "unavailable", Reason: "no timing samples supplied; that is missing input, not a zero cost"}
@@ -877,34 +887,107 @@ func TestShadowWeekEmptyLedgerReportsEveryTier(t *testing.T) {
 // export: CCMORPH_SHADOW_WEEK_LEDGER, _CONFIG and _INPUTS name copies of the
 // ledger, the sanitized effective router config and the option/benchmark
 // metadata. It prints the report; the branch gate never needs it (CI skips).
+// weekConfigTimeValue reads time_value from the sanitized router config. The
+// configured time value is what money must be measured at: both the cost per
+// pass and the regret estimator take it, and a supplied config's value
+// outranks the inputs file and the $0.05 default.
+func weekConfigTimeValue(path string) (float64, error) {
+	b, err := os.ReadFile(path)
+	if err != nil {
+		return 0, err
+	}
+	var c struct {
+		TimeValue *float64 `json:"time_value"`
+	}
+	if err := json.Unmarshal(b, &c); err != nil {
+		return 0, fmt.Errorf("the sanitized config beside the ledger is not readable JSON: %v", err)
+	}
+	if c.TimeValue == nil {
+		return 0, nil
+	}
+	if *c.TimeValue <= 0 || math.IsNaN(*c.TimeValue) || math.IsInf(*c.TimeValue, 0) {
+		return 0, fmt.Errorf("the config's time_value must be a positive dollars-per-minute, got %v", *c.TimeValue)
+	}
+	return *c.TimeValue, nil
+}
+
+// loadShadowWeekSnapshot builds the week report from supplied copies, and it
+// classifies acquisition from what actually arrived: an unreadable ledger or
+// inputs file is an error, an empty ledger or an inputs file without option
+// metadata is missing acquisition, and silently dropping malformed ledger
+// lines makes the snapshot partial. A claimed "supplied" never survives that
+// evidence — blocked, not remove, is the only route for incomplete data.
+func loadShadowWeekSnapshot(ledgerPath, confPath, inputsPath string) (*weekReport, error) {
+	lb, err := os.ReadFile(ledgerPath)
+	if err != nil {
+		return nil, fmt.Errorf("ledger: %v", err)
+	}
+	var rows []Row
+	malformed := 0
+	for _, line := range strings.Split(string(lb), "\n") {
+		if strings.TrimSpace(line) == "" {
+			continue
+		}
+		var r Row
+		if json.Unmarshal([]byte(line), &r) != nil {
+			malformed++
+			continue
+		}
+		rows = append(rows, r)
+	}
+	ib, err := os.ReadFile(inputsPath)
+	if err != nil {
+		return nil, fmt.Errorf("inputs: %v", err)
+	}
+	in := weekInputs{}
+	if err := json.Unmarshal(ib, &in); err != nil {
+		return nil, fmt.Errorf("inputs: %v", err)
+	}
+	tv, err := weekConfigTimeValue(confPath)
+	if err != nil {
+		return nil, fmt.Errorf("config: %v", err)
+	}
+	if tv > 0 {
+		in.TimeValue = tv // the configured time value, never the fallback, when the config states one
+	}
+	const rankMissing, rankPartial, rankSupplied = 0, 1, 2
+	rank := func(a string) int {
+		switch a {
+		case "supplied":
+			return rankSupplied
+		case "partial":
+			return rankPartial
+		default:
+			return rankMissing
+		}
+	}
+	claimed := rankSupplied
+	if in.Acquisition != "" {
+		claimed = rank(in.Acquisition)
+	}
+	got := rankSupplied
+	if len(rows) == 0 || len(in.Options) == 0 {
+		got = rankMissing // no rows or no priced option metadata: nothing of the week arrived
+	} else if malformed > 0 {
+		got = rankPartial // lines the export could not state are dropped, not forgiven
+	}
+	if got < claimed {
+		in.Acquisition = []string{"missing", "partial", "supplied"}[got]
+	} else if in.Acquisition == "" {
+		in.Acquisition = "supplied"
+	}
+	return shadowWeekReport(rows, in), nil
+}
+
 func TestShadowWeekOptInRealPaths(t *testing.T) {
 	led, conf, inputs := os.Getenv("CCMORPH_SHADOW_WEEK_LEDGER"), os.Getenv("CCMORPH_SHADOW_WEEK_CONFIG"), os.Getenv("CCMORPH_SHADOW_WEEK_INPUTS")
 	if led == "" || conf == "" || inputs == "" {
 		t.Skip("set CCMORPH_SHADOW_WEEK_LEDGER, _CONFIG and _INPUTS to supplied copies to run the week report")
 	}
-	var rows []Row
-	b, err := os.ReadFile(led)
+	rep, err := loadShadowWeekSnapshot(led, conf, inputs)
 	if err != nil {
 		t.Fatal(err)
 	}
-	for _, line := range strings.Split(string(b), "\n") {
-		var r Row
-		if strings.TrimSpace(line) != "" && json.Unmarshal([]byte(line), &r) == nil {
-			rows = append(rows, r)
-		}
-	}
-	ib, err := os.ReadFile(inputs)
-	if err != nil {
-		t.Fatal(err)
-	}
-	in := weekInputs{Acquisition: "supplied"}
-	if err := json.Unmarshal(ib, &in); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := os.ReadFile(conf); err != nil {
-		t.Fatal(err) // the sanitized config must at least exist beside the ledger
-	}
-	rep := shadowWeekReport(rows, in)
 	out, _ := json.MarshalIndent(rep, "", "  ")
 	t.Log("\n" + string(out))
 	decision, notes := weekVerdict(rep)

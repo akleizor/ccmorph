@@ -7,7 +7,10 @@ package router
 import (
 	"encoding/json"
 	"math"
+	"os"
+	"path/filepath"
 	"slices"
+	"strings"
 	"testing"
 )
 
@@ -190,8 +193,8 @@ func TestShadowWeekUsesProductionEvidenceOrderAndWeights(t *testing.T) {
 	if mid.Missing.Format != 1 || mid.Missing.Refused != 2 || mid.Missing.Unsettled != 1 {
 		t.Errorf("excluded rows mixed buckets: %+v", mid.Missing)
 	}
-	if mid.StrongReal.Rows != 2 || mid.StrongReal.Passes != 1 {
-		t.Errorf("strong-only real: %+v", mid.StrongReal)
+	if mid.StrongReal.Rows != 0 || mid.StrongShadow.Rows != 0 {
+		t.Errorf("strong-only rates are a paired comparison: rows with no shadow can earn neither side: %+v / %+v", mid.StrongReal, mid.StrongShadow)
 	}
 }
 
@@ -387,5 +390,211 @@ func TestShadowWeekReadsOldShadowRowsWithoutRewritingThem(t *testing.T) {
 		if string(b) != before[i] {
 			t.Fatalf("the report rewrote row %d: %s -> %s", i, before[i], b)
 		}
+	}
+}
+
+// An outcome trains nothing at a time the export cannot establish: a verdict
+// without a valid settle time, and an acceptance without a valid accepted_at,
+// place no event — the next pick may not be "trained" by a result whose
+// availability is unproven, and no duration is invented either.
+func TestShadowWeekEvidenceTrainsOnlyAtAKnownTime(t *testing.T) {
+	W := shadowWeekStart
+	rows := []Row{
+		weekRow("native-l1", W-50000, "code", "mid", "gw", "src", Row{"accepted": true}),    // no accepted_at: unproven time
+		weekRow("native-l2", W-40000, "code", "mid", "gw", "quiet", Row{"verdict": "pass"}), // no finish: unproven time
+		weekRow("native-p1", W+100, "code", "mid", "gw", "good", Row{
+			"accepted": true, "accepted_at": W + 110, "finished": W + 200,
+			"shadow": map[string]any{"profile": "gw", "model": "src"}}),
+		weekRow("native-p2", W+200, "code", "mid", "gw", "good", Row{
+			"accepted": true, "accepted_at": W + 210, "finished": W + 300,
+			"shadow": map[string]any{"profile": "gw", "model": "quiet"}}),
+	}
+	r := shadowWeekReport(rows, suppliedMeta())
+	mid := r.Pass["mid"]
+	if mid.Missing.ShadowNoEvidence != 2 {
+		t.Errorf("an outcome with no provable time trained the next pick: %+v", mid.Missing)
+	}
+	// A settled verdict is still usable: "bad" earns pre-week evidence at its
+	// finish times and the same pick's shadow arm now measures.
+	rows = append(rows, historyOf("bad", false, 2, 1, W-90000)...)
+	rows = append(rows, weekRow("native-p3", W+400, "code", "mid", "gw", "good", Row{
+		"accepted": true, "accepted_at": W + 410, "finished": W + 500,
+		"shadow": map[string]any{"profile": "gw", "model": "bad"}}))
+	r = shadowWeekReport(rows, suppliedMeta())
+	if mid2 := r.Pass["mid"]; mid2.PairedRows != 1 {
+		t.Errorf("a settled shadow arm stopped measuring: %+v", mid2)
+	}
+}
+
+// Edge and proxy rows are attribution only — they also train nothing: a row
+// that cannot prove which model served it must not make an arm look better
+// evidenced (or less exploratory) for the picks that follow.
+func TestShadowWeekEdgeAndProxyRowsTrainNothing(t *testing.T) {
+	W := shadowWeekStart
+	rows := []Row{
+		weekRow("native-e1", W-90000, "code", "mid", "gw", "src", Row{"accepted": true, "accepted_at": W - 89800, "finished": W - 89700, "edge": "claude"}),
+		weekRow("native-e2", W-80000, "code", "mid", "gw", "src", Row{"accepted": true, "accepted_at": W - 79800, "finished": W - 79700, "proxy": "agent"}),
+		weekRow("native-p1", W+100, "code", "mid", "gw", "good", Row{
+			"accepted": true, "accepted_at": W + 110, "finished": W + 200,
+			"shadow": map[string]any{"profile": "gw", "model": "src"}}),
+	}
+	r := shadowWeekReport(rows, suppliedMeta())
+	if mid := r.Pass["mid"]; mid.Missing.ShadowNoEvidence != 1 || mid.PairedRows != 0 {
+		t.Errorf("attribution-only rows earned a shadow arm: %+v", mid)
+	}
+	if e := r.Explore["mid"]; e.Status == "measured" && e.Exploring == 0 {
+		t.Error("the attribution-only pick matured past the exploration line")
+	}
+}
+
+// The strong-only comparison is one route set on both sides: a strong row
+// whose shadow arm lacks strong as-of history contributes to neither rate, so
+// the rates cannot differ by coverage alone.
+func TestShadowWeekStrongRatesShareOneRouteSet(t *testing.T) {
+	W := shadowWeekStart
+	rows := append(historyOf("good", true, 3, 1, W-90000), historyOf("later", true, 2, 0.5, W-80000)...)
+	rows = append(rows,
+		weekRow("native-s1", W+100, "code", "mid", "gw", "good", Row{
+			"accepted": true, "accepted_at": W + 110, "finished": W + 200,
+			"shadow": map[string]any{"profile": "gw", "model": "good"}}), // strong peer history
+		weekRow("native-s2", W+200, "code", "mid", "gw", "good", Row{
+			"accepted": true, "accepted_at": W + 210, "finished": W + 300,
+			"shadow": map[string]any{"profile": "gw", "model": "later"}})) // half-weight history only
+	r := shadowWeekReport(rows, suppliedMeta())
+	mid := r.Pass["mid"]
+	if mid.StrongReal.Rows != mid.StrongShadow.Rows || mid.StrongReal.Weight != mid.StrongShadow.Weight {
+		t.Errorf("the strong-only rates compare different route sets: real %+v shadow %+v", mid.StrongReal, mid.StrongShadow)
+	}
+	if mid.StrongReal.Rows != 1 || mid.Missing.StrongShadowNoEvidence != 1 {
+		t.Errorf("strong pairing misplaced rows: rows %d buckets %+v", mid.StrongReal.Rows, mid.Missing)
+	}
+}
+
+// Paired p95 means one run per side: unequal sample counts are unpaired and
+// never yield a measured pair labelled with the smaller count.
+func TestShadowWeekP95RequiresEqualSampleCounts(t *testing.T) {
+	in := suppliedMeta()
+	ladder := func(n int) []float64 {
+		s := make([]float64, n)
+		for i := range s {
+			s[i] = float64(i)
+		}
+		return s
+	}
+	in.Benchmarks = map[string]map[string]map[string][]float64{
+		"regular": {"mid": {modeWithShadow: ladder(20), modeNoShadow: ladder(20)}},
+		"scaled":  {"mid": {modeWithShadow: ladder(20), modeNoShadow: ladder(19)}},
+	}
+	r := shadowWeekReport([]Row{}, in)
+	lat := r.Latency["mid"].Sizes
+	if lat["regular"].Status != "measured" || lat["regular"].Samples != 20 {
+		t.Errorf("equal counts must measure: %+v", lat["regular"])
+	}
+	if lat["scaled"].Status == "measured" || !strings.Contains(lat["scaled"].Reason, "unpaired") {
+		t.Errorf("unequal counts measured anyway: %+v", lat["scaled"])
+	}
+}
+
+// The configured time value is the money measure: the sanitized config's
+// time_value feeds both the cost and the regret estimator, a config without
+// one falls back, and a malformed config or value is an error, not a shrug.
+func TestShadowWeekConfigTimeValueMovesTheMoney(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "config.json")
+	os.WriteFile(path, []byte(`{"time_value": 0.25}`), 0o600)
+	tv, err := weekConfigTimeValue(path)
+	if err != nil || tv != 0.25 {
+		t.Fatalf("configured time_value %v %v", tv, err)
+	}
+	os.WriteFile(path, []byte(`{}`), 0o600)
+	if tv, err := weekConfigTimeValue(path); err != nil || tv != 0 {
+		t.Fatalf("absent time_value %v %v", tv, err)
+	}
+	os.WriteFile(path, []byte(`{"time_value": -1}`), 0o600)
+	if _, err := weekConfigTimeValue(path); err == nil {
+		t.Fatal("a negative time_value passed")
+	}
+	os.WriteFile(path, []byte(`not json`), 0o600)
+	if _, err := weekConfigTimeValue(path); err == nil {
+		t.Fatal("an unreadable config passed")
+	}
+	// The report actually prices at it: a paid real side and a free shadow
+	// side, both timed, cost exactly minutes x time_value more under 0.25.
+	W := shadowWeekStart
+	rows := append(historyOf("priced", true, 3, 1, W-90000), historyOf("cheap", true, 3, 1, W-80000)...)
+	rows = append(rows, weekRow("native-t1", W+100, "code", "mid", "gw", "priced", Row{
+		"accepted": true, "accepted_at": W + 110, "finished": W + 400,
+		"shadow": map[string]any{"profile": "gw", "model": "cheap"}}))
+	dollars := func(value float64) float64 {
+		in := suppliedMeta()
+		in.TimeValue = value
+		rep := shadowWeekReport(rows, in)
+		return rep.Cost["mid"].Base.Shadow.Dollars // free money: all of it is time value
+	}
+	d1, d2 := dollars(0.05), dollars(0.25)
+	if d2 <= d1 || math.Abs(d2/d1-5) > 1e-6 {
+		t.Errorf("the time value did not move the cost: $%.6f at 0.05 vs $%.6f at 0.25", d1, d2)
+	}
+}
+
+// Acquisition is classified from what arrived, through the runner itself: an
+// empty ledger, an inputs file without option metadata, and dropped malformed
+// lines reach the verdict as missing or partial — never a silent "supplied",
+// and never a switch or a remove.
+func TestShadowWeekSnapshotAcquisitionIsWhatArrived(t *testing.T) {
+	W := shadowWeekStart
+	good, _ := json.Marshal(weekRow("native-g1", W+100, "code", "mid", "gw", "good", Row{
+		"accepted": true, "accepted_at": W + 110, "finished": W + 200}))
+	meta, _ := json.Marshal(suppliedMeta())
+	dir := t.TempDir()
+	write := func(name, body string) string {
+		p := filepath.Join(dir, name)
+		os.WriteFile(p, []byte(body), 0o600)
+		return p
+	}
+	conf := write("config.json", `{"time_value": 0.5}`)
+	for _, sc := range []struct {
+		name, ledger, inputs, want string
+		wantErr                    bool
+	}{
+		{"complete snapshot", string(good) + "\n", string(meta), "supplied", false},
+		{"empty ledger", "", string(meta), "missing", false},
+		{"inputs without options", string(good) + "\n", `{"acquisition": "supplied"}`, "missing", false},
+		{"malformed line dropped", string(good) + "\nnot json at all\n", string(meta), "partial", false},
+		{"unreadable ledger", string(good) + "\n", string(meta), "", true},
+	} {
+		t.Run(sc.name, func(t *testing.T) {
+			lp := write("ledger.jsonl", sc.ledger)
+			ip := write("inputs.json", sc.inputs)
+			if sc.wantErr {
+				os.Remove(lp)
+			}
+			rep, err := loadShadowWeekSnapshot(lp, conf, ip)
+			if sc.wantErr {
+				if err == nil {
+					t.Fatal("an unreadable ledger was forgiven")
+				}
+				return
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			if rep.Acquisition != sc.want {
+				t.Fatalf("acquisition %q, want %q", rep.Acquisition, sc.want)
+			}
+			decision, notes := weekVerdict(rep)
+			if sc.want == "supplied" {
+				if tv := rep.Cost["mid"].TimeValue; tv != 0.5 {
+					t.Fatalf("the runner priced at %.3f, not the config's 0.5 dollars per minute", tv)
+				}
+				if decision != "remove" { // thin evidence by gates, but a real decision
+					t.Fatalf("decision %s %v, want the gates' remove", decision, notes)
+				}
+				return
+			}
+			if decision != "blocked" {
+				t.Fatalf("incomplete acquisition (%s) decided %s %v, want blocked", sc.want, decision, notes)
+			}
+		})
 	}
 }

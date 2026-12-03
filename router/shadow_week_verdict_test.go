@@ -111,10 +111,14 @@ func weekTierGates(r *weekReport, tier string) (fails []string, strict bool) {
 			fails = append(fails, fmt.Sprintf("%s/%s: p95 %.0f ms reaches the %.0f ms hook budget", tier, sz, s.P95WithShadow, weekHookBudgetMS))
 		}
 	}
-	strict = pass.ShadowPaired.Rate > pass.RealPaired.Rate+weekVerdictEps ||
-		(bound.Real.Status == "measured" && bound.Shadow.Status == "measured" &&
-			bound.Shadow.DollarsPerPass < bound.Real.DollarsPerPass-weekVerdictEps) ||
-		(reg.Status == "measured" && reg.MeanGapBound < -weekVerdictEps)
+	// A strict improvement must pay on both axes: better pass rate or cheaper
+	// cost per passed task, and negative regret under the bound. A rate tick
+	// paid for by positive (or even exactly zero) mean regret is not proof.
+	betterPass := pass.ShadowPaired.Rate > pass.RealPaired.Rate+weekVerdictEps
+	betterCost := bound.Real.Status == "measured" && bound.Shadow.Status == "measured" &&
+		bound.Shadow.DollarsPerPass < bound.Real.DollarsPerPass-weekVerdictEps
+	betterRegret := reg.Status == "measured" && reg.MeanGapBound < -weekVerdictEps
+	strict = (betterPass || betterCost) && betterRegret
 	return fails, strict
 }
 
@@ -225,6 +229,9 @@ func TestShadowWeekDecisionRuleScenarios(t *testing.T) {
 		}, weekVerdictRemove},
 		{"a tier with no shadow picks cannot pass", func(r *weekReport) {
 			r.TierCounts["small"] = &weekTierCounts{WindowRows: 3, Execution: 3}
+		}, weekVerdictRemove},
+		{"pass-rate gain with zero regret is not a strict improvement", func(r *weekReport) {
+			setTier(r, func(r *weekReport, tier string) { r.Regret[tier].MeanGapBound = 0 })
 		}, weekVerdictRemove},
 		{"no tier strictly improved", func(r *weekReport) {
 			setTier(r, func(r *weekReport, tier string) {
