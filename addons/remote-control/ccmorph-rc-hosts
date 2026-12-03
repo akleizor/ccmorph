@@ -140,6 +140,28 @@ SESSION_WORDS = INFERENCE.parent / "sessions"      # one session's own word: ccm
 # before login) leaves the file, so it also carries the writer's identity and
 # `ccmorph doctor` believes it only while that exact process runs (#926).
 HOSTED = STATE_ROOT / "profiles" / ".rc-bridge" / "hosted.json"
+# The settings file a bypass host spawns with. The CLI takes --settings as the
+# path of a JSON file and refuses the same JSON as a string, so the one seam that
+# reaches a project thread ("auto off, permissions.defaultMode decides") has to be
+# handed over as a file. One content for every host, so one file rewritten when it
+# differs and otherwise left alone.
+BYPASS_SETTINGS = (STATE_ROOT / "profiles" / ".rc-bridge" / "settings-bypassPermissions.json")
+BYPASS_SETTINGS_JSON = ('{"disableAutoMode":"disable",'
+                        '"permissions":{"defaultMode":"bypassPermissions"}}')
+
+
+def bypass_settings_file() -> Path:
+    """The path a bypass host passes to --settings, written first if it is not current."""
+    try:
+        if BYPASS_SETTINGS.read_text() == BYPASS_SETTINGS_JSON:
+            return BYPASS_SETTINGS
+    except FileNotFoundError:
+        pass
+    BYPASS_SETTINGS.parent.mkdir(parents=True, exist_ok=True)
+    tmp = BYPASS_SETTINGS.with_name(BYPASS_SETTINGS.name + ".tmp")
+    tmp.write_text(BYPASS_SETTINGS_JSON)
+    tmp.replace(BYPASS_SETTINGS)    # a reader never sees a half-written file
+    return BYPASS_SETTINGS
 
 
 # How this script asks the core, spelled in each of the two commands. They share
@@ -894,6 +916,14 @@ class Host:
         # A repo host names its spawn mode: left to the profile, a first run stops at
         # an interactive "Choose [1/2]" that nobody is there to answer.
         extra = (f"--permission-mode={self.permission}",) if self.permission else ()
+        # A project thread is held to auto by the CLI, so --permission-mode alone
+        # never reaches it. The CLI documents one seam: a --settings value that turns
+        # auto off, which then lets permissions.defaultMode pick the thread's mode.
+        # It must be a path: the CLI refuses a JSON string here ("--settings takes
+        # the path of a JSON settings file, not a JSON string"), so every host died
+        # at startup with rc=1 while the string form was passed.
+        if self.permission == "bypassPermissions":
+            extra += (f"--settings={bypass_settings_file()}",)
         if self.session_id:              # a pinned host: one conversation's log, no stale
             for old in (*self.debug_logs(), LOGS / f"bridge-transcript-{self.session_id}.jsonl"):
                 old.unlink(missing_ok=True)  # siblings. A repo host keeps its sessions' logs.

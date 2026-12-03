@@ -1758,6 +1758,33 @@ def test_permission_mode_reaches_spawned_sessions(tmp_path, monkeypatch):
     assert "--permission-mode=bypassPermissions" in seen["cmd"]
 
 
+def test_bypass_settings_is_a_file_path_not_a_json_string(tmp_path, monkeypatch):
+    """The CLI refuses `--settings={...}` ("takes the path of a JSON settings file, not
+    a JSON string"), so a bypass host that passed the string died at startup with rc=1
+    and its session never came back. The seam has to be handed over as a written file."""
+    m = load()
+    monkeypatch.setattr(m, "BYPASS_SETTINGS", tmp_path / "settings-bypassPermissions.json")
+    seen = {}
+    class P:
+        pid = 1
+        def poll(self): return None
+    monkeypatch.setattr(m.Host, "ensure_repo", lambda self: None)
+    monkeypatch.setattr(m, "subprocess", ScriptedPopen(m.subprocess, lambda cmd, **kw: seen.update(cmd=cmd) or P()))
+    m.Host(str(tmp_path), "gateway", permission="bypassPermissions").start()
+    settings = [a for a in seen["cmd"] if a.startswith("--settings=")]
+    assert len(settings) == 1, seen["cmd"]
+    value = settings[0].split("=", 1)[1]
+    assert not value.startswith("{"), f"a JSON string is refused by the CLI: {value}"
+    path = m.Path(value)
+    assert path.is_file(), value
+    assert m.json.loads(path.read_text()) == {
+        "disableAutoMode": "disable", "permissions": {"defaultMode": "bypassPermissions"}}
+    # A second spawn reuses the same file: nothing to rewrite, nothing left behind.
+    m.bypass_settings_file()
+    assert sorted(p.name for p in tmp_path.iterdir() if p.name.startswith("settings-bypass")) == [
+        "settings-bypassPermissions.json"]
+
+
 def test_settings_lines_are_not_read_as_folders(tmp_path):
     """Every `key=value` setting must be skipped by parse(); a stray one becomes
     "<home>/<setting>" -- a phantom folder the supervisor then waits on forever."""
