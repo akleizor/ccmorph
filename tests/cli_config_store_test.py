@@ -503,6 +503,11 @@ class ConfigurationSaveTest(unittest.TestCase):
                     [str(ROOT / "bin/ccmorph"), 'run', 'demo'],
                     env={'HOME': str(home), 'PATH': f'{home}/bin:/usr/bin:/bin',
                          'LANG': 'C.UTF-8', 'XDG_CONFIG_HOME': str(home / '.config'),
+                         # A launch env that replaces the environment must name
+                         # TMPDIR: the launcher's adapter-ready file is created
+                         # under it, so the refusal this case pins stays the
+                         # settings-policy one and never a host-temp artifact.
+                         'TMPDIR': tempfile.gettempdir(),
                          'CCMORPH_STATE_DIR': launch['CCMORPH_STATE_DIR'],
                          'CCMORPH_LIB_DIR': str(ROOT / "lib"),
                          'PYTHONDONTWRITEBYTECODE': '1'},
