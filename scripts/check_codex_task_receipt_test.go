@@ -7,6 +7,9 @@ import (
 	"encoding/json"
 	"os"
 	"path/filepath"
+	"slices"
+	"sort"
+	"strconv"
 	"strings"
 	"syscall"
 	"testing"
@@ -194,6 +197,62 @@ func TestCheckCodexTaskReceiptRejectsWhatCannotJoin(t *testing.T) {
 			}
 		})
 	}
+}
+
+// The check must read the store without writing to it: not even the shared
+// lock file may be created. The plan's proof command runs against a state a
+// person or another tool owns, and publishing anything -- a lock included --
+// makes the check a writer.
+func TestCheckCodexTaskReceiptLeavesTheStoreUntouched(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		seed bool
+		want int
+	}{
+		{"an empty store", false, exitMissing},
+		{"a store holding the receipt", true, exitFound},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			root := storeRoot(t)
+			if tc.seed {
+				writeDay(t, root, "2026-11-05", "row.json", rowFixture(t, nil))
+			}
+			base := filepath.Join(root, "ccmorph", "usage")
+			before := snapshotStore(t, base)
+			code, _, errw := runCheck(t, root, baseArgs()...)
+			if code != tc.want {
+				t.Fatalf("code %d, want %d; stderr %q", code, tc.want, errw)
+			}
+			after := snapshotStore(t, base)
+			if !slices.Equal(before, after) {
+				t.Fatalf("the check wrote to the store:\nbefore %v\nafter  %v", before, after)
+			}
+		})
+	}
+}
+
+// snapshotStore names every entry under dir with its size, mode and mtime: a
+// read leaves all three alone, a created lock or rewritten row moves one.
+func snapshotStore(t *testing.T, dir string) []string {
+	t.Helper()
+	var out []string
+	err := filepath.WalkDir(dir, func(path string, d os.DirEntry, err error) error {
+		if err != nil {
+			return err
+		}
+		info, ierr := d.Info()
+		if ierr != nil {
+			return ierr
+		}
+		out = append(out, path+" "+info.Mode().String()+" "+strconv.FormatInt(info.Size(), 10)+
+			" "+strconv.FormatInt(info.ModTime().UnixNano(), 10))
+		return nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	sort.Strings(out)
+	return out
 }
 
 func TestCheckCodexTaskReceiptRefusesABusyStore(t *testing.T) {

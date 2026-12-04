@@ -56,7 +56,7 @@ func run(args []string, out, errw io.Writer) int {
 		return code
 	}
 	base := filepath.Join(paths.StateDir(), "usage")
-	lock, err := paths.TryUsageStoreReadLock(base)
+	lock, err := openReadLock(base)
 	if err != nil {
 		if errors.Is(err, syscall.EWOULDBLOCK) {
 			fmt.Fprintln(errw, "ccmorph: the usage store is busy; try again when the move or compaction has finished")
@@ -90,6 +90,31 @@ func run(args []string, out, errw io.Writer) int {
 	}
 	fmt.Fprintln(out, "joinable: the receipt names the exact task and native session; this does not prove any gate accepted the answer.")
 	return exitFound
+}
+
+// openReadLock takes the usage store's shared lock without ever creating the
+// lock file. This checker must leave the store byte for byte as it found it, so
+// a missing .move.lock is read as no store and no holder -- never as an
+// invitation to publish one. An existing lock that another process holds
+// exclusively answers EWOULDBLOCK, which the caller reports as the busy store.
+func openReadLock(base string) (*os.File, error) {
+	f, err := os.Open(filepath.Join(base, ".move.lock"))
+	if errors.Is(err, os.ErrNotExist) {
+		return nil, nil
+	}
+	if err != nil {
+		if errors.Is(err, os.ErrPermission) || errors.Is(err, syscall.EROFS) {
+			// A lock this process cannot open must not hide a readable store,
+			// the same choice the shared readers make; no write is attempted.
+			return nil, nil
+		}
+		return nil, err
+	}
+	if err := syscall.Flock(int(f.Fd()), syscall.LOCK_SH|syscall.LOCK_NB); err != nil {
+		f.Close()
+		return nil, err
+	}
+	return f, nil
 }
 
 func parseQuery(args []string, errw io.Writer) (*query, int) {
