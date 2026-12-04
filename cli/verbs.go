@@ -385,10 +385,24 @@ func (l *launcher) list(args []string) int {
 		}
 		fmt.Printf(" %s %s (%s)\n", marker, nameFmt, label)
 	}
+	// A name a cancelled sign-in left behind is not a profile and never joins
+	// the rows above, the picker or the default — but it blocks `add`, so it
+	// is listed once, below the usable profiles, naming the same review `rm`
+	// performs (#1209: the wizard and the listing must not contradict each
+	// other, and the one refusal that refused `add` is not the only place
+	// the name is visible).
+	unfinished := l.unfinishedNames()
+	for _, n := range unfinished {
+		// The recovery named is the one actually available: the review once
+		// the name is free, the wait while another verb owns it — never an
+		// rm that would answer the same name as busy.
+		fmt.Printf("   %s (%s%s%s)\n", n, l.dim, l.recoveryLine(n), l.reset)
+	}
 	// A home whose only profile was skipped is not empty: the skip line already
 	// named the fault and its repair, so the empty-home summary would be a
-	// second, false answer (GH-839).
-	if len(descs) == 0 && skipped == 0 {
+	// second, false answer (GH-839). A home holding only unfinished state is
+	// not empty either — its row is the answer (#1209).
+	if len(descs) == 0 && skipped == 0 && len(unfinished) == 0 {
 		fmt.Println(l.dim + noProfilesMsg + l.reset)
 	}
 	// With profiles to run and no live default among them, say so and name the

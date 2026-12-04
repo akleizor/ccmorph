@@ -215,6 +215,18 @@ profile links into, one set for the whole machine (see *What is isolated,
 and what is shared* below). `ccmorph uninstall` removes the command, keeps
 that home in place and names the shared session history it retains.
 
+A browser sign-in you cancel — Ctrl-C, or a closed terminal — takes the whole
+attempt back: nothing is saved and no private state is left behind, so the same
+`ccmorph add <name>` can simply be run again. A sign-in that was killed instead
+of cancelled (a `kill -9`, a crash) leaves its private state where recovery can
+review it: `ccmorph list` shows the name as *sign-in not finished — ccmorph rm
+<name>*, `ccmorph inspect <name>` answers the same, and `ccmorph add <name>`
+refuses the name with that one command instead of overwriting what is there.
+Run `ccmorph rm <name>` — it lists the exact paths it found and defaults to
+**No** — and the name is free again. While a killed attempt's sign-in process is
+still running, or another command is adding, removing or renaming that very
+name, every verb says so and touches nothing.
+
 A fresh install has **no profiles** — like a newly installed app. Nothing is
 carried over from the machine it was built on.
 

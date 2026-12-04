@@ -759,6 +759,235 @@ func TestRemoveLiveTakesADanglingLinkAway(t *testing.T) {
 	}
 }
 
+// #1209: RemoveLiveWithCleanup deletes a leftover name's private state under
+// the live lock's removal guard, so the callback must never run without
+// proof that this removal owns the lock — and a lock it makes for a callback
+// is retired with the callback's outcome, never left naming a name nobody
+// holds. Each witness below fails if the callback is moved before the proof,
+// after the unlink, or run over a held or replaced lock.
+func TestRemoveLiveWithCleanupRunsTheCallbackOnlyUnderProof(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	profiles := filepath.Join(home, ".config/ccmorph/profiles")
+	lock := paths.LiveLockPath(profiles, "p")
+	if err := os.MkdirAll(filepath.Dir(lock), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(lock, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	ran := false
+	cleanup := func() error { ran = true; return nil }
+	// A held lock: the callback must not run, and the lock and its state stay.
+	holder, err := os.OpenFile(lock, os.O_APPEND|os.O_WRONLY, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := syscall.Flock(int(holder.Fd()), syscall.LOCK_SH); err != nil {
+		t.Fatal(err)
+	}
+	if err := RemoveLiveWithCleanup(profiles, "p", cleanup); !errors.Is(err, paths.ErrLiveHeld) {
+		t.Fatalf("a held lock must refuse the cleanup: %v", err)
+	}
+	if ran {
+		t.Fatal("the callback must not run while another process holds the live lock")
+	}
+	if _, err := os.Lstat(lock); err != nil {
+		t.Fatalf("a held lock must survive: %v", err)
+	}
+	holder.Close()
+	// A replaced lock: a file made at the path after the open is someone
+	// else's lock; the identity check refuses it and the callback stays shut.
+	var replacement *os.File
+	liveAfterOpen = func() {
+		liveAfterOpen = nil // one replacement, as a concurrent taker would make
+		os.Remove(lock)
+		h, err := os.OpenFile(lock, os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0o600)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := syscall.Flock(int(h.Fd()), syscall.LOCK_SH); err != nil {
+			t.Fatal(err)
+		}
+		replacement = h
+	}
+	t.Cleanup(func() {
+		liveAfterOpen = nil
+		if replacement != nil {
+			replacement.Close()
+		}
+	})
+	ran = false
+	if err := RemoveLiveWithCleanup(profiles, "p", cleanup); !errors.Is(err, paths.ErrLiveHeld) {
+		t.Fatalf("a replacement lock must be read as a holder, not unlinked: %v", err)
+	}
+	if ran {
+		t.Fatal("the callback must not run on a lock the path stopped naming")
+	}
+	if _, err := os.Lstat(lock); err != nil {
+		t.Fatalf("the replacement lock must survive: %v", err)
+	}
+	replacement.Close()
+	// Proven holder: the callback runs under the exclusive hold, and the lock
+	// goes with it.
+	if err := os.Remove(lock); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(lock, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	ran = false
+	if err := RemoveLiveWithCleanup(profiles, "p", cleanup); err != nil {
+		t.Fatalf("a free lock is removed with its cleanup: %v", err)
+	}
+	if !ran {
+		t.Fatal("the callback must run once the lock is held exclusive and proved")
+	}
+	if _, err := os.Lstat(lock); !os.IsNotExist(err) {
+		t.Fatal("the lock goes with the cleanup")
+	}
+	// A failed callback keeps the lock (the state it was to delete stayed).
+	if err := os.WriteFile(lock, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	boom := errors.New("the leftover could not be removed")
+	if err := RemoveLiveWithCleanup(profiles, "p", func() error { return boom }); !errors.Is(err, boom) {
+		t.Fatalf("the callback's failure is the removal's: %v", err)
+	}
+	if _, err := os.Lstat(lock); err != nil {
+		t.Fatalf("a failed callback must keep the lock: %v", err)
+	}
+	os.Remove(lock)
+	// No lock at all: one is made through the take protocol, held across the
+	// callback, and retired after it.
+	ran = false
+	if err := RemoveLiveWithCleanup(profiles, "p", cleanup); err != nil {
+		t.Fatalf("a cleanup with no lock may make its own: %v", err)
+	}
+	if !ran {
+		t.Fatal("the callback must run under the made lock")
+	}
+	if _, err := os.Lstat(lock); !os.IsNotExist(err) {
+		t.Fatal("a lock made for the cleanup goes after it")
+	}
+	// A failed cleanup retires the temporary lock it was made under, too.
+	if err := RemoveLiveWithCleanup(profiles, "p", func() error { return boom }); !errors.Is(err, boom) {
+		t.Fatalf("the failure still surfaces: %v", err)
+	}
+	if _, err := os.Lstat(lock); !os.IsNotExist(err) {
+		t.Fatal("a temporary lock made for a failed cleanup must not survive it")
+	}
+	// A link at the path guards the callback (takers reject it) and only the
+	// same link is unlinked after it — never its target.
+	target := filepath.Join(home, "target")
+	if err := os.WriteFile(target, []byte("private"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(target, lock); err != nil {
+		t.Fatal(err)
+	}
+	if err := RemoveLiveWithCleanup(profiles, "p", func() error {
+		if _, err := os.Lstat(lock); err != nil {
+			return errors.New("the link must guard the path through the callback")
+		}
+		ran = true
+		return nil
+	}); err != nil {
+		t.Fatalf("a link is removable with a cleanup: %v", err)
+	}
+	if !ran {
+		t.Fatal("the callback must run while the link guards the path")
+	}
+	if _, err := os.Lstat(lock); !os.IsNotExist(err) {
+		t.Fatal("only the link itself is unlinked after the callback")
+	}
+	if b, err := os.ReadFile(target); err != nil || string(b) != "private" {
+		t.Fatalf("the link's target is never followed: %v %q", err, b)
+	}
+}
+
+// The merge gate's rule for both regular-file paths: every unlink of a live
+// lock happens while this removal's descriptor still holds it exclusive. The
+// removal guard serializes only removers — ordinary takers do not pass
+// through it — so an unlink made after the close could retire a lock another
+// command has just taken. The seam is the window between the last proof and
+// the unlink; a launch's own non-blocking take must fail inside it, on the
+// existing lock and on the one made for the cleanup alike.
+func TestRemoveLiveRetiresEveryLockWhileStillHoldingIt(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	profiles := filepath.Join(home, ".config/ccmorph/profiles")
+	lock := paths.LiveLockPath(profiles, "p")
+	if err := os.MkdirAll(profiles, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	sawHeld := 0
+	liveBeforeRemove = func() {
+		f, err := os.OpenFile(lock, os.O_WRONLY|os.O_APPEND|syscall.O_NOFOLLOW, 0)
+		if err != nil {
+			t.Errorf("the lock path could not be opened at the unlink window: %v", err)
+			return
+		}
+		defer f.Close()
+		if syscall.Flock(int(f.Fd()), syscall.LOCK_EX|syscall.LOCK_NB) == nil {
+			t.Errorf("the lock was open to a new taker before its unlink")
+			syscall.Flock(int(f.Fd()), syscall.LOCK_UN)
+			return
+		}
+		sawHeld++
+	}
+	t.Cleanup(func() { liveBeforeRemove = nil })
+	// No lock at all: the one made for the cleanup must go while held.
+	ran := false
+	if err := RemoveLiveWithCleanup(profiles, "p", func() error { ran = true; return nil }); err != nil {
+		t.Fatalf("a cleanup with no lock may make its own: %v", err)
+	}
+	if !ran {
+		t.Fatal("the callback must run under the made lock")
+	}
+	if _, err := os.Lstat(lock); !os.IsNotExist(err) {
+		t.Fatalf("the made lock must go after the cleanup: %v", err)
+	}
+	// An existing lock: the same proof guards its unlink.
+	if err := os.WriteFile(lock, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := RemoveLiveWithCleanup(profiles, "p", func() error { return nil }); err != nil {
+		t.Fatalf("a free lock is removed with its cleanup: %v", err)
+	}
+	if sawHeld != 2 {
+		t.Fatalf("both unlink windows must see the lock held, saw %d", sawHeld)
+	}
+	failure := errors.New("cleanup failed")
+	if err := RemoveLiveWithCleanup(profiles, "p", func() error { return failure }); !errors.Is(err, failure) {
+		t.Fatalf("got %v, want callback error", err)
+	}
+	if _, err := os.Stat(lock); !os.IsNotExist(err) || sawHeld != 3 {
+		t.Fatalf("temporary lock must be retired while held even on failure: count %d, stat %v", sawHeld, err)
+	}
+}
+
+func TestFailedCleanupLeavesAnExistingLockThatAppearedBeforeTheTemporaryOpen(t *testing.T) {
+	profiles := filepath.Join(t.TempDir(), "profiles")
+	lock := paths.LiveLockPath(profiles, "p")
+	if err := os.MkdirAll(filepath.Dir(lock), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	beforeTemporaryLiveOpen = func() {
+		if err := os.WriteFile(lock, nil, 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	t.Cleanup(func() { beforeTemporaryLiveOpen = nil })
+	failure := errors.New("cleanup failed")
+	if err := RemoveLiveWithCleanup(profiles, "p", func() error { return failure }); !errors.Is(err, failure) {
+		t.Fatalf("got %v, want callback error", err)
+	}
+	if _, err := os.Stat(lock); err != nil {
+		t.Fatalf("a failed callback must not retire the other caller's lock: %v", err)
+	}
+}
+
 // GH-837 (merge gate): a link at the live lock path is never a live lock.
 // HoldLive used to follow one with O_CREATE, make or open its target and lock
 // it, while an rm that had already seen the link went on to unlink it: the
@@ -1120,5 +1349,40 @@ func TestSetupKeepsHistoryWhoseStoreLinksAtIt(t *testing.T) {
 	}
 	if !ProfileOK(profiles, "p") {
 		t.Error("a profile sharing its prompt history must pass the fast path")
+	}
+}
+
+func TestRemoveLiveWithCleanupLeavesAReplacementAtUnlink(t *testing.T) {
+	for _, kind := range []string{"existing", "temporary", "symlink"} {
+		t.Run(kind, func(t *testing.T) {
+			profiles := filepath.Join(t.TempDir(), "profiles")
+			lock := paths.LiveLockPath(profiles, "p")
+			if err := os.MkdirAll(filepath.Dir(lock), 0o700); err != nil {
+				t.Fatal(err)
+			}
+			switch kind {
+			case "existing":
+				if err := os.WriteFile(lock, nil, 0o600); err != nil {
+					t.Fatal(err)
+				}
+			case "symlink":
+				if err := os.Symlink("target", lock); err != nil {
+					t.Fatal(err)
+				}
+			}
+			err := RemoveLiveWithCleanup(profiles, "p", func() error {
+				// Keep the old inode alive so the replacement cannot reuse it.
+				if err := os.Rename(lock, lock+".old"); err != nil {
+					t.Fatal(err)
+				}
+				return os.WriteFile(lock, []byte("replacement"), 0o600)
+			})
+			if !errors.Is(err, paths.ErrLiveReplaced) {
+				t.Fatalf("want a replacement refusal, got %v", err)
+			}
+			if got, err := os.ReadFile(lock); err != nil || string(got) != "replacement" {
+				t.Fatalf("replacement did not survive: %q, %v", got, err)
+			}
+		})
 	}
 }

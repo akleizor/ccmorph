@@ -12467,8 +12467,14 @@ test_add_sub_sigkilled_mid_login_leaves_no_profile() {
   out=$(ccmorph list 2>&1)
   assert_not_contains "$out" 'has no email' \
     'list must not mourn a profile that was never saved' || rc=1
-  assert_not_contains "$out" 'demo' \
-    'a killed sign-in leaves no profile for list to show' || rc=1
+  # A killed attempt is no profile (the label checks below refuse that), but
+  # its leftover is never invisible either: the listing names it once with the
+  # one review that removes it, so no verb can refuse a name another verb
+  # calls nonexistent.
+  assert_contains "$out" 'demo (sign-in not finished — ccmorph rm demo)' \
+    'the listing must show the leftover with the same review rm performs' || rc=1
+  assert_not_contains "$out" 'demo (Claude account' \
+    'a killed sign-in is not a profile for list to show' || rc=1
   # The one repair the messages name must close the loop: review the private
   # state away, and the same name adds cleanly.
   out=$(print y | ccmorph rm demo 2>&1) || { print -u2 -- "$out"; rc=1; }

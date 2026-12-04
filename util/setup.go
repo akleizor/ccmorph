@@ -438,10 +438,29 @@ func LiveFile(profiles, name string) *os.File {
 // Removals take turns under one guard (liveRemovalGuardPath), so what one saw
 // at the path is still there when it unlinks it (GH-837).
 func RemoveLive(profiles, name string) error {
+	return removeLive(profiles, name, nil)
+}
+
+// RemoveLiveWithCleanup is RemoveLive for a verb that removes a name's
+// leftover private state with the lock (#1209): cleanup runs only with proof
+// that the removal owns the lock — the inode held exclusive, still named by
+// the path, the hold kept across the callback and the unlink — so no state is
+// deleted while a launch of that name lives. When the path holds no lock at
+// all, one is made through the TakeLive protocol and held across the callback
+// so a new taker cannot enter mid-delete, then removed; when the path is a
+// link, it stays in place across the callback (takers refuse to lock through
+// it) and only that same link is unlinked. A held or unproved lock prevents
+// cleanup. A failed callback preserves any preexisting lock; a replacement
+// discovered after the callback is left alone.
+func RemoveLiveWithCleanup(profiles, name string, cleanup func() error) error {
+	return removeLive(profiles, name, cleanup)
+}
+
+func removeLive(profiles, name string, cleanup func() error) error {
 	ReleaseLive(profiles, name)
 	lock := paths.LiveLockPath(profiles, name)
-	if !paths.Lexists(lock) {
-		return nil // never there: nothing to remove, and nothing made to learn it
+	if cleanup == nil && !paths.Lexists(lock) {
+		return nil
 	}
 	unguard, err := guardLiveRemoval(profiles)
 	if err != nil {
@@ -449,15 +468,45 @@ func RemoveLive(profiles, name string) error {
 	}
 	defer unguard()
 	for attempt := 0; attempt < paths.LiveLockTries; attempt++ {
-		f, err := os.OpenFile(lock, os.O_WRONLY|os.O_APPEND|syscall.O_NOFOLLOW, 0)
+		const openFlags = os.O_WRONLY | os.O_APPEND | syscall.O_NOFOLLOW | syscall.O_NONBLOCK
+		f, err := os.OpenFile(lock, openFlags, 0)
+		made := false
 		if os.IsNotExist(err) {
-			return nil // removed, or never there
+			if cleanup == nil {
+				return nil // removed, or never there
+			}
+			// Only a successful exclusive create proves this is temporary.
+			// Ordinary takers don't share the removal guard and can win
+			// creation; reopen such a file as an existing lock instead.
+			if beforeTemporaryLiveOpen != nil {
+				beforeTemporaryLiveOpen()
+			}
+			f, err = os.OpenFile(lock, openFlags|os.O_CREATE|os.O_EXCL, 0o600)
+			if os.IsExist(err) || paths.IsLinkErr(err) {
+				continue
+			}
+			made = err == nil
 		}
 		if paths.IsLinkErr(err) {
+			link, statErr := os.Lstat(lock)
+			if statErr != nil || link.Mode()&os.ModeSymlink == 0 {
+				return paths.ErrLiveReplaced
+			}
 			// A link, dangling or not, is never a live lock (GH-837): it goes
 			// with the profile, or rm would offer it again on every run.
 			if liveBeforeLinkRemove != nil {
 				liveBeforeLinkRemove()
+			}
+			// With a cleanup owed the link stays in place across it: a taker
+			// rejects a lock path that is a link, so the path is guarded
+			// through the callback, and only then does the same link go.
+			if cleanup != nil {
+				if cerr := cleanup(); cerr != nil {
+					return cerr // link kept: the state was not removed
+				}
+			}
+			if current, err := os.Lstat(lock); err != nil || !os.SameFile(link, current) {
+				return paths.ErrLiveReplaced
 			}
 			if rerr := os.Remove(lock); rerr != nil && !os.IsNotExist(rerr) {
 				return rerr
@@ -466,6 +515,10 @@ func RemoveLive(profiles, name string) error {
 		}
 		if err != nil {
 			return err
+		}
+		if info, err := f.Stat(); err != nil || !info.Mode().IsRegular() {
+			f.Close()
+			return fmt.Errorf("live lock is not a regular file: %s", lock)
 		}
 		if liveAfterOpen != nil {
 			liveAfterOpen()
@@ -480,12 +533,34 @@ func RemoveLive(profiles, name string) error {
 			f.Close()
 			continue
 		}
-		err = os.Remove(lock)
-		f.Close()
-		return err
+		return retireLiveLock(f, lock, made, cleanup)
 	}
 	return paths.ErrLiveReplaced
 }
+
+func retireLiveLock(f *os.File, lock string, made bool, cleanup func() error) error {
+	defer f.Close()
+	var cleanupErr error
+	if cleanup != nil {
+		cleanupErr = cleanup()
+		if cleanupErr != nil && !made {
+			return cleanupErr
+		}
+	}
+	if liveBeforeRemove != nil {
+		liveBeforeRemove()
+	}
+	if !paths.LockNamesPath(f, lock) {
+		return errors.Join(cleanupErr, paths.ErrLiveReplaced)
+	}
+	// The descriptor remains exclusively held through the unlink, including
+	// when a failed callback retires a lock we made solely for cleanup.
+	return errors.Join(cleanupErr, os.Remove(lock))
+}
+
+// beforeTemporaryLiveOpen lets tests land an ordinary taker's create in the
+// window between opening a missing lock and attempting to create it.
+var beforeTemporaryLiveOpen func()
 
 // liveRemovalGuardPath names the one lock every RemoveLive holds from its first
 // look at a live lock path to its unlink (GH-837). Only RemoveLive removes what
@@ -504,7 +579,15 @@ func liveRemovalGuardPath(profiles string) string {
 // finish, and returns its release. A removal holds it only for an open, a
 // non-blocking flock and an unlink, so the wait is that long.
 func guardLiveRemoval(profiles string) (func(), error) {
-	f, err := os.OpenFile(liveRemovalGuardPath(profiles), os.O_APPEND|os.O_CREATE|os.O_WRONLY|syscall.O_NOFOLLOW, 0o600)
+	guard := liveRemovalGuardPath(profiles)
+	// The leftover branch can owe a cleanup on a name whose locks directory
+	// was never made (#1209): the guard is made where the lock it guards
+	// would be made, and TakeLive would create the same directory a moment
+	// later anyway. Everywhere the lock itself exists this proves nothing new.
+	if err := os.MkdirAll(filepath.Dir(guard), 0o700); err != nil {
+		return nil, err
+	}
+	f, err := os.OpenFile(guard, os.O_APPEND|os.O_CREATE|os.O_WRONLY|syscall.O_NOFOLLOW, 0o600)
 	if err != nil {
 		return nil, err
 	}
@@ -524,6 +607,12 @@ var liveAfterOpen func()
 // path and unlinking it. Tests set it to run a launch in that window; it is nil
 // everywhere else (GH-837).
 var liveBeforeLinkRemove func()
+
+// liveBeforeRemove is called on both regular-file paths between the last
+// proof of the exclusive hold and the unlink of the lock. Tests set it to
+// probe the path the way a launch would, to witness that the unlink happens
+// while the removal still owns the lock; it is nil everywhere else (#1209).
+var liveBeforeRemove func()
 
 // HoldLive takes the profile's live lock shared and keeps it for the life of
 // the process. The launcher calls it before a session starts, so the lock covers

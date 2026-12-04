@@ -204,13 +204,31 @@ func TestSetEffortNamesTheFaultItLeavesBehind(t *testing.T) {
 	}
 }
 
-// The skip count changes nothing for a home with no conf: it is still empty.
-func TestListStillCallsAHomeWithNoConfEmpty(t *testing.T) {
+// GH-839's promise — a home that is not empty is never called empty — is what
+// #1209 sharpens: a home whose only trace is the private state a cancelled
+// sign-in left behind is not empty either, because that name blocks `add` and
+// the listing must not contradict the refusal that said so. The two states the
+// words must now tell apart are both witnessed here: the blocked home names
+// the name and its review (and no longer prints the empty hint), and once the
+// leftover is gone the same home is empty and says so.
+func TestListCallsAGenuinelyEmptyHomeEmptyAndABlockedHomeNot(t *testing.T) {
 	l := storeTestLauncher(t, "vp", "type=apikey\n", `{"env":{}}`)
 	if err := os.Remove(filepath.Join(l.dir, "vp.conf")); err != nil {
 		t.Fatal(err)
 	}
 	out, rc := readerOutput(t, func() int { return l.list(nil) })
+	if rc != 0 || !strings.Contains(out, "vp (sign-in not finished — ccmorph rm vp)") {
+		t.Fatalf("list on a home blocked by leftover state: rc %d out %q", rc, out)
+	}
+	if strings.Contains(out, "No profiles yet") || strings.Contains(out, "skipping") {
+		t.Fatalf("a home whose name is blocked is not empty: %q", out)
+	}
+	// With the leftover gone the same home is genuinely empty: the one hint
+	// a fresh install hears, unchanged (GH-839's original witness).
+	if err := os.RemoveAll(filepath.Join(l.profileDirs, "vp")); err != nil {
+		t.Fatal(err)
+	}
+	out, rc = readerOutput(t, func() int { return l.list(nil) })
 	if rc != 0 || !strings.Contains(out, "No profiles yet") || strings.Contains(out, "skipping") {
 		t.Fatalf("list on an empty home: rc %d out %q", rc, out)
 	}

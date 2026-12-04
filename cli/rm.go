@@ -80,15 +80,28 @@ func (l *launcher) rm(args []string) int {
 	if rc, done := l.locked(lockKey(name), append([]string{"rm"}, raw...)); done {
 		return rc
 	}
-	// What rm offers is what it will remove (GH-837): a leftover from a
-	// cancelled sign-in is the profile home and the live lock, never the auth
-	// directory the browser logins use, so the offer names only paths on disk.
+	// The name mutex, taken by the inner rm before it reads any state or asks
+	// anything: an add (or another rm, or a rename reaching the name) cannot
+	// cut across this review, and this review's answer cannot go stale under
+	// it (#1209). A name another command owns is refused here — before the
+	// prompt, so no yes can be collected for a removal that will not run.
+	nl, err := l.takeNameLock(name)
+	if err != nil {
+		if errors.Is(err, errNameBusy) {
+			l.err(nameBusyMsg(name))
+		} else {
+			l.err(err.Error())
+		}
+		return 1
+	}
+	defer nl.release()
 	pdir, auth := filepath.Join(l.profileDirs, name), filepath.Join(l.dir, "auth", name)
 	live := paths.LiveLockPath(l.profileDirs, name)
-	if !l.exists(name) {
+	configured := l.exists(name)
+	if !configured {
 		var leftover []string
-		for _, p := range []string{pdir, auth, live} {
-			if paths.Lexists(p) {
+		for _, p := range []string{pdir, l.leftoverAuthPath(name), live} {
+			if p != "" && paths.Lexists(p) {
 				leftover = append(leftover, p)
 			}
 		}
@@ -138,8 +151,12 @@ func (l *launcher) rm(args []string) int {
 			return 1
 		}
 	}
-	if !l.removeProfileDir(name) {
-		l.err("could not remove credential directory for '" + name + "'")
+	if configured {
+		if !l.removeProfileDir(name) {
+			l.err("could not remove credential directory for '" + name + "'")
+			return 1
+		}
+	} else if err := l.removeLeftovers(name); err != nil {
 		return 1
 	}
 	_, rawConf, _ := ctxwindow.ReadConf(l.conf(name))
@@ -149,18 +166,29 @@ func (l *launcher) rm(args []string) int {
 	}
 	delete(l.confReads, name) // what was removed must not be read back (GH-561)
 	util.KeychainDelete(name, rawConf)
-	os.Remove(filepath.Join(l.profileDirs, "..", ".locks", name+".lock"))
+	if configured {
+		// The context lock belongs to a configured profile's own coordination;
+		// in the leftover branch it was never this removal's target — a lock
+		// is coordination, not reviewed private state (#1209).
+		os.Remove(filepath.Join(l.profileDirs, "..", ".locks", name+".lock"))
+	}
 	// A saved approval waits for a session that may never end now (#299).
 	util.DropApprovals(l.profileDirs, name)
 	// The live lock goes with the profile (GH-837), unless a launch still holds
-	// it: that lock is its #185 cover, so it stays and rm says so.
-	if err := util.RemoveLive(l.profileDirs, name); errors.Is(err, paths.ErrLiveHeld) {
-		l.err("kept " + live + ": another launch of '" + name + "' still holds it — `lsof " + live + "` names the holder")
-	} else if err != nil {
-		l.err("kept " + live + ": " + err.Error())
+	// it: that lock is its #185 cover, so it stays and rm says so. In the
+	// leftover branch the lock was already retired with proof, inside
+	// removeLeftovers.
+	if configured {
+		if err := util.RemoveLive(l.profileDirs, name); errors.Is(err, paths.ErrLiveHeld) {
+			l.err("kept " + live + ": another launch of '" + name + "' still holds it — `lsof " + live + "` names the holder")
+		} else if err != nil {
+			l.err("kept " + live + ": " + err.Error())
+		}
 	}
-	for _, p := range append(util.BridgeFiles(filepath.Join(l.dir, "auth"), name), util.AdapterFiles(filepath.Join(l.dir, "auth"), name)...) {
-		os.Remove(p)
+	if configured || l.leftoverAuthPath(name) != "" {
+		for _, p := range append(util.BridgeFiles(filepath.Join(l.dir, "auth"), name), util.AdapterFiles(filepath.Join(l.dir, "auth"), name)...) {
+			os.Remove(p)
+		}
 	}
 	// The clear reads the active file's own content, not l.active(): that read
 	// refuses the legacy-length name a pre-#373 default can spell, and a refused
@@ -189,8 +217,68 @@ func (l *launcher) rm(args []string) int {
 	return 0
 }
 
+// removeLeftovers is the leftover branch's removal (#1209): the reviewed
+// private state goes only under proof that the name's live lock is this
+// removal's — the inode held exclusive (made first when nothing is there, so
+// a new taker cannot enter mid-delete), the callback and the unlink inside
+// that hold — never while a launch of the name lives, and never by following
+// a symlink: a symlinked leaf is unlinked as a link, its target staying put.
+// A held, replaced or unavailable lock, or a callback that fails, keeps both
+// lock and state and returns nonzero with the recovery named.
+func (l *launcher) removeLeftovers(name string) error {
+	live := paths.LiveLockPath(l.profileDirs, name)
+	err := util.RemoveLiveWithCleanup(l.profileDirs, name, func() error {
+		// Rescue history only from a real profile home. In particular, a
+		// linked home must never send the history walk into its target.
+		if p := filepath.Join(l.profileDirs, name); paths.IsSymlink(p) {
+			if err := os.Remove(p); err != nil && !os.IsNotExist(err) {
+				return err
+			}
+		} else if !l.removeProfileHome(name) {
+			return errors.New("the leftover private state could not be removed")
+		}
+		if auth := l.leftoverAuthPath(name); auth != "" {
+			// RemoveAll handles directories, plain files and link leaves
+			// without following the leaves. Any failure keeps rm nonzero.
+			if err := os.RemoveAll(auth); err != nil {
+				return fmt.Errorf("could not remove the private sign-in state for '%s': %w", name, err)
+			}
+		}
+		if l.leftoverPrivateState(name) {
+			// The blocker is what was reviewed, and success is measured
+			// against it, not against the profile home alone: a piece of
+			// private state still standing would go on refusing add
+			// under a printed "Removed" (#1209).
+			return errors.New("the leftover private state could not be removed")
+		}
+		return nil
+	})
+	switch {
+	case err == nil:
+	case errors.Is(err, paths.ErrLiveHeld):
+		l.err("kept " + live + ": another launch of '" + name + "' still holds it — `lsof " + live + "` names the holder; nothing was removed")
+	default:
+		l.err("kept the leftover private state for '" + name + "': " + err.Error() + "; run ccmorph rm " + name + " to try again once the cause is cleared")
+	}
+	return err
+}
+
 // removeProfileDir is _ccm_remove_profile_dir: history moves to native first.
 func (l *launcher) removeProfileDir(name string) bool {
+	if !l.removeProfileHome(name) {
+		return false
+	}
+	if auth, ok := l.authDirQuiet(name); ok {
+		if fi, err := os.Stat(auth); err == nil && fi.IsDir() {
+			os.RemoveAll(auth)
+		}
+	} else {
+		l.err("auth directory for '" + name + "' is a symlink, refusing: " + filepath.Join(l.dir, "auth", name))
+	}
+	return !paths.Lexists(filepath.Join(l.profileDirs, name))
+}
+
+func (l *launcher) removeProfileHome(name string) bool {
 	p := filepath.Join(l.profileDirs, name)
 	projects := filepath.Join(p, "projects")
 	if fi, err := os.Lstat(projects); err == nil && fi.IsDir() && !paths.IsSymlink(p) {
@@ -226,14 +314,7 @@ func (l *launcher) removeProfileDir(name string) bool {
 	if paths.Lexists(p) && os.RemoveAll(p) != nil {
 		return false
 	}
-	if auth, ok := l.authDirQuiet(name); ok {
-		if fi, err := os.Stat(auth); err == nil && fi.IsDir() {
-			os.RemoveAll(auth)
-		}
-	} else {
-		l.err("auth directory for '" + name + "' is a symlink, refusing: " + filepath.Join(l.dir, "auth", name))
-	}
-	return !paths.Lexists(p)
+	return true
 }
 
 // keepHistory is _ccm_keep_history: regular files move into native history; a
@@ -346,6 +427,24 @@ func (l *launcher) mv(args []string) int {
 	if rc, done := l.locked(lockKey(from, to), append([]string{"mv"}, raw...)); done {
 		return rc
 	}
+	// Both names' mutexes, in canonical key order, before any state is read
+	// or moved: a rename cannot walk into or out of a name an add is making
+	// or an rm is reviewing, and two renames crossing the same pair cannot
+	// hold one and wait for the other in opposite orders (#1209).
+	held, err := l.takeNameLocks(from, to)
+	if err != nil {
+		if errors.Is(err, errNameBusy) {
+			l.err("'" + from + "' cannot be renamed to '" + to + "' right now: one of the two names is being added, removed or renamed — try again in a moment")
+		} else {
+			l.err(err.Error())
+		}
+		return 1
+	}
+	defer func() {
+		for _, nl := range held {
+			nl.release()
+		}
+	}()
 	if !l.exists(from) {
 		l.noProfile(from)
 		return 1

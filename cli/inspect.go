@@ -27,6 +27,15 @@ func (l *launcher) inspect(args []string) int {
 	if len(args) > 0 {
 		name = args[0]
 	}
+	// A name whose sign-in never finished is not a profile: it has no conf,
+	// and its private state is read by no inspect row (#1209). The answer is
+	// the same recovery `list` prints and `rm` performs, and it comes before
+	// the chooser and the conf read so nothing private is opened to give it.
+	// The unknown-name, saved-conf and picker paths below are untouched.
+	if l.unfinishedName(name) {
+		l.err(name + " is not configured (" + l.recoveryLine(name) + ")")
+		return 1
+	}
 	if !l.requireProfile(&name, "inspect") {
 		return 1
 	}

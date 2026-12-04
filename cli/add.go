@@ -13,6 +13,7 @@ import (
 	"strconv"
 	"strings"
 	"syscall"
+	"time"
 	"unicode"
 
 	"github.com/akleizor/ccmorph/ctxwindow"
@@ -43,22 +44,8 @@ func (l *launcher) add(args []string) int {
 	if !profile.ValidName(name) {
 		return l.badName("add", name)
 	}
-	if l.exists(name) {
-		// A broken conf reads as no type here; existsMsg's default still answers
-		// with config, and readQuiet keeps its own refusal off the screen.
-		f, _ := l.readQuiet(name)
-		for _, line := range existsMsg(name, f["type"]) {
-			l.err(line)
-		}
-		return 1
-	}
-	if twin := l.caseTwin(name); twin != "" {
-		l.err(caseClashMsg(name, twin))
-		return 1
-	}
-	if paths.Lexists(filepath.Join(l.profileDirs, name)) || paths.Lexists(filepath.Join(l.dir, "auth", name)) {
-		l.err("leftover private state for '" + name + "'; run ccmorph rm " + name + " to review and remove it, or choose another name")
-		return 1
+	if rc, refused := l.addPreflight(name, nil); refused {
+		return rc
 	}
 	providers, haveBridge := addProviders()
 	rows := "sub\tClaude account\tSign in with your browser\ntoken\tClaude token\tFor scripts/CI; quota cannot read plan usage\napikey\tAPI key\tAnthropic or a gateway"
@@ -85,10 +72,30 @@ func (l *launcher) add(args []string) int {
 		return 1
 	}
 	kind, provider, _ := methodAction(choice, providers, haveBridge) // the menu guaranteed an answer
+	// The name mutex, taken once the method is known and held through the
+	// save or the rollback and the default receipt: no second add, no rm and
+	// no rename reaches this name while its creation runs (#1209). A name
+	// another command owns is refused here, before any state is touched.
+	nl, err := l.takeNameLock(name)
+	if err != nil {
+		if errors.Is(err, errNameBusy) {
+			l.err(nameBusyMsg(name))
+		} else {
+			l.err(err.Error())
+		}
+		return 1
+	}
+	defer nl.release()
+	// The second preflight, under the mutex: between the menu and the lock
+	// another command may have taken the name or left state in it (a held
+	// `rm` sits here with its review open, and this add stops).
+	if rc, refused := l.addPreflight(name, nl); refused {
+		return rc
+	}
 	var rc int
 	switch kind {
 	case "sub":
-		rc = l.addSub(name)
+		rc = l.addSub(name, nl)
 	case "token":
 		rc = l.addToken(name)
 	case "apikey":
@@ -98,7 +105,7 @@ func (l *launcher) add(args []string) int {
 		fmt.Println("Install it: " + util.ClipInstallStep() + ", then run: ccmorph add " + name)
 		return 1
 	default:
-		rc = l.addProvider(name, provider)
+		rc = l.addProvider(name, provider, nl)
 	}
 	if rc != 0 {
 		return rc
@@ -110,6 +117,54 @@ func (l *launcher) add(args []string) int {
 	}
 	fmt.Println("Next: ccmorph run " + name)
 	return 0
+}
+
+// addPreflight is the whole of what refuses a name before add creates
+// anything: a name already saved, a case clash, and the private state an
+// abandoned sign-in leaves behind. add runs it once before offering the
+// method menu and again after taking the name mutex (#1209); the leftover
+// refusal names the same recovery command `list`, `inspect` and `rm` give
+// (INTENT promise 8) and never overwrites or resumes the state. held is the
+// mutex this add already owns on the second pass: with it, a leftover cannot
+// belong to a rival command, so the busy probe below (which would only see
+// this add's own lock) is skipped.
+func (l *launcher) addPreflight(name string, held *nameLock) (int, bool) {
+	if l.exists(name) {
+		// A broken conf reads as no type here; existsMsg's default still answers
+		// with config, and readQuiet keeps its own refusal off the screen.
+		f, _ := l.readQuiet(name)
+		for _, line := range existsMsg(name, f["type"]) {
+			l.err(line)
+		}
+		return 1, true
+	}
+	if twin := l.caseTwin(name); twin != "" {
+		l.err(caseClashMsg(name, twin))
+		return 1, true
+	}
+	if l.leftoverPrivateState(name) {
+		if held == nil {
+			if err := l.probeNameLock(name); errors.Is(err, errNameBusy) {
+				l.err(nameBusyMsg(name))
+				return 1, true
+			} else if err != nil {
+				l.err(nameLockProblem(err))
+				return 1, true
+			}
+		}
+		l.err(leftoverPrivateStateMsg(name))
+		return 1, true
+	}
+	if problem := l.authRootProblem(); problem != "" && paths.Lexists(filepath.Join(l.dir, "auth", name)) {
+		// Private state under a symlinked auth root: the root is the problem,
+		// and no removal of a name under it can run without following the
+		// link — so the refusal names the root, never an rm that would refuse
+		// the same way (#1209). Existence is probed, nothing under the link
+		// is read.
+		l.err(problem)
+		return 1, true
+	}
+	return 0, false
 }
 
 // menuTryLimit is how many wrong answers a piped menu re-asks for before it
@@ -206,10 +261,18 @@ func looksLikeURL(s string) bool {
 // rollback removes a half-made profile: private state, its live lock and conf.
 // The lock is the profile's own cover (GH-185): a profile that is being taken
 // back owns no session, and a lock file left behind is state no verb shows
-// (GH-837). A lock another launch holds survives the rollback.
+// (GH-837). A lock another launch holds survives the rollback — and the
+// rollback then says so, naming the pieces that remain with the same recovery
+// command every surface gives, rather than claiming a cleanup it did not
+// finish (#1209).
 func (l *launcher) rollback(name string) {
-	l.removeProfileDir(name)
-	_ = util.RemoveLive(l.profileDirs, name)
+	if !l.removeProfileDir(name) {
+		l.err("kept the private state made for '" + name + "'; run ccmorph rm " + name + " to review and remove it")
+	}
+	if err := util.RemoveLive(l.profileDirs, name); err != nil {
+		live := paths.LiveLockPath(l.profileDirs, name)
+		l.err("kept " + live + ": " + err.Error() + "; run ccmorph rm " + name + " to review and remove it")
+	}
 	os.Remove(l.conf(name))
 	delete(l.confReads, name) // what was half-made must not be read back (GH-561)
 }
@@ -308,6 +371,12 @@ func (l *launcher) subBrowserLogin(name string) (string, bool) {
 		l.err("could not read authentication status")
 		return "", false
 	}
+	return l.readClaudeEmail(out)
+}
+
+// readClaudeEmail is the status readback every browser sign-in ends with: the
+// signed-in address, or the one refusal when it names none.
+func (l *launcher) readClaudeEmail(out []byte) (string, bool) {
 	email := ""
 	if m := emailRE.FindSubmatch(out); m != nil {
 		email = string(m[1])
@@ -319,6 +388,108 @@ func (l *launcher) subBrowserLogin(name string) (string, bool) {
 	return email, true
 }
 
+// extraNameLock hands the held name mutex to a sign-in child as an inherited
+// descriptor: a child that outlives a parent killed without cleanup keeps the
+// name busy for exactly as long as it signs in, so recovery refuses while it
+// runs and offers the review after it exits (#1209).
+func extraNameLock(nl *nameLock) []*os.File {
+	if f := nl.file(); f != nil {
+		return []*os.File{f}
+	}
+	return nil
+}
+
+// claudeAuthChild is claudeAuthCtx bound to a cancellable context and the
+// held name lock, for the browser-add steps only; the standalone login keeps
+// claudeAuth and its own signal handling.
+func (l *launcher) claudeAuthChild(ctx context.Context, dir string, nl *nameLock, args ...string) *exec.Cmd {
+	cmd := l.claudeAuthCtx(ctx, dir, args...)
+	cmd.ExtraFiles = extraNameLock(nl)
+	return cmd
+}
+
+// commitAttempt is the browser attempt's save gate. A caught signal stops
+// the children and the checks after them, but the handler keeps the process
+// alive through every step — so a cancellation arriving during provisioning,
+// or on the way to the save, can still be refused where it matters: at the
+// commit. The conf appears only while the attempt is alive, and both browser
+// methods answer through this one gate, so a cancellation caught late takes
+// the attempt's state back whole instead of saving the profile the operator
+// was cancelling (#1209).
+func (l *launcher) commitAttempt(ctx context.Context, name, content string) error {
+	if ctx.Err() != nil {
+		return ctx.Err()
+	}
+	return l.writeConf(name, content)
+}
+
+// addBrowser is the two browser sign-in methods' shared hold, and only theirs
+// (a caught cancellation frees the name; a forced kill leaves state visible
+// for rm, which is the honest half of #1209):
+//
+//   - INT, HUP and TERM are caught from before the first piece of state exists
+//     until the last one is saved or rolled back (GH-649, GH-837 generalized
+//     to the whole attempt: a closed terminal or dropped SSH no longer kills
+//     the process whose cleanup makes the cancel clean).
+//   - the profile's live lock is taken exclusively before anything is created
+//     and kept through the save or the rollback, so no session, setup or
+//     removal of the name overlaps the attempt, and the lock the attempt made
+//     is provably its own to retire. Provisioning reuses this hold: its
+//     nested exclusive count means the descriptor stays exclusive (#938).
+//   - a lock that is held or cannot be made means no browser and no state.
+func (l *launcher) addBrowser(name string, nl *nameLock, fn func(ctx context.Context) int) int {
+	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGHUP, syscall.SIGTERM)
+	defer stop() // only after the child wait, the save or rollback, and the live-lock cleanup
+	out := 1
+	ok, why := util.LiveExclusive(l.profileDirs, name, func() { out = fn(ctx) })
+	if !ok {
+		path := paths.LiveLockPath(l.profileDirs, name)
+		l.err("the browser sign-in for '" + name + "' did not start: its live lock at " + path + " is held or could not be made (" + why.Error() + "); nothing was created — try again once the holder is gone")
+		return 1
+	}
+	return out
+}
+
+// subBrowserLoginAdd is the add-side Claude browser sign-in: the same wait
+// and readback as subBrowserLogin, but bound to the attempt's cancellable
+// context, so a caught signal ends the child, and no child result is
+// accepted once the context is cancelled — not even an exit code of zero
+// (#1209). The child carries the name mutex descriptor (extraNameLock).
+func (l *launcher) subBrowserLoginAdd(ctx context.Context, name string, nl *nameLock) (string, bool) {
+	dir := filepath.Join(l.profileDirs, name)
+	fmt.Println(l.dim + "Opening your browser to sign in — Ctrl-C to cancel." + l.reset)
+	if ctx.Err() != nil {
+		l.err("login failed")
+		return "", false
+	}
+	login := l.claudeAuthChild(ctx, dir, nl, "login")
+	login.Stdin, login.Stdout, login.Stderr = os.Stdin, os.Stdout, os.Stderr
+	if err := login.Start(); err != nil {
+		l.err("login failed")
+		return "", false
+	}
+	if err := login.Wait(); err != nil { // the ctx's CommandContext wait: a caught signal ends the child
+		l.err("login failed")
+		return "", false
+	}
+	if ctx.Err() != nil { // cancelled: whatever the child exited with answers nothing
+		l.err("login failed")
+		return "", false
+	}
+	status := l.claudeAuthChild(ctx, dir, nl, "status")
+	status.WaitDelay = 10 * time.Second
+	out, err := status.CombinedOutput()
+	if ctx.Err() != nil {
+		l.err("login failed")
+		return "", false
+	}
+	if err != nil {
+		l.err("could not read authentication status")
+		return "", false
+	}
+	return l.readClaudeEmail(out)
+}
+
 // addSub signs in before it saves (GH-649): the conf appears only with its
 // email, the way addProvider signs in before writing type=provider. An early
 // `type=sub` stub made every abnormal exit — a closed terminal, a dropped SSH —
@@ -326,35 +497,50 @@ func (l *launcher) subBrowserLogin(name string) (string, bool) {
 // the user to re-create it while add called the same name taken and pointed at
 // login. A profile that was never signed in is not a profile, and no cleanup
 // can promise what a save that comes last simply never owes.
-func (l *launcher) addSub(name string) int {
+func (l *launcher) addSub(name string, nl *nameLock) int {
 	if !l.requireClaude(claudeInstallStep +
 		" — or pick another sign-in method: 2) Claude token, 3) API key") {
-		// Before setupDir: a machine with no claude can complete no part of
-		// this flow, so it leaves nothing that needs the rollback below.
+		// Before any state: a machine with no claude can complete no part of
+		// this flow, so it leaves nothing that needs a rollback.
 		return 1
 	}
-	if !l.setupDir(name, "sub", liveNote) {
-		l.rollback(name)
-		return 1
-	}
-	dir := filepath.Join(l.profileDirs, name)
-	if l.claudeAuth(dir, "logout").Run() != nil {
-		l.err("logout failed")
-		l.rollback(name)
-		return 1
-	}
-	email, ok := l.subBrowserLogin(name)
-	if !ok {
-		l.rollback(name)
-		return 1
-	}
-	if l.writeConf(name, "type=sub\nemail="+email+"\n") != nil {
-		l.err("could not save profile '" + name + "'")
-		l.rollback(name)
-		return 1
-	}
-	fmt.Println(l.accent + "Added" + l.reset + " " + name + " (Claude account: " + email + ")")
-	return 0
+	return l.addBrowser(name, nl, func(ctx context.Context) int {
+		if !l.setupDir(name, "sub", liveNote) {
+			l.rollback(name)
+			return 1
+		}
+		dir := filepath.Join(l.profileDirs, name)
+		if l.claudeAuthChild(ctx, dir, nl, "logout").Run() != nil {
+			l.err("logout failed")
+			l.rollback(name)
+			return 1
+		}
+		email, ok := l.subBrowserLoginAdd(ctx, name, nl)
+		if !ok {
+			l.rollback(name)
+			return 1
+		}
+		if ctx.Err() != nil {
+			// Cancelled even before the save: the sign-in is not this
+			// attempt's to keep.
+			l.err("login failed")
+			l.rollback(name)
+			return 1
+		}
+		if err := l.commitAttempt(ctx, name, "type=sub\nemail="+email+"\n"); err != nil {
+			if errors.Is(err, context.Canceled) {
+				// Caught during provisioning or on the way to the save:
+				// the attempt is not the conf's to keep.
+				l.err("login failed")
+			} else {
+				l.err("could not save profile '" + name + "'")
+			}
+			l.rollback(name)
+			return 1
+		}
+		fmt.Println(l.accent + "Added" + l.reset + " " + name + " (Claude account: " + email + ")")
+		return 0
+	})
 }
 
 // cleanCredential strips what a paste picks up: whitespace around the value,
@@ -772,24 +958,44 @@ func (l *launcher) checkKey(url, key string) bool {
 	return true
 }
 
-func (l *launcher) addProvider(name, provider string) int {
-	if !l.providerLogin(name, provider) {
-		os.RemoveAll(filepath.Join(l.dir, "auth", name))
-		return 1
-	}
-	if l.writeConf(name, "type=provider\nprovider="+provider+"\n") != nil {
-		l.err("could not save profile '" + name + "'")
-		os.RemoveAll(filepath.Join(l.dir, "auth", name))
-		return 1
-	}
-	if _, ok := l.readRaw(name); !ok || !l.setupDir(name, "provider", liveNote) {
-		l.rollback(name)
-		return 1
-	}
-	fmt.Println(l.accent + "Added" + l.reset + " " + name + " (" + providerLabel(provider) + ")")
-	fmt.Println(l.dim + "Set a default model:  ccmorph set " + name + " model <model-id>" + l.reset)
-	fmt.Println(l.dim + "Configure defaults: ccmorph config " + name + l.reset)
-	return 0
+// addProvider signs a provider profile in before it saves, the way addSub
+// does: the conf appears only after the sign-in and the setup both finished,
+// and a cancellation takes the attempt's private state back whole (#1209).
+func (l *launcher) addProvider(name, provider string, nl *nameLock) int {
+	return l.addBrowser(name, nl, func(ctx context.Context) int {
+		if !l.providerLoginChild(ctx, name, provider, nl) {
+			l.rollback(name)
+			return 1
+		}
+		if ctx.Err() != nil {
+			l.err(providerLabel(provider) + " login failed")
+			l.rollback(name)
+			return 1
+		}
+		if !l.setupDir(name, "provider", liveNote) {
+			l.rollback(name)
+			return 1
+		}
+		if err := l.commitAttempt(ctx, name, "type=provider\nprovider="+provider+"\n"); err != nil {
+			if errors.Is(err, context.Canceled) {
+				// The cancellation landed while the profile was being
+				// provisioned: the attempt is taken back, not saved.
+				l.err(providerLabel(provider) + " login failed")
+			} else {
+				l.err("could not save profile '" + name + "'")
+			}
+			l.rollback(name)
+			return 1
+		}
+		if _, ok := l.readRaw(name); !ok {
+			l.rollback(name)
+			return 1
+		}
+		fmt.Println(l.accent + "Added" + l.reset + " " + name + " (" + providerLabel(provider) + ")")
+		fmt.Println(l.dim + "Set a default model:  ccmorph set " + name + " model <model-id>" + l.reset)
+		fmt.Println(l.dim + "Configure defaults: ccmorph config " + name + l.reset)
+		return 0
+	})
 }
 
 // addProviders is the provider logins the add menu offers, other than Claude:
@@ -866,8 +1072,16 @@ func providerDetail(p string) string {
 	return "Sign in to " + providerLabel(p) + " with your browser, through cliproxyapi"
 }
 
-// providerLogin is _ccm_provider_login: cliproxyapi's browser login into auth/<name>.
+// providerLogin is _ccm_provider_login: cliproxyapi's browser login into
+// auth/<name>. The standalone `login` runs it on a background context with no
+// name lock, exactly as it always has; the add path enters through
+// providerLoginChild with the attempt's context and mutex (ctx cancellation
+// ends the child, and a zero child exit after a cancellation is no result).
 func (l *launcher) providerLogin(name, provider string) bool {
+	return l.providerLoginChild(context.Background(), name, provider, nil)
+}
+
+func (l *launcher) providerLoginChild(ctx context.Context, name, provider string, nl *nameLock) bool {
 	bin, err := exec.LookPath("cliproxyapi")
 	if err != nil {
 		l.err("cliproxyapi not found — install it: " + util.ClipInstallStep())
@@ -908,9 +1122,16 @@ func (l *launcher) providerLogin(name, provider string) bool {
 	if atomicWrite(conf, yaml) != nil {
 		return false
 	}
-	cmd := exec.Command(bin, "-"+provider+"-login", "-config", conf)
+	if ctx.Err() != nil {
+		l.err(providerLabel(provider) + " login failed")
+		return false
+	}
+	cmd := exec.CommandContext(ctx, bin, "-"+provider+"-login", "-config", conf)
 	cmd.Stdin, cmd.Stdout, cmd.Stderr = os.Stdin, os.Stdout, os.Stderr
-	if cmd.Run() != nil {
+	cmd.ExtraFiles = extraNameLock(nl)
+	cmd.WaitDelay = 10 * time.Second
+	if cmd.Run() != nil || ctx.Err() != nil {
+		// A cancelled child's exit code — even zero — is no sign-in.
 		l.err(providerLabel(provider) + " login failed")
 		return false
 	}

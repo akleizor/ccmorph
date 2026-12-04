@@ -1,6 +1,7 @@
 package cli
 
 import (
+	"context"
 	"errors"
 	"os"
 	"os/exec"
@@ -526,6 +527,81 @@ func TestAddAPIKeyReportsTheSavedCredentialLocation(t *testing.T) {
 			if got, err := os.ReadFile(f.l.conf("sibling")); err != nil || string(got) != sibling {
 				t.Fatalf("the sibling conf was rewritten by the add: %q (%v)", got, err)
 			}
+		})
+	}
+}
+
+// The merge gate for #1209: the save itself is where a caught cancellation
+// must still be refused. A signal caught while the profile is being
+// provisioned — after the sign-in child is gone — arrives when the child
+// checks can no longer see it, so both browser methods answer through one
+// gate at the commit: a dead attempt never commits a conf, and a live one
+// always does.
+func TestTheAttemptSaveGateRefusesTheConfOfACancelledAttempt(t *testing.T) {
+	l := storeTestLauncher(t, "gated", "type=apikey\n", `{"env":{}}`)
+	if err := os.Remove(filepath.Join(l.dir, "gated.conf")); err != nil {
+		t.Fatal(err)
+	}
+	live, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	if err := l.commitAttempt(live, "gated", "type=sub\nemail=a@example.com\n"); err != nil {
+		t.Fatalf("a live attempt was refused its save: %v", err)
+	}
+	if got, err := os.ReadFile(filepath.Join(l.dir, "gated.conf")); err != nil ||
+		string(got) != "type=sub\nemail=a@example.com\n" {
+		t.Fatalf("the live save did not write the conf: %q (%v)", got, err)
+	}
+	if err := os.Remove(filepath.Join(l.dir, "gated.conf")); err != nil {
+		t.Fatal(err)
+	}
+	dead, cancelDead := context.WithCancel(context.Background())
+	cancelDead()
+	if err := l.commitAttempt(dead, "gated", "type=sub\nemail=a@example.com\n"); !errors.Is(err, context.Canceled) {
+		t.Fatalf("a cancelled attempt must be refused at the save, got: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(l.dir, "gated.conf")); !os.IsNotExist(err) {
+		t.Fatal("the cancelled attempt left a conf behind")
+	}
+}
+
+func TestNameLockRejectsALeafSwappedAfterLstat(t *testing.T) {
+	for _, kind := range []string{"fifo", "symlink"} {
+		t.Run(kind, func(t *testing.T) {
+			root := t.TempDir()
+			leaf := filepath.Join(root, "leaf")
+			target := filepath.Join(root, "target")
+			for _, p := range []string{leaf, target} {
+				if err := os.WriteFile(p, nil, 0o600); err != nil {
+					t.Fatal(err)
+				}
+			}
+			beforeNameLockOpen = func() {
+				if err := os.Remove(leaf); err != nil {
+					t.Fatal(err)
+				}
+				var err error
+				if kind == "fifo" {
+					err = syscall.Mkfifo(leaf, 0o600)
+				} else {
+					err = os.Symlink(target, leaf)
+				}
+				if err != nil {
+					t.Fatal(err)
+				}
+			}
+			t.Cleanup(func() { beforeNameLockOpen = nil })
+			f, err := openNameLock(leaf, os.O_RDONLY)
+			if f != nil {
+				f.Close()
+			}
+			if f != nil || err == nil || !strings.Contains(err.Error(), "not a regular file") {
+				t.Fatalf("the swapped %s must not open as a mutex: %v", kind, err)
+			}
+			beforeNameLockOpen = func() { t.Fatal("a known special file must not reach open") }
+			if _, err := openNameLock(leaf, os.O_RDONLY); err == nil {
+				t.Fatal("a known special file must be refused")
+			}
+
 		})
 	}
 }
