@@ -892,7 +892,15 @@ id, `[A-Za-z0-9._-]{1,64}`) and `CCMORPH_ATTEMPT` (digits). The launcher's
 The launcher turns the
 well-formed ones into Claude Code's `ANTHROPIC_CUSTOM_HEADERS` (`x-ccmorph-task`,
 `-attempt`) and clears the variables so the session's children never inherit
-them; a direct (no-adapter) launch carries none. Because the generated settings
+them; a direct (no-adapter) launch carries none. A launch that installs the
+owned transcript hook carries the same invocation's valid task and its parsed
+attempt to that hook through the launcher-only `_CCMORPH_USAGE_TASK` /
+`_CCMORPH_USAGE_ATTEMPT` pair; the pair is present even when untagged, so the
+hook takes it whole and never promotes a tag an outer launch exported, and the
+projection strips both keys from the settings layer. The hook writes `task` and
+`attempt` onto the transcript row beside the session it reads from the
+transcript; that is local receipt metadata, not a request header, and the
+public variables remain absent from the session. Because the generated settings
 strip every key the launch sets itself (the process environment must win), the
 one diagnostics interpreter that answers the launch's other settings-layer
 questions also brings back the user's own `env.ANTHROPIC_CUSTOM_HEADERS`, and
