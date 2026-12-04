@@ -14,6 +14,7 @@ import (
 	"runtime"
 	"slices"
 	"strings"
+	"time"
 )
 
 var goos = runtime.GOOS
@@ -301,6 +302,26 @@ func (l *launcher) contextEnv(name string, penv []string, explicit, defaultModel
 	if len(advisories) > 0 {
 		launchEnv = append(launchEnv, [2]string{"CCMORPH_ADVISE", util.Advise("ccmorph: " + strings.Join(advisories, "; "))})
 	}
+	// A launch that installs the owned transcript hook tells that hook this
+	// invocation's task, so the row it writes can join to the task while the
+	// public variables stay out of the session. The launch-only pair is present
+	// even when untagged (both values empty): the hook takes the pair whole and
+	// never promotes a tag an outer launch left in the environment. The read
+	// instant bounds the tags: a response stamped before it is an earlier
+	// launch's retry, which the cursor writes without tags rather than charging
+	// it to this launch's task.
+	if !subcommand && l.usageHook != "" {
+		task, attempt := "", ""
+		if t := os.Getenv("CCMORPH_TASK"); util.ValidTaskTag(t) {
+			task = t
+		}
+		if n := util.ParseAttemptTag(os.Getenv("CCMORPH_ATTEMPT")); n > 0 {
+			attempt = strconv.Itoa(n)
+		}
+		launchEnv = append(launchEnv, [2]string{"_CCMORPH_USAGE_TASK", task},
+			[2]string{"_CCMORPH_USAGE_ATTEMPT", attempt},
+			[2]string{"_CCMORPH_USAGE_SINCE", time.Now().UTC().Format(time.RFC3339Nano)})
+	}
 	for _, kv := range launchEnv {
 		if !slices.Contains(l.launchEnv, kv[0]) {
 			l.err("undeclared launch key " + kv[0])
@@ -344,7 +365,10 @@ func (l *launcher) contextEnv(name string, penv []string, explicit, defaultModel
 }
 
 // projectionArgs is _ccm_projection_args: the launch's options, then a --strip
-// for every key the launch env sets.
+// for every key the launch env sets. The owned hook's task pair and its read
+// instant are stripped whether or not this launch carries them: the process
+// environment must win, so a folded or generated settings env entry can never
+// hand the hook stale metadata.
 func projectionArgs(opts, penv []string) []string {
 	out := append([]string{}, opts...)
 	for _, e := range penv {
@@ -352,7 +376,8 @@ func projectionArgs(opts, penv []string) []string {
 			out = append(out, "--strip", k)
 		}
 	}
-	return out
+	return append(out, "--strip", "_CCMORPH_USAGE_TASK", "--strip", "_CCMORPH_USAGE_ATTEMPT",
+		"--strip", "_CCMORPH_USAGE_SINCE")
 }
 
 func (l *launcher) prepareAndProject(name string, acwArg, penv []string) int {

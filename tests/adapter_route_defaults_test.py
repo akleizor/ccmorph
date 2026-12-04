@@ -49,10 +49,10 @@ GH433_SNAPSHOT = ROOT / 'tests/fixtures/gh433_launch_snapshot.json'
 # Nothing else may move between two runs of the same tree, or the golden stops
 # pinning the launch and starts pinning the machine.
 GH433_VOLATILE = ('PWD', 'OLDPWD', 'SHLVL', '_', 'TMPDIR', 'LOGNAME')
-# And the one value the launcher mints fresh on every launch. It cannot be
-# compared -- it is a new id each time -- so the golden pins that the launch sets
+# And the values the launcher mints fresh on every launch. They cannot be
+# compared -- each is new each time -- so the golden pins that the launch sets
 # the key, and nothing about what it set it to.
-GH433_MINTED = ('CCMORPH_RELAY_ID',)
+GH433_MINTED = ('CCMORPH_RELAY_ID', '_CCMORPH_USAGE_SINCE')
 
 CLAUDE = '''#!/bin/sh
 case "$1" in --help) exit 0 ;; esac

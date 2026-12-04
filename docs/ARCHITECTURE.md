@@ -106,6 +106,7 @@ these tiers. A package imports its own tier and the tiers below it; test files a
 | engine | `shim`, `quota`, `agentproxy`, `router` | leaf, domain, util |
 | gateway | `quirks`, `adapter` | the tiers above; `adapter` also `quirks` |
 | cli | `cli` | everything but `quirks` |
+| scripts | `scripts` (non-installed checkers) | leaf, domain, util, engine |
 | cmd | `cmd/ccmorph-core` | everything |
 
 The core stays generic: nothing below the gateway tier imports `quirks` or `adapter`, and `shim` takes the quirks as hooks
@@ -892,8 +893,20 @@ id, `[A-Za-z0-9._-]{1,64}`) and `CCMORPH_ATTEMPT` (digits). The launcher's
 The launcher turns the
 well-formed ones into Claude Code's `ANTHROPIC_CUSTOM_HEADERS` (`x-ccmorph-task`,
 `-attempt`) and clears the variables so the session's children never inherit
-them; a direct (no-adapter) launch carries none. Because the generated settings
-strip every key the launch sets itself (the process environment must win), the
+them; a direct (no-adapter) launch carries none. A launch that installs the
+owned transcript hook carries the same invocation's valid task, its parsed
+attempt and the instant it began reading to that hook through the launcher-only
+`_CCMORPH_USAGE_TASK` / `_CCMORPH_USAGE_ATTEMPT` / `_CCMORPH_USAGE_SINCE`
+triple; the triple is present even when untagged, so the hook takes it whole and
+never promotes a tag an outer launch exported, and the projection strips all
+three keys from the settings layer. The hook writes `task` and `attempt` onto
+the transcript row beside the session it reads from the transcript; that is
+local receipt metadata, not a request header, and the public variables remain
+absent from the session. The cursor deliberately retries a response an earlier
+pass could not write, so a response stamped before this launch's instant keeps
+the schema's defaults instead of joining the retrying launch's task. Because
+the generated settings strip every key the launch sets itself (the process
+environment must win), the
 one diagnostics interpreter that answers the launch's other settings-layer
 questions also brings back the user's own `env.ANTHROPIC_CUSTOM_HEADERS`, and
 the launcher sends their lines in front of the tags, so a tagged launch no
