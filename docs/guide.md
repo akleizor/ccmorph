@@ -122,7 +122,11 @@ owning profile's `.conf` as `context_discovered` and leaves the original behind
 as a `.migrated` backup — your profile gains its own context data, nothing in it
 is removed. There is no shell to re-source: the
 new code is live on the next run. `ccmorph uninstall` removes the command
-and leaves your profiles alone: it lists what stays, wherever one of these
+and leaves your profiles alone: it asks first, defaulting to No, and a stdin
+holding no answer removes nothing and names the pipe command
+(`printf 'y' | ccmorph uninstall`). After the command is gone it prints the
+command that puts it back — a relink to the retained install, or the one-line
+install when no safe relink exists. It lists what stays, wherever one of these
 exists — the state root with its profiles and credentials (unless
 `CCMORPH_STATE_DIR` moved it, that is also the install directory, so its line
 names ccmorph's own program files beside the profiles); when

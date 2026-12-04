@@ -2820,5 +2820,340 @@ fi
         self.assertIn('saved-provider-model', out)
 
 
+class InstalledUninstallTest(unittest.TestCase):
+    """#1207: the command the installer placed must ask before it removes
+    itself. These cases run `$HOME/.local/bin/ccmorph`, never the harness's
+    shell function, and never export CCMORPH_LIB_DIR: the child finds its
+    runtime from its own link, as a person's command does.
+    """
+
+    def setUp(self):
+        self.tmp = Path(tempfile.mkdtemp(prefix='ccmorph-uninstall-'))
+        self.addCleanup(shutil.rmtree, self.tmp, ignore_errors=True)
+        self.home = self.tmp / 'home'
+        for d in (self.home, self.tmp / 'bin', self.tmp / 'tmpdir'):
+            d.mkdir(parents=True, exist_ok=True)
+        # An isolated HOME does not isolate macOS's login Keychain, so the
+        # no-default-keychain stub keeps every conf's credential in its file.
+        for name, body in (('security', FAKE_SECURITY),
+                           ('claude', '#!/bin/sh\nexit 0\n')):
+            stub = self.tmp / 'bin' / name
+            stub.write_text(body)
+            stub.chmod(0o755)
+
+    def env(self, *, home=None, xdg=None):
+        home = Path(home or self.home)
+        env = {'HOME': str(home), 'ZDOTDIR': str(home),
+               'PATH': f"{self.tmp / 'bin'}:/usr/bin:/bin",
+               'TMPDIR': str(self.tmp / 'tmpdir'), 'TERM': 'xterm', 'LANG': 'C.UTF-8'}
+        if xdg is not None:
+            env['XDG_CONFIG_HOME'] = str(xdg)
+        return env
+
+    def install(self, *, home=None, xdg=None):
+        home = Path(home or self.home)
+        home.mkdir(parents=True, exist_ok=True)
+        env = self.env(home=home, xdg=xdg)
+        result = subprocess.run(['sh', str(ROOT / 'install.sh')], env=env,
+                                stdin=subprocess.DEVNULL, capture_output=True,
+                                text=True, timeout=HANG_TIMEOUT)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        return env
+
+    def state(self, env):
+        if env.get('XDG_CONFIG_HOME'):
+            return Path(env['XDG_CONFIG_HOME']) / 'ccmorph'
+        return Path(env['HOME']) / '.config' / 'ccmorph'
+
+    def command(self, env):
+        return Path(env['HOME']) / '.local/bin/ccmorph'
+
+    def seed(self, env):
+        """A profile, a credential, a shared history, native Claude settings,
+        a neighbor executable and a plugin index spelled through the profile:
+        everything a refused uninstall must leave untouched and a consented one
+        must keep except for the plugin-index repair."""
+        state = self.state(env)
+        (state / 'profiles/work').mkdir(parents=True, exist_ok=True)
+        (state / 'work.conf').write_text('type=apikey\napi_key=uninstall-canary-credential')
+        (state / 'profiles/work/settings.json').write_text('{"model": "native-model"}\n')
+        claude = Path(env['HOME']) / '.claude'
+        (claude / 'projects/p').mkdir(parents=True, exist_ok=True)
+        (claude / 'projects/p/session.jsonl').write_text('{"sessionId": "s"}\n')
+        (claude / 'settings.json').write_text('{"native": true}\n')
+        (claude / 'plugins/marketplaces/example').mkdir(parents=True, exist_ok=True)
+        (claude / 'plugins/known_marketplaces.json').write_text(json.dumps({
+            'example': {'source': {'source': 'github', 'repo': 'owner/repo'},
+                        'installLocation': str(state / 'profiles/work/plugins/marketplaces/example')}}))
+        (Path(env['HOME']) / '.zshrc').write_text('# startup canary\n')
+        other = Path(env['HOME']) / '.local/bin/other-tool'
+        other.write_text('#!/bin/sh\nexit 0\n')
+        other.chmod(0o755)
+        return state
+
+    def kept_files(self, env):
+        state = self.state(env)
+        home = Path(env['HOME'])
+        return {str(p): p.read_bytes() for p in (
+            state / 'work.conf', state / 'profiles/work/settings.json',
+            home / '.claude/projects/p/session.jsonl', home / '.claude/settings.json',
+            home / '.claude/plugins/known_marketplaces.json', home / '.zshrc',
+            home / '.local/bin/other-tool')}
+
+    def test_uninstall_lists_the_exact_paths_and_terminal_refusals_change_nothing_issue_1207(self):
+        env = self.install()
+        self.seed(env)
+        cmd = self.command(env)
+        record = Path(env['HOME']) / '.local/bin/.ccmorph-libdir'
+        link = os.readlink(cmd)
+        before = self.kept_files(env)
+        for label, keys, says in (
+                ('Enter on the default No', b'\r', 'cancelled; nothing removed'),
+                ('n then Enter', b'n\r', 'cancelled; nothing removed'),
+                ('Escape', b'\x1b', 'Cancelled')):
+            with self.subTest(answer=label):
+                rc, out, missed = run_pty('exec "$HOME/.local/bin/ccmorph" uninstall', env,
+                                          [(b'Remove the ccmorph command?', keys)],
+                                          size=(40, 200))
+                self.assertIsNone(missed, out)
+                self.assertEqual(rc, 1, out)
+                rows = screen(out, columns=200)
+                self.assertIn('ccmorph uninstall removes:', rows)
+                self.assertIn('  ' + str(cmd), rows)
+                self.assertNotIn('  ' + str(record), rows)
+                self.assertIn('Your profiles and credentials stay.', out)
+                self.assertIn('plugin-index', out)
+                self.assertIn(says, out)
+                self.assertNotIn('Removed ', out)
+                self.assertNotIn('To put the command back', out)
+                self.assertNotIn('ln -s ', out)
+                self.assertNotIn('curl -fsSL', out)
+                self.assertEqual(os.readlink(cmd), link)
+                self.assertFalse(record.exists())
+                self.assertEqual(self.kept_files(env), before)
+
+    def test_uninstall_lists_a_seeded_legacy_record_issue_1207(self):
+        env = self.install()
+        self.seed(env)
+        cmd = self.command(env)
+        record = Path(env['HOME']) / '.local/bin/.ccmorph-libdir'
+        record.write_text(str(self.state(env)) + '\n')
+        link = os.readlink(cmd)
+        before = self.kept_files(env)
+        rc, out, missed = run_pty('exec "$HOME/.local/bin/ccmorph" uninstall', env,
+                                  [(b'Remove the ccmorph command?', b'\r')], size=(40, 200))
+        self.assertIsNone(missed, out)
+        self.assertEqual(rc, 1, out)
+        rows = screen(out, columns=200)
+        self.assertIn('  ' + str(cmd), rows)
+        self.assertIn('  ' + str(record), rows)
+        self.assertTrue(record.is_file())
+        self.assertEqual(os.readlink(cmd), link)
+        self.assertNotIn('Removed ', out)
+        self.assertEqual(self.kept_files(env), before)
+
+    def test_uninstall_closed_stdin_names_the_pipe_and_removes_nothing_issue_1207(self):
+        env = self.install()
+        self.seed(env)
+        cmd = self.command(env)
+        before = self.kept_files(env)
+        result = subprocess.run([str(cmd), 'uninstall'], env=env, stdin=subprocess.DEVNULL,
+                                capture_output=True, text=True, timeout=HANG_TIMEOUT)
+        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+        self.assertIn("no answer to confirm; nothing removed — confirm in a terminal, or "
+                      "pipe the answer: printf 'y' | ccmorph uninstall", result.stderr)
+        self.assertNotIn('Removed ', result.stdout + result.stderr)
+        self.assertNotIn('To put the command back', result.stdout + result.stderr)
+        self.assertTrue(cmd.is_symlink())
+        self.assertEqual(self.kept_files(env), before)
+
+    def test_uninstall_piped_no_blank_and_unrecognized_keep_everything_issue_1207(self):
+        env = self.install()
+        self.seed(env)
+        cmd = self.command(env)
+        before = self.kept_files(env)
+        for answer in ('n', 'n\n', '\n', 'maybe\n'):
+            with self.subTest(answer=answer):
+                result = subprocess.run([str(cmd), 'uninstall'], env=env, input=answer,
+                                        capture_output=True, text=True, timeout=HANG_TIMEOUT)
+                self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+                self.assertIn('cancelled; nothing removed', result.stderr)
+                self.assertNotIn('Removed ', result.stdout + result.stderr)
+                self.assertNotIn('To put the command back', result.stdout + result.stderr)
+                self.assertTrue(cmd.is_symlink())
+                self.assertEqual(self.kept_files(env), before)
+
+    def test_uninstall_terminal_yes_removes_and_preserves_user_state_issue_1207(self):
+        env = self.install()
+        self.seed(env)
+        cmd = self.command(env)
+        state = self.state(env)
+        record = Path(env['HOME']) / '.local/bin/.ccmorph-libdir'
+        record.write_text(str(state) + '\n')
+        conf = (state / 'work.conf').read_bytes()
+        rc, out, missed = run_pty('exec "$HOME/.local/bin/ccmorph" uninstall', env,
+                                  [(b'Remove the ccmorph command?', b'\x1b[B\r')],
+                                  size=(40, 220))
+        self.assertIsNone(missed, out)
+        self.assertEqual(rc, 0, out)
+        self.assertFalse(os.path.lexists(cmd))
+        self.assertFalse(record.exists())
+        self.assertEqual((state / 'work.conf').read_bytes(), conf)
+        self.assertTrue((state / 'profiles/work/settings.json').is_file())
+        home = Path(env['HOME'])
+        self.assertEqual((home / '.claude/projects/p/session.jsonl').read_text(),
+                         '{"sessionId": "s"}\n')
+        self.assertEqual((home / '.claude/settings.json').read_text(), '{"native": true}\n')
+        self.assertEqual((home / '.zshrc').read_text(), '# startup canary\n')
+        self.assertTrue((home / '.local/bin/other-tool').is_file())
+        index = json.loads((home / '.claude/plugins/known_marketplaces.json').read_text())
+        self.assertEqual(index['example']['installLocation'],
+                         str(home / '.claude/plugins/marketplaces/example'))
+        plain = '\n'.join(screen(out, columns=220))
+        self.assertIn('Removed ' + str(cmd) + '.', plain)
+        self.assertIn('(1 profiles', plain)  # the installer's retained-data report
+        self.assertIn('To put the command back', plain)
+        self.assertIn('ln -s ', plain)
+
+    def test_uninstall_piped_yes_without_a_newline_removes_issue_1207(self):
+        env = self.install()
+        self.seed(env)
+        cmd = self.command(env)
+        result = subprocess.run([str(cmd), 'uninstall'], env=env, input='y',
+                                capture_output=True, text=True, timeout=HANG_TIMEOUT)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn('ccmorph uninstall removes:', result.stderr)
+        self.assertIn('Remove the ccmorph command?', result.stderr)
+        self.assertFalse(os.path.lexists(cmd))
+        self.assertIn('Removed ' + str(cmd) + '.', result.stdout)
+        self.assertTrue((self.state(env) / 'work.conf').is_file())
+        # A fresh install with no profiles removes the same way.
+        bare = self.tmp / 'bare'
+        env = self.install(home=bare)
+        cmd = self.command(env)
+        result = subprocess.run([str(cmd), 'uninstall'], env=env, input='y\n',
+                                capture_output=True, text=True, timeout=HANG_TIMEOUT)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn('Remove the ccmorph command?', result.stderr)
+        self.assertFalse(os.path.lexists(cmd))
+        self.assertTrue((self.state(env) / 'install.sh').is_file())
+
+    def test_uninstall_keeps_a_separate_state_root_and_pre_override_profiles_issue_1207(self):
+        env = self.install()
+        self.seed(env)  # the pre-override profiles the code dir still holds
+        state = self.tmp / 'elsewhere'
+        (state / 'profiles/late').mkdir(parents=True)
+        (state / 'late.conf').write_text('type=apikey\napi_key=late-canary\n')
+        run_env = dict(env, CCMORPH_STATE_DIR=str(state))
+        cmd = self.command(env)
+        result = subprocess.run([str(cmd), 'uninstall'], env=run_env, input='y\n',
+                                capture_output=True, text=True, timeout=HANG_TIMEOUT)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn('Remove the ccmorph command?', result.stderr)
+        self.assertFalse(os.path.lexists(cmd))
+        self.assertTrue((Path(env['HOME']) / '.config/ccmorph/work.conf').is_file())
+        self.assertTrue((state / 'late.conf').is_file())
+        self.assertTrue((state / 'profiles/late').is_dir())
+        self.assertIn(str(Path(env['HOME']) / '.config/ccmorph'), result.stdout)
+        self.assertIn(str(state), result.stdout)
+
+    def test_uninstall_prints_a_working_relink_issue_1207(self):
+        env = self.install()
+        self.seed(env)
+        cmd = self.command(env)
+        state = self.state(env)
+        target = os.readlink(cmd)
+        conf = (state / 'work.conf').read_bytes()
+        result = subprocess.run([str(cmd), 'uninstall'], env=env, input='y\n',
+                                capture_output=True, text=True, timeout=HANG_TIMEOUT)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertFalse(os.path.lexists(cmd))
+        restore = [line.strip() for line in result.stdout.splitlines()
+                   if line.strip().startswith('ln -s ')]
+        self.assertEqual(restore, ['ln -s ' + target + ' ' + str(cmd)], result.stdout)
+        self.assertIn('To put the command back', result.stdout)
+        linked = subprocess.run(['sh', '-c', restore[0]], env=env, capture_output=True,
+                                text=True, timeout=HANG_TIMEOUT)
+        self.assertEqual(linked.returncode, 0, linked.stderr)
+        self.assertEqual(os.readlink(cmd), target)
+        version = subprocess.run([str(cmd), '--version'], env=env, capture_output=True,
+                                 text=True, timeout=HANG_TIMEOUT)
+        self.assertEqual(version.returncode, 0, version.stderr)
+        self.assertTrue(version.stdout.startswith('ccmorph '), version.stdout)
+        self.assertEqual((state / 'work.conf').read_bytes(), conf)
+
+    def test_uninstall_relink_quotes_a_space_and_apostrophe_path_issue_1207(self):
+        xdg = self.tmp / "sp ace'quote"
+        env = self.install(xdg=xdg)
+        self.seed(env)
+        cmd = self.command(env)
+        target = os.readlink(cmd)
+        # The variable is gone now, as it is on the host that installed under it:
+        # the link target, not the environment, is what a relink must restore.
+        run_env = self.env()
+        result = subprocess.run([str(cmd), 'uninstall'], env=run_env, input='y\n',
+                                capture_output=True, text=True, timeout=HANG_TIMEOUT)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        restore = [line.strip() for line in result.stdout.splitlines()
+                   if line.strip().startswith('ln -s ')]
+        self.assertEqual(len(restore), 1, result.stdout)
+        self.assertIn("'", restore[0])
+        linked = subprocess.run(['sh', '-c', restore[0]], env=run_env, capture_output=True,
+                                text=True, timeout=HANG_TIMEOUT)
+        self.assertEqual(linked.returncode, 0, linked.stderr)
+        self.assertEqual(os.readlink(cmd), target)
+        version = subprocess.run([str(cmd), '--version'], env=run_env, capture_output=True,
+                                 text=True, timeout=HANG_TIMEOUT)
+        self.assertEqual(version.returncode, 0, version.stderr)
+        self.assertTrue(version.stdout.startswith('ccmorph '), version.stdout)
+        self.assertTrue((xdg / 'ccmorph/work.conf').is_file())
+
+    def test_uninstall_falls_back_and_never_prints_a_false_restore_issue_1207(self):
+        # Legacy wiring: a regular command, so no safe symlink target exists to
+        # restore. CCMORPH_LIB_DIR is how such a command was run.
+        env = self.install(home=self.tmp / 'home-legacy')
+        cmd = self.command(env)
+        target = os.readlink(cmd)
+        cmd.unlink()
+        shutil.copy2(target, cmd)  # a regular command, as an old install left it
+        run_env = {**env, 'CCMORPH_LIB_DIR': str(self.state(env) / 'lib')}
+        result = subprocess.run([str(cmd), 'uninstall'], env=run_env, input='y\n',
+                                capture_output=True, text=True, timeout=HANG_TIMEOUT)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertFalse(os.path.lexists(cmd))
+        self.assertIn('To put the command back, run the one-line install:', result.stdout)
+        self.assertIn('sh -c "$(curl -fsSL https://github.com/akleizor/ccmorph/releases/'
+                      'latest/download/install.sh)"', result.stdout)
+        self.assertNotIn('ln -s ', result.stdout)
+
+        # A child that exits 0 without removing the command proves nothing: no
+        # restore instruction may claim the command is gone.
+        env = self.install(home=self.tmp / 'home-false-success')
+        cmd = self.command(env)
+        installer = self.state(env) / 'install.sh'
+        installer.write_text('#!/bin/sh\nexit 0\n')
+        installer.chmod(0o755)
+        result = subprocess.run([str(cmd), 'uninstall'], env=env, input='y\n',
+                                capture_output=True, text=True, timeout=HANG_TIMEOUT)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertTrue(os.path.lexists(cmd))
+        self.assertNotIn('To put the command back', result.stdout)
+        self.assertNotIn('ln -s ', result.stdout)
+        self.assertNotIn('curl -fsSL', result.stdout)
+
+        # A failing installer is not a removal either.
+        env = self.install(home=self.tmp / 'home-failure')
+        cmd = self.command(env)
+        installer = self.state(env) / 'install.sh'
+        installer.write_text('#!/bin/sh\nexit 3\n')
+        installer.chmod(0o755)
+        result = subprocess.run([str(cmd), 'uninstall'], env=env, input='y\n',
+                                capture_output=True, text=True, timeout=HANG_TIMEOUT)
+        self.assertEqual(result.returncode, 3, result.stdout + result.stderr)
+        self.assertTrue(os.path.lexists(cmd))
+        self.assertNotIn('To put the command back', result.stdout)
+        self.assertNotIn('ln -s ', result.stdout)
+
+
 if __name__ == '__main__':
     unittest.main()

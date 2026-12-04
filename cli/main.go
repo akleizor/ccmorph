@@ -1,10 +1,12 @@
 package cli
 
 import (
+	"errors"
 	"fmt"
 	"github.com/akleizor/ccmorph/router"
 	"github.com/akleizor/ccmorph/util"
 	"github.com/akleizor/ccmorph/util/paths"
+	"io/fs"
 	"maps"
 	"os"
 	"os/exec"
@@ -721,7 +723,7 @@ func (l *launcher) runInstaller(verb string, rest []string) int {
 	}
 	if !paths.IsFile(installer) {
 		l.err("no installer at " + installer + ", so ccmorph cannot " + verb + " itself. Run the one-line install once:")
-		fmt.Fprintln(os.Stderr, `  sh -c "$(curl -fsSL https://github.com/akleizor/ccmorph/releases/latest/download/install.sh)"`)
+		fmt.Fprintln(os.Stderr, "  "+oneLineInstall)
 		return 1
 	}
 	flag := "--uninstall"
@@ -733,9 +735,99 @@ func (l *launcher) runInstaller(verb string, rest []string) int {
 			env = append(env, "CCMORPH_REF="+rest[0])
 		}
 	}
+	if verb == "uninstall" {
+		return l.uninstallGate(installer, env)
+	}
 	cmd := exec.Command("sh", installer, flag)
 	cmd.Env, cmd.Stdin, cmd.Stdout, cmd.Stderr = env, os.Stdin, os.Stdout, os.Stderr
 	return exitCode(cmd.Run())
+}
+
+// oneLineInstall is the release installer command both the missing-installer
+// diagnostic and the uninstall restore's fallback print, so the two cannot
+// drift apart.
+const oneLineInstall = `sh -c "$(curl -fsSL https://github.com/akleizor/ccmorph/releases/latest/download/install.sh)"`
+
+// uninstallGate is the confirmation `ccmorph uninstall` owes before it removes
+// the command: rm's model, applied to the one destructive verb that used to
+// hand straight to install.sh. It lists the exact entries the installer's
+// `rm -f` would take, asks with No as the answer of no answer, and prints how
+// to put the command back once it is gone. The install root is still the
+// launcher's (CCMORPH_LIB_DIR or the executable's own link), never rebuilt
+// from the state root: the wiring that ran is the wiring a relink must restore.
+func (l *launcher) uninstallGate(installer string, env []string) int {
+	home := paths.Home()
+	bin := filepath.Join(home, ".local", "bin")
+	command := filepath.Join(bin, "ccmorph")
+	record := filepath.Join(bin, ".ccmorph-libdir")
+	var entries []string
+	commandPresent := false
+	for _, p := range []string{command, record} {
+		if _, err := os.Lstat(p); err != nil {
+			if errors.Is(err, fs.ErrNotExist) {
+				continue
+			}
+			l.err("cannot check " + p + ": " + err.Error() + "; nothing removed")
+			return 1
+		}
+		entries = append(entries, p)
+		if p == command {
+			commandPresent = true
+		}
+	}
+	if len(entries) == 0 {
+		l.err("nothing to remove: no command at " + command + " and no location record at " + record + "; nothing changed")
+		return 1
+	}
+	// The command link is the wiring that actually worked, so it is read before
+	// the installer removes it. Only the shipped shape names a safe relink
+	// target; anything else falls back to the installer the product documents.
+	restoreTarget := ""
+	if dest, err := os.Readlink(command); err == nil && filepath.IsAbs(dest) &&
+		filepath.Base(dest) == "ccmorph-core" && filepath.Base(filepath.Dir(dest)) == "libexec" {
+		restoreTarget = dest
+	}
+	fmt.Fprintln(os.Stderr, "ccmorph uninstall removes:")
+	for _, p := range entries {
+		fmt.Fprintln(os.Stderr, "  "+p)
+	}
+	fmt.Fprintln(os.Stderr, "Your profiles and credentials stay. On Yes the installer may repair the")
+	fmt.Fprintln(os.Stderr, "plugin-index paths and prints what it left; nothing else is removed.")
+	switch rc := uiConfirm("Remove the ccmorph command?"); rc {
+	case 0:
+	case 2:
+		// A leave at a terminal is already answered by the picker's own
+		// Cancelled line; only a stdin that closed without an answer needs the
+		// way through named, exactly as rm names it.
+		if !isTTY(0) {
+			l.err("no answer to confirm; nothing removed — confirm in a terminal, or pipe the answer: printf 'y' | ccmorph uninstall")
+		}
+		return 1
+	default:
+		l.err("cancelled; nothing removed")
+		return 1
+	}
+	cmd := exec.Command("sh", installer, "--uninstall")
+	cmd.Env, cmd.Stdin, cmd.Stdout, cmd.Stderr = env, os.Stdin, os.Stdout, os.Stderr
+	if code := exitCode(cmd.Run()); code != 0 {
+		return code
+	}
+	// A child that exits 0 is not proof the link went: only an absent command
+	// after the installer ran is. Leaving a newer command in place is never a
+	// reason to overwrite it with a relink.
+	if commandPresent && !paths.Lexists(command) {
+		if restoreTarget != "" {
+			if target, err := os.Stat(restoreTarget); err == nil &&
+				target.Mode().IsRegular() && target.Mode()&0o111 != 0 {
+				fmt.Println("To put the command back, run:")
+				fmt.Println("  ln -s " + shQuote(restoreTarget) + " " + shQuote(command))
+				return 0
+			}
+		}
+		fmt.Println("To put the command back, run the one-line install:")
+		fmt.Println("  " + oneLineInstall)
+	}
+	return 0
 }
 
 var (
@@ -1167,6 +1259,11 @@ install from the README once.`},
 	"uninstall": {"ccmorph uninstall", `Remove the ccmorph command from ~/.local/bin. Your profiles and credentials stay
 in ~/.config/ccmorph; it lists what it left (state, usage receipts, keychain
 items) with the commands that remove them, if you want them gone.
+This is always confirmed first, defaulting to No: a terminal answers
+the prompt, a pipe answers it with one line (printf 'y' | ccmorph uninstall),
+and a stdin holding no answer removes nothing.
+After the command is gone it prints the command that puts it back: a relink to
+the retained install, or the one-line install when no safe relink exists.
 A Homebrew install is not removed by this command: it lives under Homebrew's
 prefix, not in ~/.local/bin. Remove it with Homebrew instead:
   brew uninstall ccmorph

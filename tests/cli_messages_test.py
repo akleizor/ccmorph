@@ -411,7 +411,65 @@ def test_update_and_uninstall_help_name_the_homebrew_case_and_print_its_brew_com
     assert 'profiles and credentials stay' in uninstall_page
     assert 'not removed by this command' in uninstall_page
     assert 'not in ~/.local/bin' in uninstall_page
+    # The page names the confirmation and recovery flow, so a reader
+    # who meets the prompt knows the default and the way back.
+    assert 'defaulting to No' in uninstall_page
+    assert "printf 'y' | ccmorph uninstall" in uninstall_page
+    assert 'puts it back' in uninstall_page
+    assert 'relink' in uninstall_page
+    assert 'one-line install' in uninstall_page
     assert not (tmp_path / 'state' / 'profiles').exists(), 'help must not provision state'
+
+
+def test_uninstall_help_readme_and_guide_describe_one_confirmation_flow(tmp_path):
+    """#1207: the help page, README and guide must tell the same story about
+    the confirmation and the way back. Each names the default, the pipe answer,
+    the relink and the one-line-install fallback."""
+    env = _env_home(tmp_path, _keg(tmp_path, 'clone') / 'lib')
+    help_page = subprocess.run([str(ROOT / 'bin/ccmorph'), 'help', 'uninstall'], env=env,
+                               capture_output=True, text=True, timeout=HANG_TIMEOUT)
+    assert help_page.returncode == 0, help_page.stderr
+    texts = {'help': help_page.stdout,
+             'README': (ROOT / 'README.md').read_text(),
+             'guide': (ROOT / 'docs/guide.md').read_text()}
+    for where, text in texts.items():
+        flat = ' '.join(text.split())
+        for phrase in ('defaulting to No', "printf 'y' | ccmorph uninstall",
+                       'relink', 'one-line install'):
+            assert phrase in flat, (where, phrase, flat[:400])
+
+
+def test_uninstall_refuses_an_operand_before_the_confirmation_issue_1207(tmp_path):
+    # A Yes on stdin must not let a broken arity check turn an invalid
+    # operand into a destructive prompt. The operand is still status 2 with its
+    # usage line, no prompt opens, and nothing is removed.
+    env = _env_home(tmp_path, _keg(tmp_path, 'install') / 'lib')
+    result = subprocess.run([str(ROOT / 'bin/ccmorph'), 'uninstall', 'now'], env=env,
+                            input='y\n', capture_output=True, text=True, timeout=HANG_TIMEOUT)
+    assert result.returncode == 2, result.stdout + result.stderr
+    assert "unexpected argument 'now'" in result.stderr, result.stderr
+    assert 'usage: ccmorph uninstall' in result.stderr, result.stderr
+    assert 'Remove the ccmorph command?' not in result.stdout + result.stderr
+    assert not (tmp_path / 'home' / '.local' / 'bin' / 'ccmorph').exists()
+
+
+def test_uninstall_without_an_installer_refuses_before_asking_issue_1207(tmp_path):
+    # The missing-installer refusal keeps its place ahead of the new
+    # confirmation, so an old or packaged install is told the one-line command
+    # instead of being asked a question it cannot carry out.
+    root = _keg(tmp_path, 'install')
+    env = _env_home(tmp_path, root / 'lib')
+    command = tmp_path / 'home' / '.local' / 'bin' / 'ccmorph'
+    command.parent.mkdir(parents=True)
+    command.write_text('#!/bin/sh\nexit 0\n')
+    command.chmod(0o755)
+    result = subprocess.run([str(ROOT / 'bin/ccmorph'), 'uninstall'], env=env,
+                            input='y\n', capture_output=True, text=True, timeout=HANG_TIMEOUT)
+    assert result.returncode == 1, result.stdout + result.stderr
+    assert 'no installer at ' + str(root / 'install.sh') in result.stderr, result.stderr
+    assert 'sh -c "$(curl -fsSL https://github.com/akleizor/ccmorph/releases/latest/download/install.sh)"' in result.stderr, result.stderr
+    assert 'Remove the ccmorph command?' not in result.stdout + result.stderr
+    assert command.is_file()
 
 
 def test_update_help_example_is_durable_and_honest_about_what_it_installs(tmp_path):

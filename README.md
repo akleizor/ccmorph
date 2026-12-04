@@ -105,7 +105,11 @@ changed), or run the same install again; profiles, credentials, and `local.sh`
 are preserved. A git clone is updated with git, rebuilt with `make shim` and
 reinstalled from the clone — that is also the way to unreleased code.
 `ccmorph uninstall` removes the command and
-leaves your profiles alone; it lists what it left and the commands that remove it.
+leaves your profiles alone; it asks first, defaulting to No, and a stdin holding
+no answer removes nothing (a pipe confirms with `printf 'y' | ccmorph uninstall`).
+It lists what it left with the commands that remove it, and after the command is
+gone it prints the command that puts it back — a relink to the retained install,
+or the one-line install above when no safe relink exists.
 
 ## Quick start
 

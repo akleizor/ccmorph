@@ -802,8 +802,9 @@ print -r -- '{"example": {"source": {"source": "github", "repo": "owner/repo"}, 
   > "$d/home/.claude/plugins/known_marketplaces.json"
 # The command, not the installer file: `ccmorph uninstall` is what the user
 # runs, and the launcher that finds the runtime is what hands it to the
-# install.sh beside the found lib (the gate's repro shape).
-env -i HOME="$d/home" ZDOTDIR="$d/home" PATH="$d/home/.local/bin:$d/bin:/usr/bin:/bin" \
+# install.sh beside the found lib (the gate's repro shape). It asks first, so
+# the answer is piped: this case tests the report, not the prompt.
+printf 'y' | env -i HOME="$d/home" ZDOTDIR="$d/home" PATH="$d/home/.local/bin:$d/bin:/usr/bin:/bin" \
   ccmorph uninstall >"$d/out" 2>&1; rc=$?
 (( rc == 0 )) && grep -qF "Removed $d/home/.local/bin/ccmorph." "$d/out" \
   && ok "xdg-uninstall: exits 0 with the variable gone" || { fail "xdg-uninstall rc=$rc"; cat "$d/out"; }
@@ -2577,6 +2578,7 @@ if remote_run "$d" cmd && [[ -x "$d/home/.config/ccmorph/libexec/ccmorph-core" ]
 else
   fail "remote: a tree with only per-platform binaries did not install"
 fi
+_rel_asset=$d
 
 upd_env() {  # $1 = case; $2 = tarball served by the stub curl (default: 9.9.9)
   # Its stdout is the case path, so a fail() here would be swallowed with it:
@@ -2592,12 +2594,43 @@ upd_env() {  # $1 = case; $2 = tarball served by the stub curl (default: 9.9.9)
   cp "$d/home/.config/ccmorph/local.sh" "$d/local.sh.before"
   print -r -- "$d"
 }
-cmd_run() {  # $1 = case dir, rest = ccmorph arguments; the installed command, hermetic
+cmd_run() {  # $1 = case dir, [--stdin=FILE], rest = ccmorph arguments; the installed command, hermetic
   local d="$1"; shift
+  local input=/dev/null
+  if [[ "${1:-}" == --stdin=* ]]; then input="${1#--stdin=}"; shift; fi
   rm -f "$d/curl.argv"
   env -i HOME="$d/home" ZDOTDIR="$d/home" PATH="$d/bin:/usr/bin:/bin" TMPDIR="$d/tmp" \
-    "$d/home/.local/bin/ccmorph" "$@" >"$d/out" 2>"$d/err" </dev/null
+    "$d/home/.local/bin/ccmorph" "$@" >"$d/out" 2>"$d/err" <"$input"
 }
+
+# 14.0 the installed command asks before it removes itself, on a fresh
+# one-line install from the staged per-platform release fixture: closed stdin
+# keeps the command and names the pipe answer, and only a piped yes runs the
+# installed uninstaller — with no download either way.
+d=$_rel_asset
+cmd_run "$d" uninstall; rc=$?
+(( rc == 1 )) && [[ -e "$d/home/.local/bin/ccmorph" ]] \
+  && grep -qF "printf 'y' | ccmorph uninstall" "$d/err" \
+  && ok "release-asset uninstall: closed stdin exits 1, names the pipe and keeps the command" \
+  || { fail "release-asset uninstall: closed stdin rc=$rc"; cat "$d/out" "$d/err"; }
+[[ ! -e "$d/curl.argv" ]] \
+  && ok "release-asset uninstall: a refusal downloads nothing" || fail "release-asset uninstall: a refusal called curl"
+grep -qF 'To put the command back' "$d/out" \
+  && fail "release-asset uninstall: a refusal printed restore advice" || ok "release-asset uninstall: a refusal prints no restore advice"
+printf 'y' > "$d/yes"
+cmd_run "$d" --stdin="$d/yes" uninstall; rc=$?
+(( rc == 0 )) && [[ ! -e "$d/home/.local/bin/ccmorph" ]] \
+  && ok "release-asset uninstall: a piped yes removes the command" \
+  || { fail "release-asset uninstall: piped yes rc=$rc"; cat "$d/out" "$d/err"; }
+[[ ! -e "$d/curl.argv" ]] \
+  && ok "release-asset uninstall: the removal downloads nothing" || fail "release-asset uninstall: the removal called curl"
+_restore="$(grep -E '^  ln -s ' "$d/out" | sed 's/^  //')"
+[[ -n "$_restore" ]] && sh -c "$_restore" && ok "release-asset uninstall: the printed relink runs" \
+  || fail "release-asset uninstall: no printed relink ran: $_restore"
+cmd_run "$d" --version
+[[ "$(<"$d/out")" == 'ccmorph '* ]] \
+  && ok "release-asset uninstall: the relinked command answers --version" \
+  || { fail "release-asset uninstall: the relinked command does not run"; cat "$d/out" "$d/err"; }
 
 # 14.1 update: no ref is the latest release (the one-liner's default), new code
 # live, user state byte-identical.
@@ -2692,9 +2725,11 @@ grep -qi 'ref' "$d/err" && ok "update: a refused ref says what is wrong" || { fa
 cmd_run "$d" update main extra; rc=$?
 (( rc != 0 )) && [[ ! -e "$d/curl.argv" ]] \
   && ok "update: a second argument is refused, curl never called" || fail "update: accepted two arguments (rc=$rc)"
-cmd_run "$d" uninstall now; rc=$?
-(( rc != 0 )) && [[ -x "$d/home/.local/bin/ccmorph" ]] \
-  && ok "uninstall: an argument is refused and nothing is removed" || fail "uninstall: accepted an argument (rc=$rc)"
+print y > "$d/yes"
+cmd_run "$d" --stdin="$d/yes" uninstall now; rc=$?
+(( rc == 2 )) && grep -qF "unexpected argument 'now'" "$d/err" && [[ -x "$d/home/.local/bin/ccmorph" ]] \
+  && ok "uninstall: an argument is refused with its usage even when Yes is available, nothing removed" \
+  || { fail "uninstall: accepted an argument or prompted instead of refusing (rc=$rc)"; cat "$d/out" "$d/err"; }
 
 # 14.4 a git checkout is updated with git: a download copied over it would dirty it.
 d=$(upd_env upd_git) || fail "upd_git setup install rc!=0 (output above)"; mkdir -p "$d/home/.config/ccmorph/.git"
@@ -2716,14 +2751,29 @@ for verb in update uninstall; do
 done
 [[ -x "$d/home/.local/bin/ccmorph" ]] && ok "uninstall: a missing installer removes nothing" || fail "uninstall: removed the command without an installer"
 
-# 14.6 uninstall: the command goes, the profiles stay, and it says so.
-d=$(upd_env upd_rm) || fail "upd_rm setup install rc!=0 (output above)"; cmd_run "$d" uninstall; rc=$?
-(( rc == 0 )) && ok "uninstall: exits 0" || { fail "uninstall rc=$rc"; cat "$d/out" "$d/err" }
+# 14.6 uninstall: it asks first, then the command goes, the profiles stay, and
+# it prints the relink that puts the command back.
+d=$(upd_env upd_rm) || fail "upd_rm setup install rc!=0 (output above)"
+cmd_run "$d" uninstall; rc=$?
+(( rc == 1 )) && [[ -x "$d/home/.local/bin/ccmorph" ]] \
+  && grep -qF "printf 'y' | ccmorph uninstall" "$d/err" \
+  && ok "uninstall: a closed stdin exits 1, names the pipe and removes nothing" \
+  || { fail "uninstall: closed stdin rc=$rc"; cat "$d/out" "$d/err"; }
+print y > "$d/yes"
+cmd_run "$d" --stdin="$d/yes" uninstall; rc=$?
+(( rc == 0 )) && ok "uninstall: exits 0 with a piped yes" || { fail "uninstall rc=$rc"; cat "$d/out" "$d/err" }
 [[ ! -e "$d/home/.local/bin/ccmorph" ]] && ok "uninstall: the command is gone from ~/.local/bin" || fail "uninstall: the command is still on PATH"
 cmp -s "$d/work.conf.before" "$d/home/.config/ccmorph/work.conf" \
   && ok "uninstall: the profile is still there, byte-identical" || fail "uninstall: work.conf lost or changed"
+cmp -s "$d/local.sh.before" "$d/home/.config/ccmorph/local.sh" \
+  && ok "uninstall: local.sh is byte-identical" || fail "uninstall: local.sh lost or changed"
 grep -qF 'profiles' "$d/out" && ok "uninstall: says the profiles were kept" || { fail "uninstall: no word about profiles"; cat "$d/out" }
 [[ ! -e "$d/curl.argv" ]] && ok "uninstall: never downloads" || fail "uninstall: called curl"
+_restore="$(grep -E '^  ln -s ' "$d/out" | sed 's/^  //')"
+[[ -n "$_restore" ]] && sh -c "$_restore" && cmd_run "$d" --version \
+  && [[ "$(<"$d/out")" == 'ccmorph '* ]] \
+  && ok "uninstall: the printed relink restores a working command" \
+  || { fail "uninstall: the printed relink is missing or does not work: $_restore"; cat "$d/err"; }
 
 # 14.7 help: both verbs have their own entry, in the long list only.
 d=$(upd_env upd_help) || fail "upd_help setup install rc!=0 (output above)"
