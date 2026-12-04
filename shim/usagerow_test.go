@@ -1733,6 +1733,142 @@ func TestRecordTranscriptCarriesAValidSessionIDOnly(t *testing.T) {
 	}
 }
 
+// writeUsageRow tags the transcript row with the launch's task and attempt, so
+// a consumer joining spend by ticket accepts the row and its native session.
+// The launcher writes the launch-only pair into the owned hook's env; an
+// externally invoked hook reads the public pair. A pair is taken whole: an
+// internal tag never mixes with a public one, and no tag without a valid task.
+func TestWriteUsageRowTaskTags(t *testing.T) {
+	const session = "native-session-1"
+	str := func(s string) *string { return &s }
+	usage := usageRow{{"input_tokens", []byte("10")}}
+	for _, tc := range []struct {
+		name                                string
+		publicTask, publicAttempt           string
+		internalTask, internalAttempt       *string
+		transcriptSession, inheritedSession string
+		wantTask                            *string
+		wantAttempt                         int
+		wantSession                         string
+	}{
+		{
+			name: "valid task with attempt 2", publicTask: "issue-42", publicAttempt: "2",
+			transcriptSession: session, wantTask: str("issue-42"), wantAttempt: 2, wantSession: session,
+		},
+		{
+			name: "valid task with attempt 999", publicTask: "issue-42", publicAttempt: "999",
+			transcriptSession: session, wantTask: str("issue-42"), wantAttempt: 999, wantSession: session,
+		},
+		{
+			name: "valid task with attempt 1", publicTask: "issue-42", publicAttempt: "1",
+			transcriptSession: session, wantTask: str("issue-42"), wantAttempt: 1, wantSession: session,
+		},
+		{
+			name: "both unset", transcriptSession: session, wantAttempt: 1, wantSession: session,
+		},
+		{
+			name: "invalid task with valid attempt", publicTask: "a/b", publicAttempt: "2",
+			transcriptSession: session, wantAttempt: 1, wantSession: session,
+		},
+		{
+			name: "valid task with missing attempt", publicTask: "issue-42",
+			transcriptSession: session, wantTask: str("issue-42"), wantAttempt: 1, wantSession: session,
+		},
+		{
+			name: "valid task with malformed attempt", publicTask: "issue-42", publicAttempt: "2x",
+			transcriptSession: session, wantTask: str("issue-42"), wantAttempt: 1, wantSession: session,
+		},
+		{
+			name: "valid task with zero attempt", publicTask: "issue-42", publicAttempt: "0",
+			transcriptSession: session, wantTask: str("issue-42"), wantAttempt: 1, wantSession: session,
+		},
+		{
+			name: "valid task with out-of-range attempt", publicTask: "issue-42", publicAttempt: "1000",
+			transcriptSession: session, wantTask: str("issue-42"), wantAttempt: 1, wantSession: session,
+		},
+		{
+			name: "internal pair wins as a pair", publicTask: "issue-public", publicAttempt: "2",
+			internalTask: str("issue-internal"), internalAttempt: str("3"),
+			transcriptSession: session, wantTask: str("issue-internal"), wantAttempt: 3, wantSession: session,
+		},
+		{
+			name:       "an invalid internal attempt never falls back to the public one",
+			publicTask: "issue-public", publicAttempt: "2",
+			internalTask: str("issue-internal"), internalAttempt: str("nope"),
+			transcriptSession: session, wantTask: str("issue-internal"), wantAttempt: 1, wantSession: session,
+		},
+		{
+			name:       "an invalid internal task never mixes with the public pair",
+			publicTask: "issue-public", publicAttempt: "2",
+			internalTask: str("a b"), internalAttempt: str("3"),
+			transcriptSession: session, wantAttempt: 1, wantSession: session,
+		},
+		{
+			name:       "an empty internal task wins over the public pair",
+			publicTask: "issue-public", publicAttempt: "2",
+			internalTask: str(""), internalAttempt: str("3"),
+			transcriptSession: session, wantAttempt: 1, wantSession: session,
+		},
+		{
+			name:       "an inherited session id never replaces the transcript session",
+			publicTask: "issue-42", publicAttempt: "2",
+			transcriptSession: session, inheritedSession: "inherited-session-9",
+			wantTask: str("issue-42"), wantAttempt: 2, wantSession: session,
+		},
+		{
+			name:       "an inherited session id never fills a missing transcript session",
+			publicTask: "issue-42", publicAttempt: "2",
+			inheritedSession: "inherited-session-9",
+			wantTask:         str("issue-42"), wantAttempt: 2,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := stateHome(t)
+			t.Setenv("CCMORPH_TASK", tc.publicTask)
+			t.Setenv("CCMORPH_ATTEMPT", tc.publicAttempt)
+			pin := func(key string, v *string) {
+				t.Setenv(key, "")
+				if v == nil {
+					os.Unsetenv(key)
+					return
+				}
+				os.Setenv(key, *v)
+			}
+			pin("_CCMORPH_USAGE_TASK", tc.internalTask)
+			pin("_CCMORPH_USAGE_ATTEMPT", tc.internalAttempt)
+			t.Setenv("CLAUDE_CODE_SESSION_ID", tc.inheritedSession)
+			ok, err := writeUsageRow("sub", "", "resp-task-tags", "claude-opus-5-5",
+				"2026-11-05T10:00:00Z", tc.transcriptSession, "turn-task-tags", usage)
+			if err != nil || !ok {
+				t.Fatalf("writeUsageRow = %v, %v", ok, err)
+			}
+			all := rows(t, dir)
+			if len(all) != 1 {
+				t.Fatalf("rows = %v", all)
+			}
+			row := decodeRow(t, all[0])
+			if tc.wantTask == nil {
+				if row["task"] != nil {
+					t.Fatalf("task = %v, want null", row["task"])
+				}
+			} else if row["task"] != *tc.wantTask {
+				t.Fatalf("task = %v, want %q", row["task"], *tc.wantTask)
+			}
+			if row["attempt"] != float64(tc.wantAttempt) {
+				t.Fatalf("attempt = %v, want %d", row["attempt"], tc.wantAttempt)
+			}
+			gotSession, has := row["session"]
+			if tc.wantSession == "" {
+				if has {
+					t.Fatalf("session = %v, want none", gotSession)
+				}
+			} else if !has || gotSession != tc.wantSession {
+				t.Fatalf("session = %v, want %q", gotSession, tc.wantSession)
+			}
+		})
+	}
+}
+
 // #562, pinned before cli's sameFile and the shim's merged under util/paths:
 // the move's claim — a name already held in a day folder that is this very
 // row — is a hardlink pair, and a link sitting at that name is another row's

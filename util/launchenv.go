@@ -5,6 +5,7 @@ import (
 	"io"
 	"os"
 	"regexp"
+	"strconv"
 	"strings"
 )
 
@@ -22,6 +23,21 @@ func ValidTaskTag(s string) bool { return taskTagRE.MatchString(s) }
 // shim still requires the number to fall in 1..999; the shape is the one rule
 // the launcher and the shim share (#638).
 func ValidAttemptTag(s string) bool { return attemptTagRE.MatchString(s) }
+
+// ParseAttemptTag is the attempt number s spells, or 0 when s is not one: the
+// shape ValidAttemptTag allows and the 1..999 range the row and relay record.
+// The launcher and the shim ask this one rule, so a value written as the tag
+// and a value read back from it can never disagree.
+func ParseAttemptTag(s string) int {
+	if !ValidAttemptTag(s) {
+		return 0
+	}
+	n, err := strconv.Atoi(s)
+	if err != nil || n < 1 || n > 999 {
+		return 0
+	}
+	return n
+}
 
 // LaunchEnv is the profile's launch env pointed at the local bridge (base and key,
 // added when missing) or at the adapter (base only), plus the task tags the gateway

@@ -33,6 +33,24 @@ func TestTagValidatorsAreTheOnesTheShimAsks(t *testing.T) {
 	}
 }
 
+func TestParseAttemptTagIsTheShimsOneNumber(t *testing.T) {
+	// The shape admits 0 and the row's own 1..999 range is the second half of
+	// the rule; a caller that reads a decimal tag back must get what the shim
+	// would record, or the launcher and the writer disagree about attempt 0 and
+	// a value with leading zeros.
+	for _, tc := range []struct {
+		in   string
+		want int
+	}{
+		{"1", 1}, {"2", 2}, {"42", 42}, {"999", 999},
+		{"0", 0}, {"000", 0}, {"1000", 0}, {"-1", 0}, {"", 0}, {"1a", 0}, {" 2", 0},
+	} {
+		if got := ParseAttemptTag(tc.in); got != tc.want {
+			t.Errorf("ParseAttemptTag(%q) = %d, want %d", tc.in, got, tc.want)
+		}
+	}
+}
+
 func TestLaunchEnvRoutesThroughTheLocalHop(t *testing.T) {
 	run := func(stdin string, args ...string) []string {
 		var b strings.Builder

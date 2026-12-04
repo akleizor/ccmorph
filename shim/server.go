@@ -138,10 +138,8 @@ func tagsOf(h http.Header) taskTags {
 	if parent := strings.TrimSpace(h.Get("x-ccmorph-parent")); util.ValidTaskTag(parent) && parent != bearerKey(h) {
 		t.parent = &parent
 	}
-	if a := strings.TrimSpace(h.Get("x-ccmorph-attempt")); util.ValidAttemptTag(a) {
-		if n, _ := strconv.Atoi(a); n > 0 && n < 1000 {
-			t.attempt = n
-		}
+	if a := util.ParseAttemptTag(strings.TrimSpace(h.Get("x-ccmorph-attempt"))); a > 0 {
+		t.attempt = a
 	}
 	return t
 }

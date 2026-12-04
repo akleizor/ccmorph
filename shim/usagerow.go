@@ -237,6 +237,30 @@ func parseLine(line []byte) (transcriptEntry, usageRow, bool) {
 	return e, usage, true
 }
 
+// transcriptTags is the task attribution of the launch that owns this hook.
+// The launcher hands the owned hook the launch-only pair
+// (_CCMORPH_USAGE_TASK/_CCMORPH_USAGE_ATTEMPT), so the public variables stay
+// scrubbed from the session; a hook invoked outside a launch reads the public
+// pair instead. A pair is taken whole: the internal task key's presence — even
+// empty — means the public pair is never consulted, so a nested launch cannot
+// promote an inherited tag. Neither name is recorded unless the task is a valid
+// tag, and an attempt is an override only beside a valid task.
+func transcriptTags() taskTags {
+	t := noTags
+	task, attempt := os.Getenv("CCMORPH_TASK"), os.Getenv("CCMORPH_ATTEMPT")
+	if internal, ok := os.LookupEnv("_CCMORPH_USAGE_TASK"); ok {
+		task, attempt = internal, os.Getenv("_CCMORPH_USAGE_ATTEMPT")
+	}
+	if !util.ValidTaskTag(task) {
+		return t
+	}
+	t.task = &task
+	if n := util.ParseAttemptTag(attempt); n > 0 {
+		t.attempt = n
+	}
+	return t
+}
+
 // writeUsageRow writes one complete row for a response the client itself
 // recorded. turnID makes the write idempotent: the same response always owns
 // the same row, so a re-read replaces it instead of spilling a duplicate.
@@ -335,6 +359,7 @@ func writeUsageRow(profile, pricing, responseID, model, timestamp, session, turn
 		}
 	}
 	s := newSidecar(profile, "transcript")
+	s.tags = transcriptTags()
 	if util.ValidTaskTag(session) {
 		s.tags.session = &session
 	}
