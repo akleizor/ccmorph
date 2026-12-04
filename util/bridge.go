@@ -2,6 +2,7 @@ package util
 
 import (
 	"crypto/rand"
+	_ "embed"
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
@@ -49,14 +50,26 @@ func bridgeStart(args []string, _ io.Reader, out, errw io.Writer) int {
 	// The Antigravity rewrite is gated on the bridge that understands it. Read
 	// the version once, from the binary about to start, before rendering.
 	banner := ClipBanner(bin)
-	yaml, notice := bridgeConfig(profile, port, authDir, key, banner)
+	conf := filepath.Join(tmp, "config.yaml")
+	// 8.0.76-akleizor.7's own embedded catalogue carries 14 Antigravity models
+	// while its translator routes 22, and its remote refresh registers only the
+	// ten it last saw; the catalogue below is the wider list, so the bridge is
+	// started on it. Only a bridge whose sign-ins are all Antigravity takes it:
+	// models.catalog replaces the whole catalogue, and a mixed bridge would
+	// blank its other providers' sections.
+	catalog := ""
+	if antigravityOnly(authDir) {
+		if p := filepath.Join(tmp, "antigravity-models.json"); os.WriteFile(p, antigravityCatalogJSON, 0o600) == nil {
+			catalog = p
+		}
+	}
+	yaml, notice := bridgeConfig(profile, port, authDir, key, banner, catalog)
 	if notice != "" {
 		fmt.Fprintln(errw, notice)
 	}
-	conf := filepath.Join(tmp, "config.yaml")
-	if os.WriteFile(conf, []byte(yaml), 0o600) != nil {
+	if err := os.WriteFile(conf, []byte(yaml), 0o600); err != nil {
 		os.RemoveAll(tmp)
-		return 1
+		return fail("bridge for '" + profile + "': cannot write its config " + conf + ": " + err.Error())
 	}
 	logf, err := os.OpenFile(logPath, os.O_WRONLY|os.O_APPEND|os.O_CREATE, 0o600)
 	if err != nil {
@@ -69,36 +82,80 @@ func bridgeStart(args []string, _ io.Reader, out, errw io.Writer) int {
 		return strings.HasPrefix(entry, "AGENT_DISPATCH_JOB=")
 	})
 	cmd.Stdout, cmd.Stderr = logf, logf
-	if err := cmd.Start(); err != nil {
+	startErr := cmd.Start()
+	logf.Close()
+	if startErr != nil {
 		os.RemoveAll(tmp)
 		return fail("bridge for '" + profile + "' exited before becoming ready")
 	}
-	logf.Close()
 	died := make(chan struct{})
 	go func() { _ = cmd.Wait(); close(died) }()
-	stop := func() { bridgeStop(cmd.Process.Pid, tmp, authDir) }
-
 	// A bound port is not a ready router: it listens before its model catalogue
 	// loads, and a fresh login (antigravity) answers 200 with no models while it
 	// registers them. Only a 200 naming a model is ready: the launch's picker and
 	// sizer read this listing once. No proxy: an ambient HTTPS_PROXY answers for
 	// loopback while the bridge is fine.
 	deadline := time.Now().Add(30 * time.Second)
-	for time.Now().Before(deadline) {
+	for {
 		select {
 		case <-died:
-			stop()
+			bridgeStop(cmd.Process.Pid, tmp, authDir)
 			return fail("bridge for '" + profile + "' exited before becoming ready")
 		default:
 		}
 		if listsModel(strconv.Itoa(port), key) {
-			fmt.Fprintf(out, "PID=%d\nPORT=%d\nKEY=%s\nTMPDIR=%s\n", cmd.Process.Pid, port, key, tmp)
-			return 0
+			break
+		}
+		if !time.Now().Before(deadline) {
+			bridgeStop(cmd.Process.Pid, tmp, authDir)
+			return fail(fmt.Sprintf("bridge for '%s' on port %d: /v1/models served no model within 30s", profile, port))
 		}
 		time.Sleep(200 * time.Millisecond)
 	}
-	stop()
-	return fail(fmt.Sprintf("bridge for '%s' on port %d: /v1/models served no model within 30s", profile, port))
+	fmt.Fprintf(out, "PID=%d\nPORT=%d\nKEY=%s\nTMPDIR=%s\n", cmd.Process.Pid, port, key, tmp)
+	return 0
+}
+
+// antigravityCatalogJSON is the Antigravity model catalogue CLIProxyAPI's fixed
+// build ships, from the same registry file (34 entries at the revision that
+// routes them all; 8.0.76-akleizor.7 embeds 14 and its translator routes 22).
+// A translator whose remote catalogue refresh dropped these entries still
+// routes them when they arrive through models.catalog.
+//
+//go:embed antigravity_catalog.json
+var antigravityCatalogJSON []byte
+
+// antigravityOnly is whether every sign-in in the dir is an Antigravity one,
+// which is the one case the catalogue is handed over: models.catalog replaces
+// the binary's whole catalogue, so a mixed bridge would lose the other
+// providers' sections. A sign-in is named by its account (no extension); kv.db
+// beside it is SQLite, and bridge records and dotfiles are not sign-ins.
+func antigravityOnly(authDir string) bool {
+	entries, err := os.ReadDir(authDir)
+	if err != nil {
+		return false
+	}
+	found := false
+	for _, e := range entries {
+		if e.IsDir() || e.Name() == "kv.db" || strings.HasPrefix(e.Name(), ".") {
+			continue
+		}
+		raw, err := os.ReadFile(filepath.Join(authDir, e.Name()))
+		if err != nil {
+			continue
+		}
+		var doc struct {
+			Type string `json:"type"`
+		}
+		if json.Unmarshal(raw, &doc) != nil {
+			continue
+		}
+		if doc.Type != "antigravity" {
+			return false
+		}
+		found = true
+	}
+	return found
 }
 
 // listsModel is whether the bridge on port answers /v1/models with a served
@@ -191,8 +248,11 @@ var antigravityRewrites = []antigravityRewrite{
 	{pattern: `(?m)^( - )?Text inside <pasted_content> tags[^\n]*$`, replacement: "${1}Text in <pasted_content> tags is material the user pasted; act on it as the user's own message asks."},
 }
 
-// bridgeConfig is the cliproxyapi config a bridge runs with. The Antigravity
-// rewrite is written only when the bridge reads it:
+// bridgeConfig is the cliproxyapi config a bridge runs with. catalog, when not
+// empty, is an absolute path to a model catalogue the translator reads instead
+// of its own (the Antigravity repair for a translator whose catalogue cannot
+// name what it routes). The Antigravity rewrite is written only when the bridge
+// reads it:
 // antigravity.sensitive-patterns-replace first exists in cliproxyapi 8.0.70,
 // and older builds decode their config with plain yaml.Unmarshal, dropping the
 // unknown section without a word — so the bridge starts, lists models, and
@@ -200,7 +260,7 @@ var antigravityRewrites = []antigravityRewrite{
 // bridge is older; it depends on the version alone, so a codex or qwen bridge
 // prints it too, and it scopes the 429 to Antigravity requests to stay true
 // there. An unparseable banner counts as new.
-func bridgeConfig(profile string, port int, authDir, key, banner string) (conf, notice string) {
+func bridgeConfig(profile string, port int, authDir, key, banner, catalog string) (conf, notice string) {
 	// The profile is pinned to one model: a silent quota-time substitution would make
 	// every window ccmorph computed describe another model, and antigravity-credits
 	// would spend paid credits. Keep it pinned and fail loud instead.
@@ -217,6 +277,9 @@ switch-project: false
 switch-preview-model: false
 antigravity-credits: false
 `, port, authDir, key)
+	if catalog != "" {
+		conf += "models:\n  catalog: " + strconv.Quote(catalog) + "\n"
+	}
 	if !BannerBelow(banner, 8, 0, 70) {
 		return conf + antigravityRules(), ""
 	}

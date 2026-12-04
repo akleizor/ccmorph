@@ -253,6 +253,17 @@ same way, and a Claude token or API key profile has its credential replaced
 with `ccmorph config <profile>` — though an API key Claude Code was told to
 refuse is re-allowed by `ccmorph login <profile>` instead.
 
+A provider bridge runs on the product's own model catalogue. For Antigravity,
+the installed cliproxyapi can lose the account's model families when its remote
+catalogue refresh drops them — 8.0.76-akleizor.7 had registered ten and answered
+`unknown provider for model` for the rest of the account's list — so a bridge
+whose sign-ins are all Antigravity starts on CLIProxyAPI's wider Antigravity
+catalogue instead. Every model that build can route is then listed and
+answerable from the first second, not just the survivors of a refresh. A bridge
+that also holds another provider's sign-in keeps the binary's own catalogue:
+`models.catalog` replaces every section, and that provider's models would be
+lost.
+
 `proxy` is a legacy alias retained only so existing profile files keep working.
 New profiles use `apikey`; endpoint, dialect, network route, model, and effort are
 separate settings rather than additional profile types.
@@ -430,6 +441,14 @@ one to repair a tier whose native target the endpoint does not serve, or to make
 the tier mean a model you chose on merit. Either way the alias, not just the
 picker row, resolves to it: helper calls and subagents follow, so a cross-family
 mapping answers from a different model than the row's name suggests.
+
+A launch whose route answers its listing names, before Claude Code starts, each
+mapping the listing does not carry — the conf key, the id, the conf to repair and
+the command that lists what is served. The session still starts; the line is
+there because a subagent or `/model` on that tier would otherwise answer the
+gateway's error on first use. The same listing refuses an explicit
+`ccmorph run <profile> --model <id>` a provider bridge does not carry, before the
+session opens.
 
 A mapping does **not** grant the 1M window. For a `claude-*` id the window comes
 from the id itself, and ccmorph adds the `[1m]` suffix only to an explicit launch
