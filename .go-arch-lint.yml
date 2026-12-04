@@ -47,6 +47,8 @@ components:
     in: adapter
   cli:
     in: cli
+  scripts:
+    in: scripts
   cmd:
     in: cmd/**
 deps:
@@ -64,5 +66,7 @@ deps:
     mayDependOn: [leaf, domain, util, engine, quirks]
   cli:
     mayDependOn: [leaf, domain, util, engine, adapter]
+  scripts:
+    mayDependOn: [leaf, domain, util, engine]
   cmd:
     mayDependOn: [leaf, domain, util, engine, quirks, adapter, cli]

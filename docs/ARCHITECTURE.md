@@ -106,6 +106,7 @@ these tiers. A package imports its own tier and the tiers below it; test files a
 | engine | `shim`, `quota`, `agentproxy`, `router` | leaf, domain, util |
 | gateway | `quirks`, `adapter` | the tiers above; `adapter` also `quirks` |
 | cli | `cli` | everything but `quirks` |
+| scripts | `scripts` (non-installed checkers) | leaf, domain, util, engine |
 | cmd | `cmd/ccmorph-core` | everything |
 
 The core stays generic: nothing below the gateway tier imports `quirks` or `adapter`, and `shim` takes the quirks as hooks
