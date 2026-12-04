@@ -76,6 +76,7 @@ var LaunchEnv = []string{
 	"CCMORPH_ATTEMPT",
 	"_CCMORPH_USAGE_TASK",
 	"_CCMORPH_USAGE_ATTEMPT",
+	"_CCMORPH_USAGE_SINCE",
 }
 
 // ProfileEnv: the keys a conf may set as env.<NAME>; the mapping keys come first.

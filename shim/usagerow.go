@@ -239,16 +239,32 @@ func parseLine(line []byte) (transcriptEntry, usageRow, bool) {
 
 // transcriptTags is the task attribution of the launch that owns this hook.
 // The launcher hands the owned hook the launch-only pair
-// (_CCMORPH_USAGE_TASK/_CCMORPH_USAGE_ATTEMPT), so the public variables stay
-// scrubbed from the session; a hook invoked outside a launch reads the public
-// pair instead. A pair is taken whole: the internal task key's presence — even
+// (_CCMORPH_USAGE_TASK/_CCMORPH_USAGE_ATTEMPT) and the instant that launch
+// began reading (_CCMORPH_USAGE_SINCE), so the public variables stay scrubbed
+// from the session; a hook invoked outside a launch reads the public pair
+// instead. A pair is taken whole: the internal task key's presence — even
 // empty — means the public pair is never consulted, so a nested launch cannot
 // promote an inherited tag. Neither name is recorded unless the task is a valid
 // tag, and an attempt is an override only beside a valid task.
-func transcriptTags() taskTags {
+//
+// The cursor deliberately retries a response an earlier pass could not write.
+// Such a response is stamped before this launch's instant, so it is recorded
+// without tags: the retrying launch must not charge another launch's spend to
+// its own task. A response with no readable stamp is not claimed either. Only
+// the launch pair carries an instant; a caller who exports the public pair is
+// naming this invocation's tags explicitly.
+func transcriptTags(timestamp string) taskTags {
 	t := noTags
 	task, attempt := os.Getenv("CCMORPH_TASK"), os.Getenv("CCMORPH_ATTEMPT")
 	if internal, ok := os.LookupEnv("_CCMORPH_USAGE_TASK"); ok {
+		since, err := time.Parse(time.RFC3339Nano, os.Getenv("_CCMORPH_USAGE_SINCE"))
+		if err != nil {
+			return t
+		}
+		ts, err := time.Parse(time.RFC3339Nano, timestamp)
+		if err != nil || ts.Before(since) {
+			return t
+		}
 		task, attempt = internal, os.Getenv("_CCMORPH_USAGE_ATTEMPT")
 	}
 	if !util.ValidTaskTag(task) {
@@ -359,7 +375,7 @@ func writeUsageRow(profile, pricing, responseID, model, timestamp, session, turn
 		}
 	}
 	s := newSidecar(profile, "transcript")
-	s.tags = transcriptTags()
+	s.tags = transcriptTags(timestamp)
 	if util.ValidTaskTag(session) {
 		s.tags.session = &session
 	}

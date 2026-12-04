@@ -47,7 +47,7 @@ provider_only = needs_loopback
 # folder the account has not trusted — the stop a headless check hits in a new
 # folder, which is why such a check needs one already trusted.
 CLAUDE = r'''#!/usr/bin/env python3
-import json, os, re, subprocess, sys
+import datetime, json, os, re, subprocess, sys
 home = os.environ["HOME"]
 log = os.path.join(home, "claude.log")
 def note(line):
@@ -58,7 +58,7 @@ if any(a == "--help" for a in sys.argv[1:]):
 note("ARGS=" + " ".join(sys.argv[1:]))
 for key in ("ANTHROPIC_BASE_URL", "ANTHROPIC_UNIX_SOCKET", "HTTPS_PROXY", "https_proxy",
             "NODE_EXTRA_CA_CERTS", "CLAUDE_CONFIG_DIR", "CCMORPH_TASK", "CCMORPH_ATTEMPT",
-            "_CCMORPH_USAGE_TASK", "_CCMORPH_USAGE_ATTEMPT"):
+            "_CCMORPH_USAGE_TASK", "_CCMORPH_USAGE_ATTEMPT", "_CCMORPH_USAGE_SINCE"):
     note(key + "=" + os.environ.get(key, "<unset>"))
 cfg = os.environ["CLAUDE_CONFIG_DIR"]
 with open(os.path.join(cfg, "settings.json")) as f:
@@ -82,6 +82,12 @@ if fresh:
         f.write(str(turn))
 request = "req_e2e_%d" % turn if fresh else "req_e2e"
 message = "msg_e2e_%d" % turn if fresh else "msg_e2e"
+# A fresh-turn transcript is stamped when this stub writes it: the hook only
+# tags a response at or after the launch's read instant, never one of its own
+# fixed-past fixtures (that line stands for an earlier launch's retry).
+stamp = "2026-11-05T10:00:00.000Z"
+if fresh:
+    stamp = datetime.datetime.now(datetime.timezone.utc).isoformat()
 if "remote-control" in sys.argv[1:]:
     state = {}
     try:
@@ -103,11 +109,20 @@ with open(transcript, mode) as f:
     if mode == "w":
         f.write(json.dumps({"type": "user", "uuid": "u0",
                             "message": {"role": "user", "content": "hi"}}) + "\n")
+    if os.environ.get("CCMORPH_TEST_RETRY_LINE") == "1":
+        # A response an earlier launch never got a row for: the hook still owes
+        # it and retries it on this pass.
+        f.write(json.dumps({
+            "type": "assistant", "uuid": "u-retry", "requestId": "req_retry",
+            "sessionId": "0b9e5a52-1c7d-4f1e-9a43-2f6d3c8e7a10",
+            "timestamp": "2026-11-05T10:00:00.000Z",
+            "message": {"id": "msg_retry", "model": "claude-opus-5-5", "usage": usage},
+            "content": [{"type": "text"}]}) + "\n")
     for uuid, block in blocks:
         f.write(json.dumps({
             "type": "assistant", "uuid": uuid, "requestId": request,
             "sessionId": "0b9e5a52-1c7d-4f1e-9a43-2f6d3c8e7a10",
-            "timestamp": "2026-11-05T10:00:00.000Z",
+            "timestamp": stamp,
             "message": {"id": message, "model": "claude-opus-5-5", "usage": usage},
             "content": [{"type": block}]}) + "\n")
 hook_input = json.dumps({"session_id": "s1", "transcript_path": transcript,
@@ -382,21 +397,26 @@ def test_codex_task_receipt(tmp_path):
     child = box.log().splitlines()[before:]
     assert "_CCMORPH_USAGE_TASK=issue-1205" in child, child
     assert "_CCMORPH_USAGE_ATTEMPT=2" in child, child
+    assert any(l.startswith("_CCMORPH_USAGE_SINCE=") and l != "_CCMORPH_USAGE_SINCE=<unset>"
+               for l in child), child
     assert "CCMORPH_TASK=<unset>" in child and "CCMORPH_ATTEMPT=<unset>" in child, child
 
     before = len(box.log().splitlines())
-    # A folded settings layer that names the internal pair must not hand the
-    # untagged launch stale metadata: the projection strips both keys.
+    # A folded settings layer that names the internal triple must not hand the
+    # untagged launch stale metadata: the projection strips all three keys.
     (box.state / "profiles/codex/settings.profile.json").write_text(json.dumps({"env": {
-        "_CCMORPH_USAGE_TASK": "stale-layer-task", "_CCMORPH_USAGE_ATTEMPT": "9"}}))
+        "_CCMORPH_USAGE_TASK": "stale-layer-task", "_CCMORPH_USAGE_ATTEMPT": "9",
+        "_CCMORPH_USAGE_SINCE": "2026-11-05T09:00:00Z"}}))
     out = box.run("codex", {
         "CCMORPH_TEST_FRESH_TURNS": "1",
         "_CCMORPH_USAGE_TASK": "stale-task", "_CCMORPH_USAGE_ATTEMPT": "9",
+        "_CCMORPH_USAGE_SINCE": "2026-11-05T09:00:00Z",
         "TMPDIR": str(tmp)})
     assert out.returncode == 0, out.stderr
     generated = json.loads((box.state / "profiles/codex/settings.json").read_text())
     assert "_CCMORPH_USAGE_TASK" not in generated.get("env", {}), generated
     assert "_CCMORPH_USAGE_ATTEMPT" not in generated.get("env", {}), generated
+    assert "_CCMORPH_USAGE_SINCE" not in generated.get("env", {}), generated
     files = box.wait_rows(2)
     assert len(files) == 2, [f.read_text() for f in files]
     rows = [json.loads(f.read_text()) for f in files]
@@ -410,6 +430,33 @@ def test_codex_task_receipt(tmp_path):
     assert joined(rows, "stale-task", NATIVE_SESSION) == [], rows
     child = box.log().splitlines()[before:]
     assert "_CCMORPH_USAGE_TASK=" in child and "_CCMORPH_USAGE_ATTEMPT=" in child, child
+    assert "CCMORPH_TASK=<unset>" in child and "CCMORPH_ATTEMPT=<unset>" in child, child
+
+    # A later launch under its own task retries a response the first launch left
+    # unwritten, beside a response of its own. The retry is stamped before this
+    # launch began reading, so it keeps the schema defaults: another launch's
+    # spend never joins this launch's task.
+    before = len(box.log().splitlines())
+    out = box.run("codex", {
+        "CCMORPH_TASK": "issue-1206", "CCMORPH_ATTEMPT": "3",
+        "CCMORPH_TEST_FRESH_TURNS": "1", "CCMORPH_TEST_RETRY_LINE": "1",
+        "TMPDIR": str(tmp)})
+    assert out.returncode == 0, out.stderr
+    files = box.wait_rows(4)
+    assert len(files) == 4, [f.read_text() for f in files]
+    rows = [json.loads(f.read_text()) for f in files]
+    by_id = {r["response_id"]: r for r in rows}
+    retried = by_id["msg_retry"]
+    assert retried["task"] is None and retried["attempt"] == 1, retried
+    assert retried["session"] == NATIVE_SESSION, retried
+    assert retried["complete"] is True and retried["usage"]["estimated_cost"] > 0, retried
+    fresh = by_id["msg_e2e_3"]
+    assert fresh["task"] == "issue-1206" and fresh["attempt"] == 3, fresh
+    assert fresh["session"] == NATIVE_SESSION, fresh
+    assert joined(rows, "issue-1206", NATIVE_SESSION) == [fresh], rows
+    assert joined(rows, "issue-1205", NATIVE_SESSION) == [row], rows
+    child = box.log().splitlines()[before:]
+    assert "_CCMORPH_USAGE_TASK=issue-1206" in child, child
     assert "CCMORPH_TASK=<unset>" in child and "CCMORPH_ATTEMPT=<unset>" in child, child
 
 
@@ -445,10 +492,12 @@ def test_a_direct_launch_carries_no_usage_tags(tmp_path):
     box.conf("direct", "type=sub\nemail=me@example.invalid\nusage_route=direct\n")
     (box.state / "profiles/direct").mkdir(parents=True, exist_ok=True)
     (box.state / "profiles/direct/settings.profile.json").write_text(json.dumps({"env": {
-        "_CCMORPH_USAGE_TASK": "stale-layer-task", "_CCMORPH_USAGE_ATTEMPT": "9"}}))
+        "_CCMORPH_USAGE_TASK": "stale-layer-task", "_CCMORPH_USAGE_ATTEMPT": "9",
+        "_CCMORPH_USAGE_SINCE": "2026-11-05T09:00:00Z"}}))
     out = box.run("direct", {
         "CCMORPH_TASK": "issue-1205", "CCMORPH_ATTEMPT": "2",
-        "_CCMORPH_USAGE_TASK": "stale-task", "_CCMORPH_USAGE_ATTEMPT": "9"})
+        "_CCMORPH_USAGE_TASK": "stale-task", "_CCMORPH_USAGE_ATTEMPT": "9",
+        "_CCMORPH_USAGE_SINCE": "2026-11-05T09:00:00Z"})
     assert out.returncode == 0, out.stderr
     assert box.hooks() == [], box.log()
     assert box.rows() == [], box.rows()
@@ -456,9 +505,11 @@ def test_a_direct_launch_carries_no_usage_tags(tmp_path):
     assert "CCMORPH_TASK=<unset>" in log and "CCMORPH_ATTEMPT=<unset>" in log, log
     assert "_CCMORPH_USAGE_TASK=<unset>" in log, log
     assert "_CCMORPH_USAGE_ATTEMPT=<unset>" in log, log
+    assert "_CCMORPH_USAGE_SINCE=<unset>" in log, log
     generated = json.loads((box.state / "profiles/direct/settings.json").read_text())
     assert "_CCMORPH_USAGE_TASK" not in generated.get("env", {}), generated
     assert "_CCMORPH_USAGE_ATTEMPT" not in generated.get("env", {}), generated
+    assert "_CCMORPH_USAGE_SINCE" not in generated.get("env", {}), generated
 
 
 def test_a_later_direct_launch_removes_the_hook_it_found(tmp_path):

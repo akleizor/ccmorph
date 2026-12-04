@@ -522,6 +522,58 @@ func TestRecordTranscriptRetriesARowItCouldNotWrite(t *testing.T) {
 	}
 }
 
+// The cursor retries a response an earlier launch could not write. That
+// response is stamped before the retrying launch began reading, so it must stay
+// untagged: another launch's spend must never join the retrying launch's task.
+// Responses the retrying launch produced itself are tagged normally.
+func TestRecordTranscriptRetryDoesNotTakeTheRetryingLaunchsTags(t *testing.T) {
+	dir := stateHome(t)
+	if err := os.MkdirAll(filepath.Dir(dir), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	// A regular file where the usage dir belongs makes every row write fail.
+	if err := os.WriteFile(dir, []byte("x"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	path := writeTranscript(t, transcriptLine("u1", "msg_retried", "claude-opus-5-5", "2026-11-05T10:00:00Z",
+		`{"input_tokens":10,"output_tokens":25}`))
+	t.Setenv("_CCMORPH_USAGE_TASK", "issue-first")
+	t.Setenv("_CCMORPH_USAGE_ATTEMPT", "2")
+	t.Setenv("_CCMORPH_USAGE_SINCE", "2026-11-05T09:59:00Z")
+	if n := RecordTranscript("sub", "anthropic", path); n != 0 {
+		t.Fatalf("the first pass wrote %d rows through an unwritable store", n)
+	}
+	if err := os.Remove(dir); err != nil {
+		t.Fatal(err)
+	}
+	// A later launch resumes the transcript under its own task and writes a
+	// response of its own beside the response still owed to the first one.
+	t.Setenv("_CCMORPH_USAGE_TASK", "issue-second")
+	t.Setenv("_CCMORPH_USAGE_ATTEMPT", "3")
+	t.Setenv("_CCMORPH_USAGE_SINCE", "2026-11-05T10:05:00Z")
+	f, err := os.OpenFile(path, os.O_APPEND|os.O_WRONLY, 0o600)
+	if err != nil {
+		t.Fatal(err)
+	}
+	f.WriteString(transcriptLine("u2", "msg_fresh", "claude-opus-5-5", "2026-11-05T10:06:00Z",
+		`{"input_tokens":1,"output_tokens":2}`))
+	f.Close()
+	if n := RecordTranscript("sub", "anthropic", path); n != 2 {
+		t.Fatalf("the retrying pass wrote %d rows; want the retried and the fresh response", n)
+	}
+	byID := map[string]map[string]any{}
+	for _, raw := range rows(t, dir) {
+		row := decodeRow(t, raw)
+		byID[row["response_id"].(string)] = row
+	}
+	if retried := byID["msg_retried"]; retried == nil || retried["task"] != nil || retried["attempt"] != float64(1) {
+		t.Fatalf("cause: the retrying launch's task was written onto an earlier launch's response, so spend joins the wrong ticket. fix: only a response stamped at or after _CCMORPH_USAGE_SINCE takes the launch's tags. observed retried row: %v", retried)
+	}
+	if fresh := byID["msg_fresh"]; fresh == nil || fresh["task"] != "issue-second" || fresh["attempt"] != float64(3) {
+		t.Fatalf("the retrying launch's own response lost its tags: %v", fresh)
+	}
+}
+
 // A gateway that mints the same response id for two responses puts the later
 // one in a spill; a later hook pass must fold its line into that spill, not into
 // the primary, or the row shrinks to the last block's numbers.
@@ -1735,17 +1787,22 @@ func TestRecordTranscriptCarriesAValidSessionIDOnly(t *testing.T) {
 
 // writeUsageRow tags the transcript row with the launch's task and attempt, so
 // a consumer joining spend by ticket accepts the row and its native session.
-// The launcher writes the launch-only pair into the owned hook's env; an
-// externally invoked hook reads the public pair. A pair is taken whole: an
-// internal tag never mixes with a public one, and no tag without a valid task.
+// The launcher writes the launch-only pair and its read instant into the owned
+// hook's env; an externally invoked hook reads the public pair. A pair is taken
+// whole: an internal tag never mixes with a public one, and no tag without a
+// valid task. A response stamped before the launch's instant is an earlier
+// launch's retry and stays untagged.
 func TestWriteUsageRowTaskTags(t *testing.T) {
 	const session = "native-session-1"
 	str := func(s string) *string { return &s }
 	usage := usageRow{{"input_tokens", []byte("10")}}
+	launched := str("2026-11-05T09:00:00Z")
 	for _, tc := range []struct {
 		name                                string
 		publicTask, publicAttempt           string
 		internalTask, internalAttempt       *string
+		since                               *string
+		timestamp                           string
 		transcriptSession, inheritedSession string
 		wantTask                            *string
 		wantAttempt                         int
@@ -1788,25 +1845,25 @@ func TestWriteUsageRowTaskTags(t *testing.T) {
 		},
 		{
 			name: "internal pair wins as a pair", publicTask: "issue-public", publicAttempt: "2",
-			internalTask: str("issue-internal"), internalAttempt: str("3"),
+			internalTask: str("issue-internal"), internalAttempt: str("3"), since: launched,
 			transcriptSession: session, wantTask: str("issue-internal"), wantAttempt: 3, wantSession: session,
 		},
 		{
 			name:       "an invalid internal attempt never falls back to the public one",
 			publicTask: "issue-public", publicAttempt: "2",
-			internalTask: str("issue-internal"), internalAttempt: str("nope"),
+			internalTask: str("issue-internal"), internalAttempt: str("nope"), since: launched,
 			transcriptSession: session, wantTask: str("issue-internal"), wantAttempt: 1, wantSession: session,
 		},
 		{
 			name:       "an invalid internal task never mixes with the public pair",
 			publicTask: "issue-public", publicAttempt: "2",
-			internalTask: str("a b"), internalAttempt: str("3"),
+			internalTask: str("a b"), internalAttempt: str("3"), since: launched,
 			transcriptSession: session, wantAttempt: 1, wantSession: session,
 		},
 		{
 			name:       "an empty internal task wins over the public pair",
 			publicTask: "issue-public", publicAttempt: "2",
-			internalTask: str(""), internalAttempt: str("3"),
+			internalTask: str(""), internalAttempt: str("3"), since: launched,
 			transcriptSession: session, wantAttempt: 1, wantSession: session,
 		},
 		{
@@ -1821,9 +1878,39 @@ func TestWriteUsageRowTaskTags(t *testing.T) {
 			inheritedSession: "inherited-session-9",
 			wantTask:         str("issue-42"), wantAttempt: 2,
 		},
+		{
+			name:      "an internal launch tags a response stamped at its start",
+			since:     str("2026-11-05T10:00:00Z"),
+			timestamp: "2026-11-05T10:00:00Z",
+			internalTask: str("issue-internal"), internalAttempt: str("4"),
+			transcriptSession: session, wantTask: str("issue-internal"), wantAttempt: 4, wantSession: session,
+		},
+		{
+			name:      "an earlier launch's retried response is not tagged",
+			since:     launched,
+			timestamp: "2026-11-05T08:59:59Z",
+			internalTask: str("issue-retrying"), internalAttempt: str("2"),
+			transcriptSession: session, wantAttempt: 1, wantSession: session,
+		},
+		{
+			name:      "an internal pair without the launch instant claims nothing",
+			internalTask: str("issue-internal"), internalAttempt: str("2"),
+			since: nil, transcriptSession: session, wantAttempt: 1, wantSession: session,
+		},
+		{
+			name:      "a response without a readable stamp is not tagged",
+			since:     launched,
+			timestamp: "not-a-time",
+			internalTask: str("issue-internal"), internalAttempt: str("2"),
+			transcriptSession: session, wantAttempt: 1, wantSession: session,
+		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			dir := stateHome(t)
+			stamp := tc.timestamp
+			if stamp == "" {
+				stamp = "2026-11-05T10:00:00Z"
+			}
 			t.Setenv("CCMORPH_TASK", tc.publicTask)
 			t.Setenv("CCMORPH_ATTEMPT", tc.publicAttempt)
 			pin := func(key string, v *string) {
@@ -1836,9 +1923,10 @@ func TestWriteUsageRowTaskTags(t *testing.T) {
 			}
 			pin("_CCMORPH_USAGE_TASK", tc.internalTask)
 			pin("_CCMORPH_USAGE_ATTEMPT", tc.internalAttempt)
+			pin("_CCMORPH_USAGE_SINCE", tc.since)
 			t.Setenv("CLAUDE_CODE_SESSION_ID", tc.inheritedSession)
 			ok, err := writeUsageRow("sub", "", "resp-task-tags", "claude-opus-5-5",
-				"2026-11-05T10:00:00Z", tc.transcriptSession, "turn-task-tags", usage)
+				stamp, tc.transcriptSession, "turn-task-tags", usage)
 			if err != nil || !ok {
 				t.Fatalf("writeUsageRow = %v, %v", ok, err)
 			}

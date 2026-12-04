@@ -42,7 +42,7 @@ func TestEnvHelpersReadTheLastValue(t *testing.T) {
 func TestProjectionStripsEveryLaunchKey(t *testing.T) {
 	got := projectionArgs([]string{"--acw", "none"}, []string{"A=1", "junk", "B="})
 	want := []string{"--acw", "none", "--strip", "A", "--strip", "B",
-		"--strip", "_CCMORPH_USAGE_TASK", "--strip", "_CCMORPH_USAGE_ATTEMPT"}
+		"--strip", "_CCMORPH_USAGE_TASK", "--strip", "_CCMORPH_USAGE_ATTEMPT", "--strip", "_CCMORPH_USAGE_SINCE"}
 	if !slices.Equal(got, want) {
 		t.Fatalf("got %q", got)
 	}
