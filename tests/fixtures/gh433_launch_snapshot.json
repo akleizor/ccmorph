@@ -137,6 +137,7 @@
       "PATH": "$HOME/bin:/usr/bin:/bin",
       "XDG_CONFIG_HOME": "$HOME/.config",
       "_CCMORPH_USAGE_ATTEMPT": "",
+      "_CCMORPH_USAGE_SINCE": "<minted per launch>",
       "_CCMORPH_USAGE_TASK": ""
     },
     "files": {
