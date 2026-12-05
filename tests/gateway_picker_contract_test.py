@@ -472,38 +472,42 @@ def test_make_shim_refuses_an_occupied_staging_name_without_opening_it_issue_840
     assert (checkout / 'libexec/ccmorph-core').read_text() == 'old'
 
 
-def test_copied_lib_copies_source_not_the_checkouts_incidental_contents_issue_220(tmp_path, monkeypatch):
-    """`copied_lib` copies the repository's own source, never the checkout's
-    incidental contents: local tooling leaves data git ignores in the root — on
-    this machine codegraph's `.codegraph/` — and its Unix socket cannot be
-    copied at all, which failed every test that used the scaffold (#220)."""
-    planted = ROOT / '.copied-lib-regression-220'
-    shutil.rmtree(planted, ignore_errors=True)
+@pytest.mark.parametrize('deny_unix', [False, True], ids=['native-or-fifo', 'af-unix-refused'])
+def test_copied_lib_copies_source_not_the_checkouts_incidental_contents_issue_220(tmp_path, monkeypatch, deny_unix):
+    """Neither untracked data nor a special file belongs to the source copy."""
+    real_socket = socket.socket
+
+    def refuse_unix(family, *args, **kwargs):
+        if family == socket.AF_UNIX:
+            raise PermissionError('AF_UNIX creation refused')
+        return real_socket(family, *args, **kwargs)
+
+    if deny_unix:
+        monkeypatch.setattr(socket, 'socket', refuse_unix)
+    planted = ROOT / f'.copied-lib-regression-220-{os.getpid()}'
     planted.mkdir()
-    (planted / 'tool.db').write_text('untracked tool data, not source')
-    # Bind the relative name from inside the planted dir: the absolute one is
-    # len(ROOT)+39 bytes and macOS refuses an AF_UNIX path of 104 or more, so a
-    # checkout root longer than 64 bytes failed the gate on this bind itself,
-    # not on the regression (#715). Eleven bytes answers the limit on every
-    # checkout, and the socket still lands inside the checkout, where the
-    # copy must not reach it.
-    monkeypatch.chdir(planted)
-    sock = socket.socket(socket.AF_UNIX)
     try:
-        try:
-            sock.bind('daemon.sock')
-        except PermissionError:
-            # A sandboxed runner refuses the bind — the same refusal that skips
-            # temp_hygiene's witnesses there; the landing gate runs outside any
-            # sandbox.
-            pytest.skip("this runner refuses unix-socket binds; the landing gate "
-                        "runs this test outside any sandbox")
-        lib = copied_lib(tmp_path)
+        (planted / 'tool.db').write_text('untracked tool data, not source')
+        # A FIFO cannot be copied by shutil even when AF_UNIX is unavailable.
+        os.mkfifo(planted / 'daemon.fifo')
+        assert (planted / 'daemon.fifo').is_fifo()
+        with monkeypatch.context() as local:
+            local.chdir(planted)
+            # Relative socket path stays within the macOS sockaddr limit (#715).
+            sock = None
+            try:
+                try:
+                    sock = socket.socket(socket.AF_UNIX)
+                    sock.bind('daemon.sock')
+                except PermissionError:
+                    pass  # the FIFO still exercises the copy with a special file
+                lib = copied_lib(tmp_path)
+            finally:
+                if sock is not None:
+                    sock.close()
     finally:
-        sock.close()
-        shutil.rmtree(planted, ignore_errors=True)
-    assert (lib.parent / 'libexec').is_dir()  # the runtime is copied
-    assert not (lib.parent / planted.name).exists()  # the planted tool data is not
-    # The filing machine's case: a live .codegraph database in the root. Absent
-    # elsewhere, where this holds vacuously.
+        shutil.rmtree(planted)
+    assert not planted.exists()
+    assert (lib.parent / 'libexec').is_dir()
+    assert not (lib.parent / planted.name).exists()
     assert not (lib.parent / '.codegraph').exists()
