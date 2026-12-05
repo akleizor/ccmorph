@@ -35,8 +35,18 @@ var subscriptionModels = []string{"opus", "sonnet", "haiku"}
 
 type served struct {
 	name, class string
-	models      []string
+	// explicit is the profile's own router_class declaration, empty when the
+	// named conf carries none the router may take (#1211).
+	explicit string
+	models   []string
 }
+
+// Class sources, as `router status` shows them: where the class was decided.
+const (
+	ClassFromProfile = "profile setting" // router_class in the profile's own conf
+	ClassFromRouter  = "router.json"     // profiles.<name>.class, the legacy override
+	ClassAutomatic   = "automatic"       // inferred from the profile's kind and fields
+)
 
 // profileNames is every valid, non-symlinked conf in the profile root,
 // the one scan util.ValidConfs holds for both its readers (#848).
@@ -58,16 +68,23 @@ type confOverrideError struct {
 func (e *confOverrideError) Error() string { return e.err.Error() }
 func (e *confOverrideError) Unwrap() error { return e.err }
 
-func readProfileConf(name string) (map[string]string, error) {
+// namedConfPath is the conf the profile's name itself spells in the profile
+// root — the file rm and mv move with the profile, and the only file whose
+// router_class line classes it (#1211).
+func namedConfPath(name string) string {
+	return filepath.Join(paths.ProfileRoot(), name+".conf")
+}
+
+func readProfileConf(name string) (string, map[string]string, error) {
 	path, err := ctxwindow.ProfilePath(name)
 	if err != nil {
-		return nil, err
+		return "", nil, err
 	}
 	_, fields, err := ctxwindow.ReadConf(path)
-	if err != nil && path != filepath.Join(paths.ProfileRoot(), name+".conf") {
-		return nil, &confOverrideError{path: path, err: err}
+	if err != nil && path != namedConfPath(name) {
+		return path, nil, &confOverrideError{path: path, err: err}
 	}
-	return fields, err
+	return path, fields, err
 }
 
 func profileRefusalNotice(name string, err error) string {
@@ -80,12 +97,30 @@ func profileRefusalNotice(name string, err error) string {
 
 // readServed reads one profile's class and served IDs without using the network.
 func readServed(name string) (served, error) {
-	f, err := readProfileConf(name)
+	path, f, err := readProfileConf(name)
 	if err != nil {
 		return served{}, err
 	}
 	s := served{name: name, class: "api"}
 	typ := f["type"]
+	// The class a profile declares for itself is read from its own named conf
+	// only: a MODEL_WINDOW_PROFILE_CONF points the served-model and inference
+	// reads at another file, and that file's class line must not class every
+	// profile. Only API-key confs (the folded proxy among them) may carry it,
+	// as the conf validator accepts it for those types alone (#1211).
+	if typ == "apikey" || typ == "proxy" {
+		src := f
+		if path != namedConfPath(name) {
+			_, alt, err := ctxwindow.ReadConf(namedConfPath(name))
+			if err != nil {
+				alt = nil // a named conf the router cannot read declares no class
+			}
+			src = alt
+		}
+		if v := src["router_class"]; profile.ValidRouterClass(v) {
+			s.explicit = v
+		}
+	}
 	switch {
 	case typ == "sub" || typ == "token":
 		s.class, s.models = "subscription", subscriptionModels
@@ -208,11 +243,20 @@ func Profiles(c Config, refresh, cachedOnly bool, only []string) ([]Profile, []s
 			continue
 		}
 		pc := c.Profiles[n]
-		p := Profile{Name: n, Class: s.class, Reserved: pc.Reserved, Enabled: !pc.Disabled,
-			UnavailableUntil: unavailableUntil(n)}
+		// A class is decided by the most specific source that speaks: the
+		// profile's own declaration, then the legacy router.json override it
+		// preserves, then inference. A declaration the validator would refuse
+		// never reaches here (readServed checked it); a router.json class is
+		// applied as written, as it always was (#1211).
+		class, source := s.class, ClassAutomatic
 		if pc.Class != "" {
-			p.Class = pc.Class
+			class, source = pc.Class, ClassFromRouter
 		}
+		if s.explicit != "" {
+			class, source = s.explicit, ClassFromProfile
+		}
+		p := Profile{Name: n, Class: class, ClassSource: source, Reserved: pc.Reserved, Enabled: !pc.Disabled,
+			UnavailableUntil: unavailableUntil(n)}
 		for _, m := range s.models {
 			if !slices.Contains(c.DisabledModels, m) && !slices.Contains(pc.DisabledModels, m) &&
 				!advisor(m, c.AdvisorOnly) && unavailableUntil(n+"/"+m) <= now {

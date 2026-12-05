@@ -480,3 +480,28 @@ func TestKindPhraseGivesEveryKindLabelItsArticle(t *testing.T) {
 		}
 	}
 }
+
+// #1211: router_class is the class an API-key profile declares for the subagent
+// router. The three classes load, an empty value classes nothing the way an
+// absent one does, and no other type may carry it; a bad value names the config
+// path that sets it, not the removal that throws the profile away.
+func TestReadChecksRouterClassPerType(t *testing.T) {
+	for _, class := range []string{"free", "subscription", "api", ""} {
+		f, _, err := read(t, "type=apikey\napi_key=k\nrouter_class="+class+"\n")
+		if err != nil || f["router_class"] != class {
+			t.Fatalf("router_class=%q refused or lost: %v %v", class, err, f)
+		}
+	}
+	_, _, err := read(t, "type=apikey\napi_key=k\nrouter_class=budget\n")
+	if err == nil || !strings.Contains(err.Error(), "invalid router_class 'budget' in 'p'") ||
+		!strings.Contains(err.Error(), "free, subscription or api") {
+		t.Fatalf("router_class=budget: %v", err)
+	}
+	if got := Repair(err, "p"); !strings.Contains(got, "ccmorph config p") || !strings.Contains(got, "Router class") {
+		t.Fatalf("router_class repair %q does not name the config path", got)
+	}
+	if _, _, err := read(t, "type=sub\nemail=a@b\nrouter_class=free\n"); err == nil ||
+		!strings.Contains(err.Error(), "key 'router_class' is invalid for sub") {
+		t.Fatalf("router_class on a sub profile: %v", err)
+	}
+}

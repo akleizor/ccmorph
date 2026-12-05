@@ -90,7 +90,7 @@ func noteTierRefusal(name string, err error) {
 }
 
 func profileTier(name, tier string) string {
-	f, err := readProfileConf(name)
+	_, f, err := readProfileConf(name)
 	if err != nil {
 		noteTierRefusal(name, err)
 		return ""

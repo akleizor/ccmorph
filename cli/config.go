@@ -9,7 +9,9 @@ import (
 	"slices"
 	"strings"
 
+	"github.com/akleizor/ccmorph/ctxwindow"
 	"github.com/akleizor/ccmorph/profile"
+	"github.com/akleizor/ccmorph/router"
 )
 
 func interactive(a string) bool { return a == "-i" || a == "--interactive" }
@@ -341,11 +343,37 @@ func (l *launcher) config(args []string) int {
 	if !ok {
 		return 1
 	}
+	typ, endpoint := f["type"], f["base_url"]
+	section := "all"
+	if isTTY(0) {
+		section = "defaults"
+		if typ == "apikey" || typ == "token" {
+			rows := "defaults\tModel and effort\tDefaults for new sessions"
+			if typ == "apikey" {
+				rows += "\nconnection\tConnection\tEndpoint or API key"
+				rows += "\nrouterclass\tRouter class\tWhat this gateway costs the subagent router"
+			} else {
+				rows += "\nconnection\tSign-in token\tReplace the stored token"
+			}
+			s, rc := uiSelect("native", "Settings — "+name, rows, "")
+			if rc != 0 {
+				return 1
+			}
+			section = s
+			// The class edit writes one line of the profile's own conf under
+			// this run's profile lock. It branches before the store's model,
+			// effort and snapshot reads and returns before every endpoint,
+			// credential and model prompt: choosing what a gateway costs the
+			// router saves no settings layer and asks for no secret (#1211).
+			if section == "routerclass" {
+				return l.configRouterClass(name)
+			}
+		}
+	}
 	snapshot, rc := l.configStore("snapshot", name, "")
 	if rc != 0 {
 		return 1
 	}
-	typ, endpoint := f["type"], f["base_url"]
 	credential := f["api_key"]
 	if credential == "" {
 		credential = f["token"]
@@ -357,23 +385,6 @@ func (l *launcher) config(args []string) int {
 	effort, rc := l.configStore("get", name, "effort")
 	if rc != 0 {
 		return 1
-	}
-	section := "all"
-	if isTTY(0) {
-		section = "defaults"
-		if typ == "apikey" || typ == "token" {
-			rows := "defaults\tModel and effort\tDefaults for new sessions"
-			if typ == "apikey" {
-				rows += "\nconnection\tConnection\tEndpoint or API key"
-			} else {
-				rows += "\nconnection\tSign-in token\tReplace the stored token"
-			}
-			s, rc := uiSelect("native", "Settings — "+name, rows, "")
-			if rc != 0 {
-				return 1
-			}
-			section = s
-		}
 	}
 	if section != "defaults" && typ == "apikey" {
 		shown, _ := nativeBase(endpoint)
@@ -541,4 +552,114 @@ func (l *launcher) configConfirm(prompt string) (bool, bool) {
 	}
 	l.configInputEnded()
 	return false, false
+}
+
+// effectiveRouterClass is the class the subagent router weighs this profile as
+// and where that class was decided, asked of the router itself so the picker,
+// `router status` and route selection read one resolver (#1211). cachedOnly:
+// the class needs no quota reading, and choosing it must never start one.
+func (l *launcher) effectiveRouterClass(name string) (string, string) {
+	c, err := router.LoadConfig()
+	if err != nil {
+		return "", ""
+	}
+	ps, _ := router.Profiles(c, false, true, []string{name})
+	for _, p := range ps {
+		if p.Name == name {
+			return p.Class, p.ClassSource
+		}
+	}
+	return "", ""
+}
+
+// classConfPath resolves the conf a class edit would write: the profile's own
+// named conf. A MODEL_WINDOW_PROFILE_CONF that points elsewhere steers the
+// router's model reads, and writing the class under a lock taken for the named
+// profile into the file it names would edit one profile and lock another
+// (#1211); the refusal says which file to unset it out of. SameFile speaks for
+// a path the override only spells differently — a trailing slash, a symlink —
+// because writing to one file it opens twice is writing to the right one.
+func (l *launcher) classConfPath(name string) (string, bool) {
+	path, err := ctxwindow.ProfilePath(name)
+	if err != nil {
+		return "", false
+	}
+	named := l.conf(name)
+	if path == named {
+		return named, true
+	}
+	a, errA := os.Stat(path)
+	b, errB := os.Stat(named)
+	if errA == nil && errB == nil && os.SameFile(a, b) {
+		return named, true
+	}
+	return path, false
+}
+
+// configRouterClass is the config menu's Router class section: one line in the
+// profile's own conf. A class is the user's own answer about what the endpoint
+// costs them — it proves nothing about pricing and changes no credential. The
+// picker shows the effective class with its source and saves only after a real
+// choice: Keep current writes nothing, the fallback removes just router_class,
+// and the three classes save through the same identity-guarded single-field
+// patch every conf writer uses. No settings layer, no router.json (#1211).
+func (l *launcher) configRouterClass(name string) int {
+	if path, ok := l.classConfPath(name); !ok {
+		l.err("the router class belongs in the profile's own conf, but MODEL_WINDOW_PROFILE_CONF points at " +
+			path + "; unset MODEL_WINDOW_PROFILE_CONF and run ccmorph config " + name + " again")
+		return 1
+	}
+	cls, source := l.effectiveRouterClass(name)
+	shown := "unknown"
+	if cls != "" {
+		shown = cls + ", " + source
+	}
+	rows := "keep\tKeep current\tcurrently " + shown +
+		"\nfallback\tUse automatic or router.json fallback\tremove this profile's own class" +
+		"\nfree\tFree\tcosts you nothing; the router tries it first" +
+		"\nsubscription\tSubscription\ta paid plan; paced behind its quota" +
+		"\napi\tPer-call API key\tbilled per call; tried last"
+	s, rc := uiSelect("native", "Router class — "+name, rows, "")
+	if rc != 0 {
+		return 1 // Esc: the normal cancel, nothing written
+	}
+	var value *string
+	switch s {
+	case "keep":
+		return 0
+	case "fallback":
+	case "free", "subscription", "api":
+		v := s
+		value = &v
+	default:
+		l.err("unknown router class choice '" + s + "'")
+		return 1
+	}
+	// The identity pins the conf as it stood while the picker was open: a file
+	// changed under the picker is not this run's to rewrite, and a failed or
+	// skipped replace is a failure, never a Saved line.
+	identity := ctxwindow.ProfileIdentity(name)
+	if identity == nil {
+		l.err("cannot read " + l.conf(name) + " to change its router class")
+		return 1
+	}
+	field := ctxwindow.Field{Key: "router_class", Value: value}
+	replaced, err := ctxwindow.ReplaceFields(l.conf(name), []ctxwindow.Field{field}, identity)
+	if err != nil {
+		l.err("could not save the router class: " + err.Error())
+		return 1
+	}
+	if !replaced {
+		l.err("the profile changed while setting its router class; run ccmorph config " + name + " again")
+		return 1
+	}
+	l.confReads = nil
+	l.storeReads = nil
+	cls, source = l.effectiveRouterClass(name)
+	saved := "Saved " + name + " (router class: " + cls
+	if source != router.ClassFromProfile {
+		saved += ", " + source
+	}
+	fmt.Println(saved + ")")
+	return 0
 }

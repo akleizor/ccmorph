@@ -23,8 +23,10 @@
   automatically through a per-launch adapter.
 - **Model router.** `ccmorph router on` spreads subagent work across your
   profiles: free gateways first, then the subscription furthest behind its
-  pace, then paid keys. Off by default; `ccmorph router status` shows each
-  profile's standing.
+  pace, then paid keys. A new gateway is only known to bill per call, so it
+  starts `api`; say it is free with `ccmorph config <profile>` → Router class.
+  Off by default; `ccmorph router status` shows each profile's standing and
+  where each class was decided.
 - **Cost per profile.** Every gateway turn leaves a receipt with the billed cost;
   [ccusage](https://github.com/ccusage/ccusage) turns them into daily reports.
 - **Leaves `claude` alone.** No wrapper, no patch: native arguments pass through.

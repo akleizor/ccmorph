@@ -136,6 +136,27 @@ func effortMsg(name, value string) string {
 // refuses names the same value and levels as the conf reader (GH-839).
 func EffortError(name, value string) error { return fail("%s", effortMsg(name, value)) }
 
+// RouterClasses are the cost classes an API-key profile may declare for the
+// subagent router's ordering, cheapest first: a gateway that costs nothing, a
+// seat on a paid plan, or a key billed per call. The monthly budget class is
+// read from monthly_budget_usd, never declared here. A declaration is the
+// user's own answer about what the endpoint costs them, never proof of
+// pricing.
+var RouterClasses = []string{"free", "subscription", "api"}
+
+// ValidRouterClass reports whether s is one of the classes router_class may
+// name. The conf validator and the router's resolution both ask it — the
+// router reads confs through a syntax reader, not through Read — so a value
+// one accepts cannot be refused by the other (#1211).
+func ValidRouterClass(s string) bool { return slices.Contains(RouterClasses, s) }
+
+// RouterClassList names the accepted classes as prose — "free, subscription
+// or api" — for every refusal that names them.
+func RouterClassList() string {
+	ls := RouterClasses
+	return strings.Join(ls[:len(ls)-1], ", ") + " or " + ls[len(ls)-1]
+}
+
 // ModelSourceSettings is the model_source value: the conf's model was imported from ~/.claude/settings.json.
 const ModelSourceSettings = "claude-settings"
 
@@ -148,7 +169,7 @@ var (
 	perType  = map[string][]string{
 		"sub":      {"email", "usage_route"},
 		"token":    {"token", "usage_route"},
-		"apikey":   {"api_key", "base_url", "excluded_models", "adapter", "tag", "env.*", "context_window.*", "window_sources", "model_map"},
+		"apikey":   {"api_key", "base_url", "excluded_models", "adapter", "tag", "env.*", "context_window.*", "window_sources", "model_map", "router_class"},
 		"provider": {"provider", "excluded_models", "tag", "env.*", "context_window.*", "window_sources", "usage_route"},
 	}
 )
@@ -366,6 +387,13 @@ func checkKey(name, k, v string, lists Lists) error {
 	case k == "private":
 		if v != "1" {
 			return fail("private must be 1")
+		}
+	case k == "router_class":
+		// An empty value classes nothing, the way an absent one does: the
+		// router falls back to its other sources.
+		if v != "" && !ValidRouterClass(v) {
+			return failRepair("set it with: ccmorph config "+name+" (Router class), or delete it: ccmorph rm "+name,
+				"invalid router_class '%s' in '%s': it must be %s", v, name, RouterClassList())
 		}
 	case k == "effort" || strings.HasPrefix(k, "effort."):
 		// A per-model level lives in the settings layer; a conf may carry one

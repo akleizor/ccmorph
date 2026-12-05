@@ -291,8 +291,16 @@ command takes is refused. `ccmorph run <profile> --help` still opens Claude's
 native help. Help and version requests do not load host overrides, migrate
 state, or launch.
 
-In a terminal, `config` asks what you want to change: **model and effort** or
-**connection/sign-in details**, where applicable. Changing a model does not ask
+In a terminal, `config` asks what you want to change: **model and effort**,
+**connection/sign-in details**, or — on an API-key gateway — **Router class**:
+what that gateway costs the subagent router, one of free, subscription or
+per-call API key. A freshly added gateway is weighed as a per-call key because
+that is all the CLI can prove about it; declaring it free is the one line that
+makes `router` try it first, and it saves only that line in the profile's own
+conf — no settings layer, no secret asked. With no such line the router falls
+back to the per-profile `class` entry in `router.json`, and with neither to
+inferring the class from what the profile is; `router status` names which
+source decided each row. Changing a model does not ask
 for a URL or credential; replacing a key does not fetch or ask for models.
 Use ↑/↓ to move, Enter to select one option, and Esc to cancel. Sign-in methods,
 settings sections, effort levels, and yes/no confirmations use one native

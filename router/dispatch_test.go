@@ -200,3 +200,65 @@ func TestDryRunWithAFamilyNoneServesExitsThree(t *testing.T) {
 		t.Fatalf("no pick, no reservation: %+v", rows)
 	}
 }
+
+// #1211: the README's "free gateways first" was only reachable by hand-editing
+// router.json. A gateway the user classes free with `ccmorph config <profile>`
+// — a router_class line in its own conf — must win the unpinned dry-run by
+// itself. One fixture: a subscription behind its pace, a subscription ahead of
+// it, and two per-call gateways serving the same model; the kind and tier are
+// fixed by flag, and there is no custom order and no decider. Before the
+// declaration pace picks; with it the gateway picks; the config menu's fallback
+// lets pace pick again; reserved or disabled, the free gateway never wins.
+func TestAFreeClassedGatewayWinsTheUnpinnedDryRun(t *testing.T) {
+	root, state := t.TempDir(), t.TempDir()
+	t.Setenv("CCMORPH_STATE_DIR", root)
+	t.Setenv("XDG_STATE_HOME", state)
+	t.Setenv("MODEL_WINDOW_PROFILE_CONF", "")
+	gateway := "type=apikey\nbase_url=http://127.0.0.1:9\nmodel=claude-sonnet-5\n"
+	write := func(name, conf string) {
+		t.Helper()
+		if err := os.WriteFile(filepath.Join(root, name+".conf"), []byte(conf), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	write("behind", "type=sub\n")
+	write("ahead", "type=sub\n")
+	write("paid", gateway)
+	write("gw", gateway)
+	quotaSnapshot(t, map[string]float64{"behind": 0.1, "ahead": 0.9})
+	pick := func() string {
+		t.Helper()
+		var out, errb bytes.Buffer
+		if code := Main([]string{"dispatch", "--dry-run", "--kind", "code", "--tier", "mid", "fix the parser"},
+			strings.NewReader(""), &out, &errb); code != 0 {
+			t.Fatalf("dispatch --dry-run: exit %d out %q err %q", code, out.String(), errb.String())
+		}
+		for _, name := range []string{"behind", "ahead", "paid", "gw"} {
+			if strings.HasPrefix(out.String(), "→ "+name+" ·") {
+				return name
+			}
+		}
+		t.Fatalf("the dry-run named no known pick:\n%s", out.String())
+		return ""
+	}
+	if got := pick(); got != "behind" {
+		t.Fatalf("before the class is set the subscription furthest behind its pace must pick, got %q", got)
+	}
+	write("gw", gateway+"router_class=free\n")
+	if got := pick(); got != "gw" {
+		t.Fatalf("a gateway classed free must beat the subscriptions and the paid key, got %q", got)
+	}
+	write("gw", gateway) // the config menu's fallback removes just that line
+	if got := pick(); got != "behind" {
+		t.Fatalf("after resetting the class, pace must decide again, got %q", got)
+	}
+	write("gw", gateway+"router_class=free\n")
+	for _, say := range []ProfileConfig{{Reserved: true}, {Disabled: true}} {
+		if err := writeJSON(ConfigPath(), Config{Profiles: map[string]ProfileConfig{"gw": say}}); err != nil {
+			t.Fatal(err)
+		}
+		if got := pick(); got != "behind" {
+			t.Fatalf("a %+v free gateway must not win the pick, got %q", say, got)
+		}
+	}
+}

@@ -197,6 +197,37 @@ def test_help_is_concise_truthful_and_read_only(tmp_path):
     assert not marker.exists()
 
 
+def test_help_names_the_router_class_path_issue_1211(tmp_path):
+    # The README's "free gateways first" is reachable only through the config
+    # menu's Router class section, so both help topics must name that path;
+    # router.json may appear only as what the profile's own class outranks —
+    # never as a file to edit by hand — and reading help must provision
+    # nothing.
+    state = tmp_path / 'state'
+    state.mkdir()
+    env = {**os.environ, 'HOME': str(tmp_path / 'home'),
+           'CCMORPH_LIB_DIR': str(ROOT / "lib"), 'CCMORPH_STATE_DIR': str(state)}
+    cli = str(ROOT / "bin/ccmorph")
+    pages = {}
+    for args in (['help', 'config'], ['help', 'router']):
+        result = subprocess.run([cli, *args], env=env, capture_output=True,
+                                text=True, timeout=HANG_TIMEOUT)
+        assert result.returncode == 0, result.stderr
+        assert result.stderr == '', args
+        pages[args[1]] = ' '.join(result.stdout.split())
+    assert 'its router class' in pages['config']
+    assert 'free, subscription, or per-call API key' in pages['config']
+    assert 'run ccmorph config <profile> and choose Router class' in pages['router']
+    assert "a class set there outranks any in the router's settings file" in pages['router']
+    # GH-730's copy-the-path promise stands beside the new sentence: the page
+    # still names the settings file exactly once.
+    assert pages['router'].count('router.json') == 1
+    for page in pages.values():
+        assert 'hand-edit' not in page.lower()
+        assert 'edit router.json' not in page.lower()
+    assert list(state.iterdir()) == []
+
+
 def test_price_reads_cached_list_prices(tmp_path):
     state = tmp_path / 'xdg' / 'ccmorph'
     state.mkdir(parents=True)

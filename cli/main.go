@@ -1038,7 +1038,9 @@ Native Claude help: ccmorph run <profile> --help`},
   itself, then known gateways.
 
 Credentials are hidden while typing. Ctrl-C cancels setup.`},
-	"config": {"ccmorph config [profile]", `Choose what to change: model and effort, or connection/sign-in details.
+	"config": {"ccmorph config [profile]", `Choose what to change: model and effort, connection/sign-in details, or,
+on an API-key gateway, its router class: what it costs the subagent router
+(free, subscription, or per-call API key).
 Only settings relevant to that task and profile are shown.
 Keep the current defaults or select new values. Changes save when you finish;
 there is no extra confirmation. Esc cancels a picker without saving.
@@ -1083,7 +1085,10 @@ Omit the profile to list every profile.`},
 		"the subscription furthest behind its pace, then paid API keys; inside a\n" +
 		"profile, the cheapest model that fits the task's kind and tier.\n" +
 		"status lists each profile's class and pace, and a legend under the table\n" +
-		"defines both. dispatch \"<task>\" runs a task where the router picks; with\n" +
+		"defines both. To tell the router what a gateway costs you — free,\n" +
+		"subscription or per-call API key — run ccmorph config <profile> and choose\n" +
+		"Router class; a class set there outranks any in the router's settings file.\n" +
+		"dispatch \"<task>\" runs a task where the router picks; with\n" +
 		"--dry-run it only shows that pick, and names the route it reserved. report\n" +
 		"checks the last day's routes, shows each one's verdict, and lists the route\n" +
 		"ids accept takes. accept ID pass|fail records whether a run's effect held:\n" +

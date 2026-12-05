@@ -186,7 +186,7 @@ func status(stdout, stderr io.Writer) int {
 	ps, notes := Profiles(c, false, false, nil)
 	now := nowSec()
 	if len(ps) > 0 {
-		fmt.Fprintf(stdout, "  %-12s %-12s %s\n", "profile", "class", "pace")
+		fmt.Fprintf(stdout, "  %-12s %-12s %-15s %s\n", "profile", "class", "source", "pace")
 	}
 	notPacedRow, awaitingRow := false, false
 	for _, p := range ps {
@@ -210,7 +210,7 @@ func status(stdout, stderr io.Writer) int {
 				awaitingRow = true
 			}
 		}
-		fmt.Fprintf(stdout, "  %-12s %-12s %s%s\n", p.Name, p.Class, pace, mark)
+		fmt.Fprintf(stdout, "  %-12s %-12s %-15s %s%s\n", p.Name, p.Class, p.ClassSource, pace, mark)
 	}
 	for _, n := range notes {
 		fmt.Fprintln(stdout, "  note: "+n)
@@ -226,10 +226,15 @@ func status(stdout, stderr io.Writer) int {
 // printed it: a table of API keys says nothing about a reading nobody waits for.
 func statusLegend(w io.Writer, notPacedRow, awaitingRow bool) {
 	fmt.Fprintln(w, "legend: class is free (no plan), subscription (a paid plan), budget (a")
-	fmt.Fprintln(w, "  monthly cap) or api (a key billed per call). Slack in points is 100 times")
-	fmt.Fprintln(w, "  the tightest quota or budget window's elapsed share minus its used share:")
-	fmt.Fprintln(w, "  positive means it has used less than the window's elapsed share, so more")
-	fmt.Fprintln(w, "  room; negative means it has used more, so less room. A trailing")
+	fmt.Fprintln(w, "  monthly cap) or api (a key billed per call). source is where the class was")
+	fmt.Fprintln(w, "  decided: profile setting (chosen with ccmorph config <profile> → Router")
+	fmt.Fprintln(w, "  class), router.json (the per-profile class in its settings file) or")
+	fmt.Fprintln(w, "  automatic (inferred from what the profile is). A profile setting outranks")
+	fmt.Fprintln(w, "  a router.json class; clearing it re-exposes the router.json one, if any.")
+	fmt.Fprintln(w, "  Slack in points is 100 times the tightest quota or budget window's")
+	fmt.Fprintln(w, "  elapsed share minus its used share: positive means it has used less than")
+	fmt.Fprintln(w, "  the window's elapsed share, so more room; negative means it has used more,")
+	fmt.Fprintln(w, "  so less room. A trailing")
 	fmt.Fprintln(w, "  reserved, disabled or unavailable means the router skips it: reserved keeps")
 	fmt.Fprintln(w, "  it for you alone, disabled is off, unavailable is in a backoff after a")
 	fmt.Fprintln(w, "  failure.")

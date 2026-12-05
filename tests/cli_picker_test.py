@@ -2820,5 +2820,183 @@ fi
         self.assertIn('saved-provider-model', out)
 
 
+    # The apikey settings menu's Router class row (after Connection) is the
+    # only supported path to the README's "free gateways first": the picker
+    # shows the effective class with its source, and only a real choice writes
+    # one conf line — no settings layer, no router.json, no probe, no secret,
+    # no other prompt.
+    @pytest.mark.timeout(300)
+    def test_config_router_class_set_keep_reset_and_cancel_issue_1211(self):
+        env = self.env()
+        env['XDG_STATE_HOME'] = str(self.tmp / 'xdg-state')
+        (self.tmp / 'xdg-state').mkdir()
+        self.profile()
+        conf = self.state / 'demo.conf'
+        native_before = self.native()
+
+        # Down twice past Model and effort and Connection; the picker's Keep
+        # row says what is in force and where it came from.
+        rc, out, missed = run_pty('ccmorph config demo', env, [
+            (b'Settings', b'\x1b[B' * 2 + b'\r'),
+            (b'currently api, automatic', b'\x1b[B' * 2 + b'\r'),  # Free
+        ])
+        self.assertIsNone(missed, out)
+        self.assertEqual(rc, 0, out)
+        # The menu itself folds away before the run ends: its transient rows
+        # are read from the raw stream, where each column keeps its span, while
+        # the Saved line stands on the finished screen.
+        self.assertIn('currently api, automatic', out)
+        self.assertIn('Saved demo (router class: free)', '\n'.join(screen(out)), out)
+        self.assertEqual(self.field('demo', 'router_class'), 'free')
+        self.assertEqual(self.field('demo', 'api_key'), 'old-secret')
+        self.assertEqual(self.field('demo', 'base_url'), 'https://old.example')
+        self.assertEqual(conf.stat().st_mode & 0o777, 0o600, oct(conf.stat().st_mode))
+        # The class save touched nothing else: no native settings write, no
+        # router.json, no quota state, no endpoint listing, no model or
+        # credential prompt, and no secret on the finished screen.
+        self.assertEqual(self.native(), native_before)
+        self.assertFalse((self.state / 'router.json').exists())
+        self.assertFalse((self.tmp / 'xdg-state' / 'ccmorph').exists())
+        self.assertEqual((self.tmp / 'curl.log').read_text(), '')
+        for prompt in ('Endpoint [', 'Credential (hidden', 'Default model', 'Replace stored'):
+            self.assertNotIn(prompt, out)
+        self.assertNotIn('old-secret', out)
+
+        # A new CLI process — a plain `router status` — reads the saved class
+        # and names where it came from.
+        rc, out, missed = run_pty('ccmorph router status', env)
+        self.assertIsNone(missed, out)
+        self.assertEqual(rc, 0, out)
+        rows = [' '.join(line.split()) for line in out.splitlines()]
+        self.assertIn('demo free profile setting not quota-paced', rows, out)
+
+        # Keep current (the default row) saves nothing, and says no Saved.
+        before = conf.read_bytes()
+        rc, out, missed = run_pty('ccmorph config demo', env, [
+            (b'Settings', b'\x1b[B' * 2 + b'\r'),
+            (b'currently free, profile setting', b'\r'),  # Enter keeps: the default row
+        ])
+        self.assertIsNone(missed, out)
+        self.assertEqual(rc, 0, out)
+        self.assertIn('currently free, profile setting', out)
+        self.assertNotIn('Saved', out)
+        self.assertEqual(conf.read_bytes(), before)
+
+        # Esc at the class picker is the normal cancel: a failed status, the
+        # file as it was.
+        rc, out, missed = run_pty('ccmorph config demo', env, [
+            (b'Settings', b'\x1b[B' * 2 + b'\r'),
+            (b'Router class', b'\x1b'),
+        ])
+        self.assertIsNone(missed, out)
+        self.assertEqual(rc, 1, out)
+        self.assertEqual(conf.read_bytes(), before)
+
+        # Every class the picker names is settable: free was chosen above;
+        # subscription and per-call api save too, each as the one conf line
+        # and a Saved line naming the class now in force.
+        for choice, downs in (('subscription', 3), ('api', 4)):
+            rc, out, missed = run_pty('ccmorph config demo', env, [
+                (b'Settings', b'\x1b[B' * 2 + b'\r'),
+                (b'Keep current', b'\x1b[B' * downs + b'\r'),
+            ])
+            self.assertIsNone(missed, out)
+            self.assertEqual(rc, 0, out)
+            self.assertIn('Saved demo (router class: %s)' % choice, '\n'.join(screen(out)), out)
+            self.assertEqual(self.field('demo', 'router_class'), choice)
+
+        # The fallback removes only router_class; with no router.json behind
+        # it the profile reads automatic again — in a new process.
+        rc, out, missed = run_pty('ccmorph config demo', env, [
+            (b'Settings', b'\x1b[B' * 2 + b'\r'),
+            (b'Router class', b'\x1b[B\r'),
+        ])
+        self.assertIsNone(missed, out)
+        self.assertEqual(rc, 0, out)
+        self.assertIn('Saved demo (router class: api, automatic)', '\n'.join(screen(out)), out)
+        self.assertIsNone(self.field('demo', 'router_class'))
+        self.assertEqual(self.field('demo', 'api_key'), 'old-secret')
+        rc, out, missed = run_pty('ccmorph router status', env)
+        self.assertIsNone(missed, out)
+        self.assertEqual(rc, 0, out)
+        rows = [' '.join(line.split()) for line in out.splitlines()]
+        self.assertIn('demo api automatic not quota-paced', rows, out)
+
+    # The class lives in the profile's own conf; a MODEL_WINDOW_PROFILE_CONF
+    # points other reads elsewhere, and a class edit must refuse rather than
+    # write under the named profile's lock into the file the override names.
+    def test_router_class_refuses_a_redirected_profile_conf_issue_1211(self):
+        env = self.env()
+        self.profile()
+        alt = self.tmp / 'alt.conf'
+        alt.write_text('type=apikey\napi_key=old-secret\nbase_url=https://alt.example\n'
+                       'model=alt-model\nrouter_class=free\n')
+        env['MODEL_WINDOW_PROFILE_CONF'] = str(alt)
+        conf = self.state / 'demo.conf'
+        before, alt_before = conf.read_bytes(), alt.read_bytes()
+        rc, out, missed = run_pty('ccmorph config demo', env, [
+            (b'Settings', b'\x1b[B' * 2 + b'\r'),
+        ])
+        self.assertIsNone(missed, out)
+        self.assertEqual(rc, 1, out)
+        self.assertIn('MODEL_WINDOW_PROFILE_CONF', out)
+        self.assertIn('unset MODEL_WINDOW_PROFILE_CONF', out)
+        self.assertEqual(conf.read_bytes(), before)
+        self.assertEqual(alt.read_bytes(), alt_before)
+
+    # The class travels with the profile, not the name: mv keeps it, and the
+    # same name re-added through add starts automatic again.
+    @pytest.mark.timeout(300)
+    def test_router_class_follows_rename_and_readd_is_automatic_issue_1211(self):
+        env = self.env(fzf=True)
+        status_rows = lambda out: [' '.join(line.split()) for line in out.splitlines()]
+        self.spec('Provider=custom')
+        rc, out, missed = run_pty('ccmorph add freegw', env, [
+            (b'Sign-in method', b'\x1b[B' * 2 + b'\r'),
+            (b'Endpoint (blank', b'https://gw.example\n'),
+            (b'API key for freegw', b'sk-fixture\n'),
+        ])
+        self.assertIsNone(missed, out)
+        self.assertEqual(rc, 0, out)
+        rc, out, missed = run_pty('ccmorph router status', env)
+        self.assertIsNone(missed, out)
+        self.assertEqual(rc, 0, out)
+        self.assertIn('freegw api automatic not quota-paced', status_rows(out), out)
+
+        rc, out, missed = run_pty('ccmorph config freegw', env, [
+            (b'Settings', b'\x1b[B' * 2 + b'\r'),
+            (b'Router class', b'\x1b[B' * 2 + b'\r'),  # Free
+        ])
+        self.assertIsNone(missed, out)
+        self.assertEqual(rc, 0, out)
+        self.assertEqual(self.field('freegw', 'router_class'), 'free')
+        self.spec('Provider=custom')
+        rc, out, missed = run_pty('ccmorph mv freegw renamed', env)
+        self.assertIsNone(missed, out)
+        self.assertEqual(rc, 0, out)
+        self.assertEqual(self.field('renamed', 'router_class'), 'free')
+        self.assertFalse((self.state / 'freegw.conf').exists())
+        rc, out, missed = run_pty('ccmorph router status', env)
+        self.assertIsNone(missed, out)
+        self.assertIn('renamed free profile setting not quota-paced', status_rows(out), out)
+
+        rc, out, missed = run_pty('ccmorph rm renamed', env, [(b'Remove this profile?', b'\x1b[B\r')])
+        self.assertIsNone(missed, out)
+        self.assertEqual(rc, 0, out)
+        self.spec('Provider=custom')
+        rc, out, missed = run_pty('ccmorph add freegw', env, [
+            (b'Sign-in method', b'\x1b[B' * 2 + b'\r'),
+            (b'Endpoint (blank', b'https://gw.example\n'),
+            (b'API key for freegw', b'sk-new-fixture\n'),
+        ])
+        self.assertIsNone(missed, out)
+        self.assertEqual(rc, 0, out)
+        self.assertIsNone(self.field('freegw', 'router_class'))
+        rc, out, missed = run_pty('ccmorph router status', env)
+        self.assertIsNone(missed, out)
+        self.assertEqual(rc, 0, out)
+        self.assertIn('freegw api automatic not quota-paced', status_rows(out), out)
+
+
 if __name__ == '__main__':
     unittest.main()

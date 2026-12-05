@@ -2204,9 +2204,13 @@ One route, in order:
 1. Kind and tier: the caller's, else the optional decider endpoint's typed
    answer, else keyword rules. `tier_cap` stops writing at mid.
 2. Profiles: every ccmorph profile; reserved, disabled and unavailable ones drop.
-   Class comes from the profile (Claude, Codex and Google AI plans are
-   subscriptions; a `monthly_budget_usd` is a budget; other keys are API) unless
-   `router.json` sets it (`free` for a gateway that costs nothing).
+   Class is resolved from the most specific source that speaks: an API-key
+   profile's own `router_class`, set with `ccmorph config <profile>` → Router
+   class and stored in its conf; else the per-profile `class` in `router.json`;
+   else inference from what the profile is (Claude, Codex and Google AI plans
+   are subscriptions; a `monthly_budget_usd` is a budget; other keys are API).
+   `router status` prints the class with the source that decided it; clearing
+   the profile setting re-exposes the `router.json` one, if any.
 3. Pace: windows from `ccmorph quota`'s own readers, kept five minutes; slack is
    elapsed share minus used share of the tightest window the model draws on. A
    hook takes the last stored reading so it never waits on a usage endpoint.

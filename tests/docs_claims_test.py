@@ -23,6 +23,11 @@ Issue #1050: README and the guide sold `CCMORPH_REF=main` / `update <ref>` as
 installing unreleased code, while install.sh's remote pre-check refuses every
 ref download (a GitHub ref archive carries no core binary) — every mention of
 the ref form must carry that refusal, as #1035's help already does.
+Issue #1211: the README sold "free gateways first" while only a hand-edit of
+router.json could class a gateway free — the pages that explain the class must
+name the supported path (`ccmorph config <profile>` → Router class), the guide
+must say what applies without the profile's own line, and the installed
+profile template must point at the CLI rather than a hand-edit.
 """
 import re
 from pathlib import Path
@@ -489,3 +494,20 @@ def test_docs_claim_guard_checks_generic_update_ref_issue_1050(tmp_path, monkeyp
             with pytest.raises(AssertionError, match=diagnostic):
                 test_docs_never_promise_a_ref_install_completes_issue_1050()
         doc.write_text(original, encoding="utf-8")
+
+
+def test_the_free_class_is_reachable_from_the_docs_issue_1211():
+    # The README's "free gateways first" is reachable only through the
+    # profile's own Router class, so the README must name that supported path;
+    # the guide must explain both fallbacks that apply without the profile's
+    # own line — the legacy router.json entry, then inference; and the profile
+    # template the installer places under the config dir must point at the CLI.
+    readme = _flatten((ROOT / "README.md").read_text(encoding="utf-8"))
+    assert "`ccmorph config <profile>` → Router class" in readme
+    guide = _flatten(GUIDE.read_text(encoding="utf-8"))
+    assert "Router class" in guide
+    assert "weighed as a per-call key" in guide  # the automatic answer for a fresh gateway
+    assert "`class` entry in `router.json`" in guide  # the legacy fallback a reset re-exposes
+    example = _flatten((ROOT / "share" / "profile.conf.example").read_text(encoding="utf-8"))
+    assert "router_class=" in example
+    assert "ccmorph config" in example and "Router class" in example

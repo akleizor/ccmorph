@@ -49,8 +49,11 @@ type Window struct {
 }
 
 type Profile struct {
-	Name             string
-	Class            string // free, subscription, budget, api
+	Name  string
+	Class string // free, subscription, budget, api
+	// ClassSource names where Class was decided: the profile's own
+	// router_class, router.json's override, or automatic inference.
+	ClassSource      string
 	Models           []string
 	Windows          []Window
 	Reserved         bool

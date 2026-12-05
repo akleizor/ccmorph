@@ -20,7 +20,11 @@ import (
 
 // ProfileConfig is the user's say over one profile; every field is optional.
 type ProfileConfig struct {
-	Class    string `json:"class,omitempty"` // free, subscription, budget, api; read from the profile when unset
+	// Class is a legacy per-profile override (free, subscription, budget, api).
+	// A router_class set on the profile itself outranks it; the profile's kind
+	// decides both when neither speaks. The CLI writes neither: class is set
+	// with ccmorph config <profile>.
+	Class    string `json:"class,omitempty"`
 	Reserved bool   `json:"reserved,omitempty"`
 	Disabled bool   `json:"disabled,omitempty"`
 	// DisabledModels are never routed on this profile.

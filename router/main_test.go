@@ -690,3 +690,95 @@ func TestOnWithoutProfilesSaysThereIsNothingToRoute(t *testing.T) {
 		}
 	})
 }
+
+// #1211: the class column said what a profile was weighed as but never why,
+// and nothing in the CLI could set it. status now prints where each class was
+// decided — the profile's own setting, the legacy router.json override, or
+// inference — so an explicit api reads differently from an inferred one, and
+// the legend defines all three words.
+func TestStatusShowsTheClassWithItsSource(t *testing.T) {
+	statusOf := func(t *testing.T) string {
+		t.Helper()
+		var out, errOut bytes.Buffer
+		if code := status(&out, &errOut); code != 0 {
+			t.Fatalf("status exit %d: %s", code, errOut.String())
+		}
+		return out.String()
+	}
+	writeConfs := func(t *testing.T, confs map[string]string) {
+		t.Helper()
+		root := t.TempDir()
+		t.Setenv("CCMORPH_STATE_DIR", root)
+		t.Setenv("XDG_STATE_HOME", t.TempDir())
+		for name, conf := range confs {
+			if err := os.WriteFile(filepath.Join(root, name+".conf"), []byte(conf), 0o600); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	rowOf := func(t *testing.T, out, name string) string {
+		t.Helper()
+		for _, line := range strings.Split(out, "\n") {
+			if strings.HasPrefix(strings.TrimPrefix(line, "  "), name+" ") {
+				return strings.Join(strings.Fields(line), " ")
+			}
+		}
+		t.Fatalf("no row for %s in:\n%s", name, out)
+		return ""
+	}
+
+	t.Run("the table names the source column", func(t *testing.T) {
+		writeConfs(t, map[string]string{"gw": "type=apikey\nbase_url=https://example.test\nmodel=m\n"})
+		out := statusOf(t)
+		if !strings.Contains(out, "source") {
+			t.Fatalf("status prints no source column:\n%s", out)
+		}
+		if row := rowOf(t, out, "gw"); row != "gw api automatic not quota-paced" {
+			t.Fatalf("a fresh gateway row = %q", row)
+		}
+	})
+	t.Run("a profile setting reads as one", func(t *testing.T) {
+		writeConfs(t, map[string]string{"gw": "type=apikey\nbase_url=https://example.test\nmodel=m\nrouter_class=free\n"})
+		if row := rowOf(t, statusOf(t), "gw"); row != "gw free profile setting not quota-paced" {
+			t.Fatalf("an explicit free row = %q", row)
+		}
+	})
+	t.Run("an explicit api is not an automatic one", func(t *testing.T) {
+		writeConfs(t, map[string]string{
+			"chosen":  "type=apikey\nbase_url=https://example.test\nmodel=m\nrouter_class=api\n",
+			"guessed": "type=apikey\nbase_url=https://example.test\nmodel=m\n",
+		})
+		out := statusOf(t)
+		if row := rowOf(t, out, "chosen"); !strings.Contains(row, "api profile setting") {
+			t.Fatalf("the chosen row loses its source: %q", row)
+		}
+		if row := rowOf(t, out, "guessed"); !strings.Contains(row, "api automatic") {
+			t.Fatalf("the inferred row must read as inference: %q", row)
+		}
+	})
+	t.Run("router.json answers while no profile setting speaks", func(t *testing.T) {
+		writeConfs(t, map[string]string{"gw": "type=apikey\nbase_url=https://example.test\nmodel=m\n"})
+		if err := writeJSON(ConfigPath(), Config{Profiles: map[string]ProfileConfig{"gw": {Class: "free"}}}); err != nil {
+			t.Fatal(err)
+		}
+		if row := rowOf(t, statusOf(t), "gw"); row != "gw free router.json not quota-paced" {
+			t.Fatalf("a legacy override row = %q", row)
+		}
+	})
+	t.Run("an explicit subscription paces like a subscription", func(t *testing.T) {
+		writeConfs(t, map[string]string{"gw": "type=apikey\nbase_url=https://example.test\nmodel=m\nrouter_class=subscription\n"})
+		out := statusOf(t)
+		if row := rowOf(t, out, "gw"); !strings.Contains(row, "subscription profile setting no quota reading yet") {
+			t.Fatalf("an explicit subscription without a reading = %q:\n%s", row, out)
+		}
+	})
+	t.Run("the legend defines each source", func(t *testing.T) {
+		writeConfs(t, map[string]string{"gw": "type=apikey\nbase_url=https://example.test\nmodel=m\n"})
+		leg := legend(statusOf(t))
+		for _, word := range []string{"profile setting", "router.json", "automatic"} {
+			if !strings.Contains(leg, word) {
+				t.Errorf("the status legend does not define %q:\n%s", word, leg)
+			}
+		}
+	})
+}

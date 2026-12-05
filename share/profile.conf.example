@@ -53,6 +53,12 @@ effort=medium
 #              sub, token, provider: install no usage hook, so the profile
 #              writes no usage receipt. Default: the hook. The launch still
 #              reaches its upstream exactly as it otherwise would.
+# router_class=free | subscription | api
+#              apikey: what this endpoint costs you, for the subagent
+#              router's ordering only (free first); it changes no credential
+#              and proves nothing about pricing. Prefer setting it with
+#              ccmorph config <name> → Router class; absent: the router
+#              infers the class and honours any router.json override.
 # env.CCMORPH_MASK=1
 #              mask secrets before they reach the endpoint: keys, tokens and
 #              personal data go upstream as placeholders and are put back in

@@ -749,7 +749,7 @@ var confSections = [][]string{
 	{"type", "provider", "email", "token", "base_url", "api_key", "adapter", "tag"},
 	slices.Concat([]string{"model", "model_map", "effort", "effort.*"}, tierConfKeys(),
 		[]string{"env.ANTHROPIC_SMALL_FAST_MODEL", "env.CLAUDE_CODE_SUBAGENT_MODEL", "excluded_models"}),
-	{"private", "usage_route", "env.*"},
+	{"private", "usage_route", "router_class", "env.*"},
 	{"window_sources", "context_window.*"},
 	{"model_defaults", "model_source", "context_discovered"},
 }
