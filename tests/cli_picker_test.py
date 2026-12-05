@@ -2967,6 +2967,73 @@ class InstalledUninstallTest(unittest.TestCase):
         self.assertTrue(cmd.is_symlink())
         self.assertEqual(self.kept_files(env), before)
 
+    def test_uninstall_preserves_home_dotdot_after_a_symlink_issue_1207(self):
+        for parent_hops in (1, 2):
+            with self.subTest(parent_hops=parent_hops):
+                base = self.tmp / f'hops-{parent_hops}'
+                alias = base / 'aliases/alias'
+                alias.parent.mkdir(parents=True)
+                child = base / 'actual/nested/child'
+                child.mkdir(parents=True)
+                alias.symlink_to(child, target_is_directory=True)
+                env = self.install(home=alias.joinpath(*(['..'] * parent_hops)))
+                self.seed(env)
+                cmd = self.command(env)
+                record = cmd.parent / '.ccmorph-libdir'
+                target = os.readlink(cmd)
+                record.write_text(str(self.state(env) / 'lib') + '\n')
+                record_before = record.read_bytes()
+                kept = self.kept_files(env)
+
+                # Join/Clean would find real entries at the wrong location.
+                decoy_cmd = Path(os.path.normpath(cmd))
+                decoy_record = decoy_cmd.parent / record.name
+                decoy_cmd.parent.mkdir(parents=True)
+                decoy_cmd.symlink_to('unrelated-command')
+                decoy_record.write_bytes(b'unrelated location record\n')
+
+                def assert_decoys_untouched():
+                    self.assertEqual(os.readlink(decoy_cmd), 'unrelated-command')
+                    self.assertEqual(decoy_record.read_bytes(), b'unrelated location record\n')
+
+                result = subprocess.run([str(cmd), 'uninstall'], env=env, stdin=subprocess.DEVNULL,
+                                        capture_output=True, text=True, timeout=HANG_TIMEOUT)
+                out = result.stdout + result.stderr
+                self.assertEqual(result.returncode, 1, out)
+                self.assertEqual(result.stderr.splitlines()[:3],
+                                 ['ccmorph uninstall removes:', '  ' + str(cmd), '  ' + str(record)])
+                self.assertIn("no answer to confirm; nothing removed — confirm in a terminal, or "
+                              "pipe the answer: printf 'y' | ccmorph uninstall", result.stderr)
+                self.assertNotIn('Removed ', out)
+                self.assertNotIn('To put the command back', out)
+                self.assertEqual(os.readlink(cmd), target)
+                self.assertEqual(record.read_bytes(), record_before)
+                self.assertEqual(self.kept_files(env), kept)
+                assert_decoys_untouched()
+
+                result = subprocess.run([str(cmd), 'uninstall'], env=env, input='y',
+                                        capture_output=True, text=True, timeout=HANG_TIMEOUT)
+                self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                self.assertFalse(os.path.lexists(cmd))
+                self.assertFalse(os.path.lexists(record))
+                self.assertIn('Removed ' + str(cmd) + '.', result.stdout.splitlines())
+                assert_decoys_untouched()
+                self.assertEqual(self.kept_files(env), kept)
+
+                restore = [line.strip() for line in result.stdout.splitlines()
+                           if line.strip().startswith('ln -s ')]
+                self.assertEqual(restore, ['ln -s ' + target + ' ' + str(cmd)], result.stdout)
+                linked = subprocess.run(['sh', '-c', restore[0]], env=env, capture_output=True,
+                                        text=True, timeout=HANG_TIMEOUT)
+                self.assertEqual(linked.returncode, 0, linked.stderr)
+                self.assertEqual(os.readlink(cmd), target)
+                version = subprocess.run([str(cmd), '--version'], env=env, capture_output=True,
+                                         text=True, timeout=HANG_TIMEOUT)
+                self.assertEqual(version.returncode, 0, version.stderr)
+                self.assertTrue(version.stdout.startswith('ccmorph '), version.stdout)
+                self.assertEqual(self.kept_files(env), kept)
+                assert_decoys_untouched()
+
     def test_uninstall_piped_no_blank_and_unrecognized_keep_everything_issue_1207(self):
         env = self.install()
         self.seed(env)

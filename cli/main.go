@@ -757,9 +757,11 @@ const oneLineInstall = `sh -c "$(curl -fsSL https://github.com/akleizor/ccmorph/
 // from the state root: the wiring that ran is the wiring a relink must restore.
 func (l *launcher) uninstallGate(installer string, env []string) int {
 	home := paths.Home()
-	bin := filepath.Join(home, ".local", "bin")
-	command := filepath.Join(bin, "ccmorph")
-	record := filepath.Join(bin, ".ccmorph-libdir")
+	// Match install.sh's literal $HOME/.local/bin: the kernel resolves ..
+	// after following a preceding symlink, unlike filepath.Join or Clean.
+	bin := home + "/.local/bin"
+	command := bin + "/ccmorph"
+	record := bin + "/.ccmorph-libdir"
 	var entries []string
 	commandPresent := false
 	for _, p := range []string{command, record} {
