@@ -198,8 +198,9 @@ named, never counted as absent; a ps row carrying a child's shape whose kernel i
 cannot be read is named; a thread's record that appears in the window while no process
 could be proved for it is named; evidence bytes the capped reads never reached fail the
 child instead of ending silently at the last whole line; the mode reasons are fixed
-words, never the strings it read; and the deadline runs on the monotonic clock, checked
-inside the reads, so no wall-clock adjustment extends the window. `--expect-new`
+words, never the strings it read. One monotonic deadline covers initial discovery
+and every poll. Process-table reads and individual child-start lookups get at most
+the remaining time, and no new look or child inspection starts at expiry. `--expect-new`
 demands one passing thread that was not there when the check started and apart from
 every `--expect-session` id (repeatable) -- a reopened existing thread is new to the
 window but is not the new thread. Zero exit says: every child seen in this window proved

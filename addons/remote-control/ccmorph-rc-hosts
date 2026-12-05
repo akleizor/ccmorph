@@ -206,11 +206,12 @@ def core_line(verb, *args, **kw):
     """
     absent = kw.pop("absent", RAISE)
     stdin = kw.pop("stdin", None)
+    timeout = kw.pop("timeout", 30)
     assert not kw, kw
     try:
         done = subprocess.run([str(CORE), "util", verb, *(str(a) for a in args)],
                               input=b"" if stdin is None else stdin.encode("utf-8", "surrogatepass"),
-                              stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=30)
+                              stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=timeout)
     except (OSError, ValueError, subprocess.SubprocessError) as e:
         raise CoreUnavailable("{} util {}: {}".format(CORE, verb, e))
     if done.returncode == 0:
@@ -241,12 +242,12 @@ def safe_part(value):
     return core_line("rc-safe-part", stdin=value)
 
 
-def proc_started(pid):
+def proc_started(pid, timeout=30):
     """When the process at `pid` started, exactly enough that no later process the
     OS gives the same number can share it (#595, #926); None when no process runs
     there or this OS has no exact start (the core's procStarted, which is
     util.ProcStartToken: /proc/<pid>/stat on Linux, kern.proc.pid on macOS)."""
-    return core_line("rc-proc-started", pid, absent=None) or None
+    return core_line("rc-proc-started", pid, absent=None, timeout=timeout) or None
 
 
 def switch_edge(edges):
@@ -2129,7 +2130,7 @@ class PsRow(str):
         return row
 
 
-def process_table() -> "list[PsRow] | None":
+def process_table(timeout=10) -> "list[PsRow] | None":
     """ps's row for every process with its pid (PsRow), each kept whole as one
     command line -- or None when the table cannot be read. A row is not split
     into words here: ps joins argv with spaces, so an install path with spaces
@@ -2144,7 +2145,7 @@ def process_table() -> "list[PsRow] | None":
     empty table is an unread one."""
     try:
         done = subprocess.run(["ps", "-ww", "-Ao", "pid=,command="], capture_output=True, text=True,
-                              errors="replace", timeout=10)
+                              errors="replace", timeout=timeout)
     except (OSError, ValueError, subprocess.SubprocessError):
         return None
     if getattr(done, "returncode", 0) != 0:     # partial output is not a table
@@ -2277,7 +2278,18 @@ def _flag_operand(words: "list[str]", flag: str) -> "str | None":
     return None
 
 
-def session_child(row, stems, claude: "tuple[str, ...]", node: "tuple[str, ...]", problems=None):
+def _inspection_remaining(deadline, problems):
+    if deadline is None:
+        return float("inf")
+    remaining = deadline - time.monotonic()
+    if remaining <= 0:
+        problems.add("the observation deadline expired during process inspection")
+        return 0
+    return remaining
+
+
+def session_child(row, stems, claude: "tuple[str, ...]", node: "tuple[str, ...]", problems=None,
+                  deadline=None):
     """The project thread one ps row proves is a thread of one of the hosts
     `stems` names ({debug-file stem: [folders]}), or None when the row proves no
     thread: {"pid", "sid", "body", "folder", "debug"}, with folder None and
@@ -2304,7 +2316,11 @@ def session_child(row, stems, claude: "tuple[str, ...]", node: "tuple[str, ...]"
     pid = getattr(row, "pid", None)
     if pid is None:
         return None
+    if not _inspection_remaining(deadline, problems):
+        return None
     argv = proc_argv(pid)
+    if not _inspection_remaining(deadline, problems):
+        return None
     if argv is None:
         if problems is not None and child_row_shape(row, claude, node):
             problems.add(f"pid {pid}: a claude session-child shape with unreadable kernel identity")
@@ -2425,7 +2441,7 @@ class BypassWindow:
     writes, signals, launches or sends anything: the child is diagnosed, never
     tended."""
 
-    def __init__(self, hosts: "dict[str, Host]"):
+    def __init__(self, hosts: "dict[str, Host]", deadline=None):
         self.hosts = hosts
         self.stems: dict[str, list[str]] = {}
         for folder, h in hosts.items():
@@ -2438,24 +2454,45 @@ class BypassWindow:
         self.entry_ids: set[str] = set()      # sessions proved at entry, any spelling's body
         self.candidates: set[str] = set()     # session bodies whose record names a configured host
         self.entry_candidates: set[str] = set()   # ... already so at entry: threads that closed earlier
-        self._snapshot_files()
-        table = process_table()
-        if table is None:
-            self.problems.add("the process table could not be read at entry")
-        else:
-            for row in table:
-                c = session_child(row, self.stems, self.claude, self.node, self.problems)
-                if c:
-                    self.entry_ids.add(c["body"])
+        self._snapshot_files(deadline)
+        table = self._process_table(deadline, at_entry=True)
+        if table is not None:
+            for c in self._session_children(table, deadline):
+                self.entry_ids.add(c["body"])
 
-    def _snapshot_files(self) -> None:
+    def _remaining(self, deadline):
+        return _inspection_remaining(deadline, self.problems)
+
+    def _process_table(self, deadline, at_entry=False):
+        timeout = min(10, self._remaining(deadline))
+        if not timeout:
+            return None
+        table = process_table(timeout=timeout)
+        if table is None:
+            suffix = " at entry" if at_entry else ""
+            self.problems.add("the process table could not be read" + suffix)
+        return table if self._remaining(deadline) else None
+
+    def _session_children(self, table, deadline):
+        for row in table:
+            c = session_child(row, self.stems, self.claude, self.node, self.problems, deadline)
+            if not self._remaining(deadline):
+                return
+            if c is not None:
+                yield c
+
+    def _snapshot_files(self, deadline) -> None:
         for d in (LOGS, CHILD_LOGS):
+            if not self._remaining(deadline):
+                return
             try:
                 names = [p.name for p in d.iterdir()]
             except OSError:
                 self.problems.add(f"{d.name}: the log directory could not be listed")
                 continue
             for name in names:
+                if not self._remaining(deadline):
+                    return
                 body = record_session(name)
                 if body is None:
                     continue            # a host's own log, an edge's: no session's evidence
@@ -2483,15 +2520,11 @@ class BypassWindow:
         record that names a configured host's thread with no provable child, and
         keep every failure sticky. `deadline` is a monotonic time: reads stop at
         it, and bytes they did not reach fail the window as unread."""
-        table = process_table()
+        table = self._process_table(deadline)
         if table is None:
-            self.problems.add("the process table could not be read")
             return
         found: dict[str, dict] = {}
-        for row in table:
-            c = session_child(row, self.stems, self.claude, self.node, self.problems)
-            if c is None:
-                continue
+        for c in self._session_children(table, deadline):
             if c["ambiguous"]:
                 self.problems.add(f"{c['body']}: a debug operand matched more than one host")
                 continue
@@ -2502,32 +2535,49 @@ class BypassWindow:
                 continue
             found[c["body"]] = c
         for body, c in found.items():
+            if not self._remaining(deadline):
+                return
             f = self.children.setdefault(body, self._fresh(c))
             self._check_child(c, f, deadline)
+        if not self._remaining(deadline):
+            return
         for body, f in self.children.items():
             if body not in found:
                 f["reasons"].add("its child process disappeared mid-window")
         for d in (LOGS, CHILD_LOGS):
+            if not self._remaining(deadline):
+                return
             try:
                 names = [p.name for p in d.iterdir()]
             except OSError:
                 self.problems.add(f"{d.name}: the log directory could not be listed")
                 continue
             for name in names:
+                if not self._remaining(deadline):
+                    return
                 if not name.endswith(".log") or debug_host_stem(name) not in self.stems:
                     continue        # transcripts name no host; .log.1 copies repeat their body
                 body = record_session(name)
                 if body:
                     self.candidates.add(body)
+        self._remaining(deadline)
 
     def _check_child(self, c: dict, f: dict, deadline=None) -> None:
-        start = proc_started(c["pid"])
+        timeout = min(30, self._remaining(deadline))
+        if not timeout:
+            return
+        try:
+            start = proc_started(c["pid"], timeout=timeout)
+        except (CoreUnavailable, subprocess.TimeoutExpired):
+            start = None
         if start is None:
             f["reasons"].add("its process start could not be read")
         elif f["started"] is None:
             f["started"] = start
         elif f["started"] != start:
             f["reasons"].add("its pid started again (the number was reused)")
+        if not self._remaining(deadline):
+            return
         if f["env"] is None:            # the environment cannot move during a run
             env = child_bypass_env(c["pid"])
             if env is None:
@@ -2538,6 +2588,8 @@ class BypassWindow:
         for p in dict.fromkeys((c["debug"], LOGS / f"bridge-transcript-{sid}.jsonl",
                                 CHILD_LOGS / f"bridge-transcript-{sid}.jsonl",
                                 CHILD_LOGS / c["debug"].name)):
+            if not self._remaining(deadline):
+                return
             self._read_evidence(f, p, deadline)
 
     def _read_evidence(self, f: dict, path: Path, deadline=None) -> None:
@@ -2726,10 +2778,9 @@ def check_bypass(text: str, expect_new: bool = False, expect_ids=(),
     if not want:
         return 1, ["the config hosts no folders, so there is no child to verify"]
     hosts = {folder: Host(folder, route, args) for folder, (route, args) in want.items()}
-    window = BypassWindow(hosts)
-    start = time.monotonic()    # the monotonic clock: a wall-clock adjustment backward
-    deadline = start + seconds  # must not extend the window, and it is checked inside
-    while True:                 # a look too, where the bytes are actually taken
+    deadline = time.monotonic() + seconds
+    window = BypassWindow(hosts, deadline)
+    while time.monotonic() < deadline:
         window.look(deadline)
         now = time.monotonic()
         if now >= deadline:

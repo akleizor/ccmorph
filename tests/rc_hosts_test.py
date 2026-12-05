@@ -7507,7 +7507,7 @@ class _BypassWorld:
         self.clock = [0.0]
         self.effects, self.looks = {}, [0]
 
-        def process_table():
+        def process_table(**_):
             if self.unreadable:
                 return None
             return [m.PsRow(" ".join(a), pid) for pid, a in sorted(self.table.items())] or []
@@ -7521,7 +7521,7 @@ class _BypassWorld:
         monkeypatch.setattr(m, "process_table", process_table)
         monkeypatch.setattr(m, "proc_argv",
                             lambda pid: list(self.argvk[pid]) if pid in self.argvk else None)
-        monkeypatch.setattr(m, "proc_started", lambda pid: self.starts.get(pid))
+        monkeypatch.setattr(m, "proc_started", lambda pid, **_: self.starts.get(pid))
         monkeypatch.setattr(m, "proc_env",
                             lambda pid: list(self.envs[pid]) if pid in self.envs else None)
         monkeypatch.setattr(m, "time", _ScriptedTime(time, self.clock, sleep))
@@ -8551,3 +8551,167 @@ def test_check_bypass_deadline_keeps_time_on_the_monotonic_clock(tmp_path, monke
     monkeypatch.setattr(m, "time", _MonotonicOnly(m.time, world.clock, m.time.sleep))
     rc, lines = m.check_bypass(world.cfg(), seconds=3)
     assert rc == 0, "\n".join(lines)
+
+
+
+INSPECTION_EXPIRED = "the observation deadline expired during process inspection"
+
+
+def _deadline_cli(m, world, tmp_path, capsys):
+    cfg = tmp_path / "deadline.conf"
+    cfg.write_text(world.cfg())
+    rc = m.main(["--config", str(cfg), "--check-bypass", "--observe-seconds", "3"])
+    return rc, capsys.readouterr().out
+
+
+def test_check_bypass_does_not_poll_at_the_deadline(tmp_path, monkeypatch, capsys):
+    m = load()
+    world = _BypassWorld(monkeypatch, m, tmp_path)
+    _bypass_pass(world, "cse_01A", at=1)
+    looks = []
+    look = m.BypassWindow.look
+
+    def tracked(self, deadline):
+        looks.append(world.clock[0])
+        return look(self, deadline)
+
+    monkeypatch.setattr(m.BypassWindow, "look", tracked)
+    rc, report = _deadline_cli(m, world, tmp_path, capsys)
+    assert looks == [0, 1, 2], looks
+    assert world.clock[0] == 3
+    assert rc == 0 and "all pass" in report, report
+
+
+@pytest.mark.parametrize("phase", ["snapshot", "entry", "poll", "ps-timeout"])
+def test_check_bypass_process_table_uses_remaining_budget(tmp_path, monkeypatch, capsys, phase):
+    m = load()
+    process_table = m.process_table
+    world = _BypassWorld(monkeypatch, m, tmp_path)
+    argv_calls, budgets, row_calls = [], [], []
+    argv = m.proc_argv
+    pid = world.child("cse_01A")
+
+    def read_argv(pid):
+        argv_calls.append(world.clock[0])
+        return argv(pid)
+
+    monkeypatch.setattr(m, "proc_argv", read_argv)
+
+    monkeypatch.setattr(m, "process_table", process_table)
+    run = m.subprocess.run
+    child = m.session_child
+
+    def row(*args):
+        row_calls.append(world.clock[0])
+        return child(*args)
+
+    monkeypatch.setattr(m, "session_child", row)
+    if phase == "snapshot":
+        snapshot = m.BypassWindow._snapshot_files
+
+        def slow_snapshot(self, *args):
+            snapshot(self, *args)
+            world.clock[0] = 3
+
+        monkeypatch.setattr(m.BypassWindow, "_snapshot_files", slow_snapshot)
+
+    def ps(cmd, **kwargs):
+        if cmd[0] != "ps":
+            return run(cmd, **kwargs)
+        now = world.clock[0]
+        budgets.append((now, kwargs["timeout"]))
+        if phase == "ps-timeout":
+            world.clock[0] += kwargs["timeout"]
+            raise m.subprocess.TimeoutExpired(cmd, kwargs["timeout"], output="private output")
+        if phase == "entry" or now == 1:
+            world.clock[0] = 3
+        return m.subprocess.CompletedProcess(cmd, 0, f"{pid} {' '.join(world.table[pid])}\n", "")
+
+    monkeypatch.setattr(m, "subprocess", ScriptedPopen(m.subprocess, run=ps))
+    rc, report = _deadline_cli(m, world, tmp_path, capsys)
+    assert rc == 1 and INSPECTION_EXPIRED in report, report
+    assert "private output" not in report and "all pass" not in report
+    expected = {"snapshot": [], "poll": [(0, 3), (0, 3), (1, 2)]}
+    assert budgets == expected.get(phase, [(0, 3)])
+    assert argv_calls == row_calls == ([0, 0] if phase == "poll" else [])
+    if phase == "ps-timeout":
+        assert "the process table could not be read at entry" in report
+
+
+@pytest.mark.parametrize("failure", ["deadline", "core-error", "child-timeout"])
+def test_check_bypass_bounds_serial_child_starts(tmp_path, monkeypatch, capsys, failure):
+    m = load()
+    proc_started = m.proc_started
+    world = _BypassWorld(monkeypatch, m, tmp_path)
+    _bypass_pass(world, "cse_01A", at=1)
+    _bypass_pass(world, "cse_01B", at=1)
+    monkeypatch.setattr(m, "proc_started", proc_started)
+    run, read_env = m.subprocess.run, m.proc_env
+    starts, env_reads = [], []
+
+    def start(cmd, **kwargs):
+        if cmd[1:3] != ["util", "rc-proc-started"]:
+            return run(cmd, **kwargs)
+        pid, timeout = int(cmd[-1]), kwargs["timeout"]
+        starts.append((pid, world.clock[0], timeout))
+        if failure == "deadline":
+            world.clock[0] = 3
+        elif failure == "core-error":
+            return m.subprocess.CompletedProcess(cmd, 2, b"", b"private output")
+        else:
+            raise m.subprocess.TimeoutExpired(cmd, timeout, output=b"private output")
+        return m.subprocess.CompletedProcess(cmd, 0, world.starts[pid].encode(), b"")
+
+    def env(pid):
+        env_reads.append(pid)
+        return read_env(pid)
+
+    runner = ScriptedPopen(m.subprocess)
+    runner.run = start  # this test exercises the core call, not just ps
+    monkeypatch.setattr(m, "subprocess", runner)
+    monkeypatch.setattr(m, "proc_env", env)
+    rc, report = _deadline_cli(m, world, tmp_path, capsys)
+    assert rc == 1 and "all pass" not in report and "private output" not in report, report
+    first, second = sorted(world.starts)
+    if failure == "deadline":
+        assert INSPECTION_EXPIRED in report, report
+        assert starts == [(first, 1, 2)] and env_reads == []
+    else:
+        assert "its process start could not be read" in report, report
+        assert starts == [(first, 1, 2), (second, 1, 2), (first, 2, 1), (second, 2, 1)]
+
+
+def test_check_bypass_stops_argv_walk_when_a_row_consumes_budget(tmp_path, monkeypatch, capsys):
+    m = load()
+    world = _BypassWorld(monkeypatch, m, tmp_path)
+    _bypass_pass(world, "cse_01A", at=1)
+    _bypass_pass(world, "cse_01B", at=1)
+    read = m.proc_argv
+    calls = []
+
+    def argv(pid):
+        calls.append(pid)
+        world.clock[0] = 3
+        return read(pid)
+
+    monkeypatch.setattr(m, "proc_argv", argv)
+    rc, report = _deadline_cli(m, world, tmp_path, capsys)
+    assert rc == 1 and INSPECTION_EXPIRED in report, report
+    assert calls == [min(world.starts)] and "all pass" not in report
+
+
+def test_check_bypass_process_helpers_keep_default_timeouts(monkeypatch):
+    m = load()
+    timeouts = []
+
+    def run(cmd, **kwargs):
+        timeouts.append(kwargs["timeout"])
+        stdout = "101 claude\n" if cmd[0] == "ps" else b"start-token\n"
+        return m.subprocess.CompletedProcess(cmd, 0, stdout, b"")
+
+    runner = ScriptedPopen(m.subprocess)
+    runner.run = run
+    monkeypatch.setattr(m, "subprocess", runner)
+    assert m.process_table()[0].pid == 101
+    assert m.proc_started(101) == "start-token"
+    assert timeouts == [10, 30]
