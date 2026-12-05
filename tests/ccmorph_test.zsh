@@ -6256,7 +6256,10 @@ test_quota_hands_every_profile_to_the_core_with_no_key_in_argv() {
   chmod +x "$test_home/libexec/ccmorph-core"
   local _CCMORPH_LIBEXEC_DIR="$test_home/libexec"
   out=$(ccmorph quota)
-  local want="argv:quota"$'\n'
+  # Text mode announces itself, so the launcher says the checking notice before
+  # it resolves any credential and tells the core not to repeat it: --announced
+  # rides, the only flag a plain run carries.
+  local want="argv:quota --announced"$'\n'
   # An API-key row carries its base URL and key (fifth field) for the balance
   # read; like a token, the key travels on stdin only, never in argv.
   want+="apikey"$'\t'"gateway"$'\t'$'\t'$'\t'"sk-test-apikey"$'\n'

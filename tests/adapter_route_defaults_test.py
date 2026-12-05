@@ -128,8 +128,13 @@ class Launch:
         # appending wherever zsh happens to live turned one stored PATH into a
         # macOS PATH and a Linux one that could never match. zsh is in /bin or
         # /usr/bin on every host this repo runs its suites on, and both are here.
+        # TMPDIR rides because the launch's adapter-start keeps its readiness file
+        # there (util/adapterstart.go): a runner whose /tmp is read-only and whose
+        # env names no temp dir loses the adapter before its first ready line.
+        # The golden already excuses this value for moving between hosts.
         self.env = {'HOME': str(home), 'PATH': f'{home}/bin:/usr/bin:/bin',
-                    'LANG': 'C.UTF-8', 'XDG_CONFIG_HOME': str(home / '.config'),
+                    'LANG': 'C.UTF-8', 'TMPDIR': tempfile.gettempdir(),
+                    'XDG_CONFIG_HOME': str(home / '.config'),
                     'CCMORPH_STATE_DIR': str(self.state), 'CCMORPH_LIB_DIR': str(self.state / 'lib')}
         assert shutil.which('zsh', path=self.env['PATH']), f'no zsh on {self.env["PATH"]}'
         self.last = None

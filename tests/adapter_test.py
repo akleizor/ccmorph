@@ -1469,6 +1469,10 @@ class AdapterTest(unittest.TestCase):
         try:
             finder.connect(("10.255.255.255", 1))   # picks the route; sends nothing
             lan = finder.getsockname()[0]
+        except OSError:
+            # No route answers the finder at all: the machine carries no address
+            # beyond loopback, the very fact the check below already skips on.
+            lan = "0.0.0.0"
         finally:
             finder.close()
         if lan in ("0.0.0.0", "127.0.0.1"):
