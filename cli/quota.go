@@ -267,13 +267,10 @@ func (l *launcher) quota(args []string) int {
 	// The wait this report stands in starts here, before the core sees a line:
 	// reading a profile's conf spends its credential too, and a keychain item
 	// that answers in thirty seconds is the same hang the cold probes were
-	// (#1215). So the launcher names the work over the conf as it lies on
-	// disk — a keychain:<ref> already says a credential is held — using the
-	// core's own counting rule, and passes --announced so the core says it
-	// once, not twice. A conf that drops out below (its credential refused,
-	// its schema refused) prints its skip notice right after this line: the
-	// count is of what this run was about to ask, read as early as the truth
-	// about it goes.
+	// (#1215). Count only profiles the reader's schema accepts, using the
+	// core's own probe rule, but leave keychain references unresolved here.
+	// A credential that cannot be retrieved still gets its skip warning below.
+	// Pass --announced so the core does not repeat the notice.
 	announced := false
 	if !asJSON {
 		asked, seen := 0, false
@@ -317,29 +314,11 @@ func (l *launcher) quota(args []string) int {
 	return runRC(cmd)
 }
 
-// quotaRawConf is the announcement's read: the conf's fields as they lie on
-// disk, with no credential resolved. It answers only the shape the counting
-// rule asks — a type, a base URL, and whether a credential is held (a
-// keychain:<ref> is one; what the keychain takes to answer it is the wait the
-// announcement exists for). The gates mirror the reader's own first steps, so
-// a name or file the report cannot carry is not counted: profile.ValidName,
-// and l.exists' spelling of a regular conf, and a conf that parses.
+// quotaRawConf shares the real reader's schema without retrieving credentials.
+// The later read owns skip diagnostics and the fields sent to the core.
 func (l *launcher) quotaRawConf(name string) (map[string]string, bool) {
-	if !profile.ValidName(name) || !l.exists(name) {
-		return nil, false
-	}
-	data, err := os.ReadFile(l.conf(name))
-	if err != nil {
-		return nil, false
-	}
-	f := map[string]string{}
-	if err := profile.ParseConf(name, string(data), func(k, v string) error {
-		f[k] = v
-		return nil
-	}); err != nil {
-		return nil, false
-	}
-	return f, true
+	f, err := profile.ReadUnresolved(l.dir, name, true, profile.Defaults(), func(string) {})
+	return f, err == nil
 }
 
 // quotaInput is the quota core's stdin for these profiles: one line each, the

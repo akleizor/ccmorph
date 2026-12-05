@@ -234,7 +234,13 @@ func shownName(s string) string {
 // Read loads state/<name>.conf. warn receives one line per removed key. With
 // secure, the file is chmod 600 first, as every writing caller wants.
 func Read(state, name string, secure bool, lists Lists, warn func(string)) (map[string]string, error) {
-	return readConf(state, name, secure, lists, warn, nil)
+	return readConf(state, name, secure, lists, warn, nil, true)
+}
+
+// ReadUnresolved checks the same profile schema as Read but leaves keychain
+// references in place. Use it to plan work before a credential lookup can wait.
+func ReadUnresolved(state, name string, secure bool, lists Lists, warn func(string)) (map[string]string, error) {
+	return readConf(state, name, secure, lists, warn, nil, false)
 }
 
 // ReadForSave is Read with one save's changes applied to the fields before they
@@ -242,10 +248,10 @@ func Read(state, name string, secure bool, lists Lists, warn func(string)) (map[
 // value the file refuses is its own repair, so it must be judged on what it
 // writes, never on the value it overwrites (GH-839).
 func ReadForSave(state, name string, secure bool, lists Lists, warn func(string), changes map[string]string) (map[string]string, error) {
-	return readConf(state, name, secure, lists, warn, changes)
+	return readConf(state, name, secure, lists, warn, changes, true)
 }
 
-func readConf(state, name string, secure bool, lists Lists, warn func(string), changes map[string]string) (map[string]string, error) {
+func readConf(state, name string, secure bool, lists Lists, warn func(string), changes map[string]string, resolveCredentials bool) (map[string]string, error) {
 	if !ValidName(name) {
 		return nil, fail("invalid profile name")
 	}
@@ -281,14 +287,16 @@ func readConf(state, name string, secure bool, lists Lists, warn func(string), c
 	if err != nil {
 		return nil, err
 	}
-	for _, k := range []string{"api_key", "token"} {
-		if ref := fields[k]; strings.HasPrefix(ref, "keychain:") {
-			secret, err := KeychainGet(ref)
-			if err != nil {
-				return nil, failRepair("set it again with: ccmorph config "+name,
-					"'%s': %s is not in the login keychain; set it again with: ccmorph config %s", name, ref, name)
+	if resolveCredentials {
+		for _, k := range []string{"api_key", "token"} {
+			if ref := fields[k]; strings.HasPrefix(ref, "keychain:") {
+				secret, err := KeychainGet(ref)
+				if err != nil {
+					return nil, failRepair("set it again with: ccmorph config "+name,
+						"'%s': %s is not in the login keychain; set it again with: ccmorph config %s", name, ref, name)
+				}
+				fields[k] = secret
 			}
-			fields[k] = secret
 		}
 	}
 	return fields, checkType(name, fields, lists)

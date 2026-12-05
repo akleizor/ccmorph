@@ -45,6 +45,42 @@ func TestReadAcceptsEachTypeAndFoldsProxy(t *testing.T) {
 	}
 }
 
+func TestReadUnresolvedValidatesWithoutResolvingCredentials(t *testing.T) {
+	t.Setenv("PATH", t.TempDir()) // A credential lookup must fail, never reach the real keychain.
+	const ref = "keychain:" + "held-1215"
+	for _, c := range []struct {
+		name, conf, typ, field, refusal string
+	}{
+		{name: "apikey reference", conf: "type=apikey\napi_key=" + ref + "\n", typ: "apikey", field: "api_key"},
+		{name: "token reference", conf: "type=token\ntoken=" + ref + "\n", typ: "token", field: "token"},
+		{name: "legacy proxy", conf: "type=proxy\nbase_url=https://gw.invalid\napi_key=" + ref + "\n", typ: "apikey", field: "api_key"},
+		{name: "unknown key", conf: "type=apikey\nbogus_key=1\n", refusal: "unknown key 'bogus_key'"},
+		{name: "wrong type key", conf: "type=apikey\nemail=test\n", refusal: "key 'email' is invalid for apikey profile"},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			dir := t.TempDir()
+			if err := os.WriteFile(filepath.Join(dir, "p.conf"), []byte(c.conf), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			warn := func(string) {}
+			f, err := ReadUnresolved(dir, "p", true, lists, warn)
+			_, readErr := Read(dir, "p", true, lists, warn)
+			if c.refusal != "" {
+				if err == nil || !strings.Contains(err.Error(), c.refusal) || readErr == nil || readErr.Error() != err.Error() {
+					t.Fatalf("ReadUnresolved: %v; Read: %v; want the same %q refusal", err, readErr, c.refusal)
+				}
+				return
+			}
+			if err != nil || f["type"] != c.typ || f[c.field] != ref {
+				t.Fatalf("ReadUnresolved: type=%q, reference preserved=%v, err=%v", f["type"], f[c.field] == ref, err)
+			}
+			if readErr == nil || !strings.Contains(readErr.Error(), "is not in the login keychain") {
+				t.Fatalf("Read must still resolve the credential: %v", readErr)
+			}
+		})
+	}
+}
+
 // Every level the template documents loads in a conf: the reader is one of the
 // surfaces that must name the same list of levels (#264).
 func TestReadAcceptsEveryEffortLevel(t *testing.T) {

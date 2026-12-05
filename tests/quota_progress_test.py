@@ -14,6 +14,8 @@ import threading
 import http.server
 from pathlib import Path
 
+import pytest
+
 from support import HANG_TIMEOUT, needs_loopback, wait_until
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -255,6 +257,47 @@ def test_quota_progress_counts_named_mixed_and_stays_quiet_issue_1215(tmp_path):
     assert result.returncode == 0, _stream_text(result.err_path)
     assert "No profiles" in _stream_text(result.out_path)
     assert "checking" not in _stream_text(result.err_path)
+
+
+@pytest.mark.parametrize(("extra", "reason"), [
+    ("bogus_key=1\n", "unknown key 'bogus_key'"),
+    ("email=test\n", "remove the key 'email'"),
+], ids=["unknown-key", "wrong-type-key"])
+@pytest.mark.parametrize("mode", ["all", "named", "json", "mixed"])
+def test_quota_schema_invalid_profiles_are_not_announced_issue_1215(tmp_path, extra, reason, mode):
+    env, state, store = quota_env(tmp_path)
+    one_receipt(store)
+    gateway(state, "broken", DEAD)
+    with (state / "broken.conf").open("a") as conf:
+        conf.write(extra)
+    if mode == "mixed":
+        gateway(state, "gwa", DEAD)
+    args = {"named": ("broken",), "json": ("--json",)}.get(mode, ())
+    result = run_quota(env, tmp_path / mode, *args)
+    err = _stream_text(result.err_path)
+    out = _stream_text(result.out_path)
+    assert result.returncode == 0, err
+    assert "skipping invalid profile 'broken'" in err, err
+    assert reason in err, err
+    if mode == "json":
+        assert json.loads(out)["profiles"] == []
+    elif mode == "mixed":
+        assert "gwa" in out and "broken" not in out, out
+    else:
+        assert out.strip() == "No profiles."
+    checking = [line for line in err.splitlines() if line.startswith("ccmorph: checking")]
+    assert checking == ([NOTICE_ONE] if mode == "mixed" else []), err
+
+
+def test_quota_announces_legacy_proxy_as_a_gateway_issue_1215(tmp_path):
+    env, state, store = quota_env(tmp_path)
+    one_receipt(store)
+    (state / "gwa.conf").write_text(f"type=proxy\nbase_url={DEAD}\napi_key={KEY}\n")
+    result = run_quota(env, tmp_path / "legacy")
+    err = _stream_text(result.err_path)
+    assert result.returncode == 0, err
+    assert "gwa" in _stream_text(result.out_path)
+    assert err.splitlines() == [NOTICE_ONE], err
 
 
 @needs_loopback  # the stub gateway binds a real port
