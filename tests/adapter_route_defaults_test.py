@@ -113,6 +113,7 @@ class Launch:
         self.state.mkdir(parents=True)
         (home / 'bin').mkdir()
         (home / '.claude').mkdir()
+        (home / 'tmp').mkdir()
         for name, body in (('claude', CLAUDE), ('curl', CURL)):
             (home / 'bin' / name).write_text(body)
             (home / 'bin' / name).chmod(0o755)
@@ -129,7 +130,7 @@ class Launch:
         # macOS PATH and a Linux one that could never match. zsh is in /bin or
         # /usr/bin on every host this repo runs its suites on, and both are here.
         self.env = {'HOME': str(home), 'PATH': f'{home}/bin:/usr/bin:/bin',
-                    'LANG': 'C.UTF-8', 'XDG_CONFIG_HOME': str(home / '.config'),
+                    'LANG': 'C.UTF-8', 'TMPDIR': str(home / 'tmp'), 'XDG_CONFIG_HOME': str(home / '.config'),
                     'CCMORPH_STATE_DIR': str(self.state), 'CCMORPH_LIB_DIR': str(self.state / 'lib')}
         assert shutil.which('zsh', path=self.env['PATH']), f'no zsh on {self.env["PATH"]}'
         self.last = None
@@ -165,6 +166,13 @@ def launch(tmp_path):
     # reaches it while the launcher's number stays dead (#347). The stub records
     # what it started as; this kills that exact pid.
     fake_adapter.reap(made.state / 'libexec/ccmorph-core')
+
+
+def test_routed_launch_keeps_tmpdir_inside_the_test_home(launch):
+    launch.run()
+    scratch = launch.home / 'tmp'
+    assert f'TMPDIR={scratch}' in (launch.home / 'launch_env.txt').read_text().splitlines()
+    assert list(scratch.glob("ccmorph-adapter-ready.*")) == []
 
 
 def test_empty_caps_in_the_canon_layer_still_gets_the_route_default(launch):

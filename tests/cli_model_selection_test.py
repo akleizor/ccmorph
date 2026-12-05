@@ -40,7 +40,8 @@ doc = {}
 path = os.path.join(os.environ.get('CLAUDE_CONFIG_DIR', ''), 'settings.json')
 if os.path.exists(path):
     doc = json.load(open(path))
-print(json.dumps({'argv': sys.argv[1:], 'env': {k: os.environ.get(k) for k in keys}, 'settings': doc}))
+print(json.dumps({'argv': sys.argv[1:], 'env': {k: os.environ.get(k) for k in keys}, 'settings': doc,
+                  'tmpdir': os.environ.get('TMPDIR')}))
 PY
 '''
 CURL = '''#!/bin/sh
@@ -75,6 +76,7 @@ class ModelSelection(unittest.TestCase):
         self.state = self.home / '.config/ccmorph'
         self.state.mkdir(parents=True)
         (self.home / 'bin').mkdir()
+        (self.home / 'tmp').mkdir()
         for name, body in (('claude', CLAUDE), ('curl', CURL)):
             (self.home / 'bin' / name).write_text(body)
             (self.home / 'bin' / name).chmod(0o755)
@@ -90,7 +92,7 @@ class ModelSelection(unittest.TestCase):
         self.addCleanup(fake_adapter.reap, self.state / 'libexec/ccmorph-core')
         path = f'{self.home}/bin:/usr/bin:/bin:{Path(shutil.which("zsh")).parent}'
         self.env = {'HOME': str(self.home), 'PATH': path, 'LANG': 'C.UTF-8',
-                    'XDG_CONFIG_HOME': str(self.home / '.config'),
+                    'XDG_CONFIG_HOME': str(self.home / '.config'), 'TMPDIR': str(self.home / 'tmp'),
                     'CCMORPH_STATE_DIR': str(self.state), 'CCMORPH_LIB_DIR': str(self.state / 'lib')}
         # Native token profile (no routing) and a routed gateway with pinned windows.
         (self.state / 'tp.conf').write_text('type=token\ntoken=t\nmodel=sonnet\n')
@@ -134,6 +136,12 @@ class ModelSelection(unittest.TestCase):
             stub.write_text(body)
             stub.chmod(0o755)
         self.env.update(TERM='xterm', FAKE_FZF_PICK=pick)
+
+    def test_gateway_launch_keeps_tmpdir_inside_the_test_home(self):
+        row = self.launch('gw')
+        scratch = self.home / 'tmp'
+        self.assertEqual(row['tmpdir'], str(scratch))
+        self.assertEqual(list(scratch.glob("ccmorph-adapter-ready.*")), [])
 
     def test_model_flag_space_form_reaches_claude_verbatim(self):
         row = self.launch('tp', '--model', 'opus')
