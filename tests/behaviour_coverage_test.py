@@ -5,13 +5,16 @@ guards of `ccmorph run`, and the credential environment a launch hands Claude
 Code per profile type. Everything runs the real `ccmorph` executable against an
 isolated HOME with a stub `claude`; nothing touches the network or a real home.
 """
+import datetime
 import fcntl
+import hashlib
 import json
 import os
 import pty
 import shutil
 import stat
 import subprocess
+import time
 from pathlib import Path
 
 import pytest
@@ -1799,6 +1802,328 @@ def test_router_on_off_and_status_still_act(box):
     assert off.returncode == 0, off.stderr
     assert json.loads((box.state / 'router.json').read_text())['enabled'] is False
     assert box.run('router').stdout.startswith('Router off (')
+
+
+# --- status answers "should the router be ON for these profiles?" ------------
+
+def _router_state(box):
+    return box.home / '.local/state/ccmorph/router'
+
+
+def _api_conf(model, base='https://api.test'):
+    return f'type=apikey\nbase_url={base}\nmodel={model}\n'
+
+
+def _window(used, models=None):
+    # Half of the 5h window has elapsed (resets in 9000 of 18000 s), so slack
+    # is 100 * (.5 - used): .4 is +10 and .2 is +30 points.
+    w = {'id': '5h', 'used': used, 'resets_at': int(time.time()) + 9000}
+    if models:
+        w['models'] = models
+    return w
+
+
+def _seed_status_fixture(box, confs, entries=(), cfg=None, prices=None):
+    """The status fixture: its own profile root and XDG state root, a fresh
+    stored quota snapshot (so status never sweeps), and a decider address at
+    loopback that only the fixture names — a preview must not call it."""
+    for name, text in confs.items():
+        box.conf(name, text)
+    config = {'decider': {'url': 'http://127.0.0.1:1'}}
+    config.update(cfg or {})
+    (box.state / 'router.json').write_text(json.dumps(config))
+    router = _router_state(box)
+    router.mkdir(parents=True, exist_ok=True)
+    (router / 'quota.json').write_text(
+        json.dumps({'read_at': time.time(), 'entries': list(entries)}))
+    if prices is not None:
+        (box.home / '.local/state/ccmorph/prices-owned-any.json').write_text(json.dumps(prices))
+
+
+def _case_higher_slack(box):
+    _seed_status_fixture(box, {
+        'asub': 'type=sub\n',
+        'zsub': 'type=sub\n',
+        'agw': _api_conf('gpt-test'),
+    }, [
+        {'profile': 'asub', 'windows': [_window(.4)]},
+        {'profile': 'zsub', 'windows': [_window(.2)]},
+    ])
+    return 'zsub'
+
+
+def _case_free(box):
+    _seed_status_fixture(box, {
+        'asub': 'type=sub\n',
+        'zfree': _api_conf('gemini-test', 'https://free.test'),
+    }, [{'profile': 'asub', 'windows': [_window(.2)]}],
+        cfg={'profiles': {'zfree': {'class': 'free'}}})
+    return 'zfree'
+
+
+def _case_configured_order(box):
+    _seed_status_fixture(box, {
+        'asub': 'type=sub\n',
+        'zfree': _api_conf('gemini-test', 'https://free.test'),
+    }, [{'profile': 'asub', 'windows': [_window(.2)]}],
+        cfg={'order': ['sonnet'],
+             'profiles': {'zfree': {'class': 'free'}}})
+    return 'asub'
+
+
+def _case_ahead_of_pace(box):
+    _seed_status_fixture(box, {
+        'asub': 'type=sub\n',
+        'zapi': _api_conf('gpt-test'),
+    }, [{'profile': 'asub', 'windows': [_window(.8)]}])
+    return 'asub'
+
+
+def _case_unread_subscription(box):
+    _seed_status_fixture(box, {
+        'asub': 'type=sub\n',
+        'zapi': _api_conf('gpt-test'),
+        'zbudget': 'type=apikey\nbase_url=https://budget.test\nmodel=gpt-test\nmonthly_budget_usd=20\n',
+    })
+    return 'asub'
+
+
+def _case_unread_budget_and_api(box):
+    _seed_status_fixture(box, {
+        'aapi': _api_conf('gpt-test'),
+        'zbudget': 'type=apikey\nbase_url=https://budget.test\nmodel=gpt-test\nmonthly_budget_usd=20\n',
+    })
+    return 'aapi'
+
+
+def _case_only_mid_empty(box):
+    _seed_status_fixture(box, {'asub': 'type=sub\n'},
+                         [{'profile': 'asub', 'windows': [_window(.2)]}],
+                         cfg={'only': {'mid': []}})
+    return 'none — no matching profile'
+
+
+def _case_skipped_profiles(box):
+    # Every one of these would rank first on class (free) or would tie the
+    # winner; each is skipped for a different reason. zsub remains eligible.
+    router = _router_state(box)
+    (router / 'unavailable').mkdir(parents=True, exist_ok=True)
+    digest = hashlib.sha256(b'cfree').hexdigest()
+    until = datetime.datetime.now(datetime.timezone.utc) + datetime.timedelta(hours=1)
+    (router / 'unavailable' / f'{digest}.json').write_text(
+        json.dumps({'until': until.timestamp()}))
+    _seed_status_fixture(box, {
+        'afree': _api_conf('gemini-test', 'https://free.test'),
+        'bfree': _api_conf('gemini-test', 'https://free.test'),
+        'cfree': _api_conf('gemini-test', 'https://free.test'),
+        'dfree': 'type=apikey\nbase_url=https://model-less.test\n',
+        'zsub': 'type=sub\n',
+    }, [{'profile': 'zsub', 'windows': [_window(.2)]}],
+        cfg={'profiles': {
+            'afree': {'class': 'free', 'reserved': True},
+            'bfree': {'class': 'free', 'disabled': True},
+            'cfree': {'class': 'free'},
+            'dfree': {'class': 'free'},
+        }})
+    return 'zsub'
+
+
+def _case_opus_only_spent(box):
+    _seed_status_fixture(box, {
+        'asub': 'type=sub\n',
+        'zapi': _api_conf('gpt-test'),
+    }, [{'profile': 'asub', 'windows': [_window(.2), _window(1.0, models=['opus'])]}])
+    return 'asub'
+
+
+def _case_two_api_prices(box):
+    _seed_status_fixture(box, {
+        'apricier': _api_conf('claude-test'),
+        'zcheap': _api_conf('gpt-test'),
+    }, prices={
+        'host': 'owned:any',
+        'fetched': int(time.time()),
+        'models': {
+            'claude-test': {'input': 10, 'output': 10},
+            'gpt-test': {'input': 1, 'output': 1},
+        },
+    })
+    return 'zcheap'
+
+
+STATUS_PREVIEW_CASES = [
+    ('higher slack wins', _case_higher_slack),
+    ('free wins by class', _case_free),
+    ('configured order beats a free class', _case_configured_order),
+    ('ahead of pace still beats per-call', _case_ahead_of_pace),
+    ('unread subscription beats api and budget', _case_unread_subscription),
+    ('unread budget ties api, name decides', _case_unread_budget_and_api),
+    ('empty only-mid excludes everything', _case_only_mid_empty),
+    ('reserved disabled backed-off model-less lose', _case_skipped_profiles),
+    ('opus-only spent window is not a sonnet pick', _case_opus_only_spent),
+    ('cheaper api wins on price, later row', _case_two_api_prices),
+]
+
+
+def _profile_rows(lines):
+    rows = {}
+    for i, line in enumerate(lines):
+        # The table pads the name and class columns to 12 characters each; a
+        # legend sentence that happens to contain a class word does not.
+        if not line.startswith('  ') or len(line) < 27:
+            continue
+        name, cls = line[2:14].strip(), line[15:27].strip()
+        if name and cls in ('free', 'subscription', 'budget', 'api'):
+            rows[name] = i
+    return rows
+
+
+def _decision_indexes(lines):
+    return [i for i, line in enumerate(lines) if 'picks in order:' in line]
+
+
+def _decision_line(out):
+    lines = out.splitlines()
+    at = _decision_indexes(lines)
+    assert len(at) == 1, f'the priority line must be unique:\n{out}'
+    return lines[at[0]]
+
+
+def _check_status_page(out, expected, on):
+    """#1212: one priority line, after every row and before the legend, naming
+    the first pick the selector makes for the stated writing/mid preview; the
+    legend ties a positive slack to the priority it feeds."""
+    lines = out.splitlines()
+    at = _decision_indexes(lines)
+    assert len(at) == 1, f'the priority line must be unique:\n{out}'
+    at = at[0]
+    line = lines[at]
+    rows = _profile_rows(lines)
+    assert rows, f'the status screen prints no profile rows:\n{out}'
+    assert at > max(rows.values()), f'the priority line must follow every row:\n{out}'
+    legends = [i for i, l in enumerate(lines) if l.startswith('legend:')]
+    assert legends, f'the status screen prints no legend:\n{out}'
+    assert at < legends[0], f'the priority line must precede the legend:\n{out}'
+    word = 'first pick now' if on else 'first pick if enabled'
+    assert f'{word} (writing/mid, no decider): {expected}' in line, line
+    if not on:
+        assert 'first pick now' not in line, line
+    if expected != 'none — no matching profile':
+        assert expected in rows, f'the expected pick has no table row:\n{out}'
+    flat = ' '.join(' '.join(lines[legends[0]:]).split())
+    assert ('The subscription furthest behind its pace has the largest positive slack.' in flat), \
+        f'the legend does not tie a positive slack to the routing priority:\n{out}'
+    assert ('After class and slack, lower estimated model cost breaks ties '
+            '(free models prefer the task\'s family first).') in flat, \
+        f'the legend does not explain the price tie-break:\n{out}'
+    assert 'Actual picks also depend on the task and session.' in flat, \
+        f'the legend overstates the preview:\n{out}'
+    assert 'the tightest quota or budget window\'s elapsed share minus its used share' in flat, \
+        f'the legend lost the slack formula:\n{out}'
+    return line
+
+
+@pytest.mark.parametrize('case', STATUS_PREVIEW_CASES, ids=[c[0] for c in STATUS_PREVIEW_CASES])
+def test_router_status_decision_1212(box, case):
+    """#1212: status was a glossary. It now states the selector's order and the
+    first pick for a stated preview, so ON can be judged from the tool's own
+    screen; the pick reuses task-aware selection without the write/network
+    path a dispatch takes."""
+    _, setup = case
+    box.env['XDG_STATE_HOME'] = str(box.home / '.local/state')
+    box.env.pop('MODEL_WINDOW_PROFILE_CONF', None)
+    expected = setup(box)
+    roots = (box.state, box.home / '.local/state')
+    router = _router_state(box)
+
+    on = box.run('router', 'on')
+    assert on.returncode == 0, on.stderr
+    pages = {}
+    for argv in (('router', 'status'), ('router',)):
+        before = tuple(state_files(root) for root in roots)
+        result = box.run(*argv)
+        after = tuple(state_files(root) for root in roots)
+        assert result.returncode == 0, (argv, result.stderr)
+        assert before == after, f'{argv} changed state: {set(after[0]) ^ set(before[0]) | set(after[1]) ^ set(before[1])}'
+        assert box.log() == '', box.log()
+        assert not (router / 'labels').exists(), f'{argv} wrote a label cache'
+        assert not (router / 'ledger.jsonl').exists(), f'{argv} wrote a ledger'
+        _check_status_page(result.stdout, expected, on=True)
+        pages[argv] = result.stdout
+    assert (_decision_line(pages[('router', 'status')])
+            == _decision_line(pages[('router',)])), 'explicit and bare status disagree'
+
+    # The table itself is the walking surface the issue quoted: the higher
+    # slack sits on the later row, and an Opus-only spent window lowers the
+    # subscription's table pace without taking its Sonnet out of the preview.
+    if case[0] == 'higher slack wins':
+        text = pages[('router', 'status')]
+        rows = {name: line for line in text.splitlines()
+                for name in ('asub', 'zsub') if line.startswith(f'  {name} ')}
+        assert '+10.0' in rows['asub'] and '+30.0' in rows['zsub'], rows
+        assert text.index(rows['zsub']) > text.index(rows['asub']), rows
+    if case[0] == 'opus-only spent window is not a sonnet pick':
+        text = pages[('router', 'status')]
+        assert '-50.0' in next(l for l in text.splitlines() if l.startswith('  asub ')), text
+    if case[0] == 'cheaper api wins on price, later row':
+        text = pages[('router', 'status')]
+        assert text.index('  zcheap ') > text.index('  apricier '), \
+            f'the price case must put the cheaper pick on the later row:\n{text}'
+
+    off = box.run('router', 'off')
+    assert off.returncode == 0, off.stderr
+    for argv in (('router', 'status'), ('router',)):
+        before = tuple(state_files(root) for root in roots)
+        result = box.run(*argv)
+        after = tuple(state_files(root) for root in roots)
+        assert result.returncode == 0, (argv, result.stderr)
+        assert before == after, f'{argv} changed state while OFF'
+        _check_status_page(result.stdout, expected, on=False)
+
+    # The preview is the existing selector, not a second one: the same
+    # writing/mid task through dispatch's dry-run decides the same profile.
+    # The dry-run reserves a route and writes labels, so it stays outside the
+    # status state-diff windows above.
+    if expected != 'none — no matching profile':
+        dry = box.run('router', 'dispatch', '--dry-run', '--no-decider', '--json',
+                      '--kind', 'writing', '--tier', 'mid', 'summarize notes')
+        assert dry.returncode == 0, dry.stderr
+        assert json.loads(dry.stdout)['pick']['profile'] == expected, dry.stdout
+
+
+def test_router_status_legend_links_pace_to_priority_1212(box):
+    """The legend closes the loop from the arithmetic to the decision: the
+    subscription furthest behind its pace has the largest positive slack, and
+    the formula and class/pace/skip-mark vocabulary it already taught stay."""
+    box.env['XDG_STATE_HOME'] = str(box.home / '.local/state')
+    box.env.pop('MODEL_WINDOW_PROFILE_CONF', None)
+    _seed_status_fixture(box, {
+        'asub': 'type=sub\n',
+        'agw': _api_conf('gpt-test'),
+    }, [{'profile': 'asub', 'windows': [_window(.2)]}])
+    out = box.run('router', 'status')
+    assert out.returncode == 0, out.stderr
+    lines = out.stdout.splitlines()
+    legends = [i for i, line in enumerate(lines) if line.startswith('legend:')]
+    assert legends, out.stdout
+    flat = ' '.join(' '.join(lines[legends[0]:]).split())
+    for kept in (
+        'The subscription furthest behind its pace has the largest positive slack.',
+        "the tightest quota or budget window's elapsed share minus its used share",
+        'free (no plan)', 'subscription (a paid plan)', 'budget (a',
+        'api (a key billed per call)', 'not quota-paced',
+        'reserved keeps it for you alone, disabled is off, unavailable is in a backoff',
+    ):
+        assert kept in flat, (kept, out.stdout)
+
+
+def test_router_status_with_no_profiles_keeps_no_decision_or_legend_1212(box):
+    box.env['XDG_STATE_HOME'] = str(box.home / '.local/state')
+    box.env.pop('MODEL_WINDOW_PROFILE_CONF', None)
+    out = box.run('router', 'status')
+    assert out.returncode == 0, out.stderr
+    assert 'picks in order:' not in out.stdout, out.stdout
+    assert 'legend:' not in out.stdout, out.stdout
 
 
 def test_list_and_inspect_say_where_the_model_came_from_gh_862(box):

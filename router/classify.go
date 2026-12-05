@@ -259,8 +259,9 @@ func HeuristicLabel(model string) Label {
 }
 
 // labelModel labels an unseen served ID once and caches it: the decider when the
-// ID names no tier, the ID's own words otherwise.
-func labelModel(model string, d *Decider, timeout time.Duration) Label {
+// ID names no tier, the ID's own words otherwise. readOnly stops before both the
+// decider and the cache write, so a status preview has no side effect (#1212).
+func labelModel(model string, d *Decider, timeout time.Duration, readOnly bool) Label {
 	sum := sha256.Sum256([]byte(model))
 	path := filepath.Join(routerDir(), "labels", hex.EncodeToString(sum[:])+".json")
 	var hit Label
@@ -268,6 +269,9 @@ func labelModel(model string, d *Decider, timeout time.Duration) Label {
 		return hit
 	}
 	l := HeuristicLabel(model)
+	if readOnly {
+		return l
+	}
 	if d != nil && d.URL != "" && !namedTier(model) && timeout > 0 {
 		criteria := map[string]string{l.Family: l.Family}
 		for _, f := range append(knownFamilies, "gemini-flash") {

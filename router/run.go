@@ -109,11 +109,8 @@ func Decide(c Config, r Request) (Decision, error) {
 		return d, errors.New("no ccmorph profiles")
 	}
 	d.Notes = append(d.Notes, notes...)
-	pin := Pin{Profile: r.Profile, Model: r.Model, Effort: r.Effort, Order: c.Order}
-	if only, ok := c.Only[d.Task.Tier]; ok && r.Model == "" {
-		pin.Only = append([]string{}, only...) // no fallback outside them; [] allows none
-	}
-	labels := labeler(c, profiles, decider, r.Deadline)
+	pin := taskPin(c, d.Task, r)
+	labels := labeler(c, profiles, decider, r.Deadline, false)
 	opts, dropped, err := Options(d.Task, profiles, labels, c.Kinds, nowSec(), pin)
 	if err != nil {
 		return d, err
@@ -144,6 +141,19 @@ func Decide(c Config, r Request) (Decision, error) {
 // drops is an option the request's family or keep filter rules out.
 func (r Request) drops(o Option) bool {
 	return r.Family != "" && o.Family != r.Family || r.Keep != nil && !r.Keep(o)
+}
+
+// taskPin is what the caller or config fixed for this task: the named
+// profile, model and effort, the tier's only-list, and the configured order.
+// An explicit empty only-list is kept ([] allows no model, nil allows any), and
+// a named model ignores the tier's list. Decide and status's preview both take
+// their pin here, so the screen cannot describe a filter the router does not use.
+func taskPin(c Config, t Task, r Request) Pin {
+	pin := Pin{Profile: r.Profile, Model: r.Model, Effort: r.Effort, Order: c.Order}
+	if only, ok := c.Only[t.Tier]; ok && r.Model == "" {
+		pin.Only = append([]string{}, only...)
+	}
+	return pin
 }
 
 // shadowWithin runs the shadow picker after the real pick is made. A hook's
