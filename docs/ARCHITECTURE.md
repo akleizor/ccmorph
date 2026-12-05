@@ -984,11 +984,11 @@ label cut to its head at a narrow terminal still names the profile (#383) — an
 character in a profile name is replaced, a row with no profile lands in `unknown`, and
 each folder carries a marker file that says whose it is, so a folder the exporter does
 not own is never reconciled and never written into — a destination such a folder
-already holds fails the whole export before anything is written, naming the folder,
-exactly like a malformed receipt **[test]** — one `YYYY-MM-DD.jsonl` per local-time day,
+already holds fails the whole export before anything is written, naming the folder
+**[test]** — one `YYYY-MM-DD.jsonl` per local-time day,
 and a `ccusage.json` that prices a billed or estimated cost as is and leaves every other
 turn to ccusage's own list prices. It runs no Python, starts no service, and reads no
-transcript and no credential. It reads the store through `shim.ReadUsageReceipts`, the reader the report and quota use, keys a response with `util.ResponseKey` and prices it with quota's `priceOf`, so a turn is one turn, and billed, estimated or unpriced the same way, in all three; `tests/go_helper_dedup_test.py` fails if the export or quota stops calling them. The export is stricter than quota on one point: a complete receipt it cannot place fails the whole export, where quota skips it. Each receipt's own `timestamp` decides
+transcript and no credential. It reads the store through `shim.ReadUsageReceipts`, the reader the report and quota use, reads every row through `quota`'s one `parseReceipt` — the single definition of what a receipt is, shared with quota's month read (#1214) — keys a response with `util.ResponseKey` (a row with no usable id by its own accounting), and prices it with quota's `priceOf`, so a turn is one turn, and billed, estimated or unpriced the same way, in all three; `tests/go_helper_dedup_test.py` fails if the export or quota stops calling them. Each receipt's own `timestamp` decides
 its day and its range, never the file's mtime **[test]**, and the exported stamp is UTC
 milliseconds with a `Z`, the one spelling ccusage reads **[test]**. A turn the gateway
 billed exports that billed `cost` (`costSource: gateway`); a turn the shim priced itself
@@ -999,9 +999,16 @@ served model, and every recorded identity stays in the row's `ccmorph` metadata 
 A damaged price — in `cost` or `estimated_cost`, with no good one beside it (a good estimate beside a damaged `cost` is used, as quota uses it) — a number no writer could have stored
 (too large for a float, at or above the shim's own `COST_LIMIT`, negative, or not a
 number at all), counts `unpriced` and exports nothing — never a corrupt number, never
-fatal **[test]** — while a malformed receipt (another schema, an impossible
-token count, a profile that is not a name) fails the whole export before it replaces
-anything, naming the receipt **[test]**. Each run is a snapshot of its range: a day no
+fatal **[test]** — while a malformed receipt (no schema 1, no complete flag, a stamp
+with no zone, an impossible token count, a profile that is not a name) is named on
+stderr with the fixed reason the shared parse gave, counted apart from every other
+skip, and left: the valid turns still export, and one damaged file stops neither the
+store's report nor a single day of it. A `--since` cutoff spares a damaged row the
+range's own stamp excludes; a row no date places stands in whatever range the walk
+was asked for. Receipt damage alone exits zero when at least one turn is published,
+and exits one with `Nothing written` when it leaves nothing to export — such a run
+writes and reconciles nothing, leaving the export already there whole **[test]**.
+Each run is a snapshot of its range: a day no
 usable receipt supports any more is removed, earlier days and every file the exporter does
 not own stay — a `ccmorph-<profile>` folder an export before #383 wrote is still ours,
 so a full rerun clears its days — two overlapping runs never undo each other's days, and

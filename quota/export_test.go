@@ -88,11 +88,15 @@ func TestExportPricesATurnByQuotasRule(t *testing.T) {
 			if stats.GatewayRows != tc.gateway || stats.EstimatedRows != tc.estimate || stats.ListRows != tc.list || stats.Unpriced != tc.bad {
 				t.Fatalf("stats = %+v", stats)
 			}
-			// quota prices the same receipt the same way, when it can read it.
-			if q := decodeRow([]byte(exportReceiptJSON("r", "2026-10-16T01:00:00Z", tc.usage))); q != nil {
-				if q.Priced != (tc.gateway+tc.estimate == 1) || q.Estimated != (tc.estimate == 1) {
-					t.Fatalf("quota priced %+v, export %+v", q, stats)
-				}
+			// One parse, one pricing rule: quota reads every case here, and
+			// prices the row exactly as the export classifies it (#1214 —
+			// the damaged rows used to slip past this check as nil).
+			q := decodeRow([]byte(exportReceiptJSON("r", "2026-10-16T01:00:00Z", tc.usage)))
+			if q == nil {
+				t.Fatalf("quota read no row where the export counted %+v", stats)
+			}
+			if q.Priced != (tc.gateway+tc.estimate == 1) || q.Estimated != (tc.estimate == 1) {
+				t.Fatalf("quota priced %+v, export %+v", q, stats)
 			}
 		})
 	}
@@ -106,6 +110,105 @@ func TestExportCountsANonFiniteCostUnpriced(t *testing.T) {
 	stats, err := exportOnce(t, store, filepath.Join(tmp, "out"))
 	if err != nil || stats.Unpriced != 1 || stats.Rows != 0 {
 		t.Fatalf("stats = %+v, err = %v", stats, err)
+	}
+}
+
+// A row the shared parse refuses is named with its fixed reason, counted apart
+// from every other skip, and left: it neither stops the store's export nor
+// passes silently (#1214). The valid turn publishes with its exact cost.
+func TestExportSkipsAndNamesAMalformedReceipt(t *testing.T) {
+	tmp := t.TempDir()
+	store, out := filepath.Join(tmp, "usage"), filepath.Join(tmp, "out")
+	writeSpendFixture(t, filepath.Join(store, "2026-10-16", "a.json"),
+		exportReceiptJSON("a", "2026-10-16T01:00:00Z", `{"cost":2}`))
+	writeSpendFixture(t, filepath.Join(store, "2026-10-16", "b.json"),
+		`{"response_id":"b","response_model":"claude-opus-5-5","timestamp":"2026-10-16T02:00:00Z","complete":true,"usage":{"cost":7}}`)
+
+	stats, err := exportOnce(t, store, out)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if stats.Rows != 1 || stats.Malformed != 1 || stats.Damage != "" {
+		t.Fatalf("stats = %+v", stats)
+	}
+	want := "2026-10-16/b.json: skipped, malformed receipt: schema is missing"
+	if len(stats.Diagnostics) != 1 || stats.Diagnostics[0] != want {
+		t.Fatalf("diagnostics = %q, want [%s]", stats.Diagnostics, want)
+	}
+	body, err := os.ReadFile(filepath.Join(out, "projects", "ledger", "2026-10-16.jsonl"))
+	if err != nil || strings.Count(string(body), "\n") != 1 || !strings.Contains(string(body), `"costUSD":2`) {
+		t.Fatalf("published day = %s (%v)", body, err)
+	}
+}
+
+// Damage alone leaves nothing exportable: the run names the damage, fails, and
+// writes nothing — the destination of a fresh run stays absent, and a prior
+// export (see the usage-export suite) keeps its day files and config whole.
+func TestExportDamageAloneWritesNothing(t *testing.T) {
+	tmp := t.TempDir()
+	store, out := filepath.Join(tmp, "usage"), filepath.Join(tmp, "out")
+	writeSpendFixture(t, filepath.Join(store, "a.json"),
+		`{"response_id":"a","timestamp":"2026-10-16T01:00:00Z","complete":true,"usage":{}}`)
+
+	stats, err := exportOnce(t, store, out)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if stats.Rows != 0 || stats.Damage != "damage left no turn to export (1 malformed receipt)" {
+		t.Fatalf("stats = %+v", stats)
+	}
+	for _, path := range []string{out + "/ccusage.json", out + "/projects"} {
+		if _, err := os.Stat(path); !errors.Is(err, fs.ErrNotExist) {
+			t.Fatalf("a failed no-write run left %s behind (%v)", path, err)
+		}
+	}
+}
+
+// A turn the store carries with no usable response id is still a turn: both
+// names one move left behind are one record, keyed by the row's own accounting
+// hashed to the width the export has always written, and the record verifies
+// with its real model, source, cost and use (#536, #1214).
+func TestExportCountsAnIdlessTurnByItsOwnAccounting(t *testing.T) {
+	tmp := t.TempDir()
+	store, out := filepath.Join(tmp, "usage"), filepath.Join(tmp, "out")
+	row := `{"schema":1,"response_model":"claude-opus-5-5","timestamp":"2026-10-16T01:00:00Z",` +
+		`"profile":"ledger","complete":true,"usage":{"input_tokens":5,"cost":1.5}}`
+	writeSpendFixture(t, filepath.Join(store, "2026-10-16", "a.json"), row)
+	writeSpendFixture(t, filepath.Join(store, "b.json"), row) // the same turn under a flat name
+
+	stats, err := exportOnce(t, store, out)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if stats.Rows != 1 || stats.GatewayRows != 1 || stats.USD != 1.5 {
+		t.Fatalf("stats = %+v", stats)
+	}
+	body, err := os.ReadFile(filepath.Join(out, "projects", "ledger", "2026-10-16.jsonl"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var rec struct {
+		RequestID string        `json:"requestId"`
+		Message   exportMessage `json:"message"`
+		Meta      exportMeta    `json:"ccmorph"`
+		CostUSD   *float64      `json:"costUSD"`
+	}
+	if err := json.Unmarshal(bytes.TrimSpace(body), &rec); err != nil {
+		t.Fatalf("record = %s (%v)", body, err)
+	}
+	if rec.Message.Model != "claude-opus-5-5" || rec.Meta.CostSource != "gateway" ||
+		rec.CostUSD == nil || *rec.CostUSD != 1.5 || rec.Message.Usage.Input != "5" {
+		t.Fatalf("record = %+v", rec)
+	}
+	if len(rec.RequestID) != 64 {
+		t.Fatalf("requestId = %q, want a 64-hex key", rec.RequestID)
+	}
+	p := parseReceipt([]byte(row))
+	if p.Reason != "" || p.Incomplete {
+		t.Fatalf("the shared parse refused its own fixture: %q", p.Reason)
+	}
+	if sum := sha256.Sum256([]byte(p.key())); rec.RequestID != hex.EncodeToString(sum[:]) {
+		t.Fatalf("requestId = %q, want %x", rec.RequestID, sum)
 	}
 }
 

@@ -26,10 +26,11 @@ def hong_kong(monkeypatch):
 
 def test_receipts_sharded_by_day_folders_are_read_and_old_folders_skipped(tmp_path):
     """A ranged run reads the day folders at or after its first day beside the
-    flat rows still at the top level, and never opens an older folder — the
-    export fails on a malformed receipt it reads, so a run that succeeds with one
-    sitting in an old folder proves that folder was never opened, while a run
-    with no range, which owns every day, reads it and refuses."""
+    flat rows still at the top level, and never opens an older folder: #1214
+    made a damaged row a named skip rather than a refusal, so the ranged run
+    says nothing about the old folder at all, while the run with no range —
+    which owns every day — reads the damaged row, names it on stderr and still
+    publishes every valid turn."""
     rows, output = tmp_path / "rows", tmp_path / "out"
     (rows / "2026-10-16").mkdir(parents=True)
     write(rows / "2026-10-16", "a.json", receipt("a", "claude-opus-5-5", "2026-10-16T01:00:00Z", cost=2))
@@ -40,11 +41,14 @@ def test_receipts_sharded_by_day_folders_are_read_and_old_folders_skipped(tmp_pa
 
     stats = ue.export(rows, output, local(2026, 10, 16))
 
-    assert (stats["rows"], stats["usd"]) == (2, 3)
+    assert (stats["rows"], stats["usd"], stats["malformed"]) == (2, 3, 0), stats
     assert len(read_day(output, "2026-10-16")) == 2
+    assert "bad.json" not in ue.stderr, ue.stderr  # the old folder was never opened
 
-    with pytest.raises(ValueError, match="bad.json"):
-        ue.export(rows, output)
+    stats = ue.export(rows, output)
+
+    assert (stats["rows"], stats["usd"], stats["malformed"]) == (2, 3, 1), stats
+    assert "2026-10-01/bad.json: skipped, malformed receipt: schema is not 1" in ue.stderr, ue.stderr
 
 
 def test_a_ranged_export_opens_no_folder_before_its_first_utc_day(tmp_path, monkeypatch):

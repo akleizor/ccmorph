@@ -55,6 +55,49 @@ func TestParseReceiptNamesTheMemberThatIsNoReceipt(t *testing.T) {
 	}
 }
 
+// Even a damaged row keeps the instant it names: a run's range is a property
+// of that instant, applied to every outcome before anything is counted or
+// warned about — a row whose schema is broken and whose date lies outside the
+// window is not that run's to warn about, while a row no date places stands in
+// whatever range the walk was asked for.
+func TestParseReceiptDatesEvenAMalformedRow(t *testing.T) {
+	noSchema := strings.Replace(goodRow, `"schema":1,`, ``, 1)
+	if p := parseReceipt([]byte(noSchema)); p.Reason != reasonNoSchema ||
+		!p.HasStamp || p.StampRaw != "2026-10-20T09:00:00Z" {
+		t.Errorf("a schema-less row lost the date it names: %+v", p)
+	}
+	undatable := strings.Replace(noSchema, `"timestamp":"2026-10-20T09:00:00Z",`, ``, 1)
+	if p := parseReceipt([]byte(undatable)); p.HasStamp {
+		t.Errorf("a row with no stamp dated itself: %+v", p)
+	}
+}
+
+// The model identities are all optional. A mapped row groups by the served id,
+// a row the picker never mapped keeps the answered or requested one, and a row
+// holding no usable identity is still the turn it spent: it is called unknown,
+// never dropped and never priced off an invented name.
+func TestParseReceiptNamesTheModelTheRowHolds(t *testing.T) {
+	for _, c := range []struct{ name, raw, want string }{
+		{"a requested id", goodRow, "opus"},
+		{"an answered id", strings.Replace(goodRow, `"requested_model":"opus",`, `"response_model":"sonnet",`, 1), "sonnet"},
+		{"a mapped row's served id", strings.Replace(goodRow, `"requested_model":"opus",`,
+			`"requested_model":"opus","served_model":"claude-opus-5-5",`, 1), "claude-opus-5-5"},
+		{"no identity at all", strings.Replace(goodRow, `"requested_model":"opus",`, ``, 1), "unknown"},
+		{"an id that is no name", strings.Replace(goodRow, `"requested_model":"opus"`, `"requested_model":5`, 1), ""},
+	} {
+		p := parseReceipt([]byte(c.raw))
+		if c.want == "" {
+			if p.Reason != reasonModel {
+				t.Errorf("%s: read as model %q reason %q, want damage", c.name, p.Model, p.Reason)
+			}
+			continue
+		}
+		if p.Reason != "" || p.Model != c.want {
+			t.Errorf("%s: model %q reason %q, want %q", c.name, p.Model, p.Reason, c.want)
+		}
+	}
+}
+
 // A row the writer never finished is not damage: it is the partial row a stream
 // that died leaves beside its receipt, and every reader has always moved past
 // it without a word. It stays a skip whatever its members hold — the flag is

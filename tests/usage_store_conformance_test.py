@@ -221,6 +221,13 @@ def test_all_three_readers_agree_on_a_damaged_store(tmp_path):
     assert "Exported 2 turns" in done.stdout, done.stdout
     assert "the gateway billed, $9.00" in done.stdout, done.stdout
     assert "1 turn unpriced" in done.stdout, done.stdout
+    # Every skip this store forces is named, never swallowed: the zero-byte
+    # and truncated rows are malformed receipts — counted apart from every
+    # other skip — and the damaged cost names its file beside its reason.
+    assert "2 receipts malformed, skipped" in done.stdout, done.stdout
+    assert "zero.json: skipped, malformed receipt: not one JSON object" in done.stderr, done.stderr
+    assert "trunc.json: skipped, malformed receipt: not one JSON object" in done.stderr, done.stderr
+    assert "nan.json: skipped, damaged cost: cost is not a number" in done.stderr, done.stderr
 
 
 @pytest.mark.parametrize("damage", ["mode-0", "fifo"])
@@ -484,3 +491,61 @@ def test_a_receipt_with_no_complete_flag_is_named_and_never_publishes_alone_issu
     assert "no_members.json: skipped, malformed receipt" in done.stderr, done.stderr
     assert "hand_built.json: skipped, malformed receipt" in done.stderr, done.stderr
     assert published(out) == ([json.loads(before)], files), "the prior export was replaced"
+
+
+def test_a_malformed_archived_row_beside_a_live_twin_is_named_by_the_archive(tmp_path, monkeypatch):
+    """The merge keys an archived row whose name a live overlay of another
+    identity has taken under the store's distinguishing suffix — a key no writer
+    makes and no person can open. #1214: the export names such a row by the
+    archive it came out of, the line it sits on there and the name the receipt
+    was written under — never the invented key, and never the live file that
+    shares its name. The live twin is a turn and exports; the archived row is
+    damage, is named, and is skipped."""
+    monkeypatch.setenv("TZ", "UTC")
+    root = tmp_path / "store"
+    usage = root / "ccmorph" / "usage"
+    day = usage / TODAY
+    day.mkdir(parents=True)
+    write(day / "a.json", receipt("live-a", "t-live", 2))
+    archive(usage, TODAY, [("a.json", without(receipt("archived-a", "t-archived", 9), "schema"))])
+
+    done = export(tmp_path, root)
+    assert done.returncode == 0, done.stdout + done.stderr
+    assert "Exported 1 turn" in done.stdout, done.stdout
+    assert "1 receipt malformed, skipped" in done.stdout, done.stdout
+    assert (f"{TODAY}.jsonl:1:a.json: skipped, malformed receipt: schema is missing"
+            in done.stderr), done.stderr
+    assert f"{TODAY}/a.json: skipped" not in done.stderr, done.stderr  # the live twin is no damage
+    rows, files = published(tmp_path / "out")
+    assert len(files) == 1 and len(rows) == 1 and rows[0]["costUSD"] == 2.0, (files, rows)
+
+
+def test_a_turn_with_no_id_counts_once_by_its_own_accounting(tmp_path, monkeypatch):
+    """#536 kept a receipt with no usable response id countable; #1214 gave both
+    readers the same fallback identity, so one hand-made turn the store holds
+    under two names — flat and day — is one turn for quota and one record for
+    the export, made one by its own accounting rather than an id it does not
+    carry. The turn the fallback could not confuse (another token split) stays
+    its own turn in both."""
+    monkeypatch.setenv("TZ", "UTC")
+    root = tmp_path / "store"
+    usage = root / "ccmorph" / "usage"
+    (usage / TODAY).mkdir(parents=True)
+    row = without(receipt("noid", "t-noid", 2), "response_id", "turn_id")
+    write(usage / "0flat.json", row)
+    write(usage / TODAY / "a.json", row)
+    other = without(receipt("noid", "t-other", 3), "response_id", "turn_id")
+    other["usage"] = {**other["usage"], "input_tokens": 11}  # a different split, a different turn
+    write(usage / TODAY / "b.json", other)
+
+    done, entry = quota(root)
+    assert done.returncode == 0, done.stdout + done.stderr
+    assert (entry["spend"]["month_usd"], entry["spend"]["month_turns"],
+            entry["spend"]["unpriced_turns"]) == (5, 2, 0), entry
+
+    done = export(tmp_path, root)
+    assert done.returncode == 0, done.stdout + done.stderr
+    assert "Exported 2 turns" in done.stdout, done.stdout
+    assert "the gateway billed, $5.00" in done.stdout, done.stdout
+    rows, _ = published(tmp_path / "out")
+    assert sorted(row["costUSD"] for row in rows) == [2.0, 3.0], rows
