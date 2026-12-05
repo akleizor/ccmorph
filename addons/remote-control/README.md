@@ -171,8 +171,69 @@ A profile already up beside the live edge with the same tiers is reused, not sta
 again. A tier the route pinned outside the Claude family (fable on a gateway model)
 reaches another target as that target's own model for the alias.
 `ccmorph-rc-hosts --list-sessions` prints the active sessions and each one's pick as
-JSON, and removes a pick whose session is gone. A conversation that moves between
-providers carries thinking blocks the previous one signed; a provider may refuse them.
+JSON, and removes a pick whose session is gone. Each refresh reads the live Code
+Sessions registry and scopes it to the selected Claude account and the repo hosts in
+`rc-hosts`: for each folder it prefers the environment id in Claude's own
+`bridge-pointer.json` under that account's config dir -- the registration Claude
+writes whenever it creates an environment -- and falls back to the folder's saved
+`.claude/rc-host.json` row when that pointer is missing, older than three hours,
+unreadable or malformed. A session created from the phone is therefore in the power
+list on the **first refresh after the registry publishes its active row**, with no
+host restart and no saved-row rewrite. Every refresh starts a new pass at the first
+page, so a row added since the previous call is never missed. Rows on any other
+environment, another account's pointer for the same folder, and a pinned
+conversation's line create no entry. A pick is removed only when the live scope
+equals the saved scope: an id absent from a differently scoped refresh is not proof
+its pick is abandoned. Listing only reads: the permission mode a host starts with
+comes from `permission=` in `rc-hosts` and, when the host opts in, [#1200]'s bypass
+settings file -- never from a listing.
+
+[#1200]: https://github.com/akleizor/ccmorph/issues/1200
+
+### Verify a new RC session end to end
+
+This is the live check for the two halves of the 2026-12-03 miss: the power-list
+row and the child's permission mode. It runs on the target RC host against the real
+account; neither a launch argv nor fixture data proves it.
+
+`ccmorph-rc-hosts --check-bypass` is a read-only witness. For a bounded window it
+follows each live RC child through its own `--debug-file` and exact bridge
+transcript, and passes only when the child's own environment has `HTTPS_PROXY` and
+no `CLAUDE_CODE_BRIDGE_CHILD_HELD_TO_AUTO`, its fresh bytes carry
+`ctx.mode=bypassPermissions` and a permission decision under 100 ms, and no
+permission prompt appears. It writes nothing and makes no request; exit 0 means a
+nonempty all-pass set for that window, and any doubt is a named failure.
+
+```sh
+# 1. The feed before the create. Configure the repo host in rc-hosts first.
+ccmorph-rc-hosts --list-sessions | jq -e '.sessions'
+
+# 2. Start the verifier before the session exists; --expect-new requires a
+#    passing child that was not running when it started. Its exit status is the
+#    bypass verdict for this window.
+ccmorph-rc-hosts --check-bypass --expect-new --observe-seconds 90 &
+
+# 3. Create an RC session on an explicitly opted-in repo host from the phone, then
+#    take its cse_… id (the verifier reports the new id if it was not known).
+RC_SESSION_ID=cse_...
+
+# 4. The very next power-list refresh must carry that exact id and its title.
+ccmorph-rc-hosts --list-sessions | jq -e --arg id "$RC_SESSION_ID" \
+  'any(.sessions[]; .id == $id)'
+
+# 5. Run one harmless local tool turn from that session (Bash: printf '%s\n' rc-bypass-check)
+#    and collect the verifier's status. It must be 0, and the id it reports must
+#    be this one.
+wait %1
+```
+
+A permission prompt, a child held to auto mode, missing runtime telemetry, a
+nonzero verifier, or a build without `--check-bypass` is not a bypass pass. The
+same id must appear on the next Stark refresh; a correct feed with a missing Stark
+row is consumer-side evidence, not a reason to change the feed again. Step 3 is an
+authenticated UI/runtime observation and happens after this change lands.
+
+A conversation that moves between providers carries thinking blocks the previous one signed; a provider may refuse them.
 
 The proxy takes a handoff within a second, not on the next request for that profile,
 and only the proxy of the edge it names takes it: `--switch` waits until that proxy

@@ -475,6 +475,17 @@ def seed_trust(account_dir: str, folder: str) -> None:
 POINTER_TTL = 3 * 3600   # Claude drops its bridge pointer after 4h
 
 
+def host_pointer(account_dir: str, folder: str) -> Path:
+    """The account's live registration record for `folder`.
+
+    One rule for where a folder's environment is written, shared by the launch
+    that keeps the host row and the supervisor's on-demand session list (#1202:
+    a list that read only the saved row missed a session registered since the
+    last host start). Pure: it names the path and touches nothing."""
+    return (Path(account_dir) / "projects" /
+            re.sub(r"[^A-Za-z0-9]", "-", str(Path(folder).resolve())) / "bridge-pointer.json")
+
+
 def keep_host(account_dir: str, folder: str) -> None:
     """One folder, one host: `.claude/rc-host.json` in the folder names its environment.
 
@@ -483,8 +494,7 @@ def keep_host(account_dir: str, folder: str) -> None:
     fatal error. A fresh pointer is copied into the folder's file; a missing or
     stale one is put back from it. The file travels with the folder.
     """
-    pointer = (Path(account_dir) / "projects" /
-               re.sub(r"[^A-Za-z0-9]", "-", str(Path(folder).resolve())) / "bridge-pointer.json")
+    pointer = host_pointer(account_dir, folder)
     kept = Path(folder) / ".claude" / "rc-host.json"
     fresh = pointer.exists() and time.time() - pointer.stat().st_mtime < POINTER_TTL
     src, dst = (pointer, kept) if fresh else (kept, pointer)
