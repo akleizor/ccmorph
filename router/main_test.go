@@ -377,6 +377,132 @@ func TestStatusNamesWhyAProfileHasNoPace(t *testing.T) {
 	})
 }
 
+// #1212: status is the screen a person consults to decide whether the router
+// should be ON, but it printed only a table and a glossary: never the order
+// the selector uses, and never what it would pick for these profiles. One
+// decision line under the table now says both, scoped to a stated preview
+// because a taskless status cannot promise the next real subagent.
+func TestStatusStatesTheRoutingOrderAndThePreviewedPick(t *testing.T) {
+	home := t.TempDir()
+	root := t.TempDir()
+	t.Setenv("CCMORPH_STATE_DIR", root)
+	t.Setenv("XDG_STATE_HOME", home)
+	t.Setenv("MODEL_WINDOW_PROFILE_CONF", "")
+	for name, conf := range map[string]string{
+		"asub": "type=sub\n",
+		"zsub": "type=sub\n",
+		"agw":  "type=apikey\nbase_url=https://example.test\nmodel=gpt-test\n",
+	} {
+		if err := os.WriteFile(filepath.Join(root, name+".conf"), []byte(conf), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	now := nowSec()
+	reset := int64(now) + 9000
+	low, high := 0.4, 0.2
+	if err := writeJSON(filepath.Join(routerDir(), "quota.json"), snapshot{ReadAt: now, Entries: []quota.Entry{
+		{Profile: "asub", Windows: []quota.Window{{ID: "5h", Used: &low, ResetsAt: &reset}}},
+		{Profile: "zsub", Windows: []quota.Window{{ID: "5h", Used: &high, ResetsAt: &reset}}},
+	}}); err != nil {
+		t.Fatal(err)
+	}
+	page := func(t *testing.T, c Config) (string, []string) {
+		t.Helper()
+		if err := writeJSON(ConfigPath(), c); err != nil {
+			t.Fatal(err)
+		}
+		var out, errOut bytes.Buffer
+		if code := status(&out, &errOut); code != 0 {
+			t.Fatalf("status exit %d: %s", code, errOut.String())
+		}
+		return out.String(), strings.Split(out.String(), "\n")
+	}
+	decision := func(t *testing.T, lines []string) (int, string) {
+		t.Helper()
+		at := -1
+		for i, line := range lines {
+			if strings.Contains(line, "picks in order:") {
+				if at >= 0 {
+					t.Fatalf("status prints more than one priority line:\n%s", strings.Join(lines, "\n"))
+				}
+				at = i
+			}
+		}
+		if at < 0 {
+			t.Fatalf("status prints no priority line:\n%s", strings.Join(lines, "\n"))
+		}
+		return at, lines[at]
+	}
+
+	t.Run("ON states the order and the first pick now", func(t *testing.T) {
+		text, lines := page(t, Config{Enabled: true})
+		at, line := decision(t, lines)
+		want := "first pick now (writing/mid, no decider): zsub"
+		if !strings.HasSuffix(line, want) {
+			t.Fatalf("the priority line does not name the pick: %q, want it to end %q", line, want)
+		}
+		for _, prefix := range []string{"  picks in order: configured model order → free → quota behind pace",
+			"largest positive slack first; unread subscriptions count here",
+			"quota at or ahead of pace → per-call keys (including unread budgets)"} {
+			if !strings.Contains(line, prefix) {
+				t.Errorf("the priority line omits the order it states: %q missing from %q", prefix, line)
+			}
+		}
+		// After every row, before the legend, and never inside either.
+		rows := map[string]int{}
+		for i, l := range lines {
+			for _, name := range []string{"asub", "zsub", "agw"} {
+				if strings.HasPrefix(l, "  "+name+" ") {
+					rows[name] = i
+				}
+			}
+		}
+		for name, i := range rows {
+			if i >= at {
+				t.Errorf("the priority line precedes %s's row:\n%s", name, text)
+			}
+		}
+		legendAt := -1
+		for i, l := range lines {
+			if strings.HasPrefix(l, "legend:") {
+				legendAt = i
+				break
+			}
+		}
+		if legendAt < 0 || legendAt < at {
+			t.Errorf("the priority line is not before the legend:\n%s", text)
+		}
+	})
+	t.Run("OFF calls the pick hypothetical", func(t *testing.T) {
+		_, lines := page(t, Config{})
+		_, line := decision(t, lines)
+		if !strings.HasSuffix(line, "first pick if enabled (writing/mid, no decider): zsub") {
+			t.Fatalf("the OFF priority line is not hypothetical: %q", line)
+		}
+		if strings.Contains(line, "first pick now") {
+			t.Fatalf("the OFF priority line promises a pick: %q", line)
+		}
+	})
+	t.Run("an only-list that excludes every model prints none", func(t *testing.T) {
+		_, lines := page(t, Config{Enabled: true, Only: map[string][]string{"mid": {}}})
+		_, line := decision(t, lines)
+		if !strings.HasSuffix(line, "first pick now (writing/mid, no decider): none — no matching profile") {
+			t.Fatalf("the priority line does not say no profile matches: %q", line)
+		}
+	})
+	t.Run("no profiles print no decision line", func(t *testing.T) {
+		t.Setenv("CCMORPH_STATE_DIR", t.TempDir())
+		t.Setenv("XDG_STATE_HOME", t.TempDir())
+		var out, errOut bytes.Buffer
+		if code := status(&out, &errOut); code != 0 {
+			t.Fatalf("status exit %d: %s", code, errOut.String())
+		}
+		if strings.Contains(out.String(), "picks in order:") || legend(out.String()) != "" {
+			t.Fatalf("status with no profiles prints a decision or legend for no table:\n%s", out.String())
+		}
+	})
+}
+
 // legend is the part of a screen that defines its own words: the lines from
 // the legend line to the end. "" when the screen prints none.
 func legend(out string) string {
@@ -419,6 +545,12 @@ func TestStatusLegendDefinesEveryWordItsTablePrints(t *testing.T) {
 			t.Errorf("the status legend does not define %q:\n%s", word, leg)
 		}
 	}
+	// #1212: the legend defined slack's arithmetic but never said what it is
+	// for. The table's whole priority says a slower subscription comes first,
+	// so the legend must connect the sign to that decision in words.
+	if !strings.Contains(leg, "The subscription furthest behind its pace has the largest positive slack.") {
+		t.Errorf("the status legend does not tie a positive slack to its priority:\n%s", leg)
+	}
 	t.Run("the points explain which way the sign runs", func(t *testing.T) {
 		root, state := t.TempDir(), t.TempDir()
 		t.Setenv("CCMORPH_STATE_DIR", root)
@@ -447,6 +579,11 @@ func TestStatusLegendDefinesEveryWordItsTablePrints(t *testing.T) {
 		}
 		if strings.Contains(leg, "runs ahead of its own pace") {
 			t.Errorf("the status legend describes slack backwards:\n%s", legend(page))
+		}
+		// The negative case keeps the same word-level promise: a subscription
+		// behind its pace is the one with the largest positive slack (#1212).
+		if !strings.Contains(leg, "the subscription furthest behind its pace has the largest positive slack.") {
+			t.Errorf("the status legend does not tie a positive slack to its priority:\n%s", legend(page))
 		}
 	})
 	t.Run("no profiles prints no orphan legend", func(t *testing.T) {

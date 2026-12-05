@@ -254,7 +254,9 @@ func blendedPrices(models []string) map[string]float64 {
 // labeler is every routable model's label: aliases by their own words, other
 // IDs by a cached decider label, the user's labels over both, and prices from
 // ccmorph's price book. A deadline stops new decider calls (the hook's budget).
-func labeler(c Config, profiles []Profile, d *Decider, deadline time.Time) func(string, string) (Label, bool) {
+// readOnly labels a screen's preview, not a route: a cache miss takes the ID's
+// own words, so status never asks the decider or writes the cache (#1212).
+func labeler(c Config, profiles []Profile, d *Decider, deadline time.Time, readOnly bool) func(string, string) (Label, bool) {
 	labels := map[string]Label{}
 	var models []string
 	for _, p := range profiles {
@@ -274,7 +276,7 @@ func labeler(c Config, profiles []Profile, d *Decider, deadline time.Time) func(
 			if deadline.IsZero() {
 				left = 3 * time.Second
 			}
-			labels[m] = labelModel(m, d, min(left, 3*time.Second))
+			labels[m] = labelModel(m, d, min(left, 3*time.Second), readOnly)
 		}
 	}
 	prices := blendedPrices(models)

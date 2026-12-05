@@ -13,6 +13,7 @@ import (
 	"strconv"
 	"strings"
 	"syscall"
+	"time"
 
 	"github.com/akleizor/ccmorph/util"
 )
@@ -212,6 +213,9 @@ func status(stdout, stderr io.Writer) int {
 		}
 		fmt.Fprintf(stdout, "  %-12s %-12s %s%s\n", p.Name, p.Class, pace, mark)
 	}
+	if len(ps) > 0 {
+		statusDecision(stdout, c, ps, now)
+	}
 	for _, n := range notes {
 		fmt.Fprintln(stdout, "  note: "+n)
 	}
@@ -219,6 +223,30 @@ func status(stdout, stderr io.Writer) int {
 		statusLegend(stdout, notPacedRow, awaitingRow)
 	}
 	return 0
+}
+
+// statusDecision states the routing order and the first pick the selector makes
+// for a stated preview, so the screen that asks a person to judge the toggle
+// says what ON would do instead of teaching vocabulary alone (#1212). The
+// preview is scoped on purpose: status has no task, and a real dispatch may
+// carry a kind, tier, family or pin, so this says exactly what it answered.
+// It asks no decider and writes nothing: labeler is read-only here.
+func statusDecision(w io.Writer, c Config, ps []Profile, now float64) {
+	task := Task{Kind: "writing", Tier: "mid"}
+	pin := taskPin(c, task, Request{})
+	labels := labeler(c, ps, nil, time.Time{}, true)
+	opts, _, err := Options(task, ps, labels, c.Kinds, now, pin)
+	pick := "none — no matching profile"
+	if err == nil {
+		if shortlist := Choose(opts, c.Order); len(shortlist) > 0 {
+			pick = shortlist[0].Profile
+		}
+	}
+	word := "first pick now"
+	if !c.Enabled {
+		word = "first pick if enabled"
+	}
+	fmt.Fprintf(w, "  picks in order: configured model order → free → quota behind pace (largest positive slack first; unread subscriptions count here) → quota at or ahead of pace → per-call keys (including unread budgets); %s (writing/mid, no decider): %s\n", word, pick)
 }
 
 // statusLegend defines the words status's table prints, so the table reads
@@ -229,10 +257,14 @@ func statusLegend(w io.Writer, notPacedRow, awaitingRow bool) {
 	fmt.Fprintln(w, "  monthly cap) or api (a key billed per call). Slack in points is 100 times")
 	fmt.Fprintln(w, "  the tightest quota or budget window's elapsed share minus its used share:")
 	fmt.Fprintln(w, "  positive means it has used less than the window's elapsed share, so more")
-	fmt.Fprintln(w, "  room; negative means it has used more, so less room. A trailing")
-	fmt.Fprintln(w, "  reserved, disabled or unavailable means the router skips it: reserved keeps")
-	fmt.Fprintln(w, "  it for you alone, disabled is off, unavailable is in a backoff after a")
-	fmt.Fprintln(w, "  failure.")
+	fmt.Fprintln(w, "  room; negative means it has used more, so less room.")
+	fmt.Fprintln(w, "  The subscription furthest behind its pace has the largest positive slack.")
+	fmt.Fprintln(w, "  A trailing reserved, disabled or unavailable means the router skips it:")
+	fmt.Fprintln(w, "  reserved keeps it for you alone, disabled is off, unavailable is in a")
+	fmt.Fprintln(w, "  backoff after a failure.")
+	fmt.Fprintln(w, "  After class and slack, lower estimated model cost breaks ties (free models")
+	fmt.Fprintln(w, "  prefer the task's family first). Actual picks also depend on the task and")
+	fmt.Fprintln(w, "  session.")
 	if notPacedRow {
 		fmt.Fprintln(w, "  not quota-paced: the class has no plan to pace.")
 	}
