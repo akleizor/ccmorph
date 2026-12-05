@@ -66,6 +66,35 @@ func Main(argv []string, stdin io.Reader, stdout, stderr io.Writer) int {
 		}
 		lines = append(lines, f)
 	}
+	// The reachability requests a gateway line can send are built here, before
+	// any read starts, so the text view can first say how many endpoints it is
+	// about to ask: the wait that follows names its work instead of reading as
+	// a hang. Building a request sends nothing — the probe's own wait context
+	// is still applied when the probe starts, in the worker — and a line that
+	// cannot send that request (no endpoint, no key to offer, an unparseable
+	// URL, or Anthropic's own base) is not counted.
+	requests := make([]*http.Request, len(lines))
+	for i, f := range lines {
+		if f[1] == "gateway" {
+			requests[i] = probeRequest(f[2], f[4])
+		}
+	}
+	if !jsonOut && len(lines) > 0 {
+		n := 0
+		for _, req := range requests {
+			if req != nil {
+				n++
+			}
+		}
+		switch {
+		case n == 1:
+			fmt.Fprintln(stderr, "ccmorph: checking 1 gateway…")
+		case n > 1:
+			fmt.Fprintln(stderr, fmt.Sprintf("ccmorph: checking %d gateways…", n))
+		default:
+			fmt.Fprintln(stderr, "ccmorph: checking quota…")
+		}
+	}
 	// Each profile's read waits on its own endpoint or on the receipts, never on
 	// another's, so they run at once and the call takes as long as the slowest.
 	entries := make([]Entry, len(lines))
@@ -74,11 +103,24 @@ func Main(argv []string, stdin io.Reader, stdout, stderr io.Writer) int {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
+			var checked chan *bool
+			if req := requests[i]; req != nil {
+				// The endpoint answer is asked for while this worker reads the
+				// receipts: the two waits are independent, and the profile's
+				// row should cost the larger of them, never their sum. The
+				// worker joins the answer before it returns, so no probe
+				// outlives the read that started it.
+				checked = make(chan *bool, 1)
+				go func() { checked <- endpointChecked(client, req) }()
+			}
 			e := read(client, f[0], f[1], f[2], f[3])
 			if f[1] == "gateway" {
-				// The endpoint is asked whether it answers at all, so a dead
-				// gateway's receipts stop answering as a healthy zero (#726).
-				e.Checked = endpointChecked(client, f[2], f[4])
+				if checked != nil {
+					// The endpoint is asked whether it answers at all, so a
+					// dead gateway's receipts stop answering as a healthy
+					// zero (#726).
+					e.Checked = <-checked
+				}
 				e.Balance, e.Error = balance(client, f[2], f[4], e.Error)
 			}
 			entries[i] = e
@@ -203,14 +245,37 @@ func usageVerdict(e Entry, status int, err error) (Entry, bool) {
 // longer over a dead endpoint than the command that diagnoses it.
 const probeWait = 5 * time.Second
 
+// probeRequest is the one reachability request a gateway line can send, built
+// the way endpointChecked sends it — same eligibility, URL and headers — but
+// not yet sent, and with no wait attached: Main builds these before starting
+// any worker so it can count the gateways it is about to ask, and the probe's
+// own wait context is applied when the probe starts. nil says the line has no
+// gateway to ask: no endpoint, no key to offer, or Anthropic's own base, where
+// the receipts are the whole answer and doctor's key check is the place a
+// native key gets checked (#726).
+func probeRequest(base, key string) *http.Request {
+	if key == "" || base == "" || util.NativeBase(base) {
+		return nil
+	}
+	if u, err := url.Parse(base); err != nil || u.Host == "" {
+		return nil
+	}
+	req, err := http.NewRequest("GET", ctxwindow.APIURL(base, "/v1/models?limit=1"), nil)
+	if err != nil {
+		return nil
+	}
+	req.Header.Set("x-api-key", key)
+	req.Header.Set("Authorization", "Bearer "+key)
+	return req
+}
+
 // endpointChecked asks the gateway's own endpoint whether it answers, the way
 // doctor's route check does: the model list a launch reads first, sent with the
 // profile's own key, and read here for nothing but whether an answer came —
 // any answer, even a refusal or a redirect, proves the endpoint is there, and
-// only silence says it is not. A free GET, no inference, nothing billed. nil
-// says the line has no gateway to ask: no endpoint, no key to offer, or
-// Anthropic's own base, where the receipts are the whole answer and doctor's
-// key check is the place a native key gets checked (#726).
+// only silence says it is not. A free GET, no inference, nothing billed. req is
+// probeRequest's answer; a nil one is no gateway to ask, and answers nil here
+// without starting a wait.
 //
 // The probe answers once and goes nowhere else: a redirect is refused, so the
 // key is carried to exactly the one host the profile's base URL names. Go
@@ -218,24 +283,15 @@ const probeWait = 5 * time.Second
 // like x-api-key, and following a redirect would hand the profile's credential
 // to whoever the endpoint names. doctor's curl probe sends its request exactly
 // once too (no -L), so the two probes ask the same single question.
-func endpointChecked(client *http.Client, base, key string) *bool {
-	if key == "" || base == "" || util.NativeBase(base) {
-		return nil
-	}
-	if u, err := url.Parse(base); err != nil || u.Host == "" {
+func endpointChecked(client *http.Client, req *http.Request) *bool {
+	if req == nil {
 		return nil
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), probeWait)
 	defer cancel()
-	req, err := http.NewRequestWithContext(ctx, "GET", ctxwindow.APIURL(base, "/v1/models?limit=1"), nil)
-	if err != nil {
-		return nil
-	}
-	req.Header.Set("x-api-key", key)
-	req.Header.Set("Authorization", "Bearer "+key)
 	probe := *client
 	probe.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
-	_, _, err = fetch(&probe, req)
+	_, _, err := fetch(&probe, req.WithContext(ctx))
 	checked := err == nil
 	return &checked
 }
