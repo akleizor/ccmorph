@@ -623,7 +623,7 @@ func TestHomeUnsetSecureDirsDoesNotMigrateTheCwdProfileHome(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(legacy, "p1.conf"), []byte("type=token\n"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	if !l.secureDirs() {
+	if !l.secureDirs(false) {
 		t.Fatal("secureDirs failed")
 	}
 	st, err := os.Lstat(legacy)
@@ -659,7 +659,7 @@ func TestHomeUnsetSecureDirsDoesNotRewriteTheCwdPluginIndex(t *testing.T) {
 	if err := os.WriteFile(index, []byte(body), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	if !l.secureDirs() {
+	if !l.secureDirs(false) {
 		t.Fatal("secureDirs failed")
 	}
 	if got, err := os.ReadFile(index); err != nil || string(got) != body {
@@ -2647,9 +2647,16 @@ func TestReadActiveRescuesOnlyAValidSpelling(t *testing.T) {
 	if name, ok := l.readActiveFile(); name != "\u212A" || !ok {
 		t.Fatalf("readActiveFile = %q, %v; the invalid spelling must come back as written", name, ok)
 	}
-	out, rc := captureStdout(t, func() int { return l.use(nil) })
-	if rc != 0 || !strings.Contains(out, "No default set. Profiles: k") {
-		t.Fatalf("use with an invalid default: rc=%d out=%q", rc, out)
+	var rc int
+	var out string
+	bad := captureStderr(t, func() {
+		out, rc = captureStdout(t, func() int { return l.use(nil) })
+	})
+	if rc != 1 || out != "" {
+		t.Fatalf("use with an invalid default: rc=%d out=%q; a dead pointer must not be endorsed", rc, out)
+	}
+	if !strings.Contains(bad, "invalid active profile 'K'") {
+		t.Fatalf("use with an invalid default: stderr=%q; the cause must be said", bad)
 	}
 	if name, ok := l.readActive(); name != "" || ok {
 		t.Fatalf("readActive = %q, %v; an invalid default must be refused", name, ok)

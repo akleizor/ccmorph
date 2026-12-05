@@ -1,12 +1,59 @@
 package cli
 
 import (
+	"os"
 	"path/filepath"
 	"strings"
 	"testing"
 
 	"github.com/akleizor/ccmorph/router"
 )
+
+// #1208: a launch with no profile named reads the default pointer through the
+// same validated resolver every other reader uses. A pointer naming no live
+// profile stops the pass instead of falling through to a bare launch; a truly
+// missing pointer keeps the internal bare launch that _ccm_launch relies on.
+func TestResolveLaunchRefusesAnInvalidDefaultPointer(t *testing.T) {
+	state := t.TempDir()
+	t.Setenv("HOME", t.TempDir())
+	t.Setenv("TMPDIR", t.TempDir())
+	t.Setenv("CLAUDE_CODE_PLUGIN_DIRS", "")
+	profileDirs := filepath.Join(t.TempDir(), "profiles")
+	newLauncher := func() *launcher {
+		return &launcher{dir: state, profileDirs: profileDirs, memo: map[string]string{},
+			logPath: filepath.Join(t.TempDir(), "ccmorph.log")}
+	}
+	if err := os.WriteFile(filepath.Join(state, "active"), []byte("ghost\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	l := newLauncher()
+	var plan *launchPlan
+	var rc int
+	bad := captureStderr(t, func() { plan, rc = l.resolveLaunch("", false, false, nil) })
+	if plan != nil || rc != 1 {
+		t.Fatalf("a stale default must stop the pass: plan=%v rc=%d", plan, rc)
+	}
+	if !strings.Contains(bad, "no profile 'ghost'") {
+		t.Fatalf("stderr=%q; the stale name must be named", bad)
+	}
+
+	// A stale name is also caught by the launch-time existence guard; an
+	// invalid spelling was not: the spelling-only reader answered "" and the
+	// pass went on to launch bare. The resolver must refuse it here.
+	if err := os.WriteFile(filepath.Join(state, "active"), []byte("\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if plan, rc = newLauncher().resolveLaunch("", false, false, nil); plan != nil || rc != 1 {
+		t.Fatalf("an invalid default must stop the pass: plan=%v rc=%d", plan, rc)
+	}
+
+	if err := os.Remove(filepath.Join(state, "active")); err != nil {
+		t.Fatal(err)
+	}
+	if plan, rc = newLauncher().resolveLaunch("", false, false, nil); rc != 0 || plan == nil || plan.name != "" {
+		t.Fatalf("an absent default keeps the bare launch: plan=%v rc=%d", plan, rc)
+	}
+}
 
 // A router worker is launched by the parent session with os.Environ(), so it
 // inherits the parent's CLAUDE_CODE_PLUGIN_DIRS, which names the router plugin

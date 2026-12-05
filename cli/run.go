@@ -198,7 +198,15 @@ func (l *launcher) resolveLaunch(name string, interactive, native bool, argv []s
 		if !profile.ValidName(name) {
 			return nil, l.badName("run", name)
 		}
-	} else if active, ok := l.readActive(); ok {
+	} else {
+		// The same validated resolve every other reader uses: a pointer naming
+		// no live profile stops the pass, while a truly absent one keeps the
+		// internal bare launch (#1208).
+		active, err := l.resolveDefault()
+		if err != nil {
+			l.err(err.Error())
+			return nil, 1
+		}
 		name = active
 	}
 

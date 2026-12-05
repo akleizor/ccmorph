@@ -479,29 +479,64 @@ func (l *launcher) readActiveFile() (string, bool) {
 	return name, true
 }
 
-// readActive is _ccm_read_active: the default profile, "" when none is set.
-func (l *launcher) readActive() (string, bool) {
+// readActiveSpelling is the one validation of the active file's spelling: the
+// name a regular, un-symlinked active file spells, or ("", nil) only when no
+// active file exists. A file that exists but cannot be read or tightened is
+// invalid, never absent, so no caller launches bare on evidence it could not
+// gather. The name is the spelling alone: resolveDefault is the reader that
+// asks whether a profile answers to it.
+func (l *launcher) readActiveSpelling() (string, error) {
 	f := filepath.Join(l.dir, "active")
 	fi, err := os.Lstat(f)
 	if err != nil {
-		return "", true
+		if errors.Is(err, os.ErrNotExist) {
+			return "", nil
+		}
+		return "", errors.New("invalid active-profile file")
 	}
 	if !fi.Mode().IsRegular() {
-		l.err("invalid active-profile file")
-		return "", false
+		return "", errors.New("invalid active-profile file")
 	}
 	if os.Chmod(f, 0o600) != nil {
-		return "", false
+		return "", errors.New("invalid active-profile file")
 	}
 	name, read := l.readActiveFile()
 	if !read {
-		return "", false
+		return "", errors.New("invalid active-profile file")
 	}
 	if !profile.ValidName(name) {
-		l.err("invalid active profile '" + name + "'")
+		return "", errors.New("invalid active profile '" + name + "'")
+	}
+	return name, nil
+}
+
+// readActive is _ccm_read_active: the default profile, "" when none is set.
+// It validates the stored spelling only — a name that is valid but matches no
+// conf is still the stored default, as rm and mv need while they clear or move
+// it — and takes no existence requirement, as its diagnostic callers need.
+func (l *launcher) readActive() (string, bool) {
+	name, err := l.readActiveSpelling()
+	if err != nil {
+		l.err(err.Error())
 		return "", false
 	}
 	return name, true
+}
+
+// resolveDefault is the one answer to "which profile runs by default?": the
+// live profile the active file names, ("", nil) when no active file exists, or
+// the refusal the pointer earns — an invalid spelling, an unreadable file, or
+// a name no profile in this state root answers to. Callers pass the returned
+// name on, so a launch that crosses an exec never reads the pointer again.
+func (l *launcher) resolveDefault() (string, error) {
+	name, err := l.readActiveSpelling()
+	if err != nil || name == "" {
+		return "", err
+	}
+	if !l.exists(name) {
+		return "", errors.New(l.noProfileMsg(name))
+	}
+	return name, nil
 }
 
 // readRaw is _ccm_read: the profile's fields, or false after the refusal has
