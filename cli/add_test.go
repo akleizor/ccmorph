@@ -14,17 +14,20 @@ import (
 	"github.com/akleizor/ccmorph/util"
 )
 
-// Issue #283: every browser-login row names the product or plan it signs in to,
-// and the two Kimi logins (kimi.ai and kimi.com) never share their text.
-func TestProviderDetailNamesEachBrowserLogin(t *testing.T) {
+// Issue #1210: every provider-login row says which method it uses before the
+// choice — a browser sign-in or a device code, both through cliproxyapi — and
+// which product or plan it lands in. The two Kimi logins (kimi.ai and kimi.com)
+// never share their text, and a discovered provider this build does not know
+// is never assumed to be a paste flow: it names both possible methods.
+func TestProviderDetailDisclosesModeAndProduct(t *testing.T) {
 	want := map[string]string{
-		"antigravity": "Browser sign-in to Google Antigravity, through cliproxyapi",
-		"codex":       "Browser sign-in to ChatGPT (Codex), through cliproxyapi",
-		"devin":       "Browser sign-in to Devin, through cliproxyapi",
-		"kimi-ai":     "Browser sign-in to a kimi.ai account, through cliproxyapi",
-		"kimi":        "Browser sign-in to a kimi.com account, through cliproxyapi",
-		"meta":        "Browser sign-in to Meta AI, through cliproxyapi",
-		"xai":         "Browser sign-in to xAI (Grok), through cliproxyapi",
+		"antigravity": "Browser via cliproxyapi: Google Antigravity",
+		"codex":       "Browser via cliproxyapi: ChatGPT (Codex)",
+		"devin":       "Browser via cliproxyapi: Devin account",
+		"kimi-ai":     "May open a browser: device code via cliproxyapi: kimi.ai account",
+		"kimi":        "May open a browser: device code via cliproxyapi: kimi.com account",
+		"meta":        "May open a browser: device code via cliproxyapi: Meta AI",
+		"xai":         "May open a browser: device code via cliproxyapi: xAI (Grok)",
 	}
 	seen := map[string]string{}
 	for provider, detail := range want {
@@ -36,8 +39,115 @@ func TestProviderDetailNamesEachBrowserLogin(t *testing.T) {
 		}
 		seen[detail] = provider
 	}
-	if got := providerDetail("future-provider"); got != "Sign in to Future-provider with your browser, through cliproxyapi" {
-		t.Errorf("an unknown provider keeps the bridge note and its own name, got %q", got)
+	if got := providerDetail("future-provider"); got != "Browser/device, may open a browser, cliproxyapi: Future-provider" {
+		t.Errorf("an unknown provider must not claim to be an offline paste, got %q", got)
+	}
+	// The shared table is what the login notice reads: a device login warns
+	// the browser side effect before the bridge starts it, and an unknown one
+	// names both methods.
+	for provider, want := range map[string]string{
+		"codex":           "Opening your browser to sign in to ChatGPT (Codex)",
+		"kimi":            "Starting device sign-in to kimi.com account (may open a browser)",
+		"future-provider": "Starting sign-in to Future-provider (may open a browser)",
+	} {
+		if got := providerSignInNotice(provider); got != want {
+			t.Errorf("providerSignInNotice(%q) = %q, want %q", provider, got, want)
+		}
+	}
+}
+
+// Issue #1210 review: the native add menu gives the widest label — Kimi's 24
+// cells — priority and fits the detail into the rest, which is 50 cells at 80
+// columns. The browser side effect and the bridge prerequisite must be ahead of
+// anything the fitter can cut, or a device row loses the warning before choice.
+func TestProviderDetailSurvivesTheEightyColumnRow(t *testing.T) {
+	const detailAt80 = 80 - len(uiMargin) - 24 - uiGap // widest label: Kimi
+	for _, provider := range []string{"kimi-ai", "kimi", "meta", "xai", "future-provider"} {
+		got := fit(providerDetail(provider), detailAt80)
+		for _, want := range []string{"may open a browser", "cliproxyapi"} {
+			if !strings.Contains(strings.ToLower(got), want) {
+				t.Errorf("providerDetail(%q) fitted at 80 columns = %q, loses %q", provider, got, want)
+			}
+		}
+	}
+	for _, provider := range []string{"antigravity", "codex", "devin"} {
+		if got := fit(providerDetail(provider), detailAt80); !strings.Contains(got, "Browser via cliproxyapi") {
+			t.Errorf("providerDetail(%q) fitted at 80 columns = %q, loses the browser method", provider, got)
+		}
+	}
+}
+
+// Issue #1210 review: a row too wide for its detail column wraps under that
+// column instead of cutting the disclosure away. The half-row case leaves 37
+// detail cells, where the fitter used to hide the bridge and the account.
+func TestProviderRowLinesKeepTheWholeDisclosure(t *testing.T) {
+	row := "Kimi For Coding (global)\tMay open a browser: device code via cliproxyapi: kimi.ai account"
+	const labelCells = 24
+	for _, detailCells := range []int{50, 37} {
+		lines := (uiTheme{}).rowLines(row, labelCells, false, detailCells+labelCells+uiGap)
+		joined := strings.Join(lines, " ")
+		for _, want := range []string{"May open a browser", "device code", "cliproxyapi", "kimi.ai account"} {
+			if !strings.Contains(joined, want) {
+				t.Errorf("detail fitted to %d cells = %q, loses %q", detailCells, joined, want)
+			}
+		}
+	}
+}
+
+// Issue #1210: help add groups the discovered logins by the method the row
+// names, so a reader learns which ones open a browser before choosing. Every
+// group names the bridge prerequisite; the device group warns of the browser.
+func TestProviderSignInHelpGroupsSplitByMethodAndNameTheBridge(t *testing.T) {
+	providers := []string{"antigravity", "codex", "devin", "kimi-ai", "kimi", "meta", "xai", "future-provider"}
+	want := []string{
+		"Browser sign-in through cliproxyapi: Antigravity, Codex, Devin.",
+		"Device-code sign-in through cliproxyapi (may open a browser): Kimi For Coding (global), Kimi For Coding (China), Meta, xAI.",
+		"Browser or device sign-in through cliproxyapi: Future-provider.",
+	}
+	if got := providerSignInHelpGroups(providers); !slices.Equal(got, want) {
+		t.Fatalf("providerSignInHelpGroups = %q, want %q", got, want)
+	}
+	for _, group := range providerSignInHelpGroups(providers) {
+		if !strings.Contains(group, "cliproxyapi") {
+			t.Errorf("a provider group must name the bridge prerequisite: %q", group)
+		}
+	}
+}
+
+// Issue #1210: the Custom endpoint is judged at its own question, before a key
+// is asked for or sent. A scheme with no host, a port with no host, a missing
+// or wrong scheme, and embedded whitespace are all refused; a blank answer is
+// the default, and a real URL keeps its spelling.
+func TestEndpointUsableRequiresAnHTTPHost(t *testing.T) {
+	for _, c := range []struct {
+		name     string
+		endpoint string
+		ok       bool
+	}{
+		{"blank is the default", "", true},
+		{"http host", "http://gw.invalid", true},
+		{"https host with port", "https://GW.Example.invalid:8443/team%2Fone", true},
+		{"loopback with port", "http://127.0.0.1:8080/v1", true},
+		{"IPv6 host", "https://[::1]:8443/v1", true},
+		{"escaped path", "https://gw.invalid/caf%C3%A9", true},
+		{"bare http scheme", "http://", false},
+		{"bare https scheme", "https://", false},
+		{"scheme and port only", "http://:8080", false},
+		{"port with no host", "https://:443/v1", false},
+		{"no scheme", "gw.invalid", false},
+		{"wrong scheme", "ftp://gw.invalid", false},
+		{"embedded space", "http://gw.invalid/a b", false},
+		{"highest port", "https://gw.invalid:65535", true},
+		{"lowest port", "http://gw.invalid:1", true},
+		{"port zero", "http://gw.invalid:0", false},
+		{"port above the range", "http://gw.invalid:65536", false},
+		{"port far above the range", "https://gw.invalid:99999", false},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			if got := endpointUsable(c.endpoint); got != c.ok {
+				t.Errorf("endpointUsable(%q) = %v, want %v", c.endpoint, got, c.ok)
+			}
+		})
 	}
 }
 

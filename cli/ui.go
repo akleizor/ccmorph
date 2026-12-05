@@ -24,7 +24,13 @@ import (
 const uiMargin = "  "
 const uiGap = 4
 
-type uiTheme struct{ bold, dim, reset, accent, focus, gray, red string }
+type uiTheme struct {
+	bold, dim, reset, accent, focus, gray, red string
+	// footer is the one non-row line this invocation's picker prints under its
+	// rows, when the caller asked for one. It lives on the invocation's theme,
+	// never in a global renderer, so no other picker inherits it.
+	footer string
+}
 
 var fzfTheme = "fg:-1,bg:-1,hl:#b1b9f9,fg+:#b1b9f9,bg+:-1,hl+:#b1b9f9,pointer:#b1b9f9,marker:#b1b9f9,prompt:#d77757,header:#999999,info:#999999,border:#888888"
 
@@ -40,7 +46,8 @@ func themeFor(fd int) uiTheme {
 	if !isTTY(fd) || os.Getenv("NO_COLOR") != "" || os.Getenv("TERM") == "dumb" {
 		return uiTheme{}
 	}
-	return uiTheme{"\033[1m", "\033[2m", "\033[0m", rgb("d77757"), rgb("b1b9f9"), rgb("999999"), rgb("ff6b80")}
+	return uiTheme{bold: "\033[1m", dim: "\033[2m", reset: "\033[0m", accent: rgb("d77757"),
+		focus: rgb("b1b9f9"), gray: rgb("999999"), red: rgb("ff6b80")}
 }
 
 func uiErr(t uiTheme, msg string) { fmt.Fprintf(os.Stderr, "%sccmorph:%s %s\n", t.red, t.reset, msg) }
@@ -672,6 +679,112 @@ func (t uiTheme) label(row string, width int, focused bool, rowWidth int) string
 	return out
 }
 
+// wrapDetail breaks a row's detail into lines of at most width cells, at a
+// word boundary when one fits, so a narrow menu can show every word instead of
+// cutting the method, the side effect or the account away.
+func wrapDetail(s string, width int) []string {
+	s = noCntrl(s)
+	if s == "" {
+		return nil
+	}
+	width = max(1, width)
+	var out []string
+	for cells(s) > width {
+		end, space, used := 0, -1, 0
+		for i, r := range s {
+			w := cells(string(r))
+			if used+w > width {
+				break
+			}
+			used += w
+			end = i + len(string(r))
+			if r == ' ' {
+				space = i
+			}
+		}
+		if end == 0 {
+			// One rune wider than the column: keep it whole on its own line.
+			_, size := utf8.DecodeRuneInString(s)
+			end = size
+		}
+		if space > 0 {
+			out = append(out, strings.TrimRight(s[:space], " "))
+			s = strings.TrimLeft(s[space+1:], " ")
+			continue
+		}
+		out = append(out, s[:end])
+		s = s[end:]
+	}
+	if s != "" {
+		out = append(out, s)
+	}
+	return out
+}
+
+// visibleWindow fills a line budget from the selected row outward: the
+// selected row stays on screen, rows above it keep the list's place while it
+// scrolls, and as many rows below as the budget allows. A row taller than the
+// whole budget is shown alone, never cut.
+func visibleWindow(heights []int, selected, budget int) (start, end, used int) {
+	if len(heights) == 0 {
+		return 0, 0, 0
+	}
+	selected = min(max(selected, 0), len(heights)-1)
+	start, end = selected, selected+1
+	used = heights[selected]
+	for start > 0 && used+heights[start-1] <= budget {
+		start--
+		used += heights[start]
+	}
+	for end < len(heights) && used+heights[end] <= budget {
+		used += heights[end]
+		end++
+	}
+	if used > budget {
+		return selected, selected + 1, heights[selected]
+	}
+	return start, end, used
+}
+
+// rowHeight is rowLines' line count without the styling, read by the window
+// fit before anything is painted.
+func rowHeight(row string, labelWidth, rowWidth int) int {
+	_, detail, has := strings.Cut(row, "\t")
+	if !has || detail == "" {
+		return 1
+	}
+	return max(1, len(wrapDetail(detail, rowWidth-labelWidth-uiGap)))
+}
+
+// rowLines lays one menu row out as one or more terminal lines: the label
+// keeps its column and a detail too wide for the row continues under that
+// detail's own column. The first line carries the label; continuation lines
+// are indented to it, and every detail chunk keeps its gray. A caller puts
+// its pointer or row number in front of the first line and the same number of
+// spaces in front of the rest.
+func (t uiTheme) rowLines(row string, labelWidth int, focused bool, rowWidth int) []string {
+	lab, detail, has := strings.Cut(row, "\t")
+	lab = fit(lab, labelWidth)
+	first := lab
+	if focused {
+		first = t.focus + lab + t.reset
+	}
+	if !has || detail == "" {
+		return []string{first}
+	}
+	pad := strings.Repeat(" ", max(0, labelWidth-cells(lab)+uiGap))
+	chunks := wrapDetail(detail, rowWidth-labelWidth-uiGap)
+	if len(chunks) == 0 {
+		return []string{first}
+	}
+	indent := strings.Repeat(" ", labelWidth+uiGap)
+	out := []string{first + pad + t.gray + chunks[0] + t.reset}
+	for _, chunk := range chunks[1:] {
+		out = append(out, indent+t.gray+chunk+t.reset)
+	}
+	return out
+}
+
 func splitRows(rows string) []string {
 	var out []string
 	for _, r := range strings.Split(rows, "\n") {
@@ -697,13 +810,27 @@ func eraseLines(n int) {
 	}
 }
 
+// footLine is the optional non-row line under a menu's rows, in the same
+// margin and gray as the hints around it. It returns "" when this invocation
+// carries no footer, so callers never print a blank line in its place.
+func (t uiTheme) footLine(columns int) string {
+	if t.footer == "" {
+		return ""
+	}
+	return uiMargin + t.gray + fit(t.footer, columns-len(uiMargin)) + t.reset
+}
+
 // uiSelect is ccm_ui_select: the chosen ID, or rc 1 cancelled, 2 invalid or no
-// terminal to pick with, 128+n signal.
-func uiSelect(mode, title, rows, display string) (string, int) {
+// terminal to pick with, 128+n signal. An optional footer is the one non-row
+// line a menu prints under its rows; existing callers omit it and get none.
+func uiSelect(mode, title, rows, display string, footer ...string) (string, int) {
 	if display == "" {
 		display = "labels"
 	}
 	t := themeFor(2)
+	if len(footer) > 0 {
+		t.footer = footer[0]
+	}
 	list := splitRows(rows)
 	for _, r := range list {
 		id := rowID(r)
@@ -736,10 +863,18 @@ func (t uiTheme) list(prompt string, rows []string, display string) int {
 	labels, width := idColumn(rows, display, columnWidth(labelWidth(rows, display), rowWidth))
 	fmt.Fprintln(os.Stderr, t.heading(prompt, columns))
 	fmt.Fprintln(os.Stderr)
+	indent := strings.Repeat(" ", len(uiMargin)+index+2)
+	printed := 0
 	for i, r := range labels {
-		fmt.Fprintf(os.Stderr, "%s%*d) %s\n", uiMargin, index, i+1, t.label(r, width, false, rowWidth))
+		lines := t.rowLines(r, width, false, rowWidth)
+		fmt.Fprintf(os.Stderr, "%s%*d) %s\n", uiMargin, index, i+1, lines[0])
+		printed++
+		for _, cont := range lines[1:] {
+			fmt.Fprintf(os.Stderr, "%s%s\n", indent, cont)
+			printed++
+		}
 	}
-	return len(rows) + 2 // heading, blank, rows
+	return 2 + printed // heading, blank, every row line
 }
 
 // numberWindow is how the numbered menu fits a screen h rows tall (#387):
@@ -783,11 +918,41 @@ func (t uiTheme) numberList(prompt string, rows []string, display string, mode n
 	shown := rows
 	more := 0
 	if mode != numberPipe {
-		height, _ := termSize()
-		if n, cut := numberWindow(len(rows), height, note != ""); cut {
-			shown = rows[:n]
+		height, columns := termSize()
+		if t.footer != "" {
+			height-- // the footer's one line comes out of the list's room
+		}
+		// The list is cut by the lines its wrapped rows take, so a detail
+		// that wraps stays on screen instead of crowding the rest out.
+		index := len(strconv.Itoa(len(rows)))
+		rowWidth := columns - len(uiMargin) - index - 2
+		width := columnWidth(labelWidth(rows, display), rowWidth)
+		heights := make([]int, len(rows))
+		total := 0
+		for i, r := range rows {
+			heights[i] = rowHeight(visible(r, display), width, rowWidth)
+			total += heights[i]
+		}
+		fitBudget := height - 5
+		if note != "" {
+			fitBudget = height - 6
+		}
+		budget := fitBudget
+		if total > fitBudget {
+			budget = max(1, height-7)
+		}
+		end, used := 0, 0
+		for end < len(rows) && used+heights[end] <= budget {
+			used += heights[end]
+			end++
+		}
+		if end == 0 {
+			end = 1
+		}
+		if end < len(rows) {
 			more = 1
 		}
+		shown = rows[:end]
 	}
 	lines := t.list(prompt, shown, display)
 	if mode == numberPipe {
@@ -814,6 +979,12 @@ func (t uiTheme) numberList(prompt string, rows []string, display string, mode n
 	}
 	if below != "" {
 		fmt.Fprintln(os.Stderr, uiMargin+t.gray+fit(below, columns-len(uiMargin))+t.reset)
+		extra++
+	}
+	// The caller's one footer line sits under the list's own chrome and above
+	// the question. It is not a row and answers nothing.
+	if t.footer != "" {
+		fmt.Fprintln(os.Stderr, t.footLine(columns))
 		extra++
 	}
 	return lines + extra
@@ -1033,33 +1204,49 @@ func (t uiTheme) numberedKeys(prompt string, rows []string, display string, dumb
 		fold()
 		painted = true
 		height, columns := termSize()
-		shown, cut := numberWindow(len(rows), height, note != "")
-		if !cut {
-			start = 0
-		} else {
-			// The window keeps the pointer in view by the shortest slide;
-			// numbers stay global, so an answer names the row it always did.
-			if sel >= 0 {
-				if sel < start {
-					start = sel
-				}
-				if sel >= start+shown {
-					start = sel - shown + 1
-				}
-			}
-			start = min(max(start, 0), max(len(rows)-shown, 0))
+		if t.footer != "" {
+			height-- // the footer's one line comes out of the list's room
 		}
-		window := rows
+		// The list is measured in the lines its wrapped rows take, not in
+		// rows: a detail that wraps still fits the screen, and the more line
+		// and hint keep their room (#1210 review).
+		index := len(strconv.Itoa(len(rows)))
+		rowWidth := columns - len(uiMargin) - index - 2
+		width := columnWidth(labelWidth(rows, display), rowWidth)
+		heights := make([]int, len(rows))
+		total := 0
+		for i, r := range rows {
+			heights[i] = rowHeight(visible(r, display), width, rowWidth)
+			total += heights[i]
+		}
+		fitBudget := height - 5
+		if note != "" {
+			fitBudget = height - 6
+		}
+		budget := fitBudget
+		cut := total > fitBudget
 		if cut {
-			window = rows[start : start+shown]
+			budget = max(1, height-7)
 		}
+		anchor := sel
+		if anchor < 0 {
+			anchor = min(max(start, 0), len(rows)-1)
+		}
+		var end int
+		start, end, _ = visibleWindow(heights, anchor, max(1, budget))
+		if !cut {
+			start, end = 0, len(rows)
+		}
+		window := rows[start:end]
 		// The number column is as wide as the largest number shown, exactly
 		// as the whole-list window always padded it.
-		index := len(strconv.Itoa(start + len(window)))
-		rowWidth := columns - len(uiMargin) - index - 2
-		width := min(labelWidth(window, display), rowWidth)
+		index = len(strconv.Itoa(end))
+		rowWidth = columns - len(uiMargin) - index - 2
+		width = columnWidth(labelWidth(window, display), rowWidth)
 		fmt.Fprintln(os.Stderr, t.heading(prompt, columns))
 		fmt.Fprintln(os.Stderr)
+		printed := 0
+		indent := strings.Repeat(" ", len(uiMargin)+index+2)
 		for i, r := range window {
 			n := start + i
 			// The pointer shows only while nothing is typed: from the first
@@ -1070,11 +1257,17 @@ func (t uiTheme) numberedKeys(prompt string, rows []string, display string, dumb
 			if focused {
 				ptr = "❯ "
 			}
-			fmt.Fprintf(os.Stderr, "%s%*d) %s\n", ptr, index, n+1, t.label(visible(r, display), width, focused, rowWidth))
+			lines := t.rowLines(visible(r, display), width, focused, rowWidth)
+			fmt.Fprintf(os.Stderr, "%s%*d) %s\n", ptr, index, n+1, lines[0])
+			printed++
+			for _, cont := range lines[1:] {
+				fmt.Fprintf(os.Stderr, "%s%s\n", indent, cont)
+				printed++
+			}
 		}
-		blockLines = len(window) + 2
+		blockLines = printed + 2
 		if cut {
-			above, below := start, len(rows)-start-shown
+			above, below := start, len(rows)-end
 			more := fmt.Sprintf("↓ %d more", below)
 			switch {
 			case above > 0 && below > 0:
@@ -1095,6 +1288,12 @@ func (t uiTheme) numberedKeys(prompt string, rows []string, display string, dumb
 		}
 		if below != "" {
 			fmt.Fprintln(os.Stderr, uiMargin+t.gray+fit(below, columns-len(uiMargin))+t.reset)
+			blockLines++
+		}
+		// The caller's one footer line sits under the list's own chrome and
+		// above the question. It is not a row and answers nothing.
+		if t.footer != "" {
+			fmt.Fprintln(os.Stderr, t.footLine(columns))
 			blockLines++
 		}
 		// The question names the list as numberPrompt always did: the rows a
@@ -1402,23 +1601,42 @@ func (t uiTheme) native(prompt string, rows []string, display string) (string, i
 	width := labelWidth(rows, display)
 	selected, drawn, result, rc := 0, 0, 1, 0
 	var heading string
-	var height, rowWidth, lw int
+	var height, rowWidth, lw, columns int
+	var heights []int
 	var hidden, cut bool
 	resize := func() {
-		r, columns := termSize()
-		height = max(1, r-5)
-		// Rows the window cuts off are named by an "N more" line at each edge.
-		// They come out of the item window, so the menu still fits the terminal.
-		// Below eight rows there is no room for the edge lines, so the footer
-		// carries the position instead (see counted): a cut list never stops
-		// silently (#278).
-		cut = len(rows) > height
-		hidden = cut && r >= 8
-		if hidden {
-			height = max(1, r-7)
+		r, c := termSize()
+		columns = c
+		foot := 0
+		if t.footer != "" {
+			foot = 1 // the one non-row line under the rows
 		}
 		rowWidth = columns - len(uiMargin)
-		lw = max(1, min(width, rowWidth-uiGap-1))
+		// An outlier label takes no more than half the row: the detail beside
+		// it carries the method and the side effect, and the widest label must
+		// not be the reason a narrow screen drops them (#1210 review).
+		lw = max(1, columnWidth(width, rowWidth))
+		// A row too wide for its detail column wraps under that column rather
+		// than dropping the tail, so the window is measured in the terminal
+		// lines the rows actually take.
+		heights = heights[:0]
+		total := 0
+		for _, row := range rows {
+			h := rowHeight(visible(row, display), lw, rowWidth)
+			heights = append(heights, h)
+			total += h
+		}
+		height = max(1, r-5-foot)
+		// Rows the window cuts off are named by an "N more" line at each edge.
+		// They come out of the item window, so the menu still fits the terminal.
+		// Below eight rows — one more when a footer is owed — there is no room
+		// for the edge lines, so the key-controls line carries the position
+		// instead (see counted): a cut list never stops silently (#278).
+		cut = total > height
+		hidden = cut && r >= 8+foot
+		if hidden {
+			height = max(1, r-7-foot)
+		}
 		heading = t.heading(prompt, columns)
 	}
 	resize()
@@ -1436,25 +1654,38 @@ func (t uiTheme) native(prompt string, rows []string, display string) (string, i
 			if drawn > 0 {
 				fmt.Fprintf(w, "\033[%dA\r", drawn)
 			}
-			first := 0
-			if selected >= height {
-				first = selected - height + 1
-			}
-			last := min(first+height, len(rows))
+			first, last, _ := visibleWindow(heights, selected, height)
 			var b bytes.Buffer
 			b.WriteString("\033[2K" + heading + "\n\033[2K\n")
 			if hidden {
 				b.WriteString(t.moreLine("↑", first) + "\n")
 			}
-			for i := first; i < last; i++ {
-				ptr := " "
+			printed := 0
+			for i := first; i < last && printed < height; i++ {
+				lines := t.rowLines(visible(rows[i], display), lw, i == selected, rowWidth)
+				ptr := "  "
 				if i == selected {
-					ptr = t.focus + "❯" + t.reset
+					ptr = t.focus + "❯" + t.reset + " "
 				}
-				b.WriteString("\033[2K" + ptr + " " + t.label(visible(rows[i], display), lw, i == selected, rowWidth) + "\n")
+				for j, line := range lines {
+					if printed >= height {
+						break
+					}
+					if j == 0 {
+						b.WriteString("\033[2K" + ptr + line + "\n")
+					} else {
+						b.WriteString("\033[2K  " + line + "\n")
+					}
+					printed++
+				}
 			}
 			if hidden {
 				b.WriteString(t.moreLine("↓", len(rows)-last) + "\n")
+			}
+			// The caller's one footer line sits under the rows and edge hints,
+			// above the key controls. Not a row: Enter never takes it.
+			if t.footer != "" {
+				b.WriteString("\033[2K" + t.footLine(columns) + "\n")
 			}
 			foot := "↑/↓ Move · Home/End Jump · Enter Select · Esc Cancel"
 			if cut && !hidden {
@@ -1462,9 +1693,12 @@ func (t uiTheme) native(prompt string, rows []string, display string) (string, i
 			}
 			b.WriteString("\033[2K\n\033[2K" + uiMargin + t.gray + foot + t.reset + "\n")
 			w.Write(b.Bytes())
-			drawn = last - first + 4
+			drawn = printed + 4
 			if hidden {
 				drawn += 2
+			}
+			if t.footer != "" {
+				drawn++
 			}
 			c, s, ok := k.next(0, sigs, winch)
 			if c == keyResize {
