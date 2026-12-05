@@ -2278,6 +2278,13 @@ def test_doctor_progress_names_the_sign_in_and_auth_status_issue_1215(tmp_path):
                   "ccmorph doctor: asking claude auth status for the sign-in (this can take about 10 seconds)…")
         assert wait_until(auth_started.exists, HANG_TIMEOUT)
         assert "ready:" not in _stream_text(out_path)
+        # The stored sign-in's row answers its own question — whether
+        # Anthropic accepts the stored token — and had answered before this
+        # second check started: it prints while auth status still holds, not
+        # from behind its 10-second wait.
+        _wait_for(lambda: _stream_text(out_path),
+                  "OK credentials: Anthropic accepted the stored sign-in (HTTP 200)")
+        assert "signed in to Claude" not in _stream_text(out_path)
     finally:
         curl_gate.touch()
         auth_gate.touch()
@@ -2285,6 +2292,11 @@ def test_doctor_progress_names_the_sign_in_and_auth_status_issue_1215(tmp_path):
     out = _stream_text(out_path)
     assert "OK credentials: Anthropic accepted the stored sign-in (HTTP 200)" in out
     assert "OK credentials: signed in to Claude as person@example.com" in out
+    lines = out.splitlines()
+    # The row the probe had already decided is the older line: the answer that
+    # was in hand comes first, the 10-second check's after it.
+    assert lines.index("OK credentials: Anthropic accepted the stored sign-in (HTTP 200)") < \
+        lines.index("OK credentials: signed in to Claude as person@example.com"), out
     assert out.splitlines()[-1] == "OK ready: start it with ccmorph run demo"
     assert proc.returncode == 0, out
 
@@ -2457,5 +2469,38 @@ def test_doctor_verbose_reports_route_and_verdict_while_a_listener_read_holds_is
                 or f"listener status unknown (pid {held_pid})" in out), out
         assert out.splitlines()[-1] == "OK ready: start it with ccmorph run " + profile
         assert proc.returncode == 0, out
+    finally:
+        stop()
+
+
+def test_doctor_native_route_never_inspects_an_adapter_issue_1215(tmp_path):
+    """A native launch starts no adapter (runLaunch's own branch), so the
+    route's native answer always ended doctor's adapter inspection: a session
+    running under this profile's name is none of a native route's business.
+    The inspection streamed per check must stop at exactly that boundary —
+    not an adapter verdict, not a listener read, not their notices, and above
+    all no listener WARN or translator FAIL feeding the verdict and exit for a
+    repair no native launch ever makes."""
+    profile = "demo" + str(os.getpid())
+    _, _, _, stop = _adapter_tree(tmp_path, profile, "translator-route")
+    # An lsof that answers nothing: on a gateway route this is the listener
+    # WARN that weighs on the verdict; on a native route there is no holder
+    # of this profile's to ask, and no read to fail.
+    def setup(state):
+        _adapter_stubs(tmp_path / "bin", "", {})
+
+    try:
+        verbose, _, _ = run_doctor(tmp_path, "type=apikey\napi_key=k\n", curl=OK_CURL,
+                                   args=("--verbose",), profile=profile, setup=setup)
+        assert "OK endpoint: Anthropic accepted the API key (HTTP 200)" in verbose.stdout, verbose.stdout
+        assert not [l for l in verbose.stdout.splitlines() if "adapter:" in l], verbose.stdout
+        assert "running translator" not in verbose.stderr, verbose.stderr
+        assert "listening on" not in verbose.stderr, verbose.stderr
+        assert verbose.returncode == 0, verbose.stdout
+        plain, _, _ = run_doctor(tmp_path, "type=apikey\napi_key=k\n", curl=OK_CURL,
+                                 profile=profile)
+        assert plain.returncode == 0, plain.stdout
+        assert not [l for l in plain.stdout.splitlines() if "adapter:" in l], plain.stdout
+        assert plain.stdout.splitlines()[-1] == "OK ready: start it with ccmorph run " + profile
     finally:
         stop()

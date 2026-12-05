@@ -702,6 +702,17 @@ func (l *launcher) doctor(name string, verbose bool) int {
 		return util.TranslatorNeed{Known: known, Needed: needed, Installed: translatorInstalled()}
 	}
 	rows, _, keyRejected, listing := util.DoctorRoute(name, typ, base, model, f["model_map"], key, home, doctorProgress)
+	// Every row DoctorRoute returns was decided by a check that has already
+	// answered; they print below this call only because the rows above it are
+	// decided by their answers (GH-272). The print is this closure so the
+	// sign-in path can run it early: that path's next check is itself a wait,
+	// and a row that has answered must not queue behind it (#1215).
+	emitRows := func() {
+		for _, r := range rows {
+			report(r.Kind, r.Msg, r.Fix)
+		}
+		rows = nil
+	}
 	if key != "" {
 		// The endpoint refused it (a FAIL row below): "present" would call a
 		// rejected credential fine above its FAIL (GH-272). A conf-held
@@ -714,6 +725,12 @@ func (l *launcher) doctor(name string, verbose bool) int {
 	} else {
 		switch typ {
 		case "sub":
+			// The stored sign-in above has already answered its question —
+			// whether Anthropic accepts the stored token. What Claude Code's
+			// own CLI calls the sign-in state is a different question, with a
+			// 10-second bound of its own: the rows decided above print before
+			// that wait starts, not behind it (#1215).
+			emitRows()
 			// Claude Code owns this sign-in state, so ask it the same way add
 			// does after a browser login — bounded, because a claude that
 			// never answers must not hold the verdict. A real signed-out
@@ -777,16 +794,21 @@ func (l *launcher) doctor(name string, verbose bool) int {
 			report("INFO", "model: none saved; in a terminal, ccmorph run asks which model first, and without one it stops: "+util.NoModelReason(name))
 		}
 	}
-	for _, r := range rows {
-		report(r.Kind, r.Msg, r.Fix)
-	}
+	emitRows()
 	// The adapter inspection starts only now, after the rows above have been
 	// printed: its process-table and listener reads are this report's last
 	// waits, and every row it decides is reported here, on the same goroutine
-	// as the rest, as each check answers.
-	util.DoctorAdapter(name, model, listing, need, verbose, doctorProgress, func(r util.DoctorRow) {
-		report(r.Kind, r.Msg, r.Fix)
-	})
+	// as the rest, as each check answers. And it exists only on a route where
+	// a launch opens an adapter at all: a native launch starts none
+	// (runLaunch's own branch), which is exactly why the route checks used to
+	// return before this inspection — an adapter FAIL or listener WARN decided
+	// here would put a repair into the verdict that no native launch ever
+	// makes (#1215 review).
+	if !util.NativeBase(base) {
+		util.DoctorAdapter(name, model, listing, need, verbose, doctorProgress, func(r util.DoctorRow) {
+			report(r.Kind, r.Msg, r.Fix)
+		})
+	}
 	l.doctorCompinit(l.doctorCompletion())
 	// A masking mismatch is a privacy gap, not a start failure: the profile
 	// still runs, so the row warns without weighing on the verdict (#293).
