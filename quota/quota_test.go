@@ -430,7 +430,7 @@ func TestQuotaSpend(t *testing.T) {
 	}
 	receipt := func(n, profile, stamp string, u map[string]any, complete bool, day ...string) {
 		raw, _ := json.Marshal(map[string]any{
-			"complete": complete, "profile": profile, "timestamp": stamp, "usage": u,
+			"schema": 1, "complete": complete, "profile": profile, "timestamp": stamp, "usage": u,
 		})
 		folder := usage
 		if len(day) > 0 {
@@ -625,7 +625,7 @@ func TestQuotaTextNamesTheReceiptsFolder(t *testing.T) {
 			t.Fatal(err)
 		}
 		raw, _ := json.Marshal(map[string]any{
-			"complete": true, "profile": "gw", "timestamp": "2026-10-20T09:00:00Z",
+			"schema": 1, "complete": true, "profile": "gw", "timestamp": "2026-10-20T09:00:00Z",
 			"usage": map[string]any{"cost": 2.5},
 		})
 		if err := os.WriteFile(filepath.Join(usage, id+".json"), raw, 0o600); err != nil {
@@ -718,7 +718,7 @@ func TestQuotaFreshInstallNamesTheLaunchStep(t *testing.T) {
 	receipt := func(name, profile string, cost float64, complete bool) {
 		t.Helper()
 		body, _ := json.Marshal(map[string]any{
-			"complete": complete, "profile": profile, "timestamp": "2026-10-20T09:00:00Z",
+			"schema": 1, "complete": complete, "profile": profile, "timestamp": "2026-10-20T09:00:00Z",
 			"usage": map[string]any{"cost": cost},
 		})
 		if err := os.WriteFile(filepath.Join(usage, name+".json"), body, 0o600); err != nil {
@@ -1008,7 +1008,7 @@ func TestQuotaSpendCountsAResponseInBothStoresOnce(t *testing.T) {
 		t.Fatal(err)
 	}
 	body := func(turn, cost string) []byte {
-		return []byte(`{"response_id":"resp_1","turn_id":"` + turn + `","profile":"gw",` +
+		return []byte(`{"schema":1,"response_id":"resp_1","turn_id":"` + turn + `","profile":"gw",` +
 			`"timestamp":"2026-10-20T09:00:00Z","usage":{"cost":` + cost + `},"complete":true}`)
 	}
 	for _, path := range []string{filepath.Join(usage, "resp_1.json"), filepath.Join(day, "resp_1.json")} {
@@ -1040,7 +1040,7 @@ func TestQuotaSpendCountsAnIDLessResponseInBothStoresOnce(t *testing.T) {
 	if err := os.MkdirAll(day, 0o700); err != nil {
 		t.Fatal(err)
 	}
-	body := []byte(`{"profile":"gw","timestamp":"2026-10-20T09:00:00Z",` +
+	body := []byte(`{"schema":1,"profile":"gw","timestamp":"2026-10-20T09:00:00Z",` +
 		`"usage":{"cost":1.5,"input_tokens":10,"output_tokens":5},"complete":true}`)
 	flat, dup := filepath.Join(usage, "resp_1.json"), filepath.Join(day, "resp_1.json")
 	for _, path := range []string{flat, dup} {
@@ -1062,7 +1062,7 @@ func TestQuotaSpendCountsAnIDLessResponseInBothStoresOnce(t *testing.T) {
 	}
 	// Another id-less response — a different stamp, cost and token count — is
 	// not the same row by content, so it adds its own turn.
-	distinct := []byte(`{"profile":"gw","timestamp":"2026-10-20T10:00:00Z",` +
+	distinct := []byte(`{"schema":1,"profile":"gw","timestamp":"2026-10-20T10:00:00Z",` +
 		`"usage":{"cost":0.5,"output_tokens":5},"complete":true}`)
 	if err := os.WriteFile(filepath.Join(usage, "resp_2.json"), distinct, 0o600); err != nil {
 		t.Fatal(err)
@@ -1081,16 +1081,16 @@ func TestQuotaSpendCountsDifferentIDLessResponsesApart(t *testing.T) {
 	cases := []struct{ name, a, b string }{
 		{
 			name: "different turns",
-			a: `{"response_id":"","turn_id":"turn_a","profile":"gw","timestamp":"2026-10-20T09:00:00Z",` +
+			a: `{"schema":1,"response_id":"","turn_id":"turn_a","profile":"gw","timestamp":"2026-10-20T09:00:00Z",` +
 				`"usage":{"cost":1.5,"input_tokens":10,"output_tokens":5},"complete":true}`,
-			b: `{"response_id":"","turn_id":"turn_b","profile":"gw","timestamp":"2026-10-20T09:00:00Z",` +
+			b: `{"schema":1,"response_id":"","turn_id":"turn_b","profile":"gw","timestamp":"2026-10-20T09:00:00Z",` +
 				`"usage":{"cost":1.5,"input_tokens":10,"output_tokens":5},"complete":true}`,
 		},
 		{
 			name: "different token split",
-			a: `{"response_id":"","profile":"gw","timestamp":"2026-10-20T09:00:00Z",` +
+			a: `{"schema":1,"response_id":"","profile":"gw","timestamp":"2026-10-20T09:00:00Z",` +
 				`"usage":{"cost":1.5,"input_tokens":10,"output_tokens":5},"complete":true}`,
-			b: `{"response_id":"","profile":"gw","timestamp":"2026-10-20T09:00:00Z",` +
+			b: `{"schema":1,"response_id":"","profile":"gw","timestamp":"2026-10-20T09:00:00Z",` +
 				`"usage":{"cost":1.5,"input_tokens":5,"output_tokens":10},"complete":true}`,
 		},
 	}
@@ -1128,7 +1128,7 @@ func TestQuotaSpendRereadsACacheFromBeforeTheContentKey(t *testing.T) {
 	if err := os.MkdirAll(day, 0o700); err != nil {
 		t.Fatal(err)
 	}
-	body := []byte(`{"profile":"gw","timestamp":"2026-10-18T09:00:00Z",` +
+	body := []byte(`{"schema":1,"profile":"gw","timestamp":"2026-10-18T09:00:00Z",` +
 		`"usage":{"cost":1.5,"input_tokens":10,"output_tokens":5},"complete":true}`)
 	for _, path := range []string{filepath.Join(usage, "resp_1.json"), filepath.Join(day, "resp_1.json")} {
 		if err := os.WriteFile(path, body, 0o600); err != nil {
@@ -1156,6 +1156,133 @@ func TestQuotaSpendRereadsACacheFromBeforeTheContentKey(t *testing.T) {
 	}
 }
 
+// A month cached by the build before the shared receipt parse is not this
+// build's answer. Each cache that first read left is put back exactly as it left
+// them — the same folder marks, the same per-file states — at the version that
+// build wrote, 5, and holding the row that build counted and this one refuses: a
+// turn of $7 for a receipt whose schema member is gone. All four are ignored, the
+// receipts are read, and the month answers the one turn they support; the warm
+// read, which reads the caches this build wrote, agrees without decoding a row
+// again (#1214).
+func TestQuotaSpendRebuildsACacheFromBeforeTheSharedParse(t *testing.T) {
+	useClock(t, time.Date(2026, 10, 20, 12, 0, 0, 0, time.UTC))
+	state := t.TempDir()
+	t.Setenv("XDG_STATE_HOME", state)
+	usage := filepath.Join(state, "ccmorph", "usage")
+	day := filepath.Join(usage, "2026-10-19")
+	if err := os.MkdirAll(day, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	closed := time.Date(2026, 10, 19, 9, 0, 0, 0, time.UTC)
+	writeReceipt(t, filepath.Join(day, "a.json"), "resp_a", "turn_a", "2026-10-19T09:00:00Z", 9, closed)
+	// The row that build counted as a turn of $7 and this one refuses: a complete
+	// receipt with no schema member to say which shape it is.
+	schemaless := filepath.Join(usage, "no_schema.json")
+	if err := os.WriteFile(schemaless,
+		[]byte(`{"profile":"gw","timestamp":"2026-10-19T10:00:00Z","usage":{"cost":7,"input_tokens":15},"complete":true}`),
+		0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chtimes(schemaless, closed, closed); err != nil {
+		t.Fatal(err)
+	}
+	read := func() *Spend { tallyMemo.key = ""; return spendEntry("gw", "").Spend }
+	if s := read(); s.MonthTurns != 1 || s.MonthUSD != 9 {
+		t.Fatalf("the receipts did not answer one turn of $9: %+v", s)
+	}
+	// The stale row, at the size and mtime its file has now, so an index that
+	// kept it would be believed.
+	info, err := os.Stat(schemaless)
+	if err != nil {
+		t.Fatal(err)
+	}
+	stale := seenFile{Size: info.Size(), MTime: info.ModTime().UnixNano(),
+		Row: &spendRow{Profile: "gw", When: closed.Unix(), Key: hashKey("stale"), Tokens: 15, Cost: 7, Priced: true}}
+	// One pass over each cache file the read left, at version 5 — the version the
+	// build before the shared parse wrote — with that row added to whatever the
+	// index held.
+	// One pass over a cache file the read left, changed in only two ways: the
+	// version the build before the shared parse wrote, and the row that build
+	// counted. Every other member — the folder's mark, each file's own state, the
+	// month's own edges — is put back as it was, so nothing but the version can
+	// be what refuses it.
+	seedFile := func(path string, edit func(cache map[string]any)) {
+		t.Helper()
+		b, err := os.ReadFile(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		cache := map[string]any{}
+		if err := json.Unmarshal(b, &cache); err != nil {
+			t.Fatal(err)
+		}
+		cache["v"] = 5
+		edit(cache)
+		body, err := json.Marshal(cache)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(path, body, 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// The per-file index of a day folder or of the flat store, holding the stale
+	// row beside whatever it answered from.
+	seedIndex := func(path, name string) {
+		t.Helper()
+		staleRow, err := json.Marshal(stale)
+		if err != nil {
+			t.Fatal(err)
+		}
+		seedFile(path, func(cache map[string]any) {
+			files, ok := cache["files"].(map[string]any)
+			if !ok {
+				t.Fatalf("%s holds no per-file index: %v", path, cache)
+			}
+			files[name] = json.RawMessage(staleRow)
+		})
+	}
+	// The month's own two caches keep tallies, not rows: the stale $7 and its
+	// turn added to what the month answered.
+	seedTally := func(path string) {
+		t.Helper()
+		seedFile(path, func(cache map[string]any) {
+			for _, name := range []string{"by", "tally"} {
+				by, ok := cache[name].(map[string]any)
+				if !ok {
+					continue // this cache keeps its tallies under the other name
+				}
+				gw, ok := by["gw"].(map[string]any)
+				if !ok {
+					continue // this cache answered no gw spend, so it can carry no stale verdict
+				}
+				for _, field := range []struct {
+					name  string
+					total float64
+				}{{"MonthUSD", 7}, {"TodayUSD", 7}, {"MonthTurns", 1}, {"TodayTurns", 1}, {"MonthTokens", 15}} {
+					gw[field.name] = gw[field.name].(float64) + field.total
+				}
+			}
+		})
+	}
+	seedIndex(dayCachePath("2026-10-19"), "no_schema.json")
+	seedIndex(flatCachePath(), "no_schema.json")
+	for _, path := range []string{monthBasePath(), monthMemoPath()} {
+		seedTally(path)
+	}
+	if s := read(); s.MonthTurns != 1 || s.MonthUSD != 9 || s.TodayTurns != 0 || s.TodayUSD != 0 {
+		t.Fatalf("a month cached as version 5 answered %+v, want the receipts' one turn of $9 and nothing of today", s)
+	}
+	// And this build's own caches answer the warm read: the same month with no
+	// receipt decoded a second time.
+	decoded := 0
+	rowsDecoded = func(n int) { decoded += n }
+	t.Cleanup(func() { rowsDecoded = nil })
+	if s := read(); s.MonthTurns != 1 || s.MonthUSD != 9 || s.TodayUSD != 0 || decoded != 0 {
+		t.Fatalf("the rebuilt caches answered %+v after decoding %d row(s)", s, decoded)
+	}
+}
+
 // writeReceipt lays one completed response's receipt at path, its mtime forced
 // to when: the move picks a flat row's day folder by its mtime, never its
 // stamp, so a test chooses the folder a flat row points at.
@@ -1164,7 +1291,7 @@ func writeReceipt(t *testing.T, path, responseID, turn, stamp string, cost float
 	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
 		t.Fatal(err)
 	}
-	raw := fmt.Sprintf(`{"response_id":%q,"turn_id":%q,"profile":"gw",`+
+	raw := fmt.Sprintf(`{"schema":1,"response_id":%q,"turn_id":%q,"profile":"gw",`+
 		`"timestamp":%q,"usage":{"cost":%g},"complete":true}`, responseID, turn, stamp, cost)
 	if err := os.WriteFile(path, []byte(raw), 0o600); err != nil {
 		t.Fatal(err)
@@ -1278,7 +1405,7 @@ func TestQuotaFixtureHomes(t *testing.T) {
 	}
 	long := strings.Repeat("gw", 35) // 70 characters: forces the 60-column truncation
 	gwReceipt, _ := json.Marshal(map[string]any{
-		"complete": true, "profile": long, "timestamp": "2026-10-29T09:00:00Z",
+		"schema": 1, "complete": true, "profile": long, "timestamp": "2026-10-29T09:00:00Z",
 		"usage": map[string]any{"cost": 2.5},
 	})
 	if err := os.WriteFile(filepath.Join(usage, "1.json"), gwReceipt, 0o600); err != nil {
@@ -2060,7 +2187,7 @@ func TestQuotaSpendKeepsPastDaysUntilTheyChange(t *testing.T) {
 		if err := os.MkdirAll(dir, 0o700); err != nil {
 			t.Fatal(err)
 		}
-		raw := `{"profile":"gw","timestamp":"` + stamp + `","usage":{"cost":1},"complete":true}`
+		raw := `{"schema":1,"profile":"gw","timestamp":"` + stamp + `","usage":{"cost":1},"complete":true}`
 		if err := os.WriteFile(filepath.Join(dir, n+".json"), []byte(raw), 0o600); err != nil {
 			t.Fatal(err)
 		}
@@ -2092,7 +2219,7 @@ func TestQuotaSpendKeepsPastDaysUntilTheyChange(t *testing.T) {
 	}
 	// Today's receipts are re-read when they change and dropped when gone.
 	today := filepath.Join(usage, "2026-10-20")
-	raw := `{"profile":"gw","timestamp":"2026-10-20T09:00:00Z","usage":{"cost":5.5},"complete":true}`
+	raw := `{"schema":1,"profile":"gw","timestamp":"2026-10-20T09:00:00Z","usage":{"cost":5.5},"complete":true}`
 	if err := os.WriteFile(filepath.Join(today, "b.json"), []byte(raw), 0o600); err != nil {
 		t.Fatal(err)
 	}
@@ -2243,7 +2370,7 @@ func TestQuotaSpendColdAndSteadyReadsAgree(t *testing.T) {
 		"resp_4", "turn_d", "2026-10-20T08:00:00Z", 4, time.Date(2026, 10, 20, 8, 0, 0, 0, time.UTC))
 	writeReceipt(t, filepath.Join(usage, "resp_4.json"),
 		"resp_4", "turn_d", "2026-10-20T08:00:00Z", 4, time.Date(2026, 10, 20, 8, 0, 0, 0, time.UTC))
-	unpriced := []byte(`{"response_id":"resp_5","turn_id":"turn_e","profile":"gw",` +
+	unpriced := []byte(`{"schema":1,"response_id":"resp_5","turn_id":"turn_e","profile":"gw",` +
 		`"timestamp":"2026-10-20T10:00:00Z","usage":{"input_tokens":100},"complete":true}`)
 	if err := os.WriteFile(filepath.Join(usage, "2026-10-20", "resp_5.json"), unpriced, 0o600); err != nil {
 		t.Fatal(err)
@@ -2269,11 +2396,12 @@ func TestQuotaSpendColdAndSteadyReadsAgree(t *testing.T) {
 	}
 }
 
-// A folder that was open when an earlier build last read it left its per-file
-// index as <day>.open.json and no day cache: closing the day must not rescan
-// every receipt. The old index's rows are reused, and the old store retired
-// (#538).
-func TestQuotaSpendReusesTheOldOpenDayIndex(t *testing.T) {
+// A folder that was open when a build before #538 last read it left its per-file
+// index as <day>.open.json and no day cache. That index holds a row its reader
+// derived under rules this build no longer applies — the same kind of stale
+// verdict #1214 invalidates — so it seeds nothing: the receipts are read, the
+// day's real cost answered, and the old store retired (#538, #1214).
+func TestQuotaSpendIgnoresTheOldOpenDayIndex(t *testing.T) {
 	useClock(t, time.Date(2026, 10, 20, 12, 0, 0, 0, time.UTC))
 	state := t.TempDir()
 	t.Setenv("XDG_STATE_HOME", state)
@@ -2290,20 +2418,16 @@ func TestQuotaSpendReusesTheOldOpenDayIndex(t *testing.T) {
 		t.Fatal(err)
 	}
 	// The index #536 kept while the folder was open: the row it read then cost
-	// 1, and the file is unchanged since.
-	row, err := json.Marshal(legacyRow{Profile: "gw", Stamp: "2026-10-19T09:00:00Z",
-		Key: "resp_a\x002026-10-19T09:00:00Z\x00turn_a", Cost: 1, Priced: true})
-	if err != nil {
-		t.Fatal(err)
-	}
-	old := fmt.Sprintf(`{"a.json":{"v":1,"s":%d,"m":%d,"r":%s}}`,
-		info.Size(), info.ModTime().UnixNano(), row)
+	// 1, the file is unchanged since, and the receipt it names costs 9.
+	old := fmt.Sprintf(`{"a.json":{"v":1,"s":%d,"m":%d,"r":{"p":"gw",`+
+		`"t":"2026-10-19T09:00:00Z","k":"resp_a\u00002026-10-19T09:00:00Z\u0000turn_a","c":1,"pr":true}}}`,
+		info.Size(), info.ModTime().UnixNano())
 	if err := os.WriteFile(filepath.Join(spend, "2026-10-19.open.json"), []byte(old), 0o600); err != nil {
 		t.Fatal(err)
 	}
 	s := spendEntry("gw", "").Spend
-	if s.MonthUSD != 1 || s.MonthTurns != 1 {
-		t.Fatalf("the old per-file index was not reused: %+v", s)
+	if s.MonthUSD != 9 || s.MonthTurns != 1 {
+		t.Fatalf("the old index's spend was kept instead of the receipt's: %+v", s)
 	}
 	if _, err := os.Stat(filepath.Join(spend, "2026-10-19.open.json")); !os.IsNotExist(err) {
 		t.Fatalf("the redundant per-file index is still on disk: %v", err)

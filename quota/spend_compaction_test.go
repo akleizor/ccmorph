@@ -72,7 +72,7 @@ func writeSpendArchive(t *testing.T, usage, day string, files map[string]string)
 }
 
 func spendArchiveReceipt(id, turn, stamp string, cost, tokens int) string {
-	return fmt.Sprintf(`{"response_id":%q,"turn_id":%q,"profile":"gw","timestamp":%q,"usage":{"cost":%d,"input_tokens":%d},"complete":true}`,
+	return fmt.Sprintf(`{"schema":1,"response_id":%q,"turn_id":%q,"profile":"gw","timestamp":%q,"usage":{"cost":%d,"input_tokens":%d},"complete":true}`,
 		id, turn, stamp, cost, tokens)
 }
 
@@ -108,7 +108,7 @@ func TestQuotaSpendArchiveMixedStoreTotals(t *testing.T) {
 			writeSpendFixture(t, filepath.Join(usage, "b.json"), files["b.json"])
 			writeSpendFixture(t, filepath.Join(usage, "flat.json"), spendArchiveReceipt("flat", "turn_flat", stamp, 8, 80))
 			writeSpendFixture(t, filepath.Join(usage, "2026-10-20", "today.json"), spendArchiveReceipt("today", "turn_today", "2026-10-20T09:00:00Z", 16, 160))
-			writeSpendFixture(t, filepath.Join(usage, "2026-10-20", "unpriced.json"), `{"response_id":"unpriced","profile":"gw","timestamp":"2026-10-20T10:00:00Z","usage":{"output_tokens":5},"complete":true}`)
+			writeSpendFixture(t, filepath.Join(usage, "2026-10-20", "unpriced.json"), `{"schema":1,"response_id":"unpriced","profile":"gw","timestamp":"2026-10-20T10:00:00Z","usage":{"output_tokens":5},"complete":true}`)
 			if form == "compacted" {
 				if n, err := shim.CompactUsage(usage, now(), 0); err != nil || n != 1 {
 					t.Fatalf("compact closed fixture: %d days, %v", n, err)
@@ -601,7 +601,7 @@ func TestQuotaSpendNonFiniteOverlayUnpricesNotOmits(t *testing.T) {
 		"a.json": spendArchiveReceipt("r", "t", day+"T09:00:00Z", 1, 10),
 	})
 	live := filepath.Join(usage, day, "a.json")
-	writeSpendFixture(t, live, `{"response_id":"r","turn_id":"t","profile":"gw","timestamp":"`+day+`T09:00:00Z","usage":{"cost":NaN,"input_tokens":10},"complete":true}`)
+	writeSpendFixture(t, live, `{"schema":1,"response_id":"r","turn_id":"t","profile":"gw","timestamp":"`+day+`T09:00:00Z","usage":{"cost":NaN,"input_tokens":10},"complete":true}`)
 	stamp := now().Add(time.Second)
 	if err := os.Chtimes(live, stamp, stamp); err != nil {
 		t.Fatal(err)
