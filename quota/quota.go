@@ -4,7 +4,9 @@
 // subscriptions from Codex's own usage endpoint with the cliproxyapi sign-in;
 // gateways and API keys from the receipts their turns already wrote. A gateway's
 // own endpoint is asked whether it answers, so a dead gateway's receipts are
-// never printed as a month that was free (#726). A GET to a
+// never printed as a month that was free (#726); an answer that refuses the key
+// or reports a server error is named with the command that changes the state,
+// so quota is where a wrong credential is seen, not a launch (#1213). A GET to a
 // usage endpoint: no inference, nothing billed. A sign-in whose access token has
 // expired is reported, never refreshed here: refreshing would rotate the token
 // under the Claude Code sessions that hold it.
@@ -76,9 +78,11 @@ func Main(argv []string, stdin io.Reader, stdout, stderr io.Writer) int {
 			defer wg.Done()
 			e := read(client, f[0], f[1], f[2], f[3])
 			if f[1] == "gateway" {
-				// The endpoint is asked whether it answers at all, so a dead
-				// gateway's receipts stop answering as a healthy zero (#726).
-				e.Checked = endpointChecked(client, f[2], f[4])
+				// The endpoint is asked whether it answers healthily, so a dead
+				// gateway's receipts stop answering as a healthy zero (#726) and a
+				// refused key or broken gateway is named here, not at launch
+				// (#1213).
+				e.Checked, e.GatewayProbeError = endpointProbe(client, f[0], f[2], f[4])
 				e.Balance, e.Error = balance(client, f[2], f[4], e.Error)
 			}
 			entries[i] = e
@@ -130,7 +134,8 @@ func Main(argv []string, stdin io.Reader, stdout, stderr io.Writer) int {
 
 // read dispatches one stdin line. A gateway line's spend is read from the
 // receipts alone; the endpoint is asked only beside that, in Main, and only
-// whether it answers (endpointChecked) or what a balance costs (balance.go).
+// whether its listing answers healthily (endpointProbe) or what a balance
+// costs (balance.go).
 func read(client *http.Client, name, kind, arg, extra string) Entry {
 	switch kind {
 	case "sub":
@@ -203,14 +208,22 @@ func usageVerdict(e Entry, status int, err error) (Entry, bool) {
 // longer over a dead endpoint than the command that diagnoses it.
 const probeWait = 5 * time.Second
 
-// endpointChecked asks the gateway's own endpoint whether it answers, the way
-// doctor's route check does: the model list a launch reads first, sent with the
-// profile's own key, and read here for nothing but whether an answer came —
-// any answer, even a refusal or a redirect, proves the endpoint is there, and
-// only silence says it is not. A free GET, no inference, nothing billed. nil
-// says the line has no gateway to ask: no endpoint, no key to offer, or
-// Anthropic's own base, where the receipts are the whole answer and doctor's
-// key check is the place a native key gets checked (#726).
+// endpointProbe asks the gateway's own endpoint whether it answers healthily,
+// the way doctor's route check does: the model list a launch reads first, sent
+// with the profile's own key. Checked says whether an answer came at all — any
+// answer, even a permission refusal or a redirect, proves the endpoint is
+// there, and only silence says it is not. A 401 and a 5xx are answers that are
+// not health, though, and each earns the diagnostic that names it and the
+// command that changes the state: a wrong key is the commonest first-run
+// mistake, and a broken gateway should not read as an idle but healthy profile
+// (#1213). 403, 404, 405 and the rest stay answers with no diagnostic: a
+// listing is exactly what those can deny (#835), and treating a listing
+// permission as a dead credential would send a person to replace a key that
+// works. A transport error sets Checked false and carries no diagnostic — the
+// unreachable pair says that. nil Checked says the line has no gateway to ask:
+// no endpoint, no key to offer, or Anthropic's own base, where the receipts are
+// the whole answer and doctor's key check is the place a native key gets
+// checked (#726).
 //
 // The probe answers once and goes nowhere else: a redirect is refused, so the
 // key is carried to exactly the one host the profile's base URL names. Go
@@ -218,24 +231,49 @@ const probeWait = 5 * time.Second
 // like x-api-key, and following a redirect would hand the profile's credential
 // to whoever the endpoint names. doctor's curl probe sends its request exactly
 // once too (no -L), so the two probes ask the same single question.
-func endpointChecked(client *http.Client, base, key string) *bool {
+func endpointProbe(client *http.Client, name, base, key string) (*bool, *GatewayProbeError) {
 	if key == "" || base == "" || util.NativeBase(base) {
-		return nil
+		return nil, nil
 	}
 	if u, err := url.Parse(base); err != nil || u.Host == "" {
-		return nil
+		return nil, nil
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), probeWait)
 	defer cancel()
 	req, err := http.NewRequestWithContext(ctx, "GET", ctxwindow.APIURL(base, "/v1/models?limit=1"), nil)
 	if err != nil {
-		return nil
+		return nil, nil
 	}
 	req.Header.Set("x-api-key", key)
 	req.Header.Set("Authorization", "Bearer "+key)
 	probe := *client
 	probe.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
-	_, _, err = fetch(&probe, req)
-	checked := err == nil
-	return &checked
+	_, status, err := fetch(&probe, req)
+	if err != nil {
+		checked := false
+		return &checked, nil
+	}
+	switch {
+	case status == 401:
+		// A refused credential: the key is the thing to replace, and the
+		// command that writes a new one names the profile itself.
+		no := false
+		return &no, &GatewayProbeError{
+			Status:   status,
+			Reason:   "sign-in refused",
+			NextStep: "replace it: ccmorph config " + name,
+		}
+	case status >= 500 && status <= 599:
+		// The endpoint answered, and its answer is that it is broken: the
+		// status is kept as it came, and doctor is the command that diagnoses
+		// the route.
+		no := false
+		return &no, &GatewayProbeError{
+			Status:   status,
+			Reason:   fmt.Sprintf("gateway answered %d", status),
+			NextStep: "check it: ccmorph doctor " + name,
+		}
+	}
+	yes := true
+	return &yes, nil
 }

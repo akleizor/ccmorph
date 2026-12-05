@@ -19,6 +19,8 @@ import (
 	"syscall"
 	"testing"
 	"time"
+
+	"github.com/akleizor/ccmorph/profile"
 )
 
 // roundTrip is an in-process upstream: quota never needs a listening port to be
@@ -1680,8 +1682,9 @@ func TestQuotaProbeCarriesTheKeyOnlyToItsOwnHost(t *testing.T) {
 	}
 	var doc struct {
 		Profiles []struct {
-			Profile string `json:"profile"`
-			Checked *bool  `json:"checked"`
+			Profile           string          `json:"profile"`
+			Checked           *bool           `json:"checked"`
+			GatewayProbeError json.RawMessage `json:"gateway_probe_error"`
 		} `json:"profiles"`
 	}
 	if err := json.Unmarshal([]byte(jout), &doc); err != nil {
@@ -1689,6 +1692,312 @@ func TestQuotaProbeCarriesTheKeyOnlyToItsOwnHost(t *testing.T) {
 	}
 	if len(doc.Profiles) != 1 || doc.Profiles[0].Checked == nil || !*doc.Profiles[0].Checked {
 		t.Fatalf("a redirect is an answer, so the row is not unchecked: %s", jout)
+	}
+	// #1213: a redirect is no refusal and no server error, so the diagnostic
+	// stays absent — only the statuses that name a broken state carry it.
+	if len(doc.Profiles[0].GatewayProbeError) != 0 {
+		t.Fatalf("a redirect earned a gateway_probe_error: %s", jout)
+	}
+}
+
+// #1213: a gateway that answers 401 or a 5xx used to read as an idle but
+// healthy profile — checked:true claimed health on a refused key, and only
+// silence changed the wording. The probe now names the refusal and the server
+// error with the command that changes the state, in text and in JSON, while
+// the receipts, the budget, the balance and the receipt-store failure keep
+// their own meanings. A 403, 404 or 405 stays a plain answer: a listing can be
+// denied or absent for a credential that works.
+func TestQuotaGatewayHTTPVerdicts(t *testing.T) {
+	useClock(t, time.Date(2026, 10, 20, 12, 0, 0, 0, time.UTC))
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	state := filepath.Join(home, "xdg")
+	t.Setenv("XDG_STATE_HOME", state)
+	// One priced receipt of this month and day: the 401 row's spend and its
+	// budget bar must survive the verdict beside them.
+	writeReceipt(t, filepath.Join(state, "ccmorph", "usage", "2026-10-20", "resp_1.json"),
+		"resp_1", "turn_a", "2026-10-20T09:00:00Z", 2, time.Date(2026, 10, 20, 9, 0, 0, 0, time.UTC))
+
+	const bodyCanary = "secret"
+	var reqs []string
+	useTransport(t, func(r *http.Request) (*http.Response, error) {
+		reqs = append(reqs, r.URL.Host+r.URL.RequestURI()+" "+r.Header.Get("x-api-key"))
+		switch r.URL.Host {
+		case "gw-401.example":
+			return reply(401, `{"error":"refused `+bodyCanary+`"}`), nil
+		case "gw-500.example":
+			return reply(500, `{"error":"broken `+bodyCanary+`"}`), nil
+		case "openrouter.ai":
+			if r.URL.Path == "/api/v1/credits" {
+				return reply(200, `{"data":{"total_credits":10,"total_usage":3}}`), nil
+			}
+			return reply(503, `{"error":"`+bodyCanary+`"}`), nil
+		case "gw-down.example":
+			return nil, fmt.Errorf("dial gw-down.example: no answer")
+		}
+		return reply(200, `{"data":[]}`), nil
+	})
+
+	long := strings.Repeat("a", profile.MaxNameLen)
+	in := "gw\tgateway\thttps://gw-401.example\t50\tsk-401\n" +
+		"gw500\tgateway\thttps://gw-500.example\t\tsk-500\n" +
+		"gw503\tgateway\thttps://openrouter.ai\t\tsk-503\n" +
+		"gw200\tgateway\thttps://gw-200.example\t\tsk-200\n" +
+		"gw403\tgateway\thttps://gw-403.example\t\tsk-403\n" +
+		"gw404\tgateway\thttps://gw-404.example\t\tsk-404\n" +
+		"gw405\tgateway\thttps://gw-405.example\t\tsk-405\n" +
+		"gwdown\tgateway\thttps://gw-down.example\t\tsk-down\n" +
+		long + "\tgateway\thttps://gw-401.example\t\tsk-long\n"
+
+	out, errOut, code := run(t, nil, in)
+	if code != 0 {
+		t.Fatalf("a refusal alone failed the report: exit %d: %s", code, errOut)
+	}
+	for _, want := range []string{
+		// 401: the reason and a working next step on one line, the receipt
+		// total and the budget still beside it.
+		"  today $2.00 · month $2.00 of $50\n" +
+			"  sign-in refused — replace it: ccmorph config gw\n",
+		// 500: a plain row beside the verdict, not silence.
+		"gw500\n  not used this month\n" +
+			"  gateway answered 500 — check it: ccmorph doctor gw500\n",
+		// 503 keeps its own status, and the balance read beside it survives.
+		"  balance $7.00\n  gateway answered 503 — check it: ccmorph doctor gw503\n",
+		// Unreachable keeps today's pair and earns no new diagnostic.
+		"  gateway not reachable — spend from local receipts only\n" +
+			"  check it: ccmorph doctor gwdown\n",
+		// A name past the width splits the reason from the command rather
+		// than cutting the command: the full name is still there to copy.
+		"  sign-in refused\n  replace it: ccmorph config " + long + "\n",
+	} {
+		if !strings.Contains(out, want) {
+			t.Errorf("missing %q in:\n%s", want, out)
+		}
+	}
+	// A 200 and a listing denial or absence are answers, not verdicts: no
+	// replacement hint, no server-error line.
+	for _, name := range []string{"gw200", "gw403", "gw404", "gw405"} {
+		for _, bad := range []string{"ccmorph config " + name, "ccmorph doctor " + name} {
+			if strings.Contains(out, bad) {
+				t.Errorf("%s earned a diagnostic meant for a broken state: %q", name, bad)
+			}
+		}
+	}
+	if strings.Contains(out, "gateway answered 200") {
+		t.Errorf("a 200 was reported as a failure:\n%s", out)
+	}
+	// INTENT 5: the response body and the keys never reach either stream.
+	for _, stream := range []string{out, errOut} {
+		for _, canary := range []string{bodyCanary, "sk-401", "sk-500", "sk-503", "sk-long"} {
+			if strings.Contains(stream, canary) {
+				t.Errorf("%q leaked into the report:\n%s", canary, stream)
+			}
+		}
+	}
+
+	// Every live probe went once, with its own key, and nowhere else.
+	counts := map[string]int{}
+	for _, r := range reqs {
+		counts[r]++
+	}
+	// The credits read carries the profile's own key in Authorization, not
+	// x-api-key, so its recorded line names no key.
+	for want, n := range map[string]int{
+		// gw and the max-length name share the 401 endpoint.
+		"gw-401.example/v1/models?limit=1 sk-401":   1,
+		"gw-401.example/v1/models?limit=1 sk-long":  1,
+		"gw-500.example/v1/models?limit=1 sk-500":   1,
+		"openrouter.ai/v1/models?limit=1 sk-503":    1,
+		"openrouter.ai/api/v1/credits ":             1,
+		"gw-200.example/v1/models?limit=1 sk-200":   1,
+		"gw-403.example/v1/models?limit=1 sk-403":   1,
+		"gw-404.example/v1/models?limit=1 sk-404":   1,
+		"gw-405.example/v1/models?limit=1 sk-405":   1,
+		"gw-down.example/v1/models?limit=1 sk-down": 1,
+	} {
+		if counts[want] != n {
+			t.Errorf("request %q went %d times, want %d: %v", want, counts[want], n, reqs)
+		}
+	}
+	if len(reqs) != 10 {
+		t.Errorf("%d requests were sent, want 10: %v", len(reqs), reqs)
+	}
+
+	jout, _, jcode := run(t, []string{"--json"}, in)
+	if jcode != 0 {
+		t.Fatalf("json exit %d", jcode)
+	}
+	type probeErr struct {
+		Status   int    `json:"status"`
+		Reason   string `json:"reason"`
+		NextStep string `json:"next_step"`
+	}
+	var doc struct {
+		Profiles []struct {
+			Profile           string    `json:"profile"`
+			Checked           *bool     `json:"checked"`
+			GatewayProbeError *probeErr `json:"gateway_probe_error"`
+			Spend             *struct {
+				MonthUSD  float64  `json:"month_usd"`
+				BudgetUSD *float64 `json:"budget_usd"`
+			} `json:"spend"`
+			Balance string `json:"balance"`
+		} `json:"profiles"`
+	}
+	if err := json.Unmarshal([]byte(jout), &doc); err != nil {
+		t.Fatalf("%v: %s", err, jout)
+	}
+	rows := map[string]struct {
+		checked *bool
+		pe      *probeErr
+		month   float64
+		budget  *float64
+		balance string
+	}{}
+	for _, p := range doc.Profiles {
+		var month float64
+		var budget *float64
+		if p.Spend != nil {
+			month, budget = p.Spend.MonthUSD, p.Spend.BudgetUSD
+		}
+		rows[p.Profile] = struct {
+			checked *bool
+			pe      *probeErr
+			month   float64
+			budget  *float64
+			balance string
+		}{p.Checked, p.GatewayProbeError, month, budget, p.Balance}
+	}
+	if len(rows) != 9 {
+		t.Fatalf("rows %d: %s", len(rows), jout)
+	}
+	// 401: the diagnostic and the local spend do not replace each other.
+	if r := rows["gw"]; r.checked == nil || *r.checked || r.pe == nil ||
+		r.pe.Status != 401 || r.pe.Reason != "sign-in refused" ||
+		r.pe.NextStep != "replace it: ccmorph config gw" ||
+		r.month != 2 || r.budget == nil || *r.budget != 50 {
+		t.Errorf("gw row = %+v: %s", r, jout)
+	}
+	// 500: the actual status, and the receipts' semantic is untouched.
+	if r := rows["gw500"]; r.checked == nil || *r.checked || r.pe == nil ||
+		r.pe.Status != 500 || r.pe.Reason != "gateway answered 500" ||
+		r.pe.NextStep != "check it: ccmorph doctor gw500" || r.month != 0 {
+		t.Errorf("gw500 row = %+v: %s", r, jout)
+	}
+	// 503 keeps its own status, and the balance read is still its own result.
+	if r := rows["gw503"]; r.checked == nil || *r.checked || r.pe == nil ||
+		r.pe.Status != 503 || r.pe.Reason != "gateway answered 503" || r.balance != "$7.00" {
+		t.Errorf("gw503 row = %+v: %s", r, jout)
+	}
+	// Other answers and the transport failure carry no diagnostic.
+	for _, name := range []string{"gw200", "gw403", "gw404", "gw405"} {
+		if r := rows[name]; r.checked == nil || !*r.checked || r.pe != nil {
+			t.Errorf("%s row = %+v, want checked true and no probe error: %s", name, r, jout)
+		}
+	}
+	if r := rows["gwdown"]; r.checked == nil || *r.checked || r.pe != nil {
+		t.Errorf("gwdown row = %+v, want unchecked with no probe error: %s", r, jout)
+	}
+	if r := rows[long]; r.checked == nil || *r.checked || r.pe == nil ||
+		r.pe.NextStep != "replace it: ccmorph config "+long {
+		t.Errorf("the max-length row lost its command: %+v: %s", r, jout)
+	}
+	if strings.Contains(jout, bodyCanary) {
+		t.Errorf("the response body reached --json: %s", jout)
+	}
+	// The diagnostic is additive: every row keeps the keys #1082 documents,
+	// and a probe-only row's error stays the empty string.
+	var raw struct {
+		Profiles []map[string]json.RawMessage `json:"profiles"`
+	}
+	if err := json.Unmarshal([]byte(jout), &raw); err != nil {
+		t.Fatalf("%v: %s", err, jout)
+	}
+	for _, row := range raw.Profiles {
+		for _, key := range []string{"profile", "kind", "plan", "windows", "read_at",
+			"age_seconds", "stale", "error", "spend", "balance"} {
+			if _, ok := row[key]; !ok {
+				t.Errorf("%s lacks the documented key %q: %s", row["profile"], key, jout)
+			}
+		}
+		if got := string(row["error"]); got != `""` {
+			t.Errorf("%s error = %s, want the empty string: %s", row["profile"], got, jout)
+		}
+	}
+
+	// A skipped probe — no key, no base, Anthropic's own base — sends
+	// nothing and carries neither field.
+	reqs = nil
+	skipIn := "nokey\tgateway\thttps://gw-none.example\t\t\n" +
+		"nobase\tgateway\t\t\tk\n" +
+		"native\tgateway\thttps://api.anthropic.com\t\tk\n"
+	sout, _, scode := run(t, nil, skipIn)
+	if scode != 0 {
+		t.Fatalf("skipped probes exit %d", scode)
+	}
+	if len(reqs) != 0 {
+		t.Fatalf("a skipped probe sent %v", reqs)
+	}
+	for _, line := range []string{"sign-in refused", "gateway answered", "not reachable"} {
+		if strings.Contains(sout, line) {
+			t.Errorf("a skipped probe earned %q:\n%s", line, sout)
+		}
+	}
+	sjson, _, _ := run(t, []string{"--json"}, skipIn)
+	var skipped struct {
+		Profiles []map[string]json.RawMessage `json:"profiles"`
+	}
+	if err := json.Unmarshal([]byte(sjson), &skipped); err != nil {
+		t.Fatalf("%v: %s", err, sjson)
+	}
+	if len(skipped.Profiles) != 3 {
+		t.Fatalf("skipped rows %d: %s", len(skipped.Profiles), sjson)
+	}
+	for _, row := range skipped.Profiles {
+		for _, key := range []string{"checked", "gateway_probe_error"} {
+			if _, ok := row[key]; ok {
+				t.Errorf("%s carries %q with no probe: %s", row["profile"], key, sjson)
+			}
+		}
+	}
+
+	// A receipt store the run cannot read keeps its own refusal and exit,
+	// beside the 5xx verdict rather than hidden by it.
+	bad := t.TempDir()
+	t.Setenv("XDG_STATE_HOME", bad)
+	if err := os.MkdirAll(filepath.Join(bad, "ccmorph"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(bad, "ccmorph", "usage"), []byte("not a directory"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	broken := "gw500\tgateway\thttps://gw-500.example\t\tsk-500\n"
+	bout, _, bcode := run(t, nil, broken)
+	if bcode != 1 {
+		t.Fatalf("an unreadable store beside a 500 exited %d: %s", bcode, bout)
+	}
+	if !strings.Contains(bout, "  gateway answered 500 — check it: ccmorph doctor gw500\n") ||
+		!strings.Contains(bout, "usage store not readable") {
+		t.Fatalf("the two failures did not both report:\n%s", bout)
+	}
+	bjson, _, jcode := run(t, []string{"--json"}, broken)
+	if jcode != 1 {
+		t.Fatalf("json unreadable store exit %d", jcode)
+	}
+	var bdoc struct {
+		Profiles []struct {
+			Error             string    `json:"error"`
+			Checked           *bool     `json:"checked"`
+			GatewayProbeError *probeErr `json:"gateway_probe_error"`
+		} `json:"profiles"`
+	}
+	if err := json.Unmarshal([]byte(bjson), &bdoc); err != nil {
+		t.Fatalf("%v: %s", err, bjson)
+	}
+	if len(bdoc.Profiles) != 1 || !strings.Contains(bdoc.Profiles[0].Error, "usage store not readable") ||
+		bdoc.Profiles[0].Checked == nil || *bdoc.Profiles[0].Checked ||
+		bdoc.Profiles[0].GatewayProbeError == nil || bdoc.Profiles[0].GatewayProbeError.Status != 500 {
+		t.Fatalf("the receipt-store error and the 5xx verdict did not both survive: %s", bjson)
 	}
 }
 
