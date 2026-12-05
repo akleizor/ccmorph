@@ -2,6 +2,7 @@
 import io
 import json
 import os
+import stat
 import subprocess
 import threading
 import time
@@ -7458,3 +7459,1095 @@ def test_no_kill_stub_forgets_the_core_probe():
         "process table), so an os.kill stub no longer witnesses \"gone\". "
         "Fix: stub m.probe too, as _orphan_host's probe stub does — a lambda "
         "over the test's own state.")
+
+
+# ---------------------------------------------------------------------------
+# --check-bypass: the child-side witness. A host may start with every
+# right argument while its project threads are still held to auto and asked on
+# every tool -- the launch-argument tests above prove the hand-off, not the
+# verdict. These tests read the other side: the child's own kernel environment,
+# its own debug and transcript bytes, and the window rules that refuse to let a
+# stale, borrowed or missing observation pass as "fixed".
+# ---------------------------------------------------------------------------
+
+BYPASS_MODE_LINE = "ctx.mode=bypassPermissions\n"
+BYPASS_INIT_LINE = '{"type":"system","subtype":"init","permissionMode":"bypassPermissions"}\n'
+AUTO_INIT_LINE = '{"type":"system","subtype":"init","permissionMode":"auto"}\n'
+DECISION_LINE = "[Stall] tool_dispatch_start tool=Bash permissionDecisionMs={}\n"
+
+
+class _BypassWorld:
+    """A scripted live bridge for the --check-bypass tests: a ps table the test
+    edits mid-window, kernel argv / environment / start marks answering per pid,
+    scratch LOGS and child-logs trees, and a clock whose sleeps run the queued
+    mid-window events. No real Claude runs and no real process is read, and the
+    operator's proxy environment is never consulted: every environment a child
+    has names itself in the test (kind 3: env is a tool)."""
+
+    def __init__(self, monkeypatch, m, tmp_path):
+        import sys
+        self.m, self.sys = m, sys
+        self.logs = m.LOGS                       # the state_dir fixture redirected it
+        self.logs.mkdir(parents=True, exist_ok=True)
+        self.child_logs = tmp_path / "child-logs"
+        self.child_logs.mkdir(exist_ok=True)     # tests may run several worlds in one home
+        monkeypatch.setattr(m, "CHILD_LOGS", self.child_logs)
+        self.claude = tmp_path / "claude"        # a real file: an npm child proves dev/ino
+        self.claude.write_text("#!/bin/sh\n")
+        self.claude.chmod(0o755)
+        monkeypatch.setattr(m.shutil, "which",
+                            lambda name, *a, **kw: str(self.claude) if name == "claude" else None)
+        self.folder = str(tmp_path / "proj")
+        os.makedirs(self.folder, exist_ok=True)
+        self.stem = m.Host(self.folder, "gw").debugfile.stem
+        self.table, self.argvk, self.envs, self.starts = {}, {}, {}, {}
+        self.unreadable = False
+        self.written = set()                     # paths the TEST itself wrote (read-only guard)
+        self._next = iter(range(3000, 10000))
+        self.clock = [0.0]
+        self.effects, self.looks = {}, [0]
+
+        def process_table():
+            if self.unreadable:
+                return None
+            return [m.PsRow(" ".join(a), pid) for pid, a in sorted(self.table.items())] or []
+
+        def sleep(seconds):
+            self.clock[0] += seconds
+            self.looks[0] += 1
+            for fn in self.effects.pop(self.looks[0], ()):
+                fn()
+
+        monkeypatch.setattr(m, "process_table", process_table)
+        monkeypatch.setattr(m, "proc_argv",
+                            lambda pid: list(self.argvk[pid]) if pid in self.argvk else None)
+        monkeypatch.setattr(m, "proc_started", lambda pid: self.starts.get(pid))
+        monkeypatch.setattr(m, "proc_env",
+                            lambda pid: list(self.envs[pid]) if pid in self.envs else None)
+        monkeypatch.setattr(m, "time", _ScriptedTime(time, self.clock, sleep))
+
+    def add_row(self, argv, kernel=True):
+        """One ps row; `kernel` is its argv as the kernel keeps it (None: the
+        pid's argv reads as unreadable, as a reaped or another user's does)."""
+        pid = next(self._next)
+        self.table[pid] = list(argv)
+        if kernel is True:
+            self.argvk[pid] = list(argv)
+        elif kernel is not None:
+            self.argvk[pid] = list(kernel)
+        return pid
+
+    def parent_row(self):
+        return self.add_row([str(self.claude), "remote-control",
+                             "--session-id", "session_01PARENT",
+                             f"--debug-file={self.logs / (self.stem + '.debug.log')}"])
+
+    def wrapper_row(self):
+        return self.add_row(["/usr/bin/script", "-q", "/dev/null",
+                             str(self.m.HERE / "ccmorph-rc"), "gw", "--",
+                             "--permission-mode=bypassPermissions"])
+
+    def debug_path(self, sid, stem=None):
+        return self.logs / f"{stem or self.stem}-{sid}.log"
+
+    def transcript_path(self, sid):
+        return self.logs / f"bridge-transcript-{sid}.jsonl"
+
+    def child(self, sid, env=None, native=True, debug=None, readable_env=True):
+        """One live project thread: its row and kernel argv (native claude, or
+        node running this claude as an npm install), its own environment (the
+        bridge proxy by default) and its start mark. Returns the pid."""
+        argv = [str(self.claude)] if native else ["/usr/bin/node", str(self.claude)]
+        argv += ["project", "--sdk-url", "wss://bridge/1", "--session-id", sid,
+                 f"--debug-file={debug or self.debug_path(sid)}"]
+        pid = self.add_row(argv)
+        if readable_env:
+            self.envs[pid] = (list(env) if env is not None else
+                              ["HOME=/home/t", "PATH=/usr/bin",
+                               "HTTPS_PROXY=http://127.0.0.1:8899"])
+        self.starts[pid] = f"start-{pid}"
+        return pid
+
+    def write(self, path, *chunks):
+        path.parent.mkdir(parents=True, exist_ok=True)
+        self.written.add(path)
+        with open(path, "a") as fh:
+            for c in chunks:
+                fh.write(c)
+
+    def before(self, look, fn):
+        self.effects.setdefault(look, []).append(fn)
+
+    def cfg(self, *folders, permission="bypassPermissions"):
+        lines = ["route=gw"]
+        if permission:
+            lines.append(f"permission={permission}")
+        lines.extend(folders or (self.folder,))
+        return "\n".join(lines) + "\n"
+
+
+def _bypass_pass(world, sid, at, ms=12, out=None, **kw):
+    """A thread joining at look `at` and leaving the usual passing evidence:
+    its own mode line and one decision sample in its debug, the structured
+    init in its transcript. `out` keeps {"pid": ...} for the test to name."""
+    def join():
+        pid = world.child(sid, **kw)
+        if out is not None:
+            out["pid"] = pid
+        world.write(world.debug_path(sid), BYPASS_MODE_LINE, DECISION_LINE.format(ms))
+        world.write(world.transcript_path(sid), BYPASS_INIT_LINE)
+    world.before(at, join)
+
+
+def test_bypass_child_env_reader_reads_the_environment_the_kernel_itself_keeps():
+    """#1200: the held-to-auto flag and the proxy sit in the CHILD's own
+    environment; host-side files never prove it. proc_env() asks the kernel
+    (/proc/<pid>/environ, KERN_PROCARGS2 on macOS) and a canary in that
+    environment never comes back out."""
+    import subprocess
+    import sys
+    m = load()
+    if sys.platform not in ("linux", "darwin"):
+        pytest.skip("the kernel environment reader has no answer off Linux/macOS")
+    # The child signals on this pipe only from code that runs after exec:
+    # /proc/<pid>/environ of a forked-but-not-yet-exec'd process answers with
+    # the PARENT's (empty here) environment, and under load that window is
+    # long enough to have flaked this test on a busy box. Reading the byte
+    # first makes "exec'd" a kernel-guaranteed fact before the reader asks.
+    read_fd, write_fd = os.pipe()
+    p = subprocess.Popen([sys.executable, "-c",
+                          "import os, time\n"
+                          f"os.write({write_fd}, b'r')\n"
+                          "time.sleep(30)"],
+                         env={"PATH": "/usr/bin:/bin",
+                              "HTTPS_PROXY": "http://127.0.0.1:8899",
+                              "CANARY": "secret-canary-value"},
+                         pass_fds=(write_fd,), start_new_session=True)
+    try:
+        os.close(write_fd)                    # only the child holds a writer now
+        try:
+            assert os.read(read_fd, 1) == b"r", "the child never reached its own code"
+        finally:
+            os.close(read_fd)
+        if sys.platform == "linux":
+            entries = m.proc_env(p.pid)           # NUL-separated NAME=VALUE, kept whole
+            assert entries is not None and "HTTPS_PROXY=http://127.0.0.1:8899" in entries
+        got = m.child_bypass_env(p.pid)
+        assert got == {"proxy": True, "held_to_auto": False}
+        assert "secret-canary-value" not in repr(got)     # presence and nothing else
+    finally:
+        p.kill()
+        p.wait()
+    assert m.proc_env(p.pid) is None              # reaped: no environment to ask
+    assert m.child_bypass_env(p.pid) is None      # unreadable is unverified, never empty-passed
+
+
+def test_bypass_child_splits_argv_from_environment_at_argc():
+    """The macOS reader must take bytes after the argc arguments as the
+    environment (KERN_PROCARGS2: argc, exec path, NUL padding, argv, env) and
+    never earlier bytes: an argument that itself spells `KEY=value` is still
+    only an argument, and `ps e` text is no environment at all. Fewer than argc
+    whole arguments means no trustworthy boundary -- the whole read fails."""
+    import sys
+    m = load()
+    argc = (3).to_bytes(4, sys.byteorder)
+    body = (b"/usr/local/bin/node\0\0\0\0"
+            + b"node\0CLAUDE_CODE_BRIDGE_CHILD_HELD_TO_AUTO=1\0/a b/cli.js\0"
+            + b"HOME=/Users/me\0HTTPS_PROXY=http://127.0.0.1:9\0")
+    buf = argc + body
+    assert m.procargs2_argv(buf) == ["node", "CLAUDE_CODE_BRIDGE_CHILD_HELD_TO_AUTO=1",
+                                     "/a b/cli.js"]
+    assert m.procargs2_env(buf) == ["HOME=/Users/me", "HTTPS_PROXY=http://127.0.0.1:9"]
+    assert m.procargs2_env(argc + b"/usr/local/bin/node\0\0node\0HTTPS_PROXY=x") is None
+    assert m.procargs2_env((4).to_bytes(4, sys.byteorder)
+                           + b"/x\0\0node\0a\0b\0c\0NOEQUALS\0") is None    # not an entry
+    assert m.procargs2_env(b"") is None
+
+
+def test_bypass_child_splits_argv_from_environment_on_darwin(monkeypatch):
+    """The same buffer through the platform switch: proc_env() and
+    child_bypass_env() read the env section, so a HELD_TO_AUTO decoy sitting in
+    argv cannot hold the verdict while the real proxy entry passes it."""
+    import sys
+    m = load()
+    argc = (3).to_bytes(4, sys.byteorder)
+    buf = (argc + b"/usr/local/bin/node\0\0\0\0"
+           + b"node\0CLAUDE_CODE_BRIDGE_CHILD_HELD_TO_AUTO=1\0cli.js\0"
+           + b"HOME=/Users/me\0HTTPS_PROXY=http://127.0.0.1:9\0")
+    monkeypatch.setattr(m.sys, "platform", "darwin")
+    monkeypatch.setattr(m, "darwin_procargs", lambda pid: buf if pid == 42 else None)
+    assert m.proc_env(42) == ["HOME=/Users/me", "HTTPS_PROXY=http://127.0.0.1:9"]
+    assert m.child_bypass_env(42) == {"proxy": True, "held_to_auto": False}
+    assert m.proc_env(43) is None
+
+
+def test_bypass_child_env_keeps_only_presence_never_values(monkeypatch):
+    """Only two facts survive a child environment read, as booleans: HTTPS_PROXY
+    nonempty (an empty value is no proxy), and HELD_TO_AUTO present (an entry
+    with an empty value holds to auto just the same). Nothing else, no value,
+    ever leaves the function."""
+    m = load()
+    envs = {
+        1: ["PATH=/usr/bin", "HTTPS_PROXY=http://user:CANARY@127.0.0.1:9"],
+        2: ["PATH=/usr/bin", "HTTPS_PROXY="],                    # empty: not through the bridge
+        3: ["PATH=/usr/bin", "HTTPS_PROXY=http://127.0.0.1:9",
+            "CLAUDE_CODE_BRIDGE_CHILD_HELD_TO_AUTO="],           # empty value, still held
+        4: ["PATH=/usr/bin"],                                    # no proxy at all
+    }
+    monkeypatch.setattr(m, "proc_env", lambda pid: list(envs[pid]) if pid in envs else None)
+    assert m.child_bypass_env(1) == {"proxy": True, "held_to_auto": False}
+    assert m.child_bypass_env(2) == {"proxy": False, "held_to_auto": False}
+    assert m.child_bypass_env(3) == {"proxy": True, "held_to_auto": True}
+    assert m.child_bypass_env(4) == {"proxy": False, "held_to_auto": False}
+    assert m.child_bypass_env(5) is None                         # unreadable: unverified
+    assert "CANARY" not in repr(m.child_bypass_env(1))
+
+
+def test_bypass_child_binds_to_its_own_debug_operand(tmp_path, monkeypatch):
+    """The row that proves a project thread: claude itself (native, or node
+    running the npm cli.js by dev/ino) carrying --sdk-url beside --session-id
+    AND a --debug-file operand that is an exact <host-stem>-<id>.log under LOGS
+    whose id is the row's own session -- reconciled through record_session/
+    same_session, so cse_ and session_ spellings of one conversation match
+    while substrings do not. Kernel argv decides: an operand with a space in
+    its path is whole in argv and unsplittable from ps's joined text."""
+    m = load()
+    world = _BypassWorld(monkeypatch, m, tmp_path)
+    spaced = str(tmp_path / "a b")               # a host folder whose log path holds a space
+    os.makedirs(spaced)
+    spaced_stem = m.Host(spaced, "gw").debugfile.stem
+    stems = {world.stem: [world.folder], spaced_stem: [spaced]}
+    claude = (str(world.claude), str(world.claude))
+    fresh = world.child("cse_01NEW")
+    old = world.child("session_01OLD")
+    npm = world.child("cse_01NPM", native=False)
+    sp = world.child("cse_01SPACED", debug=world.debug_path("cse_01SPACED", stem=spaced_stem))
+    got = m.session_child(world.m.PsRow(" ".join(world.table[fresh]), fresh), stems, claude, ())
+    assert got == {"pid": fresh, "sid": "cse_01NEW", "body": "01NEW",
+                   "debug": world.debug_path("cse_01NEW"), "folder": world.folder,
+                   "ambiguous": False}
+    for pid, sid, body in ((old, "session_01OLD", "01OLD"), (npm, "cse_01NPM", "01NPM")):
+        row = m.PsRow(" ".join(world.table[pid]), pid)
+        assert m.session_child(row, stems, claude, ())[
+            "folder"] == world.folder and m.session_child(row, stems, claude, ())["body"] == body
+    spaced_row = m.PsRow(" ".join(world.table[sp]), sp)
+    assert m.session_child(spaced_row, stems, claude, ())["folder"] == spaced
+    # ps's joined text alone proves nothing: an operand whose path holds a
+    # space cannot be bounded, and an unreadable kernel argv is unverified.
+    texty = world.add_row([str(world.claude), "project", "--sdk-url", "wss://b/2",
+                           "--session-id", "cse_01TEXT",
+                           f"--debug-file={world.debug_path('cse_01TEXT')}"], kernel=None)
+    assert m.session_child(m.PsRow(" ".join(world.table[texty]), texty), stems, claude, ()) is None
+    assert m.session_child(m.PsRow(" ".join(world.table[fresh]), None), stems, claude, ()) is None
+
+
+def test_bypass_child_rejects_wrong_host_parent_edge_and_lookalike(tmp_path, monkeypatch):
+    """None -- not a guess -- for everything else: the parent host's own
+    `claude remote-control` line (with --sdk-url too), the pty wrapper, the
+    edge-shaped row, a shell carrying a child's flags as arguments, an operand
+    under another host's stem, outside LOGS, recording a different conversation,
+    a rotated .log.1, a stem that is only the prefix of the operand's stem
+    (credited to the exact host alone), and the one stem two hosts share."""
+    m = load()
+    world = _BypassWorld(monkeypatch, m, tmp_path)
+    stems = {world.stem: [world.folder], "x.debug": ["one"], "x.debug-old.debug": ["two"]}
+    claude = (str(world.claude), str(world.claude))
+
+    def row(argv, kernel=True):
+        pid = world.add_row(argv, kernel=kernel)
+        return m.PsRow(" ".join(argv), pid)
+
+    no_sdk = row([str(world.claude), "remote-control", "--session-id", "session_01P",
+                  f"--debug-file={world.debug_path('cse_01P')}"])
+    assert m.session_child(no_sdk, stems, claude, ()) is None       # a host, not a child
+    host_with_sdk = row([str(world.claude), "remote-control", "--session-id", "session_01P",
+                         "--sdk-url", "wss://bridge/1",
+                         f"--debug-file={world.logs / (world.stem + '.debug.log')}"])
+    assert m.session_child(host_with_sdk, stems, claude, ()) is None  # its own debug file
+    assert m.session_child(row(["/usr/bin/script", "-q", "/dev/null",
+                                str(m.HERE / "ccmorph-rc"), "gw", "--",
+                                "--session-id", "cse_01W", "--sdk-url", "wss://b/1"]),
+                           stems, claude, ()) is None               # the pty wrapper/edge
+    assert m.session_child(row(["/bin/sh", "-c", "sleep", "--session-id", "cse_01L",
+                                "--sdk-url", "wss://b/1",
+                                f"--debug-file={world.debug_path('cse_01L')}"]),
+                           stems, claude, ()) is None               # flags as another command's arguments
+    assert m.session_child(row([str(world.claude), "project", "--sdk-url", "wss://b/1",
+                                "--session-id", "cse_01W",
+                                f"--debug-file={world.logs / 'other-host.debug-cse_01W.log'}"]),
+                           stems, claude, ()) is None               # no configured host
+    assert m.session_child(row([str(world.claude), "project", "--sdk-url", "wss://b/1",
+                                "--session-id", "cse_01C",
+                                f"--debug-file={world.child_logs / (world.stem + '-cse_01C.log')}"]),
+                           stems, claude, ()) is None               # operand outside LOGS
+    assert m.session_child(row([str(world.claude), "project", "--sdk-url", "wss://b/1",
+                                "--session-id", "cse_01A",
+                                f"--debug-file={world.debug_path('cse_01OTHER')}"]),
+                           stems, claude, ()) is None               # a different conversation
+    assert m.session_child(row([str(world.claude), "project", "--sdk-url", "wss://b/1",
+                                "--session-id", "cse_01R",
+                                f"--debug-file={world.debug_path('cse_01R')}.1"]),
+                           stems, claude, ()) is None               # the rotated copy
+    exact = m.session_child(row([str(world.claude), "project", "--sdk-url", "wss://b/1",
+                                 "--session-id", "cse_01Z",
+                                 f"--debug-file={world.logs / 'x.debug-old.debug-cse_01Z.log'}"]),
+                            stems, claude, ())
+    # the longer stem's own child: credited to that host exactly, never shared
+    # with the host whose stem merely starts it (a prefix match said "both")
+    assert exact and not exact["ambiguous"] and exact["folder"] == "two"
+    amb = m.session_child(row([str(world.claude), "project", "--sdk-url", "wss://b/1",
+                               "--session-id", "cse_01Z",
+                               f"--debug-file={world.logs / (world.stem + '-cse_01Z.log')}"]),
+                          {world.stem: ["one", "two"]}, claude, ())
+    assert amb and amb["ambiguous"] and amb["folder"] is None       # one stem, two hosts
+
+
+def test_check_bypass_passes_a_new_and_a_reopened_thread(tmp_path, monkeypatch):
+    """The issue's own procedure: a NEW project thread and a REOPENED existing
+    one, both proving bypass from their own fresh bytes inside the window --
+    and the reopened thread's STALE records (an old auto-mode line included)
+    can neither pass nor fail it. Zero exit only with both IDs and --expect-new
+    satisfied by a session that was not there at entry."""
+    m = load()
+    world = _BypassWorld(monkeypatch, m, tmp_path)
+    world.parent_row()
+    world.wrapper_row()
+    world.write(world.debug_path("cse_01OLD"), "ctx.mode=auto\n", DECISION_LINE.format(5))
+    world.write(world.transcript_path("cse_01OLD"), AUTO_INIT_LINE)
+    new = {}
+    _bypass_pass(world, "cse_01NEW", at=1, out=new)
+
+    def reopen():
+        world.child("cse_01OLD")
+        world.write(world.debug_path("cse_01OLD"), BYPASS_MODE_LINE, DECISION_LINE.format(99))
+    world.before(2, reopen)
+    rc, lines = m.check_bypass(world.cfg(), expect_new=True,
+                               expect_ids=("session_01OLD",), seconds=3)
+    text = "\n".join(lines)
+    assert rc == 0, text
+    assert "child 01NEW" in text and "child 01OLD" in text and "all pass" in text
+    # a resumed id appending to an old log is read from the window's mark, not
+    # from the file's start: the stale auto line never reached the verdict.
+    assert "auto" not in text
+
+
+def test_check_bypass_requires_the_bypass_opt_in_and_a_host(tmp_path):
+    """The check verifies the opt-in, it never grants or infers one: no
+    permission line, another mode, or a config hosting no folders reaches a
+    window at all."""
+    m = load()
+    rc, lines = m.check_bypass(f"route=gw\n{tmp_path}\n")
+    assert rc == 1 and "opt into" in " ".join(lines)
+    rc, lines = m.check_bypass(f"route=gw\npermission=auto\n{tmp_path}\n")
+    assert rc == 1 and "opt into" in " ".join(lines)
+    rc, lines = m.check_bypass("route=gw\npermission=bypassPermissions\n")
+    assert rc == 1 and "hosts no folders" in " ".join(lines)
+    rc, lines = m.check_bypass(f"route=gw\npermission=bypassPermissions\n{tmp_path}\n",
+                               expect_ids=("_",))
+    assert rc == 1 and "names no conversation" in " ".join(lines)
+
+
+def test_check_bypass_without_fresh_evidence_is_not_a_pass(tmp_path, monkeypatch):
+    """A live, correctly-env'd child that does NOTHING in the window fails:
+    no fresh mode evidence and no decision is "not observed", never "fine".
+    (The procedure says: exercise a tool in every child or call it incomplete.)"""
+    m = load()
+    world = _BypassWorld(monkeypatch, m, tmp_path)
+    world.parent_row()
+    world.child("cse_01SLEEP")                       # live at entry, quiet all window
+    world.write(world.debug_path("cse_01SLEEP"), BYPASS_MODE_LINE, DECISION_LINE.format(1))
+    world.write(world.transcript_path("cse_01SLEEP"), BYPASS_INIT_LINE)
+    rc, lines = m.check_bypass(world.cfg(), seconds=3)
+    text = "\n".join(lines)
+    assert rc == 1, text
+    assert "no fresh runtime mode evidence" in text
+    assert "no tool permission decision was observed" in text
+    assert "all pass" not in text
+
+
+@pytest.mark.parametrize("ms", ["0", "99"])
+def test_check_bypass_decision_under_100_ms_passes(tmp_path, monkeypatch, ms):
+    m = load()
+    world = _BypassWorld(monkeypatch, m, tmp_path)
+    _bypass_pass(world, "cse_01A", at=1, ms=ms)
+    rc, lines = m.check_bypass(world.cfg(), seconds=3)
+    assert rc == 0, "\n".join(lines)
+
+
+@pytest.mark.parametrize("ms", ["100", "100.5", "250"])
+def test_check_bypass_a_decision_at_or_over_100_ms_fails(tmp_path, monkeypatch, ms):
+    """Strictly under: 99.x passes, 100 does not, and one slow sample among
+    fast ones still fails -- the whole point is that bypass never stalls."""
+    m = load()
+    world = _BypassWorld(monkeypatch, m, tmp_path)
+
+    def join():
+        world.child("cse_01A")
+        world.write(world.debug_path("cse_01A"), BYPASS_MODE_LINE,
+                    DECISION_LINE.format(12), DECISION_LINE.format(99),
+                    DECISION_LINE.format(ms))
+        world.write(world.transcript_path("cse_01A"), BYPASS_INIT_LINE)
+    world.before(1, join)
+    rc, lines = m.check_bypass(world.cfg(), seconds=3)
+    text = "\n".join(lines)
+    assert rc == 1 and "100 ms or more" in text, text
+
+
+@pytest.mark.parametrize("bad", [
+    "[Stall] tool_dispatch_start tool=Bash\n",          # telemetry without the value
+    DECISION_LINE.format("-5"),
+    DECISION_LINE.format("abc"),
+    DECISION_LINE.format("nan"),
+    DECISION_LINE.format("inf"),
+    DECISION_LINE.format("1e999"),
+])
+def test_check_bypass_missing_or_malformed_decision_fails(tmp_path, monkeypatch, bad):
+    """A malformed sample is a failed read, not a fast decision; and a child
+    whose only dispatch line carries no value has no valid sample at all."""
+    m = load()
+    world = _BypassWorld(monkeypatch, m, tmp_path)
+
+    def join():
+        world.child("cse_01A")
+        world.write(world.debug_path("cse_01A"), BYPASS_MODE_LINE, bad)
+        world.write(world.transcript_path("cse_01A"), BYPASS_INIT_LINE)
+    world.before(1, join)
+    rc, lines = m.check_bypass(world.cfg(), seconds=3)
+    text = "\n".join(lines)
+    assert rc == 1 and "missing or malformed" in text, text
+
+
+@pytest.mark.parametrize("prompt", [
+    '{"type":"permission_prompt","tool":"Bash"}\n',
+    '{"type":"user","kind":"permission_prompt"}\n',
+    '{"type":"assistant","notificationType":"permission_prompt"}\n',
+    '{"type":"control_request","request":{"subtype":"can_use_tool"}}\n',
+    '{"type":"control_request","subtype":"can_use_tool"}\n',
+])
+def test_check_bypass_permission_prompt_fails_even_with_bypass_evidence(
+        tmp_path, monkeypatch, prompt):
+    """Any real prompt event in the window fails the whole check even when the
+    same child proves bypass mode and fast decisions everywhere else -- this is
+    exactly the #1200 symptom, and it must outrank a passing-looking record."""
+    m = load()
+    world = _BypassWorld(monkeypatch, m, tmp_path)
+
+    def join():
+        world.child("cse_01A")
+        world.write(world.debug_path("cse_01A"), BYPASS_MODE_LINE, DECISION_LINE.format(7))
+        world.write(world.transcript_path("cse_01A"), BYPASS_INIT_LINE, prompt)
+    world.before(1, join)
+    rc, lines = m.check_bypass(world.cfg(), seconds=3)
+    text = "\n".join(lines)
+    assert rc == 1 and "permission prompt was seen" in text, text
+    assert "all pass" not in text
+
+
+def test_check_bypass_prompt_without_a_later_decision_still_fails(tmp_path, monkeypatch):
+    m = load()
+    world = _BypassWorld(monkeypatch, m, tmp_path)
+
+    def join():
+        world.child("cse_01A")
+        world.write(world.debug_path("cse_01A"), BYPASS_MODE_LINE)
+        world.write(world.transcript_path("cse_01A"), BYPASS_INIT_LINE,
+                    '{"type":"permission_prompt"}\n')
+    world.before(1, join)
+    rc, lines = m.check_bypass(world.cfg(), seconds=3)
+    text = "\n".join(lines)
+    assert rc == 1 and "permission prompt was seen" in text
+    assert "no tool permission decision was observed" in text
+
+
+def test_check_bypass_prompt_in_a_second_child_fails_the_window(tmp_path, monkeypatch):
+    """All selected children share one verdict: a clean first child is not a
+    report, while a sibling it did not look at got asked."""
+    m = load()
+    world = _BypassWorld(monkeypatch, m, tmp_path)
+    _bypass_pass(world, "cse_01GOOD", at=1)
+
+    def bad_join():
+        world.child("cse_01BAD")
+        world.write(world.debug_path("cse_01BAD"), BYPASS_MODE_LINE, DECISION_LINE.format(3))
+        world.write(world.transcript_path("cse_01BAD"), BYPASS_INIT_LINE,
+                    '{"type":"permission_prompt"}\n')
+    world.before(1, bad_join)
+    rc, lines = m.check_bypass(world.cfg(), seconds=3)
+    text = "\n".join(lines)
+    assert rc == 1, text
+    assert "child 01GOOD" in text and "PASS" in text
+    assert "child 01BAD" in text and "permission prompt was seen" in text
+    assert "all pass" not in text
+
+
+def test_check_bypass_ordinary_text_is_not_an_event(tmp_path, monkeypatch):
+    """Conversation body text is not telemetry: a user message containing the
+    word permission_prompt or a permissionMode spelling stays a body; only
+    structured events (type/kind/notificationType, control_request
+    can_use_tool, system init/status permissionMode) answer."""
+    m = load()
+    world = _BypassWorld(monkeypatch, m, tmp_path)
+
+    def join():
+        world.child("cse_01A")
+        world.write(world.debug_path("cse_01A"), BYPASS_MODE_LINE, DECISION_LINE.format(2),
+                    'note: the user wrote "permission_prompt" about it\n')
+        world.write(world.transcript_path("cse_01A"), BYPASS_INIT_LINE,
+                    '{"type":"user","message":{"content":"say permission_prompt now"}}\n',
+                    '{"type":"assistant","message":"I kept permissionMode auto, ha"}}\n')
+    world.before(1, join)
+    rc, lines = m.check_bypass(world.cfg(), seconds=3)
+    assert rc == 0, "\n".join(lines)
+
+
+@pytest.mark.parametrize("kind", ["stale", "sibling", "parent-line", "rotated",
+                                  "truncated", "log1"])
+def test_check_bypass_old_or_borrowed_evidence_never_passes(tmp_path, monkeypatch, kind):
+    """Neither a host/sibling line nor a stale record can supply success, and
+    evidence that changed identity mid-window is a failed read, not a fresh
+    one: pre-window bytes, another session's files, the host's own debug line,
+    a replaced transcript, a truncated debug, and the .log.1 rotation copy all
+    fail the same way -- closed."""
+    m = load()
+    world = _BypassWorld(monkeypatch, m, tmp_path)
+    if kind == "stale":
+        world.write(world.debug_path("cse_01A"), BYPASS_MODE_LINE, DECISION_LINE.format(1))
+        world.write(world.transcript_path("cse_01A"), BYPASS_INIT_LINE)
+        world.before(1, lambda: world.child("cse_01A"))
+    elif kind == "sibling":
+        world.before(1, lambda: world.child("cse_01A"))
+        world.before(1, lambda: world.write(
+            world.debug_path("cse_01B"), BYPASS_MODE_LINE, DECISION_LINE.format(1)))
+        world.before(1, lambda: world.write(world.transcript_path("cse_01B"), BYPASS_INIT_LINE))
+    elif kind == "parent-line":
+        world.before(1, lambda: world.child("cse_01A"))
+        world.before(1, lambda: world.write(
+            world.logs / (world.stem + ".debug.log"), BYPASS_MODE_LINE, DECISION_LINE.format(1)))
+    elif kind == "rotated":
+        _bypass_pass(world, "cse_01A", at=1)
+
+        def rotate():
+            p = world.transcript_path("cse_01A")
+            tmp = p.with_suffix(".swap")
+            tmp.write_text(BYPASS_INIT_LINE)
+            os.replace(tmp, p)
+        world.before(2, rotate)
+    elif kind == "truncated":
+        _bypass_pass(world, "cse_01A", at=1)
+        world.before(2, lambda: os.truncate(world.debug_path("cse_01A"), 0))
+    elif kind == "log1":
+        world.before(1, lambda: world.child("cse_01A"))
+        world.before(1, lambda: world.write(
+            world.logs / (world.debug_path("cse_01A").name + ".1"),
+            BYPASS_MODE_LINE, DECISION_LINE.format(1)))
+    rc, lines = m.check_bypass(world.cfg(), seconds=3)
+    text = "\n".join(lines)
+    assert rc == 1, text
+    if kind in ("stale", "sibling", "parent-line", "log1"):
+        assert "no fresh runtime mode evidence" in text, text
+    elif kind == "rotated":
+        assert "rotated or replaced" in text, text
+    else:
+        assert "truncated" in text, text
+    assert "all pass" not in text
+
+
+@pytest.mark.parametrize("env, reason", [
+    (["PATH=/usr/bin"], "HTTPS_PROXY is empty or absent"),          # only the parent has it
+    (["HTTPS_PROXY="], "HTTPS_PROXY is empty or absent"),            # set but empty
+    (["HTTPS_PROXY=http://127.0.0.1:9",
+      "CLAUDE_CODE_BRIDGE_CHILD_HELD_TO_AUTO="], "holds it to auto"),  # empty value, still held
+])
+def test_check_bypass_environment_must_be_the_childs_own(tmp_path, monkeypatch, env, reason):
+    """Every other byte of the story can pass -- mode, decisions, init -- and
+    the child still fails when ITS OWN environment lacks the bridge proxy or
+    carries the CLI's held-to-auto mark."""
+    m = load()
+    world = _BypassWorld(monkeypatch, m, tmp_path)
+    world.parent_row()
+    _bypass_pass(world, "cse_01A", at=1, env=env)
+    rc, lines = m.check_bypass(world.cfg(), seconds=3)
+    text = "\n".join(lines)
+    assert rc == 1 and reason in text, text
+
+
+def test_check_bypass_unreadable_environment_is_unverified(tmp_path, monkeypatch):
+    m = load()
+    world = _BypassWorld(monkeypatch, m, tmp_path)
+    _bypass_pass(world, "cse_01A", at=1, readable_env=False)
+    rc, lines = m.check_bypass(world.cfg(), seconds=3)
+    text = "\n".join(lines)
+    assert rc == 1 and "environment could not be read" in text, text
+
+
+def test_check_bypass_never_prints_what_it_read(tmp_path, monkeypatch):
+    """The proxy credential and every other environment/argv byte stay in the
+    kernel: the verdict lines carry ids, pids and fixed reasons only."""
+    m = load()
+    world = _BypassWorld(monkeypatch, m, tmp_path)
+    _bypass_pass(world, "cse_01A", at=1,
+                 env=["HTTPS_PROXY=https://user:CANARYPASS@127.0.0.1:9"])
+    rc, lines = m.check_bypass(world.cfg(), seconds=3)
+    assert rc == 0, "\n".join(lines)
+    assert "CANARYPASS" not in "\n".join(lines)
+
+
+@pytest.mark.parametrize("kind", ["unreadable-table", "empty", "disappeared",
+                                  "recycled", "duplicate"])
+def test_check_bypass_window_gaps_fail_closed(tmp_path, monkeypatch, kind):
+    """A child that passed every look can still lose the window to a process
+    state it cannot vouch for: a process table that went dark, a window with no
+    child at all, a child that vanished mid-window, a pid whose start mark
+    moved (reused number), and two rows claiming one session."""
+    m = load()
+    world = _BypassWorld(monkeypatch, m, tmp_path)
+    out = {}
+    _bypass_pass(world, "cse_01A", at=1, out=out)
+    if kind == "empty":
+        world.effects.pop(1)                      # nobody joins at all
+    elif kind == "unreadable-table":
+        world.before(2, lambda: setattr(world, "unreadable", True))
+    elif kind == "disappeared":
+        world.before(2, lambda: world.table.pop(out["pid"]))
+    elif kind == "recycled":
+        world.before(2, lambda: world.starts.update({out["pid"]: "start-reused"}))
+    elif kind == "duplicate":
+        def twin():
+            world.child("session_01A", debug=world.debug_path("cse_01A"))
+        world.before(2, twin)
+    rc, lines = m.check_bypass(world.cfg(), seconds=3)
+    text = "\n".join(lines)
+    assert rc == 1, text
+    assert "all pass" not in text
+    want = {"unreadable-table": "process table could not be read",
+            "empty": "no project session child was seen",
+            "disappeared": "disappeared mid-window",
+            "recycled": "pid started again",
+            "duplicate": "more than one child"}[kind]
+    assert want in text, text
+
+
+@pytest.mark.skipif(os.geteuid() == 0, reason="root lists a mode-000 directory")
+@pytest.mark.parametrize("kind", ["missing-logs", "unreadable-child-logs"])
+def test_check_bypass_unlistable_evidence_directory_fails_closed(tmp_path, monkeypatch, kind):
+    """A live run of the shipped CLI met this for the first time: on a home
+    where the bridge never wrote, an evidence directory cannot be listed. The
+    check reads every place a child's bytes can land, so one it cannot list
+    is an unverified window — the problem is stated and there is no "all
+    pass" even for a child every other look passed (INTENT 8)."""
+    m = load()
+    world = _BypassWorld(monkeypatch, m, tmp_path)
+    _bypass_pass(world, "cse_01A", at=1)
+    if kind == "missing-logs":
+        monkeypatch.setattr(m, "LOGS", tmp_path / "never-made")
+        want = "never-made: the log directory could not be listed"
+        rc, lines = m.check_bypass(world.cfg(), seconds=3)
+    else:
+        dark = tmp_path / "dark-logs"
+        dark.mkdir()
+        dark.chmod(0)
+        monkeypatch.setattr(m, "CHILD_LOGS", dark)
+        want = "dark-logs: the log directory could not be listed"
+        try:
+            rc, lines = m.check_bypass(world.cfg(), seconds=3)
+        finally:
+            dark.chmod(0o755)
+    text = "\n".join(lines)
+    assert rc == 1, text
+    assert want in text, text
+    assert "all pass" not in text
+
+
+def test_check_bypass_ambiguous_child_fails(tmp_path, monkeypatch):
+    """safe_part folds a run of path-legal-but-illegal-in-a-name characters to
+    one dash, so a nested folder ("x/y") and a flat one ("x-y") share one log
+    stem; a child whose operand matches both cannot be bound to a host, and an
+    ambiguous match is unverified -- never the first host's win."""
+    m = load()
+    world = _BypassWorld(monkeypatch, m, tmp_path)
+    nested = tmp_path / "a" / "b"
+    nested.mkdir(parents=True)
+    flat = tmp_path / "a-b"
+    flat.mkdir()
+    assert m.Host(str(nested), "gw").debugfile.stem == m.Host(str(flat), "gw").debugfile.stem
+    shared = m.Host(str(flat), "gw").debugfile
+    _bypass_pass(world, "cse_01A", at=1,
+                 debug=shared.parent / f"{shared.stem}-cse_01A.log")
+    rc, lines = m.check_bypass(world.cfg(str(nested), str(flat)), seconds=3)
+    text = "\n".join(lines)
+    assert rc == 1 and "more than one host" in text, text
+    assert "all pass" not in text
+
+
+def test_check_bypass_expectations_name_what_was_promised(tmp_path, monkeypatch):
+    """--expect-new needs a passing thread that was NOT there at entry (an old
+    one passing is not new), --expect-session needs that id to pass, and a
+    met promise needs no new thread at all. Each case gets its own window:
+    freshness is the window's, and a second window must not feed on the
+    first's bytes."""
+    m = load()
+
+    def once(**kw):
+        world = _BypassWorld(monkeypatch, m, tmp_path)
+        world.write(world.debug_path("cse_01OLD"), "ctx.mode=auto\n")  # its pre-window record
+        _bypass_pass(world, "cse_01OLD", at=1)                         # it reopens and passes
+        return m.check_bypass(world.cfg(), seconds=3, **kw)
+
+    rc, lines = once(expect_new=True)
+    assert rc == 1 and "no new thread" in " ".join(lines)
+    rc, lines = once(expect_ids=("session_01GONE",))
+    assert rc == 1 and "expected session session_01GONE did not pass" in " ".join(lines)
+    rc, lines = once(expect_ids=("cse_01OLD",))
+    assert rc == 0, " ".join(lines)
+
+
+def test_check_bypass_cli_is_read_only_bounded_and_honest(tmp_path, monkeypatch, capsys):
+    """Through main(): a --config path and a CCMORPH_STATE_DIR that both hold a
+    space; zero exit for the new-plus-reopened pair; no spawn, no api, no
+    network, and nothing in the state directory changed beyond what the TEST's
+    own scripted writes changed; the bounds (1..120) and the mode exclusions
+    are usage errors; an unreadable config exits nonzero on one line."""
+    state = tmp_path / "my state"
+    state.mkdir()
+    monkeypatch.setenv("CCMORPH_STATE_DIR", str(state))
+    m = load()
+    world = _BypassWorld(monkeypatch, m, tmp_path)
+    world.parent_row()
+    world.write(world.debug_path("cse_01OLD"), "ctx.mode=auto\n")
+    _bypass_pass(world, "cse_01NEW", at=1)
+
+    def reopen():
+        world.child("cse_01OLD")
+        world.write(world.debug_path("cse_01OLD"), BYPASS_MODE_LINE, DECISION_LINE.format(42))
+    world.before(2, reopen)
+    cfg = tmp_path / "rc hosts conf"
+    cfg.write_text(world.cfg())
+
+    def boom(*a, **kw):
+        raise AssertionError(f"check-bypass reached out or spawned: {a}")
+
+    monkeypatch.setattr(m, "api", boom)
+    monkeypatch.setattr(m, "account_token", boom)
+    monkeypatch.setattr(m, "subprocess", ScriptedPopen(m.subprocess, popen=boom))
+
+    def tree():
+        out = {}
+        for p in sorted(state.rglob("*")):
+            st = p.lstat()
+            out[str(p.relative_to(state))] = (stat.S_IFMT(st.st_mode), st.st_size)
+        return out
+
+    before = tree()
+    rc = m.main(["--config", str(cfg), "--check-bypass", "--expect-new",
+                 "--expect-session", "session_01OLD", "--observe-seconds", "3"])
+    out = capsys.readouterr().out
+    assert rc == 0, out
+    assert "child 01NEW" in out and "child 01OLD" in out and "all pass" in out
+    changed = {k for k in set(before) | set(tree())
+               if before.get(k) != tree().get(k)}
+    written = set()
+    for p in world.written:
+        try:
+            written.add(str(p.relative_to(state)))
+        except ValueError:
+            pass                                   # the child-logs tree lives elsewhere
+    assert changed <= written, f"the check wrote: {sorted(changed - written)}"
+
+    for bad in (["--observe-seconds", "0"], ["--observe-seconds", "121"],
+                ["--observe-seconds", "5.5"]):
+        with pytest.raises(SystemExit) as e:
+            m.main(["--config", str(cfg), "--check-bypass"] + bad)
+        assert e.value.code == 2
+    with pytest.raises(SystemExit) as e:
+        m.main(["--config", str(cfg), "--check-bypass", "--list-sessions"])
+    assert e.value.code == 2
+    with pytest.raises(SystemExit) as e:
+        m.main(["--config", str(cfg), "--expect-new"])
+    assert e.value.code == 2
+    assert m.observe_seconds("1") == 1 and m.observe_seconds("120") == 120
+    rc = m.main(["--config", str(tmp_path / "no such config"), "--check-bypass"])
+    assert rc == 1 and "config could not be read" in capsys.readouterr().out
+
+
+def test_check_bypass_help_names_every_documented_flag(capsys):
+    """The README procedure and the CLI agree through argparse's own mouth."""
+    m = load()
+    with pytest.raises(SystemExit) as e:
+        m.main(["--help"])
+    assert e.value.code == 0
+    out = capsys.readouterr().out
+    for flag in ("--check-bypass", "--expect-new", "--expect-session", "--observe-seconds"):
+        assert flag in out, out
+
+
+def test_check_bypass_unreadable_evidence_of_a_candidate_child_fails_closed(
+        tmp_path, monkeypatch):
+    """Bytes the check cannot read are an incomplete observation, never an
+    absent file: an evidence path unreadable at entry is never re-bound from
+    zero (its OLD bytes cannot become this window's fresh evidence), and a
+    not-yet-known path whose lstat is refused names the child instead of
+    going quiet. Silence where evidence should be was the refused review's
+    fixed report off an incomplete window."""
+    m = load()
+    world = _BypassWorld(monkeypatch, m, tmp_path)
+    world.child("cse_01A")                            # live at entry, complete evidence at entry
+    world.write(world.debug_path("cse_01A"), BYPASS_MODE_LINE, DECISION_LINE.format(5))
+    world.write(world.transcript_path("cse_01A"), BYPASS_INIT_LINE)
+    target = world.debug_path("cse_01A")
+    real_stat = m.Path.stat
+
+    def stat_denied(self, **kw):
+        if self == target:
+            raise PermissionError(13, "denied", str(self))
+        return real_stat(self, **kw)
+
+    monkeypatch.setattr(m.Path, "stat", stat_denied)
+    rc, lines = m.check_bypass(world.cfg(), seconds=3)
+    text = "\n".join(lines)
+    assert rc == 1, text
+    assert "its evidence could not be read" in text, text
+    assert "all pass" not in text
+
+    world2 = _BypassWorld(monkeypatch, m, tmp_path)
+    late = [False]
+
+    def appear():
+        world2.write(world2.transcript_path("cse_01B"), BYPASS_INIT_LINE)
+        late[0] = True
+
+    world2.before(2, appear)
+
+    def join():
+        pid = world2.child("cse_01B")
+        world2.write(world2.debug_path("cse_01B"), BYPASS_MODE_LINE, DECISION_LINE.format(5))
+
+    world2.before(1, join)
+    dark = world2.transcript_path("cse_01B")
+    real_lstat = os.lstat
+
+    def lstat_denied(path, *a, **kw):
+        if late[0] and str(path) == str(dark):
+            raise PermissionError(13, "denied")
+        return real_lstat(path, *a, **kw)
+
+    monkeypatch.setattr(os, "lstat", lstat_denied)
+    rc, lines = m.check_bypass(world2.cfg(), seconds=4)
+    text = "\n".join(lines)
+    assert rc == 1, text
+    assert "its evidence could not be read" in text, text
+    assert "all pass" not in text
+
+
+def test_check_bypass_a_record_no_child_can_be_proved_for_fails_closed(tmp_path, monkeypatch):
+    """Coverage is from both sides: a thread's own record appearing inside the
+    window while no process could ever be proved for it is a named failure,
+    not an unobserved gap -- a child whose kernel identity is unreadable still
+    wrote its debug file, and the verdict metes that out. A record already
+    there at entry names a thread that closed before the window: no demand."""
+    m = load()
+    world = _BypassWorld(monkeypatch, m, tmp_path)
+    _bypass_pass(world, "cse_01A", at=1)
+    world.before(2, lambda: world.write(world.debug_path("cse_01G"),
+                                        BYPASS_MODE_LINE, DECISION_LINE.format(4)))
+    rc, lines = m.check_bypass(world.cfg(), seconds=3)
+    text = "\n".join(lines)
+    assert rc == 1 and "thread 01G" in text, text
+    assert "no child process could be proved" in text, text
+    assert "all pass" not in text
+
+    world2 = _BypassWorld(monkeypatch, m, tmp_path)
+    world2.write(world2.debug_path("cse_01DONE"), "ctx.mode=auto\n")   # closed before the window
+    _bypass_pass(world2, "cse_02A", at=1)                              # its own fresh sid
+    rc, lines = m.check_bypass(world2.cfg(), seconds=3)
+    text = "\n".join(lines)
+    assert rc == 0, text
+    assert "no child process could be proved" not in text
+
+
+def test_check_bypass_unreadable_kernel_identity_of_a_child_shaped_row_fails(
+        tmp_path, monkeypatch):
+    """A ps row whose text carries a native claude with the session child's
+    flag pair, while its kernel argv cannot be read, is a candidate child with
+    an unreadable identity: naming it fails the window. Skipping it because
+    the identity could not be read is the refused review's silent absence."""
+    m = load()
+    world = _BypassWorld(monkeypatch, m, tmp_path)
+    world.parent_row()
+    _bypass_pass(world, "cse_01A", at=1)
+
+    def ghost():
+        world.add_row([str(world.claude), "project", "--sdk-url", "wss://b/1",
+                       "--session-id", "cse_01H",
+                       f"--debug-file={world.debug_path('cse_01H')}"], kernel=None)
+
+    world.before(2, ghost)
+    rc, lines = m.check_bypass(world.cfg(), seconds=3)
+    text = "\n".join(lines)
+    assert rc == 1 and "unreadable kernel identity" in text, text
+    assert "all pass" not in text
+
+
+@pytest.mark.parametrize("variant", ["unreadable-node", "glued", "one-read", "unrelated"])
+def test_check_bypass_cli_does_not_skip_candidate_argv(tmp_path, monkeypatch, capsys, variant):
+    m = load()
+    world = _BypassWorld(monkeypatch, m, tmp_path)
+    _bypass_pass(world, "cse_01GOOD", at=1)
+    other = {}
+
+    def join():
+        if variant in ("glued", "one-read"):
+            pid = world.child("cse_01OTHER")
+            other["pid"] = pid
+            if variant == "glued":
+                argv = world.argvk[pid]
+                argv[2:6] = ["--sdk-url=wss://bridge/1", "--session-id=cse_01OTHER"]
+                world.table[pid] = argv
+            world.write(world.debug_path("cse_01OTHER"), BYPASS_MODE_LINE,
+                        DECISION_LINE.format(7 if variant == "one-read" else 100))
+        else:
+            launcher = "/usr/bin/node" if variant == "unreadable-node" else "/bin/echo"
+            world.add_row([launcher, str(world.claude), "--sdk-url=wss://bridge/1",
+                           "--session-id=cse_01OTHER",
+                           f"--debug-file={world.debug_path('cse_01OTHER')}"], kernel=None)
+
+    world.before(1, join)
+    if variant == "one-read":
+        read = m.proc_argv
+        snapshots = set()
+
+        def argv_once(pid):
+            if pid == other.get("pid"):
+                snapshot = (world.looks[0], pid)
+                if snapshot in snapshots:
+                    return None
+                snapshots.add(snapshot)
+            return read(pid)
+
+        monkeypatch.setattr(m, "proc_argv", argv_once)
+
+    cfg = tmp_path / "rc-hosts.conf"
+    cfg.write_text(world.cfg())
+    rc = m.main(["--config", str(cfg), "--check-bypass", "--observe-seconds", "3"])
+    text = capsys.readouterr().out
+    assert "child 01GOOD" in text, text
+    if variant == "unreadable-node":
+        assert rc == 1 and "unreadable kernel identity" in text, text
+    elif variant == "glued":
+        assert rc == 1 and "child 01OTHER" in text and "100 ms or more" in text, text
+    else:
+        assert rc == 0 and "all pass" in text, text
+        if variant == "one-read":
+            assert "child 01OTHER" in text, text
+
+
+def test_check_bypass_expect_new_needs_a_thread_apart_from_the_expected_one(
+        tmp_path, monkeypatch):
+    """One reopened existing thread is new to the window but is NOT the new
+    thread: --expect-new and --expect-session are satisfied by two distinct
+    passing children, or the documented pair proves nothing. With a real new
+    thread added, the same command passes."""
+    m = load()
+    world = _BypassWorld(monkeypatch, m, tmp_path)
+    _bypass_pass(world, "cse_01OLD", at=1)
+    rc, lines = m.check_bypass(world.cfg(), expect_new=True,
+                               expect_ids=("session_01OLD",), seconds=3)
+    text = "\n".join(lines)
+    assert rc == 1 and "no new thread" in text, text
+    assert "all pass" not in text
+
+    world2 = _BypassWorld(monkeypatch, m, tmp_path)
+    _bypass_pass(world2, "cse_01OLD", at=1)
+    _bypass_pass(world2, "cse_01NEW", at=2)
+    rc, lines = m.check_bypass(world2.cfg(), expect_new=True,
+                               expect_ids=("session_01OLD",), seconds=4)
+    assert rc == 0, "\n".join(lines)
+
+
+def test_check_bypass_a_backlog_of_unread_bytes_blocks_a_pass(tmp_path, monkeypatch):
+    """One look catches a file up to the size it saw (the cap is per read, not
+    per look), so ordinary evidence is a complete observation; bytes left
+    unread by the total cap or the deadline are recorded against the read
+    mark and fail the verdict, ending mid-line or not."""
+    m = load()
+    world = _BypassWorld(monkeypatch, m, tmp_path)
+    monkeypatch.setattr(m, "CHECK_READ_CAP", 8)      # every line spans several reads
+    _bypass_pass(world, "cse_01A", at=1)
+    rc, lines = m.check_bypass(world.cfg(), seconds=3)
+    assert rc == 0, "\n".join(lines)
+
+    w = m.BypassWindow({world.folder: m.Host(world.folder, "gw")})
+    f = w._fresh({"pid": 4242, "sid": "session_01B", "body": "01B",
+                  "folder": world.folder, "debug": world.debug_path("cse_01B")})
+    w.children["01B"] = f
+    f["modes"] = {m.BYPASS_MODE}
+    f["env"] = {"proxy": True, "held_to_auto": False}
+    f["decisions"] = [7.0]
+    f["seen"][world.debug_path("cse_01B")] = 4000
+    f["pos"][world.debug_path("cse_01B")] = 1000
+    reasons = w._child_reasons(f)
+    assert "its evidence still had unread bytes at the deadline" in reasons
+
+
+def test_check_bypass_reported_modes_answer_in_fixed_reasons_never_echo(tmp_path, monkeypatch):
+    """A permissionMode string the installed CLI cannot spell is a failed read
+    with a fixed reason, and neither it nor a legitimate non-bypass mode is
+    echoed into the report: a reason quoting what it read is the leak shape,
+    and a lookalike mode string must never stand as a mode at all."""
+    m = load()
+    world = _BypassWorld(monkeypatch, m, tmp_path)
+
+    def join():
+        world.child("cse_01M")
+        world.write(world.debug_path("cse_01M"), "ctx.mode=banana\n", DECISION_LINE.format(5))
+        world.write(world.transcript_path("cse_01M"),
+                    '{"type":"system","subtype":"init","permissionMode":"please_bypass"}\n')
+
+    world.before(1, join)
+    rc, lines = m.check_bypass(world.cfg(), seconds=3)
+    text = "\n".join(lines)
+    assert rc == 1 and "unrecognized permission mode" in text, text
+    assert "banana" not in text and "please_bypass" not in text
+
+    world2 = _BypassWorld(monkeypatch, m, tmp_path)
+
+    def join2():
+        world2.child("cse_01V")
+        world2.write(world2.debug_path("cse_01V"),
+                     BYPASS_MODE_LINE, "ctx.mode=plan\n", DECISION_LINE.format(5))
+
+    world2.before(1, join2)
+    rc, lines = m.check_bypass(world2.cfg(), seconds=3)
+    text = "\n".join(lines)
+    assert rc == 1 and "mode evidence conflicts" in text, text
+    assert "both bypass and" not in text and "is plan" not in text
+
+
+def test_check_bypass_deadline_keeps_time_on_the_monotonic_clock(tmp_path, monkeypatch):
+    """A backward wall-clock adjustment must not extend the window and a jump
+    must not cut it: the deadline is monotonic, checked inside a look too,
+    and the window never consults the wall clock at all."""
+    m = load()
+    world = _BypassWorld(monkeypatch, m, tmp_path)
+    _bypass_pass(world, "cse_01A", at=1)
+
+    class _MonotonicOnly:
+        """a `time` with no wall clock at all: consulting time() is the failure."""
+
+        def __init__(self, real, clock, tick):
+            self._real, self._clock, self._tick = real, clock, tick
+
+        def time(self, *a, **kw):
+            raise AssertionError("the observation window read the wall clock")
+
+        def monotonic(self):
+            return self._clock[0]
+
+        def sleep(self, seconds):
+            self._tick(seconds)
+
+        def __getattr__(self, name):
+            return getattr(self._real, name)
+
+    monkeypatch.setattr(m, "time", _MonotonicOnly(m.time, world.clock, m.time.sleep))
+    rc, lines = m.check_bypass(world.cfg(), seconds=3)
+    assert rc == 0, "\n".join(lines)

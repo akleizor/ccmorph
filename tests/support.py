@@ -90,6 +90,12 @@ class _ScriptedTime:
     def time(self):
         return self._clock[0] if self._clock is not None else self._real.time()
 
+    def monotonic(self):
+        # the same scripted clock: a deadline the code keeps on the monotonic
+        # clock is the test's to drive too, and only the monotonic one cannot
+        # be moved backward by a wall-clock adjustment
+        return self._clock[0] if self._clock is not None else self._real.monotonic()
+
     def sleep(self, seconds):
         self._sleep(seconds)
 

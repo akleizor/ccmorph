@@ -174,6 +174,55 @@ reaches another target as that target's own model for the alias.
 JSON, and removes a pick whose session is gone. A conversation that moves between
 providers carries thinking blocks the previous one signed; a provider may refuse them.
 
+A `permission=bypassPermissions` line is a host-side opt-in: the supervisor hands each
+host `--permission-mode=bypassPermissions` plus an on-disk
+`--settings` file that turns auto off, and what a project thread finally runs under is
+native Claude's decision at spawn -- which on a host that keeps the thread at auto
+leaves every tool asking even through the opt-in (#1200). `--check-bypass` asks the
+thread itself:
+
+    ccmorph-rc-hosts --config <rc-hosts-file> --check-bypass \
+        [--expect-new] [--expect-session <existing-thread-id> ...] [--observe-seconds N]
+
+For N seconds (default 30, 1..120) it watches every live project-thread child of the
+configured hosts -- the child's own kernel environment (nonempty `HTTPS_PROXY`, no
+`CLAUDE_CODE_BRIDGE_CHILD_HELD_TO_AUTO` entry) and only the bytes its own debug and
+transcript files appended during the window (its runtime mode, every tool permission
+decision, which must all land under 100 ms with at least one sample, and any
+`permission_prompt` event, which fails the check outright). It launches, restarts,
+signals, writes and uploads nothing, and anything it cannot see or complete -- an
+unreadable process or environment, a rotated or truncated log, a child that vanished,
+a duplicate id, CLI telemetry the installed version never emitted -- is a failed or
+incomplete observation, never a pass: unreadable evidence for a child it identified is
+named, never counted as absent; a ps row carrying a child's shape whose kernel identity
+cannot be read is named; a thread's record that appears in the window while no process
+could be proved for it is named; evidence bytes the capped reads never reached fail the
+child instead of ending silently at the last whole line; the mode reasons are fixed
+words, never the strings it read; and the deadline runs on the monotonic clock, checked
+inside the reads, so no wall-clock adjustment extends the window. `--expect-new`
+demands one passing thread that was not there when the check started and apart from
+every `--expect-session` id (repeatable) -- a reopened existing thread is new to the
+window but is not the new thread. Zero exit says: every child seen in this window proved
+bypassPermissions -- this window, and only the threads that were exercised; a sleeping
+thread is not tested, and a native-managed policy no settings file can outrank still
+shows up as what it is. Nonzero prints one redacted line per child (ids, pids and
+fixed reasons -- never log or environment contents): report that reason and never
+remove policy to turn the red away.
+
+Live procedure (after anything changed that reaches a spawn: this add-on, the settings
+seam, a Claude Code update): record an existing thread's id and close it, then run
+
+    python3 addons/remote-control/ccmorph-rc-hosts --config <rc-hosts-file> --check-bypass \
+        --expect-new --expect-session <old-thread-id> --observe-seconds 90
+
+and while it watches, create a new project thread and reopen that existing id,
+exercising a harmless local tool in each (e.g. Bash `printf '%s\n' rc-bypass-check`).
+Any other live child of a configured host shares the verdict: exercise it too, or say
+the check is incomplete. A zero exit naming both ids is proof for that window only.
+`tests/rc_hosts_test.py` (`-k 'bypass_child or check_bypass'`) runs this contract
+against fixtures -- the authenticated run belongs to the operator; no fixture test
+claims to have performed it.
+
 The proxy takes a handoff within a second, not on the next request for that profile,
 and only the proxy of the edge it names takes it: `--switch` waits until that proxy
 says it holds it, and removes the handoff and leaves the word as it was when it does
@@ -219,6 +268,7 @@ the Mac is never touched.
 | No system trust change | CA lives in `profiles/.rc-bridge/edge-ca` (0700); only `NODE_EXTRA_CA_CERTS` of this process |
 | No orphans | proxy and adapter follow the Claude pid and exit with it; a start that fails stops the proxy it spawned (`tests/rc_bridge_test.py -k failed_start_stops`) |
 | A network outage never restarts the edge or a running host; Claude Code's own backoff reconnects, the supervisor relaunches a bridge that quit and hands back processless sessions | `edge_down` probes loopback only; `tests/rc_bridge_test.py`, `tests/rc_hosts_test.py` (`-k outage`) |
+| The bypass opt-in is believed only when the project thread itself proves it, and never reports a fact it could not read | `--check-bypass` reads only the child's own kernel environment and the bytes its own debug/transcript files appended inside its bounded window; a `permission_prompt` event or a decision at 100 ms or over fails the child, and an unreadable, vanished, reused or changed observation fails closed rather than passing (#1200: three false "fixed" reports were made on host-side evidence while the child was held to auto); `tests/rc_hosts_test.py` (`-k 'bypass_child or check_bypass'`) |
 
 ## Boundary
 
