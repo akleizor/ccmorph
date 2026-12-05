@@ -136,6 +136,11 @@ ccmorph quota [<profile>] [--json] # every profile's plan usage, spend and API b
 ccmorph router on                  # spread subagents across your profiles (off by default)
 ```
 
+A named launch prints one line on stderr such as
+`ccmorph: work (API key → api.anthropic.com)` when stdout is redirected or Claude
+runs a subcommand, help, version, print, or background mode. Scripts should keep
+stderr separate from Claude Code's unchanged stdout.
+
 To switch a running session, type in the Claude Code prompt:
 
 ```

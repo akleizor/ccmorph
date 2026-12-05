@@ -5370,21 +5370,31 @@ check_relay_cache_notice_absent() {
 }
 
 test_relay_same_profile_omits_cache_notice_issue_226() {
-  check_relay_cache_notice_absent proxy $'\nccmorph: resuming as proxy...' 0
+  # The two launch notes bracket the relay status without adding a cache notice.
+  local receipt=$'ccmorph: proxy (API key → http://proxy.invalid)'
+  check_relay_cache_notice_absent proxy \
+    $receipt$'\n\nccmorph: resuming as proxy...\n\n'$receipt 0
 }
 
 test_relay_same_file_profile_omits_cache_notice_issue_226() {
-  check_relay_cache_notice_absent proxy_link $'\nccmorph: resuming as proxy_link...' 0
+  local first=$'ccmorph: proxy (API key → http://proxy.invalid)'
+  local second=$'ccmorph: proxy_link (API key → http://proxy.invalid)'
+  check_relay_cache_notice_absent proxy_link \
+    $first$'\n\nccmorph: resuming as proxy_link...\n\n'$second 0
 }
 
 test_relay_failed_switch_omits_cache_notice_issue_226() {
-  check_relay_cache_notice_absent missing 'ccmorph: invalid relay signal' 1
+  local receipt=$'ccmorph: proxy (API key → http://proxy.invalid)'
+  check_relay_cache_notice_absent missing \
+    $receipt$'\nccmorph: invalid relay signal' 1
 }
 
 # GH-259: a relay naming the wrong letter case is no switch to the real
 # profile, even where PROXY.conf opens proxy.conf: it is refused.
 test_relay_to_a_wrong_case_name_is_refused_gh_259() {
-  check_relay_cache_notice_absent PROXY 'ccmorph: invalid relay signal' 1
+  local receipt=$'ccmorph: proxy (API key → http://proxy.invalid)'
+  check_relay_cache_notice_absent PROXY \
+    $receipt$'\nccmorph: invalid relay signal' 1
 }
 
 test_relay_settings_preflight_omits_cache_notice_issue_226() {

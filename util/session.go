@@ -75,6 +75,9 @@ func claudeSession(args []string, _ io.Reader, out, errw io.Writer) int {
 	} else {
 		entries = args[4:sep] // #137: a v0.4.4-or-earlier launcher sends them inline
 	}
+	// This helper-only value must not reach Claude's environment.
+	receipt := os.Getenv("_CCMORPH_RECEIPT")
+	os.Unsetenv("_CCMORPH_RECEIPT")
 	tuning, profileKeys := strings.Fields(args[0]), strings.Fields(args[1])
 	clear := append(append([]string{"CLAUDE_CODE_SESSION_ID", "CLAUDE_CODE_EFFORT_LEVEL", "CLAUDE_CONFIG_DIR",
 		"CLAUDE_SECURESTORAGE_CONFIG_DIR", "CLAUDE_CODE_SUBAGENT_MODEL"}, maskedKeys...),
@@ -142,10 +145,18 @@ func claudeSession(args []string, _ io.Reader, out, errw io.Writer) int {
 		return 127
 	}
 	say := func() {
+		if receipt == "" && notice == "" {
+			return
+		}
+		// A broken pipe must cost only our message, not the Claude launch.
+		// Restore normal signal handling before handing over either stream.
+		ch := make(chan os.Signal, 1)
+		signal.Notify(ch, syscall.SIGPIPE)
+		defer signal.Stop(ch)
+		if receipt != "" {
+			_, _ = io.WriteString(errw, receipt)
+		}
 		if notice != "" {
-			// A stdout with no reader must cost only the notice: caught, SIGPIPE
-			// spares this process, and exec restores the default for claude.
-			signal.Notify(make(chan os.Signal, 1), syscall.SIGPIPE)
 			fmt.Fprintln(out, notice)
 		}
 	}

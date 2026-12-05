@@ -40,7 +40,18 @@ func TestLaunchFlags(t *testing.T) {
 		{false, []string{"--effort", "--continue"}, launchFlags{Effort: "--continue", UserEffort: true, AskMissingModel: true}},
 		// #334: a value that looks like a flag is the option's value, not a resume.
 		{false, []string{"--system-prompt", "--continue"}, launchFlags{AskMissingModel: true}},
-		{false, []string{"-p", "hi", "--dangerously-skip-permissions"}, launchFlags{Relay: []string{"--dangerously-skip-permissions"}}},
+		{false, []string{"-p", "hi", "--dangerously-skip-permissions"}, launchFlags{Relay: []string{"--dangerously-skip-permissions"}, NonInteractiveOutput: true}},
+		// #1216: a print or background output mode is not the interactive
+		// session whose status line names the profile; help and version are
+		// no session either, but opensNoSession owns those, not this bit.
+		{false, []string{"--print", "hi"}, launchFlags{NonInteractiveOutput: true}},
+		{false, []string{"--print=hi"}, launchFlags{NonInteractiveOutput: true}},
+		{false, []string{"--bg"}, launchFlags{NonInteractiveOutput: true}},
+		{false, []string{"--background"}, launchFlags{NonInteractiveOutput: true}},
+		{true, []string{"--version"}, launchFlags{}},
+		{true, []string{"--help"}, launchFlags{}},
+		// A print spelling an option owns is that option's value, not output mode.
+		{false, []string{"--system-prompt", "--print"}, launchFlags{AskMissingModel: true}},
 		{true, []string{"x", "--model", "-i"}, launchFlags{AskMissingModel: true, Interactive: true, Drop: []int{2}}},
 		{false, []string{"--", "--model", "m"}, launchFlags{}},
 	} {

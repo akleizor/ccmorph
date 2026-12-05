@@ -17,6 +17,7 @@ import (
 	"strings"
 	"syscall"
 	"time"
+	"unicode"
 
 	"github.com/akleizor/ccmorph/adapter"
 	"github.com/akleizor/ccmorph/ctxwindow"
@@ -132,6 +133,8 @@ type launchPlan struct {
 	askedModel    string // what the person asked to run, before a send id replaced it
 	resumeCarried bool   // the resumed session's model became the default
 
+	detail string // the note's display-only parenthetical: kind, and an API key's endpoint
+
 	needsAdapter bool // the route is a gateway the adapter fronts
 	isProvider   bool // the profile's route is a provider bridge
 	tag          string
@@ -213,6 +216,7 @@ func (l *launcher) resolveLaunch(name string, interactive, native bool, argv []s
 	defaultModel, tag := "", ""
 	routeBase, routeKey, routeVia := "", "", "" // a gateway's endpoint, key and profile proxy, for the reach probe (#260)
 	typ, usageRoute := "", ""
+	detail := "" // the stderr receipt's parenthetical (#1216); display only
 	l.usageHook = ""
 	routed, isProvider, needsAdapter := false, false, false
 	if name != "" {
@@ -225,6 +229,7 @@ func (l *launcher) resolveLaunch(name string, interactive, native bool, argv []s
 			return nil, 1
 		}
 		typ, usageRoute = f["type"], f["usage_route"]
+		detail = profileNoteDetail(typ, f)
 		l.usageHook = l.usageHookFor(name, typ, usageRoute)
 		if pricing := usagePricing(typ, usageRoute); pricing != "" {
 			// A turn's row is priced from the models.dev slice on disk; keep it
@@ -432,6 +437,7 @@ func (l *launcher) resolveLaunch(name string, interactive, native bool, argv []s
 		flags: flags, subcommand: subcommand,
 		explicit: explicit, resume: resume, launchModel: launchModel,
 		defaultModel: defaultModel, askedModel: askedModel, resumeCarried: resumeCarried,
+		detail:       detail,
 		needsAdapter: needsAdapter, isProvider: isProvider, tag: tag,
 		opensSession: opensSession, reachWhy: reachWhy,
 		relayFile: relayFile, common: common,
@@ -689,7 +695,15 @@ func (l *launcher) runLaunch(p *launchPlan) (*relayNext, int) {
 				}
 			}
 		}
-		rcClaude = l.runClaude(env, args)
+		// The receipt names the profile this launch selected (#1216): an
+		// interactive session already carries the answer in its status line,
+		// while a redirect, a Claude subcommand/help/version, or a print or
+		// background output mode has no status line to show it.
+		receipt := ""
+		if !isTTY(1) || !opensSession || flags.NonInteractiveOutput {
+			receipt = profileNote(name, p.detail)
+		}
+		rcClaude = l.runClaude(env, args, receipt)
 		if l.forwardedSig() != 0 {
 			os.Remove(relayFile)
 			l.log(fmt.Sprintf("signal %d forwarded to claude; no relay", l.forwardedSig()))
@@ -2011,15 +2025,46 @@ func (l *launcher) adapterStop() {
 	l.adapterPID, l.adapterProfile, l.adapterPort = 0, "", ""
 }
 
+// profileNoteDetail is the receipt's parenthetical: the public kind label every
+// screen shows, and for an API key the endpoint that key is sent to, in
+// shownEndpoint's redacted spelling. It is display only — no credential, no raw
+// URL, no account email, no env dump. A detail carrying a control or a Unicode
+// line/paragraph separator would split or steer the one-line record, so it is
+// replaced whole rather than printed (#1216).
+func profileNoteDetail(typ string, f map[string]string) string {
+	detail := profile.KindLabel(typ, f["provider"])
+	if typ == "apikey" {
+		detail += " → " + shownEndpoint(f["base_url"])
+	}
+	if strings.IndexFunc(detail, func(r rune) bool {
+		return unicode.IsControl(r) || r == '\u2028' || r == '\u2029'
+	}) >= 0 {
+		return "<redacted>"
+	}
+	return detail
+}
+
+// profileNote is the one stderr line a noninteractive launch prints naming the
+// profile it selected and what it runs on (#1216). Plain, no color: scripts read
+// it beside Claude Code's untouched stdout.
+func profileNote(name, detail string) string {
+	return "ccmorph: " + name + " (" + detail + ")\n"
+}
+
 // runClaude is _ccm_run_claude: Claude Code as this launcher's child, through the
-// core's session setup, its status as a shell would report it.
-func (l *launcher) runClaude(env, args []string) int {
+// core's session setup, its status as a shell would report it. The session
+// helper prints an optional profile receipt only after preflight succeeds.
+func (l *launcher) runClaude(env, args []string, receipt ...string) int {
 	envFile, err := l.writeSessionEnv(env)
 	if err != nil {
 		fmt.Fprintln(os.Stderr, "ccmorph: "+err.Error())
 		return 1
 	}
 	defer os.Remove(envFile) // the helper removes it on read; this is the backstop
+	var profileReceipt string
+	if len(receipt) > 0 {
+		profileReceipt = receipt[0]
+	}
 	argv := append([]string{"util", "claude-session", strings.Join(l.tuning, " "), strings.Join(l.profileEnv, " "),
 		strings.Join(l.launchEnv, " "), strings.Join(l.backend, " "), envFile}, "--")
 	argv = append(argv, args...)
@@ -2027,7 +2072,8 @@ func (l *launcher) runClaude(env, args []string) int {
 	// The helper's own key names the run/ root the env file above already used; the
 	// private view falls back there when TMPDIR cannot be written (#140). The helper
 	// unsets it, so neither claude nor its children ever see it.
-	cmd.Env = append(os.Environ(), "CCMORPH_NOTICE="+l.notice, "_CCMORPH_RUN_DIR="+filepath.Join(l.dir, "run"))
+	cmd.Env = append(os.Environ(), "CCMORPH_NOTICE="+l.notice,
+		"_CCMORPH_RUN_DIR="+filepath.Join(l.dir, "run"), "_CCMORPH_RECEIPT="+profileReceipt)
 	cmd.Stdin, cmd.Stdout, cmd.Stderr = os.Stdin, os.Stdout, os.Stderr
 	l.mu.Lock()
 	l.forwarded = 0

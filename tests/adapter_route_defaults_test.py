@@ -113,6 +113,7 @@ class Launch:
         self.state.mkdir(parents=True)
         (home / 'bin').mkdir()
         (home / '.claude').mkdir()
+        (home / 'tmp').mkdir()
         for name, body in (('claude', CLAUDE), ('curl', CURL)):
             (home / 'bin' / name).write_text(body)
             (home / 'bin' / name).chmod(0o755)
@@ -128,7 +129,8 @@ class Launch:
         # appending wherever zsh happens to live turned one stored PATH into a
         # macOS PATH and a Linux one that could never match. zsh is in /bin or
         # /usr/bin on every host this repo runs its suites on, and both are here.
-        self.env = {'HOME': str(home), 'PATH': f'{home}/bin:/usr/bin:/bin',
+        self.env = {'HOME': str(home), 'TMPDIR': str(home / 'tmp'),
+                    'PATH': f'{home}/bin:/usr/bin:/bin',
                     'LANG': 'C.UTF-8', 'XDG_CONFIG_HOME': str(home / '.config'),
                     'CCMORPH_STATE_DIR': str(self.state), 'CCMORPH_LIB_DIR': str(self.state / 'lib')}
         assert shutil.which('zsh', path=self.env['PATH']), f'no zsh on {self.env["PATH"]}'
