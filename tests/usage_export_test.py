@@ -179,6 +179,32 @@ def test_a_receipt_with_a_damaged_cost_is_counted_not_fatal(tmp_path, damage):
     assert [r["message"]["model"] for r in read_day(output, "2026-10-16")] == ["claude-opus-5-5"]
 
 
+def test_issue_1214_damaged_duplicate_files_warn_without_counting_extra_turns(tmp_path):
+    rows, output = tmp_path / "rows", tmp_path / "out"
+    day = rows / "2026-10-16"
+    day.mkdir(parents=True)
+    model, stamp = "claude-opus-5-5", "2026-10-16T01:00:00Z"
+    write(day, "a.json", receipt("priced", model, stamp, cost=2))
+    write(rows, "damaged_later.json", receipt("priced", model, stamp, cost=-1))
+    write(day, "b.json", receipt("damaged", model, stamp, cost="not a price"))
+    write(rows, "damaged_twice.json", receipt("damaged", model, stamp, cost=-2))
+    write(rows, "valid_duplicate.json", receipt("priced", model, stamp, cost=7))
+    write(rows, "unfinished.json", receipt("unfinished", model, stamp, cost=-3, complete=False))
+
+    done = subprocess.run([str(EXPORTER), "--source", str(rows), "--output", str(output)],
+                          capture_output=True, text=True, timeout=HANG_TIMEOUT)
+    assert done.returncode == 0, done.stdout + done.stderr
+    assert "Exported 1 turn" in done.stdout
+    assert "1 turn unpriced" in done.stdout
+    assert "0 receipts malformed, skipped" in done.stdout
+    assert [r["costUSD"] for r in read_day(output, "2026-10-16")] == [2.0]
+    assert sorted(done.stderr.splitlines()) == [
+        "usage-export: 2026-10-16/b.json: skipped, damaged cost: cost is not a number",
+        "usage-export: damaged_later.json: skipped, damaged cost: cost is negative",
+        "usage-export: damaged_twice.json: skipped, damaged cost: cost is negative",
+    ]
+
+
 def test_two_over_limit_costs_total_a_finite_number_not_infinity(tmp_path):
     """Issue #413's total-side repro: two receipts whose costs are each individually
     fine as a float used to pass the per-row checks and push the exported total past

@@ -493,6 +493,56 @@ def test_a_receipt_with_no_complete_flag_is_named_and_never_publishes_alone_issu
     assert published(out) == ([json.loads(before)], files), "the prior export was replaced"
 
 
+@pytest.mark.parametrize("with_good", [False, True])
+def test_issue_1214_first_damaged_copy_is_not_displaced(tmp_path, monkeypatch, with_good):
+    monkeypatch.setenv("TZ", "UTC")
+    roots = {name: tmp_path / name for name in ("quota", "export")}
+    for root in roots.values():
+        usage = root / "ccmorph" / "usage"
+        write(usage / TODAY / "a.json", receipt("same", "t-same", "12.50"))
+        write(usage / "b.json", receipt("same", "t-same", 4))
+        if with_good:
+            write(usage / TODAY / "good.json", receipt("good", "t-good", 3))
+            estimated = receipt("estimate", "t-estimate", "12.50")
+            estimated["usage"]["estimated_cost"] = 0.5
+            write(usage / TODAY / "estimate.json", estimated)
+
+    done, entry = quota(roots["quota"])
+    assert done.returncode == 0, done.stdout + done.stderr
+    expect = (3.5, 3, 1) if with_good else (0, 1, 1)
+    assert (entry["spend"]["month_usd"], entry["spend"]["month_turns"],
+            entry["spend"]["unpriced_turns"]) == expect, entry
+
+    out = tmp_path / "out"
+    if not with_good:
+        # Seed a prior snapshot from a healthy store, then try both destinations.
+        healthy = tmp_path / "healthy"
+        write(healthy / "ccmorph" / "usage" / TODAY / "old.json", receipt("old", "t-old", 8))
+        done = export(tmp_path, healthy)
+        assert done.returncode == 0, done.stdout + done.stderr
+        before = {p: p.read_bytes() for p in out.rglob("*") if p.is_file()}
+        assert published(out)[0][0]["costUSD"] == 8
+        for target in ("fresh", "out"):
+            done = export(tmp_path, roots["export"], target)
+            assert done.returncode == 1, done.stdout + done.stderr
+            assert done.stdout.startswith("Nothing written from "), done.stdout
+            assert "damage left no turn to export (1 damaged cost)" in done.stdout, done.stdout
+            assert "1 turn unpriced" in done.stdout
+            assert done.stderr.count(f"{TODAY}/a.json: skipped, damaged cost: cost is not a number") == 1
+        assert not (tmp_path / "fresh").exists()
+        assert {p: p.read_bytes() for p in out.rglob("*") if p.is_file()} == before
+    else:
+        done = export(tmp_path, roots["export"])
+        assert done.returncode == 0, done.stdout + done.stderr
+        assert "Exported 2 turns" in done.stdout
+        assert "the gateway billed, $3.00" in done.stdout
+        assert "ccmorph estimated, $0.50" in done.stdout
+        assert "1 turn unpriced" in done.stdout
+        assert done.stderr.count(f"{TODAY}/a.json: skipped, damaged cost: cost is not a number") == 1
+        rows, files = published(out)
+        assert len(files) == 1 and sorted(row["costUSD"] for row in rows) == [0.5, 3.0], (files, rows)
+
+
 @pytest.mark.parametrize("prefix", ['"bad":NaN,"bad":1,', '"usage":{"input_tokens":-Infinity},'])
 def test_issue_1214_overwritten_nonfinite_receipt_is_named_not_counted(tmp_path, monkeypatch, prefix):
     monkeypatch.setenv("TZ", "UTC")

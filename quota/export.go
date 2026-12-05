@@ -323,8 +323,7 @@ func exportReceipts(root string, since time.Time, notes shim.ReceiptNotes) ([]sh
 // runExport is one export of the store at root into output.
 func runExport(root, output string, since time.Time) (exportStats, error) {
 	var stats exportStats
-	seen := map[string]bool{}        // turns published as records
-	damagedKeys := map[string]bool{} // turns counted unpriced for a damaged price
+	seen := map[string]bool{} // first copy of each turn in store-walk order
 	var order []dayKey
 	days := map[dayKey][]exportRecord{}
 	// The days this rerun reconciles are the ones already exported when it
@@ -386,31 +385,21 @@ func runExport(root, output string, since time.Time) (exportStats, error) {
 		}
 		value, kind := priceOf(p.Cost, p.Estimate)
 		key := p.key()
-		if kind == unpriced && p.PriceDamaged() {
-			// A damaged price is damage to the turn's cost, not to the turn:
-			// counted unpriced, warned beside its file's name, exported as
-			// nothing. Identity first: a copy of a turn already counted or
-			// published adds neither a turn nor a warning (#1214).
-			if seen[key] || damagedKeys[key] {
-				continue
-			}
-			damagedKeys[key] = true
-			stats.Unpriced++
+		damaged := kind == unpriced && p.PriceDamaged()
+		if damaged {
+			// Diagnostics are per file, even if quota already counted an
+			// earlier copy of this turn (#1214).
 			stats.Diagnostics = append(stats.Diagnostics,
 				fmt.Sprintf("%s: skipped, damaged cost: %s", sourceName(cleanRoot, rc), p.PriceReason))
-			continue
 		}
 		if seen[key] {
 			continue
 		}
-		if damagedKeys[key] {
-			// A usable copy of a turn an earlier copy reported damaged is
-			// published: the turn stands, and its one price with it. The
-			// damaged copy's count goes back.
-			delete(damagedKeys, key)
-			stats.Unpriced--
-		}
 		seen[key] = true
+		if damaged {
+			stats.Unpriced++
+			continue
+		}
 		rec := exportRecordFor(p, value, kind)
 		// The profile name is the whole label, so nothing constant eats the
 		// width a narrow terminal leaves it (#383); a profile that is no folder
@@ -462,7 +451,8 @@ func runExport(root, output string, since time.Time) (exportStats, error) {
 			}
 		}
 	}
-	stats.Rows, stats.Days = len(seen), len(distinct)
+	stats.Rows = stats.GatewayRows + stats.EstimatedRows + stats.ListRows
+	stats.Days = len(distinct)
 	if len(stats.Unreadable) > 0 {
 		// A day file is rewritten whole and a day no receipt supports is
 		// removed, so a run that could not read every receipt would drop the
