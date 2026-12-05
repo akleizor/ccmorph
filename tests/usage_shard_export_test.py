@@ -36,8 +36,10 @@ def test_receipts_sharded_by_day_folders_are_read_and_old_folders_skipped(tmp_pa
     write(rows / "2026-10-16", "a.json", receipt("a", "claude-opus-5-5", "2026-10-16T01:00:00Z", cost=2))
     write(rows, "flat.json", receipt("f", "claude-opus-5-5", "2026-10-16T03:00:00Z", cost=1))
     (rows / "2026-10-01").mkdir()
-    write(rows / "2026-10-01", "bad.json",
-          {**receipt("b", "claude-opus-5-5", "2026-10-01T01:00:00Z"), "schema": 2})
+    # An undatable row cannot be filtered by its timestamp after opening the folder.
+    old = receipt("b", "claude-opus-5-5", "2026-10-01T01:00:00Z")
+    del old["timestamp"]
+    write(rows / "2026-10-01", "bad.json", {**old, "schema": 2})
 
     stats = ue.export(rows, output, local(2026, 10, 16))
 
@@ -64,12 +66,14 @@ def test_a_ranged_export_opens_no_folder_before_its_first_utc_day(tmp_path, monk
     # 2026-10-16 00:00 in Los Angeles is 07:00Z, so 2026-10-16 is the first UTC
     # day in range; a receipt under 2026-10-15 is older than the range.
     (rows / "2026-10-15").mkdir()
-    write(rows / "2026-10-15", "bad.json",
-          {**receipt("b", "claude-opus-5-5", "2026-10-15T23:59:59Z"), "schema": 2})
+    old = receipt("b", "claude-opus-5-5", "2026-10-15T23:59:59Z")
+    del old["timestamp"]
+    write(rows / "2026-10-15", "bad.json", {**old, "schema": 2})
 
     stats = ue.export(rows, output, local(2026, 10, 16))
 
     assert (stats["rows"], stats["usd"]) == (1, 2)
+    assert stats["malformed"] == 0 and "bad.json" not in ue.stderr, (stats, ue.stderr)
 
 
 def archive(root, day, rows, mtime_ns=0):

@@ -732,6 +732,9 @@ def test_quota_and_the_export_count_a_receipt_by_one_rule():
                 f"{path.relative_to(ROOT)} no longer counts through {shared[:-1]}: "
                 "a second copy of the receipt-counting rule is the way quota and "
                 "the export stop agreeing")
+        assert "p.key()" in text, f"{path.relative_to(ROOT)} bypasses the shared receipt identity"
+    receipt = (ROOT / "quota" / "receipt.go").read_text()
+    assert "return util.ResponseKey(" in receipt, "receipt identity bypasses util.ResponseKey"
     export = RECEIPT_READERS[1].read_text()
     assert "costLimit" not in export and "EstimatedCost" not in export, (
         "quota/export.go prices a receipt by its own cost bound; priceOf owns it")

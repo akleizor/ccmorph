@@ -128,7 +128,7 @@ def build_store(root):
 
 def env_for(root):
     return {**os.environ, "XDG_STATE_HOME": str(root),
-            "HOME": str(root / "home")}
+            "XDG_CONFIG_HOME": str(root / "config"), "HOME": str(root / "home")}
 
 
 def run(cmd, root, stdin=None):
@@ -460,7 +460,10 @@ def test_a_receipt_with_no_complete_flag_is_named_and_never_publishes_alone_issu
         day.mkdir(parents=True)
         write(day / "no_members.json",
               without(receipt("no-members", "t-no-members", 7), "schema", "complete"))
-        write(day / "hand_built.json", without(receipt("hand", "t-hand", 6), "complete"))
+        write(day / "hand_built.json", {
+            "schema": 1, "response_id": "hand", "turn_id": "t-hand", "profile": "ledger",
+            "timestamp": STAMP, "usage": {"cost": 6},
+        })
         write(day / "good.json", receipt("good", "t-good", 2))
 
     done, entry = quota(roots["quota"])
