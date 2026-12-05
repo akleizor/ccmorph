@@ -10,7 +10,9 @@ import errno
 import pty
 import select
 import shutil
+import threading
 import time
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from unittest.mock import patch
 
@@ -409,6 +411,158 @@ def _assert_gateway_needs_model(result, profile):
         "FAIL not ready: save a model id this gateway serves: "
         f"ccmorph set {profile} model <model-id>"), out
     assert "OK ready" not in out, out
+
+
+class MissingModelGateway:
+    """Isolated CLI fixture with no default model or format cache."""
+
+    def __init__(self, tmp_path, base):
+        self.state = tmp_path / "state"
+        self.conf = self.state / "gwok.conf"
+        self.bin = tmp_path / "bin"
+        self.cwd = tmp_path / "cwd"
+        home = tmp_path / "home"
+        for directory in (self.state / "profiles" / "gwok", self.bin, self.cwd, home):
+            directory.mkdir(parents=True)
+        self.conf.write_text(
+            f"type=apikey\nbase_url={base}\napi_key=fixture-key\n"
+            "context_window.model-a=200000\n"
+        )
+        self.before = self.conf.read_bytes()
+        self.env = {
+            "HOME": str(home), "TMPDIR": str(self.cwd), "PATH": os.pathsep.join([
+                str(self.bin), path_without("fzf", "cliproxyapi")]),
+            "SHELL": "/bin/bash", "TERM": "xterm", "NO_COLOR": "1",
+            "NO_PROXY": "127.0.0.1", "no_proxy": "127.0.0.1",
+            "CCMORPH_STATE_DIR": str(self.state), "CCMORPH_LIB_DIR": str(ROOT / "lib"),
+            "XDG_STATE_HOME": str(tmp_path / "xdg-state"),
+            "XDG_CONFIG_HOME": str(tmp_path / "xdg-config"),
+            "CLAUDE_SENTINEL": str(tmp_path / "claude-ran"),
+            "FZF_SENTINEL": str(tmp_path / "fzf-ran"),
+        }
+        self.stub("claude", 'printf ran > "$CLAUDE_SENTINEL"\nexit 1\n')
+        self.stub("fzf", 'printf picked > "$FZF_SENTINEL"\nexit 1\n')
+
+    def stub(self, name, script):
+        tool = self.bin / name
+        tool.write_text("#!/bin/sh\n" + script)
+        tool.chmod(0o755)
+
+    def command(self, verb):
+        return [str(ROOT / "bin/ccmorph"), verb, "gwok"]
+
+    def headless(self, verb):
+        return subprocess.run(self.command(verb), cwd=self.cwd, env=self.env,
+                              stdin=subprocess.DEVNULL, capture_output=True,
+                              text=True, timeout=HANG_TIMEOUT)
+
+    def assert_no_children(self):
+        for var in ("CLAUDE_SENTINEL", "FZF_SENTINEL"):
+            assert not Path(self.env[var]).exists(), var
+
+    def assert_read_only(self):
+        self.assert_no_children()
+        assert self.conf.read_bytes() == self.before
+        assert not (self.state / "profiles" / ".adapter-cache").exists()
+        assert not (self.state / "profiles" / "gwok" / ".adapter-cache").exists()
+        assert not (self.state / "profiles" / "gwok" / "settings.json").exists()
+
+
+@needs_loopback
+def test_doctor_matches_headless_run_when_a_gateway_needs_a_model_gh_1220(tmp_path):
+    seen = []
+
+    class Handler(BaseHTTPRequestHandler):
+        def parse_request(self):
+            if not super().parse_request():
+                return False
+            seen.append((self.command, self.path.split("?", 1)[0]))
+            return True
+
+        def do_GET(self):
+            if self.path.split("?", 1)[0] != "/v1/models":
+                self.send_error(404)
+                return
+            body = b'{"data":[{"id":"model-a"}]}'
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def log_message(self, *args):
+            pass
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        gateway = MissingModelGateway(tmp_path, f"http://127.0.0.1:{server.server_port}")
+        doctor = gateway.headless("doctor")
+        assert seen == [("GET", "/v1/models")], seen
+        gateway.assert_read_only()
+
+        run = gateway.headless("run")
+        assert run.returncode == 1, run.stdout + run.stderr
+        for want in ("gwok has no saved model",
+                     "does not say which request format",
+                     "ccmorph set gwok model <model-id>"):
+            assert want in run.stderr, run.stderr
+        gateway.assert_no_children()
+
+        assert "OK gateway: reachable (HTTP 200)" in doctor.stdout, doctor.stdout
+        _assert_gateway_needs_model(doctor, "gwok")
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=HANG_TIMEOUT)
+
+
+@pytest.mark.parametrize("stdin_tty,stderr_tty", [
+    (False, False), (True, False), (False, True), (True, True),
+], ids=["headless", "stdin-only", "stderr-only", "both-terminals"])
+def test_doctor_terminal_picker_rule_and_read_only_probe_gh_1220(tmp_path, stdin_tty, stderr_tty):
+    base = "https://gateway.test"
+    gateway = MissingModelGateway(tmp_path, base)
+    calls = tmp_path / "curl.calls"
+    gateway.env["CURL_CALLS"] = str(calls)
+    gateway.stub("curl", """printf '%s\\n' "$*" >> "$CURL_CALLS"
+[ "$1" != -K ] || cat >/dev/null
+printf '%s\\n' '{"data":[{"id":"model-a"}]}' '__CCMORPH_STATUS__200'
+""")
+    master, slave = pty.openpty()
+    try:
+        try:
+            proc = subprocess.Popen(gateway.command("doctor"), cwd=gateway.cwd, env=gateway.env,
+                                    stdin=slave if stdin_tty else subprocess.DEVNULL,
+                                    stdout=subprocess.PIPE, stderr=slave if stderr_tty else subprocess.PIPE,
+                                    text=True)
+        finally:
+            os.close(slave)
+        with proc:
+            try:
+                out, err = proc.communicate(timeout=HANG_TIMEOUT)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+                proc.wait(timeout=HANG_TIMEOUT)
+                raise
+    finally:
+        os.close(master)
+
+    gateway.assert_read_only()
+    requests = calls.read_text().splitlines()
+    assert len(requests) == 1, requests
+    args = requests[0].split()
+    assert [arg.split("?", 1)[0] for arg in args if arg.startswith(base)] == [base + "/v1/models"], args
+    assert not {"-X", "--request", "-d", "--data", "--data-binary"}.intersection(args), args
+    assert "OK gateway: reachable (HTTP 200)" in out, out
+    if stdin_tty and stderr_tty:
+        assert proc.returncode == 0, out
+        assert ("INFO model: none saved; in a terminal, ccmorph run asks which model first, "
+                "and without one it stops: gwok has no saved model") in out, out
+        assert out.splitlines()[-1] == "OK ready: start it with ccmorph run gwok", out
+    else:
+        _assert_gateway_needs_model(subprocess.CompletedProcess(proc.args, proc.returncode, out, err), "gwok")
 
 
 def test_doctor_does_not_call_a_listless_gateway_unreachable_issue_357(tmp_path):
