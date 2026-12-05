@@ -105,6 +105,7 @@ import re
 import shutil
 import signal
 import socket
+import stat
 import subprocess
 import sys
 import tempfile
@@ -205,11 +206,12 @@ def core_line(verb, *args, **kw):
     """
     absent = kw.pop("absent", RAISE)
     stdin = kw.pop("stdin", None)
+    timeout = kw.pop("timeout", 30)
     assert not kw, kw
     try:
         done = subprocess.run([str(CORE), "util", verb, *(str(a) for a in args)],
                               input=b"" if stdin is None else stdin.encode("utf-8", "surrogatepass"),
-                              stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=30)
+                              stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=timeout)
     except (OSError, ValueError, subprocess.SubprocessError) as e:
         raise CoreUnavailable("{} util {}: {}".format(CORE, verb, e))
     if done.returncode == 0:
@@ -240,12 +242,12 @@ def safe_part(value):
     return core_line("rc-safe-part", stdin=value)
 
 
-def proc_started(pid):
+def proc_started(pid, timeout=30):
     """When the process at `pid` started, exactly enough that no later process the
     OS gives the same number can share it (#595, #926); None when no process runs
     there or this OS has no exact start (the core's procStarted, which is
     util.ProcStartToken: /proc/<pid>/stat on Linux, kern.proc.pid on macOS)."""
-    return core_line("rc-proc-started", pid, absent=None) or None
+    return core_line("rc-proc-started", pid, absent=None, timeout=timeout) or None
 
 
 def switch_edge(edges):
@@ -1826,11 +1828,14 @@ def node_paths() -> "tuple[str, ...]":
     return tuple(dict.fromkeys((found, os.path.realpath(found))))
 
 
-def procargs2_argv(buf: bytes) -> "list[str] | None":
-    """The argv in a macOS KERN_PROCARGS2 buffer -- a native-endian int argc,
-    the executable's path, NUL padding, then argc NUL-terminated arguments, the
-    environment after them -- or None when the buffer holds fewer than argc
-    whole arguments."""
+def _procargs2_split(buf: bytes) -> "tuple[list[bytes], list[bytes]] | None":
+    """A macOS KERN_PROCARGS2 buffer split into (argv, environment): a
+    native-endian int argc, the executable's path, NUL padding, then argc
+    NUL-terminated arguments with the environment entries after them -- or None
+    when the buffer holds fewer than argc whole arguments, where the boundary
+    between the two lists cannot be trusted at all. The one argc/argv split both
+    readers share: bytes before argc are argv, bytes after it are the
+    environment, never ps's joined text."""
     if len(buf) < 4:
         return None
     argc = int.from_bytes(buf[:4], sys.byteorder)
@@ -1841,10 +1846,29 @@ def procargs2_argv(buf: bytes) -> "list[str] | None":
     start = end
     while start < len(body) and body[start] == 0:
         start += 1
-    args = body[start:].split(b"\0")
-    if len(args) <= argc:                 # the last argument's NUL is missing: cut short
+    parts = body[start:].split(b"\0")
+    if len(parts) <= argc:                # the last argument's NUL is missing: cut short
         return None
-    return [a.decode("utf-8", "replace") for a in args[:argc]]
+    return parts[:argc], parts[argc:]
+
+
+def procargs2_argv(buf: bytes) -> "list[str] | None":
+    """The argv in a macOS KERN_PROCARGS2 buffer -- a native-endian int argc,
+    the executable's path, NUL padding, then argc NUL-terminated arguments, the
+    environment after them -- or None when the buffer holds fewer than argc
+    whole arguments."""
+    parts = _procargs2_split(buf)
+    return None if parts is None else [a.decode("utf-8", "replace") for a in parts[0]]
+
+
+def procargs2_env(buf: bytes) -> "list[str] | None":
+    """The environment in a macOS KERN_PROCARGS2 buffer: the NUL-terminated
+    NAME=VALUE entries after the last of the argc arguments, whatever bytes
+    before that boundary look like (an argument may itself spell `KEY=value` and
+    is still only an argument). None when the buffer is too short to place that
+    boundary, or an entry holds no `=` and so is no environment entry at all."""
+    parts = _procargs2_split(buf)
+    return None if parts is None else _env_entries(parts[1])
 
 
 def darwin_procargs(pid: int) -> "bytes | None":
@@ -1896,6 +1920,67 @@ def proc_argv(pid: int) -> "list[str] | None":
     if args[-1] == b"":
         args = args[:-1]
     return [a.decode("utf-8", "replace") for a in args]
+
+
+def _env_entries(items: "list[bytes]") -> "list[str] | None":
+    """NUL-split environment bytes as NAME=VALUE entries, or None when any whole
+    entry holds no `=`: an environment the kernel spelled any other way is not
+    one this reader can answer questions about, so the whole read fails closed
+    rather than one entry's shape silently deciding a verdict."""
+    out = []
+    for item in items:
+        if not item:
+            continue                      # the trailing NUL of a whole read
+        if b"=" not in item:
+            return None                   # not an environment entry: unreadable as one
+        out.append(item.decode("utf-8", "replace"))
+    return out
+
+
+def proc_env(pid: int) -> "list[str] | None":
+    """`pid`'s environment as the kernel keeps it, one NAME=VALUE entry per
+    item, or None when it cannot be read: /proc/<pid>/environ on Linux, the same
+    KERN_PROCARGS2 buffer proc_argv() reads on macOS -- its bytes after the argc
+    arguments, never `ps e` text, which joins argv and environment into one
+    column no reader can tell apart (issue #1200). An empty read is a zombie or
+    a kernel thread (proc_argv()'s answer for the same process): no environment
+    to ask anything of. Like argv, the kernel shows a user their own processes'
+    environment and nothing else, so None is also a process that is gone, reaped
+    or another user's -- and a caller reads that as unverified, never as an
+    empty environment that passed."""
+    if sys.platform == "darwin":
+        buf = darwin_procargs(pid)
+        return procargs2_env(buf) if buf else None
+    try:
+        raw = Path(f"/proc/{pid}/environ").read_bytes()
+    except (OSError, ValueError):
+        return None
+    if not raw:
+        return None
+    return _env_entries(raw.split(b"\0"))
+
+
+def child_bypass_env(pid: int) -> "dict | None":
+    """The two bypass facts of one child's own environment, as booleans and
+    nothing else: HTTPS_PROXY nonempty (the loopback bridge every child of this
+    add-on's bridge must route through), and CLAUDE_CODE_BRIDGE_CHILD_HELD_TO_AUTO
+    present (the CLI's own mark of holding a session to auto -- an entry with an
+    empty value holds just the same, so presence alone fails). None when the
+    environment cannot be read. The values themselves are never kept or
+    returned: an environment holds proxies with credentials in them, and a check
+    that prints what it read would leak them the way #1200's false reports of
+    "fixed" leaked trust (INTENT 5, 8)."""
+    env = proc_env(pid)
+    if env is None:
+        return None
+    proxy = held = False
+    for entry in env:
+        key, _, value = entry.partition("=")
+        if key == "HTTPS_PROXY":
+            proxy = bool(value)
+        elif key == "CLAUDE_CODE_BRIDGE_CHILD_HELD_TO_AUTO":
+            held = True
+    return {"proxy": proxy, "held_to_auto": held}
 
 
 def text_rest(row: str, claude: "tuple[str, ...]") -> "list[str] | None":
@@ -2045,7 +2130,7 @@ class PsRow(str):
         return row
 
 
-def process_table() -> "list[PsRow] | None":
+def process_table(timeout=10) -> "list[PsRow] | None":
     """ps's row for every process with its pid (PsRow), each kept whole as one
     command line -- or None when the table cannot be read. A row is not split
     into words here: ps joins argv with spaces, so an install path with spaces
@@ -2060,7 +2145,7 @@ def process_table() -> "list[PsRow] | None":
     empty table is an unread one."""
     try:
         done = subprocess.run(["ps", "-ww", "-Ao", "pid=,command="], capture_output=True, text=True,
-                              errors="replace", timeout=10)
+                              errors="replace", timeout=timeout)
     except (OSError, ValueError, subprocess.SubprocessError):
         return None
     if getattr(done, "returncode", 0) != 0:     # partial output is not a table
@@ -2125,6 +2210,583 @@ def live_sessions(table: "list[str]") -> "set[str]":
     claude, node = claude_paths(), node_paths()
     return {sid for sid in (served_session(row, wrapper, claude, node, getattr(row, "pid", None))
                             for row in table) if sid}
+
+
+# ---------------------------------------------------------------------------
+# --check-bypass: prove what a live project thread actually ran.
+# ---------------------------------------------------------------------------
+# A host can start with every right argument and still have its project threads
+# held to auto and asked for permission on every tool: what decides a thread is
+# native Claude reading its own settings, and the bridge's flags, its settings
+# file and its proxy prove nothing about the child it spawned. Host-side
+# evidence can be complete and the child still held to auto; only the child's
+# own log names the hold. Everything below asks the child alone -- its kernel
+# argv and environment, and bytes its own evidence files appended after the
+# check started -- read-only, bounded, and fail closed: a fact it cannot read
+# is an unverified fact, never a passing one (INTENT 8), and a report of
+# "fixed" is only what one observed window proved.
+CHILD_LOGS = Path.home() / ".claude" / "child-logs"   # where installed Claude can put child stdout
+CHECK_POLL = 1.0                # seconds between looks inside the window
+CHECK_READ_CAP = 1_000_000      # bytes one read of one evidence file takes; a look reads on until caught up
+CHECK_TOTAL_CAP = 8_000_000     # bytes of fresh evidence one child may yield in the window
+CHECK_PARTIAL_CAP = 64_000      # bytes of unterminated tail kept per file for the next look
+CHECK_SECONDS_DEFAULT, CHECK_SECONDS_MIN, CHECK_SECONDS_MAX = 30, 1, 120
+CTX_MODE = re.compile(r"ctx\.mode=([A-Za-z][A-Za-z0-9]*)")   # the CLI's own mode line
+MODE_DROPPED = re.compile(r"mode dropped|held to auto")      # the CLI's own warning class for a mode not honored
+DECISION_TOKEN = re.compile(r"\bpermissionDecisionMs=(\S+)")
+DISPATCH_LINE = "[Stall] tool_dispatch_start"
+BYPASS_MODE = "bypassPermissions"
+
+
+def debug_host_stem(name: str) -> "str | None":
+    """The debug-file stem of the host whose session a record file belongs to --
+    everything before the last `.debug-` of `<name>.debug-<id>.log`, with the
+    `.debug` the host's own stem ends in put back -- or None for a file that
+    names no host (a transcript, a host's own log). EXACT, never a prefix of a
+    stem: `p.debug-` is also a prefix of `p.debug-old.debug-…`, and prefix
+    matching there credited a child to a host that never ran it."""
+    cut = name.rfind(".debug-")
+    return name[:cut] + ".debug" if cut >= 0 else None
+
+
+def child_row_shape(row, claude: "tuple[str, ...]", node: "tuple[str, ...]") -> bool:
+    """A ps row can flag a candidate, never establish its identity. When argv
+    is unreadable, treat a launcher carrying all three child flags as incomplete.
+    Be conservative about node's script path: ps cannot delimit it if spaced."""
+    rest = text_rest(row, claude)
+    if rest is None:
+        words = row.split()
+        if words and (Path(words[0]).name in ("node", "nodejs") or
+                      any(row.startswith(p + " ") for p in node)):
+            rest = words[1:]
+    return bool(rest and all(_flag_operand(rest, flag) for flag in
+                            ("--session-id", "--sdk-url", "--debug-file")))
+
+
+def _flag_operand(words: "list[str]", flag: str) -> "str | None":
+    """The operand of one flag in kernel argv words -- `flag value` or
+    `flag=value`, whichever comes first -- or None when the flag is absent or
+    carries nothing after it. Whole arguments only: this is why the child's
+    identity reads the kernel's argv and not ps's joined row, which cannot say
+    where an operand holding spaces ends (#758)."""
+    joined = flag + "="
+    for i, word in enumerate(words):
+        if word == flag:
+            return words[i + 1] if i + 1 < len(words) else None
+        if word.startswith(joined):       # the flag glued to its operand
+            return word[len(joined):]
+    return None
+
+
+def _inspection_remaining(deadline, problems):
+    if deadline is None:
+        return float("inf")
+    remaining = deadline - time.monotonic()
+    if remaining <= 0:
+        problems.add("the observation deadline expired during process inspection")
+        return 0
+    return remaining
+
+
+def session_child(row, stems, claude: "tuple[str, ...]", node: "tuple[str, ...]", problems=None,
+                  deadline=None):
+    """The project thread one ps row proves is a thread of one of the hosts
+    `stems` names ({debug-file stem: [folders]}), or None when the row proves no
+    thread: {"pid", "sid", "body", "folder", "debug"}, with folder None and
+    "ambiguous" set when the operand cannot name exactly one host.
+
+    The kernel's argv is the only proof here, more than elsewhere: the
+    --debug-file operand carries the child's identity, and ps joins a row so
+    that an operand with a space in it cannot be bounded at all. The row proves
+    a thread when claude itself runs it (argv_rest(), the same read session_child_id()
+    and host_at() use: native claude, or node running an npm install's cli.js by
+    device and inode), it carries `--sdk-url` beside `--session-id` (the pair
+    that recognises a session child), and it carries a `--debug-file` operand
+    whose host part matches one configured stem exactly (debug_host_stem, never
+    a stem prefix) and whose id suffix is
+    the row's own `--session-id` -- reconciled through record_session() and
+    same_session(), never by substring, because one conversation is session_…
+    in one place and cse_… in another. A row bound to no host's debug file
+    proves nothing: the parent host's own `claude remote-control` line, the
+    pty wrapper, an edge, or another command carrying a child's flags
+    (`/bin/sh -c sleep --session-id x --sdk-url y --debug-file=…`) all fail one
+    of these tests. Unlike live_sessions(), which names every session a row
+    serves including hosts and wrappers, this answers the narrower question a
+    bypass verdict needs: which process IS the project thread."""
+    pid = getattr(row, "pid", None)
+    if pid is None:
+        return None
+    if not _inspection_remaining(deadline, problems):
+        return None
+    argv = proc_argv(pid)
+    if not _inspection_remaining(deadline, problems):
+        return None
+    if argv is None:
+        if problems is not None and child_row_shape(row, claude, node):
+            problems.add(f"pid {pid}: a claude session-child shape with unreadable kernel identity")
+        return None
+    rest = argv_rest(argv, claude, node)
+    if not rest or not _flag_operand(rest, "--sdk-url"):
+        return None
+    sid = _flag_operand(rest, "--session-id")
+    debug = _flag_operand(rest, "--debug-file")
+    if not sid or not debug or not debug.endswith(".log"):
+        return None
+    body = record_session(Path(debug).name)
+    if body is None or not same_session(body, sid):
+        return None                     # the operand records a different conversation
+    dp = Path(debug)
+    try:
+        under = dp.parent == LOGS or dp.parent.resolve() == LOGS.resolve()
+    except (OSError, RuntimeError):
+        under = False
+    if not under:
+        return None
+    host_stem = debug_host_stem(dp.name)
+    hits = {f for stem, fs in stems.items() if stem == host_stem for f in fs}
+    if not hits:
+        return None                         # no configured host's thread: some other bridge's child
+    return {"pid": pid, "sid": sid, "body": body, "debug": dp,
+            "folder": next(iter(hits)) if len(hits) == 1 else None,
+            "ambiguous": len(hits) != 1}
+
+
+def _decision_sample(token: str):
+    """One permissionDecisionMs token as seconds-of-ms number, or None when it
+    is no sample at all: negative, non-finite (nan, inf, 1e999) or not a number.
+    A malformed telemetry value is a failed read, not a fast decision (#1200)."""
+    try:
+        v = float(token)
+    except ValueError:
+        return None
+    if v != v or v == float("inf") or v == float("-inf") or v < 0:
+        return None
+    return v
+
+
+def _scan_line(f: dict, line: str) -> None:
+    """One complete evidence line into one child's findings. Structured lines
+    (a JSON object, which is every line a bridge transcript holds) answer
+    through their fields alone -- a conversation body that merely contains the
+    word permission_prompt or the shape of a mode line is body text, not an
+    event, and substring-scanning it would let a chat message forge a verdict.
+    Everything else is debug-log text: the CLI's own `ctx.mode=` line, its
+    mode-drop warning, and one tool_dispatch_start line as one decision sample
+    whose value must parse -- a missing value is a missing observation."""
+    stripped = line.lstrip()
+    if stripped.startswith("{"):
+        try:
+            obj = json.loads(stripped)
+        except ValueError:
+            return                      # not a whole object: nothing this line can prove
+        if not isinstance(obj, dict):
+            return
+        if any(obj.get(k) == "permission_prompt" for k in ("type", "kind", "notificationType")):
+            f["prompt"] = True          # "the child asked for permission", spelled as an event
+        if obj.get("type") == "control_request":
+            req = obj.get("request")
+            if obj.get("subtype") == "can_use_tool" or \
+                    (isinstance(req, dict) and req.get("subtype") == "can_use_tool"):
+                f["prompt"] = True      # the bridge asking to use a tool is a prompt
+        if obj.get("type") == "system" and obj.get("subtype") in ("init", "status") \
+                and "permissionMode" in obj:
+            mode = obj["permissionMode"]     # native structured effective mode: a MODE or a failed read
+            if isinstance(mode, str) and mode in PERMISSION_MODES:
+                f["modes"].add(mode)
+            else:
+                f["mode_bad"] = True         # an unrecognized value is never a mode, and never echoed
+        return
+    m = CTX_MODE.search(line)
+    if m:
+        if m.group(1) in PERMISSION_MODES:
+            f["modes"].add(m.group(1))
+        else:
+            f["mode_bad"] = True
+    if MODE_DROPPED.search(line):
+        f["drop"] = True
+    if DISPATCH_LINE in line:
+        m = DECISION_TOKEN.search(line)
+        v = _decision_sample(m.group(1)) if m else None
+        if v is None:
+            f["decision_bad"] = True
+        else:
+            f["decisions"].append(v)
+
+
+class BypassWindow:
+    """One --check-bypass observation of the project threads of `hosts`
+    ({folder: Host}), read-only and fail closed.
+
+    At entry it snapshots the (dev, ino, size) of every session record already
+    under LOGS and the native child-logs dir, and the children the process
+    table already proves -- so a resumed thread's OLD bytes cannot supply its
+    success, and --expect-new can tell a thread that joined the window from one
+    that was already there. Each look re-reads the process table, re-proves
+    every child (kernel identity, start mark, own environment) and reads only
+    the bytes each child's own evidence appended since the last look: the debug
+    file named in that child's own --debug-file operand, plus the exact
+    bridge-transcript-<id>.jsonl under LOGS and under child-logs, plus a
+    child-logs copy of the debug name. A file that changed identity (rotated,
+    replaced), shrank (truncated), is not a regular file, cannot be read, or
+    whose child disappeared or whose pid started again is a failed observation,
+    not a gap to look past -- and neither is a fact the installed CLI never
+    emitted, which is why an absent `ctx.mode=` line is only "no evidence" and
+    the verdict says so. Nor is a child skipped for being unreadable: a ps row
+    that carries a session child's shape with kernel identity that cannot be
+    read, and a session record naming a configured host's thread that no
+    process could ever be proved for, are each a named failure. Evidence reads
+    are capped per read and per child, a look catches a file up to the size it
+    saw, and the verdict fails on bytes none of it reached; the window itself
+    ends at a monotonic deadline, checked inside a look too. Nothing here
+    writes, signals, launches or sends anything: the child is diagnosed, never
+    tended."""
+
+    def __init__(self, hosts: "dict[str, Host]", deadline=None):
+        self.hosts = hosts
+        self.stems: dict[str, list[str]] = {}
+        for folder, h in hosts.items():
+            self.stems.setdefault(h.debugfile.stem, []).append(folder)
+        self.claude, self.node = claude_paths(), node_paths()
+        self.children: dict[str, dict] = {}   # id body -> findings, sticky once seen
+        self.problems: set[str] = set()       # window-level fixed reasons
+        self.snap: dict[Path, tuple] = {}     # entry file -> (dev, ino, entry size)
+        self.unread: set[Path] = set()        # entry records whose stat failed: damage, not absence
+        self.entry_ids: set[str] = set()      # sessions proved at entry, any spelling's body
+        self.candidates: set[str] = set()     # session bodies whose record names a configured host
+        self.entry_candidates: set[str] = set()   # ... already so at entry: threads that closed earlier
+        self._snapshot_files(deadline)
+        table = self._process_table(deadline, at_entry=True)
+        if table is not None:
+            for c in self._session_children(table, deadline):
+                self.entry_ids.add(c["body"])
+
+    def _remaining(self, deadline):
+        return _inspection_remaining(deadline, self.problems)
+
+    def _process_table(self, deadline, at_entry=False):
+        timeout = min(10, self._remaining(deadline))
+        if not timeout:
+            return None
+        table = process_table(timeout=timeout)
+        if table is None:
+            suffix = " at entry" if at_entry else ""
+            self.problems.add("the process table could not be read" + suffix)
+        return table if self._remaining(deadline) else None
+
+    def _session_children(self, table, deadline):
+        for row in table:
+            c = session_child(row, self.stems, self.claude, self.node, self.problems, deadline)
+            if not self._remaining(deadline):
+                return
+            if c is not None:
+                yield c
+
+    def _snapshot_files(self, deadline) -> None:
+        for d in (LOGS, CHILD_LOGS):
+            if not self._remaining(deadline):
+                return
+            try:
+                names = [p.name for p in d.iterdir()]
+            except OSError:
+                self.problems.add(f"{d.name}: the log directory could not be listed")
+                continue
+            for name in names:
+                if not self._remaining(deadline):
+                    return
+                body = record_session(name)
+                if body is None:
+                    continue            # a host's own log, an edge's: no session's evidence
+                if debug_host_stem(name) in self.stems:
+                    self.entry_candidates.add(body)
+                p = d / name
+                try:
+                    st = p.stat()
+                except FileNotFoundError:
+                    continue            # it left between listing and stat: absence, not damage
+                except OSError:
+                    self.unread.add(p)  # unbounded bytes: an unread file is never treated as no file
+                    continue
+                self.snap[p] = (st.st_dev, st.st_ino, st.st_size)
+                self.entry_ids.add(body)
+
+    def _fresh(self, c: dict) -> dict:
+        return {"pid": c["pid"], "started": None, "env": None, "modes": set(),
+                "mode_bad": False, "drop": False, "decisions": [], "decision_bad": False,
+                "prompt": False, "reasons": set(), "bytes": 0, "pos": {}, "part": {},
+                "seen": {}}
+
+    def look(self, deadline=None) -> None:
+        """One bounded look: re-prove the children, read what is new, notice any
+        record that names a configured host's thread with no provable child, and
+        keep every failure sticky. `deadline` is a monotonic time: reads stop at
+        it, and bytes they did not reach fail the window as unread."""
+        table = self._process_table(deadline)
+        if table is None:
+            return
+        found: dict[str, dict] = {}
+        for c in self._session_children(table, deadline):
+            if c["ambiguous"]:
+                self.problems.add(f"{c['body']}: a debug operand matched more than one host")
+                continue
+            if c["body"] in found:
+                self.problems.add(f"{c['body']}: more than one child for one session")
+                self.children.setdefault(c["body"], self._fresh(c))["reasons"].add(
+                    "another child served the same session")
+                continue
+            found[c["body"]] = c
+        for body, c in found.items():
+            if not self._remaining(deadline):
+                return
+            f = self.children.setdefault(body, self._fresh(c))
+            self._check_child(c, f, deadline)
+        if not self._remaining(deadline):
+            return
+        for body, f in self.children.items():
+            if body not in found:
+                f["reasons"].add("its child process disappeared mid-window")
+        for d in (LOGS, CHILD_LOGS):
+            if not self._remaining(deadline):
+                return
+            try:
+                names = [p.name for p in d.iterdir()]
+            except OSError:
+                self.problems.add(f"{d.name}: the log directory could not be listed")
+                continue
+            for name in names:
+                if not self._remaining(deadline):
+                    return
+                if not name.endswith(".log") or debug_host_stem(name) not in self.stems:
+                    continue        # transcripts name no host; .log.1 copies repeat their body
+                body = record_session(name)
+                if body:
+                    self.candidates.add(body)
+        self._remaining(deadline)
+
+    def _check_child(self, c: dict, f: dict, deadline=None) -> None:
+        timeout = min(30, self._remaining(deadline))
+        if not timeout:
+            return
+        try:
+            start = proc_started(c["pid"], timeout=timeout)
+        except (CoreUnavailable, subprocess.TimeoutExpired):
+            start = None
+        if start is None:
+            f["reasons"].add("its process start could not be read")
+        elif f["started"] is None:
+            f["started"] = start
+        elif f["started"] != start:
+            f["reasons"].add("its pid started again (the number was reused)")
+        if not self._remaining(deadline):
+            return
+        if f["env"] is None:            # the environment cannot move during a run
+            env = child_bypass_env(c["pid"])
+            if env is None:
+                f["reasons"].add("its own environment could not be read")
+            else:
+                f["env"] = env
+        sid = c["sid"]
+        for p in dict.fromkeys((c["debug"], LOGS / f"bridge-transcript-{sid}.jsonl",
+                                CHILD_LOGS / f"bridge-transcript-{sid}.jsonl",
+                                CHILD_LOGS / c["debug"].name)):
+            if not self._remaining(deadline):
+                return
+            self._read_evidence(f, p, deadline)
+
+    def _read_evidence(self, f: dict, path: Path, deadline=None) -> None:
+        """New bytes of one evidence file into one child's findings, or the one
+        failure its unreadability stands for. A file the entry snapshot knows
+        reads from the entry's end: old bytes belong to an earlier session or
+        an earlier look. A file it does not know was created inside the window
+        -- every byte of it is fresh, and its identity is bound now, so a later
+        replacement of the same name is still caught. A file unreadable AT
+        ENTRY is never re-bound from zero: its bytes cannot be bounded, so they
+        are named, not read. One look catches the file up: reads repeat at the
+        per-read cap until the size seen this look is consumed, stopping at the
+        window's total cap or the deadline -- bytes none of that reached stay
+        recorded in f["seen"] against f["pos"], which the verdict fails on."""
+        if path in self.unread:
+            f["reasons"].add("its evidence could not be read")
+            return
+        entry = self.snap.get(path)
+        if entry is None:
+            try:
+                st = os.lstat(path)
+            except FileNotFoundError:
+                return                  # not created yet: no failure, and no evidence
+            except OSError:
+                f["reasons"].add("its evidence could not be read")
+                return                  # unreadable is an incomplete observation, never an absent file
+            entry = self.snap[path] = (st.st_dev, st.st_ino, 0)
+        dev, ino, off = entry[0], entry[1], f["pos"].get(path, entry[2])
+        try:
+            fd = os.open(path, os.O_RDONLY | getattr(os, "O_NONBLOCK", 0))
+        except OSError:
+            f["reasons"].add("its evidence could not be read")
+            return
+        try:
+            st = os.fstat(fd)
+            if not stat.S_ISREG(st.st_mode):
+                f["reasons"].add("its evidence is not a regular file")
+                return
+            if (st.st_dev, st.st_ino) != (dev, ino):
+                f["reasons"].add("its evidence was rotated or replaced mid-window")
+                return
+            if st.st_size < off:
+                f["reasons"].add("its evidence was truncated mid-window")
+                return
+            target = st.st_size
+            f["seen"][path] = max(f["seen"].get(path, 0), target)
+            data = b""
+            while off < target and f["bytes"] <= CHECK_TOTAL_CAP:
+                if deadline is not None and time.monotonic() >= deadline:
+                    break
+                chunk = os.pread(fd, min(target - off, CHECK_READ_CAP), off)
+                if not chunk:
+                    break               # nothing left to take: the gap stays recorded as unread
+                off += len(chunk)
+                f["bytes"] += len(chunk)
+                data += chunk
+        except OSError:
+            f["reasons"].add("its evidence could not be read")
+            return
+        finally:
+            os.close(fd)
+        f["pos"][path] = off
+        if f["bytes"] > CHECK_TOTAL_CAP:
+            f["reasons"].add("its evidence overflowed the read cap")
+            return
+        if not data:
+            return
+        tail = f["part"].get(path, b"") + data
+        cut = tail.rfind(b"\n")
+        if cut < 0:
+            if len(tail) > CHECK_PARTIAL_CAP:
+                f["reasons"].add("its evidence overflowed the read cap")
+                f["part"][path] = b""
+            else:
+                f["part"][path] = tail  # a line still being written: the next look takes it whole
+            return
+        f["part"][path] = tail[cut + 1:]
+        for line in tail[:cut].decode("utf-8", "replace").splitlines():
+            _scan_line(f, line)
+
+    def _child_reasons(self, f: dict) -> "set[str]":
+        r = set(f["reasons"])
+        if f["env"] is None:
+            pass                        # the sticky reason already names the unreadable env
+        elif not f["env"]["proxy"]:
+            r.add("HTTPS_PROXY is empty or absent in its own environment")
+        elif f["env"]["held_to_auto"]:
+            r.add("the CLI holds it to auto (CLAUDE_CODE_BRIDGE_CHILD_HELD_TO_AUTO is set)")
+        if f["mode_bad"]:
+            r.add("an unrecognized permission mode was reported for it")
+        modes, bad = f["modes"], f["modes"] - {BYPASS_MODE}
+        if not modes:
+            r.add("no fresh runtime mode evidence (the CLI emitted neither ctx.mode nor an "
+                  "init/status permissionMode in the window)")
+        elif bad and BYPASS_MODE in modes:
+            r.add("its mode evidence conflicts (bypass and a non-bypass mode)")
+        elif bad:
+            r.add("its runtime mode is not bypassPermissions")   # fixed: never the read string
+        if f["drop"]:
+            r.add("a mode-drop warning was logged for it")
+        if f["decision_bad"]:
+            r.add("a permissionDecisionMs sample was missing or malformed")
+        elif not f["decisions"]:
+            r.add("no tool permission decision was observed in the window")
+        slow = [v for v in f["decisions"] if not v < 100]
+        if slow:
+            r.add(f"{len(slow)} of its tool permission decisions took 100 ms or more")
+        if f["prompt"]:
+            r.add("a permission prompt was seen for it")
+        if any(f["pos"].get(p, 0) < sz for p, sz in f["seen"].items()):
+            r.add("its evidence still had unread bytes at the deadline")
+        if any(f["part"].values()):
+            r.add("its evidence ended mid-line before the deadline")
+        return r
+
+    def verdict(self, expect_new: bool, expect_ids) -> "tuple[int, list[str]]":
+        """One redacted line per child (id body, pid, status, fixed reasons)
+        and one summary. Zero only for a nonempty set of children with nothing
+        left against any of them and every expectation met; any failed or
+        unverified observation is nonzero (INTENT 8)."""
+        lines: list[str] = []
+        fail = bool(self.problems)
+        for problem in sorted(self.problems):
+            lines.append(f"window: {problem}")
+        if not self.children:
+            lines.append("window: no project session child was seen in the window")
+            fail = True
+        passed = set()
+        for body, f in sorted(self.children.items()):
+            reasons = self._child_reasons(f)
+            lines.append(f"child {body} pid {f['pid']}: "
+                         + ("PASS" if not reasons else "FAIL " + "; ".join(sorted(reasons))))
+            if reasons:
+                fail = True
+            else:
+                passed.add(body)
+        want = {e.split("_", 1)[-1]: e for e in expect_ids}
+        for body, raw in sorted(want.items()):
+            if body not in passed:
+                fail = True
+                lines.append(f"expected session {raw} did not pass (found: "
+                             f"{'no child' if body not in self.children else 'it failed'})")
+        for body in sorted(self.candidates - self.entry_candidates - set(self.children)):
+            fail = True
+            lines.append(f"thread {body}: a session record appeared that no child process could be proved for")
+        if expect_new and not passed - self.entry_ids - set(want):
+            # a reopened expected thread is new to the window but is not the new
+            # thread -- --expect-new needs a passing child apart from every
+            # --expect-session id, or one child would satisfy both promises
+            fail = True
+            lines.append("no new thread (a session not already present at entry and not an "
+                         "expected session) passed")
+        lines.append("FAILED" if fail else       # main prefixes every report line
+                     f"all pass ({len(passed)} child(ren), this window only)")
+        return (1 if fail else 0), lines
+
+
+def observe_seconds(value: str) -> int:
+    """--observe-seconds as an integer bound to 1..120: the window is bounded by
+    argument, and the bound is what keeps a read-only diagnostic from becoming
+    a daemon."""
+    try:
+        n = int(value)
+    except ValueError:
+        raise argparse.ArgumentTypeError(f"{value} is not an integer")
+    if not CHECK_SECONDS_MIN <= n <= CHECK_SECONDS_MAX:
+        raise argparse.ArgumentTypeError(
+            f"{n} is not between {CHECK_SECONDS_MIN} and {CHECK_SECONDS_MAX}")
+    return n
+
+
+def check_bypass(text: str, expect_new: bool = False, expect_ids=(),
+                 seconds: int = CHECK_SECONDS_DEFAULT) -> "tuple[int, list[str]]":
+    """One whole --check-bypass run over the config text: (exit code, redacted
+    result lines). The config must already opt in (permission=bypassPermissions)
+    and host at least one folder -- the check verifies that the opt-in reaches a
+    thread, it never grants or rewrites one, and it makes no remote call: the
+    answer lives in this machine's process table and this bridge's own logs."""
+    bad_ids = [e for e in expect_ids if not (e or "").split("_", 1)[-1]]
+    if bad_ids:
+        return 1, [f"--expect-session {bad_ids[0]!r} names no conversation"]
+    if permission_mode(text) != BYPASS_MODE:
+        return 1, ["the config does not opt into permission=bypassPermissions; "
+                   "the check verifies the opt-in, it never grants it"]
+    want = parse(text)
+    if not want:
+        return 1, ["the config hosts no folders, so there is no child to verify"]
+    hosts = {folder: Host(folder, route, args) for folder, (route, args) in want.items()}
+    deadline = time.monotonic() + seconds
+    window = BypassWindow(hosts, deadline)
+    while time.monotonic() < deadline:
+        window.look(deadline)
+        now = time.monotonic()
+        if now >= deadline:
+            break
+        time.sleep(min(CHECK_POLL, deadline - now))
+    return window.verdict(expect_new, tuple(expect_ids))
 
 
 def woke(s: dict, mark: tuple) -> bool:
@@ -3057,6 +3719,18 @@ def cycle(hosts: "dict[str, Host]", repos: list[str], now: float, clock: Clock) 
     return True
 
 
+def _check_bypass_caught(text, expect_new, expect_ids, seconds) -> "tuple[int, list[str]]":
+    """check_bypass() where a failed read answers with one line, never a
+    traceback: naming the hosts runs the core's safe_part, and a partial
+    install that cannot answer must send the operator away with a reason, not
+    a stack (#845)."""
+    try:
+        return check_bypass(text, expect_new=expect_new, expect_ids=expect_ids,
+                            seconds=seconds)
+    except OSError as e:
+        return 1, [f"cannot name its hosts: {e}"]
+
+
 def config_path(value: str) -> str:
     if not value:
         raise argparse.ArgumentTypeError("requires a path")
@@ -3078,7 +3752,25 @@ def main(argv: list[str]) -> int:
                     help="print the repo hosts' active sessions and each one's own profile as JSON, then exit")
     ap.add_argument("--session-titles", action="store_true",
                     help="print every session's title, active and archived, as JSON, then exit")
+    ap.add_argument("--check-bypass", action="store_true",
+                    help="observe the live project-thread children of the configured hosts for "
+                         "--observe-seconds and report, read-only, whether each really runs "
+                         "bypassPermissions; exit zero only if every child seen proves it")
+    ap.add_argument("--expect-new", action="store_true",
+                    help="with --check-bypass: require one passing child whose session was not "
+                         "already there when the check started (a newly created thread)")
+    ap.add_argument("--expect-session", metavar="ID", action="append", default=[],
+                    help="with --check-bypass: require this session's child to pass (repeatable; "
+                         "name the existing thread you reopen during the window)")
+    ap.add_argument("--observe-seconds", metavar="N", type=observe_seconds,
+                    help=f"with --check-bypass: seconds to observe, {CHECK_SECONDS_MIN}-"
+                         f"{CHECK_SECONDS_MAX} (default {CHECK_SECONDS_DEFAULT})")
     args = ap.parse_args(argv)
+    if args.check_bypass and (args.list_sessions or args.session_titles):
+        ap.error("--check-bypass is standalone: it does not combine with the session listings")
+    if not args.check_bypass and (args.expect_new or args.expect_session
+                                  or args.observe_seconds is not None):
+        ap.error("--expect-new, --expect-session and --observe-seconds belong to --check-bypass")
     if args.session_titles:
         with redirect_stdout(sys.stderr):
             record = session_titles()
@@ -3104,6 +3796,21 @@ def main(argv: list[str]) -> int:
         return 0
     os.environ["PATH"] = os.pathsep.join([str(Path.home() / ".local/bin"), "/opt/homebrew/bin",
                                           "/usr/local/bin", os.environ.get("PATH", "/usr/bin:/bin")])
+    if args.check_bypass:
+        # Standalone and read-only: the PATH above is only what claude_paths()
+        # needs to recognise the same claude the supervisor's hosts run, and
+        # everything past it -- the supervisor loop, its switches and sweeps --
+        # is exactly what this check must never touch.
+        with redirect_stdout(sys.stderr):     # log() talks; only the results go to stdout
+            text = read_config(config)
+            outcome = (1, ["the config could not be read"]) if text is None else \
+                _check_bypass_caught(text, args.expect_new, tuple(args.expect_session),
+                                     args.observe_seconds if args.observe_seconds is not None
+                                     else CHECK_SECONDS_DEFAULT)
+        rc, results = outcome
+        for line in results:
+            print(f"ccmorph-rc-hosts: check-bypass: {line}")
+        return rc
     hosts: dict[str, Host] = {}
     unrecorded: set[str] = set()   # retired here, marker not in the file yet (#355)
     seen = None
