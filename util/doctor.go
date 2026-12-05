@@ -43,8 +43,16 @@ type TranslatorNeed struct {
 // adjudicate the default (#267). verbose adds a running adapter's processes and
 // ports; the default report says only what launch will do, which is what a
 // reader can act on. Nothing is started and nothing is written. listed is the
-// listing body when the gateway answered with one, "" otherwise.
-func DoctorRoute(name, typ, base, model, modelMap string, need func(listing string) TranslatorNeed, key, home string, verbose bool) (rows []DoctorRow, failed, keyRejected bool, listed string) {
+// listing body when the gateway answered with one, "" otherwise. The optional
+// via is the profile's env.CCMORPH_UPSTREAM_PROXY: the probe that diagnoses a
+// profile from its own route takes it, the same one the session's requests
+// follow through netroute (#1229); callers that ask Anthropic's own endpoint
+// pass none.
+func DoctorRoute(name, typ, base, model, modelMap string, need func(listing string) TranslatorNeed, key, home string, verbose bool, via ...string) (rows []DoctorRow, failed, keyRejected bool, listed string) {
+	doctorProbeVia := ""
+	if len(via) > 0 {
+		doctorProbeVia = via[0]
+	}
 	row := func(kind, msg string, fix ...string) {
 		if kind == "FAIL" {
 			failed = true
@@ -141,7 +149,9 @@ func DoctorRoute(name, typ, base, model, modelMap string, need func(listing stri
 	case key == "":
 		row("SKIP", "gateway: no API credential for metadata request")
 	default:
-		body, code, why := ProbeListingWhy(base, key)
+		// The gateway row asks the route the profile's own session takes:
+		// the conf's env.CCMORPH_UPSTREAM_PROXY when it names one (#1229).
+		body, code, why := ProbeListingVia(base, key, doctorProbeVia)
 		switch ProbeVerdict(code) {
 		case ProbeAccepted:
 			payload, perr := ordjson.Parse([]byte(body))

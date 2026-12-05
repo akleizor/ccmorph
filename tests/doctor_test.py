@@ -1,8 +1,10 @@
 import hashlib
+import http.server
 import json
 import os
 import re
 import shlex
+import threading
 import signal
 import subprocess
 import sys
@@ -2078,3 +2080,112 @@ def test_doctor_ignores_the_operators_zsh_startup_files(tmp_path, monkeypatch):
     assert ("FAIL not ready: cliproxyapi not found — install it: "
             "brew install cliproxyapi (or see "
             "https://github.com/router-for-me/CLIProxyAPI)") in result.stdout, result.stdout
+
+
+class _StubProxy(http.server.BaseHTTPRequestHandler):
+    """A loopback forward proxy: curl asks a proxied gateway with its
+    absolute URL, and this is what answers."""
+
+    status = 200
+    seen = []
+
+    def log_message(self, format, *args):
+        pass
+
+    def do_GET(self):
+        type(self).seen.append(self.path)
+        body = json.dumps({"data": [{"id": "m-1"}]}).encode()
+        self.send_response(type(self).status)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        try:
+            self.wfile.write(body)
+        except OSError:
+            pass
+
+
+def _serve(proxy_class):
+    server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), proxy_class)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    return server, thread
+
+
+def _stop(server, thread):
+    server.shutdown()
+    server.server_close()
+    thread.join(HANG_TIMEOUT)
+
+
+@needs_loopback  # the stub proxies bind ports
+def test_doctor_gateway_row_answers_reachable_through_the_knob(tmp_path):
+    """GH-1229: launch, hop, check and the reach probe dial the profile's
+    env.CCMORPH_UPSTREAM_PROXY, but doctor's gateway row asked the machine's
+    own route: the knob profile below answered "no answer from 203.0.113.9
+    port 8080 after 5 seconds" — and with an ambient route a third thing
+    answered 401, "rejected the API key" — on a profile that launches fine.
+    The gateway row now takes the knob the way reachRoute does."""
+    served = type("Served", (_StubProxy,), {"seen": [], "status": 200})
+    refused = type("Refused", (_StubProxy,), {"seen": [], "status": 401})
+    ok_server, ok_thread = _serve(served)
+    refuse_server, refuse_thread = _serve(refused)
+    try:
+        conf = ("type=apikey\nbase_url=http://203.0.113.9:8080\napi_key=k\n"
+                f"env.CCMORPH_UPSTREAM_PROXY=http://127.0.0.1:{ok_server.server_port}\n")
+        # The issue's symptom, verbatim: no other route to the base exists.
+        clean = {"HTTP_PROXY": "", "http_proxy": "", "HTTPS_PROXY": "",
+                 "https_proxy": "", "ALL_PROXY": "", "all_proxy": "",
+                 "NO_PROXY": "", "no_proxy": ""}
+        result, _, _ = run_doctor(tmp_path, conf, profile="plain", env_extra=clean)
+        assert "gateway: reachable (HTTP 200)" in result.stdout, result.stdout
+        assert served.seen == ["http://203.0.113.9:8080/v1/models?limit=1000"]
+
+        # And the default route never decides while the knob is set: an
+        # ambient proxy answering 401 must not make this row say anything
+        # about a refused key — the profile's own route answers 200.
+        ambient = dict(clean, HTTP_PROXY=f"http://127.0.0.1:{refuse_server.server_port}",
+                       http_proxy=f"http://127.0.0.1:{refuse_server.server_port}")
+        result, _, _ = run_doctor(tmp_path, conf, profile="ambient", env_extra=ambient)
+        assert "gateway: reachable (HTTP 200)" in result.stdout, result.stdout
+        assert "rejected the API key" not in result.stdout, result.stdout
+        assert refused.seen == []
+    finally:
+        _stop(ok_server, ok_thread)
+        _stop(refuse_server, refuse_thread)
+
+
+def test_doctor_probe_config_carries_the_knob_never_argv(tmp_path):
+    """The knob reaches curl on its stdin config, quoted through escCred —
+    the proxy URL may carry a password, so it never rides argv — and
+    netroute.Exempt keeps loopback and NO_PROXY direct, per #580."""
+    curl = """#!/bin/sh
+printf '%s\\n' "$@" > "$CURL_ARGS"
+[ "$1" = -K ] && cat >> "$CURL_ARGS"
+printf '%s\\n' '{"data":[{"id":"m-1"}]}'
+printf '%s\\n' '__CCMORPH_STATUS__200'
+"""
+    cases = {
+        "knob": ("type=apikey\nbase_url=http://203.0.113.9:8080\napi_key=k\n"
+                 "env.CCMORPH_UPSTREAM_PROXY=http://user:p%40ss@bridge.invalid:3128\n"),
+        "loop": ("type=apikey\nbase_url=http://127.0.0.1:9443\napi_key=k\n"
+                 "env.CCMORPH_UPSTREAM_PROXY=http://bridge.invalid:3128\n"),
+        "plain": "type=apikey\nbase_url=http://203.0.113.9:8080\napi_key=k\n",
+    }
+    for profile, conf in cases.items():
+        result, _, bindir = run_doctor(tmp_path, conf, curl, profile=profile)
+        assert result.returncode == 0, result.stdout + result.stderr
+        lines = (bindir / "curl.args").read_text().splitlines()
+        at = next(i for i, line in enumerate(lines) if line.startswith("header = "))
+        argv, config = lines[:at], lines[at:]
+        if profile == "knob":
+            assert 'proxy = "http://user:p%40ss@bridge.invalid:3128"' in config, config
+            assert not any("bridge.invalid" in line for line in argv), argv
+        elif profile == "loop":
+            # A proxy cannot reach this machine's 127.0.0.1: direct, explicitly.
+            assert 'noproxy = "*"' in config, config
+            assert not any("proxy" in line and "noproxy" not in line for line in config), config
+        else:
+            # A profile without the knob: the two header lines and nothing
+            # else — the exact config of today.
+            assert all(line.startswith("header = ") for line in config), config

@@ -6243,7 +6243,8 @@ test_quota_hands_every_profile_to_the_core_with_no_key_in_argv() {
   test_home=$(mktemp -d)
   setup_home "$test_home"
   write_apikey_conf apikey 'api_key=sk-test-apikey'
-  write_apikey_conf gw 'api_key=sk-test-gw' 'base_url=https://g.invalid' 'monthly_budget_usd=500'
+  write_apikey_conf gw 'api_key=sk-test-gw' 'base_url=https://g.invalid' 'monthly_budget_usd=500' \
+    'env.CCMORPH_UPSTREAM_PROXY=http://127.0.0.1:3128'
   printf '%s\n' 'type=sub' 'email=a@b.c' > "$HOME/.config/ccmorph/sub.conf"
   printf '%s\n' 'type=token' 'token=token-test' > "$HOME/.config/ccmorph/token.conf"
   printf '%s\n' 'type=provider' 'provider=codex' > "$HOME/.config/ccmorph/cx.conf"
@@ -6258,21 +6259,24 @@ test_quota_hands_every_profile_to_the_core_with_no_key_in_argv() {
   out=$(ccmorph quota)
   local want="argv:quota"$'\n'
   # An API-key row carries its base URL and key (fifth field) for the balance
-  # read; like a token, the key travels on stdin only, never in argv.
-  want+="apikey"$'\t'"gateway"$'\t'$'\t'$'\t'"sk-test-apikey"$'\n'
-  want+="cx"$'\t'"codex"$'\t'"${_CCMORPH_DIR}/auth/cx"$'\t'$'\n'
-  want+="gw"$'\t'"gateway"$'\t'"https://g.invalid"$'\t'"500"$'\t'"sk-test-gw"$'\n'
-  want+="proxy"$'\t'"gateway"$'\t'"http://proxy.invalid"$'\t'$'\t'"test-key"$'\n'
-  want+="sub"$'\t'"sub"$'\t'"${_CCMORPH_PROFILE_DIRS}/sub"$'\t'$'\n'
-  want+="token"$'\t'"token"$'\t'"${_CCMORPH_PROFILE_DIRS}/token"$'\t'"token-test"
+  # read; like a token, the key travels on stdin only, never in argv. The sixth
+  # field is the profile's env.CCMORPH_UPSTREAM_PROXY, empty on every row whose
+  # conf carries no knob; it must never reach the core's argv.
+  want+="apikey"$'\t'"gateway"$'\t'$'\t'$'\t'"sk-test-apikey"$'\t'$'\n'
+  want+="cx"$'\t'"codex"$'\t'"${_CCMORPH_DIR}/auth/cx"$'\t'$'\t'$'\t'$'\n'
+  want+="gw"$'\t'"gateway"$'\t'"https://g.invalid"$'\t'"500"$'\t'"sk-test-gw"$'\t'"http://127.0.0.1:3128"$'\n'
+  want+="proxy"$'\t'"gateway"$'\t'"http://proxy.invalid"$'\t'$'\t'"test-key"$'\t'$'\n'
+  want+="sub"$'\t'"sub"$'\t'"${_CCMORPH_PROFILE_DIRS}/sub"$'\t'$'\t'$'\t'$'\n'
+  want+="token"$'\t'"token"$'\t'"${_CCMORPH_PROFILE_DIRS}/token"$'\t'"token-test"$'\t'$'\t'
   [[ "$out" == "$want" ]] || { print -u2 -- "unexpected quota input: $out"; rc=1; }
   [[ "${${(f)out}[1]}" != *sk-test* ]] || { print -u2 -- 'an API key reached argv'; rc=1; }
+  [[ "${${(f)out}[1]}" != *3128* ]] || { print -u2 -- 'the route knob reached argv'; rc=1; }
   out=$(ccmorph quota --json apikey)
-  [[ "$out" == "argv:quota --json"$'\n'"apikey"$'\t'"gateway"$'\t'$'\t'$'\t'"sk-test-apikey" ]] || {
+  [[ "$out" == "argv:quota --json"$'\n'"apikey"$'\t'"gateway"$'\t'$'\t'$'\t'"sk-test-apikey"$'\t' ]] || {
     print -u2 -- "unexpected --json quota input: $out"; rc=1
   }
   out=$(ccmorph quota apikey --json)
-  [[ "$out" == "argv:quota --json"$'\n'"apikey"$'\t'"gateway"$'\t'$'\t'$'\t'"sk-test-apikey" ]] || {
+  [[ "$out" == "argv:quota --json"$'\n'"apikey"$'\t'"gateway"$'\t'$'\t'$'\t'"sk-test-apikey"$'\t' ]] || {
     print -u2 -- "a flag after the profile must work too: $out"; rc=1
   }
   ccmorph quota --bogus >/dev/null 2>&1 && { print -u2 -- 'an unknown flag must be refused'; rc=1 }

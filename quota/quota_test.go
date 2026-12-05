@@ -2,13 +2,17 @@ package quota
 
 import (
 	"bytes"
+	"context"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"regexp"
 	"runtime"
@@ -3330,5 +3334,161 @@ func TestQuotaCacheWriteKeepsTheTempsMode(t *testing.T) {
 	}
 	if r, ok := load("gw"); !ok || r.Plan != "Max" {
 		t.Fatalf("the cache must read back what was saved, got %+v, %v", r, ok)
+	}
+}
+
+// noAmbientProxy drops every proxy variable, so only the knob can route a call.
+func noAmbientProxy(t *testing.T) {
+	t.Helper()
+	for _, k := range []string{"HTTP_PROXY", "http_proxy", "HTTPS_PROXY", "https_proxy",
+		"ALL_PROXY", "all_proxy", "NO_PROXY", "no_proxy"} {
+		t.Setenv(k, "")
+	}
+}
+
+// #1229: the stdin row's sixth field is the profile's route knob, and the
+// probe must dial the route the profile itself takes — the same netroute
+// resolver the shims use (#773). A gateway behind the knob is dialed at the
+// proxy's address; the knob never wins over NO_PROXY or the loopback
+// exemption (#580); and the old five-field row pads to an empty sixth, so a
+// profile without the knob keeps the environment's own resolution.
+func TestQuotaProbeDialsTheProfilesRoute(t *testing.T) {
+	useClock(t, time.Date(2026, 10, 20, 12, 0, 0, 0, time.UTC))
+	t.Setenv("XDG_STATE_HOME", t.TempDir())
+	noAmbientProxy(t)
+	t.Setenv("NO_PROXY", "gw-noproxy.example")
+	// Every dial is recorded and failed: the route a call takes is the address
+	// it asked for, and a failed dial answers checked:false with no verdict.
+	var mu sync.Mutex
+	var dials []string
+	old := dialContext
+	dialContext = func(_ context.Context, _, addr string) (net.Conn, error) {
+		mu.Lock()
+		dials = append(dials, addr)
+		mu.Unlock()
+		return nil, errors.New("test dial")
+	}
+	t.Cleanup(func() { dialContext = old })
+
+	const via = "http://bridge.invalid:3128"
+	in := strings.Join([]string{
+		"via\tgateway\thttps://gw-via.example\t\tsk-v\t" + via,
+		"plain\tgateway\thttps://gw-plain.example\t\tsk-p",
+		"noproxy\tgateway\thttps://gw-noproxy.example\t\tsk-n\t" + via,
+		"loop\tgateway\thttp://127.0.0.1:9\t\tsk-l\t" + via,
+	}, "\n")
+	jout, errOut, code := run(t, []string{"--json"}, in)
+	if code != 0 {
+		t.Fatalf("exit %d: %s", code, errOut)
+	}
+	sort.Strings(dials) // rows are read at once: the set is dialed, in no order
+	want := []string{"127.0.0.1:9", "bridge.invalid:3128",
+		"gw-noproxy.example:443", "gw-plain.example:443"}
+	if strings.Join(dials, ",") != strings.Join(want, ",") {
+		t.Errorf("dialed %v, want %v", dials, want)
+	}
+	var doc struct {
+		Profiles []struct {
+			Profile           string          `json:"profile"`
+			Checked           *bool           `json:"checked"`
+			GatewayProbeError json.RawMessage `json:"gateway_probe_error"`
+		} `json:"profiles"`
+	}
+	if err := json.Unmarshal([]byte(jout), &doc); err != nil {
+		t.Fatalf("%v: %s", err, jout)
+	}
+	if len(doc.Profiles) != 4 {
+		t.Fatalf("rows %d: %s", len(doc.Profiles), jout)
+	}
+	for _, p := range doc.Profiles {
+		if p.Checked == nil || *p.Checked {
+			t.Errorf("%s checked %v, want false over a failed dial: %s", p.Profile, p.Checked, jout)
+		}
+		if len(p.GatewayProbeError) != 0 {
+			// A transport error sets Checked false and carries no diagnostic:
+			// the unreachable pair says that (endpointProbe's rule).
+			t.Errorf("%s earned a diagnostic over a failed dial: %s: %s", p.Profile, p.GatewayProbeError, jout)
+		}
+	}
+}
+
+// The knob is decided by netroute, the one resolver (#580): the proxy it names
+// for a gateway host, direct where loopback or NO_PROXY exempts the gateway,
+// and — empty, or spelled so no proxy could be read from it — exactly the
+// environment's own resolution quota used before.
+func TestQuotaTransportAnswersTheKnob(t *testing.T) {
+	noAmbientProxy(t)
+	t.Setenv("NO_PROXY", "corp.example")
+	ask := func(tr *http.Transport, rawurl string) string {
+		req, err := http.NewRequest("GET", rawurl, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		u, err := tr.Proxy(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if u == nil {
+			return ""
+		}
+		return u.String()
+	}
+	tr := httpClient("http://proxy.invalid:3128").Transport.(*http.Transport)
+	if got := ask(tr, "https://gw.example/v1/models?limit=1"); got != "http://proxy.invalid:3128" {
+		t.Errorf("gateway host routed to %q, want the knob's proxy", got)
+	}
+	if got := ask(tr, "http://127.0.0.1:8080/v1/models?limit=1"); got != "" {
+		t.Errorf("loopback gateway routed to %q, want direct", got)
+	}
+	if got := ask(tr, "https://corp.example/v1/models?limit=1"); got != "" {
+		t.Errorf("NO_PROXY-listed gateway routed to %q, want direct", got)
+	}
+}
+
+// No knob, or one spelled so no proxy could be read from it: the environment
+// resolves the call itself, as it did before the knob reached quota. A fresh
+// process answers, because net/http reads its proxy environment once per
+// process — the same reason netroute's stdlib comparison runs a child.
+func TestQuotaEmptyKnobKeepsEnvResolution(t *testing.T) {
+	if target := os.Getenv("CCMORPH_QUOTA_ENVPROXY_CHILD"); target != "" {
+		ask := func(via string) string {
+			req, err := http.NewRequest("GET", target, nil)
+			if err != nil {
+				fmt.Println("bad URL:", err)
+				return ""
+			}
+			u, err := httpClient(via).Transport.(*http.Transport).Proxy(req)
+			if err != nil || u == nil {
+				fmt.Printf("child[%s] direct %v\n", via, err)
+				return ""
+			}
+			fmt.Printf("child[%s] %s\n", via, u)
+			return u.String()
+		}
+		ask("")
+		ask("proxy.invalid:3128") // no scheme: unusable, environment stands (#773)
+		return
+	}
+	cmd := exec.Command(os.Args[0], "-test.run=^TestQuotaEmptyKnobKeepsEnvResolution$")
+	var env []string
+	for _, kv := range os.Environ() {
+		k, _, _ := strings.Cut(kv, "=")
+		switch k {
+		case "HTTP_PROXY", "http_proxy", "HTTPS_PROXY", "https_proxy",
+			"ALL_PROXY", "all_proxy", "NO_PROXY", "no_proxy", "CCMORPH_QUOTA_ENVPROXY_CHILD":
+			continue
+		}
+		env = append(env, kv)
+	}
+	env = append(env, "HTTPS_PROXY=http://env.invalid:8888",
+		"CCMORPH_QUOTA_ENVPROXY_CHILD=https://gw.example/v1/models?limit=1")
+	cmd.Env = env
+	out, err := cmd.CombinedOutput()
+	if err != nil {
+		t.Fatalf("child: %v: %s", err, out)
+	}
+	want := "child[] http://env.invalid:8888\nchild[proxy.invalid:3128] http://env.invalid:8888\n"
+	if got := string(out); !strings.Contains(got, want) {
+		t.Fatalf("child answered:\n%s\nwant the environment's proxy for both rows", got)
 	}
 }

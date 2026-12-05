@@ -686,7 +686,7 @@ func (l *launcher) doctor(name string, verbose bool) int {
 		needed, known := adapter.TranslatorVerdict(base, l.profileDirs, classified, listing)
 		return util.TranslatorNeed{Known: known, Needed: needed, Installed: translatorInstalled()}
 	}
-	rows, _, keyRejected, listing := util.DoctorRoute(name, typ, base, model, f["model_map"], need, key, home, verbose)
+	rows, _, keyRejected, listing := util.DoctorRoute(name, typ, base, model, f["model_map"], need, key, home, verbose, f["env.CCMORPH_UPSTREAM_PROXY"])
 	if key != "" {
 		// The endpoint refused it (a FAIL row below): "present" would call a
 		// rejected credential fine above its FAIL (GH-272). A conf-held

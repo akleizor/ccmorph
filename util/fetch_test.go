@@ -1,7 +1,10 @@
 package util
 
 import (
+	"net/http"
+	"net/http/httptest"
 	"strings"
+	"sync"
 	"testing"
 
 	"github.com/akleizor/ccmorph/ctxwindow"
@@ -68,5 +71,77 @@ func TestEffectiveACWFollowsTheEnginesOrder(t *testing.T) {
 		if got := ClampACW(in); got != want {
 			t.Errorf("clamp %s: got %s", in, got)
 		}
+	}
+}
+
+// #1229: a probe of a knob profile asks the route the profile's own session
+// follows. The knob reaches curl on its stdin config, and netroute.Exempt
+// keeps loopback and NO_PROXY direct — reachRoute's rule, so a proxy never
+// stands between this machine and itself (#580).
+func TestProbeListingViaTakesTheProfilesRoute(t *testing.T) {
+	// The route is the subject, so the ambient one is pinned here (#774): an
+	// inherited NO_PROXY would exempt every base and test nothing.
+	t.Setenv("NO_PROXY", "")
+	t.Setenv("no_proxy", "")
+	var mu sync.Mutex
+	var proxied, direct []string
+	directGW := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		direct = append(direct, r.URL.String())
+		mu.Unlock()
+		w.Write([]byte(`{"data":[{"id":"direct-1"}]}`))
+	}))
+	defer directGW.Close()
+	bridge := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		proxied = append(proxied, r.Header.Get("x-api-key")+" "+r.URL.String())
+		mu.Unlock()
+		w.Write([]byte(`{"data":[{"id":"proxied-1"}]}`))
+	}))
+	defer bridge.Close()
+	seen := func(who []string) []string {
+		mu.Lock()
+		defer mu.Unlock()
+		return append([]string(nil), who...)
+	}
+
+	knobbed := "http://gw.proxy.invalid:9443"
+
+	// The knob's route: the bridge is asked for the gateway's absolute URL —
+	// curl's proxied shape — and the direct stub stays idle.
+	body, code, why := ProbeListingVia(knobbed, "k-1", bridge.URL)
+	if code != "200" || body != `{"data":[{"id":"proxied-1"}]}` || why != "" {
+		t.Errorf("through the knob: body=%q code=%q why=%q", body, code, why)
+	}
+	if got := seen(proxied); len(got) != 1 || got[0] != "k-1 "+knobbed+"/v1/models?limit=1000" {
+		t.Errorf("bridge saw %v", got)
+	}
+	if got := seen(direct); len(got) != 0 {
+		t.Errorf("the direct route was asked anyway: %v", got)
+	}
+	proxied, direct = nil, nil
+
+	// Loopback is exempt: a proxy cannot serve this machine's own 127.0.0.1,
+	// so the probe goes direct.
+	body, code, _ = ProbeListingVia(directGW.URL, "k-2", bridge.URL)
+	if code != "200" || !strings.Contains(body, "direct-1") {
+		t.Errorf("loopback base: body=%q code=%q", body, code)
+	}
+	if got := seen(proxied); len(got) != 0 {
+		t.Errorf("the bridge carried a loopback probe: %v", got)
+	}
+
+	// NO_PROXY is exempt too: with the gateway out of reach on its own the
+	// probe falls silent with its cause, and the bridge hears nothing of it.
+	t.Setenv("NO_PROXY", "*")
+	body, code, why = ProbeListingVia(knobbed, "k-3", bridge.URL)
+	if code != "000" || body != "" {
+		t.Errorf("NO_PROXY base: body=%q code=%q", body, code)
+	}
+	if why == "" {
+		t.Error("a silent probe owes its cause in plain words")
+	}
+	if got := seen(proxied); len(got) != 0 {
+		t.Errorf("NO_PROXY was not honoured: the bridge saw %v", got)
 	}
 }

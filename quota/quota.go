@@ -29,7 +29,9 @@ import (
 )
 
 // usageURL and transport are swapped by tests. The transport keeps the tests
-// in-process: quota never needs a listening port to be verified.
+// in-process: quota never needs a listening port to be verified. It replaces
+// the real transport wholesale, so the knob's route is not its concern: the
+// real transport and its dialer (dialContext in claude.go) carry that.
 var (
 	usageURL  = "https://api.anthropic.com/api/oauth/usage"
 	transport http.RoundTripper
@@ -41,6 +43,10 @@ var (
 // (arg is the config dir), "token" (extra is the token), "codex" or
 // "antigravity" (arg is the cliproxyapi auth dir) or "gateway" (arg is the base URL, extra is
 // monthly_budget_usd; either may be empty, and a fifth field carries an API key).
+// A sixth field carries the profile's env.CCMORPH_UPSTREAM_PROXY, so the
+// gateway's own endpoint is asked from the route the profile takes; it pads
+// empty, as the key does, and a row that carries none keeps the
+// environment's resolution (#1229).
 func Main(argv []string, stdin io.Reader, stdout, stderr io.Writer) int {
 	jsonOut, color := false, false
 	for _, a := range argv {
@@ -54,7 +60,6 @@ func Main(argv []string, stdin io.Reader, stdout, stderr io.Writer) int {
 			return 2
 		}
 	}
-	client := httpClient()
 	sc := bufio.NewScanner(stdin)
 	sc.Buffer(make([]byte, 64<<10), 1<<20)
 	var lines [][]string
@@ -63,7 +68,7 @@ func Main(argv []string, stdin io.Reader, stdout, stderr io.Writer) int {
 		if len(f) < 3 || f[0] == "" {
 			continue
 		}
-		for len(f) < 5 {
+		for len(f) < 6 {
 			f = append(f, "")
 		}
 		lines = append(lines, f)
@@ -76,6 +81,9 @@ func Main(argv []string, stdin io.Reader, stdout, stderr io.Writer) int {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
+			// One row, one client: the sixth field is this profile's route
+			// knob, and every gateway question goes out on that route (#1229).
+			client := httpClient(f[5])
 			e := read(client, f[0], f[1], f[2], f[3])
 			if f[1] == "gateway" {
 				// The endpoint is asked whether it answers healthily, so a dead

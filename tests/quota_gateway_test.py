@@ -266,3 +266,172 @@ class QuotaGatewayVerdicts(unittest.TestCase):
         self.assertTrue(row["spend"]["no_receipts_yet"])
         self.assertEqual(row["spend"]["month_usd"], 0)
         self.assertEqual(row["error"], "")
+
+    # quota's endpoint question must dial the route the profile's own session
+    # takes, decided by the same netroute resolver the shims use: a gateway
+    # reachable only through the profile's env.CCMORPH_UPSTREAM_PROXY is
+    # answered by that proxy — never "gateway not reachable" from the
+    # machine's own route, and never a verdict an ambient route's answer
+    # decides for it. The knob profile below is that live probe.
+    KNOB_BASE = "http://203.0.113.9:8080"  # TEST-NET-3: no route by any other path
+
+    def start_proxy(self, status):
+        """A loopback forward proxy answering plain http:// targets: both curl
+        and the Go probe ask a proxied gateway with its absolute URL."""
+        seen = []
+        fixture = self
+
+        class Proxy(http.server.BaseHTTPRequestHandler):
+            def log_message(self, format, *args):
+                pass
+
+            def do_GET(self):
+                with fixture.lock:
+                    seen.append({
+                        "path": self.path,
+                        "x_api_key": self.headers.get("x-api-key"),
+                        "authorization": self.headers.get("Authorization"),
+                    })
+                body = json.dumps({"data": [{"id": "m-1"}]}).encode()
+                self.send_response(status)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                try:
+                    self.wfile.write(body)
+                except OSError:
+                    pass
+
+        server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Proxy)
+        self.addCleanup(server.server_close)
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        self.addCleanup(thread.join)
+        self.addCleanup(server.shutdown)
+        return server.server_address[1], seen
+
+    def write_knob_conf(self, proxy_port):
+        # The issue's profile above: no route to base_url by any other path,
+        # the proxy the only way there.
+        self.conf.write_text(
+            "type=apikey\nbase_url=" + self.KNOB_BASE + "\napi_key=" + KEY +
+            "\nenv.CCMORPH_UPSTREAM_PROXY=http://127.0.0.1:" + str(proxy_port) + "\n")
+        self.conf.chmod(0o600)
+
+    def test_knob_profile_reports_the_listing_the_proxy_serves(self):
+        port, seen = self.start_proxy(200)
+        self.write_knob_conf(port)
+
+        text, requests = self.run_cli("quota", "gw")
+        self.assertEqual(text.returncode, 0, text.stderr)
+        self.assertEqual(text.stderr, "")
+        self.assert_no_canary(text)
+        self.assertEqual(requests, [])  # the machine's own route is never dialed
+        self.assertEqual(text.stdout, NO_RECEIPTS)  # the listing answered: no verdict
+
+        self.assertEqual(len(seen), 1, seen)  # one probe, through the proxy
+        self.assertEqual(seen[0]["path"], self.KNOB_BASE + "/v1/models?limit=1")
+        self.assertEqual(seen[0]["x_api_key"], KEY)
+        self.assertEqual(seen[0]["authorization"], "Bearer " + KEY)
+
+        machine, _ = self.run_cli("quota", "gw", "--json")
+        self.assertEqual(machine.returncode, 0, machine.stderr)
+        self.assert_no_canary(machine)
+        row = json.loads(machine.stdout)["profiles"][0]
+        self.assertEqual(row["checked"], True)
+        self.assertNotIn("gateway_probe_error", row)
+        self.assertEqual(len(seen), 2, seen)  # this invocation's own single probe
+
+    def test_knob_profile_proxy_401_says_sign_in_refused(self):
+        port, seen = self.start_proxy(401)
+        self.write_knob_conf(port)
+
+        text, _ = self.run_cli("quota", "gw")
+        self.assertEqual(text.returncode, 0, text.stderr)
+        self.assert_no_canary(text)
+        self.assertEqual(text.stdout, NO_RECEIPTS +
+                         "  sign-in refused — replace it: ccmorph config gw\n")
+        self.assertEqual(len(seen), 1, seen)
+        machine, _ = self.run_cli("quota", "gw", "--json")
+        row = json.loads(machine.stdout)["profiles"][0]
+        self.assertEqual(row["checked"], False)
+        self.assertEqual(row["gateway_probe_error"], {
+            "status": 401, "reason": "sign-in refused",
+            "next_step": "replace it: ccmorph config gw"})
+        self.assertEqual(len(seen), 2, seen)
+
+    def test_knob_profile_proxy_500_names_its_own_status(self):
+        port, seen = self.start_proxy(500)
+        self.write_knob_conf(port)
+
+        text, _ = self.run_cli("quota", "gw")
+        self.assertEqual(text.returncode, 0, text.stderr)
+        self.assert_no_canary(text)
+        self.assertEqual(text.stdout, NO_RECEIPTS +
+                         "  gateway answered 500 — check it: ccmorph doctor gw\n")
+        self.assertEqual(len(seen), 1, seen)
+        machine, _ = self.run_cli("quota", "gw", "--json")
+        row = json.loads(machine.stdout)["profiles"][0]
+        self.assertEqual(row["checked"], False)
+        self.assertEqual(row["gateway_probe_error"], {
+            "status": 500, "reason": "gateway answered 500",
+            "next_step": "check it: ccmorph doctor gw"})
+        self.assertEqual(len(seen), 2, seen)
+
+    def test_knob_profile_proxy_403_stays_an_answer_without_verdict(self):
+        # A listing permission refusal through the proxy proves the endpoint
+        # is there; it is not a dead credential.
+        port, seen = self.start_proxy(403)
+        self.write_knob_conf(port)
+
+        text, _ = self.run_cli("quota", "gw")
+        self.assertEqual(text.returncode, 0, text.stderr)
+        self.assert_no_canary(text)
+        self.assertEqual(text.stdout, NO_RECEIPTS)
+        machine, _ = self.run_cli("quota", "gw", "--json")
+        row = json.loads(machine.stdout)["profiles"][0]
+        self.assertEqual(row["checked"], True)
+        self.assertNotIn("gateway_probe_error", row)
+        self.assertEqual(len(seen), 2, seen)
+
+    def test_knob_profile_with_an_unreachable_proxy_stays_unreachable(self):
+        # The knob routing a probe does not invent an endpoint: when even the
+        # proxy it names answers nothing, the unreachable pair stands.
+        probe = socket.socket()
+        probe.bind(("127.0.0.1", 0))
+        dead_port = probe.getsockname()[1]
+        probe.close()
+        self.write_knob_conf(dead_port)
+
+        text, requests = self.run_cli("quota", "gw")
+        self.assertEqual(text.returncode, 0, text.stderr)
+        self.assert_no_canary(text)
+        self.assertEqual(requests, [])
+        self.assertEqual(text.stdout, NO_RECEIPTS +
+                         "  gateway not reachable — spend from local receipts only\n"
+                         "  check it: ccmorph doctor gw\n")
+        machine, requests = self.run_cli("quota", "gw", "--json")
+        self.assertEqual(requests, [])
+        row = json.loads(machine.stdout)["profiles"][0]
+        self.assertEqual(row["checked"], False)
+        self.assertNotIn("gateway_probe_error", row)
+
+    def test_the_default_route_never_decides_while_the_knob_is_set(self):
+        # The hypothesis above, made observable: an ambient route an outside
+        # thing answers with 401 must not speak for a profile whose own
+        # proxy answers 200.
+        refuse_port, refused = self.start_proxy(401)
+        ok_port, served = self.start_proxy(200)
+        self.write_knob_conf(ok_port)
+
+        env = self.env()
+        for name in ("HTTP_PROXY", "http_proxy"):
+            env[name] = f"http://127.0.0.1:{refuse_port}"
+        result = subprocess.run([str(ROOT / "bin/ccmorph"), "quota", "gw"],
+                                env=env, capture_output=True, text=True,
+                                timeout=HANG_TIMEOUT)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assert_no_canary(result)
+        self.assertEqual(result.stdout, NO_RECEIPTS)  # no "sign-in refused"
+        self.assertEqual(refused, [])                 # the ambient route was never dialed
+        self.assertEqual(len(served), 1, served)      # the profile's route answered

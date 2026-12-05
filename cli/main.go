@@ -1101,9 +1101,10 @@ rate-limited or unreachable read shows the last good reading and its age.
 Gateways and API keys show today's and this month's billed spend from their
 receipts, and the account balance where the provider publishes one (DeepSeek,
 Kimi, GLM, OpenRouter, SiliconFlow, StepFun). An API-key gateway's endpoint is
-also asked whether its listing answers: a refused key (HTTP 401) says
-"sign-in refused" and names ccmorph config; a server error (HTTP 5xx) names the
-status and ccmorph doctor; an endpoint that answers nothing says its spend is
+also asked whether its listing answers, over the route a session of that
+profile takes — its env.CCMORPH_UPSTREAM_PROXY when it names one: a refused
+key (HTTP 401) says "sign-in refused" and names ccmorph config; a server error
+(HTTP 5xx) names the status and ccmorph doctor; an endpoint that answers nothing says its spend is
 from local receipts only and names ccmorph doctor. --json carries the same
 verdict as checked and, for the two error answers, gateway_probe_error with
 the status, reason and next step. --json prints the same data for tools. No

@@ -3,6 +3,7 @@ package util
 import (
 	"errors"
 	"io"
+	"net/url"
 	"os/exec"
 	"regexp"
 	"strconv"
@@ -10,6 +11,7 @@ import (
 	"time"
 
 	"github.com/akleizor/ccmorph/ctxwindow"
+	"github.com/akleizor/ccmorph/netroute"
 	"github.com/akleizor/ccmorph/util/modelid"
 )
 
@@ -120,28 +122,55 @@ func fetchModels(key string, errw io.Writer, curlArgs ...string) (string, bool) 
 // nothing answered. Each header is sent as a curl -H argument, so a native
 // Anthropic check can ask for a version the way the launch route does.
 func ProbeListing(base, key string, headers ...string) (body, code string) {
-	body, code, _ = probeListing(base, key, false, headers)
+	body, code, _ = probeListing(base, key, "", false, headers)
 	return body, code
 }
 
 // ProbeListingWhy is ProbeListing with why: when nothing answered (code "000"
 // or ""), the cause in plain words, "" when WhyUnreachable cannot name it
-// (#260). doctor's gateway row and the launch's route check read it.
+// (#260). The launch's route check reads it for an endpoint the environment
+// already resolves; doctor's gateway row reads ProbeListingVia, which also
+// carries the profile's own route.
 func ProbeListingWhy(base, key string, headers ...string) (body, code, why string) {
-	return probeListing(base, key, true, headers)
+	return probeListing(base, key, "", true, headers)
 }
 
-func probeListing(base, key string, name bool, headers []string) (body, code, why string) {
+// ProbeListingVia is ProbeListingWhy with the profile's env.CCMORPH_UPSTREAM_PROXY:
+// the probe asks the route the profile's own session takes, decided by the one
+// resolver the launch probe, the shims and the translator use (#580, #773) —
+// through the proxy the knob names, or direct where netroute.Exempt exempts
+// the gateway (loopback, NO_PROXY). An empty or unusable knob leaves curl's
+// own environment resolution standing, byte for byte as before (#1229).
+func ProbeListingVia(base, key, via string, headers ...string) (body, code, why string) {
+	return probeListing(base, key, via, true, headers)
+}
+
+func probeListing(base, key, via string, name bool, headers []string) (body, code, why string) {
+	listing := ctxwindow.APIURL(base, "/v1/models?limit=1000")
+	// The route goes on curl's stdin, never its argv: the proxy URL may carry
+	// a password. The shape is reachRoute's — the proxy the knob names, or an
+	// explicit noproxy for a base the resolver dials directly.
+	config, viaProxy := keyedConfig(key), false
+	if proxy := netroute.Parse(via); proxy != nil {
+		if u, err := url.Parse(listing); err == nil && netroute.Exempt(u) {
+			config += "noproxy = \"*\"\n"
+		} else {
+			config += "proxy = \"" + escCred(proxy.String()) + "\"\n"
+			viaProxy = true
+		}
+	}
 	args := []string{"-sS", "--connect-timeout", "2", "--max-time", "5", "-w", `\n` + statusMarker + `%{http_code}`}
 	for _, h := range headers {
 		args = append(args, "-H", h)
 	}
 	var complaint strings.Builder
 	start := time.Now()
-	raw, err := curlKeyed(key, append(args, ctxwindow.APIURL(base, "/v1/models?limit=1000")), &complaint)
+	raw, err := curlFed(config, append(args, listing), &complaint)
 	body, code = splitProbeAnswer(raw, err)
 	if name && ProbeVerdict(code) == ProbeSilent {
-		why = WhyUnreachable(base, exitOf(err), complaint.String(), time.Since(start))
+		// A request through the profile's proxy tests the proxy's door, not the
+		// gateway's: the cause words itself accordingly (reach.go's rule).
+		why = whyUnreachable(base, exitOf(err), complaint.String(), time.Since(start), viaProxy)
 	}
 	return undisguise(body), code, why
 }

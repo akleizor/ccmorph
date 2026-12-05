@@ -1,9 +1,12 @@
 package quota
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
+	"net"
 	"net/http"
+	"net/url"
 	"strings"
 	"time"
 
@@ -180,9 +183,22 @@ func SubscriptionToken(dir string) (string, string, error) {
 	return c.OAuth.AccessToken, claudePlan(c.OAuth.SubscriptionType, c.OAuth.RateLimitTier), nil
 }
 
-// httpClient honours the proxy environment, and the extra CA a Claude Code
-// session trusts (NODE_EXTRA_CA_CERTS), so it also works inside one.
-func httpClient() *http.Client {
+// dialContext is the quota transport's dialer. A package var so a test can
+// read the address a probe routes to without a listening port, the way the
+// shim's route tests record their dials.
+var dialContext = func(ctx context.Context, network, addr string) (net.Conn, error) {
+	d := &net.Dialer{Timeout: 30 * time.Second, KeepAlive: 30 * time.Second}
+	return d.DialContext(ctx, network, addr)
+}
+
+// httpClient is one profile's client: the route the profile itself takes. A
+// non-empty via is the profile's env.CCMORPH_UPSTREAM_PROXY, decided by the
+// one resolver the shims, the launch and the reach probe use (#580, #773):
+// the proxy it names, or a direct dial where NO_PROXY or loopback exempts the
+// gateway. An empty or unusable knob keeps the environment's own resolution,
+// and the extra CA a Claude Code session trusts (NODE_EXTRA_CA_CERTS) rides
+// on every route, so quota also works inside one.
+func httpClient(via string) *http.Client {
 	if transport != nil {
 		return &http.Client{Transport: transport, Timeout: 15 * time.Second}
 	}
@@ -190,5 +206,8 @@ func httpClient() *http.Client {
 	if cfg := netroute.ExtraCAs(); cfg != nil {
 		tr.TLSClientConfig = cfg
 	}
+	tr.DialContext = dialContext
+	proxy := netroute.Parse(via)
+	tr.Proxy = func(req *http.Request) (*url.URL, error) { return netroute.Proxy(proxy, req) }
 	return &http.Client{Transport: tr, Timeout: 15 * time.Second}
 }
