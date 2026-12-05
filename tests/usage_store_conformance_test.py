@@ -151,10 +151,24 @@ def report(root):
     return run([str(CORE), "shim", "report", "--days", "7"], root)
 
 
-def export(tmp_path, root):
+def export(tmp_path, root, name="out"):
     usage = root / "ccmorph" / "usage"
     return run([str(EXPORTER), "--source", str(usage),
-                "--output", str(tmp_path / "out")], root)
+                "--output", str(tmp_path / name)], root)
+
+
+def published(out):
+    """Every record the export published under out/projects/, as read back, and
+    the day files that carry them."""
+    files = sorted((out / "projects").glob("*/*.jsonl"))
+    rows = [json.loads(line) for f in files for line in f.read_text().splitlines()]
+    return rows, files
+
+
+def without(row, *fields):
+    """A receipt with these members removed, as a hand edit or an older writer
+    leaves it."""
+    return {name: value for name, value in row.items() if name not in fields}
 
 
 def compact(root):
@@ -387,3 +401,86 @@ def test_all_four_readers_agree_on_a_scalar_archived_row(tmp_path):
     assert done.returncode == 0, done.stdout + done.stderr
     assert "total spend $4.00" in done.stdout, done.stdout  # the archived row survived its day
     assert "unknown spend 0 rows" in done.stdout, done.stdout  # the filed scalar stayed out of every count
+
+
+def test_a_receipt_without_its_schema_counts_in_one_reader_only_issue_1214(tmp_path, monkeypatch):
+    """A day folder of two good turns ($2 and $3) beside a third row of $7 whose
+    `schema` member is gone — a receipt an older writer or a hand left. quota
+    read the row whatever its shape and answered 3 turns and $12; the shipped
+    export refused the whole store on `invalid complete receipt`, naming one
+    file and exporting none of the month. Both readers now answer the row the
+    same way: it is not a receipt, so neither counts it, and the export names it
+    on stderr, says so in its own summary, and publishes the two turns it can."""
+    monkeypatch.setenv("TZ", "UTC")
+    roots = {name: tmp_path / name for name in ("quota", "export")}
+    for root in roots.values():
+        day = (root / "ccmorph" / "usage" / TODAY)
+        day.mkdir(parents=True)
+        write(day / "good1.json", receipt("good1", "t-good1", 2))
+        write(day / "good2.json", receipt("good2", "t-good2", 3))
+        write(day / "no_schema.json", without(receipt("no-schema", "t-no-schema", 7), "schema"))
+
+    done, entry = quota(roots["quota"])
+    assert done.returncode == 0, done.stdout + done.stderr
+    assert (entry["spend"]["month_usd"], entry["spend"]["month_turns"],
+            entry["spend"]["unpriced_turns"]) == (5, 2, 0), entry
+
+    done = export(tmp_path, roots["export"])
+    assert done.returncode == 0, done.stdout + done.stderr
+    assert "Exported 2 turns" in done.stdout, done.stdout
+    assert "the gateway billed, $5.00" in done.stdout, done.stdout
+    assert "1 receipt malformed, skipped" in done.stdout, done.stdout
+    assert "no_schema.json: skipped, malformed receipt: schema is missing" in done.stderr, done.stderr
+    rows, files = published(tmp_path / "out")
+    assert len(files) == 1, files
+    assert sorted(row["costUSD"] for row in rows) == [2.0, 3.0], rows
+
+
+def test_a_receipt_with_no_complete_flag_is_named_and_never_publishes_alone_issue_1214(tmp_path, monkeypatch):
+    """The second shape of the same damage: a row with both `complete` and
+    `schema` removed, and a hand-built row that carries everything but
+    `complete`. Neither is a receipt; neither was counted. But the export said
+    "Exported 0 turns" and exit 0 with no word about either file, so a store
+    that had lost its turns looked like a store that never had any. With a good
+    sibling beside them the run publishes that one turn, names both damaged
+    files and their reasons, and exits 0. With the good row gone the same store
+    holds nothing exportable: the run exits 1, says Nothing written, and leaves
+    the export it made a moment ago exactly as it was."""
+    monkeypatch.setenv("TZ", "UTC")
+    roots = {name: tmp_path / name for name in ("quota", "export")}
+    for root in roots.values():
+        day = (root / "ccmorph" / "usage" / TODAY)
+        day.mkdir(parents=True)
+        write(day / "no_members.json",
+              without(receipt("no-members", "t-no-members", 7), "schema", "complete"))
+        write(day / "hand_built.json", without(receipt("hand", "t-hand", 6), "complete"))
+        write(day / "good.json", receipt("good", "t-good", 2))
+
+    done, entry = quota(roots["quota"])
+    assert done.returncode == 0, done.stdout + done.stderr
+    assert (entry["spend"]["month_usd"], entry["spend"]["month_turns"],
+            entry["spend"]["unpriced_turns"]) == (2, 1, 0), entry
+
+    out = tmp_path / "out"
+    done = export(tmp_path, roots["export"])
+    assert done.returncode == 0, done.stdout + done.stderr
+    assert "Exported 1 turn" in done.stdout, done.stdout
+    assert "2 receipts malformed, skipped" in done.stdout, done.stdout
+    assert "no_members.json: skipped, malformed receipt: schema is missing" in done.stderr, done.stderr
+    assert ("hand_built.json: skipped, malformed receipt: complete is missing or not a flag"
+            in done.stderr), done.stderr
+    rows, files = published(out)
+    assert len(files) == 1 and len(rows) == 1 and rows[0]["costUSD"] == 2.0, (files, rows)
+    before = files[0].read_text()
+
+    # The store's only exportable turn is gone: what is left is damage alone,
+    # and a run over it may not rewrite the day file the earlier run published.
+    (roots["export"] / "ccmorph" / "usage" / TODAY / "good.json").unlink()
+    done = export(tmp_path, roots["export"])
+    assert done.returncode == 1, done.stdout + done.stderr
+    assert "Nothing written" in done.stdout, done.stdout
+    assert "damage left no turn to export (2 malformed receipts)" in done.stdout, done.stdout
+    assert "2 receipts malformed, skipped" in done.stdout, done.stdout
+    assert "no_members.json: skipped, malformed receipt" in done.stderr, done.stderr
+    assert "hand_built.json: skipped, malformed receipt" in done.stderr, done.stderr
+    assert published(out) == ([json.loads(before)], files), "the prior export was replaced"
