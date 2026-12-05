@@ -85,7 +85,7 @@ printf '%s\\n' "$@" > "$CURL_ARGS"
 printf '%s\\n' '{"data":[{"id":"m-1"}]}'
 printf '%s\\n' '__CCMORPH_STATUS__200'
 """
-    conf = "type=apikey\nbase_url=https://user:secret@example.test/api\napi_key=secret-key\n"
+    conf = "type=apikey\nbase_url=https://user:secret@example.test/api\napi_key=secret-key\nmodel=m-1\n"
     result, path, bindir = run_doctor(tmp_path, conf, curl)
     assert result.returncode == 0, result.stderr
     assert "HTTP 200" in result.stdout
@@ -155,7 +155,7 @@ def test_doctor_exit_status_is_its_verdict_gh_970(tmp_path, case):
     the last line says ready, non-zero when it says may not start. The human
     report is word for word what the same fixture printed before."""
     if case == "ready":
-        conf = "type=apikey\nbase_url=https://example.test\napi_key=k\n"
+        conf = "type=apikey\nbase_url=https://example.test\napi_key=k\nmodel=m-1\n"
         result, _, _ = run_doctor(tmp_path, conf, OK_CURL)
         assert result.stdout.splitlines()[-1] == (
             "OK ready: start it with ccmorph run demo"), result.stdout
@@ -227,7 +227,7 @@ KEYCHAIN_STORAGE_ROW = "OK credentials: present in a keychain (value hidden)"
 def test_doctor_names_the_history_a_private_profile_deletes_gh_292(tmp_path, conf_line, marked):
     # GH-292: private=1 deletes the session's conversation when it ends, and
     # doctor read every other promise the conf makes without saying so.
-    conf = "type=apikey\nbase_url=https://example.test\napi_key=k\n" + conf_line
+    conf = "type=apikey\nbase_url=https://example.test\napi_key=k\nmodel=m-1\n" + conf_line
     result, _, _ = run_doctor(tmp_path, conf, OK_CURL)
     assert result.returncode == 0, result.stderr
     assert ("history: deleted when the session ends (private=1)" in result.stdout) == marked
@@ -282,10 +282,12 @@ def test_doctor_reports_the_profile_default_model_whatever_its_origin(tmp_path):
     profile.mkdir(parents=True)
     profile_settings = profile / "settings.json"
 
-    # The listing serves every id this test saves, so the label is all that varies.
-    served = ",".join('{"id":"%s"}' % m for m in (
-        "saved", "global", "shared-pin", "profile-model", "conf-model", "native-model"))
-    listing = OK_CURL.replace('{"data":[{"id":"m-1"}]}', '{"data":[%s]}' % served)
+    # Serve all the saved IDs, and declare a format so the unsaved cases also
+    # stay ready without needing a terminal picker.
+    served = [{"id": m} for m in (
+        "saved", "global", "shared-pin", "profile-model", "conf-model", "native-model")]
+    served[0]["supported_endpoints"] = ["/v1/messages"]
+    listing = OK_CURL.replace('{"data":[{"id":"m-1"}]}', json.dumps({"data": served}))
 
     def effective(conf_text, profile_json, row="model"):
         profile_settings.write_text(profile_json)
@@ -392,10 +394,21 @@ def test_doctor_says_no_message_was_sent_issue_375(tmp_path):
     # #375: the gateway row vouches reachability from a model list alone — it
     # must say so, or "OK ready" reads as a passed message test on a gateway
     # that would refuse the first one.
-    result, _, _ = run_doctor(tmp_path, GW, GW_LISTING)
+    result, _, _ = run_doctor(tmp_path, GW + "model=glm-4.6\n", GW_LISTING)
     assert result.returncode == 0, result.stdout
     assert "gateway: reachable (HTTP 200); models: 2; no message was sent (the model list only)" in result.stdout
     assert "ready: start it with ccmorph run demo" in result.stdout
+
+
+def _assert_gateway_needs_model(result, profile):
+    out = result.stdout
+    assert result.returncode == 1, out
+    assert (f"FAIL model: {profile} has no saved model, and this gateway's model list "
+            "does not say which request format") in out, out
+    assert out.splitlines()[-1] == (
+        "FAIL not ready: save a model id this gateway serves: "
+        f"ccmorph set {profile} model <model-id>"), out
+    assert "OK ready" not in out, out
 
 
 def test_doctor_does_not_call_a_listless_gateway_unreachable_issue_357(tmp_path):
@@ -647,7 +660,7 @@ printf '%s\n' '__CCMORPH_STATUS__200'
     try:
         verbose, adapters, lost, bindir = _doctor_until_table_read(
             tmp_path, conf, curl, profile)
-        assert verbose.returncode == 0, verbose.stderr
+        _assert_gateway_needs_model(verbose, profile)
         # One adapter line by default, in every case (also when the table read
         # blew its bound): whether this profile needs a translator now, never
         # a pid or a process-inspection detail a first-time reader cannot act
@@ -657,7 +670,7 @@ printf '%s\n' '__CCMORPH_STATUS__200'
         # translator: only a cliproxyapi child is.
         assert len(adapters) == 1, verbose.stdout
         result, _, _ = run_doctor(tmp_path, conf, curl, profile=profile)
-        assert result.returncode == 0, result.stderr
+        _assert_gateway_needs_model(result, profile)
         assert len([l for l in result.stdout.splitlines() if "adapter:" in l]) == 1, \
             result.stdout
         if slow == "ps" and sys.platform != "darwin":
@@ -830,7 +843,7 @@ def test_doctor_names_the_command_not_the_script_path_issue_272(tmp_path):
     """GH-272: the ccmorph line printed the internal wrapper script's path;
     it names the command the person types instead."""
     result, _, _ = run_doctor(
-        tmp_path, "type=apikey\nbase_url=https://example.test\napi_key=k\n", OK_CURL)
+        tmp_path, "type=apikey\nbase_url=https://example.test\napi_key=k\nmodel=m-1\n", OK_CURL)
     assert result.returncode == 0, result.stdout + result.stderr
     lines = result.stdout.splitlines()
     assert any(l.startswith("OK ccmorph: ") and l.endswith(" (command: ccmorph)")
@@ -862,12 +875,13 @@ def test_doctor_adapter_line_states_the_need_issue_272(tmp_path, cache_rows, stu
         s.write_text("#!/bin/sh\nexit 0\n")
         s.chmod(0o755)
     result, _, _ = run_doctor(tmp_path, conf, OK_CURL)
-    assert result.returncode == 0, result.stdout + result.stderr
     adapters = [l for l in result.stdout.splitlines() if "adapter:" in l]
     assert len(adapters) == 1, result.stdout
     if cache_rows is None:
+        _assert_gateway_needs_model(result, "demo")
         assert _until_a_model("demo").fullmatch(adapters[0]), result.stdout
     else:
+        assert result.returncode == 0, result.stdout + result.stderr
         assert adapters == [expected], result.stdout
 
 
@@ -930,7 +944,7 @@ def test_doctor_tolerates_a_conf_that_still_declares_removed_keys(tmp_path):
     curl = "#!/bin/sh\nprintf '%s\\n' '{\"data\":[{\"id\":\"m-1\"}]}'\nprintf '%s\\n' '__CCMORPH_STATUS__200'\n"
     result, _, _ = run_doctor(
         tmp_path / "legacy",
-        "type=apikey\nbase_url=https://example.test\napi_key=k\ntransport=tunnel\n"
+        "type=apikey\nbase_url=https://example.test\napi_key=k\ntransport=tunnel\nmodel=m-1\n"
         "forward_ip=192.0.2.46\nsubagent_model=legacy-subagent-model\nlean=true\n", curl)
     assert result.returncode == 0, result.stderr
     assert "transport= was removed" in result.stderr
@@ -1199,7 +1213,7 @@ def test_doctor_warns_when_masking_is_on_for_a_route_that_cannot_mask(tmp_path, 
 def test_doctor_stays_quiet_when_masking_covers_the_route(tmp_path):
     """A gateway route is fronted by the shim, so masking on there is the
     promise kept (GH-293): no warning line, and the verdict stays ready."""
-    conf = "type=apikey\nbase_url=https://example.test\napi_key=k\nenv.CCMORPH_MASK=1\n"
+    conf = "type=apikey\nbase_url=https://example.test\napi_key=k\nenv.CCMORPH_MASK=1\nmodel=m-1\n"
     result, _, _ = run_doctor(tmp_path, conf, OK_CURL)
     assert result.returncode == 0, result.stdout
     assert "masking" not in result.stdout
@@ -1224,7 +1238,7 @@ def test_doctor_fails_a_mask_value_the_shim_refuses_issue_411(tmp_path):
 # the gateway 400 Alex met on his phone — and nothing upstream of the phone
 # said so. The doctor row is that machine signal: what the hosted edge
 # published it pins (served) against what this profile itself maps (requested).
-RC_GATEWAY_CONF = ("type=apikey\nbase_url=https://example.test\napi_key=k\n"
+RC_GATEWAY_CONF = ("type=apikey\nbase_url=https://example.test\napi_key=k\nmodel=m-1\n"
                    "env.ANTHROPIC_DEFAULT_HAIKU_MODEL=deepseek-v4.1-flash\n"
                    "env.ANTHROPIC_DEFAULT_FABLE_MODEL=gpt-6-astra\n")
 
@@ -1547,7 +1561,7 @@ def test_doctor_ends_with_a_verdict(tmp_path, case):
     ready to run, or what must be fixed first."""
     if case == "gateway-ok":
         result, _, _ = run_doctor(
-            tmp_path, "type=apikey\nbase_url=https://example.test\napi_key=k\n", OK_CURL)
+            tmp_path, "type=apikey\nbase_url=https://example.test\napi_key=k\nmodel=m-1\n", OK_CURL)
     elif case == "missing-credential":
         result, _, _ = run_doctor(tmp_path, "type=apikey\nbase_url=https://example.test\n")
     elif case == "nothing-to-pick-gh-862":
@@ -1681,7 +1695,7 @@ def test_doctor_healthy_profile_has_no_skip_lines(tmp_path, case):
     """A working profile must not print a SKIP line a first-time user cannot act
     on, and every line must carry its status word."""
     if case == "gateway":
-        conf, curl = "type=apikey\nbase_url=https://example.test\napi_key=k\n", OK_CURL
+        conf, curl = "type=apikey\nbase_url=https://example.test\napi_key=k\nmodel=m-1\n", OK_CURL
     elif case == "native":
         conf, curl = "type=apikey\napi_key=k\n", OK_CURL
     else:
