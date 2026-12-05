@@ -10,7 +10,7 @@ import (
 	"path/filepath"
 	"time"
 
-	"github.com/akleizor/ccmorph/util/paths"
+	"github.com/akleizor/ccmorph/util"
 )
 
 // refreshAuthDir runs cliproxyapi's one-shot refresh on a profile's auth dir:
@@ -62,13 +62,7 @@ func clipAuthFile(dir, kind string) (clipAuth, error) {
 // findClipAuth reads the sign-in from the auth dir. Symlinks are not followed: a
 // credential outside the 0700 auth root is not this profile's.
 func findClipAuth(dir, kind string) (clipAuth, error) {
-	qdir := paths.GlobQuote(dir)
-	files := []string{}
-	for _, pattern := range []string{filepath.Join(qdir, "*.json"), filepath.Join(qdir, "*", "*.json")} {
-		m, _ := filepath.Glob(pattern)
-		files = append(files, m...)
-	}
-	for _, p := range files {
+	for _, p := range util.SignInFiles(dir) {
 		if fi, err := os.Lstat(p); err != nil || !fi.Mode().IsRegular() {
 			continue
 		}

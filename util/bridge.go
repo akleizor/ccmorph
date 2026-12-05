@@ -128,19 +128,14 @@ var antigravityCatalogJSON []byte
 // antigravityOnly is whether every sign-in in the dir is an Antigravity one,
 // which is the one case the catalogue is handed over: models.catalog replaces
 // the binary's whole catalogue, so a mixed bridge would lose the other
-// providers' sections. A sign-in is named by its account (no extension); kv.db
-// beside it is SQLite, and bridge records and dotfiles are not sign-ins.
+// providers' sections. Sign-ins are discovered by SignInFiles, the one owner
+// shared with the login and quota readers: *.json and one level of account
+// subdirectories, dot entries skipped, and the SQLite kv.db beside them is not
+// JSON, so no pattern reads it.
 func antigravityOnly(authDir string) bool {
-	entries, err := os.ReadDir(authDir)
-	if err != nil {
-		return false
-	}
 	found := false
-	for _, e := range entries {
-		if e.IsDir() || e.Name() == "kv.db" || strings.HasPrefix(e.Name(), ".") {
-			continue
-		}
-		raw, err := os.ReadFile(filepath.Join(authDir, e.Name()))
+	for _, p := range SignInFiles(authDir) {
+		raw, err := os.ReadFile(p)
 		if err != nil {
 			continue
 		}
