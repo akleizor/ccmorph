@@ -152,13 +152,27 @@ func renderEntry(w io.Writer, e Entry, color bool) {
 	if e.Balance != "" {
 		emit(w, "  balance "+e.Balance, color, style)
 	}
-	// A gateway whose endpoint answered nothing says what its numbers are made
-	// of before the reason line: the zero above is local receipts, not a
-	// reading that found no spend, and doctor is the command that checks the
-	// endpoint (#726). Two lines so neither is cut at the width.
-	if e.Checked != nil && !*e.Checked {
+	// A gateway whose endpoint answered with a refusal or a server error says
+	// what it heard and the command that changes the state (#1213): the reason
+	// and the next step are one line while they fit, and the command takes its
+	// own line past the width so a long profile name never cuts it. The
+	// diagnostic comes first so an HTTP refusal never renders as the silence
+	// the unreachable pair describes.
+	if pe := e.GatewayProbeError; pe != nil {
+		if line := "  " + pe.Reason + " — " + pe.NextStep; len([]rune(line)) <= maxWidth {
+			emitWhole(w, line, color, style)
+		} else {
+			emit(w, "  "+pe.Reason, color, style)
+			emitWhole(w, "  "+pe.NextStep, color, style)
+		}
+	} else if e.Checked != nil && !*e.Checked {
+		// A gateway whose endpoint answered nothing says what its numbers are
+		// made of before the reason line: the zero above is local receipts, not
+		// a reading that found no spend, and doctor is the command that checks
+		// the endpoint (#726). The hint is whole, as every command this view
+		// prints is: a cut command runs as nothing.
 		emit(w, "  gateway not reachable — spend from local receipts only", color, style)
-		emit(w, "  check it: ccmorph doctor "+e.Profile, color, style)
+		emitWhole(w, "  check it: ccmorph doctor "+e.Profile, color, style)
 	}
 	if reason != "" {
 		emit(w, "  "+reason, color, style)

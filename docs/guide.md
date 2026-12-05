@@ -802,10 +802,14 @@ a cost, the profile shows the turns and tokens it served and `cost unknown`, and
 budget bar says `cost unknown` in place of a percent — never the 0% of a month with no
 spend; when only some did, a second line says how many turns had no price; and a profile
 with no receipts this month says `not used this month`. An API-key gateway's own endpoint
-is also asked whether it answers (its model list, a free GET, the way doctor asks it):
-when it answers nothing, the row adds `gateway not reachable — spend from local receipts
-only` and names `ccmorph doctor`, so the zero of a dead gateway never reads as a free
-month.
+is also asked whether it answers (its model list, a free GET, the way doctor asks it),
+and the answer is read as a verdict: a refused key (HTTP 401) adds `sign-in refused —
+replace it: ccmorph config <profile>`, a server error (HTTP 5xx) adds `gateway answered
+<status> — check it: ccmorph doctor <profile>`, and only an endpoint that answers nothing
+adds `gateway not reachable — spend from local receipts only` with `ccmorph doctor`, so
+neither a dead gateway nor a broken credential reads as a free month. Other answers — a
+200, or a 403, 404 or 405 that can mean the listing is not permitted — leave the probe
+marked `checked` true.
 A Claude account, Claude token or provider profile writes the same receipts: a Claude account is not
 billed per token, so its row carries `estimated_cost` at the models.dev list price and
 the screen marks it `(est.)`. `usage_route=direct` turns that off for one profile.
@@ -817,9 +821,12 @@ never sent to any other host.
 `ccmorph quota --json` prints the same data for tools (profile, kind, plan, windows with
 `used` as a fraction and `resets_at` as a Unix second, `read_at`, `age_seconds`, `stale`,
 `error`, `spend`, `balance`, and, for a gateway profile whose endpoint was probed,
-`checked`: `false` when the endpoint answered nothing this run, so the spend beside it
-is local receipts only). `plan`, `error`, `spend` and `balance` are on every row:
-empty strings for missing `plan`, `error` or `balance`, and `null` for missing `spend`.
+`checked`: `false` when the endpoint answered nothing, refused the key (401) or reported
+a server error (5xx) this run, so the spend beside it is local receipts only, and a
+refusal or server error also carries `gateway_probe_error` with the HTTP `status`, the
+`reason` and the `next_step` the text row prints). `plan`, `error`, `spend` and
+`balance` are on every row: empty strings for missing `plan`, `error` or `balance`, and
+`null` for missing `spend`.
 
 ## What is isolated, and what is shared
 
