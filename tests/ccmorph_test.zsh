@@ -3410,7 +3410,7 @@ test_add_apikey_preset_fills_endpoint_and_tiers() {
   assert_contains "$actual" 'env.ANTHROPIC_DEFAULT_OPUS_MODEL=deepseek-v4-pro' 'a preset must map the opus tier' || rc=1
   assert_contains "$actual" 'env.ANTHROPIC_DEFAULT_HAIKU_MODEL=deepseek-flash' 'a preset must map the haiku tier' || rc=1
   assert_contains "$out" 'Added dsk (API key → https://api.deepseek.com/anthropic)' 'the done line must name the kind and the endpoint' || rc=1
-  assert_contains "$err" 'API key for dsk — DeepSeek' 'add must name the provider' || rc=1
+  assert_contains "$err" 'Paste the complete API key, hidden, for DeepSeek' 'add must name the provider' || rc=1
   assert_not_contains "$err" 'Added dsk' 'the done line belongs on stdout, not stderr' || rc=1
   ccmorph add bogus <<< $'3\nnope\nk\n' >/dev/null 2>&1 && { print -u2 -- 'an unknown preset must be refused'; rc=1 }
   [[ ! -e "$HOME/.config/ccmorph/bogus.conf" ]] || { print -u2 -- 'a refused preset must save nothing'; rc=1 }
@@ -3445,7 +3445,7 @@ test_add_apikey_lists_anthropic_first() {
     print -u2 -- 'the provider list must open with Anthropic as row 1'
     rc=1
   }
-  assert_contains "$out" 'API key for anth — Anthropic (hidden): ' 'the key prompt must name Anthropic' || rc=1
+  assert_contains "$out" 'Paste the complete API key, hidden, for Anthropic (profile anth): ' 'the key prompt must name Anthropic' || rc=1
   assert_not_contains "$out" 'Base URL' 'the Anthropic row asks for no address' || rc=1
   rm -rf "$test_home"
   return $rc
@@ -3465,7 +3465,7 @@ test_add_apikey_native_endpoint_skips_adapter() {
     rm -rf "$test_home"
     return 1
   }
-  assert_contains "$out" 'API key for nativegw — http://native.invalid (hidden): ' \
+  assert_contains "$out" 'Paste the complete API key, hidden, for http://native.invalid (profile nativegw): ' \
     'the key prompt must name the service the key is for' || {
     rm -rf "$test_home"
     return 1
@@ -3509,7 +3509,7 @@ ${url}
 sk-pw
 " 2>&1) || rc=1
   assert_not_contains "$out" "$pw" 'the key prompt must not echo the endpoint password' || rc=1
-  assert_contains "$out" 'API key for pw — https://gw.example.invalid/y (hidden):' 'the key prompt must name the masked endpoint' || rc=1
+  assert_contains "$out" 'Paste the complete API key, hidden, for https://gw.example.invalid/y (profile pw):' 'the key prompt must name the masked endpoint' || rc=1
   out=$(ccmorph list 2>&1) || rc=1
   assert_not_contains "$out" "$pw" 'list must hide the endpoint password' || rc=1
   assert_contains "$out" 'https://gw.example.invalid/y' 'list must still name the host and path' || rc=1
@@ -3541,18 +3541,18 @@ sk-pw
     n=$(( n + 1 ))
     add_rc=0
     out=$(printf '3\ncustom\n%s\n' "https://GW.Example.invalid/${route}" | ccmorph add "spelled$n" 2>&1) || add_rc=$?
-    assert_contains "$out" "API key for spelled$n — https://GW.Example.invalid/${route} (hidden):" \
+    assert_contains "$out" "Paste the complete API key, hidden, for https://GW.Example.invalid/${route} (profile spelled$n):" \
       'the key prompt must name a userinfo-free endpoint exactly as typed' || rc=1
     [[ $add_rc -eq 1 ]] || { print -u2 -- 'add must stop at EOF without a key'; rc=1 }
   done
   add_rc=0
   out=$(printf '3\ncustom\n\n' | ccmorph add blank 2>&1) || add_rc=$?
-  assert_contains "$out" 'API key for blank — api.anthropic.com (hidden):' \
+  assert_contains "$out" 'Paste the complete API key, hidden, for api.anthropic.com (profile blank):' \
     'the key prompt must name the default for a blank endpoint' || rc=1
   [[ $add_rc -eq 1 ]] || { print -u2 -- 'add must stop at EOF without a key'; rc=1 }
   add_rc=0
   out=$(printf '3\nanthropic\n' | ccmorph add native 2>&1) || add_rc=$?
-  assert_contains "$out" 'API key for native — Anthropic (hidden):' \
+  assert_contains "$out" 'Paste the complete API key, hidden, for Anthropic (profile native):' \
     'the key prompt must keep the chosen provider label' || rc=1
   [[ $add_rc -eq 1 && ! -e "$HOME/endpoint-probed" ]] || {
     print -u2 -- 'add without a key must exit 1 without probing'
@@ -3632,7 +3632,7 @@ test_help_teaches_credential_type_not_gateway_shape() {
     'help must name a Claude account, not a Subscription' || rc=1
   assert_contains "$help" 'for scripts/CI' \
     'help must say when to choose a token over a Claude account' || rc=1
-  assert_contains "$help" 'quota cannot read plan usage' \
+  assert_contains "$help" 'Quota cannot read plan usage' \
     'help must say what a token profile cannot do' || rc=1
   assert_not_contains "$help" $'\n  proxy' \
     'help must not teach legacy proxy as a second profile type' || rc=1
@@ -10680,14 +10680,46 @@ exit 1'
   [[ "$(<"$HOME/.config/ccmorph/pwurl.conf")" == *'base_url=http://user:pw-canary835@gateway.invalid'* ]] \
     || { print -u2 -- 'the saved endpoint must keep the password the endpoint needs'; rc=1 }
   # A credential in the endpoint is judged on its own text, so a leak that drops
-  # the host is still caught. Typed without a scheme the save refuses it, but
-  # only after the check has named it.
-  for url in "http://user:$canary@$host" "http://$host/v1?key=$canary" "user:$canary@$host" "$host/v1?key=$canary"; do
+  # the host is still caught. A URL with a scheme is checked before its output
+  # is judged; a scheme-less answer is refused at its own question, so no
+  # key is asked for, nothing is sent, and nothing is saved.
+  for url in "http://user:$canary@$host" "http://$host/v1?key=$canary"; do
     (( ++n ))
     out=$(print -l apikey custom "$url" sk-urlleg-not-real | ccmorph add "canary$n" 2>/dev/null)
     assert_contains "$out" 'listing not allowed (HTTP 403) — the key was not checked' \
       'the check must have run before its output is judged' || rc=1
     assert_not_contains "$out" "$canary" 'no part of a URL credential may reach stdout' || rc=1
+  done
+  for url in "user:$canary@$host" "$host/v1?key=$canary"; do
+    (( ++n ))
+    local add_rc=0
+    out=$(print -l apikey custom "$url" sk-urlleg-not-real | ccmorph add "badurl$n" 2>&1) || add_rc=$?
+    (( add_rc != 0 )) || { print -u2 -- 'a scheme-less endpoint must cancel at its own question'; rc=1 }
+    assert_contains "$out" 'endpoint must be an http:// or https:// URL with a host' \
+      'a scheme-less endpoint must be refused at its own question' || rc=1
+    assert_not_contains "$out" 'Paste the complete API key' \
+      'a refused endpoint must not ask for a key' || rc=1
+    assert_not_contains "$out" 'listing not allowed' \
+      'a refused endpoint must not be probed' || rc=1
+    [[ ! -e "$HOME/.config/ccmorph/badurl$n.conf" ]] \
+      || { print -u2 -- 'a refused endpoint must save no profile'; rc=1 }
+    assert_not_contains "$out" "$canary" 'no part of a URL credential may reach output' || rc=1
+  done
+  # A numeric port curl cannot connect to is refused at the same question,
+  # before a key is asked for, probed or saved.
+  for url in "http://$host:99999" "http://$host:0"; do
+    (( ++n ))
+    local add_rc=0
+    out=$(print -l apikey custom "$url" sk-urlleg-not-real | ccmorph add "badport$n" 2>&1) || add_rc=$?
+    (( add_rc != 0 )) || { print -u2 -- 'an out-of-range port must cancel at its own question'; rc=1 }
+    assert_contains "$out" 'endpoint must be an http:// or https:// URL with a host' \
+      'an out-of-range port must be refused at its own question' || rc=1
+    assert_not_contains "$out" 'Paste the complete API key' \
+      'a refused endpoint must not ask for a key' || rc=1
+    assert_not_contains "$out" 'listing not allowed' \
+      'a refused endpoint must not be probed' || rc=1
+    [[ ! -e "$HOME/.config/ccmorph/badport$n.conf" ]] \
+      || { print -u2 -- 'a refused endpoint must save no profile'; rc=1 }
   done
   # The blank endpoint is Anthropic's own; a 403 on its listing is the same answer.
   out=$(print -l apikey custom '' sk-native-not-real | ccmorph add natforbid 2>&1)

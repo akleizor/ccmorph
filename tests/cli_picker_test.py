@@ -429,6 +429,24 @@ class PickerTTYTest(unittest.TestCase):
         path.write_text(f"#!/bin/sh\nprintf '%s\\n' {logins}\n")
         path.chmod(0o755)
 
+    def recording_bridge(self, providers, log, extra=()):
+        """A fake bridge that records every call, answers --help with the given
+        logins (and any extra flags), and fails any login after naming its
+        argv — so a test can prove no login ran or which ID one selected."""
+        path = self.tmp / 'bin' / 'cliproxyapi'
+        body = '#!/bin/sh\nprintf "%s\\n" "$*" >> "$BRIDGE_LOG"\n'
+        body += 'if [ "$1" = --help ]; then\n'
+        for provider in providers:
+            body += f'  echo "  -{provider}-login"\n'
+        for flag in extra:
+            body += f'  echo "  -{flag}"\n'
+        body += '  exit 0\nfi\n'
+        body += 'printf "LOGIN_ARGS=%s\\n" "$*"\n'
+        body += 'exit 1\n'
+        path.write_text(body)
+        path.chmod(0o755)
+        return log
+
     def field(self, name, key):
         lines = (self.state / f'{name}.conf').read_text().splitlines()
         values = [line.split('=', 1)[1] for line in lines if line.startswith(key + '=')]
@@ -908,8 +926,8 @@ class PickerTTYTest(unittest.TestCase):
         self.spec('Provider=custom')
         rc, out, missed = run_pty('ccmorph add pw', env, [
             (b'Sign-in method', b'\x1b[B' * 2 + b'\r'),
-            (b'Endpoint (blank', endpoint.encode() + b'\n'),
-            (b'API key for pw', b'fixture-key\n'),
+            (b'Endpoint (http', endpoint.encode() + b'\n'),
+            (b'Paste the complete API key, hidden, for', b'fixture-key\n'),
         ], size=(40, 140))
         self.assertIsNone(missed, out)
         self.assertEqual(rc, 0, out)
@@ -1754,8 +1772,9 @@ class PickerTTYTest(unittest.TestCase):
         self.assertEqual(rc, 1, out)
         self.assertIn('Cancelled', out)  # the leave is answered, not silent
         self.assertIn('\x1b[38;2;215;119;87m\x1b[1mSign-in method — demo\x1b[0m', out)
-        self.assertIn('\x1b[38;2;177;185;249mClaude account\x1b[0m    \x1b[38;2;153;153;153mSign in with your browser\x1b[0m', out)
-        self.assertIn('Sign in to Mockprov with your browser', out)  # the stub bridge's row
+        self.assertIn('\x1b[38;2;177;185;249mClaude account\x1b[0m    \x1b[38;2;153;153;153mBrowser sign-in to your Claude account\x1b[0m', out)
+        self.assertIn('Browser/device, may open a browser, cliproxyapi:', out)  # the stub bridge's row
+        self.assertIn('details: ccmorph help add', out)
         self.assertNotIn('type to filter', out)
         self.assertNotIn('Select [', out)
         self.assertFalse((self.tmp / 'fzf.log').exists())
@@ -1772,10 +1791,12 @@ class PickerTTYTest(unittest.TestCase):
         self.assertIsNone(missed, out)
         self.assertEqual(rc, 1, out)  # intentional cancellation, before login
         self.assertFalse((self.tmp / 'fzf.log').exists())
-        self.assertIn('\x1b[38;2;177;185;249mClaude account\x1b[0m    \x1b[38;2;153;153;153mSign in with your browser\x1b[0m', out)
-        self.assertIn('API key           \x1b[38;2;153;153;153mAnthropic or a gateway\x1b[0m', out)
-        # GH-290: the row must say when a token beats a browser sign-in and what it cannot do.
-        self.assertIn('Claude token      \x1b[38;2;153;153;153mFor scripts/CI; quota cannot read plan usage\x1b[0m', out)
+        self.assertIn('\x1b[38;2;177;185;249mClaude account\x1b[0m    \x1b[38;2;153;153;153mBrowser sign-in to your Claude account\x1b[0m', out)
+        self.assertIn('API key           \x1b[38;2;153;153;153mPaste an API key from Anthropic or your gateway\x1b[0m', out)
+        # The row says what a token is for and its expected shape; the quota
+        # caveat lives in help add.
+        self.assertIn('Claude token      \x1b[38;2;153;153;153mPaste an sk-ant-oat01- token for scripts/CI\x1b[0m', out)
+        self.assertIn('details: ccmorph help add', out)
         self.assertFalse((self.state / 'demo.conf').exists())
 
     def test_labeled_menu_and_help_remain_plain_when_color_is_disabled(self):
@@ -1802,7 +1823,7 @@ class PickerTTYTest(unittest.TestCase):
         self.spec('Sign-in method=token')
         rc, out, missed = run_pty('ccmorph add demo', env, [
             (b'Sign-in method', b'\x1b[B\r'),
-            (b'Paste token for', b'sk-ant-oat01-picker-echo-fixture-not-real-00000000000\n'),
+            (b'Paste the Claude token', b'sk-ant-oat01-picker-echo-fixture-not-real-00000000000\n'),
         ])
         self.assertIsNone(missed, out)
         self.assertEqual(rc, 0, out)
@@ -1818,7 +1839,7 @@ class PickerTTYTest(unittest.TestCase):
         self.spec('Provider=anthropic')
         rc, out, missed = run_pty('ccmorph add demo', env, [
             (b'Sign-in method', b'\x1b[B' * 2 + b'\r'),  # API key — Anthropic or a gateway
-            (b'API key for demo', b'sk-ant-fixture\n'),  # … — Anthropic (hidden):
+            (b'Paste the complete API key, hidden, for', b'sk-ant-fixture\n'),  # … — Anthropic (hidden):
         ])
         self.assertIsNone(missed, out)
         self.assertEqual(rc, 0, out)
@@ -1837,7 +1858,7 @@ class PickerTTYTest(unittest.TestCase):
             self.assertIn(flag, log)
         # The row asks for the key only, named for its service: no address, no
         # tier mapping. The key is checked against Anthropic's own address only.
-        self.assertIn('API key for demo — Anthropic', out)
+        self.assertIn('Paste the complete API key, hidden, for Anthropic', out)
         self.assertNotIn('Base URL', out)
         self.assertEqual(self.field('demo', 'type'), 'apikey')
         self.assertEqual(self.field('demo', 'api_key'), 'sk-ant-fixture')
@@ -1855,10 +1876,287 @@ class PickerTTYTest(unittest.TestCase):
         flat = '\n'.join(screen(out))
         for row in ('  Sign-in method — demo › API key',
                     '  Provider — demo › Anthropic',
-                    '  API key for demo — Anthropic (hidden):'):
+                    '  Paste the complete API key, hidden, for Anthropic (profile demo):'):
             self.assertIn(row, flat, out)
         for residue in ('Enter Submit', '❯', 'Select [', '(q to cancel)', '↑/↓ Move', '…'):
             self.assertNotIn(residue, flat)
+
+    def test_add_picker_discloses_sign_in_methods_gh_1210(self):
+        """Issue #1210: the first add screen said only bare labels, so choosing
+        a browser row launched a login with no warning. Each row now names its
+        method — browser, device code, or an offline paste — and its product
+        or credential prefix before the choice; every provider row names the
+        cliproxyapi prerequisite; cancel starts no login and a selection sends
+        the row's unchanged ID."""
+        env = self.env(fzf=True)
+        log = self.tmp / 'bridge.log'
+        env['BRIDGE_LOG'] = str(log)
+        # A new provider and a separate device flag: the flag is not a row,
+        # and the unknown provider is disclosed as browser-or-device, never
+        # assumed to be an offline paste.
+        self.recording_bridge(
+            ['claude', 'antigravity', 'codex', 'devin', 'kimi-ai', 'kimi', 'meta', 'xai', 'newprov'],
+            log, extra=['codex-device-login'])
+        rc, out, missed = run_pty(
+            'ccmorph add demo', env, [(b'details: ccmorph help add', b'\x1b')], size=(30, 80))
+        self.assertIsNone(missed, out)
+        self.assertEqual(rc, 1, out)
+        plain = re.sub(r'\x1b\[[0-?]*[ -/]*[@-~]', '', out)
+        for row in (
+                'Browser sign-in to your Claude account',
+                'Paste an sk-ant-oat01- token for scripts/CI',
+                'Paste an API key from Anthropic or your gateway',
+                'Browser via cliproxyapi: Google Antigravity',
+                'Browser via cliproxyapi: ChatGPT (Codex)',
+                'Browser via cliproxyapi: Devin account',
+                'May open a browser: device code via cliproxyapi:',
+                'Browser/device, may open a browser, cliproxyapi:',
+                'details: ccmorph help add'):
+            self.assertIn(row, plain, out)
+        self.assertGreaterEqual(
+            plain.count('May open a browser: device code via cliproxyapi:'), 4,
+            'every device row must say a browser may open before the choice: ' + out)
+        self.assertEqual(plain.count('ChatGPT (Codex)'), 1,
+                         'the separate codex-device-login flag added a second Codex row')
+        self.assertNotIn('codex-device', plain)
+        # The detail wraps rather than cutting its tail: the account every
+        # device row names stays visible after the method and the bridge.
+        for detail in ('kimi.ai account', 'kimi.com account', 'Meta AI', 'xAI (Grok)'):
+            self.assertIn(detail, plain, out)
+        # Leaving before a choice launched nothing: the bridge only answered
+        # its discovery --help.
+        self.assertEqual(log.read_text().splitlines(), ['--help'])
+        # The reviewer's 37-cell detail column (a 67-column terminal): the
+        # whole warning, the bridge and the account survive on wrapped lines.
+        rc, out, missed = run_pty(
+            'ccmorph add wrapped', env, [(b'May open a browser', b'\x1b')], size=(30, 67))
+        self.assertIsNone(missed, out)
+        self.assertEqual(rc, 1, out)
+        plain = re.sub(r'\x1b\[[0-?]*[ -/]*[@-~]', '', out)
+        for want in ('May open a browser', 'device code', 'cliproxyapi',
+                     'kimi.ai account', 'kimi.com account', 'xAI (Grok)'):
+            self.assertIn(want, plain, out)
+        # An explicit selection sends the row's own login ID, unchanged.
+        log.write_text('')
+        rc, out, missed = run_pty(
+            'ccmorph add picked', env,
+            [(b'Esc Cancel', b'\x1b[B' * 9 + b'\r')], size=(30, 120))
+        self.assertIsNone(missed, out)
+        self.assertEqual(rc, 1, out)  # the stub login fails, after naming itself
+        self.assertIn('LOGIN_ARGS=-xai-login', out)
+        self.assertNotIn('-codex-device-login', out)
+        self.assertFalse((self.state / 'picked.conf').exists())
+        # Without the bridge the three core methods still say their method, and
+        # the More row leads with the prerequisite and the existing recovery.
+        (self.tmp / 'bin' / 'cliproxyapi').unlink()
+        (self.tmp / 'bin' / 'brew').write_text('#!/bin/sh\nexit 0\n')
+        (self.tmp / 'bin' / 'brew').chmod(0o755)
+        bare = self.env(fzf=True)
+        rc, out, missed = run_pty(
+            'ccmorph add bare', bare, [(b'details: ccmorph help add', b'\x1b')], size=(30, 120))
+        self.assertIsNone(missed, out)
+        self.assertEqual(rc, 1, out)
+        plain = re.sub(r'\x1b\[[0-?]*[ -/]*[@-~]', '', out)
+        self.assertIn('Browser sign-in to your Claude account', plain, out)
+        self.assertIn('Paste an sk-ant-oat01- token for scripts/CI', plain, out)
+        self.assertIn('Paste an API key from Anthropic or your gateway', plain, out)
+        self.assertIn('Needs cliproxyapi: Antigravity, Codex, Devin, Kimi For Coding (global)', plain, out)
+        rc, out, missed = run_pty(
+            'ccmorph add more', bare, [(b'Esc Cancel', b'\x1b[B' * 3 + b'\r')], size=(30, 120))
+        self.assertIsNone(missed, out)
+        self.assertEqual(rc, 1, out)
+        plain = re.sub(r'\x1b\[[0-?]*[ -/]*[@-~]', '', out)
+        self.assertIn('Browser or device sign-in to Antigravity', plain, out)
+        self.assertIn('brew install cliproxyapi', plain, out)
+        self.assertIn('ccmorph add more', plain, out)
+        self.assertFalse((self.state / 'more.conf').exists())
+        # A piped menu takes a numeric and a name answer exactly as before and
+        # asks for no extra confirmation.
+        for name, answer in (('numeric', '2\n'), ('named', 'token\n')):
+            token = 'sk-ant-oat01-' + 'fixture' * 4
+            result = subprocess.run(
+                ['zsh', '-fc', 'source "$1"\nccmorph add ' + name, 'test', str(CCMORPH)],
+                env=bare, input=answer + token + '\n', capture_output=True, text=True,
+                timeout=HANG_TIMEOUT)
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            self.assertEqual(self.field(name, 'token'), token)
+            self.assertNotIn(token, result.stdout + result.stderr)
+            self.assertEqual((result.stdout + result.stderr).count('details: ccmorph help add'), 1,
+                             result.stdout + result.stderr)
+
+    def test_add_credential_prompts_lead_with_the_format_gh_1210(self):
+        """Issue #1210 review: the hidden prompts' expected-format guidance
+        sat after the profile name, and the native input heading is fitted to
+        one line, so a long name could cut the guidance off. The format and the
+        service now lead the heading, and the profile name is last, so the one
+        thing a narrow heading drops is the name."""
+        env = self.env()
+        long_name = 'p' + 'x' * 70
+        rc, out, missed = run_pty(
+            'ccmorph add ' + long_name, env,
+            [(b'Sign-in method', b'\x1b[B\r'),
+             (b'Paste the Claude token (starts with', b'\n')], size=(24, 80))
+        self.assertIsNone(missed, out)
+        self.assertEqual(rc, 1, out)  # empty paste refuses, after the prompt
+        plain = re.sub(r'\x1b\[[0-?]*[ -/]*[@-~]', '', out)
+        prompt = [line for line in plain.splitlines() if 'Paste the Claude token' in line]
+        self.assertTrue(prompt, out)
+        self.assertIn('starts with', prompt[0], out)
+        self.assertIn('hidden', prompt[0], out)
+        # The API-key heading leads with the complete-key guidance and the
+        # service; the long profile name is what the fit can cut.
+        rc, out, missed = run_pty(
+            'ccmorph add ' + long_name, env,
+            [(b'Sign-in method', b'\x1b[B' * 2 + b'\r'),
+             (b'Select [1-', b'2\n'),
+             (b'Paste the complete API key, hidden, for DeepSeek', b'sk-ds\n')],
+            size=(24, 80))
+        self.assertIsNone(missed, out)
+        self.assertEqual(rc, 0, out)
+        plain = re.sub(r'\x1b\[[0-?]*[ -/]*[@-~]', '', out)
+        prompt = [line for line in plain.splitlines() if 'Paste the complete API key' in line]
+        self.assertTrue(prompt, out)
+        self.assertIn('hidden', prompt[0], out)
+        self.assertIn('DeepSeek', prompt[0], out)
+
+    def test_add_footer_and_help_explain_the_menu_gh_1210(self):
+        """Issue #1210: the first add menu ends with one non-row line pointing
+        at `ccmorph help add`, that page explains every mode and format, and no
+        other picker inherits the footer. The line survives a scrolled frame,
+        folds with the menu on selection or Esc, and prints once in the dumb
+        and piped paths and in a piped retry."""
+        env = self.env(fzf=True)
+        log = self.tmp / 'bridge.log'
+        env['BRIDGE_LOG'] = str(log)
+        providers = ['antigravity', 'codex', 'devin', 'kimi-ai', 'kimi', 'meta', 'xai',
+                     'newprov', 'another', 'eleventh']
+        self.recording_bridge(providers, log)
+        footer = 'details: ccmorph help add'
+        native_controls = '↑/↓ Move · Home/End Jump · Enter Select · Esc Cancel'
+        # 80 columns, a short screen: the footer is in the first frame, one per
+        # painted frame, and still there after the list scrolls.
+        rc, out, missed = run_pty(
+            'ccmorph add demo', env,
+            [(b'details: ccmorph help add', b'\x1b[B' * 12), (b'\xe2\x86\x91', b'\x1b')],
+            size=(10, 80))
+        self.assertIsNone(missed, out)
+        self.assertEqual(rc, 1, out)
+        plain = re.sub(r'\x1b\[[0-?]*[ -/]*[@-~]', '', out)
+        frames = [frame for frame in plain.split('Sign-in method — demo')
+                  if native_controls in frame]
+        self.assertTrue(frames, out)
+        for frame in frames:
+            self.assertEqual(frame.count(footer), 1,
+                             'a painted frame must carry exactly one footer: %r' % frame)
+        self.assertIn('↑', frames[-1], 'the footer must survive a scrolled frame')
+        self.assertNotIn(footer, '\n'.join(screen(out, 80)),
+                         'the footer stayed on the finished screen')
+        # Esc folds it away too.
+        rc, out, missed = run_pty(
+            'ccmorph add esc', env, [(b'details: ccmorph help add', b'\x1b')], size=(24, 80))
+        self.assertIsNone(missed, out)
+        self.assertEqual(rc, 1, out)
+        self.assertNotIn(footer, '\n'.join(screen(out, 80)))
+        # Selecting a row folds it with the menu as well: the login screen
+        # that follows carries no dismissed footer.
+        rc, out, missed = run_pty(
+            'ccmorph add picked', env,
+            [(b'details: ccmorph help add', b'\x1b[B' * 9 + b'\r')], size=(24, 80))
+        self.assertIsNone(missed, out)
+        self.assertEqual(rc, 1, out)
+        self.assertIn('LOGIN_ARGS=-xai-login', out)
+        self.assertNotIn(footer, '\n'.join(screen(out, 80)),
+                         'the footer stayed on the finished screen after a selection')
+        # A dumb terminal paints it once, in plain text, with no cursor codes.
+        dumb = {**self.env(fzf=True), 'TERM': 'dumb'}
+        dumb['BRIDGE_LOG'] = str(log)
+        rc, out, missed = run_pty(
+            'ccmorph add dumb', dumb, [(b'details: ccmorph help add', b'\x1b')], size=(24, 80))
+        self.assertIsNone(missed, out)
+        self.assertEqual(rc, 1, out)
+        self.assertEqual(out.count(footer), 1, out)
+        self.assertNotIn('\x1b[', out)
+
+        def help_add(env_for_help):
+            result = subprocess.run(
+                ['zsh', '-fc', 'source "$1"\nccmorph help add', 'test', str(CCMORPH)],
+                env=env_for_help, capture_output=True, text=True, timeout=HANG_TIMEOUT)
+            return result.stdout + result.stderr
+
+        bridged = help_add(env)
+        # The API-key Provider submenu and an unrelated picker get none: the
+        # footer is passed only from the first add menu.
+        (self.tmp / 'bin' / 'fzf').unlink(missing_ok=True)
+        (self.tmp / 'bin' / 'cliproxyapi').unlink(missing_ok=True)
+        nofzf = self.env()
+        rc, out, missed = run_pty(
+            'ccmorph add submenu', nofzf,
+            [(b'details: ccmorph help add', b'\x1b[B' * 2 + b'\r'),
+             (b'Provider', b'q\r')], size=(24, 100))
+        self.assertIsNone(missed, out)
+        self.assertEqual(rc, 1, out)
+        plain = re.sub(r'\x1b\[[0-?]*[ -/]*[@-~]', '', out)
+        frames = [frame for frame in plain.split('Sign-in method — submenu')
+                  if native_controls in frame]
+        self.assertTrue(frames, out)
+        for frame in frames:
+            self.assertEqual(frame.count(footer), 1,
+                             'a painted frame must carry exactly one footer: %r' % frame)
+        self.assertNotIn(footer, out[out.index('Provider — submenu'):], out)
+        rc, out, missed = run_pty(
+            'ccm_ui_select native Choose "a\tA\tFirst\nb\tB\tSecond"', nofzf,
+            [(b'Esc Cancel', b'\r')])
+        self.assertIsNone(missed, out)
+        self.assertEqual(rc, 0, out)
+        self.assertNotIn(footer, out)
+        # A piped list prints it once after the list, before the first answer;
+        # an invalid answer then a valid one still selects exactly as before.
+        piped = subprocess.run(
+            ['zsh', '-fc', 'source "$1"\nccmorph add piped', 'test', str(CCMORPH)],
+            env=nofzf, input='bogus\n3\nanthropic\npiped-key\n',
+            capture_output=True, text=True, timeout=HANG_TIMEOUT)
+        self.assertEqual(piped.returncode, 0, piped.stdout + piped.stderr)
+        asked = piped.stdout + piped.stderr
+        self.assertEqual(asked.count(footer), 1, asked)
+        self.assertIn('try 1 of 3', piped.stderr)
+        self.assertEqual(self.field('piped', 'api_key'), 'piped-key')
+        # help add explains the modes and formats, conditioned on the bridge.
+        flat = re.sub(r'\s+', ' ', bridged)
+        for phrase in (
+                'Browser sign-in through cliproxyapi: Antigravity, Codex, Devin.',
+                'Device-code sign-in through cliproxyapi (may open a browser):',
+                'Kimi For Coding (global), Kimi For Coding (China), Meta, xAI.',
+                'More sign-ins: browser and device-code sign-ins use cliproxyapi.',
+                'Install it: brew install cliproxyapi',
+                'claude setup-token', 'sk-ant-oat01-',
+                'API keys have no universal prefix',
+                'Custom endpoint: an http:// or https:// URL with a host; leave it blank for api.anthropic.com.'):
+            self.assertIn(phrase, flat, bridged)
+        self.assertNotIn('offline', flat.lower(), bridged)
+        unbridged = help_add(nofzf)
+        flat = re.sub(r'\s+', ' ', unbridged)
+        self.assertIn('claude setup-token', flat, unbridged)
+        self.assertIn('sk-ant-oat01-', flat, unbridged)
+        self.assertIn('API keys have no universal prefix', flat, unbridged)
+        self.assertIn('Custom endpoint: an http:// or https:// URL with a host', flat, unbridged)
+        # The More row's offer and the bridge that enables it are on the page
+        # even when no bridge is installed; only the discovered names wait for
+        # one.
+        self.assertIn('More sign-ins: browser and device-code sign-ins use cliproxyapi.', flat, unbridged)
+        self.assertIn('Install it: brew install cliproxyapi', flat, unbridged)
+        self.assertNotIn('Browser sign-in through cliproxyapi:', flat, unbridged)
+        # At 80 columns the page wraps without losing a word, and the groups
+        # stay visible.
+        self.recording_bridge(providers, log)
+        rc, out, missed = run_pty('ccmorph help add', env, [], size=(40, 80))
+        self.assertIsNone(missed, out)
+        self.assertEqual(rc, 0, out)
+        rows = screen(out, 80)
+        self.assertTrue(all(cells(row) <= 80 for row in rows),
+                        max(rows, key=cells))
+        flat = re.sub(r'\s+', ' ', '\n'.join(rows))
+        self.assertIn('Browser sign-in through cliproxyapi: Antigravity, Codex, Devin.', flat)
+        self.assertIn('Device-code sign-in through cliproxyapi (may open a browser):', flat)
 
     def test_numbered_add_folds_each_answered_step_to_one_line_issue_361(self):
         # The owner's follow-up on #361: with no fzf on PATH the provider
@@ -1869,14 +2167,14 @@ class PickerTTYTest(unittest.TestCase):
         rc, out, missed = run_pty('ccmorph add eps', env, [
             (b'Sign-in method', b'\x1b[B' * 2 + b'\r'),  # API key
             (b'Select [1-', b'2\n'),                     # DeepSeek, the first gateway
-            (b'API key for eps', b'sk-ds-fixture\n'),
+            (b'Paste the complete API key, hidden, for', b'sk-ds-fixture\n'),
         ])
         self.assertIsNone(missed, out)
         self.assertEqual(rc, 0, out)
         flat = '\n'.join(screen(out))
         for row in ('  Sign-in method — eps › API key',
                     '  Provider — eps › DeepSeek',
-                    '  API key for eps — DeepSeek (hidden):'):
+                    '  Paste the complete API key, hidden, for DeepSeek (profile eps):'):
             self.assertIn(row, flat, out)
         for residue in ('Enter Submit', '❯', 'Select [', '(q to cancel)', '↑/↓ Move', '…'):
             self.assertNotIn(residue, flat)
@@ -1896,7 +2194,7 @@ class PickerTTYTest(unittest.TestCase):
         rc, out, missed = run_pty('ccmorph add demo', env, [
             (b'Sign-in method', b'\x1b[B' * 2 + b'\r'),
             (b'Provider', b'anthropic\r'),  # filter the list, accept the top match
-            (b'API key for demo', b'sk-ant-real\n'),  # … — Anthropic (hidden):
+            (b'Paste the complete API key, hidden, for', b'sk-ant-real\n'),  # … — Anthropic (hidden):
         ])
         self.assertIsNone(missed, out)
         self.assertEqual(rc, 0, out)
@@ -1908,7 +2206,7 @@ class PickerTTYTest(unittest.TestCase):
         self.assertIn('API key → api.anthropic.com', out)
         # The pump matches the prompt's ASCII prefix; this pins its full shape:
         # the provider named once, the answer hidden (#361).
-        self.assertIn('API key for demo — Anthropic (hidden):', out)
+        self.assertIn('Paste the complete API key, hidden, for Anthropic (profile demo):', out)
 
     def test_default_picker_hides_internal_action_values(self):
         env = self.env(fzf=True)
@@ -2179,7 +2477,7 @@ class PickerTTYTest(unittest.TestCase):
             env['XDG_CONFIG_HOME'] = str(ROOT.parent)
         rc, out, missed = run_pty('exec "$CLI_TARGET" add demo', env, [
             (b'Claude token', b'\x1b[B\r'),
-            (b'Paste token for', b'sk-ant-oat01-entrypoint-fixture-not-real-00000000000\n'),
+            (b'Paste the Claude token', b'sk-ant-oat01-entrypoint-fixture-not-real-00000000000\n'),
         ])
         self.assertIsNone(missed, out)
         self.assertEqual(rc, 0, out)
@@ -2333,19 +2631,26 @@ class PickerTTYTest(unittest.TestCase):
                       'Kimi For Coding (China)', 'Meta', 'xAI'):
             self.assertIn(label, out)
         self.assertNotIn('Kimi-ai', out)
-        self.assertIn('\x1b[38;2;153;153;153mSign in with your browser', out)
-        self.assertIn('\x1b[38;2;153;153;153mFor scripts/CI; quota cannot read plan usage', out)
-        # Each row says which product or plan it signs in to (issue #283) while
-        # the rendered row keeps its browser-and-bridge explanation: the two
-        # Kimi logins are kimi.ai and kimi.com, not the same text twice.
+        self.assertIn('\x1b[38;2;153;153;153mBrowser sign-in to your Claude account', out)
+        self.assertIn('\x1b[38;2;153;153;153mPaste an sk-ant-oat01- token for scripts/CI', out)
+        # Each row names its product or plan and its method, and every device row
+        # warns that a browser may open before the choice; the detail the
+        # 80-column row fits keeps that warning and the bridge prerequisite
+        # ahead of the cut. The two Kimi logins remain distinct by their own
+        # region labels above.
         plain = re.sub(r'\x1b\[[0-?]*[ -/]*[@-~]', '', out)
         self.assertIn('kimi.ai account', plain)
         self.assertIn('kimi.com account', plain)
         self.assertIn('ChatGPT (Codex)', plain)
-        self.assertIn('Browser sign-in to xAI (Grok), through cliproxyapi', out)
-        self.assertIn('\x1b[38;2;153;153;153mBrowser sign-in to a kimi.ai account', out)
+        self.assertIn('Browser via cliproxyapi: Google Antigravity', out)
+        self.assertIn('Browser via cliproxyapi: Devin account', out)
+        self.assertGreaterEqual(plain.count('May open a browser: device code via cliproxyapi:'), 4, out)
+        self.assertIn('xAI (Grok)', plain)
+        self.assertIn('\x1b[38;2;153;153;153mMay open a browser: device code via cliproxyapi:', out)
+        self.assertIn('Starting device sign-in to xAI (Grok) (may open a browser) — Ctrl-C to cancel.', plain)
         self.assertIn('PROVIDER_ID=xai', out)
         self.assertNotIn('PROVIDER_ID=xAI', out)
+        self.assertIn('details: ccmorph help add', out)
         self.assertFalse((self.tmp / 'fzf.log').exists())
 
     def test_add_without_cliproxyapi_names_the_browser_logins_and_the_install_step(self):
@@ -2369,8 +2674,11 @@ class PickerTTYTest(unittest.TestCase):
         self.assertEqual(rc, 1, out)  # told the step, saved nothing
         plain = re.sub(r'\x1b\[[0-?]*[ -/]*[@-~]', '', out)
         self.assertIn('More sign-ins', plain)
+        # The prerequisite leads the row, so no cut can hide it.
+        self.assertIn('Needs cliproxyapi: Antigravity', plain)
         self.assertIn('Antigravity, Codex, Devin, Kimi For Coding (global), '
                       'Kimi For Coding (China), Meta and xAI', plain)
+        self.assertIn('Browser or device sign-in to Antigravity', plain)
         self.assertIn('brew install cliproxyapi', plain)
         self.assertNotIn('router-for-me', plain)
         self.assertIn('ccmorph add demo', plain)
@@ -2398,6 +2706,7 @@ class PickerTTYTest(unittest.TestCase):
         self.assertEqual(rc, 1, out)
         plain = re.sub(r'\x1b\[[0-?]*[ -/]*[@-~]', '', out)
         self.assertIn('More sign-ins', plain)
+        self.assertIn('Needs cliproxyapi: Antigravity', plain)
         self.assertIn('https://github.com/router-for-me/CLIProxyAPI', plain)
         self.assertIn('brew install cliproxyapi', plain)
         self.assertIn('ccmorph add demo', plain)
@@ -2420,6 +2729,7 @@ class PickerTTYTest(unittest.TestCase):
         plain = re.sub(r'\x1b\[[0-?]*[ -/]*[@-~]', '', out)
         rows = [line for line in plain.splitlines() if 'More sign-ins' in line]
         self.assertTrue(rows, out)
+        self.assertIn('Needs cliproxyapi:', rows[0])
         self.assertIn('Antigravity', rows[0])
         self.assertNotRegex(rows[0], r'\S…')
 

@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"net/url"
 	"os"
 	"os/exec"
 	"os/signal"
@@ -61,18 +62,21 @@ func (l *launcher) add(args []string) int {
 		return 1
 	}
 	providers, haveBridge := addProviders()
-	rows := "sub\tClaude account\tSign in with your browser\ntoken\tClaude token\tFor scripts/CI; quota cannot read plan usage\napikey\tAPI key\tAnthropic or a gateway"
+	rows := "sub\tClaude account\tBrowser sign-in to your Claude account\n" +
+		"token\tClaude token\tPaste an sk-ant-oat01- token for scripts/CI\n" +
+		"apikey\tAPI key\tPaste an API key from Anthropic or your gateway"
 	for _, p := range providers {
 		rows += "\n" + p + "\t" + providerLabel(p) + "\t" + providerDetail(p)
 	}
 	if !haveBridge {
 		// Issue #283: a person without cliproxyapi still learns the browser
-		// logins exist and the prerequisite that turns them on; where the row
-		// must cut, it ends on a whole word (#369), and the answer below
-		// names the machine's own install step.
-		rows += "\nmore\tMore sign-ins\t" + browserLogins + " (cliproxyapi)"
+		// logins exist and the prerequisite that turns them on; the
+		// prerequisite leads the row so the cut cannot hide it (#1210). Where
+		// the row must cut, it ends on a whole word (#369), and the answer
+		// below names the machine's own install step.
+		rows += "\nmore\tMore sign-ins\tNeeds cliproxyapi: " + browserLogins
 	}
-	choice, ok := l.menu("native", "Sign-in method — "+name, rows, func(v string) (string, string, bool) {
+	choice, ok := l.menu("native", "Sign-in method — "+name, rows, addHelpFooter, func(v string) (string, string, bool) {
 		if _, _, ok := methodAction(v, providers, haveBridge); !ok {
 			return "", "not a sign-in method — enter a number from the list or a name", false
 		}
@@ -94,7 +98,7 @@ func (l *launcher) add(args []string) int {
 	case "apikey":
 		rc = l.addAPIKey(name)
 	case "more":
-		fmt.Println("Browser sign-in to " + browserLogins + " needs cliproxyapi.")
+		fmt.Println("Browser or device sign-in to " + browserLogins + " needs cliproxyapi.")
 		fmt.Println("Install it: " + util.ClipInstallStep() + ", then run: ccmorph add " + name)
 		return 1
 	default:
@@ -117,18 +121,31 @@ func (l *launcher) add(args []string) int {
 // few enough that a stream of wrong lines still ends the wizard.
 const menuTryLimit = 3
 
+// addHelpFooter is the one line the first add menu prints under its rows: the
+// help page that explains every offered sign-in mode. Defined once so the
+// picker, the help page and its tests cannot drift apart.
+const addHelpFooter = "details: ccmorph help add"
+
 // menu is a wizard menu: a native picker on a terminal, which cannot be
 // answered wrongly; on a pipe, the list and a loop (#727). Before, the piped
 // menu read one line and shared its exit with cancel, so the issue's typed
 // gateway URL ended the whole wizard. Now an answer that matches no row re-asks
 // — naming the limit it states — so every answer already given stands; the
 // deliberate ways out stay: EOF, and q, the word the numbered menu names.
-func (l *launcher) menu(mode, title, rows string, match func(string) (string, string, bool)) (string, bool) {
+// footer is the optional non-row line under the rows; a caller that passes ""
+// gets none, and only the first add menu passes one.
+func (l *launcher) menu(mode, title, rows, footer string, match func(string) (string, string, bool)) (string, bool) {
 	if isTTY(0) {
-		v, rc := uiSelect(mode, title, rows, "")
+		v, rc := uiSelect(mode, title, rows, "", footer)
 		return v, rc == 0
 	}
-	themeFor(2).list(title, splitRows(rows), "labels")
+	t := themeFor(2)
+	t.footer = footer
+	t.list(title, splitRows(rows), "labels")
+	if footer != "" {
+		_, columns := termSize()
+		fmt.Fprintln(os.Stderr, t.footLine(columns))
+	}
 	for wrong := 1; ; wrong++ {
 		v, rc := uiInput("> ", false)
 		if rc != 0 {
@@ -449,7 +466,7 @@ func (l *launcher) addToken(name string) int {
 	// reported and the token asked for again before anything is saved; no
 	// answer is not a verdict, so it is said as not-checked and the add saves.
 	for {
-		token, ok := l.askCredential("Paste token for "+name+" (hidden): ", "token")
+		token, ok := l.askCredential("Paste the Claude token (starts with "+"sk-ant-oat01-…"+"), hidden — for "+name+": ", "token")
 		if !ok {
 			return 1
 		}
@@ -559,6 +576,41 @@ func apiKeyStorageSuffix(conf, field string) string {
 	return " — API key stored in " + conf + " (plaintext)"
 }
 
+// endpointQuestion is the one question the Custom endpoint path asks: the
+// scheme and host it needs, and the blank answer that means Anthropic's own.
+const endpointQuestion = "Endpoint (http:// or https:// + host; blank = api.anthropic.com): "
+
+// endpointRefusal is the whole answer to a malformed endpoint. It names the
+// accepted shape and the blank default, never the parser's error or the raw
+// answer: either can carry a login or a key the person pasted by mistake.
+const endpointRefusal = "endpoint must be an http:// or https:// URL with a host (or leave blank for api.anthropic.com)"
+
+// endpointUsable is add's own test of a Custom answer before any key is asked
+// for or sent: blank is Anthropic's default and accepted; otherwise the shared
+// http(s)-scheme/no-whitespace rule plus a parse that names a host and, when a
+// port is given, one curl can connect to. A bare scheme, a port with no host,
+// or a numeric port outside 1-65535 has no address to send a key to, so it is
+// refused at its own question rather than saved and discovered later.
+func endpointUsable(endpoint string) bool {
+	if endpoint == "" {
+		return true
+	}
+	if profile.ValidateBaseURL("", endpoint) != nil {
+		return false
+	}
+	u, err := url.Parse(endpoint)
+	if err != nil || u.Hostname() == "" {
+		return false
+	}
+	if port := u.Port(); port != "" {
+		n, err := strconv.Atoi(port)
+		if err != nil || n < 1 || n > 65535 {
+			return false
+		}
+	}
+	return true
+}
+
 func (l *launcher) addAPIKey(name string) int {
 	presets := l.presets()
 	// Anthropic's own API leads the list: the sign-in menu promises "Anthropic or
@@ -571,7 +623,7 @@ func (l *launcher) addAPIKey(name string) int {
 		}
 	}
 	rows = append(rows, "custom\tCustom endpoint\tAnthropic or any gateway URL")
-	pick, ok := l.menu("search", "Provider — "+name, strings.Join(rows, "\n"), func(v string) (string, string, bool) {
+	pick, ok := l.menu("search", "Provider — "+name, strings.Join(rows, "\n"), "", func(v string) (string, string, bool) {
 		p := v
 		if n, err := strconv.Atoi(v); err == nil && n >= 1 && n <= len(rows) {
 			p = rowID(rows[n-1])
@@ -595,11 +647,11 @@ func (l *launcher) addAPIKey(name string) int {
 	if !ok {
 		return 1
 	}
-	label, url := "", ""
+	service, url := "", ""
 	var tiers []string
 	switch pick {
 	case "anthropic":
-		label = "Anthropic"
+		service = "Anthropic"
 	case "custom":
 	default:
 		// Reached with an id the list carries: the terminal picker answers with
@@ -607,29 +659,37 @@ func (l *launcher) addAPIKey(name string) int {
 		for _, p := range presets {
 			if p[0] == pick {
 				p = append(p, "", "", "", "", "")
-				label, url, tiers = p[1], p[2], p[3:6]
+				service, url, tiers = p[1], p[2], p[3:6]
 			}
 		}
 	}
-	prompt := "API key for " + name
-	if label != "" {
-		prompt += " — " + label
-	} else {
+	if service == "" {
 		// Custom endpoint names its address before the key, so the key prompt
-		// can name the service the key is for (#278). The dash, not brackets:
-		// labels like "Qwen (Alibaba Cloud, China)" bring their own (#361).
+		// can name the service the key is for (#278).
 		// The answer's receipt and the header below both name the service
 		// through the same masking rule every endpoint line uses (GH-1038):
 		// what was just typed folds away with its login hidden, while the
 		// value saved stays exactly what was typed; a blank answer reads
-		// as the default.
-		v, rc := uiInputShown("Endpoint (blank = api.anthropic.com): ", false, shownEndpoint)
-		if rc != 0 {
-			return 1
+		// as the default. The question is asked again — itself, only itself —
+		// when the answer is neither blank nor an http(s) URL with a host, so
+		// no key is ever asked for or sent to an address that cannot be one.
+		for {
+			v, rc := uiInputShown(endpointQuestion, false, shownEndpoint)
+			if rc != 0 {
+				return 1
+			}
+			url = cleanCredential(v)
+			if endpointUsable(url) {
+				break
+			}
+			l.err(endpointRefusal)
 		}
-		url = cleanCredential(v)
-		prompt += " — " + shownEndpoint(url)
+		service = shownEndpoint(url)
 	}
+	// The expected format and the hidden state lead the one-line heading the
+	// input fits; the service follows, and the profile name is last, so a long
+	// name can be the only thing a narrow terminal cuts (#1210 review).
+	keyPrompt := "Paste the complete API key, hidden, for " + service + " (profile " + name + "): "
 	// The endpoint is asked the listing question doctor asks, in this step: a
 	// key it refuses is named here and asked for again, not saved as Added and
 	// discovered at launch. The endpoint was answered once, before the key; a
@@ -637,7 +697,7 @@ func (l *launcher) addAPIKey(name string) int {
 	var key string
 	for {
 		var ok bool
-		key, ok = l.askCredential(prompt+" (hidden): ", "api key")
+		key, ok = l.askCredential(keyPrompt, "api key")
 		if !ok {
 			return 1
 		}
@@ -843,27 +903,96 @@ func providerList() ([]string, bool) {
 	return list, true
 }
 
-// providerDetail is the sign-in row's second column: the product or plan the
-// browser login is for, so two rows with the same label still differ (#283),
-// and the bridge the login goes through stays named (#265).
-func providerDetail(p string) string {
-	switch p {
+// signInMode is how a provider login completes: in a browser, with a device
+// code (which can itself open a browser), or in a way this build cannot name
+// until the bridge says. A discovered provider is never assumed to be a paste
+// flow: only the three core methods are offline pastes.
+type signInMode int
+
+const (
+	signInBrowser signInMode = iota
+	signInDevice
+	signInUnknown
+)
+
+// providerSignInMode names a provider row's method and the product or plan it
+// signs in to. It is the one table the picker row, help add and the login
+// notice share, so the three screens cannot disagree about which logins open a
+// browser and which need a device code.
+func providerSignInMode(provider string) (mode signInMode, product string) {
+	switch provider {
 	case "antigravity":
-		return "Browser sign-in to Google Antigravity, through cliproxyapi"
+		return signInBrowser, "Google Antigravity"
 	case "codex":
-		return "Browser sign-in to ChatGPT (Codex), through cliproxyapi"
+		return signInBrowser, "ChatGPT (Codex)"
 	case "devin":
-		return "Browser sign-in to Devin, through cliproxyapi"
+		return signInBrowser, "Devin account"
 	case "kimi-ai":
-		return "Browser sign-in to a kimi.ai account, through cliproxyapi"
+		return signInDevice, "kimi.ai account"
 	case "kimi":
-		return "Browser sign-in to a kimi.com account, through cliproxyapi"
+		return signInDevice, "kimi.com account"
 	case "meta":
-		return "Browser sign-in to Meta AI, through cliproxyapi"
+		return signInDevice, "Meta AI"
 	case "xai":
-		return "Browser sign-in to xAI (Grok), through cliproxyapi"
+		return signInDevice, "xAI (Grok)"
 	}
-	return "Sign in to " + providerLabel(p) + " with your browser, through cliproxyapi"
+	return signInUnknown, providerLabel(provider)
+}
+
+// providerDetail is the sign-in row's second column: the side effect and
+// method first — a browser sign-in, or a device code that may open a browser,
+// both through cliproxyapi — and then the account or plan it lands in, so two
+// rows with the same label still differ (#283), the prerequisite is visible
+// before the choice, and the row's fitter cannot cut the browser warning away
+// (#1210). An unknown discovered provider names both possible methods and owns
+// up that the bridge decides.
+func providerDetail(p string) string {
+	switch mode, product := providerSignInMode(p); mode {
+	case signInBrowser:
+		return "Browser via cliproxyapi: " + product
+	case signInDevice:
+		return "May open a browser: device code via cliproxyapi: " + product
+	}
+	return "Browser/device, may open a browser, cliproxyapi: " + providerLabel(p)
+}
+
+// providerSignInHelpGroups is help add's provider list, grouped by the method
+// each discovered login uses. Every group names cliproxyapi, the prerequisite
+// a machine without the bridge lacks; the device group says it can open a
+// browser, the one side effect a scripted reader must know before choosing.
+func providerSignInHelpGroups(providers []string) []string {
+	groups := map[signInMode][]string{}
+	for _, p := range providers {
+		mode, _ := providerSignInMode(p)
+		groups[mode] = append(groups[mode], providerLabel(p))
+	}
+	var out []string
+	if names := groups[signInBrowser]; len(names) > 0 {
+		out = append(out, "Browser sign-in through cliproxyapi: "+strings.Join(names, ", ")+".")
+	}
+	if names := groups[signInDevice]; len(names) > 0 {
+		out = append(out, "Device-code sign-in through cliproxyapi (may open a browser): "+
+			strings.Join(names, ", ")+".")
+	}
+	if names := groups[signInUnknown]; len(names) > 0 {
+		out = append(out, "Browser or device sign-in through cliproxyapi: "+
+			strings.Join(names, ", ")+".")
+	}
+	return out
+}
+
+// providerSignInNotice is the line that precedes a provider login: it says
+// which method is starting before the side effect lands. A known browser flow
+// opens the browser; a known device flow may do so; an unknown one is named
+// for both.
+func providerSignInNotice(provider string) string {
+	switch mode, product := providerSignInMode(provider); mode {
+	case signInBrowser:
+		return "Opening your browser to sign in to " + product
+	case signInDevice:
+		return "Starting device sign-in to " + product + " (may open a browser)"
+	}
+	return "Starting sign-in to " + providerLabel(provider) + " (may open a browser)"
 }
 
 // providerLogin is _ccm_provider_login: cliproxyapi's browser login into auth/<name>.
@@ -891,7 +1020,7 @@ func (l *launcher) providerLogin(name, provider string) bool {
 		l.err("could not create auth directory")
 		return false
 	}
-	fmt.Println(l.dim + "Opening your browser to sign in to " + l.bold + providerLabel(provider) + l.reset + l.dim + " — Ctrl-C to cancel." + l.reset)
+	fmt.Println(l.dim + providerSignInNotice(provider) + " — Ctrl-C to cancel." + l.reset)
 	tmp, err := os.MkdirTemp(tmpDir(), fmt.Sprintf("ccmorph-login-%d-", os.Getuid()))
 	if err != nil {
 		return false

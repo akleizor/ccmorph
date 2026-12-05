@@ -477,7 +477,7 @@ def test_add_done_messages_use_display_names(box):
     assert out.returncode == 0, out.stderr
     assert 'Added k1 (API key → api.anthropic.com)' in out.stdout
     asked = out.stdout + out.stderr
-    assert 'Endpoint (blank = api.anthropic.com): ' in asked
+    assert 'Endpoint (http:// or https:// + host; blank = api.anthropic.com): ' in asked
     assert 'Base URL' not in asked
     # Issue #360: adding a gateway ends by naming the model question each
     # launch will ask, and the command that saves a default and ends it.
@@ -560,9 +560,10 @@ def test_add_menu_names_each_kind_and_explains_a_provider_login(box):
     out = box.run('add', 'p1', answer='x\n')
     asked = out.stdout + out.stderr
     assert 'Claude token' in asked
-    assert 'For scripts/CI; quota cannot read plan usage' in asked
-    # Issue #283: the row names the product it signs in to, not just the bridge.
-    assert 'Browser sign-in to ChatGPT (Codex), through cliproxyapi' in asked
+    assert 'Paste an sk-ant-oat01- token for scripts/CI' in asked
+    # The row names the method and the product it signs in to, not just the
+    # bridge, before the choice can launch a browser.
+    assert 'Browser via cliproxyapi: ChatGPT (Codex)' in asked
     assert 'Claude: sign in to that service' not in asked
 
 
@@ -878,6 +879,107 @@ def test_run_with_no_profiles_points_at_add(box, empty_pointer):
     assert box.log() == ''
 
 
+def test_add_prompts_name_formats_and_reject_bad_endpoints_gh_1210(box):
+    """Issue #1210: the hidden prompts asked for a paste without saying what
+    to paste, and the Custom endpoint question accepted a bare scheme — a key
+    was then asked for and probed against an address that could not be one.
+    The token prompt now names its prefix on every attempt, every API-key
+    prompt names the complete key and its service, and a malformed nonblank
+    Custom endpoint is refused at its own question, before a key is asked for,
+    probed, or saved."""
+    calls = box.home / 'curl.calls'
+    curl = box.home / 'bin/curl'
+    curl.write_text(
+        '#!/bin/sh\n'
+        'printf "%s\\n" "$*" >> "$CURL_CALLS"\n'
+        "printf '%s\\n' '{\"data\":[]}' '__CCMORPH_STATUS__200'\n")
+    curl.chmod(0o755)
+    box.env['CURL_CALLS'] = str(calls)
+
+    # A malformed token is refused at the prompt; both attempts carry the
+    # expected prefix and neither echoes the value.
+    token = 'sk-ant-oat01-' + 'fixture' * 4
+    done = box.run('add', 'tk', answer='token\nbad-token\n' + token + '\n')
+    assert done.returncode == 0, done.stderr
+    prompt = 'Paste the Claude token (starts with sk-ant-oat01-…), hidden — for tk: '
+    assert done.stderr.count(prompt) == 2, done.stderr
+    assert 'not a Claude token' in done.stderr, done.stderr
+    assert token not in done.stdout + done.stderr
+    assert token in (box.state / 'tk.conf').read_text()
+    # The one-time provenance line stays.
+    assert 'claude setup-token' in done.stdout, done.stdout
+
+    # Direct Anthropic and preset keys name the complete key and the service.
+    anthropic = box.run('add', 'anth', answer='3\nanthropic\nanth-key\n')
+    assert anthropic.returncode == 0, anthropic.stderr
+    assert ('Paste the complete API key, hidden, for Anthropic (profile anth): '
+            in anthropic.stderr), anthropic.stderr
+    assert 'anth-key' not in anthropic.stdout + anthropic.stderr
+    preset = box.run('add', 'dk', answer='3\ndeepseek\nds-key\n')
+    assert preset.returncode == 0, preset.stderr
+    assert ('Paste the complete API key, hidden, for DeepSeek (profile dk): '
+            in preset.stderr), preset.stderr
+    assert 'ds-key' not in preset.stdout + preset.stderr
+    assert 'base_url=https://api.deepseek.com/anthropic' in (box.state / 'dk.conf').read_text()
+
+    # Every malformed Custom answer is re-asked at its own question, with the
+    # fixed refusal and no raw answer; EOF then cancels before a key prompt,
+    # a probe, or a conf. The line after it is a credential-shaped canary the
+    # wizard must never echo.
+    refusal = 'endpoint must be an http:// or https:// URL with a host (or leave blank for api.anthropic.com)'
+    for i, endpoint in enumerate((
+            'http://', 'https://', 'gateway.invalid', 'ftp://gateway.invalid',
+            'http://gateway invalid.example', 'http://:8080',
+            'https://gw.invalid:99999', 'http://gw.invalid:0')):
+        name = f'bad{i}'
+        canary = f'endpoint-canary-{i}'
+        calls.unlink(missing_ok=True)
+        done = box.run('add', name, answer='3\ncustom\n' + endpoint + '\n' + canary + '\n')
+        asked = done.stdout + done.stderr
+        assert done.returncode != 0, asked
+        assert refusal in asked, asked
+        assert 'Paste the complete API key' not in asked, asked
+        assert 'Added' not in done.stdout, asked
+        assert canary not in asked, asked
+        assert not (box.state / f'{name}.conf').exists()
+        assert not calls.exists(), 'a refused endpoint was probed'
+
+    # A correction on the same add: one bad answer, then a valid credential-
+    # bearing URL and a key. One probe, the URL saved exactly as typed, and
+    # no login or query in the output.
+    canary = 'endpoint-canary-1210'
+    endpoint = f'https://user:{canary}@gw.example.invalid/v1?key={canary}'
+    calls.unlink(missing_ok=True)
+    fixed = box.run('add', 'fixed', answer='3\ncustom\nhttp://\n' + endpoint + '\nfix-key\n')
+    assert fixed.returncode == 0, fixed.stdout + fixed.stderr
+    assert fixed.stdout.count('Added fixed') == 1, fixed.stdout
+    assert canary not in fixed.stdout + fixed.stderr
+    conf = (box.state / 'fixed.conf').read_text()
+    assert f'base_url={endpoint}\n' in conf, conf
+    assert 'fix-key' in conf
+    assert len(calls.read_text().splitlines()) == 1, calls.read_text()
+    assert ('Paste the complete API key, hidden, for https://gw.example.invalid/v1 (profile fixed): '
+            in fixed.stderr), fixed.stderr
+
+    # A blank answer is Anthropic's default, and valid URLs keep their exact
+    # spelling: the loopback with a port, an IPv6 host, and an escaped path.
+    blank = box.run('add', 'blank', answer='3\ncustom\n\nblank-key\n')
+    assert blank.returncode == 0, blank.stderr
+    assert ('Paste the complete API key, hidden, for api.anthropic.com (profile blank): '
+            in blank.stderr), blank.stderr
+    assert 'base_url=' not in (box.state / 'blank.conf').read_text()
+    for i, endpoint in enumerate((
+            'http://127.0.0.1:8080/v1',
+            'https://[::1]:8443/v1',
+            'https://GW.Example.invalid/caf%C3%A9')):
+        name = f'kept{i}'
+        done = box.run('add', name, answer='3\ncustom\n' + endpoint + '\nkept-key\n')
+        assert done.returncode == 0, done.stdout + done.stderr
+        got = (box.state / f'{name}.conf').read_text()
+        assert f'base_url={endpoint}\n' in got, got
+        assert 'kept-key' in got
+
+
 def test_the_first_added_profile_becomes_the_default(box):
     first = box.run('add', 't1', answer='token\nsk-ant-oat01-first-added-profile-fixture-not-real-00000')
     assert first.returncode == 0, first.stderr
@@ -895,7 +997,12 @@ def test_add_token_prompt_names_where_a_token_comes_from_issue_290(box):
     assert done.returncode == 0, done.stderr
     assert 'claude setup-token' in done.stdout
     assert 'starts with sk-ant-oat01-' in done.stdout
-    assert 'For scripts/CI; quota cannot read plan usage' in done.stderr
+    # The retry prompt itself names the expected prefix and the paste, not
+    # only the one-time preamble above it.
+    assert 'Paste the Claude token (starts with sk-ant-oat01-…), hidden — for tk1: ' in done.stderr
+    # The quota caveat lives in help add with the row's detail.
+    help_page = box.run('help', 'add')
+    assert 'Quota cannot read plan usage' in ' '.join(help_page.stdout.split())
 
 
 @pytest.mark.parametrize('with_a_default', [

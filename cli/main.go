@@ -975,15 +975,22 @@ func (l *launcher) usageAt(topic string, width int) int {
 	fmt.Println()
 	body := t[1]
 	if topic == "add" {
-		// A provider login needs a bridge; name those only when one is installed.
-		if list, _ := addProviders(); len(list) > 0 {
-			labels := make([]string, len(list))
-			for i, p := range list {
-				labels[i] = providerLabel(p)
-			}
-			body = strings.Replace(body, "\n\nCredentials",
-				"\n  "+strings.Join(labels, ", ")+": sign in to that service with your browser (through cliproxyapi).\n\nCredentials", 1)
+		// Every machine learns what the More sign-ins row offers and what
+		// turns it on, bridge or no bridge; only the discovered provider names
+		// stay conditional on one being installed. The prerequisite is the
+		// same step the More answer prints, so the page and the menu cannot
+		// disagree (#1210 review).
+		lines := []string{
+			"  More sign-ins: browser and device-code sign-ins use cliproxyapi.",
+			"  Install it: " + util.ClipInstallStep() + ", then run: ccmorph add <profile>.",
 		}
+		if list, _ := addProviders(); len(list) > 0 {
+			for _, group := range providerSignInHelpGroups(list) {
+				lines = append(lines, "  "+group)
+			}
+		}
+		body = strings.Replace(body, "\n\nCredentials",
+			"\n"+strings.Join(lines, "\n")+"\n\nCredentials", 1)
 	}
 	// A page that names a conf file names the one this launcher reads: the
 	// state root follows CCMORPH_STATE_DIR and XDG_CONFIG_HOME, so a redirected
@@ -1049,12 +1056,18 @@ Examples:
 
 Native Claude help: ccmorph run <profile> --help`},
 	"add": {"ccmorph add <profile>", `Choose how to sign in. Only the selected method asks for credentials:
-  Claude account: sign in to Claude with your browser.
-  Claude token: a long-lived token for scripts/CI; quota cannot read plan usage.
-  API key: sent to Anthropic or a gateway. The key is checked before saving
-  only if the endpoint answers with a verdict. Otherwise the profile can be
-  saved unchecked, and add says so. The provider list opens with Anthropic
-  itself, then known gateways.
+  Claude account: browser sign-in to your Claude account.
+  Claude token: paste a token for scripts/CI, with no browser sign-in. Make
+  one with claude setup-token; a valid one starts with sk-ant-oat01-.
+  Quota cannot read plan usage.
+  API key: sent to Anthropic or a gateway. Paste the complete key for the
+  service you pick — API keys have no universal prefix — with no browser
+  sign-in.
+  The key is checked before saving only if the endpoint answers with a verdict.
+  Otherwise the profile can be saved unchecked, and add says so.
+  The provider list opens with Anthropic itself, then known gateways.
+  Custom endpoint: an http:// or https:// URL with a host; leave it blank for
+  api.anthropic.com.
 
 Credentials are hidden while typing. Ctrl-C cancels setup.`},
 	"config": {"ccmorph config [profile]", `Choose what to change: model and effort, or connection/sign-in details.

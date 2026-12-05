@@ -93,10 +93,10 @@ func TestUpdateAndUninstallHelpPrintTheBrewCommandWholeAtEightyColumns(t *testin
 	}
 }
 
-// GH-364: with a bridge installed, help add carries its longest line — the
-// provider sentence. On an 80-column terminal it wraps as one list item, its
-// continuation under the item's own indent, while a pipe still receives the
-// single authored line.
+// GH-364, #1210: with a bridge installed, help add carries the provider
+// groups, each one list item. On an 80-column terminal the longest group wraps
+// as one item, its continuation under the group's own indent, while a pipe
+// still receives the single authored line.
 func TestHelpAddWrapsTheProviderSentenceAsOneListItem(t *testing.T) {
 	dir := t.TempDir()
 	script := "#!/bin/sh\n"
@@ -108,26 +108,32 @@ func TestHelpAddWrapsTheProviderSentenceAsOneListItem(t *testing.T) {
 	}
 	t.Setenv("PATH", dir)
 	wide, piped := helpPage(t, "add", 80), helpPage(t, "add", 0)
-	sentence := "  Antigravity, Codex, Devin, Kimi For Coding (global), Kimi For Coding (China), Meta, xAI: sign in to that service with your browser (through cliproxyapi)."
-	if !strings.Contains(piped, sentence) {
-		t.Fatalf("piped help add lost the authored provider line:\n%s", piped)
+	browser := "  Browser sign-in through cliproxyapi: Antigravity, Codex, Devin."
+	device := "  Device-code sign-in through cliproxyapi (may open a browser): Kimi For Coding (global), Kimi For Coding (China), Meta, xAI."
+	for _, line := range []string{browser, device} {
+		if !strings.Contains(piped, line) {
+			t.Fatalf("piped help add lost the authored provider line %q:\n%s", line, piped)
+		}
 	}
 	lines := strings.Split(wide, "\n")
 	first := -1
 	for i, line := range lines {
-		if strings.HasPrefix(line, "  Antigravity,") {
+		if strings.HasPrefix(line, "  Device-code sign-in through cliproxyapi") {
 			first = i
 			break
 		}
 	}
 	if first < 0 {
-		t.Fatalf("help add at 80 columns lost the provider sentence:\n%s", wide)
+		t.Fatalf("help add at 80 columns lost the device-code group:\n%s", wide)
 	}
-	if want := "  Antigravity, Codex, Devin, Kimi For Coding (global), Kimi For Coding (China),"; lines[first] != want {
+	if want := "  Device-code sign-in through cliproxyapi (may open a browser): Kimi For Coding"; lines[first] != want {
 		t.Errorf("provider line = %q, want %q", lines[first], want)
 	}
-	if want := "  Meta, xAI: sign in to that service with your browser (through cliproxyapi)."; lines[first+1] != want {
+	if want := "  (global), Kimi For Coding (China), Meta, xAI."; lines[first+1] != want {
 		t.Errorf("provider continuation = %q, want %q", lines[first+1], want)
+	}
+	if !strings.Contains(wide, browser) {
+		t.Errorf("help add at 80 columns lost the browser group %q:\n%s", browser, wide)
 	}
 }
 

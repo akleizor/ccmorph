@@ -508,29 +508,37 @@ def test_add_help_conditions_the_key_check_gh_1085(tmp_path):
     the profile with only a dim note. The page now conditions the check on a
     verdict and says the save can be unchecked — with and without the bridge,
     whose conditional sign-in rows are unchanged."""
-    claim = ("API key: sent to Anthropic or a gateway. The key is checked before saving "
-             "only if the endpoint answers with a verdict. Otherwise the profile can be "
-             "saved unchecked, and add says so.")
+    claim = ("API key: sent to Anthropic or a gateway. Paste the complete key for the "
+             "service you pick — API keys have no universal prefix — with no browser "
+             "sign-in. The key is checked before saving only if the endpoint answers "
+             "with a verdict. Otherwise the profile can be saved unchecked, and add "
+             "says so.")
     for bridge in (False, True):
         out = _help_add(tmp_path, bridge=bridge)
         flat = re.sub(r"\s+", " ", out)
         assert claim in flat, flat
         assert "checked with that endpoint before the profile is saved" not in flat, flat
         if bridge:
-            assert ("Antigravity, Codex: sign in to that service with your browser "
-                    "(through cliproxyapi).") in flat, flat
+            assert ("Browser sign-in through cliproxyapi: Antigravity, Codex.") in flat, flat
         else:
-            assert "sign in to that service" not in flat, flat
-            assert "cliproxyapi" not in flat, flat
+            assert "sign in through cliproxyapi" not in flat, flat
+            # The page still explains what the More row offers and what
+            # turns it on; only the discovered provider names wait for the
+            # bridge.
+            assert ("More sign-ins: browser and device-code sign-ins use cliproxyapi.") in flat, flat
+            assert "Install it: brew install cliproxyapi" in flat, flat
+            assert "Browser sign-in through cliproxyapi:" not in flat, flat
 
 
 def test_add_help_names_provider_logins_only_when_the_bridge_is_installed(tmp_path):
     without = _help_add(tmp_path, bridge=False)
-    assert 'cliproxyapi' not in without
-    assert 'Provider' not in without
+    assert 'More sign-ins: browser and device-code sign-ins use cliproxyapi.' in without
+    assert 'Install it: brew install cliproxyapi' in without
+    assert 'Browser sign-in through cliproxyapi:' not in without
+    assert 'Kimi For Coding' not in without
     with_bridge = _help_add(tmp_path, bridge=True)
-    assert 'Antigravity, Codex: sign in to that service with your browser (through cliproxyapi).' in with_bridge
-    assert 'Claude: sign in to that service' not in with_bridge
+    assert 'Browser sign-in through cliproxyapi: Antigravity, Codex.' in with_bridge
+    assert 'Claude: sign in through cliproxyapi' not in with_bridge
 
 
 def test_add_help_names_both_kimi_sign_ins_by_region_gh_366(tmp_path):
@@ -540,8 +548,8 @@ def test_add_help_names_both_kimi_sign_ins_by_region_gh_366(tmp_path):
     # name stood for the less obvious one. help add carries the provider list's
     # name for each service, beside the two-login case above.
     with_bridge = _help_add(tmp_path, bridge=True, providers='claude kimi-ai kimi')
-    assert ('Kimi For Coding (global), Kimi For Coding (China): '
-            'sign in to that service with your browser (through cliproxyapi).') in with_bridge
+    assert ('Device-code sign-in through cliproxyapi (may open a browser): '
+            'Kimi For Coding (global), Kimi For Coding (China).') in with_bridge
     assert 'Kimi-ai' not in with_bridge
 
 
@@ -550,7 +558,7 @@ def test_add_help_indents_every_sign_in_method_the_same_way_gh_364(tmp_path):
     # were indented, so the list read as one method and a stray paragraph.
     lines = _help_add(tmp_path, bridge=True).splitlines()
     indents = {}
-    for method in ('Claude account:', 'Claude token:', 'API key:', 'Antigravity,'):
+    for method in ('Claude account:', 'Claude token:', 'API key:', 'Browser sign-in through cliproxyapi:'):
         line = next((l for l in lines if l.lstrip().startswith(method)), None)
         assert line is not None, method
         indents[method] = len(line) - len(line.lstrip())
