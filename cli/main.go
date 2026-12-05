@@ -193,7 +193,8 @@ func (l *launcher) dispatch(args []string) int {
 	case "doctor":
 		return l.doctorVerb(args[1:])
 	}
-	if !l.secureDirs() {
+	// These verbs can diagnose or bypass an invalid pointer, or replace it with use.
+	if !l.secureDirs(first == "list" || first == "use" || first == "run") {
 		l.err("cannot secure ccmorph directories")
 		return 1
 	}
@@ -312,7 +313,7 @@ func oneEdit(a, b string) bool {
 
 // secureDirs is _ccm_secure_dirs: refuse symlinked roots, migrate, create and
 // tighten the state dirs (chmod is best effort), then migrate stored state.
-func (l *launcher) secureDirs() bool {
+func (l *launcher) secureDirs(allowInvalidActive bool) bool {
 	for _, root := range []string{l.dir, l.profileDirs} {
 		if paths.IsSymlink(root) {
 			l.err("refusing symlinked state root '" + root + "'")
@@ -341,11 +342,12 @@ func (l *launcher) secureDirs() bool {
 	os.Chmod(l.dir, 0o700)
 	os.Chmod(l.profileDirs, 0o700)
 	active := filepath.Join(l.dir, "active")
-	if _, err := os.Lstat(active); err == nil {
-		if paths.IsSymlink(active) {
+	if fi, err := os.Lstat(active); err == nil {
+		if fi.Mode()&os.ModeSymlink == 0 {
+			os.Chmod(active, 0o600)
+		} else if !allowInvalidActive {
 			return false
 		}
-		os.Chmod(active, 0o600)
 	}
 	confs, _ := filepath.Glob(filepath.Join(paths.GlobQuote(l.dir), "*.conf"))
 	for _, c := range confs {
@@ -403,14 +405,31 @@ func (l *launcher) runVerb(args []string) int {
 			return 1
 		}
 	}
-	if account == "" && l.active() == "" && !hasI {
-		if len(l.confNames()) == 0 {
-			l.err(noProfilesMsg)
+	// The public verb resolves the default once and hands the live name to the
+	// core, so the exec'd launch never reads the pointer again (#1208). An
+	// invalid pointer is refused here with its cause; only a genuinely absent
+	// one keeps the no-default summary.
+	if account == "" && !hasI {
+		name, err := l.resolveDefault()
+		if err != nil {
+			l.err(err.Error())
+			if len(l.confNames()) == 0 {
+				l.err(noProfilesMsg)
+			} else {
+				l.err("set a default with ccmorph use <profile>, or start through the picker: ccmorph run -i")
+			}
 			return 1
 		}
-		l.err("no default profile set — run: ccmorph use <profile> or ccmorph run -i")
-		l.accountsHint()
-		return 1
+		if name == "" {
+			if len(l.confNames()) == 0 {
+				l.err(noProfilesMsg)
+				return 1
+			}
+			l.err("no default profile set — run: ccmorph use <profile> or ccmorph run -i")
+			l.accountsHint()
+			return 1
+		}
+		account = name
 	}
 	// `--` is run's own separator only in prefix position; later ones are Claude Code's.
 	sep := runSeparator(args)

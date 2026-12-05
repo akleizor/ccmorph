@@ -2633,7 +2633,7 @@ test_claude_subcommands_reach_claude_through_the_launch_pipeline() {
   for verb in mcp auth doctor plugin agents update; do
     calls=""
     run_rec run "$verb" list
-    assert_contains "$calls" "[:$verb list]" \
+    assert_contains "$calls" "[gw:$verb list]" \
       "ccmorph run $verb must reach Claude Code" || rc=1
   done
   [[ "$flagged" == 111111 ]] || {
@@ -11662,15 +11662,15 @@ test_a_bare_invocation_prints_usage_and_launches_nothing() {
     rc=1
   }
 
-  # `run` is the explicit launch spelling; without a profile, _ccm_launch resolves
-  # the saved default itself.
+  # GH-1208: `run` resolves the saved default before exec and passes the
+  # selected profile to the launch core instead of making it reread active.
   calls=""; run_rec run
-  assert_contains "$calls" '[:]' \
-    'ccmorph run must launch, letting the launcher resolve the default' || rc=1
+  assert_contains "$calls" '[gw:]' \
+    'ccmorph run must hand the resolved default to the launch core' || rc=1
 
   # Flags after `run` are Claude Code's.
   calls=""; run_rec run -p hello
-  assert_contains "$calls" '[:-p hello]' \
+  assert_contains "$calls" '[gw:-p hello]' \
     'arguments after run must pass through untouched' || rc=1
 
   # `--` is run's separator, consumed rather than forwarded: passed on, it made
@@ -11679,7 +11679,7 @@ test_a_bare_invocation_prints_usage_and_launches_nothing() {
   assert_contains "$calls" '[gw:-p hello]' \
     'run must consume its own -- separator after a profile' || rc=1
   calls=""; run_rec run -- -p hello
-  assert_contains "$calls" '[:-p hello]' \
+  assert_contains "$calls" '[gw:-p hello]' \
     'run must consume its own -- separator without a profile' || rc=1
   calls=""; run_rec run gw -- -- -p
   assert_contains "$calls" '[gw:-- -p]' \

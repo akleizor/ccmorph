@@ -140,11 +140,17 @@ def seed(box):
     box.conf('gw', 'type=apikey\napi_key=canary-key\nbase_url=https://gw.example.invalid\n')
 
 
+# The one hint `list` prints when the pointer names nothing that runs: the
+# screen people read for "which runs by default?" must say it.
+DEFAULT_HINT = 'no default set — ccmorph use <name>'
+
+
 # --- use / list -------------------------------------------------------------
 
 def test_use_sets_the_default_and_bare_use_reports_it(box):
     seed(box)
     bare = box.run('use')
+    assert bare.returncode == 0, bare.stderr
     assert 'No default set' in bare.stdout
     # GH-368: profiles exist but none is the default, so the answer names the
     # profiles to choose from and never the command just typed.
@@ -224,13 +230,197 @@ def test_an_invalid_default_is_refused_as_written_never_rescued_to_a_case_twin(b
     box.conf('k', 'type=sub\n')
     (box.state / 'active').write_text('\u212a\n', encoding='utf-8')
     bare = box.run('use')
-    assert bare.returncode == 0, bare.stderr
-    assert 'No default set. Profiles: k' in bare.stdout, bare.stdout
+    # An invalid pointer is a refusal, not an exit-0 summary that reads as
+    # though no default was ever set.
+    assert bare.returncode == 1, (bare.stdout, bare.stderr)
+    assert bare.stdout == '', bare.stdout
     assert "invalid active profile '\u212a'" in bare.stderr, bare.stderr
     doctor = box.run('doctor')
     assert doctor.returncode == 1, doctor.stdout
     assert doctor.stdout == '', doctor.stdout
     assert 'invalid profile name' in doctor.stderr, doctor.stderr
+
+
+# The pointer states one state root can hold. `content` is what
+# `active` says (None: no file); `extra` are the confs this state needs beyond
+# solo; `verdict` is the one validated answer — the live default, absence, or a
+# refusal whose cause is named.
+@pytest.mark.parametrize('content,extra,verdict,cause', [
+    pytest.param('solo\n', {}, 'live', '', id='live-solo'),
+    pytest.param('SOLO\n', {}, 'live', '', id='legacy-wrong-case'),
+    pytest.param(None, {}, 'absent', '', id='missing'),
+    pytest.param('ghost\n', {}, 'invalid', "no profile 'ghost'. Profiles: solo", id='stale-ghost'),
+    pytest.param('', {}, 'invalid', "invalid active profile ''", id='zero-byte'),
+    pytest.param('\n', {}, 'invalid', "invalid active profile ''", id='newline-only'),
+    pytest.param('K\n', {'k': 'type=sub\nemail=me@example.invalid\n'},
+                 'invalid', "invalid active profile 'K'", id='invalid-kelvin'),
+])
+def test_every_reader_of_the_default_pointer_reaches_one_verdict(tmp_path, content, extra, verdict, cause):
+    """#1208: `use`, `list` and an unnamed `run` read the same `active` file and
+    gave three answers: a stale or empty pointer was endorsed as the answer by
+    use, left list silent, and was refused only by run. One validated resolve
+    now answers all three — a live profile is selected, a missing file is
+    absent, and a present file naming no live profile is invalid — and no
+    reader rewrites the pointer it judged."""
+    box = Box(tmp_path, state='redirected')
+    # HOME's default root holds a live `ghost`. A reader that asks the default
+    # root about existence instead of the CCMORPH_STATE_DIR-selected one would
+    # find it and endorse the stale pointer (REVIEW rule 1).
+    fallback = box.home / '.config/ccmorph'
+    fallback.mkdir(parents=True)
+    (fallback / 'ghost.conf').write_text('type=sub\nemail={{EMAIL_ghostfallback}}\n')
+    box.conf('solo', 'type=sub\nemail=me@example.invalid\n')
+    for name, text in extra.items():
+        box.conf(name, text)
+    assert box.run('use', 'solo').returncode == 0
+    pointer = box.state / 'active'
+    if content is None:
+        pointer.unlink()
+    else:
+        pointer.write_text(content, encoding='utf-8')
+    before = pointer.read_bytes() if pointer.exists() else None
+
+    # `list` is the screen people read to ask which profile runs by default.
+    listed = box.run('list')
+    assert listed.returncode == 0, listed.stderr
+    solo = next(line for line in listed.stdout.splitlines() if ' solo (' in line)
+    if verdict == 'live':
+        assert solo.lstrip().startswith('*'), listed.stdout
+        assert DEFAULT_HINT not in listed.stdout, listed.stdout
+    else:
+        assert not solo.lstrip().startswith('*'), listed.stdout
+        assert listed.stdout.count(DEFAULT_HINT) == 1, listed.stdout
+    assert listed.stderr == '', listed.stderr
+
+    # Bare `use` reports the live name, the absent summary, or a refusal on
+    # stderr with nothing on stdout — never an endorsement of the dead name.
+    bare = box.run('use')
+    if verdict == 'live':
+        assert (bare.returncode, bare.stdout, bare.stderr) == (0, 'solo\n', '')
+    elif verdict == 'absent':
+        assert bare.returncode == 0, bare.stderr
+        assert 'No default set. Profiles: solo' in bare.stdout, bare.stdout
+        assert bare.stderr == '', bare.stderr
+    else:
+        assert bare.returncode == 1, (bare.stdout, bare.stderr)
+        assert bare.stdout == '', bare.stdout
+        assert cause in bare.stderr, bare.stderr
+
+    # An unnamed `run` starts Claude only on a live default.
+    ran = box.run('run')
+    if verdict == 'live':
+        assert ran.returncode == 0, ran.stderr
+        assert 'PROFILE=solo\n' in box.log(), box.log()
+    else:
+        assert ran.returncode == 1, (ran.stdout, ran.stderr)
+        assert box.log() == '', box.log()
+        if verdict == 'invalid':
+            assert cause in ran.stderr, ran.stderr
+            # The cause comes with the repair, as a broken route does (promise
+            # 8): name a default, or pick one for this launch.
+            assert 'ccmorph use <profile>' in ran.stderr, ran.stderr
+            assert 'ccmorph run -i' in ran.stderr, ran.stderr
+        else:
+            assert 'no default profile set' in ran.stderr, ran.stderr
+            assert 'profiles: solo' in ran.stderr, ran.stderr
+
+    # Reads only: the pointer's bytes (or its absence) survive all three.
+    after = pointer.read_bytes() if pointer.exists() else None
+    assert after == before
+
+
+@pytest.mark.parametrize('target_exists', [True, False], ids=['live-target', 'dangling'])
+def test_a_symlinked_default_pointer_never_blocks_list_or_a_named_run(box, target_exists):
+    """A symlinked pointer is invalid for the default readers, but the state
+    guard must not refuse every verb for it: list still lists with its hint, an
+    explicit run still selects its profile, and the link's target is never
+    followed or tightened."""
+    box.conf('solo', 'type=sub\nemail=me@example.invalid\n')
+    assert box.run('use', 'solo').returncode == 0
+    target = box.home / 'pointer-target'
+    if target_exists:
+        target.write_text('solo\n')
+        target.chmod(0o644)
+    pointer = box.state / 'active'
+    pointer.unlink()
+    pointer.symlink_to(target)
+
+    # The install-facing state check still refuses a symlinked pointer.
+    secure = box.run('_secure')
+    assert secure.returncode == 1, (secure.stdout, secure.stderr)
+    assert 'cannot secure ccmorph directories' in secure.stderr, secure.stderr
+
+    listed = box.run('list')
+    assert listed.returncode == 0, listed.stderr
+    solo = next(line for line in listed.stdout.splitlines() if ' solo (' in line)
+    assert not solo.lstrip().startswith('*'), listed.stdout
+    assert listed.stdout.count(DEFAULT_HINT) == 1, listed.stdout
+    assert listed.stderr == '', listed.stderr
+
+    bare = box.run('use')
+    assert bare.returncode == 1, (bare.stdout, bare.stderr)
+    assert bare.stdout == '', bare.stdout
+    assert 'invalid active-profile file' in bare.stderr, bare.stderr
+
+    # A bare run refuses the invalid pointer, names its cause and repair, and
+    # starts no session; naming a profile needs no pointer at all.
+    ran = box.run('run')
+    assert ran.returncode == 1, (ran.stdout, ran.stderr)
+    assert 'invalid active-profile file' in ran.stderr, ran.stderr
+    assert 'ccmorph use <profile>' in ran.stderr, ran.stderr
+    assert 'ccmorph run -i' in ran.stderr, ran.stderr
+    assert box.log() == '', box.log()
+    named = box.run('run', 'solo')
+    assert named.returncode == 0, named.stderr
+    assert 'PROFILE=solo\n' in box.log(), box.log()
+
+    assert pointer.is_symlink()
+    repaired = box.run('use', 'solo')
+    assert repaired.returncode == 0, repaired.stderr
+    assert not pointer.is_symlink()
+    assert pointer.read_bytes() == b'solo\n'
+    if target_exists:
+        assert target.read_bytes() == b'solo\n'
+        assert target.stat().st_mode & 0o777 == 0o644
+    else:
+        assert not target.exists()
+
+
+def test_use_names_a_live_profile_over_a_stale_pointer(box):
+    """#1208: the repair the refusal names is the one that works — an explicit
+    use replaces the stale pointer with a live name."""
+    box.conf('solo', 'type=sub\nemail=me@example.invalid\n')
+    assert box.run('use', 'solo').returncode == 0
+    (box.state / 'active').write_text('ghost\n')
+    out = box.run('use', 'solo')
+    assert out.returncode == 0, out.stderr
+    assert out.stdout == 'Default set to solo\n', out.stdout
+    assert (box.state / 'active').read_text() == 'solo\n'
+    assert box.run('use').stdout == 'solo\n'
+
+
+def test_an_explicit_run_selects_its_profile_over_an_invalid_default(box):
+    """#1208: the pointer is never consulted when run names a profile, so a
+    stale default can neither refuse nor redirect an explicit launch."""
+    box.conf('solo', 'type=sub\nemail=me@example.invalid\n')
+    assert box.run('use', 'solo').returncode == 0
+    (box.state / 'active').write_text('ghost\n')
+    before = (box.state / 'active').read_bytes()
+    out = box.run('run', 'solo')
+    assert out.returncode == 0, out.stderr
+    assert 'PROFILE=solo\n' in box.log()
+    assert (box.state / 'active').read_bytes() == before
+
+
+def test_an_unnamed_run_with_claude_arguments_uses_the_live_default(box):
+    """#1208: the handoff of the resolved default must not disturb the argv
+    that follows it — the words after run stay Claude Code's."""
+    seed(box)
+    box.run('use', 'tok')
+    out = box.run('run', '--', '-p', 'hi')
+    assert out.returncode == 0, out.stderr
+    assert 'PROFILE=tok\n' in box.log()
+    assert 'ARGS [-p] [hi]' in box.log()
 
 
 def test_list_marks_the_default_and_labels_every_profile_type(box):
@@ -401,6 +591,10 @@ def test_kimi_sign_ins_and_provider_list_share_one_name_per_service_gh_366(box):
 def test_list_with_no_profiles_points_at_add(box):
     out = box.run('list')
     assert out.returncode == 0 and 'ccmorph add' in out.stdout
+    # A home with no profile has nothing to select, so the repair is add,
+    # never a use line naming a name that does not exist.
+    assert DEFAULT_HINT not in out.stdout, out.stdout
+    assert 'ccmorph use' not in out.stdout, out.stdout
 
 
 @pytest.mark.parametrize('meta', [
@@ -545,7 +739,13 @@ def test_rm_deletes_the_profile_and_clears_it_as_the_default(box):
     assert not (box.state / 'profiles/gw').exists()
     assert box.active is None
     assert (box.state / 'tok.conf').exists()
-    assert 'gw' not in box.run('list').stdout
+    listed = box.run('list')
+    assert listed.returncode == 0, listed.stderr
+    assert 'gw' not in listed.stdout
+    # With the default gone and another profile left, the listing marks no row
+    # and says once that no default is set, naming the repair.
+    assert not any(line.lstrip().startswith('*') for line in listed.stdout.splitlines()), listed.stdout
+    assert listed.stdout.count(DEFAULT_HINT) == 1, listed.stdout
     assert not list(auth.glob('.gw.bridge*'))
     assert (auth / '.tok.bridge').exists()
 
@@ -663,10 +863,15 @@ def test_run_with_no_default_and_no_profile_launches_nothing(box):
     assert box.log() == ''
 
 
-def test_run_with_no_profiles_points_at_add(box):
+@pytest.mark.parametrize('empty_pointer', [False, True], ids=['absent', 'empty'])
+def test_run_with_no_profiles_points_at_add(box, empty_pointer):
+    if empty_pointer:
+        (box.state / 'active').write_bytes(b'')
     out = box.run('run')
     assert out.returncode != 0
     assert 'ccmorph add' in out.stderr and 'ccmorph use' not in out.stderr
+    if empty_pointer:
+        assert "invalid active profile ''" in out.stderr
     assert box.log() == ''
 
 

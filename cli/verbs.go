@@ -364,7 +364,11 @@ func (l *launcher) list(args []string) int {
 	// reads the same here as it does in the picker — a provider profile with
 	// no saved model says Browser login, and a private one carries the mark.
 	// What stays list's own is the paint, via kindColour below.
-	descs, skipped := l.describeProfiles(l.active(), nil, nil)
+	// One validated resolve names the default: a stale or invalid pointer
+	// marks no row and stays off stderr, so the listing itself is still the
+	// answer (#1208).
+	active, _ := l.resolveDefault()
+	descs, skipped := l.describeProfiles(active, nil, nil)
 	for _, d := range descs {
 		marker, nameFmt := " ", d.name
 		if d.active {
@@ -386,6 +390,12 @@ func (l *launcher) list(args []string) int {
 	// second, false answer (GH-839).
 	if len(descs) == 0 && skipped == 0 {
 		fmt.Println(l.dim + noProfilesMsg + l.reset)
+	}
+	// With profiles to run and no live default among them, say so and name the
+	// repair: the screen people read for "which runs by default?" must never
+	// stay silent about it (#1208). A truly empty home keeps its add line above.
+	if len(descs) > 0 && active == "" {
+		fmt.Println(l.dim + "no default set — ccmorph use <name>" + l.reset)
 	}
 	return 0
 }
@@ -451,8 +461,16 @@ func credOf(f map[string]string) string {
 
 func (l *launcher) use(args []string) int {
 	if len(args) == 0 || args[0] == "" {
-		if a := l.active(); a != "" {
-			fmt.Println(l.bold + a + l.reset)
+		// The pointer is answered once, and only a live profile is the answer:
+		// a stale or invalid one is a refusal with a cause, never an exit-0
+		// summary that reads as though no default was ever set (#1208).
+		name, err := l.resolveDefault()
+		if err != nil {
+			l.err(err.Error())
+			return 1
+		}
+		if name != "" {
+			fmt.Println(l.bold + name + l.reset)
 		} else if names := l.confNames(); len(names) == 0 {
 			// #368: a fresh install hears the one sentence every command gives,
 			// not the command it just typed with no profile to name.
