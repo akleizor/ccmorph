@@ -429,7 +429,7 @@ func runWorker(ctx context.Context, pick *Option, prompt, cwd, job string, deadl
 		w.status = 124
 	}
 	_ = syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL)
-	w.out, w.answer, w.errText = out.String(), out.String(), errb.String()
+	w.out, w.answer, w.errText = out.String(), out.String(), withoutReceipt(errb.String(), pick.Profile)
 	if !stream {
 		w.toolRan = true // a format the caller chose hides the tool calls: never assume none ran
 		return w
@@ -438,6 +438,21 @@ func runWorker(ctx context.Context, pick *Option, prompt, cwd, job string, deadl
 		w.out, w.answer, w.toolRan = answer, answer, toolRan
 	}
 	return w
+}
+
+// withoutReceipt drops the launcher's selected-profile line, not the worker's
+// answer or diagnostics. The receipt precedes Claude's stderr; remove only
+// the first matching complete line so later lookalike diagnostics survive.
+func withoutReceipt(stderr, profile string) string {
+	prefix := "ccmorph: " + profile + " ("
+	offset := 0
+	for line := range strings.SplitAfterSeq(stderr, "\n") {
+		if strings.HasPrefix(line, prefix) && strings.HasSuffix(line, ")\n") {
+			return stderr[:offset] + stderr[offset+len(line):]
+		}
+		offset += len(line)
+	}
+	return stderr
 }
 
 // readStream reads Claude Code's stream-json output: the result event's text,

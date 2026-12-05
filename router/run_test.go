@@ -219,6 +219,33 @@ func TestDispatchRetriesOnlyAnAccountRefusalAndKeepsTheWorkersWords(t *testing.T
 	}
 }
 
+func TestDispatchDropsLauncherProfileReceiptFromWorkerStderr(t *testing.T) {
+	for _, tc := range []struct {
+		name, answer, exit, failure string
+	}{
+		{"empty", "", "0", "empty"},
+		{"endpoint is not quota", "internal server error", "1", "error"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			hookEnv(t, true)
+			fakeWorker(t, `HERE=${0%/*}
+ echo run >> "$HERE/runs"
+ printf 'ccmorph: %s (API key → http://127.0.0.1:429/)\n' "$2" >&2
+ echo '{"type":"result","result":"`+tc.answer+`"}'
+ exit `+tc.exit)
+			var stdout, stderr bytes.Buffer
+			code := Main([]string{"dispatch", "--kind", "code", "--tier", "small", "brief"}, strings.NewReader(""), &stdout, &stderr)
+			if code != 1 || stdout.String() != tc.answer || lastLedgerRow(t)["failure"] != tc.failure {
+				t.Fatalf("exit %d, stdout %q, stderr %q, ledger %v", code, stdout.String(), stderr.String(), lastLedgerRow(t))
+			}
+			bin := strings.Split(os.Getenv("PATH"), string(os.PathListSeparator))[0]
+			if runs, err := os.ReadFile(filepath.Join(bin, "runs")); err != nil || string(runs) != "run\n" {
+				t.Fatalf("worker must run exactly once: %q (%v)", runs, err)
+			}
+		})
+	}
+}
+
 // A quota refusal after the worker ran a tool is not retried: the second run
 // would repeat what the first already did (#759).
 func TestDispatchNeverRetriesAWorkerThatRanATool(t *testing.T) {

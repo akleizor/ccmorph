@@ -12,6 +12,7 @@ can carry hidden by name (`support.path_without`). The gateway the API-key
 fixtures name is #650's dead loopback endpoint, and every fixture that opens no
 session keeps its route probes out of the way exactly as #650 taught.
 """
+import json
 import os
 import pty
 import subprocess
@@ -254,19 +255,23 @@ def test_print_output_is_unchanged_and_still_names_the_profile(box):
                                "config_dir": str(box.state / "profiles" / "sub")}]
 
 
-def test_a_closed_stderr_reader_costs_the_note_but_not_the_launch(box):
+@pytest.mark.parametrize("args,status,stdout", [
+    (["--version"], 0, b"2.1.329 (Claude Code)\n"),
+    (["fail"], 141, b"child stdout\n"),
+], ids=["quiet-child", "child-keeps-sigpipe"])
+def test_a_closed_stderr_reader_costs_the_note_but_not_the_launch(box, args, status, stdout):
     seed(box)
     read_end, write_end = os.pipe()
     os.close(read_end)  # nobody will read the receipt
     try:
         proc = subprocess.run(
-            [CLI, "run", "work", "--version"], cwd=str(box.work), env=box.env,
+            [CLI, "run", "work", *args], cwd=str(box.work), env=box.env,
             stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=write_end,
             timeout=HANG_TIMEOUT)
     finally:
         os.close(write_end)
-    assert proc.returncode == 0
-    assert proc.stdout == b"2.1.329 (Claude Code)\n"
+    assert proc.returncode == status
+    assert proc.stdout == stdout
 
 
 def test_a_preflight_refusal_prints_no_note_and_launches_nothing(box):
@@ -289,6 +294,17 @@ def test_missing_claude_emits_no_profile_note(box):
     assert b"Claude Code is not installed or not on the PATH" in out.stderr
     assert b"ccmorph: work (" not in out.stderr
     assert box.launches() == []
+
+
+def test_an_unnamed_launch_does_not_print_a_profile_note(box):
+    core = ROOT / "libexec/ccmorph-core"
+    out = subprocess.run(
+        [str(core), "launch", "--version"], cwd=box.work, env=box.env,
+        stdin=subprocess.DEVNULL, capture_output=True, timeout=HANG_TIMEOUT)
+    assert out.returncode == 0, out.stderr
+    assert out.stdout == b"2.1.329 (Claude Code)\n"
+    assert out.stderr == b""
+    assert box.launches() == [{"argv": ["--version"], "config_dir": ""}]
 
 
 # --- the note names the public kind, never a credential ----------------------
@@ -377,7 +393,9 @@ def test_a_plain_interactive_session_on_a_terminal_adds_no_note(box):
 @pytest.mark.parametrize("args,stdout_marker,detail", [
     (["run", "sub", "mcp", "list"], b"No MCP servers configured", "Claude account"),
     (["run", "sub", "--help"], b"Usage: claude", "Claude account"),
+    (["run", "sub", "-h"], b"session: -h", "Claude account"),
     (["run", "sub", "--version"], b"2.1.329 (Claude Code)", "Claude account"),
+    (["run", "sub", "-v"], b"session: -v", "Claude account"),
     (["run", "sub", "-p", "hello"], b"hello", "Claude account"),
     (["run", "sub", "--print", "hello"], b"session: --print hello", "Claude account"),
     (["run", "sub", "--print=hello"], b"session: --print=hello", "Claude account"),
@@ -393,15 +411,15 @@ def test_a_noninteractive_launch_on_terminal_stdout_still_names_the_profile(
     assert stdout_marker in seen, seen
 
 
-def test_a_flag_shaped_option_value_is_not_a_version_request_on_a_terminal(box):
+@pytest.mark.parametrize("value", ["--version", "--print"])
+def test_a_flag_shaped_option_value_does_not_change_output_mode_on_a_terminal(box, value):
     terminal_box(box)
     box.clear_marker()
-    proc, seen = run_on_terminal_stdout(
-        ["run", "sub", "--system-prompt", "--version"], box)
+    proc, seen = run_on_terminal_stdout(["run", "sub", "--system-prompt", value], box)
     assert proc.returncode == 0, proc.stderr
     assert proc.stderr == b""
-    assert b"session: --system-prompt --version" in seen
-    assert box.launches() == [{"argv": ["--system-prompt", "--version"],
+    assert f"session: --system-prompt {value}".encode() in seen
+    assert box.launches() == [{"argv": ["--system-prompt", value],
                                "config_dir": str(box.state / "profiles" / "sub")}]
 
 
@@ -418,3 +436,34 @@ def test_a_dead_gateway_and_a_bridgeless_provider_answer_without_a_route(box):
     provider = box.run("run", "prov", "mcp", "list")
     assert provider.returncode == 0, provider.stderr
     assert provider.stderr == note("prov", "xAI")
+
+
+@pytest.mark.parametrize("profile,answer,diagnostic,child_status,expected", [
+    ("quota", "", "", 0, "empty"),
+    ("quota", "internal server error", "diagnostic from Claude", 1, "error"),
+    ("work", "internal server error", "ccmorph: work (401)", 1, "auth"),
+    ("quota", "a usable answer", "", 0, None),
+], ids=["empty", "ordinary-error", "real-auth-error", "success"])
+def test_router_dispatch_classifies_worker_output_without_the_launcher_note(
+        box, profile, answer, diagnostic, child_status, expected):
+    box.conf(profile, "type=sub", "email=" + EMAIL_CANARY, "usage_route=direct")
+    (box.state / "router.json").write_text('{"enabled":true}\n')
+    box.env["PATH"] = str(ROOT / "bin") + os.pathsep + box.env["PATH"]
+    box.env.update(WORKER_ANSWER=json.dumps({"type": "result", "result": answer}),
+                   WORKER_DIAGNOSTIC=diagnostic, WORKER_STATUS=str(child_status))
+    box.tool("claude", CLAUDE.split('case "$1" in', 1)[0] + '''
+[ -z "$WORKER_DIAGNOSTIC" ] || printf '%s\\n' "$WORKER_DIAGNOSTIC" >&2
+printf '%s\\n' "$WORKER_ANSWER"
+exit "$WORKER_STATUS"
+''')
+    result = box.run("router", "dispatch", "--kind", "code", "--tier", "small", "brief")
+    ledger = box.home / ".local/state/ccmorph/router/ledger.jsonl"
+    rows = [json.loads(line) for line in ledger.read_text().splitlines()]
+    assert rows[-1].get("failure") == expected, (rows, result.stderr)
+    assert result.returncode == (0 if expected is None else 1), result.stderr
+    assert result.stdout == answer.encode()
+    if expected != "auth":
+        assert len(box.launches()) == 1
+    if diagnostic:
+        assert diagnostic.encode() in result.stderr
+    assert note(profile, "Claude account").rstrip(b"\n") not in result.stderr
