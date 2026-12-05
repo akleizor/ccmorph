@@ -2030,6 +2030,44 @@ func TestQuotaSpendReadsOnlyItsWindow(t *testing.T) {
 	}
 }
 
+func TestQuotaSpendFiltersMonthFirstReceipts(t *testing.T) {
+	// Same fixed instant and stamps as the Python FIFO fixture regression.
+	hkt := time.FixedZone("HKT", 8*3600)
+	useClock(t, time.Date(2026, 12, 4, 0, 58, 0, 0, hkt))
+	time.Local = hkt
+	for _, tc := range []struct {
+		name, stamp string
+		turns       int
+	}{
+		{"before", "2026-11-30T09:00:00Z", 0},
+		{"inside", "2026-11-30T17:00:00Z", 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			state := t.TempDir()
+			t.Setenv("XDG_STATE_HOME", state)
+			stamp, err := time.Parse(time.RFC3339, tc.stamp)
+			if err != nil {
+				t.Fatal(err)
+			}
+			path := filepath.Join(state, "ccmorph", "usage", "2026-11-30", "row.json")
+			writeReceipt(t, path, "response", "turn", tc.stamp, 0.01, stamp)
+			out, stderr, code := run(t, []string{"--json"}, "gw\tgateway\t\t\n")
+			if code != 0 {
+				t.Fatalf("quota exit %d: %s", code, stderr)
+			}
+			var doc struct {
+				Profiles []Entry `json:"profiles"`
+			}
+			if err := json.Unmarshal([]byte(out), &doc); err != nil {
+				t.Fatal(err)
+			}
+			if len(doc.Profiles) != 1 || doc.Profiles[0].Spend == nil || doc.Profiles[0].Spend.MonthTurns != tc.turns {
+				t.Fatalf("stamp %s: want %d month turns, got %s", tc.stamp, tc.turns, out)
+			}
+		})
+	}
+}
+
 // A new day moves yesterday's folder into the closed set and resets today's
 // counts — on the process that kept yesterday's answer, on a fresh one, and
 // with a row of the new day beside the old ones (#538).
