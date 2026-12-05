@@ -1181,6 +1181,7 @@ func testRebuildOldSpendCache(t *testing.T, version int, invalid string) {
 	useClock(t, time.Date(2026, 10, 20, 12, 0, 0, 0, time.UTC))
 	state := t.TempDir()
 	t.Setenv("XDG_STATE_HOME", state)
+	t.Setenv("CCMORPH_STATE_DIR", "")
 	usage := filepath.Join(state, "ccmorph", "usage")
 	day := filepath.Join(usage, "2026-10-19")
 	if err := os.MkdirAll(day, 0o700); err != nil {

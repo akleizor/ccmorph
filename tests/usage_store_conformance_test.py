@@ -127,7 +127,7 @@ def build_store(root):
 
 
 def env_for(root):
-    return {**os.environ, "XDG_STATE_HOME": str(root),
+    return {**os.environ, "CCMORPH_STATE_DIR": "", "XDG_STATE_HOME": str(root),
             "XDG_CONFIG_HOME": str(root / "config"), "HOME": str(root / "home")}
 
 

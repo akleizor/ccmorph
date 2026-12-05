@@ -61,6 +61,62 @@ func TestExportCountsAResponseTheWayQuotaDoes(t *testing.T) {
 	}
 }
 
+func TestExportKeepsFirstTurnCopyAndNamesEveryDamagedFile(t *testing.T) {
+	const day = "2026-10-16"
+	const bad = day + "/a.json: skipped, damaged cost: cost is not a number"
+	const negative = "b.json: skipped, damaged cost: cost is negative"
+	for _, tc := range []struct {
+		name, first, second string
+		good                bool
+		rows, unpriced      int
+		usd                 float64
+		warnings            []string
+	}{
+		{"damaged first alone", `"oops"`, `4`, false, 0, 1, 0, []string{bad}},
+		{"damaged first beside a good turn", `"oops"`, `4`, true, 1, 1, 3, []string{bad}},
+		{"priced first", `2`, `-1`, false, 1, 0, 2, []string{negative}},
+		{"two damaged copies", `"oops"`, `-1`, true, 1, 1, 3, []string{bad, negative}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			useClock(t, time.Date(2026, 10, 20, 12, 0, 0, 0, time.UTC))
+			tmp := t.TempDir()
+			t.Setenv("HOME", tmp)
+			t.Setenv("XDG_CONFIG_HOME", filepath.Join(tmp, "config"))
+			t.Setenv("XDG_STATE_HOME", tmp)
+			t.Setenv("CCMORPH_STATE_DIR", "")
+			store, out := filepath.Join(tmp, "ccmorph", "usage"), filepath.Join(tmp, "out")
+			stamp := day + "T01:00:00Z"
+			writeSpendFixture(t, filepath.Join(store, day, "a.json"), exportReceiptJSON("r1", stamp, `{"input_tokens":5,"cost":`+tc.first+`}`))
+			writeSpendFixture(t, filepath.Join(store, "b.json"), exportReceiptJSON("r1", stamp, `{"input_tokens":5,"cost":`+tc.second+`}`))
+			if tc.good {
+				writeSpendFixture(t, filepath.Join(store, day, "c.json"), exportReceiptJSON("r2", stamp, `{"input_tokens":5,"cost":3}`))
+			}
+
+			stats, err := exportOnce(t, store, out)
+			if err != nil || stats.Rows != tc.rows || stats.GatewayRows != tc.rows || stats.Unpriced != tc.unpriced || stats.USD != tc.usd {
+				t.Fatalf("export counts = %+v, err = %v", stats, err)
+			}
+			if got, want := strings.Join(stats.Diagnostics, "\n"), strings.Join(tc.warnings, "\n"); got != want {
+				t.Fatalf("diagnostics = %q, want %q", got, want)
+			}
+			if tc.rows == 0 {
+				var stdout, stderr bytes.Buffer
+				if rc := ExportMain([]string{"--source", store, "--output", out}, &stdout, &stderr); rc != 1 {
+					t.Fatalf("damage-only export returned %d: %s\n%s", rc, &stdout, &stderr)
+				}
+				if _, err := os.Stat(out); !errors.Is(err, fs.ErrNotExist) {
+					t.Fatalf("a failed no-write run left an output directory: %v", err)
+				}
+			}
+			tallyMemo.key = ""
+			s := spendEntry("ledger", "").Spend
+			if s == nil || s.MonthTurns != tc.rows+tc.unpriced || s.UnpricedTurns != tc.unpriced || s.MonthUSD != tc.usd {
+				t.Fatalf("quota spend = %+v; export counts = %+v", s, stats)
+			}
+		})
+	}
+}
+
 // One pricing rule: a damaged billed cost falls through to a billable estimate
 // in quota and in the export alike; a price that is there and unusable, with no
 // other to fall to, is unpriced; no price at all is left for ccusage.
