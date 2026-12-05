@@ -20,7 +20,6 @@ import (
 	"time"
 
 	"github.com/akleizor/ccmorph/shim"
-	"github.com/akleizor/ccmorph/util"
 	"github.com/akleizor/ccmorph/util/paths"
 )
 
@@ -31,44 +30,6 @@ const costLimit = (1 << 53) / 100.0
 // tokenLimit is the matching bound for a token count: a count at or past it is
 // damage, not use, and is never summed.
 const tokenLimit = 1 << 53
-
-type receipt struct {
-	Complete bool   `json:"complete"`
-	Profile  string `json:"profile"`
-	// ResponseID and TurnID are the row's identity. They are any, not string,
-	// so a row whose id is not a string still decodes and still counts.
-	ResponseID any          `json:"response_id"`
-	TurnID     any          `json:"turn_id"`
-	Timestamp  string       `json:"timestamp"`
-	Usage      receiptUsage `json:"usage"`
-}
-
-// receiptUsage is what a receipt's usage carries that this view counts: the
-// cost a gateway billed (or a list price estimated for it) and the tokens the
-// response served, which stay countable when no price was known.
-type receiptUsage struct {
-	Cost          *float64 `json:"cost"`
-	EstimatedCost *float64 `json:"estimated_cost"`
-	// Tokens arrive as the shim's whitelisted buckets; a float spelling is as
-	// readable as an integer one, so both decode here.
-	InputTokens              *float64 `json:"input_tokens"`
-	CacheCreationInputTokens *float64 `json:"cache_creation_input_tokens"`
-	CacheReadInputTokens     *float64 `json:"cache_read_input_tokens"`
-	OutputTokens             *float64 `json:"output_tokens"`
-}
-
-// tokens is every token bucket the response carried: the use a profile served,
-// visible whether or not any price was known for it. A bucket that is not a
-// plain non-negative count below tokenLimit is not use and adds nothing.
-func (u receiptUsage) tokens() int64 {
-	var n int64
-	for _, v := range []*float64{u.InputTokens, u.CacheCreationInputTokens, u.CacheReadInputTokens, u.OutputTokens} {
-		if v != nil && *v >= 0 && *v < tokenLimit {
-			n += int64(*v)
-		}
-	}
-	return n
-}
 
 func billable(v *float64) bool {
 	return v != nil && !math.IsInf(*v, 0) && !math.IsNaN(*v) && *v >= 0 && *v < costLimit
@@ -177,8 +138,12 @@ func spendEntry(name, budgetRaw string) Entry {
 // the day's answer, so it is rebuilt (#538). Version 4 binds archived days to
 // their contents and metadata, including any live overlay. Version 5 marks an
 // archived day by the archive pair's stat identity plus its leftover folder's
-// receipt marks, so an unchanged pass hashes no row (#559, #654).
-const spendCacheVersion = 5
+// receipt marks, so an unchanged pass hashes no row (#559, #654). Version 6 is
+// the shared receipt parse: a version 5 file may hold a row that is no receipt
+// — counted by the lenient parse this replaces — under a content key no reader
+// now derives, so a month that cached one has to re-read rather than keep
+// reporting spend no receipt supports (#1214).
+const spendCacheVersion = 6
 
 // A quota read is a statusline's hot path, so the one closed day it may compact
 // is held to a budget (INTENT 8, #654): a day folder holding more than
@@ -303,11 +268,11 @@ func decodeKeyIndex(s string) keyIndex {
 }
 
 // readRow parses one receipt. A nil row is a receipt that never counts:
-// unreadable JSON, incomplete, or a stamp that does not parse. A non-nil error
-// is the file's own read failing, and the caller classifies it: a path that is
-// gone is the move's relocation, not a receipt that could not be read, while
-// any other failure may pass, so the caller must not remember the miss (#538,
-// #552).
+// unreadable JSON, incomplete, or a row that is not a receipt at all (#1214). A
+// non-nil error is the file's own read failing, and the caller classifies it: a
+// path that is gone is the move's relocation, not a receipt that could not be
+// read, while any other failure may pass, so the caller must not remember the
+// miss (#538, #552).
 func readRow(path string) (*spendRow, error) {
 	raw, err := paths.ReadRegularFile(path) // never waits on a FIFO under a receipt's name (#654)
 	if err != nil {
@@ -318,49 +283,25 @@ func readRow(path string) (*spendRow, error) {
 
 func decodeRow(raw []byte) *spendRow {
 	countRows(1)
-	var r receipt
-	// A NaN/Infinity token is a price no writer stores, but the row around it
-	// is a real turn: the token reads as null, the row counts unpriced, and
-	// billable still refuses it — the reading report gives the same row
-	// ("unknown spend", never a skip) and the export gives it ("unpriced") (#654).
-	if json.Unmarshal(paths.NonFiniteToNull(raw), &r) != nil || !r.Complete {
+	// One parse with share/usage-export (quota/receipt.go): a row that is not a
+	// receipt — no schema, no complete flag, a stamp without a zone, a count
+	// that is no count — is no turn here either, and a store full of them is a
+	// month of $0.00 the export names file by file (#1214).
+	p := parseReceipt(raw)
+	if p.Reason != "" || p.Incomplete {
 		return nil
 	}
-	ts, err := time.Parse(time.RFC3339, r.Timestamp)
-	if err != nil {
-		return nil
+	out := &spendRow{When: p.Stamp.Unix(), Tokens: p.Tokens, Key: hashKey(p.key())}
+	if profile, ok := p.Profile.(string); ok {
+		out.Profile = profile
 	}
-	out := &spendRow{Profile: r.Profile, When: ts.Unix(), Tokens: r.Usage.tokens()}
-	// A response the store holds under two names (a flat copy and its day
-	// folder's) is one turn: it counts once, by the identity share/usage-export
-	// keys on (#298). A row with no id is named by its whole receipt — the
-	// move's two names are hardlinks to one file, so every field the reader
-	// counts matches under both, while two rows that differ in any of them,
-	// such as their turn or their token buckets, stay distinct (#536). The id
-	// key itself is util.ResponseKey's, the one spelling the writer and every
-	// reader build (#539), hashed here so the month's dedupe index costs bytes,
-	// not rows.
-	if id, ok := r.ResponseID.(string); ok && id != "" {
-		turn, _ := r.TurnID.(string)
-		out.Key = hashKey(util.ResponseKey(id, r.Timestamp, turn))
-	} else {
-		out.Key = hashKey(r.contentKey())
-	}
-	if cost, kind := priceOf(r.Usage.Cost, r.Usage.EstimatedCost); kind != unpriced {
+	// A damaged price is not damage to the turn: the row counts, unpriced, with
+	// its use summed — the reading report's "unknown spend" row, the export's
+	// "unpriced", and this same count (#654).
+	if cost, kind := priceOf(p.Cost, p.Estimate); kind != unpriced {
 		out.Cost, out.Priced, out.Estimated = cost, true, kind == estimated
 	}
 	return out
-}
-
-// contentKey names a row the store carries no usable response id for by the
-// receipt it wrote. Marshaling the decoded receipt gives one canonical
-// spelling of every field the reader counts, so the move's two names share a
-// key while any difference between two rows — turn, token bucket, price —
-// keeps them apart. The prefix keeps the name out of the id keys' namespace.
-func (r *receipt) contentKey() string {
-	b, _ := json.Marshal(r) // a decoded receipt is plain JSON values: no error
-	sum := sha256.Sum256(b)
-	return "row\x00" + hex.EncodeToString(sum[:])
 }
 
 // addRow adds one row already known to be this month's and not yet counted; the
@@ -707,77 +648,6 @@ func loadDayFile(name string) dayFile {
 		return c
 	}
 	return dayFile{V: spendCacheVersion}
-}
-
-// legacyRow is spendRow's shape before the stamp was parsed and the identity
-// hashed into the cache; only the migration from .open.json reads it.
-type legacyRow struct {
-	Profile   string  `json:"p"`
-	Stamp     string  `json:"t"`
-	Key       string  `json:"k,omitempty"`
-	Tokens    int64   `json:"n,omitempty"`
-	Cost      float64 `json:"c,omitempty"`
-	Priced    bool    `json:"pr,omitempty"`
-	Estimated bool    `json:"e,omitempty"`
-}
-
-func (r *legacyRow) row() *spendRow {
-	if r == nil {
-		return nil
-	}
-	ts, err := time.Parse(time.RFC3339, r.Stamp)
-	if err != nil {
-		return nil
-	}
-	out := &spendRow{Profile: r.Profile, When: ts.Unix(), Tokens: r.Tokens,
-		Cost: r.Cost, Priced: r.Priced, Estimated: r.Estimated}
-	if r.Key != "" {
-		out.Key = hashKey(r.Key)
-	}
-	return out
-}
-
-// legacyCacheV is the per-file index version #536 wrote, the last shape whose
-// row keys were plain strings. A pre-#536 entry has no version, and only the
-// rows it gave an id key can be trusted from it; an id-less row there has no
-// key and must be named by its receipt again.
-const legacyCacheV = 1
-
-type legacyFile struct {
-	V     int        `json:"v"`
-	Size  int64      `json:"s"`
-	MTime int64      `json:"m"`
-	Row   *legacyRow `json:"r"`
-}
-
-// legacyDayFiles is the per-file index a build before #538 kept for a day
-// folder still open then, converted to this shape. It saves the first read after
-// an upgrade a full rescan of the month.
-func legacyDayFiles(name string) map[string]seenFile {
-	b, err := os.ReadFile(oldOpenPath(name))
-	if err != nil {
-		return nil
-	}
-	var old map[string]legacyFile
-	if json.Unmarshal(b, &old) != nil {
-		return nil
-	}
-	countRows(len(old))
-	out := make(map[string]seenFile, len(old))
-	for n, f := range old {
-		switch {
-		case f.V == legacyCacheV && f.Row != nil:
-		case f.V == 0 && f.Row != nil && f.Row.Key != "":
-			// #536's predecessor gave an id-carrying row its key; that key is
-			// the one this reader hashes.
-		default:
-			// A nil row may be a read that failed, not an absent one: read it
-			// again rather than trust the miss (#538).
-			continue
-		}
-		out[n] = seenFile{Size: f.Size, MTime: f.MTime, Row: f.Row.row()}
-	}
-	return out
 }
 
 // accessRead and accessSearch are access(2)'s R_OK and X_OK, the same on darwin
@@ -1130,9 +1000,10 @@ func marksOf(files map[string]seenFile) []fileMark {
 // read changes it and the next call reads again. Only a closed read that read
 // every receipt validates that state: an open day's snapshot is indexed again
 // when the day closes, so a receipt rewritten in place after the last open read
-// is not kept at its old price (#538). Two caches from before #538 are read
-// once: the old day cache (a row list) is ignored, and the old per-file index
-// (.open.json) seeds the one index this day keeps now.
+// is not kept at its old price (#538). A day folder still carries its own rows:
+// the per-file index a build before #538 kept beside them (`<day>.open.json`)
+// holds spend this reader may no longer derive, so it seeds nothing and goes
+// (#1214).
 func closedDay(usageDir, name string) ([]*spendRow, dayMark, bool) {
 	dir := filepath.Join(usageDir, name)
 	mark, ok := dayState(dir, name)
@@ -1144,11 +1015,7 @@ func closedDay(usageDir, name string) ([]*spendRow, dayMark, bool) {
 	if c.Files != nil && c.Valid && c.MTime == mtime && c.Archive == mark.Archive {
 		return rowsOf(c.Files), mark, true
 	}
-	files := c.Files
-	if files == nil {
-		files = legacyDayFiles(name)
-	}
-	files, _, partial, ok := indexDay(dir, files)
+	files, _, partial, ok := indexDay(dir, c.Files)
 	if !ok {
 		return nil, mark, false
 	}
@@ -1172,11 +1039,7 @@ func openDay(usageDir, name string) ([]*spendRow, []fileMark, bool) {
 		mtime = info.ModTime().UnixNano()
 	}
 	c := loadDayFile(name)
-	files := c.Files
-	if files == nil {
-		files = legacyDayFiles(name)
-	}
-	files, changed, partial, ok := indexDay(dir, files)
+	files, changed, partial, ok := indexDay(dir, c.Files)
 	if !ok {
 		return nil, nil, false
 	}

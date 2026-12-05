@@ -143,13 +143,6 @@ var exportHook func(step string)
 
 func str(v any) (string, bool) { s, ok := v.(string); return s, ok }
 
-func strPtr(v any) *string {
-	if s, ok := v.(string); ok {
-		return &s
-	}
-	return nil
-}
-
 // number is a JSON number as a float; ok is false for anything that is not a
 // finite number (a bool, a string, or an int too large for a float).
 func number(v any) (float64, bool) {

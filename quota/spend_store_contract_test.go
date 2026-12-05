@@ -13,7 +13,7 @@ import (
 // the raw member including its trailing comma, or "" for a receipt with no
 // response_id member at all.
 func kind42Receipt(field, stamp string) []byte {
-	return []byte(fmt.Sprintf(`{%s"profile":"gw","timestamp":%q,`+
+	return []byte(fmt.Sprintf(`{%s"schema":1,"profile":"gw","timestamp":%q,`+
 		`"usage":{"cost":1.5,"input_tokens":10,"output_tokens":5},"complete":true}`,
 		field, stamp))
 }
