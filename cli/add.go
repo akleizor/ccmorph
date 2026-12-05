@@ -914,25 +914,20 @@ func (l *launcher) providerLogin(name, provider string) bool {
 		l.err(providerLabel(provider) + " login failed")
 		return false
 	}
-	for _, pat := range []string{"*.json", "*/*.json"} {
-		if m, _ := filepath.Glob(filepath.Join(paths.GlobQuote(auth), pat)); len(m) > 0 && cred == "" {
-			for _, f := range m {
-				if paths.IsFile(f) {
-					cred = f
-					break
-				}
-			}
+	for _, f := range util.SignInFiles(auth) {
+		if cred != "" {
+			break
+		}
+		if paths.IsFile(f) {
+			cred = f
 		}
 	}
 	if cred == "" {
 		l.err("no credential appeared after login — check your browser")
 		return false
 	}
-	for _, pat := range []string{"*.json", "*/*.json", "*/*/*.json"} {
-		m, _ := filepath.Glob(filepath.Join(paths.GlobQuote(auth), pat))
-		for _, f := range m {
-			os.Chmod(f, 0o600)
-		}
+	for _, f := range util.AuthJSONFiles(auth) {
+		os.Chmod(f, 0o600)
 	}
 	return true
 }

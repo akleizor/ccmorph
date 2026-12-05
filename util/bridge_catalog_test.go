@@ -56,33 +56,120 @@ func TestBridgeConfigWritesTheCatalogueOnlyWhenGiven(t *testing.T) {
 
 // TestAntigravityOnlyGuardsTheCatalogue: models.catalog replaces the binary's
 // whole catalogue, so it is handed over only when every sign-in is Antigravity;
-// a mixed dir keeps its other providers' sections. The real auth directory
-// names the sign-in by account and carries a SQLite kv.db beside it.
+// a mixed dir keeps its other providers' sections. Sign-ins are discovered the
+// way the login and quota readers glob the same dir (cli/add.go,
+// quota/refresh.go): *.json and one level of account subdirectories, while
+// kv.db (SQLite) and dot entries beside them are not sign-ins.
 func TestAntigravityOnlyGuardsTheCatalogue(t *testing.T) {
-	dir := t.TempDir()
-	write := func(name, body string) {
-		t.Helper()
-		if err := os.WriteFile(filepath.Join(dir, name), []byte(body), 0o600); err != nil {
-			t.Fatal(err)
-		}
+	cases := []struct {
+		name string
+		sub  string // auth dir name under the temp root; metacharacters test GlobQuote
+		file map[string]string
+		want bool
+	}{
+		{
+			name: "antigravity-only at top level",
+			file: map[string]string{
+				"kv.db":  "\x00SQLite format 3\x00",
+				"a.json": `{"type":"antigravity","antigravity_capability_hints":{"model_ids":["gemini-4-carbon-low"]}}`,
+			},
+			want: true,
+		},
+		{
+			name: "hintless antigravity at top level",
+			file: map[string]string{
+				"kv.db":  "\x00SQLite format 3\x00",
+				"c.json": `{"type":"antigravity"}`,
+			},
+			want: true,
+		},
+		{
+			name: "mixed at top level",
+			file: map[string]string{
+				"a.json": `{"type":"antigravity"}`,
+				"b.json": `{"type":"claude"}`,
+			},
+			want: false,
+		},
+		{
+			name: "other provider one level down",
+			file: map[string]string{
+				"a.json":        `{"type":"antigravity"}`,
+				"gemini/b.json": `{"type":"gemini"}`,
+			},
+			want: false,
+		},
+		{
+			name: "antigravity only one level down",
+			file: map[string]string{
+				"account/x.json": `{"type":"antigravity"}`,
+			},
+			want: true,
+		},
+		{
+			name: "empty dir",
+			want: false,
+		},
+		{
+			name: "dot files and dot dirs are not sign-ins",
+			file: map[string]string{
+				"a.json":        `{"type":"antigravity"}`,
+				".b.json":       `{"type":"claude"}`,
+				".cache/x.json": `{"type":"claude"}`,
+			},
+			want: true,
+		},
+		{
+			name: "unparseable files are not sign-ins",
+			file: map[string]string{
+				"a.json":        `{"type":"antigravity"}`,
+				"broken/x.json": "not json at all",
+			},
+			want: true,
+		},
+		{
+			name: "discovery is one glob deep",
+			file: map[string]string{
+				"a.json":             `{"type":"antigravity"}`,
+				"gemini/deep/x.json": `{"type":"gemini"}`,
+			},
+			want: true,
+		},
+		{
+			name: "sign-ins are json files",
+			file: map[string]string{
+				"a.json": `{"type":"antigravity"}`,
+				"b.yaml": `{"type":"claude"}`,
+			},
+			want: true,
+		},
+		{
+			name: "glob metacharacters in the auth dir path",
+			sub:  "we[ir]d",
+			file: map[string]string{
+				"a.json": `{"type":"antigravity"}`,
+			},
+			want: true,
+		},
 	}
-	write("kv.db", "\x00SQLite format 3\x00")
-	write("a", `{"type":"antigravity","antigravity_capability_hints":{"model_ids":["gemini-4-carbon-low"]}}`)
-	if !antigravityOnly(dir) {
-		t.Fatal("an Antigravity-only auth dir was refused the catalogue")
-	}
-	write("b", `{"type":"claude"}`)
-	if antigravityOnly(dir) {
-		t.Fatal("a mixed auth dir was handed the catalogue")
-	}
-	if err := os.Remove(filepath.Join(dir, "b")); err != nil {
-		t.Fatal(err)
-	}
-	write("c", `{"type":"antigravity"}`)
-	if !antigravityOnly(dir) {
-		t.Fatal("a hintless Antigravity sign-in was refused the catalogue")
-	}
-	if antigravityOnly(t.TempDir()) {
-		t.Fatal("an empty auth dir was handed the catalogue")
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			dir := filepath.Join(t.TempDir(), c.sub)
+			if err := os.MkdirAll(dir, 0o700); err != nil {
+				t.Fatal(err)
+			}
+			for name, body := range c.file {
+				p := filepath.Join(dir, name)
+				if err := os.MkdirAll(filepath.Dir(p), 0o700); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.WriteFile(p, []byte(body), 0o600); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if got := antigravityOnly(dir); got != c.want {
+				t.Fatalf("antigravityOnly with files %v = %v, want %v", c.file, got, c.want)
+			}
+		})
 	}
 }
