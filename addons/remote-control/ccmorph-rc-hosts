@@ -105,6 +105,7 @@ import re
 import shutil
 import signal
 import socket
+import stat
 import subprocess
 import sys
 import tempfile
@@ -131,6 +132,12 @@ INFERENCE = STATE_ROOT / "profiles" / ".rc-bridge" / "inference"   # ccmorph-rc 
 WANTED = STATE_ROOT / "profiles" / ".rc-bridge" / "inference-wanted"   # the inference= value last applied, as written
 SWITCH_WORD = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]*")   # a profile word, as ccmorph-rc reads one
 SESSION_WORDS = INFERENCE.parent / "sessions"      # one session's own word: ccmorph-rc --switch --session
+# Where a child's own debug log and bridge transcript live: this bridge's logs
+# dir and Claude Code's per-host child logs. `--check-bypass` reads only these.
+CHILD_LOG_DIRS = (LOGS, Path.home() / ".claude" / "child-logs")
+CHECK_POLL = 0.5            # seconds between process-table looks
+CHECK_READ_CAP = 8_000_000  # bytes of one child's fresh evidence worth reading
+CHECK_DECISION_MS = 100     # a permission decision at or above this is a prompt in disguise
 # {"routes": what parse() hosts, "overrides": the tier. pins, "supervisor": who
 # wrote it}: the answer this supervisor alone can give, written at every config
 # load for `ccmorph doctor` (#881). The grammar is parse()'s own -- a reader
@@ -1552,6 +1559,14 @@ def api(method: str, path: str, token: str, body: dict | None = None) -> dict:
                           list_page(path, token, status, headers, data))
 
 
+def saved_env(folder: str):
+    """The environment id `folder`'s saved `.claude/rc-host.json` names, or None."""
+    try:
+        return json.loads(Path(folder, ".claude", "rc-host.json").read_text())["environmentId"]
+    except (OSError, ValueError, KeyError, TypeError):
+        return None
+
+
 def host_envs(folders: list[str]) -> dict[str, str]:
     """{environment id: repo folder} from each folder's `.claude/rc-host.json`."""
     out = {}
@@ -1560,6 +1575,72 @@ def host_envs(folders: list[str]) -> dict[str, str]:
             out[json.loads(Path(folder, ".claude", "rc-host.json").read_text())["environmentId"]] = folder
         except (OSError, ValueError, KeyError, TypeError):
             continue
+    return out
+
+
+def pointer_env(pointer: Path, ttl: float, now: float | None = None) -> "str | None":
+    """The nonempty environment id a readable bridge pointer younger than `ttl`
+    names, or None for every reason to prefer the saved row: absent, expired,
+    unreadable or malformed (#1202)."""
+    try:
+        if (time.time() if now is None else now) - pointer.stat().st_mtime >= ttl:
+            return None
+        data = json.loads(pointer.read_text())
+    except (OSError, ValueError):
+        return None
+    env = data.get("environmentId") if isinstance(data, dict) else None
+    return env if isinstance(env, str) and env else None
+
+
+def list_envs(folders: list[str]) -> "dict[str, str] | None":
+    """The environment map a `--list-sessions` refresh is scoped to.
+
+    Claude publishes a fresh bridge pointer under the selected account's config
+    dir whenever a host registers an environment -- an action Claude takes
+    itself, after `ccmorph-rc` has copied the previous pointer into the folder's
+    saved rc-host.json. A session created after that start is listed under the
+    pointer's environment while the saved row still names the old one, or names
+    nothing (#1202). So each folder's live pointer wins when it is readable and
+    young; its saved row is the fallback. The pointer scopes the lookup only:
+    an active registry row on any other environment, another account's pointer,
+    and a pinned folder's environment create no entry. None means the account's
+    config dir could not be resolved: the whole listing fails, never silently
+    falling back to the saved scope.
+    """
+    if not folders:
+        return {}
+    try:
+        account = account_name()
+        if not account:
+            log("session list: no unique Claude account profile to scope the list")
+            return None
+        rc = rc_module()
+        config_dir = rc.profile_env(account).get("CLAUDE_CONFIG_DIR") or ""
+    except LOGIN_ERRORS as e:
+        log(f"session list: the account profile could not be read: {e}")
+        return None
+    if not config_dir:
+        log(f"session list: account profile {account} names no config dir")
+        return None
+    out = {}
+    for folder in folders:
+        live = None
+        try:
+            live = pointer_env(rc.host_pointer(config_dir, folder), rc.POINTER_TTL)
+        except (OSError, ValueError):
+            live = None                   # no readable pointer: the saved row decides
+        if live is not None:
+            out[live] = folder
+            continue
+        saved = saved_env(folder)
+        if saved is not None:
+            try:
+                out[saved] = folder
+            except TypeError:
+                # An array or object id cannot key an environment map: the base
+                # host_envs() skips that row on the same TypeError, so a scoped
+                # refresh must keep that contract instead of crashing the feed.
+                continue
     return out
 
 
@@ -1594,13 +1675,18 @@ def same_session(record_id: str | None, pin_id: str | None) -> bool:
     return bool(left) and left == right
 
 
-def host_sessions(folders: list[str], status: str) -> tuple[str, list[tuple[str, dict]]]:
+def host_sessions(folders: list[str], status: str,
+                  envs: "dict[str, str] | None" = None) -> tuple[str, list[tuple[str, dict]]]:
     """(token, [(repo folder, session)]) for the repo hosts' sessions with `status`.
 
-    Nothing is fetched, not even the login, when no repo host has registered.
+    `envs` is the environment map this read is scoped to; None reads each
+    folder's saved rc-host.json, as every supervisor caller expects. An explicit
+    map -- including an empty one -- is the on-demand list's live scope (#1202).
+    Nothing is fetched, not even the login, when no repo host is in scope.
     """
     global signed_out_session_reported
-    envs = host_envs(folders)
+    if envs is None:
+        envs = host_envs(folders)
     if not envs:
         return "", []
     try:
@@ -1847,6 +1933,33 @@ def procargs2_argv(buf: bytes) -> "list[str] | None":
     return [a.decode("utf-8", "replace") for a in args[:argc]]
 
 
+def procargs2_env(buf: bytes) -> "dict[str, str] | None":
+    """The environment in a macOS KERN_PROCARGS2 buffer, after the argv its
+    header names, as a name->value map; None when the buffer holds fewer than
+    argc whole arguments or no environment. `--check-bypass` reads a child's own
+    environment this way, since `ps` joins it into text that argv values may
+    imitate."""
+    if len(buf) < 4:
+        return None
+    argc = int.from_bytes(buf[:4], sys.byteorder)
+    body = buf[4:]
+    end = body.find(b"\0")
+    if argc <= 0 or end < 0:
+        return None
+    start = end
+    while start < len(body) and body[start] == 0:
+        start += 1
+    parts = body[start:].split(b"\0")
+    if len(parts) <= argc:                # the last argument's NUL is missing: cut short
+        return None
+    out = {}
+    for raw in parts[argc:]:
+        key, sep, value = raw.partition(b"=")
+        if sep:
+            out[key.decode("utf-8", "replace")] = value.decode("utf-8", "replace")
+    return out or None
+
+
 def darwin_procargs(pid: int) -> "bytes | None":
     """`pid`'s KERN_PROCARGS2 buffer from macOS's sysctl() -- what ps itself
     reads before it joins the arguments with spaces -- or None when it cannot
@@ -1896,6 +2009,28 @@ def proc_argv(pid: int) -> "list[str] | None":
     if args[-1] == b"":
         args = args[:-1]
     return [a.decode("utf-8", "replace") for a in args]
+
+
+def proc_env(pid: int) -> "dict[str, str] | None":
+    """`pid`'s own environment as a name->value map, or None when it cannot be
+    read. The kernel's copy, not `ps` text: /proc/<pid>/environ on Linux,
+    KERN_PROCARGS2 on macOS. A child whose environment cannot be read cannot be
+    proved to bypass, so `--check-bypass` fails it closed."""
+    if sys.platform == "darwin":
+        buf = darwin_procargs(pid)
+        return procargs2_env(buf) if buf else None
+    try:
+        raw = Path(f"/proc/{pid}/environ").read_bytes()
+    except (OSError, ValueError):
+        return None
+    if not raw:
+        return None
+    out = {}
+    for entry in raw.split(b"\0"):
+        key, sep, value = entry.partition(b"=")
+        if sep:
+            out[key.decode("utf-8", "replace")] = value.decode("utf-8", "replace")
+    return out or None
 
 
 def text_rest(row: str, claude: "tuple[str, ...]") -> "list[str] | None":
@@ -2127,6 +2262,315 @@ def live_sessions(table: "list[str]") -> "set[str]":
                             for row in table) if sid}
 
 
+# --- --check-bypass: a bounded, read-only witness of each live child itself ---
+
+
+def check_paths(sid: str, debug: Path) -> "list[Path]":
+    """The files a child writes its own evidence to: its --debug-file, then the
+    exact bridge transcript of its session under each child-log root."""
+    out = [debug]
+    for root in CHILD_LOG_DIRS:
+        transcript = root / f"bridge-transcript-{sid}.jsonl"
+        if transcript not in out:
+            out.append(transcript)
+    return out
+
+
+def under_child_logs(path: Path) -> bool:
+    """Whether `path` is one of CHILD_LOG_DIRS or below one, after resolving
+    both, so a debug file elsewhere is never read as a child's evidence."""
+    try:
+        resolved = path.resolve(strict=False)
+    except (OSError, RuntimeError):
+        return False
+    for root in CHILD_LOG_DIRS:
+        try:
+            root = root.resolve(strict=False)
+        except (OSError, RuntimeError):
+            continue
+        if resolved == root or root in resolved.parents:
+            return True
+    return False
+
+
+def child_session(name: str) -> "str | None":
+    """The full session id in a child's `<name>.debug-<id>.log`, prefix kept:
+    the power list's cse_... id is what a person checks, while same_session()
+    compares the id bodies. None for any other file name (a host's own log)."""
+    if ".debug-" not in name or not name.endswith(".log"):
+        return None
+    return name.rsplit(".debug-", 1)[1][:-len(".log")] or None
+
+
+CHILD_ROW = re.compile(r"\.debug-.+\.log\b")   # a child's debug file in a ps row
+
+
+def check_children(table) -> "dict[tuple[str, int], Path] | None":
+    """{(session id, pid): its own --debug-file} for every live RC child the
+    process table shows, or None when a child-shaped row's kernel argv cannot be
+    read: doubt about a child is a failed window, never a pass.
+
+    Require the Claude child command and its session and SDK operands in
+    kernel argv. The debug file must name that same session under the child
+    logs; a filename alone cannot identify a process.
+    """
+    out = {}
+    claude, node = claude_paths(), node_paths()
+    for row in table:
+        text = str(row)
+        if "--debug-file" not in text:
+            continue
+        pid = getattr(row, "pid", None)
+        if not isinstance(pid, int) or pid <= 0:
+            continue
+        argv = proc_argv(pid)
+        if argv is None:
+            if CHILD_ROW.search(text):
+                return None
+            continue                    # a host's row: no child identity to lose
+        args = argv_rest(argv, claude, node)
+        if not args or "--sdk-url" not in args or "--session-id" not in args:
+            continue
+        i = args.index("--session-id") + 1
+        j = args.index("--sdk-url") + 1
+        if i >= len(args) or j >= len(args) or not args[j] or args[j].startswith("-"):
+            continue
+        session = args[i]
+        value = None
+        for i, arg in enumerate(args):
+            if arg == "--debug-file" and i + 1 < len(args):
+                value = args[i + 1]
+                break
+            if arg.startswith("--debug-file="):
+                value = arg.split("=", 1)[1]
+                break
+        if not value:
+            continue
+        path = Path(value)
+        sid = child_session(path.name)
+        if sid and same_session(sid, session) and under_child_logs(path):
+            out[(sid, pid)] = path
+    return out
+
+
+def file_state(path: Path) -> "tuple[int | None, tuple | None]":
+    """A regular file's (size, identity), or (None, None) when it is absent or
+    not a regular file: lstat() is used so a symlink is never followed as
+    evidence, and a FIFO or directory is not read."""
+    try:
+        st = path.lstat()
+    except OSError:
+        return None, None
+    if not stat.S_ISREG(st.st_mode):
+        return None, None
+    return st.st_size, (st.st_dev, st.st_ino)
+
+
+def read_fresh(path: Path, offset: int,
+               ident: "tuple | None", limit: "int | None" = None):
+    """(bytes appended since `offset`, new offset, fixed problem word or None).
+
+    Only a regular file with the identity first seen, no shrink and no backlog
+    is read, so a replaced, rotated, truncated or runaway file fails closed
+    instead of lending another run's bytes to this window. `missing` is told
+    apart from the other problems for a file not created yet."""
+    if limit is None:
+        limit = CHECK_READ_CAP
+    try:
+        st = path.lstat()
+    except FileNotFoundError:
+        return b"", offset, "missing"
+    except OSError:
+        return b"", offset, "unreadable"
+    if not stat.S_ISREG(st.st_mode):
+        return b"", offset, "not-regular"
+    if ident is not None and (st.st_dev, st.st_ino) != ident:
+        return b"", offset, "replaced"
+    if st.st_size < offset:
+        return b"", offset, "truncated"
+    if st.st_size - offset > limit:
+        return b"", offset, "backlog"
+    try:
+        with open(path, "rb") as f:
+            f.seek(offset)
+            data = f.read(limit)
+    except OSError:
+        return b"", offset, "unreadable"
+    return data, offset + len(data), None
+
+
+class ChildEvidence:
+    """One child's fresh bytes and the fixed reasons its verdict fails on."""
+
+    def __init__(self, sid: str, pid: int, new: bool, paths: "list[Path]") -> None:
+        self.sid, self.pid, self.new = sid, pid, new
+        self.files = []                 # [path, offset, identity, seen], None offset: failed
+        for path in paths:
+            self.files.append([path, 0, None, False])
+        self.fresh = ""
+        self.reasons: "list[str]" = []
+
+    def fail(self, reason: str) -> None:
+        if reason not in self.reasons:
+            self.reasons.append(reason)
+
+
+def child_reasons(env: "dict[str, str] | None", text: str) -> "list[str]":
+    """Every fixed-word reason this window's evidence does not prove bypass."""
+    reasons = []
+    if env is None:
+        reasons.append("environment unreadable")
+    else:
+        if not env.get("HTTPS_PROXY"):
+            reasons.append("HTTPS_PROXY missing")
+        if "CLAUDE_CODE_BRIDGE_CHILD_HELD_TO_AUTO" in env:
+            reasons.append("held to auto")
+    if "permission_prompt" in text or "can_use_tool" in text or "control_request" in text:
+        reasons.append("permission prompt")
+    modes = re.findall(r"ctx\.mode\s*=\s*([A-Za-z0-9_.-]+)", text)
+    if not modes:
+        reasons.append("no mode line")
+    elif any(mode != "bypassPermissions" for mode in modes):
+        reasons.append("non-bypass mode")
+    samples = re.findall(
+        r'permissionDecisionMs"?\s*(?:=|:)\s*(-?[0-9]+(?:\.[0-9]+)?)', text)
+    if not samples:
+        reasons.append("no decision sample")
+    elif any(float(sample) < 0 or float(sample) >= CHECK_DECISION_MS for sample in samples):
+        reasons.append("slow decision")
+    return reasons
+
+
+def safe_sid(sid: str) -> str:
+    """A session id as one bounded, printable word: a verdict never echoes a
+    control character a log name could carry."""
+    return re.sub(r"[^A-Za-z0-9_.-]", "-", str(sid))[:80] or "-"
+
+
+def check_bypass(expect_new: bool = False, expected=(), seconds: int = 30) -> int:
+    """Watch live RC children for `seconds` and answer whether each child itself
+    is in bypass mode, read-only and bounded.
+
+    Children are found from their own --debug-file operand and followed through
+    that file and their exact bridge transcript. A child passes only when its
+    own environment has HTTPS_PROXY and no held-to-auto marker, and its fresh
+    bytes (appended after entry, or from the start for a child first seen in the
+    window) carry ctx.mode=bypassPermissions, at least one permission decision
+    under 100 ms, and no permission prompt. `expect_new` requires a passing child
+    unknown at entry (one of the expected IDs, when supplied); each ID must be among the passing
+    children. Exit 0 only for a nonempty all-pass set; every verdict line names
+    only the id, pid and fixed reasons.
+    """
+    started = time.monotonic()
+    deadline = started + seconds
+    existing = {}
+    for root in CHILD_LOG_DIRS:
+        try:
+            for path in root.iterdir():
+                if child_session(path.name) or (path.name.startswith("bridge-transcript-")
+                                                and path.name.endswith(".jsonl")):
+                    size, ident = file_state(path)
+                    if size is not None:
+                        existing[path] = (size, ident)
+        except OSError:
+            continue
+    table = process_table()
+    if table is None:
+        print("ccmorph-rc-hosts: check-bypass: the process table could not be read",
+              file=sys.stderr)
+        return 1
+    entry = check_children(table)
+    if entry is None:
+        print("ccmorph-rc-hosts: check-bypass: a child-shaped process could not be read",
+              file=sys.stderr)
+        return 1
+    known = {sid for sid, _ in entry}
+    children: "dict[tuple[str, int], ChildEvidence]" = {}
+    window_problem = None
+
+    def drain(evidence: ChildEvidence) -> None:
+        for f in evidence.files:
+            if f[1] is None:
+                continue
+            data, f[1], problem = read_fresh(f[0], f[1], f[2])
+            if data:
+                if f[2] is None:
+                    f[2] = file_state(f[0])[1]
+                f[3] = True
+                evidence.fresh += data.decode("utf-8", "replace")
+            elif problem is None and not f[3]:
+                ident = file_state(f[0])[1]
+                if ident is not None:
+                    f[2], f[3] = ident, True
+            if problem is None:
+                continue
+            if problem == "missing":
+                if f[3] or (f[0] == evidence.files[0][0] and not evidence.new):
+                    evidence.fail("evidence vanished")
+                    f[1] = None
+                # A new child's file not created yet keeps waiting: its first
+                # bytes are still this window's evidence.
+            else:
+                f[1] = None
+                evidence.fail(problem)
+
+    while True:
+        table = process_table()
+        if table is None:
+            window_problem = "the process table could not be read during the window"
+        else:
+            found = check_children(table)
+            if found is None:
+                window_problem = "a child-shaped process could not be read during the window"
+            else:
+                for (sid, pid), debug in found.items():
+                    evidence = children.get((sid, pid))
+                    if evidence is None:
+                        evidence = ChildEvidence(sid, pid, sid not in known,
+                                                 check_paths(sid, debug))
+                        for f in evidence.files:
+                            start = existing.get(f[0])
+                            if start is not None:
+                                f[1], f[2], f[3] = start[0], start[1], True
+                        children[(sid, pid)] = evidence
+                    drain(evidence)
+        now = time.monotonic()
+        if now >= deadline:
+            break
+        time.sleep(min(CHECK_POLL, deadline - now))
+
+    for evidence in children.values():            # bytes written before the last look
+        drain(evidence)
+        if not evidence.fresh:
+            evidence.fail("no fresh evidence")
+        for reason in child_reasons(proc_env(evidence.pid), evidence.fresh):
+            evidence.fail(reason)
+
+    for evidence in sorted(children.values(), key=lambda e: (e.sid, e.pid)):
+        verdict = "PASS" if not evidence.reasons else "FAIL " + ", ".join(evidence.reasons)
+        print(f"{safe_sid(evidence.sid)} pid {evidence.pid}: {verdict}")
+    if window_problem:
+        print(f"ccmorph-rc-hosts: check-bypass: {window_problem}", file=sys.stderr)
+        return 1
+    if not children:
+        print("ccmorph-rc-hosts: check-bypass: no RC child was observed", file=sys.stderr)
+        return 1
+    if any(evidence.reasons for evidence in children.values()):
+        return 1
+    if expect_new and not any(
+            evidence.new and (not expected or any(same_session(evidence.sid, sid) for sid in expected))
+            for evidence in children.values()):
+        print("ccmorph-rc-hosts: check-bypass: no new child passed", file=sys.stderr)
+        return 1
+    missing = [sid for sid in expected
+               if not any(same_session(evidence.sid, sid) for evidence in children.values())]
+    if missing:
+        print("ccmorph-rc-hosts: check-bypass: expected session not observed: "
+              + ", ".join(safe_sid(sid) for sid in missing), file=sys.stderr)
+        return 1
+    return 0
+
+
 def woke(s: dict, mark: tuple) -> bool:
     """Whether a parked session got input since it was parked: a new user message
     (count) or any new event on the server (a phone message reaches the server
@@ -2300,14 +2744,21 @@ def session_titles() -> dict | None:
         return None
 
 
-def list_sessions(folders: list[str]) -> dict | None:
+def list_sessions(folders: list[str],
+                  envs: "dict[str, str] | None" = None) -> "dict | None":
     """The active phone sessions of these repo hosts, each with the word it routes by
     (its own from `ccmorph-rc <profile> --switch --session <id>`, else null: the shared
     switch), for a phone control to pick from. A word whose session is neither active
     nor running is removed. None when the sessions could not be read: nothing is
     removed then. Run on request (`ccmorph-rc-hosts --list-sessions`), never by the
-    supervisor's loop: a change here reaches the next call with no restart."""
-    token, found = host_sessions(folders, "active")
+    supervisor's loop: a change here reaches the next call with no restart.
+
+    `envs` is the live scope a listing read (list_envs' map); None reads and
+    cleans against the saved rows, as a caller that does not scope its listing
+    expects. A pick is removed only while the effective scope is the saved one:
+    an id absent from a differently scoped refresh is not proof its pick is
+    abandoned (#1202, retaining the words a pointer-scoped read cannot see)."""
+    token, found = host_sessions(folders, "active", envs=envs)
     if not token:
         return None
     words = {p.name: p for p in SESSION_WORDS.iterdir()} if SESSION_WORDS.is_dir() else {}
@@ -2321,10 +2772,11 @@ def list_sessions(folders: list[str]) -> dict | None:
         listed.append({"id": sid, "title": s.get("title") or "", "folder": folder, "word": word,
                        "working": s.get("worker_status") == "running",
                        "connected": s.get("connection_status") == "connected"})
-    for sid, path in words.items():
-        if not path.name.endswith(".tmp") and session_pid(sid) is None:
-            with suppress(OSError):
-                path.unlink()
+    if envs is None or envs == host_envs(folders):
+        for sid, path in words.items():
+            if not path.name.endswith(".tmp") and session_pid(sid) is None:
+                with suppress(OSError):
+                    path.unlink()
     return {"account": account_name(), "sessions": listed}
 
 
@@ -3065,6 +3517,17 @@ def config_path(value: str) -> str:
     return value
 
 
+def observe_seconds(value: str) -> int:
+    """--check-bypass's bounded window: a whole number of seconds, 1-120."""
+    try:
+        seconds = int(value)
+    except ValueError:
+        raise argparse.ArgumentTypeError("must be a whole number of seconds")
+    if not 1 <= seconds <= 120:
+        raise argparse.ArgumentTypeError("must be between 1 and 120 seconds")
+    return seconds
+
+
 def main(argv: list[str]) -> int:
     # --config PATH and --config=PATH are one flag, as in every other ccmorph
     # CLI; a missing or flag-like value is a usage error (issue #417: the old
@@ -3078,7 +3541,20 @@ def main(argv: list[str]) -> int:
                     help="print the repo hosts' active sessions and each one's own profile as JSON, then exit")
     ap.add_argument("--session-titles", action="store_true",
                     help="print every session's title, active and archived, as JSON, then exit")
+    ap.add_argument("--check-bypass", action="store_true",
+                    help="watch live RC children for their own bypass verdict, then exit")
+    ap.add_argument("--expect-new", action="store_true",
+                    help="with --check-bypass: require a passing child new in this window")
+    ap.add_argument("--expect-session", action="append", default=[], metavar="ID",
+                    help="with --check-bypass: require this session id to pass")
+    ap.add_argument("--observe-seconds", type=observe_seconds, default=None, metavar="N",
+                    help="with --check-bypass: the bounded window, 1-120 seconds (default 30)")
     args = ap.parse_args(argv)
+    if args.check_bypass:
+        return check_bypass(args.expect_new, args.expect_session,
+                            30 if args.observe_seconds is None else args.observe_seconds)
+    if args.expect_new or args.expect_session or args.observe_seconds is not None:
+        ap.error("--expect-new, --expect-session and --observe-seconds go with --check-bypass")
     if args.session_titles:
         with redirect_stdout(sys.stderr):
             record = session_titles()
@@ -3096,7 +3572,8 @@ def main(argv: list[str]) -> int:
             return 1
         repos = [f for f, (_, a) in parse(text).items() if "--session-id" not in a]
         with redirect_stdout(sys.stderr):      # log() writes stdout; the JSON alone goes there
-            record = list_sessions(repos)
+            envs = list_envs(repos)
+            record = None if envs is None else list_sessions(repos, envs=envs)
         if record is None:
             print("ccmorph-rc-hosts: the sessions could not be read", file=sys.stderr)
             return 1

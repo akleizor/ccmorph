@@ -2,6 +2,7 @@
 import io
 import json
 import os
+import re
 import subprocess
 import threading
 import time
@@ -7299,12 +7300,12 @@ def test_the_session_list_names_each_sessions_own_word_and_drops_stale_ones(monk
     (m.SESSION_WORDS / "cse_running").write_text("ds\n")
     monkeypatch.setattr(m, "account_name", lambda: "me")
     monkeypatch.setattr(m, "session_pid", lambda sid: 7 if sid == "cse_running" else None)
-    monkeypatch.setattr(m, "host_sessions", lambda folders, status: ("", []))
+    monkeypatch.setattr(m, "host_sessions", lambda folders, status, envs=None: ("", []))
     assert m.list_sessions(["repo"]) is None
     assert sorted(p.name for p in m.SESSION_WORDS.iterdir()) == ["cse_gone", "cse_live", "cse_running"]
     found = [("repo", {"id": "cse_live", "title": "Fix it", "worker_status": "running",
                        "connection_status": "connected"}), ("repo", {"id": "cse_new"})]
-    monkeypatch.setattr(m, "host_sessions", lambda folders, status: ("tok", found))
+    monkeypatch.setattr(m, "host_sessions", lambda folders, status, envs=None: ("tok", found))
     assert m.list_sessions(["repo"]) == {"account": "me", "sessions": [
         {"id": "cse_live", "title": "Fix it", "folder": "repo", "word": "gpro", "working": True, "connected": True},
         {"id": "cse_new", "title": "", "folder": "repo", "word": None, "working": False, "connected": False}]}
@@ -7320,17 +7321,657 @@ def test_list_sessions_prints_only_json_and_asks_only_about_repo_hosts(tmp_path,
     cfg.write_text(f"route=gw\n{tmp_path / 'a'}\n{tmp_path / 'b'} -- --session-id cse_pin\n")
     asked = []
 
-    def fetch(folders, status):
+    def fetch(folders, status, envs=None):
         asked.append(folders)
         m.log("active session check failed: once")
         return "tok", []
     monkeypatch.setattr(m, "host_sessions", fetch)
     monkeypatch.setattr(m, "account_name", lambda: "me")
+    # This test is about stdout vs stderr and the pinned line alone: the scope
+    # resolution (which asks the account profile) is another test's subject.
+    monkeypatch.setattr(m, "list_envs", lambda folders: {})
     assert m.main(["--config", str(cfg), "--list-sessions"]) == 0
     out = capsys.readouterr()
     assert json.loads(out.out) == {"account": "me", "sessions": []}
     assert "check failed" in out.err
     assert asked == [[str(tmp_path / "a")]]
+
+
+def _gh1202_load(tmp_path, monkeypatch):
+    """A loaded ccmorph-rc-hosts with a state root whose path carries spaces, and
+    a selected account whose config dir does too. Only the network, the account's
+    token and the account/profile resolution are stubbed: the CLI list path, the
+    pagination and the filesystem mapping are the real code (#1202)."""
+    state = tmp_path / "state root with spaces"
+    state.mkdir()
+    monkeypatch.setenv("CCMORPH_STATE_DIR", str(state))
+    m = load()
+    account = tmp_path / "account dir with spaces"
+    account.mkdir()
+    monkeypatch.setattr(m, "account_name", lambda: "me")
+    monkeypatch.setattr(m, "account_token", lambda: "tok")
+    monkeypatch.setattr(m.rc_module(), "profile_env",
+                        lambda profile: {"CLAUDE_CONFIG_DIR": str(account)})
+    return m, account
+
+
+def _gh1202_saved(folder, env_id):
+    """The folder's saved host row: what the last `ccmorph-rc` start wrote."""
+    (folder / ".claude").mkdir(parents=True, exist_ok=True)
+    (folder / ".claude" / "rc-host.json").write_text(json.dumps({"environmentId": env_id}))
+
+
+def _gh1202_pointer(account, folder):
+    """Where Claude keeps `folder`'s bridge pointer in `account`'s config.
+
+    Spelled here rather than asked of the script: this fixture must describe the
+    native path `keep_host()` has always used, not the helper the fix introduces."""
+    return (Path(account) / "projects"
+            / re.sub(r"[^A-Za-z0-9]", "-", str(Path(folder).resolve()))
+            / "bridge-pointer.json")
+
+
+def _gh1202_config(tmp_path, lines):
+    """A config path whose own parent carries spaces."""
+    cfg = tmp_path / "config folder with spaces" / "rc-hosts"
+    cfg.parent.mkdir(parents=True)
+    cfg.write_text("route=gw\n" + "".join(line + "\n" for line in lines))
+    return cfg
+
+
+def _gh1202_cursor(request):
+    """The pagination cursor a list request carries, or None on the first page."""
+    query = urllib.parse.parse_qs(urllib.parse.urlparse(request.full_url).query)
+    return (query.get("cursor") or [None])[0]
+
+
+@pytest.mark.parametrize("saved", ["absent", "obsolete"])
+def test_gh_1202_a_new_registry_session_is_listed_on_the_next_refresh(
+        tmp_path, monkeypatch, capsys, saved):
+    """Catching-first: a session created after its host last started is live in
+    the registry under the environment in Claude's fresh bridge pointer, while
+    the folder's saved rc-host.json is absent or still names the previous
+    registration. The first list after the registry exposes the row must contain
+    its exact id and title -- no host restart, no saved-row refresh -- and every
+    refresh starts its pass at page one again. Unrelated and other scopes stay
+    out, and the account, folder, flags and existing pick keep their contract."""
+    m, account = _gh1202_load(tmp_path, monkeypatch)
+    folders = []
+    for n in (1, 2, 3):
+        folder = tmp_path / f"repo-{n}"
+        folder.mkdir()
+        _gh1202_saved(folder, f"env_existing_{n}")
+        folders.append(folder)
+    new = tmp_path / "load-balancer"
+    new.mkdir()
+    if saved == "obsolete":
+        _gh1202_saved(new, "env_old")
+    pinned = tmp_path / "pinned-only"
+    pinned.mkdir()
+    _gh1202_saved(pinned, "env_pinned")
+    # The same folder slug in another profile's config dir is not this account's.
+    foreign = _gh1202_pointer(tmp_path / "other account", new)
+    foreign.parent.mkdir(parents=True)
+    foreign.write_text(json.dumps({"environmentId": "env_foreign"}))
+    cfg = _gh1202_config(tmp_path, [str(f) for f in folders]
+                         + [str(new), f"{pinned} -- --session-id cse_pinned"])
+
+    first_page = [
+        {"id": "cse_one", "title": "One", "environment_id": "env_existing_1",
+         "worker_status": "running", "connection_status": "connected"},
+        {"id": "cse_two", "title": "Two", "environment_id": "env_existing_2"},
+        {"id": "cse_three", "title": "Three", "environment_id": "env_existing_3"},
+    ]
+    extra = [
+        {"id": "cse_unrelated", "title": "Unrelated", "environment_id": "env_unrelated"},
+        {"id": "cse_foreign", "title": "Foreign", "environment_id": "env_foreign"},
+        {"id": "cse_pinned", "title": "Pinned", "environment_id": "env_pinned"},
+    ]
+    created = {"yes": False}
+
+    def answer(request):
+        cursor = _gh1202_cursor(request)
+        if cursor is None:
+            rows, nxt = first_page, "p2"
+        else:
+            rows = list(extra)
+            if created["yes"]:
+                rows.append({"id": "cse_load_balancer", "title": "Load balancer",
+                             "environment_id": "env_new", "worker_status": "idle",
+                             "connection_status": "connected"})
+                if saved == "obsolete":
+                    # The row the saved row still points at; the fresh pointer wins.
+                    rows.append({"id": "cse_old_incarnation", "title": "Old",
+                                 "environment_id": "env_old"})
+            nxt = None
+        return ListAnswer(200, json.dumps({"data": rows, "next_cursor": nxt}).encode(),
+                          "application/json")
+
+    requests = serve_lists(m, monkeypatch, answer)
+    m.SESSION_WORDS.mkdir(parents=True)
+    (m.SESSION_WORDS / "cse_two").write_text("ds\n")
+
+    assert m.main(["--config", str(cfg), "--list-sessions"]) == 0
+    before = json.loads(capsys.readouterr().out)
+    assert before["account"] == "me"
+    assert [s["id"] for s in before["sessions"]] == ["cse_one", "cse_two", "cse_three"]
+    assert before["sessions"][0]["working"] is True
+    assert before["sessions"][0]["connected"] is True
+    assert before["sessions"][1] == {
+        "id": "cse_two", "title": "Two", "folder": str(folders[1]), "word": "ds",
+        "working": False, "connected": False}
+    assert len(requests) == 2
+    assert [_gh1202_cursor(r) for r in requests] == [None, "p2"]
+
+    # The native create: Claude publishes its fresh pointer; the registry's next
+    # page carries the new row. The saved rc-host.json is never touched.
+    pointer = _gh1202_pointer(account, new)
+    pointer.parent.mkdir(parents=True)
+    pointer.write_text(json.dumps({"environmentId": "env_new"}))
+    created["yes"] = True
+    seen = len(requests)
+
+    assert m.main(["--config", str(cfg), "--list-sessions"]) == 0
+    after = json.loads(capsys.readouterr().out)
+    ids = [s["id"] for s in after["sessions"]]
+    assert len(after["sessions"]) == 4, ids
+    assert ids.count("cse_load_balancer") == 1
+    entry = next(s for s in after["sessions"] if s["id"] == "cse_load_balancer")
+    assert entry == {"id": "cse_load_balancer", "title": "Load balancer",
+                     "folder": str(new), "word": None, "working": False,
+                     "connected": True}
+    if saved == "obsolete":
+        assert "cse_old_incarnation" not in ids
+    # One more refresh, from page one, not a cached or resumed pass.
+    assert [_gh1202_cursor(r) for r in requests[seen:]] == [None, "p2"]
+    assert len(requests) == seen + 2
+
+
+@pytest.mark.parametrize("pointer_state", [
+    "missing", "expired", "unreadable", "not-json", "not-an-object", "blank-id", "fresh"])
+def test_gh_1202_only_a_live_pointer_id_overrides_the_saved_environment(
+        tmp_path, monkeypatch, pointer_state):
+    """The saved rc-host.json is the fallback, not the authority: a missing,
+    expired, unreadable or malformed pointer leaves the saved mapping in scope,
+    and only a readable, young pointer naming a nonempty string id replaces it."""
+    m, account = _gh1202_load(tmp_path, monkeypatch)
+    folder = tmp_path / "repo"
+    folder.mkdir()
+    _gh1202_saved(folder, "env_saved")
+    pointer = _gh1202_pointer(account, folder)
+    if pointer_state != "missing":
+        pointer.parent.mkdir(parents=True)
+    if pointer_state == "expired":
+        pointer.write_text(json.dumps({"environmentId": "env_live"}))
+        old = time.time() - m.rc_module().POINTER_TTL - 1
+        os.utime(pointer, (old, old))
+    elif pointer_state == "unreadable" and os.geteuid() != 0:
+        pointer.write_text(json.dumps({"environmentId": "env_live"}))
+        pointer.chmod(0)
+    elif pointer_state == "not-json":
+        pointer.write_text("{not json")
+    elif pointer_state == "not-an-object":
+        pointer.write_text(json.dumps(["env_live"]))
+    elif pointer_state == "blank-id":
+        pointer.write_text(json.dumps({"environmentId": ""}))
+    elif pointer_state == "fresh":
+        pointer.write_text(json.dumps({"environmentId": "env_live"}))
+    expected = "env_live" if pointer_state == "fresh" else "env_saved"
+    assert m.list_envs([str(folder)]) == {expected: str(folder)}
+
+
+@pytest.mark.parametrize("bad_id", [["not", "a", "key"], {"not": "a key"}])
+def test_gh_1202_an_unhashable_saved_id_is_no_scope_not_a_crash(
+        tmp_path, monkeypatch, capsys, bad_id):
+    """An array or object in rc-host.json's environmentId cannot key the
+    environment map. The base host_envs() skips that row on the TypeError at
+    insertion; a scoped refresh must keep that contract, not crash the feed."""
+    m, account = _gh1202_load(tmp_path, monkeypatch)
+    bad = tmp_path / "bad"
+    bad.mkdir()
+    _gh1202_saved(bad, bad_id)
+    good = tmp_path / "good"
+    good.mkdir()
+    _gh1202_saved(good, "env_good")
+    cfg = _gh1202_config(tmp_path, [str(bad), str(good)])
+    serve_lists(m, monkeypatch, lambda req: ListAnswer(200, json.dumps({
+        "data": [{"id": "cse_live", "environment_id": "env_good"}]}).encode(),
+        "application/json"))
+    assert m.list_envs([str(bad), str(good)]) == {"env_good": str(good)}
+    assert m.main(["--config", str(cfg), "--list-sessions"]) == 0
+    assert [s["id"] for s in json.loads(capsys.readouterr().out)["sessions"]] == ["cse_live"]
+
+
+@pytest.mark.parametrize("failure", ["no-account", "unreadable-profile"])
+def test_gh_1202_a_listing_whose_account_scope_cannot_be_read_fails_cleanly(
+        tmp_path, monkeypatch, capsys, failure):
+    """Resolving the live pointers needs the one account's config dir. When that
+    cannot be named or read, the listing follows the existing failure contract:
+    one line on stderr, exit 1, no JSON, and no stale pick removed."""
+    m, account = _gh1202_load(tmp_path, monkeypatch)
+    folder = tmp_path / "repo"
+    folder.mkdir()
+    _gh1202_saved(folder, "env_saved")
+    cfg = _gh1202_config(tmp_path, [str(folder)])
+    m.SESSION_WORDS.mkdir(parents=True)
+    word = m.SESSION_WORDS / "cse_abandoned"
+    word.write_text("ds\n")
+    if failure == "no-account":
+        monkeypatch.setattr(m, "account_name", lambda: "")
+
+        def broken(profile):
+            raise AssertionError("profile_env must not run without an account")
+        monkeypatch.setattr(m.rc_module(), "profile_env", broken)
+    else:
+        def broken(profile):
+            raise OSError("account config dir unreadable")
+        monkeypatch.setattr(m.rc_module(), "profile_env", broken)
+    requests = serve_lists(m, monkeypatch, lambda req: ListAnswer(
+        200, json.dumps({"data": [{"id": "cse_live", "environment_id": "env_saved"}]}).encode(),
+        "application/json"))
+
+    assert m.main(["--config", str(cfg), "--list-sessions"]) == 1
+    out = capsys.readouterr()
+    assert out.out == ""
+    assert "the sessions could not be read" in out.err
+    assert requests == []              # never an unscoped or saved-only fallback
+    assert word.exists()
+
+
+def test_gh_1202_a_failed_registry_page_lists_nothing_and_removes_no_pick(
+        tmp_path, monkeypatch, capsys):
+    """A later page that cannot be read is the whole listing's failure: exit 1,
+    no partial JSON, and no stale pick removed on an incomplete fetch."""
+    m, account = _gh1202_load(tmp_path, monkeypatch)
+    folder = tmp_path / "repo"
+    folder.mkdir()
+    _gh1202_saved(folder, "env_saved")
+    cfg = _gh1202_config(tmp_path, [str(folder)])
+    m.SESSION_WORDS.mkdir(parents=True)
+    word = m.SESSION_WORDS / "cse_abandoned"
+    word.write_text("ds\n")
+
+    def answer(request):
+        if _gh1202_cursor(request) is None:
+            return ListAnswer(200, json.dumps({
+                "data": [{"id": "cse_live", "environment_id": "env_saved"}],
+                "next_cursor": "p2"}).encode(), "application/json")
+        return ListAnswer(200, b"<html>not json</html>", "text/html")
+    requests = serve_lists(m, monkeypatch, answer)
+
+    assert m.main(["--config", str(cfg), "--list-sessions"]) == 1
+    out = capsys.readouterr()
+    assert out.out == ""
+    assert "the sessions could not be read" in out.err
+    assert [_gh1202_cursor(r) for r in requests] == [None, "p2"]
+    assert word.exists()
+
+
+def test_gh_1202_a_live_scope_keeps_picks_only_the_saved_scope_would_abandon(
+        tmp_path, monkeypatch, capsys):
+    """A pick is removed only when the scope read is the saved one. With a fresh
+    pointer the effective map differs from rc-host.json, so an id absent under
+    that scope is no proof its pick is gone; once the scopes agree, cleanup resumes."""
+    m, account = _gh1202_load(tmp_path, monkeypatch)
+    folder = tmp_path / "repo"
+    folder.mkdir()
+    _gh1202_saved(folder, "env_saved")
+    pointer = _gh1202_pointer(account, folder)
+    pointer.parent.mkdir(parents=True)
+    pointer.write_text(json.dumps({"environmentId": "env_live"}))
+    cfg = _gh1202_config(tmp_path, [str(folder)])
+    m.SESSION_WORDS.mkdir(parents=True)
+    word = m.SESSION_WORDS / "cse_abandoned"
+    word.write_text("ds\n")
+    monkeypatch.setattr(m, "session_pid", lambda sid: None)
+    serve_lists(m, monkeypatch, lambda req: ListAnswer(200, json.dumps({
+        "data": [{"id": "cse_live", "environment_id": "env_live"}]}).encode(),
+        "application/json"))
+
+    assert m.main(["--config", str(cfg), "--list-sessions"]) == 0
+    assert json.loads(capsys.readouterr().out)["sessions"][0]["id"] == "cse_live"
+    assert word.exists(), "an id absent under the pointer's scope is not proof of abandonment"
+
+    pointer.unlink()                   # the effective map is now the saved one
+    assert m.main(["--config", str(cfg), "--list-sessions"]) == 0
+    assert json.loads(capsys.readouterr().out)["sessions"] == []
+    assert not word.exists()
+
+
+def test_gh_1202_listing_never_touches_the_bypass_launch(tmp_path, monkeypatch, capsys):
+    """The power list is a read: it must not write the bypass settings file or
+    start a host, so a listing cannot change the permission mode an opted-in
+    host's launch carries (#1200's half, kept separate from this feed)."""
+    m, account = _gh1202_load(tmp_path, monkeypatch)
+    folder = tmp_path / "repo"
+    folder.mkdir()
+    _gh1202_saved(folder, "env_saved")
+    cfg = _gh1202_config(tmp_path, ["permission=bypassPermissions", str(folder)])
+    serve_lists(m, monkeypatch, lambda req: ListAnswer(200, json.dumps({
+        "data": [{"id": "cse_live", "environment_id": "env_saved"}]}).encode(),
+        "application/json"))
+    assert m.main(["--config", str(cfg), "--list-sessions"]) == 0
+    assert json.loads(capsys.readouterr().out)["sessions"][0]["id"] == "cse_live"
+    assert not m.BYPASS_SETTINGS.exists()
+
+
+class _CheckClock:
+    """`time` as the bypass check sees it: a window that advances only on sleep."""
+
+    def __init__(self):
+        self.now = 0.0
+
+    def monotonic(self):
+        return self.now
+
+    def sleep(self, seconds):
+        self.now += seconds
+
+
+_CHECK_LOG = "ctx.mode=bypassPermissions\npermissionDecisionMs=12\n"
+
+
+def _bypass_scene(m, pid, sid, text=_CHECK_LOG, env="pass", write=True):
+    """One fake child: its debug file, ps row, kernel argv and own environment."""
+    debug = m.LOGS / f"repo.debug-{sid}.log"
+    m.LOGS.mkdir(parents=True, exist_ok=True)
+    if write:
+        debug.write_text(text)
+    row = m.PsRow(f"claude remote-control --debug-file={debug}", pid)
+    argv = {pid: ["claude", f"--debug-file={debug}", "--session-id", sid,
+                  "--sdk-url", "https://example.invalid/session"]}
+    if env == "pass":
+        env = {"HTTPS_PROXY": "http://127.0.0.1:9"}
+    envs = {pid: env}
+    return debug, row, argv, envs
+
+
+def _check_run(m, monkeypatch, table, argv, envs, *args):
+    monkeypatch.setattr(m, "process_table", table)
+    monkeypatch.setattr(m, "proc_argv", lambda pid: argv.get(pid))
+    monkeypatch.setattr(m, "proc_env", lambda pid: envs.get(pid))
+    monkeypatch.setattr(m, "time", _CheckClock())
+    return m.main(["--check-bypass", "--observe-seconds", "1", *args])
+
+
+def _new_child_table(row, debug=None, text=_CHECK_LOG):
+    """process_table() for a child created after entry: empty once, then it,
+    with its debug file appearing only in the window."""
+    calls = {"n": 0}
+
+    def table():
+        calls["n"] += 1
+        if calls["n"] == 1:
+            return []
+        if debug is not None and not debug.exists():
+            debug.write_text(text)
+        return [row]
+    return table
+
+
+def test_check_bypass_a_new_child_that_bypasses_passes(tmp_path, monkeypatch, capsys):
+    m = load()
+    debug, row, argv, envs = _bypass_scene(m, 4242, "cse_new", write=False)
+    assert _check_run(m, monkeypatch, _new_child_table(row, debug), argv, envs,
+                      "--expect-new") == 0
+    out = capsys.readouterr()
+    assert "cse_new pid 4242: PASS" in out.out
+    assert out.err == ""
+
+
+@pytest.mark.parametrize("identity", ["claude", "other-program", "different-session"])
+def test_gh_1202_bypass_verdict_requires_the_new_registry_child(
+        monkeypatch, capsys, identity):
+    m = load()
+    debug, row, argv, envs = _bypass_scene(m, 4242, "cse_new", write=False)
+    if identity == "other-program":
+        argv[4242][0] = "python3"
+    elif identity == "different-session":
+        argv[4242][-3] = "cse_other"
+    args = ["--expect-new"]
+    if identity == "claude":
+        args += ["--expect-session", "cse_new"]
+    assert _check_run(m, monkeypatch, _new_child_table(row, debug), argv, envs, *args) == (
+        0 if identity == "claude" else 1)
+    assert ("cse_new pid 4242: PASS" in capsys.readouterr().out) == (identity == "claude")
+
+
+@pytest.mark.parametrize("env,text,reason", [
+    ({"HTTPS_PROXY": "http://127.0.0.1:9", "CLAUDE_CODE_BRIDGE_CHILD_HELD_TO_AUTO": "1"},
+     _CHECK_LOG, "held to auto"),
+    ({"PATH": "/bin"}, _CHECK_LOG, "HTTPS_PROXY missing"),
+    (None, _CHECK_LOG, "environment unreadable"),
+    ("pass", _CHECK_LOG + "permission_prompt\n", "permission prompt"),
+    ("pass", _CHECK_LOG + 'control_request "can_use_tool"\n', "permission prompt"),
+    ("pass", "ctx.mode=default\npermissionDecisionMs=12\n", "non-bypass mode"),
+    ("pass", "permissionDecisionMs=12\n", "no mode line"),
+    ("pass", "ctx.mode=bypassPermissions\n", "no decision sample"),
+    ("pass", "ctx.mode=bypassPermissions\npermissionDecisionMs=100\n", "slow decision"),
+    ("pass", "ctx.mode=bypassPermissions\npermissionDecisionMs=-1\n", "slow decision"),
+])
+def test_check_bypass_each_failed_verdict_names_a_fixed_reason(
+        tmp_path, monkeypatch, capsys, env, text, reason):
+    m = load()
+    debug, row, argv, envs = _bypass_scene(m, 7, "cse_bad", text, env, write=False)
+    assert _check_run(m, monkeypatch, _new_child_table(row, debug, text), argv, envs) == 1
+    out = capsys.readouterr()
+    assert "cse_bad pid 7: FAIL" in out.out
+    assert reason in out.out
+
+
+def test_check_bypass_no_child_fails(tmp_path, monkeypatch, capsys):
+    m = load()
+    assert _check_run(m, monkeypatch, lambda: [], {}, {}) == 1
+    assert "no RC child was observed" in capsys.readouterr().err
+
+
+def test_check_bypass_a_child_present_at_entry_is_not_new(tmp_path, monkeypatch, capsys):
+    m = load()
+    debug, row, argv, envs = _bypass_scene(m, 8, "cse_old")
+
+    def table():
+        table.calls += 1
+        if table.calls == 2:                    # first look after the entry scan
+            with debug.open("a") as f:
+                f.write(_CHECK_LOG)
+        return [row]
+    table.calls = 0
+    assert _check_run(m, monkeypatch, table, argv, envs, "--expect-new") == 1
+    out = capsys.readouterr()
+    assert "cse_old pid 8: PASS" in out.out
+    assert "no new child passed" in out.err
+
+
+def test_check_bypass_an_entry_child_without_fresh_bytes_fails(tmp_path, monkeypatch, capsys):
+    m = load()
+    debug, row, argv, envs = _bypass_scene(m, 9, "cse_old")
+    assert _check_run(m, monkeypatch, lambda: [row], argv, envs) == 1
+    assert "no fresh evidence" in capsys.readouterr().out
+
+
+@pytest.mark.parametrize("damage,reason", [
+    ("replace", "replaced"),
+    ("truncate", "truncated"),
+])
+def test_check_bypass_damaged_evidence_fails_closed(
+        tmp_path, monkeypatch, capsys, damage, reason):
+    m = load()
+    debug, row, argv, envs = _bypass_scene(m, 10, "cse_old")
+
+    def table():
+        table.calls += 1
+        if table.calls == 2:
+            if damage == "replace":
+                replacement = debug.with_suffix(".replacement")
+                replacement.write_text(_CHECK_LOG)
+                os.replace(replacement, debug)
+            else:
+                debug.write_text("")
+        return [row]
+    table.calls = 0
+    assert _check_run(m, monkeypatch, table, argv, envs) == 1
+    assert reason in capsys.readouterr().out
+
+
+def test_check_bypass_a_backlog_of_fresh_bytes_fails_closed(tmp_path, monkeypatch, capsys):
+    m = load()
+    debug, row, argv, envs = _bypass_scene(m, 11, "cse_old")
+    monkeypatch.setattr(m, "CHECK_READ_CAP", 5)
+
+    def table():
+        table.calls += 1
+        if table.calls == 2:
+            with debug.open("a") as f:
+                f.write("more than five bytes\n")
+        return [row]
+    table.calls = 0
+    assert _check_run(m, monkeypatch, table, argv, envs) == 1
+    assert "backlog" in capsys.readouterr().out
+
+
+def test_check_bypass_an_unreadable_process_table_fails_closed(
+        tmp_path, monkeypatch, capsys):
+    m = load()
+    assert _check_run(m, monkeypatch, lambda: None, {}, {}) == 1
+    assert "process table could not be read" in capsys.readouterr().err
+
+
+def test_check_bypass_an_unreadable_child_shaped_row_fails_closed(
+        tmp_path, monkeypatch, capsys):
+    m = load()
+    m.LOGS.mkdir(parents=True)
+    row = m.PsRow(f"claude remote-control --debug-file={m.LOGS}/repo.debug-cse_x.log", 77)
+    assert _check_run(m, monkeypatch, lambda: [row], {}, {}) == 1
+    assert "child-shaped process could not be read" in capsys.readouterr().err
+
+
+def test_check_bypass_an_unreadable_host_row_is_not_a_child(
+        tmp_path, monkeypatch, capsys):
+    m = load()
+    m.LOGS.mkdir(parents=True)
+    row = m.PsRow(f"claude remote-control --debug-file={m.LOGS}/repo.debug.log", 78)
+    assert _check_run(m, monkeypatch, lambda: [row], {}, {}) == 1
+    out = capsys.readouterr()
+    assert "no RC child was observed" in out.err
+    assert "child-shaped" not in out.err
+
+
+def test_check_bypass_a_window_lost_midway_fails_closed(tmp_path, monkeypatch, capsys):
+    m = load()
+    debug, row, argv, envs = _bypass_scene(m, 12, "cse_new")
+
+    def table():
+        table.calls += 1
+        return [] if table.calls == 1 else (None if table.calls == 3 else [row])
+    table.calls = 0
+    assert _check_run(m, monkeypatch, table, argv, envs) == 1
+    assert "during the window" in capsys.readouterr().err
+
+
+def test_check_bypass_expect_session_accepts_the_same_id_body(tmp_path, monkeypatch, capsys):
+    m = load()
+    debug, row, argv, envs = _bypass_scene(m, 13, "cse_known")
+
+    def table():
+        table.calls += 1
+        if table.calls == 1:
+            return []
+        if table.calls == 2:
+            with debug.open("a") as f:
+                f.write(_CHECK_LOG)
+        return [row]
+    table.calls = 0
+    assert _check_run(m, monkeypatch, table, argv, envs,
+                      "--expect-session", "session_known") == 0
+
+
+def test_check_bypass_expect_session_missing_fails(tmp_path, monkeypatch, capsys):
+    m = load()
+    debug, row, argv, envs = _bypass_scene(m, 14, "cse_new", write=False)
+    assert _check_run(m, monkeypatch, _new_child_table(row, debug), argv, envs,
+                      "--expect-session", "cse_other") == 1
+    assert "expected session not observed: cse_other" in capsys.readouterr().err
+
+
+def test_check_bypass_a_symlinked_evidence_file_fails_closed(
+        tmp_path, monkeypatch, capsys):
+    m = load()
+    m.LOGS.mkdir(parents=True)
+    target = m.LOGS / "target.log"
+    target.write_text(_CHECK_LOG)
+    debug = m.LOGS / "repo.debug-cse_link.log"
+    debug.symlink_to(target)
+    row = m.PsRow(f"claude remote-control --debug-file={debug}", 16)
+    argv = {16: ["claude", f"--debug-file={debug}", "--session-id", "cse_link",
+                 "--sdk-url", "https://example.invalid/session"]}
+    monkeypatch.setattr(m, "process_table", lambda: [row])
+    monkeypatch.setattr(m, "proc_argv", lambda pid: argv.get(pid))
+    monkeypatch.setattr(m, "proc_env", lambda pid: {"HTTPS_PROXY": "http://127.0.0.1:9"})
+    monkeypatch.setattr(m, "time", _CheckClock())
+    assert m.main(["--check-bypass", "--observe-seconds", "1"]) == 1
+    assert "not-regular" in capsys.readouterr().out
+
+
+def test_check_bypass_a_debug_file_outside_the_child_logs_is_no_child(
+        tmp_path, monkeypatch, capsys):
+    m = load()
+    outside = tmp_path / "outside.debug-cse_out.log"
+    row = m.PsRow(f"claude remote-control --debug-file={outside}", 17)
+    argv = {17: ["claude", f"--debug-file={outside}", "--session-id", "cse_out",
+                 "--sdk-url", "https://example.invalid/session"]}
+    envs = {17: {"HTTPS_PROXY": "http://127.0.0.1:9"}}
+
+    def table():
+        table.calls += 1
+        if table.calls > 1 and not outside.exists():
+            outside.write_text(_CHECK_LOG)
+        return [] if table.calls == 1 else [row]
+    table.calls = 0
+    assert _check_run(m, monkeypatch, table, argv, envs) == 1
+    assert "no RC child was observed" in capsys.readouterr().err
+
+
+def test_check_bypass_never_echoes_environment_or_log_values(tmp_path, monkeypatch, capsys):
+    m = load()
+    text = "ctx.mode=bypassPermissions\npermissionDecisionMs=12\nSECRET-LOG-VALUE\n"
+    debug, row, argv, envs = _bypass_scene(
+        m, 15, "cse_secret", text,
+        {"HTTPS_PROXY": "http://127.0.0.1:9", "SECRET-ENV": "SECRET-ENV-VALUE"},
+        write=False)
+    assert _check_run(m, monkeypatch, _new_child_table(row, debug, text), argv, envs) == 0
+    out = capsys.readouterr()
+    assert "SECRET-LOG-VALUE" not in out.out + out.err
+    assert "SECRET-ENV-VALUE" not in out.out + out.err
+
+
+@pytest.mark.parametrize("argv", [
+    ["--expect-new"],
+    ["--expect-session", "cse_x"],
+    ["--observe-seconds", "5"],
+])
+def test_check_bypass_options_require_the_mode(tmp_path, argv, capsys):
+    m = load()
+    with pytest.raises(SystemExit) as done:
+        m.main(argv)
+    assert done.value.code == 2
+    assert "go with --check-bypass" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize("value", ["0", "121", "nope"])
+def test_check_bypass_observe_seconds_is_bounded(tmp_path, value):
+    m = load()
+    with pytest.raises(SystemExit) as done:
+        m.main(["--check-bypass", "--observe-seconds", value])
+    assert done.value.code == 2
+
+
+def test_procargs2_env_reads_the_environment_after_the_named_arguments():
+    m = load()
+    body = (b"/usr/bin/claude\0\0claude\0remote-control\0"
+            b"HTTPS_PROXY=http://127.0.0.1:9\0HELD=1\0")
+    buf = (2).to_bytes(4, m.sys.byteorder) + body
+    assert m.procargs2_env(buf) == {"HTTPS_PROXY": "http://127.0.0.1:9", "HELD": "1"}
+    assert m.procargs2_env(b"") is None
 
 
 def test_session_titles_name_every_session_active_and_archived(monkeypatch, capsys):
