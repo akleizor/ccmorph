@@ -88,6 +88,17 @@ func (l *launcher) doctorVerb(args []string) int {
 	return l.doctor(name, verbose)
 }
 
+// doctorProgress names a check on stderr just before doctor starts it. doctor
+// is the command a person runs when things already look hung, so a multi-second
+// wait that prints nothing reads as one more hang and invites a Ctrl-C mid-
+// check. These lines are progress, never results: they name the work and the
+// wait that work is bounded at, carry no credential, URL or subprocess output,
+// and print without a TTY so a redirected report says the same. stdout keeps
+// only the verdict-shaped rows.
+func doctorProgress(what string) {
+	say("ccmorph doctor: " + what)
+}
+
 func (l *launcher) status(kind, msg string) {
 	symbols := map[string][2]string{"OK": {"✓", "d77757"}, "FAIL": {"✗", "ff6b80"},
 		"WARN": {"!", "ffc107"}, "INFO": {"ℹ", "b1b9f9"}, "SKIP": {"–", "999999"}}
@@ -121,6 +132,7 @@ func (l *launcher) doctorEnvironment() int {
 	failed := 0
 	l.status("OK", "ccmorph: "+l.version)
 	if _, err := os.Lstat(filepath.Join(l.dir, "rc-hosts")); err == nil {
+		doctorProgress("checking the remote control interpreter (this check takes up to about 5 seconds)…")
 		v, ok := util.RCInterpreter()
 		switch {
 		case ok:
@@ -346,6 +358,8 @@ func (l *launcher) doctorCompletion() zshCompletion {
 	rc, _ := os.ReadFile(rcFile)
 	c.onFpath = util.FpathBound(rc, c.dir, os.Getenv("FPATH"))
 	c.compinit = util.CompinitRuns(rc)
+	doctorProgress(fmt.Sprintf("starting a login shell to check completion (this can take about %d seconds)…",
+		int(completionProbeDeadline.Seconds())))
 	bound, answered := l.completionBound(zdot)
 	c.bound = answered && bound
 	if c.bound {
@@ -437,6 +451,7 @@ func (l *launcher) doctor(name string, verbose bool) int {
 		}
 		return 1
 	}
+	doctorProgress("reading profile " + name + "…")
 	f, readErr := l.readProfile(name, func(line string) { fmt.Fprintln(os.Stderr, line) })
 	if readErr != nil {
 		l.err(readErr.Error())
@@ -686,7 +701,7 @@ func (l *launcher) doctor(name string, verbose bool) int {
 		needed, known := adapter.TranslatorVerdict(base, l.profileDirs, classified, listing)
 		return util.TranslatorNeed{Known: known, Needed: needed, Installed: translatorInstalled()}
 	}
-	rows, _, keyRejected, listing := util.DoctorRoute(name, typ, base, model, f["model_map"], need, key, home, verbose)
+	rows, _, keyRejected, listing := util.DoctorRoute(name, typ, base, model, f["model_map"], key, home, doctorProgress)
 	if key != "" {
 		// The endpoint refused it (a FAIL row below): "present" would call a
 		// rejected credential fine above its FAIL (GH-272). A conf-held
@@ -704,6 +719,8 @@ func (l *launcher) doctor(name string, verbose bool) int {
 			// never answers must not hold the verdict. A real signed-out
 			// status still prints its JSON and exits 1, so the answer is read
 			// from the output, not the exit code.
+			doctorProgress(fmt.Sprintf("asking claude auth status for the sign-in (this can take about %d seconds)…",
+				int(authStatusDeadline.Seconds())))
 			out, answered := l.signInStatus(name)
 			m := claudeStatusRE.FindSubmatch(out)
 			switch {
@@ -763,6 +780,13 @@ func (l *launcher) doctor(name string, verbose bool) int {
 	for _, r := range rows {
 		report(r.Kind, r.Msg, r.Fix)
 	}
+	// The adapter inspection starts only now, after the rows above have been
+	// printed: its process-table and listener reads are this report's last
+	// waits, and every row it decides is reported here, on the same goroutine
+	// as the rest, as each check answers.
+	util.DoctorAdapter(name, model, listing, need, verbose, doctorProgress, func(r util.DoctorRow) {
+		report(r.Kind, r.Msg, r.Fix)
+	})
 	l.doctorCompinit(l.doctorCompletion())
 	// A masking mismatch is a privacy gap, not a start failure: the profile
 	// still runs, so the row warns without weighing on the verdict (#293).

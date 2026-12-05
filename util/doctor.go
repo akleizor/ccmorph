@@ -33,18 +33,23 @@ type TranslatorNeed struct {
 	Installed bool // cliproxyapi can be found and run
 }
 
-// DoctorRoute is doctor's read-only endpoint and adapter checks for a profile of
-// the given type, base_url and credential; home is the profile home, where a
-// sub profile's sign-in is read when Claude Code keeps it there. failed is true
+// DoctorRoute is doctor's read-only endpoint checks for a profile of the given
+// type, base_url and credential; home is the profile home, where a sub
+// profile's sign-in is read when Claude Code keeps it there. failed is true
 // when a row is FAIL, and keyRejected is true when the endpoint itself refused
 // the credential — the caller uses it to drop Claude Code's locally stored
 // answer, which would otherwise call a rejected key fine (GH-272). model and
 // modelMap are the profile's saved default and map, so a reachable listing can
-// adjudicate the default (#267). verbose adds a running adapter's processes and
-// ports; the default report says only what launch will do, which is what a
-// reader can act on. Nothing is started and nothing is written. listed is the
-// listing body when the gateway answered with one, "" otherwise.
-func DoctorRoute(name, typ, base, model, modelMap string, need func(listing string) TranslatorNeed, key, home string, verbose bool) (rows []DoctorRow, failed, keyRejected bool, listed string) {
+// adjudicate the default (#267). The adapter rows live in DoctorAdapter, which
+// the caller starts once these rows have printed: the endpoint metadata is what
+// the adapter verdict asks about, and keeping the two apart lets each row
+// appear as its own check answers instead of at the end of every wait.
+// progress, when given, is told the name of each network check just before it
+// starts, with the wait that check can cost: these requests hold the report,
+// and a diagnostic that waits in silence reads as one more hang. Nothing is
+// started and nothing is written. listed is the listing body when the gateway
+// answered with one, "" otherwise.
+func DoctorRoute(name, typ, base, model, modelMap, key, home string, progress ...func(string)) (rows []DoctorRow, failed, keyRejected bool, listed string) {
 	row := func(kind, msg string, fix ...string) {
 		if kind == "FAIL" {
 			failed = true
@@ -55,6 +60,13 @@ func DoctorRoute(name, typ, base, model, modelMap string, need func(listing stri
 		}
 		rows = append(rows, r)
 	}
+	var say func(string)
+	if len(progress) > 0 {
+		say = progress[0]
+	}
+	if say == nil {
+		say = func(string) {}
+	}
 
 	if NativeBase(base) {
 		// Launch sends no request here, so this is the only place a key on
@@ -63,6 +75,7 @@ func DoctorRoute(name, typ, base, model, modelMap string, need func(listing stri
 		case typ == "provider":
 			row("INFO", "endpoint: provider bridge, started by ccmorph run")
 		case typ == "apikey" && key != "":
+			say("asking Anthropic to check the API key (this request can take about 5 seconds)…")
 			_, code := ProbeListing("https://api.anthropic.com", key, "anthropic-version: 2023-06-01")
 			switch ProbeVerdict(code) {
 			case ProbeAccepted:
@@ -82,6 +95,7 @@ func DoctorRoute(name, typ, base, model, modelMap string, need func(listing stri
 			// A token is spent as a Bearer on Anthropic's own endpoint, and
 			// launch sends no request first: this is the only place a token can
 			// be checked before a session fails.
+			say("asking Anthropic to check the token (this request can take about 5 seconds)…")
 			code := ProbeToken(key)
 			switch ProbeVerdict(code) {
 			case ProbeAccepted:
@@ -101,6 +115,7 @@ func DoctorRoute(name, typ, base, model, modelMap string, need func(listing stri
 			// Read and probe Claude Code's stored sign-in without changing it.
 			// A rejection is a warning, not a failure: a sign-in is refreshable
 			// by design, and the next session refreshes it if it can.
+			say("reading the stored sign-in…")
 			token, refresh, known := storedSignin(home)
 			switch {
 			case known && token == "" && refresh == "":
@@ -109,6 +124,7 @@ func DoctorRoute(name, typ, base, model, modelMap string, need func(listing stri
 			case token == "":
 				row("WARN", "credentials: the sign-in was not checked (no stored sign-in could be read; the next session refreshes it if it can)")
 			default:
+				say("asking Anthropic to check the stored sign-in (this request can take about 5 seconds)…")
 				code := ProbeToken(token)
 				switch ProbeVerdict(code) {
 				case ProbeAccepted:
@@ -141,6 +157,7 @@ func DoctorRoute(name, typ, base, model, modelMap string, need func(listing stri
 	case key == "":
 		row("SKIP", "gateway: no API credential for metadata request")
 	default:
+		say("asking the gateway for its model list (this request can take about 5 seconds)…")
 		body, code, why := ProbeListingWhy(base, key)
 		switch ProbeVerdict(code) {
 		case ProbeAccepted:
@@ -204,43 +221,76 @@ func DoctorRoute(name, typ, base, model, modelMap string, need func(listing stri
 		}
 	}
 
+	return rows, failed, keyRejected, listing
+}
+
+// DoctorAdapter is the adapter half of doctor's route report: one line answers
+// the reader's question — does this profile need a translator now, and can
+// launch find one — or is left out when only a billed check could answer.
+// Pids, listeners and a failed ps are internal detail: --verbose only. Each
+// row goes to emit as soon as the check that decides it has answered, so a
+// reader of a slow machine sees the verdict line while a listener read is
+// still running, not every adapter row at once at the end. listing is the
+// listing the endpoint check already read ("" when none), and need answers the
+// translator question for it. progress, when given, is told the name of each
+// process-table and listener read just before it starts, with the wait that
+// read is bounded at.
+func DoctorAdapter(name, model, listing string, need func(listing string) TranslatorNeed, verbose bool,
+	progress func(string), emit func(DoctorRow)) {
+	if emit == nil {
+		return
+	}
+	say := func(string) {}
+	if progress != nil {
+		say = progress
+	}
 	// One adapter line answers the reader's question — does this profile need a
 	// translator now, and can launch find one — or is left out when only a billed
-	// check could answer. Pids, listeners and a failed ps are
-	// internal detail: --verbose only.
+	// check could answer.
+	if verbose {
+		say("looking for a running translator (this check takes up to about 1 second)…")
+	}
 	running := runningAdapter(name)
 	if kind, msg := adapterLine(name, model, listing, running, need(listing)); kind != "" {
 		fix := ""
 		if kind == "FAIL" {
 			fix = "install the translator: " + ClipInstallStep()
 		}
-		row(kind, msg, fix)
+		emit(DoctorRow{Kind: kind, Msg: msg, Fix: fix})
 	}
 	if verbose {
 		switch {
 		case running == "__UNKNOWN__":
-			row("SKIP", "adapter: could not tell whether a translator is running")
+			emit(DoctorRow{Kind: "SKIP", Msg: "adapter: could not tell whether a translator is running"})
 		case running != "":
 			pid, children, _ := strings.Cut(running, "\t")
-			for _, spec := range strings.Split(children, ",") {
-				cpid, cname, _ := strings.Cut(spec, ":")
-				what := cname + " child"
-				if cpid == pid {
-					what = "in-process shim"
-				}
-				listener := listenerOf(cpid)
-				switch {
-				case listener == "__UNKNOWN__":
-					row("SKIP", fmt.Sprintf("adapter: %s listener status unknown (pid %s)", what, cpid))
-				case listener != "":
-					row("OK", fmt.Sprintf("adapter: %s listener %s (pid %s; read-only check)", what, listener, cpid))
-				default:
-					row("WARN", fmt.Sprintf("adapter: %s running without TCP listener (pid %s)", what, cpid))
-				}
-			}
+			adapterListenerRows(pid, children, listenerOf, say, emit)
 		}
 	}
-	return rows, failed, keyRejected, listing
+}
+
+// adapterListenerRows is the verbose listener walk: one row per holder of the
+// running adapter, each emitted as soon as its own read answers. listen is
+// that read — listenerOf in production, injected so a test can watch the rows
+// arrive one check at a time.
+func adapterListenerRows(pid, children string, listen func(string) string, say func(string), emit func(DoctorRow)) {
+	for _, spec := range strings.Split(children, ",") {
+		cpid, cname, _ := strings.Cut(spec, ":")
+		what := cname + " child"
+		if cpid == pid {
+			what = "in-process shim"
+		}
+		say("checking what a translator process is listening on (this check takes up to about 1 second)…")
+		listener := listen(cpid)
+		switch {
+		case listener == "__UNKNOWN__":
+			emit(DoctorRow{Kind: "SKIP", Msg: fmt.Sprintf("adapter: %s listener status unknown (pid %s)", what, cpid)})
+		case listener != "":
+			emit(DoctorRow{Kind: "OK", Msg: fmt.Sprintf("adapter: %s listener %s (pid %s; read-only check)", what, listener, cpid)})
+		default:
+			emit(DoctorRow{Kind: "WARN", Msg: fmt.Sprintf("adapter: %s running without TCP listener (pid %s)", what, cpid)})
+		}
+	}
 }
 
 // adapterLine is the one adapter row, or none (kind ""). running is

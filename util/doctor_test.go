@@ -9,6 +9,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"strconv"
+	"sync"
 	"strings"
 	"syscall"
 	"testing"
@@ -24,7 +25,7 @@ func TestDoctorEmptySubscriptionFromKeychain(t *testing.T) {
 	readSigninKeychain = func(string, string) ([]byte, error) {
 		return []byte(`{"claudeAiOauth":{"accessToken":"","refreshToken":""}}`), nil
 	}
-	rows, failed, _, _ := DoctorRoute("test", "sub", "", "", "", nil, "", t.TempDir(), false)
+	rows, failed, _, _ := DoctorRoute("test", "sub", "", "", "", "", t.TempDir())
 	if !failed || len(rows) != 1 || rows[0].Kind != "FAIL" || rows[0].Msg != "credentials: signed out of Claude; sign in again: ccmorph login test" || rows[0].Fix != "sign in again: ccmorph login test" {
 		t.Fatalf("unexpected doctor result: failed=%v rows=%+v", failed, rows)
 	}
@@ -39,7 +40,7 @@ func TestDoctorRefreshOnlySubscriptionFromKeychain(t *testing.T) {
 	readSigninKeychain = func(string, string) ([]byte, error) {
 		return []byte(`{"claudeAiOauth":{"accessToken":"","refreshToken":"refresh"}}`), nil
 	}
-	rows, failed, _, _ := DoctorRoute("test", "sub", "", "", "", nil, "", t.TempDir(), false)
+	rows, failed, _, _ := DoctorRoute("test", "sub", "", "", "", "", t.TempDir())
 	if failed || len(rows) != 1 || rows[0].Kind != "WARN" || !strings.Contains(rows[0].Msg, "not checked") {
 		t.Fatalf("unexpected doctor result: failed=%v rows=%+v", failed, rows)
 	}
@@ -65,7 +66,7 @@ func TestDoctorReadsSubscriptionFromKeychain(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Setenv("PATH", dir)
-	rows, failed, _, _ := DoctorRoute("test", "sub", "", "", "", nil, "", home, false)
+	rows, failed, _, _ := DoctorRoute("test", "sub", "", "", "", "", home)
 	if failed || len(rows) != 1 || rows[0].Kind != "OK" || !strings.Contains(rows[0].Msg, "accepted the stored sign-in") {
 		t.Fatalf("unexpected doctor result: failed=%v rows=%+v", failed, rows)
 	}
@@ -117,8 +118,16 @@ func TestDoctorRouteAdapterLine(t *testing.T) {
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
 			stepPATH(t, c.brew)
-			rows, failed, _, _ := DoctorRoute("doctor-route-verdict", "apikey",
-				"https://example.test", "", "", func(string) TranslatorNeed { return c.need }, "", "", false)
+			var rows []DoctorRow
+			DoctorAdapter("doctor-route-verdict", "", "",
+				func(string) TranslatorNeed { return c.need }, false, nil,
+				func(r DoctorRow) { rows = append(rows, r) })
+			failed := false
+			for _, r := range rows {
+				if r.Kind == "FAIL" {
+					failed = true
+				}
+			}
 			var line *DoctorRow
 			for i := range rows {
 				if strings.HasPrefix(rows[i].Msg, "adapter:") {
@@ -311,4 +320,69 @@ func TestAdapterLine(t *testing.T) {
 			}
 		})
 	}
+}
+
+// Listener rows arrive as their own reads answer: a second holder whose
+// listener read stalls must not hold the adapter verdict or the first
+// holder's row. listen answers the first holder at once and the second only
+// once released, and the test walks events as they come — gates, not a clock.
+func TestDoctorAdapterListenerRowsArriveAsTheirChecksAnswer(t *testing.T) {
+	release := make(chan struct{})
+	var once sync.Once
+	open := func() { once.Do(func() { close(release) }) }
+	t.Cleanup(open)
+	listen := func(pid string) string {
+		if pid == "2" {
+			<-release
+		}
+		return "127.0.0.1:8080"
+	}
+	type event struct{ kind, msg string }
+	events := make(chan event, 8)
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		adapterListenerRows("1", "1:shim,2:cliproxyapi", listen,
+			func(what string) { events <- event{"say", what} },
+			func(r DoctorRow) { events <- event{"row", r.Msg} })
+	}()
+	for _, want := range []struct{ kind, substr string }{
+		{"say", "listening on"},
+		{"row", "in-process shim"},
+		{"say", "listening on"},
+	} {
+		select {
+		case e := <-events:
+			if e.kind != want.kind || !strings.Contains(e.msg, want.substr) {
+				open()
+				<-done
+				t.Fatalf("got %s %q, want %s containing %q", e.kind, e.msg, want.kind, want.substr)
+			}
+		case <-time.After(10 * time.Second):
+			open()
+			<-done
+			t.Fatalf("never saw %s %q while the second listener read held", want.kind, want.substr)
+		}
+	}
+	// The stalled holder's row waits for its own read: nothing follows the
+	// second notice until the read is released.
+	select {
+	case e := <-events:
+		open()
+		<-done
+		t.Fatalf("the stalled holder's row arrived before its read answered: %+v", e)
+	case <-time.After(100 * time.Millisecond):
+	}
+	open()
+	select {
+	case e := <-events:
+		if e.kind != "row" || !strings.Contains(e.msg, "cliproxyapi child listener 127.0.0.1:8080 (pid 2") {
+			<-done
+			t.Fatalf("released row wrong: %+v", e)
+		}
+	case <-time.After(10 * time.Second):
+		<-done
+		t.Fatal("the released holder's row never arrived")
+	}
+	<-done
 }

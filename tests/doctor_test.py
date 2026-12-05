@@ -22,8 +22,13 @@ ROOT = Path(__file__).resolve().parents[1]
 RC_HOSTS_SCRIPT = ROOT / "addons" / "remote-control" / "ccmorph-rc-hosts"
 
 
-def run_doctor(tmp_path, conf, curl=None, args=(), claude=None, home=True, env_extra=None, profile="demo",
-               setup=None):
+def doctor_fixture(tmp_path, conf, curl=None, claude=None, home=True, env_extra=None, profile="demo",
+                   setup=None):
+    """The isolated doctor home every test in this file shares: its own state
+    root, HOME, PATH stubs and the env the child runs under. run_doctor reads
+    the synchronous verdict; the gated progress tests start the same child
+    themselves and watch its redirected streams while a stubbed command holds
+    a check. Returns (env, bindir, state)."""
     state = tmp_path / "state"
     home_dir = tmp_path / "home"
     bindir = tmp_path / "bin"
@@ -73,6 +78,13 @@ def run_doctor(tmp_path, conf, curl=None, args=(), claude=None, home=True, env_e
         env.update(env_extra)
     if setup:
         setup(state)   # the person's own files the report reads (GH-881: rc-hosts, an edge record)
+    return env, bindir, state
+
+
+def run_doctor(tmp_path, conf, curl=None, args=(), claude=None, home=True, env_extra=None, profile="demo",
+               setup=None):
+    env, bindir, state = doctor_fixture(tmp_path, conf, curl=curl, claude=claude, home=home,
+                                        env_extra=env_extra, profile=profile, setup=setup)
     result = subprocess.run([str(ROOT / "bin/ccmorph"), "doctor", *args, profile], env=env,
                             capture_output=True, text=True, timeout=HANG_TIMEOUT)
     return result, state / f"{profile}.conf", bindir
@@ -1862,18 +1874,23 @@ def test_doctor_terminal_statuses(tmp_path):
             os.close(master)
 
 
-def run_bare_doctor(tmp_path, confs=(), claude=True, python=None, rc_hosts=False, rc=None):
-    """`ccmorph doctor` with no profile argument, on a PATH holding only what it names."""
+def bare_doctor_env(tmp_path, confs=(), claude=True, python=None, rc_hosts=False, rc=None,
+                    env_extra=None, tools=()):
+    """The fresh-install home `run_bare_doctor` runs on: the same PATH, stubs
+    and state root, returned before the child starts so a gated test can drive
+    the CLI itself and watch its redirected streams. `tools` names extra host
+    commands the bare PATH must carry (a stubbed gate that marks its start
+    needs touch and sleep). Returns (env, bindir, state)."""
     state = tmp_path / "state"
     bindir = tmp_path / "bin"
-    state.mkdir()
-    bindir.mkdir()
+    state.mkdir(parents=True)
+    bindir.mkdir(parents=True)
     (tmp_path / "tmp").mkdir()
     if rc is not None:
         (tmp_path / "home").mkdir()
         (tmp_path / "home" / ".zshrc").write_text(rc)
     # No python3 by default: the core runs on none, so a bare PATH must pass.
-    for tool in ("zsh", "env"):
+    for tool in ("zsh", "env", *tools):
         found = shutil.which(tool)
         assert found, tool
         (bindir / tool).symlink_to(found)
@@ -1891,6 +1908,15 @@ def run_bare_doctor(tmp_path, confs=(), claude=True, python=None, rc_hosts=False
     env = {"HOME": str(tmp_path / "home"), "PATH": str(bindir), "TMPDIR": str(tmp_path / "tmp"),
            "CCMORPH_STATE_DIR": str(state), "CCMORPH_LIB_DIR": str(ROOT / "lib"),
            "LANG": "C.UTF-8", "LC_ALL": "C.UTF-8", "NO_COLOR": "1"}
+    if env_extra:
+        env.update(env_extra)
+    return env, bindir, state
+
+
+def run_bare_doctor(tmp_path, confs=(), claude=True, python=None, rc_hosts=False, rc=None):
+    """`ccmorph doctor` with no profile argument, on a PATH holding only what it names."""
+    env, _, state = bare_doctor_env(tmp_path, confs=confs, claude=claude, python=python,
+                                    rc_hosts=rc_hosts, rc=rc)
     result = subprocess.run([str(ROOT / "bin/ccmorph"), "doctor"], env=env,
                             capture_output=True, text=True, timeout=HANG_TIMEOUT)
     return result, state
@@ -2078,3 +2104,358 @@ def test_doctor_ignores_the_operators_zsh_startup_files(tmp_path, monkeypatch):
     assert ("FAIL not ready: cliproxyapi not found — install it: "
             "brew install cliproxyapi (or see "
             "https://github.com/router-for-me/CLIProxyAPI)") in result.stdout, result.stdout
+# --- progress around doctor's own waits (silent multi-second waits) ---
+# These tests drive the real CLI with stubs that mark their start and hold
+# their answer, and watch the child's redirected stdout/stderr files while the
+# check is in flight. Order is proven by gates, never by a stopwatch: a notice
+# or row is asserted present/absent while a stubbed command is provably stuck.
+
+def _gate_script(marker, release, answer):
+    """A fake PATH command: name itself, hold until the release file appears,
+    then answer. The marker and release paths are this test's own files."""
+    return ("#!/bin/sh\n"
+            f"touch '{marker}'\n"
+            f"while [ ! -e '{release}' ]; do sleep 0.05; done\n"
+            + answer)
+
+
+def _stream_text(path):
+    try:
+        return path.read_text()
+    except FileNotFoundError:
+        return ""
+
+
+def _wait_for(text_of, needle):
+    assert wait_until(lambda: needle in text_of(), HANG_TIMEOUT), \
+        f"never saw {needle!r} in the redirected stream"
+
+
+def _reap(proc):
+    """Let a released child finish within the test's bound; kill the whole
+    group only when it is still stuck at the bound. The gated stubs are child
+    processes of the group, so the kill is the group's."""
+    if proc is None:
+        return
+    try:
+        proc.wait(timeout=HANG_TIMEOUT)
+        return
+    except subprocess.TimeoutExpired:
+        pass
+    try:
+        os.killpg(proc.pid, signal.SIGKILL)
+    except (ProcessLookupError, PermissionError):
+        proc.kill()
+    proc.wait(timeout=HANG_TIMEOUT)
+
+
+def _gated_doctor(tmp_path, conf, args=(), profile="demo", **fixture):
+    """Start the doctor fixture's child on redirected files. The caller reads
+    the stream files while gates hold, releases the gates, and reaps the child
+    with proc.reap, which kills the whole group on every path that failed
+    before the gates were open. Any setup the fixture needs rides in fixture."""
+    env, bindir, state = doctor_fixture(tmp_path, conf, profile=profile, **fixture)
+    out_path = tmp_path / "doctor.stdout"
+    err_path = tmp_path / "doctor.stderr"
+    out, err = open(out_path, "w"), open(err_path, "w")
+    try:
+        proc = subprocess.Popen([str(ROOT / "bin/ccmorph"), "doctor", *args, profile],
+                                env=env, stdin=subprocess.DEVNULL, stdout=out, stderr=err,
+                                start_new_session=True)
+    finally:
+        out.close()
+        err.close()
+
+    proc.reap = lambda: _reap(proc)
+    return proc, out_path, err_path, bindir, state
+
+
+def test_doctor_progress_issue_1215(tmp_path):
+    """Cold probes printed nothing for many seconds at a time, reading as a
+    hang. Each check that can wait must name itself on stderr before it
+    starts, with the wait it is bounded at, without a TTY; a notice carries no
+    URL and no credential."""
+    gate = tmp_path / "curl.release"
+    started = tmp_path / "curl.started"
+    curl_gated = _gate_script(started, gate,
+                              "printf '%s\\n' '{\"data\":[{\"id\":\"m-1\"}]}'\n"
+                              "printf '%s\\n' '__CCMORPH_STATUS__200'\n")
+
+    # Gateway profile: the named work on stderr before the listing request.
+    proc, out_path, err_path, _, _ = _gated_doctor(
+        tmp_path, "type=apikey\nbase_url=https://example.test\napi_key=key-probe-9f3a",
+        curl=curl_gated)
+    try:
+        assert wait_until(started.exists, HANG_TIMEOUT), "the fake curl never started"
+        _wait_for(lambda: _stream_text(err_path),
+                  "ccmorph doctor: asking the gateway for its model list (this request can take about 5 seconds)…")
+        err_now = _stream_text(err_path)
+        assert "ccmorph doctor: reading profile demo…" in err_now
+        assert "example.test" not in err_now and "key-probe" not in err_now
+        out = _stream_text(out_path)
+        assert "profile: demo" in out
+        # The route's rows are verdict-shaped: they wait for the probe, and a
+        # notice is not one of them.
+        assert "gateway: reachable" not in out
+    finally:
+        gate.touch()
+        proc.reap()
+    out, err = _stream_text(out_path), _stream_text(err_path)
+    assert "OK gateway: reachable (HTTP 200); models: 1" in out
+    assert out.splitlines()[-1] == "OK ready: start it with ccmorph run demo"
+    assert err.count("ccmorph doctor: asking the gateway for its model list") == 1
+    assert proc.returncode == 0, out
+
+    # Native API key: the key check names itself before the request leaves.
+    gate.unlink()
+    started.unlink()
+    proc, out_path, err_path, _, _ = _gated_doctor(
+        tmp_path, "type=apikey\napi_key=key-probe-9f3a", curl=curl_gated, profile="native")
+    try:
+        assert wait_until(started.exists, HANG_TIMEOUT)
+        _wait_for(lambda: _stream_text(err_path),
+                  "ccmorph doctor: asking Anthropic to check the API key (this request can take about 5 seconds)…")
+        assert "key-probe" not in _stream_text(err_path)
+    finally:
+        gate.touch()
+        proc.reap()
+    assert "OK endpoint: Anthropic accepted the API key (HTTP 200)" in _stream_text(out_path)
+
+    # Token profile: same, for the token's Bearer request.
+    gate.unlink()
+    started.unlink()
+    token = "tok-probe-9f3a"
+    proc, out_path, err_path, _, _ = _gated_doctor(
+        tmp_path, f"type=token\ntoken={token}\n", curl=curl_gated, profile="tok")
+    try:
+        assert wait_until(started.exists, HANG_TIMEOUT)
+        _wait_for(lambda: _stream_text(err_path),
+                  "ccmorph doctor: asking Anthropic to check the token (this request can take about 5 seconds)…")
+        assert token not in _stream_text(err_path)
+    finally:
+        gate.touch()
+        proc.reap()
+    assert "OK credentials: Anthropic accepted the token (HTTP 200)" in _stream_text(out_path)
+
+
+def test_doctor_progress_names_the_sign_in_and_auth_status_issue_1215(tmp_path):
+    """A subscription profile waits on things no row preceded: the stored
+    sign-in read feeding its probe, and claude auth status (a 10-second
+    budget). Each names itself on stderr before its own wait, in order, and
+    the token never rides into a notice."""
+    curl_gate, curl_started = tmp_path / "curl.release", tmp_path / "curl.started"
+    auth_gate, auth_started = tmp_path / "auth.release", tmp_path / "auth.started"
+    curl = _gate_script(curl_started, curl_gate,
+                        "printf '%s\\n' '{\"data\":[]}'\n"
+                        "printf '%s\\n' '__CCMORPH_STATUS__200'\n")
+    claude = ('#!/bin/sh\n[ "$1 $2" = "auth status" ] || exit 0\n'
+              f"touch '{auth_started}'\n"
+              f"while [ ! -e '{auth_gate}' ]; do sleep 0.05; done\n"
+              "printf '%s\\n' '{\"loggedIn\": true, \"authMethod\": \"claude.ai\", "
+              "\"email\": \"person@example.com\"}'\n")
+
+    def setup(state):
+        # Where Claude Code keeps a profile's sign-in on the platforms with no
+        # keychain (and where it falls back when the keychain has no item):
+        # the read the notice names.
+        home = state / "profiles" / "demo"
+        home.mkdir(parents=True, exist_ok=True)
+        (home / ".credentials.json").write_text(json.dumps(
+            {"claudeAiOauth": {"accessToken": SUB_SIGNIN, "refreshToken": "r", "expiresAt": "e"}}))
+
+    proc, out_path, err_path, _, _ = _gated_doctor(
+        tmp_path, "type=sub\nemail=person@example.com\n", curl=curl, claude=claude, setup=setup)
+    try:
+        _wait_for(lambda: _stream_text(err_path), "ccmorph doctor: reading the stored sign-in…")
+        _wait_for(lambda: _stream_text(err_path),
+                  "ccmorph doctor: asking Anthropic to check the stored sign-in (this request can take about 5 seconds)…")
+        # The sign-in rides inside the curl config the stub never echoes: what
+        # must not reach stderr is the token itself.
+        assert SUB_SIGNIN not in _stream_text(err_path)
+        assert wait_until(curl_started.exists, HANG_TIMEOUT)
+        curl_gate.touch()
+        _wait_for(lambda: _stream_text(err_path),
+                  "ccmorph doctor: asking claude auth status for the sign-in (this can take about 10 seconds)…")
+        assert wait_until(auth_started.exists, HANG_TIMEOUT)
+        assert "ready:" not in _stream_text(out_path)
+    finally:
+        curl_gate.touch()
+        auth_gate.touch()
+        proc.reap()
+    out = _stream_text(out_path)
+    assert "OK credentials: Anthropic accepted the stored sign-in (HTTP 200)" in out
+    assert "OK credentials: signed in to Claude as person@example.com" in out
+    assert out.splitlines()[-1] == "OK ready: start it with ccmorph run demo"
+    assert proc.returncode == 0, out
+
+
+def test_doctor_progress_completion_and_rc_issue_1215(tmp_path):
+    """The login-shell completion probe and the remote-control interpreter read
+    name themselves and their ~5s budgets before they start, on the profile
+    path and the fresh-install path; nothing is announced for a check that
+    will not run."""
+    myshell = tmp_path / "bin" / "myshell"
+    shell_gate, shell_started = tmp_path / "shell.release", tmp_path / "shell.started"
+
+    def shell_stub():
+        myshell.parent.mkdir(parents=True, exist_ok=True)
+        myshell.write_text(_gate_script(shell_started, shell_gate,
+                                        "printf '__ccmorph_completion_\\n'\n"))
+        myshell.chmod(0o755)
+
+    # Profile path: the completion probe starts behind the installed-file and
+    # shell gates only.
+    shell_stub()
+    proc, out_path, err_path, _, _ = _gated_doctor(
+        tmp_path, "type=apikey\napi_key=k\n", curl=OK_CURL, claude=False,
+        env_extra={"SHELL": str(myshell), "ZDOTDIR": str(tmp_path / "home")})
+    try:
+        assert wait_until(shell_started.exists, HANG_TIMEOUT)
+        _wait_for(lambda: _stream_text(err_path),
+                  "ccmorph doctor: starting a login shell to check completion (this can take about 5 seconds)…")
+    finally:
+        shell_gate.touch()
+        proc.reap()
+    assert "fpath=(" in _stream_text(out_path)
+
+    # Fresh-install path, remote control installed: the interpreter check names
+    # itself before python3 is started.
+    python_gate, python_started = tmp_path / "python.release", tmp_path / "python.started"
+    python = _gate_script(python_started, python_gate, "printf '3.12.1\\n'\n")
+    env, _, _ = bare_doctor_env(tmp_path / "rc", python=python, rc_hosts=True,
+                                env_extra={"SHELL": "/bin/bash"}, tools=("touch", "sleep"))
+    rc_proc = None
+    out_f = open(tmp_path / "rc-out", "w")
+    err_f = open(tmp_path / "rc-err", "w")
+    try:
+        try:
+            rc_proc = subprocess.Popen([str(ROOT / "bin/ccmorph"), "doctor"], env=env,
+                                       stdin=subprocess.DEVNULL, stdout=out_f, stderr=err_f,
+                                       start_new_session=True)
+        finally:
+            out_f.close()
+            err_f.close()
+        assert wait_until(python_started.exists, HANG_TIMEOUT)
+        _wait_for(lambda: _stream_text(tmp_path / "rc-err"),
+                  "ccmorph doctor: checking the remote control interpreter (this check takes up to about 5 seconds)…")
+        assert "remote control interpreter" not in _stream_text(tmp_path / "rc-out")
+    finally:
+        python_gate.touch()
+        _reap(rc_proc)
+    assert "OK remote control interpreter: 3.12.1" in _stream_text(tmp_path / "rc-out")
+
+    # Fresh-install completion: the login-shell probe names itself there too.
+    shell_gate.unlink()
+    shell_started.unlink()
+    env, _, _ = bare_doctor_env(tmp_path / "bare", env_extra={"SHELL": str(myshell)},
+                                tools=("touch", "sleep"))
+    shell_stub()
+    bare_proc = None
+    out_f = open(tmp_path / "bare-out", "w")
+    err_f = open(tmp_path / "bare-err", "w")
+    try:
+        try:
+            bare_proc = subprocess.Popen([str(ROOT / "bin/ccmorph"), "doctor"], env=env,
+                                         stdin=subprocess.DEVNULL, stdout=out_f, stderr=err_f,
+                                         start_new_session=True)
+        finally:
+            out_f.close()
+            err_f.close()
+        assert wait_until(shell_started.exists, HANG_TIMEOUT)
+        _wait_for(lambda: _stream_text(tmp_path / "bare-err"),
+                  "ccmorph doctor: starting a login shell to check completion (this can take about 5 seconds)…")
+    finally:
+        shell_gate.touch()
+        _reap(bare_proc)
+
+    # No announcement for checks that send nothing or are not eligible: an
+    # invalid endpoint and a missing credential send no request; a bash shell
+    # starts no login shell; an install without the completion file asks the
+    # shell nothing. Every case pins its own login shell so the host's own
+    # SHELL cannot start a probe the assert would read as a violation.
+    # The install-without-completion-file case is a real install tree with the
+    # share/ half absent: the launcher insists its CCMORPH_LIB_DIR names one.
+    noshare = tmp_path / "install-noshare"
+    noshare.mkdir()
+    (noshare / "lib").symlink_to(ROOT / "lib")
+    (noshare / "libexec").symlink_to(ROOT / "libexec")
+    for case, conf, extra in (
+            ("invalid", "type=apikey\nbase_url=not-a-url\napi_key=key-probe-9f3a", {"SHELL": "/bin/bash"}),
+            ("nokey", "type=apikey\n", {"SHELL": "/bin/bash"}),
+            ("bash", "type=apikey\napi_key=key-probe-9f3a", {"SHELL": "/bin/bash"}),
+            ("nofile", "type=apikey\napi_key=key-probe-9f3a",
+             {"SHELL": str(myshell), "CCMORPH_LIB_DIR": str(noshare / "lib"),
+              "ZDOTDIR": str(tmp_path / "home")}),
+    ):
+        result, _, _ = run_doctor(tmp_path / case, conf, curl=OK_CURL, claude=False,
+                                  env_extra=extra)
+        assert result.stderr.count("ccmorph doctor: asking the gateway") == 0, case
+        assert "login shell to check completion" not in result.stderr, case
+        assert "ccmorph doctor: reading profile" in result.stderr, case
+
+
+def test_doctor_verbose_reports_route_and_verdict_while_a_listener_read_holds_issue_1215(tmp_path):
+    """--verbose used to print every adapter row only after every adapter
+    check: a stalled lsof for one holder held even the route verdict and the
+    adapter line another check had already answered. The route rows and the
+    adapter verdict must be in the report while a second holder's listener
+    read is still in flight."""
+    profile = "demo" + str(os.getpid())
+    decoy, listeners, ports, stop = _adapter_tree(tmp_path, profile, "hooks-build")
+    gate = tmp_path / "lsof.release"
+    held = tmp_path / "lsof.held"
+    calls = tmp_path / "lsof.calls"
+    # The second holder's read holds on a gate; the first answers at once,
+    # each on its own — which pid is second is the walk's, not the test's.
+    rows = [
+        "#!/bin/sh",
+        f"n=$(( $(cat '{calls}' 2>/dev/null || echo 0) + 1 )); echo $n > '{calls}'",
+        f'if [ "$n" = 2 ]; then echo "$4" > \'{held}\'; '
+        f"while [ ! -e '{gate}' ]; do sleep 0.05; done; fi",
+        "printf '%s\\n' 'COMMAND PID USER FD TYPE DEVICE SIZE/OFF NODE NAME'",
+        "case \"$4\" in",
+    ]
+    for pid, (name, addr) in sorted(ports.items()):
+        rows.append(f"  {pid}) printf '%s\\n' "
+                    f"'{name} {pid} u 3u IPv4 0x0 0t0 TCP {addr} (LISTEN)'; exit 0;;")
+    rows += ["esac", "exit 1"]
+
+    def setup(state):
+        lsof = tmp_path / "bin" / "lsof"
+        lsof.write_text("\n".join(rows) + "\n")
+        lsof.chmod(0o755)
+
+    try:
+        proc, out_path, err_path, _, _ = _gated_doctor(
+            tmp_path, "type=apikey\nbase_url=https://example.test\napi_key=k\n",
+            args=("--verbose",), profile=profile, curl=OK_CURL, setup=setup)
+        try:
+            assert wait_until(held.exists, HANG_TIMEOUT), "the second lsof read never started"
+            held_pid = held.read_text().strip()
+            other_pid = next(p for p in ports if p != held_pid)
+            out = _stream_text(out_path)
+            # The route's verdict rows arrived with the route's checks...
+            assert "OK gateway: reachable" in out, out
+            # ...and the adapter verdict with the process table's read, while
+            # the second holder's listener read still holds.
+            assert any("adapter: this" in line for line in out.splitlines()), out
+            answered = (f"(pid {other_pid}; read-only check)" in out
+                        or f"listener status unknown (pid {other_pid})" in out)
+            assert answered, out
+            assert f"(pid {held_pid}" not in out, out
+            err = _stream_text(err_path)
+            assert ("ccmorph doctor: looking for a running translator "
+                    "(this check takes up to about 1 second)…") in err
+            assert err.count("ccmorph doctor: checking what a translator process "
+                             "is listening on") == 2, err
+        finally:
+            gate.touch()
+            proc.reap()
+        out = _stream_text(out_path)
+        # The released holder answers too — its own row, at the bound or not.
+        assert (f"(pid {held_pid}; read-only check)" in out
+                or f"listener status unknown (pid {held_pid})" in out), out
+        assert out.splitlines()[-1] == "OK ready: start it with ccmorph run " + profile
+        assert proc.returncode == 0, out
+    finally:
+        stop()
