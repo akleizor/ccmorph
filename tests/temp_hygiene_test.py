@@ -10,6 +10,8 @@ gone once the run has ended, which is what a full run's temp dir says.
 from __future__ import annotations
 
 import os
+import shlex
+import shutil
 import subprocess
 import sys
 from pathlib import Path
@@ -82,3 +84,56 @@ def test_a_suite_run_removes_the_temp_state_it_makes(file, one_test, tmp_path):
     assert proc.returncode == 0, proc.stdout[-2000:] + proc.stderr[-2000:]
     left = sorted(p.name for p in scratch.iterdir())
     assert left == [], f"{file} left temp state behind: {left}"
+
+
+@needs_shim
+@pytest.mark.parametrize('mode', ['coordinator', 'worker'])
+@pytest.mark.parametrize('refuse', [False, True], ids=['cleanup', 'mktemp-fails'])
+def test_install_test_zsh_honours_tmpdir_and_cleans_up_on_exit(mode, refuse, tmp_path):
+    zsh = shutil.which('zsh')
+    mktemp = shutil.which('mktemp')
+    assert zsh and mktemp
+    scratch, bindir, seen = (tmp_path / n for n in ('tmpdir', 'bin', 'seen'))
+    scratch.mkdir()
+    bindir.mkdir()
+    kind = 'shard' if mode == 'coordinator' else 'test'
+    stub = bindir / 'mktemp'
+    stub.write_text(f'''#!/bin/sh
+case "$2" in
+  {shlex.quote(str(scratch))}/ccmorph-install-{kind}.XXXXXX) ;;
+  *) printf 'unexpected mktemp template: %s\\n' "$2" >&2; exit 37 ;;
+esac
+printf '%s\\n' "$2" > {shlex.quote(str(seen))}
+{'exit 37' if refuse else f'exec {shlex.quote(mktemp)} "$@"'}
+''')
+    stub.chmod(0o755)
+    env = dict(os.environ, TMPDIR=f'{scratch}/', PATH=f'{bindir}:{os.environ["PATH"]}',
+               CCMORPH_INSTALL_JOBS='2')
+    for key in ('CCMORPH_INSTALL_SHARD', 'CCMORPH_INSTALL_RUN_DIR', 'CCMORPH_INSTALL_UNITS'):
+        env.pop(key, None)
+    if mode == 'coordinator':
+        worker = bindir / 'zsh'
+        worker.write_text('''#!/bin/sh
+set -eu
+for unit in $CCMORPH_INSTALL_UNITS; do
+    printf '%s\\n' "$unit" >> "$CCMORPH_INSTALL_RUN_DIR/units.$CCMORPH_INSTALL_SHARD"
+done
+printf '1 0\\n' > "$CCMORPH_INSTALL_RUN_DIR/count.$CCMORPH_INSTALL_SHARD"
+''')
+        worker.chmod(0o755)
+    else:
+        run = tmp_path / 'run'
+        run.mkdir()
+        env.update(CCMORPH_INSTALL_SHARD='0', CCMORPH_INSTALL_RUN_DIR=str(run),
+                   CCMORPH_INSTALL_UNITS='windows')
+    result = subprocess.run([zsh, str(REPO / 'tests/install_test.zsh')], env=env,
+                            capture_output=True, text=True, timeout=HANG_TIMEOUT)
+    assert result.returncode == int(refuse), result.stdout + result.stderr
+    assert seen.read_text().strip() == str(scratch / f'ccmorph-install-{kind}.XXXXXX')
+    if refuse:
+        assert 'install tests:' not in result.stdout and 'ok:' not in result.stdout
+    elif mode == 'coordinator':
+        assert 'install tests: 2 passed, 0 failed' in result.stdout
+    else:
+        assert 'ok:' in result.stdout and (run / 'units.0').read_text().strip() == 'windows'
+    assert list(scratch.iterdir()) == []
