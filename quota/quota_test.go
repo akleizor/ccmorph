@@ -1165,6 +1165,19 @@ func TestQuotaSpendRereadsACacheFromBeforeTheContentKey(t *testing.T) {
 // read, which reads the caches this build wrote, agrees without decoding a row
 // again (#1214).
 func TestQuotaSpendRebuildsACacheFromBeforeTheSharedParse(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		version int
+		invalid string
+	}{
+		{"missing schema", 5, `{"profile":"gw","timestamp":"2026-10-19T10:00:00Z","usage":{"cost":7,"input_tokens":15},"complete":true}`},
+		{"overwritten non-finite token", 6, `{"schema":1,"bad":NaN,"bad":1,"profile":"gw","timestamp":"2026-10-19T10:00:00Z","usage":{"cost":7,"input_tokens":15},"complete":true}`},
+	} {
+		t.Run(tc.name, func(t *testing.T) { testRebuildOldSpendCache(t, tc.version, tc.invalid) })
+	}
+}
+
+func testRebuildOldSpendCache(t *testing.T, version int, invalid string) {
 	useClock(t, time.Date(2026, 10, 20, 12, 0, 0, 0, time.UTC))
 	state := t.TempDir()
 	t.Setenv("XDG_STATE_HOME", state)
@@ -1175,15 +1188,12 @@ func TestQuotaSpendRebuildsACacheFromBeforeTheSharedParse(t *testing.T) {
 	}
 	closed := time.Date(2026, 10, 19, 9, 0, 0, 0, time.UTC)
 	writeReceipt(t, filepath.Join(day, "a.json"), "resp_a", "turn_a", "2026-10-19T09:00:00Z", 9, closed)
-	// The row that build counted as a turn of $7 and this one refuses: a complete
-	// receipt with no schema member to say which shape it is.
-	schemaless := filepath.Join(usage, "no_schema.json")
-	if err := os.WriteFile(schemaless,
-		[]byte(`{"profile":"gw","timestamp":"2026-10-19T10:00:00Z","usage":{"cost":7,"input_tokens":15},"complete":true}`),
-		0o600); err != nil {
+	// A $7 row the old build counted and this one refuses.
+	badPath := filepath.Join(usage, "invalid.json")
+	if err := os.WriteFile(badPath, []byte(invalid), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.Chtimes(schemaless, closed, closed); err != nil {
+	if err := os.Chtimes(badPath, closed, closed); err != nil {
 		t.Fatal(err)
 	}
 	read := func() *Spend { tallyMemo.key = ""; return spendEntry("gw", "").Spend }
@@ -1192,15 +1202,12 @@ func TestQuotaSpendRebuildsACacheFromBeforeTheSharedParse(t *testing.T) {
 	}
 	// The stale row, at the size and mtime its file has now, so an index that
 	// kept it would be believed.
-	info, err := os.Stat(schemaless)
+	info, err := os.Stat(badPath)
 	if err != nil {
 		t.Fatal(err)
 	}
 	stale := seenFile{Size: info.Size(), MTime: info.ModTime().UnixNano(),
 		Row: &spendRow{Profile: "gw", When: closed.Unix(), Key: hashKey("stale"), Tokens: 15, Cost: 7, Priced: true}}
-	// One pass over each cache file the read left, at version 5 — the version the
-	// build before the shared parse wrote — with that row added to whatever the
-	// index held.
 	// One pass over a cache file the read left, changed in only two ways: the
 	// version the build before the shared parse wrote, and the row that build
 	// counted. Every other member — the folder's mark, each file's own state, the
@@ -1216,7 +1223,7 @@ func TestQuotaSpendRebuildsACacheFromBeforeTheSharedParse(t *testing.T) {
 		if err := json.Unmarshal(b, &cache); err != nil {
 			t.Fatal(err)
 		}
-		cache["v"] = 5
+		cache["v"] = version
 		edit(cache)
 		body, err := json.Marshal(cache)
 		if err != nil {
@@ -1265,13 +1272,13 @@ func TestQuotaSpendRebuildsACacheFromBeforeTheSharedParse(t *testing.T) {
 			}
 		})
 	}
-	seedIndex(dayCachePath("2026-10-19"), "no_schema.json")
-	seedIndex(flatCachePath(), "no_schema.json")
+	seedIndex(dayCachePath("2026-10-19"), "invalid.json")
+	seedIndex(flatCachePath(), "invalid.json")
 	for _, path := range []string{monthBasePath(), monthMemoPath()} {
 		seedTally(path)
 	}
 	if s := read(); s.MonthTurns != 1 || s.MonthUSD != 9 || s.TodayTurns != 0 || s.TodayUSD != 0 {
-		t.Fatalf("a month cached as version 5 answered %+v, want the receipts' one turn of $9 and nothing of today", s)
+		t.Fatalf("a month cached as version %d answered %+v, want the receipts' one turn of $9 and nothing of today", version, s)
 	}
 	// And this build's own caches answer the warm read: the same month with no
 	// receipt decoded a second time.

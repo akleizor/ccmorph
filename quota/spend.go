@@ -142,8 +142,9 @@ func spendEntry(name, budgetRaw string) Entry {
 // the shared receipt parse: a version 5 file may hold a row that is no receipt
 // — counted by the lenient parse this replaces — under a content key no reader
 // now derives, so a month that cached one has to re-read rather than keep
-// reporting spend no receipt supports (#1214).
-const spendCacheVersion = 6
+// reporting spend no receipt supports (#1214). Version 7 also discards the
+// verdicts from before the parser checked overwritten NaN/Infinity tokens.
+const spendCacheVersion = 7
 
 // A quota read is a statusline's hot path, so the one closed day it may compact
 // is held to a budget (INTENT 8, #654): a day folder holding more than

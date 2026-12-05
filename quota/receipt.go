@@ -69,13 +69,8 @@ var (
 	errReceiptStrayNumber = errors.New(reasonStrayNumber)
 )
 
-// nonFiniteMarker stands in for a bare NaN/Infinity token while the row is
-// decoded. Such a token is what a damaged price is written as and is illegal in
-// JSON, so a reader that prices the turn as unpriced rather than refusing the
-// run has to put something parseable where the token sat. This spelling is one
-// no writer stores — a real number reaches the reader as a json.Number — and it
-// is only ever allowed to stand in one of the two price members, so a hand-built
-// row cannot disguise damage as something else.
+// nonFiniteMarker is the stable spelling of a damaged bare NaN/Infinity price
+// in the accounting key. Decoding uses a separate marker tied to the raw input.
 const nonFiniteMarker = "ccmorph:not-json-number"
 
 // parsedReceipt is one row as both readers need it: the members they count, in
@@ -156,12 +151,7 @@ func strPtr(v any) *string {
 // and the reader decides what a row that is not one costs.
 func parseReceipt(raw []byte) parsedReceipt {
 	row, err := decodeReceiptObject(raw)
-	if err != nil {
-		return parsedReceipt{Reason: err.Error()}
-	}
-	p := parsedReceipt{ResponseID: row["response_id"], TurnID: row["turn_id"],
-		Requested: row["requested_model"], Served: row["served_model"],
-		Answered: row["response_model"], Task: row["task"], Attempt: row["attempt"]}
+	var p parsedReceipt
 
 	// The stamp is read before anything that can still fail: the range a run
 	// was asked for is a property of the receipt's instant, so even a row whose
@@ -172,6 +162,14 @@ func parseReceipt(raw []byte) parsedReceipt {
 			p.Stamp, p.HasStamp, p.StampRaw = ts, true, stamp
 		}
 	}
+
+	if err != nil {
+		p.Reason = err.Error()
+		return p
+	}
+	p.ResponseID, p.TurnID = row["response_id"], row["turn_id"]
+	p.Requested, p.Served, p.Answered = row["requested_model"], row["served_model"], row["response_model"]
+	p.Task, p.Attempt = row["task"], row["attempt"]
 
 	// The schema first: a row that does not say which shape it is cannot be read
 	// as any shape, and one from a future writer must not be counted by the
@@ -373,17 +371,23 @@ func (p *parsedReceipt) contentKey() string {
 }
 
 // decodeReceiptObject is the one decode: exactly one JSON object, numbers kept
-// as written, and a bare NaN/Infinity token standing in as nonFiniteMarker so a
-// damaged price reads as damage instead of refusing the parse.
+// as written. Bare NaN/Infinity is allowed only in surviving price fields.
 func decodeReceiptObject(raw []byte) (map[string]any, error) {
 	normalized := raw
-	replaced := false
+	var marker string
+	var replaced int
 	if !json.Valid(raw) {
-		normalized = paths.NonFiniteTo(raw, `"`+nonFiniteMarker+`"`)
+		// Tie the marker to the input so a stored string (even an escaped
+		// one) cannot impersonate a replacement in a surviving price slot.
+		sum := sha256.Sum256(raw)
+		marker = nonFiniteMarker + ":" + hex.EncodeToString(sum[:])
+		normalized = paths.NonFiniteTo(raw, `"`+marker+`"`)
 		if !json.Valid(normalized) {
 			return nil, errReceiptNotParseable
 		}
-		replaced = len(normalized) != len(raw)
+		// Count before decoding: a duplicate key can erase an illegal token
+		// from the decoded map but cannot erase it from the source bytes.
+		replaced = bytes.Count(normalized, []byte(marker))
 	}
 	dec := json.NewDecoder(bytes.NewReader(normalized))
 	dec.UseNumber()
@@ -398,52 +402,25 @@ func decodeReceiptObject(raw []byte) (map[string]any, error) {
 	if !ok {
 		return nil, errReceiptNotParseable
 	}
-	if replaced && strayMarkers(row) != allowedMarkers(row) {
-		// The row carried a bare token where no price sits. The writer only
-		// prices in `usage`, so a token in a count, a flag or a nested value is
-		// damage the whole row shares, not one member's.
-		return nil, errReceiptStrayNumber
+	if replaced > 0 && claimPriceMarkers(row, marker) != replaced {
+		// Return the object only so the caller can recover its timestamp
+		// for the cutoff. No accounting fields from this row are trusted.
+		return row, errReceiptStrayNumber
 	}
 	return row, nil
 }
 
-// strayMarkers counts every marker the row carries, in its members and in its
-// member names, so a token that stood where a key or a count sat is seen.
-func strayMarkers(v any) int {
-	switch t := v.(type) {
-	case map[string]any:
-		var n int
-		for name, member := range t {
-			if name == nonFiniteMarker {
-				n++
-			}
-			n += strayMarkers(member)
-		}
-		return n
-	case []any:
-		var n int
-		for _, member := range t {
-			n += strayMarkers(member)
-		}
-		return n
-	case string:
-		if t == nonFiniteMarker {
-			return 1
-		}
-	}
-	return 0
-}
-
-// allowedMarkers is the markers the two price members of the row's own usage are
-// allowed to carry: those two are a damaged price, which the reader reports.
-func allowedMarkers(row map[string]any) int {
+// claimPriceMarkers counts replacements that survived in either price slot.
+// Keep their accounting keys independent of the raw input's formatting.
+func claimPriceMarkers(row map[string]any, marker string) int {
 	usage, isMap := row["usage"].(map[string]any)
 	if !isMap {
 		return 0
 	}
 	var n int
 	for _, name := range [2]string{"cost", "estimated_cost"} {
-		if s, isStr := usage[name].(string); isStr && s == nonFiniteMarker {
+		if s, isStr := usage[name].(string); isStr && s == marker {
+			usage[name] = nonFiniteMarker
 			n++
 		}
 	}

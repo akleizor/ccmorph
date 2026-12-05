@@ -493,6 +493,30 @@ def test_a_receipt_with_no_complete_flag_is_named_and_never_publishes_alone_issu
     assert published(out) == ([json.loads(before)], files), "the prior export was replaced"
 
 
+@pytest.mark.parametrize("prefix", ['"bad":NaN,"bad":1,', '"usage":{"input_tokens":-Infinity},'])
+def test_issue_1214_overwritten_nonfinite_receipt_is_named_not_counted(tmp_path, monkeypatch, prefix):
+    monkeypatch.setenv("TZ", "UTC")
+    roots = {name: tmp_path / name for name in ("quota", "export")}
+    for root in roots.values():
+        day = root / "ccmorph" / "usage" / TODAY
+        write(day / "good.json", receipt("good", "t-good", 3))
+        write(day / "overwritten.json", "{" + prefix + json.dumps(receipt("bad", "t-bad", 7))[1:])
+
+    done, entry = quota(roots["quota"])
+    assert done.returncode == 0, done.stdout + done.stderr
+    assert (entry["spend"]["month_usd"], entry["spend"]["month_turns"],
+            entry["spend"]["unpriced_turns"]) == (3, 1, 0), entry
+
+    done = export(tmp_path, roots["export"])
+    assert done.returncode == 0, done.stdout + done.stderr
+    assert "1 receipt malformed, skipped" in done.stdout, done.stdout
+    assert done.stderr.count(
+        f"{TODAY}/overwritten.json: skipped, malformed receipt: a value no JSON writer stores"
+    ) == 1, done.stderr
+    rows, files = published(tmp_path / "out")
+    assert len(files) == 1 and [row["costUSD"] for row in rows] == [3.0], (files, rows)
+
+
 def test_a_malformed_archived_row_beside_a_live_twin_is_named_by_the_archive(tmp_path, monkeypatch):
     """The merge keys an archived row whose name a live overlay of another
     identity has taken under the store's distinguishing suffix — a key no writer

@@ -55,11 +55,43 @@ func TestParseReceiptNamesTheMemberThatIsNoReceipt(t *testing.T) {
 	}
 }
 
-// Even a damaged row keeps the instant it names: a run's range is a property
-// of that instant, applied to every outcome before anything is counted or
-// warned about — a row whose schema is broken and whose date lies outside the
-// window is not that run's to warn about, while a row no date places stands in
-// whatever range the walk was asked for.
+func TestParseReceiptRejectsOverwrittenNonFiniteTokens(t *testing.T) {
+	for _, tc := range []struct{ name, prefix string }{
+		{"top-level", `"bad":NaN,"bad":1,`},
+		{"usage object", `"usage":{"input_tokens":Infinity},`},
+		{"escaped usage object key", `"usage":{"input_tokens":-Infinity},`},
+		{"nested", `"bad":[{"v":-Infinity,"v":0}],`},
+		{"marker spoof", `"bad":NaN,"bad":1,`},
+		{"price key", ``},
+		{"two non-finite values at one price key", ``},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			raw := "{" + tc.prefix + goodRow[1:]
+			switch tc.name {
+			case "marker spoof":
+				raw = strings.Replace(raw, `"cost":1.5`, `"cost":"ccmorph:not-json-number"`, 1)
+			case "price key":
+				raw = strings.Replace(raw, `"cost":1.5`, `"cost":NaN,"cost":1.5`, 1)
+			case "two non-finite values at one price key":
+				raw = strings.Replace(raw, `"cost":1.5`, `"cost":NaN,"cost":Infinity`, 1)
+			}
+			if p := parseReceipt([]byte(raw)); p.Reason != reasonStrayNumber || !p.HasStamp {
+				t.Fatalf("read as %+v, want stray-number damage with its timestamp", p)
+			}
+		})
+	}
+
+	// Both surviving price fields may be damaged, while quoted text is untouched.
+	idless := strings.Replace(goodRow, `"response_id":"resp_1","turn_id":"turn_1",`, `"task":"NaN Infinity ccmorph:not-json-number",`, 1)
+	raw := strings.Replace(idless, `"cost":1.5`, `"cost":NaN,"estimated_cost":-Infinity`, 1)
+	p, spaced := parseReceipt([]byte(raw)), parseReceipt([]byte(raw+"\n"))
+	if p.Reason != "" || spaced.Reason != "" || !p.PriceDamaged() || p.Cost != nil || p.Estimate != nil || p.key() != spaced.key() {
+		t.Fatalf("damaged prices changed the row or its identity: %+v / %+v", p, spaced)
+	}
+}
+
+// Even a damaged row keeps the instant it names so an out-of-range row does
+// not count toward the export's damage or warnings.
 func TestParseReceiptDatesEvenAMalformedRow(t *testing.T) {
 	noSchema := strings.Replace(goodRow, `"schema":1,`, ``, 1)
 	if p := parseReceipt([]byte(noSchema)); p.Reason != reasonNoSchema ||
