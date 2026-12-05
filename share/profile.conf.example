@@ -30,7 +30,7 @@ api_key=REPLACE_ME
 # ── 2. Model choice — what answers ───────────────────────────────────────────
 # model                    saved default model
 # model_map                apikey: JSON object of wire model IDs to gateway IDs
-#                          e.g. {"claude-sonnet-5-5":"gpt-6.1-sol"}
+#                          e.g. {"claude-sonnet-5-5":"gateway-model-id"}
 #                          applied by this profile's adapter only; absent = unchanged
 #                          keys are wire model IDs, matched after the context suffix is
 #                          stripped; a [1m] key is refused at launch as unmatchable
@@ -46,7 +46,7 @@ model=claude-opus-5-5
 effort=medium
 
 # ── 3. Behaviour — other launch environment ──────────────────────────────────
-# monthly_budget_usd=<n>  positive number; Stark's spend cap, ccmorph keeps it unused
+# monthly_budget_usd=<n>  positive number; monthly spend target for quota reporting and router pacing, not a hard cap
 # private=1    run from a throwaway view: config and settings are linked in,
 #              transcripts, prompt history and session state are deleted on exit
 # usage_route=direct

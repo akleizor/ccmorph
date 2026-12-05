@@ -299,7 +299,10 @@ class ReadmeInstallTest(unittest.TestCase):
         the package's prefix, far from the profiles. The README names the path
         for each install route and the help page that prints this install's;
         each path is a file there, and `ccmorph help config` on a fresh install
-        names the template the install placed."""
+        names the template the install placed.
+        Issue #1218: that same template carried an internal person's name on
+        the monthly_budget_usd line; the final check pins the neutral wording
+        in both trees the installers ship from."""
         flat = re.sub(r"\s+", " ", README.read_text(encoding="utf-8"))
         for named in ("~/.config/ccmorph/profile.conf.example",
                       f"{BREW_LIBEXEC}share/profile.conf.example",
@@ -316,6 +319,21 @@ class ReadmeInstallTest(unittest.TestCase):
         self.assertEqual(len(named), 1, result.stdout)
         path = Path(re.sub(r"^~/", f"{self.home}/", named[0]))
         self.assertEqual(path.resolve(), installed.resolve(), result.stdout)
+        # The template describes monthly_budget_usd exactly once, in neutral
+        # terms: a monthly spend target for quota reporting and router pacing,
+        # not a cap named after anyone. The equality rules out a missing,
+        # duplicated, or active (uncommented) entry as well as stale wording;
+        # both install layouts read — the brew formula ships the source tree,
+        # the installer copies those same bytes into the config root.
+        budget_line = ("# monthly_budget_usd=<n>  positive number; monthly "
+                       "spend target for quota reporting and router pacing, "
+                       "not a hard cap")
+        for template in (ROOT / "share/profile.conf.example", path):
+            lines = template.read_text(encoding="utf-8").splitlines()
+            found = [line for line in lines
+                     if line.strip().lstrip("#").lstrip()
+                     .startswith("monthly_budget_usd=")]
+            self.assertEqual(found, [budget_line], f"{template}: {found}")
 
     def test_the_check_rejects_what_a_fresh_install_lacks(self):
         """The negative control: each way a README command can be missing is

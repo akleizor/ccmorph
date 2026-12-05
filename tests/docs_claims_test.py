@@ -489,3 +489,40 @@ def test_docs_claim_guard_checks_generic_update_ref_issue_1050(tmp_path, monkeyp
             with pytest.raises(AssertionError, match=diagnostic):
                 test_docs_never_promise_a_ref_install_completes_issue_1050()
         doc.write_text(original, encoding="utf-8")
+
+
+def test_shipped_templates_use_generic_names_issue_1218():
+    """#1218: the installed profile.conf.example — the file `ccmorph help
+    config` points newcomers to as the template listing every allowed key —
+    described monthly_budget_usd as "Stark's spend cap" and showed the
+    model_map example with one deployment's gateway alias. Both are internal
+    vocabulary in a file every installer ships (clone/one-liner copies share/
+    to the config root; the brew formula installs the source tree), and the
+    project keeps shipped material generic. The sweep walks every file under
+    share/, contents and relative paths, hidden and nested files included,
+    case-insensitively. It pins the neutral example mapping and proves the
+    sweep does not butcher real identifiers: openai/gpt-5.6-sol is an
+    upstream catalogue entry, not the template's sample alias, and stays."""
+    internal_name = re.compile(r"\bstark\b", re.IGNORECASE)
+
+    def looks_internal(text):
+        return bool(internal_name.search(text) or "gpt-6.1-sol" in text.lower())
+
+    hits = []
+    for f in sorted((ROOT / "share").rglob("*")):
+        if not f.is_file():
+            continue
+        rel = f.relative_to(ROOT).as_posix()
+        if looks_internal(rel):
+            hits.append(f"{rel} (path)")
+            continue
+        if looks_internal(f.read_text(encoding="utf-8")):
+            hits.append(rel)
+    assert hits == [], f"shipped share/ files carry internal vocabulary: {hits}"
+    example = (ROOT / "share/profile.conf.example").read_text(encoding="utf-8")
+    assert '{"claude-sonnet-5-5":"gateway-model-id"}' in example, (
+        "the model_map example must show a generic gateway ID, not a real "
+        "deployment's model alias")
+    catalogue = (ROOT / "share/model-catalogue.json").read_text(encoding="utf-8")
+    assert "openai/gpt-5.6-sol" in catalogue, (
+        "the sweep must preserve real upstream catalogue identifiers")
