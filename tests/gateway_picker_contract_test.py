@@ -493,7 +493,7 @@ def test_copied_lib_copies_source_not_the_checkouts_incidental_contents_issue_22
         assert (planted / 'daemon.fifo').is_fifo()
         with monkeypatch.context() as local:
             local.chdir(planted)
-            # Relative socket path stays within the macOS sockaddr limit (#715).
+            # Relative socket path stays within the macOS sockaddr limit.
             sock = None
             try:
                 try:
