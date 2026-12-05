@@ -353,6 +353,17 @@ def can_bind_loopback():
     return _LOOPBACK_BIND
 
 
+def store_month_start(instant):
+    """Quota's local first-of-month midnight, expressed as a UTC instant."""
+    time.tzset()
+    local = instant.astimezone()
+    wall = dt.datetime(local.year, local.month, 1, tzinfo=dt.timezone.utc)
+    # Match time.Date's UTC lookup and offset correction. At a skipped or
+    # repeated midnight, converting a naive datetime can choose another side.
+    guess = wall - wall.astimezone().utcoffset()
+    return wall - guess.astimezone().utcoffset()
+
+
 def store_month_first(instant):
     """The first UTC-named day quota's month reader opens at `instant`.
     quota/spend.go steps the month's start as a LOCAL midnight turned into an
@@ -367,10 +378,30 @@ def store_month_first(instant):
     Rereading first keeps the fixture and the binary on the same zone even
     when a test sets TZ after startup; tzset is Unix-only, and so is this
     suite (flock, mkfifo)."""
-    time.tzset()
-    local = instant.astimezone()
-    midnight = local.replace(day=1, hour=0, minute=0, second=0, microsecond=0)
-    return midnight.astimezone(dt.timezone.utc).date()
+    return store_month_start(instant).astimezone(dt.timezone.utc).date()
+
+
+def month_row_stamp(day_date, now, hour=9):
+    """The UTC stamp that keeps a fixture's row in the folder named `day_date`
+    inside quota's month window on every day the store_month_first guard
+    admits that folder (#1198). The guard models only the folder's name; the
+    reader also filters each row's stamp against the window, which opens at
+    store_month_start — so a hard-coded hour is blind to it: on the month's
+    first UTC-named day a +08 reader opens the window at 16:00Z, and the
+    09:00Z a fixture stamped stands before the very window that admitted the
+    folder, honestly reported as no turn. So derive: `hour`:00Z of the
+    folder's own UTC day when that already sits past the opening, else one
+    hour past the opening — strictly inside, and held within the folder's
+    day so the row still sits in a folder at or after its stamp's UTC day,
+    the invariant quota/spend.go relies on."""
+    start = store_month_start(now).astimezone(dt.timezone.utc)
+    stamp = (dt.datetime.combine(day_date, dt.time(), tzinfo=dt.timezone.utc)
+             + dt.timedelta(hours=hour))
+    if day_date == start.date() and stamp <= start:
+        stamp = min(start + dt.timedelta(hours=1),
+                    dt.datetime.combine(day_date, dt.time(23, 59, 59),
+                                        tzinfo=dt.timezone.utc))
+    return stamp
 
 
 # The compiled core (`make shim`): adapter, shim and helper verbs are its subcommands.

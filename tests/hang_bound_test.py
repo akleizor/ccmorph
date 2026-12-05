@@ -22,7 +22,8 @@ from pathlib import Path
 
 import pytest
 
-from support import CORE, HANG_TIMEOUT, store_month_first
+from support import (CORE, HANG_TIMEOUT, month_row_stamp, store_month_first,
+                     store_month_start)
 
 TESTS = Path(__file__).resolve().parent
 
@@ -791,9 +792,13 @@ def test_quota_never_waits_on_a_fifo_in_a_closed_day(tmp_path):
     day = day_date.strftime("%Y-%m-%d")
     folder = store / day
     folder.mkdir(parents=True)
+    # The row's stamp must sit inside quota's month window whenever the guard
+    # below admits this folder: derive it from the reader's month-start
+    # instant, never pin the hour.
+    row_stamp = month_row_stamp(day_date.date(), now).strftime("%Y-%m-%dT%H:%M:%SZ")
     (folder / "row.json").write_text(json.dumps({
         "schema": 1, "response_id": "r", "turn_id": "t",
-        "timestamp": f"{day}T09:00:00Z", "profile": "ledger", "complete": True,
+        "timestamp": row_stamp, "profile": "ledger", "complete": True,
         "usage": {"input_tokens": 10, "cost": 0.01}}))
     os.mkfifo(folder / "unusable.json", 0o600)
     env = {**os.environ, "XDG_STATE_HOME": str(tmp_path)}
@@ -812,6 +817,40 @@ def test_quota_never_waits_on_a_fifo_in_a_closed_day(tmp_path):
     assert not (store / f"{day}.jsonl").exists()
     with open(store / ".move.lock", "a+") as lock:
         fcntl.flock(lock.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)  # nobody still holds it
+
+
+@pytest.mark.parametrize("zone,instant,opening", [
+    ("Europe/Berlin", "2026-03-31T10:00:00Z", "2026-02-28T23:00:00Z"),
+    ("America/Santiago", "2026-09-30T03:00:00Z", "2026-09-01T04:00:00Z"),
+    ("Australia/Lord_Howe", "2026-10-31T06:00:00Z", "2026-09-30T13:30:00Z"),
+    ("America/Havana", "2001-04-04T17:00:00Z", "2001-04-01T04:00:00Z"),
+    ("Asia/Hong_Kong", "2026-12-03T16:58:00Z", "2026-11-30T16:00:00Z"),
+    ("UTC", "2026-12-04T00:58:00Z", "2026-12-01T00:00:00Z"),
+])
+def test_store_month_start_resolves_the_zone_offset_at_its_own_midnight(zone, instant, opening):
+    # Expected instants are Go time.Date's results, including Havana's skipped midnight.
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setenv("TZ", zone)
+        now = dt.datetime.fromisoformat(instant)
+        assert store_month_start(now) == dt.datetime.fromisoformat(opening)
+
+
+@pytest.mark.parametrize("zone,instant,days_from_first,expected", [
+    ("Asia/Hong_Kong", "2026-12-03T16:58:00Z", -1, "2026-11-29T09:00:00Z"),
+    ("Asia/Hong_Kong", "2026-12-03T16:58:00Z", 0, "2026-11-30T17:00:00Z"),
+    ("Asia/Hong_Kong", "2026-12-03T16:58:00Z", 1, "2026-12-01T09:00:00Z"),
+    ("Europe/Berlin", "2026-12-03T23:58:00Z", 0, "2026-11-30T23:59:59Z"),
+    ("UTC", "2026-12-04T00:58:00Z", 0, "2026-12-01T09:00:00Z"),
+])
+def test_quota_fixture_stamp_at_the_pinned_month_opening(zone, instant, days_from_first, expected):
+    # The HKT boundary inputs are also exercised through quota's JSON output.
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setenv("TZ", zone)
+        now = dt.datetime.fromisoformat(instant)
+        first = store_month_first(now)
+        assert first == (now - dt.timedelta(days=3)).date()
+        day = first + dt.timedelta(days=days_from_first)
+        assert month_row_stamp(day, now) == dt.datetime.fromisoformat(expected)
 
 
 @pytest.mark.skipif(not CORE.exists(), reason=f"{CORE} is not built: run `make shim` first")
