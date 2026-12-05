@@ -9,8 +9,8 @@ import (
 	"path/filepath"
 	"runtime"
 	"strconv"
-	"sync"
 	"strings"
+	"sync"
 	"syscall"
 	"testing"
 	"time"
@@ -319,6 +319,34 @@ func TestAdapterLine(t *testing.T) {
 				t.Fatalf("got %q %q, want %q %q", kind, msg, c.kind, c.msg)
 			}
 		})
+	}
+}
+
+func TestDoctorAnnouncesProcessTableBeforeReadingInBothModes(t *testing.T) {
+	orig := sysctlTable
+	t.Cleanup(func() { sysctlTable = orig })
+	for _, verbose := range []bool{false, true} {
+		notices := make(chan string, 1)
+		atRead := make(chan string, 1)
+		sysctlTable = func() (map[int]psRow, bool) {
+			select {
+			case msg := <-notices:
+				atRead <- msg
+			default:
+				atRead <- ""
+			}
+			return map[int]psRow{}, true
+		}
+		DoctorAdapter("demo", "", "", func(string) TranslatorNeed { return TranslatorNeed{} }, verbose,
+			func(msg string) { notices <- msg }, func(DoctorRow) {})
+		select {
+		case msg := <-atRead:
+			if !strings.Contains(msg, "looking for a running translator (this check takes up to about 1 second)") {
+				t.Errorf("verbose=%v: process-table reader started without its bounded notice: %q", verbose, msg)
+			}
+		case <-time.After(5 * time.Second):
+			t.Fatalf("verbose=%v: process-table read did not start", verbose)
+		}
 	}
 }
 

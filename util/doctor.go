@@ -247,9 +247,7 @@ func DoctorAdapter(name, model, listing string, need func(listing string) Transl
 	// One adapter line answers the reader's question — does this profile need a
 	// translator now, and can launch find one — or is left out when only a billed
 	// check could answer.
-	if verbose {
-		say("looking for a running translator (this check takes up to about 1 second)…")
-	}
+	say("looking for a running translator (this check takes up to about 1 second)…")
 	running := runningAdapter(name)
 	if kind, msg := adapterLine(name, model, listing, running, need(listing)); kind != "" {
 		fix := ""

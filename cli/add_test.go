@@ -6,7 +6,6 @@ import (
 	"os/exec"
 	"path/filepath"
 	"slices"
-	"strconv"
 	"strings"
 	"syscall"
 	"testing"
@@ -93,33 +92,6 @@ func TestAddWizardTierColumnsArePinnedByName(t *testing.T) {
 // sits under the 120 s hang bound the zsh suite shares.
 const handoffForwardDeadline = 60 * time.Second
 
-// startupIgnored reports whether this process was exec'd with the signal
-// already set to SIG_IGN — `nohup` does this to SIGHUP, and a gate wrapper
-// that survives terminal drops execs the suite the same way. Go honors that
-// startup choice over signal.Notify (a signal ignored at startup stays
-// ignored), so no handler is ever installed for it: the kernel drops every
-// send, and the forward this test drives can never arrive at any deadline.
-// The kernel writes the startup mask into /proc/self/status; hosts without it
-// answer not-ignored, and the test runs as it always has.
-func startupIgnored(sig syscall.Signal) bool {
-	status, err := os.ReadFile("/proc/self/status")
-	if err != nil {
-		return false
-	}
-	for _, line := range strings.Split(string(status), "\n") {
-		rest, ok := strings.CutPrefix(line, "SigIgn:")
-		if !ok {
-			continue
-		}
-		ign, err := strconv.ParseUint(strings.TrimSpace(rest), 16, 64)
-		if err != nil {
-			return false
-		}
-		return ign&(1<<(uint(sig)-1)) != 0
-	}
-	return false
-}
-
 // GH-649, GH-837: closing the terminal sends SIGHUP/SIGTERM to the whole
 // foreground process group, and Ctrl-C sends SIGINT. The sign-in child must be
 // the one that dies — the parent has to survive long enough to run the caller's
@@ -136,15 +108,6 @@ func startupIgnored(sig syscall.Signal) bool {
 func TestHandSignInSignalsReachTheChildNotTheParent(t *testing.T) {
 	for _, sig := range []syscall.Signal{syscall.SIGTERM, syscall.SIGHUP, syscall.SIGINT} {
 		t.Run(sig.String(), func(t *testing.T) {
-			if startupIgnored(sig) {
-				// The runner itself exec'd this process with the signal ignored
-				// (nohup does it for SIGHUP); the runtime keeps that choice
-				// through Notify, so this is a fact about the wrapper, not the
-				// handoff — the same refusal skips loudly here and runs in CI,
-				// where no wrapper silences the signals this contract needs.
-				t.Skipf("the runner started with %v ignored: the runtime keeps a "+
-					"startup-ignored signal ignored through Notify", sig)
-			}
 			cmd := exec.Command("sleep", "300")
 			if err := cmd.Start(); err != nil {
 				t.Fatal(err)

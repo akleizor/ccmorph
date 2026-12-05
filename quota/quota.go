@@ -76,16 +76,15 @@ func Main(argv []string, stdin io.Reader, stdout, stderr io.Writer) int {
 	// cannot send that request (no endpoint, no key to offer, an unparseable
 	// URL, or Anthropic's own base) is not counted.
 	requests := make([]*http.Request, len(lines))
+	unsupported := make([]bool, len(lines))
 	for i, f := range lines {
 		if f[1] == "gateway" {
-			requests[i] = probeRequest(f[2], f[4])
+			requests[i], unsupported[i] = probeRequest(f[2], f[4])
 		}
 	}
-	// The launcher says this line itself, before it reads a single credential,
-	// and says so with this flag: a keychain item that answers in thirty
-	// seconds is the same hang wearing a different hat, and the core first
-	// sees the lines after that read. Without the flag — a direct core run —
-	// the notice is the core's to say over the lines it was handed.
+	// The launcher can announce a credential lookup before this process starts,
+	// then count the gateways it resolved. The flag keeps that count from being
+	// printed twice; a direct core run says it over the rows it was handed.
 	if !announced && !jsonOut && len(lines) > 0 {
 		n := 0
 		for _, req := range requests {
@@ -120,6 +119,10 @@ func Main(argv []string, stdin io.Reader, stdout, stderr io.Writer) int {
 					// dead gateway's receipts stop answering as a healthy
 					// zero (#726).
 					e.Checked = <-checked
+				} else if unsupported[i] {
+					// Preserve the previous transport rejection without sending a request.
+					failed := false
+					e.Checked = &failed
 				}
 				e.Balance, e.Error = balance(client, f[2], f[4], e.Error)
 			}
@@ -251,19 +254,10 @@ const probeWait = 5 * time.Second
 // native key gets checked, #726), and a URL the report's own HTTP transport
 // can carry a request to — a parsed host is not enough, an ftp endpoint is
 // never "checked" by a GET. This is the whole counting rule for
-// CheckingNotice, and the quota launcher asks it of the conf as it stands on
-// disk before it reads a credential: the two places must say the same number
-// about the same lines, or the announcement lies (#1215 review).
+// CheckingNotice: the launcher and core count the same resolved inputs.
 func ProbeEligible(base, key string) bool {
-	if key == "" || base == "" || util.NativeBase(base) {
-		return false
-	}
-	u, err := url.Parse(base)
-	if err != nil || u.Host == "" || (u.Scheme != "http" && u.Scheme != "https") {
-		return false
-	}
-	_, err = http.NewRequest("GET", ctxwindow.APIURL(base, "/v1/models?limit=1"), nil)
-	return err == nil
+	req, _ := probeRequest(base, key)
+	return req != nil
 }
 
 // CheckingNotice is the line that names the wait before it starts: how many
@@ -281,23 +275,27 @@ func CheckingNotice(n int) string {
 	}
 }
 
-// probeRequest is the one reachability request a gateway line can send, built
-// the way endpointChecked sends it — same eligibility, URL and headers — but
-// not yet sent, and with no wait attached: Main builds these before starting
-// any worker so it can count the gateways it is about to ask, and the probe's
-// own wait context is applied when the probe starts. nil says the line is not
-// ProbeEligible.
-func probeRequest(base, key string) *http.Request {
-	if !ProbeEligible(base, key) {
-		return nil
+// probeRequest distinguishes no probe from a request the HTTP transport
+// would reject for its scheme. Keep that rejection as a local verdict, without
+// counting it or starting a worker for it. The probe deadline starts at send.
+func probeRequest(base, key string) (req *http.Request, unsupported bool) {
+	if key == "" || base == "" || util.NativeBase(base) {
+		return nil, false
 	}
-	req, err := http.NewRequest("GET", ctxwindow.APIURL(base, "/v1/models?limit=1"), nil)
+	u, err := url.Parse(base)
+	if err != nil || u.Host == "" {
+		return nil, false
+	}
+	req, err = http.NewRequest("GET", ctxwindow.APIURL(base, "/v1/models?limit=1"), nil)
 	if err != nil {
-		return nil
+		return nil, false
+	}
+	if req.URL.Scheme != "http" && req.URL.Scheme != "https" {
+		return nil, true
 	}
 	req.Header.Set("x-api-key", key)
 	req.Header.Set("Authorization", "Bearer "+key)
-	return req
+	return req, false
 }
 
 // endpointChecked asks the gateway's own endpoint whether it answers, the way

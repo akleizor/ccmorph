@@ -264,29 +264,15 @@ func (l *launcher) quota(args []string) int {
 		fmt.Println(noProfilesMsg)
 		return 0
 	}
-	// The wait this report stands in starts here, before the core sees a line:
-	// reading a profile's conf spends its credential too, and a keychain item
-	// that answers in thirty seconds is the same hang the cold probes were
-	// (#1215). Count only profiles the reader's schema accepts, using the
-	// core's own probe rule, but leave keychain references unresolved here.
-	// A credential that cannot be retrieved still gets its skip warning below.
-	// Pass --announced so the core does not repeat the notice.
-	announced := false
+	// Name the credential wait without guessing how many gateways will have
+	// usable keys. The real reader owns resolution and skip diagnostics.
 	if !asJSON {
-		asked, seen := 0, false
 		for _, n := range names {
-			f, ok := l.quotaRawConf(n)
-			if !ok {
-				continue
+			f, _ := profile.ReadUnresolved(l.dir, n, true, profile.Defaults(), func(string) {})
+			if strings.HasPrefix(f["api_key"], "keychain:") || strings.HasPrefix(f["token"], "keychain:") {
+				fmt.Fprintln(os.Stderr, "ccmorph: reading stored credentials…")
+				break
 			}
-			seen = true
-			if f["type"] == "apikey" && quota.ProbeEligible(f["base_url"], f["api_key"]) {
-				asked++
-			}
-		}
-		if seen {
-			fmt.Fprintln(os.Stderr, quota.CheckingNotice(asked))
-			announced = true
 		}
 	}
 	// A conf this report cannot carry is named before the report is made: the
@@ -298,14 +284,15 @@ func (l *launcher) quota(args []string) int {
 			say(l.skipNotice(n, err))
 		}
 	}
-	input := l.quotaInput(names)
+	input, gateways := l.quotaInputAndCount(names)
 	flags := []string{}
 	if asJSON {
 		flags = append(flags, "--json")
 	} else if isTTY(1) && os.Getenv("NO_COLOR") == "" && os.Getenv("TERM") != "dumb" {
 		flags = append(flags, "--color")
 	}
-	if announced {
+	if !asJSON && input != "" {
+		fmt.Fprintln(os.Stderr, quota.CheckingNotice(gateways))
 		flags = append(flags, "--announced")
 	}
 	cmd := exec.Command(filepath.Join(l.libexec, "ccmorph-core"), append([]string{"quota"}, flags...)...)
@@ -314,16 +301,16 @@ func (l *launcher) quota(args []string) int {
 	return runRC(cmd)
 }
 
-// quotaRawConf shares the real reader's schema without retrieving credentials.
-// The later read owns skip diagnostics and the fields sent to the core.
-func (l *launcher) quotaRawConf(name string) (map[string]string, bool) {
-	f, err := profile.ReadUnresolved(l.dir, name, true, profile.Defaults(), func(string) {})
-	return f, err == nil
-}
-
 // quotaInput is the quota core's stdin for these profiles: one line each, the
 // secret a read needs on stdin, never in argv.
 func (l *launcher) quotaInput(names []string) string {
+	input, _ := l.quotaInputAndCount(names)
+	return input
+}
+
+// quotaInputAndCount counts the eligible gateways as it writes their rows,
+// using the same resolved fields for both.
+func (l *launcher) quotaInputAndCount(names []string) (input string, gateways int) {
 	var in strings.Builder
 	row := func(f ...string) { in.WriteString(strings.Join(f, "\t") + "\n") }
 	for _, n := range names {
@@ -345,12 +332,15 @@ func (l *launcher) quotaInput(names []string) string {
 				row(n, "gateway", "", budget)
 			}
 		case "apikey":
+			if quota.ProbeEligible(f["base_url"], f["api_key"]) {
+				gateways++
+			}
 			row(n, "gateway", f["base_url"], budget, f["api_key"])
 		default:
 			row(n, "gateway", "", budget)
 		}
 	}
-	return in.String()
+	return in.String(), gateways
 }
 
 // authDirQuiet is `_ccm_provider_auth_dir 2>/dev/null`: no symlinked root or dir.

@@ -2204,6 +2204,8 @@ def test_doctor_progress_issue_1215(tmp_path):
     assert "OK gateway: reachable (HTTP 200); models: 1" in out
     assert out.splitlines()[-1] == "OK ready: start it with ccmorph run demo"
     assert err.count("ccmorph doctor: asking the gateway for its model list") == 1
+    assert ("ccmorph doctor: looking for a running translator "
+            "(this check takes up to about 1 second)…") in err, err
     assert proc.returncode == 0, out
 
     # Native API key: the key check names itself before the request leaves.

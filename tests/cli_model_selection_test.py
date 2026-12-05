@@ -89,11 +89,7 @@ class ModelSelection(unittest.TestCase):
         # tmp.cleanup, so this LIFO cleanup kills the stub's recorded pid first.
         self.addCleanup(fake_adapter.reap, self.state / 'libexec/ccmorph-core')
         path = f'{self.home}/bin:/usr/bin:/bin:{Path(shutil.which("zsh")).parent}'
-        # The launch's adapter-start keeps its readiness file under TMPDIR
-        # (util/adapterstart.go); a runner with a read-only /tmp and no temp dir
-        # named in the env loses every routed launch before the adapter starts.
         self.env = {'HOME': str(self.home), 'PATH': path, 'LANG': 'C.UTF-8',
-                    'TMPDIR': tempfile.gettempdir(),
                     'XDG_CONFIG_HOME': str(self.home / '.config'),
                     'CCMORPH_STATE_DIR': str(self.state), 'CCMORPH_LIB_DIR': str(self.state / 'lib')}
         # Native token profile (no routing) and a routed gateway with pinned windows.

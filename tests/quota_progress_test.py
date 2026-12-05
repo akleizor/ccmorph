@@ -97,9 +97,10 @@ def _wait_for(text_of, needle):
 class _RecordingGateway(http.server.BaseHTTPRequestHandler):
     """The stub endpoint, answering at once and recording each request's path
     and the key it arrived with — so a test can see a keychain reference came
-    through as the secret it names."""
+    through as the secret it names. Capture stderr at request entry too."""
 
     def do_GET(self):
+        self.server.notice_at_probe = self.server.stderr_path.read_text()
         with open(self.server.log, "a") as f:
             f.write(self.path + "|" + self.headers.get("x-api-key", "") + "\n")
         body = b'{"data":[]}'
@@ -304,10 +305,9 @@ def test_quota_announces_legacy_proxy_as_a_gateway_issue_1215(tmp_path):
 def test_quota_notice_precedes_the_credential_read_issue_1215(tmp_path):
     """A keychain item is a read too: the launcher resolves every profile's
     credential before the core sees a line, and a keychain that takes its time
-    holds the whole report the way a cold probe does. The count must be on
-    stderr while that read is still in flight — read off the conf as it lies
-    on disk, where a keychain:<ref> already says a credential is held — said
-    once, and the reference must still resolve into the probe."""
+    holds the whole report the way a cold probe does. Name that wait before
+    counting: the reference must still resolve before it can count as a
+    gateway credential, and the resolved key must reach exactly one probe."""
     env, state, store = quota_env(tmp_path)
     one_receipt(store)
     bindir = tmp_path / "bin"
@@ -330,19 +330,21 @@ def test_quota_notice_precedes_the_credential_read_issue_1215(tmp_path):
         (state / "gwa.conf").write_text(
             f"type=apikey\nbase_url={base}\napi_key=keychain:acct-1215\n")
         out_path, err_path = tmp_path / "quota.stdout", tmp_path / "quota.stderr"
+        server.stderr_path = err_path
         proc = subprocess.Popen([str(ROOT / "bin/ccmorph"), "quota"], env=env,
                                 stdout=open(out_path, "w"),
                                 stderr=open(err_path, "w"),
                                 stdin=subprocess.DEVNULL, start_new_session=True)
         try:
             assert wait_until(started.exists, HANG_TIMEOUT), "the credential read never started"
-            _wait_for(lambda: _stream_text(err_path), NOTICE_ONE + "\n")
+            _wait_for(lambda: _stream_text(err_path), "ccmorph: reading stored credentials…\n")
             # The stub has not printed the secret yet — the notice is older
             # than the credential read that guards the whole report, and
             # nothing has left the machine.
             assert not done.exists(), "the credential read answered before the notice was checked"
             assert not Path(server.log).exists(), "a request left before the credential answered"
             err_now = _stream_text(err_path)
+            assert "ccmorph: checking" not in err_now, err_now
             assert "sk-held" not in err_now and "acct-1215" not in err_now, err_now
         finally:
             release.touch()
@@ -354,6 +356,9 @@ def test_quota_notice_precedes_the_credential_read_issue_1215(tmp_path):
         assert proc.returncode == 0, _stream_text(err_path)
         err = _stream_text(err_path)
         assert err.count("ccmorph: checking") == 1, err
+        assert NOTICE_ONE in err, err
+        assert server.notice_at_probe.splitlines() == [
+            "ccmorph: reading stored credentials…", NOTICE_ONE], server.notice_at_probe
         log = Path(server.log).read_text().splitlines()
         assert len(log) == 1 and log[0].startswith("/v1/models"), log
         assert log[0].split("|")[1] == "sk-held-1215", \
@@ -364,6 +369,64 @@ def test_quota_notice_precedes_the_credential_read_issue_1215(tmp_path):
         release.touch()
         server.shutdown()
         server.server_close()
+
+
+@pytest.mark.parametrize("case", ["only-failed", "mixed-failed", "mixed-empty", "json"])
+def test_quota_counts_only_resolved_credentials_issue_1215(tmp_path, case):
+    env, state, store = quota_env(tmp_path)
+    one_receipt(store)
+    bindir = tmp_path / "bin"
+    bindir.mkdir()
+    security = bindir / "security"
+    security.write_text("#!/bin/sh\nexit " + ("0" if case == "mixed-empty" else "1") + "\n")
+    security.chmod(0o755)
+    env["PATH"] = f"{bindir}:{env['PATH']}"
+    gateway(state, "broken", DEAD, key="keychain:" + "unavailable-1215")
+    if case.startswith("mixed"):
+        gateway(state, "gwa", DEAD)
+    result = run_quota(env, tmp_path / "run", *(("--json",) if case == "json" else ()))
+    err, out = _stream_text(result.err_path), _stream_text(result.out_path)
+    assert result.returncode == 0, err
+    if case != "mixed-empty":
+        assert "skipping invalid profile 'broken'" in err, err
+    counts = [line for line in err.splitlines() if line.startswith("ccmorph: checking")]
+    assert counts == ([NOTICE_ONE] if case.startswith("mixed") else []), err
+    if case == "json":
+        assert json.loads(out)["profiles"] == [], out
+        assert "reading stored credentials" not in err, err
+    else:
+        assert err.splitlines()[0] == "ccmorph: reading stored credentials…", err
+        assert "unavailable-1215" not in err and DEAD not in err, err
+    if case == "only-failed":
+        assert out.strip() == "No profiles.", out
+    if case.startswith("mixed"):
+        assert "gwa" in out, out
+        assert ("broken" in out) == (case == "mixed-empty"), out
+
+
+@pytest.mark.parametrize("base, checked", [
+    ("ftp://127.0.0.1:1", False),
+    ("ws://127.0.0.1:1", False),
+    ("//127.0.0.1:1", None),
+    (DEAD, False),
+])
+def test_quota_preserves_unsendable_endpoint_verdict_issue_1215(tmp_path, base, checked):
+    env, state, store = quota_env(tmp_path)
+    one_receipt(store)
+    gateway(state, "gwa", base)
+    result = run_quota(env, tmp_path / "text")
+    err, out = _stream_text(result.err_path), _stream_text(result.out_path)
+    assert result.returncode == 0, err
+    assert err.splitlines() == [NOTICE_ONE if base == DEAD else NOTICE_ALL], err
+    assert ("check it: ccmorph doctor gwa" in out) == (checked is False), out
+    result = run_quota(env, tmp_path / "json", "--json")
+    assert result.returncode == 0, _stream_text(result.err_path)
+    assert _stream_text(result.err_path) == ""
+    row, = json.loads(_stream_text(result.out_path))["profiles"]
+    if checked is None:
+        assert "checked" not in row, row
+    else:
+        assert row["checked"] is checked, row
 
 
 def test_quota_exit_codes_issue_1215(tmp_path):
