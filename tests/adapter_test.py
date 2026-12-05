@@ -8,6 +8,7 @@ behaviour rather than a vendor's.
 
 from __future__ import annotations
 
+import errno
 import io
 import json
 import os
@@ -344,6 +345,61 @@ def listener_outside_the_ephemeral_pool(addr: str) -> tuple[socket.socket, int]:
             continue
         return other, p
     raise RuntimeError(f"no port below the ephemeral ranges is free on {addr}")
+
+
+def second_ipv4_address() -> str | None:
+    """Find a local address distinct from the endpoint's 127.0.0.1."""
+    try:
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as finder:
+            finder.connect(('10.255.255.255', 1))  # route lookup; sends nothing
+            lan = finder.getsockname()[0]
+    except OSError as err:
+        if err.errno not in (errno.ENETUNREACH, errno.EHOSTUNREACH, errno.EADDRNOTAVAIL,
+                             errno.EPERM, errno.EACCES):
+            raise
+        lan = '0.0.0.0'
+    if lan not in ('0.0.0.0', '127.0.0.1'):
+        return lan
+    # Loopback-only Linux still has distinct addresses on the 127/8 route.
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as probe:
+        try:
+            probe.bind(('127.0.0.2', 0))
+        except OSError as err:
+            if err.errno not in (errno.EADDRNOTAVAIL, errno.EPERM, errno.EACCES):
+                raise
+            return None
+    return '127.0.0.2'
+
+
+@pytest.mark.parametrize(('route_error', 'bind_error', 'expected'), [
+    (None, None, '192.0.2.25'),
+    (errno.ENETUNREACH, None, '127.0.0.2'),
+    (errno.EPERM, errno.EADDRNOTAVAIL, None),
+    (errno.EMFILE, None, errno.EMFILE),
+    (errno.ENETUNREACH, errno.ENOBUFS, errno.ENOBUFS),
+])
+def test_second_ipv4_address_falls_back_only_for_an_unavailable_route(route_error, bind_error, expected):
+    finder, probe = mock.MagicMock(), mock.MagicMock()
+    finder.__enter__.return_value = finder
+    probe.__enter__.return_value = probe
+    finder.getsockname.return_value = ('192.0.2.25', 0)
+    if route_error is not None:
+        finder.connect.side_effect = OSError(route_error, 'route probe')
+    if bind_error is not None:
+        probe.bind.side_effect = OSError(bind_error, 'alternate address probe')
+    with mock.patch.object(socket, 'socket', side_effect=[finder, probe]):
+        if isinstance(expected, int):
+            with pytest.raises(OSError) as caught:
+                second_ipv4_address()
+            assert caught.value.errno == expected
+        else:
+            assert second_ipv4_address() == expected
+    finder.__exit__.assert_called_once()
+    if route_error in (errno.EPERM, errno.ENETUNREACH):
+        probe.bind.assert_called_once_with(('127.0.0.2', 0))
+        probe.__exit__.assert_called_once()
+    else:
+        probe.bind.assert_not_called()
 
 
 @needs_loopback  # the stub gateway is a real listener: #611
@@ -1465,13 +1521,8 @@ class AdapterTest(unittest.TestCase):
         # Linux a wildcard bind probe conflicts with such a listener even
         # though the loopback endpoint is free; the occupancy check asks the
         # endpoint address directly instead.
-        finder = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-        try:
-            finder.connect(("10.255.255.255", 1))   # picks the route; sends nothing
-            lan = finder.getsockname()[0]
-        finally:
-            finder.close()
-        if lan in ("0.0.0.0", "127.0.0.1"):
+        lan = second_ipv4_address()
+        if lan is None:
             self.skipTest("no second address on this machine")
         other, p = listener_outside_the_ephemeral_pool(lan)
         other.listen(8)
