@@ -744,11 +744,9 @@ func (l *launcher) doctor(name string, verbose bool) int {
 	// Run's model stops, asked of the listing above (#862). They come before
 	// the adapter row because a launch stops at the picker before any adapter
 	// starts: the model repair, not a translator install, is the first stop the
-	// verdict names. The no-model note promises a terminal picker, so it is
-	// printed only when the listing leaves a row to pick. A listing that leaves
-	// none, with no model saved, stops every terminal launch at the picker, and
-	// one without a terminal too unless a model is cached: doctor's verdict is
-	// for the person who types ccmorph run, so it fails either way (#862).
+	// verdict names. Without a saved model, an empty chat catalogue fails even in a terminal.
+	// With a pickable model but no saved default or known format, readiness
+	// depends on whether plain run can ask for the missing choice.
 	if typ == "apikey" && !util.NativeBase(base) && listing != "" {
 		_, pickable := util.GwModels(conf, true, listing)
 		switch {
@@ -757,7 +755,13 @@ func (l *launcher) doctor(name string, verbose bool) int {
 		case savedModel == "" && util.NoModelToPick(conf, listing):
 			report("FAIL", "model: "+util.NoUsableModel(name), util.NoUsableModelFix(name))
 		case savedModel == "" && !need(listing).Known && pickable:
-			report("INFO", "model: none saved; in a terminal, ccmorph run asks which model first, and without one it stops: "+util.NoModelReason(name))
+			if launchModelPickerHasTerminal() {
+				report("INFO", "model: none saved; in a terminal, ccmorph run asks which model first, and without one it stops: "+util.NoModelReason(name))
+			} else {
+				// No terminal to ask: run stops on exactly this reason. The
+				// repair is the save command, never a pick doctor makes itself.
+				report("FAIL", "model: "+util.NoModelReason(name), util.NoUsableModelFix(name))
+			}
 		}
 	}
 	for _, r := range rows {

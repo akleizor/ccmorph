@@ -178,6 +178,9 @@ func TestDoctorFailsWhenExcludedModelsLeaveNoModelIssue862(t *testing.T) {
 	})
 	t.Run("one model left", func(t *testing.T) {
 		state, profiles, _, _ := gw862(t, "\nexcluded_models=model-a\n", "")
+		// The picker can ask (both terminals), so the one served model is a
+		// choice run will offer — doctor stays ready.
+		doctorTTY(t, true, true)
 		out, rc := doctorOutput(t, &launcher{dir: state, profileDirs: profiles}, "gw862")
 		if strings.Contains(out, "FAIL model:") {
 			t.Fatalf("one model left is startable (the picker offers it):\n%s", out)
@@ -208,17 +211,72 @@ func exclusionsRefusal(state string) string {
 	return util.ExclusionsRefusal("gw862", filepath.Join(state, "gw862.conf"))
 }
 
-// GH-862: a gateway profile with no saved model and no known protocol stays
-// ready — from a terminal, run asks first — but says so, in the adapter's own
-// refusal sentence.
+// doctorTTY pins doctor's terminal probes for one test: stdin and stderr answer
+// as given, stdout is never a terminal (doctorOutput captures it). The picker's
+// guard reads exactly stdin and stderr, so this is the whole launch answer
+// predicate. No subtest runs parallel, so the package var is safe to swap.
+func doctorTTY(t *testing.T, stdin, stderr bool) {
+	t.Helper()
+	old := isTTY
+	isTTY = func(fd int) bool {
+		switch fd {
+		case 0:
+			return stdin
+		case 2:
+			return stderr
+		default:
+			return false
+		}
+	}
+	t.Cleanup(func() { isTTY = old })
+}
+
+// A gateway profile with no saved model and no known protocol
+// is ready only where a terminal can ask: doctor says run will pick, and stays
+// ready, when stdin and stderr are terminals; without both, run refuses to
+// start, and doctor's verdict must fail with the one save command instead.
 func TestDoctorNotesAGatewayWithNoSavedModelIssue862(t *testing.T) {
-	t.Run("plain listing", func(t *testing.T) {
+	for _, tc := range []struct {
+		name          string
+		stdin, stderr bool
+	}{
+		{"neither terminal", false, false},
+		{"stdin only", true, false},
+		{"stderr only", false, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			state, profiles, _, _ := gw862(t, "", "")
+			doctorTTY(t, tc.stdin, tc.stderr)
+			conf := filepath.Join(state, "gw862.conf")
+			before := readBack(t, conf)
+			out, rc := doctorOutput(t, &launcher{dir: state, profileDirs: profiles}, "gw862")
+			if !strings.Contains(out, "OK gateway: reachable (HTTP 200)") {
+				t.Fatalf("doctor did not report gateway reachability:\n%s", out)
+			}
+			if readBack(t, conf) != before || paths.Exists(filepath.Join(profiles, ".adapter-cache")) {
+				t.Fatal("doctor changed the profile or wrote a classification cache")
+			}
+			want := "FAIL model: " + util.NoModelReason("gw862")
+			if !strings.Contains(out, want+"\n") {
+				t.Fatalf("doctor did not fail the headless no-model launch\nwant: %s\ngot:\n%s", want, out)
+			}
+			end := "FAIL not ready: " + util.NoUsableModelFix("gw862")
+			if !strings.HasSuffix(strings.TrimSpace(out), end) || rc != 1 {
+				t.Fatalf("want rc 1 ending %q, got rc %d:\n%s", end, rc, out)
+			}
+			if strings.Contains(out, "OK ready") {
+				t.Fatalf("doctor green-lit a launch run refuses:\n%s", out)
+			}
+		})
+	}
+	t.Run("both terminals", func(t *testing.T) {
 		state, profiles, _, _ := gw862(t, "", "")
+		doctorTTY(t, true, true)
 		out, rc := doctorOutput(t, &launcher{dir: state, profileDirs: profiles}, "gw862")
 		want := "INFO model: none saved; in a terminal, ccmorph run asks which model first, and without one it stops: " +
 			util.NoModelReason("gw862")
 		if !strings.Contains(out, want+"\n") {
-			t.Fatalf("doctor did not note the stop\nwant: %s\ngot:\n%s", want, out)
+			t.Fatalf("doctor did not note the picker\nwant: %s\ngot:\n%s", want, out)
 		}
 		if end := "OK ready: start it with ccmorph run gw862"; !strings.HasSuffix(strings.TrimSpace(out), end) || rc != 0 {
 			t.Fatalf("want rc 0 ending %q, got rc %d:\n%s", end, rc, out)
@@ -226,14 +284,19 @@ func TestDoctorNotesAGatewayWithNoSavedModelIssue862(t *testing.T) {
 	})
 	t.Run("the listing declares a protocol", func(t *testing.T) {
 		state, profiles, _, _ := gw862(t, "", "")
+		doctorTTY(t, false, false)
 		t.Setenv("LISTING", `{"data":[{"id":"model-a","supported_endpoints":["/v1/messages"]},{"id":"model-b"}]}`)
-		out, _ := doctorOutput(t, &launcher{dir: state, profileDirs: profiles}, "gw862")
+		out, rc := doctorOutput(t, &launcher{dir: state, profileDirs: profiles}, "gw862")
 		if strings.Contains(out, "INFO model:") {
 			t.Fatalf("a declared protocol decides the first launch:\n%s", out)
+		}
+		if end := "OK ready: start it with ccmorph run gw862"; !strings.HasSuffix(strings.TrimSpace(out), end) || rc != 0 {
+			t.Fatalf("want rc 0 ending %q, got rc %d:\n%s", end, rc, out)
 		}
 	})
 	t.Run("the adapter cache knows a model", func(t *testing.T) {
 		state, profiles, _, _ := gw862(t, "", "")
+		doctorTTY(t, false, false)
 		sum := sha256.Sum256([]byte("https://gw.test"))
 		dir := filepath.Join(profiles, ".adapter-cache")
 		if err := os.MkdirAll(dir, 0o700); err != nil {
@@ -244,20 +307,28 @@ func TestDoctorNotesAGatewayWithNoSavedModelIssue862(t *testing.T) {
 		if err := os.WriteFile(filepath.Join(dir, hex.EncodeToString(sum[:])[:16]+".json"), []byte(cache), 0o600); err != nil {
 			t.Fatal(err)
 		}
-		out, _ := doctorOutput(t, &launcher{dir: state, profileDirs: profiles}, "gw862")
+		out, rc := doctorOutput(t, &launcher{dir: state, profileDirs: profiles}, "gw862")
 		if strings.Contains(out, "INFO model:") {
 			t.Fatalf("a cached protocol decides the first launch:\n%s", out)
+		}
+		if end := "OK ready: start it with ccmorph run gw862"; !strings.HasSuffix(strings.TrimSpace(out), end) || rc != 0 {
+			t.Fatalf("want rc 0 ending %q, got rc %d:\n%s", end, rc, out)
 		}
 	})
 	t.Run("a saved model", func(t *testing.T) {
 		state, profiles, _, _ := gw862(t, "\nmodel=model-a\n", "")
-		out, _ := doctorOutput(t, &launcher{dir: state, profileDirs: profiles}, "gw862")
+		doctorTTY(t, false, false)
+		out, rc := doctorOutput(t, &launcher{dir: state, profileDirs: profiles}, "gw862")
 		if strings.Contains(out, "INFO model:") {
 			t.Fatalf("a saved model is not the no-model case:\n%s", out)
+		}
+		if end := "OK ready: start it with ccmorph run gw862"; !strings.HasSuffix(strings.TrimSpace(out), end) || rc != 0 {
+			t.Fatalf("want rc 0 ending %q, got rc %d:\n%s", end, rc, out)
 		}
 	})
 	t.Run("a body that is not a listing", func(t *testing.T) {
 		state, profiles, _, _ := gw862(t, "", "")
+		doctorTTY(t, false, false)
 		t.Setenv("LISTING", `{"error":"x"}`)
 		out, rc := doctorOutput(t, &launcher{dir: state, profileDirs: profiles}, "gw862")
 		if strings.Contains(out, "INFO model:") {

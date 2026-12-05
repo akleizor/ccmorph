@@ -145,6 +145,13 @@ type launchPlan struct {
 	penv      []string // the profile's launch env
 }
 
+// launchModelPickerHasTerminal is whether a plain launch can open the automatic
+// model picker a missing model needs. The picker reads its choice from stdin and
+// draws on stderr, so both must be terminals; stdout is not consulted — a
+// redirected stdout keeps the picker working. Doctor's verdict asks this same
+// question, so its answer cannot drift from run's.
+func launchModelPickerHasTerminal() bool { return isTTY(0) && isTTY(2) }
+
 // resolveLaunch is the pre-flight half of one pass: it walks argv, settles the
 // profile, model and effort, and probes the route's key. A nil plan ends the pass
 // with rc; otherwise runLaunch consumes it.
@@ -330,7 +337,7 @@ func (l *launcher) resolveLaunch(name string, interactive, native bool, argv []s
 	if needsAdapter && explicit == "" && defaultModel != "" && l.unmappedTier(name, defaultModel) != "" {
 		unserved = defaultModel
 	}
-	if needsAdapter && askMissing && !subcommand && explicit == "" && (defaultModel == "" || unserved != "") && reachWhy == "" && !keyRefused && isTTY(0) && isTTY(2) {
+	if needsAdapter && askMissing && !subcommand && explicit == "" && (defaultModel == "" || unserved != "") && reachWhy == "" && !keyRefused && launchModelPickerHasTerminal() {
 		if unserved != "" {
 			l.err(util.UnservedTier(name, modelid.TierWord(unserved), l.modelOrigin(name), nil))
 		}
