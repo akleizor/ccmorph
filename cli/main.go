@@ -811,25 +811,23 @@ func (l *launcher) uninstallGate(installer string, env []string) int {
 	}
 	cmd := exec.Command("sh", installer, "--uninstall")
 	cmd.Env, cmd.Stdin, cmd.Stdout, cmd.Stderr = env, os.Stdin, os.Stdout, os.Stderr
-	if code := exitCode(cmd.Run()); code != 0 {
-		return code
-	}
-	// A child that exits 0 is not proof the link went: only an absent command
-	// after the installer ran is. Leaving a newer command in place is never a
-	// reason to overwrite it with a relink.
+	code := exitCode(cmd.Run())
+	// Only an absent command after the installer ran proves removal. The
+	// installer can remove the command and then fail on the location record;
+	// print recovery in that case without masking the failure status.
 	if commandPresent && !paths.Lexists(command) {
 		if restoreTarget != "" {
 			if target, err := os.Stat(restoreTarget); err == nil &&
 				target.Mode().IsRegular() && target.Mode()&0o111 != 0 {
 				fmt.Println("To put the command back, run:")
 				fmt.Println("  ln -s " + shQuote(restoreTarget) + " " + shQuote(command))
-				return 0
+				return code
 			}
 		}
 		fmt.Println("To put the command back, run the one-line install:")
 		fmt.Println("  " + oneLineInstall)
 	}
-	return 0
+	return code
 }
 
 var (

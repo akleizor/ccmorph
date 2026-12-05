@@ -3175,6 +3175,51 @@ class InstalledUninstallTest(unittest.TestCase):
         self.assertTrue(version.stdout.startswith('ccmorph '), version.stdout)
         self.assertTrue((xdg / 'ccmorph/work.conf').is_file())
 
+    def test_uninstall_restore_survives_partial_installer_failure_issue_1207(self):
+        for legacy_command in (False, True):
+            with self.subTest(legacy_command=legacy_command):
+                env = self.install(home=self.tmp / f'partial-{legacy_command}')
+                state = self.seed(env)
+                cmd = self.command(env)
+                target = os.readlink(cmd)
+                if legacy_command:
+                    cmd.unlink()
+                    shutil.copy2(target, cmd)
+                    env['CCMORPH_LIB_DIR'] = str(state / 'lib')
+                record = cmd.parent / '.ccmorph-libdir'
+                record.write_text(str(state / 'lib') + '\n')
+                record_before = record.read_bytes()
+                kept = self.kept_files(env)
+                installer = state / 'install.sh'
+                # Model rm removing the command but failing on the record.
+                installer.write_text('#!/bin/sh\nrm -f "$HOME/.local/bin/ccmorph"\nexit 3\n')
+                installer.chmod(0o755)
+                result = subprocess.run([str(cmd), 'uninstall'], env=env, input='y',
+                                        capture_output=True, text=True, timeout=HANG_TIMEOUT)
+                self.assertEqual(result.returncode, 3, result.stdout + result.stderr)
+                self.assertFalse(os.path.lexists(cmd))
+                self.assertEqual(record.read_bytes(), record_before)
+                self.assertEqual(self.kept_files(env), kept)
+
+                restore = [line.strip() for line in result.stdout.splitlines()
+                           if line.strip().startswith(('ln -s ', 'sh -c '))]
+                if legacy_command:
+                    self.assertEqual(restore, [
+                        'sh -c "$(curl -fsSL https://github.com/akleizor/ccmorph/releases/'
+                        'latest/download/install.sh)"'], result.stdout)
+                else:
+                    self.assertEqual(restore, ['ln -s ' + target + ' ' + str(cmd)], result.stdout)
+                    linked = subprocess.run(['sh', '-c', restore[0]], env=env, capture_output=True,
+                                            text=True, timeout=HANG_TIMEOUT)
+                    self.assertEqual(linked.returncode, 0, linked.stderr)
+                    self.assertEqual(os.readlink(cmd), target)
+                    version = subprocess.run([str(cmd), '--version'], env=env, capture_output=True,
+                                             text=True, timeout=HANG_TIMEOUT)
+                    self.assertEqual(version.returncode, 0, version.stderr)
+                    self.assertTrue(version.stdout.startswith('ccmorph '), version.stdout)
+                    self.assertEqual(record.read_bytes(), record_before)
+                    self.assertEqual(self.kept_files(env), kept)
+
     def test_uninstall_falls_back_and_never_prints_a_false_restore_issue_1207(self):
         # Legacy wiring: a regular command, so no safe symlink target exists to
         # restore. CCMORPH_LIB_DIR is how such a command was run.
