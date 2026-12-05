@@ -711,18 +711,23 @@ def test_the_response_identity_key_is_spelled_once():
 
 
 # The ccusage export (`ccmorph-core usage-export`, quota/export.go) counts a
-# receipt the way quota's month read does. Its two halves of that rule are
-# util.ResponseKey (which response a row is) and quota's priceOf (billed,
-# estimated or unpriced). This guard fails when either reader stops calling the
-# one definition, which is how a second copy of the rule starts: a reader that
-# prices or keys a row its own way, and the two totals drift apart.
+# receipt the way quota's month read does: their whole shared rule — whether
+# bytes are a receipt, which response a row is (util.ResponseKey, or the row's
+# own accounting when it carries no usable id), and whether the turn is billed,
+# estimated or unpriced (priceOf) — sits behind quota/receipt.go's one
+# parseReceipt. This guard fails when either reader stops calling the parser or
+# priceOf, which is how a second verdict starts: quota counting a row the
+# export refuses, or the export swallowing a row quota billed.
 RECEIPT_READERS = [ROOT / "quota" / "spend.go", ROOT / "quota" / "export.go"]
+# One reader deciding a receipt for itself again begins by privately decoding
+# a row, so the names of such decoders are banned outright.
+RECEIPT_OLD_DECODE = re.compile(r"\bfunc (?:readExportRow|convertReceipt)\(")
 
 
 def test_quota_and_the_export_count_a_receipt_by_one_rule():
     for path in RECEIPT_READERS:
         text = path.read_text()
-        for shared in ("util.ResponseKey(", "priceOf("):
+        for shared in ("parseReceipt(", "priceOf("):
             assert shared in text, (
                 f"{path.relative_to(ROOT)} no longer counts through {shared[:-1]}: "
                 "a second copy of the receipt-counting rule is the way quota and "
@@ -732,6 +737,11 @@ def test_quota_and_the_export_count_a_receipt_by_one_rule():
         "quota/export.go prices a receipt by its own cost bound; priceOf owns it")
     # The export reads the store through the one reader the report and quota use.
     assert "shim.ReadUsageReceipts(" in export, "the export walks the store its own way"
+    offenders = [str(p.relative_to(ROOT)) for p in go_sources()
+                 if RECEIPT_OLD_DECODE.search(p.read_text())]
+    assert not offenders, (
+        "the per-file receipt decode #1214 removed is hand-written again "
+        f"(both readers parse through quota/receipt.go): {'; '.join(offenders)}")
 
 
 # #521: the write-temp-then-rename dance — a temp in the target's own
@@ -1217,3 +1227,4 @@ def test_a_planted_transcript_model_scan_fails_the_guard_issue_1147(tmp_path, mo
     monkeypatch.setattr(sys.modules[__name__], "ROOT", repo)
     with pytest.raises(AssertionError, match=r"router/hook\.go:\d+"):
         test_a_transcripts_model_is_scanned_only_through_util_issue_1147()
+

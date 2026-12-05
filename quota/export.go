@@ -9,7 +9,6 @@ import (
 	"fmt"
 	"io"
 	"io/fs"
-	"math"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -22,23 +21,23 @@ import (
 
 	"github.com/akleizor/ccmorph/ordjson"
 	"github.com/akleizor/ccmorph/shim"
-	"github.com/akleizor/ccmorph/util"
 	"github.com/akleizor/ccmorph/util/argparse"
-	"github.com/akleizor/ccmorph/util/modelid"
 	"github.com/akleizor/ccmorph/util/paths"
 )
 
 // The metadata-only ccusage export: `ccmorph-core usage-export`, which
 // share/usage-export runs. It reads the receipt store through shim's reader,
-// the one quota's month read and the report use, and counts a response by
-// util.ResponseKey and prices it by priceOf, the rules quota counts with, so a
-// turn is one turn in every reader.
+// the one quota's month read and the report use, and reads each row through
+// parseReceipt and prices it by priceOf — the rules quota counts with — so a
+// turn is one turn, billed, estimated or unpriced, in every reader (#1214).
 //
-// Where the export is stricter than quota: a complete receipt that is not
-// schema 1 or carries no response id, a stamp with no zone, a missing model or
-// a bad token count refuses the whole export, naming the receipt, where quota
-// skips or counts such a row by its content. A reader of money fails loudly on
-// a row it cannot place; a status line skips it.
+// Where a damaged row leaves the export: a row the shared parse refuses is
+// named on stderr with the reason the parse gave, counted as malformed, and
+// skipped — one damaged file stops neither the store's report nor a single
+// day of it. A damaged price is counted unpriced and warned about beside its
+// file's name, the same reading quota gives. Only unreadable input, an output
+// this run may not write, and damage that leaves nothing to export fail the
+// run; the last writes nothing and leaves the export already there whole.
 
 const exportHelp = `Export metadata-only ccmorph receipts for ccusage, one project per profile.
 
@@ -55,6 +54,11 @@ A turn the gateway billed carries that cost; a turn the shim priced itself carri
 usage.estimated_cost, a models.dev list price without context tiers, and is marked
 costSource "estimate"; ccusage prices every other turn at its list price (a model
 ccusage has no price for shows as missingPricing there). Days are local-time days.
+A row that is not a receipt (no schema 1, no complete flag, a stamp with no zone, a
+count that is no count) is named on stderr with its reason, skipped and counted apart
+from every other skip; the valid turns still export. Receipt damage alone exits 0 when
+at least one turn is published, and exits 1 when it leaves nothing to export: such a
+run writes nothing and leaves the export already there untouched.
 Omit --since for a complete historical export: each run is a snapshot of its range, so an
 owned daily file no receipt supports any more is removed, while earlier days and other
 files stay; the receipts themselves are never touched. No transcript or credential is read.
@@ -92,12 +96,18 @@ func (e *exportFault) Error() string { return e.msg }
 
 func faultf(format string, a ...any) error { return &exportFault{fmt.Sprintf(format, a...)} }
 
-// exportStats is what one run counts; the report prints it.
+// exportStats is what one run counts; the report prints it. Diagnostics names
+// every receipt the run skipped as malformed or damaged-priced, file first, so
+// a person can find the culprit beside its count (#1214). Damage is the run's
+// reason for writing nothing when damage is all the store held: non-empty
+// marks the failed no-write run, and no other failure sets it.
 type exportStats struct {
-	Rows, Days, Unpriced, Moved          int
-	Unreadable                           []string
-	USD, EstimatedUSD                    float64
-	GatewayRows, EstimatedRows, ListRows int
+	Rows, Days, Unpriced, Moved, Malformed int
+	Unreadable                             []string
+	Diagnostics                            []string
+	Damage                                 string
+	USD, EstimatedUSD                      float64
+	GatewayRows, EstimatedRows, ListRows   int
 }
 
 type exportUsage struct {
@@ -141,125 +151,14 @@ type exportRecord struct {
 // after the owned day files are listed. nil in production.
 var exportHook func(step string)
 
-func str(v any) (string, bool) { s, ok := v.(string); return s, ok }
-
-// number is a JSON number as a float; ok is false for anything that is not a
-// finite number (a bool, a string, or an int too large for a float).
-func number(v any) (float64, bool) {
-	n, isNum := v.(json.Number)
-	if !isNum {
-		return 0, false
-	}
-	f, err := strconv.ParseFloat(string(n), 64)
-	if err != nil || math.IsInf(f, 0) || math.IsNaN(f) {
-		return 0, false
-	}
-	return f, true
-}
-
-// convertReceipt turns one decoded receipt into its export record. A nil record
-// with a nil error is a receipt that never counts (incomplete); a record whose
-// pointer is nil but stamp is set is a damaged price, counted unpriced.
-func convertReceipt(row map[string]any) (stamp time.Time, rec *exportRecord, counts bool, err error) {
-	if !ordjson.Truthy(row["complete"]) {
-		return stamp, nil, false, nil
-	}
-	rid, _ := str(row["response_id"])
-	if f, ok := number(row["schema"]); !ok || f != 1 || rid == "" {
-		return stamp, nil, false, errors.New("invalid complete receipt")
-	}
-	rawStamp, ok := str(row["timestamp"])
-	if !ok {
-		return stamp, nil, false, errors.New("receipt timestamp is missing")
-	}
-	stamp, perr := time.Parse(time.RFC3339Nano, rawStamp)
-	if perr != nil {
-		return stamp, nil, false, fmt.Errorf("invalid receipt timestamp %q", rawStamp)
-	}
-	requested, served, answered := row["requested_model"], row["served_model"], row["response_model"]
-	bare := func(v any) (string, bool) {
-		s, ok := v.(string)
-		return modelid.TrimWindowMarker(s), ok
-	}
-	// A mapped profile answers with the picker's alias while the recorded
-	// served id is what actually ran: only when those differ past one trailing
-	// [1m] either side does the served model carry the cost and the grouping.
-	// Every other row keeps the response/requested identity it has always
-	// exported with.
-	var model any
-	servedBare, sok := bare(served)
-	requestedBare, rok := bare(requested)
-	if sok && servedBare != "" && rok && requestedBare != "" && servedBare != requestedBare {
-		model = servedBare
-	} else if ordjson.Truthy(answered) {
-		model = answered
-	} else {
-		model = requested
-	}
-	modelName, ok := str(model)
-	if !ok || modelName == "" {
-		return stamp, nil, false, errors.New("receipt model is missing")
-	}
-	if p := row["profile"]; p != nil {
-		if _, ok := p.(string); !ok {
-			return stamp, nil, false, errors.New("receipt profile is not a name")
-		}
-	}
-	var usage map[string]any
-	if ordjson.Truthy(row["usage"]) {
-		var isMap bool
-		if usage, isMap = row["usage"].(map[string]any); !isMap {
-			return stamp, nil, false, errors.New("receipt usage is not an object")
-		}
-	}
-	var buckets [4]json.Number
-	for i, name := range exportBuckets {
-		v := usage[name]
-		if !ordjson.Truthy(v) {
-			buckets[i] = "0"
-			continue
-		}
-		f, ok := number(v)
-		if !ok || f < 0 {
-			return stamp, nil, false, errors.New("invalid token count")
-		}
-		buckets[i] = v.(json.Number)
-	}
-	// Pricing is the rule quota counts with: the billed cost when billable,
-	// else the estimate when that is, else unpriced. A price that is there and
-	// not billable — too large for a float, past the shim writer's bound, not a
-	// number, negative, a bare NaN — was damaged after the fact: the turn is
-	// reported unpriced, never billed and never fatal. No price at all is left
-	// for ccusage to price at its own list.
-	var cost, estimate *float64
-	damaged := false
-	for _, f := range []struct {
-		field string
-		into  **float64
-	}{{"cost", &cost}, {"estimated_cost", &estimate}} {
-		v := usage[f.field]
-		if v == nil {
-			continue
-		}
-		if x, ok := number(v); ok {
-			*f.into = &x
-		} else {
-			damaged = true
-		}
-	}
-	value, kind := priceOf(cost, estimate)
-	for _, p := range []*float64{cost, estimate} {
-		damaged = damaged || (p != nil && !billable(p))
-	}
-	if kind == unpriced && damaged {
-		return stamp, nil, true, nil
-	}
-	turn, _ := str(row["turn_id"])
-	// The identity is util.ResponseKey's: id, stamp as written and, when it has
-	// one, the turn, so a response the store holds under two names counts once,
-	// the way quota counts it, while a recycled id's other turn stays its own.
-	sum := sha256.Sum256([]byte(util.ResponseKey(rid, rawStamp, turn)))
-	key := hex.EncodeToString(sum[:])
+// exportRecordFor turns the shared parse's answer into one day line. The
+// identity is the parse's key — util.ResponseKey's spelling for a row that
+// carries a usable response id, the row's own accounting for one that carries
+// none (#536) — hashed to the width this export has always written. Pricing is
+// the rule quota counts with, applied in the run: `value` and `kind` are
+// priceOf's answer for the row, and an unpriced kind leaves the cost out for
+// ccusage to price at its own list.
+func exportRecordFor(p parsedReceipt, value float64, kind priceKind) *exportRecord {
 	source := "list"
 	switch kind {
 	case billed:
@@ -267,27 +166,50 @@ func convertReceipt(row map[string]any) (stamp time.Time, rec *exportRecord, cou
 	case estimated:
 		source = "estimate"
 	}
-	session := row["task"]
+	session := p.Task
 	if !ordjson.Truthy(session) {
 		session = "unknown"
 	}
-	rec = &exportRecord{
+	sum := sha256.Sum256([]byte(p.key()))
+	key := hex.EncodeToString(sum[:])
+	rec := &exportRecord{
 		// ccusage reads only a UTC `Z` stamp; an offset spelling drops the row unread.
-		Timestamp: stamp.UTC().Format("2006-01-02T15:04:05.000Z"),
+		Timestamp: p.Stamp.UTC().Format("2006-01-02T15:04:05.000Z"),
 		SessionID: session,
 		RequestID: key, Type: "assistant",
-		Message: exportMessage{Role: "assistant", ID: key, Model: modelName,
-			Usage: exportUsage{buckets[0], buckets[1], buckets[2], buckets[3]}},
+		Message: exportMessage{Role: "assistant", ID: key, Model: p.Model,
+			Usage: exportUsage{json.Number(p.Buckets[0]), json.Number(p.Buckets[1]),
+				json.Number(p.Buckets[2]), json.Number(p.Buckets[3])}},
 		// The recorded identities are copied verbatim, so a mapped row keeps
 		// the picker's id next to what actually answered.
-		Meta: exportMeta{Profile: strPtr(row["profile"]), Task: row["task"], Attempt: row["attempt"],
-			CostSource: source, RequestedModel: strPtr(requested), ServedModel: strPtr(served),
-			ResponseModel: strPtr(answered)},
+		Meta: exportMeta{Profile: strPtr(p.Profile), Task: p.Task, Attempt: p.Attempt,
+			CostSource: source, RequestedModel: strPtr(p.Requested), ServedModel: strPtr(p.Served),
+			ResponseModel: strPtr(p.Answered)},
 	}
 	if kind != unpriced {
 		rec.CostUSD = &value
 	}
-	return stamp, rec, true, nil
+	return rec
+}
+
+// sourceName is where a receipt was read from, spelled for the person who can
+// open it: the label the store gave the row, shortened to the source root's own
+// spelling, and quoted only when a hand-made name would otherwise break the
+// warning's line. A folded row names its archive, line and original name; an
+// overlay the archive had to key under another name still names the receipt it
+// was written as, never the name the merge invented (#1214).
+func sourceName(root string, rc shim.UsageReceipt) string {
+	name := rc.Label()
+	if rel, err := filepath.Rel(root, name); err == nil &&
+		rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+		name = rel
+	}
+	if strings.ContainsAny(name, "\"\\") || strings.IndexFunc(name, func(r rune) bool {
+		return r <= ' ' || r == 0x7f
+	}) >= 0 {
+		return strconv.Quote(name)
+	}
+	return name
 }
 
 // exportPlain is an error as a person reads it: the path and what is wrong
@@ -398,27 +320,11 @@ func exportReceipts(root string, since time.Time, notes shim.ReceiptNotes) ([]sh
 	return shim.ReadUsageReceipts(root, first, "9999-12-31", notes)
 }
 
-func readExportRow(data []byte) (map[string]any, bool) {
-	// A bare NaN/Infinity token is a price no writer stores; it reads as a
-	// string no price or count accepts, so the turn is counted unpriced instead
-	// of the parser refusing the token and the run with it (#654).
-	dec := json.NewDecoder(bytes.NewReader(paths.NonFiniteTo(data, `"NaN"`)))
-	dec.UseNumber()
-	var v any
-	if dec.Decode(&v) != nil {
-		return nil, false // truncated, zero-byte or otherwise unparseable: one row, never the run
-	}
-	if _, err := dec.Token(); err != io.EOF {
-		return nil, false
-	}
-	row, ok := v.(map[string]any) // a bare scalar is not a receipt (#804)
-	return row, ok
-}
-
 // runExport is one export of the store at root into output.
 func runExport(root, output string, since time.Time) (exportStats, error) {
 	var stats exportStats
-	seen := map[string]bool{}
+	seen := map[string]bool{}        // turns published as records
+	damagedKeys := map[string]bool{} // turns counted unpriced for a damaged price
 	var order []dayKey
 	days := map[dayKey][]exportRecord{}
 	// The days this rerun reconciles are the ones already exported when it
@@ -454,35 +360,58 @@ func runExport(root, output string, since time.Time) (exportStats, error) {
 		exportHook("listed")
 	}
 	cleanRoot := filepath.Clean(readRoot)
-	for _, rc := range receipts {
-		row, ok := readExportRow(rc.Raw)
-		if !ok {
-			continue
-		}
-		stamp, rec, counts, err := convertReceipt(row) // every receipt in range is parsed: its own stamp decides the range
-		if err != nil {
-			rel, rerr := filepath.Rel(cleanRoot, rc.Path)
-			if rerr != nil {
-				rel = rc.Path
+	for _, rc := range receipts { // every receipt in range is parsed: its own stamp decides the range
+		p := parseReceipt(rc.Raw)
+		if p.Reason != "" {
+			// A row the range asked for that is not a receipt is named with the
+			// reason the parse gave, counted and left (#1214): one damaged file
+			// neither stops the store's report nor passes silently. A damaged
+			// row the range excludes is not this run's to warn about; one no
+			// date places stands in the range the walk was asked for, so it is.
+			if p.HasStamp && !since.IsZero() && p.Stamp.Before(since) {
+				continue
 			}
-			return stats, faultf("%s: %v", rel, err)
-		}
-		if !counts {
+			stats.Malformed++
+			stats.Diagnostics = append(stats.Diagnostics,
+				fmt.Sprintf("%s: skipped, malformed receipt: %s", sourceName(cleanRoot, rc), p.Reason))
 			continue
+		}
+		if p.Incomplete {
+			continue // the writer's unfinished row: the ordinary skip it has always been
 		}
 		// The requested range is a property of the receipt, so it is applied to
 		// every outcome before any statistic counts it.
-		if !since.IsZero() && stamp.Before(since) {
+		if !since.IsZero() && p.Stamp.Before(since) {
 			continue
 		}
-		if rec == nil {
-			stats.Unpriced++ // a damaged price: no record to export, only a count
+		value, kind := priceOf(p.Cost, p.Estimate)
+		key := p.key()
+		if kind == unpriced && p.PriceDamaged() {
+			// A damaged price is damage to the turn's cost, not to the turn:
+			// counted unpriced, warned beside its file's name, exported as
+			// nothing. Identity first: a copy of a turn already counted or
+			// published adds neither a turn nor a warning (#1214).
+			if seen[key] || damagedKeys[key] {
+				continue
+			}
+			damagedKeys[key] = true
+			stats.Unpriced++
+			stats.Diagnostics = append(stats.Diagnostics,
+				fmt.Sprintf("%s: skipped, damaged cost: %s", sourceName(cleanRoot, rc), p.PriceReason))
 			continue
 		}
-		if seen[rec.RequestID] {
+		if seen[key] {
 			continue
 		}
-		seen[rec.RequestID] = true
+		if damagedKeys[key] {
+			// A usable copy of a turn an earlier copy reported damaged is
+			// published: the turn stands, and its one price with it. The
+			// damaged copy's count goes back.
+			delete(damagedKeys, key)
+			stats.Unpriced--
+		}
+		seen[key] = true
+		rec := exportRecordFor(p, value, kind)
 		// The profile name is the whole label, so nothing constant eats the
 		// width a narrow terminal leaves it (#383); a profile that is no folder
 		// lands with the profile-less.
@@ -493,18 +422,18 @@ func runExport(root, output string, since time.Time) (exportStats, error) {
 		if folder == "." || folder == ".." {
 			folder = "unknown"
 		}
-		key := dayKey{folder, stamp.In(time.Local).Format(paths.DayLayout)}
-		if _, there := days[key]; !there {
-			order = append(order, key)
+		dk := dayKey{folder, p.Stamp.In(time.Local).Format(paths.DayLayout)}
+		if _, there := days[dk]; !there {
+			order = append(order, dk)
 		}
-		days[key] = append(days[key], *rec)
+		days[dk] = append(days[dk], *rec)
 	}
 	// Validate the whole input before replacing any prior export — and the
 	// output too: a destination folder that is already there and not this
 	// exporter's is never taken over by being written into, because the marker
 	// the write leaves would make a later run remove that folder's other day
-	// files too (#383). The collision fails the whole export before anything is
-	// written, naming the folder as a malformed receipt is named.
+	// files too (#383). The collision fails the whole export before anything
+	// is written, naming the folder.
 	checked := map[string]bool{}
 	for _, k := range order {
 		if checked[k.folder] {
@@ -539,6 +468,22 @@ func runExport(root, output string, since time.Time) (exportStats, error) {
 		// removed, so a run that could not read every receipt would drop the
 		// unread turns from the export already there. It writes nothing: that
 		// export stands, and the counts are what this run could read (#654).
+		return stats, nil
+	}
+	if stats.Rows == 0 && (stats.Malformed > 0 || stats.Unpriced > 0) {
+		// Damage alone left nothing to publish. The run names the damage and
+		// fails; it writes and reconciles nothing, because the export already
+		// there is the last reading that spoke the store whole (#1214). A run
+		// with no damage and nothing to export — empty, filtered, incomplete
+		// only — is the ordinary zero report and stays a success.
+		var why []string
+		if stats.Malformed > 0 {
+			why = append(why, exportCount(stats.Malformed, "malformed receipt"))
+		}
+		if stats.Unpriced > 0 {
+			why = append(why, exportCount(stats.Unpriced, "damaged cost"))
+		}
+		stats.Damage = "damage left no turn to export (" + strings.Join(why, ", ") + ")"
 		return stats, nil
 	}
 	for _, k := range order {
@@ -674,8 +619,9 @@ func exportReport(stats exportStats, output, source string, firstSession bool) s
 	}
 	unreadable := stats.Unreadable
 	// GH-1033: the never-launched machine, and only it. A present store that
-	// reads empty (or empties out under --since) keeps GH-843's zero report.
-	firstSession = firstSession && len(unreadable) == 0 && stats.Rows == 0 && stats.Days == 0
+	// reads empty (or empties out under --since) keeps GH-843's zero report;
+	// one whose only rows were damage gets the failed no-write report (#1214).
+	firstSession = firstSession && len(unreadable) == 0 && stats.Rows == 0 && stats.Days == 0 && stats.Damage == ""
 	var head []string
 	switch {
 	case len(unreadable) > 0:
@@ -684,6 +630,10 @@ func exportReport(stats exportStats, output, source string, firstSession bool) s
 				read, root, exportCount(len(unreadable), "receipt")),
 			fmt.Sprintf("Read %s over %s; fix the receipts' permissions and run it again",
 				exportCount(stats.Rows, "turn"), exportCount(stats.Days, "day"))}
+	case stats.Damage != "":
+		// The export already there stands: it was the last reading that spoke
+		// the store whole, and this run has nothing true to add to it.
+		head = []string{fmt.Sprintf("Nothing written from %s to %s: %s", read, root, stats.Damage)}
 	case firstSession:
 		head = []string{
 			fmt.Sprintf("Nothing exported from %s to %s: no session has written a receipt there yet", read, root),
@@ -706,7 +656,11 @@ func exportReport(stats exportStats, output, source string, firstSession bool) s
 	ccusageCmd := fmt.Sprintf("CLAUDE_CONFIG_DIR=%s ccusage claude daily --instances --config %s",
 		shellQuote(root), shellQuote(root+"/ccusage.json"))
 	var tail []string
-	if _, err := exec.LookPath("ccusage"); err != nil {
+	// A failed no-write run prints no next step: the export already there is
+	// what ccusage would read, and this run added nothing to it (#1214).
+	if stats.Damage != "" {
+		// no tail
+	} else if _, err := exec.LookPath("ccusage"); err != nil {
 		tail = []string{"ccusage is not installed: no ccmorph install provides it; get it from " +
 			"https://github.com/ccusage/ccusage, and --help prints the command to run"}
 	} else if firstSession {
@@ -723,6 +677,7 @@ func exportReport(stats exportStats, output, source string, firstSession bool) s
 		fmt.Sprintf("%s ccmorph estimated, $%.2f", exportCount(stats.EstimatedRows, "turn"), stats.EstimatedUSD),
 		fmt.Sprintf("%s left for ccusage to price at its list price", exportCount(stats.ListRows, "turn")),
 		fmt.Sprintf("%s unpriced (a damaged cost, not exported)", exportCount(stats.Unpriced, "turn")),
+		fmt.Sprintf("%s malformed, skipped", exportCount(stats.Malformed, "receipt")),
 		fmt.Sprintf("%s moved by the store mid-run, skipped", exportCount(stats.Moved, "receipt")))
 	return strings.Join(append(lines, tail...), "\n")
 }
@@ -836,6 +791,12 @@ func ExportMain(argv []string, stdout, stderr io.Writer) int {
 		}
 	}
 	stats, err := runExport(source, output, sinceTime)
+	// Every receipt the run rejected is told by name and reason before any
+	// summary or refusal, so the culprit is named even when a later fault ends
+	// the run (#1214).
+	for _, d := range stats.Diagnostics {
+		fmt.Fprintf(stderr, "usage-export: %s\n", d)
+	}
 	if err != nil {
 		return fail(err.Error())
 	}
@@ -845,6 +806,9 @@ func ExportMain(argv []string, stdout, stderr io.Writer) int {
 			fmt.Fprintf(stderr, "usage-export: %s\n", name) // each receipt by name (#647)
 		}
 		return 1
+	}
+	if stats.Damage != "" {
+		return 1 // damage left nothing to export: the report named it and wrote nothing (#1214)
 	}
 	return 0
 }

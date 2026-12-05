@@ -240,10 +240,31 @@ func usageRowsFor(dir, responseID, turnID string, allSpills, legacy bool) ([]sto
 	return rows, nil
 }
 
-// UsageReceipt is one stored receipt: the path it was read from and its bytes.
+// UsageReceipt is one stored receipt: where its bytes were read from and the
+// bytes. A row the store folded into a day's archive also carries the archive it
+// came out of, the line it sits on there, and the name its file had before the
+// fold. An overlay the archive keeps beside a live row of another identity is
+// keyed under the store's distinguishing suffix (`paths.ArchiveCopySuffix`, no
+// name a writer makes), so the key a reader holds is not always a file that
+// exists. A reader that tells a person about one receipt names it by Label.
 type UsageReceipt struct {
-	Path string
-	Raw  []byte
+	Path    string
+	Raw     []byte
+	Archive string
+	Line    int
+	Name    string
+}
+
+// Label is where these bytes came from, spelled for a person: the file the row
+// was read from, or the archive, the line and the original name of a row the
+// store folded away. Two names for one moved receipt and two rows folded into
+// one archive each get their own line of a report, and the archive's row names
+// the receipt as it was written rather than as the merge had to call it.
+func (r UsageReceipt) Label() string {
+	if r.Archive == "" {
+		return r.Path
+	}
+	return fmt.Sprintf("%s:%d:%s", r.Archive, r.Line, r.Name)
 }
 
 // ReceiptNotes are the two things a read of the store tells its caller about
@@ -301,7 +322,7 @@ func ReadUsageReceipts(base, first, last string, notes ReceiptNotes) ([]UsageRec
 	for _, path := range flatRowFiles(base) {
 		data, _, err := readRowFile(path)
 		if err == nil {
-			flat = append(flat, UsageReceipt{path, data})
+			flat = append(flat, UsageReceipt{Path: path, Raw: data})
 		} else if errors.Is(err, os.ErrNotExist) {
 			if notes.Moved != nil {
 				notes.Moved(path)
@@ -317,8 +338,9 @@ func ReadUsageReceipts(base, first, last string, notes ReceiptNotes) ([]UsageRec
 			if aerr != nil || archived == nil {
 				return nil, fmt.Errorf("%s: %w", dir, err)
 			}
-			for _, row := range archived {
-				out = append(out, UsageReceipt{filepath.Join(dir, row.Name), row.Data})
+			for i, row := range archived {
+				out = append(out, UsageReceipt{Path: filepath.Join(dir, row.Name), Raw: row.Data,
+					Archive: dir + ".jsonl", Line: i + 1, Name: row.Name})
 			}
 			continue
 		}
@@ -327,7 +349,8 @@ func ReadUsageReceipts(base, first, last string, notes ReceiptNotes) ([]UsageRec
 			return nil, err
 		}
 		for _, row := range rows {
-			out = append(out, UsageReceipt{filepath.Join(dir, row.Name), row.Data})
+			out = append(out, UsageReceipt{Path: filepath.Join(dir, row.Name), Raw: row.Data,
+				Archive: row.file.archive, Line: row.file.line, Name: row.Name})
 		}
 	}
 	return append(out, flat...), nil

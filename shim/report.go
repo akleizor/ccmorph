@@ -563,13 +563,15 @@ func readRowFile(path string) ([]byte, fileID, error) {
 }
 
 // rowIdentity is the response a row records: its id, its stamp as written and,
-// when it has one, its turn. It is the identity share/usage-export dedupes on,
-// so a response the store holds under two names counts once (#298). A row with
+// when it has one, its turn. It is the identity this report dedupes on, so a
+// response the store holds under two names counts once (#298). A row with
 // no usable id — the writers record one, but the store accepts a row without —
 // is named by the file it was read from: the move's two names are hardlinks to
 // one file, so they count once, while two row files that hold the same bytes
 // stay two rows (the report suite writes such twins). The quota reader's
-// content key (#536) fits the quota reader, not this one. The id key itself is
+// content key (#536) fits the quota reader, not this one; since #1214 quota and
+// the export share that content key (quota/receipt.go), while this report keeps
+// the file identity it has always read by. The id key itself is
 // util.ResponseKey's, the one spelling this writer and every reader build (#539).
 func rowIdentity(d *doc, ts string, file fileID) string {
 	if id, ok := d.str("response_id"); ok && id != "" {

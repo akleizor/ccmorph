@@ -163,6 +163,16 @@ func parseReceipt(raw []byte) parsedReceipt {
 		Requested: row["requested_model"], Served: row["served_model"],
 		Answered: row["response_model"], Task: row["task"], Attempt: row["attempt"]}
 
+	// The stamp is read before anything that can still fail: the range a run
+	// was asked for is a property of the receipt's instant, so even a row whose
+	// schema or flag is broken keeps the date it names — and a reader that
+	// warns about what its range holds warns only about what its range holds.
+	if stamp, isStr := receiptString(row["timestamp"]); isStr {
+		if ts, terr := time.Parse(time.RFC3339Nano, stamp); terr == nil {
+			p.Stamp, p.HasStamp, p.StampRaw = ts, true, stamp
+		}
+	}
+
 	// The schema first: a row that does not say which shape it is cannot be read
 	// as any shape, and one from a future writer must not be counted by the
 	// members this build happens to recognise.
@@ -193,13 +203,10 @@ func parseReceipt(raw []byte) parsedReceipt {
 		return p
 	}
 
-	// The stamp is the range and the day, so it is read before anything that can
-	// still fail: a damaged row outside the window asked for is not that run's.
-	if stamp, isStr := receiptString(row["timestamp"]); isStr {
-		if ts, terr := time.Parse(time.RFC3339Nano, stamp); terr == nil {
-			p.Stamp, p.HasStamp, p.StampRaw = ts, true, stamp
-		}
-	}
+	// The stamp parsed above is the range and the day; a row that never carried
+	// one names no day, and stays a malformed row. The schema and the flag were
+	// read before it, so an unfinished row that never got a stamp is still the
+	// ordinary incomplete skip, not one whose stamp is unreadable.
 	if !p.HasStamp {
 		p.Reason = reasonNoStamp
 		return p

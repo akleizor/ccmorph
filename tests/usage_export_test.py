@@ -33,10 +33,14 @@ def _unprefixed(text):
 class ue:
     """The shipped exporter driven the way a person runs it: share/usage-export on a
     store folder. `export` returns the counts the run printed, raises ValueError with
-    the refusal it printed, and keeps the run's stdout for a test that reads the report."""
+    the refusal it printed, and keeps the run's stdout and stderr for a test that
+    reads the report and the per-file warnings (#1214). A failed no-write run —
+    unreadable input, or damage that left nothing to export — starts its stdout with
+    "Nothing written" and keeps its counts."""
 
     MARKER = ".ccmorph-export"
     stdout = ""
+    stderr = ""
 
     @classmethod
     def export(cls, rows, output, since=None):
@@ -45,6 +49,7 @@ class ue:
             command += ["--since", since.strftime("%Y%m%d")]
         ran = subprocess.run(command, capture_output=True, text=True, timeout=HANG_TIMEOUT)
         cls.stdout = ran.stdout
+        cls.stderr = ran.stderr
         if ran.returncode != 0 and not ran.stdout.startswith("Nothing written"):
             raise ValueError(_unprefixed(ran.stderr).rstrip("\n"))
         lines = ran.stdout.splitlines()
@@ -55,12 +60,15 @@ class ue:
         def money(suffix):
             return float(next(l for l in lines if suffix in l).rsplit("$", 1)[1])
 
-        head = next(l for l in lines if l.startswith(("Exported ", "Read ", "Nothing exported")))
+        # A failed no-write run from damage alone has no head to read a count off:
+        # it published nothing, and rows/days are zero.
+        head = next((l for l in lines if l.startswith(("Exported ", "Read ", "Nothing exported"))), "")
         turns_days = re.search(r"(\d+) turns? over (\d+) days?", head)
         return {
             "rows": int(turns_days.group(1)) if turns_days else 0,
             "days": int(turns_days.group(2)) if turns_days else 0,
             "unpriced": count(" unpriced "), "moved": count(" moved by the store "),
+            "malformed": count(" malformed, skipped"),
             "unreadable": [_unprefixed(l) for l in ran.stderr.splitlines()] if ran.returncode else [],
             "usd": money("the gateway billed"), "estimated_usd": money("ccmorph estimated"),
             "gateway_rows": count("the gateway billed"), "estimated_rows": count("ccmorph estimated"),
@@ -267,7 +275,13 @@ def test_export_deduplicates_turns_not_timestamps(tmp_path, tokens, costs, expec
 
 @pytest.mark.parametrize("damage", ["schema", "huge-token-count-issue-368"])
 @pytest.mark.parametrize("since", [None, "20261016"], ids=["full-issue-246", "since-midnight-issue-246"])
-def test_a_malformed_receipt_still_fails_the_export(tmp_path, since, damage):
+def test_a_malformed_receipt_is_named_and_skipped_while_the_store_still_exports(tmp_path, since, damage):
+    """#1214 replaced this store's old answer. A row the shared parse refuses used
+    to fail the whole export — naming one file and exporting none of the month.
+    Now the run names the damaged file on stderr with the fixed reason the parse
+    gave, counts it apart from every other skip, and publishes the turns it can:
+    the snapshot then reconciles the prior export's days as a successful run's
+    does, because the damage is in the store, not in the destination."""
     rows, output = tmp_path / "rows", tmp_path / "out"
     rows.mkdir()
     write(rows, "a.json", receipt("a", "claude-opus-5-5", "2026-10-16T01:00:00+00:00"))
@@ -285,15 +299,119 @@ def test_a_malformed_receipt_still_fails_the_export(tmp_path, since, damage):
     (output / "ccusage.json").write_text("previous config\n")
     boundary = dt.datetime.strptime(since, "%Y%m%d").astimezone() if since else None
 
-    try:
-        ue.export(rows, output, boundary)
-    except ValueError as exc:
-        assert "b.json" in str(exc)
-    else:
-        raise AssertionError("a malformed receipt must refuse the export")
-    assert prior.read_text() == "previous export\n"
-    assert stale.read_text() == "stale export\n"  # unreadable input must not reconcile anything
-    assert (output / "ccusage.json").read_text() == "previous config\n"
+    stats = ue.export(rows, output, boundary)
+
+    reason = "schema is not 1" if damage == "schema" else "a token count is not a count"
+    assert stats["rows"] == 1 and stats["malformed"] == 1, stats
+    assert f"b.json: skipped, malformed receipt: {reason}" in ue.stderr, ue.stderr
+    assert "1 receipt malformed, skipped" in ue.stdout, ue.stdout
+    assert [r["requestId"] for r in read_day(output, "2026-10-16")]
+    assert not prior.exists()
+    assert not stale.exists()
+    assert json.loads((output / "ccusage.json").read_text())["defaults"]["mode"] == "auto"
+
+
+def test_the_cutoff_spares_a_damaged_row_the_range_excludes(tmp_path):
+    """--since names the range before any damage is counted: a damaged row the
+    parse can date before the cutoff is not this run's to warn about, while a
+    damaged row no date places stands wherever the walk was asked to look — the
+    run that publishes its turn warns about it and succeeds."""
+    rows, output = tmp_path / "rows", tmp_path / "out"
+    rows.mkdir()
+    write(rows, "old_damaged.json",
+          {**receipt("old", "claude-opus-5-5", "2026-10-01T01:00:00+00:00", cost=3), "schema": 2})
+    write(rows, "undatable.json",
+          {**receipt("u", "claude-opus-5-5", "2026-10-16T02:00:00+00:00"), "timestamp": "not a date"})
+    write(rows, "fresh.json", receipt("f", "claude-opus-5-5", "2026-10-16T03:00:00+00:00", cost=1))
+
+    stats = ue.export(rows, output, local(2026, 10, 16))
+
+    assert stats["rows"] == 1 and stats["malformed"] == 1, stats
+    assert "old_damaged.json" not in ue.stderr, ue.stderr
+    assert ("undatable.json: skipped, malformed receipt: timestamp is missing or unreadable"
+            in ue.stderr), ue.stderr
+
+
+def test_two_days_and_two_kinds_of_damage_publish_names_reasons_and_counts(tmp_path):
+    """The report's lines add up under mixed damage: two days' turns published
+    with their exact costs, the malformed file and the damaged price each named
+    on stderr beside its fixed reason, and the malformed counted apart from the
+    damaged cost in the summary — exit 0, because records were published."""
+    rows, output = tmp_path / "rows", tmp_path / "out"
+    rows.mkdir()
+    write(rows, "d16.json", receipt("a", "claude-opus-5-5", "2026-10-16T01:00:00+00:00", cost=2))
+    write(rows, "d17.json", receipt("b", "claude-opus-5-5", "2026-10-17T01:00:00+00:00", estimate=1.5))
+    write(rows, "bad.json", {**receipt("c", "claude-opus-5-5", "2026-10-16T02:00:00+00:00"), "schema": 2})
+    write(rows, "hurt.json", receipt("d", "claude-opus-5-5", "2026-10-17T02:00:00+00:00", cost=-0.01))
+
+    stats = ue.export(rows, output)
+
+    assert stats["rows"] == 2 and stats["malformed"] == 1 and stats["unpriced"] == 1, stats
+    assert "bad.json: skipped, malformed receipt: schema is not 1" in ue.stderr, ue.stderr
+    assert "hurt.json: skipped, damaged cost: cost is negative" in ue.stderr, ue.stderr
+    assert [r["costUSD"] for r in read_day(output, "2026-10-16")] == [2.0]
+    assert [r["costUSD"] for r in read_day(output, "2026-10-17")] == [1.5]
+    assert stats["gateway_rows"] == 1 and stats["estimated_rows"] == 1 and stats["usd"] == 2.0
+
+
+@pytest.mark.parametrize("shape, reason", [
+    pytest.param("malformed", "(1 malformed receipt)", id="malformed-only"),
+    pytest.param("price", "(1 damaged cost)", id="damaged-price-only"),
+    pytest.param("both", "(1 malformed receipt, 1 damaged cost)", id="malformed-and-damaged"),
+])
+def test_damage_alone_refuses_the_run_and_leaves_the_prior_export_whole(tmp_path, shape, reason):
+    """Exit zero is for a run that published. When damage is all the store holds
+    there is nothing to publish: the run says Nothing written with the reason
+    that left no turn, fails, and leaves the export it wrote a moment ago exactly
+    as it was — that snapshot is the last reading that spoke the store whole, so
+    a damaged rerun neither rewrites a day file nor reconciles anything away."""
+    rows, output = tmp_path / "rows", tmp_path / "out"
+    rows.mkdir()
+    write(rows, "a.json", receipt("a", "claude-opus-5-5", "2026-10-16T01:00:00+00:00", cost=1))
+    ue.export(rows, output)  # a real prior export to stand or fall
+    day = output / "projects" / "ledger" / "2026-10-16.jsonl"
+    before = day.read_bytes()
+    config = (output / "ccusage.json").read_text()
+
+    (rows / "a.json").unlink()
+    if shape in ("malformed", "both"):
+        write(rows, "broken.json",
+              {**receipt("b", "claude-opus-5-5", "2026-10-17T01:00:00+00:00"), "schema": 2})
+    if shape in ("price", "both"):
+        write(rows, "priced.json",
+              receipt("c", "claude-opus-5-5", "2026-10-17T02:00:00+00:00", cost="12.50"))
+
+    ran = subprocess.run(
+        [str(EXPORTER), "--output", str(output), "--source", str(rows)],
+        capture_output=True, text=True, timeout=HANG_TIMEOUT)
+
+    assert ran.returncode == 1, ran.stdout + ran.stderr
+    assert "Nothing written" in ran.stdout and reason in ran.stdout, ran.stdout
+    if shape in ("malformed", "both"):
+        assert "broken.json: skipped, malformed receipt: schema is not 1" in ran.stderr
+    if shape in ("price", "both"):
+        assert "priced.json: skipped, damaged cost: cost is not a number" in ran.stderr
+    assert day.read_bytes() == before, "a failed no-write run rewrote the day file"
+    assert (output / "ccusage.json").read_text() == config
+    assert ran.stdout.count("CLAUDE_CONFIG_DIR=") == 0, "the failed run printed a next step"
+
+
+def test_damage_alone_over_a_fresh_destination_writes_nothing(tmp_path):
+    """The failed no-write run over a folder that holds no export creates none:
+    the store's damage is named, the counts print, and no projects/ tree or
+    config appears beside the refusal."""
+    rows, output = tmp_path / "rows", tmp_path / "out"
+    rows.mkdir()
+    write(rows, "broken.json",
+          {**receipt("b", "claude-opus-5-5", "2026-10-17T01:00:00+00:00"), "schema": 2})
+
+    ran = subprocess.run(
+        [str(EXPORTER), "--output", str(output), "--source", str(rows)],
+        capture_output=True, text=True, timeout=HANG_TIMEOUT)
+
+    assert ran.returncode == 1, ran.stdout + ran.stderr
+    assert "Nothing written" in ran.stdout and "damage left no turn to export" in ran.stdout
+    assert not output.exists(), "the failed run wrote an output tree"
 
 
 @pytest.mark.parametrize("gone", ["removed", "damaged", "incomplete"],
@@ -678,14 +796,25 @@ def test_a_folder_the_exporter_does_not_own_is_never_taken_over(tmp_path):
     assert not (output / "ccusage.json").exists()
 
 
-def test_a_profile_that_is_not_a_name_fails_the_export_cleanly(tmp_path):
+def test_a_profile_that_is_not_a_name_is_named_as_damage_and_refuses_a_zero_run(tmp_path):
+    """#1214: a numeric profile is damage to one row, and the run names the file
+    and the member that failed instead of dying over it. With no other row the
+    damage is all the store holds, so the run still refuses — Nothing written,
+    exit 1 — and the refusal carries the per-file reason beside the count."""
     rows, output = tmp_path / "rows", tmp_path / "out"
     rows.mkdir()
     bad = receipt("a", "claude-opus-5-5", "2026-10-16T01:00:00+00:00")
     bad["profile"] = 5
     write(rows, "a.json", bad)
-    with pytest.raises(ValueError, match="a.json"):
-        ue.export(rows, output)
+
+    ran = subprocess.run(
+        [str(EXPORTER), "--output", str(output), "--source", str(rows)],
+        capture_output=True, text=True, timeout=HANG_TIMEOUT)
+
+    assert ran.returncode == 1, ran.stdout + ran.stderr
+    assert "Nothing written" in ran.stdout, ran.stdout
+    assert "a.json: skipped, malformed receipt: profile is not a name" in ran.stderr, ran.stderr
+    assert not output.exists(), "the refused run wrote an output tree beside the error"
 
 
 def test_an_empty_range_still_gives_ccusage_a_projects_dir(tmp_path):
@@ -745,6 +874,7 @@ def test_the_checkout_launcher_runs_the_shipped_exporter(tmp_path, via):
         "0 turns ccmorph estimated, $0.00",
         "0 turns left for ccusage to price at its list price",
         "0 turns unpriced (a damaged cost, not exported)",
+        "0 receipts malformed, skipped",
         "0 receipts moved by the store mid-run, skipped",
         "Then, with ccusage installed:",
         f"CLAUDE_CONFIG_DIR={root} ccusage claude daily --instances "
@@ -1059,6 +1189,7 @@ def test_the_summary_names_where_the_files_went_and_the_command_to_run_next_issu
         "1 turn ccmorph estimated, $0.05",
         "1 turn left for ccusage to price at its list price",
         "1 turn unpriced (a damaged cost, not exported)",
+        "0 receipts malformed, skipped",
         "0 receipts moved by the store mid-run, skipped",
     ] + tail) + "\n"
 
