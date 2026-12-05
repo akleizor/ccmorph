@@ -40,15 +40,17 @@ var (
 // "antigravity" (arg is the cliproxyapi auth dir) or "gateway" (arg is the base URL, extra is
 // monthly_budget_usd; either may be empty, and a fifth field carries an API key).
 func Main(argv []string, stdin io.Reader, stdout, stderr io.Writer) int {
-	jsonOut, color := false, false
+	jsonOut, color, announced := false, false, false
 	for _, a := range argv {
 		switch a {
 		case "--json":
 			jsonOut = true
 		case "--color":
 			color = true
+		case "--announced":
+			announced = true
 		default:
-			fmt.Fprintln(stderr, "usage: ccmorph-core quota [--json] [--color] < profiles")
+			fmt.Fprintln(stderr, "usage: ccmorph-core quota [--json] [--color] [--announced] < profiles")
 			return 2
 		}
 	}
@@ -79,21 +81,19 @@ func Main(argv []string, stdin io.Reader, stdout, stderr io.Writer) int {
 			requests[i] = probeRequest(f[2], f[4])
 		}
 	}
-	if !jsonOut && len(lines) > 0 {
+	// The launcher says this line itself, before it reads a single credential,
+	// and says so with this flag: a keychain item that answers in thirty
+	// seconds is the same hang wearing a different hat, and the core first
+	// sees the lines after that read. Without the flag — a direct core run —
+	// the notice is the core's to say over the lines it was handed.
+	if !announced && !jsonOut && len(lines) > 0 {
 		n := 0
 		for _, req := range requests {
 			if req != nil {
 				n++
 			}
 		}
-		switch {
-		case n == 1:
-			fmt.Fprintln(stderr, "ccmorph: checking 1 gateway…")
-		case n > 1:
-			fmt.Fprintln(stderr, fmt.Sprintf("ccmorph: checking %d gateways…", n))
-		default:
-			fmt.Fprintln(stderr, "ccmorph: checking quota…")
-		}
+		fmt.Fprintln(stderr, CheckingNotice(n))
 	}
 	// Each profile's read waits on its own endpoint or on the receipts, never on
 	// another's, so they run at once and the call takes as long as the slowest.
@@ -245,19 +245,50 @@ func usageVerdict(e Entry, status int, err error) (Entry, bool) {
 // longer over a dead endpoint than the command that diagnoses it.
 const probeWait = 5 * time.Second
 
+// ProbeEligible reports whether a gateway line can send the one reachability
+// request: an endpoint to ask, a credential to offer, not Anthropic's own base
+// (where the receipts are the whole answer and doctor's key check is where a
+// native key gets checked, #726), and a URL the report's own HTTP transport
+// can carry a request to — a parsed host is not enough, an ftp endpoint is
+// never "checked" by a GET. This is the whole counting rule for
+// CheckingNotice, and the quota launcher asks it of the conf as it stands on
+// disk before it reads a credential: the two places must say the same number
+// about the same lines, or the announcement lies (#1215 review).
+func ProbeEligible(base, key string) bool {
+	if key == "" || base == "" || util.NativeBase(base) {
+		return false
+	}
+	u, err := url.Parse(base)
+	if err != nil || u.Host == "" || (u.Scheme != "http" && u.Scheme != "https") {
+		return false
+	}
+	_, err = http.NewRequest("GET", ctxwindow.APIURL(base, "/v1/models?limit=1"), nil)
+	return err == nil
+}
+
+// CheckingNotice is the line that names the wait before it starts: how many
+// gateways this report is about to ask, or that it is reading quota with no
+// endpoint to ask. The launcher says it (and passes --announced so this
+// process does not say it twice); a direct core run says it itself.
+func CheckingNotice(n int) string {
+	switch {
+	case n == 1:
+		return "ccmorph: checking 1 gateway…"
+	case n > 1:
+		return fmt.Sprintf("ccmorph: checking %d gateways…", n)
+	default:
+		return "ccmorph: checking quota…"
+	}
+}
+
 // probeRequest is the one reachability request a gateway line can send, built
 // the way endpointChecked sends it — same eligibility, URL and headers — but
 // not yet sent, and with no wait attached: Main builds these before starting
 // any worker so it can count the gateways it is about to ask, and the probe's
-// own wait context is applied when the probe starts. nil says the line has no
-// gateway to ask: no endpoint, no key to offer, or Anthropic's own base, where
-// the receipts are the whole answer and doctor's key check is the place a
-// native key gets checked (#726).
+// own wait context is applied when the probe starts. nil says the line is not
+// ProbeEligible.
 func probeRequest(base, key string) *http.Request {
-	if key == "" || base == "" || util.NativeBase(base) {
-		return nil
-	}
-	if u, err := url.Parse(base); err != nil || u.Host == "" {
+	if !ProbeEligible(base, key) {
 		return nil
 	}
 	req, err := http.NewRequest("GET", ctxwindow.APIURL(base, "/v1/models?limit=1"), nil)

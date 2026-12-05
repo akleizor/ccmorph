@@ -10,6 +10,7 @@ import (
 
 	"github.com/akleizor/ccmorph/ctxwindow"
 	"github.com/akleizor/ccmorph/profile"
+	"github.com/akleizor/ccmorph/quota"
 	"github.com/akleizor/ccmorph/util"
 )
 
@@ -257,6 +258,40 @@ func (l *launcher) quota(args []string) int {
 		}
 		names = []string{only}
 	}
+	// The core's stdin contract has no next step in it; the sentence is the
+	// cli's to say. JSON keeps its machine shape either way.
+	if len(names) == 0 && !asJSON {
+		fmt.Println(noProfilesMsg)
+		return 0
+	}
+	// The wait this report stands in starts here, before the core sees a line:
+	// reading a profile's conf spends its credential too, and a keychain item
+	// that answers in thirty seconds is the same hang the cold probes were
+	// (#1215). So the launcher names the work over the conf as it lies on
+	// disk — a keychain:<ref> already says a credential is held — using the
+	// core's own counting rule, and passes --announced so the core says it
+	// once, not twice. A conf that drops out below (its credential refused,
+	// its schema refused) prints its skip notice right after this line: the
+	// count is of what this run was about to ask, read as early as the truth
+	// about it goes.
+	announced := false
+	if !asJSON {
+		asked, seen := 0, false
+		for _, n := range names {
+			f, ok := l.quotaRawConf(n)
+			if !ok {
+				continue
+			}
+			seen = true
+			if f["type"] == "apikey" && quota.ProbeEligible(f["base_url"], f["api_key"]) {
+				asked++
+			}
+		}
+		if seen {
+			fmt.Fprintln(os.Stderr, quota.CheckingNotice(asked))
+			announced = true
+		}
+	}
 	// A conf this report cannot carry is named before the report is made: the
 	// same skip line a listing gives (GH-915), on stderr in both modes, so
 	// `--json` stdout stays JSON and the exit stays 0. Without it a configured
@@ -266,12 +301,6 @@ func (l *launcher) quota(args []string) int {
 			say(l.skipNotice(n, err))
 		}
 	}
-	// The core's stdin contract has no next step in it; the sentence is the
-	// cli's to say. JSON keeps its machine shape either way.
-	if len(names) == 0 && !asJSON {
-		fmt.Println(noProfilesMsg)
-		return 0
-	}
 	input := l.quotaInput(names)
 	flags := []string{}
 	if asJSON {
@@ -279,10 +308,38 @@ func (l *launcher) quota(args []string) int {
 	} else if isTTY(1) && os.Getenv("NO_COLOR") == "" && os.Getenv("TERM") != "dumb" {
 		flags = append(flags, "--color")
 	}
+	if announced {
+		flags = append(flags, "--announced")
+	}
 	cmd := exec.Command(filepath.Join(l.libexec, "ccmorph-core"), append([]string{"quota"}, flags...)...)
 	cmd.Stdin = strings.NewReader(input)
 	cmd.Stdout, cmd.Stderr = os.Stdout, os.Stderr
 	return runRC(cmd)
+}
+
+// quotaRawConf is the announcement's read: the conf's fields as they lie on
+// disk, with no credential resolved. It answers only the shape the counting
+// rule asks — a type, a base URL, and whether a credential is held (a
+// keychain:<ref> is one; what the keychain takes to answer it is the wait the
+// announcement exists for). The gates mirror the reader's own first steps, so
+// a name or file the report cannot carry is not counted: profile.ValidName,
+// and l.exists' spelling of a regular conf, and a conf that parses.
+func (l *launcher) quotaRawConf(name string) (map[string]string, bool) {
+	if !profile.ValidName(name) || !l.exists(name) {
+		return nil, false
+	}
+	data, err := os.ReadFile(l.conf(name))
+	if err != nil {
+		return nil, false
+	}
+	f := map[string]string{}
+	if err := profile.ParseConf(name, string(data), func(k, v string) error {
+		f[k] = v
+		return nil
+	}); err != nil {
+		return nil, false
+	}
+	return f, true
 }
 
 // quotaInput is the quota core's stdin for these profiles: one line each, the

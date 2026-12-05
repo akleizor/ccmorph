@@ -87,6 +87,29 @@ def _stream_text(path):
         return ""
 
 
+def _wait_for(text_of, needle):
+    assert wait_until(lambda: needle in text_of(), HANG_TIMEOUT), \
+        f"never saw {needle!r} in the redirected stream"
+
+
+class _RecordingGateway(http.server.BaseHTTPRequestHandler):
+    """The stub endpoint, answering at once and recording each request's path
+    and the key it arrived with — so a test can see a keychain reference came
+    through as the secret it names."""
+
+    def do_GET(self):
+        with open(self.server.log, "a") as f:
+            f.write(self.path + "|" + self.headers.get("x-api-key", "") + "\n")
+        body = b'{"data":[]}'
+        self.send_response(200)
+        self.send_header("content-length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    def log_message(self, *args):
+        pass
+
+
 class _HeldGateway(http.server.BaseHTTPRequestHandler):
     """The stub endpoint: it marks each arrival, holds the reply until the
     test releases it, and answers 200 then. Threading so several profiles'
@@ -232,6 +255,72 @@ def test_quota_progress_counts_named_mixed_and_stays_quiet_issue_1215(tmp_path):
     assert result.returncode == 0, _stream_text(result.err_path)
     assert "No profiles" in _stream_text(result.out_path)
     assert "checking" not in _stream_text(result.err_path)
+
+
+@needs_loopback  # the stub gateway binds a real port
+def test_quota_notice_precedes_the_credential_read_issue_1215(tmp_path):
+    """A keychain item is a read too: the launcher resolves every profile's
+    credential before the core sees a line, and a keychain that takes its time
+    holds the whole report the way a cold probe does. The count must be on
+    stderr while that read is still in flight — read off the conf as it lies
+    on disk, where a keychain:<ref> already says a credential is held — said
+    once, and the reference must still resolve into the probe."""
+    env, state, store = quota_env(tmp_path)
+    one_receipt(store)
+    bindir = tmp_path / "bin"
+    bindir.mkdir()
+    started, release, done = (tmp_path / "sec.started", tmp_path / "sec.release",
+                              tmp_path / "sec.done")
+    security = bindir / "security"
+    security.write_text("#!/bin/sh\n"
+                        f"touch '{started}'\n"
+                        f"while [ ! -e '{release}' ]; do sleep 0.05; done\n"
+                        "printf 'sk-held-1215\\n'\n"
+                        f"touch '{done}'\n")
+    security.chmod(0o755)
+    env["PATH"] = f"{bindir}:{env['PATH']}"
+    server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _RecordingGateway)
+    server.log = str(tmp_path / "gateway.log")
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    try:
+        base = f"http://127.0.0.1:{server.server_address[1]}"
+        (state / "gwa.conf").write_text(
+            f"type=apikey\nbase_url={base}\napi_key=keychain:acct-1215\n")
+        out_path, err_path = tmp_path / "quota.stdout", tmp_path / "quota.stderr"
+        proc = subprocess.Popen([str(ROOT / "bin/ccmorph"), "quota"], env=env,
+                                stdout=open(out_path, "w"),
+                                stderr=open(err_path, "w"),
+                                stdin=subprocess.DEVNULL, start_new_session=True)
+        try:
+            assert wait_until(started.exists, HANG_TIMEOUT), "the credential read never started"
+            _wait_for(lambda: _stream_text(err_path), NOTICE_ONE + "\n")
+            # The stub has not printed the secret yet — the notice is older
+            # than the credential read that guards the whole report, and
+            # nothing has left the machine.
+            assert not done.exists(), "the credential read answered before the notice was checked"
+            assert not Path(server.log).exists(), "a request left before the credential answered"
+            err_now = _stream_text(err_path)
+            assert "sk-held" not in err_now and "acct-1215" not in err_now, err_now
+        finally:
+            release.touch()
+            try:
+                proc.wait(timeout=HANG_TIMEOUT)
+            except subprocess.TimeoutExpired:
+                os.killpg(proc.pid, signal.SIGKILL)
+                proc.wait(timeout=HANG_TIMEOUT)
+        assert proc.returncode == 0, _stream_text(err_path)
+        err = _stream_text(err_path)
+        assert err.count("ccmorph: checking") == 1, err
+        log = Path(server.log).read_text().splitlines()
+        assert len(log) == 1 and log[0].startswith("/v1/models"), log
+        assert log[0].split("|")[1] == "sk-held-1215", \
+            f"the keychain reference never reached the probe: {log}"
+        out = _stream_text(out_path)
+        assert "gwa" in out, out
+    finally:
+        release.touch()
+        server.shutdown()
+        server.server_close()
 
 
 def test_quota_exit_codes_issue_1215(tmp_path):

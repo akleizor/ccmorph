@@ -322,6 +322,94 @@ func TestQuotaProbeOverlapsTheColdReceiptsRead(t *testing.T) {
 	}
 }
 
+// The notice's count only ever names URLs this report can actually send:
+// probeRequest builds an http GET, so a line whose base names another
+// scheme — or no scheme at all — is not a gateway under check and asks for
+// nothing. A parsed host is not enough to count.
+func TestQuotaCountsOnlySendableEndpoints(t *testing.T) {
+	for _, c := range []struct {
+		base, key string
+		want      bool
+	}{
+		{"https://a.example", "k", true},
+		{"http://a.example", "k", true},
+		{"ftp://a.example", "k", false},
+		{"a.example/v1", "k", false},
+		{"", "k", false},
+		{"https://a.example", "", false},
+		{"https://api.anthropic.com", "k", false},
+	} {
+		if got := ProbeEligible(c.base, c.key); got != c.want {
+			t.Errorf("ProbeEligible(%q, %q) = %v, want %v", c.base, c.key, got, c.want)
+		}
+	}
+}
+
+// The same rule holds when the line reaches Main: an ftp endpoint starts no
+// request, and the notice does not promise one — the run says it is reading
+// quota, not checking a gateway it will never call.
+func TestQuotaSendsNoProbeForAnUnsendableBase(t *testing.T) {
+	useClock(t, time.Date(2026, 10, 20, 12, 0, 0, 0, time.UTC))
+	state := t.TempDir()
+	t.Setenv("XDG_STATE_HOME", state)
+	usage := filepath.Join(state, "ccmorph", "usage")
+	if err := os.MkdirAll(usage, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	raw, _ := json.Marshal(map[string]any{
+		"complete": true, "profile": "gw", "timestamp": "2026-10-20T09:00:00Z",
+		"usage": map[string]any{"cost": 2.0},
+	})
+	if err := os.WriteFile(filepath.Join(usage, "1.json"), raw, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	var mu sync.Mutex
+	var requests int
+	old := transport
+	transport = roundTrip(func(r *http.Request) (*http.Response, error) {
+		mu.Lock()
+		requests++
+		mu.Unlock()
+		return reply(200, `{"data":[]}`), nil
+	})
+	t.Cleanup(func() { transport = old; tallyMemo.key = "" })
+	tallyMemo.key = ""
+	_, errOut, code := run(t, nil, "gw\tgateway\tftp://gw.example\t\tk\n")
+	if code != 0 {
+		t.Fatalf("exit %d: %s", code, errOut)
+	}
+	mu.Lock()
+	n := requests
+	mu.Unlock()
+	if n != 0 {
+		t.Fatalf("an ftp base sent %d requests: the count promised a gateway this transport cannot reach", n)
+	}
+	if !strings.HasPrefix(errOut, "ccmorph: checking quota…\n") {
+		t.Fatalf("stderr %q: an unsendable base is not a gateway under check", errOut)
+	}
+}
+
+// The quota launcher says the notice itself, before it resolves a single
+// credential, and passes --announced so this process does not say it twice:
+// announced, stderr carries no notice at all (the JSON promise is unchanged).
+func TestQuotaAnnouncedCoreStaysSilent(t *testing.T) {
+	useClock(t, time.Date(2026, 10, 20, 12, 0, 0, 0, time.UTC))
+	state := t.TempDir()
+	t.Setenv("XDG_STATE_HOME", state)
+	old := transport
+	transport = roundTrip(func(r *http.Request) (*http.Response, error) {
+		return reply(200, `{"data":[]}`), nil
+	})
+	t.Cleanup(func() { transport = old })
+	_, errOut, code := run(t, []string{"--announced"}, "gw\tgateway\thttps://gw.example\t\tk\n")
+	if code != 0 {
+		t.Fatalf("--announced is not a flag the core takes: exit %d: %s", code, errOut)
+	}
+	if strings.Contains(errOut, "checking") {
+		t.Fatalf("the launcher already said the notice; the core repeated it: %q", errOut)
+	}
+}
+
 // While the receipts scan holds, a gateway row with no endpoint and no key
 // starts no request at all: the overlap goroutine exists only for a request
 // there is to send.
