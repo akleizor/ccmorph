@@ -178,6 +178,9 @@ func groupWindows(groups []agyGroup, models []util.AgyModel) ([]Window, error) {
 	return ws, nil
 }
 
+// modelMarker introduces the models a plan pool covers in its description.
+const modelMarker = "Models within this group:"
+
 // agyGroupModels names the model ids a pool covers ("Models within this group:
 // Gemini 4 Carbon, …"). The catalogue's display names carry the effort suffix,
 // so a bare listed name covers its suffixed variants and nothing else: "Gemini
@@ -185,7 +188,7 @@ func groupWindows(groups []agyGroup, models []util.AgyModel) ([]Window, error) {
 // matches none is an error, never an empty list — an empty list means every
 // model to the router, and that would pace one pool on another's quota.
 func agyGroupModels(g agyGroup, models []util.AgyModel) ([]string, bool) {
-	_, list, ok := strings.Cut(g.Description, "Models within this group:")
+	_, list, ok := strings.Cut(g.Description, modelMarker)
 	if !ok {
 		return nil, true
 	}

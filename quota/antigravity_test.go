@@ -65,6 +65,87 @@ func TestAntigravityReadsThePlansOwnPools(t *testing.T) {
 	}
 }
 
+// readAntigravityWith serves both endpoints with the given answers and reads
+// one Antigravity profile from a fresh home and clock.
+func readAntigravityWith(t *testing.T, quotaStatus, listStatus int, quotaBody, listBody string) Entry {
+	t.Helper()
+	useClock(t, time.Date(2026, 11, 19, 9, 0, 0, 0, time.UTC))
+	t.Setenv("XDG_STATE_HOME", t.TempDir())
+	useTransport(t, func(r *http.Request) (*http.Response, error) {
+		switch r.URL.String() {
+		case antigravityQuotaURL:
+			return reply(quotaStatus, quotaBody), nil
+		case antigravityModelsURL:
+			return reply(listStatus, listBody), nil
+		}
+		return reply(404, ""), nil
+	})
+	dir := t.TempDir()
+	cred := `{"type":"antigravity","access_token":"live","project_id":"p-1","expired":"2026-11-19T10:00:00Z"}`
+	if err := os.WriteFile(filepath.Join(dir, "a.json"), []byte(cred), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	return readAntigravity(httpClient(), "gp", dir)
+}
+
+// TestAntigravityNamesAPoolItCannotAttribute: a pool that names no model, or a
+// name the served list does not have, is an error — never a window over every
+// model, which would pace the whole profile on one pool.
+func TestAntigravityNamesAPoolItCannotAttribute(t *testing.T) {
+	cases := []struct{ name, summary, modelList, want string }{
+		{"no-name",
+			`{"groups":[{"displayName":"Premium models","description":"Shared across the plan","buckets":[{"window":"weekly","remainingFraction":0.5}]}]}`,
+			antigravityModelList,
+			`the plan's "Premium models" pool names no model`},
+		{"no-match",
+			`{"groups":[{"displayName":"Ghost pool","description":"Models within this group: Nothing Here","buckets":[{"window":"weekly","remainingFraction":0.5}]}]}`,
+			antigravityModelList,
+			`the plan's "Ghost pool" pool matches no served model`},
+		{"no-display-name",
+			`{"groups":[{"displayName":"Claude and GPT models","description":"Models within this group: Claude Sonnet 4.6","buckets":[{"window":"weekly","remainingFraction":0.5}]}]}`,
+			`{"models":{"claude-sonnet-4-6":{},"gpt-oss-120b-medium":{}}}`,
+			`the plan's "Claude and GPT models" pool matches no served model`},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			e := readAntigravityWith(t, 200, 200, c.summary, c.modelList)
+			if !strings.Contains(e.Error, c.want) {
+				t.Fatalf("error %q, want %q", e.Error, c.want)
+			}
+			if len(e.Windows) != 0 {
+				t.Fatalf("an unattributed pool must carry no window: %+v", e.Windows)
+			}
+		})
+	}
+}
+
+// TestAntigravityReportsAFailedRead: each endpoint's failure is named with its
+// own words, and nothing is served from it.
+func TestAntigravityReportsAFailedRead(t *testing.T) {
+	cases := []struct {
+		name          string
+		summaryStatus int
+		summaryBody   string
+		listStatus    int
+		want          string
+	}{
+		{"summary-down", 500, "", 200, "the plan's quota summary answered 500"},
+		{"summary-unreadable", 200, "not json", 200, "unreadable quota summary"},
+		{"list-down", 200, antigravitySummaryReply, 500, "usage endpoint answered 500"},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			e := readAntigravityWith(t, c.summaryStatus, c.listStatus, c.summaryBody, antigravityModelList)
+			if !strings.Contains(e.Error, c.want) {
+				t.Fatalf("error %q, want %q", e.Error, c.want)
+			}
+			if len(e.Windows) != 0 {
+				t.Fatalf("a failed read must carry no window: %+v", e.Windows)
+			}
+		})
+	}
+}
+
 func TestAntigravityExpiredSignInIsReportedWithoutACall(t *testing.T) {
 	useClock(t, time.Date(2026, 11, 19, 9, 0, 0, 0, time.UTC))
 	t.Setenv("XDG_STATE_HOME", t.TempDir())
