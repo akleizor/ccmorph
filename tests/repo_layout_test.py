@@ -20,7 +20,7 @@ LAUNCH_SURFACE = {
     "AGENTS.md", "CHANGELOG.md", "INTENT.md", "LICENSE", "Makefile", "README.md",
     "REVIEW.md",
     "install.sh", "pytest.ini", "pyproject.toml", "go.mod", "go.sum",
-    "adapter", "addons", "ordjson", "profile", "cli", "ctxwindow", "settingscompose", "assets", "bin", "cmd", "docs", "libexec", "scripts",
+    "adapter", "agyadapter", "addons", "ordjson", "profile", "cli", "ctxwindow", "settingscompose", "assets", "bin", "cmd", "docs", "libexec", "scripts",
     "agentproxy", "netroute", "quirks", "quota", "router", "shim", "share", "tests", "util",
 }
 
