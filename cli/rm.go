@@ -167,11 +167,35 @@ func (l *launcher) rm(args []string) int {
 	// read is an active file left naming a profile that no longer exists (#551).
 	active, _ := l.readActiveFile()
 	clearedDefault := active == name
+	promoted, survivor, promoteFailed, clearFailed := "", "", false, false
 	if clearedDefault {
-		if err := os.Remove(filepath.Join(l.dir, "active")); err != nil && !os.IsNotExist(err) {
-			l.err("could not clear default profile")
-			return 1
-		}
+		// #1219: a default that died with its profile gets the promotion the
+		// first add makes when exactly one selectable profile survives — the
+		// pointer then names that survivor instead of nothing, so list and an
+		// unnamed run keep working. Several survivors stay a person's choice
+		// (no guessing, #1208); a failed promotion clears the dead pointer and
+		// says so rather than claiming a default it never wrote. The pointer
+		// is re-read inside the lock, so a concurrent use is never stomped.
+		l.defaultLock(func() {
+			if cur, _ := l.readActiveFile(); cur != name {
+				return // the pointer names something else now; leave it
+			}
+			if s := l.selectableNames(); len(s) == 1 {
+				survivor = s[0]
+				if atomicWrite(filepath.Join(l.dir, "active"), survivor+"\n") == nil {
+					promoted = survivor
+					return
+				}
+				promoteFailed = true
+			}
+			if err := os.Remove(filepath.Join(l.dir, "active")); err != nil && !os.IsNotExist(err) {
+				clearFailed = true
+			}
+		})
+	}
+	if clearFailed {
+		l.err("could not clear default profile")
+		return 1
 	}
 	fmt.Println(l.accent + "Removed" + l.reset + " " + name)
 	if len(l.confNames()) == 0 {
@@ -181,6 +205,10 @@ func (l *launcher) rm(args []string) int {
 		// repairable one way, and the removal summary names that way alone
 		// (GH-971). A skipped conf still marks a home that is not empty.
 		fmt.Println(noProfilesMsg)
+	} else if promoted != "" {
+		fmt.Println(l.dim + "Default profile: " + promoted + " (only remaining profile)" + l.reset)
+	} else if promoteFailed {
+		l.err("could not set the default profile — set one: ccmorph use " + survivor)
 	} else if clearedDefault {
 		// The default left with the profile; the removal summary is where that
 		// belongs, not two steps downstream at the next failed run (#652).
@@ -350,8 +378,16 @@ func (l *launcher) mv(args []string) int {
 		l.noProfile(from)
 		return 1
 	}
+	// `mv alpha alpha` is a no-op, not a collision: the name belongs to the
+	// profile already answering to it (#1219).
+	if from == to {
+		l.err("source and destination are the same profile; nothing renamed")
+		return 1
+	}
 	if l.exists(to) {
-		l.err("'" + to + "' already exists")
+		// The one "already exists" in the family that named no way out; the
+		// way out changes nothing about either profile.
+		l.err("'" + to + "' already exists. Choose another name.")
 		return 1
 	}
 	if twin := l.caseTwin(to); twin != "" {
@@ -390,7 +426,11 @@ func (l *launcher) mv(args []string) int {
 		}
 	}
 	if ok && l.active() == from {
-		ok = atomicWrite(filepath.Join(l.dir, "active"), to+"\n") == nil
+		// The pointer moves with the name, as one step of the state root's
+		// default lock (#1219).
+		l.defaultLock(func() {
+			ok = atomicWrite(filepath.Join(l.dir, "active"), to+"\n") == nil
+		})
 	}
 	if !ok {
 		if paths.Lexists(l.conf(to)) {

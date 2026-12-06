@@ -426,6 +426,190 @@ def test_an_unnamed_run_with_claude_arguments_uses_the_live_default(box):
     assert 'ARGS [-p] [hi]' in box.log()
 
 
+def test_a_misspelled_profile_is_suggested_only_when_one_name_is_close(box):
+    """#1219: use, run and doctor answered a near-miss with the bare Profiles
+    list. A unique one-edit miss among the selectable profiles is now asked
+    back by name; ties, misses, case twins and skipped confs keep their
+    answers, and no misspelled word launches or writes anything."""
+    box.conf('work', 'type=sub\nemail=me@example.invalid\n')
+    box.conf('tok', 'type=token\ntoken=sk-ant-oat-canary\n')
+    for cmd in ('use', 'run'):
+        out = box.run(cmd, 'wrok')
+        assert out.returncode == 1, cmd
+        assert "no profile 'wrok'. Did you mean 'work'?" in out.stderr, (cmd, out.stderr)
+    doc = box.run('doctor', 'wrok')
+    assert doc.returncode == 1, doc.stdout
+    assert "Did you mean 'work'?" in doc.stderr + doc.stdout, (doc.stderr, doc.stdout)
+    assert box.log() == '', box.log()  # a suggestion never runs the profile it names
+    box.conf('apitest', 'type=apikey\napi_key=canary-key\nbase_url=https://gw.example.invalid\n')
+    api = box.run('doctor', 'apitst')
+    assert api.returncode == 1
+    assert "Did you mean 'apitest'?" in api.stderr + api.stdout, (api.stderr, api.stdout)
+
+    # A unique match only: 'wark' sits one edit from both work and park, so
+    # the answer stays the plain list the reader can decide from.
+    box.conf('park', 'type=sub\nemail=me@example.invalid\n')
+    tie = box.run('use', 'wark')
+    assert tie.returncode == 1
+    assert 'Did you mean' not in tie.stderr, tie.stderr
+    assert 'Profiles:' in tie.stderr, tie.stderr
+    # No match at all: the list, as before.
+    far = box.run('use', 'zzz')
+    assert far.returncode == 1 and 'Did you mean' not in far.stderr, far.stderr
+    assert 'Profiles:' in far.stderr, far.stderr
+    # A case-only miss keeps the exact twin sentence — letter case is not a
+    # fuzzy match.
+    twin = box.run('use', 'WORK')
+    assert 'Did you mean' in twin.stderr and 'letter case' in twin.stderr, twin.stderr
+    # A conf the chooser skips is never suggested: the suggestion speaks only
+    # names a session could run.
+    other = Box(box.home / 'other')
+    other.conf('tok', 'type=token\ntoken=sk-ant-oat-canary\n')
+    other.conf('wrok', 'type=nosuchkind\n')
+    skipped = other.run('use', 'wrk')
+    assert skipped.returncode == 1
+    assert "Did you mean 'wrok'" not in skipped.stderr, skipped.stderr
+    # Exact profile beats the matcher, and a retired/alias word still routes:
+    # a profile named like a verb is told how to launch, not "corrected".
+    named = box.run('list')
+    assert named.returncode == 0
+    prof = box.run('work')
+    assert prof.returncode == 1 and 'To launch that profile: ccmorph run work' in prof.stderr, prof.stderr
+    routed = box.run('remove', 'park')
+    assert routed.returncode == 1 and 'Run: ccmorph rm park' in routed.stderr, routed.stderr
+    assert "Did you mean 'ccmorph rm'?" not in routed.stderr  # alias routing is not a guess
+
+
+def test_mv_refuses_a_no_op_and_an_occupied_target_with_a_way_out(box):
+    """#1219: mv alpha alpha answered 'alpha already exists' (wrong diagnosis)
+    and that was the one error in the family naming no way out. A same-name
+    rename is now refused as a no-op, an occupied destination offers another
+    name, and no refusal changes either profile."""
+    box.conf('alpha', 'type=sub\nemail=me@example.invalid\n')
+    box.conf('beta', 'type=sub\nemail=me@example.invalid\n')
+    before = {n: (box.state / f'{n}.conf').read_bytes() for n in ('alpha', 'beta')}
+    same = box.run('mv', 'alpha', 'alpha')
+    assert same.returncode == 1
+    assert 'source and destination are the same profile; nothing renamed' in same.stderr, same.stderr
+    assert 'already exists' not in same.stderr, same.stderr
+    gone = box.run('mv', 'ghost', 'ghost')
+    assert gone.returncode == 1 and "no profile 'ghost'" in gone.stderr, gone.stderr
+    occupied = box.run('mv', 'alpha', 'beta')
+    assert occupied.returncode == 1
+    assert "'beta' already exists. Choose another name." in occupied.stderr, occupied.stderr
+    # Case-only rename keeps its own refusal (rule: a volume may ignore case).
+    fold = box.run('mv', 'alpha', 'ALPHA')
+    assert fold.returncode == 1 and 'only by letter case' in fold.stderr, fold.stderr
+    for n, text in before.items():
+        assert (box.state / f'{n}.conf').read_bytes() == text, n
+    assert box.log() == '' and box.active is None
+    ok = box.run('mv', 'alpha', 'gamma')
+    assert ok.returncode == 0, ok.stderr
+    assert (box.state / 'gamma.conf').exists() and not (box.state / 'alpha.conf').exists()
+
+
+def test_removing_the_default_promotes_the_sole_survivor_and_never_guesses(tmp_path):
+    """#1219: removing the default left no default at all even with one
+    survivor. Exactly one selectable survivor is now promoted and named — the
+    promotion the first add makes — while several survivors, none, a skipped
+    survivor-only home and a cancelled removal all keep their repairs."""
+    # Sole survivor: promoted, named, and list and a bare run use it.
+    box = Box(tmp_path)
+    box.conf('work', 'type=sub\nemail=me@example.invalid\n')
+    box.conf('tok', 'type=token\ntoken=sk-ant-oat-canary\n')
+    assert box.run('use', 'work').returncode == 0
+    out = box.run('rm', 'work', answer='y\n')
+    assert out.returncode == 0, out.stderr
+    assert 'Default profile: tok (only remaining profile)' in out.stdout, out.stdout
+    assert box.active == 'tok'
+    listed = box.run('list')
+    tok_row = next(line for line in listed.stdout.splitlines() if ' tok (' in line)
+    assert tok_row.lstrip().startswith('*'), listed.stdout
+    assert box.run('run').returncode == 0, box.run('run').stderr
+    assert 'PROFILE=tok' in box.log(), box.log()
+
+    # Several usable survivors: no guessing — the pointer is cleared and use
+    # is named.
+    box2 = Box(tmp_path / 'many')
+    for n in ('work', 'tok', 'gw'):
+        box2.conf(n, {'work': 'type=sub\nemail=me@example.invalid\n',
+                      'tok': 'type=token\ntoken=sk-ant-oat-canary\n',
+                      'gw': 'type=apikey\napi_key=canary-key\nbase_url=https://gw.example.invalid\n'}[n])
+    assert box2.run('use', 'work').returncode == 0
+    many = box2.run('rm', 'work', answer='y\n')
+    assert many.returncode == 0, many.stderr
+    assert 'Default profile:' not in many.stdout, many.stdout
+    assert 'set one: ccmorph use <profile>' in many.stderr, many.stderr
+    assert box2.active is None
+    bare = box2.run('run')
+    assert bare.returncode == 1 and 'no default profile set' in bare.stderr, bare.stderr
+
+    # Sole usable survivor beside a skipped conf: the usable one is promoted;
+    # a skipped conf is not selectable and is not guessed at.
+    box3 = Box(tmp_path / 'skipped')
+    box3.conf('work', 'type=sub\nemail=me@example.invalid\n')
+    box3.conf('tok', 'type=token\ntoken=sk-ant-oat-canary\n')
+    box3.conf('bad', 'type=nosuchkind\n')
+    assert box3.run('use', 'work').returncode == 0
+    sk = box3.run('rm', 'work', answer='y\n')
+    assert sk.returncode == 0, sk.stderr
+    assert 'Default profile: tok (only remaining profile)' in sk.stdout, sk.stdout
+    assert box3.active == 'tok'
+
+    # No usable survivor at all: the home is one repair away and says so once.
+    box4 = Box(tmp_path / 'none')
+    box4.conf('work', 'type=sub\nemail=me@example.invalid\n')
+    assert box4.run('use', 'work').returncode == 0
+    gone = box4.run('rm', 'work', answer='y\n')
+    assert gone.returncode == 0, gone.stderr
+    assert 'No profiles yet' in gone.stdout, gone.stdout
+    assert box4.active is None
+
+    # Removing a NON-default touches the pointer and says nothing about it.
+    box5 = Box(tmp_path / 'nondefault')
+    box5.conf('work', 'type=sub\nemail=me@example.invalid\n')
+    box5.conf('tok', 'type=token\ntoken=sk-ant-oat-canary\n')
+    assert box5.run('use', 'work').returncode == 0
+    side = box5.run('rm', 'tok', answer='y\n')
+    assert side.returncode == 0, side.stderr
+    assert 'Default profile:' not in side.stdout + side.stderr, side.stdout + side.stderr
+    assert box5.active == 'work'
+
+    # A cancelled removal removes nothing and promotes nothing.
+    box6 = Box(tmp_path / 'cancelled')
+    box6.conf('work', 'type=sub\nemail=me@example.invalid\n')
+    box6.conf('tok', 'type=token\ntoken=sk-ant-oat-canary\n')
+    assert box6.run('use', 'work').returncode == 0
+    no = box6.run('rm', 'work', answer='n\n')
+    assert no.returncode == 1
+    assert (box6.state / 'work.conf').exists() and box6.active == 'work'
+
+
+def test_add_says_what_it_did_to_the_default(tmp_path):
+    """#1219: the second add said nothing while the first named its promotion,
+    so users guessed. Every successful add now reports what the pointer does:
+    first default made, existing default kept and named, or why a broken
+    pointer still names nothing usable — and it never rewrites a live one."""
+    box = Box(tmp_path)
+    box.stub_oauth_claude('me@example.com')
+    first = box.run('add', 'work', answer='1\n')
+    assert first.returncode == 0, (first.stdout, first.stderr)
+    assert 'Default profile: work (first profile)' in first.stdout, first.stdout
+    assert box.active == 'work'
+    second = box.run('add', 'tok2', answer='2\nsk-ant-oat01-pasted-example-fixture-not-real-00000\n')
+    assert second.returncode == 0, (second.stdout, second.stderr)
+    assert 'Default profile: work (unchanged)' in second.stdout, second.stdout
+    assert box.active == 'work'  # the live pointer was not rewritten
+    # A stale pointer is named with its repair; the add still does not
+    # silently repoint it.
+    (box.state / 'active').write_text('ghost\n')
+    stale = box.run('add', 'three', answer='3\ncustom\nhttps://gw.example\nsecret-key\n')
+    assert stale.returncode == 0, (stale.stdout, stale.stderr)
+    assert 'Default profile: unchanged' in stale.stdout, stale.stdout
+    assert 'ghost' in stale.stdout and 'ccmorph use' in stale.stdout, stale.stdout
+    assert (box.state / 'active').read_text() == 'ghost\n'
+
+
 def test_a_stale_default_in_an_empty_home_says_the_add_sentence_once(tmp_path):
     """#1219: bare run with active=ghost and zero profiles printed the add
     sentence twice — resolveDefault's cause embeds it when no confs exist and
@@ -1211,18 +1395,24 @@ def test_retired_verbs_point_at_their_replacement_and_launch_nothing(box):
 
 
 # A guessed or mistyped command names the real one, and the profile list stays
-# for a word that could be a profile (#266).
+# for a word that could be a profile (#266). #1219 split the two voices: an
+# explicit alias or retired verb still routes ("Run: ccmorph rm gw"), while a
+# typo is answered with a question naming only the close valid verb — never
+# with the caller's own operands replayed behind it (#1219).
 @pytest.mark.parametrize('argv, hint', [
     (('ls',), 'Run: ccmorph list'),
-    (('lst',), 'Run: ccmorph list'),
+    (('lst',), "Did you mean 'ccmorph list'?"),
     (('remove', 'gw'), 'Run: ccmorph rm gw'),
     (('delete', 'gw'), 'Run: ccmorph rm gw'),
     (('rename', 'a', 'b'), 'Run: ccmorph mv a b'),
     (('switch', 'gw'), 'Run: ccmorph use gw'),
-    (('profil',), 'Run: ccmorph profile'),
+    (('profil',), "Did you mean 'ccmorph profile'?"),
+    # ad work printed a hard-coded "Run: ccmorph add work" that faked a
+    # suggestion by replaying the operand; it is now a question about the verb.
+    (('ad', 'work'), "Did you mean 'ccmorph add'?"),
 ], ids=['ls-issue-266', 'lst-issue-266', 'remove-issue-266',
         'delete-issue-266', 'rename-issue-266', 'switch-issue-266',
-        'profil-issue-413'])
+        'profil-issue-413', 'ad-issue-1219'])
 def test_a_guessed_command_names_the_real_one_and_prints_no_profile_list(box, argv, hint):
     seed(box)
     out = box.run(*argv)
@@ -1230,6 +1420,11 @@ def test_a_guessed_command_names_the_real_one_and_prints_no_profile_list(box, ar
     assert f"unknown command '{argv[0]}'" in out.stderr
     assert hint in out.stderr, out.stderr
     assert 'profiles:' not in out.stderr
+    # A question never replays the caller's words.
+    if 'Did you mean' in out.stderr:
+        after = out.stderr.split('Did you mean', 1)[1]
+        for word in argv[1:]:
+            assert word not in after, out.stderr
     assert box.log() == '' and box.active is None
 
 

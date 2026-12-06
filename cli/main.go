@@ -250,8 +250,13 @@ func (l *launcher) unknown(first string, args []string) int {
 		l.accountsHint()
 		return 1
 	}
+	// A typo gets a question, not an order: naming a command ccmorph did not
+	// run, then echoing the caller's own operands behind it, read as an
+	// automatic correction the parser never made (#1219). Only a unique close
+	// valid verb is offered, by its own name, never with the user's words.
 	if now := oneEditFrom(first, realVerbs); now != "" {
-		return l.retired(first, now, args)
+		l.err("unknown command '" + first + "'. Did you mean 'ccmorph " + now + "'?")
+		return 1
 	}
 	l.err("unknown command '" + first + "'. Run: ccmorph --help")
 	if profile.ValidName(first) {

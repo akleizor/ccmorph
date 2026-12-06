@@ -107,13 +107,34 @@ func (l *launcher) add(args []string) int {
 	if rc != 0 {
 		return rc
 	}
-	if active := filepath.Join(l.dir, "active"); !paths.Lexists(active) {
-		if atomicWrite(active, name+"\n") == nil {
-			fmt.Println(l.dim + "Default profile: " + name + " (first profile)" + l.reset)
-		}
-	}
+	l.reportDefaultAfterAdd(name)
 	fmt.Println("Next: ccmorph run " + name)
 	return 0
+}
+
+// reportDefaultAfterAdd tells whoever just added a profile what the default
+// pointer says now (#1219): this add made the first default, the existing live
+// default stands untouched and is named, or the pointer names nothing usable
+// and the reason is stated with its repair. A pointer that still resolves is
+// never rewritten, and the whole section is one step of the state root's
+// default lock, re-read inside it.
+func (l *launcher) reportDefaultAfterAdd(name string) {
+	l.defaultLock(func() {
+		switch spelling, err := l.readActiveSpelling(); {
+		case err != nil:
+			fmt.Println(l.dim + "Default profile: unchanged — the saved default could not be read; repair it with: ccmorph use <profile>" + l.reset)
+		case spelling == "":
+			if atomicWrite(filepath.Join(l.dir, "active"), name+"\n") == nil {
+				fmt.Println(l.dim + "Default profile: " + name + " (first profile)" + l.reset)
+			} else {
+				fmt.Println(l.dim + "Default profile: could not be set — choose one: ccmorph use " + name + l.reset)
+			}
+		case !l.exists(spelling):
+			fmt.Println(l.dim + "Default profile: unchanged — it still names '" + spelling + "', which no longer exists; set one: ccmorph use <profile>" + l.reset)
+		default:
+			fmt.Println(l.dim + "Default profile: " + spelling + " (unchanged)" + l.reset)
+		}
+	})
 }
 
 // menuTryLimit is how many wrong answers a piped menu re-asks for before it

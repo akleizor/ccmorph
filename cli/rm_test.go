@@ -446,18 +446,26 @@ func rmOutput(t *testing.T, l *launcher, name, answer string) (string, string, i
 func TestRmNamesTheWayOnWhenTheLastProfileGoes(t *testing.T) {
 	// remaining names the confs still on disk after the removal, and active
 	// the default before it ("" for none).
+	// GH-1219 changed the one-survivor row of this table: removing the default
+	// with exactly one selectable survivor now promotes and names that survivor
+	// (the promotion the first add makes) instead of leaving no default and
+	// asking for use. Two survivors is still a person's choice, so the use
+	// hint stands there. promote is the sole-survivor sentence expected, "" for
+	// none.
 	for _, c := range []struct {
 		name            string
 		confs, active   []string
 		removed, answer string
 		add, use        bool
+		promote         string
 	}{
-		{"the last profile was the default", []string{"work"}, []string{"work"}, "work", "y\n", true, false},
-		{"the last profile was not the default", []string{"work"}, nil, "work", "y\n", true, false},
-		{"another profile remains and it was the default", []string{"work", "home"}, []string{"work"}, "work", "y\n", false, true},
-		{"another profile remains and it was not the default", []string{"work", "home"}, []string{"home"}, "work", "y\n", false, false},
-		{"only a skipped conf remains after the default", []string{"work"}, []string{"work"}, "work", "y\n", false, true},
-		{"the removal is declined", []string{"work"}, []string{"work"}, "work", "n\n", false, false},
+		{"the last profile was the default", []string{"work"}, []string{"work"}, "work", "y\n", true, false, ""},
+		{"the last profile was not the default", []string{"work"}, nil, "work", "y\n", true, false, ""},
+		{"another profile remains and it was the default", []string{"work", "home"}, []string{"work"}, "work", "y\n", false, false, "home"},
+		{"two others remain and it was the default", []string{"work", "home", "gw"}, []string{"work"}, "work", "y\n", false, true, ""},
+		{"another profile remains and it was not the default", []string{"work", "home"}, []string{"home"}, "work", "y\n", false, false, ""},
+		{"only a skipped conf remains after the default", []string{"work"}, []string{"work"}, "work", "y\n", false, true, ""},
+		{"the removal is declined", []string{"work"}, []string{"work"}, "work", "n\n", false, false, ""},
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			state, home := t.TempDir(), t.TempDir()
@@ -496,6 +504,14 @@ func TestRmNamesTheWayOnWhenTheLastProfileGoes(t *testing.T) {
 			if gotAdd != c.add || gotUse != c.use {
 				t.Fatalf("add hint %v (want %v), use hint %v (want %v)\nstdout: %q\nstderr: %q",
 					gotAdd, c.add, gotUse, c.use, out, stderr)
+			}
+			if c.promote != "" {
+				if !strings.Contains(out, "Default profile: "+c.promote+" (only remaining profile)") {
+					t.Fatalf("sole survivor not promoted and named:\nstdout: %q", out)
+				}
+				if b, err := os.ReadFile(filepath.Join(state, "active")); err != nil || string(b) != c.promote+"\n" {
+					t.Fatalf("promoted default = %q (err %v), want %q", b, err, c.promote)
+				}
 			}
 			if c.add {
 				// The removal's own line comes first; the repair is last.

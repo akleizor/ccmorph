@@ -9,6 +9,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"syscall"
 
 	"github.com/akleizor/ccmorph/ctxwindow"
 	"github.com/akleizor/ccmorph/profile"
@@ -255,15 +256,38 @@ func (l *launcher) accountsHint() {
 const noProfilesMsg = ctxwindow.NoProfilesMsg
 
 // noProfileMsg is the one answer every verb gives a name with no .conf: the
-// profiles that do exist, or how to make the first.
+// profiles that do exist, or how to make the first. A unique one-edit miss
+// among the selectable profiles is asked back by name — a real near-spelling
+// check, run over names the chooser would offer (#1219); a tie, a miss, or a
+// skipped or invalid conf leaves the plain list, which still spots the typo.
 func (l *launcher) noProfileMsg(name string) string {
 	if twin := l.caseTwin(name); twin != "" {
 		return "no profile '" + name + "'. Did you mean '" + twin + "'? Profile names match letter case exactly."
+	}
+	if near := oneEditFrom(name, l.selectableNames()); near != "" {
+		return "no profile '" + name + "'. Did you mean '" + near + "'?"
 	}
 	if names := l.confNames(); len(names) > 0 {
 		return "no profile '" + name + "'. Profiles: " + strings.Join(names, " ")
 	}
 	return "no profile '" + name + "'. " + noProfilesMsg
+}
+
+// selectableNames is the one walk the profile chooser's row builder makes,
+// reduced to the names it would offer: valid spellings whose conf parses.
+// Quiet — it never prints a skip notice — and used only to answer a near-miss,
+// so a conf the chooser skips can never be suggested.
+func (l *launcher) selectableNames() []string {
+	var names []string
+	for _, n := range l.confNames() {
+		if !profile.ValidName(n) {
+			continue
+		}
+		if _, ok := l.readQuiet(n); ok {
+			names = append(names, n)
+		}
+	}
+	return names
 }
 
 // caseClashMsg names the profile a new or renamed name collides with on a
@@ -508,12 +532,48 @@ func (l *launcher) use(args []string) int {
 	if !ok || !l.setupDir(name, f["type"], liveSilent) {
 		return 1
 	}
-	if err := atomicWrite(filepath.Join(l.dir, "active"), name+"\n"); err != nil {
+	var werr error
+	l.defaultLock(func() { werr = atomicWrite(filepath.Join(l.dir, "active"), name+"\n") })
+	if werr != nil {
 		l.err("could not set default profile")
 		return 1
 	}
 	fmt.Println(l.accent + "Default set" + l.reset + " to " + l.bold + name + l.reset)
 	return 0
+}
+
+// defaultLock runs body with the state root's short default-pointer lock
+// held, then releases it. add, rm, mv and use read, compare and write the
+// active file as one step, so a promotion computed from a stale read cannot
+// stomp a concurrent use (#1219). The lock is taken only around those pointer
+// sections — never across a prompt, a picker or a network ask — and only once
+// the caller's own profile lock is held. Like every lock ccmorph owns, the
+// file is regular, 0600 and owned by this user; a foreign object at the path
+// refuses the lock, and a held lock that will not free within the launch
+// path's bound runs body unprotected rather than hang the command — the same
+// bound-and-continue rule as every other FlockWithin caller.
+func (l *launcher) defaultLock(body func()) {
+	p := filepath.Join(l.dir, ".default.lock")
+	if fi, err := os.Lstat(p); err == nil &&
+		(!fi.Mode().IsRegular() || fi.Mode().Perm()&0o077 != 0 || !ownedByMe(fi)) {
+		body() // someone else's object at our lock path: refuse to lock through it
+		return
+	}
+	f, err := os.OpenFile(p, os.O_CREATE|os.O_RDWR, 0o600)
+	if err != nil {
+		body()
+		return
+	}
+	defer f.Close()
+	if fi, err := f.Stat(); err == nil && fi.Mode().IsRegular() && ownedByMe(fi) {
+		paths.FlockWithin(f, syscall.LOCK_EX) // best-effort; body runs either way
+	}
+	body()
+}
+
+func ownedByMe(fi os.FileInfo) bool {
+	st, ok := fi.Sys().(*syscall.Stat_t)
+	return ok && int(st.Uid) == os.Getuid()
 }
 
 // atomicWrite is _ccm_atomic_write_unlocked: a 0600 temp beside the target, renamed over it.
