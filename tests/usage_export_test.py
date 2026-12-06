@@ -1581,13 +1581,25 @@ def test_usage_export_stdout_modes_catches_non_tty_hang_issue_1230(tmp_path, mon
 
 def test_usage_export_drains_pty_and_stderr_while_child_runs_issue_1230():
     # Force backpressure on both descriptors, independent of host PTY/pipe size.
-    line = "x" * 1023
-    repeats = 2048
-    argv = ["/bin/sh", "-c", 'i=0; while [ "$i" -lt "$2" ]; do '
-            'printf "%s\\n" "$1"; printf "%s\\n" "$1" >&2; i=$((i+1)); done',
-            "pty-writer", line, str(repeats)]
-    ran, stdout = _run_on_pty(argv, {"PATH": ""})
-    assert ran.returncode == 0
-    expected = (line.encode() + b"\n") * repeats
-    assert stdout == expected
-    assert ran.stderr == expected
+    # Use a binary writer with no newline translation; the exporter cases
+    # above already check the report's line endings on a PTY.
+    repeats = 4096
+    writer = """
+import os
+import sys
+
+for i in range(int(sys.argv[1])):
+    block = f'{i:08x}'.encode() * 64
+    for fd in (1, 2):
+        pending = memoryview(block)
+        while pending:
+            pending = pending[os.write(fd, pending):]
+"""
+    ran, stdout = _run_on_pty([sys.executable, "-I", "-c", writer, str(repeats)], {"PATH": ""})
+    assert ran.returncode == 0, ran.stderr[-200:]
+    expected = b"".join(f"{i:08x}".encode() * 64 for i in range(repeats))
+    # Keep byte equality, but don't ask pytest to diff multi-megabyte buffers.
+    for name, actual in (("PTY stdout", stdout), ("stderr", ran.stderr)):
+        if actual != expected:
+            pytest.fail(f"{name} differs from the writer's payload "
+                        f"({len(actual)} bytes captured, expected {len(expected)})")
