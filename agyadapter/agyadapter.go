@@ -27,13 +27,16 @@ import (
 	"github.com/akleizor/ccmorph/util"
 )
 
-// Model is one row of `agy models` in the listing's own shape: the id a
-// request names and its display name.
+// Model is one row of `agy models`: the id a request names, its display name,
+// and the inference endpoint the launch classifier can use without a probe.
 type Model struct {
-	ID          string `json:"id"`
-	Object      string `json:"object"`
-	DisplayName string `json:"display_name,omitempty"`
+	ID                 string   `json:"id"`
+	Object             string   `json:"object"`
+	DisplayName        string   `json:"display_name,omitempty"`
+	SupportedEndpoints []string `json:"supported_endpoints"`
 }
+
+const inferenceEndpoint = "/v1/messages"
 
 // Result is one `agy -p --output-format json` answer.
 type Result struct {
@@ -64,7 +67,7 @@ func (s *Server) Handler() http.Handler {
 		w.WriteHeader(http.StatusOK)
 	})
 	mux.HandleFunc("/v1/models", s.models)
-	mux.HandleFunc("/v1/messages", s.messages)
+	mux.HandleFunc(inferenceEndpoint, s.messages)
 	return mux
 }
 
@@ -95,7 +98,7 @@ func (s *Server) models(w http.ResponseWriter, r *http.Request) {
 	}
 	rows := make([]Model, 0, len(list))
 	for _, m := range list {
-		rows = append(rows, Model{ID: m.ID, Object: "model", DisplayName: m.Name})
+		rows = append(rows, Model{ID: m.ID, Object: "model", DisplayName: m.Name, SupportedEndpoints: []string{inferenceEndpoint}})
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"data": rows, "has_more": false})
 }

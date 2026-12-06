@@ -145,17 +145,18 @@ func TestKeyIsRequiredWhenSet(t *testing.T) {
 	}
 }
 
-// TestModelsListIsTheAnthropicShape: the listing rows say object=model and
-// carry the display name, so ccmorph's picker reads it like any gateway.
+// TestModelsListIsTheAnthropicShape pins the metadata the picker and launch
+// classifier read, including the inference endpoint on every row.
 func TestModelsListIsTheAnthropicShape(t *testing.T) {
 	s := &Server{Agy: fakeAgy(t, okScript)}
 	rec := httptest.NewRecorder()
 	s.Handler().ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/v1/models", nil))
 	var list struct {
 		Data []struct {
-			ID          string `json:"id"`
-			Object      string `json:"object"`
-			DisplayName string `json:"display_name"`
+			ID                 string   `json:"id"`
+			Object             string   `json:"object"`
+			DisplayName        string   `json:"display_name"`
+			SupportedEndpoints []string `json:"supported_endpoints"`
 		} `json:"data"`
 	}
 	if err := json.Unmarshal(rec.Body.Bytes(), &list); err != nil {
@@ -163,5 +164,10 @@ func TestModelsListIsTheAnthropicShape(t *testing.T) {
 	}
 	if len(list.Data) != 2 || list.Data[0].Object != "model" || list.Data[0].DisplayName != "Gemini 4 Carbon (Low)" {
 		t.Fatalf("listing = %+v", list.Data)
+	}
+	for _, row := range list.Data {
+		if len(row.SupportedEndpoints) != 1 || row.SupportedEndpoints[0] != "/v1/messages" {
+			t.Fatalf("row %s declares supported_endpoints %v, want [\"/v1/messages\"]: without it launch classification reads the row as unusable and falls back to an agy -p turn that exceeds the 30 s launch bound", row.ID, row.SupportedEndpoints)
+		}
 	}
 }
