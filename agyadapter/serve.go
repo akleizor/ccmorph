@@ -22,7 +22,7 @@ import (
 func Serve(args []string) int {
 	fs := flag.NewFlagSet("agy-serve", flag.ContinueOnError)
 	port := fs.Int("port", 0, "loopback port (0 picks a free one)")
-	fs.String("tmp", "", "this bridge's scratch dir, named for ownership")
+	fs.String("tmp", "", "this bridge's scratch dir, named in argv for ownership; the value is not read")
 	agy := fs.String("agy", "agy", "agy executable")
 	if err := fs.Parse(args); err != nil {
 		return 2

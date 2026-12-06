@@ -34,11 +34,10 @@ func bridgeStart(args []string, _ io.Reader, out, errw io.Writer) int {
 	// A launcher from before the conf operand keeps naming four words: it
 	// outlives an update and re-execs this core by path, so the conf is
 	// derived from the auth directory it already holds.
-	confPath, logPath := "", args[3]
+	logPath := args[3]
+	confPath := filepath.Join(filepath.Dir(filepath.Dir(authDir)), profile+".conf")
 	if len(args) == 5 {
 		confPath, logPath = args[3], args[4]
-	} else {
-		confPath = filepath.Join(filepath.Dir(filepath.Dir(authDir)), profile+".conf")
 	}
 	fail := func(msg string) int { fmt.Fprintln(errw, "ccmorph: "+msg); return 1 }
 	raw := make([]byte, 16)
@@ -107,7 +106,7 @@ func serveBridge(profile string, cmd *exec.Cmd, port int, key, tmp, logPath stri
 	if env == nil {
 		env = os.Environ()
 	}
-	cmd.Env = slices.DeleteFunc(slices.Clone(env), func(entry string) bool {
+	cmd.Env = slices.DeleteFunc(env, func(entry string) bool {
 		return strings.HasPrefix(entry, "AGENT_DISPATCH_JOB=")
 	})
 	cmd.Stdout, cmd.Stderr = logf, logf

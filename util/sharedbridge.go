@@ -158,15 +158,12 @@ func owns(pid int, tmp string) (yours, known bool) {
 	}
 	argv, ok := argvOfPID(pid)
 	if ok {
-		if strings.Contains(strings.Join(argv, " "), filepath.Join(tmp, "config.yaml")) {
-			return true, true
-		}
 		for i := 0; i+1 < len(argv); i++ {
 			if argv[i] == "--tmp" && argv[i+1] == tmp {
 				return true, true
 			}
 		}
-		return false, true
+		return strings.Contains(strings.Join(argv, " "), filepath.Join(tmp, "config.yaml")), true
 	}
 	if proc.Probe(pid) == proc.Gone {
 		return false, true // the pid is gone: dead, not doubt
