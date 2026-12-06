@@ -103,10 +103,8 @@ type agyGroup struct {
 	Buckets     []agyBucket `json:"buckets"`
 }
 
-// agyReading turns the CLI's usage reply into windows. Ids are the router's
-// lengths — "7d" for the weekly window, "5h" for the five-hour one — and each
-// window carries the ids its group covers, as a pool reports one fraction for
-// every model that draws on it.
+// agyReading parses the Antigravity CLI's usage reply and maps its pools to
+// windows.
 func agyReading(out []byte, models []util.AgyModel) ([]Window, error) {
 	var r struct {
 		Status  string `json:"status"`
@@ -126,8 +124,17 @@ func agyReading(out []byte, models []util.AgyModel) ([]Window, error) {
 		}
 		return nil, errors.New("agy usage did not succeed")
 	}
+	return groupWindows(r.Command.Data.Groups, models)
+}
+
+// groupWindows turns a plan's pools into windows, shared by the CLI's usage
+// reply and Antigravity's own quota summary. Ids are the router's lengths —
+// "7d" for the weekly window, "5h" for the five-hour one — and each window
+// carries the ids its group covers, as a pool reports one fraction for every
+// model that draws on it.
+func groupWindows(groups []agyGroup, models []util.AgyModel) ([]Window, error) {
 	var ws []Window
-	for _, g := range r.Command.Data.Groups {
+	for _, g := range groups {
 		// A pool whose models do not resolve cannot be paced: its windows are
 		// left out, never emitted with an empty list (which means every model).
 		covered, ok := agyGroupModels(g, models)
@@ -147,9 +154,9 @@ func agyReading(out []byte, models []util.AgyModel) ([]Window, error) {
 			if b.RemainingFraction == nil {
 				continue
 			}
-			// The label names the pool by its first model's family ("7d
-			// claude"), as the antigravity reader does, so the 8-column label
-			// leaves room for the bar, the percent and the reset.
+			// The label names the pool by its first model's family ("7d claude"),
+			// so the 8-column label leaves room for the bar, the percent and the
+			// reset.
 			label := id
 			if len(covered) > 0 {
 				if family, _, _ := strings.Cut(covered[0], "-"); family != "" {
@@ -166,7 +173,7 @@ func agyReading(out []byte, models []util.AgyModel) ([]Window, error) {
 		}
 	}
 	if len(ws) == 0 {
-		return nil, errors.New("agy usage carried no window")
+		return nil, errors.New("the plan carried no window")
 	}
 	return ws, nil
 }
