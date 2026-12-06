@@ -156,6 +156,8 @@ func probeListing(base, key, via string, name bool, headers []string) (body, cod
 			config += "noproxy = \"*\"\n"
 		} else {
 			config += "proxy = \"" + escCred(proxy.String()) + "\"\n"
+			// Curl must not reapply its own (lowercase-first) exemptions.
+			config += "noproxy = \"\"\n"
 			viaProxy = true
 		}
 	}

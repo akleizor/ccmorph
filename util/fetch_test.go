@@ -3,6 +3,8 @@ package util
 import (
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"strings"
 	"sync"
 	"testing"
@@ -81,8 +83,7 @@ func TestEffectiveACWFollowsTheEnginesOrder(t *testing.T) {
 func TestProbeListingViaTakesTheProfilesRoute(t *testing.T) {
 	// The route is the subject, so the ambient one is pinned here (#774): an
 	// inherited NO_PROXY would exempt every base and test nothing.
-	t.Setenv("NO_PROXY", "")
-	t.Setenv("no_proxy", "")
+	cleanListingProxyEnv(t)
 	var mu sync.Mutex
 	var proxied, direct []string
 	directGW := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -131,6 +132,18 @@ func TestProbeListingViaTakesTheProfilesRoute(t *testing.T) {
 		t.Errorf("the bridge carried a loopback probe: %v", got)
 	}
 
+	t.Setenv("NO_PROXY", "other.invalid")
+	t.Setenv("no_proxy", "*")
+	body, code, why = ProbeListingVia(knobbed, "k-p", bridge.URL)
+	if code != "200" || body != `{"data":[{"id":"proxied-1"}]}` || why != "" {
+		t.Errorf("NO_PROXY precedence: body=%q code=%q why=%q", body, code, why)
+	}
+	if got := seen(proxied); len(got) != 1 || got[0] != "k-p "+knobbed+"/v1/models?limit=1000" {
+		t.Errorf("bridge saw %v with conflicting proxy exemptions", got)
+	}
+	proxied = nil
+	t.Setenv("no_proxy", "")
+
 	// NO_PROXY is exempt too: with the gateway out of reach on its own the
 	// probe falls silent with its cause, and the bridge hears nothing of it.
 	t.Setenv("NO_PROXY", "*")
@@ -143,5 +156,56 @@ func TestProbeListingViaTakesTheProfilesRoute(t *testing.T) {
 	}
 	if got := seen(proxied); len(got) != 0 {
 		t.Errorf("NO_PROXY was not honoured: the bridge saw %v", got)
+	}
+}
+
+func cleanListingProxyEnv(t *testing.T) {
+	t.Helper()
+	noProxy(t)
+	for _, k := range []string{"NO_PROXY", "no_proxy", "CCMORPH_UPSTREAM_PROXY", "CURL_HOME", "XDG_CONFIG_HOME"} {
+		t.Setenv(k, "")
+	}
+	t.Setenv("HOME", t.TempDir())
+}
+
+func TestProbeListingViaConfigLines(t *testing.T) {
+	cleanListingProxyEnv(t)
+	const base = "http://10.0.0.5:8080"
+	const via = "http://bridge:fixture-password@127.0.0.1:3128"
+	const proxyLine = `proxy = "` + via + `"`
+	for _, tc := range []struct {
+		name, base, via, upper, lower string
+		want                          string
+	}{
+		{"knob", base, via, "", "", proxyLine + "\n" + `noproxy = ""`},
+		{"precedence", base, via, "other.invalid", "*", proxyLine + "\n" + `noproxy = ""`},
+		{"no_proxy", base, via, "10.0.0.5", "", `noproxy = "*"`},
+		{"loopback", "http://127.0.0.1:9", via, "", "", `noproxy = "*"`},
+		{"empty", base, "", "", "", ""},
+		{"unusable", base, "not a url", "", "", ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Setenv("NO_PROXY", tc.upper)
+			t.Setenv("no_proxy", tc.lower)
+			dir := reachCurl(t, "exit 0")
+			warmCurl(t, dir)
+			ProbeListingVia(tc.base, "k", tc.via)
+			request, err := os.ReadFile(filepath.Join(dir, "request"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			if args := strings.Join(argLines(string(request)), "\n"); strings.Contains(args, "3128") {
+				t.Error("proxy URL appeared on argv")
+			}
+			var route []string
+			for _, line := range strings.Split(string(request), "\n") {
+				if strings.HasPrefix(line, "proxy = ") || strings.HasPrefix(line, "noproxy = ") {
+					route = append(route, line)
+				}
+			}
+			if got := strings.Join(route, "\n"); got != tc.want {
+				t.Errorf("curl stdin route = %q, want %q", got, tc.want)
+			}
+		})
 	}
 }

@@ -2118,6 +2118,12 @@ def _stop(server, thread):
     thread.join(HANG_TIMEOUT)
 
 
+def _clean_proxy_env():
+    return dict.fromkeys(("HTTP_PROXY", "http_proxy", "HTTPS_PROXY", "https_proxy",
+                          "ALL_PROXY", "all_proxy", "NO_PROXY", "no_proxy",
+                          "CCMORPH_UPSTREAM_PROXY", "CURL_HOME", "XDG_CONFIG_HOME"), "")
+
+
 @needs_loopback  # the stub proxies bind ports
 def test_doctor_gateway_row_answers_reachable_through_the_knob(tmp_path):
     """GH-1229: launch, hop, check and the reach probe dial the profile's
@@ -2134,9 +2140,7 @@ def test_doctor_gateway_row_answers_reachable_through_the_knob(tmp_path):
         conf = ("type=apikey\nbase_url=http://203.0.113.9:8080\napi_key=k\n"
                 f"env.CCMORPH_UPSTREAM_PROXY=http://127.0.0.1:{ok_server.server_port}\n")
         # The issue's symptom, verbatim: no other route to the base exists.
-        clean = {"HTTP_PROXY": "", "http_proxy": "", "HTTPS_PROXY": "",
-                 "https_proxy": "", "ALL_PROXY": "", "all_proxy": "",
-                 "NO_PROXY": "", "no_proxy": ""}
+        clean = _clean_proxy_env()
         result, _, _ = run_doctor(tmp_path, conf, profile="plain", env_extra=clean)
         assert "gateway: reachable (HTTP 200)" in result.stdout, result.stdout
         assert served.seen == ["http://203.0.113.9:8080/v1/models?limit=1000"]
@@ -2149,6 +2153,12 @@ def test_doctor_gateway_row_answers_reachable_through_the_knob(tmp_path):
         result, _, _ = run_doctor(tmp_path, conf, profile="ambient", env_extra=ambient)
         assert "gateway: reachable (HTTP 200)" in result.stdout, result.stdout
         assert "rejected the API key" not in result.stdout, result.stdout
+        assert refused.seen == []
+
+        result, _, _ = run_doctor(tmp_path, conf, profile="precedence",
+                                  env_extra=dict(ambient, NO_PROXY="other.invalid", no_proxy="*"))
+        assert "gateway: reachable (HTTP 200)" in result.stdout, result.stdout
+        assert len(served.seen) == 3
         assert refused.seen == []
     finally:
         _stop(ok_server, ok_thread)
@@ -2172,16 +2182,24 @@ printf '%s\\n' '__CCMORPH_STATUS__200'
                  "env.CCMORPH_UPSTREAM_PROXY=http://bridge.invalid:3128\n"),
         "plain": "type=apikey\nbase_url=http://203.0.113.9:8080\napi_key=k\n",
     }
+    clean = _clean_proxy_env()
+    cases["precedence"] = cases["knob"]
+    cases["noproxy"] = cases["knob"]
+    envs = {"precedence": dict(clean, NO_PROXY="other.invalid", no_proxy="*"),
+            "noproxy": dict(clean, NO_PROXY="203.0.113.9")}
     for profile, conf in cases.items():
-        result, _, bindir = run_doctor(tmp_path, conf, curl, profile=profile)
+        result, _, bindir = run_doctor(tmp_path, conf, curl, profile=profile,
+                                       env_extra=envs.get(profile, clean))
         assert result.returncode == 0, result.stdout + result.stderr
         lines = (bindir / "curl.args").read_text().splitlines()
         at = next(i for i, line in enumerate(lines) if line.startswith("header = "))
         argv, config = lines[:at], lines[at:]
-        if profile == "knob":
+        if profile in ("knob", "precedence"):
             assert 'proxy = "http://user:p%40ss@bridge.invalid:3128"' in config, config
             assert not any("bridge.invalid" in line for line in argv), argv
-        elif profile == "loop":
+            assert 'noproxy = ""' in config, config
+            assert not any("3128" in line or "p%40ss@bridge.invalid" in line for line in argv), argv
+        elif profile in ("loop", "noproxy"):
             # A proxy cannot reach this machine's 127.0.0.1: direct, explicitly.
             assert 'noproxy = "*"' in config, config
             assert not any("proxy" in line and "noproxy" not in line for line in config), config
