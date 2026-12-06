@@ -1434,24 +1434,35 @@ def _run_on_pty(argv, env):
             stderr = proc.stderr.fileno()
             chunks = {master: [], stderr: []}
             readers = [master, stderr]
-            while True:
+            while readers:
                 remaining = deadline - time.monotonic()
                 if remaining <= 0:
                     raise subprocess.TimeoutExpired(argv, HANG_TIMEOUT)
-                if proc.poll() is not None and stderr not in readers:
-                    # The child has exited; drain queued bytes without waiting
-                    # for EOF on the master, since we still hold the slave.
-                    ready = select.select(readers, [], [], 0)[0]
-                    if not ready:
+                exited = proc.poll() is not None and stderr not in readers
+                # A PTY may make queued bytes readable after child exit. Wait
+                # for a quiet interval rather than expecting EOF from a slave
+                # we deliberately still hold open.
+                ready = select.select(readers, [], [], min(0.05, remaining))[0]
+                if not ready:
+                    if exited and not select.select(readers, [], [], 0)[0]:
                         break
-                else:
-                    ready = select.select(readers, [], [], min(0.02, remaining))[0]
+                    continue
                 for fd in ready:
-                    chunk = os.read(fd, 65536)
+                    try:
+                        chunk = os.read(fd, 65536)
+                    except OSError as exc:
+                        if fd != master or exc.errno != errno.EIO:
+                            raise
+                        chunk = b""
                     if chunk:
                         chunks[fd].append(chunk)
                     else:
                         readers.remove(fd)
+            if proc.poll() is None:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    raise subprocess.TimeoutExpired(argv, HANG_TIMEOUT)
+                proc.wait(timeout=remaining)
             ran = subprocess.CompletedProcess(argv, proc.returncode, None, b"".join(chunks[stderr]))
             return ran, b"".join(chunks[master]).replace(b"\r\n", b"\n")
         finally:
@@ -1577,6 +1588,65 @@ def test_usage_export_stdout_modes_catches_non_tty_hang_issue_1230(tmp_path, mon
     assert pty_passed == [True]
     with pytest.raises(ChildProcessError):
         os.waitpid(int(pid_file.read_text()), os.WNOHANG)  # already reaped
+
+
+@pytest.mark.parametrize("end", ["late-bytes", "eio"])
+def test_usage_export_finishes_pty_capture_issue_1230(monkeypatch, end):
+    # Drive a real child and PTY, but control final readiness so the test does
+    # not depend on winning a scheduling race or on the host's EOF spelling.
+    real_select, real_read, popen = select.select, os.read, subprocess.Popen
+    proc = None
+    master = None
+    stderr_eof = False
+    stdout_seen = False
+    injected = False
+
+    def record_child(*args, **kwargs):
+        nonlocal proc
+        proc = popen(*args, **kwargs)
+        if end == "eio":
+            # Exercise EOF before poll has collected the child's exit status.
+            proc.poll = lambda: proc.returncode
+        return proc
+
+    def select_at_exit(readers, writes, errors, timeout):
+        nonlocal master, injected
+        if master is None:
+            master = readers[0]
+        if end == "late-bytes" and not stderr_eof:
+            # Hold back PTY readiness until after draining stderr through EOF.
+            readers = [fd for fd in readers if fd != master]
+        elif end == "late-bytes" and not injected:
+            if not timeout:
+                return [], [], []
+            injected = True
+        elif end == "eio" and stdout_seen and stderr_eof and not injected:
+            return [master], [], []
+        return real_select(readers, writes, errors, timeout)
+
+    def read_at_exit(fd, size):
+        nonlocal stderr_eof, stdout_seen, injected
+        if end == "eio" and fd == master and stdout_seen and stderr_eof:
+            injected = True
+            raise OSError(errno.EIO, "PTY EOF")
+        chunk = real_read(fd, size)
+        if fd == master and chunk:
+            stdout_seen = True
+        if proc is not None and fd == proc.stderr.fileno() and not chunk:
+            stderr_eof = True
+            if end == "late-bytes":
+                assert proc.wait(timeout=HANG_TIMEOUT) == 7
+        return chunk
+
+    with monkeypatch.context() as patch:
+        patch.setattr(subprocess, "Popen", record_child)
+        patch.setattr(select, "select", select_at_exit)
+        patch.setattr(os, "read", read_at_exit)
+        ran, out = _run_on_pty(["/bin/sh", "-c", "printf tail; printf note >&2; exit 7"], {"PATH": ""})
+    assert injected
+    assert out == b"tail"
+    assert ran.stderr == b"note"
+    assert ran.returncode == 7
 
 
 def test_usage_export_drains_pty_and_stderr_while_child_runs_issue_1230():
