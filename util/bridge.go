@@ -65,7 +65,10 @@ func bridgeStart(args []string, _ io.Reader, out, errw io.Writer) int {
 	// blank its other providers' sections.
 	catalog := ""
 	if antigravityOnly(authDir) {
-		if p := filepath.Join(tmp, "antigravity-models.json"); os.WriteFile(p, antigravityCatalogJSON, 0o600) == nil {
+		// The bridge reads these files as its own user, but not through this
+		// process's descriptors: 0600 & ^umask under a restrictive umask is a
+		// config and a catalogue the child cannot open (GH-1238, merge gate).
+		if p := filepath.Join(tmp, "antigravity-models.json"); os.WriteFile(p, antigravityCatalogJSON, 0o600) == nil && os.Chmod(p, 0o600) == nil {
 			catalog = p
 		}
 	}
@@ -73,7 +76,11 @@ func bridgeStart(args []string, _ io.Reader, out, errw io.Writer) int {
 	if notice != "" {
 		fmt.Fprintln(errw, notice)
 	}
-	if err := os.WriteFile(conf, []byte(yaml), 0o600); err != nil {
+	err = os.WriteFile(conf, []byte(yaml), 0o600)
+	if err == nil {
+		err = os.Chmod(conf, 0o600) // cliproxyapi reads it as its own open, not this fd
+	}
+	if err != nil {
 		os.RemoveAll(tmp)
 		return fail("bridge for '" + profile + "': cannot write its config " + conf + ": " + err.Error())
 	}

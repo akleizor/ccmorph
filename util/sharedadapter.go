@@ -268,7 +268,7 @@ func AcquireAdapterForSubagent(core, root, name, model, confPath string, errw io
 func acquireAdapter(core, root, name, model, confPath string, role holdRole, errw io.Writer) (*SharedAdapter, bool) {
 	base := AdapterBase(root, name, AdapterKey(name, model, confPath, core))
 	a := &SharedAdapter{mutex: base + ".lock", state: base, usersPath: base + ".users", Log: base + ".log", role: role}
-	if os.MkdirAll(root, 0o700) != nil {
+	if mkdirStateRoot(root) != nil { // umask-proof, like the bridge's own root (GH-1238)
 		fmt.Fprintf(errw, "ccmorph: '%s': could not create %s.\n", name, root)
 		return a, false
 	}
@@ -323,7 +323,11 @@ func acquireAdapter(core, root, name, model, confPath string, role holdRole, err
 		users.Close()
 		return a, true
 	}
-	if err := os.WriteFile(base, []byte(fmt.Sprintf("%d %s", a.PID, a.Port)), 0o600); err != nil {
+	err = os.WriteFile(base, []byte(fmt.Sprintf("%d %s", a.PID, a.Port)), 0o600)
+	if err == nil {
+		err = os.Chmod(base, 0o600) // the next session reads this record (GH-1238, merge gate)
+	}
+	if err != nil {
 		// An adapter nobody recorded would be started again by the next launch.
 		stopProcess(a.PID)
 		users.Close()

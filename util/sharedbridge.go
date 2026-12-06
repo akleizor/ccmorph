@@ -35,11 +35,39 @@ func lockFile(path string, how int) (*os.File, error) {
 	if err != nil {
 		return nil, err
 	}
+	// OpenFile gets 0600 & ^umask, not 0600: a restrictive umask would hand
+	// back a lock the next session cannot open at all (GH-1238, merge gate).
+	_ = f.Chmod(0o600)
 	if err := syscall.Flock(int(f.Fd()), how); err != nil {
 		f.Close()
 		return nil, err
 	}
 	return f, nil
+}
+
+// mkdirStateRoot makes path a directory with mode 0700, the mode
+// providerLogin uses, and hands no level of it to the umask: os.MkdirAll
+// applies the umask to every directory it creates, so a restrictive umask
+// (0777, as a hardened session may run with) could make the state root with
+// no bits at all and strand the lock open inside it (GH-1238, merge gate).
+// Every level that already exists keeps its mode: this is a lock's hand in
+// the tree, not a re-owner of it.
+func mkdirStateRoot(path string) error {
+	if fi, err := os.Stat(path); err == nil && fi.IsDir() {
+		return nil
+	}
+	if parent := filepath.Dir(path); parent != path {
+		if err := mkdirStateRoot(parent); err != nil {
+			return err
+		}
+	}
+	if err := os.Mkdir(path, 0o700); err != nil {
+		if fi, serr := os.Stat(path); errors.Is(err, os.ErrExist) && serr == nil && fi.IsDir() {
+			return nil // another creator won; it sets the mode as it creates
+		}
+		return err
+	}
+	return os.Chmod(path, 0o700)
 }
 
 // probeBridge is whether a bridge answers its listing; a test swaps in a probe
@@ -87,6 +115,7 @@ func othersHold(path string) bool {
 		return true
 	}
 	defer f.Close()
+	_ = f.Chmod(0o600) // as in lockFile: the next session must open this lock too
 	return syscall.Flock(int(f.Fd()), syscall.LOCK_EX|syscall.LOCK_NB) != nil
 }
 
@@ -97,6 +126,14 @@ func othersHold(path string) bool {
 func AcquireBridge(root, name string, start func() (pid, port, key, tmp string, ok bool)) (*SharedBridge, bool, error) {
 	files := BridgeFiles(root, name)
 	base := files[0]
+	// An agy profile's home never runs providerLogin, the one place the
+	// product otherwise creates <state>/auth/, so this may be the first hand
+	// in the directory: a lock open creates a file but no parent, and the
+	// launch died on ENOENT (GH-1238). mkdirStateRoot keeps the fresh root
+	// at providerLogin's 0700 whatever the process umask is.
+	if err := mkdirStateRoot(root); err != nil {
+		return nil, false, fmt.Errorf("could not create the bridge state directory %s: %w", root, err)
+	}
 	mu, err := lockFile(base+".lock", syscall.LOCK_EX)
 	if err != nil {
 		return nil, false, fmt.Errorf("could not lock %s: %w", base+".lock", err)
@@ -127,7 +164,12 @@ func AcquireBridge(root, name string, start func() (pid, port, key, tmp string, 
 		return nil, false, ErrBridgeNotStarted
 	}
 	b.PID, b.Port, b.Key, b.TmpDir = pid, port, key, tmp
-	if werr := os.WriteFile(base, []byte(strings.Join([]string{pid, port, key, tmp}, " ")), 0o600); werr != nil {
+	werr := os.WriteFile(base, []byte(strings.Join([]string{pid, port, key, tmp}, " ")), 0o600)
+	if werr == nil {
+		// the record must read for the next session whatever this one's umask was
+		werr = os.Chmod(base, 0o600)
+	}
+	if werr != nil {
 		// A bridge nobody recorded must not outlive the launch: the next launch
 		// would find no handle and start a second on the same auth dir.
 		n, _ := strconv.Atoi(pid)

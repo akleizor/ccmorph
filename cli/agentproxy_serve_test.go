@@ -105,6 +105,38 @@ func TestAProviderPickWithoutASignInIsRefusedInTheLaunchsWords(t *testing.T) {
 	}
 }
 
+// GH-1238: an agy profile in a state home that never held a cliproxyapi
+// sign-in has no <state>/auth/ at all — providerLogin is the only thing that
+// creates one, and the agy path never runs it — yet the guide promises the
+// profile "needs neither cliproxyapi nor an auth directory" (docs/guide.md).
+// The launch must take the bridge, not die on the missing directory.
+func TestAnAgyProfileLaunchesWithoutAnAuthDirectory(t *testing.T) {
+	l, _, _ := proxyFixture(t, map[string]string{"agyprof": "type=provider\nprovider=agy\nmodel=m1\n"})
+	// bridgeRefusal's agy exemption asks only for the CLI itself: a stub.
+	agyBin := t.TempDir()
+	if err := os.WriteFile(filepath.Join(agyBin, "agy"), []byte("#!/bin/sh\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", agyBin+":"+os.Getenv("PATH"))
+	if _, err := os.Stat(filepath.Join(l.dir, "auth")); !os.IsNotExist(err) {
+		t.Fatalf("the home must start with no auth directory: %v", err)
+	}
+	if !l.providerStart("agyprof") {
+		t.Fatal("an agy profile must launch on a home with no auth directory")
+	}
+	defer l.providerStop()
+	if l.providerPort != "4242" || l.providerKey != "k-bridge" {
+		t.Fatalf("the launch reads the bridge contract through the fresh root: port=%s key=%s", l.providerPort, l.providerKey)
+	}
+	fi, err := os.Stat(filepath.Join(l.dir, "auth"))
+	if err != nil || !fi.IsDir() || fi.Mode().Perm() != 0o700 {
+		t.Fatalf("the bridge state lands in a freshly created 0700 auth directory: %v (%v)", fi, err)
+	}
+	if _, err := os.Stat(filepath.Join(l.dir, "auth", ".agyprof.bridge")); err != nil {
+		t.Fatalf("the bridge record landed in the state home's fresh auth directory: %v", err)
+	}
+}
+
 func TestASubPickReadsTheAccountsTokenAndAnExpiredOneIsRenewedByClaudeCode(t *testing.T) {
 	expired := errors.New("sign-in expired; start a session on it to refresh")
 	tok, renewed := "", 0

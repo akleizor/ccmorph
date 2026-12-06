@@ -1219,3 +1219,175 @@ func TestTheLastReleaseRemovesOnlyTheRecordOfItsOwnBridge(t *testing.T) {
 		})
 	}
 }
+
+// GH-1238: an agy profile's home never runs a cliproxyapi sign-in, and
+// providerLogin is the only place the product creates <state>/auth/, so the
+// agy launch is the first hand in the directory — and its lock open is an
+// O_CREATE that creates no parent: the first lock failed ENOENT and the
+// launch died. AcquireBridge must make its root, in the mode providerLogin
+// uses, before it locks.
+func TestAcquireBridgeCreatesAMissingRoot(t *testing.T) {
+	stubProbe(t, func(port, key string) bool { return true })
+	// The created directory must carry providerLogin's 0700 whatever this
+	// test process's umask is: the assertion is about the mode the fix asks
+	// for, never about the one an ambient umask happened to allow.
+	old := syscall.Umask(0)
+	defer syscall.Umask(old)
+
+	t.Run("a root that does not exist", func(t *testing.T) {
+		root := filepath.Join(t.TempDir(), "auth")
+		starts := 0
+		start := func() (pid, port, key, tmp string, ok bool) {
+			starts++
+			tmp = filepath.Join(root, "ccmorph-bridge-1")
+			cmd := bridgeProc(t, tmp)
+			return strconv.Itoa(cmd.Process.Pid), "4100", "k", tmp, true
+		}
+		b, ok, err := AcquireBridge(root, "p", start)
+		if !ok || err != nil {
+			t.Fatalf("a missing root must not refuse the launch: ok=%v err=%v", ok, err)
+		}
+		defer b.Release(filepath.Join(root, "p"))
+		if starts != 1 {
+			t.Fatalf("the bridge must start through the fresh root: starts=%d", starts)
+		}
+		fi, err := os.Stat(root)
+		if err != nil || !fi.IsDir() {
+			t.Fatalf("the acquire must create its root: %v", err)
+		}
+		if fi.Mode().Perm() != 0o700 {
+			t.Fatalf("the created root has mode %v, want %v, the mode providerLogin uses", fi.Mode().Perm(), os.FileMode(0o700))
+		}
+		if _, err := os.Stat(filepath.Join(root, ".p.bridge")); err != nil {
+			t.Fatalf("the bridge state must land in the fresh root: %v", err)
+		}
+	})
+
+	t.Run("a root whose whole parent chain is missing", func(t *testing.T) {
+		root := filepath.Join(t.TempDir(), "a", "b", "auth")
+		start := func() (pid, port, key, tmp string, ok bool) {
+			tmp = filepath.Join(root, "ccmorph-bridge-1")
+			cmd := bridgeProc(t, tmp)
+			return strconv.Itoa(cmd.Process.Pid), "4100", "k", tmp, true
+		}
+		b, ok, err := AcquireBridge(root, "p", start)
+		if !ok || err != nil {
+			t.Fatalf("every missing level must be created, not just one: ok=%v err=%v", ok, err)
+		}
+		defer b.Release(filepath.Join(root, "p"))
+	})
+
+	t.Run("a root that already exists keeps its mode", func(t *testing.T) {
+		root := filepath.Join(t.TempDir(), "auth")
+		if err := os.Mkdir(root, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		start := func() (pid, port, key, tmp string, ok bool) {
+			tmp = filepath.Join(root, "ccmorph-bridge-1")
+			cmd := bridgeProc(t, tmp)
+			return strconv.Itoa(cmd.Process.Pid), "4100", "k", tmp, true
+		}
+		b, ok, err := AcquireBridge(root, "p", start)
+		if !ok || err != nil {
+			t.Fatalf("an existing root must acquire as before: ok=%v err=%v", ok, err)
+		}
+		defer b.Release(filepath.Join(root, "p"))
+		fi, err := os.Stat(root)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if fi.Mode().Perm() != 0o755 {
+			t.Fatalf("acquiring must not re-mode an existing root: %v, want %v", fi.Mode().Perm(), os.FileMode(0o755))
+		}
+	})
+
+	t.Run("a root that cannot be created", func(t *testing.T) {
+		root := filepath.Join(t.TempDir(), "auth")
+		if err := os.WriteFile(root, []byte("not a directory"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		starts := 0
+		start := func() (pid, port, key, tmp string, ok bool) {
+			starts++
+			return "1", "4100", "k", filepath.Join(root, "ccmorph-bridge-1"), true
+		}
+		_, ok, err := AcquireBridge(root, "p", start)
+		if ok || err == nil {
+			t.Fatalf("a root that cannot be created must refuse the launch: ok=%v err=%v", ok, err)
+		}
+		if !strings.Contains(err.Error(), root) {
+			t.Fatalf("the refusal must name the root in words the launch prints: %v", err)
+		}
+		if starts != 0 {
+			t.Fatalf("no bridge may start on a root that cannot exist: starts=%d", starts)
+		}
+	})
+
+	// GH-1238 (merge gate): MkdirAll hands every new directory through the
+	// process umask, so a restrictive one (0777, as a hardened session may
+	// run with) could create the state root with no bits at all — and the
+	// lock open inside it is then refused: "a fresh-home bridge launch can
+	// still fail under a restrictive umask". The root must come out 0700
+	// whatever the umask, and every state file the first session leaves
+	// behind must be one the next session can still open.
+	t.Run("a state root and its files survive a restrictive umask", func(t *testing.T) {
+		// The home itself is made before the umask tightens: an existing
+		// directory keeps its mode, and only the fresh bridge state is the
+		// umask's to be refused by.
+		base := t.TempDir()
+		old := syscall.Umask(0o777)
+		defer syscall.Umask(old)
+		root := filepath.Join(base, "auth")
+		starts := 0
+		start := func() (pid, port, key, tmp string, ok bool) {
+			starts++
+			tmp = filepath.Join(root, "ccmorph-bridge-1")
+			cmd := bridgeProc(t, tmp)
+			return strconv.Itoa(cmd.Process.Pid), "4100", "k", tmp, true
+		}
+		a, ok, err := AcquireBridge(root, "p", start)
+		if !ok || err != nil {
+			t.Fatalf("a restrictive umask must not refuse the launch: ok=%v err=%v", ok, err)
+		}
+		fi, err := os.Stat(root)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if fi.Mode().Perm() != 0o700 {
+			t.Fatalf("the root created under umask 0777 has mode %v, want %v", fi.Mode().Perm(), os.FileMode(0o700))
+		}
+		// The second session opens the lock, the users file and the record
+		// the first one created under that umask: every one of them masked
+		// to 000 would make this join fail on a fresh open.
+		b, ok, err := AcquireBridge(root, "p", start)
+		joined := ""
+		if b != nil {
+			joined = b.PID
+		}
+		if !ok || err != nil || starts != 1 || joined != a.PID {
+			t.Fatalf("a second session must join the state left under a restrictive umask: ok=%v err=%v starts=%d pid=%s/%s", ok, err, starts, a.PID, joined)
+		}
+		auth := filepath.Join(root, "p")
+		a.Release(auth)
+		b.Release(auth)
+		// Another input of the same class: every level is made under the
+		// umask's shadow, so each must be chmodded the moment it exists — a
+		// masked 000 parent strands the level after it, MkdirAll's order.
+		deep := filepath.Join(base, "x", "y", "auth")
+		c, ok, err := AcquireBridge(deep, "q", func() (string, string, string, string, bool) {
+			tmp := filepath.Join(deep, "ccmorph-bridge-1")
+			cmd := bridgeProc(t, tmp)
+			return strconv.Itoa(cmd.Process.Pid), "4100", "k", tmp, true
+		})
+		if !ok || err != nil {
+			t.Fatalf("a parent chain made under a restrictive umask must be walkable: ok=%v err=%v", ok, err)
+		}
+		defer c.Release(filepath.Join(deep, "q"))
+		for _, p := range []string{filepath.Join(base, "x"), filepath.Join(base, "x", "y"), deep} {
+			fi, err := os.Stat(p)
+			if err != nil || fi.Mode().Perm() != 0o700 {
+				t.Fatalf("level %s under umask 0777: mode %v (%v), want %v", p, fi.Mode().Perm(), err, os.FileMode(0o700))
+			}
+		}
+	})
+}
