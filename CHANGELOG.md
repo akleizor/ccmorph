@@ -7,6 +7,8 @@
 
 ## Unreleased
 
+## v0.5.48 — 2026-12-06
+
 ### Fixed
 
 - An Antigravity profile's row shows the plan's weekly window, not only the five-hour one: `ccmorph quota` reads the plan's own quota summary (`retrieveUserQuotaSummary`), whose pools each carry a weekly and a five-hour bucket, and takes the ids each pool covers from the model list. A plan whose summary does not answer is reported as not read, never shown as a five-hour-only row that looks like a plan without a weekly limit. Stark's subscriptions view therefore shows a 7d bar for these profiles where it showed none.
