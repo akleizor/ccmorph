@@ -5,7 +5,10 @@ import errno
 import json
 import os
 import pathlib
+import pty
 import re
+import select
+import shlex
 import shutil
 import subprocess
 import sys
@@ -1401,3 +1404,190 @@ def test_an_absent_default_keeps_older_days_outside_the_range(tmp_path):
     assert "ccmorph run <profile>" in ran.stdout and "run this export again" in ran.stdout
     assert any(l.startswith("CLAUDE_CONFIG_DIR=") for l in ran.stdout.splitlines())
     assert read_day(output, "2026-10-01"), "the absent-store run threw away an older day"
+
+
+# The launcher is opt-in overridable so a pinned release's shipped exporter (its
+# share/usage-export beside its own libexec/ccmorph-core) can be replayed through
+# this test: set CCMORPH_TEST_USAGE_EXPORTER_1230 to that launcher. Unset — the
+# normal suite — it is the tree under review: no network is needed and the judged
+# binary, whatever make shim built beside share/, is never replaced.
+def _exporter_1230():
+    return pathlib.Path(os.environ.get("CCMORPH_TEST_USAGE_EXPORTER_1230") or str(EXPORTER))
+
+
+def _output_tree_bytes(root):
+    """Every file under the output root as {name: bytes}, so a rerun's JSONL, its
+    ccusage.json, and any file it stopped writing all read different bytes."""
+    return {str(p.relative_to(root)): p.read_bytes()
+            for p in sorted(root.rglob("*")) if p.is_file()}
+
+
+def _run_on_pty(argv, env):
+    """Drain stdout and stderr while the exporter runs. Keep the slave open
+    through the last read so macOS cannot discard the queued terminal output."""
+    master, slave = pty.openpty()
+    deadline = time.monotonic() + HANG_TIMEOUT
+    try:
+        proc = subprocess.Popen(argv, stdin=subprocess.DEVNULL, stdout=slave,
+                                stderr=subprocess.PIPE, env=env)
+        try:
+            stderr = proc.stderr.fileno()
+            chunks = {master: [], stderr: []}
+            readers = [master, stderr]
+            while True:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    raise subprocess.TimeoutExpired(argv, HANG_TIMEOUT)
+                if proc.poll() is not None and stderr not in readers:
+                    # The child has exited; drain queued bytes without waiting
+                    # for EOF on the master, since we still hold the slave.
+                    ready = select.select(readers, [], [], 0)[0]
+                    if not ready:
+                        break
+                else:
+                    ready = select.select(readers, [], [], min(0.02, remaining))[0]
+                for fd in ready:
+                    chunk = os.read(fd, 65536)
+                    if chunk:
+                        chunks[fd].append(chunk)
+                    else:
+                        readers.remove(fd)
+            ran = subprocess.CompletedProcess(argv, proc.returncode, None, b"".join(chunks[stderr]))
+            return ran, b"".join(chunks[master]).replace(b"\r\n", b"\n")
+        finally:
+            proc.stderr.close()
+            if proc.poll() is None:
+                proc.kill()
+                proc.wait(timeout=HANG_TIMEOUT)
+    finally:
+        os.close(master)
+        os.close(slave)
+
+
+_STDOUT_MODES = ("file", "file-both", "pipe", "null", "null-both")
+
+
+@pytest.mark.parametrize("mode", _STDOUT_MODES, ids=[f"{mode}-issue-1230" for mode in _STDOUT_MODES])
+def test_usage_export_stdout_modes_issue_1230(tmp_path, mode):
+    """#1230: the README's export — no --source, the receipts where sessions wrote
+    them, no ccusage installed — hung forever with stdout redirected to a regular
+    file on a machine where the same command on the same data finished in seconds
+    on a terminal. The summary is the same wherever it can be read, and the export
+    does not depend on the kind of stdout: each run starts from a PTY control that
+    proves the command itself is good, then runs the same argv, the same output
+    path and the same two receipts with stdout as a real regular-file descriptor,
+    a pipe drained through EOF, or /dev/null. File and null also run with stderr
+    merged into stdout, as with 2>&1. HANG_TIMEOUT bounds every run."""
+    _check_usage_export_stdout(tmp_path, mode)
+
+
+def _check_usage_export_stdout(tmp_path, mode, after_pty=None):
+    # Force a report larger than 1 KiB even when the test runner's paths are short.
+    tmp_path = tmp_path / ("long-home-" * 18) / ("long-path-" * 18)
+    home = tmp_path / "home"
+    source = home / ".local/state/ccmorph/usage"
+    (source / "2026-12-05").mkdir(parents=True)
+    write(source / "2026-12-05", "a.json",
+          receipt("resp-a", "claude-sonnet-5-5", "2026-12-05T02:00:00+00:00", cost=1.25))
+    write(source / "2026-12-05", "b.json",
+          receipt("resp-b", "claude-opus-5-5", "2026-12-05T03:00:00+00:00", estimate=0.34))
+    emptybin = tmp_path / "emptybin"
+    emptybin.mkdir()  # an empty PATH: ccusage is not installed, and nothing else is
+    output = tmp_path / "out"  # the same path for every run: the reports spell the same root
+    env = {"HOME": str(home), "PATH": str(emptybin), "TZ": "Asia/Hong_Kong"}
+    argv = [str(_exporter_1230()), "--output", str(output)]
+
+    try:
+        ran, pty_out = _run_on_pty(argv, env)
+    except subprocess.TimeoutExpired:
+        pytest.fail("usage-export did not finish on a terminal either (#1230's control)")
+    assert ran.returncode == 0, ran.stderr
+    assert ran.stderr == b"", ran.stderr
+    assert pty_out.startswith(
+        f"Exported 2 turns over 1 day from {os.path.realpath(source)} "
+        f"to {os.path.abspath(output)}\n".encode())
+    assert b"ccusage is not installed" in pty_out
+    assert len(pty_out) > 1024, "fixture must exercise a report larger than the macOS PTY buffer"
+    assert len(read_day(output, "2026-12-05")) == 2 and (output / "ccusage.json").is_file()
+    snapshot = _output_tree_bytes(output)
+    assert "projects/ledger/.ccmorph-export" in snapshot
+    shutil.rmtree(output)  # only the scratch output goes: a stale artifact cannot pass
+    if after_pty is not None:
+        after_pty()
+
+    merged = mode in ("file-both", "null-both")
+    stderr = subprocess.STDOUT if merged else subprocess.PIPE
+    try:
+        if mode in ("file", "file-both"):
+            log = tmp_path / "redirect.log"
+            with log.open("wb") as handle:  # a real redirected descriptor, not a capture
+                ran = subprocess.run(argv, stdin=subprocess.DEVNULL, stdout=handle,
+                                     stderr=stderr, env=env, timeout=HANG_TIMEOUT)
+            out = log.read_bytes()
+        else:
+            # run() drains PIPE through EOF, and kills and reaps the child on timeout.
+            stdout = subprocess.PIPE if mode == "pipe" else subprocess.DEVNULL
+            ran = subprocess.run(argv, stdin=subprocess.DEVNULL, stdout=stdout,
+                                 stderr=stderr, env=env, timeout=HANG_TIMEOUT)
+            out = ran.stdout
+    except subprocess.TimeoutExpired:
+        pytest.fail(f"usage-export never finished with stdout as {mode} "
+                    f"(#1230's non-tty hang, bound {HANG_TIMEOUT}s)")
+    assert ran.returncode == 0, f"stdout as {mode} exited {ran.returncode}: {ran.stderr!r}"
+    # When merged, stderr is either compared as part of the file or discarded
+    # by /dev/null; only separately captured runs can assert empty stderr.
+    if not merged:
+        assert ran.stderr == b"", f"stdout as {mode} wrote to stderr: {ran.stderr!r}"
+    if mode in ("null", "null-both"):
+        assert out is None  # /dev/null discards the report, not the export
+    else:
+        assert out == pty_out, (f"stdout as {mode} printed a different report than the terminal:\n"
+                                f"  pty:  {pty_out!r}\n  {mode}: {out!r}")
+    assert _output_tree_bytes(output) == snapshot, \
+        f"stdout as {mode} wrote different bytes under the output root than the terminal run"
+
+
+@pytest.mark.parametrize("mode", _STDOUT_MODES, ids=[f"red-{mode}-1230" for mode in _STDOUT_MODES])
+def test_usage_export_stdout_modes_catches_non_tty_hang_issue_1230(tmp_path, monkeypatch, mode):
+    fifo = tmp_path / "never.fifo"
+    os.mkfifo(str(fifo))
+    pid_file = tmp_path / "blocked.pid"
+    standin = tmp_path / "exporter-hangs-off-tty"
+    # Opening the FIFO without a writer blocks in the shell itself. There is no
+    # child to keep a descriptor open after the process under test is killed.
+    standin.write_text(
+        "#!/bin/sh\n"
+        f'if [ -t 1 ]; then exec {shlex.quote(str(EXPORTER.resolve()))} "$@"; fi\n'
+        f'printf "%s\\n" "$$" > {shlex.quote(str(pid_file))}\n'
+        f"exec < {shlex.quote(str(fifo))}\n"
+    )
+    standin.chmod(0o755)
+    monkeypatch.setenv("CCMORPH_TEST_USAGE_EXPORTER_1230", str(standin))
+    pty_passed = []
+
+    def after_pty():
+        pty_passed.append(True)
+        # Only the deliberately stuck run gets the short bound. The real
+        # exporter has already passed every PTY control assertion.
+        monkeypatch.setattr(sys.modules[__name__], "HANG_TIMEOUT", 0.3)
+
+    with pytest.raises(pytest.fail.Exception,
+                       match=rf"^usage-export never finished with stdout as {re.escape(mode)} \("):
+        _check_usage_export_stdout(tmp_path, mode, after_pty=after_pty)
+    assert pty_passed == [True]
+    with pytest.raises(ChildProcessError):
+        os.waitpid(int(pid_file.read_text()), os.WNOHANG)  # already reaped
+
+
+def test_usage_export_drains_pty_and_stderr_while_child_runs_issue_1230():
+    # Force backpressure on both descriptors, independent of host PTY/pipe size.
+    line = "x" * 1023
+    repeats = 2048
+    argv = ["/bin/sh", "-c", 'i=0; while [ "$i" -lt "$2" ]; do '
+            'printf "%s\\n" "$1"; printf "%s\\n" "$1" >&2; i=$((i+1)); done',
+            "pty-writer", line, str(repeats)]
+    ran, stdout = _run_on_pty(argv, {"PATH": ""})
+    assert ran.returncode == 0
+    expected = (line.encode() + b"\n") * repeats
+    assert stdout == expected
+    assert ran.stderr == expected
