@@ -21,9 +21,22 @@ import (
 )
 
 const (
-	probeTimeout = 60 * time.Second // a dialect silent for a minute is not going to answer
-	ccMaxTokens  = 32000            // what Claude Code sends
+	ccMaxTokens = 32000 // what Claude Code sends
 )
+
+// probeTimeout bounds one probe. A package var because a route whose own turns
+// are slower than a dialect probe — every agy turn is an agent run — widens it
+// for its check; at the default, a dialect silent for a minute is not going to
+// answer.
+var probeTimeout = 60 * time.Second
+
+// SetProbeTimeout widens the probe bound for the rest of this process; a
+// non-positive value is ignored.
+func SetProbeTimeout(d time.Duration) {
+	if d > 0 {
+		probeTimeout = d
+	}
+}
 
 var (
 	outCap = regexp.MustCompile(`(?i)supports at most (\d+) completion tokens`)

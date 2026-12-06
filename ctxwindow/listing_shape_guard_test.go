@@ -574,6 +574,18 @@ func dataKeyReads(fset *token.FileSet, src *source) []dataKeyRead {
 				if sel, ok := x.Fun.(*ast.SelectorExpr); ok && sel.Sel.Name == "Set" && len(x.Args) > 0 {
 					notKey[x.Args[0].Pos()] = true
 				}
+			case *ast.CompositeLit:
+				// A key in a map literal is written, not read: the guard is
+				// for code that looks the key up in a listing it received.
+				if tv, ok := src.info.Types[x]; ok && tv.Type != nil {
+					if _, isMap := tv.Type.Underlying().(*types.Map); isMap {
+						for _, el := range x.Elts {
+							if kv, ok := el.(*ast.KeyValueExpr); ok {
+								notKey[kv.Key.Pos()] = true
+							}
+						}
+					}
+				}
 			case *ast.StructType:
 				st, ok := src.info.Types[x].Type.(*types.Struct)
 				if !ok {
@@ -740,6 +752,7 @@ func TestDataKeyReadsCatchesEverySpelling(t *testing.T) {
 		{"a quoted tag name neither build reads", "type listing struct {\n\tRows []any `json:\"'data'\"`\n}", "", nil},
 		{"comment", "// payload[\"data\"] and getv(top, \"data\")\nfunc r() {}", "", nil},
 		{"writer", "func w(top *Obj, rows []any) { top.Set(\"data\", rows) }", "", nil},
+		{"a map literal writes its key", "func w(rows []any) any { return map[string]any{\"data\": rows} }", "", nil},
 		{"tag text is not a key", "type listing struct {\n\tRows []any \"data\"\n}", "", nil},
 		{"prose is not a key", "func r() string { return \"no data yet\" }", "", nil},
 		{"an event-stream prefix is not a key", "const prefix = \"data: \"", "", nil},

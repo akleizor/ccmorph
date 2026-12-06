@@ -1732,6 +1732,14 @@ func (l *launcher) nestedEdgeEnv(keys ...string) []string {
 func (l *launcher) providerStartRefusal(name string) string { return bridgeRefusal(l.dir, name) }
 
 func bridgeRefusal(dir, name string) string {
+	// An agy route is served by the core's own adapter and keeps its sign-in
+	// in the Antigravity CLI, so it needs neither cliproxyapi nor an auth dir.
+	if util.ProviderOf(filepath.Join(dir, name+".conf")) == "agy" {
+		if _, err := exec.LookPath("agy"); err != nil {
+			return "agy not found on PATH — install the Antigravity CLI"
+		}
+		return ""
+	}
 	if _, err := exec.LookPath("cliproxyapi"); err != nil {
 		return "cliproxyapi not found — install it: " + util.ClipInstallStep()
 	}

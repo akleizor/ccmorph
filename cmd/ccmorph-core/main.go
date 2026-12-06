@@ -12,6 +12,7 @@ import (
 
 	"github.com/akleizor/ccmorph/adapter"
 	"github.com/akleizor/ccmorph/agentproxy"
+	"github.com/akleizor/ccmorph/agyadapter"
 	"github.com/akleizor/ccmorph/cli"
 	"github.com/akleizor/ccmorph/ctxwindow"
 	"github.com/akleizor/ccmorph/quirks"
@@ -25,7 +26,8 @@ import (
 // from it, so a new command is listed once. Each runs on the words after its
 // name and does not return.
 var commands = map[string]func(args []string){
-	"adapter": func(a []string) { adapter.Exit(adapter.Main(a)) },
+	"adapter":   func(a []string) { adapter.Exit(adapter.Main(a)) },
+	"agy-serve": func(a []string) { os.Exit(agyadapter.Serve(a)) },
 	// the Remote Control edge's proxy (addons/remote-control/ccmorph-rc starts it)
 	"edge-proxy": func(a []string) { os.Exit(agentproxy.EdgeMain(a, os.Stdout, os.Stderr)) },
 	// internal: outlives a SIGKILLed adapter to stop its children

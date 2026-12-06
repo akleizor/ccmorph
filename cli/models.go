@@ -40,7 +40,20 @@ func (l *launcher) models(args []string) int {
 	if l.noModelList(name) {
 		return 1
 	}
-	listing, ok := l.modelsJSON(name)
+	// A provider profile has no key of its own: its listing is the bridge's,
+	// joined if one is up and started for this command alone otherwise, the
+	// same lifetime check gives a route.
+	var listing string
+	var ok bool
+	if f, read := l.readQuiet(name); read && f["type"] == "provider" {
+		if !l.providerStart(name) {
+			return 1
+		}
+		defer l.providerStop()
+		listing, ok = l.modelsBridge(l.providerPort, l.providerKey)
+	} else {
+		listing, ok = l.modelsJSON(name)
+	}
 	if !ok {
 		return 1
 	}
@@ -109,6 +122,19 @@ func (l *launcher) modelsJSON(name string, preview ...string) (string, bool) {
 	out = strings.TrimRight(out, "\n")
 	if !ok {
 		l.err(listingFailureWhy(name, profile.RedactURL(base), status, why))
+		return "", false
+	}
+	return out, true
+}
+
+// modelsBridge is a provider profile's /v1/models, read from the bridge the
+// launch itself would use: the caller starts it and stops it after.
+func (l *launcher) modelsBridge(port, key string) (string, bool) {
+	base := "http://127.0.0.1:" + port
+	out, status, why, ok := util.ModelsAnswerWhy(base, key)
+	out = strings.TrimRight(out, "\n")
+	if !ok {
+		l.err(listingFailureWhy("bridge", base, status, why))
 		return "", false
 	}
 	return out, true

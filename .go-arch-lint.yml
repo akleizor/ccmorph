@@ -44,7 +44,9 @@ components:
   quirks:
     in: quirks
   adapter:
-    in: adapter
+    in:
+      - adapter
+      - agyadapter
   cli:
     in: cli
   cmd:
