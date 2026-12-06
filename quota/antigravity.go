@@ -5,14 +5,25 @@ import (
 	"encoding/json"
 	"errors"
 	"net/http"
-	"sort"
-	"strings"
-	"time"
+
+	"github.com/akleizor/ccmorph/util"
 )
 
 // antigravityModelsURL is Antigravity's own model list, the one its IDE and
-// cliproxyapi call; it carries each model's quota. A var so tests can watch it.
+// cliproxyapi call; it names each model's id and display name. The plan's
+// weekly window is not in it.
 var antigravityModelsURL = "https://cloudcode-pa.googleapis.com/v1internal:fetchAvailableModels"
+
+// antigravityQuotaURL is the plan's own quota summary, the pools the IDE's
+// usage view shows: each group carries a weekly and a five-hour window.
+var antigravityQuotaURL = "https://cloudcode-pa.googleapis.com/v1internal:retrieveUserQuotaSummary"
+
+// antigravityAnswer is one endpoint's reply.
+type antigravityAnswer struct {
+	body   []byte
+	status int
+	err    error
+}
 
 // readAntigravity reads one Antigravity (Google AI plan) profile's quota pools.
 func readAntigravity(client *http.Client, name, dir string) Entry {
@@ -25,16 +36,19 @@ func readAntigravity(client *http.Client, name, dir string) Entry {
 		e.Error = err.Error()
 		return e
 	}
-	payload, _ := json.Marshal(map[string]string{"project": a.ProjectID})
-	req, _ := http.NewRequest("POST", antigravityModelsURL, bytes.NewReader(payload))
-	req.Header.Set("Authorization", "Bearer "+a.AccessToken)
-	req.Header.Set("Content-Type", "application/json")
-	req.Header.Set("User-Agent", "antigravity")
-	body, status, err := fetch(client, req)
-	if v, ok := usageVerdict(e, status, err); !ok {
+	quota, list := antigravityAnswers(client, a)
+	if v, ok := usageVerdict(e, quota.status, quota.err); !ok {
 		return v
 	}
-	ws, perr := antigravityReading(body)
+	if v, ok := usageVerdict(e, list.status, list.err); !ok {
+		return v
+	}
+	models, merr := antigravityModels(list.body)
+	if merr != nil {
+		e.Error = merr.Error()
+		return e
+	}
+	ws, perr := antigravitySummaryReading(quota.body, antigravityCatalogue(models))
 	if perr != nil {
 		e.Error = perr.Error()
 		return e
@@ -45,62 +59,81 @@ func readAntigravity(client *http.Client, name, dir string) Entry {
 	return e
 }
 
-// antigravityReading turns the per-model quota into windows. Models that share
-// a pool report the same remaining fraction and reset, so each distinct pair
-// is one window carrying its models. The reply has no window length: a pool
-// resetting within five hours is the plan's 5h pool, a later one its weekly
-// pool. A model without a reset time (tab completion) has no plan limit.
-func antigravityReading(body []byte) ([]Window, error) {
+// antigravityAnswers asks both of the plan's endpoints at once: the quota
+// summary that carries its windows, and the model list that names their ids.
+func antigravityAnswers(client *http.Client, a clipAuth) (quota, list antigravityAnswer) {
+	quotaCh, listCh := make(chan antigravityAnswer, 1), make(chan antigravityAnswer, 1)
+	go func() { quotaCh <- antigravityGet(client, a, antigravityQuotaURL) }()
+	go func() { listCh <- antigravityGet(client, a, antigravityModelsURL) }()
+	return <-quotaCh, <-listCh
+}
+
+// antigravityGet asks one of Antigravity's endpoints with the profile's token;
+// the project names the plan the answer describes.
+func antigravityGet(client *http.Client, a clipAuth, url string) antigravityAnswer {
+	payload, _ := json.Marshal(map[string]string{"project": a.ProjectID})
+	req, _ := http.NewRequest("POST", url, bytes.NewReader(payload))
+	req.Header.Set("Authorization", "Bearer "+a.AccessToken)
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("User-Agent", "antigravity")
+	body, status, err := fetch(client, req)
+	return antigravityAnswer{body: body, status: status, err: err}
+}
+
+// antigravityModel is one entry of the model list: the name a pool's
+// description spells it by.
+type antigravityModel struct {
+	DisplayName string `json:"displayName"`
+}
+
+// antigravityModels parses the model list, keyed by the model id routing uses.
+func antigravityModels(body []byte) (map[string]antigravityModel, error) {
 	var u struct {
-		Models map[string]struct {
-			QuotaInfo *struct {
-				RemainingFraction *float64 `json:"remainingFraction"`
-				ResetTime         string   `json:"resetTime"`
-			} `json:"quotaInfo"`
-		} `json:"models"`
+		Models map[string]antigravityModel `json:"models"`
 	}
 	if json.Unmarshal(body, &u) != nil {
-		return nil, errors.New("unreadable usage reply")
+		return nil, errors.New("unreadable model list")
 	}
-	type pool struct {
-		left   float64
-		resets int64
-	}
-	pools := map[pool][]string{}
-	for model, m := range u.Models {
-		q := m.QuotaInfo
-		if q == nil || q.RemainingFraction == nil {
-			continue
+	return u.Models, nil
+}
+
+// antigravityCatalogue is the model list as the shared pool mapping reads it:
+// ids with the display names a pool's description spells out.
+func antigravityCatalogue(models map[string]antigravityModel) []util.AgyModel {
+	out := make([]util.AgyModel, 0, len(models))
+	for id, m := range models {
+		if m.DisplayName != "" {
+			out = append(out, util.AgyModel{ID: id, Name: m.DisplayName})
 		}
-		at := epoch(q.ResetTime)
-		if at == nil {
-			continue
-		}
-		p := pool{*q.RemainingFraction, *at}
-		pools[p] = append(pools[p], model)
 	}
-	ws := []Window{}
-	for p, models := range pools {
-		sort.Strings(models)
-		id := "7d"
-		if time.Unix(p.resets, 0).Sub(now()) <= 5*time.Hour {
-			id = "5h"
-		}
-		resets := p.resets
-		// The label names the pool by its first model's family ("7d claude"), so
-		// the text view tells the pools apart.
-		family, _, _ := strings.Cut(models[0], "-")
-		used := 1 - p.left
-		ws = append(ws, Window{ID: id, Label: id + " " + family, Used: &used, ResetsAt: &resets, Models: models})
+	return out
+}
+
+// antigravitySummaryReading maps the plan's quota summary into windows through
+// the same pool mapping the Antigravity CLI's reply uses: each group names its
+// models by display name and reports a weekly and a five-hour window.
+func antigravitySummaryReading(body []byte, models []util.AgyModel) ([]Window, error) {
+	var s struct {
+		Groups []struct {
+			DisplayName string `json:"displayName"`
+			Description string `json:"description"`
+			Buckets     []struct {
+				Window            string   `json:"window"`
+				RemainingFraction *float64 `json:"remainingFraction"`
+				ResetTime         string   `json:"resetTime"`
+			} `json:"buckets"`
+		} `json:"groups"`
 	}
-	if len(ws) == 0 {
-		return nil, errors.New("no plan windows reported")
+	if json.Unmarshal(body, &s) != nil {
+		return nil, errors.New("unreadable quota summary")
 	}
-	sort.Slice(ws, func(i, j int) bool {
-		if ws[i].ID != ws[j].ID {
-			return ws[i].ID < ws[j].ID
+	groups := make([]agyGroup, 0, len(s.Groups))
+	for _, g := range s.Groups {
+		buckets := make([]agyBucket, 0, len(g.Buckets))
+		for _, b := range g.Buckets {
+			buckets = append(buckets, agyBucket{Window: b.Window, RemainingFraction: b.RemainingFraction, ResetTime: b.ResetTime})
 		}
-		return ws[i].Models[0] < ws[j].Models[0]
-	})
-	return ws, nil
+		groups = append(groups, agyGroup{Name: g.DisplayName, Description: g.Description, Buckets: buckets})
+	}
+	return groupWindows(groups, models)
 }
