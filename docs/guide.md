@@ -264,8 +264,17 @@ that also holds another provider's sign-in keeps the binary's own catalogue:
 `models.catalog` replaces every section, and that provider's models would be
 lost.
 
-`proxy` is a legacy alias retained only so existing profile files keep working.
-New profiles use `apikey`; endpoint, dialect, network route, model, and effort are
+A profile whose `provider` is `agy` is served by ccmorph itself: the core starts
+a loopback endpoint that speaks the Anthropic Messages API and runs each request
+as one `agy -p` turn (the Antigravity CLI), so Claude Code, the router and
+Remote Control route at it like any other provider. `ccmorph models <profile>`
+lists the CLI's own catalogue (`agy models`). A request's tools run inside agy: a
+client's tool calls are described to it as text rather than executed by the
+caller. The endpoint keeps the bridge contract — one detached process per
+profile, readiness on a model listing, and `bridge-stop` to retire it — and needs
+neither cliproxyapi nor an auth directory.
+
+`proxy` is a legacy alias retained only so existing profile files keep working.New profiles use `apikey`; endpoint, dialect, network route, model, and effort are
 separate settings rather than additional profile types.
 
 A profile is one file, `~/.config/ccmorph/<name>.conf`, holding `key=value`

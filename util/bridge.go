@@ -47,6 +47,13 @@ func bridgeStart(args []string, _ io.Reader, out, errw io.Writer) int {
 		os.RemoveAll(tmp)
 		return 1
 	}
+	// A provider profile whose conf names agy is served by this binary's own
+	// adapter instead of cliproxyapi: one loopback endpoint that turns each
+	// request into an `agy -p` turn. Readiness, lifetime and the printed
+	// contract are the bridge's, so the launcher and router see no difference.
+	if ProviderOf(providerConf(profile, authDir)) == "agy" {
+		return startAgyBridge(profile, port, key, tmp, logPath, out, errw)
+	}
 	// The Antigravity rewrite is gated on the bridge that understands it. Read
 	// the version once, from the binary about to start, before rendering.
 	banner := ClipBanner(bin)
@@ -109,6 +116,82 @@ func bridgeStart(args []string, _ io.Reader, out, errw io.Writer) int {
 		if !time.Now().Before(deadline) {
 			bridgeStop(cmd.Process.Pid, tmp, authDir)
 			return fail(fmt.Sprintf("bridge for '%s' on port %d: /v1/models served no model within 30s", profile, port))
+		}
+		time.Sleep(200 * time.Millisecond)
+	}
+	fmt.Fprintf(out, "PID=%d\nPORT=%d\nKEY=%s\nTMPDIR=%s\n", cmd.Process.Pid, port, key, tmp)
+	return 0
+}
+
+// providerConf is a profile's conf path from its auth directory:
+// <root>/auth/<name> names <root>/<name>.conf.
+func providerConf(profile, authDir string) string {
+	return filepath.Join(filepath.Dir(filepath.Dir(authDir)), profile+".conf")
+}
+
+// ProviderOf is a conf's provider key: "agy" routes the profile at this
+// binary's agy adapter, anything else at cliproxyapi's bridge. "" when the
+// conf cannot be read, which keeps the bridge path.
+func ProviderOf(confPath string) string {
+	fields, err := readConf(confPath)
+	if err != nil {
+		return ""
+	}
+	return fields["provider"]
+}
+
+// startAgyBridge runs this binary's agy adapter on port and prints the bridge
+// contract once it lists a model. The process is detached in its own session,
+// like a cliproxyapi bridge, so a hang-up on the launch that started it never
+// reaches sessions that joined it; bridge-stop retires it.
+func startAgyBridge(profile string, port int, key, tmp, logPath string, out, errw io.Writer) int {
+	fail := func(msg string) int { fmt.Fprintln(errw, "ccmorph: "+msg); return 1 }
+	agyPath, err := exec.LookPath("agy")
+	if err != nil {
+		os.RemoveAll(tmp)
+		return fail("bridge for '" + profile + "': agy not found on PATH; install the Antigravity CLI")
+	}
+	core, err := os.Executable()
+	if err != nil {
+		os.RemoveAll(tmp)
+		return 1
+	}
+	logf, err := os.OpenFile(logPath, os.O_WRONLY|os.O_APPEND|os.O_CREATE, 0o600)
+	if err != nil {
+		logf, _ = os.Open(os.DevNull)
+	}
+	cmd := exec.Command(core, "agy-serve", "--port", strconv.Itoa(port), "--key", key, "--agy", agyPath)
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setsid: true}
+	cmd.Env = slices.DeleteFunc(os.Environ(), func(entry string) bool {
+		return strings.HasPrefix(entry, "AGENT_DISPATCH_JOB=")
+	})
+	cmd.Stdout, cmd.Stderr = logf, logf
+	startErr := cmd.Start()
+	logf.Close()
+	if startErr != nil {
+		os.RemoveAll(tmp)
+		return fail("bridge for '" + profile + "' exited before becoming ready")
+	}
+	died := make(chan struct{})
+	go func() { _ = cmd.Wait(); close(died) }()
+	// Readiness is the bridge's own rule: a listing that names a model.
+	// `agy models` is one short CLI run, so the bound is a little wider than
+	// cliproxyapi's 30 s.
+	deadline := time.Now().Add(90 * time.Second)
+	for {
+		select {
+		case <-died:
+			os.RemoveAll(tmp)
+			return fail("bridge for '" + profile + "' exited before becoming ready")
+		default:
+		}
+		if listsModel(strconv.Itoa(port), key) {
+			break
+		}
+		if !time.Now().Before(deadline) {
+			_ = syscall.Kill(cmd.Process.Pid, syscall.SIGTERM)
+			os.RemoveAll(tmp)
+			return fail(fmt.Sprintf("bridge for '%s' on port %d: /v1/models served no model within 90s", profile, port))
 		}
 		time.Sleep(200 * time.Millisecond)
 	}

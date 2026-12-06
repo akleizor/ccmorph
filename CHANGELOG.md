@@ -7,6 +7,10 @@
 
 ## Unreleased
 
+### Added
+
+- A profile with `provider=agy` is served from the core: `bridge-start` runs the binary's own `agy-serve` endpoint — the Anthropic Messages API over `agy -p` turns — so a launch, the router and Remote Control route at the Antigravity CLI like any other provider. Readiness is a model listing from `agy models`, teardown is `bridge-stop`, and the profile needs neither cliproxyapi nor an auth directory. `ccmorph models <profile>` reads a provider profile's listing from its bridge; a request's tools run inside agy, so a client's tool calls are described to it as text.
+
 ### Fixed
 
 - A tier or helper mapping that names a model the route no longer serves is named before the session starts: the launch prints the conf key, the id, the conf to repair and the command that lists what is served. A provider login that drops model levels (Antigravity serving only some `-high`/`-xhigh` levels, say) left `opus`, `sonnet` and their subagents answering `unknown provider for model` on first use; the session still starts, so the line is a warning rather than a refusal.
