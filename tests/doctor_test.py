@@ -518,18 +518,9 @@ def test_doctor_matches_headless_run_when_a_gateway_needs_a_model_gh_1220(tmp_pa
         thread.join(timeout=HANG_TIMEOUT)
 
 
-@pytest.mark.parametrize("stdin_tty,stderr_tty", [
-    (False, False), (True, False), (False, True), (True, True),
-], ids=["headless", "stdin-only", "stderr-only", "both-terminals"])
-def test_doctor_terminal_picker_rule_and_read_only_probe_gh_1220(tmp_path, stdin_tty, stderr_tty):
-    base = "https://gateway.test"
-    gateway = MissingModelGateway(tmp_path, base)
-    calls = tmp_path / "curl.calls"
-    gateway.env["CURL_CALLS"] = str(calls)
-    gateway.stub("curl", """printf '%s\\n' "$*" >> "$CURL_CALLS"
-[ "$1" != -K ] || cat >/dev/null
-printf '%s\\n' '{"data":[{"id":"model-a"}]}' '__CCMORPH_STATUS__200'
-""")
+def _doctor_with_terminal(gateway, stdin_tty, stderr_tty):
+    from under_a_terminal import drain
+
     master, slave = pty.openpty()
     try:
         try:
@@ -540,29 +531,72 @@ printf '%s\\n' '{"data":[{"id":"model-a"}]}' '__CCMORPH_STATUS__200'
         finally:
             os.close(slave)
         with proc:
+            if stderr_tty:
+                chunks = []
+                reader = threading.Thread(target=drain, args=(master, chunks), daemon=True)
+                reader.start()
             try:
                 out, err = proc.communicate(timeout=HANG_TIMEOUT)
             except subprocess.TimeoutExpired:
                 proc.kill()
                 proc.wait(timeout=HANG_TIMEOUT)
                 raise
+            finally:
+                if stderr_tty:
+                    reader.join(timeout=HANG_TIMEOUT)
+                    assert not reader.is_alive(), "stderr PTY did not close"
+            if stderr_tty:
+                err = b"".join(chunks).decode(errors="replace")
+            return subprocess.CompletedProcess(proc.args, proc.returncode, out, err)
     finally:
         os.close(master)
 
+
+@pytest.mark.parametrize("stdin_tty,stderr_tty", [
+    (False, False), (True, False), (False, True), (True, True),
+], ids=["headless", "stdin-only", "stderr-only", "both-terminals"])
+def test_doctor_terminal_picker_rule_and_read_only_probe_gh_1220(
+        tmp_path, monkeypatch, stdin_tty, stderr_tty):
+    base = "https://gateway.test"
+    gateway = MissingModelGateway(tmp_path, base)
+    calls = tmp_path / "curl.calls"
+    gateway.env["CURL_CALLS"] = str(calls)
+    gateway.stub("curl", """printf '%s\\n' "$*" >> "$CURL_CALLS"
+[ "$1" != -K ] || cat >/dev/null
+printf '%s\\n' '{"data":[{"id":"model-a"}]}' '__CCMORPH_STATUS__200'
+""")
+    if not stdin_tty and not stderr_tty:
+        def unexpected_pty():
+            pytest.fail("headless doctor must not allocate a PTY")
+
+        monkeypatch.setattr(pty, "openpty", unexpected_pty)
+    if stderr_tty:
+        # More than a PTY can buffer; a reader must run while the child writes.
+        command = gateway.command("doctor")
+        gateway.stub("noisy-doctor", 'printf "%65536s" "" >&2\n'
+                     'printf "stderr drained\\n" >&2\nexec "$@"\n')
+        monkeypatch.setattr(gateway, "command", lambda _: [str(gateway.bin / "noisy-doctor"), *command])
+
+    result = (_doctor_with_terminal(gateway, stdin_tty, stderr_tty)
+              if stdin_tty or stderr_tty else gateway.headless("doctor"))
+    if stderr_tty:
+        assert result.stderr.startswith(" " * 65536 + "stderr drained")
+    out = result.stdout
+    report = out + result.stderr
     gateway.assert_read_only()
     requests = calls.read_text().splitlines()
     assert len(requests) == 1, requests
     args = requests[0].split()
     assert [arg.split("?", 1)[0] for arg in args if arg.startswith(base)] == [base + "/v1/models"], args
     assert not {"-X", "--request", "-d", "--data", "--data-binary"}.intersection(args), args
-    assert "OK gateway: reachable (HTTP 200)" in out, out
+    assert "OK gateway: reachable (HTTP 200)" in out, report
     if stdin_tty and stderr_tty:
-        assert proc.returncode == 0, out
+        assert result.returncode == 0, report
         assert ("INFO model: none saved; in a terminal, ccmorph run asks which model first, "
-                "and without one it stops: gwok has no saved model") in out, out
-        assert out.splitlines()[-1] == "OK ready: start it with ccmorph run gwok", out
+                "and without one it stops: gwok has no saved model") in out, report
+        assert out.splitlines()[-1] == "OK ready: start it with ccmorph run gwok", report
     else:
-        _assert_gateway_needs_model(subprocess.CompletedProcess(proc.args, proc.returncode, out, err), "gwok")
+        _assert_gateway_needs_model(result, "gwok")
 
 
 def test_doctor_does_not_call_a_listless_gateway_unreachable_issue_357(tmp_path):
