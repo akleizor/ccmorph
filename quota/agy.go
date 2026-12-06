@@ -4,42 +4,53 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
+	"io/fs"
 	"os/exec"
 	"sort"
 	"strings"
+	"sync"
 	"time"
-)
 
-// agyRun runs the Antigravity CLI; a var so tests answer without a process.
-var agyRun = func(ctx context.Context, path string, args ...string) ([]byte, error) {
-	return exec.CommandContext(ctx, path, args...).Output()
-}
+	"github.com/akleizor/ccmorph/util"
+)
 
 // readAgy reads a provider=agy profile's plan windows from the CLI's own
 // `agy usage --json`. The plan keeps separate pools (Gemini models; Claude and
 // GPT models), each with a weekly and a five-hour window, and the CLI reports
 // the fraction remaining, which the view carries as the fraction used. A group
 // names its models by display name while routing matches ids, so `agy models`
-// maps each listed name to every id whose display name starts with it (the ids
-// carry an effort suffix).
+// maps each listed name to the ids of its effort variants.
 func readAgy(name, agyPath string) Entry {
 	e := Entry{Profile: name, Kind: "agy", Windows: []Window{}}
-	if agyPath == "" {
-		agyPath = "agy"
-	}
 	// An agent CLI's own read is not instant; the whole view still runs each
 	// profile's read at once, so the bound only guards a hung process.
 	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
 	defer cancel()
-	usage, err := agyRun(ctx, agyPath, "usage", "--json")
-	if err != nil {
-		return stale(name, e.Kind, "", "unreadable", "not read yet: "+agyError(err))
+	var (
+		usage  []byte
+		models []util.AgyModel
+		uerr   error
+		merr   error
+	)
+	var wg sync.WaitGroup
+	wg.Add(2)
+	go func() {
+		defer wg.Done()
+		usage, uerr = exec.CommandContext(ctx, agyPath, "usage", "--json").Output()
+	}()
+	go func() {
+		defer wg.Done()
+		models, merr = util.AgyModels(ctx, agyPath)
+	}()
+	wg.Wait()
+	if uerr != nil {
+		return stale(name, e.Kind, "", "unreadable", "not read yet: "+agyError(uerr))
 	}
-	models, err := agyRun(ctx, agyPath, "models")
-	if err != nil {
-		return stale(name, e.Kind, "", "unreadable", "not read yet: "+agyError(err))
+	if merr != nil {
+		return stale(name, e.Kind, "", "unreadable", "not read yet: agy models: "+agyError(merr))
 	}
-	ws, perr := agyReading(usage, parseAgyModels(models))
+	ws, perr := agyReading(usage, models)
 	if perr != nil {
 		e.Error = perr.Error()
 		return e
@@ -50,57 +61,41 @@ func readAgy(name, agyPath string) Entry {
 	return e
 }
 
-// agyError words a failure the way the row shows it: a missing CLI has a working
-// fix, and a refusal keeps the CLI's own words.
+// agyError words a failure the way the row shows it: a missing CLI has a
+// working fix, and anything else keeps the CLI's own words.
 func agyError(err error) string {
-	if errors.Is(err, exec.ErrNotFound) {
+	if errors.Is(err, exec.ErrNotFound) || errors.Is(err, fs.ErrNotExist) {
 		return "agy not found — install the Antigravity CLI"
 	}
-	if msg := strings.TrimSpace(err.Error()); msg != "" {
-		return msg
-	}
-	return "agy could not be read"
+	return err.Error()
 }
 
-// agyModel is one row of `agy models`: the id a request names and its display
-// name.
-type agyModel struct{ ID, Name string }
+// agyBucket is one window of a pool, and agyGroup is a pool: its buckets share
+// one set of models.
+type agyBucket struct {
+	Name              string   `json:"name"`
+	Window            string   `json:"window"`
+	RemainingFraction *float64 `json:"remaining_fraction"`
+	ResetTime         string   `json:"reset_time"`
+}
 
-// parseAgyModels reads the CLI's tab-separated catalogue. The CLI prints a
-// progress line first; every line without an id separator is skipped.
-func parseAgyModels(out []byte) []agyModel {
-	var models []agyModel
-	for _, line := range strings.Split(string(out), "\n") {
-		id, name, ok := strings.Cut(strings.TrimSpace(line), "\t")
-		id = strings.TrimSpace(id)
-		if !ok || id == "" || strings.ContainsAny(id, " \t") {
-			continue
-		}
-		models = append(models, agyModel{ID: id, Name: strings.TrimSpace(name)})
-	}
-	return models
+type agyGroup struct {
+	Name        string      `json:"name"`
+	Description string      `json:"description"`
+	Buckets     []agyBucket `json:"buckets"`
 }
 
 // agyReading turns the CLI's usage reply into windows. Ids are the router's
 // lengths — "7d" for the weekly window, "5h" for the five-hour one — and each
-// window carries the ids its group covers, as the pools report one fraction for
-// every model that draws on them.
-func agyReading(out []byte, models []agyModel) ([]Window, error) {
+// window carries the ids its group covers, as a pool reports one fraction for
+// every model that draws on it.
+func agyReading(out []byte, models []util.AgyModel) ([]Window, error) {
 	var r struct {
 		Status  string `json:"status"`
 		Error   string `json:"error"`
-		Command *struct {
-			Data *struct {
-				Groups []struct {
-					Name        string `json:"name"`
-					Description string `json:"description"`
-					Buckets     []struct {
-						Name              string   `json:"name"`
-						Window            string   `json:"window"`
-						RemainingFraction *float64 `json:"remaining_fraction"`
-						ResetTime         string   `json:"reset_time"`
-					} `json:"buckets"`
-				} `json:"groups"`
+		Command struct {
+			Data struct {
+				Groups []agyGroup `json:"groups"`
 			} `json:"data"`
 		} `json:"command"`
 	}
@@ -113,16 +108,23 @@ func agyReading(out []byte, models []agyModel) ([]Window, error) {
 		}
 		return nil, errors.New("agy usage did not succeed")
 	}
-	if r.Command == nil || r.Command.Data == nil {
-		return nil, errors.New("agy usage carried no groups")
-	}
-	ids := map[string]string{"weekly": "7d", "5h": "5h"}
 	var ws []Window
 	for _, g := range r.Command.Data.Groups {
-		covered := agyGroupModels(g.Description, models)
+		covered, err := agyGroupModels(g, models)
+		if err != nil {
+			return nil, err
+		}
 		for _, b := range g.Buckets {
-			id, known := ids[b.Window]
-			if !known || b.RemainingFraction == nil {
+			var id string
+			switch b.Window {
+			case "weekly":
+				id = "7d"
+			case "5h":
+				id = "5h"
+			default:
+				continue
+			}
+			if b.RemainingFraction == nil {
 				continue
 			}
 			used := 1 - *b.RemainingFraction
@@ -140,13 +142,16 @@ func agyReading(out []byte, models []agyModel) ([]Window, error) {
 	return ws, nil
 }
 
-// agyGroupModels names the model ids a group covers ("Models within this
-// group: Gemini 4 Carbon, …"). A listed name carries no effort suffix, so it
-// covers every id whose display name starts with it.
-func agyGroupModels(description string, models []agyModel) []string {
-	_, list, ok := strings.Cut(description, "Models within this group:")
+// agyGroupModels names the model ids a pool covers ("Models within this group:
+// Gemini 4 Carbon, …"). The catalogue's display names carry the effort suffix,
+// so a bare listed name covers its suffixed variants and nothing else: "Gemini
+// 4 Carbon" must not take "Gemini 4 Carbon Mini". A pool that names models but
+// matches none is an error, never an empty list — an empty list means every
+// model to the router, and that would pace one pool on another's quota.
+func agyGroupModels(g agyGroup, models []util.AgyModel) ([]string, error) {
+	_, list, ok := strings.Cut(g.Description, "Models within this group:")
 	if !ok {
-		return nil
+		return nil, nil
 	}
 	var names []string
 	for _, n := range strings.Split(list, ",") {
@@ -157,12 +162,15 @@ func agyGroupModels(description string, models []agyModel) []string {
 	var ids []string
 	for _, m := range models {
 		for _, n := range names {
-			if m.Name == n || strings.HasPrefix(m.Name, n+" ") {
+			if m.Name == n || strings.HasPrefix(m.Name, n+" (") {
 				ids = append(ids, m.ID)
 				break
 			}
 		}
 	}
+	if len(ids) == 0 {
+		return nil, fmt.Errorf("agy usage: no model id matched the %q pool", g.Name)
+	}
 	sort.Strings(ids)
-	return ids
+	return ids, nil
 }

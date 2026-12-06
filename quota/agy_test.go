@@ -1,10 +1,13 @@
 package quota
 
 import (
-	"context"
-	"os/exec"
+	"os"
+	"path/filepath"
+	"strings"
 	"testing"
 	"time"
+
+	"github.com/akleizor/ccmorph/util"
 )
 
 // The reply shape read live from the Antigravity CLI: two pools, each with a
@@ -23,24 +26,23 @@ const agyModelsReply = "gemini-4-carbon-low\tGemini 4 Carbon (Low)\n" +
 	"gemini-4-neon-high\tGemini 4 Neon (High)\n" +
 	"claude-opus-5-5-high\tClaude Opus 5.5 (High)\n"
 
-// stubAgy answers the CLI's two reads from the test's own text.
-func stubAgy(t *testing.T, usage, models string, err error) {
+// fakeAgy writes the CLI the reader runs: `models` answers the catalogue and
+// any other word answers the usage reply.
+func fakeAgy(t *testing.T, usage, models string) string {
 	t.Helper()
-	orig := agyRun
-	agyRun = func(_ context.Context, _ string, args ...string) ([]byte, error) {
-		if len(args) > 0 && args[0] == "models" {
-			return []byte(models), err
-		}
-		return []byte(usage), err
+	path := filepath.Join(t.TempDir(), "agy")
+	script := "#!/bin/sh\nif [ \"$1\" = models ]; then\ncat <<'AGY_MODELS'\n" + models +
+		"AGY_MODELS\nexit 0\nfi\ncat <<'AGY_USAGE'\n" + usage + "\nAGY_USAGE\n"
+	if err := os.WriteFile(path, []byte(script), 0o755); err != nil {
+		t.Fatal(err)
 	}
-	t.Cleanup(func() { agyRun = orig })
+	return path
 }
 
 func TestAgyReadsEachGroupWithItsModels(t *testing.T) {
 	useClock(t, time.Date(2026, 12, 6, 12, 0, 0, 0, time.UTC))
 	t.Setenv("XDG_STATE_HOME", t.TempDir())
-	stubAgy(t, agyUsageReply, agyModelsReply, nil)
-	e := readAgy("agy", "agy")
+	e := readAgy("agy", fakeAgy(t, agyUsageReply, agyModelsReply))
 	if e.Error != "" {
 		t.Fatalf("read: %v", e.Error)
 	}
@@ -88,8 +90,7 @@ func TestAgyReadsEachGroupWithItsModels(t *testing.T) {
 
 func TestAgyKeepsTheCLIsOwnRefusal(t *testing.T) {
 	t.Setenv("XDG_STATE_HOME", t.TempDir())
-	stubAgy(t, `{"status":"ERROR","error":"PERMISSION_DENIED (403): terms of service"}`, agyModelsReply, nil)
-	e := readAgy("agy", "agy")
+	e := readAgy("agy", fakeAgy(t, `{"status":"ERROR","error":"PERMISSION_DENIED (403): terms of service"}`, agyModelsReply))
 	if e.Error != "PERMISSION_DENIED (403): terms of service" {
 		t.Fatalf("error = %q, want the CLI's words", e.Error)
 	}
@@ -100,28 +101,36 @@ func TestAgyKeepsTheCLIsOwnRefusal(t *testing.T) {
 
 func TestAgyUnreadableReplyIsNamed(t *testing.T) {
 	t.Setenv("XDG_STATE_HOME", t.TempDir())
-	stubAgy(t, "not json", agyModelsReply, nil)
-	if e := readAgy("agy", "agy"); e.Error != "unreadable usage reply" {
+	if e := readAgy("agy", fakeAgy(t, "not json", agyModelsReply)); e.Error != "unreadable usage reply" {
 		t.Fatalf("error = %q", e.Error)
 	}
 }
 
 func TestAgyMissingCLISaysHowToInstallIt(t *testing.T) {
 	t.Setenv("XDG_STATE_HOME", t.TempDir())
-	stubAgy(t, "", "", exec.ErrNotFound)
-	e := readAgy("agy", "agy")
+	e := readAgy("agy", filepath.Join(t.TempDir(), "absent"))
 	if e.Error != "not read yet: agy not found — install the Antigravity CLI" {
 		t.Fatalf("error = %q", e.Error)
 	}
 }
 
-func TestAgyGroupModelsMatchesEffortSuffixedIds(t *testing.T) {
-	models := parseAgyModels([]byte(agyModelsReply))
-	got := agyGroupModels("Models within this group: Gemini 4 Carbon, Gemini 4 Hydrogen", models)
+// TestAgyGroupModelsMatchesOnlyEffortSuffixedIds: a listed name covers its
+// "(Low)"/"(High)" variants and not a longer name that starts the same way;
+// a pool that matches nothing is an error, never "every model".
+func TestAgyGroupModelsMatchesOnlyEffortSuffixedIds(t *testing.T) {
+	models := util.ParseAgyModels([]byte(agyModelsReply + "gemini-4-carbon-mini\tGemini 4 Carbon Mini\n"))
+	got, err := agyGroupModels(agyGroup{Name: "Gemini Models", Description: "Models within this group: Gemini 4 Carbon, Gemini 4 Hydrogen"}, models)
+	if err != nil {
+		t.Fatal(err)
+	}
 	if len(got) != 2 || got[0] != "gemini-4-carbon-high" || got[1] != "gemini-4-carbon-low" {
 		t.Fatalf("group models = %v", got)
 	}
-	if agyGroupModels("no model line here", models) != nil {
-		t.Fatal("a description without the model line covers no particular model")
+	if _, err := agyGroupModels(agyGroup{Name: "Ghost", Description: "Models within this group: Nothing Here"}, models); err == nil ||
+		!strings.Contains(err.Error(), `"Ghost"`) {
+		t.Fatalf("an unmatched pool must be named, got %v", err)
+	}
+	if got, err := agyGroupModels(agyGroup{Name: "All", Description: "no model line"}, models); err != nil || got != nil {
+		t.Fatalf("a description without the model line covers no particular model: %v %v", got, err)
 	}
 }
