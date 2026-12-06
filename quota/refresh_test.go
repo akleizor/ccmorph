@@ -26,7 +26,7 @@ func TestCodexExpiredSignInIsRefreshedThenRead(t *testing.T) {
 	}
 	refreshed := false
 	useRefresh(t, func(string) error { refreshed = true; return write("new", "2026-11-26T08:00:00Z") })
-	readCodex(httpClient(""), "cx", dir)
+	readCodex(httpClient(), "cx", dir)
 	if !refreshed || sent != "Bearer new" {
 		t.Fatalf("refreshed=%v sent %q", refreshed, sent)
 	}

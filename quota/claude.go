@@ -191,14 +191,14 @@ var dialContext = func(ctx context.Context, network, addr string) (net.Conn, err
 	return d.DialContext(ctx, network, addr)
 }
 
-// httpClient is one profile's client: the route the profile itself takes. A
-// non-empty via is the profile's env.CCMORPH_UPSTREAM_PROXY, decided by the
-// one resolver the shims, the launch and the reach probe use (#580, #773):
-// the proxy it names, or a direct dial where NO_PROXY or loopback exempts the
-// gateway. An empty or unusable knob keeps the environment's own resolution,
-// and the extra CA a Claude Code session trusts (NODE_EXTRA_CA_CERTS) rides
-// on every route, so quota also works inside one.
-func httpClient(via string) *http.Client {
+// httpClient uses the ambient route for account reads and provider balances.
+func httpClient() *http.Client { return httpClientVia("") }
+
+// httpClientVia lets the endpoint probe follow the profile's route. A valid
+// knob uses the same resolver as the shims (#580, #773), including loopback
+// and NO_PROXY exemptions. Empty or unusable knobs keep the ambient route.
+// Both routes trust NODE_EXTRA_CA_CERTS like Claude Code does.
+func httpClientVia(via string) *http.Client {
 	if transport != nil {
 		return &http.Client{Transport: transport, Timeout: 15 * time.Second}
 	}

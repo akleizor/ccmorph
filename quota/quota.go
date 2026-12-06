@@ -75,22 +75,23 @@ func Main(argv []string, stdin io.Reader, stdout, stderr io.Writer) int {
 	}
 	// Each profile's read waits on its own endpoint or on the receipts, never on
 	// another's, so they run at once and the call takes as long as the slowest.
+	client := httpClient()
 	entries := make([]Entry, len(lines))
 	var wg sync.WaitGroup
 	for i, f := range lines {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			// One row, one client: the sixth field is this profile's route
-			// knob, and every gateway question goes out on that route (#1229).
-			client := httpClient(f[5])
 			e := read(client, f[0], f[1], f[2], f[3])
 			if f[1] == "gateway" {
-				// The endpoint is asked whether it answers healthily, so a dead
-				// gateway's receipts stop answering as a healthy zero (#726) and a
-				// refused key or broken gateway is named here, not at launch
-				// (#1213).
-				e.Checked, e.GatewayProbeError = endpointProbe(client, f[0], f[2], f[4])
+				// Only the endpoint probe follows the profile's session route;
+				// a provider's balance API stays on the ambient route (#1229).
+				probeClient := client
+				if f[5] != "" {
+					probeClient = httpClientVia(f[5])
+					defer probeClient.CloseIdleConnections()
+				}
+				e.Checked, e.GatewayProbeError = endpointProbe(probeClient, f[0], f[2], f[4])
 				e.Balance, e.Error = balance(client, f[2], f[4], e.Error)
 			}
 			entries[i] = e

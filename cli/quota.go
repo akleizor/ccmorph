@@ -286,10 +286,9 @@ func (l *launcher) quota(args []string) int {
 }
 
 // quotaInput is the quota core's stdin for these profiles: one line each, the
-// secret a read needs on stdin, never in argv. The sixth
-// field of every row is the profile's env.CCMORPH_UPSTREAM_PROXY — the route
-// its gateway endpoint must be asked over — so it rides stdin like the key,
-// never argv (#1229).
+// credentials a read needs on stdin, never in argv. The API-key row's sixth
+// field carries env.CCMORPH_UPSTREAM_PROXY only for a non-native gateway:
+// its endpoint probe follows that profile's route (#1229).
 func (l *launcher) quotaInput(names []string) string {
 	var in strings.Builder
 	row := func(f ...string) { in.WriteString(strings.Join(f, "\t") + "\n") }
@@ -300,22 +299,25 @@ func (l *launcher) quotaInput(names []string) string {
 		}
 		dir := filepath.Join(l.profileDirs, n)
 		budget := f["monthly_budget_usd"]
-		via := f["env.CCMORPH_UPSTREAM_PROXY"]
 		switch f["type"] {
 		case "sub":
-			row(n, "sub", dir, "", "", via)
+			row(n, "sub", dir, "")
 		case "token":
-			row(n, "token", dir, f["token"], "", via)
+			row(n, "token", dir, f["token"])
 		case "provider":
 			if auth, ok := l.authDirQuiet(n); ok && (f["provider"] == "codex" || f["provider"] == "antigravity") {
-				row(n, f["provider"], auth, "", "", via)
+				row(n, f["provider"], auth, "")
 			} else {
-				row(n, "gateway", "", budget, "", via)
+				row(n, "gateway", "", budget)
 			}
 		case "apikey":
+			via := ""
+			if !util.NativeBase(f["base_url"]) {
+				via = f["env.CCMORPH_UPSTREAM_PROXY"]
+			}
 			row(n, "gateway", f["base_url"], budget, f["api_key"], via)
 		default:
-			row(n, "gateway", "", budget, "", "", via)
+			row(n, "gateway", "", budget)
 		}
 	}
 	return in.String()

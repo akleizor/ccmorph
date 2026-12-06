@@ -3433,7 +3433,7 @@ func TestQuotaTransportAnswersTheKnob(t *testing.T) {
 		}
 		return u.String()
 	}
-	tr := httpClient("http://proxy.invalid:3128").Transport.(*http.Transport)
+	tr := httpClientVia("http://proxy.invalid:3128").Transport.(*http.Transport)
 	if got := ask(tr, "https://gw.example/v1/models?limit=1"); got != "http://proxy.invalid:3128" {
 		t.Errorf("gateway host routed to %q, want the knob's proxy", got)
 	}
@@ -3457,7 +3457,7 @@ func TestQuotaEmptyKnobKeepsEnvResolution(t *testing.T) {
 				fmt.Println("bad URL:", err)
 				return ""
 			}
-			u, err := httpClient(via).Transport.(*http.Transport).Proxy(req)
+			u, err := httpClientVia(via).Transport.(*http.Transport).Proxy(req)
 			if err != nil || u == nil {
 				fmt.Printf("child[%s] direct %v\n", via, err)
 				return ""
@@ -3490,5 +3490,53 @@ func TestQuotaEmptyKnobKeepsEnvResolution(t *testing.T) {
 	want := "child[] http://env.invalid:8888\nchild[proxy.invalid:3128] http://env.invalid:8888\n"
 	if got := string(out); !strings.Contains(got, want) {
 		t.Fatalf("child answered:\n%s\nwant the environment's proxy for both rows", got)
+	}
+}
+
+// Run in a fresh test process so net/http reads only the test's proxy env,
+// not a cached value from another test. The dialer fails every call before
+// any real host is contacted.
+func TestQuotaKnobRoutesOnlyEndpointProbe(t *testing.T) {
+	const child = "CCMORPH_QUOTA_SCOPE_CHILD"
+	if os.Getenv(child) != "1" {
+		noAmbientProxy(t)
+		t.Setenv(child, "1")
+		cmd := exec.Command(os.Args[0], "-test.run=^TestQuotaKnobRoutesOnlyEndpointProbe$")
+		if out, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("route check: %v\n%s", err, out)
+		}
+		return
+	}
+	t.Setenv("XDG_STATE_HOME", t.TempDir())
+	t.Setenv("HOME", t.TempDir())
+	var mu sync.Mutex
+	var dials []string
+	old := dialContext
+	dialContext = func(_ context.Context, _, addr string) (net.Conn, error) {
+		mu.Lock()
+		defer mu.Unlock()
+		dials = append(dials, addr)
+		return nil, errors.New("test dial")
+	}
+	t.Cleanup(func() { dialContext = old })
+
+	const via = "http://bridge.invalid:3128"
+	for _, tc := range []struct {
+		name, input, want string
+	}{
+		{"balance", "or\tgateway\thttps://openrouter.ai/api/v1\t\tsk-or\t" + via, "bridge.invalid:3128,openrouter.ai:443"},
+		{"account", "tok\ttoken\t/unused\tsk-tok\t\t" + via, "api.anthropic.com:443"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dials = nil
+			_, stderr, code := run(t, []string{"--json"}, tc.input)
+			if code != 0 {
+				t.Fatalf("exit %d: %s", code, stderr)
+			}
+			sort.Strings(dials)
+			if got := strings.Join(dials, ","); got != tc.want {
+				t.Errorf("dialed %s, want %s", got, tc.want)
+			}
+		})
 	}
 }

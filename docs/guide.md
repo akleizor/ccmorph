@@ -594,11 +594,11 @@ profile's session through a proxy, e.g. a loopback bridge holding the macOS
 Local Network grant for a gateway on the LAN. It covers the reachability
 check `ccmorph run` asks first, the compatibility probes that admit a launch,
 the translator, the request shim on either serve path, and the endpoint
-question `ccmorph quota` and `ccmorph doctor` ask a gateway — one resolver for
-all of them. It never overrides `NO_PROXY`
-or sends a loopback gateway through the proxy. Reads that are not the session's
-requests — a context window, a model listing, the price book — keep the
-ambient `HTTPS_PROXY`/`NO_PROXY` contract under "Reaching a private endpoint".
+check `ccmorph quota` and `ccmorph doctor` run for a gateway — one resolver for
+all of them. It never overrides `NO_PROXY` or sends a loopback gateway through
+the proxy. Account quota, provider balances, context-window reads, model
+listings for selection, and the price book keep the ambient
+`HTTPS_PROXY`/`NO_PROXY` contract under "Reaching a private endpoint".
 
 ### Gateway startup
 
@@ -1011,8 +1011,9 @@ transcript instead. `ARCHITECTURE.md` has the detail.
 the route for one profile's session only, and its exemptions are part of it.
 It covers that profile's gateway questions in `ccmorph quota` and
 `ccmorph doctor` too, so a gateway reachable only through the proxy is never
-judged from another route. The model-window read, listings and the price book
-do not read it; they resolve through `HTTPS_PROXY`/`NO_PROXY` as above.
+judged from another route. Account quota and provider balances, like
+context-window reads, model listings for selection, and the price book,
+resolve through the ambient `HTTPS_PROXY`/`NO_PROXY` contract instead.
 
 ## Evidence markers in ARCHITECTURE.md
 

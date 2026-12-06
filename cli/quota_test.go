@@ -63,34 +63,33 @@ func TestEnvCeilingReadsTheHandSetCapAsLaunchDoesIssue372(t *testing.T) {
 	}
 }
 
-// #1229: the route knob reaches the quota core as the sixth field of the
-// existing stdin row — never argv (INTENT 5). Every kind's row carries it; a
-// profile without the knob carries the field empty, so the core's rows shift
-// only in shape, never in what a knob-less profile sends.
+// #1229: only a gateway endpoint probe needs the profile route. The knob
+// rides stdin like the key, and account readers keep their legacy rows.
 func TestQuotaInputCarriesTheRouteKnobAsTheSixthField(t *testing.T) {
 	dir := t.TempDir()
 	l := &launcher{dir: dir, profileDirs: filepath.Join(dir, "profiles")}
-	confs := map[string]string{
-		"gw":    "type=apikey\nbase_url=https://gw.example\napi_key=k1\nenv.CCMORPH_UPSTREAM_PROXY=http://bridge.invalid:3128\n",
-		"plain": "type=apikey\nbase_url=https://plain.example\napi_key=k2\n",
-		"sub1":  "type=sub\nemail=sub1@example.test\n",
-	}
-	for name, body := range confs {
-		if err := os.WriteFile(filepath.Join(dir, name+".conf"), []byte(body), 0o600); err != nil {
-			t.Fatal(err)
-		}
-	}
-	got := strings.Split(strings.TrimSuffix(l.quotaInput([]string{"gw", "plain", "sub1"}), "\n"), "\n")
-	if len(got) != 3 {
-		t.Fatalf("rows %d: %q", len(got), got)
-	}
-	fields := strings.Split(got[0], "\t")
-	if len(fields) != 6 || fields[5] != "http://bridge.invalid:3128" {
-		t.Errorf("knob row = %q, want the proxy as the sixth field", got[0])
-	}
-	for _, row := range got[1:] {
-		if f := strings.Split(row, "\t"); len(f) < 6 || f[5] != "" {
-			t.Errorf("row %q has no empty sixth field for a knob-less profile", row)
-		}
+	const via = "http://bridge.invalid:3128"
+	const knob = "env.CCMORPH_UPSTREAM_PROXY=" + via + "\n"
+	for _, tc := range []struct {
+		name, conf string
+		want       []string
+	}{
+		{"gw", "type=apikey\nbase_url=https://gw.example\napi_key=k1\n" + knob, []string{"gateway", "https://gw.example", "", "k1", via}},
+		{"plain", "type=apikey\nbase_url=https://plain.example\napi_key=k2\n", []string{"gateway", "https://plain.example", "", "k2", ""}},
+		{"native", "type=apikey\nbase_url=https://api.anthropic.com\napi_key=k3\n" + knob, []string{"gateway", "https://api.anthropic.com", "", "k3", ""}},
+		{"cx", "type=provider\nprovider=codex\n" + knob, []string{"codex", filepath.Join(dir, "auth", "cx"), ""}},
+		{"ag", "type=provider\nprovider=antigravity\n" + knob, []string{"antigravity", filepath.Join(dir, "auth", "ag"), ""}},
+		{"sub1", "type=sub\nemail=quota@example.invalid\n", []string{"sub", filepath.Join(l.profileDirs, "sub1"), ""}},
+		{"tok1", "type=token\ntoken=tok-1\n", []string{"token", filepath.Join(l.profileDirs, "tok1"), "tok-1"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if err := os.WriteFile(filepath.Join(dir, tc.name+".conf"), []byte(tc.conf), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			want := tc.name + "\t" + strings.Join(tc.want, "\t") + "\n"
+			if got := l.quotaInput([]string{tc.name}); got != want {
+				t.Errorf("quota input = %q, want %q", got, want)
+			}
+		})
 	}
 }

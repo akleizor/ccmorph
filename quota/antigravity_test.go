@@ -39,7 +39,7 @@ func TestAntigravityReadsEachPoolWithItsModels(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(dir, "a@example.com.json"), []byte(cred), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	e := readAntigravity(httpClient(""), "gp", dir)
+	e := readAntigravity(httpClient(), "gp", dir)
 	if e.Error != "" {
 		t.Fatalf("error %q", e.Error)
 	}
@@ -64,7 +64,7 @@ func TestAntigravityExpiredSignInIsReportedWithoutACall(t *testing.T) {
 		t.Fatal(err)
 	}
 	useRefresh(t, func(string) error { return errors.New("no cliproxyapi") })
-	if e := readAntigravity(httpClient(""), "gp", dir); !strings.Contains(e.Error, "sign-in expired") {
+	if e := readAntigravity(httpClient(), "gp", dir); !strings.Contains(e.Error, "sign-in expired") {
 		t.Fatalf("error %q", e.Error)
 	}
 }
@@ -88,7 +88,7 @@ func TestAntigravityExpiredSignInIsRefreshedThenRead(t *testing.T) {
 		fresh := `{"type":"antigravity","access_token":"new","project_id":"p-1","expired":"2026-11-19T10:00:00Z"}`
 		return os.WriteFile(filepath.Join(d, "a.json"), []byte(fresh), 0o600)
 	})
-	if e := readAntigravity(httpClient(""), "gp", dir); e.Error != "" || len(e.Windows) != 2 {
+	if e := readAntigravity(httpClient(), "gp", dir); e.Error != "" || len(e.Windows) != 2 {
 		t.Fatalf("entry %+v", e)
 	}
 }

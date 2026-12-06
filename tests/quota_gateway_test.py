@@ -275,6 +275,17 @@ class QuotaGatewayVerdicts(unittest.TestCase):
     # decides for it. The knob profile below is that live probe.
     KNOB_BASE = "http://203.0.113.9:8080"  # TEST-NET-3: no route by any other path
 
+    PROXY_PASSWORD = "proxy-canary-pass"
+
+    def proxy_url(self, port):
+        return f"http://proxy-canary-user:{self.PROXY_PASSWORD}@127.0.0.1:{port}"
+
+    def assert_no_proxy_canary(self, result, port):
+        self.assert_no_canary(result)
+        for stream in (result.stdout, result.stderr):
+            for value in (self.proxy_url(port), "proxy-canary-user", self.PROXY_PASSWORD):
+                self.assertNotIn(value, stream)
+
     def start_proxy(self, status):
         """A loopback forward proxy answering plain http:// targets: both curl
         and the Go probe ask a proxied gateway with its absolute URL."""
@@ -292,7 +303,7 @@ class QuotaGatewayVerdicts(unittest.TestCase):
                         "x_api_key": self.headers.get("x-api-key"),
                         "authorization": self.headers.get("Authorization"),
                     })
-                body = json.dumps({"data": [{"id": "m-1"}]}).encode()
+                body = json.dumps({"data": [{"id": BODY_CANARY}]}).encode()
                 self.send_response(status)
                 self.send_header("Content-Type", "application/json")
                 self.send_header("Content-Length", str(len(body)))
@@ -315,7 +326,7 @@ class QuotaGatewayVerdicts(unittest.TestCase):
         # the proxy the only way there.
         self.conf.write_text(
             "type=apikey\nbase_url=" + self.KNOB_BASE + "\napi_key=" + KEY +
-            "\nenv.CCMORPH_UPSTREAM_PROXY=http://127.0.0.1:" + str(proxy_port) + "\n")
+            "\nenv.CCMORPH_UPSTREAM_PROXY=" + self.proxy_url(proxy_port) + "\n")
         self.conf.chmod(0o600)
 
     def test_knob_profile_reports_the_listing_the_proxy_serves(self):
@@ -325,7 +336,7 @@ class QuotaGatewayVerdicts(unittest.TestCase):
         text, requests = self.run_cli("quota", "gw")
         self.assertEqual(text.returncode, 0, text.stderr)
         self.assertEqual(text.stderr, "")
-        self.assert_no_canary(text)
+        self.assert_no_proxy_canary(text, port)
         self.assertEqual(requests, [])  # the machine's own route is never dialed
         self.assertEqual(text.stdout, NO_RECEIPTS)  # the listing answered: no verdict
 
@@ -336,7 +347,7 @@ class QuotaGatewayVerdicts(unittest.TestCase):
 
         machine, _ = self.run_cli("quota", "gw", "--json")
         self.assertEqual(machine.returncode, 0, machine.stderr)
-        self.assert_no_canary(machine)
+        self.assert_no_proxy_canary(machine, port)
         row = json.loads(machine.stdout)["profiles"][0]
         self.assertEqual(row["checked"], True)
         self.assertNotIn("gateway_probe_error", row)
@@ -348,11 +359,12 @@ class QuotaGatewayVerdicts(unittest.TestCase):
 
         text, _ = self.run_cli("quota", "gw")
         self.assertEqual(text.returncode, 0, text.stderr)
-        self.assert_no_canary(text)
+        self.assert_no_proxy_canary(text, port)
         self.assertEqual(text.stdout, NO_RECEIPTS +
                          "  sign-in refused — replace it: ccmorph config gw\n")
         self.assertEqual(len(seen), 1, seen)
         machine, _ = self.run_cli("quota", "gw", "--json")
+        self.assert_no_proxy_canary(machine, port)
         row = json.loads(machine.stdout)["profiles"][0]
         self.assertEqual(row["checked"], False)
         self.assertEqual(row["gateway_probe_error"], {
@@ -366,11 +378,12 @@ class QuotaGatewayVerdicts(unittest.TestCase):
 
         text, _ = self.run_cli("quota", "gw")
         self.assertEqual(text.returncode, 0, text.stderr)
-        self.assert_no_canary(text)
+        self.assert_no_proxy_canary(text, port)
         self.assertEqual(text.stdout, NO_RECEIPTS +
                          "  gateway answered 500 — check it: ccmorph doctor gw\n")
         self.assertEqual(len(seen), 1, seen)
         machine, _ = self.run_cli("quota", "gw", "--json")
+        self.assert_no_proxy_canary(machine, port)
         row = json.loads(machine.stdout)["profiles"][0]
         self.assertEqual(row["checked"], False)
         self.assertEqual(row["gateway_probe_error"], {
@@ -386,9 +399,10 @@ class QuotaGatewayVerdicts(unittest.TestCase):
 
         text, _ = self.run_cli("quota", "gw")
         self.assertEqual(text.returncode, 0, text.stderr)
-        self.assert_no_canary(text)
+        self.assert_no_proxy_canary(text, port)
         self.assertEqual(text.stdout, NO_RECEIPTS)
         machine, _ = self.run_cli("quota", "gw", "--json")
+        self.assert_no_proxy_canary(machine, port)
         row = json.loads(machine.stdout)["profiles"][0]
         self.assertEqual(row["checked"], True)
         self.assertNotIn("gateway_probe_error", row)
@@ -397,24 +411,34 @@ class QuotaGatewayVerdicts(unittest.TestCase):
     def test_knob_profile_with_an_unreachable_proxy_stays_unreachable(self):
         # The knob routing a probe does not invent an endpoint: when even the
         # proxy it names answers nothing, the unreachable pair stands.
-        probe = socket.socket()
-        probe.bind(("127.0.0.1", 0))
-        dead_port = probe.getsockname()[1]
-        probe.close()
-        self.write_knob_conf(dead_port)
-
-        text, requests = self.run_cli("quota", "gw")
-        self.assertEqual(text.returncode, 0, text.stderr)
-        self.assert_no_canary(text)
-        self.assertEqual(requests, [])
-        self.assertEqual(text.stdout, NO_RECEIPTS +
-                         "  gateway not reachable — spend from local receipts only\n"
-                         "  check it: ccmorph doctor gw\n")
-        machine, requests = self.run_cli("quota", "gw", "--json")
-        self.assertEqual(requests, [])
-        row = json.loads(machine.stdout)["profiles"][0]
-        self.assertEqual(row["checked"], False)
-        self.assertNotIn("gateway_probe_error", row)
+        # Keep the dead port reserved without listening, and give the ambient
+        # route a healthy answer: it must not rescue a dead profile proxy.
+        with socket.socket() as probe:
+            probe.bind(("127.0.0.1", 0))
+            port = probe.getsockname()[1]
+            self.write_knob_conf(port)
+            ambient_port, seen = self.start_proxy(200)
+            env = self.env()
+            env.update(HTTP_PROXY=f"http://127.0.0.1:{ambient_port}",
+                       http_proxy=f"http://127.0.0.1:{ambient_port}")
+            cmd = [str(ROOT / "bin/ccmorph"), "quota", "gw"]
+            text = subprocess.run(cmd, env=env, capture_output=True, text=True,
+                                  timeout=HANG_TIMEOUT)
+            self.assertEqual(text.returncode, 0, text.stderr)
+            self.assert_no_proxy_canary(text, port)
+            self.assertEqual(self.requests, [])
+            self.assertEqual(text.stdout, NO_RECEIPTS +
+                             "  gateway not reachable — spend from local receipts only\n"
+                             "  check it: ccmorph doctor gw\n")
+            machine = subprocess.run(cmd + ["--json"], env=env, capture_output=True,
+                                     text=True, timeout=HANG_TIMEOUT)
+            self.assertEqual(machine.returncode, 0, machine.stderr)
+            self.assert_no_proxy_canary(machine, port)
+            self.assertEqual(self.requests, [])
+            row = json.loads(machine.stdout)["profiles"][0]
+            self.assertEqual(row["checked"], False)
+            self.assertNotIn("gateway_probe_error", row)
+            self.assertEqual(seen, [])
 
     def test_the_default_route_never_decides_while_the_knob_is_set(self):
         # The hypothesis above, made observable: an ambient route an outside
@@ -431,7 +455,7 @@ class QuotaGatewayVerdicts(unittest.TestCase):
                                 env=env, capture_output=True, text=True,
                                 timeout=HANG_TIMEOUT)
         self.assertEqual(result.returncode, 0, result.stderr)
-        self.assert_no_canary(result)
+        self.assert_no_proxy_canary(result, ok_port)
         self.assertEqual(result.stdout, NO_RECEIPTS)  # no "sign-in refused"
         self.assertEqual(refused, [])                 # the ambient route was never dialed
         self.assertEqual(len(served), 1, served)      # the profile's route answered
