@@ -49,7 +49,7 @@ func Serve(args []string) int {
 	go func() {
 		<-stop
 		// Closing the connection cancels the handler's context, which kills a
-		// running `agy -p` before this process exits; the wait below gives
+		// running agy turn before this process exits; the wait below gives
 		// that kill the moment it needs, so a retired bridge never leaves a
 		// turn spending the profile's quota.
 		_ = srv.Close()

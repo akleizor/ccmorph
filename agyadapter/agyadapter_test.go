@@ -1,17 +1,22 @@
 package agyadapter
 
 import (
+	"bytes"
+	"context"
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
+	"syscall"
 	"testing"
+	"time"
 )
 
-// fakeAgy writes a stand-in CLI that answers `models` and `-p` the way the
-// real one does, plus one failure mode chosen by script.
+// fakeAgy writes a stand-in CLI that answers `models` and one stream-json turn
+// the way the real one does, plus one failure mode chosen by script.
 func fakeAgy(t *testing.T, script string) string {
 	t.Helper()
 	p := filepath.Join(t.TempDir(), "agy")
@@ -23,8 +28,84 @@ func fakeAgy(t *testing.T, script string) string {
 
 const okScript = `case "$1" in
 models) printf 'Fetching available models...\n'; printf 'gemini-4-carbon-low\tGemini 4 Carbon (Low)\n'; printf 'claude-sonnet-5-5-high\tClaude Sonnet 5.5 (High)\n';;
-*) printf '%s' '{"conversation_id":"c1","status":"SUCCESS","response":"OK","usage":{"input_tokens":10,"output_tokens":2}}';;
+*)
+cat > /dev/null
+printf '%s\n' '{"event":"init","conversation_id":"c1"}'
+printf '%s\n' '{"event":"result","result":{"conversation_id":"c1","status":"SUCCESS","response":"OK","usage":{"input_tokens":10,"output_tokens":2}}}'
+;;
 esac`
+
+// streamOKBody is the turn half of a recording stub: agy's stream-json event
+// stream for one SUCCESS turn, where the answer is only in the terminal result.
+const streamOKBody = `printf '%s\n' '{"event":"init","conversation_id":"c1"}'
+printf '%s\n' '{"event":"step_update","step_update":{"step_type":"agent_response","text_delta":"OK"}}'
+printf '%s\n' '{"event":"result","result":{"conversation_id":"c1","status":"SUCCESS","response":"OK","usage":{"input_tokens":10,"output_tokens":2}}}'`
+
+// stubAgy writes a stand-in CLI that first records the argv and stdin this
+// turn was given, then runs body. body can name its directory as $AGY_STUB_DIR.
+func stubAgy(t *testing.T, body string) (agy, dir string) {
+	t.Helper()
+	dir = t.TempDir()
+	t.Setenv("AGY_STUB_DIR", dir)
+	agy = filepath.Join(dir, "agy")
+	script := "#!/bin/sh\n" +
+		"printf '%s\\n' \"$@\" > \"$AGY_STUB_DIR/argv\"\n" +
+		"cat > \"$AGY_STUB_DIR/stdin\"\n" +
+		body + "\n"
+	if err := os.WriteFile(agy, []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	return agy, dir
+}
+
+func readStubFile(t *testing.T, dir, name string) string {
+	t.Helper()
+	b, err := os.ReadFile(filepath.Join(dir, name))
+	if err != nil {
+		t.Fatal(err)
+	}
+	return string(b)
+}
+
+func stubArgv(t *testing.T, dir string) []string {
+	t.Helper()
+	return strings.Split(strings.TrimSuffix(readStubFile(t, dir, "argv"), "\n"), "\n")
+}
+
+func hasPair(args []string, flag, value string) bool {
+	for i := 0; i+1 < len(args); i++ {
+		if args[i] == flag && args[i+1] == value {
+			return true
+		}
+	}
+	return false
+}
+
+// waitForFile waits for a stub's own marker. It times the child starting,
+// never the code under test.
+func waitForFile(t *testing.T, path string) {
+	t.Helper()
+	for end := time.Now().Add(10 * time.Second); time.Now().Before(end); time.Sleep(10 * time.Millisecond) {
+		if _, err := os.Stat(path); err == nil {
+			return
+		}
+	}
+	t.Fatalf("%s never appeared", path)
+}
+
+// killStubGroup ends a stub's process group after a failed or cancelled test,
+// so a grandchild the turn was meant to kill cannot outlive the run.
+func killStubGroup(dir string) {
+	b, err := os.ReadFile(filepath.Join(dir, "pgid"))
+	if err != nil {
+		return
+	}
+	pid, err := strconv.Atoi(strings.TrimSpace(string(b)))
+	if err != nil || pid <= 0 {
+		return
+	}
+	_ = syscall.Kill(-pid, syscall.SIGKILL)
+}
 
 // TestPromptFlattensSystemAndTurns: a single user turn stays bare; a system
 // prompt and multi-turn history keep role prefixes agy can read; a caller's
@@ -49,6 +130,231 @@ func TestPromptFlattensSystemAndTurns(t *testing.T) {
 	}}})
 	if !strings.Contains(tool, "[tool call read_file") {
 		t.Fatalf("tool_use was not described: %q", tool)
+	}
+}
+
+// TestPromptNeverAppearsInArgv: the turn's conversation rides stdin as one
+// stream-json record; argv — which the process table shows to every local user
+// for the whole turn — carries only flags and the model.
+func TestPromptNeverAppearsInArgv(t *testing.T) {
+	agy, dir := stubAgy(t, streamOKBody)
+	prompt := buildPrompt("be terse CANARY-SYSTEM", []message{
+		{Role: "user", Content: "first CANARY-USER"},
+		{Role: "assistant", Content: "second CANARY-ASSISTANT"},
+		{Role: "user", Content: "third CANARY-QUESTION"},
+	})
+	res, err := runAgy(context.Background(), agy, "gemini-4-carbon-low", prompt)
+	if err != nil {
+		t.Fatalf("runAgy: %v", err)
+	}
+	if res.Status != "SUCCESS" || res.Response != "OK" {
+		t.Fatalf("result = %+v", res)
+	}
+
+	argv := readStubFile(t, dir, "argv")
+	for _, canary := range []string{"CANARY-SYSTEM", "CANARY-USER", "CANARY-ASSISTANT", "CANARY-QUESTION"} {
+		if strings.Contains(argv, canary) {
+			t.Fatalf("conversation content %q reached argv, which ps shows for the whole turn: %q", canary, argv)
+		}
+	}
+	if strings.Contains(argv, prompt) {
+		t.Fatalf("the whole prompt reached argv: %q", argv)
+	}
+
+	var in struct {
+		Event   string `json:"event"`
+		Message struct {
+			Content string `json:"content"`
+		} `json:"message"`
+	}
+	if err := json.Unmarshal([]byte(strings.TrimSpace(readStubFile(t, dir, "stdin"))), &in); err != nil {
+		t.Fatalf("stdin is not one stream-json record: %v", err)
+	}
+	if in.Event != "user" || in.Message.Content != prompt {
+		t.Fatalf("stdin record = %+v, want event user carrying the prompt", in)
+	}
+
+	args := stubArgv(t, dir)
+	if !hasPair(args, "--input-format", "stream-json") || !hasPair(args, "--output-format", "stream-json") {
+		t.Fatalf("argv = %q, want stream-json input and output", args)
+	}
+	if !hasPair(args, "--model", "gemini-4-carbon-low") {
+		t.Fatalf("argv = %q, want the model", args)
+	}
+	if len(args) == 0 || args[len(args)-1] != "-p=" {
+		t.Fatalf("argv = %q, want -p= as the last token", args)
+	}
+}
+
+// TestLargePromptTravelsOnStdin: the old 96 KiB dead end existed only because
+// the prompt was one argv argument; on stdin a turn larger than it succeeds end
+// to end and the whole prompt reaches agy, never the process table.
+func TestLargePromptTravelsOnStdin(t *testing.T) {
+	const canary = "CANARY-PROMPT-LEAK "
+	for _, tc := range []struct {
+		name string
+		size int
+	}{
+		{"exactly the old 96 KiB cap", 96 << 10},
+		{"one byte over the old cap", 96<<10 + 1},
+		{"the issue's 200 KB probe", 200 << 10},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			agy, dir := stubAgy(t, streamOKBody)
+			big := canary + strings.Repeat("x", tc.size-len(canary))
+			body, err := json.Marshal(map[string]any{
+				"model":      "gemini-4-carbon-low",
+				"max_tokens": 16,
+				"messages":   []any{map[string]any{"role": "user", "content": big}},
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			rec := httptest.NewRecorder()
+			(&Server{Agy: agy}).Handler().ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/v1/messages", bytes.NewReader(body)))
+			if rec.Code != http.StatusOK {
+				t.Fatalf("status %d: %s", rec.Code, rec.Body.String())
+			}
+			var msg struct {
+				Content []struct {
+					Text string `json:"text"`
+				} `json:"content"`
+			}
+			if err := json.Unmarshal(rec.Body.Bytes(), &msg); err != nil {
+				t.Fatal(err)
+			}
+			if len(msg.Content) != 1 || msg.Content[0].Text != "OK" {
+				t.Fatalf("message = %+v", msg)
+			}
+
+			if argv := readStubFile(t, dir, "argv"); strings.Contains(argv, canary) {
+				t.Fatalf("prompt bytes reached argv: %q", argv)
+			}
+			var in struct {
+				Event   string `json:"event"`
+				Message struct {
+					Content string `json:"content"`
+				} `json:"message"`
+			}
+			if err := json.Unmarshal([]byte(strings.TrimSpace(readStubFile(t, dir, "stdin"))), &in); err != nil {
+				t.Fatalf("stdin is not one stream-json record: %v", err)
+			}
+			if in.Event != "user" || in.Message.Content != big {
+				t.Fatalf("stdin carried %d bytes of content, want the prompt's %d", len(in.Message.Content), len(big))
+			}
+		})
+	}
+}
+
+// TestStreamResultParsesIntoResult: this layer reads the terminal result event
+// out of agy's event stream, and a stream that never reaches one is an error.
+func TestStreamResultParsesIntoResult(t *testing.T) {
+	t.Run("init and step events then a SUCCESS result", func(t *testing.T) {
+		agy, _ := stubAgy(t, `printf '%s\n' '{"event":"init","conversation_id":"c9"}'
+printf '%s\n' '{"event":"step_update","step_update":{"step_type":"agent_response","text_delta":"don"}}'
+printf '%s\n' '{"event":"result","result":{"conversation_id":"c9","status":"SUCCESS","response":"done","usage":{"input_tokens":12,"output_tokens":3}}}'`)
+		res, err := runAgy(context.Background(), agy, "", "hi")
+		if err != nil {
+			t.Fatalf("runAgy: %v", err)
+		}
+		if res.ConversationID != "c9" || res.Status != "SUCCESS" || res.Response != "done" {
+			t.Fatalf("result = %+v", res)
+		}
+		if res.Usage.InputTokens != 12 || res.Usage.OutputTokens != 3 {
+			t.Fatalf("usage = %+v", res.Usage)
+		}
+	})
+
+	t.Run("a stream with no result event is an error", func(t *testing.T) {
+		agy, _ := stubAgy(t, `printf '%s\n' '{"event":"init","conversation_id":"c9"}'`)
+		res, err := runAgy(context.Background(), agy, "", "hi")
+		if err == nil {
+			t.Fatalf("runAgy returned %+v, want an error", res)
+		}
+		if !strings.Contains(err.Error(), "no result") {
+			t.Fatalf("error %q does not name the missing result event", err)
+		}
+	})
+}
+
+// TestResultErrorWordsReachTheCaller: a failed turn carries agy's own words,
+// whether they arrive on stderr or only inside the result event.
+func TestResultErrorWordsReachTheCaller(t *testing.T) {
+	t.Run("an error result with empty stderr and a non-zero exit", func(t *testing.T) {
+		agy, _ := stubAgy(t, `printf '%s\n' '{"event":"result","result":{"status":"ERROR","error":"model \"gemini-9\" is not available"}}'
+exit 3`)
+		_, err := runAgy(context.Background(), agy, "", "hi")
+		if err == nil || !strings.Contains(err.Error(), `model "gemini-9" is not available`) {
+			t.Fatalf("error = %v, want agy's words from the result event", err)
+		}
+	})
+
+	t.Run("an error result with a zero exit", func(t *testing.T) {
+		agy, _ := stubAgy(t, `printf '%s\n' '{"event":"result","result":{"status":"ERROR","error":"quota exhausted for this profile"}}'`)
+		res, err := runAgy(context.Background(), agy, "", "hi")
+		if err == nil || !strings.Contains(err.Error(), "quota exhausted for this profile") {
+			t.Fatalf("error = %v, want agy's words from the result event", err)
+		}
+		if res.Status != "ERROR" {
+			t.Fatalf("result = %+v, want the ERROR status kept", res)
+		}
+	})
+}
+
+// TestCancelKillsTheProcessGroup: a cancelled turn sends SIGTERM to the whole
+// process group, so the tools agy started die with it; the child's own marker
+// is the witness that the signal was not sent to the direct process alone.
+func TestCancelKillsTheProcessGroup(t *testing.T) {
+	agy, dir := stubAgy(t, `printf '%s' "$$" > "$AGY_STUB_DIR/pgid"
+trap 'printf term > "$AGY_STUB_DIR/term"; exit 143' TERM
+sh -c 'trap "printf child > \"\$1\"; exit 0" TERM; printf ready > "$2"; while :; do sleep 1; done' sh "$AGY_STUB_DIR/child" "$AGY_STUB_DIR/ready" &
+wait`)
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	done := make(chan error, 1)
+	go func() {
+		_, err := runAgy(ctx, agy, "", "a cancelled prompt")
+		done <- err
+	}()
+	waitForFile(t, filepath.Join(dir, "ready"))
+	cancel()
+	select {
+	case err := <-done:
+		if err == nil {
+			t.Fatal("a cancelled turn returned a result, not an error")
+		}
+	case <-time.After(15 * time.Second):
+		t.Fatal("a cancelled turn never returned")
+	}
+	waitForFile(t, filepath.Join(dir, "term"))
+	waitForFile(t, filepath.Join(dir, "child"))
+}
+
+// TestWaitDelayBoundsASurvivingGrandchild: a grandchild that ignores SIGTERM
+// and holds stdout cannot keep the turn alive past WaitDelay (5s).
+func TestWaitDelayBoundsASurvivingGrandchild(t *testing.T) {
+	agy, dir := stubAgy(t, `printf '%s' "$$" > "$AGY_STUB_DIR/pgid"
+sh -c 'trap "" TERM; printf ready > "$AGY_STUB_DIR/ready"; exec sleep 20' &
+exec sleep 60`)
+	t.Cleanup(func() { killStubGroup(dir) })
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	done := make(chan error, 1)
+	go func() {
+		_, err := runAgy(ctx, agy, "", "a cancelled prompt")
+		done <- err
+	}()
+	waitForFile(t, filepath.Join(dir, "ready"))
+	cancel()
+	select {
+	case err := <-done:
+		if err == nil {
+			t.Fatal("a cancelled turn with a surviving grandchild returned a result, not an error")
+		}
+	case <-time.After(15 * time.Second):
+		t.Fatal("a grandchild holding stdout outlived WaitDelay (5s) and held the turn")
 	}
 }
 

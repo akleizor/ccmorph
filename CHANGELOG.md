@@ -7,6 +7,10 @@
 
 ## Unreleased
 
+### Fixed
+
+- An Antigravity turn no longer carries its conversation in argv: the prompt travels on stdin as one stream-json record (`--input-format stream-json --output-format stream-json`, empty `-p=`), so a long session no longer dies at 96 KiB and `ps` no longer shows the conversation for the whole turn. agy's terminal result still supplies the response, usage and its own failure words, and a cancelled turn still takes its process group with it.
+
 ## v0.5.48 — 2026-12-06
 
 ### Fixed

@@ -2,11 +2,12 @@
 // `agy` CLI, so a ccmorph profile can route Claude Code, the router and Remote
 // Control at agy exactly as they route at any other gateway.
 //
-// One HTTP request is one `agy -p` turn: the request's system prompt and
-// messages become the turn's prompt, and agy's SUCCESS result becomes an
-// Anthropic message. Tools run inside agy; a client's tool_use blocks are
-// described to agy as text rather than executed by the caller, which is the
-// one documented difference from a real Anthropic endpoint.
+// One HTTP request is one agy turn: the request's system prompt and messages
+// become the turn's prompt, which rides stdin as one stream-json record rather
+// than argv, and agy's terminal result becomes an Anthropic message. Tools run
+// inside agy; a client's tool_use blocks are described to agy as text rather
+// than executed by the caller, which is the one documented difference from a
+// real Anthropic endpoint.
 package agyadapter
 
 import (
@@ -35,11 +36,13 @@ type Model struct {
 	DisplayName string `json:"display_name,omitempty"`
 }
 
-// Result is one `agy -p --output-format json` answer.
+// Result is the terminal result event of one agy `--output-format stream-json`
+// turn.
 type Result struct {
 	ConversationID string `json:"conversation_id"`
 	Status         string `json:"status"`
 	Response       string `json:"response"`
+	Error          string `json:"error,omitempty"`
 	Usage          struct {
 		InputTokens  int `json:"input_tokens"`
 		OutputTokens int `json:"output_tokens"`
@@ -223,23 +226,72 @@ func compactJSON(v any) string {
 	return string(out)
 }
 
-// maxPromptBytes is what agy can take as one argument: the kernel caps a single
-// argument at 128 KiB on Linux, and all of argv near 1 MiB on macOS. A long
-// session resends its whole history every turn, and past this the exec fails
-// with E2BIG, so the turn is refused in words the client can act on.
-const maxPromptBytes = 96 << 10
+// streamMessage is the message object agy's one-record stream-json input
+// carries: the turn's prompt lives in its content, on stdin.
+type streamMessage struct {
+	Role    string `json:"role"`
+	Content string `json:"content"`
+}
 
-// runAgy is one non-interactive turn. A non-zero exit or a result that is not
-// SUCCESS carries agy's own words: the caller sees the same refusal the CLI
-// printed, never a bare status code.
-func runAgy(ctx context.Context, agy, model, prompt string) (Result, error) {
-	if len(prompt) > maxPromptBytes {
-		return Result{}, fmt.Errorf("this turn's prompt is %d bytes and agy takes it as one argument, which the kernel caps near 128 KiB; start a fresh session on this profile, or shorten the conversation", len(prompt))
+// streamEvent is one line of agy's `--output-format stream-json` NDJSON. The
+// terminal result event carries the turn's answer; init and step_update events
+// arrive first and are skipped here.
+type streamEvent struct {
+	Event  string          `json:"event"`
+	Result json.RawMessage `json:"result"`
+}
+
+// parseStreamResult reads the terminal result event out of agy's stream-json
+// output. A line that is not a JSON event is skipped: a diagnostic beside the
+// stream does not carry the answer, and only the result event does.
+func parseStreamResult(out []byte) (Result, error) {
+	var (
+		res   Result
+		found bool
+	)
+	for _, line := range bytes.Split(out, []byte("\n")) {
+		line = bytes.TrimSpace(line)
+		if len(line) == 0 || line[0] != '{' {
+			continue
+		}
+		var ev streamEvent
+		if err := json.Unmarshal(line, &ev); err != nil {
+			continue
+		}
+		if ev.Event != "result" {
+			continue
+		}
+		if err := json.Unmarshal(ev.Result, &res); err != nil {
+			return Result{}, fmt.Errorf("agy result event is not an object: %w", err)
+		}
+		found = true
 	}
-	args := []string{"-p", prompt, "--output-format", "json"}
+	if !found {
+		return Result{}, errors.New("agy stream carried no result event")
+	}
+	return res, nil
+}
+
+// runAgy is one non-interactive turn. The prompt travels on stdin as one
+// stream-json record: argv is visible in the process table to every local user
+// for the whole turn, so conversation content never goes there. A non-zero exit
+// or a result that is not SUCCESS carries agy's own words: the caller sees the
+// same refusal the CLI printed, never a bare status code.
+func runAgy(ctx context.Context, agy, model, prompt string) (Result, error) {
+	input, err := json.Marshal(map[string]any{
+		"event":   "user",
+		"message": streamMessage{Role: "user", Content: prompt},
+	})
+	if err != nil {
+		return Result{}, fmt.Errorf("encode this turn's prompt: %w", err)
+	}
+	// -p= is one token: a bare -p takes the next argument as its prompt, and
+	// the empty form sends print mode to stdin for its one turn.
+	args := []string{"--input-format", "stream-json", "--output-format", "stream-json"}
 	if model != "" {
 		args = append(args, "--model", model)
 	}
+	args = append(args, "-p=")
 	cmd := exec.CommandContext(ctx, agy, args...)
 	// A cancelled turn takes agy's own tool processes with it, or they keep
 	// spending the profile's quota after bridge-stop; WaitDelay bounds the
@@ -247,21 +299,28 @@ func runAgy(ctx context.Context, agy, model, prompt string) (Result, error) {
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
 	cmd.Cancel = func() error { return syscall.Kill(-cmd.Process.Pid, syscall.SIGTERM) }
 	cmd.WaitDelay = 5 * time.Second
+	cmd.Stdin = bytes.NewReader(append(input, '\n'))
 	var stderr bytes.Buffer
 	cmd.Stderr = &stderr
 	out, err := cmd.Output()
+	res, parseErr := parseStreamResult(out)
 	if err != nil {
 		msg := strings.TrimSpace(stderr.String())
+		if msg == "" {
+			msg = strings.TrimSpace(res.Error)
+		}
 		if msg == "" {
 			msg = err.Error()
 		}
 		return Result{}, errors.New(msg)
 	}
-	var res Result
-	if err := json.Unmarshal(out, &res); err != nil {
-		return Result{}, fmt.Errorf("agy output is not a result object: %w", err)
+	if parseErr != nil {
+		return Result{}, parseErr
 	}
 	if res.Status != "SUCCESS" {
+		if res.Error != "" {
+			return res, fmt.Errorf("agy reported %s: %s", res.Status, res.Error)
+		}
 		return res, fmt.Errorf("agy reported %s", res.Status)
 	}
 	return res, nil
