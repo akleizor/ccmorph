@@ -143,6 +143,7 @@ class QuotaGatewayVerdicts(unittest.TestCase):
                and key not in ("TMPDIR", "ZDOTDIR", "FPATH")}
         env.update({
             "HOME": str(self.home),
+            "SHELL": "/bin/bash",
             "TMPDIR": str(self.tmpdir),
             "PATH": str(self.bindir) + os.pathsep + path_without("security"),
             "CCMORPH_STATE_DIR": str(self.state),
@@ -449,6 +450,7 @@ class QuotaGatewayVerdicts(unittest.TestCase):
         self.write_knob_conf(ok_port)
 
         env = self.env()
+        env.update(NO_PROXY="other.invalid", no_proxy="*")
         for name in ("HTTP_PROXY", "http_proxy"):
             env[name] = f"http://127.0.0.1:{refuse_port}"
         result = subprocess.run([str(ROOT / "bin/ccmorph"), "quota", "gw"],

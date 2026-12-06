@@ -2119,9 +2119,10 @@ def _stop(server, thread):
 
 
 def _clean_proxy_env():
-    return dict.fromkeys(("HTTP_PROXY", "http_proxy", "HTTPS_PROXY", "https_proxy",
-                          "ALL_PROXY", "all_proxy", "NO_PROXY", "no_proxy",
-                          "CCMORPH_UPSTREAM_PROXY", "CURL_HOME", "XDG_CONFIG_HOME"), "")
+    env = dict.fromkeys(("HTTP_PROXY", "http_proxy", "HTTPS_PROXY", "https_proxy",
+                         "ALL_PROXY", "all_proxy", "NO_PROXY", "no_proxy",
+                         "CCMORPH_UPSTREAM_PROXY", "CURL_HOME", "XDG_CONFIG_HOME"), "")
+    return dict(env, SHELL="/bin/bash")
 
 
 @needs_loopback  # the stub proxies bind ports
@@ -2165,7 +2166,8 @@ def test_doctor_gateway_row_answers_reachable_through_the_knob(tmp_path):
         _stop(refuse_server, refuse_thread)
 
 
-def test_doctor_probe_config_carries_the_knob_never_argv(tmp_path):
+@pytest.mark.parametrize("profile", ("knob", "precedence", "noproxy", "loop", "plain"))
+def test_doctor_probe_config_carries_the_knob_never_argv(tmp_path, profile, monkeypatch):
     """The knob reaches curl on its stdin config, quoted through escCred —
     the proxy URL may carry a password, so it never rides argv — and
     netroute.Exempt keeps loopback and NO_PROXY direct, per #580."""
@@ -2187,23 +2189,30 @@ printf '%s\\n' '__CCMORPH_STATUS__200'
     cases["noproxy"] = cases["knob"]
     envs = {"precedence": dict(clean, NO_PROXY="other.invalid", no_proxy="*"),
             "noproxy": dict(clean, NO_PROXY="203.0.113.9")}
-    for profile, conf in cases.items():
-        result, _, bindir = run_doctor(tmp_path, conf, curl, profile=profile,
-                                       env_extra=envs.get(profile, clean))
-        assert result.returncode == 0, result.stdout + result.stderr
-        lines = (bindir / "curl.args").read_text().splitlines()
-        at = next(i for i, line in enumerate(lines) if line.startswith("header = "))
-        argv, config = lines[:at], lines[at:]
-        if profile in ("knob", "precedence"):
-            assert 'proxy = "http://user:p%40ss@bridge.invalid:3128"' in config, config
-            assert not any("bridge.invalid" in line for line in argv), argv
-            assert 'noproxy = ""' in config, config
-            assert not any("3128" in line or "p%40ss@bridge.invalid" in line for line in argv), argv
-        elif profile in ("loop", "noproxy"):
-            # A proxy cannot reach this machine's 127.0.0.1: direct, explicitly.
-            assert 'noproxy = "*"' in config, config
-            assert not any("proxy" in line and "noproxy" not in line for line in config), config
-        else:
-            # A profile without the knob: the two header lines and nothing
-            # else — the exact config of today.
-            assert all(line.startswith("header = ") for line in config), config
+    # A routing test must not start the operator's interactive login shell.
+    marker = tmp_path / "shell-called"
+    operator_shell = tmp_path / "zsh"
+    operator_shell.write_text('#!/bin/sh\n: > "$SHELL_MARKER"\n')
+    operator_shell.chmod(0o755)
+    monkeypatch.setenv("SHELL", str(operator_shell))
+    monkeypatch.setenv("SHELL_MARKER", str(marker))
+    result, _, bindir = run_doctor(tmp_path, cases[profile], curl, profile=profile,
+                                   env_extra=envs.get(profile, clean))
+    assert not marker.exists(), "doctor started the ambient login shell"
+    assert result.returncode == 0, result.stdout + result.stderr
+    lines = (bindir / "curl.args").read_text().splitlines()
+    at = next(i for i, line in enumerate(lines) if line.startswith("header = "))
+    argv, config = lines[:at], lines[at:]
+    if profile in ("knob", "precedence"):
+        assert 'proxy = "http://user:p%40ss@bridge.invalid:3128"' in config, config
+        assert not any("bridge.invalid" in line for line in argv), argv
+        assert 'noproxy = ""' in config, config
+        assert not any("3128" in line or "p%40ss@bridge.invalid" in line for line in argv), argv
+    elif profile in ("loop", "noproxy"):
+        # A proxy cannot reach this machine's 127.0.0.1: direct, explicitly.
+        assert 'noproxy = "*"' in config, config
+        assert not any("proxy" in line and "noproxy" not in line for line in config), config
+    else:
+        # A profile without the knob: the two header lines and nothing
+        # else — the exact config of today.
+        assert all(line.startswith("header = ") for line in config), config

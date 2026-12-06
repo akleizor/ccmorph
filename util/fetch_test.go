@@ -166,6 +166,7 @@ func cleanListingProxyEnv(t *testing.T) {
 		t.Setenv(k, "")
 	}
 	t.Setenv("HOME", t.TempDir())
+	t.Setenv("SHELL", "/bin/bash")
 }
 
 func TestProbeListingViaConfigLines(t *testing.T) {

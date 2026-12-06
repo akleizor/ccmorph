@@ -3341,9 +3341,11 @@ func TestQuotaCacheWriteKeepsTheTempsMode(t *testing.T) {
 func noAmbientProxy(t *testing.T) {
 	t.Helper()
 	for _, k := range []string{"HTTP_PROXY", "http_proxy", "HTTPS_PROXY", "https_proxy",
-		"ALL_PROXY", "all_proxy", "NO_PROXY", "no_proxy"} {
+		"ALL_PROXY", "all_proxy", "NO_PROXY", "no_proxy", "CCMORPH_UPSTREAM_PROXY"} {
 		t.Setenv(k, "")
 	}
+	t.Setenv("HOME", t.TempDir())
+	t.Setenv("SHELL", "/bin/bash")
 }
 
 // #1229: the stdin row's sixth field is the profile's route knob, and the
@@ -3353,10 +3355,22 @@ func noAmbientProxy(t *testing.T) {
 // exemption (#580); and the old five-field row pads to an empty sixth, so a
 // profile without the knob keeps the environment's own resolution.
 func TestQuotaProbeDialsTheProfilesRoute(t *testing.T) {
+	// The legacy row uses net/http's process-wide proxy cache. Start a fresh
+	// process so an earlier test cannot decide the legacy row's route.
+	const child = "CCMORPH_QUOTA_ROUTE_CHILD"
+	if os.Getenv(child) != "1" {
+		noAmbientProxy(t)
+		t.Setenv(child, "1")
+		cmd := exec.Command(os.Args[0], "-test.run=^TestQuotaProbeDialsTheProfilesRoute$")
+		if out, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("route check: %v\n%s", err, out)
+		}
+		return
+	}
 	useClock(t, time.Date(2026, 10, 20, 12, 0, 0, 0, time.UTC))
 	t.Setenv("XDG_STATE_HOME", t.TempDir())
-	noAmbientProxy(t)
 	t.Setenv("NO_PROXY", "gw-noproxy.example")
+	t.Setenv("no_proxy", "*")
 	// Every dial is recorded and failed: the route a call takes is the address
 	// it asked for, and a failed dial answers checked:false with no verdict.
 	var mu sync.Mutex
@@ -3470,19 +3484,9 @@ func TestQuotaEmptyKnobKeepsEnvResolution(t *testing.T) {
 		return
 	}
 	cmd := exec.Command(os.Args[0], "-test.run=^TestQuotaEmptyKnobKeepsEnvResolution$")
-	var env []string
-	for _, kv := range os.Environ() {
-		k, _, _ := strings.Cut(kv, "=")
-		switch k {
-		case "HTTP_PROXY", "http_proxy", "HTTPS_PROXY", "https_proxy",
-			"ALL_PROXY", "all_proxy", "NO_PROXY", "no_proxy", "CCMORPH_QUOTA_ENVPROXY_CHILD":
-			continue
-		}
-		env = append(env, kv)
-	}
-	env = append(env, "HTTPS_PROXY=http://env.invalid:8888",
-		"CCMORPH_QUOTA_ENVPROXY_CHILD=https://gw.example/v1/models?limit=1")
-	cmd.Env = env
+	noAmbientProxy(t)
+	t.Setenv("HTTPS_PROXY", "http://env.invalid:8888")
+	t.Setenv("CCMORPH_QUOTA_ENVPROXY_CHILD", "https://gw.example/v1/models?limit=1")
 	out, err := cmd.CombinedOutput()
 	if err != nil {
 		t.Fatalf("child: %v: %s", err, out)
