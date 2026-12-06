@@ -32,7 +32,7 @@ func readAntigravity(client *http.Client, name, dir string) Entry {
 	e := Entry{Profile: name, Kind: "antigravity", Windows: []Window{}}
 	a, err := clipAuthFile(dir, "antigravity")
 	if errors.Is(err, errSignInExpired) {
-		return stale(name, e.Kind, "", "sign-in expired", "sign-in expired; run `ccmorph login "+name+"` to sign in again")
+		return stale(e.Profile, e.Kind, e.Plan, "sign-in expired", "sign-in expired; run `ccmorph login "+name+"` to sign in again")
 	}
 	if err != nil {
 		e.Error = err.Error()
@@ -157,7 +157,7 @@ func antigravitySummaryReading(body []byte, models []util.AgyModel) ([]Window, e
 			buckets = append(buckets, agyBucket{Window: b.Window, RemainingFraction: b.RemainingFraction, ResetTime: b.ResetTime})
 		}
 		group := agyGroup{Name: g.DisplayName, Description: g.Description, Buckets: buckets}
-		if !strings.Contains(group.Description, "Models within this group:") {
+		if !strings.Contains(group.Description, modelMarker) {
 			return nil, fmt.Errorf("the plan's %q pool names no model", group.Name)
 		}
 		if _, ok := agyGroupModels(group, models); !ok {

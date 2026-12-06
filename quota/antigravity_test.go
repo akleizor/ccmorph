@@ -72,10 +72,13 @@ func readAntigravityWith(t *testing.T, quotaStatus, listStatus int, quotaBody, l
 	useClock(t, time.Date(2026, 11, 19, 9, 0, 0, 0, time.UTC))
 	t.Setenv("XDG_STATE_HOME", t.TempDir())
 	useTransport(t, func(r *http.Request) (*http.Response, error) {
-		if r.URL.String() == antigravityQuotaURL {
+		switch r.URL.String() {
+		case antigravityQuotaURL:
 			return reply(quotaStatus, quotaBody), nil
+		case antigravityModelsURL:
+			return reply(listStatus, listBody), nil
 		}
-		return reply(listStatus, listBody), nil
+		return reply(404, ""), nil
 	})
 	dir := t.TempDir()
 	cred := `{"type":"antigravity","access_token":"live","project_id":"p-1","expired":"2026-11-19T10:00:00Z"}`
