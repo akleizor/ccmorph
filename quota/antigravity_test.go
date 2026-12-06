@@ -65,6 +65,26 @@ func TestAntigravityReadsThePlansOwnPools(t *testing.T) {
 	}
 }
 
+// readAntigravityWith serves both endpoints with the given answers and reads
+// one Antigravity profile from a fresh home and clock.
+func readAntigravityWith(t *testing.T, quotaStatus, listStatus int, quotaBody, listBody string) Entry {
+	t.Helper()
+	useClock(t, time.Date(2026, 11, 19, 9, 0, 0, 0, time.UTC))
+	t.Setenv("XDG_STATE_HOME", t.TempDir())
+	useTransport(t, func(r *http.Request) (*http.Response, error) {
+		if r.URL.String() == antigravityQuotaURL {
+			return reply(quotaStatus, quotaBody), nil
+		}
+		return reply(listStatus, listBody), nil
+	})
+	dir := t.TempDir()
+	cred := `{"type":"antigravity","access_token":"live","project_id":"p-1","expired":"2026-11-19T10:00:00Z"}`
+	if err := os.WriteFile(filepath.Join(dir, "a.json"), []byte(cred), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	return readAntigravity(httpClient(), "gp", dir)
+}
+
 // TestAntigravityNamesAPoolItCannotAttribute: a pool that names no model, or a
 // name the served list does not have, is an error — never a window over every
 // model, which would pace the whole profile on one pool.
@@ -85,20 +105,7 @@ func TestAntigravityNamesAPoolItCannotAttribute(t *testing.T) {
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
-			useClock(t, time.Date(2026, 11, 19, 9, 0, 0, 0, time.UTC))
-			t.Setenv("XDG_STATE_HOME", t.TempDir())
-			useTransport(t, func(r *http.Request) (*http.Response, error) {
-				if r.URL.String() == antigravityQuotaURL {
-					return reply(200, c.summary), nil
-				}
-				return reply(200, c.modelList), nil
-			})
-			dir := t.TempDir()
-			cred := `{"type":"antigravity","access_token":"live","project_id":"p-1","expired":"2026-11-19T10:00:00Z"}`
-			if err := os.WriteFile(filepath.Join(dir, "a.json"), []byte(cred), 0o600); err != nil {
-				t.Fatal(err)
-			}
-			e := readAntigravity(httpClient(), "gp", dir)
+			e := readAntigravityWith(t, 200, 200, c.summary, c.modelList)
 			if !strings.Contains(e.Error, c.want) {
 				t.Fatalf("error %q, want %q", e.Error, c.want)
 			}
@@ -125,20 +132,7 @@ func TestAntigravityReportsAFailedRead(t *testing.T) {
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
-			useClock(t, time.Date(2026, 11, 19, 9, 0, 0, 0, time.UTC))
-			t.Setenv("XDG_STATE_HOME", t.TempDir())
-			useTransport(t, func(r *http.Request) (*http.Response, error) {
-				if r.URL.String() == antigravityQuotaURL {
-					return reply(c.summaryStatus, c.summaryBody), nil
-				}
-				return reply(c.listStatus, antigravityModelList), nil
-			})
-			dir := t.TempDir()
-			cred := `{"type":"antigravity","access_token":"live","project_id":"p-1","expired":"2026-11-19T10:00:00Z"}`
-			if err := os.WriteFile(filepath.Join(dir, "a.json"), []byte(cred), 0o600); err != nil {
-				t.Fatal(err)
-			}
-			e := readAntigravity(httpClient(), "gp", dir)
+			e := readAntigravityWith(t, c.summaryStatus, c.listStatus, c.summaryBody, antigravityModelList)
 			if !strings.Contains(e.Error, c.want) {
 				t.Fatalf("error %q, want %q", e.Error, c.want)
 			}

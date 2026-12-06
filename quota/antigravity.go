@@ -39,7 +39,7 @@ func readAntigravity(client *http.Client, name, dir string) Entry {
 		return e
 	}
 	quota, list := antigravityAnswers(client, a)
-	if v, ok := antigravitySummaryVerdict(name, e, quota); !ok {
+	if v, ok := antigravitySummaryVerdict(e, quota); !ok {
 		return v
 	}
 	if v, ok := usageVerdict(e, list.status, list.err); !ok {
@@ -65,17 +65,17 @@ func readAntigravity(client *http.Client, name, dir string) Entry {
 // is not a refused sign-in — the same token answered the model list — so the
 // row names the endpoint and keeps its last good reading, the way a
 // rate-limited or unreachable read does.
-func antigravitySummaryVerdict(name string, e Entry, a antigravityAnswer) (Entry, bool) {
+func antigravitySummaryVerdict(e Entry, a antigravityAnswer) (Entry, bool) {
 	const what = "the plan's quota summary"
 	switch {
 	case a.err != nil:
-		return stale(name, e.Kind, "", "unreachable", "not read yet: "+what+" is unreachable"), false
+		return stale(e.Profile, e.Kind, e.Plan, "unreachable", "not read yet: "+what+" is unreachable"), false
 	case a.status == http.StatusOK:
 		return e, true
 	case a.status == http.StatusTooManyRequests:
-		return stale(name, e.Kind, "", "rate-limited", "not read yet: "+what+" is rate-limiting"), false
+		return stale(e.Profile, e.Kind, e.Plan, "rate-limited", "not read yet: "+what+" is rate-limiting"), false
 	default:
-		return stale(name, e.Kind, "", "endpoint error", fmt.Sprintf("not read yet: %s answered %d", what, a.status)), false
+		return stale(e.Profile, e.Kind, e.Plan, "endpoint error", fmt.Sprintf("not read yet: %s answered %d", what, a.status)), false
 	}
 }
 
