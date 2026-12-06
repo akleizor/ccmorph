@@ -426,22 +426,30 @@ class MissingModelGateway:
             directory.mkdir(parents=True)
         self.conf.write_text(
             f"type=apikey\nbase_url={base}\napi_key=fixture-key\n"
-            "context_window.model-a=200000\n"
+            "\ncontext_window.model-a=200000\n"
+            "\nmodel_defaults=1\n"
         )
+        self.conf.chmod(0o600)
         self.before = self.conf.read_bytes()
         self.env = {
             "HOME": str(home), "TMPDIR": str(self.cwd), "PATH": os.pathsep.join([
-                str(self.bin), path_without("fzf", "cliproxyapi")]),
+                str(self.bin), path_without("claude", "fzf", "cliproxyapi", "security")]),
             "SHELL": "/bin/bash", "TERM": "xterm", "NO_COLOR": "1",
             "NO_PROXY": "127.0.0.1", "no_proxy": "127.0.0.1",
             "CCMORPH_STATE_DIR": str(self.state), "CCMORPH_LIB_DIR": str(ROOT / "lib"),
             "XDG_STATE_HOME": str(tmp_path / "xdg-state"),
             "XDG_CONFIG_HOME": str(tmp_path / "xdg-config"),
+            "XDG_CACHE_HOME": str(tmp_path / "xdg-cache"),
             "CLAUDE_SENTINEL": str(tmp_path / "claude-ran"),
             "FZF_SENTINEL": str(tmp_path / "fzf-ran"),
         }
         self.stub("claude", 'printf ran > "$CLAUDE_SENTINEL"\nexit 1\n')
         self.stub("fzf", 'printf picked > "$FZF_SENTINEL"\nexit 1\n')
+        # A launch may try to migrate a plaintext fixture key on macOS.
+        self.stub("security", "printf 'security: no fixture login keychain\\n' >&2\nexit 1\n")
+        for tool in ("claude", "fzf", "security"):
+            assert shutil.which(tool, path=self.env["PATH"]) == str(self.bin / tool)
+        assert shutil.which("cliproxyapi", path=self.env["PATH"]) is None
 
     def stub(self, name, script):
         tool = self.bin / name
@@ -466,6 +474,30 @@ class MissingModelGateway:
         assert not (self.state / "profiles" / ".adapter-cache").exists()
         assert not (self.state / "profiles" / "gwok" / ".adapter-cache").exists()
         assert not (self.state / "profiles" / "gwok" / "settings.json").exists()
+
+
+def test_missing_model_fixture_hides_host_security_gh_1220(tmp_path, monkeypatch):
+    host_bin = tmp_path / "host-bin"
+    host_bin.mkdir()
+    host_security = host_bin / "security"
+    host_security.write_text("#!/bin/sh\nexit 0\n")
+    host_security.chmod(0o755)
+    monkeypatch.setenv("PATH", str(host_bin) + os.pathsep + os.environ["PATH"])
+
+    old_umask = os.umask(0o022)
+    try:
+        gateway = MissingModelGateway(tmp_path, "https://gateway.test")
+    finally:
+        os.umask(old_umask)
+    assert gateway.conf.stat().st_mode & 0o777 == 0o600
+    for entry in gateway.env["PATH"].split(os.pathsep):
+        if Path(entry) != gateway.bin:
+            assert not (Path(entry) / "security").exists()
+    result = subprocess.run(["security", "login-keychain"], cwd=gateway.cwd,
+                            env=gateway.env, stdin=subprocess.DEVNULL,
+                            capture_output=True, text=True, timeout=HANG_TIMEOUT)
+    assert result.returncode == 1
+    assert "no fixture login keychain" in result.stderr
 
 
 @needs_loopback
@@ -509,6 +541,7 @@ def test_doctor_matches_headless_run_when_a_gateway_needs_a_model_gh_1220(tmp_pa
                      "ccmorph set gwok model <model-id>"):
             assert want in run.stderr, run.stderr
         gateway.assert_no_children()
+        assert gateway.conf.read_bytes() == gateway.before
 
         assert "OK gateway: reachable (HTTP 200)" in doctor.stdout, doctor.stdout
         _assert_gateway_needs_model(doctor, "gwok")
