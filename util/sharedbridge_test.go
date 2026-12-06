@@ -97,6 +97,23 @@ func TestBridgeProcWaitsThroughATransientRead(t *testing.T) {
 	}
 }
 
+// The core's agy bridge carries no config.yaml: its scratch dir is named by a
+// --tmp operand, and a release must still prove the pid runs this bridge.
+func TestOwnsReadsTheAgyBridgesTmpOperand(t *testing.T) {
+	tmp := filepath.Join(t.TempDir(), "ccmorph-bridge-2")
+	orig := argvOfPID
+	argvOfPID = func(int) ([]string, bool) {
+		return []string{"/x/ccmorph-core", "agy-serve", "--port", "4101", "--tmp", tmp, "--agy", "/y/agy"}, true
+	}
+	t.Cleanup(func() { argvOfPID = orig })
+	if yours, known := owns(4242, tmp); !known || !yours {
+		t.Fatalf("the agy bridge's own --tmp operand must read as ours: yours=%v known=%v", yours, known)
+	}
+	if yours, _ := owns(4242, tmp+"-other"); yours {
+		t.Fatal("another bridge's scratch dir must not read as ours")
+	}
+}
+
 // stubProbe makes every launch this test starts ask f instead of a real port.
 func stubProbe(t *testing.T, f func(port, key string) bool) {
 	t.Helper()

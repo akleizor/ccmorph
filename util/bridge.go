@@ -27,10 +27,19 @@ import (
 // and print PID=, PORT=, KEY= and TMPDIR= once it serves. The bridge is left
 // running; bridge-stop retires it.
 func bridgeStart(args []string, _ io.Reader, out, errw io.Writer) int {
-	if len(args) != 5 {
+	if len(args) != 4 && len(args) != 5 {
 		return 2
 	}
-	profile, bin, authDir, confPath, logPath := args[0], args[1], args[2], args[3], args[4]
+	profile, bin, authDir := args[0], args[1], args[2]
+	// A launcher from before the conf operand keeps naming four words: it
+	// outlives an update and re-execs this core by path, so the conf is
+	// derived from the auth directory it already holds.
+	confPath, logPath := "", args[3]
+	if len(args) == 5 {
+		confPath, logPath = args[3], args[4]
+	} else {
+		confPath = filepath.Join(filepath.Dir(filepath.Dir(authDir)), profile+".conf")
+	}
 	fail := func(msg string) int { fmt.Fprintln(errw, "ccmorph: "+msg); return 1 }
 	raw := make([]byte, 16)
 	if _, err := rand.Read(raw); err != nil {
@@ -94,7 +103,11 @@ func serveBridge(profile string, cmd *exec.Cmd, port int, key, tmp, logPath stri
 	}
 	// SharedBridge owns this process, not the job whose launch happened to start it.
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setsid: true}
-	cmd.Env = slices.DeleteFunc(os.Environ(), func(entry string) bool {
+	env := cmd.Env
+	if env == nil {
+		env = os.Environ()
+	}
+	cmd.Env = slices.DeleteFunc(slices.Clone(env), func(entry string) bool {
 		return strings.HasPrefix(entry, "AGENT_DISPATCH_JOB=")
 	})
 	cmd.Stdout, cmd.Stderr = logf, logf
@@ -167,7 +180,10 @@ func startAgyBridge(profile string, port int, key, tmp, logPath string, out, err
 		os.RemoveAll(tmp)
 		return 1
 	}
-	cmd := exec.Command(core, "agy-serve", "--port", strconv.Itoa(port), "--key", key, "--agy", agyPath)
+	cmd := exec.Command(core, "agy-serve", "--port", strconv.Itoa(port), "--tmp", tmp, "--agy", agyPath)
+	// The key arrives in the environment, never argv: the process table shows
+	// argv to every local user while the bridge runs.
+	cmd.Env = append(os.Environ(), "CCMORPH_AGY_KEY="+key)
 	return serveBridge(profile, cmd, port, key, tmp, logPath, 90*time.Second,
 		func() bool { return listening(strconv.Itoa(port)) },
 		func(pid int) { bridgeStop(pid, tmp, "") }, out, errw)

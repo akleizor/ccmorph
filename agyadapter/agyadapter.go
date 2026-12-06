@@ -220,6 +220,10 @@ func textOf(v any) string {
 				parts = append(parts, "[tool call "+name+" "+compactJSON(block["input"])+"]")
 			case "tool_result":
 				parts = append(parts, "[tool result] "+textOf(block["content"]))
+			case "image":
+				// agy takes text; saying so keeps an image-only turn from
+				// reading as a bare question the model confidently answers.
+				parts = append(parts, "[image omitted: this endpoint sends text only]")
 			}
 		}
 		return strings.Join(parts, "\n")
@@ -239,10 +243,19 @@ func compactJSON(v any) string {
 	return string(out)
 }
 
+// maxPromptBytes is what agy can take as one argument. The kernel caps a single
+// argument at 128 KiB on Linux (and all of argv near 256 KiB on macOS), and a
+// long session resends its whole history every turn; past this the exec fails
+// with E2BIG, so the turn is refused in words the client can act on.
+const maxPromptBytes = 96 << 10
+
 // runAgy is one non-interactive turn. A non-zero exit or a result that is not
 // SUCCESS carries agy's own words: the caller sees the same refusal the CLI
 // printed, never a bare status code.
 func runAgy(ctx context.Context, agy, model, prompt string) (Result, error) {
+	if len(prompt) > maxPromptBytes {
+		return Result{}, fmt.Errorf("this turn's prompt is %d bytes and agy takes it as one argument, which the kernel caps near 128 KiB; start a fresh session on this profile, or shorten the conversation", len(prompt))
+	}
 	args := []string{"-p", prompt, "--output-format", "json"}
 	if model != "" {
 		args = append(args, "--model", model)

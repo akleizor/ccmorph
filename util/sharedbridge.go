@@ -144,19 +144,29 @@ func AcquireBridge(root, name string, start func() (pid, port, key, tmp string, 
 // does.
 var argvOfPID = argvOf
 
-// owns is whether pid still runs the bridge whose config lives in tmp, read
-// from that pid's own argv, never a reused PID: one read of one process, not
-// a walk of every process on the machine. known is false when the read cannot
-// answer for pid: no argv was read while the pid exists, as an unreadable table
-// or a row without arguments gives. A pid that is certainly gone is dead;
-// doubt is read as alive, the way othersHold treats a lock it cannot read.
+// owns is whether pid still runs the bridge whose scratch dir is tmp, read from
+// that pid's own argv, never a reused PID: one read of one process, not a walk
+// of every process on the machine. A cliproxyapi bridge carries
+// <tmp>/config.yaml in its argv; the core's agy bridge carries --tmp <tmp>.
+// known is false when the read cannot answer for pid: no argv was read while
+// the pid exists, as an unreadable table or a row without arguments gives. A
+// pid that is certainly gone is dead; doubt is read as alive, the way
+// othersHold treats a lock it cannot read.
 func owns(pid int, tmp string) (yours, known bool) {
 	if pid <= 0 || tmp == "" {
 		return false, true
 	}
 	argv, ok := argvOfPID(pid)
 	if ok {
-		return strings.Contains(strings.Join(argv, " "), filepath.Join(tmp, "config.yaml")), true
+		if strings.Contains(strings.Join(argv, " "), filepath.Join(tmp, "config.yaml")) {
+			return true, true
+		}
+		for i := 0; i+1 < len(argv); i++ {
+			if argv[i] == "--tmp" && argv[i+1] == tmp {
+				return true, true
+			}
+		}
+		return false, true
 	}
 	if proc.Probe(pid) == proc.Gone {
 		return false, true // the pid is gone: dead, not doubt
