@@ -1,0 +1,127 @@
+package quota
+
+import (
+	"context"
+	"os/exec"
+	"testing"
+	"time"
+)
+
+// The reply shape read live from the Antigravity CLI: two pools, each with a
+// weekly and a five-hour bucket; the Claude pool's five-hour bucket is unused
+// and says so with a zero reset.
+const agyUsageReply = `{"status":"SUCCESS","command":{"name":"usage","data":{"groups":[
+{"name":"Gemini Models","description":"Models within this group: Gemini 4 Neon, Gemini 4 Carbon","buckets":[
+ {"id":"gemini-weekly","name":"Weekly Limit Remaining","window":"weekly","remaining_fraction":0.25,"reset_time":"2026-12-12T21:47:33Z"},
+ {"id":"gemini-5h","name":"Five Hour Limit Remaining","window":"5h","remaining_fraction":0.6,"reset_time":"2026-12-06T12:47:33Z"}]},
+{"name":"Claude and GPT models","description":"Models within this group: Claude Opus 5.5","buckets":[
+ {"id":"3p-weekly","name":"Weekly Limit Remaining","window":"weekly","remaining_fraction":1,"reset_time":"2026-12-10T07:08:56Z"},
+ {"id":"3p-5h","name":"Five Hour Limit Remaining","window":"5h","remaining_fraction":1,"reset_time":"1970-01-01T00:00:00Z"}]}]}}}`
+
+const agyModelsReply = "gemini-4-carbon-low\tGemini 4 Carbon (Low)\n" +
+	"gemini-4-carbon-high\tGemini 4 Carbon (High)\n" +
+	"gemini-4-neon-high\tGemini 4 Neon (High)\n" +
+	"claude-opus-5-5-high\tClaude Opus 5.5 (High)\n"
+
+// stubAgy answers the CLI's two reads from the test's own text.
+func stubAgy(t *testing.T, usage, models string, err error) {
+	t.Helper()
+	orig := agyRun
+	agyRun = func(_ context.Context, _ string, args ...string) ([]byte, error) {
+		if len(args) > 0 && args[0] == "models" {
+			return []byte(models), err
+		}
+		return []byte(usage), err
+	}
+	t.Cleanup(func() { agyRun = orig })
+}
+
+func TestAgyReadsEachGroupWithItsModels(t *testing.T) {
+	useClock(t, time.Date(2026, 12, 6, 12, 0, 0, 0, time.UTC))
+	t.Setenv("XDG_STATE_HOME", t.TempDir())
+	stubAgy(t, agyUsageReply, agyModelsReply, nil)
+	e := readAgy("agy", "agy")
+	if e.Error != "" {
+		t.Fatalf("read: %v", e.Error)
+	}
+	if e.Kind != "agy" {
+		t.Fatalf("kind = %q, want agy", e.Kind)
+	}
+	if len(e.Windows) != 4 {
+		t.Fatalf("windows = %d, want 4: %+v", len(e.Windows), e.Windows)
+	}
+	type want struct {
+		id     string
+		used   float64
+		models []string
+	}
+	wants := []want{
+		{"7d", 0.75, []string{"gemini-4-carbon-high", "gemini-4-carbon-low", "gemini-4-neon-high"}},
+		{"5h", 0.40, []string{"gemini-4-carbon-high", "gemini-4-carbon-low", "gemini-4-neon-high"}},
+		{"7d", 0.0, []string{"claude-opus-5-5-high"}},
+		{"5h", 0.0, []string{"claude-opus-5-5-high"}},
+	}
+	for i, w := range wants {
+		got := e.Windows[i]
+		if got.ID != w.id || got.Used == nil || *got.Used < w.used-1e-9 || *got.Used > w.used+1e-9 {
+			t.Fatalf("window %d = %+v, want id %q used %v", i, got, w.id, w.used)
+		}
+		if len(got.Models) != len(w.models) {
+			t.Fatalf("window %d models = %v, want %v", i, got.Models, w.models)
+		}
+		for j := range w.models {
+			if got.Models[j] != w.models[j] {
+				t.Fatalf("window %d models = %v, want %v", i, got.Models, w.models)
+			}
+		}
+	}
+	if e.Windows[2].ResetsAt == nil || *e.Windows[2].ResetsAt != time.Date(2026, 12, 10, 7, 8, 56, 0, time.UTC).Unix() {
+		t.Fatalf("weekly reset = %v", e.Windows[2].ResetsAt)
+	}
+	if e.Windows[3].ResetsAt != nil {
+		t.Fatalf("a zero reset must carry no window: %v", *e.Windows[3].ResetsAt)
+	}
+	if e.ReadAt == nil || e.Stale {
+		t.Fatalf("a successful read must be fresh: %+v", e)
+	}
+}
+
+func TestAgyKeepsTheCLIsOwnRefusal(t *testing.T) {
+	t.Setenv("XDG_STATE_HOME", t.TempDir())
+	stubAgy(t, `{"status":"ERROR","error":"PERMISSION_DENIED (403): terms of service"}`, agyModelsReply, nil)
+	e := readAgy("agy", "agy")
+	if e.Error != "PERMISSION_DENIED (403): terms of service" {
+		t.Fatalf("error = %q, want the CLI's words", e.Error)
+	}
+	if len(e.Windows) != 0 {
+		t.Fatalf("a refused read carries no windows: %+v", e.Windows)
+	}
+}
+
+func TestAgyUnreadableReplyIsNamed(t *testing.T) {
+	t.Setenv("XDG_STATE_HOME", t.TempDir())
+	stubAgy(t, "not json", agyModelsReply, nil)
+	if e := readAgy("agy", "agy"); e.Error != "unreadable usage reply" {
+		t.Fatalf("error = %q", e.Error)
+	}
+}
+
+func TestAgyMissingCLISaysHowToInstallIt(t *testing.T) {
+	t.Setenv("XDG_STATE_HOME", t.TempDir())
+	stubAgy(t, "", "", exec.ErrNotFound)
+	e := readAgy("agy", "agy")
+	if e.Error != "not read yet: agy not found — install the Antigravity CLI" {
+		t.Fatalf("error = %q", e.Error)
+	}
+}
+
+func TestAgyGroupModelsMatchesEffortSuffixedIds(t *testing.T) {
+	models := parseAgyModels([]byte(agyModelsReply))
+	got := agyGroupModels("Models within this group: Gemini 4 Carbon, Gemini 4 Hydrogen", models)
+	if len(got) != 2 || got[0] != "gemini-4-carbon-high" || got[1] != "gemini-4-carbon-low" {
+		t.Fatalf("group models = %v", got)
+	}
+	if agyGroupModels("no model line here", models) != nil {
+		t.Fatal("a description without the model line covers no particular model")
+	}
+}

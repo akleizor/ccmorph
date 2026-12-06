@@ -268,7 +268,10 @@ A profile whose `provider` is `agy` is served by ccmorph itself: the core starts
 a loopback endpoint that speaks the Anthropic Messages API and runs each request
 as one `agy -p` turn (the Antigravity CLI), so Claude Code, the router and
 Remote Control route at it like any other provider. `ccmorph models <profile>`
-lists the CLI's own catalogue (`agy models`). A request's tools run inside agy: a
+lists the CLI's own catalogue (`agy models`), and `ccmorph quota` reads the
+CLI's own plan windows (`agy usage`) — the Gemini and Claude/GPT pools, each
+with a weekly and a five-hour window — so the router paces an agy route on its
+real quota. A request's tools run inside agy: a
 client's tool calls are described to it as text rather than executed by the
 caller. The endpoint keeps the bridge contract — one detached process per
 profile, readiness on its own health endpoint, and `bridge-stop` to retire it —

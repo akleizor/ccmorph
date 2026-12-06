@@ -26,6 +26,7 @@ var groups = []struct{ kind, title string }{
 	{"claude", "Claude accounts and tokens"},
 	{"codex", "Codex subscriptions"},
 	{"antigravity", "Google AI plans"},
+	{"agy", "Antigravity CLI plans"},
 	{"budget", "Budget accounts"},
 	{"gateway", "API key and provider profiles"},
 }

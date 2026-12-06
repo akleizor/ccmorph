@@ -303,7 +303,11 @@ func (l *launcher) quotaInput(names []string) string {
 		case "token":
 			row(n, "token", dir, f["token"])
 		case "provider":
-			if auth, ok := l.authDirQuiet(n); ok && (f["provider"] == "codex" || f["provider"] == "antigravity") {
+			if f["provider"] == "agy" {
+				// The CLI keeps its own sign-in and reports its own plan; the
+				// read needs nothing from the profile beyond the command.
+				row(n, "agy", "agy", "")
+			} else if auth, ok := l.authDirQuiet(n); ok && (f["provider"] == "codex" || f["provider"] == "antigravity") {
 				row(n, f["provider"], auth, "")
 			} else {
 				row(n, "gateway", "", budget)
