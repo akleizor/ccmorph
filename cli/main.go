@@ -412,7 +412,15 @@ func (l *launcher) runVerb(args []string) int {
 	if account == "" && !hasI {
 		name, err := l.resolveDefault()
 		if err != nil {
-			l.err(err.Error())
+			cause := err.Error()
+			l.err(cause)
+			// A ghost pointer into an empty home already carries the add
+			// sentence inside resolveDefault's cause (noProfileMsg embeds it
+			// when no confs exist); saying it again would name the repair twice
+			// on one screen (#1219).
+			if strings.Contains(cause, noProfilesMsg) {
+				return 1
+			}
 			if len(l.confNames()) == 0 {
 				l.err(noProfilesMsg)
 			} else {

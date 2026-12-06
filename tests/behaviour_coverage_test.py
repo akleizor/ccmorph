@@ -426,6 +426,41 @@ def test_an_unnamed_run_with_claude_arguments_uses_the_live_default(box):
     assert 'ARGS [-p] [hi]' in box.log()
 
 
+def test_a_stale_default_in_an_empty_home_says_the_add_sentence_once(tmp_path):
+    """#1219: bare run with active=ghost and zero profiles printed the add
+    sentence twice — resolveDefault's cause embeds it when no confs exist and
+    runVerb appended it again. One line names the ghost and one repair."""
+    box = Box(tmp_path)
+    (box.state / 'active').write_text('ghost\n')
+    out = box.run('run')
+    assert out.returncode == 1, (out.stdout, out.stderr)
+    assert box.log() == '', box.log()
+    assert out.stderr.splitlines() == [
+        "ccmorph: no profile 'ghost'. No profiles yet — run: ccmorph add <name>"], out.stderr
+
+    # The other empty-home pointer states keep their one add hint too: an
+    # invalid spelling whose cause does not embed it still gets it appended,
+    # and an absent pointer says it exactly once.
+    (box.state / 'active').write_text('\u212a\n')  # the Kelvin sign: no profile name
+    bad = box.run('run')
+    assert bad.returncode == 1, bad.stderr
+    assert bad.stderr.count('ccmorph add') == 1, bad.stderr
+    (box.state / 'active').unlink()
+    gone = box.run('run')
+    assert gone.returncode == 1, gone.stderr
+    assert gone.stderr.splitlines() == ['ccmorph: No profiles yet — run: ccmorph add <name>'], gone.stderr
+
+    # With a live alternative, the ghost refusal keeps naming the use/picker
+    # repair instead — the hint the resolver's cause could not give.
+    box.conf('solo', 'type=sub\nemail=me@example.invalid\n')
+    (box.state / 'active').write_text('ghost\n')
+    alt = box.run('run')
+    assert alt.returncode == 1, alt.stderr
+    assert "no profile 'ghost'. Profiles: solo" in alt.stderr, alt.stderr
+    assert 'ccmorph use <profile>' in alt.stderr and 'ccmorph run -i' in alt.stderr, alt.stderr
+    assert alt.stderr.count('ccmorph add') == 0, alt.stderr
+
+
 def test_list_marks_the_default_and_labels_every_profile_type(box):
     seed(box)
     box.run('use', 'tok')
