@@ -794,9 +794,10 @@ A plan tier (Pro, Max 5x, Max 20x, Team, Plus, Pro for Codex) is read from the
 provider's own account data, never guessed. Claude account usage is read from
 claude.ai's usage endpoint (the one `/usage` shows) with the profile's own sign-in,
 Codex subscriptions from Codex's own usage endpoint, and Google AI plans (an
-`antigravity` provider profile) from Antigravity's own model list; no inference, nothing
-billed. A Google plan keeps separate pools (Gemini models, and a weekly pool the Claude
-and gpt-oss models share); each pool is one window, and `--json` lists its `models`.
+`antigravity` provider profile) from the plan's own quota summary; no inference,
+nothing billed. A Google plan keeps separate pools (Gemini models, and a pool the
+Claude and gpt-oss models share); each pool carries a weekly window and a
+five-hour one, and `--json` lists the model ids each window covers.
 An expired sign-in is reported, not refreshed; the next session on that profile refreshes
 it. A missing sign-in is reported with the command that restores it, and a
 Claude token is not allowed to read plan usage.

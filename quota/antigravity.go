@@ -4,7 +4,9 @@ import (
 	"bytes"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net/http"
+	"strings"
 
 	"github.com/akleizor/ccmorph/util"
 )
@@ -37,7 +39,7 @@ func readAntigravity(client *http.Client, name, dir string) Entry {
 		return e
 	}
 	quota, list := antigravityAnswers(client, a)
-	if v, ok := usageVerdict(e, quota.status, quota.err); !ok {
+	if v, ok := antigravitySummaryVerdict(name, e, quota); !ok {
 		return v
 	}
 	if v, ok := usageVerdict(e, list.status, list.err); !ok {
@@ -57,6 +59,24 @@ func readAntigravity(client *http.Client, name, dir string) Entry {
 	save(name, Reading{Windows: ws, ReadAt: now().Unix()})
 	fresh(&e)
 	return e
+}
+
+// antigravitySummaryVerdict is the quota summary's own ladder. A refusal here
+// is not a refused sign-in — the same token answered the model list — so the
+// row names the endpoint and keeps its last good reading, the way a
+// rate-limited or unreachable read does.
+func antigravitySummaryVerdict(name string, e Entry, a antigravityAnswer) (Entry, bool) {
+	const what = "the plan's quota summary"
+	switch {
+	case a.err != nil:
+		return stale(name, e.Kind, "", "unreachable", "not read yet: "+what+" is unreachable"), false
+	case a.status == http.StatusOK:
+		return e, true
+	case a.status == http.StatusTooManyRequests:
+		return stale(name, e.Kind, "", "rate-limited", "not read yet: "+what+" is rate-limiting"), false
+	default:
+		return stale(name, e.Kind, "", "endpoint error", fmt.Sprintf("not read yet: %s answered %d", what, a.status)), false
+	}
 }
 
 // antigravityAnswers asks both of the plan's endpoints at once: the quota
@@ -111,7 +131,10 @@ func antigravityCatalogue(models map[string]antigravityModel) []util.AgyModel {
 
 // antigravitySummaryReading maps the plan's quota summary into windows through
 // the same pool mapping the Antigravity CLI's reply uses: each group names its
-// models by display name and reports a weekly and a five-hour window.
+// models by display name and reports a weekly and a five-hour window. A pool
+// that names no model, or names one the served list does not have, is an
+// error rather than a window over every model: an empty list means the router
+// paces the whole profile on one pool.
 func antigravitySummaryReading(body []byte, models []util.AgyModel) ([]Window, error) {
 	var s struct {
 		Groups []struct {
@@ -133,7 +156,14 @@ func antigravitySummaryReading(body []byte, models []util.AgyModel) ([]Window, e
 		for _, b := range g.Buckets {
 			buckets = append(buckets, agyBucket{Window: b.Window, RemainingFraction: b.RemainingFraction, ResetTime: b.ResetTime})
 		}
-		groups = append(groups, agyGroup{Name: g.DisplayName, Description: g.Description, Buckets: buckets})
+		group := agyGroup{Name: g.DisplayName, Description: g.Description, Buckets: buckets}
+		if !strings.Contains(group.Description, "Models within this group:") {
+			return nil, fmt.Errorf("the plan's %q pool names no model", group.Name)
+		}
+		if _, ok := agyGroupModels(group, models); !ok {
+			return nil, fmt.Errorf("the plan's %q pool matches no served model", group.Name)
+		}
+		groups = append(groups, group)
 	}
 	return groupWindows(groups, models)
 }
