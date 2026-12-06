@@ -24,10 +24,12 @@ import (
 	"time"
 )
 
-// Model is one row of `agy models`: the id a request names and its display name.
+// Model is one row of `agy models` in the listing's own shape: the id a
+// request names and its display name.
 type Model struct {
-	ID   string
-	Name string
+	ID          string `json:"id"`
+	Object      string `json:"object"`
+	DisplayName string `json:"display_name,omitempty"`
 }
 
 // Result is one `agy -p --output-format json` answer.
@@ -41,18 +43,16 @@ type Result struct {
 	} `json:"usage"`
 }
 
-// Server answers Anthropic requests from agy turns. Agy is the CLI to run,
-// Key, when set, must match the caller's x-api-key or bearer token, and
-// Timeout bounds one turn (zero means fifteen minutes).
+// Server answers Anthropic requests from agy turns. Agy is the CLI to run, and
+// Key, when set, must match the caller's x-api-key or bearer token.
 type Server struct {
-	Agy     string
-	Key     string
-	Timeout time.Duration
+	Agy string
+	Key string
 }
 
-// DefaultTimeout bounds one turn when Server.Timeout is unset: an agentic
-// turn may run many tools, and no caller waits forever.
-const DefaultTimeout = 15 * time.Minute
+// turnTimeout bounds one turn: an agentic turn may run many tools, and no
+// caller waits forever.
+const turnTimeout = 15 * time.Minute
 
 // Handler routes the two endpoints Claude Code and ccmorph's readers use.
 func (s *Server) Handler() http.Handler {
@@ -78,16 +78,9 @@ func (s *Server) authorized(r *http.Request) bool {
 	return strings.TrimPrefix(r.Header.Get("Authorization"), "Bearer ") == s.Key
 }
 
-func (s *Server) timeout() time.Duration {
-	if s.Timeout > 0 {
-		return s.Timeout
-	}
-	return DefaultTimeout
-}
-
-// Models runs `agy models` and reads its tab-separated rows. The CLI prints a
-// progress line first; every line without an id separator is skipped.
-func Models(ctx context.Context, agy string) ([]Model, error) {
+// listModels runs `agy models` and reads its tab-separated rows. The CLI prints
+// a progress line first; every line without an id separator is skipped.
+func listModels(ctx context.Context, agy string) ([]Model, error) {
 	out, err := exec.CommandContext(ctx, agy, "models").Output()
 	if err != nil {
 		return nil, err
@@ -107,7 +100,7 @@ func parseModels(out []byte) []Model {
 		if !ok || id == "" {
 			continue
 		}
-		models = append(models, Model{ID: id, Name: strings.TrimSpace(name)})
+		models = append(models, Model{ID: id, Object: "model", DisplayName: strings.TrimSpace(name)})
 	}
 	return models
 }
@@ -119,21 +112,12 @@ func (s *Server) models(w http.ResponseWriter, r *http.Request) {
 	}
 	ctx, cancel := context.WithTimeout(r.Context(), 60*time.Second)
 	defer cancel()
-	models, err := Models(ctx, s.Agy)
+	models, err := listModels(ctx, s.Agy)
 	if err != nil {
 		writeError(w, http.StatusBadGateway, "api_error", "agy models failed: "+err.Error())
 		return
 	}
-	type row struct {
-		ID          string `json:"id"`
-		Object      string `json:"object"`
-		DisplayName string `json:"display_name,omitempty"`
-	}
-	rows := make([]row, 0, len(models))
-	for _, m := range models {
-		rows = append(rows, row{ID: m.ID, Object: "model", DisplayName: m.Name})
-	}
-	writeJSON(w, http.StatusOK, map[string]any{"data": rows, "has_more": false})
+	writeJSON(w, http.StatusOK, map[string]any{"data": models, "has_more": false})
 }
 
 // messagesRequest is the part of an Anthropic request this adapter reads.
@@ -170,7 +154,7 @@ func (s *Server) messages(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "invalid_request_error", "request carries no messages")
 		return
 	}
-	ctx, cancel := context.WithTimeout(r.Context(), s.timeout())
+	ctx, cancel := context.WithTimeout(r.Context(), turnTimeout)
 	defer cancel()
 	res, err := runAgy(ctx, s.Agy, req.Model, prompt)
 	if err != nil {

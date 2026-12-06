@@ -31,11 +31,11 @@ esac`
 // spelling — a client asks for the id it was shown.
 func TestModelsReadsTheTabSeparatedRows(t *testing.T) {
 	agy := fakeAgy(t, okScript)
-	models, err := Models(t.Context(), agy)
+	models, err := listModels(t.Context(), agy)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(models) != 2 || models[0].ID != "gemini-4-carbon-low" || models[0].Name != "Gemini 4 Carbon (Low)" {
+	if len(models) != 2 || models[0].ID != "gemini-4-carbon-low" || models[0].DisplayName != "Gemini 4 Carbon (Low)" {
 		t.Fatalf("Models = %+v", models)
 	}
 }

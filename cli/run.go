@@ -1769,7 +1769,7 @@ func acquireBridge(dir, libexec, logPath, name string, errw io.Writer) (*util.Sh
 	root := filepath.Join(dir, "auth")
 	auth := filepath.Join(root, name)
 	start := func() (pid, port, key, tmp string, ok bool) {
-		cmd := exec.Command(filepath.Join(libexec, "ccmorph-core"), "util", "bridge-start", name, bin, auth, logPath)
+		cmd := exec.Command(filepath.Join(libexec, "ccmorph-core"), "util", "bridge-start", name, bin, auth, filepath.Join(dir, name+".conf"), logPath)
 		cmd.Stderr = errw
 		out, err := cmd.Output()
 		if err != nil {

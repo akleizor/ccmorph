@@ -7,8 +7,8 @@ import (
 )
 
 // TestProviderOfReadsTheRouteKind: bridge-start picks cliproxyapi or the agy
-// adapter from the conf alone, and the auth directory it is handed locates
-// that conf. An unreadable conf keeps the bridge path.
+// adapter from the conf it is handed, and an unreadable conf keeps the bridge
+// path.
 func TestProviderOfReadsTheRouteKind(t *testing.T) {
 	dir := t.TempDir()
 	conf := filepath.Join(dir, "p.conf")
@@ -20,8 +20,5 @@ func TestProviderOfReadsTheRouteKind(t *testing.T) {
 	}
 	if got := ProviderOf(filepath.Join(dir, "missing.conf")); got != "" {
 		t.Fatalf("unreadable conf = %q, want empty", got)
-	}
-	if got := providerConf("p", filepath.Join(dir, "auth", "p")); got != conf {
-		t.Fatalf("providerConf = %q, want %q", got, conf)
 	}
 }
