@@ -4,7 +4,6 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
-	"fmt"
 	"io/fs"
 	"os/exec"
 	"sort"
@@ -67,7 +66,26 @@ func agyError(err error) string {
 	if errors.Is(err, exec.ErrNotFound) || errors.Is(err, fs.ErrNotExist) {
 		return "agy not found — install the Antigravity CLI"
 	}
+	// Output keeps a failed run's stderr: the CLI's own last line is the
+	// reason, where "exit status 2" is not.
+	var exit *exec.ExitError
+	if errors.As(err, &exit) {
+		if line := lastLine(string(exit.Stderr)); line != "" {
+			return line
+		}
+	}
 	return err.Error()
+}
+
+// lastLine is the last non-empty line of a CLI's stderr.
+func lastLine(s string) string {
+	lines := strings.Split(strings.TrimSpace(s), "\n")
+	for i := len(lines) - 1; i >= 0; i-- {
+		if l := strings.TrimSpace(lines[i]); l != "" {
+			return l
+		}
+	}
+	return ""
 }
 
 // agyBucket is one window of a pool, and agyGroup is a pool: its buckets share
@@ -110,9 +128,11 @@ func agyReading(out []byte, models []util.AgyModel) ([]Window, error) {
 	}
 	var ws []Window
 	for _, g := range r.Command.Data.Groups {
-		covered, err := agyGroupModels(g, models)
-		if err != nil {
-			return nil, err
+		// A pool whose models do not resolve cannot be paced: its windows are
+		// left out, never emitted with an empty list (which means every model).
+		covered, ok := agyGroupModels(g, models)
+		if !ok {
+			continue
 		}
 		for _, b := range g.Buckets {
 			var id string
@@ -127,8 +147,17 @@ func agyReading(out []byte, models []util.AgyModel) ([]Window, error) {
 			if b.RemainingFraction == nil {
 				continue
 			}
+			// The label names the pool by its first model's family ("7d
+			// claude"), as the antigravity reader does, so the 8-column label
+			// leaves room for the bar, the percent and the reset.
+			label := id
+			if len(covered) > 0 {
+				if family, _, _ := strings.Cut(covered[0], "-"); family != "" {
+					label += " " + family
+				}
+			}
 			used := 1 - *b.RemainingFraction
-			w := Window{ID: id, Label: g.Name + " " + b.Name, Used: &used, Models: covered}
+			w := Window{ID: id, Label: label, Used: &used, Models: covered}
 			// A zero reset is the CLI's "no reset in play": no window to pace.
 			if at := epoch(b.ResetTime); at != nil && *at > 0 {
 				w.ResetsAt = at
@@ -148,10 +177,10 @@ func agyReading(out []byte, models []util.AgyModel) ([]Window, error) {
 // 4 Carbon" must not take "Gemini 4 Carbon Mini". A pool that names models but
 // matches none is an error, never an empty list — an empty list means every
 // model to the router, and that would pace one pool on another's quota.
-func agyGroupModels(g agyGroup, models []util.AgyModel) ([]string, error) {
+func agyGroupModels(g agyGroup, models []util.AgyModel) ([]string, bool) {
 	_, list, ok := strings.Cut(g.Description, "Models within this group:")
 	if !ok {
-		return nil, nil
+		return nil, true
 	}
 	var names []string
 	for _, n := range strings.Split(list, ",") {
@@ -169,8 +198,8 @@ func agyGroupModels(g agyGroup, models []util.AgyModel) ([]string, error) {
 		}
 	}
 	if len(ids) == 0 {
-		return nil, fmt.Errorf("agy usage: no model id matched the %q pool", g.Name)
+		return nil, false
 	}
 	sort.Strings(ids)
-	return ids, nil
+	return ids, true
 }

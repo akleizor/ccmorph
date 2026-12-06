@@ -2,7 +2,8 @@
 // and spend. Claude account usage is read from claude.ai's usage endpoint (the
 // one Claude Code's /usage reads) with the profile's own sign-in; Codex
 // subscriptions from Codex's own usage endpoint with the cliproxyapi sign-in;
-// gateways and API keys from the receipts their turns already wrote. A gateway's
+// Antigravity CLI routes from the CLI's own `agy usage`; gateways and API keys
+// from the receipts their turns already wrote. A gateway's
 // own endpoint is asked whether it answers, so a dead gateway's receipts are
 // never printed as a month that was free (#726); an answer that refuses the key
 // or reports a server error is named with the command that changes the state,

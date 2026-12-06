@@ -3,7 +3,6 @@ package quota
 import (
 	"os"
 	"path/filepath"
-	"strings"
 	"testing"
 	"time"
 
@@ -83,6 +82,9 @@ func TestAgyReadsEachGroupWithItsModels(t *testing.T) {
 	if e.Windows[3].ResetsAt != nil {
 		t.Fatalf("a zero reset must carry no window: %v", *e.Windows[3].ResetsAt)
 	}
+	if e.Windows[0].Label != "7d gemini" || e.Windows[2].Label != "7d claude" {
+		t.Fatalf("labels = %q %q, want the short pool names", e.Windows[0].Label, e.Windows[2].Label)
+	}
 	if e.ReadAt == nil || e.Stale {
 		t.Fatalf("a successful read must be fresh: %+v", e)
 	}
@@ -114,23 +116,40 @@ func TestAgyMissingCLISaysHowToInstallIt(t *testing.T) {
 	}
 }
 
+// TestAgySkipsAPoolItCannotAttribute: a pool whose names match no id is left
+// out; the other pool's windows still answer.
+func TestAgySkipsAPoolItCannotAttribute(t *testing.T) {
+	t.Setenv("XDG_STATE_HOME", t.TempDir())
+	usage := `{"status":"SUCCESS","command":{"data":{"groups":[
+{"name":"Ghost pool","description":"Models within this group: Nothing Here","buckets":[
+ {"name":"Weekly Limit Remaining","window":"weekly","remaining_fraction":0.5,"reset_time":"2026-12-12T21:47:33Z"}]},
+{"name":"Claude and GPT models","description":"Models within this group: Claude Opus 5.5","buckets":[
+ {"name":"Weekly Limit Remaining","window":"weekly","remaining_fraction":0.25,"reset_time":"2026-12-10T07:08:56Z"}]}]}}}`
+	e := readAgy("agy", fakeAgy(t, usage, agyModelsReply))
+	if e.Error != "" {
+		t.Fatalf("read: %v", e.Error)
+	}
+	if len(e.Windows) != 1 || e.Windows[0].Label != "7d claude" {
+		t.Fatalf("windows = %+v, want only the Claude pool", e.Windows)
+	}
+}
+
 // TestAgyGroupModelsMatchesOnlyEffortSuffixedIds: a listed name covers its
 // "(Low)"/"(High)" variants and not a longer name that starts the same way;
 // a pool that matches nothing is an error, never "every model".
 func TestAgyGroupModelsMatchesOnlyEffortSuffixedIds(t *testing.T) {
 	models := util.ParseAgyModels([]byte(agyModelsReply + "gemini-4-carbon-mini\tGemini 4 Carbon Mini\n"))
-	got, err := agyGroupModels(agyGroup{Name: "Gemini Models", Description: "Models within this group: Gemini 4 Carbon, Gemini 4 Hydrogen"}, models)
-	if err != nil {
-		t.Fatal(err)
+	got, ok := agyGroupModels(agyGroup{Name: "Gemini Models", Description: "Models within this group: Gemini 4 Carbon, Gemini 4 Hydrogen"}, models)
+	if !ok {
+		t.Fatal("a pool with matching ids must resolve")
 	}
 	if len(got) != 2 || got[0] != "gemini-4-carbon-high" || got[1] != "gemini-4-carbon-low" {
 		t.Fatalf("group models = %v", got)
 	}
-	if _, err := agyGroupModels(agyGroup{Name: "Ghost", Description: "Models within this group: Nothing Here"}, models); err == nil ||
-		!strings.Contains(err.Error(), `"Ghost"`) {
-		t.Fatalf("an unmatched pool must be named, got %v", err)
+	if _, ok := agyGroupModels(agyGroup{Name: "Ghost", Description: "Models within this group: Nothing Here"}, models); ok {
+		t.Fatal("an unmatched pool must not resolve")
 	}
-	if got, err := agyGroupModels(agyGroup{Name: "All", Description: "no model line"}, models); err != nil || got != nil {
-		t.Fatalf("a description without the model line covers no particular model: %v %v", got, err)
+	if got, ok := agyGroupModels(agyGroup{Name: "All", Description: "no model line"}, models); !ok || got != nil {
+		t.Fatalf("a description without the model line covers no particular model: %v %v", got, ok)
 	}
 }

@@ -1093,10 +1093,12 @@ A missing model in a populated cache is unpriced; --json omits it. The cache is 
 An empty cache is reported explicitly. Run a provider profile with ccmorph run <profile> to refresh it.`},
 
 	"quota": {"ccmorph quota [profile] [--json]", `Every profile in one view, grouped by kind: Claude accounts and tokens,
-Codex subscriptions, budget accounts, and API key or provider profiles. Each
+Codex subscriptions, Google AI plans, Antigravity CLI plans, budget accounts,
+and API key or provider profiles. Each
 plan window is a bar with the percent used and when it resets; a plan tier
 comes from the provider's own account data. Plan usage is read for Claude
-account and Codex profiles; a pasted Claude token cannot read it. A
+account, Codex, Google AI and Antigravity CLI profiles; a pasted Claude token
+cannot read it. A
 rate-limited or unreachable read shows the last good reading and its age.
 Gateways and API keys show today's and this month's billed spend from their
 receipts, and the account balance where the provider publishes one (DeepSeek,

@@ -90,7 +90,7 @@ func readServed(name string) (served, error) {
 	case typ == "sub" || typ == "token":
 		s.class, s.models = "subscription", subscriptionModels
 		return s, nil
-	case typ == "provider" && (f["provider"] == "codex" || f["provider"] == "antigravity"):
+	case typ == "provider" && (f["provider"] == "codex" || f["provider"] == "antigravity" || f["provider"] == "agy"):
 		s.class = "subscription"
 	case f["monthly_budget_usd"] != "":
 		s.class = "budget"
