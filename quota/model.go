@@ -76,7 +76,7 @@ type GatewayProbeError struct {
 	NextStep string `json:"next_step"`
 }
 
-// Entry is one profile's row. Kind is "claude", "codex", "antigravity", "budget" or "gateway";
+// Entry is one profile's row. Kind is "claude", "codex", "antigravity", "agy", "budget" or "gateway";
 // budget and gateway entries carry Spend and never a network reading.
 type Entry struct {
 	Profile    string   `json:"profile"`

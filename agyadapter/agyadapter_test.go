@@ -26,20 +26,6 @@ models) printf 'Fetching available models...\n'; printf 'gemini-4-carbon-low\tGe
 *) printf '%s' '{"conversation_id":"c1","status":"SUCCESS","response":"OK","usage":{"input_tokens":10,"output_tokens":2}}';;
 esac`
 
-// TestModelsReadsTheTabSeparatedRows: `agy models` prints a progress line
-// first; only rows carrying an id and a name are models, and both keep their
-// spelling — a client asks for the id it was shown.
-func TestModelsReadsTheTabSeparatedRows(t *testing.T) {
-	agy := fakeAgy(t, okScript)
-	models, err := listModels(t.Context(), agy)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if len(models) != 2 || models[0].ID != "gemini-4-carbon-low" || models[0].DisplayName != "Gemini 4 Carbon (Low)" {
-		t.Fatalf("Models = %+v", models)
-	}
-}
-
 // TestPromptFlattensSystemAndTurns: a single user turn stays bare; a system
 // prompt and multi-turn history keep role prefixes agy can read; a caller's
 // tool_use becomes a line rather than an executed tool.

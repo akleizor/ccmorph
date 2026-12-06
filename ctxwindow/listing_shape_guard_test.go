@@ -71,6 +71,7 @@ var dataKeyOwners = map[string]string{
 	"quota/balance.go balanceReaders":          "Moonshot's and SiliconFlow's balance replies (balanceField paths), not a /v1/models listing",
 	"quota/balance.go openrouterBalance":       "OpenRouter's credits reply, not a /v1/models listing",
 	"quota/balance.go zhipuBalance":            "Zhipu's balance reply, not a /v1/models listing",
+	"quota/agy.go agyReading":                  "the Antigravity CLI's usage reply (command.data.groups), not a /v1/models listing",
 	"util/paths/atomic.go WriteIn":             "the bytes of an atomic write, never decoded from JSON",
 	"util/paths/usagestore.go UsageArchiveRow": "a usage receipt's bytes, never decoded from JSON",
 	"util/paths/usagestore.go ArchiveStamp":    "the content file's stat stamp of a usage archive, built from os.Stat, never decoded from JSON",

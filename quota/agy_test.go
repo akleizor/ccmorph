@@ -1,0 +1,155 @@
+package quota
+
+import (
+	"os"
+	"path/filepath"
+	"testing"
+	"time"
+
+	"github.com/akleizor/ccmorph/util"
+)
+
+// The reply shape read live from the Antigravity CLI: two pools, each with a
+// weekly and a five-hour bucket; the Claude pool's five-hour bucket is unused
+// and says so with a zero reset.
+const agyUsageReply = `{"status":"SUCCESS","command":{"name":"usage","data":{"groups":[
+{"name":"Gemini Models","description":"Models within this group: Gemini 4 Neon, Gemini 4 Carbon","buckets":[
+ {"id":"gemini-weekly","name":"Weekly Limit Remaining","window":"weekly","remaining_fraction":0.25,"reset_time":"2026-12-12T21:47:33Z"},
+ {"id":"gemini-5h","name":"Five Hour Limit Remaining","window":"5h","remaining_fraction":0.6,"reset_time":"2026-12-06T12:47:33Z"}]},
+{"name":"Claude and GPT models","description":"Models within this group: Claude Opus 5.5","buckets":[
+ {"id":"3p-weekly","name":"Weekly Limit Remaining","window":"weekly","remaining_fraction":1,"reset_time":"2026-12-10T07:08:56Z"},
+ {"id":"3p-5h","name":"Five Hour Limit Remaining","window":"5h","remaining_fraction":1,"reset_time":"1970-01-01T00:00:00Z"}]}]}}}`
+
+const agyModelsReply = "gemini-4-carbon-low\tGemini 4 Carbon (Low)\n" +
+	"gemini-4-carbon-high\tGemini 4 Carbon (High)\n" +
+	"gemini-4-neon-high\tGemini 4 Neon (High)\n" +
+	"claude-opus-5-5-high\tClaude Opus 5.5 (High)\n"
+
+// fakeAgy writes the CLI the reader runs: `models` answers the catalogue and
+// any other word answers the usage reply.
+func fakeAgy(t *testing.T, usage, models string) string {
+	t.Helper()
+	path := filepath.Join(t.TempDir(), "agy")
+	script := "#!/bin/sh\nif [ \"$1\" = models ]; then\ncat <<'AGY_MODELS'\n" + models +
+		"AGY_MODELS\nexit 0\nfi\ncat <<'AGY_USAGE'\n" + usage + "\nAGY_USAGE\n"
+	if err := os.WriteFile(path, []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	return path
+}
+
+func TestAgyReadsEachGroupWithItsModels(t *testing.T) {
+	useClock(t, time.Date(2026, 12, 6, 12, 0, 0, 0, time.UTC))
+	t.Setenv("XDG_STATE_HOME", t.TempDir())
+	e := readAgy("agy", fakeAgy(t, agyUsageReply, agyModelsReply))
+	if e.Error != "" {
+		t.Fatalf("read: %v", e.Error)
+	}
+	if e.Kind != "agy" {
+		t.Fatalf("kind = %q, want agy", e.Kind)
+	}
+	if len(e.Windows) != 4 {
+		t.Fatalf("windows = %d, want 4: %+v", len(e.Windows), e.Windows)
+	}
+	type want struct {
+		id     string
+		used   float64
+		models []string
+	}
+	wants := []want{
+		{"7d", 0.75, []string{"gemini-4-carbon-high", "gemini-4-carbon-low", "gemini-4-neon-high"}},
+		{"5h", 0.40, []string{"gemini-4-carbon-high", "gemini-4-carbon-low", "gemini-4-neon-high"}},
+		{"7d", 0.0, []string{"claude-opus-5-5-high"}},
+		{"5h", 0.0, []string{"claude-opus-5-5-high"}},
+	}
+	for i, w := range wants {
+		got := e.Windows[i]
+		if got.ID != w.id || got.Used == nil || *got.Used < w.used-1e-9 || *got.Used > w.used+1e-9 {
+			t.Fatalf("window %d = %+v, want id %q used %v", i, got, w.id, w.used)
+		}
+		if len(got.Models) != len(w.models) {
+			t.Fatalf("window %d models = %v, want %v", i, got.Models, w.models)
+		}
+		for j := range w.models {
+			if got.Models[j] != w.models[j] {
+				t.Fatalf("window %d models = %v, want %v", i, got.Models, w.models)
+			}
+		}
+	}
+	if e.Windows[2].ResetsAt == nil || *e.Windows[2].ResetsAt != time.Date(2026, 12, 10, 7, 8, 56, 0, time.UTC).Unix() {
+		t.Fatalf("weekly reset = %v", e.Windows[2].ResetsAt)
+	}
+	if e.Windows[3].ResetsAt != nil {
+		t.Fatalf("a zero reset must carry no window: %v", *e.Windows[3].ResetsAt)
+	}
+	if e.Windows[0].Label != "7d gemini" || e.Windows[2].Label != "7d claude" {
+		t.Fatalf("labels = %q %q, want the short pool names", e.Windows[0].Label, e.Windows[2].Label)
+	}
+	if e.ReadAt == nil || e.Stale {
+		t.Fatalf("a successful read must be fresh: %+v", e)
+	}
+}
+
+func TestAgyKeepsTheCLIsOwnRefusal(t *testing.T) {
+	t.Setenv("XDG_STATE_HOME", t.TempDir())
+	e := readAgy("agy", fakeAgy(t, `{"status":"ERROR","error":"PERMISSION_DENIED (403): terms of service"}`, agyModelsReply))
+	if e.Error != "PERMISSION_DENIED (403): terms of service" {
+		t.Fatalf("error = %q, want the CLI's words", e.Error)
+	}
+	if len(e.Windows) != 0 {
+		t.Fatalf("a refused read carries no windows: %+v", e.Windows)
+	}
+}
+
+func TestAgyUnreadableReplyIsNamed(t *testing.T) {
+	t.Setenv("XDG_STATE_HOME", t.TempDir())
+	if e := readAgy("agy", fakeAgy(t, "not json", agyModelsReply)); e.Error != "unreadable usage reply" {
+		t.Fatalf("error = %q", e.Error)
+	}
+}
+
+func TestAgyMissingCLISaysHowToInstallIt(t *testing.T) {
+	t.Setenv("XDG_STATE_HOME", t.TempDir())
+	e := readAgy("agy", filepath.Join(t.TempDir(), "absent"))
+	if e.Error != "not read yet: agy not found — install the Antigravity CLI" {
+		t.Fatalf("error = %q", e.Error)
+	}
+}
+
+// TestAgySkipsAPoolItCannotAttribute: a pool whose names match no id is left
+// out; the other pool's windows still answer.
+func TestAgySkipsAPoolItCannotAttribute(t *testing.T) {
+	t.Setenv("XDG_STATE_HOME", t.TempDir())
+	usage := `{"status":"SUCCESS","command":{"data":{"groups":[
+{"name":"Ghost pool","description":"Models within this group: Nothing Here","buckets":[
+ {"name":"Weekly Limit Remaining","window":"weekly","remaining_fraction":0.5,"reset_time":"2026-12-12T21:47:33Z"}]},
+{"name":"Claude and GPT models","description":"Models within this group: Claude Opus 5.5","buckets":[
+ {"name":"Weekly Limit Remaining","window":"weekly","remaining_fraction":0.25,"reset_time":"2026-12-10T07:08:56Z"}]}]}}}`
+	e := readAgy("agy", fakeAgy(t, usage, agyModelsReply))
+	if e.Error != "" {
+		t.Fatalf("read: %v", e.Error)
+	}
+	if len(e.Windows) != 1 || e.Windows[0].Label != "7d claude" {
+		t.Fatalf("windows = %+v, want only the Claude pool", e.Windows)
+	}
+}
+
+// TestAgyGroupModelsMatchesOnlyEffortSuffixedIds: a listed name covers its
+// "(Low)"/"(High)" variants and not a longer name that starts the same way;
+// a pool that matches nothing is an error, never "every model".
+func TestAgyGroupModelsMatchesOnlyEffortSuffixedIds(t *testing.T) {
+	models := util.ParseAgyModels([]byte(agyModelsReply + "gemini-4-carbon-mini\tGemini 4 Carbon Mini\n"))
+	got, ok := agyGroupModels(agyGroup{Name: "Gemini Models", Description: "Models within this group: Gemini 4 Carbon, Gemini 4 Hydrogen"}, models)
+	if !ok {
+		t.Fatal("a pool with matching ids must resolve")
+	}
+	if len(got) != 2 || got[0] != "gemini-4-carbon-high" || got[1] != "gemini-4-carbon-low" {
+		t.Fatalf("group models = %v", got)
+	}
+	if _, ok := agyGroupModels(agyGroup{Name: "Ghost", Description: "Models within this group: Nothing Here"}, models); ok {
+		t.Fatal("an unmatched pool must not resolve")
+	}
+	if got, ok := agyGroupModels(agyGroup{Name: "All", Description: "no model line"}, models); !ok || got != nil {
+		t.Fatalf("a description without the model line covers no particular model: %v %v", got, ok)
+	}
+}

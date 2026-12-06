@@ -303,9 +303,18 @@ func (l *launcher) quotaInput(names []string) string {
 		case "token":
 			row(n, "token", dir, f["token"])
 		case "provider":
-			if auth, ok := l.authDirQuiet(n); ok && (f["provider"] == "codex" || f["provider"] == "antigravity") {
-				row(n, f["provider"], auth, "")
-			} else {
+			// An agy route keeps its own sign-in in the CLI and reports its own
+			// plan, so the read needs nothing from the profile but the command.
+			switch f["provider"] {
+			case "agy":
+				row(n, "agy", "agy", "")
+			case "codex", "antigravity":
+				if auth, ok := l.authDirQuiet(n); ok {
+					row(n, f["provider"], auth, "")
+				} else {
+					row(n, "gateway", "", budget)
+				}
+			default:
 				row(n, "gateway", "", budget)
 			}
 		case "apikey":

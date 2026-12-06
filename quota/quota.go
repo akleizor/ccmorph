@@ -2,7 +2,8 @@
 // and spend. Claude account usage is read from claude.ai's usage endpoint (the
 // one Claude Code's /usage reads) with the profile's own sign-in; Codex
 // subscriptions from Codex's own usage endpoint with the cliproxyapi sign-in;
-// gateways and API keys from the receipts their turns already wrote. A gateway's
+// Antigravity CLI routes from the CLI's own `agy usage`; gateways and API keys
+// from the receipts their turns already wrote. A gateway's
 // own endpoint is asked whether it answers, so a dead gateway's receipts are
 // never printed as a month that was free (#726); an answer that refuses the key
 // or reports a server error is named with the command that changes the state,
@@ -39,8 +40,9 @@ var (
 // Main reads one profile per stdin line,
 // "name<TAB>kind<TAB>arg<TAB>extra", and prints one entry each. kind is "sub"
 // (arg is the config dir), "token" (extra is the token), "codex" or
-// "antigravity" (arg is the cliproxyapi auth dir) or "gateway" (arg is the base URL, extra is
-// monthly_budget_usd; either may be empty, and a fifth field carries an API key).
+// "antigravity" (arg is the cliproxyapi auth dir), "agy" (arg is the CLI on
+// PATH) or "gateway" (arg is the base URL, extra is monthly_budget_usd; either
+// may be empty, and a fifth field carries an API key).
 func Main(argv []string, stdin io.Reader, stdout, stderr io.Writer) int {
 	jsonOut, color := false, false
 	for _, a := range argv {
@@ -161,6 +163,8 @@ func read(client *http.Client, name, kind, arg, extra string) Entry {
 		return readCodex(client, name, arg)
 	case "antigravity":
 		return readAntigravity(client, name, arg)
+	case "agy":
+		return readAgy(name, arg)
 	default:
 		return spendEntry(name, extra)
 	}

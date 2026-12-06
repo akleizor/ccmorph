@@ -23,6 +23,8 @@ import (
 	"strings"
 	"syscall"
 	"time"
+
+	"github.com/akleizor/ccmorph/util"
 )
 
 // Model is one row of `agy models` in the listing's own shape: the id a
@@ -79,33 +81,6 @@ func (s *Server) authorized(r *http.Request) bool {
 	return strings.TrimPrefix(r.Header.Get("Authorization"), "Bearer ") == s.Key
 }
 
-// listModels runs `agy models` and reads its tab-separated rows. The CLI prints
-// a progress line first; every line without an id separator is skipped.
-func listModels(ctx context.Context, agy string) ([]Model, error) {
-	out, err := exec.CommandContext(ctx, agy, "models").Output()
-	if err != nil {
-		return nil, err
-	}
-	return parseModels(out), nil
-}
-
-func parseModels(out []byte) []Model {
-	var models []Model
-	for _, line := range strings.Split(string(out), "\n") {
-		line = strings.TrimSpace(line)
-		if line == "" {
-			continue
-		}
-		id, name, ok := strings.Cut(line, "\t")
-		id = strings.TrimSpace(id)
-		if !ok || id == "" {
-			continue
-		}
-		models = append(models, Model{ID: id, Object: "model", DisplayName: strings.TrimSpace(name)})
-	}
-	return models
-}
-
 func (s *Server) models(w http.ResponseWriter, r *http.Request) {
 	if !s.authorized(r) {
 		writeError(w, http.StatusUnauthorized, "auth", "invalid API key")
@@ -113,12 +88,16 @@ func (s *Server) models(w http.ResponseWriter, r *http.Request) {
 	}
 	ctx, cancel := context.WithTimeout(r.Context(), 60*time.Second)
 	defer cancel()
-	models, err := listModels(ctx, s.Agy)
+	list, err := util.AgyModels(ctx, s.Agy)
 	if err != nil {
 		writeError(w, http.StatusBadGateway, "api_error", "agy models failed: "+err.Error())
 		return
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"data": models, "has_more": false})
+	rows := make([]Model, 0, len(list))
+	for _, m := range list {
+		rows = append(rows, Model{ID: m.ID, Object: "model", DisplayName: m.Name})
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"data": rows, "has_more": false})
 }
 
 // messagesRequest is the part of an Anthropic request this adapter reads.
