@@ -128,50 +128,62 @@ func agyReading(out []byte, models []util.AgyModel) ([]Window, error) {
 }
 
 // groupWindows turns a plan's pools into windows, shared by the CLI's usage
-// reply and Antigravity's own quota summary. Ids are the router's lengths —
-// "7d" for the weekly window, "5h" for the five-hour one — and each window
-// carries the ids its group covers, as a pool reports one fraction for every
-// model that draws on it.
+// reply and Antigravity's own quota summary. A pool whose models do not
+// resolve cannot be paced: its windows are left out, never emitted with an
+// empty list (which means every model).
 func groupWindows(groups []agyGroup, models []util.AgyModel) ([]Window, error) {
 	var ws []Window
 	for _, g := range groups {
-		// A pool whose models do not resolve cannot be paced: its windows are
-		// left out, never emitted with an empty list (which means every model).
-		covered, ok := agyGroupModels(g, models)
-		if !ok {
+		covered, err := agyGroupModels(g, models)
+		if err != nil {
 			continue
 		}
-		for _, b := range g.Buckets {
-			var id string
-			switch b.Window {
-			case "weekly":
-				id = "7d"
-			case "5h":
-				id = "5h"
-			default:
-				continue
-			}
-			if b.RemainingFraction == nil {
-				continue
-			}
-			// The label names the pool by its first model's family ("7d claude"),
-			// so the 8-column label leaves room for the bar, the percent and the
-			// reset.
-			label := id
-			if len(covered) > 0 {
-				if family, _, _ := strings.Cut(covered[0], "-"); family != "" {
-					label += " " + family
-				}
-			}
-			used := 1 - *b.RemainingFraction
-			w := Window{ID: id, Label: label, Used: &used, Models: covered}
-			// A zero reset is the CLI's "no reset in play": no window to pace.
-			if at := epoch(b.ResetTime); at != nil && *at > 0 {
-				w.ResetsAt = at
-			}
-			ws = append(ws, w)
-		}
+		ws = append(ws, agyGroupWindows(g, covered)...)
 	}
+	return planWindows(ws)
+}
+
+// agyGroupWindows turns one resolved pool's buckets into windows. Ids are the
+// router's lengths — "7d" for the weekly window, "5h" for the five-hour one —
+// and each window carries the ids its group covers, as a pool reports one
+// fraction for every model that draws on it. covered is that pool's resolved
+// ids, never empty.
+func agyGroupWindows(g agyGroup, covered []string) []Window {
+	var ws []Window
+	for _, b := range g.Buckets {
+		var id string
+		switch b.Window {
+		case "weekly":
+			id = "7d"
+		case "5h":
+			id = "5h"
+		default:
+			continue
+		}
+		if b.RemainingFraction == nil {
+			continue
+		}
+		// The label names the pool by its first model's family ("7d claude"),
+		// so the 8-column label leaves room for the bar, the percent and the
+		// reset.
+		label := id
+		if family, _, _ := strings.Cut(covered[0], "-"); family != "" {
+			label += " " + family
+		}
+		used := 1 - *b.RemainingFraction
+		w := Window{ID: id, Label: label, Used: &used, Models: covered}
+		// A zero reset is the CLI's "no reset in play": no window to pace.
+		if at := epoch(b.ResetTime); at != nil && *at > 0 {
+			w.ResetsAt = at
+		}
+		ws = append(ws, w)
+	}
+	return ws
+}
+
+// planWindows ends one reply's mapping: pools that produced no window carry
+// nothing the router can pace, which is an error, never an empty answer.
+func planWindows(ws []Window) ([]Window, error) {
 	if len(ws) == 0 {
 		return nil, errors.New("the plan carried no window")
 	}
@@ -181,16 +193,29 @@ func groupWindows(groups []agyGroup, models []util.AgyModel) ([]Window, error) {
 // modelMarker introduces the models a plan pool covers in its description.
 const modelMarker = "Models within this group:"
 
+// The reasons a pool's models cannot resolve, named once so both readers of a
+// group's marker — the CLI's listing, which skips such a pool, and the quota
+// summary, whose read fails naming it — answer from one judgement and neither
+// can invent a third: above all not "every model", which an empty id list
+// would mean.
+var (
+	errPoolNamesNoModel = errors.New("names no model")
+	errPoolMatchesNone  = errors.New("matches no served model")
+)
+
 // agyGroupModels names the model ids a pool covers ("Models within this group:
-// Gemini 4 Carbon, …"). The catalogue's display names carry the effort suffix,
-// so a bare listed name covers its suffixed variants and nothing else: "Gemini
-// 4 Carbon" must not take "Gemini 4 Carbon Mini". A pool that names models but
-// matches none is an error, never an empty list — an empty list means every
-// model to the router, and that would pace one pool on another's quota.
-func agyGroupModels(g agyGroup, models []util.AgyModel) ([]string, bool) {
+// Gemini 4 Carbon, …"), or why it cannot: a missing marker names no model.
+// With the marker present, a pool with no catalogue match (including an
+// empty list) matches no served model. The
+// catalogue's display names carry the effort suffix, so a bare listed name
+// covers its suffixed variants and nothing else: "Gemini 4 Carbon" must not
+// take "Gemini 4 Carbon Mini". The answer is never an empty list — an empty
+// list means every model to the router, and that would pace one pool on
+// another's quota.
+func agyGroupModels(g agyGroup, models []util.AgyModel) ([]string, error) {
 	_, list, ok := strings.Cut(g.Description, modelMarker)
 	if !ok {
-		return nil, true
+		return nil, errPoolNamesNoModel
 	}
 	var names []string
 	for _, n := range strings.Split(list, ",") {
@@ -208,8 +233,8 @@ func agyGroupModels(g agyGroup, models []util.AgyModel) ([]string, bool) {
 		}
 	}
 	if len(ids) == 0 {
-		return nil, false
+		return nil, errPoolMatchesNone
 	}
 	sort.Strings(ids)
-	return ids, true
+	return ids, nil
 }

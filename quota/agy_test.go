@@ -1,8 +1,11 @@
 package quota
 
 import (
+	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"testing"
 	"time"
 
@@ -134,22 +137,131 @@ func TestAgySkipsAPoolItCannotAttribute(t *testing.T) {
 	}
 }
 
+type agyMarkerShape struct {
+	name         string
+	descriptions []string   // one pool per entry, each with a weekly bucket
+	want         [][]string // exact models per window, or nil if no pool resolves
+}
+
+func agyMarkerShapes() []agyMarkerShape {
+	return []agyMarkerShape{
+		{"marker-maps",
+			[]string{"Models within this group: Claude Opus 5.5"},
+			[][]string{{"claude-opus-5-5-high"}}},
+		{"marker-absent",
+			[]string{"Shared across the plan, whatever it serves"},
+			nil},
+		{"marker-blank-list", []string{"Models within this group: , "}, nil},
+		{"markerless-beside-marker",
+			[]string{"Shared across the plan, whatever it serves",
+				"Models within this group: Gemini 4 Neon, Gemini 4 Carbon"},
+			[][]string{{"gemini-4-carbon-high", "gemini-4-carbon-low", "gemini-4-neon-high"}}},
+	}
+}
+
+func TestAgyMarkerShapesPinTheWindows(t *testing.T) {
+	models := util.ParseAgyModels([]byte(agyModelsReply))
+	for _, c := range agyMarkerShapes() {
+		t.Run(c.name, func(t *testing.T) {
+			const reset = "2026-12-12T21:47:33Z"
+			usage := `{"status":"SUCCESS","command":{"data":{"groups":[`
+			for i, d := range c.descriptions {
+				if i > 0 {
+					usage += ","
+				}
+				usage += `{"name":"pool ` + fmt.Sprint(i) + `","description":"` + d +
+					`","buckets":[{"name":"Weekly Limit Remaining","window":"weekly",` +
+					`"remaining_fraction":0.5,"reset_time":"` + reset + `"}]}`
+			}
+			usage += `]}}}`
+			ws, err := agyReading([]byte(usage), models)
+			assertAgyMarkerWindows(t, ws, err, c.want)
+		})
+	}
+}
+
+func assertAgyMarkerWindows(t *testing.T, ws []Window, err error, want [][]string) {
+	t.Helper()
+	if want == nil {
+		if err == nil || err.Error() != "the plan carried no window" || len(ws) != 0 {
+			t.Fatalf("a pool that names no model must carry no window: ws=%+v err=%v", ws, err)
+		}
+		return
+	}
+	if err != nil {
+		t.Fatalf("read: %v", err)
+	}
+	if len(ws) != len(want) {
+		t.Fatalf("windows = %+v, want %d", ws, len(want))
+	}
+	for i, w := range ws {
+		if len(w.Models) == 0 {
+			t.Fatalf("window %d carries no model, which the router reads as every model: %+v", i, w)
+		}
+		if !slices.Equal(w.Models, want[i]) {
+			t.Fatalf("window %d models = %v, want %v", i, w.Models, want[i])
+		}
+	}
+}
+
+func TestGroupWindowsMarkerShapes(t *testing.T) {
+	models := util.ParseAgyModels([]byte(agyModelsReply))
+	for _, c := range agyMarkerShapes() {
+		t.Run(c.name, func(t *testing.T) {
+			remaining := 0.5
+			var groups []agyGroup
+			for _, d := range c.descriptions {
+				groups = append(groups, agyGroup{Description: d, Buckets: []agyBucket{{Window: "weekly", RemainingFraction: &remaining}}})
+			}
+			ws, err := groupWindows(groups, models)
+			assertAgyMarkerWindows(t, ws, err, c.want)
+		})
+	}
+}
+
 // TestAgyGroupModelsMatchesOnlyEffortSuffixedIds: a listed name covers its
 // "(Low)"/"(High)" variants and not a longer name that starts the same way;
-// a pool that matches nothing is an error, never "every model".
+// a pool that matches nothing, or carries no marker at all, names no models
+// it could pace — an error, never "every model".
 func TestAgyGroupModelsMatchesOnlyEffortSuffixedIds(t *testing.T) {
 	models := util.ParseAgyModels([]byte(agyModelsReply + "gemini-4-carbon-mini\tGemini 4 Carbon Mini\n"))
-	got, ok := agyGroupModels(agyGroup{Name: "Gemini Models", Description: "Models within this group: Gemini 4 Carbon, Gemini 4 Hydrogen"}, models)
-	if !ok {
-		t.Fatal("a pool with matching ids must resolve")
+	got, err := agyGroupModels(agyGroup{Name: "Gemini Models", Description: "Models within this group: Gemini 4 Carbon, Gemini 4 Hydrogen"}, models)
+	if err != nil {
+		t.Fatalf("a pool with matching ids must resolve: %v", err)
 	}
 	if len(got) != 2 || got[0] != "gemini-4-carbon-high" || got[1] != "gemini-4-carbon-low" {
 		t.Fatalf("group models = %v", got)
 	}
-	if _, ok := agyGroupModels(agyGroup{Name: "Ghost", Description: "Models within this group: Nothing Here"}, models); ok {
-		t.Fatal("an unmatched pool must not resolve")
+	if _, err := agyGroupModels(agyGroup{Name: "Ghost", Description: "Models within this group: Nothing Here"}, models); !errors.Is(err, errPoolMatchesNone) {
+		t.Fatalf("an unmatched pool must not resolve: %v", err)
 	}
-	if got, ok := agyGroupModels(agyGroup{Name: "All", Description: "no model line"}, models); !ok || got != nil {
-		t.Fatalf("a description without the model line covers no particular model: %v %v", got, ok)
+	for _, c := range []struct {
+		description string
+		wantErr     error
+	}{
+		{"no model line", errPoolNamesNoModel},
+		{"Models within this group: , ", errPoolMatchesNone},
+	} {
+		if got, err := agyGroupModels(agyGroup{Description: c.description}, models); !errors.Is(err, c.wantErr) || got != nil {
+			t.Errorf("description %q: models = %v, error = %v; want no models and %v", c.description, got, err, c.wantErr)
+		}
+	}
+}
+
+func TestAntigravityBlankMarkerMatchesNoServedModel(t *testing.T) {
+	models := util.ParseAgyModels([]byte(agyModelsReply))
+	for _, c := range []struct{ name, list string }{
+		{"empty", ""},
+		{"whitespace", "   "},
+		{"commas", " , "},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			body := fmt.Appendf(nil, `{"groups":[{"displayName":"Blank pool","description":%q,"buckets":[{"window":"weekly","remainingFraction":0.5}]}]}`, "Models within this group:"+c.list)
+			ws, err := antigravitySummaryReading(body, models)
+			const want = `the plan's "Blank pool" pool matches no served model`
+			if len(ws) != 0 || !errors.Is(err, errPoolMatchesNone) || err.Error() != want {
+				t.Fatalf("windows = %+v, error = %v; want no windows and %q", ws, err, want)
+			}
+		})
 	}
 }

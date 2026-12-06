@@ -6,7 +6,6 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
-	"strings"
 
 	"github.com/akleizor/ccmorph/util"
 )
@@ -131,10 +130,11 @@ func antigravityCatalogue(models map[string]antigravityModel) []util.AgyModel {
 
 // antigravitySummaryReading maps the plan's quota summary into windows through
 // the same pool mapping the Antigravity CLI's reply uses: each group names its
-// models by display name and reports a weekly and a five-hour window. A pool
-// that names no model, or names one the served list does not have, is an
-// error rather than a window over every model: an empty list means the router
-// paces the whole profile on one pool.
+// models by display name and reports a weekly and a five-hour window. The
+// reply describes one plan, so a pool that names no model, or names one the
+// served list does not have, fails the read with the shared judgement's own
+// reason rather than becoming a window over every model: an empty list means
+// the router paces the whole profile on one pool.
 func antigravitySummaryReading(body []byte, models []util.AgyModel) ([]Window, error) {
 	var s struct {
 		Groups []struct {
@@ -150,20 +150,21 @@ func antigravitySummaryReading(body []byte, models []util.AgyModel) ([]Window, e
 	if json.Unmarshal(body, &s) != nil {
 		return nil, errors.New("unreadable quota summary")
 	}
-	groups := make([]agyGroup, 0, len(s.Groups))
+	var ws []Window
 	for _, g := range s.Groups {
 		buckets := make([]agyBucket, 0, len(g.Buckets))
 		for _, b := range g.Buckets {
 			buckets = append(buckets, agyBucket{Window: b.Window, RemainingFraction: b.RemainingFraction, ResetTime: b.ResetTime})
 		}
 		group := agyGroup{Name: g.DisplayName, Description: g.Description, Buckets: buckets}
-		if !strings.Contains(group.Description, modelMarker) {
-			return nil, fmt.Errorf("the plan's %q pool names no model", group.Name)
+		// One resolution per pool, from the same judgement the CLI's listing
+		// asks, so the two readers cannot give one plan two answers about its
+		// marker; what the listing skips here the read fails naming.
+		covered, err := agyGroupModels(group, models)
+		if err != nil {
+			return nil, fmt.Errorf("the plan's %q pool %w", group.Name, err)
 		}
-		if _, ok := agyGroupModels(group, models); !ok {
-			return nil, fmt.Errorf("the plan's %q pool matches no served model", group.Name)
-		}
-		groups = append(groups, group)
+		ws = append(ws, agyGroupWindows(group, covered)...)
 	}
-	return groupWindows(groups, models)
+	return planWindows(ws)
 }
