@@ -26,41 +26,60 @@ func TestPriceJSON(t *testing.T) {
 }
 
 func TestPriceEmptyCache(t *testing.T) {
-	const hint = "Run a `provider` profile with `ccmorph run PROFILE`; its launch refreshes this cache in the background."
+	// #1219: the hint names a real invocation, and a run that supplies no
+	// price exits nonzero so a script sees the miss without parsing prose.
+	const hint = "Start a browser or device sign-in profile with ccmorph run <profile> to populate the price cache."
+	// The encoder HTML-escapes angle brackets, as it always has: the JSON
+	// shape is unchanged; only the hint's words are.
+	const escapedHint = "Start a browser or device sign-in profile with ccmorph run \\u003cprofile\\u003e to populate the price cache."
 	for _, tc := range []struct {
 		name  string
 		cache string
 		args  []string
 		json  bool
 		want  string
+		wantR int
 	}{
 		{
 			name: "missing cache plain",
 			want: "No cached model prices. " + hint + "\n" +
 				"claude-sonnet-4-5  no cached price\nnosuchmodel  no cached price\n",
+			wantR: 1,
 		},
 		{
 			name:  "empty cache plain",
 			cache: `{"host":"owned:any","fetched":0,"models":{}}`,
 			want: "No cached model prices. " + hint + "\n" +
 				"claude-sonnet-4-5  no cached price\nnosuchmodel  no cached price\n",
+			wantR: 1,
 		},
+		// JSON keeps both current shapes; the empty-cache answer supplied no
+		// price, so it is nonzero like the text.
 		{
-			name: "missing cache json",
-			json: true,
-			want: "{\"cache\":\"empty\",\"hint\":\"" + hint + "\",\"prices\":{}}\n",
+			name:  "missing cache json",
+			json:  true,
+			want:  "{\"cache\":\"empty\",\"hint\":\"" + escapedHint + "\",\"prices\":{}}\n",
+			wantR: 1,
 		},
 		{
 			name:  "empty cache json",
 			cache: `{"host":"owned:any","fetched":0,"models":{}}`,
 			json:  true,
-			want:  "{\"cache\":\"empty\",\"hint\":\"" + hint + "\",\"prices\":{}}\n",
+			want:  "{\"cache\":\"empty\",\"hint\":\"" + escapedHint + "\",\"prices\":{}}\n",
+			wantR: 1,
 		},
 		{
-			name:  "populated cache miss remains unpriced",
+			name:  "populated cache miss names the next step and is nonzero",
 			cache: `{"host":"owned:any","fetched":0,"models":{"priced":{"input":0.1,"output":0.2}}}`,
 			args:  []string{"price", "missing"},
-			want:  "missing  unpriced\n",
+			want:  "missing  unpriced\nNo requested model has a cached price. " + hint + "\n",
+			wantR: 1,
+		},
+		{
+			name:  "any priced model among misses is still zero",
+			cache: `{"host":"owned:any","fetched":0,"models":{"priced":{"input":0.1,"output":0.2}}}`,
+			args:  []string{"price", "missing", "priced"},
+			want:  "missing  unpriced\npriced  $0.1/$0.2 per 1M tokens\n",
 		},
 		{
 			name:  "zero price remains priced",
@@ -89,8 +108,8 @@ func TestPriceEmptyCache(t *testing.T) {
 				args = append(args, "--json")
 			}
 			out, rc := captureStdout(t, func() int { return (&launcher{}).verb(args) })
-			if rc != 0 || out != tc.want {
-				t.Fatalf("rc %d, output %q; want %q", rc, out, tc.want)
+			if rc != tc.wantR || out != tc.want {
+				t.Fatalf("rc %d, output %q; want rc %d %q", rc, out, tc.wantR, tc.want)
 			}
 		})
 	}

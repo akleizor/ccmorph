@@ -75,6 +75,11 @@ func Main(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 	verb := "status"
 	if len(args) > 0 {
 		verb, args = args[0], args[1:]
+	} else {
+		// The bare verb silently means status; the screen that answers it
+		// should say what else it can do instead of printing one table as if
+		// that were the whole command (#1219).
+		fmt.Fprintln(stdout, "usage: "+Usage)
 	}
 	switch verb {
 	case "on", "off":
@@ -187,6 +192,9 @@ func status(stdout, stderr io.Writer) int {
 	ps, notes := Profiles(c, false, false, nil)
 	now := nowSec()
 	if len(ps) > 0 {
+		// The README promises status shows each profile's standing; the table
+		// says so in the two words it actually prints (#1219).
+		fmt.Fprintln(stdout, "Profile standing (class and pace):")
 		fmt.Fprintf(stdout, "  %-12s %-12s %s\n", "profile", "class", "pace")
 	}
 	notPacedRow, awaitingRow := false, false

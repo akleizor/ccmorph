@@ -396,8 +396,13 @@ func TestHelpOverviewCarriesTheSynopsisOfEveryCommand(t *testing.T) {
 	shortW, allW := helpPage(t, "", 80), helpPage(t, "all", 80)
 	// The short page's everyday set, named here so a row dropped from the
 	// short page fails this test rather than hiding in the all-page match.
+	// #1219: hop's peers joined the everyday set — profile, because the
+	// README and the status line lead with /ccmorph:profile and --help listed
+	// hop alone; router, because the README's Highlights promise a command
+	// the default index never named.
 	everyday := map[string]bool{"run": true, "hop": true, "add": true, "list": true,
-		"quota": true, "use": true, "config": true, "inspect": true, "doctor": true}
+		"quota": true, "use": true, "config": true, "inspect": true, "doctor": true,
+		"profile": true, "router": true}
 	for _, topic := range realVerbs {
 		switch {
 		case topic == "help" || topic == "version":

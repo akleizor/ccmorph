@@ -104,7 +104,11 @@ func (l *launcher) verb(args []string) int {
 	return 2
 }
 
-const priceCacheHint = "Run a `provider` profile with `ccmorph run PROFILE`; its launch refreshes this cache in the background."
+// priceCacheHint is the one next step price prints when it could supply no
+// price: it names a real invocation, never a word in backticks that reads as
+// a command without being one (#1219). A provider profile is a browser or
+// device sign-in through the translator; launching one fills this cache.
+const priceCacheHint = "Start a browser or device sign-in profile with ccmorph run <profile> to populate the price cache."
 
 func (l *launcher) price(args []string) int {
 	models := make([]string, 0, len(args))
@@ -144,10 +148,16 @@ func (l *launcher) price(args []string) int {
 				fmt.Printf("%s  no cached price\n", model)
 			}
 		}
-		return 0
+		// No price was supplied: the caller's request went unanswered, and a
+		// script must see that without parsing prose (#1219).
+		return 1
 	}
+	matched := false
 	for _, model := range models {
 		input, output, ok := book.Lookup(model)
+		if ok {
+			matched = true
+		}
 		if asJSON {
 			if ok {
 				prices[model] = listPrice{input, output}
@@ -158,11 +168,19 @@ func (l *launcher) price(args []string) int {
 			fmt.Printf("%s  unpriced\n", model)
 		}
 	}
+	if !matched && !asJSON {
+		// A warm cache that prices none of the request is still no answer:
+		// print the same real next step the empty cache prints.
+		fmt.Printf("No requested model has a cached price. %s\n", priceCacheHint)
+	}
 	if asJSON {
 		if err := json.NewEncoder(os.Stdout).Encode(prices); err != nil {
 			l.err(err.Error())
 			return 1
 		}
+	}
+	if !matched {
+		return 1
 	}
 	return 0
 }

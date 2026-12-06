@@ -125,10 +125,17 @@ func TestMainOnOffAndStatusStillAct(t *testing.T) {
 	for _, c := range []struct {
 		args []string
 		want string
-	}{{[]string{"on"}, "Router on."}, {[]string{"status"}, "Router on ("}, {[]string{"off"}, "Router off."}, {nil, "Router off ("}} {
+	}{{[]string{"on"}, "Router on."}, {[]string{"status"}, "Router on ("}, {[]string{"off"}, "Router off."},
+		// #1219: the bare verb silently meant status and printed one table as
+		// if that were the whole command; it now leads with its usage line and
+		// the standing table, while explicit status keeps its old lead.
+		{nil, "usage: " + Usage + "\nRouter off ("}} {
 		var out bytes.Buffer
 		if code := Main(c.args, strings.NewReader(""), &out, io.Discard); code != 0 || !strings.HasPrefix(out.String(), c.want) {
 			t.Fatalf("%q: exit %d, stdout %q", c.args, code, out.String())
+		}
+		if len(c.args) == 0 && !strings.Contains(out.String(), "Profile standing (class and pace):") {
+			t.Fatalf("bare router must name the table it prints: %q", out.String())
 		}
 	}
 }

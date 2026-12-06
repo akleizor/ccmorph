@@ -932,27 +932,27 @@ func (l *launcher) usageAt(topic string, width int) int {
 		help("ccmorph run <profile>", "Use a profile for this session")
 		help("ccmorph run -i", "Choose a profile interactively")
 		help(usageLine("hop"), "Switch a running session, from inside Claude; without a profile it names the choices")
+		help(usageLine("profile"), "Name the profile the session runs on, from inside Claude")
+		help(usageLine("doctor"), "Check claude, sign-in and endpoint: start here when something fails")
 		head("Profiles:")
 		help(usageLine("add"), "Add a profile: sign in with an account or token, or add an API key")
 		help(usageLine("list"), "See profiles and the default")
 		help(usageLine("quota"), "Plan usage and spend of every profile")
 		help(usageLine("use"), "Set the default without launching; no argument shows the current default")
 		help(usageLine("config"), "Change model, effort, or connection")
+		help(usageLine("router"), "Spread subagents across profiles; off by default")
 		head("Troubleshooting:")
 		help(usageLine("inspect"), "Show effective settings and masking; no secrets")
-		help(usageLine("doctor"), "Check why a profile is not working")
 		if all {
 			head("More commands:")
 			help(usageLine("models"), "List models from an API-key endpoint")
 			help(usageLine("price"), "Read cached model list prices")
 			help(usageLine("check"), "Ask one model one token: does it answer now?")
-			help(usageLine("router"), "Spread subagents across profiles; off by default")
 			help(usageLine("get"), "Read one profile field, or all as JSON")
 			help(usageLine("set"), "Save a default; omit value to choose")
 			help(usageLine("login"), "Sign in again: a Claude account in its browser, a provider account in its own, or re-allow a refused API key")
 			help(usageLine("mv"), "Rename a profile")
 			help(usageLine("rm"), "Delete a profile and its private sign-in state")
-			help(usageLine("profile"), "Name the profile a session runs on")
 			help(usageLine("cred"), "Print a stored secret (sensitive)")
 			help(usageLine("update"), "Update to the latest version, or to a branch or tag")
 			help(usageLine("uninstall"), "Remove the command; profiles stay")
@@ -1095,12 +1095,24 @@ its own credential. Each route is asked at most once.
 Exit 0 when it answers, 1 when it refuses, 2 for a usage error.
 --json prints {"ok","route","status","ms","note"}; note is the upstream's
 own reason, empty when it answers. No secret is ever printed.`},
-	"list": {"ccmorph list", "List saved profiles. * marks the default used by ccmorph run; private marks one whose history is deleted when the session ends."},
-	"price": {"ccmorph price <model>... [--json]", `Read cached model list prices in US dollars per million tokens.
-A missing model in a populated cache is unpriced; --json omits it. The cache is never fetched.
-An empty cache is reported explicitly. Run a provider profile with ccmorph run <profile> to refresh it.`},
+	"list": {"ccmorph list", `List saved profiles. * marks the default used by ccmorph run.
+private marks a profile whose session history is deleted when the session
+ends: the conf line private=1, a privacy setting, not a sign-in kind.
 
-	"quota": {"ccmorph quota [profile] [--json]", `Every profile in one view, grouped by kind: Claude accounts and tokens,
+Examples:
+  ccmorph list`},
+	"price": {"ccmorph price <model>... [--json]", `Read cached model list prices in US dollars per million tokens.
+A missing model in a populated cache is unpriced and exits nonzero; --json
+omits it. The cache is never fetched.
+An empty cache is reported explicitly. The cache comes from provider profiles:
+a provider signs in to a gateway through its browser or device sign-in, and
+launching one refreshes this cache in the background.
+
+Examples:
+  ccmorph price sonnet
+  ccmorph price claude-sonnet-4-5 gpt-5 --json`},
+
+	"quota": {"ccmorph quota [profile...] [--json]", `Every profile in one view, grouped by kind: Claude accounts and tokens,
 Codex subscriptions, budget accounts, and API key or provider profiles. Each
 plan window is a bar with the percent used and when it resets; a plan tier
 comes from the provider's own account data. Plan usage is read for Claude
@@ -1116,7 +1128,15 @@ from local receipts only and names ccmorph doctor. --json carries the same
 verdict as checked and, for the two error answers, gateway_probe_error with
 the status, reason and next step. --json prints the same data for tools. No
 inference, nothing billed.
-Omit the profile to list every profile.`},
+Receipts are the per-turn usage records ccmorph saves as each session ends;
+spend is summed from them, and the report names the receipts folder it reads.
+Name one or more profiles to read just those, in the order given; omit them
+to read every profile.
+
+Examples:
+  ccmorph quota
+  ccmorph quota work personal
+  ccmorph quota --json`},
 	// The router page is an interpreted string, not a raw one: no backtick
 	// appears anywhere in this entry, so the path line visibly ends at
 	// router.json here exactly as it does on the page (GH-730).
@@ -1125,14 +1145,20 @@ Omit the profile to list every profile.`},
 		"each session gets a delegate tool and Agent hooks: free profiles first, then\n" +
 		"the subscription furthest behind its pace, then paid API keys; inside a\n" +
 		"profile, the cheapest model that fits the task's kind and tier.\n" +
-		"status lists each profile's class and pace, and a legend under the table\n" +
-		"defines both. dispatch \"<task>\" runs a task where the router picks; with\n" +
+		"status lists each profile's standing — class, the account type (free,\n" +
+		"subscription, budget, api), and pace, the allowance left against the time\n" +
+		"until the window resets — and a legend under the table defines both.\n" +
+		"dispatch \"<task>\" runs a task where the router picks; with\n" +
 		"--dry-run it only shows that pick, and names the route it reserved. report\n" +
 		"checks the last day's routes, shows each one's verdict, and lists the route\n" +
 		"ids accept takes. accept ID pass|fail records whether a run's effect held:\n" +
 		"a merged PR, a passing test. record it once that is known; a second accept\n" +
 		"replaces the first. --by SIGNAL names what vouches for it (merged, tests,\n" +
-		"a reviewer's name). Its settings live in:\n" +
+		"a reviewer's name).\n" +
+		"\nExamples:\n" +
+		"  ccmorph router status\n" +
+		"  ccmorph router dispatch \"summarize the changelog\" --dry-run\n" +
+		"\nIts settings live in:\n" +
 		"  ~/.config/ccmorph/router.json"},
 	"use": {"ccmorph use [profile|-i]", "Set the default without launching. No argument shows the current default."},
 	"inspect": {"ccmorph inspect [profile|-i]", `Show effective settings and their sources, never the stored credential.
@@ -1187,13 +1213,26 @@ from a missing profile is confirmed the same way.`},
   ! ccmorph hop <profile>
 The switch happens at once: hop ends this session and the relay resumes the
 conversation on the new profile, keeping its model and effort when that profile
-serves them. No exit is needed.
+serves them. No exit is needed. The relay is the ccmorph launcher that started
+this session: it holds the conversation and restarts it on another profile when
+hop asks, so only a session it started can be hopped.
 Without a profile it names the other profiles to choose from; hopping to the
 profile already running changes nothing.
-This command does not work from an unrelated terminal.`},
-	"profile": {"ccmorph profile", `Inside a running Claude session, type: ! ccmorph profile
+This command does not work from an unrelated terminal.
+
+Examples:
+  /ccmorph:hop work
+  ccmorph hop personal`},
+	"profile": {"ccmorph profile", `Inside a running Claude session, type one of:
+  /ccmorph:profile
+  ! ccmorph profile
 It prints the profile the session runs on. The status line names the same
-profile without a command, and a hop changes both.`},
+profile without a command, and a hop changes both.
+This command does not work from an unrelated terminal.
+
+Examples:
+  /ccmorph:profile
+  ! ccmorph profile`},
 	"cred": {"ccmorph cred [profile]", `Print the stored API key or token to stdout. This reveals a secret.
 Only profiles with a stored key or token are offered. Name one in scripts.`},
 	"update": {"ccmorph update [ref]", `Download the latest release and run its installer, which updates this install

@@ -120,7 +120,13 @@ def test_help_is_concise_truthful_and_read_only(tmp_path):
         assert 'ccmorph run <profile> --help' in page.stdout
     result = subprocess.run([cli, '--help'], env=env, capture_output=True,
                             text=True, timeout=HANG_TIMEOUT)
-    assert len(result.stdout.splitlines()) <= 28
+    # #1219 moved doctor, profile and router onto this page; their rows print
+    # each command's own synopsis, and doctor's and router's wrap to two
+    # lines, so the everyday index is 30 lines at most.
+    assert len(result.stdout.splitlines()) <= 30
+    assert 'ccmorph doctor' in result.stdout  # README's quick start leads with it
+    assert 'ccmorph profile' in result.stdout  # listed beside hop, its session peer
+    assert 'ccmorph router' in result.stdout  # opt-in, but on the map
     assert 'ccmorph run -i' in result.stdout
     assert 'ccmorph help <command>' in result.stdout
     for advanced in ('--filtered-json', '--allow-inference', 'oauth_token', 'ccmorph cred', 'ccmorph context',
@@ -209,18 +215,32 @@ def test_price_reads_cached_list_prices(tmp_path):
            'XDG_STATE_HOME': str(tmp_path / 'xdg'),
            'CCMORPH_LIB_DIR': str(ROOT / 'lib'), 'CCMORPH_STATE_DIR': str(tmp_path / 'config')}
     cli = str(ROOT / 'bin/ccmorph')
-    for args, expected in [
+    hint = ('Start a browser or device sign-in profile with ccmorph run <profile> '
+            'to populate the price cache.')
+    for args, expected, want_rc in [
         (['price', '--json', 'example-FP8', 'missing', 'free'],
-         {'example-FP8': {'input': 0.15, 'output': 0.6}, 'free': {'input': 0, 'output': 0}}),
-        (['price', 'missing', '--json'], {}),
+         {'example-FP8': {'input': 0.15, 'output': 0.6}, 'free': {'input': 0, 'output': 0}}, 0),
+        # #1219: a warm cache that prices none of the request supplied no
+        # price, so it exits nonzero even though the JSON stays machine-
+        # readable; any match still exits 0.
+        (['price', 'missing', '--json'], {}, 1),
+        (['price', 'missing', 'free', '--json'], {'free': {'input': 0, 'output': 0}}, 0),
     ]:
         result = subprocess.run([cli, *args], env=env, capture_output=True, text=True, timeout=HANG_TIMEOUT)
-        assert result.returncode == 0, result.stderr
+        assert result.returncode == want_rc, (args, result.stderr)
         assert json.loads(result.stdout) == expected
     result = subprocess.run([cli, 'price', 'example-FP8', 'missing'], env=env,
                             capture_output=True, text=True, timeout=HANG_TIMEOUT)
     assert result.returncode == 0, result.stderr
     assert result.stdout == 'example-FP8  $0.15/$0.6 per 1M tokens\nmissing  unpriced\n'
+    # Text with zero prices names a real next step: no word in backticks that
+    # fakes a command.
+    result = subprocess.run([cli, 'price', 'missing'], env=env,
+                            capture_output=True, text=True, timeout=HANG_TIMEOUT)
+    assert result.returncode == 1, result.stdout
+    assert 'missing  unpriced\n' in result.stdout
+    assert hint in result.stdout
+    assert '`' not in result.stdout, result.stdout
     for args in (['price'], ['price', '--json']):
         result = subprocess.run([cli, *args], env=env, capture_output=True, text=True, timeout=HANG_TIMEOUT)
         assert result.returncode == 2
@@ -232,7 +252,10 @@ def test_price_empty_cache_message_and_json(tmp_path):
            'XDG_STATE_HOME': str(tmp_path / 'xdg'),
            'CCMORPH_LIB_DIR': str(ROOT / 'lib'), 'CCMORPH_STATE_DIR': str(tmp_path / 'config')}
     cli = str(ROOT / 'bin/ccmorph')
-    hint = 'Run a `provider` profile with `ccmorph run PROFILE`; its launch refreshes this cache in the background.'
+    # #1219: the hint names a real invocation, never `provider` in backticks
+    # that reads as a command without being one; and no price means nonzero.
+    hint = ('Start a browser or device sign-in profile with ccmorph run <profile> '
+            'to populate the price cache.')
     (tmp_path / 'xdg' / 'ccmorph').mkdir(parents=True)
     for cache in (None, {'host': 'owned:any', 'fetched': 0, 'models': {}}):
         cache_path = tmp_path / 'xdg' / 'ccmorph' / 'prices-owned-any.json'
@@ -242,14 +265,14 @@ def test_price_empty_cache_message_and_json(tmp_path):
             cache_path.write_text(json.dumps(cache))
         result = subprocess.run([cli, 'price', 'claude-sonnet-4-5', 'nosuchmodel'], env=env,
                                 capture_output=True, text=True, timeout=HANG_TIMEOUT)
-        assert result.returncode == 0, result.stderr
+        assert result.returncode == 1, result.stdout
         assert result.stdout == (
             f'No cached model prices. {hint}\n'
             'claude-sonnet-4-5  no cached price\nnosuchmodel  no cached price\n'
         )
         result = subprocess.run([cli, 'price', '--json', 'claude-sonnet-4-5'], env=env,
                                 capture_output=True, text=True, timeout=HANG_TIMEOUT)
-        assert result.returncode == 0, result.stderr
+        assert result.returncode == 1, result.stdout
         assert json.loads(result.stdout) == {'cache': 'empty', 'hint': hint, 'prices': {}}
 
 

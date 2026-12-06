@@ -1943,7 +1943,11 @@ def test_router_on_off_and_status_still_act(box):
     off = box.run('router', 'off')
     assert off.returncode == 0, off.stderr
     assert json.loads((box.state / 'router.json').read_text())['enabled'] is False
-    assert box.run('router').stdout.startswith('Router off (')
+    # #1219: the bare verb silently meant status with no usage line; it now
+    # leads with usage and still prints the same status table after it.
+    bare = box.run('router')
+    assert bare.stdout.startswith(router_usage(box)), bare.stdout
+    assert 'Router off (' in bare.stdout and 'Profile standing (class and pace):' in bare.stdout, bare.stdout
 
 
 # --- status answers "should the router be ON for these profiles?" ------------
