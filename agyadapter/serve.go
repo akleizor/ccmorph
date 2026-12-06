@@ -33,8 +33,12 @@ func Serve(args []string) int {
 		return 1
 	}
 	fmt.Printf("PORT=%d\n", ln.Addr().(*net.TCPAddr).Port)
+	key := os.Getenv("CCMORPH_AGY_KEY")
+	// agy and the tools it runs must not inherit the bridge's key: one holder
+	// is enough, and the child process tree is not one.
+	_ = os.Unsetenv("CCMORPH_AGY_KEY")
 	var handlers sync.WaitGroup
-	inner := (&Server{Agy: *agy, Key: os.Getenv("CCMORPH_AGY_KEY")}).Handler()
+	inner := (&Server{Agy: *agy, Key: key}).Handler()
 	srv := &http.Server{Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		handlers.Add(1)
 		defer handlers.Done()

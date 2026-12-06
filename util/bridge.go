@@ -22,23 +22,18 @@ import (
 	"github.com/akleizor/ccmorph/util/proc"
 )
 
-// bridgeStart is `util bridge-start <profile> <cliproxyapi> <auth dir> <conf> <log>`:
+// bridgeStart is `util bridge-start <profile> <cliproxyapi> <auth dir> <log>`:
 // run a provider profile's bridge on a loopback port with a fresh inbound key
 // and print PID=, PORT=, KEY= and TMPDIR= once it serves. The bridge is left
 // running; bridge-stop retires it.
 func bridgeStart(args []string, _ io.Reader, out, errw io.Writer) int {
-	if len(args) != 4 && len(args) != 5 {
+	if len(args) != 4 {
 		return 2
 	}
-	profile, bin, authDir := args[0], args[1], args[2]
-	// A launcher from before the conf operand keeps naming four words: it
-	// outlives an update and re-execs this core by path, so the conf is
-	// derived from the auth directory it already holds.
-	logPath := args[3]
+	profile, bin, authDir, logPath := args[0], args[1], args[2], args[3]
+	// <root>/auth/<name> names <root>/<name>.conf, the layout run and login
+	// share: the bridge reads the route kind from that conf.
 	confPath := filepath.Join(filepath.Dir(filepath.Dir(authDir)), profile+".conf")
-	if len(args) == 5 {
-		confPath, logPath = args[3], args[4]
-	}
 	fail := func(msg string) int { fmt.Fprintln(errw, "ccmorph: "+msg); return 1 }
 	raw := make([]byte, 16)
 	if _, err := rand.Read(raw); err != nil {

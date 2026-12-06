@@ -21,6 +21,7 @@ import (
 	"net/http"
 	"os/exec"
 	"strings"
+	"syscall"
 	"time"
 )
 
@@ -243,9 +244,9 @@ func compactJSON(v any) string {
 	return string(out)
 }
 
-// maxPromptBytes is what agy can take as one argument. The kernel caps a single
-// argument at 128 KiB on Linux (and all of argv near 256 KiB on macOS), and a
-// long session resends its whole history every turn; past this the exec fails
+// maxPromptBytes is what agy can take as one argument: the kernel caps a single
+// argument at 128 KiB on Linux, and all of argv near 1 MiB on macOS. A long
+// session resends its whole history every turn, and past this the exec fails
 // with E2BIG, so the turn is refused in words the client can act on.
 const maxPromptBytes = 96 << 10
 
@@ -261,6 +262,12 @@ func runAgy(ctx context.Context, agy, model, prompt string) (Result, error) {
 		args = append(args, "--model", model)
 	}
 	cmd := exec.CommandContext(ctx, agy, args...)
+	// A cancelled turn takes agy's own tool processes with it, or they keep
+	// spending the profile's quota after bridge-stop; WaitDelay bounds the
+	// pipes a surviving grandchild could hold open.
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+	cmd.Cancel = func() error { return syscall.Kill(-cmd.Process.Pid, syscall.SIGTERM) }
+	cmd.WaitDelay = 5 * time.Second
 	var stderr bytes.Buffer
 	cmd.Stderr = &stderr
 	out, err := cmd.Output()
