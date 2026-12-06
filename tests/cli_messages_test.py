@@ -171,7 +171,7 @@ def test_help_is_concise_truthful_and_read_only(tmp_path):
     # One line names which profile kinds show plan usage (#270), so a token
     # profile's row is expected to explain rather than show windows.
     flat = ' '.join(result.stdout.split())
-    assert 'Plan usage is read for Claude account and Codex profiles' in flat
+    assert 'Plan usage is read for Claude account, Codex, Google AI and Antigravity CLI profiles' in flat
     assert 'a pasted Claude token cannot read it' in flat
     result = subprocess.run([cli, 'help', 'typo'], env=env, capture_output=True,
                             text=True, timeout=HANG_TIMEOUT)
