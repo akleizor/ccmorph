@@ -1180,7 +1180,8 @@ Shared conversation history is kept. This cannot be undone.
 This is always confirmed first, defaulting to No: a terminal answers
 the prompt, a pipe answers it with one line (printf 'y' | ...), and
 a stdin holding no answer removes nothing. Leftover private state
-from a missing profile is confirmed the same way.`},
+from a missing profile is confirmed the same way. Before removing leftover lock
+files, wait for sign-in to finish and for older ccmorph processes to exit.`},
 	"hop": {"ccmorph hop [profile]", `Inside a running Claude Code session, type one of:
   /ccmorph:hop <profile>
   ! ccmorph hop <profile>

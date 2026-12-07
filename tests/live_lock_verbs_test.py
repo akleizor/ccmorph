@@ -11,6 +11,8 @@ import os
 from pathlib import Path
 import subprocess
 
+import pytest
+
 from support import HANG_TIMEOUT
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -279,6 +281,82 @@ def test_rm_of_a_leftover_lock_alone_offers_and_takes_it(tmp_path):
     assert ".live-removal" not in again.stderr
 
 
+def test_list_and_rm_lock_only_leftovers_under_redirect_gh_1248(tmp_path, monkeypatch):
+    home, original = fresh_state(tmp_path, conf=True)
+    state = tmp_path / 'redirected'
+    locks = state / '.locks'
+    locks.mkdir(parents=True)
+    monkeypatch.setenv('MODEL_WINDOW_PROFILE_CONF', str(original / 'gw.conf'))
+    missing = run(home, state, 'rm absent', 'y\n')
+    assert missing.returncode == 1 and "no profile 'absent'" in missing.stderr
+    assert not list(locks.iterdir())
+    (state / 'Saved.conf').write_text('unparseable\n')
+    for name in ('pair.lock', 'pair.live', 'solo.lock', 'saved.lock', '.live-removal', 'pair.approve-1'):
+        p = locks / name
+        p.touch(mode=0o600)
+    (locks / 'link.lock').symlink_to(locks / 'solo.lock')
+    (locks / 'dir.lock').mkdir()
+    before = sorted(p.name for p in locks.iterdir())
+    listed = run(home, state, 'list')
+    assert listed.returncode == 0, listed.stderr
+    assert 'lock files without a saved profile: pair, solo —' in listed.stderr
+    assert 'pair' not in listed.stdout and 'solo' not in listed.stdout
+    assert sorted(p.name for p in locks.iterdir()) == before
+    for answer in ('n\n', ''):
+        result = run(home, state, 'rm pair', answer)
+        assert result.returncode == 1 and 'cancelled; nothing removed' in result.stderr
+        assert sorted(p.name for p in locks.iterdir()) == before
+    for name in ('pair', 'solo'):
+        result = run(home, state, f'rm {name}', 'y\n')
+        assert result.returncode == 0, result.stderr
+        assert str(locks / f'{name}.lock') in result.stderr
+        assert not (locks / f'{name}.lock').exists() and not (locks / f'{name}.live').exists()
+    assert (original / 'gw.conf').exists() and not (original / '.locks').exists()
+    assert (state / 'Saved.conf').read_text() == 'unparseable\n'
+    assert set(before) - {p.name for p in locks.iterdir()} == {'pair.lock', 'pair.live', 'solo.lock'}
+
+
+@pytest.mark.parametrize('appeared', ['profiles/gw/state', '.locks/gw.live'])
+def test_rm_lock_only_preserves_state_created_at_prompt_gh_1248(tmp_path, appeared):
+    home, state = fresh_state(tmp_path)
+    lock = state / '.locks/gw.lock'
+    lock.parent.mkdir()
+    lock.touch(mode=0o600)
+    core = ROOT / 'libexec/ccmorph-core'
+    env = {'HOME': str(home), 'CCMORPH_STATE_DIR': str(state),
+           '_CCMORPH_LIBEXEC_DIR': str(core.parent)}
+    with subprocess.Popen([str(core), 'cli', 'rm', 'gw'], env=env, text=True,
+                          stdin=subprocess.PIPE, stderr=subprocess.PIPE) as rm:
+        while True:
+            line = rm.stderr.readline()
+            assert line, 'rm exited without offering the lock'
+            if line.startswith('Wait for sign-ins'):
+                break
+        canary = state / appeared
+        canary.parent.mkdir(exist_ok=True)
+        canary.write_text('new state')
+        _, err = rm.communicate('y\n', timeout=HANG_TIMEOUT)
+        assert rm.returncode == 1 and 'state appeared' in err
+    assert canary.read_text() == 'new state' and lock.exists()
+
+
+def test_rm_lock_only_refuses_busy_writer_and_live_holder_gh_1248(tmp_path):
+    home, state = fresh_state(tmp_path)
+    with shared_holder(state) as live:
+        lock = state / '.locks/gw.lock'
+        lock.touch(mode=0o600)
+        with lock.open('a') as writer:
+            fcntl.flock(writer, fcntl.LOCK_EX)
+            result = run(home, state, 'rm gw', 'y\n')
+            assert result.returncode == 1 and 'writer for' in result.stderr and 'busy' in result.stderr
+            assert 'Remove these leftovers?' not in result.stderr
+        result = run(home, state, 'rm gw', 'y\n')
+        assert result.returncode == 1 and 'still holds it' in result.stderr
+        assert os.stat(live.name).st_ino == os.fstat(live.fileno()).st_ino and lock.exists()
+    assert run(home, state, 'rm gw', 'y\n').returncode == 0
+    assert not lock.exists() and not Path(live.name).exists()
+
+
 def test_rm_of_a_leftover_dangling_live_link_offers_and_takes_it(tmp_path):
     # A link naming nothing lexists, so the offer names it; rm must then
     # take it, or the same leftover is offered on every run (GH-837).
@@ -343,9 +421,9 @@ func main() {
 def test_two_rm_runs_and_a_launch_never_detach_the_live_lock(tmp_path):
     """GH-837 merge gate (d7c78c0), kept as its test. A first `rm` is stopped
     by strace after its O_NOFOLLOW open saw the link at .locks/p.live and before
-    its unlink; a second `rm` runs to the end; a launch then takes the live
-    lock; the first `rm` finishes. The launch must still hold the file the path
-    names. strace pins the interleaving, so the test needs it (Linux)."""
+    its unlink; a second `rm` must refuse the busy writer without detaching
+    the link. Once the first `rm` finishes, a launch takes the replacement live
+    lock, which a further `rm` must not detach. strace pins the interleaving."""
     import shutil
     import pytest
     if not shutil.which("strace") or not shutil.which("go"):
@@ -383,12 +461,15 @@ def test_two_rm_runs_and_a_launch_never_detach_the_live_lock(tmp_path):
             assert first.wait(timeout=HANG_TIMEOUT) == 0 and not os.path.lexists(lock)
             return
         second = subprocess.run(rm, env=env, input="y\n", capture_output=True, text=True, timeout=HANG_TIMEOUT)
-        assert second.returncode == 0 or ("no profile" in second.stderr and not os.path.lexists(lock)), second.stderr
+        assert second.returncode == 1 and 'writer for' in second.stderr and 'busy' in second.stderr
+        assert lock.is_symlink()
+        first.communicate(timeout=HANG_TIMEOUT)
+        assert first.returncode == 0 and not os.path.lexists(lock)
         with subprocess.Popen([str(holder), str(profiles)], stdin=subprocess.PIPE,
                               stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True) as launch:
             assert launch.stdout.readline().strip() == "held"
-            first.communicate(timeout=HANG_TIMEOUT)
-            assert first.returncode == 0
+            third = subprocess.run(rm, env=env, input="y\n", capture_output=True, text=True, timeout=HANG_TIMEOUT)
+            assert third.returncode == 1 and 'still holds it' in third.stderr
             _, err = launch.communicate(input="\n", timeout=HANG_TIMEOUT)
             assert launch.returncode == 0, err
     assert target.exists()

@@ -684,9 +684,6 @@ def test_run_without_claude_names_the_problem_and_the_path_it_searched(tmp_path)
     assert 'command not found' not in result.stderr, result.stderr
 
 
-# #1248 (findings 10, 14): `models` against a dead endpoint named the failure
-# but never the command that checks the profile, and run's help never said a
-# native passthrough is a full launch. Both lines are pinned here.
 def test_models_failure_names_the_doctor_command_for_the_actual_profile_gh_1248():
     with tempfile.TemporaryDirectory() as tmp:
         home = Path(tmp)

@@ -7,6 +7,7 @@ import (
 	"os"
 	"os/exec"
 	"os/signal"
+	"path/filepath"
 	"sort"
 	"strconv"
 	"strings"
@@ -57,6 +58,12 @@ func windowRun(args []string, stdout, stderr io.Writer) (int, error) {
 		}
 	case len(args) >= 3 && args[0] == "--locked":
 		return runLocked(args, stderr)
+	case len(args) >= 4 && args[0] == "--locked-rm":
+		switch args[1] {
+		case "profile", "existing", "temporary":
+			return runLockedMode(args[1:], stderr, args[1])
+		}
+		return 0, errors.New("invalid removal lock mode")
 	case (len(args) == 3 || len(args) == 4) && args[0] == "--context":
 		profile, model := args[1], args[2]
 		if len(args) == 3 {
@@ -154,6 +161,35 @@ func splitLockKey(key string) []string {
 // runLocked holds every named profile's lock while it runs a command, which
 // gets CCMORPH_PROFILE_LOCK_HELD so its own writers do not deadlock.
 func runLocked(args []string, stderr io.Writer) (int, error) {
+	return runLockedMode(args, stderr, "")
+}
+
+// retireWriterLock runs only after confirmed removal, with the writer fd held.
+func retireWriterLock(f *os.File, conf, name string, lockOnly bool) error {
+	root := filepath.Dir(conf)
+	profiles := filepath.Join(root, "profiles")
+	check := []string{conf, paths.LiveLockPath(profiles, name)}
+	if lockOnly {
+		check = append(check, filepath.Join(profiles, name), filepath.Join(root, "auth", name))
+	}
+	for _, p := range check {
+		if _, err := os.Lstat(p); err == nil {
+			if lockOnly {
+				return fmt.Errorf("kept the writer lock for '%s': state appeared — retry: ccmorph rm %s", name, name)
+			}
+			return nil
+		} else if !errors.Is(err, os.ErrNotExist) {
+			return err
+		}
+	}
+	lock := lockName(conf)
+	if !paths.LockNamesPath(f, lock) {
+		return fmt.Errorf("the writer lock for '%s' changed — retry: ccmorph rm %s", name, name)
+	}
+	return os.Remove(lock)
+}
+
+func runLockedMode(args []string, stderr io.Writer, rmMode string) (int, error) {
 	set := map[string]bool{}
 	for _, p := range splitLockKey(args[1]) {
 		set[p] = true
@@ -163,7 +199,11 @@ func runLocked(args []string, stderr io.Writer) (int, error) {
 		profiles = append(profiles, p)
 	}
 	sort.Strings(profiles)
+	if rmMode != "" && len(profiles) != 1 {
+		return 0, errors.New("removal takes one profile lock")
+	}
 	var locks []*os.File
+	var rmConf string
 	defer func() {
 		for _, f := range locks {
 			f.Close()
@@ -175,14 +215,36 @@ func runLocked(args []string, stderr io.Writer) (int, error) {
 		if err != nil {
 			return 0, err
 		}
+		if rmMode != "" {
+			path = filepath.Join(StateDir(), profile+".conf")
+			rmConf = path
+		}
 		held = append(held, path)
 		if heldLock(path) {
+			if rmMode != "" {
+				return 0, errors.New("cannot remove a profile lock from a nested writer")
+			}
 			continue
 		}
-		f, err := paths.TakeWriterLock(lockName(path), paths.WriterOpenOrCreate, locks, func(f *os.File) error {
-			return syscall.Flock(int(f.Fd()), syscall.LOCK_EX)
+		mode, how := paths.WriterOpenOrCreate, syscall.LOCK_EX
+		switch rmMode {
+		case "existing":
+			mode, how = paths.WriterOpenExisting, how|syscall.LOCK_NB
+		case "temporary":
+			mode, how = paths.WriterCreateExclusive, how|syscall.LOCK_NB
+		}
+		f, err := paths.TakeWriterLock(lockName(path), mode, locks, func(f *os.File) error {
+			return syscall.Flock(int(f.Fd()), how)
 		})
 		if err != nil {
+			if how&syscall.LOCK_NB != 0 {
+				switch {
+				case errors.Is(err, syscall.EWOULDBLOCK):
+					return 0, fmt.Errorf("a writer for '%s' is busy — retry: ccmorph rm %s", profile, profile)
+				case errors.Is(err, os.ErrNotExist), errors.Is(err, os.ErrExist), errors.Is(err, paths.ErrWriterReplaced):
+					return 0, fmt.Errorf("the writer lock for '%s' changed — retry: ccmorph rm %s", profile, profile)
+				}
+			}
 			return 0, err
 		}
 		locks = append(locks, f)
@@ -214,6 +276,12 @@ func runLocked(args []string, stderr io.Writer) (int, error) {
 				return 256 - int(ws.Signal()), nil // Python's returncode is -signal, which exit() wraps
 			}
 			return ee.ExitCode(), nil
+		}
+		if err != nil {
+			return 0, err
+		}
+		if rmConf != "" {
+			return 0, retireWriterLock(locks[0], rmConf, profiles[0], rmMode != "profile")
 		}
 		return 0, nil
 	case <-interrupts:

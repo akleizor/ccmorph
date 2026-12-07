@@ -229,9 +229,6 @@ class GetSetShorthandTest(unittest.TestCase):
                 self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
                 self.assertIn('pass the value directly', result.stderr)
 
-    # #1248 (finding 1): a public read that hands over a stored key or token
-    # says so on stderr before it prints, so the bytes a build log captured
-    # name themselves; stdout keeps carrying exactly what it carried before.
     REVEAL = 'this reveals a secret on stdout; keep it out of logs'
 
     def reveal_lines(self, stderr):

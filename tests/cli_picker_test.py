@@ -560,10 +560,6 @@ class PickerTTYTest(unittest.TestCase):
                 self.assertFalse((self.tmp / 'fzf.log').exists())
 
     def test_cred_over_a_pipe_names_the_readable_profiles_and_the_direct_read(self):
-        # #1248 (finding 8): over a pipe `cred` answered a usage line that
-        # named no profile and no way forward; the chooser's headless refusal
-        # lists the profiles that actually hold a secret and names the direct
-        # read, with nothing on stdout and no secret in sight.
         for flag in ('', '-i'):
             with self.subTest(flag=flag):
                 env = self.env()
@@ -585,9 +581,6 @@ class PickerTTYTest(unittest.TestCase):
                 self.assertNotIn('usage: ccmorph cred', result.stderr)
 
     def test_get_without_a_field_names_the_direct_read_when_no_picker_can_run(self):
-        # #1248 (finding 8): the field chooser over a pipe listed the two
-        # settings and stopped at the generic line; the fallback now names
-        # the command that reads one of them for this profile.
         env = self.env()
         self.profile()
         for command in ('ccmorph get demo', 'ccmorph get demo -i'):
@@ -617,8 +610,6 @@ class PickerTTYTest(unittest.TestCase):
         self.assertNotIn('reveals a secret', out)
 
     def test_the_credential_reveal_warns_once_on_the_terminal_before_the_secret(self):
-        # #1248 (finding 1): the picked path warns once where a person can
-        # read it; the capture stays the secret alone.
         env = self.env(fzf=True)
         self.seed_cred_profiles()
         self.spec('Profile=gw')
@@ -760,9 +751,6 @@ class PickerTTYTest(unittest.TestCase):
         self.assertIn('SELECTED=<picker-beta>', out)
         self.assertEqual(self.field('demo', 'model'), 'picker-alpha')
 
-    # #1248 (finding 7): headless `run -i` listed profiles under a line that
-    # never named the command the listing was for. The refusal now names it,
-    # over a pipe whether fzf is installed or not, and launches nothing.
     def test_run_i_without_a_terminal_names_the_direct_run(self):
         for fzf in (False, True):
             with self.subTest(fzf=fzf):
@@ -1514,8 +1502,6 @@ class PickerTTYTest(unittest.TestCase):
             result = headless('ccmorph run -i', self.env(fzf=False))
             assert result.returncode != 0
             # Rows follow the profile name here; one bare ID a line, no tab.
-            # #1248: run's chooser names its direct command on the refusal;
-            # the bare-ID listing above it is unchanged.
             assert sorted(listing(result, 'ccmorph: selection needs a terminal or fzf; '
                                            'pass the value directly: ccmorph run <profile>')) == demo_rows, result.stderr
             assert '\t' not in result.stderr
@@ -2110,10 +2096,6 @@ class PickerTTYTest(unittest.TestCase):
         self.assertNotIn('selection needs a terminal', result.stdout + result.stderr)
         self.assertNotIn(key, result.stdout + result.stderr)
 
-    # #1248 (finding 11): after a rejected piped key the add looped "paste it
-    # again"; when the stream ended the prompt just dangled and exit 1 said
-    # nothing about input ending or about nothing being saved.
-
     # Answers 401 exactly for a probe whose curl -K config carries the
     # canary key, 200 for every other call — the status arrives the way
     # util.probeListing reads it (the marker curl -w appends), so the refusal
@@ -2165,9 +2147,6 @@ printf '\\n__CCMORPH_STATUS__200'
                 self.assertNotIn('goodkey', result.stdout + result.stderr)
 
     def test_add_blank_and_first_menu_eof_keep_their_own_messages_gh_1248(self):
-        # A blank answer is an answer (asked again as ever), and a stream that
-        # ends at the sign-in menu keeps #1246's line — neither prints the
-        # key-loop sentence, and neither saves anything.
         env = self.add_env_canary_refusal()
         result = self.add_headless('blankkey', env, input='3\n1\nsk-ant-wrongkey-000\n\n')
         self.assertIn('empty api key', result.stderr)

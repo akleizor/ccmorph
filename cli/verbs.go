@@ -8,6 +8,7 @@ import (
 	"github.com/akleizor/ccmorph/util"
 	"os"
 	"path/filepath"
+	"sort"
 	"strings"
 
 	"github.com/akleizor/ccmorph/ctxwindow"
@@ -397,7 +398,57 @@ func (l *launcher) list(args []string) int {
 	if len(descs) > 0 && active == "" {
 		fmt.Println(l.dim + "no default set — ccmorph use <name>" + l.reset)
 	}
+	l.listLockLeftovers()
 	return 0
+}
+
+func (l *launcher) listLockLeftovers() {
+	confs, err := os.ReadDir(l.dir)
+	if err != nil {
+		return
+	}
+	dir := filepath.Join(l.dir, ".locks")
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return
+	}
+	var stems []string
+	for _, entry := range confs {
+		if stem, ok := strings.CutSuffix(entry.Name(), ".conf"); ok {
+			stems = append(stems, stem)
+		}
+	}
+	found := map[string]bool{}
+	for _, entry := range entries {
+		file := entry.Name()
+		ext := filepath.Ext(file)
+		if ext != ".lock" && ext != ".live" {
+			continue
+		}
+		name := strings.TrimSuffix(file, ext)
+		if !profile.RemovableName(name) || !entry.Type().IsRegular() {
+			continue
+		}
+		matched := false
+		for _, stem := range stems {
+			if strings.EqualFold(stem, name) {
+				matched = true
+				break
+			}
+		}
+		if !matched {
+			found[name] = true
+		}
+	}
+	if len(found) != 0 {
+		names := make([]string, 0, len(found))
+		for name := range found {
+			names = append(names, name)
+		}
+		sort.Strings(names)
+		l.err("lock files without a saved profile: " + strings.Join(names, ", ") +
+			" — after sign-in finishes and older ccmorph processes exit, review with: ccmorph rm <name>")
+	}
 }
 
 // kindColour is `list`'s per-kind paint — the one deliberate difference from

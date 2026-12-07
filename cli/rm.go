@@ -75,16 +75,42 @@ func (l *launcher) rm(args []string) int {
 		l.noProfile(name)
 		return 1
 	}
-	// The re-exec keeps the separator a flag-shaped name came with: the inner
-	// rm must read the same name, not a flag.
-	if rc, done := l.locked(lockKey(name), append([]string{"rm"}, raw...)); done {
-		return rc
-	}
-	// What rm offers is what it will remove (GH-837): a leftover from a
-	// cancelled sign-in is the profile home and the live lock, never the auth
-	// directory the browser logins use, so the offer names only paths on disk.
 	pdir, auth := filepath.Join(l.profileDirs, name), filepath.Join(l.dir, "auth", name)
 	live := paths.LiveLockPath(l.profileDirs, name)
+	writer := paths.WriterLockPath(l.conf(name))
+	key := lockKey(name)
+	if os.Getenv("CCMORPH_CONTEXT_LOCKED") != key {
+		mode := "profile"
+		if allAbsent(l.conf(name), pdir, auth) {
+			fi, err := os.Lstat(writer)
+			switch {
+			case err == nil && fi.Mode().IsRegular():
+				mode = "existing"
+			case errors.Is(err, fs.ErrNotExist):
+				if allAbsent(live) {
+					l.noProfile(name)
+					return 1
+				}
+				mode = "temporary"
+			default:
+				l.err("cannot safely open writer lock: " + writer)
+				return 1
+			}
+		}
+		// The child reads the same literal operands, including a leading --.
+		// Removal names the nominal conf, not an ambient model-window override.
+		core := filepath.Join(l.libexec, "ccmorph-core")
+		cmd := exec.Command(core, append([]string{"model-window", "--locked-rm", mode, key, core, "cli", "rm"}, raw...)...)
+		cmd.Env = append(append(os.Environ(), l.handoff()...), "CCMORPH_STATE_DIR="+l.dir,
+			"MODEL_WINDOW_PROFILE_CONF=", "CCMORPH_CONTEXT_LOCKED="+key, "_CCMORPH_RM_LOCK_MODE="+mode)
+		cmd.Stdin, cmd.Stdout, cmd.Stderr = os.Stdin, os.Stdout, os.Stderr
+		return runRC(cmd)
+	}
+	mode := os.Getenv("_CCMORPH_RM_LOCK_MODE")
+	if mode == "existing" || mode == "temporary" {
+		return l.rmLocks(name, pdir, auth, live, writer, mode == "existing")
+	}
+	// Offer only the private paths that actually exist.
 	if !l.exists(name) {
 		var leftover []string
 		for _, p := range []string{pdir, auth, live} {
@@ -149,16 +175,10 @@ func (l *launcher) rm(args []string) int {
 	}
 	delete(l.confReads, name) // what was removed must not be read back (GH-561)
 	util.KeychainDelete(name, rawConf)
-	os.Remove(filepath.Join(l.profileDirs, "..", ".locks", name+".lock"))
 	// A saved approval waits for a session that may never end now (#299).
 	util.DropApprovals(l.profileDirs, name)
-	// The live lock goes with the profile (GH-837), unless a launch still holds
-	// it: that lock is its #185 cover, so it stays and rm says so.
-	if err := util.RemoveLive(l.profileDirs, name); errors.Is(err, paths.ErrLiveHeld) {
-		l.err("kept " + live + ": another launch of '" + name + "' still holds it — `lsof " + live + "` names the holder")
-	} else if err != nil {
-		l.err("kept " + live + ": " + err.Error())
-	}
+	// A session's live lock stays as its cover until the last holder leaves.
+	l.rmLive(name, live)
 	for _, p := range append(util.BridgeFiles(filepath.Join(l.dir, "auth"), name), util.AdapterFiles(filepath.Join(l.dir, "auth"), name)...) {
 		os.Remove(p)
 	}
@@ -187,6 +207,60 @@ func (l *launcher) rm(args []string) int {
 		l.err("default profile removed — set one: ccmorph use <profile>")
 	}
 	return 0
+}
+
+func allAbsent(names ...string) bool {
+	for _, name := range names {
+		if _, err := os.Lstat(name); !errors.Is(err, fs.ErrNotExist) {
+			return false
+		}
+	}
+	return true
+}
+
+func (l *launcher) rmLocks(name, pdir, auth, live, writer string, existing bool) int {
+	if !allAbsent(l.conf(name), pdir, auth) {
+		l.err("profile state appeared or could not be checked; review it with: ccmorph rm " + name)
+		return 1
+	}
+	var leftover []string
+	if existing {
+		leftover = append(leftover, writer)
+	}
+	liveOffered := paths.Lexists(live)
+	if liveOffered {
+		leftover = append(leftover, live)
+	}
+	if len(leftover) == 0 {
+		l.noProfile(name)
+		return 1
+	}
+	fmt.Fprintf(os.Stderr, "Profile '%s' has no .conf. Remove leftover lock files?\n  %s\nWait for sign-ins to finish and older ccmorph processes to exit before removing these files.\n", name, strings.Join(leftover, "\n  "))
+	if rc := uiConfirm("Remove these leftovers?"); rc != 0 {
+		if rc != 2 || !isTTY(0) {
+			l.err("cancelled; nothing removed")
+		}
+		return 1
+	}
+	if !allAbsent(l.conf(name), pdir, auth) {
+		l.err("profile state appeared or could not be checked; review it with: ccmorph rm " + name)
+		return 1
+	}
+	if liveOffered && !l.rmLive(name, live) {
+		return 1
+	}
+	return 0 // parent checks state and retires the writer inode before releasing it
+}
+
+func (l *launcher) rmLive(name, live string) bool {
+	if err := util.RemoveLive(l.profileDirs, name); errors.Is(err, paths.ErrLiveHeld) {
+		l.err("kept " + live + ": another launch of '" + name + "' still holds it — `lsof " + live + "` names the holder")
+		return false
+	} else if err != nil {
+		l.err("kept " + live + ": " + err.Error())
+		return false
+	}
+	return true
 }
 
 // removeProfileDir is _ccm_remove_profile_dir: history moves to native first.
@@ -347,7 +421,7 @@ func (l *launcher) mv(args []string) int {
 	}
 	// A volume that ignores letter case cannot hold both names while the rename
 	// runs, so a case-only rename is refused before any lock or write.
-	if from != to && strings.EqualFold(from, to) {
+	if strings.EqualFold(from, to) {
 		l.err("'" + to + "' differs from '" + from + "' only by letter case; a rename cannot change only the case. Choose another name.")
 		return 1
 	}

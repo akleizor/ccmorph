@@ -12496,11 +12496,13 @@ test_add_sub_sigkilled_mid_login_leaves_no_profile() {
     print -u2 -- 'a killed sign-in must not leave a profile conf'
     rc=1
   }
-  out=$(ccmorph list 2>&1)
-  assert_not_contains "$out" 'has no email' \
+  out=$(ccmorph list 2>"$HOME/list.err")
+  assert_not_contains "$out$(<"$HOME/list.err")" 'has no email' \
     'list must not mourn a profile that was never saved' || rc=1
   assert_not_contains "$out" 'demo' \
-    'a killed sign-in leaves no profile for list to show' || rc=1
+    'a killed sign-in leaves no saved profile for list to show on stdout' || rc=1
+  assert_contains "$(<"$HOME/list.err")" 'lock files without a saved profile: demo' \
+    'abandoned sign-in locks must appear separately on stderr' || rc=1
   # The one repair the messages name must close the loop: review the private
   # state away, and the same name adds cleanly.
   out=$(print y | ccmorph rm demo 2>&1) || { print -u2 -- "$out"; rc=1; }
