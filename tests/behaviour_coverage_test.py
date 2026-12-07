@@ -240,7 +240,12 @@ def test_an_invalid_default_is_refused_as_written_never_rescued_to_a_case_twin(b
     assert "invalid active profile '\u212a'" in bare.stderr, bare.stderr
     doctor = box.run('doctor')
     assert doctor.returncode == 1, doctor.stdout
-    assert doctor.stdout == '', doctor.stdout
+    # Doctor prints its global environment rows before the default is judged —
+    # they answer no name — but no profile check may run for the invalid
+    # spelling, which is what `profile:` and `config:` rows would be.
+    assert 'profile:' not in doctor.stdout, doctor.stdout
+    assert 'config:' not in doctor.stdout, doctor.stdout
+    assert 'not ready' not in doctor.stdout, doctor.stdout
     assert 'invalid profile name' in doctor.stderr, doctor.stderr
 
 
@@ -1574,7 +1579,15 @@ def test_a_bad_name_gets_the_one_reply_from_every_command_gh_373(box, argv, name
     # The reply names the words that could be the typo, as the no-profile reply
     # does (#228), so a bad name still cannot hide the profiles that exist.
     assert result.stderr == 'ccmorph: ' + reply + '. Profiles: gw tok work\n', result.stderr
-    assert result.stdout == '', result.stdout
+    if argv[0] == 'doctor':
+        # Doctor prints its global environment rows before any profile question; the
+        # refusal is still the whole answer about the name, and no profile
+        # check may run for it.
+        assert 'profile:' not in result.stdout, result.stdout
+        assert 'config:' not in result.stdout, result.stdout
+        assert 'not ready' not in result.stdout, result.stdout
+    else:
+        assert result.stdout == '', result.stdout
     assert state_files(box.state) == before
     assert box.log() == '', box.log()
 
@@ -1588,7 +1601,14 @@ def test_a_leading_hyphen_word_gets_the_one_reply_gh_373(box, argv):
     assert result.returncode == 1, (result.stdout, result.stderr)
     assert result.stderr == ("ccmorph: invalid profile name '-x': " + NAME_RULE
                              + '. Profiles: gw tok work\n'), result.stderr
-    assert result.stdout == '', result.stdout
+    if argv[0] == 'doctor':
+        # The global environment rows print first; the refusal is the whole answer
+        # about the name, and no profile check runs for it.
+        assert 'profile:' not in result.stdout, result.stdout
+        assert 'config:' not in result.stdout, result.stdout
+        assert 'not ready' not in result.stdout, result.stdout
+    else:
+        assert result.stdout == '', result.stdout
     assert state_files(box.state) == before
     # -x in run's profile slot must not reach a launch (the stub logs every call).
     assert box.log() == '', box.log()

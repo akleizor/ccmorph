@@ -116,10 +116,15 @@ func (l *launcher) doctorClaude() bool {
 	return false
 }
 
-// doctorEnvironment is what a fresh install can say before any profile exists.
-func (l *launcher) doctorEnvironment() int {
-	failed := 0
-	l.status("OK", "ccmorph: "+l.version)
+// doctorEnvironment is the global report every diagnostic run opens with: the
+// checks any install can answer with a profile or none. It returns the first
+// failure's repair, or "" when every global check passed, so the profile path
+// can seed its verdict with it (#1244). It prints no state row: whether the
+// home holds profiles is the caller's question, and a report about a broken
+// profile must not answer "no profiles yet".
+func (l *launcher) doctorEnvironment() string {
+	fix := ""
+	l.status("OK", "ccmorph: "+l.version+" (command: ccmorph)")
 	if _, err := os.Lstat(filepath.Join(l.dir, "rc-hosts")); err == nil {
 		v, ok := util.RCInterpreter()
 		switch {
@@ -127,14 +132,14 @@ func (l *launcher) doctorEnvironment() int {
 			l.status("OK", "remote control interpreter: "+v)
 		case v != "":
 			l.status("FAIL", "remote control interpreter: "+v+" (need 3.8 or newer)")
-			failed = 1
+			fix = remoteControlInterpreterFix
 		default:
 			l.status("FAIL", "remote control interpreter: not found (need 3.8 or newer)")
-			failed = 1
+			fix = remoteControlInterpreterFix
 		}
 	}
-	if !l.doctorClaude() {
-		failed = 1
+	if !l.doctorClaude() && fix == "" {
+		fix = util.ClaudeMissing
 	}
 	tool := func(name, missing string) {
 		if p, err := exec.LookPath(name); err == nil {
@@ -151,9 +156,13 @@ func (l *launcher) doctorEnvironment() int {
 		l.status("INFO", "PATH: ccmorph is not on PATH (add the directory it was installed to)")
 	}
 	l.doctorCompinit(l.doctorCompletion())
-	l.status("INFO", "state: "+l.dir+" (no profiles yet) — next: ccmorph add <name>")
-	return failed
+	return fix
 }
+
+// remoteControlInterpreterFix is what the verdict says when the interpreter
+// the Remote Control add-on runs on is absent or too old: the two ways a
+// person can supply it, in one step.
+const remoteControlInterpreterFix = "install Python 3.8 or newer or put it on PATH (remote control needs it)"
 
 // zshQuote is zsh's ${(q)s} for printable ASCII, the spelling install.sh prints
 // the fpath directory in, so a path with a space or a quote reads the same in
@@ -403,6 +412,10 @@ func credentialStorageRow(conf, field string) (kind, msg string) {
 }
 
 func (l *launcher) doctor(name string, verbose bool) int {
+	// The global report comes first, whatever the profile answer is: it is the
+	// half of doctor that can never depend on a conf, and a broken conf must
+	// not suppress it (#1244).
+	globalFix := l.doctorEnvironment()
 	if name == "" {
 		// readActiveFile, the read the launch's readActive stands on — not
 		// readActive itself: doctor keeps its own reading of the default. An
@@ -414,7 +427,11 @@ func (l *launcher) doctor(name string, verbose bool) int {
 	}
 	if name == "" {
 		if len(l.confNames()) == 0 {
-			return l.doctorEnvironment()
+			l.status("INFO", "state: "+l.dir+" (no profiles yet) — next: ccmorph add <name>")
+			if globalFix != "" {
+				return 1
+			}
+			return 0
 		}
 		l.status("FAIL", "profile: no profile selected (use: ccmorph doctor <profile>)")
 		l.accountsHint()
@@ -470,8 +487,9 @@ func (l *launcher) doctor(name string, verbose bool) int {
 	// firstFix is the command or step that repairs the first failed check: the
 	// verdict names it instead of pointing at the rows above (#282). It is also
 	// the exit status's only other judge besides warns: the verdict below, not a
-	// parallel counter, decides the code a script reads (#970).
-	firstFix := ""
+	// parallel counter, decides the code a script reads (#970). A global check
+	// that already failed comes first, since it ran before the profile's.
+	firstFix := globalFix
 	// warnFix is the step the first warning that names one carries: a WARN
 	// verdict names it instead of the launch that warning would fail (#841).
 	warnFix := ""
@@ -508,10 +526,6 @@ func (l *launcher) doctor(name string, verbose bool) int {
 			"set the API key: ccmorph config "+name)
 	}
 	report("OK", "profile: "+name+" ("+profile.KindLabel(typ, f["provider"])+")")
-	report("OK", "ccmorph: "+l.version+" (command: ccmorph)")
-	if !l.doctorClaude() && firstFix == "" {
-		firstFix = util.ClaudeMissing
-	}
 	if typ == "provider" {
 		// The launch's own refusal, in its words (providerStartRefusal, which
 		// hop asks too): a bridge that cannot start is a profile that is not
@@ -763,7 +777,6 @@ func (l *launcher) doctor(name string, verbose bool) int {
 	for _, r := range rows {
 		report(r.Kind, r.Msg, r.Fix)
 	}
-	l.doctorCompinit(l.doctorCompletion())
 	// A masking mismatch is a privacy gap, not a start failure: the profile
 	// still runs, so the row warns without weighing on the verdict (#293).
 	// A value the shim refuses is different: the launch stops in the shim, so

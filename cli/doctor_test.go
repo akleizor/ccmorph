@@ -471,7 +471,9 @@ func TestDoctorLeavesTheActiveFilesModeAlone(t *testing.T) {
 }
 
 // An invalid default is refused as written by doctor's own badName: the case
-// twin rescue never reads the Kelvin sign (U+212A) as the profile k.
+// twin rescue never reads the Kelvin sign (U+212A) as the profile k. The global
+// environment report still runs first (#1244) — it answers no profile question
+// — but no profile check runs, so nothing reads that name as the profile k.
 func TestDoctorRefusesAnInvalidDefaultBeforeAnyCaseRescue(t *testing.T) {
 	state := t.TempDir()
 	if err := os.WriteFile(filepath.Join(state, "k.conf"), nil, 0o600); err != nil {
@@ -483,7 +485,17 @@ func TestDoctorRefusesAnInvalidDefaultBeforeAnyCaseRescue(t *testing.T) {
 	t.Setenv("HOME", t.TempDir())
 	l := &launcher{dir: state, profileDirs: filepath.Join(t.TempDir(), "profiles")}
 	out, rc := doctorOutput(t, l, "")
-	if rc != 1 || out != "" {
-		t.Fatalf("an invalid default must be refused before any check row, rc=%d:\n%s", rc, out)
+	if rc != 1 {
+		t.Fatalf("an invalid default must be refused, rc=%d:\n%s", rc, out)
+	}
+	for _, row := range []string{"ccmorph: ", "claude executable", "PATH: ccmorph"} {
+		if !strings.Contains(out, row) {
+			t.Fatalf("the global environment report must still print (%q missing):\n%s", row, out)
+		}
+	}
+	for _, verdict := range []string{"no profile selected", "not ready", "FAIL profile", "FAIL config"} {
+		if strings.Contains(out, verdict) {
+			t.Fatalf("an invalid default must be refused before any profile check (%q printed):\n%s", verdict, out)
+		}
 	}
 }

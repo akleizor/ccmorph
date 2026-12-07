@@ -10,6 +10,7 @@ import errno
 import pty
 import select
 import shutil
+import stat
 import time
 from pathlib import Path
 from unittest.mock import patch
@@ -1862,8 +1863,17 @@ def test_doctor_terminal_statuses(tmp_path):
             os.close(master)
 
 
-def run_bare_doctor(tmp_path, confs=(), claude=True, python=None, rc_hosts=False, rc=None):
-    """`ccmorph doctor` with no profile argument, on a PATH holding only what it names."""
+def run_bare_doctor(tmp_path, confs=(), claude=True, python=None, rc_hosts=False, rc=None,
+                    active=None, operand=None, stubs=None, setup=None):
+    """`ccmorph doctor` with no profile argument, on a PATH holding only what it names.
+
+    confs maps a stem to the raw conf text; a sequence of stems keeps the
+    shorthand of one healthy token profile each. active is the active file's
+    text when given ("" writes an empty one, None leaves it absent); operand is
+    the profile word spelled after `doctor`; stubs writes extra PATH tools, so
+    a scan can be watched for calls it must not make; setup adds the entries a
+    conf mapping cannot make (a symlink, a FIFO, a directory).
+    """
     state = tmp_path / "state"
     bindir = tmp_path / "bin"
     state.mkdir()
@@ -1886,12 +1896,31 @@ def run_bare_doctor(tmp_path, confs=(), claude=True, python=None, rc_hosts=False
         stub = bindir / "claude"
         stub.write_text("#!/bin/sh\nexit 0\n")
         stub.chmod(0o755)
-    for name in confs:
-        (state / f"{name}.conf").write_text("type=token\ntoken=sk-ant-oat-canary\n")
+    if isinstance(confs, dict):
+        fixtures = confs.items()
+    else:
+        fixtures = ((name, "type=token\ntoken=sk-ant-oat-canary\n") for name in confs)
+    for name, text in fixtures:
+        conf = state / f"{name}.conf"
+        conf.write_text(text)
+        conf.chmod(0o644)
+    if active is not None:
+        (state / "active").write_text(active)
+        (state / "active").chmod(0o644)
+    for name, text in (stubs or {}).items():
+        stub = bindir / name
+        stub.write_text(text)
+        stub.chmod(0o755)
+    if setup:
+        setup(state)
     env = {"HOME": str(tmp_path / "home"), "PATH": str(bindir), "TMPDIR": str(tmp_path / "tmp"),
            "CCMORPH_STATE_DIR": str(state), "CCMORPH_LIB_DIR": str(ROOT / "lib"),
+           "_CCMORPH_LOG": str(tmp_path / "tmp" / "doctor.log"),
            "LANG": "C.UTF-8", "LC_ALL": "C.UTF-8", "NO_COLOR": "1"}
-    result = subprocess.run([str(ROOT / "bin/ccmorph"), "doctor"], env=env,
+    argv = [str(ROOT / "bin/ccmorph"), "doctor"]
+    if operand is not None:
+        argv.append(operand)
+    result = subprocess.run(argv, env=env,
                             capture_output=True, text=True, timeout=HANG_TIMEOUT)
     return result, state
 
@@ -1945,13 +1974,120 @@ def test_doctor_on_a_fresh_install_fails_without_claude(tmp_path):
     assert "no profiles yet" in result.stdout
 
 
-def test_doctor_with_profiles_but_no_default_names_them(tmp_path):
-    result, _ = run_bare_doctor(tmp_path, confs=("alpha", "beta"))
+@pytest.mark.parametrize("names", [("alpha", "beta"), ("alpha",)], ids=["two", "one"])
+def test_doctor_with_profiles_but_no_default_names_them(tmp_path, names):
+    result, state = run_bare_doctor(tmp_path, confs=names)
     assert result.returncode == 1
     out = result.stdout + result.stderr
-    assert "no profile selected" in out
-    assert "alpha" in out and "beta" in out
+    assert "no profile selected (use: ccmorph doctor <profile>)" in out
+    assert "ccmorph: profiles: " + " ".join(names) + "\n" in result.stderr
     assert "no profiles yet" not in out
+    assert "OK ready" not in out
+    assert not (state / "active").exists()
+    # The selection refusal is the profile answer, not the whole report: the
+    # global environment rows still run above it.
+    assert "OK ccmorph: " in result.stdout, result.stdout
+    assert "OK claude executable:" in result.stdout, result.stdout
+    assert "INFO fzf:" in result.stdout, result.stdout
+
+
+# The rows no profile can change. Every global line starts with one of
+# these subjects; a report that suppressed one is missing it.
+GLOBAL_ROW_STARTS = (
+    "OK ccmorph: ",
+    "OK claude executable: ",
+    "INFO fzf: ",
+    "INFO cliproxyapi: ",
+    "INFO PATH: ",
+    "INFO   fpath=(",
+    "INFO   autoload -Uz compinit && compinit",
+)
+
+
+def global_rows(result, root):
+    """The global environment rows, with the fixture's own paths normalized."""
+    return [line.replace(str(root), "<root>") for line in result.stdout.splitlines()
+            if line.startswith(GLOBAL_ROW_STARTS)]
+
+
+@pytest.mark.parametrize("selected", ["active", "operand"],
+                         ids=["active", "operand"])
+def test_doctor_global_report_issue_1244(tmp_path, selected):
+    """#1244: one invalid profile suppressed every environment check, so the
+    trust command a newcomer runs after hand-editing a conf answered only
+    "no profile selected". The global checks never depend on a conf: they print
+    once for a fresh install and once for a broken profile, however the broken
+    profile is named."""
+    fresh_root = tmp_path / "fresh"
+    fresh_root.mkdir()
+    fresh, _ = run_bare_doctor(fresh_root)
+    assert fresh.returncode == 0, fresh.stdout + fresh.stderr
+    expected = global_rows(fresh, fresh_root)
+    assert len(expected) == len(GLOBAL_ROW_STARTS), fresh.stdout
+
+    root = tmp_path / "broken"
+    root.mkdir()
+    kwargs = {"confs": {"broken": "type=garbage\n"}}
+    if selected == "active":
+        kwargs["active"] = "broken\n"
+    elif selected == "operand":
+        kwargs["operand"] = "broken"
+    result, _ = run_bare_doctor(root, **kwargs)
+    out = result.stdout + result.stderr
+    assert result.returncode == 1, out
+    assert global_rows(result, root) == expected, (result.stdout, fresh.stdout)
+    assert result.stdout.splitlines()[:len(expected)] == [
+        line.replace("<root>", str(root)) for line in expected
+    ], result.stdout
+    assert "invalid or missing type in 'broken'" in out, out
+    assert "FAIL not ready:" in result.stdout, out
+    assert "no profile selected" not in out, out
+    assert "profiles: broken" not in out, out
+    assert "(no profiles yet)" not in out, out
+    assert "OK ready" not in out, out
+
+
+def test_doctor_global_failures_stay_visible_beside_a_broken_conf_issue_1244(tmp_path):
+    """A global failure and a profile fault are both findings of the same run:
+    neither may hide the other, and either alone must fail the command."""
+    no_claude = tmp_path / "no-claude"
+    no_claude.mkdir()
+    missing, _ = run_bare_doctor(no_claude, confs={"broken": "type=garbage\n"}, claude=False)
+    out = missing.stdout + missing.stderr
+    assert missing.returncode == 1, out
+    assert f"FAIL claude executable: {CLAUDE_MISSING}" in missing.stdout, out
+
+    old_python = tmp_path / "old-python"
+    old_python.mkdir()
+    ancient, _ = run_bare_doctor(
+        old_python, confs={"broken": "type=garbage\n"}, rc_hosts=True,
+        python="#!/bin/sh\necho 3.7.9\nexit 1\n")
+    out = ancient.stdout + ancient.stderr
+    assert ancient.returncode == 1, out
+    assert "FAIL remote control interpreter: 3.7.9 (need 3.8 or newer)" in ancient.stdout, out
+
+
+def test_doctor_global_failure_is_the_verdict_over_a_ready_profile_issue_1244(tmp_path):
+    """The verdict names the first failed check, and a global check runs before
+    the profile's: a route that would otherwise be ready cannot bury a missing
+    interpreter under `OK ready`."""
+    ready_dir = tmp_path / "ready"
+    ready_dir.mkdir()
+    ready, _ = run_bare_doctor(ready_dir, confs={"demo": NATIVE}, operand="demo",
+                               stubs={"curl": OK_CURL})
+    assert ready.returncode == 0, ready.stdout + ready.stderr
+    assert "OK ready" in ready.stdout, ready.stdout
+
+    failing_dir = tmp_path / "failing"
+    failing_dir.mkdir()
+    result, _ = run_bare_doctor(
+        failing_dir, confs={"demo": NATIVE}, operand="demo", stubs={"curl": OK_CURL},
+        rc_hosts=True, python="#!/bin/sh\necho 3.7.9\nexit 1\n")
+    assert result.returncode == 1, result.stdout + result.stderr
+    assert "FAIL remote control interpreter: 3.7.9 (need 3.8 or newer)" in result.stdout, result.stdout
+    assert result.stdout.splitlines()[-1] == (
+        "FAIL not ready: install Python 3.8 or newer or put it on PATH (remote control needs it)"), result.stdout
+    assert "OK ready" not in result.stdout, result.stdout
 
 
 def test_doctor_checks_python_only_where_remote_control_is_in_use(tmp_path):
