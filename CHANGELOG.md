@@ -7,6 +7,12 @@
 
 ## Unreleased
 
+## v0.5.49 — 2026-12-07
+
+### Fixed
+
+- An `agy` turn starts instead of dying at once. The adapter left the CLI's stdin at a closed `/dev/null`, and agy reads a stdin at EOF as an interrupt: every request answered `interrupted` before the turn ran, and `ccmorph run` then waited on an answer that never came. The turn now hands agy a pipe held open until it exits, which is what a terminal gives it.
+
 ## v0.5.48 — 2026-12-06
 
 ### Fixed
