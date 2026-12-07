@@ -55,11 +55,17 @@ func (l *launcher) models(args []string) int {
 		listing, ok = l.modelsJSON(name)
 	}
 	if !ok {
+		// The reason says what the endpoint did; the pointer says where to
+		// check the profile, the way quota's failures already do. The shared
+		// modelsJSON stays pointer-free: its other callers (editors, pickers)
+		// are not a person asking about one profile (#1248, finding 10).
+		l.err("check it: ccmorph doctor " + name)
 		return 1
 	}
 	if mode == "--filtered-json" {
 		out, ok := util.ModelsFilteredJSON(l.conf(name), listing)
 		if !ok {
+			l.err("check it: ccmorph doctor " + name)
 			return 1
 		}
 		printNonEmpty(out)
@@ -72,6 +78,7 @@ func (l *launcher) models(args []string) int {
 	rows, ok := util.GwModels(l.conf(name), style == "picker", listing)
 	if !ok {
 		l.err("'" + name + "' endpoint returned no usable model list")
+		l.err("check it: ccmorph doctor " + name)
 		return 1
 	}
 	printNonEmpty(modelRows(rows))

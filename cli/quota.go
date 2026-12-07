@@ -46,7 +46,12 @@ func (l *launcher) context(args []string) int {
 	argv := []string{"model-window", "--context", name, model}
 	if len(rest) > 0 {
 		cmd := exec.Command(filepath.Join(l.libexec, "ccmorph-core"), append(argv, rest...)...)
-		cmd.Env = append(os.Environ(), "CCMORPH_STATE_DIR="+l.dir)
+		// The save lands the pin where these readers read it: the profile's
+		// nominal conf, whatever MODEL_WINDOW_PROFILE_CONF the calling shell
+		// exports. Without this an ambient pointer moved the pin to a file no
+		// subsequent read consulted (#1248, finding 3 — the same honouring
+		// rule the read form already followed with windowEnv).
+		cmd.Env = append(envDrop(os.Environ(), "MODEL_WINDOW_PROFILE_CONF"), l.windowEnv(name)...)
 		cmd.Stdin, cmd.Stderr = os.Stdin, os.Stderr
 		cmd.Stdout = os.Stdout
 		rc := runRC(cmd)
@@ -122,14 +127,20 @@ func envCeiling(f map[string]string) (int64, bool) {
 // contextAnswer is the read form's one line (#372): the count the session will
 // use, in tokens, and where it came from — the words the issue asks the answer
 // to choose from, so a line copied out of the terminal is clear on its own.
+// A model with no pin of its own is a different fact from a measured count:
+// it used to re-announce the default number as if it had just been sized, so
+// clearing a pin looked like it did nothing (#1248, finding 4). The fallback
+// now says there is no pin and names what fills in.
 func contextAnswer(name, model string, n int64, label string, unprobed bool) string {
+	if unprobed {
+		return name + ": " + model + " context: no pin; Claude Code's default (" +
+			ctxwindow.Commas(ctxwindow.CCDefaultWindow) + " tokens) applies"
+	}
 	provenance := "found by ccmorph"
-	switch {
-	case label == "manual":
+	switch label {
+	case "manual":
 		provenance = "set by hand"
-	case unprobed:
-		provenance = "left at Claude Code's default"
-	case label == "catalogue-estimate":
+	case "catalogue-estimate":
 		provenance = "estimated from the model catalogue"
 	}
 	return name + ": " + model + " context " + ctxwindow.Commas(n) + " tokens · " + provenance

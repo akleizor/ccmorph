@@ -1862,7 +1862,7 @@ def test_doctor_terminal_statuses(tmp_path):
             os.close(master)
 
 
-def run_bare_doctor(tmp_path, confs=(), claude=True, python=None, rc_hosts=False, rc=None):
+def run_bare_doctor(tmp_path, confs=(), claude=True, python=None, rc_hosts=False, rc=None, args=()):
     """`ccmorph doctor` with no profile argument, on a PATH holding only what it names."""
     state = tmp_path / "state"
     bindir = tmp_path / "bin"
@@ -1891,7 +1891,7 @@ def run_bare_doctor(tmp_path, confs=(), claude=True, python=None, rc_hosts=False
     env = {"HOME": str(tmp_path / "home"), "PATH": str(bindir), "TMPDIR": str(tmp_path / "tmp"),
            "CCMORPH_STATE_DIR": str(state), "CCMORPH_LIB_DIR": str(ROOT / "lib"),
            "LANG": "C.UTF-8", "LC_ALL": "C.UTF-8", "NO_COLOR": "1"}
-    result = subprocess.run([str(ROOT / "bin/ccmorph"), "doctor"], env=env,
+    result = subprocess.run([str(ROOT / "bin/ccmorph"), "doctor", *args], env=env,
                             capture_output=True, text=True, timeout=HANG_TIMEOUT)
     return result, state
 
@@ -1907,10 +1907,40 @@ def test_doctor_on_a_fresh_install_reports_the_environment(tmp_path):
     assert not (state / "profiles").exists()
     assert sorted(p.name for p in state.iterdir()) == []
 
+def test_doctor_default_omits_completion_advice_repeatedly_gh_1248(tmp_path):
+    bare = tmp_path / 'bare'
+    bare.mkdir()
+    result, state = run_bare_doctor(bare)
+    env = {'HOME': str(bare / 'home'), 'PATH': str(bare / 'bin'),
+           'CCMORPH_STATE_DIR': str(state), 'CCMORPH_LIB_DIR': str(ROOT / 'lib'),
+           'NO_COLOR': '1'}
+    for run in (result, subprocess.run([str(ROOT / 'bin/ccmorph'), 'doctor'],
+                                       env=env, capture_output=True, text=True, timeout=HANG_TIMEOUT)):
+        assert run.returncode == 0, run.stdout + run.stderr
+        assert 'fpath=' not in run.stdout and 'compinit' not in run.stdout
+    assert not list(state.iterdir())
+    assert not (bare / 'home').exists()
+
+    home = tmp_path / 'home'
+    home.mkdir()
+    startup = home / '.zshrc'
+    startup.write_text('# startup canary\n')
+    conf = 'type=apikey\napi_key=' + 'test-key' + '\n'
+    curl = "#!/bin/sh\nprintf '%s\\n' '__CCMORPH_STATUS__200'\n"
+    for _ in range(2):
+        run, path, _ = run_doctor(tmp_path, conf, curl=curl,
+                                  env_extra={'SHELL': shutil.which('zsh'), 'ZDOTDIR': str(home)})
+        assert run.returncode == 0, run.stdout + run.stderr
+        assert 'fpath=' not in run.stdout and 'compinit' not in run.stdout
+        assert path.read_text() == conf
+        assert startup.read_text() == '# startup canary\n'
+        assert sorted(p.name for p in home.iterdir()) == ['.zshrc']
+
+
 def test_bare_doctor_names_both_completion_lines_gh363(tmp_path):
     # Issue #363: a fresh home runs neither the fpath line nor compinit, so the
     # no-profile doctor must print both halves of the completion hint.
-    result, _ = run_bare_doctor(tmp_path)
+    result, _ = run_bare_doctor(tmp_path, args=("--verbose",))
     assert "INFO   fpath=(" in result.stdout, result.stdout
     assert "INFO   autoload -Uz compinit && compinit # add both lines to ~/.zshrc" in result.stdout, result.stdout
 
@@ -1932,7 +1962,7 @@ def test_bare_doctor_names_both_completion_lines_gh363(tmp_path):
     ": 'a\nb';# autoload -Uz compinit && compinit\n",
 ])
 def test_bare_doctor_completion_row_follows_zsh_on_word_starts_and_crs_gh582(tmp_path, rc):
-    result, _ = run_bare_doctor(tmp_path, rc=rc)
+    result, _ = run_bare_doctor(tmp_path, rc=rc, args=("--verbose",))
     assert "INFO completion: nothing in ~/.zshrc runs compinit — add:" in result.stdout, result.stdout
     assert "INFO   autoload -Uz compinit && compinit" in result.stdout, result.stdout
     assert "put the fpath line above compinit" not in result.stdout, result.stdout
@@ -2001,7 +2031,7 @@ def test_doctor_completion_row_lasts_until_a_new_zsh_completes(tmp_path):
         f.chmod(0o644)
     shell = shutil.which("zsh") or "/bin/zsh"
     (home / ".zshrc").write_text(f"fpath=({site} $fpath)\n")
-    result, _, _ = run_doctor(tmp_path, conf, claude=False,
+    result, _, _ = run_doctor(tmp_path, conf, claude=False, args=("--verbose",),
                               env_extra={"SHELL": shell, "ZDOTDIR": str(home),
                                          "CCMORPH_LIB_DIR": str(install / "lib")})
     assert "INFO completion:" in result.stdout
@@ -2013,7 +2043,7 @@ def test_doctor_completion_row_lasts_until_a_new_zsh_completes(tmp_path):
     if zsh_fpath_fails_compaudit(shell):
         compinit += " -u"  # the host's own fpath, not the hint, fails there
     (home / ".zshrc").write_text(f"fpath=({site} $fpath)\n{compinit}\n")
-    result, _, _ = run_doctor(tmp_path, conf, claude=False,
+    result, _, _ = run_doctor(tmp_path, conf, claude=False, args=("--verbose",),
                               env_extra={"SHELL": shell, "ZDOTDIR": str(home),
                                          "CCMORPH_LIB_DIR": str(install / "lib")})
     assert "INFO completion:" not in result.stdout

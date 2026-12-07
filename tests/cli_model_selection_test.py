@@ -44,13 +44,23 @@ print(json.dumps({'argv': sys.argv[1:], 'env': {k: os.environ.get(k) for k in ke
 PY
 '''
 CURL = '''#!/bin/sh
-for a do case "$a" in *http_code*) echo 200; exit 0 ;; esac; done
+for a do
+  case "$a" in
+    -D) printf 'HTTP/1.1 200 OK\\r\\n\\r\\n'; exit 0 ;;
+    *http_code*) echo 200; exit 0 ;;
+  esac
+done
 exit 1
 '''
 # The picker's own curl: the reachability probe still answers, and the
 # /v1/models listing is served from a file the test wrote.
 CURL_LISTING = '''#!/bin/sh
-for a do case "$a" in *http_code*) echo 200; exit 0 ;; esac; done
+for a do
+  case "$a" in
+    -D) printf 'HTTP/1.1 200 OK\\r\\n\\r\\n'; exit 0 ;;
+    *http_code*) echo 200; exit 0 ;;
+  esac
+done
 cat "$HOME/bin/models.json"
 '''
 # An fzf that selects rather than searches: the row whose id is FAKE_FZF_PICK,
@@ -89,7 +99,7 @@ class ModelSelection(unittest.TestCase):
         # tmp.cleanup, so this LIFO cleanup kills the stub's recorded pid first.
         self.addCleanup(fake_adapter.reap, self.state / 'libexec/ccmorph-core')
         path = f'{self.home}/bin:/usr/bin:/bin:{Path(shutil.which("zsh")).parent}'
-        self.env = {'HOME': str(self.home), 'PATH': path, 'LANG': 'C.UTF-8',
+        self.env = {'HOME': str(self.home), 'PATH': path, 'LANG': 'C.UTF-8', 'TMPDIR': str(self.home),
                     'XDG_CONFIG_HOME': str(self.home / '.config'),
                     'CCMORPH_STATE_DIR': str(self.state), 'CCMORPH_LIB_DIR': str(self.state / 'lib')}
         # Native token profile (no routing) and a routed gateway with pinned windows.

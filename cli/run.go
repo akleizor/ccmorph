@@ -184,7 +184,9 @@ func (l *launcher) resolveLaunch(name string, interactive, native bool, argv []s
 	}
 
 	if interactive && name == "" {
-		picked, ok := l.menuProfile()
+		// The chooser belongs to `run`, so a caller with no terminal gets the
+		// direct form named, not just the listing it cannot click (#1248).
+		picked, ok := l.menuProfileHinted("ccmorph run <profile>")
 		if !ok {
 			return nil, 1
 		}

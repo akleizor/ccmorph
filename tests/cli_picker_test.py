@@ -515,13 +515,23 @@ class PickerTTYTest(unittest.TestCase):
         """GH-971: cred printed the secret with no trailing newline, so the
         value welded onto the shell prompt or whatever printed next. The
         secret is a line of its own on a terminal too — exactly one CRLF
-        from the terminal driver, never two, and never none."""
+        from the terminal driver, never two, and never none. #1248 adds the
+        reveal warning on stderr — the same stream on a pty — so stdout's
+        bytes are proven by capture, and the raw run still shows the secret
+        as a line of its own at the end."""
         env = self.env(fzf=False)
         self.seed_cred_profiles()
+        rc, out, missed = run_pty('v=$(ccmorph cred gw); print -r -- "V=[$v]"', env)
+        self.assertIsNone(missed, out)
+        self.assertEqual(rc, 0, out)
+        # The capture holds the value alone: no warning rides into stdout.
+        self.assertIn('V=[picker-canary-key]', out)
         rc, out, missed = run_pty('ccmorph cred gw', env)
         self.assertIsNone(missed, out)
         self.assertEqual(rc, 0, out)
-        self.assertEqual(out, 'picker-canary-key\r\n')
+        # One secret line, exactly one CRLF after it, never a second.
+        self.assertEqual(out.count('picker-canary-key'), 1, out)
+        self.assertTrue(out.endswith('picker-canary-key\r\n'), out)
 
     def test_the_credential_picker_names_the_way_to_add_a_credential_when_none_qualifies(self):
         # GH-790: filtering must not leave a person facing an empty menu, and
@@ -548,6 +558,67 @@ class PickerTTYTest(unittest.TestCase):
                 self.assertIn(want, out)
                 self.assertNotIn(gone, out)
                 self.assertFalse((self.tmp / 'fzf.log').exists())
+
+    def test_cred_over_a_pipe_names_the_readable_profiles_and_the_direct_read(self):
+        for flag in ('', '-i'):
+            with self.subTest(flag=flag):
+                env = self.env()
+                self.seed_cred_profiles()
+                result = subprocess.run(
+                    ['zsh', '-fc', 'source "$1"\nccmorph cred ' + flag,
+                     'test', str(CCMORPH)],
+                    env=env, stdin=subprocess.DEVNULL, capture_output=True, text=True,
+                    timeout=HANG_TIMEOUT, start_new_session=True)
+                self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+                self.assertEqual(result.stdout, '')
+                listing = result.stderr.split('ccmorph:', 1)[0]
+                self.assertIn('gw', listing)
+                self.assertIn('tok', listing)
+                self.assertNotIn('work', listing)  # keyless: nothing to reveal
+                self.assertNotIn('canary', result.stderr)
+                self.assertIn('pass the value directly: ccmorph cred <profile>',
+                              result.stderr)
+                self.assertNotIn('usage: ccmorph cred', result.stderr)
+
+    def test_get_without_a_field_names_the_direct_read_when_no_picker_can_run(self):
+        env = self.env()
+        self.profile()
+        for command in ('ccmorph get demo', 'ccmorph get demo -i'):
+            with self.subTest(command=command):
+                result = subprocess.run(
+                    ['zsh', '-fc', 'source "$1"\n' + command, 'test', str(CCMORPH)],
+                    env=env, stdin=subprocess.DEVNULL, capture_output=True, text=True,
+                    timeout=HANG_TIMEOUT, start_new_session=True)
+                self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+                self.assertEqual(result.stdout, '')
+                self.assertEqual(result.stderr.splitlines()[:2], ['model', 'effort'],
+                                 result.stderr)
+                self.assertIn('pass the value directly: ccmorph get demo <field>',
+                              result.stderr)
+
+    def test_get_field_menu_keeps_its_two_choices_on_a_terminal(self):
+        # The headless fallback must not cost the picker its rows: on a
+        # terminal the field chooser still offers Model and Effort.
+        env = self.env()
+        self.profile()
+        rc, out, missed = run_pty('ccmorph get demo; print -r -- "RC=$?"', env,
+                                  [(b'Setting', b'\x1b')])
+        self.assertIsNone(missed, out)
+        self.assertIn('RC=1', out)
+        self.assertIn('Model', out)
+        self.assertIn('Effort', out)
+        self.assertNotIn('reveals a secret', out)
+
+    def test_the_credential_reveal_warns_once_on_the_terminal_before_the_secret(self):
+        env = self.env(fzf=True)
+        self.seed_cred_profiles()
+        self.spec('Profile=gw')
+        rc, out, missed = run_pty(
+            'picked=$(ccmorph cred); rc=$?; print -r -- "CRED=$picked RC=$rc"', env)
+        self.assertIsNone(missed, out)
+        self.assertEqual(rc, 0, out)
+        self.assertIn('CRED=picker-canary-key RC=0', out)
+        self.assertEqual(out.count('reveals a secret'), 1, out)
 
     def test_run_ends_an_unreachable_gateway_the_same_with_and_without_a_terminal_issue_260(self):
         # GH-260: on a gateway it could not reach, a terminal launch with no saved
@@ -679,6 +750,32 @@ class PickerTTYTest(unittest.TestCase):
         rc, out, _ = run_pty(command + ' -i', env)
         self.assertIn('SELECTED=<picker-beta>', out)
         self.assertEqual(self.field('demo', 'model'), 'picker-alpha')
+
+    def test_run_i_without_a_terminal_names_the_direct_run(self):
+        for fzf in (False, True):
+            with self.subTest(fzf=fzf):
+                env = self.env(fzf=fzf)
+                self.profile('demo')
+                self.profile('other', endpoint='https://other.example')
+                marker = self.tmp / 'claude-ran'
+                (self.tmp / 'bin' / 'claude').write_text(
+                    '#!/bin/sh\ntouch "%s"\n' % marker)
+                (self.tmp / 'bin' / 'claude').chmod(0o755)
+                result = subprocess.run([str(ROOT / 'bin/ccmorph'), 'run', '-i'],
+                                        env=env, stdin=subprocess.DEVNULL,
+                                        capture_output=True, text=True,
+                                        timeout=HANG_TIMEOUT)
+                self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+                self.assertEqual(result.stdout, '')
+                cause = 'selection needs a terminal; pass the value directly: ccmorph run <profile>'
+                if not fzf:
+                    cause = 'selection needs a terminal or fzf; pass the value directly: ccmorph run <profile>'
+                self.assertIn(cause, result.stderr, result.stderr)
+                listing = result.stderr.split('selection needs', 1)[0]
+                self.assertIn('demo', listing)
+                self.assertIn('other', listing)
+                self.assertNotIn('old-secret', result.stdout + result.stderr)
+                self.assertFalse(marker.exists(), 'a headless refusal must not launch a session')
 
     def test_launch_picker_opens_on_the_saved_model_issue_377(self):
         """`run -i` must meet the person where `set model -i` does (#377).
@@ -1406,7 +1503,7 @@ class PickerTTYTest(unittest.TestCase):
             assert result.returncode != 0
             # Rows follow the profile name here; one bare ID a line, no tab.
             assert sorted(listing(result, 'ccmorph: selection needs a terminal or fzf; '
-                                           'pass the value directly')) == demo_rows, result.stderr
+                                           'pass the value directly: ccmorph run <profile>')) == demo_rows, result.stderr
             assert '\t' not in result.stderr
         for curl in ('ok', 'fail'):
             with self.subTest(command='set demo model, catalogue ' + curl):
@@ -1424,7 +1521,7 @@ class PickerTTYTest(unittest.TestCase):
         with self.subTest(command='run -i, fzf on PATH'):
             result = headless('ccmorph run -i', self.env(fzf=True))
             assert sorted(listing(result, 'ccmorph: selection needs a terminal; '
-                                           'pass the value directly')) == demo_rows, result.stderr
+                                           'pass the value directly: ccmorph run <profile>')) == demo_rows, result.stderr
             assert '\t' not in result.stderr
         # The inline native menu refuses in the picker's words, not fzf's,
         # because it never wanted fzf: the same bare listing ends it.
@@ -1998,6 +2095,69 @@ class PickerTTYTest(unittest.TestCase):
         self.assertIn('Next: ccmorph run urlpipe', result.stdout)
         self.assertNotIn('selection needs a terminal', result.stdout + result.stderr)
         self.assertNotIn(key, result.stdout + result.stderr)
+
+    # Answers 401 exactly for a probe whose curl -K config carries the
+    # canary key, 200 for every other call — the status arrives the way
+    # util.probeListing reads it (the marker curl -w appends), so the refusal
+    # does not depend on how many reachability probes add ran first.
+    CURL_REFUSE_CANARY = """#!/bin/sh
+printf '%s\\n' "$*" >> "$CURL_LOG"
+cfg=""
+[ "${1-}" = -K ] && cfg=$(cat)
+case "$cfg" in
+  *wrongkey*) printf '\\n__CCMORPH_STATUS__401'
+              exit 0 ;;
+esac
+printf '%s\\n' "${MODELS-}"
+printf '\\n__CCMORPH_STATUS__200'
+"""
+
+    def add_env_canary_refusal(self):
+        env = {**self.env(fzf=False), 'NO_COLOR': '1'}
+        (self.tmp / 'bin' / 'curl').write_text(self.CURL_REFUSE_CANARY)
+        (self.tmp / 'bin' / 'curl').chmod(0o755)
+        return env
+
+    def test_add_rejected_key_then_eof_explains_input_ended_gh_1248(self):
+        env = self.add_env_canary_refusal()
+        result = self.add_headless('eofkey', env, input='3\n1\nsk-ant-wrongkey-000\n')
+        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+        self.assertEqual(result.stdout, '', result.stdout)
+        self.assertIn('rejected the API key (HTTP 401) — paste it again', result.stderr)
+        self.assertIn('no input left; no profile was saved — retry: ccmorph add eofkey',
+                      result.stderr, result.stderr)
+        # the sentence lands once, and the rejected key never rides along with it
+        self.assertEqual(result.stderr.count('no input left'), 1, result.stderr)
+        self.assertNotIn('wrongkey', result.stdout + result.stderr)
+        self.assert_no_saved_profile('eofkey')
+
+    def test_add_rejected_key_then_valid_key_saves_and_says_nothing_extra_gh_1248(self):
+        env = self.add_env_canary_refusal()
+        # The second form carries no trailing newline: a pipe that ends on the
+        # credential is an answer, not an ended input.
+        for name, tail in (('retrynl', 'sk-ant-goodkey-111\n'),
+                           ('retrynonl', 'sk-ant-goodkey-222')):
+            with self.subTest(tail=name):
+                result = self.add_headless(name, env,
+                                           input='3\n1\nsk-ant-wrongkey-000\n' + tail)
+                self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                self.assertEqual(self.field(name, 'api_key'), tail.rstrip('\n'))
+                self.assertNotIn('no input left', result.stdout + result.stderr)
+                self.assertNotIn('wrongkey', result.stdout + result.stderr)
+                self.assertNotIn('goodkey', result.stdout + result.stderr)
+
+    def test_add_blank_and_first_menu_eof_keep_their_own_messages_gh_1248(self):
+        env = self.add_env_canary_refusal()
+        result = self.add_headless('blankkey', env, input='3\n1\nsk-ant-wrongkey-000\n\n')
+        self.assertIn('empty api key', result.stderr)
+        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+        self.assertNotIn('no input left', result.stdout + result.stderr)
+        self.assert_no_saved_profile('blankkey')
+        result = self.add_headless('menueof', env, stdin=subprocess.DEVNULL)
+        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+        self.assertIn('selection needs a terminal', result.stderr)
+        self.assertNotIn('no input left', result.stdout + result.stderr)
+        self.assert_no_saved_profile('menueof')
 
     def test_add_other_exits_keep_their_messages_gh_1246(self):
         """The new line belongs to EOF at the sign-in menu alone. The ways out

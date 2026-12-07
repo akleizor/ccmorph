@@ -1054,7 +1054,11 @@ Examples:
   ccmorph run work --model sonnet
   ccmorph run work -- --continue
 
-Native Claude help: ccmorph run <profile> --help`},
+Native Claude help: ccmorph run <profile> --help
+Other native subcommands, such as mcp list, are passed through after normal
+profile setup — the model picker, saved choices, and endpoint checks all run
+first — so they can wait on a slow or unreachable endpoint before Claude Code
+answers.`},
 	"add": {"ccmorph add <profile>", `Choose how to sign in. Only the selected method asks for credentials:
   Claude account: browser sign-in to your Claude account.
   Claude token: paste a token for scripts/CI, with no browser sign-in. Make
@@ -1138,7 +1142,8 @@ puts the real values back in replies. It is off unless the profile's conf file
 API-key gateway routes only: a Claude account or api.anthropic.com profile
 keeps its direct connection, where nothing is masked.`},
 	"doctor": {"ccmorph doctor [--verbose] [profile|-i]", `Read-only checks of the executable, sign-in and endpoint, ending with whether
-the profile is ready. --verbose adds a running adapter's processes and ports.
+the profile is ready. --verbose also checks zsh Tab completion setup and shows
+a running adapter's processes and ports.
 Omit the profile to check the default. Does not repair or launch a session.`},
 	"models": {"ccmorph models [profile] [--filtered|--filtered-json]", `List models from an API-key endpoint. Omit the profile to choose one.
 --filtered applies profile exclusions; --filtered-json returns JSON.`},
@@ -1175,7 +1180,8 @@ Shared conversation history is kept. This cannot be undone.
 This is always confirmed first, defaulting to No: a terminal answers
 the prompt, a pipe answers it with one line (printf 'y' | ...), and
 a stdin holding no answer removes nothing. Leftover private state
-from a missing profile is confirmed the same way.`},
+from a missing profile is confirmed the same way. Before removing leftover lock
+files, wait for sign-in to finish and for older ccmorph processes to exit.`},
 	"hop": {"ccmorph hop [profile]", `Inside a running Claude Code session, type one of:
   /ccmorph:hop <profile>
   ! ccmorph hop <profile>

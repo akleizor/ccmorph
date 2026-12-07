@@ -185,6 +185,14 @@ the same class of bug the state/code split in `ccmorph.sh`'s header exists to
 prevent: a host that set `XDG_CONFIG_HOME` got its confs in one place and its
 profile homes in another, and the two disagreed about which machine they were on.
 
+The `.locks` directory is under that same root. `list` reports lock files
+without a saved profile separately; it never removes them. After sign-in
+finishes and older ccmorph processes have exited, use `ccmorph rm <name>` to
+review and clear idle leftovers. Current writers check that the pathname
+still names their locked inode after acquisition, so a waiter on an unlinked
+inode cannot enter alongside a writer on its replacement. Older writers lack
+that check; removing leftovers is not safe while those processes still run.
+
 **The rename runs itself, once, and is conservative in every direction.**
 `_ccm_migrate_profile_home` runs inside `_ccm_secure_dirs`, so it is on both the
 install path and the ordinary CLI path — a host that never reinstalls migrates on

@@ -197,6 +197,59 @@ class ConfigurationSaveTest(unittest.TestCase):
 
     # ---- layering and validation ----------------------------------------
 
+    def model_listing_env(self, body, status='200', exit_code='0'):
+        bin_dir = self.home / 'stub-bin'
+        bin_dir.mkdir(exist_ok=True)
+        curl = bin_dir / 'curl'
+        curl.write_text('#!/bin/sh\n'
+                        'printf "%s\\n__CCMORPH_STATUS__%s" "$BODY" "$STATUS"\n'
+                        'exit "$CURL_EXIT"\n')
+        curl.chmod(0o755)
+        return {**self.env, 'PATH': f'{bin_dir}{os.pathsep}{self.env["PATH"]}',
+                'NO_PROXY': '*', 'no_proxy': '*', 'BODY': body,
+                'STATUS': status, 'CURL_EXIT': exit_code, 'NO_COLOR': '1'}
+
+    def test_set_unlisted_model_requires_consent_gh_1248(self):
+        self.conf.write_text('type=apikey\n' + 'api_key=' + 'key-canary' + '\n'
+                             'base_url=https://gateway.invalid\n'
+                             'model_defaults=1\nmodel=old\n')
+        before = self.conf.read_bytes()
+        env = self.model_listing_env('{"data":[{"id":"listed"}]}')
+        for answer, diagnostic in (('', 'no answer to confirm'), ('n\n', 'cancelled')):
+            with self.subTest(answer=answer):
+                result = self.run_cli('set', 'demo', 'model', 'unlisted', input=answer, env=env)
+                self.assertEqual((result.returncode, result.stdout), (1, ''))
+                self.assertIn("the endpoint does not list 'unlisted' — save it anyway?", result.stderr)
+                self.assertIn(diagnostic + '; model was not changed', result.stderr)
+                self.assertNotIn('key-canary', result.stderr)
+                self.assertEqual(self.conf.read_bytes(), before)
+        result = self.run_cli('set', 'demo', 'model', 'unlisted', input='y', env=env)
+        self.assertEqual((result.returncode, result.stdout), (0, 'unlisted\n'), result.stderr)
+        self.assertIn('saved unlisted model at your confirmation', result.stderr)
+        self.assertEqual(self.conf_fields()['model'], 'unlisted')
+
+    def test_set_listed_or_unchecked_model_has_value_only_on_stdout_gh_1248(self):
+        for body, status, code, reason in (
+            ('{"data":[{"id":"wanted"}]}', '200', '0', ''),
+            ('', '000', '7', 'did not answer'),
+            ('', '503', '22', 'answered HTTP 503'),
+            ('not JSON', '200', '0', 'without a usable model listing'),
+        ):
+            with self.subTest(status=status, body=body):
+                self.conf.write_text('type=apikey\n' + 'api_key=' + 'key-canary' + '\n'
+                             'base_url=https://gateway.invalid\n'
+                                     'model_defaults=1\nmodel=old\n')
+                result = self.run_cli('set', 'demo', 'model', 'wanted',
+                                      env=self.model_listing_env(body, status, code))
+                self.assertEqual((result.returncode, result.stdout), (0, 'wanted\n'), result.stderr)
+                if reason:
+                    self.assertIn('saved unchecked', result.stderr)
+                    self.assertIn(reason, result.stderr)
+                else:
+                    self.assertEqual(result.stderr, '')
+                self.assertNotIn('key-canary', result.stderr)
+                self.assertEqual(self.conf_fields()['model'], 'wanted')
+
     def test_invalid_effort_never_changes_the_conf(self):
         before = conf_fields(self.conf)
         for value in ('invalid', 'MAX', ''):

@@ -1427,11 +1427,11 @@ def test_context_answers_the_window_the_session_will_use_gh_372(box):
     out = box.run('context', 'gw', 'claude-opus-5')
     assert out.returncode == 0, out.stderr
     assert out.stdout == 'gw: claude-opus-5 context 500,000 tokens · set by hand\n'
-    assert '500,000  manual' in box.run('inspect', 'gw').stdout
+    assert '500,000  set by hand' in box.run('inspect', 'gw').stdout
     # a model nothing sized answers the default it will run at, named as that
     out = box.run('context', 'gw', 'claude-mystery-9')
     assert out.returncode == 0, out.stderr
-    assert out.stdout == "gw: claude-mystery-9 context 200,000 tokens · left at Claude Code's default\n"
+    assert out.stdout == "gw: claude-mystery-9 context: no pin; Claude Code's default (200,000 tokens) applies\n"
     # a ceiling set by hand in the profile's env is the cap every model launches
     # under -- launch keeps it instead of deriving the window -- so the read
     # answers it over the pin
@@ -1633,7 +1633,7 @@ def test_a_short_option_from_claudes_help_still_launches_gh_373(box):
 
 
 @pytest.mark.parametrize('argv', [
-    ['rm', ''], ['mv', ''], ['mv', '', 'x'], ['mv', 'x', ''], ['cred', ''], ['cred', '-i'],
+    ['rm', ''], ['mv', ''], ['mv', '', 'x'], ['mv', 'x', ''],
     ['models', ''], ['probe', ''],
 ], ids=lambda a: repr(a))
 def test_a_left_out_name_keeps_the_usage_line_gh_373(box, argv):
@@ -1646,6 +1646,20 @@ def test_a_left_out_name_keeps_the_usage_line_gh_373(box, argv):
     assert result.returncode == 1, (result.stdout, result.stderr)
     assert 'usage: ' + usage[len('Usage: '):] in result.stderr, result.stderr
     assert 'invalid profile name' not in result.stderr
+
+
+@pytest.mark.parametrize('argv', [['cred', ''], ['cred', '-i']], ids=repr)
+def test_cred_with_a_left_out_name_lists_the_readable_profiles_gh_1248(box, argv):
+    seed(box)
+    result = box.run(*argv)
+    assert result.returncode == 1, (result.stdout, result.stderr)
+    assert result.stdout == '', (result.stdout, result.stderr)
+    assert 'invalid profile name' not in result.stderr
+    assert 'selection needs a terminal' in result.stderr, result.stderr
+    assert 'pass the value directly: ccmorph cred <profile>' in result.stderr, result.stderr
+    listing = result.stderr.split('ccmorph:', 1)[0]
+    assert 'gw' in listing and 'tok' in listing, result.stderr
+    assert 'work' not in listing  # the keyless profile has nothing to read
 
 
 @pytest.mark.parametrize('flag', ['--filtered', '--filtered-json'])
@@ -2222,6 +2236,36 @@ def test_router_status_legend_links_pace_to_priority_1212(box):
         'reserved keeps it for you alone, disabled is off, unavailable is in a backoff',
     ):
         assert kept in flat, (kept, out.stdout)
+
+
+def test_router_explains_single_profile_and_no_pick_gh_1248(box):
+    box.env['XDG_STATE_HOME'] = str(box.home / '.local/state')
+    box.env.pop('MODEL_WINDOW_PROFILE_CONF', None)
+    note = 'Only one profile is saved, so the router cannot switch to another profile.'
+    empty = box.run('router', 'on')
+    assert empty.returncode == 0 and 'No profiles yet' in empty.stdout
+    assert note not in empty.stdout
+    box.conf('first', 'type=token\n')
+    ledger = _router_state(box) / 'ledger.jsonl'
+    for flags in ((), ('--json',)):
+        result = box.run('router', 'dispatch', '--dry-run', '--no-decider', '--family', 'openai',
+                         *flags, 'write a note')
+        assert result.returncode == 3, result.stderr
+        assert 'See: ccmorph help router' in result.stderr
+        if flags:
+            assert not json.loads(result.stdout).get('pick')
+        else:
+            assert 'No available profile has a model that matches this task.' in result.stdout
+        assert not ledger.exists()
+    usage = box.run('router', 'accept')
+    assert usage.returncode == 2
+    assert 'ID is the route or run ID' in usage.stderr and 'whether tests passed' in usage.stderr
+    for name in ('first', 'second'):
+        box.conf(name, 'type=token\n')
+        for verb in ('on', 'status'):
+            result = box.run('router', verb)
+            assert result.returncode == 0, result.stderr
+            assert (note in result.stdout) == (name == 'first'), result.stdout
 
 
 def test_router_status_with_no_profiles_keeps_no_decision_or_legend_1212(box):

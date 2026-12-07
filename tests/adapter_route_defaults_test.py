@@ -76,7 +76,12 @@ print(json.dumps({'argv': sys.argv[1:],
 PY
 '''
 CURL = '''#!/bin/sh
-for a do case "$a" in *http_code*) echo 200; exit 0 ;; esac; done
+for a do
+  case "$a" in
+    -D) printf 'HTTP/1.1 200 OK\\r\\n\\r\\n'; exit 0 ;;
+    *http_code*) echo 200; exit 0 ;;
+  esac
+done
 exit 1
 '''
 # The launcher relies on the adapter's own --parent-pid poll to stop it
@@ -129,7 +134,7 @@ class Launch:
         # macOS PATH and a Linux one that could never match. zsh is in /bin or
         # /usr/bin on every host this repo runs its suites on, and both are here.
         self.env = {'HOME': str(home), 'PATH': f'{home}/bin:/usr/bin:/bin',
-                    'LANG': 'C.UTF-8', 'XDG_CONFIG_HOME': str(home / '.config'),
+                    'LANG': 'C.UTF-8', 'TMPDIR': str(home), 'XDG_CONFIG_HOME': str(home / '.config'),
                     'CCMORPH_STATE_DIR': str(self.state), 'CCMORPH_LIB_DIR': str(self.state / 'lib')}
         assert shutil.which('zsh', path=self.env['PATH']), f'no zsh on {self.env["PATH"]}'
         self.last = None

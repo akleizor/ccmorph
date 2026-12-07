@@ -30,6 +30,11 @@ type uiTheme struct {
 	// rows, when the caller asked for one. It lives on the invocation's theme,
 	// never in a global renderer, so no other picker inherits it.
 	footer string
+	// directHint is the command the caller can run in place of a picker that
+	// no terminal can carry. It joins this picker's refusal only, the way the
+	// footer joins only its menu; callers without a direct form leave it
+	// empty and get the generic line they always got (#1248).
+	directHint string
 }
 
 var fzfTheme = "fg:-1,bg:-1,hl:#b1b9f9,fg+:#b1b9f9,bg+:-1,hl+:#b1b9f9,pointer:#b1b9f9,marker:#b1b9f9,prompt:#d77757,header:#999999,info:#999999,border:#888888"
@@ -824,10 +829,19 @@ func (t uiTheme) footLine(columns int) string {
 // terminal to pick with, 128+n signal. An optional footer is the one non-row
 // line a menu prints under its rows; existing callers omit it and get none.
 func uiSelect(mode, title, rows, display string, footer ...string) (string, int) {
+	return uiSelectHinted("", mode, title, rows, display, footer...)
+}
+
+// uiSelectHinted is uiSelect for a caller whose choice has a direct command
+// worth spelling out when no picker can run: the hint names that command in
+// the no-terminal refusal (#1248). An empty hint is uiSelect's generic line,
+// word for word.
+func uiSelectHinted(hint, mode, title, rows, display string, footer ...string) (string, int) {
 	if display == "" {
 		display = "labels"
 	}
 	t := themeFor(2)
+	t.directHint = hint
 	if len(footer) > 0 {
 		t.footer = footer[0]
 	}
@@ -1576,10 +1590,8 @@ func (t uiTheme) native(prompt string, rows []string, display string) (string, i
 		// Real values first, and only real values: one bare ID a line, never
 		// the menu's row format and never its @-records, so the refusal ends
 		// at its help line over a list a person can pass back (#840, GH-971).
-		if rows := publicRows(rows); len(rows) > 0 {
-			fmt.Fprintln(os.Stderr, strings.Join(rows, "\n"))
-		}
-		uiErr(t, "selection needs a terminal; pass the value directly")
+		// The native picker draws, so fzf has no part in the cause.
+		t.refuseNoTerminal(rows, true)
 		// rc 2, not a cancel: no picker ran, so the caller needs the direct
 		// command, not a Cancelled line.
 		return "", 2
@@ -2026,16 +2038,21 @@ func publicRows(rows []string) []string {
 // sentence (#840). fzfNamed tells a caller who already has fzf that what is
 // missing is the terminal it cannot reach — naming the tool would send them
 // after what they hold (#725). The menus' @-records stay out of the listing:
-// they are bookkeeping, not values the direct command takes (#840).
+// they are bookkeeping, not values the direct command takes (#840). When the
+// caller gave a directHint, it joins the line: the listing names the values,
+// the hint names the command that takes one (#1248).
 func (t uiTheme) refuseNoTerminal(rows []string, fzfNamed bool) {
 	if rows := publicRows(rows); len(rows) > 0 {
 		fmt.Fprintln(os.Stderr, strings.Join(rows, "\n"))
 	}
-	if fzfNamed {
-		uiErr(t, "selection needs a terminal; pass the value directly")
-	} else {
-		uiErr(t, "selection needs a terminal or fzf; pass the value directly")
+	cause := "selection needs a terminal; pass the value directly"
+	if !fzfNamed {
+		cause = "selection needs a terminal or fzf; pass the value directly"
 	}
+	if t.directHint != "" {
+		cause += ": " + t.directHint
+	}
+	uiErr(t, cause)
 }
 
 // uiInput is ccm_ui_input: one line, hidden when secret. rc 1 cancelled or EOF.
