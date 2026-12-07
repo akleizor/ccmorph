@@ -76,7 +76,7 @@ func (l *launcher) add(args []string) int {
 		// below names the machine's own install step.
 		rows += "\nmore\tMore sign-ins\tNeeds cliproxyapi: " + browserLogins
 	}
-	choice, ok := l.menu("native", "Sign-in method — "+name, rows, addHelpFooter, func(v string) (string, string, bool) {
+	choice, ok := l.menu("native", "Sign-in method — "+name, rows, addHelpFooter, signInInputEnded(name), func(v string) (string, string, bool) {
 		if _, _, ok := methodAction(v, providers, haveBridge); !ok {
 			return "", "not a sign-in method — enter a number from the list or a name", false
 		}
@@ -126,6 +126,24 @@ const menuTryLimit = 3
 // picker, the help page and its tests cannot drift apart.
 const addHelpFooter = "details: ccmorph help add"
 
+// signInInputEnded is what the first add menu says to a piped stream that ends
+// before it answers: the same refusal every other picker prints for a selection
+// no terminal is there to carry, with the shape of the pipe that works on that
+// one line (#1246). A reader told only that a terminal is needed has nothing to
+// run instead — INTENT promise 8 wants the reason and the next step together,
+// since a refusal the reader cannot act on is the same silence in another font.
+//
+// The example is `2`, the Claude token: that row is second whatever the machine
+// carries, while the gateway rows after it move with the bridge's own list
+// (#414), and the numbers this line teaches are the ones the menu above prints.
+// The credential is named and never spelled, so the sentence a reader copies
+// out of the scrollback cannot carry a secret into their shell history or this
+// run's log (INTENT promise 5).
+func signInInputEnded(name string) string {
+	return "selection needs a terminal; pass the value directly: pipe one answer per line to ccmorph add " +
+		name + " (for example, 2 then the Claude token)"
+}
+
 // menu is a wizard menu: a native picker on a terminal, which cannot be
 // answered wrongly; on a pipe, the list and a loop (#727). Before, the piped
 // menu read one line and shared its exit with cancel, so the issue's typed
@@ -134,7 +152,17 @@ const addHelpFooter = "details: ccmorph help add"
 // deliberate ways out stay: EOF, and q, the word the numbered menu names.
 // footer is the optional non-row line under the rows; a caller that passes ""
 // gets none, and only the first add menu passes one.
-func (l *launcher) menu(mode, title, rows, footer string, match func(string) (string, string, bool)) (string, bool) {
+//
+// inputEnded is said when a piped menu asks and the stream has nothing left to
+// answer with. Only the menu a reader has no other way into says it — the first
+// add menu (#1246) — and every later menu passes "": a reader who reached the
+// second one already answered this numeric format once, so a stream that ends
+// there ran short of lines rather than lacking a terminal, and the terminal's
+// advice would be a false diagnosis. The loop's other ways out name themselves
+// and are left alone: `q` and the exhausted retry budget print their own lines
+// below, and a terminal's Escape is answered in the branch above, which returns
+// before this loop.
+func (l *launcher) menu(mode, title, rows, footer, inputEnded string, match func(string) (string, string, bool)) (string, bool) {
 	if isTTY(0) {
 		v, rc := uiSelect(mode, title, rows, "", footer)
 		return v, rc == 0
@@ -149,6 +177,9 @@ func (l *launcher) menu(mode, title, rows, footer string, match func(string) (st
 	for wrong := 1; ; wrong++ {
 		v, rc := uiInput("> ", false)
 		if rc != 0 {
+			if inputEnded != "" {
+				uiErr(t, inputEnded) // the menu asked; the stream had nothing to answer with
+			}
 			return "", false
 		}
 		if v == "q" || v == "Q" {
@@ -623,7 +654,10 @@ func (l *launcher) addAPIKey(name string) int {
 		}
 	}
 	rows = append(rows, "custom\tCustom endpoint\tAnthropic or any gateway URL")
-	pick, ok := l.menu("search", "Provider — "+name, strings.Join(rows, "\n"), "", func(v string) (string, string, bool) {
+	// "" for inputEnded: whoever reaches this second menu answered the first
+	// menu's numbers, so a stream ending now is a short pipe, not a terminal
+	// that was never there (#1246).
+	pick, ok := l.menu("search", "Provider — "+name, strings.Join(rows, "\n"), "", "", func(v string) (string, string, bool) {
 		p := v
 		if n, err := strconv.Atoi(v); err == nil && n >= 1 && n <= len(rows) {
 			p = rowID(rows[n-1])

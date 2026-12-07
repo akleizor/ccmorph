@@ -9,7 +9,7 @@ list length the picker may change.
 """
 from __future__ import annotations
 
-import fcntl, json, os, pty, re, select, shutil, signal, struct, subprocess, sys, tempfile, termios, time, unittest
+import fcntl, json, os, pty, re, select, shutil, signal, socket, struct, subprocess, sys, tempfile, termios, time, unittest
 from pathlib import Path
 from unittest.mock import patch
 
@@ -1775,6 +1775,9 @@ class PickerTTYTest(unittest.TestCase):
         self.assertIn('\x1b[38;2;177;185;249mClaude account\x1b[0m    \x1b[38;2;153;153;153mBrowser sign-in to your Claude account\x1b[0m', out)
         self.assertIn('Browser/device, may open a browser, cliproxyapi:', out)  # the stub bridge's row
         self.assertIn('details: ccmorph help add', out)
+        # The pipe's fallback explains a stream that cannot carry a selection;
+        # a terminal that cancelled its pick must never print it.
+        self.assertNotIn('selection needs a terminal', out)
         self.assertNotIn('type to filter', out)
         self.assertNotIn('Select [', out)
         self.assertFalse((self.tmp / 'fzf.log').exists())
@@ -1830,6 +1833,9 @@ class PickerTTYTest(unittest.TestCase):
         self.assertNotIn('Configure model', out)
         self.assertNotIn('Save changes?', out)
         self.assertNotIn('sk-ant-oat01-picker-echo-fixture-not-real-00000000000', out)
+        # A picker a terminal answered needs no pipe advice: the fallback
+        # belongs to a stream that ended, never to a finished add.
+        self.assertNotIn('selection needs a terminal', out)
         self.assertIn('Next: ccmorph run demo', out)
         self.assertIsNone(self.field('demo', 'model'))
         self.assertIsNone(self.field('demo', 'effort'))
@@ -1880,6 +1886,145 @@ class PickerTTYTest(unittest.TestCase):
             self.assertIn(row, flat, out)
         for residue in ('Enter Submit', '❯', 'Select [', '(q to cancel)', '↑/↓ Move', '…'):
             self.assertNotIn(residue, flat)
+
+    # gh_1246: the sign-in menu was the one picker with no answer for a stream
+    # that cannot carry a selection. Every other picker ends such a call by
+    # naming the terminal it needs and the value to pass instead; this one
+    # printed its menu, a bare `> `, and exit 1.
+
+    @staticmethod
+    def sign_in_fallback(name):
+        """The exact line the piped sign-in menu must end stderr on: the
+        fallback the other pickers print, with its recovery guidance on that
+        same line — one answer per line, in the order the wizard takes them,
+        and the example naming a credential without spelling it (INTENT #5)."""
+        return ('ccmorph: selection needs a terminal; pass the value directly: '
+                'pipe one answer per line to ccmorph add ' + name +
+                ' (for example, 2 then the Claude token)')
+
+    def add_headless(self, name, env, argv=None, **run):
+        """`ccmorph add <name>` on the built core with no terminal to answer it.
+
+        `run` carries the child's stdin (`stdin=`, `input=`); `argv` replaces the
+        whole command line for the case that closes stdin itself. Every run is
+        bounded by HANG_TIMEOUT and starts its own session, so the core meets
+        the pipe it is given and no terminal this test happens to hold.
+        """
+        cmd = argv if argv is not None else [str(ROOT / 'bin/ccmorph'), 'add', name]
+        return subprocess.run(cmd, env=env, capture_output=True, text=True,
+                              timeout=HANG_TIMEOUT, start_new_session=True, **run)
+
+    def assert_no_saved_profile(self, name):
+        """None of what a saved profile is made of exists afterwards: no conf,
+        no private profile or auth directory, no active marker."""
+        for path in (self.state / f'{name}.conf', self.state / 'profiles' / name,
+                     self.state / 'auth' / name, self.state / 'active'):
+            self.assertFalse(path.exists(), str(path))
+
+    def test_add_sign_in_eof_explains_numbered_input_gh_1246(self):
+        """Issue #1246: `ccmorph add ci1 < /dev/null` — the README's scripts/CI
+        sign-in — printed the whole sign-in menu, a bare prompt and exit 1, with
+        no word that a terminal was required or that a numbered format exists.
+        A stream that ends at the sign-in menu now ends on the shared fallback,
+        which names the numeric pipe form on that one line, and saves nothing."""
+        env = {**self.env(fzf=False), 'NO_COLOR': '1'}
+        for name, run in (
+                ('devnull', {'stdin': subprocess.DEVNULL}),
+                ('emptypipe', {'input': ''}),
+                # stdin closed before the core starts: the same stream that
+                # cannot answer, with no descriptor left to answer from.
+                ('closedstdin', {'argv': ['sh', '-c', 'exec 0<&-; exec "$@"', 'sh',
+                                          str(ROOT / 'bin/ccmorph'), 'add', 'closedstdin']}),
+                ('junk', {'input': 'nope\n'}),
+        ):
+            with self.subTest(stdin=name):
+                result = self.add_headless(name, env, **run)
+                self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+                # stdout stays no menu transcript: the list and what is said
+                # about it are the picker's own screen, and that is stderr.
+                self.assertEqual(result.stdout, '', result.stdout)
+                self.assertEqual(result.stderr.rstrip('\n').splitlines()[-1],
+                                 self.sign_in_fallback(name), result.stderr)
+                self.assertEqual(result.stderr.count('selection needs a terminal'), 1,
+                                 result.stderr)
+                # The diagnosis explains a screen the reader can still see: the
+                # labeled menu and its footer stay on stderr above it.
+                self.assertIn('Claude token', result.stderr, result.stderr)
+                self.assertIn('details: ccmorph help add', result.stderr, result.stderr)
+                if run.get('input'):
+                    # An answer that matched no row is still answered on its own
+                    # terms first; only the stream ending earns the fallback.
+                    self.assertIn('(try 1 of 3)', result.stderr, result.stderr)
+                    self.assertLess(result.stderr.index('try 1 of 3'),
+                                    result.stderr.index('selection needs a terminal'),
+                                    result.stderr)
+                self.assert_no_saved_profile(name)
+
+    def test_add_numbered_pipes_still_save_gh_1246(self):
+        """The fallback must not cost the pipe that already worked: the form the
+        issue's reporter reached for — a method number and its credential, one
+        answer per line — still saves the profile it names, for the offline
+        Claude token and for a custom endpoint's URL and key alike, with no word
+        about a terminal and nothing pasted echoed back (INTENT promise 5)."""
+        env = {**self.env(fzf=False), 'NO_COLOR': '1'}
+        token = 'sk-ant-oat01-' + 'x' * 24
+        result = self.add_headless('tokpipe', env, input='2\n' + token + '\n')
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertEqual(self.field('tokpipe', 'type'), 'token')
+        self.assertEqual(self.field('tokpipe', 'token'), token)
+        self.assertIn('Next: ccmorph run tokpipe', result.stdout)
+        self.assertNotIn('selection needs a terminal', result.stdout + result.stderr)
+        self.assertNotIn(token, result.stdout + result.stderr)
+
+        # An address nobody listens on: bound, never accepted, so whatever this
+        # add probes — including the sizing pass it detaches — can reach no
+        # service of its own.
+        held = socket.socket()
+        held.bind(('127.0.0.1', 0))
+        self.addCleanup(held.close)
+        url = 'http://127.0.0.1:%d' % held.getsockname()[1]
+        # The Custom endpoint's number is the one printed above the prompt:
+        # after Anthropic and after every preset the core reads from its list.
+        presets = [line for line in (ROOT / 'share' / 'provider-presets.tsv')
+                   .read_text().splitlines()
+                   if line and not line.startswith('#') and len(line.split('\t')) >= 3]
+        key = 'sk-ant-fixture-' + 'k' * 20
+        # The last answer carries no newline: a heredoc-style pipe ends on the
+        # credential itself, and that line is still an answer.
+        result = self.add_headless('urlpipe', env,
+                                   input='3\n%d\n%s\n' % (2 + len(presets), url) + key)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertEqual(self.field('urlpipe', 'type'), 'apikey')
+        self.assertEqual(self.field('urlpipe', 'base_url'), url)
+        self.assertEqual(self.field('urlpipe', 'api_key'), key)
+        self.assertIn('Next: ccmorph run urlpipe', result.stdout)
+        self.assertNotIn('selection needs a terminal', result.stdout + result.stderr)
+        self.assertNotIn(key, result.stdout + result.stderr)
+
+    def test_add_other_exits_keep_their_messages_gh_1246(self):
+        """The new line belongs to EOF at the sign-in menu alone. The ways out
+        the menu already names read as they always did — `q` cancels, wrong
+        answers exhaust their budget — and a stream that ends later, at the
+        provider menu or at the token prompt, still says nothing it did not say
+        before. None of them prints the fallback or saves a profile."""
+        env = {**self.env(fzf=False), 'NO_COLOR': '1'}
+        for name, answer, message, stopped_at in (
+                ('quit1', 'q\n', 'cancelled', 'Sign-in method — quit1'),
+                ('tries3', 'nope\nnope\nnope\n',
+                 'too many wrong answers at the menu (3) — cancelled',
+                 'Sign-in method — tries3'),
+                ('later1', '3\n', None, 'Provider — later1'),
+                ('later2', '2\n', None, 'Paste the Claude token'),
+        ):
+            with self.subTest(answer=answer):
+                result = self.add_headless(name, env, input=answer)
+                self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+                combined = result.stdout + result.stderr
+                self.assertIn(stopped_at, result.stderr, combined)
+                self.assertNotIn('selection needs a terminal', combined, combined)
+                if message is not None:
+                    self.assertIn(message, result.stderr, combined)
+                self.assert_no_saved_profile(name)
 
     def test_add_picker_discloses_sign_in_methods_gh_1210(self):
         """Issue #1210: the first add screen said only bare labels, so choosing
