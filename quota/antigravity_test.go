@@ -65,27 +65,54 @@ func TestAntigravityReadsThePlansOwnPools(t *testing.T) {
 	}
 }
 
-// readAntigravityWith serves both endpoints with the given answers and reads
+// antigravityCase is one read's served answers: what each endpoint replies
+// (or fails with), and whether a last good reading sits in the cache.
+type antigravityCase struct {
+	summaryStatus int
+	summaryBody   string
+	summaryFails  bool // a transport error, not any HTTP reply
+	listStatus    int
+	listBody      string
+	cached        bool // a save()d last good reading stands in the cache
+}
+
+// readAntigravityServing serves both endpoints with the given case and reads
 // one Antigravity profile from a fresh home and clock.
-func readAntigravityWith(t *testing.T, quotaStatus, listStatus int, quotaBody, listBody string) Entry {
+func readAntigravityServing(t *testing.T, c antigravityCase) Entry {
 	t.Helper()
 	useClock(t, time.Date(2026, 11, 19, 9, 0, 0, 0, time.UTC))
 	t.Setenv("XDG_STATE_HOME", t.TempDir())
 	useTransport(t, func(r *http.Request) (*http.Response, error) {
 		switch r.URL.String() {
 		case antigravityQuotaURL:
-			return reply(quotaStatus, quotaBody), nil
+			if c.summaryFails {
+				return nil, errors.New("dial tcp: refused")
+			}
+			return reply(c.summaryStatus, c.summaryBody), nil
 		case antigravityModelsURL:
-			return reply(listStatus, listBody), nil
+			return reply(c.listStatus, c.listBody), nil
 		}
 		return reply(404, ""), nil
 	})
+	if c.cached {
+		save("gp", Reading{Windows: []Window{{ID: "7d", Label: "7d gemini", Used: ptr(0.25)}}, ReadAt: now().Unix() - 60})
+	}
 	dir := t.TempDir()
 	cred := `{"type":"antigravity","access_token":"live","project_id":"p-1","expired":"2026-11-19T10:00:00Z"}`
 	if err := os.WriteFile(filepath.Join(dir, "a.json"), []byte(cred), 0o600); err != nil {
 		t.Fatal(err)
 	}
 	return readAntigravity(httpClient(), "gp", dir)
+}
+
+// readAntigravityWith serves both endpoints with the given status codes and
+// bodies and reads one Antigravity profile, with an empty cache.
+func readAntigravityWith(t *testing.T, quotaStatus, listStatus int, quotaBody, listBody string) Entry {
+	t.Helper()
+	return readAntigravityServing(t, antigravityCase{
+		summaryStatus: quotaStatus, summaryBody: quotaBody,
+		listStatus: listStatus, listBody: listBody,
+	})
 }
 
 // TestAntigravityNamesAPoolItCannotAttribute: a pool that names no model, or a
@@ -120,26 +147,54 @@ func TestAntigravityNamesAPoolItCannotAttribute(t *testing.T) {
 }
 
 // TestAntigravityReportsAFailedRead: each endpoint's failure is named with its
-// own words, and nothing is served from it.
+// own words, and nothing is served from it. A refusal of the token — both
+// endpoints answering 401 or 403 — is the list's sign-in rung, never the
+// summary's degrade: the cached numbers belong to a sign-in that is gone
+// (#1241). A refusal the list alone did not answer keeps the degrade.
 func TestAntigravityReportsAFailedRead(t *testing.T) {
 	cases := []struct {
-		name          string
-		summaryStatus int
-		summaryBody   string
-		listStatus    int
-		want          string
+		name  string
+		read  antigravityCase
+		want  string
+		stale bool // the degrade: the cached reading stands in, named by reason
 	}{
-		{"summary-down", 500, "", 200, "the plan's quota summary answered 500"},
-		{"summary-unreadable", 200, "not json", 200, "unreadable quota summary"},
-		{"list-down", 200, antigravitySummaryReply, 500, "usage endpoint answered 500"},
+		{"summary-down", antigravityCase{summaryStatus: 500, listStatus: 200, listBody: antigravityModelList},
+			"the plan's quota summary answered 500", false},
+		{"summary-unreadable", antigravityCase{summaryStatus: 200, summaryBody: "not json", listStatus: 200, listBody: antigravityModelList},
+			"unreadable quota summary", false},
+		{"list-down", antigravityCase{summaryStatus: 200, summaryBody: antigravitySummaryReply, listStatus: 500, listBody: antigravityModelList},
+			"usage endpoint answered 500", false},
+		{"both-refused", antigravityCase{summaryStatus: 401, listStatus: 401, listBody: antigravityModelList},
+			"sign-in refused; start a session on it to sign in", false},
+		{"both-forbidden", antigravityCase{summaryStatus: 403, listStatus: 403, listBody: antigravityModelList},
+			"sign-in refused; start a session on it to sign in", false},
+		{"both-refused-cached", antigravityCase{summaryStatus: 401, listStatus: 401, listBody: antigravityModelList, cached: true},
+			"sign-in refused; start a session on it to sign in", false},
+		{"list-refused", antigravityCase{summaryStatus: 200, summaryBody: antigravitySummaryReply, listStatus: 401, listBody: antigravityModelList},
+			"sign-in refused; start a session on it to sign in", false},
+		{"summary-refused", antigravityCase{summaryStatus: 401, listStatus: 200, listBody: antigravityModelList},
+			"the plan's quota summary answered 401", false},
+		{"summary-refused-cached", antigravityCase{summaryStatus: 401, listStatus: 200, listBody: antigravityModelList, cached: true},
+			"endpoint error", true},
+		{"summary-unreachable", antigravityCase{summaryFails: true, listStatus: 200, listBody: antigravityModelList},
+			"the plan's quota summary is unreachable", false},
+		{"summary-rate-limited", antigravityCase{summaryStatus: 429, listStatus: 200, listBody: antigravityModelList},
+			"the plan's quota summary is rate-limiting", false},
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
-			e := readAntigravityWith(t, c.summaryStatus, c.listStatus, c.summaryBody, antigravityModelList)
+			e := readAntigravityServing(t, c.read)
 			if !strings.Contains(e.Error, c.want) {
 				t.Fatalf("error %q, want %q", e.Error, c.want)
 			}
-			if len(e.Windows) != 0 {
+			if e.Stale != c.stale {
+				t.Fatalf("stale %v, want %v (error %q)", e.Stale, c.stale, e.Error)
+			}
+			if c.stale {
+				if len(e.Windows) == 0 {
+					t.Fatalf("the degrade keeps the cached reading: %+v", e.Windows)
+				}
+			} else if len(e.Windows) != 0 {
 				t.Fatalf("a failed read must carry no window: %+v", e.Windows)
 			}
 		})

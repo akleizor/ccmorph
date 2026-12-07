@@ -38,10 +38,13 @@ func readAntigravity(client *http.Client, name, dir string) Entry {
 		return e
 	}
 	quota, list := antigravityAnswers(client, a)
-	if v, ok := antigravitySummaryVerdict(e, quota); !ok {
+	// The list is judged first: its sign-in rung is the whole read's, and it
+	// must fire before the summary's degrade can turn a refused sign-in into
+	// a stale row — the summary verdict's premise is this call order (#1241).
+	if v, ok := usageVerdict(e, list.status, list.err); !ok {
 		return v
 	}
-	if v, ok := usageVerdict(e, list.status, list.err); !ok {
+	if v, ok := antigravitySummaryVerdict(e, quota); !ok {
 		return v
 	}
 	models, merr := antigravityModels(list.body)
@@ -60,10 +63,11 @@ func readAntigravity(client *http.Client, name, dir string) Entry {
 	return e
 }
 
-// antigravitySummaryVerdict is the quota summary's own ladder. A refusal here
-// is not a refused sign-in — the same token answered the model list — so the
-// row names the endpoint and keeps its last good reading, the way a
-// rate-limited or unreachable read does.
+// antigravitySummaryVerdict is the quota summary's own ladder. Its premise —
+// a refusal here is not a refused sign-in, the same token answered the model
+// list — is enforced by readAntigravity calling it only after that list's
+// usageVerdict passed; on this rung the row names the endpoint and keeps its
+// last good reading, the way a rate-limited or unreachable read does.
 func antigravitySummaryVerdict(e Entry, a antigravityAnswer) (Entry, bool) {
 	const what = "the plan's quota summary"
 	switch {
