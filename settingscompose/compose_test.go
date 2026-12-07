@@ -12,6 +12,8 @@ import (
 	"strings"
 	"syscall"
 	"testing"
+
+	"github.com/akleizor/ccmorph/ordjson"
 )
 
 func write(t *testing.T, path, text string) {
@@ -811,5 +813,81 @@ func TestBackupPruneKeepsExactlyKeepBackupsUnderABracketedProfileDir(t *testing.
 	}
 	if fresh != 1 {
 		t.Fatalf("the prune left %d just-written backups, want the one it just made", fresh)
+	}
+}
+
+// GH-1249: the one reading of the layers other readers share must keep an env
+// key inherited from a lower layer whatever a profile's older tombstone asks
+// for, must read the files the way the projection reads them — a BOM and all —
+// and must honour the shared policy's choices without letting it drop a key.
+func TestMergedViewKeepsInheritedEnvKeys(t *testing.T) {
+	dir := t.TempDir()
+	canon := filepath.Join(dir, "settings.json")
+	layer := filepath.Join(dir, LayerFile)
+	policy := filepath.Join(dir, policyFile)
+	write(t, canon, "\ufeff"+`{"env":{"BASH_DEFAULT_TIMEOUT_MS":"15000"},"theme":"dark"}`)
+	write(t, layer, fmt.Sprintf(`{"%s":[["env","BASH_DEFAULT_TIMEOUT_MS"],["theme"]]}`, unsetKey))
+	write(t, policy, `{"env":{"FOO":"bar"},"permissions":{"deny":["Bash(shutdown*)"]}}`)
+	view := MergedView([]string{canon, policy, layer})
+	env, ok := getObj(view, "env").(*obj)
+	if !ok {
+		t.Fatalf("view lost its env: %s", ordjson.Marshal(view, false))
+	}
+	if v, _ := env.Get("BASH_DEFAULT_TIMEOUT_MS"); v != "15000" {
+		t.Fatalf("an inherited env key vanished through its tombstone: %v", v)
+	}
+	if v, _ := env.Get("FOO"); v != "bar" {
+		t.Fatalf("the policy's own env choice vanished: %v", v)
+	}
+	if view.Has("theme") {
+		t.Fatal("a tombstone on a non-env key must still delete it")
+	}
+}
+
+// The shared policy supplies env choices, never removals: its own tombstones
+// are not read, and a scalar env is not a choice of any key.
+func TestPolicyEnvCannotDropCanonicalEnv(t *testing.T) {
+	dir := t.TempDir()
+	canon := filepath.Join(dir, "settings.json")
+	policy := filepath.Join(dir, policyFile)
+	write(t, canon, `{"env":{"BASH_MAX_TIMEOUT_MS":"15000"}}`)
+	write(t, policy, fmt.Sprintf(`{"env":null,"%s":[["env","BASH_MAX_TIMEOUT_MS"]]}`, unsetKey))
+	view := MergedView([]string{canon, policy})
+	env, ok := getObj(view, "env").(*obj)
+	if !ok {
+		t.Fatalf("a null policy env erased the canonical env block: %s", ordjson.Marshal(view, false))
+	}
+	if v, _ := env.Get("BASH_MAX_TIMEOUT_MS"); v != "15000" {
+		t.Fatalf("the policy boundary must inherit, got %v", v)
+	}
+	// The same at the projection's canonical -> policy boundary.
+	f := newFixture(t)
+	write(t, f.canonical, `{"env":{"BASH_MAX_TIMEOUT_MS":"15000"}}`)
+	f.linkPolicy(t, `{"env":"not-an-object"}`)
+	if code, stderr := f.run("materialize"); code != 0 {
+		t.Fatalf("materialize: %d %s", code, stderr)
+	}
+	doc := load(filepath.Join(f.profile, GeneratedFile))
+	if v := getPath(doc, []string{"env", "BASH_MAX_TIMEOUT_MS"}); v != "15000" {
+		t.Fatalf("a scalar policy env unset a canonical env key: %v", v)
+	}
+}
+
+// A layer's env entry that is not a string is not an explicit overwrite of an
+// inherited key, and a layer of its own keys stays its own.
+func TestALayerNonStringEnvEntryIsNoOverwriteOfAnInheritedKey(t *testing.T) {
+	f := newFixture(t)
+	write(t, f.canonical, `{"env":{"BASH_DEFAULT_TIMEOUT_MS":"15000"}}`)
+	write(t, filepath.Join(f.profile, LayerFile),
+		`{"env":{"BASH_DEFAULT_TIMEOUT_MS":600000,"NO_PROXY":"x"}}`)
+	if code, stderr := f.run("materialize"); code != 0 {
+		t.Fatalf("materialize: %d %s", code, stderr)
+	}
+	doc := load(filepath.Join(f.profile, GeneratedFile))
+	if v := getPath(doc, []string{"env", "BASH_DEFAULT_TIMEOUT_MS"}); v != "15000" {
+		t.Fatalf("a non-string layer entry overwrote an inherited env key: %v", v)
+	}
+	if v := getPath(doc, []string{"env", "NO_PROXY"}); v != "x" {
+		t.Fatalf("the layer's own env key vanished: %v", v)
 	}
 }

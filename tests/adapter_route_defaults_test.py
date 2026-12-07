@@ -217,34 +217,47 @@ def test_one_blanked_key_does_not_withhold_the_other_defaults(launch):
 # night gate's saturated host stretched it past the 60 s ceiling. Per-test
 # headroom, ceiling unchanged.
 @pytest.mark.timeout(300)
-def test_a_profile_tombstone_removes_a_canon_key_so_the_default_applies(launch):
-    """A key the profile deleted (settings-compose's $ccmorphUnset) is not chosen."""
+def test_a_profile_tombstone_cannot_unset_a_canon_env_key(launch):
+    """GH-1249: a key an older fold tombstoned is inherited again, not unset.
+
+    The old assertion expected the opposite — the tombstone removed the canon
+    key so the route default could apply — which is how the machine's Bash
+    timeouts vanished from a profile's sessions. A base env key now reaches
+    the generated settings, and the reader that counts it as a choice adds no
+    default over it.
+    """
     launch.canonical_settings({'CLAUDE_CODE_DISABLE_ADVISOR_TOOL': '0'})
     layer = launch.state / 'profiles/gw/settings.profile.json'
     layer.parent.mkdir(parents=True, exist_ok=True)
     layer.write_text(json.dumps({'$ccmorphUnset': [['env', 'CLAUDE_CODE_DISABLE_ADVISOR_TOOL']]}))
     row = launch.run()
-    assert row['advisor'] == '1', 'a tombstoned canon value must not count as a choice'
+    assert row['settings_env']['CLAUDE_CODE_DISABLE_ADVISOR_TOOL'] == '0', \
+        'a base env key must reach the generated settings through an old tombstone'
+    assert row['advisor'] is None, 'the reader counts the inherited value: no default over a choice'
 
 
-def test_a_whole_env_tombstone_removes_every_canon_key(launch):
-    """["env"] deletes the whole block in settings-compose build, canon keys included."""
+def test_a_whole_env_tombstone_cannot_unset_canon_env_keys(launch):
+    """["env"] deletes the layer's own block, never the keys inherited from canon."""
     launch.canonical_settings({'CLAUDE_CODE_DISABLE_ADVISOR_TOOL': '0'})
     layer = launch.state / 'profiles/gw/settings.profile.json'
     layer.parent.mkdir(parents=True, exist_ok=True)
     layer.write_text(json.dumps({'$ccmorphUnset': [['env']]}))
     row = launch.run()
-    assert row['advisor'] == '1', 'a whole-env tombstone must not leave canon keys chosen'
+    assert row['settings_env']['CLAUDE_CODE_DISABLE_ADVISOR_TOOL'] == '0', \
+        'a whole-env tombstone must not unset a canon env key'
+    assert row['advisor'] is None, 'the reader counts the inherited value: no default over a choice'
 
 
-def test_a_tombstoned_canon_compaction_percent_gets_the_default(launch):
-    """The percentage reader honours $ccmorphUnset like every other reader."""
+def test_a_tombstoned_canon_compaction_percent_is_inherited(launch):
+    """The percentage reader keeps the canon choice through an old tombstone."""
     launch.canonical_settings({'CLAUDE_AUTOCOMPACT_PCT_OVERRIDE': '70'})
     layer = launch.state / 'profiles/gw/settings.profile.json'
     layer.parent.mkdir(parents=True, exist_ok=True)
     layer.write_text(json.dumps({'$ccmorphUnset': [['env', 'CLAUDE_AUTOCOMPACT_PCT_OVERRIDE']]}))
     row = launch.run()
-    assert row['pct'] == '75'
+    assert row['settings_env']['CLAUDE_AUTOCOMPACT_PCT_OVERRIDE'] == '70', \
+        'the inherited percentage must reach the generated settings'
+    assert row['pct'] is None, 'the launch adds its default only where the layers chose nothing'
 
 
 def test_a_malformed_tombstone_is_ignored_so_the_canon_percent_is_kept(launch):

@@ -222,7 +222,8 @@ func readPolicy(profileDir string) *obj {
 func canonicalFor(profileDir, canonicalPath string) *obj {
 	doc := readPolicyFn(profileDir)
 	base := load(canonicalPath)
-	return merge(base, doc, nil)
+	// The shared policy may choose env values, not drop the user's (#1249).
+	return mergeLayered(base, doc, false)
 }
 
 func readBytes(path string) []byte {
@@ -812,6 +813,60 @@ func applyTombstones(doc, layer *obj) {
 	}
 }
 
+// isEnvPath is the whole env block or one key under it.
+func isEnvPath(path []string) bool {
+	return len(path) > 0 && path[0] == "env"
+}
+
+// mergeLayered merges one settings layer over the document built so far and
+// keeps every env key inherited from under it (#1249): one source of truth for
+// a base setting means a layer may choose a value for an env key, and may
+// delete keys of its own, but it may not silently unset what a lower layer
+// supplies — the machine's Bash timeouts must reach the session a profile
+// runs. For an inherited key the layer's explicit string is the layer's choice,
+// even where an older tombstone conflicts; a scalar/null env or a non-string
+// per-key entry is not an explicit overwrite, so the value from under the layer
+// stands. Tombstones apply except for a shared policy, whose deletions never
+// reached settings before and do not now.
+func mergeLayered(data, layer *obj, withTombstones bool) *obj {
+	out := merge(data, withoutTombstones(layer), nil)
+	if withTombstones {
+		applyTombstones(out, layer)
+	}
+	inheritEnv(out, data, layer)
+	return out
+}
+
+// inheritEnv puts back every env key the pre-layer document carried. For each
+// one the layer's explicit string wins; anything else the layer spells for
+// that key is not a choice, and the pre-layer value stands.
+func inheritEnv(out, pre, layer *obj) {
+	baseEnv, isObj := getPath(pre, []string{"env"}).(*obj)
+	if !isObj || baseEnv.Len() == 0 {
+		return
+	}
+	outEnv, isObj := getObj(out, "env").(*obj)
+	if !isObj {
+		// The layer replaced env with a scalar or null: no key of it is chosen,
+		// and the inherited keys have nowhere to sit until env is an object again.
+		outEnv = ordjson.New()
+		out.Set("env", outEnv)
+	}
+	layerEnv, _ := getPath(layer, []string{"env"}).(*obj)
+	for _, k := range baseEnv.Keys() {
+		base, _ := baseEnv.Get(k)
+		if layerEnv != nil {
+			if v, ok := layerEnv.Get(k); ok {
+				if _, isString := v.(string); isString {
+					outEnv.Set(k, v)
+					continue
+				}
+			}
+		}
+		outEnv.Set(k, ordjson.Clone(base))
+	}
+}
+
 func setTombstones(layer *obj, paths [][]string) {
 	sort.Slice(paths, func(i, j int) bool { return pathLess(paths[i], paths[j]) })
 	var unique [][]string
@@ -883,6 +938,13 @@ func fold(base, current, layerIn, canonical *obj, mapping map[string]bool) *obj 
 				walk(bo, ao, here)
 			case after == missing:
 				deletePath(layer, here)
+				// Deleting an inherited env key — or the whole generated env
+				// block — deletes the local override and returns the key to
+				// inheritance: the layer may not silently unset a base env
+				// key, so the deletion records no tombstone (#1249).
+				if isEnvPath(here) {
+					break
+				}
 				// A deleted top-level statusLine must stay deleted: it was the
 				// profile's own or the projection's (#275), and either way the
 				// next projection would bring one back.
@@ -977,8 +1039,7 @@ func isProjectedLine(v value) bool {
 
 func build(profileName string, canonical, layerIn, saved *obj, strip, mapping map[string]bool, acw *int64, usageHook string) *obj {
 	layer := withoutInheritedHooks(layerIn, canonical)
-	data := merge(canonical, withoutTombstones(layer), nil)
-	applyTombstones(data, layer)
+	data := mergeLayered(canonical, layer, true)
 	data.Delete("model")
 	data.Delete("effortLevel")
 	if ms := getObj(data, "modelSettings"); ordjson.Truthy(ms) {
@@ -1202,8 +1263,7 @@ func carriesPolicyUnsafe(profileDir string, policy *obj) bool {
 		return false
 	}
 	layer := load(join(profileDir, LayerFile))
-	expected := merge(policy, withoutTombstones(layer), nil)
-	applyTombstones(expected, layer)
+	expected := mergeLayered(policy, layer, true)
 
 	var held func(v value, here []string) bool
 	held = func(v value, here []string) bool {
@@ -1522,27 +1582,20 @@ func MainWithLive(args []string, stderr io.Writer, live *os.File) int {
 }
 
 // MergedView is what settings.json would hold for these layers, canon first: the
-// merge plus every layer's tombstones, except a shared policy's. An unreadable or
-// non-object layer is skipped. It is the one reading of the layers other readers share.
+// merge plus every layer's tombstones, except a shared policy's, with every
+// inherited env key kept whatever a layer's older tombstone asked for (#1249).
+// An unreadable or non-object layer is skipped; every file is read the way the
+// projection reads it, a BOM and all. It is the one reading of the layers other
+// readers share.
 func MergedView(paths []string) *ordjson.Obj {
 	data := ordjson.New()
 	if catch(func() {
 		for _, path := range paths {
 			var layer *obj
-			if catch(func() {
-				b, err := readFile(path)
-				if err != nil {
-					osFail(err)
-				}
-				layer, _ = parse(b).(*obj)
-			}) != nil || layer == nil {
+			if catch(func() { layer = load(path) }) != nil || layer == nil {
 				continue
 			}
-			data = merge(data, withoutTombstones(layer), nil)
-			if filepath.Base(path) == policyFile {
-				continue
-			}
-			applyTombstones(data, layer)
+			data = mergeLayered(data, layer, filepath.Base(path) != policyFile)
 		}
 	}) != nil {
 		return ordjson.New() // a layer too malformed to merge reads as no settings at all
