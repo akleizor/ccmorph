@@ -8,6 +8,7 @@ import shutil
 import signal
 import socket
 import subprocess
+import tempfile
 
 import pytest
 
@@ -472,21 +473,27 @@ def test_make_shim_refuses_an_occupied_staging_name_without_opening_it_issue_840
     assert (checkout / 'libexec/ccmorph-core').read_text() == 'old'
 
 
-def test_copied_lib_copies_source_not_the_checkouts_incidental_contents_issue_220(tmp_path, monkeypatch):
+@pytest.mark.parametrize("refuse_socket", (False, True), ids=("native", "refused"))
+def test_copied_lib_copies_source_not_the_checkouts_incidental_contents_issue_220(
+        tmp_path, monkeypatch, refuse_socket):
     """`copied_lib` copies the repository's own source, never the checkout's
     incidental contents: local tooling leaves data git ignores in the root — on
     this machine codegraph's `.codegraph/` — and its Unix socket cannot be
     copied at all, which failed every test that used the scaffold (#220)."""
-    planted = ROOT / '.copied-lib-regression-220'
-    shutil.rmtree(planted, ignore_errors=True)
-    planted.mkdir()
+    planted = Path(tempfile.mkdtemp(prefix='.copied-lib-regression-', dir=ROOT))
+    if refuse_socket:
+        socket_factory = socket.socket
+
+        def refuse_unix(family, *args, **kwargs):
+            if family == socket.AF_UNIX:
+                raise PermissionError("Unix sockets refused by the runner")
+            return socket_factory(family, *args, **kwargs)
+
+        monkeypatch.setattr(socket, 'socket', refuse_unix)
     (planted / 'tool.db').write_text('untracked tool data, not source')
     # Bind the relative name from inside the planted dir: the absolute one is
-    # len(ROOT)+39 bytes and macOS refuses an AF_UNIX path of 104 or more, so a
-    # checkout root longer than 64 bytes failed the gate on this bind itself,
-    # not on the regression (#715). Eleven bytes answers the limit on every
-    # checkout, and the socket still lands inside the checkout, where the
-    # copy must not reach it.
+    # subject to a platform length limit that the checkout path can exceed.
+    # The socket still lands inside the checkout, where the copy must not reach it.
     monkeypatch.chdir(planted)
     # The witness is any path in the checkout that the copy must not reach; a
     # bound socket mirrors the uncopyable tool artifact, but creation or the
@@ -496,14 +503,17 @@ def test_copied_lib_copies_source_not_the_checkouts_incidental_contents_issue_22
     # planted directory, whatever waits at a name inside it.
     sock = None
     try:
-        sock = socket.socket(socket.AF_UNIX)
-        sock.bind('daemon.sock')
-    except PermissionError:
-        if sock is not None:
-            sock.close()
-            sock = None
-        os.mkfifo('daemon.sock')
-    try:
+        try:
+            sock = socket.socket(socket.AF_UNIX)
+            sock.bind('daemon.sock')
+        except PermissionError:
+            if sock is not None:
+                sock.close()
+                sock = None
+            os.mkfifo('daemon.sock')
+            assert Path('daemon.sock').is_fifo()
+        if refuse_socket:
+            assert Path('daemon.sock').is_fifo()
         lib = copied_lib(tmp_path)
     finally:
         if sock is not None:

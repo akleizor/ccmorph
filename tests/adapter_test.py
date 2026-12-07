@@ -1492,6 +1492,14 @@ class AdapterTest(unittest.TestCase):
                                          "--inbound-token-file", str(f))
         self.assertEqual(line, f"PORT={p}")
 
+    def test_route_discovery_does_not_swallow_unexpected_socket_errors(self):
+        with mock.patch.object(socket, "socket") as factory:
+            finder = factory.return_value
+            finder.connect.side_effect = OSError(errno.EACCES, "route probe was denied")
+            with self.assertRaises(PermissionError):
+                self.test_a_listener_on_another_address_does_not_block_the_endpoint()
+            finder.close.assert_called_once_with()
+
     def _install_no_list_gateway(self):
         """A stand-in gateway that answers messages but 404s /v1/models (#357).
         Returns the handler class, whose `hits` counts the listing requests."""
