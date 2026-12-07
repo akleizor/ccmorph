@@ -12,6 +12,8 @@ import (
 	"strings"
 	"syscall"
 	"time"
+
+	"github.com/akleizor/ccmorph/util/paths"
 )
 
 const windowUsage = "usage: model-window <profile> <model> | --context <profile> <model> [tokens|auto] | --migrate"
@@ -162,7 +164,6 @@ func runLocked(args []string, stderr io.Writer) (int, error) {
 	}
 	sort.Strings(profiles)
 	var locks []*os.File
-	var taken []os.FileInfo
 	defer func() {
 		for _, f := range locks {
 			f.Close()
@@ -178,33 +179,13 @@ func runLocked(args []string, stderr io.Writer) (int, error) {
 		if heldLock(path) {
 			continue
 		}
-		lock, err := lockPath(path)
-		if err != nil {
-			return 0, err
-		}
-		f, err := os.OpenFile(lock, os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0o600)
+		f, err := paths.TakeWriterLock(lockName(path), paths.WriterOpenOrCreate, locks, func(f *os.File) error {
+			return syscall.Flock(int(f.Fd()), syscall.LOCK_EX)
+		})
 		if err != nil {
 			return 0, err
 		}
 		locks = append(locks, f)
-		fi, err := f.Stat()
-		if err != nil {
-			return 0, err
-		}
-		again := false
-		for _, prev := range taken {
-			if os.SameFile(fi, prev) {
-				again = true
-				break
-			}
-		}
-		if again { // one lock file reached under two names: already held
-			continue
-		}
-		if err := syscall.Flock(int(f.Fd()), syscall.LOCK_EX); err != nil {
-			return 0, err
-		}
-		taken = append(taken, fi)
 	}
 	cmd := exec.Command(args[2], args[3:]...)
 	cmd.Stdin, cmd.Stdout, cmd.Stderr = os.Stdin, os.Stdout, os.Stderr

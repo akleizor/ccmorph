@@ -193,8 +193,7 @@ func DiscoveredPath(conf string) string {
 
 // lockName is the conf's lock file path, kept out of the state root's listing.
 func lockName(conf string) string {
-	dir, name := filepath.Split(conf)
-	return filepath.Join(dir, ".locks", strings.TrimSuffix(name, ".conf")+".lock")
+	return paths.WriterLockPath(conf)
 }
 
 // lockPath is lockName with the .locks directory made first.
@@ -212,7 +211,7 @@ func lockPath(conf string) (string, error) {
 // work2.conf and Work2.conf can share .locks/work2.lock). Taking that file
 // again would wait forever on ourselves.
 func heldLock(conf string) bool {
-	lock, err := os.Stat(lockName(conf))
+	lock, err := os.Lstat(lockName(conf))
 	for _, held := range strings.Split(os.Getenv("CCMORPH_PROFILE_LOCK_HELD"), ":") {
 		if held == "" {
 			continue
@@ -221,7 +220,7 @@ func heldLock(conf string) bool {
 			return true
 		}
 		if err == nil {
-			if other, err := os.Stat(lockName(held)); err == nil && os.SameFile(lock, other) {
+			if other, err := os.Lstat(lockName(held)); err == nil && os.SameFile(lock, other) {
 				return true
 			}
 		}
@@ -699,22 +698,16 @@ func ProfileLockCtx(ctx context.Context, profile string, fn func() error) (bool,
 	if heldLock(path) {
 		return ran()
 	}
-	// The lock holds no configuration data; its inode stays stable across remove/recreate.
-	lock, err := lockPath(path)
+	f, err := paths.TakeWriterLock(lockName(path), paths.WriterOpenOrCreate, nil, func(f *os.File) error {
+		return flockCtx(ctx, f)
+	})
 	if err != nil {
-		return false, err
-	}
-	f, err := os.OpenFile(lock, os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0o600)
-	if err != nil {
-		return false, err
-	}
-	defer f.Close()
-	if err := flockCtx(ctx, f); err != nil {
 		if ctx.Err() != nil {
 			return false, nil
 		}
 		return false, err
 	}
+	defer f.Close()
 	return ran()
 }
 

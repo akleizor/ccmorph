@@ -62,6 +62,21 @@ def test_exact_name_mv_is_a_noop_without_taking_a_lock_gh_1248(tmp_path):
     assert {p.name: p.read_bytes() for p in state.iterdir() if p.is_file()} == before
 
 
+def test_writer_lock_symlink_is_refused_gh_1248(tmp_path):
+    home, state = fresh_state(tmp_path, conf=True)
+    sentinel = tmp_path / 'sentinel'
+    sentinel.write_text('not a lock')
+    sentinel.chmod(0o600)
+    lock = state / '.locks/gw.lock'
+    lock.parent.mkdir()
+    lock.symlink_to(sentinel)
+    conf = (state / 'gw.conf').read_bytes()
+    result = run(home, state, 'mv gw moved')
+    assert result.returncode == 1 and str(lock) in result.stderr
+    assert lock.is_symlink() and sentinel.read_text() == 'not a lock'
+    assert (state / 'gw.conf').read_bytes() == conf and not (state / 'moved.conf').exists()
+
+
 def exclusive_holder(state, name="gw"):
     """Hold the profile's live lock the way a launch's merge does: exclusively,
     past the launch path's wait."""

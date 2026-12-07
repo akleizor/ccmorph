@@ -577,22 +577,13 @@ func setupSerialize(profiles, name string) (func(), bool) {
 			return func() {}, true
 		}
 	}
-	lock := filepath.Join(filepath.Dir(profiles), ".locks", name+".lock")
-	if os.MkdirAll(filepath.Dir(lock), 0o700) != nil {
-		return func() {}, false
-	}
-	f, err := os.OpenFile(lock, os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0o600)
+	f, err := paths.TakeWriterLock(paths.WriterLockPath(conf), paths.WriterOpenOrCreate, nil, func(f *os.File) error {
+		return syscall.Flock(int(f.Fd()), syscall.LOCK_EX|syscall.LOCK_NB)
+	})
 	if err != nil {
 		return func() {}, false
 	}
-	if err := syscall.Flock(int(f.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); err != nil {
-		f.Close()
-		return func() {}, false
-	}
-	return func() {
-		syscall.Flock(int(f.Fd()), syscall.LOCK_UN)
-		f.Close()
-	}, true
+	return func() { f.Close() }, true
 }
 
 // liveSessions lists the pids of the sessions recorded under the profile's
