@@ -794,10 +794,25 @@ A plan tier (Pro, Max 5x, Max 20x, Team, Plus, Pro for Codex) is read from the
 provider's own account data, never guessed. Claude account usage is read from
 claude.ai's usage endpoint (the one `/usage` shows) with the profile's own sign-in,
 Codex subscriptions from Codex's own usage endpoint, and Google AI plans (an
-`antigravity` provider profile) from the plan's own quota summary; no inference,
-nothing billed. A Google plan keeps separate pools (Gemini models, and a pool the
-Claude and gpt-oss models share); each pool carries a weekly window and a
-five-hour one, and `--json` lists the model ids each window covers.
+`antigravity` provider profile) from the plan's quota summary and model list;
+no inference, nothing billed. Summary windows are scoped to the model IDs
+listed on each window. If the summary has no five-hour bucket for a served
+Gemini ID, a usable `quotaInfo` reading for that exact ID can supply its `5h`
+window. It never supplies a weekly window or covers a sibling model.
+
+For Antigravity, `--json` reports the unfiltered listing in `served_models` and
+maps any served IDs without a usable window to reasons in `pacing_exemptions`.
+An exemption means ccmorph won't pace that model locally; it does not mean
+Google's service is free or unlimited. `coverage_error` means the listing
+failed or was empty: any windows shown are not a complete coverage report.
+Stale readings are marked as such.
+
+For a read-only comparison on an authenticated profile, run
+`bin/ccmorph models gultra`, then `bin/ccmorph quota gultra --json`, then
+`bin/ccmorph router status` after its five-minute snapshot expires. Compare
+all IDs printed by `models` with `served_models` and the per-ID status rows,
+including IDs excluded from routing. Each listed ID should have a usable
+window that names it or an explicit exemption with a reason.
 An expired sign-in is reported, not refreshed; the next session on that profile refreshes
 it. A missing sign-in is reported with the command that restores it, and a
 Claude token is not allowed to read plan usage.
