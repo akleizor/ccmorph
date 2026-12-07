@@ -682,3 +682,78 @@ def test_run_without_claude_names_the_problem_and_the_path_it_searched(tmp_path)
     assert CLAUDE_MISSING in result.stderr, result.stderr
     assert f'PATH searched: {bindir}' in result.stderr, result.stderr
     assert 'command not found' not in result.stderr, result.stderr
+
+
+# #1248 (findings 10, 14): `models` against a dead endpoint named the failure
+# but never the command that checks the profile, and run's help never said a
+# native passthrough is a full launch. Both lines are pinned here.
+def test_models_failure_names_the_doctor_command_for_the_actual_profile_gh_1248():
+    with tempfile.TemporaryDirectory() as tmp:
+        home = Path(tmp)
+        state = home / 'state'
+        state.mkdir()
+        (state / 'gw.conf').write_text(
+            'type=apikey\napi_key=k\nbase_url=http://127.0.0.1:1\n')
+        base = {k: v for k, v in os.environ.items()
+                if not k.startswith(('CCMORPH', '_CCMORPH', 'CLAUDE_', 'ANTHROPIC_'))}
+        env = {**base, 'HOME': tmp, 'XDG_CONFIG_HOME': str(home / '.config'),
+               'CCMORPH_STATE_DIR': str(state), 'CCMORPH_LIB_DIR': str(ROOT / 'lib'),
+               'PATH': path_without('fzf', 'cliproxyapi', path=base.get('PATH', ''))}
+        result = subprocess.run([str(ROOT / 'bin/ccmorph'), 'models', 'gw'], env=env,
+                                capture_output=True, text=True, timeout=HANG_TIMEOUT)
+        assert result.returncode == 1, (result.stdout, result.stderr)
+        assert result.stdout == '', (result.stdout, result.stderr)
+        # the underlying reason stays, and the doctor pointer joins it, naming
+        # the actual profile rather than a placeholder form
+        assert 'could not reach' in result.stderr, result.stderr
+        assert 'check it: ccmorph doctor gw' in result.stderr, result.stderr
+        lines = [ln for ln in result.stderr.splitlines() if 'doctor' in ln]
+        assert lines == ['ccmorph: check it: ccmorph doctor gw'], result.stderr
+
+
+def test_models_success_gains_no_doctor_pointer_gh_1248():
+    # The pointer belongs to the failure; the successful listing keeps its
+    # shape, stdout-only, exactly as before.
+    import json as _json
+    with tempfile.TemporaryDirectory() as tmp:
+        home = Path(tmp)
+        state, bindir = home / 'state', home / 'bin'
+        state.mkdir(); bindir.mkdir()
+        (state / 'gw.conf').write_text(
+            'type=apikey\napi_key=k\nbase_url=https://gw.invalid\n')
+        (bindir / 'curl').write_text(
+            '#!/bin/sh\n'
+            'for arg in "$@"; do [ "$arg" = -w ] && { printf 200; exit 0; }; done\n'
+            'printf "%s\n" "$MODELS"\n')
+        (bindir / 'curl').chmod(0o755)
+        base = {k: v for k, v in os.environ.items()
+                if not k.startswith(('CCMORPH', '_CCMORPH', 'CLAUDE_', 'ANTHROPIC_'))}
+        env = {**base, 'HOME': tmp, 'XDG_CONFIG_HOME': str(home / '.config'),
+               'CCMORPH_STATE_DIR': str(state), 'CCMORPH_LIB_DIR': str(ROOT / 'lib'),
+               'MODELS': _json.dumps({'data': [{'id': 'm-one', 'owned_by': 'fake'}]}),
+               'PATH': str(bindir) + os.pathsep + path_without('fzf', 'cliproxyapi',
+                                                               path=base.get('PATH', ''))}
+        result = subprocess.run([str(ROOT / 'bin/ccmorph'), 'models', 'gw'], env=env,
+                                capture_output=True, text=True, timeout=HANG_TIMEOUT)
+        assert result.returncode == 0, (result.stdout, result.stderr)
+        assert 'm-one' in result.stdout, result.stdout
+        assert 'doctor' not in result.stderr, result.stderr
+
+
+def test_run_help_says_a_native_subcommand_pays_full_setup_gh_1248():
+    with tempfile.TemporaryDirectory() as tmp:
+        base = {k: v for k, v in os.environ.items()
+                if not k.startswith(('CCMORPH', '_CCMORPH', 'CLAUDE_', 'ANTHROPIC_'))}
+        env = {**base, 'HOME': tmp, 'XDG_CONFIG_HOME': str(Path(tmp) / '.config'),
+               'CCMORPH_STATE_DIR': str(Path(tmp) / 'state'),
+               'CCMORPH_LIB_DIR': str(ROOT / 'lib')}
+        # Whitespace-collapsed: the help renderer rewraps to the terminal, so
+        # a phrase may straddle a line at some widths.
+        for argv in (['help', 'run'], ['run', '--help']):
+            result = subprocess.run([str(ROOT / 'bin/ccmorph'), *argv], env=env,
+                                    capture_output=True, text=True, timeout=HANG_TIMEOUT)
+            assert result.returncode == 0, (argv, result.stderr)
+            flat = ' '.join(result.stdout.split())
+            assert 'mcp list' in flat, (argv, result.stdout)
+            assert 'normal profile setup' in flat, (argv, result.stdout)
+            assert 'wait on a slow or unreachable endpoint' in flat, (argv, result.stdout)

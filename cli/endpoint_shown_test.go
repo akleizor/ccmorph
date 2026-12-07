@@ -205,7 +205,10 @@ func TestRenderersNameTheEndpointAsSpelled(t *testing.T) {
 				t.Errorf("profile menu: want %q and no password: %q", c.shown, rows)
 			}
 			out, rc = readerOutput(t, func() int { return l.inspect([]string{"rt"}) })
-			row := "  endpoint   " + strings.TrimPrefix(c.shown, "https://") + "\n"
+			// #1248: the inspect row kept the scheme it used to trim — the
+			// trimmed form was refused by the endpoint question it is pasted
+			// back into. The row now shows the URL as every renderer spells it.
+			row := "  endpoint   " + c.shown + "\n"
 			if rc != 0 || strings.Contains(out, pwCanary) || !strings.Contains(out, row) {
 				t.Errorf("inspect: rc %d, want row %q and no password: %q", rc, row, out)
 			}

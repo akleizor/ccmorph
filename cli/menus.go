@@ -138,6 +138,15 @@ func (l *launcher) profileRows(active string, types []string, accept func(map[st
 
 // menuProfile is _ccm_menu_profile: the profile chooser, limited to types when given.
 func (l *launcher) menuProfile(types ...string) (string, bool) {
+	return l.menuProfileHinted("", types...)
+}
+
+// menuProfileHinted is menuProfile for a caller whose chooser has a direct
+// command worth naming in the no-terminal refusal: `run -i` without a
+// terminal used to list profiles under a line that never said which command
+// takes one (#1248, finding 7). An empty hint is menuProfile's generic line,
+// word for word, for every existing caller.
+func (l *launcher) menuProfileHinted(hint string, types ...string) (string, bool) {
 	rows := l.profileRows(l.active(), types, nil)
 	if len(rows) == 0 {
 		switch {
@@ -150,7 +159,7 @@ func (l *launcher) menuProfile(types ...string) (string, bool) {
 		}
 		return "", false
 	}
-	v, rc := uiSelect("search", "Profile", strings.Join(rows, "\n"), "all")
+	v, rc := uiSelectHinted(hint, "search", "Profile", strings.Join(rows, "\n"), "all")
 	return v, rc == 0 && v != ""
 }
 

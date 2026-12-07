@@ -760,6 +760,35 @@ class PickerTTYTest(unittest.TestCase):
         self.assertIn('SELECTED=<picker-beta>', out)
         self.assertEqual(self.field('demo', 'model'), 'picker-alpha')
 
+    # #1248 (finding 7): headless `run -i` listed profiles under a line that
+    # never named the command the listing was for. The refusal now names it,
+    # over a pipe whether fzf is installed or not, and launches nothing.
+    def test_run_i_without_a_terminal_names_the_direct_run(self):
+        for fzf in (False, True):
+            with self.subTest(fzf=fzf):
+                env = self.env(fzf=fzf)
+                self.profile('demo')
+                self.profile('other', endpoint='https://other.example')
+                marker = self.tmp / 'claude-ran'
+                (self.tmp / 'bin' / 'claude').write_text(
+                    '#!/bin/sh\ntouch "%s"\n' % marker)
+                (self.tmp / 'bin' / 'claude').chmod(0o755)
+                result = subprocess.run([str(ROOT / 'bin/ccmorph'), 'run', '-i'],
+                                        env=env, stdin=subprocess.DEVNULL,
+                                        capture_output=True, text=True,
+                                        timeout=HANG_TIMEOUT)
+                self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+                self.assertEqual(result.stdout, '')
+                cause = 'selection needs a terminal; pass the value directly: ccmorph run <profile>'
+                if not fzf:
+                    cause = 'selection needs a terminal or fzf; pass the value directly: ccmorph run <profile>'
+                self.assertIn(cause, result.stderr, result.stderr)
+                listing = result.stderr.split('selection needs', 1)[0]
+                self.assertIn('demo', listing)
+                self.assertIn('other', listing)
+                self.assertNotIn('old-secret', result.stdout + result.stderr)
+                self.assertFalse(marker.exists(), 'a headless refusal must not launch a session')
+
     def test_launch_picker_opens_on_the_saved_model_issue_377(self):
         """`run -i` must meet the person where `set model -i` does (#377).
 
@@ -1485,8 +1514,10 @@ class PickerTTYTest(unittest.TestCase):
             result = headless('ccmorph run -i', self.env(fzf=False))
             assert result.returncode != 0
             # Rows follow the profile name here; one bare ID a line, no tab.
+            # #1248: run's chooser names its direct command on the refusal;
+            # the bare-ID listing above it is unchanged.
             assert sorted(listing(result, 'ccmorph: selection needs a terminal or fzf; '
-                                           'pass the value directly')) == demo_rows, result.stderr
+                                           'pass the value directly: ccmorph run <profile>')) == demo_rows, result.stderr
             assert '\t' not in result.stderr
         for curl in ('ok', 'fail'):
             with self.subTest(command='set demo model, catalogue ' + curl):
@@ -1504,7 +1535,7 @@ class PickerTTYTest(unittest.TestCase):
         with self.subTest(command='run -i, fzf on PATH'):
             result = headless('ccmorph run -i', self.env(fzf=True))
             assert sorted(listing(result, 'ccmorph: selection needs a terminal; '
-                                           'pass the value directly')) == demo_rows, result.stderr
+                                           'pass the value directly: ccmorph run <profile>')) == demo_rows, result.stderr
             assert '\t' not in result.stderr
         # The inline native menu refuses in the picker's words, not fzf's,
         # because it never wanted fzf: the same bare listing ends it.

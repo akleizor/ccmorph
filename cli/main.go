@@ -1054,7 +1054,11 @@ Examples:
   ccmorph run work --model sonnet
   ccmorph run work -- --continue
 
-Native Claude help: ccmorph run <profile> --help`},
+Native Claude help: ccmorph run <profile> --help
+Other native subcommands, such as mcp list, are passed through after normal
+profile setup — the model picker, saved choices, and endpoint checks all run
+first — so they can wait on a slow or unreachable endpoint before Claude Code
+answers.`},
 	"add": {"ccmorph add <profile>", `Choose how to sign in. Only the selected method asks for credentials:
   Claude account: browser sign-in to your Claude account.
   Claude token: paste a token for scripts/CI, with no browser sign-in. Make
