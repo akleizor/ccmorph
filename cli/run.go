@@ -85,6 +85,19 @@ const (
 
 func probeVerdict(code string) probeStatus { return util.ProbeVerdict(code) }
 
+// launchKeyRejection is the launch preflight's sentence for a key its endpoint
+// refused. Both repairs are named, re-allow first: a refusal is often transient
+// — the key re-enabled on the provider's side, or Claude Code's own refusal
+// block — and `ccmorph login` re-allows the stored key without a retype, while
+// `ccmorph config` replaces it; naming only the second sent a person to retype
+// endpoint and key for a profile whose key was fine, contradicting `help
+// login` (#1247). l.err adds the prefix; the endpoint is named redacted, as
+// everywhere a base URL is printed.
+func launchKeyRejection(name, base, status string) string {
+	return fmt.Sprintf("'%s' rejected the API key for '%s' (HTTP %s) — re-allow it with: ccmorph login %s, or replace it with: ccmorph config %s",
+		profile.RedactURL(base), name, status, name, name)
+}
+
 // nativeBase is the one rule for Anthropic's own endpoint: the URL an empty
 // base_url means, and the spellings that count as that endpoint — the bare URL
 // and the trailing-slash form, util.NativeBase's list, which doctor and masking
@@ -465,8 +478,9 @@ func (l *launcher) resolveLaunch(name string, interactive, native bool, argv []s
 				// waited on an adapter whose every request repeated the rejection
 				// (#374). Both ask the way doctor does — only a rejection stops the
 				// launch, so a network that stays silent or answers anything else
-				// keeps out of the way — with the wording a gateway profile already
-				// gets. A launch that opens no session — a Claude subcommand, or its
+				// keeps out of the way — with the one line that names both repairs:
+				// login re-allows the stored key, config replaces it (#1247).
+				// A launch that opens no session — a Claude subcommand, or its
 				// version or help printout, told from a flag-shaped option value by
 				// the same arity-aware walk the flags get (#334) — passes its
 				// arguments through untouched (INTENT promise 6) and has no first
@@ -476,8 +490,7 @@ func (l *launcher) resolveLaunch(name string, interactive, native bool, argv []s
 					if !needsAdapter {
 						base, _ = nativeBase(base)
 						if _, code := probeListing(base, k, "anthropic-version: 2023-06-01"); probeVerdict(code) == probeRejected {
-							rejected, _ := strconv.Atoi(code)
-							l.err(listingFailure(name, profile.RedactURL(base), rejected))
+							l.err(launchKeyRejection(name, base, code))
 							return fail()
 						}
 					} else {
@@ -486,8 +499,7 @@ func (l *launcher) resolveLaunch(name string, interactive, native bool, argv []s
 						body, code := probeListing(base, k)
 						switch probeVerdict(code) {
 						case probeRejected:
-							rejected, _ := strconv.Atoi(code)
-							l.err(listingFailure(name, profile.RedactURL(base), rejected))
+							l.err(launchKeyRejection(name, base, code))
 							return fail()
 						case probeAccepted:
 							// The listing this pass was about to fetch anyway is

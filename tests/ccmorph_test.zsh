@@ -6513,8 +6513,8 @@ test_launch_names_a_rejected_native_key_before_the_session_opens() {
   (( st != 0 )) || { print -u2 -- 'a rejected key must stop the launch'; rc=1; }
   assert_contains "$out" "'https://api.anthropic.com' rejected the API key for 'anth' (HTTP 401)" \
     'the rejection must use the wording a gateway profile gets' || rc=1
-  assert_contains "$out" 'replace it with: ccmorph config anth' \
-    'the rejection must name the command that fixes it' || rc=1
+  assert_contains "$out" '— re-allow it with: ccmorph login anth, or replace it with: ccmorph config anth' \
+    'the rejection must name both repairs, re-allow first (#1247)' || rc=1
   [[ ! -s "$CCMORPH_TEST_LOG" ]] || { print -u2 -- 'claude started on a rejected key'; rc=1; }
 
   # A launch that opens no session asks nothing about the key: a Claude
@@ -6554,6 +6554,55 @@ test_launch_names_a_rejected_native_key_before_the_session_opens() {
   : > "$CCMORPH_TEST_LOG"
   _ccm_launch -a anth prompt >/dev/null 2>&1 || { print -u2 -- 'an accepted key must still start the session'; rc=1; }
   [[ -s "$CCMORPH_TEST_LOG" ]] || { print -u2 -- 'claude did not start on an accepted key'; rc=1; }
+
+  rm -rf "$test_home"
+  return $rc
+}
+
+test_run_names_both_repairs_for_a_rejected_api_key() {
+  # A rejected key has two repairs, and help login documents the first: re-allow
+  # the stored key with `ccmorph login`, or replace it with `ccmorph config`. A
+  # refusal is often transient, so a run-time line naming only config contradicts
+  # help and sends a person to retype endpoint and key for a profile whose key
+  # is fine. The launch names both repairs on the one line, re-allow first, and
+  # still refuses before Claude opens.
+  local test_home rc=0 out err st
+  test_home=$(mktemp -d)
+  setup_home "$test_home"
+  export _CCMORPH_PROFILE_DIRS="$HOME/.config/ccmorph/profiles"
+  mkdir -p "$HOME/.config/ccmorph/profiles/work"
+  write_apikey_conf work 'api_key=sk-run401-not-real' 'base_url=http://127.0.0.1:18999' 'model=gpt-example'
+  fake_claude_help
+  source "$CCMORPH_SOURCE"
+
+  local http_status endpoint canary='pw-run401-canary'
+  for http_status in 401 403; do
+    # 401 and 403 are both key rejections, so both must carry the advice. The
+    # 403 leg spells the base with a login part on the same host to pin the line
+    # redacted: the endpoint named, the credential in it not.
+    if [[ "$http_status" == 403 ]]; then
+      sed "s#^base_url=.*#base_url=http://user:$canary@127.0.0.1:18999#" \
+        "$HOME/.config/ccmorph/work.conf" > "$HOME/.config/ccmorph/work.conf.tmp" &&
+        mv "$HOME/.config/ccmorph/work.conf.tmp" "$HOME/.config/ccmorph/work.conf"
+    fi
+    endpoint='http://127.0.0.1:18999'
+    # The reach probe answers (the endpoint speaks); the keyed listing probe
+    # refuses. The first asks -D, the second -w %{http_code}.
+    make_fake_curl_reach "$http_status"
+    make_fake_curl_status "$http_status"
+    : > "$CCMORPH_TEST_LOG"
+    out=$(ccmorph run work -- -p hi </dev/null 2>"$HOME/run-$http_status.err"); st=$?
+    err="$(<"$HOME/run-$http_status.err")"
+    (( st == 1 )) || { print -u2 -- "[$http_status] exit $st, want 1: ${(qqq)err}${(qqq)out}"; rc=1; }
+    [[ ! -s "$CCMORPH_TEST_LOG" ]] || { print -u2 -- "[$http_status] claude started on a rejected key"; rc=1; }
+    assert_contains "$err" \
+      "ccmorph: '$endpoint' rejected the API key for 'work' (HTTP $http_status) — re-allow it with: ccmorph login work, or replace it with: ccmorph config work" \
+      "[$http_status] the rejection must name both repairs on the same line" || rc=1
+    assert_not_contains "$err" 'sk-run401-not-real' \
+      "[$http_status] the rejected key must never reach stderr" || rc=1
+    assert_not_contains "$err" "$canary" \
+      "[$http_status] URL userinfo must never reach stderr" || rc=1
+  done
 
   rm -rf "$test_home"
   return $rc
@@ -13340,6 +13389,7 @@ run_test test_profile_simple_mode_reaches_launch_without_leaking
 run_test test_apikey_profile_passes_unknown_model_window_flag
 run_test test_apikey_profile_without_model_defers_to_claude_code
 run_test test_launch_names_a_rejected_native_key_before_the_session_opens
+run_test test_run_names_both_repairs_for_a_rejected_api_key
 run_test test_apikey_profile_with_model_injects_it
 run_test test_shell_env_does_not_leak_into_a_profile
 run_test test_adapter_redirects_claude_to_the_local_port

@@ -2031,9 +2031,9 @@ func coreCalls(t *testing.T) (dir string, calls func() string) {
 }
 
 // A gateway that rejects the key refuses the launch before any adapter starts,
-// names the key and the one command that replaces it — doctor's own — whichever
-// model is named or none, and carries the rejected key to the listing once
-// (#374).
+// names the key and both repairs that answer it — login to re-allow the stored
+// key, config to replace it (#1247) — whichever model is named or none, and
+// carries the rejected key to the listing once (#374).
 func TestAGatewayThatRejectsTheKeyRefusesTheLaunchBeforeAnyAdapter(t *testing.T) {
 	for _, tc := range []struct {
 		name string
@@ -2080,8 +2080,8 @@ func TestAGatewayThatRejectsTheKeyRefusesTheLaunchBeforeAnyAdapter(t *testing.T)
 			if !strings.Contains(out, "rejected the API key") || !strings.Contains(out, "HTTP 401") {
 				t.Fatalf("the failure's first line must say the key was rejected, got: %s", out)
 			}
-			if !strings.Contains(out, "ccmorph config gw374") {
-				t.Fatalf("the failure must name the command that replaces the key, got: %s", out)
+			if !strings.Contains(out, "— re-allow it with: ccmorph login gw374, or replace it with: ccmorph config gw374") {
+				t.Fatalf("the failure must name both repairs, re-allow first, got: %s", out)
 			}
 			if strings.Contains(out, "adapter") {
 				t.Fatalf("a profile doctor says needs no translator must not mention an adapter, got: %s", out)
