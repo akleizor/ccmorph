@@ -8,6 +8,7 @@ behaviour rather than a vendor's.
 
 from __future__ import annotations
 
+import errno
 import io
 import json
 import os
@@ -1470,9 +1471,12 @@ class AdapterTest(unittest.TestCase):
             try:
                 finder.connect(("10.255.255.255", 1))   # picks the route; sends nothing
                 lan = finder.getsockname()[0]
-            except OSError:
-                # A runner with no route off itself (a private network): it has
-                # no second address to put a listener on, the same case below.
+            except OSError as e:
+                if e.errno not in (errno.ENETUNREACH, errno.EHOSTUNREACH, errno.ENETDOWN):
+                    raise
+                # No route off this runner at all (a private network): that is
+                # this machine having no second address — the confirmed
+                # absence the check below already reports — and nothing else.
                 lan = "0.0.0.0"
         finally:
             finder.close()

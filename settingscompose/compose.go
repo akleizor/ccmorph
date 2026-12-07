@@ -1307,17 +1307,43 @@ func carriesPolicyUnsafe(profileDir string, policy *obj) bool {
 	return held(policy, nil)
 }
 
+// inheritedEnv reads the expectation's sources raw — the canonical file as it
+// stands on disk and the linked policy's explicit env choices — and joins
+// them here by precedence (the policy may choose a value, never drop a base
+// key). It deliberately does not call canonicalFor: the expectation the probe
+// and the failure path hold must be derived independently of the production
+// merge, so a bug inside that merge cannot certify itself (#1249).
+func inheritedEnv(profileDir, canonicalPath string) *obj {
+	env := ordjson.New()
+	if base, isObj := getObj(load(canonicalPath), "env").(*obj); isObj {
+		for _, k := range base.Keys() {
+			v, _ := base.Get(k)
+			env.Set(k, ordjson.Clone(v))
+		}
+	}
+	if policy, isObj := getObj(readPolicyFn(profileDir), "env").(*obj); isObj {
+		for _, k := range policy.Keys() {
+			if v, ok := policy.Get(k); ok {
+				if s, isString := v.(string); isString {
+					env.Set(k, s)
+				}
+			}
+		}
+	}
+	return env
+}
+
 // expectedEnv derives, independently of any projection being checked, the env
-// a profile's settings must carry: every env key a lower layer supplies, at
-// the layer's explicit string choice where it spells one and at the inherited
-// value elsewhere; then the launch's own rules — a key the launch owns, maps
-// or strips leaves the expectation, and a mapped key comes back only when the
-// saved projection supplies its value (#1249).
-func expectedEnv(canonical, layer, saved *obj, strip, mapping map[string]bool) *obj {
+// a profile's settings must carry: every env key the raw base and policy
+// supply (inheritedEnv), at the layer's explicit string choice where it
+// spells one and at the inherited value elsewhere; then the launch's own
+// rules — a key the launch owns, maps or strips leaves the expectation, and
+// a mapped key comes back only when the saved projection supplies its value.
+// A base with no env block still owes the launch its mapped saved values.
+func expectedEnv(baseEnv, layer, saved *obj, strip, mapping map[string]bool) *obj {
 	want := ordjson.New()
-	canonEnv, isObj := getPath(canonical, []string{"env"}).(*obj)
-	if !isObj {
-		return want
+	if baseEnv == nil {
+		baseEnv = ordjson.New()
 	}
 	if layer == nil {
 		layer = ordjson.New()
@@ -1326,7 +1352,7 @@ func expectedEnv(canonical, layer, saved *obj, strip, mapping map[string]bool) *
 		saved = ordjson.New()
 	}
 	layerEnv, _ := getPath(layer, []string{"env"}).(*obj)
-	for _, k := range canonEnv.Keys() {
+	for _, k := range baseEnv.Keys() {
 		if slices.Contains(ownedEnv, k) || strip[k] || mapping[k] {
 			continue
 		}
@@ -1338,7 +1364,7 @@ func expectedEnv(canonical, layer, saved *obj, strip, mapping map[string]bool) *
 				}
 			}
 		}
-		v, _ := canonEnv.Get(k)
+		v, _ := baseEnv.Get(k)
 		want.Set(k, ordjson.Clone(v))
 	}
 	if savedEnv, isObj := getPath(saved, []string{"env"}).(*obj); isObj {
@@ -1354,6 +1380,22 @@ func expectedEnv(canonical, layer, saved *obj, strip, mapping map[string]bool) *
 		}
 	}
 	return want
+}
+
+// envStrays lists the keys a launch declared stripped that an env block still
+// carries: the strip rule is two-sided, so a produced env that re-supplies a
+// stripped key breaks it as surely as one that drops an inherited key.
+func envStrays(got *obj, strip map[string]bool) []string {
+	if got == nil || len(strip) == 0 {
+		return nil
+	}
+	var stray []string
+	for _, k := range got.Keys() {
+		if strip[k] {
+			stray = append(stray, k)
+		}
+	}
+	return stray
 }
 
 // envGaps lists the keys an expected env requires that a produced one leaves
@@ -1380,13 +1422,16 @@ func envGaps(want, got *obj) (missing, changed []string) {
 
 // gapList names gap keys in a sentence; the diagnostics of #1249 name keys and
 // files, never values.
-func gapList(missing, changed []string) string {
+func gapList(missing, changed, stray []string) string {
 	var parts []string
 	if len(missing) > 0 {
 		parts = append(parts, "unset: "+strings.Join(missing, ", "))
 	}
 	if len(changed) > 0 {
 		parts = append(parts, "changed: "+strings.Join(changed, ", "))
+	}
+	if len(stray) > 0 {
+		parts = append(parts, "present despite the launch's strip: "+strings.Join(stray, ", "))
 	}
 	return strings.Join(parts, "; ")
 }
@@ -1403,16 +1448,19 @@ func gapList(missing, changed []string) string {
 func checkEnv(profileDir, canonicalPath, generatedPath string, saved *obj, strip, mapping map[string]bool, stderr io.Writer) int {
 	var msg string
 	fail := catch(func() {
-		canonical := canonicalFor(profileDir, canonicalPath)
+		// The expectation reads the source files raw (canonical file, linked
+		// policy, profile layer); only the production dry build runs through
+		// the merge being checked, so that merge cannot certify itself.
 		layer := load(ProfileLayer(profileDir))
-		want := expectedEnv(canonical, layer, saved, strip, mapping)
-		doc := build(filepath.Base(profileDir), canonical, layer, saved, strip, mapping, nil, "")
+		want := expectedEnv(inheritedEnv(profileDir, canonicalPath), layer, saved, strip, mapping)
+		doc := build(filepath.Base(profileDir), canonicalFor(profileDir, canonicalPath), layer, saved, strip, mapping, nil, "")
 		buildEnv, isObj := getObj(doc, "env").(*obj)
 		if !isObj {
 			buildEnv = nil
 		}
-		if missing, changed := envGaps(want, buildEnv); len(missing)+len(changed) > 0 {
-			msg = fmt.Sprintf("the projection of %s does not carry this machine's env (%s) — a settingscompose bug; report it", profileDir, gapList(missing, changed))
+		if missing, changed := envGaps(want, buildEnv); len(missing)+len(changed)+len(envStrays(buildEnv, strip)) > 0 {
+			msg = fmt.Sprintf("the projection of %s does not carry this machine's env (%s) — a settingscompose bug; report it",
+				profileDir, gapList(missing, changed, envStrays(buildEnv, strip)))
 			return
 		}
 		if generatedPath == "" {
@@ -1433,9 +1481,9 @@ func checkEnv(profileDir, canonicalPath, generatedPath string, saved *obj, strip
 		if !isObj {
 			genEnv = nil
 		}
-		if missing, changed := envGaps(want, genEnv); len(missing)+len(changed) > 0 {
+		if missing, changed := envGaps(want, genEnv); len(missing)+len(changed)+len(envStrays(genEnv, strip)) > 0 {
 			msg = fmt.Sprintf("%s does not carry this machine's env (%s) — rerun the projection: settings-compose materialize %s --canonical %s",
-				generatedPath, gapList(missing, changed), profileDir, canonicalPath)
+				generatedPath, gapList(missing, changed, envStrays(genEnv, strip)), profileDir, canonicalPath)
 		}
 	})
 	if fail != nil {
@@ -1575,9 +1623,11 @@ func materialize(profileDir, canonicalPath string, saved *obj, strip, mapping ma
 // starting without it is the silent-drop failure #1249 refuses. The expected
 // env is derived from the readable base and the profile's own env choices —
 // including a valid pending profile override — independently of the old
-// settings, so a projection stale against it cannot certify itself. When the
-// base cannot be read to establish the expectation, the fallback keeps its
-// old behavior; a stale expectation established refuses with 4.
+// settings, so a projection stale against it cannot certify itself — and once
+// the expectation is established, neither can a comparison that fails to run.
+// When the base cannot be read to establish the expectation at all, the
+// fallback keeps its old behavior; a stale or unprovable expectation refuses
+// with 4.
 func fallbackOrRefuse(o *options, stderr io.Writer) int {
 	if o.command != "materialize" {
 		return 1
@@ -1591,19 +1641,26 @@ func fallbackOrRefuse(o *options, stderr io.Writer) int {
 		return 3
 	}
 	var msg string
-	_ = catch(func() {
-		canonical := canonicalFor(profileDir, o.canonical)
+	established := false
+	var inherited []string
+	fail := catch(func() {
+		// The expectation is what this machine sets, never what the launch
+		// renders for itself, and it reads the base and policy raw — not the
+		// production merge the failed projection just came out of. A readable
+		// base that establishes an inherited key binds the fallback from here
+		// on: a comparison that cannot run proves nothing, and proving
+		// nothing is refusing.
+		envIn := inheritedEnv(profileDir, o.canonical)
+		baseWant := expectedEnv(envIn, nil, nil, profile.SetOf(o.strip), profile.SetOf(o.mapping))
+		established = baseWant.Len() > 0
+		inherited = baseWant.Keys()
 		_, current := readCurrent(join(profileDir, GeneratedFile))
 		// Read-only capture: an edit pending in the generated file carries the
 		// same meaning as it would on a successful projection, which folds it
 		// into the layer before building. The failure path settles and saves
 		// nothing.
-		layer := capture(profileDir, current, canonical, profile.SetOf(o.mapping))
-		// The expectation is what this machine sets, never what the launch
-		// renders for itself: a mapped or saved key rides the launch's own
-		// environment even on a fallback, so it is not an inherited env the old
-		// settings are silently dropping.
-		want := expectedEnv(canonical, layer, nil, profile.SetOf(o.strip), profile.SetOf(o.mapping))
+		layer := capture(profileDir, current, canonicalFor(profileDir, o.canonical), profile.SetOf(o.mapping))
+		want := expectedEnv(envIn, layer, nil, profile.SetOf(o.strip), profile.SetOf(o.mapping))
 		if want.Len() == 0 {
 			return
 		}
@@ -1613,9 +1670,13 @@ func fallbackOrRefuse(o *options, stderr io.Writer) int {
 		}
 		if missing, changed := envGaps(want, genEnv); len(missing)+len(changed) > 0 {
 			msg = fmt.Sprintf("%s: the settings generated last time no longer carry this machine's env (%s); rerun the projection: settings-compose materialize %s --canonical %s",
-				join(profileDir, GeneratedFile), gapList(missing, changed), profileDir, o.canonical)
+				join(profileDir, GeneratedFile), gapList(missing, changed, nil), profileDir, o.canonical)
 		}
 	})
+	if msg == "" && fail != nil && established {
+		msg = fmt.Sprintf("%s: cannot prove the settings generated last time carry this machine's env (inherited: %s; %s); rerun the projection: settings-compose materialize %s --canonical %s",
+			join(profileDir, GeneratedFile), strings.Join(inherited, ", "), fail.msg, profileDir, o.canonical)
+	}
 	if msg != "" {
 		fmt.Fprintf(stderr, "settings-compose: %s\n", msg)
 		return 4

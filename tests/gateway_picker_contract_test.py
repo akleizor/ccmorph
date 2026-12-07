@@ -488,26 +488,26 @@ def test_copied_lib_copies_source_not_the_checkouts_incidental_contents_issue_22
     # checkout, and the socket still lands inside the checkout, where the
     # copy must not reach it.
     monkeypatch.chdir(planted)
+    # The witness is any path in the checkout that the copy must not reach; a
+    # bound socket mirrors the uncopyable tool artifact, but creation or the
+    # bind can be refused and the check must still run, so an os.mkfifo (the
+    # same witness the staging test above plants) stands in: the copy reads
+    # git-tracked files and libexec's regular files and must never take the
+    # planted directory, whatever waits at a name inside it.
+    sock = None
     try:
         sock = socket.socket(socket.AF_UNIX)
+        sock.bind('daemon.sock')
     except PermissionError:
-        # A sandboxed runner that refuses the socket outright: the same
-        # refusal as the bind below, one call earlier.
-        shutil.rmtree(planted, ignore_errors=True)
-        pytest.skip("this runner refuses unix-socket creation; the landing gate "
-                    "runs this test outside any sandbox")
+        if sock is not None:
+            sock.close()
+            sock = None
+        os.mkfifo('daemon.sock')
     try:
-        try:
-            sock.bind('daemon.sock')
-        except PermissionError:
-            # A sandboxed runner refuses the bind — the same refusal that skips
-            # temp_hygiene's witnesses there; the landing gate runs outside any
-            # sandbox.
-            pytest.skip("this runner refuses unix-socket binds; the landing gate "
-                        "runs this test outside any sandbox")
         lib = copied_lib(tmp_path)
     finally:
-        sock.close()
+        if sock is not None:
+            sock.close()
         shutil.rmtree(planted, ignore_errors=True)
     assert (lib.parent / 'libexec').is_dir()  # the runtime is copied
     assert not (lib.parent / planted.name).exists()  # the planted tool data is not

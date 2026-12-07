@@ -354,13 +354,21 @@ settings carry env keys the launch inherits, the previous file may stand in for 
 new projection only while it provably carries their current values — a profile's
 explicit override or a pending edit included — and a projection stale against them
 refuses (exit 4, and the launch refuses with it on both projection paths), naming
-the keys and the file to regenerate, never their values. `settings-compose
+the keys and the file to regenerate, never their values. Once an inherited key is
+established from the readable base and policy, a comparison that cannot run — an
+unreadable layer, a capture that fails — proves currency no better than a stale
+file does, and refuses with the same 4; only a base that cannot be read at all
+keeps the old warn-and-continue. `settings-compose
 check-env PROFILE_DIR [--canonical FILE] [--generated FILE] [--mapping KEY]
 [--strip KEY] [--saved JSON]` asks that question read-only, off the launch path:
-it derives the expected inherited env by key, independently of the projection
-under test, compares it against a dry build and, when named, the settings on disk,
-and exits 1 naming keys and files when a base env key is unset or changed without
-an explicit override.
+it derives the expected inherited env by key from the raw sources — the canonical
+file, the linked policy's own choices, the profile layer — never from the merged
+production build under test, so a bug in that merge cannot certify itself; it
+compares against a dry build and, when named, the settings on disk, and exits 1
+naming keys and files when a base env key is unset or changed without an explicit
+override or when the launch's strip set names a key the env still carries (the
+strip rule is two-sided, and a mapped key owed from the saved JSON is expected
+even where the canonical file names no env at all).
 
 **Compaction budget.** The profile default model's derived budget is written as the
 native `autoCompactWindow`, so the user's `/autocompact` keeps working. Any other

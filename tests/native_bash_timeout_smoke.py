@@ -30,6 +30,7 @@ Usage:
 import argparse
 import json
 import os
+import re
 import shutil
 import signal
 import subprocess
@@ -47,6 +48,7 @@ BASH_ID = "toolu_bash_cap_1"
 START, DONE = "BASH_SMOKE_STARTED", "BASH_SMOKE_DONE"
 COMMAND = f"printf '{START}\\n'; sleep 30; printf '{DONE}\\n'"
 CAP_BOUND_S = 20.0  # 15 s cap plus slack for scheduling; under it is a cap, over it is none
+CAP_S = int(GENERATED_ENV["BASH_MAX_TIMEOUT_MS"]) // 1000  # the cap the native message must name
 
 
 def resolve_claude_bin(cli_arg):
@@ -293,7 +295,8 @@ def run_case(claude_bin, config_dir, tool_input, watchdog_s):
 def verdict(obs, label):
     """The check: a foreground Bash call capped at 15 s by the projected
     settings alone. Fails on missing call/result, a bare permission error,
-    a watchdog kill, a completion marker, or an uncapped interval."""
+    a watchdog kill, a completion marker, an uncapped interval, or a native
+    timeout that names a duration other than the projected cap."""
     if obs.get("watchdog"):
         return False, f"{label}: watchdog kill — the turn never finished"
     if obs["bash_offers"] != 1:
@@ -311,6 +314,16 @@ def verdict(obs, label):
         return False, f"{label}: the final turn result was not a success"
     if "timed out" not in low:
         return False, f"{label}: the result is not a native timeout: {obs['text'][:120]}"
+    # The message must name the projected cap, not merely any timeout: a
+    # native 18 s timeout still lands under the 20 s wall-clock allowance,
+    # yet it proves the settings chose a different timeout than 15 s.
+    stated = re.search(r"timed out after (\d+(?:\.\d+)?)\s*(ms|milliseconds?|seconds?|s\b)", low)
+    if stated is None:
+        return False, f"{label}: the native timeout names no duration: {obs['text'][:120]}"
+    secs = float(stated[1]) / (1000 if stated[2].startswith("m") else 1)
+    if abs(secs - CAP_S) > 1.0:
+        return False, (f"{label}: the native timeout was {secs:g} s, not the projected {CAP_S} s "
+                       f"— the settings chose something else")
     if START not in obs["text"]:
         return False, f"{label}: the command never reported it started"
     if DONE in obs["text"]:
@@ -339,6 +352,9 @@ def selfcheck():
             "is_error": True, "interval": 15.4, "stderr": ""}
     assert verdict(good, "self") [0]
     for broken, why in ((dict(good, text=f"{START}\n{DONE}"), "completion"),
+                        (dict(good, text=f"{START}\nCommand timed out after 18 seconds", interval=18.2),
+                         "wrong stated cap"),
+                        (dict(good, text=f"{START}\nCommand timed out"), "unnamed duration"),
                         (dict(good, interval=31.0), "uncapped"),
                         (dict(good, text=None), "missing result"),
                         (dict(good, text="Claude requested permissions to use Bash",

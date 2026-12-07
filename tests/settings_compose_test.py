@@ -281,6 +281,48 @@ def test_check_env_refuses_a_missing_or_malformed_generated_file(home):
     assert check(canonical, profile, generated=profile / "broken.json").returncode == 1
 
 
+def test_check_env_requires_a_stripped_key_to_be_absent_from_the_generated_env(home):
+    canonical, profile = home
+    put(canonical, {"env": {**BASH, "CUSTOM": "inherited"}})
+    run(canonical, profile)  # no strip here: the key is inherited, carried and must be readable
+    assert "CUSTOM" in get(profile / "settings.json")["env"]
+    result = check(canonical, profile, "--strip", "CUSTOM", generated=profile / "settings.json")
+    assert result.returncode == 1
+    assert "present despite the launch's strip: CUSTOM" in result.stderr, "the strip rule is two-sided"
+    assert "inherited" not in result.stderr, "diagnostics name keys, never values"
+    assert "materialize" in result.stderr  # the check to rerun
+    assert run(canonical, profile, "--strip", "CUSTOM")  # the launch's own rendering
+    assert check(canonical, profile, "--strip", "CUSTOM", generated=profile / "settings.json").returncode == 0
+
+
+def test_check_env_requires_a_policy_env_choice_the_canonical_file_lacks(home):
+    canonical, profile = home
+    put(canonical, {"env": BASH})
+    put(profile / "settings.policy.json", {"env": {"POLICY_ONLY": "policy-value"}})
+    assert run(canonical, profile)["env"]["POLICY_ONLY"] == "policy-value", "the projection carries it first"
+    doc = get(profile / "settings.json")
+    del doc["env"]["POLICY_ONLY"]  # a projection that lost the policy's own choice
+    put(profile / "settings.json", doc)
+    result = check(canonical, profile, generated=profile / "settings.json")
+    assert result.returncode == 1
+    assert "unset: POLICY_ONLY" in result.stderr
+    assert "policy-value" not in result.stderr, "diagnostics name keys, never values"
+
+
+def test_check_env_owes_mapped_saved_values_even_when_the_canonical_names_no_env(home):
+    canonical, profile = home
+    put(canonical, {"theme": "dark"})  # a canonical file that names no env at all
+    doc = run(canonical, profile, "--mapping", "CUSTOM", saved={"env": {"CUSTOM": "saved"}})
+    assert doc["env"]["CUSTOM"] == "saved", "the production carry first"
+    del doc["env"]["CUSTOM"]
+    put(profile / "settings.json", doc)
+    result = check(canonical, profile, "--mapping", "CUSTOM", saved={"env": {"CUSTOM": "saved"}},
+                   generated=profile / "settings.json")
+    assert result.returncode == 1
+    assert "unset: CUSTOM" in result.stderr
+    assert "saved" not in result.stderr and "dark" not in result.stderr
+
+
 def test_check_env_is_a_real_command_and_usage_stays_two(home):
     canonical, profile = home
     result = subprocess.run([*helper_cmd("settings-compose"), "check-en", str(profile)],
@@ -336,5 +378,29 @@ def test_a_failed_projection_keeps_the_old_fallback_when_no_env_is_inherited(hom
     canonical, profile = home
     put(canonical, {"theme": "dark"})
     run(canonical, profile)
+    result = fail_home(home)
+    assert (result.returncode, "no longer carry" in result.stderr) == (1, False), result.stderr
+
+
+def test_a_failed_projection_refuses_when_the_established_comparison_cannot_run(home):
+    canonical, profile = home
+    put(canonical, {"env": BASH})
+    run(canonical, profile)
+    put(profile / "settings.profile.json", "{not json")  # the comparison cannot read the layer
+    before = snapshot(profile)
+    result = fail_home(home)
+    assert result.returncode == 4, result.stderr
+    assert "cannot prove" in result.stderr, "a comparison that proves nothing is refusing"
+    assert "BASH_DEFAULT_TIMEOUT_MS" in result.stderr, "the established inherited keys are named"
+    assert "15000" not in result.stderr, "diagnostics name keys, never values"
+    assert str(profile / "settings.json") in result.stderr
+    assert snapshot(profile) == before, "the refusal rewrites nothing"
+
+
+def test_a_failed_projection_keeps_the_old_fallback_when_the_base_cannot_be_read(home):
+    canonical, profile = home
+    put(canonical, {"env": BASH})
+    run(canonical, profile)
+    put(canonical, "{not json")  # no expectation can be established at all
     result = fail_home(home)
     assert (result.returncode, "no longer carry" in result.stderr) == (1, False), result.stderr
