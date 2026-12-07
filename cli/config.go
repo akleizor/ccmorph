@@ -129,7 +129,14 @@ func (l *launcher) getSet(verb string, args []string) int {
 		args = []string{name, key, v}
 	}
 	if (key == "" || interactive(key)) && len(args) <= 2 {
-		k, rc := uiSelect("native", "Setting — "+name,
+		// The get field chooser has a direct form, so its headless refusal
+		// names it under the two settings; set keeps its own value-picker
+		// hint and the generic line here (#1248, finding 8).
+		hint := ""
+		if verb == "get" {
+			hint = "ccmorph get " + name + " <field>"
+		}
+		k, rc := uiSelectHinted(hint, "native", "Setting — "+name,
 			"model\tModel\tDefault model for new sessions\neffort\tEffort\tDefault effort level", "")
 		if rc != 0 {
 			return 1
@@ -159,7 +166,8 @@ func (l *launcher) getSet(verb string, args []string) int {
 			return 1
 		}
 		if key == "--json" {
-			out := map[string]any{"profile": name, "type": f["type"], "base_url": f["base_url"], "api_key": credOf(f)}
+			secret := credOf(f)
+			out := map[string]any{"profile": name, "type": f["type"], "base_url": f["base_url"], "api_key": secret}
 			out["model"], _ = l.configStoreQ("get", name, "model")
 			out["effort"], _ = l.configStoreQ("get", name, "effort")
 			// The tier map a launch serves, through resolveTier, so a caller that
@@ -175,6 +183,12 @@ func (l *launcher) getSet(verb string, args []string) int {
 			}
 			out["tiers"] = tiers
 			b, _ := json.Marshal(out)
+			if secret != "" {
+				// The object carries the key, so the disclosure names itself
+				// on stderr; the JSON keeps its schema and bytes exactly as
+				// before (#1248, finding 1).
+				l.warn(revealSecretMsg)
+			}
 			fmt.Println(string(b))
 			return 0
 		}

@@ -1633,7 +1633,7 @@ def test_a_short_option_from_claudes_help_still_launches_gh_373(box):
 
 
 @pytest.mark.parametrize('argv', [
-    ['rm', ''], ['mv', ''], ['mv', '', 'x'], ['mv', 'x', ''], ['cred', ''], ['cred', '-i'],
+    ['rm', ''], ['mv', ''], ['mv', '', 'x'], ['mv', 'x', ''],
     ['models', ''], ['probe', ''],
 ], ids=lambda a: repr(a))
 def test_a_left_out_name_keeps_the_usage_line_gh_373(box, argv):
@@ -1646,6 +1646,25 @@ def test_a_left_out_name_keeps_the_usage_line_gh_373(box, argv):
     assert result.returncode == 1, (result.stdout, result.stderr)
     assert 'usage: ' + usage[len('Usage: '):] in result.stderr, result.stderr
     assert 'invalid profile name' not in result.stderr
+
+
+@pytest.mark.parametrize('argv', [['cred', ''], ['cred', '-i']], ids=repr)
+def test_cred_with_a_left_out_name_lists_the_readable_profiles_gh_1248(box, argv):
+    # GH-373 pinned a bare usage line for cred's left-out name, and the shape
+    # held until #1248: the chooser's headless refusal is strictly more
+    # useful — the same exit 1, no word read as a profile name, no secret on
+    # stdout — and it lists the profiles that hold a credential and names the
+    # direct read instead of leaving the caller to find the form.
+    seed(box)
+    result = box.run(*argv)
+    assert result.returncode == 1, (result.stdout, result.stderr)
+    assert result.stdout == '', (result.stdout, result.stderr)
+    assert 'invalid profile name' not in result.stderr
+    assert 'selection needs a terminal' in result.stderr, result.stderr
+    assert 'pass the value directly: ccmorph cred <profile>' in result.stderr, result.stderr
+    listing = result.stderr.split('ccmorph:', 1)[0]
+    assert 'gw' in listing and 'tok' in listing, result.stderr
+    assert 'work' not in listing  # the keyless profile has nothing to read
 
 
 @pytest.mark.parametrize('flag', ['--filtered', '--filtered-json'])

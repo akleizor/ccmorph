@@ -180,7 +180,11 @@ func (l *launcher) menuProfileCred() (string, bool) {
 		}
 		return "", false
 	}
-	v, rc := uiSelect("search", "Profile", strings.Join(rows, "\n"), "all")
+	// The chooser belongs to `cred`, so its headless refusal names `cred`'s
+	// direct read — a listing of profiles under a generic line leaves the
+	// caller to guess the command (#1248, finding 8).
+	v, rc := uiSelectHinted("ccmorph cred <profile>", "search", "Profile",
+		strings.Join(rows, "\n"), "all")
 	return v, rc == 0 && v != ""
 }
 

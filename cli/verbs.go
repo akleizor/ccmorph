@@ -415,20 +415,27 @@ func (l *launcher) kindColour(d profileDesc) string {
 	}
 }
 
+// revealSecretMsg is the one line every public credential read puts on stderr
+// before it puts the secret on stdout: a key captured into a build log or a
+// shell history line should name itself as the thing it is (#1248, finding 1;
+// `help cred` has carried the same warning since GH-790 made cred public).
+const revealSecretMsg = "this reveals a secret on stdout; keep it out of logs"
+
 func (l *launcher) cred(args []string) int {
 	name := ""
 	if len(args) > 0 {
 		name = args[0]
 	}
-	if (name == "" || name == "-i" || name == "--interactive") && isTTY(0) {
+	if name == "" || interactive(name) {
+		// The chooser answers over a pipe too: without a terminal it lists
+		// the profiles that can actually be read and names the direct read,
+		// instead of the bare usage line a name-less refusal used to print
+		// (#1248, finding 8).
 		picked, ok := l.menuProfileCred()
 		if !ok {
 			return 1
 		}
 		name = picked
-	}
-	if interactive(name) {
-		name = ""
 	}
 	if !l.judgeProfile(name, "cred") {
 		return 1
@@ -447,6 +454,7 @@ func (l *launcher) cred(args []string) int {
 	// bare value with no newline welded itself to the next thing printed —
 	// a shell prompt, another tool's output (GH-971) — and a terminal already
 	// turns the newline into the CRLF it needs.
+	l.warn(revealSecretMsg)
 	fmt.Println(c)
 	return 0
 }

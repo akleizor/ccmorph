@@ -229,6 +229,70 @@ class GetSetShorthandTest(unittest.TestCase):
                 self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
                 self.assertIn('pass the value directly', result.stderr)
 
+    # #1248 (finding 1): a public read that hands over a stored key or token
+    # says so on stderr before it prints, so the bytes a build log captured
+    # name themselves; stdout keeps carrying exactly what it carried before.
+    REVEAL = 'this reveals a secret on stdout; keep it out of logs'
+
+    def reveal_lines(self, stderr):
+        return [line for line in stderr.splitlines() if 'reveals a secret' in line]
+
+    def test_cred_warns_once_before_revealing_a_stored_key(self):
+        result = self.run_cli('cred', 'work')
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertEqual(result.stdout, '{{SECRET_zt3k2m5u3xkq}}\n')
+        self.assertEqual(self.reveal_lines(result.stderr),
+                         ['ccmorph: ' + self.REVEAL], result.stderr)
+
+    def test_get_api_key_warns_once_and_keeps_stdout_bare(self):
+        # get api_key delegates to cred, so the warning and the bare value
+        # arrive exactly once on each channel.
+        result = self.run_cli('get', 'work', 'api_key')
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertEqual(result.stdout, '{{SECRET_zt3k2m5u3xkq}}\n')
+        self.assertEqual(len(self.reveal_lines(result.stderr)), 1, result.stderr)
+
+    def test_cred_warns_for_a_stored_token_too(self):
+        self.profile('tok', 'type=token\ntoken={{SECRET_b4n5h7j9k1l3}}\n')
+        result = self.run_cli('cred', 'tok')
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertEqual(result.stdout, '{{SECRET_b4n5h7j9k1l3}}\n')
+        self.assertEqual(len(self.reveal_lines(result.stderr)), 1, result.stderr)
+
+    def test_get_json_warns_once_when_the_object_carries_a_key(self):
+        # The schema and the secret's place in it stay exactly as before; only
+        # stderr gains the line, wherever --json stood.
+        for command in (('get', 'work', '--json'), ('get', '--json', 'work')):
+            with self.subTest(command=command):
+                result = self.run_cli(*command)
+                self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                fields = json.loads(result.stdout)
+                self.assertEqual(fields['profile'], 'work')
+                self.assertEqual(fields['api_key'], '{{SECRET_zt3k2m5u3xkq}}')
+                self.assertEqual(len(self.reveal_lines(result.stderr)), 1, result.stderr)
+
+    def test_the_reveal_warning_never_repeats_the_secret(self):
+        for command in (('cred', 'work'), ('get', 'work', 'api_key'), ('get', 'work', '--json')):
+            with self.subTest(command=command):
+                result = self.run_cli(*command)
+                line = self.reveal_lines(result.stderr)[0]
+                self.assertNotIn('SECRET', line)
+                self.assertNotIn('zt3k2m5u3xkq', line)
+
+    def test_reads_that_reveal_nothing_warn_nothing(self):
+        # An empty api_key reveals nothing, so the JSON stays warning-free;
+        # nonsecret reads and a missing profile never reach the disclosure.
+        self.profile('bare', 'type=apikey\nbase_url=https://example.test\n')
+        result = self.run_cli('get', 'bare', '--json')
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertEqual(json.loads(result.stdout)['api_key'], '')
+        self.assertEqual(self.reveal_lines(result.stderr), [], result.stderr)
+        for command in (('get', 'work', 'model'), ('get', 'work', 'base_url'),
+                        ('get', 'ghost', '--json'), ('cred', 'ghost')):
+            with self.subTest(command=command):
+                result = self.run_cli(*command)
+                self.assertEqual(self.reveal_lines(result.stderr), [], result.stderr)
+
     def test_help_and_guide_document_the_collision_forms(self):
         # The unambiguous syntax is only reachable if it is written down.
         result = self.run_cli('help', 'get')

@@ -515,13 +515,23 @@ class PickerTTYTest(unittest.TestCase):
         """GH-971: cred printed the secret with no trailing newline, so the
         value welded onto the shell prompt or whatever printed next. The
         secret is a line of its own on a terminal too — exactly one CRLF
-        from the terminal driver, never two, and never none."""
+        from the terminal driver, never two, and never none. #1248 adds the
+        reveal warning on stderr — the same stream on a pty — so stdout's
+        bytes are proven by capture, and the raw run still shows the secret
+        as a line of its own at the end."""
         env = self.env(fzf=False)
         self.seed_cred_profiles()
+        rc, out, missed = run_pty('v=$(ccmorph cred gw); print -r -- "V=[$v]"', env)
+        self.assertIsNone(missed, out)
+        self.assertEqual(rc, 0, out)
+        # The capture holds the value alone: no warning rides into stdout.
+        self.assertIn('V=[picker-canary-key]', out)
         rc, out, missed = run_pty('ccmorph cred gw', env)
         self.assertIsNone(missed, out)
         self.assertEqual(rc, 0, out)
-        self.assertEqual(out, 'picker-canary-key\r\n')
+        # One secret line, exactly one CRLF after it, never a second.
+        self.assertEqual(out.count('picker-canary-key'), 1, out)
+        self.assertTrue(out.endswith('picker-canary-key\r\n'), out)
 
     def test_the_credential_picker_names_the_way_to_add_a_credential_when_none_qualifies(self):
         # GH-790: filtering must not leave a person facing an empty menu, and
@@ -548,6 +558,76 @@ class PickerTTYTest(unittest.TestCase):
                 self.assertIn(want, out)
                 self.assertNotIn(gone, out)
                 self.assertFalse((self.tmp / 'fzf.log').exists())
+
+    def test_cred_over_a_pipe_names_the_readable_profiles_and_the_direct_read(self):
+        # #1248 (finding 8): over a pipe `cred` answered a usage line that
+        # named no profile and no way forward; the chooser's headless refusal
+        # lists the profiles that actually hold a secret and names the direct
+        # read, with nothing on stdout and no secret in sight.
+        for flag in ('', '-i'):
+            with self.subTest(flag=flag):
+                env = self.env()
+                self.seed_cred_profiles()
+                result = subprocess.run(
+                    ['zsh', '-fc', 'source "$1"\nccmorph cred ' + flag,
+                     'test', str(CCMORPH)],
+                    env=env, stdin=subprocess.DEVNULL, capture_output=True, text=True,
+                    timeout=HANG_TIMEOUT, start_new_session=True)
+                self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+                self.assertEqual(result.stdout, '')
+                listing = result.stderr.split('ccmorph:', 1)[0]
+                self.assertIn('gw', listing)
+                self.assertIn('tok', listing)
+                self.assertNotIn('work', listing)  # keyless: nothing to reveal
+                self.assertNotIn('canary', result.stderr)
+                self.assertIn('pass the value directly: ccmorph cred <profile>',
+                              result.stderr)
+                self.assertNotIn('usage: ccmorph cred', result.stderr)
+
+    def test_get_without_a_field_names_the_direct_read_when_no_picker_can_run(self):
+        # #1248 (finding 8): the field chooser over a pipe listed the two
+        # settings and stopped at the generic line; the fallback now names
+        # the command that reads one of them for this profile.
+        env = self.env()
+        self.profile()
+        for command in ('ccmorph get demo', 'ccmorph get demo -i'):
+            with self.subTest(command=command):
+                result = subprocess.run(
+                    ['zsh', '-fc', 'source "$1"\n' + command, 'test', str(CCMORPH)],
+                    env=env, stdin=subprocess.DEVNULL, capture_output=True, text=True,
+                    timeout=HANG_TIMEOUT, start_new_session=True)
+                self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+                self.assertEqual(result.stdout, '')
+                self.assertEqual(result.stderr.splitlines()[:2], ['model', 'effort'],
+                                 result.stderr)
+                self.assertIn('pass the value directly: ccmorph get demo <field>',
+                              result.stderr)
+
+    def test_get_field_menu_keeps_its_two_choices_on_a_terminal(self):
+        # The headless fallback must not cost the picker its rows: on a
+        # terminal the field chooser still offers Model and Effort.
+        env = self.env()
+        self.profile()
+        rc, out, missed = run_pty('ccmorph get demo; print -r -- "RC=$?"', env,
+                                  [(b'Setting', b'\x1b')])
+        self.assertIsNone(missed, out)
+        self.assertIn('RC=1', out)
+        self.assertIn('Model', out)
+        self.assertIn('Effort', out)
+        self.assertNotIn('reveals a secret', out)
+
+    def test_the_credential_reveal_warns_once_on_the_terminal_before_the_secret(self):
+        # #1248 (finding 1): the picked path warns once where a person can
+        # read it; the capture stays the secret alone.
+        env = self.env(fzf=True)
+        self.seed_cred_profiles()
+        self.spec('Profile=gw')
+        rc, out, missed = run_pty(
+            'picked=$(ccmorph cred); rc=$?; print -r -- "CRED=$picked RC=$rc"', env)
+        self.assertIsNone(missed, out)
+        self.assertEqual(rc, 0, out)
+        self.assertIn('CRED=picker-canary-key RC=0', out)
+        self.assertEqual(out.count('reveals a secret'), 1, out)
 
     def test_run_ends_an_unreachable_gateway_the_same_with_and_without_a_terminal_issue_260(self):
         # GH-260: on a gateway it could not reach, a terminal launch with no saved
