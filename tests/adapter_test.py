@@ -8,6 +8,7 @@ behaviour rather than a vendor's.
 
 from __future__ import annotations
 
+import errno
 import io
 import json
 import os
@@ -1467,8 +1468,15 @@ class AdapterTest(unittest.TestCase):
         # endpoint address directly instead.
         finder = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
         try:
-            finder.connect(("10.255.255.255", 1))   # picks the route; sends nothing
-            lan = finder.getsockname()[0]
+            try:
+                finder.connect(("10.255.255.255", 1))  # picks a route; sends nothing
+                lan = finder.getsockname()[0]
+            except OSError as err:
+                if sys.platform != "linux" or err.errno != errno.ENETUNREACH:
+                    raise
+                # An isolated Linux network can have only loopback. The second
+                # loopback address still conflicts with a wildcard bind.
+                lan = "127.0.0.2"
         finally:
             finder.close()
         if lan in ("0.0.0.0", "127.0.0.1"):
