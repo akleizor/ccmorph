@@ -128,9 +128,16 @@ class Launch:
         # appending wherever zsh happens to live turned one stored PATH into a
         # macOS PATH and a Linux one that could never match. zsh is in /bin or
         # /usr/bin on every host this repo runs its suites on, and both are here.
+        # The launch's scratch roots honour ${TMPDIR:-/tmp}: with none in a
+        # scrubbed env the launch falls back to /tmp, and on a host whose /tmp
+        # is read-only the adapter never starts and every case here dies on the
+        # postmortem "endpoint did not answer" instead of measuring the launch.
+        # The case's own tmp dir rides GH433_VOLATILE unchanged.
+        (home / 'tmp').mkdir()
         self.env = {'HOME': str(home), 'PATH': f'{home}/bin:/usr/bin:/bin',
                     'LANG': 'C.UTF-8', 'XDG_CONFIG_HOME': str(home / '.config'),
-                    'CCMORPH_STATE_DIR': str(self.state), 'CCMORPH_LIB_DIR': str(self.state / 'lib')}
+                    'CCMORPH_STATE_DIR': str(self.state), 'CCMORPH_LIB_DIR': str(self.state / 'lib'),
+                    'TMPDIR': str(home / 'tmp')}
         assert shutil.which('zsh', path=self.env['PATH']), f'no zsh on {self.env["PATH"]}'
         self.last = None
 

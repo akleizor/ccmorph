@@ -1467,8 +1467,13 @@ class AdapterTest(unittest.TestCase):
         # endpoint address directly instead.
         finder = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
         try:
-            finder.connect(("10.255.255.255", 1))   # picks the route; sends nothing
-            lan = finder.getsockname()[0]
+            try:
+                finder.connect(("10.255.255.255", 1))   # picks the route; sends nothing
+                lan = finder.getsockname()[0]
+            except OSError:
+                # A host with no route to any net has no second address either:
+                # ENETUNREACH is that fact, which the skip below already names.
+                lan = "0.0.0.0"
         finally:
             finder.close()
         if lan in ("0.0.0.0", "127.0.0.1"):
