@@ -263,11 +263,11 @@ func effortLabel(value string) string {
 	return label
 }
 
-// chooseValue is _ccm_choose_value: effort is a fixed menu, models are searchable.
-func chooseValue(slot, prompt, rows, display string) (string, int) {
-	if slot != "effort" {
-		return uiSelect("search", prompt, rows, display)
-	}
+// effortLabeled is the effort menu's shared construction: every level keeps
+// its value, gains its label, and keeps the detail its row carried (#367).
+// The Back-enabled wizard walk builds its menu here too, so the menu a person
+// steps back into is the one they left (#1245).
+func effortLabeled(rows, display string) []string {
 	var labeled []string
 	for _, row := range splitRows(rows) {
 		value := rowID(row)
@@ -282,7 +282,22 @@ func chooseValue(slot, prompt, rows, display string) (string, int) {
 		}
 		labeled = append(labeled, row)
 	}
-	return uiSelect("native", prompt, strings.Join(labeled, "\n"), "labels")
+	return labeled
+}
+
+// chooseValue is _ccm_choose_value: effort is a fixed menu, models are searchable.
+func chooseValue(slot, prompt, rows, display string) (string, int) {
+	return chooseValueBack(slot, prompt, rows, display, false)
+}
+
+// chooseValueBack is chooseValue under one per-call Esc policy: escBack true
+// is a wizard child's menu, where a bare Esc answers uiBack and every other
+// leave keeps its contract (#1245).
+func chooseValueBack(slot, prompt, rows, display string, escBack bool) (string, int) {
+	if slot != "effort" {
+		return uiSelectBack(escBack, "search", prompt, rows, display)
+	}
+	return uiSelectBack(escBack, "native", prompt, strings.Join(effortLabeled(rows, display), "\n"), "labels")
 }
 
 func title(s string) string { return strings.ToUpper(s[:1]) + s[1:] }

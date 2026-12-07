@@ -64,13 +64,20 @@ printf '%s\\n' "$MODELS"
 # Selects by prompt argv: FZF_SPEC holds `prompt-substring=row-value` lines.
 # --version answers before anything is logged: the core probes it to decide
 # which flags the installed fzf understands, and that probe is not a selection.
+# With `--expect=esc` on the argv (a wizard Back-enabled call) a
+# successful selection is preceded by the empty Enter line, and the spec values
+# BACK / BACK1 / BACKROW=<id> answer the way real fzf answers a bare Esc: the
+# marker line with no row, with no row and exit 1 (its no-match spelling), or
+# with the row. CANCEL stays the unmarked abort: exit 130, no output, no Back.
 FAKE_FZF = '''#!/bin/sh
 if [ "$1" = --version ]; then printf '0.75.0 (fake)\\n'; exit 0; fi
 rows=$(cat)
 printf 'ARGS %s\\nROWS %s\\n' "$*" "$rows" >> "$FZF_LOG"
 prompt=""; previous=""
+expect=""
 for arg in "$@"; do
   [ "$previous" = --prompt ] && prompt="$arg"
+  [ "$arg" = --expect=esc ] && expect=1
   previous="$arg"
 done
 pick=""
@@ -81,11 +88,22 @@ while IFS= read -r spec; do
   esac
   case "$prompt" in *"$pattern"*) pick="$value"; break ;; esac
 done < "$FZF_SPEC"
-if [ "$pick" = CANCEL ]; then exit 130; fi  # Esc, as the real fzf does
+if [ "$pick" = CANCEL ]; then exit 130; fi  # an unmarked abort, as real fzf's Esc is
+back=""
+case "$pick" in
+  BACK) [ -n "$expect" ] && { printf 'esc\\n'; exit 0; }; exit 130 ;;
+  BACK1) [ -n "$expect" ] && { printf 'esc\\n'; exit 1; }; exit 130 ;;
+  BACKROW=*) [ -n "$expect" ] || exit 130
+    printf 'esc\\n'; pick="${pick#BACKROW=}"; back=1 ;;
+esac
 if [ -n "$pick" ]; then
+  [ -z "$back" ] && [ -n "$expect" ] && printf '\\n'
   printf '%s\\n' "$rows" |
-    awk -F'\\t' -v want="$pick" '$1 == want { print; found = 1; exit } END { exit !found }'
+    awk -F'\\t' -v want="$pick" '$1 == want { print; found = 1; exit }
+      !keep && $1 == "@keep" && $0 == "@keep\\tKeep " want { keep = $0 }
+      END { if (found) exit 0; if (keep != "") { print keep; exit 0 } exit 1 }'
 else
+  [ -n "$expect" ] && printf '\\n'
   printf '%s\\n' "$rows" | head -1
 fi
 '''
@@ -391,6 +409,10 @@ class PickerTTYTest(unittest.TestCase):
     def env(self, *, fzf=False, curl='ok'):
         for name, body in (('curl', FAKE_CURL), ('fzf', FAKE_FZF), ('security', FAKE_SECURITY)):
             if name == 'fzf' and not fzf:
+                # The bin dir is shared across env() calls in one test: a
+                # no-fzf environment means no fzf, so a stub an earlier
+                # env(fzf=True) call wrote here goes back out.
+                (self.tmp / 'bin' / 'fzf').unlink(missing_ok=True)
                 continue
             path = self.tmp / 'bin' / name
             path.write_text(body)
@@ -1608,7 +1630,13 @@ class PickerTTYTest(unittest.TestCase):
         self.assertEqual(rc, 0, out)
         set_args, set_rows = self.first_menu()
 
-        self.assertEqual(set_args, config_args)   # the same way of opening
+        # The same way of opening with one named difference: the
+        # config screen is a wizard child, so its fzf expects Esc and leads
+        # with Back. Every other argument and the ordinary header stay intact.
+        self.assertTrue(set_args.endswith('Enter Select · Esc Cancel'), set_args)
+        self.assertIn('--header Esc Back · ', config_args)
+        self.assertEqual(config_args, set_args.removesuffix(' · Esc Cancel')
+                         .replace('--header ', '--header Esc Back · ', 1) + ' --expect=esc')
         self.assertEqual(set_rows, config_rows)   # the same list
         self.assertIn('--prompt Default model — demo>', set_args)
         self.assertTrue(set_rows[0].startswith('@keep\t'), set_rows)
@@ -2361,15 +2389,391 @@ class PickerTTYTest(unittest.TestCase):
         log = (self.tmp / 'fzf.log').read_text()
         self.assertIn('--with-nth=2..', log)
 
+    def test_config_back_defaults_1245(self):
+        """#1245: a bare Esc in `config` goes back exactly one screen. Every
+        confirmed answer stays in memory — a reopened screen offers the
+        accepted draft as its Keep row, its custom-ID prompt or its list —
+        the draft only saves when the section is finished, Esc at the root
+        is the one Cancelled, and none of this touches the connection
+        prompts a defaults edit never asked for. Native menus, the fzf
+        protocol, the numbered fallback and a dumb terminal all walk back."""
+        env = self.env(fzf=True)
+        self.profile()
+        conf = self.state / 'demo.conf'
+        before = conf.read_bytes(), self.native()
+
+        with self.subTest('custom id -> effort -> Esc -> the prompt keeps the draft'):
+            self.spec('Default model=@custom')
+            rc, out, missed = run_pty('ccmorph config demo', env, [
+                (b'Settings', b'\r'),                    # the root: Esc would cancel
+                (b'Custom model ID', b'ghost-model\r'),  # accepted -> effort
+                (b'Default effort', b'\x1b'),            # Back -> custom, draft shown
+                (b'[ghost-model]', b'\r'),               # Enter keeps it -> effort
+                (b'Default effort', b'\x1b[B\r'),        # medium -> finish
+            ])
+            self.assertIsNone(missed, out)
+            self.assertEqual(rc, 0, out)
+            self.assertEqual(self.field('demo', 'model'), 'ghost-model')
+            self.assertEqual(self.field('demo', 'effort'), 'medium')
+            self.assertNotIn('Cancelled', out)  # Back is not a cancellation
+            self.assertNotIn('Endpoint [', out)  # and never reached for the connection
+            self.assertNotIn('Replace stored credential?', out)
+            self.assertIn('Esc Back', out)  # the child screens promised Back as they drew
+            self.assertIn('Esc Cancel', out)  # while the root promised what it keeps
+            self.assertIn('Saved demo (new sessions)', out)
+            self.assertEqual(out.count('Saved demo'), 1)
+            self.assertIn('--expect=esc', (self.tmp / 'fzf.log').read_text())
+            self.assertEqual(self.native(), before[1])  # settings.json untouched
+            (self.state / 'demo.conf').write_text(before[0].decode())
+
+        with self.subTest('partial custom text then Esc does not replace the draft'):
+            (self.tmp / 'fzf.log').write_text('')
+            self.spec('Default model=@custom')
+            rc, out, missed = run_pty('ccmorph config demo', env, [
+                (b'Settings', b'\r'),
+                (b'Custom model ID', b'ghos\x1b'),  # abandoned mid-word -> model
+                (b'Custom model ID', b'\r'),        # custom again: Enter keeps the draft
+                (b'Default effort', b'\r'),         # effort keeps -> finish
+            ])
+            self.assertIsNone(missed, out)
+            self.assertEqual(rc, 0, out)
+            self.assertNotIn('ghos', (self.tmp / 'fzf.log').read_text())  # reopened rows name the draft, not the partial
+            self.assertNotIn('ghos', (self.state / 'demo.conf').read_text())
+            self.assertEqual(self.field('demo', 'model'), 'native-model')  # the accepted draft, never the abandoned text
+            self.assertNotIn('Cancelled', out)
+            (self.state / 'demo.conf').write_text(before[0].decode())
+
+        with self.subTest('effort Esc reopens the model list keeping the answered id as Keep'):
+            (self.tmp / 'fzf.log').write_text('')
+            self.spec('Default model=picker-beta')
+            rc, out, missed = run_pty('ccmorph config demo', env, [
+                (b'Settings', b'\r'),
+                (b'Default effort', b'\x1b'),   # Back -> model reopened with the draft
+                (b'Default effort', b'\r'),     # effort keeps -> finish
+            ])
+            self.assertIsNone(missed, out)
+            self.assertEqual(rc, 0, out)
+            log = (self.tmp / 'fzf.log').read_text()
+            self.assertIn('@keep\tKeep picker-beta', log)  # reopened rows offer the draft
+            self.assertEqual(log.count('--prompt Default model'), 2)
+            self.assertEqual(self.field('demo', 'model'), 'picker-beta')  # answered, kept, saved once
+            self.assertNotIn('Cancelled', out)
+            self.assertEqual(self.field('demo', 'effort'), 'low')
+            (self.state / 'demo.conf').write_text(before[0].decode())
+
+        with self.subTest('child model Esc reaches Settings; root Esc is the one Cancelled'):
+            self.spec('Default model=BACK')
+            rc, out, missed = run_pty('ccmorph config demo', env, [
+                (b'Settings', b'\r'),
+                (b'Settings', b'\x1b'),  # the reopened root: here Esc cancels
+            ])
+            self.assertIsNone(missed, out)
+            self.assertEqual(rc, 1, out)
+            self.assertEqual(out.count('Cancelled'), 1, out)  # at the root, once
+            self.assertIn('--expect=esc', (self.tmp / 'fzf.log').read_text())
+            self.assertIn('Esc Back', (self.tmp / 'fzf.log').read_text())
+            self.assertEqual((conf.read_bytes(), self.native()), before)
+
+        with self.subTest('a profile without Settings cancels at its root model screen'):
+            (self.tmp / 'fzf.log').write_text('')  # this run's own policy, alone
+            sub = self.state / 'subscription.conf'
+            sub.write_text('type=sub\nemail=sub@example.com\n')
+            self.spec('Default model=CANCEL')
+            rc, out, missed = run_pty('ccmorph config subscription', env, [])
+            self.assertIsNone(missed, out)
+            self.assertEqual(rc, 1, out)
+            self.assertEqual(out.count('Cancelled'), 1, out)  # its first screen is the root
+            log = (self.tmp / 'fzf.log').read_text()
+            self.assertNotIn('--expect=esc', log)  # the root keeps the plain promise
+            self.assertIn('Esc Cancel', log)
+            self.assertEqual(sub.read_bytes(), b'type=sub\nemail=sub@example.com\n')
+
+        with self.subTest('numbered fallback backs out, and q still cancels'):
+            env2 = self.env()  # no fzf: the numbered menu answers its own keys
+            rc, out, missed = run_pty('ccmorph config demo', env2, [
+                (b'Settings', b'\r'),
+                (b'Esc Back', b'\x1b'),   # the numbered child: Esc steps back
+                (b'Settings', b'\x1b'),   # the root: Esc cancels
+            ])
+            self.assertIsNone(missed, out)
+            self.assertEqual(rc, 1, out)
+            self.assertEqual(out.count('Cancelled'), 1, out)
+            self.assertEqual((conf.read_bytes(), self.native()), before)
+            rc, out, missed = run_pty('ccmorph config demo', env2, [
+                (b'Settings', b'\r'),
+                (b'q Cancel', b'q'),      # q still cancels under the Back policy
+            ])
+            self.assertIsNone(missed, out)
+            self.assertEqual(rc, 1, out)
+            self.assertEqual(out.count('Cancelled'), 1, out)
+            self.assertEqual((conf.read_bytes(), self.native()), before)
+
+        with self.subTest('Ctrl+C landing in the Esc window at a numbered child still cancels'):
+            # Raw mode delivers Ctrl+C as a byte; landing inside Esc's 80ms
+            # window it is still Ctrl+C — the lookahead may not eat it as a
+            # stray key and answer Back.
+            env2 = self.env()  # no fzf: the numbered menu owns these bytes
+            rc, out, missed = run_pty('ccmorph config demo', env2, [
+                (b'Settings', b'\r'),
+                (b'Esc Back', b'\x1b\x03'),
+            ])
+            self.assertIsNone(missed, out)
+            self.assertEqual(rc, 1, out)
+            self.assertEqual(out.count('Cancelled'), 1, out)  # it left, it did not step back
+            self.assertNotIn('Saved', out)
+            self.assertEqual((conf.read_bytes(), self.native()), before)
+            # The numbered env unlinked the shared fake fzf, so the native
+            # child needs its own fzf-wired env rebuilt here.
+            envf = self.env(fzf=True)
+            self.spec('Default model=@keep')
+            rc, out, missed = run_pty('ccmorph config demo', envf, [
+                (b'Settings', b'\r'),
+                (b'Default effort', b'\x1b\x03'),  # the same byte, now at a native menu child
+            ])
+            self.assertIsNone(missed, out)
+            # The native menu ends on Ctrl+C the way its plain Ctrl+C always
+            # did — status 130 with no Cancelled line of its own — and the
+            # wizard leaves unsaved. Back would have popped to the model
+            # screen, where the fake fzf answers again and the walk out
+            # never ends; reaching here with the files untouched is the proof.
+            self.assertEqual(rc, 1, out)
+            self.assertNotIn('Saved', out)
+            self.assertEqual((conf.read_bytes(), self.native()), before)
+
+        with self.subTest('the numbered hint keeps its Esc word at 60 columns'):
+            env3 = self.env()  # no fzf: the numbered promise line is ours to fit
+            rc, out, missed = run_pty('ccmorph config demo', env3, [
+                (b'Settings', b'\r'),
+                (b'Esc Back', b'q'),  # the promise line drew before q left
+            ], size=(24, 60))
+            self.assertIsNone(missed, out)
+            self.assertEqual(rc, 1, out)
+            # The promise line folds away with the menu like every drawn
+            # frame, so the proof is the bytes the child wrote at 60 columns:
+            # the cut happened (the leading segment is gone) and the tail it
+            # must not cost — the words telling Back from Cancel — stands.
+            self.assertNotIn('Type to filter', out)  # the leading segment paid for the room
+            self.assertIn('j/k or ↑/↓ Move', out)    # and the line starts where it fits
+            self.assertIn('q Cancel · Esc Back', out)  # the tail the cut must never cost
+            self.assertEqual((conf.read_bytes(), self.native()), before)
+
+        with self.subTest('TERM=dumb backs out of the numbered line too'):
+            env2 = self.env()
+            env2['TERM'] = 'dumb'
+            rc, out, missed = run_pty('ccmorph config demo', env2, [
+                (b'Settings', b'default\r'),  # the root: the defaults row, named
+                (b'Esc Back', b'\x1b'),
+                (b'Settings', b'\x1b'),
+            ])
+            self.assertIsNone(missed, out)
+            self.assertEqual(rc, 1, out)
+            self.assertEqual(out.count('Cancelled'), 1, out)
+            self.assertEqual((conf.read_bytes(), self.native()), before)
+
+        with self.subTest('GH-862: Keep after a Back leaves the import marker; a typed id removes it'):
+            env = self.env(fzf=True)  # the numbered subtests' env() removed the stub fzf wrote earlier
+            for name in ('kept', 'explicit'):
+                (self.state / f'{name}.conf').write_text(
+                    'type=apikey\nbase_url=https://old.example\napi_key=test-key\n'
+                    'model=opus\nmodel_source=claude-settings\nmodel_defaults=1\n')
+                (self.state / 'profiles' / name).mkdir(parents=True, exist_ok=True)
+            self.spec('Default model=@keep')
+            rc, out, missed = run_pty('ccmorph config kept', env, [
+                (b'Settings', b'\r'),
+                (b'Default effort', b'\x1b'),  # Back to the list; @keep again
+                (b'Default effort', b'\r'),    # effort keeps -> finish
+            ])
+            self.assertIsNone(missed, out)
+            self.assertEqual(rc, 0, out)
+            self.assertEqual(self.field('kept', 'model'), 'opus')
+            self.assertEqual(self.field('kept', 'model_source'), 'claude-settings')
+
+            self.spec('Default model=@custom')
+            rc, out, missed = run_pty('ccmorph config explicit', env, [
+                (b'Settings', b'\r'),
+                (b'Custom model ID', b'opus\r'),  # explicit — even the original id
+                (b'Default effort', b'\x1b'),     # Back to the prompt, [opus] shown
+                (b'[opus]', b'\r'),               # Enter keeps the draft
+                (b'Default effort', b'\r'),       # effort keeps -> finish
+            ])
+            self.assertIsNone(missed, out)
+            self.assertEqual(rc, 0, out)
+            self.assertEqual(self.field('explicit', 'model'), 'opus')
+            self.assertIsNone(self.field('explicit', 'model_source'),
+                              (self.state / 'explicit.conf').read_text())
+
+    def test_config_back_connection_1245(self):
+        """#1245: the connection screens join the same walk. Endpoint Esc steps
+        back to Settings, an API-key credential Esc back to the endpoint whose
+        URL it kept, a token credential straight back to Settings. Drafts live
+        only in memory: a reopened endpoint names its URL through the same
+        masking a stored one gets, Enter keeps them, and only the section
+        finished reaches the save — an abandoned draft never moves a model
+        lookup or a conf byte."""
+        env = self.env(fzf=True)
+        self.profile()
+        conf = self.state / 'demo.conf'
+        before = conf.read_bytes(), self.native()
+
+        with self.subTest('credential back keeps the typed URL draft, masked on reopen'):
+            canary = 'picker-fixture-canary'
+            url = f'https://bob:{canary}@gw.example.invalid/y'
+            rc, out, missed = run_pty('ccmorph config demo', env, [
+                (b'Esc Cancel', b'\x1b[B\r'),           # Settings -> connection
+                (b'Endpoint [https://old.example', url.encode() + b'\r'),  # accepted
+                (b'Credential (hidden', b'\x1b'),       # Back -> endpoint, draft shown masked
+                (b'Endpoint [https://gw.example', b'\r'),  # the whole userinfo is gone; Enter keeps it
+                (b'Credential (hidden', b'new-key\r'),  # typed key -> finish
+            ])
+            self.assertIsNone(missed, out)
+            self.assertEqual(rc, 0, out)
+            self.assertEqual(self.field('demo', 'base_url'), url)  # the kept draft, verbatim
+            self.assertEqual(self.field('demo', 'api_key'), 'new-key')
+            # The screen a person is left looking at masks the password: the
+            # reopened prompt and the receipt both name the URL through
+            # RedactURL — only the erased typing line ever held it whole (GH-1038).
+            self.assertNotIn(canary, '\n'.join(screen(out, columns=100)))
+            self.assertIn('https://gw.example.invalid/y', out)
+            self.assertNotIn('new-key', out)     # and the hidden answer stays hidden
+            self.assertNotIn('Default model', out)  # a connection edit never reaches for models
+            self.assertNotIn('Cancelled', out)
+            self.assertEqual(out.count('Saved demo'), 1)
+            self.assertIn('Esc Back', out)
+            self.assertEqual((self.tmp / 'curl.log').read_text(), '')  # no model probe
+            self.assertFalse((self.tmp / 'fzf.log').exists())
+            self.assertEqual(self.native(), before[1])
+            conf.write_bytes(before[0])
+
+        with self.subTest('endpoint Esc to Settings; the root Esc is the one Cancelled'):
+            conf.write_bytes(before[0])
+            rc, out, missed = run_pty('ccmorph config demo', env, [
+                (b'Esc Cancel', b'\x1b[B\r'),
+                (b'Endpoint [', b'https://abandoned.example\x1b'),  # abandoned mid-word
+                (b'Settings', b'\x1b'),  # the reopened root: here Esc cancels
+            ])
+            self.assertIsNone(missed, out)
+            self.assertEqual(rc, 1, out)
+            self.assertEqual(out.count('Cancelled'), 1, out)
+            self.assertNotIn('Saved', out)
+            self.assertNotIn('abandoned.example', conf.read_text())
+            self.assertEqual((conf.read_bytes(), self.native()), before)
+
+        with self.subTest('Ctrl+C landing in the Esc window at the credential still cancels'):
+            conf.write_bytes(before[0])
+            rc, out, missed = run_pty('ccmorph config demo', env, [
+                (b'Esc Cancel', b'\x1b[B\r'),
+                (b'Endpoint [', b'\r'),                # Enter keeps the stored URL
+                (b'Credential (hidden', b'\x1b\x03'),  # Ctrl+C inside the Esc window is Ctrl+C
+            ])
+            self.assertIsNone(missed, out)
+            self.assertEqual(rc, 1, out)  # the cancellation it always was, not a pop to the endpoint
+            self.assertEqual(out.count('Cancelled'), 1, out)
+            self.assertNotIn('Saved', out)
+            self.assertEqual((conf.read_bytes(), self.native()), before)
+
+        with self.subTest('token credential backs to Settings; Enter keeps the stored token'):
+            (self.state / 'tok.conf').write_text('type=token\ntoken=old-token\n')
+            (self.state / 'profiles' / 'tok').mkdir(parents=True, exist_ok=True)
+            (self.state / 'profiles' / 'tok' / 'settings.json').write_text(
+                json.dumps({'model': 'native-model', 'effortLevel': 'low'}))
+            tok = self.state / 'tok.conf'
+            self.assertEqual(tok.read_bytes(), b'type=token\ntoken=old-token\n')  # before: bytes held
+            rc, out, missed = run_pty('ccmorph config tok', env, [
+                (b'Esc Cancel', b'\x1b[B\r'),
+                (b'Credential (hidden', b'\x1b'),      # a token credential sits straight below Settings
+                (b'Settings', b'\x1b[B\r'),            # sign-in token again
+                (b'Credential (hidden', b'\r'),        # Enter keeps the stored token
+            ])
+            self.assertIsNone(missed, out)
+            self.assertEqual(rc, 0, out)
+            self.assertEqual(out.count('Saved tok'), 1)
+            self.assertNotIn('Cancelled', out)
+            self.assertNotIn('old-token', out)         # the kept secret is never echoed
+            self.assertIn('Credential: hidden', out)
+            self.assertEqual(self.field('tok', 'token'), 'old-token')  # Enter kept it
+            self.assertIn('type=token\ntoken=old-token', tok.read_text())  # before finish: unchanged
+
+        with self.subTest('a connection draft abandoned still leaves the saved endpoint in charge'):
+            conf.write_bytes(before[0])
+            (self.tmp / 'curl.log').write_text('')
+            self.spec('Default model=@keep')
+            rc, out, missed = run_pty('ccmorph config demo', env, [
+                (b'Esc Cancel', b'\x1b[B\r'),
+                (b'Endpoint [', b'https://abandoned.example\r'),  # a committed draft
+                (b'Credential (hidden', b'\x1b'),   # Back -> endpoint
+                (b'Endpoint [https://abandoned.example', b'\x1b'),  # Back -> Settings
+                (b'Settings', b'\r'),               # Model and effort after all
+                (b'Default effort', b'\r'),         # the list answers Keep; effort keeps -> finish
+            ])
+            self.assertIsNone(missed, out)
+            self.assertEqual(rc, 0, out)
+            self.assertEqual(out.count('Saved demo'), 1)
+            self.assertNotIn('Cancelled', out)
+            self.assertEqual(self.field('demo', 'base_url'), 'https://old.example')
+            log = (self.tmp / 'curl.log').read_text()
+            self.assertIn('https://old.example/v1/models?limit=1000', log)
+            self.assertIn('x-api-key: old-secret', log)
+            self.assertNotIn('abandoned.example', log)  # the draft never moved the lookup
+            conf.write_bytes(before[0])
+
+        with self.subTest('a defaults draft abandoned never reaches the connection save'):
+            # The walk back through the model list needs a list that answers
+            # to keys: the numbered fallback, whose Esc under the Back policy
+            # is the edge that reaches Settings.
+            conf.write_bytes(before[0])
+            (self.tmp / 'fzf.log').write_text('')
+            env2 = self.env()  # no fzf: the numbered list answers real keys
+            rc, out, missed = run_pty('ccmorph config demo', env2, [
+                (b'Esc Cancel', b'\r'),                     # Settings native -> defaults
+                (b'Default model', b'\x1b[B\x1b[B\r'),      # row three: picker-beta — a draft
+                (b'Default effort', b'\x1b'),               # Back -> the list reopened
+                (b'Default model', b'\x1b'),                # Esc here: Back -> Settings, draft in memory
+                (b'Settings', b'\x1b[B\r'),                 # Connection
+                (b'Endpoint [', b'\r'),                     # Enter keeps the URL
+                (b'Credential (hidden', b'\r'),             # Enter keeps the key -> finish
+            ])
+            self.assertIsNone(missed, out)
+            self.assertEqual(rc, 0, out)
+            self.assertEqual(out.count('Saved demo'), 1)
+            self.assertNotIn('Cancelled', out)
+            # The save left the first-seed native defaults in place: the draft
+            # was never written as the profile's own, so no answer claimed it.
+            self.assertEqual(self.field('demo', 'model'), 'native-model')
+            self.assertIsNone(self.field('demo', 'model_source'))
+            self.assertEqual(self.field('demo', 'effort'), 'low')
+            self.assertEqual(self.field('demo', 'base_url'), 'https://old.example')
+            self.assertNotIn('picker-beta', conf.read_text())
+            self.assertIn('picker-beta', out)  # it was answered on screen — just never durable
+            conf.write_bytes(before[0])
+
     def test_cancelling_unfinished_edits_preserves_defaults_and_connection(self):
         env = self.env(fzf=True)
         self.profile()
         conf = self.state / 'demo.conf'
         before = conf.read_bytes(), self.native()
+        # A bare Esc on effort walks back to the list instead of
+        # ending the run, so the unfinished walk to the root is effort -> list
+        # -> Settings, and the answers only abort (never save) at the child's
+        # own cancel or the root's Esc.
         self.spec('Default model=picker-beta', 'Default effort=CANCEL')
-        rc, out, missed = run_pty('ccmorph config demo', env, [(b'Settings', b'\r'), (b'Default effort', b'\x1b')])
+        rc, out, missed = run_pty('ccmorph config demo', env, [
+            (b'Settings', b'\r'),
+            (b'Default effort', b'\x1b'),  # Back: the list reopens offering Keep picker-beta
+            (b'Default effort', b'\x04'),  # Ctrl+D at the child aborts the walk, unsaved
+        ])
         self.assertIsNone(missed, out)
         self.assertEqual(rc, 1, out)
+        self.assertEqual(out.count('Cancelled'), 1, out)  # Back said nothing to cancel
+        self.assertEqual((conf.read_bytes(), self.native()), before)
+
+        self.spec('Default model=BACK')
+        rc, out, missed = run_pty('ccmorph config demo', env, [
+            (b'Settings', b'\r'),
+            (b'Settings', b'\x1b'),  # the reopened root: only here does Esc cancel
+        ])
+        self.assertIsNone(missed, out)
+        self.assertEqual(rc, 1, out)
+        self.assertEqual(out.count('Cancelled'), 1, out)  # Back said nothing to cancel
         self.assertEqual((conf.read_bytes(), self.native()), before)
 
         self.spec('Settings=connection')
@@ -3084,26 +3488,46 @@ fi
             env['XDG_CONFIG_HOME'] = str(ROOT.parent)
         before = (self.state / 'demo.conf').read_bytes(), self.native()
         # Cold installed-CLI startup shares the helper budget, not the UI's Esc latency.
-        for keys in (b'\x1b', b'https://not-saved.example\x1b', b'\x03'):
+        # Esc at the endpoint is Back — the walk returns to Settings and
+        # only the root's Esc ends the run. Ctrl+C at the child stays the
+        # immediate cancellation it was.
+        for keys in (b'\x1b', b'https://not-saved.example\x1b'):
             with self.subTest(keys=keys):
                 rc, out, missed = run_pty('exec "$CLI_TARGET" config demo', env, [
                     (b'Esc Cancel', b'\x1b[B\r'),
-                    (b'Endpoint [', keys),
+                    (b'Endpoint [', keys),                # Esc: back, any text discarded
+                    (b'Settings', b'\x1b'),               # the reopened root: here Esc cancels
                 ])
                 self.assertIsNone(missed, out)
-                self.assertNotEqual(rc, 0, out)
-                self.assertIn('Cancelled', out)
+                self.assertEqual(rc, 1, out)
+                self.assertEqual(out.count('Cancelled'), 1, out)
                 self.assertNotIn('Traceback', out)
+                self.assertNotIn('Saved', out)
                 self.assertEqual(((self.state / 'demo.conf').read_bytes(), self.native()), before)
-        # Cancelling the credential after editing the URL must discard both.
+        rc, out, missed = run_pty('exec "$CLI_TARGET" config demo', env, [
+            (b'Esc Cancel', b'\x1b[B\r'),
+            (b'Endpoint [', b'\x03'),  # Ctrl+C at a child: the cancellation, unmoved
+        ])
+        self.assertIsNone(missed, out)
+        self.assertEqual(rc, 1, out)
+        self.assertEqual(out.count('Cancelled'), 1, out)
+        self.assertNotIn('Traceback', out)
+        self.assertEqual(((self.state / 'demo.conf').read_bytes(), self.native()), before)
+        # Cancelling the credential after editing the URL must discard both:
+        # Back walks the drafts out through the endpoint — reopened showing
+        # the kept URL — to the root, whose Esc ends the run unsaved.
         rc, out, missed = run_pty('exec "$CLI_TARGET" config demo', env, [
             (b'Esc Cancel', b'\x1b[B\r'),
             (b'Endpoint [', b'https://not-saved.example\n'),
-            (b'Credential (hidden;', b'not-saved-secret\x1b'),
+            (b'Credential (hidden;', b'not-saved-secret\x1b'),  # Back: the draft key dies
+            (b'Endpoint [https://not-saved.example', b'\x1b'),  # Back: and the URL draft with it
+            (b'Settings', b'\x1b'),
         ])
         self.assertIsNone(missed, out)
-        self.assertNotEqual(rc, 0, out)
+        self.assertEqual(rc, 1, out)
+        self.assertEqual(out.count('Cancelled'), 1, out)
         self.assertNotIn('not-saved-secret', out)
+        self.assertNotIn('Saved', out)
         self.assertEqual(((self.state / 'demo.conf').read_bytes(), self.native()), before)
 
     def test_standalone_confirmation_defaults_to_no_and_cancels(self):
@@ -3237,6 +3661,7 @@ fi
         rc, out, missed = run_pty('exec "$CLI_TARGET" config demo', env, [
             (b'Esc Cancel', b'\r'),          # shared native settings menu
             (b'Type to filter', b'\x1b'),  # real fzf even without a model list
+            (b'Esc Cancel', b'\x1b'),      # the reopened root: here, and only here, Esc cancels
         ])
         self.assertIsNone(missed, out)
         self.assertEqual(rc, 1, out)
@@ -3244,7 +3669,53 @@ fi
         self.assertIn('❯', out)
         self.assertNotIn('◆', out)
         self.assertIn('Default model', out)
+        self.assertIn('Esc Back', out)  # real fzf was shown the Back promise on its header
+        self.assertEqual(out.count('Cancelled'), 1, out)  # once, at the root, never at the Back
         self.assertEqual(((self.state / 'demo.conf').read_bytes(), self.native()), before)
+
+        # A query that matches no row and an Esc is still just the expected
+        # key: the screen below reopens rather than the run ending.
+        rc, out, missed = run_pty('exec "$CLI_TARGET" config demo', env, [
+            (b'Esc Cancel', b'\r'),
+            (b'Type to filter', b'zzz-not-a-row\x1b'),
+            (b'Esc Cancel', b'\x1b'),
+        ])
+        self.assertIsNone(missed, out)
+        self.assertEqual(rc, 1, out)
+        self.assertEqual(out.count('Cancelled'), 1, out)
+        self.assertEqual(((self.state / 'demo.conf').read_bytes(), self.native()), before)
+
+    def test_config_back_real_fzf_at_60_columns(self):
+        real_fzf = shutil.which('fzf')
+        if not real_fzf:
+            self.skipTest('real fzf not installed')
+        env = self.env(curl='fail')
+        env['PATH'] = str(Path(real_fzf).parent) + os.pathsep + env['PATH']
+        self.profile()
+        before = (self.state / 'demo.conf').read_bytes(), self.native()
+        for query in (b'', b'zzz-not-a-row'):
+            with self.subTest(query=query):
+                child_frames = []
+
+                def escape_from_fzf(master, drawn):
+                    child_frames.append(bytes(drawn))
+                    os.write(master, b'\x1b')
+
+                exchanges = [(b'Esc Cancel', b'\r')]
+                if query:
+                    exchanges += [(b'Type to filter', query), (query, escape_from_fzf)]
+                else:
+                    exchanges.append((b'Type to filter', escape_from_fzf))
+                exchanges.append((b'Esc Cancel', b'\x1b'))
+                rc, out, missed = run_pty('ccmorph config demo', env, exchanges, size=(24, 60))
+                self.assertIsNone(missed, out)
+                # Inspect the fzf header drawn before Escape, not a later
+                # receipt or a numbered fallback (which has a different hint).
+                self.assertIn('Esc Back · ↑/↓'.encode(), child_frames[0], out)
+                self.assertEqual(rc, 1, out)
+                self.assertEqual(out.count('Cancelled'), 1, out)
+                self.assertNotIn('Saved', out)
+                self.assertEqual(((self.state / 'demo.conf').read_bytes(), self.native()), before)
 
     def test_subscription_model_picker_uses_fzf(self):
         env = self.env(fzf=True)

@@ -123,6 +123,21 @@ if printf 'not-an-endpoint\n' | CCMORPH_CONTEXT_LOCKED=demo ccmorph config demo 
 assert_eq "$(<"$CONF")" "$before_conf" 'invalid input preserved conf'
 assert_eq "$(<"$SETTINGS")" "$before_settings" 'invalid input preserved settings'
 
+# Bytes from a pipe are answers, not keys. A literal Esc at the effort
+# prompt after otherwise valid changed values is an off-list level refused as
+# one sentence — never a Back that navigates, reopens a prompt or restarts the
+# run, and the all-or-nothing save leaves both files byte-identical.
+before_conf=$(<"$CONF")
+before_settings=$(<"$SETTINGS")
+esc_out=$(printf 'https://new.example\ny\nnew-secret\nconfigured-model\n\033\n' | CCMORPH_CONTEXT_LOCKED=demo ccmorph config demo 2>&1); rc=$?
+(( rc != 0 )) || fail 'a literal Esc byte was accepted as an effort level'
+[[ "$esc_out" == *'effort must be low, medium, high, xhigh or max'* ]] || \
+  fail "piped Esc was not refused as an off-list effort (got ${(qqq)esc_out})"
+[[ "$esc_out" != *'needs a terminal'* ]] || fail 'a piped Esc claimed a terminal was needed'
+[[ "$esc_out" != *Saved* ]] || fail 'a piped Esc saved the profile'
+assert_eq "$(<"$CONF")" "$before_conf" 'piped Esc preserved conf'
+assert_eq "$(<"$SETTINGS")" "$before_settings" 'piped Esc preserved settings'
+
 # A profile marked as seeded with no defaults keeps none: native is no longer read.
 print -r -- 'type=apikey
 api_key=k

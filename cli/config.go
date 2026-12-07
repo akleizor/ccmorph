@@ -359,23 +359,33 @@ func (l *launcher) config(args []string) int {
 		return 1
 	}
 	section := "all"
+	// Only a model the person answered, even the same id, is saved as theirs:
+	// keeping it (Enter, the menu's Keep row, or a connection-only edit) leaves
+	// an imported model's model_source marker in place (#862).
+	modelKept := true
+	credentialChanged := false
 	if isTTY(0) {
-		section = "defaults"
-		if typ == "apikey" || typ == "token" {
-			rows := "defaults\tModel and effort\tDefaults for new sessions"
+		// A terminal walks the wizard screen by screen: a bare Esc on any
+		// screen after the first steps back one screen, keeping every answer
+		// confirmed since (#1245).
+		var rc int
+		if section, rc = l.configWizard(name, typ, &model, &effort, &modelKept, &endpoint, &credential, &credentialChanged); rc != 0 {
+			return rc
+		}
+		if section == "connection" {
+			// The walk finished its own prompts and validated them on the way;
+			// only a finished connection reaches the conf's fields, and only
+			// the fields that section owns — a token edit never names base_url
+			// (#1245, GH-1038's ownership).
 			if typ == "apikey" {
-				rows += "\nconnection\tConnection\tEndpoint or API key"
+				f["base_url"] = endpoint
+				f["api_key"] = credential
 			} else {
-				rows += "\nconnection\tSign-in token\tReplace the stored token"
+				f["token"] = credential
 			}
-			s, rc := uiSelect("native", "Settings — "+name, rows, "")
-			if rc != 0 {
-				return 1
-			}
-			section = s
 		}
 	}
-	if section != "defaults" && typ == "apikey" {
+	if !isTTY(0) && typ == "apikey" {
 		shown, _ := nativeBase(endpoint)
 		// The keep-current echo is a rendering, not the stored value: the
 		// masked line is shown and the answered line folds to a masked
@@ -396,8 +406,9 @@ func (l *launcher) config(args []string) int {
 			}
 		}
 	}
-	credentialChanged := false
-	if section != "defaults" && (typ == "apikey" || typ == "token") {
+	if !isTTY(0) && (typ == "apikey" || typ == "token") {
+		// A terminal finished its connection inside the wizard; piped input is
+		// the existing sequence, whose section is never "connection".
 		replace := section == "connection"
 		if !replace {
 			yes, ok := l.configConfirm("Replace stored credential?")
@@ -430,11 +441,9 @@ func (l *launcher) config(args []string) int {
 		l.err(err.Error())
 		return 1
 	}
-	// Only a model the person answered, even the same id, is saved as theirs:
-	// keeping it (Enter, the Keep row, or a connection-only edit) leaves an
-	// imported model's model_source marker in place (#862).
-	modelKept := true
-	if section != "connection" {
+	if section != "connection" && !isTTY(0) {
+		// A terminal answered these two screens in the wizard above; piped
+		// input still answers the full sequence, one line per prompt (#971).
 		preview := []string{endpoint, credential}
 		if model, modelKept, ok = l.promptDefault("model", name, model, typ, endpoint, preview); !ok {
 			l.configInputEnded()
@@ -465,6 +474,193 @@ func (l *launcher) config(args []string) int {
 	}
 	fmt.Println("Saved " + name + " (new sessions)")
 	return 0
+}
+
+// configScreen is one screen of `config`'s terminal walk. The stack of them is
+// the walk: the screen below this one is where a bare Esc lands, so effort's
+// Esc reopens the list — or the custom-ID prompt — that supplied the answer,
+// the credential's Esc reopens the endpoint that supplied its URL, and only
+// the root's Esc is the cancellation (#1245).
+type configScreen int
+
+const (
+	configSettings configScreen = iota
+	configModel
+	configCustom
+	configEffort
+	configEndpoint
+	configCredential
+)
+
+// configWizard walks `config`'s screens one at a time so a bare Esc on any
+// screen after the first steps back exactly one screen instead of throwing
+// away every answer confirmed since (#1245). Answers are drafts here: a
+// reopened screen offers the draft as its Keep row, names it in its prompt or
+// masks it as the URL its Enter keeps; text abandoned mid-word never reaches
+// a draft, and drafts reach the store only when a section finishes — a root
+// Esc, and any child's q, Ctrl+C, Ctrl+D or closed terminal, ends the run
+// with that screen's own word and saves nothing. A screen runs the Back
+// policy only while it is not the root: a profile with no Settings opens on
+// the model list, and there Esc stays the cancellation every other picker
+// keeps. The two sections keep their old boundaries: the defaults walk never
+// asks for a URL or credential, and the connection walk — Settings to
+// endpoint to credential, or straight to the sign-in token — never opens the
+// model list, so a draft from one never reaches the other's save.
+//
+// It returns the section that finished — "defaults" or "connection" — and rc 1
+// for a leave. model, effort, modelKept, endpoint, credential and
+// credentialChanged carry a finished section's answers out; a leave writes
+// through nothing.
+func (l *launcher) configWizard(name, typ string, model, effort *string, modelKept *bool, endpoint, credential *string, credentialChanged *bool) (string, int) {
+	stack := []configScreen{configModel}
+	if typ == "apikey" || typ == "token" {
+		stack[0] = configSettings
+	}
+	draftModel, draftEffort, kept := *model, *effort, true
+	draftEndpoint, draftCredential, credChanged := *endpoint, *credential, false
+	// The model screens query what is stored, never a connection draft: a
+	// walk that abandoned a URL still lists models with the saved endpoint
+	// and key (#1245).
+	storedEndpoint, storedCredential := *endpoint, *credential
+	customSeen := false
+	for {
+		child := len(stack) > 1
+		switch stack[len(stack)-1] {
+		case configSettings:
+			rows := "defaults\tModel and effort\tDefaults for new sessions"
+			if typ == "apikey" {
+				rows += "\nconnection\tConnection\tEndpoint or API key"
+			} else {
+				rows += "\nconnection\tSign-in token\tReplace the stored token"
+			}
+			s, rc := uiSelect("native", "Settings — "+name, rows, "")
+			if rc != 0 {
+				return "", 1
+			}
+			if s == "connection" {
+				// The token profile's connection is its sign-in token alone,
+				// walked straight from Settings; an API key walks endpoint
+				// first (#1245).
+				if typ == "apikey" {
+					stack = append(stack, configEndpoint)
+				} else {
+					stack = append(stack, configCredential)
+				}
+				continue
+			}
+			stack = append(stack, configModel)
+		case configModel:
+			rows := l.defaultRows("model", name, typ, storedEndpoint, storedCredential)
+			menu := strings.Join(menuRows("model", draftModel, typ, storedEndpoint, rows, true, true), "\n")
+			choice, rc := chooseValueBack("model", "Default model — "+name, menu, "labels", child)
+			if rc == uiBack {
+				stack = stack[:len(stack)-1]
+				continue
+			}
+			if rc != 0 {
+				return "", 1
+			}
+			switch choice {
+			case "@custom":
+				stack = append(stack, configCustom)
+			case "@keep":
+				// The draft already is the current value: keeping it says so
+				// without touching it, or the import marker (#862).
+				stack = append(stack, configEffort)
+			default:
+				// An answered id is the person's own, even the id that was
+				// already there (#862).
+				draftModel, kept = choice, false
+				stack = append(stack, configEffort)
+			}
+		case configCustom:
+			// A screen walked back into names the draft it holds, so Enter
+			// keeps exactly the answer the Esc preserved; text abandoned
+			// mid-word stays off the draft.
+			prompt := "Custom model ID (Enter keeps current): "
+			if customSeen {
+				shown := draftModel
+				if shown == "" {
+					shown = unsavedLabel("model", typ, storedEndpoint)
+				}
+				prompt = "Custom model ID [" + shown + "] (Enter keeps current): "
+			}
+			customSeen = true
+			answer, rc := uiInputBack(prompt, false)
+			if rc == uiBack {
+				stack = stack[:len(stack)-1]
+				continue
+			}
+			if rc != 0 {
+				return "", 1
+			}
+			if answer != "" {
+				draftModel, kept = answer, false
+			}
+			stack = append(stack, configEffort)
+		case configEffort:
+			rows := l.defaultRows("effort", name, typ, storedEndpoint, storedCredential)
+			menu := strings.Join(menuRows("effort", draftEffort, typ, storedEndpoint, rows, true, false), "\n")
+			choice, rc := chooseValueBack("effort", "Default effort — "+name, menu, "labels", child)
+			if rc == uiBack {
+				stack = stack[:len(stack)-1]
+				continue
+			}
+			if rc != 0 {
+				return "", 1
+			}
+			if choice != "@keep" {
+				draftEffort = choice
+			}
+			*model, *effort, *modelKept = draftModel, draftEffort, kept
+			return "defaults", 0
+		case configEndpoint:
+			// The URL's own masking renders both the prompt's current value
+			// and the answer's receipt, so an abandoned or reopened draft is
+			// shown the same way as a stored one (GH-1038); Enter keeps it.
+			shown, _ := nativeBase(draftEndpoint)
+			answer, rc := uiInputShownBack("Endpoint ["+shownEndpoint(shown)+"]: ", false, shownEndpoint)
+			if rc == uiBack {
+				stack = stack[:len(stack)-1]
+				continue
+			}
+			if rc != 0 {
+				return "", 1
+			}
+			if answer != "" {
+				draftEndpoint = answer
+			}
+			if draftEndpoint != "" {
+				if err := profile.ValidateBaseURL("profile '"+name+"'", draftEndpoint); err != nil {
+					l.err(err.Error())
+					return "", 1
+				}
+			}
+			stack = append(stack, configCredential)
+		case configCredential:
+			// Hidden, like the forward path always was: Enter keeps the
+			// stored value, a typed secret replaces it, and a Back discards
+			// this screen's partial text without naming it (#1245).
+			answer, rc := uiInputBack("Credential (hidden; Enter keeps current): ", true)
+			if rc == uiBack {
+				stack = stack[:len(stack)-1]
+				continue
+			}
+			if rc != 0 {
+				return "", 1
+			}
+			if answer != "" && answer != draftCredential {
+				draftCredential = answer
+				credChanged = true
+			}
+			if strings.ContainsAny(draftCredential, "\r\n") {
+				l.err("credential contains CR/LF")
+				return "", 1
+			}
+			*endpoint, *credential, *credentialChanged = draftEndpoint, draftCredential, credChanged
+			return "connection", 0
+		}
+	}
 }
 
 // promptDefault is _ccm_prompt_default: keep the current value by default, and

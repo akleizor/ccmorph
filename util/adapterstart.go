@@ -5,6 +5,7 @@ import (
 	"io"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"strings"
 	"syscall"
 	"time"
@@ -83,9 +84,17 @@ func spawnAdapter(core, profile, model string, lifetime []string, detach bool, l
 		logf, _ = os.OpenFile(os.DevNull, os.O_WRONLY, 0)
 	}
 	defer logf.Close()
-	ready, err := os.CreateTemp(os.Getenv("TMPDIR"), "ccmorph-adapter-ready.")
+	// The ready file lives where this process's temporaries live: TMPDIR when
+	// set, the system temp dir otherwise, and the adapter's own state dir when
+	// a launch's environment names no temp dir and /tmp refuses the write —
+	// that directory holds this adapter's log and lock, so it is already the
+	// one place this start needs to be able to write.
+	ready, err := os.CreateTemp("", "ccmorph-adapter-ready.")
 	if err != nil {
-		return 1
+		ready, err = os.CreateTemp(filepath.Dir(logPath), "ccmorph-adapter-ready.")
+		if err != nil {
+			return 1
+		}
 	}
 	defer os.Remove(ready.Name())
 	defer ready.Close()

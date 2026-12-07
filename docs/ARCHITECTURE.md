@@ -417,13 +417,21 @@ can carry the picker, the picker is not launched at all, and the command prints
 `ccmorph: selection needs a terminal; pass the value directly` with the offered
 rows and a non-zero exit status — a script, pipe or CI job never waits for keys
 that cannot arrive, and no answer produced without a terminal is taken (#725).
-Esc/EOF cancels selection; confirmations never default to Yes.
+Esc/EOF cancels selection; confirmations never default to Yes. A wizard may
+opt one call at a time into Back: under that per-call policy a bare Esc on a
+child screen answers Back — one screen up, keeping confirmed answers in the
+wizard's memory — and its hints read *Esc Back*, while Ctrl+C, Ctrl+D, EOF,
+q/Q, read errors and signals keep their own cancellation everywhere, and the
+root screen still says *Esc Cancel* (#1245).
 Menus go to stderr, selected IDs alone to stdout; text and secret input return in
 `REPLY`. Hidden input disables echo before displaying its prompt. Explicit
 arguments and the existing piped configuration sequence retain their behavior.
 
 `add` offers profile types and discovered providers, then only the corresponding
-sign-in fields. `config` separates model/effort from connection editing.
+sign-in fields. `config` separates model/effort from connection editing, and in
+a terminal walks one screen at a time under that Back policy: going back reopens
+the screen that supplied the last answer without touching a file, and only the
+section a person finishes reaches the save (#1245).
 Model rows come from `_ccm_value_rows`: API-key endpoints advertise their own
 models; subscription/token profiles use Claude aliases; provider profiles reuse
 saved rows. Model discovery failure still permits keeping the current default or

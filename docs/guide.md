@@ -307,7 +307,11 @@ state, or launch.
 In a terminal, `config` asks what you want to change: **model and effort** or
 **connection/sign-in details**, where applicable. Changing a model does not ask
 for a URL or credential; replacing a key does not fetch or ask for models.
-Use ↑/↓ to move, Enter to select one option, and Esc to cancel. Sign-in methods,
+Use ↑/↓ to move, Enter to select one option, and Esc to cancel. Inside `config`
+a bare Esc goes **back one screen** instead: the screen reopens offering what
+you already confirmed as its current answer, and only Esc on the first screen
+cancels the run. Child screens say **Esc Back**; the first screen keeps saying
+**Esc Cancel**. Sign-in methods,
 settings sections, effort levels, and yes/no confirmations use one native
 selector: warm orange headings, a lavender `❯` selection marker, blank-line
 separation, and aligned gray descriptions, matching Claude Code’s dark palette. Profile and **all model lists** use `fzf` for search,
@@ -315,14 +319,18 @@ including Claude aliases and the keep/custom fallback when discovery fails.
 Both renderers share the same theme. Routine status messages, resume banners,
 installer output, and successful doctor checks use the same orange—not green.
 Confirmation defaults to **No**.
-Text and secret prompts show **Enter Submit · Esc Cancel**. Escape immediately
+Text and secret prompts show **Enter Submit · Esc Cancel** — inside a `config`
+child screen, **Esc Back**, where a bare Esc discards the half-typed line and
+reopens the screen below. Elsewhere Escape immediately
 cancels without saving partial input; Ctrl+C also exits cleanly without a traceback.
-Piped input retains its line-based behavior. An answered question or picker folds
+Piped input retains its line-based behavior: bytes from a pipe are answers, never
+keys. An answered question or picker folds
 to one summary line — `Title › choice`; a secret shows the question alone, and an
 answer longer than the terminal wraps beneath its question.
 Prompts use sentence case; product names retain their casing, and profile names
-and model IDs remain literal. Changes save when you finish; cancelling an
-unfinished edit leaves settings intact.
+and model IDs remain literal. Changes save when you finish the section you are
+in; going back changes no files, and cancelling an unfinished edit leaves
+settings intact.
 The existing piped-input configuration sequence is unchanged for scripts.
 
 ### Reusable CLI UI

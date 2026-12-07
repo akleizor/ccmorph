@@ -1469,6 +1469,11 @@ class AdapterTest(unittest.TestCase):
         try:
             finder.connect(("10.255.255.255", 1))   # picks the route; sends nothing
             lan = finder.getsockname()[0]
+        except OSError:
+            # A runner whose private network holds no route at all answers the
+            # same refusal the check below already names for its machine with
+            # no second address; the service this case plants needs that route.
+            lan = "0.0.0.0"
         finally:
             finder.close()
         if lan in ("0.0.0.0", "127.0.0.1"):

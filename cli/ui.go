@@ -2,6 +2,7 @@ package cli
 
 import (
 	"bytes"
+	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -99,6 +100,25 @@ func fit(s string, width int) string {
 		s = strings.TrimRight(s[:i], " ") + " "
 	}
 	return s + "…"
+}
+
+// fitKeysHint is a picker's promise line under its question at the width it
+// has. fit cuts from the tail, and the line's tail is the Esc word — the one
+// promise telling Back from Cancel, which a person must not have to guess at
+// 60 columns (#1245 review). So a tight width drops the line's earlier
+// segments first, and only a width that cannot hold the Esc segment alone
+// still fits it away.
+func fitKeysHint(hint string, width int) string {
+	if cells(hint) <= width {
+		return hint
+	}
+	segs := strings.Split(hint, " · ")
+	for i := 1; i < len(segs); i++ {
+		if t := strings.Join(segs[i:], " · "); cells(t) <= width {
+			return t
+		}
+	}
+	return fit(hint, width)
 }
 
 func visible(row, display string) string {
@@ -820,10 +840,27 @@ func (t uiTheme) footLine(columns int) string {
 	return uiMargin + t.gray + fit(t.footer, columns-len(uiMargin)) + t.reset
 }
 
+// uiBack is the answer a picker under the wizard's Back policy gives for a bare
+// Esc: go back one screen, keeping what was already confirmed. It is neither a
+// cancellation (no Cancelled line is printed) nor an exit status — callers
+// translate it — and it is never inferred from a generic non-zero status: a
+// signal, a closed terminal, q/Q or a failed exec cancels or errors as before
+// (#1245).
+const uiBack = -1
+
 // uiSelect is ccm_ui_select: the chosen ID, or rc 1 cancelled, 2 invalid or no
 // terminal to pick with, 128+n signal. An optional footer is the one non-row
 // line a menu prints under its rows; existing callers omit it and get none.
 func uiSelect(mode, title, rows, display string, footer ...string) (string, int) {
+	return uiSelectBack(false, mode, title, rows, display, footer...)
+}
+
+// uiSelectBack is uiSelect under one per-call escBack policy: with it on, a
+// bare Esc on a child screen answers uiBack with no Cancelled line and no
+// receipt, and the menu's own hints say "Esc Back". Every other answer —
+// Ctrl+C, Ctrl+D, q, a signal, a read error — keeps the contract uiSelect has
+// always kept (#1245).
+func uiSelectBack(escBack bool, mode, title, rows, display string, footer ...string) (string, int) {
 	if display == "" {
 		display = "labels"
 	}
@@ -841,14 +878,14 @@ func uiSelect(mode, title, rows, display string, footer ...string) (string, int)
 	}
 	switch mode {
 	case "native":
-		return t.native(title, list, display)
+		return t.native(title, list, display, escBack)
 	case "search":
 		if display == "all" {
 			for i, r := range list {
 				list[i] = rowID(r) + "\t" + r
 			}
 		}
-		return t.search(title, list)
+		return t.search(title, list, escBack)
 	}
 	uiErr(t, "unknown UI mode: "+mode)
 	return "", 2
@@ -1014,7 +1051,7 @@ func matchRows(rows []string, fragment, display string) []string {
 	return out
 }
 
-func (t uiTheme) numbered(prompt string, rows []string, display string) (string, int) {
+func (t uiTheme) numbered(prompt string, rows []string, display string, escBack bool) (string, int) {
 	if len(rows) == 0 {
 		uiErr(t, "no available choices")
 		return "", 1
@@ -1032,7 +1069,7 @@ func (t uiTheme) numbered(prompt string, rows []string, display string) (string,
 	// the menu answers every key its prompt prints (#840); a pipe or a
 	// stdin it cannot put in raw mode keeps the line loop below.
 	if mode != numberPipe && isTTY(0) {
-		if v, rc, ok := t.numberedKeys(prompt, rows, display, mode == numberDumb); ok {
+		if v, rc, ok := t.numberedKeys(prompt, rows, display, mode == numberDumb, escBack); ok {
 			return v, rc
 		}
 		// raw mode refused this terminal before anything was printed: the
@@ -1043,7 +1080,13 @@ func (t uiTheme) numbered(prompt string, rows []string, display string) (string,
 		// A pipe or a dumb terminal keeps the plain loop: no cursor codes, so
 		// nothing folds — a dumb screen repaints the cut list on a miss instead.
 		for {
-			choice, rc := uiInput(numberPrompt(len(rows)), false)
+			choice, rc := uiInputPolicy(numberPrompt(len(rows)), false, escBack)
+			if rc == uiBack {
+				// A bare Esc at the line is a Back the menu answers itself:
+				// the input printed nothing on it, and this menu prints
+				// neither Cancelled nor a receipt (#1245).
+				return "", uiBack
+			}
 			if rc != 0 || choice == "q" || choice == "Q" {
 				if rc == 0 {
 					// uiInput has already answered its own cancels; q is a
@@ -1081,11 +1124,17 @@ func (t uiTheme) numbered(prompt string, rows []string, display string) (string,
 	// above it (#361). Each uiInput round has already folded itself to one
 	// line, so one line per round is what adds to the list.
 	for {
-		choice, rc := uiInput(numberPrompt(len(rows)), false)
+		choice, rc := uiInputPolicy(numberPrompt(len(rows)), false, escBack)
 		// uiInput folded its round to the line it left: a cancel leaves the one
 		// Cancelled row, an answer the receipt — which is two rows when the
 		// question and the answer do not share a line. The erase below counts
-		// what is actually there (#449).
+		// what is actually there (#449). A Back leaves zero rows — the input
+		// folds its round and says nothing — so it erases only what was there
+		// before the round and returns without a line of its own (#1245).
+		if rc == uiBack {
+			eraseLines(lines)
+			return "", uiBack
+		}
 		if rc != 0 {
 			lines++
 		} else {
@@ -1134,6 +1183,11 @@ func (t uiTheme) numbered(prompt string, rows []string, display string) (string,
 // question: q, the arrows and j/k are promises the loop now keeps itself (#840).
 const numberKeysHint = "Type to filter · j/k or ↑/↓ Move · Enter Select · q/Esc Cancel"
 
+// numberKeysBackHint is that promise in the wizard's child screens, where q
+// still cancels but a bare Esc steps one screen back (#1245). The fold and the
+// dumb-terminal line count price the hint the painter actually shows.
+const numberKeysBackHint = "Type to filter · j/k or ↑/↓ Move · Enter Select · q Cancel · Esc Back"
+
 // numberedKeys is the numbered menu where keys can be read one at a time: the
 // loop drives the same raw terminal the native menu and readKeyLine use, so a
 // lone q or a bare Esc leaves once, arrows and j/k move a pointer down the
@@ -1148,7 +1202,7 @@ const numberKeysHint = "Type to filter · j/k or ↑/↓ Move · Enter Select ·
 // cursor codes: nothing erases or refolds there, each round appends as plain
 // text (#387). ok false means raw mode was refused before anything printed;
 // the caller's line loop answers that terminal instead.
-func (t uiTheme) numberedKeys(prompt string, rows []string, display string, dumb bool) (string, int, bool) {
+func (t uiTheme) numberedKeys(prompt string, rows []string, display string, dumb, escBack bool) (string, int, bool) {
 	sigs := make(chan os.Signal, 4)
 	signal.Notify(sigs, syscall.SIGINT, syscall.SIGTERM, syscall.SIGHUP)
 	defer signal.Stop(sigs)
@@ -1161,6 +1215,10 @@ func (t uiTheme) numberedKeys(prompt string, rows []string, display string, dumb
 	}
 	defer restore()
 	k := readKeys()
+	hint := numberKeysHint
+	if escBack {
+		hint = numberKeysBackHint
+	}
 	sel, start, note := -1, 0, ""
 	var buf []byte
 	// pending is the j/k run that moved the pointer while nothing was typed.
@@ -1177,7 +1235,7 @@ func (t uiTheme) numberedKeys(prompt string, rows []string, display string, dumb
 	recount := func() {
 		_, columns := termSize()
 		if dumb {
-			echoLines = cells(numberPrompt(len(rows))+" ("+numberKeysHint+") ")/max(1, columns) + 1
+			echoLines = cells(numberPrompt(len(rows))+" ("+hint+") ")/max(1, columns) + 1
 			return
 		}
 		echoLines = 2 + typedLines(cells(string(buf)), columns)
@@ -1301,9 +1359,9 @@ func (t uiTheme) numberedKeys(prompt string, rows []string, display string, dumb
 		// made"). The block above keeps the menu's own title.
 		question := numberPrompt(len(rows))
 		if dumb {
-			fmt.Fprint(os.Stderr, question+" ("+numberKeysHint+") ")
+			fmt.Fprint(os.Stderr, question+" ("+hint+") ")
 		} else {
-			fmt.Fprint(os.Stderr, t.heading(question, columns)+"\n"+uiMargin+t.gray+fit(numberKeysHint, columns-len(uiMargin))+t.reset+"\n"+t.focus+"❯"+t.reset+" ")
+			fmt.Fprint(os.Stderr, t.heading(question, columns)+"\n"+uiMargin+t.gray+fitKeysHint(hint, columns-len(uiMargin))+t.reset+"\n"+t.focus+"❯"+t.reset+" ")
 			if len(buf) > 0 {
 				fmt.Fprint(os.Stderr, string(buf))
 			}
@@ -1337,6 +1395,14 @@ func (t uiTheme) numberedKeys(prompt string, rows []string, display string, dumb
 			t.receipt(prompt, rowID(visible(r, display)))
 		}
 		return rowID(r), 0, true
+	}
+	// back is the wizard child's ending: the same fold a leave performs, but
+	// no Cancelled line — the screen above still stands, and going back is not
+	// a cancellation (#1245).
+	back := func() (string, int, bool) {
+		closeEcho()
+		fold()
+		return "", uiBack, true
 	}
 
 	paint()
@@ -1385,18 +1451,34 @@ func (t uiTheme) numberedKeys(prompt string, rows []string, display string, dumb
 		case c == 3 || c == 4:
 			return leave()
 		case c == 27:
-			// A bare Esc is the leave; an arrow, Home or End moves the
-			// pointer — every terminal's spelling, as the native menu reads
-			// them (#278, #388).
+			// A bare Esc is the leave — the wizard's Back under the Back
+			// policy (#1245); an arrow, Home or End moves the pointer —
+			// every terminal's spelling, as the native menu reads them
+			// (#278, #388). Only the window passing says bare Esc: a signal, a
+			// failed reader, or the Ctrl+C/Ctrl+D bytes raw mode delivers
+			// behind the Esc are the leave they always were, never a Back
+			// (#1245 review).
 			n, s, ok := k.next(80*time.Millisecond, sigs, nil)
-			if s != nil || !ok || (n != '[' && n != 'O') {
-				return leave()
-			}
-			tail, done, s := k.seqTail(sigs)
 			if s != nil {
 				return leave()
 			}
+			if n != keyTimeout && (!ok || n == 3 || n == 4) {
+				return leave()
+			}
+			if n == keyTimeout || (n != '[' && n != 'O') {
+				if escBack {
+					return back()
+				}
+				return leave()
+			}
+			tail, done, s, eof := k.seqTail(sigs)
+			if s != nil || eof {
+				return leave()
+			}
 			if !done && tail == "" {
+				if escBack {
+					return back()
+				}
 				return leave()
 			}
 			if len(buf) > 0 {
@@ -1505,8 +1587,18 @@ func readKeys() *keys { return &keys{in: os.Stdin} }
 
 const keyResize = -2
 
-// next waits for one key; timeout 0 waits forever. ok false is EOF or timeout;
-// a resize answers keyResize.
+// keyTimeout answers that next's waiting window passed with no key. It is how
+// a bare Esc tells itself apart from a failed reader: a read error — a
+// terminal whose other end went away — answers ok false with another code, so
+// the short wait behind an Esc never forges a Back out of the terminal going
+// away; that ends the menu the way the same failure always ended it (#1245
+// review). An idle raw tty read is neither: Go hands it as io.EOF, which is
+// the no-byte beat of the window itself.
+const keyTimeout = -3
+
+// next waits for one key; timeout 0 waits forever. ok false is a read failure
+// or the window passing — only the last one answers keyTimeout; a resize
+// answers keyResize.
 func (k *keys) next(timeout time.Duration, stop, winch <-chan os.Signal) (int, os.Signal, bool) {
 	start := time.Now()
 	b := make([]byte, 1)
@@ -1523,10 +1615,13 @@ func (k *keys) next(timeout time.Duration, stop, winch <-chan os.Signal) (int, o
 			return int(b[0]), nil, true
 		}
 		if err != nil && err != io.EOF {
+			// A real read failure — a terminal whose other end went away —
+			// ends the reader at once. io.EOF here is only Go's shape for a
+			// raw tty's 0-byte VTIME read: the window keeps counting.
 			return 0, nil, false
 		}
 		if timeout > 0 && time.Since(start) >= timeout {
-			return 0, nil, false
+			return keyTimeout, nil, false
 		}
 	}
 }
@@ -1548,26 +1643,28 @@ func sigRC(s os.Signal) int {
 // End end in a letter; the Home and End tmux, screen and rxvt send end in
 // digits and ~ (#388). done false is a sequence that never finished inside
 // Esc's own 80ms window — an empty tail is then the leave a bare Esc asks.
+// eof true says a window never came: the reader failed mid sequence, which is
+// the leave it always was and never a Back (#1245 review).
 // A termination signal answers s: the sequence's reader hands it back, so
 // the menu ends with the signal's own exit status instead of waiting out a
 // key its sender already interrupted.
-func (k *keys) seqTail(stop <-chan os.Signal) (tail string, done bool, s os.Signal) {
+func (k *keys) seqTail(stop <-chan os.Signal) (tail string, done bool, s os.Signal, eof bool) {
 	var b []byte
 	for len(b) < 16 {
 		n, sig, ok := k.next(80*time.Millisecond, stop, nil)
 		if !ok {
-			return string(b), false, sig
+			return string(b), false, sig, sig == nil && n != keyTimeout
 		}
 		b = append(b, byte(n))
 		if n == '~' || unicode.IsLetter(rune(n)) {
-			return string(b), true, nil
+			return string(b), true, nil, false
 		}
 	}
-	return string(b), false, nil
+	return string(b), false, nil, false
 }
 
 // native is _ccm_ui_native: an inline ↑/↓ menu on the terminal.
-func (t uiTheme) native(prompt string, rows []string, display string) (string, int) {
+func (t uiTheme) native(prompt string, rows []string, display string, escBack bool) (string, int) {
 	if len(rows) == 0 {
 		uiErr(t, "no available choices")
 		return "", 1
@@ -1585,7 +1682,7 @@ func (t uiTheme) native(prompt string, rows []string, display string) (string, i
 		return "", 2
 	}
 	if os.Getenv("TERM") == "dumb" {
-		return t.numbered(prompt, rows, display)
+		return t.numbered(prompt, rows, display, escBack)
 	}
 	sigs := make(chan os.Signal, 4)
 	signal.Notify(sigs, syscall.SIGINT, syscall.SIGTERM, syscall.SIGHUP)
@@ -1600,6 +1697,7 @@ func (t uiTheme) native(prompt string, rows []string, display string) (string, i
 	k := readKeys()
 	width := labelWidth(rows, display)
 	selected, drawn, result, rc := 0, 0, 1, 0
+	back := false
 	var heading string
 	var height, rowWidth, lw, columns int
 	var heights []int
@@ -1687,7 +1785,11 @@ func (t uiTheme) native(prompt string, rows []string, display string) (string, i
 			if t.footer != "" {
 				b.WriteString("\033[2K" + t.footLine(columns) + "\n")
 			}
-			foot := "↑/↓ Move · Home/End Jump · Enter Select · Esc Cancel"
+			leave := "Esc Cancel"
+			if escBack {
+				leave = "Esc Back"
+			}
+			foot := "↑/↓ Move · Home/End Jump · Enter Select · " + leave
 			if cut && !hidden {
 				foot = fmt.Sprintf("%d/%d · %s", selected+1, len(rows), foot)
 			}
@@ -1725,20 +1827,38 @@ func (t uiTheme) native(prompt string, rows []string, display string) (string, i
 				// A signal read inside the sequence's windows is not part of
 				// the key: it ends the menu with its own exit status, the
 				// same answer the wait at the top of the loop would give.
+				// Only the window passing says bare Esc; a failed reader and
+				// the Ctrl+C/Ctrl+D bytes raw mode delivers behind the Esc
+				// end the menu as the same terminal and bytes do in the loop
+				// — a Back is never forged from them (#1245 review).
 				n, s, ok := k.next(80*time.Millisecond, sigs, nil)
+				switch {
+				case s != nil:
+					rc = sigRC(s)
+					return
+				case n == keyTimeout:
+				case !ok:
+					return // result stands at its cancel: the leave a failed reader gives
+				case n == 3 && escBack:
+					rc = 130 // Ctrl+C's own answer, as the loop's case 3 gives
+					return
+				case n == 4 && escBack:
+					return // Ctrl+D's own answer: result stands at the cancel
+				}
+				if n == keyTimeout || (n != '[' && n != 'O') {
+					back = escBack
+					return
+				}
+				tail, done, s, eof := k.seqTail(sigs)
 				if s != nil {
 					rc = sigRC(s)
 					return
 				}
-				if !ok || (n != '[' && n != 'O') {
-					return
-				}
-				tail, done, s := k.seqTail(sigs)
-				if s != nil {
-					rc = sigRC(s)
-					return
+				if eof {
+					return // the leave it always was, never a Back (#1245)
 				}
 				if !done && tail == "" {
+					back = escBack
 					return
 				}
 				// ↑/↓ stop at the ends as they always did; Home/End put either
@@ -1760,6 +1880,12 @@ func (t uiTheme) native(prompt string, rows []string, display string) (string, i
 	}()
 	if rc != 0 {
 		return "", rc
+	}
+	if back {
+		// The wizard's Back: the menu folded away with the deferred cleanup
+		// and says nothing — the screen above it stands, and going back is
+		// not a cancellation (#1245).
+		return "", uiBack
 	}
 	if result != 0 {
 		t.cancelled()
@@ -1843,26 +1969,44 @@ const fzfRowChrome = 8
 // never stops silently at the window's edge (#278). --no-hscroll keeps a row's
 // start in sight on a match past the window's edge (#385).
 func fzfArgs(version string, n, lines int, prompt string, theme []string) []string {
+	return fzfArgsBack(false, version, n, lines, prompt, theme)
+}
+
+// fzfArgsBack is fzfArgs under one per-call escBack policy: the header names
+// Esc as Back, and only then does the call append --expect=esc — the marker
+// that makes fzf report a bare Esc instead of aborting. A Back-disabled call
+// is byte-identical to what fzfArgs always built (#1245).
+func fzfArgsBack(escBack bool, version string, n, lines int, prompt string, theme []string) []string {
 	height := "45%"
 	if fzfAtLeast(version, 71) {
 		height = "~-1"
 	}
-	header := "↑/↓ Move · Type to filter · Enter Select · Esc Cancel"
+	hint := "↑/↓ Move"
 	if fzfAtLeast(version, 36) {
-		header = "↑/↓ Move · Home/End Jump · Type to filter · Enter Select · Esc Cancel"
+		hint += " · Home/End Jump"
 	} else {
 		room := max(1, lines-1)
 		height = strconv.Itoa(min(n+fzfChrome, room))
 		if n+fzfChrome > room {
-			header = "More rows than fit here: ↑/↓ scroll · Type to filter · Enter Select · Esc Cancel"
+			hint = "More rows than fit here: ↑/↓ scroll"
 		}
+	}
+	hint += " · Type to filter · Enter Select"
+	header := hint + " · Esc Cancel"
+	if escBack {
+		// fzf clips the right edge of a long header, including on resize.
+		header = "Esc Back · " + hint
 	}
 	args := append([]string{"--height", height, "--reverse", "--border=rounded", "--pointer=❯", "--marker=✓",
 		"--no-multi", "--no-print-query", "--ansi", "--cycle", "--no-hscroll"}, theme...)
 	if fzfAtLeast(version, 36) {
 		args = append(args, "--scrollbar", "--bind", "home:first,end:last")
 	}
-	return append(args, "--delimiter", "\t", "--with-nth=2..", "--prompt", prompt+"> ", "--header", header)
+	args = append(args, "--delimiter", "\t", "--with-nth=2..", "--prompt", prompt+"> ", "--header", header)
+	if escBack {
+		args = append(args, "--expect=esc")
+	}
+	return args
 }
 
 // fzfVersion is the installed fzf's --version line, empty when it cannot run.
@@ -1934,7 +2078,7 @@ func (t uiTheme) searchRows(rows []string, columns int) []string {
 }
 
 // search is _ccm_ui_search: fzf when present, else the numbered list.
-func (t uiTheme) search(prompt string, rows []string) (string, int) {
+func (t uiTheme) search(prompt string, rows []string, escBack bool) (string, int) {
 	if len(rows) == 0 {
 		uiErr(t, "no available choices")
 		return "", 1
@@ -1952,7 +2096,7 @@ func (t uiTheme) search(prompt string, rows []string) (string, int) {
 		if os.Getenv("NO_COLOR") != "" {
 			theme = []string{"--no-color"}
 		}
-		args := fzfArgs(fzfVersion(fzf), len(rows), lines, prompt, theme)
+		args := fzfArgsBack(escBack, fzfVersion(fzf), len(rows), lines, prompt, theme)
 		cmd := exec.Command(fzf, args...)
 		cmd.Env = append(os.Environ(), "FZF_DEFAULT_OPTS=", "FZF_DEFAULT_OPTS_FILE=")
 		cmd.Stdin = strings.NewReader(strings.Join(rendered, "\n") + "\n")
@@ -1971,7 +2115,30 @@ func (t uiTheme) search(prompt string, rows []string) (string, int) {
 		// key may take as long as the hand reading the list.
 		cmd.Stderr = os.Stderr
 		out, err := cmd.Output()
-		choice := strings.TrimRight(string(out), "\n")
+		payload := string(out)
+		if escBack {
+			// The --expect=esc protocol: the raw first line names the key
+			// that ended the pick — Enter answers with an empty one, a bare
+			// Esc with "esc" (an older fzf still emits the key and exits 1
+			// when no row matched). Only the marker means Back, and only on
+			// those exits: a 130 without it — an interrupt, a failed exec,
+			// EOF — stays the cancellation it has always been, so nothing
+			// reopens a screen on transient evidence (#1245).
+			first, rest, _ := strings.Cut(payload, "\n")
+			code := 0
+			if err != nil {
+				code = -1
+				var ee *exec.ExitError
+				if errors.As(err, &ee) {
+					code = ee.ExitCode()
+				}
+			}
+			if first == "esc" && (code == 0 || code == 1) {
+				return "", uiBack
+			}
+			payload = rest
+		}
+		choice := strings.TrimRight(payload, "\n")
 		if err != nil || choice == "" {
 			// fzf answers Esc with exit 130 and no choice: a leave, like any picker.
 			t.cancelled()
@@ -1994,7 +2161,7 @@ func (t uiTheme) search(prompt string, rows []string) (string, int) {
 		return "", 1
 	}
 	if isTTY(0) {
-		return t.numbered(prompt, rows, "labels")
+		return t.numbered(prompt, rows, "labels", escBack)
 	}
 	// Neither stdin nor /dev/tty answers this call, and there is no fzf that
 	// could answer without one (or a dumb terminal that forbids it).
@@ -2050,6 +2217,29 @@ func uiInput(prompt string, secret bool) (string, int) {
 // the receipt must not put it back (GH-1038). A secret echoes nothing and
 // leaves no answer line, so shown belongs to visible answers only.
 func uiInputShown(prompt string, secret bool, shown func(string) string) (string, int) {
+	return inputPolicy(prompt, secret, shown, false)
+}
+
+// uiInputBack asks a wizard child's question: a bare Esc answers uiBack with
+// no Cancelled line, while Ctrl+C, Ctrl+D, a signal and a closed terminal keep
+// the cancellation contract. Piped stdin keeps reading lines — a pipe carries
+// answers, not keys, so an Esc byte there is ordinary input (#1245).
+func uiInputBack(prompt string, secret bool) (string, int) {
+	return inputPolicy(prompt, secret, nil, true)
+}
+
+// uiInputShownBack is uiInputShown under the wizard's Back policy.
+func uiInputShownBack(prompt string, secret bool, shown func(string) string) (string, int) {
+	return inputPolicy(prompt, secret, shown, true)
+}
+
+// uiInputPolicy is uiInput under an explicit Back policy, read by the
+// numbered menu's line loop, whose own Esc branch must back with its input.
+func uiInputPolicy(prompt string, secret bool, escBack bool) (string, int) {
+	return inputPolicy(prompt, secret, nil, escBack)
+}
+
+func inputPolicy(prompt string, secret bool, shown func(string) string, escBack bool) (string, int) {
 	t := themeFor(2)
 	w := os.Stderr
 	if !isTTY(0) {
@@ -2080,14 +2270,18 @@ func uiInputShown(prompt string, secret bool, shown func(string) string) (string
 	}
 	_, columns := termSize()
 	fold := isTTY(2) && os.Getenv("TERM") != "dumb"
+	leave := "Esc Cancel"
+	if escBack {
+		leave = "Esc Back"
+	}
 	if fold {
 		// The hint is fitted like the heading, so the block is always two
 		// lines plus the answer: the fold's erase counts what was printed.
-		fmt.Fprint(w, t.heading(prompt, columns)+"\n"+uiMargin+t.gray+fit("Enter Submit · Esc Cancel", columns-len(uiMargin))+t.reset+"\n"+t.focus+"❯"+t.reset+" ")
+		fmt.Fprint(w, t.heading(prompt, columns)+"\n"+uiMargin+t.gray+fitKeysHint("Enter Submit · "+leave, columns-len(uiMargin))+t.reset+"\n"+t.focus+"❯"+t.reset+" ")
 	} else {
-		fmt.Fprint(w, prompt+" (Enter Submit · Esc Cancel) ")
+		fmt.Fprint(w, prompt+" (Enter Submit · "+leave+") ")
 	}
-	value, rc := readKeyLine(readKeys(), sigs, secret, w)
+	value, rc := readKeyLine(readKeys(), sigs, secret, w, escBack)
 	restore()
 	fmt.Fprintln(w)
 	if fold {
@@ -2100,6 +2294,11 @@ func uiInputShown(prompt string, secret bool, shown func(string) string) (string
 			echoed = value
 		}
 		eraseLines(2 + typedLines(cells(echoed), columns))
+	}
+	if rc == uiBack {
+		// The round folded away and nothing replaces it: the screen above
+		// still stands, and the partial text a Back carries is discarded (#1245).
+		return "", uiBack
 	}
 	if rc != 0 {
 		t.cancelled()
@@ -2136,8 +2335,11 @@ func readLine(f *os.File) (string, bool) {
 
 // readKeyLine is _ccm_ui_readline: Esc cancels at once, ^U/^W/DEL edit. A
 // cancel still returns what was typed, so the caller can erase the echoed
-// line; callers ignore the value when rc is not 0.
-func readKeyLine(k *keys, sigs <-chan os.Signal, secret bool, w *os.File) (string, int) {
+// line; callers ignore the value when rc is not 0. Under the wizard's Back
+// policy a bare Esc answers uiBack instead — but Ctrl+C, Ctrl+D, EOF and a
+// signal, including one read mid escape-sequence, keep their own answers, so
+// Back is never forged from transient evidence (#1245).
+func readKeyLine(k *keys, sigs <-chan os.Signal, secret bool, w *os.File, escBack bool) (string, int) {
 	var value []byte
 	erase := func(removed []byte) {
 		if !secret {
@@ -2160,12 +2362,38 @@ func readKeyLine(k *keys, sigs <-chan os.Signal, secret bool, w *os.File) (strin
 		case c == 4:
 			return string(value), 1
 		case c == 27:
-			n, _, ok := k.next(80*time.Millisecond, sigs, nil)
-			if !ok || (n != '[' && n != 'O') {
+			// Only the window passing says bare Esc (#1245): a signal keeps
+			// its own status, a failed reader keeps the cancel it was, and
+			// behind the Esc the Ctrl+C/Ctrl+D bytes raw mode delivers answer
+			// what the same bytes answer unadorned — a Back is never forged
+			// from transient evidence (#1245 review).
+			n, s, ok := k.next(80*time.Millisecond, sigs, nil)
+			if s != nil {
+				if escBack {
+					return string(value), sigRC(s)
+				}
+				return string(value), 1
+			}
+			if n != keyTimeout && !ok {
+				return string(value), 1
+			}
+			if escBack && (n == 3 || n == 4) {
+				if n == 3 {
+					return string(value), 130
+				}
+				return string(value), 1
+			}
+			if n == keyTimeout || (n != '[' && n != 'O') {
+				if escBack {
+					return string(value), uiBack
+				}
 				return string(value), 1
 			}
 			for {
-				n, _, ok = k.next(80*time.Millisecond, sigs, nil)
+				n, s, ok = k.next(80*time.Millisecond, sigs, nil)
+				if escBack && s != nil {
+					return string(value), sigRC(s)
+				}
 				if !ok || unicode.IsLetter(rune(n)) || n == '~' {
 					break
 				}
@@ -2231,7 +2459,7 @@ func (l *launcher) uiVerb(args []string) int {
 	case "select":
 		answer, rc = uiSelect(a[1], a[2], a[3], a[4])
 	case "numbered":
-		answer, rc = themeFor(2).numbered(a[1], splitRows(a[2]), a[3])
+		answer, rc = themeFor(2).numbered(a[1], splitRows(a[2]), a[3], false)
 	case "list":
 		themeFor(2).list(a[1], splitRows(a[2]), a[3])
 		return 0

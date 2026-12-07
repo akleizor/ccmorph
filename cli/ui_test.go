@@ -143,6 +143,34 @@ func TestFzfArgsNeverHideRowsSilently(t *testing.T) {
 	}
 }
 
+func TestFzfBackHintSurvivesRightClippingIssue1245(t *testing.T) {
+	for _, tc := range []struct {
+		name, version, lead string
+		n                   int
+	}{
+		{"modern", "0.36.0", "↑/↓ Move · Home/End Jump", 19},
+		{"adaptive", "0.71.0", "↑/↓ Move · Home/End Jump", 19},
+		{"old fits", "0.35.1", "↑/↓ Move", 8},
+		{"old cut", "0.35.1", "More rows than fit here: ↑/↓ scroll", 19},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			body := tc.lead + " · Type to filter · Enter Select"
+			ordinary := fzfArgs(tc.version, tc.n, 24, "Model", nil)
+			if got, want := flagValue(ordinary, "--header"), body+" · Esc Cancel"; got != want {
+				t.Errorf("ordinary header = %q, want %q", got, want)
+			}
+			back := fzfArgsBack(true, tc.version, tc.n, 24, "Model", nil)
+			header := flagValue(back, "--header")
+			if got := fit(header, 56); !strings.HasPrefix(got, "Esc Back · "+tc.lead) {
+				t.Errorf("visible header in a 60-column terminal with border and padding = %q; want Esc Back and %q", got, tc.lead)
+			}
+			if strings.Contains(strings.Join(ordinary, " "), "--expect") || back[len(back)-1] != "--expect=esc" {
+				t.Errorf("only Back may intercept Escape: ordinary=%v, Back=%v", ordinary, back)
+			}
+		})
+	}
+}
+
 // A receipt never cuts its choice, and never squeezes out its question: the
 // question yields space first, the choice survives whole. A summary line that
 // ellipsizes half of what was picked names less than the picker above it did,
@@ -668,6 +696,98 @@ func TestSearchCancelPrintsTheOneCancelledLineIssue280(t *testing.T) {
 	}
 }
 
+// Issue #1245: a bare Esc on the wizard's child screen goes one screen back
+// instead of throwing the whole command away. The fzf protocol behind that is
+// --expect=esc: only a Back-enabled call gets the flag, and on those calls the
+// raw first output line names the key — Enter answers it empty, Esc answers it
+// "esc" (an fzf 0.29 emits the key and exits 1 when no row matched). Only the
+// marker on those exits means Back: a 130 without it — an interrupt, a kill,
+// a failed exec — stays the cancellation it always was, so no transient
+// failure can reopen a screen. The default policy keeps every contract it had.
+func TestWizardBackFzfIssue1245(t *testing.T) {
+	oldProbe := pickerHasTerminal
+	pickerHasTerminal = func() bool { return true }
+	t.Cleanup(func() { pickerHasTerminal = oldProbe })
+	dir := t.TempDir()
+	logPath := filepath.Join(dir, "fzf.log")
+	fake := "#!/bin/sh\nprintf '%s\\n' \"ARGS $*\" >> \"" + logPath + "\"\n" +
+		"while IFS= read -r line; do :; done\n" +
+		"case \"$FAKE_FZF_MODE\" in\n" +
+		"  answer)    printf '\\nbeta\\tFake Beta description\\n' ;;\n" +
+		"  plain)     printf 'beta\\tFake Beta description\\n' ;;\n" +
+		"  esc0)      printf 'esc\\n'; exit 0 ;;\n" +
+		"  esc1)      printf 'esc\\n'; exit 1 ;;\n" +
+		"  escrow)    printf 'esc\\nbeta\\tFake Beta description\\n'; exit 0 ;;\n" +
+		"  marked130) printf 'esc\\n'; exit 130 ;;\n" +
+		"  unmarked)  exit 130 ;;\n" +
+		"  fail)      printf 'boom\\n'; exit 2 ;;\n" +
+		"esac\n"
+	if err := os.WriteFile(filepath.Join(dir, "fzf"), []byte(fake), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", dir)
+	t.Setenv("TERM", "xterm")
+	rows := "alpha\tFake Alpha description\nbeta\tFake Beta description"
+	for _, tc := range []struct {
+		mode      string
+		back      bool
+		wantV     string
+		wantRc    int
+		wantPrint string // "", "cancelled", "receipt" or "invalid"
+	}{
+		{"answer", true, "beta", 0, "receipt"},  // Enter: empty first line, then the row
+		{"esc0", true, "", uiBack, ""},          // bare Esc: back, and nothing printed
+		{"esc1", true, "", uiBack, ""},          // 0.29's no-match Esc: key, exit 1
+		{"escrow", true, "", uiBack, ""},        // Esc beside a matched row: still Back
+		{"marked130", true, "", 1, "cancelled"}, // a 130 is not Back, marked or not
+		{"unmarked", true, "", 1, "cancelled"},  // an interrupt: no marker, no Back
+		{"fail", true, "", 1, "cancelled"},      // a failed exec is not a Back
+		{"plain", false, "beta", 0, "receipt"},  // default policy: unchanged answer
+		{"esc0", false, "", 1, "invalid"},       // default policy: "esc" is no row — the unchanged refusal
+		{"unmarked", false, "", 1, "cancelled"}, // default policy: the unmarked 130 still cancels
+	} {
+		t.Run(tc.mode+strconv.FormatBool(tc.back), func(t *testing.T) {
+			t.Setenv("FAKE_FZF_MODE", tc.mode)
+			os.Remove(logPath)
+			var v string
+			var rc int
+			out := captureStderr(t, func() {
+				v, rc = uiSelectBack(tc.back, "search", "Default model", rows, "labels")
+			})
+			if v != tc.wantV || rc != tc.wantRc {
+				t.Fatalf("uiSelectBack(%v) = (%q, %d), want (%q, %d); stderr %q",
+					tc.back, v, rc, tc.wantV, tc.wantRc, out)
+			}
+			switch tc.wantPrint {
+			case "":
+				if out != "" {
+					t.Fatalf("Back prints neither Cancelled nor a receipt, got %q", out)
+				}
+			case "cancelled":
+				if strings.Count(out, "Cancelled") != 1 {
+					t.Fatalf("the leave must print the one Cancelled line: %q", out)
+				}
+			case "receipt":
+				if strings.Contains(out, "Cancelled") || strings.Count(out, "\n") != 1 ||
+					!strings.Contains(out, "Fake Beta") {
+					t.Fatalf("the answer must leave the one receipt line: %q", out)
+				}
+			case "invalid":
+				if strings.Contains(out, "Cancelled") || !strings.Contains(out, "invalid selection") {
+					t.Fatalf("a payload naming no row keeps the unchanged refusal: %q", out)
+				}
+			}
+			args := ""
+			if b, err := os.ReadFile(logPath); err == nil {
+				args = string(b)
+			}
+			if got := strings.Contains(args, "--expect=esc"); got != tc.back {
+				t.Fatalf("--expect=esc present = %v, want %v: %s", got, tc.back, args)
+			}
+		})
+	}
+}
+
 // numberWindow is how the numbered menu fits the screen (#387): the whole
 // list while heading, blank, rows and the three prompt lines fit; else the
 // first rows that leave room for the "N more" line and the fzf hint beside
@@ -846,9 +966,9 @@ func TestSeqTailReadsEachHomeEndSpellingIssue388(t *testing.T) {
 	} {
 		stop := make(chan os.Signal, 1)
 		k := &keys{in: &tailReader{data: []byte(c.in), stop: stop}}
-		tail, done, s := k.seqTail(stop)
-		if tail != c.in || done != c.done || s != nil {
-			t.Errorf("seqTail(%q) = %q, %v, %v; want %q, %v, nil", c.in, tail, done, s, c.in, c.done)
+		tail, done, s, eof := k.seqTail(stop)
+		if tail != c.in || done != c.done || s != nil || eof {
+			t.Errorf("seqTail(%q) = %q, %v, %v, %v; want %q, %v, nil, not eof", c.in, tail, done, s, eof, c.in, c.done)
 		}
 	}
 }
@@ -856,9 +976,102 @@ func TestSeqTailReadsEachHomeEndSpellingIssue388(t *testing.T) {
 func TestSeqTailHandsBackASignalMidSequenceIssue388(t *testing.T) {
 	stop := make(chan os.Signal, 1)
 	k := &keys{in: &tailReader{data: []byte("1"), stop: stop, sig: syscall.SIGTERM}}
-	tail, done, s := k.seqTail(stop)
-	if tail != "1" || done || s != syscall.SIGTERM {
-		t.Fatalf("seqTail = %q, %v, %v; want \"1\", false, terminated", tail, done, s)
+	tail, done, s, eof := k.seqTail(stop)
+	if tail != "1" || done || s != syscall.SIGTERM || eof {
+		t.Fatalf("seqTail = %q, %v, %v, %v; want \"1\", false, terminated, not eof", tail, done, s, eof)
+	}
+}
+
+// keyFailReader hands out its bytes, then reads as a terminal whose other end
+// went away: every read after the data fails with a real error (EIO, what a
+// closed pty says — io.EOF would only be the raw tty's 0-byte idle beat).
+// next must end at once with that read, not keep waiting as if for the rest
+// of an escape sequence — the two answers may never look alike, or a wizard
+// child's Esc would answer Back over a terminal that went away (#1245 review).
+type keyFailReader struct{ data []byte }
+
+func (r *keyFailReader) Read(p []byte) (int, error) {
+	if len(r.data) == 0 {
+		return 0, syscall.EIO
+	}
+	p[0], r.data = r.data[0], r.data[1:]
+	return 1, nil
+}
+
+func TestKeyWindowAnswersItsOwnCodeIssue1245(t *testing.T) {
+	stop := make(chan os.Signal, 1)
+	k := &keys{in: &tailReader{data: []byte("x"), stop: stop}}
+	if n, _, ok := k.next(40*time.Millisecond, stop, nil); n != 'x' || !ok {
+		t.Fatalf("the fed byte answered %d, %v", n, ok)
+	}
+	if n, s, ok := k.next(40*time.Millisecond, stop, nil); n != keyTimeout || s != nil || ok {
+		t.Fatalf("the keyless window answered %d, %v, %v; want keyTimeout", n, s, ok)
+	}
+	// A closed reader is told apart from the window at once — a two-second
+	// wait returning early is the proof — and seqTail reports it as eof.
+	k = &keys{in: &keyFailReader{}}
+	if n, s, ok := k.next(2*time.Second, stop, nil); ok || s != nil || n == keyTimeout {
+		t.Fatalf("EOF answered %d, %v, %v; want a fast ok false, not keyTimeout", n, s, ok)
+	}
+	k = &keys{in: &keyFailReader{}}
+	if tail, done, s, eof := k.seqTail(stop); tail != "" || done || s != nil || !eof {
+		t.Fatalf("seqTail over a closed reader = %q, %v, %v, %v; want eof true", tail, done, s, eof)
+	}
+}
+
+// Under the Back policy a bare Esc answers Back, but the aborts raw mode
+// delivers — Ctrl+C, Ctrl+D, a terminal that closed — keep their own answers
+// even when their bytes land behind an Esc inside its 80ms window (#1245
+// review: the lookahead consumed them as stray bytes and returned Back, the
+// branch that once exited the wizard).
+func TestReadKeyLineAbortsKeepTheirOwnUnderTheBackPolicyIssue1245(t *testing.T) {
+	stop := make(chan os.Signal, 1)
+	for _, c := range []struct {
+		name    string
+		in      string
+		eof     bool // the reader ends rather than idles on
+		escBack bool
+		want    int
+	}{
+		{"bare Esc backs", "\x1b", false, true, uiBack},
+		{"bare Esc cancels without the policy", "\x1b", false, false, 1},
+		{"Esc then Ctrl+C is Ctrl+C", "\x1b\x03", true, true, 130},
+		{"Esc then Ctrl+D is Ctrl+D", "\x1b\x04", true, true, 1},
+		{"Esc then a closed reader cancels", "\x1b", true, true, 1},
+		{"no policy keeps every old answer", "\x1b\x03", true, false, 1},
+	} {
+		var k *keys
+		if c.eof {
+			k = &keys{in: &keyFailReader{data: []byte(c.in)}}
+		} else {
+			k = &keys{in: &tailReader{data: []byte(c.in), stop: stop}}
+		}
+		_, rc := readKeyLine(k, stop, true, nil, c.escBack)
+		if rc != c.want {
+			t.Errorf("%s: readKeyLine(%q, escBack=%v) rc = %d, want %d", c.name, c.in, c.escBack, rc, c.want)
+		}
+	}
+}
+
+// The keys promise line under a question ends in the Esc word — the promise
+// telling Back from Cancel — so a narrow screen drops its earlier segments
+// instead of its tail: at 60 columns the Back label must stay visible
+// (#1245 review, where fit cut it away).
+func TestKeysHintKeepsTheEscWordWhenCutIssue1245(t *testing.T) {
+	if got := fitKeysHint(numberKeysBackHint, 58); !strings.HasSuffix(got, "Esc Back") {
+		t.Errorf("the Back promise vanished at 58 cells: %q", got)
+	}
+	if got := fitKeysHint(numberKeysHint, 58); !strings.HasSuffix(got, "Esc Cancel") {
+		t.Errorf("the Cancel promise vanished at 58 cells: %q", got)
+	}
+	if got := fitKeysHint(numberKeysBackHint, 58); got == numberKeysBackHint {
+		t.Errorf("a 68-cell hint must not survive 58 cells whole: %q", got)
+	}
+	if got := fitKeysHint(numberKeysBackHint, 120); got != numberKeysBackHint {
+		t.Errorf("a wide screen shows the whole promise, got %q", got)
+	}
+	if got := fitKeysHint("Enter Submit · Esc Back", 10); got != "Esc Back" {
+		t.Errorf("a width that holds only the Esc segment must keep it, got %q", got)
 	}
 }
 
@@ -1196,7 +1409,7 @@ func TestNoTerminalRefusalListsBareIDsOnly(t *testing.T) {
 				old := isTTY
 				isTTY = func(int) bool { return false }
 				defer func() { isTTY = old }()
-				uiTheme{}.native("Profile", rows, "")
+				uiTheme{}.native("Profile", rows, "", false)
 			}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
