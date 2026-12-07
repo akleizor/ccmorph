@@ -56,7 +56,12 @@ var commands = map[string]func(args []string){
 		shim.Main(h)
 	},
 	"context-probe": func(a []string) { os.Exit(ctxwindow.ProbeMain(a, os.Stdin, os.Stdout, os.Stderr)) },
-	"quota":         func(a []string) { os.Exit(quota.Main(a, os.Stdin, os.Stdout, os.Stderr)) },
+	// The quota child's Antigravity coverage seam: the cli builds the bridge
+	// listing, this binary joins the two (ADR 0001), and the child reads the
+	// launcher's paths from the handoff the quota verb passed.
+	"quota": func(a []string) {
+		os.Exit(quota.Main(a, os.Stdin, os.Stdout, os.Stderr, cli.QuotaServedFromEnv()))
+	},
 	// the ccusage export of the receipt store; share/usage-export execs it
 	"usage-export": func(a []string) { os.Exit(quota.ExportMain(a, os.Stdout, os.Stderr)) },
 }

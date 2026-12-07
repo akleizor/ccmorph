@@ -1,6 +1,7 @@
 package cli
 
 import (
+	"errors"
 	"fmt"
 	"os"
 	"os/exec"
@@ -10,6 +11,7 @@ import (
 
 	"github.com/akleizor/ccmorph/ctxwindow"
 	"github.com/akleizor/ccmorph/profile"
+	"github.com/akleizor/ccmorph/quota"
 	"github.com/akleizor/ccmorph/util"
 )
 
@@ -280,6 +282,11 @@ func (l *launcher) quota(args []string) int {
 		flags = append(flags, "--color")
 	}
 	cmd := exec.Command(filepath.Join(l.libexec, "ccmorph-core"), append([]string{"quota"}, flags...)...)
+	// The normal launcher path handoff: the child's coverage seam resolves the
+	// profile's auth directory and bridge against this launcher's roots, and
+	// its cache follows the state root this command reads — the same roots,
+	// not whatever the environment alone spells (GH-143 line of fixes).
+	cmd.Env = append(append(os.Environ(), l.handoff()...), "CCMORPH_STATE_DIR="+l.dir)
 	cmd.Stdin = strings.NewReader(input)
 	cmd.Stdout, cmd.Stderr = os.Stdout, os.Stderr
 	return runRC(cmd)
@@ -336,6 +343,62 @@ func (l *launcher) authDirQuiet(name string) (string, bool) {
 		}
 	}
 	return dir, true
+}
+
+// newQuotaServed is the Antigravity coverage seam of #1250: for the named
+// profile it asks the shared bridge the launch itself would use — joined if
+// one is up, started for this listing alone otherwise — and answers the exact
+// ids the unfiltered `models` verb prints. It reads no mutable launcher
+// fields, because the quota reads run each profile at once, and it refuses an
+// auth directory that is not the launcher-resolved one for that name: the
+// stdin line names a path, and a listing must never run a bridge for a path
+// the launcher did not resolve. Only the Antigravity quota read invokes it,
+// and only a live read.
+func newQuotaServed(dir, libexec, logPath string) quota.ServedLister {
+	return func(name, authDir string) ([]string, error) {
+		if !profile.ValidName(name) {
+			return nil, errors.New("not a profile name: " + name)
+		}
+		root := filepath.Join(dir, "auth")
+		want := filepath.Join(root, name)
+		if authDir != want {
+			return nil, errors.New("refusing to list models for '" + name + "': the quota line's auth directory is not the launcher's " + want)
+		}
+		for _, p := range []string{root, want} {
+			if fi, err := os.Lstat(p); err == nil && fi.Mode()&os.ModeSymlink != 0 {
+				return nil, errors.New("auth directory is a symlink, refusing: " + p)
+			}
+		}
+		b, err := acquireBridge(dir, libexec, logPath, name, os.Stderr)
+		if err != nil {
+			return nil, err
+		}
+		defer b.Release(want)
+		body, base, status, why, ok := bridgeListingRequest(b.Port, b.Key)
+		if !ok {
+			return nil, errors.New(listingFailureWhy(name, base, status, why))
+		}
+		// The same listing path `ccmorph models PROFILE` prints unfiltered —
+		// picker false, so a configured exclusion still shows in coverage
+		// while it stays out of routing.
+		rows, ok := util.GwModels("", false, body)
+		if !ok {
+			return nil, errors.New("'" + name + "' endpoint returned no usable model list")
+		}
+		ids := make([]string, 0, len(rows))
+		for _, r := range rows {
+			ids = append(ids, r.ID)
+		}
+		return ids, nil
+	}
+}
+
+// QuotaServedFromEnv is the seam for a quota child process handed the
+// launcher's paths the normal way; cmd/ccmorph-core wires it into quota.Main
+// the way it wires agentproxy's edge verbs (ADR 0001).
+func QuotaServedFromEnv() quota.ServedLister {
+	l := fromEnv()
+	return newQuotaServed(l.dir, l.libexec, l.logOrNull())
 }
 
 func runRC(cmd *exec.Cmd) int {

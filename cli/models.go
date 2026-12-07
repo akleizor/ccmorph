@@ -127,12 +127,22 @@ func (l *launcher) modelsJSON(name string, preview ...string) (string, bool) {
 	return out, true
 }
 
+// bridgeListingRequest is the bridge's /v1/models ask shared by the models
+// verb and the quota coverage seam (#1250): the body and endpoint on success,
+// the status and cause on failure, so the failure sentence is formatted the
+// same way by both callers. The key reaches the request only — never a
+// returned string or a diagnostic.
+func bridgeListingRequest(port, key string) (body, base string, status int, why string, ok bool) {
+	base = "http://127.0.0.1:" + port
+	body, status, why, ok = util.ModelsAnswerWhy(base, key)
+	body = strings.TrimRight(body, "\n")
+	return
+}
+
 // modelsBridge is a provider profile's /v1/models, read from the bridge the
 // launch itself would use: the caller starts it and stops it after.
 func (l *launcher) modelsBridge(port, key string) (string, bool) {
-	base := "http://127.0.0.1:" + port
-	out, status, why, ok := util.ModelsAnswerWhy(base, key)
-	out = strings.TrimRight(out, "\n")
+	out, base, status, why, ok := bridgeListingRequest(port, key)
 	if !ok {
 		l.err(listingFailureWhy("bridge", base, status, why))
 		return "", false

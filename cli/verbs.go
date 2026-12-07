@@ -98,6 +98,9 @@ func (l *launcher) verb(args []string) int {
 		return 0
 	case "router":
 		router.QuotaInput = l.quotaInput
+		// The same coverage seam the quota child gets (#1250): the router's
+		// live read asks one listing path, built from the same launcher roots.
+		router.QuotaServed = newQuotaServed(l.dir, l.libexec, l.logOrNull())
 		return router.Main(args[1:], os.Stdin, os.Stdout, os.Stderr)
 	}
 	fmt.Fprintln(os.Stderr, "usage: ccmorph-core cli <verb>")
