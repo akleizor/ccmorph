@@ -5,6 +5,25 @@
 set -u
 emulate -L zsh
 
+# The suite's own two scratch roots take the temp dir from the environment like
+# every other root here does (install.sh, the launch harness, the launch suite):
+# a mktemp template anchored to a literal / ignores it and dies in mktemp before
+# any case runs on a host whose /tmp is read-only, so gate-install cannot start
+# there at all and the error names no repair. Refuse at the door, as the launch
+# suite's unexported-TMPDIR guard does. The match is `mktemp` plus options and a
+# template word starting with `/` — bare or quoted: a $-expanded template, a
+# relative one, and the PATH-stub's bare mktemp word do not match, and neither
+# does the text below.
+() {
+  local anchored
+  anchored="$(grep -nE 'mktemp( +-[a-zA-Z0-9]+)* +["'"'"']?/' "$1")"
+  [[ -z "$anchored" ]] || {
+    print -u2 -- "absolute mktemp template in install_test.zsh — honour \${TMPDIR:-/tmp} like install.sh does; a literal / ignores it and dies in mktemp on a read-only /tmp (#1257):"
+    print -ru2 -- "$anchored"
+    exit 1
+  }
+} "${0:A}"
+
 REPO="${0:A:h:h}"
 # ccmorph-core is compiled, so a checkout has none until
 # `make shim` builds them; the installer copies those binaries and refuses to run
@@ -67,7 +86,7 @@ if [[ -z "${CCMORPH_INSTALL_SHARD:-}" ]] && (( ${CCMORPH_INSTALL_JOBS:-$_jobs_de
     _load[$_best]=$(( ${_load[$_best]:-0} + _unit_cost[$_u] ))
     _deal[$_best]="${_deal[$_best]:-}$_u "
   done
-  _run=$(mktemp -d /tmp/ccmorph-install-shard.XXXXXX)
+  _run=$(mktemp -d "${TMPDIR:-/tmp}/ccmorph-install-shard.XXXXXX")
   trap 'rm -rf "$_run"' EXIT
   for (( _s = 0; _s < _jobs; _s++ )); do
     CCMORPH_INSTALL_SHARD="$_s" CCMORPH_INSTALL_RUN_DIR="$_run" \
@@ -95,7 +114,7 @@ if [[ -z "${CCMORPH_INSTALL_SHARD:-}" ]] && (( ${CCMORPH_INSTALL_JOBS:-$_jobs_de
 fi
 typeset -ga _mine=(${=CCMORPH_INSTALL_UNITS:-})
 
-TMP=$(mktemp -d /tmp/ccmorph-install-test.XXXXXX)
+TMP=$(mktemp -d "${TMPDIR:-/tmp}/ccmorph-install-test.XXXXXX")
 trap 'rm -rf "$TMP"' EXIT
 
 passed=0; failed=0
