@@ -813,11 +813,33 @@ func (l *launcher) doctorUnselectedProfiles(names []string) int {
 	lists := profile.Defaults()
 	faults := 0
 	for _, name := range names {
-		if err := profile.ValidateConf(l.dir, name, lists); err != nil {
-			// l.err also writes to the diagnostic log; this scan is read-only.
-			fmt.Fprintln(os.Stderr, "ccmorph: "+err.Error())
-			l.doctorSchemaFault(name, err, nil, true)
+		path := l.conf(name)
+		shown := profile.ShellWord(path)
+		if !profile.ValidName(name) {
+			// A stem the gate refuses is not a profile to re-create: the one
+			// thing to change is its name, and no rm/add pair can spell it.
+			l.status("FAIL", "config: "+shown+" is not a profile ccmorph can read — "+profile.BadNameMsg(name))
+			l.status("FAIL", "not ready: inspect "+shown+" and rename it to use a valid profile name")
 			faults++
+			continue
+		}
+		fi, err := os.Lstat(path)
+		switch {
+		case err != nil:
+			l.status("FAIL", "config: cannot inspect "+shown+": "+err.Error())
+			l.status("FAIL", "not ready: check that "+shown+" still exists and is readable")
+			faults++
+		case !fi.Mode().IsRegular():
+			l.status("FAIL", "config: "+shown+" is not a regular profile config ("+profileFileKind(fi.Mode())+")")
+			l.status("FAIL", "not ready: inspect "+shown+" and replace it with a regular profile config")
+			faults++
+		default:
+			if err := profile.ValidateConf(l.dir, name, lists); err != nil {
+				// l.err also writes to the diagnostic log; this scan is read-only.
+				fmt.Fprintln(os.Stderr, "ccmorph: "+err.Error())
+				l.doctorSchemaFault(name, err, nil, true)
+				faults++
+			}
 		}
 	}
 	if faults > 0 {
@@ -826,6 +848,20 @@ func (l *launcher) doctorUnselectedProfiles(names []string) int {
 	l.status("FAIL", "profile: no profile selected (use: ccmorph doctor <profile>)")
 	fmt.Fprintln(os.Stderr, "ccmorph: profiles: "+strings.Join(names, " "))
 	return 1
+}
+
+// profileFileKind names what sits at a profile's path when it is not a regular
+// file, so the finding says what the person will see in the directory.
+func profileFileKind(m os.FileMode) string {
+	switch {
+	case m&os.ModeSymlink != 0:
+		return "a symlink"
+	case m.IsDir():
+		return "a directory"
+	case m&os.ModeNamedPipe != 0:
+		return "a FIFO"
+	}
+	return "not a regular file"
 }
 
 // doctorSchemaFault prints what the shared reader refused about one conf and

@@ -2180,6 +2180,41 @@ def test_doctor_unselected_profiles_name_every_fault_issue_1244(tmp_path):
         assert stat.S_IMODE(conf.stat().st_mode) == 0o644
 
 
+def test_doctor_unselected_nonregular_conf_names_the_path_issue_1244(tmp_path):
+    """A conf that is not a regular file, or a stem no profile name can have,
+    is reported by its path with advice to inspect it — never followed, read,
+    or handed an rm/add pair that cannot address it."""
+    root = tmp_path / "home"
+    root.mkdir()
+
+    def entries(state):
+        (state / "linked.conf").symlink_to(state / "healthy.conf")
+        (state / "dir.conf").mkdir()
+        os.mkfifo(state / "pipe.conf")
+
+    result, state = run_bare_doctor(
+        root,
+        confs={"healthy": "type=token\ntoken=legit\n", "bad-name": "type=token\ntoken=t\n"},
+        setup=entries)
+    out = result.stdout + result.stderr
+    assert result.returncode == 1, out
+    assert ("FAIL config: " + str(state / "bad-name.conf") +
+            " is not a profile ccmorph can read — invalid profile name 'bad-name'") in result.stdout, out
+    for name, kind in (("linked", "a symlink"), ("dir", "a directory"), ("pipe", "a FIFO")):
+        assert (f"FAIL config: {state / (name + '.conf')} is not a regular profile config "
+                f"({kind})") in result.stdout, out
+        assert f"FAIL not ready: inspect {state / (name + '.conf')} " in result.stdout, out
+    # No unusable command for any of them: rm cannot promise a repair the scan
+    # never made, and a healthy sibling behind the link is not the finding.
+    for name in ("linked", "dir", "pipe", "bad-name"):
+        assert f"ccmorph rm {name}" not in out, out
+    assert "healthy" not in result.stdout, result.stdout
+    assert "OK ready" not in out, out
+    assert (state / "linked.conf").is_symlink(), "the scan followed the written link"
+    assert stat.S_ISFIFO((state / "pipe.conf").lstat().st_mode), "the scan changed the FIFO"
+    assert (state / "dir.conf").is_dir(), "the scan changed the directory"
+
+
 def test_doctor_checks_python_only_where_remote_control_is_in_use(tmp_path):
     # Remote Control is the one add-on that still runs on an interpreter.
     for name in ("old", "absent", "ok"):
