@@ -12576,16 +12576,18 @@ test_add_sub_terminal_signal_mid_login_cleans_up() {
   # The next command must be the healthy one, not the wall of contradictions
   # the stranded stub used to produce: list succeeds, shows the profile the
   # home already had, and never mourns a sign-in that was rolled back.
-  out=$(ccmorph list 2>&1) || {
+  out=$(ccmorph list 2>"$HOME/list.err") || {
     print -u2 -- "list must succeed after the rollback: $out"
     rc=1
   }
-  assert_not_contains "$out" 'has no email' \
+  assert_not_contains "$out$(<"$HOME/list.err")" 'has no email' \
     'list must not mourn a profile the SIGTERM rollback removed' || rc=1
-  assert_not_contains "$out" 'skipping invalid profile' \
+  assert_not_contains "$out$(<"$HOME/list.err")" 'skipping invalid profile' \
     'list must not skip a profile the SIGTERM rollback removed' || rc=1
   assert_not_contains "$out" 'demo' \
     'a rolled-back sign-in leaves no profile for list to show' || rc=1
+  assert_contains "$(<"$HOME/list.err")" 'lock files without a saved profile: demo' \
+    'the writer lock must be reported separately from saved profiles' || rc=1
   assert_contains "$out" 'proxy (API key: http://proxy.invalid' \
     'list must still show the profiles the home already had' || rc=1
   rm -rf "$test_home"
@@ -12666,12 +12668,14 @@ os.execv(sys.argv[1], [sys.argv[1], "-fc", "source \"$1\"; print 1 | ccmorph add
   }
   # The cancel's promise: the same name is free, with no rm in between, and
   # list has no profile to show for it.
-  out=$(ccmorph list 2>&1) || {
+  out=$(ccmorph list 2>"$HOME/list.err") || {
     print -u2 -- "list must succeed after the cancel: $out"
     rc=1
   }
   assert_not_contains "$out" 'demo' \
     'a cancelled sign-in leaves no profile for list to show' || rc=1
+  assert_contains "$(<"$HOME/list.err")" 'lock files without a saved profile: demo' \
+    'the writer lock must be reported separately from saved profiles' || rc=1
   out=$(print 1 | ccmorph add demo 2>&1) || { print -u2 -- "$out"; rc=1; }
   assert_not_contains "$out" 'leftover private state' \
     'a cancelled sign-in must not leave the name blocked' || rc=1
