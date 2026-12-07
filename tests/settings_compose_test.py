@@ -429,3 +429,32 @@ def test_a_failed_projection_keeps_the_old_fallback_when_the_base_cannot_be_read
     put(canonical, "{not json")  # no expectation can be established at all
     result = fail_home(home)
     assert (result.returncode, "no longer carry" in result.stderr) == (1, False), result.stderr
+
+
+@pytest.mark.parametrize("broken_file", ("settings.json", "cache/settings.base.json"))
+def test_materialize_refuses_if_generated_read_or_capture_fails(home, broken_file):
+    canonical, profile = home
+    put(canonical, {"env": BASH})
+    run(canonical, profile)
+    (profile / broken_file).write_text("{broken json")
+    before = snapshot(profile)
+    result = subprocess.run([*helper_cmd("settings-compose"), "materialize", str(profile),
+                             "--canonical", str(canonical)], capture_output=True, text=True,
+                            timeout=HANG_TIMEOUT)
+    assert result.returncode == 4, result.stderr
+    assert "cannot prove" in result.stderr and "BASH_MAX_TIMEOUT_MS" in result.stderr
+    assert "15000" not in result.stderr
+    assert snapshot(profile) == before
+
+
+def test_failed_projection_preserves_policy_refusal_precedence(home):
+    canonical, profile = home
+    put(canonical, {"env": BASH})
+    run(canonical, profile)
+    put(profile / "settings.policy.json", {"env": {"POLICY_ONLY": "policy-value"}})
+    before = snapshot(profile)
+    result = fail_home(home)
+    assert result.returncode == 3, result.stderr
+    assert "do not carry this policy" in result.stderr
+    assert "policy-value" not in result.stderr
+    assert snapshot(profile) == before
