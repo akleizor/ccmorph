@@ -211,7 +211,7 @@ class AntigravityQuotaCrossCheck(unittest.TestCase):
         result = subprocess.run(
             ["go", "test", "./quota", "-count=1",
              "-run", r"^TestAntigravityQuotaFixture$/^write-quota-json$"],
-            cwd=ROOT, env=env, capture_output=True, text=True, timeout=300)
+            cwd=ROOT, env=env, capture_output=True, text=True, timeout=HANG_TIMEOUT)
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         doc = json.loads(out.read_text())
         self.assertEqual(len(doc["profiles"]), 1)
