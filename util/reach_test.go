@@ -314,7 +314,15 @@ func TestReachListingPrintsProgressAndGivesUpOnASilentGateway(t *testing.T) {
 // GH-1256: the whole-probe count is read from a clock the test scripts at the
 // reachStart/reachStop seams, so two real child spawns under a loaded
 // scheduler cannot move the sentence — only the probe's own seams can.
+// GH-1264 (kind 69): the scripted run now ships the bounded injected-preemption
+// arm the kind prescribes — a fixed hold inside the first dial's scripted start —
+// so a caller-clock/callee-clock mix renders a visibly wrong second even in the
+// stubbed run, and the class cannot come back green.
 func TestReachListingDialsAgainWithinItsBoundAfterOneConnectTimeout(t *testing.T) {
+	// The scheduler's hole inside the first dial's start, in bounded time:
+	// too far from the scripted four seconds for a wall-clock sentence to
+	// round onto it, too small to disturb the probe's real run.
+	const preemptHold = 400 * time.Millisecond
 	count := `n=$(cat "$REACH_DIALS" 2>/dev/null || echo 0); n=$((n+1)); echo "$n" > "$REACH_DIALS"`
 	silence := `printf '%s\n' 'curl: (28) Failed to connect to 127.0.0.1 port 9 after 2003 ms: Timeout was reached' >&2; exit 28`
 	bounds := func(request string) (out [][2]string) {
@@ -346,6 +354,17 @@ func TestReachListingDialsAgainWithinItsBoundAfterOneConnectTimeout(t *testing.T
 			// sentence is four seconds however long the scheduler holds the
 			// two real spawns. The retry is left with 2.75 s of the 4.75 s
 			// deadline, one window used whole.
+			//
+			// The bounded injected-preemption arm kind 69 prescribes: the
+			// scheduler's own time spent inside the first dial's start, a
+			// fixed hold rather than a wait on the real clock. The scripted
+			// legs alone set the sentence, so the guard must still say "after
+			// 4 seconds" through it; a sentence read from any wall clock —
+			// the callee's internal start, the mix that reddened #1095's run,
+			// the CI tips, and the #1256 storm — sees this hold as real time
+			// and renders a visibly different second, so the class cannot
+			// come back green. The hold stays well inside the took bound
+			// below (5 s plus the reap grace against a ~0.6 s run).
 			savedStart, savedStop := reachStart, reachStop
 			t.Cleanup(func() { reachStart, reachStop = savedStart, savedStop })
 			clock := time.Unix(0, 0)
@@ -353,6 +372,7 @@ func TestReachListingDialsAgainWithinItsBoundAfterOneConnectTimeout(t *testing.T
 			reachStart = func(cmd *exec.Cmd) error {
 				starts++
 				if starts == 1 {
+					time.Sleep(preemptHold)
 					clock = clock.Add(time.Second)
 				} else {
 					clock = clock.Add(1500 * time.Millisecond)
