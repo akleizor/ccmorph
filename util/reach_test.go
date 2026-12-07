@@ -311,6 +311,9 @@ func TestReachListingPrintsProgressAndGivesUpOnASilentGateway(t *testing.T) {
 // both gets a verdict that counts the whole probe, never curl's count of its
 // last dial alone. The retry takes the rest of the bound whole, so the two
 // dials together still stay inside the promise the progress line made.
+// GH-1256: the whole-probe count is read from a clock the test scripts at the
+// reachStart/reachStop seams, so two real child spawns under a loaded
+// scheduler cannot move the sentence — only the probe's own seams can.
 func TestReachListingDialsAgainWithinItsBoundAfterOneConnectTimeout(t *testing.T) {
 	count := `n=$(cat "$REACH_DIALS" 2>/dev/null || echo 0); n=$((n+1)); echo "$n" > "$REACH_DIALS"`
 	silence := `printf '%s\n' 'curl: (28) Failed to connect to 127.0.0.1 port 9 after 2003 ms: Timeout was reached' >&2; exit 28`
@@ -325,7 +328,7 @@ func TestReachListingDialsAgainWithinItsBoundAfterOneConnectTimeout(t *testing.T
 	}
 	for _, c := range []struct{ name, body, want string }{
 		{"a retry that answers", count + "\nif [ \"$n\" = 1 ]; then " + silence + "\nfi\nprintf '{\"data\":[]}'", ""},
-		{"a retry silent too", count + "\n" + silence, "no answer from 127.0.0.1 port 9 after 1 second " + PrivateNetworkAdvice},
+		{"a retry silent too", count + "\n" + silence, "no answer from 127.0.0.1 port 9 after 4 seconds " + PrivateNetworkAdvice},
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			// The product's own bounds, cleared so an exported knob cannot
@@ -337,8 +340,36 @@ func TestReachListingDialsAgainWithinItsBoundAfterOneConnectTimeout(t *testing.T
 			dir := reachCurl(t, c.body)
 			warmCurl(t, dir)
 			os.Remove(dials) // the warm run is not one of the probe's dials
+			// GH-1256: the stub answers at once, but the probe's whole wait is
+			// the test's to script. Each seam advances the clock by one fixed
+			// leg — the first dial's run and stop, then the retry's — so the
+			// sentence is four seconds however long the scheduler holds the
+			// two real spawns. The retry is left with 2.75 s of the 4.75 s
+			// deadline, one window used whole.
+			savedStart, savedStop := reachStart, reachStop
+			t.Cleanup(func() { reachStart, reachStop = savedStart, savedStop })
+			clock := time.Unix(0, 0)
+			starts, stops := 0, 0
+			reachStart = func(cmd *exec.Cmd) error {
+				starts++
+				if starts == 1 {
+					clock = clock.Add(time.Second)
+				} else {
+					clock = clock.Add(1500 * time.Millisecond)
+				}
+				return savedStart(cmd)
+			}
+			reachStop = func(time.Duration) (<-chan time.Time, func() bool) {
+				stops++
+				if stops == 1 {
+					clock = clock.Add(time.Second)
+				} else {
+					clock = clock.Add(500 * time.Millisecond)
+				}
+				return nil, func() bool { return true } // the stub exits; no real timer races it
+			}
 			start := time.Now()
-			r := ReachListing("http://127.0.0.1:9", "k", "", nil, nil)
+			r := reachListing("http://127.0.0.1:9", "k", "", nil, nil, func() time.Time { return clock })
 			if took := time.Since(start); took > 5*time.Second+reachWaitDelay {
 				t.Fatalf("the probe took %v, past the bound plus the reap grace it promises", took)
 			}
@@ -368,6 +399,9 @@ func TestReachListingDialsAgainWithinItsBoundAfterOneConnectTimeout(t *testing.T
 					t.Fatalf("got %+v, want nothing to say about a gateway that answered the retry", r)
 				}
 				return
+			}
+			if strings.Contains(r.Why, "after 2 seconds") {
+				t.Fatalf("sentence %q is curl's count of one dial, not the probe's scripted wait", r.Why)
 			}
 			if !r.Waited || r.Why != c.want {
 				t.Fatalf("got %+v, want the whole probe's waited no-answer %q, not curl's count of one dial", r, c.want)
