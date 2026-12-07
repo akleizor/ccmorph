@@ -67,6 +67,10 @@ func readAntigravity(client *http.Client, name, dir string, served ServedLister)
 	var serr error
 	if served != nil {
 		servedIDs, serr = served(name, dir)
+		if serr != nil {
+			servedIDs = nil
+		}
+		servedIDs = sortedUnique(servedIDs)
 	}
 	models, merr := antigravityModels(list.body)
 	if merr != nil {
@@ -78,13 +82,12 @@ func readAntigravity(client *http.Client, name, dir string, served ServedLister)
 		e.Error = perr.Error()
 		return e
 	}
-	if served != nil && serr == nil {
-		servedIDs = sortedUnique(servedIDs)
-	}
 	ws = append(ws, antigravityPerIDWindows(models, servedIDs, ws)...)
 	if served == nil {
 		e.Windows = ws
-		save(name, Reading{Windows: ws, ReadAt: now().Unix()})
+		if prev, _ := load(name); len(prev.ServedModels) == 0 {
+			save(name, Reading{Windows: ws, ReadAt: now().Unix()})
+		}
 		fresh(&e)
 		return e
 	}
@@ -94,9 +97,6 @@ func readAntigravity(client *http.Client, name, dir string, served ServedLister)
 		// last good coverage reading keeps its place.
 		e.Windows = ws
 		e.CoverageError = "coverage unknown: " + coverageFailure(serr)
-		prev, _ := load(name)
-		save(name, Reading{Windows: ws, ServedModels: prev.ServedModels,
-			PacingExemptions: prev.PacingExemptions, ReadAt: now().Unix()})
 		fresh(&e)
 		return e
 	}
@@ -134,30 +134,22 @@ func sortedUnique(ids []string) []string {
 	return out
 }
 
-// antigravityPerIDWindows covers the served ids the plan's summary never
-// placed in a pool: the plan's own model list carries a per-id quotaInfo,
-// which #1236 identifies as five-hour data. It becomes a 5h window for that
-// exact id — used = 1 - the reported remaining fraction, the reported reset,
-// and one model in the list — only when the fraction is finite and in [0,1]
-// and the reset parses positive. No weekly window is ever inferred from a
-// reset's distance, and no id borrows another's quota: an id without a valid
-// reading of its own is left to the coverage exemption below.
-// antigravityPerIDWindows covers the served ids no summary window placed in a
-// pool at all. An id the summary placed keeps the pool's own windows: even a
-// pool whose five-hour bucket is missing or nameless is that pool's answer for
-// its members, and a Claude or GPT model never gains a window the plan did
-// not give it. An unplaced id with a valid reading of its own becomes a
-// window naming exactly that id.
+// antigravityPerIDWindows fills a missing Gemini five-hour bucket from the
+// exact ID's provider quotaInfo. It never copies another ID's quota or infers
+// a weekly window from the reset distance.
 func antigravityPerIDWindows(models map[string]antigravityModel, servedIDs []string, ws []Window) []Window {
 	assigned := map[string]bool{}
 	for _, w := range ws {
+		if w.ID != "5h" {
+			continue
+		}
 		for _, m := range w.Models {
 			assigned[m] = true
 		}
 	}
 	var out []Window
 	for _, id := range servedIDs {
-		if id == "" || assigned[id] {
+		if !strings.HasPrefix(id, "gemini-") || assigned[id] {
 			continue
 		}
 		m, ok := models[id]
@@ -174,11 +166,7 @@ func antigravityPerIDWindows(models map[string]antigravityModel, servedIDs []str
 			continue
 		}
 		used := 1 - *q.RemainingFraction
-		label := "5h"
-		if fam, _, _ := strings.Cut(id, "-"); fam != "" {
-			label += " " + fam
-		}
-		out = append(out, Window{ID: "5h", Label: label, Used: &used, ResetsAt: at, Models: []string{id}})
+		out = append(out, Window{ID: "5h", Label: "5h gemini", Used: &used, ResetsAt: at, Models: []string{id}})
 	}
 	return out
 }

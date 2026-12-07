@@ -23,7 +23,7 @@ func WindowPaces(w Window, id string) bool {
 	default:
 		return false
 	}
-	if w.Used == nil || *w.Used < 0 || *w.Used > 1 {
+	if w.Used == nil || !(*w.Used >= 0 && *w.Used <= 1) {
 		return false
 	}
 	if w.ResetsAt == nil || *w.ResetsAt <= 0 {

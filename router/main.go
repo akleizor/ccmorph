@@ -201,7 +201,9 @@ func status(stdout, stderr io.Writer) int {
 			mark = " unavailable"
 		}
 		pace := noPace(p)
-		if len(p.Windows) > 0 {
+		if p.Antigravity && (p.Class == "subscription" || p.Class == "budget") {
+			pace = "per-model quota"
+		} else if len(p.Windows) > 0 {
 			pace = fmt.Sprintf("slack %+.1f points", Slack(p, now, ""))
 		} else {
 			switch pace {
@@ -466,13 +468,17 @@ func task(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 // "slack 0.0" would read as a healthy window that has used everything, which
 // is exactly the lie #1250 is about.
 func slackWords(o Option) string {
+	stale := ""
+	if o.QuotaStale {
+		stale = " (stale reading)"
+	}
 	switch o.QuotaStatus {
 	case QuotaExempt:
-		return "pacing-exempt: " + o.QuotaReason
+		return "pacing-exempt: " + o.QuotaReason + stale
 	case QuotaUnknown:
-		return "no pacing window: " + o.QuotaReason
+		return "no pacing window: " + o.QuotaReason + stale
 	}
-	return fmt.Sprintf("slack %.1f points", o.Slack)
+	return fmt.Sprintf("slack %.1f points%s", o.Slack, stale)
 }
 
 func show(w io.Writer, d Decision, explain bool, id string) {

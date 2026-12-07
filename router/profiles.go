@@ -41,6 +41,7 @@ const quotaTTL = 300
 var subscriptionModels = []string{"opus", "sonnet", "haiku"}
 
 type served struct {
+	antigravity bool
 	name, class string
 	models      []string
 }
@@ -91,7 +92,7 @@ func readServed(name string) (served, error) {
 	if err != nil {
 		return served{}, err
 	}
-	s := served{name: name, class: "api"}
+	s := served{name: name, class: "api", antigravity: f["type"] == "provider" && f["provider"] == "antigravity"}
 	typ := f["type"]
 	switch {
 	case typ == "sub" || typ == "token":
@@ -230,7 +231,7 @@ func Profiles(c Config, refresh, cachedOnly bool, only []string) ([]Profile, []s
 		}
 		pc := c.Profiles[n]
 		p := Profile{Name: n, Class: s.class, Reserved: pc.Reserved, Enabled: !pc.Disabled,
-			UnavailableUntil: unavailableUntil(n)}
+			UnavailableUntil: unavailableUntil(n), Antigravity: s.antigravity}
 		if pc.Class != "" {
 			p.Class = pc.Class
 		}
@@ -250,7 +251,9 @@ func Profiles(c Config, refresh, cachedOnly bool, only []string) ([]Profile, []s
 				p.Exemptions, p.Coverage, p.QuotaStale = e.PacingExemptions, e.CoverageError, e.Stale
 			}
 			if p.Class == "subscription" || p.Class == "budget" {
-				p.Windows = windows(e, now)
+				if !p.Antigravity || e.Kind == "antigravity" {
+					p.Windows = windows(e, now)
+				}
 				if e.Error != "" {
 					notes = append(notes, n+": "+e.Error)
 				}

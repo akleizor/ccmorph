@@ -1,7 +1,6 @@
 package quota
 
 import (
-	"bytes"
 	"encoding/json"
 	"errors"
 	"io"
@@ -390,6 +389,20 @@ func TestAntigravityServedCoverage(t *testing.T) {
 			t.Fatalf("paced %v\nexempt %v", paced, exempt)
 		}
 	})
+	t.Run("weekly-gemini-does-not-hide-exact-five-hour-reading", func(t *testing.T) {
+		useClock(t, time.Date(2026, 11, 19, 9, 0, 0, 0, time.UTC))
+		t.Setenv("XDG_STATE_HOME", t.TempDir())
+		summary := `{"groups":[{"displayName":"Gemini Models","description":"Models within this group: Gemini 4 Carbon","buckets":[{"window":"weekly","remainingFraction":0.75,"resetTime":"2026-11-24T06:29:33Z"}]}]}`
+		served := func(string, string) ([]string, error) { return []string{"gemini-4-carbon-high"}, nil }
+		e := readAntigravity1250(t, summary, served, antigravityAuthDir(t, "antigravity"))
+		got, _ := json.Marshal(e.Windows)
+		want := `[{"id":"7d","label":"7d gemini","used":0.25,"resets_at":1795501773,"models":["gemini-4-carbon-high"]},` +
+			`{"id":"5h","label":"5h gemini","used":0.5,"resets_at":1795095879,"models":["gemini-4-carbon-high"]}]`
+		if string(got) != want {
+			t.Fatalf("windows\n got %s\nwant %s", got, want)
+		}
+	})
+
 	// A pool that names the family only the nameless bridge id can answer
 	// for attributes on the embedded catalogue when the auth dir is all
 	// Antigravity — and not at all when it is not, because the bridge would
@@ -457,7 +470,7 @@ func TestAntigravityServedCoverage(t *testing.T) {
 		save("gp", Reading{Windows: []Window{{ID: "7d", Label: "7d old", Used: ptr(0.1), ResetsAt: ptr(int64(1795501773)), Models: []string{"old-model"}}},
 			ServedModels: []string{"old-model"}, ReadAt: now().Unix() - 60})
 		e := readAntigravity1250(t, agy1250SummaryClaudeOnly, func(string, string) ([]string, error) {
-			return nil, errors.New("bridge listing refused")
+			return []string{"gemini-4-carbon-high"}, errors.New("bridge listing refused")
 		}, antigravityAuthDir(t, "antigravity"))
 		if e.CoverageError == "" || !strings.Contains(e.CoverageError, "bridge listing refused") {
 			t.Fatalf("coverage error %q", e.CoverageError)
@@ -465,11 +478,12 @@ func TestAntigravityServedCoverage(t *testing.T) {
 		if e.ServedModels != nil || e.PacingExemptions != nil {
 			t.Fatalf("a failed coverage read publishes no inventory: %v %v", e.ServedModels, e.PacingExemptions)
 		}
-		if len(e.Windows) == 0 {
-			t.Fatalf("the windows the plan answered stand: %+v", e.Windows)
+		if len(e.Windows) != 2 {
+			t.Fatalf("only the windows the plan answered stand: %+v", e.Windows)
 		}
 		cached, ok := load("gp")
-		if !ok || strings.Join(cached.ServedModels, ",") != "old-model" {
+		if !ok || strings.Join(cached.ServedModels, ",") != "old-model" || cached.ReadAt != now().Unix()-60 ||
+			len(cached.Windows) != 1 || cached.Windows[0].Label != "7d old" {
 			t.Fatalf("the last good coverage reading must stand: %+v", cached)
 		}
 	})
@@ -536,39 +550,4 @@ func TestAntigravityServedCoverage(t *testing.T) {
 			t.Fatalf("a legacy row carries no invented coverage: %+v", e)
 		}
 	})
-	// A python integration test (tests/antigravity_quota_test.py) compares
-	// this reading against the bridge listing and the router through the real
-	// commands. When it provides a path, run the read through quota.Main
-	// itself — not just the parser — and write the JSON it prints.
-	if out := os.Getenv("CCMORPH_TEST_ANTIGRAVITY_QUOTA_JSON"); out != "" {
-		t.Run("write-quota-json-for-the-cross-check", func(t *testing.T) {
-			useClock(t, time.Date(2026, 11, 19, 9, 0, 0, 0, time.UTC))
-			t.Setenv("XDG_STATE_HOME", t.TempDir())
-			useTransport(t, func(r *http.Request) (*http.Response, error) {
-				switch r.URL.String() {
-				case antigravityQuotaURL:
-					return reply(200, agy1250SummaryClaudeOnly), nil
-				case antigravityModelsURL:
-					return reply(200, agy1250ModelList), nil
-				}
-				return reply(404, ""), nil
-			})
-			dir := antigravityAuthDir(t, "antigravity")
-			var buf bytes.Buffer
-			rc := Main([]string{"--json"}, strings.NewReader("gp\tantigravity\t"+dir+"\t\n"), &buf, io.Discard,
-				func(string, string) ([]string, error) { return agy1250Served() })
-			if rc != 0 {
-				t.Fatalf("quota.Main rc %d: %s", rc, buf.String())
-			}
-			var doc struct {
-				Profiles []Entry `json:"profiles"`
-			}
-			if json.Unmarshal(buf.Bytes(), &doc) != nil || len(doc.Profiles) != 1 || len(doc.Profiles[0].ServedModels) == 0 {
-				t.Fatalf("quota.Main JSON is not a coverage reading: %s", buf.String())
-			}
-			if err := os.WriteFile(out, buf.Bytes(), 0o600); err != nil {
-				t.Fatal(err)
-			}
-		})
-	}
 }

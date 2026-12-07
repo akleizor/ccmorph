@@ -2,6 +2,7 @@ package router
 
 import (
 	"bytes"
+	"encoding/json"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
@@ -158,7 +159,7 @@ func TestAntigravityRouterPacesByModel(t *testing.T) {
 		`{"id":"5h","label":"5h claude","used":0.75,"resets_at":%d,"models":["claude-sonnet-4-6"]},` +
 		`{"id":"7d","label":"7d claude","used":0.75,"resets_at":%d,"models":["claude-sonnet-4-6"]},` +
 		`{"id":"5h","label":"5h gemini","used":0.25,"resets_at":%d,"models":["gemini-4-carbon-high","gemini-4-hydrogen"]},` +
-		`{"id":"5h","label":"5h gemini spent","used":1,"resets_at":%d,"models":["gemini-4-neon"]}],` +
+		`{"id":"5h","label":"5h gemini spent","used":1,"resets_at":%d,"models":["gemini-4-neon","gemini-5-boron"]}],` +
 		`"read_at":null,"age_seconds":null,"stale":false,"error":"","spend":null,"balance":"",` +
 		`"served_models":["claude-sonnet-4-6","gemini-4-carbon-high","gemini-4-hydrogen","gemini-4-neon","gemini-4-argon"],` +
 		`"pacing_exemptions":{"gemini-4-argon":"` + exemptReason + `"}}`
@@ -231,7 +232,7 @@ func TestAntigravityRouterPacesByModel(t *testing.T) {
 			t.Fatalf("argon: %+v", argon)
 		}
 		boron := ModelPacing(p, "gemini-5-boron", nowSec())
-		if boron.Status != QuotaUnknown {
+		if boron.Status != QuotaUnknown || poolSpent(p, "gemini-5-boron", nowSec()) {
 			t.Fatalf("boron: %+v", boron)
 		}
 		var out bytes.Buffer
@@ -314,6 +315,17 @@ func TestAntigravityRouterPacesByModel(t *testing.T) {
 		if mq.Status != QuotaExempt || !mq.Stale {
 			t.Fatalf("the reader's exemption stands, tagged stale: %+v", mq)
 		}
+		p.Models = []string{"gemini-4-argon"}
+		opts, _, err := Options(Task{Kind: "code", Tier: "mid"}, []Profile{p}, func(_, _ string) (Label, bool) {
+			return Label{Family: "gemini", Tier: "mid"}, true
+		}, map[string][]string{"code": {"gemini"}}, nowSec(), Pin{})
+		if err != nil || len(opts) != 1 {
+			t.Fatalf("exempt option: %v %v", opts, err)
+		}
+		encoded, _ := json.Marshal(opts[0])
+		if !strings.Contains(string(encoded), `"quota_stale":true`) || slackWords(opts[0]) != "pacing-exempt: "+exemptReason+" (stale reading)" {
+			t.Fatalf("dry run must explain stale exempt quota: %s; %s", encoded, slackWords(opts[0]))
+		}
 	})
 
 	// A legacy row: a wildcard window (empty models) never paces anything,
@@ -345,8 +357,13 @@ func TestAntigravityRouterPacesByModel(t *testing.T) {
 		home(t)
 		snapshot(t, nowSec(), `{"profile":"other","kind":"claude","windows":[],"stale":false,"error":""}`)
 		p, ok := profile(t)
-		if !ok || p.Antigravity || len(p.Windows) != 0 {
+		if !ok || !p.Antigravity || len(p.Windows) != 0 {
 			t.Fatalf("no reading: %+v", p)
+		}
+		var out bytes.Buffer
+		if rc := status(&out, &out); rc != 0 || !strings.Contains(out.String(), "gemini-4-carbon-high         unknown no quota reading") ||
+			!strings.Contains(out.String(), "per-model quota") || strings.Contains(out.String(), "slack +0.0") {
+			t.Fatalf("missing snapshot must show per-model unknown: %s", out.String())
 		}
 		asked := false
 		oldIn, oldServed := QuotaInput, QuotaServed

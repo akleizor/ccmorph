@@ -56,7 +56,7 @@ type Profile struct {
 	Reserved         bool
 	Enabled          bool
 	UnavailableUntil float64
-	// Antigravity marks whose quota reading came from the Antigravity reader
+	// Antigravity identifies the provider independently of the quota reading
 	// — carried beside the class, never as it: a configured api or free class
 	// stays the routing class and only says quota is not being applied.
 	// Served, Exemptions, Coverage and QuotaStale are what the last reading
@@ -64,11 +64,11 @@ type Profile struct {
 	// from local pacing, a coverage failure, and whether the reading (or the
 	// snapshot holding it) is stale. They feed ModelPacing, never model
 	// selection (#1250).
-	Antigravity  bool
-	Served       []string
-	Exemptions   map[string]string
-	Coverage     string
-	QuotaStale   bool
+	Antigravity bool
+	Served      []string
+	Exemptions  map[string]string
+	Coverage    string
+	QuotaStale  bool
 }
 
 // Per-model Antigravity verdicts. An exempt or unknown model is never shown
@@ -93,6 +93,10 @@ func ModelPacing(p Profile, model string, now float64) Pacing {
 		return Pacing{}
 	}
 	m := Pacing{Stale: p.QuotaStale}
+	if outsideQuotaInventory(p, model) {
+		m.Status, m.Reason = QuotaUnknown, "model not in the quota reading’s served inventory"
+		return m
+	}
 	var names []string
 	for _, w := range p.Windows {
 		if w.Length > 0 && slices.Contains(w.Models, model) && !slices.Contains(names, w.Name) {
@@ -117,6 +121,12 @@ func ModelPacing(p Profile, model string, now float64) Pacing {
 		m.Reason = "no usable quota window names this model and the reader reported no exemption"
 	}
 	return m
+}
+
+// An explicit inventory bounds the reading. A legacy row without one can
+// still pace the IDs it names in its windows.
+func outsideQuotaInventory(p Profile, model string) bool {
+	return p.Antigravity && model != "" && len(p.Served) > 0 && !slices.Contains(p.Served, model)
 }
 
 // Label is what the router knows of one served model.
@@ -153,6 +163,7 @@ type Option struct {
 	QuotaStatus  string   `json:"quota_status,omitempty"`
 	QuotaWindows []string `json:"quota_windows,omitempty"`
 	QuotaReason  string   `json:"quota_reason,omitempty"`
+	QuotaStale   bool     `json:"quota_stale,omitempty"`
 	Price        float64  `json:"-"`
 	// Cold is a route that shares no prompt cache with the caller: another
 	// profile, or a model its profile does not run as one of Claude Code's
@@ -340,7 +351,8 @@ func Options(t Task, profiles []Profile, labels func(profile, model string) (Lab
 			if p.Antigravity && (p.Class == "subscription" || p.Class == "budget") {
 				mq := ModelPacing(p, m, now)
 				o.QuotaStatus, o.QuotaWindows, o.QuotaReason = mq.Status, mq.Windows, mq.Reason
-				o.QuotaUnknown = mq.Status != QuotaPaced
+				o.QuotaUnknown, o.QuotaStale = mq.Status != QuotaPaced, mq.Stale
+				o.Slack = mq.Slack
 			}
 			out = append(out, o)
 		}
@@ -351,6 +363,9 @@ func Options(t Task, profiles []Profile, labels func(profile, model string) (Lab
 func preferred(m string, order []string) bool { return slices.Contains(order, m) }
 
 func poolSpent(p Profile, m string, now float64) bool {
+	if outsideQuotaInventory(p, m) {
+		return false
+	}
 	for _, w := range p.Windows {
 		if len(w.Models) > 0 && slices.Contains(w.Models, m) && w.Used >= 1 && w.ResetsAt > now {
 			return true
