@@ -304,6 +304,39 @@ func TestReadRefusesBadNamesAndSymlinks(t *testing.T) {
 	}
 }
 
+// GH-1244: a scan of profiles nobody selected needs the reader's judgment
+// without its side effects. ValidateConf names the same schema fault, but
+// leaves the file's mode alone and never resolves a keychain reference — a
+// scan must not ask the keychain whether a credential exists or works.
+func TestValidateConfReadsWithoutSecuringOrResolvingTheKeychain(t *testing.T) {
+	dir := t.TempDir()
+	conf := filepath.Join(dir, "p.conf")
+	ref := "keychain:" + "fixture.token"
+	if err := os.WriteFile(conf, []byte("type=token\ntoken="+ref+"\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	// WriteFile filters its mode through the process umask, so pin the mode
+	// the scan must leave alone whatever the host's umask.
+	if err := os.Chmod(conf, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	// No security on PATH: a resolve would fail as "executable not found".
+	t.Setenv("PATH", t.TempDir())
+	if err := ValidateConf(dir, "p", lists); err != nil {
+		t.Fatalf("a saved keychain reference must validate as the string it is: %v", err)
+	}
+	if fi, err := os.Stat(conf); err != nil || fi.Mode().Perm() != 0o644 {
+		t.Fatalf("ValidateConf changed the conf's mode: %v, %v", fi, err)
+	}
+	// The same cause Read gives a conf the launch would refuse.
+	if err := os.WriteFile(conf, []byte("type=garbage\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := ValidateConf(dir, "p", lists); err == nil || err.Error() != "invalid or missing type in 'p'" {
+		t.Fatalf("ValidateConf = %v, want the shared reader's type fault", err)
+	}
+}
+
 func TestValidNameCapsTheLength(t *testing.T) {
 	if !ValidName(strings.Repeat("y", MaxNameLen)) {
 		t.Fatal("a name at the limit must be valid")

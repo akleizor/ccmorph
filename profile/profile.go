@@ -234,7 +234,7 @@ func shownName(s string) string {
 // Read loads state/<name>.conf. warn receives one line per removed key. With
 // secure, the file is chmod 600 first, as every writing caller wants.
 func Read(state, name string, secure bool, lists Lists, warn func(string)) (map[string]string, error) {
-	return readConf(state, name, secure, lists, warn, nil)
+	return readConf(state, name, secure, lists, warn, nil, true)
 }
 
 // ReadForSave is Read with one save's changes applied to the fields before they
@@ -242,10 +242,20 @@ func Read(state, name string, secure bool, lists Lists, warn func(string)) (map[
 // value the file refuses is its own repair, so it must be judged on what it
 // writes, never on the value it overwrites (GH-839).
 func ReadForSave(state, name string, secure bool, lists Lists, warn func(string), changes map[string]string) (map[string]string, error) {
-	return readConf(state, name, secure, lists, warn, changes)
+	return readConf(state, name, secure, lists, warn, changes, true)
 }
 
-func readConf(state, name string, secure bool, lists Lists, warn func(string), changes map[string]string) (map[string]string, error) {
+// ValidateConf checks one conf the way Read does for a launch, but secures
+// nothing, resolves no keychain reference and keeps no removed-key notice: the
+// schema-only read a scan of profiles nobody selected uses (GH-1244). A
+// `keychain:` value is judged as the saved string it is, so a scan never asks
+// the keychain whether a credential exists or works.
+func ValidateConf(state, name string, lists Lists) error {
+	_, err := readConf(state, name, false, lists, func(string) {}, nil, false)
+	return err
+}
+
+func readConf(state, name string, secure bool, lists Lists, warn func(string), changes map[string]string, resolveKeychain bool) (map[string]string, error) {
 	if !ValidName(name) {
 		return nil, fail("invalid profile name")
 	}
@@ -282,7 +292,8 @@ func readConf(state, name string, secure bool, lists Lists, warn func(string), c
 		return nil, err
 	}
 	for _, k := range []string{"api_key", "token"} {
-		if ref := fields[k]; strings.HasPrefix(ref, "keychain:") {
+		ref := fields[k]
+		if resolveKeychain && strings.HasPrefix(ref, "keychain:") {
 			secret, err := KeychainGet(ref)
 			if err != nil {
 				return nil, failRepair("set it again with: ccmorph config "+name,
