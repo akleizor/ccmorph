@@ -48,6 +48,7 @@ typeset -gA _unit_cost=(
   path       9   # 12
   footer     4   # 13
   selfupdate 17  # 14
+  arguments   1  # help and invalid arguments before any work
 )
 _own() {  # true when this process runs the unit; records it for the parent's check
   (( ${+_unit_cost[$1]} )) || { print -u2 -- "FAIL: unit '$1' is not in _unit_cost"; exit 1 }
@@ -67,7 +68,7 @@ if [[ -z "${CCMORPH_INSTALL_SHARD:-}" ]] && (( ${CCMORPH_INSTALL_JOBS:-$_jobs_de
     _load[$_best]=$(( ${_load[$_best]:-0} + _unit_cost[$_u] ))
     _deal[$_best]="${_deal[$_best]:-}$_u "
   done
-  _run=$(mktemp -d /tmp/ccmorph-install-shard.XXXXXX)
+  _run=$(mktemp -d "${TMPDIR:-/tmp}/ccmorph-install-shard.XXXXXX") || exit 1
   trap 'rm -rf "$_run"' EXIT
   for (( _s = 0; _s < _jobs; _s++ )); do
     CCMORPH_INSTALL_SHARD="$_s" CCMORPH_INSTALL_RUN_DIR="$_run" \
@@ -95,7 +96,7 @@ if [[ -z "${CCMORPH_INSTALL_SHARD:-}" ]] && (( ${CCMORPH_INSTALL_JOBS:-$_jobs_de
 fi
 typeset -ga _mine=(${=CCMORPH_INSTALL_UNITS:-})
 
-TMP=$(mktemp -d /tmp/ccmorph-install-test.XXXXXX)
+TMP=$(mktemp -d "${TMPDIR:-/tmp}/ccmorph-install-test.XXXXXX") || exit 1
 trap 'rm -rf "$TMP"' EXIT
 
 passed=0; failed=0
@@ -113,6 +114,42 @@ fresh_env() {  # $1 = case dir; prints nothing, sets HOME/ZDOTDIR/PATH stubs
   rm -f "$d/bin/zsh"
   print -r -- "$d"
 }
+
+if _own arguments; then
+  d=$(fresh_env arguments)
+  for tool in curl wget go make uname; do
+    printf '#!/bin/sh\nprintf "%%s\\n" "$0" >> "$HOME/unexpected"\nexit 17\n' > "$d/bin/$tool"
+    chmod +x "$d/bin/$tool"
+  done
+  args_run() {
+    env -i HOME="$d/home" ZDOTDIR="$d/home" PATH="$d/bin:/usr/bin:/bin" \
+      sh "$@" >"$d/out" 2>"$d/err"
+  }
+  for spec in '-h' '--help' '--remote --help' '--help --remote' '--uninstall --help'; do
+    args_run "$REPO/install.sh" ${=spec} </dev/null
+    if (( $? == 0 )) && grep -q '^Usage:' "$d/out" && [[ ! -s "$d/err" ]]; then
+      ok "installer arguments: $spec exits with usage"
+    else
+      fail "installer arguments: $spec did not exit with usage"
+    fi
+  done
+  args_run -s -- --help <"$REPO/install.sh"
+  if (( $? == 0 )) && grep -q '^Usage:' "$d/out" && [[ ! -s "$d/err" ]]; then
+    ok 'installer arguments: standalone help exits with usage'
+  else
+    fail 'installer arguments: standalone help did not exit with usage'
+  fi
+  for spec in '--typo' '--remote extra' '--uninstall --remote'; do
+    args_run "$REPO/install.sh" ${=spec} </dev/null
+    if (( $? == 2 )) && grep -q '^Usage:' "$d/err" && [[ ! -s "$d/out" ]]; then
+      ok "installer arguments: rejects $spec"
+    else
+      fail "installer arguments: did not reject $spec"
+    fi
+  done
+  [[ -z "$(ls -A "$d/home")" ]] && ok 'installer arguments: no tools called or files written' \
+    || fail 'installer arguments: started work before exiting'
+fi
 
 run_installer() {  # $1 = case dir
   # </dev/null: the installer OFFERS missing optional deps
@@ -293,7 +330,7 @@ for layout in $opt_layout; do
   grep -qxF "./.config/ccmorph/$layout" "$clean/tree.fresh" || fail "options: the clean install has no $layout"
 done
 grep -qxF 'Preserved: 1 profile(s)' "$clean/out.update" && ! grep -qxF './.config/ccmorph/libexec/model-window' "$clean/tree.update" \
-  && grep -qF '(1 profiles,' "$clean/out.uninstall" \
+  && grep -qF '(1 profile,' "$clean/out.uninstall" \
   && ok "options: the clean runs count the profile and sweep the legacy helper" \
   || { fail "options: the clean runs did not reach the profile and helper globs"; cat "$clean/out.update" "$clean/out.uninstall" }
 for opt_case opt_line in \
@@ -596,7 +633,7 @@ printf 'type=apikey\napi_key=keychain:work.api_key\n' > "$d/home/.config/ccmorph
 printf '#!/bin/sh\necho Linux\n' > "$d/bin/uname"; chmod +x "$d/bin/uname"
 env -i HOME="$d/home" ZDOTDIR="$d/home" PATH="$d/bin:/usr/bin:/bin" \
   sh "$REPO/install.sh" --uninstall >"$d/out" 2>&1
-grep -qxF "  $d/home/.config/ccmorph  (1 profiles, their credentials and session history, and ccmorph's own program files: bin, libexec, share, install.sh)" "$d/out" \
+grep -qxF "  $d/home/.config/ccmorph  (1 profile, their credentials and session history, and ccmorph's own program files: bin, libexec, share, install.sh)" "$d/out" \
   && ok "uninstall: a bare home's state root line names the installed code too" || { fail "uninstall: bare state root line wrong"; cat "$d/out" }
 grep -qxF "  rm -rf $d/home/.config/ccmorph" "$d/out" && ! grep -q 'usage receipts\|keychain\|shared session history' "$d/out" \
   && ok "uninstall: lists only what exists (no usage dir, no shared history, no keychain off macOS)" || { fail "uninstall: listed residue that is not there"; cat "$d/out" }
@@ -609,7 +646,7 @@ printf 'type=token\ntoken=canary\n' > "$d/home/.config/ccmorph/work.conf"
 printf '#!/bin/sh\necho Darwin\n' > "$d/bin/uname"; chmod +x "$d/bin/uname"
 env -i HOME="$d/home" ZDOTDIR="$d/home" PATH="$d/bin:/usr/bin:/bin" \
   sh "$REPO/install.sh" --uninstall >"$d/out" 2>&1; rc=$?
-(( rc == 0 )) && grep -qF 'profiles' "$d/out" && grep -qxF "  rm -rf $d/home/.config/ccmorph" "$d/out" && ! grep -q keychain "$d/out" \
+(( rc == 0 )) && grep -qF '(1 profile, their credentials and session history' "$d/out" && grep -qxF "  rm -rf $d/home/.config/ccmorph" "$d/out" && ! grep -q keychain "$d/out" \
   && ok "uninstall: macOS with no keychain refs still reports in full and exits 0" || { fail "uninstall: macOS without keychain refs rc=$rc"; cat "$d/out" }
 fi
 
@@ -707,7 +744,7 @@ env -i HOME="$d/home" ZDOTDIR="$d/home" PATH="$d/bin:/usr/bin:/bin" CCMORPH_STAT
   && ok "prior-profiles uninstall: leaves the pre-override profile in place" || fail "prior-profiles uninstall: deleted the pre-override profile"
 grep -qF "$state  (0 profiles," "$d/out" \
   && ok "prior-profiles uninstall: names the redirected root with its own count" || { fail "prior-profiles uninstall: redirected root not named"; cat "$d/out" }
-grep -qF "$cfg  (the installed code, and 1 profile(s), their credentials and session history" "$d/out" \
+grep -qF "$cfg  (the installed code, and 1 profile, their credentials and session history" "$d/out" \
   && ok "prior-profiles uninstall: counts and names the pre-override profiles as user data, never as code alone" \
   || { fail "prior-profiles uninstall: code dir named as code alone"; cat "$d/out" }
 grep -qxF "  security delete-generic-password -s ccmorph -a team.api_key" "$d/out" \
@@ -807,7 +844,7 @@ env -i HOME="$d/home" ZDOTDIR="$d/home" PATH="$d/home/.local/bin:$d/bin:/usr/bin
   ccmorph uninstall >"$d/out" 2>&1; rc=$?
 (( rc == 0 )) && grep -qF "Removed $d/home/.local/bin/ccmorph." "$d/out" \
   && ok "xdg-uninstall: exits 0 with the variable gone" || { fail "xdg-uninstall rc=$rc"; cat "$d/out"; }
-grep -qF "$state  (the installed code, and 1 profile(s), their credentials and session history" "$d/out" \
+grep -qF "$state  (the installed code, and 1 profile, their credentials and session history" "$d/out" \
   && ok "xdg-uninstall: names the recorded root and counts the profile kept there" \
   || { fail "xdg-uninstall: recorded root not named/counted"; cat "$d/out"; }
 grep -qxF "  rm -rf $d/home/.config/ccmorph $state" "$d/out" \
@@ -859,7 +896,7 @@ for spell in slash link leaf; do
   (( rc == 0 )) && ok "equiv-$spell uninstall: exits 0" || { fail "equiv-$spell uninstall rc=$rc"; cat "$d/out" }
   [[ -f "$cfg/team.conf" ]] \
     && ok "equiv-$spell uninstall: leaves the profile in place" || fail "equiv-$spell uninstall: deleted the profile"
-  grep -qF "$cfg  (1 profiles," "$d/out" \
+  grep -qF "$cfg  (1 profile," "$d/out" \
     && ok "equiv-$spell uninstall: names the one directory once, by its own spelling" \
     || { fail "equiv-$spell uninstall: state root line wrong"; cat "$d/out" }
   grep -qF 'the installed code' "$d/out" \
@@ -914,7 +951,7 @@ for spell in state slash chain config equiv usage; do
     mkdir -p "$real/usage"; label='(usage receipts)'
   else
     printf 'type=apikey\napi_key=keychain:team.api_key\n' > "$real/team.conf"
-    mkdir -p "$real/profiles/team"; label='(1 profiles,'
+    mkdir -p "$real/profiles/team"; label='(1 profile,'
     # A plugin recorded under the TARGET's spelling, from a session that ran on the
     # directory itself: it dangles once the printed rm deletes that directory.
     mkdir -p "$d/home/.claude/plugins/marketplaces/example"
@@ -2639,6 +2676,37 @@ cmp -s "$d/local.sh.before" "$d/home/.config/ccmorph/local.sh" \
 cmd_run "$d" update
 grep -qF 'Preserved:' "$d/out" && ok "update: says what it preserved" || { fail "update: no 'Preserved:' line"; cat "$d/out" "$d/err" }
 
+# A failed fetch can leave a partial archive, but not a changed installation.
+d=$(upd_env upd_fetch_fail) || fail 'update fetch failure: setup failed'
+print -r -- '# startup canary' > "$d/home/.zshrc"
+cp -R "$d/home" "$d/before"
+mkdir "$d/wget-path"
+for tool in sh dirname mktemp rm; do
+  ln -s "$(whence -p "$tool")" "$d/wget-path/$tool"
+done
+for tool in curl wget; do
+  stub="$d/bin/curl"
+  [[ "$tool" == wget ]] && stub="$d/wget-path/wget"
+  printf '%s\n' '#!/bin/sh' 'case "${0##*/}" in curl) out=$4;; wget) out=$2;; esac' \
+    'printf partial > "$out" || exit 2' 'printf "fixture fetch failure\n" >&2' 'exit 7' > "$stub"
+  chmod +x "$stub"
+  if [[ "$tool" == curl ]]; then
+    cmd_run "$d" update
+  else
+    env -i HOME="$d/home" ZDOTDIR="$d/home" PATH="$d/wget-path" TMPDIR="$d/tmp" \
+      NO_PROXY='*' no_proxy='*' "$d/home/.local/bin/ccmorph" update >"$d/out" 2>"$d/err" </dev/null
+  fi
+  if (( $? == 1 )) && grep -qF 'fixture fetch failure' "$d/err" && \
+      grep -qF "download failed: $url_release — nothing was changed" "$d/err" && \
+      diff -rq "$d/before" "$d/home" >/dev/null && \
+      [[ -z "$(print -rl -- "$d"/tmp/ccmorph-install.*(N))" ]]; then
+    ok "update fetch failure ($tool): reports cause, keeps home and clears scratch"
+  else
+    fail "update fetch failure ($tool): missing diagnosis or changes left behind"
+    cat "$d/out" "$d/err"
+  fi
+done
+
 # 14.2 update <ref>: a tag or a branch picks the archive.
 d=$(upd_env upd_tag) || fail "upd_tag setup install rc!=0 (output above)"; cmd_run "$d" update v1.2.3; rc=$?
 (( rc == 0 )) && ok "update v1.2.3: exits 0" || { fail "update v1.2.3 rc=$rc"; cat "$d/out" "$d/err" }
@@ -2722,7 +2790,7 @@ d=$(upd_env upd_rm) || fail "upd_rm setup install rc!=0 (output above)"; cmd_run
 [[ ! -e "$d/home/.local/bin/ccmorph" ]] && ok "uninstall: the command is gone from ~/.local/bin" || fail "uninstall: the command is still on PATH"
 cmp -s "$d/work.conf.before" "$d/home/.config/ccmorph/work.conf" \
   && ok "uninstall: the profile is still there, byte-identical" || fail "uninstall: work.conf lost or changed"
-grep -qF 'profiles' "$d/out" && ok "uninstall: says the profiles were kept" || { fail "uninstall: no word about profiles"; cat "$d/out" }
+grep -qF '(1 profile, their credentials and session history' "$d/out" && ok "uninstall: says the profiles were kept" || { fail "uninstall: no word about profiles"; cat "$d/out" }
 [[ ! -e "$d/curl.argv" ]] && ok "uninstall: never downloads" || fail "uninstall: called curl"
 
 # 14.7 help: both verbs have their own entry, in the long list only.

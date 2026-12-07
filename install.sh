@@ -19,6 +19,29 @@
 # completion file ships under share/zsh for the zsh a user may run; nothing
 # below reads or runs it.
 
+_ccm_usage() {
+  printf '%s\n' 'Usage: ./install.sh [--remote] [--uninstall]' \
+    '       ./install.sh -h | --help' \
+    '  No options    Install or update from this checkout (standalone input fetches a release).' \
+    '  --remote      Fetch a release and run its installer.' \
+    '  --uninstall   Remove ccmorph while retaining profile data.' \
+    '  -h, --help    Show this help without making changes.'
+}
+for _ccm_arg do
+  case "$_ccm_arg" in -h|--help) _ccm_usage; exit 0 ;; esac
+done
+_ccm_valid=0
+case "$#" in
+  0) _ccm_valid=1 ;;
+  1) case "$1" in --remote|--uninstall) _ccm_valid=1 ;; esac ;;
+  2) [ "$1" = --remote ] && [ "$2" = --uninstall ] && _ccm_valid=1 ;;
+esac
+if [ "$_ccm_valid" = 0 ]; then
+  printf '%s\n' 'ccmorph: invalid installer arguments' >&2
+  _ccm_usage >&2
+  exit 2
+fi
+
 # Windows shells (Git Bash, MSYS, Cygwin) are not a supported platform: name
 # the platform and the way forward first, before the download and before
 # anything is written.
@@ -56,9 +79,9 @@ if [ "$_ccm_local" = 0 ] || [ "${1:-}" = "--remote" ]; then
   _ccm_tmp="$(mktemp -d "${TMPDIR:-/tmp}/ccmorph-install.XXXXXX")" || exit 1
   _ccm_fail() { echo "ccmorph: $1" >&2; rm -rf "$_ccm_tmp"; exit 1; }
   if command -v curl >/dev/null 2>&1; then
-    curl -fsSL "$_ccm_url" -o "$_ccm_tmp/src.tar.gz" || _ccm_fail "download failed: $_ccm_url"
+    curl -fsSL "$_ccm_url" -o "$_ccm_tmp/src.tar.gz" || _ccm_fail "download failed: $_ccm_url — nothing was changed"
   elif command -v wget >/dev/null 2>&1; then
-    wget -qO "$_ccm_tmp/src.tar.gz" "$_ccm_url" || _ccm_fail "download failed: $_ccm_url"
+    wget -qO "$_ccm_tmp/src.tar.gz" "$_ccm_url" || _ccm_fail "download failed: $_ccm_url — nothing was changed"
   else
     _ccm_fail "neither curl nor wget is on PATH; install one, or clone the repo and run ./install.sh"
   fi
@@ -1076,7 +1099,9 @@ $ref"; fi
   # The profile count is a fact only when the root could be read. A link whose
   # target could not be asked has an unknown count: printing 0 as fact is how the
   # profiles were detached and named nowhere before (#219).
-  _un_root_label="${_un_profiles} profiles, their credentials and session history"
+  _un_noun=profiles
+  [ "$_un_profiles" -eq 1 ] && _un_noun=profile
+  _un_root_label="$_un_profiles $_un_noun, their credentials and session history"
   # Unless CCMORPH_STATE_DIR moved it, the state root IS the install directory:
   # the runnable program copy sits beside the profiles. Its kept line says so,
   # or a person told "only your data stays" either deletes the profiles with
@@ -1091,7 +1116,9 @@ $ref"; fi
   # profiles in it, in which case they are named beside the code, or following
   # the rm below deletes a profile the report never counted (#165).
   _un_code="the installed code"
-  [ "$_un_prior" -gt 0 ] && _un_code="the installed code, and ${_un_prior} profile(s), their credentials and session history, from before the state root was redirected"
+  _un_noun=profiles
+  [ "$_un_prior" -eq 1 ] && _un_noun=profile
+  [ "$_un_prior" -gt 0 ] && _un_code="the installed code, and $_un_prior $_un_noun, their credentials and session history, from before the state root was redirected"
   [ -d "$CONFIG_DIR" ] && [ "$_un_redirected" = 1 ] && printf '%s\n' "  $_un_code_dir  ($_un_code)"
   if [ -n "$_un_hist" ]; then
     _l_join "$_un_hist" ', '
