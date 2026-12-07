@@ -1467,8 +1467,13 @@ class AdapterTest(unittest.TestCase):
         # endpoint address directly instead.
         finder = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
         try:
-            finder.connect(("10.255.255.255", 1))   # picks the route; sends nothing
-            lan = finder.getsockname()[0]
+            try:
+                finder.connect(("10.255.255.255", 1))   # picks the route; sends nothing
+                lan = finder.getsockname()[0]
+            except OSError:
+                # A runner with no route off itself (a private network): it has
+                # no second address to put a listener on, the same case below.
+                lan = "0.0.0.0"
         finally:
             finder.close()
         if lan in ("0.0.0.0", "127.0.0.1"):

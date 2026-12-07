@@ -128,8 +128,13 @@ class Launch:
         # appending wherever zsh happens to live turned one stored PATH into a
         # macOS PATH and a Linux one that could never match. zsh is in /bin or
         # /usr/bin on every host this repo runs its suites on, and both are here.
+        # TMPDIR is the launch's own scratch (adapter-start puts its readiness
+        # file there): an isolated home carries its own, because bare /tmp is
+        # not writable on every host.
+        (home / 'tmp').mkdir()
         self.env = {'HOME': str(home), 'PATH': f'{home}/bin:/usr/bin:/bin',
                     'LANG': 'C.UTF-8', 'XDG_CONFIG_HOME': str(home / '.config'),
+                    'TMPDIR': str(home / 'tmp'),
                     'CCMORPH_STATE_DIR': str(self.state), 'CCMORPH_LIB_DIR': str(self.state / 'lib')}
         assert shutil.which('zsh', path=self.env['PATH']), f'no zsh on {self.env["PATH"]}'
         self.last = None
