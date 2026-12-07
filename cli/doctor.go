@@ -426,22 +426,21 @@ func (l *launcher) doctor(name string, verbose bool) int {
 		}
 	}
 	if name == "" {
-		if len(l.confNames()) == 0 {
+		names := l.confNames()
+		if len(names) == 0 {
 			l.status("INFO", "state: "+l.dir+" (no profiles yet) — next: ccmorph add <name>")
 			if globalFix != "" {
 				return 1
 			}
 			return 0
 		}
-		l.status("FAIL", "profile: no profile selected (use: ccmorph doctor <profile>)")
-		l.accountsHint()
-		return 1
+		return l.doctorUnselectedProfiles(names)
 	}
 	if !profile.ValidName(name) {
 		return l.badName("doctor", name)
 	}
 	conf := filepath.Join(l.dir, name+".conf")
-	recreate := "edit " + conf + " to fix it, or re-create the profile: ccmorph rm " + name + " && ccmorph add " + name
+	recreate := l.doctorRecreate(name)
 	// GH-259: on a volume that ignores letter case present(conf) is true for a
 	// name typed with the wrong case, and doctor read tok.conf as TOK and
 	// recommended `ccmorph run TOK`. Only a directory entry spelled as typed is
@@ -457,20 +456,7 @@ func (l *launcher) doctor(name string, verbose bool) int {
 	f, readErr := l.readProfile(name, func(line string) { fmt.Fprintln(os.Stderr, line) })
 	if readErr != nil {
 		l.err(readErr.Error())
-		l.status("FAIL", "config: invalid profile schema (launch would reject it)")
-		if f["type"] == "sub" && f["email"] == "" {
-			// GH-649: a sign-in interrupted before its email line is this
-			// conf's whole story, and `login` is the one repair every other
-			// verb already names for it — doctor may not point elsewhere.
-			l.status("FAIL", "not ready: sign in again: ccmorph login "+name)
-		} else if repair := profile.RepairOf(readErr); repair != "" {
-			// GH-839: the conf refusal already names the one edit that repairs
-			// it (`set … effort`, remove the unknown key), so the verdict
-			// repeats it instead of a re-create that throws the profile away.
-			l.status("FAIL", "not ready: "+repair)
-		} else {
-			l.status("FAIL", "not ready: "+recreate)
-		}
+		l.doctorSchemaFault(name, readErr, f, false)
 		return 1
 	}
 	typ, base := f["type"], f["base_url"]
@@ -814,6 +800,64 @@ func (l *launcher) doctor(name string, verbose bool) int {
 		return 0
 	}
 	return 1
+}
+
+// doctorUnselectedProfiles answers a home that holds profiles but no default:
+// it names every conf the shared reader would refuse, with the reader's own
+// cause and the repair that clears it, then keeps the explicit-selection hint
+// for the profiles that are fine. It never chooses one — not even a sole
+// healthy profile — resolves a credential, probes an endpoint, or writes
+// anything (INTENT #5, #8): profile.ValidateConf neither secures the file nor
+// opens the keychain, so a scan only reports what the launch would refuse.
+func (l *launcher) doctorUnselectedProfiles(names []string) int {
+	lists := profile.Defaults()
+	faults := 0
+	for _, name := range names {
+		if err := profile.ValidateConf(l.dir, name, lists); err != nil {
+			// l.err also writes to the diagnostic log; this scan is read-only.
+			fmt.Fprintln(os.Stderr, "ccmorph: "+err.Error())
+			l.doctorSchemaFault(name, err, nil, true)
+			faults++
+		}
+	}
+	if faults > 0 {
+		return 1
+	}
+	l.status("FAIL", "profile: no profile selected (use: ccmorph doctor <profile>)")
+	fmt.Fprintln(os.Stderr, "ccmorph: profiles: "+strings.Join(names, " "))
+	return 1
+}
+
+// doctorSchemaFault prints what the shared reader refused about one conf and
+// the verdict naming the repair that clears it. A scan names the conf in
+// the failure row so each finding stands on its own.
+func (l *launcher) doctorSchemaFault(name string, err error, fields map[string]string, showName bool) {
+	if showName {
+		l.status("FAIL", "config: "+name+": invalid profile schema (launch would reject it)")
+	} else {
+		l.status("FAIL", "config: invalid profile schema (launch would reject it)")
+	}
+	repair := ""
+	if fields["type"] == "sub" && fields["email"] == "" {
+		// GH-649: a sign-in interrupted before its email line is this conf's
+		// whole story, and `login` is the one repair every other verb already
+		// names for it — doctor may not point elsewhere.
+		repair = "sign in again: ccmorph login " + name
+	} else if r := profile.RepairOf(err); r != "" {
+		// GH-839: the conf refusal already names the one edit that repairs it
+		// (`set … effort`, remove the unknown key), so the verdict repeats it
+		// instead of a re-create that throws the profile away.
+		repair = r
+	} else {
+		repair = l.doctorRecreate(name)
+	}
+	l.status("FAIL", "not ready: "+repair)
+}
+
+// doctorRecreate is the fallback repair for a schema fault whose refusal names
+// no narrower edit: fix the file, or start the profile over.
+func (l *launcher) doctorRecreate(name string) string {
+	return "edit " + l.conf(name) + " to fix it, or re-create the profile: ccmorph rm " + name + " && ccmorph add " + name
 }
 
 // hostedSupervisor is the identity a supervisor stamps into hosted.json since

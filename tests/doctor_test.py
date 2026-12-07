@@ -2010,8 +2010,8 @@ def global_rows(result, root):
             if line.startswith(GLOBAL_ROW_STARTS)]
 
 
-@pytest.mark.parametrize("selected", ["active", "operand"],
-                         ids=["active", "operand"])
+@pytest.mark.parametrize("selected", [None, "active", "operand"],
+                         ids=["no-active", "active", "operand"])
 def test_doctor_global_report_issue_1244(tmp_path, selected):
     """#1244: one invalid profile suppressed every environment check, so the
     trust command a newcomer runs after hand-editing a conf answered only
@@ -2056,6 +2056,7 @@ def test_doctor_global_failures_stay_visible_beside_a_broken_conf_issue_1244(tmp
     out = missing.stdout + missing.stderr
     assert missing.returncode == 1, out
     assert f"FAIL claude executable: {CLAUDE_MISSING}" in missing.stdout, out
+    assert "invalid or missing type in 'broken'" in out, out
 
     old_python = tmp_path / "old-python"
     old_python.mkdir()
@@ -2065,6 +2066,7 @@ def test_doctor_global_failures_stay_visible_beside_a_broken_conf_issue_1244(tmp
     out = ancient.stdout + ancient.stderr
     assert ancient.returncode == 1, out
     assert "FAIL remote control interpreter: 3.7.9 (need 3.8 or newer)" in ancient.stdout, out
+    assert "invalid or missing type in 'broken'" in out, out
 
 
 def test_doctor_global_failure_is_the_verdict_over_a_ready_profile_issue_1244(tmp_path):
@@ -2088,6 +2090,94 @@ def test_doctor_global_failure_is_the_verdict_over_a_ready_profile_issue_1244(tm
     assert result.stdout.splitlines()[-1] == (
         "FAIL not ready: install Python 3.8 or newer or put it on PATH (remote control needs it)"), result.stdout
     assert "OK ready" not in result.stdout, result.stdout
+
+
+@pytest.mark.parametrize("active", [None, ""], ids=["absent-active", "empty-active"])
+def test_doctor_unselected_profile_faults_issue_1244(tmp_path, active):
+    """#1244: a home holding one broken conf answered "no profile selected"
+    and a `profiles:` line that read like a broken subsystem. Bare doctor now
+    names the conf, the shared reader's cause and the one repair that clears
+    it — and changes neither the conf nor the active file."""
+    root = tmp_path / "home"
+    root.mkdir()
+    result, state = run_bare_doctor(root, confs={"broken": "type=garbage\n"}, active=active)
+    out = result.stdout + result.stderr
+    assert result.returncode == 1, out
+    assert "invalid or missing type in 'broken'" in out, out
+    assert "FAIL config: broken: invalid profile schema (launch would reject it)" in result.stdout, out
+    assert ("FAIL not ready: edit " + str(state / "broken.conf") +
+            " to fix it, or re-create the profile: ccmorph rm broken && ccmorph add broken") in result.stdout, out
+    assert "no profile selected" not in out, out
+    assert "profiles: broken" not in out, out
+    assert "(no profiles yet)" not in out, out
+    assert "OK ready" not in out, out
+    # Read-only, the refused conf included: the bytes and modes stay as the
+    # person left them, and the scan invents no state of its own.
+    assert (state / "broken.conf").read_bytes() == b"type=garbage\n"
+    assert (state / "broken.conf").stat().st_mode & 0o777 == 0o644
+    expected_entries = {"broken.conf"} | ({"active"} if active is not None else set())
+    assert {p.name for p in state.iterdir()} == expected_entries, list(state.iterdir())
+    if active is not None:
+        assert (state / "active").read_bytes() == b""
+        assert (state / "active").stat().st_mode & 0o777 == 0o644
+    assert not (root / "tmp" / "doctor.log").exists()
+
+
+def test_doctor_unselected_unreadable_regular_conf_issue_1244(tmp_path):
+    if os.geteuid() == 0:
+        pytest.skip("root can read a mode-000 config")
+
+    result, state = run_bare_doctor(
+        tmp_path, confs={"locked": "type=token\ntoken=fixture\n"},
+        setup=lambda state: (state / "locked.conf").chmod(0))
+    out = result.stdout + result.stderr
+    assert result.returncode == 1, out
+    assert "ccmorph: invalid profile file for 'locked'" in result.stderr, out
+    assert "ccmorph rm locked && ccmorph add locked" in result.stdout, out
+    assert "no profile selected" not in out, out
+    assert "profiles: locked" not in out, out
+    assert stat.S_IMODE((state / "locked.conf").stat().st_mode) == 0
+
+
+def test_doctor_unselected_profiles_name_every_fault_issue_1244(tmp_path):
+    """Every refused conf is named with the reader's cause and the narrower
+    repair it already owns; a healthy sibling is neither diagnosed nor
+    selected, and its keychain reference is never resolved (INTENT #5, #8)."""
+    calls = tmp_path / "calls"
+    marker = ("#!/bin/sh\nprintf '%s\\n' \"$0 $*\" >> " + shlex.quote(str(calls)) +
+              "\nexit 0\n")
+    healthy_ref = "keychain:" + "fixture.token"
+    confs = {
+        "unknown": "type=apikey\nbogus_key=1\napi_key=key\n",
+        "effort": "type=apikey\neffort=ultra\napi_key=key\n",
+        "half": "type=sub\n",
+        "healthy": "type=token\ntoken=" + healthy_ref + "\n",
+    }
+    root = tmp_path / "home"
+    root.mkdir()
+    result, state = run_bare_doctor(
+        root, confs=confs, stubs={"security": marker, "curl": marker, "claude": marker})
+    out = result.stdout + result.stderr
+    assert result.returncode == 1, out
+    for name in ("unknown", "effort", "half"):
+        assert f"FAIL config: {name}: invalid profile schema (launch would reject it)" in result.stdout, out
+    assert "ccmorph: unknown key 'bogus_key' in 'unknown'" in out, out
+    assert "ccmorph: invalid effort 'ultra' in 'effort'" in out, out
+    assert "ccmorph: Claude account profile 'half' has no email" in out, out
+    assert ("FAIL not ready: remove the unknown key 'bogus_key' from unknown.conf, "
+            "or delete it: ccmorph rm unknown") in result.stdout, out
+    assert ("FAIL not ready: set a valid level with: ccmorph set effort effort <level>, "
+            "or delete it: ccmorph rm effort") in result.stdout, out
+    assert "FAIL not ready: sign in again: ccmorph login half" in result.stdout, out
+    assert "healthy" not in out, out
+    assert "OK ready" not in out, out
+    assert "no profile selected" not in out, out
+    assert not calls.exists(), calls.read_text()
+    assert {p.name for p in state.iterdir()} == {f"{name}.conf" for name in confs}
+    for name, text in confs.items():
+        conf = state / f"{name}.conf"
+        assert conf.read_bytes() == text.encode()
+        assert stat.S_IMODE(conf.stat().st_mode) == 0o644
 
 
 def test_doctor_checks_python_only_where_remote_control_is_in_use(tmp_path):
