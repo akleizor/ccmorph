@@ -1451,7 +1451,7 @@ func checkEnv(profileDir, canonicalPath, generatedPath string, saved *obj, strip
 		// The expectation reads the source files raw (canonical file, linked
 		// policy, profile layer); only the production dry build runs through
 		// the merge being checked, so that merge cannot certify itself.
-		layer := load(ProfileLayer(profileDir))
+		layer := load(join(profileDir, LayerFile))
 		want := expectedEnv(inheritedEnv(profileDir, canonicalPath), layer, saved, strip, mapping)
 		doc := build(filepath.Base(profileDir), canonicalFor(profileDir, canonicalPath), layer, saved, strip, mapping, nil, "")
 		buildEnv, isObj := getObj(doc, "env").(*obj)

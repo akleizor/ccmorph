@@ -267,6 +267,9 @@ def test_check_env_reads_a_missing_layer_as_empty_and_fails_on_malformed_input(h
     put(profile / "settings.profile.json", "{not json")
     assert check(canonical, profile).returncode == 1
     put(profile / "settings.profile.json", "{}")
+    put(profile / "settings.policy.json", "{not json")
+    assert check(canonical, profile).returncode == 1
+    (profile / "settings.policy.json").unlink()
     put(canonical, "{not json")
     assert check(canonical, profile).returncode == 1
 
@@ -321,6 +324,28 @@ def test_check_env_owes_mapped_saved_values_even_when_the_canonical_names_no_env
     assert result.returncode == 1
     assert "unset: CUSTOM" in result.stderr
     assert "saved" not in result.stderr and "dark" not in result.stderr
+
+
+def test_check_env_does_not_treat_an_unsplit_projection_as_an_explicit_choice(home):
+    canonical, profile = home
+    put(canonical, {"env": {"CUSTOM": "base-value"}})
+    generated = profile / "settings.json"
+    put(generated, {"env": {"CUSTOM": "stale-value"}})
+    result = check(canonical, profile, generated=generated)
+    assert result.returncode == 1
+    assert "changed: CUSTOM" in result.stderr
+    assert "base-value" not in result.stderr and "stale-value" not in result.stderr
+
+
+def test_check_env_accepts_extra_choices_and_strip_takes_precedence_over_saved(home):
+    canonical, profile = home
+    put(canonical, {"env": {"CUSTOM": "base-value"}})
+    put(profile / "settings.profile.json", {"env": {"UNRELATED": "profile-choice"}})
+    flags = ("--mapping", "CUSTOM", "--strip", "CUSTOM")
+    saved = {"env": {"CUSTOM": "saved-value"}}
+    assert run(canonical, profile, *flags, saved=saved)["env"] == {"UNRELATED": "profile-choice"}
+    result = check(canonical, profile, *flags, saved=saved, generated=profile / "settings.json")
+    assert (result.returncode, result.stderr) == (0, "")
 
 
 def test_check_env_is_a_real_command_and_usage_stays_two(home):
