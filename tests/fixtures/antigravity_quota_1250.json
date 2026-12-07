@@ -1,0 +1,243 @@
+{
+ "antigravity_models": {
+  "models": {
+   "claude-opus-4-6-thinking": {
+    "displayName": "Claude Opus 4.6 (Thinking)"
+   },
+   "claude-opus-5-5-high": {
+    "displayName": "Claude Opus 5.5 (High)"
+   },
+   "claude-opus-5-5-low": {
+    "displayName": "Claude Opus 5.5"
+   },
+   "claude-opus-5-5-medium": {
+    "displayName": "Claude Opus 5.5"
+   },
+   "claude-sonnet-4-6": {
+    "displayName": "Claude Sonnet 4.6 (Thinking)"
+   },
+   "claude-sonnet-5-5-high": {
+    "displayName": "Claude Sonnet 5.5 (High)"
+   },
+   "claude-sonnet-5-5-low": {
+    "displayName": "Claude Sonnet 5.5"
+   },
+   "claude-sonnet-5-5-medium": {
+    "displayName": "Claude Sonnet 5.5"
+   },
+   "gemini-3-flash": {
+    "quotaInfo": {
+     "remainingFraction": 0.1,
+     "resetTime": "2026-11-19T13:44:39Z"
+    }
+   },
+   "gemini-4-argon-high": {},
+   "gemini-4-carbon": {
+    "quotaInfo": {
+     "remainingFraction": 1.5,
+     "resetTime": "2026-11-19T13:44:39Z"
+    }
+   },
+   "gemini-4-carbon-high": {
+    "quotaInfo": {
+     "remainingFraction": 0.5,
+     "resetTime": "2026-11-19T13:44:39Z"
+    }
+   },
+   "gemini-4-carbon-low": {
+    "quotaInfo": {
+     "remainingFraction": -0.1,
+     "resetTime": "2026-11-19T13:44:39Z"
+    }
+   },
+   "gemini-4-carbon-medium": {
+    "quotaInfo": {
+     "remainingFraction": 0.25,
+     "resetTime": "2026-11-19T13:44:39Z"
+    }
+   },
+   "gemini-4-carbon-xhigh": {
+    "quotaInfo": {
+     "resetTime": "2026-11-19T13:44:39Z"
+    }
+   },
+   "gemini-4-hydrogen": {
+    "quotaInfo": {
+     "remainingFraction": 0.75,
+     "resetTime": "2026-11-19T13:44:39Z"
+    }
+   },
+   "gemini-4-neon": {
+    "quotaInfo": {
+     "remainingFraction": 0.4,
+     "resetTime": "2026-11-19T13:44:39Z"
+    }
+   },
+   "gemini-4-neon-low": {},
+   "gemini-4-neon-medium": {},
+   "gemini-4-neon-xhigh": {},
+   "gpt-oss-120b-medium": {
+    "displayName": "gpt-oss-120b (Medium)"
+   }
+  }
+ },
+ "antigravity_summary": {
+  "groups": [
+   {
+    "buckets": [
+     {
+      "remainingFraction": 0.5,
+      "resetTime": "2026-11-24T06:29:33Z",
+      "window": "weekly"
+     },
+     {
+      "remainingFraction": 1,
+      "window": "5h"
+     }
+    ],
+    "description": "Models within this group: Claude Opus 4.6, Claude Opus 5.5, Claude Sonnet 4.6, Claude Sonnet 5.5, gpt-oss-120b",
+    "displayName": "Claude and GPT models"
+   }
+  ]
+ },
+ "bridge_listing": {
+  "data": [
+   {
+    "id": "claude-opus-4-6-thinking",
+    "owned_by": "antigravity"
+   },
+   {
+    "id": "claude-sonnet-4-6",
+    "owned_by": "antigravity"
+   },
+   {
+    "id": "claude-opus-5-5-high",
+    "owned_by": "antigravity"
+   },
+   {
+    "id": "claude-sonnet-5-5-high",
+    "owned_by": "antigravity"
+   },
+   {
+    "id": "gemini-4-argon-high",
+    "owned_by": "antigravity"
+   },
+   {
+    "id": "gemini-4-carbon-high",
+    "owned_by": "antigravity"
+   },
+   {
+    "id": "gemini-4-hydrogen-xhigh",
+    "owned_by": "antigravity"
+   },
+   {
+    "id": "gemini-3.8-flash-high",
+    "owned_by": "antigravity"
+   },
+   {
+    "id": "gemini-3.8-flash-tiered",
+    "owned_by": "antigravity"
+   },
+   {
+    "id": "gemini-3-flash",
+    "owned_by": "antigravity"
+   },
+   {
+    "id": "gemini-3.1-flash-image",
+    "owned_by": "antigravity"
+   },
+   {
+    "id": "gpt-oss-120b-medium",
+    "owned_by": "antigravity"
+   },
+   {
+    "id": "gemini-3.1-flash-lite",
+    "owned_by": "antigravity"
+   },
+   {
+    "id": "gemini-3.5-flash-lite",
+    "owned_by": "antigravity"
+   },
+   {
+    "id": "gemini-4-neon",
+    "owned_by": "antigravity"
+   },
+   {
+    "id": "gemini-4-neon-low",
+    "owned_by": "antigravity"
+   },
+   {
+    "id": "gemini-4-neon-medium",
+    "owned_by": "antigravity"
+   },
+   {
+    "id": "gemini-4-neon-high",
+    "owned_by": "antigravity"
+   },
+   {
+    "id": "gemini-4-neon-xhigh",
+    "owned_by": "antigravity"
+   },
+   {
+    "id": "gemini-4-carbon",
+    "owned_by": "antigravity"
+   },
+   {
+    "id": "gemini-4-carbon-low",
+    "owned_by": "antigravity"
+   },
+   {
+    "id": "gemini-4-carbon-medium",
+    "owned_by": "antigravity"
+   },
+   {
+    "id": "gemini-4-carbon-xhigh",
+    "owned_by": "antigravity"
+   },
+   {
+    "id": "gemini-4-hydrogen",
+    "owned_by": "antigravity"
+   },
+   {
+    "id": "gemini-4-hydrogen-low",
+    "owned_by": "antigravity"
+   },
+   {
+    "id": "gemini-4-hydrogen-medium",
+    "owned_by": "antigravity"
+   },
+   {
+    "id": "gemini-4-hydrogen-high",
+    "owned_by": "antigravity"
+   },
+   {
+    "id": "claude-opus-5-5-low",
+    "owned_by": "antigravity"
+   },
+   {
+    "id": "claude-opus-5-5-medium",
+    "owned_by": "antigravity"
+   },
+   {
+    "id": "claude-sonnet-5-5-low",
+    "owned_by": "antigravity"
+   },
+   {
+    "id": "claude-sonnet-5-5-medium",
+    "owned_by": "antigravity"
+   },
+   {
+    "id": "gemini-pro-orchestrator",
+    "owned_by": "antigravity"
+   },
+   {
+    "id": "gemini-pro-orchestrator-neon",
+    "owned_by": "antigravity"
+   },
+   {
+    "id": "gemini-pro-orchestrator-argon",
+    "owned_by": "antigravity"
+   }
+  ]
+ }
+}
