@@ -1,6 +1,7 @@
 package agyadapter
 
 import (
+	"context"
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
@@ -25,6 +26,25 @@ const okScript = `case "$1" in
 models) printf 'Fetching available models...\n'; printf 'gemini-4-carbon-low\tGemini 4 Carbon (Low)\n'; printf 'claude-sonnet-5-5-high\tClaude Sonnet 5.5 (High)\n';;
 *) printf '%s' '{"conversation_id":"c1","status":"SUCCESS","response":"OK","usage":{"input_tokens":10,"output_tokens":2}}';;
 esac`
+
+// TestTurnKeepsAgyStdinOpen: agy treats a stdin at EOF as an interrupt and
+// answers "interrupted" before the turn starts, so the adapter hands it a pipe
+// that stays open; a /dev/null stdin — what a nil cmd.Stdin gives — must fail
+// this test.
+func TestTurnKeepsAgyStdinOpen(t *testing.T) {
+	agy := fakeAgy(t, `if [ -c /dev/stdin ]; then
+  printf '%s' '{"status":"ERROR","error":"interrupted"}'
+  exit 0
+fi
+printf '%s' '{"status":"SUCCESS","response":"OK","usage":{"input_tokens":1,"output_tokens":1}}'`)
+	res, err := runAgy(context.Background(), agy, "gemini-4-carbon-low", "hi")
+	if err != nil {
+		t.Fatalf("runAgy: %v", err)
+	}
+	if res.Response != "OK" {
+		t.Fatalf("response = %q", res.Response)
+	}
+}
 
 // TestPromptFlattensSystemAndTurns: a single user turn stays bare; a system
 // prompt and multi-turn history keep role prefixes agy can read; a caller's

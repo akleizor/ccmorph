@@ -19,6 +19,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"os"
 	"os/exec"
 	"strings"
 	"syscall"
@@ -241,6 +242,15 @@ func runAgy(ctx context.Context, agy, model, prompt string) (Result, error) {
 		args = append(args, "--model", model)
 	}
 	cmd := exec.CommandContext(ctx, agy, args...)
+	// agy reads a stdin at EOF as an interrupt and answers "interrupted" before
+	// the turn starts, so the pipe's write end stays open for the turn and EOF
+	// arrives only once agy is gone.
+	pr, pw, err := os.Pipe()
+	if err != nil {
+		return Result{}, err
+	}
+	defer pw.Close()
+	cmd.Stdin = pr
 	// A cancelled turn takes agy's own tool processes with it, or they keep
 	// spending the profile's quota after bridge-stop; WaitDelay bounds the
 	// pipes a surviving grandchild could hold open.
