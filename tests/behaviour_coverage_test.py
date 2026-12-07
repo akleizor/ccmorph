@@ -1427,11 +1427,11 @@ def test_context_answers_the_window_the_session_will_use_gh_372(box):
     out = box.run('context', 'gw', 'claude-opus-5')
     assert out.returncode == 0, out.stderr
     assert out.stdout == 'gw: claude-opus-5 context 500,000 tokens · set by hand\n'
-    assert '500,000  manual' in box.run('inspect', 'gw').stdout
+    assert '500,000  set by hand' in box.run('inspect', 'gw').stdout
     # a model nothing sized answers the default it will run at, named as that
     out = box.run('context', 'gw', 'claude-mystery-9')
     assert out.returncode == 0, out.stderr
-    assert out.stdout == "gw: claude-mystery-9 context 200,000 tokens · left at Claude Code's default\n"
+    assert out.stdout == "gw: claude-mystery-9 context: no pin; Claude Code's default (200,000 tokens) applies\n"
     # a ceiling set by hand in the profile's env is the cap every model launches
     # under -- launch keeps it instead of deriving the window -- so the read
     # answers it over the pin

@@ -20,7 +20,7 @@ func TestContextAnswerNamesTheCountItsUnitAndWhereItCameFromIssue372(t *testing.
 		{"claude-opus-5", 1000000, "catalogue-estimate", false,
 			"gw: claude-opus-5 context 1,000,000 tokens · estimated from the model catalogue"},
 		{"brand-new", 200000, "probed", true,
-			"gw: brand-new context 200,000 tokens · left at Claude Code's default"},
+			"gw: brand-new context: no pin; Claude Code's default (200,000 tokens) applies"},
 		// #562: no window a caller prints is negative, but the line's count
 		// keeps its minus before the digits — the cli spelling this replaced
 		// printed -,123.

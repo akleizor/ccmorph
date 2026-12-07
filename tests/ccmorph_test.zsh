@@ -13727,7 +13727,7 @@ test_context_verb_reads_sets_and_clears_one_models_window() {
 
   actual=$(ccmorph context gw brand-new-model 2>&1)
   assert_contains "$actual" '200,000' 'an unset window answers the default it runs at' || rc=1
-  assert_contains "$actual" "left at Claude Code's default" 'the default is named as that' || rc=1
+  assert_contains "$actual" "no pin; Claude Code's default (200,000 tokens) applies" 'the absence of a pin is named with its fallback' || rc=1
 
   actual=$(ccmorph context gw brand-new-model 128000 2>&1)
   assert_contains "$actual" '128000' 'setting a window confirms the number' || rc=1
@@ -13741,7 +13741,7 @@ test_context_verb_reads_sets_and_clears_one_models_window() {
 
   ccmorph context gw brand-new-model auto >/dev/null 2>&1 || rc=1
   actual=$(ccmorph context gw brand-new-model 2>&1)
-  [[ "$actual" == "gw: brand-new-model context 200,000 tokens · left at Claude Code's default" ]] || {
+  [[ "$actual" == "gw: brand-new-model context: no pin; Claude Code's default (200,000 tokens) applies" ]] || {
     print -u2 -- "auto must return the model to the default discovery leaves: ${(qqq)actual}"; rc=1
   }
 
@@ -13779,7 +13779,7 @@ test_context_names_a_model_the_profile_does_not_list() {
     'the refusal must name the model and the profile' || rc=1
 
   out=$(ccmorph context gw zeta-chat 2>/dev/null)
-  [[ "$out" == "gw: zeta-chat context 200,000 tokens · left at Claude Code's default" ]] || {
+  [[ "$out" == "gw: zeta-chat context: no pin; Claude Code's default (200,000 tokens) applies" ]] || {
     print -u2 -- "a served model with no pin must answer the default it runs at: ${(qqq)out}"; rc=1
   }
 
@@ -13793,7 +13793,7 @@ test_context_names_a_model_the_profile_does_not_list() {
     chmod +x "$HOME/bin/curl"
     make_fake_curl_probe_aware
     out=$(ccmorph context gw nosuch-model 2>/dev/null)
-    [[ "$out" == "gw: nosuch-model context 200,000 tokens · left at Claude Code's default" ]] || {
+    [[ "$out" == "gw: nosuch-model context: no pin; Claude Code's default (200,000 tokens) applies" ]] || {
       print -u2 -- "a reply without a data list must not refuse the model: ${(qqq)out}"
       rc=1
     }
@@ -13822,7 +13822,7 @@ test_context_names_a_model_the_profile_does_not_list() {
   assert_contains "$err" 'claude-nosuch-model is not served by nat' \
     'the refusal must name the model and the profile' || rc=1
   out=$(ccmorph context nat zeta-chat 2>/dev/null)
-  [[ "$out" == "nat: zeta-chat context 200,000 tokens · left at Claude Code's default" ]] || {
+  [[ "$out" == "nat: zeta-chat context: no pin; Claude Code's default (200,000 tokens) applies" ]] || {
     print -u2 -- "a listed model on a default-base key must still answer: ${(qqq)out}"; rc=1
   }
 

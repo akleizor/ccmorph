@@ -50,9 +50,11 @@ func (l *launcher) inspect(args []string) int {
 	fmt.Println(head + l.reset)
 	fmt.Println()
 	if base != "" {
-		// Masked like every other line that names the endpoint (GH-1038);
-		// the trim is inspect's own older style, kept.
-		grid(10, "endpoint", strings.TrimPrefix(shownEndpoint(base), "https://"))
+		// Masked like every other line that names the endpoint (GH-1038).
+		// The older style trimmed https:// off the shown URL, and a person
+		// pasting that form back into add's endpoint question was refused:
+		// the line now shows the URL exactly as the commands take it (#1248).
+		grid(10, "endpoint", shownEndpoint(base))
 	}
 
 	// The conf's own model= line, already read above, is the row's value. The
@@ -102,15 +104,28 @@ func (l *launcher) inspect(args []string) int {
 	}
 
 	// Window only when it is a probed fact about a routed model: an unprobed
-	// default is not reported as though it were measured.
-	if model != "" && typ == "apikey" {
+	// default is not reported as though it were measured. A hand-saved pin is
+	// a measured fact too — the resolver already ranks it first, and inspect
+	// used to print the catalogue's estimate beside a pin the same command
+	// had just saved, under a header that promises "where each came from"
+	// (#1248, finding 3). A provider route is asked for the same record: it
+	// has no probe, so its row appears only when a hand did set a count.
+	if model != "" && (typ == "apikey" || typ == "provider") {
 		tok, unprobed, source := "", "1", "probed"
+		manual := false
 		if l.migrateState() {
 			if win := l.coreNoCeiling(l.windowEnv(name), "model-window", name, model); win != "" {
 				if w, un, lbl, ok := util.WindowLabel(win); ok && w != "" && !strings.ContainsAny(w+lbl, " \t\n") {
-					tok, unprobed, source = w, "0", lbl
+					tok, unprobed = w, "0"
 					if un {
 						unprobed = "1"
+					}
+					manual = lbl == "manual"
+					source = lbl
+					if manual {
+						// The same words the public context read uses for the
+						// resolver's manual source (#1248).
+						source = "set by hand"
 					}
 				}
 			}
@@ -120,17 +135,23 @@ func (l *launcher) inspect(args []string) int {
 		// is the window this line shows, named by its key: the count `ccmorph
 		// context` answers (#372).
 		if c, ok := envCeiling(f); ok {
-			tok, unprobed, source = strconv.FormatInt(c, 10), "0", "manual (env.CLAUDE_CODE_MAX_CONTEXT_TOKENS)"
+			tok, unprobed, source, manual = strconv.FormatInt(c, 10), "0", "manual (env.CLAUDE_CODE_MAX_CONTEXT_TOKENS)", true
 		}
 		n, err := strconv.ParseInt(tok, 10, 64)
-		if err == nil && n > 0 && unprobed == "0" {
-			pct, ok := l.effectivePct(name, pctConf)
-			if !ok {
-				return 1
+		known := err == nil && n > 0 && unprobed == "0"
+		switch {
+		case typ == "apikey":
+			if known {
+				pct, ok := l.effectivePct(name, pctConf)
+				if !ok {
+					return 1
+				}
+				grid(10, "window", ctxwindow.Commas(n)+"  "+l.dim+source+" · compaction target "+pct+"%"+l.reset)
+			} else {
+				grid(10, "window", l.dim+"unknown · compacts early to stay safe"+l.reset)
 			}
-			grid(10, "window", ctxwindow.Commas(n)+"  "+l.dim+source+" · compaction target "+pct+"%"+l.reset)
-		} else {
-			grid(10, "window", l.dim+"unknown · compacts early to stay safe"+l.reset)
+		case manual && known:
+			grid(10, "window", ctxwindow.Commas(n)+"  "+l.dim+source+l.reset)
 		}
 	}
 

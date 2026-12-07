@@ -923,8 +923,9 @@ model's limit by hand — the free answer for a model too new for the gateway an
 every catalogue to publish a size, where the only alternative is a paid probe.
 `auto` returns that model to discovery. Reading answers the window the session
 will use — the same count `inspect` shows — as a token count with where it came
-from: set by hand, found by ccmorph, estimated from the model catalogue, or left
-at Claude Code's default. A `CLAUDE_CODE_MAX_CONTEXT_TOKENS` ceiling set by hand
+from: set by hand, found by ccmorph, or estimated from the model catalogue; a
+model with no pin anywhere is answered as exactly that, naming Claude Code's
+200,000-token fallback it falls back to. A `CLAUDE_CODE_MAX_CONTEXT_TOKENS` ceiling set by hand
 in the profile's env is the cap every model launches under, so the read answers
 it over any window, and `inspect`'s window line shows the same cap as
 `manual (env.CLAUDE_CODE_MAX_CONTEXT_TOKENS)`. A model the route does not serve
