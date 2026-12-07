@@ -1142,7 +1142,8 @@ puts the real values back in replies. It is off unless the profile's conf file
 API-key gateway routes only: a Claude account or api.anthropic.com profile
 keeps its direct connection, where nothing is masked.`},
 	"doctor": {"ccmorph doctor [--verbose] [profile|-i]", `Read-only checks of the executable, sign-in and endpoint, ending with whether
-the profile is ready. --verbose adds a running adapter's processes and ports.
+the profile is ready. --verbose also checks zsh Tab completion setup and shows
+a running adapter's processes and ports.
 Omit the profile to check the default. Does not repair or launch a session.`},
 	"models": {"ccmorph models [profile] [--filtered|--filtered-json]", `List models from an API-key endpoint. Omit the profile to choose one.
 --filtered applies profile exclusions; --filtered-json returns JSON.`},
