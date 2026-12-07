@@ -2243,6 +2243,36 @@ def test_router_status_legend_links_pace_to_priority_1212(box):
         assert kept in flat, (kept, out.stdout)
 
 
+def test_router_explains_single_profile_and_no_pick_gh_1248(box):
+    box.env['XDG_STATE_HOME'] = str(box.home / '.local/state')
+    box.env.pop('MODEL_WINDOW_PROFILE_CONF', None)
+    note = 'Only one profile is saved, so the router cannot switch to another profile.'
+    empty = box.run('router', 'on')
+    assert empty.returncode == 0 and 'No profiles yet' in empty.stdout
+    assert note not in empty.stdout
+    box.conf('first', 'type=token\n')
+    ledger = _router_state(box) / 'ledger.jsonl'
+    for flags in ((), ('--json',)):
+        result = box.run('router', 'dispatch', '--dry-run', '--no-decider', '--family', 'openai',
+                         *flags, 'write a note')
+        assert result.returncode == 3, result.stderr
+        assert 'See: ccmorph help router' in result.stderr
+        if flags:
+            assert not json.loads(result.stdout).get('pick')
+        else:
+            assert 'No available profile has a model that matches this task.' in result.stdout
+        assert not ledger.exists()
+    usage = box.run('router', 'accept')
+    assert usage.returncode == 2
+    assert 'ID is the route or run ID' in usage.stderr and 'whether tests passed' in usage.stderr
+    for name in ('first', 'second'):
+        box.conf(name, 'type=token\n')
+        for verb in ('on', 'status'):
+            result = box.run('router', verb)
+            assert result.returncode == 0, result.stderr
+            assert (note in result.stdout) == (name == 'first'), result.stdout
+
+
 def test_router_status_with_no_profiles_keeps_no_decision_or_legend_1212(box):
     box.env['XDG_STATE_HOME'] = str(box.home / '.local/state')
     box.env.pop('MODEL_WINDOW_PROFILE_CONF', None)

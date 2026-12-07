@@ -89,8 +89,11 @@ func Main(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 			fmt.Fprintln(stdout, "Router on. New sessions route subagents; open sessions keep running as they started.")
 			// Routing across no profiles is no routing at all (GH-1032): say
 			// so where the promise was just made, and how to change it.
-			if len(profileNames()) == 0 {
+			switch len(profileNames()) {
+			case 0:
 				fmt.Fprintln(stdout, "No profiles yet, so the router has nothing to route. Add one with ccmorph add.")
+			case 1:
+				fmt.Fprintln(stdout, singleProfileNote)
 			}
 		} else {
 			fmt.Fprintln(stdout, "Router off. New sessions start without it.")
@@ -173,6 +176,8 @@ func noPace(p Profile) string {
 	return notPaced
 }
 
+const singleProfileNote = "Only one profile is saved, so the router cannot switch to another profile. Add another with: ccmorph add <profile>"
+
 func status(stdout, stderr io.Writer) int {
 	c, err := LoadConfig()
 	if err != nil {
@@ -184,6 +189,9 @@ func status(stdout, stderr io.Writer) int {
 		state = "on"
 	}
 	fmt.Fprintf(stdout, "Router %s (%s)\n", state, ConfigPath())
+	if len(profileNames()) == 1 {
+		fmt.Fprintln(stdout, singleProfileNote)
+	}
 	ps, notes := Profiles(c, false, false, nil)
 	now := nowSec()
 	if len(ps) > 0 {
@@ -417,6 +425,7 @@ func task(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 		show(stdout, d, explain, id)
 	}
 	if d.Pick == nil {
+		fmt.Fprintln(stderr, "See: ccmorph help router")
 		return 3
 	}
 	return 0
@@ -430,7 +439,7 @@ func show(w io.Writer, d Decision, explain bool, id string) {
 			fmt.Fprintf(w, "    ccmorph router accept %s pass|fail\n", id)
 		}
 	} else {
-		fmt.Fprintln(w, "no available profile serves this task's family and tier")
+		fmt.Fprintln(w, "No available profile has a model that matches this task.")
 	}
 	for _, n := range d.Notes {
 		fmt.Fprintln(w, "  note: "+n)
@@ -470,6 +479,7 @@ func accept(args []string, stdout, stderr io.Writer) int {
 	}
 	if len(words) != 2 || words[1] != "pass" && words[1] != "fail" {
 		fmt.Fprintln(stderr, "usage: ccmorph router accept ID pass|fail [--by SIGNAL]")
+		fmt.Fprintln(stderr, "ID is the route or run ID. Use pass or fail to record whether the result worked, for example whether tests passed.")
 		return 2
 	}
 	// All three fields every time: a second accept replaces the first whole,
