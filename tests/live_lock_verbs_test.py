@@ -44,6 +44,24 @@ def fresh_state(tmp_path, conf=False):
     return home, state
 
 
+def test_exact_name_mv_is_a_noop_without_taking_a_lock_gh_1248(tmp_path):
+    home, state = fresh_state(tmp_path, conf=True)
+    (state / 'active').write_text('gw\n')
+    (state / 'other.conf').write_text('type=sub\n')
+    before = {p.name: p.read_bytes() for p in state.iterdir() if p.is_file()}
+    result = run(home, state, 'mv gw gw')
+    assert (result.returncode, result.stdout) == (0, "'gw' already has that name; nothing changed\n")
+    assert not (state / '.locks').exists()
+    missing = run(home, state, 'mv missing missing')
+    assert missing.returncode == 1 and "no profile 'missing'" in missing.stderr
+    assert not (state / '.locks').exists()
+    case = run(home, state, 'mv gw GW')
+    assert case.returncode == 1 and 'only by letter case' in case.stderr
+    occupied = run(home, state, 'mv gw other')
+    assert occupied.returncode == 1 and "'other' already exists" in occupied.stderr
+    assert {p.name: p.read_bytes() for p in state.iterdir() if p.is_file()} == before
+
+
 def exclusive_holder(state, name="gw"):
     """Hold the profile's live lock the way a launch's merge does: exclusively,
     past the launch path's wait."""

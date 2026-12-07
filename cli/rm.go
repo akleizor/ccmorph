@@ -337,6 +337,14 @@ func (l *launcher) mv(args []string) int {
 		return l.badName("mv", n)
 	}
 	from, to := args[0], args[1]
+	if from == to {
+		if !l.exists(from) {
+			l.noProfile(from)
+			return 1
+		}
+		fmt.Println("'" + from + "' already has that name; nothing changed")
+		return 0
+	}
 	// A volume that ignores letter case cannot hold both names while the rename
 	// runs, so a case-only rename is refused before any lock or write.
 	if from != to && strings.EqualFold(from, to) {
