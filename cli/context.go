@@ -327,6 +327,10 @@ func (l *launcher) contextEnv(name string, penv []string, explicit, defaultModel
 			l.err("'" + name + "' will not start without its settings policy (" + filepath.Join(l.profileDirs, name, "settings.policy.json") + ")")
 			return nil, false
 		}
+		if rc == 4 {
+			l.err("'" + name + "' will not start on settings that no longer carry this machine's env (" + filepath.Join(l.profileDirs, name, settingscompose.GeneratedFile) + "); regenerate them")
+			return nil, false
+		}
 		l.err("warning: '" + name + "' starts with its previously generated settings")
 	}
 	if os.Getenv("CCMORPH_WITHHOLD_FATAL") == "1" {
@@ -372,7 +376,7 @@ func (l *launcher) prepareAndProject(name string, acwArg, penv []string) int {
 	switch rc {
 	case 0:
 		return 0
-	case 11, 12, 13:
+	case 11, 12, 13, 14:
 		l.err("could not generate settings for '" + name + "'")
 		return rc - 10
 	}

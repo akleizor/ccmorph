@@ -517,5 +517,79 @@ class ConfigurationSaveTest(unittest.TestCase):
                     (Path(one['HOME']) / 'state/profiles/demo/settings.json').read_bytes())
 
 
+    def stale_env_projection(self):
+        """A home whose canonical gained an env key since the settings were last
+        generated, on a projection that now crashes: the fallback's only chance
+        to run is the old file, and #1249 says that file is no longer one."""
+        self.seeded_launch_fixture()
+        (self.home / '.claude/settings.json').write_text(json.dumps({
+            'model': 'canonical',
+            'env': {'CLAUDE_CODE_EFFORT_LEVEL': 'low',
+                    'BASH_DEFAULT_TIMEOUT_MS': '15000'}}))
+        (self.state / 'profiles/demo/settings.profile.json').write_text(
+            json.dumps({'$ccmorphUnset': None}))
+
+    def test_a_stale_env_projection_refuses_both_projection_paths(self):
+        # A projection that failed may fall back to the settings generated last
+        # time only while they still carry the env this machine sets: a
+        # canonical that gained an env key since makes that file stale, and both
+        # paths must carry the helper's status 4 -- the folded store mapping its
+        # 14 back -- naming the key and never its value.
+        self.stale_env_projection()
+        two, _ = self.projection_env('gh433-pair')
+        one, _ = self.projection_env('gh433-folded')
+        pair = self.project('pair', env=two)
+        folded = self.project('one', env=one)
+        self.assertEqual(pair.returncode, 4, pair.stderr)
+        self.assertEqual((folded.returncode, folded.stdout), (4, ''))
+
+        def words(r, h):
+            return [l for l in r.stderr.replace(h, '<home>').splitlines() if 'max depth' not in l]
+        self.assertEqual(words(folded, one['HOME']), words(pair, two['HOME']))
+        self.assertIn("no longer carry this machine's env", pair.stderr)
+        self.assertIn('BASH_DEFAULT_TIMEOUT_MS', pair.stderr)
+        self.assertNotIn('15000', pair.stderr, 'diagnostics name keys, never values')
+        self.assertIn("could not generate settings for 'demo'", pair.stderr)
+        self.assertIn('$ccmorphUnset', pair.stderr)  # the crash itself is still the first sentence
+
+    def test_a_stale_env_projection_refuses_a_real_launch(self):
+        # On the launch itself the stale fallback is a refusal, not the warning
+        # a healthy one gets: rc 1, its own words, and claude never starts.
+        self.stale_env_projection()
+        launch, _ = self.projection_env('gh433-stale-launch')
+        home = Path(launch['HOME'])
+        conf = home / 'state/demo.conf'
+        conf.write_text(''.join(
+            line + '\n' for line in conf.read_text().splitlines()
+            if not line.startswith('base_url=')))
+        (home / 'bin').mkdir()
+        claude = home / 'bin/claude'
+        claude.write_text('#!/bin/sh\n'
+                          'case "$1" in --help) exit 0 ;; esac\n'
+                          'touch "$HOME/claude-started"\n')
+        claude.chmod(0o755)
+        curl = home / 'bin/curl'
+        curl.write_text('#!/bin/sh\nfor a do case "$a" in *http_code*) '
+                        'echo 200; exit 0;; esac; done\nexit 1\n')
+        curl.chmod(0o755)
+        run = subprocess.run(
+            [str(ROOT / "bin/ccmorph"), 'run', 'demo'],
+            env={'HOME': str(home), 'PATH': f'{home}/bin:/usr/bin:/bin',
+                 'LANG': 'C.UTF-8', 'XDG_CONFIG_HOME': str(home / '.config'),
+                 'CCMORPH_STATE_DIR': launch['CCMORPH_STATE_DIR'],
+                 'CCMORPH_LIB_DIR': str(ROOT / "lib"),
+                 'PYTHONDONTWRITEBYTECODE': '1'},
+            stdin=subprocess.DEVNULL, text=True, capture_output=True,
+            timeout=HANG_TIMEOUT)
+        self.assertEqual(run.returncode, 1, run.stdout + run.stderr)
+        self.assertIn('will not start on settings that no longer carry this machine', run.stderr)
+        self.assertNotIn('will not start without its settings policy', run.stderr)
+        self.assertIn('BASH_DEFAULT_TIMEOUT_MS', run.stderr)
+        self.assertFalse((home / 'claude-started').exists(),
+                         'a refused launch must not reach claude')
+        self.assertEqual((home / 'state/profiles/demo/settings.json').read_bytes(),
+                         self.settings.read_bytes(), 'the stale settings are kept, not rewritten')
+
+
 if __name__ == '__main__':
     unittest.main()

@@ -3,7 +3,9 @@
 // layer, and folds Claude Code's own edits back into that layer. See the Python
 // helper for the long-form contract; this port keeps its argv, files and exit
 // codes (0 ok, 1 failed with a safe fallback, 2 usage, 3 refused: the settings
-// generated last time do not carry the linked policy).
+// generated last time do not carry the linked policy, 4 refused: the settings
+// generated last time no longer carry the env this machine sets, so falling
+// back to them would run a session without it (#1249)).
 package settingscompose
 
 import (
@@ -1305,6 +1307,147 @@ func carriesPolicyUnsafe(profileDir string, policy *obj) bool {
 	return held(policy, nil)
 }
 
+// expectedEnv derives, independently of any projection being checked, the env
+// a profile's settings must carry: every env key a lower layer supplies, at
+// the layer's explicit string choice where it spells one and at the inherited
+// value elsewhere; then the launch's own rules — a key the launch owns, maps
+// or strips leaves the expectation, and a mapped key comes back only when the
+// saved projection supplies its value (#1249).
+func expectedEnv(canonical, layer, saved *obj, strip, mapping map[string]bool) *obj {
+	want := ordjson.New()
+	canonEnv, isObj := getPath(canonical, []string{"env"}).(*obj)
+	if !isObj {
+		return want
+	}
+	if layer == nil {
+		layer = ordjson.New()
+	}
+	if saved == nil {
+		saved = ordjson.New()
+	}
+	layerEnv, _ := getPath(layer, []string{"env"}).(*obj)
+	for _, k := range canonEnv.Keys() {
+		if slices.Contains(ownedEnv, k) || strip[k] || mapping[k] {
+			continue
+		}
+		if layerEnv != nil {
+			if v, ok := layerEnv.Get(k); ok {
+				if s, isString := v.(string); isString {
+					want.Set(k, s)
+					continue
+				}
+			}
+		}
+		v, _ := canonEnv.Get(k)
+		want.Set(k, ordjson.Clone(v))
+	}
+	if savedEnv, isObj := getPath(saved, []string{"env"}).(*obj); isObj {
+		for _, k := range savedEnv.Keys() {
+			if !mapping[k] || strip[k] {
+				continue
+			}
+			if v, ok := savedEnv.Get(k); ok {
+				if s, isString := v.(string); isString {
+					want.Set(k, s)
+				}
+			}
+		}
+	}
+	return want
+}
+
+// envGaps lists the keys an expected env requires that a produced one leaves
+// unset or carries at a different value. Extra keys — the profile's own
+// choices, an edit the person made — are not gaps: the invariant is that a
+// base env key is neither silently unset nor silently changed.
+func envGaps(want, got *obj) (missing, changed []string) {
+	for _, k := range want.Keys() {
+		w, _ := want.Get(k)
+		if got == nil {
+			missing = append(missing, k)
+			continue
+		}
+		g, ok := got.Get(k)
+		switch {
+		case !ok:
+			missing = append(missing, k)
+		case !ordjson.Equal(w, g):
+			changed = append(changed, k)
+		}
+	}
+	return missing, changed
+}
+
+// gapList names gap keys in a sentence; the diagnostics of #1249 name keys and
+// files, never values.
+func gapList(missing, changed []string) string {
+	var parts []string
+	if len(missing) > 0 {
+		parts = append(parts, "unset: "+strings.Join(missing, ", "))
+	}
+	if len(changed) > 0 {
+		parts = append(parts, "changed: "+strings.Join(changed, ", "))
+	}
+	return strings.Join(parts, "; ")
+}
+
+// checkEnv is the read-only probe `settings-compose check-env PROFILE_DIR
+// [--canonical FILE] [--generated FILE] [--mapping KEY] [--strip KEY]
+// [--saved JSON]`: it derives the env the projection must carry by key,
+// independently of the projection being checked, and fails when the
+// production dry build — or, when named, the settings on disk — leaves a base
+// env key unset or changed without an explicit override. It reads: no capture
+// or settle, no lock, no write. A missing optional source layer reads as
+// empty; malformed input fails, and a generated file named with --generated
+// must exist. The diagnostics name keys and files, never values (#1249).
+func checkEnv(profileDir, canonicalPath, generatedPath string, saved *obj, strip, mapping map[string]bool, stderr io.Writer) int {
+	var msg string
+	fail := catch(func() {
+		canonical := canonicalFor(profileDir, canonicalPath)
+		layer := load(ProfileLayer(profileDir))
+		want := expectedEnv(canonical, layer, saved, strip, mapping)
+		doc := build(filepath.Base(profileDir), canonical, layer, saved, strip, mapping, nil, "")
+		buildEnv, isObj := getObj(doc, "env").(*obj)
+		if !isObj {
+			buildEnv = nil
+		}
+		if missing, changed := envGaps(want, buildEnv); len(missing)+len(changed) > 0 {
+			msg = fmt.Sprintf("the projection of %s does not carry this machine's env (%s) — a settingscompose bug; report it", profileDir, gapList(missing, changed))
+			return
+		}
+		if generatedPath == "" {
+			return
+		}
+		b, err := readFile(generatedPath)
+		if err != nil {
+			msg = fmt.Sprintf("%s: %s", generatedPath, err.Error())
+			return
+		}
+		v := parse(ordjson.StripBOM(b))
+		doc, ok := v.(*obj)
+		if !ok {
+			msg = fmt.Sprintf("%s: root is not a JSON object", generatedPath)
+			return
+		}
+		genEnv, isObj := getObj(doc, "env").(*obj)
+		if !isObj {
+			genEnv = nil
+		}
+		if missing, changed := envGaps(want, genEnv); len(missing)+len(changed) > 0 {
+			msg = fmt.Sprintf("%s does not carry this machine's env (%s) — rerun the projection: settings-compose materialize %s --canonical %s",
+				generatedPath, gapList(missing, changed), profileDir, canonicalPath)
+		}
+	})
+	if fail != nil {
+		msg = fail.msg
+	}
+	if msg != "" {
+		fmt.Fprintf(stderr, "settings-compose: check-env: %s\n", msg)
+		return 1
+	}
+	return 0
+}
+
 func refuseSymlinks(profileDir string) {
 	for _, name := range []string{GeneratedFile, LayerFile} {
 		if fi, err := os.Lstat(join(profileDir, name)); err == nil && fi.Mode()&os.ModeSymlink != 0 {
@@ -1426,25 +1569,65 @@ func materialize(profileDir, canonicalPath string, saved *obj, strip, mapping ma
 
 // fallbackOrRefuse is the exit code for a projection that failed after saying
 // why. fold just fails; a launch may fall back to the settings generated last
-// time, but only if they already enforce the linked policy.
-func fallbackOrRefuse(command, profileDir string, stderr io.Writer) int {
-	if command != "materialize" {
+// time, but only if they already enforce the linked policy (#940) and still
+// carry this machine's env: an inherited env key the old settings no longer
+// hold is not a stand-in for the projection that would restore it, and
+// starting without it is the silent-drop failure #1249 refuses. The expected
+// env is derived from the readable base and the profile's own env choices —
+// including a valid pending profile override — independently of the old
+// settings, so a projection stale against it cannot certify itself. When the
+// base cannot be read to establish the expectation, the fallback keeps its
+// old behavior; a stale expectation established refuses with 4.
+func fallbackOrRefuse(o *options, stderr io.Writer) int {
+	if o.command != "materialize" {
 		return 1
 	}
+	profileDir := o.profileDir
 	kept := false
 	_ = catch(func() { kept = carriesPolicy(profileDir, readPolicyFn(profileDir)) })
-	if kept {
-		return 1
+	if !kept {
+		fmt.Fprintf(stderr, "settings-compose: %s: the settings generated last time do not carry this policy\n",
+			join(profileDir, policyFile))
+		return 3
 	}
-	fmt.Fprintf(stderr, "settings-compose: %s: the settings generated last time do not carry this policy\n",
-		join(profileDir, policyFile))
-	return 3
+	var msg string
+	_ = catch(func() {
+		canonical := canonicalFor(profileDir, o.canonical)
+		_, current := readCurrent(join(profileDir, GeneratedFile))
+		// Read-only capture: an edit pending in the generated file carries the
+		// same meaning as it would on a successful projection, which folds it
+		// into the layer before building. The failure path settles and saves
+		// nothing.
+		layer := capture(profileDir, current, canonical, profile.SetOf(o.mapping))
+		// The expectation is what this machine sets, never what the launch
+		// renders for itself: a mapped or saved key rides the launch's own
+		// environment even on a fallback, so it is not an inherited env the old
+		// settings are silently dropping.
+		want := expectedEnv(canonical, layer, nil, profile.SetOf(o.strip), profile.SetOf(o.mapping))
+		if want.Len() == 0 {
+			return
+		}
+		var genEnv *obj
+		if current != nil {
+			genEnv, _ = getPath(current, []string{"env"}).(*obj)
+		}
+		if missing, changed := envGaps(want, genEnv); len(missing)+len(changed) > 0 {
+			msg = fmt.Sprintf("%s: the settings generated last time no longer carry this machine's env (%s); rerun the projection: settings-compose materialize %s --canonical %s",
+				join(profileDir, GeneratedFile), gapList(missing, changed), profileDir, o.canonical)
+		}
+	})
+	if msg != "" {
+		fmt.Fprintf(stderr, "settings-compose: %s\n", msg)
+		return 4
+	}
+	return 1
 }
 
 type options struct {
 	command    string
 	profileDir string
 	canonical  string
+	generated  string
 	saved      string
 	strip      []string
 	mapping    []string
@@ -1453,7 +1636,7 @@ type options struct {
 }
 
 func usage(stderr io.Writer, msg string) int {
-	fmt.Fprintln(stderr, "usage: settings-compose [-h] {materialize,fold} ...")
+	fmt.Fprintln(stderr, "usage: settings-compose [-h] {materialize,fold,check-env} ...")
 	fmt.Fprintf(stderr, "settings-compose: error: %s\n", msg)
 	return 2
 }
@@ -1470,8 +1653,10 @@ func parseArgs(args []string) (*options, string) {
 	case "materialize":
 		flags = append(flags, "--saved", "--strip", "--acw")
 	case "fold":
+	case "check-env":
+		flags = append(flags, "--saved", "--strip", "--generated")
 	default:
-		return nil, fmt.Sprintf("argument command: invalid choice: '%s' (choose from 'materialize', 'fold')", o.command)
+		return nil, fmt.Sprintf("argument command: invalid choice: '%s' (choose from 'materialize', 'fold', 'check-env')", o.command)
 	}
 	var positionals []string
 	rest := args[1:]
@@ -1512,6 +1697,8 @@ func parseArgs(args []string) (*options, string) {
 		switch name {
 		case "--canonical":
 			o.canonical = pyPath(val)
+		case "--generated":
+			o.generated = pyPath(val)
 		case "--saved":
 			o.saved = val
 		case "--strip":
@@ -1535,7 +1722,8 @@ func parseArgs(args []string) (*options, string) {
 	return o, ""
 }
 
-// Main runs `settings-compose <materialize|fold> ...` and returns its exit code.
+// Main runs `settings-compose <materialize|fold|check-env> ...` and returns its
+// exit code.
 func Main(args []string, stderr io.Writer) int {
 	return MainWithLive(args, stderr, nil)
 }
@@ -1547,12 +1735,13 @@ func Main(args []string, stderr io.Writer) int {
 func MainWithLive(args []string, stderr io.Writer, live *os.File) int {
 	o, bad := parseArgs(args)
 	if bad == "help" {
-		fmt.Fprintln(stderr, "usage: settings-compose [-h] {materialize,fold} ...")
+		fmt.Fprintln(stderr, "usage: settings-compose [-h] {materialize,fold,check-env} ...")
 		return 0
 	}
 	if bad != "" {
 		return usage(stderr, bad)
 	}
+	code := 0
 	fail := catch(func() {
 		if o.command == "fold" {
 			foldOnly(o.profileDir, o.canonical, profile.SetOf(o.mapping), live, nil)
@@ -1566,19 +1755,23 @@ func MainWithLive(args []string, stderr io.Writer, live *os.File) int {
 		if !ok {
 			valueFail("--saved must be a JSON object")
 		}
+		if o.command == "check-env" {
+			code = checkEnv(o.profileDir, o.canonical, o.generated, saved, profile.SetOf(o.strip), profile.SetOf(o.mapping), stderr)
+			return
+		}
 		if o.acw != nil && *o.acw != "none" && !ordjson.IsDigits(*o.acw) {
 			valueFail("--acw must be a token count or none")
 		}
 		materialize(o.profileDir, o.canonical, saved, profile.SetOf(o.strip), profile.SetOf(o.mapping), o.acw, o.usageHook, live)
 	})
 	if fail == nil {
-		return 0
+		return code
 	}
 	fmt.Fprintf(stderr, "settings-compose: %s\n", fail.msg)
 	if fail.policy {
 		return 3
 	}
-	return fallbackOrRefuse(o.command, o.profileDir, stderr)
+	return fallbackOrRefuse(o, stderr)
 }
 
 // MergedView is what settings.json would hold for these layers, canon first: the

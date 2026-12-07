@@ -335,7 +335,9 @@ Verified **[wire]** against Claude Code 2.1.283 with a recording gateway:
 first folds pending edits — the difference between `settings.json` and the copy last
 written (`cache/settings.base.json`) — into `settings.profile.json`, before any reader
 consults the layer; removing a key that came from canonical settings is recorded as
-a removal. It then writes `settings.json` = canonical + layer + saved defaults, only
+a removal — except an env key, which cannot be removed: a layer may set one, but
+deleting an inherited env key only returns it to inheritance, so no profile change
+can silently strip a machine-wide timeout from a launch (#1249). It then writes `settings.json` = canonical + layer + saved defaults, only
 when that changes, keeping the previous version in `backups/`. Keys ccmorph renders
 from the conf (`model`, `effortLevel`, per-model effort, tier mappings,
 `availableModels`, the advisory hook) are never folded, so an in-session `/model`
@@ -347,7 +349,18 @@ generated file; per-launch state still arrives through the environment. It refus
 (exit 3, and the launch refuses with it) when that file does not already carry the
 profile's linked policy — one that appeared since it was generated, or one that
 cannot be read — because such a fallback would run the session without the sandbox
-the policy configures.
+the policy configures. The same reasoning now gates env (#1249): when canonical
+settings carry env keys the launch inherits, the previous file may stand in for a
+new projection only while it provably carries their current values — a profile's
+explicit override or a pending edit included — and a projection stale against them
+refuses (exit 4, and the launch refuses with it on both projection paths), naming
+the keys and the file to regenerate, never their values. `settings-compose
+check-env PROFILE_DIR [--canonical FILE] [--generated FILE] [--mapping KEY]
+[--strip KEY] [--saved JSON]` asks that question read-only, off the launch path:
+it derives the expected inherited env by key, independently of the projection
+under test, compares it against a dry build and, when named, the settings on disk,
+and exits 1 naming keys and files when a base env key is unset or changed without
+an explicit override.
 
 **Compaction budget.** The profile default model's derived budget is written as the
 native `autoCompactWindow`, so the user's `/autocompact` keeps working. Any other

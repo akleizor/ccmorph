@@ -169,3 +169,172 @@ def test_two_profiles_follow_one_canonical_change_independently(tmp_path):
     put(canonical, {"env": changed})
     assert run(canonical, follower)["env"] == changed, "the unoverridden profile follows the new canonical value"
     assert run(canonical, overrider)["env"] == {**changed, "BASH_MAX_TIMEOUT_MS": "600000"}
+
+
+def check(canonical, profile, *extra, generated=None, saved=None):
+    """Ask the read-only probe whether a projection carries this machine's env."""
+    cmd = [*helper_cmd("settings-compose"), "check-env", str(profile), "--canonical", str(canonical)]
+    if saved is not None:
+        cmd += ["--saved", json.dumps(saved)]
+    cmd += list(extra)
+    if generated is not None:
+        cmd += ["--generated", str(generated)]
+    return subprocess.run(cmd, capture_output=True, text=True, timeout=HANG_TIMEOUT)
+
+
+def snapshot(root: Path) -> dict:
+    return {str(p.relative_to(root)): p.read_bytes() for p in sorted(root.rglob("*")) if p.is_file()}
+
+
+def test_check_env_passes_on_a_healthy_projection_and_writes_nothing(home):
+    canonical, profile = home
+    put(canonical, {"env": BASH})
+    put(profile / "settings.profile.json", {"env": {"BASH_MAX_TIMEOUT_MS": "600000"}})
+    assert run(canonical, profile)["env"] == {**BASH, "BASH_MAX_TIMEOUT_MS": "600000"}
+    doc = get(profile / "settings.json")
+    doc["spinnerTipsEnabled"] = True  # a pending edit a probe must fold into nothing
+    put(profile / "settings.json", doc)
+    before = snapshot(profile)
+    result = check(canonical, profile, generated=profile / "settings.json")
+    assert (result.returncode, result.stderr) == (0, ""), result.stderr
+    assert snapshot(profile) == before, "the probe reads: no fold, no settle, no write"
+
+
+def test_check_env_names_a_stripped_or_changed_env_key_without_its_values(home):
+    canonical, profile = home
+    put(canonical, {"env": BASH})
+    run(canonical, profile)
+    result = check(canonical, profile, generated=profile / "settings.json")
+    assert (result.returncode, result.stderr) == (0, ""), result.stderr  # the projection of the fixed code passes
+    doc = get(profile / "settings.json")
+    del doc["env"]["BASH_DEFAULT_TIMEOUT_MS"]
+    doc["env"]["BASH_MAX_TIMEOUT_MS"] = "3600000"
+    put(profile / "settings.json", doc)
+    result = check(canonical, profile, generated=profile / "settings.json")
+    assert result.returncode == 1
+    assert "unset: BASH_DEFAULT_TIMEOUT_MS" in result.stderr
+    assert "changed: BASH_MAX_TIMEOUT_MS" in result.stderr
+    assert str(profile / "settings.json") in result.stderr
+    assert "materialize" in result.stderr  # the check to rerun
+    assert "15000" not in result.stderr and "3600000" not in result.stderr, "diagnostics name keys, never values"
+
+
+def test_check_env_holds_a_projection_to_the_profiles_explicit_override(home):
+    canonical, profile = home
+    put(canonical, {"env": BASH})
+    put(profile / "settings.profile.json", {"env": {"BASH_MAX_TIMEOUT_MS": "600000"}})
+    run(canonical, profile)
+    doc = get(profile / "settings.json")
+    doc["env"]["BASH_MAX_TIMEOUT_MS"] = "15000"
+    put(profile / "settings.json", doc)
+    result = check(canonical, profile, generated=profile / "settings.json")
+    assert result.returncode == 1
+    assert "changed: BASH_MAX_TIMEOUT_MS" in result.stderr, "the layer's override is what must be carried"
+
+
+def test_check_env_requires_a_mapped_key_only_when_the_saved_projection_supplies_it(home):
+    canonical, profile = home
+    put(canonical, {"env": {**BASH, "CUSTOM": "inherited"}})
+    run(canonical, profile, "--mapping", "CUSTOM")
+    assert "CUSTOM" not in run(canonical, profile, "--mapping", "CUSTOM")["env"]
+    result = check(canonical, profile, "--mapping", "CUSTOM", generated=profile / "settings.json")
+    assert (result.returncode, result.stderr) == (0, ""), result.stderr  # dropping a mapped key is legitimate
+    result = check(canonical, profile, "--mapping", "CUSTOM", saved={"env": {"CUSTOM": "saved"}},
+                   generated=profile / "settings.json")
+    assert result.returncode == 1
+    assert "unset: CUSTOM" in result.stderr
+    assert "saved" not in result.stderr and "inherited" not in result.stderr
+
+
+def test_check_env_honours_the_launchs_stripped_keys(home):
+    canonical, profile = home
+    put(canonical, {"env": {**BASH, "CUSTOM": "inherited"}})
+    run(canonical, profile, "--strip", "CUSTOM")
+    assert "CUSTOM" not in run(canonical, profile, "--strip", "CUSTOM")["env"]
+    result = check(canonical, profile, "--strip", "CUSTOM", generated=profile / "settings.json")
+    assert (result.returncode, result.stderr) == (0, ""), result.stderr  # a stripped key is expected absent
+    result = check(canonical, profile, generated=profile / "settings.json")
+    assert result.returncode == 1
+    assert "unset: CUSTOM" in result.stderr, "undeclared, the projection's omission is the bug"
+    assert "inherited" not in result.stderr
+
+
+def test_check_env_reads_a_missing_layer_as_empty_and_fails_on_malformed_input(home):
+    canonical, profile = home
+    put(canonical, {"env": BASH})
+    result = check(canonical, profile)  # no layer, no generated file named: nothing to fail
+    assert (result.returncode, result.stderr) == (0, ""), result.stderr
+    put(profile / "settings.profile.json", "{not json")
+    assert check(canonical, profile).returncode == 1
+    put(profile / "settings.profile.json", "{}")
+    put(canonical, "{not json")
+    assert check(canonical, profile).returncode == 1
+
+
+def test_check_env_refuses_a_missing_or_malformed_generated_file(home):
+    canonical, profile = home
+    put(canonical, {"env": BASH})
+    run(canonical, profile)
+    result = check(canonical, profile, generated=profile / "gone.json")
+    assert result.returncode == 1 and str(profile / "gone.json") in result.stderr
+    put(profile / "broken.json", "not json")
+    assert check(canonical, profile, generated=profile / "broken.json").returncode == 1
+
+
+def test_check_env_is_a_real_command_and_usage_stays_two(home):
+    canonical, profile = home
+    result = subprocess.run([*helper_cmd("settings-compose"), "check-en", str(profile)],
+                            capture_output=True, text=True, timeout=HANG_TIMEOUT)
+    assert result.returncode == 2  # commands take no abbreviation
+    assert "invalid choice" in result.stderr
+    result = subprocess.run([*helper_cmd("settings-compose"), "check-env", str(profile), "--nope", "x"],
+                            capture_output=True, text=True, timeout=HANG_TIMEOUT)
+    assert result.returncode == 2
+
+
+def fail_home(home, *extra, saved=None):
+    """Run a materialize that fails after its checks, so the run lands on the
+    fallback decision; returns the helper's result."""
+    canonical, profile = home
+    cmd = [*helper_cmd("settings-compose"), "materialize", str(profile),
+           "--canonical", str(canonical), "--saved", json.dumps(saved or {}),
+           "--acw", "bogus", *extra]
+    return subprocess.run(cmd, capture_output=True, text=True, timeout=HANG_TIMEOUT)
+
+
+def test_a_failed_projection_falls_back_on_its_valid_pending_override(home):
+    canonical, profile = home
+    put(canonical, {"env": BASH})
+    put(profile / "settings.profile.json", {"env": {"BASH_DEFAULT_TIMEOUT_MS": "15000"}})
+    run(canonical, profile)
+    doc = get(profile / "settings.json")
+    doc["env"]["BASH_DEFAULT_TIMEOUT_MS"] = "30000"  # the person's edit, pending in the generated file
+    put(profile / "settings.json", doc)
+    before = snapshot(profile)
+    result = fail_home(home)
+    assert (result.returncode, "no longer carry" in result.stderr) == (1, False), result.stderr
+    assert snapshot(profile) == before, "the failure path settles and saves nothing"
+
+
+def test_a_failed_projection_refuses_settings_that_dropped_an_inherited_key(home):
+    canonical, profile = home
+    put(canonical, {"env": BASH})
+    run(canonical, profile)
+    doc = get(profile / "settings.json")
+    del doc["env"]["BASH_DEFAULT_TIMEOUT_MS"]  # the projection no longer carries a key this machine sets
+    put(profile / "settings.json", doc)
+    before = snapshot(profile)
+    result = fail_home(home)
+    assert result.returncode == 4, result.stderr
+    assert "unset: BASH_DEFAULT_TIMEOUT_MS" in result.stderr
+    assert "15000" not in result.stderr, "diagnostics name keys, never values"
+    assert str(profile / "settings.json") in result.stderr
+    assert snapshot(profile) == before, "the refusal rewrites nothing"
+
+
+def test_a_failed_projection_keeps_the_old_fallback_when_no_env_is_inherited(home):
+    canonical, profile = home
+    put(canonical, {"theme": "dark"})
+    run(canonical, profile)
+    result = fail_home(home)
+    assert (result.returncode, "no longer carry" in result.stderr) == (1, False), result.stderr
