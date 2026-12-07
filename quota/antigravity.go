@@ -5,7 +5,10 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"math"
 	"net/http"
+	"sort"
+	"strings"
 
 	"github.com/akleizor/ccmorph/util"
 )
@@ -26,8 +29,18 @@ type antigravityAnswer struct {
 	err    error
 }
 
-// readAntigravity reads one Antigravity (Google AI plan) profile's quota pools.
-func readAntigravity(client *http.Client, name, dir string) Entry {
+// ServedLister answers, for the Antigravity profile name whose auth dir the
+// caller passed as dir, the exact chat ids the same profile's unfiltered
+// `models` verb prints, or the reason no listing came. It is the coverage
+// seam: the bridge listing is the only answer to "which models does this
+// profile actually serve", and the quota reader must not pace a narrower set
+// than it without saying so (#1250).
+type ServedLister func(name, dir string) ([]string, error)
+
+// readAntigravity reads one Antigravity (Google AI plan) profile's quota
+// pools. served is the coverage seam above; nil keeps the pre-#1250 read
+// whole — the pools alone, no per-id inventory.
+func readAntigravity(client *http.Client, name, dir string, served ServedLister) Entry {
 	e := Entry{Profile: name, Kind: "antigravity", Windows: []Window{}}
 	a, err := clipAuthFile(dir, "antigravity")
 	if errors.Is(err, errSignInExpired) {
@@ -47,20 +60,127 @@ func readAntigravity(client *http.Client, name, dir string) Entry {
 	if v, ok := antigravitySummaryVerdict(e, quota); !ok {
 		return v
 	}
+	// The served listing is asked after both endpoints answered: a read the
+	// plan itself refused or degraded never brings up a bridge to list
+	// models it will not report on (#1250).
+	var servedIDs []string
+	var serr error
+	if served != nil {
+		servedIDs, serr = served(name, dir)
+	}
 	models, merr := antigravityModels(list.body)
 	if merr != nil {
 		e.Error = merr.Error()
 		return e
 	}
-	ws, perr := antigravitySummaryReading(quota.body, antigravityCatalogue(models))
+	ws, perr := antigravitySummaryReading(quota.body, antigravityCatalogue(models, servedIDs, dir))
 	if perr != nil {
 		e.Error = perr.Error()
 		return e
 	}
+	if served != nil && serr == nil {
+		servedIDs = sortedUnique(servedIDs)
+	}
+	ws = append(ws, antigravityPerIDWindows(models, servedIDs, ws)...)
+	if served == nil {
+		e.Windows = ws
+		save(name, Reading{Windows: ws, ReadAt: now().Unix()})
+		fresh(&e)
+		return e
+	}
+	if serr != nil || len(servedIDs) == 0 {
+		// The listing failed: the windows the plan answered stand, but no
+		// complete inventory or exemptions are published, and the cache's
+		// last good coverage reading keeps its place.
+		e.Windows = ws
+		e.CoverageError = "coverage unknown: " + coverageFailure(serr)
+		prev, _ := load(name)
+		save(name, Reading{Windows: ws, ServedModels: prev.ServedModels,
+			PacingExemptions: prev.PacingExemptions, ReadAt: now().Unix()})
+		fresh(&e)
+		return e
+	}
 	e.Windows = ws
-	save(name, Reading{Windows: ws, ReadAt: now().Unix()})
+	e.ServedModels = servedIDs
+	e.PacingExemptions = antigravityCoverage(servedIDs, ws)
+	save(name, Reading{Windows: ws, ServedModels: servedIDs,
+		PacingExemptions: e.PacingExemptions, ReadAt: now().Unix()})
 	fresh(&e)
 	return e
+}
+
+// coverageFailure words the listing's own failure for the coverage line; a
+// listing that answered no models is named as such, since an empty serve is
+// not a complete inventory either.
+func coverageFailure(err error) string {
+	if err != nil {
+		return err.Error()
+	}
+	return "the profile's model listing answered no models"
+}
+
+// sortedUnique is the served set as the row publishes it: every exact id once,
+// in order, so the JSON reads identically from run to run.
+func sortedUnique(ids []string) []string {
+	seen := map[string]bool{}
+	var out []string
+	for _, id := range ids {
+		if id != "" && !seen[id] {
+			seen[id] = true
+			out = append(out, id)
+		}
+	}
+	sort.Strings(out)
+	return out
+}
+
+// antigravityPerIDWindows covers the served ids the plan's summary never
+// placed in a pool: the plan's own model list carries a per-id quotaInfo,
+// which #1236 identifies as five-hour data. It becomes a 5h window for that
+// exact id — used = 1 - the reported remaining fraction, the reported reset,
+// and one model in the list — only when the fraction is finite and in [0,1]
+// and the reset parses positive. No weekly window is ever inferred from a
+// reset's distance, and no id borrows another's quota: an id without a valid
+// reading of its own is left to the coverage exemption below.
+// antigravityPerIDWindows covers the served ids no summary window placed in a
+// pool at all. An id the summary placed keeps the pool's own windows: even a
+// pool whose five-hour bucket is missing or nameless is that pool's answer for
+// its members, and a Claude or GPT model never gains a window the plan did
+// not give it. An unplaced id with a valid reading of its own becomes a
+// window naming exactly that id.
+func antigravityPerIDWindows(models map[string]antigravityModel, servedIDs []string, ws []Window) []Window {
+	assigned := map[string]bool{}
+	for _, w := range ws {
+		for _, m := range w.Models {
+			assigned[m] = true
+		}
+	}
+	var out []Window
+	for _, id := range servedIDs {
+		if id == "" || assigned[id] {
+			continue
+		}
+		m, ok := models[id]
+		if !ok || m.QuotaInfo == nil {
+			continue
+		}
+		q := m.QuotaInfo
+		if q.RemainingFraction == nil || math.IsNaN(*q.RemainingFraction) || math.IsInf(*q.RemainingFraction, 0) ||
+			*q.RemainingFraction < 0 || *q.RemainingFraction > 1 {
+			continue
+		}
+		at := epoch(q.ResetTime)
+		if at == nil || *at <= 0 {
+			continue
+		}
+		used := 1 - *q.RemainingFraction
+		label := "5h"
+		if fam, _, _ := strings.Cut(id, "-"); fam != "" {
+			label += " " + fam
+		}
+		out = append(out, Window{ID: "5h", Label: label, Used: &used, ResetsAt: at, Models: []string{id}})
+	}
+	return out
 }
 
 // antigravitySummaryVerdict is the quota summary's own ladder. Its premise —
@@ -104,9 +224,13 @@ func antigravityGet(client *http.Client, a clipAuth, url string) antigravityAnsw
 }
 
 // antigravityModel is one entry of the model list: the name a pool's
-// description spells it by.
+// description spells it by, and the id's own quota reading.
 type antigravityModel struct {
 	DisplayName string `json:"displayName"`
+	QuotaInfo   *struct {
+		RemainingFraction *float64 `json:"remainingFraction"`
+		ResetTime         string   `json:"resetTime"`
+	} `json:"quotaInfo"`
 }
 
 // antigravityModels parses the model list, keyed by the model id routing uses.
@@ -121,12 +245,31 @@ func antigravityModels(body []byte) (map[string]antigravityModel, error) {
 }
 
 // antigravityCatalogue is the model list as the shared pool mapping reads it:
-// ids with the display names a pool's description spells out.
-func antigravityCatalogue(models map[string]antigravityModel) []util.AgyModel {
+// ids with the display names a pool's description spells out. Upstream names
+// stand first; an id the Antigravity bridge itself lists but upstream names
+// without one takes its display_name from the embedded catalogue — the same
+// list the bridge starts on, and only for an auth dir the bridge's own
+// all-Antigravity check passes, so a mixed profile never attributes on a
+// catalogue the bridge was never started with (#1250).
+func antigravityCatalogue(models map[string]antigravityModel, servedIDs []string, dir string) []util.AgyModel {
 	out := make([]util.AgyModel, 0, len(models))
+	named := map[string]bool{}
 	for id, m := range models {
 		if m.DisplayName != "" {
 			out = append(out, util.AgyModel{ID: id, Name: m.DisplayName})
+			named[id] = true
+		}
+	}
+	if !util.AntigravityAuthDir(dir) {
+		return out
+	}
+	for _, id := range servedIDs {
+		if id == "" || named[id] {
+			continue
+		}
+		if name, ok := util.AntigravityCatalogName(id); ok {
+			out = append(out, util.AgyModel{ID: id, Name: name})
+			named[id] = true
 		}
 	}
 	return out

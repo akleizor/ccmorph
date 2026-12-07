@@ -43,7 +43,13 @@ var (
 // "antigravity" (arg is the cliproxyapi auth dir), "agy" (arg is the CLI on
 // PATH) or "gateway" (arg is the base URL, extra is monthly_budget_usd; either
 // may be empty, and a fifth field carries an API key).
-func Main(argv []string, stdin io.Reader, stdout, stderr io.Writer) int {
+//
+// The optional served lister is the Antigravity coverage seam: an Antigravity
+// read asks it which ids the same profile's unfiltered `models` verb prints,
+// so every served id is either paced by a window of its own or explicitly
+// exempt. Callers that have no way to list models omit it, and the read keeps
+// its pre-#1250 shape; only an Antigravity kind ever invokes it.
+func Main(argv []string, stdin io.Reader, stdout, stderr io.Writer, served ...ServedLister) int {
 	jsonOut, color := false, false
 	for _, a := range argv {
 		switch a {
@@ -73,12 +79,16 @@ func Main(argv []string, stdin io.Reader, stdout, stderr io.Writer) int {
 	// Each profile's read waits on its own endpoint or on the receipts, never on
 	// another's, so they run at once and the call takes as long as the slowest.
 	entries := make([]Entry, len(lines))
+	var lister ServedLister
+	if len(served) > 0 {
+		lister = served[0]
+	}
 	var wg sync.WaitGroup
 	for i, f := range lines {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			e := read(client, f[0], f[1], f[2], f[3])
+			e := read(client, f[0], f[1], f[2], f[3], lister)
 			if f[1] == "gateway" {
 				// The endpoint is asked whether it answers healthily, so a dead
 				// gateway's receipts stop answering as a healthy zero (#726) and a
@@ -137,8 +147,9 @@ func Main(argv []string, stdin io.Reader, stdout, stderr io.Writer) int {
 // read dispatches one stdin line. A gateway line's spend is read from the
 // receipts alone; the endpoint is asked only beside that, in Main, and only
 // whether its listing answers healthily (endpointProbe) or what a balance
-// costs (balance.go).
-func read(client *http.Client, name, kind, arg, extra string) Entry {
+// costs (balance.go). served reaches only the Antigravity reader: the
+// coverage seam of readAntigravity.
+func read(client *http.Client, name, kind, arg, extra string, served ServedLister) Entry {
 	switch kind {
 	case "sub":
 		token, plan, err := SubscriptionToken(arg)
@@ -162,7 +173,7 @@ func read(client *http.Client, name, kind, arg, extra string) Entry {
 	case "codex":
 		return readCodex(client, name, arg)
 	case "antigravity":
-		return readAntigravity(client, name, arg)
+		return readAntigravity(client, name, arg, served)
 	case "agy":
 		return readAgy(name, arg)
 	default:

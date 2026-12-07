@@ -125,6 +125,19 @@ func renderEntry(w io.Writer, e Entry, color bool) {
 	for _, win := range e.Windows {
 		emit(w, windowLine(win, e.Spend), color, style)
 	}
+	// The Antigravity coverage lines (#1250): a served model the windows do
+	// not pace names so with its exact id and the reader's reason, and a
+	// coverage read that could not complete says there is no per-id answer
+	// this run. Both are whole — a cut model id leads to no model, and the
+	// id is the point of the line.
+	if e.CoverageError != "" {
+		emitWhole(w, "  "+e.CoverageError, color, style)
+	}
+	for _, id := range e.ServedModels {
+		if reason, ok := e.PacingExemptions[id]; ok {
+			emitWhole(w, "  pacing exempt: "+id+" — "+reason, color, style)
+		}
+	}
 	if e.Spend != nil {
 		// #1033: a zero over a store that does not exist is not a month used
 		// for free. Two lines, the #726 pair's shape: the cause, then the

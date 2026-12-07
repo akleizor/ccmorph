@@ -77,6 +77,11 @@ func stale(name, kind, plan, reason, neverRead string) Entry {
 	if e.Windows == nil {
 		e.Windows = []Window{}
 	}
+	// The last good coverage reading stands in beside the last good windows;
+	// the router marks a verdict carried from here stale, never healthy
+	// (#1250).
+	e.ServedModels = cached.ServedModels
+	e.PacingExemptions = cached.PacingExemptions
 	e.ReadAt = &readAt
 	e.AgeSeconds = &age
 	e.Stale = true

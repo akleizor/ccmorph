@@ -21,6 +21,13 @@ type Reading struct {
 	Plan    string   `json:"plan,omitempty"`
 	Windows []Window `json:"windows"`
 	ReadAt  int64    `json:"read_at"`
+	// ServedModels and PacingExemptions are the Antigravity coverage fields:
+	// the exact ids the profile's own listing printed at this reading, and
+	// the per-id exemptions from local pacing for those the windows do not
+	// cover. Both stand empty until a coverage read completes; a coverage
+	// failure leaves the last good ones standing (#1250).
+	ServedModels     []string          `json:"served_models,omitempty"`
+	PacingExemptions map[string]string `json:"pacing_exemptions,omitempty"`
 }
 
 // Spend is a gateway or budget profile's billed total from its receipts.
@@ -108,4 +115,20 @@ type Entry struct {
 	// a healthy answer, a transport error (the unreachable pair says that) and
 	// a skipped probe.
 	GatewayProbeError *GatewayProbeError `json:"gateway_probe_error,omitempty"`
+	// ServedModels is the sorted deduplicated set of exact chat ids the same
+	// profile's unfiltered `models` verb printed at this reading, and
+	// PacingExemptions names, for each of those ids no usable window covers,
+	// the reason local pacing steps aside. They answer, per id, "paced or
+	// explicitly exempt?" so a served model is never silently unpaced
+	// (#1250). An exemption is ccmorph's reading, not Google's: it never
+	// claims the provider imposes no limit. Both stand empty on every other
+	// kind's row, and on an Antigravity row whose listing could not be read —
+	// that row carries CoverageError instead, and no complete inventory.
+	ServedModels     []string          `json:"served_models,omitempty"`
+	PacingExemptions map[string]string `json:"pacing_exemptions,omitempty"`
+	// CoverageError names a coverage read that could not complete: the
+	// profile's model listing failed or answered none, so no per-id verdict
+	// can be published this run. The windows the plan itself answered stand
+	// beside it; the row is not a complete coverage report.
+	CoverageError string `json:"coverage_error,omitempty"`
 }
