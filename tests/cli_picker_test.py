@@ -9,7 +9,7 @@ list length the picker may change.
 """
 from __future__ import annotations
 
-import fcntl, json, os, pty, re, select, shutil, signal, socket, struct, subprocess, sys, tempfile, termios, time, unittest
+import fcntl, json, os, pty, re, select, shutil, signal, struct, subprocess, sys, tempfile, termios, time, unittest
 from pathlib import Path
 from unittest.mock import patch
 
@@ -1976,13 +1976,11 @@ class PickerTTYTest(unittest.TestCase):
         self.assertNotIn('selection needs a terminal', result.stdout + result.stderr)
         self.assertNotIn(token, result.stdout + result.stderr)
 
-        # An address nobody listens on: bound, never accepted, so whatever this
-        # add probes — including the sizing pass it detaches — can reach no
-        # service of its own.
-        held = socket.socket()
-        held.bind(('127.0.0.1', 0))
-        self.addCleanup(held.close)
-        url = 'http://127.0.0.1:%d' % held.getsockname()[1]
+        # An address nothing can answer: `.invalid` is reserved and never
+        # resolves, so whatever this add probes — including the sizing pass it
+        # detaches — reaches no service of its own, without borrowing a live
+        # port to prove it.
+        url = 'http://ccmorph-add.invalid:8080'
         # The Custom endpoint's number is the one printed above the prompt:
         # after Anthropic and after every preset the core reads from its list.
         presets = [line for line in (ROOT / 'share' / 'provider-presets.tsv')
