@@ -56,6 +56,67 @@ type Profile struct {
 	Reserved         bool
 	Enabled          bool
 	UnavailableUntil float64
+	// Antigravity marks whose quota reading came from the Antigravity reader
+	// — carried beside the class, never as it: a configured api or free class
+	// stays the routing class and only says quota is not being applied.
+	// Served, Exemptions, Coverage and QuotaStale are what the last reading
+	// reported: the unfiltered ids the profile served, the per-id exemptions
+	// from local pacing, a coverage failure, and whether the reading (or the
+	// snapshot holding it) is stale. They feed ModelPacing, never model
+	// selection (#1250).
+	Antigravity  bool
+	Served       []string
+	Exemptions   map[string]string
+	Coverage     string
+	QuotaStale   bool
+}
+
+// Per-model Antigravity verdicts. An exempt or unknown model is never shown
+// as a healthy zero slack: the first is the reader's explicit exemption from
+// local pacing (which never claims the provider imposes no limit), the second
+// has no usable reading to pace on.
+const (
+	QuotaPaced   = "paced"
+	QuotaExempt  = "exempt"
+	QuotaUnknown = "unknown"
+)
+
+// ModelPacing is the one answer `Options` and status share for one model of an
+// Antigravity profile: paced, naming its applicable windows and the tightest
+// slack across them; exempt, naming the reader's reason; or unknown. It
+// consults only the windows the shared quota predicate accepted and the
+// reader's own exemptions — a Claude window never paces a Gemini option, and
+// no verdict is invented here (#1250). The zero value answers for every other
+// profile: this is not how they are paced.
+func ModelPacing(p Profile, model string, now float64) Pacing {
+	if !p.Antigravity {
+		return Pacing{}
+	}
+	m := Pacing{Stale: p.QuotaStale}
+	var names []string
+	for _, w := range p.Windows {
+		if w.Length > 0 && slices.Contains(w.Models, model) && !slices.Contains(names, w.Name) {
+			names = append(names, w.Name)
+		}
+	}
+	if len(names) > 0 {
+		m.Status, m.Windows, m.Slack = QuotaPaced, names, Slack(p, now, model)
+		return m
+	}
+	if reason, ok := p.Exemptions[model]; ok {
+		m.Status, m.Reason = QuotaExempt, reason
+		return m
+	}
+	m.Status = QuotaUnknown
+	switch {
+	case p.Coverage != "":
+		m.Reason = p.Coverage
+	case len(p.Windows) == 0:
+		m.Reason = "no quota reading"
+	default:
+		m.Reason = "no usable quota window names this model and the reader reported no exemption"
+	}
+	return m
 }
 
 // Label is what the router knows of one served model.
@@ -65,6 +126,15 @@ type Label struct {
 	Vision   *bool   `json:"vision,omitempty"`
 	ImageGen bool    `json:"image_gen,omitempty"`
 	Price    float64 `json:"-"` // blended $ per 1M tokens; +Inf when unknown
+}
+
+// Pacing is the per-model Antigravity verdict Options and status share.
+type Pacing struct {
+	Status  string   `json:"status"`            // paced, exempt or unknown
+	Windows []string `json:"windows,omitempty"` // window labels pacing the model
+	Reason  string   `json:"reason,omitempty"`  // the reader's exemption, or why nothing paces
+	Stale   bool     `json:"stale,omitempty"`
+	Slack   float64  `json:"slack"`
 }
 
 type Option struct {
@@ -77,7 +147,13 @@ type Option struct {
 	Slack        float64 `json:"slack"`
 	Rank         int     `json:"rank"`
 	QuotaUnknown bool    `json:"quota_unknown"`
-	Price        float64 `json:"-"`
+	// QuotaStatus, QuotaWindows and QuotaReason carry the per-model Antigravity
+	// verdict on eligible options (#1250); they stay empty for every other
+	// provider, whose windows pace the whole profile as they always have.
+	QuotaStatus  string   `json:"quota_status,omitempty"`
+	QuotaWindows []string `json:"quota_windows,omitempty"`
+	QuotaReason  string   `json:"quota_reason,omitempty"`
+	Price        float64  `json:"-"`
 	// Cold is a route that shares no prompt cache with the caller: another
 	// profile, or a model its profile does not run as one of Claude Code's
 	// aliases. Its first request writes the whole prefix to a cache that
@@ -256,9 +332,17 @@ func Options(t Task, profiles []Profile, labels func(profile, model string) (Lab
 			if price == 0 || math.IsNaN(price) {
 				price = math.Inf(1)
 			}
-			out = append(out, Option{Profile: p.Name, Model: m, Effort: Efforts[t.Tier], Class: p.Class,
+			o := Option{Profile: p.Name, Model: m, Effort: Efforts[t.Tier], Class: p.Class,
 				Family: f, Tier: t.Tier, Slack: Slack(p, now, m), Rank: rank,
-				QuotaUnknown: len(p.Windows) == 0, Price: price})
+				QuotaUnknown: len(p.Windows) == 0, Price: price}
+			// An Antigravity option's unknown-ness is its own: a Claude
+			// window on the profile says nothing about this Gemini id.
+			if p.Antigravity && (p.Class == "subscription" || p.Class == "budget") {
+				mq := ModelPacing(p, m, now)
+				o.QuotaStatus, o.QuotaWindows, o.QuotaReason = mq.Status, mq.Windows, mq.Reason
+				o.QuotaUnknown = mq.Status != QuotaPaced
+			}
+			out = append(out, o)
 		}
 	}
 	return out, dropped, nil

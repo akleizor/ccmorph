@@ -28,6 +28,13 @@ import (
 // which owns how each profile's sign-in reaches the quota reader.
 var QuotaInput func(names []string) string
 
+// QuotaServed is the Antigravity coverage seam of #1250, built by the cli the
+// same way QuotaInput is, so the router's live read and `ccmorph quota`
+// answer the served-listing question from one path. nil leaves the live read
+// without coverage, exactly as a quota run with no bridge access has always
+// had it.
+var QuotaServed quota.ServedLister
+
 const quotaTTL = 300
 
 // subscriptionModels: what a Claude subscription serves through Claude Code's aliases.
@@ -138,7 +145,7 @@ func readQuota(names []string, refresh, cachedOnly bool) map[string]quota.Entry 
 	}
 	if !cachedOnly && (refresh || !have || nowSec()-snap.ReadAt >= quotaTTL) && QuotaInput != nil {
 		var out bytes.Buffer
-		quota.Main([]string{"--json"}, strings.NewReader(QuotaInput(names)), &out, io.Discard)
+		quota.Main([]string{"--json"}, strings.NewReader(QuotaInput(names)), &out, io.Discard, QuotaServed)
 		var got struct{ Profiles []quota.Entry }
 		if json.Unmarshal(out.Bytes(), &got) == nil {
 			snap = snapshot{ReadAt: nowSec(), Entries: got.Profiles}
@@ -146,7 +153,14 @@ func readQuota(names []string, refresh, cachedOnly bool) map[string]quota.Entry 
 		}
 	}
 	byName := map[string]quota.Entry{}
+	// A snapshot past its TTL stands in for routing, but its readings are
+	// stale ones: an Antigravity verdict carried from here is tagged stale,
+	// never shown as a fresh healthy answer (#1250).
+	pastTTL := have && nowSec()-snap.ReadAt >= quotaTTL
 	for _, e := range snap.Entries {
+		if pastTTL {
+			e.Stale = true
+		}
 		byName[e.Profile] = e
 	}
 	return byName
@@ -159,6 +173,13 @@ var windowLength = map[string]float64{"5h": 5 * 3600, "7d": 7 * 86400}
 func windows(e quota.Entry, now float64) []Window {
 	var out []Window
 	for _, w := range e.Windows {
+		// An Antigravity window paces only the ids it names, only once the
+		// shared predicate accepts it: a legacy row's empty model list is
+		// never converted into a wildcard that would pace every model on one
+		// pool (#1250).
+		if e.Kind == "antigravity" && !quota.WindowPacesAny(w) {
+			continue
+		}
 		length := windowLength[w.ID[:min(2, len(w.ID))]]
 		// A window with no share is not a reading to pace on: a budget month
 		// whose cost is unknown carries none (#795).
@@ -219,10 +240,20 @@ func Profiles(c Config, refresh, cachedOnly bool, only []string) ([]Profile, []s
 				p.Models = append(p.Models, m)
 			}
 		}
-		if e, ok := readings[n]; ok && (p.Class == "subscription" || p.Class == "budget") {
-			p.Windows = windows(e, now)
-			if e.Error != "" {
-				notes = append(notes, n+": "+e.Error)
+		if e, ok := readings[n]; ok {
+			// The Antigravity reading carries its kind beside the effective
+			// class, and with it the last observed served ids and exemptions:
+			// a configured class override says quota is not applied, it does
+			// not delete the reading's answer (#1250).
+			if e.Kind == "antigravity" {
+				p.Antigravity, p.Served = true, e.ServedModels
+				p.Exemptions, p.Coverage, p.QuotaStale = e.PacingExemptions, e.CoverageError, e.Stale
+			}
+			if p.Class == "subscription" || p.Class == "budget" {
+				p.Windows = windows(e, now)
+				if e.Error != "" {
+					notes = append(notes, n+": "+e.Error)
+				}
 			}
 		}
 		out = append(out, p)

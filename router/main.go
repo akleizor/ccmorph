@@ -212,6 +212,7 @@ func status(stdout, stderr io.Writer) int {
 			}
 		}
 		fmt.Fprintf(stdout, "  %-12s %-12s %s%s\n", p.Name, p.Class, pace, mark)
+		statusAntigravity(stdout, p, now)
 	}
 	if len(ps) > 0 {
 		statusDecision(stdout, c, ps, now)
@@ -223,6 +224,44 @@ func status(stdout, stderr io.Writer) int {
 		statusLegend(stdout, notPacedRow, awaitingRow)
 	}
 	return 0
+}
+
+// statusAntigravity lists the per-ID quota verdicts for one Antigravity
+// profile (#1250): every id of the last observed unfiltered served inventory
+// — including ids the profile config excludes from routing, which is why the
+// inventory, not the candidate list, leads — and any routing candidate that
+// inventory never listed, as unknown. A configured api or free class says
+// outright that the router is not applying quota here.
+func statusAntigravity(w io.Writer, p Profile, now float64) {
+	if !p.Antigravity {
+		return
+	}
+	if p.Class != "subscription" && p.Class != "budget" {
+		fmt.Fprintf(w, "    quota: configured %s class — the router is not applying Antigravity quota to this profile\n", p.Class)
+		return
+	}
+	if p.Coverage != "" {
+		fmt.Fprintln(w, "    quota coverage: "+p.Coverage)
+	}
+	ids := slices.Clone(p.Served)
+	for _, m := range p.Models {
+		if !slices.Contains(ids, m) {
+			ids = append(ids, m)
+		}
+	}
+	slices.Sort(ids)
+	for _, id := range ids {
+		mq := ModelPacing(p, id, now)
+		stale := ""
+		if mq.Stale {
+			stale = " (stale reading)"
+		}
+		if mq.Status == QuotaPaced {
+			fmt.Fprintf(w, "    %-28s %s %s slack %+.1f%s\n", id, mq.Status, strings.Join(mq.Windows, ","), mq.Slack, stale)
+			continue
+		}
+		fmt.Fprintf(w, "    %-28s %s %s%s\n", id, mq.Status, mq.Reason, stale)
+	}
 }
 
 // statusDecision states the routing order and the first pick the selector makes
@@ -422,9 +461,23 @@ func task(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 	return 0
 }
 
+// slackWords is an option's pace as the dry-run text prints it. An exempt or
+// unknown Antigravity model says which it is with the reader's reason: a bare
+// "slack 0.0" would read as a healthy window that has used everything, which
+// is exactly the lie #1250 is about.
+func slackWords(o Option) string {
+	switch o.QuotaStatus {
+	case QuotaExempt:
+		return "pacing-exempt: " + o.QuotaReason
+	case QuotaUnknown:
+		return "no pacing window: " + o.QuotaReason
+	}
+	return fmt.Sprintf("slack %.1f points", o.Slack)
+}
+
 func show(w io.Writer, d Decision, explain bool, id string) {
 	if p := d.Pick; p != nil {
-		fmt.Fprintf(w, "→ %s · %s · effort %s\n  %s / %s · %s · slack %.1f points\n", p.Profile, p.Model, p.Effort, d.Task.Kind, d.Task.Tier, p.Class, p.Slack)
+		fmt.Fprintf(w, "→ %s · %s · effort %s\n  %s / %s · %s · %s\n", p.Profile, p.Model, p.Effort, d.Task.Kind, d.Task.Tier, p.Class, slackWords(*p))
 		if id != "" {
 			fmt.Fprintf(w, "  reserved as %s; once its effect is known, record it:\n", id)
 			fmt.Fprintf(w, "    ccmorph router accept %s pass|fail\n", id)
@@ -437,7 +490,7 @@ func show(w io.Writer, d Decision, explain bool, id string) {
 	}
 	if explain || d.Pick == nil {
 		for _, o := range d.Shortlist {
-			fmt.Fprintf(w, "  %s · %s · slack %.1f · rank %d\n", o.Profile, o.Model, o.Slack, o.Rank)
+			fmt.Fprintf(w, "  %s · %s · %s · rank %d\n", o.Profile, o.Model, slackWords(o), o.Rank)
 		}
 		for _, r := range d.Dropped[:min(12, len(d.Dropped))] {
 			fmt.Fprintln(w, "  dropped: "+r)
