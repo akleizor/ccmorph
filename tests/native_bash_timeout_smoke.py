@@ -38,6 +38,7 @@ import sys
 import tempfile
 import threading
 import time
+from decimal import Decimal
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
@@ -317,11 +318,13 @@ def verdict(obs, label):
     # The message must name the projected cap, not merely any timeout: a
     # native 18 s timeout still lands under the 20 s wall-clock allowance,
     # yet it proves the settings chose a different timeout than 15 s.
-    stated = re.search(r"timed out after (\d+(?:\.\d+)?)\s*(ms|milliseconds?|seconds?|s\b)", low)
+    stated = re.search(r"timed out after (\d+(?:\.\d+)?)\s*(ms|milliseconds?|seconds?|s)\b", low)
     if stated is None:
         return False, f"{label}: the native timeout names no duration: {obs['text'][:120]}"
-    secs = float(stated[1]) / (1000 if stated[2].startswith("m") else 1)
-    if abs(secs - CAP_S) > 1.0:
+    scale = 1000 if stated[2].startswith("m") else 1
+    amount = Decimal(stated[1])
+    if amount != CAP_S * scale:
+        secs = amount / scale
         return False, (f"{label}: the native timeout was {secs:g} s, not the projected {CAP_S} s "
                        f"— the settings chose something else")
     if START not in obs["text"]:
@@ -330,7 +333,7 @@ def verdict(obs, label):
         return False, f"{label}: the completion marker is present — the command was not capped"
     if obs["interval"] is None or obs["interval"] >= CAP_BOUND_S:
         return False, f"{label}: no capped interval under {CAP_BOUND_S:.0f} s (got {obs['interval']})"
-    return True, (f"{label}: capped at {obs['interval']:.1f} s with a native timeout result "
+    return True, (f"{label}: native timeout stated {CAP_S} s; tool result arrived after {obs['interval']:.1f} s "
                   f"and no completion marker")
 
 
@@ -351,9 +354,12 @@ def selfcheck():
             "bash_offers": 1, "text": f"{START}\nCommand timed out after 15 seconds",
             "is_error": True, "interval": 15.4, "stderr": ""}
     assert verdict(good, "self") [0]
+    assert verdict(dict(good, text=f"{START}\nCommand timed out after 15000ms"), "self")[0]
     for broken, why in ((dict(good, text=f"{START}\n{DONE}"), "completion"),
                         (dict(good, text=f"{START}\nCommand timed out after 18 seconds", interval=18.2),
                          "wrong stated cap"),
+                        (dict(good, text=f"{START}\nCommand timed out after 16 seconds", interval=16.2),
+                         "one second above cap"),
                         (dict(good, text=f"{START}\nCommand timed out"), "unnamed duration"),
                         (dict(good, interval=31.0), "uncapped"),
                         (dict(good, text=None), "missing result"),
