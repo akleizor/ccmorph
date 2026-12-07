@@ -422,13 +422,26 @@ func credentialSpace(s string) bool {
 	return strings.IndexFunc(s, unicode.IsSpace) >= 0
 }
 
+// noInputLeft is what a rejected-then-ended piped credential says when it
+// stops: the stream ending is not an answer, the loop's earlier refusals are
+// not a save, and the reader who has a working pipe needs the retry on the
+// same line as the fact (#1248, finding 11). A terminal's Escape is answered
+// by the cancel line the input already left, and a blank answer is an answer
+// — this line is only reached with no input left at all.
+func noInputLeft(name string) string {
+	return "no input left; no profile was saved — retry: ccmorph add " + name
+}
+
 // askCredential reads one credential at prompt, cleaning paste artifacts and
 // refusing what cannot be cleaned at the prompt itself — never after later
 // questions. An empty answer or EOF cancels the whole add.
-func (l *launcher) askCredential(prompt, what string) (string, bool) {
+func (l *launcher) askCredential(prompt, what, eofNote string) (string, bool) {
 	for {
 		v, rc := uiInput(prompt, true)
 		if rc != 0 {
+			if eofNote != "" && !isTTY(0) {
+				l.err(eofNote)
+			}
 			return "", false
 		}
 		if v = cleanCredential(v); v == "" {
@@ -496,13 +509,15 @@ func (l *launcher) addToken(name string) int {
 	// launch that will spend it — and only Anthropic can judge it: a refusal is
 	// reported and the token asked for again before anything is saved; no
 	// answer is not a verdict, so it is said as not-checked and the add saves.
+	eofNote := ""
 	for {
-		token, ok := l.askCredential("Paste the Claude token (starts with "+"sk-ant-oat01-…"+"), hidden — for "+name+": ", "token")
+		token, ok := l.askCredential("Paste the Claude token (starts with "+"sk-ant-oat01-…"+"), hidden — for "+name+": ", "token", eofNote)
 		if !ok {
 			return 1
 		}
 		if !util.TokenShaped(token) {
 			l.err("that is not a Claude token's shape — copy the whole token again")
+			eofNote = noInputLeft(name)
 			continue
 		}
 		switch code := util.ProbeToken(token); probeVerdict(code) {
@@ -510,6 +525,7 @@ func (l *launcher) addToken(name string) int {
 			fmt.Println(l.dim + "Anthropic accepted the token (HTTP " + code + ")" + l.reset)
 		case probeRejected:
 			l.err("Anthropic rejected the token (HTTP " + code + ") — paste it again")
+			eofNote = noInputLeft(name)
 			continue
 		case probeSilent:
 			fmt.Println(l.dim + "Anthropic did not answer, so the token was not checked" + l.reset)
@@ -729,9 +745,10 @@ func (l *launcher) addAPIKey(name string) int {
 	// discovered at launch. The endpoint was answered once, before the key; a
 	// re-entered key is checked against the same endpoint.
 	var key string
+	eofNote := ""
 	for {
 		var ok bool
-		key, ok = l.askCredential(keyPrompt, "api key")
+		key, ok = l.askCredential(keyPrompt, "api key", eofNote)
 		if !ok {
 			return 1
 		}
@@ -740,6 +757,7 @@ func (l *launcher) addAPIKey(name string) int {
 			return 1
 		}
 		if !l.checkKey(url, key) {
+			eofNote = noInputLeft(name)
 			continue
 		}
 		break

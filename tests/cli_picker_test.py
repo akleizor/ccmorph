@@ -2110,6 +2110,76 @@ class PickerTTYTest(unittest.TestCase):
         self.assertNotIn('selection needs a terminal', result.stdout + result.stderr)
         self.assertNotIn(key, result.stdout + result.stderr)
 
+    # #1248 (finding 11): after a rejected piped key the add looped "paste it
+    # again"; when the stream ended the prompt just dangled and exit 1 said
+    # nothing about input ending or about nothing being saved.
+
+    # Answers 401 exactly for a probe whose curl -K config carries the
+    # canary key, 200 for every other call — the status arrives the way
+    # util.probeListing reads it (the marker curl -w appends), so the refusal
+    # does not depend on how many reachability probes add ran first.
+    CURL_REFUSE_CANARY = """#!/bin/sh
+printf '%s\\n' "$*" >> "$CURL_LOG"
+cfg=""
+[ "${1-}" = -K ] && cfg=$(cat)
+case "$cfg" in
+  *wrongkey*) printf '\\n__CCMORPH_STATUS__401'
+              exit 0 ;;
+esac
+printf '%s\\n' "${MODELS-}"
+printf '\\n__CCMORPH_STATUS__200'
+"""
+
+    def add_env_canary_refusal(self):
+        env = {**self.env(fzf=False), 'NO_COLOR': '1'}
+        (self.tmp / 'bin' / 'curl').write_text(self.CURL_REFUSE_CANARY)
+        (self.tmp / 'bin' / 'curl').chmod(0o755)
+        return env
+
+    def test_add_rejected_key_then_eof_explains_input_ended_gh_1248(self):
+        env = self.add_env_canary_refusal()
+        result = self.add_headless('eofkey', env, input='3\n1\nsk-ant-wrongkey-000\n')
+        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+        self.assertEqual(result.stdout, '', result.stdout)
+        self.assertIn('rejected the API key (HTTP 401) — paste it again', result.stderr)
+        self.assertIn('no input left; no profile was saved — retry: ccmorph add eofkey',
+                      result.stderr, result.stderr)
+        # the sentence lands once, and the rejected key never rides along with it
+        self.assertEqual(result.stderr.count('no input left'), 1, result.stderr)
+        self.assertNotIn('wrongkey', result.stdout + result.stderr)
+        self.assert_no_saved_profile('eofkey')
+
+    def test_add_rejected_key_then_valid_key_saves_and_says_nothing_extra_gh_1248(self):
+        env = self.add_env_canary_refusal()
+        # The second form carries no trailing newline: a pipe that ends on the
+        # credential is an answer, not an ended input.
+        for name, tail in (('retrynl', 'sk-ant-goodkey-111\n'),
+                           ('retrynonl', 'sk-ant-goodkey-222')):
+            with self.subTest(tail=name):
+                result = self.add_headless(name, env,
+                                           input='3\n1\nsk-ant-wrongkey-000\n' + tail)
+                self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                self.assertEqual(self.field(name, 'api_key'), tail.rstrip('\n'))
+                self.assertNotIn('no input left', result.stdout + result.stderr)
+                self.assertNotIn('wrongkey', result.stdout + result.stderr)
+                self.assertNotIn('goodkey', result.stdout + result.stderr)
+
+    def test_add_blank_and_first_menu_eof_keep_their_own_messages_gh_1248(self):
+        # A blank answer is an answer (asked again as ever), and a stream that
+        # ends at the sign-in menu keeps #1246's line — neither prints the
+        # key-loop sentence, and neither saves anything.
+        env = self.add_env_canary_refusal()
+        result = self.add_headless('blankkey', env, input='3\n1\nsk-ant-wrongkey-000\n\n')
+        self.assertIn('empty api key', result.stderr)
+        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+        self.assertNotIn('no input left', result.stdout + result.stderr)
+        self.assert_no_saved_profile('blankkey')
+        result = self.add_headless('menueof', env, stdin=subprocess.DEVNULL)
+        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+        self.assertIn('selection needs a terminal', result.stderr)
+        self.assertNotIn('no input left', result.stdout + result.stderr)
+        self.assert_no_saved_profile('menueof')
+
     def test_add_other_exits_keep_their_messages_gh_1246(self):
         """The new line belongs to EOF at the sign-in menu alone. The ways out
         the menu already names read as they always did — `q` cancels, wrong

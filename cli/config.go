@@ -265,7 +265,7 @@ func (l *launcher) getSet(verb string, args []string) int {
 	// unchecked is a save no listing vouched for, in the sentence that says so
 	// after the save stands; empty when the save was checked or none was asked
 	// for (the saved model kept, a native route, no key to ask with).
-	unchecked := ""
+	unchecked, override := "", ""
 	if key == "model" {
 		// A gateway that answers its listing knows what it serves: an id it does
 		// not serve is saved only when the person confirms it, because the
@@ -287,7 +287,23 @@ func (l *launcher) getSet(verb string, args []string) int {
 				// malformed body) judged nothing: the save proceeds and says so (gh728).
 				if msg, refuse := util.ServedRefusal(listing, value, f["model_map"], name); refuse {
 					l.err(msg)
-					if uiConfirm("save '"+value+"' anyway?") != 0 {
+					// The confirmation names what is in question (#1248, finding 12):
+					// "save 'x' anyway?" read like the ordinary save prompt and never
+					// said the endpoint was the one objecting. A piped No stays a plain
+					// cancel; the stream ending is a different fact — nothing was
+					// answered — and gets the sentence and the pipe-the-answer way out
+					// on one line, the way #1246's add menu does.
+					switch uiConfirm("the endpoint does not list '" + value + "' — save it anyway?") {
+					case 0:
+						override = "saved unlisted model at your confirmation — " + shown + " does not list " + value
+					case 1:
+						l.err("cancelled; model was not changed")
+						return 1
+					default:
+						if !isTTY(0) {
+							l.err("no answer to confirm; model was not changed — confirm in a terminal, " +
+								"or pipe an explicit yes")
+						}
 						return 1
 					}
 				} else if util.ServedByListing(listing, value, f["model_map"]) == util.ServedUnknown {
@@ -323,6 +339,9 @@ func (l *launcher) getSet(verb string, args []string) int {
 	if isTTY(2) {
 		fmt.Fprintf(os.Stderr, "%sSaved%s %s %s = %s%s%s %s(new sessions)%s\n",
 			l.accent, l.reset, name, key, l.bold, value, l.reset, l.dim, l.reset)
+	}
+	if override != "" {
+		say(name + ": " + override)
 	}
 	if unchecked != "" {
 		// The save stands — custom ids stay allowed — but it says what nobody
