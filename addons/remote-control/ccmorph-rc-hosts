@@ -116,6 +116,7 @@ import urllib.request
 from contextlib import redirect_stdout, suppress
 from datetime import datetime
 from pathlib import Path
+from typing import Callable
 
 HERE = Path(__file__).resolve().parent
 # The core that owns the edge rules, found the way this add-on finds every other
@@ -2616,12 +2617,22 @@ def park_idle(folders: list[str], now: float, parked: dict[str, tuple], limit: f
     return out
 
 
+def child_session_ids() -> set[str]:
+    table = process_table()
+    if not table:
+        return set()
+    claude, node = claude_paths(), node_paths()
+    return {sid for row in table
+            if (sid := session_child_id(row, claude, node, getattr(row, "pid", None)))}
+
+
 def recover_processless(folders: list[str], done: dict[tuple[str, int], float],
                         up: set[str],
                         failed: "set[tuple[str, int]] | None" = None,
                         parked: "dict[str, tuple] | None" = None,
                         tries: "dict[tuple[str, int], int] | None" = None,
-                        retry_parks: "dict[str, tuple] | None" = None) -> dict[str, bool]:
+                        retry_parks: "dict[str, tuple] | None" = None,
+                        persist: "Callable[[], None] | None" = None) -> dict[str, bool]:
     """Hand every active, processless session of a repo host back to it.
 
     A phone session must answer whenever it is opened. Its process can end while
@@ -2636,9 +2647,8 @@ def recover_processless(folders: list[str], done: dict[tuple[str, int], float],
     new unarchive: a session that keeps failing to start is retried slowly, never
     in a loop. For an outstanding wake or park, a server connection report only
     proves a start if there is also a local session child. A session the server keeps
-    answering without ever starting (`tries` counts the answered hand-backs that
-    found it processless again, #974) is parked once `REWAKE_TRIES` of them have
-    passed, exactly as an idle one is: no more hand-backs, no more log lines, until
+    answering without ever starting is parked after `REWAKE_TRIES` wake attempts
+    that were answered or interrupted before we could learn the outcome, exactly as an idle one is: no more hand-backs, no more log lines, until
     it gets input, is opened and connects, or is unarchived again (a park belongs to
     the unarchive epoch it was made in); the one park line says why.
 
@@ -2658,6 +2668,8 @@ def recover_processless(folders: list[str], done: dict[tuple[str, int], float],
         failed = set()
     if tries is None:
         tries = {}
+    if persist is None:
+        persist = lambda: None
     sent: dict[str, bool] = {}
     folders = [f for f in folders if f in up]
     if not folders:                       # nothing hosts these sessions yet
@@ -2676,6 +2688,7 @@ def recover_processless(folders: list[str], done: dict[tuple[str, int], float],
         for attempted in old_keys.get(sid, ()):
             if attempted != key:
                 tries.pop(attempted)
+                persist()
         mark = retry_parks.get(sid, parked.get(sid))
         connected = s.get("connection_status") == "connected"
         if connected:
@@ -2683,15 +2696,13 @@ def recover_processless(folders: list[str], done: dict[tuple[str, int], float],
                 parked.pop(sid, None)          # preserve the idle-park policy
                 continue
             if children is None:
-                table = process_table()
-                claude, node = claude_paths(), node_paths()
-                children = {session_child_id(row, claude, node, getattr(row, "pid", None))
-                            for row in table or ()}
+                children = child_session_ids()
             if sid in children:
                 parked.pop(sid, None)
                 retry_parks.pop(sid, None)
                 tries.pop(key, None)            # a real start restores the budget for a later death
                 failed.discard(key)
+                persist()
                 continue
         if mark is not None:
             count, last, epoch = mark
@@ -2701,6 +2712,7 @@ def recover_processless(folders: list[str], done: dict[tuple[str, int], float],
             parked.pop(sid, None)
             retry_parks.pop(sid, None)
             tries.pop(key, None)
+            persist()
             log(f"{folder}: {sid} {'got input' if epoch == key[1] else 'was unarchived again'}; "
                 f"waking it")
         if now - done.get(key, float("-inf")) < REWAKE_AFTER:
@@ -2712,6 +2724,7 @@ def recover_processless(folders: list[str], done: dict[tuple[str, int], float],
                                 key[1])
             tries.pop(key, None)
             sent[sid] = False
+            persist()
             log(f"{folder}: {sid} still had no process after {REWAKE_TRIES} hand-backs; "
                 f"parked until it gets input")
             continue
@@ -2720,27 +2733,39 @@ def recover_processless(folders: list[str], done: dict[tuple[str, int], float],
                 sent[sid] = False
             continue                           # still wait for the server to allow another hand-back
         sent[sid] = False
+        previous_when, previous_count, previous_failed = done.get(key), tries.get(key), key in failed
+        # The server can accept the wake before this process sees the reply. Reserve
+        # the slot before sending; a restart cannot distinguish that from a lost reply.
+        done[key] = now
+        tries[key] = (previous_count or 0) + 1
+        failed.discard(key)
+        persist()
         try:
             api("POST", f"/v1/environments/{s['environment_id']}/bridge/reconnect", token,
                 {"session_id": sid})
-            sent[sid] = True
-            done[key] = now
-            tries[key] = tries.get(key, 0) + 1
-            failed.discard(key)
-            log(f"{folder}: {sid} had no process; handed back to its host")
         except urllib.error.HTTPError as e:
-            # The server answered: any status waits REWAKE_AFTER, 400/404 for good.
-            # An answered error is the same forever loop as an answered 200 (#974),
-            # so it counts toward the park too; only a transient (no answer) does not.
-            done[key] = float("inf") if e.code in (400, 404) else now
             if e.code in (400, 404):
+                done[key] = float("inf")
+                tries.pop(key, None)
+            failed.add(key)
+            persist()
+            log(f"{folder}: {sid} recovery failed: HTTP {e.code}")
+        except TRANSIENT as e:                    # no answer: release the slot and retry next check
+            if previous_when is None:
+                done.pop(key, None)
+            else:
+                done[key] = previous_when
+            if previous_count is None:
                 tries.pop(key, None)
             else:
-                tries[key] = tries.get(key, 0) + 1
-            failed.add(key)
-            log(f"{folder}: {sid} recovery failed: HTTP {e.code}")
-        except TRANSIENT as e:                    # transient: the next check retries
+                tries[key] = previous_count
+            if previous_failed:
+                failed.add(key)
+            persist()
             log(f"{folder}: {sid} recovery failed: {e}")
+        else:
+            sent[sid] = True
+            log(f"{folder}: {sid} had no process; handed back to its host")
     return sent
 
 
@@ -2802,7 +2827,8 @@ BUSY = STATE_ROOT / "profiles" / ".rc-bridge" / "busy.json"
 
 
 def recover_interrupted(folders: list[str], up: set[str],
-                        handed_back: "dict[str, bool] | None" = None) -> None:
+                        handed_back: "dict[str, bool] | None" = None,
+                        reconcile: "Callable[[], None] | None" = None) -> None:
     """Hand back every session whose turn a host restart cut off.
 
     A host that exits takes its sessions' processes with it, and the restarted
@@ -2855,6 +2881,8 @@ def recover_interrupted(folders: list[str], up: set[str],
             except TRANSIENT as e:                # transient: the next check retries
                 new[sid] = "lost"
                 log(f"{folder}: {sid} recovery failed: {e}")
+    if reconcile is not None:
+        reconcile()     # clear proven starts before publishing the new busy snapshot
     if new != state:
         try:
             BUSY.parent.mkdir(parents=True, exist_ok=True)
@@ -3549,6 +3577,21 @@ class Clock:
         self.refresher_started = 0.0   # when the running refresh turn was started
         self.next_login_check = float("-inf")   # no keychain read before this: the token was fresh
 
+    def clear_started_retries(self) -> None:
+        if not (self.hand_back_tries or self.retry_parks):
+            return
+        started = child_session_ids() & (self.retry_parks.keys() | {sid for sid, _ in self.hand_back_tries})
+        if not started:
+            return
+        for key in tuple(self.hand_back_tries):
+            if key[0] in started:
+                del self.hand_back_tries[key]
+        self.hand_back_failed.difference_update({key for key in self.hand_back_failed if key[0] in started})
+        for sid in started:
+            self.parked.pop(sid, None)
+            self.retry_parks.pop(sid, None)
+        self.save_retry_state()
+
     def save_retry_state(self) -> None:
         state = {sid: {"attempt": [epoch, self.recovered[(sid, epoch)], count,
                                    (sid, epoch) in self.hand_back_failed]}
@@ -3578,13 +3621,14 @@ def cycle(hosts: "dict[str, Host]", repos: list[str], now: float, clock: Clock) 
         restart_logged_out(hosts, now)   # a host that cannot log its sessions in: replace it
         up = {h.folder for h in hosts.values() if h.proc and now - h.started >= RECOVER_EVERY}
         handed_back = recover_processless(repos, clock.recovered, up, clock.hand_back_failed,
-                                          clock.parked, clock.hand_back_tries, clock.retry_parks)
+                                          clock.parked, clock.hand_back_tries, clock.retry_parks,
+                                          clock.save_retry_state)
         clock.save_retry_state()
         for sid in clock.retry_parks:
             handed_back.setdefault(sid, False)
         for sid, _ in clock.hand_back_tries:
             handed_back.setdefault(sid, False)
-        recover_interrupted(repos, up, handed_back)
+        recover_interrupted(repos, up, handed_back, clock.clear_started_retries)
     if now - clock.last_idle_check < IDLE_CHECK:
         return False
     for h in hosts.values():

@@ -2698,6 +2698,87 @@ def test_the_issue_974_loop_ends_through_cycle_at_the_real_cadence(tmp_path, mon
         assert len(posts) == before + m.REWAKE_TRIES + 1  # new unarchive, even after restart
 
 
+@pytest.mark.parametrize("crash_at", ["response", "hand-back-log"])
+def test_a_crash_after_an_answered_hand_back_cannot_replenish_the_cap(tmp_path, monkeypatch, crash_at):
+    class Crash(Exception):
+        pass
+
+    m, row, posts, lines, now, tick = _hand_back_crash_fixture(tmp_path, monkeypatch)
+
+    def post(*_):
+        posts.append(now[0])
+        if crash_at == "response":
+            raise Crash             # accepted by the server; caller never sees the response
+
+    def log(line):
+        lines.append(line)
+        if crash_at == "hand-back-log" and "handed back to its host" in line:
+            raise Crash
+
+    monkeypatch.setattr(m, "api", post)
+    monkeypatch.setattr(m, "log", log)
+    for _ in range(m.REWAKE_TRIES):
+        with pytest.raises(Crash):
+            tick(m.Clock())
+        now[0] += m.REWAKE_AFTER
+    tick(m.Clock())
+    assert len(posts) == m.REWAKE_TRIES
+    assert row["id"] in m.Clock().retry_parks
+    tick(m.Clock())
+    assert len(posts) == m.REWAKE_TRIES
+    assert sum("parked" in line for line in lines) == 1
+
+
+def _hand_back_crash_fixture(tmp_path, monkeypatch):
+    m = load()
+    monkeypatch.setattr(m, "BUSY", tmp_path / "busy.json")
+    row = dict(id="cse_fixture", environment_id="env", connection_status="disconnected",
+               worker_status="idle")
+    posts, lines, now = [], [], [1000.0]
+    monkeypatch.setattr(m, "host_sessions", lambda *_: ("fixture", [("/repo", dict(row))]))
+    monkeypatch.setattr(m, "log", lines.append)
+    monkeypatch.setattr(m, "keep_login_fresh", lambda *_: None)
+    monkeypatch.setattr(m, "restart_logged_out", lambda *_: None)
+    monkeypatch.setattr(m, "time", _ScriptedTime(m.time, now, m.time.sleep))
+    monkeypatch.setattr(m, "IDLE_CHECK", float("inf"))
+    monkeypatch.setattr(m, "claude_paths", lambda: ("/x/claude",))
+    monkeypatch.setattr(m, "node_paths", lambda: ())
+    monkeypatch.setattr(m, "process_table", lambda: [
+        "/x/claude --session-id cse_fixture --sdk-url wss://fixture"
+    ] if row["connection_status"] == "connected" else [])
+    hosts = {"/repo": SimpleNamespace(folder="/repo", proc=True, started=0)}
+
+    def tick(clock):
+        clock.last_recover = now[0] - m.RECOVER_EVERY
+        m.cycle(hosts, ["/repo"], now[0], clock)
+
+    return m, row, posts, lines, now, tick
+
+
+def test_a_start_seen_by_interrupted_recovery_clears_the_retry_budget(tmp_path, monkeypatch):
+    m, row, posts, _, now, tick = _hand_back_crash_fixture(tmp_path, monkeypatch)
+
+    def post(*_):
+        posts.append(now[0])
+        if len(posts) == m.REWAKE_TRIES:
+            row.update(connection_status="connected", worker_status="running")
+
+    monkeypatch.setattr(m, "api", post)
+    clock = m.Clock()
+    for _ in range(m.REWAKE_TRIES):
+        tick(clock)
+        now[0] += m.REWAKE_AFTER
+    assert len(posts) == m.REWAKE_TRIES and json.loads(m.BUSY.read_text()) == {row["id"]: "busy"}
+    stored = m.read_retry_state()
+    row.update(connection_status="disconnected", worker_status="idle")
+    clock = m.Clock()
+    for _ in range(2):
+        now[0] += m.RECOVER_EVERY
+        tick(clock)
+    assert len(posts) == m.REWAKE_TRIES + 1, "Interrupted turn did not get its one hand-back"
+    assert row["id"] not in stored
+
+
 def test_an_idle_session_parks_and_wakes_only_on_input(tmp_path, monkeypatch):
     """21 idle phone sessions held 3.2 GB, some 2.5 days old (2026-11-19): an idle
     session's process ends after park_hours and comes back on its next message."""
