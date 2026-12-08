@@ -117,6 +117,36 @@ assert_eq "$(ccmorph get demo model)" configured-model 'configured model'
 assert_eq "$(ccmorph get demo effort)" medium 'configured effort'
 assert_eq "$(<"$SETTINGS")" "$before_settings" 'configure left native settings untouched'
 
+# #1283: headless config welded all four prompts onto one line — counting
+# colons was the only way to see which question a line answered — and it
+# explained the stdin sequence only after an answer ran out. It now says so
+# before the first question, keeps every prompt on its own stderr line, and
+# echoes nothing back: neither the piped credential nor the endpoint's
+# userinfo. An empty answer at the replace question keeps the credential.
+host1283=pipe.example
+u1283=https://user:pass"@""$host1283"
+out1283=$(printf '%s\ny\npipe-secret\npipe-model\nlow\n' "$u1283" | ccmorph config demo 2>&1) || fail "#1283 headless config failed: $out1283"
+assert_eq "${${(f)out1283}[1]}" \
+  'config: one answer per prompt on stdin, one line each; an empty answer keeps the current value' \
+  '#1283 preamble explains the stdin sequence up front'
+for p1283 in 'Endpoint [https://new.example]: ' 'Replace stored credential? [y/N] ' \
+             'Credential (hidden; Enter keeps current): ' 'Default model [configured-model]: ' \
+             'Default effort [medium]: '; do
+  (( $(print -r -- "$out1283" | command grep -c -F -- "$p1283") == 1 )) || \
+    fail "#1283 prompt '$p1283' not printed exactly once (got ${(qqq)out1283})"
+  [[ "$out1283" == *$'\n'"$p1283"$'\n'* ]] || \
+    fail "#1283 prompt '$p1283' is not alone on its line (got ${(qqq)out1283})"
+done
+[[ "$out1283" != *pipe-secret* ]] || fail '#1283 the piped credential came back on screen'
+[[ "$out1283" != *user:pass* ]] || fail '#1283 raw URL userinfo came back on screen'
+grep -q "^base_url=$u1283\$" "$CONF" || fail '#1283 endpoint with userinfo not stored verbatim'
+grep -q '^api_key=pipe-secret' "$CONF" || fail '#1283 replaced credential not stored'
+assert_eq "$(ccmorph get demo model)" pipe-model '#1283 piped model saved'
+assert_eq "$(ccmorph get demo effort)" low '#1283 piped effort saved'
+out1283b=$(printf 'https://keep.example\n\n\n\n' | ccmorph config demo 2>&1) || fail "#1283 keep-answer config failed: $out1283b"
+grep -q '^api_key=pipe-secret' "$CONF" || fail '#1283 an empty keep answer replaced the credential'
+grep -q '^base_url=https://keep.example$' "$CONF" || fail '#1283 the answered endpoint was not saved'
+
 before_conf=$(<"$CONF")
 before_settings=$(<"$SETTINGS")
 if printf 'not-an-endpoint\n' | CCMORPH_CONTEXT_LOCKED=demo ccmorph config demo >/dev/null 2>&1; then fail 'invalid endpoint accepted'; fi

@@ -379,6 +379,12 @@ func (l *launcher) config(args []string) int {
 			}
 			section = s
 		}
+	} else {
+		// #1283: a run whose stdin ends early already says it wanted "one
+		// answer per prompt on stdin" — the run that gets its answers should
+		// say so too, before the first question, not only after the last
+		// answer failed to arrive.
+		say("config: one answer per prompt on stdin, one line each; an empty answer keeps the current value")
 	}
 	if section != "defaults" && typ == "apikey" {
 		shown, _ := nativeBase(endpoint)
@@ -482,8 +488,8 @@ func (l *launcher) promptDefault(slot, name, current, typ, base string, preview 
 		shown = unsavedLabel(slot, typ, base)
 	}
 	if !isTTY(0) {
-		answer, rc := uiInput("Default "+slot+" ["+shown+"]: ", false)
-		if rc != 0 {
+		answer, ok := configPipeLine("Default " + slot + " [" + shown + "]: ")
+		if !ok {
 			return "", false, false
 		}
 		if answer == "" {
@@ -510,10 +516,33 @@ func (l *launcher) configInputEnded() {
 	}
 }
 
+// configPipeLine is one headless config prompt: the question on its own
+// stderr line, answered by one line of stdin, and the answer echoed nowhere —
+// welded prompts made counting colons the only way to know which question a
+// line answered, and a visible echo would put a pasted credential back on the
+// screen (#1283). ok is false when stdin ended before any answer: a last line
+// without its newline is still an answer, as uiInput has always read it.
+func configPipeLine(prompt string) (string, bool) {
+	fmt.Fprintln(os.Stderr, prompt)
+	answer, ok := readLine(os.Stdin)
+	if !ok && answer == "" {
+		return "", false
+	}
+	return strings.TrimSuffix(answer, "\r"), true
+}
+
 // configAsk is one config prompt whose answer a stdin that ended cannot give.
-// A hidden answer's prompt closes its own line; a visible one is closed by
-// uiInput's EOF, so the message always stands alone under the question.
+// A headless answer arrives on its own line (configPipeLine); a terminal's is
+// read with the terminal's editing.
 func (l *launcher) configAsk(prompt string, secret bool) (string, bool) {
+	if !isTTY(0) {
+		answer, ok := configPipeLine(prompt)
+		if !ok {
+			l.configInputEnded()
+			return "", false
+		}
+		return answer, true
+	}
 	answer, rc := uiInput(prompt, secret)
 	if rc != 0 {
 		l.configInputEnded()
@@ -525,8 +554,12 @@ func (l *launcher) configAsk(prompt string, secret bool) (string, bool) {
 // configAskShown is configAsk with a display rule for the answered line: the
 // receipt names the value through shown while the answer returned — and the
 // value saved when the person just presses Enter — stays exactly what was
-// typed (GH-1038).
+// typed (GH-1038). A headless answer echoes nothing at all, so shown belongs
+// to the terminal's receipt only.
 func (l *launcher) configAskShown(prompt string, shown func(string) string) (string, bool) {
+	if !isTTY(0) {
+		return l.configAsk(prompt, false)
+	}
 	answer, rc := uiInputShown(prompt, false, shown)
 	if rc != 0 {
 		l.configInputEnded()
@@ -536,8 +569,21 @@ func (l *launcher) configAskShown(prompt string, shown func(string) string) (str
 }
 
 // configConfirm asks a yes/no question the same way: an unanswered stdin is
-// named, a terminal's cancel is not.
+// named, a terminal's cancel is not. Headless it keeps uiConfirm's reading —
+// y or yes is the only yes, anything else (including an empty line) is no —
+// on its own prompt line.
 func (l *launcher) configConfirm(prompt string) (bool, bool) {
+	if !isTTY(0) {
+		answer, ok := configPipeLine(prompt + " [y/N] ")
+		if !ok {
+			l.configInputEnded()
+			return false, false
+		}
+		if a := strings.ToLower(answer); a == "y" || a == "yes" {
+			return true, true
+		}
+		return false, true
+	}
 	switch uiConfirm(prompt) {
 	case 0:
 		return true, true
