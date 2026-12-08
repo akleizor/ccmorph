@@ -18,6 +18,24 @@ print -r -- '{"schemaVersion":1,"autoCompactAtPercent":80}' > "$TMP/home/.agents
 mkdir -p "$TMP/lib" "$TMP/libexec"
 cp "$ROOT/libexec/ccmorph-core" "$TMP/libexec/"
 export HOME="$TMP/home" CCMORPH_STATE_DIR="$TMP/state" CCMORPH_LIB_DIR="$TMP/lib"
+# Keep setup model checks and the replacement key check off the host network,
+# and keep credentials in the scratch conf rather than the login keychain.
+mkdir -p "$TMP/bin"
+printf '%s\n' '#!/bin/sh' 'exit 1' > "$TMP/bin/security"
+cat > "$TMP/bin/curl" <<'CURL'
+#!/bin/sh
+case "${1-}" in
+  -q) /bin/cat >/dev/null; printf '__CCMORPH_STATUS__200\n' ;;
+  *) exit 22 ;;
+esac
+CURL
+chmod +x "$TMP/bin/security" "$TMP/bin/curl"
+export PATH="$TMP/bin:$PATH"
+
+export HTTPS_PROXY=http://127.0.0.1:1 https_proxy=http://127.0.0.1:1
+export HTTP_PROXY="$HTTPS_PROXY" http_proxy="$HTTPS_PROXY"
+unset NO_PROXY no_proxy
+
 readonly CONF="$TMP/state/demo.conf"
 readonly SETTINGS="$TMP/state/profiles/demo/settings.json"
 print -r -- 'type=apikey
@@ -107,6 +125,8 @@ config_eof_case 'config stdin stops at the model' '\n\n' 'Default model [new-mod
 config_eof_case 'config stdin stops at the effort' '\n\nsome-model\n' 'Default effort [max]: '
 
 output=$(printf 'https://new.example\ny\nnew-secret\nconfigured-model\nmedium\n' | ccmorph config demo 2>&1) || fail "configure failed: $output"
+[[ "$output" == *'https://new.example accepted the API key (HTTP 200)'* ]] ||
+  fail "the replacement key must be checked and reported accepted (got ${(qqq)output})"
 [[ "$output" != *new-secret* ]] || fail 'credential leaked in configure output'
 [[ "$output" != *'needs a terminal'* ]] || fail 'a full set of piped answers claimed a terminal is needed'
 grep -q '^base_url=https://new.example$' "$CONF" || fail 'endpoint not saved'

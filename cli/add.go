@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"net/url"
 	"os"
 	"os/exec"
@@ -739,7 +740,7 @@ func (l *launcher) addAPIKey(name string) int {
 			l.err("apikey values cannot contain CR/LF")
 			return 1
 		}
-		if !l.checkKey(url, key) {
+		if !l.checkKey(url, key, "", os.Stdout) {
 			continue
 		}
 		break
@@ -837,31 +838,40 @@ func shownEndpoint(url string) string {
 // URL can carry a login or a key in its query, and a note that echoes it back
 // is a credential in the output (INTENT promise 5). The key reaches curl
 // through its stdin config, never a command line.
-func (l *launcher) checkKey(url, key string) bool {
+//
+// via is the profile's env.CCMORPH_UPSTREAM_PROXY, the route a config
+// replacement was already serving through; a native endpoint ignores it, as
+// every native route does, and add has no saved route yet so it passes "". A
+// note goes to notice — add's stdout, config's stderr — while a refusal stays
+// an error on stderr, so config's stdout keeps carrying only the save receipt.
+func (l *launcher) checkKey(url, key, via string, notice io.Writer) bool {
 	base, native := nativeBase(url)
+	if native {
+		via = ""
+	}
 	shown := shownEndpoint(url)
 	var headers []string
 	if native {
 		headers = []string{"anthropic-version: 2023-06-01"}
 	}
-	_, code := util.ProbeListing(base, key, headers...)
+	code := util.APIKeyListing(base, key, via, headers...)
 	switch code {
 	case "403", "404", "405":
 		// The listing itself was refused, by rule or by absence: no word
 		// here is a verdict on the key, so the save proceeds unchecked.
-		fmt.Println(l.dim + shown + ": listing not allowed (HTTP " + code + ") — the key was not checked" + l.reset)
+		fmt.Fprintln(notice, l.dim+shown+": listing not allowed (HTTP "+code+") — the key was not checked"+l.reset)
 		return true
 	}
 	switch probeVerdict(code) {
 	case probeAccepted:
-		fmt.Println(l.dim + shown + " accepted the API key (HTTP " + code + ")" + l.reset)
+		fmt.Fprintln(notice, l.dim+shown+" accepted the API key (HTTP "+code+")"+l.reset)
 	case probeRejected:
 		l.err(shown + " rejected the API key (HTTP " + code + ") — paste it again")
 		return false
 	case probeSilent:
-		fmt.Println(l.dim + shown + " did not answer, so the API key was not checked" + l.reset)
+		fmt.Fprintln(notice, l.dim+shown+" did not answer, so the API key was not checked"+l.reset)
 	default:
-		fmt.Println(l.dim + shown + " answered HTTP " + code + ", so the API key was not checked" + l.reset)
+		fmt.Fprintln(notice, l.dim+shown+" answered HTTP "+code+", so the API key was not checked"+l.reset)
 	}
 	return true
 }

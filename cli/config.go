@@ -412,7 +412,15 @@ func (l *launcher) config(args []string) int {
 				return 1
 			}
 			if answer != "" && answer != credential {
-				credential = answer
+				if typ == "apikey" {
+					candidate, ok := l.configReplacementKey(name, endpoint, f, credential, answer)
+					if !ok {
+						return 1
+					}
+					credential = candidate
+				} else {
+					credential = answer
+				}
 				credentialChanged = true
 			}
 		}
@@ -465,6 +473,52 @@ func (l *launcher) config(args []string) int {
 	}
 	fmt.Println("Saved " + name + " (new sessions)")
 	return 0
+}
+
+// configReplacementKey checks a different API key the way add checks one
+// (GH-1267): the configured endpoint is asked its listing before anything is
+// saved, a refusal returns to the hidden key prompt, and an answer that is no
+// verdict on the key is said and saves. stored — the key already in the conf —
+// is what the endpoint refused, so keeping it at the retry is no repair:
+// Enter, EOF or that same key there ends the run with nothing saved. Local
+// validation runs before every request, so a malformed endpoint or a key with
+// whitespace or CR/LF reaches no curl and saves nothing; the shared check
+// names the endpoint redacted and sends the key on curl's stdin only.
+func (l *launcher) configReplacementKey(name, endpoint string, f map[string]string, stored, candidate string) (string, bool) {
+	for {
+		if strings.ContainsAny(candidate, "\r\n") {
+			l.err("credential contains CR/LF")
+			return "", false
+		}
+		prospective := make(map[string]string, len(f)+1)
+		for k, v := range f {
+			prospective[k] = v
+		}
+		prospective["api_key"] = candidate
+		prospective["base_url"] = endpoint
+		if err := profile.Validate(name, prospective); err != nil {
+			l.err(err.Error())
+			return "", false
+		}
+		if !endpointUsable(endpoint) {
+			l.err(endpointRefusal)
+			return "", false
+		}
+		if l.checkKey(endpoint, candidate, f["env.CCMORPH_UPSTREAM_PROXY"], os.Stderr) {
+			return candidate, true
+		}
+		// Only the hidden key prompt reopens: the listing refused this key,
+		// and the staged endpoint plus every later answer stay unanswered.
+		answer, ok := l.configAsk("API key refused; paste it again (hidden; Enter cancels): ", true)
+		if !ok {
+			return "", false
+		}
+		if answer == "" || answer == stored {
+			l.err("the API key was not replaced; nothing saved")
+			return "", false
+		}
+		candidate = answer
+	}
 }
 
 // promptDefault is _ccm_prompt_default: keep the current value by default, and

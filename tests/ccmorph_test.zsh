@@ -10616,8 +10616,10 @@ esac'
   assert_contains "$out" 'Added gw' 'an accepted key must still save the profile' || rc=1
   [[ "$(<"$HOME/.config/ccmorph/gw.conf")" == *'api_key=sk-live-not-real'* ]] \
     || { print -u2 -- 'the saved key must be the re-entered one'; rc=1 }
-  assert_contains "$(cat "$HOME/curl.argv")" 'http://gw.invalid/v1/models?limit=1000' \
+  assert_contains "$(cat "$HOME/curl.argv" "$HOME/curl.stdin")" 'http://gw.invalid/v1/models?limit=1000' \
     'the check must ask the endpoint for its model listing' || rc=1
+  assert_not_contains "$(cat "$HOME/curl.argv")" 'gw.invalid/v1/models' \
+    'a listing URL must travel in curl stdin, never argv' || rc=1
   if [[ -e "$HOME/curl.argv" ]] && grep -q 'anthropic-version' "$HOME/curl.argv"; then
     print -u2 -- 'a gateway check must not send anthropic-version'
     rc=1
@@ -10632,7 +10634,7 @@ esac'
   out=$(print -l apikey custom '' sk-native-not-real | ccmorph add nat 2>&1)
   assert_contains "$out" 'api.anthropic.com accepted the API key (HTTP 200)' \
     'a native key must be checked against api.anthropic.com' || rc=1
-  assert_contains "$(cat "$HOME/curl.argv")" 'https://api.anthropic.com/v1/models?limit=1000' \
+  assert_contains "$(cat "$HOME/curl.argv" "$HOME/curl.stdin")" 'https://api.anthropic.com/v1/models?limit=1000' \
     'the native check must ask Anthropic for its listing' || rc=1
   assert_contains "$(cat "$HOME/curl.argv")" 'anthropic-version: 2023-06-01' \
     'the native check must send the version header, like doctor' || rc=1
@@ -10653,9 +10655,10 @@ esac'
   # each still serves chat. None is a verdict on the key: the line names the
   # refused listing, and the profile saves unchecked (#835).
   for code in 403 404 405; do
-    write_curl_mock "for a do
-  case \"\$a\" in */v1/models*) print -- \"__CCMORPH_STATUS__$code\"; exit 0 ;; esac
-done
+    write_curl_mock "conf=\$(cat)
+case \"\$conf\" in
+  */v1/models*) print -- \"__CCMORPH_STATUS__$code\"; exit 0 ;;
+esac
 print -- '{\"object\":\"list\",\"data\":[]}'; print -- \"__CCMORPH_STATUS__200\""
     out=$(print -l apikey custom "http://gw$code.invalid" sk-list-leg-not-real | ccmorph add "forbid$code" 2>&1)
     assert_contains "$out" "http://gw$code.invalid: listing not allowed (HTTP $code) — the key was not checked" \
@@ -10667,9 +10670,10 @@ print -- '{\"object\":\"list\",\"data\":[]}'; print -- \"__CCMORPH_STATUS__200\"
   # A gateway URL can carry the login password it is served with. The check's
   # note and the save line both name the endpoint, and both name it redacted:
   # the password stays in the request and the profile, never in the output.
-  write_curl_mock 'for a do
-  case "$a" in */v1/models*) print -- "__CCMORPH_STATUS__403"; exit 0 ;; esac
-done
+  write_curl_mock 'conf=$(cat)
+case "$conf" in
+  */v1/models*) print -- "__CCMORPH_STATUS__403"; exit 0 ;;
+esac
 exit 1'
   out=$(print -l apikey custom 'http://user:pw-canary835@gateway.invalid' sk-urlleg-not-real | ccmorph add pwurl 2>/dev/null)
   assert_contains "$out" 'http://gateway.invalid: listing not allowed (HTTP 403) — the key was not checked' \
@@ -10877,6 +10881,533 @@ test_add_wrong_menu_answer_reasks_instead_of_exiting_issue_727() {
     'the unprinted More row must not send a bridged machine to an install step' || rc=1
   assert_contains "$out" 'Added bridged' \
     'the method menu must carry on after the unprinted answer' || rc=1
+  rm -rf "$test_home"
+  return $rc
+}
+
+# A curl stub for the config replacement check: reads the -K stdin config,
+# records each call's argv and stdin separately (with a --- separator), and
+# runs BODY with that config in conf. BODY answers the status marker.
+config_key_curl() {
+  printf '%s\n' '#!/bin/zsh' \
+    'conf=$(cat)' \
+    'print -- call >> "$HOME/curl.calls"' \
+    'for a do printf "%s\n" "$a" >> "$HOME/curl.argv"; done' \
+    'printf -- "---\n" >> "$HOME/curl.argv"' \
+    'printf "%s\n" "$conf" >> "$HOME/curl.stdin"' \
+    'printf -- "---\n" >> "$HOME/curl.stdin"' \
+    "$1" > "$HOME/bin/curl"
+  chmod +x "$HOME/bin/curl"
+}
+
+config_key_reset() { rm -f "$HOME/curl.argv" "$HOME/curl.stdin" "$HOME/curl.calls" "$HOME/curl.env"; }
+
+config_key_calls() {
+  [[ -e "$HOME/curl.calls" ]] || { print -- 0; return 0 }
+  local n
+  n=$(grep -c '^call$' "$HOME/curl.calls") || n=0
+  print -- "$n"
+}
+
+# config_key_no_proxy MESSAGE: the recorded request carries no proxy field.
+# The noproxy exemption field spells a different word and is not this one.
+config_key_no_proxy() {
+  [[ "$(grep -c '^proxy = ' "$HOME/curl.stdin")" == 0 ]] \
+    || { print -u2 -- "$1"; return 1; }
+}
+
+# config_key_profile BASE KEY [TYPE]: the profile config rewrites, plus native
+# settings a save must leave alone when the run aborts.
+config_key_profile() {
+  local base="$1" key="$2" type="${3:-apikey}"
+  local -a lines=("type=$type")
+  [[ -n "$base" ]] && lines+=("base_url=$base")
+  if [[ "$type" == token ]]; then
+    lines+=("token=$key")
+  else
+    lines+=("api_key=$key")
+  fi
+  print -l -- "${lines[@]}" > "$HOME/.config/ccmorph/broken.conf"
+  mkdir -p "$HOME/.config/ccmorph/profiles/broken"
+  print -r -- '{"model":"old-model","effortLevel":"low","other":{"keep":true}}' \
+    > "$HOME/.config/ccmorph/profiles/broken/settings.json"
+}
+
+config_key_unchanged() {
+  command cmp -s "$HOME/.config/ccmorph/broken.conf" "$HOME/before.conf" &&
+    command cmp -s "$HOME/.config/ccmorph/profiles/broken/settings.json" "$HOME/before.settings"
+}
+
+config_key_snapshot() {
+  command cp "$HOME/.config/ccmorph/broken.conf" "$HOME/before.conf"
+  command cp "$HOME/.config/ccmorph/profiles/broken/settings.json" "$HOME/before.settings"
+}
+
+test_config_key_retry_gh_1267() {
+  # GH-1267: the remedy doctor and run name — `ccmorph config <p>` — saved a
+  # replacement API key with no check at all, so the same refusal came back and
+  # nothing said the key had never been tried. config now asks the endpoint the
+  # listing question add asks in the same step: a 401 reopens only the hidden
+  # key prompt, and aborting there saves nothing.
+  local test_home rc=0 out st shaped
+  test_home=$(mktemp -d)
+  setup_home "$test_home"
+  export _CCMORPH_PROFILE_DIRS="$HOME/.config/ccmorph/profiles"
+  source "$CCMORPH_SOURCE"
+  # Every candidate here is refused by the endpoint's own answer, never by a
+  # guess at the key's shape.
+  config_key_curl 'case "$conf" in
+  *"x-api-key: GARBAGE-KEY-not-real"*|*"x-api-key: sk-ant-api03-"*|*"x-api-key: sk-gw-rejected"*|*"x-api-key: sk-refused"*)
+    print -- "__CCMORPH_STATUS__401" ;;
+  *) print -- "__CCMORPH_STATUS__200" ;;
+esac'
+  config_key_profile https://api.anthropic.com old-secret
+  config_key_snapshot
+
+  # The issue's own input: the endpoint answer, the credential confirmation,
+  # the new key, then two lines that must never be asked for — the model and
+  # effort questions follow a verdict, and a refusal has none.
+  out=$(printf '\ny\nGARBAGE-KEY-not-real\n\n\n' | ccmorph config broken 2>&1); st=$?
+  (( st != 0 )) || { print -u2 -- 'a refused replacement key must fail the config run'; rc=1; }
+  assert_contains "$out" 'api.anthropic.com rejected the API key (HTTP 401) — paste it again' \
+    'config must refuse the paste in its own step, like add' || rc=1
+  assert_contains "$out" 'API key refused; paste it again (hidden; Enter cancels): ' \
+    'a refusal must reopen the hidden key prompt' || rc=1
+  assert_contains "$out" 'the API key was not replaced; nothing saved' \
+    'aborting the retry must say nothing was saved' || rc=1
+  assert_not_contains "$out" 'Saved broken' 'a refused replacement must not save' || rc=1
+  assert_not_contains "$out" 'Default model [' \
+    'a refused key must not reach the model question' || rc=1
+  assert_not_contains "$out" 'GARBAGE-KEY-not-real' \
+    'the hidden paste must stay out of the output' || rc=1
+  config_key_unchanged \
+    || { print -u2 -- 'a refused replacement must leave conf and settings byte-identical'; rc=1 }
+  [[ "$(config_key_calls)" == 1 ]] \
+    || { print -u2 -- 'a refused key is one listing request, no retry of its own'; rc=1 }
+  assert_contains "$(<"$HOME/curl.stdin")" 'x-api-key: GARBAGE-KEY-not-real' \
+    'the candidate must travel through curl stdin' || rc=1
+  assert_not_contains "$(<"$HOME/curl.argv")" 'GARBAGE-KEY-not-real' \
+    'the candidate must never appear on curl argv' || rc=1
+
+  # A plausible-shaped fake is refused by the same answer, not by its shape.
+  config_key_reset
+  config_key_profile https://api.anthropic.com old-secret
+  config_key_snapshot
+  shaped=$(printf 'sk-ant-api03-%093d' 0)
+  out=$(printf '\ny\n%s\n\n\n' "$shaped" | ccmorph config broken 2>&1); st=$?
+  (( st != 0 )) || { print -u2 -- 'a plausible-shaped refused key must fail the run'; rc=1; }
+  assert_contains "$out" 'api.anthropic.com rejected the API key (HTTP 401) — paste it again' \
+    'a plausible-shaped fake must be refused by the endpoint answer' || rc=1
+  assert_not_contains "$out" 'Saved broken' 'a plausible-shaped refused key must not save' || rc=1
+  config_key_unchanged \
+    || { print -u2 -- 'the second refusal must leave conf and settings byte-identical'; rc=1 }
+
+  # Real EOF after the refused answer, with a different gateway endpoint
+  # staged: only the hidden prompt reopens, and the staged endpoint is not
+  # committed with the refused key.
+  config_key_reset
+  config_key_profile https://api.anthropic.com old-secret
+  config_key_snapshot
+  out=$(printf 'http://gw.invalid/v1\ny\nsk-gw-rejected\n' | ccmorph config broken 2>&1); st=$?
+  (( st != 0 )) || { print -u2 -- 'EOF at the retry must fail the config run'; rc=1; }
+  assert_contains "$out" 'http://gw.invalid/v1 rejected the API key (HTTP 401) — paste it again' \
+    'the staged gateway must be the endpoint the check asks' || rc=1
+  assert_contains "$out" 'config needs a terminal, or one answer per prompt on stdin; input ended, nothing saved' \
+    "EOF at the retry keeps configAsk's own ending" || rc=1
+  assert_not_contains "$out" 'Saved broken' 'EOF at the retry must not save' || rc=1
+  config_key_unchanged \
+    || { print -u2 -- 'EOF at the retry must leave the old endpoint and key in place'; rc=1 }
+  assert_not_contains "$(<"$HOME/.config/ccmorph/broken.conf")" 'gw.invalid' \
+    'the staged gateway must not be committed on an aborted retry' || rc=1
+
+  # Enter, or the same stored key, at the retry is no repair: nonzero with a
+  # clear nothing-saved line, and the original configuration stays.
+  local replay
+  for replay in '' 'old-secret'; do
+    config_key_reset
+    config_key_profile https://api.anthropic.com old-secret
+    config_key_snapshot
+    out=$(printf 'http://gw.invalid/v1\ny\nsk-refused\n%s\n' "$replay" | ccmorph config broken 2>&1); st=$?
+    (( st != 0 )) || { print -u2 -- 'cancelling the retry must fail the run'; rc=1; }
+    assert_contains "$out" 'the API key was not replaced; nothing saved' \
+      'cancelling the retry must say nothing was saved' || rc=1
+    assert_not_contains "$out" 'Saved broken' 'a cancelled retry must not save' || rc=1
+    config_key_unchanged \
+      || { print -u2 -- 'a cancelled retry must leave conf and settings byte-identical'; rc=1 }
+    [[ "$(config_key_calls)" == 1 ]] \
+      || { print -u2 -- 'a cancelled retry must not ask the endpoint again'; rc=1 }
+  done
+  rm -rf "$test_home"
+  return $rc
+}
+
+test_config_key_accepts_and_saves_gh_1267() {
+  # The other half of GH-1267: a key the endpoint takes is reported as
+  # accepted and the ordinary config transaction saves it. The check is a
+  # metadata listing on the endpoint being configured — never the old
+  # endpoint, the old key, or an inference request.
+  local test_home rc=0 out st stdin_log argv_log
+  test_home=$(mktemp -d)
+  setup_home "$test_home"
+  export _CCMORPH_PROFILE_DIRS="$HOME/.config/ccmorph/profiles"
+  source "$CCMORPH_SOURCE"
+  config_key_curl 'case "$conf" in
+  *sk-rejected*) print -- "__CCMORPH_STATUS__401" ;;
+  *) print -- "{\"object\":\"list\",\"data\":[]}"; print -- "__CCMORPH_STATUS__200" ;;
+esac'
+  # A changed gateway with a /v1 suffix: two calls on the new endpoint, the
+  # refused key then the accepted one, and model/effort answered afterwards.
+  config_key_profile https://old.example old-secret
+  out=$(printf 'http://gw.invalid/v1\ny\nsk-rejected-not-real\nsk-accepted-not-real\nnew-model\nmedium\n' \
+    | ccmorph config broken 2>&1); st=$?
+  (( st == 0 )) || { print -u2 -- "an accepted replacement must save: $out"; rc=1; }
+  assert_contains "$out" 'http://gw.invalid/v1 rejected the API key (HTTP 401) — paste it again' \
+    'the first candidate must be refused by the changed endpoint' || rc=1
+  assert_contains "$out" 'API key refused; paste it again (hidden; Enter cancels): ' \
+    'a refusal must reopen the hidden prompt' || rc=1
+  assert_contains "$out" 'http://gw.invalid/v1 accepted the API key (HTTP 200)' \
+    'the second candidate must be reported as accepted' || rc=1
+  assert_contains "$out" 'Saved broken' 'an accepted replacement must still save the profile' || rc=1
+  # The acceptance notice precedes the save receipt.
+  [[ "$out" == *'http://gw.invalid/v1 accepted the API key (HTTP 200)'*'Saved broken'* ]] \
+    || { print -u2 -- 'the acceptance notice must come before Saved'; rc=1 }
+  [[ "$(<"$HOME/.config/ccmorph/broken.conf")" == *$'base_url=http://gw.invalid/v1\n'* ]] \
+    || { print -u2 -- 'the changed endpoint must be saved'; rc=1 }
+  [[ "$(<"$HOME/.config/ccmorph/broken.conf")" == *$'api_key=sk-accepted-not-real'* ]] \
+    || { print -u2 -- 'the accepted key must be the one saved'; rc=1 }
+  [[ "$(ccmorph get broken api_key)" == sk-accepted-not-real ]] \
+    || { print -u2 -- 'only the accepted key may read back'; rc=1 }
+  [[ "$(ccmorph get broken model)" == new-model ]] \
+    || { print -u2 -- 'the config transaction must still save the answered model'; rc=1 }
+  [[ "$(ccmorph get broken effort)" == medium ]] \
+    || { print -u2 -- 'the config transaction must still save the answered effort'; rc=1 }
+  # Exactly two replacement requests, both to the new endpoint, each with its
+  # own candidate; nothing names the old endpoint or key.
+  [[ "$(config_key_calls)" == 2 ]] \
+    || { print -u2 -- 'a 401 then 2xx is exactly two listing requests'; rc=1 }
+  stdin_log=$(<"$HOME/curl.stdin") argv_log=$(<"$HOME/curl.argv")
+  [[ "$(grep -c 'url = "http://gw.invalid/v1/models?limit=1000"' "$HOME/curl.stdin")" == 2 ]] \
+    || { print -u2 -- 'both checks must ask the new endpoint listing once each'; rc=1 }
+  assert_not_contains "$stdin_log" '/v1/v1/models' 'the /v1 suffix must not double' || rc=1
+  assert_not_contains "$stdin_log" '/messages' 'the check must be a metadata listing, no inference' || rc=1
+  assert_not_contains "$argv_log" '/messages' 'the check must never ask for inference' || rc=1
+  assert_contains "$stdin_log" 'x-api-key: sk-rejected-not-real' \
+    'the first candidate must travel on stdin' || rc=1
+  assert_contains "$stdin_log" 'x-api-key: sk-accepted-not-real' \
+    'the second candidate must travel on stdin' || rc=1
+  [[ "$(grep -c 'x-api-key: sk-rejected-not-real' "$HOME/curl.stdin")" == 1 ]] \
+    || { print -u2 -- 'the refused key must be sent once, not again'; rc=1 }
+  [[ "$(grep -c 'x-api-key: sk-accepted-not-real' "$HOME/curl.stdin")" == 1 ]] \
+    || { print -u2 -- 'the accepted key must be sent once'; rc=1 }
+  assert_not_contains "$stdin_log" 'old-secret' 'the stored key must never be sent' || rc=1
+  assert_not_contains "$argv_log" 'old.example' 'the old endpoint must never be asked' || rc=1
+  assert_not_contains "$stdin_log" 'old.example' 'the old endpoint must never be asked' || rc=1
+  assert_not_contains "$stdin_log$argv_log" 'anthropic-version' 'a gateway check sends no version header' || rc=1
+  assert_not_contains "$argv_log" 'sk-rejected-not-real' 'a key must never appear on curl argv' || rc=1
+  assert_not_contains "$argv_log" 'sk-accepted-not-real' 'a key must never appear on curl argv' || rc=1
+  # The wizard's transport: curlrc disabled, globbing off, the probe's bounds,
+  # and no URL on argv (the listing query lives in curl's stdin config).
+  [[ "$(printf '%s\n' "$argv_log" | head -n 3 | tr '\n' ' ')" == '-q -K - ' ]] \
+    || { print -u2 -- 'the check must lead with -q -K -'; rc=1 }
+  assert_contains "$argv_log" $'--globoff' 'URL globbing must be off' || rc=1
+  assert_not_contains "$argv_log" 'gw.invalid' 'the listing URL must not reach argv' || rc=1
+  assert_contains "$argv_log" $'--connect-timeout\n2' 'the connect bound must be two seconds' || rc=1
+  assert_contains "$argv_log" $'--max-time\n5' 'the whole bound must be five seconds' || rc=1
+  local flag
+  for flag in -L --location --location-trusted -X --request -d --data --data-raw; do
+    if grep -Fxq -- "$flag" "$HOME/curl.argv"; then
+      print -u2 -- "a bounded listing GET must not use $flag"
+      rc=1
+    fi
+  done
+
+  # The implicit and explicit native endpoint both send the version header,
+  # and neither sends a proxy route or asks a gateway.
+  local base
+  for base in '' 'https://api.anthropic.com'; do
+    config_key_reset
+    config_key_profile "$base" old-secret
+    print -r -- 'env.CCMORPH_UPSTREAM_PROXY=http://proxy.invalid:3128' >> "$HOME/.config/ccmorph/broken.conf"
+    out=$(printf '\ny\nsk-native-new\nnative-model\nlow\n' | ccmorph config broken 2>&1); st=$?
+    (( st == 0 )) || { print -u2 -- "a native replacement must save (base '$base'): $out"; rc=1; }
+    assert_contains "$out" 'api.anthropic.com accepted the API key (HTTP 200)' \
+      'the native endpoint must be checked and accepted' || rc=1
+    assert_contains "$(<"$HOME/curl.argv")" 'anthropic-version: 2023-06-01' \
+      'a native check must send the version header, like doctor' || rc=1
+    assert_contains "$(<"$HOME/curl.stdin")" 'https://api.anthropic.com/v1/models?limit=1000' \
+      'the native check must ask Anthropic for its listing' || rc=1
+    config_key_no_proxy \
+      'a native endpoint ignores the profile proxy knob' || rc=1
+  done
+  rm -rf "$test_home"
+  return $rc
+}
+
+test_config_key_unchecked_gh_1267() {
+  # When the listing cannot judge the key, config says so in add's own words
+  # and still lets the normal transaction save: an endpoint that answered
+  # without a verdict is never claimed to have accepted or refused the key.
+  local test_home rc=0 out st
+  test_home=$(mktemp -d)
+  setup_home "$test_home"
+  export _CCMORPH_PROFILE_DIRS="$HOME/.config/ccmorph/profiles"
+  source "$CCMORPH_SOURCE"
+  local label notice base body i
+  local -a labels=(
+    silent timeout native-403 gateway-403 gateway-404 gateway-405 gateway-500
+  )
+  local -a bases=(
+    '' '' https://api.anthropic.com http://gw403.invalid
+    http://gw404.invalid http://gw405.invalid http://gw500.invalid
+  )
+  local -a bodies=(
+    'exit 1'
+    'exit 28'
+    'print -- "__CCMORPH_STATUS__403"'
+    'print -- "__CCMORPH_STATUS__403"'
+    'print -- "__CCMORPH_STATUS__404"'
+    'print -- "__CCMORPH_STATUS__405"'
+    'print -- "__CCMORPH_STATUS__500"'
+  )
+  local -a notices=(
+    'api.anthropic.com did not answer, so the API key was not checked'
+    'api.anthropic.com did not answer, so the API key was not checked'
+    'api.anthropic.com: listing not allowed (HTTP 403) — the key was not checked'
+    'http://gw403.invalid: listing not allowed (HTTP 403) — the key was not checked'
+    'http://gw404.invalid: listing not allowed (HTTP 404) — the key was not checked'
+    'http://gw405.invalid: listing not allowed (HTTP 405) — the key was not checked'
+    'http://gw500.invalid answered HTTP 500, so the API key was not checked'
+  )
+  for i in {1..${#labels}}; do
+    label=${labels[i]} base=${bases[i]} body=${bodies[i]} notice=${notices[i]}
+    config_key_reset
+    config_key_profile "$base" old-secret
+    config_key_curl "$body"
+    out=$(printf '\ny\nsk-unchecked-not-real\nunchecked-model\nlow\n' | ccmorph config broken 2>&1); st=$?
+    (( st == 0 )) || { print -u2 -- "$label: an unjudged key must still save: $out"; rc=1; }
+    assert_contains "$out" "$notice" "$label: the not-checked notice must be said" || rc=1
+    assert_not_contains "$out" 'accepted the API key' "$label: no acceptance may be claimed" || rc=1
+    assert_not_contains "$out" 'rejected the API key' "$label: no refusal may be claimed" || rc=1
+    [[ "$out" == *"$notice"*'Saved broken'* ]] \
+      || { print -u2 -- "$label: the notice must come before Saved"; rc=1 }
+    [[ "$(<"$HOME/.config/ccmorph/broken.conf")" == *$'api_key=sk-unchecked-not-real'* ]] \
+      || { print -u2 -- "$label: the entered key must persist"; rc=1 }
+  done
+  rm -rf "$test_home"
+  return $rc
+}
+
+test_config_key_not_probed_gh_1267() {
+  # The replacement check belongs to a different, nonempty API key. Keeping
+  # the key, editing only the endpoint, declining replacement, or editing a
+  # token sends no new credential and asks no listing.
+  local test_home rc=0 out st
+  test_home=$(mktemp -d)
+  setup_home "$test_home"
+  export _CCMORPH_PROFILE_DIRS="$HOME/.config/ccmorph/profiles"
+  source "$CCMORPH_SOURCE"
+  config_key_curl 'print -- "__CCMORPH_STATUS__200"'
+  # Declining the replacement is no new credential.
+  config_key_reset
+  config_key_profile https://old.example old-secret
+  out=$(printf '\nn\nkeep-model\nlow\n' | ccmorph config broken 2>&1); st=$?
+  (( st == 0 )) || { print -u2 -- "declining replacement must still save: $out"; rc=1; }
+  [[ "$(config_key_calls)" == 0 ]] || { print -u2 -- 'declining replacement must send no probe'; rc=1; }
+  assert_not_contains "$out" 'accepted the API key' 'declining replacement must claim no check' || rc=1
+  [[ "$(<"$HOME/.config/ccmorph/broken.conf")" == *$'api_key=old-secret'* ]] \
+    || { print -u2 -- 'declining replacement must keep the stored key'; rc=1 }
+  # Enter at the first key prompt keeps the current key.
+  config_key_reset
+  config_key_profile https://old.example old-secret
+  out=$(printf '\ny\n\nkeep-model\nlow\n' | ccmorph config broken 2>&1); st=$?
+  (( st == 0 )) || { print -u2 -- "Enter at the key prompt must still save: $out"; rc=1; }
+  [[ "$(config_key_calls)" == 0 ]] || { print -u2 -- 'Enter at the key prompt must send no probe'; rc=1; }
+  [[ "$(<"$HOME/.config/ccmorph/broken.conf")" == *$'api_key=old-secret'* ]] \
+    || { print -u2 -- 'Enter must keep the stored key'; rc=1 }
+  # Typing the stored key back is not a replacement either.
+  config_key_reset
+  config_key_profile https://old.example old-secret
+  out=$(printf '\ny\nold-secret\nkeep-model\nlow\n' | ccmorph config broken 2>&1); st=$?
+  (( st == 0 )) || { print -u2 -- "re-entering the stored key must still save: $out"; rc=1; }
+  [[ "$(config_key_calls)" == 0 ]] || { print -u2 -- 'the unchanged key must send no probe'; rc=1; }
+  [[ "$(<"$HOME/.config/ccmorph/broken.conf")" == *$'api_key=old-secret'* ]] \
+    || { print -u2 -- 'the unchanged key must stay stored'; rc=1 }
+  # An endpoint-only edit keeps the stored key and probes nothing.
+  config_key_reset
+  config_key_profile https://old.example old-secret
+  out=$(printf 'https://new.example\ny\n\nkeep-model\nlow\n' | ccmorph config broken 2>&1); st=$?
+  (( st == 0 )) || { print -u2 -- "an endpoint-only edit must still save: $out"; rc=1; }
+  [[ "$(config_key_calls)" == 0 ]] || { print -u2 -- 'an endpoint-only edit must send no probe'; rc=1; }
+  [[ "$(<"$HOME/.config/ccmorph/broken.conf")" == *$'base_url=https://new.example\n'* ]] \
+    || { print -u2 -- 'an endpoint-only edit must save the endpoint'; rc=1 }
+  [[ "$(<"$HOME/.config/ccmorph/broken.conf")" == *$'api_key=old-secret'* ]] \
+    || { print -u2 -- 'an endpoint-only edit must keep the stored key'; rc=1 }
+  # A token profile keeps its prior behavior: no probe, no new notice.
+  config_key_reset
+  config_key_profile '' old-token token
+  out=$(printf 'y\nnew-token\nkeep-model\nlow\n' | ccmorph config broken 2>&1); st=$?
+  (( st == 0 )) || { print -u2 -- "a token edit must still save: $out"; rc=1; }
+  [[ "$(config_key_calls)" == 0 ]] || { print -u2 -- 'a token edit must send no API-key probe'; rc=1; }
+  [[ "$(<"$HOME/.config/ccmorph/broken.conf")" == *$'token=new-token\n'* ]] \
+    || { print -u2 -- 'a token edit must still save the new token'; rc=1 }
+  rm -rf "$test_home"
+  return $rc
+}
+
+test_config_key_route_gh_1267() {
+  # The check takes the route the saved profile names: a usable
+  # env.CCMORPH_UPSTREAM_PROXY is curl's proxy on stdin unless NO_PROXY or
+  # loopback exempts the endpoint; with no usable knob curl's ambient
+  # resolution stands. A shell-exported CCMORPH_UPSTREAM_PROXY is never the
+  # profile's knob. Credentials sent that way stay out of argv and output.
+  local test_home rc=0 out st stdin cfg knob var
+  test_home=$(mktemp -d)
+  setup_home "$test_home"
+  export _CCMORPH_PROFILE_DIRS="$HOME/.config/ccmorph/profiles"
+  source "$CCMORPH_SOURCE"
+  local urlcanary=url-canary-1267 proxycanary=proxy-canary-1267 keycanary=sk-key-canary-1267
+  local ambientcanary=ambient-canary-1267
+  export HTTP_PROXY="http://ambient-user:${ambientcanary}@ambient.invalid:8080"
+  export http_proxy="$HTTP_PROXY" HTTPS_PROXY="$HTTP_PROXY" https_proxy="$HTTP_PROXY"
+  config_key_curl 'print -r -- "HTTPS_PROXY=${HTTPS_PROXY-}" >> "$HOME/curl.env"
+print -r -- "CCMORPH_UPSTREAM_PROXY=${CCMORPH_UPSTREAM_PROXY-}" >> "$HOME/curl.env"
+print -ru2 -- "stderr-canary-1267"
+print -- "__CCMORPH_STATUS__200"'
+  # A saved proxy and a credential-bearing endpoint: each secret travels only
+  # in its own curl stdin field.
+  config_key_reset
+  # The resolver gives uppercase precedence, even though curl may prefer
+  # the lowercase match if left to make a second exemption decision.
+  export NO_PROXY=other.invalid no_proxy=gateway.invalid
+  printf '%s\n' \
+    'type=apikey' \
+    'api_key=old-secret' \
+    "base_url=http://user:${urlcanary}@gateway.invalid/v1" \
+    "env.CCMORPH_UPSTREAM_PROXY=http://proxy-user:${proxycanary}@proxy.invalid:3128" \
+    > "$HOME/.config/ccmorph/broken.conf"
+  mkdir -p "$HOME/.config/ccmorph/profiles/broken"
+  print -r -- '{"model":"old-model","effortLevel":"low"}' > "$HOME/.config/ccmorph/profiles/broken/settings.json"
+  out=$(printf '\ny\n%s\nroute-model\nlow\n' "$keycanary" | ccmorph config broken 2>&1); st=$?
+  (( st == 0 )) || { print -u2 -- "a saved-proxy check must save: $out"; rc=1; }
+  stdin=$(<"$HOME/curl.stdin")
+  assert_contains "$stdin" "proxy = \"http://proxy-user:${proxycanary}@proxy.invalid:3128\"" \
+    'the saved proxy must be the route, on stdin' || rc=1
+  assert_contains "$stdin" 'noproxy = ""' \
+    'curl must not override the resolver with the conflicting lowercase exemption' || rc=1
+  unset NO_PROXY no_proxy
+  assert_contains "$stdin" "url = \"http://user:${urlcanary}@gateway.invalid/v1/models?limit=1000\"" \
+    'the credential-bearing listing URL must travel on stdin' || rc=1
+  assert_contains "$stdin" "x-api-key: $keycanary" 'the candidate must travel on stdin' || rc=1
+  assert_not_contains "$(grep '^header = ' "$HOME/curl.stdin")" "$urlcanary" \
+    'the endpoint credential must not be a header' || rc=1
+  assert_not_contains "$(grep '^header = ' "$HOME/curl.stdin")" "$proxycanary" \
+    'the proxy credential must not be a header' || rc=1
+  assert_not_contains "$(<"$HOME/curl.argv")" "$urlcanary" 'the URL credential must never reach argv' || rc=1
+  assert_not_contains "$(<"$HOME/curl.argv")" "$proxycanary" 'the proxy credential must never reach argv' || rc=1
+  assert_not_contains "$(<"$HOME/curl.argv")" "$keycanary" 'the key must never reach argv' || rc=1
+  assert_not_contains "$out" "$urlcanary" 'the URL credential must never reach output' || rc=1
+  assert_not_contains "$out" "$proxycanary" 'the proxy credential must never reach output' || rc=1
+  assert_not_contains "$out" "$keycanary" 'the key must never reach output' || rc=1
+  assert_not_contains "$out" 'stderr-canary-1267' "curl's own complaint must never reach output" || rc=1
+  assert_contains "$(<"$HOME/curl.env")" "HTTPS_PROXY=http://ambient-user:${ambientcanary}@ambient.invalid:8080" \
+    'the ambient proxy environment still reaches curl, unused' || rc=1
+
+  # No saved knob: curl's ambient resolution stands, and a shell-exported
+  # knob is not the profile's.
+  config_key_reset
+  export CCMORPH_UPSTREAM_PROXY='http://shell-canary-1267.invalid:9999'
+  config_key_profile http://gw.invalid old-secret
+  out=$(printf '\ny\nsk-ambient-new\nambient-model\nlow\n' | ccmorph config broken 2>&1); st=$?
+  (( st == 0 )) || { print -u2 -- "an ambient-route check must save: $out"; rc=1; }
+  config_key_no_proxy \
+    'without a saved knob curl resolves the ambient route' || rc=1
+  assert_not_contains "$(<"$HOME/curl.stdin")" 'shell-canary-1267' \
+    'a shell-exported CCMORPH_UPSTREAM_PROXY is not the profile knob' || rc=1
+  assert_not_contains "$out" 'shell-canary-1267' 'the shell knob must not reach output' || rc=1
+  unset CCMORPH_UPSTREAM_PROXY
+
+  # An unusable saved knob leaves the same ambient resolution.
+  for knob in 'not a proxy' 'http://:3128'; do
+    config_key_reset
+    config_key_profile http://gw.invalid old-secret
+    print -r -- "env.CCMORPH_UPSTREAM_PROXY=$knob" >> "$HOME/.config/ccmorph/broken.conf"
+    out=$(printf '\ny\nsk-knob-new\nknob-model\nlow\n' | ccmorph config broken 2>&1); st=$?
+    (( st == 0 )) || { print -u2 -- "an unusable knob must still save: $out"; rc=1; }
+    config_key_no_proxy \
+      'an unusable saved knob leaves the ambient resolution' || rc=1
+  done
+
+  # NO_PROXY (either spelling) and loopback exempt the endpoint from the
+  # saved proxy; the request stays direct.
+  for var in NO_PROXY no_proxy; do
+    config_key_reset
+    config_key_profile http://gw.invalid old-secret
+    print -r -- 'env.CCMORPH_UPSTREAM_PROXY=http://proxy.invalid:3128' \
+      >> "$HOME/.config/ccmorph/broken.conf"
+    export "$var=gw.invalid"
+    out=$(printf '\ny\nsk-exempt-new\nmodel\nlow\n' | ccmorph config broken 2>&1); st=$?
+    (( st == 0 )) || { print -u2 -- "$var exemption must still save: $out"; rc=1; }
+    assert_contains "$(<"$HOME/curl.stdin")" 'noproxy = "*"' \
+      "$var must exempt the saved proxy" || rc=1
+    config_key_no_proxy \
+      "$var must leave no proxy field" || rc=1
+    unset "$var"
+  done
+  config_key_reset
+  config_key_profile http://127.0.0.1:8080 old-secret
+  print -r -- 'env.CCMORPH_UPSTREAM_PROXY=http://proxy.invalid:3128' \
+    >> "$HOME/.config/ccmorph/broken.conf"
+  out=$(printf '\ny\nsk-loopback-new\nmodel\nlow\n' | ccmorph config broken 2>&1); st=$?
+  (( st == 0 )) || { print -u2 -- "a loopback endpoint must still save: $out"; rc=1; }
+  assert_contains "$(<"$HOME/curl.stdin")" 'noproxy = "*"' \
+    'a loopback endpoint exempts the saved proxy' || rc=1
+  config_key_no_proxy \
+    'a loopback endpoint leaves no proxy field' || rc=1
+  rm -rf "$test_home"
+  return $rc
+}
+
+test_config_key_local_validation_gh_1267() {
+  # Local validation still runs before any request: a malformed endpoint, a
+  # port nothing can dial, or a candidate with whitespace or CR/LF sends no
+  # credential and saves nothing.
+  local test_home rc=0 out st
+  test_home=$(mktemp -d)
+  setup_home "$test_home"
+  export _CCMORPH_PROFILE_DIRS="$HOME/.config/ccmorph/profiles"
+  source "$CCMORPH_SOURCE"
+  config_key_curl 'print -- "__CCMORPH_STATUS__200"'
+  config_key_profile https://old.example old-secret
+  config_key_snapshot
+  # A bare bad endpoint is refused at its own question, before the key.
+  out=$(printf 'ftp://gw.invalid\ny\nsk-new\nmodel\nlow\n' | ccmorph config broken 2>&1); st=$?
+  (( st != 0 )) || { print -u2 -- 'a malformed endpoint must fail the run'; rc=1; }
+  assert_contains "$out" 'endpoint must use http:// or https://' \
+    'a malformed endpoint keeps its existing refusal' || rc=1
+  assert_not_contains "$out" 'Credential (hidden' 'a malformed endpoint must not ask for a key' || rc=1
+  [[ "$(config_key_calls)" == 0 ]] || { print -u2 -- 'a malformed endpoint must send no request'; rc=1; }
+  config_key_unchanged || { print -u2 -- 'a malformed endpoint must save nothing'; rc=1 }
+  # A port curl cannot dial is refused by the endpoint test before the request.
+  out=$(printf 'http://gw.invalid:99999\ny\nsk-new\nmodel\nlow\n' | ccmorph config broken 2>&1); st=$?
+  (( st != 0 )) || { print -u2 -- 'an out-of-range port must fail the run'; rc=1; }
+  assert_contains "$out" 'endpoint must be an http:// or https:// URL with a host' \
+    'an out-of-range port must be refused before the check' || rc=1
+  [[ "$(config_key_calls)" == 0 ]] || { print -u2 -- 'an out-of-range port must send no request'; rc=1; }
+  config_key_unchanged || { print -u2 -- 'an out-of-range port must save nothing'; rc=1 }
+  # Whitespace inside a candidate is refused by the shared profile validation.
+  out=$(printf '\ny\nsk bad key\nmodel\nlow\n' | ccmorph config broken 2>&1); st=$?
+  (( st != 0 )) || { print -u2 -- 'a candidate with whitespace must fail the run'; rc=1; }
+  assert_contains "$out" 'api_key contains whitespace' \
+    'a candidate with whitespace must keep the validation refusal' || rc=1
+  [[ "$(config_key_calls)" == 0 ]] || { print -u2 -- 'a candidate with whitespace must send no request'; rc=1; }
+  config_key_unchanged || { print -u2 -- 'a candidate with whitespace must save nothing'; rc=1 }
+  # A CR in the candidate is refused before it can be a request field.
+  out=$(printf '\ny\nsk-bad\r\nmodel\nlow\n' | ccmorph config broken 2>&1); st=$?
+  (( st != 0 )) || { print -u2 -- 'a candidate with CR must fail the run'; rc=1; }
+  assert_contains "$out" 'credential contains CR/LF' \
+    'a candidate with CR must keep the CR/LF refusal' || rc=1
+  [[ "$(config_key_calls)" == 0 ]] || { print -u2 -- 'a candidate with CR must send no request'; rc=1; }
+  config_key_unchanged || { print -u2 -- 'a candidate with CR must save nothing'; rc=1 }
   rm -rf "$test_home"
   return $rc
 }
@@ -13209,6 +13740,12 @@ run_test test_add_cleans_a_pasted_credential_issue_254
 run_test test_add_reports_a_rejected_key_in_the_same_step_issue_254
 run_test test_add_flags_a_malformed_token_and_checks_a_shaped_one_issue_254
 run_test test_add_wrong_menu_answer_reasks_instead_of_exiting_issue_727
+run_test test_config_key_retry_gh_1267
+run_test test_config_key_accepts_and_saves_gh_1267
+run_test test_config_key_unchecked_gh_1267
+run_test test_config_key_not_probed_gh_1267
+run_test test_config_key_route_gh_1267
+run_test test_config_key_local_validation_gh_1267
 run_test test_launch_refuses_a_key_claude_code_was_told_to_refuse
 run_test test_launch_carries_the_persons_answers_to_the_next_profile
 run_test test_hop_lands_on_the_resumed_conversation_not_the_questions
