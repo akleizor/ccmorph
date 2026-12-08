@@ -1542,6 +1542,64 @@ class PickerTTYTest(unittest.TestCase):
                 ])
                 self.assertFalse(marker.exists())
 
+    def test_login_accepts_a_choice_queued_before_the_picker_renders(self):
+        for name in ('alpha', 'beta'):
+            (self.state / f'{name}.conf').write_text('type=sub\nemail=demo@example.invalid\n')
+        claude = self.tmp / 'bin/claude'
+        claude.write_text(r'''#!/bin/sh
+case "$2" in
+login) printf 'profile=%s\n' "${CLAUDE_CONFIG_DIR##*/}" ;;
+status) printf '%s\n' '{"email": "demo@example.invalid"}' ;;
+esac
+''')
+        claude.chmod(0o755)
+        for version in (None, '0.74.0', 'unreadable', '0.75.0'):
+            with self.subTest(version=version):
+                env = {**self.env(fzf=version is not None), 'FZF_VERSION': version or ''}
+                if version is not None:
+                    fzf = self.tmp / 'bin/fzf'
+                    fzf.write_text(r'''#!/bin/sh
+if [ "$1" = --version ]; then printf '%s\n' "$FZF_VERSION"; exit; fi
+inline=no
+for arg do [ "$arg" != --height ] || inline=yes; done
+printf 'inline=%s\n' "$inline" >&2
+if [ "$inline" = yes ] && [ "$FZF_VERSION" != 0.75.0 ]; then
+    # Legacy inline cursor-report read consumes the pending input.
+    IFS= read -r discarded </dev/tty
+    exit 130
+fi
+IFS= read -r selected </dev/tty || exit 130
+while IFS= read -r row; do
+    case "$row" in "$selected"[[:space:]]*) printf '%s\n' "$row"; exit 0 ;; esac
+done
+exit 130
+''')
+                    fzf.chmod(0o755)
+                # The shell announces the barrier before exec and stops itself.
+                # Wait for the stopped state before queuing input so SIGCONT
+                # cannot race the stop.
+                def queue(master, out):
+                    pid = int(re.search(rb'barrier:(\d+)', out)[1])
+                    deadline = time.monotonic() + HANG_TIMEOUT
+                    while time.monotonic() < deadline:
+                        status = subprocess.check_output(['ps', '-o', 'stat=', '-p', str(pid)])
+                        if status.strip().startswith(b'T'):
+                            break
+                    else:
+                        self.fail('child did not stop at the pre-exec barrier')
+                    os.write(master, b'2\n' if version is None else b'beta\n')
+                    os.kill(pid, signal.SIGCONT)
+
+                rc, out, missed = run_pty(
+                    'print "barrier:$$"; kill -STOP $$; exec ./bin/ccmorph login -i',
+                    env, [(b'\r\n', queue)])
+                self.assertIsNone(missed, out)
+                self.assertEqual(rc, 0, out)
+                self.assertIn('profile=beta', out)
+                self.assertNotIn('profile=alpha', out)
+                if version:
+                    self.assertIn('inline=' + ('yes' if version == '0.75.0' else 'no'), out)
+
     def test_headless_set_model_refusal_ends_on_the_direct_form_issue_1283(self):
         """#1283: with no terminal, `set demo model -i` ended on "pass the
         value directly" without ever spelling the direct command out. The

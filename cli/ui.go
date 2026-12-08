@@ -829,8 +829,9 @@ func uiSelect(mode, title, rows, display string, footer ...string) (string, int)
 }
 
 type searchOptions struct {
-	headlessTitle string
-	directForm    string
+	headlessTitle       string
+	directForm          string
+	preserveQueuedInput bool
 }
 
 func uiSelectWithSearchOptions(mode, title, rows, display string, opts searchOptions, footer ...string) (string, int) {
@@ -1973,7 +1974,13 @@ func (t uiTheme) search(prompt string, rows []string) (string, int) {
 		if os.Getenv("NO_COLOR") != "" {
 			theme = []string{"--no-color"}
 		}
-		args := fzfArgs(fzfVersion(fzf), len(rows), lines, prompt, theme)
+		version := fzfVersion(fzf)
+		args := fzfArgs(version, len(rows), lines, prompt, theme)
+		if t.searchOptions.preserveQueuedInput && !fzfAtLeast(version, 75) {
+			// Old inline fzf reads a cursor report on startup and can discard
+			// already queued input. Its full-screen mode skips that query.
+			args = args[2:] // --height and its value
+		}
 		cmd := exec.Command(fzf, args...)
 		cmd.Env = append(os.Environ(), "FZF_DEFAULT_OPTS=", "FZF_DEFAULT_OPTS_FILE=")
 		cmd.Stdin = strings.NewReader(strings.Join(rendered, "\n") + "\n")

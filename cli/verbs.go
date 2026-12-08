@@ -345,7 +345,7 @@ func (l *launcher) requireProfile(name *string, verb string, types ...string) bo
 	if *name == "" || interactive(*name) {
 		var opts searchOptions
 		if verb == "login" {
-			opts = searchOptions{headlessTitle: "Profiles eligible for login:", directForm: "ccmorph login <profile>"}
+			opts = searchOptions{headlessTitle: "Profiles eligible for login:", directForm: "ccmorph login <profile>", preserveQueuedInput: true}
 		}
 		picked, ok := l.menuProfileWithOptions(opts, types...)
 		if !ok {
