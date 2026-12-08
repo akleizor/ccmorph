@@ -12357,6 +12357,13 @@ test_add_sub_unfinished_login_names_the_right_retry() {
   assert_contains "$out" 'no Claude account profile found after login' 'distinguish a completed command without an account' || rc=1
   assert_contains "$out" 'ccmorph login renew' 'name the renewal retry' || rc=1
   [[ "$(<"$conf")" == "$old" ]] || rc=1
+  # An executable with a missing interpreter fails Start, not Wait.
+  printf '%s\n' "#!$HOME/no-such-interpreter" > "$HOME/bin/claude"
+  out=$(ccmorph login renew 2>&1) && rc=1
+  assert_contains "$out" 'could not start Claude account sign-in' 'name the child start failure' || rc=1
+  assert_not_contains "$out" 'sign-in did not complete' 'do not imply the browser step started' || rc=1
+  assert_contains "$out" 'ccmorph login renew' 'name the renewal retry' || rc=1
+  [[ "$(<"$conf")" == "$old" ]] || rc=1
   rm -rf "$test_home"
   return $rc
 }

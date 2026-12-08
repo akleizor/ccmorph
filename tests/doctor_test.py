@@ -1934,6 +1934,19 @@ def test_doctor_verbose_idle_adapter_adds_detail_without_changing_the_verdict(tm
     assert not (state / ".locks").exists()
 
 
+@pytest.mark.skipif(sys.platform == "darwin", reason="macOS reads the kernel table before ps")
+def test_doctor_verbose_unreadable_process_table_does_not_claim_absence(tmp_path):
+    def setup(state):
+        ps = state.parent / "bin" / "ps"
+        ps.write_text("#!/bin/sh\nexit 1\n")
+        ps.chmod(0o755)
+
+    conf = "type=apikey\napi_key=fixture-key\nbase_url=https://gw.example.invalid\nmodel=glm-4.6\n"
+    verbose, _, _ = run_doctor(tmp_path, conf, GW_LISTING, args=("--verbose",), setup=setup)
+    assert TABLE_UNREAD in verbose.stdout
+    assert "no running adapter; no process or port details" not in verbose.stdout
+
+
 def test_bare_doctor_names_both_completion_lines_gh363(tmp_path):
     # Issue #363: a fresh home runs neither the fpath line nor compinit, so the
     # no-profile doctor must print both halves of the completion hint.

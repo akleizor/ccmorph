@@ -1636,6 +1636,35 @@ exit 130
                 if version:
                     self.assertIn('inline=' + ('yes' if version == '0.75.0' else 'no'), out)
 
+    def test_login_picker_escape_and_interrupt_do_not_sign_in(self):
+        for name in ('alpha', 'beta'):
+            self.profile(name)
+        env = self.env()
+        for key in (b'\x1b', b'\x03'):
+            with self.subTest(key=key):
+                rc, out, missed = run_pty('ccmorph login -i', env,
+                                          [(b'(q to cancel):', key)])
+                self.assertIsNone(missed, out)
+                self.assertNotEqual(rc, 0, out)
+                self.assertIn('Cancelled', out)
+                self.assertNotIn('Paste the complete API key', out)
+                self.assertFalse((self.state / '.locks').exists())
+
+    def test_custom_endpoint_blank_then_escape_does_not_ask_for_a_key(self):
+        env = self.env(fzf=True)
+        self.spec('Provider=custom')
+        rc, out, missed = run_pty('ccmorph add noendpoint', env, [
+            (b'Sign-in method', b'\x1b[B' * 2 + b'\r'),
+            (b'Endpoint (http', b' \r'),
+            (b'choose Anthropic for api.anthropic.com', None),
+            (b'Endpoint (http', b'\x1b'),
+        ])
+        self.assertIsNone(missed, out)
+        self.assertNotEqual(rc, 0, out)
+        self.assertNotIn('Paste the complete API key', out)
+        self.assertEqual((self.tmp / 'curl.log').read_text(), '')
+        self.assert_no_saved_profile('noendpoint')
+
     def test_headless_set_model_refusal_ends_on_the_direct_form_issue_1283(self):
         """#1283: with no terminal, `set demo model -i` ended on "pass the
         value directly" without ever spelling the direct command out. The
