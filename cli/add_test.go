@@ -116,15 +116,16 @@ func TestProviderSignInHelpGroupsSplitByMethodAndNameTheBridge(t *testing.T) {
 
 // Issue #1210: the Custom endpoint is judged at its own question, before a key
 // is asked for or sent. A scheme with no host, a port with no host, a missing
-// or wrong scheme, and embedded whitespace are all refused; a blank answer is
-// the default, and a real URL keeps its spelling.
+// or wrong scheme, whitespace, and blank answers are refused; a real URL
+// keeps its spelling.
 func TestEndpointUsableRequiresAnHTTPHost(t *testing.T) {
 	for _, c := range []struct {
 		name     string
 		endpoint string
 		ok       bool
 	}{
-		{"blank is the default", "", true},
+		{"blank", "", false},
+		{"spaces", "   ", false},
 		{"http host", "http://gw.invalid", true},
 		{"https host with port", "https://GW.Example.invalid:8443/team%2Fone", true},
 		{"loopback with port", "http://127.0.0.1:8080/v1", true},

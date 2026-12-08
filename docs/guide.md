@@ -198,7 +198,8 @@ model mapping), followed by the preset gateways (DeepSeek,
 Kimi, GLM, MiniMax, Qwen, Xiaomi MiMo, StepFun, OpenRouter, SiliconFlow; the list is
 `share/provider-presets.tsv`) fills its official Anthropic-compatible endpoint and
 maps Claude Code's opus, sonnet and haiku tiers to its models; *Custom endpoint*
-asks for the endpoint first (blank = api.anthropic.com), so the key prompt can
+requires an HTTP(S) URL with a host (choose the Anthropic row for
+api.anthropic.com). It asks for the endpoint first, so the key prompt can
 name the service it belongs to. The endpoint is then asked
 whether it accepts the pasted key — in this step, not at first launch — and a
 refused key is asked for again rather than saved; when the endpoint does not

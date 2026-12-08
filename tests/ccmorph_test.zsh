@@ -3547,8 +3547,11 @@ sk-pw
   done
   add_rc=0
   out=$(printf '3\ncustom\n\n' | ccmorph add blank 2>&1) || add_rc=$?
-  assert_contains "$out" 'Paste the complete API key, hidden, for api.anthropic.com (profile blank):' \
-    'the key prompt must name the default for a blank endpoint' || rc=1
+  assert_contains "$out" 'choose Anthropic for api.anthropic.com' \
+    'a blank custom endpoint must point to the Anthropic row' || rc=1
+  assert_not_contains "$out" 'Paste the complete API key' \
+    'a blank custom endpoint must not ask for a key' || rc=1
+  [[ ! -e "$HOME/.config/ccmorph/blank.conf" ]] || rc=1
   [[ $add_rc -eq 1 ]] || { print -u2 -- 'add must stop at EOF without a key'; rc=1 }
   add_rc=0
   out=$(printf '3\nanthropic\n' | ccmorph add native 2>&1) || add_rc=$?
@@ -10629,7 +10632,7 @@ esac'
   assert_contains "$(cat "$HOME/curl.stdin")" 'x-api-key: sk-live-not-real' \
     'the key must travel through the curl stdin config' || rc=1
   # A native add checks api.anthropic.com with the version header doctor sends.
-  out=$(print -l apikey custom '' sk-native-not-real | ccmorph add nat 2>&1)
+  out=$(print -l apikey anthropic sk-native-not-real | ccmorph add nat 2>&1)
   assert_contains "$out" 'api.anthropic.com accepted the API key (HTTP 200)' \
     'a native key must be checked against api.anthropic.com' || rc=1
   assert_contains "$(cat "$HOME/curl.argv")" 'https://api.anthropic.com/v1/models?limit=1000' \
@@ -10721,8 +10724,8 @@ exit 1'
     [[ ! -e "$HOME/.config/ccmorph/badport$n.conf" ]] \
       || { print -u2 -- 'a refused endpoint must save no profile'; rc=1 }
   done
-  # The blank endpoint is Anthropic's own; a 403 on its listing is the same answer.
-  out=$(print -l apikey custom '' sk-native-not-real | ccmorph add natforbid 2>&1)
+  # Explicit Anthropic: a 403 on its listing is the same answer.
+  out=$(print -l apikey anthropic sk-native-not-real | ccmorph add natforbid 2>&1)
   assert_contains "$out" 'api.anthropic.com: listing not allowed (HTTP 403) — the key was not checked' \
     'a 403 on the native listing must be named the same way' || rc=1
   assert_contains "$out" 'Added natforbid (API key → api.anthropic.com)' 'a native listing 403 must not block the add' || rc=1

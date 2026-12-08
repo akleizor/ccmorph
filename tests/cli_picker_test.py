@@ -2406,7 +2406,7 @@ class PickerTTYTest(unittest.TestCase):
                 'Install it: brew install cliproxyapi',
                 'claude setup-token', 'sk-ant-oat01-',
                 'API keys have no universal prefix',
-                'Custom endpoint: an http:// or https:// URL with a host; leave it blank for api.anthropic.com.'):
+                'Custom endpoint: an http:// or https:// URL with a host; choose Anthropic for api.anthropic.com.'):
             self.assertIn(phrase, flat, bridged)
         self.assertNotIn('offline', flat.lower(), bridged)
         unbridged = help_add(nofzf)

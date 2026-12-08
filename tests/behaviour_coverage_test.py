@@ -495,11 +495,11 @@ def test_add_done_messages_use_display_names(box):
     out = box.run('add', 't1', answer='2\nsk-ant-oat01-pasted-example-fixture-not-real-00000\n')
     assert out.returncode == 0, out.stderr
     assert 'Added t1 (Claude token)' in out.stdout
-    out = box.run('add', 'k1', answer='3\ncustom\n\nsecret-key\n')
+    out = box.run('add', 'k1', answer='3\nanthropic\nsecret-key\n')
     assert out.returncode == 0, out.stderr
     assert 'Added k1 (API key → api.anthropic.com)' in out.stdout
     asked = out.stdout + out.stderr
-    assert 'Endpoint (http:// or https:// + host; blank = api.anthropic.com): ' in asked
+    assert 'Endpoint (' not in asked
     assert 'Base URL' not in asked
     # Issue #360: adding a gateway ends by naming the model question each
     # launch will ask, and the command that saves a default and ends it.
@@ -507,6 +507,7 @@ def test_add_done_messages_use_display_names(box):
     assert out.returncode == 0, out.stderr
     assert 'Added gw1 (API key → https://gw.example)' in out.stdout
     asked = out.stdout + out.stderr
+    assert 'Endpoint (http:// or https:// + host): ' in asked
     assert 'Each launch asks which model until one is saved' in asked
     assert 'ccmorph set gw1 model <model-id>' in asked
     # Custom can also name Anthropic's own endpoint; that profile launches
@@ -948,9 +949,9 @@ def test_add_prompts_name_formats_and_reject_bad_endpoints_gh_1210(box):
     # fixed refusal and no raw answer; EOF then cancels before a key prompt,
     # a probe, or a conf. The line after it is a credential-shaped canary the
     # wizard must never echo.
-    refusal = 'endpoint must be an http:// or https:// URL with a host (or leave blank for api.anthropic.com)'
+    refusal = 'endpoint must be an http:// or https:// URL with a host; choose Anthropic for api.anthropic.com'
     for i, endpoint in enumerate((
-            'http://', 'https://', 'gateway.invalid', 'ftp://gateway.invalid',
+            '', '   ', 'http://', 'https://', 'gateway.invalid', 'ftp://gateway.invalid',
             'http://gateway invalid.example', 'http://:8080',
             'https://gw.invalid:99999', 'http://gw.invalid:0')):
         name = f'bad{i}'
@@ -972,7 +973,7 @@ def test_add_prompts_name_formats_and_reject_bad_endpoints_gh_1210(box):
     canary = 'endpoint-canary-1210'
     endpoint = f'https://user:{canary}@gw.example.invalid/v1?key={canary}'
     calls.unlink(missing_ok=True)
-    fixed = box.run('add', 'fixed', answer='3\ncustom\nhttp://\n' + endpoint + '\nfix-key\n')
+    fixed = box.run('add', 'fixed', answer='3\ncustom\n \nhttp://\n' + endpoint + '\nfix-key\n')
     assert fixed.returncode == 0, fixed.stdout + fixed.stderr
     assert fixed.stdout.count('Added fixed') == 1, fixed.stdout
     assert canary not in fixed.stdout + fixed.stderr
@@ -983,11 +984,11 @@ def test_add_prompts_name_formats_and_reject_bad_endpoints_gh_1210(box):
     assert ('Paste the complete API key, hidden, for https://gw.example.invalid/v1 (profile fixed): '
             in fixed.stderr), fixed.stderr
 
-    # A blank answer is Anthropic's default, and valid URLs keep their exact
+    # Explicit Anthropic needs no URL. Valid Custom URLs keep their exact
     # spelling: the loopback with a port, an IPv6 host, and an escaped path.
-    blank = box.run('add', 'blank', answer='3\ncustom\n\nblank-key\n')
+    blank = box.run('add', 'blank', answer='3\nanthropic\nblank-key\n')
     assert blank.returncode == 0, blank.stderr
-    assert ('Paste the complete API key, hidden, for api.anthropic.com (profile blank): '
+    assert ('Paste the complete API key, hidden, for Anthropic (profile blank): '
             in blank.stderr), blank.stderr
     assert 'base_url=' not in (box.state / 'blank.conf').read_text()
     for i, endpoint in enumerate((

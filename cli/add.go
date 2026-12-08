@@ -608,25 +608,22 @@ func apiKeyStorageSuffix(conf, field string) string {
 }
 
 // endpointQuestion is the one question the Custom endpoint path asks: the
-// scheme and host it needs, and the blank answer that means Anthropic's own.
-const endpointQuestion = "Endpoint (http:// or https:// + host; blank = api.anthropic.com): "
+// scheme and host it needs.
+const endpointQuestion = "Endpoint (http:// or https:// + host): "
 
 // endpointRefusal is the whole answer to a malformed endpoint. It names the
-// accepted shape and the blank default, never the parser's error or the raw
+// accepted shape and the native provider row, never the parser's error or the raw
 // answer: either can carry a login or a key the person pasted by mistake.
-const endpointRefusal = "endpoint must be an http:// or https:// URL with a host (or leave blank for api.anthropic.com)"
+const endpointRefusal = "endpoint must be an http:// or https:// URL with a host; choose Anthropic for api.anthropic.com"
 
 // endpointUsable is add's own test of a Custom answer before any key is asked
-// for or sent: blank is Anthropic's default and accepted; otherwise the shared
+// for or sent: require a nonempty address, the shared
 // http(s)-scheme/no-whitespace rule plus a parse that names a host and, when a
 // port is given, one curl can connect to. A bare scheme, a port with no host,
 // or a numeric port outside 1-65535 has no address to send a key to, so it is
 // refused at its own question rather than saved and discovered later.
 func endpointUsable(endpoint string) bool {
-	if endpoint == "" {
-		return true
-	}
-	if profile.ValidateBaseURL("", endpoint) != nil {
+	if endpoint == "" || profile.ValidateBaseURL("", endpoint) != nil {
 		return false
 	}
 	u, err := url.Parse(endpoint)
@@ -653,7 +650,7 @@ func (l *launcher) addAPIKey(name string) int {
 			rows = append(rows, p[0]+"\t"+p[1]+"\t"+strings.TrimPrefix(p[2], "https://"))
 		}
 	}
-	rows = append(rows, "custom\tCustom endpoint\tAnthropic or any gateway URL")
+	rows = append(rows, "custom\tCustom endpoint\tEnter your own URL")
 	// "" for inputEnded: whoever reaches this second menu answered the first
 	// menu's numbers, so a stream ending now is a short pipe, not a terminal
 	// that was never there (#1246).
@@ -703,9 +700,8 @@ func (l *launcher) addAPIKey(name string) int {
 		// The answer's receipt and the header below both name the service
 		// through the same masking rule every endpoint line uses (GH-1038):
 		// what was just typed folds away with its login hidden, while the
-		// value saved stays exactly what was typed; a blank answer reads
-		// as the default. The question is asked again — itself, only itself —
-		// when the answer is neither blank nor an http(s) URL with a host, so
+		// value saved stays exactly what was typed. Only the endpoint question
+		// is repeated when the answer is not an HTTP(S) URL with a host, so
 		// no key is ever asked for or sent to an address that cannot be one.
 		for {
 			v, rc := uiInputShown(endpointQuestion, false, shownEndpoint)

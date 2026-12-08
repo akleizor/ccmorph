@@ -1160,8 +1160,8 @@ Native Claude help: ccmorph run <profile> --help`},
   The key is checked before saving only if the endpoint answers with a verdict.
   Otherwise the profile can be saved unchecked, and add says so.
   The provider list opens with Anthropic itself, then known gateways.
-  Custom endpoint: an http:// or https:// URL with a host; leave it blank for
-  api.anthropic.com.
+  Custom endpoint: an http:// or https:// URL with a host; choose Anthropic
+  for api.anthropic.com.
 
 Credentials are hidden while typing. Ctrl-C cancels setup.`},
 	"config": {"ccmorph config [profile]", `Choose what to change: model and effort, or connection/sign-in details.
