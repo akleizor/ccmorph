@@ -50,6 +50,42 @@ def test_probe_refuses_an_unknown_option_with_its_usage():
         assert result.stderr.startswith('usage: ccmorph probe [profile] [options]'), result.stderr
         assert 'unrecognized arguments: --bogus' in result.stderr
         assert 'ccmorph help probe' in result.stderr
+        # #1283: the usage diagnostic is the one a `ccmorph probe` reader
+        # meets; the helper's own program name made it read as another tool.
+        assert 'context-probe' not in result.stderr, result.stderr
+        assert 'ccmorph: error: unrecognized arguments: --bogus' in result.stderr, result.stderr
+
+
+def test_probe_interactive_after_a_named_profile_refuses_with_both_choices(tmp_path):
+    # #1283: `ccmorph probe k1 -i` forwarded -i to the helper, which answered
+    # `context-probe: error: unrecognized arguments: -i` under ccmorph's own
+    # usage. -i is the leading profile selector; next to a named profile it
+    # chooses nothing, so ccmorph refuses it and names both ways to choose.
+    state = tmp_path / 'state'
+    state.mkdir()
+    (state / 'k1.conf').write_text('type=apikey\napi_key=probe-canary-key')
+    env = {**os.environ, 'HOME': str(tmp_path / 'home'), 'ZDOTDIR': str(tmp_path / 'home'),
+           'CCMORPH_LIB_DIR': str(ROOT / 'lib'), 'CCMORPH_STATE_DIR': str(state),
+           'NO_COLOR': '1'}
+    cli = str(ROOT / 'bin/ccmorph')
+    for argv in (['probe', 'k1', '-i'], ['probe', 'k1', '--interactive'],
+                 ['probe', '--profile', 'k1', '-i']):
+        result = subprocess.run([cli, *argv], env=env,
+                                capture_output=True, text=True, timeout=HANG_TIMEOUT)
+        assert result.returncode == 2, (argv, result.stderr)
+        assert 'context-probe' not in result.stderr, (argv, result.stderr)
+        assert 'unrecognized arguments' not in result.stderr, (argv, result.stderr)
+        assert 'usage: ccmorph probe [profile] [options]' in result.stderr, (argv, result.stderr)
+        assert 'ccmorph probe k1 --model -i' in result.stderr, (argv, result.stderr)
+        assert 'ccmorph probe -i' in result.stderr, (argv, result.stderr)
+    # The free -i with no profile named still cannot choose anything; the
+    # answer names the leading position and the model form.
+    result = subprocess.run([cli, 'probe', '--model', 'x', '-i'], env=env,
+                            capture_output=True, text=True, timeout=HANG_TIMEOUT)
+    assert result.returncode == 2, result.stderr
+    assert 'context-probe' not in result.stderr, result.stderr
+    assert 'ccmorph probe -i' in result.stderr, result.stderr
+    assert 'ccmorph probe <profile> --model -i' in result.stderr, result.stderr
 
 
 def test_adapter_decline_surfaces_actionable_reason():

@@ -153,9 +153,13 @@ func ProbeMain(argv []string, stdin io.Reader, stdout, errw io.Writer) int {
 
 func run(argv []string, stdin io.Reader, stdout, errw io.Writer) int {
 	a, err := parseArgs(argv)
+	// The usage diagnostic is the one a person typing `ccmorph probe` meets, so
+	// it carries ccmorph's name like the usage line above it: the helper's own
+	// name in that sentence read as some other tool's failure (#1283). Messages
+	// only a ccmorph-internal caller can provoke keep the helper's label.
 	fail := func(msg string) int {
 		fmt.Fprintln(errw, usageText)
-		fmt.Fprintf(errw, "%s: error: %s\n", prog, msg)
+		fmt.Fprintf(errw, "ccmorph: error: %s\n", msg)
 		return 2
 	}
 	if err != nil {

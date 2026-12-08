@@ -506,20 +506,59 @@ func (l *launcher) probeVerb(args []string) int {
 			return 1
 		}
 	}
-	if mi := lastIndex(a, "--model"); mi >= 0 && (mi+1 >= len(a) || a[mi+1] == "" || interactive(a[mi+1])) {
-		pi := lastIndex(a, "--profile")
-		if pi < 0 || pi+1 >= len(a) {
+	// -i chooses the profile only in the leading slot, which the branch above
+	// consumed, and the one value a -i may hold is --model's. Anywhere else it
+	// chooses nothing — most often because a profile is already named — so
+	// ccmorph says that itself, naming both choices, rather than forwarding a
+	// word the helper's parser answers for (#1283).
+	if freeInteractive(a) >= 0 {
+		l.err("usage: " + usageLine("probe"))
+		if p, named := profileWord(a); named {
+			l.err("-i chooses the profile only before one is named; " + p +
+				" is already named. Choose its model: ccmorph probe " + p +
+				" --model -i. Choose the profile: ccmorph probe -i")
+		} else {
+			l.err("-i chooses the profile only as the first word: ccmorph probe -i; " +
+				"to choose a model on a named profile: ccmorph probe <profile> --model -i")
+		}
+		return 2
+	}
+	// The model to pick is a --model with no value, an empty one or -i, in
+	// either spelling; the profile it picks on is --profile or --profile=
+	// (#1283: `--profile=k1 --model -i` read as "needs a profile").
+	pickAt, pickInline := -1, -1
+	for i := len(a) - 1; i >= 0; i-- {
+		v := a[i]
+		if x, ok := strings.CutPrefix(v, "--model="); ok {
+			if x == "" || interactive(x) {
+				pickInline = i
+			}
+			break
+		}
+		if v == "--model" {
+			if i+1 >= len(a) || a[i+1] == "" || interactive(a[i+1]) {
+				pickAt = i
+			}
+			break
+		}
+	}
+	if pickAt >= 0 || pickInline >= 0 {
+		p, named := profileWord(a)
+		if !named {
 			l.err("--model -i needs a profile: ccmorph probe <profile> --model -i")
 			return 2
 		}
-		m, ok := l.pickValue("model", a[pi+1])
+		m, ok := l.pickValue("model", p)
 		if !ok {
 			return 1
 		}
-		if mi+1 >= len(a) {
+		switch {
+		case pickInline >= 0:
+			a[pickInline] = "--model=" + m
+		case pickAt+1 >= len(a):
 			a = append(a, m)
-		} else {
-			a[mi+1] = m
+		default:
+			a[pickAt+1] = m
 		}
 	}
 	if lastIndex(a, "--allow-inference") >= 0 {
@@ -558,6 +597,37 @@ func lastIndex(a []string, v string) int {
 		if a[i] == v {
 			return i
 		}
+	}
+	return -1
+}
+
+// profileWord is the profile the assembled probe words name — by --profile
+// <name> or --profile=<name> — last spelling first, as the helper reads a
+// repeated option.
+func profileWord(a []string) (string, bool) {
+	for i := len(a) - 1; i >= 0; i-- {
+		if v := a[i]; v == "--profile" && i+1 < len(a) {
+			return a[i+1], a[i+1] != ""
+		} else if p, ok := strings.CutPrefix(v, "--profile="); ok && p != "" {
+			return p, true
+		}
+	}
+	return "", false
+}
+
+// freeInteractive is the first -i/--interactive in the assembled probe words
+// that chooses nothing: the leading selector was consumed before the words
+// were built, and the only value a -i may hold is --model's. -1 when every -i
+// picks something (#1283).
+func freeInteractive(a []string) int {
+	for i, v := range a {
+		if !interactive(v) {
+			continue
+		}
+		if i > 0 && a[i-1] == "--model" {
+			continue
+		}
+		return i
 	}
 	return -1
 }
@@ -1224,7 +1294,7 @@ profile. A model with no size found still works, at Claude Code's 200,000-token
 default. No inference request is made unless --allow-inference.
 
 Options:
-  -i                         Choose the profile from a list
+  -i                         Choose the profile from a list (as the first word)
   --profile <name>           Look up this profile; repeat for more
   --model <id>               Only this model; repeat for more, or -i to choose
   --check                    Show what would change and save nothing

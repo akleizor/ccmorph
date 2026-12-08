@@ -314,6 +314,19 @@ ln -sfn "$real" "$HOME/bin/ccmorph"
 _CCMORPH_LIBEXEC_DIR="$HOME/core"
 '''
 
+# A core that records the context-probe argv (one word per line) instead of
+# probing: the probe tests below are about the words the cli hands the helper
+# after its own pickers answered, and no route is reached. Everything else
+# runs the real core, as ADAPTER_BOUNDARY does.
+PROBE_RECORD = r'''mkdir -p "$HOME/core"
+real="$_CCMORPH_LIBEXEC_DIR/ccmorph-core"
+printf '%s\n' '#!/bin/sh' "real='$real'" \
+  'if [ "$1" = context-probe ]; then shift; printf "%s\n" "$@" > "$HOME/probe.args"; exit 0; fi' \
+  'exec "$real" "$@"' > "$HOME/core/ccmorph-core"
+chmod +x "$HOME/core/ccmorph-core"
+_CCMORPH_LIBEXEC_DIR="$HOME/core"
+'''
+
 # GH-260's endings for an unreachable gateway, as a launch states them: the
 # refused port named, or the bounded no-answer sentence. The launch's probe may
 # stop curl at its bound before curl's own refusal is reaped, so a refused stub
@@ -517,6 +530,49 @@ class PickerTTYTest(unittest.TestCase):
         self.assertEqual(out.count(warning), 1, out)
         self.assertLess(out.index(warning),
                         out.index('CRED=picker-canary-key RC=0'), out)
+
+    def test_probe_pickers_still_choose_the_profile_and_the_model(self):
+        """#1283: -i after a profile is refused, so the two choices that were
+        working must keep working: a leading -i/--interactive picks the
+        profile, and --model -i (or --model=-i) picks a model on the named
+        profile. The recorded context-probe argv is the picker's answer —
+        with no route reached and no inference asked for."""
+        env = self.env(fzf=True)
+        self.profile('demo', 'https://gw.example', 'gw-secret')
+        for argv in ('ccmorph probe -i', 'ccmorph probe --interactive'):
+            (self.tmp / 'home/probe.args').write_text('')
+            self.spec('Profile=demo')
+            rc, out, missed = run_pty(PROBE_RECORD + argv, env)
+            self.assertIsNone(missed, out)
+            self.assertEqual(rc, 0, (argv, out))
+            self.assertEqual((self.tmp / 'home/probe.args').read_text().splitlines(),
+                             ['--profile', 'demo'], (argv, out))
+        for argv, want in (('ccmorph probe demo --model -i', ['--model', 'picker-beta']),
+                           ('ccmorph probe demo --model=-i', ['--model=picker-beta'])):
+            (self.tmp / 'home/probe.args').write_text('')
+            self.spec('Model — demo=picker-beta')
+            rc, out, missed = run_pty(PROBE_RECORD + argv, env)
+            self.assertIsNone(missed, out)
+            self.assertEqual(rc, 0, (argv, out))
+            self.assertEqual((self.tmp / 'home/probe.args').read_text().splitlines(),
+                             ['--profile', 'demo'] + want, (argv, out))
+
+    def test_probe_refuses_a_free_interactive_flag_before_the_helper(self):
+        """#1283 at a terminal too: the refusal is the cli's answer, so no
+        picker opens and the helper is never exec'd — the record file stays
+        empty and the exit names both choices."""
+        env = self.env(fzf=True)
+        self.profile('demo', 'https://gw.example', 'gw-secret')
+        self.spec('Profile=demo')
+        (self.tmp / 'home/probe.args').write_text('')
+        rc, out, missed = run_pty(PROBE_RECORD + 'ccmorph probe demo -i; print -r -- "RC=$?"', env)
+        self.assertIsNone(missed, out)
+        self.assertIn('RC=2', out)
+        self.assertEqual((self.tmp / 'home/probe.args').read_text(), '')
+        self.assertNotIn('ARGS', (self.tmp / 'fzf.log').read_text() if (self.tmp / 'fzf.log').exists() else '')
+        self.assertIn('ccmorph probe demo --model -i', out)
+        self.assertIn('ccmorph probe -i', out)
+        self.assertNotIn('context-probe', out)
 
     def test_cred_ends_the_secret_with_one_newline_on_a_terminal_issue_971(self):
         """GH-971: cred printed the secret with no trailing newline, so the
