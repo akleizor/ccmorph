@@ -674,6 +674,7 @@ printf '%s\n' '__CCMORPH_STATUS__200'
             assert adapters == [TRANSLATOR_NOW], verbose.stdout
         # Read-only: the profile's own hook never ran, so nothing was started.
         assert not (bindir / "doctor.marker").exists()
+        assert "no running adapter; no process or port details" not in verbose.stdout
         assert_adapter_report(verbose.stdout, decoy, listeners)
         assert not (bindir / "doctor.marker").exists()
     finally:
@@ -1862,13 +1863,13 @@ def test_doctor_terminal_statuses(tmp_path):
             os.close(master)
 
 
-def run_bare_doctor(tmp_path, confs=(), claude=True, python=None, rc_hosts=False, rc=None):
+def run_bare_doctor(tmp_path, confs=(), claude=True, python=None, rc_hosts=False, rc=None, args=()):
     """`ccmorph doctor` with no profile argument, on a PATH holding only what it names."""
     state = tmp_path / "state"
     bindir = tmp_path / "bin"
-    state.mkdir()
-    bindir.mkdir()
-    (tmp_path / "tmp").mkdir()
+    state.mkdir(exist_ok=True)
+    bindir.mkdir(exist_ok=True)
+    (tmp_path / "tmp").mkdir(exist_ok=True)
     if rc is not None:
         (tmp_path / "home").mkdir()
         (tmp_path / "home" / ".zshrc").write_text(rc)
@@ -1876,7 +1877,8 @@ def run_bare_doctor(tmp_path, confs=(), claude=True, python=None, rc_hosts=False
     for tool in ("zsh", "env"):
         found = shutil.which(tool)
         assert found, tool
-        (bindir / tool).symlink_to(found)
+        if not (bindir / tool).exists():
+            (bindir / tool).symlink_to(found)
     if python is not None:
         (bindir / "python3").write_text(python)
         (bindir / "python3").chmod(0o755)
@@ -1891,7 +1893,7 @@ def run_bare_doctor(tmp_path, confs=(), claude=True, python=None, rc_hosts=False
     env = {"HOME": str(tmp_path / "home"), "PATH": str(bindir), "TMPDIR": str(tmp_path / "tmp"),
            "CCMORPH_STATE_DIR": str(state), "CCMORPH_LIB_DIR": str(ROOT / "lib"),
            "LANG": "C.UTF-8", "LC_ALL": "C.UTF-8", "NO_COLOR": "1"}
-    result = subprocess.run([str(ROOT / "bin/ccmorph"), "doctor"], env=env,
+    result = subprocess.run([str(ROOT / "bin/ccmorph"), "doctor", *args], env=env,
                             capture_output=True, text=True, timeout=HANG_TIMEOUT)
     return result, state
 
@@ -1906,6 +1908,31 @@ def test_doctor_on_a_fresh_install_reports_the_environment(tmp_path):
     # Read-only: a report must not create the state it reports on.
     assert not (state / "profiles").exists()
     assert sorted(p.name for p in state.iterdir()) == []
+
+
+def test_doctor_verbose_without_profile_explains_why_adapter_details_do_not_apply(tmp_path):
+    plain, _ = run_bare_doctor(tmp_path)
+    verbose, state = run_bare_doctor(tmp_path, args=("--verbose",))
+    row = "INFO adapter: no profile selected; process and port details do not apply\n"
+    assert row in verbose.stdout
+    assert verbose.stdout.replace(row, "") == plain.stdout
+    assert verbose.returncode == plain.returncode == 0
+    assert list(state.iterdir()) == []
+
+
+@pytest.mark.parametrize("gateway", (False, True))
+def test_doctor_verbose_idle_adapter_adds_detail_without_changing_the_verdict(tmp_path, gateway):
+    conf = "type=apikey\napi_key=doctor-fixture\n"
+    if gateway:
+        conf += "base_url=https://gateway.example.invalid\nmodel=glm-4.6\n"
+    plain, state, _ = run_doctor(tmp_path, conf, GW_LISTING)
+    verbose, _, _ = run_doctor(tmp_path, conf, GW_LISTING, args=("-v",))
+    row = "INFO adapter: no running adapter; no process or port details to show\n"
+    assert row in verbose.stdout
+    assert verbose.stdout.replace(row, "") == plain.stdout
+    assert verbose.returncode == plain.returncode
+    assert not (state / ".locks").exists()
+
 
 def test_bare_doctor_names_both_completion_lines_gh363(tmp_path):
     # Issue #363: a fresh home runs neither the fpath line nor compinit, so the

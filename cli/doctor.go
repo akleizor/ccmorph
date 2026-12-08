@@ -117,7 +117,7 @@ func (l *launcher) doctorClaude() bool {
 }
 
 // doctorEnvironment is what a fresh install can say before any profile exists.
-func (l *launcher) doctorEnvironment() int {
+func (l *launcher) doctorEnvironment(verbose bool) int {
 	failed := 0
 	l.status("OK", "ccmorph: "+l.version)
 	if _, err := os.Lstat(filepath.Join(l.dir, "rc-hosts")); err == nil {
@@ -152,6 +152,9 @@ func (l *launcher) doctorEnvironment() int {
 	}
 	l.doctorCompinit(l.doctorCompletion())
 	l.status("INFO", "state: "+l.dir+" (no profiles yet) — next: ccmorph add <name>")
+	if verbose {
+		l.status("INFO", "adapter: no profile selected; process and port details do not apply")
+	}
 	return failed
 }
 
@@ -414,7 +417,7 @@ func (l *launcher) doctor(name string, verbose bool) int {
 	}
 	if name == "" {
 		if len(l.confNames()) == 0 {
-			return l.doctorEnvironment()
+			return l.doctorEnvironment(verbose)
 		}
 		l.status("FAIL", "profile: no profile selected (use: ccmorph doctor <profile>)")
 		l.accountsHint()

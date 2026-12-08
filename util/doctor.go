@@ -56,7 +56,44 @@ func DoctorRoute(name, typ, base, model, modelMap string, need func(listing stri
 		rows = append(rows, r)
 	}
 
-	if NativeBase(base) {
+	// Gateway summaries also use this result; for native routes only verbose
+	// needs to consult the process table.
+	native := NativeBase(base)
+	running := ""
+	if !native || verbose {
+		running = runningAdapter(name)
+	}
+	adapterDetail := func() {
+		if !verbose {
+			return
+		}
+		switch running {
+		case "":
+			row("INFO", "adapter: no running adapter; no process or port details to show")
+		case "__UNKNOWN__":
+			row("SKIP", "adapter: could not tell whether a translator is running")
+		default:
+			pid, children, _ := strings.Cut(running, "\t")
+			for _, spec := range strings.Split(children, ",") {
+				cpid, cname, _ := strings.Cut(spec, ":")
+				what := cname + " child"
+				if cpid == pid {
+					what = "in-process shim"
+				}
+				listener := listenerOf(cpid)
+				switch {
+				case listener == "__UNKNOWN__":
+					row("SKIP", fmt.Sprintf("adapter: %s listener status unknown (pid %s)", what, cpid))
+				case listener != "":
+					row("OK", fmt.Sprintf("adapter: %s listener %s (pid %s; read-only check)", what, listener, cpid))
+				default:
+					row("WARN", fmt.Sprintf("adapter: %s running without TCP listener (pid %s)", what, cpid))
+				}
+			}
+		}
+	}
+
+	if native {
 		// Launch sends no request here, so this is the only place a key on
 		// Anthropic's own endpoint can be checked before a session fails.
 		switch {
@@ -124,8 +161,7 @@ func DoctorRoute(name, typ, base, model, modelMap string, need func(listing stri
 		default:
 			row("SKIP", "endpoint: Anthropic; no credential to check")
 		}
-		// Launch starts no adapter on a native endpoint, so there is no
-		// adapter row to print.
+		adapterDetail()
 		return rows, failed, keyRejected, ""
 	}
 
@@ -208,7 +244,6 @@ func DoctorRoute(name, typ, base, model, modelMap string, need func(listing stri
 	// translator now, and can launch find one — or is left out when only a billed
 	// check could answer. Pids, listeners and a failed ps are
 	// internal detail: --verbose only.
-	running := runningAdapter(name)
 	if kind, msg := adapterLine(name, model, listing, running, need(listing)); kind != "" {
 		fix := ""
 		if kind == "FAIL" {
@@ -216,30 +251,7 @@ func DoctorRoute(name, typ, base, model, modelMap string, need func(listing stri
 		}
 		row(kind, msg, fix)
 	}
-	if verbose {
-		switch {
-		case running == "__UNKNOWN__":
-			row("SKIP", "adapter: could not tell whether a translator is running")
-		case running != "":
-			pid, children, _ := strings.Cut(running, "\t")
-			for _, spec := range strings.Split(children, ",") {
-				cpid, cname, _ := strings.Cut(spec, ":")
-				what := cname + " child"
-				if cpid == pid {
-					what = "in-process shim"
-				}
-				listener := listenerOf(cpid)
-				switch {
-				case listener == "__UNKNOWN__":
-					row("SKIP", fmt.Sprintf("adapter: %s listener status unknown (pid %s)", what, cpid))
-				case listener != "":
-					row("OK", fmt.Sprintf("adapter: %s listener %s (pid %s; read-only check)", what, listener, cpid))
-				default:
-					row("WARN", fmt.Sprintf("adapter: %s running without TCP listener (pid %s)", what, cpid))
-				}
-			}
-		}
-	}
+	adapterDetail()
 	return rows, failed, keyRejected, listing
 }
 
