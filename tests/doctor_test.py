@@ -203,8 +203,14 @@ printf '%s\n' '__CCMORPH_STATUS__200'
                                   "https:user:secret@gw.example/v1"])
 def test_doctor_never_echoes_userinfo_of_an_invalid_endpoint(tmp_path, base):
     result, _, _ = run_doctor(tmp_path, f"type=apikey\nbase_url={base}\napi_key=k\n")
-    assert "endpoint must be an http(s) URL" in result.stdout
-    assert "endpoint:" in result.stdout
+    if base.startswith(" "):
+        # GH-1279: a conf value that carries whitespace is refused by the
+        # launch's value check before the endpoint's shape is ever asked —
+        # and that refusal names the key without echoing the value.
+        assert "base_url must not contain whitespace" in result.stdout + result.stderr
+    else:
+        assert "endpoint must be an http(s) URL" in result.stdout
+        assert "endpoint:" in result.stdout
     assert "secret" not in result.stdout + result.stderr
 
 
@@ -2078,3 +2084,55 @@ def test_doctor_ignores_the_operators_zsh_startup_files(tmp_path, monkeypatch):
     assert ("FAIL not ready: cliproxyapi not found — install it: "
             "brew install cliproxyapi (or see "
             "https://github.com/router-for-me/CLIProxyAPI)") in result.stdout, result.stdout
+
+
+def test_a_tab_inside_a_profile_value_is_refused_not_shifted_gh_1279(tmp_path):
+    """GH-1279: quota joins base_url, api_key and token into one TAB-separated
+    stdin line and the core splits on every TAB, so a TAB inside one of these
+    conf values silently shifted every later field. A healthy profile read as
+    "gateway not reachable" — probed keyless with its key dropped — and doctor
+    printed the raw TAB. Now the launch's value check names the key, every
+    reader skips the conf with the GH-915 notice, and no verb echoes the TAB."""
+    state = tmp_path / "state"
+    home_dir = tmp_path / "home"
+    bindir = tmp_path / "bin"
+    (state / "profiles").mkdir(parents=True)
+    bindir.mkdir()
+    (state / "tabby.conf").write_text(
+        "type=apikey\nbase_url=http://tab\there.invalid\napi_key=k\n")
+    # macOS reaches the login Keychain through `security`, and an isolated HOME
+    # does not isolate it; the stub answers the way a scratch HOME does.
+    security = bindir / "security"
+    security.write_text(
+        "#!/bin/sh\n"
+        "printf 'security: SecKeychainCopyDefault: A default keychain could not be found.\\n' >&2\n"
+        "exit 1\n")
+    security.chmod(0o755)
+    # CCMORPH_LIB_DIR pins the checkout's own core: without it a verb that
+    # execs the core can reach a host install's older binary instead.
+    env = {k: v for k, v in os.environ.items() if k not in ("ZDOTDIR", "FPATH")}
+    env.update({"HOME": str(home_dir), "PATH": f"{bindir}:{os.environ['PATH']}",
+                "CCMORPH_STATE_DIR": str(state), "CCMORPH_LIB_DIR": str(ROOT / "lib")})
+
+    def run(*argv):
+        return subprocess.run([str(ROOT / "bin/ccmorph"), *argv], env=env,
+                              capture_output=True, text=True, timeout=HANG_TIMEOUT,
+                              stdin=subprocess.DEVNULL)
+
+    r = run("quota", "--json")
+    assert r.returncode == 0, r.stderr
+    assert json.loads(r.stdout) == {"profiles": []}, r.stdout
+    assert "skipping invalid profile 'tabby'" in r.stderr, r.stderr
+    assert "tabby" not in r.stdout, r.stdout
+    r = run("quota")
+    assert r.returncode == 0, r.stderr
+    assert "skipping invalid profile 'tabby'" in r.stderr, r.stderr + r.stdout
+    assert "tabby" not in r.stdout, r.stdout
+    r = run("doctor", "tabby")
+    assert r.returncode == 1, r.stdout + r.stderr
+    assert "base_url must not contain whitespace" in r.stdout + r.stderr, r.stdout
+    assert "tabby.conf" in r.stdout + r.stderr, r.stdout
+    assert "\t" not in r.stdout + r.stderr, r.stdout + r.stderr
+    r = run("run", "tabby")
+    assert r.returncode != 0, r.stdout
+    assert "base_url must not contain whitespace" in r.stderr, r.stderr

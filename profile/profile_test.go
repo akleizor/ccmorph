@@ -191,6 +191,34 @@ func TestReadRefusesWithTheMessageZshPrinted(t *testing.T) {
 	}
 }
 
+// GH-1279: quota joins a profile's base_url, api_key and token into one
+// TAB-separated stdin line, so a whitespace character inside one of these
+// three values silently shifts every later field — a tabbed base URL reads as
+// two fields with the key dropped off the end. The launch refuses them the way
+// it refuses a whitespace excluded_models: one line, naming the key, and never
+// echoing the value that carries it. A clean value loads exactly as before.
+func TestReadRefusesWhitespaceInBaseURLAPIKeyAndToken(t *testing.T) {
+	for _, c := range []struct{ conf, key string }{
+		{"type=apikey\napi_key=k\nbase_url=http://a%ws%b\n", "base_url"},
+		{"type=apikey\napi_key=a%ws%b\nbase_url=http://here\n", "api_key"},
+		{"type=token\ntoken=a%ws%b\n", "token"},
+		// The key may stay empty: an unset endpoint is no whitespace, and a
+		// lone space is.
+		{"type=apikey\napi_key=k\nbase_url=%ws%\n", "base_url"},
+	} {
+		for _, ws := range []string{" ", "\t", "\v", "\f"} {
+			conf := strings.ReplaceAll(c.conf, "%ws%", ws)
+			if _, _, err := read(t, conf); err == nil || !strings.Contains(err.Error(), c.key+" must not contain whitespace") {
+				t.Errorf("%q: err=%v, want a refusal naming %q", conf, err, c.key)
+			}
+		}
+		clean := strings.ReplaceAll(c.conf, "%ws%", "")
+		if _, _, err := read(t, clean); err != nil {
+			t.Errorf("clean %q refused: %v", clean, err)
+		}
+	}
+}
+
 // monthly_budget_usd belongs to a sibling tool's shared conf: a number loads, and
 // an apikey or proxy profile may declare adapter=true, which survives parsing.
 func TestReadLoadsTheBudgetAndKeepsTheAdapterDeclaration(t *testing.T) {

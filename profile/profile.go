@@ -340,9 +340,18 @@ func ParseConf(name, text string, each func(k, v string) error) error {
 
 func checkKey(name, k, v string, lists Lists) error {
 	switch {
-	case k == "type" || k == "email" || k == "token" || k == "base_url" || k == "api_key" || k == "model" ||
+	case k == "type" || k == "email" || k == "model" ||
 		k == "adapter" || k == "tag" || k == "provider" || k == "context_discovered" || k == "window_sources" ||
 		k == "usage_route":
+	// These three values join the TAB-separated quota stdin line (cli/quota.go),
+	// which the core splits on every TAB: a whitespace character inside one
+	// silently shifts every later field, so a healthy profile reads as keyless
+	// (GH-1279). The launch refuses them as it refuses a whitespace
+	// excluded_models, naming the key and never echoing the value that carries it.
+	case k == "base_url" || k == "api_key" || k == "token":
+		if strings.ContainsAny(v, " \t\v\f") {
+			return fail("%s must not contain whitespace", k)
+		}
 	case k == "excluded_models":
 		if v == "" || strings.ContainsAny(v, " \t\v\f") || strings.HasPrefix(v, ",") || strings.HasSuffix(v, ",") || strings.Contains(v, ",,") {
 			return fail("excluded_models must be comma-separated exact model IDs")
