@@ -149,12 +149,18 @@ gate-install:
 gate-configure:
 	@zsh tests/cli_configure_test.zsh
 
+# uv builds its interpreter environment at .venv and refuses to build one over
+# a dangling .venv symlink — which a checkout copied from another machine can
+# carry — so the python suite would never even start. A dangling link is not
+# an environment: drop only that, never a real one.
+uv-pytest = { [ -L .venv ] && [ ! -e .venv ] && rm -f .venv; true; }; CCMORPH_LIB_DIR="$$PWD/lib" uv run python -m pytest
+
 gate-py:
-	@CCMORPH_LIB_DIR="$$PWD/lib" uv run python -m pytest tests/ -q
+	@$(uv-pytest) tests/ -q
 
 # The named python test files only, with gate-py's runner: test-guard runs a change's own tests through this.
 test-file:
-	@CCMORPH_LIB_DIR="$$PWD/lib" uv run python -m pytest -q $(FILES)
+	@$(uv-pytest) -q $(FILES)
 
 # The real CLI, feature by feature, in disposable homes (.agents/skills/verify-ccmorph): every gate feature.
 # Evidence lands in .verify/<UTC stamp>/.
