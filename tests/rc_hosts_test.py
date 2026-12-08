@@ -8199,3 +8199,792 @@ def test_no_kill_stub_forgets_the_core_probe():
         "process table), so an os.kill stub no longer witnesses \"gone\". "
         "Fix: stub m.probe too, as _orphan_host's probe stub does — a lambda "
         "over the test's own state.")
+
+
+# --------------------------------------------------------------------------- #
+# GH-1270: a control-plane denial of the bridge itself is one named episode,   #
+# not a storm of anonymous rc=69 lines.                                       #
+# --------------------------------------------------------------------------- #
+
+# The records from the issue, sanitized: the launcher's account line (PTY), the
+# complete native denial (PTY with its timestamp prefix, debug file anchored),
+# and the parent debug record of a successful work poll. The env id in the poll
+# line is the one the bridge already redacts to ... in diagnostics.
+GH1270_AS = ("ccmorph-rc: Remote Control as 'alex', inference via 'gw' "
+             "(https://api.anthropic.com)\r\n")
+GH1270_REG_DENY = ("[11:48:22] Error: Registration: Access denied (403): Request not allowed. "
+                   "Check your organization permissions.\r\n")
+GH1270_POLL_DENY = ("[11:48:22] Error: Poll: Access denied (403): Request not allowed. "
+                    "Check your organization permissions.\r\n")
+GH1270_FATAL_POLL = ("Fatal bridge error: Poll: Access denied (403): Request not allowed. "
+                     "Check your organization permissions.\n")
+GH1270_POLL_OK = ("[bridge:api] GET /v1/environments/bridge/env_01UUbBCivQNHHxieLw1A35AV"
+                  "/work/poll -> 200\n")
+
+
+def _start_1270(m, h, log="", debug="", started=1000.0):
+    """The start() seam of the #1270 tests: take the run's marks as the real
+    start() takes them (after rotation/unlink, before Popen -- mark_logs is what
+    start() calls), then append the bytes this run prints. The bridge is up;
+    an exit is tend() finding the FakeProc's rc."""
+    h.mark_logs()
+    m.LOGS.mkdir(parents=True, exist_ok=True)
+    for path, text in ((h.logfile, log), (h.debugfile, debug)):
+        if text:
+            with path.open("a") as f:      # a log outlives a restart: append
+                f.write(text)
+    h.proc, h.started = FakeProc(), started
+
+
+def _exit_1270(h, rc, now):
+    h.proc.rc = rc
+    assert h.tend(now) is False
+
+
+def test_gh1270_a_registration_denial_reports_once_naming_endpoint_status_and_profile(
+        tmp_path, monkeypatch, capsys):
+    """#1270: since 11:48 every folder exited rc=69 every minute and the log said
+    only `exited rc=69`; the cause was one claude.ai sign-in denied at
+    POST https://api.anthropic.com/v1/environments/bridge. A confirmed exit
+    replaces the anonymous line with one named line, and only that folder's
+    retry slows down (the reaping's bookkeeping stays)."""
+    m = load()
+    folder = str(tmp_path / "aleph")
+    h = m.Host(folder, "gw")
+    _start_1270(m, h, log=GH1270_AS + GH1270_REG_DENY)
+    _exit_1270(h, 69, 1001.0)
+    out = capsys.readouterr().out
+    lines = [l for l in out.splitlines() if "Remote Control blocked" in l]
+    assert len(lines) == 1
+    assert "POST https://api.anthropic.com/v1/environments/bridge" in lines[0]
+    assert "HTTP 403" in lines[0] and "profile=alex" in lines[0]
+    assert "exited rc=69" not in out
+    assert m.BLOCKED_RETRY_AFTER == 300
+    assert h.next_try == 1001.0 + m.BLOCKED_RETRY_AFTER
+    assert h.exited == 69                          # the reap's bookkeeping survives
+    assert m._rc_blocked == {("alex", "registration"): {folder}}
+
+
+def test_gh1270_a_fatal_poll_denial_after_a_healthy_run_is_named_as_poll(
+        tmp_path, monkeypatch, capsys):
+    """The fatal parent-debug record names the phase, and an rc=0 exit after a
+    long healthy run (GH-461's shape) is a denied poll, not a clean quit: the
+    line must name the poll endpoint and say its credential is the bridge's
+    registration context, not an observation of the native poll's own bearer."""
+    m = load()
+    h = m.Host(str(tmp_path / "aleph"), "gw")
+    _start_1270(m, h, log=GH1270_AS, debug=GH1270_FATAL_POLL)
+    _exit_1270(h, 0, 1000.0 + 48154)
+    out = capsys.readouterr().out
+    lines = [l for l in out.splitlines() if "Remote Control blocked" in l]
+    assert len(lines) == 1
+    assert "GET https://api.anthropic.com/…/work/poll" in lines[0]   # no env id spelled
+    assert "env_01UUb" not in out
+    assert "HTTP 403" in lines[0] and "profile=alex" in lines[0]
+    assert "registration credential" in lines[0] and "bearer" in lines[0]
+    assert "exited rc=0" not in out
+    assert h.next_try == 1000.0 + 48154 + m.BLOCKED_RETRY_AFTER
+
+
+def test_gh1270_eight_folders_on_one_account_answer_one_line_per_denied_endpoint(
+        tmp_path, monkeypatch, capsys):
+    """The incident: eight folders, one claude.ai sign-in, repeated minutes of
+    60-second retries -- 472 anonymous rc=69 lines in an hour. One account and
+    endpoint gets one line while the episode stands; when every folder's own
+    poll has answered, a later denial may report again. The recovery needs no
+    supervisor restart, and a clear episode is followed by the new line."""
+    m = load()
+    hosts = [m.Host(str(tmp_path / f"p{i}"), route) for i, route in
+             enumerate(["gw", "gw", "gw", "gw", "ds", "ds", "ds", "ds"])]
+    for minute in range(1, 4):                     # the denial's first minutes ...
+        for i, h in enumerate(hosts):              # ... and the retries after them
+            _start_1270(m, h, log=GH1270_AS + GH1270_REG_DENY)
+            _exit_1270(h, 69, 1000.0 + minute * 60 + i)
+            assert h.next_try == 1000.0 + minute * 60 + i + m.BLOCKED_RETRY_AFTER
+    out = capsys.readouterr().out
+    assert out.count("Remote Control blocked") == 1
+    assert "exited rc=69" not in out
+    assert m._rc_blocked == {("alex", "registration"): {h.folder for h in hosts}}
+    for i, h in enumerate(hosts):                  # the denial clears by itself
+        _start_1270(m, h, log=GH1270_AS, debug=GH1270_POLL_OK)
+        assert h.tend(1200.0 + i) is False
+    assert m._rc_blocked == {}
+    _start_1270(m, hosts[0], log=GH1270_AS + GH1270_FATAL_POLL, debug=GH1270_FATAL_POLL)
+    _exit_1270(hosts[0], 0, 2000.0)                # a later independent denial
+    assert capsys.readouterr().out.count("Remote Control blocked") == 1   # reported again
+
+
+def test_gh1270_recovery_is_the_folder_s_own_poll_200(tmp_path, monkeypatch, capsys):
+    """A blocked folder clears its part in the episode only on its own debug
+    file's work-poll 200: neither a sibling's success, nor uptime, nor a saved
+    pointer, nor the session list answering 200."""
+    m = load()
+    a, b = m.Host(str(tmp_path / "a"), "gw"), m.Host(str(tmp_path / "b"), "gw")
+    for h in (a, b):
+        _start_1270(m, h, log=GH1270_AS + GH1270_REG_DENY)
+        _exit_1270(h, 69, 1000.0)
+    assert m._rc_blocked[("alex", "registration")] == {a.folder, b.folder}
+    _start_1270(m, a, log=GH1270_AS)               # a is up and quiet: no proof yet
+    a.tend(1002.0)
+    assert m._rc_blocked[("alex", "registration")] == {a.folder, b.folder}
+    _start_1270(m, b, log=GH1270_AS, debug=GH1270_POLL_OK)   # b's own poll answers
+    b.tend(1003.0)
+    assert m._rc_blocked[("alex", "registration")] == {a.folder}
+    assert a.blocked == ("alex", "registration") and b.blocked is None
+
+
+@pytest.mark.parametrize("log, debug", [
+    pytest.param("", "", id="bare-69"),
+    pytest.param(GH1270_REG_DENY, "", id="denial-without-the-launcher-line"),
+    pytest.param("API Error: 403 Forbidden\r\n", "", id="route-403-pty"),
+    pytest.param("", "[bridge:api] POST /v1/messages -> 403\n", id="route-403-debug"),
+    pytest.param("[11:48:22] Error: Registration: Access denied (401)\r\n", "", id="401-not-403"),
+    pytest.param(GH1270_AS.replace("'alex'", "'alex west'") + GH1270_REG_DENY, "",
+                 id="account-word-unconfirmed"),
+])
+def test_gh1270_an_unattributed_exit_keeps_the_anonymous_line_and_the_backoff(
+        tmp_path, monkeypatch, capsys, log, debug):
+    """A bare rc=69, a route's own 403, another status, or an account the
+    launcher never named must not get the blocked report or the slow retry --
+    the ordinary handling is the truthful one for an exit the logs do not
+    explain."""
+    m = load()
+    h = m.Host(str(tmp_path / "a"), "gw")
+    _start_1270(m, h, log=log, debug=debug)
+    _exit_1270(h, 69, 1001.0)
+    out = capsys.readouterr().out
+    assert "Remote Control blocked" not in out
+    assert "exited rc=69" in out
+    assert h.next_try == 1001.0 + h.backoff and h.backoff == 2 * m.BACKOFF_MIN
+    assert m._rc_blocked == {}
+
+
+def test_gh1270_an_earlier_run_s_denial_is_not_this_run_s(tmp_path, monkeypatch, capsys):
+    """The log outlives the run: what the run before this one printed cannot
+    attribute this one's exit."""
+    m = load()
+    h = m.Host(str(tmp_path / "a"), "gw")
+    m.LOGS.mkdir(parents=True, exist_ok=True)
+    h.logfile.write_text(GH1270_AS + GH1270_REG_DENY)   # bytes of a run before this
+    _start_1270(m, h)                                   # this run prints nothing new
+    _exit_1270(h, 69, 1001.0)
+    out = capsys.readouterr().out
+    assert "Remote Control blocked" not in out and "exited rc=69" in out
+    assert m._rc_blocked == {}
+
+
+def test_gh1270_a_session_child_s_own_log_never_attributes_an_exit(
+        tmp_path, monkeypatch, capsys):
+    """Child logs are read by --check-bypass, never for exit attribution: their
+    403 is a session's or a route's, not the bridge's."""
+    m = load()
+    h = m.Host(str(tmp_path / "a"), "gw")
+    _start_1270(m, h, log=GH1270_AS)
+    (m.LOGS / f"{h.debugfile.stem}-cse_01X.log").write_text(GH1270_FATAL_POLL)
+    _exit_1270(h, 1, 1001.0)
+    out = capsys.readouterr().out
+    assert "Remote Control blocked" not in out and "exited rc=1" in out
+    assert m._rc_blocked == {}
+
+
+def test_gh1270_a_denial_the_bridge_rod_out_is_not_why_it_exited(
+        tmp_path, monkeypatch, capsys):
+    """GH-461: a fatal-looking poll denial can clear without an operator. A run
+    whose own poll answered 200 after the denial exited for some other reason:
+    a nonfatal 403 gets no blocked line and no slow retry."""
+    m = load()
+    h = m.Host(str(tmp_path / "a"), "gw")
+    _start_1270(m, h, log=GH1270_AS, debug=GH1270_FATAL_POLL + GH1270_POLL_OK)
+    _exit_1270(h, 1, 1001.0)
+    out = capsys.readouterr().out
+    assert "Remote Control blocked" not in out and "exited rc=1" in out
+    assert h.next_try == 1001.0 + h.backoff
+    assert m._rc_blocked == {}
+
+
+def test_gh1270_a_long_run_s_truncation_loses_neither_the_account_nor_the_denial(
+        tmp_path, monkeypatch, capsys):
+    """bound_logs caps a running host's log in place: the exit reader rebases
+    with it, and the launcher line already observed stays in memory -- a long
+    healthy run may not lose its account just because the head moved into the
+    .log.1 copy."""
+    m = load()
+    monkeypatch.setattr(m, "LOG_CAP", 64)          # a busy run reaches this
+    h = m.Host(str(tmp_path / "aleph"), "gw")
+    _start_1270(m, h, log=GH1270_AS)
+    h.tend(1001.0)                                 # alive: the account word is read
+    assert h.launch_account == "alex"
+    with h.logfile.open("a") as f:
+        f.write("x" * 100 + "\n")                  # grown past the cap
+    h.bound_logs()
+    assert (h.block_state[h.logfile][0], h.block_state[h.logfile][2]) == (0, "")
+    with h.logfile.open("a") as f:
+        f.write(GH1270_REG_DENY)                   # the denial the plane still gives
+    _exit_1270(h, 69, 1002.0)
+    out = capsys.readouterr().out
+    assert "Remote Control blocked" in out and "profile=alex" in out
+    assert "exited rc=69" not in out
+    assert h.next_try == 1002.0 + m.BLOCKED_RETRY_AFTER
+
+
+def test_gh1270_a_config_edit_that_restarts_a_host_does_not_re_arm_its_line(
+        tmp_path, monkeypatch, capsys):
+    """A reload whose route/tier edit restarts a blocked folder is not recovery
+    and not new news: the episode stands with the folder in it, so the named
+    line is not written again and no anonymous exit line returns."""
+    m = load()
+    folder = str(tmp_path / "a")
+    h = m.Host(folder, "gw")
+    _start_1270(m, h, log=GH1270_AS + GH1270_REG_DENY)
+    _exit_1270(h, 69, 1001.0)
+    later = m.Host(folder, "ds")                   # the operator edited the route word
+    _start_1270(m, later, log=GH1270_AS + GH1270_REG_DENY)
+    _exit_1270(later, 69, 2001.0)
+    out = capsys.readouterr().out
+    assert out.count("Remote Control blocked") == 1
+    assert "exited rc=69" not in out
+    assert m._rc_blocked == {("alex", "registration"): {folder}}
+
+
+def test_gh1270_an_analog_edge_is_never_blocked(tmp_path, monkeypatch, capsys):
+    """The shared edge is no bridge: the same bytes in an edge's log keep the
+    ordinary exit handling, and the edge is not enrolled in an episode."""
+    m = load()
+    e = m.Host(str(tmp_path / "bridge"), "gw")
+    e.edge, e.logfile = True, m.LOGS / "edge-gw.log"
+    _start_1270(m, e, log=GH1270_AS + GH1270_REG_DENY)
+    _exit_1270(e, 69, 1001.0)
+    out = capsys.readouterr().out
+    assert "Remote Control blocked" not in out and "exited rc=69" in out
+    assert m._rc_blocked == {} and e.blocked is None
+
+
+def test_gh1270_a_folder_removed_from_the_config_leaves_its_episode(
+        tmp_path, monkeypatch, capsys):
+    """A folder that leaves the config takes its part in a blocked episode with
+    it (the edit_config writer's own path: a removed line is a stopped host);
+    while folders remain the episode still stands, and the storm stays one
+    line. Drive main() with the scripted clock: eight-folder shape, two here."""
+    m = load()
+    a, b = tmp_path / "a", tmp_path / "b"
+    for d in (a, b):
+        d.mkdir()
+    cfg = tmp_path / "rc-hosts"
+    cfg.write_text(f"route=gw\n{a}\n{b}\n")
+    clock, ticks = [1000.0], [0]
+
+    def start(self):
+        if self.edge:                              # the shared edge stays up
+            self.proc, self.started = FakeProc(), clock[0]
+            return
+        self.mark_logs()                           # as the real start() does
+        with self.logfile.open("a") as f:          # the denial, this run's own
+            f.write(GH1270_AS + GH1270_REG_DENY)
+        self.proc, self.started = FakeProc(69), clock[0]
+
+    def sleep(seconds):
+        clock[0] += seconds
+        ticks[0] += 1
+        if ticks[0] == 5:                          # the operator drops b's line
+            cfg.write_text(f"route=gw\n{a}\n")
+        if ticks[0] == 7:
+            raise SystemExit
+
+    run_main(m, monkeypatch, tmp_path, cfg, start, sleep, clock=clock)
+    out = capsys.readouterr().out
+    assert out.count("Remote Control blocked") == 1
+    assert "exited rc=69" not in out               # every folder exit was the named kind
+    assert m._rc_blocked == {("alex", "registration"): {str(a)}}
+
+
+def _registry_denied_scene(m, monkeypatch, answer):
+    """The active-list reader with a named account and one repo host, answering
+    from `answer`."""
+    monkeypatch.setattr(m, "host_envs", lambda folders: {"env_01R": "repo"})
+    monkeypatch.setattr(m, "account_token", lambda: "tok")
+    monkeypatch.setattr(m, "account_name", lambda: "alex")
+    monkeypatch.setattr(m, "keychain_service", lambda: "Claude Code-credentials-1a2b3c4d")
+    return serve_lists(m, monkeypatch, answer)
+
+
+def test_gh1270_an_active_list_403_is_named_once_and_never_an_empty_account(
+        tmp_path, monkeypatch, capsys):
+    """The supervisor's own registry read met the same denial as the bridges
+    (`active session check failed: HTTP Error 403: Forbidden` over and over).
+    The 403 is an authorization answer: the real HTTPError is kept, its denial
+    body is never sampled into the log, the line names the endpoint, the status
+    and the Keychain OAuth context checked, and the caller gets its ordinary
+    failure -- never the empty success of a registry that answered with none."""
+    for body, ctype in ((b'<html>denied: tok-secret-canary body-secret-canary organization'
+                         b' permissions</html>', "text/html"),
+                        (b'{"error": {"message": "tok-secret-canary denied"}}',
+                         "application/json")):
+        m = load()                      # a fresh module: each body is its own episode
+        requests = _registry_denied_scene(m, monkeypatch,
+                                          lambda req: http_error(403, body, ctype))
+        for _ in range(3):
+            assert m.host_sessions(["repo"], "active") == ("", [])
+        out = capsys.readouterr().out
+        lines = [l for l in out.splitlines() if "active session check blocked" in l]
+        assert len(lines) == 1                          # one line per episode
+        assert "GET https://api.anthropic.com/v1/code/sessions (statuses=active)" in lines[0]
+        assert "HTTP 403" in lines[0]
+        assert "profile=alex" in lines[0] and "Claude Code-credentials-1a2b3c4d" in lines[0]
+        assert "tok-secret-canary" not in out and "body-secret-canary" not in out
+        assert "malformed" not in out                   # the denial body was never sampled
+        assert len(requests) == 3                       # no retry loop from the handling
+
+
+def test_gh1270_the_registry_denial_resets_only_on_a_complete_active_read(
+        tmp_path, monkeypatch, capsys):
+    """The episode closes on a complete successful active read only: an archived
+    read, a page that failed partway or a refresh attempt keeps it standing --
+    and a denial after a success is a new episode with its own one line."""
+    m = load()
+    mode = {"what": "deny"}
+
+    def answer(req):
+        q = urllib.parse.parse_qs(urllib.parse.urlparse(req.full_url).query)
+        if mode["what"] == "deny" or (mode["what"] == "late-page" and q.get("cursor")):
+            raise http_error(403, b"<html>denied tok-canary</html>", "text/html")
+        if mode["what"] == "late-page":
+            return ListAnswer(200, json.dumps(
+                {"data": [{"id": "cse_01", "environment_id": "env_01R"}],
+                 "next_cursor": "cur-2"}).encode(), "application/json")
+        if mode["what"] == "empty":
+            return ListAnswer(200, b'{"data": []}', "application/json")
+        return ListAnswer(200, json.dumps(
+            {"data": [{"id": "cse_01", "environment_id": "env_01R"}]}).encode(),
+            "application/json")
+
+    _registry_denied_scene(m, monkeypatch, answer)
+    seen = [0]
+
+    def blocked_now():
+        out = capsys.readouterr().out
+        total = seen[0] + out.count("active session check blocked")
+        seen[0] = total
+        return total, out
+
+    assert m.host_sessions(["repo"], "active") == ("", [])
+    assert blocked_now()[0] == 1
+    assert m.host_sessions(["repo"], "active") == ("", [])
+    assert blocked_now()[0] == 1                        # the episode, not three lines
+    mode["what"] = "success"                            # a complete active read
+    token, rows = m.host_sessions(["repo"], "active")
+    assert token and len(rows) == 1
+    assert blocked_now()[0] == 1
+    mode["what"] = "late-page"                          # page 1 up, page 2 denied
+    assert m.host_sessions(["repo"], "active") == ("", [])
+    assert blocked_now()[0] == 2                        # a new episode: its own line
+    assert m.host_sessions(["repo"], "active") == ("", [])
+    assert blocked_now()[0] == 2                        # the partial 200 reset nothing
+    mode["what"] = "deny"
+    assert m.host_sessions(["repo"], "archived") == ("", [])
+    _, out = blocked_now()
+    assert "active session check blocked" not in out    # archived keeps its own line
+    assert "archived session check failed" in out
+    mode["what"] = "empty"                              # a valid empty registry closes it
+    token, rows = m.host_sessions(["repo"], "active")
+    assert token == "tok" and rows == []
+
+
+def test_gh1270_a_denied_list_removes_no_pick_and_parks_nothing(
+        tmp_path, monkeypatch, capsys):
+    """A refused read is not an empty account: the pick cleanup keeps every
+    word it could not prove abandoned, and the idle park sees no sessions to
+    end. The on-demand list fails as it always has, without deleting."""
+    m = load()
+    m.SESSION_WORDS.mkdir(parents=True, exist_ok=True)
+    (m.SESSION_WORDS / "cse_01W").write_text("oli")
+    monkeypatch.setattr(m, "session_pid", lambda sid: None)   # no process: a 200-empty
+                                                              # list would remove the word
+    monkeypatch.setattr(m, "host_envs", lambda folders: {"env_01R": "repo"})
+    monkeypatch.setattr(m, "account_token", lambda: "tok")
+    serve_lists(m, monkeypatch, lambda req: http_error(403, b"no", "text/plain"))
+    assert m.list_sessions(["repo"]) is None
+    assert (m.SESSION_WORDS / "cse_01W").exists()
+    assert m.park_idle(["repo"], 1000.0, {}, 1.0) == []   # no sessions seen, none ended
+
+
+class _HealthClock:
+    """`time` for --check-health tests: sleep advances the window and fires the
+    writes scheduled with at(), so a line can land early, late, or split across
+    two reads exactly where the test puts it."""
+
+    def __init__(self):
+        self.now = 0.0
+        self.pending = []
+
+    def at(self, when, fn):
+        self.pending.append((when, fn))
+        self.pending.sort(key=lambda p: p[0])
+
+    def monotonic(self):
+        return self.now
+
+    def sleep(self, seconds):
+        self.now += seconds
+        while self.pending and self.pending[0][0] <= self.now:
+            self.pending.pop(0)[1]()
+
+
+def _appending(path, text):
+    def go():
+        with path.open("a") as f:
+            f.write(text)
+    return go
+
+
+def _health_scene(m, monkeypatch, folders):
+    """A --check-health run's world: a config over `folders`, the supervisor log
+    present and empty, and a registry answering with a valid empty list (a test
+    replaces that answer when it wants the denial)."""
+    cfg = folders[0][3]                            # each folder tuple carries the config
+    m.LOGS.mkdir(parents=True, exist_ok=True)      # where Host's own log naming lands
+    log = cfg.parent / "rc-hosts.log"
+    log.write_text("")
+    monkeypatch.setattr(m, "SUPERVISOR_LOG", log)
+    monkeypatch.setattr(m, "account_token", lambda: "tok")
+    monkeypatch.setattr(m, "sessions", lambda token, status: [])
+    paths = {}
+    for f, route, args, _ in folders:
+        h = m.Host(f, route, args)
+        paths[f] = (h.logfile, h.debugfile, log)
+    return cfg, paths
+
+
+def _health_folders(tmp_path, pinned=False):
+    cfg = tmp_path / "rc-hosts"
+    a, b = str(tmp_path / "a"), str(tmp_path / "b")
+    cfg.write_text(f"route=gw\n{a}\n"
+                   + (f"{b} route=ds -- --session-id session_01X\n" if pinned else ""))
+    return [(a, "gw", (), cfg)] + ([(b, "ds", ("--session-id", "session_01X"), cfg)]
+                                   if pinned else [])
+
+
+def _health_run(m, monkeypatch, cfg, clock, seconds=3):
+    monkeypatch.setattr(m, "time", clock)
+    return m.main(["--check-health", "--config", str(cfg), "--window-seconds", str(seconds)])
+
+
+def test_gh1270_check_health_passes_a_window_of_polls_and_a_live_registry(
+        tmp_path, monkeypatch, capsys):
+    """The hour the fix is judged on is this window, scaled: every folder's own
+    fresh work-poll 200, no rc=69, no 403, and the active registry answering
+    (a valid empty list counts) at the start and at the end. Pinned folders and
+    route overrides are folders too."""
+    m = load()
+    folders = _health_folders(tmp_path, pinned=True)
+    cfg, paths = _health_scene(m, monkeypatch, folders)
+    clock = _HealthClock()
+    clock.at(1.2, _appending(paths[folders[0][0]][1], GH1270_POLL_OK))
+    clock.at(2.4, _appending(paths[folders[1][0]][1], GH1270_POLL_OK))
+    assert _health_run(m, monkeypatch, cfg, clock) == 0
+    out = capsys.readouterr()
+    assert "2/2 folders polled" in out.out and "2 active-registry checks ok" in out.out
+    assert "3s elapsed" in out.out
+    assert out.err == ""
+
+
+def test_gh1270_check_health_earns_no_credit_for_lines_predating_the_window(
+        tmp_path, monkeypatch, capsys):
+    """The bookmark is the whole witness: a work-poll 200 from before the check
+    started -- the run before the fix -- proves nothing."""
+    m = load()
+    cfg, paths = _health_scene(m, monkeypatch, _health_folders(tmp_path))
+    debug = paths[_health_folders(tmp_path)[0][0]][1]
+    with debug.open("a") as f:
+        f.write(GH1270_POLL_OK)                    # an earlier run's success
+    assert _health_run(m, monkeypatch, cfg, _HealthClock()) == 1
+    assert "no fresh [bridge:api] work-poll 200" in capsys.readouterr().err
+
+
+def test_gh1270_check_health_requires_every_folder_including_the_pin(
+        tmp_path, monkeypatch, capsys):
+    m = load()
+    folders = _health_folders(tmp_path, pinned=True)
+    cfg, paths = _health_scene(m, monkeypatch, folders)
+    clock = _HealthClock()
+    clock.at(0.5, _appending(paths[folders[0][0]][1], GH1270_POLL_OK))
+    assert _health_run(m, monkeypatch, cfg, clock) == 1
+    err = capsys.readouterr().err
+    assert f"{folders[1][0]}: no fresh" in err      # the pinned, route-overridden folder
+    assert folders[0][0] not in err
+
+
+@pytest.mark.parametrize("writes", [
+    pytest.param([(0.5, "2026-12-08 13:43:11 /x: exited rc=69 after 1s; retry in 60s\n")],
+                 id="early"),
+    pytest.param([(2.5, "2026-12-08 14:43:05 /x: exited rc=69 after 2s; retry in 60s\n")],
+                 id="late"),
+    pytest.param([(0.5, "2026-12-08 13:43:11 /x: exi"), (1.5, "ted rc=69 after 1s\n")],
+                 id="split-across-reads"),
+])
+def test_gh1270_check_health_fails_on_rc69_wherever_it_lands(
+        tmp_path, monkeypatch, capsys, writes):
+    """One `exited rc=69` anywhere in the hour -- including a line the 1 s reads
+    split in half -- fails the window."""
+    m = load()
+    folders = _health_folders(tmp_path)
+    cfg, paths = _health_scene(m, monkeypatch, folders)
+    clock = _HealthClock()
+    log = paths[folders[0][0]][2]
+    for when, text in writes:
+        clock.at(when, _appending(log, text))
+    clock.at(0.4, _appending(paths[folders[0][0]][1], GH1270_POLL_OK))
+    assert _health_run(m, monkeypatch, cfg, clock) == 1
+    assert "supervisor logged a bridge exit with rc=69" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize("which, text", [
+    pytest.param("debug", "[bridge:api] POST /v1/environments/bridge bridgeId=b_01 "
+                         "-> 403\n", id="debug-status"),
+    pytest.param("log", "[11:48:22] Error: Registration: Access denied (403): Request "
+                        "not allowed. Check your organization permissions.\r\n", id="pty-error"),
+])
+def test_gh1270_check_health_fails_on_a_bridge_403(tmp_path, monkeypatch, capsys, which, text):
+    """A native 403 field in a watched bridge log during the window fails it,
+    naming the folder."""
+    m = load()
+    folders = _health_folders(tmp_path)
+    cfg, paths = _health_scene(m, monkeypatch, folders)
+    clock = _HealthClock()
+    idx = 1 if which == "debug" else 0
+    clock.at(0.6, _appending(paths[folders[0][0]][idx], text))
+    clock.at(0.4, _appending(paths[folders[0][0]][1], GH1270_POLL_OK))
+    assert _health_run(m, monkeypatch, cfg, clock) == 1
+    err = capsys.readouterr().err
+    assert folders[0][0] in err and "HTTP 403" in err
+
+
+def test_gh1270_check_health_reads_status_fields_not_any_403(tmp_path, monkeypatch, capsys):
+    """`403` as bytes, a path or a duration is not a refusal; only the native
+    status/error fields are."""
+    m = load()
+    folders = _health_folders(tmp_path)
+    cfg, paths = _health_scene(m, monkeypatch, folders)
+    clock = _HealthClock()
+    clock.at(0.5, _appending(paths[folders[0][0]][1],
+                             "[bridge:api] GET /v1/messages -> 200 bytes=4033 ms=403 "
+                             "/x/403-thing\n" + GH1270_POLL_OK))
+    assert _health_run(m, monkeypatch, cfg, clock) == 0
+    assert "HTTP 403" not in capsys.readouterr().err
+
+
+def test_gh1270_check_health_fails_on_a_line_the_deadline_caught_half_written(
+        tmp_path, monkeypatch, capsys):
+    """A line still being written when the deadline drains cannot hide a failure:
+    the window that ends on a half-written line failed to read its own end, so
+    it fails rather than certify it."""
+    m = load()
+    folders = _health_folders(tmp_path)
+    cfg, paths = _health_scene(m, monkeypatch, folders)
+    clock = _HealthClock()
+    log = paths[folders[0][0]][2]
+    clock.at(0.4, _appending(paths[folders[0][0]][1], GH1270_POLL_OK))
+    clock.at(2.5, _appending(log, "2026-12-08 14:43:04 /x: exited rc="))   # no newline yet
+    assert _health_run(m, monkeypatch, cfg, clock) == 1
+    assert "still being written at the deadline" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize("damage", ["replaced", "truncated", "config"])
+def test_gh1270_check_health_fails_closed_on_an_input_gap(
+        tmp_path, monkeypatch, capsys, damage):
+    """A watched file replaced or truncated, or the config edited, mid-window:
+    the witness cannot certify what it could not keep reading, so the window
+    fails closed -- it does not lend the gap's absence to the pass."""
+    m = load()
+    folders = _health_folders(tmp_path)
+    cfg, paths = _health_scene(m, monkeypatch, folders)
+    debug = paths[folders[0][0]][1]
+    with debug.open("a") as f:                     # bytes at the bookmark
+        f.write("seed\n")
+    clock = _HealthClock()
+    if damage == "replaced":
+        def break_it():
+            (debug.parent / "sneaky").write_text(GH1270_POLL_OK)
+            os.replace(debug.parent / "sneaky", debug)
+    elif damage == "truncated":
+        def break_it():
+            os.truncate(debug, 0)
+    else:
+        def break_it():
+            cfg.write_text(cfg.read_text() + f"{tmp_path / 'c'}\n")
+    clock.at(1.0, break_it)
+    clock.at(0.5, _appending(debug, GH1270_POLL_OK))
+    assert _health_run(m, monkeypatch, cfg, clock) == 1
+    err = capsys.readouterr().err
+    assert {"replaced": "replaced", "truncated": "truncated",
+            "config": "config changed mid-window"}[damage] in err
+
+
+@pytest.mark.parametrize("boom", [403, "timeout", "skipped"])
+def test_gh1270_check_health_registry_lookups_must_answer(
+        tmp_path, monkeypatch, capsys, boom):
+    """The active-registry check at the start, every 60 s and at the end: a 403,
+    a timeout or a lookup that cannot even be made is not an empty registry."""
+    m = load()
+    folders = _health_folders(tmp_path)
+    cfg, paths = _health_scene(m, monkeypatch, folders)
+    clock = _HealthClock()
+    clock.at(0.5, _appending(paths[folders[0][0]][1], GH1270_POLL_OK))
+
+    def deny(token, status):
+        if boom == "403":
+            raise http_error(403, b"<html>denied</html>", "text/html")
+        if boom == "timeout":
+            raise urllib.error.URLError("timed out")
+        raise ValueError("no unique Claude account profile")
+    monkeypatch.setattr(m, "sessions", deny)
+    assert _health_run(m, monkeypatch, cfg, clock) == 1
+    err = capsys.readouterr().err
+    assert "active-sessions lookup failed" in err
+
+
+def test_gh1270_check_health_writes_nothing(tmp_path, monkeypatch, capsys):
+    """The witness is read-only: after a passing window every watched file, the
+    config and the logs directory hold exactly what they held before it."""
+    m = load()
+    folders = _health_folders(tmp_path)
+    cfg, paths = _health_scene(m, monkeypatch, folders)
+    debug = paths[folders[0][0]][1]
+    clock = _HealthClock()
+    clock.at(0.5, _appending(debug, GH1270_POLL_OK))
+    assert _health_run(m, monkeypatch, cfg, clock) == 0
+    capsys.readouterr()
+    # A second run's bookmark sits where the first window ended: nothing the
+    # witness read changed size, identity or the directory's membership.
+    before = {p.name: p.stat().st_ino for p in sorted(m.LOGS.iterdir())} if m.LOGS.exists() else {}
+    cfg_stat = cfg.stat()
+    clock2 = _HealthClock()
+    assert _health_run(m, monkeypatch, cfg, clock2) == 1      # nothing polled in window 2
+    after = {p.name: p.stat().st_ino for p in sorted(m.LOGS.iterdir())} if m.LOGS.exists() else {}
+    assert before == after
+    assert cfg.stat().st_ino == cfg_stat.st_ino and cfg.stat().st_size == cfg_stat.st_size
+    assert "2/2" not in capsys.readouterr().out
+
+
+def test_gh1270_check_health_refuses_an_empty_or_unreadable_config(tmp_path, monkeypatch, capsys):
+    m = load()
+    cfg = tmp_path / "rc-hosts"
+    cfg.write_text("route=gw\n")                   # settings only: no folders
+    monkeypatch.setattr(m, "SUPERVISOR_LOG", tmp_path / "rc-hosts.log")
+    monkeypatch.setattr(m, "time", _HealthClock())
+    assert m.main(["--check-health", "--config", str(cfg)]) == 1
+    assert "hosts no folders" in capsys.readouterr().err
+    assert m.main(["--check-health", "--config", str(tmp_path / "gone")]) == 1
+    assert "cannot read the config" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize("value, says", [
+    pytest.param("0", "between 1 and 3600", id="zero"),
+    pytest.param("3601", "between 1 and 3600", id="over"),
+    pytest.param("x", "whole number", id="not-a-number"),
+])
+def test_gh1270_window_seconds_is_bounded(tmp_path, monkeypatch, capsys, value, says):
+    m = load()
+    with pytest.raises(SystemExit):
+        m.main(["--check-health", "--window-seconds", value])
+    assert says in capsys.readouterr().err
+
+
+def test_gh1270_window_seconds_requires_the_health_mode(tmp_path, monkeypatch, capsys):
+    m = load()
+    with pytest.raises(SystemExit):
+        m.main(["--window-seconds", "10"])
+    assert "--window-seconds goes with --check-health" in capsys.readouterr().err
+    with pytest.raises(SystemExit):
+        m.main(["--check-bypass", "--check-health"])
+    assert "do not go with --check-bypass" in capsys.readouterr().err
+
+
+def test_gh1270_readme_names_the_denied_credential_and_the_live_hour():
+    """#1270's second criterion is operator procedure, and it is this file that
+    carries it: the denied credential is the launcher's claude.ai sign-in (read
+    from a fresh `Remote Control as` line), the config dir comes from a filtered
+    `ccmorph _env`, the organization from a field-limited `claude auth status`,
+    the one confirmable Team/Enterprise setting is Admin settings -> Claude Code
+    -> Cloud sessions (with the upstream reports for both the org switch and the
+    personal-plan refusal), no secret is ever posted, and the clean hour is the
+    `--check-health` window. Without these lines an operator would post tokens,
+    blame the inference route, or call a quiet log an all-clear."""
+    readme = (SCRIPT.parent / "README.md").read_text()
+    assert "Remote Control as" in readme                 # the account, fresh, not the route
+    assert "ccmorph _env" in readme and "CLAUDE_CONFIG_DIR" in readme
+    assert "never dump" in readme                        # the env is filtered, not shown
+    assert "claude auth status" in readme
+    for field in ("loggedIn", "authMethod", "subscriptionType", "orgName", "orgId"):
+        assert field in readme                           # only these fields are published
+    assert "Admin settings" in readme and "Cloud sessions" in readme
+    assert "anthropics/claude-code/issues/106207" in readme   # the org-switch report
+    assert "anthropics/claude-code/issues/34504" in readme    # the personal-plan refusal
+    assert "Publish no token" in readme                  # the canary rule
+    assert "--check-health --window-seconds 3600" in readme
+    assert "empty valid registry counts" in readme
+
+
+def test_gh1270_the_debug_file_s_own_timestamp_does_not_blind_the_reader(
+        tmp_path, monkeypatch, capsys):
+    """The real debug lines carry Claude Code's own ISO stamp before the record
+    (`2026-12-08T03:48:22Z Fatal bridge error: Poll: ...` -- the issue's own
+    quote); the record's literal is the anchor, not column zero."""
+    m = load()
+    h = m.Host(str(tmp_path / "aleph"), "gw")
+    _start_1270(m, h, log=GH1270_AS, debug="2026-12-08T03:48:22Z " + GH1270_FATAL_POLL)
+    _exit_1270(h, 0, 59154.0)
+    out = capsys.readouterr().out
+    assert "Remote Control blocked" in out and "exited rc=0" not in out
+
+
+def test_gh1270_a_line_that_never_ends_makes_the_run_unattributable(
+        tmp_path, monkeypatch, capsys):
+    """A writer streaming one unterminated line (a verbose session, no newline
+    for megabytes) must not grow the reader's carry forever: past any length a
+    native record could need, the file stops being evidence and the exit keeps
+    the ordinary handling -- doubt is unknown, never a claim."""
+    m = load()
+    h = m.Host(str(tmp_path / "a"), "gw")
+    _start_1270(m, h, log=GH1270_AS)
+    h.tend(1001.0)                                   # the account word lands
+    with h.debugfile.open("a") as f:                 # then one endless line
+        f.write("z" * (m.TAIL + 10))
+    h.tend(1002.0)                                   # the carry trips the cap here
+    with h.debugfile.open("a") as f:                 # a denial after the flood waits
+        f.write("\n" + GH1270_FATAL_POLL)            # on a reader that stopped
+    _exit_1270(h, 69, 1003.0)
+    out = capsys.readouterr().out
+    assert "Remote Control blocked" not in out and "exited rc=69" in out
+
+
+def test_gh1270_check_health_names_an_endless_line_a_gap(tmp_path, monkeypatch, capsys):
+    m = load()
+    folders = _health_folders(tmp_path)
+    cfg, paths = _health_scene(m, monkeypatch, folders)
+    debug = paths[folders[0][0]][1]
+    clock = _HealthClock()
+    clock.at(0.5, _appending(debug, "z" * (m.TAIL + 10)))     # never terminated
+    assert _health_run(m, monkeypatch, cfg, clock) == 1
+    assert "grew past any record" in capsys.readouterr().err
+
+
+def test_gh1270_a_denial_report_survives_an_unreadable_account(
+        tmp_path, monkeypatch, capsys):
+    """The report runs inside host_sessions' except arm: the account helpers
+    refuse by raising (SystemExit on ambiguity, OSError on a partial install),
+    and a refusal's SystemExit reaching main would take the supervisor -- and
+    every bridge with it -- down into the very crash storm #1270 exists to end.
+    The line names what is known and marks the rest <unreadable>."""
+    m = load()
+
+    def boom_account():
+        raise SystemExit(1)
+
+    def boom_keychain():
+        raise OSError("no keychain here")
+    monkeypatch.setattr(m, "account_name", boom_account)
+    monkeypatch.setattr(m, "keychain_service", boom_keychain)
+    m.report_registry_denied()
+    out = capsys.readouterr().out
+    assert "profile=<none>" in out and "(keychain <unreadable>)" in out
+    assert "active session check blocked" in out

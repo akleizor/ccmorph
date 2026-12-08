@@ -238,6 +238,61 @@ same id must appear on the next Stark refresh; a correct feed with a missing Sta
 row is consumer-side evidence, not a reason to change the feed again. Step 3 is an
 authenticated UI/runtime observation and happens after this change lands.
 
+### When every bridge is denied: the 403 blocked episode
+
+`Remote Control blocked: POST https://api.anthropic.com/v1/environments/bridge
+answered HTTP 403 for Claude Code claude.ai sign-in profile=<account>` (or the same
+for the work poll) names the failure the anonymous `exited rc=69` storm used to hide:
+the control plane is refusing the bridge itself. One line per blocked account and
+endpoint while it lasts; the folders hold their retries to one every 300 s until the
+denial clears on its own — a restart of the supervisor is never what recovers it.
+
+The denied credential is the **folder's launcher account**: the claude.ai sign-in
+named in a **fresh** `ccmorph-rc: Remote Control as '<profile>'` line in that folder's
+log under `profiles/.rc-bridge/logs/` (the newest host's line, never an old run's). It
+is not the `route=`/`inference=` profile — that only serves model calls — and it is not
+the sign-in in the terminal where you read the log.
+
+To name the account, its credential source and the organization in the issue, use
+three read-only commands. Publish no token, refresh token, API key or raw
+`claude auth status` JSON — only the profile name, the credential source (its Keychain
+item), and the organization, its identifier only if appropriate:
+
+```sh
+profile=<account>                 # from a fresh launcher line, as above
+dir=$(ccmorph _env "$profile" | sed -n 's/^CLAUDE_CONFIG_DIR=//p')  # its effective
+                                  # config dir; filter to this one name — never dump
+                                  # or eval the whole environment
+CLAUDE_CONFIG_DIR="$dir" env -i HOME="$HOME" USER="$(id -un)" PATH="$PATH" \
+  claude auth status | jq '{loggedIn, authMethod, subscriptionType, orgName, orgId}'
+```
+
+- **Team or Enterprise**: have an admin of that organization check **Admin settings →
+  Claude Code → Cloud sessions**; the setting's own note says turning it off also turns
+  Remote Control off ([reported upstream](https://github.com/anthropics/claude-code/issues/106207)).
+  Name the setting and its shown state in the issue; change it only once it is the
+  confirmed denial, and only through whoever owns the organization.
+- **A personal plan, an already-enabled setting, or an ambiguous organization**: no
+  setting is confirmed — [the same refusal has been reported on a personal plan](https://github.com/anthropics/claude-code/issues/34504).
+  Say what is missing, and escalate the sanitized observation (timestamps, operation,
+  HTTP status, Claude version) to Anthropic. Do not "fix" a refusal by re-running the
+  login or moving inference: neither is the credential the plane refused.
+
+Once the Claude app shows every configured folder Ready again, one read-only window
+proves it on the affected Mac (add `--config PATH` if the supervisor watches another
+file, and `CCMORPH_STATE_DIR` if its state root was moved):
+
+```sh
+addons/remote-control/ccmorph-rc-hosts --check-health --window-seconds 3600
+```
+
+For the whole hour it follows the supervisor log and each configured folder's bridge
+logs, and asks the account's active-session registry at the start, every minute and at
+the end. Exit 0 needs every folder's own fresh work-poll 200, no `exited rc=69`, no
+bridge HTTP 403 and the registry answering — an empty valid registry counts. Anything
+it could not read (a rotated file, a config edit, a half-written line) fails the
+window rather than lend its absence to a pass.
+
 A conversation that moves between providers carries thinking blocks the previous one signed; a provider may refuse them.
 
 The proxy takes a handoff within a second, not on the next request for that profile,
@@ -285,6 +340,7 @@ the Mac is never touched.
 | No system trust change | CA lives in `profiles/.rc-bridge/edge-ca` (0700); only `NODE_EXTRA_CA_CERTS` of this process |
 | No orphans | proxy and adapter follow the Claude pid and exit with it; a start that fails stops the proxy it spawned (`tests/rc_bridge_test.py -k failed_start_stops`) |
 | A network outage never restarts the edge or a running host; Claude Code's own backoff reconnects, the supervisor relaunches a bridge that quit and hands back processless sessions | `edge_down` probes loopback only; `tests/rc_bridge_test.py`, `tests/rc_hosts_test.py` (`-k outage`) |
+| A control-plane denial of the bridge is reported once per blocked account and endpoint -- endpoint, HTTP 403 and the sign-in profile checked -- not as an anonymous `exited rc=69` per folder per minute, and the cleared hour is proven by a live witness, not by an absence of log lines | `tests/rc_hosts_test.py` (`-k gh1270`); `ccmorph-rc-hosts --check-health` |
 
 ## Boundary
 

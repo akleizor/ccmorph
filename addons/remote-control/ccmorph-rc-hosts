@@ -2,6 +2,8 @@
 """Keep one Remote Control host alive per folder listed in a config file.
 
     ccmorph-rc-hosts [--config PATH]      (run by the com.ccmorph.rc-hosts LaunchAgent)
+    ccmorph-rc-hosts --check-health [--config PATH] [--window-seconds N]
+                                          (prove one clean window on this Mac, read-only)
 
 Config (default $CCMORPH_STATE_DIR/rc-hosts, i.e. ~/.config/ccmorph/rc-hosts):
 
@@ -14,7 +16,14 @@ Config (default $CCMORPH_STATE_DIR/rc-hosts, i.e. ~/.config/ccmorph/rc-hosts):
 
 Each folder gets `ccmorph-rc <route>` (under a pty: remote-control is a terminal
 program). A host that exits is relaunched with backoff, and ccmorph-rc resumes the
-folder's previous host, so a network drop or 403 costs a restart, not the sessions.
+folder's previous host, so a network drop costs a restart, not the sessions. A
+native bridge the control plane denies (an HTTP 403 on its own registration or
+work poll, read from that run's own PTY or debug log) is a different failure: the
+supervisor says so once per blocked account and endpoint -- the endpoint, the
+status and the sign-in profile it checked -- instead of one anonymous `exited
+rc=69` per folder every minute, and waits BLOCKED_RETRY_AFTER seconds for that
+folder's next start until the denial clears on its own (the folder's own fresh
+work-poll 200, no supervisor restart).
 A live edge from a previous run is reused only when it pins the configured tiers
 (the route profile's, from `ccmorph get <route> --json`, overlaid by `tier.` lines);
 otherwise it is stopped and replaced -- and only ever by the pid its own record
@@ -135,9 +144,22 @@ SESSION_WORDS = INFERENCE.parent / "sessions"      # one session's own word: ccm
 # Where a child's own debug log and bridge transcript live: this bridge's logs
 # dir and Claude Code's per-host child logs. `--check-bypass` reads only these.
 CHILD_LOG_DIRS = (LOGS, Path.home() / ".claude" / "child-logs")
+# Where launchd puts the supervisor's own log (addons/remote-control/install.sh):
+# `--check-health` reads `exited rc=69` out of it, and nothing else in this file.
+SUPERVISOR_LOG = Path.home() / "Library" / "Logs" / "ccmorph" / "rc-hosts.log"
 CHECK_POLL = 0.5            # seconds between process-table looks
 CHECK_READ_CAP = 8_000_000  # bytes of one child's fresh evidence worth reading
 CHECK_DECISION_MS = 100     # a permission decision at or above this is a prompt in disguise
+# --check-health (GH-1270): the live hour every folder reached Ready, proven from the
+# logs the supervisor and bridges already write -- read-only, fail-closed.
+HEALTH_WINDOW = 3600        # the default window: the full hour the fix is judged on
+HEALTH_WATCH = 1.0          # seconds between looks at the watched logs
+HEALTH_REGISTRY_EVERY = 60  # seconds between active-registry checks inside the window
+RC69 = re.compile(r"exited rc=69\b")   # the supervisor's own line naming a dead bridge
+# A bridge's native status/error spellings of a refusal -- `-> 403` in a
+# [bridge:api] debug record, `(403)` in its PTY record, `HTTP 403` as Claude Code
+# names it -- never a bare occurrence of the number inside other fields.
+BRIDGE_403 = re.compile(r"->\s*403\b|\(403\)|\bHTTP 403\b")
 # {"routes": what parse() hosts, "overrides": the tier. pins, "supervisor": who
 # wrote it}: the answer this supervisor alone can give, written at every config
 # load for `ccmorph doctor` (#881). The grammar is parse()'s own -- a reader
@@ -357,6 +379,25 @@ LOGIN_REFRESH_BEFORE = 600   # seconds of account token left when Claude Code is
 LOGIN_REFRESH_RETRY = 120    # seconds between attempts: Claude Code refreshes only inside its own buffer
 LOGIN_REFRESH_DEADLINE = 180  # seconds a refresh turn may run before it is killed and replaced
 TAIL = 64_000          # bytes of a log worth reading: what a bridge printed last
+# A control-plane denial of the bridge itself (GH-1270): the native Claude Code
+# records that name it -- the PTY's timestamped `Error: Registration|Poll: Access
+# denied (403)` and the parent debug file's anchored `Fatal bridge error:` -- and
+# nothing else. A bare rc=69, a route's own 403, a session child's line or bytes an
+# earlier run printed say nothing about the account, and an unattributed exit keeps
+# the ordinary handling. The account is the launcher's own `Remote Control as` line
+# of this run, never self.route (inference) and never the default account at reap.
+BLOCKED_RETRY_AFTER = 300   # seconds before a folder whose bridge was denied restarts
+PTY_DENY = re.compile(r"\[\d{2}:\d{2}:\d{2}\]\s*Error: (Registration|Poll): Access denied \(403\)")
+FATAL_DENY = re.compile(r"Fatal bridge error: (Registration|Poll): Access denied \(403\)")
+POLL_OK = re.compile(r"\[bridge:api\] GET \S+/work/poll -> 200\b")
+LAUNCH_AS = re.compile(r"ccmorph-rc: Remote Control as '([^']*)', inference via")
+# script(1)'s pty holds terminal control codes; strip them before matching lines.
+ANSI_SEQ = re.compile(r"\x1b\[[0-9;?]*[ -/]*[@-~]|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)|\x1b[@-Z\\-_]")
+# (account profile, phase) -> the folders sharing that denial. The one episode a
+# minute-storm of identical refusals really is: one named line per key while any
+# folder stands in it; a folder's own fresh work poll leaves it, and once the key
+# holds none, a later denial can report again. In-memory like the other episodes.
+_rc_blocked: dict[tuple[str, str], set] = {}
 
 
 def log(msg: str) -> None:
@@ -769,6 +810,14 @@ class Host:
         self.login_lost: str | None = None     # the failure this run printed, held until acted on
         self.login_restarted = float("-inf")    # when this host was last restarted for its login
         self.start_failure: tuple[str, str] | None = None   # the last start refusal logged
+        # This run's own exit evidence (GH-1270), read after start() only: where each
+        # parent file stands, the launcher's account word, an unrecovered native
+        # denial, and the blocked episode this folder stands in. None everywhere
+        # means nothing seen -- never an assertion about the account.
+        self.block_state: dict[Path, list] = {}           # file -> [offset, identity, partial]
+        self.launch_account: str | None = None            # who this run signed in as
+        self.denial_phase: str | None = None              # this run's unrecovered denial
+        self.blocked: tuple[str, str] | None = None       # the episode this folder is in
         name = safe_part(folder.replace(str(Path.home()), "~"))
         self.logfile = LOGS / f"{name}.log"
         self.debugfile = LOGS / f"{name}.debug.log"
@@ -798,6 +847,16 @@ class Host:
         self.log_marks = marks
         self.login_scans = dict(marks)   # the login reader starts over with the new run
         self.login_lost = None           # and holds no failure the run before it printed
+        # The exit reader (GH-1270) starts over too: the parent PTY log and the
+        # parent debug file, bookmarked here after start()'s rotation/unlink and
+        # before Popen, so only this run's bytes can classify this run's exit.
+        # A file not created yet is followed from byte zero once it appears.
+        self.block_state = {}
+        self.launch_account = None
+        self.denial_phase = None
+        for f in (() if self.edge else (self.logfile, self.debugfile)):
+            size, ident = file_state(f)
+            self.block_state[f] = [size or 0, ident, ""]
 
     def lost_login(self) -> str | None:
         """The login failure this run of the host printed, or None.
@@ -844,6 +903,119 @@ class Host:
                 self.login_lost = f"{m.group(0)} in {f.name}"
                 return self.login_lost
         return None
+
+    def scan_run(self) -> None:
+        """Read what this run of the host printed since the last look and take
+        from it the three facts #1270 needs: the launcher's `Remote Control as
+        '<profile>'` line, a complete native control-plane denial, and this
+        folder's own work-poll 200.
+
+        Only the two parent files are read -- the PTY log and the parent debug
+        file, never a session child's log, whose 403 is a session's or a route's,
+        not the bridge's. Bytes carry at whole-line boundaries (the debug log
+        streams while the host runs); an unterminated tail waits for its rest.
+        Doubt is handled, not guessed at: a file that turns out replaced,
+        truncated behind the reader or over-capped stops being read, which leaves
+        the run unattributable -- ordinary exit handling, never a claim about the
+        account. A file not created yet keeps waiting; the first bytes that land
+        are this run's."""
+        if self.edge:
+            return
+        for path, state in self.block_state.items():
+            if state[0] is None:
+                continue
+            data, state[0], problem = read_fresh(path, state[0], state[1])
+            if problem:
+                if problem != "missing":
+                    state[0] = None            # this file's bytes decide nothing now
+                continue
+            if data and state[1] is None:
+                state[1] = file_state(path)[1]
+            state[2] += data.decode("utf-8", "replace")
+            lines = state[2].split("\n")
+            state[2] = lines.pop()             # the tail is a line still being written
+            # A writer that never terminates its line (or a byte-less newline) must
+            # not grow the carry forever: what no native record can need is already
+            # past any line that could match one, so a stuck tail stops being read.
+            if len(state[2]) > TAIL:
+                state[0] = None
+                state[2] = ""
+            for raw in lines:
+                self.note_run_line(path, ANSI_SEQ.sub("", raw).rstrip("\r"))
+
+    def note_run_line(self, path: Path, line: str) -> None:
+        """What one complete, un-escaped line of this run says (#1270).
+
+        The account word is kept for the whole run: a mid-run truncation moves
+        the line into the .log.1 copy, and the exit may still name the account
+        that was observed. A poll 200 in the parent debug file is this folder's
+        own recovery: it clears an outstanding blocked episode and any denial
+        this run printed but then rode out (a nonfatal 403 is not why it exited).
+        The denial phases are matched on the record's own anchor: the PTY's
+        timestamped `Error:` line, the debug file's `Fatal bridge error:`."""
+        line = line.strip()
+        if not line:
+            return
+        if self.launch_account is None:
+            m = LAUNCH_AS.search(line)
+            if m and SWITCH_WORD.fullmatch(m.group(1)):
+                self.launch_account = m.group(1)
+        if path == self.debugfile:
+            if POLL_OK.search(line):
+                self.denial_phase = None       # the bridge is polling again: recovered
+                self.clear_blocked()
+                return
+            m = FATAL_DENY.search(line)        # the debug file prefixes its own ISO stamp
+        else:
+            m = PTY_DENY.search(line)          # script(1) can echo input before the record
+        if m:
+            self.denial_phase = m.group(1).lower()
+
+    def clear_blocked(self) -> None:
+        """This folder's own successful poll ends its part in the episode (not
+        uptime, not a saved pointer, not a sibling's success, not the session
+        list answering 200). Once no folder is left on the key, the episode is
+        over and a later denial can report again."""
+        key = self.blocked
+        if key is None:
+            return
+        self.blocked = None
+        folders = _rc_blocked.get(key)
+        if folders is not None:
+            folders.discard(self.folder)
+            if not folders:
+                del _rc_blocked[key]
+
+    def reported_blocked(self, now: float) -> None:
+        """A confirmed denial: keep the reaping's `exited` bookkeeping, but say
+        why once per (account, phase) episode instead of the anonymous line, and
+        hold just this folder's next start for BLOCKED_RETRY_AFTER seconds.
+
+        The minute-storm of rc=69 exits was one control-plane refusal seen eight
+        times; eight anonymous lines per minute is the storm, and a permanent
+        latch on a denial that can clear by itself (GH-461) is the other trap.
+        So: one named line, one slow retry for the folder that proved it, the
+        ordinary backoff for everything unattributed, and recovery by this
+        folder's own next poll -- no supervisor restart, no scope-wide stop."""
+        key = (self.launch_account, self.denial_phase)
+        first = key not in _rc_blocked
+        _rc_blocked.setdefault(key, set()).add(self.folder)
+        self.blocked = key
+        self.next_try = now + BLOCKED_RETRY_AFTER
+        if not first:
+            return
+        if self.denial_phase == "poll":
+            log(f"{self.folder}: Remote Control blocked: "
+                "GET https://api.anthropic.com/…/work/poll answered HTTP 403 for "
+                f"Claude Code claude.ai sign-in profile={self.launch_account} "
+                "(the bridge's registration credential context, not an observation of "
+                f"the native poll's own bearer); retry in {BLOCKED_RETRY_AFTER}s "
+                "(one line per blocked account and endpoint)")
+        else:
+            log(f"{self.folder}: Remote Control blocked: "
+                "POST https://api.anthropic.com/v1/environments/bridge answered HTTP 403 for "
+                f"Claude Code claude.ai sign-in profile={self.launch_account}; "
+                f"retry in {BLOCKED_RETRY_AFTER}s (one line per blocked account and endpoint)")
 
     def ensure_repo(self) -> None:
         """Give the folder what worktree spawn mode needs: a git repo with a HEAD.
@@ -1042,6 +1214,13 @@ class Host:
                     os.truncate(f, 0)
                     self.login_scans[f] = 0
                     self.log_marks[f] = 0
+                    if f in self.block_state:
+                        # The exit reader rebases with the others: the truncated
+                        # file has a new head, so this run stands at 0 of it. The
+                        # account word already observed stays in memory -- it sat
+                        # in the bytes the copy now holds, and an exit may not
+                        # lose the account because a long run grew past LOG_CAP.
+                        self.block_state[f] = [0, file_state(f)[1], ""]
             except OSError:
                 pass
 
@@ -1068,12 +1247,21 @@ class Host:
             return False
         rc = self.proc.poll()
         if rc is None:
+            self.scan_run()    # this run's account word, denial and recovery
             return False
         ran = now - self.started
         self.backoff = BACKOFF_MIN if ran >= HEALTHY_AFTER else min(self.backoff * 2, BACKOFF_MAX)
         self.next_try = now + self.backoff
         self.proc = None
         self.exited = rc
+        self.scan_run()        # the run's last bytes are complete now that it exited
+        if self.denial_phase and self.launch_account:
+            # The exit is attributed: one named line replaces the anonymous one,
+            # and this folder's retry slows down (GH-1270). An unattributed exit --
+            # a bare 69, old bytes, a child's 403, no account word -- is handled
+            # exactly as before, with the ordinary backoff.
+            self.reported_blocked(now)
+            return False
         log(f"{self.folder}: exited rc={rc} after {int(ran)}s; retry in {self.backoff}s (log: {self.logfile})")
         return False
 
@@ -1572,6 +1760,14 @@ def api(method: str, path: str, token: str, body: dict | None = None) -> dict:
             data, status = r.read(), getattr(r, "status", None)
             headers = getattr(r, "headers", None)
     except urllib.error.HTTPError as e:
+        # A denied list (GH-1270) is an authorization answer, not a page whose
+        # shape could be reported: the real error is what the caller keeps, and
+        # the denial's body is never sampled into the log (report_malformed
+        # quotes bodies). host_sessions names the refusal itself, once an episode.
+        if e.code == 403:
+            with suppress(OSError):
+                e.close()
+            raise
         # A list answer is read for its bytes even when it is an error: a
         # non-JSON error page is what this handling exists for. The body is
         # read before the stream closes; if that read fails transiently, the
@@ -1705,6 +1901,45 @@ def same_session(record_id: str | None, pin_id: str | None) -> bool:
     return bool(left) and left == right
 
 
+_registry_denied = False
+
+
+def report_registry_denied() -> None:
+    """Name the active-list 403 once per continuous episode (#1270).
+
+    This is the supervisor's own registry read -- a different endpoint and a
+    different bearer question from a bridge's registration or work poll, so it
+    feeds no bridge retry state and nothing derived from it may treat the
+    account as having no sessions: the caller returns its ordinary failure
+    value, and recovery, parking and the pick cleanup stand down on it exactly
+    as they do on any failed read. The line names the endpoint, HTTP 403 and
+    the credential context the supervisor actually checked: the selected
+    profile's Claude Code Keychain OAuth entry. The denial body is never
+    quoted (api() keeps the error closed for 403): a canary bearer or body
+    cannot reach the log through a line that reads no fields of it."""
+    global _registry_denied
+    if _registry_denied:
+        return
+    _registry_denied = True
+    # This runs from inside host_sessions' except arm, so nothing here may raise:
+    # the account profile a refusal would name can be unreadable -- the one-shot
+    # helpers refuse by exiting, and a long-lived supervisor may never let a
+    # refusal's SystemExit or a partial install's OSError reach main. The denial
+    # is then named with what IS known and "<unreadable>", never a crash and never
+    # a guessed account.
+    try:
+        profile = account_name()
+    except (OSError, ValueError, SystemExit):
+        profile = ""
+    try:
+        entry = keychain_service()
+    except (OSError, ValueError, SystemExit):
+        entry = "<unreadable>"
+    log(f"active session check blocked: GET {API}{LIST_PATH} (statuses=active) answered HTTP 403; "
+        f"Claude Code claude.ai sign-in profile={profile or '<none>'} (keychain {entry}) "
+        "was checked; the registry was not read")
+
+
 def host_sessions(folders: list[str], status: str,
                   envs: "dict[str, str] | None" = None) -> tuple[str, list[tuple[str, dict]]]:
     """(token, [(repo folder, session)]) for the repo hosts' sessions with `status`.
@@ -1714,7 +1949,7 @@ def host_sessions(folders: list[str], status: str,
     map -- including an empty one -- is the on-demand list's live scope (#1202).
     Nothing is fetched, not even the login, when no repo host is in scope.
     """
-    global signed_out_session_reported
+    global signed_out_session_reported, _registry_denied
     if envs is None:
         envs = host_envs(folders)
     if not envs:
@@ -1732,6 +1967,12 @@ def host_sessions(folders: list[str], status: str,
             code = e.code
         else:
             code = None
+        if status == "active" and code == 403:
+            # The registry itself refused: one named line per episode (GH-1270),
+            # and the failure result -- an active 403 is never the empty success
+            # of a registry that answered with no sessions.
+            report_registry_denied()
+            return "", []
         if status == "active" and code == 401:
             try:
                 signed_out = not account_login().get("refreshToken")
@@ -1752,6 +1993,10 @@ def host_sessions(folders: list[str], status: str,
             return "", []          # its one diagnostic is the answer's own line
         log(f"{status} session check failed: {e}")
         return "", []
+    if status == "active":
+        # Only a complete successful active read closes the denial episode: an
+        # archived read, a page that failed partway or a refresh attempt does not.
+        _registry_denied = False
     return token, [(envs[s["environment_id"]], s) for s in found
                    if s.get("environment_id") in envs]
 
@@ -2598,6 +2843,162 @@ def check_bypass(expect_new: bool = False, expected=(), seconds: int = 30) -> in
         print("ccmorph-rc-hosts: check-bypass: expected session not observed: "
               + ", ".join(safe_sid(sid) for sid in missing), file=sys.stderr)
         return 1
+    return 0
+
+
+def health_window(value: str) -> int:
+    """--check-health's window: a whole number of seconds, 1-3600."""
+    try:
+        seconds = int(value)
+    except ValueError:
+        raise argparse.ArgumentTypeError("must be a whole number of seconds")
+    if not 1 <= seconds <= 3600:
+        raise argparse.ArgumentTypeError("must be between 1 and 3600 seconds")
+    return seconds
+
+
+def check_health(config: Path, seconds: int) -> int:
+    """--check-health: prove one clean window on this Mac, read-only (#1270).
+
+    The hour a control-plane denial is judged cleared by is an observation, and
+    an absence of lines proves nothing on its own. This bookmarks every log the
+    answer would live in -- the launchd supervisor log and each parsed folder's
+    PTY and parent debug file by Host's own naming -- at its identity and end,
+    lets a not-yet-created bridge file count from byte zero, and then reads
+    only complete lines appended during the window. It passes when each parsed
+    folder's debug file carries its own fresh `[bridge:api] GET …/work/poll ->
+    200`, the supervisor log shows no `exited rc=69`, no watched bridge log
+    shows a native HTTP 403 field, and the account's active-sessions registry
+    answered -- a valid empty list counts, a timeout, 403 or skipped lookup
+    does not -- at the start, every HEALTH_REGISTRY_EVERY seconds and at the
+    end. Anything that could hide a failure fails the window closed: a replaced,
+    truncated or unreadable file, a backlog, a config change, a half-written
+    final line. Only the registry lookups ask anything of the network; no file
+    is written. Exit 0 is the passing window; every other outcome names what is
+    missing."""
+    try:
+        text = config.read_text()
+    except OSError as e:
+        print(f"ccmorph-rc-hosts: check-health: cannot read the config: {e}", file=sys.stderr)
+        return 1
+    want = parse(text)
+    if not want:
+        print("ccmorph-rc-hosts: check-health: the config hosts no folders; "
+              "there is no Ready to prove", file=sys.stderr)
+        return 1
+    watched = {SUPERVISOR_LOG: ("supervisor", None)}
+    for folder, (route, args) in sorted(want.items()):
+        host = Host(folder, route, args)
+        watched[host.logfile] = ("log", folder)
+        watched[host.debugfile] = ("debug", folder)
+    files = {}
+    for path in watched:
+        try:
+            st = path.lstat()
+        except OSError:
+            files[path] = [0, None, ""]        # not created yet: from byte zero
+            continue
+        if not stat.S_ISREG(st.st_mode):
+            print(f"ccmorph-rc-hosts: check-health: {path} is not a readable regular file",
+                  file=sys.stderr)
+            return 1
+        files[path] = [st.st_size, (st.st_dev, st.st_ino), ""]
+
+    gaps: list[str] = []        # why this window cannot certify itself
+    failures: list[str] = []    # what the window observed
+    bad_registry: list[str] = []
+    covered = dict.fromkeys(want, False)
+    registry_ok = [0]
+
+    def add(words: list[str], word: str) -> None:
+        if word not in words:
+            words.append(word)
+
+    def note_line(path: Path, line: str) -> None:
+        line = line.strip()
+        if not line:
+            return
+        role, folder = watched[path]
+        if role == "supervisor":
+            if RC69.search(line):
+                add(failures, "the supervisor logged a bridge exit with rc=69")
+            return
+        if BRIDGE_403.search(line):
+            add(failures, f"{folder}: a bridge log carries an HTTP 403")
+        if role == "debug" and POLL_OK.search(line):
+            covered[folder] = True
+
+    def drain(path: Path, state: list) -> None:
+        if state[0] is None:
+            return
+        data, state[0], problem = read_fresh(path, state[0], state[1])
+        if problem:
+            if problem == "missing" and state[1] is None:
+                return                          # not created yet: keeps waiting
+            state[0] = None                     # nothing further is readable here
+            add(gaps, f"{path.name}: {problem}")
+            return
+        if data and state[1] is None:
+            state[1] = file_state(path)[1]
+        state[2] += data.decode("utf-8", "replace")
+        lines = state[2].split("\n")
+        state[2] = lines.pop()                  # a line still being written waits whole
+        if len(state[2]) > TAIL:                # no native record is longer; this is
+            state[0] = None                     # a gap, not a pass -- stop reading
+            state[2] = ""
+            add(gaps, f"{path.name}: a line grew past any record it could be")
+            return
+        for raw in lines:
+            note_line(path, ANSI_SEQ.sub("", raw).rstrip("\r"))
+
+    def registry_check() -> None:
+        # The registry is asked directly: --list-sessions is not this witness --
+        # it can remove stale picks, and it can skip the call when nothing is in
+        # scope. An empty valid list counts; anything else fails the window.
+        try:
+            sessions(account_token(), "active")
+        except LOGIN_ERRORS as e:
+            add(bad_registry, f"the active-sessions lookup failed ({type(e).__name__})")
+            return
+        registry_ok[0] += 1
+
+    started = time.monotonic()
+    deadline = started + seconds
+    next_registry = started
+    while True:
+        now = time.monotonic()
+        while next_registry <= now and next_registry < deadline:
+            registry_check()
+            next_registry += HEALTH_REGISTRY_EVERY
+        for path, state in files.items():
+            drain(path, state)
+        try:
+            after = config.read_text()
+        except OSError:
+            add(gaps, "the config became unreadable")
+        else:
+            if after != text:
+                add(gaps, "the config changed mid-window")
+        now = time.monotonic()
+        if now >= deadline:
+            break
+        time.sleep(min(HEALTH_WATCH, deadline - now))
+    for path, state in files.items():           # bytes written before the last look
+        drain(path, state)
+        if state[2]:
+            add(gaps, f"{path.name}: a line was still being written at the deadline")
+    registry_check()
+    for folder in sorted(want):
+        if not covered[folder]:
+            failures.append(f"{folder}: no fresh [bridge:api] work-poll 200 in its "
+                            "debug log during the window")
+    for word in failures + bad_registry + gaps:
+        print(f"ccmorph-rc-hosts: check-health: {word}", file=sys.stderr)
+    if failures or bad_registry or gaps:
+        return 1
+    print(f"check-health PASS: {len(want)}/{len(want)} folders polled, "
+          f"{registry_ok[0]} active-registry checks ok, "
+          f"{time.monotonic() - started:.0f}s elapsed")
     return 0
 
 
@@ -3579,12 +3980,22 @@ def main(argv: list[str]) -> int:
                     help="with --check-bypass: require this session id to pass")
     ap.add_argument("--observe-seconds", type=observe_seconds, default=None, metavar="N",
                     help="with --check-bypass: the bounded window, 1-120 seconds (default 30)")
+    ap.add_argument("--check-health", action="store_true",
+                    help="prove one clean window on this Mac from the logs the supervisor "
+                         "and bridges write: every folder polled, no rc=69, no HTTP 403, "
+                         "active registry answering; read-only, then exit")
+    ap.add_argument("--window-seconds", type=health_window, default=None, metavar="N",
+                    help="with --check-health: the window, 1-3600 seconds (default 3600)")
     args = ap.parse_args(argv)
     if args.check_bypass:
+        if args.check_health or args.window_seconds is not None:
+            ap.error("--check-health and --window-seconds do not go with --check-bypass")
         return check_bypass(args.expect_new, args.expect_session,
                             30 if args.observe_seconds is None else args.observe_seconds)
     if args.expect_new or args.expect_session or args.observe_seconds is not None:
         ap.error("--expect-new, --expect-session and --observe-seconds go with --check-bypass")
+    if args.window_seconds is not None and not args.check_health:
+        ap.error("--window-seconds goes with --check-health")
     if args.session_titles:
         with redirect_stdout(sys.stderr):
             record = session_titles()
@@ -3594,6 +4005,9 @@ def main(argv: list[str]) -> int:
         print(json.dumps({"sessions": record}))
         return 0
     config = Path(args.config) if args.config else STATE_ROOT / "rc-hosts"
+    if args.check_health:
+        return check_health(config, HEALTH_WINDOW if args.window_seconds is None
+                            else args.window_seconds)
     if args.list_sessions:
         try:
             text = config.read_text()
@@ -3638,6 +4052,15 @@ def main(argv: list[str]) -> int:
                 # again would restart -- un-archive -- the conversation it was
                 # retired for, so it stays out until the marker lands (#355).
                 want = {f: v for f, v in parse(text).items() if f not in unrecorded}
+                # A folder gone from the config takes its part in a blocked
+                # episode with it (GH-1270); the episode an emptied key was is
+                # gone, and a later denial can report again. A folder that
+                # stays in the config keeps its episode across its own route,
+                # tier or permission restart: reloading is not recovery.
+                for key in list(_rc_blocked):
+                    _rc_blocked[key] &= set(want)
+                    if not _rc_blocked[key]:
+                        del _rc_blocked[key]
                 routes = {r for r, _ in want.values()}
                 profiles_seen = profile_stamps(routes)   # stat'd before the read: an edit after it reloads again
                 # Each route pins its profile's tiers, overlaid by `tier.` lines (route_tiers).
