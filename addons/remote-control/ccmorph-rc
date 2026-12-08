@@ -520,6 +520,15 @@ class AdapterURL(str):
         return made
 
 
+def provider_endpoint(route: str, route_env: dict) -> str | None:
+    """The route's own endpoint when it is a provider profile (agy): its bridge
+    already speaks the Anthropic API, so the edge proxy dials it directly rather
+    than through the adapter a key profile needs. None for every other route."""
+    if profile_type(route) != "provider":
+        return None
+    return route_env.get("ANTHROPIC_BASE_URL") or die(f"profile '{route}' has no endpoint")
+
+
 def start_adapter(route: str, parent: int, env: dict[str, str]) -> str:
     """Return the loopback URL of the route's gateway edge (see shim), as an
     AdapterURL naming the adapter's pid."""
@@ -773,7 +782,7 @@ def own_edge(route: str, me: int, args, fixed_port: int | None):
 
     ADAPTER.exists() or die(f"{ADAPTER} not found: the edge proxy is part of ccmorph-core")
 
-    upstream = start_adapter(route, me, adapter_env())
+    upstream = provider_endpoint(route, route_env) or start_adapter(route, me, adapter_env())
 
     STATE.mkdir(parents=True, exist_ok=True)
     STATE.chmod(0o700)
@@ -1186,9 +1195,7 @@ def switch(profile: str, account: str, session: str | None = None, rehand: bool 
             route_env = resolve_route(profile)
             retire_route_with(owner, route_env.get("CCMORPH_ROUTE_HANDLE", ""))
             key = route_env.get("ANTHROPIC_API_KEY") or die(f"profile '{profile}' has no key")
-            # a provider's bridge already speaks the Anthropic API; a key profile goes through the adapter
-            upstream = (route_env.get("ANTHROPIC_BASE_URL") or die(f"profile '{profile}' has no endpoint")
-                        if profile_type(profile) == "provider" else sidecar(profile, owner, started)[0])
+            upstream = provider_endpoint(profile, route_env) or sidecar(profile, owner, started)[0]
             tiers = pinned_tiers(route_env)
             hid = os.urandom(8).hex()        # this handoff, as the proxy reports it in held.<edge>.json
             hand = STATE / f"switch-{profile}.json"
@@ -1313,10 +1320,10 @@ def main(argv: list[str]) -> None:
         return switch(args.route, account, args.session, rehand=args.rehand)
     if profile_type(account) != "sub":
         die(f"'{account}' is not a Claude account profile")
-    if (route_type := profile_type(route := args.route)) == "sub":
-        die(f"'{route}' is a Claude account profile; the route must be an API key profile")
-    if route_type == "provider":
-        die(f"'{route}' is a provider profile; ccmorph-rc routes only to API key profiles")
+    route = args.route
+    route_type = profile_type(route)
+    if route_type == "sub":
+        die(f"'{route}' is a Claude account profile; the route must serve an endpoint")
 
     account_dir = profile_env(account).get("CLAUDE_CONFIG_DIR") or die(f"no config dir for '{account}'")
     me = os.getpid()                       # becomes Claude's pid after exec
@@ -1333,7 +1340,9 @@ def main(argv: list[str]) -> None:
             time.sleep(15)
             if why := edge_down(port, upstream):
                 die(f"{why}; exiting so it is restarted")
-    env = session_env(os.environ, route_env, args.route_models)
+    # A provider profile serves its own model ids (agy: claude-sonnet-5-5-high,
+    # gemini-4-carbon-high), so its alias map is the only one its endpoint answers.
+    env = session_env(os.environ, route_env, args.route_models or route_type == "provider")
     env.update(CLAUDE_CONFIG_DIR=account_dir,
                HTTPS_PROXY=f"http://127.0.0.1:{port}",
                NO_PROXY="localhost,127.0.0.1,::1",
