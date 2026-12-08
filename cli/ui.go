@@ -29,7 +29,8 @@ type uiTheme struct {
 	// footer is the one non-row line this invocation's picker prints under its
 	// rows, when the caller asked for one. It lives on the invocation's theme,
 	// never in a global renderer, so no other picker inherits it.
-	footer string
+	footer        string
+	searchOptions searchOptions
 }
 
 var fzfTheme = "fg:-1,bg:-1,hl:#b1b9f9,fg+:#b1b9f9,bg+:-1,hl+:#b1b9f9,pointer:#b1b9f9,marker:#b1b9f9,prompt:#d77757,header:#999999,info:#999999,border:#888888"
@@ -824,10 +825,20 @@ func (t uiTheme) footLine(columns int) string {
 // terminal to pick with, 128+n signal. An optional footer is the one non-row
 // line a menu prints under its rows; existing callers omit it and get none.
 func uiSelect(mode, title, rows, display string, footer ...string) (string, int) {
+	return uiSelectWithSearchOptions(mode, title, rows, display, searchOptions{}, footer...)
+}
+
+type searchOptions struct {
+	headlessTitle string
+	directForm    string
+}
+
+func uiSelectWithSearchOptions(mode, title, rows, display string, opts searchOptions, footer ...string) (string, int) {
 	if display == "" {
 		display = "labels"
 	}
 	t := themeFor(2)
+	t.searchOptions = opts
 	if len(footer) > 0 {
 		t.footer = footer[0]
 	}
@@ -1941,6 +1952,16 @@ func (t uiTheme) search(prompt string, rows []string) (string, int) {
 	}
 	fzf, ferr := exec.LookPath("fzf")
 	if os.Getenv("TERM") != "dumb" && ferr == nil {
+		if !pickerHasTerminal() {
+			// No terminal answers this call (GH-725): a script, a pipe or a CI
+			// job. Real fzf would draw nowhere and wait for keys no script can
+			// send, so it is not launched at all, and an answer produced
+			// without a terminal is not a person's choice — none is taken.
+			// The missing terminal is named instead, with the rows and the
+			// direct command; "Cancelled" must never stand in for a hang.
+			t.refuseNoTerminal(rows, true)
+			return "", 2
+		}
 		// A list longer than its window must be reachable end to end and say
 		// that rows are hidden: --cycle wraps the ends together, and a new
 		// enough fzf adds the scrollbar and the Home/End jump. Its window also
@@ -1956,16 +1977,6 @@ func (t uiTheme) search(prompt string, rows []string) (string, int) {
 		cmd := exec.Command(fzf, args...)
 		cmd.Env = append(os.Environ(), "FZF_DEFAULT_OPTS=", "FZF_DEFAULT_OPTS_FILE=")
 		cmd.Stdin = strings.NewReader(strings.Join(rendered, "\n") + "\n")
-		if !pickerHasTerminal() {
-			// No terminal answers this call (GH-725): a script, a pipe or a CI
-			// job. Real fzf would draw nowhere and wait for keys no script can
-			// send, so it is not launched at all, and an answer produced
-			// without a terminal is not a person's choice — none is taken.
-			// The missing terminal is named instead, with the rows and the
-			// direct command; "Cancelled" must never stand in for a hang.
-			t.refuseNoTerminal(rows, true)
-			return "", 2
-		}
 		// A terminal answers this call — stdin's own or the controlling one —
 		// so the person's picker runs exactly as ever, bound by no clock: a
 		// key may take as long as the hand reading the list.
@@ -2029,12 +2040,18 @@ func publicRows(rows []string) []string {
 // they are bookkeeping, not values the direct command takes (#840).
 func (t uiTheme) refuseNoTerminal(rows []string, fzfNamed bool) {
 	if rows := publicRows(rows); len(rows) > 0 {
+		if t.searchOptions.headlessTitle != "" {
+			fmt.Fprintln(os.Stderr, t.searchOptions.headlessTitle)
+		}
 		fmt.Fprintln(os.Stderr, strings.Join(rows, "\n"))
 	}
 	if fzfNamed {
 		uiErr(t, "selection needs a terminal; pass the value directly")
 	} else {
 		uiErr(t, "selection needs a terminal or fzf; pass the value directly")
+	}
+	if t.searchOptions.directForm != "" {
+		fmt.Fprintln(os.Stderr, "Use: "+t.searchOptions.directForm)
 	}
 }
 

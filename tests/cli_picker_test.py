@@ -1518,6 +1518,30 @@ class PickerTTYTest(unittest.TestCase):
                 == demo_rows, result.stderr
             assert '\t' not in result.stderr
 
+    def test_headless_login_lists_eligible_profiles_without_running_tools(self):
+        self.profile('eligible')
+        (self.state / 'token.conf').write_text('type=token\ntoken=fixture-only\n')
+        marker = self.tmp / 'tool-ran'
+        for installed in (False, True):
+            with self.subTest(fzf=installed):
+                env = {**self.env(fzf=installed), 'TOOL_MARKER': str(marker)}
+                for name in ('claude', 'cliproxyapi', *(['fzf'] if installed else [])):
+                    path = self.tmp / 'bin' / name
+                    path.write_text('#!/bin/sh\n: > "$TOOL_MARKER"\nexit 1\n')
+                    path.chmod(0o755)
+                result = subprocess.run([str(ROOT / 'bin/ccmorph'), 'login', '-i'],
+                                        env=env, stdin=subprocess.DEVNULL, capture_output=True,
+                                        text=True, timeout=HANG_TIMEOUT, start_new_session=True)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertEqual(result.stdout, '')
+                why = 'terminal' if installed else 'terminal or fzf'
+                self.assertEqual(result.stderr.splitlines(), [
+                    'Profiles eligible for login:', 'eligible',
+                    f'ccmorph: selection needs a {why}; pass the value directly',
+                    'Use: ccmorph login <profile>',
+                ])
+                self.assertFalse(marker.exists())
+
     def test_headless_set_model_refusal_ends_on_the_direct_form_issue_1283(self):
         """#1283: with no terminal, `set demo model -i` ended on "pass the
         value directly" without ever spelling the direct command out. The

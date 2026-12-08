@@ -343,7 +343,11 @@ func (l *launcher) judgeProfile(name, verb string) bool {
 // slot opens, limited to types when given, then judgeProfile's refusals.
 func (l *launcher) requireProfile(name *string, verb string, types ...string) bool {
 	if *name == "" || interactive(*name) {
-		picked, ok := l.menuProfile(types...)
+		var opts searchOptions
+		if verb == "login" {
+			opts = searchOptions{headlessTitle: "Profiles eligible for login:", directForm: "ccmorph login <profile>"}
+		}
+		picked, ok := l.menuProfileWithOptions(opts, types...)
 		if !ok {
 			return false
 		}
