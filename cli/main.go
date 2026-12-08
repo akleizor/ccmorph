@@ -1102,14 +1102,18 @@ cannot read it. A
 rate-limited or unreachable read shows the last good reading and its age.
 Gateways and API keys show today's and this month's billed spend from their
 receipts, and the account balance where the provider publishes one (DeepSeek,
-Kimi, GLM, OpenRouter, SiliconFlow, StepFun). An API-key gateway's endpoint is
-also asked whether its listing answers: a refused key (HTTP 401) says
-"sign-in refused" and names ccmorph config; a server error (HTTP 5xx) names the
-status and ccmorph doctor; an endpoint that answers nothing says its spend is
-from local receipts only and names ccmorph doctor. --json carries the same
-verdict as checked and, for the two error answers, gateway_probe_error with
-the status, reason and next step. --json prints the same data for tools. No
-inference, nothing billed.
+Kimi, GLM, OpenRouter, SiliconFlow, StepFun). An API-key profile's endpoint is
+also asked whether its listing answers: the gateway it names, or Anthropic's
+own at api.anthropic.com, the default when no base URL is set. A refused key
+(HTTP 401) says "sign-in refused" and names ccmorph config; a server error
+(HTTP 5xx) names the status and ccmorph doctor; an endpoint that answers
+nothing says its spend is from local receipts only and names ccmorph doctor.
+A 403, 404 or 405 stays an answer, on Anthropic's own endpoint as on a
+gateway, since a listing is what those may deny; it is no verdict on the key,
+so the row stays checked and no key is replaced. --json carries the same
+verdict as checked and, for the refusal and server-error answers,
+gateway_probe_error with the status, reason and next step. --json prints the
+same data for tools. No inference, nothing billed.
 Omit the profile to list every profile.`},
 	// The router page is an interpreted string, not a raw one: no backtick
 	// appears anywhere in this entry, so the path line visibly ends at

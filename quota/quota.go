@@ -41,9 +41,26 @@ var (
 // "name<TAB>kind<TAB>arg<TAB>extra", and prints one entry each. kind is "sub"
 // (arg is the config dir), "token" (extra is the token), "codex" or
 // "antigravity" (arg is the cliproxyapi auth dir), "agy" (arg is the CLI on
-// PATH) or "gateway" (arg is the base URL, extra is monthly_budget_usd; either
-// may be empty, and a fifth field carries an API key).
+// PATH) or "gateway" (arg is the base URL — empty is Anthropic's own — extra
+// is monthly_budget_usd, and a fifth field carries an API key; the base and
+// budget may be empty).
 func Main(argv []string, stdin io.Reader, stdout, stderr io.Writer) int {
+	return runReport(argv, stdin, stdout, stderr, true)
+}
+
+// MainForRouter is the router's read of quota: the same JSON report with native
+// Anthropic keys left unprobed. Router pacing asks only for the spend and
+// windows it paces on, and a refresh must not add a credential request, or its
+// latency, to every session's route decision. Every other field is unchanged.
+func MainForRouter(stdin io.Reader, stdout io.Writer) int {
+	return runReport([]string{"--json"}, stdin, stdout, io.Discard, false)
+}
+
+// runReport is Main's body, with the one policy a caller may choose: whether a
+// native Anthropic key's listing is asked. The command asks it so a refused key
+// is named before a launch; the router skips it so pacing never spends a
+// credential request.
+func runReport(argv []string, stdin io.Reader, stdout, stderr io.Writer, probeNative bool) int {
 	jsonOut, color := false, false
 	for _, a := range argv {
 		switch a {
@@ -84,7 +101,7 @@ func Main(argv []string, stdin io.Reader, stdout, stderr io.Writer) int {
 				// gateway's receipts stop answering as a healthy zero (#726) and a
 				// refused key or broken gateway is named here, not at launch
 				// (#1213).
-				e.Checked, e.GatewayProbeError = endpointProbe(client, f[0], f[2], f[4])
+				e.Checked, e.GatewayProbeError = endpointProbe(client, f[0], f[2], f[4], probeNative)
 				e.Balance, e.Error = balance(client, f[2], f[4], e.Error)
 			}
 			entries[i] = e
@@ -212,22 +229,25 @@ func usageVerdict(e Entry, status int, err error) (Entry, bool) {
 // longer over a dead endpoint than the command that diagnoses it.
 const probeWait = 5 * time.Second
 
-// endpointProbe asks the gateway's own endpoint whether it answers healthily,
+// endpointProbe asks the profile's own endpoint whether it answers healthily,
 // the way doctor's route check does: the model list a launch reads first, sent
-// with the profile's own key. Checked says whether an answer came at all — any
+// with the profile's own key. An API-key profile with no base URL, or one that
+// spells Anthropic's own base, is asked at api.anthropic.com; probeNative says
+// whether that request may be sent, so the command asks it while the router's
+// pacing read skips it. Checked says whether an answer came at all — any
 // answer, even a permission refusal or a redirect, proves the endpoint is
 // there, and only silence says it is not. A 401 and a 5xx are answers that are
 // not health, though, and each earns the diagnostic that names it and the
 // command that changes the state: a wrong key is the commonest first-run
-// mistake, and a broken gateway should not read as an idle but healthy profile
-// (#1213). 403, 404, 405 and the rest stay answers with no diagnostic: a
-// listing is exactly what those can deny (#835), and treating a listing
-// permission as a dead credential would send a person to replace a key that
-// works. A transport error sets Checked false and carries no diagnostic — the
-// unreachable pair says that. nil Checked says the line has no gateway to ask:
-// no endpoint, no key to offer, or Anthropic's own base, where the receipts are
-// the whole answer and doctor's key check is the place a native key gets
-// checked (#726).
+// mistake, and a broken gateway should not read as an idle but healthy profile.
+// A 403, 404, 405 and the rest stay answers with no diagnostic, on Anthropic's
+// own endpoint as on a gateway: a listing is exactly what those can deny, a 403
+// can be a network policy that replacing the key cannot change, and calling it a
+// dead credential would send a person to replace a key that works. add's own
+// key check reads the same statuses that way. A transport error sets Checked
+// false and carries no diagnostic — the unreachable pair says that. nil Checked
+// says the line has no endpoint to ask: no key to offer, or a native key on the
+// router's read, where the receipts are the whole answer.
 //
 // The probe answers once and goes nowhere else: a redirect is refused, so the
 // key is carried to exactly the one host the profile's base URL names. Go
@@ -235,9 +255,18 @@ const probeWait = 5 * time.Second
 // like x-api-key, and following a redirect would hand the profile's credential
 // to whoever the endpoint names. doctor's curl probe sends its request exactly
 // once too (no -L), so the two probes ask the same single question.
-func endpointProbe(client *http.Client, name, base, key string) (*bool, *GatewayProbeError) {
-	if key == "" || base == "" || util.NativeBase(base) {
+func endpointProbe(client *http.Client, name, base, key string, probeNative bool) (*bool, *GatewayProbeError) {
+	if key == "" {
 		return nil, nil
+	}
+	native := util.NativeBase(base)
+	if native {
+		if !probeNative {
+			return nil, nil
+		}
+		if base == "" {
+			base = "https://api.anthropic.com"
+		}
 	}
 	if u, err := url.Parse(base); err != nil || u.Host == "" {
 		return nil, nil
@@ -250,6 +279,11 @@ func endpointProbe(client *http.Client, name, base, key string) (*bool, *Gateway
 	}
 	req.Header.Set("x-api-key", key)
 	req.Header.Set("Authorization", "Bearer "+key)
+	if native {
+		// Anthropic's listing requires the version header, as doctor's own
+		// native check sends it; a custom gateway never receives it.
+		req.Header.Set("anthropic-version", "2023-06-01")
+	}
 	probe := *client
 	probe.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
 	_, status, err := fetch(&probe, req)
@@ -259,8 +293,8 @@ func endpointProbe(client *http.Client, name, base, key string) (*bool, *Gateway
 	}
 	switch {
 	case status == 401:
-		// A refused credential: the key is the thing to replace, and the
-		// command that writes a new one names the profile itself.
+		// A confirmed refused credential: the key is the thing to replace, and
+		// the command that writes a new one names the profile itself.
 		no := false
 		return &no, &GatewayProbeError{
 			Status:   status,

@@ -1,6 +1,28 @@
 package cli
 
-import "testing"
+import (
+	"strings"
+	"testing"
+)
+
+// The quota page names the scope the reader actually probes: an API key's own
+// endpoint, native or gateway, and the one status that is a refusal only on
+// Anthropic's own endpoint.
+func TestQuotaHelpNamesTheNativeAndGatewayListingScope(t *testing.T) {
+	help := strings.Join(strings.Fields(usageTopics["quota"][1]), " ")
+	for _, want := range []string{
+		"An API-key profile's endpoint",
+		"the gateway it names, or Anthropic's own at api.anthropic.com",
+		"the default when no base URL is set",
+		"A refused key (HTTP 401)",
+		"A 403, 404 or 405 stays an answer, on Anthropic's own endpoint as on a gateway",
+		"it is no verdict on the key",
+	} {
+		if !strings.Contains(help, want) {
+			t.Errorf("quota help does not name %q:\n%s", want, help)
+		}
+	}
+}
 
 // The read form's one line, for each way a window is learned (#372): the
 // count, its unit, the model it belongs to, and where the number came from —

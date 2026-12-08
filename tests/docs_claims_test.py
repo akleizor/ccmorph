@@ -83,6 +83,22 @@ def test_quota_json_row_contract_is_documented_issue_1082():
     assert re.search(r"`plan`, `error`, `spend` and `balance` (?:are|appear) on every row", quota)
     assert "`null` for missing `spend`" in quota
     assert "for a gateway profile whose endpoint was probed, `checked`" in quota
+    assert "and equally for a native API key" in quota
+    assert "Anthropic's own endpoint at api.anthropic.com, the default when no base URL is set" in quota
+    assert "refused the key (401)" in quota
+    assert "a 403, 404 or 405 is an answer with no diagnostic" in quota
+
+
+def test_quota_verdicts_name_the_native_and_gateway_scope():
+    """A 401 is a refusal; a listing 403 is no verdict on the key, native or gateway."""
+    guide = GUIDE.read_text(encoding="utf-8")
+    prose = _flatten(guide.split("An API-key profile's own endpoint", 1)[1].split("A Claude account", 1)[0])
+    assert "Anthropic's own at api.anthropic.com, the default when no base URL is set" in prose
+    assert "or the gateway it names" in prose
+    assert "a refused key (HTTP 401)" in prose
+    assert re.search(r"403, 404 or 405 that can mean the listing is not permitted", prose)
+    assert "no verdict on the key" in prose
+    assert "no key skips the listing probe" in prose
 
 
 def test_changelog_records_the_two_fixes_issue_1082():

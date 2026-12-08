@@ -5,7 +5,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"io"
 	"math"
 	"os"
 	"path/filepath"
@@ -138,7 +137,9 @@ func readQuota(names []string, refresh, cachedOnly bool) map[string]quota.Entry 
 	}
 	if !cachedOnly && (refresh || !have || nowSec()-snap.ReadAt >= quotaTTL) && QuotaInput != nil {
 		var out bytes.Buffer
-		quota.Main([]string{"--json"}, strings.NewReader(QuotaInput(names)), &out, io.Discard)
+		// The router's read never asks a native key's listing, so a pacing
+		// refresh adds no credential request or endpoint latency.
+		quota.MainForRouter(strings.NewReader(QuotaInput(names)), &out)
 		var got struct{ Profiles []quota.Entry }
 		if json.Unmarshal(out.Bytes(), &got) == nil {
 			snap = snapshot{ReadAt: nowSec(), Entries: got.Profiles}

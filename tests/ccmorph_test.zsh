@@ -6244,6 +6244,7 @@ test_quota_hands_every_profile_to_the_core_with_no_key_in_argv() {
   setup_home "$test_home"
   write_apikey_conf apikey 'api_key=sk-test-apikey'
   write_apikey_conf gw 'api_key=sk-test-gw' 'base_url=https://g.invalid' 'monthly_budget_usd=500'
+  write_apikey_conf native 'api_key=native-fixture-key' 'base_url=https://api.anthropic.com'
   printf '%s\n' 'type=sub' 'email=a@b.c' > "$HOME/.config/ccmorph/sub.conf"
   printf '%s\n' 'type=token' 'token=token-test' > "$HOME/.config/ccmorph/token.conf"
   printf '%s\n' 'type=provider' 'provider=codex' > "$HOME/.config/ccmorph/cx.conf"
@@ -6258,15 +6259,20 @@ test_quota_hands_every_profile_to_the_core_with_no_key_in_argv() {
   out=$(ccmorph quota)
   local want="argv:quota"$'\n'
   # An API-key row carries its base URL and key (fifth field) for the balance
-  # read; like a token, the key travels on stdin only, never in argv.
+  # read; like a token, the key travels on stdin only, never in argv. The
+  # native profile's explicit Anthropic base keeps the same shape.
   want+="apikey"$'\t'"gateway"$'\t'$'\t'$'\t'"sk-test-apikey"$'\n'
   want+="cx"$'\t'"codex"$'\t'"${_CCMORPH_DIR}/auth/cx"$'\t'$'\n'
   want+="gw"$'\t'"gateway"$'\t'"https://g.invalid"$'\t'"500"$'\t'"sk-test-gw"$'\n'
+  want+="native"$'\t'"gateway"$'\t'"https://api.anthropic.com"$'\t'$'\t'"native-fixture-key"$'\n'
   want+="proxy"$'\t'"gateway"$'\t'"http://proxy.invalid"$'\t'$'\t'"test-key"$'\n'
   want+="sub"$'\t'"sub"$'\t'"${_CCMORPH_PROFILE_DIRS}/sub"$'\t'$'\n'
   want+="token"$'\t'"token"$'\t'"${_CCMORPH_PROFILE_DIRS}/token"$'\t'"token-test"
   [[ "$out" == "$want" ]] || { print -u2 -- "unexpected quota input: $out"; rc=1; }
-  [[ "${${(f)out}[1]}" != *sk-test* ]] || { print -u2 -- 'an API key reached argv'; rc=1; }
+  local argv_line="${${(f)out}[1]}"
+  [[ "$argv_line" != *sk-test* && "$argv_line" != *test-key* && "$argv_line" != *token-test* ]] || {
+    print -u2 -- 'a credential reached argv'; rc=1
+  }
   out=$(ccmorph quota --json apikey)
   [[ "$out" == "argv:quota --json"$'\n'"apikey"$'\t'"gateway"$'\t'$'\t'$'\t'"sk-test-apikey" ]] || {
     print -u2 -- "unexpected --json quota input: $out"; rc=1

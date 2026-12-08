@@ -1589,7 +1589,7 @@ func TestQuotaJSONRowsCarryTheDocumentedKeys(t *testing.T) {
 	})
 	in := "gw-down\tgateway\thttps://gw-down.example\t\tk1\n" +
 		"gw-up\tgateway\thttps://gw-up.example\t\tk2\n" +
-		"gw-none\tgateway\t\t\tk3"
+		"gw-none\tgateway\t\t"
 	jout, errOut, code := run(t, []string{"--json"}, in)
 	if code != 0 {
 		t.Fatalf("exit %d: %s", code, errOut)
@@ -1719,9 +1719,12 @@ func TestQuotaGatewayHTTPVerdicts(t *testing.T) {
 		"resp_1", "turn_a", "2026-10-20T09:00:00Z", 2, time.Date(2026, 10, 20, 9, 0, 0, 0, time.UTC))
 
 	const bodyCanary = "secret"
-	var reqs []string
+	var reqs, versioned []string
 	useTransport(t, func(r *http.Request) (*http.Response, error) {
 		reqs = append(reqs, r.URL.Host+r.URL.RequestURI()+" "+r.Header.Get("x-api-key"))
+		if v := r.Header.Get("anthropic-version"); v != "" {
+			versioned = append(versioned, r.URL.Host+" "+v)
+		}
 		switch r.URL.Host {
 		case "gw-401.example":
 			return reply(401, `{"error":"refused `+bodyCanary+`"}`), nil
@@ -1821,6 +1824,11 @@ func TestQuotaGatewayHTTPVerdicts(t *testing.T) {
 	}
 	if len(reqs) != 10 {
 		t.Errorf("%d requests were sent, want 10: %v", len(reqs), reqs)
+	}
+	// The Anthropic version header belongs to the native check alone: a
+	// custom gateway's listing never receives it.
+	if len(versioned) != 0 {
+		t.Errorf("a custom gateway received anthropic-version: %v", versioned)
 	}
 
 	jout, _, jcode := run(t, []string{"--json"}, in)
@@ -1925,12 +1933,12 @@ func TestQuotaGatewayHTTPVerdicts(t *testing.T) {
 		}
 	}
 
-	// A skipped probe — no key, no base, Anthropic's own base — sends
-	// nothing and carries neither field.
+	// A skipped probe — no key on a gateway or on Anthropic's own base —
+	// sends nothing and carries neither field.
 	reqs = nil
 	skipIn := "nokey\tgateway\thttps://gw-none.example\t\t\n" +
-		"nobase\tgateway\t\t\tk\n" +
-		"native\tgateway\thttps://api.anthropic.com\t\tk\n"
+		"nobase\tgateway\t\t\t\n" +
+		"native\tgateway\thttps://api.anthropic.com\t\t\n"
 	sout, _, scode := run(t, nil, skipIn)
 	if scode != 0 {
 		t.Fatalf("skipped probes exit %d", scode)
@@ -1998,6 +2006,463 @@ func TestQuotaGatewayHTTPVerdicts(t *testing.T) {
 		bdoc.Profiles[0].Checked == nil || *bdoc.Profiles[0].Checked ||
 		bdoc.Profiles[0].GatewayProbeError == nil || bdoc.Profiles[0].GatewayProbeError.Status != 500 {
 		t.Fatalf("the receipt-store error and the 5xx verdict did not both survive: %s", bjson)
+	}
+}
+
+// A native Anthropic API key is asked about its listing too: the screen and
+// --json name a refused key (401) with the command that replaces it, while an
+// accepted listing, a 403 listing denial, a server error, a transport failure
+// and a skipped probe keep their own meanings. The probe stays one GET to
+// api.anthropic.com, with doctor's version header, and neither the key nor the
+// endpoint's body reaches either stream.
+func TestQuotaNativeAPIKeyVerdicts(t *testing.T) {
+	useClock(t, time.Date(2026, 10, 20, 12, 0, 0, 0, time.UTC))
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	state := filepath.Join(home, "xdg")
+	t.Setenv("XDG_STATE_HOME", state)
+
+	const bodyCanary = "secret"
+	type sent struct {
+		method, host, path, query, version, key, auth string
+		bounded                                       bool
+	}
+	var (
+		reqs    []sent
+		status  = 401
+		dialErr = false
+		moved   = false
+	)
+	useTransport(t, func(r *http.Request) (*http.Response, error) {
+		_, bounded := r.Context().Deadline()
+		reqs = append(reqs, sent{
+			method: r.Method, host: r.URL.Host, path: r.URL.Path,
+			query: r.URL.RawQuery, version: r.Header.Get("anthropic-version"),
+			key: r.Header.Get("x-api-key"), auth: r.Header.Get("Authorization"),
+			bounded: bounded,
+		})
+		if dialErr {
+			return nil, fmt.Errorf("dial api.anthropic.com: no answer")
+		}
+		if moved {
+			resp := reply(302, "")
+			resp.Header.Set("Location", "https://elsewhere.example/v1/models")
+			return resp, nil
+		}
+		return reply(status, `{"error":"refused `+bodyCanary+`"}`), nil
+	})
+
+	type nativeProbeErr struct {
+		Status   int    `json:"status"`
+		Reason   string `json:"reason"`
+		NextStep string `json:"next_step"`
+	}
+	type nativeRow struct {
+		Profile           string          `json:"profile"`
+		Error             string          `json:"error"`
+		Checked           *bool           `json:"checked"`
+		GatewayProbeError *nativeProbeErr `json:"gateway_probe_error"`
+		Spend             *struct {
+			MonthUSD      float64  `json:"month_usd"`
+			BudgetUSD     *float64 `json:"budget_usd"`
+			NoReceiptsYet bool     `json:"no_receipts_yet"`
+		} `json:"spend"`
+	}
+	readRow := func(t *testing.T, out string) nativeRow {
+		t.Helper()
+		var doc struct{ Profiles []nativeRow }
+		if err := json.Unmarshal([]byte(out), &doc); err != nil {
+			t.Fatalf("%v: %s", err, out)
+		}
+		if len(doc.Profiles) != 1 {
+			t.Fatalf("rows %d: %s", len(doc.Profiles), out)
+		}
+		return doc.Profiles[0]
+	}
+	assertProbe := func(t *testing.T, key string) {
+		t.Helper()
+		if len(reqs) != 1 {
+			t.Fatalf("%d requests, want exactly one: %+v", len(reqs), reqs)
+		}
+		got := reqs[0]
+		if got.method != "GET" || got.host != "api.anthropic.com" ||
+			got.path != "/v1/models" || got.query != "limit=1" {
+			t.Errorf("request = %+v, want GET https://api.anthropic.com/v1/models?limit=1", got)
+		}
+		if got.version != "2023-06-01" {
+			t.Errorf("anthropic-version = %q, want 2023-06-01", got.version)
+		}
+		if got.key != key || got.auth != "Bearer "+key {
+			t.Errorf("credential headers = %q/%q, want the fixture key", got.key, got.auth)
+		}
+		if !got.bounded {
+			t.Error("the probe request carried no deadline")
+		}
+	}
+	assertNoCanary := func(t *testing.T, key string, streams ...string) {
+		t.Helper()
+		for _, s := range streams {
+			for _, canary := range []string{key, bodyCanary} {
+				if strings.Contains(s, canary) {
+					t.Errorf("%q leaked into %q", canary, s)
+				}
+			}
+		}
+	}
+	invoke := func(t *testing.T, argv []string, name, base, budget, key string) (string, string, int) {
+		t.Helper()
+		reqs = nil
+		return run(t, argv, name+"\tgateway\t"+base+"\t"+budget+"\t"+key+"\n")
+	}
+
+	// The three spellings of Anthropic's own base: omitted, canonical, and a
+	// trailing slash. Each carries its own key and records exactly one GET.
+	for _, tc := range []struct{ label, base, key string }{
+		{"omitted", "", "sk-native-omitted"},
+		{"explicit", "https://api.anthropic.com", "sk-native-explicit"},
+		{"slash", "https://api.anthropic.com/", "sk-native-slash"},
+	} {
+		t.Run("401 "+tc.label, func(t *testing.T) {
+			status, dialErr, moved = 401, false, false
+			out, errOut, code := invoke(t, nil, "broken", tc.base, "", tc.key)
+			if code != 0 {
+				t.Fatalf("a refusal alone failed the report: exit %d: %s", code, errOut)
+			}
+			for _, want := range []string{
+				"broken\n  no session has written a receipt yet\n  launch one: ccmorph run broken\n",
+				"  sign-in refused — replace it: ccmorph config broken\n",
+			} {
+				if !strings.Contains(out, want) {
+					t.Errorf("missing %q in:\n%s", want, out)
+				}
+			}
+			assertProbe(t, tc.key)
+			assertNoCanary(t, tc.key, out, errOut)
+
+			jout, jerr, jcode := invoke(t, []string{"--json"}, "broken", tc.base, "", tc.key)
+			if jcode != 0 {
+				t.Fatalf("json exit %d: %s", jcode, jerr)
+			}
+			got := readRow(t, jout)
+			if got.Error != "" || got.Spend == nil || !got.Spend.NoReceiptsYet {
+				t.Errorf("the no-receipts report changed: %+v: %s", got, jout)
+			}
+			if got.Checked == nil || *got.Checked {
+				t.Errorf("checked = %v, want false: %s", got.Checked, jout)
+			}
+			want := nativeProbeErr{401, "sign-in refused", "replace it: ccmorph config broken"}
+			if got.GatewayProbeError == nil || *got.GatewayProbeError != want {
+				t.Errorf("gateway_probe_error = %+v, want %+v: %s", got.GatewayProbeError, want, jout)
+			}
+			assertProbe(t, tc.key)
+			assertNoCanary(t, tc.key, jout, jerr)
+		})
+	}
+
+	// A 403 on the listing is no verdict on the key, on Anthropic's own
+	// endpoint as on a gateway: the listing is what the rule denies, and a
+	// network policy can answer 403 too, so no key is replaced. add's own key
+	// check reads the same status the same way.
+	t.Run("403 listing denial", func(t *testing.T) {
+		key := "sk-native-403"
+		status, dialErr, moved = 403, false, false
+		out, errOut, code := invoke(t, nil, "broken", "https://api.anthropic.com", "", key)
+		if code != 0 {
+			t.Fatalf("exit %d: %s", code, errOut)
+		}
+		if !strings.Contains(out, "broken\n  no session has written a receipt yet\n  launch one: ccmorph run broken\n") {
+			t.Errorf("the receipt report changed:\n%s", out)
+		}
+		for _, bad := range []string{"sign-in refused", "replace it: ccmorph config", "gateway answered", "not reachable"} {
+			if strings.Contains(out, bad) {
+				t.Errorf("a listing 403 earned %q:\n%s", bad, out)
+			}
+		}
+		assertProbe(t, key)
+		assertNoCanary(t, key, out, errOut)
+
+		jout, jerr, jcode := invoke(t, []string{"--json"}, "broken", "https://api.anthropic.com", "", key)
+		if jcode != 0 {
+			t.Fatalf("json exit %d: %s", jcode, jerr)
+		}
+		got := readRow(t, jout)
+		if got.Checked == nil || !*got.Checked || got.GatewayProbeError != nil {
+			t.Errorf("a listing 403 must stay checked with no diagnostic: %+v: %s", got, jout)
+		}
+		if got.Error != "" {
+			t.Errorf("a listing 403 changed the row error: %q: %s", got.Error, jout)
+		}
+		assertProbe(t, key)
+		assertNoCanary(t, key, jout, jerr)
+	})
+
+	// A server error keeps its own status and names doctor.
+	t.Run("503 server error", func(t *testing.T) {
+		key := "sk-native-503"
+		status, dialErr, moved = 503, false, false
+		out, _, code := invoke(t, nil, "broken", "", "", key)
+		if code != 0 || !strings.Contains(out, "  gateway answered 503 — check it: ccmorph doctor broken\n") {
+			t.Fatalf("exit %d, no 503 verdict:\n%s", code, out)
+		}
+		assertProbe(t, key)
+		jout, jerr, jcode := invoke(t, []string{"--json"}, "broken", "", "", key)
+		if jcode != 0 {
+			t.Fatalf("json exit %d: %s", jcode, jerr)
+		}
+		got := readRow(t, jout)
+		want := nativeProbeErr{503, "gateway answered 503", "check it: ccmorph doctor broken"}
+		if got.Checked == nil || *got.Checked || got.GatewayProbeError == nil || *got.GatewayProbeError != want {
+			t.Errorf("503 row = %+v, want %+v: %s", got, want, jout)
+		}
+		assertProbe(t, key)
+	})
+
+	// An accepted listing is health with no diagnostic.
+	t.Run("200 accepted listing", func(t *testing.T) {
+		key := "sk-native-200"
+		status, dialErr, moved = 200, false, false
+		out, _, code := invoke(t, nil, "broken", "", "", key)
+		if code != 0 {
+			t.Fatalf("exit %d", code)
+		}
+		for _, bad := range []string{"sign-in refused", "gateway answered", "not reachable"} {
+			if strings.Contains(out, bad) {
+				t.Errorf("a 200 earned %q:\n%s", bad, out)
+			}
+		}
+		assertProbe(t, key)
+		jout, jerr, jcode := invoke(t, []string{"--json"}, "broken", "", "", key)
+		if jcode != 0 {
+			t.Fatalf("json exit %d: %s", jcode, jerr)
+		}
+		got := readRow(t, jout)
+		if got.Checked == nil || !*got.Checked || got.GatewayProbeError != nil {
+			t.Errorf("200 row = %+v, want checked true and no probe error: %s", got, jout)
+		}
+		assertProbe(t, key)
+	})
+
+	// No answer keeps the unreachable pair and no HTTP diagnostic.
+	t.Run("transport failure", func(t *testing.T) {
+		key := "sk-native-down"
+		dialErr, moved = true, false
+		out, _, code := invoke(t, nil, "broken", "", "", key)
+		if code != 0 {
+			t.Fatalf("exit %d", code)
+		}
+		want := "  gateway not reachable — spend from local receipts only\n" +
+			"  check it: ccmorph doctor broken\n"
+		if !strings.Contains(out, want) {
+			t.Fatalf("missing %q in:\n%s", want, out)
+		}
+		assertProbe(t, key)
+		jout, jerr, jcode := invoke(t, []string{"--json"}, "broken", "", "", key)
+		if jcode != 0 {
+			t.Fatalf("json exit %d: %s", jcode, jerr)
+		}
+		got := readRow(t, jout)
+		if got.Checked == nil || *got.Checked || got.GatewayProbeError != nil {
+			t.Errorf("unreachable row = %+v, want unchecked with no probe error: %s", got, jout)
+		}
+		assertProbe(t, key)
+	})
+
+	// A profile with no key sends nothing and carries neither field.
+	for _, base := range []string{"", "https://api.anthropic.com"} {
+		t.Run("no key "+base, func(t *testing.T) {
+			dialErr, moved = false, false
+			out, _, code := invoke(t, nil, "broken", base, "", "")
+			if code != 0 {
+				t.Fatalf("exit %d", code)
+			}
+			if len(reqs) != 0 {
+				t.Fatalf("a keyless profile sent %+v", reqs)
+			}
+			for _, bad := range []string{"sign-in refused", "gateway answered", "not reachable"} {
+				if strings.Contains(out, bad) {
+					t.Errorf("a skipped probe earned %q:\n%s", bad, out)
+				}
+			}
+			jout, jerr, jcode := invoke(t, []string{"--json"}, "broken", base, "", "")
+			if jcode != 0 {
+				t.Fatalf("json exit %d: %s", jcode, jerr)
+			}
+			if len(reqs) != 0 {
+				t.Fatalf("a keyless profile sent %+v in json mode", reqs)
+			}
+			var raw struct {
+				Profiles []map[string]json.RawMessage `json:"profiles"`
+			}
+			if err := json.Unmarshal([]byte(jout), &raw); err != nil || len(raw.Profiles) != 1 {
+				t.Fatalf("%v: %s", err, jout)
+			}
+			for _, k := range []string{"checked", "gateway_probe_error"} {
+				if _, ok := raw.Profiles[0][k]; ok {
+					t.Errorf("a skipped probe carries %q: %s", k, jout)
+				}
+			}
+		})
+	}
+
+	// A redirect is refused, so the key stays on its own host; the answer is
+	// still an answer, with no diagnostic and no second request.
+	t.Run("redirect stays one answer", func(t *testing.T) {
+		key := "sk-native-302"
+		dialErr, moved = false, true
+		out, _, code := invoke(t, nil, "broken", "", "", key)
+		if code != 0 {
+			t.Fatalf("exit %d", code)
+		}
+		if strings.Contains(out, "sign-in refused") || strings.Contains(out, "gateway answered") {
+			t.Errorf("a redirect earned a diagnostic:\n%s", out)
+		}
+		assertProbe(t, key)
+		jout, jerr, jcode := invoke(t, []string{"--json"}, "broken", "", "", key)
+		if jcode != 0 {
+			t.Fatalf("json exit %d: %s", jcode, jerr)
+		}
+		got := readRow(t, jout)
+		if got.Checked == nil || !*got.Checked || got.GatewayProbeError != nil {
+			t.Errorf("redirect row = %+v, want checked true and no probe error: %s", got, jout)
+		}
+		assertProbe(t, key)
+	})
+
+	// The verdict does not replace the spend beside it: a same-day receipt and
+	// a budget survive a refused key.
+	t.Run("refusal beside spend", func(t *testing.T) {
+		key := "sk-native-spend"
+		status, dialErr, moved = 401, false, false
+		writeReceipt(t, filepath.Join(state, "ccmorph", "usage", "2026-10-20", "resp_1.json"),
+			"resp_1", "turn_a", "2026-10-20T09:00:00Z", 2, time.Date(2026, 10, 20, 9, 0, 0, 0, time.UTC))
+		out, _, code := invoke(t, nil, "gw", "", "50", key)
+		if code != 0 {
+			t.Fatalf("exit %d", code)
+		}
+		want := "  today $2.00 · month $2.00 of $50\n" +
+			"  sign-in refused — replace it: ccmorph config gw\n"
+		if !strings.Contains(out, want) {
+			t.Fatalf("the receipt report and verdict did not both print:\n%s", out)
+		}
+		assertProbe(t, key)
+		jout, jerr, jcode := invoke(t, []string{"--json"}, "gw", "", "50", key)
+		if jcode != 0 {
+			t.Fatalf("json exit %d: %s", jcode, jerr)
+		}
+		got := readRow(t, jout)
+		if got.Spend == nil || got.Spend.MonthUSD != 2 || got.Spend.BudgetUSD == nil || *got.Spend.BudgetUSD != 50 {
+			t.Errorf("the spend did not survive the verdict: %+v: %s", got, jout)
+		}
+		assertProbe(t, key)
+	})
+
+	// A name at the maximum length keeps its whole config command.
+	t.Run("max-length name", func(t *testing.T) {
+		key := "sk-native-long"
+		long := strings.Repeat("a", profile.MaxNameLen)
+		status, dialErr, moved = 401, false, false
+		out, _, code := invoke(t, nil, long, "", "", key)
+		if code != 0 {
+			t.Fatalf("exit %d", code)
+		}
+		if !strings.Contains(out, "replace it: ccmorph config "+long) {
+			t.Fatalf("the max-length row lost its command:\n%s", out)
+		}
+		jout, jerr, jcode := invoke(t, []string{"--json"}, long, "", "", key)
+		if jcode != 0 {
+			t.Fatalf("json exit %d: %s", jcode, jerr)
+		}
+		got := readRow(t, jout)
+		if got.GatewayProbeError == nil || got.GatewayProbeError.NextStep != "replace it: ccmorph config "+long {
+			t.Errorf("the max-length row lost its command: %+v: %s", got, jout)
+		}
+		assertProbe(t, key)
+	})
+
+	// An unreadable receipt store keeps its refusal and exit beside the
+	// endpoint's verdict.
+	t.Run("unreadable store", func(t *testing.T) {
+		key := "sk-native-store"
+		bad := t.TempDir()
+		t.Setenv("XDG_STATE_HOME", bad)
+		if err := os.MkdirAll(filepath.Join(bad, "ccmorph"), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(bad, "ccmorph", "usage"), []byte("not a directory"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		status, dialErr, moved = 401, false, false
+		out, _, code := invoke(t, nil, "broken", "", "", key)
+		if code != 1 {
+			t.Fatalf("an unreadable store beside a refusal exited %d: %s", code, out)
+		}
+		if !strings.Contains(out, "  sign-in refused — replace it: ccmorph config broken\n") ||
+			!strings.Contains(out, "usage store not readable") {
+			t.Fatalf("the two failures did not both report:\n%s", out)
+		}
+		assertProbe(t, key)
+		jout, jerr, jcode := invoke(t, []string{"--json"}, "broken", "", "", key)
+		if jcode != 1 {
+			t.Fatalf("json unreadable store exit %d: %s", jcode, jerr)
+		}
+		got := readRow(t, jout)
+		if !strings.Contains(got.Error, "usage store not readable") ||
+			got.Checked == nil || *got.Checked || got.GatewayProbeError == nil ||
+			got.GatewayProbeError.Status != 401 ||
+			got.GatewayProbeError.NextStep != "replace it: ccmorph config broken" {
+			t.Errorf("the store error and the verdict did not both survive: %+v: %s", got, jout)
+		}
+		assertProbe(t, key)
+		t.Setenv("XDG_STATE_HOME", state)
+	})
+}
+
+// The router's pacing read must not ask a native key's listing: a refresh adds
+// no credential request, and the local spend it paces on is unchanged.
+func TestQuotaRouterDoesNotProbeNativeKeys(t *testing.T) {
+	useClock(t, time.Date(2026, 10, 20, 12, 0, 0, 0, time.UTC))
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	state := filepath.Join(home, "xdg")
+	t.Setenv("XDG_STATE_HOME", state)
+	writeReceipt(t, filepath.Join(state, "ccmorph", "usage", "2026-10-20", "resp_1.json"),
+		"resp_1", "turn_a", "2026-10-20T09:00:00Z", 2, time.Date(2026, 10, 20, 9, 0, 0, 0, time.UTC))
+
+	calls := 0
+	useTransport(t, func(r *http.Request) (*http.Response, error) {
+		calls++
+		return reply(401, `{"error":"refused"}`), nil
+	})
+	var out bytes.Buffer
+	if code := MainForRouter(strings.NewReader("gw\tgateway\t\t50\tsk-native-router\n"), &out); code != 0 {
+		t.Fatalf("exit %d", code)
+	}
+	if calls != 0 {
+		t.Fatalf("the router's read sent %d requests, want none", calls)
+	}
+	var doc struct {
+		Profiles []map[string]json.RawMessage `json:"profiles"`
+	}
+	if err := json.Unmarshal(out.Bytes(), &doc); err != nil {
+		t.Fatalf("%v: %s", err, out.String())
+	}
+	if len(doc.Profiles) != 1 {
+		t.Fatalf("rows %d: %s", len(doc.Profiles), out.String())
+	}
+	for _, k := range []string{"checked", "gateway_probe_error"} {
+		if _, ok := doc.Profiles[0][k]; ok {
+			t.Errorf("the router's read carries %q: %s", k, out.String())
+		}
+	}
+	var spend struct {
+		MonthUSD  float64  `json:"month_usd"`
+		BudgetUSD *float64 `json:"budget_usd"`
+	}
+	if err := json.Unmarshal(doc.Profiles[0]["spend"], &spend); err != nil {
+		t.Fatal(err)
+	}
+	if spend.MonthUSD != 2 || spend.BudgetUSD == nil || *spend.BudgetUSD != 50 {
+		t.Errorf("the router's month total changed: %+v: %s", spend, out.String())
 	}
 }
 

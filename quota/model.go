@@ -63,8 +63,8 @@ func (s *Spend) AllUnpriced() bool {
 	return s != nil && s.MonthTurns > 0 && s.UnpricedTurns == s.MonthTurns
 }
 
-// GatewayProbeError is what a gateway's listing probe learned from an answer
-// that was not health: a refused credential (401) or a server error (5xx). It
+// GatewayProbeError is what a listing probe learned from an answer that was
+// not health: a refused credential (401) or a server error (5xx). It
 // carries the HTTP status, the reason a person reads, and the command that
 // changes the state — a refused key is the commonest first-run mistake, and
 // quota is the screen people read to ask whether the profile works. A
@@ -91,21 +91,21 @@ type Entry struct {
 	// Balance is what is left on the account behind an API key, "¥40.75", where
 	// the provider publishes it (balance.go); empty otherwise.
 	Balance string `json:"balance"`
-	// Checked answers, for a gateway or budget row, whether the endpoint
+	// Checked answers, for an API-key or budget row, whether the endpoint
 	// answered healthily this run. false says it answered nothing, refused the
 	// key (401) or reported a server error (5xx): the spend beside it comes
 	// from local receipts alone, the text row says which state it is, and
 	// `--json` carries the same honesty — the row's zero is not a reading that
-	// found no spend (#726, #1213). true says the endpoint answered without
-	// either error (any other answer proves it is there) while the receipts
-	// stay the only spend. nil, and absent from the JSON, says the row has no
-	// endpoint to ask: no base URL, no key, Anthropic's own base, or a plan
-	// row, which carries its own reading and its own Stale.
+	// found no spend. true says the endpoint answered without either error (any
+	// other answer proves it is there, a listing denial included) while the
+	// receipts stay the only spend. nil, and absent from the JSON, says the row
+	// has no endpoint to ask: no key, a native key on the router's read, or a
+	// plan row, which carries its own reading and its own Stale.
 	Checked *bool `json:"checked,omitempty"`
-	// GatewayProbeError is the diagnostic an HTTP refusal (401) or server
-	// error (5xx) earns: the status, the reason and the command that changes
-	// the state, printed and carried in JSON beside checked:false. Absent for
-	// a healthy answer, a transport error (the unreachable pair says that) and
-	// a skipped probe.
+	// GatewayProbeError is the diagnostic a refused credential (401) or a
+	// server error (5xx) earns: the status, the reason and the command that
+	// changes the state, printed and carried in JSON beside checked:false.
+	// Absent for a healthy answer, a 403, 404 or 405 listing denial, a
+	// transport error (the unreachable pair says that) and a skipped probe.
 	GatewayProbeError *GatewayProbeError `json:"gateway_probe_error,omitempty"`
 }
