@@ -7,6 +7,8 @@
 
 ## Unreleased
 
+## v0.5.50 — 2026-12-08
+
 ### Added
 
 - Remote Control can serve a folder with a provider profile whose bridge already speaks the Anthropic API (`agy`): the edge dials that bridge instead of starting an adapter in front of it, and the session is given the profile's own model ids, which are the only ones its endpoint answers. `ccmorph-rc <profile> --probe` and `--edge` both take such a profile.
