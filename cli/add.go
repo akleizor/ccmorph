@@ -335,25 +335,26 @@ func handSignInSignals(child *os.Process) (release func()) {
 // subBrowserLogin runs Claude Code's browser sign-in against the profile's
 // config dir and returns the signed-in email. add and login both put a Claude
 // account profile through it; the readback is what names the profile.
-func (l *launcher) subBrowserLogin(name string) (string, bool) {
+func (l *launcher) subBrowserLogin(name, retryVerb string) (string, bool) {
+	retry := ". Retry: ccmorph " + retryVerb + " " + name
 	dir := filepath.Join(l.profileDirs, name)
 	fmt.Println(l.dim + "Opening your browser to sign in — Ctrl-C to cancel." + l.reset)
 	login := l.claudeAuth(dir, "login")
 	login.Stdin, login.Stdout, login.Stderr = os.Stdin, os.Stdout, os.Stderr
 	if login.Start() != nil {
-		l.err("login failed")
+		l.err("could not start Claude account sign-in" + retry)
 		return "", false
 	}
 	release := handSignInSignals(login.Process)
 	err := login.Wait()
 	release()
 	if err != nil {
-		l.err("login failed")
+		l.err("Claude account login failed: sign-in did not complete; finish the browser or code step before leaving" + retry)
 		return "", false
 	}
 	out, err := l.claudeAuth(dir, "status").CombinedOutput()
 	if err != nil {
-		l.err("could not read authentication status")
+		l.err("could not read authentication status" + retry)
 		return "", false
 	}
 	email := ""
@@ -361,7 +362,7 @@ func (l *launcher) subBrowserLogin(name string) (string, bool) {
 		email = string(m[1])
 	}
 	if email == "" || strings.ContainsAny(email, "\r\n") {
-		l.err("no Claude account profile found after login — nothing was saved")
+		l.err("no Claude account profile found after login — nothing was saved" + retry)
 		return "", false
 	}
 	return email, true
@@ -391,7 +392,7 @@ func (l *launcher) addSub(name string) int {
 		l.rollback(name)
 		return 1
 	}
-	email, ok := l.subBrowserLogin(name)
+	email, ok := l.subBrowserLogin(name, "add")
 	if !ok {
 		l.rollback(name)
 		return 1
@@ -454,7 +455,7 @@ func (l *launcher) subLogin(name string, f map[string]string) int {
 	if !l.setupDir(name, "sub", liveSilent) {
 		return 1
 	}
-	email, ok := l.subBrowserLogin(name)
+	email, ok := l.subBrowserLogin(name, "login")
 	if !ok {
 		return 1
 	}

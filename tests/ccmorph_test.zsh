@@ -12332,6 +12332,35 @@ test_launch_skips_the_sizer_when_nothing_is_new() {
   return $rc
 }
 
+test_add_sub_unfinished_login_names_the_right_retry() {
+  local test_home; test_home=$(mktemp -d)
+  setup_home "$test_home"
+  printf '%s\n' '#!/bin/sh' \
+    'case "$1 $2" in' \
+    '  "auth login") exit "${LOGIN_EXIT:-1}" ;;' \
+    '  "auth status") printf "%s\n" '{"loggedIn": false}'; exit 0 ;;' \
+    'esac' > "$HOME/bin/claude"
+  chmod +x "$HOME/bin/claude"
+  source "$CCMORPH_SOURCE"
+  local rc=0 out conf="$HOME/.config/ccmorph/renew.conf"
+  out=$(print 1 | ccmorph add abandoned 2>&1) && rc=1
+  assert_contains "$out" 'sign-in did not complete' 'name the unfinished sign-in' || rc=1
+  assert_contains "$out" 'browser or code step' 'say how to finish' || rc=1
+  assert_contains "$out" 'ccmorph add abandoned' 'name the add retry' || rc=1
+  [[ ! -e "$HOME/.config/ccmorph/abandoned.conf" && ! -e "$HOME/.config/ccmorph/profiles/abandoned" ]] || rc=1
+  printf '%s\n' 'type=sub' 'email=old@example.invalid' > "$conf"
+  local old=$(<"$conf")
+  out=$(ccmorph login renew 2>&1) && rc=1
+  assert_contains "$out" 'ccmorph login renew' 'name the renewal retry' || rc=1
+  [[ "$(<"$conf")" == "$old" ]] || rc=1
+  out=$(LOGIN_EXIT=0 ccmorph login renew 2>&1) && rc=1
+  assert_contains "$out" 'no Claude account profile found after login' 'distinguish a completed command without an account' || rc=1
+  assert_contains "$out" 'ccmorph login renew' 'name the renewal retry' || rc=1
+  [[ "$(<"$conf")" == "$old" ]] || rc=1
+  rm -rf "$test_home"
+  return $rc
+}
+
 test_add_sub_completes_the_browser_login() {
   # `add` wrote a placeholder `type=sub` conf and then re-read it through the
   # validator, which rejects a sub profile without an email -- so every sub add
@@ -12564,6 +12593,7 @@ test_add_sub_terminal_signal_mid_login_cleans_up() {
   kill -TERM $claudpid 2>/dev/null
 
   out=$(<"$HOME/add.out")
+  assert_contains "$out" 'ccmorph add demo' 'an interrupted add names its retry' || rc=1
   assert_contains "$out" 'login failed' \
     'a SIGTERM mid sign-in must end as a failed login, not as a dead process' || rc=1
   [[ ! -e "$HOME/.config/ccmorph/demo.conf" ]] || {
@@ -12651,6 +12681,7 @@ os.execv(sys.argv[1], [sys.argv[1], "-fc", "source \"$1\"; print 1 | ccmorph add
   kill -TERM $claudpid 2>/dev/null
 
   out=$(<"$HOME/add.out")
+  assert_contains "$out" 'ccmorph add demo' 'an interrupted add names its retry' || rc=1
   assert_contains "$out" 'login failed' \
     'a SIGINT at the sign-in must end as a failed login, not as a dead process' || rc=1
   [[ ! -e "$HOME/.config/ccmorph/demo.conf" ]] || {
@@ -13559,6 +13590,7 @@ run_test test_inspect_names_the_model_question_for_a_gateway
 run_test test_launch_says_whether_secrets_are_masked
 run_test test_launch_compacts_at_fleet_percent_unless_the_conf_overrules
 run_test test_a_settings_file_compaction_trigger_is_not_overruled
+run_test test_add_sub_unfinished_login_names_the_right_retry
 run_test test_add_sub_completes_the_browser_login
 run_test test_login_signs_a_signed_out_account_profile_in_again
 run_test test_launch_skips_the_sizer_when_nothing_is_new
