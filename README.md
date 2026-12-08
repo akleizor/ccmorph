@@ -50,7 +50,9 @@ ccmorph run  ------+--> personal   API key             -->  Anthropic API
   (browser sign-in to Antigravity, Codex, Devin, Kimi For Coding (global), Kimi
   For Coding (China), Meta and xAI), `fzf` for searchable pickers. The installer
   offers fzf through your package manager and cliproxyapi through Homebrew, and
-  installs only on confirm.
+  installs only on confirm. Without a terminal it prints the detected manager’s
+  command, or [fzf installation instructions](https://github.com/junegunn/fzf)
+  if no supported package manager is found.
 - To install: `brew` for Homebrew, `git` and `make` for a clone, or `curl`
   and `sh` for the one-liner. Reading the usage export needs `ccusage`, which
   no install route provides: get it from [ccusage](https://github.com/ccusage/ccusage).
@@ -92,7 +94,7 @@ the GitHub archive of that ref instead — `CCMORPH_REF=main` for the bleeding e
 download before anything changes: nothing was changed. For unreleased code, clone
 and build (`make shim`). `CCMORPH_INSTALL_URL` replaces the whole tarball URL.
 `curl -fsSL ... | sh` also works, but it has no terminal to ask on, so it declines
-the optional installs and prints the commands instead.
+the optional installs and prints the commands or project instructions instead.
 
 The installer (clone or one-liner) copies the runtime (`lib/`, `libexec/`, `share/`) into `~/.config/ccmorph` and the `ccmorph`
 command into `~/.local/bin`. It never edits shell startup files; if

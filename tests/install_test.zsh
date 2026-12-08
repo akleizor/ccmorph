@@ -67,7 +67,7 @@ if [[ -z "${CCMORPH_INSTALL_SHARD:-}" ]] && (( ${CCMORPH_INSTALL_JOBS:-$_jobs_de
     _load[$_best]=$(( ${_load[$_best]:-0} + _unit_cost[$_u] ))
     _deal[$_best]="${_deal[$_best]:-}$_u "
   done
-  _run=$(mktemp -d /tmp/ccmorph-install-shard.XXXXXX)
+  _run=$(mktemp -d "${TMPDIR:-/tmp}/ccmorph-install-shard.XXXXXX")
   trap 'rm -rf "$_run"' EXIT
   for (( _s = 0; _s < _jobs; _s++ )); do
     CCMORPH_INSTALL_SHARD="$_s" CCMORPH_INSTALL_RUN_DIR="$_run" \
@@ -95,7 +95,7 @@ if [[ -z "${CCMORPH_INSTALL_SHARD:-}" ]] && (( ${CCMORPH_INSTALL_JOBS:-$_jobs_de
 fi
 typeset -ga _mine=(${=CCMORPH_INSTALL_UNITS:-})
 
-TMP=$(mktemp -d /tmp/ccmorph-install-test.XXXXXX)
+TMP=$(mktemp -d "${TMPDIR:-/tmp}/ccmorph-install-test.XXXXXX")
 trap 'rm -rf "$TMP"' EXIT
 
 passed=0; failed=0
@@ -2129,6 +2129,10 @@ for pm_case in "apt-get|sudo apt-get install -y fzf" "dnf|sudo dnf install -y fz
     && ok "$pm: fzf is offered as '$want_cmd'" || { fail "$pm: no offer for '$want_cmd'"; cat "$d/out"; }
   grep -qF "STUB $pm CALLED" "$d/out" && fail "$pm: a declined offer still ran $pm" || ok "$pm: a declined offer never ran $pm"
 done
+d=$(fresh_env pm_fzf_present)
+pm_run "$d"; rc=$?
+(( rc == 0 )) && ! grep -qE 'fzf not found|junegunn/fzf' "$d/out" \
+  && ok "installed fzf suppresses install guidance" || { fail "unexpected fzf guidance or install failure"; cat "$d/out"; }
 d=$TMP/pm_apt-get
 grep -qF 'install -y cliproxyapi' "$d/out" \
   && fail "apt-get: cliproxyapi offered through a manager that does not ship it" || ok "apt-get: cliproxyapi is not offered through apt-get"
@@ -2150,6 +2154,7 @@ fi
 # No package manager at all: both notes appear, nothing is offered, install succeeds.
 d=$(pm_env pm_none); pm_run "$d"; rc=$?
 (( rc == 0 )) && grep -qF 'fzf not found' "$d/out" && ! grep -qF 'Run yourself' "$d/out" \
+  && grep -qF 'https://github.com/junegunn/fzf' "$d/out" \
   && ok "no manager: fzf is named and no command is invented" || { fail "no manager: wrong output (rc=$rc)"; cat "$d/out"; }
 # No manager means no brew, so cliproxyapi's step is the brew command beside the
 # project page (GH-1041: a brew-first reader gets the command the README names) —
@@ -2225,6 +2230,18 @@ grep -qF "export PATH=\"$d/home/.local/bin:\$PATH\"" "$d/out" \
   && ok "path: bash gets the export line" || fail "path: bash export line missing"
 grep -qF 'fpath=' "$d/out" && fail "path: bash was handed a zsh completion line" || ok "path: bash gets no completion hint"
 no_rc_written "$d" && ok "path: bash run edits no startup file" || fail "path: bash run wrote a startup file"
+
+# The completion message applies even when PATH is already configured.
+for shell_name in bash fish; do
+  d=$(fresh_env "path_${shell_name}_ready")
+  env -i HOME="$d/home" ZDOTDIR="$d/home" SHELL="/bin/$shell_name" \
+    PATH="$d/home/.local/bin:$d/bin:/usr/bin:/bin" sh "$REPO/install.sh" >"$d/out" 2>&1 </dev/null
+  grep -qF 'Tab completion is zsh-only' "$d/out" && ! grep -qF 'fpath=' "$d/out" \
+    && ! grep -qF 'is not on your PATH' "$d/out" && no_rc_written "$d" \
+    && ok "path: $shell_name with PATH ready is told that completion is zsh-only" \
+    || { fail "path: $shell_name with PATH ready lacks the zsh-only notice"; cat "$d/out"; }
+done
+
 
 d=$(path_run path_bash_mac /bin/bash Darwin)
 grep -qF "$d/home/.bash_profile" "$d/out" && ! grep -qF '.bashrc' "$d/out" \

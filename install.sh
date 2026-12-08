@@ -1292,7 +1292,11 @@ if ! command -v fzf >/dev/null 2>&1; then
   c_dim "  Install fzf for searchable lists; explicit command-line values also work."
   # Offered through whichever package manager is there, not only brew.
   _hint=$(_ccm_pkg_hint fzf)
-  if [ -n "$_hint" ]; then _offer $_hint || true; fi
+  if [ -n "$_hint" ]; then
+    _offer $_hint || true
+  else
+    c_dim "  Install fzf: https://github.com/junegunn/fzf"
+  fi
 fi
 
 # ccmorph-core is compiled Go, so it is the component that is not a tracked
@@ -1506,7 +1510,7 @@ esac
 # like PATH, this is checked and reported, never arranged: the hint prints
 # exactly the line or lines the rc still misses, the fpath line above compinit
 # (or Oh My Zsh, which runs it), the compinit line under the fpath line. bash
-# and fish are told nothing, and a .zshrc that already has both halves is
+# and fish get a zsh-only notice, and a .zshrc that already has both halves is
 # read, never written. Homebrew links the same file into its own
 # site-functions, which `brew shellenv` puts on fpath; `ccmorph doctor` asks a
 # new zsh directly whether Tab completes and prints the missing lines
@@ -1517,7 +1521,9 @@ _comp_wanted=1
 _login_shell="${SHELL:-}"
 _p_t "$_login_shell"
 case $REPLY in
-  bash|fish) _comp_wanted=0 ;;
+  bash|fish)
+    _comp_wanted=0
+    c_dim "  Shipped Tab completion is zsh-only (not $REPLY)." ;;
 esac
 _comp_dir_bound=0
 _compinit_in_rc=0
