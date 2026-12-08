@@ -67,9 +67,7 @@ if [[ -z "${CCMORPH_INSTALL_SHARD:-}" ]] && (( ${CCMORPH_INSTALL_JOBS:-$_jobs_de
     _load[$_best]=$(( ${_load[$_best]:-0} + _unit_cost[$_u] ))
     _deal[$_best]="${_deal[$_best]:-}$_u "
   done
-  # The scratch roots follow TMPDIR, defaulting to /tmp: a host without a
-  # writable /tmp (a hardened CI, a sandboxed runner) still runs the suite.
-  _run=$(mktemp -d "${TMPDIR:-/tmp}/ccmorph-install-shard.XXXXXX")
+  _run=$(mktemp -d /tmp/ccmorph-install-shard.XXXXXX)
   trap 'rm -rf "$_run"' EXIT
   for (( _s = 0; _s < _jobs; _s++ )); do
     CCMORPH_INSTALL_SHARD="$_s" CCMORPH_INSTALL_RUN_DIR="$_run" \
@@ -97,7 +95,7 @@ if [[ -z "${CCMORPH_INSTALL_SHARD:-}" ]] && (( ${CCMORPH_INSTALL_JOBS:-$_jobs_de
 fi
 typeset -ga _mine=(${=CCMORPH_INSTALL_UNITS:-})
 
-TMP=$(mktemp -d "${TMPDIR:-/tmp}/ccmorph-install-test.XXXXXX")
+TMP=$(mktemp -d /tmp/ccmorph-install-test.XXXXXX)
 trap 'rm -rf "$TMP"' EXIT
 
 passed=0; failed=0
