@@ -683,17 +683,29 @@ one — and going through ccmorph is what points them at the right profile's con
 directory, which matters because MCP servers, logins and plugins are per-profile:
 
 ```sh
-ccmorph run mcp list         # the default profile's MCP servers
-ccmorph run work mcp list    # the work profile's
-ccmorph run doctor           # diagnose the default profile's install
+ccmorph run mcp list              # the default profile's MCP servers
+ccmorph run work mcp list         # the work profile's
+ccmorph run work claude mcp list  # the same command: the leading claude is optional
+ccmorph run doctor                # diagnose the default profile's install
 ```
+
+Claude Code's help teaches these commands with its own name in front
+(`claude mcp ...`). After a **named profile** that leading word is optional:
+`ccmorph run work claude mcp list` is the same command as
+`ccmorph run work mcp list`. Only the exact first word is read as the
+executable's name; to pass a literal leading `claude`, put run's own `--`
+first — `ccmorph run work -- claude mcp list` keeps the word as the argument
+it spells.
 
 None of these opens a session, so none asks the route for anything: a Claude
 subcommand, `--help`, or a version request starts no adapter and waits on no
-readiness, and answers while the profile's endpoint is down. `ccmorph run work
+readiness, and answers while the profile's endpoint is down — bare or prefixed
+with the optional `claude`. A prompt (`-p` included) or an unrecognized option
+does open one and takes the route's check. `ccmorph run work
 version`, `ccmorph run work --version` and `ccmorph run work -v` all print Claude
 Code's version the same way: Claude Code has no `version` command of its own, so
-ccmorph reads the lone word as the version request.
+ccmorph reads the lone word as the version request — the bare word alone;
+`-- version` and `claude version` keep the word as the prompt they wrote.
 
 An *unrecognised* top-level word is an error. If it matches a profile, ccmorph
 prints the explicit replacement: `ccmorph run <profile>`.

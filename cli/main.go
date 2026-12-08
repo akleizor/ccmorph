@@ -405,6 +405,20 @@ func (l *launcher) runVerb(args []string) int {
 			return 1
 		}
 	}
+	// #1269: Claude Code's own help teaches its commands as "claude mcp list",
+	// so a launch whose first argument is the executable's name is the same
+	// command as the one without it: after a NAMED profile the exact leading
+	// word is the pasted name, not a prompt, and it leaves the argv once,
+	// here — before the default is resolved, so only a profile named on this
+	// line grants it, and a word in the profile slot stays a profile name.
+	// Everything after it runs the unchanged decision: run's separator, the
+	// subcommand check, the same exec. A word behind run's `--` is never
+	// touched here (#751 keeps it the literal argument it is), and only the
+	// first copy goes: a second one is the argument it spells.
+	hadClaudePrefix := account != "" && len(args) > 0 && args[0] == "claude"
+	if hadClaudePrefix {
+		args = args[1:]
+	}
 	// The public verb resolves the default once and hands the live name to the
 	// core, so the exec'd launch never reads the pointer again (#1208). An
 	// invalid pointer is refused here with its cause; only a genuinely absent
@@ -444,8 +458,10 @@ func (l *launcher) runVerb(args []string) int {
 	// this: `_ccm_launch -a <profile> version` (agent dispatch) and a hop's
 	// relaunch keep the word as the prompt it is (INTENT promise 6). And only
 	// the BARE lone word: a word behind run's `--` is on the user's side of
-	// that promise, so it stays the prompt it is (#751).
-	if !hadSeparator && len(args) == 1 && args[0] == "version" {
+	// that promise, so it stays the prompt it is (#751), and so does the word
+	// behind a pasted executable name — `claude version` is Claude's literal
+	// prompt, like `-- version` (#1269).
+	if !hadSeparator && !hadClaudePrefix && len(args) == 1 && args[0] == "version" {
 		args = []string{"--version"}
 	}
 	sub := "0"
@@ -1049,9 +1065,24 @@ asked on a plain run too. Explicit --model <id> skips the model picker.
 Choices apply to this session only; save a default with
 ccmorph set <profile> model <id>.
 
+Claude Code teaches its own commands as "claude mcp list". After a
+named profile that leading word is optional: ccmorph run work claude
+mcp list is the same command as ccmorph run work mcp list. Only the
+exact first word is the executable's name; to pass a literal leading
+claude, put run's own -- first: ccmorph run work -- claude ...
+
+A recognized Claude subcommand, --help or --version opens no session,
+so it asks the route nothing and starts no adapter, even when the
+endpoint is down. A prompt (-p included) or an unrecognized option
+opens a session and takes the route's check. The lone word version is
+read as Claude Code's version request; behind run's -- it is the
+prompt you wrote.
+
 Examples:
   ccmorph run work
   ccmorph run work --model sonnet
+  ccmorph run work mcp list
+  ccmorph run work claude mcp list
   ccmorph run work -- --continue
 
 Native Claude help: ccmorph run <profile> --help`},

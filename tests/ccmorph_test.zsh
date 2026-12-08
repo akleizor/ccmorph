@@ -2565,6 +2565,347 @@ test_a_launch_that_opens_no_session_answers_while_the_endpoint_is_down_issue_650
   return $rc
 }
 
+test_run_claude_prefix_issue_1269() {
+  # Claude Code's own help teaches its commands with the executable's name in
+  # front, so people paste that name; a named-profile run that met it read the
+  # word as a launch prompt: the route's key check ran, and a refusal answered
+  # an MCP question (the full matrix lives in the issue body). After a NAMED
+  # profile the exact leading word is the pasted executable name: stripped
+  # once, it leaves the same command the bare spelling was — and a command
+  # that opens no session must still ask the route nothing, even when the
+  # route is refused or dead. Only that one word, only there: run's own --
+  # keeps a literal claude, prompts (-p included) and unrecognized options
+  # still take the session path, the lone-word version answer stays the bare
+  # shortcut, and a saved profile named claude still wins the profile slot.
+  local test_home
+  test_home=$(mktemp -d)
+  setup_home "$test_home"
+  # The child records the config dir the launcher set for it; a stray
+  # inherited value would let anything answer for the session's own child.
+  unset CLAUDE_CONFIG_DIR
+  export _CCMORPH_PROFILE_DIRS="$HOME/.config/ccmorph/profiles"
+  export CCMORPH_PROBE_LOG="$HOME/probes.log"
+
+  # broken: a native API key the endpoint refuses (HTTP 401). dead: a custom
+  # API-key endpoint whose every request ends in curl's own timeout. ok: a
+  # healthy native profile with a saved model and NO saved effort (a saved
+  # effort would append --effort and change the argv under test). claude: a
+  # saved profile whose name is the word, for the profile-slot control.
+  write_apikey_conf broken 'api_key=fixture-bad-key' 'base_url=https://api.anthropic.com'
+  write_apikey_conf dead 'api_key=fixture-dead-key' 'base_url=https://gw-fixture.invalid'
+  write_apikey_conf ok 'api_key=fixture-good-key' 'base_url=https://api.anthropic.com' 'model=ok-model'
+  write_apikey_conf claude 'api_key=fixture-claude-key' 'base_url=https://api.anthropic.com'
+
+  # The child records the exact argv and the config dir it was launched with.
+  # A prompt row exits with the stub's own nonzero code, so a propagated
+  # status is proven to come from the child and not from a refusal.
+  printf '%s\n' \
+    '#!/bin/sh' \
+    '{' \
+    '  printf "ARG"' \
+    '  for arg do printf "\\t%s" "$arg"; done' \
+    '  printf "\\n"' \
+    '  printf "CFG=%s\\n" "${CLAUDE_CONFIG_DIR-<unset>}"' \
+    '} >> "$CCMORPH_TEST_LOG"' \
+    '[ "$1" = "-p" ] && exit 7' \
+    'exit 0' > "$HOME/bin/claude"
+  chmod +x "$HOME/bin/claude"
+  fake_claude_help
+
+  # An isolated curl records every /v1/models request before it answers, and
+  # answers by the credential its stdin config carries: the refused native
+  # key meets the status probe with HTTP 401; the dead gateway answers
+  # nothing, exiting with curl's own timeout code and diagnostic at once —
+  # no sleep, no real network. Any other key (the healthy profile's) reads
+  # the probe as an accepted route.
+  cat > "$HOME/bin/curl" <<'CURLSTUB'
+#!/bin/sh
+cfg=$(cat)
+url=
+for a in "$@"; do case "$a" in *"/v1/models"*) url="$a";; esac; done
+[ -n "$url" ] || exit 1
+printf '%s\n' "$url" >> "${CCMORPH_PROBE_LOG:-/dev/null}"
+case "$cfg" in
+  *fixture-bad-key*)
+    for a in "$@"; do case "$a" in *http_code*) printf '\n__CCMORPH_STATUS__401'; exit 0;; esac; done
+    exit 1 ;;
+  *fixture-dead-key*)
+    echo 'curl: (28) Connection timed out after 2002 milliseconds' >&2
+    exit 28 ;;
+esac
+for a in "$@"; do case "$a" in *http_code*) printf '\n__CCMORPH_STATUS__200'; exit 0;; esac; done
+printf '{"data":[]}'
+exit 0
+CURLSTUB
+  chmod +x "$HOME/bin/curl"
+  warm_curl_stub
+  # The adapter must never start for any case below: its marker is proof.
+  write_fake_adapter ': > "$HOME/adapter.ran"' 'exit 1'
+  source "$CCMORPH_SOURCE"
+
+  local rc=0 out st p argv want tab=$'\t'
+  _ccm_1269_clean() {
+    : > "$CCMORPH_TEST_LOG"; : > "$CCMORPH_PROBE_LOG"; rm -f "$HOME/adapter.ran"
+  }
+
+  # The equivalent spellings, on both broken routes: the command that opens
+  # no session answers, delivers exactly mcp list (the native option kept
+  # where given) on the named profile's own config dir, asks the route
+  # nothing and starts no adapter.
+  for p in broken dead; do
+    for argv in 'mcp list' '-- mcp list' 'claude mcp list' 'claude -- mcp list' 'claude --verbose mcp list'; do
+      _ccm_1269_clean; st=0
+      out=$(ccmorph run "$p" ${=argv} 2>&1) || st=$?
+      if [[ $st != 0 ]]; then
+        print -u2 -- "FAIL: 'ccmorph run $p $argv' opens no session and must answer on the $p route, status $st: $out"
+        rc=1; continue
+      fi
+      want="ARG${tab}mcp${tab}list"
+      [[ "$argv" == *--verbose* ]] && want="ARG${tab}--verbose${tab}mcp${tab}list"
+      grep -qxF -- "$want" "$CCMORPH_TEST_LOG" || {
+        print -u2 -- "FAIL: '$argv' did not deliver exactly the native argv with its option kept: $(<"$CCMORPH_TEST_LOG")"
+        rc=1
+      }
+      assert_contains "$(<"$CCMORPH_TEST_LOG")" "CFG=$HOME/.config/ccmorph/profiles/$p" \
+        "'$argv' must reach Claude Code on the named profile's own config dir" || rc=1
+      [[ ! -s "$CCMORPH_PROBE_LOG" ]] || {
+        print -u2 -- "FAIL: '$argv' opens no session, so it must ask the route nothing: $(<"$CCMORPH_PROBE_LOG")"
+        rc=1
+      }
+      [[ ! -e "$HOME/adapter.ran" ]] || {
+        print -u2 -- "FAIL: '$argv' opens no session, so it must start no adapter"
+        rc=1
+      }
+    done
+
+    # Native help and version printouts are the same class: they open no
+    # session, so the broken route answers nothing anywhere in them, bare or
+    # prefixed, behind run's -- or not. The discovery call is the fake's bare
+    # --help answer (it never reaches the logging child); the session child
+    # is proven by its logged argv row on the profile's config dir.
+    for argv in '--help' 'claude --help'; do
+      _ccm_1269_clean; st=0
+      out=$(ccmorph run "$p" ${=argv} 2>&1) || st=$?
+      [[ $st == 0 ]] || {
+        print -u2 -- "FAIL: 'ccmorph run $p $argv' opens no session and must succeed, status $st: $out"
+        rc=1; continue
+      }
+      assert_contains "$out" 'Usage: claude [options] [command]' \
+        "'$argv' must print Claude Code's own help" || rc=1
+      assert_not_contains "$out" 'Usage: ccmorph run' \
+        "'$argv' names a profile, so its help is Claude Code's, not ccmorph's page" || rc=1
+      [[ ! -s "$CCMORPH_PROBE_LOG" ]] || {
+        print -u2 -- "FAIL: '$argv' asked the route: $(<"$CCMORPH_PROBE_LOG")"
+        rc=1
+      }
+      [[ ! -e "$HOME/adapter.ran" ]] || {
+        print -u2 -- "FAIL: '$argv' opened no session, so it must start no adapter"
+        rc=1
+      }
+    done
+    for argv in '--version' 'claude --version' '-- --version' 'claude -- --version'; do
+      _ccm_1269_clean; st=0
+      out=$(ccmorph run "$p" ${=argv} 2>&1) || st=$?
+      [[ $st == 0 ]] || {
+        print -u2 -- "FAIL: 'ccmorph run $p $argv' opens no session and must succeed, status $st: $out"
+        rc=1; continue
+      }
+      assert_contains "$out" '2.1.329 (Claude Code)' \
+        "'$argv' must print Claude Code's version" || rc=1
+      grep -qxF -- "ARG${tab}--version" "$CCMORPH_TEST_LOG" || {
+        print -u2 -- "FAIL: '$argv' did not reach claude as --version: $(<"$CCMORPH_TEST_LOG")"
+        rc=1
+      }
+      [[ ! -s "$CCMORPH_PROBE_LOG" ]] || {
+        print -u2 -- "FAIL: '$argv' asked the route: $(<"$CCMORPH_PROBE_LOG")"
+        rc=1
+      }
+      [[ ! -e "$HOME/adapter.ran" ]] || {
+        print -u2 -- "FAIL: '$argv' opened no session, so it must start no adapter"
+        rc=1
+      }
+    done
+  done
+
+  # The session class keeps its check on both broken routes: a prompt
+  # (including the pasted spelling) and an unrecognized option take the
+  # route's answer, refuse with the one repair command, and start no child.
+  for argv in 'claude -p hi' '-- -p hi' '-- --totally-bogus-flag'; do
+    _ccm_1269_clean; st=0
+    out=$(ccmorph run broken ${=argv} 2>&1) || st=$?
+    [[ $st != 0 ]] || {
+      print -u2 -- "FAIL: 'ccmorph run broken $argv' opens a session; a refused key must stop it: $out"
+      rc=1; continue
+    }
+    [[ -s "$CCMORPH_PROBE_LOG" ]] || {
+      print -u2 -- "FAIL: 'ccmorph run broken $argv' opens a session, so it must ask the route"
+      rc=1
+    }
+    assert_contains "$out" 'rejected the API key' \
+      "a session on a refused key must name the refusal: $out" || rc=1
+    assert_contains "$out" 'ccmorph config broken' \
+      "the refusal must name the one repair command: $out" || rc=1
+    [[ ! -s "$CCMORPH_TEST_LOG" ]] || {
+      print -u2 -- "FAIL: a refused session started a child: $(<"$CCMORPH_TEST_LOG")"
+      rc=1
+    }
+  done
+  for argv in 'claude -p hi' '-- -p hi' '-- --totally-bogus-flag'; do
+    _ccm_1269_clean; st=0
+    out=$(ccmorph run dead ${=argv} 2>&1) || st=$?
+    [[ $st == 75 ]] || {
+      print -u2 -- "FAIL: 'ccmorph run dead $argv' opens a session on a gateway that never answers; gateway-down status expected, got $st: $out"
+      rc=1; continue
+    }
+    grep -q 'gw-fixture.invalid' "$CCMORPH_PROBE_LOG" || {
+      print -u2 -- "FAIL: 'ccmorph run dead $argv' must ask its own endpoint: $(<"$CCMORPH_PROBE_LOG")"
+      rc=1
+    }
+    assert_contains "$out" 'ccmorph doctor dead' \
+      "a session on a dead gateway must name the route check: $out" || rc=1
+    [[ ! -s "$CCMORPH_TEST_LOG" ]] || {
+      print -u2 -- "FAIL: a dead-gateway session started a child: $(<"$CCMORPH_TEST_LOG")"
+      rc=1
+    }
+    [[ ! -e "$HOME/adapter.ran" ]] || {
+      print -u2 -- "FAIL: the gateway died before readiness, so no adapter may be left claimed"
+      rc=1
+    }
+  done
+
+  # On the healthy profile the literal argv is pinned two ways: a prompt
+  # keeps every argument boundary (-- 'two words' and the empty word are
+  # what the child sees) and the child's nonzero exit reaches the caller;
+  # behind run's -- the word claude stays exactly where it was written, and
+  # a pasted name strips only its first copy.
+  _ccm_1269_clean; st=0
+  out=$(ccmorph run ok claude -p 'two words' '' 2>&1) || st=$?
+  [[ $st == 7 ]] || {
+    print -u2 -- "FAIL: the child's chosen exit must reach the caller, status $st: $out"
+    rc=1
+  }
+  grep -qxF -- "ARG${tab}-p${tab}two words${tab}" "$CCMORPH_TEST_LOG" || {
+    print -u2 -- "FAIL: the multiword and empty arguments did not survive: $(<"$CCMORPH_TEST_LOG")"
+    rc=1
+  }
+  for argv in '-- claude mcp list' 'claude claude mcp list'; do
+    _ccm_1269_clean; st=0
+    out=$(ccmorph run ok ${=argv} 2>&1) || st=$?
+    [[ $st == 0 ]] || {
+      print -u2 -- "FAIL: 'ccmorph run ok $argv' must launch the literal claude, status $st: $out"
+      rc=1; continue
+    }
+    grep -qxF -- "ARG${tab}claude${tab}mcp${tab}list" "$CCMORPH_TEST_LOG" || {
+      print -u2 -- "FAIL: '$argv' lost the literal leading claude (only one copy is the executable): $(<"$CCMORPH_TEST_LOG")"
+      rc=1
+    }
+  done
+  _ccm_1269_clean; st=0
+  out=$(ccmorph run ok --system-prompt claude -p hi 2>&1) || st=$?
+  [[ $st == 0 ]] || {
+    print -u2 -- "FAIL: an option's value is never the executable's name, status $st: $out"
+    rc=1
+  }
+  grep -qxF -- "ARG${tab}--system-prompt${tab}claude${tab}-p${tab}hi" "$CCMORPH_TEST_LOG" || {
+    print -u2 -- "FAIL: --system-prompt must keep claude as its value: $(<"$CCMORPH_TEST_LOG")"
+    rc=1
+  }
+
+  # The bare-only version exception: ccmorph run <profile> version is the
+  # public shortcut; a prompt is a prompt behind run's --, behind a pasted
+  # executable name, and on agent dispatch alike.
+  _ccm_1269_clean; st=0
+  out=$(ccmorph run ok version 2>&1) || st=$?
+  [[ $st == 0 ]] || {
+    print -u2 -- "FAIL: bare 'ccmorph run ok version' must answer with the version, status $st: $out"
+    rc=1
+  }
+  assert_contains "$out" '2.1.329 (Claude Code)' \
+    'the bare word keeps its #650 answer' || rc=1
+  grep -qxF -- "ARG${tab}--version" "$CCMORPH_TEST_LOG" || {
+    print -u2 -- "FAIL: the bare version request did not reach claude as --version: $(<"$CCMORPH_TEST_LOG")"
+    rc=1
+  }
+  for argv in '-- version' 'claude version'; do
+    _ccm_1269_clean; st=0
+    out=$(ccmorph run ok ${=argv} 2>&1) || st=$?
+    [[ $st == 0 ]] || {
+      print -u2 -- "FAIL: 'ccmorph run ok $argv' is a prompt; its session opens, status $st: $out"
+      rc=1; continue
+    }
+    grep -qxF -- "ARG${tab}version" "$CCMORPH_TEST_LOG" || {
+      print -u2 -- "FAIL: '$argv' was rewritten, not kept as the prompt it is: $(<"$CCMORPH_TEST_LOG")"
+      rc=1
+    }
+    if grep -qxF -- "ARG${tab}--version" "$CCMORPH_TEST_LOG"; then
+      print -u2 -- "FAIL: '$argv' rewrote the word into --version: $(<"$CCMORPH_TEST_LOG")"
+      rc=1
+    fi
+  done
+  _ccm_1269_clean; st=0
+  out=$(_ccm_launch -a ok version 2>&1) || st=$?
+  [[ $st == 0 ]] || {
+    print -u2 -- "FAIL: agent dispatch keeps 'version' a launchable prompt, status $st: $out"
+    rc=1
+  }
+  grep -qxF -- "ARG${tab}version" "$CCMORPH_TEST_LOG" || {
+    print -u2 -- "FAIL: agent dispatch rewrote the prompt: $(<"$CCMORPH_TEST_LOG")"
+    rc=1
+  }
+
+  # A saved profile named claude still answers to that word in the profile
+  # slot: the child runs on the claude profile's own config dir.
+  _ccm_1269_clean; st=0
+  out=$(ccmorph run claude mcp list 2>&1) || st=$?
+  [[ $st == 0 ]] || {
+    print -u2 -- "FAIL: 'ccmorph run claude mcp list' names the saved profile, status $st: $out"
+    rc=1
+  }
+  assert_contains "$(<"$CCMORPH_TEST_LOG")" "CFG=$HOME/.config/ccmorph/profiles/claude" \
+    'a profile named claude keeps precedence over the pasted name' || rc=1
+  grep -qxF -- "ARG${tab}mcp${tab}list" "$CCMORPH_TEST_LOG" || {
+    print -u2 -- "FAIL: the word in the profile slot left nothing for claude: $(<"$CCMORPH_TEST_LOG")"
+    rc=1
+  }
+  [[ ! -s "$CCMORPH_PROBE_LOG" ]] || {
+    print -u2 -- "FAIL: an MCP listing must not ask the route: $(<"$CCMORPH_PROBE_LOG")"
+    rc=1
+  }
+
+  # The page sells both spellings, says the leading word is optional, names
+  # run's -- for a literal one, and splits the two classes. Bare run --help
+  # stays ccmorph's page; the named form's help is Claude Code's own.
+  _ccm_1269_clean; st=0
+  out=$(ccmorph help run 2>&1) || st=$?
+  [[ $st == 0 ]] || {
+    print -u2 -- "FAIL: ccmorph help run must print, status $st: $out"
+    rc=1
+  }
+  assert_contains "$out" 'ccmorph run work mcp list' \
+    'help run must show the bare MCP spelling' || rc=1
+  assert_contains "$out" 'ccmorph run work claude mcp list' \
+    'help run must show the pasted MCP spelling' || rc=1
+  assert_contains "$out" "put run's own -- first: ccmorph run work -- claude" \
+    'help run must explain how to keep a literal leading claude' || rc=1
+  assert_contains "$out" 'A recognized Claude subcommand, --help or --version opens no session' \
+    'help run must name the class that skips the route check' || rc=1
+  assert_contains "$out" 'A prompt (-p included) or an unrecognized option' \
+    'help run must deny that exemption to prompts and unknown options' || rc=1
+  out=$(ccmorph run --help 2>&1)
+  assert_contains "$out" 'Usage: ccmorph run' \
+    'bare run --help must stay ccmorph page' || rc=1
+  assert_not_contains "$out" 'Usage: claude [options]' \
+    'bare run --help must not print Claude Code usage' || rc=1
+  out=$(ccmorph run ok --help 2>&1)
+  assert_contains "$out" 'Usage: claude [options] [command]' \
+    'a named profile makes --help Claude Code own flag' || rc=1
+  assert_not_contains "$out" 'Usage: ccmorph run' \
+    'a named --help must not print ccmorph page' || rc=1
+
+  rm -rf "$test_home"
+  return $rc
+}
+
 test_a_missing_argument_prints_usage_under_nounset() {
   # ccmorph is sourced into whatever options the caller runs, and `local.sh` or a
   # strict wrapper script can `setopt nounset`. A bare `$2` in a usage guard then
@@ -13382,6 +13723,7 @@ run_test test_arguments_reach_claude_exactly_as_given
 run_test test_a_word_behind_runs_own_separator_is_never_rewritten_issue_751
 run_test test_run_with_a_profile_keeps_claudes_native_help
 run_test test_a_launch_that_opens_no_session_answers_while_the_endpoint_is_down_issue_650
+run_test test_run_claude_prefix_issue_1269
 run_test test_a_missing_argument_prints_usage_under_nounset
 run_test test_claude_subcommands_reach_claude_through_the_launch_pipeline
 run_test test_a_retired_verb_is_rejected_not_merely_undocumented

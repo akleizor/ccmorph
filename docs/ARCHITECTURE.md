@@ -304,10 +304,16 @@ MCP credentials (through capsules), settings, history, and tooling are **global 
 exactly as given. Nothing is inserted, removed or rewritten, so no subcommand —
 listed, hidden or released tomorrow — meets a flag ccmorph invented, and ccmorph
 never needs Claude Code's command grammar. (The additions are a hop's resume,
-which is ccmorph's own relaunch. The one rewrite is `ccmorph run <profile>
-version`: Claude Code has no `version` command, so that lone word becomes its
-`--version` request (#650); `_ccm_launch -a` passes the word through as a
-prompt.) Launch state reaches Claude Code through the
+which is ccmorph's own relaunch. The public verb makes two normalizations to
+what a person typed, and only there. The one removal: an exact leading `claude`
+after a named profile is the executable's name Claude Code's own help teaches
+people to paste, and it leaves the argv once, before run's own `--` is read —
+the rest reaches Claude Code as given, a second copy is the argument it spells,
+and behind run's `--` even the first word stays literal (#1269). The one
+rewrite: `ccmorph run <profile> version` — the bare lone word, not the word
+behind run's `--` nor behind a pasted executable name: Claude Code has no
+`version` command, so that lone word becomes its `--version` request (#650);
+`_ccm_launch -a` passes both words through as prompts.) Launch state reaches Claude Code through the
 two channels it reads at
 every entry point — a session, any subcommand, the sessions Remote Control spawns:
 
