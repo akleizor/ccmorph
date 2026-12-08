@@ -1,0 +1,138 @@
+#!/usr/bin/env python3
+"""Refuse a pushed change that silently deletes a test.
+
+GH-1275: d2a67289 (#1273) deleted the line
+`def test_adapter_keeps_the_ambient_proxy_but_no_inherited_credential(monkeypatch):`
+from tests/rc_bridge_test.py and added none in its place: the test's body ran
+on as the tail of a new parametrized test above it, under that test's
+monkeypatched context. The suite stayed green -- the assertions still ran,
+just under no name -- so CI and the PR's "525 passed" said nothing, and the
+name a reviewer greps for was gone.
+
+The rule: every `test_<name>` defined in a test file (.py or .zsh) that the
+compared range stops defining must still be defined SOMEWHERE in the tree at
+HEAD. That is what makes a rename pass -- a renamed or moved test still has
+its name in the tree -- while a silent absorption fails: the body lost its
+own def and no name took it over. Two further outs, both loud:
+an in-place rename (the removed def's exact body reappears as a newly defined
+test in the same file), and an on-purpose deletion that says so (the name
+appears in a commit message of the range).
+
+Usage: test-name-guard <base> [head]   (head defaults to HEAD)
+
+The base is what the change sits on: for a push, the previous head of the
+branch; for a pull request, the base branch. A base that does not resolve --
+a new branch's first push, a GC'd commit -- is reported and skipped: this
+guard exists to judge a change, not to fail a range nobody pushed.
+"""
+import re
+import subprocess
+import sys
+
+TEST_EXT = (".py", ".zsh")
+PY_DEF = re.compile(r"^[ \t]*(?:async[ \t]+)?def[ \t]+(test_[A-Za-z0-9_]+)\s*\(")
+ZSH_DEF = re.compile(r"^[ \t]*(?:function[ \t]+)?(test_[A-Za-z0-9_]+)[ \t]*(?:\(\)|\{)")
+
+
+def git(*args, cwd=None):
+    return subprocess.run(("git",) + args, cwd=cwd, stdout=subprocess.PIPE,
+                          stderr=subprocess.PIPE, universal_newlines=True)
+
+
+def is_test_file(path):
+    return path.endswith(TEST_EXT) and (path.startswith("tests/") or "test" in path.rsplit("/", 1)[-1])
+
+
+def defs(content, path):
+    """{name: normalized body} for every test definition in the file's text."""
+    pat = PY_DEF if path.endswith(".py") else ZSH_DEF
+    lines = content.splitlines()
+    found, i = {}, 0
+    while i < len(lines):
+        m = pat.match(lines[i])
+        if not m:
+            i += 1
+            continue
+        name, indent = m.group(1), len(lines[i]) - len(lines[i].lstrip())
+        body, j = [], i + 1
+        while j < len(lines):
+            if path.endswith(".py"):
+                if lines[j].strip() and len(lines[j]) - len(lines[j].lstrip()) <= indent:
+                    break
+            elif lines[j] == "}":
+                break
+            body.append(lines[j])
+            j += 1
+        found[name] = "\n".join(ln.rstrip() for ln in body if ln.strip())
+        i += 1
+    return found
+
+
+def shown(ref, path, cwd):
+    """The file's text at ref, or None when the ref does not carry it."""
+    r = git("show", "%s:%s" % (ref, path), cwd=cwd)
+    return r.stdout if r.returncode == 0 else None
+
+
+def defined_somewhere(name, head, cwd):
+    """True when <head>'s tree defines the name anywhere: a moved or
+    file-renamed test passes on this alone."""
+    pat = (r"(^|[ \t])(def|function)[ \t]+%s\b|(^|[ \t])%s[ \t]*\(\)" % (name, name))
+    return git("grep", "-q", "-l", "-E", pat, head, "--", cwd=cwd).returncode == 0
+
+
+def main(argv):
+    if not 2 <= len(argv) <= 3:
+        sys.stderr.write("usage: test-name-guard <base> [head]\n")
+        return 2
+    base = argv[1]
+    head = argv[2] if len(argv) == 3 else "HEAD"
+    for ref in (head, base):
+        if re.fullmatch(r"0+", ref):
+            sys.stdout.write("test-name-guard: base %s has no commit to compare (new branch?) -- skipping\n" % base)
+            return 0
+        if git("rev-parse", "--verify", "--quiet", ref + "^{commit}").returncode != 0:
+            sys.stdout.write("test-name-guard: %s does not resolve in this repo -- skipping\n" % ref)
+            return 0
+    diff = git("diff", "--no-renames", "--name-only", "%s...%s" % (base, head))
+    if diff.returncode != 0:
+        sys.stderr.write("test-name-guard: git diff failed: %s" % diff.stderr)
+        return 2
+    announced = git("log", "--format=%B", "%s...%s" % (base, head)).stdout
+    lost, compared = [], 0
+    for path in diff.stdout.splitlines():
+        if not is_test_file(path):
+            continue
+        compared += 1
+        before = defs(shown(base, path, None) or "", path)
+        after = defs(shown(head, path, None) or "", path)
+        moved_bodies = {body: name for name, body in after.items() if name not in before}
+        for name in sorted(before):
+            if name in after:
+                continue
+            if defined_somewhere(name, head, None):
+                continue
+            if before[name] and before[name] in moved_bodies:
+                sys.stdout.write("test-name-guard: %s renamed to %s in %s (same body) -- ok\n"
+                                 % (name, moved_bodies[before[name]], path))
+                continue
+            if name in announced:
+                sys.stdout.write("test-name-guard: %s deleted on purpose (named in a commit message) -- ok\n" % name)
+                continue
+            lost.append((path, name))
+    for path, name in lost:
+        sys.stderr.write(
+            "test-name-guard: FAIL %s deleted `%s` and the name is defined nowhere at %s.\n"
+            "  A test body must never run on under another test's name: the suite would "
+            "stay green while the coverage quietly moved out of the test everyone reads.\n"
+            "  fix: restore the def, or delete the test on purpose and say so -- name "
+            "'%s' in a commit message of this change.\n" % (path, name, head, name))
+    if lost:
+        sys.stderr.write("test-name-guard: %d test definition(s) silently deleted\n" % len(lost))
+        return 1
+    sys.stdout.write("test-name-guard: ok (%d test file(s) in the diff, no test definition lost)\n" % compared)
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv))

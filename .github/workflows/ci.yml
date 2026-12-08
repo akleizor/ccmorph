@@ -32,6 +32,27 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+        with:
+          # The deleted-test guard below diffs this change against its base,
+          # so the checkout must carry that base commit; the default is one.
+          fetch-depth: 0
+      - name: a change may not silently delete a test
+        # Every `test_<name>` a change stops defining must still exist
+        # somewhere at HEAD: a body left running under another test's name
+        # keeps the suite green while the named coverage vanishes.
+        # A rename passes because the name stays in the tree; a deletion
+        # on purpose must name itself in a commit message of the change.
+        # Base: the previous head for a push, the merge base for a pull
+        # request (a manual dispatch judges only its last commit).
+        env:
+          BEFORE: ${{ github.event.before }}
+        run: |
+          case "$GITHUB_EVENT_NAME" in
+            pull_request) base="origin/$GITHUB_BASE_REF" ;;
+            push) base="$BEFORE" ;;
+            *) base="HEAD~1" ;;
+          esac
+          scripts/ci/test-name-guard "$base"
       - run: sudo apt-get -o Acquire::Retries=3 -o Acquire::http::Timeout=30 update && sudo apt-get install -y zsh
       - name: parse install.sh as POSIX sh
         # The installer must never need zsh: sh -n is its only syntax gate, and

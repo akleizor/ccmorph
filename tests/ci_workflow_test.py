@@ -1,8 +1,10 @@
 """Every CI job ends inside merge-gate's 30 minutes, so a hung step fails and is retried (#827)."""
+import os
 import re
 from pathlib import Path
 
 CI = Path(__file__).resolve().parent.parent / ".github/workflows/ci.yml"
+GUARD = Path(__file__).resolve().parent.parent / "scripts" / "ci" / "test-name-guard"
 
 
 def job_timeouts(text):
@@ -31,3 +33,15 @@ def test_apt_gives_up_on_a_dead_mirror():
     for line in apt_updates:
         assert "Acquire::http::Timeout" in line, line
         assert "Acquire::Retries" in line, line
+
+
+def test_ci_runs_the_deleted_test_name_guard():
+    """#1275: #1273 deleted a test's def line, its body ran on as the tail of
+    another test, and the green suite named nothing -- only the diff showed
+    the deletion. CI must run scripts/ci/test-name-guard itself, from a job
+    that pushes and PRs both hit, on a checkout deep enough to carry the
+    change's base commit."""
+    assert GUARD.exists() and os.access(GUARD, os.X_OK), "scripts/ci/test-name-guard must exist and be executable"
+    syntax = CI.read_text().split("jobs:\n", 1)[1].split("\n  test:")[0]
+    assert "scripts/ci/test-name-guard" in syntax, "the syntax job must run the deleted-test guard"
+    assert "fetch-depth: 0" in syntax, "the guard diffs the change against its base, so the checkout must carry it"
