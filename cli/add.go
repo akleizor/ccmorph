@@ -353,6 +353,11 @@ func (l *launcher) subBrowserLogin(name, retryVerb string) (string, bool) {
 		return "", false
 	}
 	out, err := l.claudeAuth(dir, "status").CombinedOutput()
+	// Signed-out status is a distinct answer even when Claude exits nonzero.
+	if m := claudeStatusRE.FindSubmatch(out); m != nil && string(m[1]) == "false" {
+		l.err("no Claude account profile found after login — nothing was saved" + retry)
+		return "", false
+	}
 	if err != nil {
 		l.err("could not read authentication status" + retry)
 		return "", false

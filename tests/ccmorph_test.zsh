@@ -12338,7 +12338,7 @@ test_add_sub_unfinished_login_names_the_right_retry() {
   printf '%s\n' '#!/bin/sh' \
     'case "$1 $2" in' \
     '  "auth login") exit "${LOGIN_EXIT:-1}" ;;' \
-    '  "auth status") printf "%s\n" '{"loggedIn": false}'; exit 0 ;;' \
+    '  "auth status") printf "%s\n" '"'"'{"loggedIn": false}'"'"'; exit 1 ;;' \
     'esac' > "$HOME/bin/claude"
   chmod +x "$HOME/bin/claude"
   source "$CCMORPH_SOURCE"
