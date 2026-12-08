@@ -33,6 +33,17 @@ func helpAsked(words []string) bool {
 	return slices.Contains(words, "-h") || slices.Contains(words, "--help")
 }
 
+// helpTopic reports a word that has a help page of its own: a topic below the
+// everyday groups or the full `all` page. The -h/--help forms use it to tell
+// a named topic from trailing words that are no topic at all (#1283).
+func helpTopic(word string) bool {
+	if word == "all" {
+		return true
+	}
+	_, ok := usageTopics[word]
+	return ok
+}
+
 // verbArity is the most words each public command takes after the verb itself.
 // One more is refused before anything runs. run and probe are handled apart:
 // run's words after the profile are Claude Code's, and probe's are parsed by
@@ -101,6 +112,19 @@ func (l *launcher) dispatch(args []string) int {
 			return l.usage("help")
 		}
 		rest = slices.DeleteFunc(slices.Clone(rest), func(a string) bool { return a == "-h" || a == "--help" })
+		if first == "-h" || first == "--help" {
+			// #1283: after ccmorph's own help flags a second word is not a
+			// help topic to refuse: `--help --version` answered "unknown help
+			// topic '--version'" to a reader who had just asked for help. The
+			// global page answers, unless the words are exactly one known
+			// topic — `--help update` and `-h uninstall` keep reaching the
+			// page they name. The explicit `help <topic>` form below stays
+			// strict, so a mistyped topic is still named as one.
+			if len(rest) == 1 && helpTopic(rest[0]) {
+				return l.usage(rest[0])
+			}
+			return l.usage("")
+		}
 		if len(rest) > 1 {
 			return l.extraArg("help", rest[1])
 		}

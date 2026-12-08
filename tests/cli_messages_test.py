@@ -233,6 +233,48 @@ def test_help_is_concise_truthful_and_read_only(tmp_path):
     assert not marker.exists()
 
 
+def test_global_help_flags_answer_trailing_words_with_the_global_page(tmp_path):
+    # #1283: `ccmorph --help --version` answered "unknown help topic
+    # '--version'" — a topic refusal aimed at a reader who had just asked for
+    # help. After ccmorph's own help flags a second word is not a topic
+    # request: the global page answers, unless the words are exactly one known
+    # topic, so `--help update` and `-h uninstall` still reach the page they
+    # name. The explicit `help <topic>` form stays strict below.
+    state = tmp_path / 'state'
+    state.mkdir()
+    marker = tmp_path / 'host-hook-ran'
+    (state / 'local.sh').write_text(f'print ran > "{marker}"\n')
+    env = {**os.environ, 'HOME': str(tmp_path / 'home'), 'ZDOTDIR': str(tmp_path / 'home'),
+           'CCMORPH_LIB_DIR': str(ROOT / "lib"), 'CCMORPH_STATE_DIR': str(state)}
+    cli = str(ROOT / "bin/ccmorph")
+    global_page = subprocess.run([cli, '--help'], env=env, capture_output=True,
+                                 text=True, timeout=HANG_TIMEOUT)
+    for argv in (['--help', '--version'], ['-h', '--version'], ['--help', 'frobnicate'],
+                 ['-h', 'frobnicate', 'extra'], ['--help', 'not', 'a', 'topic']):
+        result = subprocess.run([cli, *argv], env=env, capture_output=True,
+                                text=True, timeout=HANG_TIMEOUT)
+        assert result.returncode == 0, (argv, result.stderr)
+        assert result.stderr == '', (argv, result.stderr)
+        assert result.stdout == global_page.stdout, argv
+        assert 'unknown help topic' not in result.stderr
+        assert not marker.exists(), 'help must not source executable host overrides'
+        assert not (state / 'profiles').exists(), 'help must not provision state'
+    for argv, topic in ((['--help', 'update'], 'update'), (['-h', 'uninstall'], 'uninstall'),
+                        (['--help', 'probe'], 'probe'), (['-h', 'all'], 'all')):
+        named = subprocess.run([cli, 'help', topic], env=env, capture_output=True,
+                               text=True, timeout=HANG_TIMEOUT)
+        assert named.returncode == 0, named.stderr
+        result = subprocess.run([cli, *argv], env=env, capture_output=True,
+                                text=True, timeout=HANG_TIMEOUT)
+        assert result.returncode == 0, (argv, result.stderr)
+        assert result.stdout == named.stdout, argv
+    # The strict form still names a mistyped topic as one.
+    result = subprocess.run([cli, 'help', 'typo'], env=env, capture_output=True,
+                            text=True, timeout=HANG_TIMEOUT)
+    assert result.returncode == 2
+    assert "unknown help topic 'typo'" in result.stderr
+
+
 def test_price_reads_cached_list_prices(tmp_path):
     state = tmp_path / 'xdg' / 'ccmorph'
     state.mkdir(parents=True)
