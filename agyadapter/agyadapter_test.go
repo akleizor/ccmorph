@@ -143,7 +143,7 @@ func TestPromptNeverAppearsInArgv(t *testing.T) {
 		{Role: "assistant", Content: "second CANARY-ASSISTANT"},
 		{Role: "user", Content: "third CANARY-QUESTION"},
 	})
-	res, err := runAgy(context.Background(), agy, "gemini-4-carbon-low", prompt)
+	res, err := runAgy(context.Background(), agy, "gemini-4-carbon-low", prompt, nil)
 	if err != nil {
 		t.Fatalf("runAgy: %v", err)
 	}
@@ -253,7 +253,7 @@ func TestStreamResultParsesIntoResult(t *testing.T) {
 		agy, _ := stubAgy(t, `printf '%s\n' '{"event":"init","conversation_id":"c9"}'
 printf '%s\n' '{"event":"step_update","step_update":{"step_type":"agent_response","text_delta":"don"}}'
 printf '%s\n' '{"event":"result","result":{"conversation_id":"c9","status":"SUCCESS","response":"done","usage":{"input_tokens":12,"output_tokens":3}}}'`)
-		res, err := runAgy(context.Background(), agy, "", "hi")
+		res, err := runAgy(context.Background(), agy, "", "hi", nil)
 		if err != nil {
 			t.Fatalf("runAgy: %v", err)
 		}
@@ -267,7 +267,7 @@ printf '%s\n' '{"event":"result","result":{"conversation_id":"c9","status":"SUCC
 
 	t.Run("a stream with no result event is an error", func(t *testing.T) {
 		agy, _ := stubAgy(t, `printf '%s\n' '{"event":"init","conversation_id":"c9"}'`)
-		res, err := runAgy(context.Background(), agy, "", "hi")
+		res, err := runAgy(context.Background(), agy, "", "hi", nil)
 		if err == nil {
 			t.Fatalf("runAgy returned %+v, want an error", res)
 		}
@@ -277,13 +277,33 @@ printf '%s\n' '{"event":"result","result":{"conversation_id":"c9","status":"SUCC
 	})
 }
 
+// TestLiveDeltasReachTheCaller: agy's agent_response deltas are handed over as
+// they arrive, so a streaming client writes the answer instead of waiting out
+// the whole turn.
+func TestLiveDeltasReachTheCaller(t *testing.T) {
+	agy, _ := stubAgy(t, `printf '%s\n' '{"event":"step_update","step_update":{"step_type":"agent_response","state":"ACTIVE","text_delta":"don"}}'
+printf '%s\n' '{"event":"step_update","step_update":{"step_type":"agent_response","state":"DONE","text_delta":"e"}}'
+printf '%s\n' '{"event":"result","result":{"status":"SUCCESS","response":"done","usage":{"input_tokens":5,"output_tokens":2}}}'`)
+	var got []string
+	res, err := runAgy(context.Background(), agy, "", "hi", func(s string) { got = append(got, s) })
+	if err != nil {
+		t.Fatalf("runAgy: %v", err)
+	}
+	if strings.Join(got, "") != "done" {
+		t.Fatalf("deltas = %v, want don then e", got)
+	}
+	if res.Response != "done" || res.Usage.OutputTokens != 2 {
+		t.Fatalf("result = %+v", res)
+	}
+}
+
 // TestResultErrorWordsReachTheCaller: a failed turn carries agy's own words,
 // whether they arrive on stderr or only inside the result event.
 func TestResultErrorWordsReachTheCaller(t *testing.T) {
 	t.Run("an error result with empty stderr and a non-zero exit", func(t *testing.T) {
 		agy, _ := stubAgy(t, `printf '%s\n' '{"event":"result","result":{"status":"ERROR","error":"model \"gemini-9\" is not available"}}'
 exit 3`)
-		_, err := runAgy(context.Background(), agy, "", "hi")
+		_, err := runAgy(context.Background(), agy, "", "hi", nil)
 		if err == nil || !strings.Contains(err.Error(), `model "gemini-9" is not available`) {
 			t.Fatalf("error = %v, want agy's words from the result event", err)
 		}
@@ -291,7 +311,7 @@ exit 3`)
 
 	t.Run("an error result with a zero exit", func(t *testing.T) {
 		agy, _ := stubAgy(t, `printf '%s\n' '{"event":"result","result":{"status":"ERROR","error":"quota exhausted for this profile"}}'`)
-		res, err := runAgy(context.Background(), agy, "", "hi")
+		res, err := runAgy(context.Background(), agy, "", "hi", nil)
 		if err == nil || !strings.Contains(err.Error(), "quota exhausted for this profile") {
 			t.Fatalf("error = %v, want agy's words from the result event", err)
 		}
@@ -314,7 +334,7 @@ wait`)
 	defer cancel()
 	done := make(chan error, 1)
 	go func() {
-		_, err := runAgy(ctx, agy, "", "a cancelled prompt")
+		_, err := runAgy(ctx, agy, "", "a cancelled prompt", nil)
 		done <- err
 	}()
 	waitForFile(t, filepath.Join(dir, "ready"))
@@ -343,7 +363,7 @@ exec sleep 60`)
 	defer cancel()
 	done := make(chan error, 1)
 	go func() {
-		_, err := runAgy(ctx, agy, "", "a cancelled prompt")
+		_, err := runAgy(ctx, agy, "", "a cancelled prompt", nil)
 		done <- err
 	}()
 	waitForFile(t, filepath.Join(dir, "ready"))

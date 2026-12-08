@@ -267,7 +267,10 @@ lost.
 A profile whose `provider` is `agy` is served by ccmorph itself: the core starts
 a loopback endpoint that speaks the Anthropic Messages API and runs each request
 as one agy turn (the Antigravity CLI), so Claude Code, the router and
-Remote Control route at it like any other provider. `ccmorph models <profile>`
+Remote Control route at it like any other provider. Remote Control serves a
+folder on it directly — its edge proxy dials this endpoint instead of starting
+an adapter — and a streaming request reads agy's answer as it is written, not
+after the turn ends. `ccmorph models <profile>`
 lists the CLI's own catalogue (`agy models`), and `ccmorph quota` reads the
 CLI's own plan windows (`agy usage`) — the Gemini and Claude/GPT pools, each
 with a weekly and a five-hour window — so the router paces an agy route on its

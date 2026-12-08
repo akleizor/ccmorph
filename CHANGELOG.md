@@ -7,6 +7,14 @@
 
 ## Unreleased
 
+### Added
+
+- Remote Control can serve a folder with a provider profile whose bridge already speaks the Anthropic API (`agy`): the edge dials that bridge instead of starting an adapter in front of it, and the session is given the profile's own model ids, which are the only ones its endpoint answers. `ccmorph-rc <profile> --probe` and `--edge` both take such a profile.
+
+### Fixed
+
+- An agy turn streams as it is written: the adapter forwards agy's `agent_response` deltas as `content_block_delta` events when they arrive, so a Remote Control session shows the answer being produced instead of a spinner until the turn ends. A turn that emits no deltas still writes its answer once, and a cancelled turn still takes its process group with it.
+
 ## v0.5.49 — 2026-12-07
 
 ### Fixed
