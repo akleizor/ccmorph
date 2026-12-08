@@ -1469,9 +1469,14 @@ class AdapterTest(unittest.TestCase):
         try:
             finder.connect(("10.255.255.255", 1))   # picks the route; sends nothing
             lan = finder.getsockname()[0]
+        except OSError:
+            # A runner with a private network namespace has no route to find
+            # (ENETUNREACH): it carries no second address any more than the
+            # loopback-only host the guard below skips — same answer, same skip.
+            lan = None
         finally:
             finder.close()
-        if lan in ("0.0.0.0", "127.0.0.1"):
+        if lan is None or lan in ("0.0.0.0", "127.0.0.1"):
             self.skipTest("no second address on this machine")
         other, p = listener_outside_the_ephemeral_pool(lan)
         other.listen(8)
