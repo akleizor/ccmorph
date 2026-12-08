@@ -1437,8 +1437,6 @@ class PickerTTYTest(unittest.TestCase):
                               result.stderr, result.stderr)
                 self.assertNotIn('@keep', result.stderr, result.stderr)
                 self.assertNotIn('@custom', result.stderr, result.stderr)
-                # The direct form ends the refusal (#1283); nothing follows it,
-                # and the help line it spells out still stands right above it.
                 self.assertEqual(result.stderr.rstrip().splitlines()[-1],
                                  'Use: ccmorph set demo model <model>',
                                  result.stderr)
@@ -1487,9 +1485,6 @@ class PickerTTYTest(unittest.TestCase):
         for curl in ('ok', 'fail'):
             with self.subTest(command='set demo model, catalogue ' + curl):
                 result = headless('ccmorph set demo model', self.env(fzf=False, curl=curl))
-                # #1283: the direct set form now follows the help line, so it
-                # ends the listing; the bare values still only ever come above
-                # the refusal, never between it and the command.
                 last = 'Use: ccmorph set demo model <model>'
                 rows = listing(result, last)
                 assert '\t' not in result.stderr, result.stderr

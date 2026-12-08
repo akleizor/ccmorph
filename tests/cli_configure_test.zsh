@@ -117,12 +117,8 @@ assert_eq "$(ccmorph get demo model)" configured-model 'configured model'
 assert_eq "$(ccmorph get demo effort)" medium 'configured effort'
 assert_eq "$(<"$SETTINGS")" "$before_settings" 'configure left native settings untouched'
 
-# #1283: headless config welded all four prompts onto one line — counting
-# colons was the only way to see which question a line answered — and it
-# explained the stdin sequence only after an answer ran out. It now says so
-# before the first question, keeps every prompt on its own stderr line, and
-# echoes nothing back: neither the piped credential nor the endpoint's
-# userinfo. An empty answer at the replace question keeps the credential.
+# Explain the stdin sequence before the first question. Each prompt belongs
+# on its own line, and neither a credential nor endpoint userinfo is echoed.
 host1283=pipe.example
 u1283=https://user:pass"@""$host1283"
 out1283=$(printf '%s\ny\npipe-secret\npipe-model\nlow\n' "$u1283" | ccmorph config demo 2>&1) || fail "#1283 headless config failed: $out1283"

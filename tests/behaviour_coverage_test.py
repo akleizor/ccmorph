@@ -168,10 +168,7 @@ def test_use_sets_the_default_and_bare_use_reports_it(box):
 
 
 def test_use_refuses_an_explicit_empty_name_without_touching_the_default(box):
-    # #1283: `ccmorph use ""` answered the bare-use summary with exit 0 — a
-    # name lost to shell expansion heard "No default set" and believed it.
-    # An empty operand is its own refusal naming the empty name, before and
-    # after a default exists; a bare use still reports, unchanged.
+    # An empty operand must not take the same read path as a bare command.
     seed(box)
     empty = box.run('use', '')
     assert empty.returncode == 1, (empty.stdout, empty.stderr)

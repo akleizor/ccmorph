@@ -50,17 +50,11 @@ def test_probe_refuses_an_unknown_option_with_its_usage():
         assert result.stderr.startswith('usage: ccmorph probe [profile] [options]'), result.stderr
         assert 'unrecognized arguments: --bogus' in result.stderr
         assert 'ccmorph help probe' in result.stderr
-        # #1283: the usage diagnostic is the one a `ccmorph probe` reader
-        # meets; the helper's own program name made it read as another tool.
         assert 'context-probe' not in result.stderr, result.stderr
         assert 'ccmorph: error: unrecognized arguments: --bogus' in result.stderr, result.stderr
 
 
 def test_probe_interactive_after_a_named_profile_refuses_with_both_choices(tmp_path):
-    # #1283: `ccmorph probe k1 -i` forwarded -i to the helper, which answered
-    # `context-probe: error: unrecognized arguments: -i` under ccmorph's own
-    # usage. -i is the leading profile selector; next to a named profile it
-    # chooses nothing, so ccmorph refuses it and names both ways to choose.
     state = tmp_path / 'state'
     state.mkdir()
     (state / 'k1.conf').write_text('type=apikey\napi_key=probe-canary-key')
@@ -234,12 +228,7 @@ def test_help_is_concise_truthful_and_read_only(tmp_path):
 
 
 def test_global_help_flags_answer_trailing_words_with_the_global_page(tmp_path):
-    # #1283: `ccmorph --help --version` answered "unknown help topic
-    # '--version'" — a topic refusal aimed at a reader who had just asked for
-    # help. After ccmorph's own help flags a second word is not a topic
-    # request: the global page answers, unless the words are exactly one known
-    # topic, so `--help update` and `-h uninstall` still reach the page they
-    # name. The explicit `help <topic>` form stays strict below.
+    # Only a single recognized topic may replace the global page.
     state = tmp_path / 'state'
     state.mkdir()
     marker = tmp_path / 'host-hook-ran'
