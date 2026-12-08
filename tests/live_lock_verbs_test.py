@@ -16,7 +16,7 @@ from support import HANG_TIMEOUT
 ROOT = Path(__file__).resolve().parents[1]
 
 
-def run(home, state, verb, input=""):
+def run(home, state, verb, input="", path=None):
     """Run one ccmorph verb through the sourced library, as an operator does."""
     env = {k: v for k, v in os.environ.items()
            if not k.startswith(("CCMORPH_", "_CCMORPH_", "CLAUDE_", "ANTHROPIC_"))}
@@ -29,6 +29,8 @@ def run(home, state, verb, input=""):
                http_proxy='http://127.0.0.1:1', https_proxy='http://127.0.0.1:1')
     env.pop('NO_PROXY', None)
     env.pop('no_proxy', None)
+    if path is not None:
+        env['PATH'] = path
     return subprocess.run(["zsh", "-fc", f'. "$1"; ccmorph {verb}', "_", str(ROOT / "tests/harness/ccmorph.sh")],
                           env=env, input=input, text=True, capture_output=True, timeout=HANG_TIMEOUT)
 
@@ -105,6 +107,71 @@ def test_add_keeps_its_conf_when_the_lock_dir_cannot_be_made(tmp_path):
     assert (state / "profiles" / "gw").is_dir()
     assert "could not be created" in result.stderr
     assert "another launch" not in result.stderr
+
+
+def test_key_preflight_rejection_creates_no_profile_locks(tmp_path):
+    for base in ('https://api.anthropic.com', 'https://gateway.example.invalid'):
+        for code in ('401', '403'):
+            home = tmp_path / f'home-{base.split(".")[0].split("//")[1]}-{code}'
+            state = home.with_name(home.name + '-redirected-state')
+            state.mkdir()
+            bindir = home / 'bin'
+            bindir.mkdir(parents=True)
+            (state / 'gw.conf').write_text(f'type=apikey\nbase_url={base}\napi_key=fixture-only\n')
+            for name, body in {
+                'claude': 'case "$1" in --help) exit 0;; esac; touch "$HOME/claude-started"; exit 1',
+                'curl': f'touch "$HOME/curl-ran"; printf "%s\\n" "__CCMORPH_STATUS__{code}"',
+            }.items():
+                tool = bindir / name
+                tool.write_text(f'#!/bin/sh\n{body}\n')
+                tool.chmod(0o755)
+            result = run(home, state, 'run gw', path=f'{bindir}:/usr/bin:/bin')
+            assert result.returncode == 1, result.stdout + result.stderr
+            assert f"rejected the API key for 'gw' (HTTP {code})" in result.stderr, result.stderr
+            assert (home / 'curl-ran').exists()
+            assert not (home / 'claude-started').exists()
+            assert not (state / '.locks/gw.live').exists()
+            assert not (state / '.locks/gw.lock').exists()
+
+
+def test_key_preflight_preserves_existing_locks_and_does_not_probe_a_stored_no(tmp_path):
+    home, state = fresh_state(tmp_path)
+    key = 'fixture-refused-key'
+    (state / 'gw.conf').write_text(f'type=apikey\nbase_url=https://gateway.example.invalid\napi_key={key}\n')
+    profile_home = state / 'profiles/gw'
+    profile_home.mkdir()
+    bindir = home / 'bin'
+    bindir.mkdir()
+    for name, body in {
+        'claude': 'touch "$HOME/claude-started"; exit 1',
+        'curl': 'touch "$HOME/curl-ran"; printf "%s\\n" __CCMORPH_STATUS__401',
+    }.items():
+        tool = bindir / name
+        tool.write_text(f'#!/bin/sh\n{body}\n')
+        tool.chmod(0o755)
+    path = f'{bindir}:/usr/bin:/bin'
+    with shared_holder(state) as holder, (state / '.locks/gw.lock').open('a+') as setup:
+        fcntl.flock(setup, fcntl.LOCK_EX)
+        before = [os.fstat(f.fileno()).st_ino for f in (holder, setup)]
+        result = run(home, state, 'run gw', path=path)
+        assert result.returncode == 1 and 'HTTP 401' in result.stderr, result.stderr
+        marker = home / 'curl-ran'
+        marker.unlink()
+        (profile_home / '.claude.json').write_text(
+            '{"customApiKeyResponses":{"rejected":["' + key + '"]}}')
+        result = run(home, state, 'run gw -i', path=path)
+        assert result.returncode == 1 and 'ccmorph login gw' in result.stderr, result.stderr
+        assert not marker.exists()
+        assert not (home / 'claude-started').exists()
+        for name, ino in zip(('gw.live', 'gw.lock'), before):
+            with (state / '.locks' / name).open() as check:
+                assert os.fstat(check.fileno()).st_ino == ino
+                try:
+                    fcntl.flock(check, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                except BlockingIOError:
+                    pass
+                else:
+                    raise AssertionError(f'{name} no longer excludes a writer')
 
 
 def test_a_launch_still_refuses_without_its_live_lock(tmp_path):

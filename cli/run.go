@@ -317,13 +317,45 @@ func (l *launcher) resolveLaunch(name string, interactive, native bool, argv []s
 			return nil, util.RCGatewayDown
 		}
 	}
-	// The picker could only fail on a gateway just named unreachable, and only
-	// a terminal opens it: skipping it keeps the terminal launch on the path
-	// the no-terminal one takes, so both end on the same words (#260).
-	// A key Claude Code was told to refuse stops the launch at keyApproval; no
-	// picker may fetch with that key first and bury the login repair (#862).
+	// Read and check the credential before either provisioning lock is opened
+	// and before a model picker can fetch with a key the endpoint has refused.
+	// A queued reversal of a stored No must still be recorded under the
+	// existing provisioning/approval protocol before any credential leaves.
+	var penv []string
+	var key string
 	keyRefused := name != "" && routeKey != "" &&
 		util.KeyResponse(filepath.Join(l.profileDirs, name), routeKey) == util.KeyRefused
+	provisioned := false
+	if name != "" && opensSession && !isProvider {
+		l.scrubEdgeRoute()
+		var ok bool
+		typ, penv, ok = l.readProfileEnvironment(name, launchProfileNotice)
+		if !ok {
+			return nil, 1
+		}
+		key, _ = envGet(penv, "ANTHROPIC_API_KEY")
+		if key != "" {
+			keyRefused = util.KeyResponse(filepath.Join(l.profileDirs, name), key) == util.KeyRefused
+			if keyRefused && !util.ApprovalSaved(l.profileDirs, name, key) {
+				l.err(keyRefusedMsg(name))
+				return nil, 1
+			}
+			if keyRefused {
+				// Keep every later model lookup behind the recorded approval too.
+				if !l.setupDir(name, typ, liveRefuse) {
+					return nil, 1
+				}
+				l.prelaunch(name)
+				if !l.keyApproval(name, key) {
+					return nil, 1
+				}
+				provisioned = true
+			}
+			if !l.checkLaunchKey(name, penv, key, needsAdapter) {
+				return nil, 1
+			}
+		}
+	}
 	// A saved alias this gateway maps to no model stops at adapterModel; in a
 	// terminal the picker opens instead, saying why, and saves nothing (#862).
 	unserved := ""
@@ -437,72 +469,62 @@ func (l *launcher) resolveLaunch(name string, interactive, native bool, argv []s
 		relayFile: relayFile, common: common,
 	}
 	if name != "" {
-		// A named profile runs on its own route and credential: nothing the Remote
-		// Control edge set up for its own route reaches it, or its adapter, or claude.
-		if l.inEdge() {
-			for _, k := range edgeEnv {
-				os.Unsetenv(k)
+		l.scrubEdgeRoute()
+		if penv == nil {
+			var ok bool
+			typ, penv, ok = l.readProfileEnvironment(name, launchProfileNotice)
+			if !ok {
+				return fail()
 			}
+			key, _ = envGet(penv, "ANTHROPIC_API_KEY")
 		}
-		penv, ok := l.profileEnvironment(name, func(line string) { fmt.Fprintln(os.Stderr, line) })
-		if !ok {
-			return fail()
-		}
-		if !isProvider {
-			if k, ok := envGet(penv, "ANTHROPIC_API_KEY"); ok && k != "" {
-				// Claude Code asks whether to use ANTHROPIC_API_KEY on a profile's first
-				// launch and highlights No; ccmorph records the answer before it starts
-				// (#236). A key that was refused earlier stops the launch here, before
-				// any request, with the one command that records a new answer.
-				if !l.keyApproval(name, k) {
-					return fail()
-				}
-				// A native endpoint has no model picker, so nothing asked Anthropic
-				// whether the key works before Claude Code opened a session that dies
-				// on its first message (#255). A gateway's listing is asked anyway —
-				// for served ids and context — but with the status thrown away, so a
-				// key the gateway rejected read as no listing at all and the launch
-				// waited on an adapter whose every request repeated the rejection
-				// (#374). Both ask the way doctor does — only a rejection stops the
-				// launch, so a network that stays silent or answers anything else
-				// keeps out of the way — with the wording a gateway profile already
-				// gets. A launch that opens no session — a Claude subcommand, or its
-				// version or help printout, told from a flag-shaped option value by
-				// the same arity-aware walk the flags get (#334) — passes its
-				// arguments through untouched (INTENT promise 6) and has no first
-				// message for a rejected key to kill, so it keeps out of the way too.
-				if opensSession {
-					base, _ := envGet(penv, "ANTHROPIC_BASE_URL")
-					if !needsAdapter {
-						base, _ = nativeBase(base)
-						if _, code := probeListing(base, k, "anthropic-version: 2023-06-01"); probeVerdict(code) == probeRejected {
-							rejected, _ := strconv.Atoi(code)
-							l.err(listingFailure(name, profile.RedactURL(base), rejected))
-							return fail()
-						}
-					} else {
-						// Doctor's own request for a gateway — no anthropic-version
-						// header — so what doctor calls a rejection, launch does too.
-						body, code := probeListing(base, k)
-						switch probeVerdict(code) {
-						case probeRejected:
-							rejected, _ := strconv.Atoi(code)
-							l.err(listingFailure(name, profile.RedactURL(base), rejected))
-							return fail()
-						case probeAccepted:
-							// The listing this pass was about to fetch anyway is
-							// already in hand, so the happy path still asks the
-							// route once.
-							l.memo[base+"\x1f"+k] = strings.TrimRight(body, "\n")
-						}
-					}
-				}
+		if !provisioned {
+			if !l.setupDir(name, typ, liveRefuse) {
+				return fail()
+			}
+			l.prelaunch(name)
+			if !isProvider && key != "" && !l.keyApproval(name, key) {
+				return fail()
 			}
 		}
 		plan.penv = penv
 	}
 	return plan, 0
 }
+
+// checkLaunchKey is the bounded listing preflight. Only a definite rejection
+// is fatal; an accepted gateway listing can also serve this launch's picker.
+func (l *launcher) checkLaunchKey(name string, penv []string, key string, needsAdapter bool) bool {
+	base, _ := envGet(penv, "ANTHROPIC_BASE_URL")
+	var headers []string
+	if !needsAdapter {
+		base, _ = nativeBase(base)
+		headers = []string{"anthropic-version: 2023-06-01"}
+	}
+	body, code := probeListing(base, key, headers...)
+	switch probeVerdict(code) {
+	case probeRejected:
+		rejected, _ := strconv.Atoi(code)
+		l.err(listingFailure(name, profile.RedactURL(base), rejected))
+		return false
+	case probeAccepted:
+		if needsAdapter {
+			l.memo[listingKey(base, key)] = strings.TrimRight(body, "\n")
+		}
+	}
+	return true
+}
+
+// A named profile runs on its own route and credential, not the RC edge's.
+func (l *launcher) scrubEdgeRoute() {
+	if l.inEdge() {
+		for _, k := range edgeEnv {
+			os.Unsetenv(k)
+		}
+	}
+}
+
+func launchProfileNotice(line string) { fmt.Fprintln(os.Stderr, line) }
 
 // runLaunch is the process half of one pass: it folds the profile's settings,
 // starts or stops the adapters and bridges the plan names, runs claude, and reads
@@ -1355,6 +1377,15 @@ func (l *launcher) projectPicker(name, base, key, own, tag, launch string) picke
 // where a person sees them, _env drops them — its output is the answer a
 // script reads.
 func (l *launcher) profileEnvironment(name string, notice func(string)) ([]string, bool) {
+	typ, env, ok := l.readProfileEnvironment(name, notice)
+	if !ok || !l.setupDir(name, typ, liveRefuse) {
+		return nil, false
+	}
+	l.prelaunch(name)
+	return env, true
+}
+
+func (l *launcher) readProfileEnvironment(name string, notice func(string)) (string, []string, bool) {
 	typ, env, err := util.ProfileEnv(l.dir, l.profileDirs, name, notice)
 	if err != nil {
 		msg := err.Error()
@@ -1362,13 +1393,9 @@ func (l *launcher) profileEnvironment(name string, notice func(string)) ([]strin
 			msg = "could not read profile '" + name + "'"
 		}
 		l.err(msg)
-		return nil, false
+		return "", nil, false
 	}
-	if !l.setupDir(name, typ, liveRefuse) {
-		return nil, false
-	}
-	l.prelaunch(name)
-	return env, true
+	return typ, env, true
 }
 
 // livePolicy is what setupDir does when the profile's live lock cannot be
