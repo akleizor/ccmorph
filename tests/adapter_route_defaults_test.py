@@ -128,8 +128,16 @@ class Launch:
         # appending wherever zsh happens to live turned one stored PATH into a
         # macOS PATH and a Linux one that could never match. zsh is in /bin or
         # /usr/bin on every host this repo runs its suites on, and both are here.
+        # TMPDIR is the one host directory the launch may keep: it creates the
+        # adapter's ready file under the temporary directory it is handed and
+        # falls back to the machine's /tmp without one, so on a host that mounts
+        # /tmp read-only every adapter-backed launch here would die at a failed
+        # adapter start. The golden's volatile list already names TMPDIR as a
+        # value a launch legitimately inherits; this pins it to the writable
+        # scratch root the test itself works under.
         self.env = {'HOME': str(home), 'PATH': f'{home}/bin:/usr/bin:/bin',
                     'LANG': 'C.UTF-8', 'XDG_CONFIG_HOME': str(home / '.config'),
+                    'TMPDIR': tempfile.gettempdir(),
                     'CCMORPH_STATE_DIR': str(self.state), 'CCMORPH_LIB_DIR': str(self.state / 'lib')}
         assert shutil.which('zsh', path=self.env['PATH']), f'no zsh on {self.env["PATH"]}'
         self.last = None
