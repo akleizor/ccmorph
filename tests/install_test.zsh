@@ -12,6 +12,13 @@ REPO="${0:A:h:h}"
 [[ -x "$REPO/libexec/ccmorph-core" ]] || make -C "$REPO" shim >/dev/null 2>&1
 [[ -x "$REPO/libexec/ccmorph-core" ]] || { print -r -- "FAIL: no libexec/ccmorph-core and 'make shim' did not build it (needs Go)"; exit 1 }
 
+# A hardcoded /tmp scratch root kills this suite on any host with a read-only
+# /tmp: both mktemps fail, TMP is empty, and every case silently relocates to
+# the filesystem root, so the run is a wall of bogus failures instead of a
+# signal. Honor TMPDIR, as the launch suite does for the same reason, and fall
+# back to /tmp only where the variable is unset.
+readonly SCRATCH_ROOT="${TMPDIR:-/tmp}"
+
 # --- shards -------------------------------------------------------------------
 # Every case builds its own scratch home, so the suite runs as N shards at once
 # (CCMORPH_INSTALL_JOBS=1 runs it serially). It is wait-bound — a hundred real
@@ -87,7 +94,7 @@ if [[ -z "${CCMORPH_INSTALL_SHARD:-}" ]] && (( ${CCMORPH_INSTALL_JOBS:-$_jobs_de
     _load[$_best]=$(( ${_load[$_best]:-0} + _unit_cost[$_u] ))
     _deal[$_best]="${_deal[$_best]:-}$_u "
   done
-  _run=$(mktemp -d /tmp/ccmorph-install-shard.XXXXXX)
+  _run=$(mktemp -d "${SCRATCH_ROOT}/ccmorph-install-shard.XXXXXX")
   trap 'rm -rf "$_run"' EXIT
   for (( _s = 0; _s < _jobs; _s++ )); do
     CCMORPH_INSTALL_SHARD="$_s" CCMORPH_INSTALL_RUN_DIR="$_run" \
@@ -115,7 +122,7 @@ if [[ -z "${CCMORPH_INSTALL_SHARD:-}" ]] && (( ${CCMORPH_INSTALL_JOBS:-$_jobs_de
 fi
 typeset -ga _mine=(${=CCMORPH_INSTALL_UNITS:-})
 
-TMP=$(mktemp -d /tmp/ccmorph-install-test.XXXXXX)
+TMP=$(mktemp -d "${SCRATCH_ROOT}/ccmorph-install-test.XXXXXX")
 trap 'rm -rf "$TMP"' EXIT
 
 passed=0; failed=0
