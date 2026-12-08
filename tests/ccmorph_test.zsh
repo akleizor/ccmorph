@@ -10515,7 +10515,7 @@ test_add_native_profile_stays_quiet_about_probe() {
   export _CCMORPH_PROFILE_DIRS="$HOME/.config/ccmorph/profiles"
   source "$CCMORPH_SOURCE"
   local out rc=0
-  out=$(print -l apikey custom '' sk-test-not-real '' | ccmorph add nat 2>&1)
+  out=$(print -l apikey anthropic sk-test-not-real '' | ccmorph add nat 2>&1)
   [[ "$out" == *"ccmorph probe"* ]] \
     && { print -u2 -- 'a native profile must not be nudged to probe'; rc=1 }
   rm -rf "$test_home"
@@ -10532,7 +10532,7 @@ test_add_apikey_profile_approves_its_key() {
   export _CCMORPH_PROFILE_DIRS="$HOME/.config/ccmorph/profiles"
   source "$CCMORPH_SOURCE"
   local key='sk-issue-236-test-key' out rc=0
-  out=$(print -l apikey custom '' "$key" '' | ccmorph add nat 2>&1)
+  out=$(print -l apikey anthropic "$key" '' | ccmorph add nat 2>&1)
   python3 - "$HOME/.config/ccmorph/profiles/nat/.claude.json" "${key[-20,-1]}" <<'PYKEY' || rc=1
 import json, sys
 doc = json.load(open(sys.argv[1]))
@@ -10547,7 +10547,7 @@ PYKEY
   # A file ccmorph cannot safely rewrite keeps the question, so add says which
   # answer to give instead of leaving No highlighted as the only guidance.
   printf '%s\n' '{"customApiKeyResponses":"not-an-object"}' > "$HOME/.claude.json"
-  out=$(print -l apikey custom '' "$key" '' | ccmorph add asked 2>&1)
+  out=$(print -l apikey anthropic "$key" '' | ccmorph add asked 2>&1)
   [[ "$out" == *"Added"* ]] || { print -u2 -- 'add must still succeed when the answer cannot be recorded'; rc=1; }
   assert_contains "$out" 'choose Yes' \
     'add must name the answer when it cannot record it' || rc=1
