@@ -3,6 +3,7 @@ package util
 import (
 	"errors"
 	"io"
+	"net/url"
 	"os/exec"
 	"regexp"
 	"strconv"
@@ -10,6 +11,7 @@ import (
 	"time"
 
 	"github.com/akleizor/ccmorph/ctxwindow"
+	"github.com/akleizor/ccmorph/netroute"
 	"github.com/akleizor/ccmorph/util/modelid"
 )
 
@@ -129,6 +131,39 @@ func ProbeListing(base, key string, headers ...string) (body, code string) {
 // (#260). doctor's gateway row and the launch's route check read it.
 func ProbeListingWhy(base, key string, headers ...string) (body, code, why string) {
 	return probeListing(base, key, true, headers)
+}
+
+// APIKeyListing is the listing question the two API-key wizards ask — add's
+// key step and config's replacement step (GH-1267). It is ProbeListing's
+// request (the listing GET, the never-failing status marker, a two-second
+// connect and five-second whole bound). No curlrc, URL globbing or redirects:
+// the wizard only asks the selected endpoint's listing. The URL and proxy
+// travel on stdin, where any userinfo or query key stays off argv. A usable
+// saved proxy takes precedence unless netroute exempts the endpoint; otherwise
+// curl resolves its ambient route. The caller passes no saved proxy for native.
+func APIKeyListing(base, key, via string, headers ...string) string {
+	listing := ctxwindow.APIURL(base, "/v1/models?limit=1000")
+	config := keyedConfig(key) + "url = \"" + escCred(listing) + "\"\n"
+	if proxy := netroute.Parse(via); proxy != nil {
+		if u, err := url.Parse(listing); err == nil && netroute.Exempt(u) {
+			config += "noproxy = \"*\"\n"
+		} else {
+			// The shared resolver already decided not to exempt this endpoint.
+			// An empty noproxy prevents curl from resolving exemptions again.
+			config += "noproxy = \"\"\nproxy = \"" + escCred(proxy.String()) + "\"\n"
+		}
+	}
+	args := []string{"-q", "-K", "-", "-sS", "--globoff", "--connect-timeout", "2", "--max-time", "5",
+		"-w", `\n` + statusMarker + `%{http_code}`}
+	for _, h := range headers {
+		args = append(args, "-H", h)
+	}
+	cmd := exec.Command("curl", args...)
+	cmd.Stdin = strings.NewReader(config)
+	cmd.Stderr = io.Discard
+	raw, err := cmd.Output()
+	_, code := splitProbeAnswer(string(raw), err)
+	return code
 }
 
 func probeListing(base, key string, name bool, headers []string) (body, code, why string) {
