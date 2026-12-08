@@ -47,6 +47,17 @@ type Decision struct {
 	// Shadow is the bandit's pick over every usable model, any tier or family.
 	// It is recorded, never run.
 	Shadow *Shadow `json:"shadow,omitempty"`
+	// Skips is the structured account of every rejection: the same reasons the
+	// dropped strings carry, kept so the human surfaces can render the
+	// decision itself (#1282). Not JSON — the reasons for machine callers are
+	// in dropped, and the decision's JSON keys stay what they were.
+	Skips []Skip `json:"-"`
+	// What the caller or config fixed, so a repair suggestion never names a
+	// change the request itself would still refuse (#1282).
+	PinProfile string `json:"-"` // the named --profile
+	PinModel   string `json:"-"` // the named --model
+	PinFamily  string `json:"-"` // the named --family
+	PinOnly    bool   `json:"-"` // the tier carries a model list, possibly empty
 }
 
 // Decide picks where one task runs.
@@ -105,19 +116,37 @@ func Decide(c Config, r Request) (Decision, error) {
 		return d, nil
 	}
 	profiles, notes := Profiles(c, r.Refresh, !r.Deadline.IsZero(), r.Only)
+	// Every conf the load refused keeps its note even when no conf loaded at
+	// all: the zero-profiles answer must not hide the names it refused (#1282).
+	d.Notes = append(d.Notes, notes...)
 	if len(profiles) == 0 {
 		return d, errors.New("no ccmorph profiles")
 	}
-	d.Notes = append(d.Notes, notes...)
 	pin := taskPin(c, d.Task, r)
+	d.PinProfile, d.PinModel, d.PinFamily, d.PinOnly = pin.Profile, pin.Model, r.Family, pin.Only != nil
 	labels := labeler(c, profiles, decider, r.Deadline, false)
-	opts, dropped, err := Options(d.Task, profiles, labels, c.Kinds, nowSec(), pin)
+	route, err := selectTask(d.Task, profiles, labels, c.Kinds, nowSec(), pin)
 	if err != nil {
 		return d, err
 	}
-	opts = slices.DeleteFunc(opts, r.drops)
+	d.Skips = route.Skips
+	d.Dropped = append(d.Dropped, route.Dropped...)
+	var opts []Option
+	for _, o := range route.Options {
+		if r.Family == "" || o.Family == r.Family {
+			opts = append(opts, o)
+			continue
+		}
+		// The family check runs after selection; it explains itself by the
+		// family it asked for, at the point it dropped the option (#1282).
+		d.Dropped = append(d.Dropped, o.Profile+"/"+o.Model+": not family "+r.Family)
+		d.Skips = append(d.Skips, Skip{Profile: o.Profile, Model: o.Model,
+			Kind: "family", Reason: "not family " + r.Family, Want: r.Family})
+	}
+	if r.Keep != nil {
+		opts = slices.DeleteFunc(opts, func(o Option) bool { return !r.Keep(o) })
+	}
 	markCold(r.Home, r.HomeModel, opts)
-	d.Dropped = dropped
 	d.Shortlist = Choose(opts, c.Order)
 	if len(d.Shortlist) == 0 {
 		return d, nil
@@ -283,6 +312,15 @@ func Dispatch(ctx context.Context, r Request, cwd string) Outcome {
 		}
 		d.Task.Source = source // a retry keeps who chose the tier
 		if d.Pick == nil {
+			if len(attempts) == 0 {
+				// The very first decision found nothing to run: that refusal
+				// is the router's own, and it names each skipped profile and
+				// the one step that could change the answer (#1282). A retry
+				// after a failed worker keeps the next-profile words below.
+				o.Err = strings.Join(noFitLines(d), "\n")
+				o.Status = 1
+				break
+			}
 			miss := "no next available profile at the same tier"
 			if r.Family != "" {
 				miss = "no next available profile serves family " + r.Family + " at the same tier"
@@ -340,7 +378,9 @@ func Dispatch(ctx context.Context, r Request, cwd string) Outcome {
 		ledgerUpdate(job, Row{"exit_code": w.status})
 		return o
 	}
-	if !o.Aborted {
+	// An attempt list joins into the error; the initial no-fit refusal is
+	// already the error, and there is nothing else to add to it.
+	if !o.Aborted && len(attempts) > 0 {
 		o.Err = strings.Join(attempts, "; ")
 	}
 	return o

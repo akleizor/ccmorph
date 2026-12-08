@@ -2233,6 +2233,254 @@ def test_router_status_with_no_profiles_keeps_no_decision_or_legend_1212(box):
     assert 'legend:' not in out.stdout, out.stdout
 
 
+# --- #1282: status and dispatch name every profile they skip, and why ---------
+
+def _seed_skip_fixture(box, confs, cfg=None, unavailable=()):
+    """The issue's walk as a fixture: profiles whose saved models are what the
+    router sees, a fresh quota snapshot (no sweep), and a `ccmorph` sentinel on
+    PATH that logs every worker run, so a refusal that started a worker would
+    leave a log line. `unavailable` names backoff keys — a profile ('p') or a
+    model ('p/m') — held open for an hour."""
+    _seed_status_fixture(box, confs, cfg=cfg)
+    router = _router_state(box)
+    (router / 'unavailable').mkdir(parents=True, exist_ok=True)
+    until = datetime.datetime.now(datetime.timezone.utc) + datetime.timedelta(hours=1)
+    for key in unavailable:
+        digest = hashlib.sha256(key.encode()).hexdigest()
+        (router / 'unavailable' / f'{digest}.json').write_text(
+            json.dumps({'until': until.timestamp()}))
+    worker = box.home / 'bin/ccmorph'
+    worker.write_text('#!/bin/sh\necho "run $*" >> "$HOME/worker.log"\n')
+    worker.chmod(worker.stat().st_mode | stat.S_IXUSR)
+
+
+def _case1282_model_less(box):
+    # The issue's exact screen: one API-key gateway, no saved model anywhere.
+    _seed_skip_fixture(box, {'r2': 'type=apikey\nbase_url=https://api.test\n'})
+    return {'pick': None, 'skips': ['r2 — no model saved yet'],
+            'drops': ['r2: no model saved yet'],
+            'absent': ['no available profile serves']}
+
+
+def _case1282_tier_mismatch(box):
+    # The issue's second screen: a saved model, but not the task's tier.
+    _seed_skip_fixture(box, {'r2': 'type=apikey\nbase_url=https://api.test\nmodel=claude-haiku-4-5\n'})
+    return {'pick': None,
+            'skips': ['r2 — its model claude-haiku-4-5 is a small tier; this task wants mid'],
+            'drops': ['r2/claude-haiku-4-5: not mid tier'],
+            'absent': ['no available profile serves', 'no model saved yet']}
+
+
+def _case1282_usable_alongside(box):
+    # A usable profile next to a model-less one: the skip is named and the
+    # pick is still the usable one.
+    _seed_skip_fixture(box, {
+        'r2': 'type=apikey\nbase_url=https://api.test\n',
+        'zsub': 'type=sub\n',
+    })
+    return {'pick': 'zsub', 'skips': ['r2 — no model saved yet'],
+            'absent': ['zsub — no model']}
+
+
+def _case1282_aliases_are_not_model_less(box):
+    # A native subscription and a gateway whose tier alias supplies a usable
+    # model without a model= line: neither is model-less.
+    _seed_skip_fixture(box, {
+        'asub': 'type=sub\n',
+        'agw': 'type=apikey\nbase_url=https://gw.test\nenv.ANTHROPIC_DEFAULT_SONNET_MODEL=gpt-test\n',
+    })
+    return {'pick': 'asub', 'skips': [], 'absent': ['no model saved yet']}
+
+
+def _case1282_excluded_model(box):
+    # The model IS saved — the profile's own exclusion hides it. Calling that
+    # "no model saved yet" would send the person to save a model they saved.
+    _seed_skip_fixture(box, {
+        'r2': 'type=apikey\nbase_url=https://api.test\nmodel=gpt-test\nexcluded_models=gpt-test\n',
+    })
+    return {'pick': None, 'skips': ['r2 — its model gpt-test is excluded from the profile'],
+            'drops': ['r2/gpt-test: excluded from the profile'],
+            'absent': ['no model saved yet']}
+
+
+def _case1282_disabled_model(box):
+    _seed_skip_fixture(box, {'r2': 'type=apikey\nbase_url=https://api.test\nmodel=gpt-test\n'},
+                       cfg={'disabled_models': ['gpt-test']})
+    return {'pick': None, 'skips': ['r2 — its model gpt-test is disabled in router.json'],
+            'drops': ['r2/gpt-test: disabled in router.json'],
+            'absent': ['no model saved yet']}
+
+
+def _case1282_advisor_model(box):
+    _seed_skip_fixture(box, {'r2': 'type=apikey\nbase_url=https://api.test\nmodel=gpt-test\n'},
+                       cfg={'advisor_only': ['gpt']})
+    return {'pick': None, 'skips': ['r2 — its model gpt-test is advisor-only in router.json'],
+            'drops': ['r2/gpt-test: advisor-only in router.json'],
+            'absent': ['no model saved yet']}
+
+
+def _case1282_backed_off_model(box):
+    _seed_skip_fixture(box, {'r2': 'type=apikey\nbase_url=https://api.test\nmodel=gpt-test\n'},
+                       unavailable=['r2/gpt-test'])
+    return {'pick': None,
+            'skips': ['r2 — its model gpt-test is in a backoff after a recent failure'],
+            'drops': ['r2/gpt-test: in a backoff after a recent failure'],
+            'absent': ['no model saved yet']}
+
+
+def _case1282_skipped_profiles(box):
+    # Reserved, disabled and backed-off profiles are the actual skips; the
+    # billing class says nothing about them, and the pick (zsub) holds.
+    _seed_skip_fixture(box, {
+        'afree': 'type=apikey\nbase_url=https://a.test\nmodel=gpt-test\n',
+        'bfree': 'type=apikey\nbase_url=https://b.test\nmodel=gpt-test\n',
+        'cfree': 'type=apikey\nbase_url=https://c.test\nmodel=gpt-test\n',
+        'zsub': 'type=sub\n',
+    }, cfg={'profiles': {
+        'afree': {'class': 'free', 'reserved': True},
+        'bfree': {'class': 'free', 'disabled': True},
+        'cfree': {'class': 'free'},
+    }}, unavailable=['cfree'])
+    return {'pick': 'zsub', 'skips': [
+        'afree — reserved for your own sessions',
+        'bfree — disabled in router.json',
+        'cfree — in a backoff after a recent failure',
+    ], 'drops': ['afree: reserved', 'bfree: disabled', 'cfree: unavailable']}
+
+
+def _case1282_empty_only_list(box):
+    _seed_skip_fixture(box, {'r2': 'type=apikey\nbase_url=https://api.test\nmodel=gpt-test\n'},
+                       cfg={'only': {'mid': []}})
+    return {'pick': None,
+            'skips': ["r2 — its served models are off the mid tier's model list in router.json"],
+            'drops': ["r2/gpt-test: outside the tier's model list"],
+            'absent': ['no model saved yet']}
+
+
+def _case1282_named_model(box):
+    # An explicit --model that no profile serves is the caller's own pin, not
+    # a missing saved model.
+    _seed_skip_fixture(box, {'r2': 'type=apikey\nbase_url=https://api.test\nmodel=gpt-test\n'})
+    return {'pick': None, 'status_pick': 'r2', 'status_skips': [], 'dry': ['--model', 'gpt-nope'],
+            'skips': ['r2 — nothing it serves is the model you named'],
+            'drops': ['r2/gpt-test: not the named model'],
+            'absent': ['no model saved yet']}
+
+
+def _case1282_named_family(box):
+    # The post-selection family check explains itself by family name.
+    _seed_skip_fixture(box, {'r2': 'type=apikey\nbase_url=https://api.test\nmodel=gpt-test\n'})
+    return {'pick': None, 'status_pick': 'r2', 'status_skips': [], 'dry': ['--family', 'gemini'],
+            'skips': ['r2 — none of its models is family gemini'],
+            'drops': ['r2/gpt-test: not family gemini'],
+            'absent': ['no model saved yet']}
+
+
+def _case1282_many_drops(box):
+    # Fourteen profiles, each a one-model tier miss: past the explain list's
+    # twelve-line cap, every skipped profile is still named.
+    _seed_skip_fixture(box, {
+        f'p{i:02d}': f'type=apikey\nbase_url=https://a{i}.test\nmodel=claude-haiku-4-5\n'
+        for i in range(14)
+    })
+    return {'pick': None,
+            'skips': [f'p{i:02d} — its model claude-haiku-4-5 is a small tier; this task wants mid'
+                      for i in range(14)],
+            'drops': ['p00/claude-haiku-4-5: not mid tier']}
+
+
+SKIP_REASON_CASES = [
+    ('a model-less gateway names itself', _case1282_model_less),
+    ('a tier mismatch says which tiers', _case1282_tier_mismatch),
+    ('a usable profile keeps its pick beside a skip', _case1282_usable_alongside),
+    ('aliases without model= are not model-less', _case1282_aliases_are_not_model_less),
+    ('an excluded model is not called unsaved', _case1282_excluded_model),
+    ('a disabled model is not called unsaved', _case1282_disabled_model),
+    ('an advisor-only model is not called unsaved', _case1282_advisor_model),
+    ('a backed-off model is not called unsaved', _case1282_backed_off_model),
+    ('reserved, disabled and backed-off profiles', _case1282_skipped_profiles),
+    ('an empty only-list names itself', _case1282_empty_only_list),
+    ('a named model the profiles lack', _case1282_named_model),
+    ('a named family none serves', _case1282_named_family),
+    ('past twelve drops every profile is named', _case1282_many_drops),
+]
+
+
+@pytest.mark.parametrize('case', SKIP_REASON_CASES, ids=[c[0] for c in SKIP_REASON_CASES])
+def test_router_skip_reasons_1282(box, case):
+    """#1282: with one model-less profile `router status` said `none — no
+    matching profile` and `router dispatch --dry-run` said only
+    `family and tier`; neither named the profile or its actual eligibility
+    decision. Every skipped profile is now named with the reason the selector
+    really used, on the screen and in the refusal, without changing the pick,
+    the state, or the exit codes."""
+    _, setup = case
+    box.env['XDG_STATE_HOME'] = str(box.home / '.local/state')
+    box.env.pop('MODEL_WINDOW_PROFILE_CONF', None)
+    want = setup(box)
+    roots = (box.state, box.home / '.local/state')
+
+    on = box.run('router', 'on')
+    assert on.returncode == 0, on.stderr
+
+    # Status: both spellings, before and after — the skip reason appears under
+    # the preview line without touching the table, the decision or the state.
+    pages = {}
+    for argv in (('router', 'status'), ('router',)):
+        before = tuple(state_files(root) for root in roots)
+        result = box.run(*argv)
+        after = tuple(state_files(root) for root in roots)
+        assert result.returncode == 0, (argv, result.stderr)
+        assert before == after, f'{argv} changed state'
+        assert box.log() == '', box.log()
+        _check_status_page(result.stdout,
+                           want.get('status_pick') or want['pick'] or 'none — no matching profile', on=True)
+        for skip in want.get('status_skips', want['skips']):
+            assert f'  skipped: {skip}' in result.stdout, (skip, argv, result.stdout)
+        for gone in want.get('absent', []):
+            assert gone not in result.stdout, (gone, argv, result.stdout)
+        pages[argv] = result.stdout
+    assert pages[('router', 'status')] == pages[('router',)], 'explicit and bare status disagree'
+
+    # Dry-run text carries the same named reasons; a refusal keeps exit 3 and
+    # starts no worker, reserves no route, and writes nothing outside JSON.
+    dry = ['router', 'dispatch', '--dry-run', '--no-decider', '--kind', 'writing', '--tier', 'mid']
+    dry += want.get('dry', [])
+    before = _route_bookkeeping(box)
+    result = box.run(*dry, 'summarize notes')
+    out = result.stdout
+    for gone in want.get('absent', []):
+        assert gone not in out + result.stderr, (gone, out, result.stderr)
+    if want['pick'] is None:
+        assert result.returncode == 3, (out, result.stderr)
+        assert 'No available model fits this task.' in out, out
+        for skip in want['skips']:
+            assert skip in out, (skip, out)
+    else:
+        assert result.returncode == 0, (out, result.stderr)
+        assert out.startswith('→ ' + want['pick']), out
+
+    # The refusal is the same decision as JSON: the reason rides in dropped,
+    # and nothing but JSON leaves stdout.
+    result = box.run(*dry, '--json', 'summarize notes')
+    assert result.returncode == (0 if want['pick'] else 3), (result.stdout, result.stderr)
+    decision = json.loads(result.stdout)
+    for drop in want.get('drops', []):
+        assert drop in decision['dropped'], (drop, decision['dropped'])
+
+    # A real dispatch of the same refusal refuses the same way on stderr:
+    # exit 1, no worker's stdout, no reservation.
+    if want['pick'] is None:
+        result = box.run('router', 'dispatch', '--no-decider', '--kind', 'writing', '--tier', 'mid',
+                         *want.get('dry', []), 'summarize notes')
+        assert result.returncode == 1, (result.stdout, result.stderr)
+        assert result.stdout == '', result.stdout
+        for skip in want['skips']:
+            assert skip in result.stderr, (skip, result.stderr)
+        assert not (box.home / 'worker.log').exists(), 'a refusal started a worker'
+    assert _route_bookkeeping(box) == before, (before, _route_bookkeeping(box))
+
+
 # --- dispatch --dry-run writes no route bookkeeping ---------------------------
 
 def _seed_dryrun_fixture(box):

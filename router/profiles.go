@@ -36,6 +36,15 @@ var subscriptionModels = []string{"opus", "sonnet", "haiku"}
 type served struct {
 	name, class string
 	models      []string
+	// Diagnostics for the screens (#1282), read from the same fields and
+	// conditions as models above and never used to route: excluded lists the
+	// candidate IDs the profile's own exclusions hide; noModel marks a profile
+	// whose conf names no model at all, from no source; overridePath is the
+	// MODEL_WINDOW_PROFILE_CONF file standing in for the profile's own, empty
+	// when the effective conf is the nominal one.
+	excluded     []string
+	noModel      bool
+	overridePath string
 }
 
 // profileNames is every valid, non-symlinked conf in the profile root,
@@ -85,6 +94,14 @@ func readServed(name string) (served, error) {
 		return served{}, err
 	}
 	s := served{name: name, class: "api"}
+	// The renderer never reopens the profile: whether the effective conf is
+	// the profile's own file rides on the answer, decided by the same
+	// resolver readProfileConf just used (#1282).
+	if path, err := ctxwindow.ProfilePath(name); err == nil {
+		if nominal := filepath.Join(paths.ProfileRoot(), name+".conf"); path != nominal {
+			s.overridePath = path
+		}
+	}
 	typ := f["type"]
 	switch {
 	case typ == "sub" || typ == "token":
@@ -105,14 +122,29 @@ func readServed(name string) (served, error) {
 	set[f["model"]] = true
 	for m := range set {
 		m = modelid.TrimWindowMarker(m)
-		if m != "" && !ctxwindow.IsExcluded(f, m) && !slices.Contains(s.models, m) {
+		if m == "" {
+			continue
+		}
+		if ctxwindow.IsExcluded(f, m) {
+			if !slices.Contains(s.excluded, m) {
+				s.excluded = append(s.excluded, m)
+			}
+			continue
+		}
+		if !slices.Contains(s.models, m) {
 			s.models = append(s.models, m)
 		}
 	}
 	sort.Strings(s.models)
+	sort.Strings(s.excluded)
 	if len(s.models) == 0 && f["provider"] == "codex" {
 		s.models = []string{"luna", "terra", "sol"}
 	}
+	// A profile whose conf names no model at all (and whose provider serves no
+	// fallback of its own) cannot route any task: that is the one true
+	// "nothing saved yet", kept apart from models that exist and are hidden
+	// (#1282).
+	s.noModel = len(s.models) == 0 && len(s.excluded) == 0
 	return s, nil
 }
 
@@ -209,15 +241,31 @@ func Profiles(c Config, refresh, cachedOnly bool, only []string) ([]Profile, []s
 		}
 		pc := c.Profiles[n]
 		p := Profile{Name: n, Class: s.class, Reserved: pc.Reserved, Enabled: !pc.Disabled,
-			UnavailableUntil: unavailableUntil(n)}
+			UnavailableUntil: unavailableUntil(n),
+			NoModel:          s.noModel, OverridePath: s.overridePath}
 		if pc.Class != "" {
 			p.Class = pc.Class
 		}
+		for _, m := range s.excluded {
+			p.ModelSkips = append(p.ModelSkips, ModelSkip{Model: m, Reason: "excluded from the profile"})
+		}
 		for _, m := range s.models {
-			if !slices.Contains(c.DisabledModels, m) && !slices.Contains(pc.DisabledModels, m) &&
-				!advisor(m, c.AdvisorOnly) && unavailableUntil(n+"/"+m) <= now {
-				p.Models = append(p.Models, m)
+			// The filters keep their exact answer; the reason they applied is
+			// kept beside it for the screens (#1282).
+			reason := ""
+			switch {
+			case slices.Contains(c.DisabledModels, m) || slices.Contains(pc.DisabledModels, m):
+				reason = "disabled in router.json"
+			case advisor(m, c.AdvisorOnly):
+				reason = "advisor-only in router.json"
+			case unavailableUntil(n+"/"+m) > now:
+				reason = "in a backoff after a recent failure"
 			}
+			if reason == "" {
+				p.Models = append(p.Models, m)
+				continue
+			}
+			p.ModelSkips = append(p.ModelSkips, ModelSkip{Model: m, Reason: reason})
 		}
 		if e, ok := readings[n]; ok && (p.Class == "subscription" || p.Class == "budget") {
 			p.Windows = windows(e, now)

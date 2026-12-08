@@ -238,10 +238,10 @@ func statusDecision(w io.Writer, c Config, ps []Profile, now float64) {
 	task := Task{Kind: "writing", Tier: "mid"}
 	pin := taskPin(c, task, Request{})
 	labels := labeler(c, ps, nil, time.Time{}, true)
-	opts, _, err := Options(task, ps, labels, c.Kinds, now, pin)
+	route, err := selectTask(task, ps, labels, c.Kinds, now, pin)
 	pick := "none — no matching profile"
 	if err == nil {
-		if shortlist := Choose(opts, c.Order); len(shortlist) > 0 {
+		if shortlist := Choose(route.Options, c.Order); len(shortlist) > 0 {
 			pick = shortlist[0].Profile
 		}
 	}
@@ -250,6 +250,147 @@ func statusDecision(w io.Writer, c Config, ps []Profile, now float64) {
 		word = "first pick if enabled"
 	}
 	fmt.Fprintf(w, "  picks in order: configured model order → free → quota behind pace (largest positive slack first; unread subscriptions count here) → quota at or ahead of pace → per-call keys (including unread budgets); %s (writing/mid, no decider): %s\n", word, pick)
+	// #1282: a preview that picks less than everything says which profiles it
+	// left out and why, from the selector's own rejections — the eligibility
+	// decision, not a second one. A profile that lost the sort is not skipped.
+	served := map[string]bool{}
+	for _, o := range route.Options {
+		served[o.Profile] = true
+	}
+	for _, line := range skipReport(route.Skips, task, served) {
+		fmt.Fprintln(w, "  skipped: "+line)
+	}
+}
+
+// skipReport phrases every profile the selector could not use for this task,
+// one line each, in the order the selector scanned them: the actual
+// eligibility decision in plain words (#1282). served names the profiles that
+// did get an option, so a profile that merely lost the sort stays out; a miss
+// passes none, and every skipped profile is named however many model drops
+// the task carried.
+func skipReport(skips []Skip, task Task, served map[string]bool) []string {
+	byName := map[string][]Skip{}
+	var names []string
+	for _, s := range skips {
+		if served[s.Profile] {
+			continue
+		}
+		if _, seen := byName[s.Profile]; !seen {
+			names = append(names, s.Profile)
+		}
+		byName[s.Profile] = append(byName[s.Profile], s)
+	}
+	var out []string
+	for _, n := range names {
+		out = append(out, n+" — "+skipPhrase(n, byName[n], task))
+	}
+	return out
+}
+
+// skipPhrase states one skipped profile's reason, picking the one that
+// actually left the profile with nothing: a whole-profile skip outranks every
+// model line, and a caller's own pin outranks a tier the models miss.
+func skipPhrase(name string, sks []Skip, task Task) string {
+	first := func(kinds ...string) *Skip {
+		for i, s := range sks {
+			if slices.Contains(kinds, s.Kind) {
+				return &sks[i]
+			}
+		}
+		return nil
+	}
+	if s := first("reserved"); s != nil {
+		return "reserved for your own sessions"
+	}
+	if s := first("disabled"); s != nil {
+		return "disabled in router.json"
+	}
+	if s := first("unavailable"); s != nil {
+		return "in a backoff after a recent failure"
+	}
+	if s := first("no-model"); s != nil {
+		if s.Override != "" {
+			return "no model saved yet, and MODEL_WINDOW_PROFILE_CONF=" + s.Override +
+				" stands in for this profile's own settings: add a model there"
+		}
+		return "no model saved yet"
+	}
+	if s := first("empty"); s != nil {
+		return "no model to route"
+	}
+	if s := first("only"); s != nil {
+		return fmt.Sprintf("its served models are off the %s tier's model list in router.json", task.Tier)
+	}
+	if s := first("family"); s != nil {
+		return "none of its models is family " + s.Want
+	}
+	if s := first("pin-model"); s != nil {
+		return "nothing it serves is the model you named"
+	}
+	if tiers := first("tier"); tiers != nil {
+		var models []string
+		seen := map[string]bool{}
+		var got []string
+		for _, s := range sks {
+			if s.Kind != "tier" {
+				continue
+			}
+			models = append(models, s.Model)
+			if !seen[s.Tier] && s.Tier != "" {
+				seen[s.Tier] = true
+				got = append(got, s.Tier)
+			}
+		}
+		want := tiers.Want
+		if want == "" {
+			want = task.Tier
+		}
+		if len(models) == 1 {
+			return fmt.Sprintf("its model %s is a %s tier; this task wants %s", models[0], tiers.Tier, want)
+		}
+		return fmt.Sprintf("its %d models are %s tiers; this task wants %s", len(models), strings.Join(got, " and "), want)
+	}
+	if s := first("model"); s != nil {
+		n, same := 0, true
+		for _, x := range sks {
+			if x.Kind != "model" {
+				continue
+			}
+			n++
+			if x.Reason != s.Reason {
+				same = false
+			}
+		}
+		if n == 1 {
+			return "its model " + s.Model + " is " + s.Reason
+		}
+		if same {
+			return fmt.Sprintf("all %d of its models are %s", n, s.Reason)
+		}
+		return "its models are all off routing; " + s.Model + " is " + s.Reason
+	}
+	if s := first("quota"); s != nil {
+		return "its quota pool is used up"
+	}
+	if s := first("label", "capability", "modality", "order", "older"); s != nil {
+		if s.Model != "" {
+			return "its model " + s.Model + " is dropped: " + s.Reason
+		}
+		return s.Reason
+	}
+	return "nothing it serves fits"
+}
+
+// noFitLines is the human answer when nothing serves the task: the causes
+// first, then every skipped profile with the reason the selector really used
+// (#1282). It renders the decision the selector recorded and decides nothing
+// of its own; the caller's one applicable next step is the caller's to add.
+func noFitLines(d Decision) []string {
+	lines := []string{"No available model fits this task."}
+	for _, l := range skipReport(d.Skips, d.Task, nil) {
+		lines = append(lines, "  "+l)
+	}
+	return lines
 }
 
 // statusLegend defines the words status's table prints, so the table reads
@@ -419,7 +560,12 @@ func show(w io.Writer, d Decision, explain bool) {
 	if p := d.Pick; p != nil {
 		fmt.Fprintf(w, "→ %s · %s · effort %s\n  %s / %s · %s · slack %.1f points\n", p.Profile, p.Model, p.Effort, d.Task.Kind, d.Task.Tier, p.Class, p.Slack)
 	} else {
-		fmt.Fprintln(w, "no available profile serves this task's family and tier")
+		// #1282: the old single line called every miss a family-and-tier
+		// problem and named nothing; the causes come first, and a skipped
+		// profile is never hidden behind the explain list's length cap.
+		for _, l := range noFitLines(d) {
+			fmt.Fprintln(w, l)
+		}
 	}
 	for _, n := range d.Notes {
 		fmt.Fprintln(w, "  note: "+n)

@@ -48,6 +48,15 @@ type Window struct {
 	Models   []string `json:"models,omitempty"`
 }
 
+// ModelSkip is one served model the router filters out before a task is even
+// considered: hidden by the profile's own exclusions, disabled or advisor-only
+// in router.json, or in a model backoff. It is display data read from the same
+// conditions that filtered the model (#1282), never an eligibility input.
+type ModelSkip struct {
+	Model  string
+	Reason string
+}
+
 type Profile struct {
 	Name             string
 	Class            string // free, subscription, budget, api
@@ -56,6 +65,39 @@ type Profile struct {
 	Reserved         bool
 	Enabled          bool
 	UnavailableUntil float64
+	// Why Models can be empty, for the screens: NoModel marks a profile whose
+	// conf names no model at all, OverridePath names the
+	// MODEL_WINDOW_PROFILE_CONF standing in for the profile's own file (empty
+	// when the effective conf is the nominal one), and ModelSkips lists every
+	// served model the profile load already removed. Display data, kept from
+	// the same reads and filters (#1282); none of it routes.
+	NoModel      bool
+	OverridePath string
+	ModelSkips   []ModelSkip
+}
+
+// Skip is one profile's or one model's rejection by the selector for one task,
+// kept beside the dropped strings so the screens and the repair advice render
+// the decision that was actually made instead of a second copy of it (#1282).
+type Skip struct {
+	Profile string
+	Model   string // "" for a whole-profile rejection
+	Kind    string // machine word: reserved disabled unavailable no-model model tier pin-model only family quota label modality order older
+	Reason  string // tail of the dropped string, byte-identical where one exists
+	Tier    string // for a tier mismatch: the model's own tier
+	Want    string // for a tier mismatch: the task's tier; for family/model pins: the name given
+	// Override names the MODEL_WINDOW_PROFILE_CONF standing in for the
+	// profile's own settings, empty when the effective conf is the nominal
+	// one: advice must never point a person at a file the router did not read.
+	Override string
+}
+
+// Routing is one task's selection: the eligible options, the human-readable
+// reason for every rejection, and the same reasons structured for the screens.
+type Routing struct {
+	Options []Option
+	Dropped []string
+	Skips   []Skip
 }
 
 // Label is what the router knows of one served model.
@@ -161,11 +203,26 @@ func newer(a, b string) bool {
 }
 
 // Options is one newest served model per family on each eligible profile, with
-// the reason every other model was dropped.
+// the reason every other model was dropped. Its shape is the historical one;
+// callers that render why a profile is missing call selectTask for the same
+// decision with the rejections still structured.
 func Options(t Task, profiles []Profile, labels func(profile, model string) (Label, bool),
 	kinds map[string][]string, now float64, pin Pin) ([]Option, []string, error) {
+	r, err := selectTask(t, profiles, labels, kinds, now, pin)
+	if err != nil {
+		return nil, nil, err
+	}
+	return r.Options, r.Dropped, nil
+}
+
+// selectTask is the selector: it changes nothing about which option wins, and
+// records why every rejected profile or model was rejected, at the filter
+// point that rejected it (#1282).
+func selectTask(t Task, profiles []Profile, labels func(profile, model string) (Label, bool),
+	kinds map[string][]string, now float64, pin Pin) (Routing, error) {
+	var r Routing
 	if !slices.Contains(Kinds, t.Kind) || Efforts[t.Tier] == "" {
-		return nil, nil, fmt.Errorf("task needs a valid kind and tier")
+		return r, fmt.Errorf("task needs a valid kind and tier")
 	}
 	order := familyOrder(kinds, t.Kind, t.Lang)
 	capable := order
@@ -173,52 +230,69 @@ func Options(t Task, profiles []Profile, labels func(profile, model string) (Lab
 		capable = []string{"grok"}
 	}
 	chosen := pin.Only != nil || pin.Model != ""
-	var out []Option
-	var dropped []string
+	// reject records one rejection once and phrases it for both channels.
+	reject := func(p, m, kind, reason, tier, want string) {
+		text := p + ": " + reason
+		if m != "" {
+			text = p + "/" + m + ": " + reason
+		}
+		r.Dropped = append(r.Dropped, text)
+		r.Skips = append(r.Skips, Skip{Profile: p, Model: m, Kind: kind, Reason: reason, Tier: tier, Want: want})
+	}
 	for _, p := range profiles {
 		switch {
 		case p.Reserved:
-			dropped = append(dropped, p.Name+": reserved")
+			reject(p.Name, "", "reserved", "reserved", "", "")
 			continue
 		case !p.Enabled:
-			dropped = append(dropped, p.Name+": disabled")
+			reject(p.Name, "", "disabled", "disabled", "", "")
 			continue
 		case p.UnavailableUntil > now:
-			dropped = append(dropped, p.Name+": unavailable")
+			reject(p.Name, "", "unavailable", "unavailable", "", "")
 			continue
 		}
 		if pin.Profile != "" && p.Name != pin.Profile {
 			continue
 		}
+		// A model the profile served but the load itself removed is named from
+		// the load's own record, once the task is about to find nothing here.
+		for _, ms := range p.ModelSkips {
+			reject(p.Name, ms.Model, "model", ms.Reason, "", "")
+		}
 		type pick struct{ model, family string }
 		newest := map[string]pick{}
 		var families []string
 		for _, m := range p.Models {
-			if pin.Model != "" && m != pin.Model || pin.Only != nil && !slices.Contains(pin.Only, m) {
+			if pin.Model != "" && m != pin.Model {
+				reject(p.Name, m, "pin-model", "not the named model", "", pin.Model)
+				continue
+			}
+			if pin.Only != nil && !slices.Contains(pin.Only, m) {
+				reject(p.Name, m, "only", "outside the tier's model list", "", "")
 				continue
 			}
 			l, ok := labels(p.Name, m)
-			reason := ""
+			reason, kind := "", ""
 			switch {
 			case !ok || l.Family == "" || Efforts[l.Tier] == "":
-				reason = "no family/tier label"
+				reason, kind = "no family/tier label", "label"
 			case l.Tier != t.Tier && !chosen && !pin.AnyTier:
-				reason = "not " + t.Tier + " tier"
+				reason, kind = "not "+t.Tier+" tier", "tier"
 			case (t.Kind == "search" || t.Kind == "x" || t.Kind == "image_gen") && !slices.Contains(capable, l.Family):
-				reason = "no " + t.Kind + " capability in config"
+				reason, kind = "no "+t.Kind+" capability in config", "capability"
 			case t.Kind == "image_gen" && !l.ImageGen && !imageWord.MatchString(m):
-				reason = "cannot generate images"
+				reason, kind = "cannot generate images", "modality"
 			case t.Kind == "vision" && !visionCapable(m, l):
-				reason = "cannot read images"
+				reason, kind = "cannot read images", "modality"
 			// Mechanical work wants the cheapest families, which many profiles
 			// do not serve at all: its order ranks a top pick, never empties it.
 			case t.Tier == "top" && t.Kind != "mechanical" && !pin.AnyTier && len(order) > 0 && !slices.Contains(order[:min(2, len(order))], l.Family):
-				reason = "outside the kind's top two families"
+				reason, kind = "outside the kind's top two families", "order"
 			case poolSpent(p, m, now):
-				reason = "its quota pool is used up"
+				reason, kind = "its quota pool is used up", "quota"
 			}
 			if reason != "" {
-				dropped = append(dropped, p.Name+"/"+m+": "+reason)
+				reject(p.Name, m, kind, reason, l.Tier, t.Tier)
 				continue
 			}
 			// One model per family, the newest.
@@ -235,15 +309,24 @@ func Options(t Task, profiles []Profile, labels func(profile, model string) (Lab
 				mPref && pPref && slices.Index(pin.Order, m) < slices.Index(pin.Order, prev.model) ||
 				!mPref && !pPref && newer(m, prev.model)
 			if !better {
-				dropped = append(dropped, p.Name+"/"+m+": older served model")
+				reject(p.Name, m, "older", "older served model", "", "")
 				continue
 			}
 			if seen {
-				dropped = append(dropped, p.Name+"/"+prev.model+": older served model")
+				reject(p.Name, prev.model, "older", "older served model", "", "")
 			} else {
 				families = append(families, key)
 			}
 			newest[key] = pick{m, l.Family}
+		}
+		if len(families) == 0 {
+			switch {
+			case p.NoModel:
+				reject(p.Name, "", "no-model", "no model saved yet", "", "")
+				r.Skips[len(r.Skips)-1].Override = p.OverridePath
+			case len(p.Models) == 0 && len(p.ModelSkips) == 0:
+				reject(p.Name, "", "empty", "no model to route", "", "")
+			}
 		}
 		for _, k := range families {
 			m, f := newest[k].model, newest[k].family
@@ -256,12 +339,12 @@ func Options(t Task, profiles []Profile, labels func(profile, model string) (Lab
 			if price == 0 || math.IsNaN(price) {
 				price = math.Inf(1)
 			}
-			out = append(out, Option{Profile: p.Name, Model: m, Effort: Efforts[t.Tier], Class: p.Class,
+			r.Options = append(r.Options, Option{Profile: p.Name, Model: m, Effort: Efforts[t.Tier], Class: p.Class,
 				Family: f, Tier: t.Tier, Slack: Slack(p, now, m), Rank: rank,
 				QuotaUnknown: len(p.Windows) == 0, Price: price})
 		}
 	}
-	return out, dropped, nil
+	return r, nil
 }
 
 func preferred(m string, order []string) bool { return slices.Contains(order, m) }
