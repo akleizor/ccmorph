@@ -1520,12 +1520,17 @@ class PickerTTYTest(unittest.TestCase):
         # CLIProxyAPI v8.0.76-akleizor.7, sdk/auth/codex.go: the manual
         # fallback has a visit URL and a fmt.Print prompt before reading stdin.
         tool.write_text(r'''#!/bin/sh
+printf '%s\n' '[2026-12-09 09:01:02] [--------] [warn ] [codex.go:88] Browser did not open: http://localhost:1455/auth/callback?code=CANARY' >&2
+printf '%s\n' '[2026-12-09 09:01:02] [--------] [debug] [main.go:662] startup' >&2
+# stdout and stderr drain independently; wait for the observer to see
+# the last stderr line before writing the no-newline stdout prompt.
+printf '%s\n' 'Warning stream ready' >&2
+IFS= read -r observed
+[ "$observed" = warning-seen ] || exit 1
 printf 'CLIProxyAPI Ver'
 printf 'sion: 8.0.76-akleizor.7\n'
 printf '%s\n' '[2026-12-09 09:01:02] [--------] [info ] [main.go:661] startup https://hidden.invalid/?token=CANARY'
-printf '%s\n' '[2026-12-09 09:01:02] [--------] [warn ] [codex.go:88] Browser did not open: http://localhost:1455/auth/callback?code=CANARY' >&2
 printf '%s\n' 'Visit the following URL to continue authentication:' 'https://auth.example.invalid/authorize?state=fixture' 'On a remote machine, use SSH port forwarding.' 'Device instructions: confirm in your browser.'
-printf '%s\n' '[2026-12-09 09:01:02] [--------] [debug] [main.go:662] startup' >&2
 printf 'Paste the Codex '
 printf 'callback URL (or press Enter to keep waiting):'
 IFS= read -r response
@@ -1535,7 +1540,10 @@ auth=$(sed -n 's/^auth-dir: "\(.*\)"$/\1/p' "$3")
 printf '{}\n' > "$auth/codex-fixture.json"
 ''')
         tool.chmod(0o755)
-        exchange = [(b'callback URL (or press Enter to keep waiting):', b'finish\n')]
+        exchange = [
+            (b'Warning stream ready\r\n', b'warning-seen\n'),
+            (b'callback URL (or press Enter to keep waiting):', b'finish\n'),
+        ]
         rc, out, missed = run_pty('ccmorph login codex', env, exchange)
         self.assertIsNone(missed, out)
         self.assertEqual(rc, 0, out)
