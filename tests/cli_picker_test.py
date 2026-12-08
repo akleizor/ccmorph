@@ -1518,6 +1518,47 @@ class PickerTTYTest(unittest.TestCase):
                 == demo_rows, result.stderr
             assert '\t' not in result.stderr
 
+    def test_provider_login_streams_callback_prompt_and_keeps_manual_browser_instructions(self):
+        env = self.env()
+        (self.state / 'codex.conf').write_text('type=provider\nprovider=codex\n')
+        tool = self.tmp / 'bin/cliproxyapi'
+        # CLIProxyAPI v8.0.76-akleizor.7, sdk/auth/codex.go: the manual
+        # fallback has a visit URL and a fmt.Print prompt before reading stdin.
+        tool.write_text(r'''#!/bin/sh
+printf 'CLIProxyAPI Ver'
+printf 'sion: 8.0.76-akleizor.7\n'
+printf '%s\n' '[2026-12-09 09:01:02] [--------] [info ] [main.go:661] startup https://hidden.invalid/?token=CANARY'
+printf '%s\n' '[2026-12-09 09:01:02] [--------] [warn ] [codex.go:88] Browser did not open: http://localhost:1455/auth/callback?code=CANARY' >&2
+printf '%s\n' 'Visit the following URL to continue authentication:' 'https://auth.example.invalid/authorize?state=fixture' 'On a remote machine, use SSH port forwarding.' 'Device instructions: confirm in your browser.'
+printf '%s\n' '[2026-12-09 09:01:02] [--------] [debug] [main.go:662] startup' >&2
+printf 'Paste the Codex '
+printf 'callback URL (or press Enter to keep waiting):'
+IFS= read -r response
+[ "$response" = finish ] || exit 1
+[ "$LOGIN_FAIL" != 1 ] || exit 1
+auth=$(sed -n 's/^auth-dir: "\(.*\)"$/\1/p' "$3")
+printf '{}\n' > "$auth/codex-fixture.json"
+''')
+        tool.chmod(0o755)
+        exchange = [(b'callback URL (or press Enter to keep waiting):', b'finish\n')]
+        rc, out, missed = run_pty('ccmorph login codex', env, exchange)
+        self.assertIsNone(missed, out)
+        self.assertEqual(rc, 0, out)
+        for text in ('Browser did not open', 'Visit the following URL', 'SSH port forwarding',
+                     'https://auth.example.invalid/authorize?state=fixture', 'Device instructions:',
+                     'Paste the Codex callback URL'):
+            self.assertIn(text, out)
+        for text in ('CLIProxyAPI Version:', '8.0.76-akleizor.7', '[main.go:661]',
+                     '[codex.go:88]', '[main.go:662]', '2026-12-09 09:01:02', 'CANARY'):
+            self.assertNotIn(text, out)
+        cred = self.state / 'auth/codex/codex-fixture.json'
+        self.assertEqual(cred.stat().st_mode & 0o777, 0o600)
+        rc, out, missed = run_pty('ccmorph login codex', {**env, 'LOGIN_FAIL': '1'}, exchange)
+        self.assertIsNone(missed, out)
+        self.assertNotEqual(rc, 0, out)
+        self.assertEqual(cred.read_text(), '{}\n')
+        self.assertEqual(self.field('codex', 'provider'), 'codex')
+
     def test_headless_login_lists_eligible_profiles_without_running_tools(self):
         self.profile('eligible')
         (self.state / 'token.conf').write_text('type=token\ntoken=fixture-only\n')

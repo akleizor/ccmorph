@@ -1069,8 +1069,13 @@ func (l *launcher) providerLogin(name, provider string) bool {
 		return false
 	}
 	cmd := exec.Command(bin, "-"+provider+"-login", "-config", conf)
-	cmd.Stdin, cmd.Stdout, cmd.Stderr = os.Stdin, os.Stdout, os.Stderr
-	if cmd.Run() != nil {
+	stdout := &providerLoginOutput{out: os.Stdout}
+	stderr := &providerLoginOutput{out: os.Stderr}
+	cmd.Stdin, cmd.Stdout, cmd.Stderr = os.Stdin, stdout, stderr
+	err = cmd.Run()
+	stdout.flush()
+	stderr.flush()
+	if err != nil {
 		l.err(providerLabel(provider) + " login failed")
 		return false
 	}
