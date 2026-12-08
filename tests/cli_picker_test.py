@@ -1418,9 +1418,11 @@ class PickerTTYTest(unittest.TestCase):
     def test_headless_refusal_carries_no_internal_records_issue_840(self):
         """GH-840: `set <profile> model </dev/null` refused by name and then
         dumped the menu's @keep/@custom records on stderr after the refusal.
-        A no-terminal refusal is a refusal, not a menu listing: the named
-        help line ends it, and the picker's internal records never print —
-        whether or not the catalogue behind them was read."""
+        A no-terminal refusal is a refusal, not a menu listing: the picker's
+        internal records never print — whether or not the catalogue behind
+        them was read. Since #1283 the refusal ends one line later than the
+        help line, on the direct command that help line names; the records
+        stay hidden after both lines."""
         for curl in ('fail', 'ok'):  # a refused menu prints with and without rows
             with self.subTest(curl=curl):
                 env = self.env(fzf=False, curl=curl)
@@ -1435,8 +1437,12 @@ class PickerTTYTest(unittest.TestCase):
                               result.stderr, result.stderr)
                 self.assertNotIn('@keep', result.stderr, result.stderr)
                 self.assertNotIn('@custom', result.stderr, result.stderr)
-                # The refusal ends at its help line; nothing follows it.
+                # The direct form ends the refusal (#1283); nothing follows it,
+                # and the help line it spells out still stands right above it.
                 self.assertEqual(result.stderr.rstrip().splitlines()[-1],
+                                 'Use: ccmorph set demo model <model>',
+                                 result.stderr)
+                self.assertEqual(result.stderr.rstrip().splitlines()[-2],
                                  'ccmorph: selection needs a terminal or fzf; pass the value directly',
                                  result.stderr)
                 if curl == 'ok':
@@ -1481,10 +1487,15 @@ class PickerTTYTest(unittest.TestCase):
         for curl in ('ok', 'fail'):
             with self.subTest(command='set demo model, catalogue ' + curl):
                 result = headless('ccmorph set demo model', self.env(fzf=False, curl=curl))
-                last = 'ccmorph: selection needs a terminal or fzf; pass the value directly'
+                # #1283: the direct set form now follows the help line, so it
+                # ends the listing; the bare values still only ever come above
+                # the refusal, never between it and the command.
+                last = 'Use: ccmorph set demo model <model>'
                 rows = listing(result, last)
                 assert '\t' not in result.stderr, result.stderr
                 assert not [r for r in rows if r.startswith('@')], result.stderr
+                assert rows[-1] == ('ccmorph: selection needs a terminal or fzf; '
+                                    'pass the value directly'), result.stderr
                 if curl == 'ok':
                     # The catalogue's own ids are the values, whole lines (a
                     # progress line may precede them, but no row's columns).
@@ -1506,6 +1517,58 @@ class PickerTTYTest(unittest.TestCase):
             assert listing(result, 'ccmorph: selection needs a terminal; pass the value directly') \
                 == demo_rows, result.stderr
             assert '\t' not in result.stderr
+
+    def test_headless_set_model_refusal_ends_on_the_direct_form_issue_1283(self):
+        """#1283: with no terminal, `set demo model -i` ended on "pass the
+        value directly" without ever spelling the direct command out. The
+        refusal now ends on `ccmorph set demo model <model>`, with the
+        listing's own failure reason kept above it and nothing saved, with
+        and without fzf on PATH; the successful listing still shows the
+        usable ids and none of the menu's records. Esc is a leave, not a
+        refusal: it stays the picker's single Cancelled line."""
+        for fzf in (False, True):
+            for curl in ('401', 'ok'):
+                with self.subTest(fzf=fzf, curl=curl):
+                    env = self.env(fzf=fzf, curl=curl)
+                    self.profile()
+                    result = subprocess.run(
+                        ['zsh', '-fc', 'source "$1"\nccmorph set demo model -i', 'test', str(CCMORPH)],
+                        env=env, stdin=subprocess.DEVNULL, capture_output=True, text=True,
+                        timeout=HANG_TIMEOUT, start_new_session=True)
+                    self.assertNotEqual(result.returncode, 0, result.stdout + result.stderr)
+                    self.assertEqual(result.stdout, '')  # no answer was taken
+                    lines = result.stderr.rstrip().splitlines()
+                    self.assertEqual(lines[-1], 'Use: ccmorph set demo model <model>',
+                                     result.stderr)
+                    self.assertEqual(
+                        lines[-2], 'ccmorph: selection needs a terminal'
+                        + ('' if fzf else ' or fzf') + '; pass the value directly',
+                        result.stderr)
+                    if curl == '401':
+                        # The 401 and the fallback offer the finding praised
+                        # stay exactly where they were.
+                        self.assertIn("rejected the API key for 'demo' (HTTP 401)",
+                                      result.stderr, result.stderr)
+                        self.assertIn('Model list unavailable', result.stderr, result.stderr)
+                    else:
+                        self.assertIn('picker-alpha', result.stderr, result.stderr)
+                    for internal in ('@keep', '@custom'):
+                        self.assertNotIn(internal, result.stderr, result.stderr)
+                    # The refusal saves nothing: the conf stays wordless
+                    # about a model and the settings keep the seeded one.
+                    self.assertEqual(self.field('demo', 'model'), None)
+                    self.assertIn('native-model', self.native('demo').decode())
+        env = self.env(fzf=False)
+        # An earlier loop wrote the fzf stub into the shared bin; the leave
+        # must reach the numbered picker, so that copy goes away with it.
+        (self.tmp / 'bin/fzf').unlink(missing_ok=True)
+        self.profile()
+        rc, out, missed = run_pty('ccmorph set demo model -i', env,
+                                  [(b'(q to cancel):', b'\x1b')])
+        self.assertIsNone(missed, out)
+        self.assertIn('Cancelled', out)
+        self.assertNotIn('Use: ccmorph set', out)
+        self.assertIn('native-model', self.native('demo').decode())
 
     def test_set_without_slot_picks_slot_then_value(self):
         env = self.env()

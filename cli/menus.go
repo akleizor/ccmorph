@@ -393,6 +393,14 @@ func (l *launcher) valueMenu(slot, name, current, typ, base, rows string, keep b
 	menu := menuRows(slot, current, typ, base, rows, keep, true)
 	choice, rc := chooseValue(slot, "Default "+slot+" — "+name, strings.Join(menu, "\n"), "labels")
 	if rc != 0 {
+		// A leave is answered by the picker's own Cancelled line (#280). rc 2
+		// is the headless refusal: it says to pass the value directly, so the
+		// direct command follows it, spelled out, as pickRows already does for
+		// the catalogue menus (#1283) — the refusal's own last line named no
+		// command a reader could copy.
+		if rc == 2 {
+			say("Use: ccmorph set " + name + " " + slot + " <" + slot + ">")
+		}
 		return "", false, false
 	}
 	switch choice {
@@ -420,7 +428,8 @@ func (l *launcher) pickModelDefault(name string) (string, bool) {
 		return "", false
 	}
 	current := l.accountModel(name)
-	// A leave is answered by the picker's own Cancelled line (#280): no usage line here.
+	// A leave is answered by the picker's own Cancelled line (#280); the
+	// headless refusal ends on the direct set form, named in valueMenu (#1283).
 	v, _, ok := l.valueMenu("model", name, current, f["type"], f["base_url"], l.defaultRows("model", name, f["type"]), current != "")
 	return v, ok
 }
