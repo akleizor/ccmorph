@@ -151,7 +151,7 @@ func (l *launcher) getSet(verb string, args []string) int {
 	// get is the one public read of a profile, so scripts never parse its .conf;
 	// --json adds the tier map ({alias: model}) a launch resolves.
 	if verb == "get" && key == "api_key" {
-		return l.cred([]string{name})
+		return l.revealCredential("get", name)
 	}
 	if verb == "get" && (key == "base_url" || key == "--json") {
 		f, ok := l.readRaw(name)
@@ -159,7 +159,12 @@ func (l *launcher) getSet(verb string, args []string) int {
 			return 1
 		}
 		if key == "--json" {
-			out := map[string]any{"profile": name, "type": f["type"], "base_url": f["base_url"], "api_key": credOf(f)}
+			// The object carries the profile's configuration, never its
+			// credential: a key or token here is one paste away from an issue,
+			// a CI log or shell history (#1281). Deliberate reveals are
+			// `get <profile> api_key` and `cred <profile>`, both warned on
+			// stderr.
+			out := map[string]any{"profile": name, "type": f["type"], "base_url": f["base_url"]}
 			out["model"], _ = l.configStoreQ("get", name, "model")
 			out["effort"], _ = l.configStoreQ("get", name, "effort")
 			// The tier map a launch serves, through resolveTier, so a caller that

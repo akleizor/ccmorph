@@ -297,7 +297,7 @@ ccmorph config <profile>   # choose which settings to change
 ccmorph login <profile>    # sign an account or provider profile in again, or re-allow a refused key
 ccmorph rm <profile>       # remove it and its config directory
 ccmorph mv <old> <new>     # rename it
-ccmorph cred <profile>      # print its credential to stdout
+ccmorph cred <profile>      # print its credential to stdout; warns on stderr
 ```
 
 `ccmorph --help` shows everyday actions. Use `ccmorph help all` for the full
@@ -367,8 +367,12 @@ session on it. `get` reads one setting; `set` writes one:
 
 ```sh
 ccmorph get <profile> model             # or effort
-ccmorph get <profile> base_url          # or api_key (a secret); scripts never read the .conf
-ccmorph get <profile> --json            # every field above in one JSON object
+ccmorph get <profile> base_url          # scripts never read the .conf
+ccmorph get <profile> api_key           # deliberate reveal of the secret
+ccmorph cred <profile>                  # the same reveal under its own verb
+ccmorph get <profile> --json            # profile, type, base_url, model,
+                                        # effort and tiers as one JSON object:
+                                        # never the stored key or token
 ccmorph set <profile> model kimi-k3
 ccmorph set <profile> effort xhigh      # low | medium | high | xhigh | max
 ccmorph set <profile> model -i          # choose from what the endpoint serves
@@ -385,6 +389,14 @@ ccmorph get model base_url              # ... and its other fields read the same
 ccmorph get --json                      # --json may stand before or after the
                                         # profile; omitted, it is chosen the same way
 ```
+
+`get --json` is for configuration, not for sharing. It prints `profile`, `type`,
+`base_url`, `model`, `effort` and `tiers`, and never the stored key or token.
+A deliberate reveal is `ccmorph get <profile> api_key` or `ccmorph cred
+<profile>`: both write one warning line naming the profile to stderr before the
+secret goes to stdout, so `$(ccmorph cred work)` captures only the value. The
+saved `base_url` is printed verbatim and may itself contain credentials, so
+even the JSON is not a share-safe dump.
 
 `-i` — or simply omitting the value — asks instead of failing. A model id cannot
 be enumerated in advance, since a gateway's listing changes without ccmorph

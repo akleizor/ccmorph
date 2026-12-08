@@ -100,9 +100,13 @@ Know these before trusting the tool with a key.
   keychain under fresh accounts, so same-named profiles in different state
   roots do not overwrite one another. Older name-based references still use
   the keychain search list.
-- **`ccmorph cred <profile>` prints a stored credential to stdout** by design,
-  for piping into another command. Redirect them deliberately; a shell that logs
-  command output will capture the value.
+- **`ccmorph cred <profile>` and `ccmorph get <profile> api_key` print a stored
+  credential to stdout** by design, for piping into another command. Both write
+  a warning naming the profile to stderr before the value, so capturing stdout
+  still yields only the secret; redirect them deliberately, because a shell
+  that logs the terminal captures the value too. `ccmorph get <profile> --json`
+  omits the stored key or token; its saved `base_url` is printed verbatim and
+  may itself contain credentials, so it is not a share-safe dump.
 - **`local.sh` is read, never run.** ccmorph takes `NAME=value` lines from it
   and skips anything a shell would have to evaluate, naming the line on stderr.
   It still sets the environment Claude Code runs with, so read anything you

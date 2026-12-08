@@ -2663,9 +2663,11 @@ func TestReadActiveRescuesOnlyAValidSpelling(t *testing.T) {
 	}
 }
 
-// get is the one public read of a profile: every field by name, or all of
-// them as JSON, so scripts never parse the private .conf format by hand.
-func TestGetReadsEveryProfileField(t *testing.T) {
+// get is the one public read of a profile: every config field by name, or the
+// configuration as JSON, so scripts never parse the private .conf format by
+// hand. The JSON never carries the stored credential (#1281): the key is
+// revealed deliberately through `get <profile> api_key` or `cred <profile>`.
+func TestGetReadsProfileFieldsAndOmitsCredentialFromJSON(t *testing.T) {
 	name := "gw"
 	l := storeTestLauncher(t, name, "type=apikey\nbase_url=https://gw.test\napi_key=k-plain-123\nmodel=m-first", "{\"env\":{}}\n")
 	get := func(key string) string {
@@ -2685,7 +2687,13 @@ func TestGetReadsEveryProfileField(t *testing.T) {
 	if err := json.Unmarshal([]byte(get("--json")), &all); err != nil {
 		t.Fatal(err)
 	}
-	if all["base_url"] != "https://gw.test" || all["api_key"] != "k-plain-123" || all["model"] != "m-first" || all["type"] != "apikey" {
+	if _, has := all["api_key"]; has {
+		t.Errorf("get --json carried the stored credential: %v", all)
+	}
+	if _, has := all["token"]; has {
+		t.Errorf("get --json carried a token field: %v", all)
+	}
+	if all["base_url"] != "https://gw.test" || all["model"] != "m-first" || all["type"] != "apikey" {
 		t.Errorf("get --json: %v", all)
 	}
 	if tiers, ok := all["tiers"].(map[string]any); !ok || len(tiers) != 0 {

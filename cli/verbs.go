@@ -433,6 +433,15 @@ func (l *launcher) cred(args []string) int {
 	if !l.judgeProfile(name, "cred") {
 		return 1
 	}
+	return l.revealCredential("cred", name)
+}
+
+// revealCredential is the one path a stored secret reaches stdout: resolved,
+// refused when empty, warned about on stderr, then printed. verb names the
+// command the person typed, so the warning says which read is revealing it
+// (cred, or get reading the api_key field). The warning is on stderr so
+// command substitution still captures only the value.
+func (l *launcher) revealCredential(verb, name string) int {
 	f, ok := l.readRaw(name)
 	if !ok {
 		return 1
@@ -443,6 +452,9 @@ func (l *launcher) cred(args []string) int {
 		l.err("sign in again: ccmorph login " + name)
 		return 1
 	}
+	// At the moment of use, say what leaves the screen: the issue's reader
+	// took `get --json` for a config dump and pasted the key with it.
+	say(fmt.Sprintf("%s: printing a secret for '%s' — do not share or log stdout", verb, name))
 	// One line, whatever stdout is: the secret and exactly one newline. The
 	// bare value with no newline welded itself to the next thing printed —
 	// a shell prompt, another tool's output (GH-971) — and a terminal already

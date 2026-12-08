@@ -510,18 +510,32 @@ class PickerTTYTest(unittest.TestCase):
         ids = [line.split('\t')[0] for line in rows]
         self.assertEqual(ids, ['gw', 'tok'])  # keyless 'work' is not offered
         self.assertIn('CRED=picker-canary-key RC=0', out)
+        # The picker's reveal warns for the selected profile, once, and
+        # the warning stays out of the value command substitution captured.
+        warning = ("cred: printing a secret for 'gw' — "
+                   'do not share or log stdout')
+        self.assertEqual(out.count(warning), 1, out)
+        self.assertLess(out.index(warning),
+                        out.index('CRED=picker-canary-key RC=0'), out)
 
     def test_cred_ends_the_secret_with_one_newline_on_a_terminal_issue_971(self):
         """GH-971: cred printed the secret with no trailing newline, so the
         value welded onto the shell prompt or whatever printed next. The
         secret is a line of its own on a terminal too — exactly one CRLF
-        from the terminal driver, never two, and never none."""
+        from the terminal driver, never two, and never none. The one warning for
+        the reveal is the line before it, under both spellings."""
         env = self.env(fzf=False)
         self.seed_cred_profiles()
-        rc, out, missed = run_pty('ccmorph cred gw', env)
-        self.assertIsNone(missed, out)
-        self.assertEqual(rc, 0, out)
-        self.assertEqual(out, 'picker-canary-key\r\n')
+        for command, verb in (('ccmorph cred gw', 'cred'),
+                              ('ccmorph get gw api_key', 'get')):
+            with self.subTest(command=command):
+                rc, out, missed = run_pty(command, env)
+                self.assertIsNone(missed, out)
+                self.assertEqual(rc, 0, out)
+                self.assertEqual(out,
+                                 f"{verb}: printing a secret for 'gw' — "
+                                 'do not share or log stdout\r\n'
+                                 'picker-canary-key\r\n')
 
     def test_the_credential_picker_names_the_way_to_add_a_credential_when_none_qualifies(self):
         # GH-790: filtering must not leave a person facing an empty menu, and

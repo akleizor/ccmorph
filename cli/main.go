@@ -939,7 +939,7 @@ func (l *launcher) usageAt(topic string, width int) int {
 			help(usageLine("price"), "Read cached model list prices")
 			help(usageLine("check"), "Ask one model one token: does it answer now?")
 			help(usageLine("router"), "Spread subagents across profiles; off by default")
-			help(usageLine("get"), "Read one profile field, or all as JSON")
+			help(usageLine("get"), "Read one profile field, or JSON without the stored key or token")
 			help(usageLine("set"), "Save a default; omit value to choose")
 			help(usageLine("login"), "Sign in again: a Claude account in its browser, a provider account in its own, or re-allow a refused API key")
 			help(usageLine("mv"), "Rename a profile")
@@ -1147,10 +1147,16 @@ Omit the profile to check the default. Does not repair or launch a session.`},
 Omit the profile or the setting to choose it in a picker.
 The value is printed to stdout; name both in scripts.
 Effort: ` + strings.Join(profile.Efforts, ", ") + `. Available models come from the profile.
-base_url prints the endpoint; api_key prints the key or token (a secret,
-the same as ccmorph cred). --json prints every field in one object; it may
-stand before or after the profile, and with the profile omitted it is
+base_url prints the endpoint; api_key prints the key or token (a secret).
+--json prints one object with profile, type, base_url, model, effort and
+tiers; it never carries the stored key or token.
+It may stand before or after the profile, and with the profile omitted it is
 chosen the same way as above.
+A deliberate reveal of the credential: ccmorph get <profile> api_key, or
+ccmorph cred <profile>. Both warn on stderr naming the profile before the
+secret goes to stdout, so a command substitution captures only the value.
+A stored base_url is printed verbatim and may itself carry credentials:
+treat --json as configuration, not as safe to share.
 With the profile omitted, a leading model or effort names the setting and
 the profile is chosen: with one profile it is the answer, with more its
 picker opens. A profile named model or effort stays reachable by naming
@@ -1190,6 +1196,8 @@ This command does not work from an unrelated terminal.`},
 It prints the profile the session runs on. The status line names the same
 profile without a command, and a hop changes both.`},
 	"cred": {"ccmorph cred [profile]", `Print the stored API key or token to stdout. This reveals a secret.
+A warning naming the profile goes to stderr before the value, so a script
+that captures stdout holds only the secret.
 Only profiles with a stored key or token are offered. Name one in scripts.`},
 	"update": {"ccmorph update [ref]", `Download the latest release and run its installer, which updates this install
 in place. A branch or tag may be named instead (ccmorph update main), but that
