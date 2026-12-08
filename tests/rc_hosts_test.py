@@ -2544,6 +2544,8 @@ def test_a_parked_session_remembered_lost_is_held_back_by_both_paths(tmp_path, m
     assert len(posts) == m.REWAKE_TRIES
     lines.clear()
     tick()                                           # the cap cycle: parked, named once
+    state = m.Clock()
+    state.last_recover = clock[0] - m.RECOVER_EVERY
     tick(m.RECOVER_EVERY)                            # and silent from there on
     assert len(posts) == m.REWAKE_TRIES              # the other path POSTed at a parked session
     assert sum("parked" in line for line in lines) == 1
@@ -2592,7 +2594,8 @@ def test_a_park_does_not_carry_across_a_new_unarchive(tmp_path, monkeypatch):
     assert "cse_01DEAD" not in parked
 
 
-def test_the_issue_974_loop_ends_through_cycle_at_the_real_cadence(tmp_path, monkeypatch):
+@pytest.mark.parametrize("scenario", ["steady", "ghost", "ghost-unreadable", "restart", "both", "write-retry"])
+def test_the_issue_974_loop_ends_through_cycle_at_the_real_cadence(tmp_path, monkeypatch, scenario):
     """#974 as the supervisor ran it: every RECOVER_EVERY tick finds the session
     processless and the server answers each hand-back with 200 and never starts
     it. Four hours of ticks must yield exactly REWAKE_TRIES hand-backs (no closer
@@ -2624,7 +2627,19 @@ def test_the_issue_974_loop_ends_through_cycle_at_the_real_cadence(tmp_path, mon
     monkeypatch.setattr(m, "restart_logged_out", lambda *a: None)
     monkeypatch.setattr(m, "time", _ScriptedTime(m.time, clock, m.time.sleep))
     monkeypatch.setattr(m, "IDLE_CHECK", float("inf"))
+    _ps_table(monkeypatch, m, "/bin/ps")
+    ghost = scenario in {"ghost", "ghost-unreadable", "both"}
+    restart = scenario in {"restart", "both", "write-retry"}
+    if scenario == "write-retry":
+        # An unreadable old record and an unwritable destination must not stop recovery.
+        folder = tmp_path / "state" / "profiles" / ".rc-bridge"
+        folder.mkdir(parents=True)
+        record = folder / "hand-back.json"
+        record.write_text("not JSON")
     state = m.Clock()
+    if scenario == "write-retry":
+        record.unlink()
+        record.mkdir()                         # atomic replacement of a directory fails
     state.last_recover = clock[0] - m.RECOVER_EVERY
     hosts = {str(repo): SimpleNamespace(folder=str(repo), proc=True, started=0)}
 
@@ -2632,14 +2647,30 @@ def test_the_issue_974_loop_ends_through_cycle_at_the_real_cadence(tmp_path, mon
         m.cycle(hosts, [str(repo)], clock[0], state)
         clock[0] += m.RECOVER_EVERY
 
-    for _ in range(int(4 * 3600 / m.RECOVER_EVERY)):   # four hours of supervisor ticks
+    for i in range(int(4 * 3600 / m.RECOVER_EVERY)):   # four hours of supervisor ticks
+        if ghost:
+            row["connection_status"] = "connected" if i % 2 else "disconnected"
+            row["worker_status"] = "running" if i % 2 else "idle"
+            if scenario == "ghost-unreadable":
+                _ps_table(monkeypatch, m, "/bin/ps", code=i % 2)
+        if scenario == "write-retry" and i == 3:
+            record.rmdir()                     # retry the dirty write, without another POST
+        if restart and i in (5, 4 * m.REWAKE_AFTER // m.RECOVER_EVERY):
+            m.BUSY.write_text(json.dumps({sid: "lost"}))
+            state = m.Clock()                       # same disk, no recovery memory
+            state.last_recover = clock[0] - m.RECOVER_EVERY
         tick()
     assert len(posts) == m.REWAKE_TRIES               # a fixed number, not one every 10 min...
     assert all(b - a >= m.REWAKE_AFTER for a, b in zip(posts, posts[1:]))
     named = [line for line in lines if sid in line]
     assert len(named) == m.REWAKE_TRIES + 1           # ...each hand-back, then one park line
     assert all("handed back" in line for line in named[:-1])
-    assert "parked" in named[-1]                      # why it stopped, said once
+    assert f"still had no process after {m.REWAKE_TRIES} hand-backs; parked" in named[-1]
+    if scenario == "write-retry":
+        assert sum("cannot save" in line for line in lines) == 1
+        assert sum("cannot read" in line for line in lines) == 1
+        assert not list(folder.glob("hand-back.json.*.tmp"))
+    row["connection_status"] = "disconnected"
     row["user_message_count"] = 5                     # its owner messages it on the phone
     woke_at = clock[0]
     tick()
@@ -2649,6 +2680,22 @@ def test_the_issue_974_loop_ends_through_cycle_at_the_real_cadence(tmp_path, mon
     assert len(posts) == m.REWAKE_TRIES + 1           # then the ordinary 10-minute spacing
     tick()
     assert len(posts) == m.REWAKE_TRIES + 2
+    if scenario == "both":
+        row["connection_status"] = "connected"
+        _ps_table(monkeypatch, m, f"/x/claude --session-id {sid} --sdk-url wss://x")
+        tick()
+        _ps_table(monkeypatch, m, "/bin/ps")
+        row["connection_status"] = "disconnected"
+        before = len(posts)
+        for _ in range(4 * m.REWAKE_AFTER // m.RECOVER_EVERY):
+            tick()
+        assert len(posts) == before + m.REWAKE_TRIES  # a real start restores the whole budget
+        assert sum("parked" in line for line in lines) == 2
+        state = m.Clock()
+        state.last_recover = clock[0] - m.RECOVER_EVERY
+        row["external_metadata"]["unarchived_epoch"] = 1
+        tick()
+        assert len(posts) == before + m.REWAKE_TRIES + 1  # new unarchive, even after restart
 
 
 def test_an_idle_session_parks_and_wakes_only_on_input(tmp_path, monkeypatch):

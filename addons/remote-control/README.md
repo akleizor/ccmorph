@@ -71,8 +71,9 @@ so it carries on without being opened on the phone. Any active phone
 session left without a process (unarchived, exited while idle, crashed) is handed
 back to its folder's host within ~20s, so a message never waits on a dead session; one the
 server answers three times without ever starting it is parked until its next message (or
-until it is opened) instead of being handed back every ten minutes, and the supervisor
-keeps that count in memory, so a restart starts it over. An idle session with no
+until it is opened and starts) instead of being handed back every ten minutes. The retry
+count and this park survive a supervisor restart; a server connection report without a
+local child does not reset the count. An idle session with no
 event for `park_hours` (default 6, `park_hours=0` keeps every process) is parked: its process ends to free
 memory, and its next message wakes it within ~20s. An archived session's kept worktree is removed
 after `idle_days` (unarchiving still resumes it), and the session itself is deleted
