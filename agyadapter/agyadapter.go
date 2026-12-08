@@ -4,13 +4,15 @@
 //
 // One HTTP request is one agy turn: the request's system prompt and messages
 // become the turn's prompt, which rides stdin as one stream-json record rather
-// than argv, and agy's terminal result becomes an Anthropic message. Tools run
-// inside agy; a client's tool_use blocks are described to agy as text rather
-// than executed by the caller, which is the one documented difference from a
-// real Anthropic endpoint.
+// than argv, and agy's answer becomes an Anthropic message. A streaming client
+// reads agy's own deltas as they are written; its terminal result closes the
+// stream with the turn's usage. Tools run inside agy; a client's tool_use
+// blocks are described to agy as text rather than executed by the caller, which
+// is the one documented difference from a real Anthropic endpoint.
 package agyadapter
 
 import (
+	"bufio"
 	"bytes"
 	"context"
 	"crypto/rand"
@@ -139,14 +141,22 @@ func (s *Server) messages(w http.ResponseWriter, r *http.Request) {
 	}
 	ctx, cancel := context.WithTimeout(r.Context(), turnTimeout)
 	defer cancel()
-	res, err := runAgy(ctx, s.Agy, req.Model, prompt)
-	if err != nil {
-		writeError(w, http.StatusBadGateway, "api_error", err.Error())
-		return
-	}
 	id := "msg_" + randHex()
 	if req.Stream {
-		writeStream(w, id, req.Model, res)
+		// One event stream written as agy emits the answer: the phone shows the
+		// turn being written rather than a spinner until it ends.
+		turn := newStreamTurn(w, id, req.Model)
+		res, err := runAgy(ctx, s.Agy, req.Model, prompt, turn.delta)
+		if err != nil {
+			turn.fail(err)
+			return
+		}
+		turn.done(res)
+		return
+	}
+	res, err := runAgy(ctx, s.Agy, req.Model, prompt, nil)
+	if err != nil {
+		writeError(w, http.StatusBadGateway, "api_error", err.Error())
 		return
 	}
 	writeJSON(w, http.StatusOK, anthropicMessage(id, req.Model, res))
@@ -239,18 +249,24 @@ type streamMessage struct {
 type streamEvent struct {
 	Event  string          `json:"event"`
 	Result json.RawMessage `json:"result"`
+	// A step_update carries its payload under its own key, not `result`: that is
+	// where a turn's answer arrives while it is being written.
+	Step json.RawMessage `json:"step_update"`
 }
 
-// parseStreamResult reads the terminal result event out of agy's stream-json
-// output. A line that is not a JSON event is skipped: a diagnostic beside the
-// stream does not carry the answer, and only the result event does.
-func parseStreamResult(out []byte) (Result, error) {
+// readAgyStream reads agy's event stream as it arrives. Each agent_response
+// delta is handed to onDelta the moment agy emits it, so a client sees the
+// answer being written instead of waiting out the whole turn; the terminal
+// result event carries the turn's usage and its final words.
+func readAgyStream(r io.Reader, onDelta func(string)) (Result, bool, error) {
 	var (
 		res   Result
 		found bool
 	)
-	for _, line := range bytes.Split(out, []byte("\n")) {
-		line = bytes.TrimSpace(line)
+	sc := bufio.NewScanner(r)
+	sc.Buffer(make([]byte, 0, 64*1024), 4<<20)
+	for sc.Scan() {
+		line := bytes.TrimSpace(sc.Bytes())
 		if len(line) == 0 || line[0] != '{' {
 			continue
 		}
@@ -258,26 +274,37 @@ func parseStreamResult(out []byte) (Result, error) {
 		if err := json.Unmarshal(line, &ev); err != nil {
 			continue
 		}
-		if ev.Event != "result" {
-			continue
+		switch ev.Event {
+		case "step_update":
+			if onDelta == nil {
+				continue
+			}
+			var step struct {
+				TextDelta string `json:"text_delta"`
+			}
+			if json.Unmarshal(ev.Step, &step) == nil && step.TextDelta != "" {
+				onDelta(step.TextDelta)
+			}
+		case "result":
+			if err := json.Unmarshal(ev.Result, &res); err != nil {
+				return Result{}, false, fmt.Errorf("agy result event is not an object: %w", err)
+			}
+			found = true
 		}
-		if err := json.Unmarshal(ev.Result, &res); err != nil {
-			return Result{}, fmt.Errorf("agy result event is not an object: %w", err)
-		}
-		found = true
 	}
-	if !found {
-		return Result{}, errors.New("agy stream carried no result event")
+	if err := sc.Err(); err != nil {
+		return res, found, fmt.Errorf("read agy's stream: %w", err)
 	}
-	return res, nil
+	return res, found, nil
 }
 
 // runAgy is one non-interactive turn. The prompt travels on stdin as one
 // stream-json record: argv is visible in the process table to every local user
-// for the whole turn, so conversation content never goes there. A non-zero exit
-// or a result that is not SUCCESS carries agy's own words: the caller sees the
-// same refusal the CLI printed, never a bare status code.
-func runAgy(ctx context.Context, agy, model, prompt string) (Result, error) {
+// for the whole turn, so conversation content never goes there. onDelta, when
+// set, receives agy's answer as it is written; a non-zero exit or a result that
+// is not SUCCESS carries agy's own words: the caller sees the same refusal the
+// CLI printed, never a bare status code.
+func runAgy(ctx context.Context, agy, model, prompt string, onDelta func(string)) (Result, error) {
 	input, err := json.Marshal(map[string]any{
 		"event":   "user",
 		"message": streamMessage{Role: "user", Content: prompt},
@@ -302,20 +329,30 @@ func runAgy(ctx context.Context, agy, model, prompt string) (Result, error) {
 	cmd.Stdin = bytes.NewReader(append(input, '\n'))
 	var stderr bytes.Buffer
 	cmd.Stderr = &stderr
-	out, err := cmd.Output()
-	res, parseErr := parseStreamResult(out)
+	stdout, err := cmd.StdoutPipe()
 	if err != nil {
+		return Result{}, fmt.Errorf("read agy's stream: %w", err)
+	}
+	if err := cmd.Start(); err != nil {
+		return Result{}, fmt.Errorf("start agy: %w", err)
+	}
+	res, found, readErr := readAgyStream(stdout, onDelta)
+	waitErr := cmd.Wait()
+	if readErr != nil {
+		return res, readErr
+	}
+	if waitErr != nil {
 		msg := strings.TrimSpace(stderr.String())
 		if msg == "" {
 			msg = strings.TrimSpace(res.Error)
 		}
 		if msg == "" {
-			msg = err.Error()
+			msg = waitErr.Error()
 		}
 		return Result{}, errors.New(msg)
 	}
-	if parseErr != nil {
-		return Result{}, parseErr
+	if !found {
+		return Result{}, errors.New("agy stream carried no result event")
 	}
 	if res.Status != "SUCCESS" {
 		if res.Error != "" {
@@ -342,33 +379,81 @@ func anthropicMessage(id, model string, res Result) map[string]any {
 	}
 }
 
-// writeStream emits the Anthropic event sequence for a turn agy already
-// completed: this adapter runs agy non-interactively, so the text arrives in
-// one piece and the events exist so streaming clients read a normal answer.
-func writeStream(w http.ResponseWriter, id, model string, res Result) {
-	w.Header().Set("Content-Type", "text/event-stream")
-	w.Header().Set("Cache-Control", "no-cache")
-	w.WriteHeader(http.StatusOK)
+// streamTurn writes one Anthropic event stream as agy produces the turn. Its
+// headers go out with the first delta, so a turn that fails before writing
+// anything still answers as a normal JSON error.
+type streamTurn struct {
+	w     http.ResponseWriter
+	flush http.Flusher
+	id    string
+	model string
+	open  bool
+	wrote bool
+}
+
+func newStreamTurn(w http.ResponseWriter, id, model string) *streamTurn {
 	flush, _ := w.(http.Flusher)
-	send := func(event string, payload any) {
-		data, _ := json.Marshal(payload)
-		fmt.Fprintf(w, "event: %s\ndata: %s\n\n", event, data)
-		if flush != nil {
-			flush.Flush()
-		}
+	return &streamTurn{w: w, flush: flush, id: id, model: model}
+}
+
+func (s *streamTurn) send(event string, payload any) {
+	data, _ := json.Marshal(payload)
+	fmt.Fprintf(s.w, "event: %s\ndata: %s\n\n", event, data)
+	if s.flush != nil {
+		s.flush.Flush()
 	}
-	send("message_start", map[string]any{"type": "message_start", "message": map[string]any{
-		"id": id, "type": "message", "role": "assistant", "model": model, "content": []any{},
-		"stop_reason": nil, "usage": map[string]int{"input_tokens": res.Usage.InputTokens, "output_tokens": 0},
+}
+
+func (s *streamTurn) begin() {
+	if s.open {
+		return
+	}
+	s.open = true
+	s.w.Header().Set("Content-Type", "text/event-stream")
+	s.w.Header().Set("Cache-Control", "no-cache")
+	s.w.WriteHeader(http.StatusOK)
+	s.send("message_start", map[string]any{"type": "message_start", "message": map[string]any{
+		"id": s.id, "type": "message", "role": "assistant", "model": s.model, "content": []any{},
+		"stop_reason": nil, "usage": map[string]int{"input_tokens": 0, "output_tokens": 0},
 	}})
-	send("content_block_start", map[string]any{"type": "content_block_start", "index": 0,
+	s.send("content_block_start", map[string]any{"type": "content_block_start", "index": 0,
 		"content_block": map[string]any{"type": "text", "text": ""}})
-	send("content_block_delta", map[string]any{"type": "content_block_delta", "index": 0,
-		"delta": map[string]any{"type": "text_delta", "text": res.Response}})
-	send("content_block_stop", map[string]any{"type": "content_block_stop", "index": 0})
-	send("message_delta", map[string]any{"type": "message_delta",
-		"delta": map[string]any{"stop_reason": "end_turn"}, "usage": map[string]int{"output_tokens": res.Usage.OutputTokens}})
-	send("message_stop", map[string]any{"type": "message_stop"})
+}
+
+func (s *streamTurn) delta(text string) {
+	if text == "" {
+		return
+	}
+	s.begin()
+	s.wrote = true
+	s.send("content_block_delta", map[string]any{"type": "content_block_delta", "index": 0,
+		"delta": map[string]any{"type": "text_delta", "text": text}})
+}
+
+func (s *streamTurn) done(res Result) {
+	s.begin()
+	// A turn that emitted no delta events carries its answer only in the
+	// terminal result: write it now rather than close an empty block.
+	if !s.wrote && res.Response != "" {
+		s.delta(res.Response)
+	}
+	s.send("content_block_stop", map[string]any{"type": "content_block_stop", "index": 0})
+	s.send("message_delta", map[string]any{"type": "message_delta",
+		"delta": map[string]any{"stop_reason": "end_turn"},
+		"usage": map[string]int{"input_tokens": res.Usage.InputTokens, "output_tokens": res.Usage.OutputTokens}})
+	s.send("message_stop", map[string]any{"type": "message_stop"})
+}
+
+// fail ends the stream with the Anthropic error event when it had begun, and
+// answers a plain 502 before that: a client reading events never mistakes a
+// broken turn for an empty answer.
+func (s *streamTurn) fail(err error) {
+	if !s.open {
+		writeError(s.w, http.StatusBadGateway, "api_error", err.Error())
+		return
+	}
+	s.send("error", map[string]any{"type": "error",
+		"error": map[string]string{"type": "api_error", "message": err.Error()}})
 }
 
 func writeJSON(w http.ResponseWriter, status int, v any) {
