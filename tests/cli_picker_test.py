@@ -50,7 +50,15 @@ MODELS = json.dumps({'data': [{'id': m, 'owned_by': 'fake'} for m in
 # own words, so the listing path meets a refused key without a network.
 FAKE_CURL = '''#!/bin/sh
 printf '%s\\n' "$*" >> "$CURL_LOG"
-[ "${1-}" = -K ] && cat >> "$CURL_LOG"
+conf=
+for arg in "$@"; do [ "$arg" = -K ] && conf=$(cat); done
+[ -n "$conf" ] && printf '%s\\n' "$conf" >> "$CURL_LOG"
+for arg in "$@"; do
+  if [ "$arg" = --globoff ]; then
+    printf '{"object":"list","data":[]}\\n__CCMORPH_STATUS__200\\n'
+    exit 0
+  fi
+done
 for arg in "$@"; do
   if [ "$arg" = -w ]; then printf 200; exit 0; fi
 done
@@ -849,6 +857,9 @@ class PickerTTYTest(unittest.TestCase):
         log = (self.tmp / 'fzf.log').read_text()
         self.assertIn('--prompt Default model — demo>', log)
         self.assertIn('picker-beta', log)  # the endpoint's own listing reached the picker
+        # A defaults-only edit asks no credential, so no replacement key check
+        # (the wizard's --globoff mark) may reach the endpoint.
+        self.assertNotIn('--globoff', (self.tmp / 'curl.log').read_text())
         self.assertEqual(self.field('demo', 'model'), 'picker-beta')
         self.assertEqual(self.field('demo', 'effort'), 'xhigh')
         self.assertEqual(self.native(), before)
@@ -886,29 +897,76 @@ class PickerTTYTest(unittest.TestCase):
         env = self.env(fzf=True)
         self.profile()
         self.spec('=CANCEL')
+        # A curl wrapper for the Connection section: the two key checks answer
+        # the real status marker (401 then 200 by the candidate on stdin) and
+        # log argv and stdin separately, while every other request — model
+        # discovery, the next picker's listing — is the fixture's own curl.
+        original = self.tmp / 'bin' / 'curl'
+        (self.tmp / 'bin' / 'curl.orig').write_text(original.read_text())
+        (self.tmp / 'bin' / 'curl.orig').chmod(0o755)
+        stdin_log = self.tmp / 'curl.stdin.log'
+        stdin_log.write_text('')
+        original.write_text(
+            '#!/bin/sh\n'
+            'for a in "$@"; do\n'
+            '  if [ "$a" = --globoff ]; then\n'
+            '    conf=$(cat)\n'
+            '    printf \'%s\\n\' "$*" >> "$CURL_LOG"\n'
+            '    printf \'%s\\n\' "$conf" >> "' + str(stdin_log) + '"\n'
+            '    case "$conf" in\n'
+            '      *refused-key*) printf \'{"object":"list","data":[]}\\n__CCMORPH_STATUS__401\\n\' ;;\n'
+            '      *) printf \'{"object":"list","data":[]}\\n__CCMORPH_STATUS__200\\n\' ;;\n'
+            '    esac\n'
+            '    exit 0\n'
+            '  fi\n'
+            'done\n'
+            'exec "' + str(self.tmp / 'bin' / 'curl.orig') + '" "$@"\n')
+        original.chmod(0o755)
         rc, out, missed = run_pty('ccmorph config demo', env, [
             (b'Settings', b'\x1b[B\r'),
             (b'Endpoint [https://old.example]', b'https://new.example\n'),
-            (b'Credential (hidden; Enter keeps current):', b'new-secret\n'),
+            (b'Credential (hidden; Enter keeps current):', b'refused-key\n'),
+            (b'API key refused; paste it again (hidden; Enter cancels):', b'accepted-key\n'),
         ])
         self.assertIsNone(missed, out)
         self.assertEqual(rc, 0, out)
+        self.assertIn('https://new.example rejected the API key (HTTP 401) — paste it again', out)
+        self.assertIn('https://new.example accepted the API key (HTTP 200)', out)
         self.assertNotIn('Default model:', out)
-        self.assertNotIn('new-secret', out)
-        self.assertEqual((self.tmp / 'curl.log').read_text(), '')
+        self.assertNotIn('refused-key', out)
+        self.assertNotIn('accepted-key', out)
         self.assertFalse((self.tmp / 'fzf.log').exists())
+        # Exactly the two replacement listing requests, both on the new
+        # endpoint, each carrying its own candidate on curl stdin and none on
+        # argv; no old endpoint or key is asked.
+        log = (self.tmp / 'curl.log').read_text()
+        self.assertEqual(len(log.splitlines()), 2, log)
+        self.assertTrue(all('--globoff' in line for line in log.splitlines()), log)
+        asks = stdin_log.read_text()
+        self.assertEqual(asks.count('url = "https://new.example/v1/models?limit=1000"'), 2, asks)
+        self.assertEqual(asks.count('x-api-key: refused-key'), 1, asks)
+        self.assertEqual(asks.count('x-api-key: accepted-key'), 1, asks)
+        self.assertNotIn('old.example', asks)
+        self.assertNotIn('old-secret', asks)
+        self.assertNotIn('refused-key', log)
+        self.assertNotIn('accepted-key', log)
         self.assertEqual(self.field('demo', 'model'), 'native-model')
         self.assertEqual(self.field('demo', 'effort'), 'low')
         self.assertEqual(self.field('demo', 'base_url'), 'https://new.example')
-        self.assertEqual(self.field('demo', 'api_key'), 'new-secret')
+        self.assertEqual(self.field('demo', 'api_key'), 'accepted-key')
 
+        # The next picker's own listing proves the saved connection: clear the
+        # request records first, then the defaults edit must reach the new
+        # endpoint with the accepted key and nothing of the old pair.
+        (self.tmp / 'curl.log').write_text('')
+        stdin_log.write_text('')
         self.spec('Default model=picker-beta', 'Default effort=high')
         rc, out, missed = run_pty('ccmorph config demo', env, [(b'Settings', b'\r'), (b'Default effort', b'\x1b[B' * 2 + b'\r')])
         self.assertIsNone(missed, out)
         self.assertEqual(rc, 0, out)
         log = (self.tmp / 'curl.log').read_text()
         self.assertIn('https://new.example/v1/models?limit=1000', log)
-        self.assertIn('x-api-key: new-secret', log)
+        self.assertIn('x-api-key: accepted-key', log)
         self.assertNotIn('old.example', log)
         self.assertNotIn('old-secret', log)
         self.assertEqual(self.field('demo', 'model'), 'picker-beta')
