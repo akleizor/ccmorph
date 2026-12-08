@@ -136,6 +136,11 @@ ccmorph quota [<profile>] [--json] # every profile's plan usage, spend and API b
 ccmorph router on                  # spread subagents across your profiles (off by default)
 ```
 
+The router routes the models a profile has: a gateway whose endpoint has no
+known model yet has nothing to route, so give it one with
+`ccmorph set <profile> model -i` — `ccmorph router status` names every profile
+still waiting for a saved model and prints that command beside it.
+
 To switch a running session, type in the Claude Code prompt:
 
 ```

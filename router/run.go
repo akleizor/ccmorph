@@ -318,6 +318,9 @@ func Dispatch(ctx context.Context, r Request, cwd string) Outcome {
 				// the one step that could change the answer (#1282). A retry
 				// after a failed worker keeps the next-profile words below.
 				o.Err = strings.Join(noFitLines(d), "\n")
+				if nx := nextStep(d); nx != "" {
+					o.Err += "\nNext: " + nx
+				}
 				o.Status = 1
 				break
 			}

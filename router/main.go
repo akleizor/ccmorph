@@ -42,11 +42,13 @@ the deadline. With --dry-run it prints the pick it would make: no worker
 runs, no route is reserved, and report counts nothing for the preview.
 
   --kind K      writing, search, x, mechanical, code, design, image_gen or vision; with --tier it skips classification
-  --tier T      small, mid or top; the effort follows the tier
+  --tier T      small, mid or top: the effort a task needs (low, medium or
+                high); the effort follows the tier
   --profile P   route only on profile P, never another
   --model M     route only on served model M, never another
-  --family F    restrict the shortlist to models of family F; when none
-                qualifies dispatch fails naming F, --dry-run exits 3; refused
+  --family F    restrict the shortlist to models of family F — a family is a
+                model line like claude, gpt or gemini; when none qualifies
+                dispatch fails naming F, --dry-run exits 3; refused
                 when --profile and --model are both named
   --no-decider  never ask the decider: kind and tier come from the keyword
                 rules, an unlabeled model is labeled by its name, and the
@@ -253,11 +255,13 @@ func statusDecision(w io.Writer, c Config, ps []Profile, now float64) {
 	// #1282: a preview that picks less than everything says which profiles it
 	// left out and why, from the selector's own rejections — the eligibility
 	// decision, not a second one. A profile that lost the sort is not skipped.
+	// A profile with nothing saved gets the command that changes that, unless
+	// the tier's model list would still block whatever it saves.
 	served := map[string]bool{}
 	for _, o := range route.Options {
 		served[o.Profile] = true
 	}
-	for _, line := range skipReport(route.Skips, task, served) {
+	for _, line := range skipReport(route.Skips, task, served, pin.Only == nil) {
 		fmt.Fprintln(w, "  skipped: "+line)
 	}
 }
@@ -267,8 +271,10 @@ func statusDecision(w io.Writer, c Config, ps []Profile, now float64) {
 // eligibility decision in plain words (#1282). served names the profiles that
 // did get an option, so a profile that merely lost the sort stays out; a miss
 // passes none, and every skipped profile is named however many model drops
-// the task carried.
-func skipReport(skips []Skip, task Task, served map[string]bool) []string {
+// the task carried. withFix endows a profile with nothing saved at all with
+// the command that saves one; a refusal renders its step separately, as one
+// Next line for the whole answer.
+func skipReport(skips []Skip, task Task, served map[string]bool, withFix bool) []string {
 	byName := map[string][]Skip{}
 	var names []string
 	for _, s := range skips {
@@ -282,7 +288,7 @@ func skipReport(skips []Skip, task Task, served map[string]bool) []string {
 	}
 	var out []string
 	for _, n := range names {
-		out = append(out, n+" — "+skipPhrase(n, byName[n], task))
+		out = append(out, n+" — "+skipPhrase(n, byName[n], task, withFix))
 	}
 	return out
 }
@@ -290,7 +296,7 @@ func skipReport(skips []Skip, task Task, served map[string]bool) []string {
 // skipPhrase states one skipped profile's reason, picking the one that
 // actually left the profile with nothing: a whole-profile skip outranks every
 // model line, and a caller's own pin outranks a tier the models miss.
-func skipPhrase(name string, sks []Skip, task Task) string {
+func skipPhrase(name string, sks []Skip, task Task, withFix bool) string {
 	first := func(kinds ...string) *Skip {
 		for i, s := range sks {
 			if slices.Contains(kinds, s.Kind) {
@@ -308,10 +314,16 @@ func skipPhrase(name string, sks []Skip, task Task) string {
 	if s := first("unavailable"); s != nil {
 		return "in a backoff after a recent failure"
 	}
+	if s := first("pin-profile"); s != nil {
+		return "not the profile named by --profile " + s.Want
+	}
 	if s := first("no-model"); s != nil {
 		if s.Override != "" {
 			return "no model saved yet, and MODEL_WINDOW_PROFILE_CONF=" + s.Override +
 				" stands in for this profile's own settings: add a model there"
+		}
+		if withFix {
+			return "no model saved yet: ccmorph set " + name + " model -i"
 		}
 		return "no model saved yet"
 	}
@@ -384,13 +396,151 @@ func skipPhrase(name string, sks []Skip, task Task) string {
 // noFitLines is the human answer when nothing serves the task: the causes
 // first, then every skipped profile with the reason the selector really used
 // (#1282). It renders the decision the selector recorded and decides nothing
-// of its own; the caller's one applicable next step is the caller's to add.
+// of its own; the refusal's one next step is nextStep's, so the advice is
+// weighed against every skip at once and printed exactly once.
 func noFitLines(d Decision) []string {
 	lines := []string{"No available model fits this task."}
-	for _, l := range skipReport(d.Skips, d.Task, nil) {
+	for _, l := range skipReport(d.Skips, d.Task, nil, false) {
 		lines = append(lines, "  "+l)
 	}
 	return lines
+}
+
+// nextStep is the refusal's one final line: the single command, if any, that
+// could change this answer (#1282). It weighs the whole recorded decision at
+// once: a caller's own pin or the tier's model list blocks every profile, so
+// it names that constraint rather than a picker that would end nothing;
+// otherwise it prefers the profile a saved model would bring back, then a
+// profile whose saved models are merely the wrong tier, tie-breaking by
+// profile name; a MODEL_WINDOW_PROFILE_CONF that stands in for a profile's
+// settings gets named instead of a command that would write a file the router
+// is not reading, and a quota or backoff window is waited out, not re-saved.
+// A miss it cannot repair — an excluded model, a disabled profile — ends with
+// no command at all: a refusal may name causes it cannot cure, but it never
+// pretends to.
+func nextStep(d Decision) string {
+	if d.PinModel != "" {
+		return "--model " + d.PinModel +
+			" fits none of these profiles: name a model one of them serves, or drop the flag"
+	}
+	if d.PinFamily != "" {
+		return "--family " + d.PinFamily +
+			" fits none of these profiles: name a family one of them serves, or drop the flag"
+	}
+	if d.PinOnly {
+		return fmt.Sprintf("the %s tier's model list in %s allows none of what these profiles serve: widen it in router.json",
+			d.Task.Tier, ConfigPath())
+	}
+	byName := map[string][]Skip{}
+	var names []string
+	for _, s := range d.Skips {
+		if _, seen := byName[s.Profile]; !seen {
+			names = append(names, s.Profile)
+		}
+		byName[s.Profile] = append(byName[s.Profile], s)
+	}
+	slices.Sort(names)
+	missed := func(n, kind string) bool {
+		for _, s := range byName[n] {
+			if s.Kind == kind {
+				return true
+			}
+		}
+		return false
+	}
+	var save, tiered, override, waited string
+	for _, n := range names {
+		sks := byName[n]
+		only := func(kinds ...string) bool {
+			for _, s := range sks {
+				if !slices.Contains(kinds, s.Kind) {
+					return false
+				}
+			}
+			return len(sks) > 0
+		}
+		switch {
+		case missed(n, "no-model"):
+			s := firstOf(sks, "no-model")
+			switch {
+			case s.Override != "":
+				if override == "" {
+					override = "MODEL_WINDOW_PROFILE_CONF=" + s.Override +
+						" stands in for " + n + "'s own settings: add a model there"
+				}
+			case save == "":
+				save = n
+			}
+		case only("tier"):
+			if path := sks[0].Override; path != "" {
+				if override == "" {
+					override = fmt.Sprintf("MODEL_WINDOW_PROFILE_CONF=%s stands in for %s's own settings: add a %s-tier model there",
+						path, n, d.Task.Tier)
+				}
+			} else if tiered == "" {
+				tiered = tierStep(n, sks, d.Task)
+			}
+		case only("unavailable"), only("quota"):
+			if waited == "" {
+				waited = "wait for " + n + "'s quota or backoff window to reset; ccmorph router report times them"
+			}
+		case only("model"):
+			backoff := true
+			for _, s := range sks {
+				if s.Reason != "in a backoff after a recent failure" {
+					backoff = false
+				}
+			}
+			if backoff && waited == "" {
+				waited = "wait for " + n + "'s quota or backoff window to reset; ccmorph router report times them"
+			}
+		}
+	}
+	switch {
+	case save != "":
+		return "ccmorph set " + save + " model -i"
+	case tiered != "":
+		return tiered
+	case override != "":
+		return override
+	case waited != "":
+		return waited
+	}
+	return ""
+}
+
+func firstOf(sks []Skip, kind string) Skip {
+	for _, s := range sks {
+		if s.Kind == kind {
+			return s
+		}
+	}
+	return Skip{}
+}
+
+// tierStep words the tier repair: the profile's saved models are named with
+// the tiers they are, and the picker is asked for one in the task's tier.
+func tierStep(n string, sks []Skip, task Task) string {
+	var models, tiers []string
+	seen := map[string]bool{}
+	want := task.Tier
+	for _, s := range sks {
+		models = append(models, s.Model)
+		if s.Tier != "" && !seen[s.Tier] {
+			seen[s.Tier] = true
+			tiers = append(tiers, s.Tier)
+		}
+		if s.Want != "" {
+			want = s.Want
+		}
+	}
+	got := strings.Join(tiers, " and ")
+	if len(models) == 1 {
+		return fmt.Sprintf("%s's model %s is a %s tier: ccmorph set %s model -i to pick one for the %s tier",
+			n, models[0], got, n, want)
+	}
+	return fmt.Sprintf("%s's %d models are %s tiers: ccmorph set %s model -i to pick one for the %s tier",
+		n, len(models), got, n, want)
 }
 
 // statusLegend defines the words status's table prints, so the table reads
@@ -406,6 +556,9 @@ func statusLegend(w io.Writer, notPacedRow, awaitingRow bool) {
 	fmt.Fprintln(w, "  A trailing reserved, disabled or unavailable means the router skips it:")
 	fmt.Fprintln(w, "  reserved keeps it for you alone, disabled is off, unavailable is in a")
 	fmt.Fprintln(w, "  backoff after a failure.")
+	fmt.Fprintln(w, "  family is a model's line, like claude, gpt or gemini; tier is the effort")
+	fmt.Fprintln(w, "  a task asks for — small, mid or top — matched to each model's tier,")
+	fmt.Fprintln(w, "  never to a billing class or a profile.")
 	fmt.Fprintln(w, "  After class and slack, lower estimated model cost breaks ties (free models")
 	fmt.Fprintln(w, "  prefer the task's family first). Actual picks also depend on the task and")
 	fmt.Fprintln(w, "  session.")
@@ -576,6 +729,13 @@ func show(w io.Writer, d Decision, explain bool) {
 		}
 		for _, r := range d.Dropped[:min(12, len(d.Dropped))] {
 			fmt.Fprintln(w, "  dropped: "+r)
+		}
+	}
+	// #1282: causes first, then the one step that could change the answer,
+	// last and alone — a reader who acts needs one command, not a menu.
+	if d.Pick == nil {
+		if nx := nextStep(d); nx != "" {
+			fmt.Fprintln(w, "Next: "+nx)
 		}
 	}
 }
