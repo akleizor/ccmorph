@@ -1618,7 +1618,8 @@ exit 130
                     pid = int(re.search(rb'barrier:(\d+)', out)[1])
                     deadline = time.monotonic() + HANG_TIMEOUT
                     while time.monotonic() < deadline:
-                        status = subprocess.check_output(['ps', '-o', 'stat=', '-p', str(pid)])
+                        status = subprocess.check_output(
+                            ['ps', '-o', 'stat=', '-p', str(pid)], timeout=HANG_TIMEOUT)
                         if status.strip().startswith(b'T'):
                             break
                     else:
