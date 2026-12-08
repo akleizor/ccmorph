@@ -472,7 +472,7 @@ func credOf(f map[string]string) string {
 }
 
 func (l *launcher) use(args []string) int {
-	if len(args) == 0 || args[0] == "" {
+	if len(args) == 0 {
 		// The pointer is answered once, and only a live profile is the answer:
 		// a stale or invalid one is a refusal with a cause, never an exit-0
 		// summary that reads as though no default was ever set (#1208).
@@ -493,6 +493,14 @@ func (l *launcher) use(args []string) int {
 			fmt.Println(l.dim + "No default set. Profiles: " + strings.Join(names, " ") + l.reset)
 		}
 		return 0
+	}
+	if args[0] == "" {
+		// #1283: an explicit empty operand was the read path, indistinguishable
+		// from a bare use — a caller whose name vanished to shell expansion
+		// heard "No default set. Profiles: …" exit 0 and believed it. An empty
+		// name is a refusal, and the default stays exactly where it was.
+		l.err("profile name is empty: ccmorph use <profile>")
+		return 1
 	}
 	name := args[0]
 	if !l.requireProfile(&name, "use") {

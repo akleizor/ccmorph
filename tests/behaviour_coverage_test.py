@@ -167,6 +167,28 @@ def test_use_sets_the_default_and_bare_use_reports_it(box):
     assert box.run('use').stdout.strip() == 'tok'
 
 
+def test_use_refuses_an_explicit_empty_name_without_touching_the_default(box):
+    # #1283: `ccmorph use ""` answered the bare-use summary with exit 0 — a
+    # name lost to shell expansion heard "No default set" and believed it.
+    # An empty operand is its own refusal naming the empty name, before and
+    # after a default exists; a bare use still reports, unchanged.
+    seed(box)
+    empty = box.run('use', '')
+    assert empty.returncode == 1, (empty.stdout, empty.stderr)
+    assert 'No default set' not in empty.stdout, empty.stdout
+    assert 'profile name is empty' in empty.stderr, empty.stderr
+    assert 'ccmorph use <profile>' in empty.stderr, empty.stderr
+    assert box.active is None
+    assert box.run('use', 'gw').returncode == 0
+    empty = box.run('use', '')
+    assert empty.returncode == 1, (empty.stdout, empty.stderr)
+    assert 'profile name is empty' in empty.stderr, empty.stderr
+    assert box.active == 'gw', 'an empty name moved the default'
+    bare = box.run('use')
+    assert bare.returncode == 0, bare.stderr
+    assert bare.stdout.strip() == 'gw', bare.stdout
+
+
 def test_use_refuses_an_unknown_or_invalid_profile_and_keeps_the_default(box):
     seed(box)
     box.run('use', 'work')
