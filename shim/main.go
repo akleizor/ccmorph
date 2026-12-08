@@ -45,6 +45,16 @@ func Listen(h Hooks, o Options, getenv func(string) string) (*http.Server, net.L
 		return nil, nil, fmt.Errorf("shim: %w", err)
 	}
 	s.Upstream = netroute.Parse(getenv("CCMORPH_UPSTREAM_PROXY"))
+	// A guarded launch's remaining allowance (issue #1285): the caller's
+	// validated pair, read as one option and nil when unset. The shim meters
+	// the direct wire send; on a translated route the adapter clears both
+	// knobs in this shim's env and meters at its own paid-side boundary, so
+	// one send is reserved once, never twice.
+	if b, err := util.ParseTicketBudgetFromGetenv(getenv); err != nil {
+		return nil, nil, fmt.Errorf("shim: %w", err)
+	} else if b != nil {
+		s.Budget = NewTicketAllowance(b.Remaining, b.MaxAttempt)
+	}
 	s.setClients()
 	if spec := getenv("CCMORPH_MODEL_ROUTE"); spec != "" {
 		if s.Routes, err = newModelRoutes(spec, s.remote); err != nil {

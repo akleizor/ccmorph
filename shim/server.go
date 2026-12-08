@@ -200,7 +200,13 @@ type Server struct {
 	Stall          time.Duration
 	RetryBase      time.Duration
 	Sleep          func(time.Duration) // injected in tests: the retry waits must not cost real time
-	mask           *masker             // CCMORPH_MASK: secrets go upstream as placeholders
+	// Budget is a guarded launch's remaining-ticket allowance (#1285): nil on
+	// an ordinary launch, an allowance on one the caller opted in. When set,
+	// every potentially billable upstream attempt reserves the launch's
+	// declared per-attempt maximum before the wire send, and a local denial
+	// ends the exchange before transport retries, the breaker and any receipt.
+	Budget *TicketAllowance
+	mask   *masker // CCMORPH_MASK: secrets go upstream as placeholders
 	// Upstream is the profile's CCMORPH_UPSTREAM_PROXY, parsed once at Listen:
 	// the remote client dials through it, so a native gateway the process
 	// cannot reach still serves. nil: the environment resolves each call.
@@ -222,9 +228,18 @@ func NewServer(target string) *Server {
 }
 
 func (s *Server) setClients() {
+	redirect := checkRedirect
+	if s.Budget != nil {
+		// A guarded launch never replays a paid request at a redirect's word
+		// (#1285): an unfollowed 3xx is handed to the client whole, and if the
+		// client follows it, that follow is a new request back through this
+		// shim's own admission. Following it here would send a second attempt
+		// through the same reservation the first one consumed.
+		redirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
+	}
 	mk := func(proxy func(*http.Request) (*url.URL, error)) *http.Client {
 		return &http.Client{
-			CheckRedirect: checkRedirect,
+			CheckRedirect: redirect,
 			Transport: &http.Transport{
 				Proxy:             proxy,
 				DisableKeepAlives: true, // one connection per request, as urllib did
@@ -347,6 +362,28 @@ type request struct {
 	path    string // request target without the query
 	session string
 	header  http.Header // the (possibly inbound-swapped) client headers
+	meter   bool        // a guarded launch has decided this request is potentially billable
+}
+
+// guardedOperation classifies one request for a guarded launch (#1285). Only a
+// known metadata-only method/path pair goes unmetered; the operations this
+// route knows can be billed — the message send and token counting, which an
+// Anthropic-compatible gateway may bill — reserve before they go out; anything
+// else is ambiguous, and an ambiguous request is refused locally rather than
+// sent on the guess that it is free.
+func guardedOperation(method, path string) (metered, allowed bool) {
+	switch method {
+	case "POST":
+		switch path {
+		case pathMessages, pathCount:
+			return true, true
+		}
+	case "GET":
+		if path == "/v1/models" {
+			return false, true
+		}
+	}
+	return false, false
 }
 
 func (rq *request) flush() error { return rq.rc.Flush() }
@@ -464,6 +501,18 @@ func (s *Server) relay(rq *request) {
 		// runs; a session-long shim must hand that back, not sit on it.
 		defer debug.FreeOSMemory()
 	}
+	// A guarded launch decides what may go out before anything else can spend:
+	// the metadata-only paths pass unmetered, the billable ones carry the
+	// meter flag into open, and an operation the guard has no rule for ends
+	// here, locally, before any upstream byte (#1285).
+	if s.Budget != nil {
+		metered, allowed := guardedOperation(rq.r.Method, rq.path)
+		if !allowed {
+			rq.errorBody(http.StatusPaymentRequired, guardPathRefusedBody(rq.r.Method, rq.path))
+			return
+		}
+		rq.meter = metered
+	}
 	var answerAs string
 	var requested *string
 	rq.session = rq.header.Get("x-claude-code-session-id")
@@ -569,6 +618,15 @@ func (s *Server) relay(rq *request) {
 		var err error
 		up, err = s.open(rq, body)
 		if err != nil {
+			// The guard's denial is branched on before anything a transport
+			// failure earns: no retry consumes it, the first-400 restoration
+			// never rewrites it, the breaker never counts a local refusal as
+			// an upstream failure, and no receipt follows. Nothing went out;
+			// the caller's allowance is the only authority here (#1285).
+			if errors.Is(err, errTicketBudget) {
+				rq.errorBody(http.StatusPaymentRequired, budgetDeniedBody(s.Budget))
+				return
+			}
 			if !errors.Is(err, errStall) && retrying && retries < limit && !errors.Is(err, errConnectStall) {
 				retries++
 				s.Sleep(s.retryDelay(retries))
@@ -826,6 +884,19 @@ func (s *Server) open(rq *request, body []byte) (*upstream, error) {
 		case "127.0.0.1", "localhost", "::1":
 			client = s.loopback
 		}
+	}
+	// A guarded launch takes the attempt's declared maximum off the allowance
+	// immediately before the wire send — after authentication and the final
+	// body repair have settled, so what is reserved is what goes out. Every
+	// way this loop can reach the wire (first attempt, transport retry, the
+	// 400 repair resend, the EOF replay) passes through this one admission, so
+	// one send reserves once and no retry slips past the guard unmetered
+	// (#1285). A denial is terminal and local: the caller answers 402 without
+	// touching the breaker or writing a receipt.
+	if s.Budget != nil && rq.meter && !s.Budget.reserve() {
+		timer.Stop()
+		cancel(nil)
+		return nil, errTicketBudget
 	}
 	resp, err := client.Do(req)
 	if err != nil {
