@@ -1121,9 +1121,10 @@ Omit the profile to list every profile.`},
 		"profile, the cheapest model that fits the task's kind and tier.\n" +
 		"status lists each profile's class and pace, and a legend under the table\n" +
 		"defines both. dispatch \"<task>\" runs a task where the router picks; with\n" +
-		"--dry-run it only shows that pick, and names the route it reserved. report\n" +
-		"checks the last day's routes, shows each one's verdict, and lists the route\n" +
-		"ids accept takes. accept ID pass|fail records whether a run's effect held:\n" +
+		"--dry-run it only shows that pick: it runs no worker and reserves no\n" +
+		"route. report checks the last day's routes, shows each one's verdict,\n" +
+		"and lists the route ids accept takes. accept ID pass|fail records\n" +
+		"whether a run's effect held:\n" +
 		"a merged PR, a passing test. record it once that is known; a second accept\n" +
 		"replaces the first. --by SIGNAL names what vouches for it (merged, tests,\n" +
 		"a reviewer's name). Its settings live in:\n" +

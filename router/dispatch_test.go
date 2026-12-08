@@ -133,7 +133,10 @@ func TestNoDeciderSkipsTheClassificationCall(t *testing.T) {
 	}
 }
 
-// The flags mean the same in help as they do on dispatch.
+// The flags mean the same in help as they do on dispatch. #1265: the page
+// must also mean it about --dry-run — a preview that runs nothing and
+// reserves nothing — and limit --id and the accept workflow to real runs;
+// the old page sold the preview as a ledger reservation.
 func TestDispatchHelpStatesEveryFlag(t *testing.T) {
 	var out bytes.Buffer
 	if code := Main([]string{"dispatch", "--help"}, strings.NewReader(""), &out, io.Discard); code != 0 {
@@ -141,9 +144,17 @@ func TestDispatchHelpStatesEveryFlag(t *testing.T) {
 	}
 	for _, want := range []string{"--family", "--no-decider", "--refresh", "--kind", "--tier", "--profile", "--model", "--cwd",
 		"--dry-run", "finished answer is not scored", "when --profile and --model are both named",
-		"--dry-run exits 3", "a named --profile and --model too"} {
+		"--dry-run exits 3", "a named --profile and --model too",
+		"print the pick only", "run nothing, reserve no route",
+		"names real runs", "a --dry-run preview reserves no route and"} {
 		if !strings.Contains(out.String(), want) {
 			t.Errorf("dispatch --help omits %s:\n%s", want, out.String())
+		}
+	}
+	// The preview is never sold as a reservation: the sentence that did.
+	for _, gone := range []string{"reserve it", "reserves it in the ledger"} {
+		if strings.Contains(out.String(), gone) {
+			t.Errorf("dispatch --help still calls the preview a reservation (%q):\n%s", gone, out.String())
 		}
 	}
 }
@@ -198,5 +209,34 @@ func TestDryRunWithAFamilyNoneServesExitsThree(t *testing.T) {
 	}
 	if rows := readRows(ledgerPath()); len(rows) != 0 {
 		t.Fatalf("no pick, no reservation: %+v", rows)
+	}
+}
+
+// #1265: the preview's whole promise, with a pick present. Every mode answers
+// who would serve and leaves no route bookkeeping: no ledger row, no lock,
+// and no reservation or accept line on screen. --id stays accepted, ignored.
+func TestDryRunWithAPickReservesNothing(t *testing.T) {
+	dispatchEnv(t)
+	for _, mode := range [][]string{nil, {"--explain"}, {"--json"}} {
+		var out, errb bytes.Buffer
+		args := append([]string{"dispatch", "--dry-run", "--kind", "code", "--tier", "mid"}, mode...)
+		args = append(args, "--id", "preview-only")
+		if code := Main(append(args, "fix the parser"), strings.NewReader(""), &out, &errb); code != 0 {
+			t.Fatalf("%v: exit %d out %q err %q", mode, code, out.String(), errb.String())
+		}
+		if !strings.Contains(out.String(), "gw") {
+			t.Fatalf("%v: no pick printed:\n%s", mode, out.String())
+		}
+		for _, gone := range []string{"reserved", "accept", "route-", "preview-only"} {
+			if strings.Contains(out.String(), gone) {
+				t.Errorf("%v: the preview printed %q:\n%s", mode, gone, out.String())
+			}
+		}
+	}
+	if _, err := os.Stat(ledgerPath()); !os.IsNotExist(err) {
+		t.Fatalf("a preview left route bookkeeping behind: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(routerDir(), "ledger.lock")); !os.IsNotExist(err) {
+		t.Fatalf("a preview took the ledger lock: %v", err)
 	}
 }

@@ -2233,6 +2233,150 @@ def test_router_status_with_no_profiles_keeps_no_decision_or_legend_1212(box):
     assert 'legend:' not in out.stdout, out.stdout
 
 
+# --- dispatch --dry-run writes no route bookkeeping ---------------------------
+
+def _seed_dryrun_fixture(box):
+    """Two API profiles: one serves a mid-tier model (gpt-terra) the writing/mid
+    brief qualifies for, the other only a small-tier one (gpt-mini). A fresh
+    quota snapshot in the route store means no quota subprocess and no network;
+    a `ccmorph` sentinel on PATH logs every worker run, so a preview that ran
+    a worker would leave a log line."""
+    box.conf('apiter', _api_conf('gpt-terra'))
+    box.conf('apimini', _api_conf('gpt-mini'))
+    store = _router_state(box)
+    store.mkdir(parents=True, exist_ok=True)
+    (store / 'quota.json').write_text(json.dumps({'read_at': time.time(), 'entries': []}))
+    worker = box.home / 'bin/ccmorph'
+    worker.write_text('#!/bin/sh\necho "run $*" >> "$HOME/worker.log"\nprintf \'haiku-answer\\n\'\n')
+    worker.chmod(worker.stat().st_mode | stat.S_IXUSR)
+
+
+def _seed_route_history(box):
+    """One in-window completed route for the profile a preview would pick,
+    under an unrelated caller id, with an agreeing shadow pick, and one
+    successful delegate outcome: the report shows one call, one recent route
+    and one shadow route before any preview runs."""
+    store = _router_state(box)
+    store.mkdir(parents=True, exist_ok=True)
+    now = time.time()
+    row = {'id': 'route-seeded', 'ts': now, 'kind': 'writing', 'tier': 'mid', 'tier_source': 'heuristic',
+           'profile': 'apiter', 'model': 'gpt-terra', 'family': 'gpt', 'effort': 'medium',
+           'brief': 'summarize last quarter', 'outcome': 'completed', 'finished': now,
+           'caller_id': 'other-run',
+           'shadow': {'profile': 'apiter', 'model': 'gpt-terra', 'p': 0.5, 'cost': 0.02}}
+    (store / 'ledger.jsonl').write_text(json.dumps(row) + '\n')
+    (store / 'outcomes.jsonl').write_text(json.dumps({'event': 'delegate', 'result': 'ok', 'ts': now}) + '\n')
+
+
+def _route_bookkeeping(box):
+    """The route store's three bookkeeping files, as bytes or None for absent.
+    The labels cache is a chooser input cache, not route bookkeeping, and is
+    deliberately not this fixture's concern."""
+    store = _router_state(box)
+    return {name: (store / name).read_bytes() if (store / name).exists() else None
+            for name in ('ledger.jsonl', 'ledger.lock', 'outcomes.jsonl')}
+
+
+def _report_lines(page, name, calls):
+    return [line for line in page.splitlines()
+            if ' '.join(line.split()) == f'{name} {calls} not quota-paced']
+
+
+@pytest.mark.parametrize('enabled', [False, True], ids=['router-off', 'router-on'])
+@pytest.mark.parametrize('history', [False, True], ids=['no-history', 'seeded-history'])
+@pytest.mark.parametrize('mode', [(), ('--explain',), ('--json',)], ids=['plain', 'explain', 'json'])
+def test_router_dispatch_dry_run_leaves_no_route(box, enabled, history, mode):
+    """#1265: `router dispatch --dry-run` reserved a real route id, printed the
+    `router accept` instruction, and was counted by `router report` — even with
+    the router off. A preview answers who-would-serve and nothing else: no
+    reservation, no accept line, nothing counted, and no `--id` it leaves
+    behind for `router accept` to settle. A real run still records, accepts
+    and reports under its caller id."""
+    box.env['XDG_STATE_HOME'] = str(box.home / '.local/state')
+    box.env.pop('MODEL_WINDOW_PROFILE_CONF', None)
+    _seed_dryrun_fixture(box)
+    toggle = box.run('router', 'on' if enabled else 'off')
+    assert toggle.returncode == 0, toggle.stderr
+    if history:
+        _seed_route_history(box)
+    config_before = (box.state / 'router.json').read_bytes()
+    before = _route_bookkeeping(box)
+
+    baseline = box.run('router', 'report', '--since', '24h')
+    assert baseline.returncode == 0, baseline.stderr
+    if history:
+        assert _report_lines(baseline.stdout, 'apiter', 1), baseline.stdout
+        assert 'other-run' in baseline.stdout, baseline.stdout
+        assert 'shadow picker: 1 routes, agreed with the real pick on 1 (100%)' in baseline.stdout, baseline.stdout
+    else:
+        assert all(value is None for value in before.values()), before
+        assert _report_lines(baseline.stdout, 'apiter', 0), baseline.stdout
+        assert 'none in this window' in baseline.stdout, baseline.stdout
+        assert 'shadow picker' not in baseline.stdout, baseline.stdout
+
+    for extra in ([], ['--id', 'preview-only']):
+        result = box.run('router', 'dispatch', 'write a haiku', '--dry-run', '--no-decider', *mode, *extra)
+        assert result.returncode == 0, (result.stdout, result.stderr)
+        # The pick is printed in every mode, and nothing else the old preview
+        # printed: no reservation, no accept instruction, no id of any kind.
+        out = result.stdout
+        assert 'reserved' not in out and 'accept' not in out, out
+        assert 'route-' not in out + result.stderr and 'preview-only' not in out, out
+        if mode == ('--json',):
+            d = json.loads(out)
+            assert set(d) <= {'pick', 'task', 'shortlist', 'dropped', 'notes', 'shadow'}, sorted(d)
+            assert d['pick']['profile'] == 'apiter' and d['pick']['model'] == 'gpt-terra', d['pick']
+            assert d['pick']['effort'] == 'medium', d['pick']
+            assert d['task']['kind'] == 'writing' and d['task']['tier'] == 'mid', d['task']
+            assert [o['profile'] for o in d['shortlist']] == ['apiter'], d['shortlist']
+            assert 'apimini/gpt-mini: not mid tier' in d['dropped'], d['dropped']
+        else:
+            assert '→ apiter · gpt-terra · effort medium' in out, out
+            assert 'writing / mid · api · slack 0.0 points' in out, out
+        if mode == ('--explain',):
+            assert 'dropped: apimini/gpt-mini: not mid tier' in out, out
+            assert 'apiter · gpt-terra · slack 0.0' in out, out
+
+    # No route bookkeeping exists or changed: no ledger row, no lock, no
+    # outcome row — a fresh store stays empty on disk, and a seeded store is
+    # byte-for-byte the store it was.
+    assert _route_bookkeeping(box) == before, (before, _route_bookkeeping(box))
+    after = box.run('router', 'report', '--since', '24h')
+    assert (after.returncode, after.stdout, after.stderr) == (
+        baseline.returncode, baseline.stdout, baseline.stderr)
+    assert not (box.home / 'worker.log').exists(), 'a preview ran a worker'
+    assert box.log() == ''
+    assert (box.state / 'router.json').read_bytes() == config_before
+
+    # The --id a preview was given names nothing: no route was reserved under
+    # it, so accept refuses it. (accept takes the ledger lock itself; that
+    # write is accept's, never a preview's — only the row files are compared.)
+    refused = box.run('router', 'accept', 'preview-only', 'pass')
+    assert refused.returncode == 1, (refused.stdout, refused.stderr)
+    assert 'no route preview-only in the ledger' in refused.stderr, refused.stderr
+    store = _route_bookkeeping(box)
+    assert store['ledger.jsonl'] == before['ledger.jsonl']
+    assert store['outcomes.jsonl'] == before['outcomes.jsonl']
+
+    # The real workflow is untouched: a real dispatch records under its caller
+    # id, accept records the verdict and a second accept replaces it, and
+    # report locates the ledger and shows them.
+    run = box.run('router', 'dispatch', 'write a haiku', '--no-decider', '--id', 'mine')
+    assert run.returncode == 0, (run.stdout, run.stderr)
+    assert run.stdout == 'haiku-answer\n', run.stdout
+    assert (box.home / 'worker.log').exists(), 'a real dispatch ran no worker'
+    acc = box.run('router', 'accept', 'mine', 'pass', '--by', 'merged')
+    assert acc.returncode == 0, (acc.stdout, acc.stderr)
+    assert 'Route mine: accepted pass.' in acc.stdout, acc.stdout
+    page = box.run('router', 'report', '--since', '24h')
+    assert page.returncode == 0, page.stdout + page.stderr
+    assert 'mine' in page.stdout and 'accepted pass (by merged)' in page.stdout, page.stdout
+    box.run('router', 'accept', 'mine', 'fail')
+    page = box.run('router', 'report', '--since', '24h')
+    assert page.returncode == 0, page.stdout + page.stderr
+    assert 'accepted fail' in page.stdout and 'accepted pass' not in page.stdout, page.stdout
+
+
 def test_list_and_inspect_say_where_the_model_came_from_gh_862(box):
     # GH-862: list and inspect showed a model taken from ~/.claude/settings.json
     # as the profile's own; both now name where it came from, and saving a model

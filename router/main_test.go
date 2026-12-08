@@ -686,19 +686,25 @@ func TestReportLegendDefinesItsColumnsInsteadOfUnknown(t *testing.T) {
 // GH-1032: the route ID accept consumes was printed on no screen, "the
 // ledger" was never located, and accepting a real ID changed nothing anyone
 // could see. report now lists the recent routes with the ID accept takes,
-// the ledger's path, and each route's accepted verdict — and --dry-run --id
-// records the reservation under the caller's name, as --id's help promises.
+// the ledger's path, and each route's accepted verdict — and a real dispatch
+// --id records the run under the caller's name, as --id's help promises.
+// #1265: the route here comes from a real run with a worker, never from a
+// --dry-run preview, which reserves nothing.
 func TestReportListsRouteIdsAndShowsWhatAcceptRecords(t *testing.T) {
 	oneProfile(t)
+	fakeWorker(t, "printf '%s' 'a decent answer'")
 	var out, errOut bytes.Buffer
-	if code := Main([]string{"dispatch", "--dry-run", "--kind", "code", "--tier", "mid", "--id", "mine"},
+	if code := Main([]string{"dispatch", "--kind", "code", "--tier", "mid", "--id", "mine"},
 		strings.NewReader("fix the parser"), &out, &errOut); code != 0 {
-		t.Fatalf("dry-run exit %d; stdout %q stderr %q", code, out.String(), errOut.String())
+		t.Fatalf("real dispatch exit %d; stdout %q stderr %q", code, out.String(), errOut.String())
+	}
+	if out.String() != "a decent answer" {
+		t.Fatalf("the worker's answer did not reach stdout: %q (stderr %q)", out.String(), errOut.String())
 	}
 	out.Reset()
 	errOut.Reset()
 	if code := Main([]string{"accept", "mine", "pass", "--by", "merged"}, strings.NewReader(""), &out, &errOut); code != 0 {
-		t.Fatalf("accept of the --id the dry-run reserved failed: exit %d; stdout %q stderr %q", code, out.String(), errOut.String())
+		t.Fatalf("accept of the --id the real run recorded failed: exit %d; stdout %q stderr %q", code, out.String(), errOut.String())
 	}
 	out.Reset()
 	errOut.Reset()

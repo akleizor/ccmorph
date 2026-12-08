@@ -331,6 +331,27 @@ func TestHelpRouterExplainsAccept(t *testing.T) {
 	}
 }
 
+// #1265: the page sold --dry-run as "shows that pick, and names the route it
+// reserved" — a preview that mutates the standing report reads as a promise
+// it keeps only by polluting it. The page says the preview runs no worker and
+// reserves no route; acceptance stays on the real runs that need it.
+func TestHelpRouterSaysDryRunReservesNothing(t *testing.T) {
+	t.Setenv("PATH", t.TempDir()) // no bridge on PATH: the plain page
+	for _, width := range []int{0, 80} {
+		flat := strings.Join(strings.Fields(helpPage(t, "router", width)), " ")
+		for _, want := range []string{"runs no worker", "reserves no route"} {
+			if !strings.Contains(flat, want) {
+				t.Errorf("help router at %d columns never says %q:\n%s", width, want, flat)
+			}
+		}
+		for _, gone := range []string{"route it reserved", "reserved"} {
+			if strings.Contains(flat, gone) {
+				t.Errorf("help router at %d columns still calls the preview a reservation (%q):\n%s", width, gone, flat)
+			}
+		}
+	}
+}
+
 // GH-730, second refusal: a reader took the closing delimiter of the router
 // page's raw string for a backtick printed after the path. The template
 // itself holds no backtick at all, and ends with the settings path alone on

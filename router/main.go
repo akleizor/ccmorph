@@ -38,8 +38,8 @@ with - is read as a flag, so give such a brief on stdin. dispatch routes it,
 runs it on the picked profile through ccmorph run and prints the worker's
 stdout unchanged: its final answer, or the output format it was given. The
 router's own notes go to stderr; the exit status is the worker's, 124 past
-the deadline. With --dry-run it prints the pick and reserves it in
-the ledger without running anything.
+the deadline. With --dry-run it prints the pick it would make: no worker
+runs, no route is reserved, and report counts nothing for the preview.
 
   --kind K      writing, search, x, mechanical, code, design, image_gen or vision; with --tier it skips classification
   --tier T      small, mid or top; the effort follows the tier
@@ -58,13 +58,16 @@ the ledger without running anything.
                 router.json's timeout); the worker reads its end, in epoch
                 seconds, from CCMORPH_DEADLINE
   --cwd DIR     run the worker in DIR (default: this directory)
-  --id ID       name the run ID; once its effect is known (merged, tests
-                passed), ccmorph router accept ID pass|fail records it
+  --id ID       name the run ID; once the real run's effect is known (merged,
+                tests passed), ccmorph router accept ID pass|fail records it.
+                It names real runs: a --dry-run preview reserves no route and
+                ignores --id
   -- FLAGS      pass FLAGS to the worker's claude; --model, --effort, -p
                 and a second -- belong to the dispatch and are refused there
 A failed run is retried once, on the next profile, only when the account
 refused it (quota or auth) before the worker ran any tool. A caller's CCMORPH_TASK tags the worker's spend.
-  --dry-run     print the pick and reserve it in the ledger; run nothing
+  --dry-run     print the pick only: run nothing, reserve no route, and add
+                no call, recent route or shadow route to router report
   --json        with --dry-run: the decision as JSON
   --explain     with --dry-run: print the shortlist and every dropped model
 `
@@ -394,27 +397,17 @@ func task(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 		fmt.Fprintln(stderr, "ccmorph: router:", err)
 		return 1
 	}
-	// A dry-run still reserves its pick, and names it on screen: the route ID
-	// accept takes was printed nowhere (GH-1032). --id records it under the
-	// caller's own name, the promise --id already made in its help line.
-	id := ""
-	if d.Pick != nil {
-		id = newID("route")
-		var caller Row
-		if r.ID != "" {
-			caller = Row{"caller_id": r.ID}
-		}
-		reserve(id, d, r.Prompt, caller)
-		if r.ID != "" {
-			id = r.ID // the name accept and report take
-		}
-	}
+	// A preview answers who-would-serve and nothing else (GH-1032 asked where
+	// the route ID lives; #1265 answered where it must not appear): a pick is
+	// not work, so it reserves no route, prints no accept line, and adds no
+	// row for report to count. --id is still accepted, with no effect: there
+	// is no run here for it to name, and accept settles only real runs.
 	if asJSON {
 		e := json.NewEncoder(stdout)
 		e.SetIndent("", "  ")
 		_ = e.Encode(d)
 	} else {
-		show(stdout, d, explain, id)
+		show(stdout, d, explain)
 	}
 	if d.Pick == nil {
 		return 3
@@ -422,13 +415,9 @@ func task(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 	return 0
 }
 
-func show(w io.Writer, d Decision, explain bool, id string) {
+func show(w io.Writer, d Decision, explain bool) {
 	if p := d.Pick; p != nil {
 		fmt.Fprintf(w, "→ %s · %s · effort %s\n  %s / %s · %s · slack %.1f points\n", p.Profile, p.Model, p.Effort, d.Task.Kind, d.Task.Tier, p.Class, p.Slack)
-		if id != "" {
-			fmt.Fprintf(w, "  reserved as %s; once its effect is known, record it:\n", id)
-			fmt.Fprintf(w, "    ccmorph router accept %s pass|fail\n", id)
-		}
 	} else {
 		fmt.Fprintln(w, "no available profile serves this task's family and tier")
 	}
