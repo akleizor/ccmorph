@@ -47,6 +47,11 @@ ccmorph add <account-profile>   # choose "Claude account": sign in with your bro
 ccmorph add <route-profile>     # choose "API key": the endpoint that serves every model call
 ```
 
+A provider profile whose bridge already speaks the Anthropic API is a route too
+(`agy`): the edge dials that bridge directly instead of starting an adapter, and
+the session is given that profile's own model ids, since they are the only ones
+its endpoint answers.
+
 Then, in the folder to serve — the route argument is that endpoint profile,
 `<route-profile>` in every example below:
 
