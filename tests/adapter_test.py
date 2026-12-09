@@ -8,6 +8,7 @@ behaviour rather than a vendor's.
 
 from __future__ import annotations
 
+import errno
 import io
 import json
 import os
@@ -1477,14 +1478,26 @@ class AdapterTest(unittest.TestCase):
         # Linux a wildcard bind probe conflicts with such a listener even
         # though the loopback endpoint is free; the occupancy check asks the
         # endpoint address directly instead.
-        finder = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-        try:
-            finder.connect(("10.255.255.255", 1))   # picks the route; sends nothing
-            lan = finder.getsockname()[0]
-        finally:
-            finder.close()
-        if lan in ("0.0.0.0", "127.0.0.1"):
-            self.skipTest("no second address on this machine")
+        lan = "127.0.0.2"
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as finder:
+            try:
+                finder.connect(("10.255.255.255", 1))  # picks the route; sends nothing
+                address = finder.getsockname()[0]
+                if address not in ("0.0.0.0", "127.0.0.1"):
+                    lan = address
+            except OSError as exc:
+                if exc.errno != errno.ENETUNREACH:
+                    raise
+        if lan == "127.0.0.2":
+            # An isolated Linux runner can lack a LAN route yet bind all of
+            # 127/8. Use a real second listener rather than skipping there.
+            with socket.socket() as probe:
+                try:
+                    probe.bind((lan, 0))
+                except OSError as exc:
+                    if exc.errno != errno.EADDRNOTAVAIL:
+                        raise
+                    self.skipTest("no second address on this machine")
         other, p = listener_outside_the_ephemeral_pool(lan)
         other.listen(8)
         self.addCleanup(other.close)
