@@ -36,9 +36,23 @@ def _run(cmd: list[str], cwd: str) -> tuple[int, str]:
     return proc.returncode, proc.stdout
 
 
+def _parse_job_shard() -> tuple[int, int]:
+    spec = os.environ.get("CCMORPH_GO_JOB_SHARD", "").strip()
+    if not spec:
+        return 0, 1
+    parts = spec.split("/")
+    if len(parts) != 2 or not parts[0].isdigit() or not parts[1].isdigit():
+        raise SystemExit(f"test-go-variant: invalid CCMORPH_GO_JOB_SHARD={spec!r}")
+    idx, total = int(parts[0]), int(parts[1])
+    if not 1 <= idx <= total:
+        raise SystemExit(f"test-go-variant: CCMORPH_GO_JOB_SHARD index out of range: {spec!r}")
+    return idx - 1, total
+
+
 def main() -> int:
     root = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", ".."))
     shards = int(os.environ.get("CCMORPH_GO_SHARDS") or os.environ.get("CCMORPH_UTIL_SHARDS") or "4")
+    job_idx, job_total = _parse_job_shard()
     flags = sys.argv[1:]
     binflags = [f"-test.{f.lstrip('-')}" for f in flags]
 
@@ -59,10 +73,11 @@ def main() -> int:
         suffixes = tuple(f"/{pkg}" for pkg in SHARDED_PKGS)
         other_pkgs = [p for p in all_pkgs if not p.endswith(suffixes)]
 
-        jobs: list[tuple[str, list[str], str]] = [
-            ("== other packages", ["go", "test", *flags, *other_pkgs], root)
-        ]
+        jobs: list[tuple[str, list[str], str]] = []
+        if job_idx == 0:
+            jobs.append(("== other packages", ["go", "test", *flags, *other_pkgs], root))
 
+        total_buckets = shards * job_total
         for pkg in SHARDED_PKGS:
             binary = os.path.join(tmp, f"{pkg}.test")
             pkg_dir = os.path.join(root, pkg)
@@ -75,11 +90,12 @@ def main() -> int:
                 print(f"{pkg} lists no tests: the shard deal would run nothing", file=sys.stderr)
                 return 1
             for i in range(shards):
-                owned = [t for idx, t in enumerate(tests) if idx % shards == i]
+                bucket = job_idx * shards + i
+                owned = [t for idx, t in enumerate(tests) if idx % total_buckets == bucket]
                 if owned:
                     regex = "^(" + "|".join(owned) + ")$"
                     jobs.append((
-                        f"== {pkg} shard {i + 1}/{shards}",
+                        f"== {pkg} shard {bucket + 1}/{total_buckets}",
                         [binary, "-test.timeout=10m", *binflags, "-test.run", regex],
                         pkg_dir,
                     ))
