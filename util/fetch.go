@@ -395,6 +395,20 @@ func probeServed(want, typ, base, modelMap, key string, fetch listingFetch) serv
 	return p
 }
 
+// tierAnswer resolves the cases that never depend on a route listing: blank
+// inputs (ServedUnknown) and tier aliases (ServedYes), after stripping [1m].
+func tierAnswer(want string) (spelled string, answer Served, decided bool) {
+	want = modelid.TrimWindowMarker(want)
+	word := modelid.TierWord(want)
+	switch {
+	case word == "":
+		return want, ServedUnknown, true
+	case modelid.IsTier(word):
+		return want, ServedYes, true
+	}
+	return want, ServedUnknown, false
+}
+
 // servedBeforeListing is the judgement a listing is not asked for: want minus
 // any [1m], the tier aliases, and the provider and bare-route answers. decided
 // says the answer is final; otherwise the caller asks the route's listing.
@@ -403,13 +417,11 @@ func servedBeforeListing(want, typ, base string) (spelled string, answer Served,
 	// each gives everywhere a model is named — so a tier word in either case,
 	// with or without its marker, is served here exactly as it resolves
 	// elsewhere (#539).
+	if spelled, answer, decided := tierAnswer(want); decided {
+		return spelled, answer, true
+	}
 	want = modelid.TrimWindowMarker(want)
-	word := modelid.TierWord(want)
 	switch {
-	case word == "":
-		return want, ServedUnknown, true
-	case modelid.IsTier(word):
-		return want, ServedYes, true
 	case typ == "provider":
 		if strings.HasPrefix(want, "claude-") {
 			return want, ServedNo, true
@@ -422,4 +434,26 @@ func servedBeforeListing(want, typ, base string) (spelled string, answer Served,
 		return want, ServedNo, true
 	}
 	return want, ServedUnknown, false
+}
+
+// ProviderModelServed judges a provider route that serves Claude-family models
+// (e.g. agy / antigravity) without calling the bridge: tier aliases always
+// resolve; when probed models (sized values or unsizeable misses) are cached,
+// membership decides; before the first probe, answer ServedUnknown so served
+// Claude ids are not falsely refused.
+func ProviderModelServed(want string, discovered map[string]int64, misses map[string]string) Served {
+	spelled, answer, decided := tierAnswer(want)
+	if decided {
+		return answer
+	}
+	if len(discovered) == 0 && len(misses) == 0 {
+		return ServedUnknown
+	}
+	if _, ok := discovered[spelled]; ok {
+		return ServedYes
+	}
+	if _, ok := misses[spelled]; ok {
+		return ServedYes
+	}
+	return ServedNo
 }

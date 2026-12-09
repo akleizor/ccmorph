@@ -2120,6 +2120,12 @@ func (l *launcher) modelKnown(name, want string) int {
 	if !ok || profile.Validate(name, f) != nil {
 		return 2
 	}
+	if f["type"] == "provider" && (f["provider"] == "agy" || f["provider"] == "antigravity") {
+		if ctxwindow.RouteKnown(f, want) {
+			return int(util.ServedYes)
+		}
+		return int(util.ProviderModelServed(want, ctxwindow.DiscoveredValues(f), ctxwindow.DiscoveredMisses(f)))
+	}
 	return int(util.ModelServed(want, f["type"], f["base_url"], f["model_map"], f["api_key"]))
 }
 

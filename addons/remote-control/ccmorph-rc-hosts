@@ -588,16 +588,24 @@ _unread_routes: set[str] = set()                 # routes whose failed read was 
 
 def read_profile_tiers(route: str) -> dict[str, str] | None:
     """The route profile's tier map from its owner, `ccmorph get <route> --json`,
-    or None when it cannot be read. Never its .conf: the format is ccmorph's."""
+    or None when it cannot be read. Never its .conf: the format is ccmorph's.
+    For a provider route, prefer `tiers_route` (conf-only env declarations, no
+    settings.json fallback) so the supervisor matches `_route_env` 1:1."""
     try:
         out = subprocess.run([str(rc_module().ADAPTER), "cli", "get", route, "--json"],
                              stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=30)
         doc = json.loads(out.stdout) if out.returncode == 0 else None
-        tiers = doc["tiers"] if isinstance(doc, dict) else None
+        if not isinstance(doc, dict):
+            return None
+        ptype = doc.get("type")
+        if isinstance(ptype, str):
+            _profile_types[route] = ptype
+        if ptype == "provider" and isinstance(doc.get("tiers_route"), dict):
+            tiers = doc["tiers_route"]
+        else:
+            tiers = doc["tiers"]
     except (OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError):
         return None
-    if isinstance(doc, dict) and isinstance(doc.get("type"), str):
-        _profile_types[route] = doc["type"]
     return tiers if isinstance(tiers, dict) else None
 
 
@@ -608,10 +616,11 @@ def profile_stamps(routes) -> tuple:
 
 def route_tiers(route: str, text: str) -> dict[str, str]:
     """The tiers a host of route pins: tier_map over the profile's map. A provider
-    route (agy) keeps every alias it declares, same-family ids included, matching
-    ccmorph-rc's edge_tiers(route_models=True). A failed read keeps the last map
-    read for the route (none: the `tier.` lines alone), so a passing failure
-    restarts no host, and is logged once per episode."""
+    route (agy) keeps every alias its conf declares, same-family ids included,
+    overlaid by explicit `tier.<alias>=<model>` lines in this config, matching
+    ccmorph-rc's edge_tiers(route_models=True, overrides=...). A failed read keeps
+    the last map read for the route (none: the `tier.` lines alone), so a passing
+    failure restarts no host, and is logged once per episode."""
     read = read_profile_tiers(route)
     if read is None:
         if route not in _unread_routes:
@@ -623,7 +632,12 @@ def route_tiers(route: str, text: str) -> dict[str, str]:
         _unread_routes.discard(route)
         _profile_tiers[route] = read
     if _profile_types.get(route) == "provider":
-        return {a: m for a, m in read.items() if isinstance(m, str) and m and a in ALIAS_ENV}
+        out = {a: m for a, m in read.items() if isinstance(m, str) and m and a in ALIAS_ENV}
+        for pin in setting_values(text, tier_map):
+            alias, _, model = pin.partition("=")
+            if alias.strip() in ALIAS_ENV and model.strip():
+                out[alias.strip()] = model.strip()
+        return out
     return {a: m for a, m in tier_map(text, read).items() if a in ALIAS_ENV}
 
 
@@ -957,7 +971,11 @@ class Host:
         if not self.session_id and not self.edge:   # worktree spawn mode is the only mode: a
             self.ensure_repo()                     # capacity-1 session host reads as dead
             extra += ("--spawn=worktree",)
-        claude_args = ("--edge",) if self.edge else ("--", *self.args, *extra)
+        tier_flags = (
+            tuple(f"--tier={a}={m}" for a, m in sorted(self.tiers.items()))
+            if _profile_types.get(self.route) == "provider" else ()
+        )
+        claude_args = (*tier_flags, "--edge") if self.edge else (*tier_flags, "--", *self.args, *extra)
         self.mark_logs()      # everything the files hold now belongs to a run before this one
         with open(self.logfile, "ab") as out:   # closed here even when Popen refuses
             self.proc = subprocess.Popen(

@@ -1,0 +1,153 @@
+package cli
+
+import (
+	"encoding/json"
+	"os"
+	"path/filepath"
+	"slices"
+	"strings"
+	"testing"
+
+	"github.com/akleizor/ccmorph/ctxwindow"
+)
+
+func writeFakeBin(t *testing.T, dir, name, body string) {
+	t.Helper()
+	if err := os.WriteFile(filepath.Join(dir, name), []byte("#!/bin/sh\n"+body+"\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestAgyModelKnown(t *testing.T) {
+	dir := t.TempDir()
+	l := &launcher{dir: dir, profileDirs: filepath.Join(dir, "profiles")}
+
+	// Probed agy profile: accepts served Claude-family model, rejects absent ones.
+	route := ctxwindow.RouteFingerprint(map[string]string{"type": "provider", "provider": "agy"})
+	disc, _ := json.Marshal(map[string]any{
+		"route":  route,
+		"models": map[string]int64{"claude-alpha-high": 1000000},
+		"misses": map[string]string{"claude-unsizeable": "2026-12-10"},
+	})
+	probedConf := "type=provider\nprovider=agy\ncontext_discovered=" + string(disc) + "\n"
+	if err := os.WriteFile(filepath.Join(dir, "agy.conf"), []byte(probedConf), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if got := l.modelKnown("agy", "claude-alpha-high"); got != 0 {
+		t.Fatalf("modelKnown(probed claude-alpha-high) = %d, want 0", got)
+	}
+	if got := l.modelKnown("agy", "claude-unsizeable"); got != 0 {
+		t.Fatalf("modelKnown(probed miss claude-unsizeable) = %d, want 0", got)
+	}
+	if got := l.modelKnown("agy", "claude-alpha"); got != 1 {
+		t.Fatalf("modelKnown(absent bare claude-alpha) = %d, want 1", got)
+	}
+
+	// Unprobed agy profile: must not falsely refuse Claude-family IDs before probe.
+	if err := os.WriteFile(filepath.Join(dir, "agy-fresh.conf"), []byte("type=provider\nprovider=agy\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if got := l.modelKnown("agy-fresh", "claude-alpha-high"); got != 2 {
+		t.Fatalf("modelKnown(unprobed agy) = %d, want 2 (unknown)", got)
+	}
+}
+
+func TestAgyDoctorReportsAgyBridge(t *testing.T) {
+	dir := t.TempDir()
+	binDir := t.TempDir()
+	writeFakeBin(t, binDir, "agy", "exit 0")
+	writeFakeBin(t, binDir, "claude", "exit 0")
+	t.Setenv("PATH", binDir)
+	if err := os.WriteFile(filepath.Join(dir, "agy.conf"), []byte("type=provider\nprovider=agy\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	l := &launcher{dir: dir, profileDirs: filepath.Join(dir, "profiles"), version: "test"}
+	out, rc := doctorOutput(t, l, "agy")
+	if rc != 0 {
+		t.Fatalf("doctor agy rc=%d:\n%s", rc, out)
+	}
+	if !strings.Contains(out, "OK provider bridge: agy installed") {
+		t.Fatalf("expected agy bridge OK row, got:\n%s", out)
+	}
+	if strings.Contains(out, "cliproxyapi") {
+		t.Fatalf("doctor agy must not mention cliproxyapi:\n%s", out)
+	}
+}
+
+func TestAgyAddProvidersAndLogin(t *testing.T) {
+	binDir := t.TempDir()
+	writeFakeBin(t, binDir, "agy", "printf 'claude-alpha-high\\tAlpha High\\n'")
+	t.Setenv("PATH", binDir)
+
+	providers, haveBridge := addProviders()
+	if haveBridge {
+		t.Fatal("haveBridge should be false without cliproxyapi")
+	}
+	if !slices.Equal(providers, []string{"agy"}) {
+		t.Fatalf("addProviders() = %v, want [agy]", providers)
+	}
+	kind, prov, ok := methodAction("4", providers, haveBridge)
+	if !ok || kind != "provider" || prov != "agy" {
+		t.Fatalf("choice 4 = (%q, %q, %v), want (provider, agy, true)", kind, prov, ok)
+	}
+	kind, _, ok = methodAction("5", providers, haveBridge)
+	if !ok || kind != "more" {
+		t.Fatalf("choice 5 = (%q, %v), want (more, true)", kind, ok)
+	}
+
+	dir := t.TempDir()
+	l := &launcher{dir: dir, profileDirs: filepath.Join(dir, "profiles")}
+	if !l.providerLogin("myagy", "agy") {
+		t.Fatal("providerLogin(agy) failed when agy models succeeded")
+	}
+	if _, err := os.Stat(filepath.Join(dir, "auth", "myagy")); err == nil {
+		t.Fatal("providerLogin(agy) must not create cliproxyapi auth directory")
+	}
+
+	// Signed-out agy must fail cleanly.
+	writeFakeBin(t, binDir, "agy", "exit 1")
+	if l.providerLogin("myagy", "agy") {
+		t.Fatal("providerLogin(agy) succeeded when agy models failed")
+	}
+}
+
+func TestAgyGetJSONEmitsTiersRouteWithoutSettingsFallback(t *testing.T) {
+	dir := t.TempDir()
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	// Put a settings.json fallback for haiku that is NOT declared in agy.conf.
+	claudeDir := filepath.Join(home, ".claude")
+	if err := os.MkdirAll(claudeDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(claudeDir, "settings.json"),
+		[]byte(`{"env":{"ANTHROPIC_DEFAULT_HAIKU_MODEL":"settings-haiku-fallback"}}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	conf := "type=provider\nprovider=agy\nenv.ANTHROPIC_DEFAULT_OPUS_MODEL=claude-alpha-high\n"
+	if err := os.WriteFile(filepath.Join(dir, "agy.conf"), []byte(conf), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	l := &launcher{dir: dir, profileDirs: filepath.Join(dir, "profiles")}
+	out, rc := captureStdout(t, func() int { return l.getSet("get", []string{"agy", "--json"}) })
+	if rc != 0 {
+		t.Fatalf("get agy --json rc=%d out=%q", rc, out)
+	}
+	var doc struct {
+		Type       string            `json:"type"`
+		Tiers      map[string]string `json:"tiers"`
+		TiersRoute map[string]string `json:"tiers_route"`
+	}
+	if err := json.Unmarshal([]byte(out), &doc); err != nil {
+		t.Fatalf("unmarshal get --json: %v\n%s", err, out)
+	}
+	if doc.Type != "provider" {
+		t.Fatalf("type = %q, want provider", doc.Type)
+	}
+	if doc.TiersRoute["opus"] != "claude-alpha-high" {
+		t.Fatalf("tiers_route.opus = %q, want claude-alpha-high", doc.TiersRoute["opus"])
+	}
+	if _, leaked := doc.TiersRoute["haiku"]; leaked {
+		t.Fatalf("tiers_route must not include settings.json fallback, got %v", doc.TiersRoute)
+	}
+}

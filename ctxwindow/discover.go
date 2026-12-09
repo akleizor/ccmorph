@@ -314,7 +314,7 @@ func ProbeAll(parent context.Context, profiles []string, o Options) Run {
 			}
 			op := BuildOpener()
 			lt := o.ProbeTimeout
-			if lt > listTimeout {
+			if handle == "" && lt > listTimeout {
 				lt = listTimeout
 			}
 			listTO := time.Duration(lt * float64(time.Second))

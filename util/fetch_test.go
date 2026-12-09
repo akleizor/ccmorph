@@ -55,6 +55,33 @@ func TestModelServedRulesBeforeAnyRequest(t *testing.T) {
 	}
 }
 
+func TestProviderModelServedCoversTiersDiscoveredAndUnprobed(t *testing.T) {
+	probed := map[string]int64{
+		"claude-alpha-high": 1000000,
+		"gemini-beta-low":   1000000,
+	}
+	misses := map[string]string{"claude-unsizeable": "2026-12-10"}
+	for _, c := range []struct {
+		want       string
+		discovered map[string]int64
+		misses     map[string]string
+		rc         Served
+	}{
+		{"opus", nil, nil, ServedYes},
+		{"sonnet[1m]", probed, nil, ServedYes},
+		{"claude-alpha-high", probed, nil, ServedYes},
+		{"claude-alpha-high[1m]", probed, nil, ServedYes},
+		{"claude-unsizeable", probed, misses, ServedYes},
+		{"claude-alpha", probed, misses, ServedNo},
+		{"claude-alpha-high", nil, nil, ServedUnknown},
+		{"", probed, nil, ServedUnknown},
+	} {
+		if got := ProviderModelServed(c.want, c.discovered, c.misses); got != c.rc {
+			t.Errorf("ProviderModelServed(%q, %v, %v) = %d, want %d", c.want, c.discovered, c.misses, got, c.rc)
+		}
+	}
+}
+
 func TestEffectiveACWFollowsTheEnginesOrder(t *testing.T) {
 	for _, c := range []struct{ env, saved, derived, want string }{
 		{"50000", "300000", "784000", "100000"}, // env is clamped, not dropped
