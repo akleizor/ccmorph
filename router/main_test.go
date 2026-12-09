@@ -833,3 +833,57 @@ func TestOnWithoutProfilesSaysThereIsNothingToRoute(t *testing.T) {
 		}
 	})
 }
+
+func TestEnableDisableTogglesOneProfileAndKeepsTheRest(t *testing.T) {
+	oneProfile(t)
+	seed := `{
+  "enabled": true,
+  "profiles": {
+    "here": { "class": "subscription", "reserved": true },
+    "other": { "class": "free" }
+  }
+}
+`
+	if err := os.WriteFile(ConfigPath(), []byte(seed), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	var out, errOut bytes.Buffer
+	if code := Main([]string{"disable", "here"}, strings.NewReader(""), &out, &errOut); code != 0 {
+		t.Fatalf("disable exit %d: %s", code, errOut.String())
+	}
+	c, err := LoadConfig()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !c.Enabled || !c.Profiles["here"].Disabled || c.Profiles["here"].Class != "subscription" || c.Profiles["other"].Class != "free" {
+		t.Fatalf("disable lost unrelated keys: %+v", c)
+	}
+	out.Reset()
+	errOut.Reset()
+	if code := Main([]string{"enable", "here"}, strings.NewReader(""), &out, &errOut); code != 0 {
+		t.Fatalf("enable exit %d: %s", code, errOut.String())
+	}
+	c, err = LoadConfig()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if c.Profiles["here"].Disabled || c.Profiles["here"].Reserved || c.Profiles["here"].Class != "subscription" {
+		t.Fatalf("enable did not clear disabled/reserved or dropped class: %+v", c.Profiles["here"])
+	}
+	// Refusals leave router.json untouched.
+	for _, tc := range []struct {
+		args []string
+		code int
+	}{
+		{[]string{"enable"}, 2},
+		{[]string{"disable", "--bogus"}, 2},
+		{[]string{"enable", "here", "extra"}, 2},
+		{[]string{"enable", "missing"}, 1},
+	} {
+		out.Reset()
+		errOut.Reset()
+		if got := Main(tc.args, strings.NewReader(""), &out, &errOut); got != tc.code {
+			t.Fatalf("%v exit %d, want %d (stderr=%q)", tc.args, got, tc.code, errOut.String())
+		}
+	}
+}

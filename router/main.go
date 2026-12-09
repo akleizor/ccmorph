@@ -18,7 +18,7 @@ import (
 	"github.com/akleizor/ccmorph/util"
 )
 
-const Usage = "ccmorph router [on|off|status|dispatch [--dry-run]|accept|report]"
+const Usage = "ccmorph router [on|off|enable|disable|status|dispatch [--dry-run]|accept|report]"
 
 // stdinIsTerminal reports whether the brief's reader is a person's terminal.
 // A variable so a test can pin the terminal's answer without owning one.
@@ -97,6 +97,34 @@ func Main(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 			}
 		} else {
 			fmt.Fprintln(stdout, "Router off. New sessions start without it.")
+		}
+		return 0
+	case "enable", "disable":
+		if len(args) == 0 {
+			fmt.Fprintf(stderr, "ccmorph: router: %s needs a profile name\n", verb)
+			fmt.Fprintln(stderr, "usage: "+Usage)
+			return 2
+		}
+		if strings.HasPrefix(args[0], "-") {
+			return refuse(stderr, args[0])
+		}
+		if len(args) > 1 {
+			return refuse(stderr, args[1])
+		}
+		name := args[0]
+		if !slices.Contains(profileNames(), name) {
+			fmt.Fprintf(stderr, "ccmorph: router: unknown profile '%s'\n", name)
+			return 1
+		}
+		on := verb == "enable"
+		if err := SetProfileEnabled(name, on); err != nil {
+			fmt.Fprintln(stderr, "ccmorph: router:", err)
+			return 1
+		}
+		if on {
+			fmt.Fprintf(stdout, "%s enabled for routing.\n", name)
+		} else {
+			fmt.Fprintf(stdout, "%s disabled for routing.\n", name)
 		}
 		return 0
 	case "status":

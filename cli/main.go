@@ -1120,7 +1120,8 @@ Omit the profile to list every profile.`},
 		"the subscription furthest behind its pace, then paid API keys; inside a\n" +
 		"profile, the cheapest model that fits the task's kind and tier.\n" +
 		"status lists each profile's class and pace, and a legend under the table\n" +
-		"defines both. dispatch \"<task>\" runs a task where the router picks; with\n" +
+		"defines both. enable <profile> and disable <profile> turn routing on or off\n" +
+		"for one profile. dispatch \"<task>\" runs a task where the router picks; with\n" +
 		"--dry-run it only shows that pick: it runs no worker and reserves no\n" +
 		"route. report checks the last day's routes, shows each one's verdict,\n" +
 		"and lists the route ids accept takes. accept ID pass|fail records\n" +
