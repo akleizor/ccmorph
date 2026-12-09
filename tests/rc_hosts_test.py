@@ -2565,7 +2565,7 @@ def test_recovery_uses_one_live_scoped_snapshot(tmp_path, monkeypatch):
         clock[0] += m.RECOVER_EVERY
         batch = requests[start:]
         assert [_gh1202_cursor(r) for r in batch if r.get_method() == "GET"] == cursors
-        return [(r.full_url.removeprefix(m.API), json.loads(r.data))
+        return [(r.full_url, json.loads(r.data))
                 for r in batch if r.get_method() == "POST"]
 
     for _ in range(2):
@@ -2574,10 +2574,10 @@ def test_recovery_uses_one_live_scoped_snapshot(tmp_path, monkeypatch):
     phase[0] = "active"
     assert sweep([None, "p2"]) == []
     first = sweep([None, "p2"])
-    assert ("/v1/environments/env_fresh/bridge/reconnect", {"session_id": "cse_fresh"}) in first
+    assert (m.API + "/v1/environments/env_fresh/bridge/reconnect", {"session_id": "cse_fresh"}) in first
     assert {k[0] for k in state.retries} == set(expected)
     assert all(body["session_id"] in {"cse_fresh", "cse_missing", "cse_expired", "cse_malformed"}
-               and path == f"/v1/environments/env_{body['session_id'][4:]}/bridge/reconnect"
+               and path == m.API + f"/v1/environments/env_{body['session_id'][4:]}/bridge/reconnect"
                for path, body in first)
     before = {k: (r.tries, r.due, r.stop) for k, r in state.retries.items()}
     monkeypatch.setattr(m, "account_name", lambda: None)
