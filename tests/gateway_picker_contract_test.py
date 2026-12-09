@@ -488,9 +488,13 @@ def test_copied_lib_copies_source_not_the_checkouts_incidental_contents_issue_22
     # checkout, and the socket still lands inside the checkout, where the
     # copy must not reach it.
     monkeypatch.chdir(planted)
-    sock = socket.socket(socket.AF_UNIX)
+    sock = None
     try:
         try:
+            # A seccomp sandbox can refuse the socket's creation, not just its
+            # bind — the same refusal either way, so the creation sits inside
+            # the guard the bind already answers to.
+            sock = socket.socket(socket.AF_UNIX)
             sock.bind('daemon.sock')
         except PermissionError:
             # A sandboxed runner refuses the bind — the same refusal that skips
@@ -500,7 +504,8 @@ def test_copied_lib_copies_source_not_the_checkouts_incidental_contents_issue_22
                         "runs this test outside any sandbox")
         lib = copied_lib(tmp_path)
     finally:
-        sock.close()
+        if sock is not None:
+            sock.close()
         shutil.rmtree(planted, ignore_errors=True)
     assert (lib.parent / 'libexec').is_dir()  # the runtime is copied
     assert not (lib.parent / planted.name).exists()  # the planted tool data is not

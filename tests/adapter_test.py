@@ -1469,6 +1469,11 @@ class AdapterTest(unittest.TestCase):
         try:
             finder.connect(("10.255.255.255", 1))   # picks the route; sends nothing
             lan = finder.getsockname()[0]
+        except OSError:
+            # No route to pick one by — this machine has no outbound address at
+            # all, which is the same absent premise as the no-second-address
+            # answer below, reached honestly instead of as a crash.
+            lan = "127.0.0.1"
         finally:
             finder.close()
         if lan in ("0.0.0.0", "127.0.0.1"):
