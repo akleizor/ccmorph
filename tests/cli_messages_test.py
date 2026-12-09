@@ -612,6 +612,11 @@ def test_add_claude_account_without_claude_names_the_missing_cli_gh_789(tmp_path
     state, home, bindir, tmp = (tmp_path / d for d in ('state', 'home', 'bin', 'tmp'))
     for d in (state, home, bindir, tmp):
         d.mkdir()
+    # The keychain is the operator's login keychain even under a scratch HOME:
+    # the token add must not reach it, and "no keychain" is the state where the
+    # conf keeps the token. bindir is first on PATH, so this stub answers.
+    (bindir / 'security').write_text('#!/bin/sh\nexit 1\n')
+    (bindir / 'security').chmod(0o755)
     # The system directories keep every tool but claude: the gate's machine
     # carries the real one, and a PATH that found it would answer before the
     # refusal the test is about ever ran (#414).
@@ -646,6 +651,11 @@ def test_add_claude_account_without_claude_names_the_missing_cli_gh_789(tmp_path
                             capture_output=True, text=True, timeout=HANG_TIMEOUT)
     assert result.returncode == 0, result.stdout + result.stderr
     assert 'Added' in result.stdout, result.stdout
+    # The successful add wrote where this test's own env points — not into an
+    # inherited private handoff that would have outranked CCMORPH_STATE_DIR —
+    # and left both halves of the profile there before the test removes them.
+    assert (state / 'demo.conf').is_file(), result.stdout + result.stderr
+    assert (state / 'profiles' / 'demo').is_dir(), result.stdout + result.stderr
     # The same sign-in on a PATH that does hold claude reaches its login:
     # the answer above refuses only a machine with no claude to run. (The
     # fake signs in no one, so the add still ends 1 — past the refusal.)

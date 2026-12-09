@@ -20,6 +20,21 @@ socketserver.TCPServer.request_queue_size = 128
 collect_ignore = [] if os.environ.get("CCMORPH_TIMEOUT_REPRO") else ["timeout_verdict_test.py"]
 
 
+# GH-1305: profile paths are inherited environment. A session that exports
+# _CCMORPH_DIR or _CCMORPH_PROFILE_DIRS hands every child the CLI starts its
+# private state roots — cli/launch.go's fromEnv prefers them over
+# CCMORPH_STATE_DIR and XDG_CONFIG_HOME — so a test that pins its scratch state
+# in the subprocess env still wrote a profile into the operator's. The public
+# roots leak the same way on their own. Discard the four inherited overrides
+# once, at session start: before any setUpClass or module fixture builds a
+# child environment, in the controller and in every xdist worker. A test that
+# sets one itself, after this point, keeps it.
+@pytest.hookimpl(tryfirst=True)
+def pytest_sessionstart(session):
+    for name in ("XDG_CONFIG_HOME", "CCMORPH_STATE_DIR", "_CCMORPH_DIR", "_CCMORPH_PROFILE_DIRS"):
+        os.environ.pop(name, None)
+
+
 # HTTPServer.server_bind resolves its own address with socket.getfqdn, a reverse
 # DNS lookup of 127.0.0.1 that can stall for tens of seconds on macOS; every fake
 # gateway here binds loopback and never uses the name. Subprocess fakes the tests
