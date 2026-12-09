@@ -205,8 +205,9 @@ type Server struct {
 	// every potentially billable upstream attempt reserves the launch's
 	// declared per-attempt maximum before the wire send, and a local denial
 	// ends the exchange before transport retries, the breaker and any receipt.
-	Budget *TicketAllowance
-	mask   *masker // CCMORPH_MASK: secrets go upstream as placeholders
+	Budget  *TicketAllowance
+	Guarded bool
+	mask    *masker // CCMORPH_MASK: secrets go upstream as placeholders
 	// Upstream is the profile's CCMORPH_UPSTREAM_PROXY, parsed once at Listen:
 	// the remote client dials through it, so a native gateway the process
 	// cannot reach still serves. nil: the environment resolves each call.
@@ -229,7 +230,7 @@ func NewServer(target string) *Server {
 
 func (s *Server) setClients() {
 	redirect := checkRedirect
-	if s.Budget != nil {
+	if s.Guarded || s.Budget != nil {
 		// A guarded launch never replays a paid request at a redirect's word
 		// (#1285): an unfollowed 3xx is handed to the client whole, and if the
 		// client follows it, that follow is a new request back through this
@@ -505,7 +506,11 @@ func (s *Server) relay(rq *request) {
 	// the metadata-only paths pass unmetered, the billable ones carry the
 	// meter flag into open, and an operation the guard has no rule for ends
 	// here, locally, before any upstream byte (#1285).
-	if s.Budget != nil {
+	if s.Guarded || s.Budget != nil {
+		if s.Routes != nil && !shaMatches(bearerKey(rq.header), s.Routes.keySHA256) {
+			rq.fail(401)
+			return
+		}
 		metered, allowed := guardedOperation(rq.r.Method, rq.path)
 		if !allowed {
 			rq.errorBody(http.StatusPaymentRequired, guardPathRefusedBody(rq.r.Method, rq.path))
@@ -705,7 +710,8 @@ func (s *Server) relay(rq *request) {
 	}
 	status := up.resp.StatusCode
 	ctype := up.resp.Header.Get("Content-Type")
-	restored := !isStream && resent && haveFirst && status >= 400 && status < 500 && !retryStatus(status)
+	restored := !isStream && resent && haveFirst && status >= 400 && status < 500 && !retryStatus(status) &&
+		!(s.Guarded && status == http.StatusPaymentRequired)
 	if restored {
 		data, ctype, status = firstData, firstType, 400 // only a 400 is resent
 	}
@@ -726,6 +732,9 @@ func (s *Server) relay(rq *request) {
 				h.Add(k, v)
 			}
 		}
+	}
+	if s.Guarded || s.Budget != nil {
+		guardRedirect(status, h)
 	}
 	if restored {
 		h.Set("Content-Type", ctype)

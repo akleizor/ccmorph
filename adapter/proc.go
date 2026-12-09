@@ -18,6 +18,7 @@ import (
 
 	"github.com/akleizor/ccmorph/quirks"
 	"github.com/akleizor/ccmorph/shim"
+	"github.com/akleizor/ccmorph/util"
 	pidstate "github.com/akleizor/ccmorph/util/proc"
 )
 
@@ -323,7 +324,7 @@ func shimGetenv(env map[string]string) func(string) string {
 		if v, ok := env[k]; ok {
 			return v
 		}
-		if k == "CCMORPH_UPSTREAM_PROXY" {
+		if k == "CCMORPH_UPSTREAM_PROXY" || k == util.RemainingBudgetEnv || k == util.MaxAttemptBudgetEnv {
 			return ""
 		}
 		return os.Getenv(k)

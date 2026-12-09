@@ -62,84 +62,25 @@ func adapterStart(args []string, _ io.Reader, out, errw io.Writer) int {
 	return spawnAdapter(core, profile, model, []string{"--parent-pid", parent}, false, logPath, out, errw)
 }
 
-// GuardedAdapter starts the one adapter a guarded launch (issue #1285) may
-// use: a private one, tailed to this process — the launcher, which lives as
-// long as the session — and registered nowhere, so no other session can find
-// it or join it. A shared adapter serves its profile without a guard, and its
-// allowance belongs to whoever started it; a guarded session that joined one
-// would silently have none. The child inherits this environment, so the
-// budget knobs reach its shim, which runs the guard. pid and port are the
-// ready adapter's; refused is the adapter's own refusal line, verbatim, when
-// it refused — the whole message, to be passed through untouched (#374).
-// A profile that would serve natively (no shim in front of the provider) is
-// refused too: a native fast path is the bypass the guard cannot police.
-func GuardedAdapter(core, profile, model, logPath string, errw io.Writer) (pid int, port string, refused string, err error) {
-	bare := modelid.TrimWindowMarker(model)
-	argv := []string{"adapter", profile, "--auto", "--parent-pid", strconv.Itoa(os.Getpid())}
-	if bare != "" {
-		argv = append(argv, "--model", bare)
+// GuardedAdapter uses the usual readiness protocol but sends a validated pair
+// only to a private adapter. The stop handle belongs to that exact child.
+func GuardedAdapter(core, profile, model, logPath string, budget *TicketBudget, errw io.Writer) (pid int, port string, stop func(), ok bool) {
+	var out strings.Builder
+	var child *os.Process
+	code := spawnAdapterProcess(core, profile, model, []string{"--parent-pid", strconv.Itoa(os.Getpid())},
+		false, logPath, &out, errw, budget, &child)
+	if code != 0 {
+		return 0, "", nil, false
 	}
-	logf, lerr := os.OpenFile(logPath, os.O_WRONLY|os.O_APPEND|os.O_CREATE, 0o600)
-	if lerr != nil {
-		logf, _ = os.OpenFile(os.DevNull, os.O_WRONLY, 0)
+	_, ready, _ := strings.Cut(out.String(), "\n")
+	value := strings.TrimSpace(strings.TrimPrefix(ready, "PORT="))
+	portNumber, err := strconv.Atoi(value)
+	if !strings.HasPrefix(ready, "PORT=") || err != nil || portNumber < 1 || portNumber > 65535 {
+		_ = child.Signal(syscall.SIGTERM)
+		fmt.Fprintln(errw, "ccmorph: a guarded launch needs a private shim listener; choose a supported gateway or relaunch without the budget knobs")
+		return 0, "", nil, false
 	}
-	defer logf.Close()
-	ready, cerr := os.CreateTemp(os.Getenv("TMPDIR"), "ccmorph-adapter-ready.")
-	if cerr != nil {
-		return 0, "", "", cerr
-	}
-	defer os.Remove(ready.Name())
-	defer ready.Close()
-	cmd := exec.Command(core, argv...)
-	devnull, _ := os.Open(os.DevNull)
-	defer devnull.Close()
-	cmd.Stdin, cmd.Stdout, cmd.Stderr = devnull, ready, logf
-	if serr := cmd.Start(); serr != nil {
-		return 0, "", "", serr
-	}
-	died := make(chan struct{})
-	go func() { _ = cmd.Wait(); close(died) }()
-	firstLine := func() string {
-		b, _ := os.ReadFile(ready.Name())
-		line, _, _ := strings.Cut(string(b), "\n")
-		return line
-	}
-	guardRefused := "a guarded launch cannot serve this profile natively: a native route bypasses the shim that enforces the budget knobs; start this session without them"
-	fail := func(msg string) (int, string, string, error) {
-		_ = syscall.Kill(cmd.Process.Pid, syscall.SIGTERM)
-		fmt.Fprintln(errw, "ccmorph: "+msg)
-		return 0, "", "", fmt.Errorf("%s", msg)
-	}
-	start := adapterNow()
-	tick, stopTick := adapterTicker()
-	defer stopTick()
-	for {
-		line := firstLine()
-		switch {
-		case strings.HasPrefix(line, "PORT="):
-			return cmd.Process.Pid, strings.TrimPrefix(line, "PORT="), "", nil
-		case line == "NATIVE=1":
-			return fail(guardRefused)
-		case strings.HasPrefix(line, "EXIT="):
-			_ = syscall.Kill(cmd.Process.Pid, syscall.SIGTERM)
-			return 0, "", strings.TrimPrefix(line, "EXIT="), fmt.Errorf("adapter refused")
-		}
-		select {
-		case <-died:
-			if line = firstLine(); strings.HasPrefix(line, "PORT=") {
-				return cmd.Process.Pid, strings.TrimPrefix(line, "PORT="), "", nil
-			} else if line == "NATIVE=1" {
-				return fail(guardRefused)
-			} else if strings.HasPrefix(line, "EXIT=") {
-				return 0, "", strings.TrimPrefix(line, "EXIT="), fmt.Errorf("adapter refused")
-			}
-			return fail(fmt.Sprintf("'%s': adapter exited before readiness; session not started.", profile))
-		case <-tick:
-		}
-		if adapterNow().Sub(start) >= adapterReadyLimit() {
-			return fail(fmt.Sprintf("'%s': adapter timed out; session not started.", profile))
-		}
-	}
+	return child.Pid, value, func() { _ = child.Signal(syscall.SIGTERM) }, true
 }
 
 // spawnAdapter starts `<core> adapter <profile> --auto [--model m] <lifetime>`
@@ -149,6 +90,11 @@ func GuardedAdapter(core, profile, model, logPath string, errw io.Writer) (pid i
 // of its own, so a Ctrl-C or a hang-up on the terminal of the launch that
 // happened to start it never reaches the sessions that joined it.
 func spawnAdapter(core, profile, model string, lifetime []string, detach bool, logPath string, out, errw io.Writer) int {
+	return spawnAdapterProcess(core, profile, model, lifetime, detach, logPath, out, errw, nil, nil)
+}
+
+func spawnAdapterProcess(core, profile, model string, lifetime []string, detach bool, logPath string, out, errw io.Writer,
+	budget *TicketBudget, process **os.Process) int {
 	// The bare id is the one the adapter is asked for and the one the
 	// progress line names: a trailing [1m] is ccmorph's own context-window
 	// marker, an internal that a person saw in "Starting adapter for
@@ -163,6 +109,9 @@ func spawnAdapter(core, profile, model string, lifetime []string, detach bool, l
 	if err != nil {
 		logf, _ = os.OpenFile(os.DevNull, os.O_WRONLY, 0)
 	}
+	if logf == nil {
+		return 1
+	}
 	defer logf.Close()
 	ready, err := os.CreateTemp(os.Getenv("TMPDIR"), "ccmorph-adapter-ready.")
 	if err != nil {
@@ -171,6 +120,10 @@ func spawnAdapter(core, profile, model string, lifetime []string, detach bool, l
 	defer os.Remove(ready.Name())
 	defer ready.Close()
 	cmd := exec.Command(core, argv...)
+	if budget != nil {
+		cmd.Env = append(WithoutTicketBudget(os.Environ()), RemainingBudgetEnv+"="+strconv.FormatInt(budget.Remaining, 10),
+			MaxAttemptBudgetEnv+"="+strconv.FormatInt(budget.MaxAttempt, 10))
+	}
 	devnull, _ := os.Open(os.DevNull)
 	defer devnull.Close()
 	cmd.Stdin, cmd.Stdout, cmd.Stderr = devnull, ready, logf
@@ -180,6 +133,9 @@ func spawnAdapter(core, profile, model string, lifetime []string, detach bool, l
 	if cmd.Start() != nil {
 		fmt.Fprintf(errw, "ccmorph: '%s': adapter exited before readiness; session not started.\n", profile)
 		return 1
+	}
+	if process != nil {
+		*process = cmd.Process
 	}
 	died := make(chan struct{})
 	go func() { _ = cmd.Wait(); close(died) }()
@@ -197,7 +153,7 @@ func spawnAdapter(core, profile, model string, lifetime []string, detach bool, l
 	tick, stopTick := adapterTicker()
 	defer stopTick()
 	fail := func(msg string) int {
-		_ = syscall.Kill(cmd.Process.Pid, syscall.SIGTERM)
+		_ = cmd.Process.Signal(syscall.SIGTERM)
 		fmt.Fprintln(errw, "ccmorph: "+msg)
 		return 1
 	}

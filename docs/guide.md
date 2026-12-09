@@ -102,6 +102,7 @@ keeps the full path, so it runs in the terminal you are already in; the next
 step keeps its bare spelling and is shown after the instruction to open a new
 terminal, where the bare command works.
 
+
 ## Updating
 
 A Homebrew install updates with `brew upgrade ccmorph` and is removed with
@@ -662,6 +663,27 @@ every five seconds. A selected-model startup that is not ready within 45 seconds
 stops with the log location instead of waiting silently for ten minutes. This
 bounds ccmorph's adapter wait, not Claude Code's subsequent MCP initialization
 or the gateway's time to answer a real prompt.
+
+### Guarded ticket launches
+
+For a shim-fronted API gateway, set both `CCMORPH_REMAINING_BUDGET_MICRO_USD`
+and `CCMORPH_MAX_ATTEMPT_MICRO_USD` on `ccmorph run`. Supply whole micro-USD,
+with a strictly positive maximum. A zero remainder deliberately blocks paid
+requests. The maximum must be an externally guaranteed bound for any attempt
+this launch can make, including input, output, cache, server-side tools and fees.
+A price estimate, receipt, or output-token limit is not such a guarantee.
+
+Each provider attempt reserves the maximum before sending, including retries.
+The private adapter never refunds a reservation, even for a failed, cancelled
+or cheaper request. On translated routes the reservation is made after the
+translator, at the provider connection. Unguarded routes refuse the opt-in;
+a translated model not already prepared must be selected on a new launch.
+
+The caller owns the ticket cap and lifetime spend. Serialize launches on one
+ticket or give concurrent launches disjoint allowances. Reconcile incomplete or
+unknown charges conservatively before supplying a fresh remainder to
+`ccmorph run <profile> --resume <session-id>`. Neither a new session header nor a
+client retry refills a running launch.
 
 ## Switching
 

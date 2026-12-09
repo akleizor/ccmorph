@@ -32,7 +32,9 @@ func bannerReadLimit() time.Duration {
 func ClipBanner(path string) string {
 	ctx, cancel := context.WithTimeout(context.Background(), bannerReadLimit())
 	defer cancel()
-	out, _ := exec.CommandContext(ctx, path, "-h").CombinedOutput()
+	cmd := exec.CommandContext(ctx, path, "-h")
+	cmd.Env = WithoutTicketBudget(cmd.Environ())
+	out, _ := cmd.CombinedOutput()
 	return string(out)
 }
 

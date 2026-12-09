@@ -328,16 +328,7 @@ openai-compatibility:
   override:
 %s`, ccMaxTokens, entries.String())
 	}
-	text := out.String()
-	if guardedLaunch() {
-		// A guarded launch (#1285) cannot let the translator re-send a refused
-		// or failed request behind the guard's back: the shim owns transport
-		// retries there, and each one reserves the remaining allowance again
-		// before it goes out. The translator's retry set gets nothing to replay.
-		text = strings.Replace(text, "request-retry: 3\n",
-			"# guarded launch: the shim owns transport retries and re-admits each one\nrequest-retry: 0\n", 1)
-	}
-	return text
+	return out.String()
 }
 
 // cloakNeverFor reports whether the translator at path is older than 8.0.34 and

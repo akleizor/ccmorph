@@ -71,7 +71,11 @@ var probeClient = newProbeClient
 // to another origin (CheckRedirect refuses it, which reads as a transport
 // error and so as indeterminate).
 func newProbeClient() *http.Client {
-	return &http.Client{CheckRedirect: shim.CheckRedirect, Transport: &http.Transport{
+	redirect := shim.CheckRedirect
+	if guardedLaunch() {
+		redirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
+	}
+	return &http.Client{CheckRedirect: redirect, Transport: &http.Transport{
 		Proxy: probeProxy, DisableKeepAlives: true, TLSClientConfig: netroute.ExtraCAs()}}
 }
 

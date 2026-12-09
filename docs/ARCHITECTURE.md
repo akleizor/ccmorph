@@ -61,6 +61,28 @@ not transfer ownership of those tools.
 This project-wide decision supersedes the temporary managed `claude` wrapper.
 Installer preservation tests and the public command manifest enforce the boundary.
 
+
+### Guarded ticket launches
+
+For a shim-fronted API gateway, set both `CCMORPH_REMAINING_BUDGET_MICRO_USD`
+and `CCMORPH_MAX_ATTEMPT_MICRO_USD` on `ccmorph run`. Supply whole micro-USD,
+with a strictly positive maximum. A zero remainder deliberately blocks paid
+requests. The maximum must be an externally guaranteed bound for any attempt
+this launch can make, including input, output, cache, server-side tools and fees.
+A price estimate, receipt, or output-token limit is not such a guarantee.
+
+Each provider attempt reserves the maximum before sending, including retries.
+The private adapter never refunds a reservation, even for a failed, cancelled
+or cheaper request. On translated routes the reservation is made after the
+translator, at the provider connection. Unguarded routes refuse the opt-in;
+a translated model not already prepared must be selected on a new launch.
+
+The caller owns the ticket cap and lifetime spend. Serialize launches on one
+ticket or give concurrent launches disjoint allowances. Reconcile incomplete or
+unknown charges conservatively before supplying a fresh remainder to
+`ccmorph run <profile> --resume <session-id>`. Neither a new session header nor a
+client retry refills a running launch.
+
 ## Code layout
 
 The `ccmorph` command is `ccmorph-core` itself: `bin/ccmorph` is a link to
