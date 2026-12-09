@@ -1,7 +1,10 @@
 package util
 
 import (
+	"net/http"
+	"net/http/httptest"
 	"strings"
+	"sync/atomic"
 	"testing"
 
 	"github.com/akleizor/ccmorph/ctxwindow"
@@ -68,5 +71,78 @@ func TestEffectiveACWFollowsTheEnginesOrder(t *testing.T) {
 		if got := ClampACW(in); got != want {
 			t.Errorf("clamp %s: got %s", in, got)
 		}
+	}
+}
+
+// TestFetchLoopbackNoproxyArgs pins #1243: loopback targets (127/8, ::1,
+// localhost) always carry --noproxy * so curl never routes a local bridge (and
+// its key) through an ambient proxy, while non-loopback gateways keep their
+// proxy route.
+func TestFetchLoopbackNoproxyArgs(t *testing.T) {
+	for _, k := range []string{"all_proxy", "ALL_PROXY", "http_proxy", "HTTP_PROXY", "https_proxy", "HTTPS_PROXY"} {
+		t.Setenv(k, "http://127.0.0.1:1")
+	}
+	hasNoproxy := func(args []string) bool {
+		for i := 0; i+1 < len(args); i++ {
+			if args[i] == "--noproxy" && args[i+1] == "*" {
+				return true
+			}
+		}
+		return false
+	}
+	for _, base := range []string{
+		"http://127.0.0.1:4100",
+		"http://127.42.0.1:4100",
+		"http://[::1]:4100",
+		"http://localhost:4100",
+		"https://localhost.:4100",
+	} {
+		got := curlArgsFor(listingArgs(base, "--max-time", "20"))
+		if !hasNoproxy(got) {
+			t.Errorf("loopback base %q: curl args %q missing --noproxy *", base, got)
+		}
+	}
+	for _, base := range []string{
+		"https://gateway.example.invalid",
+		"http://10.0.0.5:8080",
+	} {
+		got := curlArgsFor(listingArgs(base, "--max-time", "20"))
+		if hasNoproxy(got) {
+			t.Errorf("non-loopback base %q: curl args %q must not bypass ambient proxy", base, got)
+		}
+	}
+}
+
+// TestFetchModelsBypassesAmbientProxyForLoopback proves end to end with real
+// curl that ModelsAnswerWhy reaches a loopback bridge directly under hostile
+// all_proxy/http_proxy and sends nothing (neither request nor bridge key) to
+// the proxy (#1243).
+func TestFetchModelsBypassesAmbientProxyForLoopback(t *testing.T) {
+	var proxyHits atomic.Int32
+	proxy := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		proxyHits.Add(1)
+		w.WriteHeader(http.StatusBadGateway)
+	}))
+	defer proxy.Close()
+
+	bridge := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("x-api-key") != "bridge-secret-key" {
+			w.WriteHeader(http.StatusUnauthorized)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"data":[{"id":"gemini-4-carbon-low","object":"model"}]}`))
+	}))
+	defer bridge.Close()
+
+	for _, k := range []string{"all_proxy", "ALL_PROXY", "http_proxy", "HTTP_PROXY", "https_proxy", "HTTPS_PROXY"} {
+		t.Setenv(k, proxy.URL)
+	}
+	body, status, why, ok := ModelsAnswerWhy(bridge.URL, "bridge-secret-key")
+	if !ok || !strings.Contains(body, "gemini-4-carbon-low") {
+		t.Fatalf("ModelsAnswerWhy against loopback bridge under all_proxy: ok=%v status=%d why=%q body=%q", ok, status, why, body)
+	}
+	if hits := proxyHits.Load(); hits != 0 {
+		t.Fatalf("ambient proxy received %d request(s) meant for loopback bridge (leaking bridge key)", hits)
 	}
 }
