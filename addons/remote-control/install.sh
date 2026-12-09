@@ -25,6 +25,20 @@ if [[ "${1:-}" == --uninstall ]]; then
   exit 0
 fi
 
+# The commands and LaunchAgent run directly from this checkout.
+ROOT="${HERE:h:h}"
+if [[ -f "$ROOT/.git" ]]; then
+  GIT_DIR=$(git -C "$ROOT" rev-parse --absolute-git-dir)
+  GIT_COMMON_DIR=$(git -C "$ROOT" rev-parse --path-format=absolute --git-common-dir)
+  if [[ "$GIT_DIR" != "$GIT_COMMON_DIR" ]]; then
+    LOCK="$GIT_DIR/locked"
+    if [[ ! -f "$LOCK" || "$(<"$LOCK")" != 'Remote Control deployment' ]]; then
+      print -u2 "refusing: $ROOT is not locked for deployment; install from a permanent clone or use git worktree lock --reason 'Remote Control deployment'"
+      exit 1
+    fi
+  fi
+fi
+
 mkdir -p "$BIN"
 for cmd in ccmorph-rc ccmorph-rc-hosts; do
   if [[ -e "$BIN/$cmd" && ! -L "$BIN/$cmd" ]] || [[ -L "$BIN/$cmd" && "$(readlink "$BIN/$cmd")" != "$HERE/$cmd" ]]; then

@@ -5,7 +5,10 @@ import re
 from pathlib import Path
 import plistlib
 import subprocess
+import shutil
 import tempfile
+
+import pytest
 
 from support import HANG_TIMEOUT
 
@@ -18,7 +21,8 @@ README = INSTALL.parent / "README.md"
 INVOCATION = re.compile(r"(?<![\w-])ccmorph-rc\s+(\S+)")
 
 
-def test_supervisor_plist_is_interactive_and_kept_alive():
+@pytest.mark.parametrize("checkout", ["unlocked", "session-lock", "deployment-lock", "clone"])
+def test_supervisor_install_requires_a_durable_checkout(checkout):
     # A stub launchctl: bootstrap must not reach the operator's real launchd.
     with tempfile.TemporaryDirectory() as td:
         home = Path(td)
@@ -29,11 +33,40 @@ def test_supervisor_plist_is_interactive_and_kept_alive():
         (stub / "launchctl").chmod(0o755)
         env = {k: v for k, v in os.environ.items() if not k.startswith(("CCMORPH_", "_CCMORPH_"))}
         env.update(HOME=td, ZDOTDIR=td, XDG_CONFIG_HOME=str(home / ".config"),
-                   PATH=f"{stub}:/usr/bin:/bin")
-        done = subprocess.run(["zsh", str(INSTALL)], env=env, text=True,
+                   PATH=f"{stub}:{Path(shutil.which('git')).parent}:/usr/bin:/bin")
+        repo = home / "repo"
+        tree = home / "release"
+        git = ["git", "-C", str(repo), "-c", "core.hooksPath=/dev/null"]
+        def setup_git(*args):
+            subprocess.run([*git, *args], env=env, check=True, capture_output=True,
+                           timeout=HANG_TIMEOUT)
+
+        repo.mkdir()
+        setup_git("init", "-q")
+        addon = repo / "addons/remote-control"
+        shutil.copytree(INSTALL.parent, addon, ignore=shutil.ignore_patterns("__pycache__"))
+        setup_git("add", "addons")
+        setup_git("-c", "user.name=test", "-c", "user.email=test@example.invalid",
+                  "-c", "commit.gpgSign=false", "commit", "-qm", "fixture")
+        if checkout == "clone":
+            tree = repo
+        else:
+            reason = {"deployment-lock": "Remote Control deployment",
+                      "session-lock": "assistant session (pid 42 start Mon Dec 7 05:00:00 2026)"}.get(checkout)
+            lock = ["--lock", "--reason", reason] if reason else []
+            setup_git("worktree", "add", "--detach", *lock, str(tree), "HEAD")
+        installer = tree / INSTALL.relative_to(INSTALL.parents[2])
+        done = subprocess.run(["zsh", str(installer)], env=env, text=True,
                               capture_output=True, timeout=HANG_TIMEOUT)
+        plist_path = home / "Library/LaunchAgents/com.ccmorph.rc-hosts.plist"
+        if checkout in {"unlocked", "session-lock"}:
+            assert done.returncode != 0, done.stdout + done.stderr
+            assert "not locked for deployment" in done.stderr
+            assert not (home / ".local/bin").exists()
+            assert not plist_path.exists()
+            return
         assert done.returncode == 0, done.stdout + done.stderr
-        plist = plistlib.loads((home / "Library/LaunchAgents/com.ccmorph.rc-hosts.plist").read_bytes())
+        plist = plistlib.loads(plist_path.read_bytes())
         # Interactive lifts launchd's CPU/IO throttling, so the poll loop keeps
         # its bridges online on a heavily loaded Mac.
         assert plist["ProcessType"] == "Interactive"

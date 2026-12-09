@@ -37,6 +37,8 @@ addons/remote-control/install.sh   # the add-on: commands on PATH + supervisor L
 `addons/remote-control/install.sh --uninstall` stops the supervisor and removes what
 the installer added. The commands are symlinked into `~/.local/bin` and run from this
 tree, so the clone must stay; `git pull` and `make shim` update the add-on with it.
+If deploying from a linked worktree, run `git worktree lock --reason 'Remote Control deployment' .`
+from its root before installing and leave it locked until the add-on no longer uses it.
 
 ## First use
 
