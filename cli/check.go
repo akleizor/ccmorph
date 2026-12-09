@@ -95,7 +95,15 @@ func (l *launcher) check(args []string) int {
 		if r.OK {
 			verdict = "ok"
 		}
-		line := fmt.Sprintf("%s %s: %s on %s (HTTP %d, %d ms)", name, model, verdict, r.Route, r.Status, r.MS)
+		// The route is the request's protocol dialect, not a provider that
+		// was contacted; a status is printed only when a response carried
+		// one, so a transport failure shows its cause without a fake HTTP 0.
+		details := r.Route + " dialect"
+		if r.Status > 0 {
+			details += fmt.Sprintf(", HTTP %d", r.Status)
+		}
+		details += fmt.Sprintf(", %d ms", r.MS)
+		line := fmt.Sprintf("%s %s: %s (%s)", name, model, verdict, details)
 		if r.Note != "" {
 			line += ": " + r.Note
 		}

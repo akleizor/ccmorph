@@ -64,8 +64,11 @@ func TestCheckPrintsTheContractAndNeverTheKey(t *testing.T) {
 	}
 
 	out, errText, rc = checkOutput(t, l, "gw", "some-model")
-	if rc != 1 || !strings.HasPrefix(out, "gw some-model: refused on chat (HTTP 403, ") || strings.Contains(out+errText, key) {
+	if rc != 1 || !strings.HasPrefix(out, "gw some-model: refused (chat dialect, HTTP 403, ") {
 		t.Fatalf("rc %d, plain line %q, stderr %q", rc, out, errText)
+	}
+	if !strings.Contains(out, "may not use this model") || strings.Contains(out+errText, key) {
+		t.Fatalf("plain line %q, stderr %q", out, errText)
 	}
 }
 
