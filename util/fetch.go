@@ -235,13 +235,22 @@ func curlArgsFor(args []string) []string {
 	return args
 }
 
+// curlCmd is the one exec.Command("curl", ...) builder in the codebase:
+// credentials and proxy directives ride stdin (-K -), and any loopback target
+// in args carries --noproxy * so neither curlFed nor reachDial can route a
+// local bridge key through an ambient proxy (#1243, #1290).
+func curlCmd(config string, args []string) *exec.Cmd {
+	cmd := exec.Command("curl", append([]string{"-K", "-"}, curlArgsFor(args)...)...)
+	cmd.Stdin = strings.NewReader(config)
+	return cmd
+}
+
 // curlFed runs curl with a credential fed through its stdin config (-K -), so
 // a credential never appears on a command line.
 // shortcut: curl is the transport so the gateway test stubs keep answering; move to
 // net/http when those fixtures become a loopback server.
 func curlFed(config string, args []string, errw io.Writer) (string, error) {
-	cmd := exec.Command("curl", append([]string{"-K", "-"}, curlArgsFor(args)...)...)
-	cmd.Stdin = strings.NewReader(config)
+	cmd := curlCmd(config, args)
 	cmd.Stderr = errw
 	b, err := cmd.Output()
 	return string(b), err

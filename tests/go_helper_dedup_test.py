@@ -1217,3 +1217,42 @@ def test_a_planted_transcript_model_scan_fails_the_guard_issue_1147(tmp_path, mo
     monkeypatch.setattr(sys.modules[__name__], "ROOT", repo)
     with pytest.raises(AssertionError, match=r"router/hook\.go:\d+"):
         test_a_transcripts_model_is_scanned_only_through_util_issue_1147()
+
+
+# #1290: curlFed gained the loopback --noproxy * guard in #1243 while reachDial
+# kept its own exec.Command("curl", ...) and leaked the profile key to ambient
+# proxies. One builder (util.curlCmd in util/fetch.go) owns every curl exec.
+BARE_CURL_EXEC = re.compile(
+    r'exec\.Command(?:Context)?\([^)]*"curl"\s*[,)]')
+
+
+def bare_curl_execs(text):
+    """Line numbers of exec.Command(\"curl\"...) calls, comments blanked."""
+    if '"curl"' not in text:
+        return []
+    code = GO_COMMENT.sub(lambda m: re.sub(r'[^\n]', ' ', m.group()), text)
+    return [code.count("\n", 0, m.start()) + 1 for m in BARE_CURL_EXEC.finditer(code)]
+
+
+def test_curl_is_execd_only_through_curl_cmd_issue_1290():
+    curl_home = ROOT / "util" / "fetch.go"
+    offenders = [f"{path.relative_to(ROOT)}:{n}"
+                 for path in go_sources()
+                 if not path.name.endswith("_test.go") and path != curl_home
+                 for n in bare_curl_execs(path.read_text())]
+    assert not offenders, (
+        'exec.Command("curl", ...) outside util.curlCmd (#1290 — route every '
+        "curl exec through util.curlCmd so loopback targets always bypass "
+        "ambient proxies): " + "; ".join(offenders))
+    assert bare_curl_execs(curl_home.read_text()), (
+        f"util.curlCmd is no longer in {curl_home.relative_to(ROOT)}")
+
+
+def test_a_planted_curl_exec_fails_the_guard_issue_1290(tmp_path, monkeypatch):
+    repo = checkout(tmp_path)
+    planted = repo / "util" / "reach.go"
+    planted.parent.mkdir(parents=True)
+    planted.write_text('package util\nimport "os/exec"\nfunc f() { _ = exec.Command("curl", "http://127.0.0.1") }\n')
+    monkeypatch.setattr(sys.modules[__name__], "ROOT", repo)
+    with pytest.raises(AssertionError, match=r"util/reach\.go:3"):
+        test_curl_is_execd_only_through_curl_cmd_issue_1290()

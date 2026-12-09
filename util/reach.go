@@ -338,6 +338,7 @@ type reachProbe struct {
 	config  string // curl's stdin config: the key, the profile's proxy route
 	base    string // the gateway endpoint, for the sentence's host and port
 	via     bool   // the request goes through the profile's own proxy
+	tunnel  bool   // strict dial may use a proxy: emit --proxytunnel
 	strict  bool   // only a completed header block is an answer (ReachGatewayStatus)
 	env     []string
 	start   time.Time     // when the probe began
@@ -386,14 +387,16 @@ func reachRoute(base, key, via string, strip []string, progress func(), now func
 	bound := reachBound()
 	listing := ctxwindow.APIURL(base, "/v1/models?limit=1000")
 	config, viaProxy := keyedConfig(key), false
-	if proxy := netroute.Parse(via); proxy != nil {
+	u, uErr := url.Parse(listing)
+	exempt := uErr == nil && netroute.Exempt(u)
+	if exempt {
+		// Bypass any ambient proxy (curl does not exempt numeric loopback from
+		// all_proxy/http_proxy) whether or not the profile names a via proxy (#1290).
+		config += "noproxy = \"*\"\n"
+	} else if proxy := netroute.Parse(via); proxy != nil {
 		// On curl's stdin, never its argv: the proxy URL may carry a password.
-		if u, err := url.Parse(listing); err == nil && netroute.Exempt(u) {
-			config += "noproxy = \"*\"\n"
-		} else {
-			config += "proxy = \"" + escCred(proxy.String()) + "\"\n"
-			viaProxy = true
-		}
+		config += "proxy = \"" + escCred(proxy.String()) + "\"\n"
+		viaProxy = true
 	}
 	var env []string
 	if len(strip) > 0 {
@@ -416,7 +419,8 @@ func reachRoute(base, key, via string, strip []string, progress func(), now func
 	// curl is stopped with a twentieth of the bound to spare, so the probe has
 	// returned, curl reaped, within the bound: never later than doctor's own
 	// request, in one dial or two.
-	p := reachProbe{listing: listing, config: config, base: base, via: viaProxy, env: env, strict: strict,
+	tunnel := strict && (viaProxy || (!exempt && hasEnvProxy(env)))
+	p := reachProbe{listing: listing, config: config, base: base, via: viaProxy, tunnel: tunnel, env: env, strict: strict,
 		start: start, stopAt: start.Add(bound - bound/20), bound: bound, now: now}
 	r, code, again := reachDial(p, min(bound, 2*time.Second), bound, false, progress)
 	if again <= 0 {
@@ -424,6 +428,28 @@ func reachRoute(base, key, via string, strip []string, progress func(), now func
 	}
 	r, code, _ = reachDial(p, again, again, true, progress)
 	return r, code
+}
+
+var proxyEnvKeys = []string{"HTTP_PROXY", "http_proxy", "HTTPS_PROXY", "https_proxy", "ALL_PROXY", "all_proxy"}
+
+// hasEnvProxy reports whether any curl proxy variable is non-empty in env
+// (or the current process environment when env is nil).
+func hasEnvProxy(env []string) bool {
+	if env == nil {
+		for _, k := range proxyEnvKeys {
+			if os.Getenv(k) != "" {
+				return true
+			}
+		}
+		return false
+	}
+	for _, kv := range env {
+		k, v, ok := strings.Cut(kv, "=")
+		if ok && v != "" && slices.Contains(proxyEnvKeys, k) {
+			return true
+		}
+	}
+	return false
 }
 
 // reachDial asks the gateway once, curl's connect bound and total window as
@@ -442,13 +468,17 @@ func reachDial(p reachProbe, connect, window time.Duration, retryAfter bool, pro
 	// answer and stays out (--suppress-connect-headers). A strict probe sends
 	// the body away (-o): what the endpoint sent is in the headers, and a body
 	// that never finishes must not bury a status that did.
-	args := []string{"-K", "-", "-sS", "-f", "-N", "-D", "-", "--suppress-connect-headers",
+	args := []string{"-sS", "-f", "-N", "-D", "-", "--suppress-connect-headers",
 		"--connect-timeout", seconds(connect), "--max-time", seconds(window)}
 	config := p.config
 	if p.strict {
 		// Forwarded HTTP responses do not identify their sender. Require a
-		// tunnel so a proxy's refusal cannot look like a destination response.
-		args = append(args, "--proxytunnel", "-o", os.DevNull)
+		// tunnel when a proxy may be in play so a proxy's refusal cannot look
+		// like a destination response; a direct dial drops --proxytunnel (#1290).
+		if p.tunnel {
+			args = append(args, "--proxytunnel")
+		}
+		args = append(args, "-o", os.DevNull)
 	}
 	if p.strict && strings.Contains(p.listing, "@") {
 		// The endpoint URL itself can carry credentials. Keep it off argv
@@ -458,8 +488,7 @@ func reachDial(p reachProbe, connect, window time.Duration, retryAfter bool, pro
 		args = append(args, p.listing)
 	}
 	args = append(args, "-H", "anthropic-version: 2023-06-01")
-	cmd := exec.Command("curl", args...)
-	cmd.Stdin = strings.NewReader(config)
+	cmd := curlCmd(config, args)
 	var complaint strings.Builder
 	got := httpBlocks{keep: p.strict}
 	cmd.Stdout, cmd.Stderr = &got, &complaint
