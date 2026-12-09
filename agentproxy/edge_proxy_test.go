@@ -146,7 +146,7 @@ type edgeRig struct {
 	ca        *CA
 }
 
-func newEdgeRig(t *testing.T, mutate func(*Edge, *edgeRig)) *edgeRig {
+func newEdgeRig(t *testing.T, mutate func(*Edge, *edgeRig), upstream ...*url.URL) *edgeRig {
 	t.Helper()
 	t.Setenv("HTTPS_PROXY", "")
 	t.Setenv("https_proxy", "")
@@ -176,7 +176,11 @@ func newEdgeRig(t *testing.T, mutate func(*Edge, *edgeRig)) *edgeRig {
 	write(t, rig.e.Inference, []byte("route\n"))
 	up := x509.NewCertPool()
 	up.AddCert(first.Certificate())
-	rig.p, err = Start(ca, Options{Edge: rig.e, Dir: rig.e.AgentsDir(), TLS: &tls.Config{RootCAs: up}, Logf: t.Logf})
+	opts := Options{Edge: rig.e, Dir: rig.e.AgentsDir(), TLS: &tls.Config{RootCAs: up}, Logf: t.Logf}
+	if len(upstream) > 0 {
+		opts.Upstream = upstream[0]
+	}
+	rig.p, err = Start(ca, opts)
 	if err != nil {
 		t.Fatal(err)
 	}

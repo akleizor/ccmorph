@@ -7,6 +7,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strings"
@@ -314,6 +315,7 @@ func TestHealthSwitchStripsForgedVerdictsAndRefusesTheWrongShape(t *testing.T) {
 		{http.MethodGet, msgs},
 		{http.MethodPost, "/v1/messages/count_tokens?beta=true"},
 		{http.MethodPost, "/v1/messages/stream"},
+		{http.MethodPost, "/v1/%6dessages"},
 	} {
 		if code, hdr := healthPost(t, r, bad.method, bad.path, healthID, "hprof"); code == 200 || hdr.Get(HealthVerdictHeader) != "" {
 			t.Errorf("%s %s answered %d", bad.method, bad.path, code)
@@ -324,20 +326,27 @@ func TestHealthSwitchStripsForgedVerdictsAndRefusesTheWrongShape(t *testing.T) {
 	}
 	r.quiet(t, r.route, "the route")
 
-	// a marked request addressed to another host is refused at the door too:
-	// an expectation must never ride to a host the interception never chose.
-	// (The rig's client speaks to the proxy in forward-proxy form for a plain
-	// http:// URL, so this reaches ServeHTTP without any CONNECT.)
-	req, _ := http.NewRequest(http.MethodPost, "http://proxy-audit.invalid/v1/messages", strings.NewReader(`{}`))
-	req.Header.Set(HealthExpectHeader, "hprof")
-	resp, err := r.client.Do(req)
-	if err != nil {
-		t.Fatal(err)
+	// Neither another host nor a plaintext request to the first-party host
+	// is the intercepted CONNECT/TLS exchange this proof is reserved for.
+	for _, url := range []string{"http://proxy-audit.invalid/v1/messages", "http://api.anthropic.com/v1/messages"} {
+		req, _ := http.NewRequest(http.MethodPost, url, strings.NewReader(`{}`))
+		req.Header.Set(HealthExpectHeader, "hprof")
+		req.Header.Set(SessionHeader, healthID)
+		resp, err := r.client.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		io.Copy(io.Discard, resp.Body)
+		resp.Body.Close()
+		if resp.StatusCode != http.StatusBadRequest || resp.Header.Get(HealthVerdictHeader) != "" {
+			t.Fatalf("a non-intercepted health request to %s answered %d", url, resp.StatusCode)
+		}
 	}
-	io.Copy(io.Discard, resp.Body)
-	resp.Body.Close()
-	if resp.StatusCode == 200 || resp.Header.Get(HealthVerdictHeader) != "" {
-		t.Fatalf("a marked request to another host answered %d", resp.StatusCode)
+	for _, values := range [][]string{{""}, {"invalid-profile"}, {"hprof", "hprof"}} {
+		code, hdr := r.send(t, msgs, healthID, "", []byte(`{}`), map[string]string{HealthExpectHeader: strings.Join(values, ",")})
+		if code != http.StatusBadRequest || hdr.Get(HealthVerdictHeader) != "" {
+			t.Fatalf("invalid expectation %q answered %d", values, code)
+		}
 	}
 }
 
@@ -407,5 +416,27 @@ func TestHealthSwitchVerdictNeedsTheExactReservedID(t *testing.T) {
 	code, hdr := healthPost(t, r, http.MethodPost, msgs, other, "hprof")
 	if code != 200 || hdr.Get(HealthVerdictHeader) != other+" hprof" {
 		t.Fatalf("its own id answered %d %q", code, hdr.Get(HealthVerdictHeader))
+	}
+}
+
+// A configured outbound proxy can return a valid Messages body with no direct
+// endpoint evidence. Even an exact stamped id/word from it is not proof.
+func TestHealthSwitchDoesNotStampAnUnverifiedReply(t *testing.T) {
+	t.Setenv("NO_PROXY", "127.0.0.1")
+	t.Setenv("no_proxy", "127.0.0.1")
+	hop := newHealthStub(t, "hop")
+	hop.forgeVerdict(healthID + " hprof")
+	via, err := url.Parse(hop.url)
+	if err != nil {
+		t.Fatal(err)
+	}
+	r := newEdgeRig(t, nil, via)
+	healthOn(t, r, healthID, "hprof", "http://health-upstream.invalid", "hk")
+	code, hdr := healthPost(t, r, http.MethodPost, msgs, healthID, "hprof")
+	if code != 200 || hop.count() != 1 || hdr.Get(HealthVerdictHeader) != "" {
+		t.Fatalf("an unverified 200 (hop requests %d) answered %d with verdict %q", hop.count(), code, hdr.Get(HealthVerdictHeader))
+	}
+	if !strings.Contains(r.log.String(), "unverified <- 200") {
+		t.Fatal("the response was not judged unverified")
 	}
 }

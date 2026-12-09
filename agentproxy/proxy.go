@@ -168,10 +168,9 @@ func Start(ca *CA, o Options) (*Proxy, error) {
 		},
 		ModifyResponse: func(r *http.Response) error {
 			d := r.Request.Context().Value(ctxKey{}).(*decision)
+			// An upstream cannot speak for this proxy's verdict, in either mode.
+			r.Header.Del(HealthVerdictHeader)
 			if d.edge != nil {
-				// Unconditionally: an endpoint can forge a status line to look
-				// served, but it cannot speak for this proxy's verdict.
-				r.Header.Del(HealthVerdictHeader)
 				if d.edge.asked != "" {
 					host, port := hostPort(r.Request.URL)
 					anthropicSigned := r.Header.Get("anthropic-organization-id") != ""
@@ -253,6 +252,10 @@ func (p *Proxy) Close() {
 
 func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	if r.Method == http.MethodConnect {
+		if p.Edge != nil && len(r.Header.Values(HealthExpectHeader)) != 0 {
+			writeAPIError(w, http.StatusBadRequest, errHealthShape.Error())
+			return
+		}
 		p.connect(w, r)
 		return
 	}
@@ -265,13 +268,13 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "agent proxy: no origin for "+r.URL.Path, http.StatusBadGateway)
 		return
 	}
-	p.forward(w, r, &u)
+	p.forward(w, r, &u, false)
 }
 
 // forward sends one request on: to the agent's pick when its agent has one,
 // else where it was going. At the edge every inference request is decided by
 // its switch words instead (edge.go).
-func (p *Proxy) forward(w http.ResponseWriter, r *http.Request, u *url.URL) {
+func (p *Proxy) forward(w http.ResponseWriter, r *http.Request, u *url.URL, intercepted bool) {
 	d := &decision{url: u}
 	if p.Edge != nil {
 		defer func() {
@@ -280,7 +283,7 @@ func (p *Proxy) forward(w http.ResponseWriter, r *http.Request, u *url.URL) {
 				w.WriteHeader(http.StatusBadGateway)
 			}
 		}()
-		if err := healthMark(r, u); err != nil {
+		if err := healthMark(r, u, intercepted); err != nil {
 			// A marked request that is not the one exact turn the contract
 			// allows is refused here, before anything of it is decided or
 			// forwarded: its expected word never rides another route.
@@ -479,7 +482,7 @@ func (p *Proxy) serveTLS(raw net.Conn) {
 		Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			u := *r.URL
 			u.Scheme, u.Host = firstParty.Scheme, firstParty.Host
-			p.forward(w, r, &u)
+			p.forward(w, r, &u, true)
 		}),
 		ReadHeaderTimeout: 5 * time.Minute,
 	}

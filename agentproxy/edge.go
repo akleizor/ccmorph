@@ -5,8 +5,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"github.com/akleizor/ccmorph/ordjson"
-	"github.com/akleizor/ccmorph/util/modelid"
 	"io"
 	"net"
 	"net/http"
@@ -19,6 +17,9 @@ import (
 	"sync"
 	"time"
 
+	"github.com/akleizor/ccmorph/ordjson"
+	"github.com/akleizor/ccmorph/profile"
+	"github.com/akleizor/ccmorph/util/modelid"
 	"github.com/akleizor/ccmorph/util/paths"
 	"github.com/akleizor/ccmorph/util/proc"
 )
@@ -532,15 +533,15 @@ var (
 // probe's word to wherever that request was going), and its expected word is
 // the route or a switch word — the account word is never a probe's target,
 // because a probe sends no account credential and proves nothing about one.
-func healthMark(r *http.Request, u *url.URL) error {
-	expect := r.Header.Get(HealthExpectHeader)
-	if expect == "" {
+func healthMark(r *http.Request, u *url.URL, intercepted bool) error {
+	values := r.Header.Values(HealthExpectHeader)
+	if len(values) == 0 {
 		return nil
 	}
-	if r.Method != http.MethodPost || u.Path != healthPath || !isFirst(u) || r.Header.Get(AgentHeader) != "" {
+	if !intercepted || r.Method != http.MethodPost || u.EscapedPath() != healthPath || r.Header.Get(AgentHeader) != "" {
 		return errHealthShape
 	}
-	if expect == "account" || !switchWord.MatchString(expect) {
+	if len(values) != 1 || values[0] == "account" || !profile.ValidName(values[0]) {
 		return errHealthWord
 	}
 	return nil
