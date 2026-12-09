@@ -12,6 +12,7 @@ import (
 	"regexp"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"syscall"
 	"testing"
 	"time"
@@ -1633,4 +1634,90 @@ func argLineHas(request, s string) bool {
 		}
 	}
 	return false
+}
+
+// TestReachProbesBypassAmbientProxyForLoopback pins #1290: with via empty and
+// all six proxy env vars pointing at a hostile proxy, both plain ReachListing
+// and strict ReachGatewayStatus dial a loopback bridge directly (0 proxy hits,
+// key never leaves for the proxy) and a direct strict dial drops --proxytunnel.
+func TestReachProbesBypassAmbientProxyForLoopback(t *testing.T) {
+	if _, err := exec.LookPath("curl"); err != nil {
+		t.Skip("no curl on PATH")
+	}
+	var proxyHits atomic.Int32
+	proxy := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		proxyHits.Add(1)
+		w.WriteHeader(http.StatusBadGateway)
+	}))
+	defer proxy.Close()
+
+	bridge := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("x-api-key") != "profile-canary-key" {
+			w.WriteHeader(http.StatusUnauthorized)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte(`{"data":[{"id":"gemini-4-carbon-low","object":"model"}]}`))
+	}))
+	defer bridge.Close()
+
+	for _, k := range []string{"HTTP_PROXY", "http_proxy", "HTTPS_PROXY", "https_proxy", "ALL_PROXY", "all_proxy"} {
+		t.Setenv(k, proxy.URL)
+	}
+	t.Setenv("NO_PROXY", "")
+	t.Setenv("no_proxy", "")
+	t.Setenv("CURL_HOME", t.TempDir())
+	t.Setenv("CCMORPH_REACH_BOUND", "5")
+
+	t.Run("plain ReachListing", func(t *testing.T) {
+		proxyHits.Store(0)
+		if r := ReachListing(bridge.URL, "profile-canary-key", "", nil, nil); r != (Reach{}) {
+			t.Fatalf("ReachListing against loopback bridge under hostile ambient proxy = %+v, want empty (answered)", r)
+		}
+		if hits := proxyHits.Load(); hits != 0 {
+			t.Fatalf("ambient proxy received %d request(s) meant for loopback bridge (leaking profile key)", hits)
+		}
+	})
+
+	t.Run("strict ReachGatewayStatus", func(t *testing.T) {
+		proxyHits.Store(0)
+		if v := ReachGatewayStatus(bridge.URL, "profile-canary-key", "", nil, nil); v != (GatewayVerdict{Code: 200}) {
+			t.Fatalf("ReachGatewayStatus against loopback bridge under hostile ambient proxy = %+v, want Code 200", v)
+		}
+		if hits := proxyHits.Load(); hits != 0 {
+			t.Fatalf("ambient proxy received %d request(s) meant for loopback bridge (leaking profile key)", hits)
+		}
+	})
+
+	t.Run("direct strict dial drops --proxytunnel while proxied keeps it", func(t *testing.T) {
+		dir := reachCurl(t, "printf 'HTTP/1.1 200 OK\r\n\r\n'")
+		warmCurl(t, dir)
+		if v := ReachGatewayStatus("http://127.0.0.1:4100", "k", "", nil, nil); v != (GatewayVerdict{Code: 200}) {
+			t.Fatalf("direct loopback strict status = %+v, want Code 200", v)
+		}
+		b, err := os.ReadFile(filepath.Join(dir, "request"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		req := string(b)
+		if !strings.Contains(req, `noproxy = "*"`) || !strings.Contains(req, "ARG=--noproxy\nARG=*\n") {
+			t.Fatalf("loopback strict probe missing noproxy bypass:\n%s", req)
+		}
+		if argLineHas(req, "--proxytunnel") {
+			t.Fatalf("direct loopback strict probe must not emit --proxytunnel:\n%s", req)
+		}
+
+		os.Remove(filepath.Join(dir, "request"))
+		if v := ReachGatewayStatus("https://gw.example.invalid", "k", "http://127.0.0.1:3128", nil, nil); v != (GatewayVerdict{Code: 200}) {
+			t.Fatalf("proxied strict status = %+v, want Code 200", v)
+		}
+		b, err = os.ReadFile(filepath.Join(dir, "request"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !argLineHas(string(b), "--proxytunnel") {
+			t.Fatalf("proxied strict probe must keep --proxytunnel:\n%s", b)
+		}
+	})
 }
