@@ -6,6 +6,8 @@ from pathlib import Path
 
 import pytest
 
+from support import HANG_TIMEOUT
+
 SCRIPT = Path(__file__).resolve().parents[1] / "scripts/check-ticket-request-timeline.py"
 
 
@@ -49,6 +51,7 @@ def test_ticket_timeline_correlates_intervals(tmp_path, bounds, verdict):
             doc = dict(reversed(list(doc.items())))
             doc.get("requests", []).reverse()
         path.write_text(json.dumps(doc))
-        result = subprocess.run([sys.executable, str(SCRIPT), str(path)], capture_output=True, text=True)
+        result = subprocess.run([sys.executable, str(SCRIPT), str(path)], capture_output=True,
+                                text=True, timeout=HANG_TIMEOUT)
         assert result.returncode == int(failed), result.stderr
         assert json.loads(result.stdout)["verdict"] == verdict
