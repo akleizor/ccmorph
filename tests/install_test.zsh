@@ -22,7 +22,7 @@ REPO="${0:A:h:h}"
 # needs only its `if _own <name>` wrapper and a cost here. _own refuses a name
 # missing from the table, and the parent fails unless every unit ran exactly
 # once, so a typo costs a loud failure, not a silently lost section.
-readonly _jobs_default=4
+readonly _jobs_default=8
 typeset -gA _unit_cost=(
   basics     3   # 1 + 1b + 2: the legacy check reuses 1b's case dir
   options    4   # 1c: hostile .zshenv options, clean and flipped runs

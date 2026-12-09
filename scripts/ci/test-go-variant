@@ -1,0 +1,103 @@
+#!/usr/bin/env python3
+"""Run one pass of the Go suite faster by sharding slow packages across OS processes.
+
+`util` and `cli` each carry hundreds of serial tests that use t.Setenv (blocking t.Parallel()).
+Each OS process owns its own env, so compile each slow package's test binary once, deal its
+tests round-robin across SHARDS processes, and run every other package through `go test`
+alongside them. Using subprocess.Popen (with SIGINT/SIGQUIT reset to SIG_DFL) avoids POSIX
+`sh`'s background `&` rule that inherits SIG_IGN and breaks signal-handling tests.
+"""
+from __future__ import annotations
+
+import os
+import signal
+import subprocess
+import sys
+import tempfile
+from concurrent.futures import ThreadPoolExecutor
+
+SHARDED_PKGS = ("util", "cli")
+
+
+def _reset_signals() -> None:
+    signal.signal(signal.SIGINT, signal.SIG_DFL)
+    signal.signal(signal.SIGQUIT, signal.SIG_DFL)
+
+
+def _run(cmd: list[str], cwd: str) -> tuple[int, str]:
+    proc = subprocess.run(
+        cmd,
+        cwd=cwd,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
+        text=True,
+        preexec_fn=_reset_signals,
+    )
+    return proc.returncode, proc.stdout
+
+
+def main() -> int:
+    root = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", ".."))
+    shards = int(os.environ.get("CCMORPH_GO_SHARDS") or os.environ.get("CCMORPH_UTIL_SHARDS") or "4")
+    flags = sys.argv[1:]
+    binflags = [f"-test.{f.lstrip('-')}" for f in flags]
+
+    with tempfile.TemporaryDirectory(prefix="ccmorph-gotest.") as tmp:
+        # Compile the sharded test binaries in parallel.
+        with ThreadPoolExecutor(max_workers=len(SHARDED_PKGS)) as pool:
+            compiles = {
+                pkg: pool.submit(_run, ["go", "test", "-c", f"./{pkg}", "-o", os.path.join(tmp, f"{pkg}.test")], root)
+                for pkg in SHARDED_PKGS
+            }
+            for pkg, fut in compiles.items():
+                rc, out = fut.result()
+                if rc != 0:
+                    sys.stdout.write(out)
+                    return rc
+
+        all_pkgs = subprocess.check_output(["go", "list", "./..."], cwd=root, text=True).splitlines()
+        suffixes = tuple(f"/{pkg}" for pkg in SHARDED_PKGS)
+        other_pkgs = [p for p in all_pkgs if not p.endswith(suffixes)]
+
+        jobs: list[tuple[str, list[str], str]] = [
+            ("== other packages", ["go", "test", *flags, *other_pkgs], root)
+        ]
+
+        for pkg in SHARDED_PKGS:
+            binary = os.path.join(tmp, f"{pkg}.test")
+            pkg_dir = os.path.join(root, pkg)
+            tests = [
+                line.strip()
+                for line in subprocess.check_output([binary, "-test.list", "^Test"], cwd=pkg_dir, text=True).splitlines()
+                if line.strip().startswith("Test")
+            ]
+            if not tests:
+                print(f"{pkg} lists no tests: the shard deal would run nothing", file=sys.stderr)
+                return 1
+            for i in range(shards):
+                owned = [t for idx, t in enumerate(tests) if idx % shards == i]
+                if owned:
+                    regex = "^(" + "|".join(owned) + ")$"
+                    jobs.append((
+                        f"== {pkg} shard {i + 1}/{shards}",
+                        [binary, "-test.timeout=10m", *binflags, "-test.run", regex],
+                        pkg_dir,
+                    ))
+
+        rc = 0
+        with ThreadPoolExecutor(max_workers=len(jobs)) as pool:
+            futs = [(label, pool.submit(_run, cmd, cwd)) for label, cmd, cwd in jobs]
+            for label, fut in futs:
+                code, out = fut.result()
+                print(label)
+                if out:
+                    sys.stdout.write(out)
+                    if not out.endswith("\n"):
+                        sys.stdout.write("\n")
+                if code != 0:
+                    rc = 1
+        return rc
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

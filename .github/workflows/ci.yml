@@ -73,39 +73,41 @@ jobs:
             || { echo "install.sh: shebang must be '#!/bin/sh'"; exit 1; }
           test "$(readlink bin/ccmorph)" = ../libexec/ccmorph-core
 
+  # Go: every env variant of `make test-go` is its own job (they were five serial passes of
+  # one job, 445 s), so a PR waits for the slowest pass, not their sum. Both libcs and macOS:
+  # glibc/musl differences are real for zsh globbing and coreutils flags, and macOS is where
+  # BSD tools live. ubuntu is pinned to 24.04 while ubuntu-latest serves 26.04 (2026-11-10):
+  # the two shared-bridge route tests fail there for the runner image, not for any one diff,
+  # and Python 3.8 has no 26.04 build either (python-floor pins its image for that reason).
   test:
+    name: test (${{ matrix.os }}, ${{ matrix.variant }})
     strategy:
       fail-fast: false
       matrix:
-        # Both libcs (glibc/musl differences are real for zsh globbing and
-        # coreutils flags) and macOS, which is where BSD tools live. ubuntu is
-        # pinned to 24.04 while ubuntu-latest serves 26.04 (2026-11-10): the
-        # two shared-bridge route tests fail there for the runner image, not
-        # for any one diff, and Python 3.8 has no 26.04 build either (the floor
-        # job below pins its image for that reason). The same suites still run;
-        # nothing is skipped.
         os: [ubuntu-24.04, macos-latest]
+        variant: [default, umask, proxy, session, tier]
     runs-on: ${{ matrix.os }}
-    # A healthy run takes under 10 minutes. Without a cap, one hung test holds the
+    # A healthy run takes about a minute. Without a cap, one hung test holds the
     # runner for GitHub's 6-hour default and its log stays unreadable until then.
     timeout-minutes: 30
+    env:
+      GO_ARCH_LINT_VERSION: v1.19.3
     steps:
       - uses: actions/checkout@v4
         with:
-          # The installer suite runs the v0.5.44 installer from its tag against
-          # a dist tarball, so the checkout must carry tags; the default is one
-          # commit and none.
+          # Some tests read tags and history; the default is one commit and none.
           fetch-depth: 0
       - name: install zsh
         run: |
           if [ "$RUNNER_OS" = "Linux" ]; then
-            sudo apt-get -o Acquire::Retries=3 -o Acquire::http::Timeout=30 update && sudo apt-get install -y zsh
+            sudo apt-get -o Acquire::Retries=3 -o Acquire::http::Timeout=30 update && sudo apt-get install -y --no-install-recommends zsh
           fi
           zsh --version
       - uses: actions/setup-go@v5
         with:
           go-version-file: go.mod
       - name: every Go file is gofmt-clean
+        if: matrix.variant == 'default'
         # gofmt is the standard formatter, so its verdict is what every Go editor
         # shows; CI built and tested every package but ran no formatter, and drift
         # landed silently (#420). Fail before the build, naming the files and diff.
@@ -117,42 +119,114 @@ jobs:
             printf '%s\n' "$unformatted" | xargs gofmt -d
             exit 1
           fi
+      - name: cache the go-arch-lint binary
+        if: runner.os == 'Linux' && matrix.variant == 'default'
+        id: archlint
+        uses: actions/cache@v4
+        with:
+          path: ~/go/bin
+          key: go-arch-lint-${{ runner.os }}-${{ runner.arch }}-${{ env.GO_ARCH_LINT_VERSION }}
       - name: import boundaries (.go-arch-lint.yml)
-        if: runner.os == 'Linux'
-        run: make boundaries
-      - name: go vet, build and test; build libexec/ccmorph-core for the suites below
+        if: runner.os == 'Linux' && matrix.variant == 'default'
+        # Installed once and cached, so a warm run only runs the check (3 s, not 42 s).
+        run: |
+          if [ "${{ steps.archlint.outputs.cache-hit }}" != "true" ]; then
+            go install "github.com/fe3dback/go-arch-lint@$GO_ARCH_LINT_VERSION"
+          fi
+          make boundaries GO_ARCH_LINT_CMD="$HOME/go/bin/go-arch-lint"
+      - name: go vet and test (the Makefile's own Go targets, never a copy of them)
         run: |
           # A second filesystem for the cross-volume merge test; Linux has /dev/shm.
           if [ "$RUNNER_OS" = "macOS" ]; then
             hdiutil create -size 32m -fs HFS+ -volname ccmsecond -attach "$RUNNER_TEMP/second.dmg"
             export CCMORPH_TEST_SECOND_FS=/Volumes/ccmsecond
           fi
-          # the gate's own Go target: vet, test, and the umask 077 and NO_PROXY='*' reruns (#774), never a copy of it
-          go build ./... && make test-go shim
+          if [ "${{ matrix.variant }}" = "default" ]; then
+            make test-go-vet
+          fi
+          make test-go-${{ matrix.variant }}
+
+  # The three zsh suites, one job each: they were chained after the Go tests in one job.
+  test-shell:
+    name: test-shell (${{ matrix.os }}, ${{ matrix.suite }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, macos-latest]
+        suite: [launch, install, configure]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          # The installer suite runs the v0.5.44 installer from its tag against
+          # a dist tarball, so the checkout must carry tags; the default is one
+          # commit and none.
+          fetch-depth: 0
+      - name: install zsh
+        run: |
+          if [ "$RUNNER_OS" = "Linux" ]; then
+            sudo apt-get -o Acquire::Retries=3 -o Acquire::http::Timeout=30 update && sudo apt-get install -y --no-install-recommends zsh
+          fi
+          zsh --version
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+      - name: build libexec/ccmorph-core for the suite
+        # INTENT promises 6 and 8 name the configure Check, and a direct push to
+        # main once passed CI with a broken configure path (#600): every suite
+        # needs the core that `make shim` builds.
+        run: make shim
       - name: zsh suite
-        run: zsh tests/ccmorph_test.zsh
-      - name: installer suite
-        run: zsh tests/install_test.zsh
-      - name: configure suite
-        # INTENT promises 6 and 8 name this Check, but no workflow ran it: the
-        # Makefile gate covers Hive landings, while a direct push to main — the
-        # route that broke main this week — passed CI with a broken configure
-        # path (#600). Needs libexec/ccmorph-core, built by `make shim` above.
-        run: zsh tests/cli_configure_test.zsh
-      # pytest was never installed here, so this step had never run a test. The
-      # runner's own python3 is externally managed on macOS (PEP 668), so use a
+        run: |
+          case "${{ matrix.suite }}" in
+            launch)    zsh tests/ccmorph_test.zsh ;;
+            install)   zsh tests/install_test.zsh ;;
+            configure) zsh tests/cli_configure_test.zsh ;;
+          esac
+
+  # pytest's files are dealt over 4 shards by size (scripts/ci/shard-tests) and each shard runs
+  # them on every core: conftest.py turns on `-n auto --dist worksteal` when xdist is installed.
+  test-python:
+    name: test-python (${{ matrix.os }}, ${{ matrix.shard }}/4)
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, macos-latest]
+        shard: [1, 2, 3, 4]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: install zsh
+        run: |
+          if [ "$RUNNER_OS" = "Linux" ]; then
+            sudo apt-get -o Acquire::Retries=3 -o Acquire::http::Timeout=30 update && sudo apt-get install -y --no-install-recommends zsh
+          fi
+          zsh --version
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+      # The runner's own python3 is externally managed on macOS (PEP 668), so use a
       # setup-python interpreter that pip may install into.
       - uses: actions/setup-python@v5
         with:
           python-version: "3.13"
-      - name: python suite
+          cache: pip
+          cache-dependency-path: scripts/ci/requirements-test.txt
+      - run: make shim
+      - name: python suite, shard ${{ matrix.shard }} of 4
         run: |
-          python -m pip install pytest pytest-timeout
+          python -m pip install -r scripts/ci/requirements-test.txt
           # -v names each test as it runs, so a log cut off by the cap above still
           # shows where it stopped; --durations names the slow ones on a full run.
-          CCMORPH_LIB_DIR="$PWD/lib" python -m pytest tests/ -v --durations=25  # as gate-py, CONTRIBUTING and INTENT run it
+          CCMORPH_LIB_DIR="$PWD/lib" python -m pytest -v --durations=10 \
+            $(python scripts/ci/shard-tests ${{ matrix.shard }} 4)
 
   python-floor:
+    name: python-floor (${{ matrix.python }}, ${{ matrix.shard }}/4)
     timeout-minutes: 20
     # The floor is 3.8, and only the Remote Control launcher (addons/remote-control) and
     # the pytest suite still run on Python. Prove both on 3.8, 3.12 and 3.13 — the
@@ -162,6 +236,7 @@ jobs:
       fail-fast: false
       matrix:
         python: ["3.8", "3.12", "3.13"]
+        shard: [1, 2, 3, 4]
     # 24.04, not latest: setup-python has no 3.8 build for 26.04, and 3.8 is
     # the floor this job exists to prove. The floor is the Python version, not
     # the image it is proven on.
@@ -171,21 +246,24 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: ${{ matrix.python }}
+          cache: pip
+          cache-dependency-path: scripts/ci/requirements-test.txt
       # Most Python tests drive the zsh library; the Ubuntu image ships no zsh.
-      - run: sudo apt-get -o Acquire::Retries=3 -o Acquire::http::Timeout=30 update && sudo apt-get install -y zsh
+      - run: sudo apt-get -o Acquire::Retries=3 -o Acquire::http::Timeout=30 update && sudo apt-get install -y --no-install-recommends zsh
       - uses: actions/setup-go@v5
         with:
           go-version-file: go.mod
       - run: make shim
       - run: |
-          python -m pip install pytest pytest-timeout "backports.zoneinfo; python_version < '3.9'"
+          python -m pip install -r scripts/ci/requirements-test.txt
           # Every Python file the add-on ships, however it is named: the two
           # commands have no extension, and `addons/remote-control/*.py` matched
           # nothing once the shared rules moved into the Go core, which an
           # unmatched glob turns into a file name py_compile cannot open.
           python -m py_compile $(git ls-files 'addons/remote-control/*.py') \
             addons/remote-control/ccmorph-rc addons/remote-control/ccmorph-rc-hosts
-          python -m pytest tests/ -q
+          CCMORPH_LIB_DIR="$PWD/lib" python -m pytest -q \
+            $(python scripts/ci/shard-tests ${{ matrix.shard }} 4)
 
   install-check:
     timeout-minutes: 20
@@ -284,7 +362,6 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with: { fetch-depth: 0 }
-      - run: sudo apt-get -o Acquire::Retries=3 -o Acquire::http::Timeout=30 update && sudo apt-get install -y zsh
       - name: build from HEAD the way make release builds from a tag
         run: |
           git archive --format=tar.gz --prefix=ccmorph/ -o /tmp/probe.tar.gz HEAD
