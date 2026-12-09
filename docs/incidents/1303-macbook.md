@@ -18,8 +18,8 @@ cause for it.
 
 The report carries no failing command, no installed version, and no first
 error. Established by 2026-12-10 from the issue thread and this tree alone;
-none of the following is obtainable from this worktree (Linux, no access to
-the reporting host). Before the defect itself can be pinned red/green, the
+none of the following is obtainable from a development worktree without access
+to the reporting host. Before the defect itself can be pinned red/green, the
 operator must supply, sanitized (no conf files, env dumps, keys, transcripts
 or debug bundles):
 
