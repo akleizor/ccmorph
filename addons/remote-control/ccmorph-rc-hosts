@@ -2861,7 +2861,7 @@ def recovery_sweep(repos: list[str], up: set[str], clock: "Clock") -> None:
         if cid:
             children.append(cid)
     actionable.sort(key=lambda key: key[:2])
-    start = (bisect_right(actionable, clock.recover_cursor, key=lambda key: key[:2])
+    start = (bisect_right([key[:2] for key in actionable], clock.recover_cursor)
              if clock.recover_cursor else 0)
     sent = 0
     for key in actionable[start:] + actionable[:start]:

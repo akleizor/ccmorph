@@ -2647,6 +2647,13 @@ def test_recovery_leaves_connected_and_live_or_uncertain_children_alone(tmp_path
 
 def test_recovery_multi_folder_outage_drains_without_manual_hand_back(tmp_path, monkeypatch):
     m, account = _gh1202_load(tmp_path, monkeypatch)
+    bisect = m.bisect_right
+
+    def bisect_on_python38(keys, cursor):
+        # The supported runtime has no key= parameter on bisect_right.
+        return bisect(keys, cursor)
+
+    monkeypatch.setattr(m, "bisect_right", bisect_on_python38)
     clock = [1000.0]
     envs = {}
     for n in range(8):
