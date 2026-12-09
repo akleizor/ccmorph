@@ -36,6 +36,7 @@ var subscriptionModels = []string{"opus", "sonnet", "haiku"}
 type served struct {
 	name, class string
 	models      []string
+	fields      map[string]string
 }
 
 // profileNames is every valid, non-symlinked conf in the profile root,
@@ -84,7 +85,7 @@ func readServed(name string) (served, error) {
 	if err != nil {
 		return served{}, err
 	}
-	s := served{name: name, class: "api"}
+	s := served{name: name, class: "api", fields: f}
 	typ := f["type"]
 	switch {
 	case typ == "sub" || typ == "token":
@@ -97,6 +98,9 @@ func readServed(name string) (served, error) {
 	}
 	set := map[string]bool{}
 	for m := range ctxwindow.DiscoveredValues(f) {
+		set[m] = true
+	}
+	for m := range ctxwindow.DiscoveredMisses(f) {
 		set[m] = true
 	}
 	for _, k := range modelid.TierWords {
@@ -219,16 +223,36 @@ func Profiles(c Config, refresh, cachedOnly bool, only []string) ([]Profile, []s
 		if pc.Class != "" {
 			p.Class = pc.Class
 		}
-		for _, m := range s.models {
-			if !slices.Contains(c.DisabledModels, m) && !slices.Contains(pc.DisabledModels, m) &&
-				!advisor(m, c.AdvisorOnly) && unavailableUntil(n+"/"+m) <= now {
-				p.Models = append(p.Models, m)
-			}
-		}
+		candidates := slices.Clone(s.models)
 		if e, ok := readings[n]; ok && (p.Class == "subscription" || p.Class == "budget") {
 			p.Windows = windows(e, now)
 			if e.Error != "" {
 				notes = append(notes, n+": "+e.Error)
+			}
+			// A provider route's quota pools (e.g. agy) list every model the plan
+			// serves even before a probe runs or when only one family is pinned in
+			// env.*; include those non-excluded models so the router can use pools
+			// with remaining headroom.
+			if s.fields["type"] == "provider" {
+				added := false
+				for _, w := range p.Windows {
+					for _, raw := range w.Models {
+						m := modelid.TrimWindowMarker(raw)
+						if m != "" && !ctxwindow.IsExcluded(s.fields, m) && !slices.Contains(candidates, m) {
+							candidates = append(candidates, m)
+							added = true
+						}
+					}
+				}
+				if added {
+					sort.Strings(candidates)
+				}
+			}
+		}
+		for _, m := range candidates {
+			if !slices.Contains(c.DisabledModels, m) && !slices.Contains(pc.DisabledModels, m) &&
+				!advisor(m, c.AdvisorOnly) && unavailableUntil(n+"/"+m) <= now {
+				p.Models = append(p.Models, m)
 			}
 		}
 		out = append(out, p)

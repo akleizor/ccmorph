@@ -12,6 +12,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/akleizor/ccmorph/ctxwindow"
 	"github.com/akleizor/ccmorph/quota"
 	"github.com/akleizor/ccmorph/util/modelid"
 )
@@ -72,6 +73,53 @@ func TestAgyDisplayOnlyWindowsDoNotPace(t *testing.T) {
 	}
 	if slack := Slack(Profile{Windows: got}, float64(at), "gpt-6-sol"); slack != 0 {
 		t.Fatalf("a display-only window paced an unrelated model: slack %v", slack)
+	}
+}
+
+func TestRouterDiscoversAgyModelsFromMissesAndQuotaPools(t *testing.T) {
+	root := t.TempDir()
+	t.Setenv("CCMORPH_STATE_DIR", root)
+	route := ctxwindow.RouteFingerprint(map[string]string{"type": "provider", "provider": "agy"})
+	disc, _ := json.Marshal(map[string]any{
+		"route":  route,
+		"misses": map[string]string{"claude-alpha-high": "2026-12-10"},
+	})
+	conf := "type=provider\nprovider=agy\nmodel=gemini-gamma-low\ncontext_discovered=" + string(disc) + "\n"
+	if err := os.WriteFile(filepath.Join(root, "agy.conf"), []byte(conf), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	at := float64(time.Now().Unix())
+	used := 0.1
+	resets := int64(at) + 3*86400
+	snap := snapshot{
+		ReadAt: at,
+		Entries: []quota.Entry{{
+			Profile: "agy",
+			Kind:    "agy",
+			Windows: []quota.Window{{
+				ID:       "7d",
+				Label:    "7d Claude",
+				Used:     &used,
+				ResetsAt: &resets,
+				Models:   []string{"claude-beta-medium"},
+			}},
+		}},
+	}
+	if err := os.MkdirAll(routerDir(), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	b, _ := json.Marshal(snap)
+	if err := os.WriteFile(filepath.Join(routerDir(), "quota.json"), b, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	ps, _ := Profiles(Config{}, false, true, []string{"agy"})
+	if len(ps) != 1 {
+		t.Fatalf("Profiles = %+v, want 1", ps)
+	}
+	for _, want := range []string{"gemini-gamma-low", "claude-alpha-high", "claude-beta-medium"} {
+		if !slices.Contains(ps[0].Models, want) {
+			t.Fatalf("agy models = %v, missing %q", ps[0].Models, want)
+		}
 	}
 }
 
