@@ -2763,11 +2763,10 @@ def test_every_processless_session_is_handed_back_and_retried_slowly(tmp_path, m
 
 
 def test_a_session_the_server_never_starts_is_retried_capped_never_parked(tmp_path, monkeypatch):
-    """#974: one session answered 200 to 232 hand-backs and never spawned. The old
-    answer was a park after REWAKE_TRIES -- and #1296 showed what a park does to an
-    outage victim: it strands it until someone hand-backs it by hand. A session the
-    server never starts is now retried on the capped ladder forever instead: past
-    the schedule the gap is RETRY_CAP, never a park, and a connection ends it."""
+    """A reconnect ACK can arrive without a worker ever starting. Parking on
+    repeated ACKs can strand a session after an outage; the fixture does not
+    establish what happened on the production host. The retry interval reaches
+    RETRY_CAP without parking, and a connected observation ends the schedule."""
     m = load()
     repo = _recovery_repo(tmp_path)
     rows = [{"id": "cse_01DEAD", "environment_id": "env_01R", "connection_status": "disconnected",
