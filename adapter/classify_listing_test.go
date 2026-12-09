@@ -6,10 +6,13 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"path/filepath"
 	"strings"
 	"sync"
 	"testing"
+
+	"github.com/akleizor/ccmorph/agyadapter"
 )
 
 // listingTransport is the counting fake backend for #598, at the same HTTP
@@ -108,5 +111,96 @@ func TestClassifySweepKeepsCachedVerdictsUnderANonListingReply(t *testing.T) {
 		if cached := cachedRows(srv.URL, cache); len(cached) != 1 || cached[0].Dialect != "chat" {
 			t.Errorf("reply %s: cache after the sweep %v, want m kept as chat", body, cached)
 		}
+	}
+}
+
+type handlerTransport struct {
+	h     http.Handler
+	mu    sync.Mutex
+	posts int
+}
+
+func (ht *handlerTransport) RoundTrip(r *http.Request) (*http.Response, error) {
+	if r.Method == http.MethodPost && r.URL.Path == "/v1/messages" {
+		ht.mu.Lock()
+		ht.posts++
+		ht.mu.Unlock()
+	}
+	rec := httptest.NewRecorder()
+	ht.h.ServeHTTP(rec, r)
+	res := rec.Result()
+	res.Request = r
+	return res, nil
+}
+
+func (ht *handlerTransport) postCount() int {
+	ht.mu.Lock()
+	defer ht.mu.Unlock()
+	return ht.posts
+}
+
+// TestClassifyAutoAgyUsesDeclaredEndpointWithoutInference pins #1233: every row
+// of the agy bridge's /v1/models listing declares supported_endpoints=["/v1/messages"],
+// so launch classification (both with a picked model and with no model) answers
+// dialect="anthropic" from metadata with zero POST /v1/messages agent turns.
+func TestClassifyAutoAgyUsesDeclaredEndpointWithoutInference(t *testing.T) {
+	const missingEndpointsHint = "a row without supported_endpoints makes auto classify spend a real agy agent turn (dying at the 30s launch abort) or mark models unusable (fix: declare /v1/messages on every row)"
+
+	dir := t.TempDir()
+	turnsFile := filepath.Join(dir, "turns")
+	fake := filepath.Join(dir, "agy")
+	script := "#!/bin/sh\n" +
+		"case \"$1\" in\n" +
+		"models)\n" +
+		"  printf 'Fetching available models...\\n'\n" +
+		"  printf 'gemini-4-carbon-low\\tGemini 4 Carbon (Low)\\n'\n" +
+		"  printf 'claude-sonnet-5-5-high\\tClaude Sonnet 5.5 (High)\\n'\n" +
+		"  ;;\n" +
+		"*)\n" +
+		"  printf 'turn\\n' >> '" + turnsFile + "'\n" +
+		"  cat > /dev/null\n" +
+		"  printf '%s\\n' '{\"event\":\"result\",\"result\":{\"status\":\"SUCCESS\",\"response\":\"OK\",\"usage\":{\"input_tokens\":1,\"output_tokens\":1}}}'\n" +
+		"  ;;\n" +
+		"esac\n"
+	if err := os.WriteFile(fake, []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	ht := &handlerTransport{h: (&agyadapter.Server{Agy: fake}).Handler()}
+	swap(t, &probeClient, func() *http.Client { return &http.Client{Transport: ht} })
+
+	// 1) Picked model launch.
+	rows, err := classify("http://agy.local", "", filepath.Join(dir, "cache-picked.json"), "gemini-4-carbon-low", true)
+	if err != nil {
+		t.Fatalf("classify picked model: %v", err)
+	}
+	var gotPicked string
+	for _, r := range rows {
+		if r.Model == "gemini-4-carbon-low" {
+			gotPicked = r.Dialect
+		}
+	}
+	if gotPicked != "anthropic" {
+		t.Fatalf("picked model dialect = %q, want anthropic (rows=%+v)", gotPicked, rows)
+	}
+
+	// 2) No-model launch: every listed model must classify anthropic, not unusable.
+	rows, err = classify("http://agy.local", "", filepath.Join(dir, "cache-all.json"), "", true)
+	if err != nil {
+		t.Fatalf("classify no-model: %v", err)
+	}
+	if len(rows) != 2 {
+		t.Fatalf("no-model classified %d rows, want 2: %+v", len(rows), rows)
+	}
+	for _, r := range rows {
+		if r.Dialect != "anthropic" {
+			t.Fatalf("no-model %s dialect = %q, want anthropic: %s", r.Model, r.Dialect, missingEndpointsHint)
+		}
+	}
+
+	if posts := ht.postCount(); posts != 0 {
+		t.Fatalf("classify sent %d POST /v1/messages request(s), want 0: %s", posts, missingEndpointsHint)
+	}
+	if raw, err := os.ReadFile(turnsFile); err == nil && len(raw) > 0 {
+		t.Fatalf("fake agy ran %d turn(s) during classify, want 0: %s", strings.Count(string(raw), "\n"), missingEndpointsHint)
 	}
 }

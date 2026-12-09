@@ -33,7 +33,20 @@ func Probe(pid int) State {
 	if pid <= 0 || pid > math.MaxInt32 {
 		return Gone
 	}
-	switch err := syscall.Kill(pid, 0); err {
+	return probeErr(syscall.Kill(pid, 0))
+}
+
+// ProbeGroup is kill(-pgid, 0) read as a State: whether any process still runs
+// in process group pgid. Same bounds and error mapping as Probe.
+func ProbeGroup(pgid int) State {
+	if pgid <= 0 || pgid > math.MaxInt32 {
+		return Gone
+	}
+	return probeErr(syscall.Kill(-pgid, 0))
+}
+
+func probeErr(err error) State {
+	switch err {
 	case nil:
 		return Alive
 	case syscall.ESRCH:

@@ -1,0 +1,119 @@
+#!/usr/bin/env python3
+"""Fail when a diff deletes a test definition (`def test_<name>` in .py or
+`test_<name>()` in .zsh) without keeping that test name anywhere in the tree at
+HEAD (or naming it in the commit message as an intentional deletion). Guards
+against silent test absorptions like #1275."""
+
+from __future__ import annotations
+
+import os
+import re
+import subprocess
+import sys
+
+ZERO_SHA = "0" * 40
+# suffix -> (removed-line regex, surviving-line regex, git-grep pattern, glob, display fmt)
+RULES = {
+    ".py": (
+        re.compile(r"^-\s*def\s+(test_[A-Za-z0-9_]+)\s*\("),
+        re.compile(r"^\s*def\s+(test_[A-Za-z0-9_]+)\s*\("),
+        r"^\s*def\s+test_[A-Za-z0-9_]+\s*\(",
+        "*.py",
+        "def {}",
+    ),
+    ".zsh": (
+        re.compile(r"^-\s*(?:function\s+)?(test_[A-Za-z0-9_]+)\s*\(\)"),
+        re.compile(r"^\s*(?:function\s+)?(test_[A-Za-z0-9_]+)\s*\(\)"),
+        r"^\s*(function\s+)?test_[A-Za-z0-9_]+\s*\(\)",
+        "*.zsh",
+        "{}()",
+    ),
+}
+
+
+def git(*args: str, check: bool = True) -> subprocess.CompletedProcess:
+    return subprocess.run(
+        ["git", *args],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        check=check,
+    )
+
+
+def valid_rev(rev: str) -> bool:
+    if not rev or rev == ZERO_SHA:
+        return False
+    return git("rev-parse", "--verify", "--quiet", rev, check=False).returncode == 0
+
+
+def surviving_names(head: str, suffix: str) -> set[str]:
+    _, match_re, grep_pat, glob, _ = RULES[suffix]
+    out = git("grep", "-h", "-E", grep_pat, head, "--", glob, check=False).stdout
+    names: set[str] = set()
+    for line in out.splitlines():
+        m = match_re.match(line)
+        if m:
+            names.add(m.group(1))
+    return names
+
+
+def main(argv: list[str]) -> int:
+    if len(argv) == 1 and ".." in argv[0]:
+        base, head = argv[0].split("..", 1)
+    elif len(argv) == 2:
+        base, head = argv[0], argv[1]
+    else:
+        print("usage: test-name-guard <base> <head> | <base>..<head>", file=sys.stderr)
+        return 2
+
+    if not valid_rev(head):
+        print(f"test-name-guard: invalid head revision {head!r}", file=sys.stderr)
+        return 2
+    if not valid_rev(base):
+        fallback = f"{head}~1"
+        if not valid_rev(fallback):
+            return 0
+        base = fallback
+
+    globs = [r[3] for r in RULES.values()]
+    diff = git("diff", "-U0", base, head, "--", *globs).stdout
+    removed: dict[str, tuple[str, str]] = {}
+    cur_file, cur_ext = "", ""
+    for line in diff.splitlines():
+        if line.startswith("--- a/"):
+            cur_file = line[6:]
+            cur_ext = os.path.splitext(cur_file)[1]
+            continue
+        if line.startswith("--- ") or line.startswith("+++ ") or cur_ext not in RULES:
+            continue
+        m = RULES[cur_ext][0].match(line)
+        if m:
+            removed.setdefault(m.group(1), (cur_file, cur_ext))
+
+    if not removed:
+        return 0
+
+    commit_msgs = git("log", "--format=%B", f"{base}..{head}", check=False).stdout
+    present: dict[str, set[str]] = {}
+    failed = False
+    for name, (path, ext) in removed.items():
+        if ext not in present:
+            present[ext] = surviving_names(head, ext)
+        if name in present[ext]:
+            continue
+        if re.search(rf"\b{re.escape(name)}\b", commit_msgs):
+            continue
+        form = RULES[ext][4].format(name)
+        print(
+            f"test-name-guard: {path}: deleted test '{name}' exists nowhere in the tree at {head}\n"
+            f"  cause: the change removed '{form}' (for example, absorbed into another test)\n"
+            f"  fix: restore '{form}', or delete it on purpose and name '{name}' in the commit message",
+            file=sys.stderr,
+        )
+        failed = True
+    return 1 if failed else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

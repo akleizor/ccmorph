@@ -352,7 +352,8 @@ wait`)
 }
 
 // TestWaitDelayBoundsASurvivingGrandchild: a grandchild that ignores SIGTERM
-// and holds stdout cannot keep the turn alive past WaitDelay (5s).
+// and holds stdout cannot keep the turn alive past termGrace, and the handler
+// escalates the whole process group to SIGKILL before returning.
 func TestWaitDelayBoundsASurvivingGrandchild(t *testing.T) {
 	agy, dir := stubAgy(t, `printf '%s' "$$" > "$AGY_STUB_DIR/pgid"
 sh -c 'trap "" TERM; printf ready > "$AGY_STUB_DIR/ready"; exec sleep 20' &
@@ -374,7 +375,14 @@ exec sleep 60`)
 			t.Fatal("a cancelled turn with a surviving grandchild returned a result, not an error")
 		}
 	case <-time.After(15 * time.Second):
-		t.Fatal("a grandchild holding stdout outlived WaitDelay (5s) and held the turn")
+		t.Fatal("a grandchild holding stdout outlived termGrace and held the turn")
+	}
+	pgid, err := strconv.Atoi(strings.TrimSpace(readStubFile(t, dir, "pgid")))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := syscall.Kill(-pgid, 0); err != syscall.ESRCH {
+		t.Fatalf("process group %d still alive after runAgy returned: %v", pgid, err)
 	}
 }
 
@@ -471,17 +479,19 @@ func TestKeyIsRequiredWhenSet(t *testing.T) {
 	}
 }
 
-// TestModelsListIsTheAnthropicShape: the listing rows say object=model and
-// carry the display name, so ccmorph's picker reads it like any gateway.
+// TestModelsListIsTheAnthropicShape: the listing rows say object=model, carry
+// the display name, and declare supported_endpoints=["/v1/messages"] so launch
+// classification answers from metadata without spending an agy agent turn.
 func TestModelsListIsTheAnthropicShape(t *testing.T) {
 	s := &Server{Agy: fakeAgy(t, okScript)}
 	rec := httptest.NewRecorder()
 	s.Handler().ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/v1/models", nil))
 	var list struct {
 		Data []struct {
-			ID          string `json:"id"`
-			Object      string `json:"object"`
-			DisplayName string `json:"display_name"`
+			ID                 string   `json:"id"`
+			Object             string   `json:"object"`
+			DisplayName        string   `json:"display_name"`
+			SupportedEndpoints []string `json:"supported_endpoints"`
 		} `json:"data"`
 	}
 	if err := json.Unmarshal(rec.Body.Bytes(), &list); err != nil {
@@ -489,5 +499,12 @@ func TestModelsListIsTheAnthropicShape(t *testing.T) {
 	}
 	if len(list.Data) != 2 || list.Data[0].Object != "model" || list.Data[0].DisplayName != "Gemini 4 Carbon (Low)" {
 		t.Fatalf("listing = %+v", list.Data)
+	}
+	for _, row := range list.Data {
+		if len(row.SupportedEndpoints) != 1 || row.SupportedEndpoints[0] != "/v1/messages" {
+			t.Fatalf("row %q supported_endpoints = %v, want [\"/v1/messages\"]: "+
+				"a row without supported_endpoints makes launch classify spend a real agy turn and die at the 30s abort (fix: declare /v1/messages on every row)",
+				row.ID, row.SupportedEndpoints)
+		}
 	}
 }

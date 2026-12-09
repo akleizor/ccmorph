@@ -3,6 +3,8 @@ package util
 import (
 	"errors"
 	"io"
+	"net"
+	"net/url"
 	"os/exec"
 	"regexp"
 	"strconv"
@@ -195,12 +197,50 @@ func ProbeVerdict(code string) ProbeStatus {
 	}
 }
 
+// isLoopbackURL reports whether raw parses as an http/https URL targeting this
+// machine's loopback (127.0.0.0/8, ::1, or localhost). curl does not exempt
+// numeric loopback from all_proxy/http_proxy, so curlFed bypasses ambient
+// proxies for these targets only (#1243).
+func isLoopbackURL(raw string) bool {
+	u, err := url.Parse(raw)
+	if err != nil {
+		return false
+	}
+	scheme := strings.ToLower(u.Scheme)
+	if scheme != "http" && scheme != "https" {
+		return false
+	}
+	host := strings.TrimSuffix(strings.ToLower(u.Hostname()), ".")
+	if host == "localhost" {
+		return true
+	}
+	if i := strings.IndexByte(host, '%'); i >= 0 {
+		host = host[:i]
+	}
+	ip := net.ParseIP(host)
+	return ip != nil && ip.IsLoopback()
+}
+
+// curlArgsFor prefixes args with `--noproxy *` when any URL argument targets
+// this machine's loopback, leaving non-loopback requests untouched so proxied
+// gateways keep using the ambient proxy (#1243).
+func curlArgsFor(args []string) []string {
+	for _, a := range args {
+		if isLoopbackURL(a) {
+			out := make([]string, 0, len(args)+2)
+			out = append(out, "--noproxy", "*")
+			return append(out, args...)
+		}
+	}
+	return args
+}
+
 // curlFed runs curl with a credential fed through its stdin config (-K -), so
 // a credential never appears on a command line.
 // shortcut: curl is the transport so the gateway test stubs keep answering; move to
 // net/http when those fixtures become a loopback server.
 func curlFed(config string, args []string, errw io.Writer) (string, error) {
-	cmd := exec.Command("curl", append([]string{"-K", "-"}, args...)...)
+	cmd := exec.Command("curl", append([]string{"-K", "-"}, curlArgsFor(args)...)...)
 	cmd.Stdin = strings.NewReader(config)
 	cmd.Stderr = errw
 	b, err := cmd.Output()

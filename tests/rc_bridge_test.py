@@ -183,7 +183,7 @@ def test_a_provider_route_launches_with_the_route_model_map(tmp_path, monkeypatc
         assert "ANTHROPIC_DEFAULT_SONNET_MODEL" not in seen
 
 
-
+def test_adapter_keeps_the_ambient_proxy_but_no_inherited_credential(monkeypatch):
     # The session loses every proxy (its one proxy is the edge proxy), but the
     # adapter dials the route's real endpoint and must reach it the same way
     # everything else does — through whatever HTTPS_PROXY the caller exported.

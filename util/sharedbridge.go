@@ -95,6 +95,9 @@ func othersHold(path string) bool {
 // mutex and the users' shared locks. Ok is false when start failed; err names
 // any other refusal in words the launch prints.
 func AcquireBridge(root, name string, start func() (pid, port, key, tmp string, ok bool)) (*SharedBridge, bool, error) {
+	if err := os.MkdirAll(root, 0o700); err != nil {
+		return nil, false, fmt.Errorf("could not create bridge dir %s: %w", root, err)
+	}
 	files := BridgeFiles(root, name)
 	base := files[0]
 	mu, err := lockFile(base+".lock", syscall.LOCK_EX)

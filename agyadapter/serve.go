@@ -1,6 +1,7 @@
 package agyadapter
 
 import (
+	"context"
 	"flag"
 	"fmt"
 	"net"
@@ -9,7 +10,6 @@ import (
 	"os/signal"
 	"sync"
 	"syscall"
-	"time"
 )
 
 // Serve is `ccmorph-core agy-serve --port N --tmp <dir> [--agy path]`: the
@@ -37,32 +37,32 @@ func Serve(args []string) int {
 	// agy and the tools it runs must not inherit the bridge's key: one holder
 	// is enough, and the child process tree is not one.
 	_ = os.Unsetenv("CCMORPH_AGY_KEY")
+	sigCtx, stop := signal.NotifyContext(context.Background(), syscall.SIGTERM, syscall.SIGINT)
+	defer stop()
+	baseCtx, cancelAll := context.WithCancel(sigCtx)
+	defer cancelAll()
 	var handlers sync.WaitGroup
 	inner := (&Server{Agy: *agy, Key: key}).Handler()
-	srv := &http.Server{Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		handlers.Add(1)
-		defer handlers.Done()
-		inner.ServeHTTP(w, r)
-	})}
-	stop := make(chan os.Signal, 1)
-	signal.Notify(stop, syscall.SIGTERM, syscall.SIGINT)
+	srv := &http.Server{
+		BaseContext: func(net.Listener) context.Context { return baseCtx },
+		Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			handlers.Add(1)
+			defer handlers.Done()
+			inner.ServeHTTP(w, r)
+		}),
+	}
 	go func() {
-		<-stop
-		// Closing the connection cancels the handler's context, which kills a
-		// running agy turn before this process exits; the wait below gives
-		// that kill the moment it needs, so a retired bridge never leaves a
-		// turn spending the profile's quota.
+		<-baseCtx.Done()
+		// Signal cancels every active handler's context and stops accepting
+		// new connections. Each handler owns its child process group's bounded
+		// TERM→KILL escalation, so handlers.Wait() below guarantees no turn
+		// outlives this process.
 		_ = srv.Close()
 	}()
 	if err := srv.Serve(ln); err != nil && err != http.ErrServerClosed {
 		fmt.Fprintln(os.Stderr, "agy-serve:", err)
 		return 1
 	}
-	done := make(chan struct{})
-	go func() { handlers.Wait(); close(done) }()
-	select {
-	case <-done:
-	case <-time.After(3 * time.Second):
-	}
+	handlers.Wait()
 	return 0
 }
