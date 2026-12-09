@@ -103,6 +103,39 @@ func Enabled() bool {
 
 // SetEnabled flips only the enabled key, keeping every other key the user wrote.
 func SetEnabled(on bool) error {
+	return editConfig(func(raw map[string]any) { raw["enabled"] = on })
+}
+
+// SetProfileEnabled turns routing to one profile on or off in router.json,
+// keeping every other key and profile setting untouched. Enabling clears both
+// disabled and reserved (a reserved profile would otherwise stay skipped).
+func SetProfileEnabled(name string, on bool) error {
+	return editConfig(func(raw map[string]any) {
+		ps, _ := raw["profiles"].(map[string]any)
+		if ps == nil {
+			ps = map[string]any{}
+			raw["profiles"] = ps
+		}
+		entry, _ := ps[name].(map[string]any)
+		if entry == nil {
+			entry = map[string]any{}
+		}
+		if on {
+			delete(entry, "disabled")
+			delete(entry, "reserved")
+			if len(entry) == 0 {
+				delete(ps, name)
+			} else {
+				ps[name] = entry
+			}
+		} else {
+			entry["disabled"] = true
+			ps[name] = entry
+		}
+	})
+}
+
+func editConfig(fn func(raw map[string]any)) error {
 	raw := map[string]any{}
 	if b, err := os.ReadFile(ConfigPath()); err == nil && len(b) > 0 {
 		if err := json.Unmarshal(b, &raw); err != nil {
@@ -111,7 +144,7 @@ func SetEnabled(on bool) error {
 	} else if err != nil && !os.IsNotExist(err) {
 		return err
 	}
-	raw["enabled"] = on
+	fn(raw)
 	b, _ := json.MarshalIndent(raw, "", "  ")
 	return paths.AtomicWrite(paths.WriteIn{Path: ConfigPath(), Temp: ".router-*", Data: append(b, '\n'), Mode: 0o600, Mkdir: 0o700})
 }

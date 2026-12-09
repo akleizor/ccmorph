@@ -1818,7 +1818,7 @@ def test_router_dispatch_help_after_the_delimiter_is_the_workers(box):
     assert not result.stdout.startswith('Usage: ccmorph router'), result.stdout
     assert result.stdout == '', result.stdout
     assert 'ccmorph: router: dispatch needs a task: give it as words or on stdin' in result.stderr, result.stderr
-    assert 'usage: ccmorph router [on|off|status|dispatch [--dry-run]|accept|report]' in result.stderr
+    assert 'usage: ccmorph router [on|off|enable|disable|status|dispatch|accept|report]' in result.stderr
     assert result.returncode == 2
 
 
