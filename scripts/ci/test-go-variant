@@ -36,34 +36,51 @@ def _run(cmd: list[str], cwd: str) -> tuple[int, str]:
     return proc.returncode, proc.stdout
 
 
-def _parse_job_shard() -> tuple[int, int]:
+def _parse_job_shard() -> tuple[str, int, int]:
     spec = os.environ.get("CCMORPH_GO_JOB_SHARD", "").strip()
     if not spec:
-        return 0, 1
+        return "all", 0, 1
+    if spec == "other":
+        return "other", 0, 1
     parts = spec.split("/")
     if len(parts) != 2 or not parts[0].isdigit() or not parts[1].isdigit():
         raise SystemExit(f"test-go-variant: invalid CCMORPH_GO_JOB_SHARD={spec!r}")
     idx, total = int(parts[0]), int(parts[1])
     if not 1 <= idx <= total:
         raise SystemExit(f"test-go-variant: CCMORPH_GO_JOB_SHARD index out of range: {spec!r}")
-    return idx - 1, total
+    return "sharded", idx - 1, total
 
 
 def main() -> int:
     root = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", ".."))
     shards = int(os.environ.get("CCMORPH_GO_SHARDS") or os.environ.get("CCMORPH_UTIL_SHARDS") or "4")
-    job_idx, job_total = _parse_job_shard()
+    mode, job_idx, job_total = _parse_job_shard()
     flags = sys.argv[1:]
     binflags = [f"-test.{f.lstrip('-')}" for f in flags]
 
+    if mode == "other":
+        rc, out = _run(["go", "list", "./..."], root)
+        if rc != 0:
+            sys.stdout.write(out)
+            return rc
+        suffixes = tuple(f"/{pkg}" for pkg in SHARDED_PKGS)
+        other_pkgs = [p for p in out.splitlines() if p and not p.endswith(suffixes)]
+        rc, out = _run(["go", "test", *flags, *other_pkgs], root)
+        print("== other packages")
+        if out:
+            sys.stdout.write(out)
+        return rc
+
+    need_other = mode == "all"
+
     with tempfile.TemporaryDirectory(prefix="ccmorph-gotest.") as tmp:
-        # Compile the sharded test binaries in parallel (and overlap `go list` on shard 1).
+        # Compile the sharded test binaries in parallel (and overlap `go list` when needed).
         with ThreadPoolExecutor(max_workers=len(SHARDED_PKGS) + 1) as pool:
             compiles = {
                 pkg: pool.submit(_run, ["go", "test", "-c", f"./{pkg}", "-o", os.path.join(tmp, f"{pkg}.test")], root)
                 for pkg in SHARDED_PKGS
             }
-            list_fut = pool.submit(_run, ["go", "list", "./..."], root) if job_idx == 0 else None
+            list_fut = pool.submit(_run, ["go", "list", "./..."], root) if need_other else None
             for pkg, fut in compiles.items():
                 rc, out = fut.result()
                 if rc != 0:
@@ -79,7 +96,7 @@ def main() -> int:
                 other_pkgs = [p for p in out.splitlines() if p and not p.endswith(suffixes)]
 
         jobs: list[tuple[str, list[str], str]] = []
-        if job_idx == 0 and other_pkgs:
+        if need_other and other_pkgs:
             jobs.append(("== other packages", ["go", "test", *flags, *other_pkgs], root))
 
         total_buckets = shards * job_total
