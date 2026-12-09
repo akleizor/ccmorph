@@ -123,6 +123,12 @@ func renderEntry(w io.Writer, e Entry, color bool) {
 	}
 	emit(w, head, color, style)
 	for _, win := range e.Windows {
+		if e.Kind == "agy" {
+			// The provider names each pool, and the longest name must not push
+			// the bar, percentage or reset off the view. The JSON keeps the
+			// full name; only this line's local copy is cut.
+			win.Label = agyTextLabel(win.Label)
+		}
 		emit(w, windowLine(win, e.Spend), color, style)
 	}
 	if e.Spend != nil {
@@ -178,6 +184,21 @@ func renderEntry(w io.Writer, e Entry, color bool) {
 	if reason != "" {
 		emit(w, "  "+reason, color, style)
 	}
+}
+
+// agyLabelCells is the room an agy pool's name gets in the text view: with the
+// 2-space indent, 16 bar cells, the 4-column percentage and the reset, 24
+// runes keep the line within the 60 columns even at the longest reset wording.
+const agyLabelCells = 24
+
+// agyTextLabel bounds an agy window label to agyLabelCells runes, the
+// ellipsis included. The JSON keeps the provider's full name.
+func agyTextLabel(label string) string {
+	r := []rune(label)
+	if len(r) <= agyLabelCells {
+		return label
+	}
+	return string(r[:agyLabelCells-1]) + "…"
 }
 
 // windowLine is "  5h       ██░░░░░░░░░░░░░░  12%  in 4h 10m". A budget window

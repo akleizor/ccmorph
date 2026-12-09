@@ -159,6 +159,12 @@ var windowLength = map[string]float64{"5h": 5 * 3600, "7d": 7 * 86400}
 func windows(e quota.Entry, now float64) []Window {
 	var out []Window
 	for _, w := range e.Windows {
+		// A display-only window is measured but unattributed: the view shows
+		// it, and no model is paced on it. Skipped before any reset or
+		// implicit model handling, since neither can make it attributable.
+		if w.DisplayOnly {
+			continue
+		}
 		length := windowLength[w.ID[:min(2, len(w.ID))]]
 		// A window with no share is not a reading to pace on: a budget month
 		// whose cost is unknown carries none (#795).

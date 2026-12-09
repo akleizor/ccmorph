@@ -13,6 +13,11 @@ type Window struct {
 	// Models names the models that draw on this window when the plan keeps
 	// separate pools (Antigravity); empty means every model on the profile.
 	Models []string `json:"models,omitempty"`
+	// DisplayOnly marks a window whose measured numbers are real but whose
+	// models the source could not attribute. The view shows it, and the router
+	// never paces a model on it: an empty Models would otherwise mean every
+	// model on the profile.
+	DisplayOnly bool `json:"display_only,omitempty"`
 }
 
 // Reading is what one usage endpoint answered, and when. It is also what the

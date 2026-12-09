@@ -10,6 +10,7 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode"
 
 	"github.com/akleizor/ccmorph/util"
 )
@@ -46,16 +47,21 @@ func readAgy(name, agyPath string) Entry {
 	if uerr != nil {
 		return stale(name, e.Kind, "", "unreadable", "not read yet: "+agyError(uerr))
 	}
-	if merr != nil {
-		return stale(name, e.Kind, "", "unreadable", "not read yet: agy models: "+agyError(merr))
-	}
+	// Usage answered, so its measured fractions are readable even when the
+	// catalogue is not. Without ids no pool can be attributed: every window
+	// keeps its numbers as display-only, the row names the failed command,
+	// and the last good attributed cache is left as it was.
 	ws, perr := agyReading(usage, models)
 	if perr != nil {
 		e.Error = perr.Error()
 		return e
 	}
 	e.Windows = ws
-	save(name, Reading{Windows: ws, ReadAt: now().Unix()})
+	if merr != nil {
+		e.Error = "agy models: " + agyError(merr)
+	} else {
+		save(name, Reading{Windows: ws, ReadAt: now().Unix()})
+	}
 	fresh(&e)
 	return e
 }
@@ -104,7 +110,9 @@ type agyGroup struct {
 }
 
 // agyReading parses the Antigravity CLI's usage reply and maps its pools to
-// windows.
+// windows, each named after the pool the provider reports. A pool whose models
+// do not resolve keeps its measured windows as display-only: the view shows
+// them, and the router never paces a model on them.
 func agyReading(out []byte, models []util.AgyModel) ([]Window, error) {
 	var r struct {
 		Status  string `json:"status"`
@@ -124,13 +132,18 @@ func agyReading(out []byte, models []util.AgyModel) ([]Window, error) {
 		}
 		return nil, errors.New("agy usage did not succeed")
 	}
-	return groupWindows(r.Command.Data.Groups, models)
+	var ws []Window
+	for _, g := range r.Command.Data.Groups {
+		covered, err := agyGroupModels(g, models)
+		ws = append(ws, agyBucketWindows(g, agyPoolName(g.Name), covered, err != nil)...)
+	}
+	return planWindows(ws)
 }
 
-// groupWindows turns a plan's pools into windows, shared by the CLI's usage
-// reply and Antigravity's own quota summary. A pool whose models do not
-// resolve cannot be paced: its windows are left out, never emitted with an
-// empty list (which means every model).
+// groupWindows maps a plan's pools through the shared model resolver and
+// leaves out every pool it cannot attribute: the omission shape a reader that
+// refuses to show an unattributed pool pins. The CLI's own read keeps such a
+// pool visible as display-only instead (agyReading), never paced.
 func groupWindows(groups []agyGroup, models []util.AgyModel) ([]Window, error) {
 	var ws []Window
 	for _, g := range groups {
@@ -143,12 +156,26 @@ func groupWindows(groups []agyGroup, models []util.AgyModel) ([]Window, error) {
 	return planWindows(ws)
 }
 
-// agyGroupWindows turns one resolved pool's buckets into windows. Ids are the
-// router's lengths — "7d" for the weekly window, "5h" for the five-hour one —
-// and each window carries the ids its group covers, as a pool reports one
-// fraction for every model that draws on it. covered is that pool's resolved
-// ids, never empty.
+// agyGroupWindows turns one resolved pool's buckets into windows by the
+// summary's own label: the pool's first model's family ("7d claude"). Ids are
+// the router's lengths — "7d" for the weekly window, "5h" for the five-hour
+// one — and each window carries the ids its group covers, as a pool reports
+// one fraction for every model that draws on it. covered is that pool's
+// resolved ids, never empty.
 func agyGroupWindows(g agyGroup, covered []string) []Window {
+	suffix := ""
+	if family, _, _ := strings.Cut(covered[0], "-"); family != "" {
+		suffix = family
+	}
+	return agyBucketWindows(g, suffix, covered, false)
+}
+
+// agyBucketWindows is the shared bucket conversion: the weekly and five-hour
+// buckets become the router's "7d" and "5h" windows, with the fraction
+// remaining reported as the fraction used and a zero reset left unset. suffix
+// names the pool after the length; models is what the pool paces, nil for a
+// display-only pool.
+func agyBucketWindows(g agyGroup, suffix string, models []string, displayOnly bool) []Window {
 	var ws []Window
 	for _, b := range g.Buckets {
 		var id string
@@ -163,15 +190,12 @@ func agyGroupWindows(g agyGroup, covered []string) []Window {
 		if b.RemainingFraction == nil {
 			continue
 		}
-		// The label names the pool by its first model's family ("7d claude"),
-		// so the 8-column label leaves room for the bar, the percent and the
-		// reset.
 		label := id
-		if family, _, _ := strings.Cut(covered[0], "-"); family != "" {
-			label += " " + family
+		if suffix != "" {
+			label += " " + suffix
 		}
 		used := 1 - *b.RemainingFraction
-		w := Window{ID: id, Label: label, Used: &used, Models: covered}
+		w := Window{ID: id, Label: label, Used: &used, Models: models, DisplayOnly: displayOnly}
 		// A zero reset is the CLI's "no reset in play": no window to pace.
 		if at := epoch(b.ResetTime); at != nil && *at > 0 {
 			w.ResetsAt = at
@@ -181,8 +205,34 @@ func agyGroupWindows(g agyGroup, covered []string) []Window {
 	return ws
 }
 
-// planWindows ends one reply's mapping: pools that produced no window carry
-// nothing the router can pace, which is an error, never an empty answer.
+// agyPoolName is a pool's provider-reported name as the view spells it:
+// whitespace trimmed and collapsed, control characters dropped, and "unnamed
+// pool" when nothing is left. A pool keeps the provider's name; no family or
+// model name is invented for one the provider left unnamed.
+func agyPoolName(name string) string {
+	var b strings.Builder
+	space := false
+	for _, r := range name {
+		switch {
+		case unicode.IsSpace(r):
+			space = true
+		case unicode.IsControl(r):
+			continue
+		default:
+			if space && b.Len() > 0 {
+				b.WriteByte(' ')
+			}
+			space = false
+			b.WriteRune(r)
+		}
+	}
+	if b.Len() == 0 {
+		return "unnamed pool"
+	}
+	return b.String()
+}
+
+// planWindows rejects a reply with no measured window.
 func planWindows(ws []Window) ([]Window, error) {
 	if len(ws) == 0 {
 		return nil, errors.New("the plan carried no window")
@@ -194,7 +244,7 @@ func planWindows(ws []Window) ([]Window, error) {
 const modelMarker = "Models within this group:"
 
 // The reasons a pool's models cannot resolve, named once so both readers of a
-// group's marker — the CLI's listing, which skips such a pool, and the quota
+// group's marker — the CLI, which displays the pool without pacing, and the quota
 // summary, whose read fails naming it — answer from one judgement and neither
 // can invent a third: above all not "every model", which an empty id list
 // would mean.

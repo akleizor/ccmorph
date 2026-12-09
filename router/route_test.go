@@ -1,6 +1,8 @@
 package router
 
 import (
+	"encoding/json"
+	"fmt"
 	"math"
 	"os"
 	"path/filepath"
@@ -44,6 +46,32 @@ func TestTheMonthWindowCarriesNoShareWhenNoTurnWasPriced(t *testing.T) {
 				t.Errorf("%s: window %+v, want month at %v", c.name, w, c.want[i])
 			}
 		}
+	}
+}
+
+// TestAgyDisplayOnlyWindowsDoNotPace: a measured but unattributed pool is in
+// the view and paces nothing. The window is decoded from JSON beside a normal
+// attributed window with the same id and future reset, so the test proves the
+// mark survives a cached reading and is skipped before any reset handling; an
+// empty Models list would otherwise mean every model to the router.
+func TestAgyDisplayOnlyWindowsDoNotPace(t *testing.T) {
+	at := time.Date(2026, 12, 9, 12, 0, 0, 0, time.UTC).Unix()
+	reset := at + 3*86400
+	raw := fmt.Sprintf(`{"profile":"agy","kind":"agy","windows":[
+	 {"id":"7d","label":"7d Unattributed pool","used":0.95,"resets_at":%d,"display_only":true},
+	 {"id":"7d","label":"7d Claude","used":0.1,"resets_at":%d,"models":["claude-opus-5-5-high"]}]}`,
+		reset, reset)
+	var e quota.Entry
+	if err := json.Unmarshal([]byte(raw), &e); err != nil {
+		t.Fatalf("decode a cached reading: %v", err)
+	}
+	got := windows(e, float64(at))
+	if len(got) != 1 || got[0].Name != "7d" ||
+		!slices.Equal(got[0].Models, []string{"claude-opus-5-5-high"}) {
+		t.Fatalf("windows = %+v, want only the attributed pool's window", got)
+	}
+	if slack := Slack(Profile{Windows: got}, float64(at), "gpt-6-sol"); slack != 0 {
+		t.Fatalf("a display-only window paced an unrelated model: slack %v", slack)
 	}
 }
 

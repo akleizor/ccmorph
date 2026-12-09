@@ -272,9 +272,11 @@ folder on it directly — its edge proxy dials this endpoint instead of starting
 an adapter — and a streaming request reads agy's answer as it is written, not
 after the turn ends. `ccmorph models <profile>`
 lists the CLI's own catalogue (`agy models`), and `ccmorph quota` reads the
-CLI's own plan windows (`agy usage`) — the Gemini and Claude/GPT pools, each
-with a weekly and a five-hour window — so the router paces an agy route on its
-real quota. A request's tools run inside agy: a
+CLI's own plan windows (`agy usage`) — every pool the CLI reports, each with a
+weekly and a five-hour window under the pool name the CLI gives it — so the
+router paces an agy route on its real quota. A pool whose models cannot be
+matched to the CLI's catalogue stays visible in the view, under its own name,
+but paces nothing. A request's tools run inside agy: a
 client's tool calls are described to it as text rather than executed by the
 caller. The endpoint keeps the bridge contract — one detached process per
 profile, readiness on its own health endpoint, and `bridge-stop` to retire it —
@@ -812,7 +814,15 @@ Codex subscriptions from Codex's own usage endpoint, and Google AI plans (an
 `antigravity` provider profile) from the plan's own quota summary; no inference,
 nothing billed. A Google plan keeps separate pools (Gemini models, and a pool the
 Claude and gpt-oss models share); each pool carries a weekly window and a
-five-hour one, and `--json` lists the model ids each window covers.
+five-hour one, and `--json` lists the model ids each window covers. An `agy`
+provider profile reads the Antigravity CLI's own usage reply: one window per
+pool and length under the pool name the CLI reports, with the share used taken
+as one minus the fraction the CLI says remains. A pool the CLI reports but its
+catalogue cannot match keeps its measured windows and is marked `display_only`
+in `--json` — visible in the view, pacing no model; when the catalogue command
+itself fails, every measured window is display-only and the row's `error` names
+the failed command. `--json` keeps a pool's full name where the text view may
+shorten it to fit the width.
 An expired sign-in is reported, not refreshed; the next session on that profile refreshes
 it. A missing sign-in is reported with the command that restores it, and a
 Claude token is not allowed to read plan usage.
