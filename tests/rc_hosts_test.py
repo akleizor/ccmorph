@@ -2629,6 +2629,11 @@ def test_recovery_leaves_connected_and_live_or_uncertain_children_alone(tmp_path
     assert all(k[1] not in ("cse_live", "cse_conflict", "cse_lookalike") for k in state.retries)
     # A conflict between two disconnected observations must break the streak too.
     other_epoch = rows.pop(5)
+    rows.append(dict(other_epoch, environment_id="env_foreign"))
+    tick()
+    tick()
+    assert [sid for _, sid in posts].count("cse_conflict") == 0
+    rows.pop()
     tick()  # First unambiguous disconnected observation.
     rows.append(dict(other_epoch, connection_status="disconnected",
                      external_metadata={"unarchived_epoch": 1}))

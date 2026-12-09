@@ -1781,8 +1781,20 @@ def host_sessions(folders: list[str], status: str,
             return "", []          # its one diagnostic is the answer's own line
         log(f"{status} session check failed: {detail}")
         return "", []
-    return token, [(envs[s["environment_id"]], s) for s in found
-                   if isinstance(s.get("environment_id"), str) and s["environment_id"] in envs]
+    scoped = [(envs[s["environment_id"]], s) for s in found
+              if isinstance(s.get("environment_id"), str) and s["environment_id"] in envs]
+    if _private_list.get():
+        # An out-of-scope row is never actionable, but a second observation of
+        # an in-scope session can contradict its ownership or connectivity.
+        owners = {s["id"].split("_", 1)[-1]: folder for folder, s in scoped
+                  if recovery_id(s.get("id"))}
+        for row in found:
+            sid, env = row.get("id"), row.get("environment_id")
+            if isinstance(env, str) and env in envs:
+                continue
+            if recovery_id(sid) and (folder := owners.get(sid.split("_", 1)[-1])):
+                scoped.append((folder, row))
+    return token, scoped
 
 
 def gone_within(pid: int, seconds: float) -> bool:
@@ -2799,7 +2811,9 @@ def recovery_sweep(repos: list[str], up: set[str], clock: "Clock") -> None:
         retry.seen = min(retry.seen + 1, RECONNECT_CONFIRM)
         if parked_id is not None:
             count, last, p_epoch, p_env = clock.parked[parked_id]
-            if (p_epoch, p_env) == (epoch, env) and not any(woke(s, (count, last)) for s in rows):
+            if (p_epoch, p_env) == (epoch, env) and not any(
+                    woke(s, (count, last)) for s in rows
+                    if type(s.get("user_message_count") or 0) is int):
                 continue
             clock.parked.pop(parked_id)
             reason = "got input" if (p_epoch, p_env) == (epoch, env) else "changed environment or unarchive"
@@ -2997,7 +3011,7 @@ def recovery_status(config: Path, expected: list[str]) -> int:
                         except LOGIN_ERRORS:
                             archived = []      # the read failed: nothing is confirmed archived
                     state = ("archived"
-                             if any(usable_cursor(s.get("id")) and same_session(s["id"], want)
+                             if any(recovery_id(s.get("id")) and same_session(s["id"], want)
                                      for s in archived)
                              else "absent")
                 targets.append({"id": want, "state": state})
