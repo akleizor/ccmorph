@@ -60,17 +60,33 @@ session is parked, so it holds no memory; its next message wakes it in about
 RECOVER_EVERY seconds (below). A session's
 process can end while it stays active (archive then unarchive, an idle exit, a
 crash), and neither Claude Code nor the server reliably restarts it, so the app
-would show it working forever. Every RECOVER_EVERY seconds the supervisor lists
-the account's active sessions; one on a repo host's environment that has no
-process is handed back to its host -- once that host is up, so the call is not
-dropped by a bridge that has not started polling yet -- at most once per
-REWAKE_AFTER (bridge/reconnect, the call Claude Code itself uses to re-queue a
-session), which spawns it again in a fresh or the kept worktree. The same call
-brings back a session whose turn a host restart cut off (recover_interrupted).
-The server answers 200 to a wake it then never starts, so a session still
-processless after REWAKE_TRIES answered hand-backs is parked as an idle one is:
-handed back no more until its next input, instead of every REWAKE_AFTER forever
-(#974: one session, 232 hand-backs in 40 hours, none of them spawned it).
+would show it working forever. Every RECOVER_EVERY seconds one recovery sweep
+reads the account's active sessions once, scoped through the same resolver
+--list-sessions uses (the live bridge pointer first, the saved rc-host.json row
+as fallback -- #1202; a row under a fresh pointer that the saved rows still
+call another environment was invisible to the old saved-row scope, one proven
+way to strand a live disconnected session). A row that reads explicitly
+disconnected on RECONNECT_CONFIRM successful sweeps in a row, sits on an
+environment whose folder is up (so the call is not dropped by a bridge that has
+not started polling yet), is proven to have no SDK child process, and is not
+parked by idle time, is handed back (bridge/reconnect, the call Claude Code
+itself uses to re-queue a session), which spawns it again in a fresh or the
+kept worktree -- a session whose turn a host restart cut off included, so no
+second writer or state file is needed for it. Each hand-back schedules the
+next attempt for that session at RETRY_SCHEDULE seconds, then RETRY_CAP, so
+repeated failures back off instead of hammering a service already down, and a
+session whose outage the host outlived is retried until it connects -- never
+parked by a failure: the server answers 200 to a wake it then never starts, and
+the old #974 park could strand a session after three accepted hand-backs
+without a connected observation. The branch taken during the outage is
+unverified. Only park_idle parks, and only a
+connected idle session. 401/403 wait at least RETRY_AUTH_AFTER (the sign-in
+refresh owns those); 400/404 stop asking about that unarchive epoch until a
+connected observation, a new unarchive or a new environment starts it over; at
+most RECOVERY_POSTS hand-backs go out per sweep, rotated over the sessions so
+no folder starves, and one transport failure or unhealthy answer ends the
+batch. `ccmorph-rc-hosts --recovery-status` reads the same snapshot read-only,
+and with --expect-session fails unless each id reads connected.
 
 A host can also stay alive and still be unable to log its sessions in: Claude Code
 reads the account token when it starts, and a long-running host kept one the
@@ -113,7 +129,9 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
-from contextlib import redirect_stdout, suppress
+from bisect import bisect_right
+from contextlib import contextmanager, redirect_stdout, suppress
+from contextvars import ContextVar
 from datetime import datetime
 from pathlib import Path
 
@@ -349,9 +367,14 @@ LOGIN_LOST = re.compile(
     r"No access token for session fetch|Could not resolve authentication method"
     r"|\[Bootstrap\] Skipped: no usable OAuth|No OAuth token available for refresh"
     r"|Remote Control is only available with claude\.ai subscriptions")
-RECOVER_EVERY = 20     # seconds between unarchive checks: one list call
-REWAKE_AFTER = 600     # seconds before the same processless session is handed back again
-REWAKE_TRIES = 3       # answered hand-backs that left it processless before it is parked (#974)
+RECOVER_EVERY = 20     # seconds between recovery sweeps: one scoped list call
+RECONNECT_CONFIRM = 2  # successful sweeps a row must read disconnected before a hand-back
+# Seconds from one hand-back POST to the same session's next attempt, then
+# RETRY_CAP forever: a bounded schedule, never a failure-induced park.
+RETRY_SCHEDULE = (20, 40, 80, 160, 320)
+RETRY_CAP = 600              # ceiling of the retry interval
+RETRY_AUTH_AFTER = 600       # 401/403: the sign-in refresh owns these, a fast retry helps nobody
+RECOVERY_POSTS = 2           # hand-back POSTs per sweep: a service failing one may fail two
 LOGIN_RESTART_AFTER = 600   # seconds before the same host is restarted for its login again
 LOGIN_REFRESH_BEFORE = 600   # seconds of account token left when Claude Code is asked to refresh it
 LOGIN_REFRESH_RETRY = 120    # seconds between attempts: Claude Code refreshes only inside its own buffer
@@ -1416,6 +1439,19 @@ def media_type(headers, token: str, cursor: str) -> str:
     return media.encode("unicode_escape").decode("ascii")[:LIST_MEDIA] or "<missing>"
 
 
+_private_list = ContextVar("private_session_list", default=False)
+
+
+@contextmanager
+def private_session_list():
+    """Recovery and its witness report failure categories, not response text."""
+    mark = _private_list.set(True)
+    try:
+        yield
+    finally:
+        _private_list.reset(mark)
+
+
 def report_malformed(path: str, token: str, status: int | None, headers, data: bytes) -> None:
     """Name the responder of a Code Sessions list answer this process could not
     read, once per LIST_DIAGNOSTIC_EVERY per status filter.
@@ -1436,6 +1472,9 @@ def report_malformed(path: str, token: str, status: int | None, headers, data: b
     if seen is not None and now - seen < LIST_DIAGNOSTIC_EVERY:
         return
     _list_diagnosed[stream] = now
+    if _private_list.get():
+        log(f"GET {LIST_PATH} statuses={stream}: malformed session list answer: HTTP {status}")
+        return
     cursor = query_value(path, "cursor")
     sample = data
     for secret in redaction_secrets(token, cursor):
@@ -1604,7 +1643,7 @@ def pointer_env(pointer: Path, ttl: float, now: float | None = None) -> "str | N
     return env if isinstance(env, str) and env else None
 
 
-def list_envs(folders: list[str]) -> "dict[str, str] | None":
+def list_envs(folders: list[str], quiet: bool = False) -> "dict[str, str] | None":
     """The environment map a `--list-sessions` refresh is scoped to.
 
     Claude publishes a fresh bridge pointer under the selected account's config
@@ -1617,42 +1656,47 @@ def list_envs(folders: list[str]) -> "dict[str, str] | None":
     an active registry row on any other environment, another account's pointer,
     and a pinned folder's environment create no entry. None means the account's
     config dir could not be resolved: the whole listing fails, never silently
-    falling back to the saved scope.
+    falling back to the saved scope. An environment two folders both claim is
+    left out rather than assigned to whichever came last: which of them serves
+    it is a guess, and a recovery sweep that guesses sends a live session's
+    hand-back to the wrong folder. `quiet` holds the account lines back for a
+    caller that reports the failed read in its own words and only once.
     """
     if not folders:
         return {}
     try:
         account = account_name()
         if not account:
-            log("session list: no unique Claude account profile to scope the list")
+            if not quiet:
+                log("session list: no unique Claude account profile to scope the list")
             return None
         rc = rc_module()
         config_dir = rc.profile_env(account).get("CLAUDE_CONFIG_DIR") or ""
     except LOGIN_ERRORS as e:
-        log(f"session list: the account profile could not be read: {e}")
+        if not quiet:
+            log(f"session list: the account profile could not be read: {e}")
         return None
     if not config_dir:
-        log(f"session list: account profile {account} names no config dir")
+        if not quiet:
+            log(f"session list: account profile {account} names no config dir")
         return None
-    out = {}
+    out, shared = {}, set()
     for folder in folders:
         live = None
         try:
             live = pointer_env(rc.host_pointer(config_dir, folder), rc.POINTER_TTL)
         except (OSError, ValueError):
             live = None                   # no readable pointer: the saved row decides
-        if live is not None:
-            out[live] = folder
+        env = live if live is not None else saved_env(folder)
+        if not usable_cursor(env):
             continue
-        saved = saved_env(folder)
-        if saved is not None:
-            try:
-                out[saved] = folder
-            except TypeError:
-                # An array or object id cannot key an environment map: the base
-                # host_envs() skips that row on the same TypeError, so a scoped
-                # refresh must keep that contract instead of crashing the feed.
-                continue
+        if env in shared:
+            continue
+        if env in out:
+            del out[env]
+            shared.add(env)
+        else:
+            out[env] = folder
     return out
 
 
@@ -1714,6 +1758,9 @@ def host_sessions(folders: list[str], status: str,
             code = e.code
         else:
             code = None
+        detail = f"HTTP {code}" if code is not None else "transport or login error"
+        if not _private_list.get() and not malformed:
+            detail = str(e)
         if status == "active" and code == 401:
             try:
                 signed_out = not account_login().get("refreshToken")
@@ -1732,10 +1779,10 @@ def host_sessions(folders: list[str], status: str,
                 return "", []
         if malformed:
             return "", []          # its one diagnostic is the answer's own line
-        log(f"{status} session check failed: {e}")
+        log(f"{status} session check failed: {detail}")
         return "", []
     return token, [(envs[s["environment_id"]], s) for s in found
-                   if s.get("environment_id") in envs]
+                   if isinstance(s.get("environment_id"), str) and s["environment_id"] in envs]
 
 
 def gone_within(pid: int, seconds: float) -> bool:
@@ -1846,7 +1893,7 @@ def restart_logged_out(hosts: "dict[str, Host]", now: float) -> list[str]:
     logged in; only a restart of that host fixed it (#239). ccmorph cannot repair
     the process from outside, so the supervisor reads the failure from the host's
     own logs and restarts it: stop() lets it deregister, the relaunch reattaches
-    the same `.claude/rc-host.json` row, and recover_processless hands the
+    the same `.claude/rc-host.json` row, and the recovery sweep hands the
     folder's sessions back under their own ids.
 
     Only a running host whose current run printed the failure is restarted, and
@@ -2144,7 +2191,7 @@ def claude_rest(row: str, claude: "tuple[str, ...]", node: "tuple[str, ...]" = (
 
 
 def session_child_id(row: str, claude: "tuple[str, ...]", node: "tuple[str, ...]" = (),
-                     pid: "int | None" = None) -> "str | None":
+                     pid: "int | None" = None, argv: "list[str] | None" = None) -> "str | None":
     """The --session-id a repo host's session child serves, read from its whole
     ps row (and `pid`'s argv, for node), or None when the row is no session
     child: claude itself (claude_rest()) carrying `--session-id <id>` and
@@ -2153,7 +2200,7 @@ def session_child_id(row: str, claude: "tuple[str, ...]", node: "tuple[str, ...]
     words = row.split()
     if "--sdk-url" not in words or "--session-id" not in words:
         return None                     # before claude_rest(), which may read argv
-    words = claude_rest(row, claude, node, pid) or []
+    words = claude_rest(row, claude, node, pid, argv) or []
     if "--sdk-url" not in words or "--session-id" not in words:
         return None
     i = words.index("--session-id") + 1
@@ -2594,9 +2641,14 @@ def woke(s: dict, mark: tuple) -> bool:
 def park_idle(folders: list[str], now: float, parked: dict[str, tuple], limit: float) -> list[str]:
     """End the process of every idle repo-host session with no event for `limit`
     seconds and remember it in `parked` ({session id: (user messages, last event,
-    unarchived epoch)}), so recover_processless leaves it processless until it gets
-    input. Only an idle
+    unarchived epoch, environment id)}), so the recovery sweep leaves it
+    processless until it gets input. Only an idle
     worker is parked: one running or waiting on a permission prompt keeps its process.
+    This is the supervisor's ONE park, set on its own decision against a connected
+    idle session; a hand-back that keeps failing is retried on the capped
+    schedule (recovery_sweep), never parked into silence. The environment belongs
+    to the mark: a session that moved to a new environment is new work, and the
+    stale park must not suppress its hand-back.
 
     shortcut: `parked` lives in memory, so a supervisor restart respawns parked
     sessions once and they park again after `limit`; persist it if restarts get frequent.
@@ -2622,120 +2674,215 @@ def park_idle(folders: list[str], now: float, parked: dict[str, tuple], limit: f
         if not gone_within(pid, GRACE_TERM):
             continue
         parked[sid] = (s.get("user_message_count") or 0, last,
-                       (s.get("external_metadata") or {}).get("unarchived_epoch") or 0)
+                       (s.get("external_metadata") or {}).get("unarchived_epoch") or 0,
+                       s.get("environment_id"))
         out.append(sid)
         log(f"{folder}: {sid} idle {(now - last) / 3600:.0f}h; process ended, parked until its next message")
     return out
 
 
-def recover_processless(folders: list[str], done: dict[tuple[str, int], float],
-                        up: set[str],
-                        failed: "set[tuple[str, int]] | None" = None,
-                        parked: "dict[str, tuple] | None" = None,
-                        tries: "dict[tuple[str, int], int] | None" = None) -> dict[str, bool]:
-    """Hand every active, processless session of a repo host back to it.
+class Retry:
+    """One session's reconnect schedule, held across sweeps by the Clock.
 
-    A phone session must answer whenever it is opened. Its process can end while
-    the session stays active (an archive and unarchive, an idle exit, a crash), and
-    the server does not reliably wake it on the next message: on 2026-10-12 six
-    sessions sat disconnected and a message in one waited hours on "Cooking". So
-    every active session that reads disconnected is handed back, not only an
-    unarchived one. The server is asked, not the disk: archiving a session with
-    nothing to keep removes its worktree, so no folder is left to find.
-
-    One hand-back per session per REWAKE_AFTER (`done`), and at once again after a
-    new unarchive: a session that keeps failing to start is retried slowly, never
-    in a loop. A connected one already has its process. A session the server keeps
-    answering without ever starting (`tries` counts the answered hand-backs that
-    found it processless again, #974) is parked once `REWAKE_TRIES` of them have
-    passed, exactly as an idle one is: no more hand-backs, no more log lines, until
-    it gets input, is opened and connects, or is unarchived again (a park belongs to
-    the unarchive epoch it was made in); the one park line says why.
-
-    Only a folder in `up` is asked about (`Host.proc` set, started at least
-    RECOVER_EVERY ago), as in recover_interrupted: work queued for a host still
-    starting is lost, and this call is what hands back a session whose host went
-    away, so on a cold start it reached every session before its host was polling.
-    The dropped POST was then recorded in `done` and suppressed the hand-back for
-    REWAKE_AFTER -- the window in which it was needed.
-
-    Returns every disconnected session it is responsible for this cycle: True
-    when its hand-back POST succeeded now, False when the POST failed now, its
-    last one failed within REWAKE_AFTER (`failed`, which the caller keeps across
-    cycles beside `done`), or it is parked: held back, so recover_interrupted
-    sends it no POST of its own while the park stands. recover_interrupted sends none of these a second POST
-    (a failed one waits for this function's own retry: REWAKE_AFTER after an HTTP
-    answer, the next check after none) and records only a True one requeued. One
-    held back after a successful hand-back is not returned: recover_interrupted
-    may re-queue it once if a new turn is cut off.
+    Keyed by (environment id, session id, unarchived epoch): a new unarchive or
+    a host that re-registered is new work, not the same retry continuing.
+    `seen` counts the successful sweeps in a row that read this row explicitly
+    disconnected -- one look is not a strand, because a network drop the host
+    rides out reads disconnected for a few seconds with its worker alive;
+    `tries` counts the hand-back POSTs sent, and every POST schedules the next
+    attempt from itself (retry_delay), an accepted one included: a 200 queued
+    work, not a connection, and only the row reading connected clears the
+    history. `due` is the first sweep the session may be handed back again;
+    `stop` is the server's own 400/404: not resumable, nothing goes out for
+    this key until a connected observation, a new unarchive or a new
+    environment starts it over. `folder` is the folder that claimed the row
+    when the key was born, so a later sweep can tell its environment moving
+    (drop) from its row being unreadably unscoped (keep). Like the maps it
+    replaces, this is memory only: after a supervisor restart the next sweep
+    re-reads the truth from the server.
     """
-    if failed is None:
-        failed = set()
-    if tries is None:
-        tries = {}
-    sent: dict[str, bool] = {}
-    folders = [f for f in folders if f in up]
-    if not folders:                       # nothing hosts these sessions yet
-        return sent
-    token, found = host_sessions(folders, "active")
-    now = time.time()
-    parked = {} if parked is None else parked
-    for folder, s in found:
-        sid = s.get("id", "")
-        key = (sid, (s.get("external_metadata") or {}).get("unarchived_epoch") or 0)
-        if s.get("connection_status") == "connected":
-            parked.pop(sid, None)                # woken some other way: no longer parked
-            tries.pop(key, None)                 # it started: a later death gets its hand-backs
+
+    __slots__ = ("seen", "tries", "due", "stop", "folder")
+
+    def __init__(self, folder: str, seen: int = 0, due: float = 0.0) -> None:
+        self.seen = seen
+        self.tries = 0
+        self.due = due
+        self.stop = False
+        self.folder = folder
+
+
+def retry_delay(tries: int) -> float:
+    """Seconds from POST completion to eligibility, capped even after a long outage."""
+    return RETRY_SCHEDULE[tries - 1] if 1 <= tries <= len(RETRY_SCHEDULE) else RETRY_CAP
+
+
+RECOVERY_ID = re.compile(r"[A-Za-z0-9_-]+")
+
+
+def recovery_id(value) -> bool:
+    return isinstance(value, str) and RECOVERY_ID.fullmatch(value) is not None
+
+
+def recovery_identity(row: dict) -> tuple[str, str | None, int | str] | None:
+    """The fields that decide ownership, connectivity and retry generation."""
+    env = row.get("environment_id")
+    conn = row.get("connection_status")
+    metadata = row.get("external_metadata")
+    if metadata is not None and not isinstance(metadata, dict):
+        return None
+    epoch = (metadata or {}).get("unarchived_epoch")
+    if not recovery_id(env) or (conn is not None and not isinstance(conn, str)):
+        return None
+    if epoch is not None and type(epoch) not in (int, str):
+        return None
+    return env, conn, epoch or 0
+
+
+def recovery_sweep(repos: list[str], up: set[str], clock: "Clock") -> None:
+    """Reconcile one complete active snapshot before sending any hand-backs.
+
+    Only the live scope can confirm a disconnected observation. A failed read,
+    invalid/contradictory row or scope gap breaks that streak, not the backoff.
+    A reconnect ACK queues work; only a fresh API read proves connection.
+    """
+    now = time.monotonic()
+    tracked = clock.retries
+    envs = list_envs(repos, quiet=True)
+    with private_session_list():
+        token, found = host_sessions(repos, "active", envs=envs) if envs else ("", [])
+    if not token:
+        for retry in tracked.values():
+            retry.seen = 0
+        return
+
+    listed: dict[str, list[dict]] = {}
+    for _, row in found:
+        sid = row.get("id")
+        if recovery_id(sid):
+            listed.setdefault(sid.split("_", 1)[-1], []).append(row)
+    by_session: dict[str, list[tuple]] = {}
+    for key in tracked:
+        by_session.setdefault(key[1].split("_", 1)[-1], []).append(key)
+    parks = {sid.split("_", 1)[-1]: sid for sid in clock.parked}
+    actionable = []
+    for alias, rows in listed.items():
+        old_keys = by_session.pop(alias, ())
+        marks = {(s["id"], recovery_identity(s)) for s in rows}
+        if len(marks) != 1 or next(iter(marks))[1] is None:
+            for k in old_keys:
+                tracked[k].seen = 0
             continue
-        if sid in parked:
-            count, last, epoch = parked[sid]
-            if epoch == key[1] and not woke(s, (count, last)):
-                sent[sid] = False                  # held back: recover_interrupted stands down too
-                continue                           # parked and nothing new: stay processless
-            parked.pop(sid)
-            tries.pop(key, None)                   # new input, or a new unarchive: tries start over
-            log(f"{folder}: {sid} {'got input' if epoch == key[1] else 'was unarchived again'}; "
-                f"waking it")
-        if now - done.get(key, float("-inf")) < REWAKE_AFTER:
-            if key in failed:
-                sent[sid] = False
+        sid, (env, conn, epoch) = marks.pop()
+        if env not in envs:
+            for k in old_keys:
+                tracked[k].seen = 0
             continue
-        if tries.get(key, 0) >= REWAKE_TRIES:
-            # #974: the server answered every hand-back and the process never came.
-            # A 200 means re-queued, not started; park it as park_idle does, so its
-            # next input (or its owner opening it) is what tries again, and the one
-            # line here is all the log says about it from now on. The park belongs
-            # to this unarchive epoch -- a new one is new work, and main hands it
-            # back at once -- and the session is reported held back below, so
-            # recover_interrupted sends it no POST of its own while the park stands.
-            parked[sid] = (s.get("user_message_count") or 0, stamp(s.get("last_event_at")) or 0,
-                           key[1])
-            tries.pop(key, None)
-            sent[sid] = False
-            log(f"{folder}: {sid} still had no process after {REWAKE_TRIES} hand-backs; "
-                f"parked until it gets input")
+        key = (env, sid, epoch)
+        for k in old_keys:
+            if conn == "connected" or (k[0], k[2]) != (env, epoch):
+                del tracked[k]
+            elif conn != "disconnected" or k != key:
+                tracked[k].seen = 0
+        parked_id = parks.get(alias)
+        if conn == "connected":
+            clock.parked.pop(parked_id, None)
             continue
-        sent[sid] = False
+        if conn != "disconnected":
+            continue
+        retry = tracked.get(key)
+        if retry is None:
+            # A spelling change alone must not reset the retry timer.
+            prior = next((k for k in old_keys if k in tracked), None)
+            retry = tracked.pop(prior) if prior else Retry(envs[env])
+            tracked[key] = retry
+        retry.seen = min(retry.seen + 1, RECONNECT_CONFIRM)
+        if parked_id is not None:
+            count, last, p_epoch, p_env = clock.parked[parked_id]
+            if (p_epoch, p_env) == (epoch, env) and not any(woke(s, (count, last)) for s in rows):
+                continue
+            clock.parked.pop(parked_id)
+            reason = "got input" if (p_epoch, p_env) == (epoch, env) else "changed environment or unarchive"
+            log(f"{envs[env]}: {sid} {reason}; waking it")
+        if retry.seen >= RECONNECT_CONFIRM and not retry.stop and retry.due <= now and envs[env] in up:
+            actionable.append(key)
+
+    # A readable in-scope environment can confirm absence. An omitted folder
+    # (unreadable pointer/row or a shared environment) cannot.
+    claimed = set(envs.values())
+    for keys in by_session.values():
+        for key in keys:
+            retry = tracked[key]
+            if key[0] in envs or retry.folder in claimed or retry.folder not in repos:
+                del tracked[key]
+            else:
+                retry.seen = 0
+
+    if not actionable:
+        return
+    table = process_table()
+    if table is None:
+        return
+    claude, node = claude_paths(), node_paths()
+    children = []
+    for row in table:
+        pid = getattr(row, "pid", None)
+        words = row.split()
+        if "--sdk-url" not in words or "--session-id" not in words:
+            continue
+        # A node row's script cannot be proved from ps text. When the kernel
+        # argv is unavailable, hold the displayed session rather than doubling it.
+        if pid is not None and (Path(words[0]).name == "node" or
+                                any(row.startswith(f"{path} ") for path in node)):
+            argv = proc_argv(pid)
+            if argv is None:
+                i = words.index("--session-id") + 1
+                if i >= len(words):
+                    return
+                children.append(words[i])
+                continue
+            cid = session_child_id(row, claude, node, argv=argv)
+        else:
+            cid = session_child_id(row, claude, node, pid)
+        if cid:
+            children.append(cid)
+    actionable.sort(key=lambda key: key[:2])
+    start = (bisect_right(actionable, clock.recover_cursor, key=lambda key: key[:2])
+             if clock.recover_cursor else 0)
+    sent = 0
+    for key in actionable[start:] + actionable[:start]:
+        if sent >= RECOVERY_POSTS:
+            break
+        env, sid, _epoch = key
+        if any(same_session(cid, sid) for cid in children):
+            continue
+        retry, folder = tracked[key], envs[env]
+        sent += 1
+        clock.recover_cursor = key[:2]
+        retry.tries += 1
+        gap = retry_delay(retry.tries)
         try:
-            api("POST", f"/v1/environments/{s['environment_id']}/bridge/reconnect", token,
-                {"session_id": sid})
-            sent[sid] = True
-            done[key] = now
-            tries[key] = tries.get(key, 0) + 1
-            failed.discard(key)
-            log(f"{folder}: {sid} had no process; handed back to its host")
+            api("POST", f"/v1/environments/{env}/bridge/reconnect", token, {"session_id": sid})
         except urllib.error.HTTPError as e:
-            # The server answered: any status waits REWAKE_AFTER, 400/404 for good.
-            # An answered error is the same forever loop as an answered 200 (#974),
-            # so it counts toward the park too; only a transient (no answer) does not.
-            done[key] = float("inf") if e.code in (400, 404) else now
-            if e.code not in (400, 404):
-                tries[key] = tries.get(key, 0) + 1
-            failed.add(key)
-            log(f"{folder}: {sid} recovery failed: HTTP {e.code}")
-        except TRANSIENT as e:                    # transient: the next check retries
-            log(f"{folder}: {sid} recovery failed: {e}")
-    return sent
+            completed = time.monotonic()
+            if e.code in (400, 404):
+                retry.stop, retry.due = True, float("inf")
+                log(f"{folder}: {sid} recovery stopped: HTTP {e.code}; not resumable")
+                continue
+            if e.code in (401, 403):
+                gap = max(gap, RETRY_AUTH_AFTER)
+            retry.due = completed + gap
+            log(f"{folder}: {sid} recovery failed: HTTP {e.code}; retry in {gap:g}s")
+            if e.code in (401, 403, 429) or 500 <= e.code < 600:
+                break
+        except TRANSIENT as e:
+            retry.due = time.monotonic() + gap
+            category = "timed out" if isinstance(e, TimeoutError) else "transport or invalid acknowledgement"
+            log(f"{folder}: {sid} recovery failed: {category}; retry in {gap:g}s")
+            break
+        else:
+            retry.due = time.monotonic() + gap
+            log(f"{folder}: {sid} reconnect accepted; awaiting connection, retry in {gap:g}s")
 
 
 def session_titles() -> dict | None:
@@ -2792,69 +2939,73 @@ def list_sessions(folders: list[str],
     return {"account": account_name(), "sessions": listed}
 
 
-BUSY = STATE_ROOT / "profiles" / ".rc-bridge" / "busy.json"
+def recovery_status(config: Path, expected: list[str]) -> int:
+    """The recovery sweep's own snapshot, read-only, for an operator.
 
+    Reads exactly what recovery_sweep reads -- the list_envs scope and one
+    complete active pass (never list_sessions, which also prunes routing
+    words) -- and prints every in-scope active row's folder, id and RAW
+    connection and worker status as JSON: a connected row with a running
+    worker, a disconnected idle row and a WORKER_STATUS_UNSPECIFIED row look
+    different here because they are different, and no verdict is folded in.
 
-def recover_interrupted(folders: list[str], up: set[str],
-                        handed_back: "dict[str, bool] | None" = None) -> None:
-    """Hand back every session whose turn a host restart cut off.
-
-    A host that exits takes its sessions' processes with it, and the restarted
-    host adopts none of them: each sits disconnected until someone opens it on the
-    phone. So the sessions seen mid-turn are remembered on disk (a supervisor
-    restart is what stops every host at once), and one found disconnected while
-    remembered busy is re-queued once (bridge/reconnect, as for an unarchive),
-    after its host is back (`up`): work queued for a host still starting is lost.
-    It must read disconnected on two checks running: a network drop the host
-    rides out also reads disconnected for a few seconds, with its process alive.
-    It is forgotten when seen idle or gone; a session that crashes again after
-    its re-queue is left to the phone rather than retried in a loop. A session in
-    `handed_back` is recover_processless's this cycle and gets no second POST:
-    one handed back now (True) counts as re-queued, whatever it was remembered
-    as; one whose hand-back failed now, last failed within REWAKE_AFTER, or is
-    parked by recover_processless (False) keeps its state, `busy` becoming `lost`,
-    and waits for recover_processless -- a parked one until its input, its opening
-    or a new unarchive lifts the park.
+    With --expect-session ids, each is answered separately: `connected` (an
+    active row reads connected), `disconnected`/`unknown` (a row reads
+    otherwise), `archived` only on a complete archived read that names it, and
+    `absent` otherwise -- an id gone from the active list is neither connected
+    nor archived until the archived list itself says so. Exit 0 needs a
+    complete active read and, when ids were named, every one of them reading
+    connected; a failed or incomplete required read exits 1. Exit 0 with no
+    ids is not a claim that every row is healthy: the JSON answers that, the
+    status only says the read was complete. Nothing is written, no token or
+    body is printed, and this path never POSTs: a hand-back belongs to the
+    supervisor's sweep, not to a check.
     """
-    handed_back = handed_back or {}
     try:
-        state = json.loads(BUSY.read_text())
-    except (OSError, ValueError):
-        state = {}
-    token, found = host_sessions(folders, "active")
-    if not token:
-        return
-    new = {}
-    for folder, s in found:
-        sid, connected = s.get("id", ""), s.get("connection_status") == "connected"
-        if connected and s.get("worker_status") == "running":
-            new[sid] = "requeued" if state.get(sid) == "requeued" else "busy"
-        elif connected or sid not in state:
-            continue
-        elif handed_back.get(sid):            # whatever it was: it has its one hand-back
-            new[sid] = "requeued"
-        elif (state[sid] == "busy" or state[sid] == "requeued" or folder not in up
-              or sid in handed_back):         # failed or held back: recover_processless retries
-            new[sid] = "lost" if state[sid] == "busy" else state[sid]
-        else:
-            try:
-                api("POST", f"/v1/environments/{s['environment_id']}/bridge/reconnect", token,
-                    {"session_id": sid})
-                new[sid] = "requeued"
-                log(f"{folder}: {sid} was cut off mid-turn; handed back to its host")
-            except urllib.error.HTTPError as e:
-                if e.code not in (400, 404):      # 400/404: not resumable, stop asking
-                    new[sid] = "lost"
-                log(f"{folder}: {sid} recovery failed: HTTP {e.code}")
-            except TRANSIENT as e:                # transient: the next check retries
-                new[sid] = "lost"
-                log(f"{folder}: {sid} recovery failed: {e}")
-    if new != state:
-        try:
-            BUSY.parent.mkdir(parents=True, exist_ok=True)
-            BUSY.write_text(json.dumps(new))
-        except OSError as e:      # the check must never take the supervisor down
-            log(f"busy state not written: {e}")
+        text = config.read_text()
+    except OSError as e:
+        print(f"ccmorph-rc-hosts: {config}: {e}", file=sys.stderr)
+        return 1
+    repos = [f for f, (_, a) in parse(text).items() if "--session-id" not in a]
+    with redirect_stdout(sys.stderr), private_session_list():
+        envs = list_envs(repos, quiet=True)
+        if envs is None:
+            print("ccmorph-rc-hosts: the environment scope could not be read", file=sys.stderr)
+            return 1
+        token, found = host_sessions(repos, "active", envs=envs)
+        if not token:
+            print("ccmorph-rc-hosts: the active sessions could not be read", file=sys.stderr)
+            return 1
+        rows = [{"folder": folder, "id": s.get("id") or "",
+                 "connection_status": s.get("connection_status"),
+                 "worker_status": s.get("worker_status")}
+                for folder, s in found]
+        targets = []
+        if expected:
+            archived: "list[dict] | None" = None
+            for want in expected:
+                matches = [(s["id"], recovery_identity(s)) for _, s in found
+                           if recovery_id(s.get("id")) and same_session(s["id"], want)]
+                if matches:
+                    _, identity = matches[0]
+                    conn = identity[1] if identity and all(x == matches[0] for x in matches) else None
+                    state = conn if conn in ("connected", "disconnected") else "unknown"
+                else:
+                    if archived is None:
+                        try:
+                            archived = sessions(token, "archived")
+                        except LOGIN_ERRORS:
+                            archived = []      # the read failed: nothing is confirmed archived
+                    state = ("archived"
+                             if any(usable_cursor(s.get("id")) and same_session(s["id"], want)
+                                     for s in archived)
+                             else "absent")
+                targets.append({"id": want, "state": state})
+    out: dict = {"sessions": rows}
+    if expected:
+        out["targets"] = targets
+    print(json.dumps(out))
+    return 0 if all(t["state"] == "connected" for t in targets) else 1
 
 
 def stamp(iso: object) -> float | None:
@@ -3485,10 +3636,9 @@ class Clock:
     def __init__(self) -> None:
         self.last_idle_check = time.time()   # first check after IDLE_CHECK: let bridges settle
         self.last_recover = self.last_idle_check  # ditto: hosts start one per tick, so nothing is up yet
-        self.recovered: dict = {}
-        self.hand_back_failed: set = set()   # keys in `recovered` whose last hand-back failed
-        self.parked: dict = {}               # session id -> (messages, last event, epoch) when parked
-        self.hand_back_tries: dict = {}      # keys whose hand-back found no process again (#974)
+        self.retries: dict = {}              # (env, session, epoch) -> Retry: the one reconnect schedule
+        self.recover_cursor = None           # last hand-back's (environment, session), for rotation
+        self.parked: dict = {}               # session id -> (messages, last event, epoch, env) when parked
         self.refresher: subprocess.Popen | None = None   # the running account login refresh
         self.last_refresh = float("-inf")
         self.refresher_started = 0.0   # when the running refresh turn was started
@@ -3503,9 +3653,7 @@ def cycle(hosts: "dict[str, Host]", repos: list[str], now: float, clock: Clock) 
         keep_login_fresh(clock, now)     # nothing else refreshes the account login (route sessions)
         restart_logged_out(hosts, now)   # a host that cannot log its sessions in: replace it
         up = {h.folder for h in hosts.values() if h.proc and now - h.started >= RECOVER_EVERY}
-        handed_back = recover_processless(repos, clock.recovered, up, clock.hand_back_failed,
-                                          clock.parked, clock.hand_back_tries)
-        recover_interrupted(repos, up, handed_back)
+        recovery_sweep(repos, up, clock)   # one snapshot, one owner of every reconnect
     if now - clock.last_idle_check < IDLE_CHECK:
         return False
     for h in hosts.values():
@@ -3555,18 +3703,31 @@ def main(argv: list[str]) -> int:
                     help="print every session's title, active and archived, as JSON, then exit")
     ap.add_argument("--check-bypass", action="store_true",
                     help="watch live RC children for their own bypass verdict, then exit")
+    ap.add_argument("--recovery-status", action="store_true",
+                    help="print the recovery sweep's active-session snapshot as JSON and exit (read-only); "
+                         "with --expect-session, fail unless each id reads connected")
     ap.add_argument("--expect-new", action="store_true",
                     help="with --check-bypass: require a passing child new in this window")
     ap.add_argument("--expect-session", action="append", default=[], metavar="ID",
-                    help="with --check-bypass: require this session id to pass")
+                    help="with --check-bypass: require this session id to pass; "
+                         "with --recovery-status: require it to read connected")
     ap.add_argument("--observe-seconds", type=observe_seconds, default=None, metavar="N",
                     help="with --check-bypass: the bounded window, 1-120 seconds (default 30)")
     args = ap.parse_args(argv)
+    config = Path(args.config) if args.config else STATE_ROOT / "rc-hosts"
     if args.check_bypass:
+        if args.recovery_status:
+            ap.error("--check-bypass and --recovery-status are different witnesses; pick one")
         return check_bypass(args.expect_new, args.expect_session,
                             30 if args.observe_seconds is None else args.observe_seconds)
+    if args.recovery_status:
+        if args.list_sessions or args.session_titles or args.expect_new \
+                or args.observe_seconds is not None:
+            ap.error("--recovery-status goes with --config and --expect-session only")
+        return recovery_status(config, args.expect_session)
     if args.expect_new or args.expect_session or args.observe_seconds is not None:
-        ap.error("--expect-new, --expect-session and --observe-seconds go with --check-bypass")
+        ap.error("--expect-new, --expect-session and --observe-seconds go with --check-bypass "
+                 "or --recovery-status")
     if args.session_titles:
         with redirect_stdout(sys.stderr):
             record = session_titles()
@@ -3575,7 +3736,6 @@ def main(argv: list[str]) -> int:
             return 1
         print(json.dumps({"sessions": record}))
         return 0
-    config = Path(args.config) if args.config else STATE_ROOT / "rc-hosts"
     if args.list_sessions:
         try:
             text = config.read_text()

@@ -70,16 +70,29 @@ rotated it away, so every session answers with a login error while the account
 profile is logged in -- is restarted at the next recovery check (inside a few
 minutes), in the same folder, so its row and its sessions' ids stay; it is restarted
 at most once per ten minutes, and each event is logged as `<folder>: sessions lost
-their login`. A logged-out account is not restarted: signing in fixes it. A phone session whose
-turn a host restart cut off is handed back to its host once that host is up again,
-so it carries on without being opened on the phone. Any active phone
-session left without a process (unarchived, exited while idle, crashed) is handed
-back to its folder's host within ~20s, so a message never waits on a dead session; one the
-server answers three times without ever starting it is parked until its next message (or
-until it is opened) instead of being handed back every ten minutes, and the supervisor
-keeps that count in memory, so a restart starts it over. An idle session with no
-event for `park_hours` (default 6, `park_hours=0` keeps every process) is parked: its process ends to free
-memory, and its next message wakes it within ~20s. An archived session's kept worktree is removed
+their login`. A logged-out account is not restarted: signing in fixes it.
+
+Recovery checks the account's active sessions every 20 seconds. It uses one
+complete snapshot scoped to configured, unpinned repo folders: the selected
+account's fresh bridge pointer wins, the folder's saved `.claude/rc-host.json`
+is the fallback, and an environment claimed by two folders is skipped. A failed
+or incomplete read is not an empty list. Only a session explicitly disconnected
+on two consecutive sweeps can be handed back, and only to its own warm host
+with no live or uncertain SDK child. The reconnect requests the original
+session ID; it does not create a session, edit a worktree or restart a host.
+
+An accepted reconnect queues work; only a later connected observation proves
+it worked. Retryable failures and accepted requests still awaiting connection
+wait 20, 40, 80, 160, 320, and then 600 seconds from request completion. HTTP
+401/403 wait at least 600 seconds without changing sign-in policy. HTTP
+400/404 stop retries for that environment/session/unarchive epoch; a connection
+or change of environment or epoch starts the schedule over. The supervisor
+rotates across due sessions and sends at most two requests per sweep, stopping
+the batch on transport failure, 401/403, 429, or 5xx. Legacy `busy.json` is not
+used or rewritten. Retryable failures never cause a park. Deliberate idle
+parking still ends the worker after `park_hours` (default 6; `park_hours=0`
+disables it). An intentional same-epoch park waits for activity or a connection;
+a changed environment or unarchive epoch invalidates the park. An archived session's kept worktree is removed
 after `idle_days` (unarchiving still resumes it), and the session itself is deleted
 after `purge_days` (default 7); either step skips a worktree holding uncommitted or
 unmerged work. A days value that is not a valid number falls back to its default,
@@ -88,6 +101,119 @@ One folder is one host: `.claude/rc-host.json` in the folder keeps its environme
 so a restart, reboot or Ctrl-C reattaches the same row in the app and its session
 instead of registering a new one. `ccmorph-rc` marks the folder trusted before
 launching, so nothing waits on a first-run prompt.
+
+### Recovery incident and production verification
+
+At 01:41 HKT on 2026-12-10 the API reported 25 active sessions across eight
+folders: 10 connected, 14 disconnected idle, and one disconnected with
+`WORKER_STATUS_UNSPECIFIED`. The supervisor and all eight hosts were alive,
+and active workers had fresh HTTP 200 heartbeats with `lease_extended=true`.
+Those signals did not establish session health. Supervisor logs recorded
+upstream timeouts and `No route to host` from 01:33 to 01:36. Manual reconnects
+for the 15 disconnected IDs with no SDK child were accepted. Forty seconds
+later, 22 active rows were connected, including 12 of the 15 targets; three
+were absent from active, not confirmed archived.
+
+Isolated checks on source `499417f` demonstrated three ways to strand a session:
+
+- The saved-scope sweep saw zero rows for a fresh registration that the
+  account-scoped live listing saw as one active row. It never attempted a POST.
+  The interrupted-turn pass also used the saved scope, so it could not rescue
+  the missing row. Its `lost` and `requeued` markers reflected its hand-back
+  bookkeeping, not worker health, and could suppress another attempt.
+- A no-route reconnect failed on three successive 20-second sweeps without
+  increasing the recorded try count. Answered HTTP failures took a different
+  suppression path; transport failures could keep asking on every tick.
+- Three accepted POSTs without a connected observation caused a park with no
+  timer to revisit it. A host recovering later could still need a manual hand-back.
+
+These are source observations, **not** proof of the trigger on the production
+host. High load, the network errors, and the leases do not tell us which branch
+ran. The published `v0.5.52` points at `e051c37`; both RC scripts differ from
+`499417f`. Neither source comparison nor a matching version string identifies
+what launchd actually loaded.
+
+**Authorized macOS operator — identify, verify, and activate:**
+
+1. As the LaunchAgent's owner, run `launchctl print gui/$(id -u)/com.ccmorph.rc-hosts`.
+   Record the PID, loaded program arguments, log path and environment overrides
+   privately. Resolve the supervisor argument to its real path (`loaded_supervisor`),
+   past `tcc-host` if present; a PATH symlink and the plist on disk are not proof
+   of the loaded arguments. Use the loaded `--config` if present, otherwise
+   `rc-hosts` under the service's effective `CCMORPH_STATE_DIR` (or
+   `${XDG_CONFIG_HOME:-$HOME/.config}/ccmorph`). Resolve `loaded_core` under the
+   parent of the service's `CCMORPH_LIB_DIR` as `libexec/ccmorph-core`; without
+   that override, use `libexec/ccmorph-core` under the release root above
+   `addons/remote-control`. Record `"$loaded_core" --version` and run:
+
+   ```sh
+   shasum -a 256 "$loaded_supervisor" "$(dirname "$loaded_supervisor")/ccmorph-rc" "$loaded_core"
+   ```
+
+   Compare those bytes against the verified published release, and compare its
+   two RC files with `git show` at `v0.5.52` and `499417f`. Correlate the incident
+   window with scope and park evidence if it still exists; record unavailable
+   inputs as unverified. A hash of a file on disk now is not proof that the
+   incident PID executed the same bytes.
+2. After landing, choose the published tag that contains the squash commit
+   (`git merge-base --is-ancestor "$landed_commit" "$tag"`). Download the named
+   release archive and its checksum to an empty scratch directory, for example:
+
+   ```sh
+   gh release download "$tag" --repo akleizor/ccmorph \
+     --pattern "ccmorph-$tag.tar.gz" --pattern "ccmorph-$tag.tar.gz.sha256"
+   shasum -a 256 -c "ccmorph-$tag.tar.gz.sha256"
+   ```
+
+   Stop if any check fails. Extract the verified archive into a separate empty
+   directory. Compare both `addons/remote-control/ccmorph-rc*` scripts
+   (`ccmorph-rc-hosts` and `ccmorph-rc`) with the corresponding landed files via
+   `git show "$landed_commit:addons/remote-control/ccmorph-rc-hosts"` and its
+   `ccmorph-rc` counterpart. Use `cmp` or SHA-256, not the printed version.
+   Keep the previous verified release artifact and selector/path for rollback.
+3. In an approved maintenance window after in-flight turns finish, use the
+   host's managed release procedure to stage the verified artifact and select it
+   at the `ccmorph-release` path identified above. Do not run the dev installer
+   or change the LaunchAgent's config, wrapper or route. Activate only the
+   existing service with
+   `launchctl kickstart -k gui/$(id -u)/com.ccmorph.rc-hosts`. Re-run `launchctl
+   print`, resolve the supervisor and core again, and check the new PID, hashes
+   and core version. If rollback is needed, restore the previous verified
+   release at the same service path, then kickstart and verify only this agent.
+   Do not separately stop hosts or shared edges. Activation is not evidence of
+   automatic outage recovery.
+
+**Two separate live checks after activation:**
+
+1. During a later natural outage or approved isolated canary, capture
+   timestamped, redacted before/during/after snapshots using the loaded
+   supervisor and the LaunchAgent's effective environment:
+
+   ```sh
+   "$loaded_supervisor" --config "$rc_config" --recovery-status \
+     --expect-session "$affected_id" --expect-session "$another_affected_id"
+   ```
+
+   Without targets, exit 0 means a complete active read, not healthy sessions.
+   With targets, exit 0 requires every named ID to read connected. Prove that
+   the same disconnected IDs return to `connected` on a fresh complete read
+   without a manual POST or restart; check connected controls and the existing
+   dirty worktrees. `archived` requires the complete archived API read to name
+   the ID. `absent` means unverified, including when that read failed. Count
+   those IDs separately, never as recovered.
+2. Through the intended shared route, with no per-session override, take
+   `ccmorph doctor "$route_profile"` and `served.<edge pid>.json` snapshots
+   before and after one completed harmless canary turn. Require a successful
+   reply, unchanged edge PID and start marker (check the matching
+   `held.<edge pid>.json`), a fresh audited turn attributable to that canary,
+   and no new miss. If existing debug is available, corroborate with the
+   matching `/v1/messages` `asked=` and `served-by=` verdict. A sticky old
+   counter, another user's turn, a heartbeat, a fallback reply, or a changed
+   edge run does not count. Record only redacted observations.
+
+Without authorized host access, deployment and loaded-release provenance remain
+unverified. Without a qualifying live window, do not claim production recovery
+or inference verification.
 
 Thinking: shown collapsed as "omitted" (a gateway rejects the live-thinking mode, and
 its summarized mode costs ~2.5s per Opus turn on the measured gateway).

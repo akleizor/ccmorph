@@ -41,7 +41,7 @@ def rc_start_mark(pid):
 
 @pytest.fixture(autouse=True)
 def state_dir(tmp_path, monkeypatch):
-    """A loaded module computes LOGS/EDGES/BUSY from CCMORPH_STATE_DIR at import;
+    """A loaded module computes LOGS/EDGES from CCMORPH_STATE_DIR at import;
     without this, every test reaching Host.start() wrote into ~/.config/ccmorph
     (issue #179: 505 pytest logs in the live .rc-bridge directory)."""
     monkeypatch.setenv("CCMORPH_STATE_DIR", str(tmp_path / "state"))
@@ -2415,275 +2415,549 @@ def test_a_route_spelled_as_another_routes_cleaned_name_gets_its_own_edge_log(tm
     assert "already owns the name" not in capsys.readouterr().out
 
 
-def test_every_processless_session_is_handed_back_and_retried_slowly(tmp_path, monkeypatch):
-    """Archive removes a clean worktree and unarchive never restarts it (2026-10-10);
-    a session idle without a process waited hours on a message (2026-10-12)."""
-    import json
-    m = load()
-    repo = tmp_path / "repo"
+def _recovery_repo(tmp_path, name="repo", env="env_01R"):
+    """A repo folder whose saved rc-host.json names `env` -- the fixture every
+    recovery test needs before it can say anything about sessions."""
+    repo = tmp_path / name
     (repo / ".claude").mkdir(parents=True)
-    (repo / ".claude" / "rc-host.json").write_text(json.dumps({"environmentId": "env_01R"}))
-    active = [{"id": "cse_01UNARCH", "environment_id": "env_01R", "connection_status": "disconnected",
-               "external_metadata": {"unarchived_epoch": 3}},
-              {"id": "cse_01LIVE", "environment_id": "env_01R", "connection_status": "connected",
-               "external_metadata": {"unarchived_epoch": 1}},
-              {"id": "cse_01PARKED", "environment_id": "env_01R", "connection_status": "disconnected",
-               "external_metadata": {}},
-              {"id": "cse_01OTHER", "environment_id": "env_01ELSE", "connection_status": "disconnected",
-               "external_metadata": {"unarchived_epoch": 2}}]
-    posts = []
+    (repo / ".claude" / "rc-host.json").write_text(json.dumps({"environmentId": env}))
+    return repo
+
+
+def _saved_scope(m):
+    """A list_envs answered from the folders' saved rows: the scope the old sweep
+    read natively, for the tests whose subject is not the live-pointer resolver
+    (the one that runs the real list_envs is the snapshot test's own)."""
+    def envs(folders, quiet=False):
+        out = {}
+        for f in folders:
+            e = m.saved_env(f)
+            if isinstance(e, str) and e:
+                out[e] = f
+        return out
+    return envs
+
+
+class _RecoveryTime(_ScriptedTime):
+    def monotonic(self):
+        return self.time()
+
+
+def _recovery_cycle(m, monkeypatch, clock, rows, envs, post_error=None):
+    """A Clock and warm-enough hosts wired for cycle-driven recovery tests, over
+    the given live scope `envs` and active list `rows` -- both stay mutable, so a
+    scripted scenario moves them. The one active read, the empty process table
+    (no SDK child), POSTs and the log all answer through the stubs; `posts`
+    collects (path, session id) and `sent` (sweep time, session id) every
+    hand-back attempt, whatever its answer. `post_error(path)` -- when given --
+    is what every POST raises. `tick` runs one cycle as main() does,
+    RECOVER_EVERY apart (or `step` when the scenario says otherwise)."""
+    posts, sent, lines = [], [], []
 
     def api(method, path, token, body=None):
         if method == "POST":
-            posts.append(body["session_id"])
-            assert path == "/v1/environments/env_01R/bridge/reconnect"
+            posts.append((path, body["session_id"]))
+            sent.append((clock[0], body["session_id"]))
+            if post_error is not None:
+                raise post_error(path)
             return {}
         assert "statuses=active" in path
-        return {"data": active}
-    clock = [1000.0]
+        return {"data": [dict(s) for s in rows]}
     monkeypatch.setattr(m, "api", api)
     monkeypatch.setattr(m, "account_token", lambda: "tok")
-    monkeypatch.setattr(m, "time", _ScriptedTime(m.time, clock, m.time.sleep))
-    done = {}
-    m.recover_processless([str(repo)], done, set())
-    assert posts == []                                  # no host is up: nothing to hand to
-    m.recover_processless([str(repo)], done, {str(repo)})
-    assert posts == ["cse_01UNARCH", "cse_01PARKED"]   # not the connected one, not another host's
-    m.recover_processless([str(repo)], done, {str(repo)})
-    assert len(posts) == 2                              # within REWAKE_AFTER: never re-queued
-    active[0]["external_metadata"]["unarchived_epoch"] = 4
-    m.recover_processless([str(repo)], done, {str(repo)})
-    assert posts[2:] == ["cse_01UNARCH"]                # a new unarchive: handed back at once
-    clock[0] += m.REWAKE_AFTER
-    m.recover_processless([str(repo)], done, {str(repo)})
-    assert sorted(posts[3:]) == ["cse_01PARKED", "cse_01UNARCH"]   # still dead: retried slowly
-
-
-def test_a_session_the_server_never_starts_is_parked_not_rewoken_forever(tmp_path, monkeypatch,
-                                                                         capsys):
-    """#974: one session answered 200 to 232 hand-backs and never spawned, every
-    REWAKE_AFTER for 40 hours. The hand-backs must stop at REWAKE_TRIES, park the
-    session until its next input, and the log must say once why they stopped."""
-    import json
-    m = load()
-    repo = tmp_path / "repo"
-    (repo / ".claude").mkdir(parents=True)
-    (repo / ".claude" / "rc-host.json").write_text(json.dumps({"environmentId": "env_01R"}))
-    active = [{"id": "cse_01DEAD", "environment_id": "env_01R", "connection_status": "disconnected",
-               "external_metadata": {}, "user_message_count": 4,
-               "last_event_at": "2026-11-25T04:50:00Z"},
-              {"id": "cse_01WOKEN", "environment_id": "env_01R", "connection_status": "disconnected",
-               "external_metadata": {}}]
-    posts = []
-
-    def api(method, path, token, body=None):
-        if method == "POST":
-            posts.append(body["session_id"])
-            assert path == "/v1/environments/env_01R/bridge/reconnect"
-            return {}
-        return {"data": active}
-    clock = [1000.0]
-    monkeypatch.setattr(m, "api", api)
-    monkeypatch.setattr(m, "account_token", lambda: "tok")
-    monkeypatch.setattr(m, "time", _ScriptedTime(m.time, clock, m.time.sleep))
-    done, failed, parked, tries = {}, set(), {}, {}
-
-    def check():
-        return m.recover_processless([str(repo)], done, {str(repo)}, failed, parked, tries)
-
-    check()                                      # a host restart's death: its one hand-back goes out
-    assert sorted(posts) == ["cse_01DEAD", "cse_01WOKEN"]
-    active[1]["connection_status"] = "connected"    # WOKEN's wake worked: it started
-    for _ in range(m.REWAKE_TRIES - 1):             # DEAD stays processless between checks
-        clock[0] += m.REWAKE_AFTER
-        check()
-    assert posts.count("cse_01DEAD") == m.REWAKE_TRIES   # a fixed number of tries, no more
-    capsys.readouterr()
-    clock[0] += m.REWAKE_AFTER
-    check()                                        # still no process after the last hand-back
-    assert posts.count("cse_01DEAD") == m.REWAKE_TRIES   # parked: no further POST
-    assert "cse_01DEAD" in parked
-    out = capsys.readouterr().out
-    assert out.count("cse_01DEAD") == 1 and "parked" in out   # named once, with the reason
-    for _ in range(3):                             # and silent from then on
-        clock[0] += m.REWAKE_AFTER
-        check()
-    assert posts.count("cse_01DEAD") == m.REWAKE_TRIES
-    assert "cse_01DEAD" not in capsys.readouterr().out
-    active[0]["user_message_count"] = 5            # its owner messages it on the phone
-    check()
-    assert posts.count("cse_01DEAD") == m.REWAKE_TRIES + 1 and "cse_01DEAD" not in parked
-    active[0]["connection_status"] = "connected"   # it started: the tries are cleared
-    check()
-    active[0]["connection_status"] = "disconnected"    # a later death gets them again
-    clock[0] += m.REWAKE_AFTER
-    check()
-    assert posts.count("cse_01DEAD") == m.REWAKE_TRIES + 2
-
-
-def test_a_session_that_only_ever_gets_500_parks_too(tmp_path, monkeypatch):
-    """The same forever loop with an error answer: a persistent 500 every
-    REWAKE_AFTER is a hand-back the server answered and nothing started, so it
-    caps and parks like a 200; only a transient (no answer) is not counted."""
-    import urllib.error
-    m, repo, posts, clock = _failing_hand_back(
-        tmp_path, monkeypatch, lambda p: urllib.error.HTTPError(p, 500, "no", {}, None))
-    done, failed, parked, tries = {}, set(), {}, {}
-    per = []
-    for _ in range(m.REWAKE_TRIES + 2):
-        before = len(posts)
-        m.recover_processless([str(repo)], done, {str(repo)}, failed, parked, tries)
-        per.append(len(posts) - before)
-        clock[0] += m.REWAKE_AFTER
-    assert per == [1] * m.REWAKE_TRIES + [0, 0]
-    assert "cse_01B" in parked
-
-
-def test_a_parked_session_remembered_lost_is_held_back_by_both_paths(tmp_path, monkeypatch):
-    """The park only holds if recover_interrupted honors it: remembered `lost`, a
-    parked session was POSTed at by the other recovery path every RECOVER_EVERY
-    under a persistent 500 -- a fourth hand-back in the very cycle the log said it
-    parked, a fifth 20 s later, forever. As the supervisor runs it, through cycle()."""
-    import json
-    import urllib.error
-    m = load()
-    monkeypatch.setattr(m, "BUSY", tmp_path / "busy.json")
-    m.BUSY.write_text(json.dumps({"cse_01B": "lost"}))
-    repo = tmp_path / "repo"
-    (repo / ".claude").mkdir(parents=True)
-    (repo / ".claude" / "rc-host.json").write_text(json.dumps({"environmentId": "env_01R"}))
-    row = {"id": "cse_01B", "environment_id": "env_01R", "connection_status": "disconnected"}
-    posts, lines = [], []
-
-    def api(method, path, token, body=None):
-        posts.append(body["session_id"])
-        raise urllib.error.HTTPError(path, 500, "no", {}, None)
-    clock = [1000.0]
-    monkeypatch.setattr(m, "api", api)
-    monkeypatch.setattr(m, "account_token", lambda: "tok")
-    monkeypatch.setattr(m, "host_sessions", lambda *_: ("tok", [(str(repo), row)]))
+    monkeypatch.setattr(m, "list_envs", lambda folders, quiet=False: dict(envs))
+    monkeypatch.setattr(m, "process_table", lambda: [])
+    monkeypatch.setattr(m, "claude_paths", lambda: ())
+    monkeypatch.setattr(m, "node_paths", lambda: ())
     monkeypatch.setattr(m, "log", lines.append)
+    monkeypatch.setattr(m, "time", _RecoveryTime(m.time, clock, m.time.sleep))
     monkeypatch.setattr(m, "keep_login_fresh", lambda *a: None)
     monkeypatch.setattr(m, "restart_logged_out", lambda *a: None)
-    monkeypatch.setattr(m, "time", _ScriptedTime(m.time, clock, m.time.sleep))
     monkeypatch.setattr(m, "IDLE_CHECK", float("inf"))
     state = m.Clock()
-    state.last_recover = clock[0] - m.RECOVER_EVERY
-    hosts = {str(repo): SimpleNamespace(folder=str(repo), proc=True, started=0)}
+    state.last_recover = clock[0] - m.RECOVER_EVERY    # every cycle's recovery is due
+    folders = sorted(set(envs.values()))
+    hosts = {f: SimpleNamespace(folder=f, proc=True, started=0.0) for f in folders}
 
     def tick(step=None):
-        m.cycle(hosts, [str(repo)], clock[0], state)
-        clock[0] += step if step is not None else m.REWAKE_AFTER
-    for _ in range(m.REWAKE_TRIES):                  # three answered, failed hand-backs
+        m.cycle(hosts, folders, clock[0], state)
+        clock[0] += step if step is not None else m.RECOVER_EVERY
+    return state, hosts, posts, sent, lines, tick
+
+
+def _no_recovery_mutations(m, monkeypatch):
+    def forbidden(*args, **kwargs):
+        pytest.fail("unexpected process, workspace, or edge mutation")
+
+    for name in ("delete_host", "clean_archived", "purge_archived", "park_idle",
+                 "switch_edge", "list_sessions"):
+        monkeypatch.setattr(m, name, forbidden)
+    for name in ("start", "stop"):
+        monkeypatch.setattr(m.Host, name, forbidden)
+
+    class NoKill:
+        kill = staticmethod(forbidden)
+
+        def __getattr__(self, name):
+            return getattr(os, name)
+
+    monkeypatch.setattr(m, "os", NoKill())
+    monkeypatch.setattr(m, "subprocess", ScriptedPopen(m.subprocess, run=forbidden, popen=forbidden))
+
+
+def _write_recovery_pointer(account, repo, env, stamp):
+    ptr = _gh1202_pointer(account, repo)
+    ptr.parent.mkdir(parents=True)
+    ptr.write_text(json.dumps({"environmentId": env}))
+    os.utime(ptr, (stamp, stamp))
+    return ptr
+
+
+def test_recovery_uses_one_live_scoped_snapshot(tmp_path, monkeypatch):
+    m, account = _gh1202_load(tmp_path, monkeypatch)
+    folders = {name: str(_recovery_repo(tmp_path, name, "env_" + env)) for name, env in (
+        ("fresh", "old"), ("missing", "missing"), ("expired", "expired"), ("malformed", "malformed"),
+        ("left", "shared"), ("right", "shared"), ("cold", "cold"), ("pin", "pin"), ("other", "other"))}
+    cfg = _gh1202_config(tmp_path, [folder + (" -- --session-id session_pin" if name == "pin" else "")
+                                     for name, folder in folders.items() if name != "other"])
+    repos = [f for f, (_, args) in m.parse(cfg.read_text()).items() if "--session-id" not in args]
+    clock = [1000.0]
+    _write_recovery_pointer(account, folders["fresh"], "env_fresh", clock[0])
+    _write_recovery_pointer(account, folders["expired"], "env_expired_pointer",
+                            clock[0] - m.rc_module().POINTER_TTL - 1)
+    _write_recovery_pointer(account, folders["malformed"], "ignored", clock[0]).write_text("not JSON")
+    names = ["fresh", "old", "missing", "expired", "expired_pointer", "malformed",
+             "shared", "cold", "pin", "other", "foreign"]
+    rows = [{"id": "cse_" + name, "environment_id": "env_" + name,
+             "connection_status": "disconnected"} for name in names]
+    resolver, original_api = m.list_envs, m.api
+    expected = {"env_" + n: folders[n] for n in ("fresh", "missing", "expired", "malformed", "cold")}
+    state, hosts, _, _, _, _ = _recovery_cycle(m, monkeypatch, clock, rows, expected)
+    monkeypatch.setattr(m, "list_envs", resolver)
+    hosts[folders["cold"]].proc = None
+    hosts[folders["pin"]] = SimpleNamespace(folder=folders["pin"], proc=True, started=0)
+    _no_recovery_mutations(m, monkeypatch)
+    _, saved_rows = m.host_sessions(repos, "active")
+    saved_ids = {s["id"] for _, s in saved_rows}
+    assert "cse_old" in saved_ids and "cse_fresh" not in saved_ids
+    assert m.list_envs(repos) == expected
+
+    phase = ["broken"]
+
+    def answer(req):
+        if req.get_method() == "POST":
+            return ListAnswer(200, b"")
+        cursor = _gh1202_cursor(req)
+        assert "statuses=active" in req.full_url
+        if phase[0] == "broken" and cursor:
+            return ListAnswer(200, b"malformed second page")
+        data = [] if phase[0] == "empty" else (rows[:4] if cursor is None else rows[4:])
+        page = {"data": data, "next_cursor": "p2" if data and cursor is None else None}
+        return ListAnswer(200, json.dumps(page).encode())
+
+    # The real transport decoder must discard page one when page two is bad.
+    monkeypatch.setattr(m, "api", original_api)
+    requests = serve_lists(m, monkeypatch, answer)
+
+    def sweep(cursors):
+        start = len(requests)
+        m.cycle(hosts, repos, clock[0], state)
+        clock[0] += m.RECOVER_EVERY
+        batch = requests[start:]
+        assert [_gh1202_cursor(r) for r in batch if r.get_method() == "GET"] == cursors
+        return [(r.full_url.removeprefix(m.API), json.loads(r.data))
+                for r in batch if r.get_method() == "POST"]
+
+    for _ in range(2):
+        assert sweep([None, "p2"]) == []
+        assert state.retries == {}
+    phase[0] = "active"
+    assert sweep([None, "p2"]) == []
+    first = sweep([None, "p2"])
+    assert ("/v1/environments/env_fresh/bridge/reconnect", {"session_id": "cse_fresh"}) in first
+    assert {k[0] for k in state.retries} == set(expected)
+    assert all(body["session_id"] in {"cse_fresh", "cse_missing", "cse_expired", "cse_malformed"}
+               and path == f"/v1/environments/env_{body['session_id'][4:]}/bridge/reconnect"
+               for path, body in first)
+    before = {k: (r.tries, r.due, r.stop) for k, r in state.retries.items()}
+    monkeypatch.setattr(m, "account_name", lambda: None)
+    assert sweep([]) == []
+    assert {k: (r.tries, r.due, r.stop) for k, r in state.retries.items()} == before
+    assert all(r.seen == 0 for r in state.retries.values())
+    monkeypatch.setattr(m, "account_name", lambda: "me")
+    phase[0] = "empty"
+    assert sweep([None]) == []
+    assert state.retries == {}
+
+
+def test_recovery_leaves_connected_and_live_or_uncertain_children_alone(tmp_path, monkeypatch):
+    m = load()
+    repo = _recovery_repo(tmp_path)
+    dirty = repo / ".claude/worktrees/bridge-cse_a/dirty.txt"
+    dirty.parent.mkdir(parents=True)
+    dirty.write_text("uncommitted edits\n")
+    rows = [{"id": "cse_" + name, "environment_id": "env_01R", "connection_status": "disconnected"}
+            for name in ("a", "b", "lookalike", "conflict")]
+    connected = {"connection_status": "connected", "worker_status": "running"}
+    rows.extend([dict(rows[2]), dict(rows[3], **connected), dict(rows[0], id="cse_live", **connected)])
+    clock = [1000.0]
+    state, _, posts, _, _, tick = _recovery_cycle(m, monkeypatch, clock, rows, {"env_01R": str(repo)})
+    _no_recovery_mutations(m, monkeypatch)
+    reads, table = [], [None]
+    monkeypatch.setattr(m, "process_table", lambda: reads.append(clock[0]) or table[0])
+    tick()
+    assert reads == [] and posts == []
+    tick()
+    assert len(reads) == 1 and posts == []
+    monkeypatch.setattr(m, "proc_argv", lambda pid: None)
+    table[0] = ["/opt/bin/claude --sdk-url wss://bridge --session-id session_a",
+                "/opt/bin/claude --sdk-url wss://bridge --session-id cse_b",
+                m.PsRow("/usr/bin/node /opt/claude.js --sdk-url wss://bridge --session-id cse_a", 52),
+                "/bin/echo /opt/bin/claude --sdk-url wss://bridge --session-id cse_lookalike"]
+    tick()
+    assert len(reads) == 2
+    assert posts == [("/v1/environments/env_01R/bridge/reconnect", "cse_lookalike")]
+    rows[2]["connection_status"] = rows[4]["connection_status"] = "connected"
+    table[0].pop(0)  # Only the unreadable node row for cse_a remains.
+    tick()
+    assert len(reads) == 3 and [sid for _, sid in posts] == ["cse_lookalike"]
+    table[0].pop(1)  # Now cse_a is provably processless; cse_b is still running.
+    tick()
+    assert len(reads) == 4
+    assert [sid for _, sid in posts] == ["cse_lookalike", "cse_a"]
+    assert dirty.read_text() == "uncommitted edits\n"
+    assert all(k[1] not in ("cse_live", "cse_conflict", "cse_lookalike") for k in state.retries)
+    # A conflict between two disconnected observations must break the streak too.
+    other_epoch = rows.pop(5)
+    tick()  # First unambiguous disconnected observation.
+    rows.append(dict(other_epoch, connection_status="disconnected",
+                     external_metadata={"unarchived_epoch": 1}))
+    tick()
+    rows.pop()
+    tick()
+    assert [sid for _, sid in posts].count("cse_conflict") == 0
+    tick()
+    assert [sid for _, sid in posts].count("cse_conflict") == 1
+
+
+def test_recovery_multi_folder_outage_drains_without_manual_hand_back(tmp_path, monkeypatch):
+    m, account = _gh1202_load(tmp_path, monkeypatch)
+    clock = [1000.0]
+    envs = {}
+    for n in range(8):
+        env = f"env_{n}"
+        folder = _recovery_repo(tmp_path, f"repo-{n}", env if n % 2 else f"env_saved_{n}")
+        if n % 2 == 0:
+            _write_recovery_pointer(account, folder, env, clock[0])
+        envs[env] = str(folder)
+    resolver, api = m.list_envs, m.api
+    state, hosts, _, _, _, _ = _recovery_cycle(m, monkeypatch, clock, [], envs)
+    monkeypatch.setattr(m, "list_envs", resolver)
+    monkeypatch.setattr(m, "api", api)
+    _no_recovery_mutations(m, monkeypatch)
+    folders = list(envs.values())
+    disconnected = {f"cse_{n:02}": f"env_{n % 8}" for n in range(15)}
+    controls = {f"cse_live{n}": f"env_{n % 8}" for n in range(10)}
+    accepted, observed, attempts = {}, set(), []
+    failures = [TimeoutError("list timed out"), urllib.error.URLError(OSError(65, "No route to host"))]
+
+    def answer(req):
+        if req.get_method() == "POST":
+            body = json.loads(req.data)
+            sid = body["session_id"]
+            assert body == {"session_id": sid} and sid not in accepted
+            assert sid in disconnected
+            assert req.full_url == m.API + f"/v1/environments/{disconnected[sid]}/bridge/reconnect"
+            attempts.append(sid)
+            if sid == "cse_00" and attempts.count(sid) == 1:
+                raise TimeoutError("reconnect response never arrived")
+            accepted[sid] = clock[0]
+            assert sid not in observed
+            return ListAnswer(200, b"")
+        assert "statuses=active" in req.full_url
+        if failures:
+            raise failures.pop(0)
+        rows = []
+        for n, (sid, env) in enumerate(disconnected.items()):
+            connected = sid in accepted and accepted[sid] < clock[0]
+            row = {"id": sid, "environment_id": env,
+                   "connection_status": "connected" if connected else "disconnected"}
+            if n % 3 != 2:
+                row["worker_status"] = ("idle", "WORKER_STATUS_UNSPECIFIED")[n % 3]
+            if connected:
+                observed.add(sid)
+            rows.append(row)
+        rows.extend({"id": sid, "environment_id": env, "connection_status": "connected",
+                     "worker_status": "running"} for sid, env in controls.items())
+        return ListAnswer(200, json.dumps({"data": rows}).encode())
+
+    requests = serve_lists(m, monkeypatch, answer)
+    for cycle in range(14):
+        count, asked = len(requests), len(attempts)
+        m.cycle(hosts, folders, clock[0], state)
+        batch = requests[count:]
+        assert [r.get_method() for r in batch] == ["GET"] + ["POST"] * (len(attempts) - asked)
+        assert len(attempts) - asked <= 2
+        if cycle <= 2:
+            assert attempts == []
+        elif cycle == 3:
+            assert attempts == ["cse_00"]  # The transport failure ended the batch.
+        elif cycle == 4:
+            assert attempts[1] != "cse_00"  # Cursor advances even on failure.
+        assert all(host.proc for host in hosts.values())
+        clock[0] += m.RECOVER_EVERY
+    assert len(attempts) == 16 and attempts.count("cse_00") == 2
+    assert set(accepted) == observed == set(disconnected)
+    assert set(envs) == {disconnected[sid] for sid in observed}
+    assert state.retries == {} and state.parked == {}
+
+
+def test_every_processless_session_is_handed_back_and_retried_slowly(tmp_path, monkeypatch):
+    """Archive removes a clean worktree and unarchive never restarts it (2026-10-10);
+    a session idle without a process waited hours on a message (2026-10-12).
+    #1296: a hand-back needs two confirmed disconnected sweeps (a blip the host
+    rides out is one), and its retry rides the bounded ladder -- slow, growing,
+    never one POST every check, and never a park."""
+    m = load()
+    repo = _recovery_repo(tmp_path)
+    rows = [{"id": "cse_01UNARCH", "environment_id": "env_01R", "connection_status": "disconnected",
+             "worker_status": "WORKER_STATUS_UNSPECIFIED",
+             "external_metadata": {"unarchived_epoch": 3}},
+            {"id": "cse_01LIVE", "environment_id": "env_01R", "connection_status": "connected",
+             "worker_status": "idle", "external_metadata": {"unarchived_epoch": 1}},
+            {"id": "cse_01PARKED", "environment_id": "env_01R", "connection_status": "disconnected",
+             "external_metadata": {}},
+            {"id": "cse_01OTHER", "environment_id": "env_01ELSE", "connection_status": "disconnected",
+             "external_metadata": {"unarchived_epoch": 2}}]
+    clock = [1000.0]
+    state, hosts, posts, sent, lines, tick = _recovery_cycle(
+        m, monkeypatch, clock, rows, {"env_01R": str(repo)})
+    tick()                                              # first disconnected look: not yet
+    assert posts == []
+    tick()                                              # a second confirmed look: hand back
+    # not the connected one, not another host's; idle, WORKER_STATUS_UNSPECIFIED
+    # and an absent worker status all read the same once the row says disconnected
+    assert sorted(p for _, p in posts) == ["cse_01PARKED", "cse_01UNARCH"]
+    assert all(path == "/v1/environments/env_01R/bridge/reconnect" for path, _ in posts)
+    posts.clear()
+    tick()
+    assert sorted(p for _, p in posts) == ["cse_01PARKED", "cse_01UNARCH"]
+    posts.clear()
+    tick()                                              # the ladder's second step is 40s
+    assert posts == []                                  # so this check holds them back
+    tick()                                              # @due at last
+    assert sorted(p for _, p in posts) == ["cse_01PARKED", "cse_01UNARCH"]
+    posts.clear()
+    rows[0]["external_metadata"]["unarchived_epoch"] = 4
+    tick()
+    assert posts == []
+    tick()
+    assert [p for _, p in posts] == ["cse_01UNARCH"]    # confirmed under the new epoch
+    assert not any(p in ("cse_01LIVE", "cse_01OTHER") for _, p in sent)
+    assert not any("parked" in line for line in lines)  # a retrying session is not parked
+
+
+def test_a_session_the_server_never_starts_is_retried_capped_never_parked(tmp_path, monkeypatch):
+    """#974: one session answered 200 to 232 hand-backs and never spawned. The old
+    answer was a park after REWAKE_TRIES -- and #1296 showed what a park does to an
+    outage victim: it strands it until someone hand-backs it by hand. A session the
+    server never starts is now retried on the capped ladder forever instead: past
+    the schedule the gap is RETRY_CAP, never a park, and a connection ends it."""
+    m = load()
+    repo = _recovery_repo(tmp_path)
+    rows = [{"id": "cse_01DEAD", "environment_id": "env_01R", "connection_status": "disconnected",
+             "external_metadata": {}, "user_message_count": 4,
+             "last_event_at": "2026-11-25T04:50:00Z"}]
+    clock = [1000.0]
+    state, hosts, posts, sent, lines, tick = _recovery_cycle(
+        m, monkeypatch, clock, rows, {"env_01R": str(repo)})
+    for _ in range(130):                              # over 40 minutes of checks
+        assert all(path == "/v1/environments/env_01R/bridge/reconnect" for path, _ in posts)
+        posts.clear()
         tick()
-    assert len(posts) == m.REWAKE_TRIES
-    lines.clear()
-    tick()                                           # the cap cycle: parked, named once
-    tick(m.RECOVER_EVERY)                            # and silent from there on
-    assert len(posts) == m.REWAKE_TRIES              # the other path POSTed at a parked session
-    assert sum("parked" in line for line in lines) == 1
-    assert all("recovery failed" not in line for line in lines)
+    times = [t for t, p in sent if p == "cse_01DEAD"]
+    assert times == [1020, 1040, 1080, 1160, 1320, 1640] + \
+        [1640 + i * m.RETRY_CAP for i in range(1, 4)]   # the ladder, then the cap: 9 POSTs
+    assert not state.retries["env_01R", "cse_01DEAD", 0].stop
+    assert "cse_01DEAD" not in state.parked
+    assert not any("parked" in line for line in lines)
+    rows[0]["connection_status"] = "connected"         # it finally starts
+    n = len(sent)
+    tick()
+    assert not state.retries                           # connected: no schedule is owed
+    rows[0]["connection_status"] = "disconnected"      # a later death confirms from scratch
+    tick()
+    assert len(sent) == n
+    tick()
+    assert [p for _, p in sent[n:]] == ["cse_01DEAD"]
+
+
+def test_recovery_backoff_uses_monotonic_completion_time(tmp_path, monkeypatch):
+    m = load()
+    repo = str(_recovery_repo(tmp_path))
+    row = {"id": "cse_R", "environment_id": "env_01R", "connection_status": "disconnected"}
+    mono = [1000.0]
+    state, hosts, posts, _, _, _ = _recovery_cycle(m, monkeypatch, mono, [row], {"env_01R": repo})
+    fake = FakeMonotonic()
+    monkeypatch.setattr(m, "time", fake)
+    api = m.api
+    completions = []
+
+    def slow_api(method, path, token, body=None):
+        if method == "POST":
+            fake.mono += 7
+            completions.append(fake.mono)
+            if len(completions) % 2:
+                raise TimeoutError("response never arrived")
+        return api(method, path, token, body)
+
+    monkeypatch.setattr(m, "api", slow_api)
+
+    def sweep(mono, wall):
+        fake.mono, fake.wall = mono, wall
+        # Trigger the existing wall-clock sweep cadence; test eligibility within it.
+        state.last_recover = wall - m.RECOVER_EVERY
+        m.cycle(hosts, [repo], wall, state)
+
+    sweep(980, 100_000)
+    assert completions == []
+    due = 1000
+    for n, gap in enumerate((20, 40, 80, 160, 320, 600, 600), 1):
+        sweep(due, 90_000 - n * 200)
+        assert len(completions) == n and completions[-1] == due + 7
+        due = completions[-1] + gap
+        assert state.retries[("env_01R", "cse_R", 0)].due == due
+        sweep(due - 1, 200_000 + n * 200)
+        assert len(completions) == n
+
+
+def test_recovery_retries_with_backoff_and_never_parks_failures(tmp_path, monkeypatch):
+    """A retryable hand-back follows the capped ladder at cycle cadence: one POST
+    and one log line per attempt, a transport failure keeps the ladder moving,
+    and nothing is ever parked by a failure. 401/403 wait the auth floor."""
+    import urllib.error
+    m = load()
+    repo = _recovery_repo(tmp_path)
+    rows = [{"id": "cse_01BAD", "environment_id": "env_01R",
+             "connection_status": "disconnected", "external_metadata": {}}]
+    clock = [1000.0]
+    error = [lambda p: urllib.error.HTTPError(p, 500, "no", {}, None)]
+    state, hosts, posts, sent, lines, tick = _recovery_cycle(
+        m, monkeypatch, clock, rows, {"env_01R": str(repo)},
+        post_error=lambda p: error[0](p))
+    for _ in range(int(4 * 3600 / m.RECOVER_EVERY)):     # four hours of supervisor ticks
+        before = len(sent)
+        tick()
+        assert len(sent) - before <= 1                   # never hammered on one session
+    times = [t for t, _ in sent]
+    assert times == [1020, 1040, 1080, 1160, 1320, 1640] + \
+        [1640 + i * m.RETRY_CAP for i in range(1, 23)]   # the ladder, then the cap
+    named = [line for line in lines if "cse_01BAD" in line]
+    assert len(named) == len(times)                      # one line per attempt, ...
+    assert all("recovery failed: HTTP 500" in line for line in named)   # ... and only that
+    retry = state.retries[("env_01R", "cse_01BAD", 0)]
+    assert not retry.stop and retry.due == 14840 + m.RETRY_CAP
+    assert "cse_01BAD" not in state.parked
+
+    error[0] = lambda p: TimeoutError("timed out")       # the network answer stops coming
+    tick()                                               # @15400, @15420: due at 15440,
+    tick()
+    assert len(sent) == len(times)                       # not yet
+    tick()                                               # @15440: the ladder carries on
+    assert len(sent) == len(times) + 1
+    assert "recovery failed: timed out; retry in 600s" in \
+        [line for line in lines if "cse_01BAD" in line][-1]
+    assert state.retries[("env_01R", "cse_01BAD", 0)].due == 16040
+    assert "cse_01BAD" not in state.parked
+    assert not any("parked" in line for line in lines)
+
+
+
+@pytest.mark.parametrize("code", [401, 403])
+def test_recovery_auth_failure_uses_the_floor_and_stops_the_batch(tmp_path, monkeypatch, code):
+    m = load()
+    repo = str(_recovery_repo(tmp_path))
+    rows = [{"id": "cse_" + name, "environment_id": "env_01R", "connection_status": "disconnected"}
+            for name in ("first", "second")]
+    state, _, _, sent, lines, tick = _recovery_cycle(
+        m, monkeypatch, [1000.0], rows, {"env_01R": repo},
+        post_error=lambda p: urllib.error.HTTPError(p, code, "no", {}, None))
+    tick()
+    tick()
+    assert sent == [(1020, "cse_first")]
+    retry = state.retries[("env_01R", "cse_first", 0)]
+    assert retry.due == 1620
+    assert any(f"HTTP {code}; retry in 600s" in line for line in lines)
+    tick()
+    assert sent == [(1020, "cse_first"), (1040, "cse_second")]
+    for _ in range(28):
+        tick()
+    assert len(sent) == 2
+    tick()
+    assert sent[-1] == (1620, "cse_first") and len(sent) == 3
+
+
+@pytest.mark.parametrize("seed", ["busy", "lost", "requeued"])
+def test_a_legacy_busy_file_neither_suppresses_a_retry_nor_is_written(tmp_path, monkeypatch, seed):
+    """The old design's second hand-back writer kept its state in
+    profiles/.rc-bridge/busy.json, and that state drove recovery: a `busy` row
+    became `lost` and was POSTed at again the next cycle (two POSTs, two restarts
+    of one turn), a `requeued` one was never handed back again however long it
+    waited. Through the 2026-12-10 incident the file said `requeued` for sessions
+    nothing was going to requeue. The sweep neither reads nor writes it: a legacy
+    row must not suppress the confirmed hand-back, one POST per session per sweep
+    at most, and the file comes out byte-identical."""
+    legacy = tmp_path / "state" / "profiles" / ".rc-bridge" / "busy.json"
+    legacy.parent.mkdir(parents=True)
+    legacy.write_text(json.dumps({"cse_01B": seed}))
+    before = legacy.read_bytes()
+    m = load()
+    repo = _recovery_repo(tmp_path)
+    rows = [{"id": "cse_01B", "environment_id": "env_01R",
+             "connection_status": "disconnected", "external_metadata": {}}]
+    clock = [1000.0]
+    state, hosts, posts, sent, lines, tick = _recovery_cycle(
+        m, monkeypatch, clock, rows, {"env_01R": str(repo)})
+    for _ in range(9):
+        tick()
+    times = [t for t, p in sent if p == "cse_01B"]
+    assert times == [1020, 1040, 1080, 1160]      # the ladder runs: the seed never suppressed
+    assert len(times) == len(set(times))          # ...and no sweep handed back twice
+    assert all(path == "/v1/environments/env_01R/bridge/reconnect" for path, _ in posts)
+    assert legacy.read_bytes() == before          # nobody reads or writes the old state now
 
 
 def test_a_park_does_not_carry_across_a_new_unarchive(tmp_path, monkeypatch):
-    """`done` and `tries` are keyed by (id, unarchived_epoch); a park keyed by the
-    id alone suppresses the new unarchive's first hand-back whenever the server's
-    message count and event stamp come back unchanged -- main sends one there, so
-    the park must belong to the epoch it was made in."""
-    import json
+    """A deliberate park belongs to the environment and unarchive epoch it was
+    made in: park_idle ended this process under epoch 1, the archive/unarchive
+    that followed is new work (main sends a hand-back there), and the stale park
+    must not hold the new epoch back -- nor make it re-confirm a processlessness
+    the park itself already proved."""
     m = load()
-    repo = tmp_path / "repo"
-    (repo / ".claude").mkdir(parents=True)
-    (repo / ".claude" / "rc-host.json").write_text(json.dumps({"environmentId": "env_01R"}))
-    row = {"id": "cse_01DEAD", "environment_id": "env_01R", "connection_status": "disconnected",
-           "user_message_count": 4, "last_event_at": "2026-11-25T04:50:00Z",
+    repo = _recovery_repo(tmp_path)
+    row = {"id": "cse_01DEAD", "environment_id": "env_01R", "connection_status": "connected",
+           "worker_status": "idle", "user_message_count": 4,
+           "last_event_at": "1970-01-01T00:00:00Z",
            "external_metadata": {"unarchived_epoch": 1}}
-    active = [row]
-    posts = []
-
-    def api(method, path, token, body=None):
-        if method == "POST":
-            posts.append(body["session_id"])
-            return {}
-        return {"data": active}
-    clock = [1000.0]
-    monkeypatch.setattr(m, "api", api)
-    monkeypatch.setattr(m, "account_token", lambda: "tok")
-    monkeypatch.setattr(m, "time", _ScriptedTime(m.time, clock, m.time.sleep))
-    done, failed, parked, tries = {}, set(), {}, {}
-
-    def check():
-        m.recover_processless([str(repo)], done, {str(repo)}, failed, parked, tries)
-        clock[0] += m.REWAKE_AFTER
-    for _ in range(m.REWAKE_TRIES + 1):              # capped and parked under epoch 1
-        check()
-    assert len(posts) == m.REWAKE_TRIES and "cse_01DEAD" in parked
-    active.clear()                                   # archived: gone from the active list
-    check()
-    row["external_metadata"]["unarchived_epoch"] = 2  # unarchived again: fresh worktree, same stamps
-    active.append(row)
-    check()
-    assert len(posts) == m.REWAKE_TRIES + 1          # the new epoch gets its hand-back
-    assert "cse_01DEAD" not in parked
-
-
-def test_the_issue_974_loop_ends_through_cycle_at_the_real_cadence(tmp_path, monkeypatch):
-    """#974 as the supervisor ran it: every RECOVER_EVERY tick finds the session
-    processless and the server answers each hand-back with 200 and never starts
-    it. Four hours of ticks must yield exactly REWAKE_TRIES hand-backs (no closer
-    together than REWAKE_AFTER), one line naming the session and why it stopped,
-    nothing else about it -- and its owner's message wakes it at once, then the
-    ordinary spacing returns."""
-    import json
-    m = load()
-    monkeypatch.setattr(m, "BUSY", tmp_path / "busy.json")   # no turn was cut off
-    repo = tmp_path / "repo"
-    (repo / ".claude").mkdir(parents=True)
-    (repo / ".claude" / "rc-host.json").write_text(json.dumps({"environmentId": "env_01R"}))
-    sid = "cse_01UYCe7TqcH2EuG69UtpJ5fm"
-    row = {"id": sid, "environment_id": "env_01R", "connection_status": "disconnected",
-           "external_metadata": {}, "user_message_count": 4,
-           "last_event_at": "2026-11-25T04:50:00Z"}
-    posts, lines = [], []
-    clock = [1000.0]
-
-    def api(method, path, token, body=None):
-        assert method == "POST" and path == "/v1/environments/env_01R/bridge/reconnect"
-        posts.append(clock[0])
-        return {}                                    # HTTP 200, and the process never starts
-    monkeypatch.setattr(m, "api", api)
-    monkeypatch.setattr(m, "account_token", lambda: "tok")
-    monkeypatch.setattr(m, "host_sessions", lambda *_: ("tok", [(str(repo), row)]))
-    monkeypatch.setattr(m, "log", lines.append)
-    monkeypatch.setattr(m, "keep_login_fresh", lambda *a: None)
-    monkeypatch.setattr(m, "restart_logged_out", lambda *a: None)
-    monkeypatch.setattr(m, "time", _ScriptedTime(m.time, clock, m.time.sleep))
-    monkeypatch.setattr(m, "IDLE_CHECK", float("inf"))
-    state = m.Clock()
-    state.last_recover = clock[0] - m.RECOVER_EVERY
-    hosts = {str(repo): SimpleNamespace(folder=str(repo), proc=True, started=0)}
-
-    def tick():
-        m.cycle(hosts, [str(repo)], clock[0], state)
-        clock[0] += m.RECOVER_EVERY
-
-    for _ in range(int(4 * 3600 / m.RECOVER_EVERY)):   # four hours of supervisor ticks
-        tick()
-    assert len(posts) == m.REWAKE_TRIES               # a fixed number, not one every 10 min...
-    assert all(b - a >= m.REWAKE_AFTER for a, b in zip(posts, posts[1:]))
-    named = [line for line in lines if sid in line]
-    assert len(named) == m.REWAKE_TRIES + 1           # ...each hand-back, then one park line
-    assert all("handed back" in line for line in named[:-1])
-    assert "parked" in named[-1]                      # why it stopped, said once
-    row["user_message_count"] = 5                     # its owner messages it on the phone
-    woke_at = clock[0]
+    clock = [100_000.0]
+    state, hosts, posts, sent, lines, tick = _recovery_cycle(
+        m, monkeypatch, clock, [row], {"env_01R": str(repo)})
+    monkeypatch.setattr(m, "session_pid", lambda sid: 41)
+    monkeypatch.setattr(m.os, "kill", lambda pid, sig: None)
+    monkeypatch.setattr(m, "probe", lambda pid: "gone")
+    monkeypatch.setattr(m, "gone_within", lambda pid, s: True)
+    assert m.park_idle([str(repo)], clock[0], state.parked,
+                       m.park_hours("") * 3600) == ["cse_01DEAD"]
+    row["connection_status"] = "disconnected"           # the park took its process
     tick()
-    assert len(posts) == m.REWAKE_TRIES + 1 and posts[-1] == woke_at   # input goes out at once
-    while clock[0] < woke_at + m.REWAKE_AFTER:
-        tick()
-    assert len(posts) == m.REWAKE_TRIES + 1           # then the ordinary 10-minute spacing
+    assert posts == []                                  # same epoch and environment: held
+    row["external_metadata"]["unarchived_epoch"] = 2    # archived, unarchived: fresh worktree
     tick()
-    assert len(posts) == m.REWAKE_TRIES + 2
+    assert posts == []
+    tick()
+    assert [p for _, p in posts] == ["cse_01DEAD"]      # the confirmed new epoch
+    assert "cse_01DEAD" not in state.parked
+    assert any("changed environment or unarchive; waking it" in line for line in lines)
 
 
 def test_an_idle_session_parks_and_wakes_only_on_input(tmp_path, monkeypatch):
@@ -2716,16 +2990,18 @@ def test_an_idle_session_parks_and_wakes_only_on_input(tmp_path, monkeypatch):
     monkeypatch.setattr(m.os, "kill", lambda pid, sig: killed.append(pid))
     monkeypatch.setattr(m, "probe", lambda pid: "gone" if pid in killed else "alive")
     monkeypatch.setattr(m, "gone_within", lambda pid, s: True)
-    parked = {}
-    assert m.park_idle([str(repo)], now, parked, m.park_hours("") * 3600) == ["cse_01OLD"]
+    monkeypatch.setattr(m, "list_envs", _saved_scope(m))
+    monkeypatch.setattr(m, "process_table", lambda: [])
+    state = m.Clock()
+    assert m.park_idle([str(repo)], now, state.parked, m.park_hours("") * 3600) == ["cse_01OLD"]
     assert killed == [41]                       # not the running one, not the recent one
     active[0]["connection_status"] = "disconnected"
-    done = {}
-    m.recover_processless([str(repo)], done, {str(repo)}, None, parked)
-    assert posts == []                          # parked, no input: left processless
+    m.recovery_sweep([str(repo)], {str(repo)}, state)
+    m.recovery_sweep([str(repo)], {str(repo)}, state)
+    assert posts == []                          # parked, no input: held through every sweep
     active[0]["user_message_count"] = 5         # Alex sent a message
-    m.recover_processless([str(repo)], done, {str(repo)}, None, parked)
-    assert posts == ["cse_01OLD"] and parked == {}   # handed back: it wakes
+    m.recovery_sweep([str(repo)], {str(repo)}, state)
+    assert posts == ["cse_01OLD"] and "cse_01OLD" not in state.parked   # it wakes, at once
 
 
 def test_park_hours_zero_keeps_every_process(monkeypatch):
@@ -2761,10 +3037,13 @@ def test_no_hand_back_before_the_host_that_serves_it_is_up(tmp_path, monkeypatch
     def api(method, path, token, body=None):
         if method == "POST":
             posts.append((ticks[0], body["session_id"]))
+            active[0]["connection_status"] = "connected"    # the hand-back took: it starts
             return {}
         return {"data": active}
     monkeypatch.setattr(m, "api", api)
     monkeypatch.setattr(m, "account_token", lambda: "tok")
+    monkeypatch.setattr(m, "list_envs", _saved_scope(m))    # the scope, from the saved row
+    monkeypatch.setattr(m, "process_table", lambda: [])     # no SDK child owns the session
     clock, ticks, host_up = [1_000_000.0], [0], [False]
     HOST_UP_AT = 4                    # well inside the window before the first pass
 
@@ -2785,10 +3064,12 @@ def test_no_hand_back_before_the_host_that_serves_it_is_up(tmp_path, monkeypatch
     # Nothing may be handed to a host that is not polling yet -- the POST is
     # dropped and the session is then suppressed for REWAKE_AFTER.
     assert [t for t, _ in posts if t < HOST_UP_AT] == [], posts
-    # Once the host is up and has been for RECOVER_EVERY, the session is handed back.
+    # Once the host has been up for RECOVER_EVERY and the row has read
+    # disconnected on a second sweep, the session is handed back --
     assert posts and posts[0][1] == "cse_01IDLE", posts
-    assert posts[0][0] >= HOST_UP_AT + m.RECOVER_EVERY, posts
-    assert len(posts) == 1, posts          # and then not again within REWAKE_AFTER
+    assert posts[0][0] >= HOST_UP_AT + m.RECOVER_EVERY // m.TICK, posts
+    # -- and once the row says connected, never again.
+    assert len(posts) == 1, posts
 
 
 @pytest.mark.parametrize("line, limit, purge", [
@@ -3075,7 +3356,6 @@ def test_a_record_with_no_usable_timestamp_is_skipped_not_fatal(tmp_path, monkey
     """
     import json
     m = load()
-    monkeypatch.setattr(m, "BUSY", tmp_path / "busy.json")
     repo = tmp_path / "repo"
     (repo / ".claude").mkdir(parents=True)
     (repo / ".claude" / "rc-host.json").write_text(json.dumps({"environmentId": "env_01R"}))
@@ -3106,84 +3386,63 @@ def test_a_record_with_no_usable_timestamp_is_skipped_not_fatal(tmp_path, monkey
     assert deleted == ["/v1/code/sessions/cse_01GOOD"]
 
 
-def test_the_busy_state_write_survives_a_missing_state_dir(tmp_path, monkeypatch):
-    """`BUSY.write_text` raised FileNotFoundError when .rc-bridge was absent."""
-    import json
+def test_recovery_writes_no_state_of_its_own(tmp_path, monkeypatch):
+    """The old design's second writer kept its hand-back state in
+    profiles/.rc-bridge/busy.json and created that directory on its first write
+    (`BUSY.write_text` raised FileNotFoundError when the directory was missing
+    under a fresh state dir, 2026-10-16). The new sweep keeps its schedule in
+    memory and its only write is the POST: it must hand back normally without
+    ever creating the directory or a file in it."""
     m = load()
-    monkeypatch.setattr(m, "BUSY", tmp_path / "profiles" / ".rc-bridge" / "busy.json")
-    repo = tmp_path / "repo"
-    (repo / ".claude").mkdir(parents=True)
-    (repo / ".claude" / "rc-host.json").write_text(json.dumps({"environmentId": "env_01R"}))
-    s = {"id": "cse_01BUSY", "environment_id": "env_01R", "connection_status": "connected",
-         "worker_status": "running"}
-    seen = []
-
-    def api(method, path, token, body=None):
-        if method == "POST":
-            seen.append(path)
-            return {}
-        page = {"data": [s]} if "statuses=active" in path else {}
-        return page
-    monkeypatch.setattr(m, "api", api)
-    monkeypatch.setattr(m, "account_token", lambda: "tok")
-    m.recover_interrupted([str(repo)], {str(repo)})             # must not raise
-    assert json.loads(m.BUSY.read_text()) == {"cse_01BUSY": "busy"}
+    repo = _recovery_repo(tmp_path)
+    rows = [{"id": "cse_01BUSY", "environment_id": "env_01R",
+             "connection_status": "disconnected", "external_metadata": {}}]
+    clock = [1000.0]
+    state, hosts, posts, sent, lines, tick = _recovery_cycle(
+        m, monkeypatch, clock, rows, {"env_01R": str(repo)})
+    tick()
+    tick()
+    tick()
+    assert [p for _, p in posts] == ["cse_01BUSY", "cse_01BUSY"]   # the ladder, from memory
+    assert not (tmp_path / "state" / "profiles" / ".rc-bridge").exists()
+    assert not list((tmp_path / "state").rglob("busy.json"))
 
 
 def test_a_session_cut_off_mid_turn_is_handed_back_once(tmp_path, monkeypatch):
-    """A host restart kills its sessions; the restarted host adopts none (2026-10-10)."""
-    import json
+    """A host restart kills its sessions and the restarted host adopts none
+    (2026-10-10); a session cut off mid-turn still reads `running` to the server
+    while its process is gone. One disconnected look may be a network blip the
+    host rides out with its worker alive, so the hand-back waits for a second; a
+    connected look ends the history, and a session that dies again is handed back
+    again -- once per confirmation, whatever its worker status says."""
     m = load()
-    monkeypatch.setattr(m, "BUSY", tmp_path / "busy.json")
-    repo = tmp_path / "repo"
-    (repo / ".claude").mkdir(parents=True)
-    (repo / ".claude" / "rc-host.json").write_text(json.dumps({"environmentId": "env_01R"}))
+    repo = _recovery_repo(tmp_path)
     s = {"id": "cse_01BUSY", "environment_id": "env_01R", "connection_status": "connected",
-         "worker_status": "running"}
-    idle = {"id": "cse_01IDLE", "environment_id": "env_01R", "connection_status": "connected",
-            "worker_status": "idle"}
-    posts = []
-
-    def api(method, path, token, body=None):
-        if method == "POST":
-            posts.append((path, body))
-            return {}
-        return {"data": [s, idle]}
-    monkeypatch.setattr(m, "api", api)
-    monkeypatch.setattr(m, "account_token", lambda: "tok")
-    up = {str(repo)}
-    m.recover_interrupted([str(repo)], up)
-    assert posts == []
-    m = load()                              # a supervisor restart forgets nothing
-    monkeypatch.setattr(m, "BUSY", tmp_path / "busy.json")
-    monkeypatch.setattr(m, "api", api)
-    monkeypatch.setattr(m, "account_token", lambda: "tok")
-    s["connection_status"] = idle["connection_status"] = "disconnected"
-    m.recover_interrupted([str(repo)], set())
-    m.recover_interrupted([str(repo)], set())
-    assert posts == []                      # its host is not back yet: nothing to hand it to
-    m.recover_interrupted([str(repo)], up)
-    assert posts == [("/v1/environments/env_01R/bridge/reconnect", {"session_id": "cse_01BUSY"})]
-    m.recover_interrupted([str(repo)], up)
-    s["connection_status"] = "connected"
-    m.recover_interrupted([str(repo)], up)
+         "worker_status": "running", "external_metadata": {}}
+    clock = [1000.0]
+    state, hosts, posts, sent, lines, tick = _recovery_cycle(
+        m, monkeypatch, clock, [s], {"env_01R": str(repo)})
+    tick()                                                # host up, session running
+    s["connection_status"] = "disconnected"               # the host restart kills it
+    tick()
+    assert posts == []                                    # one look: a possible blip
+    tick()
+    assert posts == [("/v1/environments/env_01R/bridge/reconnect", "cse_01BUSY")]
+    s["connection_status"] = "connected"                  # the hand-back took: it starts
+    tick()
+    assert state.retries == {}                            # its history ends with it
+    s["worker_status"] = "idle"                           # a turn runs and ends
+    tick()
+    s["connection_status"] = "disconnected"               # a new turn, cut off again
+    tick()
+    assert len(posts) == 1                                # still just a possible blip
+    s["connection_status"] = "connected"                  # the blip was a blip: count over
+    tick()
     s["connection_status"] = "disconnected"
-    m.recover_interrupted([str(repo)], up)
-    assert len(posts) == 1                  # crashed again after its re-queue: left to the phone
-    s["connection_status"], s["worker_status"] = "connected", "idle"
-    m.recover_interrupted([str(repo)], up)
-    s["worker_status"] = "running"
-    m.recover_interrupted([str(repo)], up)
-    s["connection_status"] = "disconnected"
-    m.recover_interrupted([str(repo)], up)
-    assert len(posts) == 1                  # one disconnected check is a network blip
-    s["connection_status"] = "connected"
-    m.recover_interrupted([str(repo)], up)
-    s["connection_status"] = "disconnected"
-    m.recover_interrupted([str(repo)], up)
-    assert len(posts) == 1                  # ...and riding it out starts the count over
-    m.recover_interrupted([str(repo)], up)
-    assert len(posts) == 2                  # a new turn, cut off again: handed back again
+    tick()
+    assert len(posts) == 1
+    tick()
+    assert len(posts) == 2                                # a confirmed new death: handed back
 
 
 def test_a_repo_host_restart_keeps_its_session_debug_logs(tmp_path, monkeypatch):
@@ -4385,184 +4644,61 @@ def test_a_pinned_host_start_removes_its_stale_bridge_transcript(tmp_path, monke
     assert other.exists()
 
 
-def test_a_failing_hand_back_is_retried_at_most_once_per_rewake_after(tmp_path, monkeypatch):
-    """A 409 or 503 left `done` unset, so the POST repeated every RECOVER_EVERY.
-    A transient error (no answer from the server) is still retried at the next check."""
-    import json
+@pytest.mark.parametrize("code", [409, 429, 503])
+def test_retry_batch_stops_on_rate_limit_or_5xx_but_not_conflict(tmp_path, monkeypatch, code):
+    """#75's two writers turned one answered 409/503 into a POST every cycle,
+    forever. The single sweep bounds the batch by what the answer says about the
+    service: an answered 409 is this session's own problem and the next due
+    session is still asked this very sweep, while a 5xx says the service is
+    failing and everything after it waits for the next sweep -- where the
+    rotation ensures the always-failing first item cannot starve it. One POST
+    per session per sweep in either case, each on its own ladder."""
     import urllib.error
     m = load()
-    repo = tmp_path / "repo"
-    (repo / ".claude").mkdir(parents=True)
-    (repo / ".claude" / "rc-host.json").write_text(json.dumps({"environmentId": "env_01R"}))
-    active = [{"id": "cse_01A", "environment_id": "env_01R", "connection_status": "disconnected"}]
-    posts = []
-    fail = [None]
+    repo = _recovery_repo(tmp_path)
+    rows = [{"id": "cse_01AAA", "environment_id": "env_01R",
+             "connection_status": "disconnected", "external_metadata": {}},
+            {"id": "cse_01BBB", "environment_id": "env_01R",
+             "connection_status": "disconnected", "external_metadata": {}}]
+    posts, lines = [], []
+    clock = [1000.0]
 
     def api(method, path, token, body=None):
         if method == "POST":
-            posts.append(body["session_id"])
-            raise fail[0] or urllib.error.HTTPError(path, 409, "conflict", {}, None)
-        return {"data": active}
-    clock = [1000.0]
+            posts.append((clock[0], body["session_id"]))
+            if body["session_id"] == "cse_01AAA":
+                raise urllib.error.HTTPError(path, code, "no", {}, None)
+            return {}
+        return {"data": [dict(s) for s in rows]}
     monkeypatch.setattr(m, "api", api)
     monkeypatch.setattr(m, "account_token", lambda: "tok")
-    monkeypatch.setattr(m, "time", _ScriptedTime(m.time, clock, m.time.sleep))
-    done = {}
-    for _ in range(int(m.REWAKE_AFTER // m.RECOVER_EVERY)):
-        m.recover_processless([str(repo)], done, {str(repo)})
-        clock[0] += m.RECOVER_EVERY
-    assert posts == ["cse_01A"]                       # answered 409: once per REWAKE_AFTER
+    monkeypatch.setattr(m, "list_envs", _saved_scope(m))
+    monkeypatch.setattr(m, "process_table", lambda: [])
+    monkeypatch.setattr(m, "log", lines.append)
+    monkeypatch.setattr(m, "time", _RecoveryTime(m.time, clock, m.time.sleep))
+    state = m.Clock()
 
+    def sweep():
+        m.recovery_sweep([str(repo)], {str(repo)}, state)
+        clock[0] += m.RECOVER_EVERY
+
+    sweep()
+    sweep()                                    # two confirmed looks: both sessions are due
+    assert [s for _, s in posts] == (          # the 5xx ended the batch, the 409 did not
+        ["cse_01AAA"] if code != 409 else ["cse_01AAA", "cse_01BBB"])
     posts.clear()
-    done.clear()
-    fail[0] = TimeoutError("timed out")
-    for _ in range(3):
-        m.recover_processless([str(repo)], done, {str(repo)})
-        clock[0] += m.RECOVER_EVERY
-    assert len(posts) == 3                            # no answer: the next check retries
-
-
-@pytest.mark.parametrize("seed", ["busy", "lost"])
-def test_one_session_gets_one_hand_back_per_cycle(tmp_path, monkeypatch, seed):
-    """A disconnected session remembered in busy.json was handed back by both
-    recovery functions in one cycle: two POSTs, two restarts of one turn. A
-    `busy` one became `lost` and was handed back again the next cycle."""
-    import json
-    m = load()
-    monkeypatch.setattr(m, "BUSY", tmp_path / "busy.json")
-    m.BUSY.write_text(json.dumps({"cse_01B": seed}))
-    repo = tmp_path / "repo"
-    (repo / ".claude").mkdir(parents=True)
-    (repo / ".claude" / "rc-host.json").write_text(json.dumps({"environmentId": "env_01R"}))
-    posts = []
-
-    def api(method, path, token, body=None):
-        if method == "POST":
-            posts.append(body["session_id"])
-            return {}
-        return {"data": [{"id": "cse_01B", "environment_id": "env_01R",
-                          "connection_status": "disconnected"}]}
-    monkeypatch.setattr(m, "api", api)
-    monkeypatch.setattr(m, "account_token", lambda: "tok")
-    up = {str(repo)}
-    done, failed = {}, set()
-    for _ in range(2):                    # two disconnected cycles
-        handed = m.recover_processless([str(repo)], done, up, failed)
-        m.recover_interrupted([str(repo)], up, handed)
-    assert posts == ["cse_01B"]
-    assert json.loads(m.BUSY.read_text()) == {"cse_01B": "requeued"}
-
-
-def _failing_hand_back(tmp_path, monkeypatch, error):
-    """One disconnected session remembered `lost` whose hand-back POST raises
-    error(path); returns (module, repo, posts, clock)."""
-    import json
-    m = load()
-    monkeypatch.setattr(m, "BUSY", tmp_path / "busy.json")
-    m.BUSY.write_text(json.dumps({"cse_01B": "lost"}))
-    repo = tmp_path / "repo"
-    (repo / ".claude").mkdir(parents=True)
-    (repo / ".claude" / "rc-host.json").write_text(json.dumps({"environmentId": "env_01R"}))
-    posts = []
-
-    def api(method, path, token, body=None):
-        if method == "POST":
-            posts.append(body["session_id"])
-            raise error(path)
-        return {"data": [{"id": "cse_01B", "environment_id": "env_01R",
-                          "connection_status": "disconnected"}]}
-    clock = [1000.0]
-    monkeypatch.setattr(m, "api", api)
-    monkeypatch.setattr(m, "account_token", lambda: "tok")
-    monkeypatch.setattr(m, "time", _ScriptedTime(m.time, clock, m.time.sleep))
-    return m, repo, posts, clock
-
-
-def _posts_per_cycle(m, repo, posts, clock, n, done, failed):
-    """POSTs per cycle over n cycles RECOVER_EVERY apart, both calls as main() runs them."""
-    up, per = {str(repo)}, []
-    for _ in range(n):
-        before = len(posts)
-        handed = m.recover_processless([str(repo)], done, up, failed)
-        m.recover_interrupted([str(repo)], up, handed)
-        per.append(len(posts) - before)
-        clock[0] += m.RECOVER_EVERY
-    return per
-
-
-@pytest.mark.parametrize("code", [409, 503])
-def test_a_failed_hand_back_is_not_retried_by_the_other_function(tmp_path, monkeypatch, code):
-    """#75 let a 409/503 fall through to recover_interrupted, which POSTed again
-    and recorded `lost`, so the next cycle POSTed again: [2,1,1,1], one hand-back
-    every RECOVER_EVERY instead of one per REWAKE_AFTER."""
-    import json
-    import urllib.error
-    m, repo, posts, clock = _failing_hand_back(
-        tmp_path, monkeypatch, lambda p: urllib.error.HTTPError(p, code, "no", {}, None))
-    done, failed = {}, set()
-    assert _posts_per_cycle(m, repo, posts, clock, 4, done, failed) == [1, 0, 0, 0]
-    assert json.loads(m.BUSY.read_text()) != {"cse_01B": "requeued"}
-    clock[0] = 1000.0 + m.REWAKE_AFTER                 # the window has passed: once more
-    assert _posts_per_cycle(m, repo, posts, clock, 2, done, failed) == [1, 0]
-
-
-def test_a_new_turn_cut_off_soon_after_a_hand_back_is_requeued_once(tmp_path, monkeypatch):
-    """A successful hand-back holds the session in `done` for REWAKE_AFTER; that
-    hold must not stop recover_interrupted re-queueing a new turn cut off inside
-    it (once, on the second disconnected check), as before #75."""
-    import json
-    m = load()
-    monkeypatch.setattr(m, "BUSY", tmp_path / "busy.json")
-    repo = tmp_path / "repo"
-    (repo / ".claude").mkdir(parents=True)
-    (repo / ".claude" / "rc-host.json").write_text(json.dumps({"environmentId": "env_01R"}))
-    session = {"id": "cse_01B", "environment_id": "env_01R", "connection_status": "disconnected"}
-    posts = []
-
-    def api(method, path, token, body=None):
-        if method == "POST":
-            posts.append(body["session_id"])
-            return {}
-        return {"data": [dict(session)]}
-    clock = [1000.0]
-    monkeypatch.setattr(m, "api", api)
-    monkeypatch.setattr(m, "account_token", lambda: "tok")
-    monkeypatch.setattr(m, "time", _ScriptedTime(m.time, clock, m.time.sleep))
-    done, failed = {}, set()
-    assert _posts_per_cycle(m, repo, posts, clock, 1, done, failed) == [1]   # handed back
-    session.update(connection_status="connected", worker_status="running")
-    assert _posts_per_cycle(m, repo, posts, clock, 1, done, failed) == [0]   # a new turn
-    assert json.loads(m.BUSY.read_text()) == {"cse_01B": "busy"}
-    session.update(connection_status="disconnected", worker_status="idle")  # cut off
-    assert _posts_per_cycle(m, repo, posts, clock, 4, done, failed) == [0, 1, 0, 0]
-    assert clock[0] - 1000.0 < m.REWAKE_AFTER        # all inside the first hold
-    assert json.loads(m.BUSY.read_text()) == {"cse_01B": "requeued"}
-
-
-def test_a_transient_hand_back_failure_gets_one_post_per_check(tmp_path, monkeypatch):
-    """No answer from the server: recover_processless retries at the next check
-    (its contract); recover_interrupted must not add a second POST to a cycle."""
-    import json
-    m, repo, posts, clock = _failing_hand_back(
-        tmp_path, monkeypatch, lambda p: TimeoutError("timed out"))
-    assert _posts_per_cycle(m, repo, posts, clock, 4, {}, set()) == [1, 1, 1, 1]
-    assert json.loads(m.BUSY.read_text()) != {"cse_01B": "requeued"}
-
-
-def test_a_failed_hand_back_is_not_recorded_as_requeued(tmp_path, monkeypatch):
-    """recover_processless marked the session sent before its POST, so a failed
-    POST still suppressed recover_interrupted and busy.json said `requeued`: a
-    state that is never handed back again."""
-    import json
-    import urllib.error
-    m, repo, posts, clock = _failing_hand_back(
-        tmp_path, monkeypatch, lambda p: urllib.error.HTTPError(p, 500, "boom", {}, None))
-    m.BUSY.write_text(json.dumps({"cse_01B": "busy"}))
-    up = {str(repo)}
-    handed = m.recover_processless([str(repo)], {}, up)
-    m.recover_interrupted([str(repo)], up, handed)
-    assert posts == ["cse_01B"]
-    assert json.loads(m.BUSY.read_text()) == {"cse_01B": "lost"}
+    sweep()                                    # @1040: BBB is asked -- rotation, no starvation
+    assert [s for _, s in posts] == (["cse_01BBB", "cse_01AAA"] if code != 409
+                                     else ["cse_01AAA", "cse_01BBB"])
+    posts.clear()
+    sweep()                                    # @1060: BBB again (the 409 pair waits 40)
+    assert [s for _, s in posts] == (["cse_01BBB"] if code != 409 else [])
+    posts.clear()
+    sweep()                                    # @1080: AAA once -- every ladder grows on time
+    assert [s for _, s in posts] == (["cse_01AAA"] if code != 409
+                                     else ["cse_01AAA", "cse_01BBB"])
+    failed = [line for line in lines if "cse_01AAA" in line]
+    assert all(f"recovery failed: HTTP {code}" in line for line in failed)
 
 
 def test_a_dns_outage_leaves_hosts_running_and_hands_back_once_it_ends(tmp_path, monkeypatch):
@@ -4575,7 +4711,6 @@ def test_a_dns_outage_leaves_hosts_running_and_hands_back_once_it_ends(tmp_path,
     import socket
     import urllib.error
     m = load()
-    monkeypatch.setattr(m, "BUSY", tmp_path / "busy.json")
     repo = tmp_path / "repo"
     (repo / ".claude").mkdir(parents=True)
     (repo / ".claude" / "rc-host.json").write_text(json.dumps({"environmentId": "env_01R"}))
@@ -4593,6 +4728,8 @@ def test_a_dns_outage_leaves_hosts_running_and_hands_back_once_it_ends(tmp_path,
     clock = [1000.0]
     monkeypatch.setattr(m, "api", api)
     monkeypatch.setattr(m, "account_token", lambda: "tok")
+    monkeypatch.setattr(m, "list_envs", _saved_scope(m))   # the scope needs no lookups
+    monkeypatch.setattr(m, "process_table", lambda: [])    # no SDK child owns the session
     monkeypatch.setattr(m, "time", _ScriptedTime(m.time, clock, m.time.sleep))
     h = m.Host(str(repo), "profile")
     proc, starts, stopped = FakeProc(), [], []
@@ -4609,20 +4746,51 @@ def test_a_dns_outage_leaves_hosts_running_and_hands_back_once_it_ends(tmp_path,
     assert (posts, starts, stopped) == ([], [], [])    # the host was never touched
     assert h.proc is proc
     offline[0] = False                                 # DNS answers again
-    m.cycle(hosts, [str(repo)], clock[0], state)
-    assert posts == ["cse_01B"]                        # handed back once, to the live host
+    m.cycle(hosts, [str(repo)], clock[0], state)       # a failed check was no confirmation;
+    assert posts == []                                 # the outage does not buy a hand-back
+    m.cycle(hosts, [str(repo)], clock[0] + m.RECOVER_EVERY, state)
+    assert posts == ["cse_01B"]                        # the second look: handed back, once
 
 
 @pytest.mark.parametrize("code", [400, 404])
 def test_a_session_the_server_will_not_resume_is_not_asked_again(tmp_path, monkeypatch, code):
-    """400/404: not resumable; neither function asks again, however long it waits."""
+    """400/404: the server itself says not resumable -- asking again is the
+    232-POST loop of #974's shape against a session that will never start. The
+    stop is terminal for this environment and epoch: not on the next sweep, not
+    hours later. A new unarchive is new work and asks again, and a row that read
+    connected clears the stop the same way it clears everything else."""
     import urllib.error
-    m, repo, posts, clock = _failing_hand_back(
-        tmp_path, monkeypatch, lambda p: urllib.error.HTTPError(p, code, "no", {}, None))
-    done, failed = {}, set()
-    assert _posts_per_cycle(m, repo, posts, clock, 3, done, failed) == [1, 0, 0]
-    clock[0] += 10 * m.REWAKE_AFTER
-    assert _posts_per_cycle(m, repo, posts, clock, 2, done, failed) == [0, 0]
+    m = load()
+    repo = _recovery_repo(tmp_path)
+    rows = [{"id": "cse_01GONE", "environment_id": "env_01R",
+             "connection_status": "disconnected", "external_metadata": {}}]
+    clock = [1000.0]
+    state, hosts, posts, sent, lines, tick = _recovery_cycle(
+        m, monkeypatch, clock, rows, {"env_01R": str(repo)},
+        post_error=lambda p: urllib.error.HTTPError(p, code, "no", {}, None))
+    for _ in range(30):                      # ten minutes of confirmed disconnected looks
+        tick()
+    assert [p for _, p in posts] == ["cse_01GONE"]     # confirmed, asked, refused: done
+    retry = state.retries[("env_01R", "cse_01GONE", 0)]
+    assert retry.stop and retry.due == float("inf")
+    assert any(f"recovery stopped: HTTP {code}; not resumable" in line for line in lines)
+    rows[0]["external_metadata"]["unarchived_epoch"] = 2   # unarchived: fresh worktree
+    posts.clear()
+    tick()
+    assert posts == []
+    tick()                                   # a confirmed new epoch is asked once more
+    assert [p for _, p in posts] == ["cse_01GONE"]
+    posts.clear()
+    for _ in range(5):
+        tick()
+    assert posts == []                       # ...and refused terminal again
+    rows[0]["connection_status"] = "connected"          # it started some other way
+    tick()
+    assert not state.retries
+    rows[0]["connection_status"] = "disconnected"       # a later death asks anew
+    tick()
+    tick()
+    assert [p for _, p in posts] == ["cse_01GONE"]
 
 
 @needs_loopback  # the half-written reply comes off a real listener: #611
@@ -4633,7 +4801,6 @@ def test_a_truncated_api_reply_does_not_stop_the_supervisor(tmp_path, monkeypatc
     import socket
     import threading
     m = load()
-    monkeypatch.setattr(m, "BUSY", tmp_path / "busy.json")
     repo = tmp_path / "repo"
     (repo / ".claude").mkdir(parents=True)
     (repo / ".claude" / "rc-host.json").write_text(json.dumps({"environmentId": "env_01R"}))
@@ -4655,9 +4822,13 @@ def test_a_truncated_api_reply_does_not_stop_the_supervisor(tmp_path, monkeypatc
     threading.Thread(target=serve, daemon=True).start()
     monkeypatch.setattr(m, "API", f"http://127.0.0.1:{srv.getsockname()[1]}")
     monkeypatch.setattr(m, "account_token", lambda: "tok")
+    monkeypatch.setattr(m, "account_name", lambda: "me")           # the real scope reader,
+    monkeypatch.setattr(m.rc_module(), "profile_env",              # its account stubbed
+                        lambda profile: {"CLAUDE_CONFIG_DIR": str(tmp_path)})
+    state = m.Clock()
     try:
-        m.recover_processless([str(repo)], {}, {str(repo)})
-        m.recover_interrupted([str(repo)], {str(repo)})
+        m.recovery_sweep([str(repo)], {str(repo)}, state)
+        m.recovery_sweep([str(repo)], {str(repo)}, state)
         m.purge_archived([str(repo)], 10**10, 86400)
     finally:
         srv.close()
@@ -4909,16 +5080,19 @@ def test_session_list_keeps_http_error_and_empty_mutation_semantics(tmp_path, mo
 
 
 def test_malformed_session_list_keeps_state_and_recovers(tmp_path, monkeypatch, capsys):
-    """A non-JSON active list is this poll's failure, not an empty account: BUSY,
-    the park/retry/failure state and every host stay exactly as they were and
-    nothing is stopped or handed back. The next due recovery check uses its
-    first complete list normally, with one hand-back and its usual state."""
+    """A non-JSON active list is this poll's failure, not an empty account: every
+    host stays as it was and nothing is handed back, and the schedule is neither
+    erased nor advanced -- only the confirmation streak breaks (seen), while
+    tries, due and stop ride through the checker's own outage. The legacy busy
+    file is nobody's state. The next complete lists confirm from scratch and the
+    hand-back goes out with one fresh POST and its first ladder step."""
     m = load()
-    monkeypatch.setattr(m, "BUSY", tmp_path / "busy.json")
+    legacy = tmp_path / "state" / "profiles" / ".rc-bridge" / "busy.json"
+    legacy.parent.mkdir(parents=True)
+    legacy.write_text(json.dumps({"cse_01B": "busy"}))
     repo = tmp_path / "repo"
     (repo / ".claude").mkdir(parents=True)
     (repo / ".claude" / "rc-host.json").write_text(json.dumps({"environmentId": "env_01R"}))
-    m.BUSY.write_text(json.dumps({"cse_01B": "busy"}))
 
     malformed, requests = [True], []
 
@@ -4933,10 +5107,14 @@ def test_malformed_session_list_keeps_state_and_recovers(tmp_path, monkeypatch, 
             "connection_status": "disconnected"}]}).encode(), "application/json")
     monkeypatch.setattr(m.DIRECT, "open", open_)
     monkeypatch.setattr(m, "account_token", lambda: "tok")
+    monkeypatch.setattr(m, "account_name", lambda: "me")       # real scope reader,
+    monkeypatch.setattr(m.rc_module(), "profile_env",          # account stubbed only
+                        lambda profile: {"CLAUDE_CONFIG_DIR": str(tmp_path)})
+    monkeypatch.setattr(m, "process_table", lambda: [])
     monkeypatch.setattr(m, "keep_login_fresh", lambda clock, now: None)
     monkeypatch.setattr(m, "restart_logged_out", lambda hosts, now: None)
     clock = [1000.0]
-    monkeypatch.setattr(m, "time", _ScriptedTime(m.time, clock, m.time.sleep))
+    monkeypatch.setattr(m, "time", _RecoveryTime(m.time, clock, m.time.sleep))
     h = m.Host(str(repo), "profile")
     proc, starts, stops = FakeProc(), [], []
     h.proc, h.started = proc, 0.0
@@ -4945,34 +5123,40 @@ def test_malformed_session_list_keeps_state_and_recovers(tmp_path, monkeypatch, 
     hosts = {str(repo): h}
     state = m.Clock()
     state.last_recover, state.last_idle_check = -m.RECOVER_EVERY, clock[0]
-    state.parked = {"cse_01P": (0, 0.0, 0)}
-    state.recovered = {("cse_01Q", 0): 0.0}
-    state.hand_back_failed = {("cse_01F", 0)}
-    state.hand_back_tries = {("cse_01T", 0): 2}
-    frozen = (dict(state.recovered), set(state.hand_back_failed),
-              dict(state.parked), dict(state.hand_back_tries))
+    state.parked = {"cse_01P": (0, 0.0, 0, "env_01Q")}
+    tried = m.Retry(str(repo), seen=2, due=1234.0)
+    tried.tries = 3
+    stopped = m.Retry(str(repo), seen=2, due=float("inf"))
+    stopped.stop = True
+    state.retries = {("env_01Q", "cse_01Q", 0): tried, ("env_01S", "cse_01S", 0): stopped}
+    frozen = {k: (r.seen, r.tries, r.due, r.stop) for k, r in state.retries.items()}
 
-    for _ in range(3):                      # three recovery checks, two active readers each
+    for _ in range(3):                     # three recovery checks, one active read each
         m.cycle(hosts, [str(repo)], clock[0], state)
         clock[0] += m.RECOVER_EVERY
 
-    assert len(requests) == 6
+    assert len(requests) == 3              # one snapshot per sweep: the second reader is gone
     assert all(r.get_method() == "GET" for r in requests)
     assert (starts, stops) == ([], [])
     assert h.proc is proc
-    assert m.BUSY.read_text() == json.dumps({"cse_01B": "busy"})
-    assert (state.recovered, state.hand_back_failed,
-            state.parked, state.hand_back_tries) == frozen
+    assert legacy.read_text() == json.dumps({"cse_01B": "busy"})   # untouched, unread
+    assert {k: (r.seen, r.tries, r.due, r.stop) for k, r in state.retries.items()} == {
+        k: (0, t, d, s) for k, (v, t, d, s) in frozen.items()}     # only seen breaks
+    assert state.parked == {"cse_01P": (0, 0.0, 0, "env_01Q")}
     assert capsys.readouterr().out.count("malformed session list answer") >= 1
 
-    malformed[0] = False                    # the API answers JSON again
-    m.cycle(hosts, [str(repo)], clock[0], state)
+    malformed[0] = False                   # the API answers JSON again
+    m.cycle(hosts, [str(repo)], clock[0], state)                   # first look: not yet
+    assert not [r for r in requests if r.get_method() == "POST"]
+    clock[0] += m.RECOVER_EVERY
+    now = clock[0]
+    m.cycle(hosts, [str(repo)], now, state)
     posts = [r for r in requests if r.get_method() == "POST"]
     assert len(posts) == 1
-    assert json.loads(posts[0].data) == {"session_id": "cse_01B"}
-    assert state.recovered[("cse_01B", 0)] == clock[0]
-    assert state.hand_back_tries[("cse_01B", 0)] == 1
-    assert json.loads(m.BUSY.read_text()) == {"cse_01B": "requeued"}
+    assert json.loads(posts[0].data) == {"session_id": "cse_01B"}  # the exact body
+    fresh = state.retries[("env_01R", "cse_01B", 0)]
+    assert (fresh.seen, fresh.tries, fresh.due, fresh.stop) == (2, 1, now + 20, False)
+    assert tried.tries == 3 and stopped.stop                       # history still intact
 
 
 def test_malformed_later_session_page_is_not_actionable(tmp_path, monkeypatch, capsys):
@@ -5413,26 +5597,29 @@ def _running_host(m, repo, clock):
     return {str(repo): h}
 
 
-def test_main_loop_cycle_hands_back_once_per_rewake_after_on_a_503(tmp_path, monkeypatch):
-    """main() must pass its hand_back_failed set to recover_processless (#75):
-    through the real per-cycle step, a 503 is one POST per REWAKE_AFTER, not one
-    from recover_interrupted on the next cycle as well."""
+def test_main_loop_cycle_retries_a_503_on_the_ladder(tmp_path, monkeypatch):
+    """main()'s per-cycle step against a persistent 503: every attempt schedules
+    the next on the capped ladder, and hours later the session is still asked."""
     import urllib.error
-    m, repo, posts, clock = _failing_hand_back(
-        tmp_path, monkeypatch, lambda p: urllib.error.HTTPError(p, 503, "no", {}, None))
-    hosts = _running_host(m, repo, clock)
-    state = m.Clock()
-    state.last_recover = clock[0] - m.RECOVER_EVERY
+    m = load()
+    repo = _recovery_repo(tmp_path)
+    rows = [{"id": "cse_01B", "environment_id": "env_01R",
+             "connection_status": "disconnected", "external_metadata": {}}]
+    clock = [1000.0]
+    state, hosts, posts, sent, lines, tick = _recovery_cycle(
+        m, monkeypatch, clock, rows, {"env_01R": str(repo)},
+        post_error=lambda p: urllib.error.HTTPError(p, 503, "no", {}, None))
     per = []
-    for _ in range(4):
+    for _ in range(8):                               # 1000.0 through 1140.0
         before = len(posts)
-        m.cycle(hosts, [str(repo)], clock[0], state)
+        tick()
         per.append(len(posts) - before)
-        clock[0] += m.RECOVER_EVERY
-    assert per == [1, 0, 0, 0]
-    clock[0] += m.REWAKE_AFTER
-    m.cycle(hosts, [str(repo)], clock[0], state)
-    assert len(posts) == 2
+    assert per == [0, 1, 1, 0, 1, 0, 0, 0]          # confirm, due 1040, due 1080, waiting
+    clock[0] = 20_000.0                              # hours later: nothing suppressed it
+    tick()
+    assert len(posts) == 4
+    assert sum("recovery failed: HTTP 503" in line for line in lines) == 4
+    assert "cse_01B" not in state.parked
 
 
 def test_main_loop_cycle_caps_an_oversized_running_log(tmp_path, monkeypatch):
@@ -5625,7 +5812,6 @@ def _lost_login_host(tmp_path, monkeypatch):
     m = load()
     monkeypatch.setattr(m, "LOGS", tmp_path / "logs")
     (tmp_path / "logs").mkdir(exist_ok=True)
-    monkeypatch.setattr(m, "BUSY", tmp_path / "busy.json")
     repo = tmp_path / "repo"
     (repo / ".claude").mkdir(parents=True)
     (repo / ".claude" / "rc-host.json").write_text(json.dumps({"environmentId": "env_01R"}))
@@ -5650,6 +5836,8 @@ def _lost_login_host(tmp_path, monkeypatch):
 
     monkeypatch.setattr(m, "api", api)
     monkeypatch.setattr(m, "account_token", lambda: "tok")
+    monkeypatch.setattr(m, "list_envs", _saved_scope(m))     # recovery is scoped to the row
+    monkeypatch.setattr(m, "process_table", lambda: [])      # no SDK child owns it
     monkeypatch.setattr(m, "time", _ScriptedTime(m.time, clock, m.time.sleep))
     h = m.Host(str(repo), "profile")
     h.proc, h.started = FakeProc(), clock[0] - 10 * m.RECOVER_EVERY
@@ -7418,6 +7606,72 @@ def _gh1202_cursor(request):
     """The pagination cursor a list request carries, or None on the first page."""
     query = urllib.parse.parse_qs(urllib.parse.urlparse(request.full_url).query)
     return (query.get("cursor") or [None])[0]
+
+
+def test_recovery_status_distinguishes_active_archived_absent_and_failed_reads(tmp_path, monkeypatch, capsys):
+    m, _ = _gh1202_load(tmp_path, monkeypatch)
+    repo = str(_recovery_repo(tmp_path))
+    cfg = _gh1202_config(tmp_path, [repo])
+    args = ["--config", str(cfg), "--recovery-status"]
+    ids = {"yes": ("connected", "running"), "no": ("disconnected", "idle"),
+           "unknown": (None, "WORKER_STATUS_UNSPECIFIED")}
+    rows = [{"id": "cse_" + name, "environment_id": "env_01R", "connection_status": conn,
+             "worker_status": worker} for name, (conn, worker) in ids.items()]
+    archive_failed, active_failed = [False], [False]
+    _no_recovery_mutations(m, monkeypatch)
+    monkeypatch.setattr(m, "process_table", lambda: pytest.fail("status read the process table"))
+    monkeypatch.setattr(m, "keep_login_fresh", lambda *a: pytest.fail("status refreshed login"))
+    monkeypatch.setattr(m, "restart_logged_out", lambda *a: pytest.fail("status restarted login"))
+
+    def answer(req):
+        assert req.get_method() == "GET" and req.data is None
+        if "statuses=active" in req.full_url:
+            if active_failed[0]:
+                return ListAnswer(200, b"secret-response-body")
+            return ListAnswer(200, json.dumps({"data": rows}).encode())
+        assert "statuses=archived" in req.full_url
+        if _gh1202_cursor(req) is None:
+            return ListAnswer(200, b'{"data":[{"id":"cse_archived"}],"next_cursor":"p2"}')
+        return ListAnswer(200, b'secret-response-body' if archive_failed[0] else b'{"data":[]}')
+
+    requests = serve_lists(m, monkeypatch, answer)
+
+    def status(code, *targets):
+        assert m.main(args + [arg for sid in targets for arg in ("--expect-session", sid)]) == code
+        out, err = capsys.readouterr()
+        assert "secret-response-body" not in out + err
+        return json.loads(out) if out else None
+
+    expected = [{"folder": repo, "id": "cse_" + name, "connection_status": conn,
+                 "worker_status": worker} for name, (conn, worker) in ids.items()]
+    assert status(0) == {"sessions": expected}
+    assert status(0, "session_yes") == {"sessions": expected,
+                                        "targets": [{"id": "session_yes", "state": "connected"}]}
+    assert len(requests) == 2  # No archived read needed until a target is missing.
+    targets = ("cse_yes", "cse_no", "cse_unknown", "cse_archived", "cse_missing")
+    states = ("connected", "disconnected", "unknown", "archived", "absent")
+    assert status(1, *targets) == {"sessions": expected,
+                                  "targets": [dict(id=sid, state=st) for sid, st in zip(targets, states)]}
+    assert ["statuses=archived" in req.full_url for req in requests[-3:]] == [False, True, True]
+    archive_failed[0] = True
+    assert status(1, "cse_archived")["targets"] == [{"id": "cse_archived", "state": "absent"}]
+    rows.append(dict(rows[0], connection_status="disconnected"))
+    assert status(1, "session_yes")["targets"] == [{"id": "session_yes", "state": "unknown"}]
+    active_failed[0] = True
+    assert status(1) is None
+    monkeypatch.setattr(m, "account_name", lambda: None)
+    count = len(requests)
+    assert status(1, "cse_yes") is None and len(requests) == count
+
+
+@pytest.mark.parametrize("extra", [["--check-bypass"], ["--list-sessions"], ["--session-titles"],
+                                   ["--expect-new"], ["--observe-seconds", "8"]])
+def test_recovery_status_rejects_other_modes(extra, capsys):
+    m = load()
+    with pytest.raises(SystemExit) as exc:
+        m.main(["--recovery-status", *extra])
+    assert exc.value.code == 2
+    assert "--recovery-status" in capsys.readouterr().err
 
 
 @pytest.mark.parametrize("saved", ["absent", "obsolete"])
