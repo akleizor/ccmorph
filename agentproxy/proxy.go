@@ -159,16 +159,36 @@ func Start(ca *CA, o Options) (*Proxy, error) {
 				pr.Out.ContentLength = int64(len(d.body))
 				pr.Out.Header.Set("Content-Length", strconv.Itoa(len(d.body)))
 			}
+			// The health contract is between this proxy and the probe: the
+			// expectation is never forwarded (an endpoint must not see, let
+			// alone answer, its own exam question), and a request bearing a
+			// verdict header is never what stamps one.
+			pr.Out.Header.Del(HealthExpectHeader)
+			pr.Out.Header.Del(HealthVerdictHeader)
 		},
 		ModifyResponse: func(r *http.Response) error {
 			d := r.Request.Context().Value(ctxKey{}).(*decision)
 			if d.edge != nil {
+				// Unconditionally: an endpoint can forge a status line to look
+				// served, but it cannot speak for this proxy's verdict.
+				r.Header.Del(HealthVerdictHeader)
 				if d.edge.asked != "" {
 					host, port := hostPort(r.Request.URL)
+					anthropicSigned := r.Header.Get("anthropic-organization-id") != ""
 					miss, line := judge(d.edge, r.StatusCode, r.Request.URL.Path,
-						r.Header.Get("anthropic-organization-id") != "", host, port, d.dialed)
+						anthropicSigned, host, port, d.dialed)
 					p.Edge.logf("%s", line)
 					p.Edge.CountServed(miss, line) // kept without a debug log (GH-977)
+					// The probe's own proof, from this proxy's judgment of this
+					// very reply: only a 2xx the judge grades "route" — an exact
+					// address match on this request's dial, not an unverified
+					// turn, a miss, or an account turn — answers with the exact
+					// id and word the request demanded.
+					if d.edge.health != "" && d.edge.healthID != "" &&
+						r.StatusCode >= 200 && r.StatusCode < 300 &&
+						servedKind(d.edge, anthropicSigned, host, port, d.dialed) == kindRoute {
+						r.Header.Set(HealthVerdictHeader, d.edge.healthID+" "+d.edge.health)
+					}
 				}
 				return nil
 			}
@@ -260,6 +280,14 @@ func (p *Proxy) forward(w http.ResponseWriter, r *http.Request, u *url.URL) {
 				w.WriteHeader(http.StatusBadGateway)
 			}
 		}()
+		if err := healthMark(r, u); err != nil {
+			// A marked request that is not the one exact turn the contract
+			// allows is refused here, before anything of it is decided or
+			// forwarded: its expected word never rides another route.
+			p.Logf("agent proxy: %s %s: %v", r.Method, u.Path, err)
+			writeAPIError(w, http.StatusBadRequest, err.Error())
+			return
+		}
 		if err := p.Edge.decide(r, u, d); err != nil {
 			p.Logf("agent proxy: %s %s: %v", r.Method, u.Path, err)
 			w.WriteHeader(http.StatusBadGateway)

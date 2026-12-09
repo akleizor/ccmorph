@@ -13,6 +13,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"regexp"
 	"strconv"
 	"strings"
 	"sync"
@@ -423,6 +424,14 @@ type edgeState struct {
 	coding    coding
 	decoded   bool
 	undecoded error // why the body could not be decoded, once that is known
+	// The health probe's demand, as healthMark accepted it: the word the
+	// request must be served by, the reserved id it arrived under, and whether
+	// its word was this session's own switch. healthProve is the last word
+	// before the connection is dialed; nothing about a marked request reaches
+	// an endpoint until all three are proved by this very decision.
+	health        string
+	healthID      string
+	healthSession bool
 }
 
 // The most of a body the edge reads, on the wire and decoded. The inference
@@ -454,6 +463,13 @@ func (e *Edge) decide(r *http.Request, u *url.URL, d *decision) error {
 	// check refuses it Anthropic unless the account word was chosen, wherever
 	// the path it is sent on leads.
 	es.inference = true
+	// A health-marked request (shape and word already vetted by healthMark at
+	// the transport's door) carries its demand through the whole decision:
+	// healthProve reads what this decision ended up choosing, before anything
+	// is dialed, and refuses the request if the decision does not match.
+	if expect := r.Header.Get(HealthExpectHeader); expect != "" {
+		es.health, es.healthID = expect, r.Header.Get(SessionHeader)
+	}
 	agents := e.AgentsDir()
 	if agent := r.Header.Get(AgentHeader); agent != "" && agents != "" {
 		if pick, ok := Bound(agents, agent); ok {
@@ -474,7 +490,79 @@ func (e *Edge) decide(r *http.Request, u *url.URL, d *decision) error {
 			return e.route(r, u, d, pick.Word, " (agent)", pick.Model)
 		}
 	}
-	return e.route(r, u, d, "", "", "")
+	if err := e.route(r, u, d, "", "", ""); err != nil {
+		return err
+	}
+	return e.healthProve(es)
+}
+
+// The health probe's wire contract, answered by `ccmorph-rc --health-switch`:
+// the request names a reserved synthetic session id in the existing session
+// header and the word it must be served by in X-Ccmorph-Health-Expect; the
+// proxy answers a request it can prove it served with
+// X-Ccmorph-Health-Verdict, set locally to that id and word and never read
+// from the endpoint. The demand never leaves the proxy, and an endpoint's
+// own verdict header is stripped from every response: only this process's
+// answer means "served".
+const (
+	HealthExpectHeader  = "X-Ccmorph-Health-Expect"
+	HealthVerdictHeader = "X-Ccmorph-Health-Verdict"
+	healthPath          = "/v1/messages"
+)
+
+// healthSessionID is the reserved probe session id: `ccmorph-health-` plus 32
+// lowercase hex, a legal file name under sessions/ and unlike any id Claude
+// Code generates, so a probe never rides a real conversation's pins or picks.
+var healthSessionID = regexp.MustCompile(`^ccmorph-health-[0-9a-f]{32}$`)
+
+// The refusals are fixed sentences: what a probe asked is the caller's
+// business, and none of these errors can carry a credential, a path or the
+// expected word back onto the wire.
+var (
+	errHealthShape     = errors.New("health request refused: only a POST of /v1/messages on the intercepted path, naming no agent, is a health request")
+	errHealthWord      = errors.New("health request refused: the expected word must be the route or a profile, never the account")
+	errHealthID        = errors.New("health request refused: the session id is not a reserved health id")
+	errHealthNotRouted = errors.New("health request refused: this session's own word does not route the request to the expected endpoint")
+)
+
+// healthMark reads a health-marked request at the transport's door, before
+// the proxy decides anything: a marked request is accepted only as one POST
+// of the exact /v1/messages path through the first-party interception (a
+// health expectation riding any other host, path or method would forward the
+// probe's word to wherever that request was going), and its expected word is
+// the route or a switch word — the account word is never a probe's target,
+// because a probe sends no account credential and proves nothing about one.
+func healthMark(r *http.Request, u *url.URL) error {
+	expect := r.Header.Get(HealthExpectHeader)
+	if expect == "" {
+		return nil
+	}
+	if r.Method != http.MethodPost || u.Path != healthPath || !isFirst(u) || r.Header.Get(AgentHeader) != "" {
+		return errHealthShape
+	}
+	if expect == "account" || !switchWord.MatchString(expect) {
+		return errHealthWord
+	}
+	return nil
+}
+
+// healthProve is a marked request's last check before the connection: the id
+// must be the reserved shape, the word must be this session's own switch (a
+// shared word proves the machine, not the probe's switch, and a pin from
+// before it is no proof either), and the decision must be routing exactly the
+// expected endpoint — a handoff that fell back to the route, or a word that
+// chose the account, ends the request here with a fixed refusal.
+func (e *Edge) healthProve(es *edgeState) error {
+	if es.health == "" {
+		return nil
+	}
+	if !healthSessionID.MatchString(es.healthID) {
+		return errHealthID
+	}
+	if !es.healthSession || es.account || es.asked != es.health || es.via != es.health {
+		return errHealthNotRouted
+	}
+	return nil
 }
 
 // errUnread is a body that could not be read off the wire: the request ends.
@@ -520,6 +608,9 @@ func (e *Edge) route(r *http.Request, u *url.URL, d *decision, word, via, model 
 		// the same way (#1187).
 		target, via = switchSelection(e.Inference, r.Header.Get(SessionHeader))
 		target, via = e.pinned(r, d, target, via)
+		// A probe's word must be its own session's: the loop pin may hold an
+		// older word, which is a turn's answer, not this switch's proof.
+		es.healthSession = via == " (session)"
 	}
 	if target == "account" {
 		// A legitimate first-party call: left untouched on the session's own
@@ -727,6 +818,39 @@ func sameHost(a, b string) bool {
 	return strings.EqualFold(strings.TrimSuffix(a, "."), strings.TrimSuffix(b, "."))
 }
 
+// The verdict kinds, one spelling each: judge answers with them in its line,
+// and the health verdict reader asks for one before stamping its header, so
+// the two readers of "which word does this reply deserve" cannot disagree.
+const (
+	kindAccount    = "account   "
+	kindMiss       = "miss      "
+	kindUnverified = "unverified "
+	kindRoute      = "route     "
+)
+
+// servedKind is one reply's verdict kind: which line-word the answer deserves,
+// on the same evidence judge reads — the word asked, what routed it, whether
+// the answer carries Anthropic's signature, and the address the answering
+// connection was dialled for.
+func servedKind(es *edgeState, firstParty bool, host string, port int, dialed string) string {
+	if es.account {
+		if !firstParty {
+			return kindMiss
+		}
+		return kindAccount
+	}
+	switch {
+	case es.via != es.asked || firstParty:
+		return kindMiss
+	case dialed == "":
+		return kindUnverified
+	case !reached(host, port, dialed):
+		return kindMiss
+	default:
+		return kindRoute
+	}
+}
+
 // judge answers one turn's reply: whether the turn was a miss (served by
 // anything but the endpoint its pick chose) and the log line that says so.
 // The line is requested-vs-served, so the profile the pick set must be the
@@ -745,11 +869,12 @@ func judge(es *edgeState, status int, path string, firstParty bool, host string,
 	if served == "" {
 		served = net.JoinHostPort(host, strconv.Itoa(port))
 	}
-	var kind, extra, where string
+	kind := servedKind(es, firstParty, host, port, dialed)
+	var extra, where string
 	if es.account {
-		kind, where = "account   ", "ANTHROPIC"
+		where = "ANTHROPIC"
 		if !firstParty {
-			kind, where = "miss      ", served+" (no Anthropic signature)"
+			where = served + " (no Anthropic signature)"
 		}
 	} else {
 		if es.via != es.asked {
@@ -759,18 +884,8 @@ func judge(es *edgeState, status int, path string, firstParty bool, host string,
 		if firstParty {
 			where = "ANTHROPIC (not routed!)"
 		}
-		switch {
-		case es.via != es.asked || firstParty:
-			kind = "miss      "
-		case dialed == "":
-			kind = "unverified "
-		case !reached(host, port, dialed):
-			kind = "miss      "
-		default:
-			kind = "route     "
-		}
 	}
-	return kind == "miss      ", fmt.Sprintf("%s<- %d %s asked=%s%s served-by=%s", kind, status, path, es.asked, extra, where)
+	return kind == kindMiss, fmt.Sprintf("%s<- %d %s asked=%s%s served-by=%s", kind, status, path, es.asked, extra, where)
 }
 
 func hostPort(u *url.URL) (string, int) {
