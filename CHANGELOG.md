@@ -7,6 +7,18 @@
 
 ## Unreleased
 
+## v0.5.51 — 2026-12-09
+
+### Fixed
+
+- `provider=agy` launches no longer stall on classification: the agy bridge's `/v1/models` rows declare `supported_endpoints: ["/v1/messages"]`, so launch classification answers `anthropic` from metadata without spending a real `agy -p` turn (#1233).
+- `provider=agy` launches work on a fresh state home with no `<state>/auth/` directory: `util.AcquireBridge` creates the bridge directory (`0700`) before locking (#1238).
+- Retiring an agy bridge mid-turn no longer orphans the running `agy` process group: `agyadapter.Serve` cancels handlers via `signal.NotifyContext`, waits for `handlers.Wait()`, and `runAgy` finishes bounded SIGTERM→SIGKILL process-group cleanup (`proc.ProbeGroup`) before returning (#1242).
+- `ccmorph models` and every other curl reader bypass ambient proxies (`--noproxy *`) for loopback targets (`127/8`, `::1`, `localhost`), preventing local bridge requests and keys from crossing to `all_proxy`/`http_proxy` (#1243).
+- `ccmorph quota` shows every measured `agy` pool (`gemini` and `claude`) without pacing unattributed usage against the wrong pool (#1286).
+- `ccmorph get` warns before revealing a credential and keeps credentials out of `get --json` (#1281).
+- Restored `test_adapter_keeps_the_ambient_proxy_but_no_inherited_credential` in `tests/rc_bridge_test.py` and added `scripts/ci/test-name-guard` to CI (#1275).
+
 ## v0.5.50 — 2026-12-08
 
 ### Added
