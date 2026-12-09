@@ -395,6 +395,30 @@ func TestReleaseCleansUpAfterABridgeThatIsGone(t *testing.T) {
 	}
 }
 
+// AcquireBridge creates a missing root directory (0700) so an agy-only state
+// home that never ran cliproxyapi's providerLogin can start its bridge (#1238).
+func TestAcquireBridgeCreatesMissingRoot(t *testing.T) {
+	root := filepath.Join(t.TempDir(), "auth")
+	stubProbe(t, func(port, key string) bool { return port == "4100" && key == "k" })
+	start := func() (pid, port, key, tmp string, ok bool) {
+		tmp = filepath.Join(root, "ccmorph-bridge-1")
+		cmd := bridgeProc(t, tmp)
+		return strconv.Itoa(cmd.Process.Pid), "4100", "k", tmp, true
+	}
+	b, ok, err := AcquireBridge(root, "agyprof", start)
+	if !ok || err != nil {
+		t.Fatalf("AcquireBridge with missing root %s: ok=%v err=%v", root, ok, err)
+	}
+	t.Cleanup(func() { b.Release(filepath.Join(root, "agyprof")) })
+	fi, err := os.Stat(root)
+	if err != nil || !fi.IsDir() {
+		t.Fatalf("root dir %s missing after AcquireBridge: %v", root, err)
+	}
+	if perm := fi.Mode().Perm(); perm != 0o700 {
+		t.Fatalf("root dir mode = %04o, want 0700", perm)
+	}
+}
+
 // RetireRoute signals the bridge its handle names only while the process
 // table shows that PID running it: a number the system reused belongs to
 // someone else, and the record may name a bridge another session still uses

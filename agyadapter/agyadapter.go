@@ -24,6 +24,7 @@ import (
 	"net/http"
 	"os/exec"
 	"strings"
+	"sync/atomic"
 	"syscall"
 	"time"
 
@@ -31,11 +32,12 @@ import (
 )
 
 // Model is one row of `agy models` in the listing's own shape: the id a
-// request names and its display name.
+// request names, its display name, and the endpoint this adapter serves.
 type Model struct {
-	ID          string `json:"id"`
-	Object      string `json:"object"`
-	DisplayName string `json:"display_name,omitempty"`
+	ID                 string   `json:"id"`
+	Object             string   `json:"object"`
+	DisplayName        string   `json:"display_name,omitempty"`
+	SupportedEndpoints []string `json:"supported_endpoints"`
 }
 
 // Result is the terminal result event of one agy `--output-format stream-json`
@@ -100,7 +102,12 @@ func (s *Server) models(w http.ResponseWriter, r *http.Request) {
 	}
 	rows := make([]Model, 0, len(list))
 	for _, m := range list {
-		rows = append(rows, Model{ID: m.ID, Object: "model", DisplayName: m.Name})
+		rows = append(rows, Model{
+			ID:                 m.ID,
+			Object:             "model",
+			DisplayName:        m.Name,
+			SupportedEndpoints: []string{"/v1/messages"},
+		})
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"data": rows, "has_more": false})
 }
@@ -298,6 +305,46 @@ func readAgyStream(r io.Reader, onDelta func(string)) (Result, bool, error) {
 	return res, found, nil
 }
 
+// termGrace is the time a cancelled turn's agy process group gets after SIGTERM
+// before escalating to SIGKILL; killConfirm bounds the wait for ESRCH after
+// SIGKILL. Together they finish well inside util.bridgeStop's 5s SIGTERM window
+// so a bridge retirement confirms the whole child group gone before Serve exits.
+var (
+	termGrace   = 2 * time.Second
+	killConfirm = 1 * time.Second
+)
+
+// reapGroup ensures every process left in a cancelled turn's group is gone
+// before runAgy returns: if any descendant survived SIGTERM past termGrace,
+// it escalates the whole group to SIGKILL and waits for ESRCH.
+func reapGroup(pgid int, cancelNano int64) {
+	var grace time.Duration
+	if cancelNano > 0 {
+		grace = termGrace - time.Since(time.Unix(0, cancelNano))
+	}
+	if waitGroupGone(pgid, grace) {
+		return
+	}
+	_ = syscall.Kill(-pgid, syscall.SIGKILL)
+	waitGroupGone(pgid, killConfirm)
+}
+
+func waitGroupGone(pgid int, d time.Duration) bool {
+	if pgid <= 0 {
+		return true
+	}
+	deadline := time.Now().Add(d)
+	for {
+		if err := syscall.Kill(-pgid, 0); errors.Is(err, syscall.ESRCH) {
+			return true
+		}
+		if !time.Now().Before(deadline) {
+			return false
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+}
+
 // runAgy is one non-interactive turn. The prompt travels on stdin as one
 // stream-json record: argv is visible in the process table to every local user
 // for the whole turn, so conversation content never goes there. onDelta, when
@@ -319,13 +366,19 @@ func runAgy(ctx context.Context, agy, model, prompt string, onDelta func(string)
 		args = append(args, "--model", model)
 	}
 	args = append(args, "-p=")
+	var cancelAt atomic.Int64
 	cmd := exec.CommandContext(ctx, agy, args...)
 	// A cancelled turn takes agy's own tool processes with it, or they keep
-	// spending the profile's quota after bridge-stop; WaitDelay bounds the
-	// pipes a surviving grandchild could hold open.
+	// spending the profile's quota after bridge-stop. Cancel sends SIGTERM to
+	// the group, WaitDelay bounds the direct child and pipes, and reapGroup
+	// escalates any surviving group member to SIGKILL and confirms ESRCH before
+	// this handler returns.
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
-	cmd.Cancel = func() error { return syscall.Kill(-cmd.Process.Pid, syscall.SIGTERM) }
-	cmd.WaitDelay = 5 * time.Second
+	cmd.Cancel = func() error {
+		cancelAt.Store(time.Now().UnixNano())
+		return syscall.Kill(-cmd.Process.Pid, syscall.SIGTERM)
+	}
+	cmd.WaitDelay = termGrace
 	cmd.Stdin = bytes.NewReader(append(input, '\n'))
 	var stderr bytes.Buffer
 	cmd.Stderr = &stderr
@@ -336,8 +389,12 @@ func runAgy(ctx context.Context, agy, model, prompt string, onDelta func(string)
 	if err := cmd.Start(); err != nil {
 		return Result{}, fmt.Errorf("start agy: %w", err)
 	}
+	pgid := cmd.Process.Pid
 	res, found, readErr := readAgyStream(stdout, onDelta)
 	waitErr := cmd.Wait()
+	if ctx.Err() != nil {
+		reapGroup(pgid, cancelAt.Load())
+	}
 	if readErr != nil {
 		return res, readErr
 	}
