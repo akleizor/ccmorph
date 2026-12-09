@@ -29,6 +29,7 @@ import (
 	"time"
 
 	"github.com/akleizor/ccmorph/util"
+	"github.com/akleizor/ccmorph/util/proc"
 )
 
 // Model is one row of `agy models` in the listing's own shape: the id a
@@ -335,7 +336,7 @@ func waitGroupGone(pgid int, d time.Duration) bool {
 	}
 	deadline := time.Now().Add(d)
 	for {
-		if err := syscall.Kill(-pgid, 0); errors.Is(err, syscall.ESRCH) {
+		if proc.ProbeGroup(pgid) == proc.Gone {
 			return true
 		}
 		if !time.Now().Before(deadline) {
