@@ -1469,21 +1469,6 @@ class AdapterTest(unittest.TestCase):
         try:
             finder.connect(("10.255.255.255", 1))   # picks the route; sends nothing
             lan = finder.getsockname()[0]
-        except OSError:
-            # No route to pick an address by — a machine carrying only
-            # loopback. Any 127/8 name beside the endpoint's is still another
-            # address of this machine, and a listener there conflicts with the
-            # wildcard bind this check regressed on just the same, so the
-            # witness below runs whole; the skip remains for a machine with
-            # genuinely no second bindable address at all.
-            lan = "127.0.0.2"
-            probe = socket.socket()
-            try:
-                probe.bind((lan, 0))
-            except OSError:
-                lan = "127.0.0.1"
-            finally:
-                probe.close()
         finally:
             finder.close()
         if lan in ("0.0.0.0", "127.0.0.1"):
