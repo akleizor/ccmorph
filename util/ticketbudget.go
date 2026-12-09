@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"math"
 	"strconv"
+	"strings"
 )
 
 // The caller's ticket-budget knobs (issue #1285). A guarded launch is one the
@@ -112,4 +113,21 @@ func parseMicroUSD(name, raw string) (int64, error) {
 		return 0, bad()
 	}
 	return n, nil
+}
+
+// IsTicketBudgetEnv reports whether an environ entry holds a budget control.
+func IsTicketBudgetEnv(entry string) bool {
+	k, _, _ := strings.Cut(entry, "=")
+	return k == RemainingBudgetEnv || k == MaxAttemptBudgetEnv
+}
+
+// WithoutTicketBudget copies an environment without the caller's controls.
+func WithoutTicketBudget(env []string) []string {
+	out := make([]string, 0, len(env))
+	for _, kv := range env {
+		if !IsTicketBudgetEnv(kv) {
+			out = append(out, kv)
+		}
+	}
+	return out
 }

@@ -28,6 +28,8 @@ var listenFn = net.Listen
 type Options struct {
 	Port                                        int
 	Target                                      string
+	Budget                                      *util.TicketBudget // direct paid boundary
+	Guarded                                     bool               // translated front; allowance lives downstream
 	PreserveIDs, RandomDeviceID, RetryTransport bool
 }
 
@@ -45,16 +47,16 @@ func Listen(h Hooks, o Options, getenv func(string) string) (*http.Server, net.L
 		return nil, nil, fmt.Errorf("shim: %w", err)
 	}
 	s.Upstream = netroute.Parse(getenv("CCMORPH_UPSTREAM_PROXY"))
-	// A guarded launch's remaining allowance (issue #1285): the caller's
-	// validated pair, read as one option and nil when unset. The shim meters
-	// the direct wire send; on a translated route the adapter clears both
-	// knobs in this shim's env and meters at its own paid-side boundary, so
-	// one send is reserved once, never twice.
-	if b, err := util.ParseTicketBudgetFromGetenv(getenv); err != nil {
-		return nil, nil, fmt.Errorf("shim: %w", err)
-	} else if b != nil {
+	b := o.Budget
+	if b == nil && !o.Guarded {
+		if b, err = util.ParseTicketBudgetFromGetenv(getenv); err != nil {
+			return nil, nil, fmt.Errorf("shim: %w", err)
+		}
+	}
+	if b != nil {
 		s.Budget = NewTicketAllowance(b.Remaining, b.MaxAttempt)
 	}
+	s.Guarded = o.Guarded || b != nil
 	s.setClients()
 	if spec := getenv("CCMORPH_MODEL_ROUTE"); spec != "" {
 		if s.Routes, err = newModelRoutes(spec, s.remote); err != nil {
@@ -161,7 +163,11 @@ func Main(h Hooks) {
 	if err != nil {
 		die(fmt.Sprintf("shim: invalid port %q", args[0]))
 	}
-	srv, ln, err := Listen(h, Options{Port: port, Target: args[1], PreserveIDs: flags["--preserve-tool-ids"],
+	budget, err := util.ParseTicketBudget(os.LookupEnv)
+	if err != nil {
+		die(err.Error())
+	}
+	srv, ln, err := Listen(h, Options{Budget: budget, Port: port, Target: args[1], PreserveIDs: flags["--preserve-tool-ids"],
 		RandomDeviceID: flags["--random-device-id"], RetryTransport: flags["--retry-transport"]}, os.Getenv)
 	if err != nil {
 		die(err.Error())

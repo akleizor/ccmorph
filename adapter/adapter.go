@@ -214,7 +214,9 @@ var runCommand = func(timeout time.Duration, cmd *exec.Cmd) (string, string, int
 // profileEnv returns the endpoint and credential, from the profile and nowhere
 // else: the `ccmorph _env` command, the profile name one argument of it.
 func profileEnv(profile string) map[string]string {
-	out, errText, code := runCommand(90*time.Second, paths.Ccmorph(context.Background(), "_env", profile))
+	cmd := paths.Ccmorph(context.Background(), "_env", profile)
+	cmd.Env = util.WithoutTicketBudget(cmd.Environ())
+	out, errText, code := runCommand(90*time.Second, cmd)
 	if code != 0 {
 		die("ccmorph _env %s failed: %s", profile, strings.TrimSpace(errText))
 	}
@@ -255,7 +257,7 @@ func environWith(extra map[string]string) []string {
 	env := os.Environ()
 	out := make([]string, 0, len(env)+len(extra))
 	for _, kv := range env {
-		if strings.HasPrefix(kv, "CCMORPH_UPSTREAM_PROXY=") {
+		if strings.HasPrefix(kv, "CCMORPH_UPSTREAM_PROXY=") || util.IsTicketBudgetEnv(kv) {
 			continue
 		}
 		out = append(out, kv)
@@ -287,7 +289,8 @@ type cliArgs struct {
 
 	// resolved during startup
 	token       string
-	reserved    int  // fd of the held --port, or -1
+	reserved    int // fd of the held --port, or -1
+	budget      *util.TicketBudget
 	probeFailed bool // --print-config only: classify failed, rows are the cache's (GH-592)
 }
 
@@ -588,7 +591,7 @@ func frontDirectly(a *cliArgs, upstream, key, routeIdentity string, usable []Row
 	launchShim(a, shimLaunch{
 		bin: hooksBin,
 		opts: shim.Options{Port: port, Target: upstream, PreserveIDs: true, RetryTransport: true,
-			RandomDeviceID: randomDeviceID},
+			RandomDeviceID: randomDeviceID, Budget: a.budget},
 		route: map[string]any{
 			"profile": a.profile, "identity": routeIdentity, "upstream": upstream,
 			"models_url": ctxwindow.APIURL(upstream, "/v1/models"), "models": modelNames(usable),
@@ -664,23 +667,28 @@ func LaunchModel(model string, modelMap map[string]any) string {
 	return modelid.TrimWindowMarker(required)
 }
 
-// guardedLaunch is true when the launcher's environment carries a valid
-// ticket-budget pair (issue #1285). The shim parses the same pair to run its
-// guard; these are the choices only a guarded session gets right, judged from
-// the one parse rather than passed through every signature: retries belong to
-// the shim (each attempt re-admits), inference probes are never sent (a guard
-// cannot price a probe it might refuse), and the profile's own shim binary is
-// refused (its admission is not ccmorph's). An invalid pair never reaches the
-// adapter — the launcher refuses it first and the shim's Listen would refuse
-// the listener — so an unparseable pair here simply means ordinary.
+func processBudget() (*util.TicketBudget, error) {
+	return util.ParseTicketBudget(os.LookupEnv)
+}
+
 func guardedLaunch() bool {
-	tb, err := util.ParseTicketBudgetFromGetenv(os.Getenv)
-	return err == nil && tb != nil
+	budget, _ := processBudget()
+	return budget != nil
 }
 
 // Main runs the adapter and returns its exit status.
 func Main(argv []string) int {
 	a := parseArgs(argv)
+	budget, err := processBudget()
+	if err != nil {
+		fmt.Printf("EXIT=%v\n", err)
+		return 1
+	}
+	a.budget = budget
+	if budget != nil && (!a.auto || a.printConfig || a.shared != "" || a.ensureConfig != "") {
+		fmt.Println("EXIT=a guarded adapter requires a private automatic launch; reconcile the allowance and resume to change models or routes")
+		return 1
+	}
 
 	// The long-lived endpoint form (--port with --inbound-token-file, for a
 	// non-Claude client such as Hermes) validates everything up front, before the
@@ -752,12 +760,16 @@ func Main(argv []string) int {
 	// stale profile fails loudly at launch instead of inside the shim.
 	extras := map[string]string{}
 	for k, v := range env {
-		if strings.HasPrefix(k, "CCMORPH_") {
+		if strings.HasPrefix(k, "CCMORPH_") && k != util.RemainingBudgetEnv && k != util.MaxAttemptBudgetEnv {
 			extras[k] = v
 		}
 	}
 	hooksPath := strings.TrimSpace(extras["CCMORPH_SHIM_HOOKS"])
 	if hooksPath != "" {
+		if a.budget != nil {
+			fmt.Println("EXIT=a guarded launch cannot use a custom shim; remove CCMORPH_SHIM_HOOKS or relaunch without the budget knobs")
+			return 1
+		}
 		if st, err := os.Stat(hooksPath); err != nil || !st.Mode().IsRegular() || !executable(hooksPath) {
 			die("profile %s points CCMORPH_SHIM_HOOKS at a missing or non-executable file: %s", a.profile, hooksPath)
 		}
@@ -863,6 +875,10 @@ func Main(argv []string) int {
 			fmt.Printf("EXIT=%v; %s\n", refusal, repair)
 			return 1
 		}
+		if a.budget != nil {
+			fmt.Printf("EXIT=%v\n", err)
+			return 1
+		}
 		die("%v", err)
 	}
 	return serve(a, rows, required, upstream, key, routeIdentity, upstreamProxy, shimBinary, extras, env, modelMap)
@@ -946,21 +962,16 @@ func ensureConfig(a *cliArgs, required, upstream, key, routeIdentity, cacheFile,
 
 func serve(a *cliArgs, rows []Row, required, upstream, key, routeIdentity, upstreamProxy, shimBinary string,
 	extras map[string]string, env map[string]string, modelMap map[string]any) int {
-	// A guarded launch cannot put its guard in a shim binary the profile picks:
-	// CCMORPH_SHIM_HOOKS names an executable whose admission decisions are not
-	// ccmorph's, so the budget knobs would silently mean nothing there. Refuse
-	// rather than let the opt-in lie (#1285) — the ordinary launch of the same
-	// profile keeps its hooks.
-	if a.auto && !a.printConfig && guardedLaunch() && strings.TrimSpace(extras["CCMORPH_SHIM_HOOKS"]) != "" {
-		fmt.Printf("EXIT=a guarded launch (CCMORPH_REMAINING_BUDGET_MICRO_USD) cannot run with the profile's own shim hooks; remove CCMORPH_SHIM_HOOKS from %s or start this session without the budget knobs\n", a.profile)
-		return 1
-	}
 	usable, native, recyclesIDs := usableNative(rows)
 	// A degraded --print-config (Main's GH-592 branch: the probe failed and
 	// stderr named it) prints even an empty classification. A reachable
 	// endpoint with nothing usable still refuses, --print-config or not, and
 	// so does every launch.
 	if len(usable) == 0 && !a.probeFailed {
+		if a.budget != nil {
+			fmt.Println("EXIT=no model has a known dialect; choose a model with declared endpoints or relaunch without the budget knobs")
+			return 1
+		}
 		if a.auto && required == "" {
 			fmt.Printf("EXIT=%s\n", util.NoModelReason(a.profile))
 			return 1
@@ -1006,7 +1017,17 @@ func serve(a *cliArgs, rows []Row, required, upstream, key, routeIdentity, upstr
 	os.Remove(conf)
 
 	syscall.Umask(0o077)
-	text := render(rows, key, port, upstream, authdir, upstreamProxy, shimBinary, environWith(extras), cloakNeverFn())
+	renderBase, renderProxy := upstream, upstreamProxy
+	if a.budget != nil {
+		renderBase, err = startPaidForwarder(upstream, upstreamProxy, key, env, a.budget)
+		if err != nil {
+			_ = os.RemoveAll(state)
+			fmt.Println("EXIT=cannot guard this translated endpoint; use a supported HTTP gateway or relaunch without the budget knobs")
+			return 1
+		}
+		renderProxy = ""
+	}
+	text := render(rows, key, port, renderBase, authdir, renderProxy, shimBinary, environWith(extras), cloakNeverFn())
 	if err := os.WriteFile(conf, []byte(text), 0o600); err != nil {
 		die("%v", err)
 	}
@@ -1063,6 +1084,9 @@ func serve(a *cliArgs, rows []Row, required, upstream, key, routeIdentity, upstr
 	// reads stdin, and it must not inherit (and thus hold open) the controlling
 	// terminal, which would steal keystrokes from Claude Code's TUI.
 	cmd := exec.Command(translator, "-config", conf)
+	if a.budget != nil {
+		cmd.Env = util.WithoutTicketBudget(os.Environ())
+	}
 	cmd.Stdout, cmd.Stderr = logfile, logfile
 	child, err := start(cmd)
 	if err != nil {
@@ -1126,16 +1150,9 @@ func serve(a *cliArgs, rows []Row, required, upstream, key, routeIdentity, upstr
 	launchShim(a, shimLaunch{
 		bin: shimBinary,
 		opts: shim.Options{Port: shimPort, Target: "http://127.0.0.1:" + strconv.Itoa(port),
-			PreserveIDs: !recyclesIDs, RandomDeviceID: randomDeviceID,
-			// Behind cliproxyapi its request-retry owns transport retries, and a
-			// second layer would multiply attempts (that comment's ordinary
-			// case). A guarded launch cannot let the translator retry behind
-			// the guard's back — each provider attempt must pass admission —
-			// so a guarded render sets request-retry to 0 and the shim owns
-			// the retries, reserving the allowance again per attempt (#1285).
-			RetryTransport: guardedLaunch()},
+			PreserveIDs: !recyclesIDs, RandomDeviceID: randomDeviceID, Guarded: a.budget != nil},
 		route: map[string]any{
-			"adapter": selfPath(), "adapter_args": []string{"adapter"},
+			"adapter": selfPath(), "adapter_args": []string{"adapter"}, "guarded": a.budget != nil,
 			"profile": a.profile, "config": conf, "port": port, "identity": routeIdentity, "upstream": upstream,
 			"models": modelNames(usable), "model_map": modelMap, "timeout": int(selectTimeout.Seconds()),
 			"key_sha256": hashHex(key)},

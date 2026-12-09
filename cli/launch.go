@@ -45,10 +45,11 @@ type launcher struct {
 	version    string
 	migrated   bool
 
-	adapterPID     int
-	sharedAdapter  *util.SharedAdapter
-	adapterProfile string
-	adapterPort    string
+	adapterPID         int
+	sharedAdapter      *util.SharedAdapter
+	guardedAdapterStop func()
+	adapterProfile     string
+	adapterPort        string
 	// ticket is the guarded launch's validated budget pair (issue #1285);
 	// nil marks an ordinary launch. A guarded launch gets a private adapter,
 	// never a shared one: the shared listener serves its profile unguarded,
@@ -106,12 +107,17 @@ func (l *launcher) launchMain(args []string) int {
 	// spend anything exists. The shim enforces the pair; the launcher only
 	// decides which paths a guarded launch may take (a private adapter, no
 	// shared bridge, no hop).
-	ticket, ticketErr := util.ParseTicketBudgetFromGetenv(os.Getenv)
+	ticket, ticketErr := util.ParseTicketBudget(os.LookupEnv)
 	if ticketErr != nil {
 		fmt.Fprintln(os.Stderr, "ccmorph: "+ticketErr.Error())
 		return 1
 	}
 	l.ticket = ticket
+	if ticket != nil {
+		// Only the private adapter child receives the checked pair.
+		os.Unsetenv(util.RemainingBudgetEnv)
+		os.Unsetenv(util.MaxAttemptBudgetEnv)
+	}
 	sigs := make(chan os.Signal, 4)
 	signal.Notify(sigs, syscall.SIGINT, syscall.SIGTERM, syscall.SIGHUP, syscall.SIGQUIT)
 	go l.signals(sigs)

@@ -405,6 +405,18 @@ class AdapterTest(unittest.TestCase):
         self.path_bin.mkdir()
         self.adapter_env = {"PATH": f"{self.path_bin}:{os.environ.get('PATH', '')}"}
 
+    def test_ticket_budget_rejects_empty_pair_before_profile_read(self):
+        lib = self.home / ".config/ccmorph/lib/ccmorph.sh"
+        marker = self.home / "profile-read"
+        lib.write_text(f"ccmorph() {{ touch '{marker}'; return 1; }}\n")
+        result = self.run_adapter("--auto", env={
+            "CCMORPH_REMAINING_BUDGET_MICRO_USD": "",
+            "CCMORPH_MAX_ATTEMPT_MICRO_USD": "",
+        })
+        assert result.returncode != 0, result
+        assert result.stdout.startswith("EXIT=") and "CCMORPH_REMAINING_BUDGET_MICRO_USD" in result.stdout
+        assert not marker.exists() and not PROBES
+
     def _install_fake_translator(self, source=None):
         target = self.path_bin / "cliproxyapi"
         if source is None:
