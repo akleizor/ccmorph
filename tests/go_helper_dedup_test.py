@@ -1256,3 +1256,86 @@ def test_a_planted_curl_exec_fails_the_guard_issue_1290(tmp_path, monkeypatch):
     monkeypatch.setattr(sys.modules[__name__], "ROOT", repo)
     with pytest.raises(AssertionError, match=r"util/reach\.go:3"):
         test_curl_is_execd_only_through_curl_cmd_issue_1290()
+
+
+# curl's proxy route has four sources -- the six environment variables, its
+# own config file, --proxy and the profile's via knob. netroute owns the
+# environment's answer (Exempt/Proxy), so no Go file outside it may spell
+# these names: an enumeration is a second resolver that cannot see the config
+# file, and a strict probe that trusts it hands the profile key to a proxy
+# which answers for the gateway. Every such file asks netroute or lets curl
+# route instead.
+#
+# The HTTPS pair alone is also how the launcher and the edge carry a session's
+# own upstream to a child, which is a different contract from a call's route,
+# so the three carriers may name it: util/edge.go reads the edge's loopback
+# proxy port, cli/agentproxy.go sets and restores the session env it hands a
+# child, and cli/run.go names the edge route's keys. Any other name in those
+# files, and every name in every other file, is refused.
+CURL_PROXY_ENV_NAMES = ("HTTP_PROXY", "http_proxy", "HTTPS_PROXY", "https_proxy",
+                        "ALL_PROXY", "all_proxy")
+CURL_PROXY_ENV_NAME = re.compile(r'[`"](' + "|".join(CURL_PROXY_ENV_NAMES) + r')[`"]')
+SESSION_ENV_CARRIERS = {"util/edge.go", "cli/agentproxy.go", "cli/run.go"}
+SESSION_ENV_NAMES = {"HTTPS_PROXY", "https_proxy"}
+
+
+def curl_proxy_env_mentions(text):
+    """[(name, line)] for curl proxy env names a Go file spells as string
+    literals, comments blanked. A sentence that mentions the name (a help
+    text) is not the name, and only the names themselves are read."""
+    if "PROXY" not in text and "proxy" not in text:
+        return []
+    code = GO_COMMENT.sub(lambda m: re.sub(r'[^\n]', ' ', m.group()), text)
+    return [(m.group(1), code.count("\n", 0, m.start()) + 1)
+            for m in CURL_PROXY_ENV_NAME.finditer(code)]
+
+
+def test_curl_proxy_env_names_live_only_in_netroute_issue_1293():
+    offenders = []
+    for path in go_sources():
+        rel = str(path.relative_to(ROOT))
+        if path.name.endswith("_test.go") or path.relative_to(ROOT).parts[0] == "netroute":
+            continue
+        mentioned = curl_proxy_env_mentions(path.read_text())
+        if rel in SESSION_ENV_CARRIERS:
+            mentioned = [(n, line) for n, line in mentioned if n not in SESSION_ENV_NAMES]
+        offenders += [f"{rel}:{line}: {name}" for name, line in mentioned]
+    assert not offenders, (
+        "curl proxy environment name outside netroute/ (#1293 -- netroute.Exempt "
+        "is the one resolver of the environment's route; a list here answers that "
+        "question a second time and misses curl's own config file): "
+        + "; ".join(offenders)
+        + " -- ask netroute, or let curl route, instead of naming these")
+
+
+@pytest.mark.parametrize("name", CURL_PROXY_ENV_NAMES)
+def test_a_planted_proxy_env_name_fails_the_guard_issue_1293(tmp_path, monkeypatch, name):
+    repo = checkout(tmp_path)
+    planted = repo / "util" / "reach.go"
+    planted.parent.mkdir(parents=True)
+    planted.write_text('package util\n\nimport "os"\n\nfunc f() string { return os.Getenv("' + name + '") }\n')
+    monkeypatch.setattr(sys.modules[__name__], "ROOT", repo)
+    with pytest.raises(AssertionError, match=rf"util/reach\.go:5: {name}"):
+        test_curl_proxy_env_names_live_only_in_netroute_issue_1293()
+
+
+def test_a_netroute_proxy_env_name_does_not_fail_the_guard_issue_1293(tmp_path, monkeypatch):
+    repo = checkout(tmp_path)
+    planted = repo / "netroute" / "route.go"
+    planted.parent.mkdir(parents=True)
+    planted.write_text('package netroute\n\nimport "os"\n\nfunc f() string { return os.Getenv("HTTP_PROXY") }\n')
+    monkeypatch.setattr(sys.modules[__name__], "ROOT", repo)
+    test_curl_proxy_env_names_live_only_in_netroute_issue_1293()
+
+
+def test_session_env_and_comment_names_do_not_fail_the_guard_issue_1293(tmp_path, monkeypatch):
+    repo = checkout(tmp_path)
+    comments = repo / "util" / "notes.go"
+    comments.parent.mkdir(parents=True, exist_ok=True)
+    comments.write_text('package util\n\n// HTTP_PROXY and all_proxy route a curl call; ask netroute.\nfunc note() string { return "export HTTPS_PROXY from your bridge" }\n')
+    carrier = repo / "util" / "edge.go"
+    carrier.write_text('package util\n\nimport "os"\n\nfunc p() string { return os.Getenv("HTTPS_PROXY") + os.Getenv("https_proxy") }\n')
+    fixture = repo / "util" / "reach_test.go"
+    fixture.write_text('package util\n\nimport "os"\n\nfunc g() string { return os.Getenv("ALL_PROXY") }\n')
+    monkeypatch.setattr(sys.modules[__name__], "ROOT", repo)
+    test_curl_proxy_env_names_live_only_in_netroute_issue_1293()

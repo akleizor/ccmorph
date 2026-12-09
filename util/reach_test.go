@@ -12,6 +12,7 @@ import (
 	"regexp"
 	"strconv"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"syscall"
 	"testing"
@@ -1690,7 +1691,7 @@ func TestReachProbesBypassAmbientProxyForLoopback(t *testing.T) {
 		}
 	})
 
-	t.Run("direct strict dial drops --proxytunnel while proxied keeps it", func(t *testing.T) {
+	t.Run("exempt strict dial drops --proxytunnel while proxied keeps it", func(t *testing.T) {
 		dir := reachCurl(t, "printf 'HTTP/1.1 200 OK\r\n\r\n'")
 		warmCurl(t, dir)
 		if v := ReachGatewayStatus("http://127.0.0.1:4100", "k", "", nil, nil); v != (GatewayVerdict{Code: 200}) {
@@ -1720,4 +1721,62 @@ func TestReachProbesBypassAmbientProxyForLoopback(t *testing.T) {
 			t.Fatalf("proxied strict probe must keep --proxytunnel:\n%s", b)
 		}
 	})
+
+	t.Run("a non-exempt direct strict dial always tunnels", func(t *testing.T) {
+		noProxy(t) // no variable names curl's proxy; curl's own config file can still carry one
+		dir := reachCurl(t, "printf 'HTTP/1.1 200 OK\r\n\r\n'")
+		warmCurl(t, dir)
+		if v := ReachGatewayStatus("http://gw.example.invalid", "k", "", nil, nil); v != (GatewayVerdict{Code: 200}) {
+			t.Fatalf("direct non-exempt strict status = %+v, want Code 200", v)
+		}
+		b, err := os.ReadFile(filepath.Join(dir, "request"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !argLineHas(string(b), "--proxytunnel") {
+			t.Fatalf("non-exempt strict probe must always emit --proxytunnel (a curl config-file proxy is invisible to argv):\n%s", b)
+		}
+	})
+}
+
+// TestReachStrictProbeTunnelsThroughCurlConfigProxy pins #1293: curl's own
+// config file is a fourth proxy source the strict probe cannot enumerate. With
+// via empty and every proxy variable empty, a proxy declared only in
+// $CURL_HOME/.curlrc must still get --proxytunnel: the counting proxy then
+// sees a CONNECT, never the forwarded absolute-form GET that would carry the
+// profile key to it (#1229). Before the fix the tunnel decision read only the
+// six variables, so the proxy answered for the gateway.
+func TestReachStrictProbeTunnelsThroughCurlConfigProxy(t *testing.T) {
+	if _, err := exec.LookPath("curl"); err != nil {
+		t.Skip("no curl on PATH")
+	}
+	var mu sync.Mutex
+	var seen []string
+	proxy := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		seen = append(seen, r.Method+" "+r.RequestURI)
+		mu.Unlock()
+		w.WriteHeader(http.StatusBadGateway)
+	}))
+	defer proxy.Close()
+
+	noProxy(t)
+	t.Setenv("NO_PROXY", "")
+	t.Setenv("no_proxy", "")
+	curlHome := t.TempDir()
+	if err := os.WriteFile(filepath.Join(curlHome, ".curlrc"),
+		[]byte("proxy = \""+proxy.URL+"\"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("CURL_HOME", curlHome)
+	t.Setenv("CCMORPH_REACH_BOUND", "5")
+
+	ReachGatewayStatus("http://gw.example.invalid", "profile-canary-key", "", nil, nil)
+
+	mu.Lock()
+	got := strings.Join(seen, "\n")
+	mu.Unlock()
+	if !strings.Contains(got, "CONNECT ") {
+		t.Fatalf("strict probe under a curl-config-only proxy did not tunnel (proxy saw %q); a forwarded request would hand it the profile key (#1293)", got)
+	}
 }

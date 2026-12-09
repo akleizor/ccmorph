@@ -419,7 +419,11 @@ func reachRoute(base, key, via string, strip []string, progress func(), now func
 	// curl is stopped with a twentieth of the bound to spare, so the probe has
 	// returned, curl reaped, within the bound: never later than doctor's own
 	// request, in one dial or two.
-	tunnel := strict && (viaProxy || (!exempt && hasEnvProxy(env)))
+	// A strict non-exempt dial always tunnels; an exempt one never does (curl
+	// already gets noproxy = "*"). Curl's own config file is a proxy source no
+	// enumeration here can see (#1293), and curl ignores --proxytunnel on a
+	// direct dial, so the fail-safe direction costs nothing.
+	tunnel := strict && !exempt
 	p := reachProbe{listing: listing, config: config, base: base, via: viaProxy, tunnel: tunnel, env: env, strict: strict,
 		start: start, stopAt: start.Add(bound - bound/20), bound: bound, now: now}
 	r, code, again := reachDial(p, min(bound, 2*time.Second), bound, false, progress)
@@ -428,28 +432,6 @@ func reachRoute(base, key, via string, strip []string, progress func(), now func
 	}
 	r, code, _ = reachDial(p, again, again, true, progress)
 	return r, code
-}
-
-var proxyEnvKeys = []string{"HTTP_PROXY", "http_proxy", "HTTPS_PROXY", "https_proxy", "ALL_PROXY", "all_proxy"}
-
-// hasEnvProxy reports whether any curl proxy variable is non-empty in env
-// (or the current process environment when env is nil).
-func hasEnvProxy(env []string) bool {
-	if env == nil {
-		for _, k := range proxyEnvKeys {
-			if os.Getenv(k) != "" {
-				return true
-			}
-		}
-		return false
-	}
-	for _, kv := range env {
-		k, v, ok := strings.Cut(kv, "=")
-		if ok && v != "" && slices.Contains(proxyEnvKeys, k) {
-			return true
-		}
-	}
-	return false
 }
 
 // reachDial asks the gateway once, curl's connect bound and total window as
@@ -472,9 +454,10 @@ func reachDial(p reachProbe, connect, window time.Duration, retryAfter bool, pro
 		"--connect-timeout", seconds(connect), "--max-time", seconds(window)}
 	config := p.config
 	if p.strict {
-		// Forwarded HTTP responses do not identify their sender. Require a
-		// tunnel when a proxy may be in play so a proxy's refusal cannot look
-		// like a destination response; a direct dial drops --proxytunnel (#1290).
+		// Forwarded HTTP responses do not identify their sender. A strict
+		// non-exempt dial always tunnels — curl ignores --proxytunnel on a
+		// direct dial — so a proxy's refusal cannot look like a destination
+		// response whichever of curl's sources named the proxy (#1229, #1293).
 		if p.tunnel {
 			args = append(args, "--proxytunnel")
 		}
