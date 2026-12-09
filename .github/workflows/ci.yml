@@ -121,8 +121,12 @@ jobs:
           if [ "${{ steps.archlint.outputs.cache-hit }}" != "true" ]; then
             go install "github.com/fe3dback/go-arch-lint@$GO_ARCH_LINT_VERSION"
           fi
-          make boundaries GO_ARCH_LINT_CMD="$HOME/go/bin/go-arch-lint"
-          make test-go-vet
+          d=$(mktemp -d); trap 'rm -rf "$d"' EXIT
+          ( make boundaries GO_ARCH_LINT_CMD="$HOME/go/bin/go-arch-lint" >"$d/b.log" 2>&1; printf '%s\n' "$?" >"$d/b.rc" ) & p1=$!
+          ( make test-go-vet >"$d/v.log" 2>&1; printf '%s\n' "$?" >"$d/v.rc" ) & p2=$!
+          wait "$p1" || :; wait "$p2" || :
+          cat "$d/b.log" "$d/v.log"
+          [ "$(cat "$d/b.rc")" = 0 ] && [ "$(cat "$d/v.rc")" = 0 ]
 
   build-core-linux:
     name: build-core (ubuntu-24.04)
@@ -169,7 +173,7 @@ jobs:
       matrix:
         os: [ubuntu-24.04, macos-latest]
         variant: [default, umask, proxy, session, tier]
-        shard: ["1/3", "2/3", "3/3"]
+        shard: ["1/4", "2/4", "3/4", "4/4"]
     runs-on: ${{ matrix.os }}
     # A healthy run takes under a minute. Without a cap, one hung test holds the
     # runner for GitHub's 6-hour default and its log stays unreadable until then.
@@ -221,7 +225,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        suite: [launch-1, launch-2, install-1, install-2, configure]
+        suite: [launch-1, launch-2, install-1, install-2, install-3, configure]
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     steps:
@@ -261,8 +265,9 @@ jobs:
           case "${{ matrix.suite }}" in
             launch-1)  CCMORPH_TEST_GROUP=0/2 CCMORPH_TEST_JOBS=8 zsh tests/ccmorph_test.zsh ;;
             launch-2)  CCMORPH_TEST_GROUP=1/2 CCMORPH_TEST_JOBS=8 zsh tests/ccmorph_test.zsh ;;
-            install-1) CCMORPH_INSTALL_GROUP=1/2 CCMORPH_INSTALL_JOBS=8 zsh tests/install_test.zsh ;;
-            install-2) CCMORPH_INSTALL_GROUP=2/2 CCMORPH_INSTALL_JOBS=8 zsh tests/install_test.zsh ;;
+            install-1) CCMORPH_INSTALL_GROUP=1/3 CCMORPH_INSTALL_JOBS=8 zsh tests/install_test.zsh ;;
+            install-2) CCMORPH_INSTALL_GROUP=2/3 CCMORPH_INSTALL_JOBS=8 zsh tests/install_test.zsh ;;
+            install-3) CCMORPH_INSTALL_GROUP=3/3 CCMORPH_INSTALL_JOBS=8 zsh tests/install_test.zsh ;;
             configure) zsh tests/cli_configure_test.zsh ;;
           esac
 
@@ -272,7 +277,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        suite: [launch-1, launch-2, install-1, install-2, configure]
+        suite: [launch-1, launch-2, install-1, install-2, install-3, configure]
     runs-on: macos-latest
     timeout-minutes: 30
     steps:
@@ -295,8 +300,9 @@ jobs:
           case "${{ matrix.suite }}" in
             launch-1)  CCMORPH_TEST_GROUP=0/2 CCMORPH_TEST_JOBS=8 zsh tests/ccmorph_test.zsh ;;
             launch-2)  CCMORPH_TEST_GROUP=1/2 CCMORPH_TEST_JOBS=8 zsh tests/ccmorph_test.zsh ;;
-            install-1) CCMORPH_INSTALL_GROUP=1/2 CCMORPH_INSTALL_JOBS=8 zsh tests/install_test.zsh ;;
-            install-2) CCMORPH_INSTALL_GROUP=2/2 CCMORPH_INSTALL_JOBS=8 zsh tests/install_test.zsh ;;
+            install-1) CCMORPH_INSTALL_GROUP=1/3 CCMORPH_INSTALL_JOBS=8 zsh tests/install_test.zsh ;;
+            install-2) CCMORPH_INSTALL_GROUP=2/3 CCMORPH_INSTALL_JOBS=8 zsh tests/install_test.zsh ;;
+            install-3) CCMORPH_INSTALL_GROUP=3/3 CCMORPH_INSTALL_JOBS=8 zsh tests/install_test.zsh ;;
             configure) zsh tests/cli_configure_test.zsh ;;
           esac
 
@@ -350,12 +356,12 @@ jobs:
             $(python scripts/ci/shard-tests ${{ matrix.shard }} 6)
 
   test-python-macos:
-    name: test-python (macos-latest, ${{ matrix.shard }}/4)
+    name: test-python (macos-latest, ${{ matrix.shard }}/6)
     needs: build-core-macos
     strategy:
       fail-fast: false
       matrix:
-        shard: [1, 2, 3, 4]
+        shard: [1, 2, 3, 4, 5, 6]
     runs-on: macos-latest
     timeout-minutes: 30
     steps:
@@ -375,14 +381,14 @@ jobs:
           name: ccmorph-core-macos-latest
           path: libexec
       - run: chmod +x libexec/ccmorph-core
-      - name: python suite, shard ${{ matrix.shard }} of 4
+      - name: python suite, shard ${{ matrix.shard }} of 6
         run: |
           python -m pip install -q -r scripts/ci/requirements-test.txt
           CCMORPH_LIB_DIR="$PWD/lib" python -m pytest -n 6 --dist worksteal -v --durations=10 \
-            $(python scripts/ci/shard-tests ${{ matrix.shard }} 4)
+            $(python scripts/ci/shard-tests ${{ matrix.shard }} 6)
 
   python-floor:
-    name: python-floor (${{ matrix.python }}, ${{ matrix.shard }}/6)
+    name: python-floor (${{ matrix.python }}, ${{ matrix.shard }}/8)
     needs: build-core-linux
     timeout-minutes: 20
     # The floor is 3.8, and only the Remote Control launcher (addons/remote-control) and
@@ -393,7 +399,7 @@ jobs:
       fail-fast: false
       matrix:
         python: ["3.8", "3.12", "3.13"]
-        shard: [1, 2, 3, 4, 5, 6]
+        shard: [1, 2, 3, 4, 5, 6, 7, 8]
     # 24.04, not latest: setup-python has no 3.8 build for 26.04, and 3.8 is
     # the floor this job exists to prove. The floor is the Python version, not
     # the image it is proven on.
@@ -437,7 +443,7 @@ jobs:
           python -m py_compile $(git ls-files 'addons/remote-control/*.py') \
             addons/remote-control/ccmorph-rc addons/remote-control/ccmorph-rc-hosts
           CCMORPH_LIB_DIR="$PWD/lib" python -m pytest -n 8 --dist worksteal -q \
-            $(python scripts/ci/shard-tests ${{ matrix.shard }} 6)
+            $(python scripts/ci/shard-tests ${{ matrix.shard }} 8)
 
   install-check:
     timeout-minutes: 20

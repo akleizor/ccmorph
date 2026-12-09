@@ -57,48 +57,62 @@ def main() -> int:
     binflags = [f"-test.{f.lstrip('-')}" for f in flags]
 
     with tempfile.TemporaryDirectory(prefix="ccmorph-gotest.") as tmp:
-        # Compile the sharded test binaries in parallel.
-        with ThreadPoolExecutor(max_workers=len(SHARDED_PKGS)) as pool:
+        # Compile the sharded test binaries in parallel (and overlap `go list` on shard 1).
+        with ThreadPoolExecutor(max_workers=len(SHARDED_PKGS) + 1) as pool:
             compiles = {
                 pkg: pool.submit(_run, ["go", "test", "-c", f"./{pkg}", "-o", os.path.join(tmp, f"{pkg}.test")], root)
                 for pkg in SHARDED_PKGS
             }
+            list_fut = pool.submit(_run, ["go", "list", "./..."], root) if job_idx == 0 else None
             for pkg, fut in compiles.items():
                 rc, out = fut.result()
                 if rc != 0:
                     sys.stdout.write(out)
                     return rc
-
-        all_pkgs = subprocess.check_output(["go", "list", "./..."], cwd=root, text=True).splitlines()
-        suffixes = tuple(f"/{pkg}" for pkg in SHARDED_PKGS)
-        other_pkgs = [p for p in all_pkgs if not p.endswith(suffixes)]
+            other_pkgs: list[str] = []
+            if list_fut is not None:
+                rc, out = list_fut.result()
+                if rc != 0:
+                    sys.stdout.write(out)
+                    return rc
+                suffixes = tuple(f"/{pkg}" for pkg in SHARDED_PKGS)
+                other_pkgs = [p for p in out.splitlines() if p and not p.endswith(suffixes)]
 
         jobs: list[tuple[str, list[str], str]] = []
-        if job_idx == 0:
+        if job_idx == 0 and other_pkgs:
             jobs.append(("== other packages", ["go", "test", *flags, *other_pkgs], root))
 
         total_buckets = shards * job_total
-        for pkg in SHARDED_PKGS:
-            binary = os.path.join(tmp, f"{pkg}.test")
-            pkg_dir = os.path.join(root, pkg)
-            tests = [
-                line.strip()
-                for line in subprocess.check_output([binary, "-test.list", "^Test"], cwd=pkg_dir, text=True).splitlines()
-                if line.strip().startswith("Test")
-            ]
-            if not tests:
-                print(f"{pkg} lists no tests: the shard deal would run nothing", file=sys.stderr)
-                return 1
-            for i in range(shards):
-                bucket = job_idx * shards + i
-                owned = [t for idx, t in enumerate(tests) if idx % total_buckets == bucket]
-                if owned:
-                    regex = "^(" + "|".join(owned) + ")$"
-                    jobs.append((
-                        f"== {pkg} shard {bucket + 1}/{total_buckets}",
-                        [binary, "-test.timeout=10m", *binflags, "-test.run", regex],
-                        pkg_dir,
-                    ))
+        with ThreadPoolExecutor(max_workers=len(SHARDED_PKGS)) as pool:
+            listed = {
+                pkg: pool.submit(
+                    _run,
+                    [os.path.join(tmp, f"{pkg}.test"), "-test.list", "^Test"],
+                    os.path.join(root, pkg),
+                )
+                for pkg in SHARDED_PKGS
+            }
+            for pkg in SHARDED_PKGS:
+                binary = os.path.join(tmp, f"{pkg}.test")
+                pkg_dir = os.path.join(root, pkg)
+                rc, out = listed[pkg].result()
+                if rc != 0:
+                    sys.stdout.write(out)
+                    return rc
+                tests = [line.strip() for line in out.splitlines() if line.strip().startswith("Test")]
+                if not tests:
+                    print(f"{pkg} lists no tests: the shard deal would run nothing", file=sys.stderr)
+                    return 1
+                for i in range(shards):
+                    bucket = job_idx * shards + i
+                    owned = [t for idx, t in enumerate(tests) if idx % total_buckets == bucket]
+                    if owned:
+                        regex = "^(" + "|".join(owned) + ")$"
+                        jobs.append((
+                            f"== {pkg} shard {bucket + 1}/{total_buckets}",
+                            [binary, "-test.timeout=10m", *binflags, "-test.run", regex],
+                            pkg_dir,
+                        ))
 
         rc = 0
         with ThreadPoolExecutor(max_workers=len(jobs)) as pool:
