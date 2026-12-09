@@ -1729,7 +1729,15 @@ func (l *launcher) nestedEdgeEnv(keys ...string) []string {
 // providerStartRefusal is why a profile's bridge cannot start at all, in the
 // words its own launch would say; "" when the prerequisites are there. hop asks
 // before it ends the session it runs in (#286).
-func (l *launcher) providerStartRefusal(name string) string { return bridgeRefusal(l.dir, name) }
+func (l *launcher) providerStartRefusal(name string) string {
+	if l.ticket != nil {
+		// The bridge is shared by every session of the profile and is not
+		// guarded by this launch's knobs; joining it would silently drop the
+		// opt-in, so a guarded launch refuses instead (#1285).
+		return "a guarded launch (CCMORPH_REMAINING_BUDGET_MICRO_USD) cannot run on a shared provider bridge: the bridge is not guarded; start this session without the budget knobs"
+	}
+	return bridgeRefusal(l.dir, name)
+}
 
 func bridgeRefusal(dir, name string) string {
 	// An agy route is served by the core's own adapter and keeps its sign-in
@@ -1980,6 +1988,25 @@ func (l *launcher) adapterStart(name, model string) bool {
 	if fi, err := os.Stat(bin); err != nil || fi.Mode().Perm()&0o111 == 0 {
 		l.err("profile '" + name + "' needs an adapter but " + bin + " is not executable")
 		return false
+	}
+	if l.ticket != nil {
+		// A guarded launch (issue #1285) gets its own adapter, tailed to this
+		// process and registered nowhere: a shared listener serves its profile
+		// without a guard, and two guarded launches of one profile cannot
+		// share one allowance or one listener. The knobs travel to it in the
+		// inherited environment, where its shim parses them.
+		pid, port, refused, gerr := util.GuardedAdapter(bin, name, model,
+			filepath.Join(l.dir, "run", "guarded-adapter.log"), os.Stderr)
+		if gerr != nil {
+			if refused != "" {
+				// The adapter's own refusal is the whole message (#374),
+				// same contract as the shared path.
+				fmt.Fprintln(os.Stderr, refused)
+			}
+			return false
+		}
+		l.adapterPID, l.adapterPort, l.adapterProfile = pid, port, name
+		return true
 	}
 	// The adapter is shared by every session of this profile and model: joined
 	// when one runs, started when none does, and held until adapterStop.

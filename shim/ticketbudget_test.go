@@ -245,9 +245,9 @@ func TestTicketBudgetParallelSendsShareOneReservation(t *testing.T) {
 
 func TestTicketBudgetRetryLoopReservesEveryAttempt(t *testing.T) {
 	for _, tc := range []struct {
-		name      string
-		remaining int64
-		wantCalls int
+		name       string
+		remaining  int64
+		wantCalls  int
 		wantStatus int
 	}{{
 		// Three attempts fit, so all three transport-retry attempts go out and

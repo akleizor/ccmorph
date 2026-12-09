@@ -45,10 +45,15 @@ type launcher struct {
 	version    string
 	migrated   bool
 
-	adapterPID              int
-	sharedAdapter           *util.SharedAdapter
-	adapterProfile          string
-	adapterPort             string
+	adapterPID     int
+	sharedAdapter  *util.SharedAdapter
+	adapterProfile string
+	adapterPort    string
+	// ticket is the guarded launch's validated budget pair (issue #1285);
+	// nil marks an ordinary launch. A guarded launch gets a private adapter,
+	// never a shared one: the shared listener serves its profile unguarded,
+	// and its allowance belongs to whoever started it.
+	ticket                  *util.TicketBudget
 	providerPID, providerTD string
 	providerAuth            string
 	providerHolder          string
@@ -96,6 +101,17 @@ func Main(args []string) int {
 }
 
 func (l *launcher) launchMain(args []string) int {
+	// The caller's ticket-budget knobs (issue #1285). An unusable pair stops
+	// the launch here — before any stage, adapter, bridge or child that could
+	// spend anything exists. The shim enforces the pair; the launcher only
+	// decides which paths a guarded launch may take (a private adapter, no
+	// shared bridge, no hop).
+	ticket, ticketErr := util.ParseTicketBudgetFromGetenv(os.Getenv)
+	if ticketErr != nil {
+		fmt.Fprintln(os.Stderr, "ccmorph: "+ticketErr.Error())
+		return 1
+	}
+	l.ticket = ticket
 	sigs := make(chan os.Signal, 4)
 	signal.Notify(sigs, syscall.SIGINT, syscall.SIGTERM, syscall.SIGHUP, syscall.SIGQUIT)
 	go l.signals(sigs)
@@ -134,6 +150,15 @@ func (l *launcher) launchMain(args []string) int {
 				fmt.Fprintf(os.Stderr, "  Resume it there: ccmorph run %s --resume %s\n", from, relaySession)
 			}
 			return rc
+		}
+		if l.ticket != nil {
+			// A hop moves the conversation to another profile's route, which
+			// this launch's allowance does not guard and its remaining total
+			// does not describe: refuse rather than let the hop end the guard
+			// (#1285). The conversation is intact on the profile it ran on.
+			l.err("a guarded launch cannot hop to another profile. End this session, then run the target profile with its own " +
+				util.RemainingBudgetEnv + " and " + util.MaxAttemptBudgetEnv + ".")
+			return 1
 		}
 		from, relaySession = l.launched, next.session
 		args, profileName, interactive, native = next.args, next.profile, false, true

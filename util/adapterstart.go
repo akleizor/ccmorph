@@ -5,6 +5,7 @@ import (
 	"io"
 	"os"
 	"os/exec"
+	"strconv"
 	"strings"
 	"syscall"
 	"time"
@@ -59,6 +60,86 @@ func adapterStart(args []string, _ io.Reader, out, errw io.Writer) int {
 	}
 	core, profile, model, parent, logPath := args[0], args[1], args[2], args[3], args[4]
 	return spawnAdapter(core, profile, model, []string{"--parent-pid", parent}, false, logPath, out, errw)
+}
+
+// GuardedAdapter starts the one adapter a guarded launch (issue #1285) may
+// use: a private one, tailed to this process — the launcher, which lives as
+// long as the session — and registered nowhere, so no other session can find
+// it or join it. A shared adapter serves its profile without a guard, and its
+// allowance belongs to whoever started it; a guarded session that joined one
+// would silently have none. The child inherits this environment, so the
+// budget knobs reach its shim, which runs the guard. pid and port are the
+// ready adapter's; refused is the adapter's own refusal line, verbatim, when
+// it refused — the whole message, to be passed through untouched (#374).
+// A profile that would serve natively (no shim in front of the provider) is
+// refused too: a native fast path is the bypass the guard cannot police.
+func GuardedAdapter(core, profile, model, logPath string, errw io.Writer) (pid int, port string, refused string, err error) {
+	bare := modelid.TrimWindowMarker(model)
+	argv := []string{"adapter", profile, "--auto", "--parent-pid", strconv.Itoa(os.Getpid())}
+	if bare != "" {
+		argv = append(argv, "--model", bare)
+	}
+	logf, lerr := os.OpenFile(logPath, os.O_WRONLY|os.O_APPEND|os.O_CREATE, 0o600)
+	if lerr != nil {
+		logf, _ = os.OpenFile(os.DevNull, os.O_WRONLY, 0)
+	}
+	defer logf.Close()
+	ready, cerr := os.CreateTemp(os.Getenv("TMPDIR"), "ccmorph-adapter-ready.")
+	if cerr != nil {
+		return 0, "", "", cerr
+	}
+	defer os.Remove(ready.Name())
+	defer ready.Close()
+	cmd := exec.Command(core, argv...)
+	devnull, _ := os.Open(os.DevNull)
+	defer devnull.Close()
+	cmd.Stdin, cmd.Stdout, cmd.Stderr = devnull, ready, logf
+	if serr := cmd.Start(); serr != nil {
+		return 0, "", "", serr
+	}
+	died := make(chan struct{})
+	go func() { _ = cmd.Wait(); close(died) }()
+	firstLine := func() string {
+		b, _ := os.ReadFile(ready.Name())
+		line, _, _ := strings.Cut(string(b), "\n")
+		return line
+	}
+	guardRefused := "a guarded launch cannot serve this profile natively: a native route bypasses the shim that enforces the budget knobs; start this session without them"
+	fail := func(msg string) (int, string, string, error) {
+		_ = syscall.Kill(cmd.Process.Pid, syscall.SIGTERM)
+		fmt.Fprintln(errw, "ccmorph: "+msg)
+		return 0, "", "", fmt.Errorf("%s", msg)
+	}
+	start := adapterNow()
+	tick, stopTick := adapterTicker()
+	defer stopTick()
+	for {
+		line := firstLine()
+		switch {
+		case strings.HasPrefix(line, "PORT="):
+			return cmd.Process.Pid, strings.TrimPrefix(line, "PORT="), "", nil
+		case line == "NATIVE=1":
+			return fail(guardRefused)
+		case strings.HasPrefix(line, "EXIT="):
+			_ = syscall.Kill(cmd.Process.Pid, syscall.SIGTERM)
+			return 0, "", strings.TrimPrefix(line, "EXIT="), fmt.Errorf("adapter refused")
+		}
+		select {
+		case <-died:
+			if line = firstLine(); strings.HasPrefix(line, "PORT=") {
+				return cmd.Process.Pid, strings.TrimPrefix(line, "PORT="), "", nil
+			} else if line == "NATIVE=1" {
+				return fail(guardRefused)
+			} else if strings.HasPrefix(line, "EXIT=") {
+				return 0, "", strings.TrimPrefix(line, "EXIT="), fmt.Errorf("adapter refused")
+			}
+			return fail(fmt.Sprintf("'%s': adapter exited before readiness; session not started.", profile))
+		case <-tick:
+		}
+		if adapterNow().Sub(start) >= adapterReadyLimit() {
+			return fail(fmt.Sprintf("'%s': adapter timed out; session not started.", profile))
+		}
+	}
 }
 
 // spawnAdapter starts `<core> adapter <profile> --auto [--model m] <lifetime>`
