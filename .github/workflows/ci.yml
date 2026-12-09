@@ -29,7 +29,7 @@ concurrency:
 jobs:
   syntax:
     timeout-minutes: 20  # a hung step (an apt mirror, 2026-11-23) fails inside merge-gate's 30 minutes, not at GitHub's 6 h (#827)
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
         with:
@@ -44,7 +44,21 @@ jobs:
             head="${{ github.sha }}"
           fi
           python3 scripts/ci/test-name-guard "$base" "$head"
-      - run: sudo apt-get -o Acquire::Retries=3 -o Acquire::http::Timeout=30 update && sudo apt-get install -y zsh
+      - name: cache zsh debs
+        uses: actions/cache@v4
+        with:
+          path: /tmp/zsh-debs
+          key: ubuntu24-zsh-debs-v1
+      - name: install zsh
+        run: |
+          if ls /tmp/zsh-debs/*.deb >/dev/null 2>&1; then
+            sudo dpkg -i /tmp/zsh-debs/*.deb >/dev/null
+          else
+            sudo apt-get -o Acquire::Retries=3 -o Acquire::http::Timeout=30 -o Dir::Etc::sourcelist="sources.list.d/ubuntu.sources" -o Dir::Etc::sourceparts="-" update
+            mkdir -p /tmp/zsh-debs
+            sudo apt-get install -y --download-only --no-install-recommends -o Dir::Cache::archives=/tmp/zsh-debs zsh
+            sudo dpkg -i /tmp/zsh-debs/*.deb >/dev/null
+          fi
       - name: parse install.sh as POSIX sh
         # The installer must never need zsh: sh -n is its only syntax gate, and
         # the install-check job below runs it with no zsh on the machine.
@@ -73,6 +87,42 @@ jobs:
             || { echo "install.sh: shebang must be '#!/bin/sh'"; exit 1; }
           test "$(readlink bin/ccmorph)" = ../libexec/ccmorph-core
 
+  go-lint:
+    timeout-minutes: 20
+    runs-on: ubuntu-24.04
+    env:
+      GO_ARCH_LINT_VERSION: v1.19.3
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+      - name: every Go file is gofmt-clean
+        # gofmt is the standard formatter, so its verdict is what every Go editor
+        # shows; CI built and tested every package but ran no formatter, and drift
+        # landed silently (#420). Fail before the build, naming the files and diff.
+        run: |
+          unformatted=$(gofmt -l .)
+          if [ -n "$unformatted" ]; then
+            echo "these files are not gofmt-clean:"
+            printf '%s\n' "$unformatted"
+            printf '%s\n' "$unformatted" | xargs gofmt -d
+            exit 1
+          fi
+      - name: cache the go-arch-lint binary
+        id: archlint
+        uses: actions/cache@v4
+        with:
+          path: ~/go/bin
+          key: go-arch-lint-${{ runner.os }}-${{ runner.arch }}-${{ env.GO_ARCH_LINT_VERSION }}
+      - name: import boundaries (.go-arch-lint.yml) and go vet
+        run: |
+          if [ "${{ steps.archlint.outputs.cache-hit }}" != "true" ]; then
+            go install "github.com/fe3dback/go-arch-lint@$GO_ARCH_LINT_VERSION"
+          fi
+          make boundaries GO_ARCH_LINT_CMD="$HOME/go/bin/go-arch-lint"
+          make test-go-vet
+
   # Go: every env variant of `make test-go` is its own job (they were five serial passes of
   # one job, 445 s), so a PR waits for the slowest pass, not their sum. Both libcs and macOS:
   # glibc/musl differences are real for zsh globbing and coreutils flags, and macOS is where
@@ -87,62 +137,44 @@ jobs:
         os: [ubuntu-24.04, macos-latest]
         variant: [default, umask, proxy, session, tier]
     runs-on: ${{ matrix.os }}
-    # A healthy run takes about a minute. Without a cap, one hung test holds the
+    # A healthy run takes under a minute. Without a cap, one hung test holds the
     # runner for GitHub's 6-hour default and its log stays unreadable until then.
     timeout-minutes: 30
     env:
-      GO_ARCH_LINT_VERSION: v1.19.3
+      CCMORPH_GO_SHARDS: "6"
     steps:
       - uses: actions/checkout@v4
         with:
           # Some tests read tags and history; the default is one commit and none.
           fetch-depth: 0
+      - name: cache zsh debs
+        if: runner.os == 'Linux'
+        uses: actions/cache@v4
+        with:
+          path: /tmp/zsh-debs
+          key: ubuntu24-zsh-debs-v1
       - name: install zsh
         run: |
           if [ "$RUNNER_OS" = "Linux" ]; then
-            sudo apt-get -o Acquire::Retries=3 -o Acquire::http::Timeout=30 update && sudo apt-get install -y --no-install-recommends zsh
+            if ls /tmp/zsh-debs/*.deb >/dev/null 2>&1; then
+              sudo dpkg -i /tmp/zsh-debs/*.deb >/dev/null
+            else
+              sudo apt-get -o Acquire::Retries=3 -o Acquire::http::Timeout=30 -o Dir::Etc::sourcelist="sources.list.d/ubuntu.sources" -o Dir::Etc::sourceparts="-" update
+              mkdir -p /tmp/zsh-debs
+              sudo apt-get install -y --download-only --no-install-recommends -o Dir::Cache::archives=/tmp/zsh-debs zsh
+              sudo dpkg -i /tmp/zsh-debs/*.deb >/dev/null
+            fi
           fi
           zsh --version
       - uses: actions/setup-go@v5
         with:
           go-version-file: go.mod
-      - name: every Go file is gofmt-clean
-        if: matrix.variant == 'default'
-        # gofmt is the standard formatter, so its verdict is what every Go editor
-        # shows; CI built and tested every package but ran no formatter, and drift
-        # landed silently (#420). Fail before the build, naming the files and diff.
-        run: |
-          unformatted=$(gofmt -l .)
-          if [ -n "$unformatted" ]; then
-            echo "these files are not gofmt-clean:"
-            printf '%s\n' "$unformatted"
-            printf '%s\n' "$unformatted" | xargs gofmt -d
-            exit 1
-          fi
-      - name: cache the go-arch-lint binary
-        if: runner.os == 'Linux' && matrix.variant == 'default'
-        id: archlint
-        uses: actions/cache@v4
-        with:
-          path: ~/go/bin
-          key: go-arch-lint-${{ runner.os }}-${{ runner.arch }}-${{ env.GO_ARCH_LINT_VERSION }}
-      - name: import boundaries (.go-arch-lint.yml)
-        if: runner.os == 'Linux' && matrix.variant == 'default'
-        # Installed once and cached, so a warm run only runs the check (3 s, not 42 s).
-        run: |
-          if [ "${{ steps.archlint.outputs.cache-hit }}" != "true" ]; then
-            go install "github.com/fe3dback/go-arch-lint@$GO_ARCH_LINT_VERSION"
-          fi
-          make boundaries GO_ARCH_LINT_CMD="$HOME/go/bin/go-arch-lint"
-      - name: go vet and test (the Makefile's own Go targets, never a copy of them)
+      - name: go test (the Makefile's own Go targets, never a copy of them)
         run: |
           # A second filesystem for the cross-volume merge test; Linux has /dev/shm.
           if [ "$RUNNER_OS" = "macOS" ]; then
             hdiutil create -size 32m -fs HFS+ -volname ccmsecond -attach "$RUNNER_TEMP/second.dmg"
             export CCMORPH_TEST_SECOND_FS=/Volumes/ccmsecond
-          fi
-          if [ "${{ matrix.variant }}" = "default" ]; then
-            make test-go-vet
           fi
           make test-go-${{ matrix.variant }}
 
@@ -163,10 +195,23 @@ jobs:
           # a dist tarball, so the checkout must carry tags; the default is one
           # commit and none.
           fetch-depth: 0
+      - name: cache zsh debs
+        if: runner.os == 'Linux'
+        uses: actions/cache@v4
+        with:
+          path: /tmp/zsh-debs
+          key: ubuntu24-zsh-debs-v1
       - name: install zsh
         run: |
           if [ "$RUNNER_OS" = "Linux" ]; then
-            sudo apt-get -o Acquire::Retries=3 -o Acquire::http::Timeout=30 update && sudo apt-get install -y --no-install-recommends zsh
+            if ls /tmp/zsh-debs/*.deb >/dev/null 2>&1; then
+              sudo dpkg -i /tmp/zsh-debs/*.deb >/dev/null
+            else
+              sudo apt-get -o Acquire::Retries=3 -o Acquire::http::Timeout=30 -o Dir::Etc::sourcelist="sources.list.d/ubuntu.sources" -o Dir::Etc::sourceparts="-" update
+              mkdir -p /tmp/zsh-debs
+              sudo apt-get install -y --download-only --no-install-recommends -o Dir::Cache::archives=/tmp/zsh-debs zsh
+              sudo dpkg -i /tmp/zsh-debs/*.deb >/dev/null
+            fi
           fi
           zsh --version
       - uses: actions/setup-go@v5
@@ -181,29 +226,51 @@ jobs:
         run: |
           case "${{ matrix.suite }}" in
             launch)    zsh tests/ccmorph_test.zsh ;;
-            install)   zsh tests/install_test.zsh ;;
+            install)   CCMORPH_INSTALL_JOBS=12 zsh tests/install_test.zsh ;;
             configure) zsh tests/cli_configure_test.zsh ;;
           esac
 
-  # pytest's files are dealt over 4 shards by size (scripts/ci/shard-tests) and each shard runs
+  # pytest's files are dealt over shards by size (scripts/ci/shard-tests) and each shard runs
   # them on every core: conftest.py turns on `-n auto --dist worksteal` when xdist is installed.
   test-python:
-    name: test-python (${{ matrix.os }}, ${{ matrix.shard }}/4)
+    name: test-python (${{ matrix.os }}, ${{ matrix.shard }}/${{ matrix.total }})
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-24.04, macos-latest]
-        shard: [1, 2, 3, 4]
+        include:
+          - { os: ubuntu-24.04, shard: 1, total: 6 }
+          - { os: ubuntu-24.04, shard: 2, total: 6 }
+          - { os: ubuntu-24.04, shard: 3, total: 6 }
+          - { os: ubuntu-24.04, shard: 4, total: 6 }
+          - { os: ubuntu-24.04, shard: 5, total: 6 }
+          - { os: ubuntu-24.04, shard: 6, total: 6 }
+          - { os: macos-latest, shard: 1, total: 4 }
+          - { os: macos-latest, shard: 2, total: 4 }
+          - { os: macos-latest, shard: 3, total: 4 }
+          - { os: macos-latest, shard: 4, total: 4 }
     runs-on: ${{ matrix.os }}
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
         with:
           fetch-depth: 0
+      - name: cache zsh debs
+        if: runner.os == 'Linux'
+        uses: actions/cache@v4
+        with:
+          path: /tmp/zsh-debs
+          key: ubuntu24-zsh-debs-v1
       - name: install zsh
         run: |
           if [ "$RUNNER_OS" = "Linux" ]; then
-            sudo apt-get -o Acquire::Retries=3 -o Acquire::http::Timeout=30 update && sudo apt-get install -y --no-install-recommends zsh
+            if ls /tmp/zsh-debs/*.deb >/dev/null 2>&1; then
+              sudo dpkg -i /tmp/zsh-debs/*.deb >/dev/null
+            else
+              sudo apt-get -o Acquire::Retries=3 -o Acquire::http::Timeout=30 -o Dir::Etc::sourcelist="sources.list.d/ubuntu.sources" -o Dir::Etc::sourceparts="-" update
+              mkdir -p /tmp/zsh-debs
+              sudo apt-get install -y --download-only --no-install-recommends -o Dir::Cache::archives=/tmp/zsh-debs zsh
+              sudo dpkg -i /tmp/zsh-debs/*.deb >/dev/null
+            fi
           fi
           zsh --version
       - uses: actions/setup-go@v5
@@ -217,16 +284,16 @@ jobs:
           cache: pip
           cache-dependency-path: scripts/ci/requirements-test.txt
       - run: make shim
-      - name: python suite, shard ${{ matrix.shard }} of 4
+      - name: python suite, shard ${{ matrix.shard }} of ${{ matrix.total }}
         run: |
-          python -m pip install -r scripts/ci/requirements-test.txt
+          python -m pip install -q -r scripts/ci/requirements-test.txt
           # -v names each test as it runs, so a log cut off by the cap above still
           # shows where it stopped; --durations names the slow ones on a full run.
           CCMORPH_LIB_DIR="$PWD/lib" python -m pytest -v --durations=10 \
-            $(python scripts/ci/shard-tests ${{ matrix.shard }} 4)
+            $(python scripts/ci/shard-tests ${{ matrix.shard }} ${{ matrix.total }})
 
   python-floor:
-    name: python-floor (${{ matrix.python }}, ${{ matrix.shard }}/4)
+    name: python-floor (${{ matrix.python }}, ${{ matrix.shard }}/6)
     timeout-minutes: 20
     # The floor is 3.8, and only the Remote Control launcher (addons/remote-control) and
     # the pytest suite still run on Python. Prove both on 3.8, 3.12 and 3.13 — the
@@ -236,7 +303,7 @@ jobs:
       fail-fast: false
       matrix:
         python: ["3.8", "3.12", "3.13"]
-        shard: [1, 2, 3, 4]
+        shard: [1, 2, 3, 4, 5, 6]
     # 24.04, not latest: setup-python has no 3.8 build for 26.04, and 3.8 is
     # the floor this job exists to prove. The floor is the Python version, not
     # the image it is proven on.
@@ -248,14 +315,28 @@ jobs:
           python-version: ${{ matrix.python }}
           cache: pip
           cache-dependency-path: scripts/ci/requirements-test.txt
+      - name: cache zsh debs
+        uses: actions/cache@v4
+        with:
+          path: /tmp/zsh-debs
+          key: ubuntu24-zsh-debs-v1
       # Most Python tests drive the zsh library; the Ubuntu image ships no zsh.
-      - run: sudo apt-get -o Acquire::Retries=3 -o Acquire::http::Timeout=30 update && sudo apt-get install -y --no-install-recommends zsh
+      - name: install zsh
+        run: |
+          if ls /tmp/zsh-debs/*.deb >/dev/null 2>&1; then
+            sudo dpkg -i /tmp/zsh-debs/*.deb >/dev/null
+          else
+            sudo apt-get -o Acquire::Retries=3 -o Acquire::http::Timeout=30 -o Dir::Etc::sourcelist="sources.list.d/ubuntu.sources" -o Dir::Etc::sourceparts="-" update
+            mkdir -p /tmp/zsh-debs
+            sudo apt-get install -y --download-only --no-install-recommends -o Dir::Cache::archives=/tmp/zsh-debs zsh
+            sudo dpkg -i /tmp/zsh-debs/*.deb >/dev/null
+          fi
       - uses: actions/setup-go@v5
         with:
           go-version-file: go.mod
       - run: make shim
       - run: |
-          python -m pip install -r scripts/ci/requirements-test.txt
+          python -m pip install -q -r scripts/ci/requirements-test.txt
           # Every Python file the add-on ships, however it is named: the two
           # commands have no extension, and `addons/remote-control/*.py` matched
           # nothing once the shared rules moved into the Go core, which an
@@ -263,7 +344,7 @@ jobs:
           python -m py_compile $(git ls-files 'addons/remote-control/*.py') \
             addons/remote-control/ccmorph-rc addons/remote-control/ccmorph-rc-hosts
           CCMORPH_LIB_DIR="$PWD/lib" python -m pytest -q \
-            $(python scripts/ci/shard-tests ${{ matrix.shard }} 4)
+            $(python scripts/ci/shard-tests ${{ matrix.shard }} 6)
 
   install-check:
     timeout-minutes: 20
@@ -279,7 +360,11 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - if: runner.os == 'Linux'
-        run: sudo apt-get -o Acquire::Retries=3 -o Acquire::http::Timeout=30 update && sudo apt-get install -y python3 curl
+        run: |
+          command -v python3 >/dev/null && command -v curl >/dev/null || {
+            sudo apt-get -o Acquire::Retries=3 -o Acquire::http::Timeout=30 -o Dir::Etc::sourcelist="sources.list.d/ubuntu.sources" -o Dir::Etc::sourceparts="-" update
+            sudo apt-get install -y --no-install-recommends python3 curl
+          }
       - name: stub the claude CLI (the installer requires it, npm is not the point here)
         run: |
           mkdir -p "$HOME/.local/bin"
