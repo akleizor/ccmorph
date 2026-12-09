@@ -7,6 +7,12 @@
 
 ## Unreleased
 
+## v0.5.52 — 2026-12-09
+
+### Fixed
+
+- Reachability probes (`ReachListing`, `ReachGatewayStatus`) now go through `util.curlCmd` and apply `netroute.Exempt` (`noproxy = "*"`) whether or not `via` names a proxy, preventing loopback bridge keys from leaking to ambient `all_proxy`/`http_proxy` and dropping `--proxytunnel` on direct strict dials (#1290).
+
 ## v0.5.51 — 2026-12-09
 
 ### Fixed
