@@ -29,7 +29,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from support import CORE, HERMETIC_TOOLS, needs_loopback, needs_shim, path_without, wait_until
+from support import CORE, HANG_TIMEOUT, HERMETIC_TOOLS, needs_loopback, needs_shim, path_without, wait_until
 
 REPO = Path(__file__).resolve().parent.parent
 RC = str(REPO / "addons" / "remote-control" / "ccmorph-rc")
@@ -167,11 +167,11 @@ def fresh(rig):
         if port is not None:
             def silent():
                 try:
-                    socket.create_connection(("127.0.0.1", port), timeout=2).close()
+                    socket.create_connection(("127.0.0.1", port), timeout=HANG_TIMEOUT).close()
                     return False
                 except OSError:
                     return True
-            assert wait_until(silent, 20), "an edge from an earlier test still answers"
+            assert wait_until(silent, HANG_TIMEOUT), "an edge from an earlier test still answers"
         rec.unlink()
     yield
 
@@ -202,15 +202,15 @@ main(sys.argv[2:])
         return rec_path.exists()
 
     try:
-        assert wait_until(ready, 60), "edge did not publish its record"
+        assert wait_until(ready, HANG_TIMEOUT), "edge did not publish its record"
         return proc, json.loads(rec_path.read_text())
     except BaseException:
         proc.terminate()
-        proc.wait(15)
+        proc.wait(timeout=HANG_TIMEOUT)
         raise
 
 
-def run_rc(rig, *args, timeout=220):
+def run_rc(rig, *args, timeout=HANG_TIMEOUT):
     return subprocess.run([sys.executable, RC, *args], env=rig["env"], capture_output=True,
                           text=True, timeout=timeout)
 
@@ -268,7 +268,7 @@ def test_the_health_switch_proves_both_endpoints_answered_its_own_session(rig):
         assert (inference.read_bytes(), operator.read_bytes()) == before
     finally:
         edge.terminate()
-        edge.wait(15)
+        edge.wait(timeout=HANG_TIMEOUT)
 
 
 @pytest.mark.timeout(300)
@@ -288,7 +288,7 @@ def test_a_500_from_the_target_backend_cannot_print_success(rig):
         assert not probe_ids(rig["state"])       # cleaned up anyway
     finally:
         edge.terminate()
-        edge.wait(15)
+        edge.wait(timeout=HANG_TIMEOUT)
 
 
 @pytest.mark.timeout(300)
@@ -309,7 +309,7 @@ def test_a_reply_that_is_not_a_messages_answer_cannot_print_success(rig, mode, r
         assert not probe_ids(rig["state"])
     finally:
         edge.terminate()
-        edge.wait(15)
+        edge.wait(timeout=HANG_TIMEOUT)
 
 
 @pytest.mark.timeout(300)
@@ -331,14 +331,14 @@ def test_a_stalled_backend_ends_at_the_probes_own_clock_not_the_run(rig):
         assert not probe_ids(rig["state"])
     finally:
         edge.terminate()
-        edge.wait(15)
+        edge.wait(timeout=HANG_TIMEOUT)
 
 
 @needs_shim
 @needs_loopback
 @pytest.mark.usefixtures("fresh")
 def test_the_run_refuses_without_a_live_edge_and_starts_none(rig):
-    out = run_rc(rig, "dstp", "--health-switch", "--from", "srcp", "--as", "acct", timeout=60)
+    out = run_rc(rig, "dstp", "--health-switch", "--from", "srcp", "--as", "acct", timeout=HANG_TIMEOUT)
     assert out.returncode != 0
     assert "FAIL phase=edge" in out.stderr
     assert "health switch ok" not in out.stderr
@@ -366,7 +366,7 @@ def test_the_run_refuses_before_touching_anything(rig, args, expect):
     operator = sessions_dir(rig["state"]) / "cse_operator"
     operator.parent.mkdir(parents=True, exist_ok=True)
     operator.write_bytes(b"dstp\n")
-    out = run_rc(rig, *args, timeout=60)
+    out = run_rc(rig, *args, timeout=HANG_TIMEOUT)
     assert operator.read_bytes() == b"dstp\n"
     assert out.returncode != 0
     assert expect in out.stderr + out.stdout
@@ -411,7 +411,7 @@ main(sys.argv[3:])
 """
             out = subprocess.run([sys.executable, "-c", launch, RC, replace_at,
                                   "dstp", "--health-switch", "--from", "srcp", "--as", "acct"],
-                                 env=rig["env"], capture_output=True, text=True, timeout=60)
+                                 env=rig["env"], capture_output=True, text=True, timeout=HANG_TIMEOUT)
             assert out.returncode != 0
             assert "health switch ok" not in out.stderr
             assert "FAIL phase=edge: the live shared edge changed" in out.stderr
@@ -420,10 +420,10 @@ main(sys.argv[3:])
             assert edge.poll() is None and other.poll() is None
         finally:
             other.terminate()
-            other.wait(15)
+            other.wait(timeout=HANG_TIMEOUT)
     finally:
         edge.terminate()
-        edge.wait(15)
+        edge.wait(timeout=HANG_TIMEOUT)
 
 
 @needs_shim
@@ -440,10 +440,10 @@ def test_health_refuses_two_live_edges(rig):
             assert not probe_ids(rig["state"])
         finally:
             other.terminate()
-            other.wait(15)
+            other.wait(timeout=HANG_TIMEOUT)
     finally:
         edge.terminate()
-        edge.wait(15)
+        edge.wait(timeout=HANG_TIMEOUT)
 
 
 @needs_shim
@@ -480,7 +480,7 @@ main(sys.argv[3:])
 """
         out = subprocess.run([sys.executable, "-c", launch, RC, str(replace_on_recheck),
                               "dstp", "--health-switch", "--from", "srcp", "--as", "acct"],
-                             env=rig["env"], capture_output=True, text=True, timeout=60)
+                             env=rig["env"], capture_output=True, text=True, timeout=HANG_TIMEOUT)
         assert out.returncode != 0, out.stderr
         assert "FAIL phase=source: the landed session word did not match" in out.stderr
         assert "health switch ok" not in out.stderr
@@ -489,7 +489,7 @@ main(sys.argv[3:])
         assert not any(b"ccmorph health switch probe" in body for _, body in posts("dst"))
     finally:
         edge.terminate()
-        edge.wait(15)
+        edge.wait(timeout=HANG_TIMEOUT)
 
 
 @needs_shim
@@ -516,7 +516,7 @@ def test_health_hides_profile_and_failed_switch_diagnostics(rig):
         assert not probe_ids(rig["state"])
     finally:
         edge.terminate()
-        edge.wait(15)
+        edge.wait(timeout=HANG_TIMEOUT)
 
 
 @pytest.mark.parametrize("hang_cleanup", [False, True])
@@ -601,7 +601,7 @@ def test_health_can_start_on_the_live_edges_own_route(rig):
         assert not probe_ids(rig["state"])
     finally:
         edge.terminate()
-        edge.wait(15)
+        edge.wait(timeout=HANG_TIMEOUT)
 
 
 @needs_shim
@@ -619,4 +619,4 @@ def test_health_refuses_a_well_formed_200_without_route_proof(rig):
         assert not probe_ids(rig["state"])
     finally:
         edge.terminate()
-        edge.wait(15)
+        edge.wait(timeout=HANG_TIMEOUT)

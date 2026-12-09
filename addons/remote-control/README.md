@@ -58,7 +58,7 @@ Then, in the folder to serve — the route argument is that endpoint profile,
 ```sh
 ccmorph-rc <route-profile>                 # serve the current folder to the Claude app
 ccmorph-rc <route-profile> --probe         # one prompt through the same wiring
-ccmorph-rc TARGET --health-switch --from SOURCE --as ACCOUNT  # see preflight below
+ccmorph-rc <route-profile> --health-switch --from <source-profile> --as <account-profile>  # see preflight below
 ccmorph-rc <route-profile> -- --continue   # reattach the session last served here
 ```
 
@@ -113,11 +113,11 @@ covers the whole family: the proxy rewrites full ids (`claude-fable-5-1`) too.
 ## Check switching before use
 
 ```sh
-ccmorph-rc TARGET --health-switch --from SOURCE --as ACCOUNT
+ccmorph-rc <route-profile> --health-switch --from <source-profile> --as <account-profile>
 ```
 
-Use two different configured endpoint profiles and a configured Claude account
-profile. Start the RC host first: the check requires exactly one live shared
+Use two different configured endpoint profiles (`<route-profile>` is the
+target) and a configured Claude account profile. Start the RC host first: the check requires exactly one live shared
 edge and never starts or replaces one. It runs two small, billable Messages
 turns through that edge, switching only a throwaway session from SOURCE to
 TARGET. Bringing up a route may also run its usual compatibility checks. Both
