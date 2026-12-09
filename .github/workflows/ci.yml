@@ -124,14 +124,10 @@ jobs:
           make boundaries GO_ARCH_LINT_CMD="$HOME/go/bin/go-arch-lint"
           make test-go-vet
 
-  build-core:
-    name: build-core (${{ matrix.os }})
+  build-core-linux:
+    name: build-core (ubuntu-24.04)
     timeout-minutes: 15
-    strategy:
-      fail-fast: false
-      matrix:
-        os: [ubuntu-24.04, macos-latest]
-    runs-on: ${{ matrix.os }}
+    runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-go@v5
@@ -140,7 +136,23 @@ jobs:
       - run: make shim
       - uses: actions/upload-artifact@v4
         with:
-          name: ccmorph-core-${{ matrix.os }}
+          name: ccmorph-core-ubuntu-24.04
+          path: libexec/ccmorph-core
+          retention-days: 1
+
+  build-core-macos:
+    name: build-core (macos-latest)
+    timeout-minutes: 15
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+      - run: make shim
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ccmorph-core-macos-latest
           path: libexec/ccmorph-core
           retention-days: 1
 
@@ -203,41 +215,34 @@ jobs:
           make test-go-${{ matrix.variant }}
 
   # The three zsh suites, sharded across jobs so every runner stays under 60 s.
-  test-shell:
-    name: test-shell (${{ matrix.os }}, ${{ matrix.suite }})
-    needs: build-core
+  test-shell-linux:
+    name: test-shell (ubuntu-24.04, ${{ matrix.suite }})
+    needs: build-core-linux
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-24.04, macos-latest]
         suite: [launch-1, launch-2, install-1, install-2, configure]
-    runs-on: ${{ matrix.os }}
+    runs-on: ubuntu-24.04
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
         with:
-          # The installer suite runs the v0.5.44 installer from its tag against
-          # a dist tarball, so the checkout must carry tags; the default is one
-          # commit and none.
           fetch-depth: 0
       - name: cache zsh debs
-        if: runner.os == 'Linux'
         uses: actions/cache@v4
         with:
           path: /tmp/zsh-debs
           key: ubuntu24-zsh-debs-v2
       - name: install zsh
         run: |
-          if [ "$RUNNER_OS" = "Linux" ]; then
-            if ls /tmp/zsh-debs/*.deb >/dev/null 2>&1; then
-              sudo dpkg -i /tmp/zsh-debs/*.deb >/dev/null
-            else
-              sudo apt-get -o Acquire::Retries=3 -o Acquire::http::Timeout=30 -o Dir::Etc::sourcelist="sources.list.d/ubuntu.sources" -o Dir::Etc::sourceparts="-" update
-              mkdir -p /tmp/zsh-debs
-              sudo apt-get install -y --download-only --no-install-recommends -o Dir::Cache::archives=/tmp/zsh-debs zsh
-              sudo rm -rf /tmp/zsh-debs/lock /tmp/zsh-debs/partial
-              sudo dpkg -i /tmp/zsh-debs/*.deb >/dev/null
-            fi
+          if ls /tmp/zsh-debs/*.deb >/dev/null 2>&1; then
+            sudo dpkg -i /tmp/zsh-debs/*.deb >/dev/null
+          else
+            sudo apt-get -o Acquire::Retries=3 -o Acquire::http::Timeout=30 -o Dir::Etc::sourcelist="sources.list.d/ubuntu.sources" -o Dir::Etc::sourceparts="-" update
+            mkdir -p /tmp/zsh-debs
+            sudo apt-get install -y --download-only --no-install-recommends -o Dir::Cache::archives=/tmp/zsh-debs zsh
+            sudo rm -rf /tmp/zsh-debs/lock /tmp/zsh-debs/partial
+            sudo dpkg -i /tmp/zsh-debs/*.deb >/dev/null
           fi
           zsh --version
       - name: setup go (install-1 runs make dist)
@@ -248,7 +253,41 @@ jobs:
       - name: fetch built libexec/ccmorph-core
         uses: actions/download-artifact@v4
         with:
-          name: ccmorph-core-${{ matrix.os }}
+          name: ccmorph-core-ubuntu-24.04
+          path: libexec
+      - run: chmod +x libexec/ccmorph-core
+      - name: zsh suite
+        run: |
+          case "${{ matrix.suite }}" in
+            launch-1)  CCMORPH_TEST_GROUP=0/2 CCMORPH_TEST_JOBS=8 zsh tests/ccmorph_test.zsh ;;
+            launch-2)  CCMORPH_TEST_GROUP=1/2 CCMORPH_TEST_JOBS=8 zsh tests/ccmorph_test.zsh ;;
+            install-1) CCMORPH_INSTALL_GROUP=1/2 CCMORPH_INSTALL_JOBS=8 zsh tests/install_test.zsh ;;
+            install-2) CCMORPH_INSTALL_GROUP=2/2 CCMORPH_INSTALL_JOBS=8 zsh tests/install_test.zsh ;;
+            configure) zsh tests/cli_configure_test.zsh ;;
+          esac
+
+  test-shell-macos:
+    name: test-shell (macos-latest, ${{ matrix.suite }})
+    needs: build-core-macos
+    strategy:
+      fail-fast: false
+      matrix:
+        suite: [launch-1, launch-2, install-1, install-2, configure]
+    runs-on: macos-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: setup go (install-1 runs make dist)
+        if: matrix.suite == 'install-1'
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+      - name: fetch built libexec/ccmorph-core
+        uses: actions/download-artifact@v4
+        with:
+          name: ccmorph-core-macos-latest
           path: libexec
       - run: chmod +x libexec/ccmorph-core
       - name: zsh suite
@@ -263,49 +302,66 @@ jobs:
 
   # pytest's files are dealt over shards by size (scripts/ci/shard-tests) and each shard runs
   # them on every core: conftest.py turns on `-n auto --dist worksteal` when xdist is installed.
-  test-python:
-    name: test-python (${{ matrix.os }}, ${{ matrix.shard }}/${{ matrix.total }})
-    needs: build-core
+  test-python-linux:
+    name: test-python (ubuntu-24.04, ${{ matrix.shard }}/6)
+    needs: build-core-linux
     strategy:
       fail-fast: false
       matrix:
-        include:
-          - { os: ubuntu-24.04, shard: 1, total: 6 }
-          - { os: ubuntu-24.04, shard: 2, total: 6 }
-          - { os: ubuntu-24.04, shard: 3, total: 6 }
-          - { os: ubuntu-24.04, shard: 4, total: 6 }
-          - { os: ubuntu-24.04, shard: 5, total: 6 }
-          - { os: ubuntu-24.04, shard: 6, total: 6 }
-          - { os: macos-latest, shard: 1, total: 4 }
-          - { os: macos-latest, shard: 2, total: 4 }
-          - { os: macos-latest, shard: 3, total: 4 }
-          - { os: macos-latest, shard: 4, total: 4 }
-    runs-on: ${{ matrix.os }}
+        shard: [1, 2, 3, 4, 5, 6]
+    runs-on: ubuntu-24.04
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
         with:
           fetch-depth: 0
       - name: cache zsh debs
-        if: runner.os == 'Linux'
         uses: actions/cache@v4
         with:
           path: /tmp/zsh-debs
           key: ubuntu24-zsh-debs-v2
       - name: install zsh
         run: |
-          if [ "$RUNNER_OS" = "Linux" ]; then
-            if ls /tmp/zsh-debs/*.deb >/dev/null 2>&1; then
-              sudo dpkg -i /tmp/zsh-debs/*.deb >/dev/null
-            else
-              sudo apt-get -o Acquire::Retries=3 -o Acquire::http::Timeout=30 -o Dir::Etc::sourcelist="sources.list.d/ubuntu.sources" -o Dir::Etc::sourceparts="-" update
-              mkdir -p /tmp/zsh-debs
-              sudo apt-get install -y --download-only --no-install-recommends -o Dir::Cache::archives=/tmp/zsh-debs zsh
-              sudo rm -rf /tmp/zsh-debs/lock /tmp/zsh-debs/partial
-              sudo dpkg -i /tmp/zsh-debs/*.deb >/dev/null
-            fi
+          if ls /tmp/zsh-debs/*.deb >/dev/null 2>&1; then
+            sudo dpkg -i /tmp/zsh-debs/*.deb >/dev/null
+          else
+            sudo apt-get -o Acquire::Retries=3 -o Acquire::http::Timeout=30 -o Dir::Etc::sourcelist="sources.list.d/ubuntu.sources" -o Dir::Etc::sourceparts="-" update
+            mkdir -p /tmp/zsh-debs
+            sudo apt-get install -y --download-only --no-install-recommends -o Dir::Cache::archives=/tmp/zsh-debs zsh
+            sudo rm -rf /tmp/zsh-debs/lock /tmp/zsh-debs/partial
+            sudo dpkg -i /tmp/zsh-debs/*.deb >/dev/null
           fi
           zsh --version
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+          cache: pip
+          cache-dependency-path: scripts/ci/requirements-test.txt
+      - name: fetch built libexec/ccmorph-core
+        uses: actions/download-artifact@v4
+        with:
+          name: ccmorph-core-ubuntu-24.04
+          path: libexec
+      - run: chmod +x libexec/ccmorph-core
+      - name: python suite, shard ${{ matrix.shard }} of 6
+        run: |
+          python -m pip install -q -r scripts/ci/requirements-test.txt
+          CCMORPH_LIB_DIR="$PWD/lib" python -m pytest -n 8 --dist worksteal -v --durations=10 \
+            $(python scripts/ci/shard-tests ${{ matrix.shard }} 6)
+
+  test-python-macos:
+    name: test-python (macos-latest, ${{ matrix.shard }}/4)
+    needs: build-core-macos
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [1, 2, 3, 4]
+    runs-on: macos-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
       # The runner's own python3 is externally managed on macOS (PEP 668), so use a
       # setup-python interpreter that pip may install into.
       - uses: actions/setup-python@v5
@@ -316,22 +372,18 @@ jobs:
       - name: fetch built libexec/ccmorph-core
         uses: actions/download-artifact@v4
         with:
-          name: ccmorph-core-${{ matrix.os }}
+          name: ccmorph-core-macos-latest
           path: libexec
       - run: chmod +x libexec/ccmorph-core
-      - name: python suite, shard ${{ matrix.shard }} of ${{ matrix.total }}
+      - name: python suite, shard ${{ matrix.shard }} of 4
         run: |
           python -m pip install -q -r scripts/ci/requirements-test.txt
-          workers=8
-          [ "$RUNNER_OS" = "macOS" ] && workers=6
-          # -v names each test as it runs, so a log cut off by the cap above still
-          # shows where it stopped; --durations names the slow ones on a full run.
-          CCMORPH_LIB_DIR="$PWD/lib" python -m pytest -n "$workers" --dist worksteal -v --durations=10 \
-            $(python scripts/ci/shard-tests ${{ matrix.shard }} ${{ matrix.total }})
+          CCMORPH_LIB_DIR="$PWD/lib" python -m pytest -n 6 --dist worksteal -v --durations=10 \
+            $(python scripts/ci/shard-tests ${{ matrix.shard }} 4)
 
   python-floor:
     name: python-floor (${{ matrix.python }}, ${{ matrix.shard }}/6)
-    needs: build-core
+    needs: build-core-linux
     timeout-minutes: 20
     # The floor is 3.8, and only the Remote Control launcher (addons/remote-control) and
     # the pytest suite still run on Python. Prove both on 3.8, 3.12 and 3.13 — the
