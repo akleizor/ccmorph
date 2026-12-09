@@ -22,7 +22,7 @@ INVOCATION = re.compile(r"(?<![\w-])ccmorph-rc\s+(\S+)")
 
 
 @pytest.mark.parametrize("checkout", ["unlocked", "session-lock", "deployment-lock", "clone"])
-def test_supervisor_install_requires_a_durable_checkout(checkout):
+def test_supervisor_plist_is_interactive_and_kept_alive(checkout):
     # A stub launchctl: bootstrap must not reach the operator's real launchd.
     with tempfile.TemporaryDirectory() as td:
         home = Path(td)
