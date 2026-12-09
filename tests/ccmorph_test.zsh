@@ -8,12 +8,19 @@ zmodload zsh/datetime
 # launcher's pre-launch `claude --help` probe and env: they flip assertions
 # and dump live credentials into failure output (#200). Scrub them once, here,
 # keeping only this suite's own knobs.
+#
+# _CCMORPH_* is the same escape one layer in. cli/launch.go's fromEnv prefers
+# _CCMORPH_DIR and _CCMORPH_PROFILE_DIRS over every public root, and the
+# harness's own recomputation only helps callers that source it: a direct
+# `bin/ccmorph <verb>` call reads the exported handoff as handed over, so a
+# launcher's state roots would receive a fixture profile (GH-1305). Every
+# fixture that wants to redirect a path sets it after this scrub.
 ccmorph_test_scrub_runner_env() {
   local v
   for v in ${(k)parameters}; do
     case $v in
       CCMORPH_SOURCE|CCMORPH_TEST*) continue ;;
-      ANTHROPIC_*|CLAUDE*|CCMORPH_*) ;;
+      ANTHROPIC_*|CLAUDE*|CCMORPH_*|_CCMORPH_*) ;;
       *) continue ;;
     esac
     [[ "${parameters[$v]}" == *export* ]] || continue
@@ -26,6 +33,18 @@ ccmorph_test_scrub_runner_env() {
   unset XDG_CONFIG_HOME
 }
 ccmorph_test_scrub_runner_env
+# The four profile-path overrides as the scrub left them, by name: "" means it
+# removed the variable. The writer canary restores exactly this state before
+# its direct call, so an earlier fixture's exported root cannot steer it here,
+# while a runner's exported root survives it only when the scrub did not
+# remove that root.
+typeset -gA _CCM_TEST_PROFILE_ROOT_AT_START=()
+() {
+  local v
+  for v in XDG_CONFIG_HOME CCMORPH_STATE_DIR _CCMORPH_DIR _CCMORPH_PROFILE_DIRS; do
+    _CCM_TEST_PROFILE_ROOT_AT_START[$v]="${(P)v:-}"
+  done
+}
 
 readonly SCRIPT_DIR="${0:A:h}"
 readonly REPO_ROOT="${SCRIPT_DIR:h}"
@@ -1702,6 +1721,217 @@ test_the_witnesses_never_reach_the_ambient_security() {
     rc=1
   }
   rm -rf "$test_home"
+  return $rc
+}
+
+# GH-1305: the picker and the machine's provider bridge are hidden by name,
+# every other executable kept by a mirror link, the mirror rule
+# tests/support.py's path_without applies. setup_home already hides the bridge
+# from the inherited PATH; a machine's fzf is hidden here too, so the add the
+# isolation canary measures cannot be steered by either.
+canary_path() {
+  local entry name mirror base
+  local -a clean hidden
+  hidden=(fzf cliproxyapi)
+  for entry in "${(@s.:.)PATH}"; do
+    [[ -n "$entry" ]] || continue
+    local carries=0
+    for name in $hidden; do
+      [[ -x "$entry/$name" ]] && carries=1
+    done
+    if (( ! carries )); then
+      clean+=("$entry")
+      continue
+    fi
+    # A relative entry cannot be mirrored and still mean the same thing to a
+    # child; hiding wins, as bridgeless_path and support.path_without decide.
+    [[ "$entry" = /* ]] || continue
+    mirror=$(mktemp -d "${ORIGINAL_TMPDIR}/ccmorph-path.XXXXXX") || continue
+    for name in "$entry"/*(ND); do
+      base="${name:t}"
+      [[ "$base" == fzf || "$base" == cliproxyapi ]] && continue
+      [[ -f "$name" && -x "$name" ]] && ln -s "$name" "$mirror"
+    done
+    clean+=("$mirror")
+    # The mirror dies with the suite: a process still carrying it after the
+    # test returns is failed and reaped by the same sweep as a scratch home.
+    _ccm_test_homes+=("$mirror")
+  done
+  export PATH="${(j.:.)clean}"
+}
+
+# GH-1305: the writer canary. It calls the checkout's command directly, not the
+# harness function: sourcing the harness recomputes _CCMORPH_DIR and
+# _CCMORPH_PROFILE_DIRS from the public roots, while cli/launch.go's fromEnv
+# prefers the private handoff a runner exported. Only a direct executable call
+# can witness what that handoff does to a profile write. setup_home's scratch
+# HOME answers with its curl, security and claude stubs; the token shape is
+# synthetic and the token probe never leaves the stub.
+test_profile_write_isolation_canary() {
+  local test_home rc=0 st out conf target v
+  test_home=$(mktemp -d)
+  setup_home "$test_home"
+  # Restore the profile-path overrides the suite-start scrub left behind: a
+  # full or sharded run shares this process with earlier fixtures, some of
+  # which export a root and never remove it, and that is process leakage, not
+  # the runner environment. A runner's exported root survives this restore
+  # only because the scrub did not remove it, which is what the direct call
+  # below witnesses.
+  for v in XDG_CONFIG_HOME CCMORPH_STATE_DIR _CCMORPH_DIR _CCMORPH_PROFILE_DIRS; do
+    if [[ -n "${_CCM_TEST_PROFILE_ROOT_AT_START[$v]:-}" ]]; then
+      export "$v=${_CCM_TEST_PROFILE_ROOT_AT_START[$v]}"
+    else
+      unset "$v"
+    fi
+  done
+  canary_path
+  conf="$HOME/.config/ccmorph/isolation_canary.conf"
+  target="$HOME/.config/ccmorph/profiles/isolation_canary"
+  out=$(printf 'token\nsk-ant-oat01-abcdefghij0123456789ABCD\n' | \
+    "$REPO_ROOT/bin/ccmorph" add isolation_canary 2>&1)
+  st=$?
+  (( st == 0 )) || {
+    print -u2 -- "a scratch-home add must succeed (exit $st): $out"
+    rm -rf "$test_home"
+    return 1
+  }
+  if [[ -f "$conf" ]]; then
+    assert_contains "$(<"$conf")" 'type=token' \
+      'the isolation canary conf must hold the token profile the add saved' || rc=1
+  else
+    print -u2 -- "the add wrote no conf at $conf; output: $out"
+    rc=1
+  fi
+  [[ -d "$target" ]] || {
+    print -u2 -- "the add provisioned no profile home at $target; output: $out"
+    rc=1
+  }
+  rm -rf "$test_home"
+  return $rc
+}
+
+# Every entry under a synthetic operator root, then every .conf file's bytes:
+# a leaked profile write adds a name (active, a conf, a provisioned home) or
+# rewrites a sentinel.
+_ccm_isolation_state() {
+  local root="$1" file
+  ( cd "$root" && find . -mindepth 1 -print | LC_ALL=C sort )
+  print -- '--conf-bytes--'
+  for file in "$root"/**/*.conf(N); do
+    print -r -- "${file#$root/}"
+    cat -- "$file"
+  done
+}
+
+# A fresh synthetic operator root under $1, with a .conf sentinel whose bytes
+# name it; prints the root.
+_ccm_isolation_root() {
+  local parent="$1" label="$2" root
+  root=$(mktemp -d "$parent/$label.XXXXXX")
+  print -r -- "sentinel:$label:do-not-touch" > "$root/operator.conf"
+  print -r -- "$root"
+}
+
+# Runs one fresh suite child for the writer canary: $1 the wrapper's temp tree,
+# $2 a case label, $3 the selected test, $4 a space-separated list of synthetic
+# roots to watch, and the rest NAME=VALUE overrides for the child. Fails unless
+# the child exits 0, prints exactly "PASS: <test>", and leaves every watched
+# root byte-for-byte as it found it. HOME, ZDOTDIR and TMPDIR are separate
+# scratch directories, so no fixture can land in the wrapper's environment.
+_ccm_isolation_run() {
+  local work="$1" label="$2" test="$3" root_list="$4" root out after
+  shift 4
+  local -a roots before
+  roots=(${=root_list})
+  local home zdotdir tmp
+  home=$(mktemp -d "$work/$label.home.XXXXXX")
+  zdotdir=$(mktemp -d "$work/$label.zdotdir.XXXXXX")
+  tmp=$(mktemp -d "$work/$label.tmp.XXXXXX")
+  for root in $roots; do
+    before+=("$(_ccm_isolation_state "$root")")
+  done
+  out="$work/$label.out"
+  env -u XDG_CONFIG_HOME -u CCMORPH_STATE_DIR -u _CCMORPH_DIR -u _CCMORPH_PROFILE_DIRS \
+    -u XDG_STATE_HOME -u CCMORPH_TEST_SHARD -u CCMORPH_TEST_SHARD_AUTO -u CCMORPH_TEST_JOBS \
+    -u CCMORPH_TEST_FILTER -u CCMORPH_TEST_LOG \
+    HOME="$home" ZDOTDIR="$zdotdir" TMPDIR="$tmp" XDG_STATE_HOME="$tmp/state" \
+    CCMORPH_TEST_SHARD=0/1 CCMORPH_TEST_JOBS=1 CCMORPH_TEST_FILTER="$test" \
+    "$@" zsh "$SCRIPT_DIR/ccmorph_test.zsh" > "$out" 2>&1
+  local -i rc=$?
+  if (( rc != 0 )); then
+    print -u2 -- "the '$label' child exited $rc:"
+    print -u2 -- "$(<"$out")"
+    return 1
+  fi
+  if [[ $'\n'"$(<"$out")"$'\n' != *$'\n'"PASS: $test"$'\n'* ]]; then
+    print -u2 -- "the '$label' child did not print exactly 'PASS: $test':"
+    print -u2 -- "$(<"$out")"
+    return 1
+  fi
+  local -i i
+  for (( i = 1; i <= $#roots; i++ )); do
+    root="$roots[$i]"
+    after="$(_ccm_isolation_state "$root")"
+    [[ "${before[$i]}" == "$after" ]] || {
+      print -u2 -- "the '$label' child changed the synthetic operator root $root"
+      print -u2 -- "before: ${before[$i]}"
+      print -u2 -- "after: $after"
+      rc=1
+    }
+  done
+  return $rc
+}
+
+# GH-1305: the profile paths are inherited environment, and one real CLI add is
+# all it takes for a fixture to write into the invoking session's state. Each
+# case runs the writer canary in its own suite process under a hostile
+# environment; the historical unscoped fixture runs too, because it creates its
+# conf after setup_home and must keep passing with every override set. The
+# private case is the escape the suite-start scrub closes: _CCMORPH_DIR and
+# _CCMORPH_PROFILE_DIRS independently redirected, which no public-root scrub
+# reaches. Remove that one arm and this case fails.
+test_profile_write_isolation_from_runner_state() {
+  local canary=test_profile_write_isolation_canary
+  local unscoped=test_a_route_scoped_probe_beats_the_endpoint_declaration
+  local work xdg state pstate pdirs sxdg sstate sdirm sdirp rc=0
+  work=$(mktemp -d)
+  _ccm_test_homes+=("$work")
+
+  # No overrides: the fixture's scratch HOME is its state root.
+  _ccm_isolation_run "$work" none "$canary" '' || rc=1
+
+  # XDG_CONFIG_HOME alone: the state root is $XDG_CONFIG_HOME/ccmorph.
+  xdg=$(_ccm_isolation_root "$work" xdg)
+  mkdir -p "$xdg/ccmorph"
+  print -r -- 'sentinel:xdg:do-not-touch' > "$xdg/ccmorph/operator.conf"
+  _ccm_isolation_run "$work" xdg "$canary" "$xdg" "XDG_CONFIG_HOME=$xdg" || rc=1
+
+  # CCMORPH_STATE_DIR alone.
+  state=$(_ccm_isolation_root "$work" state)
+  _ccm_isolation_run "$work" state "$canary" "$state" "CCMORPH_STATE_DIR=$state" || rc=1
+
+  # The private launcher handoff, its two roots independently redirected: a
+  # conf in one and a provisioned home under the other make a missed scrub
+  # fail on both halves of the write.
+  pstate=$(_ccm_isolation_root "$work" pstate)
+  pdirs=$(_ccm_isolation_root "$work" pdirs)
+  _ccm_isolation_run "$work" private "$canary" "$pstate $pdirs" \
+    "_CCMORPH_DIR=$pstate" "_CCMORPH_PROFILE_DIRS=$pdirs" || rc=1
+
+  # The historical unscoped fixture, with every hostile root set at once: it
+  # builds its conf after setup_home, so the same checks prove the scrub does
+  # not break an intentional fixture.
+  sxdg=$(_ccm_isolation_root "$work" sxdg)
+  mkdir -p "$sxdg/ccmorph"
+  print -r -- 'sentinel:sxdg:do-not-touch' > "$sxdg/ccmorph/operator.conf"
+  sstate=$(_ccm_isolation_root "$work" sstate)
+  sdirm=$(_ccm_isolation_root "$work" sdirm)
+  sdirp=$(_ccm_isolation_root "$work" sdirp)
+  _ccm_isolation_run "$work" unscoped "$unscoped" "$sxdg $sstate $sdirm $sdirp" \
+    "XDG_CONFIG_HOME=$sxdg" "CCMORPH_STATE_DIR=$sstate" \
+    "_CCMORPH_DIR=$sdirm" "_CCMORPH_PROFILE_DIRS=$sdirp" || rc=1
+
+  rm -rf "$work"
   return $rc
 }
 
@@ -13412,6 +13642,8 @@ run_test test_the_list_hint_removes_the_conf_it_skipped_gh_915
 run_test test_the_skipped_conf_stems_stay_safe_gh_915
 run_test test_quota_warns_about_a_conf_it_cannot_read_gh_915
 run_test test_the_witnesses_never_reach_the_ambient_security
+run_test test_profile_write_isolation_canary
+run_test test_profile_write_isolation_from_runner_state
 run_test test_set_model_refuses_a_flag_shaped_value
 run_test test_set_model_refuses_an_unserved_id_and_saves_only_on_confirm_issue_267
 run_test test_set_model_says_saved_unchecked_when_the_endpoint_cannot_answer_issue_728
