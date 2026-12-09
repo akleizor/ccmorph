@@ -339,6 +339,15 @@ func classifyLocked(base, key, cache, required string, auto bool) ([]Row, error)
 				if dialect == "unusable" && model == required && status != 401 && status != 403 {
 					// A key the endpoint rejected answers every inference request
 					// the same way; the listing already said so (#374).
+					if guardedLaunch() {
+						// A guarded launch (#1285) sends nothing it has not
+						// admitted, and a probe is a billed message like any
+						// other: the metadata verdict stands, and a launch that
+						// needs more than metadata refuses rather than buying
+						// the answer with the caller's allowance.
+						logf("guarded launch: no inference probe for %s; the metadata verdict stands (set the model with ccmorph set <profile> model <id>, or start without the budget knobs)", shim.PyRepr(model))
+						return Row{Model: model, Dialect: dialect, Note: note, Status: status}
+					}
 					logf("Checking compatibility for %s: up to four small inference requests (8/16 output tokens each); charges may apply.", shim.PyRepr(model))
 					dialect, note, status = dialectOfFn(base, key, model, true)
 				}

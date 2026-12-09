@@ -664,6 +664,20 @@ func LaunchModel(model string, modelMap map[string]any) string {
 	return modelid.TrimWindowMarker(required)
 }
 
+// guardedLaunch is true when the launcher's environment carries a valid
+// ticket-budget pair (issue #1285). The shim parses the same pair to run its
+// guard; these are the choices only a guarded session gets right, judged from
+// the one parse rather than passed through every signature: retries belong to
+// the shim (each attempt re-admits), inference probes are never sent (a guard
+// cannot price a probe it might refuse), and the profile's own shim binary is
+// refused (its admission is not ccmorph's). An invalid pair never reaches the
+// adapter — the launcher refuses it first and the shim's Listen would refuse
+// the listener — so an unparseable pair here simply means ordinary.
+func guardedLaunch() bool {
+	tb, err := util.ParseTicketBudgetFromGetenv(os.Getenv)
+	return err == nil && tb != nil
+}
+
 // Main runs the adapter and returns its exit status.
 func Main(argv []string) int {
 	a := parseArgs(argv)
@@ -932,6 +946,15 @@ func ensureConfig(a *cliArgs, required, upstream, key, routeIdentity, cacheFile,
 
 func serve(a *cliArgs, rows []Row, required, upstream, key, routeIdentity, upstreamProxy, shimBinary string,
 	extras map[string]string, env map[string]string, modelMap map[string]any) int {
+	// A guarded launch cannot put its guard in a shim binary the profile picks:
+	// CCMORPH_SHIM_HOOKS names an executable whose admission decisions are not
+	// ccmorph's, so the budget knobs would silently mean nothing there. Refuse
+	// rather than let the opt-in lie (#1285) — the ordinary launch of the same
+	// profile keeps its hooks.
+	if a.auto && !a.printConfig && guardedLaunch() && strings.TrimSpace(extras["CCMORPH_SHIM_HOOKS"]) != "" {
+		fmt.Printf("EXIT=a guarded launch (CCMORPH_REMAINING_BUDGET_MICRO_USD) cannot run with the profile's own shim hooks; remove CCMORPH_SHIM_HOOKS from %s or start this session without the budget knobs\n", a.profile)
+		return 1
+	}
 	usable, native, recyclesIDs := usableNative(rows)
 	// A degraded --print-config (Main's GH-592 branch: the probe failed and
 	// stderr named it) prints even an empty classification. A reachable
@@ -1103,7 +1126,14 @@ func serve(a *cliArgs, rows []Row, required, upstream, key, routeIdentity, upstr
 	launchShim(a, shimLaunch{
 		bin: shimBinary,
 		opts: shim.Options{Port: shimPort, Target: "http://127.0.0.1:" + strconv.Itoa(port),
-			PreserveIDs: !recyclesIDs, RandomDeviceID: randomDeviceID},
+			PreserveIDs: !recyclesIDs, RandomDeviceID: randomDeviceID,
+			// Behind cliproxyapi its request-retry owns transport retries, and a
+			// second layer would multiply attempts (that comment's ordinary
+			// case). A guarded launch cannot let the translator retry behind
+			// the guard's back — each provider attempt must pass admission —
+			// so a guarded render sets request-retry to 0 and the shim owns
+			// the retries, reserving the allowance again per attempt (#1285).
+			RetryTransport: guardedLaunch()},
 		route: map[string]any{
 			"adapter": selfPath(), "adapter_args": []string{"adapter"},
 			"profile": a.profile, "config": conf, "port": port, "identity": routeIdentity, "upstream": upstream,
