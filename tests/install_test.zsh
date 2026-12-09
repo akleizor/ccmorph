@@ -41,7 +41,7 @@ typeset -gA _unit_cost=(
   priorversion 1 # 6b: a core that cannot answer --version falls back to lib/
   spaces      2  # 6c: a $HOME path with a space does not split _secure's argv
   optdeps    2   # 7
-  remote    12   # 8, incl. the make-dist release build
+  remote    24   # 8, incl. the make-dist release build
   windows    1   # 9
   hint       1   # 10
   pkgmgr     5   # 11

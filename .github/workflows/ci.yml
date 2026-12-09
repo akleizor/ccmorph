@@ -48,7 +48,7 @@ jobs:
         uses: actions/cache@v4
         with:
           path: /tmp/zsh-debs
-          key: ubuntu24-zsh-debs-v1
+          key: ubuntu24-zsh-debs-v2
       - name: install zsh
         run: |
           if ls /tmp/zsh-debs/*.deb >/dev/null 2>&1; then
@@ -57,6 +57,7 @@ jobs:
             sudo apt-get -o Acquire::Retries=3 -o Acquire::http::Timeout=30 -o Dir::Etc::sourcelist="sources.list.d/ubuntu.sources" -o Dir::Etc::sourceparts="-" update
             mkdir -p /tmp/zsh-debs
             sudo apt-get install -y --download-only --no-install-recommends -o Dir::Cache::archives=/tmp/zsh-debs zsh
+            sudo rm -rf /tmp/zsh-debs/lock /tmp/zsh-debs/partial
             sudo dpkg -i /tmp/zsh-debs/*.deb >/dev/null
           fi
       - name: parse install.sh as POSIX sh
@@ -123,6 +124,26 @@ jobs:
           make boundaries GO_ARCH_LINT_CMD="$HOME/go/bin/go-arch-lint"
           make test-go-vet
 
+  build-core:
+    name: build-core (${{ matrix.os }})
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, macos-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+      - run: make shim
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ccmorph-core-${{ matrix.os }}
+          path: libexec/ccmorph-core
+          retention-days: 1
+
   # Go: every env variant of `make test-go` is its own job (they were five serial passes of
   # one job, 445 s), so a PR waits for the slowest pass, not their sum. Both libcs and macOS:
   # glibc/musl differences are real for zsh globbing and coreutils flags, and macOS is where
@@ -136,7 +157,7 @@ jobs:
       matrix:
         os: [ubuntu-24.04, macos-latest]
         variant: [default, umask, proxy, session, tier]
-        shard: ["1/2", "2/2"]
+        shard: ["1/3", "2/3", "3/3"]
     runs-on: ${{ matrix.os }}
     # A healthy run takes under a minute. Without a cap, one hung test holds the
     # runner for GitHub's 6-hour default and its log stays unreadable until then.
@@ -154,7 +175,7 @@ jobs:
         uses: actions/cache@v4
         with:
           path: /tmp/zsh-debs
-          key: ubuntu24-zsh-debs-v1
+          key: ubuntu24-zsh-debs-v2
       - name: install zsh
         run: |
           if [ "$RUNNER_OS" = "Linux" ]; then
@@ -164,6 +185,7 @@ jobs:
               sudo apt-get -o Acquire::Retries=3 -o Acquire::http::Timeout=30 -o Dir::Etc::sourcelist="sources.list.d/ubuntu.sources" -o Dir::Etc::sourceparts="-" update
               mkdir -p /tmp/zsh-debs
               sudo apt-get install -y --download-only --no-install-recommends -o Dir::Cache::archives=/tmp/zsh-debs zsh
+              sudo rm -rf /tmp/zsh-debs/lock /tmp/zsh-debs/partial
               sudo dpkg -i /tmp/zsh-debs/*.deb >/dev/null
             fi
           fi
@@ -183,6 +205,7 @@ jobs:
   # The three zsh suites, sharded across jobs so every runner stays under 60 s.
   test-shell:
     name: test-shell (${{ matrix.os }}, ${{ matrix.suite }})
+    needs: build-core
     strategy:
       fail-fast: false
       matrix:
@@ -202,7 +225,7 @@ jobs:
         uses: actions/cache@v4
         with:
           path: /tmp/zsh-debs
-          key: ubuntu24-zsh-debs-v1
+          key: ubuntu24-zsh-debs-v2
       - name: install zsh
         run: |
           if [ "$RUNNER_OS" = "Linux" ]; then
@@ -212,18 +235,22 @@ jobs:
               sudo apt-get -o Acquire::Retries=3 -o Acquire::http::Timeout=30 -o Dir::Etc::sourcelist="sources.list.d/ubuntu.sources" -o Dir::Etc::sourceparts="-" update
               mkdir -p /tmp/zsh-debs
               sudo apt-get install -y --download-only --no-install-recommends -o Dir::Cache::archives=/tmp/zsh-debs zsh
+              sudo rm -rf /tmp/zsh-debs/lock /tmp/zsh-debs/partial
               sudo dpkg -i /tmp/zsh-debs/*.deb >/dev/null
             fi
           fi
           zsh --version
-      - uses: actions/setup-go@v5
+      - name: setup go (install-1 runs make dist)
+        if: matrix.suite == 'install-1'
+        uses: actions/setup-go@v5
         with:
           go-version-file: go.mod
-      - name: build libexec/ccmorph-core for the suite
-        # INTENT promises 6 and 8 name the configure Check, and a direct push to
-        # main once passed CI with a broken configure path (#600): every suite
-        # needs the core that `make shim` builds.
-        run: make shim
+      - name: fetch built libexec/ccmorph-core
+        uses: actions/download-artifact@v4
+        with:
+          name: ccmorph-core-${{ matrix.os }}
+          path: libexec
+      - run: chmod +x libexec/ccmorph-core
       - name: zsh suite
         run: |
           case "${{ matrix.suite }}" in
@@ -238,6 +265,7 @@ jobs:
   # them on every core: conftest.py turns on `-n auto --dist worksteal` when xdist is installed.
   test-python:
     name: test-python (${{ matrix.os }}, ${{ matrix.shard }}/${{ matrix.total }})
+    needs: build-core
     strategy:
       fail-fast: false
       matrix:
@@ -263,7 +291,7 @@ jobs:
         uses: actions/cache@v4
         with:
           path: /tmp/zsh-debs
-          key: ubuntu24-zsh-debs-v1
+          key: ubuntu24-zsh-debs-v2
       - name: install zsh
         run: |
           if [ "$RUNNER_OS" = "Linux" ]; then
@@ -273,13 +301,11 @@ jobs:
               sudo apt-get -o Acquire::Retries=3 -o Acquire::http::Timeout=30 -o Dir::Etc::sourcelist="sources.list.d/ubuntu.sources" -o Dir::Etc::sourceparts="-" update
               mkdir -p /tmp/zsh-debs
               sudo apt-get install -y --download-only --no-install-recommends -o Dir::Cache::archives=/tmp/zsh-debs zsh
+              sudo rm -rf /tmp/zsh-debs/lock /tmp/zsh-debs/partial
               sudo dpkg -i /tmp/zsh-debs/*.deb >/dev/null
             fi
           fi
           zsh --version
-      - uses: actions/setup-go@v5
-        with:
-          go-version-file: go.mod
       # The runner's own python3 is externally managed on macOS (PEP 668), so use a
       # setup-python interpreter that pip may install into.
       - uses: actions/setup-python@v5
@@ -287,7 +313,12 @@ jobs:
           python-version: "3.13"
           cache: pip
           cache-dependency-path: scripts/ci/requirements-test.txt
-      - run: make shim
+      - name: fetch built libexec/ccmorph-core
+        uses: actions/download-artifact@v4
+        with:
+          name: ccmorph-core-${{ matrix.os }}
+          path: libexec
+      - run: chmod +x libexec/ccmorph-core
       - name: python suite, shard ${{ matrix.shard }} of ${{ matrix.total }}
         run: |
           python -m pip install -q -r scripts/ci/requirements-test.txt
@@ -300,6 +331,7 @@ jobs:
 
   python-floor:
     name: python-floor (${{ matrix.python }}, ${{ matrix.shard }}/6)
+    needs: build-core
     timeout-minutes: 20
     # The floor is 3.8, and only the Remote Control launcher (addons/remote-control) and
     # the pytest suite still run on Python. Prove both on 3.8, 3.12 and 3.13 — the
@@ -325,7 +357,7 @@ jobs:
         uses: actions/cache@v4
         with:
           path: /tmp/zsh-debs
-          key: ubuntu24-zsh-debs-v1
+          key: ubuntu24-zsh-debs-v2
       # Most Python tests drive the zsh library; the Ubuntu image ships no zsh.
       - name: install zsh
         run: |
@@ -335,12 +367,15 @@ jobs:
             sudo apt-get -o Acquire::Retries=3 -o Acquire::http::Timeout=30 -o Dir::Etc::sourcelist="sources.list.d/ubuntu.sources" -o Dir::Etc::sourceparts="-" update
             mkdir -p /tmp/zsh-debs
             sudo apt-get install -y --download-only --no-install-recommends -o Dir::Cache::archives=/tmp/zsh-debs zsh
+            sudo rm -rf /tmp/zsh-debs/lock /tmp/zsh-debs/partial
             sudo dpkg -i /tmp/zsh-debs/*.deb >/dev/null
           fi
-      - uses: actions/setup-go@v5
+      - name: fetch built libexec/ccmorph-core
+        uses: actions/download-artifact@v4
         with:
-          go-version-file: go.mod
-      - run: make shim
+          name: ccmorph-core-ubuntu-24.04
+          path: libexec
+      - run: chmod +x libexec/ccmorph-core
       - run: |
           python -m pip install -q -r scripts/ci/requirements-test.txt
           # Every Python file the add-on ships, however it is named: the two
