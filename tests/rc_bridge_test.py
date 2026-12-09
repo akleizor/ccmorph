@@ -183,6 +183,67 @@ def test_a_provider_route_launches_with_the_route_model_map(tmp_path, monkeypatc
         assert "ANTHROPIC_DEFAULT_SONNET_MODEL" not in seen
 
 
+def test_a_provider_edge_pins_route_tiers_not_inherited_shell_env(tmp_path, monkeypatch):
+    """Running `ccmorph-rc agy` or `--edge` from a shell carrying another profile's
+    tier pins (e.g. llmgate's gpt-6.2-astra / gemini-4-neon) must pin agy's own
+    route_env tiers on the edge proxy, edge record, and session env — never the
+    inherited shell's tiers, which agy does not serve."""
+    rc = _launcher()
+    inherited = {
+        "PATH": "/bin",
+        "ANTHROPIC_DEFAULT_FABLE_MODEL": "gpt-6.2-astra",
+        "ANTHROPIC_DEFAULT_OPUS_MODEL": "gemini-4-neon",
+        "ANTHROPIC_DEFAULT_HAIKU_MODEL": "deepseek-v4.1-flash",
+    }
+    route_env = {
+        "ANTHROPIC_BASE_URL": "http://127.0.0.1:51010",
+        "ANTHROPIC_API_KEY": "bridge-key",
+        "ANTHROPIC_DEFAULT_OPUS_MODEL": "claude-opus-5-5-high",
+        "ANTHROPIC_DEFAULT_SONNET_MODEL": "claude-sonnet-5-5-high",
+        "ANTHROPIC_DEFAULT_HAIKU_MODEL": "gemini-4-hydrogen-xhigh",
+    }
+    want = {
+        "opus": "claude-opus-5-5-high",
+        "sonnet": "claude-sonnet-5-5-high",
+        "haiku": "gemini-4-hydrogen-xhigh",
+    }
+    assert rc.edge_tiers(inherited, route_env, route_models=True) == want
+    assert rc.edge_tiers(inherited, route_env, route_models=False) == {
+        "fable": "gpt-6.2-astra", "opus": "gemini-4-neon", "haiku": "deepseek-v4.1-flash"}
+    rec = rc.edge_record(99, 47769, tmp_path / "ca.pem", "http://127.0.0.1:51010",
+                         route_env, inherited, route_models=True)
+    assert rec["tiers"] == want
+    senv = rc.session_env(inherited, route_env, route_models=True)
+    assert "ANTHROPIC_DEFAULT_FABLE_MODEL" not in senv
+    assert senv["ANTHROPIC_DEFAULT_OPUS_MODEL"] == "claude-opus-5-5-high"
+    assert senv["ANTHROPIC_DEFAULT_HAIKU_MODEL"] == "gemini-4-hydrogen-xhigh"
+
+    # Prove own_edge hands RC_TIERS from route_env (not os.environ) to edge-proxy.
+    for k, v in inherited.items():
+        if k.startswith("ANTHROPIC_"):
+            monkeypatch.setenv(k, v)
+    monkeypatch.setattr(rc, "STATE", tmp_path / "state")
+    monkeypatch.setattr(rc, "resolve_route", lambda p: dict(route_env))
+    monkeypatch.setattr(rc, "retire_route_with", lambda pid, h: None)
+    monkeypatch.setattr(rc, "provider_endpoint", lambda r, e: "http://127.0.0.1:51010")
+    monkeypatch.setattr(rc, "edge_started", lambda pid: "start-99")
+    monkeypatch.setattr(rc, "sweep_orphans", lambda p: None)
+    monkeypatch.setattr(rc, "strip_env", lambda: ())
+    seen = {}
+    class FakeProxy:
+        def poll(self): return None
+    def fake_popen(cmd, **kw):
+        seen["env"] = kw["env"]
+        os.unlink(kw["env"]["RC_KEY_FILE"])
+        (tmp_path / "state" / "edge-ca" / "ca.pem").write_text("ca")
+        return FakeProxy()
+    monkeypatch.setattr(rc, "subprocess", ScriptedPopen(rc.subprocess, fake_popen))
+    monkeypatch.setattr(rc, "wait_listening", lambda *a, **kw: None)
+    args = rc.argparse.Namespace(debug=False)
+    rc.own_edge("agy", 99, args, 47769, route_models=True)
+    assert json.loads(seen["env"]["RC_TIERS"]) == want
+
+
 def test_adapter_keeps_the_ambient_proxy_but_no_inherited_credential(monkeypatch):
     # The session loses every proxy (its one proxy is the edge proxy), but the
     # adapter dials the route's real endpoint and must reach it the same way

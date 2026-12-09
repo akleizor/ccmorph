@@ -582,6 +582,7 @@ def tier_map(text: str, profile: dict[str, str] | None = None) -> dict[str, str]
 
 
 _profile_tiers: dict[str, dict[str, str]] = {}   # route -> its last read tier map
+_profile_types: dict[str, str] = {}              # route -> its last read profile type
 _unread_routes: set[str] = set()                 # routes whose failed read was logged
 
 
@@ -591,9 +592,12 @@ def read_profile_tiers(route: str) -> dict[str, str] | None:
     try:
         out = subprocess.run([str(rc_module().ADAPTER), "cli", "get", route, "--json"],
                              stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=30)
-        tiers = json.loads(out.stdout)["tiers"] if out.returncode == 0 else None
+        doc = json.loads(out.stdout) if out.returncode == 0 else None
+        tiers = doc["tiers"] if isinstance(doc, dict) else None
     except (OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError):
         return None
+    if isinstance(doc, dict) and isinstance(doc.get("type"), str):
+        _profile_types[route] = doc["type"]
     return tiers if isinstance(tiers, dict) else None
 
 
@@ -603,9 +607,11 @@ def profile_stamps(routes) -> tuple:
 
 
 def route_tiers(route: str, text: str) -> dict[str, str]:
-    """The tiers a host of route pins: tier_map over the profile's map. A failed
-    read keeps the last map read for the route (none: the `tier.` lines alone),
-    so a passing failure restarts no host, and is logged once per episode."""
+    """The tiers a host of route pins: tier_map over the profile's map. A provider
+    route (agy) keeps every alias it declares, same-family ids included, matching
+    ccmorph-rc's edge_tiers(route_models=True). A failed read keeps the last map
+    read for the route (none: the `tier.` lines alone), so a passing failure
+    restarts no host, and is logged once per episode."""
     read = read_profile_tiers(route)
     if read is None:
         if route not in _unread_routes:
@@ -616,6 +622,8 @@ def route_tiers(route: str, text: str) -> dict[str, str]:
     else:
         _unread_routes.discard(route)
         _profile_tiers[route] = read
+    if _profile_types.get(route) == "provider":
+        return {a: m for a, m in read.items() if isinstance(m, str) and m and a in ALIAS_ENV}
     return {a: m for a, m in tier_map(text, read).items() if a in ALIAS_ENV}
 
 
@@ -866,10 +874,13 @@ class Host:
             return pid
         return None
 
+    def tier_env(self) -> dict:
+        return {ALIAS_ENV[a]: m for a, m in self.tiers.items() if a in ALIAS_ENV}
+
     def child_env(self) -> dict:
         """What a host of this folder starts with: ours, plus the tier pins the
         config asks for."""
-        return {**os.environ, **{ALIAS_ENV[a]: m for a, m in self.tiers.items() if a in ALIAS_ENV}}
+        return {**os.environ, **self.tier_env()}
 
     def start(self) -> None:
         if self.edge:
@@ -884,7 +895,8 @@ class Host:
             self.next_try = time.time() + BACKOFF_MAX
             return
         if self.edge and (live := edge_ready(self.route)):
-            want = rc_module().pinned_tiers(self.child_env())
+            want = rc_module().edge_tiers(
+                self.child_env(), self.tier_env(), _profile_types.get(self.route) == "provider")
             pid = int(live["pid"])
             if live.get("tiers") != want:
                 # An edge from before a restart pins the tiers it was started with and

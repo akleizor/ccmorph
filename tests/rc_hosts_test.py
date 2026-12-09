@@ -1534,6 +1534,41 @@ def test_a_profile_tier_reaches_a_host_without_a_tier_line(tmp_path, monkeypatch
     assert envs[str(m.EDGES.parent)]["ANTHROPIC_DEFAULT_HAIKU_MODEL"] == "deepseek-v4.1-flash"
 
 
+def test_provider_route_keeps_same_family_tiers_and_adopts_edge_under_ambient_env(tmp_path, monkeypatch):
+    """A provider route (agy) serves claude-opus-5-5-high / claude-sonnet-5-5-high,
+    not bare claude-opus-5-5: route_tiers must keep all four tiers (not drop
+    same-family aliases), and Host.start must adopt a live agy edge pinning those
+    four tiers even if the supervisor inherited another profile's tier env."""
+    m = load()
+    agy_tiers = {
+        "fable": "claude-opus-5-5-high",
+        "opus": "claude-opus-5-5-high",
+        "sonnet": "claude-sonnet-5-5-high",
+        "haiku": "gemini-4-hydrogen-xhigh",
+    }
+    doc = json.dumps({"profile": "agy", "type": "provider", "tiers": agy_tiers})
+    real_run = m.subprocess.run
+    def fake_run(cmd, **kw):
+        if len(cmd) >= 4 and cmd[1:4] == ["cli", "get", "agy"]:
+            return subprocess.CompletedProcess(cmd, 0, doc, "")
+        return real_run(cmd, **kw)
+    monkeypatch.setattr(m.subprocess, "run", fake_run)
+    monkeypatch.setenv("ANTHROPIC_DEFAULT_FABLE_MODEL", "gpt-6.2-astra")
+    monkeypatch.setenv("ANTHROPIC_DEFAULT_OPUS_MODEL", "gemini-4-neon")
+    got = m.route_tiers("agy", "route=agy\n")
+    assert got == agy_tiers
+
+    killed = []
+    monkeypatch.setattr(m.os, "kill", lambda pid, sig: killed.append((pid, sig)))
+    monkeypatch.setattr(m, "probe", lambda pid: "gone" if any(p == pid for p, _ in killed) else "alive")
+    monkeypatch.setattr(m, "is_our_edge", lambda pid, route: True)
+    monkeypatch.setattr(m, "edge_ready", lambda route: {"pid": 777, "tiers": dict(agy_tiers)})
+    edge_host = m.Host(str(tmp_path / "edge"), "agy", tiers=got)
+    edge_host.edge = True
+    edge_host.start()
+    assert killed == []                                          # adopted cleanly, no restart loop
+
+
 def test_a_tier_set_on_the_route_profile_restarts_the_hosts_with_no_config_edit(tmp_path, monkeypatch):
     """2026-11-24: Stark's phone control sets a tier in the route profile's file, but
     the supervisor reloaded only when rc-hosts changed, so the phone's pick reached no
