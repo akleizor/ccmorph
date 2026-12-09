@@ -89,9 +89,13 @@ class ModelSelection(unittest.TestCase):
         # tmp.cleanup, so this LIFO cleanup kills the stub's recorded pid first.
         self.addCleanup(fake_adapter.reap, self.state / 'libexec/ccmorph-core')
         path = f'{self.home}/bin:/usr/bin:/bin:{Path(shutil.which("zsh")).parent}'
+        # TMPDIR rides with the rest of the hermetic environment: a launch
+        # without it falls back to the machine's /tmp, which is not always
+        # writable, and the launch then dies before the gateway answers.
         self.env = {'HOME': str(self.home), 'PATH': path, 'LANG': 'C.UTF-8',
                     'XDG_CONFIG_HOME': str(self.home / '.config'),
-                    'CCMORPH_STATE_DIR': str(self.state), 'CCMORPH_LIB_DIR': str(self.state / 'lib')}
+                    'CCMORPH_STATE_DIR': str(self.state), 'CCMORPH_LIB_DIR': str(self.state / 'lib'),
+                    'TMPDIR': str(self.home)}
         # Native token profile (no routing) and a routed gateway with pinned windows.
         (self.state / 'tp.conf').write_text('type=token\ntoken=t\nmodel=sonnet\n')
         (self.state / 'gw.conf').write_text(
