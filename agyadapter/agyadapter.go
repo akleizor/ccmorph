@@ -158,13 +158,22 @@ func (s *Server) loadModels(ctx context.Context) ([]Model, error) {
 		var rows []Model
 		if err == nil {
 			rows = make([]Model, 0, len(list))
+			seen := make(map[string]bool, len(list))
 			for _, m := range list {
-				rows = append(rows, Model{
-					ID:                 m.ID,
-					Object:             "model",
-					DisplayName:        m.Name,
-					SupportedEndpoints: []string{"/v1/messages"},
-				})
+				seen[m.ID] = true
+				rows = append(rows, newAgyModelRow(m.ID, m.Name))
+			}
+			// Also expose each effort-suffixed family's bare base id (e.g.
+			// "gemini-4-neon") so users can pick a bare model and control effort
+			// directly from Claude Code's /effort UI instead of baking a tier
+			// into the model id.
+			for _, m := range list {
+				base, ok := util.StripAgyEffortSuffix(m.ID)
+				if !ok || seen[base] {
+					continue
+				}
+				seen[base] = true
+				rows = append(rows, newAgyModelRow(base, util.StripAgyEffortLabel(m.Name)))
 			}
 		}
 
@@ -241,26 +250,23 @@ type agyOpts struct {
 	workDir    string
 }
 
-// hasEffortSuffix reports whether an agy model id already bakes an effort tier
-// into its name (e.g. model-alpha-low, gemini-4-hydrogen-xhigh). agy
-// rejects combining such a model id with --effort of another level.
-func hasEffortSuffix(model string) bool {
-	low := strings.ToLower(model)
-	for _, s := range []string{"-none", "-low", "-medium", "-high", "-xhigh", "-max"} {
-		if strings.HasSuffix(low, s) {
-			return true
-		}
+func newAgyModelRow(id, name string) Model {
+	return Model{
+		ID:                 id,
+		Object:             "model",
+		DisplayName:        name,
+		SupportedEndpoints: []string{"/v1/messages"},
 	}
-	return false
 }
 
 func resolveEffort(model string, req messagesRequest) string {
-	if hasEffortSuffix(model) {
+	// Effort-suffixed agy model ids (e.g. gemini-4-hydrogen-xhigh) already fix
+	// the tier; agy rejects combining them with a conflicting --effort flag.
+	if _, ok := util.StripAgyEffortSuffix(model); ok {
 		return ""
 	}
 	if req.OutputConfig != nil {
-		switch e := strings.ToLower(strings.TrimSpace(req.OutputConfig.Effort)); e {
-		case "none", "low", "medium", "high", "xhigh", "max":
+		if e := strings.ToLower(strings.TrimSpace(req.OutputConfig.Effort)); util.IsAgyEffort(e) {
 			return e
 		}
 	}

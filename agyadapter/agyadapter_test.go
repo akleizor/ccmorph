@@ -497,8 +497,12 @@ func TestModelsListIsTheAnthropicShape(t *testing.T) {
 	if err := json.Unmarshal(rec.Body.Bytes(), &list); err != nil {
 		t.Fatal(err)
 	}
-	if len(list.Data) != 2 || list.Data[0].Object != "model" || list.Data[0].DisplayName != "Gemini 4 Carbon (Low)" {
+	if len(list.Data) != 4 || list.Data[0].Object != "model" || list.Data[0].DisplayName != "Gemini 4 Carbon (Low)" {
 		t.Fatalf("listing = %+v", list.Data)
+	}
+	if list.Data[2].ID != "gemini-4-carbon" || list.Data[2].DisplayName != "Gemini 4 Carbon" ||
+		list.Data[3].ID != "claude-sonnet-5-5" || list.Data[3].DisplayName != "Claude Sonnet 5.5" {
+		t.Fatalf("bare model rows = %+v", list.Data[2:])
 	}
 	for _, row := range list.Data {
 		if len(row.SupportedEndpoints) != 1 || row.SupportedEndpoints[0] != "/v1/messages" {

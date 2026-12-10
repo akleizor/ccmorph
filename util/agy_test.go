@@ -15,3 +15,26 @@ func TestParseAgyModelsReadsTabRows(t *testing.T) {
 		t.Fatalf("row 1 = %+v", got[1])
 	}
 }
+
+func TestStripAgyEffortSuffixAndProviderModelServedBare(t *testing.T) {
+	if base, ok := StripAgyEffortSuffix("gemini-4-neon-xhigh"); !ok || base != "gemini-4-neon" {
+		t.Fatalf("StripAgyEffortSuffix(gemini-4-neon-xhigh) = %q, %v", base, ok)
+	}
+	if _, ok := StripAgyEffortSuffix("gemini-pro-orchestrator"); ok {
+		t.Fatalf("StripAgyEffortSuffix(gemini-pro-orchestrator) = true, want false")
+	}
+	if got := StripAgyEffortLabel("Gemini 4 Neon (XHigh)"); got != "Gemini 4 Neon" {
+		t.Fatalf("StripAgyEffortLabel = %q, want Gemini 4 Neon", got)
+	}
+
+	discovered := map[string]int64{"gemini-4-neon-high": 1000000}
+	misses := map[string]string{"claude-sonnet-5-5-low": "no size"}
+	for _, want := range []string{"gemini-4-neon", "claude-sonnet-5-5", "gemini-4-neon-high"} {
+		if got := ProviderModelServed(want, discovered, misses); got != ServedYes {
+			t.Fatalf("ProviderModelServed(%q) = %v, want ServedYes", want, got)
+		}
+	}
+	if got := ProviderModelServed("unknown-model", discovered, misses); got != ServedNo {
+		t.Fatalf("ProviderModelServed(unknown-model) = %v, want ServedNo", got)
+	}
+}

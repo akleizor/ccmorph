@@ -39,8 +39,11 @@ func TestAgyModelKnown(t *testing.T) {
 	if got := l.modelKnown("agy", "claude-unsizeable"); got != 0 {
 		t.Fatalf("modelKnown(probed miss claude-unsizeable) = %d, want 0", got)
 	}
-	if got := l.modelKnown("agy", "claude-alpha"); got != 1 {
-		t.Fatalf("modelKnown(absent bare claude-alpha) = %d, want 1", got)
+	if got := l.modelKnown("agy", "claude-alpha"); got != 0 {
+		t.Fatalf("modelKnown(bare claude-alpha of claude-alpha-high) = %d, want 0", got)
+	}
+	if got := l.modelKnown("agy", "claude-absent"); got != 1 {
+		t.Fatalf("modelKnown(absent claude-absent) = %d, want 1", got)
 	}
 
 	// Unprobed agy profile: must not falsely refuse Claude-family IDs before probe.
