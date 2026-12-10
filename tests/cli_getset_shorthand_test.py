@@ -274,7 +274,7 @@ class GetSetShorthandTest(unittest.TestCase):
                            'model=served-model\n'
                            'effort=high\n'
                            'env.ANTHROPIC_DEFAULT_HAIKU_MODEL=deepseek-v4.1-flash\n')
-        want = {'profile', 'type', 'base_url', 'model', 'effort', 'tiers'}
+        want = {'profile', 'type', 'base_url', 'model', 'effort', 'tiers', 'tiers_route'}
         # A single saved profile answers every position of --json.
         for command in (('get', 'gw', '--json'), ('get', '--json', 'gw'),
                         ('get', '--json')):

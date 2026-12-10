@@ -103,7 +103,7 @@ func (l *launcher) inspect(args []string) int {
 
 	// Window only when it is a probed fact about a routed model: an unprobed
 	// default is not reported as though it were measured.
-	if model != "" && typ == "apikey" {
+	if model != "" && (typ == "apikey" || typ == "provider") {
 		tok, unprobed, source := "", "1", "probed"
 		if l.migrateState() {
 			if win := l.coreNoCeiling(l.windowEnv(name), "model-window", name, model); win != "" {

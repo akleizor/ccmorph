@@ -14,6 +14,7 @@ import (
 	"strconv"
 	"strings"
 	"syscall"
+	"time"
 	"unicode"
 
 	"github.com/akleizor/ccmorph/ctxwindow"
@@ -80,7 +81,7 @@ func (l *launcher) add(args []string) int {
 		if _, _, ok := methodAction(v, providers, haveBridge); !ok {
 			return "", "not a sign-in method — enter a number from the list or a name", false
 		}
-		if !haveBridge && v == "4" {
+		if !haveBridge && v == strconv.Itoa(4+len(providers)) {
 			v = "more"
 		}
 		return v, "", true
@@ -209,7 +210,7 @@ func (l *launcher) menu(mode, title, rows, footer, inputEnded string, match func
 // answers: the More sign-ins row exists without the bridge alone, so `more`
 // with the bridge on PATH re-asks like any unlisted word (#727).
 func methodAction(choice string, providers []string, haveBridge bool) (kind, provider string, ok bool) {
-	if !haveBridge && choice == "4" {
+	if !haveBridge && choice == strconv.Itoa(4+len(providers)) {
 		choice = "more"
 	}
 	switch choice {
@@ -887,14 +888,18 @@ func (l *launcher) addProvider(name, provider string) int {
 }
 
 // addProviders is the provider logins the add menu offers, other than Claude:
-// each one needs a provider bridge (cliproxyapi) on PATH. ok is false when the
-// bridge is missing, so the menu can offer the step that turns them on (#283).
+// agy (when the Antigravity CLI is on PATH) plus cliproxyapi's logins. ok is
+// whether cliproxyapi is installed, so the menu can offer the step that turns
+// on the cliproxyapi browser/device logins (#283).
 func addProviders() ([]string, bool) {
 	var out []string
+	if _, err := exec.LookPath("agy"); err == nil {
+		out = append(out, "agy")
+	}
 	list, ok := providerList()
 	if ok {
 		for _, p := range list {
-			if p != "claude" {
+			if p != "claude" && p != "agy" {
 				out = append(out, p)
 			}
 		}
@@ -946,6 +951,7 @@ type signInMode int
 const (
 	signInBrowser signInMode = iota
 	signInDevice
+	signInCLI
 	signInUnknown
 )
 
@@ -955,6 +961,8 @@ const (
 // browser and which need a device code.
 func providerSignInMode(provider string) (mode signInMode, product string) {
 	switch provider {
+	case "agy":
+		return signInCLI, "Google Antigravity CLI"
 	case "antigravity":
 		return signInBrowser, "Google Antigravity"
 	case "codex":
@@ -986,14 +994,16 @@ func providerDetail(p string) string {
 		return "Browser via cliproxyapi: " + product
 	case signInDevice:
 		return "May open a browser: device code via cliproxyapi: " + product
+	case signInCLI:
+		return "CLI sign-in via agy: " + product
 	}
 	return "Browser/device, may open a browser, cliproxyapi: " + providerLabel(p)
 }
 
 // providerSignInHelpGroups is help add's provider list, grouped by the method
-// each discovered login uses. Every group names cliproxyapi, the prerequisite
-// a machine without the bridge lacks; the device group says it can open a
-// browser, the one side effect a scripted reader must know before choosing.
+// each discovered login uses. Every group names its prerequisite (agy or
+// cliproxyapi); the device group says it can open a browser, the one side
+// effect a scripted reader must know before choosing.
 func providerSignInHelpGroups(providers []string) []string {
 	groups := map[signInMode][]string{}
 	for _, p := range providers {
@@ -1001,6 +1011,9 @@ func providerSignInHelpGroups(providers []string) []string {
 		groups[mode] = append(groups[mode], providerLabel(p))
 	}
 	var out []string
+	if names := groups[signInCLI]; len(names) > 0 {
+		out = append(out, "CLI sign-in through agy: "+strings.Join(names, ", ")+".")
+	}
 	if names := groups[signInBrowser]; len(names) > 0 {
 		out = append(out, "Browser sign-in through cliproxyapi: "+strings.Join(names, ", ")+".")
 	}
@@ -1025,12 +1038,33 @@ func providerSignInNotice(provider string) string {
 		return "Opening your browser to sign in to " + product
 	case signInDevice:
 		return "Starting device sign-in to " + product + " (may open a browser)"
+	case signInCLI:
+		return "Checking " + product + " (agy) sign-in"
 	}
 	return "Starting sign-in to " + providerLabel(provider) + " (may open a browser)"
 }
 
-// providerLogin is _ccm_provider_login: cliproxyapi's browser login into auth/<name>.
+// providerLogin verifies or completes a provider's sign-in. For agy, the
+// Antigravity CLI owns its own sign-in (verified via `agy models`, no
+// cliproxyapi or auth/ dir). Other providers run cliproxyapi's login into
+// auth/<name>.
 func (l *launcher) providerLogin(name, provider string) bool {
+	if provider == "agy" {
+		bin, err := exec.LookPath("agy")
+		if err != nil {
+			l.err("agy not found on PATH — install the Antigravity CLI")
+			return false
+		}
+		fmt.Println(l.dim + providerSignInNotice(provider) + l.reset)
+		ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+		defer cancel()
+		models, err := util.AgyModels(ctx, bin)
+		if err != nil || len(models) == 0 {
+			l.err("agy is not signed in — run 'agy' to sign in with the Antigravity CLI, then retry")
+			return false
+		}
+		return true
+	}
 	bin, err := exec.LookPath("cliproxyapi")
 	if err != nil {
 		l.err("cliproxyapi not found — install it: " + util.ClipInstallStep())
@@ -1167,6 +1201,9 @@ func (l *launcher) login(args []string) int {
 	}
 	if !l.providerLogin(name, f["provider"]) {
 		return 1
+	}
+	if f["provider"] == "agy" {
+		fmt.Println("Antigravity CLI (agy) is signed in (to switch accounts, run: agy)")
 	}
 	return 0
 }

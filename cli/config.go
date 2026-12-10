@@ -169,16 +169,23 @@ func (l *launcher) getSet(verb string, args []string) int {
 			out["effort"], _ = l.configStoreQ("get", name, "effort")
 			// The tier map a launch serves, through resolveTier, so a caller that
 			// pins tiers (the Remote Control supervisor) reads them here rather
-			// than keeping a second copy that drifts.
+			// than keeping a second copy that drifts. tiers_route carries only the
+			// profile's own conf-declared tier env values (no settings.json
+			// fallback), matching _route_env for provider edges.
 			tiers := map[string]string{}
+			tiersRoute := map[string]string{}
 			for _, tier := range modelid.TierWords {
 				if m, ok := resolveTier(tier,
 					func(key string) (string, bool) { v, ok := f["env."+key]; return v, ok },
 					func(tier string) (string, bool) { return l.tierAlias(name, tier) }); ok {
 					tiers[tier] = m
 				}
+				if m := strings.TrimSpace(f["env."+modelid.TierEnvKey(tier)]); m != "" {
+					tiersRoute[tier] = m
+				}
 			}
 			out["tiers"] = tiers
+			out["tiers_route"] = tiersRoute
 			b, _ := json.Marshal(out)
 			fmt.Println(string(b))
 			return 0

@@ -20,7 +20,7 @@ func (l *launcher) models(args []string) int {
 		args = []string{"-i", args[0]}
 	}
 	if len(args) == 0 || args[0] == "-i" || args[0] == "--interactive" {
-		picked, ok := l.menuProfile("apikey")
+		picked, ok := l.menuProfile("apikey", "provider")
 		if !ok {
 			return 1
 		}

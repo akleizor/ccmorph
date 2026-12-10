@@ -518,6 +518,8 @@ func (l *launcher) doctor(name string, verbose bool) int {
 		// ready (#787).
 		if why := l.providerStartRefusal(name); why != "" {
 			report("FAIL", "provider bridge: "+why, why)
+		} else if f["provider"] == "agy" {
+			report("OK", "provider bridge: agy installed")
 		} else {
 			report("OK", "provider bridge: cliproxyapi installed, auth directory present")
 		}
@@ -722,7 +724,11 @@ func (l *launcher) doctor(name string, verbose bool) int {
 				}
 			}
 		case "provider":
-			report("INFO", "credentials: provider login (renew it: ccmorph login "+name+")")
+			if f["provider"] == "agy" {
+				report("INFO", "credentials: Antigravity CLI login (check or switch: ccmorph login "+name+")")
+			} else {
+				report("INFO", "credentials: provider login (renew it: ccmorph login "+name+")")
+			}
 		default:
 			report("SKIP", "credentials: none stored")
 		}

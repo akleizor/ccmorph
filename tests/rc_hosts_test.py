@@ -1569,6 +1569,71 @@ def test_provider_route_keeps_same_family_tiers_and_adopts_edge_under_ambient_en
     assert killed == []                                          # adopted cleanly, no restart loop
 
 
+def test_provider_route_uses_tiers_route_and_honors_explicit_tier_overrides(tmp_path, monkeypatch):
+    """Regression for #1294:
+    1) A provider route's tiers come from `tiers_route` (conf-only env.*), not `tiers`
+       (which can include ~/.claude/settings.json fallbacks absent from _route_env),
+       preventing an infinite edge restart loop.
+    2) Explicit `tier.<alias>=<model>` lines in rc-hosts still override the provider's
+       conf map and travel to ccmorph-rc via repeatable `--tier=alias=model` flags."""
+    m = load()
+    rc = m.rc_module()
+    conf_tiers = {"opus": "claude-alpha-high", "sonnet": "claude-beta-high"}
+    merged_tiers = {**conf_tiers, "haiku": "settings-fallback-haiku"}
+    doc = json.dumps({
+        "profile": "agy",
+        "type": "provider",
+        "tiers": merged_tiers,
+        "tiers_route": conf_tiers,
+    })
+    real_run = m.subprocess.run
+    def fake_run(cmd, **kw):
+        if len(cmd) >= 4 and cmd[1:4] == ["cli", "get", "agy"]:
+            return subprocess.CompletedProcess(cmd, 0, doc, "")
+        return real_run(cmd, **kw)
+    monkeypatch.setattr(m.subprocess, "run", fake_run)
+
+    # Without tier. lines, settings.json fallback must not enter route_tiers.
+    got_plain = m.route_tiers("agy", "route=agy\n")
+    assert got_plain == conf_tiers
+    assert "haiku" not in got_plain
+
+    # With an explicit tier. line, the override wins over conf_tiers.
+    got_over = m.route_tiers("agy", "route=agy\ntier.haiku=gemini-gamma-xhigh\n")
+    assert got_over == {**conf_tiers, "haiku": "gemini-gamma-xhigh"}
+
+    # Verify ccmorph-rc's edge_tiers and session_env apply --tier overrides over route_env.
+    parsed = rc.parse_tier_overrides(["haiku=gemini-gamma-xhigh[1m]"])
+    route_env = {
+        "ANTHROPIC_DEFAULT_OPUS_MODEL": "claude-alpha-high",
+        "ANTHROPIC_DEFAULT_SONNET_MODEL": "claude-beta-high",
+    }
+    assert rc.edge_tiers({"ANTHROPIC_DEFAULT_OPUS_MODEL": "other"}, route_env, True, parsed) == {
+        "opus": "claude-alpha-high",
+        "sonnet": "claude-beta-high",
+        "haiku": "gemini-gamma-xhigh",
+    }
+    senv = rc.session_env({"ANTHROPIC_DEFAULT_OPUS_MODEL": "other"}, route_env, True, parsed)
+    assert senv["ANTHROPIC_DEFAULT_HAIKU_MODEL"] == "gemini-gamma-xhigh"
+    assert senv["ANTHROPIC_DEFAULT_OPUS_MODEL"] == "claude-alpha-high"
+
+    # Host.start passes --tier=alias=model when spawning a provider edge.
+    spawned = []
+    monkeypatch.setattr(m, "edge_ready", lambda route: None)
+    monkeypatch.setattr(m, "LOGS", tmp_path / "logs")
+    edge_host = m.Host(str(tmp_path / "edge"), "agy", tiers=got_over)
+    edge_host.edge = True
+    def fake_popen(cmd, **kw):
+        spawned.append(cmd)
+        return FakeProc()
+    monkeypatch.setattr(m.subprocess, "Popen", fake_popen)
+    edge_host.start()
+    assert len(spawned) == 1
+    assert "--tier=haiku=gemini-gamma-xhigh" in spawned[0]
+    assert "--tier=opus=claude-alpha-high" in spawned[0]
+    assert "--edge" in spawned[0]
+
+
 def test_a_tier_set_on_the_route_profile_restarts_the_hosts_with_no_config_edit(tmp_path, monkeypatch):
     """2026-11-24: Stark's phone control sets a tier in the route profile's file, but
     the supervisor reloaded only when rc-hosts changed, so the phone's pick reached no
