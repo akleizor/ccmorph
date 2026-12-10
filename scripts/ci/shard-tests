@@ -23,6 +23,7 @@ def main(argv):
         "live_lock_verbs_test.py": 250_000,
         "suite_signal_cleanup_test.py": 250_000,
         "cli_picker_test.py": 200_000,
+        "doctor_test.py": 200_000,
         "behaviour_coverage_test.py": 150_000,
     }
     def _weight(p: Path) -> int:

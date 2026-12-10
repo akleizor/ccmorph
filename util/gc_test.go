@@ -64,6 +64,13 @@ func TestGCReapsWhatAKilledLaunchLeaves(t *testing.T) {
 		return s
 	}
 	self := mark(os.Getpid())
+	// When a precompiled shard binary starts and spawns recycled within the same
+	// kernel clock tick (10 ms Linux jiffy), both share one start token; pick a
+	// distinct token so the dead-owner mark never matches the recycled holder.
+	deadMark := self
+	if deadMark == mark(recycled.Process.Pid) {
+		deadMark = "1.000000"
+	}
 
 	root := t.TempDir()
 	state, tmp := filepath.Join(root, "state"), filepath.Join(root, "tmp")
@@ -111,7 +118,7 @@ func TestGCReapsWhatAKilledLaunchLeaves(t *testing.T) {
 	ancient := time.Date(2000, 1, 1, 0, 0, 0, 0, time.UTC)
 	deadViewTmp := view(tmp, "ccmorph-private.1", "999997", "")
 	deadViewRun := view(filepath.Join(state, "run"), "ccmorph-private.2", "999996", "")
-	recycledView := view(tmp, "ccmorph-private.3", strconv.Itoa(recycled.Process.Pid), self)
+	recycledView := view(tmp, "ccmorph-private.3", strconv.Itoa(recycled.Process.Pid), deadMark)
 	claudeView := view(tmp, "ccmorph-private.4", strconv.Itoa(claude.Process.Pid), mark(claude.Process.Pid))
 	youngView := view(filepath.Join(state, "run"), "ccmorph-private.5", "999995", "")
 	noOwner := view(filepath.Join(state, "run"), "ccmorph-private.6", "", "")
@@ -130,7 +137,7 @@ func TestGCReapsWhatAKilledLaunchLeaves(t *testing.T) {
 	// A recycled pid whose record reads newer than its holder's start, so
 	// that no clock could call the holder later, is still not the claude: the
 	// marks differ, and the view goes (#218).
-	lateView := view(tmp, "ccmorph-private.9", strconv.Itoa(recycled.Process.Pid), self)
+	lateView := view(tmp, "ccmorph-private.9", strconv.Itoa(recycled.Process.Pid), deadMark)
 	// An owner kill(2) answers EPERM for may be a live session in another
 	// sandbox: its view stays, as any cannot-tell does (#189). Only a runner
 	// where pid 1 is another user's can show it.
