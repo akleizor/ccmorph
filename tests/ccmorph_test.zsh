@@ -28,6 +28,7 @@ ccmorph_test_scrub_runner_env() {
 ccmorph_test_scrub_runner_env
 
 readonly SCRIPT_DIR="${0:A:h}"
+readonly SCRIPT_FILE="${0:A}"
 readonly REPO_ROOT="${SCRIPT_DIR:h}"
 readonly CCMORPH_SOURCE="$REPO_ROOT/tests/core_lib.zsh"
 # The launch and cli paths run in the compiled core, so a checkout has no
@@ -89,7 +90,6 @@ readonly REAL_HOME="$HOME"
 
 typeset -gi tests_run=0
 typeset -gi tests_failed=0
-typeset -gi tests_seen=0
 # Tests the filter passed, before the shard decides who runs them: the
 # summary-time guard distinguishes 'matched no test anywhere' from 'this
 # shard holds no copy of a test the filter matched elsewhere'.
@@ -2956,39 +2956,59 @@ test_launch_sizes_without_waiting_on_the_network() {
   return $rc
 }
 
-test_launch_interactive_with_an_account_asks_only_the_model() {
-  # Position is the whole contract: with the profile already named, `-i` must not
-  # ask for it again. Every spelling of "the profile is given" behaves the same.
-  local form test_home actual rc=0
-  for form in '-a alpha' '--profile alpha' '--profile=alpha' 'run alpha' 'run -i alpha'; do
-    test_home=$(mktemp -d)
-    setup_home "$test_home"
-    fake_gateway
-    fake_fzf
-    write_apikey_conf alpha 'api_key=sk-test-alpha' 'base_url=https://gateway.invalid'
-    source "$CCMORPH_SOURCE"
+# Position is the whole contract: with the profile already named, `-i` must not
+# ask for it again. Every spelling of "the profile is given" behaves the same;
+# each spelling is a registered test of its own so the shard deal can run them
+# side by side, on isolated homes, instead of serialising one 20 s test.
+_ccm_test_only_model_launch() {
+  local form="$1" test_home actual rc=0
+  test_home=$(mktemp -d)
+  setup_home "$test_home"
+  fake_gateway
+  fake_fzf
+  write_apikey_conf alpha 'api_key=sk-test-alpha' 'base_url=https://gateway.invalid'
+  source "$CCMORPH_SOURCE"
 
-    case "$form" in
-      '-a alpha')        _ccm_launch -a alpha -i prompt || rc=1 ;;
-      '--profile alpha') _ccm_launch --profile alpha -i prompt || rc=1 ;;
-      'run alpha')       ccmorph run alpha -i prompt || rc=1 ;;
-      'run -i alpha')    ccmorph run -i alpha prompt || rc=1 ;;
-      *)                 _ccm_launch --profile=alpha -i prompt || rc=1 ;;
-    esac
-    actual="$(<"$CCMORPH_TEST_LOG")"
-    assert_contains "$actual" 'API_KEY=sk-test-alpha' \
-      "$form -i must launch that profile without asking again" || rc=1
-    assert_contains "$actual" 'MODEL_ENV=alpha-chat' \
-      "$form -i must still ask for the model" || rc=1
-    # The profile chooser must never have run: only the MODEL list was offered, and
-    # the model rows carry no credential.
-    if [[ -f "$HOME/fzf.input" ]] && grep -q 'sk-test-' "$HOME/fzf.input"; then
-      print -u2 -- "$form -i ran the profile chooser it should have skipped"
-      rc=1
-    fi
-    rm -rf "$test_home"
-  done
+  case "$form" in
+    '-a alpha')        _ccm_launch -a alpha -i prompt || rc=1 ;;
+    '--profile alpha') _ccm_launch --profile alpha -i prompt || rc=1 ;;
+    'run alpha')       ccmorph run alpha -i prompt || rc=1 ;;
+    'run -i alpha')    ccmorph run -i alpha prompt || rc=1 ;;
+    *)                 _ccm_launch --profile=alpha -i prompt || rc=1 ;;
+  esac
+  actual="$(<"$CCMORPH_TEST_LOG")"
+  assert_contains "$actual" 'API_KEY=sk-test-alpha' \
+    "$form -i must launch that profile without asking again" || rc=1
+  assert_contains "$actual" 'MODEL_ENV=alpha-chat' \
+    "$form -i must still ask for the model" || rc=1
+  # The profile chooser must never have run: only the MODEL list was offered, and
+  # the model rows carry no credential.
+  if [[ -f "$HOME/fzf.input" ]] && grep -q 'sk-test-' "$HOME/fzf.input"; then
+    print -u2 -- "$form -i ran the profile chooser it should have skipped"
+    rc=1
+  fi
+  rm -rf "$test_home"
   return $rc
+}
+
+test_launch_interactive_with_an_account_asks_only_the_model_a_flag() {
+  _ccm_test_only_model_launch '-a alpha'
+}
+
+test_launch_interactive_with_an_account_asks_only_the_model_profile_flag() {
+  _ccm_test_only_model_launch '--profile alpha'
+}
+
+test_launch_interactive_with_an_account_asks_only_the_model_profile_equals() {
+  _ccm_test_only_model_launch '--profile=alpha'
+}
+
+test_launch_interactive_with_an_account_asks_only_the_model_run_positional() {
+  _ccm_test_only_model_launch 'run alpha'
+}
+
+test_launch_interactive_with_an_account_asks_only_the_model_run_with_i() {
+  _ccm_test_only_model_launch 'run -i alpha'
 }
 
 # #377: the launch picker must open on the profile's saved model, marked the
@@ -9197,64 +9217,82 @@ test_the_launch_hazard_advisory_matches_switch_hazard_warn() {
 # the environment must carry the percentage the launch settled on, the folded record
 # must name the trigger THAT percentage produces, and the fallback -- which sizes
 # after the injection -- must say exactly the same thing.
-test_the_hazard_record_sizes_from_the_percentage_the_launch_injects() {
-  local case rc=0 test_home actual advise_from_record value
+# One layer spelling, its isolated home, and the percentage and trigger the
+# engine must size from it. Each spelling is a registered test of its own so the
+# shard deal can run them side by side instead of serialising one long test.
+# usable = 1,000,000 - 20,000 = 980,000, so the trigger is the smaller of
+# 980,000*pct/100 and 980,000 - 13,000. A layer value the engine cannot parse
+# leaves the injected fleet policy of 80 in charge.
+_ccm_test_hazard_percentage_case() {
+  local case="$1" want_pct="$2" want_trigger="$3"
+  local test_home actual advise_from_record value rc=0
   local -a conf
-  # usable = 1,000,000 - 20,000 = 980,000, so the trigger is the smaller of
-  # 980,000*pct/100 and 980,000 - 13,000. A layer value the engine cannot parse
-  # leaves the injected fleet policy of 80 in charge.
-  local -A want_pct want_trigger
-  want_pct=(policy73 73 absent 75 conf60 60 layer70 '<unset>' malformed 80)
-  want_trigger=(policy73 715k absent 735k conf60 588k layer70 686k malformed 784k)
+  test_home=$(mktemp -d)
+  setup_home "$test_home"
+  printf '%s\n' '#!/bin/sh' 'cat <<JSON' '{"data":[]}' 'JSON' > "$HOME/bin/curl"
+  chmod +x "$HOME/bin/curl"
+  make_fake_curl_probe_aware
+  mkdir -p "$HOME/.config/ccmorph/profiles/gw"
+  print -r -- '{"availableModels":["roomy","kimi-k3"]}' \
+    > "$HOME/.config/ccmorph/profiles/gw/settings.json"
+  conf=('type=proxy' 'base_url=http://gw.invalid' 'api_key=test-key' 'model=roomy')
+  case "$case" in
+    policy73)
+      print -r -- '{"schemaVersion":1,"autoCompactAtPercent":73}' \
+        > "$HOME/.agents/runtime/policies/context.json"
+      ;;
+    absent)
+      rm -f "$HOME/.agents/runtime/policies/context.json"
+      ;;
+    conf60)
+      conf+=('env.CLAUDE_AUTOCOMPACT_PCT_OVERRIDE=60')
+      ;;
+    layer70|malformed)
+      value=70
+      [[ "$case" == malformed ]] && value=broken
+      mkdir -p "$HOME/.claude"
+      printf '{"env":{"CLAUDE_AUTOCOMPACT_PCT_OVERRIDE":"%s"}}\n' "$value" \
+        > "$HOME/.claude/settings.json"
+      ;;
+  esac
+  printf '%s\n' "${conf[@]}" > "$HOME/.config/ccmorph/gw.conf"
+  write_profile_context gw roomy=1000000 kimi-k3=40000
+  source "$CCMORPH_SOURCE"
 
-  for case in policy73 absent conf60 layer70 malformed; do
-    test_home=$(mktemp -d)
-    setup_home "$test_home"
-    printf '%s\n' '#!/bin/sh' 'cat <<JSON' '{"data":[]}' 'JSON' > "$HOME/bin/curl"
-    chmod +x "$HOME/bin/curl"
-    make_fake_curl_probe_aware
-    mkdir -p "$HOME/.config/ccmorph/profiles/gw"
-    print -r -- '{"availableModels":["roomy","kimi-k3"]}' \
-      > "$HOME/.config/ccmorph/profiles/gw/settings.json"
-    conf=('type=proxy' 'base_url=http://gw.invalid' 'api_key=test-key' 'model=roomy')
-    case "$case" in
-      policy73)
-        print -r -- '{"schemaVersion":1,"autoCompactAtPercent":73}' \
-          > "$HOME/.agents/runtime/policies/context.json"
-        ;;
-      absent)
-        rm -f "$HOME/.agents/runtime/policies/context.json"
-        ;;
-      conf60)
-        conf+=('env.CLAUDE_AUTOCOMPACT_PCT_OVERRIDE=60')
-        ;;
-      layer70|malformed)
-        value=70
-        [[ "$case" == malformed ]] && value=broken
-        mkdir -p "$HOME/.claude"
-        printf '{"env":{"CLAUDE_AUTOCOMPACT_PCT_OVERRIDE":"%s"}}\n' "$value" \
-          > "$HOME/.claude/settings.json"
-        ;;
-    esac
-    printf '%s\n' "${conf[@]}" > "$HOME/.config/ccmorph/gw.conf"
-    write_profile_context gw roomy=1000000 kimi-k3=40000
-    source "$CCMORPH_SOURCE"
+  rm -f "$CCMORPH_TEST_LOG"
+  _ccm_launch -a gw prompt >/dev/null 2>&1 || { rm -rf "$test_home"; return 1; }
+  actual=$(<"$CCMORPH_TEST_LOG")
+  assert_contains "$actual" "AUTOCOMPACT_PCT=$want_pct" \
+    "the $case percentage must be the one the engine gets" || rc=1
+  advise_from_record=$(grep -m1 '^ADVISE=' "$CCMORPH_TEST_LOG" || true)
+  advise_from_record=${advise_from_record#ADVISE=}
+  assert_contains "$advise_from_record" "compacts at $want_trigger" \
+    "the folded record must size the $case trigger the launch injects" || rc=1
+  assert_contains "$advise_from_record" 'kimi-k3 limit 40k' \
+    "the $case advisory must name the model under the trigger" || rc=1
 
-    rm -f "$CCMORPH_TEST_LOG"
-    _ccm_launch -a gw prompt >/dev/null 2>&1 || { rm -rf "$test_home"; return 1; }
-    actual=$(<"$CCMORPH_TEST_LOG")
-    assert_contains "$actual" "AUTOCOMPACT_PCT=${want_pct[$case]}" \
-      "the $case percentage must be the one the engine gets" || rc=1
-    advise_from_record=$(grep -m1 '^ADVISE=' "$CCMORPH_TEST_LOG" || true)
-    advise_from_record=${advise_from_record#ADVISE=}
-    assert_contains "$advise_from_record" "compacts at ${want_trigger[$case]}" \
-      "the folded record must size the $case trigger the launch injects" || rc=1
-    assert_contains "$advise_from_record" 'kimi-k3 limit 40k' \
-      "the $case advisory must name the model under the trigger" || rc=1
-
-    rm -rf "$test_home"
-  done
+  rm -rf "$test_home"
   return $rc
+}
+
+test_the_hazard_record_sizes_from_the_percentage_the_launch_injects_policy() {
+  _ccm_test_hazard_percentage_case policy73 73 715k
+}
+
+test_the_hazard_record_sizes_from_the_percentage_the_launch_injects_absent() {
+  _ccm_test_hazard_percentage_case absent 75 735k
+}
+
+test_the_hazard_record_sizes_from_the_percentage_the_launch_injects_conf() {
+  _ccm_test_hazard_percentage_case conf60 60 588k
+}
+
+test_the_hazard_record_sizes_from_the_percentage_the_launch_injects_layer() {
+  _ccm_test_hazard_percentage_case layer70 '<unset>' 686k
+}
+
+test_the_hazard_record_sizes_from_the_percentage_the_launch_injects_malformed() {
+  _ccm_test_hazard_percentage_case malformed 80 784k
 }
 
 # The malformed mirror of the layer test above: the engine drops a percentage it
@@ -12879,7 +12917,11 @@ _ccm_terminal_tests=(
   test_launch_interactive_opens_on_the_saved_model_issue_377
   test_launch_interactive_resolves_a_real_model
   test_launch_interactive_resolves_the_account
-  test_launch_interactive_with_an_account_asks_only_the_model
+  test_launch_interactive_with_an_account_asks_only_the_model_a_flag
+  test_launch_interactive_with_an_account_asks_only_the_model_profile_flag
+  test_launch_interactive_with_an_account_asks_only_the_model_profile_equals
+  test_launch_interactive_with_an_account_asks_only_the_model_run_positional
+  test_launch_interactive_with_an_account_asks_only_the_model_run_with_i
   test_menu_keeps_a_catalogue_value_spelled_at_keep
   test_menu_returns_a_bare_model_id
   test_menu_with_no_account_chains_from_the_account_chooser
@@ -12910,12 +12952,424 @@ _ccm_run_test_under_a_terminal() {
   return $rc
 }
 
+# --- cost-aware shard deal ----------------------------------------------------
+# Round-robin by registration order deals every shard an equal count, not an
+# equal workload: the suite's cost is a long tail (measured PROFILE rows:
+# body + cleanup, median 2.6 s, heaviest 14.6 s), so one shard can inherit
+# several heavy tests and every other shard waits on it. Each process instead
+# deals the registered tests longest-first onto the least-loaded shard number,
+# so each shard carries about the same measured seconds.
+#
+# Costs are body + cleanup in centiseconds from a full PROFILE run of this file
+# (2026-12-10), plus per-case measurements for the tests split into one
+# registered test per independent form. That run was cut off by a parent
+# timeout; the last ten rows it printed are censored and are not listed. Those
+# names, like any test added since, cost the table's median and still join the
+# deal. A run_test call the registration scan cannot see (a name built at
+# runtime) is not in the deal and runs on shard 0, so it still runs exactly
+# once across the fan-out.
+typeset -gA _ccm_test_cost=(
+  test_a_bare_invocation_prints_usage_and_launches_nothing 293
+  test_a_bridged_path_entry_keeps_its_coresident_tools_issue_476 11
+  test_a_broken_settings_compose_does_not_take_the_window_facts_with_it 171
+  test_a_busy_launch_leaves_the_auth_files_alone_and_starts 1460
+  test_a_claude_default_still_sizes_the_route_for_switches 394
+  test_a_claude_id_keeps_claude_codes_own_window 410
+  test_a_conf_env_budget_pin_reaches_the_launch 210
+  test_a_conf_pinned_ceiling_still_gets_hazard_analysis 278
+  test_a_direct_launch_forwards_a_native_value_that_looks_like_a_launcher_flag 600
+  test_a_failed_migration_is_loud 197
+  test_a_flat_endpoint_declaration_yields_to_probe_at_launch 358
+  test_a_genuine_shared_window_is_not_mistaken_for_flat 421
+  test_a_hop_reads_the_catalogue_afresh 330
+  test_a_launch_keeps_stale_settings_that_carry_the_policy_issue_319 213
+  test_a_launch_refuses_a_dangling_policy_issue_308 236
+  test_a_launch_refuses_an_invalid_policy_issue_308 236
+  test_a_launch_refuses_stale_settings_when_canonical_is_invalid_issue_319 166
+  test_a_launch_refuses_stale_settings_when_the_lock_cannot_open_issue_319 165
+  test_a_launch_survives_a_settings_projection_it_cannot_write 275
+  test_a_launch_that_opens_no_session_answers_while_the_endpoint_is_down_issue_650 427
+  test_a_launch_without_the_adapter_never_carries_task_headers 222
+  test_a_layer_percentage_sizes_the_hazard_set 322
+  test_a_legacy_transport_key_is_reported_and_ignored 109
+  test_a_malformed_layer_percentage_leaves_the_injected_one_in_charge 336
+  test_a_mapped_alias_budgets_against_its_target 290
+  test_a_missing_argument_prints_usage_under_nounset 154
+  test_a_nested_launch_never_inherits_an_outer_advisory 217
+  test_a_non_finite_saved_budget_does_not_abort_the_launch 330
+  test_a_nul_in_the_users_header_cannot_inject_a_record_issue_208 282
+  test_a_policy_tombstone_does_not_hide_a_canonical_budget 304
+  test_a_renamed_state_file_migrates_itself 162
+  test_a_retired_verb_is_rejected_not_merely_undocumented 177
+  test_a_route_scoped_probe_beats_the_endpoint_declaration 377
+  test_a_session_never_offers_a_model_it_cannot_compact 335
+  test_a_session_with_no_conversation_ends_without_a_resume_command_issue_359 421
+  test_a_settings_model_still_sizes_the_budget 324
+  test_a_small_launch_still_offers_the_whole_route 312
+  test_a_sub_profile_launch_for_the_terminal_check 291
+  test_a_test_home_hides_the_machines_bridge_issue_414 66
+  test_a_tier_alias_budgets_from_the_model_behind_it 330
+  test_a_users_saved_autocompact_choice_survives_derivation 358
+  test_a_valid_saved_budget_still_beats_the_derivation 367
+  test_a_word_behind_runs_own_separator_is_never_rewritten_issue_751 382
+  test_absent_local_sh_is_a_clean_noop 67
+  test_adapter_doubles_die_with_a_killed_launcher 353
+  test_adapter_is_stopped_when_the_session_ends 319
+  test_adapter_launch_survives_an_unwritable_optional_log 293
+  test_adapter_launch_uses_current_process_tree 230
+  test_adapter_launch_withholds_mid_conversation_system_for_claude_models 294
+  test_adapter_redirect_under_a_terminal_never_reaches_the_operators_picker 444
+  test_adapter_redirects_claude_to_the_local_port 283
+  test_add_apikey_lists_anthropic_first 173
+  test_add_apikey_model_level_404_is_native 152
+  test_add_apikey_native_endpoint_skips_adapter 152
+  test_add_apikey_preset_fills_endpoint_and_tiers 151
+  test_add_apikey_profile_approves_its_key 164
+  test_add_cleans_a_pasted_credential_issue_254 160
+  test_add_context_refresh_is_background_and_declared_only 214
+  test_add_flags_a_malformed_token_and_checks_a_shaped_one_issue_254 153
+  test_add_gateway_profile_offers_probe 155
+  test_add_native_profile_stays_quiet_about_probe 154
+  test_add_never_asks_how_to_reach_the_endpoint 8
+  test_add_refusals_name_the_misused_word_gh_1082 112
+  test_add_reports_a_rejected_key_in_the_same_step_issue_254 211
+  test_add_sub_interrupt_mid_login_frees_the_name 352
+  test_add_sub_sigkilled_mid_login_leaves_no_profile 281
+  test_add_sub_terminal_signal_mid_login_cleans_up 278
+  test_add_wrong_menu_answer_reasks_instead_of_exiting_issue_727 210
+  test_an_ambient_proxy_reaches_the_child_and_the_adapter 285
+  test_an_ended_session_prints_the_command_that_resumes_it 416
+  test_an_option_value_that_looks_like_a_flag_is_not_that_flag 372
+  test_an_out_of_schema_saved_budget_does_not_block_derivation 382
+  test_an_unprobed_launch_is_not_given_a_siblings_ceiling 359
+  test_an_unreachable_endpoint_names_the_network_not_an_exception 123
+  test_an_unwritable_window_cache_is_silent_and_nonfatal 319
+  test_apikey_explicit_model_overrides_profile_model 276
+  test_apikey_profile_exports_gateway_base_url 148
+  test_apikey_profile_passes_unknown_model_window_flag 149
+  test_apikey_profile_with_model_injects_it 267
+  test_apikey_profile_without_model_defers_to_claude_code 182
+  test_apikey_without_model_passes_explicit_model_through 230
+  test_arguments_reach_claude_exactly_as_given 581
+  test_broken_local_sh_does_not_abort_the_source 69
+  test_by_default_every_model_stays_selectable_and_is_named 306
+  test_cancelled_profile_picker_launches_nothing 232
+  test_claude_inherits_callers_tmux_environment 251
+  test_claude_subcommands_are_asked_for_never_hardcoded 188
+  test_claude_subcommands_reach_claude_through_the_launch_pipeline 357
+  test_code_and_state_are_separate_directories 42
+  test_conf_window_beats_the_published_one 285
+  test_context_names_a_model_the_profile_does_not_list 410
+  test_context_refresh_does_not_wait_for_metadata 378
+  test_context_save_warns_only_for_models_the_listing_leaves_out_issue_370 480
+  test_context_verb_reads_sets_and_clears_one_models_window 172
+  test_declared_model_capabilities_is_never_overruled 305
+  test_direct_resume_carries_a_model_without_a_profile_default 421
+  test_direct_resume_derives_the_carried_claude_send_id 291
+  test_direct_resume_recovers_last_main_thread_model_command 279
+  test_direct_resume_recovers_the_last_assistant_model_without_a_model_command 349
+  test_direct_resume_reports_a_rejected_carried_model 362
+  test_effort_command_leaves_native_per_model_state_untouched 173
+  test_effort_command_refuses_a_level_claude_code_would_drop 154
+  test_effort_command_sets_the_profiles_default_effort 174
+  test_effort_interactive_still_requires_a_real_profile 153
+  test_endpoint_password_never_printed_gh_1038 171
+  test_endpoint_publishing_no_window_changes_nothing 329
+  test_env_reports_the_real_endpoint_not_the_adapter 191
+  test_env_scrub_canary 434
+  test_every_credential_type_states_how_it_authenticates 155
+  test_every_profile_keeps_its_own_secure_storage 156
+  test_every_state_file_is_gitignored 43
+  test_explicit_model_flag_beats_the_saved_default 282
+  test_failed_switch_with_no_conversation_does_not_offer_a_resume_issue_288 340
+  test_flag_errors_name_the_spelling_the_user_typed 114
+  test_help_names_an_account_argument_unambiguously 10
+  test_help_teaches_credential_type_not_gateway_shape 106
+  test_hop_asks_the_gateway_which_models_it_serves 240
+  test_hop_before_the_first_message_starts_a_new_conversation_issue_288 386
+  test_hop_carries_the_one_session_into_the_target_history 382
+  test_hop_failure_names_the_way_back_to_the_source_profile 399
+  test_hop_falls_back_when_the_target_cannot_serve_the_model 176
+  test_hop_gh1119_silent_gateway_keeps_source 1119
+  test_hop_inside_a_core_launch_resumes_on_the_target 343
+  test_hop_lands_on_the_resumed_conversation_not_the_questions 380
+  test_hop_refuses_a_key_claude_code_was_told_to_refuse 168
+  test_hop_refuses_to_end_the_session_when_the_target_cannot_start 185
+  test_hop_refuses_to_switch_away_from_a_private_profile 175
+  test_hop_refuses_when_no_claude_process_runs_it 159
+  test_hop_relays_model_and_effort 180
+  test_hop_to_a_wrong_name_inside_claude_answers_in_one_line 245
+  test_hop_to_the_running_profile_changes_nothing 174
+  test_hop_without_a_profile_names_the_choices_instead_of_restarting 199
+  test_inspect_names_masking_for_every_profile 202
+  test_inspect_names_the_model_question_for_a_gateway 176
+  test_inspect_uses_the_fleet_or_default_compaction_percent 182
+  test_installers_are_portable_and_leak_nothing 15
+  test_interactive_asks_no_model_where_ccmorph_owns_no_list 303
+  test_invalid_resume_model_falls_back_to_profile_model 346
+  test_key_does_not_provision_claude_profile_state 175
+  test_key_prints_the_api_key_for_an_apikey_account 148
+  test_late_harness_files_heal_on_next_setup 150
+  test_launch_aborts_when_pick_is_cancelled 253
+  test_launch_aborts_when_the_adapter_cannot_serve 221
+  test_launch_carries_the_persons_answers_to_the_next_profile 276
+  test_launch_compacts_at_fleet_percent_unless_the_conf_overrules 491
+  test_launch_context_lookup_is_local_before_background_refresh 435
+  test_launch_failure_names_the_cause_and_the_doctor_command 164
+  test_launch_hints_when_a_routed_window_is_unprobed 388
+  test_launch_interactive_opens_on_the_saved_model_issue_377 341
+  test_launch_interactive_resolves_a_real_model 453
+  test_launch_interactive_resolves_the_account 442
+  test_launch_interactive_with_an_account_asks_only_the_model_a_flag 600
+  test_launch_interactive_with_an_account_asks_only_the_model_profile_equals 450
+  test_launch_interactive_with_an_account_asks_only_the_model_profile_flag 490
+  test_launch_interactive_with_an_account_asks_only_the_model_run_positional 400
+  test_launch_interactive_with_an_account_asks_only_the_model_run_with_i 390
+  test_launch_is_silent_when_every_model_has_headroom 385
+  test_launch_model_flag_drives_the_window_not_the_conf_default 299
+  test_launch_names_a_rejected_native_key_before_the_session_opens 396
+  test_launch_names_switch_targets_the_trigger_would_overrun 460
+  test_launch_names_the_safe_answer_when_a_question_remains 385
+  test_launch_projects_picker_rows_with_our_own_tag 126
+  test_launch_reads_its_arrays_under_a_callers_ksh_arrays 495
+  test_launch_refuses_a_key_claude_code_was_told_to_refuse 418
+  test_launch_resolves_scoped_registry_globs 346
+  test_launch_runs_claude_when_tmpdir_is_unwritable 196
+  test_launch_says_whether_secrets_are_masked 469
+  test_launch_sizes_without_waiting_on_the_network 335
+  test_launch_skips_the_sizer_when_nothing_is_new 187
+  test_launch_substitutes_the_derived_send_id_for_a_claude_model 380
+  test_launch_warns_about_a_hand_set_disguised_model 164
+  test_launch_warns_when_a_model_refuses_before_compacting 420
+  test_launcher_forwards_term_and_hup_to_claude 409
+  test_launcher_keeps_stdin_and_exit_status 334
+  test_leak_canary 21
+  test_local_sh_belongs_to_the_command_not_the_source 67
+  test_login_repairs_a_sub_profile_that_never_got_an_email 351
+  test_login_signs_a_signed_out_account_profile_in_again 326
+  test_mapped_model_resume_and_hop_keep_servable_identity 589
+  test_menu_keeps_a_catalogue_value_spelled_at_keep 263
+  test_menu_returns_a_bare_model_id 317
+  test_menu_with_no_account_chains_from_the_account_chooser 273
+  test_model_command_sets_the_profiles_default_model 219
+  test_model_mappings_work_for_every_credential_type 208
+  test_models_defaults_to_anthropic_when_profile_has_no_base_url 192
+  test_models_discovery_uses_the_ambient_proxy 150
+  test_models_does_not_send_anthropic_version 247
+  test_models_keeps_entries_that_declare_no_capabilities 215
+  test_models_lists_only_chat_capable_from_the_gateway 192
+  test_models_names_each_cause_of_an_unreachable_gateway_issue_260 206
+  test_models_rejects_a_profile_with_no_key 203
+  test_models_second_column_shows_display_name_or_owner 149
+  test_native_effort_does_not_rewrite_explicit_model 268
+  test_native_effort_validation_belongs_to_claude 282
+  test_native_endpoint_keeps_mid_conversation_system 234
+  test_native_resume_carries_into_native_history_even_inside_a_profile 200
+  test_no_ambient_proxy_means_the_adapter_gets_none 627
+  test_no_context_window_is_written_into_the_source 15
+  test_no_launch_advisory_relies_on_pre_exec_stderr 495
+  test_no_reader_instruction_carries_an_authors_placeholder 10
+  test_no_statusline_machinery_ships 8
+  test_no_switch_warning_when_the_whole_route_clears_the_trigger 360
+  test_no_task_means_no_headers_and_bad_shapes_are_dropped 330
+  test_onboarding_documents_no_wiring_step_at_all 10
+  test_one_invalid_conf_line_names_the_same_fault_to_every_reader 216
+  test_one_models_listing_per_launch_is_shared 119
+  test_only_the_current_vocabulary_is_taught 15
+  test_picker_follows_gateway_chat_capabilities 124
+  test_picker_skips_a_malformed_non_string_model_id 160
+  test_picker_uses_a_route_scoped_registry_probe 143
+  test_picker_uses_gateway_before_adapter_and_settings_overlay 440
+  test_picker_without_a_registry_offers_rows_and_spawns_nothing 135
+  test_pickers_refuse_by_name_without_a_terminal_issue_725 380
+  test_prelaunch_runs_configured_step_silently 186
+  test_private_session_claude_does_not_inherit_ignored_int_quit 89
+  test_private_session_forwarding_traps_precede_the_fork 66
+  test_private_session_forwards_term_and_keeps_claudes_status 276
+  test_private_session_is_removed_on_group_quit 236
+  test_private_session_is_removed_when_hop_notice_hits_closed_stdout 177
+  test_private_session_is_removed_when_the_end_notice_hits_closed_stderr 199
+  test_private_session_keeps_exit_status_after_interrupt 297
+  test_private_session_key_stays_the_profiles_own 211
+  test_private_session_launcher_ends_with_claude 245
+  test_private_session_leaves_no_transcript_behind 264
+  test_private_session_runs_the_binary_not_a_shell_function 196
+  test_probe_dispatch_preserves_explicit_inference_arguments 216
+  test_profile_advisor_disable_reaches_launch_without_leaking 293
+  test_profile_local_harness_content_survives_an_upgrade 148
+  test_profile_may_pin_one_model_picker_row 184
+  test_profile_pick_precedes_model_pick 457
+  test_profile_picker_does_not_change_default 465
+  test_profile_settings_override_global_launch_settings 293
+  test_profile_simple_mode_reaches_launch_without_leaking 318
+  test_projected_row_carries_the_profiles_own_tag 162
+  test_projected_rows_use_the_real_model_id 137
+  test_projection_leaves_everything_alone_when_the_endpoint_is_down 131
+  test_projection_never_drops_the_profiles_own_model 143
+  test_projection_undisguises_a_stored_model 154
+  test_projection_undisguises_ids_and_labels_every_row_with_the_id 164
+  test_provider_profile_accepts_picker_exclusions 104
+  test_proxy_context_limit_reaches_claude 250
+  test_proxy_gateway_credentials_reach_claude_only_through_the_environment 290
+  test_proxy_model_is_bootstrap_fallback 275
+  test_public_model_picker_flag_asks_only_for_model 841
+  test_quota_hands_every_profile_to_the_core_with_no_key_in_argv 225
+  test_quota_warns_about_a_conf_it_cannot_read_gh_915 187
+  test_registry_supplies_window_when_endpoint_probe_has_none 351
+  test_relay_failed_switch_omits_cache_notice_issue_226 312
+  test_relay_provider_preflight_omits_cache_notice_issue_226 323
+  test_relay_resume_preserves_dangerous_permission_mode 330
+  test_relay_same_file_profile_omits_cache_notice_issue_226 319
+  test_relay_same_profile_omits_cache_notice_issue_226 304
+  test_relay_settings_preflight_omits_cache_notice_issue_226 308
+  test_relay_to_a_wrong_case_name_is_refused_gh_259 284
+  test_removing_a_profile_keeps_its_history_resumable 127
+  test_resume_keeps_the_conversations_own_effort 360
+  test_resume_rejects_flag_picker_and_multitoken_model_values 417
+  test_run_keeps_native_command_delimiters 401
+  test_run_model_flag_refuses_an_unserved_id_before_claude_opens_issue_267 329
+  test_run_with_a_profile_keeps_claudes_native_help 232
+  test_runtime_data_never_looks_like_a_profile 150
+  test_saved_default_model_beats_the_confs_bootstrap_model_at_launch 292
+  test_saved_effort_honors_a_per_model_override 390
+  test_saved_effort_starts_new_sessions 556
+  test_search_picker_on_an_old_fzf_never_hides_rows_silently_issue_278 281
+  test_secret_prints_whichever_secret_the_account_holds 148
+  test_secret_refuses_an_account_that_stores_no_secret 147
+  test_set_adapter_is_rejected_as_automatic 152
+  test_set_effort_interactively_offers_the_engine_levels 165
+  test_set_model_interactively_saves_the_chosen_id 392
+  test_set_model_refuses_a_flag_shaped_value 255
+  test_set_model_refuses_an_unserved_id_and_saves_only_on_confirm_issue_267 240
+  test_set_model_says_saved_unchecked_when_the_endpoint_cannot_answer_issue_728 247
+  test_setup_dir_is_idempotent_on_settings 148
+  test_setup_dir_links_the_harness_even_before_content_exists 146
+  test_setup_dir_never_touches_a_users_own_statusline 157
+  test_setup_dir_removes_a_stale_ccmorph_statusline 161
+  test_setup_dir_shares_output_styles_with_canonical 146
+  test_shell_env_does_not_leak_into_a_profile 285
+  test_shipped_surface_never_names_the_transport_product 23
+  test_source_carries_no_host_specific_defaults 1278
+  test_source_names_no_machine_local_files 7
+  test_source_names_no_operator_profile 13
+  test_subscription_profile_does_not_inject_model 179
+  test_subscription_profile_settings_override_global_launch_settings 179
+  test_task_env_becomes_request_headers_on_an_adapter_launch 283
+  test_task_tags_merge_with_the_users_own_custom_headers_issue_208 278
+  test_the_advisory_and_the_withhold_share_one_budget 295
+  test_the_advisory_is_valid_json 295
+  test_the_budget_never_exceeds_the_launched_models_wall 332
+  test_the_command_reports_a_library_it_cannot_load 11
+  test_the_command_resolves_its_library_and_forwards_every_argument 12
+  test_the_fold_runs_exactly_when_settings_json_changed 119
+  test_the_former_pick_name_still_works 316
+  test_the_hazard_record_sizes_from_the_percentage_the_launch_injects_absent 370
+  test_the_hazard_record_sizes_from_the_percentage_the_launch_injects_conf 390
+  test_the_hazard_record_sizes_from_the_percentage_the_launch_injects_layer 320
+  test_the_hazard_record_sizes_from_the_percentage_the_launch_injects_malformed 330
+  test_the_hazard_record_sizes_from_the_percentage_the_launch_injects_policy 420
+  test_the_installer_wires_no_shell_and_installs_managed_commands 10
+  test_the_launch_hazard_advisory_matches_switch_hazard_warn 456
+  test_the_launch_sweep_clears_every_allowlisted_env_key 237
+  test_the_launch_window_reports_every_window_fact 177
+  test_the_launched_model_budgets_through_the_native_setting 331
+  test_the_launcher_adds_nothing_unrequested 265
+  test_the_launcher_fifo_reads_are_bounded 53
+  test_the_list_hint_removes_the_conf_it_skipped_gh_915 188
+  test_the_listing_names_an_account_with_no_default_model 153
+  test_the_listing_refuses_words_after_the_verb 111
+  test_the_listing_shows_the_model_that_will_actually_launch 152
+  test_the_output_reserve_override_reaches_the_hazard_path 301
+  test_the_overlay_and_the_advisory_agree_on_the_schema 660
+  test_the_picker_offers_a_model_whatever_its_siblings_declare 235
+  test_the_picker_without_fzf_names_the_direct_command_and_the_choices 152
+  test_the_readiness_filter_drops_only_the_reach_durations_the_probe_emits_issue_891 11
+  test_the_reported_trigger_is_the_engines_own_arithmetic 280
+  test_the_retired_window_verb_still_dispatches 114
+  test_the_runners_session_env_never_reaches_a_fixture 575
+  test_the_serve_tail_leaves_a_double_no_launcher_claimed 57
+  test_the_skipped_conf_stems_stay_safe_gh_915 218
+  test_the_suite_refuses_a_checkout_without_the_compiled_core 42
+  test_the_suite_refuses_a_selection_that_matched_no_test 105
+  test_the_suite_refuses_an_unexported_tmpdir_local 204
+  test_the_sweep_convicts_a_leftover_past_its_patience 82
+  test_the_sweep_forgives_a_tracked_descendant_that_leaves_on_its_own 517
+  test_the_sweep_tracks_a_descendant_after_its_launcher_exits 508
+  test_the_sweep_waits_for_a_leftover_past_the_old_grace 432
+  test_the_switch_warning_caps_the_names_it_lists 346
+  test_the_trigger_follows_a_non_default_percentage 335
+  test_the_unprobed_model_advisory_persists_in_the_tui 359
+  test_the_window_env_is_the_launched_models_own_window 291
+  test_the_window_follows_the_saved_default_model 364
+  test_the_window_probe_cuts_the_marker_where_the_engine_does 382
+  test_the_witnesses_never_reach_the_ambient_security 749
+  test_typed_effort_decides_over_the_saved_one 360
+  test_version_accepts_the_conventional_flags 109
+  test_withholding_never_edits_the_profile 296
+)
+
+typeset -gi _ccm_test_deal_ready=0
+typeset -gA _ccm_test_deal_units=() _ccm_test_deal_known=()
+
+# Build this process's share of the deal. Every worker of one fan-out reads the
+# same file, filter and shard expression, so all derive the same assignment.
+_ccm_test_deal() {
+  (( _ccm_test_deal_ready )) && return 0
+  _ccm_test_deal_ready=1
+  local name pair
+  local -a registered candidates sorted vals load
+  local -i total=${CCMORPH_TEST_SHARD#*/} mine=${CCMORPH_TEST_SHARD%/*}
+  local -i bins default i best s cost
+  # Every top-level `run_test NAME` line is a registration. The scan is the
+  # deal's input; a name outside it is treated as unseen by _ccm_test_runs_here.
+  registered=(${(f)"$(sed -nE 's/^run_test ([^[:space:]]+)[[:space:]]*$/\1/p' "$SCRIPT_FILE")"})
+  _ccm_test_deal_known=()
+  for name in "${registered[@]}"; do _ccm_test_deal_known[$name]=1; done
+  for name in "${registered[@]}"; do
+    [[ -z "${CCMORPH_TEST_FILTER:-}" || "$name" == *"$CCMORPH_TEST_FILTER"* ]] || continue
+    candidates+=("$name")
+  done
+  # An unseen test costs the measured median, recomputed from the table so the
+  # default cannot go stale.
+  vals=(${(v)_ccm_test_cost})
+  vals=(${(on)vals})
+  default=${vals[$(( (${#vals} + 1) / 2 ))]}
+  # Longest-first always takes an empty lowest bin while one is left, so no
+  # shard number past the candidate count can own a test; cap the bins there
+  # (CCMORPH_TEST_SHARD=999999/1000000 must not build a million-bin table).
+  bins=$total
+  (( bins > ${#candidates} )) && bins=${#candidates}
+  (( mine >= 0 && mine < bins )) || return 0
+  sorted=(${(f)"$(for name in "${candidates[@]}"; do
+    print -r -- "${_ccm_test_cost[$name]:-$default} $name"
+  done | LC_ALL=C sort -t' ' -k1,1nr -k2,2)"})
+  for (( i = 1; i <= bins; i++ )); do load[i]=0; done
+  for pair in "${sorted[@]}"; do
+    cost=${pair%% *}
+    name=${pair#* }
+    best=1
+    for (( s = 2; s <= bins; s++ )); do
+      (( load[s] < load[best] )) && best=$s
+    done
+    (( load[best] += cost ))
+    (( best == mine + 1 )) && _ccm_test_deal_units[$name]=1
+  done
+}
+
+# _ccm_test_runs_here NAME: true when this shard's deal owns NAME. A name the
+# registration scan never saw has no deal and runs on shard 0, so a dynamically
+# built run_test still runs exactly once across the fan-out.
+_ccm_test_runs_here() {
+  _ccm_test_deal
+  (( ${+_ccm_test_deal_units[$1]} )) && return 0
+  (( ! ${+_ccm_test_deal_known[$1]} && ${CCMORPH_TEST_SHARD%/*} == 0 ))
+}
+
 run_test() {
   local name="$1" rc=0
   [[ -z "${CCMORPH_TEST_FILTER:-}" || "$name" == *"$CCMORPH_TEST_FILTER"* ]] || return 0
   (( ++_ccm_test_filter_hits ))
-  [[ -z "${CCMORPH_TEST_SHARD:-}" ]] ||
-    (( tests_seen++ % ${CCMORPH_TEST_SHARD#*/} == ${CCMORPH_TEST_SHARD%/*} )) || return 0
+  [[ -z "${CCMORPH_TEST_SHARD:-}" ]] || _ccm_test_runs_here "$name" || return 0
   (( ++tests_run ))
   if (( ${_ccm_terminal_tests[(I)$name]} )) && [[ ! -t 0 ]]; then
     _ccm_run_test_under_a_terminal "$name" || rc=1
@@ -13426,7 +13880,11 @@ run_test test_set_adapter_is_rejected_as_automatic
 run_test test_effort_interactive_still_requires_a_real_profile
 run_test test_launch_sizes_without_waiting_on_the_network
 run_test test_launch_interactive_resolves_the_account
-run_test test_launch_interactive_with_an_account_asks_only_the_model
+run_test test_launch_interactive_with_an_account_asks_only_the_model_a_flag
+run_test test_launch_interactive_with_an_account_asks_only_the_model_profile_flag
+run_test test_launch_interactive_with_an_account_asks_only_the_model_profile_equals
+run_test test_launch_interactive_with_an_account_asks_only_the_model_run_positional
+run_test test_launch_interactive_with_an_account_asks_only_the_model_run_with_i
 run_test test_launch_interactive_opens_on_the_saved_model_issue_377
 run_test test_public_model_picker_flag_asks_only_for_model
 run_test test_interactive_asks_no_model_where_ccmorph_owns_no_list
@@ -13534,7 +13992,11 @@ run_test test_the_window_probe_cuts_the_marker_where_the_engine_does
 run_test test_the_unprobed_model_advisory_persists_in_the_tui
 run_test test_the_switch_warning_caps_the_names_it_lists
 run_test test_the_launch_hazard_advisory_matches_switch_hazard_warn
-run_test test_the_hazard_record_sizes_from_the_percentage_the_launch_injects
+run_test test_the_hazard_record_sizes_from_the_percentage_the_launch_injects_policy
+run_test test_the_hazard_record_sizes_from_the_percentage_the_launch_injects_absent
+run_test test_the_hazard_record_sizes_from_the_percentage_the_launch_injects_conf
+run_test test_the_hazard_record_sizes_from_the_percentage_the_launch_injects_layer
+run_test test_the_hazard_record_sizes_from_the_percentage_the_launch_injects_malformed
 run_test test_a_malformed_layer_percentage_leaves_the_injected_one_in_charge
 run_test test_no_switch_warning_when_the_whole_route_clears_the_trigger
 run_test test_launch_is_silent_when_every_model_has_headroom
@@ -15810,6 +16272,83 @@ test_the_suite_refuses_a_selection_that_matched_no_test() {
   return $rc
 }
 run_test test_the_suite_refuses_a_selection_that_matched_no_test
+
+# The cost-aware deal must hand every filter-matched test to exactly one shard.
+# Two shards, the two cheapest hermetic tests (source-text checks that need no
+# fixture): their PASS lines must union to both, with no overlap. The children
+# are the real dispatcher, so this also pins that each shard's non-empty share
+# passes the zero-test guard.
+test_the_shard_deal_gives_each_matched_test_to_one_shard() {
+  local rc=0 out0 out1
+  local -a want ran0 ran1 both
+  want=(
+    test_source_names_no_machine_local_files
+    test_source_names_no_operator_profile
+  )
+  out0=$(env PATH=/usr/bin:/bin:/usr/sbin:/sbin CCMORPH_TEST_FILTER=test_source_names_ \
+    CCMORPH_TEST_SHARD=0/2 CCMORPH_TEST_SHARD_AUTO=1 CCMORPH_TEST_JOBS=1 \
+    zsh "$SCRIPT_FILE" 2>&1) || { print -u2 -- "shard 0/2 failed: $out0"; rc=1; }
+  out1=$(env PATH=/usr/bin:/bin:/usr/sbin:/sbin CCMORPH_TEST_FILTER=test_source_names_ \
+    CCMORPH_TEST_SHARD=1/2 CCMORPH_TEST_SHARD_AUTO=1 CCMORPH_TEST_JOBS=1 \
+    zsh "$SCRIPT_FILE" 2>&1) || { print -u2 -- "shard 1/2 failed: $out1"; rc=1; }
+  ran0=(${(f)"$(print -r -- "$out0" | sed -n 's/^PASS: //p')"})
+  ran1=(${(f)"$(print -r -- "$out1" | sed -n 's/^PASS: //p')"})
+  both=(${(o)ran0} ${(o)ran1})
+  both=(${(o)both})
+  (( ${#ran0} > 0 && ${#ran1} > 0 )) || {
+    print -u2 -- "the deal must spread two matched tests over two shards, got ${#ran0} and ${#ran1}"
+    rc=1
+  }
+  [[ "${(j:,:)both}" == "${(j:,:)want}" ]] || {
+    print -u2 -- "the shards must between them run each matched test once: ran [${both[*]}], want [${want[*]}]"
+    rc=1
+  }
+  return $rc
+}
+run_test test_the_shard_deal_gives_each_matched_test_to_one_shard
+
+# A run_test call built at runtime is not in the registration scan. The deal
+# must still run it exactly once: shard 0 owns it, and no other shard does. The
+# fixture is this suite plus a probe registered through an expansion the scan
+# cannot resolve, inserted before the summary guards.
+test_the_shard_deal_runs_an_unscanned_registration_once() {
+  local repo rc=0 out0 out1 line
+  local -i injected=0
+  local -a lines
+  repo="$(mktemp -d)/repo"
+  mkdir -p "$repo/tests"
+  cp "$SCRIPT_FILE" "$SCRIPT_DIR/suite_cleanup.zsh" "$repo/tests/"
+  ln -s "$REPO_ROOT/libexec" "$repo/libexec"
+  lines=(${(f)"$(<"$repo/tests/ccmorph_test.zsh")"})
+  {
+    for line in "${lines[@]}"; do
+      if (( ! injected )) && [[ "$line" == 'if (( tests_failed > 0 )); then' ]]; then
+        print -r -- 'test_zz_unscanned_probe_1() { return 0 }'
+        print -r -- 'run_test "test_zz_unscanned_probe_$(( 1 + 0 ))"'
+        injected=1
+      fi
+      print -r -- "$line"
+    done
+  } > "$repo/tests/ccmorph_test.zsh"
+  (( injected )) || {
+    print -u2 -- 'the fixture has no summary line to insert the probe before'
+    rm -rf "$repo:h"
+    return 1
+  }
+  out0=$(env PATH=/usr/bin:/bin:/usr/sbin:/sbin CCMORPH_TEST_FILTER=test_zz_unscanned_probe \
+    CCMORPH_TEST_SHARD=0/2 CCMORPH_TEST_SHARD_AUTO=1 CCMORPH_TEST_JOBS=1 \
+    zsh "$repo/tests/ccmorph_test.zsh" 2>&1) || { print -u2 -- "shard 0/2 failed: $out0"; rc=1; }
+  out1=$(env PATH=/usr/bin:/bin:/usr/sbin:/sbin CCMORPH_TEST_FILTER=test_zz_unscanned_probe \
+    CCMORPH_TEST_SHARD=1/2 CCMORPH_TEST_SHARD_AUTO=1 CCMORPH_TEST_JOBS=1 \
+    zsh "$repo/tests/ccmorph_test.zsh" 2>&1) || { print -u2 -- "shard 1/2 failed: $out1"; rc=1; }
+  rm -rf "$repo:h"
+  assert_contains "$out0" 'PASS: test_zz_unscanned_probe_1' \
+    'an unscanned registration must run on shard 0' || rc=1
+  assert_not_contains "$out1" 'PASS: ' \
+    'an unscanned registration must not also run on another shard' || rc=1
+  return $rc
+}
+run_test test_the_shard_deal_runs_an_unscanned_registration_once
 
 if (( tests_failed > 0 )); then
   print -u2 -- "$tests_failed of $tests_run tests failed"
