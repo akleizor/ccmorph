@@ -72,28 +72,40 @@ def main() -> int:
         return rc
 
     need_other = mode == "all"
+    prebuilt_dir = os.environ.get("CCMORPH_GO_PREBUILT_DIR", "").strip()
 
     with tempfile.TemporaryDirectory(prefix="ccmorph-gotest.") as tmp:
-        # Compile the sharded test binaries in parallel (and overlap `go list` when needed).
-        with ThreadPoolExecutor(max_workers=len(SHARDED_PKGS) + 1) as pool:
-            compiles = {
-                pkg: pool.submit(_run, ["go", "test", "-c", f"./{pkg}", "-o", os.path.join(tmp, f"{pkg}.test")], root)
-                for pkg in SHARDED_PKGS
-            }
-            list_fut = pool.submit(_run, ["go", "list", "./..."], root) if need_other else None
-            for pkg, fut in compiles.items():
-                rc, out = fut.result()
-                if rc != 0:
-                    sys.stdout.write(out)
-                    return rc
-            other_pkgs: list[str] = []
-            if list_fut is not None:
-                rc, out = list_fut.result()
-                if rc != 0:
-                    sys.stdout.write(out)
-                    return rc
-                suffixes = tuple(f"/{pkg}" for pkg in SHARDED_PKGS)
-                other_pkgs = [p for p in out.splitlines() if p and not p.endswith(suffixes)]
+        bin_paths: dict[str, str] = {}
+        to_compile: list[str] = []
+        for pkg in SHARDED_PKGS:
+            cand = os.path.join(prebuilt_dir, f"{pkg}.test") if prebuilt_dir else ""
+            if cand and os.path.isfile(cand) and os.access(cand, os.X_OK):
+                bin_paths[pkg] = cand
+            else:
+                bin_paths[pkg] = os.path.join(tmp, f"{pkg}.test")
+                to_compile.append(pkg)
+
+        other_pkgs: list[str] = []
+        if to_compile or need_other:
+            # Compile any unbuilt sharded test binaries in parallel (and overlap `go list` when needed).
+            with ThreadPoolExecutor(max_workers=len(SHARDED_PKGS) + 1) as pool:
+                compiles = {
+                    pkg: pool.submit(_run, ["go", "test", "-c", f"./{pkg}", "-o", bin_paths[pkg]], root)
+                    for pkg in to_compile
+                }
+                list_fut = pool.submit(_run, ["go", "list", "./..."], root) if need_other else None
+                for pkg, fut in compiles.items():
+                    rc, out = fut.result()
+                    if rc != 0:
+                        sys.stdout.write(out)
+                        return rc
+                if list_fut is not None:
+                    rc, out = list_fut.result()
+                    if rc != 0:
+                        sys.stdout.write(out)
+                        return rc
+                    suffixes = tuple(f"/{pkg}" for pkg in SHARDED_PKGS)
+                    other_pkgs = [p for p in out.splitlines() if p and not p.endswith(suffixes)]
 
         jobs: list[tuple[str, list[str], str]] = []
         if need_other and other_pkgs:
@@ -104,13 +116,13 @@ def main() -> int:
             listed = {
                 pkg: pool.submit(
                     _run,
-                    [os.path.join(tmp, f"{pkg}.test"), "-test.list", "^Test"],
+                    [bin_paths[pkg], "-test.list", "^Test"],
                     os.path.join(root, pkg),
                 )
                 for pkg in SHARDED_PKGS
             }
             for pkg in SHARDED_PKGS:
-                binary = os.path.join(tmp, f"{pkg}.test")
+                binary = bin_paths[pkg]
                 pkg_dir = os.path.join(root, pkg)
                 rc, out = listed[pkg].result()
                 if rc != 0:
