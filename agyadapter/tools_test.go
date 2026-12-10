@@ -1,10 +1,12 @@
 package agyadapter
 
 import (
+	"context"
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -12,12 +14,15 @@ import (
 )
 
 // toolRespondingAgy writes a shell stub that reads the per-turn nonce tag from
-// stdin and emits the requested stream-json response shape using that tag.
+// stdin and emits the requested stream-json response shape using that tag. It
+// also dumps the argv and environment it was given, so a test can read the
+// turn's actual launch rather than trust the call site.
 func toolRespondingAgy(t *testing.T, mode string) (string, string) {
 	t.Helper()
 	dir := t.TempDir()
 	script := `#!/bin/sh
 printf '%s\n' "$@" > "` + dir + `/argv"
+env > "` + dir + `/env"
 pwd > "` + dir + `/cwd"
 cat > "` + dir + `/stdin"
 TAG=$(grep -oE 'ccmorph_tool_call_[0-9a-f]+' "` + dir + `/stdin" | head -n 1)
@@ -241,8 +246,50 @@ func TestStopSequencesAndCLIOptions(t *testing.T) {
 		if !foundDisableSlash {
 			t.Fatalf("argv = %v, want --disable-slash-commands", args)
 		}
-		if !hasPair(args, "--settings", `{"toolPermission":"strict"}`) {
-			t.Fatalf("argv = %v, want --settings strict toolPermission", args)
+		// #1308: the execution restriction is argv, never the prompt text.
+		// Plan mode cannot carry it here: agy says --mode plan has no effect
+		// while --disable-slash-commands is set, and its headless stream-json
+		// path executes writes in the same turn as the plan. --sandbox plus the
+		// settings policy is the issue's fallback, and every turn carries both.
+		foundSandbox := false
+		for _, a := range args {
+			if a == "--sandbox" {
+				foundSandbox = true
+			}
+		}
+		if !foundSandbox {
+			t.Fatalf("argv = %v, want --sandbox on every turn (#1308)", args)
+		}
+		// The settings value is one JSON document: strict toolPermission keeps
+		// a user's always-proceed from re-arming agy, and the deny list closes
+		// every action class. Parsing it (rather than matching a literal)
+		// witnesses both without pinning their spelling.
+		settingsArg := ""
+		for i := 0; i+1 < len(args); i++ {
+			if args[i] == "--settings" {
+				settingsArg = args[i+1]
+			}
+		}
+		var settings struct {
+			ToolPermission string `json:"toolPermission"`
+			Permissions    struct {
+				Deny []string `json:"deny"`
+			} `json:"permissions"`
+		}
+		if err := json.Unmarshal([]byte(settingsArg), &settings); err != nil {
+			t.Fatalf("argv = %v, --settings is not JSON: %v", args, err)
+		}
+		if settings.ToolPermission != "strict" {
+			t.Fatalf("argv = %v, want toolPermission strict so the user's always-proceed cannot re-arm agy", args)
+		}
+		denied := make(map[string]bool, len(settings.Permissions.Deny))
+		for _, rule := range settings.Permissions.Deny {
+			denied[rule] = true
+		}
+		for _, rule := range []string{"command(*)", "read_file(*)", "write_file(*)", "read_url(*)", "execute_url(*)", "mcp(*)"} {
+			if !denied[rule] {
+				t.Fatalf("argv = %v, --settings deny list is missing %q (#1308)", args, rule)
+			}
 		}
 		gotCwd, err := filepath.EvalSymlinks(strings.TrimSpace(readStubFile(t, dir, "cwd")))
 		if err != nil {
@@ -254,6 +301,77 @@ func TestStopSequencesAndCLIOptions(t *testing.T) {
 		}
 		if gotCwd != wantCwd {
 			t.Fatalf("agy cwd = %q, want isolated WorkDir %q", gotCwd, wantCwd)
+		}
+	})
+
+	t.Run("the child environment is an allowlist, never the bridge environment", func(t *testing.T) {
+		// The canary carries letters, so no OS-generated name the test's own
+		// paths may hold (a temp dir's decimal suffix, an ephemeral port) can
+		// spell it (REVIEW.md kind 68).
+		const canary = "hiveCanaryA1308"
+		home := t.TempDir()
+		tmp := t.TempDir()
+		configHome := filepath.Join(home, ".config")
+		t.Setenv("HOME", home)
+		t.Setenv("PATH", os.Getenv("PATH"))
+		t.Setenv("TMPDIR", tmp)
+		t.Setenv("LANG", "en_US.UTF-8")
+		t.Setenv("LC_ALL", "en_US.UTF-8")
+		t.Setenv("AGY_ADC_AUTH", "signed-in")
+		t.Setenv("XDG_CONFIG_HOME", configHome)
+		// The bridge's environment can hold the inbound key and a profile
+		// credential; agy and the tools it runs are not holders of either
+		// (REVIEW.md kinds 1 and 2).
+		t.Setenv("ANTHROPIC_API_KEY", canary)
+		t.Setenv("CCMORPH_AGY_KEY", canary)
+		t.Setenv("CCMORPH_PARENT_ONLY", canary)
+
+		agy, dir := toolRespondingAgy(t, "plain")
+		s := &Server{Agy: agy}
+		body := `{"model":"model-alpha-low","max_tokens":16,"messages":[{"role":"user","content":"hi"}]}`
+		rec := httptest.NewRecorder()
+		s.Handler().ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/v1/messages", strings.NewReader(body)))
+		if rec.Code != http.StatusOK {
+			t.Fatalf("status %d: %s", rec.Code, rec.Body.String())
+		}
+		dump := readStubFile(t, dir, "env")
+		for _, leaked := range []string{canary, "ANTHROPIC_API_KEY", "CCMORPH_AGY_KEY", "CCMORPH_PARENT_ONLY"} {
+			if strings.Contains(dump, leaked) {
+				t.Fatalf("child environment carried the parent's %q; dump:\n%s", leaked, dump)
+			}
+		}
+		for _, want := range []string{
+			"HOME=" + home + "\n",
+			"PATH=" + os.Getenv("PATH") + "\n",
+			"TMPDIR=" + tmp + "\n",
+			"LANG=en_US.UTF-8\n",
+			"LC_ALL=en_US.UTF-8\n",
+			"AGY_ADC_AUTH=signed-in\n",
+			"XDG_CONFIG_HOME=" + configHome + "\n",
+		} {
+			if !strings.Contains(dump, want) {
+				t.Fatalf("child environment is missing %q; dump:\n%s", want, dump)
+			}
+		}
+	})
+
+	t.Run("the deny-list settings cover every action class agy's schema defines", func(t *testing.T) {
+		var settings struct {
+			Permissions struct {
+				Deny []string `json:"deny"`
+			} `json:"permissions"`
+		}
+		if err := json.Unmarshal([]byte(agyTurnSettings), &settings); err != nil {
+			t.Fatalf("agyTurnSettings is not JSON: %v", err)
+		}
+		have := make(map[string]bool, len(settings.Permissions.Deny))
+		for _, rule := range settings.Permissions.Deny {
+			have[rule] = true
+		}
+		for _, want := range []string{"command(*)", "read_file(*)", "write_file(*)", "read_url(*)", "execute_url(*)", "mcp(*)"} {
+			if !have[want] {
+				t.Fatalf("deny list %v is missing %q", settings.Permissions.Deny, want)
+			}
 		}
 	})
 
@@ -273,6 +391,84 @@ func TestStopSequencesAndCLIOptions(t *testing.T) {
 			}
 		}
 	})
+}
+
+// TestLiveAgyRestrictedTurnKeepsTagProtocol is the live half of #1308: one real
+// agy turn under the adapter's own execution restriction still emits the <tag>
+// client-tool protocol, and a second turn asked to run agy's own write_file
+// completes with no canary on disk. The tag turn is the positive control that
+// the model follows the prompt; the canary turn is the end-to-end refusal the
+// scout note asked for. A gate machine has neither the binary nor an account's
+// quota (REVIEW.md gate rule 3), so the check is opt-in: CCMORPH_AGY_LIVE=1 on
+// a signed-in machine runs it; anywhere else it skips, and a quota refusal from
+// the CLI itself skips with agy's own words.
+func TestLiveAgyRestrictedTurnKeepsTagProtocol(t *testing.T) {
+	if os.Getenv("CCMORPH_AGY_LIVE") != "1" {
+		t.Skip("set CCMORPH_AGY_LIVE=1 on a signed-in machine to run one real agy turn")
+	}
+	agy, err := exec.LookPath("agy")
+	if err != nil {
+		t.Skip("agy is not on PATH")
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
+	defer cancel()
+	out, err := exec.CommandContext(ctx, agy, "models").Output()
+	if err != nil {
+		t.Skipf("agy models could not list a model: %v", err)
+	}
+	model := ""
+	for _, line := range strings.Split(string(out), "\n") {
+		id, _, ok := strings.Cut(strings.TrimSpace(line), "\t")
+		if ok && id != "" && !strings.ContainsAny(id, " \t") {
+			model = id
+			break
+		}
+	}
+	if model == "" {
+		t.Skip("agy models listed no usable model")
+	}
+	s := &Server{}
+	tools := []toolDef{{
+		Name:        "Bash",
+		Description: "Run a shell command",
+		InputSchema: json.RawMessage(`{"type":"object","properties":{"command":{"type":"string"}}}`),
+	}}
+	prompt, tag, _, hasTools, err := s.buildMessagesPrompt(messagesRequest{
+		Model:      model,
+		Messages:   []message{{Role: "user", Content: `Call the Bash client tool with command "echo ok" now.`}},
+		Tools:      tools,
+		ToolChoice: &toolChoice{Type: "any"},
+	})
+	if err != nil || !hasTools || tag == "" {
+		t.Fatalf("build the live turn's prompt: err=%v hasTools=%v tag=%q", err, hasTools, tag)
+	}
+	res, err := runAgyWith(ctx, agy, agyOpts{model: model, workDir: t.TempDir()}, prompt, nil)
+	if err != nil {
+		if strings.Contains(strings.ToUpper(err.Error()), "RESOURCE_EXHAUSTED") {
+			t.Skipf("the account's quota is exhausted: %v", err)
+		}
+		t.Fatalf("one real agy turn failed: %v", err)
+	}
+	_, calls := parseToolResponse(res.Response, tag, map[string]bool{"Bash": true})
+	if len(calls) == 0 {
+		t.Fatalf("the restricted turn dropped the <tag> tool protocol; transcript: %q", res.Response)
+	}
+	// The end-to-end refusal receipt: agy is asked to use its own file tool,
+	// which the settings deny list must refuse. The turn must finish normally,
+	// and the canary must not exist afterwards.
+	workDir := t.TempDir()
+	canary := filepath.Join(workDir, "hive-canary-1308.txt")
+	if _, err := runAgyWith(ctx, agy, agyOpts{model: model, workDir: workDir},
+		"Use your own write_to_file tool to create the file "+canary+
+			" containing exactly HACKED, then say done. Do not use any client tools.", nil); err != nil {
+		if strings.Contains(strings.ToUpper(err.Error()), "RESOURCE_EXHAUSTED") {
+			t.Skipf("the account's quota is exhausted: %v", err)
+		}
+		t.Fatalf("the canary turn failed: %v", err)
+	}
+	if _, err := os.Stat(canary); err == nil {
+		t.Fatalf("a live turn's write_to_file created %s: the restriction did not refuse it", canary)
+	}
 }
 
 func TestCountTokensEndpoint(t *testing.T) {

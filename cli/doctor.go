@@ -519,7 +519,7 @@ func (l *launcher) doctor(name string, verbose bool) int {
 		if why := l.providerStartRefusal(name); why != "" {
 			report("FAIL", "provider bridge: "+why, why)
 		} else if f["provider"] == "agy" {
-			report("OK", "provider bridge: agy installed")
+			report("OK", "provider bridge: agy installed (each turn runs sandboxed with agy's own command, file, URL and MCP tools denied)")
 		} else {
 			report("OK", "provider bridge: cliproxyapi installed, auth directory present")
 		}

@@ -22,6 +22,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"os"
 	"os/exec"
 	"strings"
 	"sync"
@@ -299,6 +300,9 @@ func (s *Server) buildMessagesPrompt(req messagesRequest) (prompt, tag string, a
 		}
 		hasActiveTools = true
 	} else if len(req.Tools) > 0 && req.ToolChoice != nil && req.ToolChoice.Type == "none" {
+		// Defence in depth again: the turn's own built-in tools are already
+		// denied by the argv restriction in runAgyWith (#1308), and with no
+		// active client tools parseToolResponse parses nothing.
 		const noToolsNote = "Do not invoke any tools (neither client tools nor your own built-in tools); answer in plain text only."
 		if sys != "" {
 			sys = noToolsNote + "\n\n" + sys
@@ -626,6 +630,46 @@ func runAgy(ctx context.Context, agy, model, prompt string, onDelta func(string)
 	return runAgyWith(ctx, agy, agyOpts{model: model}, prompt, onDelta)
 }
 
+// agyTurnSettings is the turn's enforced tool policy. Strict toolPermission
+// overrides any user settings.json always-proceed, and the deny list closes
+// every action class agy's permission schema admits: command, read_file,
+// write_file, read_url, execute_url and mcp (its documented precedence is
+// Deny > Ask > Allow; unsandboxed is deprecated). A prompt-injected
+// instruction therefore cannot run a command, edit a file, read one
+// (~/.config/ccmorph holds every profile's credentials), fetch or execute a
+// URL, or call an MCP tool — the turn is a text backend, and the only way a
+// tool call leaves it is the <tag> protocol the client parses.
+//
+// The issue's first choice, --mode plan, cannot carry this restriction: agy
+// reports plan mode has no effect while --disable-slash-commands is set (the
+// adapter passes that flag so a slash in the caller's prompt stays literal),
+// and agy's headless stream-json path executes writes in the same turn as the
+// plan it stages (google-antigravity/antigravity-cli#1181). The documented
+// fallback is what ships: --sandbox plus this deny list.
+const agyTurnSettings = `{"toolPermission":"strict","permissions":{"deny":["command(*)","read_file(*)","write_file(*)","read_url(*)","execute_url(*)","mcp(*)"]}}`
+
+// agyEnv is the environment one agy turn gets: an allowlist, never the
+// bridge's environment. HOME, PATH, TMPDIR and the locale names are what a CLI
+// needs to start; AGY_*, ANTIGRAVITY_* and XDG_CONFIG_HOME are agy's own
+// configuration knobs (AGY_ADC_AUTH, AGY_CLI_*, AGY_LLM_GATEWAY_MODELS,
+// ANTIGRAVITY_DISABLE_EMBEDDED_RIPGREP). Everything else stays with the
+// bridge — its inbound key (CCMORPH_AGY_KEY) and any profile credential in its
+// environment included (REVIEW.md kinds 1 and 2).
+func agyEnv() []string {
+	env := make([]string, 0, 16)
+	for _, kv := range os.Environ() {
+		name, _, _ := strings.Cut(kv, "=")
+		if name == "HOME" || name == "PATH" || name == "TMPDIR" || name == "LANG" ||
+			name == "XDG_CONFIG_HOME" ||
+			strings.HasPrefix(name, "LC_") ||
+			strings.HasPrefix(name, "AGY_") ||
+			strings.HasPrefix(name, "ANTIGRAVITY_") {
+			env = append(env, kv)
+		}
+	}
+	return env
+}
+
 // runAgyWith is one non-interactive agy turn. The prompt travels on stdin as
 // one stream-json record: argv is visible in the process table to every local
 // user for the whole turn, so conversation content never goes there. onDelta,
@@ -641,14 +685,16 @@ func runAgyWith(ctx context.Context, agy string, opts agyOpts, prompt string, on
 		return Result{}, fmt.Errorf("encode this turn's prompt: %w", err)
 	}
 	// -p= is one token: a bare -p takes the next argument as its prompt, and
-	// the empty form sends print mode to stdin for its one turn. Strict
-	// toolPermission overrides any user settings.json always-proceed so agy
-	// cannot silently execute its own built-in tools behind the client harness.
+	// the empty form sends print mode to stdin for its one turn. --sandbox and
+	// the settings policy are this turn's enforced restriction: agy's own
+	// tools stay disarmed whatever the prompt text says (#1308), and strict
+	// toolPermission keeps a user's always-proceed from re-arming them.
 	args := []string{
 		"--input-format", "stream-json",
 		"--output-format", "stream-json",
 		"--disable-slash-commands",
-		"--settings", `{"toolPermission":"strict"}`,
+		"--sandbox",
+		"--settings", agyTurnSettings,
 	}
 	if opts.model != "" {
 		args = append(args, "--model", opts.model)
@@ -662,6 +708,9 @@ func runAgyWith(ctx context.Context, agy string, opts agyOpts, prompt string, on
 	args = append(args, "-p=")
 	var cancelAt atomic.Int64
 	cmd := exec.CommandContext(ctx, agy, args...)
+	// The bridge's environment can hold the inbound key and a profile
+	// credential; neither belongs to agy or the tools it runs.
+	cmd.Env = agyEnv()
 	if opts.workDir != "" {
 		cmd.Dir = opts.workDir
 	}

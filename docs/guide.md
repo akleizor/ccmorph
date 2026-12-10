@@ -278,9 +278,13 @@ router paces an agy route on its real quota. A pool whose models cannot be
 matched to the CLI's catalogue stays visible in the view, under its own name,
 but paces nothing. A request's tools run inside agy: a
 client's tool calls are described to it as text rather than executed by the
-caller. The endpoint keeps the bridge contract — one detached process per
-profile, readiness on its own health endpoint, and `bridge-stop` to retire it —
-and needs neither cliproxyapi nor an auth directory.
+caller. Each turn runs agy in its terminal sandbox with agy's own command, file,
+URL and MCP tools denied by a per-turn `--settings` policy, so a prompt-injected
+request cannot run anything on this machine; the only way a tool call leaves a
+turn is the text protocol Claude Code parses. The endpoint keeps the bridge
+contract — one detached process per profile, readiness on its own health
+endpoint, and `bridge-stop` to retire it — and needs neither cliproxyapi nor an
+auth directory.
 
 `proxy` is a legacy alias retained only so existing profile files keep working.
 New profiles use `apikey`; endpoint, dialect, network route, model, and effort are

@@ -86,6 +86,10 @@ func toolChoiceRule(choice *toolChoice) string {
 
 // formatToolInstructions builds the system preamble instructing agy to act as
 // a raw Anthropic Messages API backend and emit client tool calls via <tag>.
+// The instruction is defence in depth, never the enforcement: what keeps agy's
+// own tools disarmed is the --sandbox and --settings argv that runAgyWith
+// passes on every turn (#1308). A model that ignores this text still has no
+// tool to call.
 func formatToolInstructions(tag string, tools []toolDef, choice *toolChoice) string {
 	openTag := "<" + tag + ">"
 	closeTag := "</" + tag + ">"
