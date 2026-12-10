@@ -25,6 +25,23 @@ type mediaAttachment struct {
 	payload   string // base64-encoded bytes
 }
 
+// effortACPSpellings maps each effort value resolveEffort can return — "none"
+// plus profile.Efforts, the repo's one effort table — to the value sent as the
+// ACP session's thought_level. agy itself decides which values a given model
+// offers; a value it refuses comes back in agy's own words and ends the turn,
+// so a requested effort is never replaced by the session default without the
+// user hearing about it. TestEffortTableCoversEveryResolvedLevel names any
+// value missing here, so a seventh spelling cannot be added to the shared
+// table for one path and dropped on the other.
+var effortACPSpellings = map[string]string{
+	"none":   "none",
+	"low":    "low",
+	"medium": "medium",
+	"high":   "high",
+	"xhigh":  "xhigh",
+	"max":    "max",
+}
+
 type acpRPCError struct {
 	Code    int    `json:"code"`
 	Message string `json:"message"`
@@ -108,12 +125,17 @@ func acpPromptBlocks(prompt string, media []mediaAttachment) []map[string]any {
 	return blocks
 }
 
+// errACPClosedBeforeAnswer marks a stream that ended before the request's
+// response arrived. The deferred cleanup replaces it with agy's stderr words
+// once cmd.Wait() has returned, never while os/exec still owns that buffer.
+var errACPClosedBeforeAnswer = errors.New("agy acp closed before answering")
+
 // runAgyACP executes one multimodal turn through `agy acp --stdio` so base64
 // images and binary documents (such as PDFs) reach the model natively instead
 // of being dropped as text placeholders. Any server-initiated tool permission
 // request is cancelled immediately so agy cannot execute its own built-in tools
 // behind the client harness.
-func runAgyACP(ctx context.Context, agy string, opts agyOpts, prompt string, media []mediaAttachment, onDelta func(string)) (Result, error) {
+func runAgyACP(ctx context.Context, agy string, opts agyOpts, prompt string, media []mediaAttachment, onDelta func(string)) (res Result, err error) {
 	cmd, cancelAt := newAgyCmd(ctx, agy, []string{"acp", "--stdio"}, opts.workDir)
 
 	stdin, err := cmd.StdinPipe()
@@ -150,6 +172,14 @@ func runAgyACP(ctx context.Context, agy string, opts agyOpts, prompt string, med
 		}
 		if cancelAt.Load() != 0 || ctx.Err() != nil {
 			reapGroup(pgid, cancelAt.Load())
+		}
+		// Wait has returned, so os/exec's copier is done: agy's words can be
+		// read without racing it. A stream that closed early is reported in
+		// agy's own words, exactly as before, but only from here.
+		if errors.Is(err, errACPClosedBeforeAnswer) {
+			if msg := strings.TrimSpace(stderr.String()); msg != "" {
+				err = errors.New(msg)
+			}
 		}
 	}()
 
@@ -227,11 +257,9 @@ func runAgyACP(ctx context.Context, agy string, opts agyOpts, prompt string, med
 		if ctx.Err() != nil {
 			return nil, ctx.Err()
 		}
-		msg := strings.TrimSpace(stderr.String())
-		if msg == "" {
-			msg = fmt.Sprintf("agy acp closed before answering %s", method)
-		}
-		return nil, errors.New(msg)
+		// Do not touch stderr here: os/exec is still copying into it until
+		// Wait returns. The deferred cleanup reads it once the child is gone.
+		return nil, fmt.Errorf("%w %s", errACPClosedBeforeAnswer, method)
 	}
 
 	if _, err := roundTrip(1, "initialize", map[string]any{
@@ -270,17 +298,23 @@ func runAgyACP(ctx context.Context, agy string, opts agyOpts, prompt string, med
 		reqID++
 	}
 	if opts.effort != "" {
-		switch opts.effort {
-		case "low", "medium", "high", "xhigh":
-			if _, err := roundTrip(reqID, "session/set_config_option", map[string]any{
-				"sessionId": newRes.SessionID,
-				"configId":  "thought_level",
-				"value":     opts.effort,
-			}, false); err != nil {
-				return Result{}, err
-			}
-			reqID++
+		spelling, ok := effortACPSpellings[opts.effort]
+		if !ok {
+			// resolveEffort admits only util.IsAgyEffort values, so this
+			// happens when a level was added to the shared effort table
+			// without an ACP spelling. End the turn by naming it: a silent
+			// session default would change the user's effort without telling
+			// them.
+			return Result{}, fmt.Errorf("agy acp cannot carry effort %q: no thought_level spelling; add it to effortACPSpellings", opts.effort)
 		}
+		if _, err := roundTrip(reqID, "session/set_config_option", map[string]any{
+			"sessionId": newRes.SessionID,
+			"configId":  "thought_level",
+			"value":     spelling,
+		}, false); err != nil {
+			return Result{}, err
+		}
+		reqID++
 	}
 	if opts.jsonSchema != "" {
 		note := "Return ONLY raw JSON matching this schema (no markdown fences): " + opts.jsonSchema
@@ -301,7 +335,7 @@ func runAgyACP(ctx context.Context, agy string, opts agyOpts, prompt string, med
 
 	var pr acpPromptResult
 	_ = json.Unmarshal(promptResRaw, &pr)
-	res := Result{
+	res = Result{
 		ConversationID: newRes.SessionID,
 		Status:         "SUCCESS",
 		Response:       respBuf.String(),
