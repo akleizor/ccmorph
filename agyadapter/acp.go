@@ -8,17 +8,20 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"os"
+	"os/exec"
+	"path/filepath"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 )
 
 // mediaAttachment is an inline base64 image or binary document (e.g. PDF)
 // extracted from an Anthropic /v1/messages request (including nested inside
-// tool_result blocks from Claude Code's Read tool). When a turn carries any
-// mediaAttachment, the adapter routes that turn through `agy acp --stdio`
-// instead of `agy -p --input-format stream-json`, because ACP natively accepts
-// inline ImageContentBlock and EmbeddedResourceContentBlock payloads.
+// tool_result blocks from Claude Code's Read tool). ACP natively accepts inline
+// ImageContentBlock and EmbeddedResourceContentBlock payloads.
 type mediaAttachment struct {
 	kind      string // "image" or "resource"
 	mediaType string
@@ -48,14 +51,32 @@ type acpUpdateParams struct {
 	} `json:"update"`
 }
 
+type acpPermissionParams struct {
+	Options []struct {
+		OptionID string `json:"optionId"`
+		Kind     string `json:"kind"`
+	} `json:"options"`
+}
+
 type acpPromptResult struct {
 	Usage struct {
-		InputTokens      int `json:"inputTokens"`
-		OutputTokens     int `json:"outputTokens"`
-		CachedReadTokens int `json:"cachedReadTokens"`
-		ThoughtTokens    int `json:"thoughtTokens"`
+		InputTokens       int `json:"inputTokens"`
+		OutputTokens      int `json:"outputTokens"`
+		CachedReadTokens  int `json:"cachedReadTokens"`
+		CachedWriteTokens int `json:"cachedWriteTokens"`
+		ThoughtTokens     int `json:"thoughtTokens"`
 	} `json:"usage"`
 }
+
+type acpStreamSink struct {
+	thought   strings.Builder
+	resp      strings.Builder
+	onThought func(string)
+	onDelta   func(string)
+	streamed  bool
+}
+
+var errACPWorkerGone = errors.New("agy acp worker closed")
 
 func extForMIME(mime string) string {
 	switch strings.ToLower(strings.TrimSpace(mime)) {
@@ -108,178 +129,396 @@ func acpPromptBlocks(prompt string, media []mediaAttachment) []map[string]any {
 	return blocks
 }
 
-// runAgyACP executes one multimodal turn through `agy acp --stdio` so base64
-// images and binary documents (such as PDFs) reach the model natively instead
-// of being dropped as text placeholders. Any server-initiated tool permission
-// request is cancelled immediately so agy cannot execute its own built-in tools
-// behind the client harness.
-func runAgyACP(ctx context.Context, agy string, opts agyOpts, prompt string, media []mediaAttachment, onDelta func(string)) (Result, error) {
-	cmd, cancelAt := newAgyCmd(ctx, agy, []string{"acp", "--stdio"}, opts.workDir)
-
-	stdin, err := cmd.StdinPipe()
-	if err != nil {
-		return Result{}, fmt.Errorf("open agy acp stdin: %w", err)
-	}
-	stdout, err := cmd.StdoutPipe()
-	if err != nil {
-		return Result{}, fmt.Errorf("open agy acp stdout: %w", err)
-	}
-	var stderr bytes.Buffer
-	cmd.Stderr = &stderr
-	if err := cmd.Start(); err != nil {
-		return Result{}, fmt.Errorf("start agy acp: %w", err)
-	}
-	pgid := cmd.Process.Pid
-	defer func() {
-		_ = stdin.Close()
-		// Close stdin first so acp exits cleanly on EOF; escalate the group if
-		// it lingers or if the turn was cancelled.
-		done := make(chan struct{})
-		go func() {
-			_ = cmd.Wait()
-			close(done)
-		}()
-		select {
-		case <-done:
-		case <-time.After(500 * time.Millisecond):
-			if cancelAt.Load() == 0 {
-				cancelAt.Store(time.Now().UnixNano())
-				_ = syscall.Kill(-pgid, syscall.SIGTERM)
+// denyPermissionResult picks a reject option (e.g. optionId="deny", kind="reject_once")
+// so ACP denies the single built-in tool call and lets the model continue answering
+// instead of aborting the whole turn. Falls back to outcome="cancelled" when no
+// reject option is advertised.
+func denyPermissionResult(params json.RawMessage) map[string]any {
+	var p acpPermissionParams
+	if json.Unmarshal(params, &p) == nil {
+		for _, opt := range p.Options {
+			if opt.OptionID != "" && strings.HasPrefix(strings.ToLower(opt.Kind), "reject") {
+				return map[string]any{
+					"outcome": map[string]string{
+						"outcome":  "selected",
+						"optionId": opt.OptionID,
+					},
+				}
 			}
-			<-done
 		}
-		if cancelAt.Load() != 0 || ctx.Err() != nil {
-			reapGroup(pgid, cancelAt.Load())
+	}
+	return map[string]any{
+		"outcome": map[string]string{"outcome": "cancelled"},
+	}
+}
+
+const (
+	acpMaxIdleWorkers = 2
+	acpIdleTimeout    = 2 * time.Minute
+)
+
+// acpWorker holds one initialized `agy acp --stdio` subprocess so subsequent
+// turns reuse the warm Antigravity language server (`session/new` takes ~0ms
+// instead of paying a multi-second cold boot per turn).
+type acpWorker struct {
+	cmd        *exec.Cmd
+	pgid       int
+	stdin      *os.File
+	stdout     *os.File
+	sc         *bufio.Scanner
+	stderr     *syncBuffer
+	nextID     int
+	cliDir     string
+	cleanupDir bool
+	cancelAt   atomic.Int64
+	closed     atomic.Bool
+	waitDone   chan struct{}
+	idleTimer  *time.Timer
+}
+
+type syncBuffer struct {
+	mu  sync.Mutex
+	buf bytes.Buffer
+}
+
+func (b *syncBuffer) Write(p []byte) (int, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.Write(p)
+}
+
+func (b *syncBuffer) String() string {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.String()
+}
+
+func (b *syncBuffer) Reset() {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	b.buf.Reset()
+}
+
+// prepareStrictACPDir writes settings.json with toolPermission=strict so
+// `agy acp --cli_dir_name` always routes built-in tool attempts through
+// session/request_permission (which this adapter denies), even when the user's
+// own ~/.gemini/antigravity-cli/settings.json sets always-proceed.
+func prepareStrictACPDir(workDir string) (dir string, cleanup bool, err error) {
+	if workDir != "" {
+		dir = filepath.Join(workDir, "acp-cli")
+		if err := os.MkdirAll(dir, 0o700); err != nil {
+			return "", false, err
+		}
+	} else {
+		dir, err = os.MkdirTemp("", "ccmorph-agy-acp-*")
+		if err != nil {
+			return "", false, err
+		}
+		cleanup = true
+	}
+	if err := os.WriteFile(filepath.Join(dir, "settings.json"), []byte(`{"toolPermission":"strict"}`+"\n"), 0o600); err != nil {
+		if cleanup {
+			_ = os.RemoveAll(dir)
+		}
+		return "", false, err
+	}
+	return dir, cleanup, nil
+}
+
+func startACPWorker(ctx context.Context, agy, workDir string) (*acpWorker, error) {
+	cliDir, cleanupDir, err := prepareStrictACPDir(workDir)
+	if err != nil {
+		return nil, fmt.Errorf("prepare agy acp settings: %w", err)
+	}
+	var toClose []*os.File
+	started := false
+	defer func() {
+		if !started {
+			for _, f := range toClose {
+				_ = f.Close()
+			}
+			if cleanupDir {
+				_ = os.RemoveAll(cliDir)
+			}
 		}
 	}()
 
-	sc := bufio.NewScanner(stdout)
+	// Use explicit os.Pipe pairs instead of cmd.StdinPipe/StdoutPipe so the
+	// background cmd.Wait goroutine never closes either pipe concurrently with
+	// reads or writes.
+	stdinR, stdinW, err := os.Pipe()
+	if err != nil {
+		return nil, fmt.Errorf("open agy acp stdin: %w", err)
+	}
+	toClose = append(toClose, stdinR, stdinW)
+	stdoutR, stdoutW, err := os.Pipe()
+	if err != nil {
+		return nil, fmt.Errorf("open agy acp stdout: %w", err)
+	}
+	toClose = append(toClose, stdoutR, stdoutW)
+
+	args := []string{
+		"acp",
+		"--stdio",
+		"--cli_dir_name", cliDir,
+		"--include-default-customizations=false",
+	}
+	cmd := exec.Command(agy, args...)
+	if workDir != "" {
+		cmd.Dir = workDir
+	}
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+	cmd.Stdin = stdinR
+	cmd.Stdout = stdoutW
+	stderr := &syncBuffer{}
+	cmd.Stderr = stderr
+	if err := cmd.Start(); err != nil {
+		return nil, fmt.Errorf("start agy acp: %w", err)
+	}
+	started = true
+	_ = stdinR.Close()
+	_ = stdoutW.Close()
+
+	sc := bufio.NewScanner(stdoutR)
 	sc.Buffer(make([]byte, 0, 64*1024), 4<<20)
-
-	newline := []byte{'\n'}
-	send := func(obj any) error {
-		raw, err := json.Marshal(obj)
-		if err != nil {
-			return err
-		}
-		if _, err := stdin.Write(raw); err != nil {
-			return err
-		}
-		_, err = stdin.Write(newline)
-		return err
+	w := &acpWorker{
+		cmd:        cmd,
+		pgid:       cmd.Process.Pid,
+		stdin:      stdinW,
+		stdout:     stdoutR,
+		sc:         sc,
+		stderr:     stderr,
+		nextID:     1,
+		cliDir:     cliDir,
+		cleanupDir: cleanupDir,
+		waitDone:   make(chan struct{}),
 	}
+	go func() {
+		_ = cmd.Wait()
+		close(w.waitDone)
+	}()
 
-	var respBuf strings.Builder
-	roundTrip := func(id int, method string, params any, streamText bool) (json.RawMessage, error) {
-		if err := send(map[string]any{
-			"jsonrpc": "2.0",
-			"id":      id,
-			"method":  method,
-			"params":  params,
-		}); err != nil {
-			return nil, fmt.Errorf("write acp %s: %w", method, err)
-		}
-		wantID := fmt.Sprintf("%d", id)
-		for sc.Scan() {
-			line := bytes.TrimSpace(sc.Bytes())
-			if len(line) == 0 || line[0] != '{' {
-				continue
-			}
-			var msg acpMessage
-			if err := json.Unmarshal(line, &msg); err != nil {
-				continue
-			}
-			// Reject any server-initiated request (such as session/request_permission)
-			// so agy never executes its own built-in tools behind Claude Code.
-			if msg.Method != "" && len(msg.ID) > 0 && string(msg.ID) != "null" {
-				_ = send(map[string]any{
-					"jsonrpc": "2.0",
-					"id":      msg.ID,
-					"result": map[string]any{
-						"outcome": map[string]string{"outcome": "cancelled"},
-					},
-				})
-				continue
-			}
-			if msg.Method == "session/update" && streamText {
-				var up acpUpdateParams
-				if json.Unmarshal(msg.Params, &up) == nil &&
-					up.Update.SessionUpdate == "agent_message_chunk" &&
-					up.Update.Content.Type == "text" &&
-					up.Update.Content.Text != "" {
-					respBuf.WriteString(up.Update.Content.Text)
-					if onDelta != nil {
-						onDelta(up.Update.Content.Text)
-					}
-				}
-				continue
-			}
-			if strings.TrimSpace(string(msg.ID)) == wantID && (len(msg.Result) > 0 || msg.Error != nil) {
-				if msg.Error != nil {
-					return nil, errors.New(msg.Error.Message)
-				}
-				return msg.Result, nil
-			}
-		}
-		if err := sc.Err(); err != nil && !errors.Is(err, io.EOF) {
-			return nil, fmt.Errorf("read agy acp stream: %w", err)
-		}
-		if ctx.Err() != nil {
-			return nil, ctx.Err()
-		}
-		msg := strings.TrimSpace(stderr.String())
-		if msg == "" {
-			msg = fmt.Sprintf("agy acp closed before answering %s", method)
-		}
-		return nil, errors.New(msg)
-	}
-
-	if _, err := roundTrip(1, "initialize", map[string]any{
+	stopWatch := w.watchContext(ctx)
+	_, err = w.roundTrip(ctx, "initialize", map[string]any{
 		"protocolVersion":    1,
 		"clientCapabilities": map[string]any{},
-	}, false); err != nil {
-		return Result{}, err
+	}, nil)
+	stopWatch()
+	if err != nil {
+		w.close(true)
+		return nil, err
 	}
+	return w, nil
+}
+
+// watchContext cancels the worker's process group if ctx ends while a turn or
+// handshake is blocked reading stdout. If the group ignores SIGTERM past
+// termGrace, watchContext escalates to SIGKILL so the stdout pipe closes and
+// blocked reads unblock deterministically. Calling the returned stop function
+// disarms the watcher once the operation finishes.
+func (w *acpWorker) watchContext(ctx context.Context) func() {
+	done := make(chan struct{})
+	var once sync.Once
+	go func() {
+		select {
+		case <-ctx.Done():
+			w.signalTerm()
+			select {
+			case <-w.waitDone:
+			case <-time.After(termGrace):
+				reapGroup(w.pgid, w.cancelAt.Load())
+			}
+		case <-done:
+		}
+	}()
+	return func() { once.Do(func() { close(done) }) }
+}
+
+func (w *acpWorker) signalTerm() {
+	if w.cancelAt.CompareAndSwap(0, time.Now().UnixNano()) {
+		_ = syscall.Kill(-w.pgid, syscall.SIGTERM)
+	}
+}
+
+func (w *acpWorker) close(forceReap bool) {
+	if !w.closed.CompareAndSwap(false, true) {
+		return
+	}
+	if w.idleTimer != nil {
+		w.idleTimer.Stop()
+	}
+	_ = w.stdin.Close()
+	select {
+	case <-w.waitDone:
+	case <-time.After(500 * time.Millisecond):
+		w.signalTerm()
+		select {
+		case <-w.waitDone:
+		case <-time.After(termGrace + killConfirm):
+			reapGroup(w.pgid, w.cancelAt.Load())
+		}
+	}
+	if forceReap || w.cancelAt.Load() != 0 {
+		reapGroup(w.pgid, w.cancelAt.Load())
+	}
+	_ = w.stdout.Close()
+	if w.cleanupDir {
+		_ = os.RemoveAll(w.cliDir)
+	}
+}
+
+func (w *acpWorker) alive() bool {
+	if w.closed.Load() {
+		return false
+	}
+	select {
+	case <-w.waitDone:
+		return false
+	default:
+		return true
+	}
+}
+
+func (w *acpWorker) send(obj any) error {
+	raw, err := json.Marshal(obj)
+	if err != nil {
+		return err
+	}
+	raw = append(raw, '\n')
+	_, err = w.stdin.Write(raw)
+	return err
+}
+
+// waitStderr waits briefly for the subprocess to finish exiting so any error
+// written to stderr before exit is flushed before we surface a generic pipe or
+// EOF error.
+func (w *acpWorker) waitStderr() string {
+	select {
+	case <-w.waitDone:
+	case <-time.After(500 * time.Millisecond):
+	}
+	return strings.TrimSpace(w.stderr.String())
+}
+
+func (w *acpWorker) roundTrip(ctx context.Context, method string, params any, sink *acpStreamSink) (json.RawMessage, error) {
+	id := w.nextID
+	w.nextID++
+	if err := w.send(map[string]any{
+		"jsonrpc": "2.0",
+		"id":      id,
+		"method":  method,
+		"params":  params,
+	}); err != nil {
+		if msg := w.waitStderr(); msg != "" {
+			return nil, errors.New(msg)
+		}
+		return nil, fmt.Errorf("%w: write acp %s: %v", errACPWorkerGone, method, err)
+	}
+	wantID := fmt.Sprintf("%d", id)
+	for w.sc.Scan() {
+		line := bytes.TrimSpace(w.sc.Bytes())
+		if len(line) == 0 || line[0] != '{' {
+			continue
+		}
+		var msg acpMessage
+		if err := json.Unmarshal(line, &msg); err != nil {
+			continue
+		}
+		// Deny any server-initiated request (such as session/request_permission)
+		// so agy never executes its own built-in tools behind Claude Code.
+		if msg.Method != "" && len(msg.ID) > 0 && string(msg.ID) != "null" {
+			_ = w.send(map[string]any{
+				"jsonrpc": "2.0",
+				"id":      msg.ID,
+				"result":  denyPermissionResult(msg.Params),
+			})
+			continue
+		}
+		if msg.Method == "session/update" && sink != nil {
+			var up acpUpdateParams
+			if json.Unmarshal(msg.Params, &up) == nil &&
+				up.Update.Content.Type == "text" &&
+				up.Update.Content.Text != "" {
+				switch up.Update.SessionUpdate {
+				case "agent_thought_chunk":
+					sink.thought.WriteString(up.Update.Content.Text)
+					if sink.onThought != nil {
+						sink.streamed = true
+						sink.onThought(up.Update.Content.Text)
+					}
+				case "agent_message_chunk":
+					sink.resp.WriteString(up.Update.Content.Text)
+					if sink.onDelta != nil {
+						sink.streamed = true
+						sink.onDelta(up.Update.Content.Text)
+					}
+				}
+			}
+			continue
+		}
+		if strings.TrimSpace(string(msg.ID)) == wantID && (len(msg.Result) > 0 || msg.Error != nil) {
+			if msg.Error != nil {
+				return nil, errors.New(msg.Error.Message)
+			}
+			return msg.Result, nil
+		}
+	}
+	if err := w.sc.Err(); err != nil && !errors.Is(err, io.EOF) {
+		return nil, fmt.Errorf("read acp stream: %w", err)
+	}
+	if ctx.Err() != nil {
+		return nil, ctx.Err()
+	}
+	if msg := w.waitStderr(); msg != "" {
+		return nil, errors.New(msg)
+	}
+	return nil, fmt.Errorf("%w before answering %s", errACPWorkerGone, method)
+}
+
+func (w *acpWorker) runTurn(
+	ctx context.Context,
+	opts agyOpts,
+	prompt string,
+	media []mediaAttachment,
+	onThought func(string),
+	onDelta func(string),
+) (Result, bool, error) {
+	w.stderr.Reset()
+	stopWatch := w.watchContext(ctx)
+	defer stopWatch()
 
 	cwd := opts.workDir
 	if cwd == "" {
 		cwd = "."
 	}
-	newResRaw, err := roundTrip(2, "session/new", map[string]any{
+	newResRaw, err := w.roundTrip(ctx, "session/new", map[string]any{
 		"cwd":        cwd,
 		"mcpServers": []any{},
-	}, false)
+	}, nil)
 	if err != nil {
-		return Result{}, err
+		return Result{}, false, err
 	}
 	var newRes struct {
 		SessionID string `json:"sessionId"`
 	}
 	if err := json.Unmarshal(newResRaw, &newRes); err != nil || newRes.SessionID == "" {
-		return Result{}, fmt.Errorf("agy acp session/new returned no sessionId")
+		return Result{}, false, fmt.Errorf("agy acp session/new returned no sessionId")
 	}
-
-	reqID := 3
 	if opts.model != "" {
-		if _, err := roundTrip(reqID, "session/set_model", map[string]any{
+		if _, err := w.roundTrip(ctx, "session/set_model", map[string]any{
 			"sessionId": newRes.SessionID,
 			"modelId":   opts.model,
-		}, false); err != nil {
-			return Result{}, err
+		}, nil); err != nil {
+			return Result{}, false, err
 		}
-		reqID++
 	}
 	if opts.effort != "" {
-		switch opts.effort {
-		case "low", "medium", "high", "xhigh":
-			if _, err := roundTrip(reqID, "session/set_config_option", map[string]any{
-				"sessionId": newRes.SessionID,
-				"configId":  "thought_level",
-				"value":     opts.effort,
-			}, false); err != nil {
-				return Result{}, err
-			}
-			reqID++
+		if _, err := w.roundTrip(ctx, "session/set_config_option", map[string]any{
+			"sessionId": newRes.SessionID,
+			"configId":  "thought_level",
+			"value":     opts.effort,
+		}, nil); err != nil {
+			return Result{}, false, err
 		}
 	}
 	if opts.jsonSchema != "" {
@@ -290,25 +529,132 @@ func runAgyACP(ctx context.Context, agy string, opts agyOpts, prompt string, med
 			prompt = note
 		}
 	}
-
-	promptResRaw, err := roundTrip(reqID, "session/prompt", map[string]any{
+	sink := &acpStreamSink{onThought: onThought, onDelta: onDelta}
+	promptResRaw, err := w.roundTrip(ctx, "session/prompt", map[string]any{
 		"sessionId": newRes.SessionID,
 		"prompt":    acpPromptBlocks(prompt, media),
-	}, true)
+	}, sink)
 	if err != nil {
-		return Result{}, err
+		return Result{}, sink.streamed, err
 	}
-
 	var pr acpPromptResult
 	_ = json.Unmarshal(promptResRaw, &pr)
 	res := Result{
 		ConversationID: newRes.SessionID,
 		Status:         "SUCCESS",
-		Response:       respBuf.String(),
+		Thought:        sink.thought.String(),
+		Response:       sink.resp.String(),
 	}
 	res.Usage.InputTokens = pr.Usage.InputTokens
 	res.Usage.OutputTokens = pr.Usage.OutputTokens
 	res.Usage.CacheReadTokens = pr.Usage.CachedReadTokens
+	res.Usage.CacheCreationTokens = pr.Usage.CachedWriteTokens
 	res.Usage.ThinkingTokens = pr.Usage.ThoughtTokens
-	return res, nil
+	return res, sink.streamed, nil
+}
+
+// acpPool caches up to acpMaxIdleWorkers initialized `agy acp --stdio` workers
+// for reuse across turns. Concurrent turns each check out their own worker so
+// requests never serialize behind one another, and errored or cancelled workers
+// are always discarded rather than returned.
+type acpPool struct {
+	mu     sync.Mutex
+	closed bool
+	idle   []*acpWorker
+}
+
+func (p *acpPool) acquire(ctx context.Context, agy, workDir string, allowIdle bool) (*acpWorker, bool, error) {
+	if allowIdle {
+		p.mu.Lock()
+		for len(p.idle) > 0 {
+			n := len(p.idle) - 1
+			w := p.idle[n]
+			p.idle[n] = nil
+			p.idle = p.idle[:n]
+			if w.idleTimer != nil {
+				w.idleTimer.Stop()
+				w.idleTimer = nil
+			}
+			if w.alive() {
+				p.mu.Unlock()
+				return w, true, nil
+			}
+			go w.close(false)
+		}
+		p.mu.Unlock()
+	}
+	w, err := startACPWorker(ctx, agy, workDir)
+	return w, false, err
+}
+
+func (p *acpPool) release(w *acpWorker) {
+	if !w.alive() {
+		w.close(false)
+		return
+	}
+	p.mu.Lock()
+	if p.closed || len(p.idle) >= acpMaxIdleWorkers {
+		p.mu.Unlock()
+		w.close(false)
+		return
+	}
+	w.idleTimer = time.AfterFunc(acpIdleTimeout, func() {
+		p.evict(w)
+	})
+	p.idle = append(p.idle, w)
+	p.mu.Unlock()
+}
+
+func (p *acpPool) evict(target *acpWorker) {
+	p.mu.Lock()
+	for i, w := range p.idle {
+		if w == target {
+			p.idle = append(p.idle[:i], p.idle[i+1:]...)
+			p.mu.Unlock()
+			w.close(false)
+			return
+		}
+	}
+	p.mu.Unlock()
+}
+
+func (p *acpPool) closeAll() {
+	p.mu.Lock()
+	p.closed = true
+	workers := p.idle
+	p.idle = nil
+	p.mu.Unlock()
+	for _, w := range workers {
+		w.close(true)
+	}
+}
+
+func (p *acpPool) run(
+	ctx context.Context,
+	agy string,
+	opts agyOpts,
+	prompt string,
+	media []mediaAttachment,
+	onThought func(string),
+	onDelta func(string),
+) (Result, error) {
+	for attempt := 0; attempt < 2; attempt++ {
+		w, reused, err := p.acquire(ctx, agy, opts.workDir, attempt == 0)
+		if err != nil {
+			return Result{}, err
+		}
+		res, streamed, err := w.runTurn(ctx, opts, prompt, media, onThought, onDelta)
+		if err == nil {
+			p.release(w)
+			return res, nil
+		}
+		w.close(ctx.Err() != nil)
+		// If a pooled worker died silently before streaming anything (e.g.
+		// upstream idle disconnect), retry once on a fresh worker.
+		if reused && !streamed && ctx.Err() == nil && errors.Is(err, errACPWorkerGone) {
+			continue
+		}
+		return Result{}, err
+	}
+	return Result{}, errACPWorkerGone
 }

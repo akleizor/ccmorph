@@ -44,18 +44,19 @@ type Model struct {
 	SupportedEndpoints []string `json:"supported_endpoints"`
 }
 
-// Result is the terminal result event of one agy `--output-format stream-json`
-// turn.
+// Result is the terminal result event of one agy turn.
 type Result struct {
 	ConversationID string `json:"conversation_id"`
 	Status         string `json:"status"`
+	Thought        string `json:"thought,omitempty"`
 	Response       string `json:"response"`
 	Error          string `json:"error,omitempty"`
 	Usage          struct {
-		InputTokens     int `json:"input_tokens"`
-		OutputTokens    int `json:"output_tokens"`
-		CacheReadTokens int `json:"cache_read_tokens"`
-		ThinkingTokens  int `json:"thinking_tokens"`
+		InputTokens         int `json:"input_tokens"`
+		OutputTokens        int `json:"output_tokens"`
+		CacheReadTokens     int `json:"cache_read_tokens"`
+		CacheCreationTokens int `json:"cache_creation_tokens,omitempty"`
+		ThinkingTokens      int `json:"thinking_tokens"`
 	} `json:"usage"`
 }
 
@@ -73,8 +74,15 @@ type Server struct {
 	modelsAt       time.Time
 	modelsInflight chan struct{}
 
+	pool acpPool
+
 	tagOnce sync.Once
 	tag     string
+}
+
+// Close releases any idle warm ACP worker processes owned by this Server.
+func (s *Server) Close() {
+	s.pool.closeAll()
 }
 
 func (s *Server) toolTag() string {
@@ -380,18 +388,20 @@ func (s *Server) messages(w http.ResponseWriter, r *http.Request) {
 	}
 	ctx, cancel := context.WithTimeout(r.Context(), turnTimeout)
 	defer cancel()
-	runTurn := func(onDelta func(string)) (Result, error) {
-		if len(media) > 0 {
-			return runAgyACP(ctx, s.Agy, opts, prompt, media, onDelta)
+	emitThinking := req.Thinking == nil || req.Thinking.Type != "disabled"
+	runTurn := func(onThought, onDelta func(string)) (Result, error) {
+		if opts.jsonSchema != "" && len(media) == 0 {
+			return runAgyWith(ctx, s.Agy, opts, prompt, onThought, onDelta)
 		}
-		return runAgyWith(ctx, s.Agy, opts, prompt, onDelta)
+		return s.pool.run(ctx, s.Agy, opts, prompt, media, onThought, onDelta)
 	}
 	id := "msg_" + randHex(12)
 	if req.Stream {
-		// One event stream written as agy emits the answer: prose streams live
-		// while any <tag> tool call or stop sequence is held back cleanly.
-		turn := newStreamTurn(w, id, req.Model, tag, allowed, req.StopSequences)
-		res, err := runTurn(turn.delta)
+		// One event stream written as agy produces the answer: thinking streams
+		// live via thinking_delta, prose streams live, and standard tool calls
+		// stream input_json_delta live as arguments are written.
+		turn := newStreamTurn(w, id, req.Model, tag, allowed, req.StopSequences, emitThinking)
+		res, err := runTurn(turn.thought, turn.delta)
 		if err != nil {
 			turn.fail(err)
 			return
@@ -399,13 +409,13 @@ func (s *Server) messages(w http.ResponseWriter, r *http.Request) {
 		turn.done(res)
 		return
 	}
-	res, err := runTurn(nil)
+	res, err := runTurn(nil, nil)
 	if err != nil {
 		status, kind := classifyAgyError(err)
 		writeError(w, status, kind, err.Error())
 		return
 	}
-	writeJSON(w, http.StatusOK, anthropicMessageWithTools(id, req.Model, res, tag, allowed, req.StopSequences))
+	writeJSON(w, http.StatusOK, anthropicMessageWithTools(id, req.Model, res, tag, allowed, req.StopSequences, emitThinking))
 }
 
 // buildPrompt renders the request's turns as one prompt. A role prefix keeps
@@ -504,21 +514,21 @@ func flattenContent(v any, media *[]mediaAttachment) string {
 					parts = append(parts, "[image omitted: base64 source required]")
 				}
 			case "document":
-				if nestedString(block, "source", "type") == "text" {
-					if data := nestedString(block, "source", "data"); data != "" {
-						parts = append(parts, data)
-						continue
+				prefix := formatDocumentHeader(block)
+				var body string
+				switch {
+				case nestedString(block, "source", "type") == "text" && nestedString(block, "source", "data") != "":
+					body = nestedString(block, "source", "data")
+				default:
+					if note, ok := attachBase64Media(block, "resource", "application/pdf", "document", media); ok {
+						body = note
+					} else if mt := nestedString(block, "source", "media_type"); mt != "" {
+						body = "[document (" + mt + ") omitted: text or base64 source required]"
+					} else {
+						body = "[document omitted: text or base64 source required]"
 					}
 				}
-				if note, ok := attachBase64Media(block, "resource", "application/pdf", "document", media); ok {
-					parts = append(parts, note)
-					continue
-				}
-				if mt := nestedString(block, "source", "media_type"); mt != "" {
-					parts = append(parts, "[document ("+mt+") omitted: text or base64 source required]")
-				} else {
-					parts = append(parts, "[document omitted: text or base64 source required]")
-				}
+				parts = append(parts, prefix+body)
 			case "thinking", "redacted_thinking":
 				// Internal model reasoning from an earlier turn is not replayed
 				// as user-visible prompt prose.
@@ -527,6 +537,21 @@ func flattenContent(v any, media *[]mediaAttachment) string {
 		return strings.Join(parts, "\n")
 	default:
 		return compactJSON(v)
+	}
+}
+
+func formatDocumentHeader(block map[string]any) string {
+	title, _ := block["title"].(string)
+	docCtx, _ := block["context"].(string)
+	switch {
+	case title != "" && docCtx != "":
+		return "[document title=" + title + "] [document context=" + docCtx + "]\n"
+	case title != "":
+		return "[document title=" + title + "]\n"
+	case docCtx != "":
+		return "[document context=" + docCtx + "]\n"
+	default:
+		return ""
 	}
 }
 
@@ -588,10 +613,11 @@ type streamEvent struct {
 // delta is handed to onDelta the moment agy emits it, so a client sees the
 // answer being written instead of waiting out the whole turn; the terminal
 // result event carries the turn's usage and its final words.
-func readAgyStream(r io.Reader, onDelta func(string)) (Result, bool, error) {
+func readAgyStream(r io.Reader, onThought, onDelta func(string)) (Result, bool, error) {
 	var (
-		res   Result
-		found bool
+		res        Result
+		thoughtBuf strings.Builder
+		found      bool
 	)
 	sc := bufio.NewScanner(r)
 	sc.Buffer(make([]byte, 0, 64*1024), 4<<20)
@@ -606,14 +632,20 @@ func readAgyStream(r io.Reader, onDelta func(string)) (Result, bool, error) {
 		}
 		switch ev.Event {
 		case "step_update":
-			if onDelta == nil {
-				continue
-			}
 			var step struct {
-				TextDelta string `json:"text_delta"`
+				TextDelta    string `json:"text_delta"`
+				ThoughtDelta string `json:"thought_delta"`
 			}
-			if json.Unmarshal(ev.Step, &step) == nil && step.TextDelta != "" {
-				onDelta(step.TextDelta)
+			if json.Unmarshal(ev.Step, &step) == nil {
+				if step.ThoughtDelta != "" {
+					thoughtBuf.WriteString(step.ThoughtDelta)
+					if onThought != nil {
+						onThought(step.ThoughtDelta)
+					}
+				}
+				if step.TextDelta != "" && onDelta != nil {
+					onDelta(step.TextDelta)
+				}
 			}
 		case "result":
 			if err := json.Unmarshal(ev.Result, &res); err != nil {
@@ -621,6 +653,9 @@ func readAgyStream(r io.Reader, onDelta func(string)) (Result, bool, error) {
 			}
 			found = true
 		}
+	}
+	if res.Thought == "" && thoughtBuf.Len() > 0 {
+		res.Thought = thoughtBuf.String()
 	}
 	if err := sc.Err(); err != nil {
 		return res, found, fmt.Errorf("read agy's stream: %w", err)
@@ -671,7 +706,7 @@ func waitGroupGone(pgid int, d time.Duration) bool {
 // runAgy is one non-interactive turn with default options. Kept as a thin
 // wrapper around runAgyWith for callers and tests that pass only a model.
 func runAgy(ctx context.Context, agy, model, prompt string, onDelta func(string)) (Result, error) {
-	return runAgyWith(ctx, agy, agyOpts{model: model}, prompt, onDelta)
+	return runAgyWith(ctx, agy, agyOpts{model: model}, prompt, nil, onDelta)
 }
 
 // newAgyCmd builds an agy subprocess isolated into its own process group so
@@ -698,7 +733,7 @@ func newAgyCmd(ctx context.Context, agy string, args []string, workDir string) (
 // when set, receives agy's answer as it is written; a non-zero exit or a
 // result that is not SUCCESS carries agy's own words: the caller sees the same
 // refusal the CLI printed, never a bare status code.
-func runAgyWith(ctx context.Context, agy string, opts agyOpts, prompt string, onDelta func(string)) (Result, error) {
+func runAgyWith(ctx context.Context, agy string, opts agyOpts, prompt string, onThought, onDelta func(string)) (Result, error) {
 	input, err := json.Marshal(map[string]any{
 		"event":   "user",
 		"message": streamMessage{Role: "user", Content: prompt},
@@ -738,7 +773,7 @@ func runAgyWith(ctx context.Context, agy string, opts agyOpts, prompt string, on
 		return Result{}, fmt.Errorf("start agy: %w", err)
 	}
 	pgid := cmd.Process.Pid
-	res, found, readErr := readAgyStream(stdout, onDelta)
+	res, found, readErr := readAgyStream(stdout, onThought, onDelta)
 	waitErr := cmd.Wait()
 	if ctx.Err() != nil {
 		reapGroup(pgid, cancelAt.Load())
@@ -805,6 +840,8 @@ func classifyAgyError(err error) (int, string) {
 		strings.Contains(low, "unknown model") ||
 		strings.Contains(low, "invalid model") ||
 		strings.Contains(low, "is not available") ||
+		strings.Contains(low, "is not offered for") ||
+		strings.Contains(low, "has no \"") ||
 		strings.Contains(low, "context length"):
 		return http.StatusBadRequest, "invalid_request_error"
 	case strings.Contains(low, "unavailable") ||
@@ -815,6 +852,12 @@ func classifyAgyError(err error) (int, string) {
 	}
 }
 
+// agyThoughtSignature is a placeholder Anthropic thinking-block signature
+// required by clients that expect signature_delta on streamed thinking blocks.
+// agy does not support thinking replay, so flattenContent drops thinking blocks
+// from subsequent turns.
+const agyThoughtSignature = "agy-thought"
+
 func usagePayload(res Result) map[string]int {
 	u := map[string]int{
 		"input_tokens":  res.Usage.InputTokens,
@@ -823,14 +866,25 @@ func usagePayload(res Result) map[string]int {
 	if res.Usage.CacheReadTokens > 0 {
 		u["cache_read_input_tokens"] = res.Usage.CacheReadTokens
 	}
+	if res.Usage.CacheCreationTokens > 0 {
+		u["cache_creation_input_tokens"] = res.Usage.CacheCreationTokens
+	}
 	return u
 }
 
 func anthropicMessage(id, model string, res Result) map[string]any {
-	return anthropicMessageWithTools(id, model, res, "", nil, nil)
+	return anthropicMessageWithTools(id, model, res, "", nil, nil, true)
 }
 
-func anthropicMessageWithTools(id, model string, res Result, tag string, allowed map[string]bool, stops []string) map[string]any {
+func anthropicMessageWithTools(id, model string, res Result, tag string, allowed map[string]bool, stops []string, emitThinking bool) map[string]any {
+	var thoughtBlocks []map[string]any
+	if emitThinking && res.Thought != "" {
+		thoughtBlocks = append(thoughtBlocks, map[string]any{
+			"type":      "thinking",
+			"thinking":  res.Thought,
+			"signature": agyThoughtSignature,
+		})
+	}
 	raw := res.Response
 	// If a stop sequence appears before the first tool open tag, stop there
 	// identically to the streaming path.
@@ -840,12 +894,13 @@ func anthropicMessageWithTools(id, model string, res Result, tag string, allowed
 	}
 	trimmed, matched := applyStopSequences(raw, stops)
 	if matched != "" && (tagIdx < 0 || len(trimmed) < tagIdx) {
+		content := append(thoughtBlocks, map[string]any{"type": "text", "text": trimmed})
 		return map[string]any{
 			"id":            id,
 			"type":          "message",
 			"role":          "assistant",
 			"model":         model,
-			"content":       []map[string]any{{"type": "text", "text": trimmed}},
+			"content":       content,
 			"stop_reason":   "stop_sequence",
 			"stop_sequence": matched,
 			"usage":         usagePayload(res),
@@ -853,7 +908,8 @@ func anthropicMessageWithTools(id, model string, res Result, tag string, allowed
 	}
 
 	prose, calls := parseToolResponse(raw, tag, allowed)
-	content := make([]map[string]any, 0, 1+len(calls))
+	content := make([]map[string]any, 0, len(thoughtBlocks)+1+len(calls))
+	content = append(content, thoughtBlocks...)
 	stopReason := "end_turn"
 	var stopSeq any
 
@@ -890,46 +946,75 @@ func anthropicMessageWithTools(id, model string, res Result, tag string, allowed
 	}
 }
 
+const (
+	blockNone = iota
+	blockThinking
+	blockText
+	blockTool
+)
+
+const (
+	toolModeProse = iota
+	toolModeHeader
+	toolModeInput
+	toolModeTrailer
+	toolModeFallback
+)
+
 // streamTurn writes one Anthropic event stream as agy produces the turn. Its
 // headers go out with the first emitted block, so a turn that fails before
 // writing anything still answers as a normal JSON error with the right status.
-// When tools or stop_sequences are active, a small lookahead buffer holds back
-// partial tag/stop prefixes so tool markup never leaks as prose text_delta.
+// Thinking chunks stream via thinking_delta, prose streams via text_delta, and
+// standard `{"name":"...","input":{...}}` tool calls stream input_json_delta
+// live as agy writes arguments while any non-standard shape falls back cleanly
+// to parseToolResponse at turn end.
 type streamTurn struct {
-	w       http.ResponseWriter
-	flush   http.Flusher
-	id      string
-	model   string
-	tag     string
-	openTag string
-	allowed map[string]bool
-	stops   []string
-	needles []string
+	w            http.ResponseWriter
+	flush        http.Flusher
+	id           string
+	model        string
+	tag          string
+	openTag      string
+	closeTag     string
+	allowed      map[string]bool
+	stops        []string
+	needles      []string
+	emitThinking bool
 
-	msgOpen     bool
-	textOpen    bool
-	blockIdx    int
-	sawDelta    bool
-	capturing   bool
-	stopped     bool
-	matchedStop string
-	pending     strings.Builder
-	captured    strings.Builder
+	msgOpen      bool
+	openBlock    int
+	blockIdx     int
+	sawThought   bool
+	sawDelta     bool
+	emittedTools int
+	stopped      bool
+	matchedStop  string
+
+	pending    strings.Builder
+	postToolWS strings.Builder
+
+	toolMode  int
+	toolBuf   strings.Builder
+	jsonDepth int
+	jsonInStr bool
+	jsonEsc   bool
 }
 
-func newStreamTurn(w http.ResponseWriter, id, model, tag string, allowed map[string]bool, stops []string) *streamTurn {
+func newStreamTurn(w http.ResponseWriter, id, model, tag string, allowed map[string]bool, stops []string, emitThinking bool) *streamTurn {
 	flush, _ := w.(http.Flusher)
 	t := &streamTurn{
-		w:       w,
-		flush:   flush,
-		id:      id,
-		model:   model,
-		tag:     tag,
-		allowed: allowed,
-		stops:   stops,
+		w:            w,
+		flush:        flush,
+		id:           id,
+		model:        model,
+		tag:          tag,
+		allowed:      allowed,
+		stops:        stops,
+		emitThinking: emitThinking,
 	}
 	if tag != "" {
 		t.openTag = "<" + tag + ">"
+		t.closeTag = "</" + tag + ">"
 		t.needles = append(t.needles, t.openTag)
 	}
 	for _, st := range stops {
@@ -963,12 +1048,47 @@ func (s *streamTurn) beginMessage() {
 	}})
 }
 
-func (s *streamTurn) openTextBlock() {
-	s.beginMessage()
-	if s.textOpen {
+func (s *streamTurn) closeBlock() {
+	if s.openBlock == blockNone {
 		return
 	}
-	s.textOpen = true
+	if s.openBlock == blockThinking {
+		s.send("content_block_delta", map[string]any{"type": "content_block_delta", "index": s.blockIdx,
+			"delta": map[string]any{"type": "signature_delta", "signature": agyThoughtSignature}})
+	}
+	s.send("content_block_stop", map[string]any{"type": "content_block_stop", "index": s.blockIdx})
+	s.openBlock = blockNone
+	s.blockIdx++
+}
+
+func (s *streamTurn) openThinkingBlock() {
+	s.beginMessage()
+	if s.openBlock == blockThinking {
+		return
+	}
+	s.closeBlock()
+	s.openBlock = blockThinking
+	s.send("content_block_start", map[string]any{"type": "content_block_start", "index": s.blockIdx,
+		"content_block": map[string]any{"type": "thinking", "thinking": ""}})
+}
+
+func (s *streamTurn) thought(chunk string) {
+	if !s.emitThinking || chunk == "" || s.stopped {
+		return
+	}
+	s.sawThought = true
+	s.openThinkingBlock()
+	s.send("content_block_delta", map[string]any{"type": "content_block_delta", "index": s.blockIdx,
+		"delta": map[string]any{"type": "thinking_delta", "thinking": chunk}})
+}
+
+func (s *streamTurn) openTextBlock() {
+	s.beginMessage()
+	if s.openBlock == blockText {
+		return
+	}
+	s.closeBlock()
+	s.openBlock = blockText
 	s.send("content_block_start", map[string]any{"type": "content_block_start", "index": s.blockIdx,
 		"content_block": map[string]any{"type": "text", "text": ""}})
 }
@@ -977,43 +1097,121 @@ func (s *streamTurn) emitText(text string) {
 	if text == "" {
 		return
 	}
+	if s.emittedTools > 0 && s.openBlock != blockText {
+		if strings.TrimSpace(text) == "" {
+			s.postToolWS.WriteString(text)
+			return
+		}
+		if s.postToolWS.Len() > 0 {
+			text = s.postToolWS.String() + text
+			s.postToolWS.Reset()
+		}
+	}
 	s.openTextBlock()
 	s.send("content_block_delta", map[string]any{"type": "content_block_delta", "index": s.blockIdx,
 		"delta": map[string]any{"type": "text_delta", "text": text}})
 }
 
-func (s *streamTurn) closeTextBlock() {
-	if !s.textOpen {
-		return
-	}
-	s.send("content_block_stop", map[string]any{"type": "content_block_stop", "index": s.blockIdx})
-	s.textOpen = false
-	s.blockIdx++
-}
-
-func (s *streamTurn) emitToolCall(c toolCall) {
+func (s *streamTurn) openToolBlock(id, name string) {
 	s.beginMessage()
-	s.closeTextBlock()
+	s.closeBlock()
+	s.postToolWS.Reset()
+	s.openBlock = blockTool
+	s.emittedTools++
 	s.send("content_block_start", map[string]any{
 		"type":  "content_block_start",
 		"index": s.blockIdx,
 		"content_block": map[string]any{
 			"type":  "tool_use",
-			"id":    c.ID,
-			"name":  c.Name,
+			"id":    id,
+			"name":  name,
 			"input": map[string]any{},
 		},
 	})
+}
+
+func (s *streamTurn) emitToolInputDelta(partial string) {
+	if partial == "" || s.openBlock != blockTool {
+		return
+	}
 	s.send("content_block_delta", map[string]any{
 		"type":  "content_block_delta",
 		"index": s.blockIdx,
 		"delta": map[string]any{
 			"type":         "input_json_delta",
-			"partial_json": string(c.Input),
+			"partial_json": partial,
 		},
 	})
-	s.send("content_block_stop", map[string]any{"type": "content_block_stop", "index": s.blockIdx})
-	s.blockIdx++
+}
+
+func (s *streamTurn) emitToolCall(c toolCall) {
+	s.openToolBlock(c.ID, c.Name)
+	s.emitToolInputDelta(string(c.Input))
+	s.closeBlock()
+}
+
+func (s *streamTurn) enterFallback(body string) {
+	s.toolMode = toolModeFallback
+	s.toolBuf.Reset()
+	s.toolBuf.WriteString(s.openTag)
+	s.toolBuf.WriteString(body)
+}
+
+func (s *streamTurn) advanceToolHeader() {
+	buf := s.toolBuf.String()
+	name, inputStart, st := matchToolStreamHeader(buf)
+	switch st {
+	case toolHeaderNeedMore:
+		return
+	case toolHeaderMismatch:
+		s.enterFallback(buf)
+		return
+	case toolHeaderMatched:
+		if !s.allowed[name] {
+			s.enterFallback(buf)
+			return
+		}
+		rest := buf[inputStart:]
+		s.toolBuf.Reset()
+		s.openToolBlock(newToolUseID(), name)
+		s.toolMode = toolModeInput
+		s.jsonDepth = 0
+		s.jsonInStr = false
+		s.jsonEsc = false
+		s.advanceToolInput(rest)
+	}
+}
+
+func (s *streamTurn) advanceToolInput(chunk string) {
+	if chunk == "" {
+		return
+	}
+	endIdx, depth, inStr, esc := scanJSONObjectChunk(chunk, s.jsonDepth, s.jsonInStr, s.jsonEsc)
+	s.jsonDepth, s.jsonInStr, s.jsonEsc = depth, inStr, esc
+	if endIdx < 0 {
+		s.emitToolInputDelta(chunk)
+		return
+	}
+	s.emitToolInputDelta(chunk[:endIdx+1])
+	s.closeBlock()
+	s.toolMode = toolModeTrailer
+	s.toolBuf.Reset()
+	s.toolBuf.WriteString(chunk[endIdx+1:])
+	s.advanceToolTrailer()
+}
+
+func (s *streamTurn) advanceToolTrailer() {
+	buf := s.toolBuf.String()
+	end := strings.Index(buf, s.closeTag)
+	if end < 0 {
+		return
+	}
+	after := stripLeadingFenceClose(buf[end+len(s.closeTag):])
+	s.toolBuf.Reset()
+	s.toolMode = toolModeProse
+	if after != "" {
+		s.delta(after)
+	}
 }
 
 func (s *streamTurn) delta(text string) {
@@ -1025,8 +1223,20 @@ func (s *streamTurn) delta(text string) {
 		s.emitText(text)
 		return
 	}
-	if s.capturing {
-		s.captured.WriteString(text)
+	switch s.toolMode {
+	case toolModeHeader:
+		s.toolBuf.WriteString(text)
+		s.advanceToolHeader()
+		return
+	case toolModeInput:
+		s.advanceToolInput(text)
+		return
+	case toolModeTrailer:
+		s.toolBuf.WriteString(text)
+		s.advanceToolTrailer()
+		return
+	case toolModeFallback:
+		s.toolBuf.WriteString(text)
 		return
 	}
 	s.pending.WriteString(text)
@@ -1046,12 +1256,12 @@ func (s *streamTurn) delta(text string) {
 		return
 	}
 	if tagIdx >= 0 {
-		// Hold the tail from the start of the open tag (plus any immediately
-		// preceding fence line already inside pending) until done() parses it.
-		s.emitText(buf[:tagIdx])
+		s.emitText(stripTrailingFenceOpen(buf[:tagIdx]))
 		s.pending.Reset()
-		s.capturing = true
-		s.captured.WriteString(buf[tagIdx:])
+		s.toolMode = toolModeHeader
+		s.toolBuf.Reset()
+		s.toolBuf.WriteString(buf[tagIdx+len(s.openTag):])
+		s.advanceToolHeader()
 		return
 	}
 	hold := partialSuffixLen(buf, s.needles)
@@ -1063,6 +1273,13 @@ func (s *streamTurn) delta(text string) {
 }
 
 func (s *streamTurn) done(res Result) {
+	if !s.sawThought && s.emitThinking && res.Thought != "" {
+		s.thought(res.Thought)
+	}
+	if s.openBlock == blockThinking || s.openBlock == blockTool {
+		s.closeBlock()
+	}
+
 	var rem string
 	switch {
 	case !s.sawDelta:
@@ -1070,7 +1287,14 @@ func (s *streamTurn) done(res Result) {
 		// terminal result: process it now rather than close an empty block.
 		rem = res.Response
 	case !s.stopped:
-		rem = s.pending.String() + s.captured.String()
+		switch s.toolMode {
+		case toolModeHeader:
+			rem = s.pending.String() + s.openTag + s.toolBuf.String()
+		case toolModeFallback:
+			rem = s.pending.String() + s.toolBuf.String()
+		case toolModeProse:
+			rem = s.pending.String()
+		}
 	}
 
 	prose, calls := parseToolResponse(rem, s.tag, s.allowed)
@@ -1093,16 +1317,23 @@ func (s *streamTurn) done(res Result) {
 				s.matchedStop = matched
 			}
 		}
-		if s.matchedStop != "" {
-			stopReason = "stop_sequence"
-			stopSeq = s.matchedStop
+		if s.emittedTools > 0 {
+			stopReason = "tool_use"
+			if strings.TrimSpace(rem) != "" {
+				s.emitText(rem)
+			}
+		} else {
+			if s.matchedStop != "" {
+				stopReason = "stop_sequence"
+				stopSeq = s.matchedStop
+			}
+			if rem != "" {
+				s.emitText(rem)
+			} else if !s.msgOpen {
+				s.openTextBlock()
+			}
 		}
-		if rem != "" {
-			s.emitText(rem)
-		} else if !s.msgOpen {
-			s.openTextBlock()
-		}
-		s.closeTextBlock()
+		s.closeBlock()
 	}
 
 	s.send("message_delta", map[string]any{

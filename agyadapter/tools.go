@@ -295,3 +295,143 @@ func partialSuffixLen(s string, needles []string) int {
 	}
 	return best
 }
+
+type toolHeaderStatus int
+
+const (
+	toolHeaderNeedMore toolHeaderStatus = iota
+	toolHeaderMatched
+	toolHeaderMismatch
+)
+
+type headerCursor struct {
+	s string
+	i int
+}
+
+func (c *headerCursor) skipWS() {
+	for c.i < len(c.s) && (c.s[c.i] == ' ' || c.s[c.i] == '\t' || c.s[c.i] == '\r' || c.s[c.i] == '\n') {
+		c.i++
+	}
+}
+
+func (c *headerCursor) expect(ch byte) toolHeaderStatus {
+	c.skipWS()
+	if c.i >= len(c.s) {
+		return toolHeaderNeedMore
+	}
+	if c.s[c.i] != ch {
+		return toolHeaderMismatch
+	}
+	c.i++
+	return toolHeaderMatched
+}
+
+func (c *headerCursor) readString() (string, toolHeaderStatus) {
+	c.skipWS()
+	if c.i >= len(c.s) {
+		return "", toolHeaderNeedMore
+	}
+	if c.s[c.i] != '"' {
+		return "", toolHeaderMismatch
+	}
+	start := c.i
+	esc := false
+	for i := start + 1; i < len(c.s); i++ {
+		if esc {
+			esc = false
+			continue
+		}
+		if c.s[i] == '\\' {
+			esc = true
+			continue
+		}
+		if c.s[i] == '"' {
+			var val string
+			if err := json.Unmarshal([]byte(c.s[start:i+1]), &val); err != nil {
+				return "", toolHeaderMismatch
+			}
+			c.i = i + 1
+			return val, toolHeaderMatched
+		}
+	}
+	return "", toolHeaderNeedMore
+}
+
+// matchToolStreamHeader inspects the bytes immediately following <toolTag> to
+// recognize the standard `{"name":"<tool>","input":{` prefix so streamTurn can
+// emit content_block_start and stream input_json_delta live as agy writes large
+// tool arguments. Any other valid shape (e.g. "input" before "name" or omitted
+// "input") returns toolHeaderMismatch and falls back to parseToolResponse.
+func matchToolStreamHeader(s string) (name string, inputStart int, st toolHeaderStatus) {
+	c := headerCursor{s: s}
+	if st = c.expect('{'); st != toolHeaderMatched {
+		return "", 0, st
+	}
+	key, st := c.readString()
+	if st != toolHeaderMatched {
+		return "", 0, st
+	}
+	if key != "name" {
+		return "", 0, toolHeaderMismatch
+	}
+	if st = c.expect(':'); st != toolHeaderMatched {
+		return "", 0, st
+	}
+	name, st = c.readString()
+	if st != toolHeaderMatched {
+		return "", 0, st
+	}
+	if st = c.expect(','); st != toolHeaderMatched {
+		return "", 0, st
+	}
+	key, st = c.readString()
+	if st != toolHeaderMatched {
+		return "", 0, st
+	}
+	if key != "input" {
+		return "", 0, toolHeaderMismatch
+	}
+	if st = c.expect(':'); st != toolHeaderMatched {
+		return "", 0, st
+	}
+	c.skipWS()
+	if c.i >= len(c.s) {
+		return "", 0, toolHeaderNeedMore
+	}
+	if c.s[c.i] != '{' {
+		return "", 0, toolHeaderMismatch
+	}
+	return name, c.i, toolHeaderMatched
+}
+
+// scanJSONObjectChunk advances a balanced JSON object brace tracker across
+// chunk starting from depth/inStr/esc. It returns the index of the closing '}'
+// that brings depth back to 0, or -1 if the object continues past chunk.
+func scanJSONObjectChunk(chunk string, depth int, inStr, esc bool) (endIdx int, newDepth int, newInStr, newEsc bool) {
+	for i := 0; i < len(chunk); i++ {
+		c := chunk[i]
+		if inStr {
+			if esc {
+				esc = false
+			} else if c == '\\' {
+				esc = true
+			} else if c == '"' {
+				inStr = false
+			}
+			continue
+		}
+		switch c {
+		case '"':
+			inStr = true
+		case '{':
+			depth++
+		case '}':
+			depth--
+			if depth == 0 {
+				return i, 0, false, false
+			}
+		}
+	}
+	return -1, depth, inStr, esc
+}

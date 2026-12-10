@@ -51,7 +51,9 @@ func Serve(args []string) int {
 	baseCtx, cancelAll := context.WithCancel(sigCtx)
 	defer cancelAll()
 	var handlers sync.WaitGroup
-	inner := (&Server{Agy: *agy, Key: key, WorkDir: workDir}).Handler()
+	s := &Server{Agy: *agy, Key: key, WorkDir: workDir}
+	defer s.Close()
+	inner := s.Handler()
 	srv := &http.Server{
 		BaseContext: func(net.Listener) context.Context { return baseCtx },
 		Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
