@@ -2,6 +2,7 @@ package router
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -11,6 +12,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/akleizor/ccmorph/profile"
 	"github.com/akleizor/ccmorph/util/modelid"
 )
 
@@ -22,38 +24,61 @@ type ClassifierConfig struct {
 	Model   string `json:"model,omitempty"`
 }
 
+func (cfg *ClassifierConfig) set() bool { return cfg != nil && cfg.Profile != "" }
+
 const defaultAnthropicBase = "https://api.anthropic.com"
 
-// classifierEndpoint returns the Messages API URL, auth header name/value, and
-// model ID for cfg by reading its profile conf. Only apikey profiles are
-// supported; credentials are never included in returned errors.
-func classifierEndpoint(cfg *ClassifierConfig) (endpoint, headerName, headerVal, model string, err error) {
-	if cfg == nil || cfg.Profile == "" {
-		return "", "", "", "", errors.New("no classifier configured")
-	}
-	f, err := readProfileConf(cfg.Profile)
-	if err != nil {
-		return "", "", "", "", fmt.Errorf("classifier profile %q unreadable", cfg.Profile)
-	}
+// keychainGet resolves keychain:<account> references; overridable in tests.
+var keychainGet = profile.KeychainGet
+
+// classifierHTTPClient is shared across classifier calls so TLS connections
+// reuse their pool; per-call deadlines ride on request context, and redirects
+// are refused so credentials never leave the configured host.
+var classifierHTTPClient = &http.Client{
+	CheckRedirect: func(*http.Request, []*http.Request) error {
+		return http.ErrUseLastResponse
+	},
+}
+
+type classifierTarget struct {
+	url, headerName, headerVal, model string
+}
+
+// classifierTargetFromFields resolves endpoint, auth header, and model from
+// already-read profile conf fields. Set resolveKey=false for dry validation
+// without reading the keychain.
+func classifierTargetFromFields(profileName, modelOverride string, f map[string]string, resolveKey bool) (classifierTarget, error) {
 	if f["type"] != "apikey" {
-		return "", "", "", "", fmt.Errorf("classifier profile %q must be an API-key profile", cfg.Profile)
+		return classifierTarget{}, fmt.Errorf("classifier profile %q must be an API-key profile", profileName)
 	}
 	base := strings.TrimSpace(f["base_url"])
 	if base == "" {
 		base = defaultAnthropicBase
 	}
-	endpoint = messagesURL(base)
+	field := func(k string) string { return strings.TrimSpace(f[k]) }
+	var hName, rawKey string
 	switch {
-	case strings.TrimSpace(f["api_key"]) != "":
-		headerName, headerVal = "x-api-key", strings.TrimSpace(f["api_key"])
-	case strings.TrimSpace(f["env.ANTHROPIC_API_KEY"]) != "":
-		headerName, headerVal = "x-api-key", strings.TrimSpace(f["env.ANTHROPIC_API_KEY"])
-	case strings.TrimSpace(f["env.ANTHROPIC_AUTH_TOKEN"]) != "":
-		headerName, headerVal = "authorization", "Bearer "+strings.TrimSpace(f["env.ANTHROPIC_AUTH_TOKEN"])
+	case field("api_key") != "":
+		hName, rawKey = "x-api-key", field("api_key")
+	case field("env.ANTHROPIC_API_KEY") != "":
+		hName, rawKey = "x-api-key", field("env.ANTHROPIC_API_KEY")
+	case field("env.ANTHROPIC_AUTH_TOKEN") != "":
+		hName, rawKey = "authorization", field("env.ANTHROPIC_AUTH_TOKEN")
 	default:
-		return "", "", "", "", fmt.Errorf("classifier profile %q has no API key", cfg.Profile)
+		return classifierTarget{}, fmt.Errorf("classifier profile %q has no API key", profileName)
 	}
-	model = strings.TrimSpace(cfg.Model)
+	hVal := rawKey
+	if resolveKey && strings.HasPrefix(rawKey, "keychain:") {
+		got, err := keychainGet(rawKey)
+		if err != nil || strings.TrimSpace(got) == "" {
+			return classifierTarget{}, fmt.Errorf("classifier profile %q keychain credential unavailable", profileName)
+		}
+		hVal = strings.TrimSpace(got)
+	}
+	if hName == "authorization" {
+		hVal = "Bearer " + hVal
+	}
+	model := strings.TrimSpace(modelOverride)
 	if model == "" {
 		for _, cand := range []string{
 			f["env."+modelid.TierEnvKey("haiku")],
@@ -69,10 +94,26 @@ func classifierEndpoint(cfg *ClassifierConfig) (endpoint, headerName, headerVal,
 		if base == defaultAnthropicBase {
 			model = "claude-haiku-4-5"
 		} else {
-			return "", "", "", "", fmt.Errorf("classifier profile %q has no model configured; set --classifier %s:<model>", cfg.Profile, cfg.Profile)
+			return classifierTarget{}, fmt.Errorf("classifier profile %q has no model configured; set --classifier %s:<model>", profileName, profileName)
 		}
 	}
-	return endpoint, headerName, headerVal, model, nil
+	return classifierTarget{
+		url:        messagesURL(base),
+		headerName: hName,
+		headerVal:  hVal,
+		model:      model,
+	}, nil
+}
+
+func resolveClassifier(cfg *ClassifierConfig, resolveKey bool) (classifierTarget, error) {
+	if !cfg.set() {
+		return classifierTarget{}, errors.New("no classifier configured")
+	}
+	f, err := readProfileConf(cfg.Profile)
+	if err != nil {
+		return classifierTarget{}, fmt.Errorf("classifier profile %q unreadable", cfg.Profile)
+	}
+	return classifierTargetFromFields(cfg.Profile, cfg.Model, f, resolveKey)
 }
 
 func messagesURL(base string) string {
@@ -89,9 +130,8 @@ func messagesURL(base string) string {
 
 // askJSON sends one small classification prompt to the configured profile's
 // Anthropic Messages endpoint and decodes the JSON object from its reply.
-// Redirects are refused so credentials never leave the configured host.
 func (cfg *ClassifierConfig) askJSON(system, user string, timeout time.Duration, dst any) error {
-	endpoint, hName, hVal, model, err := classifierEndpoint(cfg)
+	target, err := resolveClassifier(cfg, true)
 	if err != nil {
 		return err
 	}
@@ -99,7 +139,7 @@ func (cfg *ClassifierConfig) askJSON(system, user string, timeout time.Duration,
 		timeout = 5 * time.Second
 	}
 	body, err := json.Marshal(map[string]any{
-		"model":       model,
+		"model":       target.model,
 		"max_tokens":  64,
 		"temperature": 0,
 		"system":      system,
@@ -110,20 +150,16 @@ func (cfg *ClassifierConfig) askJSON(system, user string, timeout time.Duration,
 	if err != nil {
 		return err
 	}
-	req, err := http.NewRequest(http.MethodPost, endpoint, bytes.NewReader(body))
+	ctx, cancel := context.WithTimeout(context.Background(), timeout)
+	defer cancel()
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, target.url, bytes.NewReader(body))
 	if err != nil {
 		return err
 	}
 	req.Header.Set("content-type", "application/json")
 	req.Header.Set("anthropic-version", "2023-06-01")
-	req.Header.Set(hName, hVal)
-	client := &http.Client{
-		Timeout: timeout,
-		CheckRedirect: func(*http.Request, []*http.Request) error {
-			return http.ErrUseLastResponse
-		},
-	}
-	resp, err := client.Do(req)
+	req.Header.Set(target.headerName, target.headerVal)
+	resp, err := classifierHTTPClient.Do(req)
 	if err != nil {
 		return errors.New("classifier request failed")
 	}
@@ -179,6 +215,8 @@ const labelClassifierSystem = `Classify the served LLM model ID into JSON with t
 Families: claude, gpt, gemini, gemini-flash, grok, qwen, deepseek, glm, kimi, or the lowercase vendor/family name.
 Tiers: small (mini/nano/flash/lite/haiku/luna), mid (everyday flagship-mid/sonnet/terra), top (strongest/opus/sol/pro/ultra/reasoner).`
 
+func normChoice(s string) string { return strings.ToLower(strings.TrimSpace(s)) }
+
 func classifyWithProfile(cfg *ClassifierConfig, prompt string, timeout time.Duration) (Task, error) {
 	var out struct {
 		Kind string `json:"kind"`
@@ -187,8 +225,7 @@ func classifyWithProfile(cfg *ClassifierConfig, prompt string, timeout time.Dura
 	if err := cfg.askJSON(taskClassifierSystem, clipped(prompt), timeout, &out); err != nil {
 		return Task{}, err
 	}
-	kind := strings.TrimSpace(strings.ToLower(out.Kind))
-	tier := strings.TrimSpace(strings.ToLower(out.Tier))
+	kind, tier := normChoice(out.Kind), normChoice(out.Tier)
 	if !slices.Contains(Kinds, kind) || Efforts[tier] == "" {
 		return Task{}, errors.New("classifier returned unknown kind or tier")
 	}
@@ -203,8 +240,7 @@ func labelWithProfile(cfg *ClassifierConfig, model string, timeout time.Duration
 	if err := cfg.askJSON(labelClassifierSystem, "Model ID: "+model, timeout, &out); err != nil {
 		return Label{}, err
 	}
-	family := strings.TrimSpace(strings.ToLower(out.Family))
-	tier := strings.TrimSpace(strings.ToLower(out.Tier))
+	family, tier := normChoice(out.Family), normChoice(out.Tier)
 	if family == "" || Efforts[tier] == "" {
 		return Label{}, errors.New("classifier returned invalid model label")
 	}

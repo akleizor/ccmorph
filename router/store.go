@@ -176,15 +176,11 @@ func SetProfileSettings(name string, class *string, reserved *bool) error {
 // router.json, preserving every other key.
 func SetClassifier(cfg *ClassifierConfig) error {
 	return editConfig(func(raw map[string]any) {
-		if cfg == nil || cfg.Profile == "" {
+		if !cfg.set() {
 			delete(raw, "classifier")
 			return
 		}
-		m := map[string]any{"profile": cfg.Profile}
-		if cfg.Model != "" {
-			m["model"] = cfg.Model
-		}
-		raw["classifier"] = m
+		raw["classifier"] = cfg
 	})
 }
 

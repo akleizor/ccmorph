@@ -44,6 +44,8 @@ type Decider struct {
 	KeyEnv string `json:"key_env,omitempty"`
 }
 
+func (d *Decider) set() bool { return d != nil && d.URL != "" }
+
 type answer struct {
 	Choice string   `json:"choice"`
 	Noul   *float64 `json:"noul"`
@@ -179,7 +181,7 @@ func Classify(prompt string, d *Decider, timeout time.Duration) (Task, string) {
 }
 
 func classifyTask(prompt string, d *Decider, cls *ClassifierConfig, timeout time.Duration) (Task, string) {
-	if d != nil && d.URL != "" {
+	if d.set() {
 		a, err := d.ask(map[string]any{"task": clipped(prompt)}, map[string]any{
 			"kind": choice("What kind of work is this task mainly?", kindCriteria),
 			"tier": choice("Which model tier does this task need?", tierCriteria),
@@ -189,7 +191,7 @@ func classifyTask(prompt string, d *Decider, cls *ClassifierConfig, timeout time
 		}
 		return Heuristic(prompt), "decider unavailable; used keyword rules"
 	}
-	if cls != nil && cls.Profile != "" {
+	if cls.set() {
 		if t, err := classifyWithProfile(cls, prompt, timeout); err == nil {
 			return t, ""
 		}
@@ -284,7 +286,8 @@ func labelModel(model string, d *Decider, cls *ClassifierConfig, timeout time.Du
 		return l
 	}
 	if !namedTier(model) && timeout > 0 {
-		if d != nil && d.URL != "" {
+		switch {
+		case d.set():
 			criteria := map[string]string{l.Family: l.Family}
 			for _, f := range append(knownFamilies, "gemini-flash") {
 				criteria[f] = f
@@ -296,7 +299,7 @@ func labelModel(model string, d *Decider, cls *ClassifierConfig, timeout time.Du
 			if err == nil && criteria[a["family"].Choice] != "" && Efforts[a["tier"].Choice] != "" {
 				l = Label{Family: a["family"].Choice, Tier: a["tier"].Choice}
 			}
-		} else if cls != nil && cls.Profile != "" {
+		case cls.set():
 			if got, err := labelWithProfile(cls, model, timeout); err == nil {
 				l = got
 			}

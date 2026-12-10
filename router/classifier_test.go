@@ -222,3 +222,39 @@ func TestRouterSetupInteractiveAndNonInteractive(t *testing.T) {
 		t.Fatalf("unexpected classifier after setup: %+v", c.Classifier)
 	}
 }
+
+func TestProfileClassifierResolvesKeychainReference(t *testing.T) {
+	root, state := t.TempDir(), t.TempDir()
+	t.Setenv("CCMORPH_STATE_DIR", root)
+	t.Setenv("XDG_STATE_HOME", state)
+
+	var gotKey string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		gotKey = r.Header.Get("x-api-key")
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"content": []map[string]string{{"type": "text", "text": `{"kind":"code","tier":"small"}`}},
+		})
+	}))
+	defer srv.Close()
+
+	origKC := keychainGet
+	keychainGet = func(ref string) (string, error) {
+		if ref != "keychain:kcprof.api_key" {
+			t.Fatalf("unexpected keychain ref %q", ref)
+		}
+		return "resolved-kc-value", nil
+	}
+	defer func() { keychainGet = origKC }()
+
+	conf := "type=apikey\nbase_url=" + srv.URL + "\napi_key=" + "keychain:kcprof.api_key" + "\nmodel=haiku\n"
+	if err := os.WriteFile(filepath.Join(root, "kcprof.conf"), []byte(conf), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	task, note := classifyTask("rename variable", nil, &ClassifierConfig{Profile: "kcprof"}, 2*time.Second)
+	if note != "" || task.Kind != "code" || task.Tier != "small" {
+		t.Fatalf("keychain classifier failed: task=%+v note=%q", task, note)
+	}
+	if gotKey != "resolved-kc-value" {
+		t.Fatalf("sent header %q, want resolved keychain value", gotKey)
+	}
+}
