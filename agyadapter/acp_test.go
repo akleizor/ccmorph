@@ -299,6 +299,14 @@ func TestACPWarningBannerMapsToAnthropicError(t *testing.T) {
 			wantTexts: []string{`"type":"rate_limit_error"`, "Individual quota reached"},
 		},
 		{
+			name:      "retry_safety_banner_with_input_tokens",
+			chunks:    []string{"\n⚠ agent executor error: blocked by content safety filters\n"},
+			result:    `{"stopReason":"end_turn","usage":{"inputTokens":13082,"outputTokens":0,"cachedReadTokens":106228}}`,
+			stream:    true,
+			wantCode:  http.StatusBadGateway,
+			wantTexts: []string{`"type":"api_error"`, "blocked by content safety filters"},
+		},
+		{
 			name:      "real_reply_with_usage",
 			chunks:    []string{"⚠ Handle with care"},
 			result:    `{"stopReason":"end_turn","usage":{"inputTokens":12,"outputTokens":4}}`,
@@ -495,5 +503,168 @@ done`
 	}
 	if starts := len(strings.Split(strings.TrimSpace(string(startsRaw)), "\n")); starts != 1 {
 		t.Fatalf("agy starts = %d, want 1 (no duplicate spawn when attaching or cancelling)", starts)
+	}
+}
+
+func TestStatefulACPSessionReusesSessionIDAcrossToolLoopAndResetsOnDivergence(t *testing.T) {
+	dir := t.TempDir()
+	logPath := filepath.Join(dir, "acp.jsonl")
+	t.Setenv("STATEFUL_LOG", logPath)
+
+	s := &Server{WorkDir: t.TempDir()}
+	tag := s.toolTag()
+	toolCallChunk, _ := json.Marshal(map[string]any{
+		"jsonrpc": "2.0",
+		"method":  "session/update",
+		"params": map[string]any{
+			"sessionId": "sid-1",
+			"update": map[string]any{
+				"sessionUpdate": "agent_message_chunk",
+				"content": map[string]any{
+					"type": "text",
+					"text": fmt.Sprintf(`<%s>{"name":"Read","input":{"path":"/etc/hosts"}}</%s>`, tag, tag),
+				},
+			},
+		},
+	})
+	finalChunk, _ := json.Marshal(map[string]any{
+		"jsonrpc": "2.0",
+		"method":  "session/update",
+		"params": map[string]any{
+			"sessionId": "sid-1",
+			"update": map[string]any{
+				"sessionUpdate": "agent_message_chunk",
+				"content": map[string]any{
+					"type": "text",
+					"text": "localhost found",
+				},
+			},
+		},
+	})
+	script := `sess_n=0
+turn_n=0
+while IFS= read -r line; do
+  printf '%s\n' "$line" >> "$STATEFUL_LOG"
+  id=$(printf '%s\n' "$line" | sed -n 's/.*"id":\([0-9][0-9]*\).*/\1/p')
+  case "$line" in
+    *'"method":"initialize"'*)
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"protocolVersion":1}}\n' "$id"
+      ;;
+    *'"method":"session/new"'*)
+      sess_n=$((sess_n + 1))
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"sessionId":"sid-%s"}}\n' "$id" "$sess_n"
+      ;;
+    *'"method":"session/set_model"'*|*'"method":"session/set_config_option"'*)
+      printf '{"jsonrpc":"2.0","id":%s,"result":{}}\n' "$id"
+      ;;
+    *'"method":"session/prompt"'*)
+      turn_n=$((turn_n + 1))
+      if [ "$turn_n" -eq 1 ]; then
+        printf '%s\n' '` + strings.ReplaceAll(string(toolCallChunk), "'", `'\''`) + `'
+      else
+        printf '%s\n' '` + strings.ReplaceAll(string(finalChunk), "'", `'\''`) + `'
+      fi
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"stopReason":"end_turn","usage":{"inputTokens":10,"outputTokens":5}}}\n' "$id"
+      ;;
+  esac
+done`
+	s.Agy = fakeAgy(t, script)
+	t.Cleanup(s.Close)
+
+	toolsJSON := `[{"name":"Read","description":"Read file","input_schema":{"type":"object","properties":{"path":{"type":"string"}}}}]`
+
+	// Turn 1: initial request produces a streamed tool_use block.
+	turn1Body := fmt.Sprintf(`{"model":"claude-opus-5-5","output_config":{"effort":"high"},"system":"UNIQUE_SYS_MARKER","tools":%s,"stream":true,"messages":[{"role":"user","content":"UNIQUE_U1_MARKER"}]}`, toolsJSON)
+	rec1 := httptest.NewRecorder()
+	s.Handler().ServeHTTP(rec1, httptest.NewRequest(http.MethodPost, "/v1/messages", strings.NewReader(turn1Body)))
+	if rec1.Code != http.StatusOK {
+		t.Fatalf("turn 1 status=%d: %s", rec1.Code, rec1.Body.String())
+	}
+	// Extract the tool_use id emitted to the client on Turn 1.
+	var toolID string
+	for _, line := range strings.Split(rec1.Body.String(), "\n") {
+		raw, ok := strings.CutPrefix(line, "data: ")
+		if !ok {
+			continue
+		}
+		var ev struct {
+			Type         string `json:"type"`
+			ContentBlock struct {
+				Type string `json:"type"`
+				ID   string `json:"id"`
+			} `json:"content_block"`
+		}
+		if json.Unmarshal([]byte(raw), &ev) == nil && ev.Type == "content_block_start" && ev.ContentBlock.Type == "tool_use" {
+			toolID = ev.ContentBlock.ID
+			break
+		}
+	}
+	if toolID == "" {
+		t.Fatalf("turn 1 emitted no tool_use block:\n%s", rec1.Body.String())
+	}
+
+	// Turn 2: exact continuation with thinking + tool_use echoed back and a new tool_result.
+	turn2Body := fmt.Sprintf(`{
+		"model":"claude-opus-5-5",
+		"output_config":{"effort":"high"},
+		"system":"UNIQUE_SYS_MARKER",
+		"tools":%s,
+		"stream":true,
+		"messages":[
+			{"role":"user","content":"UNIQUE_U1_MARKER"},
+			{"role":"assistant","content":[
+				{"type":"thinking","thinking":"internal","signature":"agy-thought"},
+				{"type":"tool_use","id":%q,"name":"Read","input":{"path":"/etc/hosts"}}
+			]},
+			{"role":"user","content":[
+				{"type":"tool_result","tool_use_id":%q,"content":"127.0.0.1 localhost"}
+			]}
+		]
+	}`, toolsJSON, toolID, toolID)
+	rec2 := httptest.NewRecorder()
+	s.Handler().ServeHTTP(rec2, httptest.NewRequest(http.MethodPost, "/v1/messages", strings.NewReader(turn2Body)))
+	if rec2.Code != http.StatusOK || !strings.Contains(rec2.Body.String(), "localhost found") {
+		t.Fatalf("turn 2 status=%d: %s", rec2.Code, rec2.Body.String())
+	}
+
+	// Turn 3: diverged history (e.g. /compact or new system prompt) must open a fresh session/new.
+	turn3Body := fmt.Sprintf(`{"model":"claude-opus-5-5","output_config":{"effort":"high"},"system":"COMPACTED_SYS","tools":%s,"stream":true,"messages":[{"role":"user","content":"Fresh summary"}]}`, toolsJSON)
+	rec3 := httptest.NewRecorder()
+	s.Handler().ServeHTTP(rec3, httptest.NewRequest(http.MethodPost, "/v1/messages", strings.NewReader(turn3Body)))
+	if rec3.Code != http.StatusOK {
+		t.Fatalf("turn 3 status=%d: %s", rec3.Code, rec3.Body.String())
+	}
+
+	rawLog, err := os.ReadFile(logPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var sessionNews int
+	var promptLines []string
+	for _, line := range strings.Split(strings.TrimSpace(string(rawLog)), "\n") {
+		if strings.Contains(line, `"method":"session/new"`) {
+			sessionNews++
+		}
+		if strings.Contains(line, `"method":"session/prompt"`) {
+			promptLines = append(promptLines, line)
+		}
+	}
+	if sessionNews != 2 {
+		t.Fatalf("session/new count = %d, want 2 (Turn 1 creates sid-1, Turn 2 reuses sid-1, Turn 3 creates sid-2):\n%s", sessionNews, rawLog)
+	}
+	if len(promptLines) != 3 {
+		t.Fatalf("session/prompt count = %d, want 3", len(promptLines))
+	}
+	if !strings.Contains(promptLines[1], `"sessionId":"sid-1"`) {
+		t.Fatalf("Turn 2 did not reuse sid-1: %s", promptLines[1])
+	}
+	if strings.Contains(promptLines[1], "UNIQUE_SYS_MARKER") || strings.Contains(promptLines[1], "UNIQUE_U1_MARKER") {
+		t.Fatalf("Turn 2 re-sent full history instead of delta: %s", promptLines[1])
+	}
+	if !strings.Contains(promptLines[1], "127.0.0.1 localhost") {
+		t.Fatalf("Turn 2 delta missing tool_result: %s", promptLines[1])
+	}
+	if !strings.Contains(promptLines[2], `"sessionId":"sid-2"`) || !strings.Contains(promptLines[2], "COMPACTED_SYS") {
+		t.Fatalf("Turn 3 did not reset to fresh sid-2 with full prompt: %s", promptLines[2])
 	}
 }

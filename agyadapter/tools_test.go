@@ -486,10 +486,11 @@ func TestBuildMessagesPromptAppendsToolFooter(t *testing.T) {
 			Type: "any",
 		},
 	}
-	prompt, tag, _, hasTools, _, err := s.buildMessagesPrompt(req)
-	if err != nil || !hasTools {
-		t.Fatalf("buildMessagesPrompt err=%v hasTools=%v", err, hasTools)
+	pt, err := s.buildMessagesPrompt(req)
+	if err != nil || !pt.hasActiveTools {
+		t.Fatalf("buildMessagesPrompt err=%v hasTools=%v", err, pt.hasActiveTools)
 	}
+	prompt, tag := pt.prompt, pt.tag
 	idxMsg := strings.Index(prompt, "compute 6*7")
 	idxFooter := strings.Index(prompt, "[Anthropic API Bridge Reminder:")
 	if idxMsg < 0 || idxFooter <= idxMsg {
