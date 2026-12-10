@@ -17,6 +17,7 @@ import (
 	"bytes"
 	"context"
 	"crypto/rand"
+	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -78,6 +79,12 @@ type Server struct {
 
 	tagOnce sync.Once
 	tag     string
+}
+
+// Prewarm boots one ACP worker through initialize and its first session/new so
+// the first user turn avoids agy's multi-second language-server cold start.
+func (s *Server) Prewarm(ctx context.Context) {
+	s.pool.prewarm(ctx, s.Agy, s.WorkDir)
 }
 
 // Close releases any idle warm ACP worker processes owned by this Server.
@@ -298,34 +305,87 @@ func resolveJSONSchema(req messagesRequest, hasActiveTools bool) string {
 	return compact.String()
 }
 
-func (s *Server) buildMessagesPrompt(req messagesRequest) (prompt, tag string, allowed map[string]bool, hasActiveTools bool, media []mediaAttachment, err error) {
+type preparedTurn struct {
+	sys            string
+	toolFooter     string
+	prompt         string
+	tag            string
+	allowed        map[string]bool
+	hasActiveTools bool
+	media          []mediaAttachment
+	msgHashes      [][32]byte
+}
+
+func (s *Server) buildMessagesPrompt(req messagesRequest) (preparedTurn, error) {
 	tools, allowed, err := activeTools(req.Tools, req.ToolChoice)
 	if err != nil {
-		return "", "", nil, false, nil, err
+		return preparedTurn{}, err
 	}
-	sys := textOf(req.System)
+	var pt preparedTurn
+	pt.allowed = allowed
+	pt.sys = textOf(req.System)
 	if len(tools) > 0 {
-		tag = s.toolTag()
-		preamble := formatToolInstructions(tag, tools, req.ToolChoice)
-		if sys != "" {
-			sys = preamble + "\n\n" + sys
+		pt.tag = s.toolTag()
+		preamble := formatToolInstructions(pt.tag, tools, req.ToolChoice)
+		if pt.sys != "" {
+			pt.sys = preamble + "\n\n" + pt.sys
 		} else {
-			sys = preamble
+			pt.sys = preamble
 		}
-		hasActiveTools = true
+		pt.toolFooter = formatToolFooter(pt.tag, tools, req.ToolChoice)
+		pt.hasActiveTools = true
 	} else if len(req.Tools) > 0 && req.ToolChoice != nil && req.ToolChoice.Type == "none" {
 		const noToolsNote = "Do not invoke any tools (neither client tools nor your own built-in tools); answer in plain text only."
-		if sys != "" {
-			sys = noToolsNote + "\n\n" + sys
+		if pt.sys != "" {
+			pt.sys = noToolsNote + "\n\n" + pt.sys
 		} else {
-			sys = noToolsNote
+			pt.sys = noToolsNote
 		}
 	}
-	prompt, media = buildPromptWithMedia(sys, req.Messages)
-	if hasActiveTools && prompt != "" {
-		prompt += "\n\n" + formatToolFooter(tag, tools, req.ToolChoice)
+	pt.prompt, pt.media, pt.msgHashes = buildPromptWithMediaAndDigests(pt.sys, req.Messages)
+	if pt.toolFooter != "" && pt.prompt != "" {
+		pt.prompt += "\n\n" + pt.toolFooter
 	}
-	return prompt, tag, allowed, hasActiveTools, media, nil
+	return pt, nil
+}
+
+func digestMessageParts(role, text string, media []mediaAttachment) [32]byte {
+	h := sha256.New()
+	h.Write([]byte(role))
+	h.Write([]byte{0})
+	h.Write([]byte(text))
+	for _, a := range media {
+		h.Write([]byte{0})
+		h.Write([]byte(a.kind))
+		h.Write([]byte{0})
+		h.Write([]byte(a.mediaType))
+		h.Write([]byte{0})
+		h.Write([]byte(a.payload))
+	}
+	var sum [32]byte
+	h.Sum(sum[:0])
+	return sum
+}
+
+func roleOf(m message) string {
+	if m.Role == "" {
+		return "user"
+	}
+	return m.Role
+}
+
+func messageDigest(m message) [32]byte {
+	var media []mediaAttachment
+	text := strings.TrimSpace(flattenContent(m.Content, &media))
+	return digestMessageParts(roleOf(m), text, media)
+}
+
+func assistantBlocksDigest(blocks []map[string]any) [32]byte {
+	content := make([]any, len(blocks))
+	for i, b := range blocks {
+		content[i] = b
+	}
+	return messageDigest(message{Role: "assistant", Content: content})
 }
 
 func (s *Server) countTokens(w http.ResponseWriter, r *http.Request) {
@@ -343,12 +403,12 @@ func (s *Server) countTokens(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "invalid_request_error", "request is not JSON: "+err.Error())
 		return
 	}
-	prompt, _, _, _, media, err := s.buildMessagesPrompt(req)
+	pt, err := s.buildMessagesPrompt(req)
 	if err != nil {
 		writeError(w, http.StatusBadRequest, "invalid_request_error", err.Error())
 		return
 	}
-	est := len(prompt)/4 + len(media)*1000
+	est := len(pt.prompt)/4 + len(pt.media)*1000
 	if est < 1 {
 		est = 1
 	}
@@ -370,12 +430,12 @@ func (s *Server) messages(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "invalid_request_error", "request is not JSON: "+err.Error())
 		return
 	}
-	prompt, tag, allowed, hasActiveTools, media, err := s.buildMessagesPrompt(req)
+	pt, err := s.buildMessagesPrompt(req)
 	if err != nil {
 		writeError(w, http.StatusBadRequest, "invalid_request_error", err.Error())
 		return
 	}
-	if prompt == "" && len(media) == 0 {
+	if pt.prompt == "" && len(pt.media) == 0 {
 		writeError(w, http.StatusBadRequest, "invalid_request_error", "request carries no messages")
 		return
 	}
@@ -383,39 +443,64 @@ func (s *Server) messages(w http.ResponseWriter, r *http.Request) {
 	opts := agyOpts{
 		model:      model,
 		effort:     resolveEffort(model, req),
-		jsonSchema: resolveJSONSchema(req, hasActiveTools),
+		jsonSchema: resolveJSONSchema(req, pt.hasActiveTools),
 		workDir:    s.WorkDir,
+	}
+	turnIn := acpTurnInput{
+		opts:        opts,
+		fullPrompt:  pt.prompt,
+		fullMedia:   pt.media,
+		fingerprint: acpSessionFingerprint(opts, pt.sys),
+		msgHashes:   pt.msgHashes,
+		messages:    req.Messages,
+		toolFooter:  pt.toolFooter,
 	}
 	ctx, cancel := context.WithTimeout(r.Context(), turnTimeout)
 	defer cancel()
 	emitThinking := req.Thinking == nil || req.Thinking.Type != "disabled"
-	runTurn := func(onThought, onDelta func(string)) (Result, error) {
-		if opts.jsonSchema != "" && len(media) == 0 {
-			return runAgyWith(ctx, s.Agy, opts, prompt, onThought, onDelta)
+	runTurn := func(onThought, onDelta func(string), onResult func(Result) ([32]byte, bool)) (Result, error) {
+		if opts.jsonSchema != "" && len(pt.media) == 0 {
+			res, err := runAgyWith(ctx, s.Agy, opts, pt.prompt, onThought, onDelta)
+			if err == nil && onResult != nil {
+				onResult(res)
+			}
+			return res, err
 		}
-		return s.pool.run(ctx, s.Agy, opts, prompt, media, onThought, onDelta)
+		return s.pool.run(ctx, s.Agy, turnIn, onThought, onDelta, onResult)
 	}
 	id := "msg_" + randHex(12)
 	if req.Stream {
 		// One event stream written as agy produces the answer: thinking streams
 		// live via thinking_delta, prose streams live, and standard tool calls
 		// stream input_json_delta live as arguments are written.
-		turn := newStreamTurn(w, id, req.Model, tag, allowed, req.StopSequences, emitThinking)
-		res, err := runTurn(turn.thought, turn.delta)
+		turn := newStreamTurn(w, id, req.Model, pt.tag, pt.allowed, req.StopSequences, emitThinking)
+		var (
+			stopReason string
+			stopSeq    any
+		)
+		res, err := runTurn(turn.thought, turn.delta, func(res Result) ([32]byte, bool) {
+			stopReason, stopSeq = turn.finishBlocks(res)
+			return messageDigest(message{Role: "assistant", Content: turn.emitted}), !turn.stopped
+		})
 		if err != nil {
 			turn.fail(err)
 			return
 		}
-		turn.done(res)
+		turn.finishMessage(res, stopReason, stopSeq)
 		return
 	}
-	res, err := runTurn(nil, nil)
+	var respMsg map[string]any
+	_, err = runTurn(nil, nil, func(res Result) ([32]byte, bool) {
+		respMsg = anthropicMessageWithTools(id, req.Model, res, pt.tag, pt.allowed, req.StopSequences, emitThinking)
+		blocks, _ := respMsg["content"].([]map[string]any)
+		return assistantBlocksDigest(blocks), respMsg["stop_reason"] != "stop_sequence"
+	})
 	if err != nil {
 		status, kind := classifyAgyError(err)
 		writeError(w, status, kind, err.Error())
 		return
 	}
-	writeJSON(w, http.StatusOK, anthropicMessageWithTools(id, req.Model, res, tag, allowed, req.StopSequences, emitThinking))
+	writeJSON(w, http.StatusOK, respMsg)
 }
 
 // buildPrompt renders the request's turns as one prompt. A role prefix keeps
@@ -430,19 +515,24 @@ func buildPrompt(system string, msgs []message) string {
 // images or binary documents (including ones inside tool_result blocks) so the
 // adapter can send them natively over ACP.
 func buildPromptWithMedia(system string, msgs []message) (string, []mediaAttachment) {
+	p, media, _ := buildPromptWithMediaAndDigests(system, msgs)
+	return p, media
+}
+
+func buildPromptWithMediaAndDigests(system string, msgs []message) (string, []mediaAttachment, [][32]byte) {
 	var (
 		b     strings.Builder
 		media []mediaAttachment
 	)
+	digests := make([][32]byte, len(msgs), len(msgs)+1)
 	if system != "" {
 		b.WriteString("System instructions:\n" + system + "\n\n")
 	}
-	for _, m := range msgs {
-		role := m.Role
-		if role == "" {
-			role = "user"
-		}
+	for i, m := range msgs {
+		role := roleOf(m)
+		mediaStart := len(media)
 		text := strings.TrimSpace(flattenContent(m.Content, &media))
+		digests[i] = digestMessageParts(role, text, media[mediaStart:])
 		if text == "" {
 			continue
 		}
@@ -452,7 +542,7 @@ func buildPromptWithMedia(system string, msgs []message) (string, []mediaAttachm
 		}
 		b.WriteString(role + ": " + text + "\n\n")
 	}
-	return strings.TrimSpace(b.String()), media
+	return strings.TrimSpace(b.String()), media, digests
 }
 
 // textOf flattens an Anthropic system value or message content — a string, or
@@ -998,6 +1088,15 @@ type streamTurn struct {
 	jsonDepth int
 	jsonInStr bool
 	jsonEsc   bool
+
+	// Emitted non-thinking content blocks recorded so stateful ACP session
+	// tracking computes the exact assistant message digest Claude Code echoes
+	// back on the next turn.
+	emitted     []any
+	curText     strings.Builder
+	curToolID   string
+	curToolName string
+	curToolJSON strings.Builder
 }
 
 func newStreamTurn(w http.ResponseWriter, id, model, tag string, allowed map[string]bool, stops []string, emitThinking bool) *streamTurn {
@@ -1052,9 +1151,31 @@ func (s *streamTurn) closeBlock() {
 	if s.openBlock == blockNone {
 		return
 	}
-	if s.openBlock == blockThinking {
+	switch s.openBlock {
+	case blockThinking:
 		s.send("content_block_delta", map[string]any{"type": "content_block_delta", "index": s.blockIdx,
 			"delta": map[string]any{"type": "signature_delta", "signature": agyThoughtSignature}})
+	case blockText:
+		if s.curText.Len() > 0 {
+			s.emitted = append(s.emitted, map[string]any{"type": "text", "text": s.curText.String()})
+			s.curText.Reset()
+		}
+	case blockTool:
+		var input any = map[string]any{}
+		if raw := strings.TrimSpace(s.curToolJSON.String()); raw != "" {
+			var parsed any
+			if json.Unmarshal([]byte(raw), &parsed) == nil {
+				input = parsed
+			}
+		}
+		s.emitted = append(s.emitted, map[string]any{
+			"type":  "tool_use",
+			"id":    s.curToolID,
+			"name":  s.curToolName,
+			"input": input,
+		})
+		s.curToolID, s.curToolName = "", ""
+		s.curToolJSON.Reset()
 	}
 	s.send("content_block_stop", map[string]any{"type": "content_block_stop", "index": s.blockIdx})
 	s.openBlock = blockNone
@@ -1108,6 +1229,7 @@ func (s *streamTurn) emitText(text string) {
 		}
 	}
 	s.openTextBlock()
+	s.curText.WriteString(text)
 	s.send("content_block_delta", map[string]any{"type": "content_block_delta", "index": s.blockIdx,
 		"delta": map[string]any{"type": "text_delta", "text": text}})
 }
@@ -1118,6 +1240,9 @@ func (s *streamTurn) openToolBlock(id, name string) {
 	s.postToolWS.Reset()
 	s.openBlock = blockTool
 	s.emittedTools++
+	s.curToolID = id
+	s.curToolName = name
+	s.curToolJSON.Reset()
 	s.send("content_block_start", map[string]any{
 		"type":  "content_block_start",
 		"index": s.blockIdx,
@@ -1134,6 +1259,7 @@ func (s *streamTurn) emitToolInputDelta(partial string) {
 	if partial == "" || s.openBlock != blockTool {
 		return
 	}
+	s.curToolJSON.WriteString(partial)
 	s.send("content_block_delta", map[string]any{
 		"type":  "content_block_delta",
 		"index": s.blockIdx,
@@ -1272,7 +1398,7 @@ func (s *streamTurn) delta(text string) {
 	}
 }
 
-func (s *streamTurn) done(res Result) {
+func (s *streamTurn) finishBlocks(res Result) (stopReason string, stopSeq any) {
 	if !s.sawThought && s.emitThinking && res.Thought != "" {
 		s.thought(res.Thought)
 	}
@@ -1298,8 +1424,7 @@ func (s *streamTurn) done(res Result) {
 	}
 
 	prose, calls := parseToolResponse(rem, s.tag, s.allowed)
-	stopReason := "end_turn"
-	var stopSeq any
+	stopReason = "end_turn"
 
 	if len(calls) > 0 {
 		if prose != "" {
@@ -1335,13 +1460,21 @@ func (s *streamTurn) done(res Result) {
 		}
 		s.closeBlock()
 	}
+	return stopReason, stopSeq
+}
 
+func (s *streamTurn) finishMessage(res Result, stopReason string, stopSeq any) {
 	s.send("message_delta", map[string]any{
 		"type":  "message_delta",
 		"delta": map[string]any{"stop_reason": stopReason, "stop_sequence": stopSeq},
 		"usage": usagePayload(res),
 	})
 	s.send("message_stop", map[string]any{"type": "message_stop"})
+}
+
+func (s *streamTurn) done(res Result) {
+	stopReason, stopSeq := s.finishBlocks(res)
+	s.finishMessage(res, stopReason, stopSeq)
 }
 
 // fail ends the stream with the Anthropic error event when it had begun, and

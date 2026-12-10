@@ -1,6 +1,7 @@
 package agyadapter
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
 	"net/http"
@@ -9,6 +10,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 )
 
 // fakeACPAgy writes a stub `agy` script that speaks ACP JSON-RPC on `agy acp --stdio`,
@@ -297,6 +299,14 @@ func TestACPWarningBannerMapsToAnthropicError(t *testing.T) {
 			wantTexts: []string{`"type":"rate_limit_error"`, "Individual quota reached"},
 		},
 		{
+			name:      "retry_safety_banner_with_input_tokens",
+			chunks:    []string{"\n⚠ agent executor error: blocked by content safety filters\n"},
+			result:    `{"stopReason":"end_turn","usage":{"inputTokens":13082,"outputTokens":0,"cachedReadTokens":106228}}`,
+			stream:    true,
+			wantCode:  http.StatusBadGateway,
+			wantTexts: []string{`"type":"api_error"`, "blocked by content safety filters"},
+		},
+		{
 			name:      "real_reply_with_usage",
 			chunks:    []string{"⚠ Handle with care"},
 			result:    `{"stopReason":"end_turn","usage":{"inputTokens":12,"outputTokens":4}}`,
@@ -360,5 +370,301 @@ done`)
 				}
 			}
 		})
+	}
+}
+
+func TestPrewarmReusesWarmSessionOnFirstTurn(t *testing.T) {
+	agy, logPath := fakeACPAgy(t)
+	s := &Server{Agy: agy, WorkDir: t.TempDir()}
+	t.Cleanup(s.Close)
+
+	s.Prewarm(context.Background())
+
+	body := `{"model":"claude-sonnet-5-5","stream":true,"messages":[{"role":"user","content":"hi"}]}`
+	rec := httptest.NewRecorder()
+	s.Handler().ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/v1/messages", strings.NewReader(body)))
+	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), "Red ") {
+		t.Fatalf("first turn after prewarm failed: status=%d body=%s", rec.Code, rec.Body.String())
+	}
+
+	startsRaw, err := os.ReadFile(os.Getenv("AGY_ACP_STARTS"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if starts := len(strings.Split(strings.TrimSpace(string(startsRaw)), "\n")); starts != 1 {
+		t.Fatalf("agy starts = %d, want 1 (prewarmed worker must be reused)", starts)
+	}
+	logRaw, err := os.ReadFile(logPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if n := strings.Count(string(logRaw), `"method":"session/new"`); n != 1 {
+		t.Fatalf("session/new count = %d, want 1 (prewarmed session must be reused on first turn)", n)
+	}
+}
+
+func TestPrewarmMidFlightAttachesAndHandlesCancellation(t *testing.T) {
+	dir := t.TempDir()
+	entered := filepath.Join(dir, "entered")
+	gate := filepath.Join(dir, "gate")
+	startsPath := filepath.Join(dir, "starts.log")
+	t.Setenv("PREWARM_ENTERED", entered)
+	t.Setenv("PREWARM_GATE", gate)
+	t.Setenv("PREWARM_STARTS", startsPath)
+
+	script := `printf '%s\n' "$$" >> "$PREWARM_STARTS"
+while IFS= read -r line; do
+  id=$(printf '%s\n' "$line" | sed -n 's/.*"id":\([0-9][0-9]*\).*/\1/p')
+  case "$line" in
+    *'"method":"initialize"'*)
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"protocolVersion":1}}\n' "$id"
+      ;;
+    *'"method":"session/new"'*)
+      : > "$PREWARM_ENTERED"
+      while [ ! -f "$PREWARM_GATE" ]; do sleep 0.02; done
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"sessionId":"sid-warm"}}\n' "$id"
+      ;;
+    *'"method":"session/set_model"'*|*'"method":"session/set_config_option"'*)
+      printf '{"jsonrpc":"2.0","id":%s,"result":{}}\n' "$id"
+      ;;
+    *'"method":"session/prompt"'*)
+      printf '%s\n' '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"sid-warm","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"warm-ok"}}}}'
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"stopReason":"end_turn","usage":{"inputTokens":5,"outputTokens":2}}}\n' "$id"
+      ;;
+  esac
+done`
+	s := &Server{Agy: fakeAgy(t, script), WorkDir: t.TempDir()}
+	t.Cleanup(s.Close)
+
+	prewarmDone := make(chan struct{})
+	go func() {
+		defer close(prewarmDone)
+		s.Prewarm(context.Background())
+	}()
+
+	// Wait until Prewarm has entered session/new.
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		if _, err := os.Stat(entered); err == nil {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("prewarm never reached session/new")
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+
+	// Fire a turn that attaches to the in-flight prewarm, then cancel it before
+	// prewarm finishes. It must not spawn a duplicate agy or leak the warm worker.
+	reqCtx, cancel := context.WithCancel(context.Background())
+	turn1Done := make(chan int, 1)
+	go func() {
+		body := `{"model":"claude-sonnet-5-5","stream":true,"messages":[{"role":"user","content":"cancel me"}]}`
+		req := httptest.NewRequest(http.MethodPost, "/v1/messages", strings.NewReader(body)).WithContext(reqCtx)
+		rec := httptest.NewRecorder()
+		s.Handler().ServeHTTP(rec, req)
+		turn1Done <- rec.Code
+	}()
+
+	// Wait until Turn 1 has claimed p.warming, then cancel Turn 1.
+	deadline = time.Now().Add(5 * time.Second)
+	for {
+		s.pool.mu.Lock()
+		claimed := s.pool.warming == nil
+		s.pool.mu.Unlock()
+		if claimed {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("turn 1 never attached to in-flight prewarm")
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	cancel()
+	<-turn1Done
+
+	// Release the prewarm gate; because Turn 1 abandoned it, Prewarm must park
+	// the finished warm worker in p.idle for Turn 2 to reuse.
+	if err := os.WriteFile(gate, []byte("go"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	<-prewarmDone
+
+	body := `{"model":"claude-sonnet-5-5","stream":true,"messages":[{"role":"user","content":"reuse me"}]}`
+	rec := httptest.NewRecorder()
+	s.Handler().ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/v1/messages", strings.NewReader(body)))
+	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), "warm-ok") {
+		t.Fatalf("turn 2 after cancelled prewarm waiter failed: status=%d body=%s", rec.Code, rec.Body.String())
+	}
+
+	startsRaw, err := os.ReadFile(startsPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if starts := len(strings.Split(strings.TrimSpace(string(startsRaw)), "\n")); starts != 1 {
+		t.Fatalf("agy starts = %d, want 1 (no duplicate spawn when attaching or cancelling)", starts)
+	}
+}
+
+func TestStatefulACPSessionReusesSessionIDAcrossToolLoopAndResetsOnDivergence(t *testing.T) {
+	dir := t.TempDir()
+	logPath := filepath.Join(dir, "acp.jsonl")
+	t.Setenv("STATEFUL_LOG", logPath)
+
+	s := &Server{WorkDir: t.TempDir()}
+	tag := s.toolTag()
+	toolCallChunk, _ := json.Marshal(map[string]any{
+		"jsonrpc": "2.0",
+		"method":  "session/update",
+		"params": map[string]any{
+			"sessionId": "sid-1",
+			"update": map[string]any{
+				"sessionUpdate": "agent_message_chunk",
+				"content": map[string]any{
+					"type": "text",
+					"text": fmt.Sprintf(`<%s>{"name":"Read","input":{"path":"/etc/hosts"}}</%s>`, tag, tag),
+				},
+			},
+		},
+	})
+	finalChunk, _ := json.Marshal(map[string]any{
+		"jsonrpc": "2.0",
+		"method":  "session/update",
+		"params": map[string]any{
+			"sessionId": "sid-1",
+			"update": map[string]any{
+				"sessionUpdate": "agent_message_chunk",
+				"content": map[string]any{
+					"type": "text",
+					"text": "localhost found",
+				},
+			},
+		},
+	})
+	script := `sess_n=0
+turn_n=0
+while IFS= read -r line; do
+  printf '%s\n' "$line" >> "$STATEFUL_LOG"
+  id=$(printf '%s\n' "$line" | sed -n 's/.*"id":\([0-9][0-9]*\).*/\1/p')
+  case "$line" in
+    *'"method":"initialize"'*)
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"protocolVersion":1}}\n' "$id"
+      ;;
+    *'"method":"session/new"'*)
+      sess_n=$((sess_n + 1))
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"sessionId":"sid-%s"}}\n' "$id" "$sess_n"
+      ;;
+    *'"method":"session/set_model"'*|*'"method":"session/set_config_option"'*)
+      printf '{"jsonrpc":"2.0","id":%s,"result":{}}\n' "$id"
+      ;;
+    *'"method":"session/prompt"'*)
+      turn_n=$((turn_n + 1))
+      if [ "$turn_n" -eq 1 ]; then
+        printf '%s\n' '` + strings.ReplaceAll(string(toolCallChunk), "'", `'\''`) + `'
+      else
+        printf '%s\n' '` + strings.ReplaceAll(string(finalChunk), "'", `'\''`) + `'
+      fi
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"stopReason":"end_turn","usage":{"inputTokens":10,"outputTokens":5}}}\n' "$id"
+      ;;
+  esac
+done`
+	s.Agy = fakeAgy(t, script)
+	t.Cleanup(s.Close)
+
+	toolsJSON := `[{"name":"Read","description":"Read file","input_schema":{"type":"object","properties":{"path":{"type":"string"}}}}]`
+
+	// Turn 1: initial request produces a streamed tool_use block.
+	turn1Body := fmt.Sprintf(`{"model":"claude-opus-5-5","output_config":{"effort":"high"},"system":"UNIQUE_SYS_MARKER","tools":%s,"stream":true,"messages":[{"role":"user","content":"UNIQUE_U1_MARKER"}]}`, toolsJSON)
+	rec1 := httptest.NewRecorder()
+	s.Handler().ServeHTTP(rec1, httptest.NewRequest(http.MethodPost, "/v1/messages", strings.NewReader(turn1Body)))
+	if rec1.Code != http.StatusOK {
+		t.Fatalf("turn 1 status=%d: %s", rec1.Code, rec1.Body.String())
+	}
+	// Extract the tool_use id emitted to the client on Turn 1.
+	var toolID string
+	for _, line := range strings.Split(rec1.Body.String(), "\n") {
+		raw, ok := strings.CutPrefix(line, "data: ")
+		if !ok {
+			continue
+		}
+		var ev struct {
+			Type         string `json:"type"`
+			ContentBlock struct {
+				Type string `json:"type"`
+				ID   string `json:"id"`
+			} `json:"content_block"`
+		}
+		if json.Unmarshal([]byte(raw), &ev) == nil && ev.Type == "content_block_start" && ev.ContentBlock.Type == "tool_use" {
+			toolID = ev.ContentBlock.ID
+			break
+		}
+	}
+	if toolID == "" {
+		t.Fatalf("turn 1 emitted no tool_use block:\n%s", rec1.Body.String())
+	}
+
+	// Turn 2: exact continuation with thinking + tool_use echoed back and a new tool_result.
+	turn2Body := fmt.Sprintf(`{
+		"model":"claude-opus-5-5",
+		"output_config":{"effort":"high"},
+		"system":"UNIQUE_SYS_MARKER",
+		"tools":%s,
+		"stream":true,
+		"messages":[
+			{"role":"user","content":"UNIQUE_U1_MARKER"},
+			{"role":"assistant","content":[
+				{"type":"thinking","thinking":"internal","signature":"agy-thought"},
+				{"type":"tool_use","id":%q,"name":"Read","input":{"path":"/etc/hosts"}}
+			]},
+			{"role":"user","content":[
+				{"type":"tool_result","tool_use_id":%q,"content":"127.0.0.1 localhost"}
+			]}
+		]
+	}`, toolsJSON, toolID, toolID)
+	rec2 := httptest.NewRecorder()
+	s.Handler().ServeHTTP(rec2, httptest.NewRequest(http.MethodPost, "/v1/messages", strings.NewReader(turn2Body)))
+	if rec2.Code != http.StatusOK || !strings.Contains(rec2.Body.String(), "localhost found") {
+		t.Fatalf("turn 2 status=%d: %s", rec2.Code, rec2.Body.String())
+	}
+
+	// Turn 3: diverged history (e.g. /compact or new system prompt) must open a fresh session/new.
+	turn3Body := fmt.Sprintf(`{"model":"claude-opus-5-5","output_config":{"effort":"high"},"system":"COMPACTED_SYS","tools":%s,"stream":true,"messages":[{"role":"user","content":"Fresh summary"}]}`, toolsJSON)
+	rec3 := httptest.NewRecorder()
+	s.Handler().ServeHTTP(rec3, httptest.NewRequest(http.MethodPost, "/v1/messages", strings.NewReader(turn3Body)))
+	if rec3.Code != http.StatusOK {
+		t.Fatalf("turn 3 status=%d: %s", rec3.Code, rec3.Body.String())
+	}
+
+	rawLog, err := os.ReadFile(logPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var sessionNews int
+	var promptLines []string
+	for _, line := range strings.Split(strings.TrimSpace(string(rawLog)), "\n") {
+		if strings.Contains(line, `"method":"session/new"`) {
+			sessionNews++
+		}
+		if strings.Contains(line, `"method":"session/prompt"`) {
+			promptLines = append(promptLines, line)
+		}
+	}
+	if sessionNews != 2 {
+		t.Fatalf("session/new count = %d, want 2 (Turn 1 creates sid-1, Turn 2 reuses sid-1, Turn 3 creates sid-2):\n%s", sessionNews, rawLog)
+	}
+	if len(promptLines) != 3 {
+		t.Fatalf("session/prompt count = %d, want 3", len(promptLines))
+	}
+	if !strings.Contains(promptLines[1], `"sessionId":"sid-1"`) {
+		t.Fatalf("Turn 2 did not reuse sid-1: %s", promptLines[1])
+	}
+	if strings.Contains(promptLines[1], "UNIQUE_SYS_MARKER") || strings.Contains(promptLines[1], "UNIQUE_U1_MARKER") {
+		t.Fatalf("Turn 2 re-sent full history instead of delta: %s", promptLines[1])
+	}
+	if !strings.Contains(promptLines[1], "127.0.0.1 localhost") {
+		t.Fatalf("Turn 2 delta missing tool_result: %s", promptLines[1])
+	}
+	if !strings.Contains(promptLines[2], `"sessionId":"sid-2"`) || !strings.Contains(promptLines[2], "COMPACTED_SYS") {
+		t.Fatalf("Turn 3 did not reset to fresh sid-2 with full prompt: %s", promptLines[2])
 	}
 }

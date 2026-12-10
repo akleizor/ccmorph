@@ -53,6 +53,14 @@ func Serve(args []string) int {
 	var handlers sync.WaitGroup
 	s := &Server{Agy: *agy, Key: key, WorkDir: workDir}
 	defer s.Close()
+	// Prewarm one ACP worker in the background so the first turn skips agy's
+	// language-server cold boot; tracking it in handlers guarantees SIGTERM
+	// reaps its process group before Serve returns.
+	handlers.Add(1)
+	go func() {
+		defer handlers.Done()
+		s.Prewarm(baseCtx)
+	}()
 	inner := s.Handler()
 	srv := &http.Server{
 		BaseContext: func(net.Listener) context.Context { return baseCtx },
