@@ -343,24 +343,70 @@ def test_the_pid_parser_takes_only_rows(text, expected):
     assert _pid_rows(text) == expected
 
 
-def test_the_account_count_asks_only_for_the_account():
+def _fake_ps(rows):
+    """A `subprocess.run` standing in for `ps` over `rows`, the
+    (pid, real uid, effective uid) triples of one captured table: the same
+    rows answer every argv, so a reader cannot slip between two live reads.
+    `-U <uid>` selects by the real-uid column and `-u <uid>` by the
+    effective one, the semantics procps and BSD document; every other
+    argument is another selection — a dash flag or the bare BSD spelling
+    procps takes equally, where `ax` selects the whole table just as `-ax`
+    does — and procps ORs the selections, so any of them widens the answer
+    to every row: `ps -A -U <uid>`, with or without the dash, prints the
+    whole table, the misread the account-count pins. A process several
+    selections claim is still listed once; an argv that selects nothing is
+    answered with the whole table, as this harness always did."""
+    def fake_run(argv, **_kw):
+        columns = argv[argv.index("-o") + 1].replace("=", "").split(",")
+        field = {"pid": 0, "ruid": 1, "uid": 2, "euid": 2}
+        # argv[0] names the program, and the argument after -o, -U or -u
+        # carries that flag's value: neither one is a selection.
+        value = {argv.index("-o") + 1}
+        selected, scoped = [], False
+        for position, arg in enumerate(argv):
+            if position == 0 or arg == "-o" or position in value:
+                continue
+            scoped = True
+            if arg in ("-U", "-u"):
+                column = 1 if arg == "-U" else 2
+                value.add(position + 1)
+                selected += [r for r in rows if r[column] == int(argv[position + 1])]
+            else:
+                selected += rows
+        chosen = list(dict.fromkeys(selected)) if scoped else list(rows)
+        out = "".join(" ".join(str(r[field[c]]) for c in columns) + "\n"
+                      for r in chosen)
+        return types.SimpleNamespace(returncode=0, stdout=out, stderr="")
+    return fake_run
+
+
+def test_the_account_count_asks_only_for_the_account(monkeypatch):
     """The reader that scopes with `-U` must not add a scope flag: ps ORs
     different selections, and `ps -A -U <uid>` — the shape this file's table
     reader uses for everything — printed the whole table for the account
     (measured 200 rows for 50 processes), reading every other account's
-    processes as this one's storm. The pin: count the account's rows by their
-    REAL uid column in one full-table read, and the account reader must answer
-    that number. The two reads sit back to back and the live table turns over
-    between them, so the agreement is to a fifth of the count — the misread
-    this pins was 4x the answer, not a turnover."""
+    processes as this one's storm. The pin: ONE captured full-table read
+    answers both numbers — the expected count is its real-uid column, and
+    the account reader runs against that same capture through the fake
+    table — so the agreement is exact. The band this test carried (a fifth
+    of the account's rows) scaled with this account's count while the
+    turnover between its two live reads scaled with the whole runner: six
+    ordinary process exits in a 212-row CI table reddened it at 34 against
+    28 (GH-1322). Two live reads are two clocks; the counter and the
+    counted code must share one sample."""
     rows = _pair_rows(_ps("pid=,ruid="))
     total = len(rows)
     mine = sum(1 for _, ruid in rows if ruid == os.getuid())
     if mine >= total:
         pytest.skip("every process here belongs to this account: the union "
                     "misread and the true count answer the same number")
+    # The capture holds no effective-uid column; this pin is the scope flag,
+    # and test_the_account_count_selects_by_real_uid owns the effective-uid
+    # misread on a table built to discriminate it.
+    monkeypatch.setattr(subprocess, "run",
+                        _fake_ps([(pid, ruid, ruid) for pid, ruid in rows]))
     count = user_process_count()
-    assert abs(count - mine) * 5 <= max(mine, 1), (
+    assert count == mine, (
         f"user_process_count said {count}; the table's own real-uid column "
         f"says {mine} of {total} — the reader is counting rows it did not ask "
         f"for")
@@ -375,22 +421,10 @@ def test_the_account_count_selects_by_real_uid(monkeypatch):
     effective one, the semantics procps and BSD document; ten rows are this
     account's by real uid and only three by effective. A reader on `-u`
     answers 3 and hides the pressure; the count must be 10."""
-    from types import SimpleNamespace
     real = os.getuid()
     other = real + 1
     rows = [(1000 + i, real, real if i < 3 else other) for i in range(10)]
-
-    def fake_ps(argv, **_kw):
-        columns = argv[argv.index("-o") + 1].replace("=", "").split(",")
-        selected = rows
-        for flag, col in (("-U", 1), ("-u", 2)):
-            if flag in argv:
-                selected = [r for r in selected if r[col] == int(argv[argv.index(flag) + 1])]
-        field = {"pid": 0, "ruid": 1, "uid": 2, "euid": 2}
-        out = "".join(" ".join(str(r[field[c]]) for c in columns) + "\n" for r in selected)
-        return SimpleNamespace(returncode=0, stdout=out, stderr="")
-
-    monkeypatch.setattr(subprocess, "run", fake_ps)
+    monkeypatch.setattr(subprocess, "run", _fake_ps(rows))
     assert user_process_count() == 10, (
         "a reader answering the effective-uid count hides the processes that "
         "spend the real-uid fork charge")
