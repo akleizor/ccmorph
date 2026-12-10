@@ -79,6 +79,7 @@ func TestAgyDisplayOnlyWindowsDoNotPace(t *testing.T) {
 func TestRouterDiscoversAgyModelsFromMissesAndQuotaPools(t *testing.T) {
 	root := t.TempDir()
 	t.Setenv("CCMORPH_STATE_DIR", root)
+	t.Setenv("XDG_STATE_HOME", t.TempDir())
 	route := ctxwindow.RouteFingerprint(map[string]string{"type": "provider", "provider": "agy"})
 	disc, _ := json.Marshal(map[string]any{
 		"route":  route,
