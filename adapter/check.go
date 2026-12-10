@@ -1,12 +1,18 @@
 package adapter
 
 import (
+	"context"
+	"crypto/tls"
+	"crypto/x509"
 	"encoding/json"
 	"errors"
 	"io"
+	"net"
 	"net/url"
+	"os"
 	"regexp"
 	"strings"
+	"syscall"
 	"time"
 
 	"github.com/akleizor/ccmorph/ctxwindow"
@@ -95,12 +101,9 @@ func checkRoute(base, secret, model, route string, oauth bool) CheckResult {
 	start := time.Now()
 	resp, err := do(probeClient(), "POST", ctxwindow.APIURL(base, path), body, hdr, probeTimeout)
 	if err != nil {
-		// The URL can carry a base's userinfo: name only the cause.
-		var ue *url.Error
-		if errors.As(err, &ue) {
-			err = ue.Err
-		}
-		r.MS, r.Note = time.Since(start).Milliseconds(), err.Error()
+		// The URL can carry a base's userinfo: name only the cause, and in
+		// words a person reads rather than the dial machinery (#1332).
+		r.MS, r.Note = time.Since(start).Milliseconds(), plainNetErr(err)
 		return r
 	}
 	defer resp.Body.Close()
@@ -110,6 +113,76 @@ func checkRoute(base, secret, model, route string, oauth bool) CheckResult {
 		r.Note = refusalText(raw)
 	}
 	return r
+}
+
+// plainNetErr is a transport failure in words a person reads. The raw error
+// names the machinery -- `dial tcp 127.0.0.1:59999: connect: connection
+// refused` -- while the caller names the endpoint; this names only the cause,
+// short enough to sit in the sentence around it (#1332).
+func plainNetErr(err error) string {
+	// A *url.Error's message repeats the request; its cause is the answer.
+	var ue *url.Error
+	if errors.As(err, &ue) {
+		err = ue.Err
+	}
+	switch {
+	case errors.Is(err, context.DeadlineExceeded):
+		return "timed out"
+	case errors.Is(err, context.Canceled):
+		return "canceled"
+	case errors.Is(err, syscall.ECONNREFUSED):
+		return "connection refused"
+	case errors.Is(err, syscall.ECONNRESET):
+		return "connection reset"
+	case errors.Is(err, syscall.EHOSTUNREACH):
+		return "host unreachable"
+	case errors.Is(err, syscall.ENETUNREACH):
+		return "network unreachable"
+	}
+	var dns *net.DNSError
+	if errors.As(err, &dns) {
+		switch {
+		case dns.IsNotFound:
+			return "host not found"
+		case dns.IsTimeout:
+			return "DNS lookup timed out"
+		}
+		return "DNS lookup failed"
+	}
+	var unknownAuthority x509.UnknownAuthorityError
+	if errors.As(err, &unknownAuthority) {
+		return "TLS certificate not trusted"
+	}
+	var invalidCert x509.CertificateInvalidError
+	if errors.As(err, &invalidCert) {
+		return "TLS certificate invalid"
+	}
+	var hostname x509.HostnameError
+	if errors.As(err, &hostname) {
+		return "TLS certificate hostname mismatch"
+	}
+	var recordHeader tls.RecordHeaderError
+	if errors.As(err, &recordHeader) {
+		return "TLS handshake failed"
+	}
+	var netErr net.Error
+	if errors.As(err, &netErr) && netErr.Timeout() {
+		return "timed out"
+	}
+	if errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) {
+		return "connection closed"
+	}
+	// An errno with no sentence of its own still must not leak the dial
+	// machinery: name the syscall's own cause, never the address that failed.
+	var opErr *net.OpError
+	if errors.As(err, &opErr) && opErr.Err != nil {
+		var syscallErr *os.SyscallError
+		if errors.As(opErr.Err, &syscallErr) && syscallErr.Err != nil {
+			return syscallErr.Err.Error()
+		}
+		return opErr.Err.Error()
+	}
+	return err.Error()
 }
 
 var innerMessage = regexp.MustCompile(`"message"\s*:\s*("(?:[^"\\]|\\.)*")`)

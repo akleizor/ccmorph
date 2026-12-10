@@ -50,19 +50,26 @@ func (l *launcher) check(args []string) int {
 	wire := adapter.LaunchModel(model, modelMap)
 	anthropic := []string{"anthropic"}
 	var r adapter.CheckResult
+	// target is the endpoint adapter.Check dials, "" on a failure read before
+	// any dial (no token, no bridge): a connection failure names it, redacted,
+	// and a local refusal keeps its own words (#1332).
+	target := ""
 	switch typ {
 	case "apikey":
 		routes := adapter.Routes
 		if d := adapter.CachedRoute(base, l.profileDirs, wire); d != "" {
 			routes = []string{d}
 		}
+		target = base
 		r = adapter.Check(base, get("ANTHROPIC_API_KEY"), wire, get("CCMORPH_UPSTREAM_PROXY"), false, routes)
 	case "token":
+		target = base
 		r = adapter.Check(base, get("CLAUDE_CODE_OAUTH_TOKEN"), wire, "", true, anthropic)
 	case "sub":
 		if token, _, err := quota.SubscriptionToken(filepath.Join(l.profileDirs, name)); err != nil {
 			r = adapter.CheckResult{Route: "anthropic", Note: err.Error()}
 		} else {
+			target = base
 			r = adapter.Check(base, token, wire, "", true, anthropic)
 		}
 	case "provider":
@@ -79,7 +86,8 @@ func (l *launcher) check(args []string) int {
 				// check minutes, not a minute.
 				adapter.SetProbeTimeout(5 * time.Minute)
 			}
-			r = adapter.Check("http://127.0.0.1:"+l.providerPort, l.providerKey, wire, "", false, anthropic)
+			target = "http://127.0.0.1:" + l.providerPort
+			r = adapter.Check(target, l.providerKey, wire, "", false, anthropic)
 		}
 	default:
 		l.err("profile '" + name + "' has type '" + typ + "', which check cannot ask")
@@ -90,6 +98,25 @@ func (l *launcher) check(args []string) int {
 			l.err(err.Error())
 			return 1
 		}
+	} else if r.Status == 0 {
+		// No HTTP answer. When an endpoint was dialed, name it — redacted, so
+		// userinfo, query and fragment never print — and the plain cause; the
+		// route word would read like a provider and mean only the wire
+		// protocol (#1332). A failure read before any dial keeps its own
+		// sentence.
+		line := ""
+		switch {
+		case target != "":
+			line = fmt.Sprintf("%s %s: couldn't connect to %s", name, model, profile.RedactURL(target))
+			if r.Note != "" {
+				line += " (" + r.Note + ")"
+			}
+		case r.Note != "":
+			line = fmt.Sprintf("%s %s: %s", name, model, r.Note)
+		default:
+			line = fmt.Sprintf("%s %s: refused", name, model)
+		}
+		fmt.Println(line)
 	} else {
 		verdict := "refused"
 		if r.OK {

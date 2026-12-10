@@ -1,15 +1,21 @@
 package adapter
 
 import (
+	"context"
+	"crypto/tls"
+	"crypto/x509"
 	"encoding/json"
 	"encoding/pem"
 	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strings"
 	"sync"
+	"syscall"
 	"testing"
 )
 
@@ -154,5 +160,79 @@ func TestCheckTrustsTheSessionsExtraCA(t *testing.T) {
 	t.Setenv("NODE_EXTRA_CA_CERTS", ca)
 	if r := Check(srv.URL, "k", "m", "", false, []string{"anthropic"}); !r.OK {
 		t.Fatalf("the session's CA was not trusted: %+v", r)
+	}
+}
+
+// timeoutError is a net.Error with no syscall underneath, as a transport
+// deadline reports itself.
+type timeoutError struct{}
+
+func (timeoutError) Error() string   { return "i/o timeout" }
+func (timeoutError) Timeout() bool   { return true }
+func (timeoutError) Temporary() bool { return false }
+
+// TestPlainNetErrSpeaksPlainly is #1332: a check's note carried the raw Go
+// transport error (`dial tcp 127.0.0.1:59999: connect: connection refused`)
+// beside an endpoint the caller names. Each cause gets a short phrase, no note
+// names the dial machinery or an address, and an errno with no phrase of its
+// own still unwraps to the syscall's cause.
+func TestPlainNetErrSpeaksPlainly(t *testing.T) {
+	dialErr := func(errno syscall.Errno) error {
+		return &url.Error{Op: "Post", URL: "http://user:pw@127.0.0.1:59999/anthropic?k=v",
+			Err: &net.OpError{Op: "dial", Net: "tcp", Err: &os.SyscallError{Syscall: "connect", Err: errno}}}
+	}
+	cases := []struct {
+		name string
+		err  error
+		want string
+	}{
+		{"refused", dialErr(syscall.ECONNREFUSED), "connection refused"},
+		{"reset", dialErr(syscall.ECONNRESET), "connection reset"},
+		{"host unreachable", dialErr(syscall.EHOSTUNREACH), "host unreachable"},
+		{"network unreachable", dialErr(syscall.ENETUNREACH), "network unreachable"},
+		{"deadline", &url.Error{Op: "Post", URL: "http://gw.example", Err: context.DeadlineExceeded}, "timed out"},
+		{"canceled", context.Canceled, "canceled"},
+		{"dns not found", &net.DNSError{Err: "no such host", Name: "nope.invalid", IsNotFound: true}, "host not found"},
+		{"dns timeout", &net.DNSError{Err: "timeout", Name: "nope.invalid", IsTimeout: true}, "DNS lookup timed out"},
+		{"dns other", &net.DNSError{Err: "server misbehaving", Name: "nope.invalid"}, "DNS lookup failed"},
+		{"eof", io.EOF, "connection closed"},
+		{"unexpected eof", io.ErrUnexpectedEOF, "connection closed"},
+		{"unknown authority", x509.UnknownAuthorityError{}, "TLS certificate not trusted"},
+		{"invalid certificate", x509.CertificateInvalidError{Cert: &x509.Certificate{}, Reason: x509.Expired}, "TLS certificate invalid"},
+		{"hostname", x509.HostnameError{Certificate: &x509.Certificate{}, Host: "gw.example"}, "TLS certificate hostname mismatch"},
+		{"record header", tls.RecordHeaderError{Msg: "first record does not look like a TLS handshake"}, "TLS handshake failed"},
+		{"net timeout", timeoutError{}, "timed out"},
+		{"unlisted errno", dialErr(syscall.EACCES), "permission denied"},
+	}
+	for _, c := range cases {
+		got := plainNetErr(c.err)
+		if got != c.want {
+			t.Errorf("%s: got %q, want %q", c.name, got, c.want)
+		}
+		if strings.Contains(got, "dial tcp") || strings.Contains(got, "59999") {
+			t.Errorf("%s: leaked the dial machinery: %q", c.name, got)
+		}
+	}
+}
+
+// TestCheckReportsAConnectionRefusedInPlainWords is #1332 end to end: a
+// closed loopback port is a connection failure whose note is the cause alone.
+func TestCheckReportsAConnectionRefusedInPlainWords(t *testing.T) {
+	for _, name := range []string{"HTTP_PROXY", "http_proxy", "HTTPS_PROXY", "https_proxy",
+		"ALL_PROXY", "all_proxy", "NO_PROXY", "no_proxy"} {
+		t.Setenv(name, "")
+	}
+	l, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	addr := l.Addr().String()
+	l.Close() // no listener: every dial is refused
+	r := Check("http://"+addr, "sk-test", "m", "", false, []string{"anthropic"})
+	if r.OK || r.Status != 0 || r.Note != "connection refused" {
+		t.Fatalf("got %+v", r)
+	}
+	if strings.Contains(r.Note, "dial tcp") || strings.Contains(r.Note, addr) {
+		t.Fatalf("the note still carries the dial machinery: %q", r.Note)
 	}
 }
