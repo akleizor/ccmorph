@@ -738,10 +738,10 @@ or run it with a leading `!`:
 
 `/ccmorph:hop` with no profile names the other profiles to choose from, the one
 the session runs on marked; hopping to that profile changes nothing. In a plain
-terminal a bare hop prints its usage line, a named one exits with `not inside a
-Claude Code session`, and a session started by plain `claude` (bypassing the
-launcher) reports `this session was not launched by the ccmorph relay` — start
-it with `ccmorph` and hop from there.
+terminal a bare hop exits with `not inside a ccmorph session`, a named one exits
+with `not inside a Claude Code session`, and a session started by plain `claude`
+(bypassing the launcher) reports `this session was not launched by the ccmorph
+relay` — start it with `ccmorph` and hop from there.
 
 Both informational in-prompt forms — bare `/ccmorph:hop` and `/ccmorph:profile`
 — answer without a model turn: the plugin ships a `UserPromptSubmit` hook that

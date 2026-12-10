@@ -96,6 +96,39 @@ func hopRun(t *testing.T, l *launcher, args ...string) (int, string) {
 	return rc, string(out)
 }
 
+// TestBareHopOutsideASessionExplainsItself is #1332: a newcomer who read the
+// README's `/ccmorph:hop` story and typed `ccmorph hop` in a plain terminal got
+// only a usage line, though `ccmorph profile` in the same shell names the real
+// problem. A bare hop now answers the same way, and a named hop keeps its own
+// `not inside a Claude Code session` refusal.
+func TestBareHopOutsideASessionExplainsItself(t *testing.T) {
+	for _, name := range []string{"CLAUDE_CODE_SESSION_ID", "CCMORPH_RELAY_ID",
+		"CCMORPH_PROFILE", "CLAUDE_CONFIG_DIR"} {
+		t.Setenv(name, "")
+	}
+	l := &launcher{dir: t.TempDir(), profileDirs: t.TempDir()}
+	r, w, err := os.Pipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	saved := os.Stderr
+	os.Stderr = w
+	rc := l.hop(nil)
+	w.Close()
+	os.Stderr = saved
+	errText, _ := io.ReadAll(r)
+	r.Close()
+	if rc != 1 {
+		t.Fatalf("bare hop outside a session: rc %d, want 1", rc)
+	}
+	if want := "ccmorph: not inside a ccmorph session"; !strings.Contains(string(errText), want) {
+		t.Fatalf("bare hop outside a session: stderr %q, want %q", errText, want)
+	}
+	if strings.Contains(string(errText), "usage:") {
+		t.Fatalf("bare hop outside a session still prints a usage line: %q", errText)
+	}
+}
+
 // TestHopNamesAJoinedSessionsProfile is #1022: a session that joined a shared
 // adapter has no adapter of its own, and its profile sets env.CLAUDE_CONFIG_DIR,
 // so only the adapter's session hold can name the profile it runs on.

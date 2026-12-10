@@ -241,10 +241,10 @@ def test_valid_utf8_in_extra_payload_fields_still_answers(layout):
 
 
 def test_a_missing_session_id_does_not_stop_the_profile_answer(layout):
-    # /ccmorph:profile needs no session guard; bare hop keeps hop's own usage
-    # refusal when Claude Code named no session.
+    # /ccmorph:profile needs no session guard; bare hop answers with the
+    # missing-session refusal when Claude Code named no session.
     ran = hook(layout, _payload('/ccmorph:profile', session=None), **session_env(layout))
     assert_blocked(ran, 'work2')
     ran = hook(layout, _payload('/ccmorph:hop', session=None), **session_env(layout))
-    assert_blocked(ran, 'usage: ccmorph hop [profile]')
+    assert_blocked(ran, 'not inside a ccmorph session')
     assert_untouched(layout)

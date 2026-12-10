@@ -64,7 +64,11 @@ func (l *launcher) hop(args []string) int {
 	current, table := l.sessionCurrent(relay)
 	if name == "" {
 		if session == "" {
-			l.err("usage: " + usageLine("hop"))
+			// A newcomer who read the /ccmorph:hop story and typed the bare
+			// command in a plain terminal needs the reason, not a usage line:
+			// hold switches a running session, and there is none to switch
+			// (#1332), exactly as `ccmorph profile` says it.
+			l.err("not inside a ccmorph session")
 			return 1
 		}
 		if !relayValid(relay) {

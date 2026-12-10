@@ -112,7 +112,9 @@ func (l *launcher) localProfileAnswer() string {
 // falls through into a prompt instead.
 func (l *launcher) localHopAnswer(session string) string {
 	if session == "" {
-		return "usage: " + usageLine("hop")
+		// The terminal's own words for a bare hop with no session (#1332), so
+		// the hook and the verb cannot tell one user two stories (#1118).
+		return "not inside a ccmorph session"
 	}
 	relay := os.Getenv("CCMORPH_RELAY_ID")
 	if !relayValid(relay) {
