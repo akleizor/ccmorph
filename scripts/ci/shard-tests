@@ -20,13 +20,15 @@ def main(argv):
     # Sleep/lock-bound suites run far longer than their byte size implies; weight
     # them so they never co-locate on the same CI shard.
     heavy_weights = {
-        "live_lock_verbs_test.py": 450_000,
+        "live_lock_verbs_test.py": 350_000,
         "suite_signal_cleanup_test.py": 250_000,
         "cli_picker_test.py": 200_000,
         "doctor_test.py": 200_000,
         "behaviour_coverage_test.py": 150_000,
         "launch_env_rules_test.py": 150_000,
         "credential_argv_test.py": 120_000,
+        "gateway_picker_contract_test.py": 120_000,
+        "cli_model_selection_test.py": 120_000,
     }
     weighted = sorted(
         (
