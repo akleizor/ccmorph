@@ -71,7 +71,8 @@ def main() -> int:
         if rc != 0:
             sys.stdout.write(out)
             return rc
-        rc, out = _run(["go", "test", *flags, *other_pkgs], root)
+        # Overlap sleep/HTTP-bound packages beyond GOMAXPROCS (e.g. 3-core macOS runners).
+        rc, out = _run(["go", "test", "-p", "8", *flags, *other_pkgs], root)
         print("== other packages")
         if out:
             sys.stdout.write(out)

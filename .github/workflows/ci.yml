@@ -449,12 +449,12 @@ jobs:
             $(python scripts/ci/shard-tests ${{ matrix.shard }} 8)
 
   test-python-macos:
-    name: test-python (macos-latest, ${{ matrix.shard }}/5)
+    name: test-python (macos-latest, ${{ matrix.shard }}/6)
     needs: build-core-macos
     strategy:
       fail-fast: false
       matrix:
-        shard: [1, 2, 3, 4, 5]
+        shard: [1, 2, 3, 4, 5, 6]
     runs-on: macos-latest
     timeout-minutes: 30
     steps:
@@ -474,11 +474,11 @@ jobs:
           name: ccmorph-core-macos-latest
           path: libexec
       - run: chmod +x libexec/ccmorph-core
-      - name: python suite, shard ${{ matrix.shard }} of 5
+      - name: python suite, shard ${{ matrix.shard }} of 6
         run: |
           python -m pip install -q -r scripts/ci/requirements-test.txt
           CCMORPH_LIB_DIR="$PWD/lib" python -m pytest -n 4 --dist worksteal -v --durations=10 \
-            $(python scripts/ci/shard-tests ${{ matrix.shard }} 5)
+            $(python scripts/ci/shard-tests ${{ matrix.shard }} 6)
 
   python-floor:
     name: python-floor (${{ matrix.python }}, ${{ matrix.shard }}/8)

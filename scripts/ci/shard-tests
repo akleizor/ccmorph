@@ -25,6 +25,8 @@ def main(argv):
         "cli_picker_test.py": 200_000,
         "doctor_test.py": 200_000,
         "behaviour_coverage_test.py": 150_000,
+        "launch_env_rules_test.py": 150_000,
+        "credential_argv_test.py": 120_000,
     }
     def _weight(p: Path) -> int:
         return max(p.stat().st_size, heavy_weights.get(p.name, 0))
