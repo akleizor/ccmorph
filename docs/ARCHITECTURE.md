@@ -2210,14 +2210,25 @@ One route, in order:
 3. Pace: windows from `ccmorph quota`'s own readers, kept five minutes; slack is
    elapsed share minus used share of the tightest window the model draws on. A
    hook takes the last stored reading so it never waits on a usage endpoint.
-4. Order: the user's `order` list, then free, subscriptions behind pace, ahead
-   of pace, paid; then largest slack; inside the profile the cheapest model by
-   `ccmorph price` (3 input : 1 output); the kind's family rank breaks ties.
+4. Order: the user's `order` list first, then lowest expected cost per passed
+   task combining direct token cost (measured from subagent transcript receipts
+   when present, shrunk to `ccmorph price` 3 input : 1 output, with a conservative
+   tier fallback for unpriced paid APIs), cold-cache cost, expected wait time
+   (capped at 30 min per route), and empirical reliability from the ledger (with
+   a 7-day half-life recency decay, counting hard errors, wrong verdicts, chronic
+   format misses, and clean completions). Perishable quota behind pace
+   (`slack > 0`) receives a small preference so expiring subscription quota is
+   used alongside free gateways instead of sitting idle, while quota ahead of
+   pace (`slack <= 0`) carries a shadow penalty and spent whole-profile 5h/7d
+   windows are disqualified. A model one tier below the task's tier may enter
+   once the ledger shows at least 8 weighted observations passing that target
+   kind and tier at 85%+.
    A pick is warm only where the session's transcript names its model: one that
    leaves the session's own profile, or names a model other than the last real
-   turn's, is priced with one extra call at 1.25x list. With no readable
-   transcript — or none that names a real turn — the profile's aliases stand
-   in, and a model outside them is priced the same way. Its prompt cache starts cold, and its first request
+   turn's, pays a cold-cache latency overhead on every class plus one extra call
+   at 1.25x list on paid APIs. With no readable transcript — or none that names
+   a real turn — the profile's aliases stand in, and a model outside them is
+   priced the same way. Its prompt cache starts cold, and its first request
    writes the whole prefix (measured on this machine: 30–80k tokens a spawn,
    median 38k) **[test]**.
    Top tier keeps the kind's first two families; `only` limits a tier to named

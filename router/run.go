@@ -15,6 +15,8 @@ import (
 	"strings"
 	"syscall"
 	"time"
+
+	"github.com/akleizor/ccmorph/shim"
 )
 
 const abortedAnswer = "Error: aborted"
@@ -109,7 +111,11 @@ func Decide(c Config, r Request) (Decision, error) {
 		return d, errors.New("no ccmorph profiles")
 	}
 	d.Notes = append(d.Notes, notes...)
+	stats := loadBanditStats(readBanditRows(ledgerPath()))
 	pin := taskPin(c, d.Task, r)
+	pin.CanDownshift = func(model, family string) bool {
+		return stats.canDownshift(c, model, family, d.Task)
+	}
 	labels := labeler(c, profiles, decider, r.Deadline, false)
 	opts, dropped, err := Options(d.Task, profiles, labels, c.Kinds, nowSec(), pin)
 	if err != nil {
@@ -117,6 +123,7 @@ func Decide(c Config, r Request) (Decision, error) {
 	}
 	opts = slices.DeleteFunc(opts, r.drops)
 	markCold(r.Home, r.HomeModel, opts)
+	scoreOptions(c, opts, d.Task, stats)
 	d.Dropped = dropped
 	d.Shortlist = Choose(opts, c.Order)
 	if len(d.Shortlist) == 0 {
@@ -125,6 +132,7 @@ func Decide(c Config, r Request) (Decision, error) {
 	d.Pick = &d.Shortlist[0]
 	d.Shortlist = d.Shortlist[:min(8, len(d.Shortlist))]
 	pin.AnyTier = true
+	pin.CanDownshift = nil
 	task := d.Task // the caller may change d after a hook stops waiting
 	d.Shadow = shadowWithin(r.Deadline, func() *Shadow {
 		all, _, err := Options(task, profiles, labels, c.Kinds, nowSec(), pin)
@@ -133,7 +141,7 @@ func Decide(c Config, r Request) (Decision, error) {
 		}
 		all = slices.DeleteFunc(all, r.drops)
 		markCold(r.Home, r.HomeModel, all)
-		return shadowPick(c, all, task, loadBanditStats(readBanditRows(ledgerPath())), shadowRand())
+		return shadowPick(c, all, task, stats, shadowRand())
 	})
 	return d, nil
 }
@@ -502,8 +510,40 @@ func hardFailure(text string, isError bool, status string) string {
 	return ""
 }
 
+// turnUsage holds summed token counts captured from a completed subagent run.
+type turnUsage struct {
+	In         int64
+	CacheRead  int64
+	CacheWrite int64
+	Out        int64
+}
+
+func (u turnUsage) total() int64 { return u.In + u.CacheRead + u.CacheWrite + u.Out }
+
+func (u turnUsage) fields(model string) Row {
+	if u.total() <= 0 {
+		return nil
+	}
+	r := Row{
+		"in_tok":      u.In,
+		"cache_read":  u.CacheRead,
+		"cache_write": u.CacheWrite,
+		"out_tok":     u.Out,
+	}
+	if model != "" {
+		if cost, ok := shim.CachedOwnedPriceBook("").EstimateTokens(model, u.In, u.CacheRead, u.CacheWrite, u.Out); ok {
+			r["cost"] = math.Round(cost*1e6) / 1e6
+		}
+	}
+	return r
+}
+
 // complete settles a route's outcome and returns a hint for the caller, if any.
 func complete(c Config, id, text, hard string) string {
+	return completeWithUsage(c, id, text, hard, turnUsage{})
+}
+
+func completeWithUsage(c Config, id, text, hard string, usage turnUsage) string {
 	var row Row
 	for _, r := range readRows(ledgerPath()) {
 		if r.matches(id) {
@@ -511,10 +551,26 @@ func complete(c Config, id, text, hard string) string {
 			break
 		}
 	}
-	if row == nil || row["outcome"] != nil {
+	if row == nil {
 		return ""
 	}
 	profile, model := fmt.Sprint(row["profile"]), fmt.Sprint(row["model"])
+	if row["outcome"] != nil {
+		// Sync calls settle in PostToolUse before SubagentStop reports the
+		// subagent's transcript: still attach measured token usage once.
+		if row["in_tok"] == nil {
+			if uf := usage.fields(model); len(uf) > 0 {
+				ledgerUpdate(id, uf)
+			}
+		}
+		return ""
+	}
+	mergeUsage := func(dst Row) Row {
+		for k, v := range usage.fields(model) {
+			dst[k] = v
+		}
+		return dst
+	}
 	now := nowSec()
 	var ps []Profile
 	if accountRefusal(hard) {
@@ -527,13 +583,13 @@ func complete(c Config, id, text, hard string) string {
 	// pause lands on the picked profile. A timeout or empty answer is still the
 	// picked model's and backs it off below.
 	if accountRefusal(hard) && (row["edge"] != nil || row["proxy"] != nil) {
-		ledgerUpdate(id, Row{"outcome": hard, "finished": now})
+		ledgerUpdate(id, mergeUsage(Row{"outcome": hard, "finished": now}))
 		return fmt.Sprintf("router: %s/%s failed after %s; retry the same brief at the same tier.", profile, model, hard)
 	}
 	if hard != "" && !(len(ps) == 1 && ps[0].Class == "subscription") {
 		// One broken model must not pause its siblings; an error is retried, not a verdict.
 		markUnavailable(profile+"/"+model, now+modelBackoff)
-		ledgerUpdate(id, Row{"outcome": hard, "finished": now})
+		ledgerUpdate(id, mergeUsage(Row{"outcome": hard, "finished": now}))
 		return fmt.Sprintf("router: %s/%s backed off after %s; retry the same brief at the same tier.", profile, model, hard)
 	}
 	if hard != "" {
@@ -547,7 +603,7 @@ func complete(c Config, id, text, hard string) string {
 			}
 		}
 		markUnavailable(profile, until)
-		ledgerUpdate(id, Row{"outcome": hard, "finished": now})
+		ledgerUpdate(id, mergeUsage(Row{"outcome": hard, "finished": now}))
 		return fmt.Sprintf("router: %s unavailable until reset after %s; retry the same brief at the same tier on the next profile.", profile, hard)
 	}
 	verdict := ""
@@ -558,7 +614,7 @@ func complete(c Config, id, text, hard string) string {
 	if verdict == "wrong" {
 		outcome = "quality_fail"
 	}
-	settled := Row{"outcome": outcome, "quality": nil, "finished": now}
+	settled := mergeUsage(Row{"outcome": outcome, "quality": nil, "finished": now})
 	if verdict != "" {
 		settled["verdict"], settled["evidence"] = verdict, "decider"
 		if verdict != "format" { // a format problem says nothing about whether the work was right

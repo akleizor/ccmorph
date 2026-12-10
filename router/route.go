@@ -83,6 +83,11 @@ type Option struct {
 	// aliases. Its first request writes the whole prefix to a cache that
 	// account and model have never seen.
 	Cold bool `json:"cold,omitempty"`
+	// Empirical scoring populated by scoreOptions before Choose (zero when unscored).
+	PassRate     float64 `json:"pass_rate,omitempty"`
+	ExpectedCost float64 `json:"expected_cost,omitempty"`
+	Observations float64 `json:"observations,omitempty"`
+	rankScore    float64
 }
 
 // Pin is what the caller or config fixed: a profile, a model, an allowed set
@@ -94,6 +99,9 @@ type Pin struct {
 	// AnyTier keeps every usable model whatever its tier or family rank: the
 	// shadow picker's pool. Usability (disabled, quota, modality) still filters.
 	AnyTier bool
+	// CanDownshift, when set, admits a model one tier below the task's tier
+	// once the ledger proves it passes the task's kind and tier reliably.
+	CanDownshift func(model, family string) bool
 }
 
 func drawsOn(w Window, model string) bool {
@@ -198,11 +206,17 @@ func Options(t Task, profiles []Profile, labels func(profile, model string) (Lab
 				continue
 			}
 			l, ok := labels(p.Name, m)
+			downshifted := false
+			if ok && l.Family != "" && Efforts[l.Tier] != "" && l.Tier != t.Tier && !chosen && !pin.AnyTier && pin.CanDownshift != nil {
+				if slices.Index(Tiers, l.Tier) == slices.Index(Tiers, t.Tier)-1 && pin.CanDownshift(m, l.Family) {
+					downshifted = true
+				}
+			}
 			reason := ""
 			switch {
 			case !ok || l.Family == "" || Efforts[l.Tier] == "":
 				reason = "no family/tier label"
-			case l.Tier != t.Tier && !chosen && !pin.AnyTier:
+			case l.Tier != t.Tier && !chosen && !pin.AnyTier && !downshifted:
 				reason = "not " + t.Tier + " tier"
 			case (t.Kind == "search" || t.Kind == "x" || t.Kind == "image_gen") && !slices.Contains(capable, l.Family):
 				reason = "no " + t.Kind + " capability in config"
@@ -212,7 +226,7 @@ func Options(t Task, profiles []Profile, labels func(profile, model string) (Lab
 				reason = "cannot read images"
 			// Mechanical work wants the cheapest families, which many profiles
 			// do not serve at all: its order ranks a top pick, never empties it.
-			case t.Tier == "top" && t.Kind != "mechanical" && !pin.AnyTier && len(order) > 0 && !slices.Contains(order[:min(2, len(order))], l.Family):
+			case t.Tier == "top" && t.Kind != "mechanical" && !pin.AnyTier && !downshifted && len(order) > 0 && !slices.Contains(order[:min(2, len(order))], l.Family):
 				reason = "outside the kind's top two families"
 			case poolSpent(p, m, now):
 				reason = "its quota pool is used up"
@@ -221,10 +235,14 @@ func Options(t Task, profiles []Profile, labels func(profile, model string) (Lab
 				dropped = append(dropped, p.Name+"/"+m+": "+reason)
 				continue
 			}
-			// One model per family, the newest.
+			// One model per family, the newest. A verified downshift keeps its
+			// own key so it competes beside the native-tier model rather than
+			// evicting it.
 			key := l.Family
 			if pin.AnyTier { // the shadow pool weighs every usable model, each version its own
 				key += "/" + m
+			} else if downshifted {
+				key += "/" + l.Tier
 			}
 			prev, seen := newest[key]
 			// The user's order outranks a newer version of the same family:
@@ -266,27 +284,29 @@ func Options(t Task, profiles []Profile, labels func(profile, model string) (Lab
 
 func preferred(m string, order []string) bool { return slices.Contains(order, m) }
 
+// poolSpent reports whether any active quota window that model m draws on
+// (either profile-wide with empty Models, or a model-specific pool) is spent.
 func poolSpent(p Profile, m string, now float64) bool {
 	for _, w := range p.Windows {
-		if len(w.Models) > 0 && slices.Contains(w.Models, m) && w.Used >= 1 && w.ResetsAt > now {
+		if drawsOn(w, m) && w.Used >= 1 && w.ResetsAt > now {
 			return true
 		}
 	}
 	return false
 }
 
-// classRank: free first (it costs nothing), then perishable quota behind pace,
-// ahead of pace, then paid API.
+// classRank: zero-marginal-cost options first (perishable quota behind pace
+// with positive slack so expiring quota is used, alongside free gateways),
+// then unread subscriptions, then perishable quota at or ahead of pace, then
+// paid API.
 func classRank(o Option) int {
-	if o.Class == "free" {
-		return 0
-	}
-	// A subscription without a reading counts as behind pace: the vendor's refusal marks it unavailable.
-	behind := o.Slack > 0 || o.QuotaUnknown
-	// A monthly budget expires like a subscription window once its spend is read.
 	perishable := o.Class == "subscription" || o.Class == "budget" && !o.QuotaUnknown
 	switch {
-	case perishable && behind:
+	case perishable && !o.QuotaUnknown && o.Slack > 0:
+		return 0
+	case o.Class == "free":
+		return 0
+	case perishable && o.QuotaUnknown:
 		return 1
 	case perishable:
 		return 2
@@ -294,10 +314,10 @@ func classRank(o Option) int {
 	return 3
 }
 
-// Choose sorts the options: the user's order first, then class, largest slack,
-// cheapest, preference rank. The first one is the pick. Between two free
-// options the kind's preference comes before list price: a free model costs
-// nothing, so its list price must not override the kind's family.
+// Choose sorts the options: the user's explicit model order first, then
+// empirical expected cost per passed task (when scoreOptions populated it),
+// else class, largest slack, warm-cache preference, kind rank and effective
+// price. The first option is the pick.
 func Choose(opts []Option, order []string) []Option {
 	out := slices.Clone(opts)
 	pos := func(m string) int {
@@ -307,10 +327,29 @@ func Choose(opts []Option, order []string) []Option {
 		return len(order)
 	}
 	slices.SortStableFunc(out, func(a, b Option) int {
+		if d := pos(a.Model) - pos(b.Model); d != 0 {
+			return sign(float64(d))
+		}
+		if a.ExpectedCost > 0 && b.ExpectedCost > 0 {
+			if d := a.rankScore - b.rankScore; math.Abs(d) > 1e-9 {
+				return sign(d)
+			}
+			for _, d := range []float64{
+				float64(a.Rank - b.Rank),
+				b.Slack - a.Slack,
+				warmRank(a, b),
+				cmpInf(effPrice(a), effPrice(b)),
+			} {
+				if d != 0 {
+					return sign(d)
+				}
+			}
+			return strings.Compare(a.Profile+"\x00"+a.Model, b.Profile+"\x00"+b.Model)
+		}
 		for _, d := range []float64{
-			float64(pos(a.Model) - pos(b.Model)),
 			float64(classRank(a) - classRank(b)),
 			b.Slack - a.Slack,
+			warmRank(a, b),
 			freeRank(a, b),
 			cmpInf(effPrice(a), effPrice(b)),
 			float64(a.Rank - b.Rank),
@@ -322,6 +361,19 @@ func Choose(opts []Option, order []string) []Option {
 		return strings.Compare(a.Profile+"\x00"+a.Model, b.Profile+"\x00"+b.Model)
 	})
 	return out
+}
+
+// warmRank prefers a warm prompt-cache route over a cold one when both options
+// sit in the same zero-cash class (free or subscription); paid APIs already
+// price the prefix write through effPrice.
+func warmRank(a, b Option) float64 {
+	if !isZeroCashClass(a) || !isZeroCashClass(b) || a.Cold == b.Cold {
+		return 0
+	}
+	if a.Cold {
+		return 1
+	}
+	return -1
 }
 
 // freeRank orders two free options by the kind's preference and leaves any

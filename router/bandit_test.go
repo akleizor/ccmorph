@@ -23,8 +23,9 @@ func TestEvidenceWeighsAcceptanceAboveTheDeciderAndSkipsWhatIsNotTheModels(t *te
 		{"accepted beats a wrong verdict", Row{"verdict": "wrong", "accepted": true}, true, 1, true},
 		{"decider pass", Row{"verdict": "pass"}, true, 0.5, true},
 		{"decider wrong", Row{"verdict": "wrong"}, false, 0.5, true},
-		{"format", Row{"verdict": "format"}, false, 0, false},
+		{"format", Row{"verdict": "format"}, false, 0.25, true},
 		{"format, then accepted", Row{"verdict": "format", "accepted": true}, true, 1, true},
+		{"unjudged completed", Row{"outcome": "completed"}, true, 0.25, true},
 		{"a row from before verdicts", Row{"quality": false}, false, 0.5, true},
 		{"timeout", Row{"outcome": "error", "failure": "timeout"}, false, 1, true},
 		{"quota", Row{"outcome": "error", "failure": "quota"}, false, 0, false},
@@ -178,8 +179,8 @@ func TestAFewShortRunsDoNotMakeAModelLookFast(t *testing.T) {
 	}
 }
 
-// Decide records the shadow pick from every usable model, any tier, and leaves
-// the real pick to the current rules.
+// Decide promotes a proven lower-tier model when the ledger shows it reliably
+// passes the target tier, and still records the shadow pick alongside it.
 func TestDecideRecordsAShadowPickAcrossTiersAndActsOnTheRealOne(t *testing.T) {
 	root, state := t.TempDir(), t.TempDir()
 	t.Setenv("CCMORPH_STATE_DIR", root)
@@ -188,15 +189,18 @@ func TestDecideRecordsAShadowPickAcrossTiersAndActsOnTheRealOne(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(root, "gw.conf"), []byte(conf), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	for range 40 { // the small model keeps passing mid code tasks
+	for range 40 { // the small model keeps passing mid code tasks while the mid model fails
 		ledgerAppend(Row{"model": "claude-haiku-5-5", "kind": "code", "tier": "mid", "accepted": true})
 		ledgerAppend(Row{"model": "claude-sonnet-5-5", "kind": "code", "tier": "mid", "accepted": false})
 	}
 	c, _ := LoadConfig()
 	c.Profiles = map[string]ProfileConfig{"gw": {Class: "free"}}
 	d, err := Decide(c, Request{Prompt: "fix the bug", Kind: "code", Tier: "mid", NoDecider: true})
-	if err != nil || d.Pick == nil || d.Pick.Model != "claude-sonnet-5-5" {
-		t.Fatalf("the real pick moved: %+v %v", d.Pick, err)
+	if err != nil || d.Pick == nil || d.Pick.Model != "claude-haiku-5-5" {
+		t.Fatalf("proven downshift should win: %+v %v", d.Pick, err)
+	}
+	if d.Pick.PassRate < 0.9 || d.Pick.ExpectedCost <= 0 {
+		t.Fatalf("scored pick missing reliability/cost: %+v", d.Pick)
 	}
 	if d.Shadow == nil || d.Shadow.Model != "claude-haiku-5-5" {
 		t.Fatalf("shadow %+v, want the small model the evidence favours", d.Shadow)
@@ -205,6 +209,111 @@ func TestDecideRecordsAShadowPickAcrossTiersAndActsOnTheRealOne(t *testing.T) {
 	rows := readRows(ledgerPath())
 	if sh, _ := rows[len(rows)-1]["shadow"].(map[string]any); sh["model"] != "claude-haiku-5-5" {
 		t.Fatalf("the ledger did not record the shadow pick: %v", rows[len(rows)-1])
+	}
+}
+
+func TestScoreOptionsDemotesUnreliableAndChronicFormatFailModels(t *testing.T) {
+	task := Task{Kind: "code", Tier: "mid"}
+	var rows []Row
+	// Reproduces real ledger pattern: a model with 42% pass + chronic format
+	// failures and errors must lose to a reliable model on the same or cheaper class.
+	for range 30 {
+		rows = append(rows, Row{"model": "reliable", "kind": "code", "tier": "mid", "verdict": "pass", "ts": 0.0, "finished": 60.0})
+	}
+	for range 10 {
+		rows = append(rows, Row{"model": "flaky", "kind": "code", "tier": "mid", "verdict": "pass", "ts": 0.0, "finished": 60.0})
+	}
+	for range 15 {
+		rows = append(rows, Row{"model": "flaky", "kind": "code", "tier": "mid", "verdict": "wrong", "ts": 0.0, "finished": 60.0})
+	}
+	for range 40 {
+		rows = append(rows, Row{"model": "flaky", "kind": "code", "tier": "mid", "verdict": "format", "ts": 0.0, "finished": 60.0})
+	}
+	for range 10 {
+		rows = append(rows, Row{"model": "flaky", "kind": "code", "tier": "mid", "outcome": "error", "ts": 0.0, "finished": 60.0})
+	}
+	stats := loadBanditStats(banditRows(t, rows...))
+	opts := []Option{
+		{Profile: "gw", Model: "flaky", Class: "free", Family: "gpt", Tier: "mid", Rank: 2},
+		{Profile: "gw", Model: "reliable", Class: "free", Family: "claude", Tier: "mid", Rank: 1},
+	}
+	scoreOptions(Config{Kinds: defaultKinds}, opts, task, stats)
+	got := Choose(opts, nil)
+	if got[0].Model != "reliable" {
+		t.Fatalf("flaky model beat reliable one: %+v", got)
+	}
+	if got[1].PassRate >= 0.4 {
+		t.Fatalf("chronic format+error model kept high pass rate: %+v", got[1])
+	}
+	// A cheap reliable paid API must also beat a chronically failing free model.
+	mixed := []Option{
+		{Profile: "gw", Model: "flaky", Class: "free", Family: "gpt", Tier: "mid", Rank: 2},
+		{Profile: "ds", Model: "reliable", Class: "api", Family: "deepseek", Tier: "mid", Price: 0.4, Rank: 3},
+	}
+	scoreOptions(Config{Kinds: defaultKinds}, mixed, task, stats)
+	if got := Choose(mixed, nil); got[0].Profile != "ds" {
+		t.Fatalf("cheap reliable API should beat chronically failing free model: %+v", got)
+	}
+}
+
+func TestUnpricedPaidAPINeverUndercutsFreeOrKnownCheapAPI(t *testing.T) {
+	task := Task{Kind: "code", Tier: "mid"}
+	stats := loadBanditStats(nil)
+	opts := []Option{
+		{Profile: "mystery", Model: "custom-model", Class: "api", Family: "claude", Tier: "mid", Price: math.Inf(1), Rank: 1},
+		{Profile: "known", Model: "claude-sonnet-5", Class: "api", Family: "claude", Tier: "mid", Price: 6, Rank: 1},
+	}
+	scoreOptions(Config{Kinds: defaultKinds}, opts, task, stats)
+	if got := Choose(opts, nil); got[0].Profile != "known" {
+		t.Fatalf("unpriced paid API undercut known-priced API: %+v", got)
+	}
+	opts = append(opts, Option{Profile: "free", Model: "claude-sonnet-5", Class: "free", Family: "claude", Tier: "mid", Price: math.Inf(1), Rank: 1})
+	scoreOptions(Config{Kinds: defaultKinds}, opts, task, stats)
+	if got := Choose(opts, nil); got[0].Profile != "free" {
+		t.Fatalf("unpriced paid API undercut free profile: %+v", got)
+	}
+}
+
+func TestObservedTokensAndCostFeedIntoBanditStats(t *testing.T) {
+	cost := 0.12
+	rows := []Row{
+		{"model": "m", "kind": "code", "tier": "mid", "in_tok": 2000, "cache_read": 100000, "cache_write": 80000, "out_tok": 4000, "cost": cost},
+		{"model": "m", "kind": "code", "tier": "mid", "in_tok": 2000, "cache_read": 100000, "cache_write": 80000, "out_tok": 4000, "cost": cost},
+	}
+	s := loadBanditStats(banditRows(t, rows...))
+	// Effective tokens per row = 2000 + 4000 + 0.1*100000 + 1.25*80000 = 116,000; shrunk with 1 prior at 116k (allTokens mean).
+	if got := s.expectedTokens("code", "mid"); got < 100_000 || got > 120_000 {
+		t.Fatalf("expectedTokens = %.0f, want ~116000", got)
+	}
+	if got := s.expectedCacheWrite("code", "mid"); got < 70_000 || got > 85_000 {
+		t.Fatalf("expectedCacheWrite = %.0f, want ~80000", got)
+	}
+	// Paid option cost shrinks toward observed $0.12 rather than list estimate.
+	opt := Option{Profile: "api", Model: "m", Class: "api", Price: 100}
+	if got := s.optionCallCost(opt, Task{Kind: "code", Tier: "mid"}, TimeValue, 10); got >= 5.0 {
+		t.Fatalf("measured cost did not pull estimate down: %.4f", got)
+	}
+}
+
+func TestDurationOutliersAreCappedAndOldOutagesDecay(t *testing.T) {
+	now := nowSec()
+	old := now - 21*86400 // 3 half-lives ago (weight 1/8)
+	rows := []Row{
+		{"model": "sleepy", "kind": "code", "tier": "mid", "ts": 0.0, "finished": 24 * 3600.0},
+	}
+	for range 20 {
+		rows = append(rows, Row{"model": "recovered", "kind": "code", "tier": "mid", "ts": old, "outcome": "error"})
+	}
+	for range 10 {
+		rows = append(rows, Row{"model": "recovered", "kind": "code", "tier": "mid", "ts": now - 60, "accepted": true})
+	}
+	s := loadBanditStats(banditRows(t, rows...))
+	if got := s.minutes(arm{"sleepy", "code", "mid"}); got > maxDurationMin {
+		t.Fatalf("24h outlier was not capped: %.1f min", got)
+	}
+	p := s.passRate(Config{Kinds: defaultKinds}, Option{Model: "recovered", Family: "claude"}, Task{Kind: "code", Tier: "mid"})
+	if p < 0.7 {
+		t.Fatalf("recovered model stayed scarred by 3-week-old errors: passRate=%.3f", p)
 	}
 }
 

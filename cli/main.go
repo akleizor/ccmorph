@@ -1116,9 +1116,9 @@ Omit the profile to list every profile.`},
 	// router.json here exactly as it does on the page (GH-730).
 	"router": {router.Usage, "Route subagent work across your profiles. Off by default.\n" +
 		"on and off take effect for sessions started afterwards. With the router on,\n" +
-		"each session gets a delegate tool and Agent hooks: free profiles first, then\n" +
-		"the subscription furthest behind its pace, then paid API keys; inside a\n" +
-		"profile, the cheapest model that fits the task's kind and tier.\n" +
+		"each session gets a delegate tool and Agent hooks: lowest expected cost per\n" +
+		"passed task, using expiring subscriptions behind pace and free gateways\n" +
+		"before paid keys while demoting unreliable models and preserving warm cache.\n" +
 		"status lists each profile's class and pace, and a legend under the table\n" +
 		"defines both. enable <profile> and disable <profile> turn routing on or off\n" +
 		"for one profile. dispatch \"<task>\" runs a task where the router picks; with\n" +

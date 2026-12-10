@@ -26,16 +26,56 @@ const TimeValue = 0.05
 
 // Evidence weights. An accepted result (merged, tests passed) is what the
 // route was for; the decider only read the answer, so its verdict counts half.
-// A hard failure of the model's own (timeout, error, empty) is a failed
-// route; a quota or auth refusal is the account's and says nothing of the model.
+// Repeated format misses still cost the caller rework, so each format verdict
+// counts a quarter failure: isolated slips barely move the prior, while chronic
+// format breakage pulls the model down. An unjudged clean completion counts a
+// quarter pass so setups without a decider still separate reliable workhorses
+// from flaky models without letting unverified runs drown out real verdicts.
+// A hard failure of the model's own (timeout, error, empty) is a failed route;
+// a quota or auth refusal is the account's and says nothing of the model.
 const (
-	acceptedWeight = 1.0
-	deciderWeight  = 0.5
+	acceptedWeight  = 1.0
+	deciderWeight   = 0.5
+	formatWeight    = 0.25
+	completedWeight = 0.25
 )
+
+// maxDurationMin caps one route's observed duration when estimating expected
+// wait time so an overnight sleep or suspended async agent cannot poison the mean.
+const maxDurationMin = 30.0
+
+// recencyHalfLifeSec decays older ledger evidence (7-day half-life) so a
+// transient provider outage last week does not permanently blacklist a recovered model.
+const recencyHalfLifeSec = 7 * 86400.0
 
 // tokensPerCall prices a paid call when nothing better is known: list prices
 // are per 1M tokens, and a delegated task reads and writes on this order.
 const tokensPerCall = 50_000
+
+// coldTimeMin is the latency and rate-limit overhead of writing a cold prompt
+// prefix on a free or subscription route, in minutes (~15 s TTFT). Paid APIs
+// also pay the direct token write via coldWrite.
+const coldTimeMin = 0.25
+
+// Cross-tier downshift thresholds: a model one tier below the task's tier may
+// enter Options once the ledger shows enough real settled work on that target
+// kind and tier passing reliably.
+const (
+	downshiftMinObs  = 8.0
+	downshiftMinPass = 0.85
+)
+
+// unknownAPIPrices conservatively prices a paid API model absent from the price
+// book (US$ per 1M tokens) so an unpriced paid model never undercuts a free,
+// subscription or known-cheap route.
+var unknownAPIPrices = map[string]float64{"small": 2, "mid": 10, "top": 30}
+
+func unknownAPIPrice(tier string) float64 {
+	if p := unknownAPIPrices[tier]; p > 0 {
+		return p
+	}
+	return 10
+}
 
 // shadowRand is one decision's generator: a *rand.Rand is not safe to share
 // between two concurrent Decides.
@@ -45,13 +85,18 @@ type arm struct{ model, kind, tier string }
 
 type belief struct{ pass, fail float64 }
 
-// banditStats is the evidence the ledger holds: a belief per arm and the
-// minutes its settled routes took, per arm and per kind and tier.
+// banditStats is the evidence the ledger holds: a belief per arm, the minutes
+// its settled routes took, and observed token and cost receipts per task shape.
 type banditStats struct {
-	beliefs map[arm]belief
-	took    map[arm]durations
-	task    map[[2]string]durations // every model's routes of that kind and tier
-	all     durations
+	beliefs       map[arm]belief
+	took          map[arm]durations
+	task          map[[2]string]durations // every model's routes of that kind and tier
+	all           durations
+	tokens        map[[2]string]durations // effective billable-equivalent tokens per (kind, tier)
+	allTokens     durations
+	cacheWrite    map[[2]string]durations // observed cache_creation_input_tokens per (kind, tier)
+	allCacheWrite durations
+	cost          map[arm]durations // measured list-price USD per arm
 }
 
 type durations struct{ sum, n float64 }
@@ -73,19 +118,68 @@ func (s banditStats) minutes(a arm) float64 {
 	return (d.sum + base) / (d.n + 1)
 }
 
+// expectedTokens is the empirical-Bayes expected billable-equivalent token
+// volume for one route of this kind and tier, shrunk toward tokensPerCall.
+func (s banditStats) expectedTokens(kind, tier string) float64 {
+	base := float64(tokensPerCall)
+	if s.allTokens.n > 0 {
+		base = s.allTokens.sum / s.allTokens.n
+	}
+	d := s.tokens[[2]string{kind, tier}]
+	return (d.sum + base) / (d.n + 1)
+}
+
+// expectedCacheWrite is the empirical-Bayes expected prefix-write token count
+// for a cold spawn on this kind and tier, shrunk toward tokensPerCall.
+func (s banditStats) expectedCacheWrite(kind, tier string) float64 {
+	base := float64(tokensPerCall)
+	if s.allCacheWrite.n > 0 {
+		base = s.allCacheWrite.sum / s.allCacheWrite.n
+	}
+	d := s.cacheWrite[[2]string{kind, tier}]
+	return (d.sum + base) / (d.n + 1)
+}
+
+// observations is the total weighted evidence recorded for arm a.
+func (s banditStats) observations(a arm) float64 {
+	e := s.beliefs[a]
+	return e.pass + e.fail
+}
+
+// passRate is the posterior mean pass probability for option o on task t.
+func (s banditStats) passRate(c Config, o Option, t Task) float64 {
+	b, e := prior(c, o, t), s.beliefs[arm{o.Model, t.Kind, t.Tier}]
+	return (b.pass + e.pass) / (b.pass + b.fail + e.pass + e.fail)
+}
+
+// canDownshift reports whether a model one tier below t.Tier has enough
+// settled evidence passing t.Kind/t.Tier to compete alongside native-tier options.
+func (s banditStats) canDownshift(c Config, model, family string, t Task) bool {
+	a := arm{model, t.Kind, t.Tier}
+	if s.observations(a) < downshiftMinObs {
+		return false
+	}
+	return s.passRate(c, Option{Model: model, Family: family}, t) >= downshiftMinPass
+}
+
 // banditRow is the part of a ledger row the bandit reads. Decoding only
 // these fields skips each row's brief, the bulk of the ledger.
 type banditRow struct {
-	Model    string   `json:"model"`
-	Kind     string   `json:"kind"`
-	Tier     string   `json:"tier"`
-	TS       *float64 `json:"ts"`
-	Finished float64  `json:"finished"`
-	Outcome  string   `json:"outcome"`
-	Failure  string   `json:"failure"`
-	Verdict  string   `json:"verdict"`
-	Accepted *bool    `json:"accepted"`
-	Quality  *bool    `json:"quality"`
+	Model      string   `json:"model"`
+	Kind       string   `json:"kind"`
+	Tier       string   `json:"tier"`
+	TS         *float64 `json:"ts"`
+	Finished   float64  `json:"finished"`
+	Outcome    string   `json:"outcome"`
+	Failure    string   `json:"failure"`
+	Verdict    string   `json:"verdict"`
+	Accepted   *bool    `json:"accepted"`
+	Quality    *bool    `json:"quality"`
+	InTok      int64    `json:"in_tok"`
+	CacheRead  int64    `json:"cache_read"`
+	CacheWrite int64    `json:"cache_write"`
+	OutTok     int64    `json:"out_tok"`
+	Cost       *float64 `json:"cost"`
 }
 
 // readBanditRows reads the ledger at path as bandit rows. A field of an
@@ -110,23 +204,55 @@ func readBanditRows(path string) []banditRow {
 }
 
 func loadBanditStats(rows []banditRow) banditStats {
-	s := banditStats{beliefs: map[arm]belief{}, took: map[arm]durations{}, task: map[[2]string]durations{}}
+	s := banditStats{
+		beliefs:    map[arm]belief{},
+		took:       map[arm]durations{},
+		task:       map[[2]string]durations{},
+		tokens:     map[[2]string]durations{},
+		cacheWrite: map[[2]string]durations{},
+		cost:       map[arm]durations{},
+	}
+	now := nowSec()
 	for _, r := range rows {
 		if r.Model == "" || r.Kind == "" || r.Tier == "" || r.notTheModels() {
 			continue // a refusal or a cancel: neither its time nor its result is the model's
 		}
 		a, k := arm{r.Model, r.Kind, r.Tier}, [2]string{r.Kind, r.Tier}
 		if r.TS != nil && r.Finished > *r.TS {
-			m := (r.Finished - *r.TS) / 60
+			m := min((r.Finished-*r.TS)/60, maxDurationMin)
 			d, t := s.took[a], s.task[k]
 			d.add(m)
 			t.add(m)
 			s.took[a], s.task[k] = d, t
 			s.all.add(m)
 		}
+		if r.InTok >= 0 && r.OutTok >= 0 && r.CacheRead >= 0 && r.CacheWrite >= 0 {
+			if eff := float64(r.InTok) + float64(r.OutTok) + 0.1*float64(r.CacheRead) + 1.25*float64(r.CacheWrite); eff > 0 {
+				t := s.tokens[k]
+				t.add(eff)
+				s.tokens[k] = t
+				s.allTokens.add(eff)
+			}
+			if r.CacheWrite > 0 {
+				cw := s.cacheWrite[k]
+				cw.add(float64(r.CacheWrite))
+				s.cacheWrite[k] = cw
+				s.allCacheWrite.add(float64(r.CacheWrite))
+			}
+		}
+		if r.Cost != nil && *r.Cost > 0 && !math.IsInf(*r.Cost, 0) && !math.IsNaN(*r.Cost) {
+			c := s.cost[a]
+			c.add(*r.Cost)
+			s.cost[a] = c
+		}
 		pass, weight, ok := r.evidence()
 		if !ok {
 			continue
+		}
+		// Decay real epoch timestamps with a 7-day half-life; synthetic test timestamps
+		// near 0 keep unit weight.
+		if r.TS != nil && *r.TS > 1e9 && now > *r.TS {
+			weight *= math.Pow(0.5, (now-*r.TS)/recencyHalfLifeSec)
 		}
 		b := s.beliefs[a]
 		if pass {
@@ -146,8 +272,10 @@ func (r banditRow) notTheModels() bool {
 }
 
 // evidence reads one settled row: whether it passed, and how much that counts.
-// Acceptance overrides the decider; a format problem without acceptance, a
-// refusal and an unsettled row count nothing.
+// Acceptance overrides the decider; a format miss counts a quarter failure so
+// chronic shape errors demote the model; an unjudged clean completion counts a
+// quarter pass so deciderless setups still reward reliable models over flaky
+// ones; a refusal or unsettled row counts nothing.
 func (r banditRow) evidence() (pass bool, weight float64, ok bool) {
 	switch {
 	case r.notTheModels():
@@ -161,9 +289,11 @@ func (r banditRow) evidence() (pass bool, weight float64, ok bool) {
 	case r.Verdict == "wrong":
 		return false, deciderWeight, true
 	case r.Verdict == "format":
-		return false, 0, false
+		return false, formatWeight, true
 	case r.Quality != nil: // a row settled before verdicts
 		return *r.Quality, deciderWeight, true
+	case r.Outcome == "completed":
+		return true, completedWeight, true
 	}
 	return false, 0, false
 }
@@ -197,12 +327,17 @@ type Shadow struct {
 }
 
 // callMoney is what one call costs in dollars: nothing on a free gateway or a
-// subscription's perishable quota, list price on a paid API.
+// subscription's perishable quota (or a measured monthly budget), list price on
+// a paid API.
 func callMoney(o Option) float64 {
-	if o.Class == "free" || o.Class == "subscription" || math.IsInf(o.Price, 1) {
+	if isZeroCashClass(o) || math.IsInf(o.Price, 1) {
 		return 0
 	}
 	return o.Price * tokensPerCall / 1e6
+}
+
+func isZeroCashClass(o Option) bool {
+	return o.Class == "free" || o.Class == "subscription" || (o.Class == "budget" && !o.QuotaUnknown)
 }
 
 // coldWrite is what a cold route pays on top of one call: its first request
@@ -215,6 +350,92 @@ const coldWrite = 1.25
 // or subscription pick spends no money on it, as it spends none on a call.
 func coldMoney(o Option) float64 { return callMoney(o) * coldWrite }
 
+// unpricedFallbackPrice returns a conservative per-1M token list price for
+// paid API options absent from the price book, above any known-priced option.
+func unpricedFallbackPrice(opts []Option, tier string) float64 {
+	fallback := unknownAPIPrice(tier)
+	for _, o := range opts {
+		if !isZeroCashClass(o) && !math.IsInf(o.Price, 1) && o.Price > 0 {
+			fallback = max(fallback, o.Price*1.5)
+		}
+	}
+	return fallback
+}
+
+// optionCallCost returns the direct cash + cold-cache cost (in USD) of one
+// route on option o using observed ledger token and cost receipts when present.
+func (s banditStats) optionCallCost(o Option, t Task, timeValue, unpricedFallback float64) float64 {
+	cold := 0.0
+	if o.Cold {
+		cold = coldTimeMin * timeValue
+	}
+	if isZeroCashClass(o) {
+		return cold
+	}
+	price := o.Price
+	if math.IsInf(price, 1) || price <= 0 {
+		price = unpricedFallback
+	}
+	list := price * s.expectedTokens(t.Kind, t.Tier) / 1e6
+	money := list
+	if c := s.cost[arm{o.Model, t.Kind, t.Tier}]; c.n > 0 {
+		money = (c.sum + list) / (c.n + 1)
+	}
+	if o.Cold {
+		cold += price * s.expectedCacheWrite(t.Kind, t.Tier) * coldWrite / 1e6
+	}
+	return money + cold
+}
+
+// paceCost turns quota pacing into a US$-equivalent tie-breaker / shadow price:
+//   - perishable quota behind pace (Slack > 0) gets a small bonus so expiring
+//     subscription quota is consumed instead of wasted while hammering free;
+//   - an unread subscription gets a tiny offset so known-free/behind-pace go first;
+//   - perishable quota at or ahead of pace (Slack <= 0) gets a shadow penalty
+//     scaling with overburn so interactive quota stays protected.
+func paceCost(o Option, timeValue float64) float64 {
+	perishable := o.Class == "subscription" || (o.Class == "budget" && !o.QuotaUnknown)
+	if !perishable {
+		return 0
+	}
+	if !o.QuotaUnknown && o.Slack > 0 {
+		return -min(0.015, (o.Slack/100.0)*0.03)
+	}
+	if o.QuotaUnknown {
+		return 0.005
+	}
+	return 0.02 + timeValue*(-o.Slack/25.0)
+}
+
+// scoreOptions populates each option's empirical PassRate, ExpectedCost (US$
+// per passed task) and internal rankScore from ledger stats so Choose ranks
+// candidates by real expected cost per passed task.
+func scoreOptions(c Config, opts []Option, t Task, s banditStats) {
+	if len(opts) == 0 {
+		return
+	}
+	timeValue := TimeValue
+	if c.TimeValue > 0 {
+		timeValue = c.TimeValue
+	}
+	fallback := unpricedFallbackPrice(opts, t.Tier)
+	for i := range opts {
+		o := opts[i]
+		a := arm{o.Model, t.Kind, t.Tier}
+		p := s.passRate(c, o, t)
+		direct := s.optionCallCost(o, t, timeValue, fallback)
+		wait := s.minutes(a) * timeValue
+		expected := (direct + wait) / max(p, 1e-6)
+		if math.IsInf(expected, 0) || math.IsNaN(expected) {
+			continue
+		}
+		opts[i].PassRate = math.Round(p*1000) / 1000
+		opts[i].ExpectedCost = math.Round(expected*1e6) / 1e6
+		opts[i].Observations = s.observations(a)
+		opts[i].rankScore = expected + paceCost(o, timeValue)
+	}
+}
+
 // shadowPick samples each arm's belief once, so a model two profiles serve
 // draws one p, and returns the cheapest expected passed task; nil when there
 // is no option or no finite cost.
@@ -223,6 +444,7 @@ func shadowPick(c Config, opts []Option, t Task, s banditStats, rng *rand.Rand) 
 	if c.TimeValue > 0 {
 		timeValue = c.TimeValue
 	}
+	fallback := unpricedFallbackPrice(opts, t.Tier)
 	sampled := map[string]float64{}
 	var best *Shadow
 	for _, o := range opts {
@@ -233,7 +455,7 @@ func shadowPick(c Config, opts []Option, t Task, s banditStats, rng *rand.Rand) 
 			p = betaSample(rng, b.pass+e.pass, b.fail+e.fail)
 			sampled[o.Model] = p
 		}
-		cost := (callMoney(o) + coldMoney(o) + s.minutes(a)*timeValue) / max(p, 1e-6)
+		cost := (s.optionCallCost(o, t, timeValue, fallback) + s.minutes(a)*timeValue) / max(p, 1e-6)
 		if math.IsInf(cost, 0) || math.IsNaN(cost) {
 			continue // a cost JSON cannot hold would cost the route its reservation
 		}

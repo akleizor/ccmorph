@@ -441,9 +441,9 @@ func TestStatusStatesTheRoutingOrderAndThePreviewedPick(t *testing.T) {
 		if !strings.HasSuffix(line, want) {
 			t.Fatalf("the priority line does not name the pick: %q, want it to end %q", line, want)
 		}
-		for _, prefix := range []string{"  picks in order: configured model order → free → quota behind pace",
-			"largest positive slack first; unread subscriptions count here",
-			"quota at or ahead of pace → per-call keys (including unread budgets)"} {
+		for _, prefix := range []string{"  picks in order: configured model order → lowest expected cost per passed task",
+			"expiring quota behind pace and free gateways first",
+			"quota ahead of pace, paid keys; unreliable models demoted"} {
 			if !strings.Contains(line, prefix) {
 				t.Errorf("the priority line omits the order it states: %q missing from %q", prefix, line)
 			}
