@@ -380,7 +380,7 @@ func TestBuildMessagesPromptAppendsToolFooter(t *testing.T) {
 			Type: "any",
 		},
 	}
-	prompt, tag, _, hasTools, err := s.buildMessagesPrompt(req)
+	prompt, tag, _, hasTools, _, err := s.buildMessagesPrompt(req)
 	if err != nil || !hasTools {
 		t.Fatalf("buildMessagesPrompt err=%v hasTools=%v", err, hasTools)
 	}

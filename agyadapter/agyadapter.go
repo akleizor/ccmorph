@@ -3,12 +3,13 @@
 // Control at agy with full tool calling, effort, token counting, streaming,
 // error mapping, and model-catalogue caching.
 //
-// One HTTP request is one agy turn: the request's system prompt, tool
-// declarations and messages become the turn's prompt, which rides stdin as one
-// stream-json record rather than argv, and agy's answer becomes an Anthropic
-// message (including tool_use blocks when the caller supplied tools). A
-// streaming client reads agy's own deltas as they are written; its terminal
-// result closes the stream with the turn's usage.
+// One HTTP request is one agy turn: text turns ride stdin as one stream-json
+// record rather than argv, and multimodal turns (base64 images or binary
+// documents, including those inside tool_result blocks) ride `agy acp --stdio`
+// as native ACP content blocks. agy's answer becomes an Anthropic message
+// (including tool_use blocks when the caller supplied tools). A streaming
+// client reads agy's own deltas as they are written; its terminal result closes
+// the stream with the turn's usage.
 package agyadapter
 
 import (
@@ -283,10 +284,10 @@ func resolveJSONSchema(req messagesRequest, hasActiveTools bool) string {
 	return compact.String()
 }
 
-func (s *Server) buildMessagesPrompt(req messagesRequest) (prompt, tag string, allowed map[string]bool, hasActiveTools bool, err error) {
+func (s *Server) buildMessagesPrompt(req messagesRequest) (prompt, tag string, allowed map[string]bool, hasActiveTools bool, media []mediaAttachment, err error) {
 	tools, allowed, err := activeTools(req.Tools, req.ToolChoice)
 	if err != nil {
-		return "", "", nil, false, err
+		return "", "", nil, false, nil, err
 	}
 	sys := textOf(req.System)
 	if len(tools) > 0 {
@@ -306,11 +307,11 @@ func (s *Server) buildMessagesPrompt(req messagesRequest) (prompt, tag string, a
 			sys = noToolsNote
 		}
 	}
-	prompt = buildPrompt(sys, req.Messages)
+	prompt, media = buildPromptWithMedia(sys, req.Messages)
 	if hasActiveTools && prompt != "" {
 		prompt += "\n\n" + formatToolFooter(tag, tools, req.ToolChoice)
 	}
-	return prompt, tag, allowed, hasActiveTools, nil
+	return prompt, tag, allowed, hasActiveTools, media, nil
 }
 
 func (s *Server) countTokens(w http.ResponseWriter, r *http.Request) {
@@ -328,12 +329,12 @@ func (s *Server) countTokens(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "invalid_request_error", "request is not JSON: "+err.Error())
 		return
 	}
-	prompt, _, _, _, err := s.buildMessagesPrompt(req)
+	prompt, _, _, _, media, err := s.buildMessagesPrompt(req)
 	if err != nil {
 		writeError(w, http.StatusBadRequest, "invalid_request_error", err.Error())
 		return
 	}
-	est := len(prompt) / 4
+	est := len(prompt)/4 + len(media)*1000
 	if est < 1 {
 		est = 1
 	}
@@ -355,12 +356,12 @@ func (s *Server) messages(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "invalid_request_error", "request is not JSON: "+err.Error())
 		return
 	}
-	prompt, tag, allowed, hasActiveTools, err := s.buildMessagesPrompt(req)
+	prompt, tag, allowed, hasActiveTools, media, err := s.buildMessagesPrompt(req)
 	if err != nil {
 		writeError(w, http.StatusBadRequest, "invalid_request_error", err.Error())
 		return
 	}
-	if prompt == "" {
+	if prompt == "" && len(media) == 0 {
 		writeError(w, http.StatusBadRequest, "invalid_request_error", "request carries no messages")
 		return
 	}
@@ -373,12 +374,18 @@ func (s *Server) messages(w http.ResponseWriter, r *http.Request) {
 	}
 	ctx, cancel := context.WithTimeout(r.Context(), turnTimeout)
 	defer cancel()
+	runTurn := func(onDelta func(string)) (Result, error) {
+		if len(media) > 0 {
+			return runAgyACP(ctx, s.Agy, opts, prompt, media, onDelta)
+		}
+		return runAgyWith(ctx, s.Agy, opts, prompt, onDelta)
+	}
 	id := "msg_" + randHex(12)
 	if req.Stream {
 		// One event stream written as agy emits the answer: prose streams live
 		// while any <tag> tool call or stop sequence is held back cleanly.
 		turn := newStreamTurn(w, id, req.Model, tag, allowed, req.StopSequences)
-		res, err := runAgyWith(ctx, s.Agy, opts, prompt, turn.delta)
+		res, err := runTurn(turn.delta)
 		if err != nil {
 			turn.fail(err)
 			return
@@ -386,7 +393,7 @@ func (s *Server) messages(w http.ResponseWriter, r *http.Request) {
 		turn.done(res)
 		return
 	}
-	res, err := runAgyWith(ctx, s.Agy, opts, prompt, nil)
+	res, err := runTurn(nil)
 	if err != nil {
 		status, kind := classifyAgyError(err)
 		writeError(w, status, kind, err.Error())
@@ -399,7 +406,18 @@ func (s *Server) messages(w http.ResponseWriter, r *http.Request) {
 // multi-turn context legible to agy; a single user turn with no system prompt
 // stays bare.
 func buildPrompt(system string, msgs []message) string {
-	var b strings.Builder
+	p, _ := buildPromptWithMedia(system, msgs)
+	return p
+}
+
+// buildPromptWithMedia renders turns as text while extracting any inline base64
+// images or binary documents (including ones inside tool_result blocks) so the
+// adapter can send them natively over ACP.
+func buildPromptWithMedia(system string, msgs []message) (string, []mediaAttachment) {
+	var (
+		b     strings.Builder
+		media []mediaAttachment
+	)
 	if system != "" {
 		b.WriteString("System instructions:\n" + system + "\n\n")
 	}
@@ -408,7 +426,7 @@ func buildPrompt(system string, msgs []message) string {
 		if role == "" {
 			role = "user"
 		}
-		text := strings.TrimSpace(textOf(m.Content))
+		text := strings.TrimSpace(flattenContent(m.Content, &media))
 		if text == "" {
 			continue
 		}
@@ -418,7 +436,7 @@ func buildPrompt(system string, msgs []message) string {
 		}
 		b.WriteString(role + ": " + text + "\n\n")
 	}
-	return strings.TrimSpace(b.String())
+	return strings.TrimSpace(b.String()), media
 }
 
 // textOf flattens an Anthropic system value or message content — a string, or
@@ -426,6 +444,10 @@ func buildPrompt(system string, msgs []message) string {
 // blocks preserve their names, ids, error status, and arguments so multi-turn
 // tool loops stay coherent across requests.
 func textOf(v any) string {
+	return flattenContent(v, nil)
+}
+
+func flattenContent(v any, media *[]mediaAttachment) string {
 	switch x := v.(type) {
 	case nil:
 		return ""
@@ -454,7 +476,7 @@ func textOf(v any) string {
 			case "tool_result":
 				id, _ := block["tool_use_id"].(string)
 				isErr, _ := block["is_error"].(bool)
-				body := textOf(block["content"])
+				body := flattenContent(block["content"], media)
 				switch {
 				case id != "" && isErr:
 					parts = append(parts, "[tool result tool_use_id="+id+" is_error=true] "+body)
@@ -466,13 +488,14 @@ func textOf(v any) string {
 					parts = append(parts, "[tool result] "+body)
 				}
 			case "image":
-				// agy takes text; saying so keeps an image-only turn from
-				// reading as a bare question the model confidently answers.
-				media := nestedString(block, "source", "media_type")
-				if media != "" {
-					parts = append(parts, "[image ("+media+") omitted: this endpoint sends text only]")
+				if note, ok := attachBase64Media(block, "image", "image/png", "image", media); ok {
+					parts = append(parts, note)
+					continue
+				}
+				if mt := nestedString(block, "source", "media_type"); mt != "" {
+					parts = append(parts, "[image ("+mt+") omitted: base64 source required]")
 				} else {
-					parts = append(parts, "[image omitted: this endpoint sends text only]")
+					parts = append(parts, "[image omitted: base64 source required]")
 				}
 			case "document":
 				if nestedString(block, "source", "type") == "text" {
@@ -481,11 +504,14 @@ func textOf(v any) string {
 						continue
 					}
 				}
-				media := nestedString(block, "source", "media_type")
-				if media != "" {
-					parts = append(parts, "[document ("+media+") omitted: this endpoint sends text only]")
+				if note, ok := attachBase64Media(block, "resource", "application/pdf", "document", media); ok {
+					parts = append(parts, note)
+					continue
+				}
+				if mt := nestedString(block, "source", "media_type"); mt != "" {
+					parts = append(parts, "[document ("+mt+") omitted: text or base64 source required]")
 				} else {
-					parts = append(parts, "[document omitted: this endpoint sends text only]")
+					parts = append(parts, "[document omitted: text or base64 source required]")
 				}
 			case "thinking", "redacted_thinking":
 				// Internal model reasoning from an earlier turn is not replayed
@@ -496,6 +522,22 @@ func textOf(v any) string {
 	default:
 		return compactJSON(v)
 	}
+}
+
+func attachBase64Media(block map[string]any, kind, defaultMT, label string, media *[]mediaAttachment) (string, bool) {
+	if media == nil || nestedString(block, "source", "type") != "base64" {
+		return "", false
+	}
+	raw := nestedString(block, "source", "data")
+	if raw == "" {
+		return "", false
+	}
+	mt := nestedString(block, "source", "media_type")
+	if mt == "" {
+		mt = defaultMT
+	}
+	*media = append(*media, mediaAttachment{kind: kind, mediaType: mt, payload: raw})
+	return fmt.Sprintf("[attached %s #%d (%s)]", label, len(*media), mt), true
 }
 
 func nestedString(m map[string]any, outer, inner string) string {
@@ -626,6 +668,24 @@ func runAgy(ctx context.Context, agy, model, prompt string, onDelta func(string)
 	return runAgyWith(ctx, agy, agyOpts{model: model}, prompt, onDelta)
 }
 
+// newAgyCmd builds an agy subprocess isolated into its own process group so
+// cancellation sends SIGTERM to the whole tree, WaitDelay bounds the direct
+// child and pipes, and reapGroup can confirm every descendant gone.
+func newAgyCmd(ctx context.Context, agy string, args []string, workDir string) (*exec.Cmd, *atomic.Int64) {
+	var cancelAt atomic.Int64
+	cmd := exec.CommandContext(ctx, agy, args...)
+	if workDir != "" {
+		cmd.Dir = workDir
+	}
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+	cmd.Cancel = func() error {
+		cancelAt.Store(time.Now().UnixNano())
+		return syscall.Kill(-cmd.Process.Pid, syscall.SIGTERM)
+	}
+	cmd.WaitDelay = termGrace
+	return cmd, &cancelAt
+}
+
 // runAgyWith is one non-interactive agy turn. The prompt travels on stdin as
 // one stream-json record: argv is visible in the process table to every local
 // user for the whole turn, so conversation content never goes there. onDelta,
@@ -660,22 +720,7 @@ func runAgyWith(ctx context.Context, agy string, opts agyOpts, prompt string, on
 		args = append(args, "--json-schema", opts.jsonSchema)
 	}
 	args = append(args, "-p=")
-	var cancelAt atomic.Int64
-	cmd := exec.CommandContext(ctx, agy, args...)
-	if opts.workDir != "" {
-		cmd.Dir = opts.workDir
-	}
-	// A cancelled turn takes agy's own tool processes with it, or they keep
-	// spending the profile's quota after bridge-stop. Cancel sends SIGTERM to
-	// the group, WaitDelay bounds the direct child and pipes, and reapGroup
-	// escalates any surviving group member to SIGKILL and confirms ESRCH before
-	// this handler returns.
-	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
-	cmd.Cancel = func() error {
-		cancelAt.Store(time.Now().UnixNano())
-		return syscall.Kill(-cmd.Process.Pid, syscall.SIGTERM)
-	}
-	cmd.WaitDelay = termGrace
+	cmd, cancelAt := newAgyCmd(ctx, agy, args, opts.workDir)
 	cmd.Stdin = bytes.NewReader(append(input, '\n'))
 	var stderr bytes.Buffer
 	cmd.Stderr = &stderr
