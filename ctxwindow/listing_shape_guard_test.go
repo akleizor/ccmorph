@@ -66,18 +66,18 @@ import (
 // dataKeyOwners are the only declarations that may read the key. Every entry
 // must still match, so the list cannot hide a stale or misspelt exemption.
 var dataKeyOwners = map[string]string{
-	"ctxwindow/listing.go ListingShape":        "the shared verdict itself",
-	"agentproxy/edgebody.go slimResult":        "an image block's base64 data in a Remote Control event upload, not a /v1/models listing",
+	"ctxwindow/listing.go ListingShape":          "the shared verdict itself",
+	"agentproxy/edgebody.go slimResult":          "an image block's base64 data in a Remote Control event upload, not a /v1/models listing",
 	"agyadapter/agyadapter.go flattenContent":    "a document content block's text source.data in an Anthropic /v1/messages request, not a /v1/models listing",
 	"agyadapter/agyadapter.go attachBase64Media": "an image or document content block's base64 source.data in an Anthropic /v1/messages request, not a /v1/models listing",
-	"quota/balance.go balanceReaders":          "Moonshot's and SiliconFlow's balance replies (balanceField paths), not a /v1/models listing",
-	"quota/balance.go openrouterBalance":       "OpenRouter's credits reply, not a /v1/models listing",
-	"quota/balance.go zhipuBalance":            "Zhipu's balance reply, not a /v1/models listing",
-	"quota/agy.go agyReading":                  "the Antigravity CLI's usage reply (command.data.groups), not a /v1/models listing",
-	"util/paths/atomic.go WriteIn":             "the bytes of an atomic write, never decoded from JSON",
-	"util/paths/usagestore.go UsageArchiveRow": "a usage receipt's bytes, never decoded from JSON",
-	"util/paths/usagestore.go ArchiveStamp":    "the content file's stat stamp of a usage archive, built from os.Stat, never decoded from JSON",
-	"shim/usagearchive.go storedUsageRow":      "embeds paths.UsageArchiveRow (a receipt's bytes); an in-memory row, never decoded from JSON",
+	"quota/balance.go balanceReaders":            "Moonshot's and SiliconFlow's balance replies (balanceField paths), not a /v1/models listing",
+	"quota/balance.go openrouterBalance":         "OpenRouter's credits reply, not a /v1/models listing",
+	"quota/balance.go zhipuBalance":              "Zhipu's balance reply, not a /v1/models listing",
+	"quota/agy.go agyReading":                    "the Antigravity CLI's usage reply (command.data.groups), not a /v1/models listing",
+	"util/paths/atomic.go WriteIn":               "the bytes of an atomic write, never decoded from JSON",
+	"util/paths/usagestore.go UsageArchiveRow":   "a usage receipt's bytes, never decoded from JSON",
+	"util/paths/usagestore.go ArchiveStamp":      "the content file's stat stamp of a usage archive, built from os.Stat, never decoded from JSON",
+	"shim/usagearchive.go storedUsageRow":        "embeds paths.UsageArchiveRow (a receipt's bytes); an in-memory row, never decoded from JSON",
 }
 
 // dataKeyRead is one read of the data key: where, in which declaration, and
