@@ -1,7 +1,9 @@
 package agyadapter
 
 import (
+	"bytes"
 	"encoding/json"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -297,6 +299,97 @@ func TestCountTokensEndpoint(t *testing.T) {
 	if err := json.Unmarshal(rec.Body.Bytes(), &out); err != nil || out.InputTokens <= 0 {
 		t.Fatalf("count_tokens response = %s", rec.Body.String())
 	}
+
+	// The estimate must not depend on how the text is encoded: Claude Code
+	// sizes its context window from this number, so a session whose prompt
+	// is not ASCII and whose estimate divides bytes believed it had room it
+	// did not have, and autocompact fired late (#1309).
+	t.Run("estimate is independent of text encoding", func(t *testing.T) {
+		s := &Server{Agy: fakeAgy(t, okScript), Key: "test-key"}
+		srv := httptest.NewServer(s.Handler())
+		defer srv.Close()
+		cases := []struct {
+			name  string
+			text  string
+			check func(t *testing.T, tokens int)
+		}{
+			{
+				// 2000 Chinese characters are 6000 UTF-8 bytes; the byte
+				// divisor answered 1500.
+				"2000 Chinese characters report at least their character count",
+				strings.Repeat("这是一段中文测试文本", 200),
+				func(t *testing.T, n int) {
+					if n < 2000 {
+						t.Fatalf("input_tokens = %d, want ≥ 2000 (one per Chinese character)", n)
+					}
+				},
+			},
+			{
+				// The ASCII calibration is not the bug: bytes and
+				// characters agree here, so the number must not move.
+				"8500 ASCII characters stay within ±20 % of the ASCII calibration 2124",
+				strings.Repeat("a", 8500),
+				func(t *testing.T, n int) {
+					if n < 2124-2124/5 || n > 2124+2124/5 {
+						t.Fatalf("input_tokens = %d, want within ±20 %% of 2124", n)
+					}
+				},
+			},
+			{
+				// 100 CJK runes and 400 ASCII runes must not trade off
+				// against each other: one token per CJK rune, four ASCII
+				// runes per token, so ≥ 100 + 100.
+				"CJK runes inside ASCII text still count one token each",
+				strings.Repeat("測試", 50) + strings.Repeat("x", 400),
+				func(t *testing.T, n int) {
+					if n < 200 {
+						t.Fatalf("input_tokens = %d, want ≥ 200 (100 CJK runes at one each plus 400 ASCII runes at four per token)", n)
+					}
+				},
+			},
+			{
+				"a prompt shorter than one token keeps the floor of 1",
+				"hi",
+				func(t *testing.T, n int) {
+					if n != 1 {
+						t.Fatalf("input_tokens = %d, want the floor of 1", n)
+					}
+				},
+			},
+		}
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				body, err := json.Marshal(map[string]any{
+					"model":    "model-beta-high",
+					"messages": []map[string]string{{"role": "user", "content": tc.text}},
+				})
+				if err != nil {
+					t.Fatal(err)
+				}
+				req, err := http.NewRequest(http.MethodPost, srv.URL+"/v1/messages/count_tokens", bytes.NewReader(body))
+				if err != nil {
+					t.Fatal(err)
+				}
+				req.Header.Set("x-api-key", "test-key")
+				res, err := srv.Client().Do(req)
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer res.Body.Close()
+				if res.StatusCode != http.StatusOK {
+					b, _ := io.ReadAll(res.Body)
+					t.Fatalf("status %d: %s", res.StatusCode, b)
+				}
+				var out struct {
+					InputTokens int `json:"input_tokens"`
+				}
+				if err := json.NewDecoder(res.Body).Decode(&out); err != nil {
+					t.Fatal(err)
+				}
+				tc.check(t, out.InputTokens)
+			})
+		}
+	})
 }
 
 func TestErrorClassificationMapsToAnthropicStatuses(t *testing.T) {
