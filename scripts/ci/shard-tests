@@ -20,7 +20,7 @@ def main(argv):
     # Sleep/lock-bound suites run far longer than their byte size implies; weight
     # them so they never co-locate on the same CI shard.
     heavy_weights = {
-        "live_lock_verbs_test.py": 250_000,
+        "live_lock_verbs_test.py": 450_000,
         "suite_signal_cleanup_test.py": 250_000,
         "cli_picker_test.py": 200_000,
         "doctor_test.py": 200_000,
@@ -28,15 +28,18 @@ def main(argv):
         "launch_env_rules_test.py": 150_000,
         "credential_argv_test.py": 120_000,
     }
-    def _weight(p: Path) -> int:
-        return max(p.stat().st_size, heavy_weights.get(p.name, 0))
-
-    files = sorted((f for f in Path("tests").glob("*_test.py") if f.name not in ignored),
-                   key=lambda p: (-_weight(p), p.name))
+    weighted = sorted(
+        (
+            (max(f.stat().st_size, heavy_weights.get(f.name, 0)), f)
+            for f in Path("tests").glob("*_test.py")
+            if f.name not in ignored
+        ),
+        key=lambda item: (-item[0], item[1].name),
+    )
     loads, shards = [0] * count, [[] for _ in range(count)]
-    for f in files:
+    for weight, f in weighted:
         i = loads.index(min(loads))
-        loads[i] += _weight(f)
+        loads[i] += weight
         shards[i].append(f.as_posix())
     print("\n".join(sorted(shards[index - 1])))
 

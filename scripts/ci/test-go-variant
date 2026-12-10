@@ -42,13 +42,17 @@ def _parse_job_shard() -> tuple[str, int, int]:
         return "all", 0, 1
     if spec == "other":
         return "other", 0, 1
+    if spec.startswith("other-"):
+        mode, spec = "other", spec[len("other-"):]
+    else:
+        mode = "sharded"
     parts = spec.split("/")
     if len(parts) != 2 or not parts[0].isdigit() or not parts[1].isdigit():
         raise SystemExit(f"test-go-variant: invalid CCMORPH_GO_JOB_SHARD={spec!r}")
     idx, total = int(parts[0]), int(parts[1])
     if not 1 <= idx <= total:
         raise SystemExit(f"test-go-variant: CCMORPH_GO_JOB_SHARD index out of range: {spec!r}")
-    return "sharded", idx - 1, total
+    return mode, idx - 1, total
 
 
 def _other_pkgs(root: str) -> tuple[int, list[str], str]:
@@ -57,6 +61,11 @@ def _other_pkgs(root: str) -> tuple[int, list[str], str]:
         return rc, [], out
     suffixes = tuple(f"/{pkg}" for pkg in SHARDED_PKGS)
     return 0, [p for p in out.splitlines() if p and not p.endswith(suffixes)], ""
+
+
+def _other_cmd(flags: list[str], pkgs: list[str]) -> list[str]:
+    # Overlap sleep/HTTP-bound packages beyond GOMAXPROCS (e.g. 3-core macOS runners).
+    return ["go", "test", "-p", "8", *flags, *pkgs]
 
 
 def main() -> int:
@@ -71,8 +80,11 @@ def main() -> int:
         if rc != 0:
             sys.stdout.write(out)
             return rc
-        # Overlap sleep/HTTP-bound packages beyond GOMAXPROCS (e.g. 3-core macOS runners).
-        rc, out = _run(["go", "test", "-p", "8", *flags, *other_pkgs], root)
+        if job_total > 1:
+            other_pkgs = [p for i, p in enumerate(other_pkgs) if i % job_total == job_idx]
+        if not other_pkgs:
+            return 0
+        rc, out = _run(_other_cmd(flags, other_pkgs), root)
         print("== other packages")
         if out:
             sys.stdout.write(out)
@@ -114,7 +126,7 @@ def main() -> int:
 
         jobs: list[tuple[str, list[str], str]] = []
         if need_other and other_pkgs:
-            jobs.append(("== other packages", ["go", "test", *flags, *other_pkgs], root))
+            jobs.append(("== other packages", _other_cmd(flags, other_pkgs), root))
 
         total_buckets = shards * job_total
         with ThreadPoolExecutor(max_workers=len(SHARDED_PKGS)) as pool:
