@@ -204,7 +204,6 @@ jobs:
     env:
       CCMORPH_GO_SHARDS: "12"
       CCMORPH_GO_JOB_SHARD: ${{ matrix.shard }}
-      CCMORPH_GO_PREBUILT_DIR: ${{ runner.temp }}/gotest
     steps:
       - uses: actions/checkout@v4
       - name: cache zsh debs
@@ -231,7 +230,7 @@ jobs:
           path: ${{ runner.temp }}/gotest
       - run: chmod +x "$RUNNER_TEMP"/gotest/*.test
       - name: go test (the Makefile's own Go targets, never a copy of them)
-        run: make test-go-${{ matrix.variant }}
+        run: CCMORPH_GO_PREBUILT_DIR="$RUNNER_TEMP/gotest" make test-go-${{ matrix.variant }}
 
   test-go-other-linux:
     name: test (ubuntu-24.04, ${{ matrix.variant }}, other)
@@ -264,7 +263,6 @@ jobs:
     env:
       CCMORPH_GO_SHARDS: "10"
       CCMORPH_GO_JOB_SHARD: ${{ matrix.shard }}
-      CCMORPH_GO_PREBUILT_DIR: ${{ runner.temp }}/gotest
     steps:
       - uses: actions/checkout@v4
       - name: fetch precompiled Go test binaries
@@ -277,7 +275,7 @@ jobs:
         run: |
           hdiutil create -size 32m -fs HFS+ -volname ccmsecond -attach "$RUNNER_TEMP/second.dmg"
           export CCMORPH_TEST_SECOND_FS=/Volumes/ccmsecond
-          make test-go-${{ matrix.variant }}
+          CCMORPH_GO_PREBUILT_DIR="$RUNNER_TEMP/gotest" make test-go-${{ matrix.variant }}
 
   test-go-other-macos:
     name: test (macos-latest, ${{ matrix.variant }}, other)
