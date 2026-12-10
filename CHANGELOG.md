@@ -7,6 +7,12 @@
 
 ## Unreleased
 
+## v0.5.55 — 2026-12-10
+
+### Added
+
+- `agyadapter` exposes one deduped bare base model ID per effort-suffixed family in `/v1/models` and `util.ProviderModelServed` recognizes bare IDs whenever any effort-suffixed variant of that family is cached, allowing Claude Code's `/effort` UI to control thinking effort directly (forwarded to `agy --effort` and ACP `thought_level`) while preserving explicit effort-suffixed profile pins (#1315).
+
 ## v0.5.54 — 2026-12-10
 
 ### Added
