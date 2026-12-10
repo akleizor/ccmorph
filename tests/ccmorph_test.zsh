@@ -1815,11 +1815,14 @@ test_profile_write_isolation_canary() {
 # rewrites a sentinel.
 _ccm_isolation_state() {
   local root="$1" file
-  ( cd "$root" && find . -mindepth 1 -print | LC_ALL=C sort )
+  ( cd "$root" && find . -mindepth 1 -print | LC_ALL=C sort ) || return 1
   print -- '--conf-bytes--'
   for file in "$root"/**/*.conf(N); do
     print -r -- "${file#$root/}"
-    cat -- "$file"
+    [[ -f "$file" && ! -L "$file" ]] || return 1
+    cat -- "$file" || return 1
+    # Keep trailing newlines in the snapshot captured by command substitution.
+    print -- '--end-conf--'
   done
 }
 
@@ -1827,8 +1830,8 @@ _ccm_isolation_state() {
 # name it; prints the root.
 _ccm_isolation_root() {
   local parent="$1" label="$2" root
-  root=$(mktemp -d "$parent/$label.XXXXXX")
-  print -r -- "sentinel:$label:do-not-touch" > "$root/operator.conf"
+  root=$(mktemp -d "$parent/$label.XXXXXX") || return 1
+  print -r -- "sentinel:$label:do-not-touch" > "$root/operator.conf" || return 1
   print -r -- "$root"
 }
 
@@ -1852,17 +1855,18 @@ _ccm_isolation_run() {
   done
   (( $# )) && shift
   local home zdotdir tmp
-  home=$(mktemp -d "$work/$label.home.XXXXXX")
-  zdotdir=$(mktemp -d "$work/$label.zdotdir.XXXXXX")
-  tmp=$(mktemp -d "$work/$label.tmp.XXXXXX")
+  home=$(mktemp -d "$work/$label.home.XXXXXX") || return 1
+  zdotdir=$(mktemp -d "$work/$label.zdotdir.XXXXXX") || return 1
+  tmp=$(mktemp -d "$work/$label.tmp.XXXXXX") || return 1
   for root in $roots; do
-    before+=("$(_ccm_isolation_state "$root")")
+    after=$(_ccm_isolation_state "$root") || return 1
+    before+=("$after")
   done
   out="$work/$label.out"
   env -i PATH="$ORIGINAL_PATH" LANG=C.UTF-8 \
     HOME="$home" ZDOTDIR="$zdotdir" TMPDIR="$tmp" TMPPREFIX="$tmp/zsh" XDG_STATE_HOME="$tmp/state" \
     CCMORPH_TEST_SHARD=0/1 CCMORPH_TEST_JOBS=1 CCMORPH_TEST_FILTER="$test" \
-    "$@" zsh "$SCRIPT_DIR/ccmorph_test.zsh" > "$out" 2>&1
+    "$@" zsh -f "$SCRIPT_DIR/ccmorph_test.zsh" > "$out" 2>&1
   local -i rc=$?
   if (( rc != 0 )); then
     print -u2 -- "the '$label' child exited $rc:"
@@ -1879,7 +1883,8 @@ _ccm_isolation_run() {
     print -u2 -- "$(<"$out")"
     return 1
   fi
-  if [[ "$(grep -cxF -- 'All 1 tests passed' "$out")" != 1 ]]; then
+  if [[ "$(grep -cxF -- 'All 1 tests passed' "$out")" != 1 ||
+        "$(tail -n 1 -- "$out")" != 'All 1 tests passed' ]]; then
     print -u2 -- "the '$label' child did not end on 'All 1 tests passed':"
     print -u2 -- "$(<"$out")"
     return 1
@@ -1887,7 +1892,7 @@ _ccm_isolation_run() {
   local -i i
   for (( i = 1; i <= $#roots; i++ )); do
     root="$roots[$i]"
-    after="$(_ccm_isolation_state "$root")"
+    after=$(_ccm_isolation_state "$root") || return 1
     [[ "${before[$i]}" == "$after" ]] || {
       print -u2 -- "the '$label' child changed the synthetic operator root $root"
       print -u2 -- "before: ${before[$i]}"
@@ -1911,20 +1916,20 @@ test_profile_write_isolation_from_runner_state() {
   local canary=test_profile_write_isolation_canary
   local unscoped=test_a_route_scoped_probe_beats_the_endpoint_declaration
   local work xdg state pstate pdirs sxdg sstate sdirm sdirp rc=0
-  work=$(mktemp -d)
+  work=$(mktemp -d) || return 1
   _ccm_test_homes+=("$work")
 
   # No overrides: the fixture's scratch HOME is its state root.
   _ccm_isolation_run "$work" none "$canary" -- || rc=1
 
   # XDG_CONFIG_HOME alone: the state root is $XDG_CONFIG_HOME/ccmorph.
-  xdg=$(_ccm_isolation_root "$work" xdg)
-  mkdir -p "$xdg/ccmorph"
-  print -r -- 'sentinel:xdg:do-not-touch' > "$xdg/ccmorph/operator.conf"
+  xdg=$(_ccm_isolation_root "$work" xdg) || return 1
+  mkdir -p "$xdg/ccmorph" || return 1
+  print -r -- 'sentinel:xdg:do-not-touch' > "$xdg/ccmorph/operator.conf" || return 1
   _ccm_isolation_run "$work" xdg "$canary" "$xdg" -- "XDG_CONFIG_HOME=$xdg" || rc=1
 
   # CCMORPH_STATE_DIR alone.
-  state=$(_ccm_isolation_root "$work" state)
+  state=$(_ccm_isolation_root "$work" state) || return 1
   _ccm_isolation_run "$work" state "$canary" "$state" -- "CCMORPH_STATE_DIR=$state" || rc=1
 
   # The private launcher handoff, its two roots independently redirected: a
@@ -1932,21 +1937,21 @@ test_profile_write_isolation_from_runner_state() {
   # fail on both halves of the write. The roots sit under a directory with a
   # space in its name, so a joined root list would watch the wrong paths.
   local spaced="$work/operator roots"
-  mkdir -p "$spaced"
-  pstate=$(_ccm_isolation_root "$spaced" pstate)
-  pdirs=$(_ccm_isolation_root "$spaced" pdirs)
+  mkdir -p "$spaced" || return 1
+  pstate=$(_ccm_isolation_root "$spaced" pstate) || return 1
+  pdirs=$(_ccm_isolation_root "$spaced" pdirs) || return 1
   _ccm_isolation_run "$work" private "$canary" "$pstate" "$pdirs" -- \
     "_CCMORPH_DIR=$pstate" "_CCMORPH_PROFILE_DIRS=$pdirs" || rc=1
 
   # The historical unscoped fixture, with every hostile root set at once: it
   # builds its conf after setup_home, so the same checks prove the scrub does
   # not break an intentional fixture.
-  sxdg=$(_ccm_isolation_root "$work" sxdg)
-  mkdir -p "$sxdg/ccmorph"
-  print -r -- 'sentinel:sxdg:do-not-touch' > "$sxdg/ccmorph/operator.conf"
-  sstate=$(_ccm_isolation_root "$work" sstate)
-  sdirm=$(_ccm_isolation_root "$work" sdirm)
-  sdirp=$(_ccm_isolation_root "$work" sdirp)
+  sxdg=$(_ccm_isolation_root "$work" sxdg) || return 1
+  mkdir -p "$sxdg/ccmorph" || return 1
+  print -r -- 'sentinel:sxdg:do-not-touch' > "$sxdg/ccmorph/operator.conf" || return 1
+  sstate=$(_ccm_isolation_root "$work" sstate) || return 1
+  sdirm=$(_ccm_isolation_root "$work" sdirm) || return 1
+  sdirp=$(_ccm_isolation_root "$work" sdirp) || return 1
   _ccm_isolation_run "$work" unscoped "$unscoped" "$sxdg" "$sstate" "$sdirm" "$sdirp" -- \
     "XDG_CONFIG_HOME=$sxdg" "CCMORPH_STATE_DIR=$sstate" \
     "_CCMORPH_DIR=$sdirm" "_CCMORPH_PROFILE_DIRS=$sdirp" || rc=1
