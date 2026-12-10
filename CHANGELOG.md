@@ -7,6 +7,19 @@
 
 ## Unreleased
 
+## v0.5.53 — 2026-12-10
+
+### Added
+
+- `agyadapter` supports the full Anthropic Messages API surface for Claude Code over `agy`: client tool calling (`tools`, `tool_choice` `auto`/`any`/`tool`/`none`, single & parallel `tool_use`, multi-turn `tool_result` with `tool_use_id` and `is_error`, streaming holdback so partial markup never leaks into `text_delta`, per-server stable delimiter tag preserving prompt-prefix caching), `/v1/messages/count_tokens`, `stop_sequences`, `--effort` forwarding for bare models, `output_config.format` `json_schema`, `cache_read_input_tokens` accounting, Anthropic HTTP error mapping (`429`/`401`/`400`/`529`/`502`), 32 MiB request limit, isolated `--tmp/work` working directory, and 5m singleflight TTL `/v1/models` caching (#1300).
+- `ccmorph router enable <profile>` and `ccmorph router disable <profile>` toggle per-profile routing in `router.json` (#1295).
+- Full `agy` CLI, probe, doctor, add/login, router, and Remote Control parity: `ccmorph add` and `ccmorph login` verify `agy` sign-in directly via `agy models`; `ccmorph doctor` reports `agy` bridge health; `ccmorph models` and `ccmorph inspect` support `provider` profiles; `ccmorph probe agy` skips the 5s remote list timeout cap for local bridges; `context`/`--resume`/`hop` recognize models served by `agy`; `ccmorph router` discovers provider models from probed misses and quota pools; `ccmorph get --json` emits conf-only `tiers_route`, and `ccmorph-rc` / `ccmorph-rc-hosts` accept `--tier ALIAS=MODEL` overrides (#1301).
+
+### Fixed
+
+- `agyadapter` runs `agy` with `--settings '{"toolPermission":"strict"}'` so a user's `always-proceed` setting cannot silently execute `agy`'s built-in tools behind Claude Code, and appends a compact client-tool bridge reminder footer after the conversation so long system prompts keep tools such as `Agent` and `StructuredOutput` active (#1307).
+- Remote Control provider routes pin `route_env` tiers on the edge proxy and `ccmorph-rc-hosts` without leaking inherited shell `ANTHROPIC_DEFAULT_*_MODEL` variables (#1294).
+
 ## v0.5.52 — 2026-12-09
 
 ### Fixed
