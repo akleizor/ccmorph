@@ -140,23 +140,25 @@ jobs:
       - name: build ccmorph-core and precompiled Go test binaries
         run: |
           mkdir -p "$RUNNER_TEMP/gotest"
+          make shim
           d=$(mktemp -d); trap 'rm -rf "$d"' EXIT
-          ( make shim >"$d/shim.log" 2>&1; printf '%s\n' "$?" >"$d/shim.rc" ) & p1=$!
           ( go test -c ./util -o "$RUNNER_TEMP/gotest/util.test" >"$d/util.log" 2>&1; printf '%s\n' "$?" >"$d/util.rc" ) & p2=$!
           ( go test -c ./cli -o "$RUNNER_TEMP/gotest/cli.test" >"$d/cli.log" 2>&1; printf '%s\n' "$?" >"$d/cli.rc" ) & p3=$!
-          wait "$p1" || :; wait "$p2" || :; wait "$p3" || :
-          cat "$d/shim.log" "$d/util.log" "$d/cli.log"
-          [ "$(cat "$d/shim.rc")" = 0 ] && [ "$(cat "$d/util.rc")" = 0 ] && [ "$(cat "$d/cli.rc")" = 0 ]
+          wait "$p2" || :; wait "$p3" || :
+          cat "$d/util.log" "$d/cli.log"
+          [ "$(cat "$d/util.rc")" = 0 ] && [ "$(cat "$d/cli.rc")" = 0 ]
       - uses: actions/upload-artifact@v4
         with:
           name: ccmorph-core-ubuntu-24.04
           path: libexec/ccmorph-core
           retention-days: 1
+          compression-level: 0
       - uses: actions/upload-artifact@v4
         with:
           name: ccmorph-gotest-ubuntu-24.04
           path: ${{ runner.temp }}/gotest
           retention-days: 1
+          compression-level: 0
 
   build-core-macos:
     name: build-core (macos-latest)
