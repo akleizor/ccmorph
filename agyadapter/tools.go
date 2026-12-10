@@ -360,9 +360,10 @@ func (c *headerCursor) readString() (string, toolHeaderStatus) {
 
 // matchToolStreamHeader inspects the bytes immediately following <toolTag> to
 // recognize the standard `{"name":"<tool>","input":{` prefix so streamTurn can
-// emit content_block_start and stream input_json_delta live as agy writes large
-// tool arguments. Any other valid shape (e.g. "input" before "name" or omitted
-// "input") returns toolHeaderMismatch and falls back to parseToolResponse.
+// hold a large tool's arguments until they parse complete and then stream them
+// as input_json_delta. Any other valid shape (e.g. "input" before "name" or
+// omitted "input") returns toolHeaderMismatch and falls back to
+// parseToolResponse.
 func matchToolStreamHeader(s string) (name string, inputStart int, st toolHeaderStatus) {
 	c := headerCursor{s: s}
 	if st = c.expect('{'); st != toolHeaderMatched {

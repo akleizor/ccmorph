@@ -502,3 +502,183 @@ func TestBuildMessagesPromptAppendsToolFooter(t *testing.T) {
 		}
 	}
 }
+
+// TestScoutReproDoneMidToolInputEmitsBrokenToolUse guards the streaming
+// contract the non-streaming parser keeps: malformed calls stay as text.
+func TestScoutReproDoneMidToolInputEmitsBrokenToolUse(t *testing.T) {
+	const tag = "ccmorph_tool_call_aaaaaaaaaa"
+	prefix := `<` + tag + `>{"name":"Bash","input":`
+	for _, c := range []struct {
+		name   string
+		chunks []string
+	}{
+		{"truncated", []string{"run " + prefix + `{"command":"ls -la`}},
+		{"truncated without prose", []string{prefix + `{"command":"ls -la`}},
+		{"balanced missing value", []string{prefix + `{"command":}`}},
+		{"balanced trailing comma across chunks", []string{prefix + `{"args":[1,`, `]}}` + `</` + tag + `>`}},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			rec := httptest.NewRecorder()
+			s := newStreamTurn(rec, "msg_1", "model-x", tag, map[string]bool{"Bash": true}, nil, false)
+			for _, chunk := range c.chunks {
+				s.delta(chunk)
+			}
+			full := strings.Join(c.chunks, "")
+			s.done(Result{Response: full})
+			sse := rec.Body.String()
+			if strings.Contains(sse, `"type":"tool_use"`) || !strings.Contains(sse, `"stop_reason":"end_turn"`) {
+				t.Fatalf("REGRESSION: invalid tool input did not end as prose:\n%s", sse)
+			}
+			if got := sseText(sse); got != full {
+				t.Fatalf("malformed tool call text = %q, want %q", got, full)
+			}
+		})
+	}
+}
+
+// sseText joins every text_delta an event stream carried, so a test can read
+// the prose a client would show independently of block boundaries and order.
+func sseText(sse string) string {
+	var text strings.Builder
+	for _, chunk := range strings.Split(sse, "\n\n") {
+		for _, line := range strings.Split(chunk, "\n") {
+			data, ok := strings.CutPrefix(line, "data: ")
+			if !ok {
+				continue
+			}
+			var ev struct {
+				Delta struct {
+					Type string `json:"type"`
+					Text string `json:"text"`
+				} `json:"delta"`
+			}
+			if json.Unmarshal([]byte(data), &ev) == nil && ev.Delta.Type == "text_delta" {
+				text.WriteString(ev.Delta.Text)
+			}
+		}
+	}
+	return text.String()
+}
+
+// TestStreamTurnDoneToolModeEndStates drives a turn into every toolMode and
+// checks what done() leaves the client: a mode whose tail the switch forgets
+// either drops text or reports a tool call the turn never finished. The loop
+// is bounded by toolModeCount, not by a hand-written list, so a state added
+// without extending done()'s switch fails here immediately.
+func TestStreamTurnDoneToolModeEndStates(t *testing.T) {
+	const tag = "ccmorph_tool_call_eeeeeeeeee"
+	openTag := "<" + tag + ">"
+	allowed := map[string]bool{"Bash": true}
+	const why = "fix: extend done()'s toolMode switch / guard before opening the tool block"
+
+	type endState struct {
+		name  string
+		drive func(*streamTurn)
+		check func(t *testing.T, sse string)
+	}
+	cases := map[int]endState{
+		toolModeProse: {
+			name:  "prose",
+			drive: func(s *streamTurn) { s.delta("plain answer") },
+			check: func(t *testing.T, sse string) {
+				if got := sseText(sse); got != "plain answer" {
+					t.Fatalf("toolMode prose: end-of-turn text = %q, want %q; %s", got, "plain answer", why)
+				}
+				if !strings.Contains(sse, `"stop_reason":"end_turn"`) {
+					t.Fatalf("toolMode prose: stop_reason is not end_turn; %s", why)
+				}
+			},
+		},
+		toolModeHeader: {
+			name:  "header",
+			drive: func(s *streamTurn) { s.delta("lead " + openTag + `{"name":"Bash"`) },
+			check: func(t *testing.T, sse string) {
+				if strings.Contains(sse, `"type":"tool_use"`) {
+					t.Fatalf("toolMode header: an incomplete call header became a tool_use; %s", why)
+				}
+				if !strings.Contains(sseText(sse), openTag+`{"name":"Bash"`) {
+					t.Fatalf("toolMode header: raw tag text was not kept; %s", why)
+				}
+			},
+		},
+		toolModeInput: {
+			name:  "input",
+			drive: func(s *streamTurn) { s.delta("run " + openTag + `{"name":"Bash","input":{"command":"ls -la`) },
+			check: func(t *testing.T, sse string) {
+				if strings.Contains(sse, `"type":"tool_use"`) || strings.Contains(sse, `"stop_reason":"tool_use"`) {
+					t.Fatalf("toolMode input: truncated arguments were reported as a complete tool_use; %s", why)
+				}
+				if !strings.Contains(sseText(sse), openTag+`{"name":"Bash","input":{"command":"ls -la`) {
+					t.Fatalf("toolMode input: truncated call was not kept as text; %s", why)
+				}
+			},
+		},
+		toolModeTrailer: {
+			name:  "trailer",
+			drive: func(s *streamTurn) { s.delta(openTag + `{"name":"Bash","input":{"command":"ls"}}after the call`) },
+			check: func(t *testing.T, sse string) {
+				if !strings.Contains(sse, `"type":"tool_use"`) {
+					t.Fatalf("toolMode trailer: the complete call itself stopped streaming; %s", why)
+				}
+				if !strings.Contains(sseText(sse), "after the call") {
+					t.Fatalf("toolMode trailer: buffered text after the call was dropped; %s", why)
+				}
+			},
+		},
+		toolModeFallback: {
+			name:  "fallback",
+			drive: func(s *streamTurn) { s.delta(openTag + "not json") },
+			check: func(t *testing.T, sse string) {
+				if strings.Contains(sse, `"type":"tool_use"`) {
+					t.Fatalf("toolMode fallback: an unparseable payload became a tool_use; %s", why)
+				}
+				if !strings.Contains(sseText(sse), openTag+"not json") {
+					t.Fatalf("toolMode fallback: raw tag text was not kept; %s", why)
+				}
+			},
+		},
+	}
+	for mode := 0; mode < toolModeCount; mode++ {
+		c, ok := cases[mode]
+		if !ok {
+			t.Fatalf("toolMode(%d): a tool mode has no end state here, so done() may end its turn silently; %s", mode, why)
+		}
+		t.Run(c.name, func(t *testing.T) {
+			rec := httptest.NewRecorder()
+			s := newStreamTurn(rec, "msg_1", "model-x", tag, allowed, nil, false)
+			c.drive(s)
+			if s.toolMode != mode {
+				t.Fatalf("toolMode %s: drive left the turn in state %d, not %d; %s", c.name, s.toolMode, mode, why)
+			}
+			s.done(Result{Response: ""})
+			c.check(t, rec.Body.String())
+		})
+	}
+
+	const whitespace = " \t\r\n"
+	for _, c := range []struct {
+		name, suffix, want string
+		mode               int
+	}{
+		{"trailer_whitespace", whitespace, whitespace, toolModeTrailer},
+		{"closed_tag_whitespace", "}</" + tag + ">" + whitespace, "", toolModeProse},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			rec := httptest.NewRecorder()
+			s := newStreamTurn(rec, "msg_1", "model-x", tag, allowed, nil, false)
+			s.delta(openTag + `{"name":"Bash","input":{}`)
+			s.delta(c.suffix)
+			if s.toolMode != c.mode {
+				t.Fatalf("toolMode %s: drive left the turn in state %d, not %d; %s", c.name, s.toolMode, c.mode, why)
+			}
+			s.done(Result{})
+			sse := rec.Body.String()
+			if !strings.Contains(sse, `"type":"tool_use"`) || !strings.Contains(sse, `"stop_reason":"tool_use"`) {
+				t.Fatalf("complete call did not stream as tool_use:\n%s", sse)
+			}
+			if got := sseText(sse); got != c.want {
+				t.Fatalf("toolMode %s: buffered text = %q, want %q; %s", c.name, got, c.want, why)
+			}
+		})
+	}
+}
