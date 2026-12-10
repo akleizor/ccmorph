@@ -7,6 +7,12 @@
 
 ## Unreleased
 
+## v0.5.57 — 2026-12-10
+
+### Fixed
+
+- `agyadapter` intercepts synthetic upstream warning banners (`⚠ ...`) that `agy acp` emits as a single `agent_message_chunk` followed by a zero-usage `end_turn` (such as Gemini quota exhaustion) before HTTP 200 SSE headers flush, returning the matching Anthropic error status (e.g. HTTP 429 `rate_limit_error`) instead of HTTP 200 while leaving real model replies starting with `⚠` unchanged (#1323).
+
 ## v0.5.56 — 2026-12-10
 
 ### Added
