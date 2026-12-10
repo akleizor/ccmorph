@@ -210,13 +210,14 @@ const (
 
 // acpSession records the last conversation state held inside an acpWorker's
 // active ACP session so a follow-up request whose message list strictly extends
-// the recorded prefix (same model, cwd, schema, and system+tools instructions)
-// can reuse the same sessionId and send only the delta turns — preserving agy's
-// native signed thinking blocks and upstream prompt cache across tool loops.
+// the recorded prefix (same model, cwd, schema, effort, and system+tools
+// instructions) can reuse the same sessionId and send only the delta turns —
+// preserving agy's native signed thinking blocks and upstream prompt cache
+// across tool loops. Effort joins the fingerprint so a request at a different
+// thought level never reuses a session set to another one.
 type acpSession struct {
 	sessionID   string
 	fingerprint [32]byte
-	effort      string
 	msgHashes   [][32]byte
 }
 
@@ -242,7 +243,7 @@ type acpTurnInput struct {
 
 func acpSessionFingerprint(opts agyOpts, sys string) [32]byte {
 	h := sha256.New()
-	for _, part := range []string{opts.model, cwdOrDot(opts.workDir), opts.jsonSchema, sys} {
+	for _, part := range []string{opts.model, cwdOrDot(opts.workDir), opts.jsonSchema, opts.effort, sys} {
 		h.Write([]byte(part))
 		h.Write([]byte{0})
 	}
@@ -631,13 +632,7 @@ func (w *acpWorker) runTurn(
 		}
 	}
 
-	if sessionID != "" {
-		if opts.effort != w.session.effort {
-			if err := w.setEffort(ctx, sessionID, opts.effort); err != nil {
-				return Result{}, false, err
-			}
-		}
-	} else {
+	if sessionID == "" {
 		w.session = nil
 		if w.readyCWD == cwd {
 			sessionID = w.readySessionID
@@ -885,7 +880,6 @@ func (p *acpPool) run(
 					w.session = &acpSession{
 						sessionID:   res.ConversationID,
 						fingerprint: in.fingerprint,
-						effort:      in.opts.effort,
 						msgHashes:   append(in.msgHashes[:len(in.msgHashes):len(in.msgHashes)], assistantHash),
 					}
 				}

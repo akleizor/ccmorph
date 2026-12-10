@@ -668,3 +668,177 @@ done`
 		t.Fatalf("Turn 3 did not reset to fresh sid-2 with full prompt: %s", promptLines[2])
 	}
 }
+
+// TestACPReuseNeverCarriesAClearedEffort pins that any effort transition on an
+// otherwise-identical prefix never sends a bare delta prompt to a session agy
+// still holds at the previous turn's thought level: between turn 1's and turn
+// 2's prompts the fake-agy log must show a fresh session/new (effort joins the
+// session fingerprint, so a cleared or changed effort cannot prefix-match a
+// held session) or an explicit session/set_config_option at the new level.
+func TestACPReuseNeverCarriesAClearedEffort(t *testing.T) {
+	for _, tc := range []struct {
+		name        string
+		turn1Effort string // "" omits output_config: agy's default thought level
+		turn2Effort string
+	}{
+		{"cleared", "high", ""},
+		{"changed", "high", "low"},
+		{"clearedToHigh", "", "high"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			logPath := filepath.Join(dir, "acp.jsonl")
+			t.Setenv("STATEFUL_LOG", logPath)
+
+			s := &Server{WorkDir: t.TempDir()}
+			tag := s.toolTag()
+			toolCallChunk, _ := json.Marshal(map[string]any{
+				"jsonrpc": "2.0",
+				"method":  "session/update",
+				"params": map[string]any{
+					"sessionId": "sid-1",
+					"update": map[string]any{
+						"sessionUpdate": "agent_message_chunk",
+						"content": map[string]any{
+							"type": "text",
+							"text": fmt.Sprintf(`<%s>{"name":"Read","input":{"path":"/etc/hosts"}}</%s>`, tag, tag),
+						},
+					},
+				},
+			})
+			finalChunk, _ := json.Marshal(map[string]any{
+				"jsonrpc": "2.0",
+				"method":  "session/update",
+				"params": map[string]any{
+					"sessionId": "sid-1",
+					"update": map[string]any{
+						"sessionUpdate": "agent_message_chunk",
+						"content": map[string]any{
+							"type": "text",
+							"text": "localhost found",
+						},
+					},
+				},
+			})
+			script := `sess_n=0
+turn_n=0
+while IFS= read -r line; do
+  printf '%s\n' "$line" >> "$STATEFUL_LOG"
+  id=$(printf '%s\n' "$line" | sed -n 's/.*"id":\([0-9][0-9]*\).*/\1/p')
+  case "$line" in
+    *'"method":"initialize"'*)
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"protocolVersion":1}}\n' "$id"
+      ;;
+    *'"method":"session/new"'*)
+      sess_n=$((sess_n + 1))
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"sessionId":"sid-%s"}}\n' "$id" "$sess_n"
+      ;;
+    *'"method":"session/set_model"'*|*'"method":"session/set_config_option"'*)
+      printf '{"jsonrpc":"2.0","id":%s,"result":{}}\n' "$id"
+      ;;
+    *'"method":"session/prompt"'*)
+      turn_n=$((turn_n + 1))
+      if [ "$turn_n" -eq 1 ]; then
+        printf '%s\n' '` + strings.ReplaceAll(string(toolCallChunk), "'", `'\''`) + `'
+      else
+        printf '%s\n' '` + strings.ReplaceAll(string(finalChunk), "'", `'\''`) + `'
+      fi
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"stopReason":"end_turn","usage":{"inputTokens":10,"outputTokens":5}}}\n' "$id"
+      ;;
+  esac
+done`
+			s.Agy = fakeAgy(t, script)
+			t.Cleanup(s.Close)
+
+			effortCfg := func(effort string) string {
+				if effort == "" {
+					return ""
+				}
+				return fmt.Sprintf(`"output_config":{"effort":%q},`, effort)
+			}
+			toolsJSON := `[{"name":"Read","description":"Read file","input_schema":{"type":"object","properties":{"path":{"type":"string"}}}}]`
+
+			// Turn 1: a streamed tool_use loop on the requested thought level.
+			turn1Body := fmt.Sprintf(`{"model":"claude-opus-5-5",%s"system":"UNIQUE_SYS_MARKER","tools":%s,"stream":true,"messages":[{"role":"user","content":"UNIQUE_CE_U1"}]}`, effortCfg(tc.turn1Effort), toolsJSON)
+			rec1 := httptest.NewRecorder()
+			s.Handler().ServeHTTP(rec1, httptest.NewRequest(http.MethodPost, "/v1/messages", strings.NewReader(turn1Body)))
+			if rec1.Code != http.StatusOK {
+				t.Fatalf("turn 1 status=%d: %s", rec1.Code, rec1.Body.String())
+			}
+			var toolID string
+			for _, line := range strings.Split(rec1.Body.String(), "\n") {
+				raw, ok := strings.CutPrefix(line, "data: ")
+				if !ok {
+					continue
+				}
+				var ev struct {
+					Type         string `json:"type"`
+					ContentBlock struct {
+						Type string `json:"type"`
+						ID   string `json:"id"`
+					} `json:"content_block"`
+				}
+				if json.Unmarshal([]byte(raw), &ev) == nil && ev.Type == "content_block_start" && ev.ContentBlock.Type == "tool_use" {
+					toolID = ev.ContentBlock.ID
+					break
+				}
+			}
+			if toolID == "" {
+				t.Fatalf("turn 1 emitted no tool_use block:\n%s", rec1.Body.String())
+			}
+
+			// Turn 2: exact continuation on the same prefix, effort transitioned.
+			turn2Body := fmt.Sprintf(`{
+		"model":"claude-opus-5-5",
+		%s"system":"UNIQUE_SYS_MARKER",
+		"tools":%s,
+		"stream":true,
+		"messages":[
+			{"role":"user","content":"UNIQUE_CE_U1"},
+			{"role":"assistant","content":[
+				{"type":"thinking","thinking":"internal","signature":"agy-thought"},
+				{"type":"tool_use","id":%q,"name":"Read","input":{"path":"/etc/hosts"}}
+			]},
+			{"role":"user","content":[
+				{"type":"tool_result","tool_use_id":%q,"content":"127.0.0.1 localhost"}
+			]}
+		]
+	}`, effortCfg(tc.turn2Effort), toolsJSON, toolID, toolID)
+			rec2 := httptest.NewRecorder()
+			s.Handler().ServeHTTP(rec2, httptest.NewRequest(http.MethodPost, "/v1/messages", strings.NewReader(turn2Body)))
+			if rec2.Code != http.StatusOK || !strings.Contains(rec2.Body.String(), "localhost found") {
+				t.Fatalf("turn 2 status=%d: %s", rec2.Code, rec2.Body.String())
+			}
+
+			rawLog, err := os.ReadFile(logPath)
+			if err != nil {
+				t.Fatal(err)
+			}
+			var sessionNews, setConfigs int
+			promptsSeen := 0
+			freshSetupBetween := false
+			for _, line := range strings.Split(strings.TrimSpace(string(rawLog)), "\n") {
+				isPrompt := strings.Contains(line, `"method":"session/prompt"`)
+				if isPrompt {
+					promptsSeen++
+				}
+				if strings.Contains(line, `"method":"session/new"`) {
+					sessionNews++
+				}
+				if strings.Contains(line, `"method":"session/set_config_option"`) {
+					setConfigs++
+				}
+				if promptsSeen == 1 && !isPrompt &&
+					(strings.Contains(line, `"method":"session/new"`) || strings.Contains(line, `"method":"session/set_config_option"`)) {
+					freshSetupBetween = true
+				}
+			}
+			if promptsSeen != 2 {
+				t.Fatalf("session/prompt count = %d, want 2:\n%s", promptsSeen, rawLog)
+			}
+			if !freshSetupBetween {
+				t.Fatalf("turn 2 at effort %q ran on the held ACP session still at effort %q: no session/new or session/set_config_option between turn 1's and turn 2's prompts (sessionNews=%d setConfigs=%d):\n%s", tc.turn2Effort, tc.turn1Effort, sessionNews, setConfigs, rawLog)
+			}
+		})
+	}
+}
