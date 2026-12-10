@@ -491,6 +491,51 @@ def test_docs_claim_guard_checks_generic_update_ref_issue_1050(tmp_path, monkeyp
         doc.write_text(original, encoding="utf-8")
 
 
+# Both documents describe a missing `claude` as install.sh handles it: it points
+# at Claude Code's setup page and stops, never at a package-manager install
+# command. The claim is read, not its wording: a reworded per-OS command
+# promise must fail as surely as the sentences this guard replaced, and the
+# optional `fzf` offer through the package manager stays legal.
+STALE_CLAUDE_INSTALL = re.compile(
+    r"names? the command to install a missing `?claude`?"
+    r"|names? the command for the package manager", re.I)
+# The list the guide's Required paragraph carried. Any of these beside claude
+# is the per-OS install promise in another spelling; the optional fzf row,
+# which legitimately offers the package manager, is outside that paragraph.
+PKG_MANAGER_NAMES = re.compile(r"\b(?:brew|apt-get|dnf|apk|pacman|zypper)\b", re.I)
+CLAUDE_SETUP_PAGE = re.compile(
+    r"setup page|docs\.anthropic\.com/en/docs/claude-code/setup", re.I)
+
+
+def test_docs_describe_the_installers_missing_claude_behavior_issue_1332():
+    """#1332: both documents described an installer that names a package-manager
+    install command for a missing `claude`; install.sh refuses without it, links
+    to Claude Code's setup page and stops. The docs must describe that
+    behaviour, and the guide must not list the package managers beside it."""
+    requirements = _flatten(
+        (ROOT / "README.md").read_text(encoding="utf-8").split("## Requirements", 1)[1]
+        .split("## Install", 1)[0])
+    assert not STALE_CLAUDE_INSTALL.search(requirements), (
+        "README.md's Requirements still promises a package-manager command for "
+        f"a missing claude: {requirements}")
+    assert CLAUDE_SETUP_PAGE.search(requirements), (
+        "README.md's Requirements no longer says the installer points a reader "
+        "with no claude at Claude Code's setup page")
+
+    required = _flatten(
+        GUIDE.read_text(encoding="utf-8").split("**Required:**", 1)[1]
+        .split("**Optional**", 1)[0])
+    assert not STALE_CLAUDE_INSTALL.search(required), (
+        "docs/guide.md's Required paragraph still promises a package-manager "
+        f"command for a missing claude: {required}")
+    assert not PKG_MANAGER_NAMES.search(required), (
+        "docs/guide.md's Required paragraph still lists a package manager "
+        f"beside claude: {required}")
+    assert CLAUDE_SETUP_PAGE.search(required), (
+        "docs/guide.md's Required paragraph no longer says the installer points "
+        "a reader with no claude at Claude Code's setup page")
+
+
 def test_shipped_templates_use_generic_names_issue_1218():
     """#1218: the installed profile.conf.example — the file `ccmorph help
     config` points newcomers to as the template listing every allowed key —

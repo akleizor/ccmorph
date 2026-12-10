@@ -41,9 +41,9 @@ ccmorph run  ------+--> personal   API key             -->  Anthropic API
 
 - The `claude` CLI. `ccmorph` itself is one Go binary, and `install.sh` is plain
   POSIX sh: no zsh is needed to install or run ccmorph (zsh is only what
-  completes the command, see below). The installer names the command to install
-  a missing `claude` for your package manager, and stops. `python3` 3.8 or newer
-  is needed only by the optional Remote Control add-on.
+  completes the command, see below). If `claude` is missing, the installer
+  points to Claude Code's setup page and stops. `python3` 3.8 or newer is needed
+  only by the optional Remote Control add-on.
 - A release ships `ccmorph-core` prebuilt for macOS and Linux (arm64, amd64).
   Installing from a clone needs Go to build it (`make shim`).
 - Optional: `cliproxyapi` for non-Anthropic endpoints and for `provider` profiles
