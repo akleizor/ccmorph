@@ -49,6 +49,7 @@ typeset -gA _unit_cost=(
   footer     4   # 13
   selfupdate_a 9 # 14.1..14.2c
   selfupdate_b 8 # 14.3..14.7
+  args       4   # 15: --help/-h and unknown flags/arguments
 )
 _own() {  # true when this process runs the unit; records it for the parent's check
   (( ${+_unit_cost[$1]} )) || { print -u2 -- "FAIL: unit '$1' is not in _unit_cost"; exit 1 }
@@ -87,7 +88,7 @@ if [[ -z "${CCMORPH_INSTALL_SHARD:-}" ]] && (( ${CCMORPH_INSTALL_JOBS:-$_jobs_de
     _load[$_best]=$(( ${_load[$_best]:-0} + _unit_cost[$_u] ))
     _deal[$_best]="${_deal[$_best]:-}$_u "
   done
-  _run=$(mktemp -d /tmp/ccmorph-install-shard.XXXXXX)
+  _run=$(mktemp -d "${TMPDIR:-/tmp}/ccmorph-install-shard.XXXXXX")
   trap 'rm -rf "$_run"' EXIT
   for (( _s = 0; _s < _jobs; _s++ )); do
     CCMORPH_INSTALL_SHARD="$_s" CCMORPH_INSTALL_RUN_DIR="$_run" \
@@ -115,7 +116,9 @@ if [[ -z "${CCMORPH_INSTALL_SHARD:-}" ]] && (( ${CCMORPH_INSTALL_JOBS:-$_jobs_de
 fi
 typeset -ga _mine=(${=CCMORPH_INSTALL_UNITS:-})
 
-TMP=$(mktemp -d /tmp/ccmorph-install-test.XXXXXX)
+# TMPDIR honors the scratch area the host provides; the fallback keeps /tmp
+# where there is none. /tmp itself is not always writable.
+TMP=$(mktemp -d "${TMPDIR:-/tmp}/ccmorph-install-test.XXXXXX")
 trap 'rm -rf "$TMP"' EXIT
 
 passed=0; failed=0
@@ -2757,6 +2760,275 @@ for verb in update uninstall; do
     && ok "$verb --help: shows its help and runs nothing" || { fail "$verb --help: rc=$rc"; cat "$d/out" "$d/err" }
 done
 [[ -x "$d/home/.local/bin/ccmorph" ]] && ok "help: asking for help removed nothing" || fail "help: uninstall --help removed the command"
+fi
+
+# --- 15. argument parsing: --help/-h and unknown flags/arguments -------------
+if _own args; then
+# The installer once matched only --remote/--uninstall against $1 and had no
+# default branch, so `install.sh --help` — like any other leftover word — fell
+# through into a REAL install, or on a machine that already had ccmorph into an
+# update-in-place that overwrote the live runtime. The parser must answer
+# --help/-h from this file alone, before the remote block and before anything
+# is written, and refuse any unknown option or positional with exit 2 once the
+# whole argv has been read.
+zsh_bin=$(command -v zsh)
+args_run() {  # $1 = case dir, rest = installer argv; stdout/stderr apart, rc printed
+  local d="$1"; shift
+  rm -f "$d/curl.argv"
+  env -i HOME="$d/home" ZDOTDIR="$d/home" PATH="$d/bin:/usr/bin:/bin" \
+    SHELL=/bin/zsh sh "$REPO/install.sh" "$@" >"$d/out" 2>"$d/err" </dev/null
+  print -r -- $?
+}
+args_home_empty() {  # true when nothing at all sits under the case's scratch home
+  [[ -z "$(print -rl -- "$1"/home/*(N) "$1"/home/.[a-z]*(N))" ]]
+}
+args_seal() {  # $1 = case dir: a sentinel in a file an update rewrites, a profile, the command's link
+  local d="$1"
+  print -r -- 'SENTINEL-1330' > "$d/home/.config/ccmorph/share/model-catalogue.json"
+  print -r -- 'type=apikey' > "$d/home/.config/ccmorph/work.conf"
+  cp "$d/home/.config/ccmorph/share/model-catalogue.json" "$d/sentinel.before"
+  cp "$d/home/.config/ccmorph/work.conf" "$d/work.before"
+  readlink -- "$d/home/.local/bin/ccmorph" > "$d/link.before"
+}
+args_intact() {  # true while the sealed bytes and the command's link are exactly as sealed
+  local d="$1"
+  cmp -s "$d/sentinel.before" "$d/home/.config/ccmorph/share/model-catalogue.json" \
+    && cmp -s "$d/work.before" "$d/home/.config/ccmorph/work.conf" \
+    && [[ -x "$d/home/.local/bin/ccmorph" ]] \
+    && [[ "$(readlink -- "$d/home/.local/bin/ccmorph" 2>/dev/null)" == "$(<"$d/link.before")" ]]
+}
+
+# 15.1 --help and -h on a fresh home: a usage screen naming the flags the
+# installer really takes — and nothing it does not take, no CCMORPH_REF promise
+# — exit 0, nothing created. With no claude anywhere on PATH: asking is not
+# installing, so the dependency check must not gate the answer.
+d=$(fresh_env args_fresh)
+rm "$d/bin/claude"
+for flag in --help -h; do
+  rc=$(args_run "$d" "$flag")
+  if grep -qF 'Usage: install.sh' "$d/out" && grep -qF -- '--uninstall' "$d/out" \
+    && grep -qF -- '--remote' "$d/out" && grep -qF -- '--help' "$d/out" \
+    && ! grep -qE -- '--version|--migrate|--ensure-config|CCMORPH_REF' "$d/out"; then usage_ok=1; else usage_ok=0; fi
+  (( rc == 0 )) && (( usage_ok == 1 )) && [[ ! -s "$d/err" ]] && args_home_empty "$d" \
+    && ok "args $flag: fresh home gets the usage screen, nothing installed, no claude needed" \
+    || { fail "args $flag: rc=$rc usage_ok=$usage_ok"; cat "$d/out" "$d/err"; }
+done
+# A checkout with no ccmorph-core built beside the installer answers too:
+# asking is not installing, so the binary the install would copy is none of
+# the help path's business.
+d=$(fresh_env args_nocore)
+mkdir -p "$d/src"
+(cd "$REPO" && tar --exclude=./.git --exclude=./.claude --exclude=./dist --exclude='./libexec/ccmorph-core*' -cf - .) | tar -xf - -C "$d/src"
+env -i HOME="$d/home" ZDOTDIR="$d/home" PATH="$d/bin:/usr/bin:/bin" SHELL=/bin/zsh \
+  sh "$d/src/install.sh" --help >"$d/out" 2>"$d/err" </dev/null; rc=$?
+(( rc == 0 )) && grep -qF 'Usage: install.sh' "$d/out" && [[ ! -s "$d/err" ]] \
+  && args_home_empty "$d" \
+  && ok "args nocore --help: a checkout without a built core still prints usage and exits 0" \
+  || { fail "args nocore --help: rc=$rc"; cat "$d/out" "$d/err"; }
+
+# 15.2 on an installed home --help must not BE the update-in-place that
+# overwrote a live runtime: no banner, and every sealed byte — a managed
+# runtime file, a profile, the command's link — identical. --uninstall --help
+# asks, it does not remove. The same sealed home answers 15.4's unknown words.
+d_installed=$(fresh_env args_installed)
+run_installer "$d_installed"; rc=$?
+(( rc == 0 )) || { fail "args setup: the install for the args unit rc=$rc"; cat "$d_installed/out"; }
+args_seal "$d_installed"
+for words in '--help' '-h' '--uninstall --help'; do
+  rc=$(args_run "$d_installed" ${(z)words})
+  (( rc == 0 )) && grep -qF 'Usage: install.sh' "$d_installed/out" \
+    && ! grep -qE 'Re-running|Installed infrastructure' "$d_installed/out" \
+    && [[ ! -s "$d_installed/err" ]] && args_intact "$d_installed" \
+    && ok "args installed '$words': usage, no install or uninstall ran, everything byte-identical" \
+    || { fail "args installed '$words': rc=$rc"; cat "$d_installed/out" "$d_installed/err"; }
+done
+
+# 15.3 unknown words on a fresh home: exit 2 naming the word and pointing at
+# --help, stdout empty, HOME empty. --version, --migrate and --ensure-config
+# are ccmorph-core flags, not install.sh flags: here they are unknown options.
+d=$(fresh_env args_unknown)
+for word kind_want in \
+  --foo           option \
+  -x              option \
+  --version       option \
+  --migrate       option \
+  --ensure-config option \
+  --              option \
+  -               option \
+  foo             argument \
+  ''              argument; do
+  rc=$(args_run "$d" "$word")
+  (( rc == 2 )) && grep -qF "install.sh: unknown $kind_want '$word'" "$d/err" \
+    && grep -qF "Run 'install.sh --help' for usage." "$d/err" \
+    && [[ ! -s "$d/out" ]] && args_home_empty "$d" \
+    && ok "args unknown '$word': exit 2, named as an unknown $kind_want, nothing written" \
+    || { fail "args unknown '$word': rc=$rc (want 2, unknown $kind_want)"; cat "$d/out" "$d/err"; }
+done
+# The whole argv is read before anything is acted on: a help word rides along
+# with an unknown one does not buy it a pass.
+for words in '--help --foo' '--foo --help'; do
+  rc=$(args_run "$d" ${(z)words})
+  (( rc == 2 )) && grep -qF "install.sh: unknown option '--foo'" "$d/err" \
+    && [[ ! -s "$d/out" ]] && args_home_empty "$d" \
+    && ok "args mixed '$words': exit 2, the unknown word is named, nothing written" \
+    || { fail "args mixed '$words': rc=$rc"; cat "$d/out" "$d/err"; }
+done
+
+# 15.4 unknown words on an installed home: neither a reinstall nor an
+# uninstall — the live install stays byte-identical, the command stays linked.
+for words err_want in \
+  '--foo'             "install.sh: unknown option '--foo'" \
+  '--uninstall --foo' "install.sh: unknown option '--foo'" \
+  '--uninstall extra' "install.sh: unknown argument 'extra'"; do
+  rc=$(args_run "$d_installed" ${(z)words})
+  (( rc == 2 )) && grep -qF "$err_want" "$d_installed/err" \
+    && grep -qF "Run 'install.sh --help' for usage." "$d_installed/err" \
+    && [[ ! -s "$d_installed/out" ]] && args_intact "$d_installed" \
+    && ok "args installed '$words': exit 2, named, the live install untouched" \
+    || { fail "args installed '$words': rc=$rc"; cat "$d_installed/out" "$d_installed/err"; }
+done
+
+# 15.5 the parser sits BEFORE the remote block: an unrecognised word must not
+# download a tarball, and --help must not either. Three standalone shapes: the
+# one-liner's `sh -c "$(...)"` form, a lone copy with no libexec beside it,
+# and --remote from inside a tree.
+d=$(remote_env args_standalone "$TMP/src.tar.gz")
+mkdir -p "$d/standalone"; cp "$REPO/install.sh" "$d/standalone/install.sh"
+args_remote_run() {  # $1 = case dir, $2 = shape (shc|copy|remote), rest = installer argv; rc printed
+  local d="$1" kind="$2"; shift 2
+  rm -f "$d/curl.argv"
+  case "$kind" in
+    shc) env -i HOME="$d/home" ZDOTDIR="$d/home" PATH="$d/bin:/usr/bin:/bin" TMPDIR="$d/tmp" \
+      SHELL=/bin/zsh sh -c "$(cat "$REPO/install.sh")" sh "$@" >"$d/out" 2>"$d/err" </dev/null ;;
+    copy) env -i HOME="$d/home" ZDOTDIR="$d/home" PATH="$d/bin:/usr/bin:/bin" TMPDIR="$d/tmp" \
+      SHELL=/bin/zsh sh "$d/standalone/install.sh" "$@" >"$d/out" 2>"$d/err" </dev/null ;;
+    remote) env -i HOME="$d/home" ZDOTDIR="$d/home" PATH="$d/bin:/usr/bin:/bin" TMPDIR="$d/tmp" \
+      SHELL=/bin/zsh sh "$REPO/install.sh" --remote "$@" >"$d/out" 2>"$d/err" </dev/null ;;
+  esac
+  print -r -- $?
+}
+for kind in shc copy remote; do
+  for flag in --help -h; do
+    rc=$(args_remote_run "$d" "$kind" "$flag")
+    (( rc == 0 )) && grep -qF 'Usage: install.sh' "$d/out" && [[ ! -e "$d/curl.argv" ]] \
+      && [[ ! -s "$d/err" ]] && args_home_empty "$d" \
+      && ok "args standalone $kind $flag: usage, curl never called, nothing written" \
+      || { fail "args standalone $kind $flag: rc=$rc"; cat "$d/out" "$d/err"; }
+  done
+  rc=$(args_remote_run "$d" "$kind" --foo)
+  (( rc == 2 )) && grep -qF "install.sh: unknown option '--foo'" "$d/err" && [[ ! -e "$d/curl.argv" ]] \
+    && [[ ! -s "$d/out" ]] && args_home_empty "$d" \
+    && ok "args standalone $kind --foo: exit 2 before any download, nothing written" \
+    || { fail "args standalone $kind --foo: rc=$rc"; cat "$d/out" "$d/err"; }
+done
+# --remote does not license an unknown word after it either.
+rc=$(args_remote_run "$d" remote foo)
+(( rc == 2 )) && grep -qF "install.sh: unknown argument 'foo'" "$d/err" && [[ ! -e "$d/curl.argv" ]] \
+  && [[ ! -s "$d/out" ]] && args_home_empty "$d" \
+  && ok "args standalone remote foo: exit 2 before any download, nothing written" \
+  || { fail "args standalone remote foo: rc=$rc"; cat "$d/out" "$d/err"; }
+
+# The remote handoff still uninstalls: `--remote --uninstall` downloads and
+# hands the DOWNLOADED installer either --uninstall or no argument at all — the
+# only forms an older downloaded installer, one that read $1 alone, can act on.
+d=$(remote_env args_remote_uninstall "$TMP/src.tar.gz")
+run_installer "$d"; rc=$?
+(( rc == 0 )) || { fail "args remote uninstall setup: the install rc=$rc"; cat "$d/out"; }
+print -r -- 'type=apikey' > "$d/home/.config/ccmorph/work.conf"
+cp "$d/home/.config/ccmorph/work.conf" "$d/work.before"
+rc=$(args_remote_run "$d" remote --uninstall)
+(( rc == 0 )) && grep -qxF "$url_release" "$d/curl.argv" \
+  && [[ ! -e "$d/home/.local/bin/ccmorph" ]] \
+  && cmp -s "$d/work.before" "$d/home/.config/ccmorph/work.conf" \
+  && ok "args --remote --uninstall: downloaded, removed the command, kept the profile" \
+  || { fail "args --remote --uninstall: rc=$rc"; cat "$d/out" "$d/err"; }
+
+# 15.6 the parser also runs under the hostile .zshenv options the options unit
+# guards: it sits in the same pre-`set -eu` region, and zsh — the one shell
+# that reads .zshenv at all — must reach the same usage exit. Without this the
+# parser could grow a bashism or a brace group unnoticed.
+for opt_case opt_line in \
+  ignorebraces 'setopt ignorebraces' \
+  bareglobqual 'unsetopt bareglobqual' \
+  nounset 'setopt nounset' \
+  every 'setopt ignorebraces extendedglob ksharrays noglob shwordsplit globdots nullglob; unsetopt bareglobqual'; do
+  d=$(fresh_env "args_opt_$opt_case")
+  print -r -- "$opt_line" > "$d/home/.zshenv"
+  rm "$d/bin/claude"
+  rm -f "$d/curl.argv"
+  env -i HOME="$d/home" ZDOTDIR="$d/home" PATH="$d/bin:/usr/bin:/bin" SHELL=/bin/zsh \
+    "$zsh_bin" "$REPO/install.sh" --help >"$d/out" 2>"$d/err" </dev/null; rc=$?
+  (( rc == 0 )) && grep -qF 'Usage: install.sh' "$d/out" && [[ ! -s "$d/err" ]] \
+    && [[ -z "$(find "$d/home" -mindepth 1 ! -name .zshenv)" ]] \
+    && ok "args options $opt_case: --help prints usage and writes nothing under a hostile .zshenv" \
+    || { fail "args options $opt_case: rc=$rc"; cat "$d/out" "$d/err"; }
+done
+
+# 15.7 the platform guard must not swallow the argument answer: asking for
+# flags or passing a typo is not an install or uninstall, so under a Git Bash /
+# MSYS / Cygwin uname --help/-h still print usage (rc 0) and unknown words
+# still exit 2 with the argument error, while a real install or --uninstall
+# still exits 1 with the WSL note.
+for plat in MINGW64_NT-10.0 MSYS_NT-10.0 CYGWIN_NT-10.0; do
+  d=$(remote_env "args_win_${plat%%_*}" "$TMP/src.tar.gz")
+  printf '#!/bin/sh\necho %s\n' "$plat" > "$d/bin/uname"
+  chmod +x "$d/bin/uname"
+  for flag in --help -h; do
+    rm -f "$d/curl.argv"
+    env -i HOME="$d/home" ZDOTDIR="$d/home" PATH="$d/bin:/usr/bin:/bin" TMPDIR="$d/tmp" \
+      SHELL=/bin/zsh sh "$REPO/install.sh" "$flag" >"$d/out" 2>"$d/err" </dev/null; rc=$?
+    (( rc == 0 )) && grep -qF 'Usage: install.sh' "$d/out" && [[ ! -s "$d/err" ]] \
+      && [[ ! -e "$d/curl.argv" ]] && args_home_empty "$d" \
+      && ok "args $plat $flag: usage on stdout, rc 0, no download or writes" \
+      || { fail "args $plat $flag: rc=$rc (want 0)"; cat "$d/out" "$d/err"; }
+  done
+  for word kind_want in --foo option foo argument; do
+    rm -f "$d/curl.argv"
+    env -i HOME="$d/home" ZDOTDIR="$d/home" PATH="$d/bin:/usr/bin:/bin" TMPDIR="$d/tmp" \
+      SHELL=/bin/zsh sh "$REPO/install.sh" "$word" >"$d/out" 2>"$d/err" </dev/null; rc=$?
+    (( rc == 2 )) && grep -qF "install.sh: unknown $kind_want '$word'" "$d/err" \
+      && grep -qF "Run 'install.sh --help' for usage." "$d/err" \
+      && [[ ! -s "$d/out" ]] && [[ ! -e "$d/curl.argv" ]] && args_home_empty "$d" \
+      && ok "args $plat '$word': exit 2 naming unknown $kind_want, no download or writes" \
+      || { fail "args $plat '$word': rc=$rc (want 2)"; cat "$d/out" "$d/err"; }
+  done
+  for op in '' --uninstall; do
+    rm -f "$d/curl.argv"
+    if [[ -n "$op" ]]; then
+      env -i HOME="$d/home" ZDOTDIR="$d/home" PATH="$d/bin:/usr/bin:/bin" TMPDIR="$d/tmp" \
+        SHELL=/bin/zsh sh "$REPO/install.sh" "$op" >"$d/out" 2>"$d/err" </dev/null; rc=$?
+    else
+      env -i HOME="$d/home" ZDOTDIR="$d/home" PATH="$d/bin:/usr/bin:/bin" TMPDIR="$d/tmp" \
+        SHELL=/bin/zsh sh "$REPO/install.sh" >"$d/out" 2>"$d/err" </dev/null; rc=$?
+    fi
+    (( rc == 1 )) && grep -qF 'WSL' "$d/err" && [[ ! -e "$d/curl.argv" ]] && args_home_empty "$d" \
+      && ok "args $plat '${op:-no-arg}': platform guard still exits 1 with WSL note" \
+      || { fail "args $plat '${op:-no-arg}': rc=$rc (want 1 with WSL)"; cat "$d/out" "$d/err"; }
+  done
+done
+# Sourced form with a shell-function uname override (no PATH stub needed):
+d=$(remote_env args_win_sourced "$TMP/src.tar.gz")
+for flag in --help -h; do
+  rm -f "$d/curl.argv"
+  ( cd "$REPO" && env -i HOME="$d/home" PATH="$d/bin:/usr/bin:/bin" TMPDIR="$d/tmp" \
+    /bin/sh -c 'uname() { printf "%s\n" MINGW64_NT-10.0; }; . ./install.sh' install.sh "$flag" \
+    >"$d/out" 2>"$d/err" </dev/null ); rc=$?
+  (( rc == 0 )) && grep -qF 'Usage: install.sh' "$d/out" && [[ ! -s "$d/err" ]] \
+    && [[ ! -e "$d/curl.argv" ]] && args_home_empty "$d" \
+    && ok "args sourced MINGW64 $flag: usage on stdout, rc 0, no download or writes" \
+    || { fail "args sourced MINGW64 $flag: rc=$rc (want 0)"; cat "$d/out" "$d/err"; }
+done
+for word kind_want in --foo option foo argument; do
+  rm -f "$d/curl.argv"
+  ( cd "$REPO" && env -i HOME="$d/home" PATH="$d/bin:/usr/bin:/bin" TMPDIR="$d/tmp" \
+    /bin/sh -c 'uname() { printf "%s\n" MINGW64_NT-10.0; }; . ./install.sh' install.sh "$word" \
+    >"$d/out" 2>"$d/err" </dev/null ); rc=$?
+  (( rc == 2 )) && grep -qF "install.sh: unknown $kind_want '$word'" "$d/err" \
+    && grep -qF "Run 'install.sh --help' for usage." "$d/err" \
+    && [[ ! -s "$d/out" ]] && [[ ! -e "$d/curl.argv" ]] && args_home_empty "$d" \
+    && ok "args sourced MINGW64 '$word': exit 2 naming unknown $kind_want, no download or writes" \
+    || { fail "args sourced MINGW64 '$word': rc=$rc (want 2)"; cat "$d/out" "$d/err"; }
+done
 fi
 
 # A shard reports its counts to the parent, which prints the one summary; a

@@ -9,6 +9,7 @@
 # Run:  ./install.sh          (from a clone/download of the ccmorph repo)
 # Idempotent: re-running updates files in place.
 # Uninstall: ./install.sh --uninstall
+# Help:   ./install.sh --help
 #
 # This installer does NOT edit your shell. ccmorph is one executable; the only
 # requirement is that its directory be on your PATH, which this script checks and
@@ -19,9 +20,67 @@
 # completion file ships under share/zsh for the zsh a user may run; nothing
 # below reads or runs it.
 
+# Arguments are read here, once, before the platform guard and before anything
+# is downloaded, written or removed: asking what the flags are is not an
+# install, so a Git Bash user who types --help gets the usage screen rather
+# than only the WSL note, and a typo is refused here too. --help/-h answer from
+# this file alone, and a word the installer does not take is refused rather
+# than falling through into a real install — or, on a machine that already has
+# ccmorph, an update-in-place that overwrites the live runtime and
+# ~/.local/bin/ccmorph behind the user's back. The whole argv is read before
+# any of it acts, so `--uninstall --foo` uninstalls nothing.
+# Strictly POSIX and before `set -eu`: this must survive the one-liner's shell,
+# and the brace-less, glob-less shape is what keeps a hostile .zshenv from
+# reshaping it. --version, --migrate and --ensure-config are NOT flags of this
+# script — they belong to ccmorph-core — so here they are unknown options,
+# which is the truth.
+_ccm_help=0
+_ccm_remote=0
+_ccm_uninstall=0
+while [ $# -gt 0 ]; do
+  case "$1" in
+    -h|--help)
+      _ccm_help=1 ;;
+    --remote)
+      _ccm_remote=1 ;;
+    --uninstall)
+      _ccm_uninstall=1 ;;
+    -*)
+      printf "install.sh: unknown option '%s'\n" "$1" >&2
+      printf "Run 'install.sh --help' for usage.\n" >&2
+      exit 2 ;;
+    *)
+      printf "install.sh: unknown argument '%s'\n" "$1" >&2
+      printf "Run 'install.sh --help' for usage.\n" >&2
+      exit 2 ;;
+  esac
+  shift
+done
+if [ "$_ccm_help" = 1 ]; then
+  # printf, not cat: a builtin answers even with an empty PATH, and only the
+  # flags this script actually takes are listed — never a CCMORPH_REF promise,
+  # because a ref archive carries no ccmorph-core binary.
+  printf '%s\n' \
+    'Usage: install.sh [OPTIONS]' \
+    '' \
+    'Install or update ccmorph in ~/.config/ccmorph and link ~/.local/bin/ccmorph.' \
+    'Profiles, credentials, and shell startup files are never overwritten.' \
+    '' \
+    'Options:' \
+    '  --uninstall   Remove ~/.local/bin/ccmorph and list kept user data' \
+    '  --remote      Download and install the latest release tarball' \
+    '  -h, --help    Show this help and exit' \
+    '' \
+    'Environment:' \
+    '  XDG_CONFIG_HOME      Base config directory (default: ~/.config)' \
+    '  CCMORPH_STATE_DIR    Override where profiles and state live (--uninstall)' \
+    '  CCMORPH_INSTALL_URL  Override the tarball URL in remote mode'
+  exit 0
+fi
+
 # Windows shells (Git Bash, MSYS, Cygwin) are not a supported platform: name
-# the platform and the way forward first, before the download and before
-# anything is written.
+# the platform and the way forward, before the download and before anything
+# is written.
 case "$(uname -s 2>/dev/null)" in
   MINGW*|MSYS*|CYGWIN*)
     echo "ccmorph runs on macOS and Linux, including WSL. On Windows, open a WSL shell and run this again there." >&2
@@ -40,8 +99,7 @@ case "$0" in
   */install.sh|install.sh)
     [ -r "$0" ] && [ -d "$(dirname "$0")/libexec" ] && _ccm_local=1 ;;
 esac
-if [ "$_ccm_local" = 0 ] || [ "${1:-}" = "--remote" ]; then
-  [ "${1:-}" = "--remote" ] && shift
+if [ "$_ccm_local" = 0 ] || [ "$_ccm_remote" = 1 ]; then
   # The default is the latest RELEASE tarball, not main: main moves with every
   # merge, and a one-liner pointed at it hands a brand-new user code no release
   # has vetted. GitHub resolves releases/latest itself, so nothing here has to
@@ -78,7 +136,7 @@ if [ "$_ccm_local" = 0 ] || [ "${1:-}" = "--remote" ]; then
   # Only an install needs it: `--uninstall` places nothing, so a standalone
   # install.sh --uninstall still hands a coreless tag archive to its own
   # installer, which removes the command without a core.
-  if [ "${1:-}" != "--uninstall" ]; then
+  if [ "$_ccm_uninstall" != 1 ]; then
     _ccm_os="$(uname -s | tr '[:upper:]' '[:lower:]')"
     _ccm_arch="$(uname -m)"
     case "$_ccm_arch" in
@@ -92,7 +150,16 @@ if [ "$_ccm_local" = 0 ] || [ "${1:-}" = "--remote" ]; then
     [ "$_ccm_core" = 1 ] || _ccm_fail "No ccmorph-core binary for ${_ccm_os}-${_ccm_arch} in the download: $_ccm_url — nothing was changed; install a release, which ships the binary for your platform."
   fi
   echo "ccmorph: installing from $_ccm_url"
-  sh "${_ccm_src}install.sh" "$@"
+  # The parser consumed every argument above. All the downloaded installer
+  # needs to know is whether this run is an uninstall, so forward exactly
+  # that: --uninstall, or no argument at all. An older downloaded installer
+  # (v0.5.44 read $1 alone) can act on either form; anything else it would
+  # misread.
+  if [ "$_ccm_uninstall" = 1 ]; then
+    sh "${_ccm_src}install.sh" --uninstall
+  else
+    sh "${_ccm_src}install.sh"
+  fi
   _ccm_rc=$?
   rm -rf "$_ccm_tmp"
   exit $_ccm_rc
@@ -324,7 +391,7 @@ _nl_case() {       # $1 = a string → true when it holds a newline
 # the usage receipts, and on macOS the keychain items the confs point at — so it
 # is NAMED, with the command that removes it, rather than deleted here or left
 # for them to discover later (#810).
-if [ "${1:-}" = "--uninstall" ]; then
+if [ "$_ccm_uninstall" = 1 ]; then
   # The state root the RUNTIME uses, derived exactly as the core derives
   # it: CCMORPH_STATE_DIR, else XDG_CONFIG_HOME/ccmorph, else ~/.config/ccmorph.
   # On a host that sets the override, the profiles, credentials and session
