@@ -170,8 +170,8 @@ func (l *launcher) getSet(verb string, args []string) int {
 			// The tier map a launch serves, through resolveTier, so a caller that
 			// pins tiers (the Remote Control supervisor) reads them here rather
 			// than keeping a second copy that drifts. tiers_route carries only the
-			// profile's own env.ANTHROPIC_DEFAULT_*_MODEL declarations (no
-			// settings.json fallback), matching _route_env for provider edges.
+			// profile's own conf-declared tier env values (no settings.json
+			// fallback), matching _route_env for provider edges.
 			tiers := map[string]string{}
 			tiersRoute := map[string]string{}
 			for _, tier := range modelid.TierWords {

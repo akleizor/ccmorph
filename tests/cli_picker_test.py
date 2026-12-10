@@ -2404,7 +2404,7 @@ class PickerTTYTest(unittest.TestCase):
         (self.state / 'provider.conf').write_text('type=provider\nprovider=mockprov\n')
         self.spec('Profile=CANCEL')
         for verb, offered, excluded in [
-            ('models', ('gateway',), ('subscription', 'token', 'provider')),
+            ('models', ('gateway', 'provider'), ('subscription', 'token')),
             ('cred', ('gateway', 'token'), ('subscription', 'provider')),
             ('login', ('gateway', 'subscription', 'provider'), ('token',)),
         ]:
