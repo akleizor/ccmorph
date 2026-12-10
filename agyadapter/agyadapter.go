@@ -398,8 +398,9 @@ func (s *Server) messages(w http.ResponseWriter, r *http.Request) {
 	id := "msg_" + randHex(12)
 	if req.Stream {
 		// One event stream written as agy produces the answer: thinking streams
-		// live via thinking_delta, prose streams live, and standard tool calls
-		// stream input_json_delta live as arguments are written.
+		// live via thinking_delta, prose streams live, and a standard tool call
+		// streams input_json_delta as soon as its arguments parse, never as a
+		// truncated tool_use when the turn is cut off mid-argument.
 		turn := newStreamTurn(w, id, req.Model, tag, allowed, req.StopSequences, emitThinking)
 		res, err := runTurn(turn.thought, turn.delta)
 		if err != nil {
@@ -959,15 +960,22 @@ const (
 	toolModeInput
 	toolModeTrailer
 	toolModeFallback
+
+	// toolModeCount is one past the last state, not a state itself. It must
+	// stay last: done() must handle every value below it, and the end-state
+	// test walks them all so a new state cannot silently drop a turn's tail.
+	toolModeCount
 )
 
 // streamTurn writes one Anthropic event stream as agy produces the turn. Its
 // headers go out with the first emitted block, so a turn that fails before
 // writing anything still answers as a normal JSON error with the right status.
 // Thinking chunks stream via thinking_delta, prose streams via text_delta, and
-// standard `{"name":"...","input":{...}}` tool calls stream input_json_delta
-// live as agy writes arguments while any non-standard shape falls back cleanly
-// to parseToolResponse at turn end.
+// standard `{"name":"...","input":{...}}` tool calls hold their arguments until
+// the JSON object closes, then stream input_json_delta, so a turn cut off
+// mid-argument keeps the raw tag as text instead of closing a truncated
+// tool_use. Any non-standard shape falls back cleanly to parseToolResponse at
+// turn end.
 type streamTurn struct {
 	w            http.ResponseWriter
 	flush        http.Flusher
@@ -993,11 +1001,14 @@ type streamTurn struct {
 	pending    strings.Builder
 	postToolWS strings.Builder
 
-	toolMode  int
-	toolBuf   strings.Builder
-	jsonDepth int
-	jsonInStr bool
-	jsonEsc   bool
+	toolMode   int
+	toolBuf    strings.Builder
+	toolName   string
+	toolHeader string
+	toolChunks []string
+	jsonDepth  int
+	jsonInStr  bool
+	jsonEsc    bool
 }
 
 func newStreamTurn(w http.ResponseWriter, id, model, tag string, allowed map[string]bool, stops []string, emitThinking bool) *streamTurn {
@@ -1107,6 +1118,10 @@ func (s *streamTurn) emitText(text string) {
 			s.postToolWS.Reset()
 		}
 	}
+	s.emitTextDelta(text)
+}
+
+func (s *streamTurn) emitTextDelta(text string) {
 	s.openTextBlock()
 	s.send("content_block_delta", map[string]any{"type": "content_block_delta", "index": s.blockIdx,
 		"delta": map[string]any{"type": "text_delta", "text": text}})
@@ -1172,8 +1187,10 @@ func (s *streamTurn) advanceToolHeader() {
 			return
 		}
 		rest := buf[inputStart:]
+		s.toolName = name
+		s.toolHeader = buf[:inputStart]
+		s.toolChunks = nil
 		s.toolBuf.Reset()
-		s.openToolBlock(newToolUseID(), name)
 		s.toolMode = toolModeInput
 		s.jsonDepth = 0
 		s.jsonInStr = false
@@ -1182,6 +1199,8 @@ func (s *streamTurn) advanceToolHeader() {
 	}
 }
 
+// advanceToolInput holds the argument chunks until it can validate the complete
+// JSON object. Malformed or truncated arguments must not open a tool_use block.
 func (s *streamTurn) advanceToolInput(chunk string) {
 	if chunk == "" {
 		return
@@ -1189,12 +1208,27 @@ func (s *streamTurn) advanceToolInput(chunk string) {
 	endIdx, depth, inStr, esc := scanJSONObjectChunk(chunk, s.jsonDepth, s.jsonInStr, s.jsonEsc)
 	s.jsonDepth, s.jsonInStr, s.jsonEsc = depth, inStr, esc
 	if endIdx < 0 {
-		s.emitToolInputDelta(chunk)
+		s.toolChunks = append(s.toolChunks, chunk)
 		return
 	}
-	s.emitToolInputDelta(chunk[:endIdx+1])
+	s.toolChunks = append(s.toolChunks, chunk[:endIdx+1])
+	input := strings.Join(s.toolChunks, "")
+	if !json.Valid([]byte(input)) {
+		s.enterFallback(s.toolHeader + input + chunk[endIdx+1:])
+		s.toolName = ""
+		s.toolHeader = ""
+		s.toolChunks = nil
+		return
+	}
+	s.openToolBlock(newToolUseID(), s.toolName)
+	for _, held := range s.toolChunks {
+		s.emitToolInputDelta(held)
+	}
 	s.closeBlock()
 	s.toolMode = toolModeTrailer
+	s.toolName = ""
+	s.toolHeader = ""
+	s.toolChunks = nil
 	s.toolBuf.Reset()
 	s.toolBuf.WriteString(chunk[endIdx+1:])
 	s.advanceToolTrailer()
@@ -1294,6 +1328,18 @@ func (s *streamTurn) done(res Result) {
 			rem = s.pending.String() + s.toolBuf.String()
 		case toolModeProse:
 			rem = s.pending.String()
+		case toolModeInput:
+			// The call's arguments never closed, so no tool block was opened:
+			// keep the raw tag as text, as the non-streaming parser keeps an
+			// unclosed tag verbatim.
+			rem = s.pending.String() + s.openTag + s.toolHeader + strings.Join(s.toolChunks, "")
+		case toolModeTrailer:
+			// The arguments closed but the close tag never arrived: keep the
+			// text buffered after the call instead of dropping it.
+			rem = s.pending.String() + s.toolBuf.String()
+		default:
+			s.fail(fmt.Errorf("turn ended in unknown tool mode %d", s.toolMode))
+			return
 		}
 	}
 
@@ -1321,6 +1367,10 @@ func (s *streamTurn) done(res Result) {
 			stopReason = "tool_use"
 			if strings.TrimSpace(rem) != "" {
 				s.emitText(rem)
+			} else if s.toolMode == toolModeTrailer && rem != "" {
+				// With no close tag, this is buffered trailer text, not
+				// padding after a closed tool tag.
+				s.emitTextDelta(rem)
 			}
 		} else {
 			if s.matchedStop != "" {
