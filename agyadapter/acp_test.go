@@ -11,41 +11,48 @@ import (
 )
 
 // fakeACPAgy writes a stub `agy` script that speaks ACP JSON-RPC on `agy acp --stdio`,
-// records every incoming JSON-RPC request to $AGY_ACP_LOG, injects a server-initiated
-// session/request_permission request (to verify the adapter cancels it), streams two
-// agent_message_chunk updates, and returns usage.
+// records argv and every incoming JSON-RPC request to $AGY_ACP_LOG, injects a
+// server-initiated session/request_permission request (to verify the adapter
+// cancels it), streams thought + text chunks, and returns usage.
 func fakeACPAgy(t *testing.T) (agy, logPath string) {
 	t.Helper()
-	logPath = filepath.Join(t.TempDir(), "acp.jsonl")
+	dir := t.TempDir()
+	logPath = filepath.Join(dir, "acp.jsonl")
 	t.Setenv("AGY_ACP_LOG", logPath)
+	t.Setenv("AGY_ACP_ARGV", filepath.Join(dir, "argv.log"))
+	t.Setenv("AGY_ACP_STARTS", filepath.Join(dir, "starts.log"))
 	script := `if [ "$1" != "acp" ]; then
   echo "unexpected non-acp invocation: $*" >&2
   exit 2
 fi
+printf '%s\n' "$$" >> "$AGY_ACP_STARTS"
+printf '%s\n' "$*" >> "$AGY_ACP_ARGV"
+pending_prompt_id=""
 while IFS= read -r line; do
   printf '%s\n' "$line" >> "$AGY_ACP_LOG"
+  id=$(printf '%s\n' "$line" | sed -n 's/.*"id":\([0-9][0-9]*\).*/\1/p')
   case "$line" in
     *'"method":"initialize"'*)
-      printf '%s\n' '{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":1}}'
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"protocolVersion":1}}\n' "$id"
       ;;
     *'"method":"session/new"'*)
-      printf '%s\n' '{"jsonrpc":"2.0","id":2,"result":{"sessionId":"sid-acp-1"}}'
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"sessionId":"sid-acp-%s"}}\n' "$id" "$id"
       ;;
-    *'"method":"session/set_model"'*)
-      printf '%s\n' '{"jsonrpc":"2.0","id":3,"result":{}}'
-      ;;
-    *'"method":"session/set_config_option"'*)
-      printf '%s\n' '{"jsonrpc":"2.0","id":4,"result":{}}'
+    *'"method":"session/set_model"'*|*'"method":"session/set_config_option"'*)
+      printf '{"jsonrpc":"2.0","id":%s,"result":{}}\n' "$id"
       ;;
     *'"method":"session/prompt"'*)
-      # Ask the client for permission to run a built-in tool; the adapter must cancel it.
-      printf '%s\n' '{"jsonrpc":"2.0","id":99,"method":"session/request_permission","params":{"tool":"run_command"}}'
+      pending_prompt_id="$id"
+      # Ask the client for permission to run a built-in tool; the adapter must select reject_once.
+      printf '%s\n' '{"jsonrpc":"2.0","id":99,"method":"session/request_permission","params":{"tool":"run_command","options":[{"optionId":"allow","kind":"allow_once"},{"optionId":"deny","kind":"reject_once"}]}}'
       ;;
     *'"id":99'*)
-      # Once permission denial arrives, stream the answer and finish the prompt.
-      printf '%s\n' '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"sid-acp-1","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"Red "}}}}'
-      printf '%s\n' '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"sid-acp-1","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"swatch"}}}}'
-      printf '%s\n' '{"jsonrpc":"2.0","id":5,"result":{"stopReason":"end_turn","usage":{"inputTokens":120,"outputTokens":5,"cachedReadTokens":80}}}'
+      # Once permission denial arrives, stream thought + answer and finish the prompt.
+      printf '%s\n' '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"sid-acp","update":{"sessionUpdate":"agent_thought_chunk","content":{"type":"text","text":"Checking "}}}}'
+      printf '%s\n' '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"sid-acp","update":{"sessionUpdate":"agent_thought_chunk","content":{"type":"text","text":"pixels."}}}}'
+      printf '%s\n' '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"sid-acp","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"Red "}}}}'
+      printf '%s\n' '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"sid-acp","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"swatch"}}}}'
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"stopReason":"end_turn","usage":{"inputTokens":120,"outputTokens":5,"cachedReadTokens":80,"cachedWriteTokens":40,"thoughtTokens":12}}}\n' "$pending_prompt_id"
       ;;
   esac
 done`
@@ -54,7 +61,9 @@ done`
 
 func TestMultimodalImageAndPDFRouteThroughACP(t *testing.T) {
 	agy, logPath := fakeACPAgy(t)
-	s := &Server{Agy: agy, WorkDir: t.TempDir()}
+	workDir := t.TempDir()
+	s := &Server{Agy: agy, WorkDir: workDir}
+	t.Cleanup(s.Close)
 
 	// Include a bare model + effort, a top-level base64 PNG, and a nested base64
 	// PDF inside a tool_result (the exact shape Claude Code's Read tool sends for
@@ -105,7 +114,7 @@ func TestMultimodalImageAndPDFRouteThroughACP(t *testing.T) {
 		`"type":"resource"`,
 		`"mimeType":"application/pdf"`,
 		`"blob":"JVBERi0xLjQ="`,
-		`"outcome":"cancelled"`,
+		`"optionId":"deny"`,
 	} {
 		if !strings.Contains(logText, want) {
 			t.Fatalf("ACP log missing %q:\n%s", want, logText)
@@ -126,5 +135,136 @@ func TestCountTokensCountsMultimodalAttachments(t *testing.T) {
 	}
 	if err := json.Unmarshal(rec.Body.Bytes(), &out); err != nil || out.InputTokens < 1000 {
 		t.Fatalf("count_tokens for image = %s, want >= 1000", rec.Body.String())
+	}
+}
+
+func TestVisibleThinkingAndWarmACPPool(t *testing.T) {
+	agy, logPath := fakeACPAgy(t)
+	workDir := t.TempDir()
+	s := &Server{Agy: agy, WorkDir: workDir}
+	t.Cleanup(s.Close)
+
+	// 1. Streaming turn emits thinking_delta + signature_delta before text_delta,
+	//    plus cache_creation_input_tokens from ACP cachedWriteTokens.
+	rec := httptest.NewRecorder()
+	s.Handler().ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/v1/messages",
+		strings.NewReader(`{"model":"claude-sonnet-5-5","stream":true,"messages":[{"role":"user","content":"first"}]}`)))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("stream status %d: %s", rec.Code, rec.Body.String())
+	}
+	sse := rec.Body.String()
+	for _, want := range []string{
+		`"type":"thinking"`,
+		`"thinking":"Checking "`,
+		`"thinking":"pixels."`,
+		`"type":"thinking_delta"`,
+		`"signature":"agy-thought"`,
+		`"type":"signature_delta"`,
+		`"text":"Red "`,
+		`"type":"text_delta"`,
+		`"cache_creation_input_tokens":40`,
+	} {
+		if !strings.Contains(sse, want) {
+			t.Fatalf("SSE missing %q:\n%s", want, sse)
+		}
+	}
+	if strings.Index(sse, `"thinking_delta"`) > strings.Index(sse, `"text_delta"`) {
+		t.Fatalf("thinking_delta must precede text_delta:\n%s", sse)
+	}
+
+	// 2. Second turn reuses the warm ACP worker (1 spawn, 2 session/new calls)
+	//    and returns non-streaming thinking + text blocks.
+	rec2 := httptest.NewRecorder()
+	s.Handler().ServeHTTP(rec2, httptest.NewRequest(http.MethodPost, "/v1/messages",
+		strings.NewReader(`{"model":"claude-sonnet-5-5","messages":[{"role":"user","content":"second"}]}`)))
+	if rec2.Code != http.StatusOK {
+		t.Fatalf("non-stream status %d: %s", rec2.Code, rec2.Body.String())
+	}
+	var msg struct {
+		Content []struct {
+			Type      string `json:"type"`
+			Thinking  string `json:"thinking"`
+			Signature string `json:"signature"`
+			Text      string `json:"text"`
+		} `json:"content"`
+		Usage struct {
+			CacheCreation int `json:"cache_creation_input_tokens"`
+		} `json:"usage"`
+	}
+	if err := json.Unmarshal(rec2.Body.Bytes(), &msg); err != nil {
+		t.Fatal(err)
+	}
+	if len(msg.Content) != 2 || msg.Content[0].Type != "thinking" || msg.Content[0].Thinking != "Checking pixels." || msg.Content[0].Signature != "agy-thought" || msg.Content[1].Type != "text" || msg.Content[1].Text != "Red swatch" {
+		t.Fatalf("non-stream content = %+v", msg.Content)
+	}
+	if msg.Usage.CacheCreation != 40 {
+		t.Fatalf("cache_creation_input_tokens = %d, want 40", msg.Usage.CacheCreation)
+	}
+
+	// 3. Thinking disabled suppresses thinking blocks while still returning text.
+	rec3 := httptest.NewRecorder()
+	s.Handler().ServeHTTP(rec3, httptest.NewRequest(http.MethodPost, "/v1/messages",
+		strings.NewReader(`{"model":"claude-sonnet-5-5-low","thinking":{"type":"disabled"},"messages":[{"role":"user","content":"third"}]}`)))
+	if rec3.Code != http.StatusOK {
+		t.Fatalf("disabled-thinking status %d: %s", rec3.Code, rec3.Body.String())
+	}
+	if strings.Contains(rec3.Body.String(), `"type":"thinking"`) {
+		t.Fatalf("thinking block emitted when thinking.type=disabled: %s", rec3.Body.String())
+	}
+
+	// Verify warm pool: only 1 agy acp spawn across 3 turns, strict settings.json written,
+	// and --include-default-customizations=false passed.
+	startsRaw, err := os.ReadFile(os.Getenv("AGY_ACP_STARTS"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	starts := strings.Split(strings.TrimSpace(string(startsRaw)), "\n")
+	if len(starts) != 1 {
+		t.Fatalf("warm ACP pool spawned %d workers for 3 sequential turns, want 1", len(starts))
+	}
+	argvRaw, err := os.ReadFile(os.Getenv("AGY_ACP_ARGV"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	argvStr := string(argvRaw)
+	if !strings.Contains(argvStr, "--cli_dir_name ") || !strings.Contains(argvStr, "--include-default-customizations=false") {
+		t.Fatalf("acp argv = %q, want --cli_dir_name and --include-default-customizations=false", argvStr)
+	}
+	settingsRaw, err := os.ReadFile(filepath.Join(workDir, "acp-cli", "settings.json"))
+	if err != nil || !strings.Contains(string(settingsRaw), `"toolPermission":"strict"`) {
+		t.Fatalf("strict ACP settings.json = %q (err=%v)", string(settingsRaw), err)
+	}
+	logRaw, err := os.ReadFile(logPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := strings.Count(string(logRaw), `"method":"session/new"`); got != 3 {
+		t.Fatalf("session/new count = %d, want 3", got)
+	}
+}
+
+func TestDocumentTitleAndContextPreserved(t *testing.T) {
+	prompt, media := buildPromptWithMedia("", []message{
+		{
+			Role: "user",
+			Content: []any{
+				map[string]any{
+					"type":    "document",
+					"title":   "Spec.pdf",
+					"context": "Design doc",
+					"source": map[string]any{
+						"type":       "base64",
+						"media_type": "application/pdf",
+						"data":       "JVBERi0xLjQ=",
+					},
+				},
+			},
+		},
+	})
+	if len(media) != 1 {
+		t.Fatalf("media count = %d, want 1", len(media))
+	}
+	if !strings.Contains(prompt, "[document title=Spec.pdf]") || !strings.Contains(prompt, "[document context=Design doc]") {
+		t.Fatalf("document metadata missing from prompt: %q", prompt)
 	}
 }

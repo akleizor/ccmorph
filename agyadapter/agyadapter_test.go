@@ -28,6 +28,20 @@ func fakeAgy(t *testing.T, script string) string {
 
 const okScript = `case "$1" in
 models) printf 'Fetching available models...\n'; printf 'gemini-4-carbon-low\tGemini 4 Carbon (Low)\n'; printf 'claude-sonnet-5-5-high\tClaude Sonnet 5.5 (High)\n';;
+acp)
+while IFS= read -r line; do
+  id=$(printf '%s\n' "$line" | sed -n 's/.*"id":\([0-9][0-9]*\).*/\1/p')
+  case "$line" in
+    *'"method":"initialize"'*) printf '{"jsonrpc":"2.0","id":%s,"result":{"protocolVersion":1}}\n' "$id" ;;
+    *'"method":"session/new"'*) printf '{"jsonrpc":"2.0","id":%s,"result":{"sessionId":"c1"}}\n' "$id" ;;
+    *'"method":"session/set_model"'*|*'"method":"session/set_config_option"'*) printf '{"jsonrpc":"2.0","id":%s,"result":{}}\n' "$id" ;;
+    *'"method":"session/prompt"'*)
+      printf '%s\n' '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"c1","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"OK"}}}}'
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"stopReason":"end_turn","usage":{"inputTokens":10,"outputTokens":2}}}\n' "$id"
+      ;;
+  esac
+done
+;;
 *)
 cat > /dev/null
 printf '%s\n' '{"event":"init","conversation_id":"c1"}'
@@ -50,7 +64,7 @@ func stubAgy(t *testing.T, body string) (agy, dir string) {
 	agy = filepath.Join(dir, "agy")
 	script := "#!/bin/sh\n" +
 		"printf '%s\\n' \"$@\" > \"$AGY_STUB_DIR/argv\"\n" +
-		"cat > \"$AGY_STUB_DIR/stdin\"\n" +
+		"if [ \"$1\" != \"acp\" ]; then cat > \"$AGY_STUB_DIR/stdin\"; fi\n" +
 		body + "\n"
 	if err := os.WriteFile(agy, []byte(script), 0o755); err != nil {
 		t.Fatal(err)
@@ -200,7 +214,19 @@ func TestLargePromptTravelsOnStdin(t *testing.T) {
 		{"the issue's 200 KB probe", 200 << 10},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			agy, dir := stubAgy(t, streamOKBody)
+			agy, dir := stubAgy(t, `while IFS= read -r line; do
+  id=$(printf '%s\n' "$line" | sed -n 's/.*"id":\([0-9][0-9]*\).*/\1/p')
+  case "$line" in
+    *'"method":"initialize"'*) printf '{"jsonrpc":"2.0","id":%s,"result":{"protocolVersion":1}}\n' "$id" ;;
+    *'"method":"session/new"'*) printf '{"jsonrpc":"2.0","id":%s,"result":{"sessionId":"c1"}}\n' "$id" ;;
+    *'"method":"session/set_model"'*) printf '{"jsonrpc":"2.0","id":%s,"result":{}}\n' "$id" ;;
+    *'"method":"session/prompt"'*)
+      printf '%s\n' "$line" > "$AGY_STUB_DIR/stdin"
+      printf '%s\n' '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"c1","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"OK"}}}}'
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"stopReason":"end_turn","usage":{"inputTokens":10,"outputTokens":2}}}\n' "$id"
+      ;;
+  esac
+done`)
 			big := canary + strings.Repeat("x", tc.size-len(canary))
 			body, err := json.Marshal(map[string]any{
 				"model":      "gemini-4-carbon-low",
@@ -210,8 +236,10 @@ func TestLargePromptTravelsOnStdin(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
+			s := &Server{Agy: agy}
+			t.Cleanup(s.Close)
 			rec := httptest.NewRecorder()
-			(&Server{Agy: agy}).Handler().ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/v1/messages", bytes.NewReader(body)))
+			s.Handler().ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/v1/messages", bytes.NewReader(body)))
 			if rec.Code != http.StatusOK {
 				t.Fatalf("status %d: %s", rec.Code, rec.Body.String())
 			}
@@ -231,16 +259,18 @@ func TestLargePromptTravelsOnStdin(t *testing.T) {
 				t.Fatalf("prompt bytes reached argv: %q", argv)
 			}
 			var in struct {
-				Event   string `json:"event"`
-				Message struct {
-					Content string `json:"content"`
-				} `json:"message"`
+				Method string `json:"method"`
+				Params struct {
+					Prompt []struct {
+						Text string `json:"text"`
+					} `json:"prompt"`
+				} `json:"params"`
 			}
 			if err := json.Unmarshal([]byte(strings.TrimSpace(readStubFile(t, dir, "stdin"))), &in); err != nil {
-				t.Fatalf("stdin is not one stream-json record: %v", err)
+				t.Fatalf("stdin is not one ACP JSON-RPC record: %v", err)
 			}
-			if in.Event != "user" || in.Message.Content != big {
-				t.Fatalf("stdin carried %d bytes of content, want the prompt's %d", len(in.Message.Content), len(big))
+			if in.Method != "session/prompt" || len(in.Params.Prompt) != 1 || in.Params.Prompt[0].Text != big {
+				t.Fatalf("stdin carried %d bytes of content, want the prompt's %d", len(in.Params.Prompt[0].Text), len(big))
 			}
 		})
 	}
@@ -390,6 +420,7 @@ exec sleep 60`)
 // Claude Code reads — content blocks, stop_reason, usage from agy's result.
 func TestMessagesAnswersWithAnAnthropicMessage(t *testing.T) {
 	s := &Server{Agy: fakeAgy(t, okScript)}
+	t.Cleanup(s.Close)
 	body := `{"model":"gemini-4-carbon-low","max_tokens":16,"messages":[{"role":"user","content":"hi"}]}`
 	rec := httptest.NewRecorder()
 	s.Handler().ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/v1/messages", strings.NewReader(body)))
@@ -423,6 +454,7 @@ func TestMessagesAnswersWithAnAnthropicMessage(t *testing.T) {
 // events a real endpoint sends, in order, ending with message_stop.
 func TestStreamEmitsTheAnthropicSequence(t *testing.T) {
 	s := &Server{Agy: fakeAgy(t, okScript)}
+	t.Cleanup(s.Close)
 	body := `{"model":"m","stream":true,"messages":[{"role":"user","content":"hi"}]}`
 	rec := httptest.NewRecorder()
 	s.Handler().ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/v1/messages", strings.NewReader(body)))
@@ -462,6 +494,7 @@ func TestRefusalBecomesAnAnthropicError(t *testing.T) {
 // that does not present it, on every route.
 func TestKeyIsRequiredWhenSet(t *testing.T) {
 	s := &Server{Agy: fakeAgy(t, okScript), Key: "k1"}
+	t.Cleanup(s.Close)
 	for _, path := range []string{"/v1/models", "/v1/messages"} {
 		rec := httptest.NewRecorder()
 		req := httptest.NewRequest(http.MethodPost, path, strings.NewReader(`{}`))

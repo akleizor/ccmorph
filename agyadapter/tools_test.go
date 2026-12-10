@@ -11,41 +11,78 @@ import (
 	"time"
 )
 
-// toolRespondingAgy writes a shell stub that reads the per-turn nonce tag from
-// stdin and emits the requested stream-json response shape using that tag.
+// toolRespondingAgy writes a shell stub that handles both `agy acp --stdio`
+// (default) and stream-json print mode (`--json-schema`), extracting the
+// per-turn nonce tag from the incoming prompt and emitting the requested shape.
 func toolRespondingAgy(t *testing.T, mode string) (string, string) {
 	t.Helper()
 	dir := t.TempDir()
 	script := `#!/bin/sh
 printf '%s\n' "$@" > "` + dir + `/argv"
 pwd > "` + dir + `/cwd"
+if [ "$1" = "acp" ]; then
+  while IFS= read -r line; do
+    printf '%s\n' "$line" >> "` + dir + `/acp.jsonl"
+    id=$(printf '%s\n' "$line" | sed -n 's/.*"id":\([0-9][0-9]*\).*/\1/p')
+    case "$line" in
+      *'"method":"initialize"'*)
+        printf '{"jsonrpc":"2.0","id":%s,"result":{"protocolVersion":1}}\n' "$id"
+        ;;
+      *'"method":"session/new"'*)
+        printf '{"jsonrpc":"2.0","id":%s,"result":{"sessionId":"sid-tool"}}\n' "$id"
+        ;;
+      *'"method":"session/set_model"'*|*'"method":"session/set_config_option"'*)
+        printf '{"jsonrpc":"2.0","id":%s,"result":{}}\n' "$id"
+        ;;
+      *'"method":"session/prompt"'*)
+        printf '%s\n' "$line" > "` + dir + `/stdin"
+        TAG=$(grep -oE 'ccmorph_tool_call_[0-9a-f]+' "` + dir + `/stdin" | head -n 1)
+        emit_msg() {
+          printf '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"sid-tool","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"%s"}}}}\n' "$1"
+        }
+        case "` + mode + `" in
+          single)
+            emit_msg "<${TAG}>{\\\"name\\\":\\\"Bash\\\",\\\"input\\\":"
+            emit_msg "{\\\"command\\\":\\\"echo ok\\\"}}</${TAG}>"
+            printf '{"jsonrpc":"2.0","id":%s,"result":{"stopReason":"end_turn","usage":{"inputTokens":100,"outputTokens":20,"cachedReadTokens":500}}}\n' "$id"
+            ;;
+          stream_chunks)
+            emit_msg "<${TAG}>{\\\"name\\\":\\\"Write\\\",\\\"input\\\":{\\\"path\\\":\\\"a.go\\\",\\\"con"
+            emit_msg "tent\\\":\\\"hello } world\\\"}}</${TAG}>"
+            printf '{"jsonrpc":"2.0","id":%s,"result":{"stopReason":"end_turn","usage":{"inputTokens":50,"outputTokens":25}}}\n' "$id"
+            ;;
+          input_first_fallback)
+            emit_msg "<${TAG}>{\\\"input\\\":{\\\"command\\\":\\\"ls\\\"},\\\"name\\\":\\\"Bash\\\"}</${TAG}>"
+            printf '{"jsonrpc":"2.0","id":%s,"result":{"stopReason":"end_turn","usage":{"inputTokens":30,"outputTokens":10}}}\n' "$id"
+            ;;
+          prose_and_parallel)
+            emit_msg "Checking both files.\n<${TAG}>{\\\"name\\\":\\\"Read\\\",\\\"input\\\":{\\\"path\\\":\\\"a.txt\\\"}}</${TAG}>\n"
+            emit_msg "<${TAG}>{\\\"name\\\":\\\"Read\\\",\\\"input\\\":{\\\"path\\\":\\\"b.txt\\\"}}</${TAG}>"
+            printf '{"jsonrpc":"2.0","id":%s,"result":{"stopReason":"end_turn","usage":{"inputTokens":40,"outputTokens":30,"cachedReadTokens":200}}}\n' "$id"
+            ;;
+          split_tag)
+            emit_msg "Hello <ccmorph_"
+            emit_msg "${TAG#ccmorph_}>{\\\"name\\\":\\\"Bash\\\",\\\"input\\\":{\\\"command\\\":\\\"pwd\\\"}}</${TAG}>"
+            printf '{"jsonrpc":"2.0","id":%s,"result":{"stopReason":"end_turn","usage":{"inputTokens":15,"outputTokens":12}}}\n' "$id"
+            ;;
+          stop_seq)
+            emit_msg "first part EN"
+            emit_msg "D_HERE trailing ignored"
+            printf '{"jsonrpc":"2.0","id":%s,"result":{"stopReason":"end_turn","usage":{"inputTokens":10,"outputTokens":8}}}\n' "$id"
+            ;;
+          plain)
+            emit_msg "Plain answer"
+            printf '{"jsonrpc":"2.0","id":%s,"result":{"stopReason":"end_turn","usage":{"inputTokens":10,"outputTokens":3,"cachedReadTokens":90}}}\n' "$id"
+            ;;
+        esac
+        ;;
+    esac
+  done
+  exit 0
+fi
 cat > "` + dir + `/stdin"
 TAG=$(grep -oE 'ccmorph_tool_call_[0-9a-f]+' "` + dir + `/stdin" | head -n 1)
 case "` + mode + `" in
-  single)
-    printf '%s\n' '{"event":"init","conversation_id":"c1"}'
-    printf '%s\n' '{"event":"step_update","step_update":{"step_type":"agent_response","text_delta":"<'"$TAG"'>{\"name\":\"Bash\",\"input\":"}}'
-    printf '%s\n' '{"event":"step_update","step_update":{"step_type":"agent_response","text_delta":"{\"command\":\"echo ok\"}}</'"$TAG"'>"}}'
-    printf '%s\n' '{"event":"result","result":{"conversation_id":"c1","status":"SUCCESS","response":"<'"$TAG"'>{\"name\":\"Bash\",\"input\":{\"command\":\"echo ok\"}}</'"$TAG"'>","usage":{"input_tokens":100,"output_tokens":20,"cache_read_tokens":500}}}'
-    ;;
-  prose_and_parallel)
-    printf '%s\n' '{"event":"init","conversation_id":"c2"}'
-    printf '%s\n' '{"event":"step_update","step_update":{"step_type":"agent_response","text_delta":"Checking both files.\n<'"$TAG"'>{\"name\":\"Read\",\"input\":{\"path\":\"a.txt\"}}</'"$TAG"'>\n"}}'
-    printf '%s\n' '{"event":"step_update","step_update":{"step_type":"agent_response","text_delta":"<'"$TAG"'>{\"name\":\"Read\",\"input\":{\"path\":\"b.txt\"}}</'"$TAG"'>"}}'
-    printf '%s\n' '{"event":"result","result":{"conversation_id":"c2","status":"SUCCESS","response":"Checking both files.\n<'"$TAG"'>{\"name\":\"Read\",\"input\":{\"path\":\"a.txt\"}}</'"$TAG"'>\n<'"$TAG"'>{\"name\":\"Read\",\"input\":{\"path\":\"b.txt\"}}</'"$TAG"'>","usage":{"input_tokens":40,"output_tokens":30,"cache_read_tokens":200}}}'
-    ;;
-  split_tag)
-    printf '%s\n' '{"event":"init","conversation_id":"c3"}'
-    printf '%s\n' '{"event":"step_update","step_update":{"step_type":"agent_response","text_delta":"Hello <ccmorph_"}}'
-    printf '%s\n' '{"event":"step_update","step_update":{"step_type":"agent_response","text_delta":"'"${TAG#ccmorph_}"'>{\"name\":\"Bash\",\"input\":{\"command\":\"pwd\"}}</'"$TAG"'>"}}'
-    printf '%s\n' '{"event":"result","result":{"conversation_id":"c3","status":"SUCCESS","response":"Hello <'"$TAG"'>{\"name\":\"Bash\",\"input\":{\"command\":\"pwd\"}}</'"$TAG"'>","usage":{"input_tokens":15,"output_tokens":12}}}'
-    ;;
-  stop_seq)
-    printf '%s\n' '{"event":"init","conversation_id":"c4"}'
-    printf '%s\n' '{"event":"step_update","step_update":{"step_type":"agent_response","text_delta":"first part EN"}}'
-    printf '%s\n' '{"event":"step_update","step_update":{"step_type":"agent_response","text_delta":"D_HERE trailing ignored"}}'
-    printf '%s\n' '{"event":"result","result":{"conversation_id":"c4","status":"SUCCESS","response":"first part END_HERE trailing ignored","usage":{"input_tokens":10,"output_tokens":8}}}'
-    ;;
   plain)
     printf '%s\n' '{"event":"init","conversation_id":"c5"}'
     printf '%s\n' '{"event":"step_update","step_update":{"step_type":"agent_response","text_delta":"Plain answer"}}'
@@ -114,6 +151,7 @@ func TestMessagesToolCallingNonStreamingAndStreaming(t *testing.T) {
 	t.Run("non-streaming single tool_use with cache_read_input_tokens", func(t *testing.T) {
 		agy, _ := toolRespondingAgy(t, "single")
 		s := &Server{Agy: agy}
+		t.Cleanup(s.Close)
 		body := `{"model":"model-alpha-low[1m]","max_tokens":64,"tools":` + toolsJSON + `,"messages":[{"role":"user","content":"run echo ok"}]}`
 		rec := httptest.NewRecorder()
 		s.Handler().ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/v1/messages", strings.NewReader(body)))
@@ -155,6 +193,7 @@ func TestMessagesToolCallingNonStreamingAndStreaming(t *testing.T) {
 	t.Run("streaming split tool tag never leaks tag markup into text_delta", func(t *testing.T) {
 		agy, _ := toolRespondingAgy(t, "split_tag")
 		s := &Server{Agy: agy}
+		t.Cleanup(s.Close)
 		body := `{"model":"model-alpha-low","stream":true,"max_tokens":64,"tools":` + toolsJSON + `,"messages":[{"role":"user","content":"pwd"}]}`
 		rec := httptest.NewRecorder()
 		s.Handler().ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/v1/messages", strings.NewReader(body)))
@@ -179,6 +218,7 @@ func TestMessagesToolCallingNonStreamingAndStreaming(t *testing.T) {
 	t.Run("streaming prose + parallel tool calls emit indexed blocks", func(t *testing.T) {
 		agy, _ := toolRespondingAgy(t, "prose_and_parallel")
 		s := &Server{Agy: agy}
+		t.Cleanup(s.Close)
 		body := `{"model":"model-alpha-low","stream":true,"max_tokens":64,"tools":` + toolsJSON + `,"messages":[{"role":"user","content":"read both"}]}`
 		rec := httptest.NewRecorder()
 		s.Handler().ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/v1/messages", strings.NewReader(body)))
@@ -196,6 +236,7 @@ func TestStopSequencesAndCLIOptions(t *testing.T) {
 	t.Run("streaming stop_sequences truncates cleanly", func(t *testing.T) {
 		agy, _ := toolRespondingAgy(t, "stop_seq")
 		s := &Server{Agy: agy}
+		t.Cleanup(s.Close)
 		body := `{"model":"model-alpha-low","stream":true,"stop_sequences":["END_HERE"],"messages":[{"role":"user","content":"go"}]}`
 		rec := httptest.NewRecorder()
 		s.Handler().ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/v1/messages", strings.NewReader(body)))
@@ -257,20 +298,80 @@ func TestStopSequencesAndCLIOptions(t *testing.T) {
 		}
 	})
 
-	t.Run("suffixed model omits --effort so agy does not reject conflicting effort", func(t *testing.T) {
+	t.Run("suffixed model omits effort so agy does not reject conflicting effort", func(t *testing.T) {
 		agy, dir := toolRespondingAgy(t, "plain")
 		s := &Server{Agy: agy}
+		t.Cleanup(s.Close)
 		body := `{"model":"model-alpha-low","output_config":{"effort":"medium"},"messages":[{"role":"user","content":"hi"}]}`
 		rec := httptest.NewRecorder()
 		s.Handler().ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/v1/messages", strings.NewReader(body)))
 		if rec.Code != http.StatusOK {
 			t.Fatalf("status %d: %s", rec.Code, rec.Body.String())
 		}
-		args := stubArgv(t, dir)
-		for _, a := range args {
-			if a == "--effort" {
-				t.Fatalf("argv = %v, suffixed model must not also pass --effort", args)
+		if acpLog := readStubFile(t, dir, "acp.jsonl"); strings.Contains(acpLog, "thought_level") {
+			t.Fatalf("acp log = %s, suffixed model must not set thought_level", acpLog)
+		}
+	})
+}
+
+func TestLiveToolInputJSONDeltaStreaming(t *testing.T) {
+	toolsJSON := `[{"name":"Write","description":"Write file","input_schema":{"type":"object"}},{"name":"Bash","description":"Run shell","input_schema":{"type":"object"}}]`
+
+	t.Run("streams input_json_delta incrementally across chunks with brace inside string", func(t *testing.T) {
+		agy, _ := toolRespondingAgy(t, "stream_chunks")
+		s := &Server{Agy: agy}
+		t.Cleanup(s.Close)
+		body := `{"model":"model-alpha-low","stream":true,"tools":` + toolsJSON + `,"messages":[{"role":"user","content":"write"}]}`
+		rec := httptest.NewRecorder()
+		s.Handler().ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/v1/messages", strings.NewReader(body)))
+		if rec.Code != http.StatusOK {
+			t.Fatalf("status %d: %s", rec.Code, rec.Body.String())
+		}
+		sse := rec.Body.String()
+		var deltas []string
+		for _, chunk := range strings.Split(sse, "\n\n") {
+			for _, line := range strings.Split(chunk, "\n") {
+				data, ok := strings.CutPrefix(line, "data: ")
+				if !ok {
+					continue
+				}
+				var ev struct {
+					Delta struct {
+						Type        string `json:"type"`
+						PartialJSON string `json:"partial_json"`
+					} `json:"delta"`
+				}
+				if json.Unmarshal([]byte(data), &ev) == nil && ev.Delta.Type == "input_json_delta" {
+					deltas = append(deltas, ev.Delta.PartialJSON)
+				}
 			}
+		}
+		if len(deltas) < 2 {
+			t.Fatalf("expected >= 2 incremental input_json_delta chunks, got %d (%v)\nSSE:\n%s", len(deltas), deltas, sse)
+		}
+		var parsed map[string]string
+		joined := strings.Join(deltas, "")
+		if err := json.Unmarshal([]byte(joined), &parsed); err != nil {
+			t.Fatalf("joined partial_json %q is invalid JSON: %v", joined, err)
+		}
+		if parsed["path"] != "a.go" || parsed["content"] != "hello } world" {
+			t.Fatalf("parsed tool input = %+v", parsed)
+		}
+		if !strings.Contains(sse, `"stop_reason":"tool_use"`) {
+			t.Fatalf("missing stop_reason tool_use:\n%s", sse)
+		}
+	})
+
+	t.Run("input-before-name shape falls back cleanly to parseToolResponse", func(t *testing.T) {
+		agy, _ := toolRespondingAgy(t, "input_first_fallback")
+		s := &Server{Agy: agy}
+		t.Cleanup(s.Close)
+		body := `{"model":"model-alpha-low","stream":true,"tools":` + toolsJSON + `,"messages":[{"role":"user","content":"ls"}]}`
+		rec := httptest.NewRecorder()
+		s.Handler().ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/v1/messages", strings.NewReader(body)))
+		sse := rec.Body.String()
+		if !strings.Contains(sse, `"name":"Bash"`) || !strings.Contains(sse, `\"command\":\"ls\"`) || !strings.Contains(sse, `"stop_reason":"tool_use"`) {
+			t.Fatalf("fallback tool call missing:\n%s", sse)
 		}
 	})
 }
@@ -319,6 +420,11 @@ func TestErrorClassificationMapsToAnthropicStatuses(t *testing.T) {
 		{
 			"unknown model becomes 400 invalid_request_error",
 			`error: unknown model "does-not-exist"`,
+			http.StatusBadRequest, "invalid_request_error",
+		},
+		{
+			"unsupported ACP thought_level becomes 400 invalid_request_error",
+			`Thinking level "max" is not offered for model "Claude Sonnet 5.5"`,
 			http.StatusBadRequest, "invalid_request_error",
 		},
 		{
