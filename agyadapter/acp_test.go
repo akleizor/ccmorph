@@ -2,6 +2,7 @@ package agyadapter
 
 import (
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -266,5 +267,98 @@ func TestDocumentTitleAndContextPreserved(t *testing.T) {
 	}
 	if !strings.Contains(prompt, "[document title=Spec.pdf]") || !strings.Contains(prompt, "[document context=Design doc]") {
 		t.Fatalf("document metadata missing from prompt: %q", prompt)
+	}
+}
+
+func TestACPWarningBannerMapsToAnthropicError(t *testing.T) {
+	quotaChunk := "\n⚠ Individual quota reached. Please upgrade your subscription to increase your limits. Resets in 58h0m26s.\n"
+	cases := []struct {
+		name      string
+		chunks    []string
+		result    string
+		stream    bool
+		wantCode  int
+		wantTexts []string
+	}{
+		{
+			name:      "quota_banner_non_stream",
+			chunks:    []string{quotaChunk},
+			result:    `{"stopReason":"end_turn"}`,
+			stream:    false,
+			wantCode:  http.StatusTooManyRequests,
+			wantTexts: []string{`"type":"rate_limit_error"`, "Individual quota reached"},
+		},
+		{
+			name:      "quota_banner_stream",
+			chunks:    []string{quotaChunk},
+			result:    `{"stopReason":"end_turn"}`,
+			stream:    true,
+			wantCode:  http.StatusTooManyRequests,
+			wantTexts: []string{`"type":"rate_limit_error"`, "Individual quota reached"},
+		},
+		{
+			name:      "real_reply_with_usage",
+			chunks:    []string{"⚠ Handle with care"},
+			result:    `{"stopReason":"end_turn","usage":{"inputTokens":12,"outputTokens":4}}`,
+			stream:    true,
+			wantCode:  http.StatusOK,
+			wantTexts: []string{"⚠ Handle with care"},
+		},
+		{
+			name:      "real_reply_multi_chunk",
+			chunks:    []string{"⚠ Note: ", "proceed"},
+			result:    `{"stopReason":"end_turn"}`,
+			stream:    true,
+			wantCode:  http.StatusOK,
+			wantTexts: []string{"⚠ Note: ", "proceed"},
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			var b strings.Builder
+			b.WriteString(`while IFS= read -r line; do
+  id=$(printf '%s\n' "$line" | sed -n 's/.*"id":\([0-9][0-9]*\).*/\1/p')
+  case "$line" in
+    *'"method":"initialize"'*) printf '{"jsonrpc":"2.0","id":%s,"result":{"protocolVersion":1}}\n' "$id" ;;
+    *'"method":"session/new"'*) printf '{"jsonrpc":"2.0","id":%s,"result":{"sessionId":"sid-warn"}}\n' "$id" ;;
+    *'"method":"session/set_model"'*|*'"method":"session/set_config_option"'*) printf '{"jsonrpc":"2.0","id":%s,"result":{}}\n' "$id" ;;
+    *'"method":"session/prompt"'*)
+`)
+			for _, ch := range tc.chunks {
+				frame, _ := json.Marshal(map[string]any{
+					"jsonrpc": "2.0",
+					"method":  "session/update",
+					"params": map[string]any{
+						"sessionId": "sid-warn",
+						"update": map[string]any{
+							"sessionUpdate": "agent_message_chunk",
+							"content": map[string]any{
+								"type": "text",
+								"text": ch,
+							},
+						},
+					},
+				})
+				b.WriteString("      printf '%s\\n' '" + strings.ReplaceAll(string(frame), "'", `'\''`) + "'\n")
+			}
+			b.WriteString(`      printf '{"jsonrpc":"2.0","id":%s,"result":` + tc.result + `}\n' "$id"
+      ;;
+  esac
+done`)
+			s := &Server{Agy: fakeAgy(t, b.String()), WorkDir: t.TempDir()}
+			t.Cleanup(s.Close)
+			body := fmt.Sprintf(`{"model":"gemini-4-carbon","stream":%v,"messages":[{"role":"user","content":"hi"}]}`, tc.stream)
+			rec := httptest.NewRecorder()
+			s.Handler().ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/v1/messages", strings.NewReader(body)))
+			if rec.Code != tc.wantCode {
+				t.Fatalf("status = %d, want %d: %s", rec.Code, tc.wantCode, rec.Body.String())
+			}
+			for _, want := range tc.wantTexts {
+				if !strings.Contains(rec.Body.String(), want) {
+					t.Fatalf("body missing %q:\n%s", want, rec.Body.String())
+				}
+			}
+		})
 	}
 }

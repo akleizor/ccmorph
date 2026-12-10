@@ -58,22 +58,71 @@ type acpPermissionParams struct {
 	} `json:"options"`
 }
 
+type acpUsage struct {
+	InputTokens       int `json:"inputTokens"`
+	OutputTokens      int `json:"outputTokens"`
+	CachedReadTokens  int `json:"cachedReadTokens"`
+	CachedWriteTokens int `json:"cachedWriteTokens"`
+	ThoughtTokens     int `json:"thoughtTokens"`
+}
+
 type acpPromptResult struct {
-	Usage struct {
-		InputTokens       int `json:"inputTokens"`
-		OutputTokens      int `json:"outputTokens"`
-		CachedReadTokens  int `json:"cachedReadTokens"`
-		CachedWriteTokens int `json:"cachedWriteTokens"`
-		ThoughtTokens     int `json:"thoughtTokens"`
-	} `json:"usage"`
+	Usage acpUsage `json:"usage"`
 }
 
 type acpStreamSink struct {
-	thought   strings.Builder
-	resp      strings.Builder
-	onThought func(string)
-	onDelta   func(string)
-	streamed  bool
+	thought        strings.Builder
+	resp           strings.Builder
+	pendingWarning string
+	onThought      func(string)
+	onDelta        func(string)
+	streamed       bool
+}
+
+// acpWarningBanner detects synthetic upstream error banners (`\n⚠ <msg>\n`)
+// that `agy acp` emits as a single `agent_message_chunk` followed by a
+// zero-usage `end_turn` instead of a JSON-RPC error (e.g. quota reached / 429).
+func acpWarningBanner(s string) (string, bool) {
+	msg, ok := strings.CutPrefix(strings.TrimSpace(s), "⚠")
+	msg = strings.TrimSpace(msg)
+	return msg, ok && msg != ""
+}
+
+func (s *acpStreamSink) emitDelta(text string) {
+	s.resp.WriteString(text)
+	if s.onDelta != nil {
+		s.streamed = true
+		s.onDelta(text)
+	}
+}
+
+func (s *acpStreamSink) flushPendingWarning() {
+	if s.pendingWarning == "" {
+		return
+	}
+	text := s.pendingWarning
+	s.pendingWarning = ""
+	s.emitDelta(text)
+}
+
+func (s *acpStreamSink) pushThought(text string) {
+	s.flushPendingWarning()
+	s.thought.WriteString(text)
+	if s.onThought != nil {
+		s.streamed = true
+		s.onThought(text)
+	}
+}
+
+func (s *acpStreamSink) pushDelta(text string) {
+	if s.thought.Len() == 0 && s.resp.Len() == 0 && s.pendingWarning == "" {
+		if _, ok := acpWarningBanner(text); ok {
+			s.pendingWarning = text
+			return
+		}
+	}
+	s.flushPendingWarning()
+	s.emitDelta(text)
 }
 
 var errACPWorkerGone = errors.New("agy acp worker closed")
@@ -441,17 +490,9 @@ func (w *acpWorker) roundTrip(ctx context.Context, method string, params any, si
 				up.Update.Content.Text != "" {
 				switch up.Update.SessionUpdate {
 				case "agent_thought_chunk":
-					sink.thought.WriteString(up.Update.Content.Text)
-					if sink.onThought != nil {
-						sink.streamed = true
-						sink.onThought(up.Update.Content.Text)
-					}
+					sink.pushThought(up.Update.Content.Text)
 				case "agent_message_chunk":
-					sink.resp.WriteString(up.Update.Content.Text)
-					if sink.onDelta != nil {
-						sink.streamed = true
-						sink.onDelta(up.Update.Content.Text)
-					}
+					sink.pushDelta(up.Update.Content.Text)
 				}
 			}
 			continue
@@ -539,6 +580,13 @@ func (w *acpWorker) runTurn(
 	}
 	var pr acpPromptResult
 	_ = json.Unmarshal(promptResRaw, &pr)
+	if sink.pendingWarning != "" {
+		if pr.Usage == (acpUsage{}) {
+			msg, _ := acpWarningBanner(sink.pendingWarning)
+			return Result{}, false, errors.New(msg)
+		}
+		sink.flushPendingWarning()
+	}
 	res := Result{
 		ConversationID: newRes.SessionID,
 		Status:         "SUCCESS",
