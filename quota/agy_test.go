@@ -61,10 +61,10 @@ func TestAgyReadsEachGroupWithItsModels(t *testing.T) {
 		models []string
 	}
 	wants := []want{
-		{"7d", 0.75, []string{"gemini-4-carbon-high", "gemini-4-carbon-low", "gemini-4-neon-high"}},
-		{"5h", 0.40, []string{"gemini-4-carbon-high", "gemini-4-carbon-low", "gemini-4-neon-high"}},
-		{"7d", 0.0, []string{"claude-opus-5-5-high"}},
-		{"5h", 0.0, []string{"claude-opus-5-5-high"}},
+		{"7d", 0.75, []string{"gemini-4-carbon", "gemini-4-carbon-high", "gemini-4-carbon-low", "gemini-4-neon", "gemini-4-neon-high"}},
+		{"5h", 0.40, []string{"gemini-4-carbon", "gemini-4-carbon-high", "gemini-4-carbon-low", "gemini-4-neon", "gemini-4-neon-high"}},
+		{"7d", 0.0, []string{"claude-opus-5-5", "claude-opus-5-5-high"}},
+		{"5h", 0.0, []string{"claude-opus-5-5", "claude-opus-5-5-high"}},
 	}
 	for i, w := range wants {
 		got := e.Windows[i]
@@ -150,7 +150,7 @@ func TestAgyKeepsAnUnattributedPoolDisplayOnly(t *testing.T) {
 	}
 	claude := e.Windows[1]
 	if claude.DisplayOnly || claude.Label != "7d Claude and GPT models" ||
-		!slices.Equal(claude.Models, []string{"claude-opus-5-5-high"}) {
+		!slices.Equal(claude.Models, []string{"claude-opus-5-5", "claude-opus-5-5-high"}) {
 		t.Fatalf("claude pool = %+v, want an attributed window", claude)
 	}
 }
@@ -166,8 +166,8 @@ func agyMarkerShapes() []agyMarkerShape {
 	return []agyMarkerShape{
 		{"marker-maps",
 			[]string{"Models within this group: Claude Opus 5.5"},
-			[][]string{{"claude-opus-5-5-high"}},
-			[][]string{{"claude-opus-5-5-high"}}},
+			[][]string{{"claude-opus-5-5", "claude-opus-5-5-high"}},
+			[][]string{{"claude-opus-5-5", "claude-opus-5-5-high"}}},
 		{"marker-absent",
 			[]string{"Shared across the plan, whatever it serves"},
 			nil,
@@ -177,8 +177,8 @@ func agyMarkerShapes() []agyMarkerShape {
 		{"markerless-beside-marker",
 			[]string{"Shared across the plan, whatever it serves",
 				"Models within this group: Gemini 4 Neon, Gemini 4 Carbon"},
-			[][]string{{"gemini-4-carbon-high", "gemini-4-carbon-low", "gemini-4-neon-high"}},
-			[][]string{nil, {"gemini-4-carbon-high", "gemini-4-carbon-low", "gemini-4-neon-high"}}},
+			[][]string{{"gemini-4-carbon", "gemini-4-carbon-high", "gemini-4-carbon-low", "gemini-4-neon", "gemini-4-neon-high"}},
+			[][]string{nil, {"gemini-4-carbon", "gemini-4-carbon-high", "gemini-4-carbon-low", "gemini-4-neon", "gemini-4-neon-high"}}},
 	}
 }
 
@@ -272,7 +272,11 @@ func TestGroupWindowsMarkerShapes(t *testing.T) {
 // TestAgyGroupModelsMatchesOnlyEffortSuffixedIds: a listed name covers its
 // "(Low)"/"(High)" variants and not a longer name that starts the same way;
 // a pool that matches nothing, or carries no marker at all, names no models
-// it could pace — an error, never "every model".
+// it could pace — an error, never "every model". The resolver stays raw:
+// bare bases are the CLI plan readers' pace step (agyPlanGroupModels), never
+// part of what any catalogue match names — the antigravity provider's
+// summary reads this resolver directly and must keep naming only ids its
+// bridge catalogue lists (#1317 scope).
 func TestAgyGroupModelsMatchesOnlyEffortSuffixedIds(t *testing.T) {
 	models := util.ParseAgyModels([]byte(agyModelsReply + "gemini-4-carbon-mini\tGemini 4 Carbon Mini\n"))
 	got, err := agyGroupModels(agyGroup{Name: "Gemini Models", Description: "Models within this group: Gemini 4 Carbon, Gemini 4 Hydrogen"}, models)
@@ -295,6 +299,70 @@ func TestAgyGroupModelsMatchesOnlyEffortSuffixedIds(t *testing.T) {
 		if got, err := agyGroupModels(agyGroup{Description: c.description}, models); !errors.Is(err, c.wantErr) || got != nil {
 			t.Errorf("description %q: models = %v, error = %v; want no models and %v", c.description, got, err, c.wantErr)
 		}
+	}
+}
+
+// TestAgyPlanGroupModelsAddsBareBaseIds (#1317): the bare model ids #1315
+// made selectable draw on the same plan pool as their effort-suffixed
+// variants, so a pool's pace list names each matched id's bare base beside
+// it. A catalogue that also lists the bare row must not duplicate it, and a
+// matched id whose suffix is not an effort level ("…-neon", "…-argon") gains
+// nothing. Only the CLI plan step adds bases: agyGroupModels itself stays
+// raw for the antigravity provider's summary.
+func TestAgyPlanGroupModelsAddsBareBaseIds(t *testing.T) {
+	const desc = "Models within this group: Gemini 4 Neon, Gemini Pro Orchestrator Neon, Gemini Pro Orchestrator Argon"
+	const catalogue = "gemini-4-neon-high\tGemini 4 Neon (High)\n" +
+		"gemini-4-neon-low\tGemini 4 Neon (Low)\n" +
+		"gemini-pro-orchestrator-neon\tGemini Pro Orchestrator Neon\n" +
+		"gemini-pro-orchestrator-argon\tGemini Pro Orchestrator Argon\n"
+	want := []string{"gemini-4-neon", "gemini-4-neon-high", "gemini-4-neon-low",
+		"gemini-pro-orchestrator-argon", "gemini-pro-orchestrator-neon"}
+	for _, c := range []struct{ name, catalog string }{
+		{"suffixed-only catalogue", catalogue},
+		{"catalogue also listing the bare row", "gemini-4-neon\tGemini 4 Neon\n" + catalogue},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			got, err := agyPlanGroupModels(agyGroup{Name: "Gemini Models", Description: desc}, util.ParseAgyModels([]byte(c.catalog)))
+			if err != nil {
+				t.Fatalf("a pool with matching ids must resolve: %v", err)
+			}
+			if !slices.Equal(got, want) {
+				t.Fatalf("pace list = %v, want %v", got, want)
+			}
+		})
+	}
+	if raw, err := agyGroupModels(agyGroup{Name: "Gemini Models", Description: desc}, util.ParseAgyModels([]byte(catalogue))); err != nil ||
+		!slices.Equal(raw, []string{"gemini-4-neon-high", "gemini-4-neon-low",
+			"gemini-pro-orchestrator-argon", "gemini-pro-orchestrator-neon"}) {
+		t.Fatalf("the raw resolver must name only the catalogue's ids: %v, %v", raw, err)
+	}
+}
+
+// TestAgyWindowsAndNotAntigravityNameBareBases (#1317 scope): the enrichment
+// rides the agy CLI's window builders — groupWindows names the base beside
+// the suffixed ids — while the antigravity provider's own summary keeps the
+// catalogue's suffixed ids alone, so no id a bridge never listed becomes a
+// routing candidate there.
+func TestAgyWindowsAndNotAntigravityNameBareBases(t *testing.T) {
+	models := util.ParseAgyModels([]byte("gpt-oss-120b-medium\tgpt-oss-120b (Medium)\n"))
+	remaining := 0.5
+	groups := []agyGroup{{Name: "Claude and GPT models",
+		Description: "Models within this group: gpt-oss-120b",
+		Buckets:     []agyBucket{{Window: "weekly", RemainingFraction: &remaining, ResetTime: "2026-12-12T21:47:33Z"}}}}
+	ws, err := groupWindows(groups, models)
+	if err != nil {
+		t.Fatalf("read: %v", err)
+	}
+	if len(ws) != 1 || !slices.Equal(ws[0].Models, []string{"gpt-oss-120b", "gpt-oss-120b-medium"}) {
+		t.Fatalf("agy windows = %+v, want the bare base beside the suffixed id", ws)
+	}
+	body := []byte(`{"groups":[{"displayName":"Claude and GPT models","description":"Models within this group: gpt-oss-120b","buckets":[{"window":"weekly","remainingFraction":0.5,"resetTime":"2026-12-12T21:47:33Z"}]}]}`)
+	aws, err := antigravitySummaryReading(body, models)
+	if err != nil {
+		t.Fatalf("summary read: %v", err)
+	}
+	if len(aws) != 1 || !slices.Equal(aws[0].Models, []string{"gpt-oss-120b-medium"}) {
+		t.Fatalf("antigravity windows = %+v, want only the ids its catalogue lists", aws)
 	}
 }
 
@@ -358,9 +426,9 @@ func TestAgyReportsEachPoolsOwnNumbers(t *testing.T) {
 	}
 	wants := []want{
 		{"7d", "7d Claude", 0.4, time.Date(2026, 12, 10, 7, 8, 56, 0, time.UTC).Unix(),
-			[]string{"claude-opus-5-5-high"}},
+			[]string{"claude-opus-5-5", "claude-opus-5-5-high"}},
 		{"7d", "7d Codex", 0.09, time.Date(2026, 12, 11, 9, 30, 0, 0, time.UTC).Unix(),
-			[]string{"gpt-5-1-codex-high"}},
+			[]string{"gpt-5-1-codex", "gpt-5-1-codex-high"}},
 	}
 	for i, w := range wants {
 		got := e.Windows[i]
@@ -402,7 +470,7 @@ func TestAgyKeepsTheProvidersPoolsTogether(t *testing.T) {
 	}
 	shared := e.Windows[2]
 	if shared.Label != "7d Claude and GPT models" ||
-		!slices.Equal(shared.Models, []string{"claude-opus-5-5-high", "gpt-5-1-codex-high"}) {
+		!slices.Equal(shared.Models, []string{"claude-opus-5-5", "claude-opus-5-5-high", "gpt-5-1-codex", "gpt-5-1-codex-high"}) {
 		t.Fatalf("shared pool = %+v, want one window carrying both ids", shared)
 	}
 

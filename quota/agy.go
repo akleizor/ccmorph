@@ -6,6 +6,7 @@ import (
 	"errors"
 	"io/fs"
 	"os/exec"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -134,7 +135,7 @@ func agyReading(out []byte, models []util.AgyModel) ([]Window, error) {
 	}
 	var ws []Window
 	for _, g := range r.Command.Data.Groups {
-		covered, err := agyGroupModels(g, models)
+		covered, err := agyPlanGroupModels(g, models)
 		ws = append(ws, agyBucketWindows(g, agyPoolName(g.Name), covered, err != nil)...)
 	}
 	return planWindows(ws)
@@ -147,7 +148,7 @@ func agyReading(out []byte, models []util.AgyModel) ([]Window, error) {
 func groupWindows(groups []agyGroup, models []util.AgyModel) ([]Window, error) {
 	var ws []Window
 	for _, g := range groups {
-		covered, err := agyGroupModels(g, models)
+		covered, err := agyPlanGroupModels(g, models)
 		if err != nil {
 			continue
 		}
@@ -253,15 +254,19 @@ var (
 	errPoolMatchesNone  = errors.New("matches no served model")
 )
 
-// agyGroupModels names the model ids a pool covers ("Models within this group:
-// Gemini 4 Carbon, …"), or why it cannot: a missing marker names no model.
-// With the marker present, a pool with no catalogue match (including an
+// agyGroupModels names the model ids a pool's catalogue rows carry ("Models
+// within this group: Gemini 4 Carbon, …"), or why it cannot: a missing marker
+// names no model. With the marker present, a pool with no catalogue match
+// (including an
 // empty list) matches no served model. The
 // catalogue's display names carry the effort suffix, so a bare listed name
 // covers its suffixed variants and nothing else: "Gemini 4 Carbon" must not
 // take "Gemini 4 Carbon Mini". The answer is never an empty list — an empty
 // list means every model to the router, and that would pace one pool on
-// another's quota.
+// another's quota. The plan readers that pace the CLI's own ids ask
+// agyPlanGroupModels instead; the antigravity provider asks this one
+// directly: its catalogue is what that bridge serves, and an id it does not
+// list must not become a routing candidate on another provider's strength.
 func agyGroupModels(g agyGroup, models []util.AgyModel) ([]string, error) {
 	_, list, ok := strings.Cut(g.Description, modelMarker)
 	if !ok {
@@ -287,4 +292,29 @@ func agyGroupModels(g agyGroup, models []util.AgyModel) ([]string, error) {
 	}
 	sort.Strings(ids)
 	return ids, nil
+}
+
+// agyPlanGroupModels is the agy plan readers' pace list: the pool's resolved
+// ids plus each family's bare base beside its suffixed variants (#1317 —
+// #1315 made the bare ids selectable and a turn on one draws on the same
+// plan pool, so pacing must never treat the bare spelling as unlimited
+// headroom on a spent pool). A base is derived through
+// util.StripAgyEffortSuffix, so an id whose suffix is not an effort level
+// ("…-neon", "…-argon") gains nothing, and one entry per spelling however
+// many rows name it. This enrichment belongs to the CLI plan only: the
+// antigravity provider's summary names what its bridge catalogue lists.
+func agyPlanGroupModels(g agyGroup, models []util.AgyModel) ([]string, error) {
+	ids, err := agyGroupModels(g, models)
+	if err != nil {
+		return nil, err
+	}
+	out := make([]string, 0, 2*len(ids))
+	for _, id := range ids {
+		out = append(out, id)
+		if base, ok := util.StripAgyEffortSuffix(id); ok && !slices.Contains(out, base) {
+			out = append(out, base)
+		}
+	}
+	sort.Strings(out)
+	return out, nil
 }

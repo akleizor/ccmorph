@@ -191,7 +191,8 @@ class QuotaAgyPools(unittest.TestCase):
         self.assertEqual([w["label"] for w in windows],
                          ["7d Claude", "7d " + codex_name])
         self.assertEqual([w["models"] for w in windows],
-                         [["claude-opus-5-5-high"], ["gpt-5-1-codex-high"]])
+                         [["claude-opus-5-5", "claude-opus-5-5-high"],
+                          ["gpt-5-1-codex", "gpt-5-1-codex-high"]])
         for got, want in zip([w["used"] for w in windows], [0.4, 0.09]):
             self.assertLessEqual(abs(got - want), 1e-9)
         self.assertEqual([w["resets_at"] for w in windows],

@@ -225,6 +225,59 @@ func TestOptionsDropReservedProfilesAndKeepTopTierToTheKindsTwoFamilies(t *testi
 	}
 }
 
+// TestOptionsDropABareAgyModelOnItsSpentPool (#1317): #1315 made the bare agy
+// ids selectable, so a saved model=gemini-4-neon is a candidate, and quota's
+// pace list now names that base beside its suffixed variants. A spent pool
+// drops the bare candidate with its cause, exactly as it drops the suffixed
+// sibling; the same window with headroom or a passed reset paces nothing away.
+func TestOptionsDropABareAgyModelOnItsSpentPool(t *testing.T) {
+	now := 1000.0
+	labels := func(_, m string) (Label, bool) { return Label{Family: "gemini", Tier: "top"}, true }
+	kinds := map[string][]string{"code": {"gemini"}}
+	agyo := func(used, reset float64) []Profile {
+		return []Profile{{Name: "agy", Class: "subscription", Enabled: true,
+			Models: []string{"gemini-4-neon", "gemini-4-neon-high"},
+			Windows: []Window{{Name: "7d", Used: used, ResetsAt: reset, Length: 604800,
+				Models: []string{"gemini-4-neon", "gemini-4-neon-high", "gemini-4-neon-low"}}}}}
+	}
+	for _, c := range []struct {
+		name        string
+		used        float64
+		reset       float64
+		wantDropped bool
+	}{
+		{"spent with its reset ahead", 1, now + 86400, true},
+		{"headroom left", 0.5, now + 86400, false},
+		{"spent but already reset", 1, now - 1, false},
+	} {
+		opts, dropped, err := Options(Task{Kind: "code", Tier: "top"}, agyo(c.used, c.reset), labels, kinds, now, Pin{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		joined := strings.Join(dropped, "\n")
+		if c.wantDropped {
+			for _, want := range []string{
+				"agy/gemini-4-neon: its quota pool is used up",
+				"agy/gemini-4-neon-high: its quota pool is used up",
+			} {
+				if !strings.Contains(joined, want) {
+					t.Errorf("%s: dropped missing %q from:\n%s", c.name, want, joined)
+				}
+			}
+			if len(opts) != 0 {
+				t.Errorf("%s: a spent pool still offered %+v", c.name, opts)
+			}
+			continue
+		}
+		if strings.Contains(joined, "its quota pool is used up") {
+			t.Errorf("%s: dropped names a used-up pool it should not:\n%s", c.name, joined)
+		}
+		if len(opts) == 0 {
+			t.Errorf("%s: the profile offered nothing; dropped:\n%s", c.name, joined)
+		}
+	}
+}
+
 func TestOnlyLimitsATierWithNoFallback(t *testing.T) {
 	labels := func(_, m string) (Label, bool) { return HeuristicLabel(m), true }
 	ps := []Profile{{Name: "gw", Class: "api", Models: []string{"claude-haiku-5", "qwen-9-flash"}, Enabled: true}}
