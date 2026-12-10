@@ -389,6 +389,17 @@ func (w *acpWorker) send(obj any) error {
 	return err
 }
 
+// waitStderr waits briefly for the subprocess to finish exiting so any error
+// written to stderr before exit is flushed before we surface a generic pipe or
+// EOF error.
+func (w *acpWorker) waitStderr() string {
+	select {
+	case <-w.waitDone:
+	case <-time.After(500 * time.Millisecond):
+	}
+	return strings.TrimSpace(w.stderr.String())
+}
+
 func (w *acpWorker) roundTrip(ctx context.Context, method string, params any, sink *acpStreamSink) (json.RawMessage, error) {
 	id := w.nextID
 	w.nextID++
@@ -398,6 +409,9 @@ func (w *acpWorker) roundTrip(ctx context.Context, method string, params any, si
 		"method":  method,
 		"params":  params,
 	}); err != nil {
+		if msg := w.waitStderr(); msg != "" {
+			return nil, errors.New(msg)
+		}
 		return nil, fmt.Errorf("%w: write acp %s: %v", errACPWorkerGone, method, err)
 	}
 	wantID := fmt.Sprintf("%d", id)
@@ -455,11 +469,10 @@ func (w *acpWorker) roundTrip(ctx context.Context, method string, params any, si
 	if ctx.Err() != nil {
 		return nil, ctx.Err()
 	}
-	msg := strings.TrimSpace(w.stderr.String())
-	if msg == "" {
-		return nil, fmt.Errorf("%w before answering %s", errACPWorkerGone, method)
+	if msg := w.waitStderr(); msg != "" {
+		return nil, errors.New(msg)
 	}
-	return nil, errors.New(msg)
+	return nil, fmt.Errorf("%w before answering %s", errACPWorkerGone, method)
 }
 
 func (w *acpWorker) runTurn(
