@@ -306,7 +306,11 @@ func (s *Server) buildMessagesPrompt(req messagesRequest) (prompt, tag string, a
 			sys = noToolsNote
 		}
 	}
-	return buildPrompt(sys, req.Messages), tag, allowed, hasActiveTools, nil
+	prompt = buildPrompt(sys, req.Messages)
+	if hasActiveTools && prompt != "" {
+		prompt += "\n\n" + formatToolFooter(tag, tools, req.ToolChoice)
+	}
+	return prompt, tag, allowed, hasActiveTools, nil
 }
 
 func (s *Server) countTokens(w http.ResponseWriter, r *http.Request) {
@@ -637,8 +641,15 @@ func runAgyWith(ctx context.Context, agy string, opts agyOpts, prompt string, on
 		return Result{}, fmt.Errorf("encode this turn's prompt: %w", err)
 	}
 	// -p= is one token: a bare -p takes the next argument as its prompt, and
-	// the empty form sends print mode to stdin for its one turn.
-	args := []string{"--input-format", "stream-json", "--output-format", "stream-json", "--disable-slash-commands"}
+	// the empty form sends print mode to stdin for its one turn. Strict
+	// toolPermission overrides any user settings.json always-proceed so agy
+	// cannot silently execute its own built-in tools behind the client harness.
+	args := []string{
+		"--input-format", "stream-json",
+		"--output-format", "stream-json",
+		"--disable-slash-commands",
+		"--settings", `{"toolPermission":"strict"}`,
+	}
 	if opts.model != "" {
 		args = append(args, "--model", opts.model)
 	}

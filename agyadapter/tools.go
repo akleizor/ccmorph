@@ -69,21 +69,29 @@ func activeTools(tools []toolDef, choice *toolChoice) ([]toolDef, map[string]boo
 	return named, allowed, nil
 }
 
+func toolChoiceRule(choice *toolChoice) string {
+	if choice == nil {
+		return ""
+	}
+	switch choice.Type {
+	case "any":
+		return "REQUIRED: You MUST invoke at least one of the available client tools in this turn."
+	case "tool":
+		if choice.Name != "" {
+			return "REQUIRED: You MUST invoke the client tool named " + choice.Name + " in this turn."
+		}
+	}
+	return ""
+}
+
 // formatToolInstructions builds the system preamble instructing agy to act as
 // a raw Anthropic Messages API backend and emit client tool calls via <tag>.
 func formatToolInstructions(tag string, tools []toolDef, choice *toolChoice) string {
 	openTag := "<" + tag + ">"
 	closeTag := "</" + tag + ">"
 	reqLine := ""
-	if choice != nil {
-		switch choice.Type {
-		case "any":
-			reqLine = "5. REQUIRED: You MUST invoke at least one of the available client tools in this turn.\n"
-		case "tool":
-			if choice.Name != "" {
-				reqLine = "5. REQUIRED: You MUST invoke the client tool named " + choice.Name + " in this turn.\n"
-			}
-		}
+	if rule := toolChoiceRule(choice); rule != "" {
+		reqLine = "5. " + rule + "\n"
 	}
 	raw, _ := json.Marshal(tools)
 	return fmt.Sprintf(
@@ -95,6 +103,35 @@ func formatToolInstructions(tag string, tools []toolDef, choice *toolChoice) str
 			"4. You may emit brief text before tool calls and multiple %s...%s blocks for parallel tool calls. After emitting tool call blocks, STOP immediately; do not guess or fabricate tool results.\n"+
 			"%s\nAvailable client tools (JSON):\n%s",
 		openTag, closeTag, openTag, closeTag, reqLine, raw,
+	)
+}
+
+// formatToolFooter returns a brief reminder placed after the conversation so
+// long system prompts do not push the client-tool protocol out of immediate
+// attention. Non-MCP tools (such as Agent, Bash, Read, StructuredOutput) are
+// always named even when many MCP tools are attached.
+func formatToolFooter(tag string, tools []toolDef, choice *toolChoice) string {
+	openTag := "<" + tag + ">"
+	closeTag := "</" + tag + ">"
+	names := make([]string, 0, len(tools))
+	for _, t := range tools {
+		if len(names) < 25 || !strings.HasPrefix(t.Name, "mcp__") {
+			names = append(names, t.Name)
+		}
+	}
+	extra := ""
+	if omitted := len(tools) - len(names); omitted > 0 {
+		extra = fmt.Sprintf(" (+%d more declared above)", omitted)
+	}
+	req := ""
+	if rule := toolChoiceRule(choice); rule != "" {
+		req = " " + rule
+	}
+	return fmt.Sprintf(
+		"[Anthropic API Bridge Reminder: Your ONLY usable tools are the client tools declared above (%s%s). "+
+			"Built-in Antigravity tools are disabled. "+
+			"To call a client tool, emit raw %s{\"name\":\"TOOL_NAME\",\"input\":{...}}%s and stop.%s]",
+		strings.Join(names, ", "), extra, openTag, closeTag, req,
 	)
 }
 
