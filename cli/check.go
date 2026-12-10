@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/akleizor/ccmorph/adapter"
+	"github.com/akleizor/ccmorph/ctxwindow"
 	"github.com/akleizor/ccmorph/profile"
 	"github.com/akleizor/ccmorph/quota"
 	"github.com/akleizor/ccmorph/util"
@@ -107,7 +108,7 @@ func (l *launcher) check(args []string) int {
 		line := ""
 		switch {
 		case target != "":
-			line = fmt.Sprintf("%s %s: couldn't connect to %s", name, model, profile.RedactURL(target))
+			line = fmt.Sprintf("%s %s: couldn't connect to %s", name, model, checkEndpoint(target))
 			if r.Note != "" {
 				line += " (" + r.Note + ")"
 			}
@@ -132,4 +133,11 @@ func (l *launcher) check(args []string) int {
 		return 1
 	}
 	return 0
+}
+
+// checkEndpoint is the redacted base URL adapter.Check dials. ctxwindow.APIURL
+// drops any query and fragment before dialing, so redacting that dialed base
+// keeps the query private without letting an `@` in it hide the endpoint.
+func checkEndpoint(target string) string {
+	return profile.RedactURL(ctxwindow.APIURL(target, ""))
 }

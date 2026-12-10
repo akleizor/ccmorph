@@ -498,42 +498,159 @@ def test_docs_claim_guard_checks_generic_update_ref_issue_1050(tmp_path, monkeyp
 # optional `fzf` offer through the package manager stays legal.
 STALE_CLAUDE_INSTALL = re.compile(
     r"names? the command to install a missing `?claude`?"
-    r"|names? the command for the package manager", re.I)
-# The list the guide's Required paragraph carried. Any of these beside claude
-# is the per-OS install promise in another spelling; the optional fzf row,
-# which legitimately offers the package manager, is outside that paragraph.
-PKG_MANAGER_NAMES = re.compile(r"\b(?:brew|apt-get|dnf|apk|pacman|zypper)\b", re.I)
+    r"|names? the command for the package manager"
+    r"|\bpackage[- ]managers?\b"
+    r"|offers? to install"
+    r"|\b(?:prints?|suggests?|gives?|shows?)\s+(?:you\s+)?(?:the|an?)\s+(?:install\s+)?command\b"
+    r"|\b(?:runs?|executes?)\b[^.\n]*\b(?:install|claude-code)\b",
+    re.I,
+)
+# Any package manager named beside `claude` is the per-OS install promise in
+# another spelling; optional `fzf`/`cliproxyapi` and Homebrew-to-install-ccmorph
+# notes live in separate bullets/rows that do not mention `claude`.
+PKG_MANAGER_NAMES = re.compile(
+    r"\b(?:brew|homebrew|apt|apt-get|dnf|yum|apk|pacman|zypper|port|pkg|nix|winget|choco|scoop)\b",
+    re.I,
+)
 CLAUDE_SETUP_PAGE = re.compile(
     r"setup page|docs\.anthropic\.com/en/docs/claude-code/setup", re.I)
+CLAUDE_STOPS = re.compile(r"\b(?:stops?|refuses?)\b", re.I)
+
+
+def _claude_requirement_blocks(requirements_raw):
+    blocks = re.split(r"\n(?=[-*+] |\s*\n)", requirements_raw.strip())
+    return [
+        flat for block in blocks
+        if (flat := _flatten(block)) and re.search(r"\bclaude\b", flat, re.I)
+    ]
 
 
 def test_docs_describe_the_installers_missing_claude_behavior_issue_1332():
     """#1332: both documents described an installer that names a package-manager
     install command for a missing `claude`; install.sh refuses without it, links
-    to Claude Code's setup page and stops. The docs must describe that
-    behaviour, and the guide must not list the package managers beside it."""
-    requirements = _flatten(
-        (ROOT / "README.md").read_text(encoding="utf-8").split("## Requirements", 1)[1]
-        .split("## Install", 1)[0])
-    assert not STALE_CLAUDE_INSTALL.search(requirements), (
-        "README.md's Requirements still promises a package-manager command for "
-        f"a missing claude: {requirements}")
-    assert CLAUDE_SETUP_PAGE.search(requirements), (
+    to Claude Code's setup page and stops. Both the README's `claude`
+    requirement block(s) and the guide's Required paragraph must describe that
+    behaviour and must not name a package manager or install command beside
+    `claude`."""
+    requirements_raw = (
+        (ROOT / "README.md").read_text(encoding="utf-8")
+        .split("## Requirements", 1)[1]
+        .split("## Install", 1)[0]
+    )
+    claude_blocks = _claude_requirement_blocks(requirements_raw)
+    assert claude_blocks, "README.md's Requirements no longer mentions claude"
+    for block in claude_blocks:
+        assert not STALE_CLAUDE_INSTALL.search(block), (
+            "README.md's Requirements still promises a package-manager or "
+            f"install command for a missing claude: {block}")
+        assert not PKG_MANAGER_NAMES.search(block), (
+            "README.md's Requirements still names a package manager beside "
+            f"claude: {block}")
+    assert any(CLAUDE_SETUP_PAGE.search(b) for b in claude_blocks), (
         "README.md's Requirements no longer says the installer points a reader "
         "with no claude at Claude Code's setup page")
+    assert any(CLAUDE_STOPS.search(b) for b in claude_blocks), (
+        "README.md's Requirements no longer says the installer stops or refuses "
+        "when claude is missing")
 
     required = _flatten(
         GUIDE.read_text(encoding="utf-8").split("**Required:**", 1)[1]
         .split("**Optional**", 1)[0])
     assert not STALE_CLAUDE_INSTALL.search(required), (
         "docs/guide.md's Required paragraph still promises a package-manager "
-        f"command for a missing claude: {required}")
+        f"or install command for a missing claude: {required}")
     assert not PKG_MANAGER_NAMES.search(required), (
         "docs/guide.md's Required paragraph still lists a package manager "
         f"beside claude: {required}")
     assert CLAUDE_SETUP_PAGE.search(required), (
         "docs/guide.md's Required paragraph no longer says the installer points "
         "a reader with no claude at Claude Code's setup page")
+    assert CLAUDE_STOPS.search(required), (
+        "docs/guide.md's Required paragraph no longer says the installer stops "
+        "or refuses when claude is missing")
+
+
+def test_docs_claim_guard_catches_reworded_claude_install_promises_issue_1332(
+    tmp_path, monkeypatch
+):
+    """#1332: prove the missing-claude doc guard catches reworded
+    package-manager promises in both README.md and docs/guide.md even when the
+    setup-page reference stays intact."""
+    import pytest
+
+    for name in ("README.md", "docs/guide.md"):
+        copy = tmp_path / name
+        copy.parent.mkdir(parents=True, exist_ok=True)
+        copy.write_bytes((ROOT / name).read_bytes())
+    monkeypatch.setitem(globals(), "ROOT", tmp_path)
+    monkeypatch.setitem(globals(), "GUIDE", tmp_path / "docs/guide.md")
+
+    test_docs_describe_the_installers_missing_claude_behavior_issue_1332()
+
+    readme = tmp_path / "README.md"
+    readme_orig = readme.read_text(encoding="utf-8")
+    readme_old = (
+        "If `claude` is missing, the installer\n"
+        "  points to Claude Code's setup page and stops."
+    )
+    assert readme_old in readme_orig
+    for bad_sentence, diagnostic in (
+        (
+            "If `claude` is missing, the installer runs `brew install claude-code` "
+            "or points to Claude Code's setup page and stops.",
+            "package-manager or install command|package manager",
+        ),
+        (
+            "If `claude` is missing, the installer points to Claude Code's setup "
+            "page (or Homebrew) and stops.",
+            "package manager",
+        ),
+        (
+            "If `claude` is missing, the installer suggests a package manager "
+            "command or points to Claude Code's setup page and stops.",
+            "package-manager or install command",
+        ),
+        (
+            "If `claude` is missing, the installer points to Claude Code's setup "
+            "page.",
+            "stops or refuses",
+        ),
+    ):
+        readme.write_text(
+            readme_orig.replace(readme_old, bad_sentence, 1), encoding="utf-8"
+        )
+        with pytest.raises(AssertionError, match=diagnostic):
+            test_docs_describe_the_installers_missing_claude_behavior_issue_1332()
+    readme.write_text(readme_orig, encoding="utf-8")
+
+    guide = tmp_path / "docs/guide.md"
+    guide_orig = guide.read_text(encoding="utf-8")
+    guide_old = (
+        "If `claude` is missing, it\n"
+        "points to Claude Code's setup page\n"
+        "(https://docs.anthropic.com/en/docs/claude-code/setup) and stops."
+    )
+    assert guide_old in guide_orig
+    for bad_sentence, diagnostic in (
+        (
+            "If `claude` is missing, it runs `brew install claude-code` or "
+            "points to Claude Code's setup page "
+            "(https://docs.anthropic.com/en/docs/claude-code/setup) and stops.",
+            "package-manager or install command|package manager",
+        ),
+        (
+            "If `claude` is missing, it suggests your package manager or points "
+            "to Claude Code's setup page "
+            "(https://docs.anthropic.com/en/docs/claude-code/setup) and stops.",
+            "package-manager or install command",
+        ),
+    ):
+        guide.write_text(
+            guide_orig.replace(guide_old, bad_sentence, 1), encoding="utf-8"
+        )
+        with pytest.raises(AssertionError, match=diagnostic):
+            test_docs_describe_the_installers_missing_claude_behavior_issue_1332()
+    guide.write_text(guide_orig, encoding="utf-8")
 
 
 def test_shipped_templates_use_generic_names_issue_1218():

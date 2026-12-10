@@ -134,6 +134,114 @@ func TestCheckConnectionFailureNamesTheRedactedEndpoint(t *testing.T) {
 	if len(got) != 5 || got["ok"] != false || got["status"] != float64(0) || got["note"] != "connection refused" {
 		t.Fatalf("got %v", got)
 	}
+
+	// A query or fragment holding `@` stays private without hiding the dialed
+	// endpoint behind `<redacted>`.
+	qState, qProfiles := t.TempDir(), t.TempDir()
+	qBase := fmt.Sprintf("http://bob:%s@127.0.0.1:%d/anthropic?x=a@b#c@d", "check-canary", port)
+	qConf := "type=apikey\napi_key=test-key\nbase_url=" + qBase + "\n"
+	if err := os.WriteFile(filepath.Join(qState, "gw.conf"), []byte(qConf), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	ql := &launcher{dir: qState, profileDirs: qProfiles}
+	out, errText, rc = checkOutput(t, ql, "gw", "some-model")
+	if rc != 1 {
+		t.Fatalf("query-@ rc %d, want 1; stderr %s", rc, errText)
+	}
+	if !strings.Contains(out, want) {
+		t.Fatalf("query-@ stdout %q, want %q", out, want)
+	}
+	for _, banned := range []string{"<redacted>", "check-canary", "x=a@b", "a@b", "c@d", "dial tcp", "HTTP 0", "on anthropic"} {
+		if strings.Contains(out+errText, banned) {
+			t.Fatalf("query-@ output carries %q:\n%s%s", banned, out, errText)
+		}
+	}
+}
+
+// TestCheckConnectionFailureIdentifiesEndpointWithQueryAt exercises the full
+// check connection-failure path against an unbindable loopback port (127.0.0.1:0,
+// which fails immediately without net.Listen) so a query or fragment carrying
+// `@` stays private while the diagnostic still names the dialed endpoint.
+func TestCheckConnectionFailureIdentifiesEndpointWithQueryAt(t *testing.T) {
+	hideRouteEnv(t)
+	cases := []struct {
+		name   string
+		base   string
+		want   string
+		banned []string
+	}{
+		{
+			name:   "query with @",
+			base:   "http://127.0.0.1:0/anthropic?x=a@b",
+			want:   "gw some-model: couldn't connect to http://127.0.0.1:0/anthropic (",
+			banned: []string{"<redacted>", "x=a@b", "a@b", "dial tcp", "HTTP 0", "on anthropic"},
+		},
+		{
+			name:   "userinfo and @ in query and fragment",
+			base:   "http://bob:" + "check-canary" + "@127.0.0.1:0/anthropic?x=a@b#c@d",
+			want:   "gw some-model: couldn't connect to http://127.0.0.1:0/anthropic (",
+			banned: []string{"<redacted>", "check-canary", "x=a@b", "a@b", "c@d", "dial tcp", "HTTP 0", "on anthropic"},
+		},
+		{
+			name:   "fragment with @",
+			base:   "http://127.0.0.1:0/anthropic#x=a@b",
+			want:   "gw some-model: couldn't connect to http://127.0.0.1:0/anthropic (",
+			banned: []string{"<redacted>", "x=a@b", "a@b", "dial tcp", "HTTP 0", "on anthropic"},
+		},
+		{
+			name:   "host-shaped @ in query on bare host:port",
+			base:   "http://127.0.0.1:0?x=a@other:8080",
+			want:   "gw some-model: couldn't connect to http://127.0.0.1:0 (",
+			banned: []string{"<redacted>", "other:8080", "x=a@other", "dial tcp", "HTTP 0", "on anthropic"},
+		},
+		{
+			name:   "percent-encoded path with @ in query",
+			base:   "http://bob:" + "check-canary" + "@127.0.0.1:0/team%2Fone?x=a@b",
+			want:   "gw some-model: couldn't connect to http://127.0.0.1:0/team%2Fone (",
+			banned: []string{"<redacted>", "check-canary", "team/one", "x=a@b", "a@b", "dial tcp", "HTTP 0", "on anthropic"},
+		},
+		{
+			name:   "plain query and fragment",
+			base:   "http://127.0.0.1:0/anthropic?k=v#frag",
+			want:   "gw some-model: couldn't connect to http://127.0.0.1:0/anthropic (",
+			banned: []string{"<redacted>", "k=v", "frag", "dial tcp", "HTTP 0", "on anthropic"},
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			state, profiles := t.TempDir(), t.TempDir()
+			conf := "type=apikey\napi_key=test-key\nbase_url=" + tc.base + "\n"
+			if err := os.WriteFile(filepath.Join(state, "gw.conf"), []byte(conf), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			l := &launcher{dir: state, profileDirs: profiles}
+			out, errText, rc := checkOutput(t, l, "gw", "some-model")
+			if rc != 1 {
+				t.Fatalf("rc %d, want 1; stderr %s", rc, errText)
+			}
+			if !strings.HasPrefix(out, tc.want) {
+				t.Fatalf("stdout %q, want prefix %q", out, tc.want)
+			}
+			for _, banned := range tc.banned {
+				if strings.Contains(out+errText, banned) {
+					t.Fatalf("output carries %q:\n%s%s", banned, out, errText)
+				}
+			}
+		})
+	}
+	// Valid URLs without a local port (including profile/redact_test.go's
+	// query-@ shape) and malformed credentials stay redacted without touching
+	// external DNS.
+	for _, tc := range []struct{ raw, want string }{
+		{"https://gw.internal/api?x=a@b", "https://gw.internal/api"},
+		{"https://gw.internal/api#x=a@b", "https://gw.internal/api"},
+		{"https://gw.internal:8443/api?x=a@b:8080", "https://gw.internal:8443/api"},
+		{"http://alice:pa?ss@proxy:3128", "http://proxy:3128"},
+	} {
+		if got := checkEndpoint(tc.raw); got != tc.want {
+			t.Errorf("checkEndpoint(%q) = %q, want %q", tc.raw, got, tc.want)
+		}
+	}
 }
 
 // TestCheckPreDialFailureKeepsItsOwnWords is the other half of #1332: a failure
