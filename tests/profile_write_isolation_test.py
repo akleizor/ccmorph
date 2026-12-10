@@ -4,8 +4,9 @@ A session that exports ccmorph's profile-path handoff (_CCMORPH_DIR,
 _CCMORPH_PROFILE_DIRS) or the public roots (XDG_CONFIG_HOME, CCMORPH_STATE_DIR)
 reaches every child the suite starts. The CLI's fromEnv prefers the private
 handoff over the public roots, so a test that pins only CCMORPH_STATE_DIR in its
-subprocess env still wrote wherever the invoking session pointed — the escape
-the December report saw as profiles it did not recognise.
+subprocess env still writes wherever the invoking session points. That is a
+mechanism which can leave profiles a person does not recognise; it demonstrates
+the escape, not where the profiles in the December report came from.
 
 The suite discards those four inherited overrides at session start (conftest's
 pytest_sessionstart); a test that sets one itself, after that point, keeps it.

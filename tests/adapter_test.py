@@ -1467,13 +1467,7 @@ class AdapterTest(unittest.TestCase):
         # endpoint address directly instead.
         finder = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
         try:
-            try:
-                finder.connect(("10.255.255.255", 1))   # picks the route; sends nothing
-            except OSError:
-                # A runner with no route off loopback cannot name a second
-                # address; the wildcard-probe conflict this guards cannot exist
-                # there either.
-                self.skipTest("no second address reachable on this machine")
+            finder.connect(("10.255.255.255", 1))   # picks the route; sends nothing
             lan = finder.getsockname()[0]
         finally:
             finder.close()

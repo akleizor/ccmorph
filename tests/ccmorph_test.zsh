@@ -1833,16 +1833,24 @@ _ccm_isolation_root() {
 }
 
 # Runs one fresh suite child for the writer canary: $1 the wrapper's temp tree,
-# $2 a case label, $3 the selected test, $4 a space-separated list of synthetic
-# roots to watch, and the rest NAME=VALUE overrides for the child. Fails unless
-# the child exits 0, prints exactly "PASS: <test>", and leaves every watched
-# root byte-for-byte as it found it. HOME, ZDOTDIR and TMPDIR are separate
-# scratch directories, so no fixture can land in the wrapper's environment.
+# $2 a case label, $3 the selected test, then the synthetic roots to watch, a
+# `--`, and any NAME=VALUE overrides for the child. Roots and overrides travel
+# as separate arguments, so a path holding a space (or '=') is still one root.
+# The child gets a fixed environment through `env -i`: only a scratch HOME,
+# ZDOTDIR and TMPDIR, a scratch state home, the suite's own knobs, and the
+# case's overrides, never the runner's ambient exports (a suite control such as
+# CCMORPH_TIMEOUT_REPRO must not reach the child). Fails unless the child exits
+# 0, prints exactly one PASS line and it is "PASS: <test>", ends on its
+# one-test summary, and leaves every watched root byte-for-byte as it found it.
 _ccm_isolation_run() {
-  local work="$1" label="$2" test="$3" root_list="$4" root out after
-  shift 4
+  local work="$1" label="$2" test="$3" root out after
+  shift 3
   local -a roots before
-  roots=(${=root_list})
+  while (( $# )) && [[ "$1" != -- ]]; do
+    roots+=("$1")
+    shift
+  done
+  (( $# )) && shift
   local home zdotdir tmp
   home=$(mktemp -d "$work/$label.home.XXXXXX")
   zdotdir=$(mktemp -d "$work/$label.zdotdir.XXXXXX")
@@ -1851,10 +1859,8 @@ _ccm_isolation_run() {
     before+=("$(_ccm_isolation_state "$root")")
   done
   out="$work/$label.out"
-  env -u XDG_CONFIG_HOME -u CCMORPH_STATE_DIR -u _CCMORPH_DIR -u _CCMORPH_PROFILE_DIRS \
-    -u XDG_STATE_HOME -u CCMORPH_TEST_SHARD -u CCMORPH_TEST_SHARD_AUTO -u CCMORPH_TEST_JOBS \
-    -u CCMORPH_TEST_FILTER -u CCMORPH_TEST_LOG \
-    HOME="$home" ZDOTDIR="$zdotdir" TMPDIR="$tmp" XDG_STATE_HOME="$tmp/state" \
+  env -i PATH="$ORIGINAL_PATH" LANG=C.UTF-8 \
+    HOME="$home" ZDOTDIR="$zdotdir" TMPDIR="$tmp" TMPPREFIX="$tmp/zsh" XDG_STATE_HOME="$tmp/state" \
     CCMORPH_TEST_SHARD=0/1 CCMORPH_TEST_JOBS=1 CCMORPH_TEST_FILTER="$test" \
     "$@" zsh "$SCRIPT_DIR/ccmorph_test.zsh" > "$out" 2>&1
   local -i rc=$?
@@ -1863,8 +1869,18 @@ _ccm_isolation_run() {
     print -u2 -- "$(<"$out")"
     return 1
   fi
-  if [[ $'\n'"$(<"$out")"$'\n' != *$'\n'"PASS: $test"$'\n'* ]]; then
-    print -u2 -- "the '$label' child did not print exactly 'PASS: $test':"
+  if [[ "$(grep -cxF -- "PASS: $test" "$out")" != 1 ]]; then
+    print -u2 -- "the '$label' child did not print exactly one line 'PASS: $test':"
+    print -u2 -- "$(<"$out")"
+    return 1
+  fi
+  if [[ "$(grep -c '^PASS:' "$out")" != 1 ]]; then
+    print -u2 -- "the '$label' child printed another PASS line beside the selected test:"
+    print -u2 -- "$(<"$out")"
+    return 1
+  fi
+  if [[ "$(grep -cxF -- 'All 1 tests passed' "$out")" != 1 ]]; then
+    print -u2 -- "the '$label' child did not end on 'All 1 tests passed':"
     print -u2 -- "$(<"$out")"
     return 1
   fi
@@ -1884,12 +1900,13 @@ _ccm_isolation_run() {
 
 # GH-1305: the profile paths are inherited environment, and one real CLI add is
 # all it takes for a fixture to write into the invoking session's state. Each
-# case runs the writer canary in its own suite process under a hostile
-# environment; the historical unscoped fixture runs too, because it creates its
-# conf after setup_home and must keep passing with every override set. The
-# private case is the escape the suite-start scrub closes: _CCMORPH_DIR and
-# _CCMORPH_PROFILE_DIRS independently redirected, which no public-root scrub
-# reaches. Remove that one arm and this case fails.
+# case runs the writer canary in its own suite process whose environment is
+# built from scratch (`env -i`), so the runner's own exports cannot skip or
+# alter the selected test; the historical unscoped fixture runs too, because it
+# creates its conf after setup_home and must keep passing with every override
+# set. The private case is the escape the suite-start scrub closes:
+# _CCMORPH_DIR and _CCMORPH_PROFILE_DIRS independently redirected, which no
+# public-root scrub reaches. Remove that one arm and this case fails.
 test_profile_write_isolation_from_runner_state() {
   local canary=test_profile_write_isolation_canary
   local unscoped=test_a_route_scoped_probe_beats_the_endpoint_declaration
@@ -1898,24 +1915,27 @@ test_profile_write_isolation_from_runner_state() {
   _ccm_test_homes+=("$work")
 
   # No overrides: the fixture's scratch HOME is its state root.
-  _ccm_isolation_run "$work" none "$canary" '' || rc=1
+  _ccm_isolation_run "$work" none "$canary" -- || rc=1
 
   # XDG_CONFIG_HOME alone: the state root is $XDG_CONFIG_HOME/ccmorph.
   xdg=$(_ccm_isolation_root "$work" xdg)
   mkdir -p "$xdg/ccmorph"
   print -r -- 'sentinel:xdg:do-not-touch' > "$xdg/ccmorph/operator.conf"
-  _ccm_isolation_run "$work" xdg "$canary" "$xdg" "XDG_CONFIG_HOME=$xdg" || rc=1
+  _ccm_isolation_run "$work" xdg "$canary" "$xdg" -- "XDG_CONFIG_HOME=$xdg" || rc=1
 
   # CCMORPH_STATE_DIR alone.
   state=$(_ccm_isolation_root "$work" state)
-  _ccm_isolation_run "$work" state "$canary" "$state" "CCMORPH_STATE_DIR=$state" || rc=1
+  _ccm_isolation_run "$work" state "$canary" "$state" -- "CCMORPH_STATE_DIR=$state" || rc=1
 
   # The private launcher handoff, its two roots independently redirected: a
   # conf in one and a provisioned home under the other make a missed scrub
-  # fail on both halves of the write.
-  pstate=$(_ccm_isolation_root "$work" pstate)
-  pdirs=$(_ccm_isolation_root "$work" pdirs)
-  _ccm_isolation_run "$work" private "$canary" "$pstate $pdirs" \
+  # fail on both halves of the write. The roots sit under a directory with a
+  # space in its name, so a joined root list would watch the wrong paths.
+  local spaced="$work/operator roots"
+  mkdir -p "$spaced"
+  pstate=$(_ccm_isolation_root "$spaced" pstate)
+  pdirs=$(_ccm_isolation_root "$spaced" pdirs)
+  _ccm_isolation_run "$work" private "$canary" "$pstate" "$pdirs" -- \
     "_CCMORPH_DIR=$pstate" "_CCMORPH_PROFILE_DIRS=$pdirs" || rc=1
 
   # The historical unscoped fixture, with every hostile root set at once: it
@@ -1927,7 +1947,7 @@ test_profile_write_isolation_from_runner_state() {
   sstate=$(_ccm_isolation_root "$work" sstate)
   sdirm=$(_ccm_isolation_root "$work" sdirm)
   sdirp=$(_ccm_isolation_root "$work" sdirp)
-  _ccm_isolation_run "$work" unscoped "$unscoped" "$sxdg $sstate $sdirm $sdirp" \
+  _ccm_isolation_run "$work" unscoped "$unscoped" "$sxdg" "$sstate" "$sdirm" "$sdirp" -- \
     "XDG_CONFIG_HOME=$sxdg" "CCMORPH_STATE_DIR=$sstate" \
     "_CCMORPH_DIR=$sdirm" "_CCMORPH_PROFILE_DIRS=$sdirp" || rc=1
 
