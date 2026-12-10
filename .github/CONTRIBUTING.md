@@ -14,7 +14,7 @@ and mostly wait on process spawns, so one after another is about three minutes
 while at once it is about a minute on a quiet host, and one minute is the
 ceiling. Never chain the suites sequentially. One suite at a time:
 `zsh tests/ccmorph_test.zsh` (shards across the cores that help; about 40 s),
-`zsh tests/install_test.zsh` (shards 4 ways; `CCMORPH_INSTALL_JOBS=1` for serial),
+`zsh tests/install_test.zsh` (shards 8 ways; `CCMORPH_INSTALL_JOBS=1` for serial),
 `zsh tests/cli_configure_test.zsh`, or
 `CCMORPH_LIB_DIR="$PWD/lib" uv run python -m pytest tests/ -q`
 (parallel by default: the pytest packages ride in pyproject.toml's default test

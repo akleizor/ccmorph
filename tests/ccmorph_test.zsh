@@ -115,13 +115,19 @@ _ccm_test_jobs() {
 }
 if [[ -z "${CCMORPH_TEST_SHARD:-}" ]] && (( ${CCMORPH_TEST_JOBS:-$(_ccm_test_jobs)} > 1 )); then
   typeset -i jobs=${CCMORPH_TEST_JOBS:-$(_ccm_test_jobs)} shard rc=0
+  typeset -i g_idx=0 g_total=1
+  if [[ -n "${CCMORPH_TEST_GROUP:-}" ]]; then
+    g_idx=${CCMORPH_TEST_GROUP%/*}
+    g_total=${CCMORPH_TEST_GROUP#*/}
+  fi
+  typeset -i total_shards=$(( jobs * g_total ))
   typeset -a pids
   # CCMORPH_TEST_SHARD_AUTO marks this suite's own workers: an empty shard is
   # a product of the fan-out, not a selection the operator requested, so the
   # summary guard exempts these workers from the shard arm only. It is set
   # nowhere else; scrub_runner_env keeps CCMORPH_TEST* through to each worker.
   for (( shard = 0; shard < jobs; shard++ )); do
-    CCMORPH_TEST_SHARD="$shard/$jobs" CCMORPH_TEST_SHARD_AUTO=1 zsh "$0" "$@" & pids+=($!)
+    CCMORPH_TEST_SHARD="$(( g_idx * jobs + shard ))/$total_shards" CCMORPH_TEST_SHARD_AUTO=1 zsh "$0" "$@" & pids+=($!)
   done
   for pid in $pids; do wait $pid || rc=1; done
   exit $rc

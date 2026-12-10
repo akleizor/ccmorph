@@ -31,7 +31,7 @@ override MAIN_COMMIT := $(call exact_commit,$(MAIN_REF))
 DIST := dist
 TARBALL := $(DIST)/ccmorph-$(TAG).tar.gz
 
-.PHONY: help shim test test-go test-file verify gate gate-launch gate-install gate-configure gate-py check-psgrace boundaries check-version tag-on-main dist release clean
+.PHONY: help shim test test-go test-go-vet test-go-default test-go-umask test-go-proxy test-go-session test-go-tier test-file verify gate gate-launch gate-install gate-configure gate-py check-psgrace boundaries check-version tag-on-main dist release clean
 
 help:
 	@echo "ccmorph $(VERSION)"
@@ -107,25 +107,38 @@ test: gate
 # And once more under the env a live ccmorph session itself carries, so a test
 # that reads the session's ANTHROPIC_BASE_URL or https_proxy fails on the dev
 # machine that runs it from inside a session, not only on that machine (#973).
-test-go:
+# The five passes are independent processes with their own scratch dirs, so they run at once
+# (`make -j`): vet once, build once to warm the cache, then every pass in parallel. Each pass
+# buffers its output and prints it whole when it ends, so logs never interleave; a red pass
+# prints its own message and exits non-zero, and make reports the first failure.
+GOTEST_RUN = out=$$(mktemp); ( $(1) ) >"$$out" 2>&1; rc=$$?; cat "$$out"; rm -f "$$out"
+test-go: test-go-vet
+	@$(MAKE) --no-print-directory -j5 test-go-default test-go-umask test-go-proxy test-go-session test-go-tier
+
+test-go-vet:
 	go vet ./...
-	go test ./...
-	umask 077 && go test -count=1 ./...
-	NO_PROXY='*' no_proxy='*' go test -count=1 ./... || { echo "red under a hostile proxy env (NO_PROXY='*'): env is a tool too — a test that reads the operator's proxy env is the same failure as a test that sees the operator's bridge binary; fix it with t.Setenv in the test, not by scrubbing this line (#774, REVIEW.md)"; exit 1; }
-	ANTHROPIC_BASE_URL=http://127.0.0.1:1 https_proxy=http://127.0.0.1:1 go test -count=1 ./... || { echo "red under a hostile session env (ANTHROPIC_BASE_URL, https_proxy): env is a tool too — a test that reads the operator's session env is the same failure as a test that sees the operator's bridge binary; fix it with t.Setenv in the test, not by scrubbing this line (#973)"; exit 1; }
-# And the whole suite once more under the aliases a live ccmorph session
-# carries: the launcher exports ANTHROPIC_DEFAULT_{HAIKU,SONNET,OPUS}_MODEL
-# for every run, and every package's tests inherit them. Tests stay
-# independent of the machine that runs them: pin with t.Setenv every tier key
-# the subject reads, and pay a stub's first exec before the probe, so a test
-# that would redden on an operator's machine reddens here too.
-	ANTHROPIC_DEFAULT_HAIKU_MODEL=claude-haiku-5-5 ANTHROPIC_DEFAULT_SONNET_MODEL=claude-sonnet-5-5 ANTHROPIC_DEFAULT_OPUS_MODEL=claude-opus-5-5 go test -count=1 ./... || { echo "red under the tier env a live ccmorph session carries (ANTHROPIC_DEFAULT_HAIKU/SONNET/OPUS_MODEL): env is a tool too — the launcher exports these for every session, so every package's tests run on the machine that carries them; fix it by pinning with t.Setenv every tier env the subject reads and by paying a stub's first exec in the test, not by scrubbing this line (#1146, #1155, REVIEW.md)"; exit 1; }
+	go build ./...
+
+test-go-default:
+	@$(call GOTEST_RUN,scripts/ci/test-go-variant); [ $$rc -eq 0 ] || exit $$rc
+
+test-go-umask:
+	@$(call GOTEST_RUN,umask 077 && scripts/ci/test-go-variant -count=1); [ $$rc -eq 0 ] || exit $$rc
+
+test-go-proxy:
+	@$(call GOTEST_RUN,NO_PROXY='*' no_proxy='*' scripts/ci/test-go-variant -count=1); [ $$rc -eq 0 ] || { echo "red under a hostile proxy env (NO_PROXY='*'): env is a tool too — a test that reads the operator's proxy env is the same failure as a test that sees the operator's bridge binary; fix it with t.Setenv in the test, not by scrubbing this line (#774, REVIEW.md)"; exit 1; }
+
+test-go-session:
+	@$(call GOTEST_RUN,ANTHROPIC_BASE_URL=http://127.0.0.1:1 https_proxy=http://127.0.0.1:1 scripts/ci/test-go-variant -count=1); [ $$rc -eq 0 ] || { echo "red under a hostile session env (ANTHROPIC_BASE_URL, https_proxy): env is a tool too — a test that reads the operator's session env is the same failure as a test that sees the operator's bridge binary; fix it with t.Setenv in the test, not by scrubbing this line (#973)"; exit 1; }
+
+test-go-tier:
+	@$(call GOTEST_RUN,ANTHROPIC_DEFAULT_HAIKU_MODEL=claude-haiku-5-5 ANTHROPIC_DEFAULT_SONNET_MODEL=claude-sonnet-5-5 ANTHROPIC_DEFAULT_OPUS_MODEL=claude-opus-5-5 scripts/ci/test-go-variant -count=1); [ $$rc -eq 0 ] || { echo "red under the tier env a live ccmorph session carries (ANTHROPIC_DEFAULT_HAIKU/SONNET/OPUS_MODEL): env is a tool too — the launcher exports these for every session, so every package's tests run on the machine that carries them; fix it by pinning with t.Setenv every tier env the subject reads and by paying a stub's first exec in the test, not by scrubbing this line (#1146, #1155, REVIEW.md)"; exit 1; }
 
 # The Hive's gate on every landing, and what `make test` runs. Each suite works in
 # its own scratch homes and mostly waits on process spawns, so they overlap: 185 s
 # one after another, about a minute at once on a quiet host. Never chain them.
-gate: shim check-psgrace boundaries
-	@$(MAKE) -j5 gate-launch gate-install gate-configure gate-py test-go
+gate: shim check-psgrace
+	@$(MAKE) -j6 boundaries gate-launch gate-install gate-configure gate-py test-go
 
 gate-launch:
 	@zsh tests/ccmorph_test.zsh
@@ -152,8 +165,9 @@ verify: shim
 # the tiers below it, and nothing below the gateway tier imports quirks or adapter. A violation prints the
 # component and the import. The tool is pinned and run by version, so the module's go.mod gains nothing.
 GO_ARCH_LINT := github.com/fe3dback/go-arch-lint@v1.19.3
+GO_ARCH_LINT_CMD ?= go run $(GO_ARCH_LINT)
 boundaries:
-	@go run $(GO_ARCH_LINT) check || { echo "ERROR: an import crosses a boundary in .go-arch-lint.yml. Fix: import from the tier below, or move the code; see docs/ARCHITECTURE.md \"Import boundaries\"."; exit 1; }
+	@$(GO_ARCH_LINT_CMD) check || { echo "ERROR: an import crosses a boundary in .go-arch-lint.yml. Fix: import from the tier below, or move the code; see docs/ARCHITECTURE.md \"Import boundaries\"."; exit 1; }
 
 # Only the body of psOutput owns the ps spawn and pipe grace (#1064/#1072).
 # The Go parser guard in util/psgrace_guard_test.go sees function scope: a

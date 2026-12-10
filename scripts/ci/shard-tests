@@ -1,0 +1,43 @@
+#!/usr/bin/env python3
+"""Print the tests/*_test.py files of one shard: `shard-tests INDEX COUNT` (INDEX is 1-based).
+
+Files are dealt largest first onto the lightest shard (file size stands in for run time), so no
+shard gets all the big files. The deal is deterministic, so every shard of one run agrees on it,
+and every file lands in exactly one shard: the union of the shards is the whole suite.
+"""
+import os
+import sys
+from pathlib import Path
+
+
+def main(argv):
+    index, count = int(argv[1]), int(argv[2])
+    if not 1 <= index <= count:
+        sys.exit(f"shard-tests: INDEX must be 1..{count}, got {index}")
+    # The files tests/conftest.py ignores in a plain `pytest tests/` run stay out of every shard
+    # (timeout_verdict_test.py sleeps past the 60 s ceiling by design, #892).
+    ignored = set() if os.environ.get("CCMORPH_TIMEOUT_REPRO") else {"timeout_verdict_test.py"}
+    # Sleep/lock-bound suites run far longer than their byte size implies; weight
+    # them so they never co-locate on the same CI shard.
+    heavy_weights = {
+        "live_lock_verbs_test.py": 250_000,
+        "suite_signal_cleanup_test.py": 250_000,
+        "cli_picker_test.py": 200_000,
+        "doctor_test.py": 200_000,
+        "behaviour_coverage_test.py": 150_000,
+    }
+    def _weight(p: Path) -> int:
+        return max(p.stat().st_size, heavy_weights.get(p.name, 0))
+
+    files = sorted((f for f in Path("tests").glob("*_test.py") if f.name not in ignored),
+                   key=lambda p: (-_weight(p), p.name))
+    loads, shards = [0] * count, [[] for _ in range(count)]
+    for f in files:
+        i = loads.index(min(loads))
+        loads[i] += _weight(f)
+        shards[i].append(f.as_posix())
+    print("\n".join(sorted(shards[index - 1])))
+
+
+if __name__ == "__main__":
+    main(sys.argv)

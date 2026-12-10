@@ -22,7 +22,7 @@ REPO="${0:A:h:h}"
 # needs only its `if _own <name>` wrapper and a cost here. _own refuses a name
 # missing from the table, and the parent fails unless every unit ran exactly
 # once, so a typo costs a loud failure, not a silently lost section.
-readonly _jobs_default=4
+readonly _jobs_default=8
 typeset -gA _unit_cost=(
   basics     3   # 1 + 1b + 2: the legacy check reuses 1b's case dir
   options    4   # 1c: hostile .zshenv options, clean and flipped runs
@@ -41,13 +41,14 @@ typeset -gA _unit_cost=(
   priorversion 1 # 6b: a core that cannot answer --version falls back to lib/
   spaces      2  # 6c: a $HOME path with a space does not split _secure's argv
   optdeps    2   # 7
-  remote    12   # 8, incl. the make-dist release build
+  remote    24   # 8, incl. the make-dist release build
   windows    1   # 9
   hint       1   # 10
   pkgmgr     5   # 11
   path       9   # 12
   footer     4   # 13
-  selfupdate 17  # 14
+  selfupdate_a 9 # 14.1..14.2c
+  selfupdate_b 8 # 14.3..14.7
 )
 _own() {  # true when this process runs the unit; records it for the parent's check
   (( ${+_unit_cost[$1]} )) || { print -u2 -- "FAIL: unit '$1' is not in _unit_cost"; exit 1 }
@@ -57,9 +58,28 @@ _own() {  # true when this process runs the unit; records it for the parent's ch
 }
 if [[ -z "${CCMORPH_INSTALL_SHARD:-}" ]] && (( ${CCMORPH_INSTALL_JOBS:-$_jobs_default} > 1 )); then
   typeset -gi _jobs=${CCMORPH_INSTALL_JOBS:-$_jobs_default}
-  typeset -a _pids=(); typeset -A _load=() _deal=()
+  typeset -a _pids=() _ordered=() _active=()
+  typeset -A _load=() _deal=()
   typeset _u; typeset -gi _s _best _rc=0 _p=0 _f=0
-  for _u in ${(kO)_unit_cost}; do
+  # Sort units by descending measured cost (longest-first greedy bin packing).
+  _ordered=(${(f)"$(for _u in ${(k)_unit_cost}; do printf '%04d %s\n' "${_unit_cost[$_u]}" "$_u"; done | LC_ALL=C sort -r | awk '{print $2}')"})
+  if [[ -n "${CCMORPH_INSTALL_GROUP:-}" ]]; then
+    typeset -gi _g_idx=$(( ${CCMORPH_INSTALL_GROUP%/*} - 1 )) _g_total=${CCMORPH_INSTALL_GROUP#*/}
+    typeset -A _g_load=() _g_deal=()
+    for _u in $_ordered; do
+      _best=0
+      for (( _s = 1; _s < _g_total; _s++ )); do
+        (( ${_g_load[$_s]:-0} < ${_g_load[$_best]:-0} )) && _best=$_s
+      done
+      _g_load[$_best]=$(( ${_g_load[$_best]:-0} + _unit_cost[$_u] ))
+      _g_deal[$_best]="${_g_deal[$_best]:-}$_u "
+    done
+    _active=(${=_g_deal[$_g_idx]:-})
+  else
+    _active=($_ordered)
+  fi
+  (( _jobs > ${#_active} )) && _jobs=${#_active}
+  for _u in $_active; do
     _best=0
     for (( _s = 1; _s < _jobs; _s++ )); do
       (( ${_load[$_s]:-0} < ${_load[$_best]:-0} )) && _best=$_s
@@ -84,7 +104,7 @@ if [[ -z "${CCMORPH_INSTALL_SHARD:-}" ]] && (( ${CCMORPH_INSTALL_JOBS:-$_jobs_de
   done
   typeset -a _ran _want
   _ran=(${(o)$(cat "$_run"/units.*(N) 2>/dev/null)})
-  _want=(${(k)_unit_cost}); _want=(${(o)_want})
+  _want=(${(o)_active})
   if [[ "${(j:,:)_ran}" != "${(j:,:)_want}" ]]; then
     print -u2 -- "FAIL: the shard deal changed the section set: ran [${_ran[*]:-none}], want [${_want[*]}]"
     _rc=1
@@ -2495,30 +2515,12 @@ last=$(grep -v '^$' "$d/out" | tail -1)
 fi
 
 # --- 14. `ccmorph update` and `ccmorph uninstall` run the INSTALLED installer ------
-# The installer ships as a component, so the command can update itself with no clone
-if _own selfupdate; then
-# and no URL to remember: `update` hands the installed install.sh to remote mode
-# (--remote), which downloads, unpacks and runs the downloaded installer. The same
-# stub-curl harness as section 8; the tarball carries a different version, so the
-# command's own --version proves the new code is the code that runs.
-d=$(fresh_env shipped)
-run_installer "$d"; rc=$?
-(( rc == 0 )) || { fail "shipped install rc=$rc"; cat "$d/out" }
-[[ -x "$d/home/.config/ccmorph/install.sh" ]] \
-  && ok "update: a fresh install ships an executable install.sh" || fail "update: install.sh is not an executable component"
-
-mkdir -p "$TMP/stage99"
-cp -R "$TMP/stage/ccmorph-v1.2.3" "$TMP/stage99/ccmorph-main"
-# The downloaded code is RUN here (update, --version, uninstall), so the 9.9.9
-# tree carries a working core: a forwarder that answers --version as 9.9.9 and
-# runs everything else on the real core. The name it was invoked under decides
-# the front door — bin/ccmorph is the command (whose `ccmorph` word Entry
-# dispatches), libexec/ccmorph-core is the core's own words (launch,
-# model-window, cli). A shell cannot pass argv0 on, so the name in $0 is the one
-# signal both installed callers give it; the install root is the link's target
-# (bin/ccmorph -> <root>/libexec/ccmorph-core), because the global command in
-# ~/.local/bin is a link too and "$0/.." would name the home.
-cat > "$TMP/stage99/ccmorph-main/libexec/ccmorph-core" <<EOF
+# Shared stage/env helpers for 14a (`selfupdate_a`) and 14b (`selfupdate_b`).
+_selfupdate_stage() {
+  [[ -f "$TMP/src99.tar.gz" ]] && return 0
+  mkdir -p "$TMP/stage99"
+  cp -R "$TMP/stage/ccmorph-v1.2.3" "$TMP/stage99/ccmorph-main"
+  cat > "$TMP/stage99/ccmorph-main/libexec/ccmorph-core" <<EOF
 #!/bin/sh
 [ "\$1" = --version ] && { echo "ccmorph 9.9.9"; exit 0; }
 case "\${0##*/}" in
@@ -2533,9 +2535,39 @@ case "\${0##*/}" in
 esac
 exec '$REPO/libexec/ccmorph-core' "\$@"
 EOF
-chmod +x "$TMP/stage99/ccmorph-main/libexec/ccmorph-core"
-"$TMP/stage99/ccmorph-main/libexec/ccmorph-core" --version | grep -qx 'ccmorph 9.9.9' || fail "update: could not stage the 9.9.9 tree"
-tar -czf "$TMP/src99.tar.gz" -C "$TMP/stage99" ccmorph-main
+  chmod +x "$TMP/stage99/ccmorph-main/libexec/ccmorph-core"
+  "$TMP/stage99/ccmorph-main/libexec/ccmorph-core" --version | grep -qx 'ccmorph 9.9.9' || fail "update: could not stage the 9.9.9 tree"
+  tar -czf "$TMP/src99.tar.gz" -C "$TMP/stage99" ccmorph-main
+}
+upd_env() {  # $1 = case; $2 = tarball served by the stub curl (default: 9.9.9)
+  local d; d=$(remote_env "$1" "${2:-$TMP/src99.tar.gz}")
+  run_installer "$d"; local rc=$?
+  (( rc == 0 )) || { print -u2 -- "FAIL: $1: setup install rc=$rc"; cat "$d/out" >&2; print -r -- "$d"; return 1 }
+  print 'type=token\ntoken=canary' > "$d/home/.config/ccmorph/work.conf"
+  print 'export CCMORPH_TEST_LOCAL=1' > "$d/home/.config/ccmorph/local.sh"
+  cp "$d/home/.config/ccmorph/work.conf" "$d/work.conf.before"
+  cp "$d/home/.config/ccmorph/local.sh" "$d/local.sh.before"
+  print -r -- "$d"
+}
+cmd_run() {  # $1 = case dir, rest = ccmorph arguments; the installed command, hermetic
+  local d="$1"; shift
+  rm -f "$d/curl.argv"
+  env -i HOME="$d/home" ZDOTDIR="$d/home" PATH="$d/bin:/usr/bin:/bin" TMPDIR="$d/tmp" \
+    "$d/home/.local/bin/ccmorph" "$@" >"$d/out" 2>"$d/err" </dev/null
+}
+
+# The installer ships as a component, so the command can update itself with no clone
+if _own selfupdate_a; then
+# and no URL to remember: `update` hands the installed install.sh to remote mode
+# (--remote), which downloads, unpacks and runs the downloaded installer. The same
+# stub-curl harness as section 8; the tarball carries a different version, so the
+# command's own --version proves the new code is the code that runs.
+_selfupdate_stage
+d=$(fresh_env shipped)
+run_installer "$d"; rc=$?
+(( rc == 0 )) || { fail "shipped install rc=$rc"; cat "$d/out" }
+[[ -x "$d/home/.config/ccmorph/install.sh" ]] \
+  && ok "update: a fresh install ships an executable install.sh" || fail "update: install.sh is not an executable component"
 
 # The GitHub archive shape of a tag: a source tree whose libexec/ carries only
 # .gitkeep, no binary at all. Its library says a different version, and its
@@ -2577,27 +2609,6 @@ if remote_run "$d" cmd && [[ -x "$d/home/.config/ccmorph/libexec/ccmorph-core" ]
 else
   fail "remote: a tree with only per-platform binaries did not install"
 fi
-
-upd_env() {  # $1 = case; $2 = tarball served by the stub curl (default: 9.9.9)
-  # Its stdout is the case path, so a fail() here would be swallowed with it:
-  # a dead install reports on stderr and returns 1 for the caller's || fail,
-  # yet still prints the path, so the case's later checks fail inside its own
-  # scratch dir instead of writing to /out, /curl.argv or /home (fail() does not return).
-  local d; d=$(remote_env "$1" "${2:-$TMP/src99.tar.gz}")
-  run_installer "$d"; local rc=$?
-  (( rc == 0 )) || { print -u2 -- "FAIL: $1: setup install rc=$rc"; cat "$d/out" >&2; print -r -- "$d"; return 1 }
-  print 'type=token\ntoken=canary' > "$d/home/.config/ccmorph/work.conf"
-  print 'export CCMORPH_TEST_LOCAL=1' > "$d/home/.config/ccmorph/local.sh"
-  cp "$d/home/.config/ccmorph/work.conf" "$d/work.conf.before"
-  cp "$d/home/.config/ccmorph/local.sh" "$d/local.sh.before"
-  print -r -- "$d"
-}
-cmd_run() {  # $1 = case dir, rest = ccmorph arguments; the installed command, hermetic
-  local d="$1"; shift
-  rm -f "$d/curl.argv"
-  env -i HOME="$d/home" ZDOTDIR="$d/home" PATH="$d/bin:/usr/bin:/bin" TMPDIR="$d/tmp" \
-    "$d/home/.local/bin/ccmorph" "$@" >"$d/out" 2>"$d/err" </dev/null
-}
 
 # 14.1 update: no ref is the latest release (the one-liner's default), new code
 # live, user state byte-identical.
@@ -2680,7 +2691,10 @@ grep -qxF 'https://github.com/akleizor/ccmorph/archive/v9.8.7.tar.gz' "$d/curl.a
   && ok "standalone uninstall no-core: the command is gone" || fail "standalone uninstall no-core: the command is still there"
 cmp -s "$d/work.conf.before" "$d/home/.config/ccmorph/work.conf" \
   && ok "standalone uninstall no-core: the profile is byte-identical" || fail "standalone uninstall no-core: work.conf changed"
+fi
 
+if _own selfupdate_b; then
+_selfupdate_stage
 # 14.3 a ref that is not a plain name is refused before anything is downloaded.
 d=$(upd_env upd_badref) || fail "upd_badref setup install rc!=0 (output above)"
 for bad in 'x;rm' '../evil' 'a..b' '-rf' '/abs' 'a b' '$(id)' ''; do
