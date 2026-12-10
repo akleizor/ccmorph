@@ -7,6 +7,12 @@
 
 ## Unreleased
 
+## v0.5.54 — 2026-12-10
+
+### Added
+
+- `agyadapter` natively supports multimodal Anthropic requests containing base64 `image` and binary `document` (e.g. PDF) content blocks — including attachments returned inside `tool_result` blocks from Claude Code's `Read` tool — by routing multimodal turns through `agy acp --stdio` with native ACP `ImageContentBlock` and `EmbeddedResourceContentBlock` payloads, `session/set_model`, `thought_level` config forwarding, live `agent_message_chunk` streaming, usage/cache accounting, and automatic cancellation of server-initiated built-in tool permission prompts (#1312).
+
 ## v0.5.53 — 2026-12-10
 
 ### Added
