@@ -2,6 +2,7 @@ package router
 
 import (
 	"bufio"
+	"bytes"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -370,7 +371,12 @@ func transcriptUsage(path string) turnUsage {
 	var anon turnUsage
 	sc := bufio.NewScanner(f)
 	sc.Buffer(make([]byte, 64<<10), 16<<20)
+	usageNeedle := []byte(`"usage"`)
 	for sc.Scan() {
+		line := sc.Bytes()
+		if !bytes.Contains(line, usageNeedle) {
+			continue
+		}
 		var e struct {
 			Message struct {
 				ID    string `json:"id"`
@@ -383,7 +389,7 @@ func transcriptUsage(path string) turnUsage {
 				} `json:"usage"`
 			} `json:"message"`
 		}
-		if json.Unmarshal(sc.Bytes(), &e) != nil || e.Message.Role != "assistant" || e.Message.Usage == nil {
+		if json.Unmarshal(line, &e) != nil || e.Message.Role != "assistant" || e.Message.Usage == nil {
 			continue
 		}
 		u := turnUsage{
@@ -398,18 +404,12 @@ func transcriptUsage(path string) turnUsage {
 		if e.Message.ID != "" {
 			byID[e.Message.ID] = u
 		} else {
-			anon.In += u.In
-			anon.CacheRead += u.CacheRead
-			anon.CacheWrite += u.CacheWrite
-			anon.Out += u.Out
+			anon.add(u)
 		}
 	}
 	total := anon
 	for _, u := range byID {
-		total.In += u.In
-		total.CacheRead += u.CacheRead
-		total.CacheWrite += u.CacheWrite
-		total.Out += u.Out
+		total.add(u)
 	}
 	return total
 }

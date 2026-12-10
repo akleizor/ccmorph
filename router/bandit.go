@@ -65,16 +65,25 @@ const (
 	downshiftMinPass = 0.85
 )
 
-// unknownAPIPrices conservatively prices a paid API model absent from the price
+// unknownAPIPrice conservatively prices a paid API model absent from the price
 // book (US$ per 1M tokens) so an unpriced paid model never undercuts a free,
 // subscription or known-cheap route.
-var unknownAPIPrices = map[string]float64{"small": 2, "mid": 10, "top": 30}
-
 func unknownAPIPrice(tier string) float64 {
-	if p := unknownAPIPrices[tier]; p > 0 {
-		return p
+	switch tier {
+	case "small":
+		return 2
+	case "top":
+		return 30
+	default:
+		return 10
 	}
-	return 10
+}
+
+func configTimeValue(c Config) float64 {
+	if c.TimeValue > 0 {
+		return c.TimeValue
+	}
+	return TimeValue
 }
 
 // shadowRand is one decision's generator: a *rand.Rand is not safe to share
@@ -118,26 +127,25 @@ func (s banditStats) minutes(a arm) float64 {
 	return (d.sum + base) / (d.n + 1)
 }
 
+func shrunkTokens(m map[[2]string]durations, all durations, kind, tier string) float64 {
+	base := float64(tokensPerCall)
+	if all.n > 0 {
+		base = all.sum / all.n
+	}
+	d := m[[2]string{kind, tier}]
+	return (d.sum + base) / (d.n + 1)
+}
+
 // expectedTokens is the empirical-Bayes expected billable-equivalent token
 // volume for one route of this kind and tier, shrunk toward tokensPerCall.
 func (s banditStats) expectedTokens(kind, tier string) float64 {
-	base := float64(tokensPerCall)
-	if s.allTokens.n > 0 {
-		base = s.allTokens.sum / s.allTokens.n
-	}
-	d := s.tokens[[2]string{kind, tier}]
-	return (d.sum + base) / (d.n + 1)
+	return shrunkTokens(s.tokens, s.allTokens, kind, tier)
 }
 
 // expectedCacheWrite is the empirical-Bayes expected prefix-write token count
 // for a cold spawn on this kind and tier, shrunk toward tokensPerCall.
 func (s banditStats) expectedCacheWrite(kind, tier string) float64 {
-	base := float64(tokensPerCall)
-	if s.allCacheWrite.n > 0 {
-		base = s.allCacheWrite.sum / s.allCacheWrite.n
-	}
-	d := s.cacheWrite[[2]string{kind, tier}]
-	return (d.sum + base) / (d.n + 1)
+	return shrunkTokens(s.cacheWrite, s.allCacheWrite, kind, tier)
 }
 
 // observations is the total weighted evidence recorded for arm a.
@@ -252,7 +260,7 @@ func loadBanditStats(rows []banditRow) banditStats {
 		// Decay real epoch timestamps with a 7-day half-life; synthetic test timestamps
 		// near 0 keep unit weight.
 		if r.TS != nil && *r.TS > 1e9 && now > *r.TS {
-			weight *= math.Pow(0.5, (now-*r.TS)/recencyHalfLifeSec)
+			weight *= math.Exp2(-(now - *r.TS) / recencyHalfLifeSec)
 		}
 		b := s.beliefs[a]
 		if pass {
@@ -336,8 +344,12 @@ func callMoney(o Option) float64 {
 	return o.Price * tokensPerCall / 1e6
 }
 
+func isPerishable(o Option) bool {
+	return o.Class == "subscription" || (o.Class == "budget" && !o.QuotaUnknown)
+}
+
 func isZeroCashClass(o Option) bool {
-	return o.Class == "free" || o.Class == "subscription" || (o.Class == "budget" && !o.QuotaUnknown)
+	return o.Class == "free" || isPerishable(o)
 }
 
 // coldWrite is what a cold route pays on top of one call: its first request
@@ -365,6 +377,10 @@ func unpricedFallbackPrice(opts []Option, tier string) float64 {
 // optionCallCost returns the direct cash + cold-cache cost (in USD) of one
 // route on option o using observed ledger token and cost receipts when present.
 func (s banditStats) optionCallCost(o Option, t Task, timeValue, unpricedFallback float64) float64 {
+	return s.optionCallCostWith(o, t, timeValue, unpricedFallback, s.expectedTokens(t.Kind, t.Tier), s.expectedCacheWrite(t.Kind, t.Tier))
+}
+
+func (s banditStats) optionCallCostWith(o Option, t Task, timeValue, unpricedFallback, expTok, expCacheWrite float64) float64 {
 	cold := 0.0
 	if o.Cold {
 		cold = coldTimeMin * timeValue
@@ -376,13 +392,13 @@ func (s banditStats) optionCallCost(o Option, t Task, timeValue, unpricedFallbac
 	if math.IsInf(price, 1) || price <= 0 {
 		price = unpricedFallback
 	}
-	list := price * s.expectedTokens(t.Kind, t.Tier) / 1e6
+	list := price * expTok / 1e6
 	money := list
 	if c := s.cost[arm{o.Model, t.Kind, t.Tier}]; c.n > 0 {
 		money = (c.sum + list) / (c.n + 1)
 	}
 	if o.Cold {
-		cold += price * s.expectedCacheWrite(t.Kind, t.Tier) * coldWrite / 1e6
+		cold += price * expCacheWrite * coldWrite / 1e6
 	}
 	return money + cold
 }
@@ -394,8 +410,7 @@ func (s banditStats) optionCallCost(o Option, t Task, timeValue, unpricedFallbac
 //   - perishable quota at or ahead of pace (Slack <= 0) gets a shadow penalty
 //     scaling with overburn so interactive quota stays protected.
 func paceCost(o Option, timeValue float64) float64 {
-	perishable := o.Class == "subscription" || (o.Class == "budget" && !o.QuotaUnknown)
-	if !perishable {
+	if !isPerishable(o) {
 		return 0
 	}
 	if !o.QuotaUnknown && o.Slack > 0 {
@@ -411,19 +426,15 @@ func paceCost(o Option, timeValue float64) float64 {
 // per passed task) and internal rankScore from ledger stats so Choose ranks
 // candidates by real expected cost per passed task.
 func scoreOptions(c Config, opts []Option, t Task, s banditStats) {
-	if len(opts) == 0 {
-		return
-	}
-	timeValue := TimeValue
-	if c.TimeValue > 0 {
-		timeValue = c.TimeValue
-	}
+	timeValue := configTimeValue(c)
 	fallback := unpricedFallbackPrice(opts, t.Tier)
+	expTok := s.expectedTokens(t.Kind, t.Tier)
+	expCW := s.expectedCacheWrite(t.Kind, t.Tier)
 	for i := range opts {
 		o := opts[i]
 		a := arm{o.Model, t.Kind, t.Tier}
 		p := s.passRate(c, o, t)
-		direct := s.optionCallCost(o, t, timeValue, fallback)
+		direct := s.optionCallCostWith(o, t, timeValue, fallback, expTok, expCW)
 		wait := s.minutes(a) * timeValue
 		expected := (direct + wait) / max(p, 1e-6)
 		if math.IsInf(expected, 0) || math.IsNaN(expected) {
@@ -440,11 +451,10 @@ func scoreOptions(c Config, opts []Option, t Task, s banditStats) {
 // draws one p, and returns the cheapest expected passed task; nil when there
 // is no option or no finite cost.
 func shadowPick(c Config, opts []Option, t Task, s banditStats, rng *rand.Rand) *Shadow {
-	timeValue := TimeValue
-	if c.TimeValue > 0 {
-		timeValue = c.TimeValue
-	}
+	timeValue := configTimeValue(c)
 	fallback := unpricedFallbackPrice(opts, t.Tier)
+	expTok := s.expectedTokens(t.Kind, t.Tier)
+	expCW := s.expectedCacheWrite(t.Kind, t.Tier)
 	sampled := map[string]float64{}
 	var best *Shadow
 	for _, o := range opts {
@@ -455,7 +465,7 @@ func shadowPick(c Config, opts []Option, t Task, s banditStats, rng *rand.Rand) 
 			p = betaSample(rng, b.pass+e.pass, b.fail+e.fail)
 			sampled[o.Model] = p
 		}
-		cost := (s.optionCallCost(o, t, timeValue, fallback) + s.minutes(a)*timeValue) / max(p, 1e-6)
+		cost := (s.optionCallCostWith(o, t, timeValue, fallback, expTok, expCW) + s.minutes(a)*timeValue) / max(p, 1e-6)
 		if math.IsInf(cost, 0) || math.IsNaN(cost) {
 			continue // a cost JSON cannot hold would cost the route its reservation
 		}

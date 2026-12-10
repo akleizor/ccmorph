@@ -206,12 +206,9 @@ func Options(t Task, profiles []Profile, labels func(profile, model string) (Lab
 				continue
 			}
 			l, ok := labels(p.Name, m)
-			downshifted := false
-			if ok && l.Family != "" && Efforts[l.Tier] != "" && l.Tier != t.Tier && !chosen && !pin.AnyTier && pin.CanDownshift != nil {
-				if slices.Index(Tiers, l.Tier) == slices.Index(Tiers, t.Tier)-1 && pin.CanDownshift(m, l.Family) {
-					downshifted = true
-				}
-			}
+			downshifted := ok && l.Family != "" && Efforts[l.Tier] != "" && !chosen && !pin.AnyTier &&
+				pin.CanDownshift != nil && slices.Index(Tiers, l.Tier) == slices.Index(Tiers, t.Tier)-1 &&
+				pin.CanDownshift(m, l.Family)
 			reason := ""
 			switch {
 			case !ok || l.Family == "" || Efforts[l.Tier] == "":
@@ -300,15 +297,13 @@ func poolSpent(p Profile, m string, now float64) bool {
 // then unread subscriptions, then perishable quota at or ahead of pace, then
 // paid API.
 func classRank(o Option) int {
-	perishable := o.Class == "subscription" || o.Class == "budget" && !o.QuotaUnknown
+	p := isPerishable(o)
 	switch {
-	case perishable && !o.QuotaUnknown && o.Slack > 0:
+	case o.Class == "free", p && !o.QuotaUnknown && o.Slack > 0:
 		return 0
-	case o.Class == "free":
-		return 0
-	case perishable && o.QuotaUnknown:
+	case p && o.QuotaUnknown:
 		return 1
-	case perishable:
+	case p:
 		return 2
 	}
 	return 3

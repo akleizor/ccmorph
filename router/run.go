@@ -520,6 +520,13 @@ type turnUsage struct {
 
 func (u turnUsage) total() int64 { return u.In + u.CacheRead + u.CacheWrite + u.Out }
 
+func (u *turnUsage) add(v turnUsage) {
+	u.In += v.In
+	u.CacheRead += v.CacheRead
+	u.CacheWrite += v.CacheWrite
+	u.Out += v.Out
+}
+
 func (u turnUsage) fields(model string) Row {
 	if u.total() <= 0 {
 		return nil
@@ -565,11 +572,11 @@ func completeWithUsage(c Config, id, text, hard string, usage turnUsage) string 
 		}
 		return ""
 	}
-	mergeUsage := func(dst Row) Row {
+	settle := func(dst Row) {
 		for k, v := range usage.fields(model) {
 			dst[k] = v
 		}
-		return dst
+		ledgerUpdate(id, dst)
 	}
 	now := nowSec()
 	var ps []Profile
@@ -583,13 +590,13 @@ func completeWithUsage(c Config, id, text, hard string, usage turnUsage) string 
 	// pause lands on the picked profile. A timeout or empty answer is still the
 	// picked model's and backs it off below.
 	if accountRefusal(hard) && (row["edge"] != nil || row["proxy"] != nil) {
-		ledgerUpdate(id, mergeUsage(Row{"outcome": hard, "finished": now}))
+		settle(Row{"outcome": hard, "finished": now})
 		return fmt.Sprintf("router: %s/%s failed after %s; retry the same brief at the same tier.", profile, model, hard)
 	}
 	if hard != "" && !(len(ps) == 1 && ps[0].Class == "subscription") {
 		// One broken model must not pause its siblings; an error is retried, not a verdict.
 		markUnavailable(profile+"/"+model, now+modelBackoff)
-		ledgerUpdate(id, mergeUsage(Row{"outcome": hard, "finished": now}))
+		settle(Row{"outcome": hard, "finished": now})
 		return fmt.Sprintf("router: %s/%s backed off after %s; retry the same brief at the same tier.", profile, model, hard)
 	}
 	if hard != "" {
@@ -603,7 +610,7 @@ func completeWithUsage(c Config, id, text, hard string, usage turnUsage) string 
 			}
 		}
 		markUnavailable(profile, until)
-		ledgerUpdate(id, mergeUsage(Row{"outcome": hard, "finished": now}))
+		settle(Row{"outcome": hard, "finished": now})
 		return fmt.Sprintf("router: %s unavailable until reset after %s; retry the same brief at the same tier on the next profile.", profile, hard)
 	}
 	verdict := ""
@@ -614,14 +621,14 @@ func completeWithUsage(c Config, id, text, hard string, usage turnUsage) string 
 	if verdict == "wrong" {
 		outcome = "quality_fail"
 	}
-	settled := mergeUsage(Row{"outcome": outcome, "quality": nil, "finished": now})
+	settled := Row{"outcome": outcome, "quality": nil, "finished": now}
 	if verdict != "" {
 		settled["verdict"], settled["evidence"] = verdict, "decider"
 		if verdict != "format" { // a format problem says nothing about whether the work was right
 			settled["quality"] = verdict == "pass"
 		}
 	}
-	ledgerUpdate(id, settled)
+	settle(settled)
 	if outcome == "completed" {
 		return ""
 	}

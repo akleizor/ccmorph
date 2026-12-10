@@ -459,11 +459,11 @@ func show(w io.Writer, d Decision, explain bool) {
 	}
 	if explain || d.Pick == nil {
 		for _, o := range d.Shortlist {
+			extra := ""
 			if o.ExpectedCost > 0 {
-				fmt.Fprintf(w, "  %s · %s · slack %.1f · rank %d · pass %.0f%% · $%.3f/pass\n", o.Profile, o.Model, o.Slack, o.Rank, 100*o.PassRate, o.ExpectedCost)
-			} else {
-				fmt.Fprintf(w, "  %s · %s · slack %.1f · rank %d\n", o.Profile, o.Model, o.Slack, o.Rank)
+				extra = fmt.Sprintf(" · pass %.0f%% · $%.3f/pass", 100*o.PassRate, o.ExpectedCost)
 			}
+			fmt.Fprintf(w, "  %s · %s · slack %.1f · rank %d%s\n", o.Profile, o.Model, o.Slack, o.Rank, extra)
 		}
 		for _, r := range d.Dropped[:min(12, len(d.Dropped))] {
 			fmt.Fprintln(w, "  dropped: "+r)
