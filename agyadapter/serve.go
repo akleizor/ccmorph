@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"os"
 	"os/signal"
+	"path/filepath"
 	"sync"
 	"syscall"
 )
@@ -18,14 +19,22 @@ import (
 // reads that line, the same contract a cliproxyapi bridge meets. The inbound key
 // arrives in CCMORPH_AGY_KEY, never argv, where the process table would show it;
 // --tmp names this bridge's scratch dir in argv so a release can prove the pid
-// still runs this bridge.
+// still runs this bridge, and an empty work/ subdir inside it isolates agy's
+// working directory from the daemon's own cwd.
 func Serve(args []string) int {
 	fs := flag.NewFlagSet("agy-serve", flag.ContinueOnError)
 	port := fs.Int("port", 0, "loopback port (0 picks a free one)")
-	fs.String("tmp", "", "this bridge's scratch dir, named in argv for ownership; the value is not read")
+	tmp := fs.String("tmp", "", "this bridge's scratch dir, named in argv for ownership and empty workdir")
 	agy := fs.String("agy", "agy", "agy executable")
 	if err := fs.Parse(args); err != nil {
 		return 2
+	}
+	workDir := ""
+	if *tmp != "" {
+		w := filepath.Join(*tmp, "work")
+		if os.MkdirAll(w, 0o700) == nil {
+			workDir = w
+		}
 	}
 	ln, err := net.Listen("tcp", fmt.Sprintf("127.0.0.1:%d", *port))
 	if err != nil {
@@ -42,7 +51,7 @@ func Serve(args []string) int {
 	baseCtx, cancelAll := context.WithCancel(sigCtx)
 	defer cancelAll()
 	var handlers sync.WaitGroup
-	inner := (&Server{Agy: *agy, Key: key}).Handler()
+	inner := (&Server{Agy: *agy, Key: key, WorkDir: workDir}).Handler()
 	srv := &http.Server{
 		BaseContext: func(net.Listener) context.Context { return baseCtx },
 		Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
