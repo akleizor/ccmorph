@@ -29,12 +29,13 @@ type ProfileConfig struct {
 
 // Config is router.json beside the profiles. Missing keys take Defaults.
 type Config struct {
-	Enabled  bool                     `json:"enabled"`
-	Decider  *Decider                 `json:"decider,omitempty"`
-	Timeout  float64                  `json:"timeout,omitempty"`
-	Kinds    map[string][]string      `json:"kinds,omitempty"`
-	TierCap  map[string]string        `json:"tier_cap,omitempty"`
-	Profiles map[string]ProfileConfig `json:"profiles,omitempty"`
+	Enabled    bool                     `json:"enabled"`
+	Decider    *Decider                 `json:"decider,omitempty"`
+	Classifier *ClassifierConfig        `json:"classifier,omitempty"`
+	Timeout    float64                  `json:"timeout,omitempty"`
+	Kinds      map[string][]string      `json:"kinds,omitempty"`
+	TierCap    map[string]string        `json:"tier_cap,omitempty"`
+	Profiles   map[string]ProfileConfig `json:"profiles,omitempty"`
 	// AdvisorOnly are name fragments of models never routed, any version.
 	AdvisorOnly    []string `json:"advisor_only,omitempty"`
 	DisabledModels []string `json:"disabled_models,omitempty"`
@@ -132,6 +133,58 @@ func SetProfileEnabled(name string, on bool) error {
 			entry["disabled"] = true
 			ps[name] = entry
 		}
+	})
+}
+
+// SetProfileSettings updates one profile's class override ("" clears it back to
+// the conf's default) and/or reserved flag in router.json, preserving all other
+// settings.
+func SetProfileSettings(name string, class *string, reserved *bool) error {
+	return editConfig(func(raw map[string]any) {
+		ps, _ := raw["profiles"].(map[string]any)
+		if ps == nil {
+			ps = map[string]any{}
+			raw["profiles"] = ps
+		}
+		entry, _ := ps[name].(map[string]any)
+		if entry == nil {
+			entry = map[string]any{}
+		}
+		if class != nil {
+			if *class == "" {
+				delete(entry, "class")
+			} else {
+				entry["class"] = *class
+			}
+		}
+		if reserved != nil {
+			if *reserved {
+				entry["reserved"] = true
+			} else {
+				delete(entry, "reserved")
+			}
+		}
+		if len(entry) == 0 {
+			delete(ps, name)
+		} else {
+			ps[name] = entry
+		}
+	})
+}
+
+// SetClassifier sets or clears the built-in profile-backed classifier in
+// router.json, preserving every other key.
+func SetClassifier(cfg *ClassifierConfig) error {
+	return editConfig(func(raw map[string]any) {
+		if cfg == nil || cfg.Profile == "" {
+			delete(raw, "classifier")
+			return
+		}
+		m := map[string]any{"profile": cfg.Profile}
+		if cfg.Model != "" {
+			m["model"] = cfg.Model
+		}
+		raw["classifier"] = m
 	})
 }
 

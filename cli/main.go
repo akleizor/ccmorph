@@ -1115,13 +1115,17 @@ Omit the profile to list every profile.`},
 	// appears anywhere in this entry, so the path line visibly ends at
 	// router.json here exactly as it does on the page (GH-730).
 	"router": {router.Usage, "Route subagent work across your profiles. Off by default.\n" +
-		"on and off take effect for sessions started afterwards. With the router on,\n" +
-		"each session gets a delegate tool and Agent hooks: lowest expected cost per\n" +
-		"passed task, using expiring subscriptions behind pace and free gateways\n" +
+		"setup walks through profile classes, optional classifier, and turns routing\n" +
+		"on. on and off take effect for sessions started afterwards. With the router\n" +
+		"on, each session gets a delegate tool and Agent hooks: lowest expected cost\n" +
+		"per passed task, using expiring subscriptions behind pace and free gateways\n" +
 		"before paid keys while demoting unreliable models and preserving warm cache.\n" +
 		"status lists each profile's class and pace, and a legend under the table\n" +
-		"defines both. enable <profile> and disable <profile> turn routing on or off\n" +
-		"for one profile. dispatch \"<task>\" runs a task where the router picks; with\n" +
+		"defines both. set <profile> --class free|subscription|budget|api|auto sets\n" +
+		"a profile's class, and set --classifier <profile>[:<model>]|off picks a\n" +
+		"built-in LLM task classifier (see ccmorph router set --help).\n" +
+		"enable <profile> and disable <profile> turn routing on or off for one\n" +
+		"profile. dispatch \"<task>\" runs a task where the router picks; with\n" +
 		"--dry-run it only shows that pick: it runs no worker and reserves no\n" +
 		"route. report checks the last day's routes, shows each one's verdict,\n" +
 		"and lists the route ids accept takes. accept ID pass|fail records\n" +
