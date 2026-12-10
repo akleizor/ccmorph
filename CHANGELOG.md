@@ -7,6 +7,16 @@
 
 ## Unreleased
 
+## v0.5.58 — 2026-12-11
+
+### Added
+
+- `agyadapter` prewarms one `agy acp` worker (`initialize` + initial `session/new`) on `Serve` startup, extends the idle worker timeout from 2m to 15m, and reuses stateful ACP `sessionId`s across matching multi-turn / tool-loop continuations by sticky-matching the worker and sending only delta messages (preserving native signed thinking blocks and upstream prompt cache, while falling back cleanly to a fresh `session/new` on `/compact`, `/rewind`, model/tool changes, or stop-sequence truncation) (#1325).
+
+### Fixed
+
+- `agyadapter` classifies leading `⚠` warning banners as Anthropic errors whenever `OutputTokens == 0 && ThoughtTokens == 0`, catching retry-exhausted safety/executor errors that consumed input tokens (#1325).
+
 ## v0.5.57 — 2026-12-10
 
 ### Fixed
