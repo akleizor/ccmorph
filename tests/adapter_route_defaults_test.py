@@ -113,6 +113,11 @@ class Launch:
         self.state.mkdir(parents=True)
         (home / 'bin').mkdir()
         (home / '.claude').mkdir()
+        # The launcher's own scratch files (the adapter readiness pipe among
+        # them) go under the child's TMPDIR; a runner whose /tmp is read-only
+        # would otherwise fail the launch before it wrote anything. GH433_VOLATILE
+        # keeps the value out of the golden.
+        (home / 'tmp').mkdir()
         for name, body in (('claude', CLAUDE), ('curl', CURL)):
             (home / 'bin' / name).write_text(body)
             (home / 'bin' / name).chmod(0o755)
@@ -129,7 +134,8 @@ class Launch:
         # macOS PATH and a Linux one that could never match. zsh is in /bin or
         # /usr/bin on every host this repo runs its suites on, and both are here.
         self.env = {'HOME': str(home), 'PATH': f'{home}/bin:/usr/bin:/bin',
-                    'LANG': 'C.UTF-8', 'XDG_CONFIG_HOME': str(home / '.config'),
+                    'LANG': 'C.UTF-8', 'TMPDIR': str(home / 'tmp'),
+                    'XDG_CONFIG_HOME': str(home / '.config'),
                     'CCMORPH_STATE_DIR': str(self.state), 'CCMORPH_LIB_DIR': str(self.state / 'lib')}
         assert shutil.which('zsh', path=self.env['PATH']), f'no zsh on {self.env["PATH"]}'
         self.last = None
