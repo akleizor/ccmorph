@@ -51,6 +51,14 @@ def _parse_job_shard() -> tuple[str, int, int]:
     return "sharded", idx - 1, total
 
 
+def _other_pkgs(root: str) -> tuple[int, list[str], str]:
+    rc, out = _run(["go", "list", "./..."], root)
+    if rc != 0:
+        return rc, [], out
+    suffixes = tuple(f"/{pkg}" for pkg in SHARDED_PKGS)
+    return 0, [p for p in out.splitlines() if p and not p.endswith(suffixes)], ""
+
+
 def main() -> int:
     root = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", ".."))
     shards = int(os.environ.get("CCMORPH_GO_SHARDS") or os.environ.get("CCMORPH_UTIL_SHARDS") or "4")
@@ -59,12 +67,10 @@ def main() -> int:
     binflags = [f"-test.{f.lstrip('-')}" for f in flags]
 
     if mode == "other":
-        rc, out = _run(["go", "list", "./..."], root)
+        rc, other_pkgs, out = _other_pkgs(root)
         if rc != 0:
             sys.stdout.write(out)
             return rc
-        suffixes = tuple(f"/{pkg}" for pkg in SHARDED_PKGS)
-        other_pkgs = [p for p in out.splitlines() if p and not p.endswith(suffixes)]
         rc, out = _run(["go", "test", *flags, *other_pkgs], root)
         print("== other packages")
         if out:
@@ -93,19 +99,17 @@ def main() -> int:
                     pkg: pool.submit(_run, ["go", "test", "-c", f"./{pkg}", "-o", bin_paths[pkg]], root)
                     for pkg in to_compile
                 }
-                list_fut = pool.submit(_run, ["go", "list", "./..."], root) if need_other else None
-                for pkg, fut in compiles.items():
+                list_fut = pool.submit(_other_pkgs, root) if need_other else None
+                for fut in compiles.values():
                     rc, out = fut.result()
                     if rc != 0:
                         sys.stdout.write(out)
                         return rc
                 if list_fut is not None:
-                    rc, out = list_fut.result()
+                    rc, other_pkgs, out = list_fut.result()
                     if rc != 0:
                         sys.stdout.write(out)
                         return rc
-                    suffixes = tuple(f"/{pkg}" for pkg in SHARDED_PKGS)
-                    other_pkgs = [p for p in out.splitlines() if p and not p.endswith(suffixes)]
 
         jobs: list[tuple[str, list[str], str]] = []
         if need_other and other_pkgs:
