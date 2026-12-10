@@ -80,6 +80,12 @@ type Server struct {
 	tag     string
 }
 
+// Prewarm boots one ACP worker through initialize and its first session/new so
+// the first user turn avoids agy's multi-second language-server cold start.
+func (s *Server) Prewarm(ctx context.Context) {
+	s.pool.prewarm(ctx, s.Agy, s.WorkDir)
+}
+
 // Close releases any idle warm ACP worker processes owned by this Server.
 func (s *Server) Close() {
 	s.pool.closeAll()

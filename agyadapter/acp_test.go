@@ -1,6 +1,7 @@
 package agyadapter
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
 	"net/http"
@@ -9,6 +10,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 )
 
 // fakeACPAgy writes a stub `agy` script that speaks ACP JSON-RPC on `agy acp --stdio`,
@@ -360,5 +362,138 @@ done`)
 				}
 			}
 		})
+	}
+}
+
+func TestPrewarmReusesWarmSessionOnFirstTurn(t *testing.T) {
+	agy, logPath := fakeACPAgy(t)
+	s := &Server{Agy: agy, WorkDir: t.TempDir()}
+	t.Cleanup(s.Close)
+
+	s.Prewarm(context.Background())
+
+	body := `{"model":"claude-sonnet-5-5","stream":true,"messages":[{"role":"user","content":"hi"}]}`
+	rec := httptest.NewRecorder()
+	s.Handler().ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/v1/messages", strings.NewReader(body)))
+	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), "Red ") {
+		t.Fatalf("first turn after prewarm failed: status=%d body=%s", rec.Code, rec.Body.String())
+	}
+
+	startsRaw, err := os.ReadFile(os.Getenv("AGY_ACP_STARTS"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if starts := len(strings.Split(strings.TrimSpace(string(startsRaw)), "\n")); starts != 1 {
+		t.Fatalf("agy starts = %d, want 1 (prewarmed worker must be reused)", starts)
+	}
+	logRaw, err := os.ReadFile(logPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if n := strings.Count(string(logRaw), `"method":"session/new"`); n != 1 {
+		t.Fatalf("session/new count = %d, want 1 (prewarmed session must be reused on first turn)", n)
+	}
+}
+
+func TestPrewarmMidFlightAttachesAndHandlesCancellation(t *testing.T) {
+	dir := t.TempDir()
+	entered := filepath.Join(dir, "entered")
+	gate := filepath.Join(dir, "gate")
+	startsPath := filepath.Join(dir, "starts.log")
+	t.Setenv("PREWARM_ENTERED", entered)
+	t.Setenv("PREWARM_GATE", gate)
+	t.Setenv("PREWARM_STARTS", startsPath)
+
+	script := `printf '%s\n' "$$" >> "$PREWARM_STARTS"
+while IFS= read -r line; do
+  id=$(printf '%s\n' "$line" | sed -n 's/.*"id":\([0-9][0-9]*\).*/\1/p')
+  case "$line" in
+    *'"method":"initialize"'*)
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"protocolVersion":1}}\n' "$id"
+      ;;
+    *'"method":"session/new"'*)
+      : > "$PREWARM_ENTERED"
+      while [ ! -f "$PREWARM_GATE" ]; do sleep 0.02; done
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"sessionId":"sid-warm"}}\n' "$id"
+      ;;
+    *'"method":"session/set_model"'*|*'"method":"session/set_config_option"'*)
+      printf '{"jsonrpc":"2.0","id":%s,"result":{}}\n' "$id"
+      ;;
+    *'"method":"session/prompt"'*)
+      printf '%s\n' '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"sid-warm","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"warm-ok"}}}}'
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"stopReason":"end_turn","usage":{"inputTokens":5,"outputTokens":2}}}\n' "$id"
+      ;;
+  esac
+done`
+	s := &Server{Agy: fakeAgy(t, script), WorkDir: t.TempDir()}
+	t.Cleanup(s.Close)
+
+	prewarmDone := make(chan struct{})
+	go func() {
+		defer close(prewarmDone)
+		s.Prewarm(context.Background())
+	}()
+
+	// Wait until Prewarm has entered session/new.
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		if _, err := os.Stat(entered); err == nil {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("prewarm never reached session/new")
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+
+	// Fire a turn that attaches to the in-flight prewarm, then cancel it before
+	// prewarm finishes. It must not spawn a duplicate agy or leak the warm worker.
+	reqCtx, cancel := context.WithCancel(context.Background())
+	turn1Done := make(chan int, 1)
+	go func() {
+		body := `{"model":"claude-sonnet-5-5","stream":true,"messages":[{"role":"user","content":"cancel me"}]}`
+		req := httptest.NewRequest(http.MethodPost, "/v1/messages", strings.NewReader(body)).WithContext(reqCtx)
+		rec := httptest.NewRecorder()
+		s.Handler().ServeHTTP(rec, req)
+		turn1Done <- rec.Code
+	}()
+
+	// Wait until Turn 1 has claimed p.warming, then cancel Turn 1.
+	deadline = time.Now().Add(5 * time.Second)
+	for {
+		s.pool.mu.Lock()
+		claimed := s.pool.warming == nil
+		s.pool.mu.Unlock()
+		if claimed {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("turn 1 never attached to in-flight prewarm")
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	cancel()
+	<-turn1Done
+
+	// Release the prewarm gate; because Turn 1 abandoned it, Prewarm must park
+	// the finished warm worker in p.idle for Turn 2 to reuse.
+	if err := os.WriteFile(gate, []byte("go"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	<-prewarmDone
+
+	body := `{"model":"claude-sonnet-5-5","stream":true,"messages":[{"role":"user","content":"reuse me"}]}`
+	rec := httptest.NewRecorder()
+	s.Handler().ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/v1/messages", strings.NewReader(body)))
+	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), "warm-ok") {
+		t.Fatalf("turn 2 after cancelled prewarm waiter failed: status=%d body=%s", rec.Code, rec.Body.String())
+	}
+
+	startsRaw, err := os.ReadFile(startsPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if starts := len(strings.Split(strings.TrimSpace(string(startsRaw)), "\n")); starts != 1 {
+		t.Fatalf("agy starts = %d, want 1 (no duplicate spawn when attaching or cancelling)", starts)
 	}
 }

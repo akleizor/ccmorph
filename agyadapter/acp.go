@@ -203,26 +203,28 @@ func denyPermissionResult(params json.RawMessage) map[string]any {
 
 const (
 	acpMaxIdleWorkers = 2
-	acpIdleTimeout    = 2 * time.Minute
+	acpIdleTimeout    = 15 * time.Minute
 )
 
 // acpWorker holds one initialized `agy acp --stdio` subprocess so subsequent
 // turns reuse the warm Antigravity language server (`session/new` takes ~0ms
 // instead of paying a multi-second cold boot per turn).
 type acpWorker struct {
-	cmd        *exec.Cmd
-	pgid       int
-	stdin      *os.File
-	stdout     *os.File
-	sc         *bufio.Scanner
-	stderr     *syncBuffer
-	nextID     int
-	cliDir     string
-	cleanupDir bool
-	cancelAt   atomic.Int64
-	closed     atomic.Bool
-	waitDone   chan struct{}
-	idleTimer  *time.Timer
+	cmd            *exec.Cmd
+	pgid           int
+	stdin          *os.File
+	stdout         *os.File
+	sc             *bufio.Scanner
+	stderr         *syncBuffer
+	nextID         int
+	cliDir         string
+	cleanupDir     bool
+	readySessionID string
+	readyCWD       string
+	cancelAt       atomic.Int64
+	closed         atomic.Bool
+	waitDone       chan struct{}
+	idleTimer      *time.Timer
 }
 
 type syncBuffer struct {
@@ -516,6 +518,30 @@ func (w *acpWorker) roundTrip(ctx context.Context, method string, params any, si
 	return nil, fmt.Errorf("%w before answering %s", errACPWorkerGone, method)
 }
 
+func cwdOrDot(s string) string {
+	if s == "" {
+		return "."
+	}
+	return s
+}
+
+func (w *acpWorker) newSession(ctx context.Context, cwd string) (string, error) {
+	newResRaw, err := w.roundTrip(ctx, "session/new", map[string]any{
+		"cwd":        cwdOrDot(cwd),
+		"mcpServers": []any{},
+	}, nil)
+	if err != nil {
+		return "", err
+	}
+	var newRes struct {
+		SessionID string `json:"sessionId"`
+	}
+	if err := json.Unmarshal(newResRaw, &newRes); err != nil || newRes.SessionID == "" {
+		return "", fmt.Errorf("agy acp session/new returned no sessionId")
+	}
+	return newRes.SessionID, nil
+}
+
 func (w *acpWorker) runTurn(
 	ctx context.Context,
 	opts agyOpts,
@@ -528,26 +554,22 @@ func (w *acpWorker) runTurn(
 	stopWatch := w.watchContext(ctx)
 	defer stopWatch()
 
-	cwd := opts.workDir
-	if cwd == "" {
-		cwd = "."
+	cwd := cwdOrDot(opts.workDir)
+	sessionID := ""
+	if w.readyCWD == cwd {
+		sessionID = w.readySessionID
 	}
-	newResRaw, err := w.roundTrip(ctx, "session/new", map[string]any{
-		"cwd":        cwd,
-		"mcpServers": []any{},
-	}, nil)
-	if err != nil {
-		return Result{}, false, err
-	}
-	var newRes struct {
-		SessionID string `json:"sessionId"`
-	}
-	if err := json.Unmarshal(newResRaw, &newRes); err != nil || newRes.SessionID == "" {
-		return Result{}, false, fmt.Errorf("agy acp session/new returned no sessionId")
+	w.readySessionID, w.readyCWD = "", ""
+	if sessionID == "" {
+		var err error
+		sessionID, err = w.newSession(ctx, cwd)
+		if err != nil {
+			return Result{}, false, err
+		}
 	}
 	if opts.model != "" {
 		if _, err := w.roundTrip(ctx, "session/set_model", map[string]any{
-			"sessionId": newRes.SessionID,
+			"sessionId": sessionID,
 			"modelId":   opts.model,
 		}, nil); err != nil {
 			return Result{}, false, err
@@ -555,7 +577,7 @@ func (w *acpWorker) runTurn(
 	}
 	if opts.effort != "" {
 		if _, err := w.roundTrip(ctx, "session/set_config_option", map[string]any{
-			"sessionId": newRes.SessionID,
+			"sessionId": sessionID,
 			"configId":  "thought_level",
 			"value":     opts.effort,
 		}, nil); err != nil {
@@ -572,7 +594,7 @@ func (w *acpWorker) runTurn(
 	}
 	sink := &acpStreamSink{onThought: onThought, onDelta: onDelta}
 	promptResRaw, err := w.roundTrip(ctx, "session/prompt", map[string]any{
-		"sessionId": newRes.SessionID,
+		"sessionId": sessionID,
 		"prompt":    acpPromptBlocks(prompt, media),
 	}, sink)
 	if err != nil {
@@ -588,7 +610,7 @@ func (w *acpWorker) runTurn(
 		sink.flushPendingWarning()
 	}
 	res := Result{
-		ConversationID: newRes.SessionID,
+		ConversationID: sessionID,
 		Status:         "SUCCESS",
 		Thought:        sink.thought.String(),
 		Response:       sink.resp.String(),
@@ -606,30 +628,97 @@ func (w *acpWorker) runTurn(
 // requests never serialize behind one another, and errored or cancelled workers
 // are always discarded rather than returned.
 type acpPool struct {
-	mu     sync.Mutex
-	closed bool
-	idle   []*acpWorker
+	mu      sync.Mutex
+	closed  bool
+	idle    []*acpWorker
+	warming chan struct{}
+}
+
+func bootReadyACPWorker(ctx context.Context, agy, workDir string) (*acpWorker, error) {
+	w, err := startACPWorker(ctx, agy, workDir)
+	if err != nil {
+		return nil, err
+	}
+	cwd := cwdOrDot(workDir)
+	stopWatch := w.watchContext(ctx)
+	sid, err := w.newSession(ctx, cwd)
+	stopWatch()
+	if err != nil {
+		w.close(ctx.Err() != nil)
+		return nil, err
+	}
+	w.readySessionID = sid
+	w.readyCWD = cwd
+	return w, nil
+}
+
+// prewarm boots one ACP worker through initialize + initial session/new (where
+// agy's ~8-10s language-server cold boot happens) and releases it into the idle
+// pool before signaling warming, so any turn waiting on the boot pops it cleanly.
+func (p *acpPool) prewarm(ctx context.Context, agy, workDir string) {
+	p.mu.Lock()
+	if p.closed || len(p.idle) > 0 || p.warming != nil {
+		p.mu.Unlock()
+		return
+	}
+	done := make(chan struct{})
+	p.warming = done
+	p.mu.Unlock()
+
+	if w, err := bootReadyACPWorker(ctx, agy, workDir); err == nil {
+		p.release(w)
+	}
+
+	p.mu.Lock()
+	if p.warming == done {
+		p.warming = nil
+	}
+	close(done)
+	p.mu.Unlock()
+}
+
+func (p *acpPool) popIdleLocked() *acpWorker {
+	for len(p.idle) > 0 {
+		n := len(p.idle) - 1
+		w := p.idle[n]
+		p.idle[n] = nil
+		p.idle = p.idle[:n]
+		if w.idleTimer != nil {
+			w.idleTimer.Stop()
+			w.idleTimer = nil
+		}
+		if w.alive() {
+			return w
+		}
+		go w.close(false)
+	}
+	return nil
 }
 
 func (p *acpPool) acquire(ctx context.Context, agy, workDir string, allowIdle bool) (*acpWorker, bool, error) {
 	if allowIdle {
 		p.mu.Lock()
-		for len(p.idle) > 0 {
-			n := len(p.idle) - 1
-			w := p.idle[n]
-			p.idle[n] = nil
-			p.idle = p.idle[:n]
-			if w.idleTimer != nil {
-				w.idleTimer.Stop()
-				w.idleTimer = nil
-			}
-			if w.alive() {
-				p.mu.Unlock()
-				return w, true, nil
-			}
-			go w.close(false)
+		if w := p.popIdleLocked(); w != nil {
+			p.mu.Unlock()
+			return w, true, nil
 		}
+		done := p.warming
+		p.warming = nil
 		p.mu.Unlock()
+
+		if done != nil {
+			select {
+			case <-done:
+				p.mu.Lock()
+				w := p.popIdleLocked()
+				p.mu.Unlock()
+				if w != nil {
+					return w, true, nil
+				}
+			case <-ctx.Done():
+				return nil, false, ctx.Err()
+			}
+		}
 	}
 	w, err := startACPWorker(ctx, agy, workDir)
 	return w, false, err
