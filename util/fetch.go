@@ -436,6 +436,15 @@ func servedBeforeListing(want, typ, base string) (spelled string, answer Served,
 	return want, ServedUnknown, false
 }
 
+func hasBaseVariant[V any](m map[string]V, base string) bool {
+	for k := range m {
+		if b, ok := StripAgyEffortSuffix(k); ok && b == base {
+			return true
+		}
+	}
+	return false
+}
+
 // ProviderModelServed judges a provider route that serves Claude-family models
 // (e.g. agy / antigravity) without calling the bridge: tier aliases always
 // resolve; when probed models (sized values or unsizeable misses) are cached,
@@ -453,6 +462,9 @@ func ProviderModelServed(want string, discovered map[string]int64, misses map[st
 		return ServedYes
 	}
 	if _, ok := misses[spelled]; ok {
+		return ServedYes
+	}
+	if hasBaseVariant(discovered, spelled) || hasBaseVariant(misses, spelled) {
 		return ServedYes
 	}
 	return ServedNo

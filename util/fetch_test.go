@@ -72,7 +72,8 @@ func TestProviderModelServedCoversTiersDiscoveredAndUnprobed(t *testing.T) {
 		{"claude-alpha-high", probed, nil, ServedYes},
 		{"claude-alpha-high[1m]", probed, nil, ServedYes},
 		{"claude-unsizeable", probed, misses, ServedYes},
-		{"claude-alpha", probed, misses, ServedNo},
+		{"claude-alpha", probed, misses, ServedYes},
+		{"claude-absent", probed, misses, ServedNo},
 		{"claude-alpha-high", nil, nil, ServedUnknown},
 		{"", probed, nil, ServedUnknown},
 	} {

@@ -188,8 +188,9 @@ func TestClassifyAutoAgyUsesDeclaredEndpointWithoutInference(t *testing.T) {
 	if err != nil {
 		t.Fatalf("classify no-model: %v", err)
 	}
-	if len(rows) != 2 {
-		t.Fatalf("no-model classified %d rows, want 2: %+v", len(rows), rows)
+	// Two suffixed rows from `agy models` plus their two bare base rows.
+	if len(rows) != 4 {
+		t.Fatalf("no-model classified %d rows, want 4: %+v", len(rows), rows)
 	}
 	for _, r := range rows {
 		if r.Dialect != "anthropic" {
