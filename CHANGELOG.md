@@ -7,6 +7,12 @@
 
 ## Unreleased
 
+## v0.5.56 — 2026-12-10
+
+### Added
+
+- `agyadapter` routes turns through a warm pooled `agy acp --stdio` worker (`--cli_dir_name` isolated with `{"toolPermission":"strict"}` and `--include-default-customizations=false`), eliminating per-turn cold boots while enforcing strict tool permission denial via ACP `reject_once`, streaming visible thinking (`agent_thought_chunk` → Anthropic `thinking_delta` + `signature_delta`) and `cache_creation_input_tokens`, streaming tool arguments incrementally via `input_json_delta`, and preserving `document.title` / `document.context` metadata (#1318).
+
 ## v0.5.55 — 2026-12-10
 
 ### Added
