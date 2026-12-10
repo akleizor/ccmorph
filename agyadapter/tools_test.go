@@ -241,6 +241,9 @@ func TestStopSequencesAndCLIOptions(t *testing.T) {
 		if !foundDisableSlash {
 			t.Fatalf("argv = %v, want --disable-slash-commands", args)
 		}
+		if !hasPair(args, "--settings", `{"toolPermission":"strict"}`) {
+			t.Fatalf("argv = %v, want --settings strict toolPermission", args)
+		}
 		gotCwd, err := filepath.EvalSymlinks(strings.TrimSpace(readStubFile(t, dir, "cwd")))
 		if err != nil {
 			t.Fatal(err)
@@ -359,5 +362,37 @@ func TestModelsEndpointCachesWithinTTL(t *testing.T) {
 	}
 	if len(b) != 1 {
 		t.Fatalf("agy models invoked %d times within TTL, want 1", len(b))
+	}
+}
+
+func TestBuildMessagesPromptAppendsToolFooter(t *testing.T) {
+	s := &Server{}
+	tools := make([]toolDef, 0, 32)
+	for i := 0; i < 30; i++ {
+		tools = append(tools, toolDef{Name: "mcp__srv__tool_" + string(rune('a'+(i%26)))})
+	}
+	tools = append(tools, toolDef{Name: "Agent"}, toolDef{Name: "StructuredOutput"})
+	req := messagesRequest{
+		System:   "long system prompt",
+		Messages: []message{{Role: "user", Content: "compute 6*7"}},
+		Tools:    tools,
+		ToolChoice: &toolChoice{
+			Type: "any",
+		},
+	}
+	prompt, tag, _, hasTools, err := s.buildMessagesPrompt(req)
+	if err != nil || !hasTools {
+		t.Fatalf("buildMessagesPrompt err=%v hasTools=%v", err, hasTools)
+	}
+	idxMsg := strings.Index(prompt, "compute 6*7")
+	idxFooter := strings.Index(prompt, "[Anthropic API Bridge Reminder:")
+	if idxMsg < 0 || idxFooter <= idxMsg {
+		t.Fatalf("footer must appear after user message; msg=%d footer=%d", idxMsg, idxFooter)
+	}
+	footer := prompt[idxFooter:]
+	for _, want := range []string{"Agent", "StructuredOutput", "<" + tag + ">", "+5 more declared above", "REQUIRED: You MUST invoke at least one of the available client tools"} {
+		if !strings.Contains(footer, want) {
+			t.Fatalf("footer missing %q: %s", want, footer)
+		}
 	}
 }
