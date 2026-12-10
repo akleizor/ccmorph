@@ -28,6 +28,7 @@ import (
 	"sync/atomic"
 	"syscall"
 	"time"
+	"unicode/utf8"
 
 	"github.com/akleizor/ccmorph/util"
 	"github.com/akleizor/ccmorph/util/modelid"
@@ -333,11 +334,26 @@ func (s *Server) countTokens(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "invalid_request_error", err.Error())
 		return
 	}
-	est := len(prompt) / 4
+	writeJSON(w, http.StatusOK, map[string]int{"input_tokens": estimatePromptTokens(prompt)})
+}
+
+// estimatePromptTokens estimates a prompt's input token count from its
+// characters, never its bytes: four ASCII runes are roughly one token (the
+// calibration the old byte divisor carried), and every non-ASCII rune — a
+// CJK character is about one token — is one. The answer is an estimate, not
+// the upstream tokenizer's count. Floor: one token.
+func estimatePromptTokens(prompt string) int {
+	ascii := 0
+	for i := 0; i < len(prompt); i++ {
+		if prompt[i] < utf8.RuneSelf {
+			ascii++
+		}
+	}
+	est := ascii/4 + (utf8.RuneCountInString(prompt) - ascii)
 	if est < 1 {
 		est = 1
 	}
-	writeJSON(w, http.StatusOK, map[string]int{"input_tokens": est})
+	return est
 }
 
 func (s *Server) messages(w http.ResponseWriter, r *http.Request) {
