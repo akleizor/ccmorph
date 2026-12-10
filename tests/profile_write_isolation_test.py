@@ -20,6 +20,7 @@ operator roots, seeded with a .conf sentinel, are byte-for-byte unchanged.
 from __future__ import annotations
 
 import os
+import re
 import subprocess
 import sys
 from pathlib import Path
@@ -49,7 +50,7 @@ def _snapshot(root: Path) -> dict:
 
 
 @needs_shim
-def test_an_inherited_profile_handoff_cannot_steer_a_test_writer(tmp_path):
+def test_an_inherited_profile_handoff_cannot_steer_a_test_writer(tmp_path, monkeypatch):
     home, zdotdir, tmpdir = (tmp_path / name for name in ("home", "zdotdir", "tmp"))
     for d in (home, zdotdir, tmpdir):
         d.mkdir()
@@ -60,11 +61,12 @@ def test_an_inherited_profile_handoff_cannot_steer_a_test_writer(tmp_path):
     xdg_config = tmp_path / "xdg"
     _seed(xdg_config / "ccmorph", "xdg")
     state = _seed(tmp_path / "state", "state")
-    private_state = _seed(tmp_path / "private-state", "private-state")
-    private_profiles = _seed(tmp_path / "private-profiles", "private-profiles")
+    private_state = _seed(tmp_path / "operator roots" / "private-state", "private-state")
+    private_profiles = _seed(tmp_path / "operator roots" / "private-profiles", "private-profiles")
     roots = (xdg_config, state, private_state, private_profiles)
     before = [_snapshot(root) for root in roots]
 
+    monkeypatch.setenv("PYTEST_ADDOPTS", "-k no_such_test")
     env = {name: value for name, value in os.environ.items() if name not in OVERRIDES}
     env.pop("PYTEST_ADDOPTS", None)  # the witness runs its own argv
     env.update({
@@ -78,12 +80,13 @@ def test_an_inherited_profile_handoff_cannot_steer_a_test_writer(tmp_path):
         "_CCMORPH_PROFILE_DIRS": str(private_profiles),
     })
     proc = subprocess.run(
-        [sys.executable, "-m", "pytest", "-q", "-p", "no:cacheprovider", "-p", "no:xdist", NODE],
+        [sys.executable, "-m", "pytest", "-q", "--color=no", "-p", "no:cacheprovider", "-p", "no:xdist", NODE],
         cwd=REPO, env=env, capture_output=True, text=True, timeout=HANG_TIMEOUT)
     # A skipped, unselected or failing run proves nothing: the child's own
     # assertions are the evidence that its add succeeded in the scratch state.
     assert proc.returncode == 0, proc.stdout[-3000:] + proc.stderr[-3000:]
-    assert "1 passed" in proc.stdout, proc.stdout[-3000:] + proc.stderr[-3000:]
+    lines = proc.stdout.splitlines()
+    assert lines and re.fullmatch(r"1 passed in [0-9]+(?:\.[0-9]+)?s", lines[-1]), proc.stdout
     assert "skipped" not in proc.stdout, proc.stdout[-3000:]
     assert "no tests ran" not in proc.stdout, proc.stdout[-3000:]
 

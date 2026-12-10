@@ -617,17 +617,25 @@ def test_add_claude_account_without_claude_names_the_missing_cli_gh_789(tmp_path
     # conf keeps the token. bindir is first on PATH, so this stub answers.
     (bindir / 'security').write_text('#!/bin/sh\nexit 1\n')
     (bindir / 'security').chmod(0o755)
-    # The system directories keep every tool the subject does not own: both
-    # claude and the provider bridge must be absent, or discovery would run the
-    # operator's real bridge. path_without mirrors an entry's other tools
-    # rather than dropping the entry, so the shell and coreutils stay.
-    without = path_without("claude", "cliproxyapi", path="/usr/bin:/bin")
+    # Force the mirror path even on a host with none of the hidden tools.
+    # Only the harmless executable should survive from this PATH entry.
+    tools = tmp_path / 'ambient-bin'
+    tools.mkdir()
+    hidden = ('claude', 'cliproxyapi', 'fzf')
+    for name in (*hidden, 'fixture-tool'):
+        stub = tools / name
+        stub.write_text('#!/bin/sh\nexit 0\n')
+        stub.chmod(0o755)
+    without = path_without(*hidden, path=f'{tools}:/usr/bin:/bin')
     env = {**os.environ, 'HOME': str(home),
            'PATH': f'{bindir}:{without}',
            'TMPDIR': str(tmp), 'CCMORPH_STATE_DIR': str(state),
            'CCMORPH_LIB_DIR': str(ROOT / 'lib')}
     assert shutil.which('claude', path=env['PATH']) is None, 'the test PATH must not hold a claude'
     assert shutil.which('cliproxyapi', path=env['PATH']) is None, 'the test PATH must not hold the provider bridge'
+    assert shutil.which('fzf', path=env['PATH']) is None, 'the test PATH must not hold a picker'
+    kept = shutil.which('fixture-tool', path=env['PATH'])
+    assert kept and Path(kept).resolve() == tools / 'fixture-tool', 'mirroring must preserve other tools'
     result = subprocess.run([str(ROOT / 'bin/ccmorph'), 'add', 'demo'], env=env,
                             input='sub\n', capture_output=True, text=True, timeout=HANG_TIMEOUT)
     assert result.returncode == 1, result.stdout + result.stderr
