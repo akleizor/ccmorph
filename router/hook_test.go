@@ -680,14 +680,39 @@ func TestARefusalOnAnUnservedEdgeOrProxyRowPausesNothing(t *testing.T) {
 func TestRCHoldAsksCCMorphRCToStopWithTermAtTheDeadline(t *testing.T) {
 	dir := t.TempDir()
 	marker := filepath.Join(dir, "termed")
-	script := "#!/bin/sh\ntrap 'echo term > " + marker + "; exit 0' TERM\nwhile :; do sleep 0.1; done\n"
+	ready := filepath.Join(dir, "ready")
+	script := "#!/bin/sh\ntrap 'echo term > " + marker + "; exit 0' TERM\necho ready > " + ready + "\nwhile :; do sleep 0.1; done\n"
 	if err := os.WriteFile(filepath.Join(dir, "ccmorph-rc"), []byte(script), 0o755); err != nil {
 		t.Fatal(err)
 	}
 	t.Setenv("PATH", dir+string(os.PathListSeparator)+os.Getenv("PATH"))
-	ctx, cancel := context.WithTimeout(context.Background(), 500*time.Millisecond)
+	// #1344: macOS validates a freshly written executable on first use (the
+	// scout measured 708 ms), holding the shell's trap line past the 500 ms
+	// deadline. The tested process writes ready right after its trap; the case
+	// waits for that file (bounded at 10 s, naming it when it never comes) and
+	// only then arms the deadline, so the clock starts after the trap under
+	// test is installed — never on a warm-up process that was killed first.
+	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
-	rcHold(ctx, "there", "here")
+	held := make(chan struct{})
+	go func() { _ = rcHold(ctx, "there", "here"); close(held) }()
+	for waited := time.Duration(0); ; waited += 50 * time.Millisecond {
+		if _, err := os.Stat(ready); err == nil {
+			break
+		}
+		if waited >= 10*time.Second {
+			t.Fatalf("no %s: the stub ccmorph-rc never ran, so nothing waits to be TERMed", ready)
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+	deadline, stop := context.WithTimeout(context.Background(), 500*time.Millisecond)
+	defer stop()
+	go func() { <-deadline.Done(); cancel() }()
+	select {
+	case <-held:
+	case <-time.After(10 * time.Second):
+		t.Fatal("rcHold did not return within 10s of the hold's 500ms deadline")
+	}
 	if _, err := os.Stat(marker); err != nil {
 		t.Fatal("the deadline must TERM ccmorph-rc so it can finish its handoff, not SIGKILL it")
 	}
