@@ -139,46 +139,17 @@ jobs:
           go-version-file: go.mod
       - name: build ccmorph-core and precompiled Go test binaries
         run: |
-          mkdir -p "$RUNNER_TEMP/gotest"
           make shim
-          python3 - <<'PY'
-          import os, subprocess, sys
-          from concurrent.futures import ThreadPoolExecutor
-
-          mod = subprocess.check_output(["go", "list", "-m"], text=True).strip()
-          out = subprocess.check_output(
-              ["go", "list", "-f", "{{if or .TestGoFiles .XTestGoFiles}}{{.ImportPath}}{{end}}", "./..."],
-              text=True,
-          )
-          rels = [p[len(mod)+1:] if p.startswith(mod + "/") else "." for p in out.splitlines() if p.strip()]
-          dest = os.path.join(os.environ["RUNNER_TEMP"], "gotest")
-
-          def build(rel):
-              name = rel.replace("/", "__") + ".test"
-              r = subprocess.run(
-                  ["go", "test", "-c", "-ldflags=-s -w", f"./{rel}", "-o", os.path.join(dest, name)],
-                  stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
-              )
-              return rel, r.returncode, r.stdout
-
-          rc = 0
-          with ThreadPoolExecutor(max_workers=4) as pool:
-              for rel, code, log in pool.map(build, rels):
-                  if log:
-                      sys.stdout.write(f"== {rel}\n{log}")
-                  if code != 0:
-                      rc = 1
-          raise SystemExit(rc)
-          PY
+          python3 scripts/ci/precompile-go "$RUNNER_TEMP/gotest"
       - uses: actions/upload-artifact@v4
         with:
-          name: ccmorph-core-ubuntu-24.04
+          name: ccmorph-core-${{ runner.os }}
           path: libexec/ccmorph-core
           retention-days: 1
           compression-level: 0
       - uses: actions/upload-artifact@v4
         with:
-          name: ccmorph-gotest-ubuntu-24.04
+          name: ccmorph-gotest-${{ runner.os }}
           path: ${{ runner.temp }}/gotest
           retention-days: 1
           compression-level: 0
@@ -194,46 +165,17 @@ jobs:
           go-version-file: go.mod
       - name: build ccmorph-core and precompiled Go test binaries
         run: |
-          mkdir -p "$RUNNER_TEMP/gotest"
           make shim
-          python3 - <<'PY'
-          import os, subprocess, sys
-          from concurrent.futures import ThreadPoolExecutor
-
-          mod = subprocess.check_output(["go", "list", "-m"], text=True).strip()
-          out = subprocess.check_output(
-              ["go", "list", "-f", "{{if or .TestGoFiles .XTestGoFiles}}{{.ImportPath}}{{end}}", "./..."],
-              text=True,
-          )
-          rels = [p[len(mod)+1:] if p.startswith(mod + "/") else "." for p in out.splitlines() if p.strip()]
-          dest = os.path.join(os.environ["RUNNER_TEMP"], "gotest")
-
-          def build(rel):
-              name = rel.replace("/", "__") + ".test"
-              r = subprocess.run(
-                  ["go", "test", "-c", "-ldflags=-s -w", f"./{rel}", "-o", os.path.join(dest, name)],
-                  stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
-              )
-              return rel, r.returncode, r.stdout
-
-          rc = 0
-          with ThreadPoolExecutor(max_workers=4) as pool:
-              for rel, code, log in pool.map(build, rels):
-                  if log:
-                      sys.stdout.write(f"== {rel}\n{log}")
-                  if code != 0:
-                      rc = 1
-          raise SystemExit(rc)
-          PY
+          python3 scripts/ci/precompile-go "$RUNNER_TEMP/gotest"
       - uses: actions/upload-artifact@v4
         with:
-          name: ccmorph-core-macos-latest
+          name: ccmorph-core-${{ runner.os }}
           path: libexec/ccmorph-core
           retention-days: 1
           compression-level: 0
       - uses: actions/upload-artifact@v4
         with:
-          name: ccmorph-gotest-macos-latest
+          name: ccmorph-gotest-${{ runner.os }}
           path: ${{ runner.temp }}/gotest
           retention-days: 1
           compression-level: 0
@@ -286,7 +228,7 @@ jobs:
       - name: fetch precompiled Go test binaries
         uses: actions/download-artifact@v4
         with:
-          name: ccmorph-gotest-ubuntu-24.04
+          name: ccmorph-gotest-${{ runner.os }}
           path: ${{ runner.temp }}/gotest
       - run: chmod +x "$RUNNER_TEMP"/gotest/*.test
       - name: go test (the Makefile's own Go targets, never a copy of them)
@@ -319,7 +261,7 @@ jobs:
       - name: fetch precompiled Go test binaries
         uses: actions/download-artifact@v4
         with:
-          name: ccmorph-gotest-macos-latest
+          name: ccmorph-gotest-${{ runner.os }}
           path: ${{ runner.temp }}/gotest
       - run: chmod +x "$RUNNER_TEMP"/gotest/*.test
       - name: go test (the Makefile's own Go targets, never a copy of them)
@@ -376,7 +318,7 @@ jobs:
       - name: fetch built libexec/ccmorph-core
         uses: actions/download-artifact@v4
         with:
-          name: ccmorph-core-ubuntu-24.04
+          name: ccmorph-core-${{ runner.os }}
           path: libexec
       - run: chmod +x libexec/ccmorph-core
       - name: zsh suite
@@ -419,7 +361,7 @@ jobs:
       - name: fetch built libexec/ccmorph-core
         uses: actions/download-artifact@v4
         with:
-          name: ccmorph-core-macos-latest
+          name: ccmorph-core-${{ runner.os }}
           path: libexec
       - run: chmod +x libexec/ccmorph-core
       - name: zsh suite
@@ -473,7 +415,7 @@ jobs:
       - name: fetch built libexec/ccmorph-core
         uses: actions/download-artifact@v4
         with:
-          name: ccmorph-core-ubuntu-24.04
+          name: ccmorph-core-${{ runner.os }}
           path: libexec
       - run: chmod +x libexec/ccmorph-core
       - name: python suite, shard ${{ matrix.shard }} of 8
@@ -505,7 +447,7 @@ jobs:
       - name: fetch built libexec/ccmorph-core
         uses: actions/download-artifact@v4
         with:
-          name: ccmorph-core-macos-latest
+          name: ccmorph-core-${{ runner.os }}
           path: libexec
       - run: chmod +x libexec/ccmorph-core
       - name: python suite, shard ${{ matrix.shard }} of 5
@@ -558,7 +500,7 @@ jobs:
       - name: fetch built libexec/ccmorph-core
         uses: actions/download-artifact@v4
         with:
-          name: ccmorph-core-ubuntu-24.04
+          name: ccmorph-core-${{ runner.os }}
           path: libexec
       - run: chmod +x libexec/ccmorph-core
       - run: |
