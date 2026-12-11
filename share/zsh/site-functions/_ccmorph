@@ -30,7 +30,11 @@ case "${words[2]}" in
     (( CURRENT == 4 )) && { compadd -- model effort; return }
     ;;
   router)
-    (( CURRENT == 3 )) && { compadd -- on off status route dispatch report; return }
+    if (( CURRENT == 3 )); then
+      compadd -- setup on off set status dispatch report; return
+    elif (( CURRENT == 4 )) && [[ "${words[3]}" == (on|off|set) ]]; then
+      compadd -- "${profiles[@]}"; return
+    fi
     ;;
 esac
 if (( CURRENT == 3 && ${profile_verbs[(Ie)${words[2]}]} )); then

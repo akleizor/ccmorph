@@ -242,8 +242,8 @@ func TestMultiPoolBackoffAndConfigControlArePerPool(t *testing.T) {
 	// Per-pool CLI controls: disable agy:claude, keep agy:gemini enabled; then
 	// disable parent agy and re-enable agy:gemini (pushing disabled onto agy:claude).
 	var out, errb bytes.Buffer
-	if code := Main([]string{"disable", "agy:claude"}, strings.NewReader(""), &out, &errb); code != 0 {
-		t.Fatalf("disable agy:claude exit %d: %s", code, errb.String())
+	if code := Main([]string{"off", "agy:claude"}, strings.NewReader(""), &out, &errb); code != 0 {
+		t.Fatalf("off agy:claude exit %d: %s", code, errb.String())
 	}
 	if code := Main([]string{"set", "agy:gemini", "--reserved"}, strings.NewReader(""), &out, &errb); code != 0 {
 		t.Fatalf("set agy:gemini --reserved exit %d: %s", code, errb.String())

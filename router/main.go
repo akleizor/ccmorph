@@ -18,7 +18,7 @@ import (
 	"github.com/akleizor/ccmorph/util"
 )
 
-const Usage = "ccmorph router [setup|on|off|set|enable|disable|status|dispatch|accept|report]"
+const Usage = "ccmorph router [setup|on|off|set|status|dispatch|report]"
 
 // stdinIsTerminal reports whether the brief's reader is a person's terminal.
 // A variable so a test can pin the terminal's answer without owning one.
@@ -59,7 +59,7 @@ runs, no route is reserved, and report counts nothing for the preview.
                 seconds, from CCMORPH_DEADLINE
   --cwd DIR     run the worker in DIR (default: this directory)
   --id ID       name the run ID; once the real run's effect is known (merged,
-                tests passed), ccmorph router accept ID pass|fail records it.
+                tests passed), ccmorph router report accept ID pass|fail records it.
                 It names real runs: a --dry-run preview reserves no route and
                 ignores --id
   -- FLAGS      pass FLAGS to the worker's claude; --model, --effort, -p
@@ -85,29 +85,23 @@ func Main(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 	case "set":
 		return routerSet(args, stdout, stderr)
 	case "on", "off":
-		if len(args) > 0 {
-			return refuse(stderr, args[0])
-		}
-		if err := SetEnabled(verb == "on"); err != nil {
-			fmt.Fprintln(stderr, "ccmorph: router:", err)
-			return 1
-		}
-		if verb == "on" {
-			fmt.Fprintln(stdout, "Router on. New sessions route subagents; open sessions keep running as they started.")
-			// Routing across no profiles is no routing at all (GH-1032): say
-			// so where the promise was just made, and how to change it.
-			if len(profileNames()) == 0 {
-				fmt.Fprintln(stdout, "No profiles yet, so the router has nothing to route. Add one with ccmorph add.")
-			}
-		} else {
-			fmt.Fprintln(stdout, "Router off. New sessions start without it.")
-		}
-		return 0
-	case "enable", "disable":
+		on := verb == "on"
 		if len(args) == 0 {
-			fmt.Fprintf(stderr, "ccmorph: router: %s needs a profile name\n", verb)
-			fmt.Fprintln(stderr, "usage: "+Usage)
-			return 2
+			if err := SetEnabled(on); err != nil {
+				fmt.Fprintln(stderr, "ccmorph: router:", err)
+				return 1
+			}
+			if on {
+				fmt.Fprintln(stdout, "Router on. New sessions route subagents; open sessions keep running as they started.")
+				// Routing across no profiles is no routing at all (GH-1032): say
+				// so where the promise was just made, and how to change it.
+				if len(profileNames()) == 0 {
+					fmt.Fprintln(stdout, "No profiles yet, so the router has nothing to route. Add one with ccmorph add.")
+				}
+			} else {
+				fmt.Fprintln(stdout, "Router off. New sessions start without it.")
+			}
+			return 0
 		}
 		if strings.HasPrefix(args[0], "-") {
 			return refuse(stderr, args[0])
@@ -120,7 +114,6 @@ func Main(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 			fmt.Fprintf(stderr, "ccmorph: router: unknown profile '%s'\n", name)
 			return 1
 		}
-		on := verb == "enable"
 		if err := SetProfileEnabled(name, on); err != nil {
 			fmt.Fprintln(stderr, "ccmorph: router:", err)
 			return 1
@@ -131,6 +124,12 @@ func Main(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 			fmt.Fprintf(stdout, "%s disabled for routing.\n", name)
 		}
 		return 0
+	case "enable":
+		fmt.Fprintln(stderr, "ccmorph: router: 'enable' was replaced by: ccmorph router on <profile>")
+		return 2
+	case "disable":
+		fmt.Fprintln(stderr, "ccmorph: router: 'disable' was replaced by: ccmorph router off <profile>")
+		return 2
 	case "status":
 		if len(args) > 0 {
 			return refuse(stderr, args[0])
@@ -139,8 +138,12 @@ func Main(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 	case "dispatch":
 		return task(args, stdin, stdout, stderr)
 	case "accept":
-		return accept(args, stdout, stderr)
+		fmt.Fprintln(stderr, "ccmorph: router: 'accept' moved to: ccmorph router report accept ID pass|fail [--by SIGNAL]")
+		return 2
 	case "report":
+		if len(args) > 0 && args[0] == "accept" {
+			return accept(args[1:], stdout, stderr)
+		}
 		return report(args, stdout, stderr)
 	case "mcp":
 		return MCPMain()
@@ -499,7 +502,7 @@ func accept(args []string, stdout, stderr io.Writer) int {
 		}
 	}
 	if len(words) != 2 || words[1] != "pass" && words[1] != "fail" {
-		fmt.Fprintln(stderr, "usage: ccmorph router accept ID pass|fail [--by SIGNAL]")
+		fmt.Fprintln(stderr, "usage: ccmorph router report accept ID pass|fail [--by SIGNAL]")
 		return 2
 	}
 	// All three fields every time: a second accept replaces the first whole,
@@ -667,7 +670,7 @@ func recentRoutes(w io.Writer, rows []Row) {
 		}
 		return 0
 	})
-	fmt.Fprintln(w, "recent routes, newest first (the ids ccmorph router accept takes):")
+	fmt.Fprintln(w, "recent routes, newest first (the ids ccmorph router report accept takes):")
 	fmt.Fprintln(w, "  pass|fail records whether the run's effect held; --by SIGNAL names it.")
 	if len(sorted) == 0 {
 		fmt.Fprintln(w, "  none in this window")

@@ -75,10 +75,10 @@ func TestMainRefusesAWordItDoesNotTakeBeforeActing(t *testing.T) {
 		{[]string{"status", "extra9"}, "unexpected argument 'extra9'"},
 		{[]string{"--bogus"}, "unknown option '--bogus'"},
 		{[]string{"bogus"}, "unexpected argument 'bogus'"},
-		{[]string{"on", "extra9"}, "unexpected argument 'extra9'"},
+		{[]string{"on", "here", "extra9"}, "unexpected argument 'extra9'"},
 		{[]string{"on", "--bogus"}, "unknown option '--bogus'"},
 		{[]string{"on", "--help"}, "unknown option '--help'"},
-		{[]string{"off", "extra9"}, "unexpected argument 'extra9'"},
+		{[]string{"off", "here", "extra9"}, "unexpected argument 'extra9'"},
 		{[]string{"off", "-h"}, "unknown option '-h'"},
 	} {
 		for _, enabled := range []bool{false, true} {
@@ -112,11 +112,17 @@ func TestMainRefusesAWordItDoesNotTakeBeforeActing(t *testing.T) {
 
 func TestMainRefusedOnCreatesNoRouterConfig(t *testing.T) {
 	oneProfile(t)
-	if code := Main([]string{"on", "extra9"}, strings.NewReader(""), io.Discard, io.Discard); code != 2 {
+	if code := Main([]string{"on", "here", "extra9"}, strings.NewReader(""), io.Discard, io.Discard); code != 2 {
 		t.Fatalf("exit %d", code)
 	}
 	if _, err := os.Stat(ConfigPath()); !os.IsNotExist(err) {
 		t.Fatalf("created: %v", err)
+	}
+	if code := Main([]string{"on", "extra9"}, strings.NewReader(""), io.Discard, io.Discard); code != 1 {
+		t.Fatalf("unknown profile exit %d, want 1", code)
+	}
+	if _, err := os.Stat(ConfigPath()); !os.IsNotExist(err) {
+		t.Fatalf("created on unknown profile: %v", err)
 	}
 }
 
@@ -703,7 +709,7 @@ func TestReportListsRouteIdsAndShowsWhatAcceptRecords(t *testing.T) {
 	}
 	out.Reset()
 	errOut.Reset()
-	if code := Main([]string{"accept", "mine", "pass", "--by", "merged"}, strings.NewReader(""), &out, &errOut); code != 0 {
+	if code := Main([]string{"report", "accept", "mine", "pass", "--by", "merged"}, strings.NewReader(""), &out, &errOut); code != 0 {
 		t.Fatalf("accept of the --id the real run recorded failed: exit %d; stdout %q stderr %q", code, out.String(), errOut.String())
 	}
 	out.Reset()
@@ -720,7 +726,7 @@ func TestReportListsRouteIdsAndShowsWhatAcceptRecords(t *testing.T) {
 		}
 	}
 	// A re-accept replaces the verdict whole, and report shows the new one.
-	if code := Main([]string{"accept", "mine", "fail"}, strings.NewReader(""), io.Discard, io.Discard); code != 0 {
+	if code := Main([]string{"report", "accept", "mine", "fail"}, strings.NewReader(""), io.Discard, io.Discard); code != 0 {
 		t.Fatalf("re-accept exit %d", code)
 	}
 	out.Reset()
@@ -794,7 +800,7 @@ func TestReportRecentRoutesCoverOpenEmptyAndMany(t *testing.T) {
 func TestAcceptRefusalLocatesTheLedgerAndNamesTheLister(t *testing.T) {
 	oneProfile(t)
 	var out, errOut bytes.Buffer
-	if code := Main([]string{"accept", "999", "pass"}, strings.NewReader(""), &out, &errOut); code != 1 {
+	if code := Main([]string{"report", "accept", "999", "pass"}, strings.NewReader(""), &out, &errOut); code != 1 {
 		t.Fatalf("exit %d, want 1; stdout %q", code, out.String())
 	}
 	for _, want := range []string{"999", ledgerPath(), "router report"} {
@@ -848,42 +854,45 @@ func TestEnableDisableTogglesOneProfileAndKeepsTheRest(t *testing.T) {
 		t.Fatal(err)
 	}
 	var out, errOut bytes.Buffer
-	if code := Main([]string{"disable", "here"}, strings.NewReader(""), &out, &errOut); code != 0 {
-		t.Fatalf("disable exit %d: %s", code, errOut.String())
+	if code := Main([]string{"off", "here"}, strings.NewReader(""), &out, &errOut); code != 0 {
+		t.Fatalf("off here exit %d: %s", code, errOut.String())
 	}
 	c, err := LoadConfig()
 	if err != nil {
 		t.Fatal(err)
 	}
 	if !c.Enabled || !c.Profiles["here"].Disabled || c.Profiles["here"].Class != "subscription" || c.Profiles["other"].Class != "free" {
-		t.Fatalf("disable lost unrelated keys: %+v", c)
+		t.Fatalf("off here lost unrelated keys: %+v", c)
 	}
 	out.Reset()
 	errOut.Reset()
-	if code := Main([]string{"enable", "here"}, strings.NewReader(""), &out, &errOut); code != 0 {
-		t.Fatalf("enable exit %d: %s", code, errOut.String())
+	if code := Main([]string{"on", "here"}, strings.NewReader(""), &out, &errOut); code != 0 {
+		t.Fatalf("on here exit %d: %s", code, errOut.String())
 	}
 	c, err = LoadConfig()
 	if err != nil {
 		t.Fatal(err)
 	}
 	if c.Profiles["here"].Disabled || c.Profiles["here"].Reserved || c.Profiles["here"].Class != "subscription" {
-		t.Fatalf("enable did not clear disabled/reserved or dropped class: %+v", c.Profiles["here"])
+		t.Fatalf("on here did not clear disabled/reserved or dropped class: %+v", c.Profiles["here"])
 	}
-	// Refusals leave router.json untouched.
+	// Refusals and retired verb pointers leave router.json untouched.
 	for _, tc := range []struct {
 		args []string
 		code int
+		want string
 	}{
-		{[]string{"enable"}, 2},
-		{[]string{"disable", "--bogus"}, 2},
-		{[]string{"enable", "here", "extra"}, 2},
-		{[]string{"enable", "missing"}, 1},
+		{[]string{"enable", "here"}, 2, "router on"},
+		{[]string{"disable", "here"}, 2, "router off"},
+		{[]string{"accept", "mine", "pass"}, 2, "router report accept"},
+		{[]string{"off", "--bogus"}, 2, "unknown option"},
+		{[]string{"on", "here", "extra"}, 2, "unexpected argument"},
+		{[]string{"on", "missing"}, 1, "unknown profile"},
 	} {
 		out.Reset()
 		errOut.Reset()
-		if got := Main(tc.args, strings.NewReader(""), &out, &errOut); got != tc.code {
-			t.Fatalf("%v exit %d, want %d (stderr=%q)", tc.args, got, tc.code, errOut.String())
+		if got := Main(tc.args, strings.NewReader(""), &out, &errOut); got != tc.code || !strings.Contains(errOut.String(), tc.want) {
+			t.Fatalf("%v exit %d stderr=%q, want %d containing %q", tc.args, got, errOut.String(), tc.code, tc.want)
 		}
 	}
 }

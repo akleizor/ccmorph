@@ -916,7 +916,7 @@ Every setting is scriptable without editing `router.json` by hand:
 ccmorph router set freegw --class free
 ccmorph router set main --reserved
 ccmorph router set --classifier deepseek:deepseek-chat   # or "off" for keyword rules
-ccmorph router disable backup
+ccmorph router off backup
 ccmorph router on
 ```
 
@@ -929,7 +929,7 @@ To revert a profile's class override back to its `.conf` default, pass
 ccmorph router status
 ccmorph router dispatch --dry-run --explain "fix the bug in auth handler"
 ccmorph router report
-ccmorph router accept <route-id> pass --by "tests passed"
+ccmorph router report accept <route-id> pass --by "tests passed"
 ```
 
 - `status` shows every profile's class, quota pace (positive slack = behind
@@ -937,12 +937,12 @@ ccmorph router accept <route-id> pass --by "tests passed"
 - `dispatch --dry-run --explain` shows the classified kind/tier, shortlisted
   candidates, and why other models were skipped, without running a worker.
 - `report` summarizes recent routes, pass/error rates, and route IDs for
-  `router accept`.
+  `router report accept`.
 - Turn routing off anytime with `ccmorph router off`, or toggle one profile
-  with `ccmorph router enable <profile>` / `ccmorph router disable <profile>`.
+  with `ccmorph router on <profile>` / `ccmorph router off <profile>`.
 - Providers whose quota splits into disjoint pools (for example `agy`'s
   `agy:claude` and `agy:gemini` pools) appear as separate router profiles: each
-  pool tracks its own pace and backoff and can be enabled, disabled, reserved,
+  pool tracks its own pace and backoff and can be toggled (`on`/`off`), reserved,
   or pinned (`--profile agy:gemini`) independently while still running through
   the underlying profile.
 

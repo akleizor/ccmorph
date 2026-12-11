@@ -82,7 +82,7 @@ func TestDispatchRecordsTheVerdictEscalatesOnlyAWrongAnswerAndTakesAcceptance(t 
 				t.Fatalf("settled row %v, want verdict %v quality %v with finish time and exit", row, wantVerdict, tc.quality)
 			}
 			out.Reset()
-			if code := Main([]string{"accept", "job-7", "pass", "--by", "merged"}, strings.NewReader(""), &out, &errOut); code != 0 {
+			if code := Main([]string{"report", "accept", "job-7", "pass", "--by", "merged"}, strings.NewReader(""), &out, &errOut); code != 0 {
 				t.Fatalf("accept exit %d: %s", code, errOut.String())
 			}
 			row = readRows(ledgerPath())[0]
@@ -103,7 +103,7 @@ func TestAcceptSettlesTheNewestAttemptAndNeverClaimsAWriteItLost(t *testing.T) {
 	ledgerAppend(Row{"id": "delegate-2", "caller_id": "job-7", "outcome": "completed"})
 	run := func(args ...string) (int, string) {
 		var out, errOut bytes.Buffer
-		code := Main(append([]string{"accept"}, args...), strings.NewReader(""), &out, &errOut)
+		code := Main(append([]string{"report", "accept"}, args...), strings.NewReader(""), &out, &errOut)
 		return code, errOut.String()
 	}
 	if code, err := run("job-7", "pass", "--by", "tests"); code != 0 {
