@@ -61,15 +61,19 @@ func (p price) estimate(u usageRow) (float64, bool) {
 		}
 		return 0
 	}
+	in, out := count("input_tokens"), count("output_tokens")
+	read, write := count("cache_read_input_tokens"), count("cache_creation_input_tokens")
+	return p.estimateCounts(in, read, write, out)
+}
+
+func (p price) estimateCounts(in, read, write, out float64) (float64, bool) {
 	or := func(v *float64) float64 {
 		if v == nil {
 			return p.Input
 		}
 		return *v
 	}
-	in, out := count("input_tokens"), count("output_tokens")
-	read, write := count("cache_read_input_tokens"), count("cache_creation_input_tokens")
-	if in+out+read+write == 0 {
+	if in < 0 || read < 0 || write < 0 || out < 0 || in+out+read+write == 0 {
 		return 0, false
 	}
 	c := (in*p.Input + out*p.Output + read*or(p.CacheRead) + write*or(p.CacheWrite)) / 1e6
@@ -293,6 +297,16 @@ func (b *priceBook) HasCachedPrices() bool {
 func (b *priceBook) Lookup(model string) (input, output float64, ok bool) {
 	p, ok := b.lookup(model)
 	return p.Input, p.Output, ok
+}
+
+// EstimateTokens estimates the US dollar cost of one turn's token counts using
+// this price book's input, output, cache-read and cache-write list prices.
+func (b *priceBook) EstimateTokens(model string, in, cacheRead, cacheWrite, out int64) (float64, bool) {
+	p, ok := b.lookup(model)
+	if !ok {
+		return 0, false
+	}
+	return p.estimateCounts(float64(in), float64(cacheRead), float64(cacheWrite), float64(out))
 }
 
 // RefreshOwnedPrices fetches the models.dev slice and caches it, so a later

@@ -1963,16 +1963,25 @@ def _case_free(box):
     _seed_status_fixture(box, {
         'asub': 'type=sub\n',
         'zfree': _api_conf('gemini-test', 'https://free.test'),
-    }, [{'profile': 'asub', 'windows': [_window(.2)]}],
+    }, [{'profile': 'asub', 'windows': [_window(.8)]}],
         cfg={'profiles': {'zfree': {'class': 'free'}}})
     return 'zfree'
+
+
+def _case_behind_pace_beats_free(box):
+    _seed_status_fixture(box, {
+        'asub': 'type=sub\n',
+        'zfree': _api_conf('gemini-test', 'https://free.test'),
+    }, [{'profile': 'asub', 'windows': [_window(.2)]}],
+        cfg={'profiles': {'zfree': {'class': 'free'}}})
+    return 'asub'
 
 
 def _case_configured_order(box):
     _seed_status_fixture(box, {
         'asub': 'type=sub\n',
         'zfree': _api_conf('gemini-test', 'https://free.test'),
-    }, [{'profile': 'asub', 'windows': [_window(.2)]}],
+    }, [{'profile': 'asub', 'windows': [_window(.8)]}],
         cfg={'order': ['sonnet'],
              'profiles': {'zfree': {'class': 'free'}}})
     return 'asub'
@@ -2060,7 +2069,8 @@ def _case_two_api_prices(box):
 
 STATUS_PREVIEW_CASES = [
     ('higher slack wins', _case_higher_slack),
-    ('free wins by class', _case_free),
+    ('free wins over ahead-of-pace subscription', _case_free),
+    ('behind-pace expiring subscription beats free', _case_behind_pace_beats_free),
     ('configured order beats a free class', _case_configured_order),
     ('ahead of pace still beats per-call', _case_ahead_of_pace),
     ('unread subscription beats api and budget', _case_unread_subscription),

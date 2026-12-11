@@ -141,10 +141,11 @@ func TestSlackIsElapsedMinusUsedOfTheTightestWindow(t *testing.T) {
 	}
 }
 
-func TestChooseTakesFreeThenBehindPaceThenAheadThenPaid(t *testing.T) {
+func TestChooseTakesBehindPaceThenFreeThenAheadThenPaid(t *testing.T) {
 	opts := []Option{
 		{Profile: "paid", Model: "m", Class: "api", Price: 1, QuotaUnknown: true},
 		{Profile: "ahead", Model: "m", Class: "subscription", Slack: -10},
+		{Profile: "unread", Model: "m", Class: "subscription", QuotaUnknown: true},
 		{Profile: "behind-a", Model: "m", Class: "subscription", Slack: 5},
 		{Profile: "behind-b", Model: "m", Class: "subscription", Slack: 30},
 		{Profile: "free", Model: "m", Class: "free", Price: math.Inf(1)},
@@ -153,10 +154,10 @@ func TestChooseTakesFreeThenBehindPaceThenAheadThenPaid(t *testing.T) {
 	for _, o := range Choose(opts, nil) {
 		got = append(got, o.Profile)
 	}
-	if want := "free behind-b behind-a ahead paid"; strings.Join(got, " ") != want {
+	if want := "behind-b behind-a free unread ahead paid"; strings.Join(got, " ") != want {
 		t.Fatalf("order %v, want %s", got, want)
 	}
-	if Choose(opts, []string{"x"})[0].Profile != "free" {
+	if Choose(opts, []string{"x"})[0].Profile != "behind-b" {
 		t.Fatal("an order naming no option changes nothing")
 	}
 	opts[0].Model = "x"
@@ -330,8 +331,9 @@ func TestHardFailureTellsAnAccountRefusalFromAnAnswer(t *testing.T) {
 	}
 }
 
-// Two subscriptions, one far behind its pace: the router sends the work there,
-// never to the reserved profile, and a free gateway ahead of both.
+// Two subscriptions, one far behind its pace: the router consumes expiring
+// behind-pace quota before hammering a free gateway, and falls back to the
+// free gateway once subscriptions catch up to pace.
 func TestDecideSendsWorkToTheSubscriptionFurthestBehindItsPace(t *testing.T) {
 	root, state := t.TempDir(), t.TempDir()
 	t.Setenv("CCMORPH_STATE_DIR", root)
@@ -362,8 +364,17 @@ func TestDecideSendsWorkToTheSubscriptionFurthestBehindItsPace(t *testing.T) {
 		t.Fatal(err)
 	}
 	c.Profiles["gw"] = ProfileConfig{Class: "free"}
+	// Behind-pace expiring subscription (+40% slack) is consumed ahead of free at equal quality.
+	if d, _ = Decide(c, Request{Prompt: "x", Kind: "code", Tier: "mid"}); d.Pick == nil || d.Pick.Profile != "idle" {
+		t.Fatalf("behind-pace subscription should consume expiring quota first: %+v", d.Pick)
+	}
+	// Once every subscription is ahead of pace, the free gateway takes over.
+	if err := writeJSON(filepath.Join(routerDir(), "quota.json"), snapshot{ReadAt: nowSec(),
+		Entries: []quota.Entry{entry("busy", 0.8), entry("idle", 0.7), entry("main", 0)}}); err != nil {
+		t.Fatal(err)
+	}
 	if d, _ = Decide(c, Request{Prompt: "x", Kind: "code", Tier: "mid"}); d.Pick == nil || d.Pick.Profile != "gw" {
-		t.Fatalf("free first: %+v", d.Pick)
+		t.Fatalf("free gateway should take over when subscriptions are ahead of pace: %+v", d.Pick)
 	}
 }
 
@@ -563,5 +574,77 @@ func TestSessionModelSkipsSyntheticTurn(t *testing.T) {
 	}
 	if !opts[1].Cold {
 		t.Fatal("another model on the profile is cold")
+	}
+}
+
+// GH-1254: a spent whole-profile 5h/7d window (empty Models list) must
+// disqualify every model on that profile, never offer the exhausted
+// subscription ahead of a healthy profile.
+func TestPoolSpentDisqualifiesWholeProfileWindow(t *testing.T) {
+	now := 1000.0
+	labels := func(_, m string) (Label, bool) { return HeuristicLabel(m), true }
+	ps := []Profile{
+		{Name: "spent", Class: "subscription", Models: []string{"sonnet"}, Enabled: true,
+			Windows: []Window{{Name: "5h", Used: 1.0, ResetsAt: now + 3600, Length: 18000}}},
+		{Name: "healthy", Class: "api", Models: []string{"claude-sonnet-5"}, Enabled: true},
+	}
+	opts, dropped, err := Options(Task{Kind: "code", Tier: "mid"}, ps, labels, defaultKinds, now, Pin{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(opts) != 1 || opts[0].Profile != "healthy" {
+		t.Fatalf("spent subscription was not disqualified: opts=%+v dropped=%v", opts, dropped)
+	}
+	if !strings.Contains(strings.Join(dropped, "\n"), "spent/sonnet: its quota pool is used up") {
+		t.Fatalf("missing spent reason in dropped: %v", dropped)
+	}
+	// An expired window no longer disqualifies.
+	ps[0].Windows[0].ResetsAt = now - 10
+	opts, _, err = Options(Task{Kind: "code", Tier: "mid"}, ps, labels, defaultKinds, now, Pin{})
+	if err != nil || len(opts) != 2 {
+		t.Fatalf("expired window wrongly disqualified: opts=%+v err=%v", opts, err)
+	}
+}
+
+func TestWarmCacheIsPreferredOnFreeAndSubscriptionClasses(t *testing.T) {
+	task := Task{Kind: "code", Tier: "mid"}
+	for _, class := range []string{"free", "subscription"} {
+		opts := []Option{
+			{Profile: "other", Model: "claude-sonnet-5", Class: class, Family: "claude", Tier: "mid", Rank: 1, Cold: true},
+			{Profile: "home", Model: "claude-sonnet-5", Class: class, Family: "claude", Tier: "mid", Rank: 1, Cold: false},
+		}
+		if got := Choose(opts, nil); got[0].Profile != "home" {
+			t.Fatalf("unscored %s: cold route beat warm route: %+v", class, got)
+		}
+		scoreOptions(Config{Kinds: defaultKinds}, opts, task, loadBanditStats(nil))
+		if got := Choose(opts, nil); got[0].Profile != "home" {
+			t.Fatalf("scored %s: cold route beat warm route: %+v", class, got)
+		}
+	}
+}
+
+func TestTranscriptUsageDeduplicatesStreamingBlocksAndRecordsLedgerUsage(t *testing.T) {
+	hookEnv(t, true)
+	path := filepath.Join(t.TempDir(), "subagent.jsonl")
+	// Streaming chunks for msg_1 share an id and carry growing output_tokens;
+	// only the final chunk of msg_1 counts, plus msg_2.
+	lines := `{"type":"assistant","message":{"id":"msg_1","role":"assistant","content":[],"usage":{"input_tokens":100,"cache_creation_input_tokens":40000,"cache_read_input_tokens":0,"output_tokens":50}}}
+{"type":"assistant","message":{"id":"msg_1","role":"assistant","content":[],"usage":{"input_tokens":100,"cache_creation_input_tokens":40000,"cache_read_input_tokens":0,"output_tokens":200}}}
+{"type":"assistant","message":{"id":"msg_2","role":"assistant","content":[],"usage":{"input_tokens":20,"cache_creation_input_tokens":0,"cache_read_input_tokens":40200,"output_tokens":300}}}
+`
+	if err := os.WriteFile(path, []byte(lines), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	u := transcriptUsage(path)
+	if u.In != 120 || u.CacheWrite != 40000 || u.CacheRead != 40200 || u.Out != 500 {
+		t.Fatalf("transcriptUsage = %+v, want {120 40200 40000 500}", u)
+	}
+	// Settle via PostToolUse without usage, then attach transcript usage in SubagentStop.
+	ledgerAppend(Row{"id": "r1", "tool_use_id": "tu1", "agent_id": "ag1", "profile": "gw", "model": "claude-sonnet-5", "kind": "code", "tier": "mid", "outcome": nil})
+	completeWithUsage(Config{}, "tu1", "done", "", turnUsage{})
+	completeWithUsage(Config{}, "ag1", "done", "", u)
+	rows := readRows(ledgerPath())
+	if len(rows) != 1 || rows[0]["in_tok"] != float64(120) || rows[0]["cache_write"] != float64(40000) || rows[0]["cache_read"] != float64(40200) || rows[0]["out_tok"] != float64(500) {
+		t.Fatalf("ledger row did not record transcript usage: %+v", rows)
 	}
 }

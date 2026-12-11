@@ -264,11 +264,16 @@ func status(stdout, stderr io.Writer) int {
 // It asks no decider and writes nothing: labeler is read-only here.
 func statusDecision(w io.Writer, c Config, ps []Profile, now float64) {
 	task := Task{Kind: "writing", Tier: "mid"}
+	stats := loadBanditStats(readBanditRows(ledgerPath()))
 	pin := taskPin(c, task, Request{})
+	pin.CanDownshift = func(model, family string) bool {
+		return stats.canDownshift(c, model, family, task)
+	}
 	labels := labeler(c, ps, nil, time.Time{}, true)
 	opts, _, err := Options(task, ps, labels, c.Kinds, now, pin)
 	pick := "none — no matching profile"
 	if err == nil {
+		scoreOptions(c, opts, task, stats)
 		if shortlist := Choose(opts, c.Order); len(shortlist) > 0 {
 			pick = shortlist[0].Profile
 		}
@@ -277,7 +282,7 @@ func statusDecision(w io.Writer, c Config, ps []Profile, now float64) {
 	if !c.Enabled {
 		word = "first pick if enabled"
 	}
-	fmt.Fprintf(w, "  picks in order: configured model order → free → quota behind pace (largest positive slack first; unread subscriptions count here) → quota at or ahead of pace → per-call keys (including unread budgets); %s (writing/mid, no decider): %s\n", word, pick)
+	fmt.Fprintf(w, "  picks in order: configured model order → lowest expected cost per passed task (expiring quota behind pace and free gateways first, then unread subscriptions, quota ahead of pace, paid keys; unreliable models demoted); %s (writing/mid, no decider): %s\n", word, pick)
 }
 
 // statusLegend defines the words status's table prints, so the table reads
@@ -454,7 +459,11 @@ func show(w io.Writer, d Decision, explain bool) {
 	}
 	if explain || d.Pick == nil {
 		for _, o := range d.Shortlist {
-			fmt.Fprintf(w, "  %s · %s · slack %.1f · rank %d\n", o.Profile, o.Model, o.Slack, o.Rank)
+			extra := ""
+			if o.ExpectedCost > 0 {
+				extra = fmt.Sprintf(" · pass %.0f%% · $%.3f/pass", 100*o.PassRate, o.ExpectedCost)
+			}
+			fmt.Fprintf(w, "  %s · %s · slack %.1f · rank %d%s\n", o.Profile, o.Model, o.Slack, o.Rank, extra)
 		}
 		for _, r := range d.Dropped[:min(12, len(d.Dropped))] {
 			fmt.Fprintln(w, "  dropped: "+r)

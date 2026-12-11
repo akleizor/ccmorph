@@ -2,6 +2,7 @@ package router
 
 import (
 	"bufio"
+	"bytes"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -250,7 +251,7 @@ func PostToolUse(in io.Reader, w io.Writer) {
 	if hard == "" && failed {
 		hard = "error" // Delegate's status != 0 fallback: a failed run is never a real answer
 	}
-	if hint := complete(c, ev.ToolUseID, text, hard); hint != "" {
+	if hint := completeWithUsage(c, ev.ToolUseID, text, hard, responseUsage(resp)); hint != "" {
 		hookOut(w, map[string]any{"hookSpecificOutput": map[string]any{"hookEventName": "PostToolUse", "additionalContext": hint}})
 	}
 }
@@ -290,7 +291,7 @@ func SubagentStop(in io.Reader, w io.Writer) {
 	// the same id, and its transcript holds the pick's reasoning blocks, which
 	// only the pick's endpoint accepts. The run dir goes with the run, and the
 	// edge sweeps an old binding.
-	if hint := complete(c, id, text, hard); hint != "" {
+	if hint := completeWithUsage(c, id, text, hard, transcriptUsage(ev.TranscriptPath)); hint != "" {
 		hookOut(w, map[string]any{"systemMessage": hint})
 	}
 }
@@ -331,6 +332,86 @@ func lastAssistant(path string) string {
 		}
 	}
 	return ""
+}
+
+// responseUsage reads token counts from a PostToolUse Agent tool_response map
+// when Claude Code includes a usage summary object.
+func responseUsage(resp map[string]any) turnUsage {
+	u, ok := resp["usage"].(map[string]any)
+	if !ok {
+		return turnUsage{}
+	}
+	get := func(k string) int64 {
+		if f, ok := u[k].(float64); ok && f > 0 {
+			return int64(f)
+		}
+		return 0
+	}
+	return turnUsage{
+		In:         get("input_tokens"),
+		CacheRead:  get("cache_read_input_tokens"),
+		CacheWrite: get("cache_creation_input_tokens"),
+		Out:        get("output_tokens"),
+	}
+}
+
+// transcriptUsage sums token usage across assistant turns in a subagent
+// transcript JSONL, deduplicating streaming block records by message.id so each
+// API turn is counted once (using its final reported usage).
+func transcriptUsage(path string) turnUsage {
+	if path == "" {
+		return turnUsage{}
+	}
+	f, err := os.Open(path)
+	if err != nil {
+		return turnUsage{}
+	}
+	defer f.Close()
+	byID := map[string]turnUsage{}
+	var anon turnUsage
+	sc := bufio.NewScanner(f)
+	sc.Buffer(make([]byte, 64<<10), 16<<20)
+	usageNeedle := []byte(`"usage"`)
+	for sc.Scan() {
+		line := sc.Bytes()
+		if !bytes.Contains(line, usageNeedle) {
+			continue
+		}
+		var e struct {
+			Message struct {
+				ID    string `json:"id"`
+				Role  string `json:"role"`
+				Usage *struct {
+					In         int64 `json:"input_tokens"`
+					CacheRead  int64 `json:"cache_read_input_tokens"`
+					CacheWrite int64 `json:"cache_creation_input_tokens"`
+					Out        int64 `json:"output_tokens"`
+				} `json:"usage"`
+			} `json:"message"`
+		}
+		if json.Unmarshal(line, &e) != nil || e.Message.Role != "assistant" || e.Message.Usage == nil {
+			continue
+		}
+		u := turnUsage{
+			In:         max(0, e.Message.Usage.In),
+			CacheRead:  max(0, e.Message.Usage.CacheRead),
+			CacheWrite: max(0, e.Message.Usage.CacheWrite),
+			Out:        max(0, e.Message.Usage.Out),
+		}
+		if u.total() == 0 {
+			continue
+		}
+		if e.Message.ID != "" {
+			byID[e.Message.ID] = u
+		} else {
+			anon.add(u)
+		}
+	}
+	total := anon
+	for _, u := range byID {
+		total.add(u)
+	}
+	return total
 }
 
 var sinceRe = regexp.MustCompile(`^(\d+(?:\.\d+)?)([hmd])$`)
