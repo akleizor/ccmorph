@@ -1,0 +1,31 @@
+version = 1
+repo = "akleizor/ccmorph"
+visibility = "public"
+run_timeout_s = 90
+tier1_budget_s = 12.0
+
+[checks]
+os = "linux"
+timeout_s = 30
+commands = [
+  { name = "boundaries", cmd = "make boundaries" },
+  { name = "check-psgrace", cmd = "make check-psgrace" },
+]
+
+[[suite]]
+name = "go-linux"
+os = "linux"
+timeout_s = 45
+unit_timeout_s = 35
+discover = "go list ./..."
+lockfiles = ["go.mod", "go.sum"]
+run = "go test -count=1 {targets}"
+
+[[suite]]
+name = "pytest-linux"
+os = "linux"
+timeout_s = 45
+unit_timeout_s = 35
+discover = "find tests -name 'test_*.py' | sort"
+lockfiles = ["pyproject.toml"]
+run = "uv run --quiet pytest -q -n 0 {targets}"
