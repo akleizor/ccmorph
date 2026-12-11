@@ -13,7 +13,7 @@ import (
 	"github.com/akleizor/ccmorph/util"
 )
 
-// check is `ccmorph check <profile> <model> [--json]`: does this model of this
+// check is `ccmorph doctor check <profile> <model> [--json]`: does this model of this
 // profile answer right now? One smallest real request on the route a session
 // of the profile takes, with its own credential; exit 0 answered, 1 refused,
 // 2 a usage error.
@@ -27,7 +27,7 @@ func (l *launcher) check(args []string) int {
 		}
 	}
 	if len(words) != 2 {
-		l.err("usage: " + usageLine("check"))
+		l.err("usage: " + usageLine("doctor check"))
 		return 2
 	}
 	name, model := words[0], words[1]

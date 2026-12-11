@@ -221,7 +221,7 @@ carried over from the machine it was built on.
 If you were handed a working profile by a colleague, copy the `.conf` in but
 **use your own credential**. The model picker offers every chat-capable model the
 endpoint serves, probed or not, so a copied profile works immediately. Running
-`ccmorph probe <profile>` is still worth it — by default it records published
+`ccmorph models probe <profile>` is still worth it — by default it records published
 metadata only, without inference tokens — but a model with no known window is
 budgeted at Claude Code's 200,000 default. A colleague's discovered context data
 (`context_discovered` in that `.conf`) is bound to their route's fingerprint, so
@@ -299,7 +299,7 @@ ccmorph config <profile>   # choose which settings to change
 ccmorph login <profile>    # sign an account or provider profile in again, or re-allow a refused key
 ccmorph rm <profile>       # remove it and its config directory
 ccmorph mv <old> <new>     # rename it
-ccmorph cred <profile>      # print its credential to stdout; warns on stderr
+ccmorph get <profile> api_key # print its credential to stdout; warns on stderr
 ```
 
 `ccmorph --help` shows everyday actions. Use `ccmorph help all` for the full
@@ -342,9 +342,8 @@ whole list when the terminal allows, and otherwise its header begins *More rows 
 fit here*. Claude Code's own in-session menus are
 owned by Claude Code, not rendered or replaced by ccmorph.
 
-Profile pickers offer only usable profiles: `models` lists API-key profiles,
-`cred` lists stored keys/tokens, and `login` lists account, provider and
-API-key profiles.
+Profile pickers offer only usable profiles: `models` lists API-key and provider
+profiles, and `login` lists account, provider and API-key profiles.
 
 Use `rm` and `mv` instead of deleting or renaming `.conf` files by hand. Both
 manual context overrides and discovered context data live in the one `.conf`, so
@@ -360,9 +359,9 @@ leftover runtime or auth state for that name, lists the exact paths, and asks
 **No / Yes** (or `[y/N]` with piped input) before touching them — no manual filesystem surgery needed, and nothing
 is removed without that confirmation.
 
-`ccmorph price <model>... [--json]` shows cached list prices per million tokens; models without a cached price are unpriced.
+`ccmorph models price <model>... [--json]` shows cached list prices per million tokens; models without a cached price are unpriced.
 
-`ccmorph check <profile> <model> [--json]` asks one model whether it answers right now: one real request with one output token (16 on the Responses route, its floor), no tools, on the route a session of that profile takes (an API key's cached dialect, else the Anthropic, Responses and Chat routes in turn, each at most once; a Claude account or token with its own sign-in; a provider through its bridge, started for the check and stopped after it). `--json` prints `{"ok":bool,"route":"anthropic|responses|chat","status":int,"ms":int,"note":string}`, where note is the upstream's own reason, empty when it answers. Exit 0 when it answers, 1 when it refuses, 2 for a usage error. No key or token is ever printed.
+`ccmorph doctor check <profile> <model> [--json]` asks one model whether it answers right now: one real request with one output token (16 on the Responses route, its floor), no tools, on the route a session of that profile takes (an API key's cached dialect, else the Anthropic, Responses and Chat routes in turn, each at most once; a Claude account or token with its own sign-in; a provider through its bridge, started for the check and stopped after it). `--json` prints `{"ok":bool,"route":"anthropic|responses|chat","status":int,"ms":int,"note":string}`, where note is the upstream's own reason, empty when it answers. Exit 0 when it answers, 1 when it refuses, 2 for a usage error. No key or token is ever printed.
 
 Each profile can carry its own default model and effort, used by every new
 session on it. `get` reads one setting; `set` writes one:
@@ -371,7 +370,6 @@ session on it. `get` reads one setting; `set` writes one:
 ccmorph get <profile> model             # or effort
 ccmorph get <profile> base_url          # scripts never read the .conf
 ccmorph get <profile> api_key           # deliberate reveal of the secret
-ccmorph cred <profile>                  # the same reveal under its own verb
 ccmorph get <profile> --json            # profile, type, base_url, model,
                                         # effort and tiers as one JSON object:
                                         # never the stored key or token
@@ -394,9 +392,9 @@ ccmorph get --json                      # --json may stand before or after the
 
 `get --json` is for configuration, not for sharing. It prints `profile`, `type`,
 `base_url`, `model`, `effort` and `tiers`, and never the stored key or token.
-A deliberate reveal is `ccmorph get <profile> api_key` or `ccmorph cred
-<profile>`: both write one warning line naming the profile to stderr before the
-secret goes to stdout, so `$(ccmorph cred work)` captures only the value. The
+A deliberate reveal is `ccmorph get <profile> api_key`: it writes one warning
+line naming the profile to stderr before the secret goes to stdout, so
+`$(ccmorph get work api_key)` captures only the value. The
 saved `base_url` is printed verbatim and may itself contain credentials, so
 even the JSON is not a share-safe dump.
 
@@ -1025,8 +1023,8 @@ enable it. Existing sessions must be resumed in a new process to load changed
 launch settings.
 
 Context limits are managed automatically from endpoint metadata and route-bound
-profile state. `probe` is the explicit command for refreshing metadata, and
-`ccmorph context <profile> <model> [tokens|auto]` reads, sets, or clears one
+profile state. `models probe` is the explicit command for refreshing metadata, and
+`ccmorph models context <profile> <model> [tokens|auto]` reads, sets, or clears one
 model's limit by hand — the free answer for a model too new for the gateway and
 every catalogue to publish a size, where the only alternative is a paid probe.
 `auto` returns that model to discovery. Reading answers the window the session
@@ -1043,7 +1041,7 @@ rewrites still counts as one the listing spells, and a listing that cannot be
 read saves in silence. A provider answers through the record its probe keeps,
 so an unprobed model warns with the probe that would list it.
 
-`ccmorph probe <profile>` refreshes that profile's discovered context data,
+`ccmorph models probe <profile>` refreshes that profile's discovered context data,
 stored as `context_discovered` in the same `.conf`. The default probe is
 metadata-only: it lists the route, accepts positive integer context fields even
 when they are equal, preserves existing readings for the current route, and
@@ -1081,7 +1079,7 @@ Supporting a new provider is one entry in the shipped file; installs and upgrade
 replace it, so add entries upstream, not locally.
 
 Paid probing is explicit. Use
-`ccmorph probe <profile> --model <id> --allow-inference` when metadata cannot
+`ccmorph models probe <profile> --model <id> --allow-inference` when metadata cannot
 answer one profile/model pair. Known models are skipped unless `--probe-all` is
 also set. `--bisect` additionally enables hidden-ceiling search and requires
 `--allow-inference`. Bisection starts only after an explicit context-overflow

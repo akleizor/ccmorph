@@ -853,8 +853,8 @@ def test_login_signs_a_signed_out_account_profile_in_again(box):
     assert out.returncode == 0, out.stderr
     assert 'Signed in to Claude as sub@example.invalid' in out.stdout
     assert (box.state / 'work.conf').read_text() == 'type=sub\nemail=sub@example.invalid\n'
-    # The circle's other half: cred's refusal names the command that works.
-    refused = box.run('cred', 'work')
+    # The circle's other half: get api_key's refusal names the command that works.
+    refused = box.run('get', 'work', 'api_key')
     assert refused.returncode == 1 and 'ccmorph login work' in refused.stderr
 
 
@@ -1062,7 +1062,7 @@ def test_models_and_probe_answer_an_account_or_token_profile_alike_gh_390(box, n
     # GH-390: models named the internal key api_key and probe said "profile has
     # no api key, skipped"; neither named the kind or a command that helps.
     seed(box)
-    replies = [box.run(verb, name) for verb in ('models', 'probe')]
+    replies = [box.run('models', name), box.run('models', 'probe', name)]
     for out in replies:
         assert out.returncode == 1, out.stderr
         assert out.stdout == ''
@@ -1168,10 +1168,15 @@ def test_run_uses_the_default_profile_when_none_is_named(box):
 def test_retired_verbs_point_at_their_replacement_and_launch_nothing(box):
     seed(box)
     for old, new in (('start', 'run'), ('default', 'use'), ('show', 'inspect'),
-                     ('creds', 'cred'), ('secret', 'cred')):
+                     ('price', 'models price'), ('context', 'models context'),
+                     ('probe', 'models probe'), ('check', 'doctor check')):
         out = box.run(old, 'tok')
         assert out.returncode == 1, old
         assert f"unknown command '{old}'. Run: ccmorph {new} tok" in out.stderr, (old, out.stderr)
+    for old in ('cred', 'creds', 'secret'):
+        out = box.run(old, 'tok')
+        assert out.returncode == 1, old
+        assert f"unknown command '{old}'. Run: ccmorph get tok api_key" in out.stderr, (old, out.stderr)
     assert box.log() == '' and box.active is None
 
 
@@ -1236,25 +1241,22 @@ def test_the_profile_list_appears_only_under_a_word_that_could_be_a_profile(box)
     assert 'profiles:' in out.stderr
 
 
-def test_cred_prints_the_stored_secret_bare_and_refuses_when_there_is_none(box):
+def test_get_api_key_prints_the_stored_secret_bare_and_refuses_when_there_is_none(box):
     seed(box)
     # GH-971: the value is a line of its own — exactly one newline, so a
     # terminal prompt or the next tool's output never welds onto the secret.
-    assert box.run('cred', 'tok').stdout == 'sk-ant-oat-canary\n'
-    assert box.run('cred', 'gw').stdout == 'canary-key\n'
-    # get api_key runs the same code, so a script capturing either gets the
-    # same bytes.
-    assert box.run('get', 'gw', 'api_key').stdout == box.run('cred', 'gw').stdout
-    out = box.run('cred', 'work')
+    assert box.run('get', 'tok', 'api_key').stdout == 'sk-ant-oat-canary\n'
+    assert box.run('get', 'gw', 'api_key').stdout == 'canary-key\n'
+    out = box.run('get', 'work', 'api_key')
     assert out.returncode == 1 and out.stdout == '' and 'stores no credential' in out.stderr
     # GH-790: the refusal puts an article before the kind label, so it must
     # read "an API key profile", not "a API key profile"; the kinds that took
     # "a" before still do (work above).
     box.conf('bare', 'type=apikey\n')
-    out = box.run('cred', 'bare')
+    out = box.run('get', 'bare', 'api_key')
     assert out.returncode == 1 and 'is an API key profile and stores no credential' in out.stderr
-    assert 'is a Claude account profile' in box.run('cred', 'work').stderr
-    out = box.run('cred', 'ghost')
+    assert 'is a Claude account profile' in box.run('get', 'work', 'api_key').stderr
+    out = box.run('get', 'ghost', 'api_key')
     assert out.returncode == 1 and "no profile 'ghost'" in out.stderr
 
 
@@ -1418,18 +1420,18 @@ def test_context_answers_the_window_the_session_will_use_gh_372(box):
     # count in tokens with where it came from, and the number is inspect's
     # window line.
     box.conf('gw', 'type=apikey\napi_key={{SECRET_0eqa8i3kouoh}}\nmodel=claude-opus-5\n')
-    out = box.run('context', 'gw', 'claude-opus-5')
+    out = box.run('models', 'context', 'gw', 'claude-opus-5')
     assert out.returncode == 0, out.stderr
     assert out.stdout == 'gw: claude-opus-5 context 1,000,000 tokens · estimated from the model catalogue\n'
     assert '1,000,000  catalogue-estimate' in box.run('inspect', 'gw').stdout
     # a pin reads back as set by hand, still the number inspect shows
-    assert box.run('context', 'gw', 'claude-opus-5', '500000').returncode == 0
-    out = box.run('context', 'gw', 'claude-opus-5')
+    assert box.run('models', 'context', 'gw', 'claude-opus-5', '500000').returncode == 0
+    out = box.run('models', 'context', 'gw', 'claude-opus-5')
     assert out.returncode == 0, out.stderr
     assert out.stdout == 'gw: claude-opus-5 context 500,000 tokens · set by hand\n'
     assert '500,000  manual' in box.run('inspect', 'gw').stdout
     # a model nothing sized answers the default it will run at, named as that
-    out = box.run('context', 'gw', 'claude-mystery-9')
+    out = box.run('models', 'context', 'gw', 'claude-mystery-9')
     assert out.returncode == 0, out.stderr
     assert out.stdout == "gw: claude-mystery-9 context 200,000 tokens · left at Claude Code's default\n"
     # a ceiling set by hand in the profile's env is the cap every model launches
@@ -1438,7 +1440,7 @@ def test_context_answers_the_window_the_session_will_use_gh_372(box):
     box.conf('ceil', 'type=apikey\napi_key={{SECRET_0eqa8i3kouoh}}\nmodel=claude-sonnet-5-5\n'
                      'env.CLAUDE_CODE_MAX_CONTEXT_TOKENS=300000\n'
                      'context_window.claude-sonnet-5-5=500000\n')
-    out = box.run('context', 'ceil', 'claude-sonnet-5-5')
+    out = box.run('models', 'context', 'ceil', 'claude-sonnet-5-5')
     assert out.returncode == 0, out.stderr
     assert out.stdout == 'ceil: claude-sonnet-5-5 context 300,000 tokens · set by hand\n'
     # inspect's window line shows the same cap, named by the key that set it
@@ -1448,7 +1450,7 @@ def test_context_answers_the_window_the_session_will_use_gh_372(box):
     box.conf('sci', 'type=apikey\napi_key={{SECRET_0eqa8i3kouoh}}\nmodel=claude-sonnet-5-5\n'
                     'env.CLAUDE_CODE_MAX_CONTEXT_TOKENS=1e5\n'
                     'context_window.claude-sonnet-5-5=500000\n')
-    out = box.run('context', 'sci', 'claude-sonnet-5-5')
+    out = box.run('models', 'context', 'sci', 'claude-sonnet-5-5')
     assert out.returncode == 0, out.stderr
     assert out.stdout == 'sci: claude-sonnet-5-5 context 100,000 tokens · set by hand\n'
     window = [ln for ln in box.run('inspect', 'sci').stdout.splitlines() if ln.strip().startswith('window')]
@@ -1459,9 +1461,9 @@ def test_context_answers_the_window_the_session_will_use_gh_372(box):
 
 UNKNOWN_PROFILE_ARGV = [
     ['run', 'zzz'], ['use', 'zzz'], ['quota', 'zzz'], ['models', 'zzz'], ['hop', 'zzz'],
-    ['context', 'zzz', 'm'], ['config', 'zzz'], ['get', 'zzz', 'model'],
+    ['models', 'context', 'zzz', 'm'], ['config', 'zzz'], ['get', 'zzz', 'model'],
     ['set', 'zzz', 'model', 'x'], ['mv', 'zzz', 'yyy'], ['rm', 'zzz'], ['inspect', 'zzz'],
-    ['login', 'zzz'], ['cred', 'zzz'], ['doctor', 'zzz'], ['probe', 'zzz'],
+    ['login', 'zzz'], ['get', 'zzz', 'api_key'], ['doctor', 'zzz'], ['models', 'probe', 'zzz'],
 ]
 
 
@@ -1494,14 +1496,14 @@ def test_an_unknown_profile_with_none_saved_points_to_add(box, argv):
 NO_PROFILES_YET = 'No profiles yet — run: ccmorph add <name>'
 
 FRESH_INSTALL_ARGV = [
-    (['list'], 0), (['quota'], 0), (['probe'], 0),
+    (['list'], 0), (['quota'], 0), (['models', 'probe'], 0),
     # a valid option is still a sweep of nothing; an invalid one stays a usage error
-    (['probe', '--check'], 0), (['probe', '--declared-only'], 0), (['probe', '--model', 'm'], 0),
+    (['models', 'probe', '--check'], 0), (['models', 'probe', '--declared-only'], 0), (['models', 'probe', '--model', 'm'], 0),
     # GH-368: bare use reports like list, so a fresh install hears the same
     # sentence, not an answer naming the command just typed.
     (['use'], 0),
     (['run'], 1), (['inspect'], 1), (['config'], 1), (['models'], 1),
-    (['context'], 1), (['doctor', 'nosuch'], 1),
+    (['models', 'context'], 1), (['doctor', 'nosuch'], 1),
 ]
 
 
@@ -1544,10 +1546,10 @@ BAD_NAME_REPLIES = [
 ]
 BAD_NAME_ARGV = [
     ['add', '{n}'], ['use', '{n}'], ['login', '{n}'], ['inspect', '{n}'],
-    ['rm', '{n}'], ['mv', '{n}', 'zzz'], ['mv', 'gw', '{n}'], ['cred', '{n}'],
+    ['rm', '{n}'], ['mv', '{n}', 'zzz'], ['mv', 'gw', '{n}'], ['get', '{n}', 'api_key'],
     ['run', '{n}'], ['config', '{n}'], ['get', '{n}', 'model'],
-    ['set', '{n}', 'model', 'x'], ['context', '{n}', 'm'], ['context', '{n}'],
-    ['probe', '{n}'], ['probe', '--profile', '{n}'], ['probe', '--profile={n}'],
+    ['set', '{n}', 'model', 'x'], ['models', 'context', '{n}', 'm'], ['models', 'context', '{n}'],
+    ['models', 'probe', '{n}'], ['models', 'probe', '--profile', '{n}'], ['models', 'probe', '--profile={n}'],
     ['quota', '{n}'], ['quota', '--json', '{n}'], ['models', '{n}'],
     ['doctor', '{n}'], ['hop', '{n}'], ['_menu', '{n}'],
 ]
@@ -1633,12 +1635,13 @@ def test_a_short_option_from_claudes_help_still_launches_gh_373(box):
 
 
 @pytest.mark.parametrize('argv', [
-    ['rm', ''], ['mv', ''], ['mv', '', 'x'], ['mv', 'x', ''], ['cred', ''], ['cred', '-i'],
-    ['models', ''], ['probe', ''],
+    ['rm', ''], ['mv', ''], ['mv', '', 'x'], ['mv', 'x', ''],
+    ['models', ''], ['models', 'probe', ''],
 ], ids=lambda a: repr(a))
 def test_a_left_out_name_keeps_the_usage_line_gh_373(box, argv):
     seed(box)
-    page = box.run('help', argv[0])
+    topic = argv[:2] if argv[:2] == ['models', 'probe'] else argv[:1]
+    page = box.run('help', *topic)
     assert page.returncode == 0, page.stderr
     usage = page.stdout.splitlines()[0]
     assert usage.startswith('Usage: '), usage
@@ -1668,9 +1671,11 @@ def state_files(root):
 
 HELP_ANYWHERE = [
     ['rm', 'gw', '--help'], ['rm', 'gw', '-h'], ['use', 'tok', '-h'],
-    ['login', 'gw', '--help'], ['cred', 'gw', '--help'], ['inspect', 'gw', '-h'],
-    ['context', 'gw', 'm', '--help'], ['models', 'gw', '--help'],
-    ['doctor', 'gw', '--help'], ['quota', 'gw', '--help'], ['config', 'gw', '--help'],
+    ['login', 'gw', '--help'], ['inspect', 'gw', '-h'],
+    ['models', 'context', 'gw', 'm', '--help'], ['models', 'gw', '--help'],
+    ['models', 'price', '--help'], ['models', 'probe', 'gw', '--help'],
+    ['doctor', 'gw', '--help'], ['doctor', 'check', 'gw', 'm', '--help'],
+    ['quota', 'gw', '--help'], ['config', 'gw', '--help'],
     ['get', 'gw', '--help'], ['set', 'gw', 'model', '--help'], ['mv', 'gw', 'new', '--help'],
     ['hop', 'gw', '--help'], ['add', 'new', '--help'], ['list', '--help'],
     ['update', 'v1', '--help'], ['uninstall', '--help'], ['version', '--help'],
@@ -1682,9 +1687,8 @@ HELP_ANYWHERE = [
 
 @pytest.mark.parametrize('argv', HELP_ANYWHERE, ids=lambda a: ' '.join(a))
 def test_a_help_flag_anywhere_prints_help_and_changes_nothing(box, argv):
-    # The issue: `ccmorph rm gw --help` deleted gw, `ccmorph cred gw --help`
-    # printed the key, and use/login changed state. Help must win wherever the
-    # flag sits, before secureDirs or any verb runs.
+    # The issue: `ccmorph rm gw --help` deleted gw and use/login changed state.
+    # Help must win wherever the flag sits, before secureDirs or any verb runs.
     seed(box)
     assert box.run('use', 'tok').returncode == 0
     before = state_files(box.state)
@@ -1697,7 +1701,7 @@ def test_a_help_flag_anywhere_prints_help_and_changes_nothing(box, argv):
     assert box.log() == ''
 
 
-VERB_ARITY = [('list', 0), ('use', 1), ('cred', 1), ('inspect', 1), ('context', 3),
+VERB_ARITY = [('list', 0), ('use', 1), ('inspect', 1),
               ('models', 2), ('rm', 1), ('mv', 2), ('get', 2), ('set', 3), ('config', 1),
               ('add', 1), ('login', 1), ('hop', 1), ('quota', 2), ('doctor', 2),
               ('update', 1), ('uninstall', 0), ('profile', 0)]
@@ -1728,7 +1732,7 @@ WRONG_ARGUMENT = [
     ['models', 'gw', '--bogus'], ['doctor', 'gw', 'tok'], ['quota', 'gw', 'tok'],
     ['get', 'gw', 'bogus'], ['set', 'gw', 'bogus'], ['config', 'gw', 'extra9'],
     ['login', 'gw', 'extra9'], ['inspect', 'gw', 'extra9'], ['hop', 'gw', 'extra9'],
-    ['cred', 'gw', 'extra9'], ['mv', 'gw'], ['context', 'gw', 'm', 'x', 'extra9'], ['rm'],
+    ['mv', 'gw'], ['rm'],
 ]
 
 

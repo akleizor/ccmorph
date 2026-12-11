@@ -66,15 +66,18 @@ def test_tab_after_ccmorph_offers_every_command_help_all_lists(home):
 
 
 @pytest.mark.parametrize("verb", ["run", "use", "rm", "mv", "config", "inspect", "quota",
-                                  "set", "get", "models", "login", "cred", "hop", "probe",
-                                  "context"])
+                                  "set", "get", "login", "hop"])
 def test_tab_after_a_profile_verb_offers_the_profile_names(home, verb):
     assert offered(home, f"ccmorph {verb} ") == PROFILES
 
 
 @pytest.mark.parametrize("line, want", [
-    ("ccmorph doctor ", sorted(["--verbose", *PROFILES])),
+    ("ccmorph doctor ", sorted(["check", "--verbose", *PROFILES])),
     ("ccmorph doctor --verbose ", PROFILES),
+    ("ccmorph doctor check ", PROFILES),
+    ("ccmorph models ", sorted(["price", "context", "probe", *PROFILES])),
+    ("ccmorph models context ", PROFILES),
+    ("ccmorph models probe ", PROFILES),
     ("ccmorph set work ", ["effort", "model"]),
     ("ccmorph run work --add-dir ", ["<files>"]),
 ])

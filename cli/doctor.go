@@ -53,10 +53,21 @@ func (l *launcher) signInStatus(name string) (out []byte, answered bool) {
 	return out, true
 }
 
-// doctorVerb is `ccmorph doctor [--verbose] [profile|-i]`: read-only, so it runs
-// before the state dirs are secured and falls back to a not-yet-migrated
-// ~/.claude-profiles. --verbose adds a running adapter's processes and ports.
+// doctorVerb is `ccmorph doctor [--verbose] [profile|-i]` and
+// `ccmorph doctor check <profile> <model> [--json]`. Plain doctor is read-only,
+// so it runs before the state dirs are secured and falls back to a
+// not-yet-migrated ~/.claude-profiles.
 func (l *launcher) doctorVerb(args []string) int {
+	if len(args) > 0 && args[0] == "check" {
+		if !l.secureDirs(false) {
+			l.err("cannot secure ccmorph directories")
+			return 1
+		}
+		return l.check(args[1:])
+	}
+	if len(args) > 2 {
+		return l.extraArg("doctor", args[2])
+	}
 	verbose := false
 	rest := make([]string, 0, len(args))
 	for _, a := range args {

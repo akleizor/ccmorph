@@ -14,7 +14,7 @@
 
 # ── Context windows ───────────────────────────────────────────────────────
 # Each profile owns manual and discovered limits in its .conf file.
-# `ccmorph probe <profile>` reads metadata without inference by default.
+# `ccmorph models probe <profile>` reads metadata without inference by default.
 # Context sizing is automatic; existing manual limits are preserved on upgrade.
 # Legacy registry import uses model-registry (or model-registry.conf) under the
 # state root; there is no separate registry-path setting.

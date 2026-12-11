@@ -144,8 +144,8 @@ func TestHelpAddWrapsTheProviderSentenceAsOneListItem(t *testing.T) {
 // The names come from the parser's own list, so an option cannot ship unhelped.
 func TestProbeHelpGivesEveryOptionOneLine(t *testing.T) {
 	for _, width := range []int{0, 80} {
-		page := helpPage(t, "probe", width)
-		if !strings.HasPrefix(page, "Usage: ccmorph probe [profile] [options]\n") {
+		page := helpPage(t, "models probe", width)
+		if !strings.HasPrefix(page, "Usage: ccmorph models probe [profile] [options]\n") {
 			t.Fatalf("width %d: probe page starts %q", width, page)
 		}
 		if !strings.Contains(page, "context window") {
@@ -444,10 +444,6 @@ func TestHelpOverviewCarriesTheSynopsisOfEveryCommand(t *testing.T) {
 		"ccmorph models [profile] [--filtered|--filtered-json]",
 		"ccmorph get [profile] [model|effort|base_url|api_key|--json]",
 		"ccmorph set [profile] [model|effort] [value]",
-		"ccmorph cred [profile]",
-		"ccmorph price <model>... [--json]",
-		"ccmorph check <profile> <model> [--json]",
-		"ccmorph probe [profile] [options]",
 	} {
 		if !overviewHasRow(all, want) {
 			t.Errorf("help all does not print %q as a row:\n%s", want, all)
@@ -599,18 +595,14 @@ func TestHelpRowsNameTheUsesTheirPagesTeach(t *testing.T) {
 				t.Errorf("width %d: the use row does not teach what running bare does: %q", width, row)
 			}
 		}
-		ctx := overviewRowText(t, all, "ccmorph context <profile> <model> [tokens|auto]", width)
-		for _, w := range []string{"Read", "set", "automatic"} {
-			if !strings.Contains(ctx, w) {
-				t.Errorf("width %d: the context row hides a use, no %q in %q", width, w, ctx)
+		modelsPage := helpPage(t, "models", width)
+		for _, w := range []string{"Read", "set", "automatic", "opt-in"} {
+			if !strings.Contains(modelsPage, w) {
+				t.Errorf("width %d: help models hides a subcommand use, no %q in:\n%s", width, w, modelsPage)
 			}
 		}
-		probe := overviewRowText(t, all, "ccmorph probe [profile] [options]", width)
-		if !strings.Contains(probe, "opt-in") {
-			t.Errorf("width %d: the probe row does not separate the default lookup from opted-in measuring: %q", width, probe)
-		}
-		if strings.Contains(all, "no inference") {
-			t.Errorf("width %d: the overview still sells probe's default as an unconditional guarantee:\n%s", width, all)
+		if strings.Contains(all, "no inference") || strings.Contains(modelsPage, "no inference") {
+			t.Errorf("width %d: help still sells probe's default as an unconditional guarantee", width)
 		}
 	}
 }

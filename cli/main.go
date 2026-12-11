@@ -43,13 +43,13 @@ var routerSubHelp = map[string]string{
 }
 
 // verbArity is the most words each public command takes after the verb itself.
-// One more is refused before anything runs. run and probe are handled apart:
-// run's words after the profile are Claude Code's, and probe's are parsed by
-// context-probe, which reports its own usage.
-var verbArity = map[string]int{"list": 0, "use": 1, "cred": 1, "inspect": 1, "context": 3,
-	"models": 2, "rm": 1, "mv": 2, "get": 2, "set": 3, "config": 1, "add": 1, "login": 1,
-	"hop": 1, "quota": 2, "doctor": 2, "update": 1, "uninstall": 0, "version": 0, "help": 1,
-	"profile": 0, "check": 3}
+// One more is refused before anything runs. run, router, models and doctor are
+// handled apart: run's words after the profile are Claude Code's, and the
+// others parse their own subcommands and flags.
+var verbArity = map[string]int{"list": 0, "use": 1, "inspect": 1,
+	"rm": 1, "mv": 2, "get": 2, "set": 3, "config": 1, "add": 1, "login": 1,
+	"hop": 1, "quota": 2, "update": 1, "uninstall": 0, "version": 0, "help": 1,
+	"profile": 0}
 
 // usageLine is the Usage line of a command's help page, shared with its errors
 // so the two cannot drift apart.
@@ -71,13 +71,14 @@ func (l *launcher) extraArg(verb, word string) int {
 }
 
 // unboundedVerbs are the public verbs verbArity does not count: run's words
-// after the profile are Claude Code's, probe's are context-probe's, and
-// router and price parse their own.
-var unboundedVerbs = []string{"price", "probe", "router", "run"}
+// after the profile are Claude Code's, and doctor, models and router parse
+// their own subcommands and options.
+var unboundedVerbs = []string{"doctor", "models", "router", "run"}
 
 // retiredVerbs answer only to name the command that replaced them; they stay
 // reserved, never a profile name and never forwarded to Claude Code.
-var retiredVerbs = []string{"start", "default", "show", "creds", "secret", retiredVerb}
+var retiredVerbs = []string{"start", "default", "show", "cred", "creds", "secret",
+	"price", "check", "context", "probe", retiredVerb}
 
 // realVerbs is every verb `ccmorph <verb>` answers to, for the typo hint and
 // the help: a word one edit away from exactly one of these is told to run it.
@@ -110,11 +111,16 @@ func (l *launcher) dispatch(args []string) int {
 			return l.usage("help")
 		}
 		rest = slices.DeleteFunc(slices.Clone(rest), func(a string) bool { return a == "-h" || a == "--help" })
-		if len(rest) > 1 {
-			return l.extraArg("help", rest[1])
-		}
 		topic := ""
-		if len(rest) == 1 {
+		if len(rest) == 2 {
+			if pair := rest[0] + " " + rest[1]; usageTopics[pair][0] != "" {
+				topic = pair
+			} else {
+				return l.extraArg("help", rest[1])
+			}
+		} else if len(rest) > 2 {
+			return l.extraArg("help", rest[1])
+		} else if len(rest) == 1 {
 			topic = rest[0]
 		}
 		return l.usage(topic)
@@ -146,15 +152,17 @@ func (l *launcher) dispatch(args []string) int {
 		if len(rest) > 0 && (rest[0] == "-h" || rest[0] == "--help") {
 			return l.usage("run")
 		}
-	} else if first == "price" {
+	} else if first == "models" || first == "doctor" {
+		// Answer help before secureDirs, so no picker opens and no state is
+		// provisioned. Subcommands (models price|context|probe, doctor check)
+		// carry their own help page in usageTopics.
 		if helpAsked(rest) {
+			if len(rest) > 0 {
+				if topic := first + " " + rest[0]; usageTopics[topic][0] != "" {
+					return l.usage(topic)
+				}
+			}
 			return l.usage(first)
-		}
-	} else if first == "probe" || first == retiredVerb {
-		// The page is the cli's, as every command's is; answer it before
-		// secureDirs, so no picker opens and no state is provisioned.
-		if helpAsked(rest) {
-			return l.usage("probe")
 		}
 	} else if first == "router" {
 		// Help wins before any router action, so router on --help never turns
@@ -214,24 +222,34 @@ func (l *launcher) dispatch(args []string) int {
 		return 0
 	case "run":
 		return l.runVerb(args[1:])
-	case "probe", retiredVerb:
-		return l.probeVerb(args[1:])
 	case "start":
 		return l.retired("start", "run", args)
 	case "default":
 		return l.retired("default", "use", args)
 	case "show":
 		return l.retired("show", "inspect", args)
-	case "creds", "secret":
-		return l.retired(first, "cred", args)
+	case "cred", "creds", "secret":
+		target := "<profile>"
+		if len(args) > 1 {
+			target = strings.Join(args[1:], " ")
+		}
+		return l.retired(first, "get "+target+" api_key", nil)
+	case "price":
+		return l.retired("price", "models price", args)
+	case "context":
+		return l.retired("context", "models context", args)
+	case "probe", retiredVerb:
+		return l.retired(first, "models probe", args)
+	case "check":
+		return l.retired("check", "doctor check", args)
 	case "_route_env":
 		return l.routeEnv(args[1:])
 	case "_route_stop":
 		return l.routeStop(args[1:])
 	case "_env":
 		return l.envVerb(args[1:])
-	case "list", "use", "cred", "inspect", "context", "models", "_models", "rm", "mv", "get", "set",
-		"_menu", "_ui", "config", "add", "login", "hop", "profile", "quota", "price", "router", "check":
+	case "list", "use", "inspect", "models", "_models", "rm", "mv", "get", "set",
+		"_menu", "_ui", "config", "add", "login", "hop", "profile", "quota", "router":
 		return l.verb(args)
 	}
 	return l.unknown(first, args)
@@ -479,7 +497,7 @@ func (l *launcher) runVerb(args []string) int {
 	return 1
 }
 
-// probeVerb is `ccmorph probe [profile|-i] [options]`: context-probe with the
+// probeVerb is `ccmorph models probe [profile|-i] [options]`: context-probe with the
 // profile positional, and `--model -i` (or a bare trailing --model) picked.
 func (l *launcher) probeVerb(args []string) int {
 	var a []string
@@ -494,7 +512,7 @@ func (l *launcher) probeVerb(args []string) int {
 	// help before a verb runs. Any other short word in the profile slot is a
 	// name typed with a leading hyphen, not an option (#373).
 	if len(args) > 0 && strings.HasPrefix(args[0], "-") && !strings.HasPrefix(args[0], "--") {
-		return l.badName("probe", args[0])
+		return l.badName("models probe", args[0])
 	}
 	if len(args) > 0 && !strings.HasPrefix(args[0], "-") {
 		a, args = append(a, "--profile", args[0]), args[1:]
@@ -510,7 +528,7 @@ func (l *launcher) probeVerb(args []string) int {
 		if !named {
 			continue
 		}
-		if !l.judgeProfile(p, "probe") {
+		if !l.judgeProfile(p, "models probe") {
 			return 1
 		}
 		if l.noModelList(p) {
@@ -520,7 +538,7 @@ func (l *launcher) probeVerb(args []string) int {
 	if mi := lastIndex(a, "--model"); mi >= 0 && (mi+1 >= len(a) || a[mi+1] == "" || interactive(a[mi+1])) {
 		pi := lastIndex(a, "--profile")
 		if pi < 0 || pi+1 >= len(a) {
-			l.err("--model -i needs a profile: ccmorph probe <profile> --model -i")
+			l.err("--model -i needs a profile: ccmorph models probe <profile> --model -i")
 			return 2
 		}
 		m, ok := l.pickValue("model", a[pi+1])
@@ -943,12 +961,10 @@ func (l *launcher) usageAt(topic string, width int) int {
 		help(usageLine("config"), "Change model, effort, or connection")
 		head("Troubleshooting:")
 		help(usageLine("inspect"), "Show effective settings and masking; no secrets")
-		help(usageLine("doctor"), "Check why a profile is not working")
+		help(usageLine("doctor"), "Check why a profile is not working; doctor check tests one model")
 		if all {
 			head("More commands:")
-			help(usageLine("models"), "List models from an API-key endpoint")
-			help(usageLine("price"), "Read cached model list prices")
-			help(usageLine("check"), "Ask one model one token: does it answer now?")
+			help(usageLine("models"), "List models; subcommands: price, context, probe")
 			help(usageLine("router"), "Spread subagents across profiles; off by default")
 			help(usageLine("get"), "Read one profile field, or JSON without the stored key or token")
 			help(usageLine("set"), "Save a default; omit value to choose")
@@ -956,12 +972,8 @@ func (l *launcher) usageAt(topic string, width int) int {
 			help(usageLine("mv"), "Rename a profile")
 			help(usageLine("rm"), "Delete a profile and its private sign-in state")
 			help(usageLine("profile"), "Name the profile a session runs on")
-			help(usageLine("cred"), "Print a stored secret (sensitive)")
 			help(usageLine("update"), "Update to the latest version, or to a branch or tag")
 			help(usageLine("uninstall"), "Remove the command; profiles stay")
-			head("Advanced troubleshooting (normally automatic):")
-			help(usageLine("probe"), "Look up published context window sizes; measuring is opt-in")
-			help(usageLine("context"), "Read a model's context limit, set it, or restore automatic discovery")
 		}
 		// The footer ends whichever page this is, once. Where to start is advice
 		// for a reader with no profile yet: one who has any is past it, and the
@@ -1055,7 +1067,7 @@ const pickerNote = "Pickers: move with the arrow keys, Enter selects, Esc to can
 // open a picker: an omitted argument, -i, or a menu the command always shows.
 var pickerTopics = map[string]bool{"run": true, "add": true, "config": true, "use": true,
 	"inspect": true, "doctor": true, "models": true, "get": true, "set": true, "login": true,
-	"cred": true, "probe": true, "context": true}
+	"models probe": true, "models context": true}
 
 var usageTopics = map[string][2]string{
 	"run": {"ccmorph run [profile] [-i] [-- <claude arguments...>]", `Omit the profile to use your default. -i asks for a profile if needed,
@@ -1096,14 +1108,14 @@ For a single setting: ccmorph set <profile> model|effort [value]
 Masking is a line in the profile's conf file, not a menu item: on an API-key
 gateway profile, env.CCMORPH_MASK=1 in ~/.config/ccmorph/<profile>.conf sends
 secrets as placeholders; ccmorph inspect shows whether it is on.`},
-	"check": {"ccmorph check <profile> <model> [--json]", `Ask one model of a profile whether it answers right now: one real request
+	"doctor check": {"ccmorph doctor check <profile> <model> [--json]", `Ask one model of a profile whether it answers right now: one real request
 with one output token, on the route a session of that profile takes, with
 its own credential. Each route is asked at most once.
 Exit 0 when it answers, 1 when it refuses, 2 for a usage error.
 --json prints {"ok","route","status","ms","note"}; note is the upstream's
 own reason, empty when it answers. No secret is ever printed.`},
 	"list": {"ccmorph list", "List saved profiles. * marks the default used by ccmorph run; private marks one whose history is deleted when the session ends."},
-	"price": {"ccmorph price <model>... [--json]", `Read cached model list prices in US dollars per million tokens.
+	"models price": {"ccmorph models price <model>... [--json]", `Read cached model list prices in US dollars per million tokens.
 A missing model in a populated cache is unpriced; --json omits it. The cache is never fetched.
 An empty cache is reported explicitly. Run a provider profile with ccmorph run <profile> to refresh it.`},
 
@@ -1155,9 +1167,22 @@ API-key gateway routes only: a Claude account or api.anthropic.com profile
 keeps its direct connection, where nothing is masked.`},
 	"doctor": {"ccmorph doctor [--verbose] [profile|-i]", `Read-only checks of the executable, sign-in and endpoint, ending with whether
 the profile is ready. --verbose adds a running adapter's processes and ports.
-Omit the profile to check the default. Does not repair or launch a session.`},
+Omit the profile to check the default. Does not repair or launch a session.
+
+Subcommand:
+  ccmorph doctor check <profile> <model> [--json]
+    Ask one model whether it answers right now (one output token).
+    See: ccmorph doctor check --help`},
 	"models": {"ccmorph models [profile] [--filtered|--filtered-json]", `List models from an API-key endpoint. Omit the profile to choose one.
---filtered applies profile exclusions; --filtered-json returns JSON.`},
+--filtered applies profile exclusions; --filtered-json returns JSON.
+
+Subcommands:
+  ccmorph models price <model>... [--json]
+    Read cached model list prices (see: ccmorph models price --help).
+  ccmorph models context <profile> <model> [tokens|auto]
+    Read, set, or restore automatic context limits (see: ccmorph models context --help).
+  ccmorph models probe [profile] [options]
+    Look up published context window sizes; measuring is opt-in (see: ccmorph models probe --help).`},
 	"get": {"", `Read the default model or effort level that new sessions use; nothing changes.
 Omit the profile or the setting to choose it in a picker.
 The value is printed to stdout; name both in scripts.
@@ -1167,9 +1192,9 @@ base_url prints the endpoint; api_key prints the key or token (a secret).
 tiers; it never carries the stored key or token.
 It may stand before or after the profile, and with the profile omitted it is
 chosen the same way as above.
-A deliberate reveal of the credential: ccmorph get <profile> api_key, or
-ccmorph cred <profile>. Both warn on stderr naming the profile before the
-secret goes to stdout, so a command substitution captures only the value.
+A deliberate reveal of the credential: ccmorph get <profile> api_key. It warns
+on stderr naming the profile before the secret goes to stdout, so a command
+substitution captures only the value.
 A stored base_url is printed verbatim and may itself carry credentials:
 treat --json as configuration, not as safe to share.
 With the profile omitted, a leading model or effort names the setting and
@@ -1210,10 +1235,6 @@ This command does not work from an unrelated terminal.`},
 	"profile": {"ccmorph profile", `Inside a running Claude session, type: ! ccmorph profile
 It prints the profile the session runs on. The status line names the same
 profile without a command, and a hop changes both.`},
-	"cred": {"ccmorph cred [profile]", `Print the stored API key or token to stdout. This reveals a secret.
-A warning naming the profile goes to stderr before the value, so a script
-that captures stdout holds only the secret.
-Only profiles with a stored key or token are offered. Name one in scripts.`},
 	"update": {"ccmorph update [ref]", `Download the latest release and run its installer, which updates this install
 in place. A branch or tag may be named instead (ccmorph update main), but that
 archive contains no ccmorph-core binary, so a plain branch update is refused
@@ -1232,7 +1253,7 @@ A Homebrew install is not removed by this command: it lives under Homebrew's
 prefix, not in ~/.local/bin. Remove it with Homebrew instead:
   brew uninstall ccmorph
 Needs the install.sh that sits beside the library.`},
-	"probe": {"ccmorph probe [profile] [options]", `Look up each model's context window size, the most tokens one session can hold,
+	"models probe": {"ccmorph models probe [profile] [options]", `Look up each model's context window size, the most tokens one session can hold,
 in what the gateway publishes and in the model catalogue, and save the sizes for
 new sessions. Omit the profile to look up every API-key, proxy and provider
 profile. A model with no size found still works, at Claude Code's 200,000-token
@@ -1256,7 +1277,7 @@ Options:
 
 --allow-inference needs one profile and one --model; --probe-all and --bisect
 need --allow-inference.`},
-	"context": {"ccmorph context <profile> <model> [tokens|auto]", `Read a context limit, set a known token count, or restore automatic discovery.
+	"models context": {"ccmorph models context <profile> <model> [tokens|auto]", `Read a context limit, set a known token count, or restore automatic discovery.
 Normally unnecessary: compatibility and context limits are automatic.`},
 	"help": {"ccmorph help [command|all]", `Show the everyday commands, every command (all), or one command's page.
 -h or --help after any command shows that command's page.`},

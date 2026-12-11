@@ -161,9 +161,8 @@ func (l *launcher) getSet(verb string, args []string) int {
 		if key == "--json" {
 			// The object carries the profile's configuration, never its
 			// credential: a key or token here is one paste away from an issue,
-			// a CI log or shell history (#1281). Deliberate reveals are
-			// `get <profile> api_key` and `cred <profile>`, both warned on
-			// stderr.
+			// a CI log or shell history (#1281). Deliberate reveal is
+			// `get <profile> api_key`, warned on stderr.
 			out := map[string]any{"profile": name, "type": f["type"], "base_url": f["base_url"]}
 			out["model"], _ = l.configStoreQ("get", name, "model")
 			out["effort"], _ = l.configStoreQ("get", name, "effort")

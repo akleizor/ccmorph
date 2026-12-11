@@ -18,7 +18,7 @@ func TestPriceJSON(t *testing.T) {
 		t.Fatal(err)
 	}
 	out, rc := captureStdout(t, func() int {
-		return (&launcher{}).verb([]string{"price", "--json", "model-FP8", "missing"})
+		return (&launcher{}).verb([]string{"models", "price", "--json", "model-FP8", "missing"})
 	})
 	if rc != 0 || out != "{\"model-FP8\":{\"input\":0.15,\"output\":0.6}}\n" {
 		t.Fatalf("rc %d, output %q", rc, out)
@@ -59,13 +59,13 @@ func TestPriceEmptyCache(t *testing.T) {
 		{
 			name:  "populated cache miss remains unpriced",
 			cache: `{"host":"owned:any","fetched":0,"models":{"priced":{"input":0.1,"output":0.2}}}`,
-			args:  []string{"price", "missing"},
+			args:  []string{"models", "price", "missing"},
 			want:  "missing  unpriced\n",
 		},
 		{
 			name:  "zero price remains priced",
 			cache: `{"host":"owned:any","fetched":0,"models":{"free":{"input":0,"output":0}}}`,
-			args:  []string{"price", "free"},
+			args:  []string{"models", "price", "free"},
 			want:  "free  $0/$0 per 1M tokens\n",
 		},
 	} {
@@ -83,7 +83,7 @@ func TestPriceEmptyCache(t *testing.T) {
 			}
 			args := tc.args
 			if args == nil {
-				args = []string{"price", "claude-sonnet-4-5", "nosuchmodel"}
+				args = []string{"models", "price", "claude-sonnet-4-5", "nosuchmodel"}
 			}
 			if tc.json {
 				args = append(args, "--json")

@@ -495,73 +495,19 @@ class PickerTTYTest(unittest.TestCase):
         for name, body in bodies.items():
             (self.state / f'{name}.conf').write_text(body)
 
-    def test_the_credential_picker_offers_only_profiles_with_a_stored_secret(self):
-        # GH-790: cred listed the keyless profile anyway, and choosing it could
-        # only end in the refusal. The help has offered "only profiles with a
-        # stored key or token" all along; the picker now keeps that promise.
-        env = self.env(fzf=True)
-        self.seed_cred_profiles()
-        self.spec('Profile=gw')
-        rc, out, missed = run_pty(
-            'picked=$(ccmorph cred); rc=$?; print -r -- "CRED=$picked RC=$rc"', env)
-        self.assertIsNone(missed, out)
-        self.assertEqual(rc, 0, out)
-        _, rows = self.first_menu()
-        ids = [line.split('\t')[0] for line in rows]
-        self.assertEqual(ids, ['gw', 'tok'])  # keyless 'work' is not offered
-        self.assertIn('CRED=picker-canary-key RC=0', out)
-        # The picker's reveal warns for the selected profile, once, and
-        # the warning stays out of the value command substitution captured.
-        warning = ("cred: printing a secret for 'gw' — "
-                   'do not share or log stdout')
-        self.assertEqual(out.count(warning), 1, out)
-        self.assertLess(out.index(warning),
-                        out.index('CRED=picker-canary-key RC=0'), out)
-
-    def test_cred_ends_the_secret_with_one_newline_on_a_terminal_issue_971(self):
-        """GH-971: cred printed the secret with no trailing newline, so the
-        value welded onto the shell prompt or whatever printed next. The
-        secret is a line of its own on a terminal too — exactly one CRLF
-        from the terminal driver, never two, and never none. The one warning for
-        the reveal is the line before it, under both spellings."""
+    def test_get_api_key_ends_the_secret_with_one_newline_on_a_terminal_issue_971(self):
+        """GH-971: the secret is a line of its own on a terminal too — exactly one
+        CRLF from the terminal driver, never two, and never none. The one warning for
+        the reveal is the line before it."""
         env = self.env(fzf=False)
         self.seed_cred_profiles()
-        for command, verb in (('ccmorph cred gw', 'cred'),
-                              ('ccmorph get gw api_key', 'get')):
-            with self.subTest(command=command):
-                rc, out, missed = run_pty(command, env)
-                self.assertIsNone(missed, out)
-                self.assertEqual(rc, 0, out)
-                self.assertEqual(out,
-                                 f"{verb}: printing a secret for 'gw' — "
-                                 'do not share or log stdout\r\n'
-                                 'picker-canary-key\r\n')
-
-    def test_the_credential_picker_names_the_way_to_add_a_credential_when_none_qualifies(self):
-        # GH-790: filtering must not leave a person facing an empty menu, and
-        # the way it names must be one that can add a credential. `config`
-        # carries a credential section only for the kinds that store one, so
-        # it is the answer when a keyless gateway or token profile is here; a
-        # Claude account signs in through the browser and has no such section,
-        # so only creating a fitting profile is. No picker opens either way.
-        for label, bodies, want, gone in (
-            ('keyless gateway', {'work': 'type=apikey\n'},
-             'Add one: ccmorph config <profile>', 'ccmorph add'),
-            ('account only', {'acct': 'type=sub\nemail=demo@example.com\n'},
-             'Run: ccmorph add <profile>', 'ccmorph config'),
-        ):
-            with self.subTest(label):
-                for stale in self.state.glob('*.conf'):
-                    stale.unlink()
-                for name, body in bodies.items():
-                    (self.state / f'{name}.conf').write_text(body)
-                env = self.env(fzf=True)
-                rc, out, missed = run_pty('ccmorph cred; print -r -- "RC=$?"', env)
-                self.assertIsNone(missed, out)
-                self.assertIn('RC=1', out)
-                self.assertIn(want, out)
-                self.assertNotIn(gone, out)
-                self.assertFalse((self.tmp / 'fzf.log').exists())
+        rc, out, missed = run_pty('ccmorph get gw api_key', env)
+        self.assertIsNone(missed, out)
+        self.assertEqual(rc, 0, out)
+        self.assertEqual(out,
+                         "get: printing a secret for 'gw' — "
+                         'do not share or log stdout\r\n'
+                         'picker-canary-key\r\n')
 
     def test_run_ends_an_unreachable_gateway_the_same_with_and_without_a_terminal_issue_260(self):
         # GH-260: on a gateway it could not reach, a terminal launch with no saved
@@ -790,7 +736,7 @@ class PickerTTYTest(unittest.TestCase):
             'print local-sh-noise\nprint ran >> "$HOME/local-sh-runs"\n')
         with stdin_a_terminal() as tty:
             result = subprocess.run(
-                ['zsh', '-fc', 'source "$1"\nccmorph context demo -i', 'test', str(CCMORPH)],
+                ['zsh', '-fc', 'source "$1"\nccmorph models context demo -i', 'test', str(CCMORPH)],
                 env=env, stdin=tty, capture_output=True, text=True, timeout=HANG_TIMEOUT)
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertNotIn('model id is invalid', result.stderr)
@@ -814,7 +760,7 @@ class PickerTTYTest(unittest.TestCase):
         (self.state / 'local.sh').write_text(
             'print local-sh-noise\nprint ran >> "$HOME/local-sh-runs"\n')
         result = subprocess.run(
-            ['zsh', '-fc', 'source "$1"\nccmorph context demo -i', 'test', str(CCMORPH)],
+            ['zsh', '-fc', 'source "$1"\nccmorph models context demo -i', 'test', str(CCMORPH)],
             env=env, stdin=subprocess.DEVNULL, capture_output=True, text=True,
             timeout=HANG_TIMEOUT, start_new_session=True)
         self.assertNotEqual(result.returncode, 0, result.stdout + result.stderr)
@@ -2405,7 +2351,6 @@ class PickerTTYTest(unittest.TestCase):
         self.spec('Profile=CANCEL')
         for verb, offered, excluded in [
             ('models', ('gateway', 'provider'), ('subscription', 'token')),
-            ('cred', ('gateway', 'token'), ('subscription', 'provider')),
             ('login', ('gateway', 'subscription', 'provider'), ('token',)),
         ]:
             with self.subTest(verb=verb):

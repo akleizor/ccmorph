@@ -1988,7 +1988,7 @@ func TestMainArgumentsAndReporting(t *testing.T) {
 	// lookup that breaks is exit 1 too, and is not passed off as a result, as
 	// the not-on-this-route run below shows.
 	if code != 1 || !strings.Contains(errb.String(), "gw: looked for context window sizes for 1 model and found none:") ||
-		!strings.Contains(errb.String(), "ccmorph context gw gpt-5.6-sol <tokens>") ||
+		!strings.Contains(errb.String(), "ccmorph models context gw gpt-5.6-sol <tokens>") ||
 		!strings.Contains(errb.String(), "To measure a size (sends one large prompt, may be billed):") ||
 		strings.Contains(out.String(), "matches discovery") {
 		t.Fatal(code, errb.String())
@@ -2199,13 +2199,13 @@ func TestReportUnresolvedOrdersTheFreeFixBeforeThePaidOne(t *testing.T) {
 	var b bytes.Buffer
 	ReportUnresolved(&b, "gateway", []string{"deepseek-v4.1-flash"})
 	s := b.String()
-	if !strings.Contains(s, "ccmorph context gateway deepseek-v4.1-flash") || !strings.Contains(s, "200,000") ||
-		strings.Index(s, "ccmorph context") > strings.Index(s, "--allow-inference") {
+	if !strings.Contains(s, "ccmorph models context gateway deepseek-v4.1-flash") || !strings.Contains(s, "200,000") ||
+		strings.Index(s, "ccmorph models context") > strings.Index(s, "--allow-inference") {
 		t.Fatal(s)
 	}
 	b.Reset()
 	ReportUnresolved(&b, "gw", []string{"a", "b"})
-	if !strings.Contains(b.String(), "2 models") || !strings.Contains(b.String(), "ccmorph context gw <model> <tokens>") {
+	if !strings.Contains(b.String(), "2 models") || !strings.Contains(b.String(), "ccmorph models context gw <model> <tokens>") {
 		t.Fatal(b.String())
 	}
 }
@@ -2240,14 +2240,14 @@ func TestProbeSaysWhatItLookedForWhenNoSizeIsPublished(t *testing.T) {
 	for _, needle := range []string{
 		"The profile still works",
 		"200,000",
-		"ccmorph context work <model> <tokens>",
-		"ccmorph probe work --model <model> --allow-inference",
+		"ccmorph models context work <model> <tokens>",
+		"ccmorph models probe work --model <model> --allow-inference",
 	} {
 		if !strings.Contains(s, needle) {
 			t.Errorf("missing %q:\n%s", needle, s)
 		}
 	}
-	if strings.Index(s, "ccmorph context") > strings.Index(s, "--allow-inference") {
+	if strings.Index(s, "ccmorph models context") > strings.Index(s, "--allow-inference") {
 		t.Errorf("the free fix must come before the paid one:\n%s", s)
 	}
 	if strings.Contains(s, "Nothing discovered") || out.Len() != 0 {

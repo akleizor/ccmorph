@@ -100,7 +100,7 @@ class ContextOverride(unittest.TestCase):
             self.assertNotEqual(result.returncode, 0)
             self.assertTrue(result.stderr.startswith('ccmorph: '), result.stderr)
             self.assertIn('100k', result.stderr)
-            result = cli('context', 'gw', 'a.b', '123456', 'ignored')
+            result = cli('models', 'context', 'gw', 'a.b', '123456', 'ignored')
             self.assertEqual(result.returncode, 2, result.stderr)
             self.assertTrue(result.stderr.startswith('ccmorph: '), result.stderr)
             result = run_helper('--context', 'gw', 'nosuch-model', '64000')
@@ -127,7 +127,7 @@ class ContextOverride(unittest.TestCase):
             anthropic_accepts_the_key(stub)
             env['PATH'] = str(stub) + os.pathsep + env['PATH']
             for value, digits in (('100k', '100000'), ('150000', '150000')):
-                result = cli('context', 'gw', 'nosuch-model', value)
+                result = cli('models', 'context', 'gw', 'nosuch-model', value)
                 self.assertEqual(result.returncode, 0, result.stderr)
                 self.assertIn('set to %s tokens' % digits, result.stdout)
                 self.assertIn("'nosuch-model' is not listed by gw", result.stderr)
@@ -135,7 +135,7 @@ class ContextOverride(unittest.TestCase):
                 self.assertEqual(result.stderr.count('\n'), 1, result.stderr)
             self.assertIn('context_window.nosuch-model=150000', conf.read_text())
             # Out of range (GH-370): the clamp advisory, then the listing warning.
-            result = cli('context', 'gw', 'nosuch-model', '64000')
+            result = cli('models', 'context', 'gw', 'nosuch-model', '64000')
             self.assertEqual(result.returncode, 0, result.stderr)
             self.assertIn('set to 64000 tokens', result.stdout)
             self.assertIn('Limit saved', result.stderr)
@@ -145,9 +145,9 @@ class ContextOverride(unittest.TestCase):
             self.assertIn('context_window.nosuch-model=64000', conf.read_text())
             # A provider is asked through its probe's record; unprobed, it warns with the probe.
             (state / 'b.conf').write_text('type=provider\nprovider=codex\n')
-            result = cli('context', 'b', 'nosuch-model', '64000')
+            result = cli('models', 'context', 'b', 'nosuch-model', '64000')
             self.assertEqual(result.returncode, 0, result.stderr)
             self.assertIn('Limit saved', result.stderr)
             self.assertIn("'nosuch-model' is not listed by b", result.stderr)
-            self.assertIn('ccmorph probe b', result.stderr)
+            self.assertIn('ccmorph models probe b', result.stderr)
             self.assertEqual(result.stderr.count('\n'), 2, result.stderr)

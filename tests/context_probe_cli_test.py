@@ -157,7 +157,7 @@ def test_a_missing_model_suggests_the_real_id_and_the_free_fix(gateway):
     result = fx.run("--profile", "gw", "--model", "opus-5-5")
     assert result.returncode == 1
     assert "gw: 'opus-5-5' is not on this route; did you mean claude-opus-5-5?" in result.stderr
-    assert "ccmorph context" not in result.stderr  # nothing unresolved: the model was never on the route
+    assert "ccmorph models context" not in result.stderr  # nothing unresolved: the model was never on the route
     assert fx.stored() is None
 
 
@@ -172,15 +172,15 @@ def test_an_unsized_model_names_the_remedies_and_exits_one(gateway):
     text = " ".join(result.stderr.split())
     assert "gw: looked for context window sizes for 1 model and found none: mystery" in text
     assert "The profile still works" in text
-    assert "ccmorph context gw mystery <tokens>" in text
-    assert "ccmorph probe gw --model mystery --allow-inference" in text
+    assert "ccmorph models context gw mystery <tokens>" in text
+    assert "ccmorph models probe gw --model mystery --allow-inference" in text
     # The paid remedy still carries the billing disclosure.
     assert "To measure a size (sends one large prompt, may be billed):" in text
-    assert text.index("ccmorph context") < text.index("--allow-inference")
+    assert text.index("ccmorph models context") < text.index("--allow-inference")
     # --check says so too, and still names the fix.
     checked = fx.run("--profile", "gw", "--check")
     assert checked.returncode == 1 and checked.stdout == ""
-    assert "ccmorph context gw mystery <tokens>" in checked.stderr
+    assert "ccmorph models context gw mystery <tokens>" in checked.stderr
 
 
 def test_a_gateway_with_no_sizes_says_what_it_looked_for_gh_371(gateway):

@@ -154,36 +154,6 @@ func (l *launcher) menuProfile(types ...string) (string, bool) {
 	return v, rc == 0 && v != ""
 }
 
-// hasStoredCredential is the credential picker's filter: credOf is what `cred`
-// prints, so a profile passes the chooser only when that command could answer
-// with it (GH-790).
-func hasStoredCredential(f map[string]string) bool { return credOf(f) != "" }
-
-// menuProfileCred is the credential chooser: of the kinds that can carry a
-// credential, it offers only the profiles that actually store one, as the
-// help promises — a keyless profile in the list is a choice that can only fail
-// after it is made (GH-790). When none qualifies, the answer names a way that
-// can actually add a credential instead of opening an empty menu: `config`
-// writes a key or token onto a profile of a kind that carries one, while a
-// kind that stores none at all (a Claude account signs in through the browser)
-// has no credential section there, so only a new profile can be the answer.
-func (l *launcher) menuProfileCred() (string, bool) {
-	rows := l.profileRows(l.active(), []string{"apikey", "token"}, hasStoredCredential)
-	if len(rows) == 0 {
-		switch {
-		case len(l.confNames()) == 0:
-			l.err(noProfilesMsg)
-		case len(l.profileRows(l.active(), []string{"apikey", "token"}, nil)) > 0:
-			l.err("no profile has a stored key or token. Add one: ccmorph config <profile>")
-		default:
-			l.err("no compatible profiles for this command. Run: ccmorph add <profile>")
-		}
-		return "", false
-	}
-	v, rc := uiSelect("search", "Profile", strings.Join(rows, "\n"), "all")
-	return v, rc == 0 && v != ""
-}
-
 // modelRows is the picker's text for gateway models: one
 // "<id>\t<owner or display name>" per line.
 func modelRows(rows []util.ModelRow) string {
