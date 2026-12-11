@@ -138,6 +138,16 @@ func (l *launcher) profileRows(active string, types []string, accept func(map[st
 
 // menuProfile is _ccm_menu_profile: the profile chooser, limited to types when given.
 func (l *launcher) menuProfile(types ...string) (string, bool) {
+	return l.menuProfileUse("", types...)
+}
+
+// menuProfileUse is the profile chooser with the direct command a headless
+// refusal should spell out. `run -i` names `ccmorph run <profile>` so the
+// advice answers the launch that was asked for (GH-1377); every other chooser
+// passes no command and refuses in the picker's own words alone. A zero-profile
+// home gets the one sentence that names `add`, and an interactive leave the
+// picker's Cancelled — neither takes a Use line.
+func (l *launcher) menuProfileUse(use string, types ...string) (string, bool) {
 	rows := l.profileRows(l.active(), types, nil)
 	if len(rows) == 0 {
 		switch {
@@ -151,6 +161,9 @@ func (l *launcher) menuProfile(types ...string) (string, bool) {
 		return "", false
 	}
 	v, rc := uiSelect("search", "Profile", strings.Join(rows, "\n"), "all")
+	if rc == 2 && use != "" {
+		say("Use: " + use)
+	}
 	return v, rc == 0 && v != ""
 }
 

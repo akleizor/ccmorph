@@ -1363,10 +1363,14 @@ class PickerTTYTest(unittest.TestCase):
             json.dumps({'model': 'native-model[1m]', 'effortLevel': 'low'}))
         with self.subTest(command='run -i'):
             result = headless('ccmorph run -i', self.env(fzf=False))
-            assert result.returncode != 0
+            assert result.returncode == 1, result.stdout + result.stderr
             # Rows follow the profile name here; one bare ID a line, no tab.
-            assert sorted(listing(result, 'ccmorph: selection needs a terminal or fzf; '
-                                           'pass the value directly')) == demo_rows, result.stderr
+            # GH-1377: the listing and the named cause stay, and the refusal
+            # now ends on the direct command `run` itself takes.
+            rows = listing(result, 'Use: ccmorph run <profile>')
+            assert rows[-1] == 'ccmorph: selection needs a terminal or fzf; ' \
+                               'pass the value directly', result.stderr
+            assert sorted(rows[:-1]) == demo_rows, result.stderr
             assert '\t' not in result.stderr
         for curl in ('ok', 'fail'):
             with self.subTest(command='set demo model, catalogue ' + curl):
@@ -1383,8 +1387,11 @@ class PickerTTYTest(unittest.TestCase):
         # the terminal it cannot reach (#725) and still lists the values.
         with self.subTest(command='run -i, fzf on PATH'):
             result = headless('ccmorph run -i', self.env(fzf=True))
-            assert sorted(listing(result, 'ccmorph: selection needs a terminal; '
-                                           'pass the value directly')) == demo_rows, result.stderr
+            assert result.returncode == 1, result.stdout + result.stderr
+            rows = listing(result, 'Use: ccmorph run <profile>')
+            assert rows[-1] == 'ccmorph: selection needs a terminal; ' \
+                               'pass the value directly', result.stderr
+            assert sorted(rows[:-1]) == demo_rows, result.stderr
             assert '\t' not in result.stderr
         # The inline native menu refuses in the picker's words, not fzf's,
         # because it never wanted fzf: the same bare listing ends it.
@@ -1411,10 +1418,10 @@ class PickerTTYTest(unittest.TestCase):
         self.profile()
         for fzf in (False, True):
             env = self.env(fzf=fzf)
-            # The suite's own PATH rule (Rule 3, #476) by name: the host's
-            # claude is hidden from the mirrored PATH the same way fzf and the
-            # bridge are, so this test's marker stub is the only claude that
-            # could ever answer.
+            # The suite hides every tool its subject shells out to, by name
+            # (REVIEW.md rule 3): the host's claude goes from the mirrored
+            # PATH the same way fzf and the bridge do, so this test's marker
+            # stub is the only claude that could ever answer.
             hidden = ('cliproxyapi', 'claude') if fzf else ('cliproxyapi', 'claude', 'fzf')
             env['PATH'] = os.pathsep.join(
                 [str(self.tmp / 'bin')] + path_without(*hidden).split(os.pathsep))
@@ -1422,22 +1429,75 @@ class PickerTTYTest(unittest.TestCase):
                 with self.subTest(fzf=fzf, stdin=stdin_mode):
                     argv = [str(ROOT / 'bin/ccmorph'), 'run', 'demo', '-i']
                     run = {'env': env, 'capture_output': True, 'text': True,
-                           'timeout': HANG_TIMEOUT, 'start_new_session': True}
+                           'start_new_session': True}
                     if stdin_mode == 'pipe':
                         run['input'] = 'picker-alpha\n'
                     else:
                         run['stdin'] = subprocess.DEVNULL
-                    result = subprocess.run(argv, **run)
+                    result = subprocess.run(argv, timeout=HANG_TIMEOUT, **run)
                     self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
                     self.assertEqual(result.stdout, '', result.stdout)
                     refusal = 'ccmorph: selection needs a terminal' + \
                               ('' if fzf else ' or fzf') + '; pass the value directly'
                     # Bare served ids above the named cause (no tabs, no
-                    # @keep/@custom rows), the run command below it (#840, #971).
+                    # @keep/@custom rows), the run command below it, per the
+                    # GH-840/GH-971 refusal listing contract.
                     self.assertEqual(result.stderr.rstrip('\n').splitlines(),
                                      ['picker-alpha', 'picker-beta', refusal,
                                       'Use: ccmorph run demo --model <model>'], result.stderr)
                     self.assertNotIn('Use: ccmorph set', result.stderr, result.stderr)
+                    self.assertNotIn('Cancelled', result.stderr, result.stderr)
+                    self.assertFalse((self.tmp / 'claude.invoked').exists(),
+                                     'a refused launch must not invoke claude')
+                    self.assertFalse(os.path.exists(env['FZF_LOG']),
+                                     'the picker must not be launched without a terminal')
+
+    def test_run_interactive_profile_picker_headless_refuses_pipes_and_names_command_gh_1377(self):
+        """GH-1377: headless `run -i` printed the profile names, named the
+        missing terminal, and stopped — `pass the value directly` names no
+        value `run -i` can be given, and a piped answer is refused while a
+        wrapper script reads the run as launched. The refusal now ends on
+        `Use: ccmorph run <profile>`, and every headless shape — /dev/null, an
+        answer per line as `add` takes, an empty pipe, a closed stdin — exits
+        1 with the answers left unconsumed (`run` forwards stdin to `claude`,
+        so the picker never reads it) and `claude` never invoked."""
+        claude = self.tmp / 'bin' / 'claude'  # marker stub: any launch leaves a trace
+        claude.write_text('#!/bin/sh\nprintf invoked >%s\nexit 0\n' % (self.tmp / 'claude.invoked'))
+        claude.chmod(0o755)
+        self.profile('dead')
+        self.profile('gw2')
+        for fzf in (False, True):
+            env = self.env(fzf=fzf)
+            # The suite hides every tool its subject shells out to, by name
+            # (REVIEW.md rule 3): the host's claude goes from the mirrored
+            # PATH the same way fzf and the bridge do, so this test's marker
+            # stub is the only claude that could ever answer.
+            hidden = ('cliproxyapi', 'claude') if fzf else ('cliproxyapi', 'claude', 'fzf')
+            env['PATH'] = os.pathsep.join(
+                [str(self.tmp / 'bin')] + path_without(*hidden).split(os.pathsep))
+            for stdin_mode in ('devnull', 'answers', 'empty', 'closed'):
+                with self.subTest(fzf=fzf, stdin=stdin_mode):
+                    argv = [str(ROOT / 'bin/ccmorph'), 'run', '-i']
+                    if stdin_mode == 'closed':
+                        argv = ['sh', '-c', 'exec 0<&-; exec "$@"', 'sh'] + argv
+                    run = {'env': env, 'capture_output': True, 'text': True,
+                           'start_new_session': True}
+                    if stdin_mode == 'devnull':
+                        run['stdin'] = subprocess.DEVNULL
+                    elif stdin_mode == 'answers':
+                        run['input'] = 'gw2\nclaude-opus-4-1\n'
+                    elif stdin_mode == 'empty':
+                        run['input'] = ''
+                    result = subprocess.run(argv, timeout=HANG_TIMEOUT, **run)
+                    self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+                    self.assertEqual(result.stdout, '', result.stdout)
+                    refusal = 'ccmorph: selection needs a terminal' + \
+                              ('' if fzf else ' or fzf') + '; pass the value directly'
+                    # The bare profile IDs, the named cause, the run command —
+                    # one refusal, no Cancelled, nothing taken from the pipe.
+                    self.assertEqual(result.stderr.rstrip('\n').splitlines(),
+                                     ['dead', 'gw2', refusal, 'Use: ccmorph run <profile>'],
+                                     result.stderr)
                     self.assertNotIn('Cancelled', result.stderr, result.stderr)
                     self.assertFalse((self.tmp / 'claude.invoked').exists(),
                                      'a refused launch must not invoke claude')

@@ -184,7 +184,9 @@ func (l *launcher) resolveLaunch(name string, interactive, native bool, argv []s
 	}
 
 	if interactive && name == "" {
-		picked, ok := l.menuProfile()
+		// The refusal of a headless `run -i` names the pending pick and the
+		// direct launch, the way `run <profile> -i` names `--model` (GH-1377).
+		picked, ok := l.menuProfileUse("ccmorph run <profile>")
 		if !ok {
 			return nil, 1
 		}

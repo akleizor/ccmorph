@@ -89,3 +89,72 @@ func TestPluginDirsNeverInheritsTheRouterPlugin(t *testing.T) {
 		t.Fatalf("a second ccmorph run layer must not duplicate the router plugin: got %q", again)
 	}
 }
+
+// GH-1377 (the profile half): headless `run -i` printed the bare profile IDs,
+// named the missing terminal, and stopped — the advice never named the command
+// that answers it, and `run` has no pipe form to guess from. The resolution
+// now ends that refusal with `Use: ccmorph run <profile>` and keeps its exit
+// status 1. No terminal answers here (the state #725 refuses in), and PATH is
+// pinned (Rule 3): one pass has no fzf at all, the other only this test's
+// stub, which marks any body that reaches a selection — only the --version
+// probe, which no selection follows, may run.
+func TestResolveLaunchHeadlessRunInteractiveNamesRunCommandIssue1377(t *testing.T) {
+	root := t.TempDir()
+	t.Setenv("HOME", root)
+	t.Setenv("TMPDIR", t.TempDir())
+	state := filepath.Join(root, "state")
+	profileDirs := filepath.Join(root, "profiles")
+	for _, d := range []string{state, profileDirs} {
+		if err := os.MkdirAll(d, 0o700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, n := range []string{"dead", "gw2"} {
+		body := "type=sub\nemail=" + n + "@example.com\n"
+		if err := os.WriteFile(filepath.Join(state, n+".conf"), []byte(body), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	oldTTY, oldProbe := isTTY, pickerHasTerminal
+	isTTY = func(int) bool { return false }
+	pickerHasTerminal = func() bool { return false }
+	t.Cleanup(func() { isTTY, pickerHasTerminal = oldTTY, oldProbe })
+	for _, withFzf := range []bool{false, true} {
+		name, refusal := "no fzf on PATH", "ccmorph: selection needs a terminal or fzf; pass the value directly"
+		if withFzf {
+			name, refusal = "fzf on PATH, no terminal", "ccmorph: selection needs a terminal; pass the value directly"
+		}
+		t.Run(name, func(t *testing.T) {
+			dir := t.TempDir()
+			marker := filepath.Join(dir, "picked")
+			if withFzf {
+				stub := "#!/bin/sh\n[ \"$1\" = --version ] && { echo '0.75.0 (fake)'; exit 0; }\n" +
+					"[ -n \"${_CCM1377_MARKER:-}\" ] && printf invoked >\"$_CCM1377_MARKER\"\nexit 130\n"
+				if err := os.WriteFile(filepath.Join(dir, "fzf"), []byte(stub), 0o755); err != nil {
+					t.Fatal(err)
+				}
+				t.Setenv("_CCM1377_MARKER", marker)
+			}
+			t.Setenv("PATH", dir)
+			t.Setenv("TERM", "xterm")
+			l := &launcher{dir: state, profileDirs: profileDirs, memo: map[string]string{},
+				logPath: filepath.Join(t.TempDir(), "ccmorph.log")}
+			var plan *launchPlan
+			var rc int
+			out := captureStderr(t, func() { plan, rc = l.resolveLaunch("", true, false, nil) })
+			if plan != nil || rc != 1 {
+				t.Errorf("a refused headless run must stop the pass with 1: plan=%v rc=%d", plan, rc)
+			}
+			want := strings.Join([]string{"dead", "gw2", refusal, "Use: ccmorph run <profile>"}, "\n")
+			if got := strings.TrimSuffix(out, "\n"); got != want {
+				t.Errorf("refusal stderr =\n%s\nwant\n%s", got, want)
+			}
+			if strings.Contains(out, "Cancelled") {
+				t.Errorf("a headless refusal is not a cancel: %q", out)
+			}
+			if _, err := os.Stat(marker); err == nil {
+				t.Errorf("fzf was launched to select with no terminal to answer it")
+			}
+		})
+	}
+}
