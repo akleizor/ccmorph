@@ -7,6 +7,19 @@
 
 ## Unreleased
 
+## v0.5.59 — 2026-12-11
+
+### Added
+
+- Subagent router optimizes model selection by expected cost per passed task using empirical reliability, 7-day recency decay, capped route duration, warm-cache preference across all classes, behind-pace expiring subscription priority, verified one-tier cross-tier downshifting, and real subagent token/cost ingestion from transcripts and responses (#1328).
+- Subagent router onboarding: interactive `ccmorph router setup [--yes]`, `ccmorph router set <profile>` (`--class`, `--reserved`, `--no-reserved`, `--classifier`), built-in profile-backed LLM task classifier and model labeler over the Anthropic Messages API with multilingual (EN + CJK) heuristic fallback, and full setup guide in `docs/guide.md` (#1329, closes #1211).
+- Multi-pool provider profiles whose quota windows partition models into disjoint pools (such as `agy`'s `agy:claude` and `agy:gemini`) are exposed as separate router profiles with independent pace, per-pool backoff, and per-pool CLI controls (`enable`, `disable`, `set`, `setup`, `--profile`) while executing through the underlying ccmorph profile (#1348).
+
+### Fixed
+
+- Subagent router `poolSpent` now checks `drawsOn(w, m)` so spent profile-wide 5h/7d subscription windows properly disqualify exhausted subscriptions (#1328, closes #1254).
+- `agyadapter` joins `net/http` connection goroutines before `Serve` returns (#1327).
+
 ## v0.5.58 — 2026-12-11
 
 ### Added
