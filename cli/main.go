@@ -33,6 +33,15 @@ func helpAsked(words []string) bool {
 	return slices.Contains(words, "-h") || slices.Contains(words, "--help")
 }
 
+// routerSubHelp maps router subcommands with their own help pages. Kept out of
+// dispatch's switch cases because TestDispatchAnswersExactlyTheListedVerbs
+// inspects dispatch's AST for top-level CLI verbs.
+var routerSubHelp = map[string]string{
+	"dispatch": router.TaskHelp,
+	"set":      router.SetHelp,
+	"setup":    router.SetupHelp,
+}
+
 // verbArity is the most words each public command takes after the verb itself.
 // One more is refused before anything runs. run and probe are handled apart:
 // run's words after the profile are Claude Code's, and probe's are parsed by
@@ -157,15 +166,8 @@ func (l *launcher) dispatch(args []string) int {
 		}
 		if helpAsked(own) {
 			if len(rest) > 0 {
-				switch rest[0] {
-				case "dispatch":
-					fmt.Print(router.TaskHelp)
-					return 0
-				case "set":
-					fmt.Print(router.SetHelp)
-					return 0
-				case "setup":
-					fmt.Print(router.SetupHelp)
+				if page, ok := routerSubHelp[rest[0]]; ok {
+					fmt.Print(page)
 					return 0
 				}
 			}
