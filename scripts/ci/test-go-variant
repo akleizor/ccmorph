@@ -17,6 +17,7 @@ import tempfile
 from concurrent.futures import ThreadPoolExecutor
 
 SHARDED_PKGS = ("util", "cli")
+MANIFEST_NAME = "packages.txt"
 
 
 def _reset_signals() -> None:
@@ -68,24 +69,114 @@ def _other_cmd(flags: list[str], pkgs: list[str]) -> list[str]:
     return ["go", "test", "-p", "8", *flags, *pkgs]
 
 
-def _prebuilt_other_bins(prebuilt_dir: str, root: str) -> list[tuple[str, str]]:
-    """Return sorted (rel_pkg, binary_path) for precompiled non-SHARDED_PKGS test binaries."""
-    if not prebuilt_dir or not os.path.isdir(prebuilt_dir):
-        return []
-    found: list[tuple[str, str]] = []
-    for entry in sorted(os.listdir(prebuilt_dir)):
-        if not entry.endswith(".test"):
+def _load_manifest(prebuilt_dir: str) -> tuple[list[tuple[str, str]], str]:
+    """Parse PREBUILT_DIR/packages.txt into (package, binary) pairs, or ([], error)."""
+    if not prebuilt_dir:
+        return [], "CCMORPH_GO_PREBUILT_DIR is not set"
+    if not os.path.isdir(prebuilt_dir):
+        return [], "CCMORPH_GO_PREBUILT_DIR=%s is not a directory" % prebuilt_dir
+    path = os.path.join(prebuilt_dir, MANIFEST_NAME)
+    if not os.path.isfile(path):
+        return [], "%s is missing: the build step must upload the packages it compiled" % path
+    try:
+        with open(path, "r", encoding="utf-8") as handle:
+            lines = handle.read().splitlines()
+    except OSError as exc:
+        return [], "%s cannot be read: %s" % (path, exc)
+    entries: list[tuple[str, str]] = []
+    seen_rel: dict[str, int] = {}
+    seen_bin: dict[str, int] = {}
+    for lineno, raw in enumerate(lines, 1):
+        if not raw.strip():
             continue
-        rel = entry[:-len(".test")].replace("__", "/")
+        fields = raw.split("\t")
+        if len(fields) != 2:
+            return [], "%s:%d: expected '<package>\\t<binary>', got %r" % (path, lineno, raw)
+        rel = fields[0].strip()
+        name = fields[1].strip()
+        if not rel or not name:
+            return [], "%s:%d: empty package or binary field" % (path, lineno)
+        if rel in seen_rel:
+            return [], "%s:%d: package %r is listed twice" % (path, lineno, rel)
+        if name in seen_bin:
+            return [], "%s:%d: binary %r is listed twice" % (path, lineno, name)
+        if os.path.isabs(rel) or "\\" in rel:
+            return [], "%s:%d: unsafe package path %r" % (path, lineno, rel)
+        if rel != "." and any(segment in ("", ".", "..") for segment in rel.split("/")):
+            return [], "%s:%d: unsafe package path %r" % (path, lineno, rel)
+        if name.startswith(".") or "/" in name or "\\" in name or not name.endswith(".test"):
+            return [], "%s:%d: unsafe binary name %r" % (path, lineno, name)
+        seen_rel[rel] = lineno
+        seen_bin[name] = lineno
+        entries.append((rel, name))
+    if not entries:
+        return [], "%s lists no packages" % path
+    return entries, ""
+
+
+def _validate_prebuilt(
+    prebuilt_dir: str, root: str, require_sharded: bool
+) -> tuple[dict[str, str], list[tuple[str, str]], str]:
+    """Check every expected package; ({sharded binary paths}, other bins, error)."""
+    entries, err = _load_manifest(prebuilt_dir)
+    if err:
+        return {}, [], err
+    sharded_names: dict[str, str] = {}
+    other_entries: list[tuple[str, str]] = []
+    for rel, name in entries:
         if rel in SHARDED_PKGS:
-            continue
-        cand = os.path.join(prebuilt_dir, entry)
-        pkg_dir = os.path.join(root, rel) if rel != "." else root
-        if os.path.isfile(cand) and os.access(cand, os.X_OK) and os.path.isdir(pkg_dir):
-            found.append((rel, cand))
-    # Pin ctxwindow to index 0 so only shard 1/N needs `go` on PATH (ctxwindow runs `go list -export`).
-    found.sort(key=lambda item: (0 if item[0] == "ctxwindow" else 1, item[0]))
-    return found
+            sharded_names[rel] = name
+        else:
+            other_entries.append((rel, name))
+    problems: list[str] = []
+
+    def check(rel: str, name: str) -> None:
+        cand = os.path.join(prebuilt_dir, name)
+        if not os.path.isfile(cand):
+            problems.append("%s (missing %s)" % (rel, name))
+        elif not os.access(cand, os.X_OK):
+            problems.append("%s (not executable: %s)" % (rel, name))
+        pkg_dir = root if rel == "." else os.path.join(root, rel)
+        if not os.path.isdir(pkg_dir):
+            problems.append("%s (package dir %s is missing)" % (rel, pkg_dir))
+
+    for rel, name in other_entries:
+        check(rel, name)
+    if require_sharded:
+        for pkg in SHARDED_PKGS:
+            if pkg not in sharded_names:
+                problems.append("%s (missing from %s)" % (pkg, MANIFEST_NAME))
+            else:
+                check(pkg, sharded_names[pkg])
+    if problems:
+        return {}, [], "%s: the prebuilt packages are incomplete: %s" % (
+            prebuilt_dir,
+            "; ".join(problems),
+        )
+    if not other_entries:
+        return {}, [], "%s: %s lists no non-util/cli packages" % (prebuilt_dir, MANIFEST_NAME)
+    other_bins = [(rel, os.path.join(prebuilt_dir, name)) for rel, name in other_entries]
+    other_bins.sort(key=lambda item: (0 if item[0] == "ctxwindow" else 1, item[0]))
+    sharded_paths = {
+        pkg: os.path.join(prebuilt_dir, sharded_names[pkg])
+        for pkg in SHARDED_PKGS
+        if pkg in sharded_names
+    }
+    return sharded_paths, other_bins, ""
+
+
+def _manifest_sharded_paths(prebuilt_dir: str) -> tuple[dict[str, str], str]:
+    """Sharded-package binaries named by an existing manifest; ({}, "") when there is none."""
+    if not prebuilt_dir or not os.path.isfile(os.path.join(prebuilt_dir, MANIFEST_NAME)):
+        return {}, ""
+    entries, err = _load_manifest(prebuilt_dir)
+    if err:
+        return {}, err
+    return {
+        rel: os.path.join(prebuilt_dir, name)
+        for rel, name in entries
+        if rel in SHARDED_PKGS
+    }, ""
 
 
 def main() -> int:
@@ -98,7 +189,12 @@ def main() -> int:
     include_other = os.environ.get("CCMORPH_GO_INCLUDE_OTHER", "").strip() == "1"
 
     if mode == "other":
-        prebuilt_other = _prebuilt_other_bins(prebuilt_dir, root)
+        prebuilt_other: list[tuple[str, str]] = []
+        if prebuilt_dir:
+            _, prebuilt_other, err = _validate_prebuilt(prebuilt_dir, root, require_sharded=False)
+            if err:
+                print("test-go-variant: %s" % err, file=sys.stderr)
+                return 1
         if prebuilt_other:
             owned_bins = [item for i, item in enumerate(prebuilt_other) if i % job_total == job_idx]
             if not owned_bins:
@@ -141,16 +237,29 @@ def main() -> int:
         return rc
 
     need_other = mode == "all"
-    prebuilt_other = _prebuilt_other_bins(prebuilt_dir, root) if (include_other and mode == "sharded") else []
-    if include_other and mode == "sharded" and not prebuilt_other:
-        print("test-go-variant: CCMORPH_GO_INCLUDE_OTHER=1 requires precompiled non-util/cli *.test binaries", file=sys.stderr)
-        return 1
+    prebuilt_other: list[tuple[str, str]] = []
+    sharded_prebuilt: dict[str, str] = {}
+    if include_other and mode == "sharded":
+        if not prebuilt_dir:
+            print("test-go-variant: CCMORPH_GO_INCLUDE_OTHER=1 requires CCMORPH_GO_PREBUILT_DIR", file=sys.stderr)
+            return 1
+        sharded_prebuilt, prebuilt_other, err = _validate_prebuilt(
+            prebuilt_dir, root, require_sharded=True
+        )
+        if err:
+            print("test-go-variant: %s" % err, file=sys.stderr)
+            return 1
+    else:
+        sharded_prebuilt, err = _manifest_sharded_paths(prebuilt_dir)
+        if err:
+            print("test-go-variant: %s" % err, file=sys.stderr)
+            return 1
 
     with tempfile.TemporaryDirectory(prefix="ccmorph-gotest.") as tmp:
         bin_paths: dict[str, str] = {}
         to_compile: list[str] = []
         for pkg in SHARDED_PKGS:
-            cand = os.path.join(prebuilt_dir, f"{pkg}.test") if prebuilt_dir else ""
+            cand = sharded_prebuilt.get(pkg, "")
             if cand and os.path.isfile(cand) and os.access(cand, os.X_OK):
                 bin_paths[pkg] = cand
             else:
