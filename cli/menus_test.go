@@ -153,6 +153,103 @@ func TestBothModelMenusMarkTheSavedModelAsTheKeepRowIssue377(t *testing.T) {
 	}
 }
 
+// GH-1377: headless `run <profile> -i` refused the model picker with
+// `Use: ccmorph set <profile> model <model>` — the command that rewrites the
+// saved default, not the one that starts the session that was asked for. The
+// launch picker's refusal now spells `ccmorph run <profile> --model <model>`,
+// and only the launch picker's: pickValue keeps naming its own set command.
+// No terminal answers here (the state #725 refuses in), and PATH is pinned to
+// an empty dir or to this test's own stub fzf (Rule 3): no host fzf may answer,
+// and the stub marks any body that reaches a selection — only the --version
+// probe, which no selection follows, may run.
+func TestPickLaunchModelHeadlessNamesRunCommandIssue1377(t *testing.T) {
+	root := t.TempDir()
+	t.Setenv("HOME", root)
+	state, profiles := filepath.Join(root, "state"), filepath.Join(root, "profiles")
+	if err := os.MkdirAll(state, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Join(profiles, "cx"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(state, "cx.conf"), []byte("type=provider\nprovider=codex\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	cache := `{"additionalModelOptionsCache":[{"value":"gpt-5"},{"value":"o3"}]}`
+	if err := os.WriteFile(filepath.Join(profiles, "cx", ".claude.json"), []byte(cache+"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	oldTTY, oldProbe := isTTY, pickerHasTerminal
+	isTTY = func(int) bool { return false }
+	pickerHasTerminal = func() bool { return false }
+	t.Cleanup(func() { isTTY, pickerHasTerminal = oldTTY, oldProbe })
+	for _, withFzf := range []bool{false, true} {
+		name, refusal := "no fzf on PATH", "ccmorph: selection needs a terminal or fzf; pass the value directly"
+		if withFzf {
+			name, refusal = "fzf on PATH, no terminal", "ccmorph: selection needs a terminal; pass the value directly"
+		}
+		t.Run(name, func(t *testing.T) {
+			dir := t.TempDir()
+			marker := filepath.Join(dir, "picked")
+			if withFzf {
+				stub := "#!/bin/sh\n[ \"$1\" = --version ] && { echo '0.75.0 (fake)'; exit 0; }\n" +
+					"[ -n \"${_CCM1377_MARKER:-}\" ] && printf invoked >\"$_CCM1377_MARKER\"\nexit 130\n"
+				if err := os.WriteFile(filepath.Join(dir, "fzf"), []byte(stub), 0o755); err != nil {
+					t.Fatal(err)
+				}
+				t.Setenv("_CCM1377_MARKER", marker)
+			}
+			t.Setenv("PATH", dir)
+			t.Setenv("TERM", "xterm")
+			l := &launcher{dir: state, profileDirs: profiles}
+			var v string
+			var ok bool
+			out := captureStderr(t, func() { v, ok = l.pickLaunchModel("cx", "o3", "") })
+			if ok || v != "" {
+				t.Errorf("a headless refusal answered %q ok=%v, want no answer", v, ok)
+			}
+			// The saved o3 rides as the @keep row, so the bare listing under the
+			// refusal is the one catalogue row a direct command can take (#840).
+			want := []string{"gpt-5", refusal, "Use: ccmorph run cx --model <model>"}
+			if got := strings.Split(strings.TrimSuffix(out, "\n"), "\n"); strings.Join(got, "\n") != strings.Join(want, "\n") {
+				t.Errorf("refusal stderr =\n%s\nwant\n%s", out, strings.Join(want, "\n"))
+			}
+			if strings.Contains(out, "@keep") || strings.Contains(out, "\t") {
+				t.Errorf("the refusal carried menu records: %q", out)
+			}
+			if strings.Contains(out, "Use: ccmorph set") {
+				t.Errorf("the launch refusal sent the person to rewrite a default: %q", out)
+			}
+			if _, err := os.Stat(marker); err == nil {
+				t.Errorf("fzf was launched to select with no terminal to answer it")
+			}
+		})
+	}
+	// pickValue is every non-run picker: its headless refusal keeps naming the
+	// set command, unchanged by the launch picker's fix.
+	t.Run("pickValue keeps the set command", func(t *testing.T) {
+		t.Setenv("PATH", t.TempDir())
+		t.Setenv("TERM", "xterm")
+		l := &launcher{dir: state, profileDirs: profiles}
+		var v string
+		var ok bool
+		out := captureStderr(t, func() { v, ok = l.pickValue("effort", "cx") })
+		if ok || v != "" {
+			t.Errorf("a headless refusal answered %q ok=%v, want no answer", v, ok)
+		}
+		// The effort picker is the inline native menu: its refusal names the
+		// terminal alone, never fzf it never asked for.
+		want := "ccmorph: selection needs a terminal; pass the value directly\n" +
+			"Use: ccmorph set cx effort <effort>\n"
+		if !strings.HasSuffix(out, want) {
+			t.Errorf("pickValue refusal ended\n%s\nwant suffix\n%s", out, want)
+		}
+		if strings.Contains(out, "--model") {
+			t.Errorf("the set picker's refusal named a run command: %q", out)
+		}
+	})
+}
+
 // GH-862: list and the profile menu showed a model taken from
 // ~/.claude/settings.json as the profile's own. Each row now says where its
 // model came from, and reading the rows writes nothing.

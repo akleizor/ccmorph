@@ -1397,6 +1397,53 @@ class PickerTTYTest(unittest.TestCase):
                 == demo_rows, result.stderr
             assert '\t' not in result.stderr
 
+    def test_run_interactive_model_picker_headless_names_run_command_gh_1377(self):
+        """GH-1377: `run demo -i` with no terminal refused with `Use: ccmorph set
+        demo model <model>` — advice that rewrites the saved default instead of
+        starting the session that was asked for. The launch picker's refusal now
+        ends on `ccmorph run demo --model <model>`, and a refused launch stays a
+        failure: piped answers are not consumed — the picker protocol is a
+        terminal's (#725) — so a script sees exit 1 with `claude` never
+        invoked, whether the pipe held an answer, nothing, or was closed."""
+        claude = self.tmp / 'bin' / 'claude'  # marker stub: any launch leaves a trace
+        claude.write_text('#!/bin/sh\nprintf invoked >%s\nexit 0\n' % (self.tmp / 'claude.invoked'))
+        claude.chmod(0o755)
+        self.profile()
+        for fzf in (False, True):
+            env = self.env(fzf=fzf)
+            # The suite's own PATH rule (Rule 3, #476) by name: the host's
+            # claude is hidden from the mirrored PATH the same way fzf and the
+            # bridge are, so this test's marker stub is the only claude that
+            # could ever answer.
+            hidden = ('cliproxyapi', 'claude') if fzf else ('cliproxyapi', 'claude', 'fzf')
+            env['PATH'] = os.pathsep.join(
+                [str(self.tmp / 'bin')] + path_without(*hidden).split(os.pathsep))
+            for stdin_mode in ('devnull', 'pipe'):
+                with self.subTest(fzf=fzf, stdin=stdin_mode):
+                    argv = [str(ROOT / 'bin/ccmorph'), 'run', 'demo', '-i']
+                    run = {'env': env, 'capture_output': True, 'text': True,
+                           'timeout': HANG_TIMEOUT, 'start_new_session': True}
+                    if stdin_mode == 'pipe':
+                        run['input'] = 'picker-alpha\n'
+                    else:
+                        run['stdin'] = subprocess.DEVNULL
+                    result = subprocess.run(argv, **run)
+                    self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+                    self.assertEqual(result.stdout, '', result.stdout)
+                    refusal = 'ccmorph: selection needs a terminal' + \
+                              ('' if fzf else ' or fzf') + '; pass the value directly'
+                    # Bare served ids above the named cause (no tabs, no
+                    # @keep/@custom rows), the run command below it (#840, #971).
+                    self.assertEqual(result.stderr.rstrip('\n').splitlines(),
+                                     ['picker-alpha', 'picker-beta', refusal,
+                                      'Use: ccmorph run demo --model <model>'], result.stderr)
+                    self.assertNotIn('Use: ccmorph set', result.stderr, result.stderr)
+                    self.assertNotIn('Cancelled', result.stderr, result.stderr)
+                    self.assertFalse((self.tmp / 'claude.invoked').exists(),
+                                     'a refused launch must not invoke claude')
+                    self.assertFalse(os.path.exists(env['FZF_LOG']),
+                                     'the picker must not be launched without a terminal')
+
     def test_set_without_slot_picks_slot_then_value(self):
         env = self.env()
         self.profile()
@@ -2376,6 +2423,11 @@ class PickerTTYTest(unittest.TestCase):
             ('profile picker of models', 'ccmorph models', 'Profile=CANCEL'),
             ('profile picker of get', 'ccmorph get', 'Profile=CANCEL'),
             ('value picker of set', 'ccmorph set demo model -i', 'Default model=CANCEL'),
+            # GH-1377 added a `Use:` line to run's headless refusals; a leave at
+            # a terminal is not a headless refusal: it answers with Cancelled
+            # alone, the two run refusals' Use lines staying where they belong.
+            ('profile picker of run -i', 'ccmorph run -i', 'Profile=CANCEL'),
+            ('model picker of run demo -i', 'ccmorph run demo -i', 'Model — demo=CANCEL'),
         ]
         for label, command, spec in cases:
             with self.subTest(picker=label), stdin_a_terminal() as tty:

@@ -259,7 +259,7 @@ func title(s string) string { return strings.ToUpper(s[:1]) + s[1:] }
 
 // pickValue is _ccm_pick_value: choose a model or effort for a saved profile.
 func (l *launcher) pickValue(slot, name string) (string, bool) {
-	return l.pickRows(slot, name, "", "all", func(rows string) (string, string) {
+	return l.pickRows(slot, name, "", "all", "ccmorph set "+name+" "+slot+" <"+slot+">", func(rows string) (string, string) {
 		return title(slot) + " — " + name, rows
 	})
 }
@@ -277,7 +277,10 @@ func (l *launcher) pickLaunchModel(name, saved, unserved string) (string, bool) 
 	case saved == "":
 		heading += " (none saved)"
 	}
-	return l.pickRows("model", name, saved, "labels", func(rows string) (string, string) {
+	// The headless refusal names `run --model`, the command that starts this
+	// session, not `set model`, which would rewrite a default the person never
+	// asked to change (GH-1377).
+	return l.pickRows("model", name, saved, "labels", "ccmorph run "+name+" --model <model>", func(rows string) (string, string) {
 		return heading, strings.Join(menuRows("model", saved, "", "", rows, saved != "", false), "\n")
 	})
 }
@@ -286,8 +289,10 @@ func (l *launcher) pickLaunchModel(name, saved, unserved string) (string, bool) 
 // refuse an empty catalogue with the one sentence, open the menu the caller
 // builds from those rows, and answer a leave once. keep is what the menu's
 // @keep row stands for; an empty keep means no such row was offered, so a
-// catalogue value literally spelled @keep stays the answer.
-func (l *launcher) pickRows(slot, name, keep, display string, menu func(rows string) (string, string)) (string, bool) {
+// catalogue value literally spelled @keep stays the answer. use is the direct
+// command each caller's own verb takes; the headless refusal spells it out, so
+// the advice names a command that does what was just asked (GH-1377).
+func (l *launcher) pickRows(slot, name, keep, display, use string, menu func(rows string) (string, string)) (string, bool) {
 	rows, ok := l.valueRows(slot, name)
 	if !ok {
 		return "", false
@@ -301,9 +306,10 @@ func (l *launcher) pickRows(slot, name, keep, display string, menu func(rows str
 	if rc != 0 {
 		// A leave is answered by the picker's own Cancelled line; the usage
 		// line belongs to the headless refusal, where no picker ever ran and
-		// the caller needs the direct command spelled out.
-		if rc == 2 {
-			say("Use: ccmorph set " + name + " " + slot + " <" + slot + ">")
+		// the caller needs the direct command spelled out — the command of the
+		// verb that opened this picker, not a default-saving sibling (GH-1377).
+		if rc == 2 && use != "" {
+			say("Use: " + use)
 		}
 		return "", false
 	}
