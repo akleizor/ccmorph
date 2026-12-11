@@ -222,10 +222,42 @@ const handoffForwardDeadline = 60 * time.Second
 // handoff. The child here outlives the deadline by minutes: only the
 // forwarded signal can end this wait, and the deadline — the test's own
 // bound, in the zsh suite's hang-bound spirit — names the lost forward.
+// selfTestBinary returns the path to this test binary so signal tests can
+// spawn controlled children without a PATH lookup or a platform-specific path
+// like /bin/true vs /usr/bin/true (REVIEW.md rule 3).
+func selfTestBinary() string {
+	if exe, err := os.Executable(); err == nil && exe != "" {
+		return exe
+	}
+	return os.Args[0]
+}
+
+// TestSignInSignalGuardChild is the controlled child the signal tests spawn:
+// this test binary re-run by its own path (the TestRouteHoldChild precedent),
+// so no planted tool on PATH and no missing platform binary can decide an
+// outcome. Run on its own without its env var it does nothing.
+func TestSignInSignalGuardChild(t *testing.T) {
+	switch os.Getenv("CCMORPH_TEST_SIGNAL_GUARD_CHILD") {
+	case "exit":
+		os.Exit(0)
+	case "block":
+		time.Sleep(24 * time.Hour)
+	}
+}
+
+// signInSignalGuardChild builds an exec.Cmd for a controlled child in the
+// given mode ("exit" or "block") without resolving any tool through PATH.
+func signInSignalGuardChild(mode string) *exec.Cmd {
+	cmd := exec.Command(selfTestBinary(), "-test.run=^TestSignInSignalGuardChild$")
+	cmd.Env = append(envDrop(os.Environ(), "CCMORPH_TEST_SIGNAL_GUARD_CHILD"),
+		"CCMORPH_TEST_SIGNAL_GUARD_CHILD="+mode)
+	return cmd
+}
+
 func TestHandSignInSignalsReachTheChildNotTheParent(t *testing.T) {
 	for _, sig := range []syscall.Signal{syscall.SIGTERM, syscall.SIGHUP, syscall.SIGINT} {
 		t.Run(sig.String(), func(t *testing.T) {
-			cmd := exec.Command("sleep", "300")
+			cmd := signInSignalGuardChild("block")
 			if err := cmd.Start(); err != nil {
 				t.Fatal(err)
 			}
@@ -649,7 +681,52 @@ func TestAddAPIKeyReportsTheSavedCredentialLocation(t *testing.T) {
 
 // ---------- Issue #1361: the sign-in signal window ----------
 
-// TestAddSubSignInSignalChild is the re-exec child of the two #1361 tests
+func init() {
+	if os.Getenv("CCMORPH_TEST_FAKE_CLAUDE") != "1" || filepath.Base(os.Args[0]) != "claude" {
+		return
+	}
+	runFakeSignInClaude(os.Args[1:])
+}
+
+// runFakeSignInClaude acts as the stub `claude` binary for the sign-in signal
+// tests when this test binary is invoked through the fixture's <bin>/claude
+// symlink. Running the stub directly in this binary avoids any PATH lookup,
+// platform-specific host binary, or shell execve signal race.
+func runFakeSignInClaude(args []string) {
+	if len(args) < 2 || args[0] != "auth" {
+		os.Exit(0)
+	}
+	var action string
+	switch args[1] {
+	case "logout":
+		os.Exit(0)
+	case "login":
+		action = os.Getenv("CCMORPH_TEST_FAKE_CLAUDE_LOGIN")
+	case "status":
+		action = os.Getenv("CCMORPH_TEST_FAKE_CLAUDE_STATUS")
+	default:
+		os.Exit(0)
+	}
+	for _, step := range strings.Split(action, ",") {
+		switch step {
+		case "", "exit0":
+			os.Exit(0)
+		case "exit1":
+			os.Exit(1)
+		case "sigint":
+			_ = syscall.Kill(os.Getppid(), syscall.SIGINT)
+		case "sigterm":
+			_ = syscall.Kill(os.Getppid(), syscall.SIGTERM)
+		case "status_ok":
+			_, _ = os.Stdout.WriteString(`{"loggedIn": true, "email": "a@example.com"}` + "\n")
+		case "block":
+			time.Sleep(24 * time.Hour)
+		}
+	}
+	os.Exit(0)
+}
+
+// TestAddSubSignInSignalChild is the re-exec child of the sign-in signal tests
 // below: this test binary re-run straight into addSub's browser sign-in, whose
 // state root CCMORPH_TEST_ADD_SUB_SIGNAL_STATE names (TestRouteEnvChild's
 // shape). Run on its own it does nothing.
@@ -659,74 +736,68 @@ func TestAddSubSignInSignalChild(t *testing.T) {
 		return
 	}
 	if os.Getenv("CCMORPH_TEST_ADD_SUB_SIGNAL_LOAD") != "" {
-		// The window #1361 closed sits between login.Start's spawn and the
-		// guard's registration, so the child loads its own scheduler: with
-		// one P behind three spinner bursts, every syscall handback on the
-		// main goroutine — LookPath's stats, the fork, the spawn pipe —
-		// waits a scheduling turn before the next line runs, and a core
-		// that registered only after Start returned reaches signal.Notify
-		// too late to dodge a signal aimed at that window. A core that
-		// registered before Start — where the runtime itself queues the
-		// signal in its handler, wanted and non-fatal — can be delayed to
-		// the cancel path by the same load but never handed the default
-		// disposition: the load makes the old window unavoidable, never
-		// the fixed path flaky.
-		runtime.GOMAXPROCS(1)
+		// The window sits between login.Start's spawn and the guard's
+		// registration, so the child loads its own scheduler: with one P behind
+		// three spinner bursts, every syscall handback on the main goroutine —
+		// LookPath's stats, the fork, the spawn pipe — waits a scheduling turn
+		// before the next line runs, and a core that registered only after
+		// Start returned reaches signal.Notify too late to dodge a signal aimed
+		// at that window. A core that registered before Start — where the
+		// runtime itself queues the signal in its handler, wanted and non-fatal
+		// — can be delayed to the cancel path by the same load but never handed
+		// the default disposition: the load makes an unguarded window
+		// unavoidable, never a guarded path flaky.
+		origProcs := runtime.GOMAXPROCS(1)
+		deadline := time.Now().Add(500 * time.Millisecond)
+		var spinWG sync.WaitGroup
 		for i := 0; i < 3; i++ {
+			spinWG.Add(1)
 			go func() {
+				defer spinWG.Done()
 				x := 0
-				for {
+				for time.Now().Before(deadline) {
 					for end := x + 4_000_000; x < end; x++ {
 					}
 					runtime.Gosched()
 				}
 			}()
 		}
+		go func() {
+			spinWG.Wait()
+			runtime.GOMAXPROCS(origProcs)
+		}()
 	}
 	l := &launcher{dir: state, profileDirs: filepath.Join(state, "profiles")}
 	os.Exit(l.addSub("demo"))
 }
 
 // addSubSignInFixture is one iteration's world: a state root, an isolated
-// HOME and TMPDIR, and a bin whose fake claude is first on the child's PATH.
-// The stub is the only sign-in tool the child can reach, so a machine that
-// carries a real claude runs this test exactly like the bare gate (#414), and
-// every host pointer the launcher or claude could read — HOME, TMPDIR,
-// CCMORPH_STATE_DIR, CLAUDE_CONFIG_DIR, XDG_CONFIG_HOME — is dropped and
-// rebuilt per child, so no real ~/.config is ever the test home.
+// HOME and TMPDIR, and a bin whose fake claude is a symlink to this test binary
+// and the only directory on the child's PATH. Every host pointer the launcher
+// or claude could read — HOME, TMPDIR, CCMORPH_STATE_DIR, CLAUDE_CONFIG_DIR,
+// XDG_CONFIG_HOME — is dropped and rebuilt per child, so no real ~/.config is
+// ever the test home and no host tool is ever resolved on PATH.
 type addSubSignInFixture struct {
 	state, home, tmp, bin string
+	loginAction           string
+	statusAction          string
 }
 
-// addSubSignInStatusOK is the healthy readback — a signed-in profile the
-// cancel tests must never be able to name. The readback-cancel test hands
-// the stub a different `auth status` script instead.
-const addSubSignInStatusOK = `printf '{"loggedIn": true, "email": "a@example.com"}\n'`
-
-func newAddSubSignInFixture(dir, loginScript, statusScript string) (*addSubSignInFixture, error) {
+func newAddSubSignInFixture(dir, loginAction, statusAction string) (*addSubSignInFixture, error) {
 	f := &addSubSignInFixture{
-		state: filepath.Join(dir, "state"),
-		home:  filepath.Join(dir, "home"),
-		tmp:   filepath.Join(dir, "tmp"),
-		bin:   filepath.Join(dir, "bin"),
+		state:        filepath.Join(dir, "state"),
+		home:         filepath.Join(dir, "home"),
+		tmp:          filepath.Join(dir, "tmp"),
+		bin:          filepath.Join(dir, "bin"),
+		loginAction:  loginAction,
+		statusAction: statusAction,
 	}
 	for _, d := range []string{f.state, filepath.Join(f.state, "profiles"), f.home, f.tmp, f.bin} {
 		if err := os.MkdirAll(d, 0o700); err != nil {
 			return nil, err
 		}
 	}
-	// The stub signs out instantly, on `auth login` runs loginScript, and on
-	// `status` runs statusScript; the streams close wherever a script blocks,
-	// so a failure killed whole cannot leave a sleep holding the caller's
-	// pipes. Tools are exec'd by absolute path, never through the child's
-	// PATH: the PATH is test-supplied and a planted tool must not be able to
-	// decide an outcome (REVIEW.md rule 3).
-	claude := "#!/bin/sh\ncase \"$1 $2\" in\n" +
-		"  \"auth logout\") exit 0 ;;\n" +
-		"  \"auth login\") " + loginScript + " ;;\n" +
-		"  \"auth status\") " + statusScript + " ;;\n" +
-		"esac\nexit 0\n"
-	if err := os.WriteFile(filepath.Join(f.bin, "claude"), []byte(claude), 0o755); err != nil {
+	if err := os.Symlink(selfTestBinary(), filepath.Join(f.bin, "claude")); err != nil {
 		return nil, err
 	}
 	return f, nil
@@ -734,21 +805,33 @@ func newAddSubSignInFixture(dir, loginScript, statusScript string) (*addSubSignI
 
 // childCmd re-runs this test binary as the sign-in core for the fixture, in a
 // process group of its own: the expiry and every failure path kill the whole
-// group, so no exec'd sleep outlives the iteration, and WaitDelay closes the
+// group, so no child outlives the iteration, and WaitDelay closes the
 // captured pipes even if a straggler would hold one.
-func (f *addSubSignInFixture) childCmd(ctx context.Context) *exec.Cmd {
-	cmd := exec.CommandContext(ctx, os.Args[0], "-test.run=^TestAddSubSignInSignalChild$")
+func (f *addSubSignInFixture) childCmd(ctx context.Context, withLoad bool) *exec.Cmd {
+	cmd := exec.CommandContext(ctx, selfTestBinary(), "-test.run=^TestAddSubSignInSignalChild$")
 	env := os.Environ()
-	for _, k := range []string{"HOME", "TMPDIR", "PATH", "CCMORPH_STATE_DIR", "CLAUDE_CONFIG_DIR", "XDG_CONFIG_HOME"} {
+	for _, k := range []string{
+		"HOME", "TMPDIR", "PATH",
+		"CCMORPH_STATE_DIR", "CLAUDE_CONFIG_DIR", "XDG_CONFIG_HOME",
+		"CCMORPH_TEST_ADD_SUB_SIGNAL_STATE", "CCMORPH_TEST_ADD_SUB_SIGNAL_LOAD",
+		"CCMORPH_TEST_FAKE_CLAUDE", "CCMORPH_TEST_FAKE_CLAUDE_LOGIN", "CCMORPH_TEST_FAKE_CLAUDE_STATUS",
+		"CCMORPH_TEST_SIGNAL_GUARD_CHILD",
+	} {
 		env = envDrop(env, k)
 	}
-	cmd.Env = append(env,
+	env = append(env,
 		"HOME="+f.home,
 		"TMPDIR="+f.tmp,
-		"PATH="+f.bin+string(os.PathListSeparator)+os.Getenv("PATH"),
+		"PATH="+f.bin,
 		"CCMORPH_TEST_ADD_SUB_SIGNAL_STATE="+f.state,
-		"CCMORPH_TEST_ADD_SUB_SIGNAL_LOAD=1",
+		"CCMORPH_TEST_FAKE_CLAUDE=1",
+		"CCMORPH_TEST_FAKE_CLAUDE_LOGIN="+f.loginAction,
+		"CCMORPH_TEST_FAKE_CLAUDE_STATUS="+f.statusAction,
 	)
+	if withLoad {
+		env = append(env, "CCMORPH_TEST_ADD_SUB_SIGNAL_LOAD=1")
+	}
+	cmd.Env = env
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
 	cmd.Cancel = func() error {
 		return syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL)
@@ -794,20 +877,14 @@ func assertSignInCancelled(t *testing.T, waitErr error, stderr, state string) {
 	}
 }
 
-// runAddSubSignInCancel runs one cancel iteration in its own throwaway
-// world, with the fake claude's two live legs scripted (loginScript,
-// statusScript). signalAtBanner == 0: the script itself signals the core
-// (`kill -… "$PPID"`) — from the login leg or the readback leg — and the
-// child then blocks or exits, so the signal reaches the core wherever the
-// iteration's window puts it. signalAtBanner != 0: the login is a plain
-// sleep and this test sends that signal the instant the cancel banner
-// reads. Fixed, the guard covers every leg from before each spawn to after
-// the last Wait, so every delivery is held or forwarded and the iteration
-// lands on `login failed` + rollback; unfixed, a delivery in any leg's
-// window killed the core and lands red. Safe to call from a worker
-// goroutine: every failure reports and returns, nothing calls the Fatal
-// family off the test goroutine.
-func runAddSubSignInCancel(t *testing.T, loginScript, statusScript string, signalAtBanner syscall.Signal) {
+// runAddSubSignInCancel runs one cancel iteration in its own throwaway world,
+// with the fake claude's two live legs configured via loginAction and
+// statusAction. signalAtBanner == 0: the fake claude itself signals its parent
+// from the login or status leg and then blocks or exits. signalAtBanner != 0:
+// the login blocks and this test sends that signal the instant the cancel
+// banner reads. Safe to call from a worker goroutine: every failure reports
+// and returns without calling Fatal off the test goroutine.
+func runAddSubSignInCancel(t *testing.T, loginAction, statusAction string, signalAtBanner syscall.Signal, withLoad bool) {
 	t.Helper()
 	dir, err := os.MkdirTemp("", "ccmorph-signin-window.")
 	if err != nil {
@@ -815,67 +892,70 @@ func runAddSubSignInCancel(t *testing.T, loginScript, statusScript string, signa
 		return
 	}
 	t.Cleanup(func() { _ = os.RemoveAll(dir) })
-	f, err := newAddSubSignInFixture(dir, loginScript, statusScript)
+	f, err := newAddSubSignInFixture(dir, loginAction, statusAction)
 	if err != nil {
 		t.Errorf("fixture: %v", err)
 		return
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), handoffForwardDeadline)
 	defer cancel()
-	cmd := f.childCmd(ctx)
+	cmd := f.childCmd(ctx, withLoad)
 	var out, stderr bytes.Buffer
 	cmd.Stderr = &stderr
 	if signalAtBanner != 0 {
 		// The banner itself invites Ctrl-C, so aim the signal at the moment
-		// it reads: one reader takes lines until the banner, drains the rest
-		// to EOF, and Wait only runs after that drain (a Wait racing a live
-		// reader is the pipe-closing race, not the subject).
-		r, perr := cmd.StdoutPipe()
+		// it reads. Using an explicit pipe lets cmd.Wait return as soon as
+		// the core exits even if an unfixed core died on the default
+		// disposition leaving a grandchild holding stdout open.
+		pr, pw, perr := os.Pipe()
 		if perr != nil {
 			t.Errorf("stdout pipe: %v", perr)
 			return
 		}
+		cmd.Stdout = pw
 		banner := make(chan struct{})
 		drainDone := make(chan struct{})
 		var seen sync.Once
 		go func() {
 			defer close(drainDone)
-			scanner := bufio.NewScanner(r)
+			scanner := bufio.NewScanner(pr)
 			for scanner.Scan() {
 				if strings.Contains(scanner.Text(), "Opening your browser to sign in") {
 					seen.Do(func() { close(banner) })
 				}
 			}
-			_, _ = io.Copy(io.Discard, r)
+			_, _ = io.Copy(io.Discard, pr)
 		}()
 		if err := cmd.Start(); err != nil {
+			_ = pw.Close()
+			_ = pr.Close()
+			<-drainDone
 			t.Errorf("start: %v", err)
 			return
 		}
+		_ = pw.Close()
 		select {
 		case <-banner:
 			_ = cmd.Process.Signal(signalAtBanner)
 		case <-drainDone:
-			_ = cmd.Wait()
-			t.Errorf("the sign-in ended before ever printing the cancel banner: stdout=%q stderr=%q", out.String(), stderr.String())
+			waitErr := cmd.Wait()
+			_ = pr.Close()
+			t.Errorf("the sign-in ended before ever printing the cancel banner: err=%v stderr=%q", waitErr, stderr.String())
 			return
 		case <-time.After(handoffForwardDeadline):
 			cancel()
-			<-drainDone
 			_ = cmd.Wait()
+			_ = syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL)
+			<-drainDone
+			_ = pr.Close()
 			t.Errorf("the sign-in never printed the cancel banner within %v", handoffForwardDeadline)
 			return
 		}
-		select {
-		case <-drainDone:
-		case <-time.After(handoffForwardDeadline):
-			cancel()
-			<-drainDone
-			_ = cmd.Wait()
-			t.Errorf("the sign-in never ended within %v of the %v sent at its banner", handoffForwardDeadline, signalAtBanner)
-			return
-		}
-		assertSignInCancelled(t, cmd.Wait(), stderr.String(), f.state)
+		waitErr := cmd.Wait()
+		_ = syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL)
+		<-drainDone
+		_ = pr.Close()
+		assertSignInCancelled(t, waitErr, stderr.String(), f.state)
 		return
 	}
 	cmd.Stdout = &out
@@ -886,19 +966,16 @@ func runAddSubSignInCancel(t *testing.T, loginScript, statusScript string, signa
 	assertSignInCancelled(t, cmd.Wait(), stderr.String(), f.state)
 }
 
-// Issue #1361: a sign-in child that cancels the core the instant `auth login`
-// starts — a fake claude's `kill -INT "$PPID"` — must end every run as
-// `login failed` with the name freed, never as a core killed on the default
-// disposition with the half-made profile home and its live lock behind. The
-// child's scheduler is loaded so the signal cannot dodge the old window
-// (TestAddSubSignInSignalChild), and the loop runs 40 of these across
-// parallel workers, enough that a window open from the spawn to
-// signal.Notify cannot stay unfired.
-func TestAddSubSignInSelfSignallingChildAlwaysCancelsCleanly(t *testing.T) {
-	const runs = 40
+// runAddSubSignInCancelBatch runs `runs` independent cancel iterations across
+// up to maxWorkers goroutines.
+func runAddSubSignInCancelBatch(t *testing.T, runs, maxWorkers int, loginAction, statusAction string, signalAtBanner syscall.Signal, withLoad bool) {
+	t.Helper()
 	workers := runtime.GOMAXPROCS(0)
-	if workers > 8 {
-		workers = 8
+	if workers > maxWorkers {
+		workers = maxWorkers
+	}
+	if workers > runs {
+		workers = runs
 	}
 	if workers < 1 {
 		workers = 1
@@ -914,49 +991,125 @@ func TestAddSubSignInSelfSignallingChildAlwaysCancelsCleanly(t *testing.T) {
 		go func() {
 			defer wg.Done()
 			for range slots {
-				runAddSubSignInCancel(t, `kill -INT "$PPID"; exec /bin/sleep 60 >/dev/null 2>&1`, addSubSignInStatusOK, 0)
+				runAddSubSignInCancel(t, loginAction, statusAction, signalAtBanner, withLoad)
 			}
 		}()
 	}
 	wg.Wait()
 }
 
-// Issue #1361, the Ctrl-C-at-the-banner case the zsh suite aims from outside:
-// the fake claude's login just execs /bin/sleep 60 (streams closed), and the
-// test signals the core the instant the banner that invites Ctrl-C reads. The
-// signal races the spawn and — unfixed — the still-installing guard, so
-// before the fix a delivery in that window killed the core: signaled exit,
-// no `login failed`, leftover state. Fixed, the guard is registered before
-// the banner prints, so every one of ten iterations per signal ends
-// `login failed` + rollback for each of INT (Ctrl-C), TERM and HUP (closed
-// terminal, dropped SSH).
+// A sign-in child that cancels the core the instant `auth login` starts must
+// end every run as `login failed` with the name freed, never as a core killed
+// on the default disposition with the half-made profile home and its live lock
+// behind. The child's scheduler is loaded so the signal cannot dodge an
+// unguarded spawn-to-signal.Notify gap, and the loop runs 40 iterations across
+// parallel workers.
+func TestAddSubSignInSelfSignallingChildAlwaysCancelsCleanly(t *testing.T) {
+	runAddSubSignInCancelBatch(t, 40, 8, "sigint,block", "status_ok", 0, true)
+}
+
+// Ctrl-C / TERM / HUP at the banner: the fake claude's login blocks and the
+// test signals the core the instant the banner that invites Ctrl-C reads. Every
+// iteration must end as `login failed` + rollback for each of INT, TERM and
+// HUP.
 func TestAddSubSignInInterruptAtBannerAlwaysCancelsCleanly(t *testing.T) {
 	for _, sig := range []syscall.Signal{syscall.SIGINT, syscall.SIGTERM, syscall.SIGHUP} {
 		t.Run(sig.String(), func(t *testing.T) {
-			for i := 0; i < 10; i++ {
-				runAddSubSignInCancel(t, `exec /bin/sleep 60 >/dev/null 2>&1`, addSubSignInStatusOK, sig)
-			}
+			runAddSubSignInCancelBatch(t, 10, 4, "block", "status_ok", sig, true)
 		})
 	}
 }
 
-// Issue #1361, the readback leg of the window: a guard released at the
-// login's Wait left `claude auth status` spawned with no signal registered
-// at all — the merge gate's own reproduction, where a SIGTERM during the
-// readback exited 143, printed no `login failed`, and left the profile home
-// and the live lock behind. Here the login exits clean and the readback
-// sends SIGTERM to the core and then blocks, so the iteration can only end
-// once the core has taken the signal: the status child never signals itself,
-// so on a fixed core it is the guard forwarding the signal — directly, or
-// re-held across the leg where the guard still names the reaped login child
-// and replayed at attach — that kills the blocked sleep, which is what lets
-// status.Wait return and the cancel path print `login failed` with the
-// rollback; on a core whose guard went off before the readback, the
-// delivered SIGTERM meets the default disposition instead and the core dies
-// signaled, red at the first iteration.
+// The readback leg of the sign-in guard: the guard stays active through
+// `claude auth status` after `login.Wait`, so a signal arriving during readback
+// still cancels cleanly (`login failed` + rollback) instead of taking the
+// default disposition or saving a profile. Three subtests pin the class:
+//   - blocking status: login exits 0 and status sends SIGTERM to the core then
+//     blocks, so the iteration only ends once the guard forwards the signal to
+//     the status child.
+//   - immediate exit status: status sends SIGTERM to the core, prints valid
+//     status JSON, and exits 0 immediately, proving release()+interrupted()
+//     still cancels instead of saving the profile.
+//   - signal as login exits: login sends SIGTERM to the core and exits 0,
+//     proving a signal landing at login.Wait still cancels instead of
+//     completing readback or reporting a status error.
 func TestAddSubSignInInterruptDuringStatusReadbackAlwaysCancelsCleanly(t *testing.T) {
-	for i := 0; i < 10; i++ {
-		runAddSubSignInCancel(t, "exit 0",
-			`kill -TERM "$PPID"; exec /bin/sleep 60 >/dev/null 2>&1`, 0)
-	}
+	t.Run("blocking status", func(t *testing.T) {
+		runAddSubSignInCancelBatch(t, 10, 4, "exit0", "sigterm,block", 0, false)
+	})
+	t.Run("immediate exit status", func(t *testing.T) {
+		runAddSubSignInCancelBatch(t, 10, 4, "exit0", "sigterm,status_ok,exit0", 0, false)
+	})
+	t.Run("signal as login exits", func(t *testing.T) {
+		runAddSubSignInCancelBatch(t, 10, 4, "sigterm,exit0", "status_ok", 0, false)
+	})
+}
+
+// The non-signal readback paths: with no signal arriving, subBrowserLogin's
+// status readback saves a healthy profile and reports `could not read
+// authentication status` (with rollback) when status exits non-zero.
+func TestAddSubSignInReadbackOutcomes(t *testing.T) {
+	t.Run("healthy sign-in saves profile", func(t *testing.T) {
+		dir := t.TempDir()
+		f, err := newAddSubSignInFixture(dir, "exit0", "status_ok")
+		if err != nil {
+			t.Fatal(err)
+		}
+		ctx, cancel := context.WithTimeout(context.Background(), handoffForwardDeadline)
+		defer cancel()
+		cmd := f.childCmd(ctx, false)
+		var out, stderr bytes.Buffer
+		cmd.Stdout, cmd.Stderr = &out, &stderr
+		if err := cmd.Run(); err != nil {
+			t.Fatalf("healthy sign-in failed: %v stdout=%q stderr=%q", err, out.String(), stderr.String())
+		}
+		if !strings.Contains(out.String(), "Added demo (Claude account: a@example.com)") {
+			t.Errorf("healthy sign-in stdout = %q, want Added demo line", out.String())
+		}
+		conf, err := os.ReadFile(filepath.Join(f.state, "demo.conf"))
+		if err != nil {
+			t.Fatalf("healthy sign-in did not write demo.conf: %v", err)
+		}
+		if got, want := string(conf), "type=sub\nemail=a@example.com\n"; got != want {
+			t.Errorf("demo.conf = %q, want %q", got, want)
+		}
+		if _, err := os.Stat(filepath.Join(f.state, "profiles", "demo")); err != nil {
+			t.Errorf("healthy sign-in did not keep profile home: %v", err)
+		}
+		if stderr.Len() != 0 {
+			t.Errorf("healthy sign-in wrote to stderr: %q", stderr.String())
+		}
+	})
+	t.Run("status error without signal rolls back", func(t *testing.T) {
+		dir := t.TempDir()
+		f, err := newAddSubSignInFixture(dir, "exit0", "exit1")
+		if err != nil {
+			t.Fatal(err)
+		}
+		ctx, cancel := context.WithTimeout(context.Background(), handoffForwardDeadline)
+		defer cancel()
+		cmd := f.childCmd(ctx, false)
+		var out, stderr bytes.Buffer
+		cmd.Stdout, cmd.Stderr = &out, &stderr
+		err = cmd.Run()
+		var ee *exec.ExitError
+		if !errors.As(err, &ee) || ee.ExitCode() != 1 {
+			t.Fatalf("status error exited %v, want exit 1; stderr=%q", err, stderr.String())
+		}
+		if !strings.Contains(stderr.String(), "could not read authentication status") {
+			t.Errorf("status error stderr = %q, want status readback message", stderr.String())
+		}
+		if strings.Contains(stderr.String(), "login failed") {
+			t.Errorf("status error without signal must not print 'login failed': stderr=%q", stderr.String())
+		}
+		for _, p := range []string{
+			filepath.Join(f.state, "demo.conf"),
+			filepath.Join(f.state, "profiles", "demo"),
+			paths.LiveLockPath(filepath.Join(f.state, "profiles"), "demo"),
+		} {
+			if _, err := os.Lstat(p); !os.IsNotExist(err) {
+				t.Errorf("status error left %s behind (stat: %v)", p, err)
+			}
+		}
+	})
 }

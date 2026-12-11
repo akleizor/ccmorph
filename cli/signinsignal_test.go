@@ -40,10 +40,7 @@ func TestSignInSignalGuardHoldsSignalUntilAttach(t *testing.T) {
 				}
 				time.Sleep(time.Millisecond)
 			}
-			// Absolute tool paths, never a PATH lookup: this test's subject
-			// shells out, and an operator PATH holding a planted `sleep` or
-			// `true` must not be able to decide the outcome (REVIEW.md rule 3).
-			cmd := exec.Command("/bin/sleep", "300")
+			cmd := signInSignalGuardChild("block")
 			if err := cmd.Start(); err != nil {
 				t.Fatal(err)
 			}
@@ -61,6 +58,8 @@ func TestSignInSignalGuardHoldsSignalUntilAttach(t *testing.T) {
 				_ = cmd.Process.Kill()
 				<-reaped
 			})
+			// A nil attach keeps the guard holding instead of panicking or dropping pending.
+			g.attach(nil)
 			g.attach(cmd.Process)
 			var err error
 			select {
@@ -86,7 +85,7 @@ func TestSignInSignalGuardHoldsSignalUntilAttach(t *testing.T) {
 	t.Run("no signal leaves interrupted false", func(t *testing.T) {
 		g := startSignInSignalGuard()
 		defer g.release()
-		cmd := exec.Command("/bin/true")
+		cmd := signInSignalGuardChild("exit")
 		if err := cmd.Start(); err != nil {
 			t.Fatal(err)
 		}
@@ -96,10 +95,10 @@ func TestSignInSignalGuardHoldsSignalUntilAttach(t *testing.T) {
 		select {
 		case err := <-gone:
 			if err != nil {
-				t.Fatalf("`true` failed: %v", err)
+				t.Fatalf("controlled exit child failed: %v", err)
 			}
 		case <-time.After(handoffForwardDeadline):
-			t.Fatal("`true` never exited")
+			t.Fatal("controlled exit child never exited")
 		}
 		g.release()
 		if g.interrupted() {
@@ -118,61 +117,75 @@ func TestSignInSignalGuardHoldsSignalUntilAttach(t *testing.T) {
 // dies of the signal is the proof, so interrupted() alone is never premise
 // enough here.
 func TestSignInSignalGuardReholdsForTheNextChild(t *testing.T) {
-	g := startSignInSignalGuard()
-	defer g.release()
-	// The first child exits on its own and is reaped while the guard still
-	// names it — the state of the guard right after login's Wait returns.
-	first := exec.Command("/bin/true")
-	if err := first.Start(); err != nil {
-		t.Fatal(err)
-	}
-	if err := first.Wait(); err != nil {
-		t.Fatalf("`/bin/true` failed: %v", err)
-	}
-	g.attach(first.Process) // the child slot now names a reaped process
-	if err := syscall.Kill(os.Getpid(), syscall.SIGTERM); err != nil {
-		t.Fatal(err)
-	}
-	// Bounded wait as in TestSignInSignalGuardHoldsSignalUntilAttach: the
-	// flag flipping proves the forwarding goroutine processed the signal —
-	// and with the slot naming a reaped process, that same lock section is
-	// where a re-held signal was banked for the next child.
-	deadline := time.Now().Add(handoffForwardDeadline)
-	for !g.interrupted() {
-		if time.Now().After(deadline) {
-			t.Fatal("the guard never saw the SIGTERM sent to this process")
+	for _, attachReapedFirst := range []bool{true, false} {
+		name := "signal arrives on reaped slot"
+		if !attachReapedFirst {
+			name = "banked signal replayed to reaped slot"
 		}
-		time.Sleep(time.Millisecond)
-	}
-	// The next child is the proof of re-holding: attach must deliver the
-	// banked SIGTERM, and only that signal can end this child.
-	second := exec.Command("/bin/sleep", "300")
-	if err := second.Start(); err != nil {
-		t.Fatal(err)
-	}
-	gone := make(chan error, 1)
-	reaped := make(chan struct{})
-	go func() {
-		defer close(reaped)
-		gone <- second.Wait()
-	}()
-	t.Cleanup(func() {
-		_ = second.Process.Kill()
-		<-reaped
-	})
-	g.attach(second.Process)
-	select {
-	case err := <-gone:
-		var ee *exec.ExitError
-		if !errors.As(err, &ee) {
-			t.Fatalf("the second child outlived the SIGTERM banked on the reaped first one: %v", err)
-		}
-		ws, ok := ee.ProcessState.Sys().(syscall.WaitStatus)
-		if !ok || !ws.Signaled() || ws.Signal() != syscall.SIGTERM {
-			t.Fatalf("the second child did not die of the banked SIGTERM: %v", err)
-		}
-	case <-time.After(handoffForwardDeadline):
-		t.Fatal("the second child outlived the signal banked while the guard named a reaped child — the leg between the two children swallows signals again")
+		t.Run(name, func(t *testing.T) {
+			g := startSignInSignalGuard()
+			defer g.release()
+			// The first child exits on its own and is reaped: either it is
+			// attached before the signal arrives (re-banking in the forward
+			// goroutine) or attached after the signal is already banked
+			// (re-banking in attach's replay loop).
+			first := signInSignalGuardChild("exit")
+			if err := first.Start(); err != nil {
+				t.Fatal(err)
+			}
+			if err := first.Wait(); err != nil {
+				t.Fatalf("controlled exit child failed: %v", err)
+			}
+			if attachReapedFirst {
+				g.attach(first.Process)
+			}
+			if err := syscall.Kill(os.Getpid(), syscall.SIGTERM); err != nil {
+				t.Fatal(err)
+			}
+			// Bounded wait as in TestSignInSignalGuardHoldsSignalUntilAttach:
+			// the flag flipping proves the forwarding goroutine processed the
+			// signal before the next attach runs.
+			deadline := time.Now().Add(handoffForwardDeadline)
+			for !g.interrupted() {
+				if time.Now().After(deadline) {
+					t.Fatal("the guard never saw the SIGTERM sent to this process")
+				}
+				time.Sleep(time.Millisecond)
+			}
+			if !attachReapedFirst {
+				g.attach(first.Process)
+			}
+			// The next child is the proof of re-holding: attach must deliver
+			// the banked SIGTERM, and only that signal can end this child.
+			second := signInSignalGuardChild("block")
+			if err := second.Start(); err != nil {
+				t.Fatal(err)
+			}
+			gone := make(chan error, 1)
+			reaped := make(chan struct{})
+			go func() {
+				defer close(reaped)
+				gone <- second.Wait()
+			}()
+			t.Cleanup(func() {
+				_ = second.Process.Kill()
+				<-reaped
+			})
+			g.attach(second.Process)
+			select {
+			case err := <-gone:
+				var ee *exec.ExitError
+				if !errors.As(err, &ee) {
+					t.Fatalf("the second child outlived the SIGTERM banked on the reaped first one: %v", err)
+				}
+				ws, ok := ee.ProcessState.Sys().(syscall.WaitStatus)
+				if !ok || !ws.Signaled() || ws.Signal() != syscall.SIGTERM {
+					t.Fatalf("the second child did not die of the banked SIGTERM: %v", err)
+				}
+			case <-time.After(handoffForwardDeadline):
+				t.Fatal("the second child outlived the signal banked while the guard named a reaped child — the leg between the two children swallows signals again")
+			}
+		})
 	}
 }
 
