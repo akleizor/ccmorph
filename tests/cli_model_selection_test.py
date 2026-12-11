@@ -75,6 +75,11 @@ class ModelSelection(unittest.TestCase):
         self.state = self.home / '.config/ccmorph'
         self.state.mkdir(parents=True)
         (self.home / 'bin').mkdir()
+        # GH-1341: the launcher mints the adapter's ready file under $TMPDIR
+        # (util/adapterstart.go) and an unset one falls to /tmp, which is not
+        # writable on every CI node. The launch gets a private temp directory
+        # inside this test's scratch, as tests/launch_model_map_test.py does.
+        (self.home / 'tmp').mkdir()
         for name, body in (('claude', CLAUDE), ('curl', CURL)):
             (self.home / 'bin' / name).write_text(body)
             (self.home / 'bin' / name).chmod(0o755)
@@ -91,6 +96,7 @@ class ModelSelection(unittest.TestCase):
         path = f'{self.home}/bin:/usr/bin:/bin:{Path(shutil.which("zsh")).parent}'
         self.env = {'HOME': str(self.home), 'PATH': path, 'LANG': 'C.UTF-8',
                     'XDG_CONFIG_HOME': str(self.home / '.config'),
+                    'TMPDIR': str(self.home / 'tmp'),
                     'CCMORPH_STATE_DIR': str(self.state), 'CCMORPH_LIB_DIR': str(self.state / 'lib')}
         # Native token profile (no routing) and a routed gateway with pinned windows.
         (self.state / 'tp.conf').write_text('type=token\ntoken=t\nmodel=sonnet\n')
@@ -134,6 +140,19 @@ class ModelSelection(unittest.TestCase):
             stub.write_text(body)
             stub.chmod(0o755)
         self.env.update(TERM='xterm', FAKE_FZF_PICK=pick)
+
+    def test_the_launch_gets_a_writable_tmpdir_inside_its_scratch(self):
+        """GH-1341: the launcher creates the adapter's ready file under $TMPDIR
+        (util/adapterstart.go) and ends the launch before spawning the adapter
+        when the fallback /tmp cannot be written, so a launch environment
+        without TMPDIR dies on a node whose /tmp is read-only. Every spawn in
+        this file passes the one env dict built in setUp, so this pins all of
+        them; the private directory lives inside this test's scratch."""
+        tmpdir = Path(self.env['TMPDIR'])
+        self.assertEqual(tmpdir, self.home / 'tmp',
+                         'the launch TMPDIR must be the private directory inside this test scratch')
+        self.assertTrue(tmpdir.is_dir() and os.access(tmpdir, os.W_OK),
+                        'the launch needs a TMPDIR it can actually write')
 
     def test_model_flag_space_form_reaches_claude_verbatim(self):
         row = self.launch('tp', '--model', 'opus')

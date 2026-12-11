@@ -113,6 +113,11 @@ class Launch:
         self.state.mkdir(parents=True)
         (home / 'bin').mkdir()
         (home / '.claude').mkdir()
+        # GH-1341: the launcher mints the adapter's ready file under $TMPDIR
+        # (util/adapterstart.go) and an unset one falls to /tmp, which is not
+        # writable on every CI node. The launch gets a private temp directory
+        # inside this test's scratch, as tests/launch_model_map_test.py does.
+        (home / 'tmp').mkdir()
         for name, body in (('claude', CLAUDE), ('curl', CURL)):
             (home / 'bin' / name).write_text(body)
             (home / 'bin' / name).chmod(0o755)
@@ -130,6 +135,7 @@ class Launch:
         # /usr/bin on every host this repo runs its suites on, and both are here.
         self.env = {'HOME': str(home), 'PATH': f'{home}/bin:/usr/bin:/bin',
                     'LANG': 'C.UTF-8', 'XDG_CONFIG_HOME': str(home / '.config'),
+                    'TMPDIR': str(home / 'tmp'),
                     'CCMORPH_STATE_DIR': str(self.state), 'CCMORPH_LIB_DIR': str(self.state / 'lib')}
         assert shutil.which('zsh', path=self.env['PATH']), f'no zsh on {self.env["PATH"]}'
         self.last = None
@@ -165,6 +171,21 @@ def launch(tmp_path):
     # reaches it while the launcher's number stays dead (#347). The stub records
     # what it started as; this kills that exact pid.
     fake_adapter.reap(made.state / 'libexec/ccmorph-core')
+
+
+def test_the_launch_gets_a_writable_tmpdir_inside_its_scratch(launch):
+    """GH-1341: the launcher mints the adapter's ready file under $TMPDIR
+    (util/adapterstart.go) and returns before the adapter starts when that
+    directory cannot be written. An unset TMPDIR falls to /tmp, and /tmp is
+    read-only on some CI nodes, so every launch here died on the fallback.
+    The fixture hands the launch a private temp directory inside this test's
+    scratch, the way tests/launch_model_map_test.py already does; every spawn
+    in this file passes the one env dict, so this pins all of them."""
+    tmpdir = Path(launch.env['TMPDIR'])
+    assert tmpdir == launch.home / 'tmp', \
+        'the launch TMPDIR must be the private directory inside this test scratch'
+    assert tmpdir.is_dir() and os.access(tmpdir, os.W_OK), \
+        'the launch needs a TMPDIR it can actually write'
 
 
 def test_empty_caps_in_the_canon_layer_still_gets_the_route_default(launch):
