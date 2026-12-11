@@ -251,12 +251,26 @@ func TestAGatewayRefusalBacksOffTheModelAndASubscriptionRefusalTheAccount(t *tes
 }
 
 func TestPreToolUseNeverBlocksWhenNoProfileCanTakeTheCall(t *testing.T) {
-	hookEnv(t, true) // "worker" is defined nowhere in this profile, so only the session profile may take it
+	t.Setenv("HOME", t.TempDir()) // the host's ~/.claude/agents never leaks into this fixture
+	root := hookEnv(t, true)
+	// "worker" is defined only inside this session's profile home — the one
+	// shape that is not portable — so only the session profile may take it,
+	// and its quota is spent while "there" sits idle.
+	if err := os.MkdirAll(filepath.Join(root, "profiles", "here", "agents"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(root, "profiles", "here", "agents", "worker.md"), []byte("---\nname: worker\n---\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
 	quotaSnapshot(t, map[string]float64{"here": 1, "there": 0.1})
 	var out bytes.Buffer
 	PreToolUse(strings.NewReader(`{"tool_name":"Agent","tool_use_id":"tu2","tool_input":{"prompt":"Fix the bug in parse()","subagent_type":"worker"}}`), &out)
 	if strings.Contains(out.String(), `"deny"`) {
 		t.Fatalf("an unplaceable call runs as asked, never denied: %s", out.String())
+	}
+	b, err := os.ReadFile(filepath.Join(routerDir(), "outcomes.jsonl"))
+	if err != nil || !strings.Contains(string(b), "tu2") || !strings.Contains(string(b), "no profile serves this agent's kind and tier") {
+		t.Fatalf("the session-only agent on an exhausted session is recorded unrouted, never handed to the idle profile: %s %v", b, err)
 	}
 }
 
@@ -669,6 +683,7 @@ func TestSessionProfileReadsEdgesUnderABracketedRoot(t *testing.T) {
 // a hook that passed ev.SessionID can tell them apart, and the pick is made
 // among the session's profiles, so the routing context names the one chosen.
 func TestPreToolUseFollowsTheSessionsOwnEdgeWord(t *testing.T) {
+	t.Setenv("HOME", t.TempDir()) // the host's ~/.claude/agents never leaks into this fixture
 	root := hookEnv(t, true)
 	edgeSession(t, root, "account", map[string]int{"there": 47670})
 	sessions := filepath.Join(root, "profiles", ".rc-bridge", "sessions")
@@ -678,9 +693,16 @@ func TestPreToolUseFollowsTheSessionsOwnEdgeWord(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(sessions, "s1"), []byte("route\n"), 0o600); err != nil {
 		t.Fatal(err)
 	}
+	// "worker" is defined only inside the config dir's profile home, so the call
+	// is decided among the session's profiles only — which makes the session
+	// answer observable.
+	if err := os.MkdirAll(filepath.Join(root, "profiles", "here", "agents"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(root, "profiles", "here", "agents", "worker.md"), []byte("---\nname: worker\n---\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
 	quotaSnapshot(t, map[string]float64{"here": 0.9, "there": 0.1})
-	// "worker" is defined nowhere in this fixture, so the call is decided among
-	// the session's profiles only, which makes the session answer observable.
 	var out bytes.Buffer
 	PreToolUse(strings.NewReader(`{"session_id":"s1","tool_name":"Agent","tool_use_id":"tu9","tool_input":{"prompt":"Fix the bug in parse()","subagent_type":"worker"}}`), &out)
 	if !strings.Contains(out.String(), `"updatedInput"`) || !strings.Contains(out.String(), "→ there · ") {
@@ -688,6 +710,12 @@ func TestPreToolUseFollowsTheSessionsOwnEdgeWord(t *testing.T) {
 	}
 	if strings.Contains(out.String(), "→ here") {
 		t.Fatalf("the shared word answered where the session's own word says otherwise: %s", out.String())
+	}
+	// The pick ran on the session's own native alias, not through the edge's
+	// proxy: a session-profile answer that only reached "there" globally would
+	// hand the pick to the edge instead, with no alias in the input.
+	if !strings.Contains(out.String(), `"model":"sonnet"`) || strings.Contains(out.String(), "through the edge") {
+		t.Fatalf("the session ran its session-only agent on its own alias: %s", out.String())
 	}
 }
 
