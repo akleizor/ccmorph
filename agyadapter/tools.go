@@ -137,75 +137,86 @@ func formatToolFooter(tag string, tools []toolDef, choice *toolChoice) string {
 
 // decideTurn is the one place the stop-reason / tool-parse rule lives. From
 // the final text, the tool tag, the allowed tool names and the stop
-// sequences it decides (prose, calls, stopReason, stopSeq): scanning left to
-// right, a valid tool call wins over any stop sequence at or after its open
-// tag (its payload may contain stop-sequence bytes as data); otherwise the
-// earliest stop sequence ends the reply and its literal is never part of the
-// prose; otherwise the reply ends at end_turn. Malformed or disallowed tags
-// stay verbatim prose, and both emission paths consume this decision — the
-// streaming turn for the tail it holds back, the non-streaming builder for
-// the whole turn — so the rule cannot drift apart between them.
-func decideTurn(text, tag string, allowed map[string]bool, stops []string) (string, []toolCall, string, string) {
-	if tag == "" || len(allowed) == 0 {
-		trimmed, matched := applyStopSequences(text, stops)
-		if matched != "" {
-			return trimmed, nil, "stop_sequence", matched
-		}
-		return text, nil, "end_turn", ""
-	}
-	openTag := "<" + tag + ">"
-	closeTag := "</" + tag + ">"
+// sequences — plus the emission state that only a caller can know, entered
+// here as inputs: tool calls already emitted mid-stream (emittedCalls) and a
+// stop sequence already matched mid-stream (emittedStop) — it decides
+// (prose, calls, stopReason, stopSeq): scanning left to right, a valid tool
+// call wins over any stop sequence at or after its open tag (its payload may
+// contain stop-sequence bytes as data); otherwise the earliest stop sequence
+// ends the reply and its literal is never part of the prose; otherwise the
+// reply ends at end_turn. Malformed or disallowed tags stay verbatim prose.
+// Both emission paths consume this decision unmodified — the streaming turn
+// for the tail it holds back, feeding its emitted state in as inputs, and
+// the non-streaming builder for the whole turn with neither state — so no
+// caller re-applies the precedence and the rule cannot drift apart.
+func decideTurn(text, tag string, allowed map[string]bool, stops []string, emittedCalls int, emittedStop string) (string, []toolCall, string, string) {
 	var (
 		prose   strings.Builder
 		calls   []toolCall
 		matched string
-		rest    = text
 	)
-	for {
-		tagIdx := strings.Index(rest, openTag)
-		trimmed, stop := applyStopSequences(rest, stops)
-		stopIdx := len(trimmed)
-		if stop != "" && (tagIdx < 0 || stopIdx < tagIdx) {
-			prose.WriteString(trimmed)
-			matched = stop
-			break
-		}
-		if tagIdx < 0 {
-			prose.WriteString(rest)
-			break
-		}
-		afterOpen := rest[tagIdx+len(openTag):]
-		end := strings.Index(afterOpen, closeTag)
-		if end < 0 {
-			// Unclosed tag: leave verbatim so nothing is silently lost,
-			// unless a stop sequence truncates inside it.
-			if stop != "" {
+	if tag == "" || len(allowed) == 0 {
+		trimmed, stop := applyStopSequences(text, stops)
+		prose.WriteString(trimmed)
+		matched = stop
+	} else {
+		openTag := "<" + tag + ">"
+		closeTag := "</" + tag + ">"
+		rest := text
+		for {
+			tagIdx := strings.Index(rest, openTag)
+			trimmed, stop := applyStopSequences(rest, stops)
+			stopIdx := len(trimmed)
+			if stop != "" && (tagIdx < 0 || stopIdx < tagIdx) {
+				prose.WriteString(trimmed)
+				matched = stop
+				break
+			}
+			if tagIdx < 0 {
+				prose.WriteString(rest)
+				break
+			}
+			afterOpen := rest[tagIdx+len(openTag):]
+			end := strings.Index(afterOpen, closeTag)
+			if end < 0 {
+				// Unclosed tag: leave verbatim so nothing is silently lost,
+				// unless a stop sequence truncates inside it.
+				if stop != "" {
+					prose.WriteString(rest[:stopIdx])
+					matched = stop
+				} else {
+					prose.WriteString(rest)
+				}
+				break
+			}
+			if call, ok := decodeToolCall(strings.TrimSpace(afterOpen[:end]), allowed); ok {
+				prose.WriteString(stripTrailingFenceOpen(rest[:tagIdx]))
+				calls = append(calls, call)
+				var stopAfter string
+				rest, stopAfter = afterToolCall(afterOpen[end+len(closeTag):], stops)
+				if stopAfter != "" {
+					matched = stopAfter
+					break
+				}
+				continue
+			}
+			// Not a valid call, so it is not a tool boundary that could outrank
+			// a stop sequence: one inside the tag text still ends the reply.
+			closeIdx := tagIdx + len(openTag) + end + len(closeTag)
+			if stop != "" && stopIdx < closeIdx {
 				prose.WriteString(rest[:stopIdx])
 				matched = stop
-			} else {
-				prose.WriteString(rest)
+				break
 			}
-			break
+			prose.WriteString(rest[:closeIdx])
+			rest = afterOpen[end+len(closeTag):]
 		}
-		if call, ok := decodeToolCall(strings.TrimSpace(afterOpen[:end]), allowed); ok {
-			prose.WriteString(stripTrailingFenceOpen(rest[:tagIdx]))
-			calls = append(calls, call)
-			rest = stripLeadingFenceClose(afterOpen[end+len(closeTag):])
-			continue
-		}
-		// Not a valid call, so it is not a tool boundary that could outrank
-		// a stop sequence: one inside the tag text still ends the reply.
-		closeIdx := tagIdx + len(openTag) + end + len(closeTag)
-		if stop != "" && stopIdx < closeIdx {
-			prose.WriteString(rest[:stopIdx])
-			matched = stop
-			break
-		}
-		prose.WriteString(rest[:closeIdx])
-		rest = afterOpen[end+len(closeTag):]
+	}
+	if matched == "" {
+		matched = emittedStop
 	}
 	switch {
-	case len(calls) > 0:
+	case len(calls) > 0 || emittedCalls > 0:
 		return prose.String(), calls, "tool_use", ""
 	case matched != "":
 		return prose.String(), nil, "stop_sequence", matched
@@ -214,12 +225,85 @@ func decideTurn(text, tag string, allowed map[string]bool, stops []string) (stri
 	}
 }
 
+// afterToolCall decides what follows an accepted tool call before the next
+// scan. The closing ``` line is envelope, consumed by stripLeadingFenceClose,
+// but that consumption must never hide a stop sequence: a stop literal like
+// "\n\nHuman:" can begin on the newline that ends the fence line, and once
+// those bytes are consumed the next scan misses it and the text after the
+// stop would reach the client. When a stop begins inside the consumed fence
+// bytes it wins here: the caller gets an empty remainder and the matched
+// sequence. Both emission paths route their post-call text through this one
+// boundary — decideTurn for a whole-turn scan, the streaming trailer for the
+// live tail — so the fence/stop boundary cannot drift between them.
+func afterToolCall(raw string, stops []string) (string, string) {
+	stripped := stripLeadingFenceClose(raw)
+	trimmed, stop := applyStopSequences(raw, stops)
+	if stop != "" && len(trimmed) < len(raw)-len(stripped) {
+		return "", stop
+	}
+	return stripped, ""
+}
+
+// unresolvedAfterCall reports whether post-call bytes could still change the
+// afterToolCall decision as more of the stream arrives: the closing fence
+// line may still be arriving (partial backticks, or no line-ending newline
+// yet), or a stop sequence that began inside the fence bytes may complete
+// across the boundary. Held trailer bytes re-enter afterToolCall with each
+// delta and resolve at end of turn.
+func unresolvedAfterCall(raw string, stops []string) bool {
+	if raw == "" {
+		return false
+	}
+	trimmed := strings.TrimLeft(raw, " \t\r\n")
+	if !strings.Contains(trimmed, "\n") {
+		if strings.HasPrefix("```", trimmed) {
+			return true
+		}
+		if strings.HasPrefix(trimmed, "```") && strings.TrimLeft(trimmed[3:], " \t") == "" {
+			return true
+		}
+	}
+	consumed := len(raw) - len(stripLeadingFenceClose(raw))
+	for _, st := range stops {
+		if st == "" {
+			continue
+		}
+		for p := 0; p < consumed && p < len(raw); p++ {
+			if strings.HasPrefix(st, raw[p:]) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// fenceLineHoldback returns how many trailing bytes of buf form an
+// unterminated line that could still be a ``` envelope line: a partial fence
+// prefix, or backticks followed by any text without a line break yet. Those
+// lines resolve as envelope (stripTrailingFenceOpen consumes them before a
+// tool tag) or as prose once the line ends; flushing one early can emit as
+// visible text the bytes both whole-turn paths consume as envelope when a
+// tool call follows, so streaming holds them. Zero means the last line
+// cannot become a fence line and may be flushed.
+func fenceLineHoldback(buf string) int {
+	ls := strings.LastIndexByte(buf, '\n')
+	line := buf[ls+1:]
+	trimmed := strings.TrimLeft(line, " \t")
+	if trimmed == "" {
+		return 0
+	}
+	if strings.HasPrefix("```", trimmed) || strings.HasPrefix(trimmed, "```") {
+		return len(line)
+	}
+	return 0
+}
+
 // parseToolResponse splits text into prose and any valid <tag>{...}</tag> tool
 // calls whose name is in allowed. Unrecognized or malformed tags stay in text.
 // It is the no-stop-sequences view of decideTurn; emission paths use decideTurn
 // directly so the stop rule lives in one place.
 func parseToolResponse(text, tag string, allowed map[string]bool) (string, []toolCall) {
-	prose, calls, _, _ := decideTurn(text, tag, allowed, nil)
+	prose, calls, _, _ := decideTurn(text, tag, allowed, nil, 0, "")
 	if len(calls) == 0 {
 		return text, nil
 	}

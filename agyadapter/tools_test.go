@@ -360,6 +360,61 @@ func TestStopRuleGoldenParityStreamingAndNonStreaming(t *testing.T) {
 				stopSeq:    "STOP",
 			},
 		},
+		{
+			// The stop "\n\nHuman:" begins on the newline that ends the
+			// closing ``` line, so stripping the fence line first hides
+			// the stop from the next scan. Regression: the trailing text
+			// must never reach the client on any path.
+			name:     "closing fence then stop straddling the fence newline",
+			tag:      tag,
+			response: "working\n" + closed(`{"name":"Read","input":{"path":"a.txt"}}`) + "\n```\n\nHuman: trailing",
+			stops:    []string{"\n\nHuman:"},
+			forbid:   []string{"Human:", "trailing", "```"},
+			want: golden{
+				text:       "working\n",
+				blocks:     []string{"text:working\n", `tool:Read:{"path":"a.txt"}`},
+				stopReason: "tool_use",
+			},
+		},
+		{
+			name:     "stop starts just after a consumed closing fence",
+			tag:      tag,
+			response: "working\n" + closed(`{"name":"Read","input":{"path":"a.txt"}}`) + "\n```\nSTOP tail",
+			stops:    []string{"STOP"},
+			forbid:   []string{"STOP", "tail", "```"},
+			want: golden{
+				text:       "working\n",
+				blocks:     []string{"text:working\n", `tool:Read:{"path":"a.txt"}`},
+				stopReason: "tool_use",
+			},
+		},
+		{
+			name:     "closing fence alone is consumed after the call",
+			tag:      tag,
+			response: "working\n" + closed(`{"name":"Read","input":{"path":"a.txt"}}`) + "\n```\n",
+			stops:    []string{"\n\nHuman:"},
+			forbid:   []string{"```"},
+			want: golden{
+				text:       "working\n",
+				blocks:     []string{"text:working\n", `tool:Read:{"path":"a.txt"}`},
+				stopReason: "tool_use",
+			},
+		},
+		{
+			// Backticks that can never become a closing fence line (text
+			// follows them without a line break) must not be held back:
+			// the next tool call still streams.
+			name:     "backtick noise between two calls is not a fence",
+			tag:      tag,
+			response: "a " + closed(`{"name":"Read","input":{}}`) + "```" + closed(`{"name":"Bash","input":{"cmd":"ls"}}`),
+			stops:    []string{"\n\nHuman:"},
+			forbid:   []string{"```"},
+			want: golden{
+				text:       "a ",
+				blocks:     []string{"text:a ", `tool:Read:{}`, `tool:Bash:{"cmd":"ls"}`},
+				stopReason: "tool_use",
+			},
+		},
 	}
 
 	// sseGolden rebuilds visible blocks from the SSE events a streamTurn wrote.

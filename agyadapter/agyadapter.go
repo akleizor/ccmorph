@@ -975,7 +975,7 @@ func anthropicMessageWithTools(id, model string, res Result, tag string, allowed
 			"signature": agyThoughtSignature,
 		})
 	}
-	prose, calls, stopReason, matched := decideTurn(res.Response, tag, allowed, stops)
+	prose, calls, stopReason, matched := decideTurn(res.Response, tag, allowed, stops, 0, "")
 	content := make([]map[string]any, 0, len(thoughtBlocks)+1+len(calls))
 	content = append(content, thoughtBlocks...)
 	var stopSeq any
@@ -1309,7 +1309,23 @@ func (s *streamTurn) advanceToolTrailer() {
 	if end < 0 {
 		return
 	}
-	after := stripLeadingFenceClose(buf[end+len(s.closeTag):])
+	raw := buf[end+len(s.closeTag):]
+	after, matched := afterToolCall(raw, s.stops)
+	if matched != "" {
+		s.toolBuf.Reset()
+		s.toolMode = toolModeProse
+		s.stopped = true
+		s.matchedStop = matched
+		return
+	}
+	if unresolvedAfterCall(raw, s.stops) {
+		// The closing fence line, or a stop sequence beginning inside it, is
+		// still arriving: hold the bytes here rather than flush a ```
+		// fragment or hand a stop-sequence prefix to the prose scan before
+		// the boundary resolves. They re-enter here with each delta and
+		// resolve in finishBlocks at end of turn.
+		return
+	}
 	s.toolBuf.Reset()
 	s.toolMode = toolModeProse
 	if after != "" {
@@ -1368,6 +1384,13 @@ func (s *streamTurn) delta(text string) {
 		return
 	}
 	hold := partialSuffixLen(buf, s.needles)
+	if s.openTag != "" {
+		// A ``` line still under construction may turn out to be tool-call
+		// envelope; never flush it before the line resolves.
+		if h := fenceLineHoldback(buf); h > hold {
+			hold = h
+		}
+	}
 	if flushLen := len(buf) - hold; flushLen > 0 {
 		s.emitText(buf[:flushLen])
 		s.pending.Reset()
@@ -1381,6 +1404,24 @@ func (s *streamTurn) finishBlocks(res Result) (stopReason string, stopSeq any) {
 	}
 	if s.openBlock == blockThinking || s.openBlock == blockTool {
 		s.closeBlock()
+	}
+
+	// Fence bytes held in trailer mode resolve at end of turn: either a stop
+	// sequence completes inside the fence line's consumed bytes, or the fence
+	// is consumed whole and whatever follows returns to the prose tail.
+	if s.toolMode == toolModeTrailer && !s.stopped {
+		buf := s.toolBuf.String()
+		s.toolBuf.Reset()
+		s.toolMode = toolModeProse
+		if end := strings.Index(buf, s.closeTag); end >= 0 {
+			after, heldStop := afterToolCall(buf[end+len(s.closeTag):], s.stops)
+			if heldStop != "" {
+				s.stopped = true
+				s.matchedStop = heldStop
+			} else if after != "" {
+				s.delta(after)
+			}
+		}
 	}
 
 	var rem string
@@ -1401,20 +1442,11 @@ func (s *streamTurn) finishBlocks(res Result) (stopReason string, stopSeq any) {
 	}
 
 	// The held-back tail goes through the same decideTurn rule the deltas
-	// applied live, so both emission paths share one stop-reason /
-	// tool-parse decision. The reason is then promoted for tool blocks
-	// already emitted mid-stream, and a stop sequence matched mid-stream
-	// stands in when the tail found none.
-	prose, calls, reason, matched := decideTurn(rem, s.tag, s.allowed, s.stops)
-	if matched == "" {
-		matched = s.matchedStop
-	}
-	if matched != "" {
-		reason = "stop_sequence"
-	}
-	if s.emittedTools > 0 || len(calls) > 0 {
-		reason = "tool_use"
-	}
+	// applied live. The stream's own state — tool blocks already emitted
+	// mid-stream and a stop sequence matched mid-stream — enters that rule as
+	// inputs, and the reason it returns is consumed unmodified: the finisher
+	// keeps no copy of the precedence.
+	prose, calls, reason, matched := decideTurn(rem, s.tag, s.allowed, s.stops, s.emittedTools, s.matchedStop)
 
 	switch {
 	case len(calls) > 0:
