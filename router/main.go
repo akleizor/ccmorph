@@ -18,7 +18,7 @@ import (
 	"github.com/akleizor/ccmorph/util"
 )
 
-const Usage = "ccmorph router [setup|on|off|set|enable|disable|status|dispatch|report]"
+const Usage = "ccmorph router [setup|on|off|set|enable|disable|status|dispatch|accept|report]"
 
 // stdinIsTerminal reports whether the brief's reader is a person's terminal.
 // A variable so a test can pin the terminal's answer without owning one.
