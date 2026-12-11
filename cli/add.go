@@ -13,6 +13,7 @@ import (
 	"regexp"
 	"strconv"
 	"strings"
+	"sync"
 	"syscall"
 	"time"
 	"unicode"
@@ -308,29 +309,105 @@ var emailRE = regexp.MustCompile(`"email": "([^"]*)"`)
 // a sign-in for the config dir it was pointed at.
 var claudeStatusRE = regexp.MustCompile(`"loggedIn":\s*(true|false)`)
 
-// handSignInSignals keeps SIGHUP, SIGTERM and SIGINT from killing this process
+// signInSignalGuard keeps SIGHUP, SIGTERM and SIGINT from killing this process
 // while a browser sign-in waits (GH-649, GH-837). Closing a terminal or
 // dropping SSH sends HUP and TERM to the whole foreground process group, and
 // Ctrl-C sends INT; a parent that dies mid-wait never reaches the rollback that
-// makes an interrupted sign-in clean up the way a cancelled one does. While the
-// returned release is pending, those signals go on to the sign-in child — the
-// child owns the wait and a terminal sends it the signals too — so the child
-// exits, the caller's failure path runs, and Ctrl-C cancels setup as the help
-// promises instead of leaving a half-made profile and its lock behind (GH-837).
-func handSignInSignals(child *os.Process) (release func()) {
-	sigs := make(chan os.Signal, 1)
-	signal.Notify(sigs, syscall.SIGHUP, syscall.SIGTERM, syscall.SIGINT)
+// makes an interrupted sign-in clean up the way a cancelled one does. The guard
+// is installed before the child is spawned, not after (GH-837, #1361): between
+// the spawn and the install the core still held the default disposition — kill —
+// and a cancel landing there died before Wait, release and rollback, leaving a
+// half-made profile home and its lock to block the name. Registered first, a
+// signal that arrives before attach is held and applied the moment the child
+// exists, and every path from before Start to after Wait ends as `login failed`
+// with the rollback run.
+type signInSignalGuard struct {
+	sigs      chan os.Signal
+	done      chan struct{} // closed when the forwarding goroutine exits
+	once      sync.Once     // release() joins exactly once
+	mu        sync.Mutex
+	child     *os.Process      // nil until attach names the child
+	pending   []syscall.Signal // signals held while child was nil
+	signalled bool             // any of the three has arrived
+}
+
+// startSignInSignalGuard registers the handler synchronously — the moment it
+// returns, SIGHUP, SIGTERM and SIGINT go to the channel instead of the default
+// disposition — and starts the one goroutine that forwards what arrives to the
+// child the guard holds, or banks it until attach names one.
+func startSignInSignalGuard() *signInSignalGuard {
+	g := &signInSignalGuard{
+		sigs: make(chan os.Signal, 4),
+		done: make(chan struct{}),
+	}
+	signal.Notify(g.sigs, syscall.SIGHUP, syscall.SIGTERM, syscall.SIGINT)
 	go func() {
-		for s := range sigs {
-			if sig, ok := s.(syscall.Signal); ok {
-				_ = child.Signal(sig) // the child may already be gone
+		defer close(g.done)
+		for s := range g.sigs {
+			sig, ok := s.(syscall.Signal)
+			if !ok {
+				continue
+			}
+			g.mu.Lock()
+			g.signalled = true
+			p := g.child
+			if p == nil {
+				g.pending = append(g.pending, sig)
+			}
+			g.mu.Unlock()
+			if p != nil {
+				_ = p.Signal(sig) // the child may already be gone
 			}
 		}
 	}()
-	return func() {
-		signal.Stop(sigs) // returns once no more signals can arrive
-		close(sigs)
+	return g
+}
+
+// attach names the child and hands it every signal the guard held before it
+// existed: the child owns the wait from here, and a terminal sends it the
+// signals too (GH-837). A nil child keeps the guard holding.
+func (g *signInSignalGuard) attach(child *os.Process) {
+	if child == nil {
+		return
 	}
+	g.mu.Lock()
+	g.child = child
+	held := g.pending
+	g.pending = nil
+	g.mu.Unlock()
+	for _, sig := range held {
+		_ = child.Signal(sig) // the child may already be gone
+	}
+}
+
+// interrupted reports whether one of the three arrived. release() joins the
+// forwarding goroutine, so asking after release sees everything that landed
+// before the handler came off.
+func (g *signInSignalGuard) interrupted() bool {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	return g.signalled
+}
+
+// release takes the handler off — signal.Stop returns once no more signals can
+// arrive — then closes and joins the drain, so every signal that landed while
+// it was registered has been counted before release returns. Idempotent: the
+// sign-in's defers and its early returns may each call it.
+func (g *signInSignalGuard) release() {
+	g.once.Do(func() {
+		signal.Stop(g.sigs) // returns once no more signals can arrive
+		close(g.sigs)
+		<-g.done
+	})
+}
+
+// handSignInSignals is the guard installed around an already-spawned child:
+// the shape GH-837 shipped, now a wrapper over the type that lets
+// subBrowserLogin register before login.Start instead of only after it.
+func handSignInSignals(child *os.Process) (release func()) {
+	g := startSignInSignalGuard()
+	g.attach(child)
+	return g.release
 }
 
 // subBrowserLogin runs Claude Code's browser sign-in against the profile's
@@ -338,17 +415,35 @@ func handSignInSignals(child *os.Process) (release func()) {
 // account profile through it; the readback is what names the profile.
 func (l *launcher) subBrowserLogin(name string) (string, bool) {
 	dir := filepath.Join(l.profileDirs, name)
+	// The banner invites Ctrl-C, so the guard must already hold the signal
+	// when it prints, and hold it when login.Start spawns the child: an
+	// install after the spawn (the GH-837 shape, #1361) left the window where
+	// the kill still landed, taking neither the child nor the rollback with it.
+	guard := startSignInSignalGuard()
+	defer guard.release()
 	fmt.Println(l.dim + "Opening your browser to sign in — Ctrl-C to cancel." + l.reset)
-	login := l.claudeAuth(dir, "login")
-	login.Stdin, login.Stdout, login.Stderr = os.Stdin, os.Stdout, os.Stderr
-	if login.Start() != nil {
+	if guard.interrupted() {
+		// Cancelled before a browser could open: no child to spawn, the
+		// cancel path still runs.
+		guard.release()
 		l.err("login failed")
 		return "", false
 	}
-	release := handSignInSignals(login.Process)
+	login := l.claudeAuth(dir, "login")
+	login.Stdin, login.Stdout, login.Stderr = os.Stdin, os.Stdout, os.Stderr
+	if login.Start() != nil {
+		guard.release()
+		l.err("login failed")
+		return "", false
+	}
+	// A signal between Start and this line was held; attach forwards it now.
+	guard.attach(login.Process)
 	err := login.Wait()
-	release()
-	if err != nil {
+	guard.release()
+	if err != nil || guard.interrupted() {
+		// interrupted() as well as err: a cancel that landed while the child
+		// exited reads as a cancelled sign-in, not a signed-in one, and the
+		// readback below must not run on it.
 		l.err("login failed")
 		return "", false
 	}
