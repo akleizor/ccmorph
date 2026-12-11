@@ -50,38 +50,75 @@ func Serve(args []string) int {
 	defer stop()
 	baseCtx, cancelAll := context.WithCancel(sigCtx)
 	defer cancelAll()
-	var handlers sync.WaitGroup
+	// conns counts net/http's own conn goroutines, which nothing else lets a
+	// Serve caller join. The hook below is net/http's own observable
+	// join point: StateNew fires on the goroutine running srv.Serve, before
+	// the conn goroutine starts, and StateClosed/StateHijacked fire as the
+	// conn goroutine's last act, after its handler returned (which for a
+	// turn is after the child process group's TERM→KILL escalation confirmed
+	// it gone, #1242) and after all socket and bookkeeping teardown. The
+	// joins below therefore return only when no conn goroutine can touch the
+	// server, the handler or a turn again. Every Serve caller ends in os.Exit
+	// right after this return, and the race detector treats that exit as
+	// writing all live memory: exiting with a conn goroutine still unwinding
+	// — or joining one whose Add ran unsynchronized on the conn goroutine
+	// itself, the pair a handler-level WaitGroup wrapper creates — is a
+	// reported data race at exit and ends the -race child of
+	// TestServeShutdownKillsTermIgnoringTurnGroup with status 66 (#1327).
+	var conns sync.WaitGroup
+	// bg joins Serve's own background goroutines (the ACP prewarm worker and the
+	// signal closer): prewarm may hold an in-flight ACP process group (#1242),
+	// and the signal closer's srv.Close sweep touches the server's conn state, so
+	// both must finish before Serve returns into os.Exit.
+	var bg sync.WaitGroup
 	s := &Server{Agy: *agy, Key: key, WorkDir: workDir}
 	defer s.Close()
 	// Prewarm one ACP worker in the background so the first turn skips agy's
-	// language-server cold boot; tracking it in handlers guarantees SIGTERM
-	// reaps its process group before Serve returns.
-	handlers.Add(1)
+	// language-server cold boot; joining it in bg guarantees SIGTERM reaps its
+	// process group before Serve returns.
+	bg.Add(1)
 	go func() {
-		defer handlers.Done()
+		defer bg.Done()
 		s.Prewarm(baseCtx)
 	}()
-	inner := s.Handler()
 	srv := &http.Server{
 		BaseContext: func(net.Listener) context.Context { return baseCtx },
-		Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			handlers.Add(1)
-			defer handlers.Done()
-			inner.ServeHTTP(w, r)
-		}),
+		ConnState: func(_ net.Conn, state http.ConnState) {
+			switch state {
+			case http.StateNew:
+				conns.Add(1)
+			case http.StateClosed, http.StateHijacked:
+				conns.Done()
+			}
+		},
+		Handler: s.Handler(),
 	}
+	bg.Add(1)
 	go func() {
+		defer bg.Done()
 		<-baseCtx.Done()
 		// Signal cancels every active handler's context and stops accepting
 		// new connections. Each handler owns its child process group's bounded
-		// TERM→KILL escalation, so handlers.Wait() below guarantees no turn
-		// outlives this process.
+		// TERM→KILL escalation, and its conn goroutine only reaches the
+		// StateClosed hook above after that handler returned, so the joins
+		// below guarantee no turn outlives this process.
 		_ = srv.Close()
 	}()
-	if err := srv.Serve(ln); err != nil && err != http.ErrServerClosed {
+	err = srv.Serve(ln)
+	failed := err != nil && err != http.ErrServerClosed
+	if failed {
+		// The listener died on its own. Returning now would orphan a running
+		// turn (#1242) and exit against the conn teardown the joins below are
+		// for, so cancel the turns and force the conns shut first; the exit
+		// code and report stay the same.
+		cancelAll()
+		_ = srv.Close()
+	}
+	conns.Wait()
+	bg.Wait()
+	if failed {
 		fmt.Fprintln(os.Stderr, "agy-serve:", err)
 		return 1
 	}
-	handlers.Wait()
 	return 0
 }
