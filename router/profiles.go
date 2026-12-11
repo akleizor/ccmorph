@@ -210,6 +210,20 @@ func defaultSpawnRefresh() {
 	_ = cmd.Start()
 }
 
+// refreshLocked reports whether another process currently holds refresh.lock,
+// without creating the lockfile on read-only status/report calls.
+func refreshLocked() bool {
+	f, err := os.OpenFile(filepath.Join(routerDir(), "refresh.lock"), os.O_RDWR, 0o600)
+	if err != nil {
+		return false
+	}
+	defer f.Close()
+	if err := syscall.Flock(int(f.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); err != nil {
+		return true
+	}
+	return false
+}
+
 // maybeTriggerBackgroundRefresh starts at most one detached refresh when any
 // target is stale and no refresh attempt ran within quotaTTL.
 func maybeTriggerBackgroundRefresh(targets []string, readAts map[string]float64, lastAttempt, now float64) {
@@ -223,14 +237,9 @@ func maybeTriggerBackgroundRefresh(targets []string, readAts map[string]float64,
 			break
 		}
 	}
-	if !stale {
+	if !stale || refreshLocked() {
 		return
 	}
-	f, ok := tryRefreshLock()
-	if !ok {
-		return
-	}
-	_ = f.Close()
 	spawnRefresh()
 }
 
@@ -292,9 +301,10 @@ func readQuotaFor(c Config, reg map[string]PoolRecord, names []string, refresh, 
 			readAts[e.Profile] = ts
 		}
 	}
+	lastAttempt := max(snap.LastAttemptAt, snap.ReadAt)
 	if cachedOnly {
 		if allowBgRefresh {
-			maybeTriggerBackgroundRefresh(sweepTargets(c, reg, names, false), readAts, snap.LastAttemptAt, now)
+			maybeTriggerBackgroundRefresh(sweepTargets(c, reg, names, false), readAts, lastAttempt, now)
 		}
 		return existing, readAts, reg
 	}
@@ -303,7 +313,7 @@ func readQuotaFor(c Config, reg map[string]PoolRecord, names []string, refresh, 
 	}
 	targets := sweepTargets(c, reg, names, refresh)
 	needsSweep := refresh || (!have && len(targets) > 0)
-	if !needsSweep {
+	if !needsSweep && isStale(lastAttempt, now) {
 		for _, n := range targets {
 			if isStale(readAts[n], now) {
 				needsSweep = true

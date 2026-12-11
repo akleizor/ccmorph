@@ -2089,11 +2089,12 @@ STATUS_PREVIEW_CASES = [
 def _profile_rows(lines):
     rows = {}
     for i, line in enumerate(lines):
-        # The table pads the name and class columns to 12 characters each; a
-        # legend sentence that happens to contain a class word does not.
-        if not line.startswith('  ') or len(line) < 27:
+        # The table pads the name column to 14 characters (2+14 for top-level,
+        # 4+12 for split pools) and class to 12 characters; a legend sentence
+        # that happens to contain a class word does not align at column 17.
+        if not line.startswith('  ') or len(line) < 29:
             continue
-        name, cls = line[2:14].strip(), line[15:27].strip()
+        name, cls = line[2:16].strip(), line[17:29].strip()
         if name and cls in ('free', 'subscription', 'budget', 'api'):
             rows[name] = i
     return rows
