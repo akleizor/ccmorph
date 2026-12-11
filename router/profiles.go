@@ -200,13 +200,222 @@ func windows(e quota.Entry, now float64) []Window {
 	return out
 }
 
+type quotaPool struct {
+	slug   string
+	models []string
+	raw    []quota.Window
+}
+
+// sanitizeSlugWord strips everything outside ASCII [a-z0-9].
+func sanitizeSlugWord(s string) string {
+	var b strings.Builder
+	for _, r := range strings.ToLower(s) {
+		if (r >= 'a' && r <= 'z') || (r >= '0' && r <= '9') {
+			b.WriteRune(r)
+		}
+	}
+	return b.String()
+}
+
+// poolSlug derives a short stable pool slug (e.g. "7d Gemini Models" -> "gemini",
+// "7d Claude and GPT models" -> "claude") plus a longer fallback slug for
+// disambiguating pools that share their leading word.
+func poolSlug(label string, models []string) (short, full string) {
+	parts := strings.Fields(label)
+	if len(parts) > 1 && windowLength[parts[0][:min(2, len(parts[0]))]] > 0 {
+		parts = parts[1:]
+	}
+	var words []string
+	for _, p := range parts {
+		if w := sanitizeSlugWord(p); w != "" {
+			words = append(words, w)
+		}
+	}
+	if len(words) > 0 {
+		return words[0], strings.Join(words, "-")
+	}
+	if len(models) > 0 {
+		first, _, _ := strings.Cut(models[0], "-")
+		if w := sanitizeSlugWord(first); w != "" {
+			return w, w
+		}
+	}
+	return "pool", "pool"
+}
+
+// splitPoolName splits a router profile identity ("agy:gemini") into its
+// underlying ccmorph conf name ("agy") and pool slug ("gemini"). For a plain
+// profile ("codex"), base is name, pool is "", and isPool is false.
+func splitPoolName(name string) (base, pool string, isPool bool) {
+	base, pool, isPool = strings.Cut(name, ":")
+	return base, pool, isPool && base != "" && pool != ""
+}
+
+// quotaPools splits a provider profile whose non-display-only quota windows
+// partition its models into 2+ disjoint pools (e.g. agy's "Gemini Models" and
+// "Claude and GPT models") with no profile-wide window. Returns nil for single-
+// pool profiles (Claude subscriptions, Codex, budgets, APIs) so they stay whole.
+func quotaPools(e quota.Entry) []quotaPool {
+	type group struct {
+		models []string
+		raw    []quota.Window
+		label  string
+	}
+	byKey := map[string]*group{}
+	var keys []string
+	for _, w := range e.Windows {
+		if w.DisplayOnly {
+			continue
+		}
+		if len(w.Models) == 0 {
+			return nil // profile-wide window: one shared pool, never split
+		}
+		var ms []string
+		for _, raw := range w.Models {
+			m := modelid.TrimWindowMarker(raw)
+			if m != "" && !slices.Contains(ms, m) {
+				ms = append(ms, m)
+			}
+		}
+		if len(ms) == 0 {
+			return nil
+		}
+		sort.Strings(ms)
+		key := strings.Join(ms, "\x00")
+		g, ok := byKey[key]
+		if !ok {
+			g = &group{models: ms, label: w.Label}
+			byKey[key] = g
+			keys = append(keys, key)
+		} else if g.label == "" && w.Label != "" {
+			g.label = w.Label
+		}
+		g.raw = append(g.raw, w)
+	}
+	if len(keys) < 2 {
+		return nil
+	}
+	// Require pairwise disjoint pools so each model belongs unambiguously to one.
+	seenModel := map[string]bool{}
+	for _, k := range keys {
+		for _, m := range byKey[k].models {
+			if seenModel[m] {
+				return nil
+			}
+			seenModel[m] = true
+		}
+	}
+	shorts := make([]string, len(keys))
+	fulls := make([]string, len(keys))
+	shortCount := map[string]int{}
+	for i, k := range keys {
+		g := byKey[k]
+		shorts[i], fulls[i] = poolSlug(g.label, g.models)
+		shortCount[shorts[i]]++
+	}
+	seenSlug := map[string]bool{}
+	pools := make([]quotaPool, 0, len(keys))
+	for i, k := range keys {
+		g := byKey[k]
+		slug := shorts[i]
+		if shortCount[slug] > 1 {
+			slug = fulls[i]
+		}
+		if seenSlug[slug] {
+			return nil // ambiguous pool labels: keep single profile rather than inventing numbered names
+		}
+		seenSlug[slug] = true
+		pools = append(pools, quotaPool{slug: slug, models: g.models, raw: g.raw})
+	}
+	sort.Slice(pools, func(i, j int) bool { return pools[i].slug < pools[j].slug })
+	return pools
+}
+
+// cachedPoolIDs returns the split pool IDs ("<base>:<slug>") known from the
+// cached quota snapshot for base, without ever triggering a network fetch.
+func cachedPoolIDs(base string) []string {
+	readings := readQuota([]string{base}, false, true)
+	pools := quotaPools(readings[base])
+	if len(pools) < 2 {
+		return nil
+	}
+	out := make([]string, 0, len(pools))
+	for _, p := range pools {
+		out = append(out, base+":"+p.slug)
+	}
+	return out
+}
+
+// knownRouterProfile reports whether name is either a real ccmorph .conf
+// profile or a split pool profile ("<base>:<pool>") known for a real profile.
+func knownRouterProfile(name string) bool {
+	names := profileNames()
+	if slices.Contains(names, name) {
+		return true
+	}
+	base, _, isPool := splitPoolName(name)
+	if !isPool || !slices.Contains(names, base) {
+		return false
+	}
+	if slices.Contains(cachedPoolIDs(base), name) {
+		return true
+	}
+	if c, err := LoadConfig(); err == nil {
+		if _, exists := c.Profiles[name]; exists {
+			return true
+		}
+	}
+	return false
+}
+
+// siblingPools returns the other pool profile IDs sharing the same base conf as
+// name (e.g. for "agy:gemini", returns ["agy:claude"]).
+func siblingPools(name string) []string {
+	base, _, isPool := splitPoolName(name)
+	if !isPool {
+		return nil
+	}
+	var out []string
+	for _, id := range cachedPoolIDs(base) {
+		if id != name {
+			out = append(out, id)
+		}
+	}
+	return out
+}
+
+// modelRoutable reports whether model m passes disabled, advisor, and backoff
+// checks for a profile (plus an optional split pool override).
+func modelRoutable(c Config, base, ov ProfileConfig, conf, poolID, m string, now float64) bool {
+	if slices.Contains(c.DisabledModels, m) ||
+		slices.Contains(base.DisabledModels, m) ||
+		slices.Contains(ov.DisabledModels, m) ||
+		advisor(m, c.AdvisorOnly) ||
+		unavailableUntil(conf+"/"+m) > now {
+		return false
+	}
+	if poolID != "" && poolID != conf && unavailableUntil(poolID+"/"+m) > now {
+		return false
+	}
+	return true
+}
+
 // Profiles is every ccmorph profile as the router sees it, with the notes a
-// missing reading left.
+// missing reading left. A multi-pool provider whose quota windows partition its
+// models into disjoint pools (such as agy's Gemini and Claude pools) is exposed
+// as separate router profiles ("<profile>:<pool>") sharing the underlying conf.
 func Profiles(c Config, refresh, cachedOnly bool, only []string) ([]Profile, []string) {
 	names := profileNames()
 	readings := readQuota(names, refresh, cachedOnly) // the stored snapshot always covers every profile
 	if only != nil {
-		names = slices.DeleteFunc(names, func(n string) bool { return !slices.Contains(only, n) })
+		baseOnly := make([]string, 0, len(only))
+		for _, want := range only {
+			base, _, _ := splitPoolName(want)
+			if !slices.Contains(baseOnly, base) {
+				baseOnly = append(baseOnly, base)
+			}
+		}
+		names = slices.DeleteFunc(names, func(n string) bool { return !slices.Contains(baseOnly, n) })
 	}
 	now := nowSec()
 	var out []Profile
@@ -217,18 +426,55 @@ func Profiles(c Config, refresh, cachedOnly bool, only []string) ([]Profile, []s
 			notes = append(notes, profileRefusalNotice(n, err))
 			continue
 		}
-		pc := c.Profiles[n]
-		p := Profile{Name: n, Class: s.class, Reserved: pc.Reserved, Enabled: !pc.Disabled,
-			UnavailableUntil: unavailableUntil(n)}
-		if pc.Class != "" {
-			p.Class = pc.Class
+		base := c.Profiles[n]
+		baseClass := s.class
+		if base.Class != "" {
+			baseClass = base.Class
 		}
-		candidates := slices.Clone(s.models)
-		if e, ok := readings[n]; ok && (p.Class == "subscription" || p.Class == "budget") {
-			p.Windows = windows(e, now)
+		e, hasReading := readings[n]
+		if hasReading && (baseClass == "subscription" || baseClass == "budget") {
 			if e.Error != "" {
 				notes = append(notes, n+": "+e.Error)
 			}
+			if pools := quotaPools(e); len(pools) >= 2 {
+				baseUnavail := unavailableUntil(n)
+				for _, pool := range pools {
+					poolID := n + ":" + pool.slug
+					if only != nil && !slices.Contains(only, n) && !slices.Contains(only, poolID) {
+						continue
+					}
+					ov := c.Profiles[poolID]
+					cls := baseClass
+					if ov.Class != "" {
+						cls = ov.Class
+					}
+					p := Profile{
+						Name:             poolID,
+						Conf:             n,
+						Class:            cls,
+						Reserved:         base.Reserved || ov.Reserved,
+						Enabled:          !base.Disabled && !ov.Disabled,
+						UnavailableUntil: max(baseUnavail, unavailableUntil(poolID)),
+						Windows:          windows(quota.Entry{Windows: pool.raw}, now),
+					}
+					for _, m := range pool.models {
+						if !ctxwindow.IsExcluded(s.fields, m) && modelRoutable(c, base, ov, n, poolID, m, now) {
+							p.Models = append(p.Models, m)
+						}
+					}
+					out = append(out, p)
+				}
+				continue
+			}
+		}
+		if only != nil && !slices.Contains(only, n) {
+			continue
+		}
+		p := Profile{Name: n, Class: baseClass, Reserved: base.Reserved, Enabled: !base.Disabled,
+			UnavailableUntil: unavailableUntil(n)}
+		candidates := slices.Clone(s.models)
+		if hasReading && (p.Class == "subscription" || p.Class == "budget") {
+			p.Windows = windows(e, now)
 			// A provider route's quota pools (e.g. agy) list every model the plan
 			// serves even before a probe runs or when only one family is pinned in
 			// env.*; include those non-excluded models so the router can use pools
@@ -250,8 +496,7 @@ func Profiles(c Config, refresh, cachedOnly bool, only []string) ([]Profile, []s
 			}
 		}
 		for _, m := range candidates {
-			if !slices.Contains(c.DisabledModels, m) && !slices.Contains(pc.DisabledModels, m) &&
-				!advisor(m, c.AdvisorOnly) && unavailableUntil(n+"/"+m) <= now {
+			if modelRoutable(c, base, ProfileConfig{}, n, "", m, now) {
 				p.Models = append(p.Models, m)
 			}
 		}

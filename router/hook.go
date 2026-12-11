@@ -168,7 +168,7 @@ func PreToolUse(in io.Reader, w io.Writer) {
 		}
 		input["effort"] = d.Pick.Effort
 		hookOut(w, map[string]any{"hookSpecificOutput": map[string]any{"hookEventName": "PreToolUse", "updatedInput": input,
-			"additionalContext": fmt.Sprintf("router: %s/%s → %s · %s · effort %s%s.", d.Task.Kind, d.Task.Tier, d.Pick.Profile, d.Pick.Model, d.Pick.Effort, via)}})
+			"additionalContext": fmt.Sprintf("router: %s/%s → %s · %s · effort %s%s.", d.Task.Kind, d.Task.Tier, d.Pick.RouterProfile(), d.Pick.Model, d.Pick.Effort, via)}})
 	}
 	// An edge session's proxy serves any profile it holds: the pick runs as this
 	// session's own subagent, its requests sent to the picked profile. The Agent
@@ -196,7 +196,7 @@ func PreToolUse(in io.Reader, w io.Writer) {
 		}
 	}
 	if alias == "" { // never deny the call to force a delegate
-		unrouted("pick is on profile " + d.Pick.Profile)
+		unrouted("pick is on profile " + d.Pick.RouterProfile())
 		return
 	}
 	route(alias, Row{"tool_use_id": ev.ToolUseID, "native": true}, "")

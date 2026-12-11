@@ -49,13 +49,25 @@ type Window struct {
 }
 
 type Profile struct {
-	Name             string
+	Name string
+	// Conf is the underlying ccmorph .conf profile name when a multi-pool
+	// provider is split into separate router profiles (e.g. Name "agy:gemini",
+	// Conf "agy"). Empty means Name itself is the .conf profile.
+	Conf             string
 	Class            string // free, subscription, budget, api
 	Models           []string
 	Windows          []Window
 	Reserved         bool
 	Enabled          bool
 	UnavailableUntil float64
+}
+
+// ConfName returns the underlying ccmorph .conf profile name.
+func (p Profile) ConfName() string {
+	if p.Conf != "" {
+		return p.Conf
+	}
+	return p.Name
 }
 
 // Label is what the router knows of one served model.
@@ -68,7 +80,11 @@ type Label struct {
 }
 
 type Option struct {
-	Profile      string  `json:"profile"`
+	Profile string `json:"profile"`
+	// Pool is the split router profile identity (e.g. "agy:gemini") when a
+	// multi-pool provider's quota pools are routed as separate profiles.
+	// Profile always stays the underlying executable ccmorph profile ("agy").
+	Pool         string  `json:"pool,omitempty"`
 	Model        string  `json:"model"`
 	Effort       string  `json:"effort"`
 	Class        string  `json:"class"`
@@ -88,6 +104,15 @@ type Option struct {
 	ExpectedCost float64 `json:"expected_cost,omitempty"`
 	Observations float64 `json:"observations,omitempty"`
 	rankScore    float64
+}
+
+// RouterProfile returns the router-facing profile identity: Pool when split
+// from a multi-pool provider, otherwise Profile.
+func (o Option) RouterProfile() string {
+	if o.Pool != "" {
+		return o.Pool
+	}
+	return o.Profile
 }
 
 // Pin is what the caller or config fixed: a profile, a model, an allowed set
@@ -195,7 +220,7 @@ func Options(t Task, profiles []Profile, labels func(profile, model string) (Lab
 			dropped = append(dropped, p.Name+": unavailable")
 			continue
 		}
-		if pin.Profile != "" && p.Name != pin.Profile {
+		if pin.Profile != "" && p.Name != pin.Profile && p.ConfName() != pin.Profile {
 			continue
 		}
 		type pick struct{ model, family string }
@@ -271,7 +296,11 @@ func Options(t Task, profiles []Profile, labels func(profile, model string) (Lab
 			if price == 0 || math.IsNaN(price) {
 				price = math.Inf(1)
 			}
-			out = append(out, Option{Profile: p.Name, Model: m, Effort: Efforts[t.Tier], Class: p.Class,
+			pool := ""
+			if p.Conf != "" && p.Name != p.Conf {
+				pool = p.Name
+			}
+			out = append(out, Option{Profile: p.ConfName(), Pool: pool, Model: m, Effort: Efforts[t.Tier], Class: p.Class,
 				Family: f, Tier: t.Tier, Slack: Slack(p, now, m), Rank: rank,
 				QuotaUnknown: len(p.Windows) == 0, Price: price})
 		}
@@ -339,7 +368,7 @@ func Choose(opts []Option, order []string) []Option {
 					return sign(d)
 				}
 			}
-			return strings.Compare(a.Profile+"\x00"+a.Model, b.Profile+"\x00"+b.Model)
+			return strings.Compare(a.RouterProfile()+"\x00"+a.Model, b.RouterProfile()+"\x00"+b.Model)
 		}
 		for _, d := range []float64{
 			float64(classRank(a) - classRank(b)),
@@ -353,7 +382,7 @@ func Choose(opts []Option, order []string) []Option {
 				return sign(d)
 			}
 		}
-		return strings.Compare(a.Profile+"\x00"+a.Model, b.Profile+"\x00"+b.Model)
+		return strings.Compare(a.RouterProfile()+"\x00"+a.Model, b.RouterProfile()+"\x00"+b.Model)
 	})
 	return out
 }

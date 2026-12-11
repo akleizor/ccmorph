@@ -116,7 +116,7 @@ func Main(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 			return refuse(stderr, args[1])
 		}
 		name := args[0]
-		if !slices.Contains(profileNames(), name) {
+		if !knownRouterProfile(name) {
 			fmt.Fprintf(stderr, "ccmorph: router: unknown profile '%s'\n", name)
 			return 1
 		}
@@ -279,7 +279,7 @@ func statusDecision(w io.Writer, c Config, ps []Profile, now float64) {
 	if err == nil {
 		scoreOptions(c, opts, task, stats)
 		if shortlist := Choose(opts, c.Order); len(shortlist) > 0 {
-			pick = shortlist[0].Profile
+			pick = shortlist[0].RouterProfile()
 		}
 	}
 	word := "first pick now"
@@ -454,7 +454,7 @@ func task(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 
 func show(w io.Writer, d Decision, explain bool) {
 	if p := d.Pick; p != nil {
-		fmt.Fprintf(w, "→ %s · %s · effort %s\n  %s / %s · %s · slack %.1f points\n", p.Profile, p.Model, p.Effort, d.Task.Kind, d.Task.Tier, p.Class, p.Slack)
+		fmt.Fprintf(w, "→ %s · %s · effort %s\n  %s / %s · %s · slack %.1f points\n", p.RouterProfile(), p.Model, p.Effort, d.Task.Kind, d.Task.Tier, p.Class, p.Slack)
 	} else {
 		fmt.Fprintln(w, "no available profile serves this task's family and tier")
 	}
@@ -467,7 +467,7 @@ func show(w io.Writer, d Decision, explain bool) {
 			if o.ExpectedCost > 0 {
 				extra = fmt.Sprintf(" · pass %.0f%% · $%.3f/pass", 100*o.PassRate, o.ExpectedCost)
 			}
-			fmt.Fprintf(w, "  %s · %s · slack %.1f · rank %d%s\n", o.Profile, o.Model, o.Slack, o.Rank, extra)
+			fmt.Fprintf(w, "  %s · %s · slack %.1f · rank %d%s\n", o.RouterProfile(), o.Model, o.Slack, o.Rank, extra)
 		}
 		for _, r := range d.Dropped[:min(12, len(d.Dropped))] {
 			fmt.Fprintln(w, "  dropped: "+r)

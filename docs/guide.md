@@ -940,6 +940,11 @@ ccmorph router accept <route-id> pass --by "tests passed"
   `router accept`.
 - Turn routing off anytime with `ccmorph router off`, or toggle one profile
   with `ccmorph router enable <profile>` / `ccmorph router disable <profile>`.
+- Providers whose quota splits into disjoint pools (for example `agy`'s
+  `agy:claude` and `agy:gemini` pools) appear as separate router profiles: each
+  pool tracks its own pace and backoff and can be enabled, disabled, reserved,
+  or pinned (`--profile agy:gemini`) independently while still running through
+  the underlying profile.
 
 All router configuration lives in `~/.config/ccmorph/router.json` (mode `0600`).
 Advanced users running a custom typed-decision HTTP service can set `"decider"`

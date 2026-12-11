@@ -105,7 +105,7 @@ func routerSet(args []string, stdout, stderr io.Writer) int {
 		return 2
 	}
 	names := profileNames()
-	if profileName != "" && !slices.Contains(names, profileName) {
+	if profileName != "" && !knownRouterProfile(profileName) {
 		fmt.Fprintf(stderr, "ccmorph: router: unknown profile '%s'\n", profileName)
 		return 1
 	}
@@ -202,49 +202,59 @@ func routerSetup(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 	}
 
 	var apiProfiles []string
-	fmt.Fprintf(stdout, "Found %d profile(s):\n", len(names))
+	type setupItem struct {
+		name, role, class string
+		fields            map[string]string
+	}
+	var items []setupItem
+	ps, _ := Profiles(c, false, true, nil)
+	byConf := map[string][]Profile{}
+	for _, p := range ps {
+		byConf[p.ConfName()] = append(byConf[p.ConfName()], p)
+	}
 	for _, name := range names {
 		s, err := readServed(name)
 		if err != nil {
 			fmt.Fprintln(stdout, "  "+profileRefusalNotice(name, err))
 			continue
 		}
-		pc := c.Profiles[name]
-		curClass := s.class
-		if pc.Class != "" {
-			curClass = pc.Class
-		}
-		role := curClass
-		if pc.Reserved {
-			role += ", reserved"
-		} else if pc.Disabled {
-			role += ", disabled"
-		}
 		if _, cerr := classifierTargetFromFields(name, "", s.fields, false); cerr == nil {
 			apiProfiles = append(apiProfiles, name)
 		}
+		for _, p := range byConf[name] {
+			role := p.Class
+			if p.Reserved {
+				role += ", reserved"
+			} else if !p.Enabled {
+				role += ", disabled"
+			}
+			items = append(items, setupItem{name: p.Name, role: role, class: p.Class, fields: s.fields})
+		}
+	}
+	fmt.Fprintf(stdout, "Found %d profile(s):\n", len(items))
+	for _, it := range items {
 		if !interactive {
-			fmt.Fprintf(stdout, "  %-12s %s\n", name, role)
+			fmt.Fprintf(stdout, "  %-12s %s\n", it.name, it.role)
 			continue
 		}
 		hint := ""
-		if s.fields["type"] == "apikey" && strings.TrimSpace(s.fields["base_url"]) != "" && curClass == "api" {
+		if it.fields["type"] == "apikey" && strings.TrimSpace(it.fields["base_url"]) != "" && it.class == "api" {
 			hint = " (type 'free' if this gateway costs nothing)"
 		}
-		ans := strings.ToLower(ask(fmt.Sprintf("  %s [%s]%s — Enter to keep, or free/subscription/budget/api/reserved/disable: ", name, role, hint)))
+		ans := strings.ToLower(ask(fmt.Sprintf("  %s [%s]%s — Enter to keep, or free/subscription/budget/api/reserved/disable: ", it.name, it.role, hint)))
 		var saveErr error
 		switch ans {
 		case "":
 		case "reserved":
 			res := true
-			saveErr = SetProfileSettings(name, nil, &res)
+			saveErr = SetProfileSettings(it.name, nil, &res)
 		case "disable":
-			saveErr = SetProfileEnabled(name, false)
+			saveErr = SetProfileEnabled(it.name, false)
 		case "free", "subscription", "budget", "api":
 			cls := ans
-			saveErr = SetProfileSettings(name, &cls, nil)
+			saveErr = SetProfileSettings(it.name, &cls, nil)
 		default:
-			fmt.Fprintf(stdout, "  keeping %s as %s\n", name, role)
+			fmt.Fprintf(stdout, "  keeping %s as %s\n", it.name, it.role)
 		}
 		if saveErr != nil {
 			fmt.Fprintln(stderr, "ccmorph: router:", saveErr)
