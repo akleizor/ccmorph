@@ -31,10 +31,10 @@ func valueRows(value string, columns int) int {
 	return (max(cells(value), 1)-1)/columns + 1
 }
 
-// settingWord reports whether word is the model or effort setting, the two the
+// settingWord reports whether word is a settable profile setting that the
 // shorthand lets lead a command when the profile is left out (#788).
 func settingWord(word string) bool {
-	return word == "model" || word == "effort"
+	return word == "model" || word == "effort" || word == "monthly_budget_usd"
 }
 
 // explicitKey reports whether word is a key the command reads or writes right
@@ -43,7 +43,7 @@ func settingWord(word string) bool {
 // model, the explicit form this change must keep.
 func explicitKey(verb, word string) bool {
 	switch word {
-	case "model", "effort":
+	case "model", "effort", "monthly_budget_usd":
 		return true
 	case "base_url", "api_key", "--json":
 		return verb == "get"
@@ -166,6 +166,9 @@ func (l *launcher) getSet(verb string, args []string) int {
 			out := map[string]any{"profile": name, "type": f["type"], "base_url": f["base_url"]}
 			out["model"], _ = l.configStoreQ("get", name, "model")
 			out["effort"], _ = l.configStoreQ("get", name, "effort")
+			if b := strings.TrimSpace(f["monthly_budget_usd"]); b != "" {
+				out["monthly_budget_usd"] = b
+			}
 			// The tier map a launch serves, through resolveTier, so a caller that
 			// pins tiers (the Remote Control supervisor) reads them here rather
 			// than keeping a second copy that drifts. tiers_route carries only the
@@ -196,7 +199,7 @@ func (l *launcher) getSet(verb string, args []string) int {
 		fmt.Println(f["base_url"])
 		return 0
 	}
-	if key != "model" && key != "effort" {
+	if key != "model" && key != "effort" && key != "monthly_budget_usd" {
 		if strings.EqualFold(key, "reasoning") {
 			// The menus once called this setting reasoning (#367): say the word
 			// the commands take, not a usage line whose [model|effort] buries it.
@@ -224,13 +227,16 @@ func (l *launcher) getSet(verb string, args []string) int {
 			// and keep stdout empty — not even a newline — for scripts. The
 			// words after the dash are the shared unsaved-state words (#381):
 			// what a launch of this profile does with nothing saved.
-			if key == "model" {
+			switch key {
+			case "model":
 				typ, base := "", ""
 				if f, ok := l.readQuiet(name); ok {
 					typ, base = f["type"], f["base_url"]
 				}
 				say(name + ": no model saved — " + unsavedModelWords(typ, base))
-			} else {
+			case "monthly_budget_usd":
+				say(name + ": no monthly_budget_usd saved — spend is uncapped")
+			default:
 				say(name + ": no effort saved — " + unsavedEffortWords)
 			}
 			return 0
@@ -246,15 +252,21 @@ func (l *launcher) getSet(verb string, args []string) int {
 		return rc
 	}
 	value := args[2]
+	clearBudget := key == "monthly_budget_usd" && (value == "0" || strings.EqualFold(value, "none") || strings.EqualFold(value, "off"))
 	// A set is judged on the conf it will leave behind: overwriting the one
 	// value the file refuses is the repair, and every other refusal still
 	// stands (GH-839).
 	if _, err := l.readProfile(name, func(line string) { fmt.Fprintln(os.Stderr, line) }); err != nil {
-		if key != "effort" || !slices.Contains(profile.Efforts, value) {
+		repairable := (key == "effort" && slices.Contains(profile.Efforts, value)) || key == "monthly_budget_usd"
+		if !repairable {
 			l.err(err.Error())
 			return 1
 		}
-		if _, rerr := profile.ReadForSave(l.dir, name, true, profile.Defaults(), func(string) {}, map[string]string{key: value}); rerr != nil {
+		replacement := value
+		if clearBudget {
+			replacement = ""
+		}
+		if _, rerr := profile.ReadForSave(l.dir, name, true, profile.Defaults(), func(string) {}, map[string]string{key: replacement}); rerr != nil {
 			l.err(rerr.Error())
 			return 1
 		}
@@ -293,14 +305,19 @@ func (l *launcher) getSet(verb string, args []string) int {
 			}
 		}
 	}
-	model, effort := "", ""
-	if key == "model" {
-		model = value
-	} else {
-		effort = value
-	}
 	set := l.storeArgs("set", name, "")
-	set.Change = util.StoreChange{Model: model, Effort: effort}
+	switch key {
+	case "model":
+		set.Change = util.StoreChange{Model: value}
+	case "effort":
+		set.Change = util.StoreChange{Effort: value}
+	case "monthly_budget_usd":
+		b := value
+		if clearBudget {
+			b = ""
+		}
+		set.Change = util.StoreChange{MonthlyBudget: &b}
+	}
 	if _, rc := l.runStore(set, os.Stderr); rc != 0 {
 		return 1
 	}
@@ -308,6 +325,13 @@ func (l *launcher) getSet(verb string, args []string) int {
 	// On the terminal the Saved sentence goes to, that line is an echo: a full
 	// terminal folds it into the sentence, as every picker folds its answer
 	// (#361); a dumb one cannot erase, so there it is left out (#358).
+	if clearBudget {
+		if isTTY(2) {
+			fmt.Fprintf(os.Stderr, "%sCleared%s %s %s %s(live)%s\n",
+				l.accent, l.reset, name, key, l.dim, l.reset)
+		}
+		return 0
+	}
 	shared := sameTerminal(os.Stdout, os.Stderr)
 	fold := shared && os.Getenv("TERM") != "dumb"
 	if !shared || fold {
@@ -318,8 +342,12 @@ func (l *launcher) getSet(verb string, args []string) int {
 		eraseLines(valueRows(value, columns))
 	}
 	if isTTY(2) {
-		fmt.Fprintf(os.Stderr, "%sSaved%s %s %s = %s%s%s %s(new sessions)%s\n",
-			l.accent, l.reset, name, key, l.bold, value, l.reset, l.dim, l.reset)
+		when := "(new sessions)"
+		if key == "monthly_budget_usd" {
+			when = "(live)"
+		}
+		fmt.Fprintf(os.Stderr, "%sSaved%s %s %s = %s%s%s %s%s%s\n",
+			l.accent, l.reset, name, key, l.bold, value, l.reset, l.dim, when, l.reset)
 	}
 	if unchecked != "" {
 		// The save stands — custom ids stay allowed — but it says what nobody

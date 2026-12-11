@@ -6,10 +6,12 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"os"
 	"path/filepath"
 	"runtime"
 	"slices"
+	"strconv"
 	"strings"
 	"unicode"
 	"unicode/utf8"
@@ -121,6 +123,9 @@ func refuse(format string, a ...any) error { return &refusal{fmt.Sprintf(format,
 type StoreChange struct {
 	Model, Effort, Snapshot, Type, Endpoint, Credential string
 	KeepCredential                                      bool
+	// MonthlyBudget, when non-nil, writes monthly_budget_usd=<value> to the
+	// profile conf, or removes it when pointing to the empty string.
+	MonthlyBudget *string
 }
 
 // StoreArgs is one operation of the profile's configuration store (get, snapshot,
@@ -207,9 +212,9 @@ func ConfigStore(a StoreArgs, errw io.Writer) (string, int) {
 // parsed from them. Every store op — read or write — starts from this same
 // read, so a command parses the files once (#478).
 type storeState struct {
-	originals                [2][]byte
-	lines                    []string
-	doc, defaults, projected *ordjson.Obj
+	originals                        [2][]byte
+	lines                            []string
+	fields, doc, defaults, projected *ordjson.Obj
 }
 
 // readStoreState is the store's one read of a profile: its conf and settings
@@ -366,7 +371,7 @@ func readStoreState(a StoreArgs) (*storeState, error) {
 			projected.Set(f[1], v)
 		}
 	}
-	return &storeState{originals: originals, lines: lines, doc: doc, defaults: defaults, projected: projected}, nil
+	return &storeState{originals: originals, lines: lines, fields: fields, doc: doc, defaults: defaults, projected: projected}, nil
 }
 
 // checkSavedEfforts is the one effort rule over the defaults a store read or
@@ -419,6 +424,9 @@ func ConfigStoreRead(a StoreArgs) (StoreRead, error) {
 		v, _ := s.defaults.Get(k)
 		r.Values[k] = fmt.Sprint(v)
 	}
+	if v, ok := s.fields.Get("monthly_budget_usd"); ok {
+		r.Values["monthly_budget_usd"] = fmt.Sprint(v)
+	}
 	return r, nil
 }
 
@@ -451,7 +459,12 @@ func configStoreRun(a StoreArgs, layerWrite bool, out, errw io.Writer) (int, str
 		if err := checkSavedEfforts(conf, defaults); err != nil {
 			return 0, "", err
 		}
-		v, _ := defaults.Get(key)
+		var v any
+		if key == "monthly_budget_usd" {
+			v, _ = s.fields.Get(key)
+		} else {
+			v, _ = defaults.Get(key)
+		}
 		if v == nil {
 			v = ""
 		}
@@ -500,6 +513,16 @@ func configStoreRun(a StoreArgs, layerWrite bool, out, errw io.Writer) (int, str
 	}
 	changes := ordjson.Clone(defaults).(*ordjson.Obj)
 	changes.Set("model_defaults", "1")
+	if a.Change.MonthlyBudget != nil {
+		v := strings.TrimSpace(*a.Change.MonthlyBudget)
+		if v != "" {
+			n, err := strconv.ParseFloat(v, 64)
+			if err != nil || math.IsNaN(n) || math.IsInf(n, 0) || n <= 0 {
+				return 0, "", refuse("monthly_budget_usd must be a positive number")
+			}
+		}
+		changes.Set("monthly_budget_usd", v)
+	}
 	credentialField := ""
 	if op == "configure" {
 		switch a.Change.Type {

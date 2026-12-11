@@ -97,6 +97,24 @@ func priceOf(cost, estimate *float64) (float64, priceKind) {
 	return 0, unpriced
 }
 
+// MonthSpendUSD is one profile's billed or estimated spend in the current local
+// calendar month, read from the same usage store and cache as `ccmorph quota`.
+func MonthSpendUSD(name string) (float64, error) {
+	today := now()
+	todayStart := time.Date(today.Year(), today.Month(), today.Day(), 0, 0, 0, 0, time.Local)
+	monthStart := time.Date(today.Year(), today.Month(), 1, 0, 0, 0, 0, time.Local)
+	dir := filepath.Join(paths.StateDir(), "usage")
+	tallies, err := monthTallies(dir, today, monthStart, todayStart)
+	var gaps *unreadableReceipts
+	if errors.As(err, &gaps) {
+		return tallies[name].MonthUSD, nil
+	}
+	if err != nil {
+		return 0, err
+	}
+	return tallies[name].MonthUSD, nil
+}
+
 // spendEntry is a gateway or budget profile's row. It reads the receipts the
 // profile's own turns wrote; it never makes a request, so it costs nothing. A
 // store the read could not see whole is not an empty month: the entry carries

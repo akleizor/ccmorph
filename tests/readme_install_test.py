@@ -325,9 +325,9 @@ class ReadmeInstallTest(unittest.TestCase):
         # duplicated, or active (uncommented) entry as well as stale wording;
         # both install layouts read — the brew formula ships the source tree,
         # the installer copies those same bytes into the config root.
-        budget_line = ("# monthly_budget_usd=<n>  positive number; monthly "
-                       "spend target for quota reporting and router pacing, "
-                       "not a hard cap")
+        budget_line = ("# monthly_budget_usd=<n>  positive number; local "
+                       "monthly spend cap enforced at inference entry and "
+                       "router pacing")
         for template in (ROOT / "share/profile.conf.example", path):
             lines = template.read_text(encoding="utf-8").splitlines()
             found = [line for line in lines

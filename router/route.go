@@ -219,6 +219,9 @@ func Options(t Task, profiles []Profile, labels func(profile, model string) (Lab
 		case p.UnavailableUntil > now:
 			dropped = append(dropped, p.Name+": unavailable")
 			continue
+		case budgetSpent(p, now):
+			dropped = append(dropped, p.Name+": monthly budget cap reached")
+			continue
 		}
 		if pin.Profile != "" && p.Name != pin.Profile && p.ConfName() != pin.Profile {
 			continue
@@ -309,6 +312,16 @@ func Options(t Task, profiles []Profile, labels func(profile, model string) (Lab
 }
 
 func preferred(m string, order []string) bool { return slices.Contains(order, m) }
+
+// budgetSpent reports whether a profile's local monthly budget cap is reached.
+func budgetSpent(p Profile, now float64) bool {
+	for _, w := range p.Windows {
+		if w.Name == "month" && w.Used >= 1 && w.ResetsAt > now {
+			return true
+		}
+	}
+	return false
+}
 
 // poolSpent reports whether any active quota window that model m draws on
 // (either profile-wide with empty Models, or a model-specific pool) is spent.

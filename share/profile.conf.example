@@ -46,7 +46,7 @@ model=claude-opus-5-5
 effort=medium
 
 # ── 3. Behaviour — other launch environment ──────────────────────────────────
-# monthly_budget_usd=<n>  positive number; monthly spend target for quota reporting and router pacing, not a hard cap
+# monthly_budget_usd=<n>  positive number; local monthly spend cap enforced at inference entry and router pacing
 # private=1    run from a throwaway view: config and settings are linked in,
 #              transcripts, prompt history and session state are deleted on exit
 # usage_route=direct

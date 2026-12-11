@@ -11,6 +11,7 @@ import (
 	"path/filepath"
 	"slices"
 	"sort"
+	"strconv"
 	"strings"
 	"time"
 
@@ -492,6 +493,33 @@ func Profiles(c Config, refresh, cachedOnly bool, only []string) ([]Profile, []s
 				}
 				if added {
 					sort.Strings(candidates)
+				}
+			}
+		}
+		// Any profile declaring monthly_budget_usd (including native token/sub
+		// profiles whose quota reading carries no Spend block) gets a local
+		// calendar-month budget window so Options() drops it once spent.
+		if rawBudget := strings.TrimSpace(s.fields["monthly_budget_usd"]); rawBudget != "" {
+			if lim, berr := strconv.ParseFloat(rawBudget, 64); berr == nil && lim > 0 && !math.IsNaN(lim) && !math.IsInf(lim, 0) {
+				hasMonth := false
+				for _, w := range p.Windows {
+					if w.Name == "month" {
+						hasMonth = true
+						break
+					}
+				}
+				if !hasMonth {
+					if spent, serr := quota.MonthSpendUSD(n); serr == nil && spent > 0 {
+						t := time.Unix(int64(now), 0)
+						start := time.Date(t.Year(), t.Month(), 1, 0, 0, 0, 0, t.Location())
+						end := start.AddDate(0, 1, 0)
+						p.Windows = append(p.Windows, Window{
+							Name:     "month",
+							Used:     math.Min(1, spent/lim),
+							ResetsAt: float64(end.Unix()),
+							Length:   end.Sub(start).Seconds(),
+						})
+					}
 				}
 			}
 		}

@@ -49,6 +49,15 @@ type Options struct {
 	// is decided by its switch words (edge.go) and Dir is the edge's own agents
 	// folder, which Close leaves where it is.
 	Edge *Edge
+	// Profile is the session's own profile name (empty when none). ConfDir is
+	// the ccmorph config directory holding <profile>.conf (defaults to
+	// paths.ProfileRoot() when empty).
+	Profile string
+	ConfDir string
+	// Budget enforces per-profile monthly_budget_usd caps at inference entry.
+	// When nil and Profile, ConfDir, or Edge is set, Start builds one from
+	// ConfDir and quota.MonthSpendUSD.
+	Budget *BudgetGate
 }
 
 // Proxy is one session's agent proxy.
@@ -61,6 +70,7 @@ type Proxy struct {
 	ln     net.Listener
 	srv    *http.Server
 	rp     *httputil.ReverseProxy
+	budget *BudgetGate
 }
 
 // firstParty is where a decrypted api.anthropic.com request goes; a test
@@ -81,6 +91,11 @@ type decision struct {
 	// that answered was dialled for ("" when none can be read).
 	edge   *edgeState
 	dialed string
+	// Budget enforcement for this inference call: the profile billed by this
+	// request and whether response usage should be accumulated into pending
+	// spend until disk receipts catch up.
+	billedProfile string
+	trackBudget   bool
 }
 
 // dialedConn is a connection that remembers the address it was dialled for:
@@ -126,7 +141,11 @@ func Start(ca *CA, o Options) (*Proxy, error) {
 	if err != nil {
 		return nil, err
 	}
-	p := &Proxy{Options: o, ca: ca, leaf: leaf, ln: ln}
+	budget := o.Budget
+	if budget == nil && (o.Profile != "" || o.ConfDir != "" || o.Edge != nil) {
+		budget = NewBudgetGate(o.ConfDir)
+	}
+	p := &Proxy{Options: o, ca: ca, leaf: leaf, ln: ln, budget: budget}
 	tr := http.DefaultTransport.(*http.Transport).Clone()
 	tr.Proxy = func(r *http.Request) (*url.URL, error) {
 		if o.Upstream == nil {
@@ -162,6 +181,13 @@ func Start(ca *CA, o Options) (*Proxy, error) {
 		},
 		ModifyResponse: func(r *http.Response) error {
 			d := r.Request.Context().Value(ctxKey{}).(*decision)
+			if d.trackBudget && p.budget != nil && d.billedProfile != "" && r.StatusCode >= 200 && r.StatusCode < 300 && r.Body != nil {
+				prof := d.billedProfile
+				r.Body = newUsageTapReader(r.Body, r.Header.Get("Content-Type"), r.Header.Get("Content-Encoding"),
+					func(model string, in, cacheRead, cacheWrite, out int64) {
+						p.budget.AddPending(prof, model, in, cacheRead, cacheWrite, out)
+					})
+			}
 			if d.edge != nil {
 				if d.edge.asked != "" {
 					host, port := hostPort(r.Request.URL)
@@ -265,30 +291,60 @@ func (p *Proxy) forward(w http.ResponseWriter, r *http.Request, u *url.URL) {
 			w.WriteHeader(http.StatusBadGateway)
 			return
 		}
-	} else if agent := r.Header.Get(AgentHeader); agent != "" && isInference(strings.TrimPrefix(u.Path, originPath(p.Origin))) {
-		session := r.Header.Get(SessionHeader)
-		pick, ok := Bound(p.Dir, agent)
-		if !ok && HasPending(p.Dir, session) {
-			// A pick waits for this agent: a body that cannot be read goes
-			// nowhere, rather than to the session's route with the pick unmet.
-			if err := d.read(r); err != nil {
-				p.Logf("agent proxy: %s %s: %v", r.Method, u.Path, err)
-				w.WriteHeader(http.StatusBadGateway)
-				return
+		if d.edge != nil && d.edge.inference {
+			switch d.edge.via {
+			case "", "account":
+			case "route":
+				d.billedProfile = p.Profile
+			default:
+				d.billedProfile = d.edge.via
 			}
-			pick, ok = Claim(p.Dir, session, agent, d.plain, time.Now())
 		}
-		if !ok {
-			// A parallel first request of this agent may have claimed the pick
-			// between the check above and the claim.
-			pick, ok = Bound(p.Dir, agent)
-		}
-		if ok {
-			if err := p.route(r, d, pick); err != nil {
-				p.Logf("agent proxy: %s %s: %v", r.Method, u.Path, err)
-				writeAPIError(w, http.StatusBadGateway, "agent proxy: the request body cannot be read: "+err.Error())
-				return
+	} else if isInference(strings.TrimPrefix(u.Path, originPath(p.Origin))) {
+		if agent := r.Header.Get(AgentHeader); agent != "" {
+			session := r.Header.Get(SessionHeader)
+			pick, ok := Bound(p.Dir, agent)
+			if !ok && HasPending(p.Dir, session) {
+				// A pick waits for this agent: a body that cannot be read goes
+				// nowhere, rather than to the session's route with the pick unmet.
+				if err := d.read(r); err != nil {
+					p.Logf("agent proxy: %s %s: %v", r.Method, u.Path, err)
+					w.WriteHeader(http.StatusBadGateway)
+					return
+				}
+				pick, ok = Claim(p.Dir, session, agent, d.plain, time.Now())
 			}
+			if !ok {
+				// A parallel first request of this agent may have claimed the pick
+				// between the check above and the claim.
+				pick, ok = Bound(p.Dir, agent)
+			}
+			if ok {
+				if err := p.route(r, d, pick); err != nil {
+					p.Logf("agent proxy: %s %s: %v", r.Method, u.Path, err)
+					writeAPIError(w, http.StatusBadGateway, "agent proxy: the request body cannot be read: "+err.Error())
+					return
+				}
+			}
+		}
+		if d.pick.Word != "" {
+			d.billedProfile = d.pick.Word
+		} else {
+			d.billedProfile = p.Profile
+		}
+	}
+	if d.billedProfile != "" && p.budget != nil {
+		limit, spent, exceeded, berr := p.budget.Check(d.billedProfile)
+		if berr != nil {
+			p.Logf("agent proxy: budget read for %s failed: %v", d.billedProfile, berr)
+		}
+		if exceeded {
+			p.Logf("agent proxy: blocked %s %s on %s (monthly budget $%.2f / $%.2f)", r.Method, u.Path, d.billedProfile, spent, limit)
+			writeBudgetError(w, d.billedProfile, spent, limit)
+			return
+		}
+		if limit > 0 {
+			d.trackBudget = true
 		}
 	}
 	ctx := context.WithValue(r.Context(), ctxKey{}, d)
