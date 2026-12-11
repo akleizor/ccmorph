@@ -60,6 +60,7 @@ type Profile struct {
 	Reserved         bool
 	Enabled          bool
 	UnavailableUntil float64
+	QuotaReadAt      float64
 }
 
 // ConfName returns the underlying ccmorph .conf profile name.
@@ -133,9 +134,10 @@ func drawsOn(w Window, model string) bool {
 	return model == "" || len(w.Models) == 0 || slices.Contains(w.Models, model)
 }
 
-// Slack is elapsed minus used, in percentage points, for the tightest active
-// window the model draws on; 0 without a reading.
-func Slack(p Profile, now float64, model string) float64 {
+// slackOf returns the tightest active window's elapsed-minus-used share (in
+// percentage points) for model and whether at least one active window covers
+// model. One scan answers both Slack and QuotaUnknown.
+func slackOf(p Profile, now float64, model string) (float64, bool) {
 	best, any := math.Inf(1), false
 	for _, w := range p.Windows {
 		if !drawsOn(w, model) || w.Length <= 0 || w.ResetsAt <= now {
@@ -145,9 +147,16 @@ func Slack(p Profile, now float64, model string) float64 {
 		best, any = math.Min(best, elapsed-w.Used), true
 	}
 	if !any {
-		return 0
+		return 0, false
 	}
-	return 100 * best
+	return 100 * best, true
+}
+
+// Slack is elapsed minus used, in percentage points, for the tightest active
+// window the model draws on; 0 without a reading.
+func Slack(p Profile, now float64, model string) float64 {
+	s, _ := slackOf(p, now, model)
+	return s
 }
 
 var visionWord = regexp.MustCompile(`(?:^|[-_/])(?:vl|vision)(?:$|[-_/])`)
@@ -303,9 +312,14 @@ func Options(t Task, profiles []Profile, labels func(profile, model string) (Lab
 			if p.Conf != "" && p.Name != p.Conf {
 				pool = p.Name
 			}
-			out = append(out, Option{Profile: p.ConfName(), Pool: pool, Model: m, Effort: Efforts[t.Tier], Class: p.Class,
-				Family: f, Tier: t.Tier, Slack: Slack(p, now, m), Rank: rank,
-				QuotaUnknown: len(p.Windows) == 0, Price: price})
+			effort := Efforts[t.Tier]
+			if pin.Effort != "" {
+				effort = pin.Effort
+			}
+			slack, known := slackOf(p, now, m)
+			out = append(out, Option{Profile: p.ConfName(), Pool: pool, Model: m, Effort: effort, Class: p.Class,
+				Family: f, Tier: t.Tier, Slack: slack, Rank: rank,
+				QuotaUnknown: !known, Price: price})
 		}
 	}
 	return out, dropped, nil
@@ -332,6 +346,36 @@ func poolSpent(p Profile, m string, now float64) bool {
 		}
 	}
 	return false
+}
+
+// quotaResetUntil picks the backoff deadline for a subscription quota refusal
+// on model m: the latest reset among spent active windows m draws on; if the
+// cached reading lagged behind the live 429 and none reads >= 1 yet, the most-
+// used active window m draws on (tie-broken by soonest reset); else 5h.
+func quotaResetUntil(p Profile, m string, now float64) float64 {
+	spentFound := false
+	var bestSpent float64
+	bestUsed := -1.0
+	bestUsedReset := math.Inf(1)
+	for _, w := range p.Windows {
+		if !drawsOn(w, m) || w.ResetsAt <= now {
+			continue
+		}
+		if w.Used >= 1 {
+			if !spentFound || w.ResetsAt > bestSpent {
+				spentFound, bestSpent = true, w.ResetsAt
+			}
+		} else if w.Used > bestUsed || (w.Used == bestUsed && w.ResetsAt < bestUsedReset) {
+			bestUsed, bestUsedReset = w.Used, w.ResetsAt
+		}
+	}
+	if spentFound {
+		return bestSpent
+	}
+	if bestUsed >= 0 {
+		return bestUsedReset
+	}
+	return now + windowLength["5h"]
 }
 
 // classRank: zero-marginal-cost options first (perishable quota behind pace

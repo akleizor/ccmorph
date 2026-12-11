@@ -131,10 +131,17 @@ func Main(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 		fmt.Fprintln(stderr, "ccmorph: router: 'disable' was replaced by: ccmorph router off <profile>")
 		return 2
 	case "status":
-		if len(args) > 0 {
-			return refuse(stderr, args[0])
+		refresh := false
+		for _, a := range args {
+			if a == "--refresh" {
+				refresh = true
+				continue
+			}
+			return refuse(stderr, a)
 		}
-		return status(stdout, stderr)
+		return statusWith(stdout, stderr, refresh)
+	case "_refresh":
+		return runBackgroundRefresh()
 	case "dispatch":
 		return task(args, stdin, stdout, stderr)
 	case "accept":
@@ -212,6 +219,44 @@ func noPace(p Profile) string {
 }
 
 func status(stdout, stderr io.Writer) int {
+	return statusWith(stdout, stderr, false)
+}
+
+func formatAge(readAt, now float64) string {
+	if readAt <= 0 || now < readAt {
+		return ""
+	}
+	age := int64(now - readAt)
+	var span string
+	switch {
+	case age < 60:
+		span = fmt.Sprintf("%ds ago", age)
+	case age < 3600:
+		span = fmt.Sprintf("%dm ago", age/60)
+	case age < 86400:
+		span = fmt.Sprintf("%dh ago", age/3600)
+	default:
+		span = fmt.Sprintf("%dd ago", age/86400)
+	}
+	if float64(age) >= quotaTTL {
+		return " (stale " + span + ")"
+	}
+	return " (" + span + ")"
+}
+
+func profileMark(reserved, enabled bool, unavailUntil, now float64) string {
+	switch {
+	case reserved:
+		return " reserved"
+	case !enabled:
+		return " disabled"
+	case unavailUntil > now:
+		return " unavailable"
+	}
+	return ""
+}
+
+func statusWith(stdout, stderr io.Writer, refresh bool) int {
 	c, err := LoadConfig()
 	if err != nil {
 		fmt.Fprintln(stderr, "ccmorph: router:", ConfigPath()+":", err)
@@ -222,25 +267,33 @@ func status(stdout, stderr io.Writer) int {
 		state = "on"
 	}
 	fmt.Fprintf(stdout, "Router %s (%s)\n", state, ConfigPath())
-	ps, notes := Profiles(c, false, false, nil)
+	// status never blocks unless --refresh is requested; stale paced profiles
+	// trigger a detached background refresh.
+	ps, notes := Profiles(c, refresh, !refresh, nil)
 	now := nowSec()
 	if len(ps) > 0 {
-		fmt.Fprintf(stdout, "  %-12s %-12s %s\n", "profile", "class", "pace")
+		fmt.Fprintf(stdout, "  %-14s %-12s %s\n", "profile", "class", "pace")
 	}
+	poolCount := map[string]int{}
+	for _, p := range ps {
+		if p.Conf != "" && p.Conf != p.Name {
+			poolCount[p.Conf]++
+		}
+	}
+	printedParent := map[string]bool{}
 	notPacedRow, awaitingRow := false, false
 	for _, p := range ps {
-		mark := ""
-		switch {
-		case p.Reserved:
-			mark = " reserved"
-		case !p.Enabled:
-			mark = " disabled"
-		case p.UnavailableUntil > now:
-			mark = " unavailable"
+		isPoolRow := p.Conf != "" && p.Conf != p.Name
+		if isPoolRow && !printedParent[p.Conf] {
+			printedParent[p.Conf] = true
+			base := c.Profiles[p.Conf]
+			parentMark := profileMark(base.Reserved, !base.Disabled, 0, now)
+			fmt.Fprintf(stdout, "  %-14s %-12s (%d pools)%s\n", p.Conf, p.Class, poolCount[p.Conf], parentMark)
 		}
+		mark := profileMark(p.Reserved, p.Enabled, p.UnavailableUntil, now)
 		pace := noPace(p)
 		if len(p.Windows) > 0 {
-			pace = fmt.Sprintf("slack %+.1f points", Slack(p, now, ""))
+			pace = fmt.Sprintf("slack %+.1f points%s", Slack(p, now, ""), formatAge(p.QuotaReadAt, now))
 		} else {
 			switch pace {
 			case notPaced:
@@ -249,7 +302,11 @@ func status(stdout, stderr io.Writer) int {
 				awaitingRow = true
 			}
 		}
-		fmt.Fprintf(stdout, "  %-12s %-12s %s%s\n", p.Name, p.Class, pace, mark)
+		if isPoolRow {
+			fmt.Fprintf(stdout, "    %-12s %-12s %s%s\n", p.Name, p.Class, pace, mark)
+		} else {
+			fmt.Fprintf(stdout, "  %-14s %-12s %s%s\n", p.Name, p.Class, pace, mark)
+		}
 	}
 	if len(ps) > 0 {
 		statusDecision(stdout, c, ps, now)
@@ -531,10 +588,24 @@ func accept(args []string, stdout, stderr io.Writer) int {
 	return 0
 }
 
+// rowRouterProfile returns the router-facing profile ID for a ledger row using
+// an already-loaded pool registry.
+func rowRouterProfile(reg map[string]PoolRecord, r Row) string {
+	if pool := rowPoolFrom(reg, r); pool != "" {
+		return pool
+	}
+	return fmt.Sprint(r["profile"])
+}
+
 // report checks real traffic against the router's promises; non-zero when one fails.
 func report(args []string, stdout, stderr io.Writer) int {
 	since := "24h"
+	refresh := false
 	for i := 0; i < len(args); i++ {
+		if args[i] == "--refresh" {
+			refresh = true
+			continue
+		}
 		if args[i] != "--since" {
 			return refuse(stderr, args[i])
 		}
@@ -559,14 +630,15 @@ func report(args []string, stdout, stderr io.Writer) int {
 		fmt.Fprintln(stderr, "ccmorph: router:", err)
 		return 1
 	}
-	ps, _ := Profiles(c, false, false, nil)
+	ps, _ := Profiles(c, refresh, !refresh, nil)
+	reg := loadPoolRegistry()
 	var rows []Row
 	calls := map[string]int{}
 	ledgerRows := readRows(ledgerPath())
 	for _, r := range ledgerRows {
 		if ts, _ := r["ts"].(float64); ts >= cut {
 			rows = append(rows, r)
-			calls[fmt.Sprint(r["profile"])]++
+			calls[rowRouterProfile(reg, r)]++
 		}
 	}
 	var slacks []float64

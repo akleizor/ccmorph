@@ -108,11 +108,14 @@ type rule struct {
 	re   *regexp.Regexp
 }
 
+// kindRules holds the keyword fallback rules when no decider or classifier
+// answers. Gated capability kinds (search, x, image_gen) are intentionally
+// omitted: those kinds admit only their configured families in Options, so a
+// casual word like "latest", "research", or "create ... image" must never trap
+// ordinary coding or writing prompts behind a family allowlist. Use --kind or
+// a decider/classifier for gated kinds.
 var kindRules = []rule{
-	{"image_gen", regexp.MustCompile(`(?s)\b(?:generate|create|draw|render|edit)\b.{0,60}\b(?:image|picture|illustration|logo|artwork)\b|(?:畫|繪製|生成|製作).{0,20}(?:圖片|插畫|圖示|海報|圖像)`)},
-	{"x", regexp.MustCompile(`\b(twitter|tweets?|x\.com)\b|\bsearch x\b|\bposts? (on|from) x\b`)},
 	{"vision", regexp.MustCompile(`\b(screenshot|image|photo|picture|diagram|pdf|video)\b|截圖|圖片|相片|照片|圖表|影片`)},
-	{"search", regexp.MustCompile(`\b(search|research|look up|find out|latest|news|survey|browse|reddit)\b|搜尋|搜索|調查|查一下|最新消息|新聞`)},
 	{"design", regexp.MustCompile(`\b(design|figma|mockup|interface|layout|ui|ux)\b|介面|版面|排版|設計稿`)},
 	{"mechanical", regexp.MustCompile(`\b(rename|bulk|every file|all files|grep|list|format|move|copy|bump)\b|批量|全部檔案|所有文件|重新命名|格式化`)},
 	{"code", regexp.MustCompile(`\b(fix|implement|refactor|debug|audit|review|bug|test|function|class|endpoint|code|architecture)\b|修復|重構|除錯|測試|程式碼|代碼|架構`)},

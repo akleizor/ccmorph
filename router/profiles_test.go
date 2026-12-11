@@ -305,7 +305,7 @@ func TestSinglePoolClaudeSubscriptionDoesNotSplit(t *testing.T) {
 	}
 }
 
-func TestSplitParentFlagsKeepsParentFlagWhenCacheIsEmpty(t *testing.T) {
+func TestSplitParentFlagsRefusesWhenSiblingsAreUnknown(t *testing.T) {
 	root := t.TempDir()
 	t.Setenv("CCMORPH_STATE_DIR", root)
 	t.Setenv("XDG_STATE_HOME", t.TempDir())
@@ -315,10 +315,10 @@ func TestSplitParentFlagsKeepsParentFlagWhenCacheIsEmpty(t *testing.T) {
 	if err := SetProfileEnabled("agy", false); err != nil {
 		t.Fatal(err)
 	}
-	// With no cached quota snapshot (siblings unknown), enabling agy:gemini must
-	// not silently drop the parent's disabled flag.
-	if err := SetProfileEnabled("agy:gemini", true); err != nil {
-		t.Fatal(err)
+	// With neither pools.json nor cached quota snapshot (siblings unknown),
+	// enabling agy:gemini must return an error and keep the parent's disabled flag.
+	if err := SetProfileEnabled("agy:gemini", true); err == nil {
+		t.Fatal("expected error clearing parent disabled flag with unknown sibling pools, got nil")
 	}
 	cfg, err := LoadConfig()
 	if err != nil {
@@ -326,5 +326,289 @@ func TestSplitParentFlagsKeepsParentFlagWhenCacheIsEmpty(t *testing.T) {
 	}
 	if !cfg.Profiles["agy"].Disabled {
 		t.Fatalf("parent agy disabled flag was silently dropped with empty quota cache: %+v", cfg.Profiles)
+	}
+}
+
+func TestPoolRegistryFailClosedAcrossColdErroredAndRelabelledReadings(t *testing.T) {
+	seedMultiPoolAgy(t, 0.2, 0.2)
+	// Seed pools.json by reading the initial healthy multi-pool snapshot.
+	if _, _ = Profiles(Config{}, false, true, nil); !hasPoolRegistry() {
+		t.Fatal("expected pools.json to be written after a healthy multi-pool reading")
+	}
+	reserved := true
+	if err := SetProfileSettings("agy:claude", nil, &reserved); err != nil {
+		t.Fatal(err)
+	}
+	cfg, err := LoadConfig()
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// (a) Cold / deleted quota.json: must still emit agy:claude (reserved) and agy:gemini.
+	if err := os.Remove(filepath.Join(routerDir(), "quota.json")); err != nil {
+		t.Fatal(err)
+	}
+	ps, _ := Profiles(cfg, false, true, nil)
+	if len(ps) != 2 || ps[0].Name != "agy:claude" || !ps[0].Reserved || ps[1].Name != "agy:gemini" || ps[1].Reserved {
+		t.Fatalf("cold cache leaked or lost pools: %+v", ps)
+	}
+	if len(ps[0].Windows) != 0 || len(ps[1].Windows) != 0 {
+		t.Fatalf("cold cache must have unknown quota windows, got %+v", ps)
+	}
+
+	// (b) Errored reading: must keep split pools and reserved flag.
+	now := int64(nowSec())
+	errSnap, _ := json.Marshal(snapshot{
+		ReadAt:  float64(now),
+		Entries: []quota.Entry{{Profile: "agy", Kind: "agy", Error: "503 upstream down"}},
+	})
+	if err := os.WriteFile(filepath.Join(routerDir(), "quota.json"), errSnap, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	ps, notes := Profiles(cfg, false, true, nil)
+	if len(ps) != 2 || ps[0].Name != "agy:claude" || !ps[0].Reserved || ps[1].Name != "agy:gemini" {
+		t.Fatalf("errored reading broke fail-closed pools: %+v", ps)
+	}
+	if !strings.Contains(strings.Join(notes, "\n"), "503 upstream down") {
+		t.Fatalf("expected error note, got %v", notes)
+	}
+
+	// (c) Upstream label rename: model overlap preserves slug "claude" and its reserved flag.
+	u1, u2 := 0.3, 0.1
+	r1, r2 := now+4*86400, now+2*86400
+	relabelSnap, _ := json.Marshal(snapshot{
+		ReadAt: float64(now),
+		Entries: []quota.Entry{{
+			Profile: "agy",
+			Kind:    "agy",
+			Windows: []quota.Window{
+				{ID: "7d", Label: "7d Vertex Pro", Used: &u2, ResetsAt: &r2, Models: []string{"gemini-4-carbon-high", "gemini-4-hydrogen-medium"}},
+				{ID: "7d", Label: "7d Anthropic Tier", Used: &u1, ResetsAt: &r1, Models: []string{"claude-opus-5-5-high", "claude-sonnet-5-5-medium"}},
+			},
+		}},
+	})
+	if err := os.WriteFile(filepath.Join(routerDir(), "quota.json"), relabelSnap, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	ps, _ = Profiles(cfg, false, true, nil)
+	if len(ps) != 2 || ps[0].Name != "agy:claude" || !ps[0].Reserved || len(ps[0].Windows) != 1 {
+		t.Fatalf("label rename detached agy:claude or lost windows: %+v", ps)
+	}
+	if ps[1].Name != "agy:gemini" || ps[1].Reserved || len(ps[1].Windows) != 1 {
+		t.Fatalf("label rename detached agy:gemini: %+v", ps)
+	}
+
+	// (d) Even if pools.json and quota.json are both missing, router.json's agy:claude
+	// still fails closed and never falls back to an unsplit unprotected agy row.
+	_ = os.Remove(poolsPath())
+	_ = os.Remove(filepath.Join(routerDir(), "quota.json"))
+	ps, _ = Profiles(cfg, false, true, nil)
+	if len(ps) != 1 || ps[0].Name != "agy:claude" || !ps[0].Reserved {
+		t.Fatalf("router.json-only pool must fail closed without emitting unsplit agy: %+v", ps)
+	}
+}
+
+func TestScopedSweepPerProfileMergeAndNonBlockingStatus(t *testing.T) {
+	root := t.TempDir()
+	t.Setenv("CCMORPH_STATE_DIR", root)
+	t.Setenv("XDG_STATE_HOME", t.TempDir())
+	t.Setenv("MODEL_WINDOW_PROFILE_CONF", "")
+	for name, body := range map[string]string{
+		"codex": "type=provider\nprovider=codex\n",
+		"off":   "type=sub\n",
+		"gw":    "type=apikey\n",
+	} {
+		if err := os.WriteFile(filepath.Join(root, name+".conf"), []byte(body), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	cfg := Config{Profiles: map[string]ProfileConfig{
+		"codex": {Class: "subscription"},
+		"off":   {Class: "subscription", Disabled: true},
+		"gw":    {Class: "free"},
+	}}
+	// Save router.json so status() reads the same config.
+	if err := writeJSON(ConfigPath(), cfg); err != nil {
+		t.Fatal(err)
+	}
+
+	// Routine sweep polls ONLY enabled subscription/budget confs ("codex");
+	// explicit --refresh includes disabled subscription/budget confs too.
+	if got := sweepTargets(cfg, nil, []string{"codex", "off", "gw"}, false); !slices.Equal(got, []string{"codex"}) {
+		t.Fatalf("routine sweepTargets = %v, want [codex]", got)
+	}
+	if got := sweepTargets(cfg, nil, []string{"codex", "off", "gw"}, true); !slices.Equal(got, []string{"codex", "off"}) {
+		t.Fatalf("refresh sweepTargets = %v, want [codex off]", got)
+	}
+
+	// Seed a stale expired window in quota.json.
+	old := int64(nowSec()) - 3600
+	expiredReset := int64(nowSec()) - 60
+	used := 0.9
+	snap := snapshot{
+		ReadAt: float64(old),
+		Entries: []quota.Entry{{
+			Profile: "codex",
+			Kind:    "codex",
+			ReadAt:  &old,
+			Windows: []quota.Window{{ID: "5h", Label: "5h", Used: &used, ResetsAt: &expiredReset}},
+		}},
+	}
+	if err := writeJSON(filepath.Join(routerDir(), "quota.json"), snap); err != nil {
+		t.Fatal(err)
+	}
+
+	syncCalls, bgCalls := 0, 0
+	QuotaInput = func(names []string) string { syncCalls++; return "" }
+	t.Cleanup(func() { QuotaInput = nil })
+	prevSpawn := spawnRefresh
+	spawnRefresh = func() { bgCalls++ }
+	t.Cleanup(func() { spawnRefresh = prevSpawn })
+
+	// status() must never block on a synchronous sweep, must trigger background
+	// refresh on stale data, and must not roll an expired stale window to 0% used.
+	var out, errb bytes.Buffer
+	if code := status(&out, &errb); code != 0 {
+		t.Fatalf("status exit %d: %s", code, errb.String())
+	}
+	if syncCalls != 0 {
+		t.Fatalf("status ran %d synchronous sweeps, want 0", syncCalls)
+	}
+	if bgCalls != 1 {
+		t.Fatalf("status triggered %d background refreshes on stale snapshot, want 1", bgCalls)
+	}
+	ps, _ := Profiles(cfg, false, true, []string{"codex"})
+	if len(ps) != 1 || len(ps[0].Windows) != 0 {
+		t.Fatalf("stale expired window must not roll over to 0%% free quota: %+v", ps)
+	}
+
+	// A recent refresh attempt (LastAttemptAt within quotaTTL) suppresses
+	// repeated background refresh storms even while preserved data stays stale.
+	bgCalls = 0
+	snap.LastAttemptAt = nowSec()
+	if err := writeJSON(filepath.Join(routerDir(), "quota.json"), snap); err != nil {
+		t.Fatal(err)
+	}
+	out.Reset()
+	if code := status(&out, &errb); code != 0 {
+		t.Fatalf("status exit %d: %s", code, errb.String())
+	}
+	if bgCalls != 0 {
+		t.Fatalf("recent LastAttemptAt must suppress refresh storm, got %d spawns", bgCalls)
+	}
+}
+
+func TestPoolRegistryFormatMatchesZshCompletionAndResetIgnoresUnrelatedWindows(t *testing.T) {
+	seedMultiPoolAgy(t, 0.2, 0.2)
+	_, _ = Profiles(Config{}, false, true, nil)
+	raw, err := os.ReadFile(poolsPath())
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Lock producer format to share/zsh/site-functions/_ccmorph's zero-subprocess parser.
+	for _, want := range []string{"\n  \"agy:claude\": {", "\n  \"agy:gemini\": {"} {
+		if !strings.Contains(string(raw), want) {
+			t.Fatalf("pools.json missing completion line %q:\n%s", want, string(raw))
+		}
+	}
+
+	// quotaResetUntil must respect drawsOn: a spent 7d_opus window must not
+	// pause sonnet when sonnet's own 5h window is the active one.
+	now := 1000.0
+	p := Profile{
+		Name: "sub", Class: "subscription",
+		Windows: []Window{
+			{Name: "5h", Used: 0.4, ResetsAt: now + 3600, Length: 5 * 3600},
+			{Name: "7d_opus", Used: 1.0, ResetsAt: now + 7*86400, Length: 7 * 86400, Models: []string{"opus"}},
+		},
+	}
+	if got := quotaResetUntil(p, "sonnet", now); got != now+3600 {
+		t.Fatalf("sonnet quotaResetUntil = %v, want 5h reset %v (not 7d_opus)", got, now+3600)
+	}
+	if got := quotaResetUntil(p, "opus", now); got != now+7*86400 {
+		t.Fatalf("opus quotaResetUntil = %v, want spent 7d_opus reset %v", got, now+7*86400)
+	}
+}
+
+func TestMultiPoolValidationReportAndBackoffWindows(t *testing.T) {
+	seedMultiPoolAgy(t, 0.2, 0.2)
+	// Populate pools.json.
+	_, _ = Profiles(Config{}, false, true, nil)
+
+	// (1) Named pool + mismatched model is rejected by Decide.
+	if _, err := Decide(Config{Kinds: defaultKinds}, Request{
+		Prompt: "fix", Kind: "code", Tier: "mid", Profile: "agy:claude", Model: "gemini-4-carbon-high",
+	}); err == nil || !strings.Contains(err.Error(), "does not belong to pool") {
+		t.Fatalf("expected pool/model mismatch error, got %v", err)
+	}
+
+	// (2) report counts calls by pool (including legacy rows without pool via model lookup)
+	// and detects reserved pool taking calls.
+	reserved := true
+	if err := SetProfileSettings("agy:claude", nil, &reserved); err != nil {
+		t.Fatal(err)
+	}
+	dGemini := Decision{
+		Task: Task{Kind: "writing", Tier: "mid", Source: "given"},
+		Pick: &Option{Profile: "agy", Pool: "agy:gemini", Model: "gemini-4-hydrogen-medium", Family: "gemini", Effort: "medium"},
+	}
+	reserve("job-g", dGemini, "draft", nil)
+	// Legacy row with no pool field, matched to reserved agy:claude via pools.json model lookup.
+	dClaudeLegacy := Decision{
+		Task: Task{Kind: "code", Tier: "mid", Source: "given"},
+		Pick: &Option{Profile: "agy", Model: "claude-sonnet-5-5-medium", Family: "claude", Effort: "medium"},
+	}
+	reserve("job-c", dClaudeLegacy, "fix", nil)
+	var out, errb bytes.Buffer
+	code := report([]string{"--since", "24h"}, &out, &errb)
+	if code == 0 {
+		t.Fatalf("expected report failure on reserved agy:claude taking calls, got exit 0:\n%s", out.String())
+	}
+	if !strings.Contains(out.String(), "reserved profile agy:claude took calls") {
+		t.Fatalf("expected reserved agy:claude violation in report:\n%s", out.String())
+	}
+	if strings.Contains(out.String(), "agy:gemini took no calls") {
+		t.Fatalf("report miscounted agy:gemini calls:\n%s", out.String())
+	}
+
+	// (3) Auth refusal backs off for modelBackoff (15m), not a multi-day 7d reset;
+	// quota refusal picks the spent window (Used >= 1), not a non-spent tighter-pace window.
+	now := int64(nowSec())
+	uSpent, uPartial := 1.0, 0.8
+	spentReset, partialReset := now+5*3600, now+7*86400
+	snap, _ := json.Marshal(snapshot{
+		ReadAt: float64(now),
+		Entries: []quota.Entry{{
+			Profile: "agy",
+			Kind:    "agy",
+			Windows: []quota.Window{
+				{ID: "5h", Label: "5h Claude and GPT models", Used: &uSpent, ResetsAt: &spentReset, Models: []string{"claude-opus-5-5-high", "claude-sonnet-5-5-medium"}},
+				{ID: "7d", Label: "7d Claude and GPT models", Used: &uPartial, ResetsAt: &partialReset, Models: []string{"claude-opus-5-5-high", "claude-sonnet-5-5-medium"}},
+				{ID: "7d", Label: "7d Gemini Models", Used: &uPartial, ResetsAt: &partialReset, Models: []string{"gemini-4-carbon-high", "gemini-4-hydrogen-medium"}},
+			},
+		}},
+	})
+	if err := os.WriteFile(filepath.Join(routerDir(), "quota.json"), snap, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	c := Config{Kinds: defaultKinds}
+	dAuth := Decision{
+		Task: Task{Kind: "writing", Tier: "mid", Source: "given"},
+		Pick: &Option{Profile: "agy", Pool: "agy:gemini", Model: "gemini-4-hydrogen-medium", Family: "gemini", Effort: "medium"},
+	}
+	reserve("job-auth", dAuth, "draft", nil)
+	complete(c, "job-auth", "", "auth")
+	if u := unavailableUntil("agy:gemini"); u <= float64(now) || u > float64(now+modelBackoff+10) {
+		t.Fatalf("auth refusal backed off until %v (now=%d), want ~15m not 7d reset %d", u, now, partialReset)
+	}
+
+	dQuota := Decision{
+		Task: Task{Kind: "code", Tier: "mid", Source: "given"},
+		Pick: &Option{Profile: "agy", Pool: "agy:claude", Model: "claude-sonnet-5-5-medium", Family: "claude", Effort: "medium"},
+	}
+	reserve("job-quota", dQuota, "fix", nil)
+	complete(c, "job-quota", "", "quota")
+	if u := unavailableUntil("agy:claude"); int64(u) != spentReset {
+		t.Fatalf("quota refusal picked reset %v, want spent 5h reset %d (not 7d %d)", u, spentReset, partialReset)
 	}
 }

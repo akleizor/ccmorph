@@ -7,10 +7,12 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"maps"
 	"math"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync/atomic"
 	"syscall"
 	"time"
@@ -109,16 +111,17 @@ func SetEnabled(on bool) error {
 
 // splitParentFlags pushes parent-level boolean flags (disabled or reserved)
 // down onto sibling pools when a user explicitly clears them on one split pool
-// profile ("<base>:<pool>"). If sibling pools are not known from the cached
-// quota snapshot, the parent flag is left intact rather than silently dropped.
-func splitParentFlags(ps map[string]any, name string, keys ...string) {
+// profile ("<base>:<pool>"). If sibling pools are unknown (neither pools.json
+// nor router.json names them), it returns an error rather than silently
+// dropping or ignoring the parent flag.
+func splitParentFlags(ps map[string]any, name string, keys ...string) error {
 	base, _, isPool := splitPoolName(name)
 	if !isPool {
-		return
+		return nil
 	}
 	parent, _ := ps[base].(map[string]any)
 	if len(parent) == 0 {
-		return
+		return nil
 	}
 	var active []string
 	for _, k := range keys {
@@ -127,11 +130,12 @@ func splitParentFlags(ps map[string]any, name string, keys ...string) {
 		}
 	}
 	if len(active) == 0 {
-		return
+		return nil
 	}
 	sibs := siblingPools(name)
 	if len(sibs) == 0 {
-		return
+		return fmt.Errorf("cannot clear %s on %s while %s is %s and its sibling pools are unknown; run ccmorph router status --refresh first",
+			strings.Join(active, "/"), name, base, strings.Join(active, "/"))
 	}
 	for _, k := range active {
 		delete(parent, k)
@@ -149,13 +153,14 @@ func splitParentFlags(ps map[string]any, name string, keys ...string) {
 			se[k] = true
 		}
 	}
+	return nil
 }
 
 // SetProfileEnabled turns routing to one profile on or off in router.json,
 // keeping every other key and profile setting untouched. Enabling clears both
 // disabled and reserved (a reserved profile would otherwise stay skipped).
 func SetProfileEnabled(name string, on bool) error {
-	return editConfig(func(raw map[string]any) {
+	return editConfigE(func(raw map[string]any) error {
 		ps, _ := raw["profiles"].(map[string]any)
 		if ps == nil {
 			ps = map[string]any{}
@@ -166,7 +171,9 @@ func SetProfileEnabled(name string, on bool) error {
 			entry = map[string]any{}
 		}
 		if on {
-			splitParentFlags(ps, name, "disabled", "reserved")
+			if err := splitParentFlags(ps, name, "disabled", "reserved"); err != nil {
+				return err
+			}
 			delete(entry, "disabled")
 			delete(entry, "reserved")
 			if len(entry) == 0 {
@@ -178,6 +185,7 @@ func SetProfileEnabled(name string, on bool) error {
 			entry["disabled"] = true
 			ps[name] = entry
 		}
+		return nil
 	})
 }
 
@@ -185,7 +193,7 @@ func SetProfileEnabled(name string, on bool) error {
 // the conf's default) and/or reserved flag in router.json, preserving all other
 // settings.
 func SetProfileSettings(name string, class *string, reserved *bool) error {
-	return editConfig(func(raw map[string]any) {
+	return editConfigE(func(raw map[string]any) error {
 		ps, _ := raw["profiles"].(map[string]any)
 		if ps == nil {
 			ps = map[string]any{}
@@ -206,7 +214,9 @@ func SetProfileSettings(name string, class *string, reserved *bool) error {
 			if *reserved {
 				entry["reserved"] = true
 			} else {
-				splitParentFlags(ps, name, "reserved")
+				if err := splitParentFlags(ps, name, "reserved"); err != nil {
+					return err
+				}
 				delete(entry, "reserved")
 			}
 		}
@@ -215,6 +225,7 @@ func SetProfileSettings(name string, class *string, reserved *bool) error {
 		} else {
 			ps[name] = entry
 		}
+		return nil
 	})
 }
 
@@ -231,6 +242,13 @@ func SetClassifier(cfg *ClassifierConfig) error {
 }
 
 func editConfig(fn func(raw map[string]any)) error {
+	return editConfigE(func(raw map[string]any) error {
+		fn(raw)
+		return nil
+	})
+}
+
+func editConfigE(fn func(raw map[string]any) error) error {
 	raw := map[string]any{}
 	if b, err := os.ReadFile(ConfigPath()); err == nil && len(b) > 0 {
 		if err := json.Unmarshal(b, &raw); err != nil {
@@ -239,7 +257,9 @@ func editConfig(fn func(raw map[string]any)) error {
 	} else if err != nil && !os.IsNotExist(err) {
 		return err
 	}
-	fn(raw)
+	if err := fn(raw); err != nil {
+		return err
+	}
 	b, _ := json.MarshalIndent(raw, "", "  ")
 	return paths.AtomicWrite(paths.WriteIn{Path: ConfigPath(), Temp: ".router-*", Data: append(b, '\n'), Mode: 0o600, Mkdir: 0o700})
 }
