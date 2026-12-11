@@ -266,6 +266,7 @@ def test_own_edge_hands_ambient_proxy_to_edge_proxy(tmp_path, monkeypatch):
     monkeypatch.setenv("NO_PROXY", "office.internal")
     monkeypatch.setenv("ANTHROPIC_API_KEY", "leaked-key")
     monkeypatch.setattr(rc, "STATE", tmp_path / "state")
+    monkeypatch.setattr(rc, "strip_env", lambda: ("ANTHROPIC_API_KEY",))
     monkeypatch.setattr(rc, "resolve_route", lambda p: {
         "ANTHROPIC_BASE_URL": "http://127.0.0.1:51010",
         "ANTHROPIC_API_KEY": "route-key",
@@ -319,12 +320,11 @@ def test_edge_proxy_reads_proxy_from_local_sh(tmp_path):
     state_root.mkdir()
     (state_root / "local.sh").write_text(f'export HTTPS_PROXY="http://127.0.0.1:{up_port}"\n')
     ca_dir = tmp_path / "edge-ca"
-    ca_dir.mkdir()
     key_file = tmp_path / "edge.key"
     key_file.write_text("test-key")
 
-    env = {k: v for k, v in os.environ.items()
-           if k not in ("HTTPS_PROXY", "https_proxy", "HTTP_PROXY", "http_proxy", "NO_PROXY", "no_proxy")}
+    scrub = set(rc.PROXY_ENV) | {"NO_PROXY", "no_proxy"}
+    env = {k: v for k, v in os.environ.items() if k not in scrub}
     env["CCMORPH_STATE_DIR"] = str(state_root)
     env["RC_UPSTREAM"] = "http://127.0.0.1:1"
     env["RC_KEY_FILE"] = str(key_file)

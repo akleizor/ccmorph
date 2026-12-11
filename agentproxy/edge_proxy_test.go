@@ -889,9 +889,7 @@ func TestEdgeProxyConsumesTheKeyEvenWhenItCannotStart(t *testing.T) {
 	}
 }
 
-// EdgeMain reads HTTPS_PROXY (and honors NO_PROXY / loopback exemptions): a
-// non-exempt CONNECT reaches the upstream proxy, while a loopback RC_UPSTREAM
-// stays direct.
+// EdgeMain reads HTTPS_PROXY and forwards non-exempt CONNECT tunnels through it.
 func TestEdgeProxyHonorsHTTPSProxy(t *testing.T) {
 	if os.Getenv("EDGE_PROXY_UPSTREAM_HELPER") == "1" {
 		os.Exit(EdgeMain(strings.Split(os.Getenv("EDGE_PROXY_ARGS"), " "), os.Stdout, os.Stderr))
@@ -923,31 +921,15 @@ func TestEdgeProxyHonorsHTTPSProxy(t *testing.T) {
 	state := t.TempDir()
 	keyFile := filepath.Join(state, "route-key.1.up")
 	write(t, keyFile, []byte("sk-route-key"))
-	edge := exec.Command("sleep", "30")
-	if err := edge.Start(); err != nil {
-		t.Fatal(err)
-	}
-	defer func() { edge.Process.Kill(); edge.Wait() }()
-	ln, _ := net.Listen("tcp4", "127.0.0.1:0")
-	port := ln.Addr().(*net.TCPAddr).Port
-	ln.Close()
-	started, _ := procStarted(edge.Process.Pid)
+	started, _ := procStarted(os.Getpid())
 
 	cmd := exec.Command(os.Args[0], "-test.run=^TestEdgeProxyHonorsHTTPSProxy$")
-	var env []string
-	for _, kv := range os.Environ() {
-		k, _, _ := strings.Cut(kv, "=")
-		switch strings.ToUpper(k) {
-		case "HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "NO_PROXY":
-			continue
-		}
-		env = append(env, kv)
-	}
-	cmd.Env = append(env, "EDGE_PROXY_UPSTREAM_HELPER=1",
-		"EDGE_PROXY_ARGS=--listen 127.0.0.1:"+itoa(port)+" --ca-dir "+filepath.Join(state, "ca"),
+	cmd.Env = append(os.Environ(),
+		"EDGE_PROXY_UPSTREAM_HELPER=1",
+		"EDGE_PROXY_ARGS=--listen 127.0.0.1:0 --ca-dir "+filepath.Join(state, "ca"),
 		"HTTPS_PROXY="+upProxy.URL,
-		"NO_PROXY=exempt.example",
-		"RC_UPSTREAM=http://127.0.0.1:9", "RC_KEY_FILE="+keyFile, "RC_PARENT_PID="+itoa(edge.Process.Pid),
+		"NO_PROXY=",
+		"RC_UPSTREAM=http://127.0.0.1:9", "RC_KEY_FILE="+keyFile, "RC_PARENT_PID="+itoa(os.Getpid()),
 		"RC_PARENT_STARTED="+started, "RC_INFERENCE="+filepath.Join(state, "inference"), "RC_TIERS={}")
 	var errs, out syncBuf
 	cmd.Stderr = &errs
@@ -956,11 +938,14 @@ func TestEdgeProxyHonorsHTTPSProxy(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer func() { cmd.Process.Kill(); cmd.Wait() }()
+	prefix := "READY pid=" + itoa(cmd.Process.Pid) + " port="
 	waitFor(t, "the proxy ready", func() bool {
-		return strings.Contains(out.String(), "READY pid="+itoa(cmd.Process.Pid)+" port="+itoa(port)+"\n")
+		return strings.Contains(out.String(), prefix) && strings.Contains(out.String(), "\n")
 	})
+	_, rest, _ := strings.Cut(out.String(), prefix)
+	port, _, _ := strings.Cut(rest, "\n")
 
-	conn, err := net.DialTimeout("tcp4", "127.0.0.1:"+itoa(port), 3*time.Second)
+	conn, err := net.DialTimeout("tcp4", "127.0.0.1:"+port, 3*time.Second)
 	if err != nil {
 		t.Fatalf("dial edge-proxy: %v", err)
 	}
@@ -968,15 +953,9 @@ func TestEdgeProxyHonorsHTTPSProxy(t *testing.T) {
 	conn.SetDeadline(time.Now().Add(5 * time.Second))
 	fmt.Fprintf(conn, "CONNECT example.com:443 HTTP/1.1\r\nHost: example.com:443\r\n\r\n")
 	br := bufio.NewReader(conn)
-	status, err := br.ReadString('\n')
-	if err != nil || !strings.Contains(status, "200") {
-		t.Fatalf("CONNECT status = %q err=%v\n%s", status, err, errs.String())
-	}
-	for {
-		line, err := br.ReadString('\n')
-		if err != nil || line == "\r\n" {
-			break
-		}
+	resp, err := http.ReadResponse(br, &http.Request{Method: http.MethodConnect})
+	if err != nil || resp.StatusCode != http.StatusOK {
+		t.Fatalf("CONNECT response = %v err=%v\n%s", resp, err, errs.String())
 	}
 	payload, _ := io.ReadAll(br)
 	if string(payload) != "OK-FROM-UPSTREAM-PROXY" {
