@@ -314,6 +314,14 @@ func resolveJSONSchema(req messagesRequest) string {
 	return compact.String()
 }
 
+func jsonSchemaInstruction(schema string, withTools bool) string {
+	const core = "return ONLY raw JSON matching this schema (no markdown fences): "
+	if withTools {
+		return "When producing your final non-tool-call answer, " + core + schema
+	}
+	return "Return ONLY raw JSON matching this schema (no markdown fences): " + schema
+}
+
 type preparedTurn struct {
 	baseSys        string
 	sys            string
@@ -322,11 +330,16 @@ type preparedTurn struct {
 	prompt         string
 	tag            string
 	tools          []toolDef
+	toolDigests    map[string][32]byte
 	allowed        map[string]bool
 	hasActiveTools bool
-	jsonSchema     string
+	cliJSONSchema  string
 	media          []mediaAttachment
 	msgHashes      [][32]byte
+}
+
+func (pt preparedTurn) fingerprint(model string) [32]byte {
+	return acpSessionFingerprint(model, pt.cliJSONSchema, pt.baseSys)
 }
 
 func (s *Server) buildMessagesPrompt(req messagesRequest) (preparedTurn, error) {
@@ -336,12 +349,13 @@ func (s *Server) buildMessagesPrompt(req messagesRequest) (preparedTurn, error) 
 	}
 	var pt preparedTurn
 	pt.tools = tools
+	pt.toolDigests = buildToolDigests(tools)
 	pt.allowed = allowed
-	pt.jsonSchema = resolveJSONSchema(req)
+	schema := resolveJSONSchema(req)
 	pt.baseSys = textOf(req.System)
 	if len(tools) > 0 {
-		if pt.jsonSchema != "" {
-			schemaNote := "When producing your final non-tool-call answer, return ONLY raw JSON matching this schema (no markdown fences): " + pt.jsonSchema
+		if schema != "" {
+			schemaNote := jsonSchemaInstruction(schema, true)
 			if pt.baseSys != "" {
 				pt.baseSys += "\n\n" + schemaNote
 			} else {
@@ -358,6 +372,7 @@ func (s *Server) buildMessagesPrompt(req messagesRequest) (preparedTurn, error) 
 		pt.toolFooter = formatToolFooter(pt.tag, tools, req.ToolChoice)
 		pt.hasActiveTools = true
 	} else {
+		pt.cliJSONSchema = schema
 		if len(req.Tools) > 0 && req.ToolChoice != nil && req.ToolChoice.Type == "none" {
 			const noToolsNote = "Do not invoke any tools (neither client tools nor your own built-in tools); answer in plain text only."
 			if pt.baseSys != "" {
@@ -441,12 +456,7 @@ func (s *Server) countTokens(w http.ResponseWriter, r *http.Request) {
 	}
 	s.pool.store.setPath(s.SessionStorePath)
 	model := modelid.TrimWindowMarker(req.Model)
-	cliSchema := ""
-	if !pt.hasActiveTools {
-		cliSchema = pt.jsonSchema
-	}
-	fp := acpSessionFingerprint(model, cliSchema, pt.baseSys)
-	if est, ok := s.pool.store.estimateCalibrated(fp, pt.hasActiveTools, pt.tools, pt.msgHashes, req.Messages); ok {
+	if est, ok := s.pool.store.estimateCalibrated(pt.fingerprint(model), pt, req.Messages); ok {
 		writeJSON(w, http.StatusOK, map[string]int{"input_tokens": est})
 		return
 	}
@@ -483,14 +493,10 @@ func (s *Server) messages(w http.ResponseWriter, r *http.Request) {
 		s.pool.setMinWarm(s.MinWarmWorkers)
 	}
 	model := modelid.TrimWindowMarker(req.Model)
-	cliSchema := ""
-	if !pt.hasActiveTools {
-		cliSchema = pt.jsonSchema
-	}
 	opts := agyOpts{
 		model:      model,
 		effort:     resolveEffort(model, req),
-		jsonSchema: cliSchema,
+		jsonSchema: pt.cliJSONSchema,
 		workDir:    s.WorkDir,
 	}
 	turnIn := acpTurnInput{
@@ -499,9 +505,10 @@ func (s *Server) messages(w http.ResponseWriter, r *http.Request) {
 		messagesPrompt: pt.messagesPrompt,
 		fullPrompt:     pt.prompt,
 		fullMedia:      pt.media,
-		fingerprint:    acpSessionFingerprint(model, cliSchema, pt.baseSys),
+		fingerprint:    pt.fingerprint(model),
 		hasTools:       pt.hasActiveTools,
 		tools:          pt.tools,
+		toolDigests:    pt.toolDigests,
 		tag:            pt.tag,
 		msgHashes:      pt.msgHashes,
 		messages:       req.Messages,
@@ -567,13 +574,8 @@ func buildPrompt(system string, msgs []message) string {
 // images or binary documents (including ones inside tool_result blocks) so the
 // adapter can send them natively over ACP.
 func buildPromptWithMedia(system string, msgs []message) (string, []mediaAttachment) {
-	p, media, _ := buildPromptWithMediaAndDigests(system, msgs)
+	p, _, media, _ := buildPromptsWithMediaAndDigests(system, msgs)
 	return p, media
-}
-
-func buildPromptWithMediaAndDigests(system string, msgs []message) (string, []mediaAttachment, [][32]byte) {
-	full, _, media, digests := buildPromptsWithMediaAndDigests(system, msgs)
-	return full, media, digests
 }
 
 // buildPromptsWithMediaAndDigests flattens msgs once, returning both the full

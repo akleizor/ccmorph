@@ -109,6 +109,10 @@ func toolChoiceRule(choice *toolChoice) string {
 	return ""
 }
 
+func toolCallSyntax(tag string) string {
+	return "<" + tag + `>{"name":"TOOL_NAME","input":{...}}</` + tag + ">"
+}
+
 // formatToolInstructions builds the system preamble instructing agy to act as
 // a raw Anthropic Messages API backend and emit client tool calls via <tag>.
 func formatToolInstructions(tag string, tools []toolDef, choice *toolChoice) string {
@@ -124,10 +128,10 @@ func formatToolInstructions(tag string, tools []toolDef, choice *toolChoice) str
 			"1. You are acting strictly as an LLM API backend for an external client harness (Claude Code).\n"+
 			"2. NEVER call or execute any of your own built-in tools (never invoke run_command, view_file, write_to_file, replace_file_content, multi_replace_file_content, sed_file, grep_search, find_by_name, list_dir, search_web, call_mcp_tool, browser_*, invoke_subagent, etc.).\n"+
 			"3. To call one or more of the client's tools listed below, emit one XML block per tool call in this exact raw format (no markdown code fences around the tags):\n"+
-			"%s{\"name\":\"TOOL_NAME\",\"input\":{...}}%s\n"+
+			"%s\n"+
 			"4. You may emit brief text before tool calls and multiple %s...%s blocks for parallel tool calls. After emitting tool call blocks, STOP immediately; do not guess or fabricate tool results.\n"+
 			"%s\nAvailable client tools (JSON):\n%s",
-		openTag, closeTag, openTag, closeTag, reqLine, raw,
+		toolCallSyntax(tag), openTag, closeTag, reqLine, raw,
 	)
 }
 
@@ -137,8 +141,8 @@ func formatToolInstructions(tag string, tools []toolDef, choice *toolChoice) str
 func formatAdditionalTools(tag string, added []toolDef) string {
 	raw, _ := json.Marshal(added)
 	return fmt.Sprintf(
-		"[Newly available client tools (JSON) — invoke using the same <%s>{\"name\":\"TOOL_NAME\",\"input\":{...}}</%s> format:]\n%s",
-		tag, tag, raw,
+		"[Newly available client tools (JSON) — invoke using the same %s format:]\n%s",
+		toolCallSyntax(tag), raw,
 	)
 }
 
@@ -147,8 +151,6 @@ func formatAdditionalTools(tag string, added []toolDef) string {
 // attention. Non-MCP tools (such as Agent, Bash, Read, StructuredOutput) are
 // always named even when many MCP tools are attached.
 func formatToolFooter(tag string, tools []toolDef, choice *toolChoice) string {
-	openTag := "<" + tag + ">"
-	closeTag := "</" + tag + ">"
 	names := make([]string, 0, len(tools))
 	for _, t := range tools {
 		if len(names) < 25 || !strings.HasPrefix(t.Name, "mcp__") {
@@ -166,8 +168,8 @@ func formatToolFooter(tag string, tools []toolDef, choice *toolChoice) string {
 	return fmt.Sprintf(
 		"[Anthropic API Bridge Reminder: Your ONLY usable tools are the client tools declared above (%s%s). "+
 			"Built-in Antigravity tools are disabled. "+
-			"To call a client tool, emit raw %s{\"name\":\"TOOL_NAME\",\"input\":{...}}%s and stop.%s]",
-		strings.Join(names, ", "), extra, openTag, closeTag, req,
+			"To call a client tool, emit raw %s and stop.%s]",
+		strings.Join(names, ", "), extra, toolCallSyntax(tag), req,
 	)
 }
 

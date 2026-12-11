@@ -73,7 +73,9 @@ func Serve(args []string) int {
 	// and the signal closer's srv.Close sweep touches the server's conn state, so
 	// both must finish before Serve returns into os.Exit.
 	var bg sync.WaitGroup
-	sessionStore := filepath.Join(paths.ProfileRoot(), "auth", "agy-acp-sessions.json")
+	// Dot-prefixed so util.SignInFiles (which scans auth/*.json and skips dot
+	// entries like .agy.bridge) never mistakes the session index for a sign-in.
+	sessionStore := filepath.Join(paths.ProfileRoot(), "auth", ".agy-acp-sessions.json")
 	s := &Server{
 		Agy:              *agy,
 		Key:              key,

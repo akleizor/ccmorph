@@ -3,7 +3,7 @@ package agyadapter
 import (
 	"encoding/hex"
 	"encoding/json"
-	"os"
+	"maps"
 	"slices"
 	"sync"
 	"time"
@@ -34,43 +34,28 @@ func (s *acpSession) clone() *acpSession {
 	if s == nil {
 		return nil
 	}
-	c := &acpSession{
+	return &acpSession{
 		sessionID:       s.sessionID,
 		fingerprint:     s.fingerprint,
 		effort:          s.effort,
 		hasTools:        s.hasTools,
+		toolDigests:     maps.Clone(s.toolDigests),
 		msgHashes:       slices.Clone(s.msgHashes),
+		turnMsgIDs:      maps.Clone(s.turnMsgIDs),
 		lastTotalTokens: s.lastTotalTokens,
 		updatedAt:       s.updatedAt,
 	}
-	if len(s.toolDigests) > 0 {
-		c.toolDigests = make(map[string][32]byte, len(s.toolDigests))
-		for k, v := range s.toolDigests {
-			c.toolDigests[k] = v
-		}
-	}
-	if len(s.turnMsgIDs) > 0 {
-		c.turnMsgIDs = make(map[int]string, len(s.turnMsgIDs))
-		for k, v := range s.turnMsgIDs {
-			c.turnMsgIDs[k] = v
-		}
-	}
-	return c
 }
 
 // toolsCompatible reports whether incoming tools are a monotonic superset of
 // the session's previously declared tools with unchanged definitions, returning
 // only the newly added tools to inject in the delta prompt.
-func (s *acpSession) toolsCompatible(hasTools bool, tools []toolDef) ([]toolDef, bool) {
+func (s *acpSession) toolsCompatible(hasTools bool, tools []toolDef, incoming map[string][32]byte) ([]toolDef, bool) {
 	if s == nil || s.hasTools != hasTools {
 		return nil, false
 	}
 	if !hasTools {
 		return nil, true
-	}
-	incoming := make(map[string][32]byte, len(tools))
-	for _, t := range tools {
-		incoming[t.Name] = toolDefDigest(t)
 	}
 	for name, oldDigest := range s.toolDigests {
 		if cur, ok := incoming[name]; !ok || cur != oldDigest {
@@ -86,24 +71,35 @@ func (s *acpSession) toolsCompatible(hasTools bool, tools []toolDef) ([]toolDef,
 	return added, true
 }
 
-func (s *acpSession) matchesContinuation(fp [32]byte, hasTools bool, tools []toolDef, hashes [][32]byte) ([]toolDef, bool) {
+func (s *acpSession) matchesPrefix(fp [32]byte, hashes [][32]byte, allowEqual bool) bool {
 	if s == nil || s.sessionID == "" || s.fingerprint != fp {
+		return false
+	}
+	if allowEqual {
+		if len(hashes) < len(s.msgHashes) {
+			return false
+		}
+	} else if len(hashes) <= len(s.msgHashes) {
+		return false
+	}
+	return slices.Equal(s.msgHashes, hashes[:len(s.msgHashes)])
+}
+
+func (s *acpSession) matchesContinuation(fp [32]byte, hasTools bool, tools []toolDef, digests map[string][32]byte, hashes [][32]byte) ([]toolDef, bool) {
+	if !s.matchesPrefix(fp, hashes, false) {
 		return nil, false
 	}
-	if len(hashes) <= len(s.msgHashes) || !slices.Equal(s.msgHashes, hashes[:len(s.msgHashes)]) {
-		return nil, false
-	}
-	return s.toolsCompatible(hasTools, tools)
+	return s.toolsCompatible(hasTools, tools, digests)
 }
 
 // matchesFork checks whether hashes diverged from s after a recorded assistant
 // messageId (e.g. Claude Code /rewind), returning the common prefix length,
 // the fork point messageId, and any monotonically added tools.
-func (s *acpSession) matchesFork(fp [32]byte, hasTools bool, tools []toolDef, hashes [][32]byte) (prefixLen int, forkMsgID string, added []toolDef, ok bool) {
+func (s *acpSession) matchesFork(fp [32]byte, hasTools bool, tools []toolDef, digests map[string][32]byte, hashes [][32]byte) (prefixLen int, forkMsgID string, added []toolDef, ok bool) {
 	if s == nil || s.sessionID == "" || s.fingerprint != fp || len(s.turnMsgIDs) == 0 {
 		return 0, "", nil, false
 	}
-	added, compat := s.toolsCompatible(hasTools, tools)
+	added, compat := s.toolsCompatible(hasTools, tools, digests)
 	if !compat {
 		return 0, "", nil, false
 	}
@@ -112,13 +108,10 @@ func (s *acpSession) matchesFork(fp [32]byte, hasTools bool, tools []toolDef, ha
 	for common < limit && s.msgHashes[common] == hashes[common] {
 		common++
 	}
-	// Need at least one common message ending at an assistant turn with a known
-	// messageId, and at least one new/changed trailing message in hashes.
-	if common == 0 || common >= len(hashes) {
-		return 0, "", nil, false
-	}
-	// If common == len(s.msgHashes), this is a normal continuation, not a fork.
-	if common == len(s.msgHashes) {
+	// Need a strict common prefix ending at a recorded assistant messageId, plus
+	// at least one trailing message in hashes. common == len(s.msgHashes) is a
+	// normal continuation rather than a fork.
+	if common == 0 || common >= len(hashes) || common == len(s.msgHashes) {
 		return 0, "", nil, false
 	}
 	for p := common; p > 0; p-- {
@@ -254,7 +247,7 @@ func (st *acpSessionStore) loadLocked() {
 	if st.path == "" {
 		return
 	}
-	raw, err := os.ReadFile(st.path)
+	raw, err := paths.ReadRegularFile(st.path)
 	if err != nil {
 		return
 	}
@@ -334,102 +327,79 @@ func (st *acpSessionStore) delete(sessionID string) {
 	st.mu.Lock()
 	defer st.mu.Unlock()
 	st.loadLocked()
-	filtered := st.entries[:0]
-	changed := false
-	for _, e := range st.entries {
-		if e.sessionID == sessionID {
-			changed = true
-			continue
-		}
-		filtered = append(filtered, e)
-	}
-	if changed {
-		st.entries = filtered
+	before := len(st.entries)
+	st.entries = slices.DeleteFunc(st.entries, func(e *acpSession) bool {
+		return e.sessionID == sessionID
+	})
+	if len(st.entries) != before {
 		st.saveLocked()
 	}
 }
 
-func (st *acpSessionStore) findBestContinuation(fp [32]byte, hasTools bool, tools []toolDef, hashes [][32]byte) (*acpSession, []toolDef) {
+// bestEntry returns a clone of the stored session with the highest positive
+// rank returned by rankFn.
+func (st *acpSessionStore) bestEntry(rankFn func(*acpSession) (int, bool)) *acpSession {
 	st.mu.Lock()
 	defer st.mu.Unlock()
 	st.loadLocked()
 	var (
-		best      *acpSession
-		bestAdded []toolDef
+		best     *acpSession
+		bestRank int
 	)
 	for _, e := range st.entries {
-		added, ok := e.matchesContinuation(fp, hasTools, tools, hashes)
+		rank, ok := rankFn(e)
 		if !ok {
 			continue
 		}
-		if best == nil || len(e.msgHashes) > len(best.msgHashes) {
+		if best == nil || rank > bestRank {
 			best = e
-			bestAdded = added
+			bestRank = rank
 		}
 	}
-	return best.clone(), bestAdded
+	return best.clone()
 }
 
-func (st *acpSessionStore) findBestFork(fp [32]byte, hasTools bool, tools []toolDef, hashes [][32]byte) (*acpSession, int, string, []toolDef) {
-	st.mu.Lock()
-	defer st.mu.Unlock()
-	st.loadLocked()
-	var (
-		best       *acpSession
-		bestPrefix int
-		bestMsgID  string
-		bestAdded  []toolDef
-	)
-	for _, e := range st.entries {
-		p, msgID, added, ok := e.matchesFork(fp, hasTools, tools, hashes)
-		if !ok {
-			continue
-		}
-		if best == nil || p > bestPrefix {
-			best = e
-			bestPrefix = p
-			bestMsgID = msgID
-			bestAdded = added
-		}
+func (st *acpSessionStore) findBestContinuation(fp [32]byte, hasTools bool, tools []toolDef, digests map[string][32]byte, hashes [][32]byte) (*acpSession, []toolDef) {
+	best := st.bestEntry(func(e *acpSession) (int, bool) {
+		_, ok := e.matchesContinuation(fp, hasTools, tools, digests, hashes)
+		return len(e.msgHashes), ok
+	})
+	if best == nil {
+		return nil, nil
 	}
-	return best.clone(), bestPrefix, bestMsgID, bestAdded
+	added, _ := best.toolsCompatible(hasTools, tools, digests)
+	return best, added
 }
 
-func (st *acpSessionStore) estimateCalibrated(fp [32]byte, hasTools bool, tools []toolDef, hashes [][32]byte, msgs []message) (int, bool) {
-	st.mu.Lock()
-	defer st.mu.Unlock()
-	st.loadLocked()
-	var (
-		best      *acpSession
-		bestAdded []toolDef
-	)
-	for _, e := range st.entries {
-		if e.lastTotalTokens <= 0 || e.fingerprint != fp {
-			continue
-		}
-		if len(hashes) < len(e.msgHashes) || !slices.Equal(e.msgHashes, hashes[:len(e.msgHashes)]) {
-			continue
-		}
-		added, ok := e.toolsCompatible(hasTools, tools)
-		if !ok {
-			continue
-		}
-		if best == nil || len(e.msgHashes) > len(best.msgHashes) {
-			best = e
-			bestAdded = added
-		}
+func (st *acpSessionStore) findBestFork(fp [32]byte, hasTools bool, tools []toolDef, digests map[string][32]byte, hashes [][32]byte) (*acpSession, int, string, []toolDef) {
+	best := st.bestEntry(func(e *acpSession) (int, bool) {
+		p, _, _, ok := e.matchesFork(fp, hasTools, tools, digests, hashes)
+		return p, ok
+	})
+	if best == nil {
+		return nil, 0, "", nil
 	}
+	p, msgID, added, _ := best.matchesFork(fp, hasTools, tools, digests, hashes)
+	return best, p, msgID, added
+}
+
+func (st *acpSessionStore) estimateCalibrated(fp [32]byte, pt preparedTurn, msgs []message) (int, bool) {
+	best := st.bestEntry(func(e *acpSession) (int, bool) {
+		if e.lastTotalTokens <= 0 || !e.matchesPrefix(fp, pt.msgHashes, true) {
+			return 0, false
+		}
+		_, ok := e.toolsCompatible(pt.hasActiveTools, pt.tools, pt.toolDigests)
+		return len(e.msgHashes), ok
+	})
 	if best == nil {
 		return 0, false
 	}
+	added, _ := best.toolsCompatible(pt.hasActiveTools, pt.tools, pt.toolDigests)
 	est := best.lastTotalTokens
-	if len(hashes) > len(best.msgHashes) {
-		deltaPrompt, deltaMedia := buildPromptWithMedia("", msgs[len(best.msgHashes):])
-		est += estimateTokens(deltaPrompt, deltaMedia)
-	}
-	if len(bestAdded) > 0 {
-		if raw, err := json.Marshal(bestAdded); err == nil {
-			est += estimateTextTokens(string(raw))
+	if len(pt.msgHashes) > len(best.msgHashes) || len(added) > 0 {
+		dp, dm := buildDeltaPrompt(msgs[len(best.msgHashes):], pt.tag, added, pt.toolFooter)
+		if dp != "" || len(dm) > 0 {
+			est += estimateTokens(dp, dm)
 		}
 	}
 	if est < 1 {
