@@ -367,7 +367,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        suite: [launch-1, launch-2, install-1, install-2, configure]
+        suite: [launch-1, launch-2, launch-3, install-1, install-2, install-3, configure]
     runs-on: macos-latest
     timeout-minutes: 30
     steps:
@@ -397,10 +397,12 @@ jobs:
       - name: zsh suite
         run: |
           case "${{ matrix.suite }}" in
-            launch-1)  CCMORPH_TEST_GROUP=0/2 CCMORPH_TEST_JOBS=8 zsh tests/ccmorph_test.zsh ;;
-            launch-2)  CCMORPH_TEST_GROUP=1/2 CCMORPH_TEST_JOBS=8 zsh tests/ccmorph_test.zsh ;;
-            install-1) CCMORPH_INSTALL_GROUP=1/2 CCMORPH_INSTALL_JOBS=8 zsh tests/install_test.zsh ;;
-            install-2) CCMORPH_INSTALL_GROUP=2/2 CCMORPH_INSTALL_JOBS=8 zsh tests/install_test.zsh ;;
+            launch-1)  CCMORPH_TEST_GROUP=0/3 CCMORPH_TEST_JOBS=8 zsh tests/ccmorph_test.zsh ;;
+            launch-2)  CCMORPH_TEST_GROUP=1/3 CCMORPH_TEST_JOBS=8 zsh tests/ccmorph_test.zsh ;;
+            launch-3)  CCMORPH_TEST_GROUP=2/3 CCMORPH_TEST_JOBS=8 zsh tests/ccmorph_test.zsh ;;
+            install-1) CCMORPH_INSTALL_GROUP=1/3 CCMORPH_INSTALL_JOBS=8 zsh tests/install_test.zsh ;;
+            install-2) CCMORPH_INSTALL_GROUP=2/3 CCMORPH_INSTALL_JOBS=8 zsh tests/install_test.zsh ;;
+            install-3) CCMORPH_INSTALL_GROUP=3/3 CCMORPH_INSTALL_JOBS=8 zsh tests/install_test.zsh ;;
             configure) zsh tests/cli_configure_test.zsh ;;
           esac
 
