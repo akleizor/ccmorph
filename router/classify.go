@@ -175,11 +175,6 @@ func writtenLang(prompt string) string {
 // ("in a friendly tone", "into three parts").
 var languageWord = regexp.MustCompile(`(?i)^(english|japanese|korean|french|german|spanish|italian|portuguese|russian|arabic|hindi|thai|vietnamese|indonesian|malay)$`)
 
-// Classify asks the decider for kind and tier, or falls back to keyword rules with a note.
-func Classify(prompt string, d *Decider, timeout time.Duration) (Task, string) {
-	return classifyTask(prompt, d, nil, timeout)
-}
-
 func classifyTask(prompt string, d *Decider, cls *ClassifierConfig, timeout time.Duration) (Task, string) {
 	if d.set() {
 		a, err := d.ask(map[string]any{"task": clipped(prompt)}, map[string]any{
