@@ -1361,21 +1361,17 @@ func (s *streamTurn) delta(text string) {
 	s.pending.WriteString(text)
 	buf := s.pending.String()
 
-	// Check for the earliest stop sequence or tool open tag in buf.
-	tagIdx := -1
-	if s.openTag != "" {
-		tagIdx = strings.Index(buf, s.openTag)
-	}
-	trimmed, matched := applyStopSequences(buf, s.stops)
-	if matched != "" && (tagIdx < 0 || len(trimmed) < tagIdx) {
-		s.emitText(trimmed)
+	// Use the same stop-vs-tag boundary scan as decideTurn.
+	kind, tagIdx, before, matched := scanProseBoundary(buf, s.openTag, s.stops, true)
+	switch kind {
+	case boundaryStop:
+		s.emitText(before)
 		s.pending.Reset()
 		s.stopped = true
 		s.matchedStop = matched
 		return
-	}
-	if tagIdx >= 0 {
-		s.emitText(stripTrailingFenceOpen(buf[:tagIdx]))
+	case boundaryTag:
+		s.emitText(stripTrailingFenceOpen(before))
 		s.pending.Reset()
 		s.toolMode = toolModeHeader
 		s.toolBuf.Reset()
@@ -1385,9 +1381,10 @@ func (s *streamTurn) delta(text string) {
 	}
 	hold := partialSuffixLen(buf, s.needles)
 	if s.openTag != "" {
-		// A ``` line still under construction may turn out to be tool-call
-		// envelope; never flush it before the line resolves.
-		if h := fenceLineHoldback(buf); h > hold {
+		// A ``` fence line (unterminated or completed) may turn out to be
+		// tool-call envelope; hold it until a tag claims it or non-envelope
+		// bytes rule it out.
+		if h := fenceLineHoldback(buf, s.openTag); h > hold {
 			hold = h
 		}
 	}

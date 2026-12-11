@@ -135,6 +135,42 @@ func formatToolFooter(tag string, tools []toolDef, choice *toolChoice) string {
 	)
 }
 
+type proseBoundary int
+
+const (
+	boundaryNone proseBoundary = iota
+	boundaryStop
+	boundaryTag
+)
+
+// scanProseBoundary is the one scan that orders a stop sequence against the
+// tool open tag in buf. A stop sequence wins only when it begins strictly
+// before openTag (or when no openTag is present); openTag wins when a stop
+// begins at or inside it. When holdPartialTag is true (live streaming chunks),
+// an incomplete openTag prefix at the end of buf stands in as a candidate tag
+// start so a stop beginning inside an arriving tag waits until the tag either
+// completes or breaks.
+func scanProseBoundary(buf, openTag string, stops []string, holdPartialTag bool) (kind proseBoundary, idx int, prose string, matched string) {
+	tagIdx := -1
+	if openTag != "" {
+		tagIdx = strings.Index(buf, openTag)
+	}
+	candTagIdx := tagIdx
+	if candTagIdx < 0 && holdPartialTag && openTag != "" {
+		if n := partialSuffixLen(buf, []string{openTag}); n > 0 {
+			candTagIdx = len(buf) - n
+		}
+	}
+	trimmed, stop := applyStopSequences(buf, stops)
+	if stop != "" && (candTagIdx < 0 || len(trimmed) < candTagIdx) {
+		return boundaryStop, len(trimmed), trimmed, stop
+	}
+	if tagIdx >= 0 {
+		return boundaryTag, tagIdx, buf[:tagIdx], ""
+	}
+	return boundaryNone, -1, buf, ""
+}
+
 // decideTurn is the one place the stop-reason / tool-parse rule lives. From
 // the final text, the tool tag, the allowed tool names and the stop
 // sequences — plus the emission state that only a caller can know, entered
@@ -151,66 +187,60 @@ func formatToolFooter(tag string, tools []toolDef, choice *toolChoice) string {
 // caller re-applies the precedence and the rule cannot drift apart.
 func decideTurn(text, tag string, allowed map[string]bool, stops []string, emittedCalls int, emittedStop string) (string, []toolCall, string, string) {
 	var (
-		prose   strings.Builder
-		calls   []toolCall
-		matched string
+		prose    strings.Builder
+		calls    []toolCall
+		matched  string
+		openTag  string
+		closeTag string
 	)
-	if tag == "" || len(allowed) == 0 {
-		trimmed, stop := applyStopSequences(text, stops)
-		prose.WriteString(trimmed)
-		matched = stop
-	} else {
-		openTag := "<" + tag + ">"
-		closeTag := "</" + tag + ">"
-		rest := text
-		for {
-			tagIdx := strings.Index(rest, openTag)
-			trimmed, stop := applyStopSequences(rest, stops)
-			stopIdx := len(trimmed)
-			if stop != "" && (tagIdx < 0 || stopIdx < tagIdx) {
-				prose.WriteString(trimmed)
-				matched = stop
-				break
-			}
-			if tagIdx < 0 {
-				prose.WriteString(rest)
-				break
-			}
-			afterOpen := rest[tagIdx+len(openTag):]
-			end := strings.Index(afterOpen, closeTag)
-			if end < 0 {
-				// Unclosed tag: leave verbatim so nothing is silently lost,
-				// unless a stop sequence truncates inside it.
-				if stop != "" {
-					prose.WriteString(rest[:stopIdx])
-					matched = stop
-				} else {
-					prose.WriteString(rest)
-				}
-				break
-			}
-			if call, ok := decodeToolCall(strings.TrimSpace(afterOpen[:end]), allowed); ok {
-				prose.WriteString(stripTrailingFenceOpen(rest[:tagIdx]))
-				calls = append(calls, call)
-				var stopAfter string
-				rest, stopAfter = afterToolCall(afterOpen[end+len(closeTag):], stops)
-				if stopAfter != "" {
-					matched = stopAfter
-					break
-				}
-				continue
-			}
-			// Not a valid call, so it is not a tool boundary that could outrank
-			// a stop sequence: one inside the tag text still ends the reply.
-			closeIdx := tagIdx + len(openTag) + end + len(closeTag)
-			if stop != "" && stopIdx < closeIdx {
-				prose.WriteString(rest[:stopIdx])
-				matched = stop
-				break
-			}
-			prose.WriteString(rest[:closeIdx])
-			rest = afterOpen[end+len(closeTag):]
+	if tag != "" && len(allowed) > 0 {
+		openTag = "<" + tag + ">"
+		closeTag = "</" + tag + ">"
+	}
+	rest := text
+	for {
+		kind, tagIdx, before, stop := scanProseBoundary(rest, openTag, stops, false)
+		switch kind {
+		case boundaryStop:
+			prose.WriteString(before)
+			matched = stop
+		case boundaryNone:
+			prose.WriteString(rest)
 		}
+		if kind != boundaryTag {
+			break
+		}
+		afterOpen := rest[tagIdx+len(openTag):]
+		end := strings.Index(afterOpen, closeTag)
+		if end < 0 {
+			// Unclosed tag: leave verbatim so nothing is silently lost,
+			// unless a stop sequence truncates inside it.
+			trimmed, unclosedStop := applyStopSequences(rest, stops)
+			prose.WriteString(trimmed)
+			matched = unclosedStop
+			break
+		}
+		if call, ok := decodeToolCall(strings.TrimSpace(afterOpen[:end]), allowed); ok {
+			prose.WriteString(stripTrailingFenceOpen(before))
+			calls = append(calls, call)
+			var stopAfter string
+			rest, stopAfter = afterToolCall(afterOpen[end+len(closeTag):], stops)
+			if stopAfter != "" {
+				matched = stopAfter
+				break
+			}
+			continue
+		}
+		// Not a valid call, so it is not a tool boundary that could outrank
+		// a stop sequence: one inside the tag text still ends the reply.
+		closeIdx := tagIdx + len(openTag) + end + len(closeTag)
+		if trimmed, badStop := applyStopSequences(rest, stops); badStop != "" && len(trimmed) < closeIdx {
+			prose.WriteString(trimmed)
+			matched = badStop
+			break
+		}
+		prose.WriteString(rest[:closeIdx])
+		rest = afterOpen[end+len(closeTag):]
 	}
 	if matched == "" {
 		matched = emittedStop
@@ -245,21 +275,18 @@ func afterToolCall(raw string, stops []string) (string, string) {
 }
 
 // unresolvedAfterCall reports whether post-call bytes could still change the
-// afterToolCall decision as more of the stream arrives: the closing fence
-// line may still be arriving (partial backticks, or no line-ending newline
-// yet), or a stop sequence that began inside the fence bytes may complete
-// across the boundary. Held trailer bytes re-enter afterToolCall with each
-// delta and resolve at end of turn.
+// afterToolCall decision as more of the stream arrives: no post-call bytes have
+// arrived yet, the closing fence line may still be arriving (partial backticks,
+// or no line-ending newline yet), or a stop sequence that began inside the
+// fence bytes may complete across the boundary. Held trailer bytes re-enter
+// afterToolCall with each delta and resolve at end of turn.
 func unresolvedAfterCall(raw string, stops []string) bool {
-	if raw == "" {
-		return false
-	}
 	trimmed := strings.TrimLeft(raw, " \t\r\n")
 	if !strings.Contains(trimmed, "\n") {
 		if strings.HasPrefix("```", trimmed) {
 			return true
 		}
-		if strings.HasPrefix(trimmed, "```") && strings.TrimLeft(trimmed[3:], " \t") == "" {
+		if strings.HasPrefix(trimmed, "```") && strings.TrimLeft(trimmed[3:], " \t\r") == "" {
 			return true
 		}
 	}
@@ -277,23 +304,29 @@ func unresolvedAfterCall(raw string, stops []string) bool {
 	return false
 }
 
-// fenceLineHoldback returns how many trailing bytes of buf form an
-// unterminated line that could still be a ``` envelope line: a partial fence
-// prefix, or backticks followed by any text without a line break yet. Those
-// lines resolve as envelope (stripTrailingFenceOpen consumes them before a
-// tool tag) or as prose once the line ends; flushing one early can emit as
-// visible text the bytes both whole-turn paths consume as envelope when a
-// tool call follows, so streaming holds them. Zero means the last line
-// cannot become a fence line and may be flushed.
-func fenceLineHoldback(buf string) int {
-	ls := strings.LastIndexByte(buf, '\n')
-	line := buf[ls+1:]
-	trimmed := strings.TrimLeft(line, " \t")
-	if trimmed == "" {
-		return 0
+// fenceLineHoldback returns how many trailing bytes of buf must stay held so a
+// ``` fence line that stripTrailingFenceOpen would consume before a tool tag is
+// never flushed as prose before the tag arrives or is ruled out. It holds:
+//   - a completed or trailing fence-open line (``` or ```info) followed only by
+//     whitespace and an optional partial prefix of openTag; and
+//   - an unterminated trailing line that is still a partial ``` prefix.
+// Zero means no trailing bytes can become envelope and all may be flushed.
+func fenceLineHoldback(buf, openTag string) int {
+	tagHold := 0
+	if openTag != "" {
+		tagHold = partialSuffixLen(buf, []string{openTag})
 	}
-	if strings.HasPrefix("```", trimmed) || strings.HasPrefix(trimmed, "```") {
-		return len(line)
+	head := buf[:len(buf)-tagHold]
+	if stripped := stripTrailingFenceOpen(head); len(stripped) < len(head) {
+		return len(buf) - len(stripped)
+	}
+	if tagHold == 0 {
+		ls := strings.LastIndexByte(head, '\n')
+		line := head[ls+1:]
+		trimmed := strings.TrimLeft(line, " \t")
+		if trimmed != "" && strings.HasPrefix("```", trimmed) {
+			return len(line)
+		}
 	}
 	return 0
 }

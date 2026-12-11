@@ -415,6 +415,133 @@ func TestStopRuleGoldenParityStreamingAndNonStreaming(t *testing.T) {
 				stopReason: "tool_use",
 			},
 		},
+		{
+			name:     "stop inside a valid call payload",
+			tag:      tag,
+			response: "checking\n" + closed(`{"name":"Read","input":{"path":"STOP.txt"}}`),
+			stops:    []string{"STOP"},
+			want: golden{
+				text:       "checking\n",
+				blocks:     []string{"text:checking\n", `tool:Read:{"path":"STOP.txt"}`},
+				stopReason: "tool_use",
+			},
+		},
+		{
+			name:     "stop begins inside the open tag",
+			tag:      tag,
+			response: "hi " + closed(`{"name":"Read","input":{"path":"a.txt"}}`),
+			stops:    []string{"<cc"},
+			want: golden{
+				text:       "hi ",
+				blocks:     []string{"text:hi ", `tool:Read:{"path":"a.txt"}`},
+				stopReason: "tool_use",
+			},
+		},
+		{
+			name:     "stop strictly inside the open tag",
+			tag:      tag,
+			response: "hi " + closed(`{"name":"Read","input":{"path":"a.txt"}}`),
+			stops:    []string{"morph"},
+			want: golden{
+				text:       "hi ",
+				blocks:     []string{"text:hi ", `tool:Read:{"path":"a.txt"}`},
+				stopReason: "tool_use",
+			},
+		},
+		{
+			name:     "empty stop-sequence entries are skipped",
+			tag:      tag,
+			response: "keep STOP drop",
+			stops:    []string{"", "STOP", ""},
+			forbid:   []string{"STOP", "drop"},
+			want: golden{
+				text:       "keep ",
+				blocks:     []string{"text:keep "},
+				stopReason: "stop_sequence",
+				stopSeq:    "STOP",
+			},
+		},
+		{
+			name:     "disallowed tag stays verbatim prose and scanning continues",
+			tag:      tag,
+			response: "pre " + closed(`{"name":"Unknown","input":{}}`) + " mid " + closed(`{"name":"Read","input":{"path":"a.txt"}}`),
+			stops:    nil,
+			want: golden{
+				text:       "pre " + closed(`{"name":"Unknown","input":{}}`) + " mid ",
+				blocks:     []string{"text:pre " + closed(`{"name":"Unknown","input":{}}`) + " mid ", `tool:Read:{"path":"a.txt"}`},
+				stopReason: "tool_use",
+			},
+		},
+		{
+			name:     "completed empty fence line before tool tag",
+			tag:      tag,
+			response: "a\n```\n" + closed(`{"name":"Read","input":{"path":"a.txt"}}`) + "\n```\n",
+			stops:    nil,
+			forbid:   []string{"```"},
+			want: golden{
+				text:       "a\n",
+				blocks:     []string{"text:a\n", `tool:Read:{"path":"a.txt"}`},
+				stopReason: "tool_use",
+			},
+		},
+		{
+			name:     "completed info fence line before tool tag",
+			tag:      tag,
+			response: "a\n```json\n" + closed(`{"name":"Read","input":{"path":"a.txt"}}`) + "\n```\n",
+			stops:    nil,
+			forbid:   []string{"```", "json"},
+			want: golden{
+				text:       "a\n",
+				blocks:     []string{"text:a\n", `tool:Read:{"path":"a.txt"}`},
+				stopReason: "tool_use",
+			},
+		},
+		{
+			name:     "completed empty fence line before tool tag then stop",
+			tag:      tag,
+			response: "a\n```\n" + closed(`{"name":"Read","input":{"path":"a.txt"}}`) + "\n```\n\nHuman: trailing",
+			stops:    []string{"\n\nHuman:"},
+			forbid:   []string{"```", "Human:", "trailing"},
+			want: golden{
+				text:       "a\n",
+				blocks:     []string{"text:a\n", `tool:Read:{"path":"a.txt"}`},
+				stopReason: "tool_use",
+			},
+		},
+		{
+			name:     "completed info fence line before tool tag then stop",
+			tag:      tag,
+			response: "a\n```json\n" + closed(`{"name":"Read","input":{"path":"a.txt"}}`) + "\n```\n\nHuman: trailing",
+			stops:    []string{"\n\nHuman:"},
+			forbid:   []string{"```", "json", "Human:", "trailing"},
+			want: golden{
+				text:       "a\n",
+				blocks:     []string{"text:a\n", `tool:Read:{"path":"a.txt"}`},
+				stopReason: "tool_use",
+			},
+		},
+		{
+			name:     "fence line followed by ordinary prose is not lost",
+			tag:      tag,
+			response: "before\n```json\n{\"k\":1}\n```\nafter",
+			stops:    nil,
+			want: golden{
+				text:       "before\n```json\n{\"k\":1}\n```\nafter",
+				blocks:     []string{"text:before\n```json\n{\"k\":1}\n```\nafter"},
+				stopReason: "end_turn",
+			},
+		},
+		{
+			name:     "trailing fence line at end of prose is not lost",
+			tag:      tag,
+			response: "before\n```json\n",
+			stops:    nil,
+			want: golden{
+				text:       "before\n```json\n",
+				blocks:     []string{"text:before\n```json\n"},
+				stopReason: "end_turn",
+			},
+		},
 	}
 
 	// sseGolden rebuilds visible blocks from the SSE events a streamTurn wrote.
