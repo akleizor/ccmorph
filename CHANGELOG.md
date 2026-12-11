@@ -7,6 +7,13 @@
 
 ## Unreleased
 
+## v0.6.0 — 2026-12-11
+
+### Changed
+
+- Simplified `ccmorph router` from 10 subcommands to 6: `on`/`off` now take an optional profile name (replacing `enable`/`disable`), and `accept` moved under `report accept` (#1355).
+- Consolidated 5 overlapping top-level commands (26 → 21) and removed the `Advanced troubleshooting` section from `help all`: `cred` → `get <profile> api_key`, `price` → `models price`, `context` → `models context`, `probe` (and legacy `measure`) → `models probe`, `check` → `doctor check`. Every retired command remains reserved and prints a copy-pasteable replacement hint (#1357).
+
 ## v0.5.59 — 2026-12-11
 
 ### Added
