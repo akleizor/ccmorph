@@ -2,6 +2,7 @@ package cli
 
 import (
 	"bufio"
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -318,8 +319,9 @@ var claudeStatusRE = regexp.MustCompile(`"loggedIn":\s*(true|false)`)
 // the spawn and the install the core still held the default disposition — kill —
 // and a cancel landing there died before Wait, release and rollback, leaving a
 // half-made profile home and its lock to block the name. Registered first, a
-// signal that arrives before attach is held and applied the moment the child
-// exists, and every path from before Start to after Wait ends as `login failed`
+// signal that arrives before attach — or between two children, with the first
+// already reaped — is held and applied the moment a live child exists, and
+// every path from before Start to after the last Wait ends as `login failed`
 // with the rollback run.
 type signInSignalGuard struct {
 	sigs      chan os.Signal
@@ -327,14 +329,22 @@ type signInSignalGuard struct {
 	once      sync.Once     // release() joins exactly once
 	mu        sync.Mutex
 	child     *os.Process      // nil until attach names the child
-	pending   []syscall.Signal // signals held while child was nil
+	pending   []syscall.Signal // banked while no live child can take them
 	signalled bool             // any of the three has arrived
 }
 
 // startSignInSignalGuard registers the handler synchronously — the moment it
 // returns, SIGHUP, SIGTERM and SIGINT go to the channel instead of the default
 // disposition — and starts the one goroutine that forwards what arrives to the
-// child the guard holds, or banks it until attach names one.
+// child the guard holds, or banks it until attach names one. A forward that
+// fails because the named child is already reaped re-banks the signal for the
+// next attach: subBrowserLogin names two children in turn, and a signal that
+// lands between login's Wait reaping the first and attach naming the readback
+// child has no live target — dropping it there would leave the readback child
+// waiting on a signal that arrived and was thrown away. The forward runs under
+// the same lock attach takes to swap children, so every signal is ordered
+// either before or after a swap, never between reading a child and killing it:
+// each delivery either reaches a live child or is banked for the next one.
 func startSignInSignalGuard() *signInSignalGuard {
 	g := &signInSignalGuard{
 		sigs: make(chan os.Signal, 4),
@@ -350,22 +360,24 @@ func startSignInSignalGuard() *signInSignalGuard {
 			}
 			g.mu.Lock()
 			g.signalled = true
-			p := g.child
-			if p == nil {
+			if p := g.child; p == nil {
+				g.pending = append(g.pending, sig)
+			} else if err := p.Signal(sig); err != nil {
+				// The named child is gone (its Wait reaped it): not
+				// delivered, not lost — banked for the next attach.
 				g.pending = append(g.pending, sig)
 			}
 			g.mu.Unlock()
-			if p != nil {
-				_ = p.Signal(sig) // the child may already be gone
-			}
 		}
 	}()
 	return g
 }
 
-// attach names the child and hands it every signal the guard held before it
-// existed: the child owns the wait from here, and a terminal sends it the
-// signals too (GH-837). A nil child keeps the guard holding.
+// attach names the child and hands it every signal the guard banked while no
+// live child could take them: the child owns the wait from here, and a
+// terminal sends it the signals too (GH-837). A nil child keeps the guard
+// holding. A replayed signal whose child turned out to be gone by the time it
+// was sent is banked again rather than dropped.
 func (g *signInSignalGuard) attach(child *os.Process) {
 	if child == nil {
 		return
@@ -376,7 +388,11 @@ func (g *signInSignalGuard) attach(child *os.Process) {
 	g.pending = nil
 	g.mu.Unlock()
 	for _, sig := range held {
-		_ = child.Signal(sig) // the child may already be gone
+		if err := child.Signal(sig); err != nil {
+			g.mu.Lock()
+			g.pending = append(g.pending, sig)
+			g.mu.Unlock()
+		}
 	}
 }
 
@@ -439,21 +455,45 @@ func (l *launcher) subBrowserLogin(name string) (string, bool) {
 	// A signal between Start and this line was held; attach forwards it now.
 	guard.attach(login.Process)
 	err := login.Wait()
-	guard.release()
 	if err != nil || guard.interrupted() {
 		// interrupted() as well as err: a cancel that landed while the child
 		// exited reads as a cancelled sign-in, not a signed-in one, and the
 		// readback below must not run on it.
+		guard.release()
 		l.err("login failed")
 		return "", false
 	}
-	out, err := l.claudeAuth(dir, "status").CombinedOutput()
+	// The window #1361 closes runs through the whole sign-in, not only to
+	// login.Wait: the readback is the sign-in naming the profile, and a
+	// guard released here left the status child spawned unguarded — a
+	// SIGTERM during the readback took the default disposition, exit 143,
+	// no `login failed`, no rollback. CombinedOutput has no attach point,
+	// so the readback child is started by hand and put under the same guard
+	// on the same terms as the login child.
+	var out bytes.Buffer
+	status := l.claudeAuth(dir, "status")
+	status.Stdout, status.Stderr = &out, &out
+	if status.Start() != nil {
+		guard.release()
+		l.err("could not read authentication status")
+		return "", false
+	}
+	guard.attach(status.Process)
+	err = status.Wait()
+	guard.release()
+	// interrupted() before err: a cancel that landed mid-readback is the
+	// sign-in being cancelled — `login failed` and the rollback — whatever
+	// the child's exit turned out to be, exactly as at the login's Wait.
+	if guard.interrupted() {
+		l.err("login failed")
+		return "", false
+	}
 	if err != nil {
 		l.err("could not read authentication status")
 		return "", false
 	}
 	email := ""
-	if m := emailRE.FindSubmatch(out); m != nil {
+	if m := emailRE.FindSubmatch(out.Bytes()); m != nil {
 		email = string(m[1])
 	}
 	if email == "" || strings.ContainsAny(email, "\r\n") {

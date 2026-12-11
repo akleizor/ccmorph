@@ -698,7 +698,12 @@ type addSubSignInFixture struct {
 	state, home, tmp, bin string
 }
 
-func newAddSubSignInFixture(dir, loginScript string) (*addSubSignInFixture, error) {
+// addSubSignInStatusOK is the healthy readback — a signed-in profile the
+// cancel tests must never be able to name. The readback-cancel test hands
+// the stub a different `auth status` script instead.
+const addSubSignInStatusOK = `printf '{"loggedIn": true, "email": "a@example.com"}\n'`
+
+func newAddSubSignInFixture(dir, loginScript, statusScript string) (*addSubSignInFixture, error) {
 	f := &addSubSignInFixture{
 		state: filepath.Join(dir, "state"),
 		home:  filepath.Join(dir, "home"),
@@ -710,14 +715,16 @@ func newAddSubSignInFixture(dir, loginScript string) (*addSubSignInFixture, erro
 			return nil, err
 		}
 	}
-	// The stub signs out instantly, and on `auth login` runs loginScript; the
-	// streams close there so a failure killed whole cannot leave a sleep
-	// holding the caller's pipes, and on `status` answers a valid readback —
-	// read on a path these tests must never reach.
+	// The stub signs out instantly, on `auth login` runs loginScript, and on
+	// `status` runs statusScript; the streams close wherever a script blocks,
+	// so a failure killed whole cannot leave a sleep holding the caller's
+	// pipes. Tools are exec'd by absolute path, never through the child's
+	// PATH: the PATH is test-supplied and a planted tool must not be able to
+	// decide an outcome (REVIEW.md rule 3).
 	claude := "#!/bin/sh\ncase \"$1 $2\" in\n" +
 		"  \"auth logout\") exit 0 ;;\n" +
 		"  \"auth login\") " + loginScript + " ;;\n" +
-		"  \"auth status\") printf '{\"loggedIn\": true, \"email\": \"a@example.com\"}\\n' ;;\n" +
+		"  \"auth status\") " + statusScript + " ;;\n" +
 		"esac\nexit 0\n"
 	if err := os.WriteFile(filepath.Join(f.bin, "claude"), []byte(claude), 0o755); err != nil {
 		return nil, err
@@ -787,18 +794,20 @@ func assertSignInCancelled(t *testing.T, waitErr error, stderr, state string) {
 	}
 }
 
-// runAddSubSignInCancel runs one cancel iteration in its own throwaway world.
-// signalAtBanner == 0: the fake claude sends SIGINT to the core the instant
-// `auth login` starts, then execs sleep with its streams closed, so the
-// forwarded SIGINT is what ends the child and the child outlives any window
-// the signal was sent in. signalAtBanner != 0: the login is a plain sleep and
-// this test sends that signal the instant the cancel banner reads. Fixed, the
-// guard was registered before Start, so every delivery is held or forwarded
-// and the iteration lands on `login failed` + rollback; unfixed, a delivery
-// between the spawn and signal.Notify killed the core and lands red. Safe to
-// call from a worker goroutine: every failure reports and returns, nothing
-// calls the Fatal family off the test goroutine.
-func runAddSubSignInCancel(t *testing.T, loginScript string, signalAtBanner syscall.Signal) {
+// runAddSubSignInCancel runs one cancel iteration in its own throwaway
+// world, with the fake claude's two live legs scripted (loginScript,
+// statusScript). signalAtBanner == 0: the script itself signals the core
+// (`kill -… "$PPID"`) — from the login leg or the readback leg — and the
+// child then blocks or exits, so the signal reaches the core wherever the
+// iteration's window puts it. signalAtBanner != 0: the login is a plain
+// sleep and this test sends that signal the instant the cancel banner
+// reads. Fixed, the guard covers every leg from before each spawn to after
+// the last Wait, so every delivery is held or forwarded and the iteration
+// lands on `login failed` + rollback; unfixed, a delivery in any leg's
+// window killed the core and lands red. Safe to call from a worker
+// goroutine: every failure reports and returns, nothing calls the Fatal
+// family off the test goroutine.
+func runAddSubSignInCancel(t *testing.T, loginScript, statusScript string, signalAtBanner syscall.Signal) {
 	t.Helper()
 	dir, err := os.MkdirTemp("", "ccmorph-signin-window.")
 	if err != nil {
@@ -806,7 +815,7 @@ func runAddSubSignInCancel(t *testing.T, loginScript string, signalAtBanner sysc
 		return
 	}
 	t.Cleanup(func() { _ = os.RemoveAll(dir) })
-	f, err := newAddSubSignInFixture(dir, loginScript)
+	f, err := newAddSubSignInFixture(dir, loginScript, statusScript)
 	if err != nil {
 		t.Errorf("fixture: %v", err)
 		return
@@ -905,7 +914,7 @@ func TestAddSubSignInSelfSignallingChildAlwaysCancelsCleanly(t *testing.T) {
 		go func() {
 			defer wg.Done()
 			for range slots {
-				runAddSubSignInCancel(t, `kill -INT "$PPID"; exec sleep 60 >/dev/null 2>&1`, 0)
+				runAddSubSignInCancel(t, `kill -INT "$PPID"; exec /bin/sleep 60 >/dev/null 2>&1`, addSubSignInStatusOK, 0)
 			}
 		}()
 	}
@@ -913,8 +922,8 @@ func TestAddSubSignInSelfSignallingChildAlwaysCancelsCleanly(t *testing.T) {
 }
 
 // Issue #1361, the Ctrl-C-at-the-banner case the zsh suite aims from outside:
-// the fake claude's login just execs sleep 60 (streams closed), and the test
-// signals the core the instant the banner that invites Ctrl-C reads. The
+// the fake claude's login just execs /bin/sleep 60 (streams closed), and the
+// test signals the core the instant the banner that invites Ctrl-C reads. The
 // signal races the spawn and — unfixed — the still-installing guard, so
 // before the fix a delivery in that window killed the core: signaled exit,
 // no `login failed`, leftover state. Fixed, the guard is registered before
@@ -925,8 +934,29 @@ func TestAddSubSignInInterruptAtBannerAlwaysCancelsCleanly(t *testing.T) {
 	for _, sig := range []syscall.Signal{syscall.SIGINT, syscall.SIGTERM, syscall.SIGHUP} {
 		t.Run(sig.String(), func(t *testing.T) {
 			for i := 0; i < 10; i++ {
-				runAddSubSignInCancel(t, `exec sleep 60 >/dev/null 2>&1`, sig)
+				runAddSubSignInCancel(t, `exec /bin/sleep 60 >/dev/null 2>&1`, addSubSignInStatusOK, sig)
 			}
 		})
+	}
+}
+
+// Issue #1361, the readback leg of the window: a guard released at the
+// login's Wait left `claude auth status` spawned with no signal registered
+// at all — the merge gate's own reproduction, where a SIGTERM during the
+// readback exited 143, printed no `login failed`, and left the profile home
+// and the live lock behind. Here the login exits clean and the readback
+// sends SIGTERM to the core and then blocks, so the iteration can only end
+// once the core has taken the signal: the status child never signals itself,
+// so on a fixed core it is the guard forwarding the signal — directly, or
+// re-held across the leg where the guard still names the reaped login child
+// and replayed at attach — that kills the blocked sleep, which is what lets
+// status.Wait return and the cancel path print `login failed` with the
+// rollback; on a core whose guard went off before the readback, the
+// delivered SIGTERM meets the default disposition instead and the core dies
+// signaled, red at the first iteration.
+func TestAddSubSignInInterruptDuringStatusReadbackAlwaysCancelsCleanly(t *testing.T) {
+	for i := 0; i < 10; i++ {
+		runAddSubSignInCancel(t, "exit 0",
+			`kill -TERM "$PPID"; exec /bin/sleep 60 >/dev/null 2>&1`, 0)
 	}
 }
