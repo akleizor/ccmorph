@@ -923,12 +923,14 @@ func TestEdgeProxyHonorsHTTPSProxy(t *testing.T) {
 	write(t, keyFile, []byte("sk-route-key"))
 	started, _ := procStarted(os.Getpid())
 
+	for _, k := range []string{"HTTP_PROXY", "http_proxy", "HTTPS_PROXY", "https_proxy", "ALL_PROXY", "all_proxy", "NO_PROXY", "no_proxy"} {
+		t.Setenv(k, "")
+	}
+	t.Setenv("HTTPS_PROXY", upProxy.URL)
 	cmd := exec.Command(os.Args[0], "-test.run=^TestEdgeProxyHonorsHTTPSProxy$")
 	cmd.Env = append(os.Environ(),
 		"EDGE_PROXY_UPSTREAM_HELPER=1",
 		"EDGE_PROXY_ARGS=--listen 127.0.0.1:0 --ca-dir "+filepath.Join(state, "ca"),
-		"HTTPS_PROXY="+upProxy.URL,
-		"NO_PROXY=",
 		"RC_UPSTREAM=http://127.0.0.1:9", "RC_KEY_FILE="+keyFile, "RC_PARENT_PID="+itoa(os.Getpid()),
 		"RC_PARENT_STARTED="+started, "RC_INFERENCE="+filepath.Join(state, "inference"), "RC_TIERS={}")
 	var errs, out syncBuf

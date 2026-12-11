@@ -303,7 +303,7 @@ def test_edge_proxy_reads_proxy_from_local_sh(tmp_path):
     up_port = upstream.getsockname()[1]
 
     def accept_once():
-        upstream.settimeout(5)
+        upstream.settimeout(HANG_TIMEOUT)
         try:
             conn, _ = upstream.accept()
             data = conn.recv(4096)
@@ -336,14 +336,14 @@ def test_edge_proxy_reads_proxy_from_local_sh(tmp_path):
         ready = proc.stdout.readline()
         assert ready.startswith("READY "), (ready, proc.stderr.read())
         edge_port = int(ready.split("port=")[1].strip())
-        cli = socket.create_connection(("127.0.0.1", edge_port), timeout=5.0)
+        cli = socket.create_connection(("127.0.0.1", edge_port), timeout=HANG_TIMEOUT)
         cli.sendall(b"CONNECT example.com:443 HTTP/1.1\r\nHost: example.com:443\r\n\r\n")
         cli.recv(4096)
         cli.close()
-        t.join(timeout=5.0)
+        t.join(timeout=HANG_TIMEOUT)
     finally:
         proc.terminate()
-        proc.wait(timeout=5.0)
+        proc.wait(timeout=HANG_TIMEOUT)
         upstream.close()
     assert received and received[0].startswith("CONNECT example.com:443 "), received
 
