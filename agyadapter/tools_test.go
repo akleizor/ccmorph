@@ -232,6 +232,297 @@ func TestMessagesToolCallingNonStreamingAndStreaming(t *testing.T) {
 	})
 }
 
+// TestStopRuleGoldenParityStreamingAndNonStreaming pins the single
+// stop-reason / tool-parse rule: the same upstream text, tools and stop
+// sequences driven through the streaming turn (chunked deltas and a
+// result-only turn) and through the non-streaming builder must yield the
+// same ordered visible blocks and the same stop_reason/stop_sequence.
+// Rows include tool-call-then-stop-sequence, stop-before-tool, stop-only,
+// unclosed-tag, and a plain end_turn baseline (issue #1338).
+func TestStopRuleGoldenParityStreamingAndNonStreaming(t *testing.T) {
+	const tag = "ccmorph_tool_call_golden"
+	allowed := map[string]bool{"Read": true, "Bash": true}
+	open := "<" + tag + ">"
+	closed := func(payload string) string { return open + payload + "</" + tag + ">" }
+
+	type golden struct {
+		text       string
+		blocks     []string
+		stopReason string
+		stopSeq    string
+	}
+
+	type turnCase struct {
+		name     string
+		tag      string
+		response string
+		stops    []string
+		forbid   []string // substrings that must never reach the client
+		want     golden
+	}
+	cases := []turnCase{
+		{
+			name:     "tool call then stop sequence",
+			tag:      tag,
+			response: "working\n" + closed(`{"name":"Read","input":{"path":"a.txt"}}`) + "\n\nHuman: trailing\n",
+			stops:    []string{"\n\nHuman:"},
+			forbid:   []string{"Human:", "trailing"},
+			want: golden{
+				text:       "working\n",
+				blocks:     []string{"text:working\n", `tool:Read:{"path":"a.txt"}`},
+				stopReason: "tool_use",
+			},
+		},
+		{
+			name:     "stop sequence before tool tag",
+			tag:      tag,
+			response: "hello STOP then " + closed(`{"name":"Read","input":{}}`),
+			stops:    []string{"STOP"},
+			forbid:   []string{"STOP", "then"},
+			want: golden{
+				text:       "hello ",
+				blocks:     []string{"text:hello "},
+				stopReason: "stop_sequence",
+				stopSeq:    "STOP",
+			},
+		},
+		{
+			name:     "stop sequence only",
+			tag:      tag,
+			response: "first part STOP trailing ignored",
+			stops:    []string{"STOP"},
+			forbid:   []string{"STOP", "ignored"},
+			want: golden{
+				text:       "first part ",
+				blocks:     []string{"text:first part "},
+				stopReason: "stop_sequence",
+				stopSeq:    "STOP",
+			},
+		},
+		{
+			name:     "unclosed tag stays verbatim prose",
+			tag:      tag,
+			response: "trailing " + open + `{"name":"Read"`,
+			stops:    nil,
+			want: golden{
+				text:       "trailing " + open + `{"name":"Read"`,
+				blocks:     []string{"text:trailing " + open + `{"name":"Read"`},
+				stopReason: "end_turn",
+			},
+		},
+		{
+			name:     "plain end_turn",
+			tag:      tag,
+			response: "no tools here",
+			stops:    nil,
+			want: golden{
+				text:       "no tools here",
+				blocks:     []string{"text:no tools here"},
+				stopReason: "end_turn",
+			},
+		},
+		{
+			name:     "stop sequence with no tool tag declared",
+			tag:      "",
+			response: "first STOP rest",
+			stops:    []string{"STOP"},
+			forbid:   []string{"STOP", "rest"},
+			want: golden{
+				text:       "first ",
+				blocks:     []string{"text:first "},
+				stopReason: "stop_sequence",
+				stopSeq:    "STOP",
+			},
+		},
+		{
+			name:     "earliest of several stop sequences wins",
+			tag:      "",
+			response: "x AA y STOP z",
+			stops:    []string{"STOP", "AA"},
+			forbid:   []string{"AA", "STOP", "y", "z"},
+			want: golden{
+				text:       "x ",
+				blocks:     []string{"text:x "},
+				stopReason: "stop_sequence",
+				stopSeq:    "AA",
+			},
+		},
+		{
+			name:     "stop sequence inside a malformed tag truncates there",
+			tag:      tag,
+			response: open + "bad STOP json}</" + tag + ">",
+			stops:    []string{"STOP"},
+			forbid:   []string{"STOP", "json"},
+			want: golden{
+				text:       open + "bad ",
+				blocks:     []string{"text:" + open + "bad "},
+				stopReason: "stop_sequence",
+				stopSeq:    "STOP",
+			},
+		},
+	}
+
+	// sseGolden rebuilds visible blocks from the SSE events a streamTurn wrote.
+	sseGolden := func(t *testing.T, sse string) golden {
+		t.Helper()
+		var g golden
+		kinds := map[int]string{}
+		names := map[int]string{}
+		texts := map[int]*strings.Builder{}
+		inputs := map[int]*strings.Builder{}
+		maxIdx := -1
+		for _, chunk := range strings.Split(sse, "\n\n") {
+			_, data, ok := strings.Cut(chunk, "\ndata: ")
+			if !ok {
+				continue
+			}
+			var ev struct {
+				Type         string `json:"type"`
+				Index        *int   `json:"index"`
+				ContentBlock *struct {
+					Type string `json:"type"`
+					Name string `json:"name"`
+				} `json:"content_block"`
+				Delta struct {
+					Type         string `json:"type"`
+					Text         string `json:"text"`
+					PartialJSON  string `json:"partial_json"`
+					StopReason   string `json:"stop_reason"`
+					StopSequence any    `json:"stop_sequence"`
+				} `json:"delta"`
+			}
+			if err := json.Unmarshal([]byte(data), &ev); err != nil {
+				t.Fatalf("undecodable SSE data %q: %v", data, err)
+			}
+			switch ev.Type {
+			case "content_block_start":
+				idx := *ev.Index
+				if idx > maxIdx {
+					maxIdx = idx
+				}
+				kinds[idx] = ev.ContentBlock.Type
+				names[idx] = ev.ContentBlock.Name
+				texts[idx] = &strings.Builder{}
+				inputs[idx] = &strings.Builder{}
+			case "content_block_delta":
+				idx := *ev.Index
+				switch ev.Delta.Type {
+				case "text_delta":
+					texts[idx].WriteString(ev.Delta.Text)
+				case "input_json_delta":
+					inputs[idx].WriteString(ev.Delta.PartialJSON)
+				}
+			case "message_delta":
+				g.stopReason = ev.Delta.StopReason
+				switch seq := ev.Delta.StopSequence.(type) {
+				case nil:
+					g.stopSeq = ""
+				case string:
+					g.stopSeq = seq
+				default:
+					t.Fatalf("stop_sequence = %#v", ev.Delta.StopSequence)
+				}
+			}
+		}
+		var all strings.Builder
+		for idx := 0; idx <= maxIdx; idx++ {
+			switch kinds[idx] {
+			case "text":
+				txt := texts[idx].String()
+				if txt == "" {
+					continue
+				}
+				all.WriteString(txt)
+				g.blocks = append(g.blocks, "text:"+txt)
+			case "tool_use":
+				g.blocks = append(g.blocks, "tool:"+names[idx]+":"+inputs[idx].String())
+			}
+		}
+		g.text = all.String()
+		return g
+	}
+
+	streamGolden := func(t *testing.T, tc turnCase, chunked bool) golden {
+		t.Helper()
+		rec := httptest.NewRecorder()
+		s := newStreamTurn(rec, "msg_parity", "model-parity", tc.tag, allowed, tc.stops, false)
+		if chunked {
+			for i := 0; i < len(tc.response); i += 3 {
+				end := min(i+3, len(tc.response))
+				s.delta(tc.response[i:end])
+			}
+		}
+		s.done(Result{Response: tc.response})
+		return sseGolden(t, rec.Body.String())
+	}
+
+	nonStreamGolden := func(t *testing.T, tc turnCase) golden {
+		t.Helper()
+		msg := anthropicMessageWithTools("msg_parity", "model-parity", Result{Response: tc.response}, tc.tag, allowed, tc.stops, false)
+		var g golden
+		blocks, _ := msg["content"].([]map[string]any)
+		var all strings.Builder
+		for _, b := range blocks {
+			switch b["type"] {
+			case "text":
+				txt, _ := b["text"].(string)
+				if txt == "" {
+					continue
+				}
+				all.WriteString(txt)
+				g.blocks = append(g.blocks, "text:"+txt)
+			case "tool_use":
+				input, _ := b["input"].(json.RawMessage)
+				g.blocks = append(g.blocks, "tool:"+b["name"].(string)+":"+string(input))
+			}
+		}
+		g.text = all.String()
+		g.stopReason, _ = msg["stop_reason"].(string)
+		switch seq := msg["stop_sequence"].(type) {
+		case nil:
+			g.stopSeq = ""
+		case string:
+			g.stopSeq = seq
+		default:
+			t.Fatalf("stop_sequence = %#v", msg["stop_sequence"])
+		}
+		return g
+	}
+
+	eq := func(a, b golden) bool {
+		return a.text == b.text && strings.Join(a.blocks, "\x00") == strings.Join(b.blocks, "\x00") &&
+			a.stopReason == b.stopReason && a.stopSeq == b.stopSeq
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			chunked := streamGolden(t, tc, true)
+			resultOnly := streamGolden(t, tc, false)
+			nonStream := nonStreamGolden(t, tc)
+			if !eq(chunked, tc.want) {
+				t.Errorf("chunked streaming = %+v, want %+v", chunked, tc.want)
+			}
+			if !eq(resultOnly, tc.want) {
+				t.Errorf("result-only streaming = %+v, want %+v", resultOnly, tc.want)
+			}
+			if !eq(nonStream, tc.want) {
+				t.Errorf("non-streaming = %+v, want %+v", nonStream, tc.want)
+			}
+			if !eq(chunked, nonStream) {
+				t.Errorf("streaming and non-streaming diverge: chunked=%+v non-stream=%+v", chunked, nonStream)
+			}
+			for _, want := range tc.forbid {
+				if strings.Contains(chunked.text, want) {
+					t.Errorf("chunked streaming leaked %q into %q", want, chunked.text)
+				}
+				if strings.Contains(nonStream.text, want) {
+					t.Errorf("non-streaming leaked %q into %q", want, nonStream.text)
+				}
+			}
+		})
+	}
+}
+
 func TestStopSequencesAndCLIOptions(t *testing.T) {
 	t.Run("streaming stop_sequences truncates cleanly", func(t *testing.T) {
 		agy, _ := toolRespondingAgy(t, "stop_seq")

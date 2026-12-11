@@ -975,36 +975,19 @@ func anthropicMessageWithTools(id, model string, res Result, tag string, allowed
 			"signature": agyThoughtSignature,
 		})
 	}
-	raw := res.Response
-	// If a stop sequence appears before the first tool open tag, stop there
-	// identically to the streaming path.
-	tagIdx := -1
-	if tag != "" {
-		tagIdx = strings.Index(raw, "<"+tag+">")
-	}
-	trimmed, matched := applyStopSequences(raw, stops)
-	if matched != "" && (tagIdx < 0 || len(trimmed) < tagIdx) {
-		content := append(thoughtBlocks, map[string]any{"type": "text", "text": trimmed})
-		return map[string]any{
-			"id":            id,
-			"type":          "message",
-			"role":          "assistant",
-			"model":         model,
-			"content":       content,
-			"stop_reason":   "stop_sequence",
-			"stop_sequence": matched,
-			"usage":         usagePayload(res),
-		}
-	}
-
-	prose, calls := parseToolResponse(raw, tag, allowed)
+	prose, calls, stopReason, matched := decideTurn(res.Response, tag, allowed, stops)
 	content := make([]map[string]any, 0, len(thoughtBlocks)+1+len(calls))
 	content = append(content, thoughtBlocks...)
-	stopReason := "end_turn"
 	var stopSeq any
+	if matched != "" {
+		stopSeq = matched
+	}
 
 	if len(calls) > 0 {
-		if prose != "" {
+		// Pure-whitespace prose around tool calls is what the streaming path
+		// buffers away (postToolWS), so skip it here to keep both paths'
+		// visible content identical.
+		if strings.TrimSpace(prose) != "" {
 			content = append(content, map[string]any{"type": "text", "text": prose})
 		}
 		for _, c := range calls {
@@ -1015,14 +998,8 @@ func anthropicMessageWithTools(id, model string, res Result, tag string, allowed
 				"input": c.Input,
 			})
 		}
-		stopReason = "tool_use"
 	} else {
-		if matched != "" {
-			stopReason = "stop_sequence"
-			stopSeq = matched
-			raw = trimmed
-		}
-		content = append(content, map[string]any{"type": "text", "text": raw})
+		content = append(content, map[string]any{"type": "text", "text": prose})
 	}
 	return map[string]any{
 		"id":            id,
@@ -1423,44 +1400,47 @@ func (s *streamTurn) finishBlocks(res Result) (stopReason string, stopSeq any) {
 		}
 	}
 
-	prose, calls := parseToolResponse(rem, s.tag, s.allowed)
-	stopReason = "end_turn"
+	// The held-back tail goes through the same decideTurn rule the deltas
+	// applied live, so both emission paths share one stop-reason /
+	// tool-parse decision. The reason is then promoted for tool blocks
+	// already emitted mid-stream, and a stop sequence matched mid-stream
+	// stands in when the tail found none.
+	prose, calls, reason, matched := decideTurn(rem, s.tag, s.allowed, s.stops)
+	if matched == "" {
+		matched = s.matchedStop
+	}
+	if matched != "" {
+		reason = "stop_sequence"
+	}
+	if s.emittedTools > 0 || len(calls) > 0 {
+		reason = "tool_use"
+	}
 
-	if len(calls) > 0 {
+	switch {
+	case len(calls) > 0:
 		if prose != "" {
 			s.emitText(prose)
 		}
 		for _, c := range calls {
 			s.emitToolCall(c)
 		}
-		stopReason = "tool_use"
-	} else {
-		if !s.stopped && rem != "" {
-			trimmed, matched := applyStopSequences(rem, s.stops)
-			if matched != "" {
-				rem = trimmed
-				s.matchedStop = matched
-			}
+	case s.emittedTools > 0:
+		if strings.TrimSpace(prose) != "" {
+			s.emitText(prose)
 		}
-		if s.emittedTools > 0 {
-			stopReason = "tool_use"
-			if strings.TrimSpace(rem) != "" {
-				s.emitText(rem)
-			}
-		} else {
-			if s.matchedStop != "" {
-				stopReason = "stop_sequence"
-				stopSeq = s.matchedStop
-			}
-			if rem != "" {
-				s.emitText(rem)
-			} else if !s.msgOpen {
-				s.openTextBlock()
-			}
+		s.closeBlock()
+	default:
+		if prose != "" {
+			s.emitText(prose)
+		} else if !s.msgOpen {
+			s.openTextBlock()
 		}
 		s.closeBlock()
 	}
-	return stopReason, stopSeq
+	if reason == "stop_sequence" {
+		stopSeq = matched
+	}
+	return reason, stopSeq
 }
 
 func (s *streamTurn) finishMessage(res Result, stopReason string, stopSeq any) {

@@ -135,50 +135,95 @@ func formatToolFooter(tag string, tools []toolDef, choice *toolChoice) string {
 	)
 }
 
-// parseToolResponse splits text into prose and any valid <tag>{...}</tag> tool
-// calls whose name is in allowed. Unrecognized or malformed tags stay in text.
-func parseToolResponse(text, tag string, allowed map[string]bool) (string, []toolCall) {
+// decideTurn is the one place the stop-reason / tool-parse rule lives. From
+// the final text, the tool tag, the allowed tool names and the stop
+// sequences it decides (prose, calls, stopReason, stopSeq): scanning left to
+// right, a valid tool call wins over any stop sequence at or after its open
+// tag (its payload may contain stop-sequence bytes as data); otherwise the
+// earliest stop sequence ends the reply and its literal is never part of the
+// prose; otherwise the reply ends at end_turn. Malformed or disallowed tags
+// stay verbatim prose, and both emission paths consume this decision — the
+// streaming turn for the tail it holds back, the non-streaming builder for
+// the whole turn — so the rule cannot drift apart between them.
+func decideTurn(text, tag string, allowed map[string]bool, stops []string) (string, []toolCall, string, string) {
 	if tag == "" || len(allowed) == 0 {
-		return text, nil
+		trimmed, matched := applyStopSequences(text, stops)
+		if matched != "" {
+			return trimmed, nil, "stop_sequence", matched
+		}
+		return text, nil, "end_turn", ""
 	}
 	openTag := "<" + tag + ">"
 	closeTag := "</" + tag + ">"
-	first := strings.Index(text, openTag)
-	if first < 0 {
-		return text, nil
-	}
 	var (
-		prose strings.Builder
-		calls []toolCall
-		rest  = text
+		prose   strings.Builder
+		calls   []toolCall
+		matched string
+		rest    = text
 	)
 	for {
-		start := strings.Index(rest, openTag)
-		if start < 0 {
+		tagIdx := strings.Index(rest, openTag)
+		trimmed, stop := applyStopSequences(rest, stops)
+		stopIdx := len(trimmed)
+		if stop != "" && (tagIdx < 0 || stopIdx < tagIdx) {
+			prose.WriteString(trimmed)
+			matched = stop
+			break
+		}
+		if tagIdx < 0 {
 			prose.WriteString(rest)
 			break
 		}
-		afterOpen := rest[start+len(openTag):]
+		afterOpen := rest[tagIdx+len(openTag):]
 		end := strings.Index(afterOpen, closeTag)
 		if end < 0 {
-			// Unclosed tag: leave verbatim so nothing is silently lost.
-			prose.WriteString(rest)
+			// Unclosed tag: leave verbatim so nothing is silently lost,
+			// unless a stop sequence truncates inside it.
+			if stop != "" {
+				prose.WriteString(rest[:stopIdx])
+				matched = stop
+			} else {
+				prose.WriteString(rest)
+			}
 			break
 		}
-		payload := strings.TrimSpace(afterOpen[:end])
-		if call, ok := decodeToolCall(payload, allowed); ok {
-			prose.WriteString(stripTrailingFenceOpen(rest[:start]))
+		if call, ok := decodeToolCall(strings.TrimSpace(afterOpen[:end]), allowed); ok {
+			prose.WriteString(stripTrailingFenceOpen(rest[:tagIdx]))
 			calls = append(calls, call)
 			rest = stripLeadingFenceClose(afterOpen[end+len(closeTag):])
 			continue
 		}
-		prose.WriteString(rest[:start+len(openTag)+end+len(closeTag)])
+		// Not a valid call, so it is not a tool boundary that could outrank
+		// a stop sequence: one inside the tag text still ends the reply.
+		closeIdx := tagIdx + len(openTag) + end + len(closeTag)
+		if stop != "" && stopIdx < closeIdx {
+			prose.WriteString(rest[:stopIdx])
+			matched = stop
+			break
+		}
+		prose.WriteString(rest[:closeIdx])
 		rest = afterOpen[end+len(closeTag):]
 	}
+	switch {
+	case len(calls) > 0:
+		return prose.String(), calls, "tool_use", ""
+	case matched != "":
+		return prose.String(), nil, "stop_sequence", matched
+	default:
+		return prose.String(), nil, "end_turn", ""
+	}
+}
+
+// parseToolResponse splits text into prose and any valid <tag>{...}</tag> tool
+// calls whose name is in allowed. Unrecognized or malformed tags stay in text.
+// It is the no-stop-sequences view of decideTurn; emission paths use decideTurn
+// directly so the stop rule lives in one place.
+func parseToolResponse(text, tag string, allowed map[string]bool) (string, []toolCall) {
+	prose, calls, _, _ := decideTurn(text, tag, allowed, nil)
 	if len(calls) == 0 {
 		return text, nil
 	}
-	return strings.TrimSpace(prose.String()), calls
+	return strings.TrimSpace(prose), calls
 }
 
 func decodeToolCall(payload string, allowed map[string]bool) (toolCall, bool) {
