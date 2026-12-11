@@ -26,22 +26,32 @@ import (
 
 func hookOut(w io.Writer, v any) { _ = json.NewEncoder(w).Encode(v) }
 
-// portableAgent: an agent defined outside this session's profile cannot run on another profile.
+// portableAgent reports whether agent can run on any profile. Built-in Claude
+// Code agents (no definition file), plugin agents (plugin:name), project agents
+// (<cwd>/.claude/agents/) and shared harness agents (~/.claude/agents/, whose
+// store util.SetupProfile symlinks into every provisioned profile) are all
+// visible outside this session's home, so every profile runs them. Only a
+// definition held solely inside this session's profile home is profile-local.
+// The two stores are compared as files, never as path strings: the profile's
+// agents dir is a symlink, and a home can be spelled with a trailing slash or
+// through a link.
 func portableAgent(agent string) bool {
-	if agent == "" || strings.Contains(agent, ":") {
-		return true
+	if agent == "" || strings.Contains(agent, ":") || strings.ContainsAny(agent, "/\\") || agent == "." || agent == ".." {
+		return true // no name, a plugin namespace, or not a name a definition file could answer
 	}
 	home := os.Getenv("CLAUDE_CONFIG_DIR")
 	if home == "" {
-		home = paths.ClaudeHome()
+		return true // no separate profile home: ~/.claude/agents is the shared store itself
 	}
-	cwd, _ := os.Getwd()
-	for _, dir := range []string{filepath.Join(home, "agents"), filepath.Join(cwd, ".claude", "agents")} {
-		if _, err := os.Stat(filepath.Join(dir, agent+".md")); err == nil {
-			return false // this session's home (or the project) defines it
-		}
+	localInfo, err := os.Stat(filepath.Join(home, "agents", agent+".md"))
+	if err != nil || localInfo.IsDir() {
+		return true // no profile-local definition: a built-in, or a project agent
 	}
-	return true // no definition file: a Claude Code built-in, so every profile runs it
+	sharedInfo, err := os.Stat(filepath.Join(paths.ClaudeHome(), "agents", agent+".md"))
+	if err == nil && os.SameFile(localInfo, sharedInfo) {
+		return true // the shared store's own file: every profile's link reaches it
+	}
+	return false // defined only inside this session's profile home
 }
 
 // aliasFor is the Agent tool's model alias that runs model natively in this
