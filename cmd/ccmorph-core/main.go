@@ -26,10 +26,10 @@ import (
 // from it, so a new command is listed once. Each runs on the words after its
 // name and does not return.
 var commands = map[string]func(args []string){
-	"adapter":   func(a []string) { adapter.Exit(adapter.Main(a)) },
+	"adapter":   func(a []string) { cli.ApplyLocal(os.Stderr); adapter.Exit(adapter.Main(a)) },
 	"agy-serve": func(a []string) { os.Exit(agyadapter.Serve(a)) },
 	// the Remote Control edge's proxy (addons/remote-control/ccmorph-rc starts it)
-	"edge-proxy": func(a []string) { os.Exit(agentproxy.EdgeMain(a, os.Stdout, os.Stderr)) },
+	"edge-proxy": func(a []string) { cli.ApplyLocal(os.Stderr); os.Exit(agentproxy.EdgeMain(a, os.Stdout, os.Stderr)) },
 	// internal: outlives a SIGKILLed adapter to stop its children
 	"tether":           func(a []string) { adapter.Tether(a) },
 	"settings-compose": func(a []string) { os.Exit(settingscompose.Main(a, os.Stderr)) },

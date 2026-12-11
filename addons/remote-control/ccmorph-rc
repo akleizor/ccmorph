@@ -857,7 +857,7 @@ def own_edge(route: str, me: int, args, fixed_port: int | None, route_models: bo
         os.close(fd)
         fd = None
         port = fixed_port or free_port()
-        proxy_env = {k: v for k, v in os.environ.items() if k not in strip_env()}
+        proxy_env = adapter_env()
         proxy_env.update(RC_UPSTREAM=upstream, RC_KEY_FILE=key_file, RC_PARENT_PID=str(me),
                          RC_PARENT_STARTED=edge_started(me) or "",
                          RC_TIERS=json.dumps(edge_tiers(os.environ, route_env, route_models, tier_overrides)),

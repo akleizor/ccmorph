@@ -23,10 +23,19 @@ func Entry(args []string, errw io.Writer) int {
 	}
 	// A child session's `! ccmorph hop` reaches the same install that launched it.
 	os.Setenv("CCMORPH_LIB_DIR", lib)
-	if !readOnlyRequest(args) && os.Getenv("CCMORPH_DOCTOR_READONLY") != "1" {
-		loadLocal(filepath.Join(paths.ProfileRoot(), "local.sh"), errw)
+	if !readOnlyRequest(args) {
+		ApplyLocal(errw)
 	}
 	return Verb(append([]string{"main"}, args...))
+}
+
+// ApplyLocal applies the host's local.sh under the state root when not in
+// read-only mode, so every ccmorph entry point shares one source of truth for
+// machine-local overrides (such as HTTPS_PROXY and NO_PROXY).
+func ApplyLocal(errw io.Writer) {
+	if os.Getenv("CCMORPH_DOCTOR_READONLY") != "1" {
+		loadLocal(filepath.Join(paths.ProfileRoot(), "local.sh"), errw)
+	}
 }
 
 // readOnlyRequest reports whether args only ask for help, the version or the

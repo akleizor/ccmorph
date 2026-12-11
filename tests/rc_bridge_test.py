@@ -258,6 +258,96 @@ def test_adapter_keeps_the_ambient_proxy_but_no_inherited_credential(monkeypatch
     assert "HTTPS_PROXY" not in rc.adapter_env()
 
 
+def test_own_edge_hands_ambient_proxy_to_edge_proxy(tmp_path, monkeypatch):
+    # Like the adapter, edge-proxy dials upstream hosts on the caller's behalf,
+    # so own_edge keeps HTTPS_PROXY/NO_PROXY while still stripping credentials.
+    rc = _launcher()
+    monkeypatch.setenv("HTTPS_PROXY", "http://bridge.test:3128")
+    monkeypatch.setenv("NO_PROXY", "office.internal")
+    monkeypatch.setenv("ANTHROPIC_API_KEY", "leaked-key")
+    monkeypatch.setattr(rc, "STATE", tmp_path / "state")
+    monkeypatch.setattr(rc, "resolve_route", lambda p: {
+        "ANTHROPIC_BASE_URL": "http://127.0.0.1:51010",
+        "ANTHROPIC_API_KEY": "route-key",
+    })
+    monkeypatch.setattr(rc, "retire_route_with", lambda pid, h: None)
+    monkeypatch.setattr(rc, "provider_endpoint", lambda r, e: "http://127.0.0.1:51010")
+    monkeypatch.setattr(rc, "edge_started", lambda pid: "start-7")
+    monkeypatch.setattr(rc, "sweep_orphans", lambda p: None)
+    seen = {}
+    class FakeProxy:
+        def poll(self): return None
+    def fake_popen(cmd, **kw):
+        seen["env"] = kw["env"]
+        os.unlink(kw["env"]["RC_KEY_FILE"])
+        (tmp_path / "state" / "edge-ca" / "ca.pem").write_text("ca")
+        return FakeProxy()
+    monkeypatch.setattr(rc, "subprocess", ScriptedPopen(rc.subprocess, fake_popen))
+    monkeypatch.setattr(rc, "wait_listening", lambda *a, **kw: None)
+    args = rc.argparse.Namespace(debug=False)
+    rc.own_edge("gw", 7, args, 47770)
+    assert seen["env"]["HTTPS_PROXY"] == "http://bridge.test:3128"
+    assert seen["env"]["NO_PROXY"] == "office.internal"
+    assert "ANTHROPIC_API_KEY" not in seen["env"]
+
+
+def test_edge_proxy_reads_proxy_from_local_sh(tmp_path):
+    # A launchd-started edge-proxy has no shell HTTPS_PROXY in its env;
+    # ccmorph-core applies local.sh so one machine-local setting governs it.
+    rc = _launcher()
+    received = []
+    upstream = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    upstream.bind(("127.0.0.1", 0))
+    upstream.listen(4)
+    up_port = upstream.getsockname()[1]
+
+    def accept_once():
+        upstream.settimeout(5)
+        try:
+            conn, _ = upstream.accept()
+            data = conn.recv(4096)
+            received.append(data.decode("utf-8", "replace"))
+            conn.sendall(b"HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\n\r\n")
+            conn.close()
+        except OSError:
+            pass
+
+    t = threading.Thread(target=accept_once, daemon=True)
+    t.start()
+
+    state_root = tmp_path / "cfg"
+    state_root.mkdir()
+    (state_root / "local.sh").write_text(f'export HTTPS_PROXY="http://127.0.0.1:{up_port}"\n')
+    ca_dir = tmp_path / "edge-ca"
+    ca_dir.mkdir()
+    key_file = tmp_path / "edge.key"
+    key_file.write_text("test-key")
+
+    env = {k: v for k, v in os.environ.items()
+           if k not in ("HTTPS_PROXY", "https_proxy", "HTTP_PROXY", "http_proxy", "NO_PROXY", "no_proxy")}
+    env["CCMORPH_STATE_DIR"] = str(state_root)
+    env["RC_UPSTREAM"] = "http://127.0.0.1:1"
+    env["RC_KEY_FILE"] = str(key_file)
+    proc = subprocess.Popen(
+        [str(rc.ADAPTER), "edge-proxy", "--listen", "127.0.0.1:0", "--ca-dir", str(ca_dir)],
+        env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+    )
+    try:
+        ready = proc.stdout.readline()
+        assert ready.startswith("READY "), (ready, proc.stderr.read())
+        edge_port = int(ready.split("port=")[1].strip())
+        cli = socket.create_connection(("127.0.0.1", edge_port), timeout=5.0)
+        cli.sendall(b"CONNECT example.com:443 HTTP/1.1\r\nHost: example.com:443\r\n\r\n")
+        cli.recv(4096)
+        cli.close()
+        t.join(timeout=5.0)
+    finally:
+        proc.terminate()
+        proc.wait(timeout=5.0)
+        upstream.close()
+    assert received and received[0].startswith("CONNECT example.com:443 "), received
+
+
 def test_adapter_is_told_the_route_model(tmp_path, monkeypatch):
     """Without --model the adapter sweeps the whole gateway inventory on every launch."""
     rc = _launcher()
