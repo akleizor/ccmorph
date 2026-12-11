@@ -156,9 +156,18 @@ func (l *launcher) dispatch(args []string) int {
 			own = rest[:i]
 		}
 		if helpAsked(own) {
-			if len(rest) > 0 && rest[0] == "dispatch" {
-				fmt.Print(router.TaskHelp)
-				return 0
+			if len(rest) > 0 {
+				switch rest[0] {
+				case "dispatch":
+					fmt.Print(router.TaskHelp)
+					return 0
+				case "set":
+					fmt.Print(router.SetHelp)
+					return 0
+				case "setup":
+					fmt.Print(router.SetupHelp)
+					return 0
+				}
 			}
 			return l.usage("router")
 		}
@@ -971,7 +980,11 @@ func (l *launcher) usageAt(topic string, width int) int {
 		l.err("unknown help topic '" + topic + "'. Run: ccmorph help all")
 		return 2
 	}
-	fmt.Println("Usage: " + usageLine(topic))
+	if u := usageLine(topic); width > 0 && len("Usage: "+u) > width {
+		fmt.Println("Usage:\n  " + u)
+	} else {
+		fmt.Println("Usage: " + u)
+	}
 	fmt.Println()
 	body := t[1]
 	if topic == "add" {
