@@ -8,10 +8,12 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"net/url"
 	"slices"
 	"strings"
 	"time"
 
+	"github.com/akleizor/ccmorph/netroute"
 	"github.com/akleizor/ccmorph/profile"
 	"github.com/akleizor/ccmorph/util/modelid"
 )
@@ -31,17 +33,36 @@ const defaultAnthropicBase = "https://api.anthropic.com"
 // keychainGet resolves keychain:<account> references; overridable in tests.
 var keychainGet = profile.KeychainGet
 
+// classifierRouteKey carries the resolved proxy route (netroute.Parse of the
+// profile's CCMORPH_UPSTREAM_PROXY knob) to the shared transport's Proxy
+// selector, so each profile's classification calls take their own upstream
+// route while the shared connection pool stands. Without a route on the
+// request the resolver falls through to netroute.Proxy(nil, ...), which
+// delegates to net/http's ProxyFromEnvironment.
+type classifierRouteKey struct{}
+
 // classifierHTTPClient is shared across classifier calls so TLS connections
-// reuse their pool; per-call deadlines ride on request context, and redirects
-// are refused so credentials never leave the configured host.
-var classifierHTTPClient = &http.Client{
-	CheckRedirect: func(*http.Request, []*http.Request) error {
-		return http.ErrUseLastResponse
-	},
-}
+// reuse their pool; it clones http.DefaultTransport to keep its dial, TLS
+// handshake, and idle-connection timeouts while routing proxy selection
+// through netroute via the request context. Redirects are refused so
+// credentials never leave the configured host.
+var classifierHTTPClient = func() *http.Client {
+	tr := http.DefaultTransport.(*http.Transport).Clone()
+	tr.Proxy = func(r *http.Request) (*url.URL, error) {
+		via, _ := r.Context().Value(classifierRouteKey{}).(*url.URL)
+		return netroute.Proxy(via, r)
+	}
+	return &http.Client{
+		Transport: tr,
+		CheckRedirect: func(*http.Request, []*http.Request) error {
+			return http.ErrUseLastResponse
+		},
+	}
+}()
 
 type classifierTarget struct {
 	url, headerName, headerVal, model string
+	via                               *url.URL
 }
 
 // classifierTargetFromFields resolves endpoint, auth header, and model from
@@ -102,6 +123,10 @@ func classifierTargetFromFields(profileName, modelOverride string, f map[string]
 		headerName: hName,
 		headerVal:  hVal,
 		model:      model,
+		// The profile's own upstream route, same resolver every other reader
+		// of a profile's endpoint uses: an unusable knob leaves the
+		// environment its own resolution (GH-580).
+		via: netroute.Parse(f["env.CCMORPH_UPSTREAM_PROXY"]),
 	}, nil
 }
 
@@ -152,6 +177,7 @@ func (cfg *ClassifierConfig) askJSON(system, user string, timeout time.Duration,
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), timeout)
 	defer cancel()
+	ctx = context.WithValue(ctx, classifierRouteKey{}, target.via)
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, target.url, bytes.NewReader(body))
 	if err != nil {
 		return err
