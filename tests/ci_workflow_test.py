@@ -8,6 +8,8 @@ import subprocess
 import sys
 from pathlib import Path
 
+from support import HANG_TIMEOUT
+
 CI = Path(__file__).resolve().parent.parent / ".github/workflows/ci.yml"
 
 
@@ -116,7 +118,7 @@ def run_variant(repo, extra, path_value=None):
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
         text=True,
-        timeout=45,
+        timeout=HANG_TIMEOUT,
     )
 
 
@@ -130,7 +132,7 @@ def run_precompile(repo, dest, path_value, extra=None):
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
         text=True,
-        timeout=45,
+        timeout=HANG_TIMEOUT,
     )
 
 
