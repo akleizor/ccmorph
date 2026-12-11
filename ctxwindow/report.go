@@ -120,15 +120,15 @@ func ReportUnresolved(w io.Writer, profile string, models []string) {
 	// placeholder, so the line teaches the shape without wrapping mid-command.
 	model := "<model>"
 	if len(models) == 1 {
-		free := "    ccmorph context " + profile + " " + models[0] + " <tokens>"
-		paid := "    ccmorph probe " + profile + " --model " + models[0] + " --allow-inference"
+		free := "    ccmorph models context " + profile + " " + models[0] + " <tokens>"
+		paid := "    ccmorph models probe " + profile + " --model " + models[0] + " --allow-inference"
 		if cells(free) <= reportWidth && cells(paid) <= reportWidth {
 			model = models[0]
 		}
 	}
-	wrapLine(w, "ccmorph context "+profile+" "+model+" <tokens>", "    ", "      ")
+	wrapLine(w, "ccmorph models context "+profile+" "+model+" <tokens>", "    ", "      ")
 	wrapLine(w, "To measure a size (sends one large prompt, may be billed):", "  ", "  ")
-	wrapLine(w, "ccmorph probe "+profile+" --model "+model+" --allow-inference", "    ", "      ")
+	wrapLine(w, "ccmorph models probe "+profile+" --model "+model+" --allow-inference", "    ", "      ")
 }
 
 // reportNotes prints the notes every tried profile collected, in the report's

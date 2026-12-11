@@ -13,7 +13,7 @@ import (
 	"github.com/akleizor/ccmorph/util"
 )
 
-// context is `ccmorph context <profile> <model> [tokens|auto]`.
+// context is `ccmorph models context <profile> <model> [tokens|auto]`.
 func (l *launcher) context(args []string) int {
 	name, model := "", ""
 	if len(args) > 0 {
@@ -22,7 +22,7 @@ func (l *launcher) context(args []string) int {
 	if len(args) > 1 {
 		model = args[1]
 	}
-	if !l.requireProfile(&name, "context") {
+	if !l.requireProfile(&name, "models context") {
 		return 1
 	}
 	if model == "" || model == "-i" || model == "--interactive" {
@@ -37,7 +37,7 @@ func (l *launcher) context(args []string) int {
 		rest = args[2:]
 	}
 	if len(rest) > 1 {
-		l.err("usage: ccmorph context <profile> <model> [tokens|auto]")
+		l.err("usage: " + usageLine("models context"))
 		return 2
 	}
 	// One argv serves both forms (GH-561): the save appends the value's rest —
@@ -204,7 +204,7 @@ func notServedAdvice(model, name, typ string) string {
 func listingAdvice(name, typ string) string {
 	switch typ {
 	case "provider":
-		return "ccmorph probe " + name
+		return "ccmorph models probe " + name
 	case "sub", "token":
 		return "ccmorph set " + name + " model -i"
 	}

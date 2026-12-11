@@ -2743,20 +2743,18 @@ test_the_retired_window_verb_still_dispatches() {
   # `--help` reaches the same dispatch arm and returns without touching the network.
   # An earlier draft used `--declared-only`, which resolves routes and hung the suite
   # against a real gateway: a DISPATCH test must not depend on reachability.
-  local out_new out_old
-  out_new=$(ccmorph probe --help 2>&1)
+  local out_old out_probe
+  out_probe=$(ccmorph probe --help 2>&1)
   out_old=$(ccmorph "$retired" --help 2>&1)
 
-  if [[ "$out_old" == *"unknown command"* || "$out_old" == *"no profile"* ]]; then
-    print -u2 -- "'${retired}' no longer dispatches to the window verb: $out_old"
+  # Both retired spellings must stay reserved (never forwarded to Claude Code
+  # and never read as a profile name) and point directly to `ccmorph models probe`.
+  if [[ "$out_old" != *"Run: ccmorph models probe"* ]]; then
+    print -u2 -- "'${retired}' must point to 'ccmorph models probe': $out_old"
     rc=1
   fi
-  # Same handler, so the same message. Compared rather than pattern-matched, so this
-  # cannot pass by both spellings failing in two different ways.
-  if [[ "$out_new" != "$out_old" ]]; then
-    print -u2 -- "'probe' and '${retired}' took different paths"
-    print -u2 -- "  probe:     $out_new"
-    print -u2 -- "  ${retired}: $out_old"
+  if [[ "$out_probe" != *"Run: ccmorph models probe"* ]]; then
+    print -u2 -- "'probe' must point to 'ccmorph models probe': $out_probe"
     rc=1
   fi
   rm -rf "$test_home"
@@ -2771,18 +2769,15 @@ test_only_the_current_vocabulary_is_taught() {
   # that appears in help and tab completion is findable where a bare invocation is not.
   local help_all
   help_all=$(command env -i HOME="$HOME" PATH="$PATH" NO_COLOR=1 "$REPO_ROOT/bin/ccmorph" help all 2>&1)
-  if grep -qE '^  ccmorph (menu|pick|model|effort|key|token|rename|creds|start) ' <<< "$help_all"; then
+  if grep -qE '^  ccmorph (menu|pick|model|effort|key|token|rename|cred|creds|price|check|probe|context|start) ' <<< "$help_all"; then
     print -u2 -- 'help must not teach a retired verb'
     rc=1
   fi
   # Nor in the docs -- and that includes a retired ARGUMENT FORM, not just a retired
-  # verb. `ccmorph probe --profile <profile>` survived the rewrite in the README
-  # because the verb was still current and only its spelling of the profile had
-  # changed, which a verb-name check cannot see. `claude -a <profile>` is retired for
-  # the same reason the `claude` shadow is: ccmorph no longer defines that command.
+  # verb.
   local doc
   for doc in README.md docs/guide.md docs/ARCHITECTURE.md; do
-    if grep -qE 'ccmorph (menu|pick|model|effort|key|token|rename|init) |@pick' \
+    if grep -qE 'ccmorph (menu|pick|model|effort|key|token|rename|init|cred|price|check|probe|context) |@pick' \
          "$REPO_ROOT/$doc"; then
       print -u2 -- "$doc must not teach a retired verb or sentinel"
       rc=1
@@ -2795,20 +2790,13 @@ test_only_the_current_vocabulary_is_taught() {
       print -u2 -- "$doc must not teach a retired argument form"
       rc=1
     fi
-    if grep -qE 'ccmorph probe --profile' "$REPO_ROOT/$doc"; then
+    if grep -qE 'ccmorph (models )?probe --profile' "$REPO_ROOT/$doc"; then
       print -u2 -- "$doc must not teach a retired argument form"
       rc=1
     fi
-    # The verb is `probe`. The old spelling survives ONLY as a dispatch alias for
-    # scripts that already say it, and a doc must never teach it: an alias a reader
-    # is taught is not an alias, it is a second name, and the next person writes one
-    # while reading the other. The needle is assembled from fragments so a future
-    # global rename cannot silently rewrite the very word this guard forbids --
-    # exactly what happened once, leaving the guard demanding and forbidding the
-    # same spelling.
     local _retired_verb="mea""sure"
     if grep -qE "(\`|\$ )ccmorph ${_retired_verb}" "$REPO_ROOT/$doc"; then
-      print -u2 -- "$doc teaches the retired verb 'ccmorph ${_retired_verb}'; docs teach 'ccmorph probe'"
+      print -u2 -- "$doc teaches the retired verb 'ccmorph ${_retired_verb}'; docs teach 'ccmorph models probe'"
       rc=1
     fi
   done
@@ -6739,7 +6727,7 @@ test_key_prints_the_api_key_for_an_apikey_account() {
   source "$CCMORPH_SOURCE"
 
   local rc=0 out
-  out=$(ccmorph cred gw) || rc=1
+  out=$(ccmorph get gw api_key) || rc=1
   if [[ "$out" != 'sk-test-value' ]]; then
     print -u2 -- "key must print the api key bare; got ${(qqq)out}"
     rc=1
@@ -6759,7 +6747,7 @@ test_key_does_not_provision_claude_profile_state() {
   source "$CCMORPH_SOURCE"
 
   local rc=0
-  ccmorph cred gw >/dev/null || rc=1
+  ccmorph get gw api_key >/dev/null || rc=1
   if [[ -e "$test_home/.config/ccmorph/profiles/gw" ]]; then
     print -u2 -- 'reading a key must not provision Claude profile state'
     rc=1
@@ -6768,11 +6756,9 @@ test_key_does_not_provision_claude_profile_state() {
   return $rc
 }
 
-# `secret` replaced `key` and `token`, which were one operation split by profile type.
-# The old test asserted that split -- `key` had to REJECT a token profile -- so it
-# encoded exactly the friction the merge removes. What must hold now: one verb answers
-# for whichever credential the profile actually holds, and the user never has to know
-# which kind it is before choosing a command.
+# `get <profile> api_key` replaced `key`, `token`, and `cred`. What must hold:
+# one command answers for whichever credential the profile actually holds, and
+# the user never has to know which kind it is before choosing a command.
 test_secret_prints_whichever_secret_the_account_holds() {
   local test_home
   test_home=$(mktemp -d)
@@ -6782,7 +6768,7 @@ test_secret_prints_whichever_secret_the_account_holds() {
   source "$CCMORPH_SOURCE"
 
   local rc=0 got
-  got=$(ccmorph cred tok) || {
+  got=$(ccmorph get tok api_key) || {
     print -u2 -- 'secret must succeed on a token profile'
     rm -rf "$test_home"; return 1
   }
@@ -6790,7 +6776,7 @@ test_secret_prints_whichever_secret_the_account_holds() {
     print -u2 -- "secret must print a token profile's token (got: $got)"
     rc=1
   }
-  got=$(ccmorph cred ak) || {
+  got=$(ccmorph get ak api_key) || {
     print -u2 -- 'secret must succeed on an apikey profile'
     rm -rf "$test_home"; return 1
   }
@@ -6812,7 +6798,7 @@ test_secret_refuses_an_account_that_stores_no_secret() {
   source "$CCMORPH_SOURCE"
 
   local rc=0 err
-  err=$(ccmorph cred s 2>&1) && {
+  err=$(ccmorph get s api_key 2>&1) && {
     print -u2 -- 'secret must fail on an profile that stores no credential'
     rc=1
   }
@@ -10477,11 +10463,11 @@ test_probe_dispatch_preserves_explicit_inference_arguments() {
     > "$CCMORPH_LIB_DIR/../libexec/context-probe"
   chmod +x "$CCMORPH_LIB_DIR/../libexec/context-probe"
   local out rc=0
-  out=$(ccmorph probe --profile gw --model opaque-model --allow-inference --deadline 30)
+  out=$(ccmorph models probe --profile gw --model opaque-model --allow-inference --deadline 30)
   [[ "$(<"$HOME/probe.args")" == $'--profile\ngw\n--model\nopaque-model\n--allow-inference\n--deadline\n30' ]] || {
     print -u2 'probe must preserve option values rather than turn them into profile flags'; rc=1
   }
-  out=$(ccmorph probe gw --declared-only 2>&1)
+  out=$(ccmorph models probe gw --declared-only 2>&1)
   [[ "$(<"$HOME/probe.args")" == $'--profile\ngw\n--declared-only' ]] || rc=1
   # Metadata-only is the default and needs no banner; only paid mode warns.
   assert_not_contains "$out" 'may incur charges' 'the default run must not print the paid-mode warning' || rc=1
@@ -12396,9 +12382,9 @@ test_login_signs_a_signed_out_account_profile_in_again() {
   source "$CCMORPH_SOURCE"
 
   local rc=0 out
-  # The circle's first half: cred refuses the profile but names the way out.
-  out=$(ccmorph cred s 2>&1) && {
-    print -u2 -- 'cred must refuse a profile that stores no credential'
+  # The circle's first half: get api_key refuses the profile but names the way out.
+  out=$(ccmorph get s api_key 2>&1) && {
+    print -u2 -- 'get api_key must refuse a profile that stores no credential'
     rc=1
   }
   assert_contains "$out" 'ccmorph login s' \
@@ -13731,13 +13717,13 @@ test_context_verb_reads_sets_and_clears_one_models_window() {
   printf '%s\n' 'type=apikey' 'api_key=canary' \
     'base_url=https://gw.example.com' > "$HOME/.config/ccmorph/gw.conf"
 
-  actual=$(ccmorph context gw brand-new-model 2>&1)
+  actual=$(ccmorph models context gw brand-new-model 2>&1)
   assert_contains "$actual" '200,000' 'an unset window answers the default it runs at' || rc=1
   assert_contains "$actual" "left at Claude Code's default" 'the default is named as that' || rc=1
 
-  actual=$(ccmorph context gw brand-new-model 128000 2>&1)
+  actual=$(ccmorph models context gw brand-new-model 128000 2>&1)
   assert_contains "$actual" '128000' 'setting a window confirms the number' || rc=1
-  actual=$(ccmorph context gw brand-new-model 2>&1)
+  actual=$(ccmorph models context gw brand-new-model 2>&1)
   [[ "$actual" == 'gw: brand-new-model context 128,000 tokens · set by hand' ]] || {
     print -u2 -- "a set window must read back: ${(qqq)actual}"; rc=1
   }
@@ -13745,15 +13731,15 @@ test_context_verb_reads_sets_and_clears_one_models_window() {
     'context_window.brand-new-model=128000' \
     'the window belongs in the profile it was set on' || rc=1
 
-  ccmorph context gw brand-new-model auto >/dev/null 2>&1 || rc=1
-  actual=$(ccmorph context gw brand-new-model 2>&1)
+  ccmorph models context gw brand-new-model auto >/dev/null 2>&1 || rc=1
+  actual=$(ccmorph models context gw brand-new-model 2>&1)
   [[ "$actual" == "gw: brand-new-model context 200,000 tokens · left at Claude Code's default" ]] || {
     print -u2 -- "auto must return the model to the default discovery leaves: ${(qqq)actual}"; rc=1
   }
 
   # An unknown profile and a missing model are usage errors, not silent writes.
-  ccmorph context nosuch some-model 2>/dev/null && rc=1
-  ccmorph context gw 2>/dev/null && rc=1
+  ccmorph models context nosuch some-model 2>/dev/null && rc=1
+  ccmorph models context gw 2>/dev/null && rc=1
 
   rm -rf "$test_home"
   return $rc
@@ -13772,19 +13758,19 @@ test_context_names_a_model_the_profile_does_not_list() {
   source "$CCMORPH_SOURCE"
 
   local rc=0 out err
-  out=$(ccmorph context gw nosuch-model 2>/dev/null)
+  out=$(ccmorph models context gw nosuch-model 2>/dev/null)
   [[ "$out" == '' ]] || {
     print -u2 -- "a model the profile does not list must not be answered: ${(qqq)out}"
     rc=1
   }
-  if err=$(ccmorph context gw nosuch-model 2>&1 >/dev/null); then
+  if err=$(ccmorph models context gw nosuch-model 2>&1 >/dev/null); then
     print -u2 -- 'reading a model the profile does not list must fail'
     rc=1
   fi
   assert_contains "$err" 'nosuch-model is not served by gw' \
     'the refusal must name the model and the profile' || rc=1
 
-  out=$(ccmorph context gw zeta-chat 2>/dev/null)
+  out=$(ccmorph models context gw zeta-chat 2>/dev/null)
   [[ "$out" == "gw: zeta-chat context 200,000 tokens · left at Claude Code's default" ]] || {
     print -u2 -- "a served model with no pin must answer the default it runs at: ${(qqq)out}"; rc=1
   }
@@ -13798,7 +13784,7 @@ test_context_names_a_model_the_profile_does_not_list() {
     printf '%s\n' '#!/bin/sh' "cat <<'JSON'" "$body" 'JSON' > "$HOME/bin/curl"
     chmod +x "$HOME/bin/curl"
     make_fake_curl_probe_aware
-    out=$(ccmorph context gw nosuch-model 2>/dev/null)
+    out=$(ccmorph models context gw nosuch-model 2>/dev/null)
     [[ "$out" == "gw: nosuch-model context 200,000 tokens · left at Claude Code's default" ]] || {
       print -u2 -- "a reply without a data list must not refuse the model: ${(qqq)out}"
       rc=1
@@ -13807,7 +13793,7 @@ test_context_names_a_model_the_profile_does_not_list() {
   fake_gateway
 
   write_profile_context gw nosuch-model=128000
-  out=$(ccmorph context gw nosuch-model 2>/dev/null)
+  out=$(ccmorph models context gw nosuch-model 2>/dev/null)
   [[ "$out" == 'gw: nosuch-model context 128,000 tokens · set by hand' ]] || {
     print -u2 -- "a pinned unlisted model must still read back: ${(qqq)out}"; rc=1
   }
@@ -13816,18 +13802,18 @@ test_context_names_a_model_the_profile_does_not_list() {
   # reads: the launch check calls any claude-* id served there, but a read that
   # promises discovery must ask the listing too.
   write_apikey_conf nat 'api_key=k'
-  out=$(ccmorph context nat claude-nosuch-model 2>/dev/null)
+  out=$(ccmorph models context nat claude-nosuch-model 2>/dev/null)
   [[ "$out" == '' ]] || {
     print -u2 -- "an unlisted claude-* model on a default-base key must not be answered: ${(qqq)out}"
     rc=1
   }
-  if err=$(ccmorph context nat claude-nosuch-model 2>&1 >/dev/null); then
+  if err=$(ccmorph models context nat claude-nosuch-model 2>&1 >/dev/null); then
     print -u2 -- 'reading an unlisted claude-* model on a default-base key must fail'
     rc=1
   fi
   assert_contains "$err" 'claude-nosuch-model is not served by nat' \
     'the refusal must name the model and the profile' || rc=1
-  out=$(ccmorph context nat zeta-chat 2>/dev/null)
+  out=$(ccmorph models context nat zeta-chat 2>/dev/null)
   [[ "$out" == "nat: zeta-chat context 200,000 tokens · left at Claude Code's default" ]] || {
     print -u2 -- "a listed model on a default-base key must still answer: ${(qqq)out}"; rc=1
   }
@@ -13854,7 +13840,7 @@ test_context_save_warns_only_for_models_the_listing_leaves_out_issue_370() {
   source "$CCMORPH_SOURCE"
 
   local rc=0 err out
-  if err=$(ccmorph context gw zeta-chat 100000 2>&1 >/dev/null); then
+  if err=$(ccmorph models context gw zeta-chat 100000 2>&1 >/dev/null); then
     [[ "$err" == '' ]] || {
       print -u2 -- "a model the gateway lists must save without a warning: ${(qqq)err}"
       rc=1
@@ -13867,7 +13853,7 @@ test_context_save_warns_only_for_models_the_listing_leaves_out_issue_370() {
     'context_window.zeta-chat=100000' \
     'a listed model still saves its pin' || rc=1
 
-  if err=$(ccmorph context gw nosuch-model 100000 2>&1 >/dev/null); then
+  if err=$(ccmorph models context gw nosuch-model 100000 2>&1 >/dev/null); then
     assert_contains "$err" "'nosuch-model' is not listed by gw" \
       'the warning must say the route does not list the model' || rc=1
     assert_contains "$err" 'the limit is saved for when it appears' \
@@ -13884,7 +13870,7 @@ test_context_save_warns_only_for_models_the_listing_leaves_out_issue_370() {
 
   # The pin just saved is not evidence the route lists the model: saving again
   # warns again, exactly like the first save.
-  if err=$(ccmorph context gw nosuch-model 150000 2>&1 >/dev/null); then
+  if err=$(ccmorph models context gw nosuch-model 150000 2>&1 >/dev/null); then
     assert_contains "$err" "'nosuch-model' is not listed by gw" \
       'a second unlisted save must warn again' || rc=1
   else
@@ -13896,7 +13882,7 @@ test_context_save_warns_only_for_models_the_listing_leaves_out_issue_370() {
     'the second save still writes its pin' || rc=1
 
   # Out of range: the clamp advisory and the listing warning both print (GH-370).
-  if err=$(ccmorph context gw nosuch-model 64000 2>&1 >/dev/null); then
+  if err=$(ccmorph models context gw nosuch-model 64000 2>&1 >/dev/null); then
     assert_contains "$err" 'Limit saved' \
       'an out-of-range save must still print the clamp advisory' || rc=1
     assert_contains "$err" "'nosuch-model' is not listed by gw" \
@@ -13920,7 +13906,7 @@ test_context_save_warns_only_for_models_the_listing_leaves_out_issue_370() {
   out=$(ccmorph models gw) || { print -u2 -- 'models must still read the listing'; rc=1 }
   assert_contains "$out" 'zeta-chat' \
     'the mapped id is still one the listing spells' || rc=1
-  if err=$(ccmorph context gw zeta-chat 100000 2>&1 >/dev/null); then
+  if err=$(ccmorph models context gw zeta-chat 100000 2>&1 >/dev/null); then
     [[ "$err" == '' ]] || {
       print -u2 -- "a model the listing spells must save without a warning even when mapped away: ${(qqq)err}"
       rc=1
@@ -13934,28 +13920,28 @@ test_context_save_warns_only_for_models_the_listing_leaves_out_issue_370() {
   # the record its probe fills is the evidence. An unprobed model warns with the
   # probe that would list it; one the probe recorded saves in silence.
   printf '%s\n' 'type=provider' 'provider=codex' > "$HOME/.config/ccmorph/b.conf"
-  if err=$(ccmorph context b nosuch-model 100000 2>&1 >/dev/null); then
+  if err=$(ccmorph models context b nosuch-model 100000 2>&1 >/dev/null); then
     assert_contains "$err" "'nosuch-model' is not listed by b" \
       'the provider warning must say the route does not list the model' || rc=1
-    assert_contains "$err" 'ccmorph probe b' \
+    assert_contains "$err" 'ccmorph models probe b' \
       'the provider warning must name the probe that lists the route' || rc=1
   else
     print -u2 -- 'saving an unprobed provider model must still succeed'
     rc=1
   fi
-  if err=$(ccmorph context b nosuch-model 64000 2>&1 >/dev/null); then
+  if err=$(ccmorph models context b nosuch-model 64000 2>&1 >/dev/null); then
     assert_contains "$err" 'Limit saved' \
       'an out-of-range provider save must still print the clamp advisory' || rc=1
     assert_contains "$err" "'nosuch-model' is not listed by b" \
       'an out-of-range provider save must still warn' || rc=1
-    assert_contains "$err" 'ccmorph probe b' \
+    assert_contains "$err" 'ccmorph models probe b' \
       'the out-of-range provider warning must name the probe' || rc=1
   else
     print -u2 -- 'an out-of-range unprobed provider save must still succeed'
     rc=1
   fi
   write_profile_discovered b gpt-5=200000
-  if err=$(ccmorph context b gpt-5 100000 2>&1 >/dev/null); then
+  if err=$(ccmorph models context b gpt-5 100000 2>&1 >/dev/null); then
     [[ "$err" == '' ]] || {
       print -u2 -- "a provider model its probe recorded must save without a warning: ${(qqq)err}"
       rc=1
@@ -13968,7 +13954,7 @@ test_context_save_warns_only_for_models_the_listing_leaves_out_issue_370() {
   # A listing that cannot be read is not a refusal: the save stays silent.
   printf '%s\n' '#!/bin/sh' 'exit 1' > "$HOME/bin/curl"
   chmod +x "$HOME/bin/curl"
-  if err=$(ccmorph context gw zeta-chat 100000 2>&1 >/dev/null); then
+  if err=$(ccmorph models context gw zeta-chat 100000 2>&1 >/dev/null); then
     [[ "$err" == '' ]] || {
       print -u2 -- "an unreadable listing must not guess a warning: ${(qqq)err}"
       rc=1
@@ -13986,7 +13972,7 @@ test_context_save_warns_only_for_models_the_listing_leaves_out_issue_370() {
     printf '%s\n' '#!/bin/sh' "cat <<'JSON'" "$body" 'JSON' > "$HOME/bin/curl"
     chmod +x "$HOME/bin/curl"
     make_fake_curl_probe_aware
-    if err=$(ccmorph context gw nosuch-model 100000 2>&1 >/dev/null); then
+    if err=$(ccmorph models context gw nosuch-model 100000 2>&1 >/dev/null); then
       [[ "$err" == '' ]] || {
         print -u2 -- "a reply without a data list must not guess a warning: ${(qqq)err}"
         rc=1

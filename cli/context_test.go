@@ -32,7 +32,7 @@ func TestTheUnlistedModelWarningAsksTheRouteThatCannotBeAskedOffline(t *testing.
 			for _, needle := range []string{
 				"'" + model + "' is not listed by b",
 				"the limit is saved for when it appears",
-				"ccmorph probe b",
+				"ccmorph models probe b",
 			} {
 				if !strings.Contains(msg, needle) {
 					t.Fatalf("provider warning for %s at %s is missing %q: %q", model, value, needle, msg)
@@ -53,7 +53,7 @@ func TestTheUnlistedModelWarningAsksTheRouteThatCannotBeAskedOffline(t *testing.
 func TestTheNotServedAdviceNamesAVerbTheProfileAccepts(t *testing.T) {
 	cases := []struct{ typ, want, refused string }{
 		{"apikey", "ccmorph models gw", ""},
-		{"provider", "ccmorph probe gw", "ccmorph models gw"},
+		{"provider", "ccmorph models probe gw", "ccmorph models gw"},
 		{"sub", "ccmorph set gw model -i", "ccmorph models gw"},
 		{"token", "ccmorph set gw model -i", "ccmorph models gw"},
 	}
@@ -70,7 +70,7 @@ func TestTheNotServedAdviceNamesAVerbTheProfileAccepts(t *testing.T) {
 				t.Errorf("%s form for %s names a verb that refuses it, %q: %q", form, c.typ, c.refused, msg)
 			}
 			if c.typ == "sub" || c.typ == "token" {
-				if strings.Contains(msg, "ccmorph probe gw") {
+				if strings.Contains(msg, "ccmorph models probe gw") {
 					t.Errorf("%s form for %s names probe, which refuses it (#390): %q", form, c.typ, msg)
 				}
 			}

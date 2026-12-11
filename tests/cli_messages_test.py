@@ -14,13 +14,12 @@ from fake_adapter import CORE_DISPATCH
 
 ROOT = Path(__file__).resolve().parents[1]
 # Commands that never open a picker: their help pages say nothing about one (#263).
-PICKERLESS = ('list', 'quota', 'price', 'check', 'mv', 'rm', 'hop', 'profile', 'update', 'uninstall')
+PICKERLESS = ('list', 'quota', 'mv', 'rm', 'hop', 'profile', 'update', 'uninstall')
 PICKER_WORDS = r'picker|arrow|\besc\b|fzf|search|↑|↓'
 
 
 @pytest.mark.parametrize('argv', [
-    ['probe', '--help'], ['probe', 'gw', '--help'], ['probe', '-i', '-h'],
-    ['mea' + 'sure', '--help'],
+    ['models', 'probe', '--help'], ['models', 'probe', 'gw', '--help'], ['models', 'probe', '-i', '-h'],
 ], ids=lambda a: ' '.join(a))
 def test_probe_help_has_no_progress_banner_and_remains_actionable(argv):
     with tempfile.TemporaryDirectory() as tmp:
@@ -29,12 +28,12 @@ def test_probe_help_has_no_progress_banner_and_remains_actionable(argv):
         result = subprocess.run([str(ROOT / "bin/ccmorph"), *argv], env=env,
                                 capture_output=True, text=True, timeout=HANG_TIMEOUT)
         assert result.returncode == 0, result.stderr
-        assert result.stdout.startswith('Usage: ccmorph probe [profile] [options]'), result.stdout
+        assert result.stdout.startswith('Usage: ccmorph models probe [profile] [options]'), result.stdout
         assert 'Refreshing' not in result.stdout
         assert 'inference probe' not in result.stdout
         assert '--allow-inference' in result.stdout
         assert 'context window' in result.stdout
-        helped = subprocess.run([str(ROOT / "bin/ccmorph"), 'help', 'probe'], env=env,
+        helped = subprocess.run([str(ROOT / "bin/ccmorph"), 'help', 'models', 'probe'], env=env,
                                 capture_output=True, text=True, timeout=HANG_TIMEOUT)
         assert helped.returncode == 0, helped.stderr
         assert result.stdout == helped.stdout, (result.stdout, helped.stdout)
@@ -44,12 +43,12 @@ def test_probe_refuses_an_unknown_option_with_its_usage():
     with tempfile.TemporaryDirectory() as tmp:
         env = {**os.environ, 'HOME': tmp, 'XDG_CONFIG_HOME': str(Path(tmp) / '.config'),
                'CCMORPH_LIB_DIR': str(ROOT / "lib"), 'CCMORPH_STATE_DIR': str(Path(tmp) / 'state')}
-        result = subprocess.run([str(ROOT / "bin/ccmorph"), 'probe', '--bogus'], env=env,
+        result = subprocess.run([str(ROOT / "bin/ccmorph"), 'models', 'probe', '--bogus'], env=env,
                                 capture_output=True, text=True, timeout=HANG_TIMEOUT)
         assert result.returncode == 2, result.stderr
-        assert result.stderr.startswith('usage: ccmorph probe [profile] [options]'), result.stderr
+        assert result.stderr.startswith('usage: ccmorph models probe [profile] [options]'), result.stderr
         assert 'unrecognized arguments: --bogus' in result.stderr
-        assert 'ccmorph help probe' in result.stderr
+        assert 'ccmorph models probe --help' in result.stderr
 
 
 def test_adapter_decline_surfaces_actionable_reason():
@@ -103,10 +102,11 @@ def test_help_is_concise_truthful_and_read_only(tmp_path):
            'CCMORPH_LIB_DIR': str(ROOT / "lib"), 'CCMORPH_STATE_DIR': str(state)}
     cli = str(ROOT / "bin/ccmorph")
     for args in ([], ['--help'], ['help', 'config'], ['add', '--help'],
-                 ['doctor', '--help'], ['update', '--help'], ['uninstall', '--help'],
+                 ['doctor', '--help'], ['doctor', 'check', '--help'],
+                 ['update', '--help'], ['uninstall', '--help'],
                  ['help', 'update'], ['--version'],
-                 ['rm', 'gw', '--help'], ['cred', 'gw', '-h'], ['use', 'gw', '--help'],
-                 ['run', '--help'], ['run', '-h'], ['probe', 'gw', '--help']):
+                 ['rm', 'gw', '--help'], ['get', 'gw', '-h'], ['use', 'gw', '--help'],
+                 ['run', '--help'], ['run', '-h'], ['models', 'probe', 'gw', '--help']):
         result = subprocess.run([cli, *args], env=env, capture_output=True,
                                 text=True, timeout=HANG_TIMEOUT)
         assert result.returncode == 0, result.stderr
@@ -129,8 +129,8 @@ def test_help_is_concise_truthful_and_read_only(tmp_path):
     result = subprocess.run([cli, 'help', 'all'], env=env, capture_output=True,
                             text=True, timeout=HANG_TIMEOUT)
     for verb in ('run', 'add', 'list', 'use', 'config', 'inspect', 'doctor', 'models',
-                 'get', 'set', 'login', 'mv', 'rm', 'hop', 'cred', 'probe', 'context',
-                 'update', 'uninstall', 'quota', 'price', 'check', 'profile'):
+                 'get', 'set', 'login', 'mv', 'rm', 'hop',
+                 'update', 'uninstall', 'quota', 'profile'):
         assert 'ccmorph ' + verb in result.stdout
         detail = subprocess.run([cli, 'help', verb], env=env, capture_output=True,
                                 text=True, timeout=HANG_TIMEOUT)
@@ -210,21 +210,21 @@ def test_price_reads_cached_list_prices(tmp_path):
            'CCMORPH_LIB_DIR': str(ROOT / 'lib'), 'CCMORPH_STATE_DIR': str(tmp_path / 'config')}
     cli = str(ROOT / 'bin/ccmorph')
     for args, expected in [
-        (['price', '--json', 'example-FP8', 'missing', 'free'],
+        (['models', 'price', '--json', 'example-FP8', 'missing', 'free'],
          {'example-FP8': {'input': 0.15, 'output': 0.6}, 'free': {'input': 0, 'output': 0}}),
-        (['price', 'missing', '--json'], {}),
+        (['models', 'price', 'missing', '--json'], {}),
     ]:
         result = subprocess.run([cli, *args], env=env, capture_output=True, text=True, timeout=HANG_TIMEOUT)
         assert result.returncode == 0, result.stderr
         assert json.loads(result.stdout) == expected
-    result = subprocess.run([cli, 'price', 'example-FP8', 'missing'], env=env,
+    result = subprocess.run([cli, 'models', 'price', 'example-FP8', 'missing'], env=env,
                             capture_output=True, text=True, timeout=HANG_TIMEOUT)
     assert result.returncode == 0, result.stderr
     assert result.stdout == 'example-FP8  $0.15/$0.6 per 1M tokens\nmissing  unpriced\n'
-    for args in (['price'], ['price', '--json']):
+    for args in (['models', 'price'], ['models', 'price', '--json']):
         result = subprocess.run([cli, *args], env=env, capture_output=True, text=True, timeout=HANG_TIMEOUT)
         assert result.returncode == 2
-        assert 'usage: ccmorph price <model>... [--json]' in result.stderr
+        assert 'usage: ccmorph models price <model>... [--json]' in result.stderr
 
 
 def test_price_empty_cache_message_and_json(tmp_path):
@@ -240,14 +240,14 @@ def test_price_empty_cache_message_and_json(tmp_path):
             cache_path.unlink(missing_ok=True)
         else:
             cache_path.write_text(json.dumps(cache))
-        result = subprocess.run([cli, 'price', 'claude-sonnet-4-5', 'nosuchmodel'], env=env,
+        result = subprocess.run([cli, 'models', 'price', 'claude-sonnet-4-5', 'nosuchmodel'], env=env,
                                 capture_output=True, text=True, timeout=HANG_TIMEOUT)
         assert result.returncode == 0, result.stderr
         assert result.stdout == (
             f'No cached model prices. {hint}\n'
             'claude-sonnet-4-5  no cached price\nnosuchmodel  no cached price\n'
         )
-        result = subprocess.run([cli, 'price', '--json', 'claude-sonnet-4-5'], env=env,
+        result = subprocess.run([cli, 'models', 'price', '--json', 'claude-sonnet-4-5'], env=env,
                                 capture_output=True, text=True, timeout=HANG_TIMEOUT)
         assert result.returncode == 0, result.stderr
         assert json.loads(result.stdout) == {'cache': 'empty', 'hint': hint, 'prices': {}}

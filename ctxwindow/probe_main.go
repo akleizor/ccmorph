@@ -27,8 +27,8 @@ const NoProfilesMsg = "No profiles yet — run: ccmorph add <name>"
 
 // The full page belongs to the cli, which owns every command's help; a helper
 // error keeps only the usage line a script needs and points at that page.
-const usageText = `usage: ccmorph probe [profile] [options]
-Options and what they do: ccmorph help probe`
+const usageText = `usage: ccmorph models probe [profile] [options]
+Options and what they do: ccmorph models probe --help`
 
 // ProbeOptions is every option parseArgs accepts, in the order the help page
 // lists them. The page is held to this list so an option cannot ship unhelpful.

@@ -8,9 +8,19 @@ import (
 	"github.com/akleizor/ccmorph/profile"
 )
 
-// models is `ccmorph models [profile] [--filtered|--filtered-json]`: the
-// endpoint's own /v1/models, as the catalogue, the picker or filtered JSON.
+// models is `ccmorph models [profile] [--filtered|--filtered-json]` plus its
+// model-metadata subcommands: `price`, `context`, and `probe`.
 func (l *launcher) models(args []string) int {
+	if len(args) > 0 {
+		switch args[0] {
+		case "price":
+			return l.price(args[1:])
+		case "context":
+			return l.context(args[1:])
+		case "probe":
+			return l.probeVerb(args[1:])
+		}
+	}
 	if len(args) > 2 {
 		return l.extraArg("models", args[2])
 	}

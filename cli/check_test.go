@@ -11,7 +11,7 @@ import (
 	"testing"
 )
 
-// checkOutput runs `ccmorph check` and returns its stdout, stderr and status.
+// checkOutput runs `ccmorph doctor check` and returns its stdout, stderr and status.
 func checkOutput(t *testing.T, l *launcher, args ...string) (string, string, int) {
 	t.Helper()
 	r, w, err := os.Pipe()
@@ -20,7 +20,7 @@ func checkOutput(t *testing.T, l *launcher, args ...string) (string, string, int
 	}
 	old := os.Stderr
 	os.Stderr = w
-	out, rc := captureStdout(t, func() int { return l.verb(append([]string{"check"}, args...)) })
+	out, rc := captureStdout(t, func() int { return l.doctorVerb(append([]string{"check"}, args...)) })
 	os.Stderr = old
 	w.Close()
 	errText, _ := io.ReadAll(r)

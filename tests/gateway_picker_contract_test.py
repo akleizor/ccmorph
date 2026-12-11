@@ -269,7 +269,7 @@ def test_probe_model_interactive_honours_exclusions(tmp_path):
     state, env = setup(tmp_path, 'allowed')
     env['CCMORPH_LIB_DIR'] = str(lib)
     with stdin_a_terminal() as tty:
-        r = zsh(FAKE_CURL + 'ccmorph probe demo --model -i', env, stdin=tty)
+        r = zsh(FAKE_CURL + 'ccmorph models probe demo --model -i', env, stdin=tty)
     assert r.returncode == 0, r.stderr
     assert '--model blocked' in (tmp_path / 'probe.args').read_text()
 

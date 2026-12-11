@@ -227,8 +227,6 @@ class GetSetShorthandTest(unittest.TestCase):
         self.profile('model', 'type=apikey\napi_key=model-canary-9q2v')
         work_key = self.fields()['api_key']
         for command, verb, name, key in (
-            (('cred', 'work'), 'cred', 'work', work_key),
-            (('cred', 'tokenprof'), 'cred', 'tokenprof', 'tok-canary-7f3k'),
             (('get', 'work', 'api_key'), 'get', 'work', work_key),
             (('get', 'tokenprof', 'api_key'), 'get', 'tokenprof', 'tok-canary-7f3k'),
             # A profile named model still takes the explicit-field path.
@@ -247,9 +245,7 @@ class GetSetShorthandTest(unittest.TestCase):
         # print, or no profile at all, keeps its one refusal and no warning.
         self.profile('keyless', 'type=apikey\nmodel=keyless-model\n')
         for command, fault in (
-            (('cred', 'keyless'), 'stores no credential here'),
             (('get', 'keyless', 'api_key'), 'stores no credential here'),
-            (('cred', 'nope'), "no profile 'nope'"),
             (('get', 'nope', 'api_key'), "no profile 'nope'"),
         ):
             with self.subTest(command=command):
@@ -347,22 +343,16 @@ class GetSetShorthandTest(unittest.TestCase):
         page = result.stdout
         self.assertIn('never carries the stored key or token', page)
         self.assertIn('ccmorph get <profile> api_key', page)
-        self.assertIn('ccmorph cred <profile>', page)
-        self.assertIn('Both warn on stderr', page)
+        self.assertIn('It warns\non stderr', page)
         self.assertIn('secret goes to stdout', page)
         self.assertIn('may itself carry credentials', page)
         self.assertIn('not as safe to share', page)
-        result = self.run_cli('help', 'cred')
-        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
-        self.assertIn('naming the profile goes to stderr', result.stdout)
-        self.assertIn('captures stdout holds only the secret', result.stdout)
         result = self.run_cli('help', 'all')
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertIn('JSON without the stored key or token', result.stdout)
         guide = (ROOT / 'docs/guide.md').read_text()
         self.assertIn('never the stored key or token', guide)
         self.assertIn('ccmorph get <profile> api_key', guide)
-        self.assertIn('ccmorph cred', guide)
         self.assertIn('naming the profile to stderr before the', guide)
         self.assertIn('captures only the value', guide)
         self.assertIn('share-safe dump', guide)

@@ -116,7 +116,7 @@ that `cmd` hands it. A new package joins a tier in `.go-arch-lint.yml` in the co
 A profile's editable configuration is `<name>.conf`, holding `key=value` lines.
 It includes manual `context_window.<model>` overrides. What ccmorph writes for itself
 lives beside the profile, not in it: `profiles/<name>/models.json` (indented JSON,
-`{route: <fingerprint>, models: {<id>: <tokens>}}`) holds the limits `ccmorph probe`
+`{route: <fingerprint>, models: {<id>: <tokens>}}`) holds the limits `ccmorph models probe`
 discovered for the profile's current route, and `.locks/<name>.lock` is its writer
 lock. A key approval an open session holds off is kept the same way:
 `.locks/<name>.approve-<digest>` is an empty, owner-only file named by a digest of
@@ -1228,8 +1228,8 @@ Two separate things, often confused:
 | `[1m]` model suffix | any id | window becomes 1M, on any endpoint — the first test in the chain |
 | `CLAUDE_CODE_MAX_CONTEXT_TOKENS` | ids whose name does **not** start with `claude-` | functional — drives compaction |
 | `CLAUDE_CODE_AUTO_COMPACT_WINDOW` | any id | a ceiling on the compaction trigger, capped by the window above |
-| `context_window.<model>` | one profile/model pair | manual context limit stored in the profile configuration; wins over discovered values. Set with `ccmorph context <profile> <model> <tokens>`, cleared with `auto` |
-| `context_discovered` | one profile, route-bound | `profiles/<name>/models.json`; limits `ccmorph probe` discovered for the profile's current route, invalidated when the route changes |
+| `context_window.<model>` | one profile/model pair | manual context limit stored in the profile configuration; wins over discovered values. Set with `ccmorph models context <profile> <model> <tokens>`, cleared with `auto` |
+| `context_discovered` | one profile, route-bound | `profiles/<name>/models.json`; limits `ccmorph models probe` discovered for the profile's current route, invalidated when the route changes |
 
 So on one profile a `claude-*` model and a routed model get different windows from
 the same config, and both are correct.
@@ -1530,7 +1530,7 @@ Context limits are configuration or discovered data, never constants in the
 source. the internal model-window resolver sets or removes an
 exact manual override in the profile `.conf`. That same `.conf` also holds
 `context_discovered`, a JSON blob keyed by the profile's current route
-fingerprint that `ccmorph probe` writes. A tier alias (`opus`, `fable`) resolves
+fingerprint that `ccmorph models probe` writes. A tier alias (`opus`, `fable`) resolves
 through the profile's own `ANTHROPIC_DEFAULT_<TIER>_MODEL` to the model that
 actually answers. No schema bound, budget or window lives in `ccmorph.sh`
 either — a value outside Claude Code's own bounds on the setting
@@ -1539,7 +1539,7 @@ only pretend to guard it.
 `test_no_context_window_is_written_into_the_source` fails the build if a window
 literal reappears.
 
-`ccmorph probe <account>` is metadata-only by default. It spends 0 inference
+`ccmorph models probe <account>` is metadata-only by default. It spends 0 inference
 tokens, runs under a 30s whole-run deadline with `min(1s, 10%)` reserved for
 cleanup, and records positive integer gateway fields even when their values are
 equal. It preserves an existing discovered value for a model already known on
@@ -1550,7 +1550,7 @@ change (endpoint or credential) invalidates the whole
 `context_discovered` blob for that profile, so stale data from a retired route
 can never masquerade as proof for the new one.
 
-Inference probing is a paid last resort: `ccmorph probe <account> --model <id>
+Inference probing is a paid last resort: `ccmorph models probe <account> --model <id>
 --allow-inference` requires a single profile/model pair, skips already known
 windows unless `--probe-all` is also set, and uses a 10s per-wait
 `--probe-timeout` by default (each socket wait, not the whole exchange; the run's
@@ -2212,7 +2212,7 @@ One route, in order:
    hook takes the last stored reading so it never waits on a usage endpoint.
 4. Order: the user's `order` list first, then lowest expected cost per passed
    task combining direct token cost (measured from subagent transcript receipts
-   when present, shrunk to `ccmorph price` 3 input : 1 output, with a conservative
+   when present, shrunk to `ccmorph models price` 3 input : 1 output, with a conservative
    tier fallback for unpriced paid APIs), cold-cache cost, expected wait time
    (capped at 30 min per route), and empirical reliability from the ledger (with
    a 7-day half-life recency decay, counting hard errors, wrong verdicts, chronic
@@ -2297,7 +2297,7 @@ compatibility.
 | No launch preflight for a plain proxy | An adapter profile fails loudly (`adapter for 'gateway' did not become ready`). A plain `proxy` profile never checks its endpoint, so a down backend first appears as a mid-session API error. Low severity: the brew `:<translator-port>` plist carries `KeepAlive: true`, so launchd restarts it — the gap is the error message, not availability. |
 | Mid-session `408` | `stream disconnected before completion` appears intermittently on the gpt route. A fault-injection proxy exists; Claude Code's recovery behaviour is uncharacterised. |
 | Forced summarisation compact | Never observed. Context would not grow past 47k against the windows in use. |
-| The invariant check is only as current as the last probe | `_ccm_invariant_warn` — reached from a launch through `_ccm_launch_diagnostics` — compares each offered model against the profile's own `context_discovered` data at launch, so a widened allowlist is caught. What it cannot catch is a ceiling that changed since it was last discovered, or a model that was never discovered at all — an unknown id is passed over rather than flagged, on the grounds that a check which cries wolf gets ignored. Refresh metadata with `ccmorph probe <account>`; use `--allow-inference` only as an explicit paid last resort. |
+| The invariant check is only as current as the last probe | `_ccm_invariant_warn` — reached from a launch through `_ccm_launch_diagnostics` — compares each offered model against the profile's own `context_discovered` data at launch, so a widened allowlist is caught. What it cannot catch is a ceiling that changed since it was last discovered, or a model that was never discovered at all — an unknown id is passed over rather than flagged, on the grounds that a check which cries wolf gets ignored. Refresh metadata with `ccmorph models probe <account>`; use `--allow-inference` only as an explicit paid last resort. |
 
 ## 8. Re-verifying any claim here
 

@@ -25,7 +25,7 @@ tags; update rather than patch in place.
 |---|---|---|
 | `~/.config/ccmorph/<name>.conf` | one profile: API key, OAuth token, or an email for a subscription login. On macOS a new API-key profile stores its key in the login keychain when `add` saves it, and a plain key or token already in a conf moves there on first use; the conf keeps only `keychain:<account>`. With no usable login keychain (for example, on Linux) they stay in this file in plain text | `600` |
 | login keychain, service `ccmorph` | that profile's API key or OAuth token (macOS) | keychain ACL |
-| `~/.config/ccmorph/profiles/<name>/models.json` | context limits `ccmorph probe` discovered for the profile's route; no credential | `600` |
+| `~/.config/ccmorph/profiles/<name>/models.json` | context limits `ccmorph models probe` discovered for the profile's route; no credential | `600` |
 | `~/.config/ccmorph/` | the state root (honours `CCMORPH_STATE_DIR`, then `XDG_CONFIG_HOME`) | `700` |
 | `~/.config/ccmorph/profiles/<name>/` | that profile's Claude Code config, including its own auth state | `700` |
 | `${TMPDIR}/ccmorph-<uid>.log` | launch and adapter diagnostics | ephemeral; created `600`, and an existing log of ours is tightened to `600` |
@@ -100,10 +100,10 @@ Know these before trusting the tool with a key.
   keychain under fresh accounts, so same-named profiles in different state
   roots do not overwrite one another. Older name-based references still use
   the keychain search list.
-- **`ccmorph cred <profile>` and `ccmorph get <profile> api_key` print a stored
-  credential to stdout** by design, for piping into another command. Both write
+- **`ccmorph get <profile> api_key` prints a stored
+  credential to stdout** by design, for piping into another command. It writes
   a warning naming the profile to stderr before the value, so capturing stdout
-  still yields only the secret; redirect them deliberately, because a shell
+  still yields only the secret; redirect it deliberately, because a shell
   that logs the terminal captures the value too. `ccmorph get <profile> --json`
   omits the stored key or token; its saved `base_url` is printed verbatim and
   may itself contain credentials, so it is not a share-safe dump.
@@ -129,7 +129,7 @@ Know these before trusting the tool with a key.
 ccmorph itself makes only metadata requests — model listings and reachability
 probes — never inference, except where it says so:
 
-- `ccmorph probe` is metadata-only by default. Context-limit inference requires
+- `ccmorph models probe` is metadata-only by default. Context-limit inference requires
   `--allow-inference` and a selected profile/model. Accepted requests may be billed.
 - Automatic compatibility uses cache and per-model protocol metadata first. If
   those cannot answer, it may send up to four requests for the selected model,

@@ -54,12 +54,8 @@ func (l *launcher) verb(args []string) int {
 		return l.list(args[1:])
 	case "use":
 		return l.use(args[1:])
-	case "cred":
-		return l.cred(args[1:])
 	case "inspect":
 		return l.inspect(args[1:])
-	case "context":
-		return l.context(args[1:])
 	case "models", "_models":
 		return l.models(args[1:])
 	case "rm":
@@ -88,10 +84,6 @@ func (l *launcher) verb(args []string) int {
 		return l.slashPrompt()
 	case "quota":
 		return l.quota(args[1:])
-	case "price":
-		return l.price(args[1:])
-	case "check":
-		return l.check(args[1:])
 	case "_plugin_dirs":
 		// Launchers that exec claude themselves (ccmorph-rc) take the session's plugin path from here.
 		fmt.Println(pluginDirs(l.libDir))
@@ -117,7 +109,7 @@ func (l *launcher) price(args []string) int {
 		}
 	}
 	if len(models) == 0 {
-		l.err("usage: " + usageLine("price"))
+		l.err("usage: " + usageLine("models price"))
 		return 2
 	}
 	book := shim.CachedOwnedPriceBook("")
@@ -415,32 +407,11 @@ func (l *launcher) kindColour(d profileDesc) string {
 	}
 }
 
-func (l *launcher) cred(args []string) int {
-	name := ""
-	if len(args) > 0 {
-		name = args[0]
-	}
-	if (name == "" || name == "-i" || name == "--interactive") && isTTY(0) {
-		picked, ok := l.menuProfileCred()
-		if !ok {
-			return 1
-		}
-		name = picked
-	}
-	if interactive(name) {
-		name = ""
-	}
-	if !l.judgeProfile(name, "cred") {
-		return 1
-	}
-	return l.revealCredential("cred", name)
-}
-
 // revealCredential is the one path a stored secret reaches stdout: resolved,
 // refused when empty, warned about on stderr, then printed. verb names the
 // command the person typed, so the warning says which read is revealing it
-// (cred, or get reading the api_key field). The warning is on stderr so
-// command substitution still captures only the value.
+// (get reading the api_key field). The warning is on stderr so command
+// substitution still captures only the value.
 func (l *launcher) revealCredential(verb, name string) int {
 	f, ok := l.readRaw(name)
 	if !ok {
