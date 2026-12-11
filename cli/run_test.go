@@ -128,8 +128,7 @@ func TestResolveLaunchHeadlessRunInteractiveNamesRunCommandIssue1377(t *testing.
 			dir := t.TempDir()
 			marker := filepath.Join(dir, "picked")
 			if withFzf {
-				stub := "#!/bin/sh\n[ \"$1\" = --version ] && { echo '0.75.0 (fake)'; exit 0; }\n" +
-					"[ -n \"${_CCM1377_MARKER:-}\" ] && printf invoked >\"$_CCM1377_MARKER\"\nexit 130\n"
+				stub := fzf1377Stub
 				if err := os.WriteFile(filepath.Join(dir, "fzf"), []byte(stub), 0o755); err != nil {
 					t.Fatal(err)
 				}
@@ -154,6 +153,9 @@ func TestResolveLaunchHeadlessRunInteractiveNamesRunCommandIssue1377(t *testing.
 			}
 			if _, err := os.Stat(marker); err == nil {
 				t.Errorf("fzf was launched to select with no terminal to answer it")
+			}
+			if cb, err := os.ReadFile(filepath.Join(filepath.Dir(marker), "calls")); err == nil {
+				t.Errorf("no terminal answered the picker, yet fzf ran, argv: %q", cb)
 			}
 		})
 	}

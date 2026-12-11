@@ -159,6 +159,14 @@ func TestBothModelMenusMarkTheSavedModelAsTheKeepRowIssue377(t *testing.T) {
 // launch. menuProfileUse takes that command; the zero-profile home keeps the
 // one sentence pointing at `add`, and an empty use keeps the shared chooser's
 // stderr exactly as it was.
+// fzf1377Stub logs every fzf invocation's argv next to itself, answers
+// --version, and treats a selection call as Esc (exit 130). A headless refusal
+// must launch nothing at all — not even the --version probe — so both witness
+// files stay absent; either one appearing names what ran (GH-1377).
+const fzf1377Stub = "#!/bin/sh\nprintf '%s\\n' \"$*\" >> \"${0%/*}/calls\"\n" +
+	"[ \"$1\" = --version ] && { echo '0.75.0 (fake)'; exit 0; }\n" +
+	"[ -n \"${_CCM1377_MARKER:-}\" ] && printf invoked >\"$_CCM1377_MARKER\"\nexit 130\n"
+
 func TestMenuProfileUseHeadlessNamesCommandIssue1377(t *testing.T) {
 	root := t.TempDir()
 	t.Setenv("HOME", root)
@@ -184,14 +192,13 @@ func TestMenuProfileUseHeadlessNamesCommandIssue1377(t *testing.T) {
 			name, refusal = "fzf on PATH, no terminal", "ccmorph: selection needs a terminal; pass the value directly"
 		}
 		// PATH holds either nothing or only this test's stub fzf (Rule 3): the
-		// stub marks any body that reaches a selection, so a refusal that
-		// launched it leaves the marker behind.
+		// stub witnesses every invocation, so a refusal that launched fzf —
+		// even for its --version probe — leaves a trace behind.
 		pinPath := func(t *testing.T) string {
 			dir := t.TempDir()
 			marker := filepath.Join(dir, "picked")
 			if withFzf {
-				stub := "#!/bin/sh\n[ \"$1\" = --version ] && { echo '0.75.0 (fake)'; exit 0; }\n" +
-					"[ -n \"${_CCM1377_MARKER:-}\" ] && printf invoked >\"$_CCM1377_MARKER\"\nexit 130\n"
+				stub := fzf1377Stub
 				if err := os.WriteFile(filepath.Join(dir, "fzf"), []byte(stub), 0o755); err != nil {
 					t.Fatal(err)
 				}
@@ -220,9 +227,12 @@ func TestMenuProfileUseHeadlessNamesCommandIssue1377(t *testing.T) {
 			if _, err := os.Stat(marker); err == nil {
 				t.Errorf("fzf was launched to select with no terminal to answer it")
 			}
+			if cb, err := os.ReadFile(filepath.Join(filepath.Dir(marker), "calls")); err == nil {
+				t.Errorf("no terminal answered the picker, yet fzf ran, argv: %q", cb)
+			}
 		})
 		t.Run("the shared chooser stays silent, "+name, func(t *testing.T) {
-			pinPath(t)
+			marker := pinPath(t)
 			l := &launcher{dir: state, profileDirs: profiles}
 			var v string
 			var ok bool
@@ -236,6 +246,9 @@ func TestMenuProfileUseHeadlessNamesCommandIssue1377(t *testing.T) {
 			}
 			if strings.Contains(out, "Use:") {
 				t.Errorf("the chooser shared by every verb grew a run-only line: %q", out)
+			}
+			if cb, err := os.ReadFile(filepath.Join(filepath.Dir(marker), "calls")); err == nil {
+				t.Errorf("no terminal answered the chooser, yet fzf ran, argv: %q", cb)
 			}
 		})
 	}
@@ -299,8 +312,7 @@ func TestPickLaunchModelHeadlessNamesRunCommandIssue1377(t *testing.T) {
 			dir := t.TempDir()
 			marker := filepath.Join(dir, "picked")
 			if withFzf {
-				stub := "#!/bin/sh\n[ \"$1\" = --version ] && { echo '0.75.0 (fake)'; exit 0; }\n" +
-					"[ -n \"${_CCM1377_MARKER:-}\" ] && printf invoked >\"$_CCM1377_MARKER\"\nexit 130\n"
+				stub := fzf1377Stub
 				if err := os.WriteFile(filepath.Join(dir, "fzf"), []byte(stub), 0o755); err != nil {
 					t.Fatal(err)
 				}
@@ -329,6 +341,9 @@ func TestPickLaunchModelHeadlessNamesRunCommandIssue1377(t *testing.T) {
 			}
 			if _, err := os.Stat(marker); err == nil {
 				t.Errorf("fzf was launched to select with no terminal to answer it")
+			}
+			if cb, err := os.ReadFile(filepath.Join(filepath.Dir(marker), "calls")); err == nil {
+				t.Errorf("no terminal answered the picker, yet fzf ran, argv: %q", cb)
 			}
 		})
 	}

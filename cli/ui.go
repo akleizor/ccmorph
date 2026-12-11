@@ -1941,6 +1941,22 @@ func (t uiTheme) search(prompt string, rows []string) (string, int) {
 	}
 	fzf, ferr := exec.LookPath("fzf")
 	if os.Getenv("TERM") != "dumb" && ferr == nil {
+		if !pickerHasTerminal() {
+			// No terminal answers this call (GH-725): a script, a pipe or a CI
+			// job. Real fzf would draw nowhere and wait for keys no script can
+			// send, so it is not launched at all, and an answer produced
+			// without a terminal is not a person's choice — none is taken.
+			// Not launched, and not run for anything else either: even the
+			// one --version probe that sizes the flags was fzf running before
+			// the terminal was asked, and a refusal that launched nothing must
+			// leave no trace of it (GH-1377). The PATH lookup already made here
+			// is what names the tool in the message; the question the probe
+			// answers belongs to a picker that will actually run. The missing
+			// terminal is named instead, with the rows and the direct
+			// command; "Cancelled" must never stand in for a hang.
+			t.refuseNoTerminal(rows, true)
+			return "", 2
+		}
 		// A list longer than its window must be reachable end to end and say
 		// that rows are hidden: --cycle wraps the ends together, and a new
 		// enough fzf adds the scrollbar and the Home/End jump. Its window also
@@ -1956,16 +1972,6 @@ func (t uiTheme) search(prompt string, rows []string) (string, int) {
 		cmd := exec.Command(fzf, args...)
 		cmd.Env = append(os.Environ(), "FZF_DEFAULT_OPTS=", "FZF_DEFAULT_OPTS_FILE=")
 		cmd.Stdin = strings.NewReader(strings.Join(rendered, "\n") + "\n")
-		if !pickerHasTerminal() {
-			// No terminal answers this call (GH-725): a script, a pipe or a CI
-			// job. Real fzf would draw nowhere and wait for keys no script can
-			// send, so it is not launched at all, and an answer produced
-			// without a terminal is not a person's choice — none is taken.
-			// The missing terminal is named instead, with the rows and the
-			// direct command; "Cancelled" must never stand in for a hang.
-			t.refuseNoTerminal(rows, true)
-			return "", 2
-		}
 		// A terminal answers this call — stdin's own or the controlling one —
 		// so the person's picker runs exactly as ever, bound by no clock: a
 		// key may take as long as the hand reading the list.

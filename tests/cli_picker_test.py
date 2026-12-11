@@ -62,10 +62,11 @@ printf '%s\\n' "$MODELS"
 '''
 
 # Selects by prompt argv: FZF_SPEC holds `prompt-substring=row-value` lines.
-# --version answers before anything is logged: the core probes it to decide
-# which flags the installed fzf understands, and that probe is not a selection.
+# The --version probe answers on its own witness file: it is not a selection,
+# so it stays out of FZF_LOG, but it is still fzf running, and a refusal that
+# launched nothing must leave no trace of it either (GH-1377).
 FAKE_FZF = '''#!/bin/sh
-if [ "$1" = --version ]; then printf '0.75.0 (fake)\\n'; exit 0; fi
+if [ "$1" = --version ]; then printf 'PROBE %s\\n' "$*" >> "$FZF_PROBE"; printf '0.75.0 (fake)\\n'; exit 0; fi
 rows=$(cat)
 printf 'ARGS %s\\nROWS %s\\n' "$*" "$rows" >> "$FZF_LOG"
 prompt=""; previous=""
@@ -409,7 +410,8 @@ class PickerTTYTest(unittest.TestCase):
                 'CCMORPH_LIB_DIR': str(ROOT / "lib"), 'PATH': os.pathsep.join(entries),
                 'TMPDIR': str(self.tmp / 'tmpdir'), 'TERM': 'xterm', 'LANG': 'C.UTF-8',
                 'CURL_LOG': str(self.tmp / 'curl.log'), 'CURL_MODE': curl, 'MODELS': MODELS,
-                'FZF_LOG': str(self.tmp / 'fzf.log'), 'FZF_SPEC': str(self.tmp / 'fzf.spec')}
+                'FZF_LOG': str(self.tmp / 'fzf.log'), 'FZF_SPEC': str(self.tmp / 'fzf.spec'),
+                'FZF_PROBE': str(self.tmp / 'fzf.probe')}
 
     def spec(self, *lines):
         (self.tmp / 'fzf.spec').write_text('\n'.join(lines) + '\n')
@@ -1451,6 +1453,8 @@ class PickerTTYTest(unittest.TestCase):
                                      'a refused launch must not invoke claude')
                     self.assertFalse(os.path.exists(env['FZF_LOG']),
                                      'the picker must not be launched without a terminal')
+                    self.assertFalse(os.path.exists(env['FZF_PROBE']),
+                                     'even the --version probe must not run when no terminal can answer (GH-1377)')
 
     def test_run_interactive_profile_picker_headless_refuses_pipes_and_names_command_gh_1377(self):
         """GH-1377: headless `run -i` printed the profile names, named the
@@ -1503,6 +1507,8 @@ class PickerTTYTest(unittest.TestCase):
                                      'a refused launch must not invoke claude')
                     self.assertFalse(os.path.exists(env['FZF_LOG']),
                                      'the picker must not be launched without a terminal')
+                    self.assertFalse(os.path.exists(env['FZF_PROBE']),
+                                     'even the --version probe must not run when no terminal can answer (GH-1377)')
 
     def test_set_without_slot_picks_slot_then_value(self):
         env = self.env()
