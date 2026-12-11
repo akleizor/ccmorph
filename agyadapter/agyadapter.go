@@ -137,15 +137,6 @@ func (s *Server) modelsTTL() time.Duration {
 	return defaultModelsTTL
 }
 
-// PrewarmModels populates the in-memory /v1/models cache in the background so
-// short-timeout callers (such as `ccmorph probe` or launch checks) get an
-// immediate reply instead of waiting on a cold `agy models` startup.
-func (s *Server) PrewarmModels(ctx context.Context) {
-	pctx, cancel := context.WithTimeout(ctx, 60*time.Second)
-	defer cancel()
-	_, _ = s.loadModels(pctx)
-}
-
 // loadModels returns the cached catalogue while fresh, coalescing concurrent
 // cold refreshes into one `agy models` invocation.
 func (s *Server) loadModels(ctx context.Context) ([]Model, error) {
@@ -962,10 +953,6 @@ func usagePayload(res Result) map[string]int {
 	return u
 }
 
-func anthropicMessage(id, model string, res Result) map[string]any {
-	return anthropicMessageWithTools(id, model, res, "", nil, nil, true)
-}
-
 func anthropicMessageWithTools(id, model string, res Result, tag string, allowed map[string]bool, stops []string, emitThinking bool) map[string]any {
 	var thoughtBlocks []map[string]any
 	if emitThinking && res.Thought != "" {
@@ -1470,11 +1457,6 @@ func (s *streamTurn) finishMessage(res Result, stopReason string, stopSeq any) {
 		"usage": usagePayload(res),
 	})
 	s.send("message_stop", map[string]any{"type": "message_stop"})
-}
-
-func (s *streamTurn) done(res Result) {
-	stopReason, stopSeq := s.finishBlocks(res)
-	s.finishMessage(res, stopReason, stopSeq)
 }
 
 // fail ends the stream with the Anthropic error event when it had begun, and

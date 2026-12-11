@@ -851,19 +851,6 @@ func isType(e ast.Expr, pkg, name string) bool {
 	return ok && id.Name == pkg && sel.Sel.Name == name
 }
 
-func isOSFunc(e ast.Expr, name string) bool {
-	call, ok := unparen(e).(*ast.CallExpr)
-	if !ok || len(call.Args) != 0 {
-		return false
-	}
-	sel, ok := call.Fun.(*ast.SelectorExpr)
-	if !ok {
-		return false
-	}
-	id, ok := sel.X.(*ast.Ident)
-	return ok && id.Name == "os" && sel.Sel.Name == name
-}
-
 // --- temp-dir base ---------------------------------------------------------
 
 // tempDirBaseFindings returns the position of every call of the shape
