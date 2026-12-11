@@ -1818,7 +1818,7 @@ def test_router_dispatch_help_after_the_delimiter_is_the_workers(box):
     assert not result.stdout.startswith('Usage: ccmorph router'), result.stdout
     assert result.stdout == '', result.stdout
     assert 'ccmorph: router: dispatch needs a task: give it as words or on stdin' in result.stderr, result.stderr
-    assert 'usage: ccmorph router [setup|on|off|set|enable|disable|status|dispatch|accept|report]' in result.stderr
+    assert 'usage: ccmorph router [setup|on|off|set|status|dispatch|report]' in result.stderr
     assert result.returncode == 2
 
 
@@ -1852,9 +1852,9 @@ ROUTER_REFUSED = [
     (['router', '--bogus'], "unknown option '--bogus'"),
     (['router', 'bogus'], "unexpected argument 'bogus'"),
     (['router', 'status', 'extra9'], "unexpected argument 'extra9'"),
-    (['router', 'on', 'extra9'], "unexpected argument 'extra9'"),
+    (['router', 'on', 'tok', 'extra9'], "unexpected argument 'extra9'"),
     (['router', 'on', '--bogus'], "unknown option '--bogus'"),
-    (['router', 'off', 'extra9'], "unexpected argument 'extra9'"),
+    (['router', 'off', 'tok', 'extra9'], "unexpected argument 'extra9'"),
     (['router', 'report', '--bogus'], "unknown option '--bogus'"),
     (['router', 'report', 'extra9'], "unexpected argument 'extra9'"),
     (['router', 'report', '--since', '1h', '--bogus'], "unknown option '--bogus'"),
@@ -2361,7 +2361,7 @@ def test_router_dispatch_dry_run_leaves_no_route(box, enabled, history, mode):
     # The --id a preview was given names nothing: no route was reserved under
     # it, so accept refuses it. (accept takes the ledger lock itself; that
     # write is accept's, never a preview's — only the row files are compared.)
-    refused = box.run('router', 'accept', 'preview-only', 'pass')
+    refused = box.run('router', 'report', 'accept', 'preview-only', 'pass')
     assert refused.returncode == 1, (refused.stdout, refused.stderr)
     assert 'no route preview-only in the ledger' in refused.stderr, refused.stderr
     store = _route_bookkeeping(box)
@@ -2369,19 +2369,19 @@ def test_router_dispatch_dry_run_leaves_no_route(box, enabled, history, mode):
     assert store['outcomes.jsonl'] == before['outcomes.jsonl']
 
     # The real workflow is untouched: a real dispatch records under its caller
-    # id, accept records the verdict and a second accept replaces it, and
+    # id, report accept records the verdict and a second accept replaces it, and
     # report locates the ledger and shows them.
     run = box.run('router', 'dispatch', 'write a haiku', '--no-decider', '--id', 'mine')
     assert run.returncode == 0, (run.stdout, run.stderr)
     assert run.stdout == 'haiku-answer\n', run.stdout
     assert (box.home / 'worker.log').exists(), 'a real dispatch ran no worker'
-    acc = box.run('router', 'accept', 'mine', 'pass', '--by', 'merged')
+    acc = box.run('router', 'report', 'accept', 'mine', 'pass', '--by', 'merged')
     assert acc.returncode == 0, (acc.stdout, acc.stderr)
     assert 'Route mine: accepted pass.' in acc.stdout, acc.stdout
     page = box.run('router', 'report', '--since', '24h')
     assert page.returncode == 0, page.stdout + page.stderr
     assert 'mine' in page.stdout and 'accepted pass (by merged)' in page.stdout, page.stdout
-    box.run('router', 'accept', 'mine', 'fail')
+    box.run('router', 'report', 'accept', 'mine', 'fail')
     page = box.run('router', 'report', '--since', '24h')
     assert page.returncode == 0, page.stdout + page.stderr
     assert 'accepted fail' in page.stdout and 'accepted pass' not in page.stdout, page.stdout

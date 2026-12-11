@@ -1131,23 +1131,18 @@ Omit the profile to list every profile.`},
 	// router.json here exactly as it does on the page (GH-730).
 	"router": {router.Usage, "Route subagent work across your profiles. Off by default.\n" +
 		"setup walks through profile classes, optional classifier, and turns routing\n" +
-		"on. on and off take effect for sessions started afterwards. With the router\n" +
-		"on, each session gets a delegate tool and Agent hooks: lowest expected cost\n" +
-		"per passed task, using expiring subscriptions behind pace and free gateways\n" +
-		"before paid keys while demoting unreliable models and preserving warm cache.\n" +
-		"status lists each profile's class and pace, and a legend under the table\n" +
-		"defines both. set <profile> --class free|subscription|budget|api|auto sets\n" +
-		"a profile's class, and set --classifier <profile>[:<model>]|off picks a\n" +
-		"built-in LLM task classifier (see ccmorph router set --help).\n" +
-		"enable <profile> and disable <profile> turn routing on or off for one\n" +
-		"profile. dispatch \"<task>\" runs a task where the router picks; with\n" +
-		"--dry-run it only shows that pick: it runs no worker and reserves no\n" +
-		"route. report checks the last day's routes, shows each one's verdict,\n" +
-		"and lists the route ids accept takes. accept ID pass|fail records\n" +
-		"whether a run's effect held:\n" +
-		"a merged PR, a passing test. record it once that is known; a second accept\n" +
-		"replaces the first. --by SIGNAL names what vouches for it (merged, tests,\n" +
-		"a reviewer's name). Its settings live in:\n" +
+		"on. on and off toggle routing globally (for sessions started afterwards) or,\n" +
+		"with a profile name, for that one profile. With the router on, each session\n" +
+		"gets a delegate tool and Agent hooks: lowest expected cost per passed task,\n" +
+		"using expiring subscriptions behind pace and free gateways before paid keys\n" +
+		"while demoting unreliable models and preserving warm cache.\n" +
+		"status (the default) lists each profile's class and pace. set configures a\n" +
+		"profile's class or a built-in LLM task classifier (see router set --help).\n" +
+		"dispatch \"<task>\" runs a task where the router picks; with --dry-run it only\n" +
+		"shows that pick: it runs no worker and reserves no route. report checks the\n" +
+		"last day's routes and lists route ids; report accept ID pass|fail [--by\n" +
+		"SIGNAL] records whether a run's effect held (a second accept replaces the\n" +
+		"first). Its settings live in:\n" +
 		"  ~/.config/ccmorph/router.json"},
 	"use": {"ccmorph use [profile|-i]", "Set the default without launching. No argument shows the current default."},
 	"inspect": {"ccmorph inspect [profile|-i]", `Show effective settings and their sources, never the stored credential.
