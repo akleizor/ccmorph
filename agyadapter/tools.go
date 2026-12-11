@@ -2,16 +2,41 @@ package agyadapter
 
 import (
 	"bytes"
+	"crypto/sha256"
 	"encoding/json"
 	"fmt"
 	"strings"
 )
 
-// toolDef is an Anthropic custom tool declaration from /v1/messages.
+// toolDef is an Anthropic tool declaration from /v1/messages. Server-side built-in
+// tools (such as web_search_20250305) carry a non-empty Type != "custom" and no
+// client input_schema.
 type toolDef struct {
+	Type        string          `json:"type,omitempty"`
 	Name        string          `json:"name"`
 	Description string          `json:"description,omitempty"`
 	InputSchema json.RawMessage `json:"input_schema,omitempty"`
+}
+
+func isUnsupportedServerTool(t toolDef) bool {
+	return t.Type != "" && t.Type != "custom" && len(bytes.TrimSpace(t.InputSchema)) == 0
+}
+
+func toolDefDigest(t toolDef) [32]byte {
+	h := sha256.New()
+	h.Write([]byte(t.Name))
+	h.Write([]byte{0})
+	h.Write([]byte(t.Description))
+	h.Write([]byte{0})
+	var compact bytes.Buffer
+	if len(t.InputSchema) > 0 && json.Compact(&compact, t.InputSchema) == nil {
+		h.Write(compact.Bytes())
+	} else {
+		h.Write(bytes.TrimSpace(t.InputSchema))
+	}
+	var sum [32]byte
+	h.Sum(sum[:0])
+	return sum
 }
 
 // toolChoice is Anthropic's tool_choice directive: auto, any, none, or tool.
@@ -47,7 +72,7 @@ func activeTools(tools []toolDef, choice *toolChoice) ([]toolDef, map[string]boo
 	}
 	named := make([]toolDef, 0, len(tools))
 	for _, t := range tools {
-		if t.Name != "" {
+		if t.Name != "" && !isUnsupportedServerTool(t) {
 			named = append(named, t)
 		}
 	}
@@ -103,6 +128,17 @@ func formatToolInstructions(tag string, tools []toolDef, choice *toolChoice) str
 			"4. You may emit brief text before tool calls and multiple %s...%s blocks for parallel tool calls. After emitting tool call blocks, STOP immediately; do not guess or fabricate tool results.\n"+
 			"%s\nAvailable client tools (JSON):\n%s",
 		openTag, closeTag, openTag, closeTag, reqLine, raw,
+	)
+}
+
+// formatAdditionalTools renders newly added client tools (for example deferred
+// tools unlocked mid-session by ToolSearch) so an active ACP session can keep
+// its conversation state instead of resetting on every monotonic tool addition.
+func formatAdditionalTools(tag string, added []toolDef) string {
+	raw, _ := json.Marshal(added)
+	return fmt.Sprintf(
+		"[Newly available client tools (JSON) — invoke using the same <%s>{\"name\":\"TOOL_NAME\",\"input\":{...}}</%s> format:]\n%s",
+		tag, tag, raw,
 	)
 }
 
