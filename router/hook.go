@@ -28,7 +28,7 @@ func hookOut(w io.Writer, v any) { _ = json.NewEncoder(w).Encode(v) }
 
 // portableAgent: an agent defined outside this session's profile cannot run on another profile.
 func portableAgent(agent string) bool {
-	if agent == "" || agent == "general-purpose" || strings.Contains(agent, ":") {
+	if agent == "" || strings.Contains(agent, ":") {
 		return true
 	}
 	home := os.Getenv("CLAUDE_CONFIG_DIR")
@@ -38,10 +38,10 @@ func portableAgent(agent string) bool {
 	cwd, _ := os.Getwd()
 	for _, dir := range []string{filepath.Join(home, "agents"), filepath.Join(cwd, ".claude", "agents")} {
 		if _, err := os.Stat(filepath.Join(dir, agent+".md")); err == nil {
-			return true
+			return false // this session's home (or the project) defines it
 		}
 	}
-	return false
+	return true // no definition file: a Claude Code built-in, so every profile runs it
 }
 
 // aliasFor is the Agent tool's model alias that runs model natively in this

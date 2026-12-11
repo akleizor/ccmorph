@@ -260,6 +260,62 @@ func TestPreToolUseNeverBlocksWhenNoProfileCanTakeTheCall(t *testing.T) {
 	}
 }
 
+// A subagent name with no definition under this session's home or the project
+// is built into Claude Code (web-fetch, Plan, ...), so every profile runs it.
+// Only a definition this session holds is local to the session's profile.
+func TestPortableAgentTreatsANameWithNoDefinitionAsBuiltIn(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("CLAUDE_CONFIG_DIR", home)
+	if err := os.MkdirAll(filepath.Join(home, "agents"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(home, "agents", "local.md"), []byte("---\nname: local\n---\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	for _, agent := range []string{"", "web-fetch", "Plan", "pstack:worker"} {
+		if !portableAgent(agent) {
+			t.Fatalf("an agent with no definition is built in and portable: %q", agent)
+		}
+	}
+	if portableAgent("local") {
+		t.Fatal("an agent this session's home defines is local to the session's profile")
+	}
+}
+
+// The session profile may be reserved (alex is the account this Mac signs in
+// with; the router never routes to it). A built-in agent must still reach the
+// profile that serves its kind and tier, through the agent proxy, instead of
+// dead-ending on the reserved session (#1365).
+func TestPreToolUseRoutesABuiltInAgentWhoseUndefinedNameIsNotLocal(t *testing.T) {
+	root := hookEnv(t, true)
+	dir := filepath.Join(t.TempDir(), "agents")
+	t.Setenv(agentproxy.DirEnv, dir)
+	if err := os.WriteFile(filepath.Join(root, "there.conf"), []byte("type=token\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	c, err := LoadConfig()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if c.Profiles == nil {
+		c.Profiles = map[string]ProfileConfig{}
+	}
+	c.Profiles["here"] = ProfileConfig{Class: "subscription", Reserved: true}
+	if err := writeJSON(ConfigPath(), c); err != nil {
+		t.Fatal(err)
+	}
+	quotaSnapshot(t, map[string]float64{"there": 0.1})
+
+	var out bytes.Buffer
+	PreToolUse(strings.NewReader(`{"session_id":"s1","tool_name":"Agent","tool_use_id":"tu3","tool_input":{"prompt":"Fetch https://artificialanalysis.ai/data-api/docs","subagent_type":"web-fetch"}}`), &out)
+	if !strings.Contains(out.String(), "→ there · ") || !strings.Contains(out.String(), "through the agent proxy") {
+		t.Fatalf("a built-in agent routes past the reserved session: %s", out.String())
+	}
+	if b, err := os.ReadFile(filepath.Join(routerDir(), "outcomes.jsonl")); err == nil && strings.Contains(string(b), "tu3") {
+		t.Fatalf("a built-in agent was recorded unrouted: %s", b)
+	}
+}
+
 // An undeclared spelling of a key never replaces the declared one: the tool
 // takes the keys it declares, exactly, as the cli does.
 func TestAnUndeclaredKeyNeverReplacesACallerSPin(t *testing.T) {
