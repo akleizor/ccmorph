@@ -251,12 +251,199 @@ func TestAGatewayRefusalBacksOffTheModelAndASubscriptionRefusalTheAccount(t *tes
 }
 
 func TestPreToolUseNeverBlocksWhenNoProfileCanTakeTheCall(t *testing.T) {
-	hookEnv(t, true) // "worker" is defined nowhere in this profile, so only the session profile may take it
+	t.Setenv("HOME", t.TempDir()) // the host's ~/.claude/agents never leaks into this fixture
+	root := hookEnv(t, true)
+	// "worker" is defined only inside this session's profile home — the one
+	// shape that is not portable — so only the session profile may take it,
+	// and its quota is spent while "there" sits idle.
+	if err := os.MkdirAll(filepath.Join(root, "profiles", "here", "agents"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(root, "profiles", "here", "agents", "worker.md"), []byte("---\nname: worker\n---\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
 	quotaSnapshot(t, map[string]float64{"here": 1, "there": 0.1})
 	var out bytes.Buffer
 	PreToolUse(strings.NewReader(`{"tool_name":"Agent","tool_use_id":"tu2","tool_input":{"prompt":"Fix the bug in parse()","subagent_type":"worker"}}`), &out)
 	if strings.Contains(out.String(), `"deny"`) {
 		t.Fatalf("an unplaceable call runs as asked, never denied: %s", out.String())
+	}
+	b, err := os.ReadFile(filepath.Join(routerDir(), "outcomes.jsonl"))
+	if err != nil || !strings.Contains(string(b), "tu2") || !strings.Contains(string(b), "no profile serves this agent's kind and tier") {
+		t.Fatalf("the session-only agent on an exhausted session is recorded unrouted, never handed to the idle profile: %s %v", b, err)
+	}
+}
+
+// A subagent name is portable — every profile can run it — unless its definition
+// file is held solely inside this session's profile home. That leaves portable:
+// Claude Code built-ins with no .md file (web-fetch, Plan, ...), plugin agents,
+// project agents under <cwd>/.claude/agents/, and shared harness agents under
+// ~/.claude/agents/, which util.SetupProfile symlinks into every provisioned
+// profile. The stores are told apart as files (os.SameFile), never as path
+// strings: profile dirs are symlinks and homes have many spellings.
+func TestPortableAgentTreatsANameWithNoDefinitionAsBuiltIn(t *testing.T) {
+	fakeHome := t.TempDir()
+	t.Setenv("HOME", fakeHome) // the host's ~/.claude/agents never leaks into this fixture
+	shared := filepath.Join(fakeHome, ".claude", "agents")
+	if err := os.MkdirAll(shared, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	for _, name := range []string{"harness.md", "linked.md", "override.md"} {
+		if err := os.WriteFile(filepath.Join(shared, name), []byte("---\nname: shared\n---\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	profile := t.TempDir()
+	agents := filepath.Join(profile, "agents")
+	if err := os.MkdirAll(agents, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(agents, "local.md"), []byte("---\nname: local\n---\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(agents, "override.md"), []byte("---\nname: the profile's own\n---\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(filepath.Join(shared, "linked.md"), filepath.Join(agents, "linked.md")); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(filepath.Join(profile, "gone.md"), filepath.Join(agents, "dangling.md")); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Mkdir(filepath.Join(agents, "subdir.md"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("CLAUDE_CONFIG_DIR", profile)
+	// Names with no definition file anywhere are built in; a dot name is no name
+	// a definition file could answer; a broken link and a directory are no
+	// definition; a per-file link to the shared store is the store's own file;
+	// and "harness" the profile never copied has no local file to pin it.
+	for _, agent := range []string{"", "web-fetch", "Plan", "Explore", "general-purpose",
+		"pstack:worker", "../CLAUDE", ".", "..", "dangling", "subdir", "harness", "linked"} {
+		if !portableAgent(agent) {
+			t.Fatalf("every profile can run %q: no definition is held solely in this profile home", agent)
+		}
+	}
+	// A real file inside this profile home is local unless it is the shared
+	// store's own file: "override" shadows the store's namesake as a distinct file.
+	for _, agent := range []string{"local", "override"} {
+		if portableAgent(agent) {
+			t.Fatalf("%q is defined only inside this session's profile home", agent)
+		}
+	}
+	// A project agent defines itself under the cwd, not in the profile home:
+	// every profile runs the project's own .claude/agents.
+	proj := t.TempDir()
+	if err := os.MkdirAll(filepath.Join(proj, ".claude", "agents"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(proj, ".claude", "agents", "proj.md"), []byte("---\nname: proj\n---\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	t.Chdir(proj)
+	if !portableAgent("proj") {
+		t.Fatal("a project agent runs on every profile")
+	}
+	// The provisioned layout (util.SetupProfile): the profile's agents dir is a
+	// link to the store, so every name it holds is the store's file, portable.
+	provisioned := t.TempDir()
+	if err := os.Symlink(shared, filepath.Join(provisioned, "agents")); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("CLAUDE_CONFIG_DIR", provisioned)
+	for _, agent := range []string{"harness", "linked", "override"} {
+		if !portableAgent(agent) {
+			t.Fatalf("a shared harness agent is portable to every profile: %q", agent)
+		}
+	}
+	// The home store answers under every spelling: no override, a trailing
+	// slash, or a symlink to the dir — the same file each way.
+	linkCfg := filepath.Join(t.TempDir(), "cfg")
+	if err := os.Symlink(filepath.Join(fakeHome, ".claude"), linkCfg); err != nil {
+		t.Fatal(err)
+	}
+	for _, cfg := range []string{"", filepath.Join(fakeHome, ".claude") + string(filepath.Separator), linkCfg} {
+		t.Setenv("CLAUDE_CONFIG_DIR", cfg)
+		if !portableAgent("harness") {
+			t.Fatalf("CLAUDE_CONFIG_DIR=%q names the shared store itself: harness agents stay portable", cfg)
+		}
+	}
+	// A chain of two links — profile dir to the home's, the home's to a store
+	// elsewhere — still reaches one file the shared store keeps.
+	store := t.TempDir()
+	if err := os.WriteFile(filepath.Join(store, "harness.md"), []byte("---\nname: shared\n---\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	chainedHome := t.TempDir()
+	if err := os.MkdirAll(filepath.Join(chainedHome, ".claude"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(store, filepath.Join(chainedHome, ".claude", "agents")); err != nil {
+		t.Fatal(err)
+	}
+	chained := t.TempDir()
+	if err := os.Symlink(filepath.Join(chainedHome, ".claude", "agents"), filepath.Join(chained, "agents")); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("HOME", chainedHome)
+	t.Setenv("CLAUDE_CONFIG_DIR", chained)
+	if !portableAgent("harness") {
+		t.Fatal("two links, one shared file: portable")
+	}
+}
+
+// The session profile may be reserved (alex is the account this Mac signs in
+// with; the router never routes to it). A built-in agent and a shared harness
+// agent (~/.claude/agents/, whose store util.SetupProfile symlinks into the
+// profile home) must still reach the profile that serves their kind and tier,
+// through the agent proxy, instead of dead-ending on the reserved session (#1365).
+func TestPreToolUseRoutesABuiltInAgentWhoseUndefinedNameIsNotLocal(t *testing.T) {
+	fakeHome := t.TempDir()
+	t.Setenv("HOME", fakeHome) // the host's ~/.claude/agents never leaks into this fixture
+	root := hookEnv(t, true)
+	dir := filepath.Join(t.TempDir(), "agents")
+	t.Setenv(agentproxy.DirEnv, dir)
+	shared := filepath.Join(fakeHome, ".claude", "agents")
+	if err := os.MkdirAll(shared, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(shared, "harness.md"), []byte("---\nname: harness\n---\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Join(root, "profiles", "here"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(shared, filepath.Join(root, "profiles", "here", "agents")); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(root, "there.conf"), []byte("type=token\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	c, err := LoadConfig()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if c.Profiles == nil {
+		c.Profiles = map[string]ProfileConfig{}
+	}
+	c.Profiles["here"] = ProfileConfig{Class: "subscription", Reserved: true}
+	if err := writeJSON(ConfigPath(), c); err != nil {
+		t.Fatal(err)
+	}
+	quotaSnapshot(t, map[string]float64{"there": 0.1})
+
+	for _, call := range []struct{ id, agent string }{
+		{"tu3", "web-fetch"}, // a Claude Code built-in: no definition file anywhere
+		{"tu4", "harness"},   // a shared harness agent, linked into this profile's home
+	} {
+		var out bytes.Buffer
+		PreToolUse(strings.NewReader(`{"session_id":"s1","tool_name":"Agent","tool_use_id":"`+call.id+`","tool_input":{"prompt":"Fetch https://artificialanalysis.ai/data-api/docs","subagent_type":"`+call.agent+`"}}`), &out)
+		if !strings.Contains(out.String(), "→ there · ") || !strings.Contains(out.String(), "through the agent proxy") {
+			t.Fatalf("%q routes past the reserved session: %s", call.agent, out.String())
+		}
+		if b, err := os.ReadFile(filepath.Join(routerDir(), "outcomes.jsonl")); err == nil && strings.Contains(string(b), call.id) {
+			t.Fatalf("%q was recorded unrouted: %s", call.agent, b)
+		}
 	}
 }
 
@@ -496,6 +683,7 @@ func TestSessionProfileReadsEdgesUnderABracketedRoot(t *testing.T) {
 // a hook that passed ev.SessionID can tell them apart, and the pick is made
 // among the session's profiles, so the routing context names the one chosen.
 func TestPreToolUseFollowsTheSessionsOwnEdgeWord(t *testing.T) {
+	t.Setenv("HOME", t.TempDir()) // the host's ~/.claude/agents never leaks into this fixture
 	root := hookEnv(t, true)
 	edgeSession(t, root, "account", map[string]int{"there": 47670})
 	sessions := filepath.Join(root, "profiles", ".rc-bridge", "sessions")
@@ -505,9 +693,16 @@ func TestPreToolUseFollowsTheSessionsOwnEdgeWord(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(sessions, "s1"), []byte("route\n"), 0o600); err != nil {
 		t.Fatal(err)
 	}
+	// "worker" is defined only inside the config dir's profile home, so the call
+	// is decided among the session's profiles only — which makes the session
+	// answer observable.
+	if err := os.MkdirAll(filepath.Join(root, "profiles", "here", "agents"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(root, "profiles", "here", "agents", "worker.md"), []byte("---\nname: worker\n---\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
 	quotaSnapshot(t, map[string]float64{"here": 0.9, "there": 0.1})
-	// "worker" is defined nowhere in this fixture, so the call is decided among
-	// the session's profiles only, which makes the session answer observable.
 	var out bytes.Buffer
 	PreToolUse(strings.NewReader(`{"session_id":"s1","tool_name":"Agent","tool_use_id":"tu9","tool_input":{"prompt":"Fix the bug in parse()","subagent_type":"worker"}}`), &out)
 	if !strings.Contains(out.String(), `"updatedInput"`) || !strings.Contains(out.String(), "→ there · ") {
@@ -515,6 +710,12 @@ func TestPreToolUseFollowsTheSessionsOwnEdgeWord(t *testing.T) {
 	}
 	if strings.Contains(out.String(), "→ here") {
 		t.Fatalf("the shared word answered where the session's own word says otherwise: %s", out.String())
+	}
+	// The pick ran on the session's own native alias, not through the edge's
+	// proxy: a session-profile answer that only reached "there" globally would
+	// hand the pick to the edge instead, with no alias in the input.
+	if !strings.Contains(out.String(), `"model":"sonnet"`) || strings.Contains(out.String(), "through the edge") {
+		t.Fatalf("the session ran its session-only agent on its own alias: %s", out.String())
 	}
 }
 
