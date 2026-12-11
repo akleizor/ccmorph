@@ -2,7 +2,6 @@ package router
 
 import (
 	"bytes"
-	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -30,15 +29,6 @@ const defaultAnthropicBase = "https://api.anthropic.com"
 
 // keychainGet resolves keychain:<account> references; overridable in tests.
 var keychainGet = profile.KeychainGet
-
-// classifierHTTPClient is shared across classifier calls so TLS connections
-// reuse their pool; per-call deadlines ride on request context, and redirects
-// are refused so credentials never leave the configured host.
-var classifierHTTPClient = &http.Client{
-	CheckRedirect: func(*http.Request, []*http.Request) error {
-		return http.ErrUseLastResponse
-	},
-}
 
 type classifierTarget struct {
 	url, headerName, headerVal, model string
@@ -129,14 +119,16 @@ func messagesURL(base string) string {
 }
 
 // askJSON sends one small classification prompt to the configured profile's
-// Anthropic Messages endpoint and decodes the JSON object from its reply.
+// Anthropic Messages endpoint and decodes the JSON object from its reply. It
+// shares Decider.ask's bounded sender: a spent budget fails before the profile
+// (and its key) is even resolved, and redirects are refused.
 func (cfg *ClassifierConfig) askJSON(system, user string, timeout time.Duration, dst any) error {
+	if err := budgetSpent(timeout); err != nil {
+		return err
+	}
 	target, err := resolveClassifier(cfg, true)
 	if err != nil {
 		return err
-	}
-	if timeout <= 0 {
-		timeout = 5 * time.Second
 	}
 	body, err := json.Marshal(map[string]any{
 		"model":       target.model,
@@ -150,16 +142,14 @@ func (cfg *ClassifierConfig) askJSON(system, user string, timeout time.Duration,
 	if err != nil {
 		return err
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), timeout)
-	defer cancel()
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, target.url, bytes.NewReader(body))
+	req, err := http.NewRequest(http.MethodPost, target.url, bytes.NewReader(body))
 	if err != nil {
 		return err
 	}
 	req.Header.Set("content-type", "application/json")
 	req.Header.Set("anthropic-version", "2023-06-01")
 	req.Header.Set(target.headerName, target.headerVal)
-	resp, err := classifierHTTPClient.Do(req)
+	resp, err := postBounded(req, timeout)
 	if err != nil {
 		return errors.New("classifier request failed")
 	}

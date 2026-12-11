@@ -9,6 +9,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -99,6 +100,166 @@ func TestProfileClassifierRefusesRedirectsAndNeverLeaksKey(t *testing.T) {
 	}
 	if strings.Contains(note, canary) {
 		t.Fatalf("classifier note leaked API key: %q", note)
+	}
+}
+
+// A spent budget is not a fresh wait: with timeout <= 0 the classifier endpoint
+// receives nothing and classifyTask names the keyword fallback. The same
+// classifier still answers a live timeout, so the guard stops spent work only.
+func TestProfileClassifierSpentBudgetMakesNoCall(t *testing.T) {
+	root, state := t.TempDir(), t.TempDir()
+	t.Setenv("CCMORPH_STATE_DIR", root)
+	t.Setenv("XDG_STATE_HOME", state)
+
+	var calls atomic.Int64
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		calls.Add(1)
+		w.Header().Set("content-type", "application/json")
+		_, _ = w.Write([]byte(`{"content":[{"type":"text","text":"{\"kind\":\"design\",\"tier\":\"top\"}"}]}`))
+	}))
+	defer srv.Close()
+
+	conf := "type=apikey\nbase_url=" + srv.URL + "\napi_key=" + "test-cls-key" + "\nmodel=claude-haiku-4-5\n"
+	if err := os.WriteFile(filepath.Join(root, "cls.conf"), []byte(conf), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	cls := &ClassifierConfig{Profile: "cls"}
+	for _, tc := range []struct {
+		name    string
+		timeout time.Duration
+	}{
+		{"negative", -time.Second},
+		{"zero", 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			before := calls.Load()
+			task, note := classifyTask("rename every file", nil, cls, tc.timeout)
+			if got := calls.Load(); got != before {
+				t.Fatalf("classifier timeout %v made %d request(s) — a spent budget became a fresh network call, so a hook runs past its deadline; fix: fail at once when the caller's timeout is <= 0 and let the heuristic answer", tc.timeout, got-before)
+			}
+			if task.Source != "heuristic" || task.Kind != "mechanical" || task.Tier != "small" || note == "" {
+				t.Fatalf("timeout %v: task=%+v note=%q, want the heuristic mechanical/small fallback with its note", tc.timeout, task, note)
+			}
+		})
+	}
+
+	before := calls.Load()
+	task, note := classifyTask("rename every file", nil, cls, 2*time.Second)
+	if note != "" || task.Source != "classifier" || task.Kind != "design" || task.Tier != "top" || calls.Load() != before+1 {
+		t.Fatalf("a live timeout must still classify: task=%+v note=%q calls=%d", task, note, calls.Load()-before)
+	}
+
+	// A spent budget fails before the profile and its key are resolved: the
+	// keychain is not read for a call that cannot happen.
+	t.Run("no key resolution", func(t *testing.T) {
+		origKeychain := keychainGet
+		t.Cleanup(func() { keychainGet = origKeychain })
+		reads := 0
+		keychainGet = func(string) (string, error) { reads++; return "resolved-key", nil }
+		conf := "type=apikey\nbase_url=" + srv.URL + "\napi_key=" + "keychain:spentkc.api_key" + "\nmodel=claude-haiku-4-5\n"
+		if err := os.WriteFile(filepath.Join(root, "spentkc.conf"), []byte(conf), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		before := calls.Load()
+		_, note := classifyTask("rename every file", nil, &ClassifierConfig{Profile: "spentkc"}, -time.Second)
+		if reads != 0 {
+			t.Fatalf("a spent budget read the keychain credential %d time(s) before failing; the guard must come before the profile is resolved", reads)
+		}
+		if calls.Load() != before || note == "" {
+			t.Fatalf("a spent budget must fall back without a request: calls=%d note=%q", calls.Load()-before, note)
+		}
+	})
+}
+
+// The decider and the profile classifier share one bounded sender: neither
+// starts a request once its caller's timeout is spent, both refuse redirects,
+// and the decider keeps its headers. The decider used to turn a <= 0 timeout
+// into an unbounded Client{Timeout}, so the sender closes that hole too.
+func TestBoundedSenderFailsSpentBudgetForBothCallers(t *testing.T) {
+	root, state := t.TempDir(), t.TempDir()
+	t.Setenv("CCMORPH_STATE_DIR", root)
+	t.Setenv("XDG_STATE_HOME", state)
+
+	t.Run("decider", func(t *testing.T) {
+		var calls atomic.Int64
+		var got http.Header
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			calls.Add(1)
+			got = r.Header.Clone()
+			_, _ = w.Write([]byte(`{"answers":{"kind":{"choice":"code"},"tier":{"choice":"mid"}}}`))
+		}))
+		defer srv.Close()
+		t.Setenv("CCMORPH_TEST_DECIDER_KEY", "test-decider-key")
+		d := &Decider{URL: srv.URL, KeyEnv: "CCMORPH_TEST_DECIDER_KEY"}
+		questions := map[string]any{"kind": map[string]any{"type": "choice"}}
+		for _, timeout := range []time.Duration{-time.Second, 0} {
+			if _, err := d.ask(nil, questions, timeout); err == nil {
+				t.Fatalf("decider timeout %v returned no error; a spent budget must fail now", timeout)
+			}
+		}
+		if n := calls.Load(); n != 0 {
+			t.Fatalf("decider with a spent budget made %d request(s) — Client{Timeout: <=0} meant no timeout, so the call ran unbounded; fix: one sender that fails before the call", n)
+		}
+		if _, err := d.ask(nil, questions, 2*time.Second); err != nil {
+			t.Fatalf("a live timeout must still ask: %v", err)
+		}
+		if got.Get("content-type") != "application/json" || got.Get("authorization") != "Bearer test-decider-key" {
+			t.Fatalf("decider headers = %v, want its content-type and bearer key kept", got)
+		}
+
+		targetHits := 0
+		target := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			targetHits++
+		}))
+		defer target.Close()
+		redirector := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			http.Redirect(w, r, target.URL, http.StatusFound)
+		}))
+		defer redirector.Close()
+		if _, err := (&Decider{URL: redirector.URL}).ask(nil, questions, 2*time.Second); err == nil {
+			t.Fatal("decider accepted a 3xx answer")
+		}
+		if targetHits != 0 {
+			t.Fatal("decider followed a redirect with its key")
+		}
+	})
+
+	t.Run("classifier", func(t *testing.T) {
+		var calls atomic.Int64
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			calls.Add(1)
+			_, _ = w.Write([]byte(`{"content":[{"type":"text","text":"{\"kind\":\"code\",\"tier\":\"mid\"}"}]}`))
+		}))
+		defer srv.Close()
+		conf := "type=apikey\nbase_url=" + srv.URL + "\napi_key=" + "test-spent-key" + "\nmodel=claude-haiku-4-5\n"
+		if err := os.WriteFile(filepath.Join(root, "spent.conf"), []byte(conf), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		cls := &ClassifierConfig{Profile: "spent"}
+		for _, timeout := range []time.Duration{-time.Second, 0} {
+			var dst struct {
+				Kind string `json:"kind"`
+				Tier string `json:"tier"`
+			}
+			if err := cls.askJSON(taskClassifierSystem, "rename every file", timeout, &dst); err == nil {
+				t.Fatalf("classifier timeout %v returned no error; a spent budget must fail now", timeout)
+			}
+		}
+		if n := calls.Load(); n != 0 {
+			t.Fatalf("classifier with a spent budget made %d request(s) — a spent budget became a fresh call; fix: the one sender fails at once when the caller's timeout is <= 0", n)
+		}
+	})
+}
+
+// A live caller timeout bounds the shared sender: a server that waits for the
+// client to give up ends the call instead of holding it.
+func TestBoundedSenderEndsAtTheCallersTimeout(t *testing.T) {
+	blocked := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		<-r.Context().Done()
+	}))
+	defer blocked.Close()
+	if _, err := (&Decider{URL: blocked.URL}).ask(nil, nil, time.Nanosecond); err == nil {
+		t.Fatal("a live timeout must end the decider call")
 	}
 }
 

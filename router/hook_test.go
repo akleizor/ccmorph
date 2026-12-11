@@ -441,6 +441,82 @@ func TestPreToolUseHandsBothRoutesOneBudget(t *testing.T) {
 		t.Fatalf("kind 16: the ledger deadline %v runs past the hook's start plus hookBudget (%v) (first %v, final %v) — rearming a relative budget for the fallback route extends the ledger-lock wait past the host's hook window, and a hook killed mid-write never prints its updatedInput, so the Agent call runs on the parent's model; fix: compute one absolute deadline at the hook's entry and pass it to both Decide calls",
 			time.Unix(0, got), windowEnd, time.Unix(0, first), time.Unix(0, got))
 	}
+
+	// The profile classifier must obey the same one budget: a live window
+	// bounds its call, and a window already spent at entry turns into no call
+	// on either Decide route. The fallback route still runs, so the hook
+	// answers inside the window it was given.
+	t.Run("classifier", func(t *testing.T) {
+		setup := func(t *testing.T, budget time.Duration) *atomic.Int64 {
+			t.Helper()
+			root := hookEnv(t, true)
+			gateProfile(t, root)
+			t.Setenv("CLAUDE_CONFIG_DIR", filepath.Join(root, "profiles", "gate"))
+			t.Setenv(modelid.TierEnvKey("sonnet"), "claude-sonnet-5-5")
+			quotaSnapshot(t, map[string]float64{"here": 0.5, "there": 0.5})
+			var calls atomic.Int64
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				calls.Add(1)
+				var body struct {
+					Messages []struct {
+						Content string `json:"content"`
+					} `json:"messages"`
+				}
+				_ = json.NewDecoder(r.Body).Decode(&body)
+				reply := `{"kind":"code","tier":"mid"}`
+				if len(body.Messages) > 0 && strings.HasPrefix(body.Messages[0].Content, "Model ID:") {
+					reply = `{"family":"kimi","tier":"mid"}`
+				}
+				w.Header().Set("content-type", "application/json")
+				_, _ = fmt.Fprintf(w, `{"content":[{"type":"text","text":%q}]}`, reply)
+			}))
+			t.Cleanup(srv.Close)
+			conf := "type=apikey\nbase_url=" + srv.URL + "\napi_key=" + "test-hook-key" + "\nmodel=claude-haiku-4-5\n"
+			if err := os.WriteFile(filepath.Join(root, "cls.conf"), []byte(conf), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(ConfigPath(), []byte(fmt.Sprintf(`{"enabled":true,"order":["kimi-k3"],"classifier":{"profile":"cls"}}`)), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			old := hookBudget
+			hookBudget = budget
+			t.Cleanup(func() { hookBudget = old })
+			return &calls
+		}
+
+		t.Run("live budget", func(t *testing.T) {
+			calls := setup(t, 4*time.Second)
+			var out bytes.Buffer
+			PreToolUse(strings.NewReader(agentCall), &out)
+			if calls.Load() == 0 {
+				t.Fatalf("the classifier must answer inside a live hook budget: %s", out.String())
+			}
+			if !strings.Contains(out.String(), `"model":"sonnet"`) {
+				t.Fatalf("both routes must run inside one live budget: %s", out.String())
+			}
+			classified := false
+			for _, row := range readRows(ledgerPath()) {
+				if row["tool_use_id"] == "tu1" && row["tier_source"] == "classifier" {
+					classified = true
+				}
+			}
+			if !classified {
+				t.Fatal("the first route's classifier answer must reach the ledger inside a live budget")
+			}
+		})
+
+		t.Run("spent budget", func(t *testing.T) {
+			calls := setup(t, 0) // the host's window is spent on arrival: no route may start a call
+			var out bytes.Buffer
+			PreToolUse(strings.NewReader(agentCall), &out)
+			if n := calls.Load(); n != 0 {
+				t.Fatalf("kind 16: the profile classifier made %d network call(s) for a hook whose budget was already spent (%s) — a spent budget became a fresh call, so the hook runs past the host's window and can be killed mid-reserve; fix: one bounded sender that fails at once when the caller's timeout is <= 0, shared by both Decide routes", n, out.String())
+			}
+			if !strings.Contains(out.String(), `"model":"sonnet"`) {
+				t.Fatalf("the fallback route must still run on the spent deadline: %s", out.String())
+			}
+		})
+	})
 }
 
 // In an edge session the route's own pick runs as picked: kimi-k3 has no alias

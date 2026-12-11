@@ -2,10 +2,12 @@ package router
 
 import (
 	"bytes"
+	"context"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"io"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -51,6 +53,57 @@ type answer struct {
 	Noul   *float64 `json:"noul"`
 }
 
+// routerHTTPClient is the one client for the router's key-bearing calls: no
+// proxy and no redirect, so a key only reaches the configured endpoint. Each
+// call's budget rides on the request context postBounded arms.
+var routerHTTPClient = &http.Client{
+	Transport:     &http.Transport{Proxy: nil},
+	CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
+}
+
+// errBudgetSpent is a caller whose deadline has already passed: the call must
+// fail now instead of starting fresh work.
+var errBudgetSpent = errors.New("no time left for the request")
+
+// budgetSpent is the one rule for a spent call budget, shared by every caller
+// so the same value cannot mean "fail now" in one place and "fresh wait" in
+// another: a timeout at or below zero never becomes a new call.
+func budgetSpent(timeout time.Duration) error {
+	if timeout <= 0 {
+		return errBudgetSpent
+	}
+	return nil
+}
+
+// postBounded sends req bounded by the caller's timeout: a spent budget fails
+// before any dial, a live one cancels the request when it runs out. The caller
+// closes the response body, which releases the deadline.
+func postBounded(req *http.Request, timeout time.Duration) (*http.Response, error) {
+	if err := budgetSpent(timeout); err != nil {
+		return nil, err
+	}
+	ctx, cancel := context.WithTimeout(req.Context(), timeout)
+	resp, err := routerHTTPClient.Do(req.WithContext(ctx))
+	if err != nil {
+		cancel()
+		return nil, err
+	}
+	resp.Body = &deadlineBody{ReadCloser: resp.Body, cancel: cancel}
+	return resp, nil
+}
+
+// deadlineBody releases postBounded's deadline when its response body closes.
+type deadlineBody struct {
+	io.ReadCloser
+	cancel context.CancelFunc
+}
+
+func (b *deadlineBody) Close() error {
+	err := b.ReadCloser.Close()
+	b.cancel()
+	return err
+}
+
 // ask sends one decision request. No proxy and no redirect: a key never follows a 3xx.
 func (d *Decider) ask(state, questions map[string]any, timeout time.Duration) (map[string]answer, error) {
 	if d == nil || d.URL == "" {
@@ -73,9 +126,7 @@ func (d *Decider) ask(state, questions map[string]any, timeout time.Duration) (m
 		}
 		req.Header.Set("authorization", "Bearer "+key)
 	}
-	client := &http.Client{Timeout: timeout, Transport: &http.Transport{Proxy: nil},
-		CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
-	resp, err := client.Do(req)
+	resp, err := postBounded(req, timeout)
 	if err != nil {
 		return nil, err
 	}
