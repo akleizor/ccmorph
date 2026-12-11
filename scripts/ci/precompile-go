@@ -1,0 +1,170 @@
+#!/usr/bin/env python3
+"""Compile every Go test package once and record what was compiled.
+
+The build jobs upload one artifact holding the binaries; the Go test jobs run
+them on runners that carry no Go toolchain. `packages.txt` is the contract
+between the two: one `<package>\t<binary>` line per expected package, written
+only after every compile succeeded, so a test job can prove that nothing it was
+supposed to run is missing instead of trusting whichever files arrived.
+
+Binary names are dot-free and injective: `_` and `/` are escaped, and the root
+package gets its own name, so `foo__bar`, `foo/bar`, the root package and a
+package literally named `_root` stay distinct and every name survives an
+artifact upload that skips dot-files.
+"""
+from __future__ import annotations
+
+import os
+import subprocess
+import sys
+import tempfile
+from concurrent.futures import ThreadPoolExecutor
+
+MANIFEST_NAME = "packages.txt"
+
+
+def bin_name_for_pkg(rel: str) -> str:
+    """A file name for package REL that is dot-free, separator-free and injective."""
+    if not rel:
+        raise ValueError("empty package name")
+    if rel == ".":
+        name = "_root"
+    else:
+        name = rel.replace("_", "_u").replace("/", "_s")
+        if name.startswith("."):
+            name = "_d" + name[1:]
+    name += ".test"
+    if name.startswith(".") or "/" in name or "\\" in name:
+        raise ValueError("unsafe binary name: %r" % (name,))
+    return name
+
+
+def _go(*args: str) -> subprocess.CompletedProcess:
+    return subprocess.run(
+        ["go", *args],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
+        text=True,
+    )
+
+
+def _test_packages() -> list:
+    """The module-relative directories of every package that carries Go tests."""
+    module_proc = _go("list", "-m")
+    if module_proc.returncode != 0:
+        sys.stdout.write(module_proc.stdout)
+        raise SystemExit(module_proc.returncode)
+    module = module_proc.stdout.strip()
+    if not module:
+        print("precompile-go: go list -m printed no module path", file=sys.stderr)
+        raise SystemExit(1)
+    list_proc = _go(
+        "list",
+        "-f",
+        "{{if or .TestGoFiles .XTestGoFiles}}{{.ImportPath}}{{end}}",
+        "./...",
+    )
+    if list_proc.returncode != 0:
+        sys.stdout.write(list_proc.stdout)
+        raise SystemExit(list_proc.returncode)
+    rels: list = []
+    for line in list_proc.stdout.splitlines():
+        pkg = line.strip()
+        if not pkg:
+            continue
+        if pkg == module:
+            rels.append(".")
+        elif pkg.startswith(module + "/"):
+            rels.append(pkg[len(module) + 1:])
+        else:
+            print(
+                "precompile-go: package %r is outside module %r" % (pkg, module),
+                file=sys.stderr,
+            )
+            raise SystemExit(1)
+    rels.sort()
+    if not rels:
+        print("precompile-go: go list found no test packages", file=sys.stderr)
+        raise SystemExit(1)
+    return rels
+
+
+def _compile(rel: str, dest: str, name: str) -> tuple:
+    """Compile one test binary; (rel, returncode, log)."""
+    pkg_arg = "." if rel == "." else "./" + rel
+    out_path = os.path.join(dest, name)
+    if os.path.exists(out_path):
+        os.remove(out_path)
+    proc = subprocess.run(
+        ["go", "test", "-c", "-ldflags=-s -w", pkg_arg, "-o", out_path],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
+        text=True,
+    )
+    if proc.returncode != 0:
+        return rel, proc.returncode, proc.stdout
+    if not os.path.isfile(out_path) or not os.access(out_path, os.X_OK):
+        return (
+            rel,
+            1,
+            "precompile-go: go exited 0 but left no executable at %s\n" % out_path,
+        )
+    return rel, 0, proc.stdout
+
+
+def _write_manifest(dest: str, plan: list) -> None:
+    manifest = os.path.join(dest, MANIFEST_NAME)
+    fd, tmp_path = tempfile.mkstemp(prefix=".packages.", dir=dest)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            for rel, name in plan:
+                handle.write("%s\t%s\n" % (rel, name))
+        os.replace(tmp_path, manifest)
+    except BaseException:
+        if os.path.exists(tmp_path):
+            os.remove(tmp_path)
+        raise
+
+
+def main(argv: list) -> int:
+    if len(argv) != 2:
+        print("usage: precompile-go <dest-dir>", file=sys.stderr)
+        return 2
+    dest = os.path.abspath(argv[1])
+    rels = _test_packages()
+    plan: list = []
+    seen: dict = {}
+    for rel in rels:
+        name = bin_name_for_pkg(rel)
+        if name in seen:
+            print(
+                "precompile-go: %r and %r map to the same binary %r"
+                % (seen[name], rel, name),
+                file=sys.stderr,
+            )
+            return 1
+        seen[name] = rel
+        plan.append((rel, name))
+    os.makedirs(dest, exist_ok=True)
+    manifest = os.path.join(dest, MANIFEST_NAME)
+    if os.path.exists(manifest):
+        os.remove(manifest)
+    rc = 0
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        futures = [pool.submit(_compile, rel, dest, name) for rel, name in plan]
+        for fut in futures:
+            rel, code, log = fut.result()
+            if log:
+                sys.stdout.write("== %s\n%s" % (rel, log))
+                if not log.endswith("\n"):
+                    sys.stdout.write("\n")
+            if code != 0:
+                rc = 1
+    if rc != 0:
+        return rc
+    _write_manifest(dest, plan)
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main(sys.argv))
