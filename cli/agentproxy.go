@@ -75,16 +75,26 @@ var anthropicURL = &url.URL{Scheme: "https", Host: "api.anthropic.com"}
 // Python in a session never meets the proxy or its CA.
 var sessionKeys = []string{"HTTPS_PROXY", "https_proxy", "NODE_EXTRA_CA_CERTS", "ANTHROPIC_BASE_URL", "CLAUDE_CODE_TETHER_LIVE", agentproxy.DirEnv}
 
-// agentProxyEnv starts this run's agent proxy when the router is on and puts
-// the session behind it. A session on Anthropic's own endpoint keeps it as
-// its base URL and reaches it through the proxy as an HTTPS proxy; a session
-// on any other endpoint gets the proxy as its base URL, which sends it on to
-// that endpoint. Inside a Remote Control edge the edge's own proxy routes
-// agents instead. The run before it, if any, has already ended: its proxy is
-// stopped here.
-func (l *launcher) agentProxyEnv(env []string) []string {
+// hasMonthlyBudget reports whether profile declares a positive monthly_budget_usd.
+func (l *launcher) hasMonthlyBudget(name string) bool {
+	f, ok := l.readQuiet(name)
+	if !ok {
+		return false
+	}
+	v, err := strconv.ParseFloat(strings.TrimSpace(f["monthly_budget_usd"]), 64)
+	return err == nil && v > 0
+}
+
+// agentProxyEnv starts this run's agent proxy when the router is on or the
+// profile declares a monthly_budget_usd cap, and puts the session behind it. A
+// session on Anthropic's own endpoint keeps it as its base URL and reaches it
+// through the proxy as an HTTPS proxy; a session on any other endpoint gets the
+// proxy as its base URL, which sends it on to that endpoint. Inside a Remote
+// Control edge the edge's own proxy routes agents and enforces budgets instead.
+// The run before it, if any, has already ended: its proxy is stopped here.
+func (l *launcher) agentProxyEnv(name string, env []string) []string {
 	l.swapAgents(nil).stop()
-	if !router.Enabled() || l.inEdge() {
+	if l.inEdge() || (!router.Enabled() && !l.hasMonthlyBudget(name)) {
 		return env
 	}
 	get := func(k string) string {
@@ -93,7 +103,7 @@ func (l *launcher) agentProxyEnv(env []string) []string {
 		}
 		return os.Getenv(k)
 	}
-	o := agentproxy.Options{}
+	o := agentproxy.Options{Profile: name, ConfDir: l.dir}
 	base, _ := envGet(env, "ANTHROPIC_BASE_URL")
 	b, native := nativeBase(base)
 	if !native {

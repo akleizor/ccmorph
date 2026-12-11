@@ -651,7 +651,7 @@ func (l *launcher) runLaunch(p *launchPlan) (*relayNext, int) {
 			}
 		}
 		if opensSession {
-			penv = l.agentProxyEnv(penv)
+			penv = l.agentProxyEnv(name, penv)
 		}
 		env := append(append(penv, "CCMORPH_SET_ENV="+strings.Join(setLayers, " ")), common...)
 		// The last line before claude starts: the person's first-run answers are

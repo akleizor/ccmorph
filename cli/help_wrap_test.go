@@ -443,7 +443,7 @@ func TestHelpOverviewCarriesTheSynopsisOfEveryCommand(t *testing.T) {
 		"ccmorph login [profile|-i]",
 		"ccmorph models [profile] [--filtered|--filtered-json]",
 		"ccmorph get [profile] [model|effort|base_url|api_key|--json]",
-		"ccmorph set [profile] [model|effort] [value]",
+		"ccmorph set [profile] [model|effort|monthly_budget_usd] [value]",
 	} {
 		if !overviewHasRow(all, want) {
 			t.Errorf("help all does not print %q as a row:\n%s", want, all)

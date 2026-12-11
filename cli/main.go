@@ -56,7 +56,7 @@ var verbArity = map[string]int{"list": 0, "use": 1, "inspect": 1,
 func usageLine(topic string) string {
 	if topic == "get" || topic == "set" {
 		if topic == "set" {
-			return "ccmorph set [profile] [model|effort] [value]"
+			return "ccmorph set [profile] [model|effort|monthly_budget_usd] [value]"
 		}
 		return "ccmorph get [profile] [model|effort|base_url|api_key|--json]"
 	}
