@@ -1,0 +1,25 @@
+// Package budget owns the grammar of a monthly_budget_usd amount: the one
+// spelling a profile conf stores and every reader parses. The writer of the
+// key (the config store's set) and its reader (the profile conf check) both
+// compare it, so per ADR 0001 the rule has its one definition here, in a leaf
+// both can import — a number is never decided twice (GH-1378: the store
+// validated with strconv.ParseFloat, which takes 1e3, +5 and hex floats the
+// reader refuses, so a set could succeed and leave a conf no read loads).
+package budget
+
+import (
+	"regexp"
+	"strings"
+)
+
+// decimal is the grammar's shape: a plain decimal number with an optional
+// fraction — no sign, no exponent, no hex float.
+var decimal = regexp.MustCompile(`^([0-9]+\.?[0-9]*|\.[0-9]+)$`)
+
+// ValidAmount reports whether v is a monthly_budget_usd amount: the shape
+// above, holding at least one nonzero digit. A zero cap is no cap the store
+// could write (it clears the key), so a value with only zero digits is not an
+// amount either.
+func ValidAmount(v string) bool {
+	return decimal.MatchString(v) && strings.ContainsAny(v, "123456789")
+}

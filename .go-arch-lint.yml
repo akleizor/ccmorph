@@ -24,6 +24,7 @@ components:
       - netroute
       - ordjson
       - util/paths
+      - util/budget
       - util/modelid
       - util/modelsdev
       - util/proc

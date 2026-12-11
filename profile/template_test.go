@@ -38,7 +38,14 @@ func TestTheProfileTemplateLoadsAndDocumentsEveryAcceptedKey(t *testing.T) {
 	for _, m := range regexp.MustCompile(`(?:k == |HasPrefix\(k, )"([a-z_.]+)"`).FindAllStringSubmatch(fn, -1) {
 		accepted = append(accepted, regexp.MustCompile(`\.$`).ReplaceAllString(m[1], ".*"))
 	}
-	pt := src[strings.Index(src, "perType  = map"):]
+	// The map's gofmt padding follows the longest name beside it, which has
+	// changed as keys joined and left the block; anchor on the word, not the
+	// spaces that once aligned one removed regex with it (GH-1378).
+	ptAt := regexp.MustCompile(`perType\s+= map`).FindStringIndex(src)
+	if ptAt == nil {
+		t.Fatal("could not find the reader's perType key list in profile.go")
+	}
+	pt := src[ptAt[0]:]
 	pt = pt[:strings.Index(pt, "\n\t}")]
 	for _, m := range regexp.MustCompile(`"([a-z_.*]+)"`).FindAllStringSubmatch(pt, -1) {
 		if !slices.Contains([]string{"sub", "token", "apikey", "provider"}, m[1]) {
