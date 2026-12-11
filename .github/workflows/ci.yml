@@ -17,9 +17,11 @@ on:
   pull_request:
   workflow_dispatch:
 
-# Read-only token: CI only reads the code, so a PR from anyone cannot use it to write to the repo.
+# Read-only token: CI only reads the code and the merged pull request behind a
+# push, so a PR from anyone cannot use it to write to the repo.
 permissions:
   contents: read
+  pull-requests: read
 
 # A new push to the same PR cancels the run it replaces; main keeps every run.
 concurrency:
@@ -35,15 +37,33 @@ jobs:
         with:
           fetch-depth: 0
       - name: guard against silent test-def deletions (#1275)
+        env:
+          GH_TOKEN: ${{ github.token }}
         run: |
           if [ "${{ github.event_name }}" = "pull_request" ]; then
             base="${{ github.event.pull_request.base.sha }}"
             head="${{ github.event.pull_request.head.sha }}"
+            provenance_args=()
           else
             base="${{ github.event.before }}"
             head="${{ github.sha }}"
+            # A squash-merge turns the branch's commits into one whose message is
+            # the PR body, so a deletion named on the branch reads as silent on
+            # the push run: main went red on a change its PR had cleared. Read
+            # the merged PR's own text back: its body and its head branch's
+            # commit messages are the same intent the PR run accepted.
+            provenance="$(mktemp)"
+            prs=$(gh api --paginate "repos/${GITHUB_REPOSITORY}/commits/${head}/pulls" \
+                    --jq '.[] | select(.merged_at != null) | .number' || true)
+            for pr in $prs; do
+              gh api "repos/${GITHUB_REPOSITORY}/pulls/${pr}" \
+                --jq .body >>"$provenance" || true
+              gh api --paginate "repos/${GITHUB_REPOSITORY}/pulls/${pr}/commits" \
+                --jq '.[].commit.message' >>"$provenance" || true
+            done
+            provenance_args=(--provenance "$provenance")
           fi
-          python3 scripts/ci/test-name-guard "$base" "$head"
+          python3 scripts/ci/test-name-guard "${provenance_args[@]}" "$base" "$head"
       - name: cache zsh debs
         uses: actions/cache@v4
         with:

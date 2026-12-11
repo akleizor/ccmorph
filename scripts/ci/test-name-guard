@@ -2,7 +2,14 @@
 """Fail when a diff deletes a test definition (`def test_<name>` in .py or
 `test_<name>()` in .zsh) without keeping that test name anywhere in the tree at
 HEAD (or naming it in the commit message as an intentional deletion). Guards
-against silent test absorptions like #1275."""
+against silent test absorptions like #1275.
+
+`--provenance FILE` adds FILE's text to that whitelist. On a push whose head is
+a squash-merged PR the range carries one commit whose message is the PR body,
+so the branch commit that named a deletion is gone; the workflow writes the
+merged PR's body and head-branch commit messages to FILE so the same change
+answers the same at PR and push time (#1368).
+"""
 
 from __future__ import annotations
 
@@ -58,13 +65,54 @@ def surviving_names(head: str, suffix: str) -> set[str]:
     return names
 
 
+def parse_args(argv: list[str]) -> tuple[list[str], list[str]] | None:
+    """Split `--provenance FILE` (or `--provenance=FILE`) from the revisions."""
+    revisions: list[str] = []
+    provenance: list[str] = []
+    i = 0
+    while i < len(argv):
+        arg = argv[i]
+        if arg == "--provenance":
+            if i + 1 == len(argv):
+                return None
+            provenance.append(argv[i + 1])
+            i += 2
+        elif arg.startswith("--provenance="):
+            provenance.append(arg.split("=", 1)[1])
+            i += 1
+        else:
+            revisions.append(arg)
+            i += 1
+    return revisions, provenance
+
+
+def provenance_text(paths: list[str]) -> str | None:
+    """The merged PR's text for the whitelist; None when a file cannot be read."""
+    text = []
+    for path in paths:
+        try:
+            with open(path, encoding="utf-8", errors="replace") as f:
+                text.append(f.read())
+        except OSError as exc:
+            print(f"test-name-guard: cannot read provenance {path!r}: {exc}", file=sys.stderr)
+            return None
+    return "\n".join(text)
+
+
 def main(argv: list[str]) -> int:
-    if len(argv) == 1 and ".." in argv[0]:
-        base, head = argv[0].split("..", 1)
-    elif len(argv) == 2:
-        base, head = argv[0], argv[1]
+    parsed = parse_args(argv)
+    if parsed is None:
+        print("usage: test-name-guard [--provenance FILE]... <base> <head> | <base>..<head>",
+              file=sys.stderr)
+        return 2
+    revisions, provenance_files = parsed
+    if len(revisions) == 1 and ".." in revisions[0]:
+        base, head = revisions[0].split("..", 1)
+    elif len(revisions) == 2:
+        base, head = revisions
     else:
-        print("usage: test-name-guard <base> <head> | <base>..<head>", file=sys.stderr)
+        print("usage: test-name-guard [--provenance FILE]... <base> <head> | <base>..<head>",
+              file=sys.stderr)
         return 2
 
     if not valid_rev(head):
@@ -75,6 +123,10 @@ def main(argv: list[str]) -> int:
         if not valid_rev(fallback):
             return 0
         base = fallback
+
+    provenance = provenance_text(provenance_files)
+    if provenance is None:
+        return 2
 
     globs = [r[3] for r in RULES.values()]
     diff = git("diff", "-U0", base, head, "--", *globs).stdout
@@ -95,6 +147,8 @@ def main(argv: list[str]) -> int:
         return 0
 
     commit_msgs = git("log", "--format=%B", f"{base}..{head}", check=False).stdout
+    if provenance:
+        commit_msgs += "\n" + provenance
     present: dict[str, set[str]] = {}
     failed = False
     for name, (path, ext) in removed.items():
@@ -108,7 +162,7 @@ def main(argv: list[str]) -> int:
         print(
             f"test-name-guard: {path}: deleted test '{name}' exists nowhere in the tree at {head}\n"
             f"  cause: the change removed '{form}' (for example, absorbed into another test)\n"
-            f"  fix: restore '{form}', or delete it on purpose and name '{name}' in the commit message",
+            f"  fix: restore '{form}', or delete it on purpose and name '{name}' in the commit message or the merged PR's text",
             file=sys.stderr,
         )
         failed = True
