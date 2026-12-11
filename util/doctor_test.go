@@ -188,6 +188,12 @@ func TestRunningAdapterMatchesArgvAcrossSpaces(t *testing.T) {
 // it must still match.
 func TestRunningAdapterReadsPastACallerWidthLimit(t *testing.T) {
 	t.Setenv("COLUMNS", "80")
+	// The width of the read is the subject; the launch's one-second ceiling is
+	// not. A loaded runner would answer __UNKNOWN__ at the bound before the
+	// read answers — pin the bound, keep every assertion (#1342).
+	oldLimit := runningAdapterLimit
+	runningAdapterLimit = 30 * time.Second
+	t.Cleanup(func() { runningAdapterLimit = oldLimit })
 	profile := "rw" + strconv.Itoa(os.Getpid())
 	long := filepath.Join(t.TempDir(), strings.Repeat("d", 70), "ccmorph-core")
 	cmd := holdProc(t, os.Args[0], BridgeFiles(t.TempDir(), "p")[2], long, "adapter", profile)

@@ -130,6 +130,14 @@ func TestQuotaSpendArchiveMixedStoreTotals(t *testing.T) {
 func TestQuotaSpendAutomaticallyCompactsOneClosedDay(t *testing.T) {
 	useClock(t, time.Date(2026, 10, 21, 0, 30, 0, 0, time.FixedZone("east", 8*60*60)))
 	compactUsage = autoCompact
+	// The wall-clock budget is the read path's ceiling, not this test's
+	// subject: a loaded runner cuts the sweep mid-budget and a closed day
+	// ages one call longer, which is the launch's trade-off and no fact about
+	// compaction. Pin it wide; the spent-deadline case keeps its own budget
+	// (#1342).
+	oldWait := autoCompactWait
+	autoCompactWait = 30 * time.Second
+	t.Cleanup(func() { autoCompactWait = oldWait })
 	state := t.TempDir()
 	t.Setenv("XDG_STATE_HOME", state)
 	usage := filepath.Join(state, "ccmorph", "usage")

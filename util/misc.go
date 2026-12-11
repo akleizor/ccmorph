@@ -236,6 +236,12 @@ func execIndex(args []string) int {
 	return 0
 }
 
+// runningAdapterLimit bounds runningAdapter's table read (GH-467). A test
+// whose subject is the read's own answer, not the launch's ceiling, pins it:
+// on a loaded runner the bound alone would answer __UNKNOWN__ first, which is
+// the launch's degradation and no fact about the read under test (#1342).
+var runningAdapterLimit = time.Second
+
 // runningAdapter is "<pid>\t<holder>:<name>,..." for the profile's running adapter,
 // "" when there is none, and __UNKNOWN__ when the process table cannot be read.
 // The holders are the spawned children worth checking (cliproxyapi; a
@@ -248,7 +254,7 @@ func runningAdapter(profile string) string {
 	// is SKIP, never a hang and never a half report. The goroutine cannot be
 	// joined, so the same deadline bounds the work itself (GH-515): the ps it is
 	// in is killed with the context, not left running behind the answer.
-	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), runningAdapterLimit)
 	defer cancel()
 	done := make(chan map[int]psRow, 1)
 	go func() { done <- processTableWithin(ctx) }()

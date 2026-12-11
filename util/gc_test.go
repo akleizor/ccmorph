@@ -225,6 +225,12 @@ func TestGCReapsAStaleSessionEndRecord(t *testing.T) {
 // ignored errors enumerated nothing, and the credential-carrying overlays the
 // comment says go after 12h were kept indefinitely.
 func TestGCStaleSweepsUnderABracketedRoot(t *testing.T) {
+	// The bracketed paths are the subject; the launch-path scan bound is not.
+	// A loaded runner would answer the bound alone with "cannot tell" and keep
+	// every old candidate — pin the bound, keep every assertion (#1342).
+	oldLimit := gcScanLimit
+	gcScanLimit = 30 * time.Second
+	t.Cleanup(func() { gcScanLimit = oldLimit })
 	root := t.TempDir()
 	state := filepath.Join(root, "state[6")
 	profiles := filepath.Join(root, "profiles[6")

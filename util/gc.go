@@ -40,8 +40,11 @@ import (
 // the process table is read only when something is old, at most once for the
 // view and relay sweeps and once for the overlays' and bridges' scan.
 // gcScanLimit bounds the process scan GCStale makes on the launch path, the
-// bound runningAdapter's table read has (GH-467).
-const gcScanLimit = time.Second
+// bound runningAdapter's table read has (GH-467). A test whose subject is the
+// sweep's paths, not the launch's ceiling, pins it: on a loaded runner the
+// bound alone would answer "cannot tell" and keep every old candidate, which
+// is the launch's right and no fact about the paths under test (#1342).
+var gcScanLimit = time.Second
 
 func GCStale(state, profiles, tmp string) {
 	now := time.Now()

@@ -1,0 +1,54 @@
+[
+  {
+    "criterion": "`gcScanLimit` becomes a test-writable seam (the `autoCompactWait` pattern): production keeps 1 s; the affected GCStale case widens it the way `spend_compaction_test.go:533` widens `autoCompactWait`.",
+    "pass": true,
+    "evidence": "util/gc.go:47 is now `var gcScanLimit = time.Second` with the pin named in its comment; the default is unchanged (`git grep -n 'gcScanLimit = ' util/gc.go` -> `var gcScanLimit = time.Second`). util/gc_test.go's TestGCStaleSweepsUnderABracketedRoot saves the value, sets `gcScanLimit = 30 * time.Second`, and restores it with t.Cleanup, exactly the save/zero/restore shape at quota/spend_compaction_test.go:533-535. The test file's diff is additions only (`git diff --numstat origin/main...HEAD -- util/gc_test.go` -> `6  0`), so every assertion is byte-identical to main's. Failing first: main's util test binary (built from `git archive origin/main`) under 128 `yes` burners pinned to one core (`for i in $(seq 128); do taskset -c 0 yes >/dev/null & done; taskset -c 0 <util-pre-test> -test.run '^TestGCStaleSweepsUnderABracketedRoot$' -test.count 1 -test.v`) -> `--- FAIL: TestGCStaleSweepsUnderABracketedRoot ... the 13h-old overlay survived under a root holding `[`` (1.23s); the same red with a 2 s-injected `ps` (`PATH=<sleep 2; exec /bin/ps>:$PATH`). The final tree under the same 128-burner load -> `--- PASS ... (8.53s)`; under the same 2 s `ps` -> `--- PASS ... (2.01s)`; neutralising the pin (`gcScanLimit = 1 * time.Second`) -> FAIL again; alone -> `--- PASS ... (0.01s)`.",
+    "test": "go test ./util/ -run '^TestGCStaleSweepsUnderABracketedRoot$' -count 1 -v",
+    "edge_cases": [
+      "util/gc.go's gcScanLimit becomes a package var whose default stays time.Second; the comment names the test pin the way quota/spend.go's autoCompactWait comment does",
+      "the affected GCStale case saves gcScanLimit, widens it around its sweep, and restores it with t.Cleanup so every other test and production keep 1 s",
+      "with the pin, a ps scan slower than 1 s (but inside the pin) answers the scan; cannot-tell keeps no longer decide the reusable-state assertions",
+      "the test's reaped/kept assertions stay byte-identical to main's"
+    ]
+  },
+  {
+    "criterion": "The loaded-red compaction case pins `autoCompactWait` instead of inheriting 500 ms; no assertion weakens — the refused #1327 diff is the worked example of keeping assertions byte-identical.",
+    "pass": true,
+    "evidence": "quota/spend_compaction_test.go's TestQuotaSpendAutomaticallyCompactsOneClosedDay saves autoCompactWait, sets `autoCompactWait = 30 * time.Second`, and restores it with t.Cleanup (the abc60ac shape the refused #1327 diff used). Its diff is additions only (`git diff --numstat origin/main...HEAD -- quota/spend_compaction_test.go` -> `8  0`), so no assertion is removed or weakened; the production default is still `autoCompactWait = 500 * time.Millisecond` (quota/spend.go:191) and the spent-deadline subtest still sets it to 0 (`--- PASS: TestQuotaSpendAutoCompactionStaysWithinItsBudget/a_spent_deadline`). Failing first: main's quota test binary under 200 `yes` burners pinned to one core (`for i in $(seq 200); do taskset -c 0 yes >/dev/null & done; taskset -c 0 <quota-pre-test> -test.run '^TestQuotaSpendAutomaticallyCompactsOneClosedDay$' -test.count 2 -test.v`) -> `--- FAIL ... call 3 archived 2 days, want 3` twice (1.58s, 1.95s). The final tree under the same 200-burner load -> `--- PASS ... (2.86s, 2.12s)`; neutralising the pin (`autoCompactWait = 500 * time.Millisecond`) -> FAIL again (`call 3 archived 2 days`, `call 1 archived 0 days`); alone -> `--- PASS ... (0.04s)`.",
+    "test": "go test ./quota/ -run '^TestQuotaSpendAutomaticallyCompactsOneClosedDay$' -count 1 -v",
+    "edge_cases": [
+      "the loaded-red compaction case saves autoCompactWait, widens it, and restores it with t.Cleanup",
+      "the compaction its assertion needs still completes under the pin (the day under the cap archives)",
+      "no assertion is removed, skipped or weakened; the assertions stay byte-identical to main's",
+      "the production default stays 500 ms and the spent-deadline subtest (autoCompactWait = 0) keeps asserting that nothing compacts"
+    ]
+  },
+  {
+    "criterion": "Failing-first proof for each of the three names: reproduce red under an injected load (e.g. the case's scan/delay raced with a CPU burn, or run the package under `stress`-like parallel load), green after with the pin, and green alone.",
+    "pass": true,
+    "evidence": "Three names: TestGCStaleSweepsUnderABracketedRoot, TestQuotaSpendAutomaticallyCompactsOneClosedDay, TestRunningAdapterReadsPastACallerWidthLimit. RED on main's tree, GREEN on the final tree under the same injected load, GREEN alone. Util pair at 128 burners on one core: main -> `FAIL TestRunningAdapterReadsPastACallerWidthLimit ... got \"__UNKNOWN__\", want \"141\\t141:shim\"` (2.06s) and `FAIL TestGCStaleSweepsUnderABracketedRoot ... the 13h-old overlay survived` (1.23s); head -> `PASS TestRunningAdapterReadsPastACallerWidthLimit (19.63s)` and `PASS TestGCStaleSweepsUnderABracketedRoot (8.53s)`. Util pair with a 2 s-injected ps: main -> the same two FAILs; head -> PASS (6.03s, 2.01s). Quota at 200 burners on one core: main -> `FAIL TestQuotaSpendAutomaticallyCompactsOneClosedDay ... call 3 archived 2 days, want 3` (1.58s, 1.95s); head -> PASS (2.86s, 2.12s). Mutation flip on the final tree (each pin set back to the production budget) reproduces the same three FAILs under those loads. Alone: `go test ./util/ ./quota/ -run '^(TestGCStaleSweepsUnderABracketedRoot|TestRunningAdapterReadsPastACallerWidthLimit|TestQuotaSpendAutomaticallyCompactsOneClosedDay)$' -count 1 -v` -> `--- PASS` for all three (0.03s, 0.04s).",
+    "test": "go test ./util/ ./quota/ -run '^(TestGCStaleSweepsUnderABracketedRoot|TestRunningAdapterReadsPastACallerWidthLimit|TestQuotaSpendAutomaticallyCompactsOneClosedDay)$' -count 1 -v",
+    "edge_cases": [
+      "each of the three named cases is red under injected load on the un-pinned tree, with the failure naming the budget",
+      "each is green under the same injected load after the pin",
+      "each is green alone (no injected load) after the pin, so the pin does not hide a real failure"
+    ]
+  },
+  {
+    "criterion": "`go test ./util/ ./quota/` green twice in a row on a loaded runner (the builder's node class where the names were red), and the names still RUN — no skips (#1176 acceptance 3).",
+    "pass": true,
+    "evidence": "Loaded (8 `yes` burners on 4 cores) consecutive runs with -count=1: run 1 `ok github.com/akleizor/ccmorph/util 95.528s` and `ok github.com/akleizor/ccmorph/quota 2.586s`, rc=0; run 2 `ok .../util 93.681s` and `ok .../quota 2.510s`, rc=0. A loaded verbose full run (`go test ./util/ ./quota/ -count=1 -v` alongside 8 burners, rc=0) shows `=== RUN`/`--- PASS` for TestRunningAdapterReadsPastACallerWidthLimit (0.16s), TestGCStaleSweepsUnderABracketedRoot (0.03s) and TestQuotaSpendAutomaticallyCompactsOneClosedDay (0.07s); none is SKIP (the 8 skips in the run are pre-existing keychain/macOS and process-helper tests). The diff adds no skip: `git diff origin/main...HEAD | grep -cE '^\\+.*t\\.Skip'` -> 0. The near neighbours stay green in the same run: TestRunningAdapterEndsAPsStalledPastItsBound (1.01s), TestQuotaSpendAutoCompactionStaysWithinItsBudget incl. `a spent deadline`.",
+    "test": "go test ./util/ ./quota/ -count=1 -v",
+    "edge_cases": [
+      "two consecutive `go test ./util/ ./quota/` runs on this builder node exit 0",
+      "each of the three names appears as RUN in `go test -v` output; no SKIP",
+      "no t.Skip or build tag was added to any of the three cases or their packages"
+    ]
+  },
+  {
+    "criterion": "Checks not run",
+    "pass": true,
+    "evidence": "Not run: xcodebuild, iOS simulator, iPhone 13 (no iOS or native surface; the change is Go test seams only). The whole `make gate` cannot be brought green on this Linux builder node within the issue's scope: its py and install suites mint scratch dirs under this node's read-only /tmp, two py witnesses need a Unix-socket creation and a route out the sandbox refuses, and TestRouterDiscoversAgyModelsFromMissesAndQuotaPools writes the machine's real state dir (read-only here) — runner-portability changes the merge gate refused as out of scope. On this node the touched surface runs: `go test ./util/ ./quota/` twice on a loaded runner, and the three named cases RUN and PASS. | none",
+    "edge_cases": []
+  }
+]
