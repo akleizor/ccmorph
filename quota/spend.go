@@ -100,10 +100,13 @@ func priceOf(cost, estimate *float64) (float64, priceKind) {
 // MonthSpendUSD is one profile's billed or estimated spend in the current local
 // calendar month, read from the same usage store and cache as `ccmorph quota`.
 func MonthSpendUSD(name string) (float64, error) {
+	dir := filepath.Join(paths.StateDir(), "usage")
+	if _, err := os.Stat(dir); os.IsNotExist(err) {
+		return 0, nil
+	}
 	today := now()
 	todayStart := time.Date(today.Year(), today.Month(), today.Day(), 0, 0, 0, 0, time.Local)
 	monthStart := time.Date(today.Year(), today.Month(), 1, 0, 0, 0, 0, time.Local)
-	dir := filepath.Join(paths.StateDir(), "usage")
 	tallies, err := monthTallies(dir, today, monthStart, todayStart)
 	var gaps *unreadableReceipts
 	if errors.As(err, &gaps) {

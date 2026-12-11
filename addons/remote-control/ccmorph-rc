@@ -862,7 +862,7 @@ def own_edge(route: str, me: int, args, fixed_port: int | None, route_models: bo
                          RC_PARENT_STARTED=edge_started(me) or "",
                          RC_TIERS=json.dumps(edge_tiers(os.environ, route_env, route_models, tier_overrides)),
                          RC_INFERENCE=str(INFERENCE),
-                         RC_ROUTE_PROFILE=args.route or "")
+                         RC_ROUTE_PROFILE=route or "")
         if args.debug:
             proxy_env["RC_LOG"] = str(STATE / "debug.log")
         # The proxy's stdout is where it says it is ready, once it has bound the port.
