@@ -201,7 +201,9 @@ assert_not_contains() {
 # replaced by a mirror of its other executables, not dropped whole: dropping
 # it also dropped jq — even zsh — on machines that keep them together (#476),
 # the same rule tests/support.py's _mirror_without applies. A test that wants
-# provider rows writes a stub in $HOME/bin.
+# provider rows writes a stub in $HOME/bin. agy feeds the same menu a row of
+# its own, so an entry carrying it is hidden the same way: the name skipped,
+# the entry's other executables mirrored.
 # Prints the cleaned list for the colon-separated $1 and leaves it in REPLY:
 # a $(...) caller keeps the print, but the mirrors register with the sweep in
 # the caller's shell, so setup_home must read REPLY instead.
@@ -209,7 +211,7 @@ bridgeless_path() {
   local entry name mirror
   local -a clean_path links
   for entry in "${(@s.:.)1}"; do
-    [[ -x "$entry/cliproxyapi" ]] || { clean_path+=("$entry"); continue }
+    [[ -x "$entry/cliproxyapi" || -x "$entry/agy" ]] || { clean_path+=("$entry"); continue }
     # A relative entry cannot be mirrored and still mean the same thing to a
     # child; hiding wins, as tests/support.py's path_without also decides.
     [[ "$entry" = /* ]] || continue
@@ -223,7 +225,7 @@ bridgeless_path() {
     # follow symlinks, as is_file and X_OK do; (ND) reads dotfiles like
     # os.listdir, minus . and .. which the glob never yields.
     for name in "$entry"/*(ND); do
-      [[ "${name:t}" == cliproxyapi ]] && continue
+      [[ "${name:t}" == cliproxyapi || "${name:t}" == agy ]] && continue
       [[ -f "$name" && -x "$name" ]] && links+=("$name")
     done
     # One fork for the whole entry: a per-link ln costs a fork each, and an
@@ -1094,8 +1096,9 @@ test_a_bridged_path_entry_keeps_its_coresident_tools_issue_476() {
   local both="$test_home/bin"
   mkdir -p "$both"
   printf '%s\n' '#!/bin/sh' 'exit 0' > "$both/cliproxyapi"
+  printf '%s\n' '#!/bin/sh' 'exit 0' > "$both/agy"
   printf '%s\n' '#!/bin/sh' 'exit 0' > "$both/jq"
-  chmod +x "$both/cliproxyapi" "$both/jq"
+  chmod +x "$both/cliproxyapi" "$both/agy" "$both/jq"
   # The printed list, not REPLY: the print is the one contract every form of
   # the helper keeps, so the pin reads the same on a tree that only drops. The
   # mirror the helper makes inside the substitution is this test's to remove —
@@ -1114,6 +1117,11 @@ test_a_bridged_path_entry_keeps_its_coresident_tools_issue_476() {
   found="$(whence -p cliproxyapi)"
   [[ -z "$found" ]] || {
     print -u2 -- "the cleaned PATH must not resolve the bridge: $found"
+    rc=1
+  }
+  found="$(whence -p agy)"
+  [[ -z "$found" ]] || {
+    print -u2 -- "the cleaned PATH must not resolve agy: $found"
     rc=1
   }
   PATH="$saved_path"

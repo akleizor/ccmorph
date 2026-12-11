@@ -395,11 +395,12 @@ class PickerTTYTest(unittest.TestCase):
             path = self.tmp / 'bin' / name
             path.write_text(body)
             path.chmod(0o755)
-        # Real PATH minus any entry carrying a real fzf or cliproxyapi: `whence
+        # Real PATH minus any entry carrying a real fzf, cliproxyapi or agy: `whence
         # -p fzf` must fail for the numbered fallback, and the add menu's
         # provider rows must be the test's own, not the host's (#414), while
         # python3 and zsh still resolve.
-        hidden = ('cliproxyapi',) if fzf else ('fzf', 'cliproxyapi')
+        # agy prepends its own row there, so it is hidden too.
+        hidden = ('cliproxyapi', 'agy') if fzf else ('fzf', 'cliproxyapi', 'agy')
         entries = [str(self.tmp / 'bin')]
         rest = path_without(*hidden)
         if rest:
@@ -474,16 +475,25 @@ class PickerTTYTest(unittest.TestCase):
         """#414: the add menu reads its provider rows from the cliproxyapi on
         PATH, and the real Kimi names widen its label column, so the padding
         the two add tests pin held only on a machine without the bridge. Each
-        env now hides both tools the suite stubs, and a test that wants either
-        writes its own."""
-        for fzf in (False, True):
-            env = self.env(fzf=fzf)
-            self.assertIsNone(shutil.which('cliproxyapi', path=env['PATH']), env['PATH'])
-            if fzf:
-                self.assertEqual(Path(shutil.which('fzf', path=env['PATH'])).parent,
-                                 self.tmp / 'bin')
-            else:
-                self.assertIsNone(shutil.which('fzf', path=env['PATH']), env['PATH'])
+        env now hides every tool the suite stubs, agy included, and a test
+        that wants one writes its own."""
+        # The guard carries its own agy: on a runner without one the absence
+        # check would pass whether or not the env hides it, and removing agy
+        # from a branch would go unnoticed.
+        hostbin = self.tmp / 'hostbin'
+        hostbin.mkdir()
+        (hostbin / 'agy').write_text('#!/bin/sh\nexit 0\n')
+        (hostbin / 'agy').chmod(0o755)
+        with patch.dict(os.environ, {'PATH': str(hostbin) + os.pathsep + os.environ['PATH']}):
+            for fzf in (False, True):
+                env = self.env(fzf=fzf)
+                self.assertIsNone(shutil.which('cliproxyapi', path=env['PATH']), env['PATH'])
+                self.assertIsNone(shutil.which('agy', path=env['PATH']), env['PATH'])
+                if fzf:
+                    self.assertEqual(Path(shutil.which('fzf', path=env['PATH'])).parent,
+                                     self.tmp / 'bin')
+                else:
+                    self.assertIsNone(shutil.which('fzf', path=env['PATH']), env['PATH'])
 
     def seed_cred_profiles(self, keyless_only=False):
         """The credential picker's seeds: a keyless API key profile that must
