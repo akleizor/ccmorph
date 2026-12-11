@@ -20,6 +20,8 @@ LAUNCH_SURFACE = {
     "AGENTS.md", "CHANGELOG.md", "INTENT.md", "LICENSE", "Makefile", "README.md",
     "REVIEW.md",
     "install.sh", "pytest.ini", "pyproject.toml", "go.mod", "go.sum",
+    # rig-ci's default manifest path is `ci.toml` at the repo root; the manifest lives there.
+    "ci.toml",
     "adapter", "agyadapter", "addons", "ordjson", "profile", "cli", "ctxwindow", "settingscompose", "assets", "bin", "cmd", "docs", "libexec", "scripts",
     "agentproxy", "netroute", "quirks", "quota", "router", "shim", "share", "tests", "util",
 }

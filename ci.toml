@@ -1,0 +1,43 @@
+version = 1
+repo = "akleizor/ccmorph"
+visibility = "public"
+run_timeout_s = 600
+tier1_budget_s = 12.0
+
+[checks]
+os = "linux"
+timeout_s = 30
+commands = [
+  { name = "boundaries", cmd = "make boundaries" },
+  { name = "check-psgrace", cmd = "make check-psgrace" },
+]
+
+[[suite]]
+name = "go-linux"
+os = "linux"
+# A package is one work unit, so the ceiling must fit the slowest package run serially (util
+# ~91 s, cli ~36 s); ci.yml only meets 35 s because test-go-variant shards those two packages
+# across OS processes, which one work unit cannot. tests/ci_workflow_test.py guards the floor.
+timeout_s = 240
+unit_timeout_s = 240
+discover = "go list ./..."
+lockfiles = ["go.mod", "go.sum"]
+run = "go test -count=1 {targets}"
+
+[[suite]]
+name = "pytest-linux"
+os = "linux"
+# The heaviest single file (doctor_test.py) runs ~45 s serial; 120 s clears it and still caps
+# a hang, which pytest.ini's own 60 s per-test timeout would already cut.
+timeout_s = 120
+unit_timeout_s = 120
+# timeout_verdict_test.py stays out of discover: it sleeps past pytest.ini's 60 s per-test
+# ceiling by design and conftest.py collect_ignores it, so shard-tests excludes it too.
+discover = "find tests -maxdepth 1 -name '*_test.py' ! -name 'timeout_verdict_test.py' | sort"
+lockfiles = ["pyproject.toml"]
+# The worker runs these files bare, so carry what ci.yml carries for them: make shim builds
+# libexec/ccmorph-core, uv sync fills .venv (rig-ci pools it by lockfile hash), and the run
+# passes CCMORPH_LIB_DIR as the absolute path ci.yml passes — in the run command, where the
+# worker's /bin/sh expands it; an `env` table value reaches the test verbatim, never expanded.
+setup = "make shim && uv sync"
+run = "CCMORPH_LIB_DIR=\"$PWD/lib\" uv run --quiet pytest -q -n 0 {targets}"
