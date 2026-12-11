@@ -58,6 +58,7 @@ Then, in the folder to serve — the route argument is that endpoint profile,
 ```sh
 ccmorph-rc <route-profile>                 # serve the current folder to the Claude app
 ccmorph-rc <route-profile> --probe         # one prompt through the same wiring
+ccmorph-rc <route-profile> --health-switch --from <source-profile> --as <account-profile>  # see preflight below
 ccmorph-rc <route-profile> -- --continue   # reattach the session last served here
 ```
 
@@ -108,6 +109,55 @@ covers the whole family: the proxy rewrites full ids (`claude-fable-5-1`) too.
 `--as <account-profile>` picks the claude.ai account when there is more than one
 `type=sub` profile. `--debug` writes one line per request (method, path, who served it) to
 `profiles/.rc-bridge/debug.log`; no headers or bodies are ever logged.
+
+## Check switching before use
+
+```sh
+ccmorph-rc <route-profile> --health-switch --from <source-profile> --as <account-profile>
+```
+
+Use two different configured endpoint profiles (`<route-profile>` is the
+target) and a configured Claude account profile. Start the RC host first: the check requires exactly one live shared
+edge and never starts or replaces one. It runs two small, billable Messages
+turns through that edge, switching only a throwaway session from SOURCE to
+TARGET. Bringing up a route may also run its usual compatibility checks. Both
+replies must carry fresh proof from the edge that the requested route served
+the turn. The check removes its session override before reporting success and
+leaves the shared switch and other sessions alone. It does not exercise phone
+login or the Claude UI.
+
+`health switch ok` and exit 0 mean both routes answered and cleanup succeeded.
+`FAIL phase=…` and a nonzero exit mean the check did not pass. Run it on the
+MacBook before normal use and after every update. During rollout, repeat with a
+nonexistent target (expect nonzero), then restore the configured target and
+verify it succeeds again.
+
+For a recurring check, save a wrapper like this and invoke it from your own
+user-level job after the RC edge is up. Replace every `FILL_IN_…` value, including
+with the installed binary's absolute path and the RC host's PATH and actual
+state root. Use the same login context and state overrides as the host; do not
+run the job as root or from a scheduler session without access to the required
+Keychain. Use an operator-owned notifier that actually delivers failures. For example,
+run the wrapper every 30 minutes from a user LaunchAgent in that login session.
+
+```sh
+#!/bin/sh
+export PATH='FILL_IN_RC_HOST_PATH'
+export CCMORPH_STATE_DIR='FILL_IN_RC_HOST_STATE_ROOT'
+# If the RC host also sets XDG_CONFIG_HOME, export its actual value here.
+'FILL_IN_ABSOLUTE_CCMORPH_RC_PATH' 'FILL_IN_TARGET' --health-switch \
+  --from 'FILL_IN_SOURCE' --as 'FILL_IN_ACCOUNT'
+status=$?
+if [ "$status" -ne 0 ]; then
+  'FILL_IN_ABSOLUTE_NOTIFIER_PATH' "ccmorph health switch failed (exit $status); see job output"
+fi
+exit "$status"
+```
+
+A missing edge, a required Keychain lookup blocked by a locked Keychain, or an
+unavailable backend must not be turned green with `|| true`. This is a routing
+check, not a separate test of whether the account is logged in. The add-on does
+not install a job for this check.
 
 ## After a Mac restart
 

@@ -2,6 +2,8 @@
 """Remote Control on a claude.ai account, inference on a ccmorph route profile.
 
     ccmorph-rc <route-profile> [--as <account-profile>] [--route-models] [--debug] [--probe]
+                [--switch [--session <id>] [--rehand]] [--unswitch <id>]
+                [--health-switch --from <source-profile>]
                 [-- <remote-control args>]
 
 Claude Code only offers Remote Control to a claude.ai-authenticated session that
@@ -37,6 +39,7 @@ from __future__ import annotations
 import argparse
 import fcntl
 import functools
+import http.client
 import json
 import os
 import re
@@ -44,6 +47,7 @@ import resource
 import shutil
 import signal
 import socket
+import ssl
 import stat
 import subprocess
 import sys
@@ -51,8 +55,9 @@ import tempfile
 import time
 import urllib.parse
 import zlib
-from contextlib import suppress
+from contextlib import contextmanager, suppress
 from pathlib import Path
+from typing import NamedTuple
 
 HERE = Path(__file__).resolve().parent
 LIB_DIR = Path(os.environ.get("CCMORPH_LIB_DIR") or HERE.parent.parent / "lib")
@@ -107,11 +112,12 @@ def core_line(verb, *args, **kw):
     """
     absent = kw.pop("absent", RAISE)
     stdin = kw.pop("stdin", None)
+    timeout = kw.pop("timeout", 30)
     assert not kw, kw
     try:
         done = subprocess.run([str(CORE), "util", verb, *(str(a) for a in args)],
                               input=b"" if stdin is None else stdin.encode("utf-8", "surrogatepass"),
-                              stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=30)
+                              stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=timeout)
     except (OSError, ValueError, subprocess.SubprocessError) as e:
         raise CoreUnavailable("{} util {}: {}".format(CORE, verb, e))
     if done.returncode == 0:
@@ -159,7 +165,7 @@ def route_edge(edges, route):
     return json.loads(line) if line else None
 
 
-def switch_edge(edges):
+def switch_edge(edges, timeout=30):
     """The shared edge `ccmorph-rc <profile> --switch` hands a profile to: (how
     many edges under `edges` serve, that edge's record with its "started" added --
     or None unless exactly one serves and its start can be read). --switch, the
@@ -168,7 +174,7 @@ def switch_edge(edges):
     count is always an answer, so it is always the first line: a caller that had
     to tell "no record" from "no answer" by the exit status would read a broken
     core as "no edges serve" and wait forever for one."""
-    lines = core_line("rc-switch-edge", edges).splitlines()
+    lines = core_line("rc-switch-edge", edges, timeout=timeout).splitlines()
     if not lines or not lines[0].isdigit():
         raise CoreUnavailable("{} util rc-switch-edge: no count in {!r}".format(CORE, lines))
     return int(lines[0]), (json.loads(lines[1]) if len(lines) > 1 else None)
@@ -187,7 +193,7 @@ def probe(pid):
     return core_line("rc-probe", pid)
 
 
-def profile_fields(profile, *fields):
+def profile_fields(profile, *fields, quiet=False, timeout=30):
     """The named fields of `profile`'s conf, read the way the launch reads it
     (the core's profile.Read, whose syntax is profile.ParseConf), as a dict; a
     field the conf does not carry is "".
@@ -205,12 +211,13 @@ def profile_fields(profile, *fields):
     needs api_key or token, and a value that left the core could reach a log or
     a `ps` row."""
     try:
-        lines = core_line("rc-conf", profile, *fields)
+        lines = core_line("rc-conf", profile, *fields, timeout=timeout)
     except CoreUnavailable as e:
         # The refusal itself, named once per lookup, as the hand-rolled reader
         # named an unreadable file. stderr is merged into rc-hosts.log, so the
         # supervisor's own log carries it.
-        print("ccmorph-rc: {}".format(e), file=sys.stderr)
+        if not quiet:
+            print("ccmorph-rc: {}".format(e), file=sys.stderr)
         return {f: "" for f in fields}
     read = dict(line.split("=", 1) for line in lines.splitlines() if "=" in line)
     return {f: read.get(f, "") for f in fields}
@@ -1312,6 +1319,232 @@ def unswitch(session: str) -> None:
     print(f"ccmorph-rc: session {session} follows every host's inference again", file=sys.stderr)
 
 
+# The edge owns the wire contract (agentproxy/edge.go).
+HEALTH_EXPECT = "X-Ccmorph-Health-Expect"
+HEALTH_VERDICT = "X-Ccmorph-Health-Verdict"
+HEALTH_HOST = "api.anthropic.com"
+HEALTH_SESSION_PREFIX = "ccmorph-health-"
+HEALTH_BUDGET = 150.0
+HEALTH_SWITCH_WAIT = 60.0
+HEALTH_PROBE_WAIT = 20.0
+HEALTH_CLEANUP_RESERVE = 35.0
+HEALTH_TERM_GRACE = 4.0
+HEALTH_REAP_GRACE = 1.0
+HEALTH_REPLY_MAX = 65536
+
+
+class HealthEdge(NamedTuple):
+    pid: int
+    started: str
+    port: int
+    route: str
+    ca_path: str
+    ca_pem: bytes
+
+
+class HealthFailure(Exception):
+    def __init__(self, phase, reason):
+        self.phase, self.reason = phase, reason
+
+
+def health_time_left(deadline, phase):
+    left = deadline - time.monotonic()
+    if left <= 0:
+        raise HealthFailure(phase, "the time budget expired")
+    return left
+
+
+@contextmanager
+def health_io_until(deadline, phase):
+    # Socket timeouts bound idle reads, not a peer trickling a response forever.
+    # This timer bounds the whole exchange (or local record read) on the CLI thread.
+    def expired(*_):
+        raise HealthFailure(phase, "the time budget expired")
+
+    previous = signal.signal(signal.SIGALRM, expired)
+    try:
+        signal.setitimer(signal.ITIMER_REAL, health_time_left(deadline, phase))
+        yield
+    finally:
+        signal.setitimer(signal.ITIMER_REAL, 0)
+        signal.signal(signal.SIGALRM, previous)
+
+
+def health_read(path, size):
+    # Only small regular files belong here. O_NONBLOCK also keeps a replaced
+    # record or CA that names a FIFO from hanging the check on open.
+    fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK)
+    with os.fdopen(fd, "rb") as f:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            raise OSError("not a regular file")
+        data = f.read(size + 1)
+    if len(data) > size:
+        raise OSError("record too large")
+    return data
+
+
+def health_identity(deadline):
+    """The existing switch resolver's singleton plus the exact CA bytes to trust."""
+    try:
+        n, rec = switch_edge(EDGES, timeout=min(30, health_time_left(deadline, "edge")))
+        if n != 1 or not rec or not rec.get("route"):
+            return None
+        with health_io_until(deadline, "edge"):
+            ca = health_read(Path(rec["ca"]), 65536)
+        return HealthEdge(int(rec["pid"]), rec["started"], int(rec["port"]), rec["route"], rec["ca"], ca)
+    except (OSError, ValueError, TypeError, KeyError):
+        return None
+
+
+def health_probe(edge, hid, word, phase, deadline):
+    """One Messages POST through explicit loopback CONNECT and only this edge's CA."""
+    body = json.dumps({"model": "sonnet", "max_tokens": 8,
+                       "messages": [{"role": "user", "content":
+                                     f"ccmorph health switch probe {word}: reply OK"}]}).encode()
+    conn = None
+    try:
+        with health_io_until(deadline, phase):
+            ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+            ctx.load_verify_locations(cadata=edge.ca_pem.decode("ascii"))
+            conn = http.client.HTTPSConnection("127.0.0.1", edge.port, context=ctx,
+                                               timeout=health_time_left(deadline, phase))
+            conn.set_tunnel(HEALTH_HOST, port=443)
+            conn.request("POST", "/v1/messages", body=body, headers={
+                "host": HEALTH_HOST, "content-type": "application/json",
+                "anthropic-version": "2023-06-01", "x-claude-code-session-id": hid,
+                HEALTH_EXPECT: word})
+            resp = conn.getresponse()
+            if not 200 <= resp.status < 300:
+                raise HealthFailure(phase, "the endpoint did not return 2xx")
+            if resp.getheader(HEALTH_VERDICT) != f"{hid} {word}":
+                raise HealthFailure(phase, "the reply lacked this probe's route proof")
+            data = resp.read(HEALTH_REPLY_MAX + 1)
+            if len(data) > HEALTH_REPLY_MAX or resp.length not in (None, 0):
+                raise HealthFailure(phase, "the proved reply was oversized or incomplete")
+            reply = json.loads(data)
+            if (not isinstance(reply, dict) or reply.get("type") != "message"
+                    or reply.get("role") != "assistant"
+                    or not all(isinstance(reply.get(k), str) and reply[k] for k in ("id", "model"))
+                    or not isinstance(reply.get("content"), list) or not reply["content"]
+                    or any(not isinstance(block, dict) or not isinstance(block.get("type"), str)
+                           or (block["type"] == "text" and not isinstance(block.get("text"), str))
+                           for block in reply["content"])):
+                raise HealthFailure(phase, "the proved reply was not a Messages answer")
+    except (OSError, http.client.HTTPException):
+        raise HealthFailure(phase, "the probe request failed") from None
+    except (ValueError, RecursionError):
+        raise HealthFailure(phase, "the proved reply or edge CA could not be read") from None
+    finally:
+        if conn is not None:
+            conn.close()
+
+
+def health_child(args, phase, deadline, wait, owned):
+    """Run the public switch seam; never relay child diagnostics or signal a shared process."""
+    stop = HEALTH_TERM_GRACE + HEALTH_REAP_GRACE
+    if health_time_left(deadline, phase) <= stop:
+        raise HealthFailure(phase, "no time left to run and reap the switch command")
+    try:
+        proc = subprocess.Popen([sys.executable, str(Path(__file__).resolve()), *args],
+                                stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                                stderr=subprocess.DEVNULL, start_new_session=True)
+    except OSError:
+        raise HealthFailure(phase, "the switch command could not start") from None
+    owned.append(proc)
+    try:
+        timeout = max(0, min(wait, deadline - time.monotonic() - stop))
+        if proc.wait(timeout=timeout) != 0:
+            raise HealthFailure(phase, "the switch command failed")
+    except subprocess.TimeoutExpired:
+        raise HealthFailure(phase, "the switch command timed out") from None
+    finally:
+        if proc.poll() is None:
+            proc.terminate()
+            try:
+                proc.wait(timeout=max(0, min(HEALTH_TERM_GRACE,
+                                             deadline - time.monotonic() - HEALTH_REAP_GRACE)))
+            except subprocess.TimeoutExpired:
+                proc.kill()
+                try:
+                    proc.wait(timeout=max(0, min(HEALTH_REAP_GRACE, deadline - time.monotonic())))
+                except subprocess.TimeoutExpired:
+                    raise HealthFailure(phase, "the switch command could not be reaped") from None
+        owned.remove(proc)
+
+
+def health_run(source: str, target: str, account: str) -> None:
+    deadline = time.monotonic() + HEALTH_BUDGET
+    work_deadline = deadline - HEALTH_CLEANUP_RESERVE
+    if source == target:
+        raise HealthFailure("setup", "--from must name a profile other than the target")
+    for name, role in ((source, "source"), (target, "target"), (account, "account")):
+        kind = profile_fields(name, "type", quiet=True,
+                              timeout=min(30, health_time_left(work_deadline, "setup")))["type"]
+        health_time_left(work_deadline, "setup")
+        if not kind or (kind == "sub") != (role == "account"):
+            raise HealthFailure("setup", f"the {role} profile is missing or has the wrong type")
+    edge = health_identity(work_deadline)
+    health_time_left(work_deadline, "edge")
+    if edge is None:
+        raise HealthFailure("edge", "exactly one identifiable live shared edge is required; none started")
+    route = edge.route
+    words = ["route" if profile == route else profile for profile in (source, target)]
+    if "account" in words or words[0] == words[1] or any(
+            word == "route" and profile != route for word, profile in zip(words, (source, target))):
+        raise HealthFailure("setup", "the profiles do not name two distinct non-account switch words")
+    hid = HEALTH_SESSION_PREFIX + os.urandom(16).hex()
+    path = STATE / "sessions" / hid
+    def word_exists(phase, until):
+        with health_io_until(until, phase):
+            try:
+                path.lstat()
+            except FileNotFoundError:
+                return False
+            except OSError:
+                raise HealthFailure(phase, "the probe session word could not be checked") from None
+        return True
+
+    if word_exists("setup", work_deadline):
+        raise HealthFailure("setup", "the generated probe id is already in use")
+    owned = []
+
+    def check_word(word, phase):
+        with health_io_until(work_deadline, phase):
+            try:
+                if health_read(path, 256).strip() == word.encode("ascii"):
+                    return
+            except (OSError, ValueError):
+                pass
+        raise HealthFailure(phase, "the landed session word did not match the requested profile")
+
+    def check_edge(until):
+        if health_identity(until) != edge:
+            raise HealthFailure("edge", "the live shared edge changed during the check")
+        health_time_left(until, "edge")
+
+    try:
+        for (profile, phase), word in zip(((source, "source"), (target, "target")), words):
+            check_edge(work_deadline)
+            health_child([profile, "--switch", "--session", hid, "--as", account],
+                         phase, work_deadline, HEALTH_SWITCH_WAIT, owned)
+            check_word(word, phase)
+            check_edge(work_deadline)
+            check_word(word, phase)
+            health_probe(edge, hid, word, phase, min(work_deadline, time.monotonic() + HEALTH_PROBE_WAIT))
+    finally:
+        # Only this id, and only after the switch writer exits; a late writer
+        # could otherwise recreate the word after cleanup reported success.
+        if owned:
+            raise HealthFailure("cleanup", "the switch writer has not exited")
+        health_child(["--unswitch", hid], "cleanup", deadline, 30, owned)
+        if word_exists("cleanup", deadline):
+            raise HealthFailure("cleanup", "the probe session word was not removed")
+        health_time_left(deadline, "cleanup")
+    check_edge(deadline)
+    print(f"ccmorph-rc: health switch ok: source and target verified through edge {edge.pid}",
+          file=sys.stderr)
+
+
 def main(argv: list[str]) -> None:
     raise_nofile()
     rc_args: list[str] = []
@@ -1339,8 +1572,14 @@ def main(argv: list[str]) -> None:
                     help="hand session ID back to every host's inference")
     ap.add_argument("--probe", action="store_true",
                     help="send one prompt through the same wiring (claude -p) instead of Remote Control")
+    ap.add_argument("--health-switch", action="store_true",
+                    help="prove per-session switching on the live edge: hand a generated probe "
+                         "session from --from to this profile, each side proved by a real Messages "
+                         "reply carrying the edge's own verdict (issue #1303)")
+    ap.add_argument("--from", dest="from_profile", metavar="SOURCE",
+                    help="with --health-switch: the probe session's starting profile")
     args = ap.parse_args(argv)
-    if args.unswitch:
+    if args.unswitch and not args.health_switch:
         return unswitch(args.unswitch)
     if args.route is None:
         ap.error("the route profile is required")
@@ -1348,6 +1587,24 @@ def main(argv: list[str]) -> None:
         ap.error("--session goes with --switch")
     if args.rehand and (not args.switch or args.session):
         ap.error("--rehand goes with --switch, for every host's word")
+    if args.health_switch:
+        if (args.switch or args.rehand or args.edge or args.probe or args.session
+                or args.unswitch is not None or args.debug or args.route_models or rc_args):
+            ap.error("--health-switch runs alone: it performs its own switches")
+        if not args.from_profile:
+            ap.error("--health-switch needs --from SOURCE")
+        if not args.account:
+            ap.error("--health-switch needs --as ACCOUNT: an explicit account, never a guessed one")
+        try:
+            return health_run(args.from_profile, args.route, args.account)
+        except HealthFailure as failure:
+            die(f"FAIL phase={failure.phase}: {failure.reason}")
+        except KeyboardInterrupt:
+            die("FAIL phase=interrupted: the health check was interrupted")
+        except OSError:
+            die("FAIL phase=local: the health check could not access a local resource")
+    if args.from_profile:
+        ap.error("--from goes with --health-switch")
 
     claude = shutil.which("claude") or die("claude not found on PATH")
     account = args.account or default_account()
