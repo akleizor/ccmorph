@@ -107,6 +107,50 @@ func SetEnabled(on bool) error {
 	return editConfig(func(raw map[string]any) { raw["enabled"] = on })
 }
 
+// splitParentFlags pushes parent-level boolean flags (disabled or reserved)
+// down onto sibling pools when a user explicitly clears them on one split pool
+// profile ("<base>:<pool>"). If sibling pools are not known from the cached
+// quota snapshot, the parent flag is left intact rather than silently dropped.
+func splitParentFlags(ps map[string]any, name string, keys ...string) {
+	base, _, isPool := splitPoolName(name)
+	if !isPool {
+		return
+	}
+	parent, _ := ps[base].(map[string]any)
+	if len(parent) == 0 {
+		return
+	}
+	var active []string
+	for _, k := range keys {
+		if v, _ := parent[k].(bool); v {
+			active = append(active, k)
+		}
+	}
+	if len(active) == 0 {
+		return
+	}
+	sibs := siblingPools(name)
+	if len(sibs) == 0 {
+		return
+	}
+	for _, k := range active {
+		delete(parent, k)
+	}
+	if len(parent) == 0 {
+		delete(ps, base)
+	}
+	for _, sib := range sibs {
+		se, _ := ps[sib].(map[string]any)
+		if se == nil {
+			se = map[string]any{}
+			ps[sib] = se
+		}
+		for _, k := range active {
+			se[k] = true
+		}
+	}
+}
+
 // SetProfileEnabled turns routing to one profile on or off in router.json,
 // keeping every other key and profile setting untouched. Enabling clears both
 // disabled and reserved (a reserved profile would otherwise stay skipped).
@@ -122,6 +166,7 @@ func SetProfileEnabled(name string, on bool) error {
 			entry = map[string]any{}
 		}
 		if on {
+			splitParentFlags(ps, name, "disabled", "reserved")
 			delete(entry, "disabled")
 			delete(entry, "reserved")
 			if len(entry) == 0 {
@@ -161,6 +206,7 @@ func SetProfileSettings(name string, class *string, reserved *bool) error {
 			if *reserved {
 				entry["reserved"] = true
 			} else {
+				splitParentFlags(ps, name, "reserved")
 				delete(entry, "reserved")
 			}
 		}

@@ -94,7 +94,7 @@ func Decide(c Config, r Request) (Decision, error) {
 		if r.Family != "" { // a family cannot narrow a pair already named; never drop it silently
 			return d, fmt.Errorf("family %q cannot narrow a named profile and model; name the family or the model, not both", r.Family)
 		}
-		if !slices.Contains(profileNames(), r.Profile) {
+		if !knownRouterProfile(r.Profile) {
 			return d, fmt.Errorf("no ccmorph profile %q", r.Profile)
 		}
 		if r.Refresh { // the pair runs as named; the caller still asked for a live reading now
@@ -104,7 +104,12 @@ func Decide(c Config, r Request) (Decision, error) {
 		if effort == "" {
 			effort = Efforts[d.Task.Tier]
 		}
-		d.Pick = &Option{Profile: r.Profile, Model: r.Model, Effort: effort}
+		conf, _, isPool := splitPoolName(r.Profile)
+		pool := ""
+		if isPool {
+			pool = r.Profile
+		}
+		d.Pick = &Option{Profile: conf, Pool: pool, Model: r.Model, Effort: effort}
 		d.Shortlist = []Option{*d.Pick}
 		return d, nil
 	}
@@ -196,6 +201,9 @@ func reserve(id string, d Decision, brief string, extra Row) {
 	row := Row{"id": id, "ts": nowSec(), "kind": d.Task.Kind, "tier": d.Task.Tier, "tier_source": d.Task.Source,
 		"profile": d.Pick.Profile, "model": d.Pick.Model, "family": d.Pick.Family, "effort": d.Pick.Effort,
 		"brief": brief, "outcome": nil}
+	if d.Pick.Pool != "" {
+		row["pool"] = d.Pick.Pool
+	}
 	if d.Task.Lang != "" {
 		row["lang"] = d.Task.Lang
 	}
@@ -581,9 +589,23 @@ func completeWithUsage(c Config, id, text, hard string, usage turnUsage) string 
 		ledgerUpdate(id, dst)
 	}
 	now := nowSec()
-	var ps []Profile
+	pool, _ := row["pool"].(string)
+	var matched *Profile
 	if accountRefusal(hard) {
-		ps, _ = Profiles(c, false, true, []string{profile})
+		ps, _ := Profiles(c, false, true, []string{profile})
+		for i := range ps {
+			if pool != "" && ps[i].Name == pool {
+				matched = &ps[i]
+				break
+			}
+			if pool == "" && len(ps) > 1 && slices.Contains(ps[i].Models, model) {
+				matched = &ps[i]
+				break
+			}
+		}
+		if matched == nil && len(ps) == 1 {
+			matched = &ps[0]
+		}
 	}
 	// Only a subscription's refusal is the account's: a gateway's 403 or 429 names
 	// the one upstream behind that model, and its other models still answer.
@@ -595,7 +617,7 @@ func completeWithUsage(c Config, id, text, hard string, usage turnUsage) string 
 		settle(Row{"outcome": hard, "finished": now})
 		return fmt.Sprintf("router: %s/%s failed after %s; retry the same brief at the same tier.", profile, model, hard)
 	}
-	if hard != "" && !(len(ps) == 1 && ps[0].Class == "subscription") {
+	if hard != "" && !(matched != nil && matched.Class == "subscription") {
 		// One broken model must not pause its siblings; an error is retried, not a verdict.
 		markUnavailable(profile+"/"+model, now+modelBackoff)
 		settle(Row{"outcome": hard, "finished": now})
@@ -604,16 +626,16 @@ func completeWithUsage(c Config, id, text, hard string, usage turnUsage) string 
 	if hard != "" {
 		until := now + windowLength["5h"]
 		tightest := math.Inf(1)
-		for _, p := range ps {
-			for _, w := range p.Windows {
-				if pace := 1 - (w.ResetsAt-now)/w.Length - w.Used; w.ResetsAt > now && pace < tightest {
-					tightest, until = pace, w.ResetsAt
-				}
+		for _, w := range matched.Windows {
+			if pace := 1 - (w.ResetsAt-now)/w.Length - w.Used; w.ResetsAt > now && pace < tightest {
+				tightest, until = pace, w.ResetsAt
 			}
 		}
-		markUnavailable(profile, until)
+		// Pause only the pool that refused (e.g. "agy:claude"), leaving any
+		// sibling pool on the same provider ("agy:gemini") available.
+		markUnavailable(matched.Name, until)
 		settle(Row{"outcome": hard, "finished": now})
-		return fmt.Sprintf("router: %s unavailable until reset after %s; retry the same brief at the same tier on the next profile.", profile, hard)
+		return fmt.Sprintf("router: %s unavailable until reset after %s; retry the same brief at the same tier on the next profile.", matched.Name, hard)
 	}
 	verdict := ""
 	if c.Decider != nil {
