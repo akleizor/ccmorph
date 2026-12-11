@@ -79,6 +79,7 @@ func TestAgyDisplayOnlyWindowsDoNotPace(t *testing.T) {
 func TestRouterDiscoversAgyModelsFromMissesAndQuotaPools(t *testing.T) {
 	root := t.TempDir()
 	t.Setenv("CCMORPH_STATE_DIR", root)
+	t.Setenv("XDG_STATE_HOME", root) // the cached reading goes to routerDir, which XDG_STATE_HOME decides: pin it, never the operator's (rule 3, as #774 pinned the proxy env)
 	route := ctxwindow.RouteFingerprint(map[string]string{"type": "provider", "provider": "agy"})
 	disc, _ := json.Marshal(map[string]any{
 		"route":  route,
