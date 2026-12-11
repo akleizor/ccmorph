@@ -180,6 +180,15 @@ func routerSetup(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 			return refuse(stderr, a)
 		}
 	}
+	// The router is opt-in (INTENT.md), and consent has two honest paths: the
+	// prompts on a terminal, or --yes. Without either, a script, a pipe, or a
+	// Claude Code Bash tool would silently enable routing for every later
+	// session, so refuse and name the repair instead (#1345).
+	if !yes && !stdinIsTerminal(stdin) {
+		fmt.Fprintln(stderr, "ccmorph: router: setup needs --yes to run without a terminal")
+		fmt.Fprint(stderr, SetupHelp)
+		return 2
+	}
 	names := profileNames()
 	if len(names) == 0 {
 		fmt.Fprintln(stderr, "No profiles found. Add at least two profiles first with: ccmorph add <name>")

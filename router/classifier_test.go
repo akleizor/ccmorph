@@ -188,6 +188,16 @@ func TestRouterSetupInteractiveAndNonInteractive(t *testing.T) {
 	if code := Main([]string{"setup", "--yes"}, strings.NewReader(""), &out, &errBuf); code == 0 || !strings.Contains(errBuf.String(), "ccmorph add") {
 		t.Fatalf("setup with no profiles: code=%d stderr=%q", code, errBuf.String())
 	}
+	// The consent guard precedes any profile read: without --yes and a
+	// terminal, the refusal names --yes even when there are no profiles.
+	errBuf.Reset()
+	if code := Main([]string{"setup"}, strings.NewReader(""), &out, &errBuf); code == 0 || !strings.Contains(errBuf.String(), "--yes") {
+		t.Fatalf("non-tty setup with no profiles and no --yes: code=%d stderr=%q", code, errBuf.String())
+	}
+	// --help is parsed before the guard and still answers on a pipe.
+	if code := Main([]string{"setup", "--help"}, strings.NewReader(""), &out, &errBuf); code != 0 {
+		t.Fatalf("setup --help failed (%d): stderr=%s", code, errBuf.String())
+	}
 
 	gwConf := "type=apikey\nbase_url=https://gw.test\napi_key=" + "test-gw-key" + "\nmodel=claude-haiku-4-5\n"
 	if err := os.WriteFile(filepath.Join(root, "freegw.conf"), []byte(gwConf), 0o600); err != nil {
@@ -195,6 +205,58 @@ func TestRouterSetupInteractiveAndNonInteractive(t *testing.T) {
 	}
 	if err := os.WriteFile(filepath.Join(root, "main.conf"), []byte("type=sub\n"), 0o600); err != nil {
 		t.Fatal(err)
+	}
+
+	// Non-interactive without consent: the router is opt-in (INTENT.md), so a
+	// setup with no terminal and no --yes must refuse, name the repair, and
+	// leave router.json exactly as it was (#1345).
+	rawBefore, errBefore := os.ReadFile(ConfigPath())
+	out.Reset()
+	errBuf.Reset()
+	if code := Main([]string{"setup"}, strings.NewReader(""), &out, &errBuf); code == 0 {
+		t.Fatalf("non-tty setup without --yes exited 0: stdout=%s stderr=%s", out.String(), errBuf.String())
+	}
+	if !strings.Contains(errBuf.String(), "--yes") {
+		t.Errorf("non-tty refusal does not name the repair --yes: %q", errBuf.String())
+	}
+	if !strings.Contains(errBuf.String(), "usage: ccmorph router setup") {
+		t.Errorf("non-tty refusal does not print SetupHelp: %q", errBuf.String())
+	}
+	if c, err := LoadConfig(); err != nil || c.Enabled {
+		t.Fatalf("refused setup left the router enabled: %+v err=%v", c, err)
+	}
+	rawAfter, errAfter := os.ReadFile(ConfigPath())
+	if !bytes.Equal(rawBefore, rawAfter) || (errBefore == nil) != (errAfter == nil) {
+		t.Errorf("refused setup modified %s: before=%q after=%q", ConfigPath(), rawBefore, rawAfter)
+	}
+
+	// The --yes half the test name promises: consent given, no terminal —
+	// enables without prompting and skips every prompt, including the
+	// classifier choice (keyword rules stay).
+	out.Reset()
+	errBuf.Reset()
+	if code := Main([]string{"setup", "--yes"}, strings.NewReader(""), &out, &errBuf); code != 0 {
+		t.Fatalf("non-tty setup --yes failed (%d): stderr=%s stdout=%s", code, errBuf.String(), out.String())
+	}
+	if c, err := LoadConfig(); err != nil || !c.Enabled {
+		t.Fatalf("setup --yes did not enable the router: %+v err=%v", c, err)
+	} else if c.Classifier != nil {
+		t.Errorf("setup --yes set a classifier without asking: %+v", c.Classifier)
+	}
+	if strings.Contains(out.String(), "Enter to keep") {
+		t.Errorf("setup --yes printed a prompt anyway: %s", out.String())
+	}
+
+	// Turn consent back off before the interactive run: its Enabled check must
+	// keep witnessing that interactive setup turns routing on from off, not
+	// that routing merely stays on after the --yes case above (#1345 review).
+	out.Reset()
+	errBuf.Reset()
+	if code := Main([]string{"off"}, strings.NewReader(""), &out, &errBuf); code != 0 {
+		t.Fatalf("router off failed (%d): stderr=%s", code, errBuf.String())
+	}
+	if c, err := LoadConfig(); err != nil || c.Enabled {
+		t.Fatalf("router off left enabled set before the interactive run: %+v err=%v", c, err)
 	}
 
 	// Interactive flow: freegw -> free, main -> reserved, classifier -> 1 (freegw).
