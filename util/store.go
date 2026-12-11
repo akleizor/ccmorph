@@ -6,12 +6,10 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"math"
 	"os"
 	"path/filepath"
 	"runtime"
 	"slices"
-	"strconv"
 	"strings"
 	"unicode"
 	"unicode/utf8"
@@ -20,6 +18,7 @@ import (
 	"github.com/akleizor/ccmorph/ordjson"
 	"github.com/akleizor/ccmorph/profile"
 	"github.com/akleizor/ccmorph/settingscompose"
+	"github.com/akleizor/ccmorph/util/budget"
 	"github.com/akleizor/ccmorph/util/paths"
 )
 
@@ -514,12 +513,12 @@ func configStoreRun(a StoreArgs, layerWrite bool, out, errw io.Writer) (int, str
 	changes := ordjson.Clone(defaults).(*ordjson.Obj)
 	changes.Set("model_defaults", "1")
 	if a.Change.MonthlyBudget != nil {
+		// The value is stored raw and judged on every later read, so the
+		// writer checks it with the reader's own grammar — never with a
+		// looser parse that could leave a conf no read loads (GH-1378).
 		v := strings.TrimSpace(*a.Change.MonthlyBudget)
-		if v != "" {
-			n, err := strconv.ParseFloat(v, 64)
-			if err != nil || math.IsNaN(n) || math.IsInf(n, 0) || n <= 0 {
-				return 0, "", refuse("monthly_budget_usd must be a positive number")
-			}
+		if v != "" && !budget.ValidAmount(v) {
+			return 0, "", refuse("monthly_budget_usd must be a positive number")
 		}
 		changes.Set("monthly_budget_usd", v)
 	}
