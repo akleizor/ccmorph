@@ -91,7 +91,9 @@ type Option struct {
 	Class        string  `json:"class"`
 	Family       string  `json:"family"`
 	Tier         string  `json:"tier"`
-	Slack        float64 `json:"slack"`
+	Runway       float64 `json:"runway,omitempty"`
+	RunwayWindow string  `json:"runway_window,omitempty"`
+	Lambda       float64 `json:"lambda"`
 	Rank         int     `json:"rank"`
 	QuotaUnknown bool    `json:"quota_unknown"`
 	Price        float64 `json:"-"`
@@ -100,11 +102,15 @@ type Option struct {
 	// aliases. Its first request writes the whole prefix to a cache that
 	// account and model have never seen.
 	Cold bool `json:"cold,omitempty"`
-	// Empirical scoring populated by scoreOptions before Choose (zero when unscored).
+	// Unified scoring fields populated by scoreOptions before Choose.
+	CashCost     float64 `json:"cash_cost,omitempty"`
+	WaitMin      float64 `json:"wait_min,omitempty"`
+	Reliability  float64 `json:"reliability,omitempty"`
+	Quality      float64 `json:"quality,omitempty"`
 	PassRate     float64 `json:"pass_rate,omitempty"`
 	ExpectedCost float64 `json:"expected_cost,omitempty"`
 	Observations float64 `json:"observations,omitempty"`
-	rankScore    float64
+	TieReason    string  `json:"tie_reason,omitempty"`
 }
 
 // RouterProfile returns the router-facing profile identity: Pool when split
@@ -122,22 +128,77 @@ type Pin struct {
 	Profile, Model, Effort string
 	Only                   []string
 	Order                  []string
-	// AnyTier keeps every usable model whatever its tier or family rank: the
-	// shadow picker's pool. Usability (disabled, quota, modality) still filters.
-	AnyTier bool
-	// CanDownshift, when set, admits a model one tier below the task's tier
-	// once the ledger proves it passes the task's kind and tier reliably.
-	CanDownshift func(model, family string) bool
 }
 
 func drawsOn(w Window, model string) bool {
 	return model == "" || len(w.Models) == 0 || slices.Contains(w.Models, model)
 }
 
-// slackOf returns the tightest active window's elapsed-minus-used share (in
-// percentage points) for model and whether at least one active window covers
-// model. One scan answers both Slack and QuotaUnknown.
-func slackOf(p Profile, now float64, model string) (float64, bool) {
+const maxRunway = 999.0
+
+// runwayOf computes the tightest active window's runway R = (1-used)/(1-elapsed)
+// and largest quota price lambda = clamp(1-R, 0, 1) over every active window on
+// p that model draws on. Returns (0, 0, "", false) when no active window covers
+// model.
+func runwayOf(p Profile, now float64, model string) (runway, lambda float64, winName string, known bool) {
+	bestR := math.Inf(1)
+	for _, w := range p.Windows {
+		if !drawsOn(w, model) || w.Length <= 0 || w.ResetsAt <= now {
+			continue
+		}
+		elapsed := math.Max(0, math.Min(1, 1-(w.ResetsAt-now)/w.Length))
+		remTime := 1 - elapsed
+		remQuota := math.Max(0, 1-w.Used)
+		var r float64
+		if remTime <= 1e-6 {
+			if remQuota > 0 {
+				r = maxRunway
+			} else {
+				r = 0
+			}
+		} else {
+			r = math.Min(maxRunway, remQuota/remTime)
+		}
+		if !known || r < bestR {
+			bestR, winName, known = r, w.Name, true
+		}
+	}
+	if !known {
+		return 0, 0, "", false
+	}
+	lam := math.Max(0, math.Min(1, 1-bestR))
+	return math.Round(bestR*100) / 100, math.Round(lam*1000) / 1000, winName, true
+}
+
+// quotaPrice returns (runway, lambda, winName, quotaUnknown) for profile p and
+// model according to p.Class:
+//   - free: lambda = 0, runway = 0 (known, non-expiring)
+//   - api: lambda = 1, runway = 0 (known, pays list price)
+//   - subscription/budget: runway R and lambda = clamp(1-R, 0, 1) from active
+//     covering windows; with no reading, subscription has lambda = 0 (flat-rate
+//     plan) while budget has lambda = 1 (still billed per token), both with
+//     quotaUnknown = true so known readings win ties.
+func quotaPrice(p Profile, now float64, model string) (runway, lambda float64, winName string, unknown bool) {
+	switch p.Class {
+	case "free":
+		return 0, 0, "", false
+	case "api":
+		return 0, 1, "", false
+	default:
+		r, lam, name, known := runwayOf(p, now, model)
+		if !known {
+			if p.Class == "budget" {
+				return 0, 1, "", true
+			}
+			return 0, 0, "", true
+		}
+		return r, lam, name, false
+	}
+}
+
+// Slack is elapsed minus used, in percentage points, for the tightest active
+// window the model draws on; 0 without a reading.
+func Slack(p Profile, now float64, model string) float64 {
 	best, any := math.Inf(1), false
 	for _, w := range p.Windows {
 		if !drawsOn(w, model) || w.Length <= 0 || w.ResetsAt <= now {
@@ -147,16 +208,9 @@ func slackOf(p Profile, now float64, model string) (float64, bool) {
 		best, any = math.Min(best, elapsed-w.Used), true
 	}
 	if !any {
-		return 0, false
+		return 0
 	}
-	return 100 * best, true
-}
-
-// Slack is elapsed minus used, in percentage points, for the tightest active
-// window the model draws on; 0 without a reading.
-func Slack(p Profile, now float64, model string) float64 {
-	s, _ := slackOf(p, now, model)
-	return s
+	return 100 * best
 }
 
 var visionWord = regexp.MustCompile(`(?:^|[-_/])(?:vl|vision)(?:$|[-_/])`)
@@ -243,14 +297,11 @@ func Options(t Task, profiles []Profile, labels func(profile, model string) (Lab
 				continue
 			}
 			l, ok := labels(p.Name, m)
-			downshifted := ok && l.Family != "" && Efforts[l.Tier] != "" && !chosen && !pin.AnyTier &&
-				pin.CanDownshift != nil && slices.Index(Tiers, l.Tier) == slices.Index(Tiers, t.Tier)-1 &&
-				pin.CanDownshift(m, l.Family)
 			reason := ""
 			switch {
 			case !ok || l.Family == "" || Efforts[l.Tier] == "":
 				reason = "no family/tier label"
-			case l.Tier != t.Tier && !chosen && !pin.AnyTier && !downshifted:
+			case l.Tier != t.Tier && !chosen:
 				reason = "not " + t.Tier + " tier"
 			case (t.Kind == "search" || t.Kind == "x" || t.Kind == "image_gen") && !slices.Contains(capable, l.Family):
 				reason = "no " + t.Kind + " capability in config"
@@ -260,7 +311,7 @@ func Options(t Task, profiles []Profile, labels func(profile, model string) (Lab
 				reason = "cannot read images"
 			// Mechanical work wants the cheapest families, which many profiles
 			// do not serve at all: its order ranks a top pick, never empties it.
-			case t.Tier == "top" && t.Kind != "mechanical" && !pin.AnyTier && !downshifted && len(order) > 0 && !slices.Contains(order[:min(2, len(order))], l.Family):
+			case t.Tier == "top" && t.Kind != "mechanical" && len(order) > 0 && !slices.Contains(order[:min(2, len(order))], l.Family):
 				reason = "outside the kind's top two families"
 			case poolSpent(p, m, now):
 				reason = "its quota pool is used up"
@@ -269,15 +320,8 @@ func Options(t Task, profiles []Profile, labels func(profile, model string) (Lab
 				dropped = append(dropped, p.Name+"/"+m+": "+reason)
 				continue
 			}
-			// One model per family, the newest. A verified downshift keeps its
-			// own key so it competes beside the native-tier model rather than
-			// evicting it.
+			// One model per family, the newest (or earliest in pin.Order).
 			key := l.Family
-			if pin.AnyTier { // the shadow pool weighs every usable model, each version its own
-				key += "/" + m
-			} else if downshifted {
-				key += "/" + l.Tier
-			}
 			prev, seen := newest[key]
 			// The user's order outranks a newer version of the same family:
 			// when both are ordered, the earlier entry wins; a newer model
@@ -316,10 +360,12 @@ func Options(t Task, profiles []Profile, labels func(profile, model string) (Lab
 			if pin.Effort != "" {
 				effort = pin.Effort
 			}
-			slack, known := slackOf(p, now, m)
-			out = append(out, Option{Profile: p.ConfName(), Pool: pool, Model: m, Effort: effort, Class: p.Class,
-				Family: f, Tier: t.Tier, Slack: slack, Rank: rank,
-				QuotaUnknown: !known, Price: price})
+			runway, lambda, winName, unknown := quotaPrice(p, now, m)
+			out = append(out, Option{
+				Profile: p.ConfName(), Pool: pool, Model: m, Effort: effort, Class: p.Class,
+				Family: f, Tier: t.Tier, Runway: runway, RunwayWindow: winName, Lambda: lambda,
+				Rank: rank, QuotaUnknown: unknown, Price: price,
+			})
 		}
 	}
 	return out, dropped, nil
@@ -378,101 +424,111 @@ func quotaResetUntil(p Profile, m string, now float64) float64 {
 	return now + windowLength["5h"]
 }
 
-// classRank: zero-marginal-cost options first (perishable quota behind pace
-// with positive slack so expiring quota is used, alongside free gateways),
-// then unread subscriptions, then perishable quota at or ahead of pace, then
-// paid API.
-func classRank(o Option) int {
-	p := isPerishable(o)
-	switch {
-	case o.Class == "free", p && !o.QuotaUnknown && o.Slack > 0:
-		return 0
-	case p && o.QuotaUnknown:
-		return 1
-	case p:
-		return 2
-	}
-	return 3
-}
-
-// Choose sorts the options: the user's explicit model order first, then
-// empirical expected cost per passed task (when scoreOptions populated it),
-// else class, largest slack, warm-cache preference, kind rank and effective
-// price. The first option is the pick.
+// Choose ranks options with one transitive comparator:
+//  1. Explicit user model order (router.json "order").
+//  2. Expected cost per passed task, with options within tieBandUSD ($0.01) of
+//     their order bucket's minimum cost forming a winning tie band.
+//  3. Inside the tie band (and to break equal costs outside it): known quota
+//     before unknown, largest runway R (spreading work across expiring
+//     subscriptions ahead of non-expiring free gateways), best family rank,
+//     warm cache before cold, lower exact cost, then name.
 func Choose(opts []Option, order []string) []Option {
 	out := slices.Clone(opts)
+	if len(out) == 0 {
+		return out
+	}
 	pos := func(m string) int {
 		if i := slices.Index(order, m); i >= 0 {
 			return i
 		}
 		return len(order)
 	}
+	anyScored := false
+	for _, o := range out {
+		if o.ExpectedCost > 0 {
+			anyScored = true
+			break
+		}
+	}
+	effCost := func(o Option) float64 {
+		if anyScored && o.ExpectedCost <= 0 {
+			return math.Inf(1)
+		}
+		return o.ExpectedCost
+	}
+	minCostByPos := map[int]float64{}
+	for _, o := range out {
+		p, c := pos(o.Model), effCost(o)
+		if cur, ok := minCostByPos[p]; !ok || c < cur {
+			minCostByPos[p] = c
+		}
+	}
+	inBand := func(o Option) bool {
+		c := effCost(o)
+		if math.IsInf(c, 1) {
+			return false
+		}
+		return c <= minCostByPos[pos(o.Model)]+tieBandUSD+1e-9
+	}
+	boolDiff := func(a, b bool) int {
+		if a == b {
+			return 0
+		}
+		if a {
+			return 1
+		}
+		return -1
+	}
+	tieCompare := func(a, b Option) (int, string) {
+		if d := boolDiff(a.QuotaUnknown, b.QuotaUnknown); d != 0 {
+			return d, "tie → known quota"
+		}
+		if d := b.Runway - a.Runway; math.Abs(d) > 1e-9 {
+			return sign(d), "tie → runway"
+		}
+		if d := a.Rank - b.Rank; d != 0 {
+			return sign(float64(d)), "tie → rank"
+		}
+		if d := boolDiff(a.Cold, b.Cold); d != 0 {
+			return d, "tie → warm"
+		}
+		if d := effCost(a) - effCost(b); math.Abs(d) > 1e-9 {
+			return sign(d), "tie → cost"
+		}
+		if d := cmpInf(a.Price, b.Price); math.Abs(d) > 1e-9 {
+			return sign(d), "tie → price"
+		}
+		return strings.Compare(a.RouterProfile()+"\x00"+a.Model, b.RouterProfile()+"\x00"+b.Model), "tie → name"
+	}
 	slices.SortStableFunc(out, func(a, b Option) int {
 		if d := pos(a.Model) - pos(b.Model); d != 0 {
 			return sign(float64(d))
 		}
-		if a.ExpectedCost > 0 && b.ExpectedCost > 0 {
-			if d := a.rankScore - b.rankScore; math.Abs(d) > 1e-9 {
-				return sign(d)
+		aBand, bBand := inBand(a), inBand(b)
+		if aBand != bBand {
+			if aBand {
+				return -1
 			}
-			for _, d := range []float64{
-				float64(a.Rank - b.Rank),
-				b.Slack - a.Slack,
-				warmRank(a, b),
-				cmpInf(effPrice(a), effPrice(b)),
-			} {
-				if d != 0 {
-					return sign(d)
-				}
-			}
-			return strings.Compare(a.RouterProfile()+"\x00"+a.Model, b.RouterProfile()+"\x00"+b.Model)
+			return 1
 		}
-		for _, d := range []float64{
-			float64(classRank(a) - classRank(b)),
-			b.Slack - a.Slack,
-			warmRank(a, b),
-			freeRank(a, b),
-			cmpInf(effPrice(a), effPrice(b)),
-			float64(a.Rank - b.Rank),
-		} {
-			if d != 0 {
-				return sign(d)
-			}
+		if aBand {
+			d, _ := tieCompare(a, b)
+			return d
 		}
-		return strings.Compare(a.RouterProfile()+"\x00"+a.Model, b.RouterProfile()+"\x00"+b.Model)
+		if d := effCost(a) - effCost(b); math.Abs(d) > 1e-9 {
+			return sign(d)
+		}
+		d, _ := tieCompare(a, b)
+		return d
 	})
+	// Annotate why the winning option beat its runner-up when both sat in the
+	// 1-cent tie band so --explain and status surface the exact fairness rule.
+	if len(out) >= 2 && pos(out[0].Model) == pos(out[1].Model) && inBand(out[0]) && inBand(out[1]) {
+		if _, reason := tieCompare(out[0], out[1]); reason != "" {
+			out[0].TieReason = reason
+		}
+	}
 	return out
-}
-
-// warmRank prefers a warm prompt-cache route over a cold one when both options
-// sit in the same zero-cash class (free or subscription); paid APIs already
-// price the prefix write through effPrice.
-func warmRank(a, b Option) float64 {
-	if !isZeroCashClass(a) || !isZeroCashClass(b) || a.Cold == b.Cold {
-		return 0
-	}
-	if a.Cold {
-		return 1
-	}
-	return -1
-}
-
-// freeRank orders two free options by the kind's preference and leaves any
-// other pair to price.
-func freeRank(a, b Option) float64 {
-	if a.Class != "free" || b.Class != "free" {
-		return 0
-	}
-	return float64(a.Rank - b.Rank)
-}
-
-// effPrice is the price a pick compares at: its list price, plus the prefix
-// write when the route is cold. In the same per-million terms as Price.
-func effPrice(o Option) float64 {
-	if !o.Cold || callMoney(o) == 0 { // free and subscription spend no money on a write
-		return o.Price
-	}
-	return o.Price * (1 + coldWrite)
 }
 
 // markCold marks the options that share no prompt cache with the caller: only

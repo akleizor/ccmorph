@@ -45,7 +45,7 @@ type Config struct {
 	Order  []string            `json:"order,omitempty"`
 	Only   map[string][]string `json:"only,omitempty"`
 	Labels map[string]Label    `json:"labels,omitempty"`
-	// TimeValue is US dollars per minute of waiting for the shadow picker; 0 keeps TimeValue.
+	// TimeValue is US dollars per minute of waiting; 0 keeps TimeValue.
 	TimeValue float64 `json:"time_value,omitempty"`
 }
 
@@ -437,6 +437,9 @@ func ledgerRewrite(match func(Row) bool, newest bool, fields Row) (found bool, e
 				continue
 			}
 			maps.Copy(r, fields)
+			if fields["outcome"] != nil {
+				delete(r, "brief")
+			}
 			var out []byte
 			if out, err = json.Marshal(r); err != nil {
 				return
@@ -451,4 +454,86 @@ func ledgerRewrite(match func(Row) bool, newest bool, fields Row) (found bool, e
 		err = errLedgerLocked
 	}
 	return found, err
+}
+
+const (
+	ledgerRetentionSec = 56 * 86400 // 8 weeks
+	orphanTempAge      = 10 * time.Minute
+)
+
+// maintainRouterState prunes ledger rows older than 8 weeks (while stripping
+// briefs from legacy settled rows), removes orphaned temp files in routerDir,
+// and deletes expired backoff files under routerDir/unavailable.
+func maintainRouterState() {
+	now := nowSec()
+	cutoff := now - ledgerRetentionSec
+	withLock(func() {
+		b, err := os.ReadFile(ledgerPath())
+		if err != nil {
+			return
+		}
+		rawLines := bytes.Split(b, []byte("\n"))
+		var kept [][]byte
+		changed := false
+		for _, line := range rawLines {
+			if len(bytes.TrimSpace(line)) == 0 {
+				continue
+			}
+			var r Row
+			if json.Unmarshal(line, &r) != nil || r == nil {
+				kept = append(kept, line)
+				continue
+			}
+			// Keep synthetic small test timestamps (< 1e9) and rows within 8 weeks.
+			if ts, ok := r["ts"].(float64); ok && ts > 1e9 && ts < cutoff {
+				changed = true
+				continue
+			}
+			if r["outcome"] != nil {
+				if _, hasBrief := r["brief"]; hasBrief {
+					delete(r, "brief")
+					if enc, err := json.Marshal(r); err == nil {
+						kept = append(kept, enc)
+						changed = true
+						continue
+					}
+				}
+			}
+			kept = append(kept, line)
+		}
+		if changed {
+			var buf bytes.Buffer
+			for _, l := range kept {
+				buf.Write(l)
+				buf.WriteByte('\n')
+			}
+			_ = paths.AtomicWrite(paths.WriteIn{Path: ledgerPath(), Temp: ".ledger-*", Data: buf.Bytes(), Mode: 0o600, Mkdir: 0o700})
+		}
+	})
+	// Clean orphaned temp files in routerDir older than orphanTempAge.
+	if entries, err := os.ReadDir(routerDir()); err == nil {
+		for _, de := range entries {
+			name := de.Name()
+			if !strings.HasPrefix(name, ".ledger-") && !strings.HasPrefix(name, ".router-") && !strings.HasPrefix(name, ".pools-") {
+				continue
+			}
+			if info, err := de.Info(); err == nil && time.Since(info.ModTime()) > orphanTempAge {
+				_ = os.Remove(filepath.Join(routerDir(), name))
+			}
+		}
+	}
+	// Clean expired backoff files.
+	unavailDir := filepath.Join(routerDir(), "unavailable")
+	if entries, err := os.ReadDir(unavailDir); err == nil {
+		for _, de := range entries {
+			if !strings.HasSuffix(de.Name(), ".json") {
+				continue
+			}
+			p := filepath.Join(unavailDir, de.Name())
+			var v struct{ Until float64 }
+			if !readJSON(p, &v) || math.IsNaN(v.Until) || math.IsInf(v.Until, 0) || v.Until <= now {
+				_ = os.Remove(p)
+			}
+		}
+	}
 }

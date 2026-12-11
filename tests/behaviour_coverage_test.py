@@ -2108,41 +2108,43 @@ def _decision_line(out):
     lines = out.splitlines()
     at = _decision_indexes(lines)
     assert len(at) == 1, f'the priority line must be unique:\n{out}'
-    return lines[at[0]]
+    return lines[at[0]] + '\n' + lines[at[0] + 1]
 
 
 def _check_status_page(out, expected, on):
-    """#1212: one priority line, after every row and before the legend, naming
-    the first pick the selector makes for the stated writing/mid preview; the
-    legend ties a positive slack to the priority it feeds."""
+    """#1212: priority + preview pick after every row and before the legend,
+    naming the first pick the selector makes for the stated writing/mid preview;
+    the legend defines runway R and shadow price λ."""
     lines = out.splitlines()
     at = _decision_indexes(lines)
     assert len(at) == 1, f'the priority line must be unique:\n{out}'
     at = at[0]
     line = lines[at]
+    pick_line = lines[at + 1]
     rows = _profile_rows(lines)
     assert rows, f'the status screen prints no profile rows:\n{out}'
     assert at > max(rows.values()), f'the priority line must follow every row:\n{out}'
     legends = [i for i, l in enumerate(lines) if l.startswith('legend:')]
     assert legends, f'the status screen prints no legend:\n{out}'
-    assert at < legends[0], f'the priority line must precede the legend:\n{out}'
+    assert at + 1 < legends[0], f'the priority line must precede the legend:\n{out}'
     word = 'first pick now' if on else 'first pick if enabled'
-    assert f'{word} (writing/mid, no decider): {expected}' in line, line
-    if not on:
-        assert 'first pick now' not in line, line
-    if expected != 'none — no matching profile':
+    if expected == 'none — no matching profile':
+        assert f'{word} (writing/mid, no decider): {expected}' in pick_line, pick_line
+    else:
+        assert f'{word} (writing/mid, no decider): {expected} ·' in pick_line, pick_line
         assert expected in rows, f'the expected pick has no table row:\n{out}'
+    if not on:
+        assert 'first pick now' not in pick_line, pick_line
     flat = ' '.join(' '.join(lines[legends[0]:]).split())
-    assert ('The subscription furthest behind its pace has the largest positive slack.' in flat), \
-        f'the legend does not tie a positive slack to the routing priority:\n{out}'
-    assert ('After class and slack, lower estimated model cost breaks ties '
-            '(free models prefer the task\'s family first).') in flat, \
-        f'the legend does not explain the price tie-break:\n{out}'
+    assert 'Runway R is (1-used)/(1-elapsed)' in flat, \
+        f'the legend lost the runway formula:\n{out}'
+    assert 'R >= 1 means behind pace (λ = 0, free to burn)' in flat, \
+        f'the legend does not explain behind-pace runway:\n{out}'
+    assert 'Costs within $0.01 tie and pick the largest runway R first' in flat, \
+        f'the legend does not explain the tie band:\n{out}'
     assert 'Actual picks also depend on the task and session.' in flat, \
         f'the legend overstates the preview:\n{out}'
-    assert 'the tightest quota or budget window\'s elapsed share minus its used share' in flat, \
-        f'the legend lost the slack formula:\n{out}'
-    return line
+    return line + '\n' + pick_line
 
 
 @pytest.mark.parametrize('case', STATUS_PREVIEW_CASES, ids=[c[0] for c in STATUS_PREVIEW_CASES])
@@ -2175,18 +2177,18 @@ def test_router_status_decision_1212(box, case):
     assert (_decision_line(pages[('router', 'status')])
             == _decision_line(pages[('router',)])), 'explicit and bare status disagree'
 
-    # The table itself is the walking surface the issue quoted: the higher
-    # slack sits on the later row, and an Opus-only spent window lowers the
-    # subscription's table pace without taking its Sonnet out of the preview.
+    # The table itself is the walking surface the issue quoted: the larger
+    # runway sits on the later row, and an Opus-only spent window lowers the
+    # subscription's table runway without taking its Sonnet out of the preview.
     if case[0] == 'higher slack wins':
         text = pages[('router', 'status')]
         rows = {name: line for line in text.splitlines()
                 for name in ('asub', 'zsub') if line.startswith(f'  {name} ')}
-        assert '+10.0' in rows['asub'] and '+30.0' in rows['zsub'], rows
+        assert 'R 1.20 (5h) · λ 0.00' in rows['asub'] and 'R 1.60 (5h) · λ 0.00' in rows['zsub'], rows
         assert text.index(rows['zsub']) > text.index(rows['asub']), rows
     if case[0] == 'opus-only spent window is not a sonnet pick':
         text = pages[('router', 'status')]
-        assert '-50.0' in next(l for l in text.splitlines() if l.startswith('  asub ')), text
+        assert 'R 0.00 (5h) · λ 1.00' in next(l for l in text.splitlines() if l.startswith('  asub ')), text
     if case[0] == 'cheaper api wins on price, later row':
         text = pages[('router', 'status')]
         assert text.index('  zcheap ') > text.index('  apricier '), \
@@ -2230,8 +2232,9 @@ def test_router_status_legend_links_pace_to_priority_1212(box):
     assert legends, out.stdout
     flat = ' '.join(' '.join(lines[legends[0]:]).split())
     for kept in (
-        'The subscription furthest behind its pace has the largest positive slack.',
-        "the tightest quota or budget window's elapsed share minus its used share",
+        'Runway R is (1-used)/(1-elapsed)',
+        'R >= 1 means behind pace (λ = 0, free to burn)',
+        'Costs within $0.01 tie and pick the largest runway R first',
         'free (no plan)', 'subscription (a paid plan)', 'budget (a',
         'api (a key billed per call)', 'not quota-paced',
         'reserved keeps it for you alone, disabled is off, unavailable is in a backoff',
@@ -2322,12 +2325,10 @@ def test_router_dispatch_dry_run_leaves_no_route(box, enabled, history, mode):
     if history:
         assert _report_lines(baseline.stdout, 'apiter', 1), baseline.stdout
         assert 'other-run' in baseline.stdout, baseline.stdout
-        assert 'shadow picker: 1 routes, agreed with the real pick on 1 (100%)' in baseline.stdout, baseline.stdout
     else:
         assert all(value is None for value in before.values()), before
         assert _report_lines(baseline.stdout, 'apiter', 0), baseline.stdout
         assert 'none in this window' in baseline.stdout, baseline.stdout
-        assert 'shadow picker' not in baseline.stdout, baseline.stdout
 
     for extra in ([], ['--id', 'preview-only']):
         result = box.run('router', 'dispatch', 'write a haiku', '--dry-run', '--no-decider', *mode, *extra)
@@ -2339,7 +2340,7 @@ def test_router_dispatch_dry_run_leaves_no_route(box, enabled, history, mode):
         assert 'route-' not in out + result.stderr and 'preview-only' not in out, out
         if mode == ('--json',):
             d = json.loads(out)
-            assert set(d) <= {'pick', 'task', 'shortlist', 'dropped', 'notes', 'shadow'}, sorted(d)
+            assert set(d) <= {'pick', 'task', 'shortlist', 'dropped', 'notes'}, sorted(d)
             assert d['pick']['profile'] == 'apiter' and d['pick']['model'] == 'gpt-terra', d['pick']
             assert d['pick']['effort'] == 'medium', d['pick']
             assert d['task']['kind'] == 'writing' and d['task']['tier'] == 'mid', d['task']
@@ -2347,10 +2348,10 @@ def test_router_dispatch_dry_run_leaves_no_route(box, enabled, history, mode):
             assert 'apimini/gpt-mini: not mid tier' in d['dropped'], d['dropped']
         else:
             assert '→ apiter · gpt-terra · effort medium' in out, out
-            assert 'writing / mid · api · slack 0.0 points' in out, out
+            assert 'writing / mid · api · λ 1.00 (api)' in out, out
         if mode == ('--explain',):
             assert 'dropped: apimini/gpt-mini: not mid tier' in out, out
-            assert 'apiter · gpt-terra · slack 0.0' in out, out
+            assert 'apiter · gpt-terra · λ 1.00 (api)' in out, out
 
     # No route bookkeeping exists or changed: no ledger row, no lock, no
     # outcome row — a fresh store stays empty on disk, and a seeded store is

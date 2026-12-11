@@ -345,7 +345,7 @@ func TestStatusNamesWhyAProfileHasNoPace(t *testing.T) {
 		}
 	})
 
-	t.Run("a subscription with a reading keeps its slack", func(t *testing.T) {
+	t.Run("a subscription with a reading keeps its runway", func(t *testing.T) {
 		writeConfs(t, map[string]string{"sub": "type=sub\n"})
 		now := int64(nowSec())
 		used, reset := 0.5, now+3600
@@ -354,8 +354,8 @@ func TestStatusNamesWhyAProfileHasNoPace(t *testing.T) {
 			t.Fatal(err)
 		}
 		out := statusOf(t)
-		if !regexp.MustCompile(`slack [+-][0-9.]+ points`).MatchString(out) {
-			t.Fatalf("status %q lost the slack reading", out)
+		if !regexp.MustCompile(`R [0-9.]+ \(5h\) · λ [0-9.]+`).MatchString(out) {
+			t.Fatalf("status %q lost the runway reading", out)
 		}
 		if strings.Contains(out, "no quota reading yet") {
 			t.Fatalf("status %q glosses a profile that has a reading", out)
@@ -423,7 +423,7 @@ func TestStatusStatesTheRoutingOrderAndThePreviewedPick(t *testing.T) {
 		}
 		return out.String(), strings.Split(out.String(), "\n")
 	}
-	decision := func(t *testing.T, lines []string) (int, string) {
+	decision := func(t *testing.T, lines []string) (int, string, string) {
 		t.Helper()
 		at := -1
 		for i, line := range lines {
@@ -437,21 +437,24 @@ func TestStatusStatesTheRoutingOrderAndThePreviewedPick(t *testing.T) {
 		if at < 0 {
 			t.Fatalf("status prints no priority line:\n%s", strings.Join(lines, "\n"))
 		}
-		return at, lines[at]
+		pickLine := ""
+		if at+1 < len(lines) {
+			pickLine = lines[at+1]
+		}
+		return at, lines[at], pickLine
 	}
 
 	t.Run("ON states the order and the first pick now", func(t *testing.T) {
 		text, lines := page(t, Config{Enabled: true})
-		at, line := decision(t, lines)
-		want := "first pick now (writing/mid, no decider): zsub"
-		if !strings.HasSuffix(line, want) {
-			t.Fatalf("the priority line does not name the pick: %q, want it to end %q", line, want)
+		at, line, pickLine := decision(t, lines)
+		want := "  first pick now (writing/mid, no decider): zsub ·"
+		if !strings.HasPrefix(pickLine, want) {
+			t.Fatalf("the preview pick line does not name the pick: %q, want prefix %q", pickLine, want)
 		}
-		for _, prefix := range []string{"  picks in order: configured model order → lowest expected cost per passed task",
-			"expiring quota behind pace and free gateways first",
-			"quota ahead of pace, paid keys; unreliable models demoted"} {
-			if !strings.Contains(line, prefix) {
-				t.Errorf("the priority line omits the order it states: %q missing from %q", prefix, line)
+		for _, fragment := range []string{"  picks in order: configured model order → lowest expected $/pass",
+			"ties within $0.01 go to largest runway R"} {
+			if !strings.Contains(line, fragment) {
+				t.Errorf("the priority line omits the order it states: %q missing from %q", fragment, line)
 			}
 		}
 		// After every row, before the legend, and never inside either.
@@ -481,19 +484,19 @@ func TestStatusStatesTheRoutingOrderAndThePreviewedPick(t *testing.T) {
 	})
 	t.Run("OFF calls the pick hypothetical", func(t *testing.T) {
 		_, lines := page(t, Config{})
-		_, line := decision(t, lines)
-		if !strings.HasSuffix(line, "first pick if enabled (writing/mid, no decider): zsub") {
-			t.Fatalf("the OFF priority line is not hypothetical: %q", line)
+		_, _, pickLine := decision(t, lines)
+		if !strings.HasPrefix(pickLine, "  first pick if enabled (writing/mid, no decider): zsub ·") {
+			t.Fatalf("the OFF priority line is not hypothetical: %q", pickLine)
 		}
-		if strings.Contains(line, "first pick now") {
-			t.Fatalf("the OFF priority line promises a pick: %q", line)
+		if strings.Contains(pickLine, "first pick now") {
+			t.Fatalf("the OFF priority line promises a pick: %q", pickLine)
 		}
 	})
 	t.Run("an only-list that excludes every model prints none", func(t *testing.T) {
 		_, lines := page(t, Config{Enabled: true, Only: map[string][]string{"mid": {}}})
-		_, line := decision(t, lines)
-		if !strings.HasSuffix(line, "first pick now (writing/mid, no decider): none — no matching profile") {
-			t.Fatalf("the priority line does not say no profile matches: %q", line)
+		_, _, pickLine := decision(t, lines)
+		if !strings.HasSuffix(pickLine, "first pick now (writing/mid, no decider): none — no matching profile") {
+			t.Fatalf("the priority line does not say no profile matches: %q", pickLine)
 		}
 	})
 	t.Run("no profiles print no decision line", func(t *testing.T) {
@@ -545,19 +548,16 @@ func TestStatusLegendDefinesEveryWordItsTablePrints(t *testing.T) {
 	leg := legend(table)
 	// Every word the table can print is defined in the legend, not only in source.
 	for _, word := range []string{"free", "subscription", "budget", "api",
-		"not quota-paced", "no quota reading yet", "points",
+		"not quota-paced", "no quota reading yet", "Runway R", "λ",
 		"reserved", "disabled", "unavailable"} {
 		if !strings.Contains(leg, word) {
 			t.Errorf("the status legend does not define %q:\n%s", word, leg)
 		}
 	}
-	// #1212: the legend defined slack's arithmetic but never said what it is
-	// for. The table's whole priority says a slower subscription comes first,
-	// so the legend must connect the sign to that decision in words.
-	if !strings.Contains(leg, "The subscription furthest behind its pace has the largest positive slack.") {
-		t.Errorf("the status legend does not tie a positive slack to its priority:\n%s", leg)
+	if !strings.Contains(leg, "R >= 1 means behind pace") || !strings.Contains(leg, "largest runway R first") {
+		t.Errorf("the status legend does not tie runway R to its priority:\n%s", leg)
 	}
-	t.Run("the points explain which way the sign runs", func(t *testing.T) {
+	t.Run("the runway explains which way the shadow price runs", func(t *testing.T) {
 		root, state := t.TempDir(), t.TempDir()
 		t.Setenv("CCMORPH_STATE_DIR", root)
 		t.Setenv("XDG_STATE_HOME", state)
@@ -565,7 +565,7 @@ func TestStatusLegendDefinesEveryWordItsTablePrints(t *testing.T) {
 			t.Fatal(err)
 		}
 		now := int64(nowSec())
-		used, reset := 0.8, now+9000 // half of the 5h window has elapsed
+		used, reset := 0.8, now+9000 // half of the 5h window has elapsed -> R = 0.2/0.5 = 0.40, λ = 0.60
 		if err := writeJSON(filepath.Join(routerDir(), "quota.json"), snapshot{ReadAt: nowSec(),
 			Entries: []quota.Entry{{Profile: "sub", Windows: []quota.Window{{ID: "5h", Used: &used, ResetsAt: &reset}}}}}); err != nil {
 			t.Fatal(err)
@@ -575,21 +575,15 @@ func TestStatusLegendDefinesEveryWordItsTablePrints(t *testing.T) {
 			t.Fatalf("status exit %d", code)
 		}
 		page := out.String()
-		// half elapsed, 80% used: 30 points over pace, printed negative.
-		if !strings.Contains(page, "slack -30.0 points") {
-			t.Fatalf("status does not print the negative slack the reading gives:\n%s", page)
+		if !strings.Contains(page, "R 0.40 (5h) · λ 0.60") {
+			t.Fatalf("status does not print the runway/lambda reading:\n%s", page)
 		}
 		leg := strings.ToLower(legend(page))
-		if !strings.Contains(leg, "elapsed") || !strings.Contains(leg, "minus") || !strings.Contains(leg, "used") {
-			t.Errorf("the status legend does not define slack as elapsed minus used:\n%s", legend(page))
+		if !strings.Contains(leg, "(1-used)/(1-elapsed)") {
+			t.Errorf("the status legend does not define runway R as (1-used)/(1-elapsed):\n%s", legend(page))
 		}
-		if strings.Contains(leg, "runs ahead of its own pace") {
-			t.Errorf("the status legend describes slack backwards:\n%s", legend(page))
-		}
-		// The negative case keeps the same word-level promise: a subscription
-		// behind its pace is the one with the largest positive slack (#1212).
-		if !strings.Contains(leg, "the subscription furthest behind its pace has the largest positive slack.") {
-			t.Errorf("the status legend does not tie a positive slack to its priority:\n%s", legend(page))
+		if !strings.Contains(leg, "r >= 1 means behind pace") {
+			t.Errorf("the status legend does not explain R >= 1:\n%s", legend(page))
 		}
 	})
 	t.Run("no profiles prints no orphan legend", func(t *testing.T) {
@@ -619,12 +613,12 @@ func TestReportLegendDefinesItsColumnsInsteadOfUnknown(t *testing.T) {
 		t.Fatalf("report still prints a bare 'unknown':\n%s", page)
 	}
 	leg := legend(page)
-	for _, word := range []string{"calls", "slack", "points", "not quota-paced", "no quota reading yet"} {
+	for _, word := range []string{"calls", "runway", "λ", "not quota-paced", "no quota reading yet"} {
 		if !strings.Contains(leg, word) {
 			t.Errorf("the report legend does not define %q:\n%s", word, leg)
 		}
 	}
-	t.Run("a budget profile's slack is defined in budget terms", func(t *testing.T) {
+	t.Run("a budget profile's runway is defined in budget terms", func(t *testing.T) {
 		root, state := t.TempDir(), t.TempDir()
 		t.Setenv("CCMORPH_STATE_DIR", root)
 		t.Setenv("XDG_STATE_HOME", state)
@@ -642,16 +636,13 @@ func TestReportLegendDefinesItsColumnsInsteadOfUnknown(t *testing.T) {
 			t.Fatalf("report exit %d", code)
 		}
 		page := out.String()
-		if !regexp.MustCompile(`(?m)^limited\s+0\s+-\d+\.\d+\s*$`).MatchString(page) {
-			t.Fatalf("a budget profile's numeric slack is missing:\n%s", page)
+		if !regexp.MustCompile(`(?m)^limited\s+0\s+R 0\.00 \(month, λ 1\.00\)\s*$`).MatchString(page) {
+			t.Fatalf("a budget profile's numeric runway is missing:\n%s", page)
 		}
 		leg := strings.ToLower(legend(page))
-		after := leg[strings.Index(leg, "slack (points)"):]
+		after := leg[strings.Index(leg, "runway r"):]
 		if !strings.Contains(after, "budget") || !strings.Contains(after, "elapsed") {
-			t.Errorf("the report legend does not define slack in quota or budget terms:\n%s", legend(page))
-		}
-		if strings.Contains(after, "runs ahead of its own pace") {
-			t.Errorf("the report legend describes slack backwards:\n%s", legend(page))
+			t.Errorf("the report legend does not define runway in quota or budget terms:\n%s", legend(page))
 		}
 	})
 	t.Run("no ledger data still prints and exits 0", func(t *testing.T) {

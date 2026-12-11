@@ -67,7 +67,7 @@ runs, no route is reserved, and report counts nothing for the preview.
 A failed run is retried once, on the next profile, only when the account
 refused it (quota or auth) before the worker ran any tool. A caller's CCMORPH_TASK tags the worker's spend.
   --dry-run     print the pick only: run nothing, reserve no route, and add
-                no call, recent route or shadow route to router report
+                no call or recent route to router report
   --json        with --dry-run: the decision as JSON
   --explain     with --dry-run: print the shortlist and every dropped model
 `
@@ -292,8 +292,8 @@ func statusWith(stdout, stderr io.Writer, refresh bool) int {
 		}
 		mark := profileMark(p.Reserved, p.Enabled, p.UnavailableUntil, now)
 		pace := noPace(p)
-		if len(p.Windows) > 0 {
-			pace = fmt.Sprintf("slack %+.1f points%s", Slack(p, now, ""), formatAge(p.QuotaReadAt, now))
+		if r, lam, win, known := runwayOf(p, now, ""); known {
+			pace = fmt.Sprintf("R %.2f (%s) · λ %.2f%s", r, win, lam, formatAge(p.QuotaReadAt, now))
 		} else {
 			switch pace {
 			case notPaced:
@@ -320,33 +320,63 @@ func statusWith(stdout, stderr io.Writer, refresh bool) int {
 	return 0
 }
 
+// formatOptionMetrics formats the scoring breakdown fields of one option
+// without its profile/model prefix.
+func formatOptionMetrics(o Option) string {
+	lamStr := fmt.Sprintf("λ %.2f", o.Lambda)
+	switch {
+	case o.RunwayWindow != "":
+		lamStr = fmt.Sprintf("λ %.2f (%s R %.2f)", o.Lambda, o.RunwayWindow, o.Runway)
+	case o.Class == "free":
+		lamStr = "λ 0.00 (free)"
+	case o.Class == "api":
+		lamStr = "λ 1.00 (api)"
+	case o.QuotaUnknown:
+		lamStr = fmt.Sprintf("λ %.2f (unread)", o.Lambda)
+	}
+	line := lamStr
+	if o.ExpectedCost > 0 {
+		line += fmt.Sprintf(" · $%.3f + %.1f min · r %.2f × q %.2f · $%.3f/pass",
+			o.CashCost, o.WaitMin, o.Reliability, o.Quality, o.ExpectedCost)
+	} else {
+		line += fmt.Sprintf(" · rank %d", o.Rank)
+	}
+	if o.TieReason != "" {
+		line += " · " + o.TieReason
+	}
+	return line
+}
+
+// formatOptionLine prints one option's full scoring breakdown so every pick is
+// transparent from --explain and status:
+//
+//	codex · gpt-6.1-terra · λ 0.00 (7d R 1.22) · $0.000 + 6.5 min · r 0.94 × q 0.67 · $0.520/pass · tie → runway
+func formatOptionLine(o Option) string {
+	return fmt.Sprintf("%s · %s · %s", o.RouterProfile(), o.Model, formatOptionMetrics(o))
+}
+
 // statusDecision states the routing order and the first pick the selector makes
 // for a stated preview, so the screen that asks a person to judge the toggle
-// says what ON would do instead of teaching vocabulary alone (#1212). The
-// preview is scoped on purpose: status has no task, and a real dispatch may
-// carry a kind, tier, family or pin, so this says exactly what it answered.
+// says what ON would do instead of teaching vocabulary alone (#1212).
 // It asks no decider and writes nothing: labeler is read-only here.
 func statusDecision(w io.Writer, c Config, ps []Profile, now float64) {
 	task := Task{Kind: "writing", Tier: "mid"}
 	stats := loadBanditStats(readBanditRows(ledgerPath()))
 	pin := taskPin(c, task, Request{})
-	pin.CanDownshift = func(model, family string) bool {
-		return stats.canDownshift(c, model, family, task)
-	}
 	labels := labeler(c, ps, nil, time.Time{}, true)
 	opts, _, err := Options(task, ps, labels, c.Kinds, now, pin)
 	pick := "none — no matching profile"
 	if err == nil {
 		scoreOptions(c, opts, task, stats)
 		if shortlist := Choose(opts, c.Order); len(shortlist) > 0 {
-			pick = shortlist[0].RouterProfile()
+			pick = formatOptionLine(shortlist[0])
 		}
 	}
 	word := "first pick now"
 	if !c.Enabled {
 		word = "first pick if enabled"
 	}
-	fmt.Fprintf(w, "  picks in order: configured model order → lowest expected cost per passed task (expiring quota behind pace and free gateways first, then unread subscriptions, quota ahead of pace, paid keys; unreliable models demoted); %s (writing/mid, no decider): %s\n", word, pick)
+	fmt.Fprintf(w, "  picks in order: configured model order → lowest expected $/pass = (λ·price·tokens + time_value·(T+cold)) / (r·q); ties within $0.01 go to largest runway R, then family rank, then warm cache.\n  %s (writing/mid, no decider): %s\n", word, pick)
 }
 
 // statusLegend defines the words status's table prints, so the table reads
@@ -354,17 +384,15 @@ func statusDecision(w io.Writer, c Config, ps []Profile, now float64) {
 // printed it: a table of API keys says nothing about a reading nobody waits for.
 func statusLegend(w io.Writer, notPacedRow, awaitingRow bool) {
 	fmt.Fprintln(w, "legend: class is free (no plan), subscription (a paid plan), budget (a")
-	fmt.Fprintln(w, "  monthly cap) or api (a key billed per call). Slack in points is 100 times")
-	fmt.Fprintln(w, "  the tightest quota or budget window's elapsed share minus its used share:")
-	fmt.Fprintln(w, "  positive means it has used less than the window's elapsed share, so more")
-	fmt.Fprintln(w, "  room; negative means it has used more, so less room.")
-	fmt.Fprintln(w, "  The subscription furthest behind its pace has the largest positive slack.")
+	fmt.Fprintln(w, "  monthly cap) or api (a key billed per call). Runway R is (1-used)/(1-elapsed)")
+	fmt.Fprintln(w, "  for the tightest active window: R >= 1 means behind pace (λ = 0, free to")
+	fmt.Fprintln(w, "  burn); R < 1 means ahead of pace (λ = clamp(1-R, 0, 1) share of list price).")
+	fmt.Fprintln(w, "  Costs within $0.01 tie and pick the largest runway R first, spreading work")
+	fmt.Fprintln(w, "  across expiring subscriptions ahead of free gateways. Actual picks also")
+	fmt.Fprintln(w, "  depend on the task and session.")
 	fmt.Fprintln(w, "  A trailing reserved, disabled or unavailable means the router skips it:")
 	fmt.Fprintln(w, "  reserved keeps it for you alone, disabled is off, unavailable is in a")
 	fmt.Fprintln(w, "  backoff after a failure.")
-	fmt.Fprintln(w, "  After class and slack, lower estimated model cost breaks ties (free models")
-	fmt.Fprintln(w, "  prefer the task's family first). Actual picks also depend on the task and")
-	fmt.Fprintln(w, "  session.")
 	if notPacedRow {
 		fmt.Fprintln(w, "  not quota-paced: the class has no plan to pace.")
 	}
@@ -514,7 +542,8 @@ func task(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 
 func show(w io.Writer, d Decision, explain bool) {
 	if p := d.Pick; p != nil {
-		fmt.Fprintf(w, "→ %s · %s · effort %s\n  %s / %s · %s · slack %.1f points\n", p.RouterProfile(), p.Model, p.Effort, d.Task.Kind, d.Task.Tier, p.Class, p.Slack)
+		fmt.Fprintf(w, "→ %s · %s · effort %s\n  %s / %s · %s · %s\n",
+			p.RouterProfile(), p.Model, p.Effort, d.Task.Kind, d.Task.Tier, p.Class, formatOptionMetrics(*p))
 	} else {
 		fmt.Fprintln(w, "no available profile serves this task's family and tier")
 	}
@@ -523,11 +552,7 @@ func show(w io.Writer, d Decision, explain bool) {
 	}
 	if explain || d.Pick == nil {
 		for _, o := range d.Shortlist {
-			extra := ""
-			if o.ExpectedCost > 0 {
-				extra = fmt.Sprintf(" · pass %.0f%% · $%.3f/pass", 100*o.PassRate, o.ExpectedCost)
-			}
-			fmt.Fprintf(w, "  %s · %s · slack %.1f · rank %d%s\n", o.RouterProfile(), o.Model, o.Slack, o.Rank, extra)
+			fmt.Fprintln(w, "  "+formatOptionLine(o))
 		}
 		for _, r := range d.Dropped[:min(12, len(d.Dropped))] {
 			fmt.Fprintln(w, "  dropped: "+r)
@@ -641,35 +666,31 @@ func report(args []string, stdout, stderr io.Writer) int {
 			calls[rowRouterProfile(reg, r)]++
 		}
 	}
-	var slacks []float64
 	var failures []string
 	now := nowSec()
 	// A missing or empty ledger has no traffic to check: a fresh router's
 	// subscriptions have taken no calls because nothing ran yet, not because
 	// routing starved them. Once the ledger holds any route, the no-calls
-	// promise applies as before.
+	// promise applies to enabled subscriptions that have available runway.
 	haveLedgerData := len(ledgerRows) > 0
-	fmt.Fprintln(stdout, "profile      calls slack (points)")
+	fmt.Fprintln(stdout, "profile      calls runway")
 	for _, p := range ps {
-		slack := noPace(p)
-		if len(p.Windows) > 0 {
-			slack = fmt.Sprintf("%.1f", Slack(p, now, ""))
+		pace := noPace(p)
+		r, lam, win, known := runwayOf(p, now, "")
+		if known {
+			pace = fmt.Sprintf("R %.2f (%s, λ %.2f)", r, win, lam)
 		}
-		fmt.Fprintf(stdout, "%-12s %5d %s\n", p.Name, calls[p.Name], slack)
+		fmt.Fprintf(stdout, "%-12s %5d %s\n", p.Name, calls[p.Name], pace)
 		switch {
 		case p.Reserved && calls[p.Name] > 0:
 			failures = append(failures, "reserved profile "+p.Name+" took calls")
 		case !p.Reserved && p.Enabled && p.Class == "subscription":
-			if haveLedgerData && calls[p.Name] == 0 {
+			// Only flag starvation when the subscription has quota behind pace
+			// (R >= 1 or unread) and took zero calls while traffic ran.
+			if haveLedgerData && calls[p.Name] == 0 && (!known || r >= 1.0) {
 				failures = append(failures, "subscription "+p.Name+" took no calls")
 			}
-			if len(p.Windows) > 0 {
-				slacks = append(slacks, Slack(p, now, ""))
-			}
 		}
-	}
-	if len(slacks) > 0 && slices.Max(slacks)-slices.Min(slacks) > 20 {
-		failures = append(failures, "subscription slack spread exceeds 20 points")
 	}
 	finished, failed := 0, 0
 	for _, r := range rows {
@@ -684,9 +705,6 @@ func report(args []string, stdout, stderr io.Writer) int {
 				failed++
 			}
 		}
-	}
-	if line := shadowSummary(rows); line != "" {
-		fmt.Fprintln(stdout, line)
 	}
 	if failed*5 > finished {
 		failures = append(failures, fmt.Sprintf("%d/%d finished routes failed (exceeds 20%%)", failed, finished))
@@ -714,15 +732,14 @@ func report(args []string, stdout, stderr io.Writer) int {
 	return 0
 }
 
-// reportLegend defines report's columns and both ways a profile has no slack
+// reportLegend defines report's columns and both ways a profile has no runway
 // reading, so the table reads without the source (GH-1032).
 func reportLegend(w io.Writer) {
-	fmt.Fprintln(w, "legend: calls is the routes this profile took in the window; slack (points)")
-	fmt.Fprintln(w, "  is 100 times the tightest quota or budget window's elapsed share minus its")
-	fmt.Fprintln(w, "  used share: positive means it has used less than the elapsed share, so more")
-	fmt.Fprintln(w, "  room; negative means it has used more, so less room. not quota-paced means")
-	fmt.Fprintln(w, "  the class is never paced; no quota reading yet means none has been fetched")
-	fmt.Fprintln(w, "  since the router was turned on.")
+	fmt.Fprintln(w, "legend: calls is the routes this profile took in the window; runway R is")
+	fmt.Fprintln(w, "  (1-used)/(1-elapsed) for the tightest active quota or budget window")
+	fmt.Fprintln(w, "  (R >= 1: behind pace, λ = 0; R < 1: ahead of pace, λ = clamp(1-R, 0, 1)).")
+	fmt.Fprintln(w, "  not quota-paced means the class is never paced; no quota reading yet means")
+	fmt.Fprintln(w, "  none has been fetched since the router was turned on.")
 }
 
 // recentRoutes names the newest routes, newest first, with the route ID

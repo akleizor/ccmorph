@@ -3,326 +3,276 @@ package router
 import (
 	"encoding/json"
 	"math"
-	"math/rand/v2"
 	"os"
 	"path/filepath"
 	"testing"
 	"time"
 )
 
-// Acceptance outranks the decider, which counts half; an account's refusal and
-// a format problem say nothing about whether the model can do the work.
-func TestEvidenceWeighsAcceptanceAboveTheDeciderAndSkipsWhatIsNotTheModels(t *testing.T) {
-	for _, tc := range []struct {
-		name   string
-		row    Row
-		pass   bool
-		weight float64
-		counts bool
-	}{
-		{"accepted beats a wrong verdict", Row{"verdict": "wrong", "accepted": true}, true, 1, true},
-		{"decider pass", Row{"verdict": "pass"}, true, 0.5, true},
-		{"decider wrong", Row{"verdict": "wrong"}, false, 0.5, true},
-		{"format", Row{"verdict": "format"}, false, 0.25, true},
-		{"format, then accepted", Row{"verdict": "format", "accepted": true}, true, 1, true},
-		{"unjudged completed", Row{"outcome": "completed"}, true, 0.25, true},
-		{"a row from before verdicts", Row{"quality": false}, false, 0.5, true},
-		{"timeout", Row{"outcome": "error", "failure": "timeout"}, false, 1, true},
-		{"quota", Row{"outcome": "error", "failure": "quota"}, false, 0, false},
-		{"accepted, but the account refused", Row{"outcome": "error", "failure": "quota", "accepted": false}, false, 0, false},
-		{"cancelled", Row{"outcome": "error", "failure": "aborted"}, false, 0, false},
-		{"auth", Row{"outcome": "auth"}, false, 0, false},
-		{"unsettled", Row{"outcome": nil}, false, 0, false},
-	} {
-		pass, weight, counts := banditRows(t, tc.row)[0].evidence()
-		if pass != tc.pass || weight != tc.weight || counts != tc.counts {
-			t.Errorf("%s: evidence = %v %v %v, want %v %v %v", tc.name, pass, weight, counts, tc.pass, tc.weight, tc.counts)
-		}
-	}
-}
-
-// A cancelled or refused route is neither a result nor a time: a burst of
-// instant cancels must not make a model look fast.
-func TestARefusedOrCancelledRouteIsNotTimed(t *testing.T) {
-	rows := []Row{{"model": "m", "kind": "code", "tier": "mid", "ts": 0.0, "finished": 600.0}}
-	for range 30 {
-		rows = append(rows, Row{"model": "m", "kind": "code", "tier": "mid", "ts": 0.0, "finished": 1.0, "outcome": "error", "failure": "aborted"})
-	}
-	if got := loadBanditStats(banditRows(t, rows...)).minutes(arm{"m", "code", "mid"}); got < 9.9 {
-		t.Fatalf("cancels timed the model at %.2f min", got)
-	}
-}
-
-// The sampler draws from the Beta it is given: mean a/(a+b), variance
-// ab/((a+b)²(a+b+1)), within sampling error at a fixed seed.
-func TestBetaSampleMatchesItsDistribution(t *testing.T) {
-	rng := rand.New(rand.NewPCG(7, 11))
-	for _, ab := range [][2]float64{{2, 5}, {0.5, 0.5}, {30, 10}} {
-		a, b := ab[0], ab[1]
-		const n = 40000
-		var sum, sq float64
-		for range n {
-			x := betaSample(rng, a, b)
-			sum += x
-			sq += x * x
-		}
-		mean, v := sum/n, sq/n-(sum/n)*(sum/n)
-		wantMean, wantVar := a/(a+b), a*b/((a+b)*(a+b)*(a+b+1))
-		if math.Abs(mean-wantMean) > 0.01 || math.Abs(v-wantVar) > 0.1*wantVar {
-			t.Errorf("Beta(%g,%g): mean %.4f var %.5f, want %.4f %.5f", a, b, mean, v, wantMean, wantVar)
-		}
-	}
-}
-
-// A model two profiles serve draws one p: at the same price it does not get
-// two chances against a model one profile serves, and a dearer profile never
-// beats the cheaper one serving the same model.
-func TestAModelServedTwiceDrawsOnce(t *testing.T) {
-	task := Task{Kind: "code", Tier: "mid"}
-	opts := []Option{
-		{Profile: "a", Model: "twice", Class: "free", Family: "x"},
-		{Profile: "b", Model: "twice", Class: "free", Family: "x"},
-		{Profile: "a", Model: "once", Class: "free", Family: "y"},
-	}
-	rng := rand.New(rand.NewPCG(3, 4))
-	wins := 0
-	const n = 4000
-	for range n {
-		if shadowPick(Config{}, opts, task, loadBanditStats(nil), rng).Model == "twice" {
-			wins++
-		}
-	}
-	if share := float64(wins) / n; math.Abs(share-0.5) > 0.03 {
-		t.Fatalf("the twice-served model won %.2f of equal draws, want about half", share)
-	}
-	dear := []Option{{Profile: "api", Model: "m", Class: "paid", Price: 20}, {Profile: "gw", Model: "m", Class: "free"}}
-	for range 200 {
-		if got := shadowPick(Config{}, dear, task, loadBanditStats(nil), rng); got.Profile != "gw" {
-			t.Fatalf("a dearer profile beat the free one serving the same model: %+v", got)
-		}
-	}
-}
-
-// A time value so large the cost overflows leaves no shadow pick, and the
-// route's reservation is written whole.
-func TestAnInfiniteShadowCostNeverCostsTheReservation(t *testing.T) {
-	hookEnv(t, true)
-	s := loadBanditStats(banditRows(t, Row{"model": "m", "kind": "code", "tier": "mid", "ts": 0.0, "finished": 120.0}))
-	opts := []Option{{Profile: "gw", Model: "m", Class: "free"}}
-	sh := shadowPick(Config{TimeValue: 1e308}, opts, Task{Kind: "code", Tier: "mid"}, s, rand.New(rand.NewPCG(1, 1)))
-	if sh != nil {
-		t.Fatalf("an infinite cost became a pick: %+v", sh)
-	}
-	reserve("route-1", Decision{Task: Task{Kind: "code", Tier: "mid"}, Pick: &opts[0], Shadow: sh}, "brief", nil)
-	if rows := readRows(ledgerPath()); len(rows) != 1 || rows[0]["model"] != "m" {
-		t.Fatalf("the reservation was lost: %v", rows)
-	}
-	if _, err := json.Marshal(Shadow{Cost: math.Inf(1)}); err == nil {
-		t.Fatal("json now encodes +Inf; the guard above is no longer needed")
-	}
-}
-
-// A hook's route never waits past half its remaining budget for the shadow.
-func TestAHookNeverWaitsOnTheShadow(t *testing.T) {
-	start := time.Now()
-	got := shadowWithin(time.Now().Add(200*time.Millisecond), func() *Shadow {
-		time.Sleep(2 * time.Second)
-		return &Shadow{}
-	})
-	if got != nil || time.Since(start) > time.Second {
-		t.Fatalf("waited %v for the shadow (%+v)", time.Since(start), got)
-	}
-}
-
-// With the same cost, the model that keeps passing wins; with the same record,
-// the faster free model wins over a paid one.
-func TestShadowPickTakesTheCheapestExpectedPass(t *testing.T) {
-	task := Task{Kind: "code", Tier: "mid"}
-	free := func(m string) Option { return Option{Profile: "gw", Model: m, Class: "free", Family: m} }
-	var rows []Row
-	for range 40 {
-		rows = append(rows, Row{"model": "good", "kind": "code", "tier": "mid", "accepted": true, "ts": 0.0, "finished": 60.0})
-		rows = append(rows, Row{"model": "bad", "kind": "code", "tier": "mid", "accepted": false, "ts": 0.0, "finished": 60.0})
-	}
-	s := loadBanditStats(banditRows(t, rows...))
-	rng := rand.New(rand.NewPCG(1, 2))
-	for range 50 {
-		if got := shadowPick(Config{}, []Option{free("bad"), free("good")}, task, s, rng); got.Model != "good" {
-			t.Fatalf("picked %+v over a model that passes", got)
-		}
-	}
-	paid := Option{Profile: "api", Model: "good", Class: "paid", Family: "good", Price: 20}
-	for range 50 {
-		if got := shadowPick(Config{}, []Option{paid, free("good")}, task, s, rng); got.Profile != "gw" {
-			t.Fatalf("paid for the same model a free gateway serves: %+v", got)
-		}
-	}
-}
-
-// A model timed on a few short routes is pulled toward the kind and tier's
-// mean: two one-minute runs beside forty ten-minute runs do not make it fast.
-func TestAFewShortRunsDoNotMakeAModelLookFast(t *testing.T) {
-	var rows []Row
-	for range 40 {
-		rows = append(rows, Row{"model": "slow", "kind": "code", "tier": "mid", "ts": 0.0, "finished": 600.0})
-	}
-	for range 2 {
-		rows = append(rows, Row{"model": "lucky", "kind": "code", "tier": "mid", "ts": 0.0, "finished": 60.0})
-	}
-	s := loadBanditStats(banditRows(t, rows...))
-	lucky, slow := s.minutes(arm{"lucky", "code", "mid"}), s.minutes(arm{"slow", "code", "mid"})
-	if lucky < 3.5 || slow < 9.5 {
-		t.Fatalf("lucky %.2f min, slow %.2f min: two short runs outweighed the kind's record", lucky, slow)
-	}
-	if unseen := s.minutes(arm{"new", "code", "mid"}); unseen < 9 {
-		t.Fatalf("an untimed model reads %.2f min, not the kind's mean", unseen)
-	}
-}
-
-// Decide promotes a proven lower-tier model when the ledger shows it reliably
-// passes the target tier, and still records the shadow pick alongside it.
-func TestDecideRecordsAShadowPickAcrossTiersAndActsOnTheRealOne(t *testing.T) {
-	root, state := t.TempDir(), t.TempDir()
-	t.Setenv("CCMORPH_STATE_DIR", root)
-	t.Setenv("XDG_STATE_HOME", state)
-	conf := "type=apikey\nbase_url=http://127.0.0.1:9\nmodel=claude-sonnet-5-5\nenv.ANTHROPIC_DEFAULT_HAIKU_MODEL=claude-haiku-5-5\n"
-	if err := os.WriteFile(filepath.Join(root, "gw.conf"), []byte(conf), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	for range 40 { // the small model keeps passing mid code tasks while the mid model fails
-		ledgerAppend(Row{"model": "claude-haiku-5-5", "kind": "code", "tier": "mid", "accepted": true})
-		ledgerAppend(Row{"model": "claude-sonnet-5-5", "kind": "code", "tier": "mid", "accepted": false})
-	}
-	c, _ := LoadConfig()
-	c.Profiles = map[string]ProfileConfig{"gw": {Class: "free"}}
-	d, err := Decide(c, Request{Prompt: "fix the bug", Kind: "code", Tier: "mid", NoDecider: true})
-	if err != nil || d.Pick == nil || d.Pick.Model != "claude-haiku-5-5" {
-		t.Fatalf("proven downshift should win: %+v %v", d.Pick, err)
-	}
-	if d.Pick.PassRate < 0.9 || d.Pick.ExpectedCost <= 0 {
-		t.Fatalf("scored pick missing reliability/cost: %+v", d.Pick)
-	}
-	if d.Shadow == nil || d.Shadow.Model != "claude-haiku-5-5" {
-		t.Fatalf("shadow %+v, want the small model the evidence favours", d.Shadow)
-	}
-	reserve("route-x", d, "fix the bug", nil)
-	rows := readRows(ledgerPath())
-	if sh, _ := rows[len(rows)-1]["shadow"].(map[string]any); sh["model"] != "claude-haiku-5-5" {
-		t.Fatalf("the ledger did not record the shadow pick: %v", rows[len(rows)-1])
-	}
-}
-
-func TestScoreOptionsDemotesUnreliableAndChronicFormatFailModels(t *testing.T) {
-	task := Task{Kind: "code", Tier: "mid"}
-	var rows []Row
-	// Reproduces real ledger pattern: a model with 42% pass + chronic format
-	// failures and errors must lose to a reliable model on the same or cheaper class.
-	for range 30 {
-		rows = append(rows, Row{"model": "reliable", "kind": "code", "tier": "mid", "verdict": "pass", "ts": 0.0, "finished": 60.0})
-	}
-	for range 10 {
-		rows = append(rows, Row{"model": "flaky", "kind": "code", "tier": "mid", "verdict": "pass", "ts": 0.0, "finished": 60.0})
-	}
-	for range 15 {
-		rows = append(rows, Row{"model": "flaky", "kind": "code", "tier": "mid", "verdict": "wrong", "ts": 0.0, "finished": 60.0})
-	}
-	for range 40 {
-		rows = append(rows, Row{"model": "flaky", "kind": "code", "tier": "mid", "verdict": "format", "ts": 0.0, "finished": 60.0})
-	}
-	for range 10 {
-		rows = append(rows, Row{"model": "flaky", "kind": "code", "tier": "mid", "outcome": "error", "ts": 0.0, "finished": 60.0})
-	}
-	stats := loadBanditStats(banditRows(t, rows...))
-	opts := []Option{
-		{Profile: "gw", Model: "flaky", Class: "free", Family: "gpt", Tier: "mid", Rank: 2},
-		{Profile: "gw", Model: "reliable", Class: "free", Family: "claude", Tier: "mid", Rank: 1},
-	}
-	scoreOptions(Config{Kinds: defaultKinds}, opts, task, stats)
-	got := Choose(opts, nil)
-	if got[0].Model != "reliable" {
-		t.Fatalf("flaky model beat reliable one: %+v", got)
-	}
-	if got[1].PassRate >= 0.4 {
-		t.Fatalf("chronic format+error model kept high pass rate: %+v", got[1])
-	}
-	// A cheap reliable paid API must also beat a chronically failing free model.
-	mixed := []Option{
-		{Profile: "gw", Model: "flaky", Class: "free", Family: "gpt", Tier: "mid", Rank: 2},
-		{Profile: "ds", Model: "reliable", Class: "api", Family: "deepseek", Tier: "mid", Price: 0.4, Rank: 3},
-	}
-	scoreOptions(Config{Kinds: defaultKinds}, mixed, task, stats)
-	if got := Choose(mixed, nil); got[0].Profile != "ds" {
-		t.Fatalf("cheap reliable API should beat chronically failing free model: %+v", got)
-	}
-}
-
-func TestUnpricedPaidAPINeverUndercutsFreeOrKnownCheapAPI(t *testing.T) {
-	task := Task{Kind: "code", Tier: "mid"}
-	stats := loadBanditStats(nil)
-	opts := []Option{
-		{Profile: "mystery", Model: "custom-model", Class: "api", Family: "claude", Tier: "mid", Price: math.Inf(1), Rank: 1},
-		{Profile: "known", Model: "claude-sonnet-5", Class: "api", Family: "claude", Tier: "mid", Price: 6, Rank: 1},
-	}
-	scoreOptions(Config{Kinds: defaultKinds}, opts, task, stats)
-	if got := Choose(opts, nil); got[0].Profile != "known" {
-		t.Fatalf("unpriced paid API undercut known-priced API: %+v", got)
-	}
-	opts = append(opts, Option{Profile: "free", Model: "claude-sonnet-5", Class: "free", Family: "claude", Tier: "mid", Price: math.Inf(1), Rank: 1})
-	scoreOptions(Config{Kinds: defaultKinds}, opts, task, stats)
-	if got := Choose(opts, nil); got[0].Profile != "free" {
-		t.Fatalf("unpriced paid API undercut free profile: %+v", got)
-	}
-}
-
-func TestObservedTokensAndCostFeedIntoBanditStats(t *testing.T) {
-	cost := 0.12
-	rows := []Row{
-		{"model": "m", "kind": "code", "tier": "mid", "in_tok": 2000, "cache_read": 100000, "cache_write": 80000, "out_tok": 4000, "cost": cost},
-		{"model": "m", "kind": "code", "tier": "mid", "in_tok": 2000, "cache_read": 100000, "cache_write": 80000, "out_tok": 4000, "cost": cost},
-	}
-	s := loadBanditStats(banditRows(t, rows...))
-	// Effective tokens per row = 2000 + 4000 + 0.1*100000 + 1.25*80000 = 116,000; shrunk with 1 prior at 116k (allTokens mean).
-	if got := s.expectedTokens("code", "mid"); got < 100_000 || got > 120_000 {
-		t.Fatalf("expectedTokens = %.0f, want ~116000", got)
-	}
-	if got := s.expectedCacheWrite("code", "mid"); got < 70_000 || got > 85_000 {
-		t.Fatalf("expectedCacheWrite = %.0f, want ~80000", got)
-	}
-	// Paid option cost shrinks toward observed $0.12 rather than list estimate.
-	opt := Option{Profile: "api", Model: "m", Class: "api", Price: 100}
-	if got := s.optionCallCost(opt, Task{Kind: "code", Tier: "mid"}, TimeValue, 10); got >= 5.0 {
-		t.Fatalf("measured cost did not pull estimate down: %.4f", got)
-	}
-}
-
-func TestDurationOutliersAreCappedAndOldOutagesDecay(t *testing.T) {
-	now := nowSec()
-	old := now - 21*86400 // 3 half-lives ago (weight 1/8)
-	rows := []Row{
-		{"model": "sleepy", "kind": "code", "tier": "mid", "ts": 0.0, "finished": 24 * 3600.0},
-	}
-	for range 20 {
-		rows = append(rows, Row{"model": "recovered", "kind": "code", "tier": "mid", "ts": old, "outcome": "error"})
-	}
-	for range 10 {
-		rows = append(rows, Row{"model": "recovered", "kind": "code", "tier": "mid", "ts": now - 60, "accepted": true})
-	}
-	s := loadBanditStats(banditRows(t, rows...))
-	if got := s.minutes(arm{"sleepy", "code", "mid"}); got > maxDurationMin {
-		t.Fatalf("24h outlier was not capped: %.1f min", got)
-	}
-	p := s.passRate(Config{Kinds: defaultKinds}, Option{Model: "recovered", Family: "claude"}, Task{Kind: "code", Tier: "mid"})
-	if p < 0.7 {
-		t.Fatalf("recovered model stayed scarred by 3-week-old errors: passRate=%.3f", p)
-	}
-}
-
-// banditRows reads rows the way the bandit reads the ledger: through JSON.
 func banditRows(t *testing.T, rows ...Row) []banditRow {
 	t.Helper()
-	path := filepath.Join(t.TempDir(), "ledger.jsonl")
+	var out []banditRow
 	for _, r := range rows {
-		appendLine(path, r)
+		b, err := json.Marshal(r)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var br banditRow
+		if err := json.Unmarshal(b, &br); err != nil {
+			t.Fatal(err)
+		}
+		out = append(out, br)
 	}
-	return readBanditRows(path)
+	return out
+}
+
+func TestReliabilityAndQualityEvidenceSeparation(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		row       Row
+		relPass   bool
+		relOK     bool
+		qualPass  bool
+		qualW     float64
+		qualOK    bool
+	}{
+		{"accepted beats wrong verdict", Row{"outcome": "completed", "verdict": "wrong", "accepted": true}, true, true, true, 1.0, true},
+		{"decider pass", Row{"outcome": "completed", "verdict": "pass"}, true, true, true, 0.5, true},
+		{"decider wrong", Row{"outcome": "quality_fail", "verdict": "wrong"}, true, true, false, 0.5, true},
+		{"format verdict is NOT quality evidence", Row{"outcome": "completed", "verdict": "format"}, true, true, false, 0, false},
+		{"unjudged completed counts reliability only", Row{"outcome": "completed"}, true, true, false, 0, false},
+		{"legacy quality bool", Row{"outcome": "completed", "quality": false}, true, true, false, 0.5, true},
+		{"hard timeout fails reliability only", Row{"outcome": "error", "failure": "timeout"}, false, true, false, 0, false},
+		{"quota refusal counts nothing", Row{"outcome": "error", "failure": "quota", "accepted": false}, false, false, false, 0, false},
+		{"auth refusal counts nothing", Row{"outcome": "auth"}, false, false, false, 0, false},
+		{"cancelled counts nothing", Row{"outcome": "error", "failure": "aborted"}, false, false, false, 0, false},
+		{"unsettled counts nothing", Row{"outcome": nil}, false, false, false, 0, false},
+	} {
+		br := banditRows(t, tc.row)[0]
+		rp, rok := br.reliabilityEvidence()
+		qp, qw, qok := br.qualityEvidence()
+		if rp != tc.relPass || rok != tc.relOK {
+			t.Errorf("%s: reliability = (%v, %v), want (%v, %v)", tc.name, rp, rok, tc.relPass, tc.relOK)
+		}
+		if qp != tc.qualPass || qw != tc.qualW || qok != tc.qualOK {
+			t.Errorf("%s: quality = (%v, %v, %v), want (%v, %v, %v)", tc.name, qp, qw, qok, tc.qualPass, tc.qualW, tc.qualOK)
+		}
+	}
+}
+
+func TestRefusedOrCancelledRoutesAreNotTimedAndMinutesAreKindTierNotPerModel(t *testing.T) {
+	rows := []Row{
+		{"profile": "gw", "model": "slow-opus", "kind": "code", "tier": "mid", "ts": 0.0, "finished": 600.0, "outcome": "completed"},
+		{"profile": "gw", "model": "fast-sonnet", "kind": "code", "tier": "mid", "ts": 0.0, "finished": 120.0, "outcome": "completed"},
+	}
+	for range 20 {
+		rows = append(rows, Row{"profile": "gw", "model": "fast-sonnet", "kind": "code", "tier": "mid", "ts": 0.0, "finished": 1.0, "outcome": "error", "failure": "aborted"})
+	}
+	s := loadBanditStats(banditRows(t, rows...))
+	// Both models share the same (kind, tier) mean — per-model wait time does not distort scoring.
+	task := Task{Kind: "code", Tier: "mid"}
+	opts := []Option{
+		{Profile: "gw", Model: "slow-opus", Class: "free", Rank: 1},
+		{Profile: "gw", Model: "fast-sonnet", Class: "free", Rank: 1},
+	}
+	scoreOptions(Config{}, opts, task, s)
+	if opts[0].WaitMin != opts[1].WaitMin {
+		t.Fatalf("per-model durations leaked into WaitMin: opus=%.2f sonnet=%.2f", opts[0].WaitMin, opts[1].WaitMin)
+	}
+	if opts[0].WaitMin < 5.5 {
+		t.Fatalf("cancelled routes poisoned taskMinutes: got %.2f min", opts[0].WaitMin)
+	}
+}
+
+func TestWorkedScoringCases(t *testing.T) {
+	now := 10_000.0
+	task := Task{Kind: "code", Tier: "mid"}
+
+	t.Run("fresh window costs lambda=0 and beats free in 1c tie band via runway", func(t *testing.T) {
+		p := Profile{Name: "codex", Class: "subscription", Windows: []Window{
+			{Name: "7d", Used: 0.0, ResetsAt: now + 7*86400, Length: 7 * 86400},
+		}}
+		r, lam, win, unknown := quotaPrice(p, now, "gpt")
+		if unknown || r != 1.0 || lam != 0 || win != "7d" {
+			t.Fatalf("fresh window = (R=%.2f lam=%.2f win=%q unknown=%v), want (1.0, 0, 7d, false)", r, lam, win, unknown)
+		}
+		opts := []Option{
+			{Profile: "llmgate", Model: "claude-sonnet-5", Class: "free", Family: "claude", Rank: 1, Lambda: 0, Runway: 0, Price: 6},
+			{Profile: "codex", Model: "claude-sonnet-5", Class: "subscription", Family: "claude", Rank: 1, Lambda: lam, Runway: r, RunwayWindow: win, Price: 6},
+		}
+		scoreOptions(Config{}, opts, task, loadBanditStats(nil))
+		ranked := Choose(opts, nil)
+		if ranked[0].Profile != "codex" || ranked[0].TieReason != "tie → runway" {
+			t.Fatalf("expected fresh subscription to win tie via runway, got %+v", ranked)
+		}
+	})
+
+	t.Run("near expiry with quota left has large runway and lambda=0", func(t *testing.T) {
+		p := Profile{Name: "expiring", Class: "subscription", Windows: []Window{
+			{Name: "7d", Used: 0.50, ResetsAt: now + 0.10*7*86400, Length: 7 * 86400},
+		}}
+		r, lam, _, unknown := quotaPrice(p, now, "m")
+		if unknown || lam != 0 || r < 4.9 {
+			t.Fatalf("near expiry = (R=%.2f lam=%.2f unknown=%v), want R~5.0 lam=0", r, lam, unknown)
+		}
+	})
+
+	t.Run("overburn window pays shadow price lambda=1-R and loses to free", func(t *testing.T) {
+		p := Profile{Name: "hot", Class: "subscription", Windows: []Window{
+			{Name: "7d", Used: 0.85, ResetsAt: now + 0.90*7*86400, Length: 7 * 86400},
+		}}
+		r, lam, win, unknown := quotaPrice(p, now, "m")
+		if unknown || r > 0.2 || lam < 0.8 {
+			t.Fatalf("overburn = (R=%.2f lam=%.3f unknown=%v), want R<0.2 lam>0.8", r, lam, unknown)
+		}
+		opts := []Option{
+			{Profile: "hot", Model: "claude-sonnet-5", Class: "subscription", Rank: 1, Lambda: lam, Runway: r, RunwayWindow: win, Price: 10},
+			{Profile: "llmgate", Model: "claude-sonnet-5", Class: "free", Rank: 1, Lambda: 0, Runway: 0, Price: 10},
+		}
+		scoreOptions(Config{}, opts, task, loadBanditStats(nil))
+		ranked := Choose(opts, nil)
+		if ranked[0].Profile != "llmgate" {
+			t.Fatalf("free must beat overburned subscription: %+v", ranked)
+		}
+		if ranked[1].ExpectedCost-ranked[0].ExpectedCost <= tieBandUSD {
+			t.Fatalf("overburn cost gap too small: %+v", ranked)
+		}
+	})
+
+	t.Run("tie to runway spreads work across subscriptions ahead of free", func(t *testing.T) {
+		opts := []Option{
+			{Profile: "llmgate", Model: "m", Class: "free", Rank: 1, Lambda: 0, Runway: 0},
+			{Profile: "codex", Model: "m", Class: "subscription", Rank: 1, Lambda: 0, Runway: 1.22, RunwayWindow: "7d"},
+			{Profile: "agy", Pool: "agy:gemini", Model: "m", Class: "subscription", Rank: 1, Lambda: 0, Runway: 1.85, RunwayWindow: "7d"},
+			{Profile: "unread", Model: "m", Class: "subscription", Rank: 1, Lambda: 0, Runway: 0, QuotaUnknown: true},
+		}
+		scoreOptions(Config{}, opts, task, loadBanditStats(nil))
+		ranked := Choose(opts, nil)
+		want := []string{"agy:gemini", "codex", "llmgate", "unread"}
+		for i, w := range want {
+			if ranked[i].RouterProfile() != w {
+				t.Fatalf("position %d = %s, want %s (full: %+v)", i, ranked[i].RouterProfile(), w, ranked)
+			}
+		}
+	})
+
+	t.Run("new route starts at parity with fleet reliability and gateway outage stays isolated", func(t *testing.T) {
+		var rows []Row
+		// Incumbent llmgate/m has 10 clean completions; broken/m fails 5 times.
+		for range 10 {
+			rows = append(rows, Row{"profile": "llmgate", "model": "m", "kind": "code", "tier": "mid", "outcome": "completed"})
+		}
+		for range 5 {
+			rows = append(rows, Row{"profile": "broken", "model": "m", "kind": "code", "tier": "mid", "outcome": "error", "failure": "timeout"})
+		}
+		s := loadBanditStats(banditRows(t, rows...))
+		opts := []Option{
+			{Profile: "llmgate", Model: "m", Class: "free", Rank: 1, Lambda: 0, Runway: 0},
+			{Profile: "broken", Model: "m", Class: "subscription", Rank: 1, Lambda: 0, Runway: 2.0},
+			{Profile: "freshsub", Model: "m", Class: "subscription", Rank: 1, Lambda: 0, Runway: 1.5},
+		}
+		scoreOptions(Config{}, opts, task, s)
+		ranked := Choose(opts, nil)
+		// broken/m is demoted despite highest runway; freshsub starts near parity and wins via runway (or llmgate if gap > 1c).
+		if ranked[len(ranked)-1].Profile != "broken" {
+			t.Fatalf("broken route must rank last: %+v", ranked)
+		}
+		if opts[1].Reliability >= opts[2].Reliability {
+			t.Fatalf("gateway outage bled into freshsub reliability: broken=%.3f freshsub=%.3f", opts[1].Reliability, opts[2].Reliability)
+		}
+	})
+
+	t.Run("family rank prior differentiates rank 1, rank 2, and rank 3+", func(t *testing.T) {
+		s := loadBanditStats(nil)
+		opts := []Option{
+			{Profile: "gw", Model: "m3", Class: "free", Rank: 3},
+			{Profile: "gw", Model: "m2", Class: "free", Rank: 2},
+			{Profile: "gw", Model: "m1", Class: "free", Rank: 1},
+		}
+		scoreOptions(Config{}, opts, task, s)
+		ranked := Choose(opts, nil)
+		if ranked[0].Model != "m1" || ranked[1].Model != "m2" || ranked[2].Model != "m3" {
+			t.Fatalf("family prior order wrong: %+v", ranked)
+		}
+		if math.Abs(ranked[0].Quality-0.75) > 0.01 || math.Abs(ranked[1].Quality-0.667) > 0.01 || math.Abs(ranked[2].Quality-0.50) > 0.01 {
+			t.Fatalf("unexpected prior qualities: %+v", ranked)
+		}
+	})
+
+	t.Run("cold cache write is never double counted", func(t *testing.T) {
+		rows := []Row{{
+			"profile": "api", "model": "m", "kind": "code", "tier": "mid",
+			"outcome": "completed", "in_tok": 20000, "out_tok": 10000, "cache_read": 0, "cache_write": 40000,
+		}}
+		s := loadBanditStats(banditRows(t, rows...))
+		// Warm route pays only base tokens (shrunk toward all-rows mean 30k); cold adds cache_write*1.25 once.
+		warm := Option{Profile: "api", Model: "m", Class: "api", Rank: 1, Lambda: 1, Price: 10, Cold: false}
+		cold := Option{Profile: "api", Model: "m", Class: "api", Rank: 1, Lambda: 1, Price: 10, Cold: true}
+		opts := []Option{warm, cold}
+		scoreOptions(Config{}, opts, task, s)
+		wantWarmCash := 30000.0 * 10 / 1e6                      // $0.30 (cache_write excluded)
+		wantColdCash := (30000.0 + 40000.0*coldWrite) * 10 / 1e6 // $0.80 (cache_write added once)
+		if math.Abs(opts[0].CashCost-wantWarmCash) > 1e-4 {
+			t.Fatalf("warm CashCost = %.6f, want %.6f (cache_write leaked into base tokens)", opts[0].CashCost, wantWarmCash)
+		}
+		if math.Abs(opts[1].CashCost-wantColdCash) > 1e-4 {
+			t.Fatalf("cold CashCost = %.6f, want %.6f", opts[1].CashCost, wantColdCash)
+		}
+	})
+}
+
+func TestLedgerMaintenanceStripsBriefPrunesOldAndCleansOrphans(t *testing.T) {
+	t.Setenv("XDG_STATE_HOME", t.TempDir())
+	t.Setenv("CCMORPH_STATE_DIR", t.TempDir())
+
+	now := nowSec()
+	oldTS := now - 60*86400 // > 8 weeks
+	recentTS := now - 3600
+	ledgerAppend(Row{"id": "old-1", "ts": oldTS, "profile": "gw", "model": "m", "outcome": "completed", "brief": "ancient"})
+	ledgerAppend(Row{"id": "settled-1", "ts": recentTS, "profile": "gw", "model": "m", "outcome": "completed", "brief": "legacy large brief"})
+	ledgerAppend(Row{"id": "open-1", "ts": recentTS, "profile": "gw", "model": "m", "outcome": nil, "brief": "still open"})
+
+	// Settling a row via ledgerUpdate strips its brief immediately.
+	ledgerUpdate("open-1", Row{"outcome": "completed", "finished": now})
+	for _, r := range readRows(ledgerPath()) {
+		if r["id"] == "open-1" {
+			if _, has := r["brief"]; has {
+				t.Fatalf("settling a row must strip brief: %+v", r)
+			}
+		}
+	}
+
+	// Orphan temp file (>10m old) and expired backoff file are removed; active backoff stays.
+	orphan := filepath.Join(routerDir(), ".ledger-orphan")
+	if err := os.WriteFile(orphan, []byte("junk"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	oldTime := time.Now().Add(-30 * time.Minute)
+	_ = os.Chtimes(orphan, oldTime, oldTime)
+	markUnavailable("expired-prof", now-60)
+	markUnavailable("active-prof", now+3600)
+
+	maintainRouterState()
+
+	rows := readRows(ledgerPath())
+	if len(rows) != 2 {
+		t.Fatalf("expected 2 rows after pruning >8w row, got %d: %+v", len(rows), rows)
+	}
+	for _, r := range rows {
+		if r["id"] == "old-1" {
+			t.Fatalf("old row was not pruned: %+v", r)
+		}
+		if _, has := r["brief"]; has {
+			t.Fatalf("settled row still holds brief after maintenance: %+v", r)
+		}
+	}
+	if _, err := os.Stat(orphan); !os.IsNotExist(err) {
+		t.Fatalf("orphan temp file was not removed: %v", err)
+	}
+	if _, err := os.Stat(unavailablePath("expired-prof")); !os.IsNotExist(err) {
+		t.Fatalf("expired backoff file was not removed: %v", err)
+	}
+	if unavailableUntil("active-prof") <= now {
+		t.Fatal("active backoff file was wrongly removed")
+	}
 }

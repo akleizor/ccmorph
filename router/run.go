@@ -47,9 +47,6 @@ type Decision struct {
 	Shortlist []Option `json:"shortlist"`
 	Dropped   []string `json:"dropped"`
 	Notes     []string `json:"notes"`
-	// Shadow is the bandit's pick over every usable model, any tier or family.
-	// It is recorded, never run.
-	Shadow *Shadow `json:"shadow,omitempty"`
 }
 
 // Decide picks where one task runs.
@@ -131,9 +128,6 @@ func Decide(c Config, r Request) (Decision, error) {
 	d.Notes = append(d.Notes, notes...)
 	stats := loadBanditStats(readBanditRows(ledgerPath()))
 	pin := taskPin(c, d.Task, r)
-	pin.CanDownshift = func(model, family string) bool {
-		return stats.canDownshift(c, model, family, d.Task)
-	}
 	labels := labelerWith(c, profiles, decider, classifier, r.Deadline, false)
 	opts, dropped, err := Options(d.Task, profiles, labels, c.Kinds, nowSec(), pin)
 	if err != nil {
@@ -149,18 +143,6 @@ func Decide(c Config, r Request) (Decision, error) {
 	}
 	d.Pick = &d.Shortlist[0]
 	d.Shortlist = d.Shortlist[:min(8, len(d.Shortlist))]
-	pin.AnyTier = true
-	pin.CanDownshift = nil
-	task := d.Task // the caller may change d after a hook stops waiting
-	d.Shadow = shadowWithin(r.Deadline, func() *Shadow {
-		all, _, err := Options(task, profiles, labels, c.Kinds, nowSec(), pin)
-		if err != nil {
-			return nil
-		}
-		all = slices.DeleteFunc(all, r.drops)
-		markCold(r.Home, r.HomeModel, all)
-		return shadowPick(c, all, task, stats, shadowRand())
-	})
 	return d, nil
 }
 
@@ -182,23 +164,6 @@ func taskPin(c Config, t Task, r Request) Pin {
 	return pin
 }
 
-// shadowWithin runs the shadow picker after the real pick is made. A hook's
-// route never waits for it past half of what its budget has left: the
-// reservation that follows needs the rest. Without a deadline it runs inline.
-func shadowWithin(deadline time.Time, pick func() *Shadow) *Shadow {
-	if deadline.IsZero() {
-		return pick()
-	}
-	ch := make(chan *Shadow, 1)
-	go func() { ch <- pick() }()
-	select {
-	case s := <-ch:
-		return s
-	case <-time.After(time.Until(deadline) / 2):
-		return nil
-	}
-}
-
 // accountRefusal is a hard failure the account caused (quota, auth), not the model.
 func accountRefusal(hard string) bool { return hard == "quota" || hard == "auth" }
 
@@ -208,18 +173,31 @@ func newID(prefix string) string {
 	return prefix + "-" + hex.EncodeToString(b)
 }
 
+// maxStoredBrief bounds the brief kept on an open ledger row until it settles
+// (checkResult only inspects clipped text, and settling strips the brief).
+const maxStoredBrief = 2048
+
+func capBrief(s string) string {
+	if len(s) <= maxStoredBrief {
+		return s
+	}
+	// Back up to a valid UTF-8 rune boundary so multibyte text is never split.
+	n := maxStoredBrief
+	for n > 0 && (s[n]&0xc0) == 0x80 {
+		n--
+	}
+	return s[:n]
+}
+
 func reserve(id string, d Decision, brief string, extra Row) {
 	row := Row{"id": id, "ts": nowSec(), "kind": d.Task.Kind, "tier": d.Task.Tier, "tier_source": d.Task.Source,
 		"profile": d.Pick.Profile, "model": d.Pick.Model, "family": d.Pick.Family, "effort": d.Pick.Effort,
-		"brief": brief, "outcome": nil}
+		"brief": capBrief(brief), "outcome": nil}
 	if d.Pick.Pool != "" {
 		row["pool"] = d.Pick.Pool
 	}
 	if d.Task.Lang != "" {
 		row["lang"] = d.Task.Lang
-	}
-	if d.Shadow != nil {
-		row["shadow"] = d.Shadow
 	}
 	for k, v := range extra {
 		row[k] = v
