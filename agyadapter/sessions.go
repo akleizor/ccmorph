@@ -4,11 +4,12 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"os"
-	"path/filepath"
 	"slices"
 	"sync"
 	"time"
 	"unicode"
+
+	"github.com/akleizor/ccmorph/util/paths"
 )
 
 const acpMaxStoredSessions = 64
@@ -291,32 +292,13 @@ func (st *acpSessionStore) saveLocked() {
 	if err != nil {
 		return
 	}
-	dir := filepath.Dir(st.path)
-	if os.MkdirAll(dir, 0o700) != nil {
-		return
-	}
-	tmp, err := os.CreateTemp(dir, ".agy-sessions-*.tmp")
-	if err != nil {
-		return
-	}
-	tmpPath := tmp.Name()
-	if _, err := tmp.Write(data); err != nil {
-		_ = tmp.Close()
-		_ = os.Remove(tmpPath)
-		return
-	}
-	if err := tmp.Chmod(0o600); err != nil {
-		_ = tmp.Close()
-		_ = os.Remove(tmpPath)
-		return
-	}
-	if err := tmp.Close(); err != nil {
-		_ = os.Remove(tmpPath)
-		return
-	}
-	if os.Rename(tmpPath, st.path) != nil {
-		_ = os.Remove(tmpPath)
-	}
+	_ = paths.AtomicWrite(paths.WriteIn{
+		Path:  st.path,
+		Temp:  ".agy-sessions-*.tmp",
+		Data:  data,
+		Mode:  0o600,
+		Mkdir: 0o700,
+	})
 }
 
 func (st *acpSessionStore) upsert(s *acpSession) {
