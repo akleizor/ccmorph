@@ -127,6 +127,11 @@ jobs:
           wait "$p1" || :; wait "$p2" || :
           cat "$d/b.log" "$d/v.log"
           [ "$(cat "$d/b.rc")" = 0 ] && [ "$(cat "$d/v.rc")" = 0 ]
+      - name: no unreachable func (the Makefile's deadcode target, #1351)
+        # The Makefile pins the tool and owns the verdict; CI runs that target,
+        # never a copy of it. The probe reads the build for its GOOS, so
+        # build-core-macos runs the same target on the darwin build.
+        run: make deadcode
 
   build-core-linux:
     name: build-core (ubuntu-24.04)
@@ -225,6 +230,12 @@ jobs:
                       rc = 1
           raise SystemExit(rc)
           PY
+      - name: no unreachable func in the darwin build (deadcode, #1351)
+        # The probe reads the build for its GOOS: files behind darwin build tags
+        # (util/proctable_darwin.go, util/paths/archivectime_darwin.go, the
+        # adapter stop-signal tests) change what is reachable, so go-lint's
+        # ubuntu verdict is not this build's verdict. Same target, same pin.
+        run: make deadcode
       - uses: actions/upload-artifact@v4
         with:
           name: ccmorph-core-macos-latest
