@@ -58,8 +58,10 @@ func Decide(c Config, r Request) (Decision, error) {
 	armLock(r.Deadline)
 	var d Decision
 	decider := c.Decider
+	classifier := c.Classifier
 	if r.NoDecider {
 		decider = nil
+		classifier = nil
 	}
 	if r.Kind != "" && r.Tier != "" {
 		d.Task = Task{Kind: r.Kind, Tier: r.Tier, Source: "given"}
@@ -69,7 +71,7 @@ func Decide(c Config, r Request) (Decision, error) {
 			timeout = min(timeout, time.Until(r.Deadline)/2)
 		}
 		var note string
-		d.Task, note = Classify(r.Prompt, decider, timeout)
+		d.Task, note = classifyTask(r.Prompt, decider, classifier, timeout)
 		if note != "" {
 			d.Notes = append(d.Notes, note)
 		}
@@ -116,7 +118,7 @@ func Decide(c Config, r Request) (Decision, error) {
 	pin.CanDownshift = func(model, family string) bool {
 		return stats.canDownshift(c, model, family, d.Task)
 	}
-	labels := labeler(c, profiles, decider, r.Deadline, false)
+	labels := labelerWith(c, profiles, decider, classifier, r.Deadline, false)
 	opts, dropped, err := Options(d.Task, profiles, labels, c.Kinds, nowSec(), pin)
 	if err != nil {
 		return d, err

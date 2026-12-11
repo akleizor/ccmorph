@@ -44,6 +44,8 @@ type Decider struct {
 	KeyEnv string `json:"key_env,omitempty"`
 }
 
+func (d *Decider) set() bool { return d != nil && d.URL != "" }
+
 type answer struct {
 	Choice string   `json:"choice"`
 	Noul   *float64 `json:"noul"`
@@ -107,19 +109,19 @@ type rule struct {
 }
 
 var kindRules = []rule{
-	{"image_gen", regexp.MustCompile(`(?s)\b(?:generate|create|draw|render|edit)\b.{0,60}\b(?:image|picture|illustration|logo|artwork)\b`)},
+	{"image_gen", regexp.MustCompile(`(?s)\b(?:generate|create|draw|render|edit)\b.{0,60}\b(?:image|picture|illustration|logo|artwork)\b|(?:畫|繪製|生成|製作).{0,20}(?:圖片|插畫|圖示|海報|圖像)`)},
 	{"x", regexp.MustCompile(`\b(twitter|tweets?|x\.com)\b|\bsearch x\b|\bposts? (on|from) x\b`)},
-	{"vision", regexp.MustCompile(`\b(screenshot|image|photo|picture|diagram|pdf|video)\b`)},
-	{"search", regexp.MustCompile(`\b(search|research|look up|find out|latest|news|survey|browse|reddit)\b`)},
-	{"design", regexp.MustCompile(`\b(design|figma|mockup|interface|layout|ui|ux)\b`)},
-	{"mechanical", regexp.MustCompile(`\b(rename|bulk|every file|all files|grep|list|format|move|copy|bump)\b`)},
-	{"code", regexp.MustCompile(`\b(fix|implement|refactor|debug|audit|review|bug|test|function|class|endpoint|code|architecture)\b`)},
-	{"writing", regexp.MustCompile(`\b(write|draft|rewrite|email|blog|readme|report|summari[sz]e|translate)\b`)},
+	{"vision", regexp.MustCompile(`\b(screenshot|image|photo|picture|diagram|pdf|video)\b|截圖|圖片|相片|照片|圖表|影片`)},
+	{"search", regexp.MustCompile(`\b(search|research|look up|find out|latest|news|survey|browse|reddit)\b|搜尋|搜索|調查|查一下|最新消息|新聞`)},
+	{"design", regexp.MustCompile(`\b(design|figma|mockup|interface|layout|ui|ux)\b|介面|版面|排版|設計稿`)},
+	{"mechanical", regexp.MustCompile(`\b(rename|bulk|every file|all files|grep|list|format|move|copy|bump)\b|批量|全部檔案|所有文件|重新命名|格式化`)},
+	{"code", regexp.MustCompile(`\b(fix|implement|refactor|debug|audit|review|bug|test|function|class|endpoint|code|architecture)\b|修復|重構|除錯|測試|程式碼|代碼|架構`)},
+	{"writing", regexp.MustCompile(`\b(write|draft|rewrite|email|blog|readme|report|summari[sz]e|translate)\b|寫一篇|撰寫|改寫|翻譯|總結|摘要|報告|文章|短文`)},
 }
 
 var (
-	hardWords = regexp.MustCompile(`\b(architecture|concurrency|race|security|migration|distributed|optimization|prove|from scratch)\b`)
-	easyWords = regexp.MustCompile(`\b(rename|typo|list|bump|format|one line|small|quick|simple|grep)\b`)
+	hardWords = regexp.MustCompile(`\b(architecture|concurrency|race|security|migration|distributed|optimization|prove|from scratch)\b|架構設計|併發|競態|安全審計|分散式|從零開始`)
+	easyWords = regexp.MustCompile(`\b(rename|typo|list|bump|format|one line|small|quick|simple|grep)\b|錯字|列出|一行|簡單|快速`)
 )
 
 // Heuristic is the keyword fallback when no decider answers.
@@ -175,17 +177,27 @@ var languageWord = regexp.MustCompile(`(?i)^(english|japanese|korean|french|germ
 
 // Classify asks the decider for kind and tier, or falls back to keyword rules with a note.
 func Classify(prompt string, d *Decider, timeout time.Duration) (Task, string) {
-	if d == nil || d.URL == "" {
-		return Heuristic(prompt), ""
+	return classifyTask(prompt, d, nil, timeout)
+}
+
+func classifyTask(prompt string, d *Decider, cls *ClassifierConfig, timeout time.Duration) (Task, string) {
+	if d.set() {
+		a, err := d.ask(map[string]any{"task": clipped(prompt)}, map[string]any{
+			"kind": choice("What kind of work is this task mainly?", kindCriteria),
+			"tier": choice("Which model tier does this task need?", tierCriteria),
+		}, timeout)
+		if err == nil && slices.Contains(Kinds, a["kind"].Choice) && Efforts[a["tier"].Choice] != "" {
+			return Task{Kind: a["kind"].Choice, Tier: a["tier"].Choice, Source: "decider"}, ""
+		}
+		return Heuristic(prompt), "decider unavailable; used keyword rules"
 	}
-	a, err := d.ask(map[string]any{"task": clipped(prompt)}, map[string]any{
-		"kind": choice("What kind of work is this task mainly?", kindCriteria),
-		"tier": choice("Which model tier does this task need?", tierCriteria),
-	}, timeout)
-	if err == nil && slices.Contains(Kinds, a["kind"].Choice) && Efforts[a["tier"].Choice] != "" {
-		return Task{Kind: a["kind"].Choice, Tier: a["tier"].Choice, Source: "decider"}, ""
+	if cls.set() {
+		if t, err := classifyWithProfile(cls, prompt, timeout); err == nil {
+			return t, ""
+		}
+		return Heuristic(prompt), "classifier unavailable; used keyword rules"
 	}
-	return Heuristic(prompt), "decider unavailable; used keyword rules"
+	return Heuristic(prompt), ""
 }
 
 var (
@@ -258,10 +270,11 @@ func HeuristicLabel(model string) Label {
 	return Label{Family: family, Tier: tier}
 }
 
-// labelModel labels an unseen served ID once and caches it: the decider when the
-// ID names no tier, the ID's own words otherwise. readOnly stops before both the
-// decider and the cache write, so a status preview has no side effect (#1212).
-func labelModel(model string, d *Decider, timeout time.Duration, readOnly bool) Label {
+// labelModel labels an unseen served ID once and caches it: the decider (or
+// built-in profile classifier) when the ID names no tier, the ID's own words
+// otherwise. readOnly stops before both network calls and the cache write, so a
+// status preview has no side effect (#1212).
+func labelModel(model string, d *Decider, cls *ClassifierConfig, timeout time.Duration, readOnly bool) Label {
 	sum := sha256.Sum256([]byte(model))
 	path := filepath.Join(routerDir(), "labels", hex.EncodeToString(sum[:])+".json")
 	var hit Label
@@ -272,17 +285,24 @@ func labelModel(model string, d *Decider, timeout time.Duration, readOnly bool) 
 	if readOnly {
 		return l
 	}
-	if d != nil && d.URL != "" && !namedTier(model) && timeout > 0 {
-		criteria := map[string]string{l.Family: l.Family}
-		for _, f := range append(knownFamilies, "gemini-flash") {
-			criteria[f] = f
-		}
-		a, err := d.ask(map[string]any{"model": model}, map[string]any{
-			"family": choice("Which model family does this served ID belong to?", criteria),
-			"tier":   choice("Which tier is this model within its family?", tierCriteria),
-		}, timeout)
-		if err == nil && criteria[a["family"].Choice] != "" && Efforts[a["tier"].Choice] != "" {
-			l = Label{Family: a["family"].Choice, Tier: a["tier"].Choice}
+	if !namedTier(model) && timeout > 0 {
+		switch {
+		case d.set():
+			criteria := map[string]string{l.Family: l.Family}
+			for _, f := range append(knownFamilies, "gemini-flash") {
+				criteria[f] = f
+			}
+			a, err := d.ask(map[string]any{"model": model}, map[string]any{
+				"family": choice("Which model family does this served ID belong to?", criteria),
+				"tier":   choice("Which tier is this model within its family?", tierCriteria),
+			}, timeout)
+			if err == nil && criteria[a["family"].Choice] != "" && Efforts[a["tier"].Choice] != "" {
+				l = Label{Family: a["family"].Choice, Tier: a["tier"].Choice}
+			}
+		case cls.set():
+			if got, err := labelWithProfile(cls, model, timeout); err == nil {
+				l = got
+			}
 		}
 	}
 	_ = writeJSON(path, l)

@@ -287,6 +287,10 @@ func blendedPrices(models []string) map[string]float64 {
 // readOnly labels a screen's preview, not a route: a cache miss takes the ID's
 // own words, so status never asks the decider or writes the cache (#1212).
 func labeler(c Config, profiles []Profile, d *Decider, deadline time.Time, readOnly bool) func(string, string) (Label, bool) {
+	return labelerWith(c, profiles, d, c.Classifier, deadline, readOnly)
+}
+
+func labelerWith(c Config, profiles []Profile, d *Decider, cls *ClassifierConfig, deadline time.Time, readOnly bool) func(string, string) (Label, bool) {
 	labels := map[string]Label{}
 	var models []string
 	for _, p := range profiles {
@@ -306,7 +310,7 @@ func labeler(c Config, profiles []Profile, d *Decider, deadline time.Time, readO
 			if deadline.IsZero() {
 				left = 3 * time.Second
 			}
-			labels[m] = labelModel(m, d, min(left, 3*time.Second), readOnly)
+			labels[m] = labelModel(m, d, cls, min(left, 3*time.Second), readOnly)
 		}
 	}
 	prices := blendedPrices(models)

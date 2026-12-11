@@ -33,6 +33,15 @@ func helpAsked(words []string) bool {
 	return slices.Contains(words, "-h") || slices.Contains(words, "--help")
 }
 
+// routerSubHelp maps router subcommands with their own help pages. Kept out of
+// dispatch's switch cases because TestDispatchAnswersExactlyTheListedVerbs
+// inspects dispatch's AST for top-level CLI verbs.
+var routerSubHelp = map[string]string{
+	"dispatch": router.TaskHelp,
+	"set":      router.SetHelp,
+	"setup":    router.SetupHelp,
+}
+
 // verbArity is the most words each public command takes after the verb itself.
 // One more is refused before anything runs. run and probe are handled apart:
 // run's words after the profile are Claude Code's, and probe's are parsed by
@@ -156,9 +165,11 @@ func (l *launcher) dispatch(args []string) int {
 			own = rest[:i]
 		}
 		if helpAsked(own) {
-			if len(rest) > 0 && rest[0] == "dispatch" {
-				fmt.Print(router.TaskHelp)
-				return 0
+			if len(rest) > 0 {
+				if page, ok := routerSubHelp[rest[0]]; ok {
+					fmt.Print(page)
+					return 0
+				}
 			}
 			return l.usage("router")
 		}
@@ -971,7 +982,11 @@ func (l *launcher) usageAt(topic string, width int) int {
 		l.err("unknown help topic '" + topic + "'. Run: ccmorph help all")
 		return 2
 	}
-	fmt.Println("Usage: " + usageLine(topic))
+	if u := usageLine(topic); width > 0 && len("Usage: "+u) > width {
+		fmt.Println("Usage:\n  " + u)
+	} else {
+		fmt.Println("Usage: " + u)
+	}
 	fmt.Println()
 	body := t[1]
 	if topic == "add" {
@@ -1115,13 +1130,17 @@ Omit the profile to list every profile.`},
 	// appears anywhere in this entry, so the path line visibly ends at
 	// router.json here exactly as it does on the page (GH-730).
 	"router": {router.Usage, "Route subagent work across your profiles. Off by default.\n" +
-		"on and off take effect for sessions started afterwards. With the router on,\n" +
-		"each session gets a delegate tool and Agent hooks: lowest expected cost per\n" +
-		"passed task, using expiring subscriptions behind pace and free gateways\n" +
+		"setup walks through profile classes, optional classifier, and turns routing\n" +
+		"on. on and off take effect for sessions started afterwards. With the router\n" +
+		"on, each session gets a delegate tool and Agent hooks: lowest expected cost\n" +
+		"per passed task, using expiring subscriptions behind pace and free gateways\n" +
 		"before paid keys while demoting unreliable models and preserving warm cache.\n" +
 		"status lists each profile's class and pace, and a legend under the table\n" +
-		"defines both. enable <profile> and disable <profile> turn routing on or off\n" +
-		"for one profile. dispatch \"<task>\" runs a task where the router picks; with\n" +
+		"defines both. set <profile> --class free|subscription|budget|api|auto sets\n" +
+		"a profile's class, and set --classifier <profile>[:<model>]|off picks a\n" +
+		"built-in LLM task classifier (see ccmorph router set --help).\n" +
+		"enable <profile> and disable <profile> turn routing on or off for one\n" +
+		"profile. dispatch \"<task>\" runs a task where the router picks; with\n" +
 		"--dry-run it only shows that pick: it runs no worker and reserves no\n" +
 		"route. report checks the last day's routes, shows each one's verdict,\n" +
 		"and lists the route ids accept takes. accept ID pass|fail records\n" +

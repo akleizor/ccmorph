@@ -18,7 +18,7 @@ import (
 	"github.com/akleizor/ccmorph/util"
 )
 
-const Usage = "ccmorph router [on|off|enable|disable|status|dispatch|accept|report]"
+const Usage = "ccmorph router [setup|on|off|set|enable|disable|status|dispatch|accept|report]"
 
 // stdinIsTerminal reports whether the brief's reader is a person's terminal.
 // A variable so a test can pin the terminal's answer without owning one.
@@ -80,6 +80,10 @@ func Main(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 		verb, args = args[0], args[1:]
 	}
 	switch verb {
+	case "setup":
+		return routerSetup(args, stdin, stdout, stderr)
+	case "set":
+		return routerSet(args, stdout, stderr)
 	case "on", "off":
 		if len(args) > 0 {
 			return refuse(stderr, args[0])

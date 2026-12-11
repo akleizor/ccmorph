@@ -867,6 +867,84 @@ refusal or server error also carries `gateway_probe_error` with the HTTP `status
 `balance` are on every row: empty strings for missing `plan`, `error` or `balance`, and
 `null` for missing `spend`.
 
+## Subagent router
+
+The subagent router (`ccmorph router`) is opt-in and off by default. When enabled,
+new `ccmorph run` sessions automatically route Claude Code `Agent` subagent calls
+whose `model` is left unset across your configured profiles — keeping subagents
+native inside Claude Code and leaving explicit `--model` or pinned agent calls
+untouched.
+
+### Prerequisites
+
+Add at least two profiles first (for example, a Claude subscription plus a free
+gateway or a cheap API-key provider):
+
+```sh
+ccmorph add main       # e.g. Claude subscription
+ccmorph add freegw     # e.g. free or internal gateway (API key + custom endpoint)
+ccmorph add deepseek   # e.g. low-cost API key
+```
+
+### Quick setup
+
+Run the interactive setup wizard:
+
+```sh
+ccmorph router setup
+```
+
+`setup` walks through three steps:
+
+1. **Profile classes & roles.** Confirm each profile's class (`subscription`,
+   `free`, `budget`, or `api`), mark your interactive profile `reserved` so
+   subagents never consume its quota, or disable profiles you want kept out of
+   routing. Custom-endpoint gateways default to `api`; type `free` during setup
+   if a gateway costs you nothing.
+2. **Task classifier (optional).** Pick any API-key profile (for example a fast
+   Haiku or Flash endpoint) to classify task kind/tier and label unknown model
+   IDs over the standard Anthropic Messages API. Choose `0` to stay offline
+   with built-in keyword rules at zero cost.
+3. **Enable & verify.** Writes `~/.config/ccmorph/router.json`, turns routing
+   on for future sessions, and prints `ccmorph router status`.
+
+### Non-interactive setup
+
+Every setting is scriptable without editing `router.json` by hand:
+
+```sh
+ccmorph router set freegw --class free
+ccmorph router set main --reserved
+ccmorph router set --classifier deepseek:deepseek-chat   # or "off" for keyword rules
+ccmorph router disable backup
+ccmorph router on
+```
+
+To revert a profile's class override back to its `.conf` default, pass
+`--class auto`. To unreserve a profile, pass `--no-reserved`.
+
+### Checking and tuning
+
+```sh
+ccmorph router status
+ccmorph router dispatch --dry-run --explain "fix the bug in auth handler"
+ccmorph router report
+ccmorph router accept <route-id> pass --by "tests passed"
+```
+
+- `status` shows every profile's class, quota pace (positive slack = behind
+  pace, negative = ahead of pace), and a read-only preview pick.
+- `dispatch --dry-run --explain` shows the classified kind/tier, shortlisted
+  candidates, and why other models were skipped, without running a worker.
+- `report` summarizes recent routes, pass/error rates, and route IDs for
+  `router accept`.
+- Turn routing off anytime with `ccmorph router off`, or toggle one profile
+  with `ccmorph router enable <profile>` / `ccmorph router disable <profile>`.
+
+All router configuration lives in `~/.config/ccmorph/router.json` (mode `0600`).
+Advanced users running a custom typed-decision HTTP service can set `"decider"`
+in `router.json`; when present, `"decider"` takes precedence over `"classifier"`.
+
 ## What is isolated, and what is shared
 
 Each profile gets its own `CLAUDE_CONFIG_DIR` under
