@@ -440,8 +440,8 @@ func moveFlatRows() {
 	}
 	archiveNames := map[string]map[string]bool{}
 	for _, e := range entries {
-		if e.IsDir() || !strings.HasSuffix(e.Name(), ".json") {
-			continue // a day folder, or the atomic writer's in-flight tmp
+		if e.IsDir() || !paths.IsReceiptName(e.Name()) {
+			continue // a day folder, AppleDouble sidecar, or the atomic writer's in-flight tmp
 		}
 		info, err := e.Info()
 		if err != nil {
@@ -520,7 +520,7 @@ func flatRowFiles(base string) []string {
 	entries, _ := os.ReadDir(base)
 	var out []string
 	for _, e := range entries {
-		if !e.IsDir() && strings.HasSuffix(e.Name(), ".json") {
+		if !e.IsDir() && paths.IsReceiptName(e.Name()) {
 			out = append(out, filepath.Join(base, e.Name()))
 		}
 	}

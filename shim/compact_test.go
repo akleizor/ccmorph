@@ -885,3 +885,80 @@ func TestReadUsageFolderReadsNoMoreThanItsBudget(t *testing.T) {
 		t.Fatalf("the zero budget must read every receipt: %v %v", rows, err)
 	}
 }
+
+func TestCompactUsageIgnoresAndSweepsAppleDoubleSidecars(t *testing.T) {
+	base := stateHome(t)
+	seedCompactRow(t, base, "2026-11-14", "a.json", `{"response_id":"a","turn_id":"t","usage":{"cost":1}}`, 10)
+	// Real macOS AppleDouble header (0x00 0x05 0x16 0x07) alongside the receipt and an orphan.
+	appleDouble := "\x00\x05\x16\x07\x00\x02\x00\x00Mac OS X        "
+	seedCompactRow(t, base, "2026-11-14", "._a.json", appleDouble, 10)
+	seedCompactRow(t, base, "2026-11-14", "._orphan.json", appleDouble, 10)
+	// A second day holds a real AppleDouble sidecar, a non-AppleDouble dotfile,
+	// and a non-receipt file so rmdir hits ENOTEMPTY on every OS (macOS APFS
+	// rmdir removes directories containing only ._* entries). SweepAppleDouble
+	// must delete only the real AppleDouble file and leave the others intact.
+	seedCompactRow(t, base, "2026-11-15", "b.json", `{"response_id":"b","turn_id":"t","usage":{"cost":2}}`, 20)
+	seedCompactRow(t, base, "2026-11-15", "._b.json", appleDouble, 20)
+	seedCompactRow(t, base, "2026-11-15", "._custom.json", `not-appledouble`, 20)
+	seedCompactRow(t, base, "2026-11-15", "keep.txt", `user-note`, 20)
+
+	n, err := CompactUsage(base, compactNow, 0)
+	if err != nil || n != 2 {
+		t.Fatalf("CompactUsage: n=%d err=%v", n, err)
+	}
+	rows, err := paths.ReadUsageArchive(filepath.Join(base, "2026-11-14.jsonl"))
+	if err != nil || len(rows) != 1 || rows[0].Name != "a.json" {
+		t.Fatalf("2026-11-14 archive polluted: %#v %v", rows, err)
+	}
+	if _, err := os.Stat(filepath.Join(base, "2026-11-14")); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("2026-11-14 folder not removed after sweeping AppleDouble: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(base, "2026-11-15", "._b.json")); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("real AppleDouble sidecar should be swept: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(base, "2026-11-15", "._custom.json")); err != nil {
+		t.Fatalf("non-AppleDouble dotfile should be preserved: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(base, "2026-11-15", "keep.txt")); err != nil {
+		t.Fatalf("non-receipt file should be preserved: %v", err)
+	}
+}
+
+func TestHasUncompactedClosedDaysAndCompactLock(t *testing.T) {
+	base := stateHome(t)
+	seedCompactRow(t, base, "2026-11-17", "open.json", `{"response_id":"o","turn_id":"t"}`, 10)
+	if HasUncompactedClosedDays(base, compactNow) {
+		t.Fatal("open day reported as uncompacted closed day")
+	}
+	seedCompactRow(t, base, "2026-11-14", "closed.json", `{"response_id":"c","turn_id":"t"}`, 10)
+	if !HasUncompactedClosedDays(base, compactNow) {
+		t.Fatal("closed day not detected")
+	}
+	if compactBusyOrRecent(base) {
+		t.Fatal("unlocked store reported busy")
+	}
+	// Holding .compact.lock prevents a second UsageCompactMain from running.
+	lock, busy := tryCompactLock(base)
+	if busy || lock == nil {
+		t.Fatalf("initial lock failed: lock=%v busy=%v", lock, busy)
+	}
+	if !compactBusyOrRecent(base) {
+		t.Fatal("locked store not reported busy")
+	}
+	var out, errOut bytes.Buffer
+	if code := UsageCompactMain(nil, &out, &errOut); code != 0 || !strings.Contains(out.String(), "compacted 0") {
+		t.Fatalf("concurrent UsageCompactMain: code=%d out=%q err=%q", code, out.String(), errOut.String())
+	}
+	_ = lock.Close()
+	// Fresh mtime on .compact.lock suppresses immediate respawn; aging it clears the cooldown.
+	if !compactBusyOrRecent(base) {
+		t.Fatal("recent .compact.lock should trigger cooldown")
+	}
+	old := time.Now().Add(-compactSpawnCooldown - time.Minute)
+	if err := os.Chtimes(filepath.Join(base, ".compact.lock"), old, old); err != nil {
+		t.Fatal(err)
+	}
+	if compactBusyOrRecent(base) {
+		t.Fatal("expired .compact.lock should not block spawn")
+	}
+}

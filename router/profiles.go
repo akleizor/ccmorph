@@ -261,6 +261,7 @@ func runBackgroundRefresh() int {
 	reg := loadPoolRegistry()
 	_, _, _ = readQuotaFor(c, reg, profileNames(), true, false, false)
 	maintainRouterState()
+	shim.SpawnUsageCompact(filepath.Join(paths.StateDir(), "usage"), time.Now())
 	return 0
 }
 

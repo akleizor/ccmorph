@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"sort"
 	"strings"
@@ -82,7 +83,9 @@ func CompactUsage(base string, now time.Time, limit int) (int, error) {
 }
 
 // CompactUsageWithin is CompactUsage held to budget: a day over the budget's
-// size is passed over, and no step starts after its deadline.
+// size is passed over, and no step starts after its deadline. The exclusive
+// .move.lock is acquired and released per closed day so foreground quota reads
+// are never locked out across a multi-day backlog.
 func CompactUsageWithin(base string, now time.Time, limit int, budget CompactBudget) (int, error) {
 	if limit < 0 {
 		return 0, errors.New("usage compaction limit must be nonnegative")
@@ -92,11 +95,6 @@ func CompactUsageWithin(base string, now time.Time, limit int, budget CompactBud
 	} else if err != nil {
 		return 0, err
 	}
-	lock, ok := moveLock(base)
-	if !ok {
-		return 0, nil
-	}
-	defer lock.Close()
 	entries, err := os.ReadDir(base)
 	if err != nil {
 		return 0, err
@@ -111,7 +109,12 @@ func CompactUsageWithin(base string, now time.Time, limit int, budget CompactBud
 		if budget.spent() {
 			break
 		}
+		lock, ok := moveLock(base)
+		if !ok {
+			break
+		}
 		changed, err := compactDay(filepath.Join(base, entry.Name()), budget)
+		_ = lock.Close()
 		if err != nil {
 			// One day this pass cannot rebuild is named and passed over: the
 			// oldest-first walk may never let a damaged day wedge every newer
@@ -129,6 +132,73 @@ func CompactUsageWithin(base string, now time.Time, limit int, budget CompactBud
 		}
 	}
 	return count, errors.Join(failed...)
+}
+
+// HasUncompactedClosedDays reports whether base holds any closed day folder
+// still awaiting compaction into its .jsonl archive.
+func HasUncompactedClosedDays(base string, now time.Time) bool {
+	entries, err := os.ReadDir(base)
+	if err != nil {
+		return false
+	}
+	before := paths.UsageOpenFrom(now)
+	for _, entry := range entries {
+		if entry.IsDir() && paths.IsDayName(entry.Name()) && entry.Name() < before {
+			return true
+		}
+	}
+	return false
+}
+
+const compactSpawnCooldown = 5 * time.Minute
+
+// tryCompactLock acquires a non-blocking exclusive lock on .compact.lock so at
+// most one usage-compact process drains base at a time even while
+// CompactUsageWithin releases .move.lock between days. Returns busy=true only
+// when another holder currently owns the lock.
+func tryCompactLock(base string) (lock *os.File, busy bool) {
+	f, err := os.OpenFile(filepath.Join(base, ".compact.lock"), os.O_CREATE|os.O_RDWR, 0o600)
+	if err != nil {
+		return nil, false
+	}
+	if err := syscall.Flock(int(f.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); err != nil {
+		_ = f.Close()
+		return nil, true
+	}
+	return f, false
+}
+
+// compactBusyOrRecent reports whether a background usage-compact already holds
+// .compact.lock or finished within compactSpawnCooldown (preventing spawn loops
+// when a closed day holds an uncompactable receipt or non-receipt file).
+func compactBusyOrRecent(base string) bool {
+	f, err := os.OpenFile(filepath.Join(base, ".compact.lock"), os.O_RDWR, 0o600)
+	if err != nil {
+		return false
+	}
+	defer f.Close()
+	if err := syscall.Flock(int(f.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); err != nil {
+		return true
+	}
+	_ = syscall.Flock(int(f.Fd()), syscall.LOCK_UN)
+	info, err := f.Stat()
+	if err != nil {
+		return false
+	}
+	age := time.Since(info.ModTime())
+	return age >= 0 && age < compactSpawnCooldown
+}
+
+// SpawnUsageCompact launches at most one detached `ccmorph-core usage-compact`
+// subprocess when uncompacted closed day folders exist under base and no
+// compactor is currently running or recently finished.
+func SpawnUsageCompact(base string, now time.Time) {
+	if !HasUncompactedClosedDays(base, now) || !paths.Exists(paths.Core()) || compactBusyOrRecent(base) {
+		return
+	}
+	cmd := exec.Command(paths.Core(), "usage-compact")
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setsid: true}
+	_ = cmd.Start()
 }
 
 // UsageCompactMain is ccmorph-core usage-compact, with no arguments.
@@ -163,7 +233,22 @@ func UsageCompactMain(args []string, stdout, stderr io.Writer) int {
 		fmt.Fprintln(stderr, "usage: ccmorph-core usage-compact")
 		return 2
 	}
-	n, err := CompactUsage(usageBase(), time.Now(), 0)
+	base := usageBase()
+	if _, err := os.Stat(base); err == nil {
+		lock, busy := tryCompactLock(base)
+		if busy {
+			fmt.Fprintln(stdout, "compacted 0 usage day(s)")
+			return 0
+		}
+		if lock != nil {
+			defer func() {
+				now := time.Now()
+				_ = os.Chtimes(lock.Name(), now, now)
+				_ = lock.Close()
+			}()
+		}
+	}
+	n, err := CompactUsage(base, time.Now(), 0)
 	fmt.Fprintf(stdout, "compacted %d usage day(s)\n", n)
 	if err != nil {
 		// One line per day passed over, each naming its day (#654).
@@ -205,6 +290,7 @@ func compactDay(dir string, budget CompactBudget) (changed bool, err error) {
 		}
 	}
 	if len(folder) == 0 {
+		removeDayDir(dir)
 		return false, nil
 	}
 	rows, dropped, multiline := mergeDayRows(dir, archived, folder)
@@ -307,10 +393,22 @@ func compactDay(dir string, budget CompactBudget) (changed bool, err error) {
 	if err := syncUsageDir(dir); err != nil {
 		return true, err
 	}
-	if err := os.Remove(dir); err != nil && !errors.Is(err, syscall.ENOTEMPTY) && !errors.Is(err, syscall.EEXIST) {
+	if err := removeDayDir(dir); err != nil {
 		return true, err
 	}
 	return publish || unlinked > 0, syncUsageDir(filepath.Dir(dir))
+}
+
+func removeDayDir(dir string) error {
+	err := os.Remove(dir)
+	if errors.Is(err, syscall.ENOTEMPTY) || errors.Is(err, syscall.EEXIST) {
+		paths.SweepAppleDouble(dir)
+		err = os.Remove(dir)
+	}
+	if errors.Is(err, syscall.ENOTEMPTY) || errors.Is(err, syscall.EEXIST) {
+		return nil
+	}
+	return err
 }
 
 // mergeDayRows folds a day's folder rows into its archived rows exactly as
@@ -480,7 +578,7 @@ func readUsageFolder(dir string, budget CompactBudget) ([]paths.UsageArchiveRow,
 	var rows []paths.UsageArchiveRow
 	var total int64
 	for _, entry := range entries {
-		if entry.IsDir() || !strings.HasSuffix(entry.Name(), ".json") {
+		if entry.IsDir() || !paths.IsReceiptName(entry.Name()) {
 			continue
 		}
 		if budget.spent() {
