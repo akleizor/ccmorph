@@ -40,7 +40,18 @@ case "${words[2]}" in
     if (( CURRENT == 3 )); then
       compadd -- setup on off set status dispatch report; return
     elif (( CURRENT == 4 )) && [[ "${words[3]}" == (on|off|set) ]]; then
-      compadd -- "${profiles[@]}"; return
+      local pools_file="${XDG_STATE_HOME:-$HOME/.local/state}/ccmorph/router/pools.json"
+      local -a rprofiles=("${profiles[@]}")
+      if [[ -r "$pools_file" ]]; then
+        local line
+        while IFS= read -r line; do
+          if [[ "$line" == '  "'*:*'": {' ]]; then
+            line="${line#  \"}"
+            rprofiles+=("${line%\": \{}")
+          fi
+        done < "$pools_file"
+      fi
+      compadd -- "${rprofiles[@]}"; return
     fi
     ;;
 esac

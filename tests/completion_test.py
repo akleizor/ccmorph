@@ -104,3 +104,13 @@ def test_compinit_binds_the_function_to_the_ccmorph_command(home):
         env=home, capture_output=True, text=True, timeout=HANG_TIMEOUT)
     assert proc.returncode == 0, proc.stderr
     assert proc.stdout.strip() == "_ccmorph"
+
+
+def test_router_completion_includes_registered_split_pools(home, tmp_path):
+    pools_dir = tmp_path / ".local/state/ccmorph/router"
+    pools_dir.mkdir(parents=True)
+    (pools_dir / "pools.json").write_text(
+        '{\n  "agy:claude": {\n    "conf": "agy"\n  },\n  "agy:gemini": {\n    "conf": "agy"\n  }\n}\n'
+    )
+    for sub in ("on", "off", "set"):
+        assert offered(home, f"ccmorph router {sub} ") == sorted([*PROFILES, "agy:claude", "agy:gemini"])

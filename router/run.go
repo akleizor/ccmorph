@@ -17,6 +17,7 @@ import (
 	"time"
 
 	"github.com/akleizor/ccmorph/shim"
+	"github.com/akleizor/ccmorph/util/modelid"
 )
 
 const abortedAnswer = "Error: aborted"
@@ -104,10 +105,20 @@ func Decide(c Config, r Request) (Decision, error) {
 		if effort == "" {
 			effort = Efforts[d.Task.Tier]
 		}
-		conf, _, isPool := splitPoolName(r.Profile)
+		conf, slug, isPool := splitPoolName(r.Profile)
 		pool := ""
 		if isPool {
 			pool = r.Profile
+			// Validate that the named model belongs to this pool when the pool's
+			// model list is known in pools.json.
+			trimmed := modelid.TrimWindowMarker(r.Model)
+			for _, rec := range knownPoolsFor(c, conf) {
+				if rec.Slug == slug && len(rec.Models) > 0 && !slices.Contains(rec.Models, trimmed) {
+					return d, fmt.Errorf("model %q does not belong to pool %q", r.Model, r.Profile)
+				}
+			}
+		} else if resolved := resolvePoolForModel(conf, r.Model); resolved != "" {
+			pool = resolved
 		}
 		d.Pick = &Option{Profile: conf, Pool: pool, Model: r.Model, Effort: effort}
 		d.Shortlist = []Option{*d.Pick}
@@ -589,7 +600,7 @@ func completeWithUsage(c Config, id, text, hard string, usage turnUsage) string 
 		ledgerUpdate(id, dst)
 	}
 	now := nowSec()
-	pool, _ := row["pool"].(string)
+	pool := rowPoolFrom(loadPoolRegistry(), row)
 	var matched *Profile
 	if accountRefusal(hard) {
 		ps, _ := Profiles(c, false, true, []string{profile})
@@ -603,7 +614,9 @@ func completeWithUsage(c Config, id, text, hard string, usage turnUsage) string 
 				break
 			}
 		}
-		if matched == nil && len(ps) == 1 {
+		// Never fall back to pausing the base conf when split pools exist and
+		// this model did not match any known pool.
+		if matched == nil && len(ps) == 1 && (ps[0].Conf == "" || ps[0].Conf == ps[0].Name) {
 			matched = &ps[0]
 		}
 	}
@@ -624,18 +637,15 @@ func completeWithUsage(c Config, id, text, hard string, usage turnUsage) string 
 		return fmt.Sprintf("router: %s/%s backed off after %s; retry the same brief at the same tier.", profile, model, hard)
 	}
 	if hard != "" {
-		until := now + windowLength["5h"]
-		tightest := math.Inf(1)
-		for _, w := range matched.Windows {
-			if pace := 1 - (w.ResetsAt-now)/w.Length - w.Used; w.ResetsAt > now && pace < tightest {
-				tightest, until = pace, w.ResetsAt
-			}
+		until, phrase := quotaResetUntil(*matched, model, now), "unavailable until reset"
+		if hard == "auth" {
+			until, phrase = now+modelBackoff, "backed off"
 		}
 		// Pause only the pool that refused (e.g. "agy:claude"), leaving any
 		// sibling pool on the same provider ("agy:gemini") available.
 		markUnavailable(matched.Name, until)
 		settle(Row{"outcome": hard, "finished": now})
-		return fmt.Sprintf("router: %s unavailable until reset after %s; retry the same brief at the same tier on the next profile.", matched.Name, hard)
+		return fmt.Sprintf("router: %s %s after %s; retry the same brief at the same tier on the next profile.", matched.Name, phrase, hard)
 	}
 	verdict := ""
 	if c.Decider != nil {
