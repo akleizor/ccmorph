@@ -549,7 +549,12 @@ dial is a separate product: it starts a local CONNECT proxy, and the caller runs
 ccmorph's whole duty is to pass that ambient value through **unchanged** —
 `HTTPS_PROXY`, `https_proxy` and `NO_PROXY` reach the Claude child, the adapter,
 `ccmorph-core adapter`'s cliproxyapi, model listing, and `ccmorph-core context-probe`
-exactly as exported. `HTTPS_PROXY` is deliberately absent from
+exactly as exported — and never re-spelled from the settings side: Claude Code's
+`settings.json` `env` overrides process env, so the projection drops every
+launch-owned proxy variable (`profile.ProxyEnv`: the URLs, the `NO_PROXY`/`no_proxy`
+exemptions, and the edge/agent-proxy `NODE_EXTRA_CA_CERTS`) rather than let a
+profile's spelling override what the launch exported (#1401, #1403).
+`HTTPS_PROXY` is deliberately absent from
 `ProfileEnv`, so [the launch sweep](#the-env-lists-and-the-sweep)
 never clears it. Nothing sets or blanks it for the adapter, the bridge or a
 probe. The one launch that sets it is a native session with the router on: it
