@@ -17,7 +17,9 @@ func TestTheRouteHopCarriesModelTrafficOnly(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Setenv("HTTPS_PROXY", "http://127.0.0.1:18444")
+	t.Setenv("https_proxy", "")
 	t.Setenv("NO_PROXY", "localhost,127.0.0.1")
+	t.Setenv("no_proxy", "")
 
 	for _, c := range []struct {
 		name string
@@ -54,8 +56,11 @@ func TestTheControlPlaneLeavesTheRouteWithNoEgress(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Setenv("HTTPS_PROXY", "")
+	t.Setenv("https_proxy", "")
 	t.Setenv("HTTP_PROXY", "")
+	t.Setenv("http_proxy", "")
 	t.Setenv("NO_PROXY", "")
+	t.Setenv("no_proxy", "")
 
 	u, err := url.Parse("https://api.anthropic.com/v1/code/agent-proxy/standalone")
 	if err != nil {
