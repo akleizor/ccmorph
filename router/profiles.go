@@ -344,6 +344,9 @@ func readQuotaFor(c Config, reg map[string]PoolRecord, names []string, refresh, 
 						existing[e.Profile] = prev
 						continue
 					}
+					if !c.Profiles[e.Profile].Disabled {
+						attachLocalBudgetSpend(&e)
+					}
 					if e.ReadAt == nil || *e.ReadAt <= 0 {
 						ts := sweepUnix
 						e.ReadAt = &ts
@@ -370,6 +373,43 @@ func readQuotaFor(c Config, reg map[string]PoolRecord, names []string, refresh, 
 		}
 	}
 	return existing, readAts, reg
+}
+
+// monthSpendUSD reads a profile's local calendar-month spend from the usage
+// receipt store. Replaced in tests so cachedOnly and disabled paths prove they
+// never walk the receipt tree.
+var monthSpendUSD = quota.MonthSpendUSD
+
+func parseMonthlyBudget(raw string) (float64, bool) {
+	v, err := strconv.ParseFloat(strings.TrimSpace(raw), 64)
+	if err != nil || !(v > 0) || math.IsNaN(v) || math.IsInf(v, 0) {
+		return 0, false
+	}
+	return v, true
+}
+
+// attachLocalBudgetSpend populates e.Spend from the local usage store during a
+// live sweep when the profile declares monthly_budget_usd and quota.Main left
+// Spend unset (e.g. a native token/sub profile). Caching it in quota.json lets
+// cachedOnly reads (status, report, hooks) enforce the cap without scanning the
+// usage tree synchronously.
+func attachLocalBudgetSpend(e *quota.Entry) {
+	if e.Spend != nil {
+		return
+	}
+	s, err := readServed(e.Profile)
+	if err != nil {
+		return
+	}
+	lim, ok := parseMonthlyBudget(s.fields["monthly_budget_usd"])
+	if !ok {
+		return
+	}
+	spent, err := monthSpendUSD(e.Profile)
+	if err != nil || !(spent > 0) {
+		return
+	}
+	e.Spend = &quota.Spend{MonthUSD: spent, BudgetUSD: &lim}
 }
 
 var windowLength = map[string]float64{"5h": 5 * 3600, "7d": 7 * 86400}
@@ -720,11 +760,14 @@ func Profiles(c Config, refresh, cachedOnly bool, only []string) ([]Profile, []s
 				}
 			}
 		}
-		// Any profile declaring monthly_budget_usd (including native token/sub
-		// profiles whose quota reading carries no Spend block) gets a local
-		// calendar-month budget window so Options() drops it once spent.
-		if rawBudget := strings.TrimSpace(s.fields["monthly_budget_usd"]); rawBudget != "" {
-			if lim, berr := strconv.ParseFloat(rawBudget, 64); berr == nil && lim > 0 && !math.IsNaN(lim) && !math.IsInf(lim, 0) {
+		// Any enabled profile declaring monthly_budget_usd (including native
+		// token/sub profiles whose quota reading carries no Spend block) gets a
+		// local calendar-month budget window during live sweeps so Options()
+		// drops it once spent. Skip on cachedOnly (status, report, hooks) and
+		// disabled profiles: monthSpendUSD walks the usage receipt tree and
+		// must never block cached reads or PreToolUse hooks.
+		if !cachedOnly && p.Enabled {
+			if lim, ok := parseMonthlyBudget(s.fields["monthly_budget_usd"]); ok {
 				hasMonth := false
 				for _, w := range p.Windows {
 					if w.Name == "month" {
@@ -733,7 +776,7 @@ func Profiles(c Config, refresh, cachedOnly bool, only []string) ([]Profile, []s
 					}
 				}
 				if !hasMonth {
-					if spent, serr := quota.MonthSpendUSD(n); serr == nil && spent > 0 {
+					if spent, serr := monthSpendUSD(n); serr == nil && spent > 0 {
 						t := time.Unix(int64(now), 0)
 						start := time.Date(t.Year(), t.Month(), 1, 0, 0, 0, 0, t.Location())
 						end := start.AddDate(0, 1, 0)
