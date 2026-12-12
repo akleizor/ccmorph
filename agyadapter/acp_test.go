@@ -814,6 +814,328 @@ func TestACPWarningBannerPreservesWarmWorker(t *testing.T) {
 	}
 }
 
+// warnOnTurn makes fullCapACPAgy answer the given 1-based global turn with the
+// synthetic quota warning banner instead of a normal reply.
+func warnOnTurn(turn int) string {
+	return strings.ReplaceAll(`if [ "$turn_n" -eq TURN ]; then
+        printf '%s\n' '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"sid","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"\n⚠ Individual quota reached.\n"}}}}'
+        printf '{"jsonrpc":"2.0","id":%s,"result":{"stopReason":"end_turn"}}\n' "$id"
+        continue
+      fi`, "TURN", fmt.Sprint(turn))
+}
+
+type acpLoggedCall struct {
+	method    string
+	sessionID string
+	prompt    string
+}
+
+// acpLoggedCalls decodes every client request fullCapACPAgy logged.
+func acpLoggedCalls(t *testing.T, logPath string) []acpLoggedCall {
+	t.Helper()
+	raw, err := os.ReadFile(logPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var calls []acpLoggedCall
+	for _, line := range strings.Split(strings.TrimSpace(string(raw)), "\n") {
+		var req struct {
+			Method string `json:"method"`
+			Params struct {
+				SessionID string `json:"sessionId"`
+				Prompt    []struct {
+					Text string `json:"text"`
+				} `json:"prompt"`
+			} `json:"params"`
+		}
+		if json.Unmarshal([]byte(line), &req) != nil {
+			continue
+		}
+		var prompt strings.Builder
+		for _, block := range req.Params.Prompt {
+			prompt.WriteString(block.Text)
+		}
+		calls = append(calls, acpLoggedCall{method: req.Method, sessionID: req.Params.SessionID, prompt: prompt.String()})
+	}
+	return calls
+}
+
+func acpPromptCalls(t *testing.T, logPath string) []acpLoggedCall {
+	t.Helper()
+	var prompts []acpLoggedCall
+	for _, call := range acpLoggedCalls(t, logPath) {
+		if call.method == "session/prompt" {
+			prompts = append(prompts, call)
+		}
+	}
+	return prompts
+}
+
+func workerStarts(t *testing.T, startsPath string) int {
+	t.Helper()
+	raw, err := os.ReadFile(startsPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	trimmed := strings.TrimSpace(string(raw))
+	if trimmed == "" {
+		return 0
+	}
+	return len(strings.Split(trimmed, "\n"))
+}
+
+func storeSessionIDs(s *Server) []string {
+	s.pool.store.mu.Lock()
+	defer s.pool.store.mu.Unlock()
+	s.pool.store.loadLocked()
+	ids := make([]string, 0, len(s.pool.store.entries))
+	for _, e := range s.pool.store.entries {
+		ids = append(ids, e.sessionID)
+	}
+	return ids
+}
+
+// idleWorkerSessions snapshots the session bound to each pooled worker ("" when
+// the worker holds none). A warning banner must leave every kept worker with no
+// session: the session that consumed the banner prompt must never be reused.
+func idleWorkerSessions(s *Server) []string {
+	s.pool.mu.Lock()
+	defer s.pool.mu.Unlock()
+	ids := make([]string, 0, len(s.pool.idle))
+	for _, w := range s.pool.idle {
+		if w.session == nil {
+			ids = append(ids, "")
+			continue
+		}
+		ids = append(ids, w.session.sessionID)
+	}
+	return ids
+}
+
+func TestACPWarningBannerRetiresContinuationSession(t *testing.T) {
+	agy, logPath, startsPath := fullCapACPAgy(t, warnOnTurn(2))
+	s := &Server{Agy: agy, WorkDir: t.TempDir()}
+	t.Cleanup(s.Close)
+	s.Prewarm(context.Background())
+
+	post := func(body string) *httptest.ResponseRecorder {
+		rec := httptest.NewRecorder()
+		s.Handler().ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/v1/messages", strings.NewReader(body)))
+		return rec
+	}
+	body1 := `{"model":"gemini-4-carbon","messages":[{"role":"user","content":"U1_START_MARKER"}]}`
+	if rec := post(body1); rec.Code != http.StatusOK {
+		t.Fatalf("turn 1 status = %d, want 200: %s", rec.Code, rec.Body.String())
+	}
+	body2 := `{"model":"gemini-4-carbon","messages":[
+		{"role":"user","content":"U1_START_MARKER"},
+		{"role":"assistant","content":"reply-1"},
+		{"role":"user","content":"U2_RETRY_DELTA_MARKER"}
+	]}`
+	if rec := post(body2); rec.Code != http.StatusTooManyRequests {
+		t.Fatalf("turn 2 status = %d, want 429: %s", rec.Code, rec.Body.String())
+	}
+	if rec := post(body2); rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), "reply-3") {
+		t.Fatalf("retry status = %d, want 200: %s", rec.Code, rec.Body.String())
+	}
+
+	calls := acpPromptCalls(t, logPath)
+	if len(calls) != 3 {
+		t.Fatalf("session/prompt count = %d, want 3 (turn 1, banner, retry): %+v", len(calls), calls)
+	}
+	banner, retry := calls[1], calls[2]
+	if banner.sessionID != calls[0].sessionID {
+		t.Fatalf("banner turn did not continue the conversation session: %+v", calls)
+	}
+	if retry.sessionID == banner.sessionID {
+		t.Fatalf("retry re-used banner session %s with prompt %q: agy's session history diverges from the client's message list", banner.sessionID, retry.prompt)
+	}
+	if !strings.Contains(retry.prompt, "U1_START_MARKER") {
+		t.Fatalf("retry prompt is not the full flattened replay (missing U1_START_MARKER): %q", retry.prompt)
+	}
+	if !strings.Contains(retry.prompt, "assistant: reply-1") || !strings.Contains(retry.prompt, "U2_RETRY_DELTA_MARKER") {
+		t.Fatalf("retry prompt is not the full flattened history: %q", retry.prompt)
+	}
+	seen := map[string]int{}
+	for _, call := range calls {
+		if strings.Contains(call.prompt, "U2_RETRY_DELTA_MARKER") {
+			seen[call.sessionID]++
+		}
+	}
+	for sid, n := range seen {
+		if n > 1 {
+			t.Fatalf("session %s received U2_RETRY_DELTA_MARKER %d times, want once", sid, n)
+		}
+	}
+	if got := workerStarts(t, startsPath); got != 1 {
+		t.Fatalf("worker starts = %d, want 1 (banner and retry keep the warm worker)", got)
+	}
+}
+
+func TestACPWarningBannerRetiresResumedSession(t *testing.T) {
+	agy, logPath, startsPath := fullCapACPAgy(t, warnOnTurn(2))
+	storePath := filepath.Join(t.TempDir(), "sessions.json")
+
+	body1 := `{"model":"claude-opus-5-5","system":"PERSIST_SYS_MARKER","messages":[{"role":"user","content":"U1_START_MARKER"}]}`
+	s1 := &Server{Agy: agy, WorkDir: t.TempDir(), SessionStorePath: storePath}
+	rec1 := httptest.NewRecorder()
+	s1.Handler().ServeHTTP(rec1, httptest.NewRequest(http.MethodPost, "/v1/messages", strings.NewReader(body1)))
+	if rec1.Code != http.StatusOK {
+		t.Fatalf("first server turn 1 status = %d, want 200: %s", rec1.Code, rec1.Body.String())
+	}
+	s1.Close()
+
+	s2 := &Server{Agy: agy, WorkDir: t.TempDir(), SessionStorePath: storePath}
+	t.Cleanup(s2.Close)
+	body2 := `{"model":"claude-opus-5-5","system":"PERSIST_SYS_MARKER","messages":[
+		{"role":"user","content":"U1_START_MARKER"},
+		{"role":"assistant","content":"reply-1"},
+		{"role":"user","content":"U2_RETRY_DELTA_MARKER"}
+	]}`
+	post := func(body string) *httptest.ResponseRecorder {
+		rec := httptest.NewRecorder()
+		s2.Handler().ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/v1/messages", strings.NewReader(body)))
+		return rec
+	}
+	if rec := post(body2); rec.Code != http.StatusTooManyRequests {
+		t.Fatalf("resumed turn status = %d, want 429: %s", rec.Code, rec.Body.String())
+	}
+	if rec := post(body2); rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), "reply-3") {
+		t.Fatalf("retry status = %d, want 200: %s", rec.Code, rec.Body.String())
+	}
+
+	calls := acpPromptCalls(t, logPath)
+	if len(calls) != 3 {
+		t.Fatalf("session/prompt count = %d, want 3 (turn 1, resumed banner, retry): %+v", len(calls), calls)
+	}
+	banner, retry := calls[1], calls[2]
+	if banner.sessionID != calls[0].sessionID {
+		t.Fatalf("banner turn did not run on the persisted session: %+v", calls)
+	}
+	var resumes []acpLoggedCall
+	for _, call := range acpLoggedCalls(t, logPath) {
+		if call.method == "session/resume" && call.sessionID == banner.sessionID {
+			resumes = append(resumes, call)
+		}
+	}
+	if len(resumes) != 1 {
+		t.Fatalf("session/resume on banner session count = %d, want 1 (the retry must not re-adopt it): %+v", len(resumes), resumes)
+	}
+	if retry.sessionID == banner.sessionID {
+		t.Fatalf("retry re-adopted banner session %s with prompt %q: the poisoned session must be retired from the store", banner.sessionID, retry.prompt)
+	}
+	if !strings.Contains(retry.prompt, "U1_START_MARKER") || !strings.Contains(retry.prompt, "assistant: reply-1") {
+		t.Fatalf("retry prompt is not the full flattened replay: %q", retry.prompt)
+	}
+	seen := map[string]int{}
+	for _, call := range calls {
+		if strings.Contains(call.prompt, "U2_RETRY_DELTA_MARKER") {
+			seen[call.sessionID]++
+		}
+	}
+	for sid, n := range seen {
+		if n > 1 {
+			t.Fatalf("session %s received U2_RETRY_DELTA_MARKER %d times, want once", sid, n)
+		}
+	}
+	if got := workerStarts(t, startsPath); got != 2 {
+		t.Fatalf("worker starts = %d, want 2 (one for the first server, one kept warm by the second across banner and retry)", got)
+	}
+}
+
+func TestACPWarningRetiresBannerSessionFromKeptWorker(t *testing.T) {
+	assertRetired := func(t *testing.T, s *Server, logPath, startsPath string, bannerSID string, wantStarts int) {
+		t.Helper()
+		idle := idleWorkerSessions(s)
+		if len(idle) == 0 {
+			t.Fatalf("no idle worker after the warning banner: warm worker was not kept")
+		}
+		for _, sid := range idle {
+			if sid != "" {
+				t.Fatalf("kept worker still carries session %q after a warning banner; invariant: every worker kept by the acpWarningError branch has w.session == nil", sid)
+			}
+		}
+		for _, sid := range storeSessionIDs(s) {
+			if sid == bannerSID {
+				t.Fatalf("store still holds banner session %q; invariant: the session that consumed the banner prompt is removed from the store", sid)
+			}
+		}
+		var closed bool
+		for _, call := range acpLoggedCalls(t, logPath) {
+			if call.method == "session/close" && call.sessionID == bannerSID {
+				closed = true
+			}
+		}
+		if !closed {
+			t.Fatalf("banner session %q was not closed on the kept worker", bannerSID)
+		}
+		if got := workerStarts(t, startsPath); got != wantStarts {
+			t.Fatalf("worker starts = %d, want %d (the worker must stay warm)", got, wantStarts)
+		}
+	}
+
+	t.Run("continuation", func(t *testing.T) {
+		agy, logPath, startsPath := fullCapACPAgy(t, warnOnTurn(2))
+		s := &Server{Agy: agy, WorkDir: t.TempDir()}
+		t.Cleanup(s.Close)
+		s.Prewarm(context.Background())
+
+		body1 := `{"model":"gemini-4-carbon","messages":[{"role":"user","content":"U1_START_MARKER"}]}`
+		rec1 := httptest.NewRecorder()
+		s.Handler().ServeHTTP(rec1, httptest.NewRequest(http.MethodPost, "/v1/messages", strings.NewReader(body1)))
+		if rec1.Code != http.StatusOK {
+			t.Fatalf("turn 1 status = %d, want 200: %s", rec1.Code, rec1.Body.String())
+		}
+		body2 := `{"model":"gemini-4-carbon","messages":[
+			{"role":"user","content":"U1_START_MARKER"},
+			{"role":"assistant","content":"reply-1"},
+			{"role":"user","content":"U2_RETRY_DELTA_MARKER"}
+		]}`
+		rec2 := httptest.NewRecorder()
+		s.Handler().ServeHTTP(rec2, httptest.NewRequest(http.MethodPost, "/v1/messages", strings.NewReader(body2)))
+		if rec2.Code != http.StatusTooManyRequests {
+			t.Fatalf("turn 2 status = %d, want 429: %s", rec2.Code, rec2.Body.String())
+		}
+		calls := acpPromptCalls(t, logPath)
+		if len(calls) != 2 {
+			t.Fatalf("session/prompt count = %d, want 2: %+v", len(calls), calls)
+		}
+		assertRetired(t, s, logPath, startsPath, calls[1].sessionID, 1)
+	})
+
+	t.Run("resume", func(t *testing.T) {
+		agy, logPath, startsPath := fullCapACPAgy(t, warnOnTurn(2))
+		storePath := filepath.Join(t.TempDir(), "sessions.json")
+
+		body1 := `{"model":"claude-opus-5-5","system":"PERSIST_SYS_MARKER","messages":[{"role":"user","content":"U1_START_MARKER"}]}`
+		s1 := &Server{Agy: agy, WorkDir: t.TempDir(), SessionStorePath: storePath}
+		rec1 := httptest.NewRecorder()
+		s1.Handler().ServeHTTP(rec1, httptest.NewRequest(http.MethodPost, "/v1/messages", strings.NewReader(body1)))
+		if rec1.Code != http.StatusOK {
+			t.Fatalf("first server turn 1 status = %d, want 200: %s", rec1.Code, rec1.Body.String())
+		}
+		s1.Close()
+
+		s2 := &Server{Agy: agy, WorkDir: t.TempDir(), SessionStorePath: storePath}
+		t.Cleanup(s2.Close)
+		body2 := `{"model":"claude-opus-5-5","system":"PERSIST_SYS_MARKER","messages":[
+			{"role":"user","content":"U1_START_MARKER"},
+			{"role":"assistant","content":"reply-1"},
+			{"role":"user","content":"U2_RETRY_DELTA_MARKER"}
+		]}`
+		rec2 := httptest.NewRecorder()
+		s2.Handler().ServeHTTP(rec2, httptest.NewRequest(http.MethodPost, "/v1/messages", strings.NewReader(body2)))
+		if rec2.Code != http.StatusTooManyRequests {
+			t.Fatalf("resumed turn status = %d, want 429: %s", rec2.Code, rec2.Body.String())
+		}
+		calls := acpPromptCalls(t, logPath)
+		if len(calls) != 2 {
+			t.Fatalf("session/prompt count = %d, want 2: %+v", len(calls), calls)
+		}
+		assertRetired(t, s2, logPath, startsPath, calls[1].sessionID, 2)
+	})
+}
+
 func TestACPMonotonicToolSearchAndRewindFork(t *testing.T) {
 	agy, logPath, _ := fullCapACPAgy(t, "")
 	s := &Server{Agy: agy, WorkDir: t.TempDir()}
