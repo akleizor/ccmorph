@@ -102,6 +102,7 @@ import importlib.util
 import json
 import os
 import re
+import shlex
 import shutil
 import signal
 import socket
@@ -356,6 +357,11 @@ LOGIN_RESTART_AFTER = 600   # seconds before the same host is restarted for its 
 LOGIN_REFRESH_BEFORE = 600   # seconds of account token left when Claude Code is asked to refresh it
 LOGIN_REFRESH_RETRY = 120    # seconds between attempts: Claude Code refreshes only inside its own buffer
 LOGIN_REFRESH_DEADLINE = 180  # seconds a refresh turn may run before it is killed and replaced
+LOGIN_REFRESH_CMD = ("claude", "-p", "ok", "--model", "haiku", "--setting-sources", "",
+                     "--strict-mcp-config", "--no-session-persistence")
+LOGIN_REFRESH_READ_CAP = 8192   # bytes of one refresh turn's own output worth reading back
+LOGIN_REFRESH_ERR_CAP = 500     # characters of it that reach one log line
+LANE_UNAVAILABLE_RC = 69        # EX_CONFIG: the rc a bridge lane exits when it cannot log in
 TAIL = 64_000          # bytes of a log worth reading: what a bridge printed last
 
 
@@ -1045,7 +1051,7 @@ class Host:
             except OSError:
                 pass
 
-    def tend(self, now: float, may_start: bool = True) -> bool:
+    def tend(self, now: float, may_start: bool = True, clock: "Clock | None" = None) -> bool:
         """Returns True if it launched a host (the caller starts at most one per tick)."""
         if self.proc is None:
             if now >= self.next_try and may_start:
@@ -1074,7 +1080,20 @@ class Host:
         self.next_try = now + self.backoff
         self.proc = None
         self.exited = rc
-        log(f"{self.folder}: exited rc={rc} after {int(ran)}s; retry in {self.backoff}s (log: {self.logfile})")
+        why = ""
+        if rc == LANE_UNAVAILABLE_RC and not self.edge and login_is_expired(clock):
+            # A lane that cannot log its sessions in exits 69; when the account
+            # login is past its expiry, it is that login's failure that took the
+            # lane down, and it gets named before the lane says so. The loop
+            # reaps lanes before the refresh tick runs, so a turn that failed
+            # since the last tick is settled here first: a named failure must
+            # never be logged after the rc=69 it explains. The
+            # clock alone answers: a reap is no place to read the keychain.
+            _settle_refresh_turn(clock)
+            report_login_expired(clock)
+            why = " (account login expired; refresh failed)" if (
+                clock is not None and clock.refresh_failures > 0) else " (account login expired)"
+        log(f"{self.folder}: exited rc={rc} after {int(ran)}s{why}; retry in {self.backoff}s (log: {self.logfile})")
         return False
 
 
@@ -1287,6 +1306,208 @@ signed_out_reported = False
 signed_out_session_reported = False
 
 
+def _refresh_cmd_str() -> str:
+    """The refresh command as one quotable line: a failed turn logs what was run,
+    not just that something exited (#1405)."""
+    return " ".join(shlex.quote(a) for a in LOGIN_REFRESH_CMD)
+
+
+def _close_refresher_streams(clock: "Clock") -> None:
+    """Release a finished turn's capture files. They are unlinked at open, so the
+    only thing a close holds back is the space until the fd drops (#1405)."""
+    if clock.refresher_out is not None:
+        with suppress(OSError):
+            clock.refresher_out.close()
+        clock.refresher_out = None
+    if clock.refresher_err is not None:
+        with suppress(OSError):
+            clock.refresher_err.close()
+        clock.refresher_err = None
+    clock.refresher_secrets = ()
+
+
+def _sanitize_refresh_text(text: str, secrets: "tuple[str, ...]") -> str:
+    """One refresh turn's output made fit for rc-hosts.log: the account's own
+    tokens, bearer keys, API keys and proxied credentials are replaced, terminal
+    escapes and control bytes dropped, and every printed line folded into one
+    (#1405, INTENT #5/#8)."""
+    for secret in sorted(set(secrets), key=len, reverse=True):   # longest first: a token
+        if secret:                                               # may prefix another
+            text = text.replace(secret, "[redacted]")
+    text = re.sub(r"(?i)\b(Bearer\s+)\S+", r"\1[redacted]", text)
+    text = re.sub(r"\bsk-ant-[A-Za-z0-9_-]{8,}", "[redacted]", text)
+    # A proxied credential's password may itself contain "/", "@", "?" or "#"
+    # (profile's own redactor treats `user:pass/wd@host` and `:pass@host` as
+    # secrets, profile/redact.go) -- cut through the last "@" of the URL token.
+    text = re.sub(r"://([^/\s:@]*):([^\s]*)@", "://[redacted]@", text)
+    text = re.sub(r"\x1b\[[0-9;?]*[ -/]*[@-~]", "", text)        # ANSI CSI escapes
+    text = " / ".join(line.strip() for line in text.splitlines() if line.strip())
+    return re.sub(r"[\x00-\x1f\x7f]+", " ", text).strip()
+
+
+def _retained_bytes(fh) -> bytes:
+    """Everything one capture file holds, capped to LOGIN_REFRESH_READ_CAP
+    bytes worth reading back -- but keeping both ends: what the turn printed
+    first and what it printed last, the dropped middle named by a marker.
+    The cause a turn dies of is what it printed last, so a head-only read is
+    how a flood of warnings can hide a rejected refresh token (#1405)."""
+    try:
+        fh.seek(0, os.SEEK_END)
+        size = fh.tell()
+        if size <= LOGIN_REFRESH_READ_CAP:
+            fh.seek(0)
+            return fh.read()
+        head = LOGIN_REFRESH_READ_CAP // 4
+        tail = LOGIN_REFRESH_READ_CAP - head
+        fh.seek(0)
+        kept = fh.read(head)
+        fh.seek(size - tail)
+        return kept + b"\n ... \n" + fh.read(tail)
+    except OSError:
+        return b""
+
+
+def _bound_refresh_text(text: str, cap: int) -> str:
+    """One stream's text bounded to `cap` characters, keeping both its head and
+    its tail with ` ... ` naming the dropped middle."""
+    if len(text) <= cap:
+        return text
+    sep = " ... "
+    head = max(0, (cap - len(sep)) // 3)
+    tail = cap - head - len(sep)
+    return text[:head] + sep + (text[-tail:] if tail > 0 else "")
+
+
+def format_refresh_output(out_fh, err_fh, secrets: "tuple[str, ...]" = ()) -> str:
+    """What one refresh turn printed, as one bounded line for the log. Both
+    streams are read because `claude -p` answers on either; identical text is
+    named once; nothing at all still says so. Each stream is cut from both ends
+    so the turn's last words survive however much it printed before them, even
+    when both streams overflow."""
+    parts = []
+    for fh in (err_fh, out_fh):
+        raw = "" if fh is None else _retained_bytes(fh).decode("utf-8", "replace")
+        parts.append(_sanitize_refresh_text(raw, secrets))
+    err, out = parts
+    if err and out:
+        if err == out:
+            return _bound_refresh_text(err, LOGIN_REFRESH_ERR_CAP)
+        prefix, mid = "stderr: ", " | stdout: "
+        budget = LOGIN_REFRESH_ERR_CAP - len(prefix) - len(mid)
+        if len(err) + len(out) <= budget:
+            return f"{prefix}{err}{mid}{out}"
+        # Give a short stream its full text so it does not lose words or steal
+        # space from the chatty one; when both overflow, keep both ends of each.
+        err_share = (budget * 2) // 3
+        out_share = budget - err_share
+        if len(out) <= out_share:
+            err_cap, out_cap = budget - len(out), len(out)
+        elif len(err) <= err_share:
+            err_cap, out_cap = len(err), budget - len(err)
+        else:
+            err_cap, out_cap = err_share, out_share
+        return (f"{prefix}{_bound_refresh_text(err, err_cap)}"
+                f"{mid}{_bound_refresh_text(out, out_cap)}")
+    return _bound_refresh_text(err or out or "<no output>", LOGIN_REFRESH_ERR_CAP)
+
+
+def login_is_expired(clock: "Clock | None", now_wall: "float | None" = None) -> bool:
+    """Whether the account login the clock last read is past its expiry. A clock
+    that never read a login cannot be expired; nothing here touches the keychain
+    (Gate Rule #3: a lane's exit answer must not become a keychain read)."""
+    if clock is None or clock.login_expires_at is None:
+        return False
+    return (time.time() if now_wall is None else now_wall) >= clock.login_expires_at
+
+
+def report_login_expired(clock: "Clock | None") -> bool:
+    """Name the expired account login once per episode, before the lanes reach
+    rc=69 saying it: the countdown's failures, the last one's cause, and the one
+    command that ends the episode (#1405; INTENT #8). Pure clock state -- like
+    the ambiguous-account line it was patterned on, the name lands whether the
+    tick that passes expiry is the refresh's or a lane's exit."""
+    if (clock is None or clock.refresh_expired_reported or clock.refresh_failures <= 0
+            or not login_is_expired(clock)):
+        return False
+    clock.refresh_expired_reported = True
+    profile = clock.refresh_profile
+    who = f"account {profile} login" if profile else "account login"
+    fix = f"ccmorph login {profile}" if profile else "ccmorph login"
+    attempts = f"{clock.refresh_failures} attempt" + ("" if clock.refresh_failures == 1 else "s")
+    cause = f"; last: {clock.last_refresh_error}" if clock.last_refresh_error else ""
+    log(f"{who} expired after refresh failed ({attempts}{cause}); bridge lanes may exit "
+        f"rc={LANE_UNAVAILABLE_RC} until refreshed; fix: {fix}")
+    return True
+
+
+def _open_refresh_capture():
+    """The capture files a refresh turn starts with, or (None, None) when the
+    system cannot open any. Unlinked at open and mode 0600 by tempfile's rule:
+    a PIPE nobody reads until the turn exits can fill and deadlock a chatty
+    claude, and a named file would leave the turn's private text on disk if this
+    supervisor were SIGKILLed past every defer (Gate Rule #2).
+
+    When the system temp directory cannot be written -- the read-only /tmp a
+    locked-down machine boots with -- the turn's output is captured under the
+    supervisor's own state directory instead: a failed turn must keep its
+    stderr whatever the host's /tmp is, because losing it is losing the cause
+    (#1405). Unlinked at open there too, so no sweeper ever needs to know it.
+    Only when even that fails is there no capture, and a failure then logs
+    that its output was not captured rather than pretending there was none."""
+    for directory in (None, LOGS):
+        out_fh = err_fh = None
+        try:
+            if directory is not None:
+                directory.mkdir(parents=True, exist_ok=True)
+            out_fh, err_fh = (tempfile.TemporaryFile(dir=directory),
+                              tempfile.TemporaryFile(dir=directory))
+            return out_fh, err_fh
+        except OSError:
+            for fh in (out_fh, err_fh):
+                if fh is not None:
+                    with suppress(OSError):
+                        fh.close()
+    return None, None
+
+
+def _refresh_detail(clock: "Clock") -> str:
+    """A finished turn's output as one bounded line -- or, when no capture
+    file could be opened at all, the truth that the output was not captured
+    instead of a "<no output>" that would read as a silent turn (#1405)."""
+    detail = format_refresh_output(clock.refresher_out, clock.refresher_err,
+                                   clock.refresher_secrets)
+    if detail == "<no output>" and not clock.refresher_captured:
+        detail = "<output not captured: no temp file could be opened>"
+    return detail
+
+
+def _settle_refresh_turn(clock: "Clock | None") -> bool:
+    """Count and log the failure of a refresh turn that has exited non-zero,
+    naming the expiry episode if it is time -- True when it just did.
+
+    The main loop reaps lanes before it runs keep_login_fresh, so a lane's
+    rc=69 can arrive while the failed turn behind it is still uncounted, and
+    the expiry notice would then wait for the next tick to speak after the
+    lane already did (#1405). This settles the turn at the reap instead. Only
+    a dead failed turn is consumed here, from clock state alone: the success
+    bookkeeping reads the keychain and stays keep_login_fresh's, and a reap
+    is no place for that (Gate Rule #3)."""
+    if clock is None:
+        return False
+    p = clock.refresher
+    rc = p.poll() if p is not None else None
+    if not rc:
+        return False
+    detail = _refresh_detail(clock)
+    _close_refresher_streams(clock)
+    clock.refresher = None
+    clock.refresh_failures += 1
+    clock.last_refresh_error = f"exited {rc}: {detail}"
+    log(f"account login refresh: `{_refresh_cmd_str()}` exited {rc}: {detail}")
+    report_login_expired(clock)
+    return True
+
+
 def keep_login_fresh(clock: "Clock", now: float) -> None:
     """Have Claude Code refresh the account login before its access token expires.
 
@@ -1300,12 +1521,18 @@ def keep_login_fresh(clock: "Clock", now: float) -> None:
 
     A turn that runs past LOGIN_REFRESH_DEADLINE is killed, so one stuck
     claude never blocks every later refresh.
+
+    A turn that fails says why: its captured output (redacted, bounded) is
+    logged with the command and the exit code, failed turns count toward the
+    expiry the countdown was heading for, and the named expiry failure is
+    logged once before any lane can exit rc=69 on it (#1405).
     """
     global signed_out_reported, signed_out_session_reported
     p = clock.refresher
     if p is not None:
         if p.poll() is None:
             if now - clock.refresher_started < LOGIN_REFRESH_DEADLINE:
+                report_login_expired(clock)   # expiry can pass while this turn runs
                 return
             # A stuck turn would otherwise block every later refresh for this
             # supervisor's life: kill it and let this cycle start a new one.
@@ -1314,17 +1541,52 @@ def keep_login_fresh(clock: "Clock", now: float) -> None:
                 p.wait(GRACE_TERM)
             except subprocess.TimeoutExpired:
                 pass
-            log(f"account login refresh: claude still running after {LOGIN_REFRESH_DEADLINE} s; killed it")
+            detail = _refresh_detail(clock)
+            _close_refresher_streams(clock)
             clock.refresher = None
+            clock.refresh_failures += 1
+            clock.last_refresh_error = "killed after %d s" % LOGIN_REFRESH_DEADLINE
+            if detail != "<no output>":
+                clock.last_refresh_error += ": " + detail
+            log(f"account login refresh: `{_refresh_cmd_str()}` still running after "
+                f"{LOGIN_REFRESH_DEADLINE} s; killed it"
+                + (f": {detail}" if detail != "<no output>" else ""))
+            report_login_expired(clock)
+        elif _settle_refresh_turn(clock):
+            pass                     # dead and failed: cause counted, logged, named
         else:
+            # exit 0: the turn rotated the token -- take it. The keychain read
+            # that confirms it stays here, at the refresh tick, which owns it.
             clock.refresher = None
-            if p.returncode:
-                log(f"account login refresh: claude exited {p.returncode}")
+            _close_refresher_streams(clock)
+            try:
+                refreshed = account_login()      # the turn rotated the token: take it
+            except LOGIN_ERRORS:
+                refreshed = None
+            if refreshed is not None and refreshed.get("refreshToken"):
+                clock.login_expires_at = refreshed["expiresAt"] / 1000
+                refreshed_left = clock.login_expires_at - time.time()
+                if refreshed_left > LOGIN_REFRESH_BEFORE:
+                    clock.refresh_failures = 0   # the episode is over: nothing stale may fire
+                    clock.last_refresh_error = ""
+                    clock.refresh_expired_reported = False
+                    clock.next_login_check = now + refreshed_left - LOGIN_REFRESH_BEFORE
     if now < clock.next_login_check or now - clock.last_refresh < LOGIN_REFRESH_RETRY:
+        report_login_expired(clock)   # the retry wait must not delay the notice past expiry
         return
     try:
         login = account_login()
         if not login.get("refreshToken"):
+            # The account itself is gone: that is the signed-out line's news, not
+            # a refresh failure's, so the refresh episode ends with it.
+            clock.refresh_failures = 0
+            clock.last_refresh_error = ""
+            clock.refresh_expired_reported = False
+            # The token this clock timed no longer exists: leaving its old
+            # expiry in place would let a later lane rc=69 be blamed on an
+            # "expired login" that was invalidated the moment the account
+            # was found signed out.
+            clock.login_expires_at = None
             if not signed_out_reported:
                 profile = account_name()
                 log(f"account {profile} is signed out; fix: ccmorph login {profile}" if profile
@@ -1332,13 +1594,21 @@ def keep_login_fresh(clock: "Clock", now: float) -> None:
                 signed_out_reported = True
             return
         signed_out_reported = signed_out_session_reported = False
-        left = login["expiresAt"] / 1000 - time.time()
+        expires_at = login["expiresAt"] / 1000
+        clock.login_expires_at = expires_at
+        left = expires_at - time.time()
         if left > LOGIN_REFRESH_BEFORE:
             # Fresh: nothing to do until the refresh-before window opens, so the
-            # keychain is not queried again on every 20 s recovery cycle.
+            # keychain is not queried again on every 20 s recovery cycle. And no
+            # failure may still be pending against a token this fresh.
+            clock.refresh_failures = 0
+            clock.last_refresh_error = ""
+            clock.refresh_expired_reported = False
             clock.next_login_check = now + left - LOGIN_REFRESH_BEFORE
             return
         profile = account_name()
+        clock.refresh_profile = profile    # so a lane's rc=69 can name it without a keychain read
+        report_login_expired(clock)
         if not profile:
             # The shared resolution already named why (once per episode). Refuse
             # before Popen and leave last_refresh unset, so the next recovery
@@ -1359,16 +1629,32 @@ def keep_login_fresh(clock: "Clock", now: float) -> None:
     if API_PROXY and not env.get("HTTPS_PROXY") and not env.get("https_proxy"):
         env["HTTPS_PROXY"] = API_PROXY
     env.update(account)
-    log(f"account login expires in {int(left // 60)} min; asking Claude Code to refresh it")
+    if left > 0:
+        log(f"account login expires in {int(left // 60)} min; asking Claude Code to refresh it")
+    else:
+        log(f"account login expired {int((-left) // 60)} min ago; asking Claude Code to refresh it")
+    secrets = tuple(s for s in (login.get("accessToken"), login.get("refreshToken"))
+                    if isinstance(s, str) and s)
+    out_fh, err_fh = _open_refresh_capture()
     try:
         clock.refresher = subprocess.Popen(
-            ["claude", "-p", "ok", "--model", "haiku", "--setting-sources", "",
-             "--strict-mcp-config", "--no-session-persistence"],
+            list(LOGIN_REFRESH_CMD),
             env=env, cwd=Path.home(), stdin=subprocess.DEVNULL,
-            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            stdout=out_fh if out_fh is not None else subprocess.DEVNULL,
+            stderr=err_fh if err_fh is not None else subprocess.DEVNULL)
         clock.refresher_started = now
+        clock.refresher_out, clock.refresher_err = out_fh, err_fh
+        clock.refresher_secrets = secrets
+        clock.refresher_captured = out_fh is not None or err_fh is not None
     except OSError as e:
-        log(f"account login refresh: {e}")
+        for fh in (out_fh, err_fh):
+            if fh is not None:
+                with suppress(OSError):
+                    fh.close()
+        clock.refresh_failures += 1
+        clock.last_refresh_error = f"failed to start: {e}"
+        log(f"account login refresh: `{_refresh_cmd_str()}` failed to start: {e}")
+        report_login_expired(clock)
 
 
 LIST_PATH = "/v1/code/sessions"   # the sessions API's list endpoint
@@ -3536,6 +3822,15 @@ class Clock:
         self.last_refresh = float("-inf")
         self.refresher_started = 0.0   # when the running refresh turn was started
         self.next_login_check = float("-inf")   # no keychain read before this: the token was fresh
+        self.refresher_out = None      # the running turn's captured stdout (unlinked file)
+        self.refresher_err = None      # ... and its stderr
+        self.refresher_secrets: tuple[str, ...] = ()   # tokens that must not reach the log
+        self.refresher_captured = True   # the running turn's streams went somewhere that keeps them
+        self.login_expires_at: float | None = None    # the last-read account token's expiry
+        self.refresh_profile = ""      # the profile the last refresh was asked of
+        self.refresh_failures = 0      # refresh turns that failed since one succeeded
+        self.last_refresh_error = ""   # why the last one failed, one line
+        self.refresh_expired_reported = False   # the named expiry failure is once per episode
 
 
 def cycle(hosts: "dict[str, Host]", repos: list[str], now: float, clock: Clock) -> bool:
@@ -3749,7 +4044,7 @@ def main(argv: list[str]) -> int:
             if not (launched or h.edge or h.route in ready):
                 ready[h.route] = edge_ready(h.route)   # once per route per tick (#381)
             may_start = not launched and (h.edge or ready[h.route])
-            launched |= h.tend(now, may_start)
+            launched |= h.tend(now, may_start, clock=clock)
             if h.exited is not None and h.session_id and h.archived():
                 hosts.pop(folder)
                 after = edit_config(config, folder, loaded=text)

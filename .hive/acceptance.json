@@ -1,0 +1,63 @@
+[
+  {
+    "criterion": "A refresh turn that exits non-zero records why: its stderr (or the CLI's error text) is kept in rc-hosts.log with the command and exit code, so the next failure names its cause.",
+    "pass": true,
+    "test": "CCMORPH_LIB_DIR=\"$PWD/lib\" uv run python -m pytest tests/rc_hosts_test.py -k \"login_refresh or refresh_turn or refresh_output\" -q",
+    "new_tests": [
+      "test_login_refresh_failure_keeps_the_turn_output_in_the_log (stderr-only, stdout-only, both-streams, no-output)",
+      "test_refresh_output_folds_two_streams_into_one_line",
+      "test_refresh_turn_capture_redacts_secrets",
+      "test_refresh_turn_capture_collapses_real_output_to_one_bounded_line",
+      "test_login_refresh_kill_logs_the_command_and_captured_output",
+      "test_login_refresh_that_cannot_start_logs_the_command_and_cause",
+      "test_login_refresh_exiting_zero_closes_capture_and_logs_no_failure",
+      "test_refresh_turn_keeps_its_cause_when_the_temp_dir_cannot_be_written",
+      "test_refresh_turn_with_no_capture_anywhere_says_so_in_the_failure_line",
+      "test_refresh_turn_capture_redacts_a_proxy_password_with_a_slash"
+    ],
+    "evidence": "Before the change (script at HEAD~ with the new tests): `FAILED ...::test_login_refresh_failure_keeps_the_turn_output_in_the_log[stderr-only|stdout-only|both-streams|no-output]`, `FAILED ...::test_refresh_output_folds_two_streams_into_one_line` (AttributeError: no attribute 'format_refresh_output'), `FAILED ...::test_refresh_turn_capture_redacts_secrets`, `FAILED ...::test_refresh_turn_capture_collapses_real_output_to_one_bounded_line`, `FAILED ...::test_login_refresh_kill_logs_the_command_and_captured_output` (no command/cause on the kill line), `FAILED ...::test_login_refresh_that_cannot_start_logs_the_command_and_cause`, `FAILED ...::test_login_refresh_exiting_zero_closes_capture_and_logs_no_failure`. After: `19 passed` under the criterion's -k filter (all thirteen named tests in it fail before the change, the six pre-existing ones pass both ways); a failing turn now logs \"account login refresh: `claude -p ok --model haiku --setting-sources '' --strict-mcp-config --no-session-persistence` exited 2: stderr: first half | stdout: second half\", secrets only as [redacted], real 200 KB chatty output folded to one <=500-char line with the private temp dir left empty. Gate follow-up: both the per-stream read-back (`_retained_bytes`) and the line cut (`_bound_refresh_text` + per-stream budget allocation in `format_refresh_output`) keep each end and name the dropped middle ` ... `, so even when both stderr and stdout overflow, each stream keeps both its head and its tail (the cited check ends with `Error: OAuth refresh token rejected`). The capture-creation fallback now tries the system temp dir and then the supervisor's own state directory (`LOGS`), unlinked at open in both tiers so nothing stays on disk; only when neither directory can open a temp file does the failure line say `<output not captured: no temp file could be opened>`. URL password redaction cuts through the last `@` in the URL token (`://([^/\\s:@]*):([^\\s]*)@`, matching `profile/redact.go`), covering passwords containing `/`, `@`, `?`, `#`, and empty-username `:pass@host` forms.",
+    "edge_cases": [
+      "Non-zero exit with stderr text only logs the exact refresh command, exit code, and stderr text",
+      "Non-zero exit with empty stderr and CLI error text on stdout logs the command, exit code, and stdout error text",
+      "Non-zero exit with both stderr and stdout text logs both on one bounded line; when both streams overflow the cap, each gets a bounded share keeping both head and tail",
+      "Non-zero exit with empty stdout and stderr logs <no output> with the command and exit code",
+      "Real subprocess writing multiline, ANSI-colored, control-char, or oversized (>64KB) output does not deadlock, collapses to one bounded line, and leaves zero files in TMPDIR",
+      "Secrets (accessToken, refreshToken, Bearer token, sk-ant- token, proxy user:pass@ URL) in refresher output are replaced with [redacted]",
+      "Proxy passwords containing `/`, `@`, `?`, `#`, or empty username (`:pass@host`, matching `profile/redact.go`) are redacted up to the last `@`",
+      "A chatty turn's output keeps both its first words and its last: the bounded line ends with what the stream printed last, the dropped middle named by a marker",
+      "When the system temp dir cannot be written the capture falls back to the supervisor's state dir (unlinked at open, nothing left behind) and the failed turn still logs its stderr",
+      "When no capture file can be opened anywhere the failure line says the output was not captured rather than <no output>",
+      "Refresh turn killed at LOGIN_REFRESH_DEADLINE or failing Popen with OSError closes captured streams and logs command and cause",
+      "Refresh turn exiting 0 closes captured streams and logs no error"
+    ]
+  },
+  {
+    "criterion": "A refresh that has failed through the countdown to expiry is logged once as a named failure before the lanes start exiting rc=69, and the lane's rc=69 is tied to the expired login.",
+    "pass": true,
+    "test": "CCMORPH_LIB_DIR=\"$PWD/lib\" uv run python -m pytest tests/rc_hosts_test.py -k \"expiry or rc69 or signed_out_after\" -q",
+    "new_tests": [
+      "test_login_refresh_expiry_logs_the_named_failure_once",
+      "test_login_refresh_expiry_notice_precedes_a_lane_rc69_exit",
+      "test_lane_rc69_exits_tie_to_the_expired_login_once_per_lane",
+      "test_lane_rc69_is_not_blamed_on_a_fresh_or_unexpired_login",
+      "test_login_refresh_signed_out_after_failures_reports_signed_out_not_expiry",
+      "test_a_lane_reap_names_the_undetected_failed_refresh_before_its_rc69",
+      "test_a_signed_out_account_blames_no_lane_exit_on_the_dead_expiry"
+    ],
+    "evidence": "Before the change: `FAILED ...::test_login_refresh_expiry_logs_the_named_failure_once`, `FAILED ...::test_login_refresh_expiry_notice_precedes_a_lane_rc69_exit` (ValueError: substring not found - no named failure before the rc=69 line), `FAILED ...::test_lane_rc69_exits_tie_to_the_expired_login_once_per_lane`, `FAILED ...::test_lane_rc69_is_not_blamed_on_a_fresh_or_unexpired_login` (positive anchor untagged), `FAILED ...::test_login_refresh_signed_out_after_failures_reports_signed_out_not_expiry`. After: `7 passed` under the criterion's -k filter (full file: `433 passed`); the named failure logs exactly once at expiry even when the first tick past expiresAt lands inside the retry cooldown - \"account acct login expired after refresh failed (3 attempts; last: exited 1: token rejected by the server); bridge lanes may exit rc=69 until refreshed; fix: ccmorph login acct\" - each folder lane's line reads \"exited rc=69 after 0s (account login expired; refresh failed)\", fresh/other-rc/edge exits keep the old wording, recovery on a rotated token clears the counters and a later episode fires once again. Gate follow-up (turn 5): the main loop reaps lanes before it runs keep_login_fresh, so a lane's rc=69 logged while the failed turn behind it was still uncounted put the named failure after the line it explains (the cited repro, refresher poll 1 with refresh_failures still 0, printed `exited rc=69` with no `refresh failed` tag first); the lane reap now settles a dead failed turn first -- counted, cause logged, expiry named -- from clock state alone, and the witness asserts the reap never touched the keychain (Gate Rule #3); the cited check now prints the refresh failure line, then `account acct login expired after refresh failed`, then the lane line tagged `(account login expired; refresh failed)`, and the following tick repeats nothing. The sign-out branch cleared the failure counters but left login_expires_at set, so the cited repro logged the honest `account acct is signed out` line and then blamed the next lane's rc=69 on an `expired login` whose token had just been invalidated; the sign-out branch now retires the expiry the clock was timing, and that same check prints the lane exit with no expiry attribution. Both new guards flipped kill their witness (reap-settle, sign-out expiry-clear).",
+    "edge_cases": [
+      "Repeated refresh failures while left > 0 do not log the named expiry failure prematurely",
+      "Once left <= 0 after one or more failed refresh attempts, the named expiry failure (with attempt count, last error, and ccmorph login fix) is logged exactly once across further ticks and failures",
+      "If a bridge lane exits rc=69 right after expiresAt before the next keep_login_fresh tick, the named expiry failure is still logged before the lane's exited rc=69 line and is not duplicated on the next keep_login_fresh tick",
+      "Every folder host exiting rc=69 while login is expired ties its exit line to the expired account login; multiple lanes each log the tie-in while the named expiry failure stays logged once",
+      "No false attribution: lane exiting rc=69 while login is fresh (left > 0), lane exiting non-69 (e.g. rc=1) while expired, or an edge host exiting rc=69 are not tagged with expired login",
+      "Recovery resets state: a refresh exiting 0 that rotates the token (left > LOGIN_REFRESH_BEFORE) clears failure counters immediately without firing a stale expiry notice, and a later expiry episode logs once again",
+      "Signed-out login (no refreshToken) keeps existing signed-out reporting without falsely logging refresh-failed expiry"
+    ]
+  },
+  {
+    "criterion": "Checks not run",
+    "pass": true,
+    "evidence": "All gate targets ran and passed on this branch via the local macOS build lane (`rig run build`) with zero skipped, weakened, or out-of-scope changes (the branch diff against origin/main is solely `addons/remote-control/ccmorph-rc-hosts`, `tests/rc_hosts_test.py`, and `.hive/acceptance.json`): `make shim` exit 0, `make check-psgrace` exit 0 (`ok github.com/akleizor/ccmorph/util`), `make boundaries` exit 0 (`OK - No warnings found`), `make gate-configure` exit 0 (`PASS cli_configure_test`), `rig run build -- make gate-launch` exit 0 (`All 23 tests passed`), `rig run build -- make gate-install` exit 0, `rig run build -- make gate-py` exit 0 (`2270 passed, 1 skipped, 155 subtests passed` — the single skip is pre-existing on macOS), and all five Go test variants sequentially (`rig run build -- make test-go-default`, `test-go-umask`, `test-go-proxy`, `test-go-session`, `test-go-tier`) exit 0. Only under the parallel `-j5` storm of top-level `make gate` did main's unmodified `TestGCStaleSweepsUnderABracketedRoot` miss its 1 s process-scan budget (~1.01 s); it passed in all five sequential Go variant runs without touching any Go file. The verification driver (`.agents/skills/verify-ccmorph/bin/verify-ccmorph --changed ...`) exited 0 (no Go CLI feature paths modified)."
+  }
+]
