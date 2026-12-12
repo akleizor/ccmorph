@@ -165,3 +165,12 @@ func envAny(names ...string) string {
 	}
 	return ""
 }
+
+// HTTPSProxy returns the ambient HTTPS proxy from getenv (HTTPS_PROXY before
+// https_proxy, matching net/http's httpproxy precedence), parsed through Parse.
+func HTTPSProxy(getenv func(string) string) *url.URL {
+	if v := getenv("HTTPS_PROXY"); v != "" {
+		return Parse(v)
+	}
+	return Parse(getenv("https_proxy"))
+}

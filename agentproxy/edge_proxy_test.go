@@ -1,6 +1,7 @@
 package agentproxy
 
 import (
+	"bufio"
 	"bytes"
 	"crypto/rand"
 	"crypto/rsa"
@@ -885,5 +886,86 @@ func TestEdgeProxyConsumesTheKeyEvenWhenItCannotStart(t *testing.T) {
 	}
 	if _, err := os.Stat(keyFile); err == nil {
 		t.Fatal("the key file stayed after a refused start")
+	}
+}
+
+// EdgeMain reads HTTPS_PROXY and forwards non-exempt CONNECT tunnels through it.
+func TestEdgeProxyHonorsHTTPSProxy(t *testing.T) {
+	if os.Getenv("EDGE_PROXY_UPSTREAM_HELPER") == "1" {
+		os.Exit(EdgeMain(strings.Split(os.Getenv("EDGE_PROXY_ARGS"), " "), os.Stdout, os.Stderr))
+	}
+	var mu sync.Mutex
+	var seenConnects []string
+	upProxy := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodConnect {
+			http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+			return
+		}
+		mu.Lock()
+		seenConnects = append(seenConnects, r.Host)
+		mu.Unlock()
+		hj, ok := w.(http.Hijacker)
+		if !ok {
+			w.WriteHeader(http.StatusInternalServerError)
+			return
+		}
+		c, _, err := hj.Hijack()
+		if err != nil {
+			return
+		}
+		c.Write([]byte("HTTP/1.1 200 Connection Established\r\n\r\nOK-FROM-UPSTREAM-PROXY"))
+		c.Close()
+	}))
+	defer upProxy.Close()
+
+	state := t.TempDir()
+	keyFile := filepath.Join(state, "route-key.1.up")
+	write(t, keyFile, []byte("sk-route-key"))
+	started, _ := procStarted(os.Getpid())
+
+	for _, k := range []string{"HTTP_PROXY", "http_proxy", "HTTPS_PROXY", "https_proxy", "ALL_PROXY", "all_proxy", "NO_PROXY", "no_proxy"} {
+		t.Setenv(k, "")
+	}
+	t.Setenv("HTTPS_PROXY", upProxy.URL)
+	cmd := exec.Command(os.Args[0], "-test.run=^TestEdgeProxyHonorsHTTPSProxy$")
+	cmd.Env = append(os.Environ(),
+		"EDGE_PROXY_UPSTREAM_HELPER=1",
+		"EDGE_PROXY_ARGS=--listen 127.0.0.1:0 --ca-dir "+filepath.Join(state, "ca"),
+		"RC_UPSTREAM=http://127.0.0.1:9", "RC_KEY_FILE="+keyFile, "RC_PARENT_PID="+itoa(os.Getpid()),
+		"RC_PARENT_STARTED="+started, "RC_INFERENCE="+filepath.Join(state, "inference"), "RC_TIERS={}")
+	var errs, out syncBuf
+	cmd.Stderr = &errs
+	cmd.Stdout = &out
+	if err := cmd.Start(); err != nil {
+		t.Fatal(err)
+	}
+	defer func() { cmd.Process.Kill(); cmd.Wait() }()
+	prefix := "READY pid=" + itoa(cmd.Process.Pid) + " port="
+	waitFor(t, "the proxy ready", func() bool {
+		return strings.Contains(out.String(), prefix) && strings.Contains(out.String(), "\n")
+	})
+	_, rest, _ := strings.Cut(out.String(), prefix)
+	port, _, _ := strings.Cut(rest, "\n")
+
+	conn, err := net.DialTimeout("tcp4", "127.0.0.1:"+port, 3*time.Second)
+	if err != nil {
+		t.Fatalf("dial edge-proxy: %v", err)
+	}
+	defer conn.Close()
+	conn.SetDeadline(time.Now().Add(5 * time.Second))
+	fmt.Fprintf(conn, "CONNECT example.com:443 HTTP/1.1\r\nHost: example.com:443\r\n\r\n")
+	br := bufio.NewReader(conn)
+	resp, err := http.ReadResponse(br, &http.Request{Method: http.MethodConnect})
+	if err != nil || resp.StatusCode != http.StatusOK {
+		t.Fatalf("CONNECT response = %v err=%v\n%s", resp, err, errs.String())
+	}
+	payload, _ := io.ReadAll(br)
+	if string(payload) != "OK-FROM-UPSTREAM-PROXY" {
+		t.Fatalf("tunnel payload = %q, want OK-FROM-UPSTREAM-PROXY", string(payload))
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if len(seenConnects) != 1 || seenConnects[0] != "example.com:443" {
+		t.Fatalf("upstream proxy saw %v, want [example.com:443]", seenConnects)
 	}
 }

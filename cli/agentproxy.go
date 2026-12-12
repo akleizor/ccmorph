@@ -18,6 +18,7 @@ import (
 	"time"
 
 	"github.com/akleizor/ccmorph/agentproxy"
+	"github.com/akleizor/ccmorph/netroute"
 	"github.com/akleizor/ccmorph/profile"
 	"github.com/akleizor/ccmorph/quota"
 	"github.com/akleizor/ccmorph/router"
@@ -113,14 +114,7 @@ func (l *launcher) agentProxyEnv(name string, env []string) []string {
 		}
 		o.Origin = u
 	}
-	if up := get("HTTPS_PROXY"); up == "" {
-		o.Upstream, _ = url.Parse(get("https_proxy"))
-	} else {
-		o.Upstream, _ = url.Parse(up)
-	}
-	if o.Upstream != nil && o.Upstream.Host == "" {
-		o.Upstream = nil
-	}
+	o.Upstream = netroute.HTTPSProxy(get)
 	extra := get("NODE_EXTRA_CA_CERTS")
 	h, bundle, err := l.startAgentHop(o, extra)
 	if err != nil {

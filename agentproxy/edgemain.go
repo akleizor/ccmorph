@@ -11,6 +11,8 @@ import (
 	"strconv"
 	"strings"
 	"syscall"
+
+	"github.com/akleizor/ccmorph/netroute"
 )
 
 // EdgeMain is `ccmorph-core edge-proxy`: the Remote Control edge's proxy,
@@ -95,7 +97,7 @@ func EdgeMain(args []string, stdout, stderr io.Writer) int {
 	if err := e.PublishHeld(); err != nil {
 		return fail("held record: %v", err)
 	}
-	p, err := Start(ca, Options{Listen: *listen, Edge: e, Dir: e.AgentsDir(), Profile: os.Getenv("RC_ROUTE_PROFILE"), Logf: func(f string, a ...any) {
+	p, err := Start(ca, Options{Listen: *listen, Edge: e, Dir: e.AgentsDir(), Profile: os.Getenv("RC_ROUTE_PROFILE"), Upstream: netroute.HTTPSProxy(os.Getenv), Logf: func(f string, a ...any) {
 		e.logf(f, a...)
 		fmt.Fprintf(stderr, f+"\n", a...)
 	}})
