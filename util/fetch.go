@@ -197,11 +197,11 @@ func ProbeVerdict(code string) ProbeStatus {
 	}
 }
 
-// isLoopbackURL reports whether raw parses as an http/https URL targeting this
+// IsLoopbackURL reports whether raw parses as an http/https URL targeting this
 // machine's loopback (127.0.0.0/8, ::1, or localhost). curl does not exempt
 // numeric loopback from all_proxy/http_proxy, so curlFed bypasses ambient
 // proxies for these targets only (#1243).
-func isLoopbackURL(raw string) bool {
+func IsLoopbackURL(raw string) bool {
 	u, err := url.Parse(raw)
 	if err != nil {
 		return false
@@ -220,6 +220,8 @@ func isLoopbackURL(raw string) bool {
 	ip := net.ParseIP(host)
 	return ip != nil && ip.IsLoopback()
 }
+
+func isLoopbackURL(raw string) bool { return IsLoopbackURL(raw) }
 
 // curlArgsFor prefixes args with `--noproxy *` when any URL argument targets
 // this machine's loopback, leaving non-loopback requests untouched so proxied

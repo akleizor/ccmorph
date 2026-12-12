@@ -41,9 +41,11 @@ func ApplyLocal(errw io.Writer) {
 }
 
 // LocalProxyVerb is `ccmorph-core util local-proxy <url>`: applies local.sh and
-// prints the proxy URL the environment resolves for <url> (empty when direct).
-// Python add-ons (ccmorph-rc-hosts) call it so they share the core's local.sh
-// parser and netroute's HTTPS_PROXY/NO_PROXY rules instead of re-implementing either.
+// prints the non-loopback proxy URL the environment resolves for <url> (empty
+// when direct or when the resolved proxy targets loopback, such as an inherited
+// local edge). Python add-ons (ccmorph-rc-hosts) call it so they share the
+// core's local.sh parser, netroute's HTTPS_PROXY/NO_PROXY rules, and Go's
+// loopback detection instead of re-implementing any of them.
 func LocalProxyVerb(args []string, _ io.Reader, out, errw io.Writer) int {
 	if len(args) != 1 {
 		fmt.Fprintln(errw, "usage: ccmorph-core util local-proxy <url>")
@@ -60,7 +62,7 @@ func LocalProxyVerb(args []string, _ io.Reader, out, errw io.Writer) int {
 		fmt.Fprintln(errw, "local-proxy:", err)
 		return 1
 	}
-	if via != nil {
+	if via != nil && !util.IsLoopbackURL(via.String()) {
 		fmt.Fprintln(out, via.String())
 	}
 	return 0
