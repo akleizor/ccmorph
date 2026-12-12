@@ -4,6 +4,8 @@ import json
 import os
 import re
 import subprocess
+import sys
+import tempfile
 import threading
 import time
 import types
@@ -15,7 +17,7 @@ from types import SimpleNamespace
 import pytest
 
 from support import (HANG_TIMEOUT, ScriptedPopen, _ScriptedTime, load_script, needs_loopback,
-                     port_outside_the_ephemeral_pool, proxy_took)
+                     port_outside_the_ephemeral_pool, proxy_took, wait_until)
 
 SCRIPT = Path(__file__).resolve().parent.parent / "addons" / "remote-control" / "ccmorph-rc-hosts"
 
@@ -6047,6 +6049,600 @@ def test_a_refresh_turn_that_never_exits_is_killed_and_replaced(monkeypatch):
     m.keep_login_fresh(clock, float(m.LOGIN_REFRESH_DEADLINE))
     assert runs[0].killed                               # past it: killed, not waited on
     assert len(runs) == 2 and clock.refresher is runs[1]   # and replaced at once
+
+
+# ---- a failed login-refresh turn says why, and the expiry it was heading for
+# gets named before a lane pays for it in rc=69 ----
+
+
+def _refresh_turn(monkeypatch, rc=1, out=b"", err=b"", cmd=None):
+    """The supervisor for the refresh-turn capture tests: a scripted `claude`
+    that writes `out`/`err` into whatever capture the supervisor handed it and
+    answers `rc` when polled. `login` is the keychain's `claudeAiOauth` (its own
+    tokens are the canaries the redaction test watches); `wall` is the clock."""
+    m = load()
+    wall = [1000.0]
+    monkeypatch.setattr(m, "time", _ScriptedTime(m.time, wall, m.time.sleep))
+    login = {"expiresAt": (wall[0] + 300.0) * 1000, "refreshToken": "tok-refresh",
+             "accessToken": "tok-access"}
+    monkeypatch.setattr(m, "account_login", lambda: dict(login))
+
+    class RC:
+        PROXY_ENV = ("HTTPS_PROXY",)
+
+        @staticmethod
+        def account_candidates():
+            return ["acct"]
+
+        @staticmethod
+        def profile_env(name):
+            return {"CLAUDE_CONFIG_DIR": f"/p/{name}"}
+
+        @staticmethod
+        def strip_env():
+            return ("CLAUDE_CODE_OAUTH_TOKEN",)
+    monkeypatch.setattr(m, "rc_module", lambda: RC)
+    if cmd is not None:
+        monkeypatch.setattr(m, "LOGIN_REFRESH_CMD", cmd)
+    runs = []
+
+    class Turn:
+        returncode = rc
+
+        def __init__(self, argv, env, **kw):
+            self.argv, self.env = argv, env
+            self.stdout, self.stderr = kw["stdout"], kw["stderr"]
+            if out:
+                self.stdout.write(out)
+            if err:
+                self.stderr.write(err)
+            runs.append(self)
+
+        def poll(self):
+            return rc
+
+        def kill(self):
+            pass
+
+        def wait(self, timeout=None):
+            return rc
+    monkeypatch.setattr(m, "subprocess", ScriptedPopen(m.subprocess, Turn))
+    return m, wall, login, runs
+
+
+@pytest.mark.parametrize("out, err, want", [
+    pytest.param(b"", b"Invalid API key error\n", "Invalid API key error", id="stderr-only"),
+    pytest.param(b"login rejected on stdout\n", b"", "login rejected on stdout", id="stdout-only"),
+    pytest.param(b"second half\n", b"first half\n",
+                 "stderr: first half | stdout: second half", id="both-streams"),
+    pytest.param(b"", b"", "<no output>", id="no-output"),
+])
+def test_login_refresh_failure_keeps_the_turn_output_in_the_log(monkeypatch, capsys, out, err, want):
+    """#1405: `claude -p` puts its errors on either stream and the old turn
+    dropped both, so 2026-12-12's failing refreshes logged nothing but the exit
+    code. Every non-zero turn now logs the command it ran, its exit code, and
+    what it printed -- one of these four shapes, never a bare number."""
+    m, wall, login, runs = _refresh_turn(monkeypatch, rc=2, out=out, err=err)
+    clock = m.Clock()
+    m.keep_login_fresh(clock, 0.0)                      # the window is open: turn starts
+    m.keep_login_fresh(clock, 20.0)                     # ... and fails: the cause is logged
+    lines = [l for l in capsys.readouterr().out.splitlines() if "exited 2" in l]
+    assert len(lines) == 1
+    assert "`claude -p ok --model haiku" in lines[0]    # the command, quotable as run
+    assert "--no-session-persistence`" in lines[0]
+    assert want in lines[0]
+    assert clock.refresher is None                      # the turn is done: nothing held
+    assert clock.refresher_out is None and clock.refresher_err is None
+
+
+def test_refresh_output_folds_two_streams_into_one_line():
+    """format_refresh_output: stderr alone, stdout alone, identical text once,
+    differing text both, nothing at all, and the 500-character bound."""
+    m = load()
+    both = m.format_refresh_output(io.BytesIO(b"second half\n"), io.BytesIO(b"first half\n"))
+    assert both == "stderr: first half | stdout: second half"
+    assert m.format_refresh_output(None, io.BytesIO(b"only err\n")) == "only err"
+    assert m.format_refresh_output(io.BytesIO(b"only out\n"), None) == "only out"
+    assert m.format_refresh_output(io.BytesIO(b"same\n"), io.BytesIO(b"same\n")) == "same"
+    assert m.format_refresh_output(io.BytesIO(b""), io.BytesIO(b"")) == "<no output>"
+    flood = m.LOGIN_REFRESH_ERR_CAP + 50
+    capped = m.format_refresh_output(None, io.BytesIO(b"y" * flood))
+    # cut from both ends: exactly the cap, with the dropped middle named by a
+    # marker between a kept head and a kept tail: the last words a turn printed
+    # are usually the cause, and a head-only cut must not be allowed to hide them.
+    assert len(capped) == m.LOGIN_REFRESH_ERR_CAP
+    assert capped.strip("y") == " ... "
+    # When both streams overflow, each stream keeps its own tail so verbose
+    # stdout cannot push stderr's final OAuth error into the dropped middle.
+    both_flood = m.format_refresh_output(
+        io.BytesIO(b"status\n" * 200 + b"stdout final note\n"),
+        io.BytesIO(b"warning\n" * 1100 + b"Error: OAuth refresh token rejected\n"),
+    )
+    assert len(both_flood) <= m.LOGIN_REFRESH_ERR_CAP
+    assert "Error: OAuth refresh token rejected" in both_flood
+    assert both_flood.endswith("stdout final note")
+    assert m.format_refresh_output(None, io.BytesIO(b"ok line\r\nsecond\r")) == "ok line / second"
+
+
+def test_refresh_turn_capture_redacts_secrets(monkeypatch, capsys):
+    """INTENT #5: the turn's own tokens, and any bearer/API-key/proxy credential
+    it echoes, reach rc-hosts.log only as [redacted]."""
+    noisy = (b"refresh tok-refresh access tok-access Bearer abc123.def456 "
+             b"sk-ant-ABC123456789_zy failed via http://user:pw@proxy:3128/pool\n")
+    m, wall, login, runs = _refresh_turn(monkeypatch, rc=4, err=noisy)
+    clock = m.Clock()
+    m.keep_login_fresh(clock, 0.0)
+    m.keep_login_fresh(clock, 20.0)
+    lines = [l for l in capsys.readouterr().out.splitlines() if "exited 4" in l]
+    assert len(lines) == 1 and "[redacted]" in lines[0]
+    for secret in ("tok-refresh", "tok-access", "abc123.def456", "sk-ant-ABC123456789_zy",
+                   "user:pw@"):
+        assert secret not in lines[0]
+    assert "http://[redacted]@proxy:3128/pool" in lines[0]
+    assert "Bearer [redacted]" in lines[0]
+
+
+def test_refresh_turn_capture_collapses_real_output_to_one_bounded_line(tmp_path, monkeypatch,
+                                                                        capsys):
+    """The capture files, not a pipe: this child writes 200 KB to stderr while
+    nobody reads until it exits (a PIPE would fill and deadlock it), and the
+    turn must still land as one bounded log line. The unlinked files leave the
+    private temp dir exactly as empty as they found it (#1405, Gate Rule #2)."""
+    m = load()
+    scratch = tmp_path / "private-tmp"
+    scratch.mkdir()
+    monkeypatch.setattr(tempfile, "tempdir", str(scratch))   # the script's tempfile lands here
+    flood = 200_000
+    script = ("import sys\n"
+              "sys.stdout.write('done line\\n')\n"
+              "sys.stderr.write('\\x1b[31mred\\x1b[0m\\r')\n"
+              "sys.stderr.write('x' * %d)\n"
+              "sys.stderr.write('\\x00 trailing line\\n')\n"
+              "sys.exit(3)\n" % flood)
+    monkeypatch.setattr(m, "LOGIN_REFRESH_CMD", (sys.executable, "-I", "-c", script))
+    left = 300.0
+    now_real = time.time()
+    login = {"expiresAt": (now_real + left) * 1000, "refreshToken": "tok-refresh",
+             "accessToken": "tok-access"}
+    monkeypatch.setattr(m, "account_login", lambda: dict(login))
+
+    class RC:
+        PROXY_ENV = ()
+
+        @staticmethod
+        def account_candidates():
+            return ["acct"]
+
+        @staticmethod
+        def profile_env(name):
+            return {"CLAUDE_CONFIG_DIR": f"/p/{name}"}
+
+        @staticmethod
+        def strip_env():
+            return ()
+    monkeypatch.setattr(m, "rc_module", lambda: RC)
+    clock = m.Clock()
+    m.keep_login_fresh(clock, time.time())
+    assert clock.refresher is not None
+    assert wait_until(lambda: clock.refresher.poll() is not None, HANG_TIMEOUT)
+    m.keep_login_fresh(clock, time.time())              # reap the finished turn
+    lines = [l for l in capsys.readouterr().out.splitlines() if "exited 3" in l]
+    assert len(lines) == 1
+    line = lines[0]
+    assert "\x1b" not in line and "\r" not in line and "\n" not in line
+    detail = line.split("exited 3: ", 1)[1]
+    # bounded, and bounded from both ends: each stream's last words must
+    # survive a 200 KB flood -- a line ending in an ellipsis while the turn's
+    # final error sits unread at the tail of the capture is the failure.
+    assert len(detail) <= m.LOGIN_REFRESH_ERR_CAP
+    assert " ... " in detail
+    assert detail.endswith("trailing line | stdout: done line")
+    assert "red / " in detail                            # folded: ANSI stripped, lines joined
+    assert clock.refresher is None
+    assert clock.refresher_out is None and clock.refresher_err is None
+    assert os.listdir(scratch) == []                     # unlinked: nothing of the turn survives
+
+
+def test_login_refresh_kill_logs_the_command_and_captured_output(monkeypatch, capsys):
+    """A turn killed at the deadline is a failed turn too: the kill line names
+    the command, the captured text, and the streams close before the
+    replacement turn opens its own."""
+    m, left, reads, runs = _login_refresh(monkeypatch)
+    left[0] = 300.0
+
+    class Stuck:
+        killed = False
+
+        def __init__(self, argv, env, **kw):
+            kw["stderr"].write(b"turn said: oauth token rejected\n")
+            self.stdout, self.stderr = kw["stdout"], kw["stderr"]
+            runs.append(self)
+
+        def poll(self):
+            return None
+
+        def kill(self):
+            self.killed = True
+
+        def wait(self, timeout=None):
+            return None
+    monkeypatch.setattr(m, "subprocess", ScriptedPopen(m.subprocess, Stuck))
+    clock = m.Clock()
+    m.keep_login_fresh(clock, 0.0)
+    m.keep_login_fresh(clock, float(m.LOGIN_REFRESH_DEADLINE))   # past it: killed and named
+    lines = [l for l in capsys.readouterr().out.splitlines() if "killed it" in l]
+    assert len(lines) == 1
+    assert "`claude -p ok --model haiku" in lines[0]
+    assert f"after {m.LOGIN_REFRESH_DEADLINE} s; killed it: turn said: oauth token rejected" \
+        in lines[0]
+    assert runs[0].killed and runs[0].stderr.closed      # the killed turn's capture is closed
+    assert clock.refresher_out is not None and clock.refresher_out is not runs[0].stderr
+    assert clock.refresh_failures == 1
+    assert clock.last_refresh_error == (
+        f"killed after {m.LOGIN_REFRESH_DEADLINE} s: turn said: oauth token rejected")
+
+
+def test_login_refresh_that_cannot_start_logs_the_command_and_cause(monkeypatch, capsys):
+    """A refresh that never even spawned (no memory, a refused fork) is logged
+    with the command it would have run and the OS's reason, and leaves no
+    capture file behind (#1405: the old line quoted the OSError alone)."""
+    m, left, reads, runs = _login_refresh(monkeypatch)
+    left[0] = 300.0
+
+    class NoStart:
+        def __init__(self, argv, env, **kw):
+            raise OSError(13, "cannot spawn claude")
+    monkeypatch.setattr(m, "subprocess", ScriptedPopen(m.subprocess, NoStart))
+    clock = m.Clock()
+    m.keep_login_fresh(clock, 0.0)
+    lines = [l for l in capsys.readouterr().out.splitlines() if "failed to start" in l]
+    assert len(lines) == 1
+    assert "`claude -p ok --model haiku" in lines[0] and "cannot spawn claude" in lines[0]
+    assert clock.refresher is None
+    assert clock.refresher_out is None and clock.refresher_err is None   # opened, then closed
+    assert clock.refresh_failures == 1
+    assert clock.last_refresh_error.startswith("failed to start:")
+
+
+def test_login_refresh_exiting_zero_closes_capture_and_logs_no_failure(monkeypatch, capsys):
+    """The success path stays silent and leaves nothing open: a healthy turn's
+    capture closes and no failure line or counter appears."""
+    m, wall, login, runs = _refresh_turn(monkeypatch, rc=0)
+    clock = m.Clock()
+    m.keep_login_fresh(clock, 0.0)
+    turn = runs[0]
+    m.keep_login_fresh(clock, 20.0)
+    out = capsys.readouterr().out
+    assert "exited" not in out and "failed" not in out
+    assert turn.stdout.closed and turn.stderr.closed
+    assert clock.refresher is None
+    assert clock.refresher_out is None and clock.refresher_err is None
+    assert clock.refresh_failures == 0 and clock.last_refresh_error == ""
+
+
+def _expiry_refresh(monkeypatch):
+    """The supervisor for the countdown-to-expiry episode: the scripted `claude`
+    fails while `failing[0]`, the wall clock `wall`, and the keychain `login`
+    move on the test's word."""
+    m = load()
+    wall = [1000.0]
+    monkeypatch.setattr(m, "time", _ScriptedTime(m.time, wall, m.time.sleep))
+    login = {"expiresAt": (wall[0] + 300.0) * 1000, "refreshToken": "refresh"}
+    monkeypatch.setattr(m, "account_login", lambda: dict(login))
+
+    class RC:
+        PROXY_ENV = ("HTTPS_PROXY",)
+
+        @staticmethod
+        def account_candidates():
+            return ["acct"]
+
+        @staticmethod
+        def profile_env(name):
+            return {"CLAUDE_CONFIG_DIR": f"/p/{name}"}
+
+        @staticmethod
+        def strip_env():
+            return ("CLAUDE_CODE_OAUTH_TOKEN",)
+    monkeypatch.setattr(m, "rc_module", lambda: RC)
+    runs = []
+    failing = [True]
+
+    class Turn:
+        def __init__(self, argv, env, **kw):
+            kw["stderr"].write(b"token rejected by the server\n")
+            runs.append(self)
+
+        @property
+        def returncode(self):
+            return 1 if failing[0] else 0
+
+        def poll(self):
+            return self.returncode
+
+        def kill(self):
+            pass
+
+        def wait(self, timeout=None):
+            return None
+    monkeypatch.setattr(m, "subprocess", ScriptedPopen(m.subprocess, Turn))
+    return m, wall, login, runs, failing
+
+
+def _expired_lane(m, tmp_path, name, rc, started):
+    """A folder host whose process has just exited with `rc`, ready for a
+    tend() that reads the clock."""
+    h = m.Host(str(tmp_path / name), "route")
+    h.proc, h.started = FakeProc(rc), started
+    return h
+
+
+def test_login_refresh_expiry_logs_the_named_failure_once(monkeypatch, capsys):
+    """#1405: the 04:48-05:00 block failed its refreshes while the countdown
+    ran, reached expiry, and nothing named the failure until every lane paid.
+    The named failure now fires once, at expiry -- even when the first tick
+    past expiresAt lands inside the retry cooldown -- and recovers cleanly."""
+    m, wall, login, runs, failing = _expiry_refresh(monkeypatch)
+    clock = m.Clock()
+    m.keep_login_fresh(clock, 0.0)                   # window open (300 s left): turn 1
+    m.keep_login_fresh(clock, 20.0)                  # turn 1 fails: the cause is logged
+    assert "exited 1: token rejected by the server" in capsys.readouterr().out
+    m.keep_login_fresh(clock, 140.0)                 # retry window passed: turn 2
+    m.keep_login_fresh(clock, 160.0)                 # turn 2 fails
+    m.keep_login_fresh(clock, 280.0)                 # ... turn 3
+    m.keep_login_fresh(clock, 300.0)                 # turn 3 fails
+    out = capsys.readouterr().out
+    assert "expired after refresh failed" not in out     # left > 0: too early to name it
+    wall[0] = 1301.0                                     # expiry passes between ticks
+    m.keep_login_fresh(clock, 320.0)                   # inside the cooldown: still named
+    m.keep_login_fresh(clock, 330.0)                   # further ticks: never a second time
+    m.keep_login_fresh(clock, 400.0)                   # turn 4 goes and fails...
+    m.keep_login_fresh(clock, 420.0)
+    out = capsys.readouterr().out
+    named = [l for l in out.splitlines() if "expired after refresh failed" in l]
+    assert len(named) == 1
+    assert "account acct login expired after refresh failed (3 attempts" in named[0]
+    assert "last: exited 1: token rejected by the server" in named[0]
+    assert "bridge lanes may exit rc=69 until refreshed" in named[0]
+    assert "fix: ccmorph login acct" in named[0]
+    assert clock.refresh_failures == 4 and clock.refresh_expired_reported
+    failing[0] = False
+    m.keep_login_fresh(clock, 540.0)                  # window still open: turn 5
+    login["expiresAt"] = (wall[0] + 3600.0) * 1000    # the turn rotates the token
+    m.keep_login_fresh(clock, 560.0)                  # turn 5 exits 0: the state clears
+    assert clock.refresh_failures == 0 and clock.last_refresh_error == ""
+    assert not clock.refresh_expired_reported
+    assert "expired after refresh failed" not in capsys.readouterr().out   # no stale notice
+    wall[0] = 5501.0                                   # hours later: the next countdown is already
+    login["expiresAt"] = (wall[0] - 60.0) * 1000       # past expiry before its refresh even runs
+    failing[0] = True
+    m.keep_login_fresh(clock, clock.next_login_check)  # turn 6 starts (the keychain is due)
+    m.keep_login_fresh(clock, clock.next_login_check + 20.0)   # turn 6 fails: episode 2 is named
+    out = capsys.readouterr().out                     # only episode 2's lines remain here
+    assert out.count("expired after refresh failed") == 1      # the episode fires again...
+    assert "(1 attempt; last: exited 1: token rejected by the server)" in out   # ... once, singular
+
+
+def test_login_refresh_expiry_notice_precedes_a_lane_rc69_exit(monkeypatch, tmp_path, capsys):
+    """A lane can exit rc=69 in the seconds after expiresAt, before the next
+    20 s refresh tick: the named failure must still come first, and the lane's
+    own line must say the login's expiry is why."""
+    m, wall, login, runs, failing = _expiry_refresh(monkeypatch)
+    clock = m.Clock()
+    m.keep_login_fresh(clock, 0.0)                   # turn 1
+    m.keep_login_fresh(clock, 20.0)                  # turn 1 fails (refresh_failures == 1)
+    wall[0] = 1301.0                                 # expiry passes after that tick
+    h = _expired_lane(m, tmp_path, "repo", m.LANE_UNAVAILABLE_RC, wall[0])
+    h.tend(wall[0], clock=clock)                     # the lane reaps before any refresh tick
+    out = capsys.readouterr().out
+    assert out.index("expired after refresh failed") < out.index("exited rc=69")
+    lane = [l for l in out.splitlines() if "exited rc=69" in l]
+    assert len(lane) == 1
+    assert "(account login expired; refresh failed)" in lane[0]
+    m.keep_login_fresh(clock, 140.0)                 # the next refresh tick must not repeat it
+    assert capsys.readouterr().out.count("expired after refresh failed") == 0
+
+
+def test_lane_rc69_exits_tie_to_the_expired_login_once_per_lane(monkeypatch, tmp_path, capsys):
+    """2026-12-12 05:00: every lane exited rc=69. Each lane's exit line ties
+    itself to the expired login; the named failure still stands alone."""
+    m, wall, login, runs, failing = _expiry_refresh(monkeypatch)
+    clock = m.Clock()
+    m.keep_login_fresh(clock, 0.0)
+    m.keep_login_fresh(clock, 20.0)                  # one failed refresh
+    wall[0] = 1301.0
+    hosts = [_expired_lane(m, tmp_path, f"repo-{k}", m.LANE_UNAVAILABLE_RC, wall[0])
+             for k in ("a", "b", "c")]
+    for h in hosts:
+        h.tend(wall[0], clock=clock)
+    out = capsys.readouterr().out
+    assert out.count("expired after refresh failed") == 1
+    assert out.count("exited rc=69") == 3
+    assert out.count("(account login expired; refresh failed)") == 3
+
+
+def test_lane_rc69_is_not_blamed_on_a_fresh_or_unexpired_login(tmp_path, capsys):
+    """The tie is only ever the truth: a fresh login, a different exit code,
+    and an edge host each keep the old wording and fire no expiry notice --
+    while the true case, in the same test, gets its tag (and fails before the
+    change, where a lane's rc=69 never named the login)."""
+    m = load()
+    now = time.time()
+    clock = m.Clock()                                # the true case first
+    clock.login_expires_at = now - 1.0
+    clock.refresh_failures = 1
+    clock.last_refresh_error = "exited 1: nope"
+    clock.refresh_profile = "acct"
+    _expired_lane(m, tmp_path, "repo", m.LANE_UNAVAILABLE_RC, now).tend(now, clock=clock)
+    out = capsys.readouterr().out
+    assert "(account login expired; refresh failed)" in out
+    assert "account acct login expired after refresh failed (1 attempt; last: exited 1: nope)" in out
+    fresh = m.Clock()                                # a fresh login: no tie-in
+    fresh.login_expires_at = now + 600.0
+    fresh.refresh_failures = 1
+    _expired_lane(m, tmp_path, "fresh", m.LANE_UNAVAILABLE_RC, now).tend(now, clock=fresh)
+    _expired_lane(m, tmp_path, "other-rc", 1, now).tend(now, clock=clock)   # rc=1 while expired
+    edge_clock = m.Clock()                           # an edge host is not a folder lane
+    edge_clock.login_expires_at = now - 1.0
+    edge_clock.refresh_failures = 1
+    edge = _expired_lane(m, tmp_path, "edge", m.LANE_UNAVAILABLE_RC, now)
+    edge.edge = True
+    edge.tend(now, clock=edge_clock)
+    out2 = capsys.readouterr().out
+    assert "account login expired" not in out2
+    assert "exited rc=1 after" in out2               # the unchanged wording for any other rc
+    assert not edge_clock.refresh_expired_reported   # the edge's 69 fired no notice
+
+
+def test_login_refresh_signed_out_after_failures_reports_signed_out_not_expiry(monkeypatch, capsys):
+    """An account that signs out mid-episode is the signed-out line's news: the
+    refresh episode ends with it and no rc=69 notice follows it."""
+    m, wall, login, runs, failing = _expiry_refresh(monkeypatch)
+    clock = m.Clock()
+    m.keep_login_fresh(clock, 0.0)
+    m.keep_login_fresh(clock, 20.0)                  # one failed refresh
+    wall[0] = 1301.0                                 # expiry passes
+    del login["refreshToken"]                        # the account is signed out now
+    m.keep_login_fresh(clock, 140.0)
+    out = capsys.readouterr().out
+    assert "account acct is signed out; fix: ccmorph login acct" in out
+    assert "expired after refresh failed" not in out
+    assert clock.refresh_failures == 0 and not clock.refresh_expired_reported
+
+
+def test_refresh_turn_keeps_its_cause_when_the_temp_dir_cannot_be_written(tmp_path, monkeypatch,
+                                                                           capsys):
+    """The capture's fallback is the supervisor's own state directory: when the
+    system temp dir refuses writes -- the read-only /tmp a locked-down machine
+    runs with -- a failed turn must still keep its stderr there, because the
+    fallback discarding it was the fallback losing the cause (#1405)."""
+    m, wall, login, runs = _refresh_turn(monkeypatch, rc=5, err=b"keychain locked\n")
+    real = tempfile.TemporaryFile
+
+    def unwritable(dir=None, **kw):
+        if dir is None:                       # the system temp dir is read-only here
+            raise OSError(30, "Read-only file system")
+        return real(dir=dir, **kw)
+    monkeypatch.setattr(m.tempfile, "TemporaryFile", unwritable)
+    monkeypatch.setattr(m, "LOGS", tmp_path / "state-logs")
+    clock = m.Clock()
+    m.keep_login_fresh(clock, 0.0)
+    m.keep_login_fresh(clock, 20.0)
+    out = capsys.readouterr().out
+    assert "exited 5: keychain locked" in out          # the cause survived the fallback
+    assert clock.refresher_captured
+    assert os.listdir(tmp_path / "state-logs") == []   # unlinked there too: nothing to sweep
+
+
+def test_refresh_turn_with_no_capture_anywhere_says_so_in_the_failure_line(tmp_path, monkeypatch,
+                                                                        capsys):
+    """When even the state directory cannot hold the capture file there is
+    nowhere on the machine to keep the turn's text; the failure line then says
+    the output was not captured -- a "<no output>" there would read as a turn
+    that printed nothing, which is a different (and for 2026-12-12, false) story."""
+    m, wall, login, runs = _refresh_turn(monkeypatch, rc=6)
+
+    class QuietTurn:                          # a turn that runs without any capture
+        returncode = 6
+
+        def __init__(self, argv, env, **kw):
+            runs.append(self)
+
+        def poll(self):
+            return 6
+
+        def kill(self):
+            pass
+
+        def wait(self, timeout=None):
+            return 6
+    monkeypatch.setattr(m, "subprocess", ScriptedPopen(m.subprocess, QuietTurn))
+    monkeypatch.setattr(m.tempfile, "TemporaryFile",
+                        lambda *a, **kw: (_ for _ in ()).throw(OSError(30, "Read-only")))
+    blocker = tmp_path / "blocker"            # a file where the fallback's directory wants to be
+    blocker.write_text("")
+    monkeypatch.setattr(m, "LOGS", blocker / "logs")
+    clock = m.Clock()
+    m.keep_login_fresh(clock, 0.0)
+    m.keep_login_fresh(clock, 20.0)
+    out = capsys.readouterr().out
+    assert "exited 6: <output not captured: no temp file could be opened>" in out
+    assert "<no output>" not in out
+
+
+def test_refresh_turn_capture_redacts_a_proxy_password_with_a_slash(monkeypatch, capsys):
+    """profile's own redactor treats `user:pass/wd@host` and `:pass@host` as
+    secrets (profile/redact.go); the refresh sanitizer must agree -- cut
+    through the last "@" of the URL token so passwords with "/", "@" or an
+    empty username never reach the log."""
+    noisy = (b"connect failed: http://user:fake-proxy/secret" + b"@" +   # joined so the
+             b"proxy" + b".invalid:3128/pool via "                       # fixture stays split
+             b"http://user:p" + b"@" + b"ss/word" + b"@" + b"proxy" + b".invalid:3128 and "
+             b"http://:empty-user-pw" + b"@" + b"proxy" + b".invalid:3128\n")
+    m, wall, login, runs = _refresh_turn(monkeypatch, rc=4, err=noisy)
+    clock = m.Clock()
+    m.keep_login_fresh(clock, 0.0)
+    m.keep_login_fresh(clock, 20.0)
+    lines = [l for l in capsys.readouterr().out.splitlines() if "exited 4" in l]
+    assert len(lines) == 1
+    for secret in ("fake-proxy/secret", "ss/word", "empty-user-pw"):
+        assert secret not in lines[0]
+    assert "http://[redacted]@proxy.invalid:3128/pool" in lines[0]
+    assert lines[0].count("http://[redacted]@proxy.invalid:3128") == 3
+
+
+def test_a_lane_reap_names_the_undetected_failed_refresh_before_its_rc69(monkeypatch, tmp_path,
+                                                                          capsys):
+    """The main loop reaps lanes before it runs keep_login_fresh: a refresh
+    turn that died since the last tick is still uncounted when the lane's
+    rc=69 is logged, so the named expiry landed after the line it explains
+    (#1405). The reap settles the dead turn first -- counting and logging its
+    failure, naming the expiry -- from clock state alone, keychain untouched
+    (Gate Rule #3)."""
+    m, wall, login, runs, failing = _expiry_refresh(monkeypatch)
+    reads = []
+    monkeypatch.setattr(m, "account_login", lambda: (reads.append(1), dict(login))[1])
+    clock = m.Clock()
+    m.keep_login_fresh(clock, 0.0)                   # turn 1 starts, never ticked again
+    assert clock.refresher is not None
+    del reads[:]                                   # the spawn's own read is keep's; forget it
+    wall[0] = 1301.0                                 # expiry passes; the lane dies first
+    h = _expired_lane(m, tmp_path, "repo", m.LANE_UNAVAILABLE_RC, wall[0])
+    h.tend(wall[0], clock=clock)                     # the reap, before any refresh tick
+    out = capsys.readouterr().out
+    assert reads == []                               # a reap read the clock, never the keychain
+    assert "exited 1: token rejected by the server" in out      # the turn's own cause, counted
+    assert clock.refresh_failures == 1
+    assert out.index("expired after refresh failed") < out.index("exited rc=69")
+    lane = [l for l in out.splitlines() if "exited rc=69" in l]
+    assert len(lane) == 1
+    assert "(account login expired; refresh failed)" in lane[0]
+    m.keep_login_fresh(clock, 140.0)                 # the tick that follows repeats nothing
+    out2 = capsys.readouterr().out
+    assert out2.count("expired after refresh failed") == 0
+    assert out2.count("exited 1: token rejected by the server") == 0
+
+
+def test_a_signed_out_account_blames_no_lane_exit_on_the_dead_expiry(monkeypatch, tmp_path,
+                                                                      capsys):
+    """The signed-out line retires the login the clock was timing: a lane that
+    exits rc=69 afterwards must not be blamed on an "expired login" whose
+    token was invalidated the moment the account was found gone (#1405)."""
+    m, wall, login, runs, failing = _expiry_refresh(monkeypatch)
+    clock = m.Clock()
+    m.keep_login_fresh(clock, 0.0)
+    m.keep_login_fresh(clock, 20.0)                  # one failed refresh, countdown running
+    wall[0] = 1301.0                                 # expiry passes...
+    del login["refreshToken"]                        # ... and the account is signed out
+    m.keep_login_fresh(clock, 140.0)
+    out = capsys.readouterr().out
+    assert "account acct is signed out; fix: ccmorph login acct" in out
+    assert clock.login_expires_at is None            # the clock no longer times a dead login
+    _expired_lane(m, tmp_path, "repo", m.LANE_UNAVAILABLE_RC, wall[0]).tend(wall[0], clock=clock)
+    out = capsys.readouterr().out
+    assert "exited rc=69" in out                     # the lane still reports its exit
+    assert "account login expired" not in out        # but nothing of it is blamed on the expiry
+    assert not clock.refresh_expired_reported
 
 
 def test_a_host_an_earlier_supervisor_left_running_is_restarted_when_it_lost_its_login(
