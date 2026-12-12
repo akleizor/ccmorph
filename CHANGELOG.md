@@ -7,6 +7,18 @@
 
 ## Unreleased
 
+## v0.6.2 — 2026-12-12
+
+### Added
+
+- `router`: durable split-pool registry (`pools.json`), non-blocking per-profile quota cache, pool-correct routing and Tab completion (#1376), plus unified scoring formula, continuous runway shadow price, and ledger maintenance (#1388).
+
+### Fixed
+
+- `agyadapter`: pass relative `--cli_dir_name ccmorph-strict` with atomic `settings.json` (`toolPermission=strict`), enforce single-owner ACP session claiming before `session/prompt` (closing detached sessions on 429 banners and `stop_sequence` truncation), forward `_meta` on `session/resume`, evict stored sessions only on definite not-found/invalid-fork errors (`-32602`), reply `-32601` to unknown server RPCs, strip per-turn `x-anthropic-billing-header:` from `req.System`, keep per-turn `tool_choice` `REQUIRED` out of `systemPrompt.append`, canonicalize `json.RawMessage` in `compactJSON`, label parallel delta `tool_result` blocks with tool names, preserve `tool_reference` blocks, prefer `usage_update.used` for `count_tokens` calibration, parallelize `acpPool.closeAll()`, and log content-free `agy-acp path=` telemetry (#1393).
+- `agentproxy`: give the control plane its own egress hop off the route adapter (#1389).
+- `rc-hosts`: honor `local.sh` `HTTPS_PROXY` for supervisor API calls and login refresh (#1390).
+
 ## v0.6.1 — 2026-12-12
 
 ### Added
