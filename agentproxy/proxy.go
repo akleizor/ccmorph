@@ -148,10 +148,7 @@ func Start(ca *CA, o Options) (*Proxy, error) {
 	p := &Proxy{Options: o, ca: ca, leaf: leaf, ln: ln, budget: budget}
 	tr := http.DefaultTransport.(*http.Transport).Clone()
 	tr.Proxy = func(r *http.Request) (*url.URL, error) {
-		if o.Upstream == nil {
-			return nil, nil
-		}
-		return netroute.Proxy(o.Upstream, r)
+		return hopFor(o.Upstream, r)
 	}
 	tr.TLSClientConfig = o.TLS
 	tr.ForceAttemptHTTP2 = true
@@ -435,6 +432,25 @@ func originPath(o *url.URL) string {
 
 func isInference(path string) bool {
 	return path == "/v1/messages" || strings.HasPrefix(path, "/v1/messages/")
+}
+
+// hopFor is the proxy hop one intercepted request takes. Model traffic goes to
+// the route adapter: that is the point of the edge. Everything else is the
+// control plane -- registration, worker events, OAuth -- which the adapter does
+// not serve (it answers /v1/code/* with 403 Request not allowed), so it takes
+// the machine's own proxy settings instead: the session's egress, or a direct
+// dial when none is set.
+func hopFor(upstream *url.URL, r *http.Request) (*url.URL, error) {
+	if upstream == nil {
+		return nil, nil
+	}
+	if r != nil && r.URL != nil && !isInference(r.URL.Path) {
+		if via, err := netroute.EnvProxy(r); err != nil || via != nil {
+			return via, err
+		}
+		return nil, nil
+	}
+	return netroute.Proxy(upstream, r)
 }
 
 // connect answers CONNECT: api.anthropic.com is served here over TLS with the
