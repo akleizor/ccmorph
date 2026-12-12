@@ -82,6 +82,7 @@ func Serve(args []string) int {
 		WorkDir:          workDir,
 		MinWarmWorkers:   1,
 		SessionStorePath: sessionStore,
+		PathLog:          os.Stderr,
 	}
 	s.pool.setLifecycle(baseCtx, &bg, s.MinWarmWorkers)
 	defer s.Close()

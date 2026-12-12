@@ -115,13 +115,11 @@ func toolCallSyntax(tag string) string {
 
 // formatToolInstructions builds the system preamble instructing agy to act as
 // a raw Anthropic Messages API backend and emit client tool calls via <tag>.
-func formatToolInstructions(tag string, tools []toolDef, choice *toolChoice) string {
+// Per-turn tool_choice directives belong in formatToolFooter so switching back
+// to auto on a later turn never leaves a stale REQUIRED rule in systemPrompt.append.
+func formatToolInstructions(tag string, tools []toolDef) string {
 	openTag := "<" + tag + ">"
 	closeTag := "</" + tag + ">"
-	reqLine := ""
-	if rule := toolChoiceRule(choice); rule != "" {
-		reqLine = "5. " + rule + "\n"
-	}
 	raw, _ := json.Marshal(tools)
 	return fmt.Sprintf(
 		"CRITICAL PROTOCOL INSTRUCTIONS (Anthropic Messages API Bridge):\n"+
@@ -130,8 +128,8 @@ func formatToolInstructions(tag string, tools []toolDef, choice *toolChoice) str
 			"3. To call one or more of the client's tools listed below, emit one XML block per tool call in this exact raw format (no markdown code fences around the tags):\n"+
 			"%s\n"+
 			"4. You may emit brief text before tool calls and multiple %s...%s blocks for parallel tool calls. After emitting tool call blocks, STOP immediately; do not guess or fabricate tool results.\n"+
-			"%s\nAvailable client tools (JSON):\n%s",
-		toolCallSyntax(tag), openTag, closeTag, reqLine, raw,
+			"\nAvailable client tools (JSON):\n%s",
+		toolCallSyntax(tag), openTag, closeTag, raw,
 	)
 }
 
