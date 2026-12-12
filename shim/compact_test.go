@@ -924,41 +924,51 @@ func TestCompactUsageIgnoresAndSweepsAppleDoubleSidecars(t *testing.T) {
 	}
 }
 
-func TestHasUncompactedClosedDaysAndCompactLock(t *testing.T) {
+func TestCompactUsageBackgroundSingletonAndCooldown(t *testing.T) {
 	base := stateHome(t)
 	seedCompactRow(t, base, "2026-11-17", "open.json", `{"response_id":"o","turn_id":"t"}`, 10)
-	if HasUncompactedClosedDays(base, compactNow) {
+	if hasUncompactedClosedDays(base, compactNow) {
 		t.Fatal("open day reported as uncompacted closed day")
 	}
-	seedCompactRow(t, base, "2026-11-14", "closed.json", `{"response_id":"c","turn_id":"t"}`, 10)
-	if !HasUncompactedClosedDays(base, compactNow) {
-		t.Fatal("closed day not detected")
+	compactUsageBackground(base, compactNow)
+	if info, err := os.Stat(filepath.Join(base, ".compact.lock")); err == nil && info.Size() != 0 {
+		t.Fatalf("open-only store should not stamp cooldown: size=%d", info.Size())
 	}
-	if compactBusyOrRecent(base) {
-		t.Fatal("unlocked store reported busy")
-	}
-	// Holding .compact.lock prevents a second UsageCompactMain from running.
-	lock, busy := tryCompactLock(base)
-	if busy || lock == nil {
-		t.Fatalf("initial lock failed: lock=%v busy=%v", lock, busy)
-	}
-	if !compactBusyOrRecent(base) {
-		t.Fatal("locked store not reported busy")
+
+	// Holding .compact.lock prevents both UsageCompactMain and compactUsageBackground from running.
+	seedCompactRow(t, base, "2026-11-14", "closed.json", `{"response_id":"c","turn_id":"t","usage":{"cost":1}}`, 10)
+	lock, err := tryLockFile(filepath.Join(base, ".compact.lock"), true)
+	if err != nil {
+		t.Fatalf("initial lock failed: %v", err)
 	}
 	var out, errOut bytes.Buffer
 	if code := UsageCompactMain(nil, &out, &errOut); code != 0 || !strings.Contains(out.String(), "compacted 0") {
 		t.Fatalf("concurrent UsageCompactMain: code=%d out=%q err=%q", code, out.String(), errOut.String())
 	}
-	_ = lock.Close()
-	// Fresh mtime on .compact.lock suppresses immediate respawn; aging it clears the cooldown.
-	if !compactBusyOrRecent(base) {
-		t.Fatal("recent .compact.lock should trigger cooldown")
+	compactUsageBackground(base, compactNow)
+	if _, err := os.Stat(filepath.Join(base, "2026-11-14.jsonl")); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("background pass ran while .compact.lock was held: %v", err)
 	}
-	old := time.Now().Add(-compactSpawnCooldown - time.Minute)
+	_ = lock.Close()
+
+	// Once released, background compaction drains the closed day and stamps cooldown.
+	compactUsageBackground(base, compactNow)
+	if _, err := os.Stat(filepath.Join(base, "2026-11-14.jsonl")); err != nil {
+		t.Fatalf("background pass did not compact closed day: %v", err)
+	}
+
+	// A new closed day during the cooldown is deferred until the cooldown expires.
+	seedCompactRow(t, base, "2026-11-15", "next.json", `{"response_id":"n","turn_id":"t","usage":{"cost":2}}`, 20)
+	compactUsageBackground(base, compactNow)
+	if _, err := os.Stat(filepath.Join(base, "2026-11-15.jsonl")); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("background pass ignored cooldown: %v", err)
+	}
+	old := time.Now().Add(-compactCooldown - time.Minute)
 	if err := os.Chtimes(filepath.Join(base, ".compact.lock"), old, old); err != nil {
 		t.Fatal(err)
 	}
-	if compactBusyOrRecent(base) {
-		t.Fatal("expired .compact.lock should not block spawn")
+	compactUsageBackground(base, compactNow)
+	if _, err := os.Stat(filepath.Join(base, "2026-11-15.jsonl")); err != nil {
+		t.Fatalf("background pass did not resume after cooldown expired: %v", err)
 	}
 }

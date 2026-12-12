@@ -227,10 +227,6 @@ func autoCompact(base string, at time.Time, limit int) (int, error) {
 // Tests of the live-folder cache disable maintenance; archive tests use the real compactor.
 var compactUsage = autoCompact
 
-// spawnUsageCompact runs detached background compaction when closed day folders
-// exceed autoCompact's inline budget. Replaced in tests.
-var spawnUsageCompact = shim.SpawnUsageCompact
-
 // logf is the package's one diagnostic line sink: stderr, where a statusline
 // read never prints it but a person running the CLI sees it. Tests swap it.
 var logf = func(format string, args ...any) {
@@ -1597,13 +1593,6 @@ func monthRead(key string, maintain bool, usageDir string, today, monthStart, to
 		_, cerr := compactUsage(usageDir, today, 1)
 		for _, e := range shim.CompactFailures(cerr) {
 			logf("usage maintenance: %v", e) // one line per day passed over (#654)
-		}
-		if spawnUsageCompact != nil {
-			defer func() {
-				if shim.HasUncompactedClosedDays(usageDir, today) {
-					spawnUsageCompact(usageDir, today)
-				}
-			}()
 		}
 	}
 	// A statusline that queued behind a compaction's multi-minute exclusive

@@ -253,15 +253,18 @@ func runBackgroundRefresh() int {
 	if !ok {
 		return 0
 	}
-	defer f.Close()
 	c, err := LoadConfig()
 	if err != nil {
+		_ = f.Close()
 		return 1
 	}
 	reg := loadPoolRegistry()
 	_, _, _ = readQuotaFor(c, reg, profileNames(), true, false, false)
 	maintainRouterState()
-	shim.SpawnUsageCompact(filepath.Join(paths.StateDir(), "usage"), time.Now())
+	// Release refresh.lock before draining closed usage day folders so future
+	// quota refreshes are never delayed by a multi-day compaction backlog.
+	_ = f.Close()
+	shim.CompactUsageBackground()
 	return 0
 }
 

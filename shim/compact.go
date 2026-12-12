@@ -9,7 +9,6 @@ import (
 	"fmt"
 	"io"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"sort"
 	"strings"
@@ -103,7 +102,7 @@ func CompactUsageWithin(base string, now time.Time, limit int, budget CompactBud
 	count := 0
 	var failed []error
 	for _, entry := range entries {
-		if !entry.IsDir() || !paths.IsDayName(entry.Name()) || entry.Name() >= before {
+		if !entry.IsDir() || !closedDay(entry.Name(), before) {
 			continue
 		}
 		if budget.spent() {
@@ -134,71 +133,59 @@ func CompactUsageWithin(base string, now time.Time, limit int, budget CompactBud
 	return count, errors.Join(failed...)
 }
 
-// HasUncompactedClosedDays reports whether base holds any closed day folder
-// still awaiting compaction into its .jsonl archive.
-func HasUncompactedClosedDays(base string, now time.Time) bool {
-	entries, err := os.ReadDir(base)
+func closedDay(name, before string) bool {
+	return name < before && paths.IsDayName(name)
+}
+
+func hasUncompactedClosedDays(base string, now time.Time) bool {
+	dir, err := os.Open(base)
+	if err != nil {
+		return false
+	}
+	defer dir.Close()
+	entries, err := dir.ReadDir(-1)
 	if err != nil {
 		return false
 	}
 	before := paths.UsageOpenFrom(now)
 	for _, entry := range entries {
-		if entry.IsDir() && paths.IsDayName(entry.Name()) && entry.Name() < before {
+		if entry.IsDir() && closedDay(entry.Name(), before) {
 			return true
 		}
 	}
 	return false
 }
 
-const compactSpawnCooldown = 5 * time.Minute
+const compactCooldown = 5 * time.Minute
 
-// tryCompactLock acquires a non-blocking exclusive lock on .compact.lock so at
-// most one usage-compact process drains base at a time even while
-// CompactUsageWithin releases .move.lock between days. Returns busy=true only
-// when another holder currently owns the lock.
-func tryCompactLock(base string) (lock *os.File, busy bool) {
-	f, err := os.OpenFile(filepath.Join(base, ".compact.lock"), os.O_CREATE|os.O_RDWR, 0o600)
-	if err != nil {
-		return nil, false
-	}
-	if err := syscall.Flock(int(f.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); err != nil {
-		_ = f.Close()
-		return nil, true
-	}
-	return f, false
+// CompactUsageBackground drains closed UTC day folders in the default usage
+// store when called from an already-background context (adapter/shim startup or
+// router's detached refresh). A singleton .compact.lock prevents concurrent
+// compactors, and a 5-minute cooldown after a completed pass prevents churn if
+// a closed day holds an uncompactable receipt or non-receipt file.
+func CompactUsageBackground() {
+	compactUsageBackground(usageBase(), time.Now())
 }
 
-// compactBusyOrRecent reports whether a background usage-compact already holds
-// .compact.lock or finished within compactSpawnCooldown (preventing spawn loops
-// when a closed day holds an uncompactable receipt or non-receipt file).
-func compactBusyOrRecent(base string) bool {
-	f, err := os.OpenFile(filepath.Join(base, ".compact.lock"), os.O_RDWR, 0o600)
-	if err != nil {
-		return false
-	}
-	defer f.Close()
-	if err := syscall.Flock(int(f.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); err != nil {
-		return true
-	}
-	_ = syscall.Flock(int(f.Fd()), syscall.LOCK_UN)
-	info, err := f.Stat()
-	if err != nil {
-		return false
-	}
-	age := time.Since(info.ModTime())
-	return age >= 0 && age < compactSpawnCooldown
-}
-
-// SpawnUsageCompact launches at most one detached `ccmorph-core usage-compact`
-// subprocess when uncompacted closed day folders exist under base and no
-// compactor is currently running or recently finished.
-func SpawnUsageCompact(base string, now time.Time) {
-	if !HasUncompactedClosedDays(base, now) || !paths.Exists(paths.Core()) || compactBusyOrRecent(base) {
+func compactUsageBackground(base string, now time.Time) {
+	if _, err := os.Stat(base); err != nil {
 		return
 	}
-	cmd := exec.Command(paths.Core(), "usage-compact")
-	cmd.SysProcAttr = &syscall.SysProcAttr{Setsid: true}
-	_ = cmd.Start()
+	lock, err := tryLockFile(filepath.Join(base, ".compact.lock"), true)
+	if err != nil {
+		return
+	}
+	defer lock.Close()
+	if info, err := lock.Stat(); err == nil && info.Size() > 0 {
+		if age := time.Since(info.ModTime()); age >= 0 && age < compactCooldown {
+			return
+		}
+	}
+	if !hasUncompactedClosedDays(base, now) {
+		return
+	}
+	_, _ = CompactUsage(base, now, 0)
+	_, _ = lock.WriteAt([]byte("1"), 0)
 }
 
 // UsageCompactMain is ccmorph-core usage-compact, with no arguments.
@@ -235,15 +222,14 @@ func UsageCompactMain(args []string, stdout, stderr io.Writer) int {
 	}
 	base := usageBase()
 	if _, err := os.Stat(base); err == nil {
-		lock, busy := tryCompactLock(base)
-		if busy {
+		lock, err := tryLockFile(filepath.Join(base, ".compact.lock"), true)
+		if errors.Is(err, syscall.EWOULDBLOCK) || errors.Is(err, syscall.EAGAIN) {
 			fmt.Fprintln(stdout, "compacted 0 usage day(s)")
 			return 0
 		}
-		if lock != nil {
+		if err == nil {
 			defer func() {
-				now := time.Now()
-				_ = os.Chtimes(lock.Name(), now, now)
+				_, _ = lock.WriteAt([]byte("1"), 0)
 				_ = lock.Close()
 			}()
 		}
