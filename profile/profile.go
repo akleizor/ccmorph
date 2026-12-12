@@ -17,6 +17,7 @@ import (
 	"unicode"
 
 	"github.com/akleizor/ccmorph/ordjson"
+	"github.com/akleizor/ccmorph/util/budget"
 	"github.com/akleizor/ccmorph/util/modelid"
 )
 
@@ -140,12 +141,13 @@ func EffortError(name, value string) error { return fail("%s", effortMsg(name, v
 const ModelSourceSettings = "claude-settings"
 
 var (
-	nameRE   = regexp.MustCompile(`^[A-Za-z0-9_]+$`)
-	budgetRE = regexp.MustCompile(`^([0-9]+\.?[0-9]*|\.[0-9]+)$`)
-	digits   = regexp.MustCompile(`^[0-9]+$`)
-	modelID  = regexp.MustCompile(`^[A-Za-z0-9._:\[\]()@/-]+$`)
-	common   = []string{"type", "model", "model_defaults", "model_source", "private", "monthly_budget_usd", "effort", "effort.*", "context_discovered"}
-	perType  = map[string][]string{
+	nameRE = regexp.MustCompile(`^[A-Za-z0-9_]+$`)
+	// The budget grammar is budget.ValidAmount's alone (GH-1378): the key's
+	// writer and this reader must never disagree about what a number is.
+	digits  = regexp.MustCompile(`^[0-9]+$`)
+	modelID = regexp.MustCompile(`^[A-Za-z0-9._:\[\]()@/-]+$`)
+	common  = []string{"type", "model", "model_defaults", "model_source", "private", "monthly_budget_usd", "effort", "effort.*", "context_discovered"}
+	perType = map[string][]string{
 		"sub":      {"email", "usage_route"},
 		"token":    {"token", "usage_route"},
 		"apikey":   {"api_key", "base_url", "excluded_models", "adapter", "tag", "env.*", "context_window.*", "window_sources", "model_map"},
@@ -270,6 +272,15 @@ func readConf(state, name string, secure bool, lists Lists, warn func(string), c
 		}
 		checkV := v
 		if ov, ok := changes[k]; ok {
+			if ov == "" {
+				// The save removes this key — an empty value is never
+				// written — so the conf it leaves holds neither the old
+				// value nor a new one: nothing here may be checked or
+				// kept for it (GH-1378: judging the empty replacement
+				// against the old key's grammar made clearing a refused
+				// monthly_budget_usd answer about a number nobody typed).
+				return nil
+			}
 			checkV = ov
 		}
 		if err := checkKey(name, k, checkV, lists); err != nil {
@@ -352,7 +363,7 @@ func checkKey(name, k, v string, lists Lists) error {
 			return fail("model_map must be a JSON object of unique model IDs to model IDs, and no key may carry the [1m] suffix")
 		}
 	case k == "monthly_budget_usd":
-		if !budgetRE.MatchString(v) || !strings.ContainsAny(v, "123456789") {
+		if !budget.ValidAmount(v) {
 			return fail("monthly_budget_usd must be a positive number")
 		}
 	case k == "model_defaults":
