@@ -7,6 +7,16 @@
 
 ## Unreleased
 
+## v0.6.3 — 2026-12-12
+
+### Added
+
+- `usage`: run automatic background closed-day compaction from adapter/shim startup (`MoveFlatRowsAsync`) and detached `router _refresh` (guarded by a singleton `.compact.lock` + 5-minute cooldown, releasing `.move.lock` per day), and ignore/sweep macOS AppleDouble `._*.json` sidecar files across usage readers and compaction (#1398).
+
+### Fixed
+
+- `router`: skip synchronous usage-store month spend scans on `cachedOnly` reads (`router status`) and disabled profiles, eliminating multi-second stalls on high-volume usage stores (#1397).
+
 ## v0.6.2 — 2026-12-12
 
 ### Added
