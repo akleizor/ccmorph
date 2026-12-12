@@ -229,6 +229,19 @@ func TestGCStaleSweepsUnderABracketedRoot(t *testing.T) {
 	state := filepath.Join(root, "state[6")
 	profiles := filepath.Join(root, "profiles[6")
 	tmp := filepath.Join(root, "tmp")
+	// The overlay sweep's one process-table scan answers "unknown" past its
+	// bound and keeps every old overlay — right in production, wrong here: on a
+	// host whose process table is large, that bound answers first and this test
+	// measures how fast the host reads its table, not what it was written to
+	// measure: that a bracketed root still enumerates. A ps that answers at
+	// once and names nothing pins the scan's answer on every host; the sweep's
+	// own globbing, aging and removal stay real, and an unquoted root still
+	// enumerates nothing here and still fails this test.
+	fakeBin := t.TempDir()
+	if err := os.WriteFile(filepath.Join(fakeBin, "ps"), []byte("#!/bin/sh\nexit 0\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", fakeBin+string(os.PathListSeparator)+os.Getenv("PATH"))
 	for _, d := range []string{state, tmp, filepath.Join(profiles, "demo", "cache")} {
 		if err := os.MkdirAll(d, 0o700); err != nil {
 			t.Fatal(err)
