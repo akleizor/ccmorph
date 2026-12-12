@@ -1181,6 +1181,31 @@ TRANSIENT = (OSError, ValueError, http.client.HTTPException)   # a cut-off reply
 LOGIN_ERRORS = (*TRANSIENT, KeyError, SystemExit, subprocess.SubprocessError)
 
 
+def _is_loopback_proxy(url: str) -> bool:
+    """True when `url` points at loopback — e.g. an inherited local edge proxy."""
+    host = (urllib.parse.urlsplit(url).hostname or "").lower()
+    return host in ("localhost", "::1") or host.startswith("127.")
+
+
+def api_proxy() -> str:
+    """The non-loopback proxy local.sh / the environment names for API, or ''."""
+    try:
+        via = core_line("local-proxy", API, absent="")
+    except CoreUnavailable:
+        return ""
+    if not via or _is_loopback_proxy(via):
+        return ""
+    return via
+
+
+def configure_api_opener() -> None:
+    """Point DIRECT at the non-loopback egress proxy local.sh configures, if any."""
+    global DIRECT
+    via = api_proxy()
+    DIRECT = urllib.request.build_opener(
+        urllib.request.ProxyHandler({"https": via, "http": via} if via else {}))
+
+
 @functools.lru_cache(maxsize=None)
 def rc_module():
     """The launcher module (ccmorph-rc), loaded once: its pinned_tiers() is the one
@@ -1333,6 +1358,10 @@ def keep_login_fresh(clock: "Clock", now: float) -> None:
     clock.last_refresh = now
     env = {k: v for k, v in os.environ.items()
            if k not in backend and not k.startswith("ANTHROPIC_")}
+    if not env.get("HTTPS_PROXY") and not env.get("https_proxy"):
+        via = api_proxy()
+        if via:
+            env["HTTPS_PROXY"] = via
     env.update(account)
     log(f"account login expires in {int(left // 60)} min; asking Claude Code to refresh it")
     try:
@@ -3585,6 +3614,7 @@ def main(argv: list[str]) -> int:
                             30 if args.observe_seconds is None else args.observe_seconds)
     if args.expect_new or args.expect_session or args.observe_seconds is not None:
         ap.error("--expect-new, --expect-session and --observe-seconds go with --check-bypass")
+    configure_api_opener()
     if args.session_titles:
         with redirect_stdout(sys.stderr):
             record = session_titles()

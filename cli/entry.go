@@ -3,11 +3,13 @@ package cli
 import (
 	"fmt"
 	"io"
+	"net/url"
 	"os"
 	"path/filepath"
 	"slices"
 	"strings"
 
+	"github.com/akleizor/ccmorph/netroute"
 	"github.com/akleizor/ccmorph/util"
 	"github.com/akleizor/ccmorph/util/paths"
 )
@@ -36,6 +38,32 @@ func ApplyLocal(errw io.Writer) {
 	if os.Getenv("CCMORPH_DOCTOR_READONLY") != "1" {
 		loadLocal(filepath.Join(paths.ProfileRoot(), "local.sh"), errw)
 	}
+}
+
+// LocalProxyVerb is `ccmorph-core util local-proxy <url>`: applies local.sh and
+// prints the proxy URL the environment resolves for <url> (empty when direct).
+// Python add-ons (ccmorph-rc-hosts) call it so they share the core's local.sh
+// parser and netroute's HTTPS_PROXY/NO_PROXY rules instead of re-implementing either.
+func LocalProxyVerb(args []string, _ io.Reader, out, errw io.Writer) int {
+	if len(args) != 1 {
+		fmt.Fprintln(errw, "usage: ccmorph-core util local-proxy <url>")
+		return 2
+	}
+	u, err := url.Parse(args[0])
+	if err != nil || u.Scheme == "" || u.Host == "" {
+		fmt.Fprintln(errw, "local-proxy: invalid URL")
+		return 2
+	}
+	ApplyLocal(errw)
+	via, err := netroute.Env(u)
+	if err != nil {
+		fmt.Fprintln(errw, "local-proxy:", err)
+		return 1
+	}
+	if via != nil {
+		fmt.Fprintln(out, via.String())
+	}
+	return 0
 }
 
 // readOnlyRequest reports whether args only ask for help, the version or the

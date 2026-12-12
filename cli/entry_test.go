@@ -105,3 +105,29 @@ func TestEntryRefusesAWrongLibDir(t *testing.T) {
 		t.Fatalf("rc %d: %s", rc, errw.String())
 	}
 }
+
+func TestLocalProxyVerbReadsLocalShAndHonorsNoProxy(t *testing.T) {
+	dir := t.TempDir()
+	t.Setenv("CCMORPH_STATE_DIR", dir)
+	for _, k := range []string{"HTTP_PROXY", "http_proxy", "HTTPS_PROXY", "https_proxy", "NO_PROXY", "no_proxy"} {
+		t.Setenv(k, "")
+	}
+	os.WriteFile(filepath.Join(dir, "local.sh"), []byte(
+		"export HTTPS_PROXY='http://egress.test:3128'\nexport NO_PROXY='exempt.test'\n"), 0o600)
+
+	var out, errw bytes.Buffer
+	if rc := LocalProxyVerb([]string{"https://api.anthropic.com"}, nil, &out, &errw); rc != 0 {
+		t.Fatalf("rc=%d err=%q", rc, errw.String())
+	}
+	if got := strings.TrimSpace(out.String()); got != "http://egress.test:3128" {
+		t.Fatalf("got %q, want http://egress.test:3128", got)
+	}
+
+	out.Reset()
+	if rc := LocalProxyVerb([]string{"https://exempt.test"}, nil, &out, &errw); rc != 0 {
+		t.Fatalf("rc=%d err=%q", rc, errw.String())
+	}
+	if got := strings.TrimSpace(out.String()); got != "" {
+		t.Fatalf("exempt host got %q, want empty", got)
+	}
+}
