@@ -7,6 +7,17 @@
 
 ## Unreleased
 
+## v0.6.1 — 2026-12-12
+
+### Added
+
+- `agyadapter`: pass `_meta.disableBuiltInTools` and `_meta.antigravity.systemPrompt.append` on `session/new`, keep warm ACP workers alive across clean warning banners (e.g. 429 quota), extend idle timeout to 30m with async spare warm-worker replenishment, preserve sessions across monotonic `ToolSearch` tool additions and `/rewind` via `session/fork`, persist a hash-only LRU session index for cross-restart `session/resume`, calibrate `/v1/messages/count_tokens` with real usage + CJK/JSON estimation, map `thinking.budget_tokens` to `thought_level`, retain `json_schema` guidance alongside tools, and skip unsupported server-side tools (#1375).
+- Enforce local `monthly_budget_usd` cap at `agentproxy` and router (#1372).
+
+### Fixed
+
+- Treat subagent names with no local definition as built-ins rather than profile-local overrides in router (#1365).
+
 ## v0.6.0 — 2026-12-11
 
 ### Changed
