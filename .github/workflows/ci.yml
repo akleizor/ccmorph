@@ -46,6 +46,10 @@ jobs:
         if: steps.dup.outputs.should_skip != 'true'
         with:
           fetch-depth: 0
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
+        if: steps.dup.outputs.should_skip != 'true'
+        with:
+          python-version: "3.13"
       - name: classify changed scope
         id: scope
         if: steps.dup.outputs.should_skip != 'true'
@@ -66,25 +70,38 @@ jobs:
           files=$(git diff --name-only "$base" HEAD)
           echo "changed files:"
           printf '%s\n' "$files"
-          has() { printf '%s\n' "$files" | grep -Eq "$1"; }
-          # Infrastructure or build files run every suite.
-          if has '^(Makefile|\.github/workflows/ci\.yml|go\.mod|go\.sum)$'; then
-            printf 'run_go=true\nrun_shell=true\nrun_python=true\nrun_install=true\n' >> "$GITHUB_OUTPUT"
-            exit 0
-          fi
+          has() { grep -Eq "$1"; }
+          # A path no rule names and that is not a no-input file is an input this
+          # list has not accounted for: run every suite rather than let a skipped
+          # job report success. Each rule below is one line — a changed path
+          # matching its regex turns on the named suites — and
+          # tests/ci_workflow_test.py reads those lines to prove every tracked
+          # file a suite consumes matches one of them.
+          no_input='^(docs/|.*\.md$|LICENSE$|\.gitignore$|libexec/\.gitkeep$|assets/demo\.(gif|tape)$|assets/demo/(record\.py|bin/claude)$|\.github/CODEOWNERS$)'
           run_go=false; run_shell=false; run_python=false; run_install=false
-          if has '(^|/)(cmd|internal|router)/|\.go$'; then
-            run_go=true; run_shell=true; run_python=true; run_install=true
-          fi
-          if has '^(install\.sh|bin/|libexec/)'; then
-            run_shell=true; run_install=true
-          fi
-          if has '^(lib/|tests/.*\.(sh|zsh)$|tests/harness/)'; then
-            run_shell=true; run_python=true
-          fi
-          if has '^(addons/|scripts/ci/|tests/.*\.py$)'; then
-            run_python=true
-          fi
+          while IFS= read -r f; do
+            [ -n "$f" ] || continue
+            matched=false
+            if printf '%s\n' "$f" | has '^(Makefile|\.github/workflows/ci\.yml|go\.mod|go\.sum)$'; then run_go=true; run_shell=true; run_python=true; run_install=true; matched=true; fi
+            if printf '%s\n' "$f" | has '\.go$'; then run_go=true; run_shell=true; run_python=true; run_install=true; matched=true; fi
+            if printf '%s\n' "$f" | has '^\.go-arch-lint\.yml$'; then run_go=true; matched=true; fi
+            if printf '%s\n' "$f" | has '^settingscompose/testdata/'; then run_go=true; matched=true; fi
+            if printf '%s\n' "$f" | has '^util/antigravity_catalog\.json$'; then run_go=true; matched=true; fi
+            if printf '%s\n' "$f" | has '^(install\.sh|bin/)'; then run_shell=true; run_install=true; matched=true; fi
+            if printf '%s\n' "$f" | has '^(lib/|tests/.*\.(sh|zsh)$|tests/harness/)'; then run_shell=true; run_python=true; matched=true; fi
+            if printf '%s\n' "$f" | has '^(addons/|scripts/|tests/.*\.py$)'; then run_python=true; matched=true; fi
+            if printf '%s\n' "$f" | has '^share/'; then run_python=true; run_shell=true; run_install=true; matched=true; fi
+            if printf '%s\n' "$f" | has '^tests/fixtures/'; then run_python=true; matched=true; fi
+            if printf '%s\n' "$f" | has '^(pytest\.ini|pyproject\.toml)$'; then run_python=true; matched=true; fi
+            if printf '%s\n' "$f" | has '^\.github/ci\.toml$'; then run_python=true; matched=true; fi
+            if printf '%s\n' "$f" | has '^assets/demo/setup\.sh$'; then run_python=true; matched=true; fi
+            if printf '%s\n' "$f" | has '^\.agents/skills/verify-ccmorph/'; then run_python=true; matched=true; fi
+            if [ "$matched" = false ] && ! printf '%s\n' "$f" | has "$no_input"; then
+              echo "changed path $f matches no rule: running every suite rather than landing untested"
+              printf 'run_go=true\nrun_shell=true\nrun_python=true\nrun_install=true\n' >> "$GITHUB_OUTPUT"
+              exit 0
+            fi
+          done <<<"$files"
           printf 'run_go=%s\nrun_shell=%s\nrun_python=%s\nrun_install=%s\n' \
             "$run_go" "$run_shell" "$run_python" "$run_install" >> "$GITHUB_OUTPUT"
       - name: guard against silent test-def deletions (#1275)
@@ -143,7 +160,8 @@ jobs:
           if tar tzf /tmp/probe.tar.gz | grep -E '\.conf$|/(active|local\.sh|model-registry)$'; then
             echo "release artifact carries live state"; exit 1
           fi
-          python3 -m pytest tests/repo_layout_test.py tests/ci_workflow_test.py -q 2>/dev/null || true
+          python3 -m pip install -q -r scripts/ci/requirements-test.txt
+          python3 -m pytest tests/repo_layout_test.py tests/ci_workflow_test.py -q
 
   build-core-linux:
     name: build-core (ubuntu-24.04)
