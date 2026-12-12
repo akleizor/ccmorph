@@ -97,6 +97,13 @@ func TestTheMCPServerRefusesArgumentsOfTheWrongTypeBeforeRouting(t *testing.T) {
 
 func hookEnv(t *testing.T, enabled bool) string {
 	root, state := t.TempDir(), t.TempDir()
+	// A cold cache arms one detached refresh; the real spawner starts
+	// `ccmorph router _refresh`, which would write into this home after the
+	// test (and its TempDir cleanup) ends. Keep it in the test process, as
+	// profiles_test.go does.
+	prevSpawn := spawnRefresh
+	spawnRefresh = func() {}
+	t.Cleanup(func() { spawnRefresh = prevSpawn })
 	t.Setenv("CCMORPH_STATE_DIR", root)
 	t.Setenv("XDG_STATE_HOME", state)
 	t.Setenv(WorkerEnv, "")

@@ -192,7 +192,20 @@ func TestRunningAdapterReadsPastACallerWidthLimit(t *testing.T) {
 	long := filepath.Join(t.TempDir(), strings.Repeat("d", 70), "ccmorph-core")
 	cmd := holdProc(t, os.Args[0], BridgeFiles(t.TempDir(), "p")[2], long, "adapter", profile)
 	want := fmt.Sprintf("%d\t%d:shim", cmd.Process.Pid, cmd.Process.Pid)
-	if got := runningAdapter(profile); got != want {
+	// __UNKNOWN__ is the documented cannot-tell answer when the one-second
+	// table read loses the CPU (GH-467): a gate running several suites at once
+	// on a shared host can starve the ps passes. The subject here is the width,
+	// not the bound — retry the read rather than assert on a scheduling stall.
+	deadline := time.Now().Add(20 * time.Second)
+	var got string
+	for {
+		got = runningAdapter(profile)
+		if got != "__UNKNOWN__" || time.Now().After(deadline) {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	if got != want {
 		t.Fatalf("got %q, want %q", got, want)
 	}
 }

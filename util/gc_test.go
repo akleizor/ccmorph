@@ -251,7 +251,22 @@ func TestGCStaleSweepsUnderABracketedRoot(t *testing.T) {
 	if err := os.Chtimes(staleOverlay, longAgo, longAgo); err != nil {
 		t.Fatal(err)
 	}
-	GCStale(state, profiles, tmp)
+	// gcScanLimit is a one-second bound whose cannot-tell answer keeps every
+	// old candidate until the next launch (#185, #1064): a gate running several
+	// suites at once on a shared host can starve the scan and make that answer
+	// fire. The subject here is the literal glob under a bracketed root, not the
+	// bound — sweep again (the next launch would too) rather than assert on a
+	// scheduling stall.
+	deadline := time.Now().Add(20 * time.Second)
+	for {
+		GCStale(state, profiles, tmp)
+		_, relayErr := os.Stat(deadRelay)
+		_, overlayErr := os.Stat(staleOverlay)
+		if (relayErr != nil && overlayErr != nil) || time.Now().After(deadline) {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
 	if _, err := os.Stat(deadRelay); err == nil {
 		t.Error("the dead launcher's relay survived under a root holding `[`")
 	}
