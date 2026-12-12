@@ -930,8 +930,9 @@ ccmorph router report
 ccmorph router report accept <route-id> pass --by "tests passed"
 ```
 
-- `status` shows every profile's class, quota pace (positive slack = behind
-  pace, negative = ahead of pace), and a read-only preview pick.
+- `status` shows every profile's class, quota runway `R` and shadow price `λ`
+  (`R >= 1` = behind pace, `λ = 0`; `R < 1` = ahead of pace, `λ = 1 - R`),
+  reading age, and a read-only preview pick (pass `--refresh` to sweep live).
 - `dispatch --dry-run --explain` shows the classified kind/tier, shortlisted
   candidates, and why other models were skipped, without running a worker.
 - `report` summarizes recent routes, pass/error rates, and route IDs for

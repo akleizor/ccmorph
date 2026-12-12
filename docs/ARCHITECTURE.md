@@ -2207,38 +2207,51 @@ One route, in order:
    Class comes from the profile (Claude, Codex and Google AI plans are
    subscriptions; a `monthly_budget_usd` is a budget; other keys are API) unless
    `router.json` sets it (`free` for a gateway that costs nothing).
-3. Pace: windows from `ccmorph quota`'s own readers, kept five minutes; slack is
-   elapsed share minus used share of the tightest window the model draws on. A
-   hook takes the last stored reading so it never waits on a usage endpoint.
+3. Pace: windows from `ccmorph quota`'s own readers, cached per profile for five
+   minutes (`status`, `report` and hooks read cached values and trigger a
+   detached lock-guarded background refresh when stale; `--refresh` sweeps
+   synchronously). Split-pool providers persist their pool identities in
+   `router/pools.json` (matched across label renames by model overlap) and fail
+   closed so per-pool `reserved`/`disabled` flags survive cold or errored reads.
+   Each active covering window has runway `R = (1 - used) / (1 - elapsed)` and
+   quota price `λ = clamp(1 - R, 0, 1)` (taking the tightest `R` / largest `λ`):
+   `free` has `λ = 0`, `api` has `λ = 1`, behind-pace quota (`R >= 1`) has
+   `λ = 0`, ahead-of-pace quota (`R < 1`) approaches list price, and an unread
+   subscription/budget has `λ = 0` while losing ties to known readings.
 4. Order: the user's `order` list first, then lowest expected cost per passed
-   task combining direct token cost (measured from subagent transcript receipts
-   when present, shrunk to `ccmorph models price` 3 input : 1 output, with a conservative
-   tier fallback for unpriced paid APIs), cold-cache cost, expected wait time
-   (capped at 30 min per route), and empirical reliability from the ledger (with
-   a 7-day half-life recency decay, counting hard errors, wrong verdicts, chronic
-   format misses, and clean completions). Perishable quota behind pace
-   (`slack > 0`) receives a small preference so expiring subscription quota is
-   used alongside free gateways instead of sitting idle, while quota ahead of
-   pace (`slack <= 0`) carries a shadow penalty and spent whole-profile 5h/7d
-   windows are disqualified. A model one tier below the task's tier may enter
-   once the ledger shows at least 8 weighted observations passing that target
-   kind and tier at 85%+.
-   A pick is warm only where the session's transcript names its model: one that
-   leaves the session's own profile, or names a model other than the last real
-   turn's, pays a cold-cache latency overhead on every class plus one extra call
-   at 1.25x list on paid APIs. With no readable transcript — or none that names
-   a real turn — the profile's aliases stand in, and a model outside them is
-   priced the same way. Its prompt cache starts cold, and its first request
-   writes the whole prefix (measured on this machine: 30–80k tokens a spawn,
-   median 38k) **[test]**.
+   task in US dollars:
+
+       cost = (λ × price × tokens + time_value × (T + cold_min)) / (r × q)
+
+   - `T` is the empirical-Bayes expected wait time per `(kind, tier)` (capped at
+     30 min per route, never per model so task difficulty does not distort model
+     ranking).
+   - `tokens` is base billable tokens per `(kind, tier)` excluding cache writes;
+     a cold route (another profile, or a model outside the session's last real
+     turn / aliases) adds the expected prefix write (`1.25×` list input, priced
+     at `λ`) plus `0.25` min latency (`cold_min`), with no double-counting.
+   - `r` is route reliability per `(routerProfile, model)` across all kinds
+     (hard failures vs answers, 7-day half-life decay, shrunk toward the pooled
+     fleet rate so new routes start at parity without random exploration).
+   - `q` is model quality per `(model, kind, tier)` from `accepted` (weight 1.0)
+     and decider `pass`/`wrong` verdicts (weight 0.5, 7-day decay), with a
+     family-rank Beta prior (`rank 1: Beta(3,1)`, `rank 2: Beta(2,1)`, else
+     `Beta(1,1)`). Format verdicts and unjudged completions do not alter `q`.
+   - Options within `$0.01` of the cheapest cost in their `order` bucket form a
+     tie band ordered by known quota, largest runway `R` (spreading work across
+     expiring subscriptions ahead of non-expiring free gateways), family rank,
+     then warm cache.
    Top tier keeps the kind's first two families; `only` limits a tier to named
    models with no fallback.
 
-A refused account (quota, auth) waits until its tightest window resets; any
-other failure backs off that one model for 15 minutes. `delegate` retries once
-at the same tier. `ccmorph router report` checks real traffic: reserved profiles
-take no calls, subscriptions stay within 20 points of slack of each other, and
-at most a fifth of routes fail.
+A refused subscription quota waits until the spent covering window resets (auth
+refusals back off 15 minutes); any other failure backs off that one model for
+15 minutes. `delegate` retries once at the same tier. `ccmorph router report`
+checks real traffic by pool: reserved profiles take no calls, enabled
+subscriptions with available runway (`R >= 1` or unread) are not starved when
+traffic ran, top-tier routes stay in rank-1/2 families, and at most a fifth of
+routes fail. Settled ledger rows drop their `brief`; background maintenance
+prunes rows past 8 weeks, orphaned temp files, and expired backoff files.
 
 ## 7. Known gaps
 

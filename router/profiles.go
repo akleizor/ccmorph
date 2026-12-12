@@ -260,6 +260,7 @@ func runBackgroundRefresh() int {
 	}
 	reg := loadPoolRegistry()
 	_, _, _ = readQuotaFor(c, reg, profileNames(), true, false, false)
+	maintainRouterState()
 	return 0
 }
 

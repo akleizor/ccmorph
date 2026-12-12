@@ -143,13 +143,14 @@ func TestSlackIsElapsedMinusUsedOfTheTightestWindow(t *testing.T) {
 
 func TestChooseTakesBehindPaceThenFreeThenAheadThenPaid(t *testing.T) {
 	opts := []Option{
-		{Profile: "paid", Model: "m", Class: "api", Price: 1, QuotaUnknown: true},
-		{Profile: "ahead", Model: "m", Class: "subscription", Slack: -10},
-		{Profile: "unread", Model: "m", Class: "subscription", QuotaUnknown: true},
-		{Profile: "behind-a", Model: "m", Class: "subscription", Slack: 5},
-		{Profile: "behind-b", Model: "m", Class: "subscription", Slack: 30},
-		{Profile: "free", Model: "m", Class: "free", Price: math.Inf(1)},
+		{Profile: "paid", Model: "m", Class: "api", Lambda: 1, Price: 10, Rank: 1},
+		{Profile: "ahead", Model: "m", Class: "subscription", Runway: 0.4, Lambda: 0.6, Price: 10, Rank: 1},
+		{Profile: "unread", Model: "m", Class: "subscription", QuotaUnknown: true, Lambda: 0, Price: 10, Rank: 1},
+		{Profile: "behind-a", Model: "m", Class: "subscription", Runway: 1.1, Lambda: 0, Price: 10, Rank: 1},
+		{Profile: "behind-b", Model: "m", Class: "subscription", Runway: 1.8, Lambda: 0, Price: 10, Rank: 1},
+		{Profile: "free", Model: "m", Class: "free", Lambda: 0, Price: math.Inf(1), Rank: 1},
 	}
+	scoreOptions(Config{}, opts, Task{Kind: "code", Tier: "mid"}, loadBanditStats(nil))
 	var got []string
 	for _, o := range Choose(opts, nil) {
 		got = append(got, o.Profile)
@@ -168,10 +169,11 @@ func TestChooseTakesBehindPaceThenFreeThenAheadThenPaid(t *testing.T) {
 
 func TestChooseTakesTheCheapestModelInsideOnePaidProfile(t *testing.T) {
 	opts := []Option{
-		{Profile: "gw", Model: "dear", Class: "api", Price: 10, Rank: 1},
-		{Profile: "gw", Model: "cheap", Class: "api", Price: 1, Rank: 2},
-		{Profile: "gw", Model: "unpriced", Class: "api", Price: math.Inf(1), Rank: 1},
+		{Profile: "gw", Model: "dear", Class: "api", Lambda: 1, Price: 10, Rank: 1},
+		{Profile: "gw", Model: "cheap", Class: "api", Lambda: 1, Price: 1, Rank: 2},
+		{Profile: "gw", Model: "unpriced", Class: "api", Lambda: 1, Price: math.Inf(1), Rank: 1},
 	}
+	scoreOptions(Config{}, opts, Task{Kind: "code", Tier: "mid"}, loadBanditStats(nil))
 	if got := Choose(opts, nil)[0].Model; got != "cheap" {
 		t.Fatalf("got %s", got)
 	}
@@ -492,24 +494,28 @@ func TestChineseWritingPrefersDeepseekOnAFreeProfile(t *testing.T) {
 // prefix again (measured: spawn warm rate 70% before the router, 42% after).
 // A cold pick therefore compares at list price plus that write.
 func TestAColdPickPaysItsPrefixWrite(t *testing.T) {
-	warm := Option{Profile: "home", Model: "warm", Class: "api", Price: 10, Rank: 1}
-	cold := Option{Profile: "other", Model: "cold", Class: "api", Price: 10, Rank: 1, Cold: true}
-	if got := Choose([]Option{cold, warm}, nil)[0]; got.Model != "warm" {
+	task := Task{Kind: "code", Tier: "mid"}
+	score := func(opts []Option) []Option {
+		scoreOptions(Config{}, opts, task, loadBanditStats(nil))
+		return Choose(opts, nil)
+	}
+	warm := Option{Profile: "home", Model: "warm", Class: "api", Lambda: 1, Price: 10, Rank: 1}
+	cold := Option{Profile: "other", Model: "cold", Class: "api", Lambda: 1, Price: 10, Rank: 1, Cold: true}
+	if got := score([]Option{cold, warm})[0]; got.Model != "warm" {
 		t.Fatalf("got %s: at one price the warm route goes first", got.Model)
 	}
 	cold.Price = 4 // 4 × 2.25 = 9, under warm's 10
-	if got := Choose([]Option{cold, warm}, nil)[0]; got.Model != "cold" {
+	if got := score([]Option{cold, warm})[0]; got.Model != "cold" {
 		t.Fatalf("got %s: a cold route dear by less than the write still wins", got.Model)
 	}
 	cold.Price = 5 // 5 × 2.25 = 11.25, over warm's 10
-	if got := Choose([]Option{cold, warm}, nil)[0]; got.Model != "warm" {
+	if got := score([]Option{cold, warm})[0]; got.Model != "warm" {
 		t.Fatalf("got %s: past the write it loses again", got.Model)
 	}
-	if effPrice(Option{Class: "subscription", Price: 5, Cold: true}) != 5 {
-		t.Fatal("a subscription spends quota, not money, on the write")
-	}
-	if coldMoney(Option{Class: "api", Price: 1}) != coldWrite*callMoney(Option{Class: "api", Price: 1}) {
-		t.Fatal("the write is one call at 1.25x list")
+	sub := []Option{{Profile: "sub", Model: "m", Class: "subscription", Lambda: 0, Price: 5, Rank: 1, Cold: true}}
+	scoreOptions(Config{}, sub, task, loadBanditStats(nil))
+	if sub[0].CashCost != 0 {
+		t.Fatalf("behind-pace subscription (lambda=0) must spend $0 cash on cold write, got %.4f", sub[0].CashCost)
 	}
 }
 
