@@ -130,7 +130,15 @@ func TestQuotaSpendArchiveMixedStoreTotals(t *testing.T) {
 func TestQuotaSpendAutomaticallyCompactsOneClosedDay(t *testing.T) {
 	useClock(t, time.Date(2026, 10, 21, 0, 30, 0, 0, time.FixedZone("east", 8*60*60)))
 	compactUsage = autoCompact
-	state := t.TempDir()
+	// The read path's 500 ms wall budget is right in production and is
+	// witnessed by its own test; here it would let the host's speed answer for
+	// the day arithmetic: on a loaded machine a step past the budget is skipped
+	// and the day count says "slow host", not "wrong compaction". The budget
+	// opens wide so only the closed-day rule can decide the counts.
+	oldWait := autoCompactWait
+	autoCompactWait = time.Minute
+	t.Cleanup(func() { autoCompactWait = oldWait })
+state := t.TempDir()
 	t.Setenv("XDG_STATE_HOME", state)
 	usage := filepath.Join(state, "ccmorph", "usage")
 	for _, day := range []string{"2026-10-16", "2026-10-17", "2026-10-18", "2026-10-19", "2026-10-20"} {
@@ -445,6 +453,12 @@ func TestQuotaSpendUnreadableLeftoverFolderAnswersFromArchive(t *testing.T) {
 func TestQuotaSpendAutoCompactionLogsFailure(t *testing.T) {
 	useClock(t, time.Date(2026, 10, 20, 12, 0, 0, 0, time.UTC))
 	compactUsage = autoCompact
+	// Wide budget, for the same reason as the closed-day test: a loaded host
+	// must not spend the budget before the newer day, or the "the bad day did
+	// not block the newer one" answer becomes a race with the scheduler.
+	oldWait := autoCompactWait
+	autoCompactWait = time.Minute
+	t.Cleanup(func() { autoCompactWait = oldWait })
 	state := t.TempDir()
 	t.Setenv("XDG_STATE_HOME", state)
 	usage := filepath.Join(state, "ccmorph", "usage")
@@ -481,6 +495,12 @@ func TestQuotaSpendAutoCompactionStaysWithinItsBudget(t *testing.T) {
 		old := autoCompactMaxFiles
 		autoCompactMaxFiles = 3
 		t.Cleanup(func() { autoCompactMaxFiles = old })
+		// Only the cap decides in this test: a wall budget the host can blow
+		// just by being busy would skip the under-cap day's compaction too and
+		// answer for the scheduler instead of for the cap.
+		oldWait := autoCompactWait
+		autoCompactWait = time.Minute
+		t.Cleanup(func() { autoCompactWait = oldWait })
 		state := t.TempDir()
 		t.Setenv("XDG_STATE_HOME", state)
 		usage := filepath.Join(state, "ccmorph", "usage")
@@ -507,6 +527,10 @@ func TestQuotaSpendAutoCompactionStaysWithinItsBudget(t *testing.T) {
 		old := autoCompactMaxBytes
 		autoCompactMaxBytes = 300
 		t.Cleanup(func() { autoCompactMaxBytes = old })
+		// The byte cap, not the host's speed, decides which days move.
+		oldWait := autoCompactWait
+		autoCompactWait = time.Minute
+		t.Cleanup(func() { autoCompactWait = oldWait })
 		state := t.TempDir()
 		t.Setenv("XDG_STATE_HOME", state)
 		usage := filepath.Join(state, "ccmorph", "usage")
