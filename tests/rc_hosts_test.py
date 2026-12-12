@@ -5961,6 +5961,50 @@ def test_the_account_login_is_refreshed_before_it_expires(monkeypatch):
     assert len(runs) == 2
 
 
+def _setup_local_sh_proxy(tmp_path, monkeypatch, m, body):
+    for k in (*m.rc_module().PROXY_ENV, "NO_PROXY", "no_proxy"):
+        monkeypatch.delenv(k, raising=False)
+    monkeypatch.setenv("CCMORPH_STATE_DIR", str(tmp_path))
+    (tmp_path / "local.sh").write_text(body)
+
+
+def test_api_proxy_and_opener_read_local_sh_and_ignore_loopback(tmp_path, monkeypatch):
+    # A launchd-started supervisor has no shell HTTPS_PROXY; local-proxy reads
+    # local.sh once via the core and skips loopback proxies (never via an edge).
+    m = load()
+    _setup_local_sh_proxy(tmp_path, monkeypatch, m, 'export HTTPS_PROXY="http://egress.test:3128"\n')
+    m.configure_api_opener()
+    assert m.API_PROXY == "http://egress.test:3128"
+    proxies = next(h.proxies for h in m.DIRECT.handlers if isinstance(h, m.urllib.request.ProxyHandler))
+    assert proxies == {"https": "http://egress.test:3128"}
+
+    # Loopback proxies (like a local edge) are ignored so DIRECT stays off the edge.
+    (tmp_path / "local.sh").write_text('export HTTPS_PROXY="http://127.0.0.1:47670"\n')
+    m.configure_api_opener()
+    assert m.API_PROXY == ""
+    assert not any(h.proxies for h in m.DIRECT.handlers if isinstance(h, m.urllib.request.ProxyHandler))
+
+    # NO_PROXY exemption returns direct too.
+    (tmp_path / "local.sh").write_text(
+        'export HTTPS_PROXY="http://egress.test:3128"\nexport NO_PROXY="api.anthropic.com"\n')
+    m.configure_api_opener()
+    assert m.API_PROXY == ""
+
+
+def test_login_refresh_picks_up_local_sh_proxy_when_env_has_none(tmp_path, monkeypatch):
+    m, left, _, runs = _login_refresh(monkeypatch)
+    for k in ("HTTPS_PROXY", "https_proxy", "HTTP_PROXY", "http_proxy", "ALL_PROXY", "all_proxy",
+              "NO_PROXY", "no_proxy"):
+        monkeypatch.delenv(k, raising=False)
+    monkeypatch.setenv("CCMORPH_STATE_DIR", str(tmp_path))
+    (tmp_path / "local.sh").write_text('export HTTPS_PROXY="http://egress.test:3128"\n')
+    m.configure_api_opener()
+    left[0] = 300.0
+    m.keep_login_fresh(m.Clock(), 3000.0)
+    assert len(runs) == 1
+    assert runs[0].env["HTTPS_PROXY"] == "http://egress.test:3128"
+
+
 def test_signed_out_login_does_not_refresh_and_reports_once_per_episode(monkeypatch, capsys):
     m, left, reads, runs = _login_refresh(monkeypatch)
     login = {"expiresAt": 0, "accessToken": "expired"}

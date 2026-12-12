@@ -1176,9 +1176,32 @@ def last_activity(folder: str, since: float = 0.0) -> float | None:
 
 
 API = "https://api.anthropic.com"
+API_PROXY = ""
 DIRECT = urllib.request.build_opener(urllib.request.ProxyHandler({}))  # never via an edge
 TRANSIENT = (OSError, ValueError, http.client.HTTPException)   # a cut-off reply is no OSError
 LOGIN_ERRORS = (*TRANSIENT, KeyError, SystemExit, subprocess.SubprocessError)
+
+
+def api_proxy() -> str:
+    """The non-loopback proxy local.sh / the environment names for API, or ''."""
+    try:
+        return core_line("local-proxy", API, absent="")
+    except CoreUnavailable:
+        return ""
+
+
+def configure_api_opener() -> None:
+    """Point DIRECT at the non-loopback egress proxy local.sh configures, if any."""
+    global API_PROXY
+    API_PROXY = api_proxy()
+    opener = urllib.request.build_opener(
+        urllib.request.ProxyHandler({"https": API_PROXY} if API_PROXY else {}))
+    # Mutate DIRECT in place so tests that monkeypatch DIRECT.open before main()
+    # keep their stub on the same OpenerDirector instance.
+    for attr in ("handlers", "handle_open", "handle_error", "process_response", "process_request"):
+        setattr(DIRECT, attr, getattr(opener, attr))
+    for h in DIRECT.handlers:
+        h.parent = DIRECT
 
 
 @functools.lru_cache(maxsize=None)
@@ -1333,6 +1356,8 @@ def keep_login_fresh(clock: "Clock", now: float) -> None:
     clock.last_refresh = now
     env = {k: v for k, v in os.environ.items()
            if k not in backend and not k.startswith("ANTHROPIC_")}
+    if API_PROXY and not env.get("HTTPS_PROXY") and not env.get("https_proxy"):
+        env["HTTPS_PROXY"] = API_PROXY
     env.update(account)
     log(f"account login expires in {int(left // 60)} min; asking Claude Code to refresh it")
     try:
@@ -3585,6 +3610,7 @@ def main(argv: list[str]) -> int:
                             30 if args.observe_seconds is None else args.observe_seconds)
     if args.expect_new or args.expect_session or args.observe_seconds is not None:
         ap.error("--expect-new, --expect-session and --observe-seconds go with --check-bypass")
+    configure_api_opener()
     if args.session_titles:
         with redirect_stdout(sys.stderr):
             record = session_titles()

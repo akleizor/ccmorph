@@ -4,6 +4,7 @@ package main
 
 import (
 	"fmt"
+	"io"
 	"maps"
 	"os"
 	"path/filepath"
@@ -64,7 +65,12 @@ var commands = map[string]func(args []string){
 // The Remote Control edge rules the add-on asks for by word. They live in
 // agentproxy, which imports util, so util cannot reach them; this binary
 // imports both and is where the two meet (ADR 0001).
-func init() { util.Register(agentproxy.RCVerbs) }
+func init() {
+	util.Register(agentproxy.RCVerbs)
+	util.Register(map[string]func([]string, io.Reader, io.Writer, io.Writer) int{
+		"local-proxy": cli.LocalProxyVerb,
+	})
+}
 
 func usage() string {
 	return "usage: ccmorph-core " + strings.Join(slices.Sorted(maps.Keys(commands)), "|") + " ..."
