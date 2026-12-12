@@ -1821,10 +1821,37 @@ class TerminalCapture:
 def drain_terminal(master, child_reaped, deadline):
     """Read a terminal until the child is reaped and the terminal is quiet, or the bound is spent.
 
-    Returns `(raw, ending)`, and the ending names the path the loop took —
-    "EIO", "empty read", "deadline", or "child exited, terminal quiet" — so a
-    red names how it ended even when the capture is empty.
+    Returns `(raw, ending)`, and the ending names the path the loop took and
+    what it left behind — "EIO (N bytes still pending)", "empty read (N bytes
+    still pending)", "deadline", or "child exited, terminal quiet" — so a red
+    tells a print that was lost to the close apart from a child that wrote
+    nothing, even though both show an empty capture and the same exit status.
     """
+    import fcntl
+    import struct
+    import termios
+
+    def still_pending(fd):
+        # Bytes the fd holds unread, or -1 when it cannot say. A terminal can
+        # end because its writer closed — EIO — or because a read ran out —
+        # empty read — and either can happen with output still queued, so the
+        # count belongs in the ending that names the cause.
+        request = getattr(termios, "FIONREAD", None)
+        if request is None:
+            return -1
+        try:
+            return struct.unpack("@i", fcntl.ioctl(fd, request,
+                                                   struct.pack("@i", 0)))[0]
+        except OSError:
+            return -1
+
+    def ending_and_pending(ending, pending):
+        if pending < 0:
+            return ending + " (pending bytes unknown)"
+        if pending:
+            return f"{ending} ({pending} bytes still pending)"
+        return ending + " (nothing pending)"
+
     output = bytearray()
     while time.monotonic() < deadline:
         if select.select([master], [], [], .1)[0]:
@@ -1832,10 +1859,10 @@ def drain_terminal(master, child_reaped, deadline):
                 chunk = os.read(master, 65536)
             except OSError as exc:
                 if exc.errno == errno.EIO:
-                    return bytes(output), "EIO"
+                    return bytes(output), ending_and_pending("EIO", still_pending(master))
                 raise
             if not chunk:
-                return bytes(output), "empty read"
+                return bytes(output), ending_and_pending("empty read", still_pending(master))
             output.extend(chunk)
             continue
         # Output can arrive between the select timing out and the child being
@@ -1948,6 +1975,36 @@ def test_terminal_capture_report_tells_a_printing_child_from_a_silent_one():
     assert printing_report != silent_report
 
 
+def test_terminal_capture_report_tells_lost_bytes_from_nothing_written():
+    # EIO is not silence: output can still sit unread behind it. A print that
+    # was lost and a child that wrote nothing share exit 1 and an empty
+    # capture, so the report itself must carry how many bytes were pending.
+    def eio_drain(fd):
+        with patch("os.read", side_effect=OSError(errno.EIO, "Input/output error")):
+            return drain_terminal(fd, lambda: True, time.monotonic() + HANG_TIMEOUT)
+
+    read_end, write_end = os.pipe()
+    try:
+        os.write(write_end, b"printed\n")
+        raw, ending = eio_drain(read_end)
+        lost_report = TerminalCapture(raw, 1, ending, 0).report("lost print")
+    finally:
+        os.close(read_end)
+        os.close(write_end)
+    read_end, write_end = os.pipe()
+    os.close(write_end)
+    try:
+        raw, ending = eio_drain(read_end)
+        silent_report = TerminalCapture(raw, 1, ending, 0).report("silent child")
+    finally:
+        os.close(read_end)
+
+    assert lost_report != silent_report, (lost_report, silent_report)
+    assert "EIO (8 bytes still pending)" in lost_report, lost_report
+    assert "EIO (nothing pending)" in silent_report, silent_report
+    assert "capture=''" in lost_report and "capture=''" in silent_report
+
+
 def test_terminal_capture_report_names_the_deadline():
     capture = capture_terminal(["/bin/sh", "-c", "while :; do :; done"],
                                {**os.environ}, deadline=time.monotonic() - 1)
@@ -1959,14 +2016,14 @@ def test_terminal_capture_report_names_the_deadline():
 
 
 def test_drain_terminal_names_the_path_that_ended_it():
-    # A read that meets EIO ends the drain and names it: the path taken once the
-    # terminal has lost its writer.
+    # A read that meets EIO ends the drain and names it, with the bytes the
+    # terminal still holds: the path taken once it has lost its writer.
     read_end, write_end = os.pipe()
     try:
         os.write(write_end, b"pending")
         with patch("os.read", side_effect=OSError(errno.EIO, "Input/output error")):
-            assert drain_terminal(read_end, lambda: True,
-                                  time.monotonic() + 1) == (b"", "EIO")
+            assert drain_terminal(read_end, lambda: True, time.monotonic() + HANG_TIMEOUT) == \
+                (b"", "EIO (7 bytes still pending)")
     finally:
         os.close(read_end)
         os.close(write_end)
@@ -1974,8 +2031,8 @@ def test_drain_terminal_names_the_path_that_ended_it():
     read_end, write_end = os.pipe()
     os.close(write_end)
     try:
-        assert drain_terminal(read_end, lambda: True,
-                              time.monotonic() + 1) == (b"", "empty read")
+        assert drain_terminal(read_end, lambda: True, time.monotonic() + HANG_TIMEOUT) == \
+            (b"", "empty read (nothing pending)")
     finally:
         os.close(read_end)
     # The bound is the third way out, and it still ends the loop.
