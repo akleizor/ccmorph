@@ -91,6 +91,11 @@ type decision struct {
 	// that answered was dialled for ("" when none can be read).
 	edge   *edgeState
 	dialed string
+	// inference is the agent proxy's own judgement (forward), made where the
+	// session's own base path is still trimmed: the request as it came is a
+	// model turn. The edge records the same judgement on edgeState.inference
+	// (decide); the hop reads whichever decision the request carries.
+	inference bool
 	// Budget enforcement for this inference call: the profile billed by this
 	// request and whether response usage should be accumulated into pending
 	// spend until disk receipts catch up.
@@ -298,6 +303,7 @@ func (p *Proxy) forward(w http.ResponseWriter, r *http.Request, u *url.URL) {
 			}
 		}
 	} else if isInference(strings.TrimPrefix(u.Path, originPath(p.Origin))) {
+		d.inference = true
 		if agent := r.Header.Get(AgentHeader); agent != "" {
 			session := r.Header.Get(SessionHeader)
 			pick, ok := Bound(p.Dir, agent)
@@ -434,23 +440,49 @@ func isInference(path string) bool {
 	return path == "/v1/messages" || strings.HasPrefix(path, "/v1/messages/")
 }
 
-// hopFor is the proxy hop one intercepted request takes. Model traffic goes to
-// the route adapter: that is the point of the edge. Everything else is the
-// control plane -- registration, worker events, OAuth -- which the adapter does
-// not serve (it answers /v1/code/* with 403 Request not allowed), so it takes
-// the machine's own proxy settings instead: the session's egress, or a direct
-// dial when none is set.
+// hopFor is the proxy hop one intercepted request takes, classified by the
+// decision the request already carries, never by the path on the wire: the
+// route endpoint's own base path sits in front of /v1/messages (join), so that
+// path is not a fact about the request.
+//
+// A model turn keeps the route hop: Upstream, the hop both callers build from
+// the environment's HTTPS proxy (edgemain.go, cli/agentproxy.go), even where
+// the endpoint is plain HTTP. Everything else -- registration, worker events,
+// OAuth -- takes the environment's proxy for the destination's scheme
+// (HTTP_PROXY or HTTPS_PROXY), or a direct dial when none is set. With no
+// Upstream there is no edge routing at all and every request dials as it
+// always did. For an https destination the two branches agree -- Upstream is
+// HTTPS_PROXY -- and they differ only where the destination is plain HTTP.
 func hopFor(upstream *url.URL, r *http.Request) (*url.URL, error) {
 	if upstream == nil {
 		return nil, nil
 	}
-	if r != nil && r.URL != nil && !isInference(r.URL.Path) {
+	if !modelTurn(r) {
 		if via, err := netroute.EnvProxy(r); err != nil || via != nil {
 			return via, err
 		}
 		return nil, nil
 	}
 	return netroute.Proxy(upstream, r)
+}
+
+// modelTurn is whether the request was judged a model turn as it came, before
+// a route rewrote its path for the wire: the edge's judgement where it decided
+// the request (decide), the agent proxy's own otherwise (forward). A request
+// carrying no decision never came through either, and takes the control-plane
+// hop.
+func modelTurn(r *http.Request) bool {
+	if r == nil {
+		return false
+	}
+	d, ok := r.Context().Value(ctxKey{}).(*decision)
+	if !ok || d == nil {
+		return false
+	}
+	if d.edge != nil {
+		return d.edge.inference
+	}
+	return d.inference
 }
 
 // connect answers CONNECT: api.anthropic.com is served here over TLS with the
