@@ -65,16 +65,6 @@ const (
 var (
 	ownedTop = []string{"model", "effortLevel", "availableModels", "modelPicker"}
 	ownedEnv = []string{"ANTHROPIC_MODEL", "CLAUDE_CODE_EFFORT_LEVEL"}
-	// Proxy variables belong to the launch environment (local.sh / edge-proxy),
-	// never to a projected settings.json: Claude Code's settings.json env
-	// overrides process env, so projecting HTTPS_PROXY from ~/.claude/settings.json
-	// hijacks ccmorph-rc's loopback edge-proxy and sends inference straight to
-	// Anthropic's OAuth quota instead of the configured route.
-	proxyEnv = []string{
-		"HTTP_PROXY", "http_proxy",
-		"HTTPS_PROXY", "https_proxy",
-		"ALL_PROXY", "all_proxy",
-	}
 	// Deny rules only ever accumulate.
 	permissionLists = [][]string{{"permissions", "deny"}}
 	// Every canonical rule list survives a tombstone: the person's guard rails
@@ -676,7 +666,7 @@ func owned(path []string, mapping map[string]bool) bool {
 		return slices.Contains(ownedTop, path[0])
 	}
 	if len(path) == 2 && path[0] == "env" {
-		return slices.Contains(ownedEnv, path[1]) || slices.Contains(proxyEnv, path[1]) || mapping[path[1]]
+		return slices.Contains(ownedEnv, path[1]) || slices.Contains(profile.ProxyEnv, path[1]) || mapping[path[1]]
 	}
 	if len(path) == 3 && path[0] == "modelSettings" {
 		return path[2] == "effortLevel"
@@ -1002,9 +992,6 @@ func build(profileName string, canonical, layerIn, saved *obj, strip, mapping ma
 		for _, k := range ownedEnv {
 			env.Delete(k)
 		}
-		for _, k := range proxyEnv {
-			env.Delete(k)
-		}
 		for k := range mapping {
 			env.Delete(k)
 		}
@@ -1022,6 +1009,12 @@ func build(profileName string, canonical, layerIn, saved *obj, strip, mapping ma
 	}
 	if env, ok := getObj(data, "env").(*obj); ok {
 		for k := range strip {
+			env.Delete(k)
+		}
+		// Proxy variables belong to the launch environment (local.sh / edge-proxy),
+		// never to a projected settings.json: Claude Code's settings.json env
+		// overrides process env and would hijack ccmorph-rc's loopback edge-proxy.
+		for _, k := range profile.ProxyEnv {
 			env.Delete(k)
 		}
 		if env.Len() == 0 {

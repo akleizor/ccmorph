@@ -816,22 +816,15 @@ func TestBackupPruneKeepsExactlyKeepBackupsUnderABracketedProfileDir(t *testing.
 
 func TestMaterializeStripsProxyEnvFromCanonicalAndProfile(t *testing.T) {
 	f := newFixture(t)
-	write(t, f.canonical, `{"env":{"HTTPS_PROXY":"http://100.100.14.24:3128","https_proxy":"http://100.100.14.24:3128","HTTP_PROXY":"http://100.100.14.24:3128","ALL_PROXY":"socks5://100.100.14.24:1080","KEEP_ME":"1"}}`)
+	write(t, f.canonical, `{"env":{"HTTP_PROXY":"http://p.test:3128","http_proxy":"http://p.test:3128","HTTPS_PROXY":"http://p.test:3128","https_proxy":"http://p.test:3128","ALL_PROXY":"socks5://p.test:1080","all_proxy":"socks5://p.test:1080","KEEP_ME":"1"}}`)
 	write(t, filepath.Join(f.profile, LayerFile), `{"env":{"HTTPS_PROXY":"http://stale.example:3128","NO_PROXY":"localhost,127.0.0.1,::1"}}`)
-	code, stderr := f.run("materialize")
-	if code != 0 {
-		t.Fatalf("materialize failed (%d): %s", code, stderr)
-	}
-	raw, err := os.ReadFile(filepath.Join(f.profile, GeneratedFile))
-	if err != nil {
-		t.Fatal(err)
-	}
+	f.materialize(t, "")
 	var doc map[string]any
-	if err := json.Unmarshal(raw, &doc); err != nil {
+	if err := json.Unmarshal(settingsBytes(t, f), &doc); err != nil {
 		t.Fatal(err)
 	}
 	env, _ := doc["env"].(map[string]any)
-	for _, banned := range []string{"HTTPS_PROXY", "https_proxy", "HTTP_PROXY", "http_proxy", "ALL_PROXY", "all_proxy"} {
+	for _, banned := range []string{"HTTP_PROXY", "http_proxy", "HTTPS_PROXY", "https_proxy", "ALL_PROXY", "all_proxy"} {
 		if _, ok := env[banned]; ok {
 			t.Fatalf("projected settings.json must not carry %s (would override edge-proxy process env): %v", banned, env)
 		}

@@ -67,6 +67,14 @@ var BackendEnv = []string{
 	"CLAUDE_CODE_SESSION_ACCESS_TOKEN",
 }
 
+// ProxyEnv are the proxy URL variables owned by the launch environment
+// (local.sh / edge-proxy), never projected into a profile's settings.json.
+var ProxyEnv = []string{
+	"HTTP_PROXY", "http_proxy",
+	"HTTPS_PROXY", "https_proxy",
+	"ALL_PROXY", "all_proxy",
+}
+
 var LaunchEnv = []string{
 	"ANTHROPIC_MODEL",
 	"CLAUDE_CODE_AUTO_COMPACT_WINDOW",
