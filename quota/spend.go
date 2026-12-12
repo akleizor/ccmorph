@@ -867,7 +867,7 @@ func receiptMarks(dir string) (marks []fileMark, partial, ok bool) {
 	marks = make([]fileMark, 0, len(entries))
 	for _, e := range entries {
 		n := e.Name()
-		if e.IsDir() || filepath.Ext(n) != ".json" {
+		if e.IsDir() || !paths.IsReceiptName(n) {
 			continue
 		}
 		info, err := e.Info()
@@ -1052,7 +1052,7 @@ func folderMarks(dir string) (fingerprint string, partial, ok bool) {
 	marks := make([]string, 0, len(entries))
 	for _, e := range entries {
 		n := e.Name()
-		if e.IsDir() || filepath.Ext(n) != ".json" {
+		if e.IsDir() || !paths.IsReceiptName(n) {
 			continue
 		}
 		info, err := e.Info()
@@ -1289,7 +1289,7 @@ func receiptsReadable(dir string) bool {
 	}
 	for _, e := range entries {
 		n := e.Name()
-		if e.IsDir() || filepath.Ext(n) != ".json" {
+		if e.IsDir() || !paths.IsReceiptName(n) {
 			continue
 		}
 		if !canRead(filepath.Join(dir, n), accessRead) {

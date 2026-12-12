@@ -42,7 +42,7 @@ func readUsageDayNotes(dir string, unreadable func(path string, err error), move
 	}
 	rows := map[string]storedUsageRow{}
 	for _, entry := range entries {
-		if entry.IsDir() || !strings.HasSuffix(entry.Name(), ".json") {
+		if entry.IsDir() || !paths.IsReceiptName(entry.Name()) {
 			continue
 		}
 		path := filepath.Join(dir, entry.Name())

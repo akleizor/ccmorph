@@ -798,7 +798,7 @@ func migrateOldSpills(dir string) {
 	renamed, complete := false, true
 	for _, entry := range entries {
 		name := entry.Name()
-		if entry.IsDir() || !strings.HasSuffix(name, ".json") {
+		if entry.IsDir() || !paths.IsReceiptName(name) {
 			continue
 		}
 		path := filepath.Join(dir, name)

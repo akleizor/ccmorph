@@ -25,6 +25,47 @@ func IsDayName(name string) bool {
 	return err == nil
 }
 
+// appleDoubleMagic is the 4-byte header macOS writes at the start of every
+// AppleDouble sidecar file (._<name>) on non-APFS or extended-attribute copies.
+var appleDoubleMagic = []byte{0x00, 0x05, 0x16, 0x07}
+
+// IsReceiptName reports whether a directory entry name is a usage receipt JSON
+// file rather than a macOS AppleDouble metadata sidecar (._*.json) or other
+// non-receipt file.
+func IsReceiptName(name string) bool {
+	return strings.HasSuffix(name, ".json") && !strings.HasPrefix(name, "._")
+}
+
+func isAppleDoubleFile(path string) bool {
+	f, _, err := OpenRegular(path)
+	if err != nil {
+		return false
+	}
+	var hdr [4]byte
+	n, _ := f.Read(hdr[:])
+	_ = f.Close()
+	return n == len(appleDoubleMagic) && bytes.Equal(hdr[:], appleDoubleMagic)
+}
+
+// SweepAppleDouble removes macOS AppleDouble sidecar files (._*) inside dir
+// whose contents start with the 4-byte AppleDouble magic header. Non-metadata
+// dotfiles without that header are left untouched.
+func SweepAppleDouble(dir string) {
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return
+	}
+	for _, e := range entries {
+		if e.IsDir() || !strings.HasPrefix(e.Name(), "._") {
+			continue
+		}
+		p := filepath.Join(dir, e.Name())
+		if isAppleDoubleFile(p) {
+			_ = os.Remove(p)
+		}
+	}
+}
+
 // UsageOpenFrom is the first UTC day still open at instant now. Every reader
 // and writer of the usage store computes its open/closed boundary from this
 // one rule with the instant it acts on: a day named before the result is

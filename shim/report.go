@@ -400,14 +400,18 @@ func report(days float64) {
 // report, which readers read.
 const moveSettle = time.Hour
 
-// MoveFlatRowsAsync starts the pre-shard move in the background. Every adapter
-// start finishes it, so a stock install never waits on a manual report: 776k
-// flat rows left in place made each quota read open every one of them and
-// saturated the SSD (2026-11-12). Both starts — the shim run as its own
-// executable and the adapter serving it in-process — call it, and moveLock
-// serializes their runs (#513).
+// MoveFlatRowsAsync starts the pre-shard move and closed-day compaction in the
+// background. Every adapter start finishes both, so a stock install never waits
+// on a manual report or usage-compact: 776k flat rows or uncompacted high-volume
+// day folders left in place made each quota read open every file and saturated
+// the SSD (2026-11-12). Both starts — the shim run as its own executable and the
+// adapter serving it in-process — call it, and moveLock / .compact.lock
+// serialize their runs (#513).
 func MoveFlatRowsAsync() {
-	go moveFlatRows()
+	go func() {
+		moveFlatRows()
+		CompactUsageBackground()
+	}()
 }
 
 // moveFlatRows is the one-time move of a pre-shard store: each flat row goes
@@ -440,8 +444,8 @@ func moveFlatRows() {
 	}
 	archiveNames := map[string]map[string]bool{}
 	for _, e := range entries {
-		if e.IsDir() || !strings.HasSuffix(e.Name(), ".json") {
-			continue // a day folder, or the atomic writer's in-flight tmp
+		if e.IsDir() || !paths.IsReceiptName(e.Name()) {
+			continue // a day folder, AppleDouble sidecar, or the atomic writer's in-flight tmp
 		}
 		info, err := e.Info()
 		if err != nil {
@@ -496,16 +500,31 @@ func moveFlatRows() {
 // take a row's last name; serialized, the move's steps are the only writer of
 // these names. The kernel drops the lock when its process exits, so a report
 // killed mid-move leaves no lock behind (#298).
-func moveLock(base string) (*os.File, bool) {
-	f, err := os.OpenFile(filepath.Join(base, ".move.lock"), os.O_CREATE|os.O_RDWR, 0o600)
+func tryLockFile(path string, create bool) (*os.File, error) {
+	flags := os.O_RDWR
+	if create {
+		flags |= os.O_CREATE
+	}
+	f, err := os.OpenFile(path, flags, 0o600)
 	if err != nil {
-		return nil, false
+		return nil, err
 	}
-	if err := syscall.Flock(int(f.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); err != nil {
-		f.Close()
-		return nil, false
+	for {
+		err = syscall.Flock(int(f.Fd()), syscall.LOCK_EX|syscall.LOCK_NB)
+		if !errors.Is(err, syscall.EINTR) {
+			break
+		}
 	}
-	return f, true
+	if err != nil {
+		_ = f.Close()
+		return nil, err
+	}
+	return f, nil
+}
+
+func moveLock(base string) (*os.File, bool) {
+	f, err := tryLockFile(filepath.Join(base, ".move.lock"), true)
+	return f, err == nil
 }
 
 // flatRowFiles is the rows a pre-shard build (or a move that could not
@@ -520,7 +539,7 @@ func flatRowFiles(base string) []string {
 	entries, _ := os.ReadDir(base)
 	var out []string
 	for _, e := range entries {
-		if !e.IsDir() && strings.HasSuffix(e.Name(), ".json") {
+		if !e.IsDir() && paths.IsReceiptName(e.Name()) {
 			out = append(out, filepath.Join(base, e.Name()))
 		}
 	}

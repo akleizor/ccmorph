@@ -82,7 +82,9 @@ func CompactUsage(base string, now time.Time, limit int) (int, error) {
 }
 
 // CompactUsageWithin is CompactUsage held to budget: a day over the budget's
-// size is passed over, and no step starts after its deadline.
+// size is passed over, and no step starts after its deadline. The exclusive
+// .move.lock is acquired and released per closed day so foreground quota reads
+// are never locked out across a multi-day backlog.
 func CompactUsageWithin(base string, now time.Time, limit int, budget CompactBudget) (int, error) {
 	if limit < 0 {
 		return 0, errors.New("usage compaction limit must be nonnegative")
@@ -92,11 +94,6 @@ func CompactUsageWithin(base string, now time.Time, limit int, budget CompactBud
 	} else if err != nil {
 		return 0, err
 	}
-	lock, ok := moveLock(base)
-	if !ok {
-		return 0, nil
-	}
-	defer lock.Close()
 	entries, err := os.ReadDir(base)
 	if err != nil {
 		return 0, err
@@ -105,13 +102,18 @@ func CompactUsageWithin(base string, now time.Time, limit int, budget CompactBud
 	count := 0
 	var failed []error
 	for _, entry := range entries {
-		if !entry.IsDir() || !paths.IsDayName(entry.Name()) || entry.Name() >= before {
+		if !entry.IsDir() || !closedDay(entry.Name(), before) {
 			continue
 		}
 		if budget.spent() {
 			break
 		}
+		lock, ok := moveLock(base)
+		if !ok {
+			break
+		}
 		changed, err := compactDay(filepath.Join(base, entry.Name()), budget)
+		_ = lock.Close()
 		if err != nil {
 			// One day this pass cannot rebuild is named and passed over: the
 			// oldest-first walk may never let a damaged day wedge every newer
@@ -129,6 +131,61 @@ func CompactUsageWithin(base string, now time.Time, limit int, budget CompactBud
 		}
 	}
 	return count, errors.Join(failed...)
+}
+
+func closedDay(name, before string) bool {
+	return name < before && paths.IsDayName(name)
+}
+
+func hasUncompactedClosedDays(base string, now time.Time) bool {
+	dir, err := os.Open(base)
+	if err != nil {
+		return false
+	}
+	defer dir.Close()
+	entries, err := dir.ReadDir(-1)
+	if err != nil {
+		return false
+	}
+	before := paths.UsageOpenFrom(now)
+	for _, entry := range entries {
+		if entry.IsDir() && closedDay(entry.Name(), before) {
+			return true
+		}
+	}
+	return false
+}
+
+const compactCooldown = 5 * time.Minute
+
+// CompactUsageBackground drains closed UTC day folders in the default usage
+// store when called from an already-background context (adapter/shim startup or
+// router's detached refresh). A singleton .compact.lock prevents concurrent
+// compactors, and a 5-minute cooldown after a completed pass prevents churn if
+// a closed day holds an uncompactable receipt or non-receipt file.
+func CompactUsageBackground() {
+	compactUsageBackground(usageBase(), time.Now())
+}
+
+func compactUsageBackground(base string, now time.Time) {
+	if _, err := os.Stat(base); err != nil {
+		return
+	}
+	lock, err := tryLockFile(filepath.Join(base, ".compact.lock"), true)
+	if err != nil {
+		return
+	}
+	defer lock.Close()
+	if info, err := lock.Stat(); err == nil && info.Size() > 0 {
+		if age := time.Since(info.ModTime()); age >= 0 && age < compactCooldown {
+			return
+		}
+	}
+	if !hasUncompactedClosedDays(base, now) {
+		return
+	}
+	_, _ = CompactUsage(base, now, 0)
+	_, _ = lock.WriteAt([]byte("1"), 0)
 }
 
 // UsageCompactMain is ccmorph-core usage-compact, with no arguments.
@@ -163,7 +220,21 @@ func UsageCompactMain(args []string, stdout, stderr io.Writer) int {
 		fmt.Fprintln(stderr, "usage: ccmorph-core usage-compact")
 		return 2
 	}
-	n, err := CompactUsage(usageBase(), time.Now(), 0)
+	base := usageBase()
+	if _, err := os.Stat(base); err == nil {
+		lock, err := tryLockFile(filepath.Join(base, ".compact.lock"), true)
+		if errors.Is(err, syscall.EWOULDBLOCK) || errors.Is(err, syscall.EAGAIN) {
+			fmt.Fprintln(stdout, "compacted 0 usage day(s)")
+			return 0
+		}
+		if err == nil {
+			defer func() {
+				_, _ = lock.WriteAt([]byte("1"), 0)
+				_ = lock.Close()
+			}()
+		}
+	}
+	n, err := CompactUsage(base, time.Now(), 0)
 	fmt.Fprintf(stdout, "compacted %d usage day(s)\n", n)
 	if err != nil {
 		// One line per day passed over, each naming its day (#654).
@@ -205,6 +276,7 @@ func compactDay(dir string, budget CompactBudget) (changed bool, err error) {
 		}
 	}
 	if len(folder) == 0 {
+		removeDayDir(dir)
 		return false, nil
 	}
 	rows, dropped, multiline := mergeDayRows(dir, archived, folder)
@@ -307,10 +379,22 @@ func compactDay(dir string, budget CompactBudget) (changed bool, err error) {
 	if err := syncUsageDir(dir); err != nil {
 		return true, err
 	}
-	if err := os.Remove(dir); err != nil && !errors.Is(err, syscall.ENOTEMPTY) && !errors.Is(err, syscall.EEXIST) {
+	if err := removeDayDir(dir); err != nil {
 		return true, err
 	}
 	return publish || unlinked > 0, syncUsageDir(filepath.Dir(dir))
+}
+
+func removeDayDir(dir string) error {
+	err := os.Remove(dir)
+	if errors.Is(err, syscall.ENOTEMPTY) || errors.Is(err, syscall.EEXIST) {
+		paths.SweepAppleDouble(dir)
+		err = os.Remove(dir)
+	}
+	if errors.Is(err, syscall.ENOTEMPTY) || errors.Is(err, syscall.EEXIST) {
+		return nil
+	}
+	return err
 }
 
 // mergeDayRows folds a day's folder rows into its archived rows exactly as
@@ -480,7 +564,7 @@ func readUsageFolder(dir string, budget CompactBudget) ([]paths.UsageArchiveRow,
 	var rows []paths.UsageArchiveRow
 	var total int64
 	for _, entry := range entries {
-		if entry.IsDir() || !strings.HasSuffix(entry.Name(), ".json") {
+		if entry.IsDir() || !paths.IsReceiptName(entry.Name()) {
 			continue
 		}
 		if budget.spent() {

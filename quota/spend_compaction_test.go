@@ -839,3 +839,20 @@ func TestQuotaSpendSkippingAReceiptKeepsTheDayFolderCopy(t *testing.T) {
 		t.Fatalf("skipping an unrelated receipt changed which copy counts: %+v %+v", e, e.Spend)
 	}
 }
+
+func TestQuotaSpendIgnoresAppleDoubleSidecars(t *testing.T) {
+	useClock(t, time.Date(2026, 10, 20, 12, 0, 0, 0, time.UTC))
+	state := t.TempDir()
+	t.Setenv("XDG_STATE_HOME", state)
+	usage := filepath.Join(state, "ccmorph", "usage")
+	for _, id := range []string{"a", "b", "c"} {
+		writeSpendFixture(t, filepath.Join(usage, "2026-10-16", id+".json"), spendArchiveReceipt(id, "turn", "2026-10-16T09:00:00Z", 1, 10))
+	}
+	// macOS AppleDouble sidecar must be ignored by spend scans.
+	writeSpendFixture(t, filepath.Join(usage, "2026-10-16", "._a.json"), "\x00\x05\x16\x07\x00\x02\x00\x00Mac OS X")
+
+	e := spendEntry("gw", "")
+	if e.Error != "" || e.Spend == nil || e.Spend.MonthUSD != 3 || e.Spend.UnreadableReceipts != 0 {
+		t.Fatalf("unexpected spend result: %+v %+v", e, e.Spend)
+	}
+}
