@@ -6005,6 +6005,233 @@ def test_login_refresh_picks_up_local_sh_proxy_when_env_has_none(tmp_path, monke
     assert runs[0].env["HTTPS_PROXY"] == "http://egress.test:3128"
 
 
+class _EgressAnswer:
+    """The minimal https answer api() reads from a session list: the opener
+    machinery reads code/msg/info, api() reads the body, and nothing opens a
+    socket."""
+
+    def __init__(self):
+        self.code = self.status = 200
+        self.msg = "OK"
+        self.headers = {"Content-Type": "application/json"}
+
+    def read(self):
+        return b'{"data":[]}'
+
+    def info(self):
+        return self.headers
+
+    def geturl(self):
+        return "https://api.anthropic.com/v1/code/sessions"
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        return False
+
+
+def _watch_egress(monkeypatch, m):
+    """Where every API request of `m` would connect, with no socket. The transport
+    (HTTPSHandler.https_open) is swapped, NOT DIRECT.open, so the opener's own
+    ProxyHandler still runs and stamps req.host / req._tunnel_host with the
+    proxy in force. Returns the list each request appends (host, tunnel_host) to."""
+    where = []
+
+    def answer(handler, req):
+        where.append((req.host, getattr(req, "_tunnel_host", None)))
+        return _EgressAnswer()
+    monkeypatch.setattr(m.urllib.request.HTTPSHandler, "https_open", answer)
+    return where
+
+
+def _count_local_proxy(monkeypatch, m):
+    """Counts this module's `local-proxy` asks -- every one a ccmorph-core
+    subprocess, which #1400 promises a stable poll never pays. While the returned
+    `down` list is non-empty an ask raises CoreUnavailable instead of asking."""
+    counts = [0]
+    down = []
+    real = m.core_line
+
+    def counted(verb, *args, **kw):
+        if verb == "local-proxy":
+            counts[0] += 1
+            if down:
+                raise m.CoreUnavailable("{} util local-proxy: down for the test".format(m.CORE))
+        return real(verb, *args, **kw)
+    monkeypatch.setattr(m, "core_line", counted)
+    return counts, down
+
+
+def _touch(local_sh):
+    """Bump mtime past a second of coarse-filesystem rounding, so an in-place
+    rewrite of a same-size file is always a move of the stamp."""
+    now = local_sh.stat().st_mtime_ns
+    os.utime(local_sh, ns=(now + 10 ** 9, now + 10 ** 9))
+
+
+def test_sessions_refreshes_proxy_when_local_sh_changes_and_skips_core_when_stable(tmp_path, monkeypatch):
+    """#1400: the running supervisor kept the proxy resolved at start, so a
+    rewritten local.sh left every session check dialing the dead proxy forever.
+    A poll now re-resolves when local.sh moved -- and only when it moved."""
+    m = load()
+    where = _watch_egress(monkeypatch, m)
+    counts, _down = _count_local_proxy(monkeypatch, m)
+    local_sh = tmp_path / "local.sh"
+    _setup_local_sh_proxy(tmp_path, monkeypatch, m, 'export HTTPS_PROXY="http://proxy-a.test:3128"\n')
+    m.configure_api_opener()
+    assert counts[0] == 1 and m.API_PROXY == "http://proxy-a.test:3128"
+
+    # stable local.sh: polls route through proxy-a and ask the core nothing
+    m.sessions("tok", "active")
+    m.sessions("tok", "active")
+    assert where == [("proxy-a.test:3128", "api.anthropic.com")] * 2
+    assert counts[0] == 1
+
+    # an in-place rewrite: the next poll routes through proxy-b
+    local_sh.write_text('export HTTPS_PROXY="http://proxy-b.test:3128"\n')
+    _touch(local_sh)
+    m.sessions("tok", "active")
+    m.sessions("tok", "active")
+    assert where == [("proxy-a.test:3128", "api.anthropic.com")] * 2 \
+        + [("proxy-b.test:3128", "api.anthropic.com")] * 2
+    assert counts[0] == 2                            # one re-resolve, none on the stable poll
+
+    # an atomic rename over the path: same name, same size, a new inode -- a move
+    tmp = tmp_path / "local.sh.new"
+    tmp.write_text('export HTTPS_PROXY="http://proxy-c.test:3128"\n')
+    tmp.replace(local_sh)
+    m.sessions("tok", "active")
+    assert where[-1] == ("proxy-c.test:3128", "api.anthropic.com")
+    assert counts[0] == 3
+
+    # rewritten to loopback (a local edge): the API returns direct, never via an edge
+    _setup_local_sh_proxy(tmp_path, monkeypatch, m, 'export HTTPS_PROXY="http://127.0.0.1:47670"\n')
+    m.sessions("tok", "active")
+    assert where[-1] == ("api.anthropic.com", None) and m.API_PROXY == ""
+
+    # rewritten to a NO_PROXY exemption for the API: direct too
+    _setup_local_sh_proxy(tmp_path, monkeypatch, m,
+                          'export HTTPS_PROXY="http://proxy-c.test:3128"\nexport NO_PROXY="api.anthropic.com"\n')
+    m.sessions("tok", "active")
+    assert where[-1] == ("api.anthropic.com", None) and m.API_PROXY == ""
+
+    # rewritten valid again, then deleted: the next poll goes direct, and a
+    # stably absent file asks the core nothing more
+    _setup_local_sh_proxy(tmp_path, monkeypatch, m, 'export HTTPS_PROXY="http://proxy-d.test:3128"\n')
+    m.sessions("tok", "active")
+    assert where[-1] == ("proxy-d.test:3128", "api.anthropic.com")
+    local_sh.unlink()
+    m.sessions("tok", "active")
+    assert where[-1] == ("api.anthropic.com", None) and m.API_PROXY == ""
+    after_delete = counts[0]
+    m.sessions("tok", "active")
+    assert counts[0] == after_delete                 # the deletion re-resolved; absence does not
+
+    # local.sh absent when the opener is first configured: stable direct polls
+    # ask nothing, and creating the file brings the new proxy into force
+    fresh = tmp_path / "fresh"
+    fresh.mkdir()
+    monkeypatch.setenv("CCMORPH_STATE_DIR", str(fresh))
+    m2 = load()
+    where2 = _watch_egress(monkeypatch, m2)
+    counts2, _ = _count_local_proxy(monkeypatch, m2)
+    m2.configure_api_opener()
+    assert m2.API_PROXY == ""
+    m2.sessions("tok", "active")
+    m2.sessions("tok", "active")
+    assert where2 == [("api.anthropic.com", None)] * 2
+    assert counts2[0] == 1
+    (fresh / "local.sh").write_text('export HTTPS_PROXY="http://proxy-e.test:3128"\n')
+    m2.sessions("tok", "active")
+    assert where2[-1] == ("proxy-e.test:3128", "api.anthropic.com")
+    assert counts2[0] == 2
+
+
+def test_local_sh_refresh_honors_xdg_config_home_and_retries_after_core_unavailable(tmp_path, monkeypatch):
+    """The watched file follows the core's ProfileRoot ladder when
+    CCMORPH_STATE_DIR is unset, and a core outage during a refresh keeps the
+    last working proxy and retries on the next check instead of committing the
+    stamp and stranding the host on no proxy at all."""
+    m = load()
+    where = _watch_egress(monkeypatch, m)
+    counts, down = _count_local_proxy(monkeypatch, m)
+    for k in (*m.rc_module().PROXY_ENV, "NO_PROXY", "no_proxy"):
+        monkeypatch.delenv(k, raising=False)
+    monkeypatch.delenv("CCMORPH_STATE_DIR", raising=False)
+    xdg = tmp_path / "xdg"
+    (xdg / "ccmorph").mkdir(parents=True)
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(xdg))
+    local_sh = xdg / "ccmorph" / "local.sh"
+    local_sh.write_text('export HTTPS_PROXY="http://proxy-a.test:3128"\n')
+    m.configure_api_opener()
+    m.sessions("tok", "active")
+    assert where[-1] == ("proxy-a.test:3128", "api.anthropic.com")
+
+    local_sh.write_text('export HTTPS_PROXY="http://proxy-b.test:3128"\n')
+    _touch(local_sh)
+    m.sessions("tok", "active")
+    assert where[-1] == ("proxy-b.test:3128", "api.anthropic.com")
+
+    # rewritten while the core cannot be asked: the outage keeps the working
+    # proxy (dropping to direct would strand a host that has no direct route),
+    # and the unresolved change retries on the next checks, with no new edit
+    local_sh.write_text('export HTTPS_PROXY="http://proxy-c.test:3128"\n')
+    _touch(local_sh)
+    down.append(1)
+    before = counts[0]
+    m.sessions("tok", "active")
+    assert where[-1] == ("proxy-b.test:3128", "api.anthropic.com") and m.API_PROXY == "http://proxy-b.test:3128"
+    m.sessions("tok", "active")
+    assert where[-1] == ("proxy-b.test:3128", "api.anthropic.com")
+    assert counts[0] == before + 2                   # every check re-asks while the change stands
+    down.clear()
+    m.sessions("tok", "active")
+    assert where[-1] == ("proxy-c.test:3128", "api.anthropic.com")
+    assert counts[0] == before + 3                   # recovered on its own: no new edit, no restart
+
+
+def test_login_refresh_picks_up_rewritten_local_sh_proxy_without_restart(tmp_path, monkeypatch):
+    """The login-refresh child takes the proxy local.sh names NOW, not the one
+    resolved when the opener was built: a supervisor running for days must not
+    hand a stale proxy to every refresh turn."""
+    m, left, _, runs = _login_refresh(monkeypatch)
+    counts, _down = _count_local_proxy(monkeypatch, m)
+    for k in ("HTTPS_PROXY", "https_proxy", "HTTP_PROXY", "http_proxy", "ALL_PROXY", "all_proxy",
+              "NO_PROXY", "no_proxy"):
+        monkeypatch.delenv(k, raising=False)
+    monkeypatch.setenv("CCMORPH_STATE_DIR", str(tmp_path))
+    local_sh = tmp_path / "local.sh"
+    local_sh.write_text('export HTTPS_PROXY="http://proxy-a.test:3128"\n')
+    m.configure_api_opener()
+    assert counts[0] == 1
+    local_sh.write_text('export HTTPS_PROXY="http://proxy-b.test:3128"\n')
+    _touch(local_sh)
+    left[0] = 300.0
+    m.keep_login_fresh(m.Clock(), 3000.0)
+    assert len(runs) == 1
+    assert runs[0].env["HTTPS_PROXY"] == "http://proxy-b.test:3128"   # the rewrite, not the start-time proxy
+    m.keep_login_fresh(m.Clock(), 3000.0 + m.LOGIN_REFRESH_DEADLINE)  # the stuck child is replaced
+    assert len(runs) == 2 and runs[1].env["HTTPS_PROXY"] == "http://proxy-b.test:3128"
+    assert counts[0] == 2                            # the one refresh for the rewrite; the stable child asks none
+
+
+def test_api_before_any_configure_never_re_resolves_local_sh(tmp_path, monkeypatch):
+    """An opener no caller configured is no caller's to rebuild: before main()'s
+    configure_api_opener(), api() spawns no ccmorph-core and leaves the opener
+    an isolated test stubbed in place."""
+    m = load()
+    counts, _down = _count_local_proxy(monkeypatch, m)
+    _setup_local_sh_proxy(tmp_path, monkeypatch, m, 'export HTTPS_PROXY="http://proxy-a.test:3128"\n')
+    monkeypatch.setattr(m.DIRECT, "open", lambda req, timeout: _EgressAnswer())
+    assert m.sessions("tok", "active") == []
+    assert counts[0] == 0 and m.API_PROXY == ""
+    # the stub answered, so the opener is still the one the test built, with no
+    # proxy under it (an opener rebuilt under a stub would have resolved proxy-a)
+    assert not any(h.proxies for h in m.DIRECT.handlers
+                   if isinstance(h, m.urllib.request.ProxyHandler))
+
+
 def test_signed_out_login_does_not_refresh_and_reports_once_per_episode(monkeypatch, capsys):
     m, left, reads, runs = _login_refresh(monkeypatch)
     login = {"expiresAt": 0, "accessToken": "expired"}

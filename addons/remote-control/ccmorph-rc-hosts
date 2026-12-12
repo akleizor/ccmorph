@@ -1181,6 +1181,48 @@ DIRECT = urllib.request.build_opener(urllib.request.ProxyHandler({}))  # never v
 TRANSIENT = (OSError, ValueError, http.client.HTTPException)   # a cut-off reply is no OSError
 LOGIN_ERRORS = (*TRANSIENT, KeyError, SystemExit, subprocess.SubprocessError)
 
+# The stamp of the local.sh the API opener was resolved from: a supervisor that
+# outlives that file must keep asking, so a rewrite reaches every later check.
+# _API_OPENER_UNCONFIGURED keeps a caller that never configured (an isolated
+# test swapping the opener's parts) out of the refresh path, and
+# _API_OPENER_RETRY marks "the core could not be asked for this opener: ask
+# again on the next check".
+_API_OPENER_UNCONFIGURED = object()
+_API_OPENER_RETRY = object()
+_api_proxy_stamp = _API_OPENER_UNCONFIGURED
+
+
+def local_sh_path() -> Path:
+    """The host's local.sh under the active profile root.
+
+    Walked from os.environ on every call, through the same ladder as the core's
+    paths.ProfileRoot() that `util local-proxy` reads -- CCMORPH_STATE_DIR, else
+    XDG_CONFIG_HOME/ccmorph, else ~/.config/ccmorph -- so the file this watches
+    and the file the core applies are one file even when a caller moves the root
+    after import (the override one reader honours and another hardcodes, a kind
+    the gate refuses). The import-time STATE_ROOT stays what it was: the anchor
+    of the other state files."""
+    state_dir = os.environ.get("CCMORPH_STATE_DIR")
+    if state_dir:
+        return Path(state_dir) / "local.sh"
+    xdg_config = os.environ.get("XDG_CONFIG_HOME")
+    if xdg_config:
+        return Path(xdg_config) / "ccmorph" / "local.sh"
+    return Path.home() / ".config" / "ccmorph" / "local.sh"
+
+
+def local_sh_key():
+    """local.sh as it stands: (path, (dev, inode, size, mtime_ns)), or (path, None)
+    when absent. An in-place edit moves mtime_ns -- nanoseconds, so two writes in
+    one second do not read as one -- or the size; an atomic rename moves the
+    inode without moving either; a creation or a deletion moves None."""
+    path = local_sh_path()
+    try:
+        st = path.stat()
+    except OSError:
+        return (str(path), None)
+    return (str(path), (st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns))
+
 
 def api_proxy() -> str:
     """The non-loopback proxy local.sh / the environment names for API, or ''."""
@@ -1190,18 +1232,49 @@ def api_proxy() -> str:
         return ""
 
 
-def configure_api_opener() -> None:
-    """Point DIRECT at the non-loopback egress proxy local.sh configures, if any."""
+def _apply_api_proxy(proxy: str) -> None:
+    """Make API_PROXY and DIRECT answer with `proxy` ("" is direct).
+
+    Mutate DIRECT in place so tests that monkeypatch DIRECT.open keep their
+    stub on the same OpenerDirector instance."""
     global API_PROXY
-    API_PROXY = api_proxy()
+    API_PROXY = proxy
     opener = urllib.request.build_opener(
         urllib.request.ProxyHandler({"https": API_PROXY} if API_PROXY else {}))
-    # Mutate DIRECT in place so tests that monkeypatch DIRECT.open before main()
-    # keep their stub on the same OpenerDirector instance.
     for attr in ("handlers", "handle_open", "handle_error", "process_response", "process_request"):
         setattr(DIRECT, attr, getattr(opener, attr))
     for h in DIRECT.handlers:
         h.parent = DIRECT
+
+
+def configure_api_opener() -> None:
+    """Point DIRECT at the non-loopback egress proxy local.sh configures, if any,
+    and record the stamp of the local.sh that answer was read from."""
+    global _api_proxy_stamp
+    key = local_sh_key()   # stat'd before the ask: an edit during it reloads next check
+    try:
+        proxy = core_line("local-proxy", API, absent="")
+    except CoreUnavailable:
+        if _api_proxy_stamp is _API_OPENER_UNCONFIGURED:
+            _apply_api_proxy("")       # a first configure always installs an opener
+            _api_proxy_stamp = _API_OPENER_RETRY
+        return                         # an outage mid-run keeps the last working proxy
+    _apply_api_proxy(proxy)
+    _api_proxy_stamp = key
+
+
+def refresh_api_opener() -> None:
+    """Re-resolve local.sh into DIRECT and API_PROXY, but only when local.sh moved.
+
+    A stable local.sh costs one stat per check and no ccmorph-core subprocess:
+    the resolution itself is a child process, and a supervisor that asked on
+    every poll would spawn one every 20 s to re-read a file that never changed.
+    Before the first configure (which main() always does) nothing refreshes:
+    an isolated caller keeps the opener it built itself."""
+    if _api_proxy_stamp is _API_OPENER_UNCONFIGURED:
+        return
+    if local_sh_key() != _api_proxy_stamp:
+        configure_api_opener()
 
 
 @functools.lru_cache(maxsize=None)
@@ -1356,6 +1429,7 @@ def keep_login_fresh(clock: "Clock", now: float) -> None:
     clock.last_refresh = now
     env = {k: v for k, v in os.environ.items()
            if k not in backend and not k.startswith("ANTHROPIC_")}
+    refresh_api_opener()   # this child's env carries the proxy local.sh names now, not the one from process start
     if API_PROXY and not env.get("HTTPS_PROXY") and not env.get("https_proxy"):
         env["HTTPS_PROXY"] = API_PROXY
     env.update(account)
@@ -1584,6 +1658,7 @@ def list_pass_page(path: str, token: str, status: int | None, headers,
 
 
 def api(method: str, path: str, token: str, body: dict | None = None) -> dict:
+    refresh_api_opener()   # the next check asks with the current local.sh, never the proxy from process start
     req = urllib.request.Request(
         API + path, method=method, data=None if body is None else json.dumps(body).encode(),
         headers={"Authorization": f"Bearer {token}", "anthropic-version": "2023-06-01",
