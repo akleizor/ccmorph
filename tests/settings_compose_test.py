@@ -65,8 +65,11 @@ def test_first_run_turns_the_old_settings_into_the_layer(home):
     put(canonical, {"theme": "dark", "hooks": {"Stop": [{"hooks": []}]}})
     put(profile / "settings.json", {"availableModels": ["gw-a"], "env": {"NO_PROXY": "x"}})
     doc = run(canonical, profile)
+    # The old settings become the layer whole, but the projection strips every
+    # launch-owned proxy var: a projected settings.json env overrides the proxy
+    # routing the launch exported for the session.
     assert doc == {"theme": "dark", "hooks": {"Stop": [{"hooks": []}]},
-                   "availableModels": ["gw-a"], "env": {"NO_PROXY": "x"}}
+                   "availableModels": ["gw-a"]}
     assert get(profile / "settings.profile.json") == {"availableModels": ["gw-a"], "env": {"NO_PROXY": "x"}}
 
 
