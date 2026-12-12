@@ -192,7 +192,14 @@ func TestRunningAdapterReadsPastACallerWidthLimit(t *testing.T) {
 	long := filepath.Join(t.TempDir(), strings.Repeat("d", 70), "ccmorph-core")
 	cmd := holdProc(t, os.Args[0], BridgeFiles(t.TempDir(), "p")[2], long, "adapter", profile)
 	want := fmt.Sprintf("%d\t%d:shim", cmd.Process.Pid, cmd.Process.Pid)
-	if got := runningAdapter(profile); got != want {
+	// The table without runningAdapter's one-second bound, exactly as the
+	// argv-across-spaces pin above reads it: what is under test is whether the
+	// rows carry their full command column, not how fast a loaded machine reads
+	// its process list. On a host whose table is large the bounded read answers
+	// __UNKNOWN__ while still returning truncated-width rows, and the width
+	// answer is lost behind a speed answer.
+	table := processTableWithin(context.Background())
+	if got := adapterSession(table, profile); got != want {
 		t.Fatalf("got %q, want %q", got, want)
 	}
 }
