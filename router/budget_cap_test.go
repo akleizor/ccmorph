@@ -1,6 +1,8 @@
 package router
 
 import (
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -50,5 +52,49 @@ func TestHardFailureRecognizesMonthlyBudgetCap(t *testing.T) {
 	got := hardFailure("monthly budget cap reached for profile 'capped' ($500.00 / $500.00)", false, "")
 	if got != "quota" {
 		t.Fatalf("hardFailure = %q, want quota", got)
+	}
+}
+
+func TestCachedOnlyAndDisabledProfilesSkipUsageSpendScan(t *testing.T) {
+	root := t.TempDir()
+	t.Setenv("CCMORPH_STATE_DIR", root)
+	t.Setenv("XDG_STATE_HOME", t.TempDir())
+	t.Setenv("MODEL_WINDOW_PROFILE_CONF", "")
+	for name, conf := range map[string]string{
+		"off": "type=apikey\nbase_url=https://example.test\nmodel=sonnet\nmonthly_budget_usd=20\n",
+		"on":  "type=sub\nmonthly_budget_usd=50\n",
+	} {
+		if err := os.WriteFile(filepath.Join(root, name+".conf"), []byte(conf), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	cfg := Config{Profiles: map[string]ProfileConfig{
+		"off": {Disabled: true},
+	}}
+
+	var scanned []string
+	prev := monthSpendUSD
+	monthSpendUSD = func(name string) (float64, error) {
+		scanned = append(scanned, name)
+		return 60, nil
+	}
+	t.Cleanup(func() { monthSpendUSD = prev })
+
+	// cachedOnly (status, report, PreToolUse hooks) must never scan the usage store.
+	_, _ = Profiles(cfg, false, true, nil)
+	if len(scanned) != 0 {
+		t.Fatalf("cachedOnly Profiles scanned usage store for %v, want none", scanned)
+	}
+
+	// Non-cached Profiles scans only enabled profiles missing a month window,
+	// never disabled profiles, and synthesizes the exhausted month window.
+	ps, _ := Profiles(cfg, false, false, nil)
+	if len(scanned) != 1 || scanned[0] != "on" {
+		t.Fatalf("live Profiles scanned %v, want [on]", scanned)
+	}
+	for _, p := range ps {
+		if p.Name == "on" && !budgetSpent(p, nowSec()) {
+			t.Fatalf("enabled profile over monthly_budget_usd must report budgetSpent: %+v", p.Windows)
+		}
 	}
 }
