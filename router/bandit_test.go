@@ -28,13 +28,13 @@ func banditRows(t *testing.T, rows ...Row) []banditRow {
 
 func TestReliabilityAndQualityEvidenceSeparation(t *testing.T) {
 	for _, tc := range []struct {
-		name      string
-		row       Row
-		relPass   bool
-		relOK     bool
-		qualPass  bool
-		qualW     float64
-		qualOK    bool
+		name     string
+		row      Row
+		relPass  bool
+		relOK    bool
+		qualPass bool
+		qualW    float64
+		qualOK   bool
 	}{
 		{"accepted beats wrong verdict", Row{"outcome": "completed", "verdict": "wrong", "accepted": true}, true, true, true, 1.0, true},
 		{"decider pass", Row{"outcome": "completed", "verdict": "pass"}, true, true, true, 0.5, true},
@@ -210,7 +210,7 @@ func TestWorkedScoringCases(t *testing.T) {
 		cold := Option{Profile: "api", Model: "m", Class: "api", Rank: 1, Lambda: 1, Price: 10, Cold: true}
 		opts := []Option{warm, cold}
 		scoreOptions(Config{}, opts, task, s)
-		wantWarmCash := 30000.0 * 10 / 1e6                      // $0.30 (cache_write excluded)
+		wantWarmCash := 30000.0 * 10 / 1e6                       // $0.30 (cache_write excluded)
 		wantColdCash := (30000.0 + 40000.0*coldWrite) * 10 / 1e6 // $0.80 (cache_write added once)
 		if math.Abs(opts[0].CashCost-wantWarmCash) > 1e-4 {
 			t.Fatalf("warm CashCost = %.6f, want %.6f (cache_write leaked into base tokens)", opts[0].CashCost, wantWarmCash)
