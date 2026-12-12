@@ -62,13 +62,17 @@ type Result struct {
 }
 
 // Server answers Anthropic requests from agy turns. Agy is the CLI to run,
-// Key (when set) must match the caller's x-api-key or bearer token, and
-// WorkDir (when set) isolates agy's working directory from the bridge daemon.
+// Key (when set) must match the caller's x-api-key or bearer token, WorkDir
+// (when set) isolates agy's working directory from the bridge daemon,
+// MinWarmWorkers keeps spare prewarmed ACP workers ready for concurrent turns,
+// and SessionStorePath persists opaque session metadata across restarts.
 type Server struct {
-	Agy       string
-	Key       string
-	WorkDir   string
-	ModelsTTL time.Duration
+	Agy              string
+	Key              string
+	WorkDir          string
+	ModelsTTL        time.Duration
+	MinWarmWorkers   int
+	SessionStorePath string
 
 	mu             sync.Mutex
 	cachedModels   []Model
@@ -276,14 +280,28 @@ func resolveEffort(model string, req messagesRequest) string {
 			return e
 		}
 	}
-	if req.Thinking != nil && req.Thinking.Type == "disabled" {
-		return "none"
+	if req.Thinking != nil {
+		if req.Thinking.Type == "disabled" {
+			return "none"
+		}
+		if b := req.Thinking.BudgetTokens; b > 0 {
+			switch {
+			case b <= 4096:
+				return "low"
+			case b <= 16384:
+				return "medium"
+			case b <= 32768:
+				return "high"
+			default:
+				return "xhigh"
+			}
+		}
 	}
 	return ""
 }
 
-func resolveJSONSchema(req messagesRequest, hasActiveTools bool) string {
-	if hasActiveTools || req.OutputConfig == nil || req.OutputConfig.Format == nil {
+func resolveJSONSchema(req messagesRequest) string {
+	if req.OutputConfig == nil || req.OutputConfig.Format == nil {
 		return ""
 	}
 	if req.OutputConfig.Format.Type != "json_schema" || len(req.OutputConfig.Format.Schema) == 0 {
@@ -296,15 +314,32 @@ func resolveJSONSchema(req messagesRequest, hasActiveTools bool) string {
 	return compact.String()
 }
 
+func jsonSchemaInstruction(schema string, withTools bool) string {
+	const core = "return ONLY raw JSON matching this schema (no markdown fences): "
+	if withTools {
+		return "When producing your final non-tool-call answer, " + core + schema
+	}
+	return "Return ONLY raw JSON matching this schema (no markdown fences): " + schema
+}
+
 type preparedTurn struct {
+	baseSys        string
 	sys            string
 	toolFooter     string
+	messagesPrompt string
 	prompt         string
 	tag            string
+	tools          []toolDef
+	toolDigests    map[string][32]byte
 	allowed        map[string]bool
 	hasActiveTools bool
+	cliJSONSchema  string
 	media          []mediaAttachment
 	msgHashes      [][32]byte
+}
+
+func (pt preparedTurn) fingerprint(model string) [32]byte {
+	return acpSessionFingerprint(model, pt.cliJSONSchema, pt.baseSys)
 }
 
 func (s *Server) buildMessagesPrompt(req messagesRequest) (preparedTurn, error) {
@@ -313,29 +348,49 @@ func (s *Server) buildMessagesPrompt(req messagesRequest) (preparedTurn, error) 
 		return preparedTurn{}, err
 	}
 	var pt preparedTurn
+	pt.tools = tools
+	pt.toolDigests = buildToolDigests(tools)
 	pt.allowed = allowed
-	pt.sys = textOf(req.System)
+	schema := resolveJSONSchema(req)
+	pt.baseSys = textOf(req.System)
 	if len(tools) > 0 {
+		if schema != "" {
+			schemaNote := jsonSchemaInstruction(schema, true)
+			if pt.baseSys != "" {
+				pt.baseSys += "\n\n" + schemaNote
+			} else {
+				pt.baseSys = schemaNote
+			}
+		}
 		pt.tag = s.toolTag()
 		preamble := formatToolInstructions(pt.tag, tools, req.ToolChoice)
-		if pt.sys != "" {
-			pt.sys = preamble + "\n\n" + pt.sys
+		if pt.baseSys != "" {
+			pt.sys = preamble + "\n\n" + pt.baseSys
 		} else {
 			pt.sys = preamble
 		}
 		pt.toolFooter = formatToolFooter(pt.tag, tools, req.ToolChoice)
 		pt.hasActiveTools = true
-	} else if len(req.Tools) > 0 && req.ToolChoice != nil && req.ToolChoice.Type == "none" {
-		const noToolsNote = "Do not invoke any tools (neither client tools nor your own built-in tools); answer in plain text only."
-		if pt.sys != "" {
-			pt.sys = noToolsNote + "\n\n" + pt.sys
-		} else {
-			pt.sys = noToolsNote
+	} else {
+		pt.cliJSONSchema = schema
+		if len(req.Tools) > 0 && req.ToolChoice != nil && req.ToolChoice.Type == "none" {
+			const noToolsNote = "Do not invoke any tools (neither client tools nor your own built-in tools); answer in plain text only."
+			if pt.baseSys != "" {
+				pt.baseSys = noToolsNote + "\n\n" + pt.baseSys
+			} else {
+				pt.baseSys = noToolsNote
+			}
 		}
+		pt.sys = pt.baseSys
 	}
-	pt.prompt, pt.media, pt.msgHashes = buildPromptWithMediaAndDigests(pt.sys, req.Messages)
-	if pt.toolFooter != "" && pt.prompt != "" {
-		pt.prompt += "\n\n" + pt.toolFooter
+	pt.prompt, pt.messagesPrompt, pt.media, pt.msgHashes = buildPromptsWithMediaAndDigests(pt.sys, req.Messages)
+	if pt.toolFooter != "" {
+		if pt.prompt != "" {
+			pt.prompt += "\n\n" + pt.toolFooter
+		}
+		if pt.messagesPrompt != "" {
+			pt.messagesPrompt += "\n\n" + pt.toolFooter
+		}
 	}
 	return pt, nil
 }
@@ -399,10 +454,13 @@ func (s *Server) countTokens(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "invalid_request_error", err.Error())
 		return
 	}
-	est := len(pt.prompt)/4 + len(pt.media)*1000
-	if est < 1 {
-		est = 1
+	s.pool.store.setPath(s.SessionStorePath)
+	model := modelid.TrimWindowMarker(req.Model)
+	if est, ok := s.pool.store.estimateCalibrated(pt.fingerprint(model), pt, req.Messages); ok {
+		writeJSON(w, http.StatusOK, map[string]int{"input_tokens": est})
+		return
 	}
+	est := estimateTokens(pt.prompt, pt.media)
 	writeJSON(w, http.StatusOK, map[string]int{"input_tokens": est})
 }
 
@@ -430,21 +488,31 @@ func (s *Server) messages(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "invalid_request_error", "request carries no messages")
 		return
 	}
+	s.pool.store.setPath(s.SessionStorePath)
+	if s.MinWarmWorkers > 0 {
+		s.pool.setMinWarm(s.MinWarmWorkers)
+	}
 	model := modelid.TrimWindowMarker(req.Model)
 	opts := agyOpts{
 		model:      model,
 		effort:     resolveEffort(model, req),
-		jsonSchema: resolveJSONSchema(req, pt.hasActiveTools),
+		jsonSchema: pt.cliJSONSchema,
 		workDir:    s.WorkDir,
 	}
 	turnIn := acpTurnInput{
-		opts:        opts,
-		fullPrompt:  pt.prompt,
-		fullMedia:   pt.media,
-		fingerprint: acpSessionFingerprint(opts, pt.sys),
-		msgHashes:   pt.msgHashes,
-		messages:    req.Messages,
-		toolFooter:  pt.toolFooter,
+		opts:           opts,
+		sys:            pt.sys,
+		messagesPrompt: pt.messagesPrompt,
+		fullPrompt:     pt.prompt,
+		fullMedia:      pt.media,
+		fingerprint:    pt.fingerprint(model),
+		hasTools:       pt.hasActiveTools,
+		tools:          pt.tools,
+		toolDigests:    pt.toolDigests,
+		tag:            pt.tag,
+		msgHashes:      pt.msgHashes,
+		messages:       req.Messages,
+		toolFooter:     pt.toolFooter,
 	}
 	ctx, cancel := context.WithTimeout(r.Context(), turnTimeout)
 	defer cancel()
@@ -506,18 +574,22 @@ func buildPrompt(system string, msgs []message) string {
 // images or binary documents (including ones inside tool_result blocks) so the
 // adapter can send them natively over ACP.
 func buildPromptWithMedia(system string, msgs []message) (string, []mediaAttachment) {
-	p, media, _ := buildPromptWithMediaAndDigests(system, msgs)
+	p, _, media, _ := buildPromptsWithMediaAndDigests(system, msgs)
 	return p, media
 }
 
-func buildPromptWithMediaAndDigests(system string, msgs []message) (string, []mediaAttachment, [][32]byte) {
+// buildPromptsWithMediaAndDigests flattens msgs once, returning both the full
+// prompt (with "System instructions:\n..." when system != "") and the bare
+// messages-only prompt used when system travels via ACP systemPrompt.append.
+func buildPromptsWithMediaAndDigests(system string, msgs []message) (string, string, []mediaAttachment, [][32]byte) {
 	var (
-		b     strings.Builder
+		full  strings.Builder
+		bare  strings.Builder
 		media []mediaAttachment
 	)
 	digests := make([][32]byte, len(msgs), len(msgs)+1)
 	if system != "" {
-		b.WriteString("System instructions:\n" + system + "\n\n")
+		full.WriteString("System instructions:\n" + system + "\n\n")
 	}
 	for i, m := range msgs {
 		role := roleOf(m)
@@ -527,13 +599,20 @@ func buildPromptWithMediaAndDigests(system string, msgs []message) (string, []me
 		if text == "" {
 			continue
 		}
-		if len(msgs) == 1 && role == "user" && system == "" {
-			b.WriteString(text)
+		if len(msgs) == 1 && role == "user" {
+			bare.WriteString(text)
+			if system == "" {
+				full.WriteString(text)
+				continue
+			}
+			full.WriteString(role + ": " + text + "\n\n")
 			continue
 		}
-		b.WriteString(role + ": " + text + "\n\n")
+		line := role + ": " + text + "\n\n"
+		full.WriteString(line)
+		bare.WriteString(line)
 	}
-	return strings.TrimSpace(b.String()), media, digests
+	return strings.TrimSpace(full.String()), strings.TrimSpace(bare.String()), media, digests
 }
 
 // textOf flattens an Anthropic system value or message content — a string, or

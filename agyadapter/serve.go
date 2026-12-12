@@ -11,6 +11,8 @@ import (
 	"path/filepath"
 	"sync"
 	"syscall"
+
+	"github.com/akleizor/ccmorph/util/paths"
 )
 
 // Serve is `ccmorph-core agy-serve --port N --tmp <dir> [--agy path]`: the
@@ -71,7 +73,17 @@ func Serve(args []string) int {
 	// and the signal closer's srv.Close sweep touches the server's conn state, so
 	// both must finish before Serve returns into os.Exit.
 	var bg sync.WaitGroup
-	s := &Server{Agy: *agy, Key: key, WorkDir: workDir}
+	// Dot-prefixed so util.SignInFiles (which scans auth/*.json and skips dot
+	// entries like .agy.bridge) never mistakes the session index for a sign-in.
+	sessionStore := filepath.Join(paths.ProfileRoot(), "auth", ".agy-acp-sessions.json")
+	s := &Server{
+		Agy:              *agy,
+		Key:              key,
+		WorkDir:          workDir,
+		MinWarmWorkers:   1,
+		SessionStorePath: sessionStore,
+	}
+	s.pool.setLifecycle(baseCtx, &bg, s.MinWarmWorkers)
 	defer s.Close()
 	// Prewarm one ACP worker in the background so the first turn skips agy's
 	// language-server cold boot; joining it in bg guarantees SIGTERM reaps its

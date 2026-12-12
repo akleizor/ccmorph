@@ -12,7 +12,6 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
-	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -43,9 +42,29 @@ type acpMessage struct {
 	Error  *acpRPCError    `json:"error,omitempty"`
 }
 
+type acpInitResult struct {
+	AgentCapabilities struct {
+		SessionCapabilities struct {
+			Close  json.RawMessage `json:"close"`
+			Resume json.RawMessage `json:"resume"`
+			Fork   json.RawMessage `json:"fork"`
+		} `json:"sessionCapabilities"`
+		Meta struct {
+			Antigravity struct {
+				SystemPrompt struct {
+					Append bool `json:"append"`
+				} `json:"systemPrompt"`
+			} `json:"antigravity"`
+		} `json:"_meta"`
+	} `json:"agentCapabilities"`
+}
+
 type acpUpdateParams struct {
 	Update struct {
 		SessionUpdate string `json:"sessionUpdate"`
+		MessageID     string `json:"messageId"`
+		Used          int    `json:"used"`
+		Size          int    `json:"size"`
 		Content       struct {
 			Type string `json:"type"`
 			Text string `json:"text"`
@@ -76,10 +95,23 @@ type acpStreamSink struct {
 	thought        strings.Builder
 	resp           strings.Builder
 	pendingWarning string
+	msgID          string
+	hasAnswerMsgID bool
+	usedTokens     int
 	onThought      func(string)
 	onDelta        func(string)
 	streamed       bool
 }
+
+// acpWarningError represents a clean upstream warning banner (such as a 429
+// quota message) delivered inside a completed session/prompt response. Because
+// the ACP transport and language server remain healthy, the pool keeps the
+// warm worker alive instead of tearing it down and paying a cold boot.
+type acpWarningError struct {
+	msg string
+}
+
+func (e *acpWarningError) Error() string { return e.msg }
 
 // acpWarningBanner detects synthetic upstream error banners (`\n⚠ <msg>\n`)
 // that `agy acp` emits as a single `agent_message_chunk` followed by a
@@ -205,44 +237,34 @@ func denyPermissionResult(params json.RawMessage) map[string]any {
 
 const (
 	acpMaxIdleWorkers = 2
-	acpIdleTimeout    = 15 * time.Minute
+	acpIdleTimeout    = 30 * time.Minute
 )
 
-// acpSession records the last conversation state held inside an acpWorker's
-// active ACP session so a follow-up request whose message list strictly extends
-// the recorded prefix (same model, cwd, schema, and system+tools instructions)
-// can reuse the same sessionId and send only the delta turns — preserving agy's
-// native signed thinking blocks and upstream prompt cache across tool loops.
-type acpSession struct {
-	sessionID   string
-	fingerprint [32]byte
-	effort      string
-	msgHashes   [][32]byte
-}
-
-func (s *acpSession) matchesPrefix(fp [32]byte, hashes [][32]byte) bool {
-	return s != nil &&
-		s.sessionID != "" &&
-		s.fingerprint == fp &&
-		len(hashes) > len(s.msgHashes) &&
-		slices.Equal(s.msgHashes, hashes[:len(s.msgHashes)])
-}
-
 // acpTurnInput carries both the full stateless fallback payload and the
-// prefix-matching metadata needed to continue an existing stateful ACP session.
+// prefix-matching metadata needed to continue, fork, or resume an ACP session.
 type acpTurnInput struct {
-	opts        agyOpts
-	fullPrompt  string
-	fullMedia   []mediaAttachment
-	fingerprint [32]byte
-	msgHashes   [][32]byte
-	messages    []message
-	toolFooter  string
+	opts           agyOpts
+	sys            string
+	messagesPrompt string
+	fullPrompt     string
+	fullMedia      []mediaAttachment
+	fingerprint    [32]byte
+	hasTools       bool
+	tools          []toolDef
+	toolDigests    map[string][32]byte
+	tag            string
+	msgHashes      [][32]byte
+	messages       []message
+	toolFooter     string
 }
 
-func acpSessionFingerprint(opts agyOpts, sys string) [32]byte {
+// acpSessionFingerprint hashes the invariant conversation identity (model,
+// CLI json-schema, and base system prompt excluding the client tool list so
+// monotonic ToolSearch additions keep the same sessionId, and excluding the
+// ephemeral bridge workDir so sessions survive bridge restarts).
+func acpSessionFingerprint(model, jsonSchema, baseSys string) [32]byte {
 	h := sha256.New()
-	for _, part := range []string{opts.model, cwdOrDot(opts.workDir), opts.jsonSchema, sys} {
+	for _, part := range []string{model, jsonSchema, baseSys} {
 		h.Write([]byte(part))
 		h.Write([]byte{0})
 	}
@@ -252,26 +274,30 @@ func acpSessionFingerprint(opts agyOpts, sys string) [32]byte {
 }
 
 // acpWorker holds one initialized `agy acp --stdio` subprocess so subsequent
-// turns reuse the warm Antigravity language server (`session/new` takes ~0ms
+// turns reuse the warm Antigravity language server (`session/new` takes ~10ms
 // instead of paying a multi-second cold boot per turn) and, when the message
-// prefix matches, continue the active stateful ACP session in place.
+// prefix matches, continue, fork, or resume the stateful ACP session in place.
 type acpWorker struct {
-	cmd            *exec.Cmd
-	pgid           int
-	stdin          *os.File
-	stdout         *os.File
-	sc             *bufio.Scanner
-	stderr         *syncBuffer
-	nextID         int
-	cliDir         string
-	cleanupDir     bool
-	readySessionID string
-	readyCWD       string
-	session        *acpSession
-	cancelAt       atomic.Int64
-	closed         atomic.Bool
-	waitDone       chan struct{}
-	idleTimer      *time.Timer
+	cmd             *exec.Cmd
+	pgid            int
+	stdin           *os.File
+	stdout          *os.File
+	sc              *bufio.Scanner
+	stderr          *syncBuffer
+	nextID          int
+	cliDir          string
+	cleanupDir      bool
+	canSystemAppend bool
+	canClose        bool
+	canResume       bool
+	canFork         bool
+	readySessionID  string
+	readyCWD        string
+	session         *acpSession
+	cancelAt        atomic.Int64
+	closed          atomic.Bool
+	waitDone        chan struct{}
+	idleTimer       *time.Timer
 }
 
 type syncBuffer struct {
@@ -397,7 +423,7 @@ func startACPWorker(ctx context.Context, agy, workDir string) (*acpWorker, error
 	}()
 
 	stopWatch := w.watchContext(ctx)
-	_, err = w.roundTrip(ctx, "initialize", map[string]any{
+	initRaw, err := w.roundTrip(ctx, "initialize", map[string]any{
 		"protocolVersion":    1,
 		"clientCapabilities": map[string]any{},
 	}, nil)
@@ -406,7 +432,20 @@ func startACPWorker(ctx context.Context, agy, workDir string) (*acpWorker, error
 		w.close(true)
 		return nil, err
 	}
+	var initRes acpInitResult
+	if json.Unmarshal(initRaw, &initRes) == nil {
+		scaps := initRes.AgentCapabilities.SessionCapabilities
+		w.canClose = rawJSONSet(scaps.Close)
+		w.canResume = rawJSONSet(scaps.Resume)
+		w.canFork = rawJSONSet(scaps.Fork)
+		w.canSystemAppend = initRes.AgentCapabilities.Meta.Antigravity.SystemPrompt.Append
+	}
 	return w, nil
+}
+
+func rawJSONSet(r json.RawMessage) bool {
+	trimmed := bytes.TrimSpace(r)
+	return len(trimmed) > 0 && !bytes.Equal(trimmed, []byte("null"))
 }
 
 // watchContext cancels the worker's process group if ctx ends while a turn or
@@ -524,7 +563,7 @@ func (w *acpWorker) roundTrip(ctx context.Context, method string, params any, si
 		}
 		// Deny any server-initiated request (such as session/request_permission)
 		// so agy never executes its own built-in tools behind Claude Code.
-		if msg.Method != "" && len(msg.ID) > 0 && string(msg.ID) != "null" {
+		if msg.Method != "" && rawJSONSet(msg.ID) {
 			_ = w.send(map[string]any{
 				"jsonrpc": "2.0",
 				"id":      msg.ID,
@@ -534,14 +573,27 @@ func (w *acpWorker) roundTrip(ctx context.Context, method string, params any, si
 		}
 		if msg.Method == "session/update" && sink != nil {
 			var up acpUpdateParams
-			if json.Unmarshal(msg.Params, &up) == nil &&
-				up.Update.Content.Type == "text" &&
-				up.Update.Content.Text != "" {
+			if json.Unmarshal(msg.Params, &up) == nil {
 				switch up.Update.SessionUpdate {
 				case "agent_thought_chunk":
-					sink.pushThought(up.Update.Content.Text)
+					if up.Update.MessageID != "" && !sink.hasAnswerMsgID {
+						sink.msgID = up.Update.MessageID
+					}
+					if up.Update.Content.Type == "text" && up.Update.Content.Text != "" {
+						sink.pushThought(up.Update.Content.Text)
+					}
 				case "agent_message_chunk":
-					sink.pushDelta(up.Update.Content.Text)
+					if up.Update.MessageID != "" {
+						sink.msgID = up.Update.MessageID
+						sink.hasAnswerMsgID = true
+					}
+					if up.Update.Content.Type == "text" && up.Update.Content.Text != "" {
+						sink.pushDelta(up.Update.Content.Text)
+					}
+				case "usage_update":
+					if up.Update.Used > 0 {
+						sink.usedTokens = up.Update.Used
+					}
 				}
 			}
 			continue
@@ -572,10 +624,35 @@ func cwdOrDot(s string) string {
 	return s
 }
 
-func (w *acpWorker) newSession(ctx context.Context, cwd string) (string, error) {
+func (w *acpWorker) sessionMeta(sysAppend, forkMsgID string) map[string]any {
+	meta := map[string]any{
+		"disableBuiltInTools": true,
+	}
+	if w.canSystemAppend && sysAppend != "" {
+		meta["antigravity"] = map[string]any{
+			"systemPrompt": map[string]any{
+				"append": sysAppend,
+			},
+		}
+	}
+	if forkMsgID != "" {
+		meta["jetbrains"] = map[string]any{
+			"air": map[string]any{
+				"fork": map[string]any{
+					"version":   1,
+					"messageId": forkMsgID,
+				},
+			},
+		}
+	}
+	return meta
+}
+
+func (w *acpWorker) newSession(ctx context.Context, cwd, sysAppend string) (string, error) {
 	newResRaw, err := w.roundTrip(ctx, "session/new", map[string]any{
 		"cwd":        cwdOrDot(cwd),
 		"mcpServers": []any{},
+		"_meta":      w.sessionMeta(sysAppend, ""),
 	}, nil)
 	if err != nil {
 		return "", err
@@ -587,6 +664,54 @@ func (w *acpWorker) newSession(ctx context.Context, cwd string) (string, error) 
 		return "", fmt.Errorf("agy acp session/new returned no sessionId")
 	}
 	return newRes.SessionID, nil
+}
+
+func (w *acpWorker) closeSession(ctx context.Context, sessionID string) {
+	if !w.canClose || sessionID == "" || ctx.Err() != nil {
+		return
+	}
+	_, _ = w.roundTrip(ctx, "session/close", map[string]any{
+		"sessionId": sessionID,
+	}, nil)
+}
+
+func (w *acpWorker) resumeSession(ctx context.Context, sessionID, cwd string) error {
+	_, err := w.roundTrip(ctx, "session/resume", map[string]any{
+		"sessionId":  sessionID,
+		"cwd":        cwdOrDot(cwd),
+		"mcpServers": []any{},
+	}, nil)
+	return err
+}
+
+func (w *acpWorker) forkSession(ctx context.Context, parentID, forkMsgID, cwd, sysAppend string) (string, error) {
+	resRaw, err := w.roundTrip(ctx, "session/fork", map[string]any{
+		"sessionId":  parentID,
+		"cwd":        cwdOrDot(cwd),
+		"mcpServers": []any{},
+		"_meta":      w.sessionMeta(sysAppend, forkMsgID),
+	}, nil)
+	if err != nil {
+		return "", err
+	}
+	var forkRes struct {
+		SessionID string `json:"sessionId"`
+	}
+	if err := json.Unmarshal(resRaw, &forkRes); err != nil || forkRes.SessionID == "" {
+		return "", fmt.Errorf("agy acp session/fork returned no sessionId")
+	}
+	return forkRes.SessionID, nil
+}
+
+func (w *acpWorker) setModel(ctx context.Context, sessionID, model string) error {
+	if model == "" {
+		return nil
+	}
+	_, err := w.roundTrip(ctx, "session/set_model", map[string]any{
+		"sessionId": sessionID,
+		"modelId":   model,
+	}, nil)
+	return err
 }
 
 func (w *acpWorker) setEffort(ctx context.Context, sessionID, effort string) error {
@@ -601,69 +726,197 @@ func (w *acpWorker) setEffort(ctx context.Context, sessionID, effort string) err
 	return err
 }
 
+func buildDeltaPrompt(msgs []message, tag string, addedTools []toolDef, toolFooter string) (string, []mediaAttachment) {
+	deltaPrompt, deltaMedia := buildPromptWithMedia("", msgs)
+	if len(addedTools) > 0 && tag != "" {
+		extra := formatAdditionalTools(tag, addedTools)
+		if deltaPrompt != "" {
+			deltaPrompt = extra + "\n\n" + deltaPrompt
+		} else {
+			deltaPrompt = extra
+		}
+	}
+	if toolFooter != "" && deltaPrompt != "" {
+		deltaPrompt += "\n\n" + toolFooter
+	}
+	return deltaPrompt, deltaMedia
+}
+
+type acpTurnOutcome struct {
+	res         Result
+	agentMsgID  string
+	usedTokens  int
+	baseSession *acpSession
+	prefixLen   int
+	streamed    bool
+}
+
+type acpSessionPlan struct {
+	sessionID    string
+	prompt       string
+	media        []mediaAttachment
+	baseSession  *acpSession
+	prefixLen    int
+	needModelSet bool
+	needEffort   bool
+	createdFresh bool
+}
+
+// prepareSession resolves which ACP session to prompt in priority order:
+// 1) in-memory continuation, 2) in-memory /rewind fork, 3) cross-worker or
+// post-restart session/resume, 4) cross-worker or post-restart /rewind fork,
+// 5) fresh session/new (reusing readySessionID when no systemPrompt.append is
+// required).
+func (w *acpWorker) prepareSession(ctx context.Context, in acpTurnInput, store *acpSessionStore, cwd string) (acpSessionPlan, error) {
+	// 1. In-memory strict continuation (same worker, same session, monotonic tools).
+	if added, ok := w.session.matchesContinuation(in.fingerprint, in.hasTools, in.tools, in.toolDigests, in.msgHashes); ok {
+		if dp, dm := buildDeltaPrompt(in.messages[len(w.session.msgHashes):], in.tag, added, in.toolFooter); dp != "" || len(dm) > 0 {
+			return acpSessionPlan{
+				sessionID:   w.session.sessionID,
+				prompt:      dp,
+				media:       dm,
+				baseSession: w.session,
+				prefixLen:   len(w.session.msgHashes),
+				needEffort:  in.opts.effort != w.session.effort,
+			}, nil
+		}
+	}
+
+	tryFork := func(src *acpSession, pLen int, forkMsgID string, added []toolDef, dropFromStore bool) (acpSessionPlan, bool) {
+		dp, dm := buildDeltaPrompt(in.messages[pLen:], in.tag, added, in.toolFooter)
+		if dp == "" && len(dm) == 0 {
+			return acpSessionPlan{}, false
+		}
+		forkedID, err := w.forkSession(ctx, src.sessionID, forkMsgID, cwd, in.sys)
+		if err != nil {
+			if dropFromStore && store != nil && ctx.Err() == nil && !errors.Is(err, errACPWorkerGone) {
+				store.delete(src.sessionID)
+			}
+			return acpSessionPlan{}, false
+		}
+		base := src.clone()
+		if w.session != nil {
+			w.closeSession(ctx, w.session.sessionID)
+			w.session = nil
+		}
+		return acpSessionPlan{
+			sessionID:    forkedID,
+			prompt:       dp,
+			media:        dm,
+			baseSession:  base,
+			prefixLen:    pLen,
+			needModelSet: true,
+			needEffort:   true,
+			createdFresh: true,
+		}, true
+	}
+
+	// 2. In-memory /rewind fork.
+	if w.canFork {
+		if pLen, forkMsgID, added, ok := w.session.matchesFork(in.fingerprint, in.hasTools, in.tools, in.toolDigests, in.msgHashes); ok {
+			if plan, ok := tryFork(w.session, pLen, forkMsgID, added, false); ok {
+				return plan, nil
+			}
+		}
+	}
+
+	// 3. Cross-worker / post-eviction / post-restart continuation via session/resume.
+	if w.canResume && store != nil {
+		if cand, added := store.findBestContinuation(in.fingerprint, in.hasTools, in.tools, in.toolDigests, in.msgHashes); cand != nil {
+			if dp, dm := buildDeltaPrompt(in.messages[len(cand.msgHashes):], in.tag, added, in.toolFooter); dp != "" || len(dm) > 0 {
+				if err := w.resumeSession(ctx, cand.sessionID, cwd); err == nil {
+					if w.session != nil && w.session.sessionID != cand.sessionID {
+						w.closeSession(ctx, w.session.sessionID)
+					}
+					w.session = nil
+					return acpSessionPlan{
+						sessionID:    cand.sessionID,
+						prompt:       dp,
+						media:        dm,
+						baseSession:  cand,
+						prefixLen:    len(cand.msgHashes),
+						needModelSet: true,
+						needEffort:   true,
+					}, nil
+				} else if ctx.Err() == nil && !errors.Is(err, errACPWorkerGone) {
+					store.delete(cand.sessionID)
+				}
+			}
+		}
+	}
+
+	// 4. Cross-worker / post-restart /rewind via session/fork.
+	if w.canFork && store != nil {
+		if cand, pLen, forkMsgID, added := store.findBestFork(in.fingerprint, in.hasTools, in.tools, in.toolDigests, in.msgHashes); cand != nil {
+			if plan, ok := tryFork(cand, pLen, forkMsgID, added, true); ok {
+				return plan, nil
+			}
+		}
+	}
+
+	// 5. Fresh session.
+	if w.session != nil {
+		w.closeSession(ctx, w.session.sessionID)
+		w.session = nil
+	}
+	var sessionID string
+	if w.readyCWD == cwd && (in.sys == "" || !w.canSystemAppend) {
+		sessionID = w.readySessionID
+		w.readySessionID, w.readyCWD = "", ""
+	} else {
+		if w.readySessionID != "" {
+			w.closeSession(ctx, w.readySessionID)
+			w.readySessionID, w.readyCWD = "", ""
+		}
+		var err error
+		sessionID, err = w.newSession(ctx, cwd, in.sys)
+		if err != nil {
+			return acpSessionPlan{}, err
+		}
+	}
+	prompt := in.fullPrompt
+	if w.canSystemAppend && in.sys != "" {
+		prompt = in.messagesPrompt
+	}
+	return acpSessionPlan{
+		sessionID:    sessionID,
+		prompt:       prompt,
+		media:        in.fullMedia,
+		needModelSet: true,
+		needEffort:   true,
+		createdFresh: true,
+	}, nil
+}
+
 func (w *acpWorker) runTurn(
 	ctx context.Context,
 	in acpTurnInput,
+	store *acpSessionStore,
 	onThought func(string),
 	onDelta func(string),
-) (Result, bool, error) {
+) (acpTurnOutcome, error) {
 	w.stderr.Reset()
 	stopWatch := w.watchContext(ctx)
 	defer stopWatch()
 
 	opts := in.opts
-	cwd := cwdOrDot(opts.workDir)
-
-	var (
-		sessionID string
-		prompt    = in.fullPrompt
-		media     = in.fullMedia
-	)
-	if w.session.matchesPrefix(in.fingerprint, in.msgHashes) {
-		deltaPrompt, deltaMedia := buildPromptWithMedia("", in.messages[len(w.session.msgHashes):])
-		if in.toolFooter != "" && deltaPrompt != "" {
-			deltaPrompt += "\n\n" + in.toolFooter
-		}
-		if deltaPrompt != "" || len(deltaMedia) > 0 {
-			sessionID = w.session.sessionID
-			prompt = deltaPrompt
-			media = deltaMedia
+	plan, err := w.prepareSession(ctx, in, store, cwdOrDot(opts.workDir))
+	if err != nil {
+		return acpTurnOutcome{}, err
+	}
+	if plan.needModelSet {
+		if err := w.setModel(ctx, plan.sessionID, opts.model); err != nil {
+			return acpTurnOutcome{}, err
 		}
 	}
-
-	if sessionID != "" {
-		if opts.effort != w.session.effort {
-			if err := w.setEffort(ctx, sessionID, opts.effort); err != nil {
-				return Result{}, false, err
-			}
-		}
-	} else {
-		w.session = nil
-		if w.readyCWD == cwd {
-			sessionID = w.readySessionID
-		}
-		w.readySessionID, w.readyCWD = "", ""
-		if sessionID == "" {
-			var err error
-			sessionID, err = w.newSession(ctx, cwd)
-			if err != nil {
-				return Result{}, false, err
-			}
-		}
-		if opts.model != "" {
-			if _, err := w.roundTrip(ctx, "session/set_model", map[string]any{
-				"sessionId": sessionID,
-				"modelId":   opts.model,
-			}, nil); err != nil {
-				return Result{}, false, err
-			}
-		}
-		if err := w.setEffort(ctx, sessionID, opts.effort); err != nil {
-			return Result{}, false, err
+	if plan.needEffort {
+		if err := w.setEffort(ctx, plan.sessionID, opts.effort); err != nil {
+			return acpTurnOutcome{}, err
 		}
 	}
+	prompt := plan.prompt
 	if opts.jsonSchema != "" {
-		note := "Return ONLY raw JSON matching this schema (no markdown fences): " + opts.jsonSchema
+		note := jsonSchemaInstruction(opts.jsonSchema, false)
 		if prompt != "" {
 			prompt += "\n\n" + note
 		} else {
@@ -672,23 +925,26 @@ func (w *acpWorker) runTurn(
 	}
 	sink := &acpStreamSink{onThought: onThought, onDelta: onDelta}
 	promptResRaw, err := w.roundTrip(ctx, "session/prompt", map[string]any{
-		"sessionId": sessionID,
-		"prompt":    acpPromptBlocks(prompt, media),
+		"sessionId": plan.sessionID,
+		"prompt":    acpPromptBlocks(prompt, plan.media),
 	}, sink)
 	if err != nil {
-		return Result{}, sink.streamed, err
+		return acpTurnOutcome{streamed: sink.streamed}, err
 	}
 	var pr acpPromptResult
 	_ = json.Unmarshal(promptResRaw, &pr)
 	if sink.pendingWarning != "" {
 		if pr.Usage.OutputTokens == 0 && pr.Usage.ThoughtTokens == 0 {
 			msg, _ := acpWarningBanner(sink.pendingWarning)
-			return Result{}, false, errors.New(msg)
+			if plan.createdFresh {
+				w.closeSession(ctx, plan.sessionID)
+			}
+			return acpTurnOutcome{}, &acpWarningError{msg: msg}
 		}
 		sink.flushPendingWarning()
 	}
 	res := Result{
-		ConversationID: sessionID,
+		ConversationID: plan.sessionID,
 		Status:         "SUCCESS",
 		Thought:        sink.thought.String(),
 		Response:       sink.resp.String(),
@@ -698,7 +954,14 @@ func (w *acpWorker) runTurn(
 	res.Usage.CacheReadTokens = pr.Usage.CachedReadTokens
 	res.Usage.CacheCreationTokens = pr.Usage.CachedWriteTokens
 	res.Usage.ThinkingTokens = pr.Usage.ThoughtTokens
-	return res, sink.streamed, nil
+	return acpTurnOutcome{
+		res:         res,
+		agentMsgID:  sink.msgID,
+		usedTokens:  sink.usedTokens,
+		baseSession: plan.baseSession,
+		prefixLen:   plan.prefixLen,
+		streamed:    sink.streamed,
+	}, nil
 }
 
 // acpPool caches up to acpMaxIdleWorkers initialized `agy acp --stdio` workers
@@ -706,10 +969,34 @@ func (w *acpWorker) runTurn(
 // requests never serialize behind one another, and errored or cancelled workers
 // are always discarded rather than returned.
 type acpPool struct {
-	mu      sync.Mutex
-	closed  bool
-	idle    []*acpWorker
-	warming chan struct{}
+	mu              sync.Mutex
+	closed          bool
+	idle            []*acpWorker
+	warming         chan struct{}
+	minWarm         int
+	lifeCtx         context.Context
+	lifeBG          *sync.WaitGroup
+	replenishCancel context.CancelFunc
+	replenishWG     sync.WaitGroup
+	store           acpSessionStore
+}
+
+func (p *acpPool) setLifecycle(ctx context.Context, bg *sync.WaitGroup, minWarm int) {
+	p.mu.Lock()
+	p.lifeCtx = ctx
+	p.lifeBG = bg
+	if minWarm >= 0 {
+		p.minWarm = minWarm
+	}
+	p.mu.Unlock()
+}
+
+func (p *acpPool) setMinWarm(n int) {
+	p.mu.Lock()
+	if n > p.minWarm {
+		p.minWarm = n
+	}
+	p.mu.Unlock()
 }
 
 func bootReadyACPWorker(ctx context.Context, agy, workDir string) (*acpWorker, error) {
@@ -719,7 +1006,7 @@ func bootReadyACPWorker(ctx context.Context, agy, workDir string) (*acpWorker, e
 	}
 	cwd := cwdOrDot(workDir)
 	stopWatch := w.watchContext(ctx)
-	sid, err := w.newSession(ctx, cwd)
+	sid, err := w.newSession(ctx, cwd, "")
 	stopWatch()
 	if err != nil {
 		w.close(ctx.Err() != nil)
@@ -728,6 +1015,18 @@ func bootReadyACPWorker(ctx context.Context, agy, workDir string) (*acpWorker, e
 	w.readySessionID = sid
 	w.readyCWD = cwd
 	return w, nil
+}
+
+func (p *acpPool) runWarm(ctx context.Context, agy, workDir string, done chan struct{}) {
+	if w, err := bootReadyACPWorker(ctx, agy, workDir); err == nil {
+		p.release(w)
+	}
+	p.mu.Lock()
+	if p.warming == done {
+		p.warming = nil
+	}
+	close(done)
+	p.mu.Unlock()
 }
 
 // prewarm boots one ACP worker through initialize + initial session/new (where
@@ -743,16 +1042,44 @@ func (p *acpPool) prewarm(ctx context.Context, agy, workDir string) {
 	p.warming = done
 	p.mu.Unlock()
 
-	if w, err := bootReadyACPWorker(ctx, agy, workDir); err == nil {
-		p.release(w)
-	}
+	p.runWarm(ctx, agy, workDir, done)
+}
 
+func (p *acpPool) maybeReplenish(agy, workDir string) {
 	p.mu.Lock()
-	if p.warming == done {
-		p.warming = nil
+	if p.closed || p.minWarm <= 0 || len(p.idle) >= p.minWarm || p.warming != nil {
+		p.mu.Unlock()
+		return
 	}
-	close(done)
+	ctx := p.lifeCtx
+	bg := p.lifeBG
+	if ctx != nil {
+		if ctx.Err() != nil {
+			p.mu.Unlock()
+			return
+		}
+	} else {
+		if p.replenishCancel == nil {
+			ctx, p.replenishCancel = context.WithCancel(context.Background())
+			p.lifeCtx = ctx
+		} else {
+			ctx = p.lifeCtx
+		}
+		bg = &p.replenishWG
+	}
+	done := make(chan struct{})
+	p.warming = done
+	if bg != nil {
+		bg.Add(1)
+	}
 	p.mu.Unlock()
+
+	go func() {
+		if bg != nil {
+			defer bg.Done()
+		}
+		p.runWarm(ctx, agy, workDir, done)
+	}()
 }
 
 func (p *acpPool) takeIdleLocked(i int) *acpWorker {
@@ -771,13 +1098,21 @@ func (p *acpPool) takeIdleLocked(i int) *acpWorker {
 	return nil
 }
 
-func (p *acpPool) popMatchingIdleLocked(match func(*acpWorker) bool) *acpWorker {
-	if match != nil {
-		for i := len(p.idle) - 1; i >= 0; i-- {
-			if !match(p.idle[i]) {
-				continue
+func (p *acpPool) popMatchingIdleLocked(score func(*acpWorker) int) *acpWorker {
+	if score != nil {
+		for {
+			bestIdx := -1
+			bestScore := 0
+			for i := len(p.idle) - 1; i >= 0; i-- {
+				if sc := score(p.idle[i]); sc > bestScore {
+					bestScore = sc
+					bestIdx = i
+				}
 			}
-			if w := p.takeIdleLocked(i); w != nil {
+			if bestIdx < 0 {
+				break
+			}
+			if w := p.takeIdleLocked(bestIdx); w != nil {
 				return w
 			}
 		}
@@ -790,11 +1125,12 @@ func (p *acpPool) popMatchingIdleLocked(match func(*acpWorker) bool) *acpWorker 
 	return nil
 }
 
-func (p *acpPool) acquire(ctx context.Context, agy, workDir string, allowIdle bool, match func(*acpWorker) bool) (*acpWorker, bool, error) {
+func (p *acpPool) acquire(ctx context.Context, agy, workDir string, allowIdle bool, score func(*acpWorker) int) (*acpWorker, bool, error) {
 	if allowIdle {
 		p.mu.Lock()
-		if w := p.popMatchingIdleLocked(match); w != nil {
+		if w := p.popMatchingIdleLocked(score); w != nil {
 			p.mu.Unlock()
+			p.maybeReplenish(agy, workDir)
 			return w, true, nil
 		}
 		done := p.warming
@@ -805,9 +1141,10 @@ func (p *acpPool) acquire(ctx context.Context, agy, workDir string, allowIdle bo
 			select {
 			case <-done:
 				p.mu.Lock()
-				w := p.popMatchingIdleLocked(match)
+				w := p.popMatchingIdleLocked(score)
 				p.mu.Unlock()
 				if w != nil {
+					p.maybeReplenish(agy, workDir)
 					return w, true, nil
 				}
 			case <-ctx.Done():
@@ -816,6 +1153,9 @@ func (p *acpPool) acquire(ctx context.Context, agy, workDir string, allowIdle bo
 		}
 	}
 	w, err := startACPWorker(ctx, agy, workDir)
+	if err == nil {
+		p.maybeReplenish(agy, workDir)
+	}
 	return w, false, err
 }
 
@@ -853,11 +1193,54 @@ func (p *acpPool) evict(target *acpWorker) {
 func (p *acpPool) closeAll() {
 	p.mu.Lock()
 	p.closed = true
+	cancel := p.replenishCancel
 	workers := p.idle
 	p.idle = nil
 	p.mu.Unlock()
+	if cancel != nil {
+		cancel()
+		p.replenishWG.Wait()
+	}
 	for _, w := range workers {
 		w.close(true)
+	}
+}
+
+func buildUpdatedSession(in acpTurnInput, out acpTurnOutcome, assistantHash [32]byte) *acpSession {
+	var turnMsgIDs map[int]string
+	if out.baseSession != nil && len(out.baseSession.turnMsgIDs) > 0 {
+		for idx, id := range out.baseSession.turnMsgIDs {
+			if idx < out.prefixLen {
+				if turnMsgIDs == nil {
+					turnMsgIDs = make(map[int]string)
+				}
+				turnMsgIDs[idx] = id
+			}
+		}
+	}
+	if out.agentMsgID != "" {
+		if turnMsgIDs == nil {
+			turnMsgIDs = make(map[int]string)
+		}
+		turnMsgIDs[len(in.msgHashes)] = out.agentMsgID
+	}
+	totalTokens := 0
+	inTok := out.res.Usage.InputTokens + out.res.Usage.CacheReadTokens + out.res.Usage.CacheCreationTokens
+	if inTok > 0 {
+		totalTokens = inTok + out.res.Usage.OutputTokens
+	} else if out.usedTokens > 0 {
+		totalTokens = out.usedTokens
+	}
+	return &acpSession{
+		sessionID:       out.res.ConversationID,
+		fingerprint:     in.fingerprint,
+		effort:          in.opts.effort,
+		hasTools:        in.hasTools,
+		toolDigests:     in.toolDigests,
+		msgHashes:       append(in.msgHashes[:len(in.msgHashes):len(in.msgHashes)], assistantHash),
+		turnMsgIDs:      turnMsgIDs,
+		lastTotalTokens: totalTokens,
+		updatedAt:       time.Now().Unix(),
 	}
 }
 
@@ -869,35 +1252,48 @@ func (p *acpPool) run(
 	onDelta func(string),
 	onResult func(Result) ([32]byte, bool),
 ) (Result, error) {
-	match := func(w *acpWorker) bool {
-		return w.session.matchesPrefix(in.fingerprint, in.msgHashes)
+	score := func(w *acpWorker) int {
+		if _, ok := w.session.matchesContinuation(in.fingerprint, in.hasTools, in.tools, in.toolDigests, in.msgHashes); ok {
+			return 2
+		}
+		if w.canFork {
+			if _, _, _, ok := w.session.matchesFork(in.fingerprint, in.hasTools, in.tools, in.toolDigests, in.msgHashes); ok {
+				return 1
+			}
+		}
+		return 0
 	}
 	for attempt := 0; attempt < 2; attempt++ {
-		w, reused, err := p.acquire(ctx, agy, in.opts.workDir, attempt == 0, match)
+		w, reused, err := p.acquire(ctx, agy, in.opts.workDir, attempt == 0, score)
 		if err != nil {
 			return Result{}, err
 		}
-		res, streamed, err := w.runTurn(ctx, in, onThought, onDelta)
+		out, err := w.runTurn(ctx, in, &p.store, onThought, onDelta)
 		if err == nil {
 			w.session = nil
 			if onResult != nil {
-				if assistantHash, ok := onResult(res); ok && res.ConversationID != "" {
-					w.session = &acpSession{
-						sessionID:   res.ConversationID,
-						fingerprint: in.fingerprint,
-						effort:      in.opts.effort,
-						msgHashes:   append(in.msgHashes[:len(in.msgHashes):len(in.msgHashes)], assistantHash),
-					}
+				if assistantHash, ok := onResult(out.res); ok && out.res.ConversationID != "" {
+					sess := buildUpdatedSession(in, out, assistantHash)
+					w.session = sess
+					p.store.upsert(sess)
 				}
 			}
 			p.release(w)
-			return res, nil
+			return out.res, nil
+		}
+		// Clean upstream warning banners (e.g. 429 quota reached) leave the ACP
+		// transport and language server healthy; keep the warm worker in the pool
+		// instead of forcing an ~10s cold boot on the next request.
+		var warnErr *acpWarningError
+		if errors.As(err, &warnErr) && ctx.Err() == nil && w.alive() {
+			p.release(w)
+			return Result{}, err
 		}
 		w.close(ctx.Err() != nil)
 		// If a pooled worker died silently before streaming anything (e.g.
 		// upstream idle disconnect), retry once on a fresh worker with the full
 		// flattened prompt (w.session is nil on the fresh worker).
-		if reused && !streamed && ctx.Err() == nil && errors.Is(err, errACPWorkerGone) {
+		if reused && !out.streamed && ctx.Err() == nil && errors.Is(err, errACPWorkerGone) {
 			continue
 		}
 		return Result{}, err

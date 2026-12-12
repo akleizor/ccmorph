@@ -88,6 +88,7 @@ done`,
 				"CCMORPH_TEST_AGY_SERVE=1",
 				"CCMORPH_TEST_AGY_TMP="+dir,
 				"CCMORPH_TEST_AGY_BIN="+stub,
+				"CCMORPH_STATE_DIR="+dir,
 				"CCMORPH_AGY_KEY=shutdown-test-key",
 				"AGY_STUB_DIR="+dir,
 			)
