@@ -1,5 +1,5 @@
-name: CI duplicate-run and merge-tree dedupe
-description: Skip a push run when the same commit or green PR merge tree already passed ci-gate in this repository.
+name: CI green merge-tree dedupe
+description: Skip a push run when the exact tested tree (HEAD^{tree}) already passed ci-gate in this repository.
 inputs:
   github_token:
     description: GitHub token with actions:read permission
@@ -12,26 +12,18 @@ inputs:
 outputs:
   skip:
     description: "'true' when this push run can skip downstream jobs, else 'false'"
-    value: ${{ (steps.dup.outputs.should_skip == 'true' || steps.tree_dup.outputs.should_skip == 'true') && 'true' || 'false' }}
+    value: ${{ steps.tree_dup.outputs.should_skip == 'true' && 'true' || 'false' }}
   tree_sha:
     description: Git tree SHA of HEAD^{tree}
     value: ${{ steps.tree.outputs.sha || '' }}
 runs:
   using: composite
   steps:
-    - id: dup
-      if: github.event_name == 'push'
-      uses: fkirc/skip-duplicate-actions@b974a9395958c231af965b70070979a577efa578 # v5.3.2
-      with:
-        skip_after_successful_duplicate: 'true'
-        concurrent_skipping: 'never'
-        do_not_skip: '["pull_request", "workflow_dispatch", "schedule"]'
     - id: tree
-      if: steps.dup.outputs.should_skip != 'true'
       shell: bash
       run: echo "sha=$(git rev-parse HEAD^{tree})" >> "$GITHUB_OUTPUT"
     - id: tree_dup
-      if: github.event_name == 'push' && steps.dup.outputs.should_skip != 'true' && steps.tree.outputs.sha != ''
+      if: github.event_name == 'push' && steps.tree.outputs.sha != ''
       shell: bash
       env:
         GH_TOKEN: ${{ inputs.github_token }}

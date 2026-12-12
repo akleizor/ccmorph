@@ -719,10 +719,10 @@ jobs:
           print("ci-gate ok:", {k: v["result"] for k, v in needs.items()})
           PY
       - name: stamp green merge tree
-        if: success() && github.event_name == 'pull_request' && github.event.pull_request.head.repo.id == github.event.repository.id && needs.plan.outputs.tree_sha != ''
+        if: success() && needs.plan.outputs.skip != 'true' && needs.plan.outputs.tree_sha != '' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.id == github.event.repository.id)
         run: printf '%s\n' "${{ needs.plan.outputs.tree_sha }}" > "$RUNNER_TEMP/green-tree.txt"
       - name: publish green merge tree stamp
-        if: success() && github.event_name == 'pull_request' && github.event.pull_request.head.repo.id == github.event.repository.id && needs.plan.outputs.tree_sha != ''
+        if: success() && needs.plan.outputs.skip != 'true' && needs.plan.outputs.tree_sha != '' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.id == github.event.repository.id)
         continue-on-error: true
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
