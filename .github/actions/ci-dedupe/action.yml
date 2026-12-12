@@ -1,0 +1,48 @@
+name: CI duplicate-run and merge-tree dedupe
+description: Skip a push run when the same commit or green PR merge tree already passed ci-gate in this repository.
+inputs:
+  github_token:
+    description: GitHub token with actions:read permission
+    required: false
+    default: ${{ github.token }}
+  repo_id:
+    description: Repository numeric ID (guards against fork-forged green tree stamps)
+    required: false
+    default: ${{ github.event.repository.id }}
+outputs:
+  skip:
+    description: "'true' when this push run can skip downstream jobs, else 'false'"
+    value: ${{ (steps.dup.outputs.should_skip == 'true' || steps.tree_dup.outputs.should_skip == 'true') && 'true' || 'false' }}
+  tree_sha:
+    description: Git tree SHA of HEAD^{tree}
+    value: ${{ steps.tree.outputs.sha || '' }}
+runs:
+  using: composite
+  steps:
+    - id: dup
+      if: github.event_name == 'push'
+      uses: fkirc/skip-duplicate-actions@b974a9395958c231af965b70070979a577efa578 # v5.3.2
+      with:
+        skip_after_successful_duplicate: 'true'
+        concurrent_skipping: 'never'
+        do_not_skip: '["pull_request", "workflow_dispatch", "schedule"]'
+    - id: tree
+      if: steps.dup.outputs.should_skip != 'true'
+      shell: bash
+      run: echo "sha=$(git rev-parse HEAD^{tree})" >> "$GITHUB_OUTPUT"
+    - id: tree_dup
+      if: github.event_name == 'push' && steps.dup.outputs.should_skip != 'true' && steps.tree.outputs.sha != ''
+      shell: bash
+      env:
+        GH_TOKEN: ${{ inputs.github_token }}
+        REPO_ID: ${{ inputs.repo_id }}
+      run: |
+        hits=$(gh api "repos/$GITHUB_REPOSITORY/actions/artifacts?name=ci-green-tree-${{ steps.tree.outputs.sha }}&per_page=10" \
+          --jq '[.artifacts[] | select(.expired == false and env.REPO_ID != "" and (.workflow_run.head_repository_id | tostring) == env.REPO_ID)] | length' \
+          2>/dev/null || echo 0)
+        if [ "${hits:-0}" -ge 1 ]; then
+          echo "tree ${{ steps.tree.outputs.sha }} already passed ci-gate ($hits same-repo stamp); skipping"
+          echo "should_skip=true" >> "$GITHUB_OUTPUT"
+        else
+          echo "should_skip=false" >> "$GITHUB_OUTPUT"
+        fi
