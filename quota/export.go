@@ -747,6 +747,35 @@ func exportDefaultSource() string {
 	return root + "/ccmorph/usage"
 }
 
+// exportExporter is the exporter this install runs, spelled for --help's line
+// naming it: share/usage-export beside the install's lib/. The installer copies
+// lib/, libexec/ and share/ as siblings under the config root, and the Homebrew
+// formula places share/ and libexec/ inside its prefix (naming lib/ through
+// CCMORPH_LIB_DIR), so one rule spells both routes. A session can carry a
+// CCMORPH_LIB_DIR whose tree an upgrade removed: the running core's own
+// directory still names the install it belongs to, so that one is tried too
+// rather than naming nothing. "" when neither holds a runnable exporter: a bare
+// core must name no path at all.
+func exportExporter() string {
+	roots := []string{filepath.Dir(filepath.Clean(paths.LibDir()))}
+	if exe, err := os.Executable(); err == nil {
+		if real, err := filepath.EvalSymlinks(exe); err == nil {
+			exe = real
+		}
+		// The core sits in libexec/, one level below the install root.
+		if own := filepath.Dir(filepath.Dir(exe)); own != roots[0] {
+			roots = append(roots, own)
+		}
+	}
+	for _, root := range roots {
+		exporter := filepath.Join(root, "share", "usage-export")
+		if st, err := os.Stat(exporter); err == nil && st.Mode().IsRegular() && st.Mode().Perm()&0o111 != 0 {
+			return exporter
+		}
+	}
+	return ""
+}
+
 // ExportMain is `ccmorph-core usage-export --output ROOT [--source ROOT]
 // [--since YYYYMMDD]`; share/usage-export execs it.
 func ExportMain(argv []string, stdout, stderr io.Writer) int {
@@ -778,12 +807,19 @@ func ExportMain(argv []string, stdout, stderr io.Writer) int {
 			return usageErr(fmt.Sprintf("ambiguous option: %s could match %s", name, strings.Join(match, ", ")))
 		}
 		if match[0] == "--help" {
-			fmt.Fprintf(stdout, "%s\n\n%s\nDefault --source: %s\n\noptions:\n"+
+			fmt.Fprintf(stdout, "%s\n\n", exportUsageLine)
+			// The one in-product pointer to the exporter: the path this install
+			// really holds, quoted so a folder with a space stays one word.
+			if exporter := exportExporter(); exporter != "" {
+				fmt.Fprintf(stdout, "Run it with the exporter of this install:\n  %s --output ROOT\n\n",
+					shellQuote(exporter))
+			}
+			fmt.Fprintf(stdout, "%s\nDefault --source: %s\n\noptions:\n"+
 				"  -h, --help        show this help message and exit\n"+
 				"  --output ROOT     directory the export lands in\n"+
 				"  --source ROOT     ccmorph receipt store to read; the default folder is named above\n"+
 				"  --since YYYYMMDD  first local date to export; default all history\n",
-				exportUsageLine, exportHelp, defaultSource)
+				exportHelp, defaultSource)
 			return 0
 		}
 		if !inline {

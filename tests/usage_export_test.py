@@ -6,6 +6,7 @@ import json
 import os
 import pathlib
 import re
+import shlex
 import shutil
 import subprocess
 import sys
@@ -1144,6 +1145,168 @@ def test_help_shows_the_source_default_as_a_real_path_issue_731(tmp_path, state)
     assert f"Default --source: {default}" in ran.stdout.splitlines(), (
         f"--help never names the default store as one copyable line: {ran.stdout}")
     assert "state root's" not in ran.stdout, "--help still points at a root it does not print"
+
+
+CORE = pathlib.Path(__file__).resolve().parent.parent / "libexec/ccmorph-core"
+
+
+def _install(root, homebrew=False):
+    """The file placement of a real install, built from the checkout's core and
+    exporter: the installer copies lib/, libexec/ and share/ as siblings under
+    the config root, while the formula puts bin/, share/ and libexec/ inside the
+    prefix's libexec/. A copy, never a link, because the core reports where it
+    really lives."""
+    if homebrew:
+        core = root / "libexec" / "libexec" / "ccmorph-core"
+        exporter = root / "libexec" / "share" / "usage-export"
+    else:
+        core = root / "libexec" / "ccmorph-core"
+        exporter = root / "share" / "usage-export"
+    core.parent.mkdir(parents=True, exist_ok=True)
+    exporter.parent.mkdir(parents=True, exist_ok=True)
+    shutil.copyfile(CORE, core)
+    core.chmod(0o755)
+    shutil.copyfile(EXPORTER, exporter)
+    exporter.chmod(0o755)
+    return core, exporter
+
+
+def _help(command, **extra_env):
+    """`--help` of a command in a shell like a user's: no session's CCMORPH_LIB_DIR
+    leaked into the install under test."""
+    env = {k: v for k, v in os.environ.items() if k != "CCMORPH_LIB_DIR"}
+    env.update(extra_env)
+    return subprocess.run(command + ["--help"], capture_output=True, text=True,
+                          timeout=HANG_TIMEOUT, env=env)
+
+
+def _printed_exporter(ran):
+    """The exporter path the help tells a person to run, parsed as a shell reads it."""
+    lines = ran.stdout.splitlines()
+    head = "Run it with the exporter of this install:"
+    assert head in lines, f"help names no exporter of this install: {ran.stdout}"
+    return lines[lines.index(head) + 1]
+
+
+def test_help_names_this_installs_exporter_as_one_runnable_line_issue_1410(tmp_path):
+    """The installer places share/usage-export beside libexec/ under the config
+    root, and the README runs it from there. --help must name that file: one
+    copyable line, no escaped separator, and the path it prints must exist and
+    run as printed."""
+    root = tmp_path / "home" / ".config" / "ccmorph"
+    _, exporter = _install(root)
+
+    ran = _help([str(root / "share" / "usage-export")])
+
+    assert ran.returncode == 0, ran.stderr
+    printed = _printed_exporter(ran)
+    assert "\\" not in printed, f"the printed path carries a backslash: {printed!r}"
+    words = shlex.split(printed)
+    assert words == [str(exporter), "--output", "ROOT"], printed
+    assert os.access(words[0], os.X_OK), f"the printed path is not executable: {words[0]}"
+    again = _help([words[0]])
+    assert again.returncode == 0, again.stderr
+    assert "usage: usage-export" in again.stdout, "the printed path does not run as an exporter"
+
+
+@pytest.mark.parametrize("trailing", ["", "/"], ids=["plain", "trailing-slash"])
+def test_help_names_the_prefix_exporter_on_a_homebrew_layout_issue_1410(tmp_path, trailing):
+    """The formula keeps the runtime inside the prefix's libexec/: the core at
+    libexec/libexec/ccmorph-core, reached with CCMORPH_LIB_DIR=<prefix>/libexec/lib,
+    and the exporter at libexec/share/usage-export. That is the line a Homebrew
+    reader gets, and it must run as printed; a trailing separator on the env
+    value names the same install."""
+    prefix = tmp_path / "opt" / "ccmorph"
+    core, exporter = _install(prefix, homebrew=True)
+
+    lib = str(prefix / "libexec" / "lib") + trailing
+    ran = _help([str(core), "usage-export"], CCMORPH_LIB_DIR=lib)
+
+    assert ran.returncode == 0, ran.stderr
+    words = shlex.split(_printed_exporter(ran))
+    assert words[0] == str(exporter), words
+    assert os.access(words[0], os.X_OK), f"the printed path is not executable: {words[0]}"
+
+
+def test_the_printed_exporter_survives_a_space_and_a_symlinked_root_issue_1410(tmp_path):
+    """An install root may hold a space, and macOS reaches /tmp through a link;
+    a printed path must stay one shell word and name the file that really
+    exists, not the link it was reached through."""
+    real = tmp_path / "real files" / "ccmorph"
+    _, exporter = _install(real)
+    link = tmp_path / "link"
+    link.symlink_to(real)
+
+    ran = _help([str(link / "share" / "usage-export")])
+
+    assert ran.returncode == 0, ran.stderr
+    printed = _printed_exporter(ran)
+    assert "\\" not in printed, f"the printed path carries a backslash: {printed!r}"
+    words = shlex.split(printed)
+    assert words[0] == str(exporter), words
+    assert os.access(words[0], os.X_OK), f"the printed path is not executable: {words[0]}"
+
+
+def test_help_prints_no_exporter_it_cannot_find_issue_1410(tmp_path):
+    """A core copied alone has no share/usage-export beside it: naming one would
+    be the dead path this help must never print, so the line is left out. The
+    same core with an exporter beside it names it, so the guard is about the
+    file, not about the line being absent for good."""
+    root = tmp_path / "bare"
+    (root / "libexec").mkdir(parents=True)
+    core = root / "libexec" / "ccmorph-core"
+    shutil.copyfile(CORE, core)
+    core.chmod(0o755)
+
+    ran = _help([str(core), "usage-export"])
+    assert ran.returncode == 0, ran.stderr
+    assert "Run it with the exporter of this install:" not in ran.stdout, ran.stdout
+
+    _, exporter = _install(root)
+    ran = _help([str(core), "usage-export"])
+    assert ran.returncode == 0, ran.stderr
+    assert shlex.split(_printed_exporter(ran))[0] == str(exporter)
+
+
+def test_help_names_only_an_exporter_it_can_run_issue_1410(tmp_path):
+    """'Runnable as printed' means the line is left out when the file at the
+    expected place cannot run: a mode without an execute bit, or a directory
+    wearing the name."""
+    root = tmp_path / "ccmorph"
+    core, exporter = _install(root)
+
+    exporter.chmod(0o644)
+    ran = _help([str(core), "usage-export"])
+    assert ran.returncode == 0, ran.stderr
+    assert "Run it with the exporter of this install:" not in ran.stdout, ran.stdout
+
+    exporter.unlink()
+    exporter.mkdir()
+    ran = _help([str(core), "usage-export"])
+    assert ran.returncode == 0, ran.stderr
+    assert "Run it with the exporter of this install:" not in ran.stdout, ran.stdout
+
+    exporter.rmdir()
+    shutil.copyfile(EXPORTER, exporter)
+    exporter.chmod(0o755)
+    ran = _help([str(core), "usage-export"])
+    assert ran.returncode == 0, ran.stderr
+    assert shlex.split(_printed_exporter(ran))[0] == str(exporter)
+
+
+def test_a_stale_lib_dir_does_not_hide_the_installs_exporter_issue_1410(tmp_path):
+    """A session started before an upgrade can carry a CCMORPH_LIB_DIR whose
+    tree no longer exists. The exporter beside the running core is still the one
+    to name, and it still runs."""
+    root = tmp_path / "ccmorph"
+    core, exporter = _install(root)
+
+    ran = _help([str(core), "usage-export"], CCMORPH_LIB_DIR=str(tmp_path / "gone" / "lib"))
+
+    assert ran.returncode == 0, ran.stderr
+    words = shlex.split(_printed_exporter(ran))
+    assert words[0] == str(exporter), words
+    assert os.access(words[0], os.X_OK), f"the printed path is not executable: {words[0]}"
 
 
 @pytest.mark.parametrize("since", ["2026-11-10", "2026111", ""])
