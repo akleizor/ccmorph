@@ -1800,6 +1800,92 @@ def test_run_doctor_cleanup_reports_the_bound_not_a_refused_killpg_issue_5(tmp_p
     assert (tmp_path / "native").read_text().splitlines()[-1] == "doctor"
 
 
+class TerminalCapture:
+    """What a child wrote to a terminal, and how the drain knew it was done."""
+
+    def __init__(self, raw, status, ending, elapsed):
+        self.raw = raw
+        self.text = raw.decode()
+        self.status = status
+        self.ending = ending
+        self.elapsed = elapsed
+
+    def report(self, label):
+        # A red must name its cause from its own message: the child's exit
+        # status, the path that ended the drain, elapsed time, byte count, and
+        # the capture itself.
+        return (f"{label}: exit status {self.status}; drain ended: {self.ending}; "
+                f"{len(self.raw)} bytes; elapsed {self.elapsed:.2f}s; capture={self.text!r}")
+
+
+def drain_terminal(master, child_reaped, deadline):
+    """Read a terminal until the child is reaped and the terminal is quiet, or the bound is spent.
+
+    Returns `(raw, ending)`, and the ending names the path the loop took —
+    "EIO", "empty read", "deadline", or "child exited, terminal quiet" — so a
+    red names how it ended even when the capture is empty.
+    """
+    output = bytearray()
+    while time.monotonic() < deadline:
+        if select.select([master], [], [], .1)[0]:
+            try:
+                chunk = os.read(master, 65536)
+            except OSError as exc:
+                if exc.errno == errno.EIO:
+                    return bytes(output), "EIO"
+                raise
+            if not chunk:
+                return bytes(output), "empty read"
+            output.extend(chunk)
+            continue
+        # Output can arrive between the select timing out and the child being
+        # reaped, so quiet is only believed once the zero-timeout select also
+        # says nothing is pending.
+        if child_reaped() and not select.select([master], [], [], 0)[0]:
+            return bytes(output), "child exited, terminal quiet"
+    return bytes(output), "deadline"
+
+
+def capture_terminal(command, env, deadline=None):
+    """Run `command` on a fresh pty and capture everything it wrote to the terminal.
+
+    The parent keeps its own slave end open until the drain ends. On macOS the
+    last slave close discards unread terminal output, so a capture that closes
+    its copy first can lose the child's whole report when the child exits
+    before this process is scheduled to read: exit 1 beside a zero-byte
+    capture. `run_pty` in cli_picker_test keeps its slave reference for the
+    same reason. With a copy held, the drain ends by the reaped child and a
+    quiet terminal, never by the close's EIO, and the bound still kills a hung
+    child.
+    """
+    started = time.monotonic()
+    if deadline is None:
+        deadline = started + HANG_TIMEOUT
+    master, slave = pty.openpty()
+    result = None
+    try:
+        result = subprocess.Popen(command, env=env, stdin=subprocess.DEVNULL,
+                                  stdout=slave, stderr=slave)
+        raw, ending = drain_terminal(master, lambda: result.poll() is not None, deadline)
+        if result.poll() is None:
+            try:
+                # Spend what is left of the bound on the child, so HANG_TIMEOUT
+                # bounds the call; a child still running reports no status and
+                # is killed below.
+                result.wait(timeout=max(.1, deadline - time.monotonic()))
+            except subprocess.TimeoutExpired:
+                pass
+        return TerminalCapture(raw, result.returncode, ending, time.monotonic() - started)
+    finally:
+        if result is not None and result.poll() is None:
+            result.kill()
+            result.wait(timeout=HANG_TIMEOUT)
+        # Only now the drain has ended: closing the slave while the child was
+        # still writing is the macOS loss this capture exists to avoid.
+        os.close(slave)
+        os.close(master)
+
+
 def test_doctor_terminal_statuses(tmp_path):
     # Exercise the executable, not a copy of its formatting function.
     _, conf, bindir = run_doctor(tmp_path, "type=sub\nemail=test@example.test\n")
@@ -1819,47 +1905,87 @@ def test_doctor_terminal_statuses(tmp_path):
         ({"NO_COLOR": "1"}, "demo", "✓ profile:", 1, "may not start"),
         ({"TERM": "dumb"}, "demo", "✓ profile:", 1, "may not start"),
     ]:
-        master, slave = pty.openpty()
-        result = None
-        try:
-            result = subprocess.Popen([str(ROOT / "bin/ccmorph"), "doctor", profile],
-                                      env={**env, **overrides}, stdin=subprocess.DEVNULL,
-                                      stdout=slave, stderr=slave)
-            os.close(slave)
-            slave = None
-            output = bytearray()
-            deadline = time.monotonic() + HANG_TIMEOUT
-            # Drain while the child runs: RGB escapes can fill the PTY buffer.
-            while time.monotonic() < deadline:
-                if not select.select([master], [], [], .1)[0]:
-                    continue
-                try:
-                    chunk = os.read(master, 65536)
-                except OSError as exc:
-                    if exc.errno == errno.EIO:
-                        break
-                    raise
-                if not chunk:
-                    break
-                output.extend(chunk)
-            text = output.decode()
-            assert result.wait(timeout=max(.1, deadline - time.monotonic())) == code, text
-            assert expected in text, repr(text)
-            if last:
-                # The verdict is the report's last line: it must be the
-                # warning the exit code now stands for, not a hard failure.
-                assert last in text.rstrip().splitlines()[-1], repr(text)
-            assert "\\e[" not in text
-            assert "\x1b[32m" not in text
-            if overrides:
-                assert "\x1b[" not in text
-        finally:
-            if result is not None and result.poll() is None:
-                result.kill()
-                result.wait(timeout=HANG_TIMEOUT)
-            if slave is not None:
-                os.close(slave)
-            os.close(master)
+        capture = capture_terminal([str(ROOT / "bin/ccmorph"), "doctor", profile],
+                                   {**env, **overrides})
+        text = capture.text
+        report = capture.report(f"doctor {profile}")
+        assert capture.status == code, report
+        # The drain must not end at EIO: that is the terminal's writer closing
+        # before the read, the macOS path that discards unread output when the
+        # child exits first.
+        assert capture.ending == "child exited, terminal quiet", report
+        assert expected in text, report
+        if last:
+            # The verdict is the report's last line: it must be the
+            # warning the exit code now stands for, not a hard failure.
+            assert last in text.rstrip().splitlines()[-1], report
+        assert "\\e[" not in text, report
+        assert "\x1b[32m" not in text, report
+        if overrides:
+            assert "\x1b[" not in text, report
+
+
+def test_terminal_capture_report_tells_a_printing_child_from_a_silent_one():
+    # Both children fail with the same status, so the report alone must tell a
+    # lost-bytes capture from a child that truly wrote nothing.
+    printing = capture_terminal(["/bin/sh", "-c", "printf 'printed\\n'; exit 1"],
+                                {**os.environ})
+    silent = capture_terminal(["/bin/sh", "-c", "exit 1"], {**os.environ})
+    printing_report = printing.report("printing stub")
+    silent_report = silent.report("silent stub")
+    assert printing.status == silent.status == 1, (printing_report, silent_report)
+    assert printing.ending == silent.ending == "child exited, terminal quiet", \
+        (printing_report, silent_report)
+    assert "printed" in printing.text, printing_report
+    assert silent.text == "", silent_report
+    assert f"{len(printing.raw)} bytes" in printing_report, printing_report
+    assert "0 bytes" in silent_report, silent_report
+    assert f"capture={printing.text!r}" in printing_report, printing_report
+    assert "capture=''" in silent_report, silent_report
+    assert printing_report.count("exit status 1") == 1, printing_report
+    assert silent_report.count("exit status 1") == 1, silent_report
+    assert re.search(r"elapsed \d+\.\d{2}s", printing_report), printing_report
+    assert printing_report != silent_report
+
+
+def test_terminal_capture_report_names_the_deadline():
+    capture = capture_terminal(["/bin/sh", "-c", "while :; do :; done"],
+                               {**os.environ}, deadline=time.monotonic() - 1)
+    report = capture.report("hung stub")
+    assert capture.ending == "deadline", report
+    assert capture.status is None, report
+    assert "drain ended: deadline" in report, report
+    assert "exit status None" in report, report
+
+
+def test_drain_terminal_names_the_path_that_ended_it():
+    # A read that meets EIO ends the drain and names it: the path taken once the
+    # terminal has lost its writer.
+    read_end, write_end = os.pipe()
+    try:
+        os.write(write_end, b"pending")
+        with patch("os.read", side_effect=OSError(errno.EIO, "Input/output error")):
+            assert drain_terminal(read_end, lambda: True,
+                                  time.monotonic() + 1) == (b"", "EIO")
+    finally:
+        os.close(read_end)
+        os.close(write_end)
+    # An empty read is a different fact: the stream reached its end.
+    read_end, write_end = os.pipe()
+    os.close(write_end)
+    try:
+        assert drain_terminal(read_end, lambda: True,
+                              time.monotonic() + 1) == (b"", "empty read")
+    finally:
+        os.close(read_end)
+    # The bound is the third way out, and it still ends the loop.
+    read_end, write_end = os.pipe()
+    try:
+        assert drain_terminal(read_end, lambda: False,
+                              time.monotonic() - 1) == (b"", "deadline")
+    finally:
+        os.close(read_end)
+        os.close(write_end)
 
 
 def run_bare_doctor(tmp_path, confs=(), claude=True, python=None, rc_hosts=False, rc=None):
