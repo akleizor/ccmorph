@@ -430,11 +430,12 @@ func reachRoute(base, key, via string, strip []string, progress func(), now func
 	return r, code
 }
 
-// hasEnvProxy reports whether any curl proxy variable is non-empty in env
-// (or the current process environment when env is nil).
+// hasEnvProxy reports whether any curl proxy URL variable is non-empty in env
+// (or the current process environment when env is nil) — profile.ProxyURLEnv,
+// not the launch-owned profile.ProxyEnv: a bare NO_PROXY exemption is no proxy.
 func hasEnvProxy(env []string) bool {
 	if env == nil {
-		for _, k := range profile.ProxyEnv {
+		for _, k := range profile.ProxyURLEnv {
 			if os.Getenv(k) != "" {
 				return true
 			}
@@ -443,7 +444,7 @@ func hasEnvProxy(env []string) bool {
 	}
 	for _, kv := range env {
 		k, v, ok := strings.Cut(kv, "=")
-		if ok && v != "" && slices.Contains(profile.ProxyEnv, k) {
+		if ok && v != "" && slices.Contains(profile.ProxyURLEnv, k) {
 			return true
 		}
 	}

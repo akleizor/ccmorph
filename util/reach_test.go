@@ -16,6 +16,8 @@ import (
 	"syscall"
 	"testing"
 	"time"
+
+	"github.com/akleizor/ccmorph/profile"
 )
 
 // noProxy clears every proxy variable for one test, so the operator's own
@@ -926,6 +928,34 @@ func TestReachListingTakesTheProfilesProxyRoute(t *testing.T) {
 	r := ReachListing("http://10.0.0.5:8080", "k", "http://127.0.0.1:3128", nil, nil)
 	if len(*asked) != 0 || !strings.HasPrefix(r.Why, "no answer from 10.0.0.5 port 8080") {
 		t.Fatalf("through the profile's proxy: connects %v, verdict %+v", *asked, r)
+	}
+}
+
+// GH-1403: the probe's tunnel question reads the proxy URL vars alone. A bare
+// NO_PROXY/no_proxy exempts hosts from a proxy; it never sets one, and a probe
+// that read exemptions as proxies would tunnel for a session that has no proxy
+// at all. hasEnvProxy must keep answering about profile.ProxyURLEnv, never
+// about the broader launch-owned profile.ProxyEnv.
+func TestHasEnvProxyAnswersAboutURLVarsAlone(t *testing.T) {
+	if hasEnvProxy([]string{"NO_PROXY=localhost,127.0.0.1,::1", "no_proxy=*"}) {
+		t.Fatal("a bare exemption read as a proxy: NO_PROXY without a URL means no proxy is set")
+	}
+	for _, k := range profile.ProxyURLEnv {
+		if !hasEnvProxy([]string{k + "=http://p.test:3128"}) {
+			t.Fatalf("%s=http://p.test:3128 read as no proxy", k)
+		}
+		if hasEnvProxy([]string{k + "="}) {
+			t.Fatalf("an empty %s read as a proxy", k)
+		}
+	}
+	// The nil-env branch answers from the process environment, where a bare
+	// exemption is no proxy either.
+	for _, k := range append(append([]string{}, profile.ProxyURLEnv...), "NO_PROXY", "no_proxy") {
+		t.Setenv(k, "")
+	}
+	t.Setenv("NO_PROXY", "*")
+	if hasEnvProxy(nil) {
+		t.Fatal("a process-env NO_PROXY read as a proxy")
 	}
 }
 

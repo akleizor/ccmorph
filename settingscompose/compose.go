@@ -674,6 +674,37 @@ func owned(path []string, mapping map[string]bool) bool {
 	return false
 }
 
+// withoutOwned drops from v every entry owned() claims, at any depth. The walk
+// consults owned() per key, but an object the fold's base does not have (no
+// env at all, then an env hand-edited into settings.json) is saved whole and
+// never walks through it: without this, a launch-owned env key edited into a
+// projection with no env would land in the layer as foldable state (#1403).
+func withoutOwned(v value, here []string, mapping map[string]bool) value {
+	o, ok := v.(*obj)
+	if !ok {
+		return v
+	}
+	out := o
+	for _, k := range o.Keys() {
+		p := append(append([]string(nil), here...), k)
+		sv, _ := o.Get(k)
+		if owned(p, mapping) {
+			if out == o {
+				out = ordjson.Clone(o).(*obj)
+			}
+			out.Delete(k)
+			continue
+		}
+		if nv := withoutOwned(sv, p, mapping); nv != sv {
+			if out == o {
+				out = ordjson.Clone(o).(*obj)
+			}
+			out.Set(k, nv)
+		}
+	}
+	return out
+}
+
 func getPath(doc value, path []string) value {
 	node := doc
 	for _, k := range path {
@@ -914,7 +945,7 @@ func fold(base, current, layerIn, canonical *obj, mapping map[string]bool) *obj 
 						after = []any{}
 					}
 				}
-				setPath(layer, here, after)
+				setPath(layer, here, withoutOwned(after, here, mapping))
 				kept := unset[:0:0]
 				for _, p := range unset {
 					if !hasPrefix(p, here) {

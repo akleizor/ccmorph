@@ -9,6 +9,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"syscall"
 	"testing"
@@ -816,15 +817,20 @@ func TestBackupPruneKeepsExactlyKeepBackupsUnderABracketedProfileDir(t *testing.
 
 func TestMaterializeStripsProxyEnvFromCanonicalAndProfile(t *testing.T) {
 	f := newFixture(t)
-	write(t, f.canonical, `{"env":{"HTTP_PROXY":"http://p.test:3128","http_proxy":"http://p.test:3128","HTTPS_PROXY":"http://p.test:3128","https_proxy":"http://p.test:3128","ALL_PROXY":"socks5://p.test:1080","all_proxy":"socks5://p.test:1080","KEEP_ME":"1"}}`)
-	write(t, filepath.Join(f.profile, LayerFile), `{"env":{"HTTPS_PROXY":"http://stale.example:3128","NO_PROXY":"localhost,127.0.0.1,::1"}}`)
+	write(t, f.canonical, `{"env":{"HTTP_PROXY":"http://p.test:3128","http_proxy":"http://p.test:3128","HTTPS_PROXY":"http://p.test:3128","https_proxy":"http://p.test:3128","ALL_PROXY":"socks5://p.test:1080","all_proxy":"socks5://p.test:1080","NO_PROXY":"api.anthropic.com","no_proxy":"api.anthropic.com","KEEP_ME":"1"}}`)
+	write(t, filepath.Join(f.profile, LayerFile), `{"env":{"HTTPS_PROXY":"http://stale.example:3128","NO_PROXY":"localhost,127.0.0.1,::1","no_proxy":"localhost,127.0.0.1,::1"}}`)
 	f.materialize(t, "")
 	var doc map[string]any
 	if err := json.Unmarshal(settingsBytes(t, f), &doc); err != nil {
 		t.Fatal(err)
 	}
 	env, _ := doc["env"].(map[string]any)
-	for _, banned := range []string{"HTTP_PROXY", "http_proxy", "HTTPS_PROXY", "https_proxy", "ALL_PROXY", "all_proxy"} {
+	// #1403: the exemption half of the proxy contract is launch-owned too. A
+	// projected NO_PROXY replaces the edge's own exemptions from the settings
+	// side — the very override #1401 closed — so it must be stripped beside the
+	// URL vars. (The pre-#1403 revision of this test pinned the opposite: that
+	// the layer's NO_PROXY survived into the projection.)
+	for _, banned := range []string{"HTTP_PROXY", "http_proxy", "HTTPS_PROXY", "https_proxy", "ALL_PROXY", "all_proxy", "NO_PROXY", "no_proxy"} {
 		if _, ok := env[banned]; ok {
 			t.Fatalf("projected settings.json must not carry %s (would override edge-proxy process env): %v", banned, env)
 		}
@@ -832,7 +838,130 @@ func TestMaterializeStripsProxyEnvFromCanonicalAndProfile(t *testing.T) {
 	if env["KEEP_ME"] != "1" {
 		t.Fatalf("non-proxy canonical env lost: %v", env)
 	}
-	if env["NO_PROXY"] != "localhost,127.0.0.1,::1" {
-		t.Fatalf("profile NO_PROXY lost: %v", env)
+}
+
+// envUpdateKeyword matches an env.update(...) keyword argument: VAR=value.
+var envUpdateKeyword = regexp.MustCompile(`([A-Z][A-Z0-9_]+)=`)
+
+// edgeSessionEnvKeys reads addons/remote-control/ccmorph-rc's env.update(...)
+// keyword arguments — every var the edge launch writes into the session's
+// process env — so this gate's table cannot drift from what the launch owns.
+// env.update calls in dict form carry the profile's own routed keys (the launch
+// already names those --strip) and hold no keyword arguments here.
+func edgeSessionEnvKeys(t *testing.T) []string {
+	t.Helper()
+	src, err := os.ReadFile(filepath.Join("..", "addons", "remote-control", "ccmorph-rc"))
+	if err != nil {
+		t.Fatalf("the edge's session-env contract lives in addons/remote-control/ccmorph-rc: %v", err)
+	}
+	lines := strings.Split(string(src), "\n")
+	var keys []string
+	for i := 0; i < len(lines); i++ {
+		j := strings.Index(lines[i], "env.update(")
+		if j < 0 || (j > 0 && isEnvNameByte(lines[i][j-1])) {
+			continue // `proxy_env.update(` writes the proxy's own env, not the session's
+		}
+		start := i
+		body := "(" + lines[i][j+len("env.update("):]
+		for parensOpen(body) > 0 && i+1 < len(lines) {
+			i++
+			body += "\n" + lines[i]
+		}
+		if parensOpen(body) > 0 {
+			t.Fatalf("unbalanced env.update( at line %d of ccmorph-rc: this reader needs updating", start+1)
+		}
+		for _, m := range envUpdateKeyword.FindAllStringSubmatch(body, -1) {
+			keys = append(keys, m[1])
+		}
+	}
+	// #1403 names this trio; if the edge stops spelling one there, the
+	// launch-owned set must be revisited, never silently left behind.
+	for _, want := range []string{"HTTPS_PROXY", "NO_PROXY", "NODE_EXTRA_CA_CERTS"} {
+		found := false
+		for _, k := range keys {
+			found = found || k == want
+		}
+		if !found {
+			t.Fatalf("%s is no longer an env.update keyword in addons/remote-control/ccmorph-rc: the edge's session-env contract changed, so profile.ProxyEnv (profile/envkeys.go) and this gate's table must be updated to match", want)
+		}
+	}
+	return keys
+}
+
+func parensOpen(s string) int { return strings.Count(s, "(") - strings.Count(s, ")") }
+
+func isEnvNameByte(b byte) bool {
+	return b == '_' || b == '.' || b >= '0' && b <= '9' || b >= 'A' && b <= 'Z' || b >= 'a' && b <= 'z'
+}
+
+// edgeEnvCarve names the edge-written session vars whose projection is not
+// proxy routing and so stays outside the strip set. An env.update key that is
+// neither carved nor stripped must be classified here or added to
+// profile.ProxyEnv: that is the class this gate keeps unwritable.
+var edgeEnvCarve = map[string]string{
+	"CLAUDE_CONFIG_DIR": "routes the session to its account's config dir, not inference; #1403 scoped the strip set to the proxy trio (URL, exemption, CA)",
+}
+
+// TestSessionOwnedEnvVarsNeverProject is #1403's gate: the session's proxy
+// contract arrives through the process env (addons/remote-control/ccmorph-rc
+// writes it), and Claude Code's settings.json env overrides the process env —
+// so a projected spelling of any launch-written session var replaces what the
+// launch exported. The table is driven from the edge's own env.update keyword
+// arguments: a var the edge starts writing cannot become projectable without
+// failing here by name.
+func TestSessionOwnedEnvVarsNeverProject(t *testing.T) {
+	for _, key := range edgeSessionEnvKeys(t) {
+		if why, carved := edgeEnvCarve[key]; carved {
+			t.Logf("%s is carved out of the strip set: %s", key, why)
+			continue
+		}
+		spellings := []string{key}
+		if strings.Contains(key, "PROXY") {
+			spellings = append(spellings, strings.ToLower(key)) // curl reads both spellings
+		}
+		for _, k := range spellings {
+			t.Run(k, func(t *testing.T) {
+				f := newFixture(t)
+				write(t, filepath.Join(f.profile, LayerFile), `{"env":{"`+k+`":"spelled.in.the.layer"}}`)
+				f.materialize(t, "")
+				var doc map[string]any
+				if err := json.Unmarshal(settingsBytes(t, f), &doc); err != nil {
+					t.Fatal(err)
+				}
+				env, _ := doc["env"].(map[string]any)
+				if _, ok := env[k]; ok {
+					t.Fatalf("projected settings.json carries %s: Claude Code's settings.json env overrides the process env, so this spelled value replaces the one the launch/edge exported for the session (#1403); fix: keep %s in profile.ProxyEnv (profile/envkeys.go), the launch-owned set build() strips and owned() refuses to fold", k, k)
+				}
+				// The fold half of the same contract: a hand edit to the
+				// projected file is launch-owned state, so it must never be
+				// captured into the profile's layer.
+				if env == nil {
+					env = map[string]any{}
+					doc["env"] = env
+				}
+				env[k] = "hand.edited.into.settings.json"
+				b, err := json.Marshal(doc)
+				if err != nil {
+					t.Fatal(err)
+				}
+				write(t, filepath.Join(f.profile, GeneratedFile), string(b))
+				if code, stderr := f.run("fold"); code != 0 {
+					t.Fatalf("fold: %d %s", code, stderr)
+				}
+				lb, err := os.ReadFile(filepath.Join(f.profile, LayerFile))
+				if err != nil && !errors.Is(err, fs.ErrNotExist) {
+					t.Fatal(err)
+				}
+				var layer struct{ Env map[string]any `json:"env"` }
+				if len(lb) > 0 {
+					if err := json.Unmarshal(lb, &layer); err != nil {
+						t.Fatalf("layer %s: %v", lb, err)
+					}
+				}
+				if _, ok := layer.Env[k]; ok {
+					t.Fatalf("a fold captured launch-owned %s from the projected settings.json into the layer, where the next projection would re-export the override: %s; fix: owned()'s env branch (compose.go) must treat %s as launch-owned via profile.ProxyEnv", k, lb, k)
+				}
+			})
+		}
 	}
 }

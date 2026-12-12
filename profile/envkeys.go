@@ -67,13 +67,26 @@ var BackendEnv = []string{
 	"CLAUDE_CODE_SESSION_ACCESS_TOKEN",
 }
 
-// ProxyEnv are the proxy URL variables owned by the launch environment
-// (local.sh / edge-proxy), never projected into a profile's settings.json.
-var ProxyEnv = []string{
+// ProxyURLEnv are the proxy URL variables alone: a non-empty one is what "a
+// proxy is set" means, the question util/reach.go's hasEnvProxy asks. A
+// no-proxy exemption is not a proxy, so the exemptions below stay out of it.
+var ProxyURLEnv = []string{
 	"HTTP_PROXY", "http_proxy",
 	"HTTPS_PROXY", "https_proxy",
 	"ALL_PROXY", "all_proxy",
 }
+
+// ProxyEnv is every proxy variable owned by the launch environment (local.sh /
+// edge-proxy / the router-on agent proxy): the URL vars, the NO_PROXY
+// exemptions that travel with them, and NODE_EXTRA_CA_CERTS, the CA file the
+// edge and the agent proxy point the session's trust at. Claude Code's
+// settings.json env overrides process env, so none of these may project into a
+// profile's settings.json (#1401, #1403): a spelled URL bypasses the session's
+// edge, a spelled exemption routes inference around that edge's route or forces
+// the session's loopback hops through the edge, and a spelled CA replaces the
+// trust the launch granted.
+var ProxyEnv = append(append([]string{}, ProxyURLEnv...),
+	"NO_PROXY", "no_proxy", "NODE_EXTRA_CA_CERTS")
 
 var LaunchEnv = []string{
 	"ANTHROPIC_MODEL",
