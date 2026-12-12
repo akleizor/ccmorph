@@ -73,6 +73,7 @@ type Server struct {
 	ModelsTTL        time.Duration
 	MinWarmWorkers   int
 	SessionStorePath string
+	PathLog          io.Writer
 
 	mu             sync.Mutex
 	cachedModels   []Model
@@ -352,7 +353,7 @@ func (s *Server) buildMessagesPrompt(req messagesRequest) (preparedTurn, error) 
 	pt.toolDigests = buildToolDigests(tools)
 	pt.allowed = allowed
 	schema := resolveJSONSchema(req)
-	pt.baseSys = textOf(req.System)
+	pt.baseSys = extractSystemText(req.System)
 	if len(tools) > 0 {
 		if schema != "" {
 			schemaNote := jsonSchemaInstruction(schema, true)
@@ -363,7 +364,7 @@ func (s *Server) buildMessagesPrompt(req messagesRequest) (preparedTurn, error) 
 			}
 		}
 		pt.tag = s.toolTag()
-		preamble := formatToolInstructions(pt.tag, tools, req.ToolChoice)
+		preamble := formatToolInstructions(pt.tag, tools)
 		if pt.baseSys != "" {
 			pt.sys = preamble + "\n\n" + pt.baseSys
 		} else {
@@ -422,7 +423,7 @@ func roleOf(m message) string {
 
 func messageDigest(m message) [32]byte {
 	var media []mediaAttachment
-	text := strings.TrimSpace(flattenContent(m.Content, &media))
+	text := strings.TrimSpace(flattenContent(m.Content, &media, nil))
 	return digestMessageParts(roleOf(m), text, media)
 }
 
@@ -513,6 +514,7 @@ func (s *Server) messages(w http.ResponseWriter, r *http.Request) {
 		msgHashes:      pt.msgHashes,
 		messages:       req.Messages,
 		toolFooter:     pt.toolFooter,
+		pathLog:        s.PathLog,
 	}
 	ctx, cancel := context.WithTimeout(r.Context(), turnTimeout)
 	defer cancel()
@@ -594,7 +596,7 @@ func buildPromptsWithMediaAndDigests(system string, msgs []message) (string, str
 	for i, m := range msgs {
 		role := roleOf(m)
 		mediaStart := len(media)
-		text := strings.TrimSpace(flattenContent(m.Content, &media))
+		text := strings.TrimSpace(flattenContent(m.Content, &media, nil))
 		digests[i] = digestMessageParts(role, text, media[mediaStart:])
 		if text == "" {
 			continue
@@ -615,15 +617,82 @@ func buildPromptsWithMediaAndDigests(system string, msgs []message) (string, str
 	return strings.TrimSpace(full.String()), strings.TrimSpace(bare.String()), media, digests
 }
 
+// extractSystemText flattens req.System while stripping Claude Code's per-turn
+// x-anthropic-billing-header block (which rotates cch=/cc_turn_index= on every
+// request and has no meaning to agy, otherwise breaking stateful continuation).
+func extractSystemText(v any) string {
+	raw := textOf(v)
+	if !strings.Contains(raw, "x-anthropic-billing-header:") {
+		return raw
+	}
+	lines := strings.Split(raw, "\n")
+	kept := make([]string, 0, len(lines))
+	for _, line := range lines {
+		if strings.HasPrefix(strings.TrimSpace(line), "x-anthropic-billing-header:") {
+			continue
+		}
+		kept = append(kept, line)
+	}
+	return strings.TrimSpace(strings.Join(kept, "\n"))
+}
+
+// toolNamesByUseID indexes tool_use id -> tool name across prior assistant
+// messages so continued delta prompts can label parallel tool_result blocks
+// with their tool name even though agy never saw the adapter-minted toolu_ id.
+func toolNamesByUseID(msgs []message) map[string]string {
+	var m map[string]string
+	for _, msg := range msgs {
+		blocks, ok := msg.Content.([]any)
+		if !ok {
+			continue
+		}
+		for _, raw := range blocks {
+			block, ok := raw.(map[string]any)
+			if !ok || block["type"] != "tool_use" {
+				continue
+			}
+			id, _ := block["id"].(string)
+			name, _ := block["name"].(string)
+			if id != "" && name != "" {
+				if m == nil {
+					m = make(map[string]string)
+				}
+				m[id] = name
+			}
+		}
+	}
+	return m
+}
+
+func buildDeltaMessages(msgs []message, toolNames map[string]string) (string, []mediaAttachment) {
+	var (
+		b     strings.Builder
+		media []mediaAttachment
+	)
+	for _, m := range msgs {
+		role := roleOf(m)
+		text := strings.TrimSpace(flattenContent(m.Content, &media, toolNames))
+		if text == "" {
+			continue
+		}
+		if len(msgs) == 1 && role == "user" {
+			b.WriteString(text)
+			continue
+		}
+		b.WriteString(role + ": " + text + "\n\n")
+	}
+	return strings.TrimSpace(b.String()), media
+}
+
 // textOf flattens an Anthropic system value or message content — a string, or
 // content blocks a client sent — into text. Prior tool_use and tool_result
 // blocks preserve their names, ids, error status, and arguments so multi-turn
 // tool loops stay coherent across requests.
 func textOf(v any) string {
-	return flattenContent(v, nil)
+	return flattenContent(v, nil, nil)
 }
 
-func flattenContent(v any, media *[]mediaAttachment) string {
+func flattenContent(v any, media *[]mediaAttachment, toolNames map[string]string) string {
 	switch x := v.(type) {
 	case nil:
 		return ""
@@ -641,6 +710,10 @@ func flattenContent(v any, media *[]mediaAttachment) string {
 				if t, ok := block["text"].(string); ok {
 					parts = append(parts, t)
 				}
+			case "tool_reference":
+				if name, ok := block["tool_name"].(string); ok && name != "" {
+					parts = append(parts, "[tool reference "+name+"]")
+				}
 			case "tool_use":
 				name, _ := block["name"].(string)
 				id, _ := block["id"].(string)
@@ -652,17 +725,24 @@ func flattenContent(v any, media *[]mediaAttachment) string {
 			case "tool_result":
 				id, _ := block["tool_use_id"].(string)
 				isErr, _ := block["is_error"].(bool)
-				body := flattenContent(block["content"], media)
-				switch {
-				case id != "" && isErr:
-					parts = append(parts, "[tool result tool_use_id="+id+" is_error=true] "+body)
-				case id != "":
-					parts = append(parts, "[tool result tool_use_id="+id+"] "+body)
-				case isErr:
-					parts = append(parts, "[tool result is_error=true] "+body)
-				default:
-					parts = append(parts, "[tool result] "+body)
+				body := flattenContent(block["content"], media, toolNames)
+				name := ""
+				if id != "" && len(toolNames) > 0 {
+					name = toolNames[id]
 				}
+				var hdr strings.Builder
+				hdr.WriteString("[tool result")
+				if name != "" {
+					hdr.WriteString(" " + name)
+				}
+				if id != "" {
+					hdr.WriteString(" tool_use_id=" + id)
+				}
+				if isErr {
+					hdr.WriteString(" is_error=true")
+				}
+				hdr.WriteString("] ")
+				parts = append(parts, hdr.String()+body)
 			case "image":
 				if note, ok := attachBase64Media(block, "image", "image/png", "image", media); ok {
 					parts = append(parts, note)
@@ -743,6 +823,15 @@ func nestedString(m map[string]any, outer, inner string) string {
 func compactJSON(v any) string {
 	if v == nil {
 		return ""
+	}
+	// Canonicalize raw JSON (e.g. non-streaming tool_use input) through an
+	// untyped decode so object keys sort identically to the decoded map echoed
+	// back on the follow-up request.
+	if raw, ok := v.(json.RawMessage); ok {
+		var canonical any
+		if json.Unmarshal(raw, &canonical) == nil {
+			v = canonical
+		}
 	}
 	out, err := json.Marshal(v)
 	if err != nil {
@@ -1506,6 +1595,7 @@ func (s *streamTurn) finishBlocks(res Result) (stopReason string, stopSeq any) {
 			if matched != "" {
 				rem = trimmed
 				s.matchedStop = matched
+				s.stopped = true
 			}
 		}
 		if s.emittedTools > 0 {

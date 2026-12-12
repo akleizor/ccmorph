@@ -17,6 +17,8 @@ import (
 	"sync/atomic"
 	"syscall"
 	"time"
+
+	"github.com/akleizor/ccmorph/util/paths"
 )
 
 // mediaAttachment is an inline base64 image or binary document (e.g. PDF)
@@ -32,6 +34,36 @@ type mediaAttachment struct {
 type acpRPCError struct {
 	Code    int    `json:"code"`
 	Message string `json:"message"`
+}
+
+func (e *acpRPCError) Error() string { return e.Message }
+
+// isACPNotFoundError reports whether an ACP session/resume or session/fork
+// failure indicates the session or fork messageId does not exist upstream
+// (safe to evict from the local session store) rather than a transient error.
+func isACPNotFoundError(err error) bool {
+	if err == nil {
+		return false
+	}
+	var rpcErr *acpRPCError
+	if errors.As(err, &rpcErr) && rpcErr.Code == -32602 {
+		return true
+	}
+	low := strings.ToLower(err.Error())
+	for _, needle := range []string{
+		"not found",
+		"not a message",
+		"does not exist",
+		"unknown session",
+		"no such session",
+		"invalid session",
+		"invalid message",
+	} {
+		if strings.Contains(low, needle) {
+			return true
+		}
+	}
+	return false
 }
 
 type acpMessage struct {
@@ -236,8 +268,9 @@ func denyPermissionResult(params json.RawMessage) map[string]any {
 }
 
 const (
-	acpMaxIdleWorkers = 2
-	acpIdleTimeout    = 30 * time.Minute
+	acpMaxIdleWorkers   = 2
+	acpIdleTimeout      = 30 * time.Minute
+	acpStrictCLIDirName = "ccmorph-strict"
 )
 
 // acpTurnInput carries both the full stateless fallback payload and the
@@ -256,6 +289,7 @@ type acpTurnInput struct {
 	msgHashes      [][32]byte
 	messages       []message
 	toolFooter     string
+	pathLog        io.Writer
 }
 
 // acpSessionFingerprint hashes the invariant conversation identity (model,
@@ -285,8 +319,6 @@ type acpWorker struct {
 	sc              *bufio.Scanner
 	stderr          *syncBuffer
 	nextID          int
-	cliDir          string
-	cleanupDir      bool
 	canSystemAppend bool
 	canClose        bool
 	canResume       bool
@@ -323,34 +355,33 @@ func (b *syncBuffer) Reset() {
 	b.buf.Reset()
 }
 
-// prepareStrictACPDir writes settings.json with toolPermission=strict so
-// `agy acp --cli_dir_name` always routes built-in tool attempts through
-// session/request_permission (which this adapter denies), even when the user's
-// own ~/.gemini/antigravity-cli/settings.json sets always-proceed.
-func prepareStrictACPDir(workDir string) (dir string, cleanup bool, err error) {
-	if workDir != "" {
-		dir = filepath.Join(workDir, "acp-cli")
-		if err := os.MkdirAll(dir, 0o700); err != nil {
-			return "", false, err
-		}
-	} else {
-		dir, err = os.MkdirTemp("", "ccmorph-agy-acp-*")
-		if err != nil {
-			return "", false, err
-		}
-		cleanup = true
+// prepareStrictACPDir writes settings.json with toolPermission=strict under
+// ~/.gemini/antigravity-cli/<acpStrictCLIDirName> and returns the relative
+// subdirectory name for `agy acp --cli_dir_name`. Passing a relative name
+// matches agy's contract ("CLI subdirectory name under app_data_dir") so agy
+// actually loads our strict settings without leaking absolute path trees under
+// ~/.gemini/antigravity-cli, even when the user's own settings.json sets
+// always-proceed.
+func prepareStrictACPDir() (string, error) {
+	home, err := os.UserHomeDir()
+	if err != nil {
+		return "", err
 	}
-	if err := os.WriteFile(filepath.Join(dir, "settings.json"), []byte(`{"toolPermission":"strict"}`+"\n"), 0o600); err != nil {
-		if cleanup {
-			_ = os.RemoveAll(dir)
-		}
-		return "", false, err
+	settingsPath := filepath.Join(home, ".gemini", "antigravity-cli", acpStrictCLIDirName, "settings.json")
+	if err := paths.AtomicWrite(paths.WriteIn{
+		Path:  settingsPath,
+		Temp:  ".settings-*.tmp",
+		Data:  []byte(`{"toolPermission":"strict"}` + "\n"),
+		Mode:  0o600,
+		Mkdir: 0o700,
+	}); err != nil {
+		return "", err
 	}
-	return dir, cleanup, nil
+	return acpStrictCLIDirName, nil
 }
 
 func startACPWorker(ctx context.Context, agy, workDir string) (*acpWorker, error) {
-	cliDir, cleanupDir, err := prepareStrictACPDir(workDir)
+	cliDirName, err := prepareStrictACPDir()
 	if err != nil {
 		return nil, fmt.Errorf("prepare agy acp settings: %w", err)
 	}
@@ -360,9 +391,6 @@ func startACPWorker(ctx context.Context, agy, workDir string) (*acpWorker, error
 		if !started {
 			for _, f := range toClose {
 				_ = f.Close()
-			}
-			if cleanupDir {
-				_ = os.RemoveAll(cliDir)
 			}
 		}
 	}()
@@ -384,7 +412,7 @@ func startACPWorker(ctx context.Context, agy, workDir string) (*acpWorker, error
 	args := []string{
 		"acp",
 		"--stdio",
-		"--cli_dir_name", cliDir,
+		"--cli_dir_name", cliDirName,
 		"--include-default-customizations=false",
 	}
 	cmd := exec.Command(agy, args...)
@@ -406,16 +434,14 @@ func startACPWorker(ctx context.Context, agy, workDir string) (*acpWorker, error
 	sc := bufio.NewScanner(stdoutR)
 	sc.Buffer(make([]byte, 0, 64*1024), 4<<20)
 	w := &acpWorker{
-		cmd:        cmd,
-		pgid:       cmd.Process.Pid,
-		stdin:      stdinW,
-		stdout:     stdoutR,
-		sc:         sc,
-		stderr:     stderr,
-		nextID:     1,
-		cliDir:     cliDir,
-		cleanupDir: cleanupDir,
-		waitDone:   make(chan struct{}),
+		cmd:      cmd,
+		pgid:     cmd.Process.Pid,
+		stdin:    stdinW,
+		stdout:   stdoutR,
+		sc:       sc,
+		stderr:   stderr,
+		nextID:   1,
+		waitDone: make(chan struct{}),
 	}
 	go func() {
 		_ = cmd.Wait()
@@ -499,9 +525,6 @@ func (w *acpWorker) close(forceReap bool) {
 		reapGroup(w.pgid, w.cancelAt.Load())
 	}
 	_ = w.stdout.Close()
-	if w.cleanupDir {
-		_ = os.RemoveAll(w.cliDir)
-	}
 }
 
 func (w *acpWorker) alive() bool {
@@ -561,14 +584,26 @@ func (w *acpWorker) roundTrip(ctx context.Context, method string, params any, si
 		if err := json.Unmarshal(line, &msg); err != nil {
 			continue
 		}
-		// Deny any server-initiated request (such as session/request_permission)
-		// so agy never executes its own built-in tools behind Claude Code.
+		// Handle server-initiated requests: deny session/request_permission so
+		// agy never runs built-in tools behind Claude Code, and reject any
+		// unknown client RPC with JSON-RPC -32601 (Method not found).
 		if msg.Method != "" && rawJSONSet(msg.ID) {
-			_ = w.send(map[string]any{
-				"jsonrpc": "2.0",
-				"id":      msg.ID,
-				"result":  denyPermissionResult(msg.Params),
-			})
+			if msg.Method == "session/request_permission" {
+				_ = w.send(map[string]any{
+					"jsonrpc": "2.0",
+					"id":      msg.ID,
+					"result":  denyPermissionResult(msg.Params),
+				})
+			} else {
+				_ = w.send(map[string]any{
+					"jsonrpc": "2.0",
+					"id":      msg.ID,
+					"error": map[string]any{
+						"code":    -32601,
+						"message": "method not found: " + msg.Method,
+					},
+				})
+			}
 			continue
 		}
 		if msg.Method == "session/update" && sink != nil {
@@ -600,7 +635,7 @@ func (w *acpWorker) roundTrip(ctx context.Context, method string, params any, si
 		}
 		if strings.TrimSpace(string(msg.ID)) == wantID && (len(msg.Result) > 0 || msg.Error != nil) {
 			if msg.Error != nil {
-				return nil, errors.New(msg.Error.Message)
+				return nil, msg.Error
 			}
 			return msg.Result, nil
 		}
@@ -675,11 +710,12 @@ func (w *acpWorker) closeSession(ctx context.Context, sessionID string) {
 	}, nil)
 }
 
-func (w *acpWorker) resumeSession(ctx context.Context, sessionID, cwd string) error {
+func (w *acpWorker) resumeSession(ctx context.Context, sessionID, cwd, sysAppend string) error {
 	_, err := w.roundTrip(ctx, "session/resume", map[string]any{
 		"sessionId":  sessionID,
 		"cwd":        cwdOrDot(cwd),
 		"mcpServers": []any{},
+		"_meta":      w.sessionMeta(sysAppend, ""),
 	}, nil)
 	return err
 }
@@ -726,8 +762,8 @@ func (w *acpWorker) setEffort(ctx context.Context, sessionID, effort string) err
 	return err
 }
 
-func buildDeltaPrompt(msgs []message, tag string, addedTools []toolDef, toolFooter string) (string, []mediaAttachment) {
-	deltaPrompt, deltaMedia := buildPromptWithMedia("", msgs)
+func buildDeltaPrompt(allMsgs []message, prefixLen int, tag string, addedTools []toolDef, toolFooter string) (string, []mediaAttachment) {
+	deltaPrompt, deltaMedia := buildDeltaMessages(allMsgs[prefixLen:], toolNamesByUseID(allMsgs))
 	if len(addedTools) > 0 && tag != "" {
 		extra := formatAdditionalTools(tag, addedTools)
 		if deltaPrompt != "" {
@@ -753,13 +789,13 @@ type acpTurnOutcome struct {
 
 type acpSessionPlan struct {
 	sessionID    string
+	path         string
 	prompt       string
 	media        []mediaAttachment
 	baseSession  *acpSession
 	prefixLen    int
 	needModelSet bool
 	needEffort   bool
-	createdFresh bool
 }
 
 // prepareSession resolves which ACP session to prompt in priority order:
@@ -767,29 +803,41 @@ type acpSessionPlan struct {
 // post-restart session/resume, 4) cross-worker or post-restart /rewind fork,
 // 5) fresh session/new (reusing readySessionID when no systemPrompt.append is
 // required).
+//
+// Any existing session chosen for mutation (paths 1 and 3) is detached from
+// w.session and removed from store BEFORE session/prompt runs so a concurrent
+// request, Esc cancel, 429 banner, stop-sequence truncation, or worker crash
+// can never double-resume or replay a delta against a partially mutated prefix.
 func (w *acpWorker) prepareSession(ctx context.Context, in acpTurnInput, store *acpSessionStore, cwd string) (acpSessionPlan, error) {
 	// 1. In-memory strict continuation (same worker, same session, monotonic tools).
 	if added, ok := w.session.matchesContinuation(in.fingerprint, in.hasTools, in.tools, in.toolDigests, in.msgHashes); ok {
-		if dp, dm := buildDeltaPrompt(in.messages[len(w.session.msgHashes):], in.tag, added, in.toolFooter); dp != "" || len(dm) > 0 {
+		pLen := len(w.session.msgHashes)
+		if dp, dm := buildDeltaPrompt(in.messages, pLen, in.tag, added, in.toolFooter); dp != "" || len(dm) > 0 {
+			base := w.session
+			w.session = nil
+			if store != nil {
+				store.delete(base.sessionID)
+			}
 			return acpSessionPlan{
-				sessionID:   w.session.sessionID,
+				sessionID:   base.sessionID,
+				path:        "continue",
 				prompt:      dp,
 				media:       dm,
-				baseSession: w.session,
-				prefixLen:   len(w.session.msgHashes),
-				needEffort:  in.opts.effort != w.session.effort,
+				baseSession: base,
+				prefixLen:   pLen,
+				needEffort:  in.opts.effort != base.effort,
 			}, nil
 		}
 	}
 
 	tryFork := func(src *acpSession, pLen int, forkMsgID string, added []toolDef, dropFromStore bool) (acpSessionPlan, bool) {
-		dp, dm := buildDeltaPrompt(in.messages[pLen:], in.tag, added, in.toolFooter)
+		dp, dm := buildDeltaPrompt(in.messages, pLen, in.tag, added, in.toolFooter)
 		if dp == "" && len(dm) == 0 {
 			return acpSessionPlan{}, false
 		}
 		forkedID, err := w.forkSession(ctx, src.sessionID, forkMsgID, cwd, in.sys)
 		if err != nil {
-			if dropFromStore && store != nil && ctx.Err() == nil && !errors.Is(err, errACPWorkerGone) {
+			if dropFromStore && store != nil && ctx.Err() == nil && !errors.Is(err, errACPWorkerGone) && isACPNotFoundError(err) {
 				store.delete(src.sessionID)
 			}
 			return acpSessionPlan{}, false
@@ -801,13 +849,13 @@ func (w *acpWorker) prepareSession(ctx context.Context, in acpTurnInput, store *
 		}
 		return acpSessionPlan{
 			sessionID:    forkedID,
+			path:         "fork",
 			prompt:       dp,
 			media:        dm,
 			baseSession:  base,
 			prefixLen:    pLen,
 			needModelSet: true,
 			needEffort:   true,
-			createdFresh: true,
 		}, true
 	}
 
@@ -822,25 +870,30 @@ func (w *acpWorker) prepareSession(ctx context.Context, in acpTurnInput, store *
 
 	// 3. Cross-worker / post-eviction / post-restart continuation via session/resume.
 	if w.canResume && store != nil {
-		if cand, added := store.findBestContinuation(in.fingerprint, in.hasTools, in.tools, in.toolDigests, in.msgHashes); cand != nil {
-			if dp, dm := buildDeltaPrompt(in.messages[len(cand.msgHashes):], in.tag, added, in.toolFooter); dp != "" || len(dm) > 0 {
-				if err := w.resumeSession(ctx, cand.sessionID, cwd); err == nil {
-					if w.session != nil && w.session.sessionID != cand.sessionID {
-						w.closeSession(ctx, w.session.sessionID)
-					}
-					w.session = nil
-					return acpSessionPlan{
-						sessionID:    cand.sessionID,
-						prompt:       dp,
-						media:        dm,
-						baseSession:  cand,
-						prefixLen:    len(cand.msgHashes),
-						needModelSet: true,
-						needEffort:   true,
-					}, nil
-				} else if ctx.Err() == nil && !errors.Is(err, errACPWorkerGone) {
-					store.delete(cand.sessionID)
+		if cand, added := store.claimBestContinuation(in.fingerprint, in.hasTools, in.tools, in.toolDigests, in.msgHashes); cand != nil {
+			pLen := len(cand.msgHashes)
+			dp, dm := buildDeltaPrompt(in.messages, pLen, in.tag, added, in.toolFooter)
+			if dp == "" && len(dm) == 0 {
+				store.upsert(cand)
+			} else if err := w.resumeSession(ctx, cand.sessionID, cwd, in.sys); err == nil {
+				if w.session != nil && w.session.sessionID != cand.sessionID {
+					w.closeSession(ctx, w.session.sessionID)
 				}
+				w.session = nil
+				return acpSessionPlan{
+					sessionID:    cand.sessionID,
+					path:         "resume",
+					prompt:       dp,
+					media:        dm,
+					baseSession:  cand,
+					prefixLen:    pLen,
+					needModelSet: true,
+					needEffort:   true,
+				}, nil
+			} else if !isACPNotFoundError(err) {
+				// Transient/cancelled/worker-gone failure before session/prompt ran:
+				// restore the untouched session entry to the store.
+				store.upsert(cand)
 			}
 		}
 	}
@@ -880,11 +933,11 @@ func (w *acpWorker) prepareSession(ctx context.Context, in acpTurnInput, store *
 	}
 	return acpSessionPlan{
 		sessionID:    sessionID,
+		path:         "fresh",
 		prompt:       prompt,
 		media:        in.fullMedia,
 		needModelSet: true,
 		needEffort:   true,
-		createdFresh: true,
 	}, nil
 }
 
@@ -892,6 +945,7 @@ func (w *acpWorker) runTurn(
 	ctx context.Context,
 	in acpTurnInput,
 	store *acpSessionStore,
+	onPath func(string),
 	onThought func(string),
 	onDelta func(string),
 ) (acpTurnOutcome, error) {
@@ -903,6 +957,9 @@ func (w *acpWorker) runTurn(
 	plan, err := w.prepareSession(ctx, in, store, cwdOrDot(opts.workDir))
 	if err != nil {
 		return acpTurnOutcome{}, err
+	}
+	if onPath != nil && plan.path != "" {
+		onPath(plan.path)
 	}
 	if plan.needModelSet {
 		if err := w.setModel(ctx, plan.sessionID, opts.model); err != nil {
@@ -936,9 +993,10 @@ func (w *acpWorker) runTurn(
 	if sink.pendingWarning != "" {
 		if pr.Usage.OutputTokens == 0 && pr.Usage.ThoughtTokens == 0 {
 			msg, _ := acpWarningBanner(sink.pendingWarning)
-			if plan.createdFresh {
-				w.closeSession(ctx, plan.sessionID)
-			}
+			// Close the detached session regardless of origin (fresh, continued,
+			// resumed, or forked) so no partial prompt state leaks while keeping
+			// the warm worker process alive in the pool.
+			w.closeSession(ctx, plan.sessionID)
 			return acpTurnOutcome{}, &acpWarningError{msg: msg}
 		}
 		sink.flushPendingWarning()
@@ -978,6 +1036,7 @@ type acpPool struct {
 	lifeBG          *sync.WaitGroup
 	replenishCancel context.CancelFunc
 	replenishWG     sync.WaitGroup
+	pathLogMu       sync.Mutex
 	store           acpSessionStore
 }
 
@@ -1201,9 +1260,15 @@ func (p *acpPool) closeAll() {
 		cancel()
 		p.replenishWG.Wait()
 	}
+	var wg sync.WaitGroup
 	for _, w := range workers {
-		w.close(true)
+		wg.Add(1)
+		go func(w *acpWorker) {
+			defer wg.Done()
+			w.close(true)
+		}(w)
 	}
+	wg.Wait()
 }
 
 func buildUpdatedSession(in acpTurnInput, out acpTurnOutcome, assistantHash [32]byte) *acpSession {
@@ -1224,12 +1289,14 @@ func buildUpdatedSession(in acpTurnInput, out acpTurnOutcome, assistantHash [32]
 		}
 		turnMsgIDs[len(in.msgHashes)] = out.agentMsgID
 	}
+	// Prefer agy's authoritative usage_update.used context-window count when
+	// present so count_tokens calibration never double-counts cached tokens if
+	// prompt inputTokens already includes cachedReadTokens.
 	totalTokens := 0
-	inTok := out.res.Usage.InputTokens + out.res.Usage.CacheReadTokens + out.res.Usage.CacheCreationTokens
-	if inTok > 0 {
-		totalTokens = inTok + out.res.Usage.OutputTokens
-	} else if out.usedTokens > 0 {
+	if out.usedTokens > 0 {
 		totalTokens = out.usedTokens
+	} else if inTok := out.res.Usage.InputTokens + out.res.Usage.CacheReadTokens + out.res.Usage.CacheCreationTokens; inTok > 0 {
+		totalTokens = inTok + out.res.Usage.OutputTokens
 	}
 	return &acpSession{
 		sessionID:       out.res.ConversationID,
@@ -1263,20 +1330,33 @@ func (p *acpPool) run(
 		}
 		return 0
 	}
+	var logPath func(string)
+	if in.pathLog != nil {
+		logPath = func(path string) {
+			p.pathLogMu.Lock()
+			_, _ = fmt.Fprintf(in.pathLog, "agy-acp path=%s\n", path)
+			p.pathLogMu.Unlock()
+		}
+	}
 	for attempt := 0; attempt < 2; attempt++ {
 		w, reused, err := p.acquire(ctx, agy, in.opts.workDir, attempt == 0, score)
 		if err != nil {
 			return Result{}, err
 		}
-		out, err := w.runTurn(ctx, in, &p.store, onThought, onDelta)
+		out, err := w.runTurn(ctx, in, &p.store, logPath, onThought, onDelta)
 		if err == nil {
 			w.session = nil
+			recorded := false
 			if onResult != nil {
 				if assistantHash, ok := onResult(out.res); ok && out.res.ConversationID != "" {
 					sess := buildUpdatedSession(in, out, assistantHash)
 					w.session = sess
 					p.store.upsert(sess)
+					recorded = true
 				}
+			}
+			if !recorded && out.res.ConversationID != "" {
+				w.closeSession(ctx, out.res.ConversationID)
 			}
 			p.release(w)
 			return out.res, nil

@@ -359,16 +359,35 @@ func (st *acpSessionStore) bestEntry(rankFn func(*acpSession) (int, bool)) *acpS
 	return best.clone()
 }
 
-func (st *acpSessionStore) findBestContinuation(fp [32]byte, hasTools bool, tools []toolDef, digests map[string][32]byte, hashes [][32]byte) (*acpSession, []toolDef) {
-	best := st.bestEntry(func(e *acpSession) (int, bool) {
-		_, ok := e.matchesContinuation(fp, hasTools, tools, digests, hashes)
-		return len(e.msgHashes), ok
-	})
-	if best == nil {
+// claimBestContinuation atomically finds and removes the longest matching
+// session from the store so only one in-flight turn can resume and mutate it.
+// Callers re-upsert it on recorded success (or if session/resume fails with a
+// transient error before session/prompt runs).
+func (st *acpSessionStore) claimBestContinuation(fp [32]byte, hasTools bool, tools []toolDef, digests map[string][32]byte, hashes [][32]byte) (*acpSession, []toolDef) {
+	st.mu.Lock()
+	defer st.mu.Unlock()
+	st.loadLocked()
+	bestIdx := -1
+	bestRank := 0
+	var bestAdded []toolDef
+	for i, e := range st.entries {
+		added, ok := e.matchesContinuation(fp, hasTools, tools, digests, hashes)
+		if !ok {
+			continue
+		}
+		if rank := len(e.msgHashes); bestIdx < 0 || rank > bestRank {
+			bestIdx = i
+			bestRank = rank
+			bestAdded = added
+		}
+	}
+	if bestIdx < 0 {
 		return nil, nil
 	}
-	added, _ := best.toolsCompatible(hasTools, tools, digests)
-	return best, added
+	best := st.entries[bestIdx]
+	st.entries = slices.Delete(st.entries, bestIdx, bestIdx+1)
+	st.saveLocked()
+	return best.clone(), bestAdded
 }
 
 func (st *acpSessionStore) findBestFork(fp [32]byte, hasTools bool, tools []toolDef, digests map[string][32]byte, hashes [][32]byte) (*acpSession, int, string, []toolDef) {
@@ -397,7 +416,7 @@ func (st *acpSessionStore) estimateCalibrated(fp [32]byte, pt preparedTurn, msgs
 	added, _ := best.toolsCompatible(pt.hasActiveTools, pt.tools, pt.toolDigests)
 	est := best.lastTotalTokens
 	if len(pt.msgHashes) > len(best.msgHashes) || len(added) > 0 {
-		dp, dm := buildDeltaPrompt(msgs[len(best.msgHashes):], pt.tag, added, pt.toolFooter)
+		dp, dm := buildDeltaPrompt(msgs, len(best.msgHashes), pt.tag, added, pt.toolFooter)
 		if dp != "" || len(dm) > 0 {
 			est += estimateTokens(dp, dm)
 		}
