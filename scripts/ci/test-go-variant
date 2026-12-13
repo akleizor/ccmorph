@@ -16,7 +16,7 @@ import sys
 import tempfile
 from concurrent.futures import ThreadPoolExecutor
 
-SHARDED_PKGS = ("util", "cli")
+SHARDED_PKGS = ("util", "cli", "agyadapter", "adapter")
 
 
 def _reset_signals() -> None:
@@ -144,7 +144,7 @@ def main() -> int:
             sys.stdout.write(out)
         return rc
 
-    active_pkgs = ("cli",) if mode in ("cli", "cli+other") else ("util",) if mode == "util+other" else SHARDED_PKGS
+    active_pkgs = ("cli",) if mode == "cli" else ("cli", "agyadapter") if mode == "cli+other" else ("util", "adapter") if mode == "util+other" else SHARDED_PKGS
     need_other = mode in ("all", "cli+other", "util+other")
     if mode in ("cli+other", "util+other"):
         other_idx, other_total = job_idx, job_total
@@ -234,7 +234,7 @@ def main() -> int:
                         ))
 
         rc = 0
-        workers = min(len(jobs), max(8, shards * len(active_pkgs) + (1 if need_other else 0)))
+        workers = min(len(jobs), 16)
         with ThreadPoolExecutor(max_workers=workers) as pool:
             futs = [(label, pool.submit(_run, cmd, cwd)) for label, cmd, cwd in jobs]
             for label, fut in futs:
