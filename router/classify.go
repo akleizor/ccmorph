@@ -9,15 +9,18 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
-	"regexp"
 	"slices"
 	"strings"
 	"time"
+	"unicode"
 
 	"github.com/akleizor/ccmorph/util/modelid"
 )
 
-const maxChars = 7000
+const (
+	maxChars     = 7000
+	judgeTimeout = 3 * time.Second
+)
 
 var kindCriteria = map[string]string{
 	"writing":    "Write, rewrite, summarize or translate text.",
@@ -37,7 +40,8 @@ var tierCriteria = map[string]string{
 }
 
 // Decider is an optional typed-decision endpoint: it takes {state, questions}
-// and answers {answers: {name: {choice|noul: ...}}}. Without one, keyword rules decide.
+// and answers {answers: {name: {choice|noul: ...}}}. Without one, tasks fall
+// back to the neutral default (code / mid) unless --kind/--tier are passed.
 type Decider struct {
 	URL    string `json:"url"`
 	Model  string `json:"model,omitempty"`
@@ -103,80 +107,7 @@ func clipped(s string) string {
 	return s[:maxChars/2] + "\n...\n" + s[len(s)-maxChars/2:]
 }
 
-type rule struct {
-	kind string
-	re   *regexp.Regexp
-}
-
-// kindRules holds the keyword fallback rules when no decider or classifier
-// answers. Gated capability kinds (search, x, image_gen) are intentionally
-// omitted: those kinds admit only their configured families in Options, so a
-// casual word like "latest", "research", or "create ... image" must never trap
-// ordinary coding or writing prompts behind a family allowlist. Use --kind or
-// a decider/classifier for gated kinds.
-var kindRules = []rule{
-	{"vision", regexp.MustCompile(`\b(screenshot|image|photo|picture|diagram|pdf|video)\b|截圖|圖片|相片|照片|圖表|影片`)},
-	{"design", regexp.MustCompile(`\b(design|figma|mockup|interface|layout|ui|ux)\b|介面|版面|排版|設計稿`)},
-	{"mechanical", regexp.MustCompile(`\b(rename|bulk|every file|all files|grep|list|format|move|copy|bump)\b|批量|全部檔案|所有文件|重新命名|格式化`)},
-	{"code", regexp.MustCompile(`\b(fix|implement|refactor|debug|audit|review|bug|test|function|class|endpoint|code|architecture)\b|修復|重構|除錯|測試|程式碼|代碼|架構`)},
-	{"writing", regexp.MustCompile(`\b(write|draft|rewrite|email|blog|readme|report|summari[sz]e|translate)\b|寫一篇|撰寫|改寫|翻譯|總結|摘要|報告|文章|短文`)},
-}
-
-var (
-	hardWords = regexp.MustCompile(`\b(architecture|concurrency|race|security|migration|distributed|optimization|prove|from scratch)\b|架構設計|併發|競態|安全審計|分散式|從零開始`)
-	easyWords = regexp.MustCompile(`\b(rename|typo|list|bump|format|one line|small|quick|simple|grep)\b|錯字|列出|一行|簡單|快速`)
-)
-
-// Heuristic is the keyword fallback when no decider answers.
-func Heuristic(prompt string) Task {
-	text := strings.ToLower(prompt)
-	t := Task{Kind: "code", Tier: "mid", Source: "heuristic"}
-	for _, r := range kindRules {
-		if r.re.MatchString(text) {
-			t.Kind = r.kind
-			break
-		}
-	}
-	if hardWords.MatchString(text) {
-		t.Tier = "top"
-	} else if easyWords.MatchString(text) {
-		t.Tier = "small"
-	}
-	return t
-}
-
-var (
-	hanRune    = regexp.MustCompile(`\p{Han}`)
-	latinRune  = regexp.MustCompile(`\p{Latin}`)
-	zhLanguage = regexp.MustCompile(`(?i)\b(chinese|cantonese|mandarin)\b|中文|粵語|廣東話|普通話`)
-	// The language a brief asks the text to come out in: "into English",
-	// "in Cantonese", "譯成英文".
-	targetLanguage = regexp.MustCompile(`(?i)\b(?:into|in)\s+(\p{L}+)|(?:成|做|為|为)\s*(中文|粵語|廣東話|普通話|英文|英語|日文|韓文|法文|德文)`)
-)
-
-// writtenLang is "zh" when the text to write is Chinese. A named output
-// language decides ("translate this Chinese article into English" is not);
-// otherwise a brief mostly in Han characters, or one that names Chinese.
-func writtenLang(prompt string) string {
-	for _, m := range targetLanguage.FindAllStringSubmatch(prompt, -1) {
-		lang := m[1] + m[2]
-		if zhLanguage.MatchString(lang) {
-			return "zh"
-		}
-		if hanRune.MatchString(lang) || latinRune.MatchString(lang) && languageWord.MatchString(lang) {
-			return ""
-		}
-	}
-	han := len(hanRune.FindAllStringIndex(prompt, -1))
-	if han > len(latinRune.FindAllStringIndex(prompt, -1)) || zhLanguage.MatchString(prompt) {
-		return "zh"
-	}
-	return ""
-}
-
-// languageWord tells a language after "in"/"into" from any other word there
-// ("in a friendly tone", "into three parts").
-var languageWord = regexp.MustCompile(`(?i)^(english|japanese|korean|french|german|spanish|italian|portuguese|russian|arabic|hindi|thai|vietnamese|indonesian|malay)$`)
+var defaultTask = Task{Kind: "code", Tier: "mid", Source: "default"}
 
 func classifyTask(prompt string, d *Decider, cls *ClassifierConfig, timeout time.Duration) (Task, string) {
 	if d.set() {
@@ -187,71 +118,40 @@ func classifyTask(prompt string, d *Decider, cls *ClassifierConfig, timeout time
 		if err == nil && slices.Contains(Kinds, a["kind"].Choice) && Efforts[a["tier"].Choice] != "" {
 			return Task{Kind: a["kind"].Choice, Tier: a["tier"].Choice, Source: "decider"}, ""
 		}
-		return Heuristic(prompt), "decider unavailable; used keyword rules"
+		return defaultTask, "decider unavailable; used default code/mid"
 	}
 	if cls.set() {
 		if t, err := classifyWithProfile(cls, prompt, timeout); err == nil {
 			return t, ""
 		}
-		return Heuristic(prompt), "classifier unavailable; used keyword rules"
+		return defaultTask, "classifier unavailable; used default code/mid"
 	}
-	return Heuristic(prompt), ""
+	return defaultTask, ""
 }
 
-var (
-	tokenSplit    = regexp.MustCompile(`[-_/.\s]+`)
-	knownFamilies = []string{"claude", "gpt", "gemini", "grok", "qwen", "deepseek", "glm", "kimi"}
-)
-
-func tokens(model string) []string {
-	return tokenSplit.Split(strings.ToLower(modelid.TrimWindowMarker(model)), -1)
-}
-
-// HeuristicLabel reads a served ID's model family from its name. It never
-// guesses a capability tier from name words: Day-0 ceilings come from config,
-// profile alias slots, or a judge, and unjudged models carry Tier == ""
-// (neutral prior, corrected by real ledger outcomes).
+// HeuristicLabel derives a served ID's structural family prefix from its name
+// without hardcoded brand tables, codenames, or tier guesses: Claude Code's
+// native tier aliases resolve to "claude", and every other model takes the
+// leading alphabetic prefix of its bare ID (e.g. Qwen/Qwen4-35B -> "qwen").
 func HeuristicLabel(model string) Label {
-	toks := tokens(model)
-	has := func(w ...string) bool {
-		for _, t := range toks {
-			if slices.Contains(w, t) {
-				return true
-			}
-		}
-		return false
+	name := modelid.TierWord(strings.TrimSpace(model))
+	if slices.Contains(modelid.TierWords, name) {
+		return Label{Family: "claude"}
 	}
-	for fam, aliases := range map[string][]string{
-		"claude": modelid.TierWords,
-		"gpt":    {"luna", "terra", "sol"},
-	} {
-		if has(aliases...) {
-			return Label{Family: fam}
-		}
+	if i := strings.LastIndex(name, "/"); i >= 0 {
+		name = name[i+1:]
 	}
-	family := ""
-	for _, f := range knownFamilies {
-		for _, t := range toks {
-			if strings.HasPrefix(t, f) {
-				family = f
-			}
-		}
-		if family != "" {
-			break
-		}
+	tok := name
+	if i := strings.IndexAny(name, "-_."); i >= 0 {
+		tok = name[:i]
 	}
-	if family == "gemini" && has("flash") {
-		family = "gemini-flash"
+	if i := strings.IndexFunc(tok, func(r rune) bool { return !unicode.IsLetter(r) }); i > 0 {
+		return Label{Family: tok[:i]}
 	}
-	if family == "" {
-		name := strings.ToLower(modelid.TrimWindowMarker(model))
-		name = name[strings.LastIndex(name, "/")+1:]
-		family = regexp.MustCompile(`[-_.]`).Split(name, 2)[0]
-		if family == "" {
-			family = "unknown"
-		}
+	if tok != "" {
+		return Label{Family: tok}
 	}
-	return Label{Family: family}
+	return Label{Family: "unknown"}
 }
 
 func labelCachePath(model string) string {
@@ -259,32 +159,62 @@ func labelCachePath(model string) string {
 	return filepath.Join(routerDir(), "labels", hex.EncodeToString(sum[:])+".json")
 }
 
+var (
+	visionCriteria = map[string]string{
+		"yes": "The model can inspect images, screenshots, PDFs or video.",
+		"no":  "Text-only or cannot inspect images.",
+	}
+	imageGenCriteria = map[string]string{
+		"yes": "An image-generation model (generates/edits images rather than general chat).",
+		"no":  "Not an image-generation-only model.",
+	}
+	failureCriteria = map[string]string{
+		"quota":   "Rate limit, quota, usage limit, credit or budget exhausted.",
+		"auth":    "Authentication or authorization failure (invalid key, unauthorized, forbidden, login required).",
+		"timeout": "Request timed out or deadline exceeded.",
+		"error":   "Any other failure.",
+	}
+)
+
 // labelModel labels an unseen served ID once via the decider or profile
-// classifier and caches only judged answers (with Source set). Legacy cache
-// entries without Source count as misses so they are re-judged once in place.
+// classifier (tier, vision, image_gen) and caches only judged answers (with
+// Source and Vision set). Legacy cache entries without Source or Vision count
+// as misses so they are re-judged once in place.
 // readOnly stops before both network calls and cache writes (#1212).
 func labelModel(model string, d *Decider, cls *ClassifierConfig, timeout time.Duration, readOnly bool) Label {
 	path := labelCachePath(model)
 	var hit Label
-	if readJSON(path, &hit) && hit.Family != "" && hit.Source != "" && Efforts[hit.Tier] != "" {
+	hasHit := readJSON(path, &hit) && hit.Family != "" && hit.Source != "" && Efforts[hit.Tier] != ""
+	if hasHit && hit.Vision != nil {
 		return hit
 	}
 	l := HeuristicLabel(model)
+	if hasHit {
+		l = hit
+	}
 	if readOnly || timeout <= 0 {
 		return l
 	}
 	switch {
 	case d.set():
-		criteria := map[string]string{l.Family: l.Family}
-		for _, f := range append(knownFamilies, "gemini-flash") {
-			criteria[f] = f
-		}
 		a, err := d.ask(map[string]any{"model": model}, map[string]any{
-			"family": choice("Which model family does this served ID belong to?", criteria),
-			"tier":   choice("Which is the hardest task tier this model does reliably?", tierCriteria),
+			"tier":      choice("Which is the hardest task tier this model does reliably?", tierCriteria),
+			"vision":    choice("Can this model inspect images, screenshots, PDFs or video?", visionCriteria),
+			"image_gen": choice("Is this an image-generation model rather than a general text/chat model?", imageGenCriteria),
 		}, timeout)
-		if err == nil && criteria[a["family"].Choice] != "" && Efforts[a["tier"].Choice] != "" {
-			l = Label{Family: a["family"].Choice, Tier: a["tier"].Choice, Source: "decider"}
+		if err == nil && Efforts[a["tier"].Choice] != "" {
+			var vis *bool
+			if vc := a["vision"].Choice; vc == "yes" || vc == "no" {
+				v := vc == "yes"
+				vis = &v
+			}
+			l = Label{
+				Family:   l.Family,
+				Tier:     a["tier"].Choice,
+				Source:   "decider",
+				Vision:   vis,
+				ImageGen: a["image_gen"].Choice == "yes",
+			}
 			_ = writeJSON(path, l)
 		}
 	case cls.set():
@@ -295,6 +225,25 @@ func labelModel(model string, d *Decider, cls *ClassifierConfig, timeout time.Du
 		}
 	}
 	return l
+}
+
+// judgeFailure asks the configured decider or classifier to classify a failed
+// run's error text when no HTTP status code or transport signal already did.
+func judgeFailure(d *Decider, cls *ClassifierConfig, text string, timeout time.Duration) string {
+	switch {
+	case d.set():
+		a, err := d.ask(map[string]any{"error": clipped(text)}, map[string]any{
+			"kind": choice("What kind of failure caused this failed LLM run?", failureCriteria),
+		}, timeout)
+		if err == nil && failureCriteria[a["kind"].Choice] != "" {
+			return a["kind"].Choice
+		}
+	case cls.set():
+		if kind, err := classifyFailureWithProfile(cls, text, timeout); err == nil {
+			return kind
+		}
+	}
+	return ""
 }
 
 // verdicts are the three things a finished answer can be. A format problem is
@@ -311,7 +260,7 @@ var verdicts = map[string]string{
 func checkResult(d *Decider, brief, result string) string {
 	a, err := d.ask(map[string]any{"brief": clipped(brief), "result": clipped(result)}, map[string]any{
 		"verdict": choice("Did the result do the brief?", verdicts),
-	}, 3*time.Second)
+	}, judgeTimeout)
 	if err != nil || verdicts[a["verdict"].Choice] == "" {
 		return ""
 	}

@@ -82,6 +82,7 @@ func classifierTargetFromFields(profileName, modelOverride string, f map[string]
 	if model == "" {
 		for _, cand := range []string{
 			f["env."+modelid.TierEnvKey("haiku")],
+			f["env.ANTHROPIC_SMALL_FAST_MODEL"],
 			f["model"],
 		} {
 			if m := modelid.TrimWindowMarker(strings.TrimSpace(cand)); m != "" {
@@ -91,11 +92,7 @@ func classifierTargetFromFields(profileName, modelOverride string, f map[string]
 		}
 	}
 	if model == "" {
-		if base == defaultAnthropicBase {
-			model = "claude-haiku-4-5"
-		} else {
-			return classifierTarget{}, fmt.Errorf("classifier profile %q has no model configured; set --classifier %s:<model>", profileName, profileName)
-		}
+		return classifierTarget{}, fmt.Errorf("classifier profile %q has no model configured; set --classifier %s:<model>", profileName, profileName)
 	}
 	return classifierTarget{
 		url:        messagesURL(base),
@@ -211,9 +208,14 @@ const taskClassifierSystem = `Classify the task into JSON with two keys: "kind" 
 Kinds: writing (write/rewrite/summarize/translate text), search (find live web info), x (posts on X/Twitter), mechanical (read files, rename, format, routine bulk edits), code (implement/debug/review/reason about code), design (product/UI/UX/visual design), image_gen (generate/edit images), vision (inspect images/screenshots/PDFs/video).
 Tiers: small (routine/bounded), mid (everyday reasoning/implementation), top (hard/ambiguous/high-stakes architecture/security/concurrency).`
 
-const labelClassifierSystem = `Classify the served LLM model ID into JSON with two keys: "family" and "tier". Reply with JSON only, no explanation.
-Families: claude, gpt, gemini, gemini-flash, grok, qwen, deepseek, glm, kimi, or the lowercase vendor/family name.
-Tiers (hardest task tier this model handles reliably): small (routine, bounded work), mid (everyday reasoning and implementation), top (hard, ambiguous or high-stakes work).`
+const labelClassifierSystem = `Classify the served LLM model ID into JSON with four keys: "family", "tier", "vision" (boolean), and "image_gen" (boolean). Reply with JSON only, no explanation.
+family: lowercase model vendor/family name.
+tier (hardest task tier this model handles reliably): small (routine, bounded work), mid (everyday reasoning and implementation), top (hard, ambiguous or high-stakes work).
+vision: true if the model can inspect images, screenshots, PDFs or video; false if text-only.
+image_gen: true if this is an image-generation model rather than a general text/chat model; false otherwise.`
+
+const failureClassifierSystem = `Classify the failed LLM run's error text into JSON with one key: "kind". Reply with JSON only, no explanation.
+kind: quota (rate limit, usage/credit/quota/budget exhausted), auth (invalid/missing key, unauthorized, forbidden, login required), timeout (request timed out or deadline exceeded), error (any other failure).`
 
 func normChoice(s string) string { return strings.ToLower(strings.TrimSpace(s)) }
 
@@ -234,8 +236,10 @@ func classifyWithProfile(cfg *ClassifierConfig, prompt string, timeout time.Dura
 
 func labelWithProfile(cfg *ClassifierConfig, model string, timeout time.Duration) (Label, error) {
 	var out struct {
-		Family string `json:"family"`
-		Tier   string `json:"tier"`
+		Family   string `json:"family"`
+		Tier     string `json:"tier"`
+		Vision   *bool  `json:"vision"`
+		ImageGen bool   `json:"image_gen"`
 	}
 	if err := cfg.askJSON(labelClassifierSystem, "Model ID: "+model, timeout, &out); err != nil {
 		return Label{}, err
@@ -244,5 +248,19 @@ func labelWithProfile(cfg *ClassifierConfig, model string, timeout time.Duration
 	if family == "" || Efforts[tier] == "" {
 		return Label{}, errors.New("classifier returned invalid model label")
 	}
-	return Label{Family: family, Tier: tier}, nil
+	return Label{Family: family, Tier: tier, Vision: out.Vision, ImageGen: out.ImageGen}, nil
+}
+
+func classifyFailureWithProfile(cfg *ClassifierConfig, text string, timeout time.Duration) (string, error) {
+	var out struct {
+		Kind string `json:"kind"`
+	}
+	if err := cfg.askJSON(failureClassifierSystem, clipped(text), timeout, &out); err != nil {
+		return "", err
+	}
+	kind := normChoice(out.Kind)
+	if failureCriteria[kind] == "" {
+		return "", errors.New("classifier returned unknown failure kind")
+	}
+	return kind, nil
 }

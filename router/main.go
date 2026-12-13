@@ -48,8 +48,9 @@ runs, no route is reserved, and report counts nothing for the preview.
   --family F    restrict the shortlist to models of family F; when none
                 qualifies dispatch fails naming F, --dry-run exits 3; refused
                 when --profile and --model are both named
-  --no-decider  never ask the decider: kind and tier come from the keyword
-                rules, an unlabeled model is labeled by its name, and the
+  --no-decider  never ask the decider or classifier: kind and tier default to
+                code/mid unless given, unlabeled models take their structural
+                family prefix with a neutral prior, and the
                 finished answer is not scored (the caller judges it)
   --refresh     read quota live now instead of the stored snapshot, which is
                 served up to 5 minutes old; a named --profile and --model too

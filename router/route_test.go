@@ -4,6 +4,8 @@ import (
 	"encoding/json"
 	"fmt"
 	"math"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"slices"
@@ -292,7 +294,7 @@ func TestOptionsHonorsExplicitEffortAndOrderBeatsNewer(t *testing.T) {
 	}
 }
 
-func TestUncoveredModelIsQuotaUnknownAndHeuristicSkipsGatedKinds(t *testing.T) {
+func TestUncoveredModelIsQuotaUnknownAndDefaultFallbackSkipsGatedKinds(t *testing.T) {
 	now := 1000.0
 	labels := func(_, m string) (Label, bool) { return HeuristicLabel(m), true }
 	// Only opus has a covering window; sonnet has none and must be QuotaUnknown.
@@ -300,7 +302,7 @@ func TestUncoveredModelIsQuotaUnknownAndHeuristicSkipsGatedKinds(t *testing.T) {
 		Name: "sub", Class: "subscription", Models: []string{"sonnet"}, Enabled: true,
 		Windows: []Window{{Name: "7d_opus", Used: 0.5, ResetsAt: now + 3600, Length: 7 * 86400, Models: []string{"opus"}}},
 	}}
-	opts, _, err := Options(Task{Kind: "code", Tier: "mid"}, ps, labels, defaultKinds, now, Pin{})
+	opts, _, err := Options(Task{Kind: "code", Tier: "mid"}, ps, labels, nil, now, Pin{})
 	if err != nil || len(opts) != 1 {
 		t.Fatalf("Options = %+v, err=%v; want 1 option", opts, err)
 	}
@@ -308,62 +310,72 @@ func TestUncoveredModelIsQuotaUnknownAndHeuristicSkipsGatedKinds(t *testing.T) {
 		t.Fatalf("sonnet with no covering window must have QuotaUnknown=true: %+v", opts[0])
 	}
 
+	// Without a decider or classifier, classifyTask falls back to neutral code/mid
+	// instead of guessing via keyword tables.
 	for _, prompt := range []string{
 		"check the latest Go API for this bug",
-		"research the concurrency design of our queue",
-		"create an image upload component in React",
-		"parse twitter handles in the parser",
+		"Rename every file in the folder",
+		"Fix the race in the scheduler",
+		"寫一篇關於緩存設計嘅短文",
 	} {
-		got := Heuristic(prompt)
-		if got.Kind == "search" || got.Kind == "x" || got.Kind == "image_gen" {
-			t.Errorf("Heuristic(%q) returned gated kind %q", prompt, got.Kind)
+		got, note := classifyTask(prompt, nil, nil, 0)
+		if got.Kind != "code" || got.Tier != "mid" || got.Source != "default" || note != "" {
+			t.Errorf("classifyTask(%q) = %+v note=%q, want code/mid/default", prompt, got, note)
 		}
 	}
 }
 
-func TestHeuristicLabelReadsFamilyWithoutGuessingTier(t *testing.T) {
+func TestHeuristicLabelDerivesFamilyStructurallyWithoutTables(t *testing.T) {
 	for model, wantFamily := range map[string]string{
-		"haiku":                  "claude",
-		"claude-opus-5[1m]":      "claude",
-		"gpt-6.1-terra":          "gpt",
-		"gemini-3.5-flash-lite":  "gemini-flash",
-		"deepseek-reasoner":      "deepseek",
-		"Qwen3.8-Flash-Next-FP8": "qwen",
+		"haiku":                      "claude",
+		"claude-opus-5[1m]":          "claude",
+		"gpt-6.1-terra":              "gpt",
+		"gemini-3.5-flash-lite":      "gemini",
+		"deepseek-ai/DeepSeek-V4":    "deepseek",
+		"Qwen/Qwen3.8-Flash-Next-FP8": "qwen",
+		"qwen4-max":                  "qwen",
+		"ernie-5.0":                  "ernie",
 	} {
 		if got := HeuristicLabel(model); got.Family != wantFamily || got.Tier != "" {
 			t.Errorf("%s: got %+v, want {Family:%s Tier:\"\"}", model, got, wantFamily)
 		}
 	}
-	if got := Heuristic("Rename every file in the folder"); got.Kind != "mechanical" || got.Tier != "small" {
-		t.Errorf("rename: %+v", got)
-	}
-	if got := Heuristic("Fix the race in the scheduler"); got.Kind != "code" || got.Tier != "top" {
-		t.Errorf("race: %+v", got)
-	}
 }
 
-func TestHardFailureTellsAnAccountRefusalFromAnAnswer(t *testing.T) {
+func TestHardFailureProtocolAndJudgeFallback(t *testing.T) {
 	// Claude Code prints this startup warning on every run, so it rides along
 	// with any failure's stderr; its word "auth" is routine, not a refusal.
 	connector := "claude.ai connectors are disabled because ANTHROPIC_API_KEY or another auth source is set and takes precedence over your claude.ai login"
 	for text, want := range map[string]string{
 		"API Error: 429 rate limit exceeded": "quota",
 		"Error: 401 unauthorized":            "auth",
+		"Error: 403 forbidden":               "auth",
 		"":                                   "empty",
 		"The quota module has a bug at line 3; fixed.": "",
 		"API Error: 500 Post \"https://gw.example:18443/v1/messages?beta=true\": net/http: TLS handshake timeout\n" + connector: "timeout",
 		"API Error: 500 Bad Gateway\n" + connector:  "",
 		"API Error: 401 Unauthorized\n" + connector: "auth",
-		"Error: authentication failed":              "auth",
-		"Error: auth failed":                        "auth",
-		"Error: auth required":                      "auth",
 	} {
 		if got := hardFailure(text, false, ""); got != want {
 			t.Errorf("%q: got %q, want %q", text, got, want)
 		}
 	}
 	if got := hardFailure(connector, true, ""); got != "" {
-		t.Errorf("a failed run whose only stderr is the routine connector warning: got %q, want the generic kind", got)
+		t.Errorf("a failed run whose only stderr is the routine connector warning: got %q, want empty", got)
+	}
+	// Unstructured error without an HTTP status code delegates to the judge when configured.
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("content-type", "application/json")
+		_, _ = w.Write([]byte(`{"answers":{"kind":{"choice":"quota"}}}`))
+	}))
+	t.Cleanup(srv.Close)
+	got := classifyFailure(Config{Decider: &Decider{URL: srv.URL}}, "credit balance is too low", true, "")
+	if got != "quota" {
+		t.Fatalf("judge failure classification = %q, want quota", got)
+	}
+	// Without a judge, an unstructured failure falls back to generic "error".
+	if got := classifyFailure(Config{}, "credit balance is too low", true, ""); got != "error" {
+		t.Fatalf("offline unstructured failure = %q, want error", got)
 	}
 }
 
@@ -421,7 +433,7 @@ func TestANamedProfileAndModelRunAsNamedPastEveryRoutingFilter(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(root, "boss.conf"), []byte("type=sub\n"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	c := Config{Enabled: true, AdvisorOnly: []string{"fable"}, Kinds: defaultKinds,
+	c := Config{Enabled: true, AdvisorOnly: []string{"fable"},
 		Profiles: map[string]ProfileConfig{"boss": {Disabled: true}}}
 	d, err := Decide(c, Request{Prompt: "review", Kind: "design", Tier: "top", Profile: "boss", Model: "claude-fable-5-2"})
 	if err != nil || d.Pick == nil || d.Pick.Profile != "boss" || d.Pick.Model != "claude-fable-5-2" {
@@ -432,7 +444,7 @@ func TestANamedProfileAndModelRunAsNamedPastEveryRoutingFilter(t *testing.T) {
 	}
 }
 
-func TestConfigKindsOverrideOnlyTheKindsTheyName(t *testing.T) {
+func TestConfigLoadsOnlyDeclaredKindsAndTierCapWithoutHardcodedDefaults(t *testing.T) {
 	t.Setenv("CCMORPH_STATE_DIR", t.TempDir())
 	if err := os.WriteFile(ConfigPath(), []byte(`{"kinds":{"writing":["gpt"]}}`), 0o600); err != nil {
 		t.Fatal(err)
@@ -441,59 +453,20 @@ func TestConfigKindsOverrideOnlyTheKindsTheyName(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !slices.Equal(c.Kinds["writing"], []string{"gpt"}) || !slices.Equal(c.Kinds["mechanical"], defaultKinds["mechanical"]) {
-		t.Fatalf("kinds %v", c.Kinds)
+	if !slices.Equal(c.Kinds["writing"], []string{"gpt"}) || len(c.Kinds) != 1 {
+		t.Fatalf("unexpected hardcoded kinds merged in: %v", c.Kinds)
 	}
-	// A kinds map that leaves image_gen out kept image generation off before
-	// the merge, and still does: no config edit starts billing images.
-	if _, on := c.Kinds["image_gen"]; on {
-		t.Fatalf("image_gen turned on by the merge: %v", c.Kinds)
+	if len(c.TierCap) != 0 {
+		t.Fatalf("unexpected hardcoded tier_cap default: %v", c.TierCap)
 	}
 }
 
 func TestMechanicalTopKeepsAProfileWithoutItsFamilies(t *testing.T) {
 	labels := func(_, m string) (Label, bool) { return HeuristicLabel(m), true }
 	ps := []Profile{{Name: "paid", Class: "api", Models: []string{"claude-opus-5"}, Enabled: true}}
-	opts, dropped, err := Options(Task{Kind: "mechanical", Tier: "top"}, ps, labels, defaultKinds, 0, Pin{})
+	opts, dropped, err := Options(Task{Kind: "mechanical", Tier: "top"}, ps, labels, map[string][]string{"mechanical": {"qwen", "deepseek"}}, 0, Pin{})
 	if err != nil || len(opts) != 1 {
 		t.Fatalf("options %v, dropped %v, err %v: a top pick must not need a qwen or deepseek model", opts, dropped, err)
-	}
-}
-
-func TestChineseWritingPrefersDeepseekOnAFreeProfile(t *testing.T) {
-	for brief, want := range map[string]string{
-		"寫一篇關於定投嘅文章":                                        "zh",
-		"Write a blog post in Cantonese about DCA":          "zh",
-		"Translate this README into Chinese":                "zh",
-		"Write a blog post about DCA":                       "",
-		"Translate this Chinese article into English":       "",
-		"將呢篇文章翻譯成英文":                                        "",
-		"Write it in a friendly tone for Chinese investors": "zh",
-	} {
-		if got := writtenLang(brief); got != want {
-			t.Errorf("writtenLang(%q) = %q, want %q", brief, got, want)
-		}
-	}
-	// One free gateway serving both families: only the brief's language moves
-	// the pick. Kind and tier are given, the path a dispatch retry also takes.
-	root, state := t.TempDir(), t.TempDir()
-	t.Setenv("CCMORPH_STATE_DIR", root)
-	t.Setenv("XDG_STATE_HOME", state)
-	conf := "type=apikey\nbase_url=http://127.0.0.1:9\nmodel=gemini-4\nenv.ANTHROPIC_DEFAULT_SONNET_MODEL=deepseek-v5\n"
-	if err := os.WriteFile(filepath.Join(root, "gw.conf"), []byte(conf), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	c, _ := LoadConfig()
-	c.Profiles = map[string]ProfileConfig{"gw": {Class: "free"}}
-	for brief, want := range map[string]string{
-		"寫一篇關於定投嘅短文":                                     "deepseek-v5",
-		"Write a short post about dollar-cost averaging": "gemini-4",
-		"Translate this Chinese article into English":    "gemini-4",
-	} {
-		d, err := Decide(c, Request{Prompt: brief, Kind: "writing", Tier: "mid", NoDecider: true})
-		if err != nil || d.Pick == nil || d.Pick.Model != want {
-			t.Errorf("%q: pick %+v err %v, want %s", brief, d.Pick, err, want)
-		}
 	}
 }
 
@@ -628,7 +601,7 @@ func TestPoolSpentDisqualifiesWholeProfileWindow(t *testing.T) {
 			Windows: []Window{{Name: "5h", Used: 1.0, ResetsAt: now + 3600, Length: 18000}}},
 		{Name: "healthy", Class: "api", Models: []string{"claude-sonnet-5"}, Enabled: true},
 	}
-	opts, dropped, err := Options(Task{Kind: "code", Tier: "mid"}, ps, labels, defaultKinds, now, Pin{})
+	opts, dropped, err := Options(Task{Kind: "code", Tier: "mid"}, ps, labels, nil, now, Pin{})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -640,7 +613,7 @@ func TestPoolSpentDisqualifiesWholeProfileWindow(t *testing.T) {
 	}
 	// An expired window no longer disqualifies.
 	ps[0].Windows[0].ResetsAt = now - 10
-	opts, _, err = Options(Task{Kind: "code", Tier: "mid"}, ps, labels, defaultKinds, now, Pin{})
+	opts, _, err = Options(Task{Kind: "code", Tier: "mid"}, ps, labels, nil, now, Pin{})
 	if err != nil || len(opts) != 2 {
 		t.Fatalf("expired window wrongly disqualified: opts=%+v err=%v", opts, err)
 	}
@@ -656,7 +629,7 @@ func TestWarmCacheIsPreferredOnFreeAndSubscriptionClasses(t *testing.T) {
 		if got := Choose(opts, nil); got[0].Profile != "home" {
 			t.Fatalf("unscored %s: cold route beat warm route: %+v", class, got)
 		}
-		scoreOptions(Config{Kinds: defaultKinds}, opts, task, loadBanditStats(nil))
+		scoreOptions(Config{}, opts, task, loadBanditStats(nil))
 		if got := Choose(opts, nil); got[0].Profile != "home" {
 			t.Fatalf("scored %s: cold route beat warm route: %+v", class, got)
 		}
@@ -702,7 +675,7 @@ func TestOptionsDedupeByModelLineAndMatchBakedEffortVariant(t *testing.T) {
 	// Sibling lines in one family (gemini-4-neon and gemini-4-carbon) both survive,
 	// versioned releases collapse (claude-opus-5-5 drops 4 and 5), and effort variants
 	// select the exact match for Efforts[task.Tier] rather than ASCII newer().
-	opts, _, err := Options(Task{Kind: "writing", Tier: "top"}, ps, labels, defaultKinds, 0, Pin{})
+	opts, _, err := Options(Task{Kind: "writing", Tier: "top"}, ps, labels, nil, 0, Pin{})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -719,7 +692,7 @@ func TestOptionsDedupeByModelLineAndMatchBakedEffortVariant(t *testing.T) {
 		t.Fatalf("top options kept wrong variant or older release: %v", models)
 	}
 	// Explicit --effort xhigh selects the -xhigh variant over -high.
-	optsX, _, err := Options(Task{Kind: "writing", Tier: "top"}, ps, labels, defaultKinds, 0, Pin{Effort: "xhigh"})
+	optsX, _, err := Options(Task{Kind: "writing", Tier: "top"}, ps, labels, nil, 0, Pin{Effort: "xhigh"})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -731,42 +704,49 @@ func TestOptionsDedupeByModelLineAndMatchBakedEffortVariant(t *testing.T) {
 		t.Fatalf("explicit effort xhigh options = %v, want gemini-4-neon-xhigh", modelsX)
 	}
 
-	// Image-generation-only models are dropped from non-image_gen tasks and kept for image_gen.
-	psImg := []Profile{{Name: "codex", Class: "subscription", Enabled: true, Models: []string{"gpt-6.2-sol", "gpt-image-2.6"}}}
-	codeOpts, codeDropped, err := Options(Task{Kind: "code", Tier: "top"}, psImg, labels, defaultKinds, 0, Pin{})
+	// Capabilities (vision and image_gen) are driven purely by Label fields
+	// (from config or judge), never hardcoded family lists or name regexes.
+	noVis := false
+	yesVis := true
+	capLabels := func(_, m string) (Label, bool) {
+		l := HeuristicLabel(m)
+		switch m {
+		case "gpt-image-2.6", "gemini-imagen-4":
+			l.ImageGen = true
+		case "text-only-v1":
+			l.Vision = &noVis
+		case "ernie-5.0":
+			l.Vision = &yesVis
+		}
+		return l, true
+	}
+	psImg := []Profile{{Name: "codex", Class: "subscription", Enabled: true, Models: []string{"gpt-6.2-sol", "gpt-image-2.6", "gemini-imagen-4"}}}
+	codeOpts, codeDropped, err := Options(Task{Kind: "code", Tier: "top"}, psImg, capLabels, nil, 0, Pin{})
 	if err != nil {
 		t.Fatal(err)
 	}
 	if len(codeOpts) != 1 || codeOpts[0].Model != "gpt-6.2-sol" {
 		t.Fatalf("code/top kept image-only model: opts=%+v dropped=%v", codeOpts, codeDropped)
 	}
-	imgOpts, _, err := Options(Task{Kind: "image_gen", Tier: "top"}, psImg, labels, defaultKinds, 0, Pin{})
+	imgOpts, _, err := Options(Task{Kind: "image_gen", Tier: "top"}, psImg, capLabels, nil, 0, Pin{})
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(imgOpts) != 1 || imgOpts[0].Model != "gpt-image-2.6" {
-		t.Fatalf("image_gen/top dropped image model: opts=%+v", imgOpts)
+	if len(imgOpts) != 2 {
+		t.Fatalf("image_gen/top should admit both Label.ImageGen models regardless of family: opts=%+v", imgOpts)
 	}
-	// Explicit Label.ImageGen keeps the model regardless of kinds["image_gen"],
-	// while an unlabelled name-matched model still respects image_gen opt-out.
-	customLabels := func(_, m string) (Label, bool) {
-		l := HeuristicLabel(m)
-		if m == "gemini-imagen-4" {
-			l.ImageGen = true
-		}
-		return l, true
-	}
-	psCap := []Profile{{Name: "gw", Class: "free", Enabled: true, Models: []string{"gemini-imagen-4", "gpt-image-2.6"}}}
-	capOpts, _, err := Options(Task{Kind: "image_gen", Tier: "top"}, psCap, customLabels, map[string][]string{}, 0, Pin{})
+	// Vision drops explicit Vision=false and keeps Vision=true (any family) or unjudged nil.
+	psVis := []Profile{{Name: "gw", Class: "free", Enabled: true, Models: []string{"text-only-v1", "ernie-5.0", "unjudged-v2"}}}
+	visOpts, visDropped, err := Options(Task{Kind: "vision", Tier: "top"}, psVis, capLabels, nil, 0, Pin{})
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(capOpts) != 1 || capOpts[0].Model != "gemini-imagen-4" {
-		t.Fatalf("explicit Label.ImageGen blocked by empty kinds: opts=%+v", capOpts)
+	if len(visOpts) != 2 || !strings.Contains(strings.Join(visDropped, "\n"), "text-only-v1: cannot read images") {
+		t.Fatalf("vision filtering mismatch: opts=%+v dropped=%v", visOpts, visDropped)
 	}
 	// Kind "x" no longer hardcodes grok when kinds["x"] is unconfigured.
 	psX := []Profile{{Name: "gw", Class: "free", Enabled: true, Models: []string{"grok-4"}}}
-	xOpts, _, err := Options(Task{Kind: "x", Tier: "mid"}, psX, labels, map[string][]string{}, 0, Pin{})
+	xOpts, _, err := Options(Task{Kind: "x", Tier: "mid"}, psX, labels, nil, 0, Pin{})
 	if err != nil {
 		t.Fatal(err)
 	}

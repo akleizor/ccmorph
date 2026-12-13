@@ -2230,8 +2230,9 @@ are slimmed for the phone, and rerouted bodies are made portable. On first start
 edge adopts the CA the mitmproxy it replaced kept, so running sessions keep trusting it.
 One route, in order:
 
-1. Kind and tier: the caller's, else the optional decider endpoint's typed
-   answer, else keyword rules. `tier_cap` stops writing at mid.
+1. Kind and tier: the caller's, else the configured decider or profile
+   classifier's answer, else the neutral default (`code` / `mid`). Optional
+   `tier_cap` in `router.json` caps configured kinds.
 2. Profiles: every ccmorph profile; reserved, disabled and unavailable ones drop.
    Class comes from the profile (Claude, Codex and Google AI plans are
    subscriptions; a `monthly_budget_usd` is a budget; other keys are API) unless

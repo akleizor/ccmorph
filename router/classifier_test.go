@@ -34,7 +34,7 @@ func TestProfileClassifierClassifiesTaskAndLabelsUnknownModel(t *testing.T) {
 		gotModel = body.Model
 		reply := `{"kind":"design","tier":"top"}`
 		if len(body.Messages) > 0 && strings.HasPrefix(body.Messages[0].Content, "Model ID:") {
-			reply = "```json\n{\"family\":\"deepseek\",\"tier\":\"mid\"}\n```"
+			reply = "```json\n{\"family\":\"deepseek\",\"tier\":\"mid\",\"vision\":false,\"image_gen\":false}\n```"
 		}
 		_ = json.NewEncoder(w).Encode(map[string]any{
 			"content": []map[string]string{{"type": "text", "text": reply}},
@@ -58,12 +58,12 @@ func TestProfileClassifierClassifiesTaskAndLabelsUnknownModel(t *testing.T) {
 
 	// Unknown model labeling calls the profile classifier once, then serves from disk cache.
 	lbl1 := labelModel("opaque-custom-v9", nil, cls, 3*time.Second, false)
-	if lbl1.Family != "deepseek" || lbl1.Tier != "mid" {
-		t.Fatalf("labelModel = %+v, want deepseek/mid", lbl1)
+	if lbl1.Family != "deepseek" || lbl1.Tier != "mid" || lbl1.Vision == nil || *lbl1.Vision || lbl1.ImageGen {
+		t.Fatalf("labelModel = %+v, want deepseek/mid/vision=false/image_gen=false", lbl1)
 	}
 	before := calls
 	lbl2 := labelModel("opaque-custom-v9", nil, cls, 3*time.Second, false)
-	if lbl2 != lbl1 || calls != before {
+	if lbl2.Family != lbl1.Family || lbl2.Tier != lbl1.Tier || lbl2.Vision == nil || *lbl2.Vision != *lbl1.Vision || calls != before {
 		t.Fatalf("cached label called network again: before=%d after=%d lbl=%+v", before, calls, lbl2)
 	}
 }
@@ -94,23 +94,32 @@ func TestProfileClassifierRefusesRedirectsAndNeverLeaksKey(t *testing.T) {
 	if targetHit {
 		t.Fatal("classifier followed a 3xx redirect with an API key")
 	}
-	if task.Source != "heuristic" || note == "" {
-		t.Fatalf("expected heuristic fallback with note, got task=%+v note=%q", task, note)
+	if task.Source != "default" || task.Kind != "code" || task.Tier != "mid" || note == "" {
+		t.Fatalf("expected neutral default fallback with note, got task=%+v note=%q", task, note)
 	}
 	if strings.Contains(note, canary) {
 		t.Fatalf("classifier note leaked API key: %q", note)
 	}
 }
 
-func TestHeuristicHandlesChinesePrompts(t *testing.T) {
-	if got := Heuristic("寫一篇關於緩存設計嘅短文"); got.Kind != "writing" {
-		t.Fatalf("chinese writing: got %+v", got)
+func TestClassifierTargetRequiresConfiguredModelWithoutHardcodedDefault(t *testing.T) {
+	// Even on the default Anthropic base URL, a profile with no model configured
+	// must fail loudly instead of silently pinning an outdated hardcoded model ID.
+	_, err := classifierTargetFromFields("bare", "", map[string]string{
+		"type":    "apikey",
+		"api_key": "sk-test",
+	}, false)
+	if err == nil || !strings.Contains(err.Error(), "has no model configured") {
+		t.Fatalf("bare Anthropic profile error = %v, want missing model error", err)
 	}
-	if got := Heuristic("批量重新命名全部檔案"); got.Kind != "mechanical" {
-		t.Fatalf("chinese mechanical: got %+v", got)
-	}
-	if got := Heuristic("設計一個分散式併發架構設計"); got.Tier != "top" {
-		t.Fatalf("chinese hard task: got %+v", got)
+	// env.ANTHROPIC_SMALL_FAST_MODEL is honoured as a configured classifier model.
+	got, err := classifierTargetFromFields("bare", "", map[string]string{
+		"type":                           "apikey",
+		"api_key":                        "sk-test",
+		"env.ANTHROPIC_SMALL_FAST_MODEL": "my-fast-model[1m]",
+	}, false)
+	if err != nil || got.model != "my-fast-model" {
+		t.Fatalf("SMALL_FAST_MODEL target = %+v err=%v, want my-fast-model", got, err)
 	}
 }
 

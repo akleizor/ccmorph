@@ -92,7 +92,7 @@ func TestLabelerReadOnlyNeverAsksTheDeciderOrWritesTheCache(t *testing.T) {
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		hits++
 		w.Header().Set("content-type", "application/json")
-		_, _ = w.Write([]byte(`{"answers":{"family":{"choice":"gpt"},"tier":{"choice":"top"}}}`))
+		_, _ = w.Write([]byte(`{"answers":{"tier":{"choice":"top"},"vision":{"choice":"yes"},"image_gen":{"choice":"no"}}}`))
 	}))
 	t.Cleanup(srv.Close)
 	d := &Decider{URL: srv.URL}
@@ -114,16 +114,16 @@ func TestLabelerReadOnlyNeverAsksTheDeciderOrWritesTheCache(t *testing.T) {
 	// the decider answers a cache miss, and the answer is cached for status.
 	labels = labeler(Config{}, profiles, d, time.Now().Add(5*time.Second), false)
 	l, _ = labels("gw", "frobnicator")
-	if l.Family != "gpt" || l.Tier != "top" || hits != 1 {
-		t.Fatalf("routing labeler = %+v after %d decider calls; want the decider's gpt/top", l, hits)
+	if l.Family != "frobnicator" || l.Tier != "top" || l.Vision == nil || !*l.Vision || hits != 1 {
+		t.Fatalf("routing labeler = %+v after %d decider calls; want frobnicator/top/vision=true", l, hits)
 	}
 	if _, err := os.Stat(filepath.Join(routerDir(), "labels")); err != nil {
 		t.Fatalf("the routing labeler did not cache the decider's answer: %v", err)
 	}
 	// And a status preview reads that cache without a second call.
 	labels = labeler(Config{}, profiles, d, time.Time{}, true)
-	if l, _ = labels("gw", "frobnicator"); l.Family != "gpt" || l.Tier != "top" || hits != 1 {
-		t.Fatalf("read-only labeler = %+v after %d decider calls; want the cached gpt/top and no new call", l, hits)
+	if l, _ = labels("gw", "frobnicator"); l.Family != "frobnicator" || l.Tier != "top" || l.Vision == nil || !*l.Vision || hits != 1 {
+		t.Fatalf("read-only labeler = %+v after %d decider calls; want the cached frobnicator/top and no new call", l, hits)
 	}
 }
 
@@ -197,7 +197,7 @@ func TestMultiPoolProviderSplitsIntoIndependentRouterProfiles(t *testing.T) {
 	}
 	// Claude pool is 100% spent, Gemini pool is healthy: writing/mid picks agy:gemini
 	// while executing against the underlying conf profile "agy".
-	d, err := Decide(Config{Kinds: defaultKinds}, Request{Prompt: "draft release notes", Kind: "writing", Tier: "mid"})
+	d, err := Decide(Config{}, Request{Prompt: "draft release notes", Kind: "writing", Tier: "mid"})
 	if err != nil || d.Pick == nil {
 		t.Fatalf("Decide failed: pick=%+v err=%v", d.Pick, err)
 	}
@@ -205,7 +205,7 @@ func TestMultiPoolProviderSplitsIntoIndependentRouterProfiles(t *testing.T) {
 		t.Fatalf("pick = %+v, want profile=agy pool=agy:gemini model=gemini-4-hydrogen-medium", d.Pick)
 	}
 	// --profile agy:claude pins only Claude (which is spent), returning nil pick.
-	dClaude, err := Decide(Config{Kinds: defaultKinds}, Request{Prompt: "fix bug", Kind: "code", Tier: "mid", Profile: "agy:claude"})
+	dClaude, err := Decide(Config{}, Request{Prompt: "fix bug", Kind: "code", Tier: "mid", Profile: "agy:claude"})
 	if err != nil {
 		t.Fatalf("Decide(agy:claude): %v", err)
 	}
@@ -219,7 +219,7 @@ func TestMultiPoolBackoffAndConfigControlArePerPool(t *testing.T) {
 
 	// A quota refusal on agy:claude pauses ONLY agy:claude until Claude's reset;
 	// agy:gemini remains available.
-	c := Config{Kinds: defaultKinds}
+	c := Config{}
 	d := Decision{
 		Task: Task{Kind: "code", Tier: "mid", Source: "given"},
 		Pick: &Option{Profile: "agy", Pool: "agy:claude", Model: "claude-sonnet-5-5-medium", Family: "claude", Effort: "medium"},
@@ -536,7 +536,7 @@ func TestMultiPoolValidationReportAndBackoffWindows(t *testing.T) {
 	_, _ = Profiles(Config{}, false, true, nil)
 
 	// (1) Named pool + mismatched model is rejected by Decide.
-	if _, err := Decide(Config{Kinds: defaultKinds}, Request{
+	if _, err := Decide(Config{}, Request{
 		Prompt: "fix", Kind: "code", Tier: "mid", Profile: "agy:claude", Model: "gemini-4-carbon-high",
 	}); err == nil || !strings.Contains(err.Error(), "does not belong to pool") {
 		t.Fatalf("expected pool/model mismatch error, got %v", err)
@@ -591,7 +591,7 @@ func TestMultiPoolValidationReportAndBackoffWindows(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(routerDir(), "quota.json"), snap, 0o600); err != nil {
 		t.Fatal(err)
 	}
-	c := Config{Kinds: defaultKinds}
+	c := Config{}
 	dAuth := Decision{
 		Task: Task{Kind: "writing", Tier: "mid", Source: "given"},
 		Pick: &Option{Profile: "agy", Pool: "agy:gemini", Model: "gemini-4-hydrogen-medium", Family: "gemini", Effort: "medium"},
@@ -643,7 +643,7 @@ func TestLabelerPrecedenceCanonicalFallbackAndCacheHygiene(t *testing.T) {
 			return
 		}
 		w.Header().Set("content-type", "application/json")
-		_, _ = w.Write([]byte(`{"answers":{"family":{"choice":"deepseek"},"tier":{"choice":"mid"}}}`))
+		_, _ = w.Write([]byte(`{"answers":{"tier":{"choice":"mid"},"vision":{"choice":"yes"},"image_gen":{"choice":"no"}}}`))
 	}))
 	t.Cleanup(srv.Close)
 	d := &Decider{URL: srv.URL}
@@ -667,10 +667,10 @@ func TestLabelerPrecedenceCanonicalFallbackAndCacheHygiene(t *testing.T) {
 	if lAlias.Tier != "mid" || lAlias.Source != "alias" {
 		t.Fatalf("alias slot label = %+v, want mid/alias", lAlias)
 	}
-	// Priority 3: legacy sourceless cache entry is re-judged and replaced with Source="decider".
+	// Priority 3: legacy sourceless cache entry is re-judged and replaced with Source="decider" + Vision.
 	lLeg, _ := labels("gw", "m-legacy")
-	if lLeg.Family != "deepseek" || lLeg.Tier != "mid" || lLeg.Source != "decider" {
-		t.Fatalf("re-judged legacy label = %+v, want deepseek/mid/decider", lLeg)
+	if lLeg.Family != "m" || lLeg.Tier != "mid" || lLeg.Source != "decider" || lLeg.Vision == nil || !*lLeg.Vision || lLeg.ImageGen {
+		t.Fatalf("re-judged legacy label = %+v, want m/mid/decider/vision=true/image_gen=false", lLeg)
 	}
 	if !slices.Equal(judged, []string{"m-legacy"}) {
 		t.Fatalf("judge calls = %v, want only [m-legacy]", judged)

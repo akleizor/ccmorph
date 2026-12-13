@@ -319,13 +319,11 @@ func PostToolUse(in io.Reader, w io.Writer) {
 	}
 	text, status := resultText(resp["content"]), fmt.Sprint(resp["status"])
 	failed := ordjson.Truthy(resp["is_error"]) || ordjson.Truthy(resp["error"]) || ordjson.Truthy(ev.Error) || status == "failed" || status == "error"
-	hard := hardFailure(text+" "+fmt.Sprint(resp["error"]), failed, status)
-	if !failed {
-		hard = hardFailure(text, false, status)
+	errText := text
+	if failed {
+		errText = text + " " + fmt.Sprint(resp["error"])
 	}
-	if hard == "" && failed {
-		hard = "error" // Dispatch's status != 0 fallback: a failed run is never a real answer
-	}
+	hard := classifyFailure(c, errText, failed, status)
 	if hint := completeWithUsage(c, ev.ToolUseID, text, hard, responseUsage(resp)); hint != "" {
 		hookOut(w, map[string]any{"hookSpecificOutput": map[string]any{"hookEventName": "PostToolUse", "additionalContext": hint}})
 	}
@@ -358,10 +356,7 @@ func SubagentStop(in io.Reader, w io.Writer) {
 		id = ev.ToolUseID
 	}
 	failed := ordjson.Truthy(ev.Error) || ev.Status == "failed" || ev.Status == "error"
-	hard := hardFailure(text, failed, ev.Status)
-	if hard == "" && failed {
-		hard = "error"
-	}
+	hard := classifyFailure(c, text, failed, ev.Status)
 	// The agent's binding stays: Claude Code can resume a stopped agent under
 	// the same id, and its transcript holds the pick's reasoning blocks, which
 	// only the pick's endpoint accepts. The run dir goes with the run, and the
