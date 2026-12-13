@@ -21,22 +21,31 @@ removes the feature (see [Boundary](#boundary)).
 
 ## Install
 
-The add-on runs from a ccmorph clone, and only from one: neither of the other install
-routes puts it on disk — Homebrew installs no `addons` folder, and the one-line
-installer unpacks its download into a temporary directory it deletes afterwards. From
-either of those, clone first. This is the clone route of the main README's
-[Install](../../README.md#install) section, plus the add-on's own installer:
+Two install routes put this add-on on disk (the one-line installer unpacks its download
+into a temporary directory it deletes afterwards, so switch to Homebrew or a clone):
 
-```sh
-git clone https://github.com/akleizor/ccmorph && cd ccmorph
-make shim                          # build libexec/ccmorph-core (needs Go)
-./install.sh                       # ccmorph itself, from this clone
-addons/remote-control/install.sh   # the add-on: commands on PATH + supervisor LaunchAgent
-```
+- **Homebrew (v0.6.4+, recommended):** `brew install akleizor/tap/ccmorph` stages the
+  opt-in add-on under `libexec/addons/remote-control/` (nothing is linked into `bin/`
+  until you run its installer):
 
-`addons/remote-control/install.sh --uninstall` stops the supervisor and removes what
-the installer added. The commands are symlinked into `~/.local/bin` and run from this
-tree, so the clone must stay; `git pull` and `make shim` update the add-on with it.
+  ```sh
+  "$(brew --prefix ccmorph)/libexec/addons/remote-control/install.sh"
+  ```
+
+- **Source clone** (the clone route of the main README's
+  [Install](../../README.md#install) section, plus the add-on's own installer):
+
+  ```sh
+  git clone https://github.com/akleizor/ccmorph && cd ccmorph
+  make shim                          # build libexec/ccmorph-core (needs Go)
+  ./install.sh                       # ccmorph itself, from this clone
+  addons/remote-control/install.sh   # the add-on: commands on PATH + supervisor LaunchAgent
+  ```
+
+Run the same `install.sh --uninstall` to stop the supervisor and remove what the
+installer added. The commands are symlinked into `~/.local/bin` and run from their
+install tree (the stable Homebrew `opt` path survives `brew upgrade`; a clone must
+stay on disk, updated via `git pull` and `make shim`).
 
 ## First use
 

@@ -29,8 +29,12 @@ fi
 
 mkdir -p "$BIN"
 for cmd in ccmorph-rc ccmorph-rc-hosts; do
-  if [[ -e "$BIN/$cmd" && ! -L "$BIN/$cmd" ]] || [[ -L "$BIN/$cmd" && "$(readlink "$BIN/$cmd")" != "$HERE/$cmd" ]]; then
-    print -u2 "refusing: $BIN/$cmd exists and is not this add-on's link"
+  if [[ -e "$BIN/$cmd" && ! -L "$BIN/$cmd" ]]; then
+    print -u2 "refusing: $BIN/$cmd exists and is not a symlink"
+    exit 1
+  elif [[ -L "$BIN/$cmd" && "$(readlink "$BIN/$cmd")" != "$HERE/$cmd" ]]; then
+    cur="$(readlink "$BIN/$cmd")"
+    print -u2 "refusing: $BIN/$cmd points to $cur (not $HERE/$cmd); run ${cur:h}/install.sh --uninstall first"
     exit 1
   fi
   ln -sfn "$HERE/$cmd" "$BIN/$cmd"
