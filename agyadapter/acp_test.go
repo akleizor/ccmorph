@@ -488,7 +488,7 @@ done`
 	deadline = time.Now().Add(5 * time.Second)
 	for {
 		s.pool.mu.Lock()
-		claimed := s.pool.warming == nil
+		claimed := s.pool.warmWaiter
 		s.pool.mu.Unlock()
 		if claimed {
 			break
@@ -1310,8 +1310,9 @@ func TestACPNonStreamToolUseContinuationAndParallelToolResultAttribution(t *test
 	agy, logPath, _ := fullCapACPAgy(t, `
       if [ "$turn_n" = "1" ]; then
         tag="$TEST_TOOL_TAG"
-        # Emit two parallel tool calls with UNSORTED JSON keys (z before a) in non-streaming mode.
-        printf '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"sid","update":{"sessionUpdate":"agent_message_chunk","messageId":"m-tools","content":{"type":"text","text":"<%s>{\\"name\\":\\"Read\\",\\"arguments\\":{\\"z\\":1,\\"a\\":\\"foo\\"}}</%s><%s>{\\"name\\":\\"Grep\\",\\"arguments\\":{\\"pattern\\":\\"bar\\"}}</%s>"}}}}\n' "$tag" "$tag" "$tag" "$tag"
+        # Emit two parallel tool calls: Read uses "input" with UNSORTED JSON keys
+        # (z before a) and Grep uses OpenAI-style "arguments" fallback alias.
+        printf '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"sid","update":{"sessionUpdate":"agent_message_chunk","messageId":"m-tools","content":{"type":"text","text":"<%s>{\\"name\\":\\"Read\\",\\"input\\":{\\"z\\":1,\\"a\\":\\"foo\\"}}</%s><%s>{\\"name\\":\\"Grep\\",\\"arguments\\":{\\"pattern\\":\\"bar\\"}}</%s>"}}}}\n' "$tag" "$tag" "$tag" "$tag"
         printf '{"jsonrpc":"2.0","id":%s,"result":{"stopReason":"end_turn","usage":{"inputTokens":100,"outputTokens":20}}}\n' "$id"
         continue
       fi`)
@@ -1339,6 +1340,14 @@ func TestACPNonStreamToolUseContinuationAndParallelToolResultAttribution(t *test
 	}
 	if len(resp1.Content) != 2 {
 		t.Fatalf("expected 2 parallel tool_use blocks, got %+v", resp1.Content)
+	}
+	in1, _ := resp1.Content[0]["input"].(map[string]any)
+	in2, _ := resp1.Content[1]["input"].(map[string]any)
+	if in1["a"] != "foo" || in1["z"] != float64(1) {
+		t.Fatalf("Read tool_use input = %#v, want {a:foo z:1}", in1)
+	}
+	if in2["pattern"] != "bar" {
+		t.Fatalf("Grep arguments alias input = %#v, want {pattern:bar}", in2)
 	}
 	id1, _ := resp1.Content[0]["id"].(string)
 	id2, _ := resp1.Content[1]["id"].(string)
@@ -1480,5 +1489,297 @@ sleep 0.35`
 	pool.closeAll()
 	if elapsed := time.Since(start); elapsed >= 650*time.Millisecond {
 		t.Fatalf("closeAll took %v for 2x350ms workers, expected parallel close (<650ms)", elapsed)
+	}
+}
+
+func TestACPRestartResumesToolSessionWithPersistedToolTag(t *testing.T) {
+	// Turn 2 on Server 2 emits a tool call using Server 1's original XML tag
+	// (matching agy's persisted conversation history). Server 2 must reuse that
+	// persisted tool_tag across restart and parse it as tool_use.
+	agy, _, _ := fullCapACPAgy(t, `
+      if [ "$turn_n" = "2" ]; then
+        printf '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"sid","update":{"sessionUpdate":"agent_message_chunk","messageId":"m-2","content":{"type":"text","text":"<%s>{\\"name\\":\\"Read\\",\\"input\\":{\\"path\\":\\"a.go\\"}}</%s>"}}}}\n' "$S1_TAG" "$S1_TAG"
+        printf '{"jsonrpc":"2.0","id":%s,"result":{"stopReason":"end_turn","usage":{"inputTokens":20,"outputTokens":10}}}\n' "$id"
+        continue
+      fi`)
+	storePath := filepath.Join(t.TempDir(), "sessions.json")
+	toolsJSON := `[{"name":"Read","description":"Read file","input_schema":{"type":"object","properties":{"path":{"type":"string"}}}}]`
+
+	s1 := &Server{Agy: agy, WorkDir: t.TempDir(), SessionStorePath: storePath}
+	s1Tag := s1.toolTag()
+	t.Setenv("S1_TAG", s1Tag)
+	b1 := fmt.Sprintf(`{"model":"claude-opus-5-5","tools":%s,"messages":[{"role":"user","content":"start"}]}`, toolsJSON)
+	rec1 := httptest.NewRecorder()
+	s1.Handler().ServeHTTP(rec1, httptest.NewRequest(http.MethodPost, "/v1/messages", strings.NewReader(b1)))
+	if rec1.Code != http.StatusOK {
+		t.Fatalf("s1 turn 1 status=%d: %s", rec1.Code, rec1.Body.String())
+	}
+	s1.Close()
+
+	var pathBuf bytes.Buffer
+	s2 := &Server{Agy: agy, WorkDir: t.TempDir(), SessionStorePath: storePath, PathLog: &pathBuf}
+	t.Cleanup(s2.Close)
+	if s2.toolTag() == s1Tag {
+		t.Fatalf("expected distinct default toolTag on restarted Server")
+	}
+	b2 := fmt.Sprintf(`{"model":"claude-opus-5-5","tools":%s,"messages":[{"role":"user","content":"start"},{"role":"assistant","content":"reply-1"},{"role":"user","content":"read a.go"}]}`, toolsJSON)
+	rec2 := httptest.NewRecorder()
+	s2.Handler().ServeHTTP(rec2, httptest.NewRequest(http.MethodPost, "/v1/messages", strings.NewReader(b2)))
+	if rec2.Code != http.StatusOK {
+		t.Fatalf("s2 turn 2 status=%d: %s", rec2.Code, rec2.Body.String())
+	}
+	if got := strings.TrimSpace(pathBuf.String()); got != "agy-acp path=resume" {
+		t.Fatalf("restarted tool turn path = %q, want resume", got)
+	}
+	if !strings.Contains(rec2.Body.String(), `"stop_reason":"tool_use"`) || !strings.Contains(rec2.Body.String(), `"path":"a.go"`) {
+		t.Fatalf("restarted server failed to parse resumed tool call with persisted tag: %s", rec2.Body.String())
+	}
+
+	// Legacy persisted tool record with missing tool_tag must NOT resume (falls back to fresh).
+	raw, err := os.ReadFile(storePath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var recs []persistedSessionRecord
+	if err := json.Unmarshal(raw, &recs); err != nil || len(recs) == 0 {
+		t.Fatalf("decode persisted store: err=%v len=%d", err, len(recs))
+	}
+	recs[0].ToolTag = ""
+	stripped, _ := json.Marshal(recs)
+	if err := os.WriteFile(storePath, stripped, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	var legacyPaths bytes.Buffer
+	s3 := &Server{Agy: agy, WorkDir: t.TempDir(), SessionStorePath: storePath, PathLog: &legacyPaths}
+	t.Cleanup(s3.Close)
+	rec3 := httptest.NewRecorder()
+	s3.Handler().ServeHTTP(rec3, httptest.NewRequest(http.MethodPost, "/v1/messages", strings.NewReader(b2)))
+	if rec3.Code != http.StatusOK {
+		t.Fatalf("s3 legacy status=%d: %s", rec3.Code, rec3.Body.String())
+	}
+	if got := strings.TrimSpace(legacyPaths.String()); got != "agy-acp path=fresh" {
+		t.Fatalf("legacy tool record without tool_tag used %q, want fresh", got)
+	}
+}
+
+func TestACPCloseSessionHonorsContextCancellation(t *testing.T) {
+	// Fake ACP server that hangs indefinitely on session/close.
+	script := `while IFS= read -r line; do
+  id=$(printf '%s\n' "$line" | sed -n 's/.*"id":\([0-9][0-9]*\).*/\1/p')
+  case "$line" in
+    *'"method":"initialize"'*)
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"protocolVersion":1,"agentCapabilities":{"sessionCapabilities":{"close":{}}}}}\n' "$id"
+      ;;
+    *'"method":"session/close"'*)
+      sleep 30
+      ;;
+  esac
+done`
+	agy := fakeAgy(t, script)
+	w, err := startACPWorker(context.Background(), agy, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer w.close(true)
+
+	ctx, cancel := context.WithTimeout(context.Background(), 150*time.Millisecond)
+	defer cancel()
+	start := time.Now()
+	w.closeSession(ctx, "sid-stuck")
+	if elapsed := time.Since(start); elapsed >= 1500*time.Millisecond {
+		t.Fatalf("closeSession blocked for %v after ctx cancellation, want quick abort", elapsed)
+	}
+}
+
+func TestACPEffortRevertToDefaultStartsFresh(t *testing.T) {
+	agy, _, _ := fullCapACPAgy(t, "")
+	storePath := filepath.Join(t.TempDir(), "sessions.json")
+	var pathBuf bytes.Buffer
+	s := &Server{Agy: agy, WorkDir: t.TempDir(), SessionStorePath: storePath, PathLog: &pathBuf}
+	t.Cleanup(s.Close)
+
+	// Turn 1 sets explicit effort=none via thinking.type=disabled.
+	rec1 := httptest.NewRecorder()
+	s.Handler().ServeHTTP(rec1, httptest.NewRequest(http.MethodPost, "/v1/messages",
+		strings.NewReader(`{"model":"claude-opus-5-5","thinking":{"type":"disabled"},"messages":[{"role":"user","content":"U1"}]}`)))
+	if rec1.Code != http.StatusOK {
+		t.Fatalf("turn 1 status=%d: %s", rec1.Code, rec1.Body.String())
+	}
+	// Turn 2 reverts to default (unspecified effort=""): must NOT continue stuck on none.
+	b2 := `{"model":"claude-opus-5-5","messages":[{"role":"user","content":"U1"},{"role":"assistant","content":"reply-1"},{"role":"user","content":"U2"}]}`
+	rec2 := httptest.NewRecorder()
+	s.Handler().ServeHTTP(rec2, httptest.NewRequest(http.MethodPost, "/v1/messages", strings.NewReader(b2)))
+	if rec2.Code != http.StatusOK {
+		t.Fatalf("turn 2 status=%d: %s", rec2.Code, rec2.Body.String())
+	}
+	if got := strings.TrimSpace(pathBuf.String()); got != "agy-acp path=fresh\nagy-acp path=fresh" {
+		t.Fatalf("reverting effort none->default paths = %q, want fresh -> fresh", got)
+	}
+}
+
+func TestACPWarmingPoolWaiterCancelAndNoTripleSpawn(t *testing.T) {
+	dir := t.TempDir()
+	startsPath := filepath.Join(dir, "starts.log")
+	t.Setenv("WARM_STARTS", startsPath)
+	script := `printf '%s\n' "$$" >> "$WARM_STARTS"
+while IFS= read -r line; do
+  id=$(printf '%s\n' "$line" | sed -n 's/.*"id":\([0-9][0-9]*\).*/\1/p')
+  case "$line" in
+    *'"method":"initialize"'*)
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"protocolVersion":1}}\n' "$id"
+      ;;
+    *'"method":"session/new"'*)
+      sleep 0.35
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"sessionId":"sid-%s"}}\n' "$id" "$$"
+      ;;
+  esac
+done`
+	agy := fakeAgy(t, script)
+
+	// 1. Waiter cancels during prewarm -> next acquire must still claim the booting worker (1 total start).
+	var p1 acpPool
+	defer p1.closeAll()
+	go p1.prewarm(context.Background(), agy, "")
+	deadline := time.Now().Add(2 * time.Second)
+	for {
+		p1.mu.Lock()
+		w := p1.warming != nil
+		p1.mu.Unlock()
+		if w {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("prewarm never entered warming state")
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	cancelCtx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
+	defer cancel()
+	if _, _, err := p1.acquire(cancelCtx, agy, "", true, nil); err == nil {
+		t.Fatal("expected cancelled waiter to fail")
+	}
+	w, reused, err := p1.acquire(context.Background(), agy, "", true, nil)
+	if err != nil || !reused || w == nil {
+		t.Fatalf("second acquire after waiter cancel = (reused=%v, err=%v), want reused prewarmed worker", reused, err)
+	}
+	p1.release(w)
+	startsRaw, _ := os.ReadFile(startsPath)
+	if n := len(strings.Split(strings.TrimSpace(string(startsRaw)), "\n")); n != 1 {
+		t.Fatalf("worker starts after waiter cancel = %d, want 1", n)
+	}
+
+	// 2. Two concurrent acquires during prewarm with minWarm=1 must spawn at most 2 workers (never 3).
+	starts2 := filepath.Join(dir, "starts2.log")
+	t.Setenv("WARM_STARTS", starts2)
+	var p2 acpPool
+	p2.setMinWarm(1)
+	defer p2.closeAll()
+	go p2.prewarm(context.Background(), agy, "")
+	deadline = time.Now().Add(2 * time.Second)
+	for {
+		p2.mu.Lock()
+		warming := p2.warming != nil
+		p2.mu.Unlock()
+		if warming {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("p2 prewarm never entered warming state")
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	var wg sync.WaitGroup
+	workers := make([]*acpWorker, 2)
+	for i := 0; i < 2; i++ {
+		wg.Add(1)
+		go func(idx int) {
+			defer wg.Done()
+			wk, _, err := p2.acquire(context.Background(), agy, "", true, nil)
+			if err != nil {
+				t.Errorf("acquire[%d] err: %v", idx, err)
+				return
+			}
+			workers[idx] = wk
+		}(i)
+		time.Sleep(25 * time.Millisecond)
+	}
+	wg.Wait()
+	for _, wk := range workers {
+		if wk != nil {
+			p2.release(wk)
+		}
+	}
+	raw2, _ := os.ReadFile(starts2)
+	if n := len(strings.Split(strings.TrimSpace(string(raw2)), "\n")); n > 2 {
+		t.Fatalf("concurrent acquires during prewarm spawned %d workers, want <= 2", n)
+	}
+}
+
+func TestACPForcedToolChoicePreservesContinuation(t *testing.T) {
+	agy, logPath, _ := fullCapACPAgy(t, "")
+	var pathBuf bytes.Buffer
+	s := &Server{Agy: agy, WorkDir: t.TempDir(), PathLog: &pathBuf}
+	t.Cleanup(s.Close)
+
+	toolsJSON := `[
+		{"name":"Read","description":"Read file","input_schema":{"type":"object","properties":{"path":{"type":"string"}}}},
+		{"name":"Grep","description":"Search","input_schema":{"type":"object","properties":{"q":{"type":"string"}}}}
+	]`
+	// Turn 1: auto
+	b1 := fmt.Sprintf(`{"model":"claude-opus-5-5","tools":%s,"tool_choice":{"type":"auto"},"messages":[{"role":"user","content":"U1"}]}`, toolsJSON)
+	rec1 := httptest.NewRecorder()
+	s.Handler().ServeHTTP(rec1, httptest.NewRequest(http.MethodPost, "/v1/messages", strings.NewReader(b1)))
+	if rec1.Code != http.StatusOK {
+		t.Fatalf("turn 1 status=%d: %s", rec1.Code, rec1.Body.String())
+	}
+	// Turn 2: forced single tool_choice=Read -> must still continue warm session!
+	b2 := fmt.Sprintf(`{"model":"claude-opus-5-5","tools":%s,"tool_choice":{"type":"tool","name":"Read"},"messages":[{"role":"user","content":"U1"},{"role":"assistant","content":"reply-1"},{"role":"user","content":"U2"}]}`, toolsJSON)
+	rec2 := httptest.NewRecorder()
+	s.Handler().ServeHTTP(rec2, httptest.NewRequest(http.MethodPost, "/v1/messages", strings.NewReader(b2)))
+	if rec2.Code != http.StatusOK {
+		t.Fatalf("turn 2 status=%d: %s", rec2.Code, rec2.Body.String())
+	}
+	// Turn 3: back to auto -> must still continue!
+	b3 := fmt.Sprintf(`{"model":"claude-opus-5-5","tools":%s,"tool_choice":{"type":"auto"},"messages":[{"role":"user","content":"U1"},{"role":"assistant","content":"reply-1"},{"role":"user","content":"U2"},{"role":"assistant","content":"reply-2"},{"role":"user","content":"U3"}]}`, toolsJSON)
+	rec3 := httptest.NewRecorder()
+	s.Handler().ServeHTTP(rec3, httptest.NewRequest(http.MethodPost, "/v1/messages", strings.NewReader(b3)))
+	if rec3.Code != http.StatusOK {
+		t.Fatalf("turn 3 status=%d: %s", rec3.Code, rec3.Body.String())
+	}
+	if got := strings.TrimSpace(pathBuf.String()); got != "agy-acp path=fresh\nagy-acp path=continue\nagy-acp path=continue" {
+		t.Fatalf("forced tool_choice paths = %q, want fresh -> continue -> continue", got)
+	}
+	logRaw, _ := os.ReadFile(logPath)
+	if n := strings.Count(string(logRaw), `"method":"session/new"`); n != 1 {
+		t.Fatalf("session/new count = %d, want 1", n)
+	}
+}
+
+func TestACPTruncatedStreamToolUseNotRecordedInStore(t *testing.T) {
+	agy, logPath, _ := fullCapACPAgy(t, `
+      if [ "$turn_n" = "1" ]; then
+        tag="$TRUNC_TAG"
+        # Truncated JSON inside tool_use input (never closes brace or tag).
+        printf '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"sid","update":{"sessionUpdate":"agent_message_chunk","messageId":"m-trunc","content":{"type":"text","text":"<%s>{\\"name\\":\\"Read\\",\\"input\\":{\\"path\\":\\"half"}}}}\n' "$tag"
+        printf '{"jsonrpc":"2.0","id":%s,"result":{"stopReason":"end_turn","usage":{"inputTokens":10,"outputTokens":5}}}\n' "$id"
+        continue
+      fi`)
+	s := &Server{Agy: agy, WorkDir: t.TempDir()}
+	t.Cleanup(s.Close)
+	t.Setenv("TRUNC_TAG", s.toolTag())
+
+	toolsJSON := `[{"name":"Read","description":"Read file","input_schema":{"type":"object","properties":{"path":{"type":"string"}}}}]`
+	rec := httptest.NewRecorder()
+	s.Handler().ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/v1/messages",
+		strings.NewReader(fmt.Sprintf(`{"model":"claude-opus-5-5","stream":true,"tools":%s,"messages":[{"role":"user","content":"go"}]}`, toolsJSON))))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("status=%d: %s", rec.Code, rec.Body.String())
+	}
+	if len(s.pool.store.entries) != 0 {
+		t.Fatalf("truncated streaming tool_use leaked into store: %d entries", len(s.pool.store.entries))
+	}
+	logRaw, _ := os.ReadFile(logPath)
+	if !strings.Contains(string(logRaw), `"method":"session/close"`) {
+		t.Fatalf("expected session/close for truncated streaming tool_use:\n%s", logRaw)
 	}
 }

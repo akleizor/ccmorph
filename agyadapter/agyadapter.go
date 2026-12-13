@@ -324,6 +324,9 @@ func jsonSchemaInstruction(schema string, withTools bool) string {
 }
 
 type preparedTurn struct {
+	model          string
+	effort         string
+	fp             [32]byte
 	baseSys        string
 	sys            string
 	toolFooter     string
@@ -339,21 +342,28 @@ type preparedTurn struct {
 	msgHashes      [][32]byte
 }
 
-func (pt preparedTurn) fingerprint(model string) [32]byte {
-	return acpSessionFingerprint(model, pt.cliJSONSchema, pt.baseSys)
-}
-
 func (s *Server) buildMessagesPrompt(req messagesRequest) (preparedTurn, error) {
 	tools, allowed, err := activeTools(req.Tools, req.ToolChoice)
 	if err != nil {
 		return preparedTurn{}, err
 	}
+	s.pool.store.setPath(s.SessionStorePath)
+	model := modelid.TrimWindowMarker(req.Model)
+	effort := resolveEffort(model, req)
 	var pt preparedTurn
+	pt.model = model
+	pt.effort = effort
 	pt.tools = tools
 	pt.toolDigests = buildToolDigests(tools)
 	pt.allowed = allowed
 	schema := resolveJSONSchema(req)
 	pt.baseSys = extractSystemText(req.System)
+	// Flatten messages once before selecting the tool tag so we can look up any
+	// persisted session's tool_tag across bridge restarts without flattening twice.
+	bare, media, msgHashes, singleUser := flattenMessages(req.Messages, nil)
+	pt.messagesPrompt = bare
+	pt.media = media
+	pt.msgHashes = msgHashes
 	if len(tools) > 0 {
 		if schema != "" {
 			schemaNote := jsonSchemaInstruction(schema, true)
@@ -363,7 +373,20 @@ func (s *Server) buildMessagesPrompt(req messagesRequest) (preparedTurn, error) 
 				pt.baseSys = schemaNote
 			}
 		}
-		pt.tag = s.toolTag()
+		pt.hasActiveTools = true
+		pt.fp = acpSessionFingerprint(model, pt.cliJSONSchema, pt.baseSys)
+		if tag := s.pool.store.preferredToolTag(sessionMatchQuery{
+			fingerprint: pt.fp,
+			effort:      effort,
+			hasTools:    true,
+			tools:       tools,
+			toolDigests: pt.toolDigests,
+			msgHashes:   msgHashes,
+		}); tag != "" {
+			pt.tag = tag
+		} else {
+			pt.tag = s.toolTag()
+		}
 		preamble := formatToolInstructions(pt.tag, tools)
 		if pt.baseSys != "" {
 			pt.sys = preamble + "\n\n" + pt.baseSys
@@ -371,7 +394,6 @@ func (s *Server) buildMessagesPrompt(req messagesRequest) (preparedTurn, error) 
 			pt.sys = preamble
 		}
 		pt.toolFooter = formatToolFooter(pt.tag, tools, req.ToolChoice)
-		pt.hasActiveTools = true
 	} else {
 		pt.cliJSONSchema = schema
 		if len(req.Tools) > 0 && req.ToolChoice != nil && req.ToolChoice.Type == "none" {
@@ -383,8 +405,9 @@ func (s *Server) buildMessagesPrompt(req messagesRequest) (preparedTurn, error) 
 			}
 		}
 		pt.sys = pt.baseSys
+		pt.fp = acpSessionFingerprint(model, pt.cliJSONSchema, pt.baseSys)
 	}
-	pt.prompt, pt.messagesPrompt, pt.media, pt.msgHashes = buildPromptsWithMediaAndDigests(pt.sys, req.Messages)
+	pt.prompt = formatFullPrompt(pt.sys, pt.messagesPrompt, singleUser)
 	if pt.toolFooter != "" {
 		if pt.prompt != "" {
 			pt.prompt += "\n\n" + pt.toolFooter
@@ -455,9 +478,7 @@ func (s *Server) countTokens(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "invalid_request_error", err.Error())
 		return
 	}
-	s.pool.store.setPath(s.SessionStorePath)
-	model := modelid.TrimWindowMarker(req.Model)
-	if est, ok := s.pool.store.estimateCalibrated(pt.fingerprint(model), pt, req.Messages); ok {
+	if est, ok := s.pool.store.estimateCalibrated(pt.fp, pt, req.Messages); ok {
 		writeJSON(w, http.StatusOK, map[string]int{"input_tokens": est})
 		return
 	}
@@ -489,14 +510,12 @@ func (s *Server) messages(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "invalid_request_error", "request carries no messages")
 		return
 	}
-	s.pool.store.setPath(s.SessionStorePath)
 	if s.MinWarmWorkers > 0 {
 		s.pool.setMinWarm(s.MinWarmWorkers)
 	}
-	model := modelid.TrimWindowMarker(req.Model)
 	opts := agyOpts{
-		model:      model,
-		effort:     resolveEffort(model, req),
+		model:      pt.model,
+		effort:     pt.effort,
 		jsonSchema: pt.cliJSONSchema,
 		workDir:    s.WorkDir,
 	}
@@ -506,7 +525,7 @@ func (s *Server) messages(w http.ResponseWriter, r *http.Request) {
 		messagesPrompt: pt.messagesPrompt,
 		fullPrompt:     pt.prompt,
 		fullMedia:      pt.media,
-		fingerprint:    pt.fingerprint(model),
+		fingerprint:    pt.fp,
 		hasTools:       pt.hasActiveTools,
 		tools:          pt.tools,
 		toolDigests:    pt.toolDigests,
@@ -541,7 +560,7 @@ func (s *Server) messages(w http.ResponseWriter, r *http.Request) {
 		)
 		res, err := runTurn(turn.thought, turn.delta, func(res Result) ([32]byte, bool) {
 			stopReason, stopSeq = turn.finishBlocks(res)
-			return messageDigest(message{Role: "assistant", Content: turn.emitted}), !turn.stopped
+			return messageDigest(message{Role: "assistant", Content: turn.emitted}), !turn.stopped && !turn.corruptedTool
 		})
 		if err != nil {
 			turn.fail(err)
@@ -576,45 +595,49 @@ func buildPrompt(system string, msgs []message) string {
 // images or binary documents (including ones inside tool_result blocks) so the
 // adapter can send them natively over ACP.
 func buildPromptWithMedia(system string, msgs []message) (string, []mediaAttachment) {
-	p, _, media, _ := buildPromptsWithMediaAndDigests(system, msgs)
-	return p, media
+	bare, media, _, singleUser := flattenMessages(msgs, nil)
+	return formatFullPrompt(system, bare, singleUser), media
 }
 
-// buildPromptsWithMediaAndDigests flattens msgs once, returning both the full
-// prompt (with "System instructions:\n..." when system != "") and the bare
-// messages-only prompt used when system travels via ACP systemPrompt.append.
-func buildPromptsWithMediaAndDigests(system string, msgs []message) (string, string, []mediaAttachment, [][32]byte) {
-	var (
-		full  strings.Builder
-		bare  strings.Builder
-		media []mediaAttachment
-	)
-	digests := make([][32]byte, len(msgs), len(msgs)+1)
-	if system != "" {
-		full.WriteString("System instructions:\n" + system + "\n\n")
+func formatFullPrompt(system, bare string, singleUser bool) string {
+	if system == "" {
+		return bare
 	}
+	if bare == "" {
+		return "System instructions:\n" + system
+	}
+	if singleUser {
+		return "System instructions:\n" + system + "\n\nuser: " + bare
+	}
+	return "System instructions:\n" + system + "\n\n" + bare
+}
+
+// flattenMessages flattens msgs once into the bare messages-only prompt, any
+// extracted media attachments, per-message SHA-256 digests (computed only when
+// toolNames is nil), and whether msgs is a single user turn.
+func flattenMessages(msgs []message, toolNames map[string]string) (bare string, media []mediaAttachment, digests [][32]byte, singleUser bool) {
+	var b strings.Builder
+	if toolNames == nil {
+		digests = make([][32]byte, len(msgs), len(msgs)+1)
+	}
+	singleUser = len(msgs) == 1 && roleOf(msgs[0]) == "user"
 	for i, m := range msgs {
 		role := roleOf(m)
 		mediaStart := len(media)
-		text := strings.TrimSpace(flattenContent(m.Content, &media, nil))
-		digests[i] = digestMessageParts(role, text, media[mediaStart:])
+		text := strings.TrimSpace(flattenContent(m.Content, &media, toolNames))
+		if digests != nil {
+			digests[i] = digestMessageParts(role, text, media[mediaStart:])
+		}
 		if text == "" {
 			continue
 		}
-		if len(msgs) == 1 && role == "user" {
-			bare.WriteString(text)
-			if system == "" {
-				full.WriteString(text)
-				continue
-			}
-			full.WriteString(role + ": " + text + "\n\n")
+		if singleUser {
+			b.WriteString(text)
 			continue
 		}
-		line := role + ": " + text + "\n\n"
-		full.WriteString(line)
-		bare.WriteString(line)
+		b.WriteString(role + ": " + text + "\n\n")
 	}
-	return strings.TrimSpace(full.String()), strings.TrimSpace(bare.String()), media, digests
+	return strings.TrimSpace(b.String()), media, digests, singleUser
 }
 
 // extractSystemText flattens req.System while stripping Claude Code's per-turn
@@ -662,26 +685,6 @@ func toolNamesByUseID(msgs []message) map[string]string {
 		}
 	}
 	return m
-}
-
-func buildDeltaMessages(msgs []message, toolNames map[string]string) (string, []mediaAttachment) {
-	var (
-		b     strings.Builder
-		media []mediaAttachment
-	)
-	for _, m := range msgs {
-		role := roleOf(m)
-		text := strings.TrimSpace(flattenContent(m.Content, &media, toolNames))
-		if text == "" {
-			continue
-		}
-		if len(msgs) == 1 && role == "user" {
-			b.WriteString(text)
-			continue
-		}
-		b.WriteString(role + ": " + text + "\n\n")
-	}
-	return strings.TrimSpace(b.String()), media
 }
 
 // textOf flattens an Anthropic system value or message content — a string, or
@@ -1226,14 +1229,15 @@ type streamTurn struct {
 	needles      []string
 	emitThinking bool
 
-	msgOpen      bool
-	openBlock    int
-	blockIdx     int
-	sawThought   bool
-	sawDelta     bool
-	emittedTools int
-	stopped      bool
-	matchedStop  string
+	msgOpen       bool
+	openBlock     int
+	blockIdx      int
+	sawThought    bool
+	sawDelta      bool
+	emittedTools  int
+	stopped       bool
+	corruptedTool bool
+	matchedStop   string
 
 	pending    strings.Builder
 	postToolWS strings.Builder
@@ -1321,7 +1325,11 @@ func (s *streamTurn) closeBlock() {
 			var parsed any
 			if json.Unmarshal([]byte(raw), &parsed) == nil {
 				input = parsed
+			} else {
+				s.corruptedTool = true
 			}
+		} else if s.toolMode == toolModeInput {
+			s.corruptedTool = true
 		}
 		s.emitted = append(s.emitted, map[string]any{
 			"type":  "tool_use",
