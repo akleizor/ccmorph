@@ -595,8 +595,17 @@ def tier_map(text: str, profile: dict[str, str] | None = None) -> dict[str, str]
 
 
 _profile_tiers: dict[str, dict[str, str]] = {}   # route -> its last read tier map
+_profile_model_maps: dict[str, dict[str, str]] = {}   # route -> its last read exact-ID model_map
 _profile_types: dict[str, str] = {}              # route -> its last read profile type
 _unread_routes: set[str] = set()                 # routes whose failed read was logged
+
+
+def _clean_model_map(raw) -> dict[str, str]:
+    if not isinstance(raw, dict):
+        return {}
+    return {k: (v[:-4] if v.endswith("[1m]") else v)
+            for k, v in raw.items()
+            if isinstance(k, str) and isinstance(v, str) and k and v}
 
 
 def read_profile_tiers(route: str) -> dict[str, str] | None:
@@ -613,6 +622,7 @@ def read_profile_tiers(route: str) -> dict[str, str] | None:
         ptype = doc.get("type")
         if isinstance(ptype, str):
             _profile_types[route] = ptype
+        _profile_model_maps[route] = _clean_model_map(doc.get("model_map"))
         if ptype == "provider" and isinstance(doc.get("tiers_route"), dict):
             tiers = doc["tiers_route"]
         else:
@@ -620,6 +630,11 @@ def read_profile_tiers(route: str) -> dict[str, str] | None:
     except (OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError):
         return None
     return tiers if isinstance(tiers, dict) else None
+
+
+def route_model_map(route: str) -> dict[str, str]:
+    """The route profile's exact-ID model_map as last read by route_tiers()."""
+    return dict(_profile_model_maps.get(route, {}))
 
 
 def profile_stamps(routes) -> tuple:
@@ -766,9 +781,11 @@ def unpublish_hosted() -> None:
 
 class Host:
     def __init__(self, folder: str, route: str, args: tuple[str, ...] = (),
-                 tiers: dict[str, str] | None = None, permission: str | None = None):
+                 tiers: dict[str, str] | None = None, permission: str | None = None,
+                 model_map: dict[str, str] | None = None):
         self.folder, self.route, self.args = folder, route, args
         self.tiers = tiers or {}
+        self.model_map = dict(model_map or {})
         self.permission = permission
         self.proc: subprocess.Popen | None = None
         self.started = 0.0
@@ -924,23 +941,27 @@ class Host:
         if self.edge and (live := edge_ready(self.route)):
             want = rc_module().edge_tiers(
                 self.child_env(), self.tier_env(), _profile_types.get(self.route) == "provider")
+            want_map = self.model_map
+            live_map = live.get("model_map") or {}
             pid = int(live["pid"])
-            if live.get("tiers") != want:
-                # An edge from before a restart pins the tiers it was started with and
-                # its proxy keeps pinning them for as long as it lives, so adopting it
-                # serves the old map to every host under it. Stop it by the exact pid
-                # its own record names; a later tick starts ours. That pid is only
-                # signalled once its own command line says it is this route's edge.
+            if live.get("tiers") != want or live_map != want_map:
+                # An edge from before a restart pins the tiers and model_map it was
+                # started with and its proxy keeps them for as long as it lives, so
+                # adopting it serves the old map to every host under it. Stop it by
+                # the exact pid its own record names; a later tick starts ours. That
+                # pid is only signalled once its own command line says it is this
+                # route's edge.
                 if is_our_edge(pid, self.route):
-                    log(f"{self.folder}: edge for {self.route} pins {live.get('tiers')}, "
-                        f"config wants {want}; restarting it")
+                    log(f"{self.folder}: edge for {self.route} pins tiers={live.get('tiers')} "
+                        f"model_map={live_map}, config wants tiers={want} model_map={want_map}; restarting it")
                     try:
                         os.kill(pid, signal.SIGTERM)
                     except OSError:
                         pass
                 else:
-                    log(f"{self.folder}: {self.route} pins {live.get('tiers')}, config wants "
-                        f"{want}, but pid {pid} is not that route's edge; leaving it alone")
+                    log(f"{self.folder}: {self.route} pins tiers={live.get('tiers')} "
+                        f"model_map={live_map}, config wants tiers={want} model_map={want_map}, "
+                        f"but pid {pid} is not that route's edge; leaving it alone")
             # A supervisor restart leaves the previous edge running and serving every
             # bridge; a second one would only fight it for the fixed port.
             self.next_try = time.time() + BACKOFF_MIN
@@ -3683,6 +3704,7 @@ def main(argv: list[str]) -> int:
                 # Only the aliases Host.start exports reach a session, so an unknown
                 # `tier.<alias>=` line changes what no host runs and must restart nothing.
                 tiers = {r: route_tiers(r, text) for r in routes}
+                model_maps = {r: route_model_map(r) for r in routes}
                 perm = permission_mode(text)
                 # live in every proxy: no host restarts for it. The Switcher puts the
                 # ask in force in tend(), where an OSError is retried next tick (#845).
@@ -3690,11 +3712,12 @@ def main(argv: list[str]) -> int:
                 sw.reload(inference(text))
                 # --permission-mode and the ANTHROPIC_DEFAULT_*_MODEL pins are fixed when
                 # a host's process starts, so a host whose permission or tiers changed has
-                # to be restarted to carry them. The shared edge pins the tiers too; only
-                # folders carry a permission.
+                # to be restarted to carry them. The shared edge pins tiers and model_map;
+                # a model_map-only change restarts only the edge, never folder bridges.
                 for folder in list(hosts):
                     h = hosts[folder]
-                    if h.edge and h.route in routes and h.tiers == tiers[h.route]:
+                    if (h.edge and h.route in routes and h.tiers == tiers[h.route]
+                            and h.model_map == model_maps[h.route]):
                         continue
                     if (h.edge or want.get(folder) != (h.route, h.args) or h.tiers != tiers.get(h.route)
                             or h.permission != perm):
@@ -3730,7 +3753,7 @@ def main(argv: list[str]) -> int:
                 pending = hosted_record(routes - refused, text)
                 for route in sorted(routes):   # edges first: bridges start only once theirs is up
                     if route not in refused and f"edge:{route}" not in hosts:
-                        e = Host(str(EDGES.parent), route, tiers=tiers[route])
+                        e = Host(str(EDGES.parent), route, tiers=tiers[route], model_map=model_maps[route])
                         e.edge, e.logfile = True, LOGS / f"edge-{edge_name(route)}.log"
                         hosts = {f"edge:{route}": e, **hosts}
                 for folder, (route, args) in want.items():

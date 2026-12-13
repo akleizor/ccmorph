@@ -27,6 +27,7 @@ import (
 //	RC_PARENT_STARTED  that process's start (ccmorph-rc's proc_started): which edge a handoff is for
 //	RC_LOG             optional path; one line per request, method and path only
 //	RC_TIERS           optional JSON {alias: model}: tiers the config pinned (rc-hosts)
+//	RC_MODEL_MAP       optional JSON {model: model}: exact-ID overrides (profile model_map)
 //	RC_INFERENCE       optional path of the switch file; the state is read beside it (edge.go)
 //
 // The flags: --listen <host:port> and --ca-dir <dir> (the CA kept there, made
@@ -70,8 +71,14 @@ func EdgeMain(args []string, stdout, stderr io.Writer) int {
 			return fail("RC_TIERS is not a JSON object")
 		}
 	}
+	var modelMap map[string]string
+	if m := os.Getenv("RC_MODEL_MAP"); m != "" {
+		if modelMap = stringMap([]byte(m)); modelMap == nil {
+			return fail("RC_MODEL_MAP is not a JSON object")
+		}
+	}
 	e := NewEdge(&Edge{
-		Upstream: upstream, Key: strings.TrimSpace(string(key)), Tiers: tiers,
+		Upstream: upstream, Key: strings.TrimSpace(string(key)), Tiers: tiers, ModelMap: modelMap,
 		Inference: os.Getenv("RC_INFERENCE"), Parent: parent, ParentStarted: os.Getenv("RC_PARENT_STARTED"),
 	})
 	if path := os.Getenv("RC_LOG"); path != "" {

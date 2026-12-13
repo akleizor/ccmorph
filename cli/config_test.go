@@ -248,3 +248,33 @@ func TestConfigKeepsTheStoredKeychainReference(t *testing.T) {
 		t.Fatalf("configuration did not preserve the keychain reference: %v", err)
 	}
 }
+
+func TestGetJSONIncludesModelMapWhenSet(t *testing.T) {
+	root := t.TempDir()
+	state, profiles := filepath.Join(root, "state"), filepath.Join(root, "profiles")
+	for _, d := range []string{state, filepath.Join(profiles, "gw"), filepath.Join(profiles, "plain")} {
+		if err := os.MkdirAll(d, 0o700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	t.Setenv("HOME", root)
+	t.Setenv("_CCMORPH_DIR", state)
+	t.Setenv("_CCMORPH_PROFILE_DIRS", profiles)
+	if err := os.WriteFile(filepath.Join(state, "gw.conf"),
+		[]byte("type=apikey\napi_key=k\nmodel_map={\"claude-opus-4-8\":\"gpt-6-astra\"}\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(state, "plain.conf"),
+		[]byte("type=apikey\napi_key=k\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	l := &launcher{dir: state, profileDirs: profiles}
+	out, rc := captureStdout(t, func() int { return l.getSet("get", []string{"gw", "--json"}) })
+	if rc != 0 || !strings.Contains(out, `"model_map":{"claude-opus-4-8":"gpt-6-astra"}`) {
+		t.Fatalf("gw get --json rc=%d out=%s", rc, out)
+	}
+	out, rc = captureStdout(t, func() int { return l.getSet("get", []string{"plain", "--json"}) })
+	if rc != 0 || strings.Contains(out, `"model_map"`) {
+		t.Fatalf("plain get --json rc=%d out=%s", rc, out)
+	}
+}

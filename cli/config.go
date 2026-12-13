@@ -188,6 +188,12 @@ func (l *launcher) getSet(verb string, args []string) int {
 			}
 			out["tiers"] = tiers
 			out["tiers_route"] = tiersRoute
+			if raw := strings.TrimSpace(f["model_map"]); raw != "" {
+				var mm map[string]string
+				if json.Unmarshal([]byte(raw), &mm) == nil && len(mm) > 0 {
+					out["model_map"] = mm
+				}
+			}
 			b, _ := json.Marshal(out)
 			fmt.Println(string(b))
 			return 0
