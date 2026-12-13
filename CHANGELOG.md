@@ -7,6 +7,13 @@
 
 ## Unreleased
 
+## v0.6.7 — 2026-12-13
+
+### Fixed
+
+- `shim`: split `cache_creation.ephemeral_1h_input_tokens` out of `cache_creation_input_tokens` and price 1h ephemeral cache writes at `max(2*input, cache_write)` instead of the 5m rate (#1428).
+- `cli`: resolve an already-`opt/ccmorph` symlink path in `stableCore` when `HOMEBREW_PREFIX` is unset so profile usage hooks do not fall back to a stale `~/.config/ccmorph/libexec/ccmorph-core` (#1428).
+
 ## v0.6.6 — 2026-12-13
 
 ### Changed
