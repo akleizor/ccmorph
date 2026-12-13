@@ -7,6 +7,16 @@
 
 ## Unreleased
 
+## v0.6.15 — 2026-12-14
+
+### Changed
+
+- `router`: remove the hardcoded top-two family cutoff on `top`-tier tasks (and the matching `router report` invariant) so `kinds` acts purely as a soft Day-0 family-rank prior overridden by real ledger quality; drop the hardcoded `"grok"` fallback for kind `"x"` and let explicit `Label.ImageGen` admit image-generation models without requiring their family in `kinds.image_gen` (#1463).
+
+### Added
+
+- `agentproxy`: fall back to the base route when a switched profile returns HTTP 429 (#1462).
+
 ## v0.6.14 — 2026-12-14
 
 ### Fixed
