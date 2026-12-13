@@ -450,6 +450,22 @@ def named_step(block, name):
     return "\n".join(lines).strip()
 
 
+def artifact_names(text):
+    """Every name: value under an upload/download-artifact action, in file order."""
+    lines, names = text.splitlines(), []
+    for i, line in enumerate(lines):
+        if "actions/upload-artifact@" not in line and "actions/download-artifact@" not in line:
+            continue
+        for follower in lines[i + 1:]:
+            if re.match(r"^\s*- ", follower):
+                break
+            match = re.match(r"^\s*name: (.+)$", follower)
+            if match:
+                names.append(match.group(1).strip())
+                break
+    return names
+
+
 def test_build_core_jobs_share_one_precompile_step_and_runner_os_artifacts():
     text = CI.read_text()
     jobs = job_blocks(text)
@@ -464,10 +480,13 @@ def test_build_core_jobs_share_one_precompile_step_and_runner_os_artifacts():
         steps.append(named_step(block, title))
     assert steps[0] and steps[0] == steps[1], steps
 
-    names = re.findall(r"^\s*name: (ccmorph-(?:core|gotest)-.*)$", text, re.M)
-    assert len(names) == 11, names
-    for name in names:
+    names = artifact_names(text)
+    ours = [name for name in names if "ccmorph-core-" in name or "ccmorph-gotest-" in name]
+    assert len(ours) == 12, ours
+    for name in ours:
         assert name in (
             "ccmorph-core-${{ runner.os }}",
             "ccmorph-gotest-${{ runner.os }}",
         ), name
+    legacy = re.findall(r"ccmorph-(?:core|gotest)-(?:ubuntu|macos)[\w.-]*", text)
+    assert not legacy, legacy

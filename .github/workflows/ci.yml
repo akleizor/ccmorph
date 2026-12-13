@@ -586,7 +586,7 @@ jobs:
       - name: fetch built libexec/ccmorph-core
         uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
-          name: ${{ runner.os == 'macOS' && 'ccmorph-core-macos-latest' || 'ccmorph-core-ubuntu-24.04' }}
+          name: ccmorph-core-${{ runner.os }}
           path: libexec
       - run: chmod +x libexec/ccmorph-core
       - if: runner.os == 'Linux'
