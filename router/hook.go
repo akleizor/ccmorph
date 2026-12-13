@@ -35,8 +35,12 @@ func hookOut(w io.Writer, v any) { _ = json.NewEncoder(w).Encode(v) }
 // The two stores are compared as files, never as path strings: the profile's
 // agents dir is a symlink, and a home can be spelled with a trailing slash or
 // through a link.
+func validAgentName(agent string) bool {
+	return agent != "" && !strings.Contains(agent, ":") && !strings.ContainsAny(agent, "/\\") && agent != "." && agent != ".."
+}
+
 func portableAgent(agent string) bool {
-	if agent == "" || strings.Contains(agent, ":") || strings.ContainsAny(agent, "/\\") || agent == "." || agent == ".." {
+	if !validAgentName(agent) {
 		return true // no name, a plugin namespace, or not a name a definition file could answer
 	}
 	home := os.Getenv("CLAUDE_CONFIG_DIR")
@@ -52,6 +56,67 @@ func portableAgent(agent string) bool {
 		return true // the shared store's own file: every profile's link reaches it
 	}
 	return false // defined only inside this session's profile home
+}
+
+// agentPinnedModel returns the explicit model pinned in agent's Markdown
+// frontmatter, following Claude Code's override order (project .claude/agents,
+// session CLAUDE_CONFIG_DIR/agents, shared ~/.claude/agents). The first
+// existing definition file wins; an absent model or "inherit" is not pinned.
+func agentPinnedModel(agent string) string {
+	if !validAgentName(agent) {
+		return ""
+	}
+	var dirs []string
+	if cwd, err := os.Getwd(); err == nil && cwd != "" {
+		dirs = append(dirs, filepath.Join(cwd, ".claude", "agents"))
+	}
+	if home := os.Getenv("CLAUDE_CONFIG_DIR"); home != "" {
+		dirs = append(dirs, filepath.Join(home, "agents"))
+	}
+	dirs = append(dirs, filepath.Join(paths.ClaudeHome(), "agents"))
+	for _, dir := range dirs {
+		p := filepath.Join(dir, agent+".md")
+		info, err := os.Stat(p)
+		if err != nil || info.IsDir() {
+			continue
+		}
+		b, err := os.ReadFile(p)
+		if err != nil {
+			return ""
+		}
+		return frontmatterModel(string(b))
+	}
+	return ""
+}
+
+func frontmatterModel(doc string) string {
+	lines := strings.Split(doc, "\n")
+	if len(lines) < 2 || strings.TrimRight(lines[0], "\r") != "---" {
+		return ""
+	}
+	for _, raw := range lines[1:] {
+		line := strings.TrimRight(raw, "\r")
+		if line == "---" {
+			return ""
+		}
+		val, ok := strings.CutPrefix(line, "model:")
+		if !ok {
+			continue
+		}
+		val = strings.TrimSpace(val)
+		if len(val) >= 2 && (val[0] == '"' || val[0] == '\'') {
+			if end := strings.IndexByte(val[1:], val[0]); end >= 0 {
+				val = strings.TrimSpace(val[1 : 1+end])
+			}
+		} else if i := strings.IndexByte(val, '#'); i >= 0 {
+			val = strings.TrimSpace(val[:i])
+		}
+		if val == "" || strings.EqualFold(val, "inherit") {
+			return ""
+		}
+		return val
+	}
+	return ""
 }
 
 // aliasFor is the Agent tool's model alias that runs model natively in this
@@ -135,7 +200,7 @@ func PreToolUse(in io.Reader, w io.Writer) {
 	unrouted := func(reason string) {
 		outcomeAppend(Row{"ts": nowSec(), "event": "unrouted", "reason": reason, "tool_use_id": ev.ToolUseID})
 	}
-	if str("model") != "" || str("subagent_type") == "fork" {
+	if str("model") != "" || str("subagent_type") == "fork" || agentPinnedModel(str("subagent_type")) != "" {
 		unrouted("pinned")
 		return
 	}

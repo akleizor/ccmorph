@@ -161,6 +161,48 @@ func TestHooksStayQuietWhileTheRouterIsOffOrTheModelIsPinned(t *testing.T) {
 	}
 }
 
+func TestPreToolUseRespectsAgentFrontmatterPinnedModel(t *testing.T) {
+	fakeHome := t.TempDir()
+	t.Setenv("HOME", fakeHome)
+	hookEnv(t, true)
+	quotaSnapshot(t, map[string]float64{"here": 0.1, "there": 0.9})
+	shared := filepath.Join(fakeHome, ".claude", "agents")
+	if err := os.MkdirAll(shared, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(shared, "Explore.md"), []byte("---\nname: Explore\nmodel: haiku # fast\n---\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(shared, "Flex.md"), []byte("---\nname: Flex\nmodel: inherit\n---\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	proj := t.TempDir()
+	t.Chdir(proj)
+
+	// Shared Explore pins model: haiku — PreToolUse must leave it alone.
+	var out bytes.Buffer
+	PreToolUse(strings.NewReader(`{"tool_name":"Agent","tool_input":{"subagent_type":"Explore","prompt":"search files"}}`), &out)
+	if out.Len() != 0 {
+		t.Fatalf("agent frontmatter model: haiku must stay pinned, got %s", out.String())
+	}
+
+	// model: inherit is not pinned, so the router still routes it.
+	if got := agentPinnedModel("Flex"); got != "" {
+		t.Fatalf("model: inherit must not count as pinned, got %q", got)
+	}
+
+	// Project-level override without a pinned model overrides ~/.claude/agents.
+	if err := os.MkdirAll(filepath.Join(proj, ".claude", "agents"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(proj, ".claude", "agents", "Explore.md"), []byte("---\nname: Explore\nmodel: inherit\n---\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if got := agentPinnedModel("Explore"); got != "" {
+		t.Fatalf("project override with model: inherit must override shared Explore.md, got %q", got)
+	}
+}
+
 func TestAGatewayRefusalBacksOffTheModelAndASubscriptionRefusalTheAccount(t *testing.T) {
 	root := hookEnv(t, true)
 	if err := os.WriteFile(filepath.Join(root, "gw.conf"), []byte("type=apikey\nbase_url=http://127.0.0.1:9\nmodel=gemini-4-carbon\n"), 0o600); err != nil {
