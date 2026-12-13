@@ -722,4 +722,21 @@ func TestOptionsDedupeByModelLineAndMatchBakedEffortVariant(t *testing.T) {
 	if !slices.Contains(modelsX, "gemini-4-neon-xhigh") {
 		t.Fatalf("explicit effort xhigh options = %v, want gemini-4-neon-xhigh", modelsX)
 	}
+
+	// Image-generation-only models are dropped from non-image_gen tasks and kept for image_gen.
+	psImg := []Profile{{Name: "codex", Class: "subscription", Enabled: true, Models: []string{"gpt-6.2-sol", "gpt-image-2.6"}}}
+	codeOpts, codeDropped, err := Options(Task{Kind: "code", Tier: "top"}, psImg, labels, defaultKinds, 0, Pin{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(codeOpts) != 1 || codeOpts[0].Model != "gpt-6.2-sol" {
+		t.Fatalf("code/top kept image-only model: opts=%+v dropped=%v", codeOpts, codeDropped)
+	}
+	imgOpts, _, err := Options(Task{Kind: "image_gen", Tier: "top"}, psImg, labels, defaultKinds, 0, Pin{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(imgOpts) != 1 || imgOpts[0].Model != "gpt-image-2.6" {
+		t.Fatalf("image_gen/top dropped image model: opts=%+v", imgOpts)
+	}
 }

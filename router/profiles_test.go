@@ -687,4 +687,18 @@ func TestLabelerPrecedenceCanonicalFallbackAndCacheHygiene(t *testing.T) {
 	if _, err := os.Stat(labelCachePath("m-unseen")); !os.IsNotExist(err) {
 		t.Fatalf("failed judge call wrote poisoned cache file: %v", err)
 	}
+
+	// Single-model default conf (all four alias slots pinned to one model) carries no
+	// tier signal and must fall through to the judge instead of claiming Ceiling="top".
+	singleConf := "env.ANTHROPIC_DEFAULT_FABLE_MODEL=m-single\nenv.ANTHROPIC_DEFAULT_OPUS_MODEL=m-single\nenv.ANTHROPIC_DEFAULT_SONNET_MODEL=m-single\nenv.ANTHROPIC_DEFAULT_HAIKU_MODEL=m-single\n"
+	if err := os.WriteFile(filepath.Join(root, "single.conf"), []byte(singleConf), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	failNext = false
+	psSingle := []Profile{{Name: "single", Class: "free", Enabled: true, Models: []string{"m-single"}}}
+	labelsSingle := labeler(Config{}, psSingle, d, time.Now().Add(5*time.Second), false)
+	lSingle, _ := labelsSingle("single", "m-single")
+	if lSingle.Source != "decider" || lSingle.Tier != "mid" {
+		t.Fatalf("all-slots-same conf wrongly claimed alias tier: %+v", lSingle)
+	}
 }

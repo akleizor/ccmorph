@@ -385,6 +385,8 @@ func Options(t Task, profiles []Profile, labels func(profile, model string) (Lab
 				reason = "no " + t.Kind + " capability in config"
 			case t.Kind == "image_gen" && !l.ImageGen && !imageWord.MatchString(m):
 				reason = "cannot generate images"
+			case t.Kind != "image_gen" && (l.ImageGen || imageWord.MatchString(m)):
+				reason = "image generation model only"
 			case t.Kind == "vision" && !visionCapable(m, l):
 				reason = "cannot read images"
 			// Mechanical work wants the cheapest families, which many profiles
