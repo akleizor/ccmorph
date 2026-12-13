@@ -14,9 +14,11 @@ import signal
 import subprocess
 import sys
 import tempfile
+import time
 from concurrent.futures import ThreadPoolExecutor
 
-SHARDED_PKGS = ("util", "cli", "agyadapter", "adapter")
+SHARDED_PKGS = ("util", "cli", "agyadapter")
+PKG_SHARD_CAP = {"cli": 8, "agyadapter": 3}
 
 
 def _reset_signals() -> None:
@@ -144,7 +146,7 @@ def main() -> int:
             sys.stdout.write(out)
         return rc
 
-    active_pkgs = ("cli",) if mode == "cli" else ("cli", "agyadapter") if mode == "cli+other" else ("util", "adapter") if mode == "util+other" else SHARDED_PKGS
+    active_pkgs = ("cli",) if mode == "cli" else ("cli", "agyadapter") if mode == "cli+other" else ("util",) if mode == "util+other" else SHARDED_PKGS
     need_other = mode in ("all", "cli+other", "util+other")
     if mode in ("cli+other", "util+other"):
         other_idx, other_total = job_idx, job_total
@@ -201,7 +203,6 @@ def main() -> int:
                     os.path.join(root, rel) if rel != "." else root,
                 ))
 
-        total_buckets = shards * job_total
         with ThreadPoolExecutor(max_workers=len(active_pkgs)) as pool:
             listed = {
                 pkg: pool.submit(
@@ -222,8 +223,10 @@ def main() -> int:
                 if not tests:
                     print(f"{pkg} lists no tests: the shard deal would run nothing", file=sys.stderr)
                     return 1
-                for i in range(shards):
-                    bucket = job_idx * shards + i
+                pkg_shards = min(shards, PKG_SHARD_CAP.get(pkg, shards))
+                total_buckets = pkg_shards * job_total
+                for i in range(pkg_shards):
+                    bucket = job_idx * pkg_shards + i
                     owned = [t for idx, t in enumerate(tests) if idx % total_buckets == bucket]
                     if owned:
                         regex = "^(" + "|".join(owned) + ")$"
@@ -234,12 +237,17 @@ def main() -> int:
                         ))
 
         rc = 0
-        workers = min(len(jobs), 16)
+        def _run_timed(cmd: list[str], cwd: str) -> tuple[int, str, float]:
+            t0 = time.monotonic()
+            code, out = _run(cmd, cwd)
+            return code, out, time.monotonic() - t0
+
+        workers = min(len(jobs), 12)
         with ThreadPoolExecutor(max_workers=workers) as pool:
-            futs = [(label, pool.submit(_run, cmd, cwd)) for label, cmd, cwd in jobs]
+            futs = [(label, pool.submit(_run_timed, cmd, cwd)) for label, cmd, cwd in jobs]
             for label, fut in futs:
-                code, out = fut.result()
-                print(label)
+                code, out, elapsed = fut.result()
+                print(f"{label} ({elapsed:.1f}s)")
                 if out:
                     sys.stdout.write(out)
                     if not out.endswith("\n"):
