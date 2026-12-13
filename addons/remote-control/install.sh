@@ -7,7 +7,10 @@
 # The supervisor (ccmorph-rc-hosts) runs as a LaunchAgent: it starts at login,
 # relaunches itself if it dies, and keeps every folder listed in rc-hosts served.
 set -eu
-HERE="${0:A:h}"
+# Keep the logical path (:a, not :A) so a Homebrew opt symlink survives `brew upgrade`
+# when Cellar/<old-version> is removed.
+HERE="${0:a:h}"
+LIB_DIR="${HERE:h:h}/lib"
 BIN="$HOME/.local/bin"
 LABEL="com.ccmorph.rc-hosts"
 PLIST="$HOME/Library/LaunchAgents/$LABEL.plist"
@@ -34,6 +37,7 @@ for cmd in ccmorph-rc ccmorph-rc-hosts; do
   ln -sfn "$HERE/$cmd" "$BIN/$cmd"
 done
 
+mkdir -p "$STATE"
 [[ -e "$STATE/rc-hosts" ]] || cat > "$STATE/rc-hosts" <<'CONF'
 # One Remote Control host per folder, kept up by the com.ccmorph.rc-hosts
 # LaunchAgent. Edits apply within seconds.
@@ -60,6 +64,7 @@ cat > "$PLIST" <<PL
 	<key>ProgramArguments</key><array>$LAUNCHER<string>$HERE/ccmorph-rc-hosts</string></array>
 	<key>EnvironmentVariables</key><dict>
 		<key>PATH</key><string>$HOME/.local/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin</string>
+		<key>CCMORPH_LIB_DIR</key><string>$LIB_DIR</string>
 	</dict>
 	<key>RunAtLoad</key><true/>
 	<key>KeepAlive</key><true/>
