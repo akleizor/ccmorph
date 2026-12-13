@@ -2265,7 +2265,7 @@ One route, in order:
      clean routes without other providers' outages bleeding in, while failing
      routes are demoted on the first error).
    - `q` is model quality per `(canonicalModel, kind, tier)` (stripping trailing
-     `[1m]` and effort suffixes `-low`/`-medium`/`-high`/`-xhigh` so provider
+     `[1m]` and effort suffixes via `util.StripAgyEffortSuffix` so provider
      effort-variant IDs share verdicts with the base model) from `accepted`
      (weight 1.0) and decider `pass`/`wrong` verdicts (weight 0.5, 7-day decay),
      with a family-rank Beta prior (`rank 1: Beta(3,1)`, `rank 2: Beta(2,1)`,

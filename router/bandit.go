@@ -6,8 +6,8 @@ import (
 	"errors"
 	"math"
 	"os"
-	"strings"
 
+	"github.com/akleizor/ccmorph/util"
 	"github.com/akleizor/ccmorph/util/modelid"
 )
 
@@ -62,20 +62,13 @@ const coldWrite = 1.25
 // (e.g. 0 pass, 1 fail → 2/3 ≈ 0.667).
 const reliabilityPriorN = 2.0
 
-var effortSuffixes = []string{"-xhigh", "-high", "-medium", "-low"}
-
 // canonicalQualityModel strips any trailing context-window marker ([1m]) and
-// provider effort suffix (-low, -medium, -high, -xhigh) so effort-variant IDs
+// provider effort suffix via util.StripAgyEffortSuffix so effort-variant IDs
 // such as gemini-4-neon-xhigh share quality observations with gemini-4-neon
 // inside the same (kind, tier) bucket.
 func canonicalQualityModel(model string) string {
-	m := modelid.TrimWindowMarker(model)
-	for _, s := range effortSuffixes {
-		if len(m) > len(s) && strings.EqualFold(m[len(m)-len(s):], s) {
-			return m[:len(m)-len(s)]
-		}
-	}
-	return m
+	base, _ := util.StripAgyEffortSuffix(modelid.TrimWindowMarker(model))
+	return base
 }
 
 // unknownAPIPrice conservatively prices a model absent from the price book
