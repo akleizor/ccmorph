@@ -156,10 +156,10 @@ def gateway():
             thread.join()
 
 
-def setup_box(home, server, mode="json", model="m-wire"):
+def setup_box(home, server, mode="json", model="m-wire", extra_conf=""):
     home.mkdir(exist_ok=True)
     box = Box(home)
-    box.conf("gw", f"type=apikey\napi_key={KEY}\nbase_url=http://127.0.0.1:{server.server_port}/prefix\nmodel={model}\n")
+    box.conf("gw", f"type=apikey\napi_key={KEY}\nbase_url=http://127.0.0.1:{server.server_port}/prefix\nmodel={model}\n{extra_conf}")
     client = home / "bin/claude"
     client.write_text(f"#!{sys.executable}\n" + CLIENT)
     box.env.update(FIXTURE_RESULT=str(home / "result.json"), FIXTURE_MODE=mode, FIXTURE_MODEL=model,
@@ -369,7 +369,9 @@ def test_ticket_budget_translator_retry_and_live_preparation(tmp_path, gateway):
 
 def test_ticket_budget_isolated_from_shared_listener(tmp_path, gateway):
     server, hits = gateway
-    ordinary = setup_box(tmp_path / "ordinary", server)
+    # Pin m-wire's context window so the unguarded launch exercises only its two
+    # client requests rather than a cold-profile sizing probe.
+    ordinary = setup_box(tmp_path / "ordinary", server, extra_conf="context_window.m-wire=200000\n")
     # Both processes use the same profile and shared adapter registry, with
     # different client result files so each listener can be identified.
     guarded = copy.copy(ordinary)
