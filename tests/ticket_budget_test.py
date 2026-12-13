@@ -36,7 +36,8 @@ for line in os.getenv("ANTHROPIC_CUSTOM_HEADERS", "").splitlines():
 def send(model, stream=False, path="messages", attempt=1):
     data = {"model": model, "max_tokens": 16, "stream": stream,
             "messages": [{"role": "user", "content": "hello"}]}
-    hh = headers | {"x-ccmorph-attempt": str(attempt)}
+    hh = dict(headers)
+    hh["x-ccmorph-attempt"] = str(attempt)
     if attempt > 1:
         hh["x-claude-code-session-id"] = "different-session"
     req = urllib.request.Request(base+"/v1/"+path, json.dumps(data).encode(), hh)
@@ -375,7 +376,7 @@ def test_ticket_budget_isolated_from_shared_listener(tmp_path, gateway):
     # Both processes use the same profile and shared adapter registry, with
     # different client result files so each listener can be identified.
     guarded = copy.copy(ordinary)
-    guarded.env = ordinary.env | {"FIXTURE_RESULT": str(ordinary.home / "guarded.json")}
+    guarded.env = {**ordinary.env, "FIXTURE_RESULT": str(ordinary.home / "guarded.json")}
     with ThreadPoolExecutor(2) as pool:
         open_ = pool.submit(run, ordinary, None)
         capped = pool.submit(run, guarded, 0)
