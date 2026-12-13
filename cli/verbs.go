@@ -113,16 +113,12 @@ func (l *launcher) price(args []string) int {
 		return 2
 	}
 	book := shim.CachedOwnedPriceBook("")
-	type listPrice struct {
-		Input  float64 `json:"input"`
-		Output float64 `json:"output"`
-	}
 	type jsonPriceResult struct {
-		Cache  string               `json:"cache"`
-		Hint   string               `json:"hint"`
-		Prices map[string]listPrice `json:"prices"`
+		Cache  string                     `json:"cache"`
+		Hint   string                     `json:"hint"`
+		Prices map[string]shim.ModelPrice `json:"prices"`
 	}
-	prices := map[string]listPrice{}
+	prices := map[string]shim.ModelPrice{}
 	if !book.HasCachedPrices() {
 		if asJSON {
 			result := jsonPriceResult{Cache: "empty", Hint: priceCacheHint, Prices: prices}
@@ -139,13 +135,13 @@ func (l *launcher) price(args []string) int {
 		return 0
 	}
 	for _, model := range models {
-		input, output, ok := book.Lookup(model)
+		mp, ok := book.LookupPrice(model)
 		if asJSON {
 			if ok {
-				prices[model] = listPrice{input, output}
+				prices[model] = mp
 			}
 		} else if ok {
-			fmt.Printf("%s  $%v/$%v per 1M tokens\n", model, input, output)
+			fmt.Printf("%s  $%v/$%v per 1M tokens\n", model, mp.Input, mp.Output)
 		} else {
 			fmt.Printf("%s  unpriced\n", model)
 		}

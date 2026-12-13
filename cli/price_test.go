@@ -25,6 +25,26 @@ func TestPriceJSON(t *testing.T) {
 	}
 }
 
+func TestPriceJSONIncludesCacheRatesAndOneHourTier(t *testing.T) {
+	root := t.TempDir()
+	t.Setenv("XDG_STATE_HOME", root)
+	dir := filepath.Join(root, "ccmorph")
+	if err := os.Mkdir(dir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	cache := `{"host":"owned:any","fetched":0,"models":{"cached":{"input":8,"output":40,"cache_read":0.2,"cache_write":10},"read-only":{"input":0.3,"output":1.2,"cache_read":0.03}}}`
+	if err := os.WriteFile(filepath.Join(dir, "prices-owned-any.json"), []byte(cache), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	out, rc := captureStdout(t, func() int {
+		return (&launcher{}).verb([]string{"models", "price", "--json", "cached", "read-only"})
+	})
+	want := "{\"cached\":{\"input\":8,\"output\":40,\"cache_read\":0.2,\"cache_write\":10,\"cache_write_1h\":16},\"read-only\":{\"input\":0.3,\"output\":1.2,\"cache_read\":0.03}}\n"
+	if rc != 0 || out != want {
+		t.Fatalf("rc %d, output %q; want %q", rc, out, want)
+	}
+}
+
 func TestPriceEmptyCache(t *testing.T) {
 	const hint = "Run a `provider` profile with `ccmorph run PROFILE`; its launch refreshes this cache in the background."
 	for _, tc := range []struct {
