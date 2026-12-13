@@ -160,21 +160,16 @@ func Start(ca *CA, o Options) (*Proxy, error) {
 		}
 		return &dialedConn{Conn: c, addr: addr}, nil
 	}
+	var rt http.RoundTripper = failClosed{next: tr}
+	if o.Edge != nil {
+		rt = quotaFallback{next: rt, proxy: p}
+	}
 	p.rp = &httputil.ReverseProxy{
-		Transport:     failClosed{tr},
+		Transport:     rt,
 		FlushInterval: -1, // SSE passes through live
 		Rewrite: func(pr *httputil.ProxyRequest) {
 			d := pr.In.Context().Value(ctxKey{}).(*decision)
-			pr.Out.URL = d.url
-			pr.Out.Host = d.url.Host
-			if d.target != nil {
-				d.target.setAuth(pr.Out.Header)
-			}
-			if d.body != nil {
-				pr.Out.Body = io.NopCloser(bytes.NewReader(d.body))
-				pr.Out.ContentLength = int64(len(d.body))
-				pr.Out.Header.Set("Content-Length", strconv.Itoa(len(d.body)))
-			}
+			applyDecision(pr.Out, d)
 		},
 		ModifyResponse: func(r *http.Response) error {
 			d := r.Request.Context().Value(ctxKey{}).(*decision)
@@ -330,33 +325,51 @@ func (p *Proxy) forward(w http.ResponseWriter, r *http.Request, u *url.URL) {
 			d.billedProfile = p.Profile
 		}
 	}
-	if d.billedProfile != "" && p.budget != nil {
-		limit, spent, exceeded, berr := p.budget.Check(d.billedProfile)
-		if berr != nil {
-			p.Logf("agent proxy: budget read for %s failed: %v", d.billedProfile, berr)
-		}
-		if exceeded {
-			p.Logf("agent proxy: blocked %s %s on %s (monthly budget $%.2f / $%.2f)", r.Method, u.Path, d.billedProfile, spent, limit)
-			writeBudgetError(w, d.billedProfile, spent, limit)
-			return
-		}
-		if limit > 0 {
-			d.trackBudget = true
-		}
+	if limit, spent, exceeded := p.gateBudget(d, d.billedProfile); exceeded {
+		p.Logf("agent proxy: blocked %s %s on %s (monthly budget $%.2f / $%.2f)", r.Method, u.Path, d.billedProfile, spent, limit)
+		writeBudgetError(w, d.billedProfile, spent, limit)
+		return
 	}
 	ctx := context.WithValue(r.Context(), ctxKey{}, d)
 	if d.edge != nil {
 		// Through the session's own proxy the connection is the proxy's, which
 		// proves nothing about the endpoint: no evidence is recorded then.
-		direct := p.Upstream == nil || netroute.Exempt(d.url)
 		ctx = httptrace.WithClientTrace(ctx, &httptrace.ClientTrace{
 			GotConn: func(i httptrace.GotConnInfo) {
-				if direct {
+				if p.Upstream == nil || netroute.Exempt(d.url) {
 					d.dialed = dialedAddr(i.Conn)
 				}
 			}})
 	}
 	p.rp.ServeHTTP(w, r.WithContext(ctx))
+}
+
+func applyDecision(out *http.Request, d *decision) {
+	out.URL = d.url
+	out.Host = d.url.Host
+	if d.target != nil {
+		d.target.setAuth(out.Header)
+	}
+	if d.body != nil {
+		out.Body = io.NopCloser(bytes.NewReader(d.body))
+		out.ContentLength = int64(len(d.body))
+		out.Header.Set("Content-Length", strconv.Itoa(len(d.body)))
+	}
+}
+
+func (p *Proxy) gateBudget(d *decision, profile string) (limit, spent float64, exceeded bool) {
+	d.trackBudget = false
+	if profile == "" || p.budget == nil {
+		return 0, 0, false
+	}
+	limit, spent, exceeded, err := p.budget.Check(profile)
+	if err != nil {
+		p.Logf("agent proxy: budget read for %s failed: %v", profile, err)
+	}
+	if !exceeded && limit > 0 {
+		d.trackBudget = true
+	}
+	return limit, spent, exceeded
 }
 
 // failClosed is the transport's last word on the edge's decision: an inference
@@ -370,6 +383,48 @@ func (f failClosed) RoundTrip(r *http.Request) (*http.Response, error) {
 		}
 	}
 	return f.next.RoundTrip(r)
+}
+
+// quotaFallback wraps failClosed for edge proxies: when a switched profile
+// answers 429 (quota exhausted), it puts that profile on cooldown and replays
+// the request transparently on the edge's base route (never on "account").
+type quotaFallback struct {
+	next  http.RoundTripper
+	proxy *Proxy
+}
+
+func (q quotaFallback) RoundTrip(r *http.Request) (*http.Response, error) {
+	resp, err := q.next.RoundTrip(r)
+	if err != nil || resp == nil || resp.StatusCode != http.StatusTooManyRequests {
+		return resp, err
+	}
+	d, _ := r.Context().Value(ctxKey{}).(*decision)
+	if d == nil || d.edge == nil || !d.edge.inference {
+		return resp, nil
+	}
+	failed := d.edge.via
+	if failed == "" || failed == "route" || failed == "account" {
+		return resp, nil
+	}
+	q.proxy.Edge.noteQuotaBackoff(failed, resp.Header.Get("Retry-After"), r.Header.Get(SessionHeader), r.Header.Get(AgentHeader))
+	if !d.edge.decoded {
+		return resp, nil
+	}
+	if resp.Body != nil {
+		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
+		resp.Body.Close()
+	}
+	if limit, spent, exceeded := q.proxy.gateBudget(d, q.proxy.Profile); exceeded {
+		q.proxy.Logf("agent proxy: fallback blocked %s %s on %s (monthly budget $%.2f / $%.2f)", r.Method, d.edge.origPath, q.proxy.Profile, spent, limit)
+		blocked, _ := budgetErrorResponse(r, q.proxy.Profile, spent, limit)
+		return blocked, nil
+	}
+	retryReq, prepErr := q.proxy.Edge.prepareRouteFallback(r, d, q.proxy.Profile)
+	if prepErr != nil {
+		q.proxy.Edge.logf("fallback  %s -> route failed: %v", failed, prepErr)
+		return nil, prepErr
+	}
+	return q.next.RoundTrip(retryReq)
 }
 
 // read buffers the request body as it came (body) and decoded (plain).

@@ -188,19 +188,38 @@ func readConfBudget(confDir, name string) (float64, bool) {
 	return v, true
 }
 
-// writeBudgetError answers an over-budget inference request in Anthropic's
-// error shape with x-should-retry: false so SDK clients stop immediately
-// instead of retrying a hard spend cap.
-func writeBudgetError(w http.ResponseWriter, name string, spent, limit float64) {
+// budgetErrorResponse builds the 429 response for an over-budget inference
+// request in Anthropic's error shape with x-should-retry: false so SDK clients
+// stop immediately instead of retrying a hard spend cap.
+func budgetErrorResponse(r *http.Request, name string, spent, limit float64) (*http.Response, []byte) {
 	msg := fmt.Sprintf("monthly budget cap reached for profile '%s' ($%.2f / $%.2f); raise monthly_budget_usd with 'ccmorph set %s monthly_budget_usd <amount>' to continue",
 		name, spent, limit, name)
 	b, _ := json.Marshal(map[string]any{
 		"type":  "error",
 		"error": map[string]string{"type": "rate_limit_error", "message": msg},
 	})
-	w.Header().Set("Content-Type", "application/json")
-	w.Header().Set("x-should-retry", "false")
-	w.WriteHeader(http.StatusTooManyRequests)
+	h := make(http.Header)
+	h.Set("Content-Type", "application/json")
+	h.Set("x-should-retry", "false")
+	return &http.Response{
+		StatusCode:    http.StatusTooManyRequests,
+		Status:        "429 Too Many Requests",
+		Proto:         "HTTP/1.1",
+		ProtoMajor:    1,
+		ProtoMinor:    1,
+		Header:        h,
+		Body:          io.NopCloser(bytes.NewReader(b)),
+		ContentLength: int64(len(b)),
+		Request:       r,
+	}, b
+}
+
+func writeBudgetError(w http.ResponseWriter, name string, spent, limit float64) {
+	resp, b := budgetErrorResponse(nil, name, spent, limit)
+	for k, vals := range resp.Header {
+		w.Header()[k] = vals
+	}
+	w.WriteHeader(resp.StatusCode)
 	w.Write(b)
 }
 

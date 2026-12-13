@@ -77,9 +77,18 @@ type Edge struct {
 	ownTag  string
 	handoff map[string]endpoint
 	held    map[string]any
-	pins    loopPins      // each conversation's route for the loop it is in (edgeloop.go)
-	served  servedOutcome // the asked-vs-served count of this edge run (edgeserved.go)
+	backoff map[string]time.Time // switched profile -> quota cooldown deadline (protected by mu)
+	pins    loopPins             // each conversation's route for the loop it is in (edgeloop.go)
+	served  servedOutcome        // the asked-vs-served count of this edge run (edgeserved.go)
 }
+
+// Quota fallback cooldown bounds for a switched profile that answered 429.
+// Variables so tests can shorten them.
+var (
+	fallbackCooldown    = 5 * time.Minute
+	minFallbackCooldown = 10 * time.Second
+	maxFallbackCooldown = 15 * time.Minute
+)
 
 // endpoint is a profile `ccmorph-rc <profile> --switch` brought up beside the edge.
 type endpoint struct {
@@ -92,6 +101,7 @@ type endpoint struct {
 func NewEdge(e *Edge) *Edge {
 	e.handoff = map[string]endpoint{}
 	e.held = map[string]any{}
+	e.backoff = map[string]time.Time{}
 	if started, ok := procStarted(os.Getpid()); ok {
 		e.ownTag = startTag(started)
 	} else {
@@ -302,6 +312,7 @@ func (e *Edge) Take(profile string) {
 	e.mu.Lock()
 	e.handoff[profile] = ep
 	e.held[profile] = moved["id"]
+	delete(e.backoff, profile) // a fresh handoff starts unblocked
 	e.mu.Unlock()
 	e.PublishHeld() // an unwritten word never loses the take
 }
@@ -429,6 +440,8 @@ type edgeState struct {
 	asked, via string // the word the pick set; what routed it (the route after a fallback)
 	account    bool   // the account word: a first-party call left on the session's login
 	inference  bool   // the request as it came was a first-party inference turn
+	origPath   string // original /v1/messages path before target base-path join
+	origQuery  string // original query string
 	// The body as its sender meant it, decoded once (coding.go), and the coding
 	// it came in, so a changed body goes on encoded the same way.
 	plain     []byte
@@ -466,6 +479,7 @@ func (e *Edge) decide(r *http.Request, u *url.URL, d *decision) error {
 	// check refuses it Anthropic unless the account word was chosen, wherever
 	// the path it is sent on leads.
 	es.inference = true
+	es.origPath, es.origQuery = u.Path, u.RawQuery
 	agents := e.AgentsDir()
 	if agent := r.Header.Get(AgentHeader); agent != "" && agents != "" {
 		if pick, ok := Bound(agents, agent); ok {
@@ -531,6 +545,12 @@ func (e *Edge) route(r *http.Request, u *url.URL, d *decision, word, via, model 
 		// read-only EdgeSessionProfile so both readers answer one question
 		// the same way (#1187).
 		target, via = switchSelection(e.Inference, r.Header.Get(SessionHeader))
+	}
+	if e.isBackedOff(target, time.Now()) {
+		e.logf("fallback  %s backed off; routing %s %s%s to route", target, r.Method, u.Path, via)
+		target, model, via = "route", "", via+" (quota fallback)"
+	}
+	if word == "" {
 		target, via = e.pinned(r, d, target, via)
 	}
 	if target == "account" {
@@ -606,18 +626,90 @@ func (e *Edge) pinned(r *http.Request, d *decision, target, via string) (string,
 			e.pins.set(key, target, via, now)
 			return target, via
 		}
-		if plain, err := e.plainBody(r, d, inferenceMax); err == nil {
-			if v, perr := ordjson.Parse(plain); perr == nil {
-				if o, ok := v.(*ordjson.Obj); ok && midLoop(o) {
-					e.pins.set(key, p.target, p.via, now)
-					e.logf("loop      %s stays on %s until its next turn (switch to %s waits)", session, p.target, target)
-					return p.target, p.via
+		if !e.isBackedOff(p.target, now) {
+			if plain, err := e.plainBody(r, d, inferenceMax); err == nil {
+				if v, perr := ordjson.Parse(plain); perr == nil {
+					if o, ok := v.(*ordjson.Obj); ok && midLoop(o) {
+						e.pins.set(key, p.target, p.via, now)
+						e.logf("loop      %s stays on %s until its next turn (switch to %s waits)", session, p.target, target)
+						return p.target, p.via
+					}
 				}
 			}
 		}
 	}
 	e.pins.set(key, target, via, now)
 	return target, via
+}
+
+// isBackedOff reports whether a switched profile is inside its 429 quota
+// cooldown window, pruning an expired entry.
+func (e *Edge) isBackedOff(profile string, now time.Time) bool {
+	if profile == "" || profile == "route" || profile == "account" {
+		return false
+	}
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	until, ok := e.backoff[profile]
+	if !ok {
+		return false
+	}
+	if !now.Before(until) {
+		delete(e.backoff, profile)
+		return false
+	}
+	return true
+}
+
+func parseRetryAfter(hdr string, now time.Time) time.Duration {
+	hdr = strings.TrimSpace(hdr)
+	d := fallbackCooldown
+	if secs, err := strconv.Atoi(hdr); err == nil && secs > 0 {
+		d = time.Duration(secs) * time.Second
+	} else if t, err := http.ParseTime(hdr); err == nil && t.After(now) {
+		d = t.Sub(now)
+	}
+	if d < minFallbackCooldown {
+		return minFallbackCooldown
+	}
+	if d > maxFallbackCooldown {
+		return maxFallbackCooldown
+	}
+	return d
+}
+
+// noteQuotaBackoff puts profile on quota cooldown after a 429 and moves any
+// active tool-loop pin for (session, agent) to "route" so the rest of the loop
+// stays off the exhausted profile.
+func (e *Edge) noteQuotaBackoff(profile, retryAfter, session, agent string) {
+	now := time.Now()
+	d := parseRetryAfter(retryAfter, now)
+	e.mu.Lock()
+	e.backoff[profile] = now.Add(d)
+	e.mu.Unlock()
+	if session != "" {
+		e.pins.set(pinKey(session, agent), "route", " (quota fallback)", now)
+	}
+	e.logf("fallback  %s returned 429; falling back to route (cooldown %s)", profile, d.Round(time.Second))
+}
+
+// prepareRouteFallback rebuilds a switched-profile inference request from its
+// un-mutated plain body so the edge can replay it transparently on its base
+// route (never on "account").
+func (e *Edge) prepareRouteFallback(orig *http.Request, d *decision, routeProfile string) (*http.Request, error) {
+	es := d.edge
+	if es == nil || !es.decoded {
+		return nil, errors.New("fallback request body not buffered")
+	}
+	d.body = encodeBody(es.plain, es.coding)
+	if err := e.route(orig, &url.URL{Path: es.origPath, RawQuery: es.origQuery}, d, "route", " (quota fallback)", ""); err != nil {
+		return nil, err
+	}
+	d.dialed = ""
+	d.billedProfile = routeProfile
+	retry := orig.Clone(orig.Context())
+	applyDecision(retry, d)
+	return retry, nil
 }
 
 // pickModel is the model an agent's pick forces under modelMap and tiers: an
