@@ -196,6 +196,17 @@ jobs:
       - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5
         with:
           go-version-file: go.mod
+          cache: false
+      - name: cache Go mod and incremental lint build cache
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: |
+            ~/go/pkg/mod
+            ~/.cache/go-build
+          key: go-lintbuild-v1-${{ runner.arch }}-${{ matrix.check }}-${{ hashFiles('**/*.go', 'go.mod', 'go.sum') }}
+          restore-keys: |
+            go-lintbuild-v1-${{ runner.arch }}-${{ matrix.check }}-
+            go-testbuild-v1-${{ runner.arch }}-
       - name: gofmt check
         if: matrix.check == 'boundaries-vet'
         run: |
@@ -301,7 +312,7 @@ jobs:
           compression-level: 0
 
   # Go Linux: 10 direct VMs (5 env variants x 2 balanced slices) starting immediately after `plan`
-  # with zero serial prebuild hop and zero 130 MB artifact transfer (10 Go + 6 Python + 2 Shell + 2 lint-go = 20 VMs).
+  # with zero serial prebuild hop and zero 130 MB artifact transfer (10 Go + 5 Python + 2 Shell + 2 lint-go = 19 VMs).
   test:
     name: test (ubuntu-24.04, ${{ matrix.variant }}, ${{ matrix.slice }})
     needs: plan
@@ -314,7 +325,7 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     env:
-      CCMORPH_GO_SHARDS: "11"
+      CCMORPH_GO_SHARDS: "16"
       CCMORPH_GO_JOB_SHARD: ${{ matrix.slice }}
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
