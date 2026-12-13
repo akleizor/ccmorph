@@ -7,6 +7,14 @@
 
 ## Unreleased
 
+## v0.6.13 — 2026-12-14
+
+### Changed
+
+- `router`: replace hard model-tier filtering and keyword tier tables with a Day-0 capability ceiling prior (`router.json` `labels` with canonical base fallback → profile alias slots → judge cached only on success → neutral `""`) and monotone quality pooling across tiers; deduplicate per profile by product line (`lineOf`) and pick effort-suffixed variants matching `Efforts[task.Tier]`; add ceiling-fit and effort-match tie-breakers (#1456).
+- `router`: default `dispatch` prompt cache TTL to 5m and finish retiring `router mcp` (#1453).
+- `ci`: shard `agyadapter`/`adapter` Go packages, run 5 Python shards at `-n 8` (#1454), and restamp `ci-uv-venv` action (#1448).
+
 ## v0.6.12 — 2026-12-14
 
 ### Changed
