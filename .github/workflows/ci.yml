@@ -94,29 +94,10 @@ jobs:
             head="${{ github.sha }}"
           fi
           python3 scripts/ci/test-name-guard "$base" "$head"
-      - name: cache zsh debs
-        if: steps.dedupe.outputs.skip != 'true'
-        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
-        with:
-          path: /tmp/zsh-debs
-          key: ubuntu24-zsh-debs-v2
-      - name: install zsh and run static syntax checks
+      - name: run static syntax checks
         if: steps.dedupe.outputs.skip != 'true'
         run: |
-          if ls /tmp/zsh-debs/*.deb >/dev/null 2>&1; then
-            sudo dpkg -i /tmp/zsh-debs/*.deb >/dev/null
-          else
-            sudo apt-get -o Acquire::Retries=3 -o Acquire::http::Timeout=30 -o Dir::Etc::sourcelist="sources.list.d/ubuntu.sources" -o Dir::Etc::sourceparts="-" update
-            mkdir -p /tmp/zsh-debs
-            sudo apt-get install -y --download-only --no-install-recommends -o Dir::Cache::archives=/tmp/zsh-debs zsh
-            sudo rm -rf /tmp/zsh-debs/lock /tmp/zsh-debs/partial
-            sudo dpkg -i /tmp/zsh-debs/*.deb >/dev/null
-          fi
           sh -n install.sh
-          for f in tests/harness/ccmorph.sh tests/harness/ccmorph-launch.zsh \
-                   tests/ccmorph_test.zsh tests/install_test.zsh; do
-            zsh -n "$f"
-          done
           python3 -m py_compile tests/*.py addons/remote-control/ccmorph-rc addons/remote-control/ccmorph-rc-hosts
           head -1 install.sh | grep -qx '#!/bin/sh' \
             || { echo "install.sh: shebang must be '#!/bin/sh'"; exit 1; }
@@ -264,20 +245,22 @@ jobs:
           retention-days: 1
           compression-level: 0
 
-  # Go Linux: run each of the 5 env variants on its own parallel VM directly from cached GOCACHE
-  # so plan never blocks 15 VMs on a serial 79s test-binary build.
+  # Go Linux: split each of the 5 env variants into sharded (util+cli) and other packages (10 parallel VMs)
+  # so every Go variant VM finishes in ~30-35s directly from cached GOCACHE.
   test:
-    name: test (ubuntu-24.04, ${{ matrix.variant }})
+    name: test (ubuntu-24.04, ${{ matrix.variant }}, ${{ matrix.part }})
     needs: [plan]
     if: ${{ !cancelled() && needs.plan.outputs.skip != 'true' && needs.plan.outputs.run_go == 'true' }}
     strategy:
       fail-fast: false
       matrix:
         variant: [default, umask, proxy, session, tier]
+        part: ["1/1", "other"]
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     env:
       CCMORPH_GO_SHARDS: "6"
+      CCMORPH_GO_JOB_SHARD: ${{ matrix.part }}
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
       - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5
@@ -299,7 +282,7 @@ jobs:
             sudo rm -rf /tmp/zsh-debs/lock /tmp/zsh-debs/partial
             sudo dpkg -i /tmp/zsh-debs/*.deb >/dev/null
           fi
-      - name: go test variant (${{ matrix.variant }})
+      - name: go test variant (${{ matrix.variant }}, ${{ matrix.part }})
         run: make "test-go-${{ matrix.variant }}"
 
   # Go macOS: runs on push to main and workflow_dispatch (full cross-OS matrix).
@@ -396,7 +379,13 @@ jobs:
       - name: zsh suite (${{ matrix.suite }})
         run: |
           case "${{ matrix.suite }}" in
-            launch)  CCMORPH_TEST_JOBS=8 zsh tests/ccmorph_test.zsh && zsh tests/cli_configure_test.zsh ;;
+            launch)
+              for f in tests/harness/ccmorph.sh tests/harness/ccmorph-launch.zsh \
+                       tests/ccmorph_test.zsh tests/install_test.zsh; do
+                zsh -n "$f"
+              done
+              CCMORPH_TEST_JOBS=8 zsh tests/ccmorph_test.zsh && zsh tests/cli_configure_test.zsh
+              ;;
             install) CCMORPH_INSTALL_JOBS=8 zsh tests/install_test.zsh ;;
           esac
 
@@ -437,18 +426,24 @@ jobs:
       - name: zsh suite (${{ matrix.suite }})
         run: |
           case "${{ matrix.suite }}" in
-            launch)  CCMORPH_TEST_JOBS=8 zsh tests/ccmorph_test.zsh && zsh tests/cli_configure_test.zsh ;;
+            launch)
+              for f in tests/harness/ccmorph.sh tests/harness/ccmorph-launch.zsh \
+                       tests/ccmorph_test.zsh tests/install_test.zsh; do
+                zsh -n "$f"
+              done
+              CCMORPH_TEST_JOBS=8 zsh tests/ccmorph_test.zsh && zsh tests/cli_configure_test.zsh
+              ;;
             install) CCMORPH_INSTALL_JOBS=8 zsh tests/install_test.zsh ;;
           esac
 
   test-python-linux:
-    name: test-python (ubuntu-24.04, ${{ matrix.shard }}/8)
+    name: test-python (ubuntu-24.04, ${{ matrix.shard }}/7)
     needs: [plan]
     if: ${{ !cancelled() && needs.plan.outputs.skip != 'true' && needs.plan.outputs.run_python == 'true' }}
     strategy:
       fail-fast: false
       matrix:
-        shard: [1, 2, 3, 4, 5, 6, 7, 8]
+        shard: [1, 2, 3, 4, 5, 6, 7]
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     steps:
@@ -486,14 +481,14 @@ jobs:
           name: ccmorph-core-ubuntu-24.04
           path: libexec
       - run: chmod +x libexec/ccmorph-core
-      - name: python suite, shard ${{ matrix.shard }} of 8
+      - name: python suite, shard ${{ matrix.shard }} of 7
         run: |
           if [ ! -x /tmp/ccmorph-py313-venv/bin/pytest ]; then
             python -m venv /tmp/ccmorph-py313-venv
             /tmp/ccmorph-py313-venv/bin/pip install -q -r scripts/ci/requirements-test.txt
           fi
           CCMORPH_LIB_DIR="$PWD/lib" /tmp/ccmorph-py313-venv/bin/python -m pytest -n 4 --dist worksteal -q --durations=10 \
-            $(python scripts/ci/shard-tests ${{ matrix.shard }} 8)
+            $(python scripts/ci/shard-tests ${{ matrix.shard }} 7)
 
   test-python-macos:
     name: test-python (macos-latest, ${{ matrix.shard }}/2)
