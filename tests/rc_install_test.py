@@ -2,6 +2,7 @@
 claims the add-on's page makes about that installer."""
 import os
 import re
+import shutil
 from pathlib import Path
 import plistlib
 import subprocess
@@ -18,27 +19,50 @@ README = INSTALL.parent / "README.md"
 INVOCATION = re.compile(r"(?<![\w-])ccmorph-rc\s+(\S+)")
 
 
-def test_supervisor_plist_is_interactive_and_kept_alive():
+def _run_install(script: Path, home: Path) -> dict:
     # A stub launchctl: bootstrap must not reach the operator's real launchd.
+    stub = home / "bin"
+    stub.mkdir(parents=True, exist_ok=True)
+    (stub / "launchctl").write_text("#!/bin/sh\nexit 0\n")
+    (stub / "launchctl").chmod(0o755)
+    env = {k: v for k, v in os.environ.items() if not k.startswith(("CCMORPH_", "_CCMORPH_"))}
+    env.update(HOME=str(home), ZDOTDIR=str(home), XDG_CONFIG_HOME=str(home / ".config"),
+               PATH=f"{stub}:/usr/bin:/bin")
+    done = subprocess.run(["zsh", str(script)], env=env, text=True,
+                          capture_output=True, timeout=HANG_TIMEOUT)
+    assert done.returncode == 0, done.stdout + done.stderr
+    return plistlib.loads((home / "Library/LaunchAgents/com.ccmorph.rc-hosts.plist").read_bytes())
+
+
+def test_supervisor_plist_is_interactive_and_kept_alive():
     with tempfile.TemporaryDirectory() as td:
-        home = Path(td)
-        (home / ".config/ccmorph").mkdir(parents=True)  # the core installer's dir
-        stub = home / "bin"
-        stub.mkdir()
-        (stub / "launchctl").write_text("#!/bin/sh\nexit 0\n")
-        (stub / "launchctl").chmod(0o755)
-        env = {k: v for k, v in os.environ.items() if not k.startswith(("CCMORPH_", "_CCMORPH_"))}
-        env.update(HOME=td, ZDOTDIR=td, XDG_CONFIG_HOME=str(home / ".config"),
-                   PATH=f"{stub}:/usr/bin:/bin")
-        done = subprocess.run(["zsh", str(INSTALL)], env=env, text=True,
-                              capture_output=True, timeout=HANG_TIMEOUT)
-        assert done.returncode == 0, done.stdout + done.stderr
-        plist = plistlib.loads((home / "Library/LaunchAgents/com.ccmorph.rc-hosts.plist").read_bytes())
+        plist = _run_install(INSTALL, Path(td))
         # Interactive lifts launchd's CPU/IO throttling, so the poll loop keeps
         # its bridges online on a heavily loaded Mac.
         assert plist["ProcessType"] == "Interactive"
         assert plist["KeepAlive"] is True
         assert plist["ThrottleInterval"] == 2
+
+
+def test_install_preserves_homebrew_opt_symlink(tmp_path):
+    """install.sh invoked through a Homebrew opt symlink must write the logical
+    opt path (not the versioned Cellar path) into ~/.local/bin and the plist."""
+    cellar = tmp_path / "Cellar" / "ccmorph" / "0.6.4"
+    addons = cellar / "libexec" / "addons" / "remote-control"
+    addons.mkdir(parents=True)
+    for name in ("install.sh", "ccmorph-rc", "ccmorph-rc-hosts"):
+        shutil.copy(INSTALL.parent / name, addons / name)
+    opt = tmp_path / "opt" / "ccmorph"
+    opt.parent.mkdir(parents=True)
+    opt.symlink_to(cellar)
+    opt_addons = opt / "libexec" / "addons" / "remote-control"
+
+    home = tmp_path / "home"
+    plist = _run_install(opt_addons / "install.sh", home)
+    for cmd in ("ccmorph-rc", "ccmorph-rc-hosts"):
+        assert os.readlink(home / ".local" / "bin" / cmd) == str(opt_addons / cmd)
+    assert plist["ProgramArguments"][-1] == str(opt_addons / "ccmorph-rc-hosts")
+    assert "Cellar" not in plist["ProgramArguments"][-1]
 
 
 def test_every_example_writes_the_profile_where_a_profile_goes():

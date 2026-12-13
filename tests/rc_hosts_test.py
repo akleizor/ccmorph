@@ -8245,43 +8245,34 @@ def test_no_kill_stub_forgets_the_core_probe():
         "over the test's own state.")
 
 
-def test_homebrew_opt_symlink_preserved_by_install_sh_and_supervisor(tmp_path, monkeypatch):
+def test_homebrew_opt_symlink_preserved_by_rc_and_supervisor(tmp_path, monkeypatch):
     """Homebrew upgrades delete Cellar/<old-version> while keeping opt/ccmorph stable:
-    both install.sh and ccmorph-rc-hosts must keep the logical opt path instead of
-    dereferencing into Cellar."""
+    both ccmorph-rc and ccmorph-rc-hosts keep the logical opt path even when invoked
+    through a ~/.local/bin symlink and with no CCMORPH_LIB_DIR set."""
     import shutil
+    monkeypatch.delenv("CCMORPH_LIB_DIR", raising=False)
     cellar = tmp_path / "Cellar" / "ccmorph" / "0.6.4"
     addons = cellar / "libexec" / "addons" / "remote-control"
     addons.mkdir(parents=True)
-    for name in ("install.sh", "ccmorph-rc", "ccmorph-rc-hosts"):
+    for name in ("ccmorph-rc", "ccmorph-rc-hosts"):
         shutil.copy(SCRIPT.parent / name, addons / name)
-        (addons / name).chmod(0o755)
     opt = tmp_path / "opt" / "ccmorph"
     opt.parent.mkdir(parents=True)
     opt.symlink_to(cellar)
-
     opt_addons = opt / "libexec" / "addons" / "remote-control"
-    opt_lib = opt / "libexec" / "lib"
+    expected_core = opt / "libexec" / "libexec" / "ccmorph-core"
 
-    # Supervisor loaded with CCMORPH_LIB_DIR pointing at opt keeps logical opt paths
-    monkeypatch.setenv("CCMORPH_LIB_DIR", str(opt_lib))
-    mod = load_script(opt_addons / "ccmorph-rc-hosts", "rc_hosts_opt")
-    assert mod.HERE == opt_addons
-    assert mod.CORE == opt / "libexec" / "libexec" / "ccmorph-core"
+    # Direct launch via opt/ccmorph (LaunchAgent path)
+    hosts_mod = load_script(opt_addons / "ccmorph-rc-hosts", "rc_hosts_opt")
+    assert hosts_mod.HERE == opt_addons
+    assert hosts_mod.CORE == expected_core
 
-    # install.sh run via opt writes opt paths (not Cellar) into symlinks and LaunchAgent plist
-    fake_home = tmp_path / "home"
-    fake_bin = tmp_path / "fake-bin"
-    fake_bin.mkdir()
-    (fake_bin / "launchctl").write_text("#!/bin/sh\nexit 0\n")
-    (fake_bin / "launchctl").chmod(0o755)
-    env = {**os.environ, "HOME": str(fake_home), "PATH": f"{fake_bin}:{os.environ['PATH']}"}
-    r = subprocess.run(["/bin/zsh", str(opt_addons / "install.sh")],
-                       env=env, capture_output=True, text=True, timeout=HANG_TIMEOUT)
-    assert r.returncode == 0, r.stderr
-    for cmd in ("ccmorph-rc", "ccmorph-rc-hosts"):
-        assert os.readlink(fake_home / ".local" / "bin" / cmd) == str(opt_addons / cmd)
-    plist = (fake_home / "Library" / "LaunchAgents" / "com.ccmorph.rc-hosts.plist").read_text()
-    assert str(opt_addons / "ccmorph-rc-hosts") in plist
-    assert f"<key>CCMORPH_LIB_DIR</key><string>{opt_lib}</string>" in plist
-    assert "Cellar" not in plist
+    # Direct CLI launch via a ~/.local/bin file symlink pointing into opt/ccmorph
+    local_bin = tmp_path / "bin"
+    local_bin.mkdir()
+    link = local_bin / "ccmorph-rc"
+    link.symlink_to(opt_addons / "ccmorph-rc")
+    rc_mod = load_script(link, "rc_opt")
+    assert rc_mod.HERE == opt_addons
+    assert rc_mod.CORE == expected_core
+    assert rc_mod.ADAPTER == expected_core

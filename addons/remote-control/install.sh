@@ -10,7 +10,6 @@ set -eu
 # Keep the logical path (:a, not :A) so a Homebrew opt symlink survives `brew upgrade`
 # when Cellar/<old-version> is removed.
 HERE="${0:a:h}"
-LIB_DIR="${HERE:h:h}/lib"
 BIN="$HOME/.local/bin"
 LABEL="com.ccmorph.rc-hosts"
 PLIST="$HOME/Library/LaunchAgents/$LABEL.plist"
@@ -64,7 +63,6 @@ cat > "$PLIST" <<PL
 	<key>ProgramArguments</key><array>$LAUNCHER<string>$HERE/ccmorph-rc-hosts</string></array>
 	<key>EnvironmentVariables</key><dict>
 		<key>PATH</key><string>$HOME/.local/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin</string>
-		<key>CCMORPH_LIB_DIR</key><string>$LIB_DIR</string>
 	</dict>
 	<key>RunAtLoad</key><true/>
 	<key>KeepAlive</key><true/>

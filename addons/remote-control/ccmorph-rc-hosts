@@ -117,16 +117,25 @@ from contextlib import redirect_stdout, suppress
 from datetime import datetime
 from pathlib import Path
 
-_LIB_DIR = Path(os.environ["CCMORPH_LIB_DIR"]) if os.environ.get("CCMORPH_LIB_DIR") else None
-_OPT_HERE = _LIB_DIR.parent / "addons" / "remote-control" if _LIB_DIR else None
-# Prefer CCMORPH_LIB_DIR's logical sibling when present so a Homebrew opt path
-# survives `brew upgrade` deleting the Cellar version this process started from.
-HERE = _OPT_HERE if (_OPT_HERE and (_OPT_HERE / "ccmorph-rc").is_file()) else Path(__file__).resolve().parent
+def _script_dir(file: str) -> Path:
+    """Follow file symlinks (e.g. ~/.local/bin/ccmorph-rc-hosts) without dereferencing
+    ancestor directory symlinks (e.g. Homebrew opt/ccmorph -> Cellar/<ver>)."""
+    p = Path(os.path.abspath(file))
+    for _ in range(40):
+        if not p.is_symlink():
+            break
+        target = Path(os.readlink(p))
+        p = Path(os.path.abspath(target if target.is_absolute() else p.parent / target))
+    return p.parent
+
+
+HERE = _script_dir(__file__)
 # The core that owns the edge rules, found the way this add-on finds every other
 # installed ccmorph file -- and naming a file must not load the launcher (#845: a
 # partial install's reload must survive), which asking a separate program keeps
 # true however this script was loaded (test, install, exec).
-CORE = (_LIB_DIR.parent if _LIB_DIR else HERE.parent.parent) / "libexec" / "ccmorph-core"
+CORE = Path(os.environ.get("CCMORPH_LIB_DIR") or
+            HERE.parent.parent / "lib").parent / "libexec" / "ccmorph-core"
 STATE_ROOT = Path(os.environ.get("CCMORPH_STATE_DIR") or
                   Path(os.environ.get("XDG_CONFIG_HOME") or Path.home() / ".config") / "ccmorph")
 LOGS = STATE_ROOT / "profiles" / ".rc-bridge" / "logs"
