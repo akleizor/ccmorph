@@ -180,44 +180,26 @@ func formatToolFooter(tag string, tools []toolDef, choice *toolChoice) string {
 
 // parseToolResponse splits text into prose and any valid <tag>{...}</tag> tool
 // calls whose name is in allowed. Unrecognized or malformed tags stay in text.
+// Delegates to responseParser so batch and streaming share one implementation.
 func parseToolResponse(text, tag string, allowed map[string]bool) (string, []toolCall) {
 	if tag == "" || len(allowed) == 0 {
-		return text, nil
-	}
-	openTag := "<" + tag + ">"
-	closeTag := "</" + tag + ">"
-	first := strings.Index(text, openTag)
-	if first < 0 {
 		return text, nil
 	}
 	var (
 		prose strings.Builder
 		calls []toolCall
-		rest  = text
 	)
-	for {
-		start := strings.Index(rest, openTag)
-		if start < 0 {
-			prose.WriteString(rest)
-			break
+	p := newResponseParser(tag, allowed, nil)
+	handle := func(ev parsedEvent) {
+		switch ev.kind {
+		case parsedEventText:
+			prose.WriteString(ev.text)
+		case parsedEventTool:
+			calls = append(calls, ev.call)
 		}
-		afterOpen := rest[start+len(openTag):]
-		end := strings.Index(afterOpen, closeTag)
-		if end < 0 {
-			// Unclosed tag: leave verbatim so nothing is silently lost.
-			prose.WriteString(rest)
-			break
-		}
-		payload := strings.TrimSpace(afterOpen[:end])
-		if call, ok := decodeToolCall(payload, allowed); ok {
-			prose.WriteString(stripTrailingFenceOpen(rest[:start]))
-			calls = append(calls, call)
-			rest = stripLeadingFenceClose(afterOpen[end+len(closeTag):])
-			continue
-		}
-		prose.WriteString(rest[:start+len(openTag)+end+len(closeTag)])
-		rest = afterOpen[end+len(closeTag):]
 	}
+	p.feed(text, handle)
+	p.finish(handle)
 	if len(calls) == 0 {
 		return text, nil
 	}
@@ -350,142 +332,284 @@ func partialSuffixLen(s string, needles []string) int {
 	return best
 }
 
-type toolHeaderStatus int
+type parsedEventKind int
 
 const (
-	toolHeaderNeedMore toolHeaderStatus = iota
-	toolHeaderMatched
-	toolHeaderMismatch
+	parsedEventText parsedEventKind = iota
+	parsedEventTool
+	parsedEventStop
 )
 
-type headerCursor struct {
-	s string
-	i int
+type parsedEvent struct {
+	kind parsedEventKind
+	text string
+	call toolCall
+	stop string
 }
 
-func (c *headerCursor) skipWS() {
-	for c.i < len(c.s) && (c.s[c.i] == ' ' || c.s[c.i] == '\t' || c.s[c.i] == '\r' || c.s[c.i] == '\n') {
-		c.i++
-	}
+// responseParser is the single incremental parser shared by both streaming
+// (streamTurn) and non-streaming (anthropicMessageWithTools) responses.
+// Prose streams live while tool calls buffer inside <tag>...</tag> until the
+// closing tag arrives and JSON decodes cleanly, guaranteeing streaming and
+// batch produce identical blocks regardless of chunk boundaries.
+type responseParser struct {
+	openTag   string
+	closeTag  string
+	allowed   map[string]bool
+	stops     []string
+	needles   []string
+	buf       string
+	preTag    string
+	inTag     bool
+	afterTool bool
+	stopped   bool
 }
 
-func (c *headerCursor) expect(ch byte) toolHeaderStatus {
-	c.skipWS()
-	if c.i >= len(c.s) {
-		return toolHeaderNeedMore
+func newResponseParser(tag string, allowed map[string]bool, stops []string) *responseParser {
+	p := &responseParser{
+		allowed: allowed,
+		stops:   stops,
 	}
-	if c.s[c.i] != ch {
-		return toolHeaderMismatch
+	if tag != "" && len(allowed) > 0 {
+		p.openTag = "<" + tag + ">"
+		p.closeTag = "</" + tag + ">"
+		p.needles = append(p.needles, p.openTag)
 	}
-	c.i++
-	return toolHeaderMatched
+	for _, st := range stops {
+		if st != "" {
+			p.needles = append(p.needles, st)
+		}
+	}
+	return p
 }
 
-func (c *headerCursor) readString() (string, toolHeaderStatus) {
-	c.skipWS()
-	if c.i >= len(c.s) {
-		return "", toolHeaderNeedMore
+func (p *responseParser) emitLiteralWithStops(s string, emit func(parsedEvent)) {
+	if s == "" || p.stopped {
+		return
 	}
-	if c.s[c.i] != '"' {
-		return "", toolHeaderMismatch
+	if len(p.stops) > 0 {
+		if trimmed, matched := applyStopSequences(s, p.stops); matched != "" {
+			if trimmed != "" {
+				emit(parsedEvent{kind: parsedEventText, text: trimmed})
+			}
+			emit(parsedEvent{kind: parsedEventStop, stop: matched})
+			p.stopped = true
+			p.buf = ""
+			return
+		}
 	}
-	start := c.i
-	esc := false
-	for i := start + 1; i < len(c.s); i++ {
-		if esc {
-			esc = false
+	emit(parsedEvent{kind: parsedEventText, text: s})
+}
+
+func (p *responseParser) feed(chunk string, emit func(parsedEvent)) {
+	if chunk == "" || p.stopped {
+		return
+	}
+	p.buf += chunk
+	if len(p.needles) == 0 {
+		out := p.buf
+		p.buf = ""
+		emit(parsedEvent{kind: parsedEventText, text: out})
+		return
+	}
+	for !p.stopped {
+		if p.inTag {
+			end := strings.Index(p.buf, p.closeTag)
+			openIdx := strings.Index(p.buf, p.openTag)
+			if openIdx >= 0 && (end < 0 || openIdx < end) {
+				// Unclosed <tag> before another <tag>: flush the first literally
+				// and re-enter tag state on the second.
+				literal := p.preTag + p.openTag + p.buf[:openIdx]
+				p.preTag = ""
+				p.buf = p.buf[openIdx+len(p.openTag):]
+				p.emitLiteralWithStops(literal, emit)
+				continue
+			}
+			if end < 0 {
+				return
+			}
+			payload := strings.TrimSpace(p.buf[:end])
+			after := p.buf[end+len(p.closeTag):]
+			p.inTag = false
+			if call, ok := decodeToolCall(payload, p.allowed); ok {
+				if stripped := stripTrailingFenceOpen(p.preTag); stripped != "" {
+					p.emitLiteralWithStops(stripped, emit)
+				}
+				p.preTag = ""
+				if !p.stopped {
+					emit(parsedEvent{kind: parsedEventTool, call: call})
+					p.afterTool = true
+					p.buf = after
+				}
+				continue
+			}
+			literal := p.preTag + p.openTag + p.buf[:end+len(p.closeTag)]
+			p.preTag = ""
+			p.buf = after
+			p.emitLiteralWithStops(literal, emit)
 			continue
 		}
-		if c.s[i] == '\\' {
-			esc = true
+
+		if p.afterTool {
+			rest, status := consumeLeadingFenceClose(p.buf)
+			if status == fenceNeedMore {
+				return
+			}
+			p.afterTool = false
+			p.buf = rest
+		}
+
+		tagIdx := -1
+		if p.openTag != "" {
+			tagIdx = strings.Index(p.buf, p.openTag)
+		}
+		trimmed, matched := applyStopSequences(p.buf, p.stops)
+		if matched != "" && (tagIdx < 0 || len(trimmed) < tagIdx) {
+			if trimmed != "" {
+				emit(parsedEvent{kind: parsedEventText, text: trimmed})
+			}
+			emit(parsedEvent{kind: parsedEventStop, stop: matched})
+			p.stopped = true
+			p.buf = ""
+			return
+		}
+		if tagIdx >= 0 {
+			p.preTag = p.buf[:tagIdx]
+			p.buf = p.buf[tagIdx+len(p.openTag):]
+			p.inTag = true
 			continue
 		}
-		if c.s[i] == '"' {
-			var val string
-			if err := json.Unmarshal([]byte(c.s[start:i+1]), &val); err != nil {
-				return "", toolHeaderMismatch
-			}
-			c.i = i + 1
-			return val, toolHeaderMatched
+
+		hold := partialSuffixLen(p.buf, p.needles)
+		if p.openTag != "" {
+			hold += fenceOpenHoldback(p.buf[:len(p.buf)-hold])
 		}
+		if flushLen := len(p.buf) - hold; flushLen > 0 {
+			emit(parsedEvent{kind: parsedEventText, text: p.buf[:flushLen]})
+			p.buf = p.buf[flushLen:]
+		}
+		return
 	}
-	return "", toolHeaderNeedMore
 }
 
-// matchToolStreamHeader inspects the bytes immediately following <toolTag> to
-// recognize the standard `{"name":"<tool>","input":{` prefix so streamTurn can
-// emit content_block_start and stream input_json_delta live as agy writes large
-// tool arguments. Any other valid shape (e.g. "input" before "name" or omitted
-// "input") returns toolHeaderMismatch and falls back to parseToolResponse.
-func matchToolStreamHeader(s string) (name string, inputStart int, st toolHeaderStatus) {
-	c := headerCursor{s: s}
-	if st = c.expect('{'); st != toolHeaderMatched {
-		return "", 0, st
+func (p *responseParser) finish(emit func(parsedEvent)) {
+	if p.stopped {
+		return
 	}
-	key, st := c.readString()
-	if st != toolHeaderMatched {
-		return "", 0, st
+	if p.inTag {
+		p.inTag = false
+		p.buf = p.preTag + p.openTag + p.buf
+		p.preTag = ""
 	}
-	if key != "name" {
-		return "", 0, toolHeaderMismatch
+	if p.afterTool {
+		p.afterTool = false
+		p.buf = stripLeadingFenceClose(p.buf)
 	}
-	if st = c.expect(':'); st != toolHeaderMatched {
-		return "", 0, st
+	if p.buf != "" {
+		rem := p.buf
+		p.buf = ""
+		p.emitLiteralWithStops(rem, emit)
 	}
-	name, st = c.readString()
-	if st != toolHeaderMatched {
-		return "", 0, st
-	}
-	if st = c.expect(','); st != toolHeaderMatched {
-		return "", 0, st
-	}
-	key, st = c.readString()
-	if st != toolHeaderMatched {
-		return "", 0, st
-	}
-	if key != "input" && key != "arguments" {
-		return "", 0, toolHeaderMismatch
-	}
-	if st = c.expect(':'); st != toolHeaderMatched {
-		return "", 0, st
-	}
-	c.skipWS()
-	if c.i >= len(c.s) {
-		return "", 0, toolHeaderNeedMore
-	}
-	if c.s[c.i] != '{' {
-		return "", 0, toolHeaderMismatch
-	}
-	return name, c.i, toolHeaderMatched
 }
 
-// scanJSONObjectChunk advances a balanced JSON object brace tracker across
-// chunk starting from depth/inStr/esc. It returns the index of the closing '}'
-// that brings depth back to 0, or -1 if the object continues past chunk.
-func scanJSONObjectChunk(chunk string, depth int, inStr, esc bool) (endIdx int, newDepth int, newInStr, newEsc bool) {
-	for i := 0; i < len(chunk); i++ {
-		c := chunk[i]
-		if inStr {
-			if esc {
-				esc = false
-			} else if c == '\\' {
-				esc = true
-			} else if c == '"' {
-				inStr = false
-			}
-			continue
-		}
-		switch c {
-		case '"':
-			inStr = true
-		case '{':
-			depth++
-		case '}':
-			depth--
-			if depth == 0 {
-				return i, 0, false, false
-			}
-		}
+type fenceMatchStatus int
+
+const (
+	fenceNoMatch fenceMatchStatus = iota
+	fenceMatched
+	fenceNeedMore
+)
+
+// consumeLeadingFenceClose mirrors stripLeadingFenceClose incrementally so
+// chunk boundaries right after </tag> strip closing ``` lines identically.
+func consumeLeadingFenceClose(s string) (string, fenceMatchStatus) {
+	i := 0
+	for i < len(s) && (s[i] == ' ' || s[i] == '\t' || s[i] == '\r' || s[i] == '\n') {
+		i++
 	}
-	return -1, depth, inStr, esc
+	if i == len(s) {
+		return s, fenceNeedMore
+	}
+	rem := s[i:]
+	if len(rem) < 3 {
+		if strings.HasPrefix("```", rem) {
+			return s, fenceNeedMore
+		}
+		return s, fenceNoMatch
+	}
+	if !strings.HasPrefix(rem, "```") {
+		return s, fenceNoMatch
+	}
+	j := 3
+	for j < len(rem) && (rem[j] == ' ' || rem[j] == '\t' || rem[j] == '\r') {
+		j++
+	}
+	if j == len(rem) {
+		return s, fenceNeedMore
+	}
+	if rem[j] == '\n' {
+		return rem[j+1:], fenceMatched
+	}
+	return s, fenceNoMatch
+}
+
+// fenceOpenHoldback returns the trailing byte count of s that could still be
+// stripped by stripTrailingFenceOpen if <openTag> arrives in the next chunk.
+func fenceOpenHoldback(s string) int {
+	if s == "" {
+		return 0
+	}
+	trimmedRight := strings.TrimRight(s, " \t\r\n")
+	// Check whether the final non-blank line is a fence open line (or prefix).
+	lineStart := 0
+	if idx := strings.LastIndexByte(trimmedRight, '\n'); idx >= 0 {
+		lineStart = idx + 1
+	}
+	if lineStart < len(s) && isPotentialFenceOpen(s[lineStart:]) {
+		return len(s) - lineStart
+	}
+	// If there is a trailing incomplete line containing only horizontal spaces
+	// (e.g. "Hello\n  "), hold those spaces in case "```" arrives next.
+	if nl := strings.LastIndexByte(s, '\n'); nl >= 0 {
+		tail := s[nl+1:]
+		if tail != "" && strings.Trim(tail, " \t") == "" {
+			return len(tail)
+		}
+	} else if strings.Trim(s, " \t") == "" {
+		return len(s)
+	}
+	return 0
+}
+
+func isPotentialFenceOpen(s string) bool {
+	i := 0
+	for i < len(s) && (s[i] == ' ' || s[i] == '\t') {
+		i++
+	}
+	if i == len(s) {
+		return false
+	}
+	ticks := 0
+	for i < len(s) && s[i] == '`' && ticks < 3 {
+		ticks++
+		i++
+	}
+	if ticks == 0 {
+		return false
+	}
+	if ticks < 3 {
+		return i == len(s)
+	}
+	// Matched ```: allow optional fence info chars followed by trailing WS/newlines.
+	infoStart := i
+	for i < len(s) && s[i] != ' ' && s[i] != '\t' && s[i] != '\r' && s[i] != '\n' {
+		i++
+	}
+	if !isFenceInfo(s[infoStart:i]) {
+		return false
+	}
+	for i < len(s) && (s[i] == ' ' || s[i] == '\t' || s[i] == '\r' || s[i] == '\n') {
+		i++
+	}
+	return i == len(s)
 }
