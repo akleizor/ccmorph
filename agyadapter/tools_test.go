@@ -11,9 +11,8 @@ import (
 	"time"
 )
 
-// toolRespondingAgy writes a shell stub that handles both `agy acp --stdio`
-// (default) and stream-json print mode (`--json-schema`), extracting the
-// per-turn nonce tag from the incoming prompt and emitting the requested shape.
+// toolRespondingAgy writes a shell stub that handles `agy acp --stdio`,
+// extracting the per-turn nonce tag from the incoming prompt and emitting the requested shape.
 func toolRespondingAgy(t *testing.T, mode string) (string, string) {
 	t.Helper()
 	dir := t.TempDir()
@@ -249,10 +248,11 @@ func TestStopSequencesAndCLIOptions(t *testing.T) {
 		}
 	})
 
-	t.Run("argv passes --disable-slash-commands, stripped [1m] model, --effort on bare model, --json-schema, and isolated WorkDir", func(t *testing.T) {
+	t.Run("ACP strips [1m] model, sets thought_level on bare model, injects json_schema prompt, and isolates WorkDir", func(t *testing.T) {
 		agy, dir := toolRespondingAgy(t, "plain")
 		workDir := t.TempDir()
 		s := &Server{Agy: agy, WorkDir: workDir}
+		t.Cleanup(s.Close)
 		body := `{
 			"model":"model-beta[1m]",
 			"output_config":{"effort":"high","format":{"type":"json_schema","schema":{"type":"object","properties":{"ok":{"type":"boolean"}}}}},
@@ -263,27 +263,15 @@ func TestStopSequencesAndCLIOptions(t *testing.T) {
 		if rec.Code != http.StatusOK {
 			t.Fatalf("status %d: %s", rec.Code, rec.Body.String())
 		}
-		args := stubArgv(t, dir)
-		if !hasPair(args, "--model", "model-beta") {
-			t.Fatalf("argv = %v, want [1m] stripped from --model", args)
+		acpLog := readStubFile(t, dir, "acp.jsonl")
+		if !strings.Contains(acpLog, `"modelId":"model-beta"`) {
+			t.Fatalf("acp log missing stripped modelId=model-beta:\n%s", acpLog)
 		}
-		if !hasPair(args, "--effort", "high") {
-			t.Fatalf("argv = %v, want --effort high for bare model", args)
+		if !strings.Contains(acpLog, `"configId":"thought_level"`) || !strings.Contains(acpLog, `"value":"high"`) {
+			t.Fatalf("acp log missing thought_level=high:\n%s", acpLog)
 		}
-		if !hasPair(args, "--json-schema", `{"type":"object","properties":{"ok":{"type":"boolean"}}}`) {
-			t.Fatalf("argv = %v, want compact --json-schema", args)
-		}
-		foundDisableSlash := false
-		for _, a := range args {
-			if a == "--disable-slash-commands" {
-				foundDisableSlash = true
-			}
-		}
-		if !foundDisableSlash {
-			t.Fatalf("argv = %v, want --disable-slash-commands", args)
-		}
-		if !hasPair(args, "--settings", `{"toolPermission":"strict"}`) {
-			t.Fatalf("argv = %v, want --settings strict toolPermission", args)
+		if !strings.Contains(acpLog, `\"type\":\"object\",\"properties\":{\"ok\":{\"type\":\"boolean\"}}`) {
+			t.Fatalf("acp log missing compact json_schema instruction:\n%s", acpLog)
 		}
 		gotCwd, err := filepath.EvalSymlinks(strings.TrimSpace(readStubFile(t, dir, "cwd")))
 		if err != nil {
@@ -314,10 +302,10 @@ func TestStopSequencesAndCLIOptions(t *testing.T) {
 	})
 }
 
-func TestLiveToolInputJSONDeltaStreaming(t *testing.T) {
+func TestSingleParserStreamingToolCallsAndKeepalive(t *testing.T) {
 	toolsJSON := `[{"name":"Write","description":"Write file","input_schema":{"type":"object"}},{"name":"Bash","description":"Run shell","input_schema":{"type":"object"}}]`
 
-	t.Run("streams input_json_delta incrementally across chunks with brace inside string", func(t *testing.T) {
+	t.Run("buffers multi-chunk tool JSON with brace inside string until </tag> and emits validated tool_use", func(t *testing.T) {
 		agy, _ := toolRespondingAgy(t, "stream_chunks")
 		s := &Server{Agy: agy}
 		t.Cleanup(s.Close)
@@ -346,13 +334,12 @@ func TestLiveToolInputJSONDeltaStreaming(t *testing.T) {
 				}
 			}
 		}
-		if len(deltas) < 2 {
-			t.Fatalf("expected >= 2 incremental input_json_delta chunks, got %d (%v)\nSSE:\n%s", len(deltas), deltas, sse)
+		if len(deltas) != 1 {
+			t.Fatalf("expected 1 validated input_json_delta chunk, got %d (%v)\nSSE:\n%s", len(deltas), deltas, sse)
 		}
 		var parsed map[string]string
-		joined := strings.Join(deltas, "")
-		if err := json.Unmarshal([]byte(joined), &parsed); err != nil {
-			t.Fatalf("joined partial_json %q is invalid JSON: %v", joined, err)
+		if err := json.Unmarshal([]byte(deltas[0]), &parsed); err != nil {
+			t.Fatalf("partial_json %q is invalid JSON: %v", deltas[0], err)
 		}
 		if parsed["path"] != "a.go" || parsed["content"] != "hello } world" {
 			t.Fatalf("parsed tool input = %+v", parsed)
@@ -362,7 +349,7 @@ func TestLiveToolInputJSONDeltaStreaming(t *testing.T) {
 		}
 	})
 
-	t.Run("input-before-name shape falls back cleanly to parseToolResponse", func(t *testing.T) {
+	t.Run("input-before-name shape parses cleanly through the same single parser", func(t *testing.T) {
 		agy, _ := toolRespondingAgy(t, "input_first_fallback")
 		s := &Server{Agy: agy}
 		t.Cleanup(s.Close)
@@ -371,7 +358,25 @@ func TestLiveToolInputJSONDeltaStreaming(t *testing.T) {
 		s.Handler().ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/v1/messages", strings.NewReader(body)))
 		sse := rec.Body.String()
 		if !strings.Contains(sse, `"name":"Bash"`) || !strings.Contains(sse, `\"command\":\"ls\"`) || !strings.Contains(sse, `"stop_reason":"tool_use"`) {
-			t.Fatalf("fallback tool call missing:\n%s", sse)
+			t.Fatalf("tool call missing:\n%s", sse)
+		}
+	})
+
+	t.Run("emits SSE ping keepalive while buffering inside <tag>", func(t *testing.T) {
+		orig := ssePingInterval
+		ssePingInterval = time.Millisecond
+		t.Cleanup(func() { ssePingInterval = orig })
+
+		rec := httptest.NewRecorder()
+		tag := "ccmorph_tool_call_ping"
+		turn := newStreamTurn(rec, "msg_ping", "m", tag, map[string]bool{"Write": true}, nil, false)
+		turn.delta("<" + tag + `>{"name":"Write","input":{"path":"a.go","content":"part1`)
+		time.Sleep(5 * time.Millisecond)
+		turn.delta(`mid`)
+		turn.delta(`part2"}}</` + tag + ">")
+		turn.finishBlocks(Result{})
+		if !strings.Contains(rec.Body.String(), "event: ping\ndata: {\"type\":\"ping\"}\n\n") {
+			t.Fatalf("expected SSE ping keepalive while buffering tool call:\n%s", rec.Body.String())
 		}
 	})
 }
@@ -517,9 +522,6 @@ func TestStreamTurnInterleavedThoughtDuringToolInputDoesNotCorruptTool(t *testin
 	if stopReason != "tool_use" {
 		t.Fatalf("stopReason = %q, want tool_use", stopReason)
 	}
-	if turn.corruptedTool {
-		t.Fatalf("tool call unexpectedly marked corruptedTool")
-	}
 	if len(turn.emitted) != 1 {
 		t.Fatalf("emitted blocks = %d, want 1: %#v", len(turn.emitted), turn.emitted)
 	}
@@ -534,25 +536,235 @@ func TestStreamTurnMissingCloseTagPreservesNextToolAndTrailingProse(t *testing.T
 	tag := "ccmorph_tool_call_test"
 	allowed := map[string]bool{"Read": true, "Grep": true}
 
-	// Case 1: first tool omits </tag> before a second <tag>...</tag>.
+	// Case 1: unclosed first <tag> before a valid second <tag>...</tag> keeps
+	// the first literal and executes the second cleanly without swallowing it.
 	rec1 := httptest.NewRecorder()
 	t1 := newStreamTurn(rec1, "msg_1", "m", tag, allowed, nil, false)
 	t1.delta(`<` + tag + `>{"name":"Read","input":{"path":"a.go"}}}` + "\n" + `<` + tag + `>{"name":"Grep","input":{"pattern":"ok"}}</` + tag + `>`)
 	sr1, _ := t1.finishBlocks(Result{})
-	if sr1 != "tool_use" || t1.emittedTools != 2 {
-		t.Fatalf("missing </tag> before 2nd tool: stopReason=%q emittedTools=%d emitted=%#v", sr1, t1.emittedTools, t1.emitted)
+	if sr1 != "tool_use" || t1.emittedTools != 1 || !strings.Contains(rec1.Body.String(), `"name":"Grep"`) {
+		t.Fatalf("missing </tag> before 2nd tool: stopReason=%q emittedTools=%d sse=%s", sr1, t1.emittedTools, rec1.Body.String())
 	}
 
-	// Case 2: trailing prose after a tool call that omitted </tag>.
+	// Case 2: unclosed <tag> followed by trailing prose stays prose (never
+	// silently drops trailing text or emits a broken tool_use).
 	rec2 := httptest.NewRecorder()
 	t2 := newStreamTurn(rec2, "msg_2", "m", tag, allowed, nil, false)
 	t2.delta(`<` + tag + `>{"name":"Read","input":{"path":"a.go"}}}` + "\nDone!")
 	sr2, _ := t2.finishBlocks(Result{})
-	if sr2 != "tool_use" {
-		t.Fatalf("stopReason = %q, want tool_use", sr2)
+	if sr2 != "end_turn" || t2.emittedTools != 0 {
+		t.Fatalf("unclosed tag should fall back to end_turn prose: stopReason=%q emittedTools=%d", sr2, t2.emittedTools)
 	}
 	if !strings.Contains(rec2.Body.String(), "Done!") {
-		t.Fatalf("trailing prose dropped after missing </tag>: %s", rec2.Body.String())
+		t.Fatalf("trailing prose dropped after unclosed tag: %s", rec2.Body.String())
+	}
+}
+
+// reassembleSSE parses raw Anthropic SSE output back into content blocks,
+// stop_reason, and stop_sequence the same way Claude Code reconstructs a turn.
+func reassembleSSE(t *testing.T, sse string) (blocks []any, stopReason string, stopSeq any) {
+	t.Helper()
+	type openBlk struct {
+		kind     string
+		id, name string
+		buf      strings.Builder
+	}
+	var cur *openBlk
+	for _, frame := range strings.Split(sse, "\n\n") {
+		var event, data string
+		for _, line := range strings.Split(frame, "\n") {
+			if v, ok := strings.CutPrefix(line, "event: "); ok {
+				event = v
+			} else if v, ok := strings.CutPrefix(line, "data: "); ok {
+				data = v
+			}
+		}
+		if data == "" {
+			continue
+		}
+		switch event {
+		case "content_block_start":
+			var ev struct {
+				ContentBlock struct {
+					Type string `json:"type"`
+					ID   string `json:"id"`
+					Name string `json:"name"`
+				} `json:"content_block"`
+			}
+			if err := json.Unmarshal([]byte(data), &ev); err != nil {
+				t.Fatalf("decode content_block_start: %v", err)
+			}
+			cur = &openBlk{kind: ev.ContentBlock.Type, id: ev.ContentBlock.ID, name: ev.ContentBlock.Name}
+		case "content_block_delta":
+			var ev struct {
+				Delta struct {
+					Type        string `json:"type"`
+					Text        string `json:"text"`
+					Thinking    string `json:"thinking"`
+					PartialJSON string `json:"partial_json"`
+				} `json:"delta"`
+			}
+			if err := json.Unmarshal([]byte(data), &ev); err != nil {
+				t.Fatalf("decode content_block_delta: %v", err)
+			}
+			if cur != nil {
+				switch ev.Delta.Type {
+				case "text_delta":
+					cur.buf.WriteString(ev.Delta.Text)
+				case "thinking_delta":
+					cur.buf.WriteString(ev.Delta.Thinking)
+				case "input_json_delta":
+					cur.buf.WriteString(ev.Delta.PartialJSON)
+				}
+			}
+		case "content_block_stop":
+			if cur == nil {
+				continue
+			}
+			switch cur.kind {
+			case "text":
+				blocks = append(blocks, map[string]any{"type": "text", "text": cur.buf.String()})
+			case "thinking":
+				blocks = append(blocks, map[string]any{"type": "thinking", "thinking": cur.buf.String()})
+			case "tool_use":
+				var inp any
+				if err := json.Unmarshal([]byte(cur.buf.String()), &inp); err != nil {
+					t.Fatalf("SSE tool_use JSON invalid (%q): %v", cur.buf.String(), err)
+				}
+				blocks = append(blocks, map[string]any{
+					"type":  "tool_use",
+					"id":    cur.id,
+					"name":  cur.name,
+					"input": inp,
+				})
+			}
+			cur = nil
+		case "message_delta":
+			var ev struct {
+				Delta struct {
+					StopReason   string `json:"stop_reason"`
+					StopSequence any    `json:"stop_sequence"`
+				} `json:"delta"`
+			}
+			if err := json.Unmarshal([]byte(data), &ev); err != nil {
+				t.Fatalf("decode message_delta: %v", err)
+			}
+			stopReason = ev.Delta.StopReason
+			stopSeq = ev.Delta.StopSequence
+		}
+	}
+	return blocks, stopReason, stopSeq
+}
+
+// normalizeBlocks strips random toolu_ IDs and normalizes json.RawMessage so
+// streaming and batch outputs can be compared structurally.
+func normalizeBlocks(t *testing.T, blocks []any) string {
+	t.Helper()
+	var norm []any
+	for _, raw := range blocks {
+		m, ok := raw.(map[string]any)
+		if !ok {
+			continue
+		}
+		cp := make(map[string]any, len(m))
+		for k, v := range m {
+			if k == "id" {
+				cp[k] = "ID"
+				continue
+			}
+			if rm, ok := v.(json.RawMessage); ok {
+				var parsed any
+				if err := json.Unmarshal(rm, &parsed); err == nil {
+					v = parsed
+				}
+			}
+			cp[k] = v
+		}
+		norm = append(norm, cp)
+	}
+	out, err := json.Marshal(norm)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return string(out)
+}
+
+func TestResponseParserChunkParityWithBatch(t *testing.T) {
+	const tag = "ccmorph_tool_call_parity"
+	allowed := map[string]bool{"Read": true, "Grep": true, "Write": true}
+	stops := []string{"STOP_NOW"}
+
+	cases := []struct {
+		name string
+		raw  string
+	}{
+		{"plain", "Just a plain answer."},
+		{"empty", ""},
+		{"fenced_tool", "Let me check.\n```xml\n<" + tag + `>{"name":"Read","input":{"path":"a.go"}}</` + tag + ">\n```\n"},
+		{"indented_fence", "Intro\n  ```json\n\n<" + tag + `>{"name":"Read","input":{"path":"a.go"}}</` + tag + ">\n```\nTail text"},
+		{"parallel_tools", "Checking.\n<" + tag + `>{"name":"Read","input":{"path":"a.go"}}</` + tag + ">\n<" + tag + `>{"name":"Grep","arguments":{"pattern":"x"}}</` + tag + ">"},
+		{"reversed_keys", "<" + tag + `>{"input":{"path":"b.go"},"name":"Read"}</` + tag + ">"},
+		{"unclosed_before_valid", "<" + tag + `>{"name":"Read","input":{"path":"half` + "\n<" + tag + `>{"name":"Grep","input":{"pattern":"ok"}}</` + tag + ">"},
+		{"unclosed_eof", "Start <" + tag + `>{"name":"Read","input":{"path":"half`},
+		{"invalid_tool_name", "Before <" + tag + `>{"name":"Unknown","input":{}}</` + tag + "> after"},
+		{"stop_before_tool", "Hello STOP_NOW <" + tag + `>{"name":"Read","input":{"path":"a.go"}}</` + tag + ">"},
+		{"stop_after_tool", "<" + tag + `>{"name":"Read","input":{"path":"a.go"}}</` + tag + "> tail STOP_NOW ignored"},
+		{"stop_inside_bad_tag", "Hi <" + tag + `>not-json STOP_NOW</` + tag + "> rest"},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			batch := anthropicMessageWithTools("msg_b", "m", Result{Response: tc.raw}, tag, allowed, stops, false)
+			batchRawBlocks := batch["content"].([]map[string]any)
+			batchBlocks := make([]any, len(batchRawBlocks))
+			for i, b := range batchRawBlocks {
+				batchBlocks[i] = b
+			}
+			wantNorm := normalizeBlocks(t, batchBlocks)
+			wantSR := batch["stop_reason"].(string)
+			wantSS := batch["stop_sequence"]
+
+			for _, step := range []int{1, 2, 7, len(tc.raw) + 1} {
+				rec := httptest.NewRecorder()
+				turn := newStreamTurn(rec, "msg_s", "m", tag, allowed, stops, false)
+				for i := 0; i < len(tc.raw); i += step {
+					end := min(i+step, len(tc.raw))
+					turn.delta(tc.raw[i:end])
+				}
+				sr, ss := turn.finishBlocks(Result{Response: tc.raw})
+				turn.finishMessage(Result{}, sr, ss)
+
+				gotBlocks, gotSR, gotSS := reassembleSSE(t, rec.Body.String())
+				gotNorm := normalizeBlocks(t, gotBlocks)
+				if gotNorm != wantNorm || gotSR != wantSR || gotSS != wantSS {
+					t.Fatalf("step=%d mismatch:\n  got:  blocks=%s sr=%q ss=%v\n  want: blocks=%s sr=%q ss=%v",
+						step, gotNorm, gotSR, gotSS, wantNorm, wantSR, wantSS)
+				}
+			}
+		})
+	}
+}
+
+func TestStreamTurnSSEReassembledMessageDigestMatchesEmitted(t *testing.T) {
+	const tag = "ccmorph_tool_call_digest"
+	allowed := map[string]bool{"Read": true, "Grep": true}
+	raw := "Thinking done.\n<" + tag + `>{"name":"Read","input":{"z":1,"a":"foo"}}</` + tag + ">\n<" + tag + `>{"name":"Grep","arguments":{"pattern":"bar"}}</` + tag + ">\nTrailing note."
+
+	rec := httptest.NewRecorder()
+	turn := newStreamTurn(rec, "msg_d", "m", tag, allowed, nil, true)
+	turn.thought("step 1 reasoning")
+	for i := 0; i < len(raw); i += 5 {
+		end := min(i+5, len(raw))
+		turn.delta(raw[i:end])
+	}
+	sr, ss := turn.finishBlocks(Result{Thought: "step 1 reasoning", Response: raw})
+	turn.finishMessage(Result{}, sr, ss)
+
+	reassembled, _, _ := reassembleSSE(t, rec.Body.String())
+	gotDigest := messageDigest(message{Role: "assistant", Content: reassembled})
+	wantDigest := messageDigest(message{Role: "assistant", Content: turn.emitted})
+	if gotDigest != wantDigest {
+		t.Fatalf("SSE reassembled messageDigest != turn.emitted digest\nreassembled=%#v\nemitted=%#v", reassembled, turn.emitted)
 	}
 }
 

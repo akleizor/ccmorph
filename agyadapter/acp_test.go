@@ -1756,8 +1756,8 @@ func TestACPForcedToolChoicePreservesContinuation(t *testing.T) {
 	}
 }
 
-func TestACPTruncatedStreamToolUseNotRecordedInStore(t *testing.T) {
-	agy, logPath, _ := fullCapACPAgy(t, `
+func TestACPTruncatedStreamToolTagEmitsProseNotToolUse(t *testing.T) {
+	agy, _, _ := fullCapACPAgy(t, `
       if [ "$turn_n" = "1" ]; then
         tag="$TRUNC_TAG"
         # Truncated JSON inside tool_use input (never closes brace or tag).
@@ -1776,12 +1776,12 @@ func TestACPTruncatedStreamToolUseNotRecordedInStore(t *testing.T) {
 	if rec.Code != http.StatusOK {
 		t.Fatalf("status=%d: %s", rec.Code, rec.Body.String())
 	}
-	if len(s.pool.store.entries) != 0 {
-		t.Fatalf("truncated streaming tool_use leaked into store: %d entries", len(s.pool.store.entries))
+	sse := rec.Body.String()
+	if strings.Contains(sse, `"type":"tool_use"`) {
+		t.Fatalf("truncated <tag> must not emit a broken tool_use block:\n%s", sse)
 	}
-	logRaw, _ := os.ReadFile(logPath)
-	if !strings.Contains(string(logRaw), `"method":"session/close"`) {
-		t.Fatalf("expected session/close for truncated streaming tool_use:\n%s", logRaw)
+	if !strings.Contains(sse, `"stop_reason":"end_turn"`) {
+		t.Fatalf("expected stop_reason end_turn for unclosed <tag>:\n%s", sse)
 	}
 }
 

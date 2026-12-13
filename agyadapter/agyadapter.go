@@ -3,31 +3,25 @@
 // Control at agy with full tool calling, effort, token counting, streaming,
 // error mapping, and model-catalogue caching.
 //
-// One HTTP request is one agy turn: text turns ride stdin as one stream-json
-// record rather than argv, and multimodal turns (base64 images or binary
-// documents, including those inside tool_result blocks) ride `agy acp --stdio`
-// as native ACP content blocks. agy's answer becomes an Anthropic message
-// (including tool_use blocks when the caller supplied tools). A streaming
-// client reads agy's own deltas as they are written; its terminal result closes
-// the stream with the turn's usage.
+// Every HTTP request runs over `agy acp --stdio` as native ACP JSON-RPC turns
+// (including multimodal images and binary documents). agy's answer becomes an
+// Anthropic message (with tool_use blocks when the caller supplied tools). A
+// streaming client reads agy's own deltas as they are written; its terminal
+// result closes the stream with the turn's usage.
 package agyadapter
 
 import (
-	"bufio"
 	"bytes"
 	"context"
 	"crypto/rand"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
-	"errors"
 	"fmt"
 	"io"
 	"net/http"
-	"os/exec"
 	"strings"
 	"sync"
-	"sync/atomic"
 	"syscall"
 	"time"
 
@@ -539,29 +533,20 @@ func (s *Server) messages(w http.ResponseWriter, r *http.Request) {
 	ctx, cancel := context.WithTimeout(r.Context(), turnTimeout)
 	defer cancel()
 	emitThinking := req.Thinking == nil || req.Thinking.Type != "disabled"
-	runTurn := func(onThought, onDelta func(string), onResult func(Result) ([32]byte, bool)) (Result, error) {
-		if opts.jsonSchema != "" && len(pt.media) == 0 {
-			res, err := runAgyWith(ctx, s.Agy, opts, pt.prompt, onThought, onDelta)
-			if err == nil && onResult != nil {
-				onResult(res)
-			}
-			return res, err
-		}
-		return s.pool.run(ctx, s.Agy, turnIn, onThought, onDelta, onResult)
-	}
 	id := "msg_" + randHex(12)
 	if req.Stream {
 		// One event stream written as agy produces the answer: thinking streams
-		// live via thinking_delta, prose streams live, and standard tool calls
-		// stream input_json_delta live as arguments are written.
+		// live via thinking_delta, prose streams live, and tool calls buffer
+		// until </tag> so only validated tool_use blocks are emitted (with
+		// periodic SSE ping keepalives while buffering large arguments).
 		turn := newStreamTurn(w, id, req.Model, pt.tag, pt.allowed, req.StopSequences, emitThinking)
 		var (
 			stopReason string
 			stopSeq    any
 		)
-		res, err := runTurn(turn.thought, turn.delta, func(res Result) ([32]byte, bool) {
+		res, err := s.pool.run(ctx, s.Agy, turnIn, turn.thought, turn.delta, func(res Result) ([32]byte, bool) {
 			stopReason, stopSeq = turn.finishBlocks(res)
-			return messageDigest(message{Role: "assistant", Content: turn.emitted}), !turn.stopped && !turn.corruptedTool
+			return messageDigest(message{Role: "assistant", Content: turn.emitted}), !turn.stopped
 		})
 		if err != nil {
 			turn.fail(err)
@@ -571,7 +556,7 @@ func (s *Server) messages(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var respMsg map[string]any
-	_, err = runTurn(nil, nil, func(res Result) ([32]byte, bool) {
+	_, err = s.pool.run(ctx, s.Agy, turnIn, nil, nil, func(res Result) ([32]byte, bool) {
 		respMsg = anthropicMessageWithTools(id, req.Model, res, pt.tag, pt.allowed, req.StopSequences, emitThinking)
 		blocks, _ := respMsg["content"].([]map[string]any)
 		return assistantBlocksDigest(blocks), respMsg["stop_reason"] != "stop_sequence"
@@ -844,78 +829,6 @@ func compactJSON(v any) string {
 	return string(out)
 }
 
-// streamMessage is the message object agy's one-record stream-json input
-// carries: the turn's prompt lives in its content, on stdin.
-type streamMessage struct {
-	Role    string `json:"role"`
-	Content string `json:"content"`
-}
-
-// streamEvent is one line of agy's `--output-format stream-json` NDJSON. The
-// terminal result event carries the turn's answer; init and step_update events
-// arrive first and are skipped here.
-type streamEvent struct {
-	Event  string          `json:"event"`
-	Result json.RawMessage `json:"result"`
-	// A step_update carries its payload under its own key, not `result`: that is
-	// where a turn's answer arrives while it is being written.
-	Step json.RawMessage `json:"step_update"`
-}
-
-// readAgyStream reads agy's event stream as it arrives. Each agent_response
-// delta is handed to onDelta the moment agy emits it, so a client sees the
-// answer being written instead of waiting out the whole turn; the terminal
-// result event carries the turn's usage and its final words.
-func readAgyStream(r io.Reader, onThought, onDelta func(string)) (Result, bool, error) {
-	var (
-		res        Result
-		thoughtBuf strings.Builder
-		found      bool
-	)
-	sc := bufio.NewScanner(r)
-	sc.Buffer(make([]byte, 0, 64*1024), 4<<20)
-	for sc.Scan() {
-		line := bytes.TrimSpace(sc.Bytes())
-		if len(line) == 0 || line[0] != '{' {
-			continue
-		}
-		var ev streamEvent
-		if err := json.Unmarshal(line, &ev); err != nil {
-			continue
-		}
-		switch ev.Event {
-		case "step_update":
-			var step struct {
-				TextDelta    string `json:"text_delta"`
-				ThoughtDelta string `json:"thought_delta"`
-			}
-			if json.Unmarshal(ev.Step, &step) == nil {
-				if step.ThoughtDelta != "" {
-					thoughtBuf.WriteString(step.ThoughtDelta)
-					if onThought != nil {
-						onThought(step.ThoughtDelta)
-					}
-				}
-				if step.TextDelta != "" && onDelta != nil {
-					onDelta(step.TextDelta)
-				}
-			}
-		case "result":
-			if err := json.Unmarshal(ev.Result, &res); err != nil {
-				return Result{}, false, fmt.Errorf("agy result event is not an object: %w", err)
-			}
-			found = true
-		}
-	}
-	if res.Thought == "" && thoughtBuf.Len() > 0 {
-		res.Thought = thoughtBuf.String()
-	}
-	if err := sc.Err(); err != nil {
-		return res, found, fmt.Errorf("read agy's stream: %w", err)
-	}
-	return res, found, nil
-}
-
 // termGrace is the time a cancelled turn's agy process group gets after SIGTERM
 // before escalating to SIGKILL; killConfirm bounds the wait for ESRCH after
 // SIGKILL. Together they finish well inside util.bridgeStop's 5s SIGTERM window
@@ -926,8 +839,8 @@ var (
 )
 
 // reapGroup ensures every process left in a cancelled turn's group is gone
-// before runAgy returns: if any descendant survived SIGTERM past termGrace,
-// it escalates the whole group to SIGKILL and waits for ESRCH.
+// before returning: if any descendant survived SIGTERM past termGrace, it
+// escalates the whole group to SIGKILL and waits for ESRCH.
 func reapGroup(pgid int, cancelNano int64) {
 	var grace time.Duration
 	if cancelNano > 0 {
@@ -954,106 +867,6 @@ func waitGroupGone(pgid int, d time.Duration) bool {
 		}
 		time.Sleep(50 * time.Millisecond)
 	}
-}
-
-// runAgy is one non-interactive turn with default options. Kept as a thin
-// wrapper around runAgyWith for callers and tests that pass only a model.
-func runAgy(ctx context.Context, agy, model, prompt string, onDelta func(string)) (Result, error) {
-	return runAgyWith(ctx, agy, agyOpts{model: model}, prompt, nil, onDelta)
-}
-
-// newAgyCmd builds an agy subprocess isolated into its own process group so
-// cancellation sends SIGTERM to the whole tree, WaitDelay bounds the direct
-// child and pipes, and reapGroup can confirm every descendant gone.
-func newAgyCmd(ctx context.Context, agy string, args []string, workDir string) (*exec.Cmd, *atomic.Int64) {
-	var cancelAt atomic.Int64
-	cmd := exec.CommandContext(ctx, agy, args...)
-	if workDir != "" {
-		cmd.Dir = workDir
-	}
-	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
-	cmd.Cancel = func() error {
-		cancelAt.Store(time.Now().UnixNano())
-		return syscall.Kill(-cmd.Process.Pid, syscall.SIGTERM)
-	}
-	cmd.WaitDelay = termGrace
-	return cmd, &cancelAt
-}
-
-// runAgyWith is one non-interactive agy turn. The prompt travels on stdin as
-// one stream-json record: argv is visible in the process table to every local
-// user for the whole turn, so conversation content never goes there. onDelta,
-// when set, receives agy's answer as it is written; a non-zero exit or a
-// result that is not SUCCESS carries agy's own words: the caller sees the same
-// refusal the CLI printed, never a bare status code.
-func runAgyWith(ctx context.Context, agy string, opts agyOpts, prompt string, onThought, onDelta func(string)) (Result, error) {
-	input, err := json.Marshal(map[string]any{
-		"event":   "user",
-		"message": streamMessage{Role: "user", Content: prompt},
-	})
-	if err != nil {
-		return Result{}, fmt.Errorf("encode this turn's prompt: %w", err)
-	}
-	// -p= is one token: a bare -p takes the next argument as its prompt, and
-	// the empty form sends print mode to stdin for its one turn. Strict
-	// toolPermission overrides any user settings.json always-proceed so agy
-	// cannot silently execute its own built-in tools behind the client harness.
-	args := []string{
-		"--input-format", "stream-json",
-		"--output-format", "stream-json",
-		"--disable-slash-commands",
-		"--settings", `{"toolPermission":"strict"}`,
-	}
-	if opts.model != "" {
-		args = append(args, "--model", opts.model)
-	}
-	if opts.effort != "" {
-		args = append(args, "--effort", opts.effort)
-	}
-	if opts.jsonSchema != "" {
-		args = append(args, "--json-schema", opts.jsonSchema)
-	}
-	args = append(args, "-p=")
-	cmd, cancelAt := newAgyCmd(ctx, agy, args, opts.workDir)
-	cmd.Stdin = bytes.NewReader(append(input, '\n'))
-	var stderr bytes.Buffer
-	cmd.Stderr = &stderr
-	stdout, err := cmd.StdoutPipe()
-	if err != nil {
-		return Result{}, fmt.Errorf("read agy's stream: %w", err)
-	}
-	if err := cmd.Start(); err != nil {
-		return Result{}, fmt.Errorf("start agy: %w", err)
-	}
-	pgid := cmd.Process.Pid
-	res, found, readErr := readAgyStream(stdout, onThought, onDelta)
-	waitErr := cmd.Wait()
-	if ctx.Err() != nil {
-		reapGroup(pgid, cancelAt.Load())
-	}
-	if readErr != nil {
-		return res, readErr
-	}
-	if waitErr != nil {
-		msg := strings.TrimSpace(stderr.String())
-		if msg == "" {
-			msg = strings.TrimSpace(res.Error)
-		}
-		if msg == "" {
-			msg = waitErr.Error()
-		}
-		return Result{}, errors.New(msg)
-	}
-	if !found {
-		return Result{}, errors.New("agy stream carried no result event")
-	}
-	if res.Status != "SUCCESS" {
-		if res.Error != "" {
-			return res, fmt.Errorf("agy reported %s: %s", res.Status, res.Error)
-		}
-		return res, fmt.Errorf("agy reported %s", res.Status)
-	}
-	return res, nil
 }
 
 // classifyAgyError maps agy CLI error text and AGY_ERROR JSON codes to the
@@ -1126,62 +939,77 @@ func usagePayload(res Result) map[string]int {
 }
 
 func anthropicMessageWithTools(id, model string, res Result, tag string, allowed map[string]bool, stops []string, emitThinking bool) map[string]any {
-	var thoughtBlocks []map[string]any
+	var (
+		content     []map[string]any
+		curText     strings.Builder
+		postToolWS  strings.Builder
+		hasTextOpen bool
+		toolCount   int
+		matchedStop string
+	)
 	if emitThinking && res.Thought != "" {
-		thoughtBlocks = append(thoughtBlocks, map[string]any{
+		content = append(content, map[string]any{
 			"type":      "thinking",
 			"thinking":  res.Thought,
 			"signature": agyThoughtSignature,
 		})
 	}
-	raw := res.Response
-	// If a stop sequence appears before the first tool open tag, stop there
-	// identically to the streaming path.
-	tagIdx := -1
-	if tag != "" {
-		tagIdx = strings.Index(raw, "<"+tag+">")
-	}
-	trimmed, matched := applyStopSequences(raw, stops)
-	if matched != "" && (tagIdx < 0 || len(trimmed) < tagIdx) {
-		content := append(thoughtBlocks, map[string]any{"type": "text", "text": trimmed})
-		return map[string]any{
-			"id":            id,
-			"type":          "message",
-			"role":          "assistant",
-			"model":         model,
-			"content":       content,
-			"stop_reason":   "stop_sequence",
-			"stop_sequence": matched,
-			"usage":         usagePayload(res),
+	flushText := func() {
+		if hasTextOpen {
+			content = append(content, map[string]any{"type": "text", "text": curText.String()})
+			curText.Reset()
+			hasTextOpen = false
 		}
 	}
-
-	prose, calls := parseToolResponse(raw, tag, allowed)
-	content := make([]map[string]any, 0, len(thoughtBlocks)+1+len(calls))
-	content = append(content, thoughtBlocks...)
-	stopReason := "end_turn"
-	var stopSeq any
-
-	if len(calls) > 0 {
-		if prose != "" {
-			content = append(content, map[string]any{"type": "text", "text": prose})
-		}
-		for _, c := range calls {
+	handle := func(ev parsedEvent) {
+		switch ev.kind {
+		case parsedEventText:
+			text := ev.text
+			if text == "" {
+				return
+			}
+			if toolCount > 0 && !hasTextOpen {
+				if strings.TrimSpace(text) == "" {
+					postToolWS.WriteString(text)
+					return
+				}
+				if postToolWS.Len() > 0 {
+					text = postToolWS.String() + text
+					postToolWS.Reset()
+				}
+			}
+			hasTextOpen = true
+			curText.WriteString(text)
+		case parsedEventTool:
+			flushText()
+			postToolWS.Reset()
+			toolCount++
 			content = append(content, map[string]any{
 				"type":  "tool_use",
-				"id":    c.ID,
-				"name":  c.Name,
-				"input": c.Input,
+				"id":    ev.call.ID,
+				"name":  ev.call.Name,
+				"input": ev.call.Input,
 			})
+		case parsedEventStop:
+			matchedStop = ev.stop
 		}
+	}
+	p := newResponseParser(tag, allowed, stops)
+	p.feed(res.Response, handle)
+	p.finish(handle)
+	flushText()
+
+	stopReason := "end_turn"
+	var stopSeq any
+	switch {
+	case toolCount > 0:
 		stopReason = "tool_use"
-	} else {
-		if matched != "" {
-			stopReason = "stop_sequence"
-			stopSeq = matched
-			raw = trimmed
-		}
-		content = append(content, map[string]any{"type": "text", "text": raw})
+	case matchedStop != "":
+		stopReason = "stop_sequence"
+		stopSeq = matchedStop
+	}
+	if len(content) == 0 {
+		content = append(content, map[string]any{"type": "text", "text": ""})
 	}
 	return map[string]any{
 		"id":            id,
@@ -1199,94 +1027,60 @@ const (
 	blockNone = iota
 	blockThinking
 	blockText
-	blockTool
 )
 
-const (
-	toolModeProse = iota
-	toolModeHeader
-	toolModeInput
-	toolModeTrailer
-	toolModeFallback
-)
+var ssePingInterval = 5 * time.Second
 
 // streamTurn writes one Anthropic event stream as agy produces the turn. Its
 // headers go out with the first emitted block, so a turn that fails before
 // writing anything still answers as a normal JSON error with the right status.
 // Thinking chunks stream via thinking_delta, prose streams via text_delta, and
-// standard `{"name":"...","input":{...}}` tool calls stream input_json_delta
-// live as agy writes arguments while any non-standard shape falls back cleanly
-// to parseToolResponse at turn end.
+// tool calls are parsed by the same incremental responseParser used for batch
+// responses (emitting periodic SSE ping keepalives while buffering inside <tag>).
 type streamTurn struct {
 	w            http.ResponseWriter
 	flush        http.Flusher
 	id           string
 	model        string
-	tag          string
-	openTag      string
-	closeTag     string
-	allowed      map[string]bool
-	stops        []string
-	needles      []string
 	emitThinking bool
+	parser       *responseParser
 
-	msgOpen       bool
-	openBlock     int
-	blockIdx      int
-	sawThought    bool
-	sawDelta      bool
-	emittedTools  int
-	stopped       bool
-	corruptedTool bool
-	matchedStop   string
+	msgOpen      bool
+	openBlock    int
+	blockIdx     int
+	sawThought   bool
+	sawDelta     bool
+	emittedTools int
+	stopped      bool
+	matchedStop  string
+	lastWrite    time.Time
 
-	pending    strings.Builder
 	postToolWS strings.Builder
-
-	toolMode  int
-	toolBuf   strings.Builder
-	jsonDepth int
-	jsonInStr bool
-	jsonEsc   bool
 
 	// Emitted non-thinking content blocks recorded so stateful ACP session
 	// tracking computes the exact assistant message digest Claude Code echoes
 	// back on the next turn.
-	emitted     []any
-	curText     strings.Builder
-	curToolID   string
-	curToolName string
-	curToolJSON strings.Builder
+	emitted []any
+	curText strings.Builder
 }
 
 func newStreamTurn(w http.ResponseWriter, id, model, tag string, allowed map[string]bool, stops []string, emitThinking bool) *streamTurn {
 	flush, _ := w.(http.Flusher)
-	t := &streamTurn{
+	return &streamTurn{
 		w:            w,
 		flush:        flush,
 		id:           id,
 		model:        model,
-		tag:          tag,
-		allowed:      allowed,
-		stops:        stops,
 		emitThinking: emitThinking,
+		parser:       newResponseParser(tag, allowed, stops),
+		lastWrite:    time.Now(),
 	}
-	if tag != "" {
-		t.openTag = "<" + tag + ">"
-		t.closeTag = "</" + tag + ">"
-		t.needles = append(t.needles, t.openTag)
-	}
-	for _, st := range stops {
-		if st != "" {
-			t.needles = append(t.needles, st)
-		}
-	}
-	return t
 }
 
 func (s *streamTurn) send(event string, payload any) {
 	data, _ := json.Marshal(payload)
 	fmt.Fprintf(s.w, "event: %s\ndata: %s\n\n", event, data)
+	s.lastWrite = time.Now()
 	if s.flush != nil {
 		s.flush.Flush()
 	}
@@ -1320,26 +1114,6 @@ func (s *streamTurn) closeBlock() {
 			s.emitted = append(s.emitted, map[string]any{"type": "text", "text": s.curText.String()})
 			s.curText.Reset()
 		}
-	case blockTool:
-		var input any = map[string]any{}
-		if raw := strings.TrimSpace(s.curToolJSON.String()); raw != "" {
-			var parsed any
-			if json.Unmarshal([]byte(raw), &parsed) == nil {
-				input = parsed
-			} else {
-				s.corruptedTool = true
-			}
-		} else if s.toolMode == toolModeInput {
-			s.corruptedTool = true
-		}
-		s.emitted = append(s.emitted, map[string]any{
-			"type":  "tool_use",
-			"id":    s.curToolID,
-			"name":  s.curToolName,
-			"input": input,
-		})
-		s.curToolID, s.curToolName = "", ""
-		s.curToolJSON.Reset()
 	}
 	s.send("content_block_stop", map[string]any{"type": "content_block_stop", "index": s.blockIdx})
 	s.openBlock = blockNone
@@ -1359,11 +1133,6 @@ func (s *streamTurn) openThinkingBlock() {
 
 func (s *streamTurn) thought(chunk string) {
 	if !s.emitThinking || chunk == "" || s.stopped {
-		return
-	}
-	// Never interrupt an active tool_use input stream: closing blockTool
-	// mid-JSON would emit truncated invalid arguments and drop the rest.
-	if s.openBlock == blockTool {
 		return
 	}
 	s.sawThought = true
@@ -1403,118 +1172,54 @@ func (s *streamTurn) emitText(text string) {
 		"delta": map[string]any{"type": "text_delta", "text": text}})
 }
 
-func (s *streamTurn) openToolBlock(id, name string) {
+func (s *streamTurn) emitToolCall(c toolCall) {
 	s.beginMessage()
 	s.closeBlock()
 	s.postToolWS.Reset()
-	s.openBlock = blockTool
 	s.emittedTools++
-	s.curToolID = id
-	s.curToolName = name
-	s.curToolJSON.Reset()
+	idx := s.blockIdx
 	s.send("content_block_start", map[string]any{
 		"type":  "content_block_start",
-		"index": s.blockIdx,
+		"index": idx,
 		"content_block": map[string]any{
 			"type":  "tool_use",
-			"id":    id,
-			"name":  name,
+			"id":    c.ID,
+			"name":  c.Name,
 			"input": map[string]any{},
 		},
 	})
-}
-
-func (s *streamTurn) emitToolInputDelta(partial string) {
-	if partial == "" || s.openBlock != blockTool {
-		return
-	}
-	s.curToolJSON.WriteString(partial)
 	s.send("content_block_delta", map[string]any{
 		"type":  "content_block_delta",
-		"index": s.blockIdx,
+		"index": idx,
 		"delta": map[string]any{
 			"type":         "input_json_delta",
-			"partial_json": partial,
+			"partial_json": string(c.Input),
 		},
+	})
+	s.send("content_block_stop", map[string]any{"type": "content_block_stop", "index": idx})
+	s.blockIdx++
+
+	var parsed any = map[string]any{}
+	if json.Unmarshal(c.Input, &parsed) != nil {
+		parsed = map[string]any{}
+	}
+	s.emitted = append(s.emitted, map[string]any{
+		"type":  "tool_use",
+		"id":    c.ID,
+		"name":  c.Name,
+		"input": parsed,
 	})
 }
 
-func (s *streamTurn) emitToolCall(c toolCall) {
-	s.openToolBlock(c.ID, c.Name)
-	s.emitToolInputDelta(string(c.Input))
-	s.closeBlock()
-}
-
-func (s *streamTurn) enterFallback(body string) {
-	s.toolMode = toolModeFallback
-	s.toolBuf.Reset()
-	s.toolBuf.WriteString(s.openTag)
-	s.toolBuf.WriteString(body)
-}
-
-func (s *streamTurn) advanceToolHeader() {
-	buf := s.toolBuf.String()
-	name, inputStart, st := matchToolStreamHeader(buf)
-	switch st {
-	case toolHeaderNeedMore:
-		return
-	case toolHeaderMismatch:
-		s.enterFallback(buf)
-		return
-	case toolHeaderMatched:
-		if !s.allowed[name] {
-			s.enterFallback(buf)
-			return
-		}
-		rest := buf[inputStart:]
-		s.toolBuf.Reset()
-		s.openToolBlock(newToolUseID(), name)
-		s.toolMode = toolModeInput
-		s.jsonDepth = 0
-		s.jsonInStr = false
-		s.jsonEsc = false
-		s.advanceToolInput(rest)
-	}
-}
-
-func (s *streamTurn) advanceToolInput(chunk string) {
-	if chunk == "" {
-		return
-	}
-	endIdx, depth, inStr, esc := scanJSONObjectChunk(chunk, s.jsonDepth, s.jsonInStr, s.jsonEsc)
-	s.jsonDepth, s.jsonInStr, s.jsonEsc = depth, inStr, esc
-	if endIdx < 0 {
-		s.emitToolInputDelta(chunk)
-		return
-	}
-	s.emitToolInputDelta(chunk[:endIdx+1])
-	s.closeBlock()
-	s.toolMode = toolModeTrailer
-	s.toolBuf.Reset()
-	s.toolBuf.WriteString(chunk[endIdx+1:])
-	s.advanceToolTrailer()
-}
-
-func (s *streamTurn) advanceToolTrailer() {
-	buf := s.toolBuf.String()
-	end := strings.Index(buf, s.closeTag)
-	if openIdx := strings.Index(buf, s.openTag); openIdx >= 0 && (end < 0 || openIdx < end) {
-		// The model omitted </tag> before starting another <tag>: stop
-		// consuming trailer bytes at the next open tag and replay from there.
-		replay := buf[openIdx:]
-		s.toolBuf.Reset()
-		s.toolMode = toolModeProse
-		s.delta(replay)
-		return
-	}
-	if end < 0 {
-		return
-	}
-	after := stripLeadingFenceClose(buf[end+len(s.closeTag):])
-	s.toolBuf.Reset()
-	s.toolMode = toolModeProse
-	if after != "" {
-		s.delta(after)
+func (s *streamTurn) handleEvent(ev parsedEvent) {
+	switch ev.kind {
+	case parsedEventText:
+		s.emitText(ev.text)
+	case parsedEventTool:
+		s.emitToolCall(ev.call)
+	case parsedEventStop:
+		s.stopped = true
+		s.matchedStop = ev.stop
 	}
 }
 
@@ -1523,56 +1228,11 @@ func (s *streamTurn) delta(text string) {
 		return
 	}
 	s.sawDelta = true
-	if len(s.needles) == 0 {
-		s.emitText(text)
-		return
-	}
-	switch s.toolMode {
-	case toolModeHeader:
-		s.toolBuf.WriteString(text)
-		s.advanceToolHeader()
-		return
-	case toolModeInput:
-		s.advanceToolInput(text)
-		return
-	case toolModeTrailer:
-		s.toolBuf.WriteString(text)
-		s.advanceToolTrailer()
-		return
-	case toolModeFallback:
-		s.toolBuf.WriteString(text)
-		return
-	}
-	s.pending.WriteString(text)
-	buf := s.pending.String()
-
-	// Check for the earliest stop sequence or tool open tag in buf.
-	tagIdx := -1
-	if s.openTag != "" {
-		tagIdx = strings.Index(buf, s.openTag)
-	}
-	trimmed, matched := applyStopSequences(buf, s.stops)
-	if matched != "" && (tagIdx < 0 || len(trimmed) < tagIdx) {
-		s.emitText(trimmed)
-		s.pending.Reset()
-		s.stopped = true
-		s.matchedStop = matched
-		return
-	}
-	if tagIdx >= 0 {
-		s.emitText(stripTrailingFenceOpen(buf[:tagIdx]))
-		s.pending.Reset()
-		s.toolMode = toolModeHeader
-		s.toolBuf.Reset()
-		s.toolBuf.WriteString(buf[tagIdx+len(s.openTag):])
-		s.advanceToolHeader()
-		return
-	}
-	hold := partialSuffixLen(buf, s.needles)
-	if flushLen := len(buf) - hold; flushLen > 0 {
-		s.emitText(buf[:flushLen])
-		s.pending.Reset()
-		s.pending.WriteString(buf[flushLen:])
+	s.parser.feed(text, s.handleEvent)
+	// Keep SSE connections alive while buffering a large tool payload inside <tag>.
+	if s.parser.inTag && ssePingInterval > 0 && time.Since(s.lastWrite) >= ssePingInterval {
+		s.beginMessage()
+		s.send("ping", map[string]any{"type": "ping"})
 	}
 }
 
@@ -1580,82 +1240,23 @@ func (s *streamTurn) finishBlocks(res Result) (stopReason string, stopSeq any) {
 	if !s.sawThought && s.emitThinking && res.Thought != "" {
 		s.thought(res.Thought)
 	}
-	if s.openBlock == blockThinking || s.openBlock == blockTool {
-		s.closeBlock()
+	if !s.sawDelta && res.Response != "" {
+		s.parser.feed(res.Response, s.handleEvent)
 	}
+	s.parser.finish(s.handleEvent)
 
-	var rem string
-	switch {
-	case !s.sawDelta:
-		// A turn that emitted no delta events carries its answer only in the
-		// terminal result: process it now rather than close an empty block.
-		rem = res.Response
-	case !s.stopped:
-		switch s.toolMode {
-		case toolModeHeader:
-			rem = s.pending.String() + s.openTag + s.toolBuf.String()
-		case toolModeTrailer:
-			tail := strings.TrimSpace(s.toolBuf.String())
-			tail = strings.TrimSpace(strings.TrimPrefix(tail, "}"))
-			if tail != "" {
-				rem = stripLeadingFenceClose(tail)
-			}
-		case toolModeFallback:
-			rem = s.pending.String() + s.toolBuf.String()
-		case toolModeProse:
-			rem = s.pending.String()
-		}
-	}
-
-	if !s.stopped && rem != "" && len(s.stops) > 0 {
-		tagIdx := -1
-		if s.openTag != "" {
-			tagIdx = strings.Index(rem, s.openTag)
-		}
-		if trimmed, matched := applyStopSequences(rem, s.stops); matched != "" && (tagIdx < 0 || len(trimmed) < tagIdx) {
-			rem = trimmed
-			s.matchedStop = matched
-			s.stopped = true
-		}
-	}
-	prose, calls := parseToolResponse(rem, s.tag, s.allowed)
 	stopReason = "end_turn"
-
-	if len(calls) > 0 {
-		if prose != "" {
-			s.emitText(prose)
-		}
-		for _, c := range calls {
-			s.emitToolCall(c)
-		}
+	switch {
+	case s.emittedTools > 0:
 		stopReason = "tool_use"
-	} else {
-		if !s.stopped && rem != "" {
-			trimmed, matched := applyStopSequences(rem, s.stops)
-			if matched != "" {
-				rem = trimmed
-				s.matchedStop = matched
-				s.stopped = true
-			}
-		}
-		if s.emittedTools > 0 {
-			stopReason = "tool_use"
-			if strings.TrimSpace(rem) != "" {
-				s.emitText(rem)
-			}
-		} else {
-			if s.matchedStop != "" {
-				stopReason = "stop_sequence"
-				stopSeq = s.matchedStop
-			}
-			if rem != "" {
-				s.emitText(rem)
-			} else if !s.msgOpen {
-				s.openTextBlock()
-			}
-		}
-		s.closeBlock()
+	case s.matchedStop != "":
+		stopReason = "stop_sequence"
+		stopSeq = s.matchedStop
 	}
+	if !s.msgOpen {
+		s.openTextBlock()
+	}
+	s.closeBlock()
 	return stopReason, stopSeq
 }
 
