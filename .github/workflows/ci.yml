@@ -148,68 +148,8 @@ jobs:
           retention-days: 1
           compression-level: 0
 
-  # On pull_request, precompile Linux Go test binaries at t=0 in parallel with `plan` and `build-core-linux`.
-  # Warm GOCACHE once via `go test -run=^$` so shared packages compile once instead of 4x concurrently.
-  build-gotest-linux:
-    name: build-gotest (ubuntu-24.04)
-    if: ${{ github.event_name == 'pull_request' }}
-    timeout-minutes: 15
-    runs-on: ubuntu-24.04
-    steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
-      - name: restore cached prebuilt Go tests (linux)
-        id: gotest-cache
-        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
-        with:
-          path: ${{ runner.temp }}/gotest
-          key: gotest-linux-${{ runner.arch }}-${{ hashFiles('**/*.go', 'go.mod', 'go.sum', 'Makefile') }}
-      - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5
-        if: steps.gotest-cache.outputs.cache-hit != 'true'
-        with:
-          go-version-file: go.mod
-      - name: build precompiled Go test binaries (linux)
-        if: steps.gotest-cache.outputs.cache-hit != 'true'
-        run: |
-          mkdir -p "$RUNNER_TEMP/gotest"
-          go test -run='^$' ./... >/dev/null
-          python3 - <<'PY'
-          import os, subprocess, sys
-          from concurrent.futures import ThreadPoolExecutor
-
-          mod = subprocess.check_output(["go", "list", "-m"], text=True).strip()
-          out = subprocess.check_output(
-              ["go", "list", "-f", "{{if or .TestGoFiles .XTestGoFiles}}{{.ImportPath}}{{end}}", "./..."],
-              text=True,
-          )
-          rels = [p[len(mod)+1:] if p.startswith(mod + "/") else "." for p in out.splitlines() if p.strip()]
-          dest = os.path.join(os.environ["RUNNER_TEMP"], "gotest")
-
-          def build(rel):
-              name = rel.replace("/", "__") + ".test"
-              r = subprocess.run(
-                  ["go", "test", "-c", "-ldflags=-s -w", f"./{rel}", "-o", os.path.join(dest, name)],
-                  stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
-              )
-              return rel, r.returncode, r.stdout
-
-          rc = 0
-          with ThreadPoolExecutor(max_workers=4) as pool:
-              for rel, code, log in pool.map(build, rels):
-                  if log:
-                      sys.stdout.write(f"== {rel}\n{log}")
-                  if code != 0:
-                      rc = 1
-          raise SystemExit(rc)
-          PY
-      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
-        with:
-          name: ccmorph-gotest-ubuntu-24.04
-          path: ${{ runner.temp }}/gotest
-          retention-days: 1
-          compression-level: 0
-
-  # On push:main / workflow_dispatch, gate Linux core + gotest builds behind `plan` so green-tree
-  # dedupe skips them cleanly in ~10s.
+  # On push:main / workflow_dispatch, gate Linux core build behind `plan` so green-tree
+  # dedupe skips it cleanly in ~10s.
   build-core-linux-main:
     name: build-core-main (ubuntu-24.04)
     needs: plan
@@ -235,65 +175,6 @@ jobs:
         with:
           name: ccmorph-core-ubuntu-24.04
           path: libexec/ccmorph-core
-          retention-days: 1
-          compression-level: 0
-
-  build-gotest-linux-main:
-    name: build-gotest-main (ubuntu-24.04)
-    needs: plan
-    if: ${{ !cancelled() && github.event_name != 'pull_request' && needs.plan.outputs.skip != 'true' && needs.plan.outputs.run_go == 'true' }}
-    timeout-minutes: 15
-    runs-on: ubuntu-24.04
-    steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
-      - name: restore cached prebuilt Go tests (linux)
-        id: gotest-cache
-        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
-        with:
-          path: ${{ runner.temp }}/gotest
-          key: gotest-linux-${{ runner.arch }}-${{ hashFiles('**/*.go', 'go.mod', 'go.sum', 'Makefile') }}
-      - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5
-        if: steps.gotest-cache.outputs.cache-hit != 'true'
-        with:
-          go-version-file: go.mod
-      - name: build precompiled Go test binaries (linux)
-        if: steps.gotest-cache.outputs.cache-hit != 'true'
-        run: |
-          mkdir -p "$RUNNER_TEMP/gotest"
-          go test -run='^$' ./... >/dev/null
-          python3 - <<'PY'
-          import os, subprocess, sys
-          from concurrent.futures import ThreadPoolExecutor
-
-          mod = subprocess.check_output(["go", "list", "-m"], text=True).strip()
-          out = subprocess.check_output(
-              ["go", "list", "-f", "{{if or .TestGoFiles .XTestGoFiles}}{{.ImportPath}}{{end}}", "./..."],
-              text=True,
-          )
-          rels = [p[len(mod)+1:] if p.startswith(mod + "/") else "." for p in out.splitlines() if p.strip()]
-          dest = os.path.join(os.environ["RUNNER_TEMP"], "gotest")
-
-          def build(rel):
-              name = rel.replace("/", "__") + ".test"
-              r = subprocess.run(
-                  ["go", "test", "-c", "-ldflags=-s -w", f"./{rel}", "-o", os.path.join(dest, name)],
-                  stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
-              )
-              return rel, r.returncode, r.stdout
-
-          rc = 0
-          with ThreadPoolExecutor(max_workers=4) as pool:
-              for rel, code, log in pool.map(build, rels):
-                  if log:
-                      sys.stdout.write(f"== {rel}\n{log}")
-                  if code != 0:
-                      rc = 1
-          raise SystemExit(rc)
-          PY
-      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
-        with:
-          name: ccmorph-gotest-ubuntu-24.04
-          path: ${{ runner.temp }}/gotest
           retention-days: 1
           compression-level: 0
 
@@ -419,22 +300,22 @@ jobs:
           retention-days: 1
           compression-level: 0
 
-  # Go Linux: run each of the 5 env variants on precompiled *.test binaries from build-core
-  # (zero per-VM compilation; frees 5 VMs for Python sharding inside GitHub Free's 20-VM cap).
+  # Go Linux: 10 direct VMs (5 env variants x 2 balanced slices) starting immediately after `plan`
+  # with zero serial prebuild hop and zero 130 MB artifact transfer (10 Go + 6 Python + 2 Shell + 2 lint-go = 20 VMs).
   test:
-    name: test (ubuntu-24.04, ${{ matrix.variant }})
-    needs: [plan, build-gotest-linux, build-gotest-linux-main]
-    if: ${{ !cancelled() && needs.plan.outputs.skip != 'true' && needs.plan.outputs.run_go == 'true' && (needs.build-gotest-linux.result == 'success' || needs.build-gotest-linux-main.result == 'success') }}
+    name: test (ubuntu-24.04, ${{ matrix.variant }}, ${{ matrix.slice }})
+    needs: plan
+    if: ${{ !cancelled() && needs.plan.outputs.skip != 'true' && needs.plan.outputs.run_go == 'true' }}
     strategy:
       fail-fast: false
       matrix:
         variant: [default, umask, proxy, session, tier]
+        slice: [cli+other-1/2, util+other-2/2]
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     env:
       CCMORPH_GO_SHARDS: "11"
-      CCMORPH_GO_JOB_SHARD: "1/1"
-      CCMORPH_GO_INCLUDE_OTHER: "1"
+      CCMORPH_GO_JOB_SHARD: ${{ matrix.slice }}
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
       - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5
@@ -456,15 +337,8 @@ jobs:
             sudo rm -rf /tmp/zsh-debs/lock /tmp/zsh-debs/partial
             sudo dpkg --force-unsafe-io --no-triggers -i /tmp/zsh-debs/*.deb >/dev/null
           fi
-      - name: fetch precompiled Go test binaries
-        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
-        with:
-          name: ccmorph-gotest-ubuntu-24.04
-          path: ${{ runner.temp }}/gotest
-      - name: go test variant (${{ matrix.variant }})
-        run: |
-          chmod +x "$RUNNER_TEMP"/gotest/*.test
-          CCMORPH_GO_PREBUILT_DIR="$RUNNER_TEMP/gotest" make "test-go-${{ matrix.variant }}"
+      - name: go test variant (${{ matrix.variant }}, ${{ matrix.slice }})
+        run: make "test-go-${{ matrix.variant }}"
 
   # Go macOS: runs on push to main and workflow_dispatch (full cross-OS matrix).
   test-go-macos:
@@ -618,13 +492,13 @@ jobs:
           esac
 
   test-python-linux:
-    name: test-python (ubuntu-24.04, ${{ matrix.shard }}/7)
+    name: test-python (ubuntu-24.04, ${{ matrix.shard }}/6)
     needs: [plan, build-core-linux, build-core-linux-main]
     if: ${{ !cancelled() && needs.plan.outputs.skip != 'true' && needs.plan.outputs.run_python == 'true' && (needs.build-core-linux.result == 'success' || needs.build-core-linux-main.result == 'success') }}
     strategy:
       fail-fast: false
       matrix:
-        shard: [1, 2, 3, 4, 5, 6, 7]
+        shard: [1, 2, 3, 4, 5, 6]
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     steps:
@@ -660,14 +534,14 @@ jobs:
           name: ccmorph-core-ubuntu-24.04
           path: libexec
       - run: chmod +x libexec/ccmorph-core
-      - name: python suite, shard ${{ matrix.shard }} of 7
+      - name: python suite, shard ${{ matrix.shard }} of 6
         run: |
           if [ ! -x /tmp/ccmorph-py313-venv/bin/pytest ]; then
             python -m venv /tmp/ccmorph-py313-venv
             /tmp/ccmorph-py313-venv/bin/pip install -q -r scripts/ci/requirements-test.txt
           fi
           CCMORPH_LIB_DIR="$PWD/lib" /tmp/ccmorph-py313-venv/bin/python -m pytest -n 8 --dist worksteal -q --durations=10 \
-            $(python scripts/ci/shard-tests ${{ matrix.shard }} 7)
+            $(python scripts/ci/shard-tests ${{ matrix.shard }} 6)
 
   test-python-macos:
     name: test-python (macos-latest, ${{ matrix.shard }}/2)
@@ -832,7 +706,7 @@ jobs:
           test -d "$HOME/.config/ccmorph"
 
   ci-gate:
-    needs: [plan, build-core-linux, build-core-linux-main, build-gotest-linux-main, build-gotest-linux, lint-go, build-core-macos, test, test-go-macos, test-shell-linux, test-shell-macos, test-python-linux, test-python-macos, python-floor, install-check]
+    needs: [plan, build-core-linux, build-core-linux-main, lint-go, build-core-macos, test, test-go-macos, test-shell-linux, test-shell-macos, test-python-linux, test-python-macos, python-floor, install-check]
     if: always() && needs.plan.outputs.inline_done != 'true'
     runs-on: ubuntu-24.04
     timeout-minutes: 5

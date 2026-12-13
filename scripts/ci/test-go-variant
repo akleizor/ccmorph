@@ -146,7 +146,7 @@ def main() -> int:
             sys.stdout.write(out)
         return rc
 
-    active_pkgs = ("cli",) if mode == "cli" else ("cli", "agyadapter") if mode == "cli+other" else ("util",) if mode == "util+other" else SHARDED_PKGS
+    active_pkgs = ("cli",) if mode == "cli" else ("cli", "agyadapter") if mode == "cli+other" else ("util", "ctxwindow") if mode == "util+other" else SHARDED_PKGS
     need_other = mode in ("all", "cli+other", "util+other")
     if mode in ("cli+other", "util+other"):
         other_idx, other_total = job_idx, job_total
