@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"io/fs"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -104,6 +105,17 @@ func hookEnv(t *testing.T, enabled bool) string {
 	t.Setenv("HTTPS_PROXY", "")
 	t.Setenv("https_proxy", "")
 	t.Setenv(agentproxy.DirEnv, "") // or inside a session behind the agent proxy
+	// A test process must not see the machine's installed ccmorph. With a real
+	// libexec beside CCMORPH_LIB_DIR, the cold-cache hook path fires the
+	// production detached `router _refresh` (kind 16's bounded answer to a
+	// missing reading), and that child inherits this fixture's temp state dirs
+	// and keeps creating entries in them after the call returns: under gate
+	// load a write lands inside t.TempDir's RemoveAll and its cleanup fails
+	// "directory not empty" — the #983 class, one seam later. The fixture
+	// points the seam at an install that is not there, so nothing the hook
+	// triggers has anything to execute; profiles_test drives the seam itself
+	// where the trigger is the subject.
+	t.Setenv("CCMORPH_LIB_DIR", filepath.Join(root, "lib"))
 	for _, a := range []string{"OPUS", "SONNET", "HAIKU"} {
 		t.Setenv(modelid.TierEnvKey(a), "")
 	}
@@ -212,6 +224,53 @@ func TestAHookPathQuotaReadNeverRunsTheLiveSweep(t *testing.T) {
 	}
 	if notes := strings.Join(d.Notes, "\n"); !strings.Contains(notes, "no stored quota reading") {
 		t.Fatalf("kind 16: the missing reading is not named in the notes: %v — a cold cache must be answered cached-only, not by a live sweep the hook cannot bound; fix: keep the hook cached-only even when no snapshot exists and name the missing reading", d.Notes)
+	}
+}
+
+// The #1270 gate run caught the kind-16 pass' fixture dirs still growing after
+// the pass returned: on a machine whose CCMORPH_LIB_DIR has the install beside
+// it, the hook's cold-cache trigger started the production detached
+// `router _refresh`, which inherited the fixture's temp dirs and kept writing
+// into them — a t.TempDir cleanup race ("directory not empty") under load.
+// hookEnv now hides the install; this pins the fixture's invariant instead:
+// once the call has returned, nothing writes in its state dirs again. On a
+// machine with no install the pass holds vacuously — the writer it refuses
+// could only ever exist where the binary was visible, and that is exactly the
+// host dependency the fixture fix removed.
+func TestAHookCallLeavesNoWriterBehind(t *testing.T) {
+	root := hookEnv(t, true)
+	state := os.Getenv("XDG_STATE_HOME")
+	old := QuotaInput
+	QuotaInput = func(names []string) string { return "" }
+	defer func() { QuotaInput = old }()
+	c, err := LoadConfig()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := Decide(c, Request{Prompt: "Fix the bug in parse()", Deadline: time.Now().Add(16 * time.Second)}); err != nil {
+		t.Fatal(err)
+	}
+	seen := map[string]bool{}
+	for _, dir := range []string{root, state} {
+		fs.WalkDir(os.DirFS(dir), ".", func(p string, _ fs.DirEntry, err error) error {
+			if err == nil {
+				seen[dir+"/"+p] = true
+			}
+			return nil
+		})
+	}
+	time.Sleep(3 * time.Second) // a detached child the call started reaches these dirs well inside this grace
+	for _, dir := range []string{root, state} {
+		var fresh []string
+		fs.WalkDir(os.DirFS(dir), ".", func(p string, _ fs.DirEntry, err error) error {
+			if err == nil && !seen[dir+"/"+p] {
+				fresh = append(fresh, filepath.Join(dir, p))
+			}
+			return nil
+		})
+		if len(fresh) > 0 {
+			t.Fatalf("%v appeared under %s after the call returned — an unjoined detached child inheriting the fixture's dirs races t.TempDir's cleanup (the #983 class); keep the fixture away from the machine's install so the production refresh trigger has nothing to execute", fresh, dir)
+		}
 	}
 }
 
