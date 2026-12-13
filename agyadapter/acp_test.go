@@ -10,8 +10,10 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -1879,14 +1881,14 @@ done`)
 	h2 := messageDigest(message{Role: "assistant", Content: "a1"})
 	h3 := messageDigest(message{Role: "user", Content: "u2"})
 	store.upsert(&acpSession{
-		sessionID:   "saved-sid",
-		fingerprint: fp,
-		msgHashes:   [][32]byte{h1, h2},
+		sessionID: "saved-sid",
+		cfg:       sessionConfig{fingerprint: fp},
+		msgHashes: [][32]byte{h1, h2},
 	})
 	in := acpTurnInput{
-		opts:        agyOpts{model: "m"},
-		fingerprint: fp,
-		msgHashes:   [][32]byte{h1, h2, h3},
+		opts:      agyOpts{model: "m"},
+		cfg:       sessionConfig{fingerprint: fp},
+		msgHashes: [][32]byte{h1, h2, h3},
 		messages: []message{
 			{Role: "user", Content: "u1"},
 			{Role: "assistant", Content: "a1"},
@@ -1898,5 +1900,147 @@ done`)
 	}
 	if len(store.entries) != 1 || store.entries[0].sessionID != "saved-sid" {
 		t.Fatalf("saved-sid should have been restored to store on worker death, got %d entries", len(store.entries))
+	}
+}
+
+// TestMessagesRequestFieldsClassifiedForSessionCompat fails whenever a new
+// field is added to messagesRequest without explicitly deciding whether it
+// belongs in sessionConfig's invariant fingerprint, reconfigurable options,
+// monotonic tool contract, or per-turn-only state.
+func TestMessagesRequestFieldsClassifiedForSessionCompat(t *testing.T) {
+	classified := map[string]string{
+		"Model":         "invariant",
+		"System":        "invariant",
+		"OutputConfig":  "invariant+reconfigurable",
+		"Tools":         "monotonic-tools",
+		"ToolChoice":    "monotonic-tools+per-turn",
+		"Thinking":      "reconfigurable+per-turn",
+		"Messages":      "per-turn-prefix-hashed",
+		"StopSequences": "per-turn",
+		"MaxTokens":     "per-turn",
+		"Stream":        "per-turn",
+	}
+	rt := reflect.TypeOf(messagesRequest{})
+	seen := make(map[string]bool, rt.NumField())
+	for i := range rt.NumField() {
+		name := rt.Field(i).Name
+		seen[name] = true
+		if _, ok := classified[name]; !ok {
+			t.Errorf("messagesRequest.%s is not classified for ACP sessionConfig compatibility", name)
+		}
+	}
+	for name := range classified {
+		if !seen[name] {
+			t.Errorf("stale classification entry %q: field no longer exists on messagesRequest", name)
+		}
+	}
+}
+
+// TestSessionStoreLeaseSingleOwnerUnderConcurrency hammers acpSessionStore with
+// concurrent claim/Commit/Abort/fork callers backed by a real disk file and
+// asserts that no sessionID is ever concurrently held by two continue leases.
+func TestSessionStoreLeaseSingleOwnerUnderConcurrency(t *testing.T) {
+	storePath := filepath.Join(t.TempDir(), "sessions.json")
+	var store acpSessionStore
+	store.setPath(storePath)
+
+	fp := acpSessionFingerprint("m", "", "")
+	h1 := messageDigest(message{Role: "user", Content: "u1"})
+	h2 := messageDigest(message{Role: "assistant", Content: "a1"})
+	h3 := messageDigest(message{Role: "user", Content: "u2"})
+	h4 := messageDigest(message{Role: "assistant", Content: "a2"})
+	h5 := messageDigest(message{Role: "user", Content: "u3"})
+
+	for i := range 4 {
+		store.upsert(&acpSession{
+			sessionID:  fmt.Sprintf("sid-%d", i),
+			cfg:        sessionConfig{fingerprint: fp},
+			msgHashes:  [][32]byte{h1, h2},
+			turnMsgIDs: map[int]string{1: fmt.Sprintf("msg-%d", i)},
+		})
+	}
+
+	var (
+		activeMu sync.Mutex
+		active   = make(map[string]int)
+		overlap  atomic.Bool
+		wg       sync.WaitGroup
+	)
+	qCont := sessionMatchQuery{
+		cfg:       sessionConfig{fingerprint: fp},
+		msgHashes: [][32]byte{h1, h2, h3},
+	}
+	qFork := sessionMatchQuery{
+		cfg:       sessionConfig{fingerprint: fp},
+		msgHashes: [][32]byte{h1, h2, h5},
+	}
+	for g := range 12 {
+		wg.Add(1)
+		go func(id int) {
+			defer wg.Done()
+			for iter := range 30 {
+				q := qCont
+				if (id+iter)%5 == 0 {
+					q = qFork
+				}
+				lease := store.claim(q, true, true, fmt.Sprintf("sid-%d", id%4))
+				if lease.kind == leaseContinue {
+					sid := lease.session.sessionID
+					activeMu.Lock()
+					active[sid]++
+					if active[sid] > 1 {
+						overlap.Store(true)
+					}
+					activeMu.Unlock()
+
+					time.Sleep(time.Millisecond)
+
+					activeMu.Lock()
+					active[sid]--
+					activeMu.Unlock()
+
+					switch iter % 3 {
+					case 0:
+						lease.Abort(false) // transient failure: restore untouched
+					case 1:
+						updated := lease.session.clone()
+						updated.msgHashes = [][32]byte{h1, h2} // keep claimable for next iter
+						updated.updatedAt = time.Now().Unix()
+						lease.Commit(updated)
+					case 2:
+						// Mutated failure followed by fresh commit under new sid.
+						lease.Abort(true)
+						store.upsert(&acpSession{
+							sessionID:  fmt.Sprintf("sid-new-%d-%d", id, iter),
+							cfg:        sessionConfig{fingerprint: fp},
+							msgHashes:  [][32]byte{h1, h2},
+							turnMsgIDs: map[int]string{1: "m-new"},
+						})
+					}
+					// Double-settle must be an idempotent no-op.
+					lease.Abort(true)
+					lease.Commit(&acpSession{sessionID: "bogus", cfg: sessionConfig{fingerprint: fp}, msgHashes: [][32]byte{h1, h2, h3, h4}})
+				} else {
+					lease.Abort(false)
+				}
+			}
+		}(g)
+	}
+	wg.Wait()
+	if overlap.Load() {
+		t.Fatal("two goroutines concurrently held a continue lease on the same sessionID")
+	}
+	raw, err := os.ReadFile(storePath)
+	if err != nil {
+		t.Fatalf("read persisted store: %v", err)
+	}
+	var recs []persistedSessionRecord
+	if err := json.Unmarshal(raw, &recs); err != nil {
+		t.Fatalf("persisted store JSON corrupt: %v", err)
+	}
+	for _, r := range recs {
+		if r.SessionID == "bogus" {
+			t.Fatal("settled lease allowed a second Commit")
+		}
 	}
 }

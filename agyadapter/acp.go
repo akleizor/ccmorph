@@ -278,15 +278,12 @@ const (
 // prefix-matching metadata needed to continue, fork, or resume an ACP session.
 type acpTurnInput struct {
 	opts           agyOpts
+	cfg            sessionConfig
 	sys            string
 	messagesPrompt string
 	fullPrompt     string
 	fullMedia      []mediaAttachment
-	fingerprint    [32]byte
-	hasTools       bool
 	tools          []toolDef
-	toolDigests    map[string][32]byte
-	tag            string
 	msgHashes      [][32]byte
 	messages       []message
 	toolFooter     string
@@ -326,7 +323,7 @@ type acpWorker struct {
 	canFork         bool
 	readySessionID  string
 	readyCWD        string
-	session         *acpSession
+	loadedSessionID string
 	cancelAt        atomic.Int64
 	closed          atomic.Bool
 	waitDone        chan struct{}
@@ -776,13 +773,9 @@ func (w *acpWorker) setEffort(ctx context.Context, sessionID, effort string) err
 
 func (in acpTurnInput) matchQuery() sessionMatchQuery {
 	return sessionMatchQuery{
-		fingerprint: in.fingerprint,
-		effort:      in.opts.effort,
-		hasTools:    in.hasTools,
-		toolTag:     in.tag,
-		tools:       in.tools,
-		toolDigests: in.toolDigests,
-		msgHashes:   in.msgHashes,
+		cfg:       in.cfg,
+		tools:     in.tools,
+		msgHashes: in.msgHashes,
 	}
 }
 
@@ -803,12 +796,11 @@ func buildDeltaPrompt(allMsgs []message, prefixLen int, tag string, addedTools [
 }
 
 type acpTurnOutcome struct {
-	res         Result
-	agentMsgID  string
-	usedTokens  int
-	baseSession *acpSession
-	prefixLen   int
-	streamed    bool
+	res        Result
+	agentMsgID string
+	usedTokens int
+	lease      *sessionLease
+	streamed   bool
 }
 
 type acpSessionPlan struct {
@@ -816,142 +808,101 @@ type acpSessionPlan struct {
 	path         string
 	prompt       string
 	media        []mediaAttachment
-	baseSession  *acpSession
-	prefixLen    int
+	lease        *sessionLease
 	needModelSet bool
 	needEffort   bool
 }
 
-// prepareSession resolves which ACP session to prompt in priority order:
-// 1) in-memory continuation, 2) in-memory /rewind fork, 3) cross-worker or
-// post-restart session/resume, 4) cross-worker or post-restart /rewind fork,
-// 5) fresh session/new (reusing readySessionID when no systemPrompt.append is
-// required).
+// prepareSession claims a single-owner sessionLease from store and resolves
+// the ACP session across three uniform paths:
+//  1. continue (in-memory if loaded on this worker, else session/resume),
+//  2. fork (via session/fork from a recorded assistant messageId),
+//  3. fresh (via session/new, reusing readySessionID when applicable).
 //
-// Any existing session chosen for mutation (paths 1 and 3) is detached from
-// w.session and removed from store BEFORE session/prompt runs so a concurrent
-// request, Esc cancel, 429 banner, stop-sequence truncation, or worker crash
-// can never double-resume or replay a delta against a partially mutated prefix.
+// Any continue lease returned in acpSessionPlan has already been removed from
+// store so no concurrent request can double-resume or mutate it.
 func (w *acpWorker) prepareSession(ctx context.Context, in acpTurnInput, store *acpSessionStore, cwd string) (acpSessionPlan, error) {
 	q := in.matchQuery()
-	// 1. In-memory strict continuation (same worker, same session, monotonic tools).
-	if added, ok := w.session.matchesContinuation(q); ok {
-		pLen := len(w.session.msgHashes)
-		if dp, dm := buildDeltaPrompt(in.messages, pLen, in.tag, added, in.toolFooter); dp != "" || len(dm) > 0 {
-			base := w.session
-			w.session = nil
-			if store != nil {
-				store.delete(base.sessionID)
-			}
+	lease := store.claim(q, w.canResume, w.canFork, w.loadedSessionID)
+
+	// 1. Continue (same worker or cross-worker resume).
+	if lease.kind == leaseContinue {
+		dp, dm := buildDeltaPrompt(in.messages, lease.prefixLen, in.cfg.toolTag, lease.addedTools, in.toolFooter)
+		switch {
+		case dp == "" && len(dm) == 0:
+			lease.Abort(false)
+		case w.loadedSessionID == lease.session.sessionID:
 			return acpSessionPlan{
-				sessionID:   base.sessionID,
-				path:        "continue",
-				prompt:      dp,
-				media:       dm,
-				baseSession: base,
-				prefixLen:   pLen,
-				needEffort:  in.opts.effort != base.effort,
+				sessionID:  lease.session.sessionID,
+				path:       "continue",
+				prompt:     dp,
+				media:      dm,
+				lease:      lease,
+				needEffort: in.cfg.effort != lease.session.cfg.effort,
 			}, nil
-		}
-	}
-
-	tryFork := func(src *acpSession, pLen int, forkMsgID string, added []toolDef, dropFromStore bool) (acpSessionPlan, bool, error) {
-		dp, dm := buildDeltaPrompt(in.messages, pLen, in.tag, added, in.toolFooter)
-		if dp == "" && len(dm) == 0 {
-			return acpSessionPlan{}, false, nil
-		}
-		forkedID, err := w.forkSession(ctx, src.sessionID, forkMsgID, cwd, in.sys)
-		if err != nil {
-			if ctx.Err() != nil || errors.Is(err, errACPWorkerGone) {
-				return acpSessionPlan{}, false, err
-			}
-			if dropFromStore && store != nil && isACPNotFoundError(err) {
-				store.delete(src.sessionID)
-			}
-			return acpSessionPlan{}, false, nil
-		}
-		base := src.clone()
-		if w.session != nil {
-			w.closeSession(ctx, w.session.sessionID)
-			w.session = nil
-		}
-		return acpSessionPlan{
-			sessionID:    forkedID,
-			path:         "fork",
-			prompt:       dp,
-			media:        dm,
-			baseSession:  base,
-			prefixLen:    pLen,
-			needModelSet: true,
-			needEffort:   true,
-		}, true, nil
-	}
-
-	// 2. In-memory /rewind fork.
-	if w.canFork {
-		if pLen, forkMsgID, added, ok := w.session.matchesFork(q); ok {
-			plan, ok, err := tryFork(w.session, pLen, forkMsgID, added, false)
-			if err != nil {
-				return acpSessionPlan{}, err
-			}
-			if ok {
-				return plan, nil
-			}
-		}
-	}
-
-	// 3. Cross-worker / post-eviction / post-restart continuation via session/resume.
-	if w.canResume && store != nil {
-		if cand, added := store.claimBestContinuation(q); cand != nil {
-			pLen := len(cand.msgHashes)
-			dp, dm := buildDeltaPrompt(in.messages, pLen, in.tag, added, in.toolFooter)
-			if dp == "" && len(dm) == 0 {
-				store.upsert(cand)
-			} else if err := w.resumeSession(ctx, cand.sessionID, cwd, in.sys); err == nil {
-				if w.session != nil && w.session.sessionID != cand.sessionID {
-					w.closeSession(ctx, w.session.sessionID)
+		default:
+			if err := w.resumeSession(ctx, lease.session.sessionID, cwd, in.sys); err == nil {
+				if w.loadedSessionID != "" && w.loadedSessionID != lease.session.sessionID {
+					w.closeSession(ctx, w.loadedSessionID)
 				}
-				w.session = nil
+				w.loadedSessionID = lease.session.sessionID
 				return acpSessionPlan{
-					sessionID:    cand.sessionID,
+					sessionID:    lease.session.sessionID,
 					path:         "resume",
 					prompt:       dp,
 					media:        dm,
-					baseSession:  cand,
-					prefixLen:    pLen,
+					lease:        lease,
 					needModelSet: true,
 					needEffort:   true,
 				}, nil
 			} else {
-				if !isACPNotFoundError(err) {
-					// Transient/cancelled/worker-gone failure before session/prompt ran:
-					// restore the untouched session entry to the store.
-					store.upsert(cand)
-				}
+				lease.Abort(isACPNotFoundError(err))
 				if ctx.Err() != nil || errors.Is(err, errACPWorkerGone) {
 					return acpSessionPlan{}, err
 				}
+				// Continue candidate could not be resumed; allow fork fallback.
+				if w.canFork && store != nil {
+					lease = store.claimFork(q, w.loadedSessionID)
+				} else {
+					lease = &sessionLease{store: store, kind: leaseFresh}
+				}
 			}
 		}
 	}
 
-	// 4. Cross-worker / post-restart /rewind via session/fork.
-	if w.canFork && store != nil {
-		if cand, pLen, forkMsgID, added := store.findBestFork(q); cand != nil {
-			plan, ok, err := tryFork(cand, pLen, forkMsgID, added, true)
-			if err != nil {
+	// 2. Fork from a recorded assistant messageId (/rewind or branch).
+	if lease.kind == leaseFork && w.canFork {
+		dp, dm := buildDeltaPrompt(in.messages, lease.prefixLen, in.cfg.toolTag, lease.addedTools, in.toolFooter)
+		if dp != "" || len(dm) > 0 {
+			forkedID, err := w.forkSession(ctx, lease.session.sessionID, lease.forkMsgID, cwd, in.sys)
+			if err == nil {
+				if w.loadedSessionID != "" {
+					w.closeSession(ctx, w.loadedSessionID)
+				}
+				w.loadedSessionID = forkedID
+				return acpSessionPlan{
+					sessionID:    forkedID,
+					path:         "fork",
+					prompt:       dp,
+					media:        dm,
+					lease:        lease,
+					needModelSet: true,
+					needEffort:   true,
+				}, nil
+			}
+			if ctx.Err() != nil || errors.Is(err, errACPWorkerGone) {
 				return acpSessionPlan{}, err
 			}
-			if ok {
-				return plan, nil
+			if store != nil && isACPNotFoundError(err) {
+				store.delete(lease.session.sessionID)
 			}
 		}
 	}
 
-	// 5. Fresh session.
-	if w.session != nil {
-		w.closeSession(ctx, w.session.sessionID)
-		w.session = nil
+	// 3. Fresh session.
+	if w.loadedSessionID != "" {
+		w.closeSession(ctx, w.loadedSessionID)
+		w.loadedSessionID = ""
 	}
 	var sessionID string
 	if w.readyCWD == cwd && (in.sys == "" || !w.canSystemAppend) {
@@ -968,6 +919,7 @@ func (w *acpWorker) prepareSession(ctx context.Context, in acpTurnInput, store *
 			return acpSessionPlan{}, err
 		}
 	}
+	w.loadedSessionID = sessionID
 	prompt := in.fullPrompt
 	if w.canSystemAppend && in.sys != "" {
 		prompt = in.messagesPrompt
@@ -977,6 +929,7 @@ func (w *acpWorker) prepareSession(ctx context.Context, in acpTurnInput, store *
 		path:         "fresh",
 		prompt:       prompt,
 		media:        in.fullMedia,
+		lease:        &sessionLease{store: store, kind: leaseFresh},
 		needModelSet: true,
 		needEffort:   true,
 	}, nil
@@ -999,6 +952,13 @@ func (w *acpWorker) runTurn(
 	if err != nil {
 		return acpTurnOutcome{}, err
 	}
+	mutated := false
+	handedOff := false
+	defer func() {
+		if !handedOff {
+			plan.lease.Abort(mutated)
+		}
+	}()
 	if onPath != nil && plan.path != "" {
 		onPath(plan.path)
 	}
@@ -1022,11 +982,13 @@ func (w *acpWorker) runTurn(
 		}
 	}
 	sink := &acpStreamSink{onThought: onThought, onDelta: onDelta}
+	mutated = true
 	promptResRaw, err := w.roundTrip(ctx, "session/prompt", map[string]any{
 		"sessionId": plan.sessionID,
 		"prompt":    acpPromptBlocks(prompt, plan.media),
 	}, sink)
 	if err != nil {
+		w.loadedSessionID = ""
 		return acpTurnOutcome{streamed: sink.streamed}, err
 	}
 	var pr acpPromptResult
@@ -1038,6 +1000,7 @@ func (w *acpWorker) runTurn(
 			// resumed, or forked) so no partial prompt state leaks while keeping
 			// the warm worker process alive in the pool.
 			w.closeSession(ctx, plan.sessionID)
+			w.loadedSessionID = ""
 			return acpTurnOutcome{}, &acpWarningError{msg: msg}
 		}
 		sink.flushPendingWarning()
@@ -1053,13 +1016,13 @@ func (w *acpWorker) runTurn(
 	res.Usage.CacheReadTokens = pr.Usage.CachedReadTokens
 	res.Usage.CacheCreationTokens = pr.Usage.CachedWriteTokens
 	res.Usage.ThinkingTokens = pr.Usage.ThoughtTokens
+	handedOff = true
 	return acpTurnOutcome{
-		res:         res,
-		agentMsgID:  sink.msgID,
-		usedTokens:  sink.usedTokens,
-		baseSession: plan.baseSession,
-		prefixLen:   plan.prefixLen,
-		streamed:    sink.streamed,
+		res:        res,
+		agentMsgID: sink.msgID,
+		usedTokens: sink.usedTokens,
+		lease:      plan.lease,
+		streamed:   sink.streamed,
 	}, nil
 }
 
@@ -1331,9 +1294,9 @@ func (p *acpPool) closeAll() {
 
 func buildUpdatedSession(in acpTurnInput, out acpTurnOutcome, assistantHash [32]byte) *acpSession {
 	var turnMsgIDs map[int]string
-	if out.baseSession != nil && len(out.baseSession.turnMsgIDs) > 0 {
-		for idx, id := range out.baseSession.turnMsgIDs {
-			if idx < out.prefixLen {
+	if out.lease != nil && out.lease.session != nil && len(out.lease.session.turnMsgIDs) > 0 {
+		for idx, id := range out.lease.session.turnMsgIDs {
+			if idx < out.lease.prefixLen {
 				if turnMsgIDs == nil {
 					turnMsgIDs = make(map[int]string)
 				}
@@ -1358,11 +1321,7 @@ func buildUpdatedSession(in acpTurnInput, out acpTurnOutcome, assistantHash [32]
 	}
 	return &acpSession{
 		sessionID:       out.res.ConversationID,
-		fingerprint:     in.fingerprint,
-		effort:          in.opts.effort,
-		hasTools:        in.hasTools,
-		toolTag:         in.tag,
-		toolDigests:     in.toolDigests,
+		cfg:             in.cfg.clone(),
 		msgHashes:       append(in.msgHashes[:len(in.msgHashes):len(in.msgHashes)], assistantHash),
 		turnMsgIDs:      turnMsgIDs,
 		lastTotalTokens: totalTokens,
@@ -1378,15 +1337,13 @@ func (p *acpPool) run(
 	onDelta func(string),
 	onResult func(Result) ([32]byte, bool),
 ) (Result, error) {
-	q := in.matchQuery()
+	contID, forkID := p.store.matchSessionIDs(in.matchQuery())
 	score := func(w *acpWorker) int {
-		if _, ok := w.session.matchesContinuation(q); ok {
+		if contID != "" && w.loadedSessionID == contID {
 			return 2
 		}
-		if w.canFork {
-			if _, _, _, ok := w.session.matchesFork(q); ok {
-				return 1
-			}
+		if forkID != "" && w.canFork && w.loadedSessionID == forkID {
+			return 1
 		}
 		return 0
 	}
@@ -1405,18 +1362,20 @@ func (p *acpPool) run(
 		}
 		out, err := w.runTurn(ctx, in, &p.store, logPath, onThought, onDelta)
 		if err == nil {
-			w.session = nil
 			recorded := false
 			if onResult != nil {
 				if assistantHash, ok := onResult(out.res); ok && out.res.ConversationID != "" {
 					sess := buildUpdatedSession(in, out, assistantHash)
-					w.session = sess
-					p.store.upsert(sess)
+					out.lease.Commit(sess)
 					recorded = true
 				}
 			}
-			if !recorded && out.res.ConversationID != "" {
-				w.closeSession(ctx, out.res.ConversationID)
+			if !recorded {
+				out.lease.Abort(true)
+				if out.res.ConversationID != "" {
+					w.closeSession(ctx, out.res.ConversationID)
+					w.loadedSessionID = ""
+				}
 			}
 			p.release(w)
 			return out.res, nil
@@ -1432,7 +1391,7 @@ func (p *acpPool) run(
 		w.close(ctx.Err() != nil)
 		// If a pooled worker died silently before streaming anything (e.g.
 		// upstream idle disconnect), retry once on a fresh worker with the full
-		// flattened prompt (w.session is nil on the fresh worker).
+		// flattened prompt (loadedSessionID is empty on the fresh worker).
 		if reused && !out.streamed && ctx.Err() == nil && errors.Is(err, errACPWorkerGone) {
 			continue
 		}
