@@ -21,6 +21,7 @@ def main(argv):
     # them so they never co-locate on the same CI shard.
     heavy_weights = {
         "live_lock_verbs_test.py": 350_000,
+        "ticket_budget_test.py": 350_000,
         "behaviour_coverage_test.py": 260_000,
         "suite_signal_cleanup_test.py": 250_000,
         "cli_picker_test.py": 200_000,
