@@ -1682,6 +1682,37 @@ func TestUsageHookFromABuildOutsideTheInstall(t *testing.T) {
 		}
 	})
 
+	t.Run("a dead cellar hook is re-pointed onto the stable opt keg", func(t *testing.T) {
+		prefix := t.TempDir()
+		stable := filepath.Join(prefix, "opt", "ccmorph", "libexec", "libexec")
+		installCore(stable)
+		dirs := t.TempDir()
+		if err := os.MkdirAll(filepath.Join(dirs, "sub"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		dead := filepath.Join(prefix, "Cellar", "ccmorph", "0.6.14", "libexec", "libexec")
+		command := filepath.Join(dead, "ccmorph-core") + " usage-row --profile sub --pricing anthropic"
+		settings := `{"hooks":{"SessionStart":[{"hooks":[{"type":"command","command":"` + command + `"}]}]}}`
+		if err := os.WriteFile(filepath.Join(dirs, "sub", "settings.json"), []byte(settings), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		t.Setenv("XDG_CONFIG_HOME", filepath.Join(t.TempDir(), "empty"))
+		t.Setenv("HOMEBREW_PREFIX", "")
+		l := &launcher{libexec: worktree, profileDirs: dirs}
+		want := filepath.Join(stable, "ccmorph-core") + " usage-row --profile sub --pricing anthropic"
+		if hook := l.usageHookFor("sub", "sub", ""); hook != want {
+			t.Fatalf("hook = %q, want the stable keg the profile's own hook names %q", hook, want)
+		}
+		// Without a core behind the opt link it is not an install: the dead
+		// command is the profile's own and stays untouched.
+		if err := os.Remove(filepath.Join(stable, "ccmorph-core")); err != nil {
+			t.Fatal(err)
+		}
+		if hook := l.usageHookFor("sub", "sub", ""); hook != command {
+			t.Fatalf("hook = %q, want the profile's own hook %q untouched", hook, command)
+		}
+	})
+
 	t.Run("a launch from the install names its own path", func(t *testing.T) {
 		cfg := filepath.Join(t.TempDir(), "xdg")
 		t.Setenv("XDG_CONFIG_HOME", cfg)
