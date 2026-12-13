@@ -263,7 +263,7 @@ profile=<account>                 # from a fresh launcher line, as above
 dir=$(ccmorph _env "$profile" | sed -n 's/^CLAUDE_CONFIG_DIR=//p')  # its effective
                                   # config dir; filter to this one name — never dump
                                   # or eval the whole environment
-CLAUDE_CONFIG_DIR="$dir" env -i HOME="$HOME" USER="$(id -un)" PATH="$PATH" \
+env -i CLAUDE_CONFIG_DIR="$dir" HOME="$HOME" USER="$(id -un)" PATH="$PATH" \
   claude auth status | jq '{loggedIn, authMethod, subscriptionType, orgName, orgId}'
 ```
 

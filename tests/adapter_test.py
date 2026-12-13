@@ -8,6 +8,7 @@ behaviour rather than a vendor's.
 
 from __future__ import annotations
 
+import errno
 import io
 import json
 import os
@@ -1470,9 +1471,14 @@ class AdapterTest(unittest.TestCase):
             try:
                 finder.connect(("10.255.255.255", 1))   # picks the route; sends nothing
                 lan = finder.getsockname()[0]
-            except OSError:
-                # The selection itself errors where there is no route to dial at
-                # all — the same machine state the answer below already names.
+            except OSError as e:
+                # Selection errors only where there is no route to dial at all
+                # — the very machine state the answer below already names, so a
+                # machine with no second address skips here and there alike. An
+                # fd-exhaustion or permission errno is a different fault and
+                # must fail, not skip: only "no route" proves no second address.
+                if e.errno not in (errno.ENETUNREACH, errno.EHOSTUNREACH):
+                    raise
                 self.skipTest("no second address on this machine")
         finally:
             finder.close()

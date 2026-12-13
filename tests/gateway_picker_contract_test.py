@@ -488,26 +488,23 @@ def test_copied_lib_copies_source_not_the_checkouts_incidental_contents_issue_22
     # checkout, and the socket still lands inside the checkout, where the
     # copy must not reach it.
     monkeypatch.chdir(planted)
-    try:
-        sock = socket.socket(socket.AF_UNIX)
-    except PermissionError:
-        # The refusal can come at creation instead of at the bind below, on a
-        # runner that forbids unix sockets outright — the same skip as there.
-        shutil.rmtree(planted, ignore_errors=True)
-        pytest.skip("this runner refuses unix-socket binds; the landing gate "
-                    "runs this test outside any sandbox")
+    sock = None
     try:
         try:
+            # A sandboxed runner refuses unix sockets — the same refusal that
+            # skips temp_hygiene's witnesses there; the landing gate runs
+            # outside any sandbox. It lands on socket(2) as readily as on
+            # bind(2), so both share the one skip below: same condition, same
+            # skip site as the base test, and any other error still fails.
+            sock = socket.socket(socket.AF_UNIX)
             sock.bind('daemon.sock')
         except PermissionError:
-            # A sandboxed runner refuses the bind — the same refusal that skips
-            # temp_hygiene's witnesses there; the landing gate runs outside any
-            # sandbox.
             pytest.skip("this runner refuses unix-socket binds; the landing gate "
                         "runs this test outside any sandbox")
         lib = copied_lib(tmp_path)
     finally:
-        sock.close()
+        if sock is not None:
+            sock.close()
         shutil.rmtree(planted, ignore_errors=True)
     assert (lib.parent / 'libexec').is_dir()  # the runtime is copied
     assert not (lib.parent / planted.name).exists()  # the planted tool data is not

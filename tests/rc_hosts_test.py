@@ -8541,6 +8541,115 @@ def test_gh1270_a_folder_removed_from_the_config_leaves_its_episode(
     assert m._rc_blocked == {("alex", "registration"): {str(a)}}
 
 
+def test_gh1270_a_poll_200_read_alongside_a_pty_denial_does_not_unblock_it(
+        tmp_path, monkeypatch, capsys):
+    """Two files, one scan: the debug file's poll 200 and the PTY's denial land
+    in the same pass, and nothing in either file orders them across files — a
+    dict-order reader sees the PTY first and the debug second, so this 200 may
+    predate this denial, which is then the run's last fact, not something it
+    recovered from. Clearing on it turns a denied exit back into the anonymous
+    storm #1270 exists to end, so the pass keeps the denial and the exit is
+    named."""
+    m = load()
+    folder = str(tmp_path / "a")
+    h = m.Host(folder, "gw")
+    _start_1270(m, h, log=GH1270_AS)
+    h.tend(1001.0)                                   # this run's own account word
+    with h.debugfile.open("a") as f:                 # a poll 200 ...
+        f.write(GH1270_POLL_OK)
+    with h.logfile.open("a") as f:                   # ... and a denial, one pass
+        f.write(GH1270_REG_DENY)
+    h.tend(1002.0)
+    _exit_1270(h, 69, 1003.0)
+    out = capsys.readouterr().out
+    lines = [l for l in out.splitlines() if "Remote Control blocked" in l]
+    assert len(lines) == 1 and "profile=alex" in lines[0]
+    assert "exited rc=69" not in out
+    assert m._rc_blocked == {("alex", "registration"): {folder}}
+
+
+def test_gh1270_a_poll_200_from_a_later_pass_still_clears_a_pty_denial(
+        tmp_path, monkeypatch, capsys):
+    """The other half of the same rule, so the guard stays honest: a 200 first
+    read after the denial is proven to follow it (each pass reads both files
+    whole, so its bytes did not exist when the denial was read), and the run
+    that rode out its denial keeps the ordinary exit — GH-461's shape across
+    two files, where the same file already proved it in
+    test_gh1270_a_denial_the_bridge_rod_out_is_not_why_it_exited."""
+    m = load()
+    h = m.Host(str(tmp_path / "a"), "gw")
+    _start_1270(m, h, log=GH1270_AS)
+    h.tend(1001.0)
+    with h.logfile.open("a") as f:                   # the denial, read this pass
+        f.write(GH1270_REG_DENY)
+    h.tend(1002.0)
+    with h.debugfile.open("a") as f:                 # the next pass finds the 200
+        f.write(GH1270_POLL_OK)
+    h.tend(1003.0)
+    _exit_1270(h, 69, 1004.0)
+    out = capsys.readouterr().out
+    assert "Remote Control blocked" not in out and "exited rc=69" in out
+    assert m._rc_blocked == {}
+
+
+def test_gh1270_the_replacement_host_s_own_poll_lifts_the_episode_its_folder_joined(
+        tmp_path, monkeypatch, capsys):
+    """A route or tier edit replaces the Host while the folder stays an episode
+    member (reload prunes by membership, not by pointer). The replacement
+    arrives knowing nothing; if recovery followed the old object's pointer its
+    own poll-200 would clear nothing, the episode would outlive its recovery,
+    and the next independent denial -- the same key -- would be swallowed as
+    not-first news. Recovery is a fact about the folder, so it survives the
+    replacement: the poll clears the membership and the later denial reports."""
+    m = load()
+    folder = str(tmp_path / "a")
+    h = m.Host(folder, "gw")
+    _start_1270(m, h, log=GH1270_AS + GH1270_REG_DENY)
+    _exit_1270(h, 69, 1001.0)
+    assert m._rc_blocked == {("alex", "registration"): {folder}}
+    later = m.Host(folder, "ds")                     # the reload's replacement Host
+    assert later.blocked is None
+    _start_1270(m, later, log=GH1270_AS, debug=GH1270_POLL_OK)
+    later.tend(2001.0)                               # its own poll answers
+    assert m._rc_blocked == {}
+    _start_1270(m, later, log=GH1270_AS + GH1270_REG_DENY)
+    _exit_1270(later, 69, 2002.0)
+    out = capsys.readouterr().out
+    assert out.count("Remote Control blocked") == 2  # old news and new news
+    assert "exited rc=69" not in out
+
+
+def test_gh1270_readme_lookup_shape_actually_selects_the_bridge_profile(tmp_path):
+    """The procedure's lookup must work, not merely read right: `VAR=x env -i`
+    puts VAR in the *caller*, and env -i wipes it before exec, so a lookup
+    shaped that way queried whichever sign-in happened to be in the shell — and
+    every field it printed, organization included, described the wrong account.
+    This runs the README's own block with stub `ccmorph`, `claude` and `jq` on
+    PATH: the child `claude` sees must be the directory the filtered `_env`
+    answered with."""
+    readme = (SCRIPT.parent / "README.md").read_text()
+    block = re.search(r"```sh\n(profile=<account>.*?)```", readme, re.S)
+    assert block, "the credential-lookup block vanished from the README"
+    stub = tmp_path / "stub-bin"
+    stub.mkdir()
+    chosen = tmp_path / "selected-profile"
+    (stub / "ccmorph").write_text(
+        f"#!/bin/sh\nprintf 'CLAUDE_CONFIG_DIR={chosen}\\n'\n")
+    (stub / "claude").write_text(
+        '#!/bin/sh\n'
+        'printf \'{"saw_profile":"%s"}\\n\' "${CLAUDE_CONFIG_DIR-<unset>}"\n')
+    (stub / "jq").write_text("#!/bin/sh\ncat\n")
+    for f in stub.iterdir():
+        f.chmod(0o755)
+    done = subprocess.run(
+        ["/bin/sh", "-c", block.group(1).replace("<account>", "alex")],
+        capture_output=True, text=True, cwd=str(tmp_path), timeout=HANG_TIMEOUT,
+        env={"PATH": f"{stub}:/usr/bin:/bin", "HOME": str(tmp_path)})
+    assert done.returncode == 0, done.stderr
+    saw = json.loads(done.stdout)["saw_profile"]
+    assert saw == str(chosen), f"the lookup queried {saw}, not the folder's profile"
+
+
 def _registry_denied_scene(m, monkeypatch, answer):
     """The active-list reader with a named account and one repo host, answering
     from `answer`."""
@@ -8755,6 +8864,44 @@ def test_gh1270_check_health_requires_every_folder_including_the_pin(
     err = capsys.readouterr().err
     assert f"{folders[1][0]}: no fresh" in err      # the pinned, route-overridden folder
     assert folders[0][0] not in err
+
+
+def test_gh1270_check_health_fails_a_window_whose_supervisor_log_never_existed(
+        tmp_path, monkeypatch, capsys):
+    """Only bridge files may be missing when the window starts -- a folder not
+    spawned yet creates its logs with its first start. The supervisor log is not
+    one of them: it is what the window watches for `exited rc=69`, so folders
+    polling while it never existed is absence watching absence, and a PASS
+    would certify exits the window could not have seen. It fails closed like
+    every other gap."""
+    m = load()
+    folders = _health_folders(tmp_path)
+    cfg, paths = _health_scene(m, monkeypatch, folders)
+    paths[folders[0][0]][2].unlink()                 # launchd's log is not here
+    clock = _HealthClock()
+    clock.at(1.2, _appending(paths[folders[0][0]][1], GH1270_POLL_OK))
+    assert _health_run(m, monkeypatch, cfg, clock) == 1
+    err = capsys.readouterr().err
+    assert "never existed to be read" in err
+    assert "PASS" not in err
+
+
+def test_gh1270_check_health_counts_a_supervisor_log_opened_mid_window(
+        tmp_path, monkeypatch, capsys):
+    """The rule is existence and a read, not a stamp: a fresh install's
+    supervisor log may be created by launchd after the window begins, and once
+    it is there the watch is real -- this is the same concession a not-yet
+    spawned folder's logs get, not a new pass without a witness."""
+    m = load()
+    folders = _health_folders(tmp_path)
+    cfg, paths = _health_scene(m, monkeypatch, folders)
+    supervisor = paths[folders[0][0]][2]
+    supervisor.unlink()
+    clock = _HealthClock()
+    clock.at(0.5, _appending(paths[folders[0][0]][1], GH1270_POLL_OK))
+    clock.at(1.0, _appending(supervisor, ""))        # launchd opens it, mid-window
+    assert _health_run(m, monkeypatch, cfg, clock) == 0
+    assert "PASS" in capsys.readouterr().out
 
 
 @pytest.mark.parametrize("writes", [

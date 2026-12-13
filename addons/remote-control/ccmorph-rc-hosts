@@ -818,6 +818,7 @@ class Host:
         self.launch_account: str | None = None            # who this run signed in as
         self.denial_phase: str | None = None              # this run's unrecovered denial
         self.blocked: tuple[str, str] | None = None       # the episode this folder is in
+        self._pty_denied_this_batch = False               # PTY denial in the scan in progress
         name = safe_part(folder.replace(str(Path.home()), "~"))
         self.logfile = LOGS / f"{name}.log"
         self.debugfile = LOGS / f"{name}.debug.log"
@@ -921,6 +922,10 @@ class Host:
         are this run's."""
         if self.edge:
             return
+        # Cross-file order exists only across scans, never within one: a
+        # denial read from the PTY this pass cannot be shown to precede a
+        # poll 200 read from the debug file in the same pass.
+        self._pty_denied_this_batch = False
         for path, state in self.block_state.items():
             if state[0] is None:
                 continue
@@ -962,26 +967,44 @@ class Host:
                 self.launch_account = m.group(1)
         if path == self.debugfile:
             if POLL_OK.search(line):
+                if self._pty_denied_this_batch:
+                    # Two files, one scan: this 200 and a PTY denial read in
+                    # the same pass carry no order between them, and dict
+                    # order reads the PTY first — so this 200 may predate that
+                    # denial, which is the last fact of the run, not something
+                    # it recovered from. Recovery needs a 200 first read after
+                    # the denial (a later scan proves it, or the same debug
+                    # file's own line order does); a same-batch cross-file 200
+                    # proves nothing and clears nothing.
+                    return
                 self.denial_phase = None       # the bridge is polling again: recovered
                 self.clear_blocked()
                 return
             m = FATAL_DENY.search(line)        # the debug file prefixes its own ISO stamp
         else:
             m = PTY_DENY.search(line)          # script(1) can echo input before the record
+            if m:
+                self._pty_denied_this_batch = True
         if m:
             self.denial_phase = m.group(1).lower()
 
     def clear_blocked(self) -> None:
-        """This folder's own successful poll ends its part in the episode (not
-        uptime, not a saved pointer, not a sibling's success, not the session
-        list answering 200). Once no folder is left on the key, the episode is
-        over and a later denial can report again."""
-        key = self.blocked
-        if key is None:
-            return
+        """This folder's own successful poll ends its part in every episode it
+        stands in (not uptime, not a saved pointer, not a sibling's success,
+        not the session list answering 200). Once no folder is left on a key,
+        that episode is over and a later denial can report again.
+
+        Recovery is a fact about the folder, not about the object holding this
+        pointer: a route or tier reload replaces the Host while leaving the
+        folder an episode member, and the replacement arrives with no pointer
+        to follow. Keying on folder identity lets the replacement's own poll
+        lift what its predecessor joined; a sibling's success still clears
+        nothing, because only this folder is discarded."""
         self.blocked = None
-        folders = _rc_blocked.get(key)
-        if folders is not None:
+        for key in tuple(_rc_blocked):
+            folders = _rc_blocked[key]
+            if self.folder not in folders:
+                continue
             folders.discard(self.folder)
             if not folders:
                 del _rc_blocked[key]
@@ -2892,7 +2915,9 @@ def check_health(config: Path, seconds: int) -> int:
     lets a not-yet-created bridge file count from byte zero, and then reads
     only complete lines appended during the window. It passes when each parsed
     folder's debug file carries its own fresh `[bridge:api] GET …/work/poll ->
-    200`, the supervisor log shows no `exited rc=69`, no watched bridge log
+    200`, the supervisor log -- which must have existed and been read at some
+    point in the window, since it is what shows exits -- shows no
+    `exited rc=69`, no watched bridge log
     shows a native HTTP 403 field, and the account's active-sessions registry
     answered -- a valid empty list counts, a timeout, 403 or skipped lookup
     does not -- at the start, every HEALTH_REGISTRY_EVERY seconds and at the
@@ -2934,6 +2959,13 @@ def check_health(config: Path, seconds: int) -> int:
     bad_registry: list[str] = []
     covered = dict.fromkeys(want, False)
     registry_ok = [0]
+    # Only bridge files may still be missing when the window starts: a folder
+    # that has not spawned yet creates its logs with its first start. The
+    # supervisor log is not one of them -- it is what the window watches for
+    # `exited rc=69` -- so "no denial lines there" on a file that never
+    # existed is absence watching absence. It must exist and be read at some
+    # point in the window; a supervisor log launchd creates mid-window counts.
+    supervisor_seen = [files[SUPERVISOR_LOG][1] is not None]
 
     def add(words: list[str], word: str) -> None:
         if word not in words:
@@ -2963,6 +2995,8 @@ def check_health(config: Path, seconds: int) -> int:
             state[0] = None                     # nothing further is readable here
             add(gaps, f"{path.name}: {problem}")
             return
+        if path == SUPERVISOR_LOG:
+            supervisor_seen[0] = True           # the rc=69 witness was read this pass
         if data and state[1] is None:
             state[1] = file_state(path)[1]
         state[2] += data.decode("utf-8", "replace")
@@ -3013,6 +3047,9 @@ def check_health(config: Path, seconds: int) -> int:
         if state[2]:
             add(gaps, f"{path.name}: a line was still being written at the deadline")
     registry_check()
+    if not supervisor_seen[0]:
+        add(gaps, f"{SUPERVISOR_LOG.name}: never existed to be read during the "
+                  "window, so no bridge exit was witnessed")
     for folder in sorted(want):
         if not covered[folder]:
             failures.append(f"{folder}: no fresh [bridge:api] work-poll 200 in its "
