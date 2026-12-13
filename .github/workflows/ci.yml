@@ -107,27 +107,6 @@ jobs:
             echo "release artifact carries live state"; exit 1
           fi
           python3 -m pytest tests/repo_layout_test.py tests/ci_workflow_test.py -q 2>/dev/null || true
-      - name: restore cached ccmorph-core binary (linux)
-        id: core-cache
-        if: steps.dedupe.outputs.skip != 'true' && (steps.scope.outputs.run_go == 'true' || steps.scope.outputs.run_shell == 'true' || steps.scope.outputs.run_python == 'true' || steps.scope.outputs.run_install == 'true')
-        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
-        with:
-          path: libexec/ccmorph-core
-          key: core-bin-linux-${{ runner.arch }}-${{ hashFiles('**/*.go', 'go.mod', 'go.sum', 'Makefile') }}
-      - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5
-        if: steps.dedupe.outputs.skip != 'true' && steps.core-cache.outputs.cache-hit != 'true' && (steps.scope.outputs.run_go == 'true' || steps.scope.outputs.run_shell == 'true' || steps.scope.outputs.run_python == 'true' || steps.scope.outputs.run_install == 'true')
-        with:
-          go-version-file: go.mod
-      - name: build ccmorph-core binary (linux)
-        if: steps.dedupe.outputs.skip != 'true' && steps.core-cache.outputs.cache-hit != 'true' && (steps.scope.outputs.run_go == 'true' || steps.scope.outputs.run_shell == 'true' || steps.scope.outputs.run_python == 'true' || steps.scope.outputs.run_install == 'true')
-        run: make shim
-      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
-        if: steps.dedupe.outputs.skip != 'true' && (steps.scope.outputs.run_go == 'true' || steps.scope.outputs.run_shell == 'true' || steps.scope.outputs.run_python == 'true' || steps.scope.outputs.run_install == 'true')
-        with:
-          name: ccmorph-core-ubuntu-24.04
-          path: libexec/ccmorph-core
-          retention-days: 1
-          compression-level: 0
       - name: publish green merge tree stamp (1-hop inline)
         if: success() && steps.dedupe.outputs.skip != 'true' && steps.scope.outputs.run_go == 'false' && steps.scope.outputs.run_shell == 'false' && steps.scope.outputs.run_python == 'false' && steps.scope.outputs.run_install == 'false'
         uses: ./.github/actions/ci-stamp
@@ -136,6 +115,34 @@ jobs:
       - id: inline
         if: success() && (steps.dedupe.outputs.skip == 'true' || (steps.scope.outputs.run_go == 'false' && steps.scope.outputs.run_shell == 'false' && steps.scope.outputs.run_python == 'false' && steps.scope.outputs.run_install == 'false'))
         run: echo "done=true" >> "$GITHUB_OUTPUT"
+
+  build-core-linux:
+    name: build-core (ubuntu-24.04)
+    needs: plan
+    if: ${{ !cancelled() && needs.plan.outputs.skip != 'true' && (needs.plan.outputs.run_shell == 'true' || needs.plan.outputs.run_python == 'true' || needs.plan.outputs.run_install == 'true') }}
+    timeout-minutes: 15
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - name: restore cached ccmorph-core binary (linux)
+        id: core-cache
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: libexec/ccmorph-core
+          key: core-bin-linux-${{ runner.arch }}-${{ hashFiles('**/*.go', 'go.mod', 'go.sum', 'Makefile') }}
+      - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5
+        if: steps.core-cache.outputs.cache-hit != 'true'
+        with:
+          go-version-file: go.mod
+      - name: build ccmorph-core binary (linux)
+        if: steps.core-cache.outputs.cache-hit != 'true'
+        run: make shim
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: ccmorph-core-ubuntu-24.04
+          path: libexec/ccmorph-core
+          retention-days: 1
+          compression-level: 0
 
   lint-go:
     name: lint-go (ubuntu-24.04)
@@ -245,7 +252,7 @@ jobs:
           retention-days: 1
           compression-level: 0
 
-  # Go Linux: split each of the 5 env variants into sharded (util+cli) and other packages (10 parallel VMs)
+  # Go Linux: split each of the 5 env variants into balanced cli vs util+other (10 parallel VMs)
   # so every Go variant VM finishes in ~30-35s directly from cached GOCACHE.
   test:
     name: test (ubuntu-24.04, ${{ matrix.variant }}, ${{ matrix.part }})
@@ -255,7 +262,7 @@ jobs:
       fail-fast: false
       matrix:
         variant: [default, umask, proxy, session, tier]
-        part: ["1/1", "other"]
+        part: ["cli", "util+other"]
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     env:
@@ -328,7 +335,7 @@ jobs:
 
   test-shell-linux:
     name: test-shell (ubuntu-24.04, ${{ matrix.suite }})
-    needs: [plan]
+    needs: [plan, build-core-linux]
     if: ${{ !cancelled() && needs.plan.outputs.skip != 'true' && needs.plan.outputs.run_shell == 'true' }}
     strategy:
       fail-fast: false
@@ -438,7 +445,7 @@ jobs:
 
   test-python-linux:
     name: test-python (ubuntu-24.04, ${{ matrix.shard }}/7)
-    needs: [plan]
+    needs: [plan, build-core-linux]
     if: ${{ !cancelled() && needs.plan.outputs.skip != 'true' && needs.plan.outputs.run_python == 'true' }}
     strategy:
       fail-fast: false
@@ -524,7 +531,7 @@ jobs:
   # Python 3.8 + 3.12 floor (runs on push:main & workflow_dispatch; PRs verify Python 3.13).
   python-floor:
     name: python-floor (${{ matrix.python }})
-    needs: [plan]
+    needs: [plan, build-core-linux]
     if: ${{ !cancelled() && github.event_name != 'pull_request' && needs.plan.outputs.skip != 'true' && needs.plan.outputs.run_python == 'true' }}
     timeout-minutes: 25
     strategy:
@@ -575,7 +582,7 @@ jobs:
           CCMORPH_LIB_DIR="$PWD/lib" "$venv/bin/python" -m pytest -n 8 --dist worksteal -q tests/
 
   install-check:
-    needs: [plan, build-core-macos]
+    needs: [plan, build-core-linux, build-core-macos]
     if: ${{ !cancelled() && github.event_name != 'pull_request' && needs.plan.outputs.skip != 'true' && needs.plan.outputs.run_install == 'true' }}
     timeout-minutes: 20
     strategy:
@@ -653,7 +660,7 @@ jobs:
           test -d "$HOME/.config/ccmorph"
 
   ci-gate:
-    needs: [plan, lint-go, build-core-macos, test, test-go-macos, test-shell-linux, test-shell-macos, test-python-linux, test-python-macos, python-floor, install-check]
+    needs: [plan, build-core-linux, lint-go, build-core-macos, test, test-go-macos, test-shell-linux, test-shell-macos, test-python-linux, test-python-macos, python-floor, install-check]
     if: always() && needs.plan.outputs.inline_done != 'true'
     runs-on: ubuntu-24.04
     timeout-minutes: 5
