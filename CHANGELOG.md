@@ -7,6 +7,12 @@
 
 ## Unreleased
 
+## v0.6.16 — 2026-12-14
+
+### Changed
+
+- `router`: remove hardcoded brand rankings (`defaultKinds`), the silent `{"writing": "mid"}` `TierCap` default, hardcoded vision family allowlists and image-name regexes, `knownFamilies`/`luna`/`terra`/`sol`/`gemini-flash`/codex fallback model lists, the hardcoded classifier default model ID, `Heuristic`/`writtenLang` keyword regex tables, and English failure keyword tables; judge `vision` and `image_gen` alongside `tier` concurrently in `labelerWith` and delegate unstructured failure classification to the configured decider or classifier (#1468).
+
 ## v0.6.15 — 2026-12-14
 
 ### Changed
