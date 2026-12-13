@@ -117,7 +117,19 @@ from contextlib import redirect_stdout, suppress
 from datetime import datetime
 from pathlib import Path
 
-HERE = Path(__file__).resolve().parent
+def _script_dir(file: str) -> Path:
+    """Follow file symlinks (e.g. ~/.local/bin/ccmorph-rc-hosts) without dereferencing
+    ancestor directory symlinks (e.g. Homebrew opt/ccmorph -> Cellar/<ver>)."""
+    p = Path(os.path.abspath(file))
+    for _ in range(40):
+        if not p.is_symlink():
+            break
+        target = Path(os.readlink(p))
+        p = Path(os.path.abspath(target if target.is_absolute() else p.parent / target))
+    return p.parent
+
+
+HERE = _script_dir(__file__)
 # The core that owns the edge rules, found the way this add-on finds every other
 # installed ccmorph file -- and naming a file must not load the launcher (#845: a
 # partial install's reload must survive), which asking a separate program keeps

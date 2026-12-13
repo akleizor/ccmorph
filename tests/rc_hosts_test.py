@@ -8243,3 +8243,36 @@ def test_no_kill_stub_forgets_the_core_probe():
         "process table), so an os.kill stub no longer witnesses \"gone\". "
         "Fix: stub m.probe too, as _orphan_host's probe stub does — a lambda "
         "over the test's own state.")
+
+
+def test_homebrew_opt_symlink_preserved_by_rc_and_supervisor(tmp_path, monkeypatch):
+    """Homebrew upgrades delete Cellar/<old-version> while keeping opt/ccmorph stable:
+    both ccmorph-rc and ccmorph-rc-hosts keep the logical opt path even when invoked
+    through a ~/.local/bin symlink and with no CCMORPH_LIB_DIR set."""
+    import shutil
+    monkeypatch.delenv("CCMORPH_LIB_DIR", raising=False)
+    cellar = tmp_path / "Cellar" / "ccmorph" / "0.6.4"
+    addons = cellar / "libexec" / "addons" / "remote-control"
+    addons.mkdir(parents=True)
+    for name in ("ccmorph-rc", "ccmorph-rc-hosts"):
+        shutil.copy(SCRIPT.parent / name, addons / name)
+    opt = tmp_path / "opt" / "ccmorph"
+    opt.parent.mkdir(parents=True)
+    opt.symlink_to(cellar)
+    opt_addons = opt / "libexec" / "addons" / "remote-control"
+    expected_core = opt / "libexec" / "libexec" / "ccmorph-core"
+
+    # Direct launch via opt/ccmorph (LaunchAgent path)
+    hosts_mod = load_script(opt_addons / "ccmorph-rc-hosts", "rc_hosts_opt")
+    assert hosts_mod.HERE == opt_addons
+    assert hosts_mod.CORE == expected_core
+
+    # Direct CLI launch via a ~/.local/bin file symlink pointing into opt/ccmorph
+    local_bin = tmp_path / "bin"
+    local_bin.mkdir()
+    link = local_bin / "ccmorph-rc"
+    link.symlink_to(opt_addons / "ccmorph-rc")
+    rc_mod = load_script(link, "rc_opt")
+    assert rc_mod.HERE == opt_addons
+    assert rc_mod.CORE == expected_core
+    assert rc_mod.ADAPTER == expected_core
