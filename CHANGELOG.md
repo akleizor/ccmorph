@@ -7,6 +7,12 @@
 
 ## Unreleased
 
+## v0.6.14 — 2026-12-14
+
+### Fixed
+
+- `router`: ignore single-model conf alias slots (`model_defaults=1`) when all populated tier slots map to the same model so the judge decides instead of assigning `Ceiling: "top"`, and drop image-generation-only models from non-`image_gen` tasks (#1458).
+
 ## v0.6.13 — 2026-12-14
 
 ### Changed
