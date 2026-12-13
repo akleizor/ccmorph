@@ -840,18 +840,33 @@ var tierWordCeilings = []string{"top", "top", "mid", "small"}
 
 // confAliasMap builds a lowercased-model → tier lookup from one profile conf's
 // declared tier alias slots (highest ceiling wins when a model fills two slots).
+// When every populated slot points to the same single model (e.g. a single-model
+// conf with model_defaults=1 pinning all four slots identically), the slots
+// carry no tier signal and an empty map is returned so the judge decides.
 func confAliasMap(confFields map[string]string) map[string]string {
 	m := map[string]string{}
+	var firstTier string
+	multiTier := false
 	for i, word := range modelid.TierWords {
 		if i >= len(tierWordCeilings) {
 			break
 		}
 		mapped := modelid.TierWord(confFields["env."+modelid.TierEnvKey(word)])
-		if mapped != "" {
-			if _, exists := m[mapped]; !exists {
-				m[mapped] = tierWordCeilings[i]
-			}
+		if mapped == "" {
+			continue
 		}
+		tier := tierWordCeilings[i]
+		if firstTier == "" {
+			firstTier = tier
+		} else if tier != firstTier {
+			multiTier = true
+		}
+		if _, exists := m[mapped]; !exists {
+			m[mapped] = tier
+		}
+	}
+	if len(m) == 1 && multiTier {
+		return nil
 	}
 	return m
 }
