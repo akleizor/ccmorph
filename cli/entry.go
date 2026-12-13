@@ -30,10 +30,10 @@ func Entry(args []string, errw io.Writer) int {
 		local := filepath.Join(paths.ProfileRoot(), "local.sh")
 		if !readOnlyRequest(args) {
 			loadLocal(local, errw)
-		} else {
-			// Read-only verbs (doctor, help, version) skip host opt-ins
-			// (CCMORPH_PRELAUNCH, etc.) but still inherit the host's egress
-			// proxy vars so network probes work when direct DNS fails closed.
+		} else if len(args) > 0 && args[0] == "doctor" && !helpAsked(args[1:]) {
+			// doctor skips host opt-ins (CCMORPH_PRELAUNCH, etc.) while help/version
+			// must never touch local.sh at all; doctor still inherits the host's
+			// egress proxy vars so endpoint probes work when direct DNS fails closed.
 			loadLocalProxy(local, errw)
 		}
 	}

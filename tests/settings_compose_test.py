@@ -63,11 +63,11 @@ def fold(canonical, profile):
 def test_first_run_turns_the_old_settings_into_the_layer(home):
     canonical, profile = home
     put(canonical, {"theme": "dark", "hooks": {"Stop": [{"hooks": []}]}})
-    put(profile / "settings.json", {"availableModels": ["gw-a"], "env": {"NO_PROXY": "x"}})
+    put(profile / "settings.json", {"availableModels": ["gw-a"], "env": {"FOO": "x"}})
     doc = run(canonical, profile)
     assert doc == {"theme": "dark", "hooks": {"Stop": [{"hooks": []}]},
-                   "availableModels": ["gw-a"], "env": {"NO_PROXY": "x"}}
-    assert get(profile / "settings.profile.json") == {"availableModels": ["gw-a"], "env": {"NO_PROXY": "x"}}
+                   "availableModels": ["gw-a"], "env": {"FOO": "x"}}
+    assert get(profile / "settings.profile.json") == {"availableModels": ["gw-a"], "env": {"FOO": "x"}}
 
 
 def test_fold_makes_pending_edits_visible_before_the_next_projection(home):
