@@ -54,9 +54,9 @@ runs, no route is reserved, and report counts nothing for the preview.
   --refresh     read quota live now instead of the stored snapshot, which is
                 served up to 5 minutes old; a named --profile and --model too
   --effort E    run at effort E instead of the tier's
-  --timeout S   kill the worker after S seconds, a retry included (default:
-                router.json's timeout); the worker reads its end, in epoch
-                seconds, from CCMORPH_DEADLINE
+  --timeout S   override router.json's deadline in seconds (leave unset unless
+                an outer budget requires one); the worker reads its end, in
+                epoch seconds, from CCMORPH_DEADLINE
   --cwd DIR     run the worker in DIR (default: this directory)
   --id ID       name the run ID; once the real run's effect is known (merged,
                 tests passed), ccmorph router report accept ID pass|fail records it.
@@ -501,6 +501,7 @@ func task(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 		ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGTERM, os.Interrupt)
 		defer stop()
 		// The worker's stdout is the caller's to parse, so the router's own words go to stderr.
+		r.Progress = stderr
 		o := Dispatch(ctx, r, cwd)
 		fmt.Fprint(stdout, o.Out)
 		for _, h := range o.Hints {
