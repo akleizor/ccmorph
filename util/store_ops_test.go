@@ -6,6 +6,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 
 	"github.com/akleizor/ccmorph/ctxwindow"
@@ -434,6 +435,40 @@ func TestStoreNamesAnInvalidSavedEffortAndSetEffortReplacesIt(t *testing.T) {
 	}
 	if got := s.ok("get", "effort", StoreChange{}); got != "high\n" {
 		t.Fatalf("after the repair, effort = %q", got)
+	}
+}
+
+// GH-1425: concurrent `ccmorph run <profile>` launches call prepare-launch and
+// seed-model-defaults on the same cold profile without a user snapshot; a concurrent
+// write conflict must retry instead of failing a live launch.
+func TestStoreConcurrentPrepareLaunchSucceeds(t *testing.T) {
+	for round := 0; round < 5; round++ {
+		s := newStoreEnv(t)
+		s.write(s.conf, storeConf+"\n")
+		s.write(s.settings, `{"model":"seeded","effortLevel":"high","theme":"dark"}`+"\n")
+		var wg sync.WaitGroup
+		errs := make(chan string, 8)
+		for i := 0; i < 8; i++ {
+			op := "prepare-launch"
+			key := ""
+			if i%2 == 1 {
+				op = "seed-model-defaults"
+				key = "model"
+			}
+			wg.Add(1)
+			go func(op, key string) {
+				defer wg.Done()
+				_, errw, rc := s.run(op, key, StoreChange{})
+				if rc != 0 {
+					errs <- op + ": " + errw
+				}
+			}(op, key)
+		}
+		wg.Wait()
+		close(errs)
+		for e := range errs {
+			t.Fatalf("round %d concurrent store op failed: %s", round, e)
+		}
 	}
 }
 

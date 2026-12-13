@@ -158,33 +158,53 @@ func layerProfileDir(path string) string {
 	return ""
 }
 
+var errConcurrentStoreWrite = errors.New("profile changed while configuring; nothing saved")
+
 // ConfigStore runs the operation. The result is its text and its status: 0 done,
 // 1 failed (reasons to errw), 10+n settings-compose's own status n.
 func ConfigStore(a StoreArgs, errw io.Writer) (string, int) {
 	op, materialize := a.Op, a.Materialize
 	var out strings.Builder
-	// A prepare-launch reads the profile layer and may remove model and
-	// effortLevel from it. That whole-file write holds the profile's live lock
-	// exclusively from the read to the rename; under a live session the lock is
-	// busy, so the layer is left as it was and only the conf saves (#939).
-	layerWrite := true
-	var release func()
-	if op == "prepare-launch" {
-		if dir := layerProfileDir(a.Settings); dir != "" {
-			var why error
-			release, why = liveExclusiveLock(filepath.Dir(dir), filepath.Base(dir), "")
-			layerWrite = release != nil
-			if release == nil && why != nil && !errors.Is(why, ErrProfileInUse) {
-				fmt.Fprintf(errw, "ccmorph: %v; the settings layer was left as it was\n", why)
+	// Launch-time idempotent ops (prepare-launch, seed-model-defaults) carry no user
+	// Snapshot; two concurrent `ccmorph run <profile>` starts can race on the initial
+	// profile conf write, so retry on a concurrent-write conflict (#1425).
+	maxAttempts := 1
+	if (op == "prepare-launch" || op == "seed-model-defaults") && a.Change.Snapshot == "" {
+		maxAttempts = 4
+	}
+	var (
+		exit          int
+		projectedJSON string
+		err           error
+	)
+	for attempt := 0; attempt < maxAttempts; attempt++ {
+		out.Reset()
+		// A prepare-launch reads the profile layer and may remove model and
+		// effortLevel from it. That whole-file write holds the profile's live lock
+		// exclusively from the read to the rename; under a live session the lock is
+		// busy, so the layer is left as it was and only the conf saves (#939).
+		layerWrite := true
+		var release func()
+		if op == "prepare-launch" {
+			if dir := layerProfileDir(a.Settings); dir != "" {
+				var why error
+				release, why = liveExclusiveLock(filepath.Dir(dir), filepath.Base(dir), "")
+				layerWrite = release != nil
+				if release == nil && why != nil && !errors.Is(why, ErrProfileInUse) {
+					fmt.Fprintf(errw, "ccmorph: %v; the settings layer was left as it was\n", why)
+				}
 			}
 		}
-	}
-	exit, projectedJSON, err := func() (int, string, error) {
-		if release != nil {
-			defer release()
+		exit, projectedJSON, err = func() (int, string, error) {
+			if release != nil {
+				defer release()
+			}
+			return configStoreRun(a, layerWrite, &out, errw)
+		}()
+		if err == nil || !errors.Is(err, errConcurrentStoreWrite) {
+			break
 		}
-		return configStoreRun(a, layerWrite, &out, errw)
-	}()
+	}
 	if err != nil {
 		var r *refusal
 		if errors.As(err, &r) {
@@ -625,16 +645,16 @@ func configStoreRun(a StoreArgs, layerWrite bool, out, errw io.Writer) (int, str
 			pending = append(pending, staged{t, temp})
 		}
 		if c, err := content(conf); err != nil || !sameBytes(c, originals[0]) {
-			return errors.Join(err, errors.New("profile changed while configuring; nothing saved"))
+			return errors.Join(err, errConcurrentStoreWrite)
 		}
 		if layerWrite {
 			if c, err := content(settings); err != nil || !sameBytes(c, originals[1]) {
-				return errors.Join(err, errors.New("profile changed while configuring; nothing saved"))
+				return errors.Join(err, errConcurrentStoreWrite)
 			}
 		}
 		for _, p := range pending {
 			if c, err := content(p.path); err != nil || !sameBytes(c, p.before) {
-				return errors.Join(err, fmt.Errorf("%s changed while saving", filepath.Base(p.path)))
+				return errors.Join(err, fmt.Errorf("%s changed while saving", filepath.Base(p.path)), errConcurrentStoreWrite)
 			}
 			if err := replaceFile(p.temp, p.path); err != nil {
 				return err
