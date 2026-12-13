@@ -554,9 +554,9 @@ jobs:
                        tests/ccmorph_test.zsh tests/install_test.zsh; do
                 zsh -n "$f"
               done
-              CCMORPH_TEST_JOBS=8 zsh tests/ccmorph_test.zsh && zsh tests/cli_configure_test.zsh
+              CCMORPH_TEST_JOBS=12 zsh tests/ccmorph_test.zsh && zsh tests/cli_configure_test.zsh
               ;;
-            install) CCMORPH_INSTALL_JOBS=8 zsh tests/install_test.zsh ;;
+            install) CCMORPH_INSTALL_JOBS=12 zsh tests/install_test.zsh ;;
           esac
 
   test-shell-macos:
