@@ -8,7 +8,9 @@
 package budget
 
 import (
+	"math"
 	"regexp"
+	"strconv"
 	"strings"
 )
 
@@ -22,4 +24,23 @@ var decimal = regexp.MustCompile(`^([0-9]+\.?[0-9]*|\.[0-9]+)$`)
 // amount either.
 func ValidAmount(v string) bool {
 	return decimal.MatchString(v) && strings.ContainsAny(v, "123456789")
+}
+
+// ParseAmount parses v as the number the budget gate enforces: a finite
+// float64 greater than zero. It is the numeric side every reader of the key
+// parses with, so the gate's own read and the store's write agree on what a
+// cap is.
+//
+// The grammar alone is not enough for a value the store may write: it also
+// spells fractions whose only nonzero digit lies past float64's range (they
+// round to zero) and integers past its maximum (they round to +Inf), and the
+// gate reads either as no cap. A writer therefore asks ValidAmount (the
+// conf's spelling) and ParseAmount (the gate's number); a reader asks only
+// ValidAmount, so a conf already holding such a spelling still loads.
+func ParseAmount(v string) (float64, bool) {
+	n, err := strconv.ParseFloat(v, 64)
+	if err != nil || math.IsNaN(n) || math.IsInf(n, 0) || n <= 0 {
+		return 0, false
+	}
+	return n, true
 }

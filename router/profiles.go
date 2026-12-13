@@ -12,7 +12,6 @@ import (
 	"path/filepath"
 	"slices"
 	"sort"
-	"strconv"
 	"strings"
 	"sync"
 	"syscall"
@@ -24,6 +23,7 @@ import (
 	"github.com/akleizor/ccmorph/quota"
 	"github.com/akleizor/ccmorph/shim"
 	"github.com/akleizor/ccmorph/util"
+	"github.com/akleizor/ccmorph/util/budget"
 	"github.com/akleizor/ccmorph/util/modelid"
 	"github.com/akleizor/ccmorph/util/paths"
 )
@@ -383,11 +383,7 @@ func readQuotaFor(c Config, reg map[string]PoolRecord, names []string, refresh, 
 var monthSpendUSD = quota.MonthSpendUSD
 
 func parseMonthlyBudget(raw string) (float64, bool) {
-	v, err := strconv.ParseFloat(strings.TrimSpace(raw), 64)
-	if err != nil || !(v > 0) || math.IsNaN(v) || math.IsInf(v, 0) {
-		return 0, false
-	}
-	return v, true
+	return budget.ParseAmount(strings.TrimSpace(raw))
 }
 
 // attachLocalBudgetSpend populates e.Spend from the local usage store during a

@@ -10,7 +10,6 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
-	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -18,6 +17,7 @@ import (
 	"github.com/akleizor/ccmorph/profile"
 	"github.com/akleizor/ccmorph/quota"
 	"github.com/akleizor/ccmorph/shim"
+	"github.com/akleizor/ccmorph/util/budget"
 	"github.com/akleizor/ccmorph/util/paths"
 )
 
@@ -181,11 +181,9 @@ func readConfBudget(confDir, name string) (float64, bool) {
 	if raw == "" {
 		return 0, false
 	}
-	v, err := strconv.ParseFloat(raw, 64)
-	if err != nil || math.IsNaN(v) || math.IsInf(v, 0) || v <= 0 {
-		return 0, false
-	}
-	return v, true
+	// The same numeric parse the store's write requires, so a value one
+	// accepts as a cap is one this gate enforces (GH-1378).
+	return budget.ParseAmount(raw)
 }
 
 // budgetErrorResponse builds the 429 response for an over-budget inference

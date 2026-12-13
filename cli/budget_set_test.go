@@ -22,13 +22,18 @@ func TestGetSetMonthlyBudgetUSD(t *testing.T) {
 
 	// Invalid values are refused — including the forms ParseFloat takes that
 	// the profile reader's grammar refuses: one stored raw bricks the conf,
-	// which no later read loads again (GH-1378). A refusal leaves the conf
-	// exactly as it was, and the profile still reads.
+	// which no later read loads again (GH-1378). The reader's grammar is not
+	// the whole writer's contract either: it spells values float64 rounds to
+	// zero or +Inf, which the budget gate reads as no cap, so those are
+	// refused as the store's ParseFloat guard refused them. A refusal leaves
+	// the conf exactly as it was, and the profile still reads.
 	before, err := os.ReadFile(filepath.Join(l.dir, "p1.conf"))
 	if err != nil {
 		t.Fatal(err)
 	}
-	for _, bad := range []string{"-5", "abc", "NaN", "1e3", "+5", "0x1p-2"} {
+	underflow := "0." + strings.Repeat("0", 400) + "1"
+	overflow := "1" + strings.Repeat("0", 400)
+	for _, bad := range []string{"-5", "abc", "NaN", "1e3", "+5", "0x1p-2", underflow, overflow} {
 		if rc := l.getSet("set", []string{"p1", "monthly_budget_usd", bad}); rc == 0 {
 			t.Fatalf("set %q unexpectedly succeeded", bad)
 		}
@@ -66,6 +71,13 @@ func TestGetSetMonthlyBudgetUSD(t *testing.T) {
 	}
 	if doc["monthly_budget_usd"] != "500" {
 		t.Fatalf("get --json monthly_budget_usd = %v, want 500", doc["monthly_budget_usd"])
+	}
+
+	// A small but enforceable decimal is still a cap: the numeric check
+	// refuses only the values the gate would read as no cap.
+	out, rc = captureStdout(t, func() int { return l.getSet("set", []string{"p1", "monthly_budget_usd", "0.07"}) })
+	if rc != 0 || strings.TrimSpace(out) != "0.07" {
+		t.Fatalf("set 0.07: rc=%d out=%q", rc, out)
 	}
 
 	// Clear via 0.

@@ -23,6 +23,7 @@ import (
 	"github.com/akleizor/ccmorph/quota"
 	"github.com/akleizor/ccmorph/router"
 	"github.com/akleizor/ccmorph/util"
+	"github.com/akleizor/ccmorph/util/budget"
 	"github.com/akleizor/ccmorph/util/modelid"
 	"github.com/akleizor/ccmorph/util/proc"
 )
@@ -82,8 +83,8 @@ func (l *launcher) hasMonthlyBudget(name string) bool {
 	if !ok {
 		return false
 	}
-	v, err := strconv.ParseFloat(strings.TrimSpace(f["monthly_budget_usd"]), 64)
-	return err == nil && v > 0
+	_, ok = budget.ParseAmount(strings.TrimSpace(f["monthly_budget_usd"]))
+	return ok
 }
 
 // agentProxyEnv starts this run's agent proxy when the router is on or the

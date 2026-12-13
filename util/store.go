@@ -536,9 +536,15 @@ func configStoreRun(a StoreArgs, layerWrite bool, out, errw io.Writer) (int, str
 		// The value is stored raw and judged on every later read, so the
 		// writer checks it with the reader's own grammar — never with a
 		// looser parse that could leave a conf no read loads (GH-1378).
+		// The grammar alone is not the writer's contract: it spells
+		// fractions that underflow to zero and integers that overflow to
+		// +Inf, and the budget gate reads either as no cap, so the gate's
+		// numeric parse must pass too.
 		v := strings.TrimSpace(*a.Change.MonthlyBudget)
-		if v != "" && !budget.ValidAmount(v) {
-			return 0, "", refuse("monthly_budget_usd must be a positive number")
+		if v != "" {
+			if _, ok := budget.ParseAmount(v); !ok || !budget.ValidAmount(v) {
+				return 0, "", refuse("monthly_budget_usd must be a positive number")
+			}
 		}
 		changes.Set("monthly_budget_usd", v)
 	}
