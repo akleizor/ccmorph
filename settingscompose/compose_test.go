@@ -12,6 +12,8 @@ import (
 	"strings"
 	"syscall"
 	"testing"
+
+	"github.com/akleizor/ccmorph/profile"
 )
 
 func write(t *testing.T, path, text string) {
@@ -816,23 +818,51 @@ func TestBackupPruneKeepsExactlyKeepBackupsUnderABracketedProfileDir(t *testing.
 
 func TestMaterializeStripsProxyEnvFromCanonicalAndProfile(t *testing.T) {
 	f := newFixture(t)
-	write(t, f.canonical, `{"env":{"HTTP_PROXY":"http://p.test:3128","http_proxy":"http://p.test:3128","HTTPS_PROXY":"http://p.test:3128","https_proxy":"http://p.test:3128","ALL_PROXY":"socks5://p.test:1080","all_proxy":"socks5://p.test:1080","KEEP_ME":"1"}}`)
-	write(t, filepath.Join(f.profile, LayerFile), `{"env":{"HTTPS_PROXY":"http://stale.example:3128","NO_PROXY":"localhost,127.0.0.1,::1"}}`)
+	write(t, f.canonical, `{"env":{"HTTP_PROXY":"http://p.test:3128","http_proxy":"http://p.test:3128","HTTPS_PROXY":"http://p.test:3128","https_proxy":"http://p.test:3128","ALL_PROXY":"socks5://p.test:1080","all_proxy":"socks5://p.test:1080","NO_PROXY":"*","no_proxy":"api.anthropic.com","KEEP_ME":"1"}}`)
+	write(t, filepath.Join(f.profile, LayerFile), `{"env":{"HTTPS_PROXY":"http://stale.example:3128","NO_PROXY":"localhost,127.0.0.1,::1","no_proxy":"localhost"}}`)
 	f.materialize(t, "")
 	var doc map[string]any
 	if err := json.Unmarshal(settingsBytes(t, f), &doc); err != nil {
 		t.Fatal(err)
 	}
 	env, _ := doc["env"].(map[string]any)
-	for _, banned := range []string{"HTTP_PROXY", "http_proxy", "HTTPS_PROXY", "https_proxy", "ALL_PROXY", "all_proxy"} {
+	for _, banned := range profile.SessionProxyEnv {
 		if _, ok := env[banned]; ok {
-			t.Fatalf("projected settings.json must not carry %s (would override edge-proxy process env): %v", banned, env)
+			t.Fatalf("projected settings.json must not carry %s (would override launch/edge process env): %v", banned, env)
 		}
 	}
 	if env["KEEP_ME"] != "1" {
 		t.Fatalf("non-proxy canonical env lost: %v", env)
 	}
-	if env["NO_PROXY"] != "localhost,127.0.0.1,::1" {
-		t.Fatalf("profile NO_PROXY lost: %v", env)
+}
+
+// Gate (#1403): every proxy URL and exemption variable that ccmorph-rc's edge
+// launch writes into the session env must be stripped from projected settings.json,
+// because Claude Code's settings.json env overrides the process environment.
+func TestMaterializeGateStripsLaunchOwnedProxyVars(t *testing.T) {
+	launchOwned := []struct {
+		key, val string
+	}{
+		{"HTTPS_PROXY", "http://127.0.0.1:47670"},
+		{"https_proxy", "http://127.0.0.1:47670"},
+		{"HTTP_PROXY", "http://127.0.0.1:47670"},
+		{"http_proxy", "http://127.0.0.1:47670"},
+		{"ALL_PROXY", "http://127.0.0.1:47670"},
+		{"all_proxy", "http://127.0.0.1:47670"},
+		{"NO_PROXY", "localhost,127.0.0.1,::1"},
+		{"no_proxy", "localhost,127.0.0.1,::1"},
+	}
+	for _, tc := range launchOwned {
+		f := newFixture(t)
+		write(t, f.canonical, `{"env":{"`+tc.key+`":"`+tc.val+`","OTHER":"ok"}}`)
+		f.materialize(t, "")
+		var doc map[string]any
+		if err := json.Unmarshal(settingsBytes(t, f), &doc); err != nil {
+			t.Fatal(err)
+		}
+		env, _ := doc["env"].(map[string]any)
+		if _, ok := env[tc.key]; ok {
+			t.Fatalf("launch-owned proxy var %s projected into settings.json (settings.json env overrides edge/launch process env; add %s to profile.SessionProxyEnv)", tc.key, tc.key)
+		}
 	}
 }

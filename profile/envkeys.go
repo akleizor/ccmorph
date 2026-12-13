@@ -68,12 +68,24 @@ var BackendEnv = []string{
 }
 
 // ProxyEnv are the proxy URL variables owned by the launch environment
-// (local.sh / edge-proxy), never projected into a profile's settings.json.
+// (local.sh / edge-proxy). util/reach.go reads this list to tell whether an
+// ambient proxy URL is active (a bare NO_PROXY is an exemption, not a proxy).
 var ProxyEnv = []string{
 	"HTTP_PROXY", "http_proxy",
 	"HTTPS_PROXY", "https_proxy",
 	"ALL_PROXY", "all_proxy",
 }
+
+// ProxyExemptionEnv are the proxy exemption variables owned by the launch
+// environment alongside ProxyEnv.
+var ProxyExemptionEnv = []string{
+	"NO_PROXY", "no_proxy",
+}
+
+// SessionProxyEnv is every proxy URL and exemption variable owned by the
+// launch environment (local.sh / edge-proxy), never projected into a profile's
+// settings.json and never overwritten over a live Remote Control edge session.
+var SessionProxyEnv = append(append([]string{}, ProxyEnv...), ProxyExemptionEnv...)
 
 var LaunchEnv = []string{
 	"ANTHROPIC_MODEL",

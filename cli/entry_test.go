@@ -139,3 +139,75 @@ func TestLocalProxyVerbReadsLocalShAndHonorsNoProxy(t *testing.T) {
 		t.Fatalf("loopback proxy got %q, want empty", got)
 	}
 }
+
+func TestLoadLocalPreservesRemoteControlEdgeProxy(t *testing.T) {
+	dir := t.TempDir()
+	local := filepath.Join(dir, "local.sh")
+	os.WriteFile(local, []byte(strings.Join([]string{
+		"export HTTPS_PROXY='http://100.100.14.24:3128'",
+		"export NO_PROXY='exempt.test'",
+		"CCMORPH_TEST_OPT=from-local",
+	}, "\n")), 0o600)
+
+	t.Setenv("CCMORPH_EDGE_ROUTE_ENV", "CLAUDE_CODE_DISABLE_ADVISOR_TOOL=1")
+	t.Setenv("HTTPS_PROXY", "http://127.0.0.1:47670")
+	t.Setenv("https_proxy", "")
+	t.Setenv("NO_PROXY", "localhost,127.0.0.1,::1")
+	t.Setenv("CCMORPH_TEST_OPT", "")
+
+	var errw bytes.Buffer
+	loadLocal(local, &errw)
+	if errw.Len() != 0 {
+		t.Fatalf("warned: %q", errw.String())
+	}
+	if got := os.Getenv("HTTPS_PROXY"); got != "http://127.0.0.1:47670" {
+		t.Fatalf("RC edge loopback HTTPS_PROXY clobbered: got %q", got)
+	}
+	if got := os.Getenv("NO_PROXY"); got != "localhost,127.0.0.1,::1" {
+		t.Fatalf("RC edge NO_PROXY clobbered: got %q", got)
+	}
+	if got := os.Getenv("CCMORPH_TEST_OPT"); got != "from-local" {
+		t.Fatalf("non-proxy opt-in not applied: got %q", got)
+	}
+}
+
+func TestLoadLocalProxyAppliesProxyOnlyAndPreservesExisting(t *testing.T) {
+	dir := t.TempDir()
+	local := filepath.Join(dir, "local.sh")
+	os.WriteFile(local, []byte(strings.Join([]string{
+		"export HTTPS_PROXY='http://100.100.14.24:3128'",
+		"export NO_PROXY='exempt.test'",
+		"CCMORPH_PRELAUNCH='/bin/false'",
+	}, "\n")), 0o600)
+
+	t.Setenv("HTTPS_PROXY", "")
+	t.Setenv("https_proxy", "")
+	t.Setenv("NO_PROXY", "")
+	t.Setenv("CCMORPH_PRELAUNCH", "")
+
+	var errw bytes.Buffer
+	loadLocalProxy(local, &errw)
+	if errw.Len() != 0 {
+		t.Fatalf("warned: %q", errw.String())
+	}
+	if got := os.Getenv("HTTPS_PROXY"); got != "http://100.100.14.24:3128" {
+		t.Fatalf("HTTPS_PROXY=%q, want host proxy", got)
+	}
+	if got := os.Getenv("NO_PROXY"); got != "exempt.test" {
+		t.Fatalf("NO_PROXY=%q, want exempt.test", got)
+	}
+	if got := os.Getenv("CCMORPH_PRELAUNCH"); got != "" {
+		t.Fatalf("doctor proxy load applied host opt-in CCMORPH_PRELAUNCH=%q", got)
+	}
+
+	// Already-set HTTPS_PROXY (e.g. RC edge or caller override) stays untouched.
+	t.Setenv("HTTPS_PROXY", "http://127.0.0.1:47670")
+	t.Setenv("NO_PROXY", "localhost")
+	loadLocalProxy(local, &errw)
+	if got := os.Getenv("HTTPS_PROXY"); got != "http://127.0.0.1:47670" {
+		t.Fatalf("existing HTTPS_PROXY overwritten: %q", got)
+	}
+	if got := os.Getenv("NO_PROXY"); got != "localhost" {
+		t.Fatalf("existing NO_PROXY overwritten: %q", got)
+	}
+}
