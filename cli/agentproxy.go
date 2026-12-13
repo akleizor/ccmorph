@@ -95,7 +95,7 @@ func (l *launcher) hasMonthlyBudget(name string) bool {
 // The run before it, if any, has already ended: its proxy is stopped here.
 func (l *launcher) agentProxyEnv(name string, env []string) []string {
 	l.swapAgents(nil).stop()
-	if l.inEdge() || (!router.Enabled() && !l.hasMonthlyBudget(name)) {
+	if inEdge() || (!router.Enabled() && !l.hasMonthlyBudget(name)) {
 		return env
 	}
 	get := func(k string) string {

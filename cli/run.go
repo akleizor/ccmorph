@@ -63,7 +63,7 @@ func gatewayProgress(name string) func() {
 // inside the Remote Control edge, its proxy belongs to the edge's own route and
 // a named profile never dials through it (see resolveLaunch).
 func (l *launcher) gatewayStrip() []string {
-	if l.inEdge() {
+	if inEdge() {
 		return edgeEnv
 	}
 	return nil
@@ -449,10 +449,14 @@ func (l *launcher) resolveLaunch(name string, interactive, native bool, argv []s
 	if name != "" {
 		// A named profile runs on its own route and credential: nothing the Remote
 		// Control edge set up for its own route reaches it, or its adapter, or claude.
-		if l.inEdge() {
+		if inEdge() {
 			for _, k := range edgeEnv {
 				os.Unsetenv(k)
 			}
+			// Now that the named launch has left the RC edge, apply the host's
+			// egress proxy vars from local.sh (loadLocal preserved the edge's
+			// loopback proxy at Entry).
+			loadLocalProxy(filepath.Join(l.dir, "local.sh"), io.Discard)
 		} else if os.Getenv("CCMORPH_EDGE_ROUTE_ENV") != "" {
 			// local.sh or the caller may already have replaced the edge's loopback
 			// HTTPS_PROXY with a host proxy, leaving inEdge() false while the edge's
@@ -1715,9 +1719,9 @@ func usagePricing(typ, usageRoute string) string {
 // variable so a test can prove the hook builder starts no fetch.
 var refreshOwnedPrices = func(pricing string) { go shim.RefreshOwnedPrices(pricing) }
 
-// edgeEnv is what ccmorph-rc's session_env sets for the edge's route: its proxy and
-// CA, the route's thread setting and the record a nested launch reads.
-var edgeEnv = []string{"HTTPS_PROXY", "https_proxy", "NODE_EXTRA_CA_CERTS", "CLAUDE_CODE_TETHER_LIVE", "CCMORPH_EDGE_ROUTE_ENV"}
+// edgeEnv is what ccmorph-rc's session_env sets for the edge's route: its proxy,
+// proxy exemption, CA, the route's thread setting and the record a nested launch reads.
+var edgeEnv = []string{"HTTPS_PROXY", "https_proxy", "NO_PROXY", "no_proxy", "NODE_EXTRA_CA_CERTS", "CLAUDE_CODE_TETHER_LIVE", "CCMORPH_EDGE_ROUTE_ENV"}
 
 // loopbackHTTPSProxy: HTTPS_PROXY (or https_proxy) is http://127.0.0.1:<port>.
 func loopbackHTTPSProxy() bool {
@@ -1728,7 +1732,7 @@ func loopbackHTTPSProxy() bool {
 // inEdge: this process runs inside a Remote Control bridge session, whose add-on
 // sets CCMORPH_EDGE_ROUTE_ENV beside its loopback proxy. A loopback proxy alone may
 // be the user's own, which a launch must keep.
-func (l *launcher) inEdge() bool {
+func inEdge() bool {
 	return os.Getenv("CCMORPH_EDGE_ROUTE_ENV") != "" && loopbackHTTPSProxy()
 }
 

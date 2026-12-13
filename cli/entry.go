@@ -10,6 +10,7 @@ import (
 	"strings"
 
 	"github.com/akleizor/ccmorph/netroute"
+	"github.com/akleizor/ccmorph/profile"
 	"github.com/akleizor/ccmorph/util"
 	"github.com/akleizor/ccmorph/util/paths"
 )
@@ -25,18 +26,26 @@ func Entry(args []string, errw io.Writer) int {
 	}
 	// A child session's `! ccmorph hop` reaches the same install that launched it.
 	os.Setenv("CCMORPH_LIB_DIR", lib)
-	if !readOnlyRequest(args) {
-		ApplyLocal(errw)
+	if os.Getenv("CCMORPH_DOCTOR_READONLY") != "1" {
+		local := filepath.Join(paths.ProfileRoot(), "local.sh")
+		if !readOnlyRequest(args) {
+			loadLocal(local, errw)
+		} else {
+			// Read-only verbs (doctor, help, version) skip host opt-ins
+			// (CCMORPH_PRELAUNCH, etc.) but still inherit the host's egress
+			// proxy vars so network probes work when direct DNS fails closed.
+			loadLocalProxy(local, errw)
+		}
 	}
 	return Verb(append([]string{"main"}, args...))
 }
 
-// ApplyLocal applies the host's local.sh under the state root when not in
-// read-only mode, so every ccmorph entry point shares one source of truth for
-// machine-local overrides (such as HTTPS_PROXY and NO_PROXY).
+// ApplyLocal applies the host's local.sh under the state root unconditionally
+// (including proxy vars, even if an inherited loopback proxy is set) when not in
+// read-only mode. Used by upstream processes (adapter, edge-proxy, local-proxy).
 func ApplyLocal(errw io.Writer) {
 	if os.Getenv("CCMORPH_DOCTOR_READONLY") != "1" {
-		loadLocal(filepath.Join(paths.ProfileRoot(), "local.sh"), errw)
+		applyLocal(filepath.Join(paths.ProfileRoot(), "local.sh"), errw, localAll)
 	}
 }
 
@@ -115,8 +124,21 @@ func entryLibDir(errw io.Writer) (string, bool) {
 	return "", false
 }
 
-// loadLocal applies the host's local.sh: NAME=value lines, optionally behind
-// `export`. It is read, never run, and applied whole or not at all: when any
+type localSet struct {
+	name, val string
+	export    bool
+}
+
+type localMode int
+
+const (
+	localAll           localMode = iota
+	localKeepEdgeProxy           // apply all exported entries except SessionProxyEnv
+	localProxyOnly               // apply only SessionProxyEnv entries
+)
+
+// parseLocal reads the host's local.sh: NAME=value lines, optionally behind
+// `export`. It is read, never run, and parsed whole or not at all: when any
 // line is one only a shell could evaluate (a command, control flow, `$(...)`,
 // `${NAME:-x}`, a backslash), every such line is named on errw and nothing is
 // applied, since the assignments around it may depend on it. Values follow
@@ -128,16 +150,12 @@ func entryLibDir(errw io.Writer) (string, bool) {
 // later lines.
 // The state root and the install are fixed before local.sh is read, so it
 // cannot move them.
-func loadLocal(path string, errw io.Writer) {
+func parseLocal(path string, errw io.Writer) ([]localSet, bool) {
 	b, err := os.ReadFile(path)
 	if err != nil {
-		return
+		return nil, false
 	}
-	type set struct {
-		name, val string
-		export    bool
-	}
-	var sets []set
+	var sets []localSet
 	local := map[string]string{}
 	lookup := func(k string) (string, bool) {
 		if v, ok := local[k]; ok {
@@ -164,16 +182,53 @@ func loadLocal(path string, errw io.Writer) {
 		}
 		_, inEnv := os.LookupEnv(name)
 		local[name] = val
-		sets = append(sets, set{name, val, export || inEnv || strings.HasPrefix(name, "CCMORPH_")})
+		sets = append(sets, localSet{name, val, export || inEnv || strings.HasPrefix(name, "CCMORPH_")})
 	}
 	if bad {
 		fmt.Fprintf(errw, "ccmorph: %s not applied (it is read, not run); fix the lines above\n", path)
+		return nil, false
+	}
+	return sets, true
+}
+
+// loadLocal applies the host's local.sh. Inside a live Remote Control edge
+// session (inEdge), proxy URL and exemption vars are preserved so the edge's
+// loopback route stays intact for router hooks, nested edge launches, gateway
+// strips and agentproxy guards; a named launch that leaves the edge re-applies
+// local.sh's proxy vars via loadLocalProxy after clearing edgeEnv.
+func loadLocal(path string, errw io.Writer) {
+	mode := localAll
+	if inEdge() {
+		mode = localKeepEdgeProxy
+	}
+	applyLocal(path, errw, mode)
+}
+
+// loadLocalProxy applies only the proxy URL and exemption vars from local.sh,
+// without applying CCMORPH_* opt-ins, and only when the caller does not already
+// carry an ambient HTTPS_PROXY / https_proxy (preserving both an active RC edge
+// loopback proxy and an explicit caller-supplied proxy).
+func loadLocalProxy(path string, errw io.Writer) {
+	if os.Getenv("HTTPS_PROXY") != "" || os.Getenv("https_proxy") != "" {
+		return
+	}
+	applyLocal(path, errw, localProxyOnly)
+}
+
+func applyLocal(path string, errw io.Writer, mode localMode) {
+	sets, ok := parseLocal(path, errw)
+	if !ok {
 		return
 	}
 	for _, v := range sets {
-		if v.export {
-			os.Setenv(v.name, v.val)
+		if !v.export {
+			continue
 		}
+		isProxy := slices.Contains(profile.SessionProxyEnv, v.name)
+		if (mode == localKeepEdgeProxy && isProxy) || (mode == localProxyOnly && !isProxy) {
+			continue
+		}
+		os.Setenv(v.name, v.val)
 	}
 }
 
