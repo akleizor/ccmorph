@@ -327,14 +327,14 @@ func TestUncoveredModelIsQuotaUnknownAndDefaultFallbackSkipsGatedKinds(t *testin
 
 func TestHeuristicLabelDerivesFamilyStructurallyWithoutTables(t *testing.T) {
 	for model, wantFamily := range map[string]string{
-		"haiku":                      "claude",
-		"claude-opus-5[1m]":          "claude",
-		"gpt-6.1-terra":              "gpt",
-		"gemini-3.5-flash-lite":      "gemini",
-		"deepseek-ai/DeepSeek-V4":    "deepseek",
+		"haiku":                       "claude",
+		"claude-opus-5[1m]":           "claude",
+		"gpt-6.1-terra":               "gpt",
+		"gemini-3.5-flash-lite":       "gemini",
+		"deepseek-ai/DeepSeek-V4":     "deepseek",
 		"Qwen/Qwen3.8-Flash-Next-FP8": "qwen",
-		"qwen4-max":                  "qwen",
-		"ernie-5.0":                  "ernie",
+		"qwen4-max":                   "qwen",
+		"ernie-5.0":                   "ernie",
 	} {
 		if got := HeuristicLabel(model); got.Family != wantFamily || got.Tier != "" {
 			t.Errorf("%s: got %+v, want {Family:%s Tier:\"\"}", model, got, wantFamily)
