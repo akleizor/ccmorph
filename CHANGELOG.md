@@ -7,6 +7,12 @@
 
 ## Unreleased
 
+## v0.6.12 — 2026-12-14
+
+### Changed
+
+- `agyadapter`: replace the multi-worker ACP pool with a single multiplexed `acpClient` running a background stdout reader goroutine, use JSON-RPC `session/cancel` for client cancellation and `stop_sequences` truncation (keeping the warm process alive and prior `messageId`s forkable), keep the client alive on clean JSON-RPC errors and 429 warning banners, wrap `errACPWorkerGone` on stderr-bearing EOF for transparent pre-stream retry, and retire dead processes off the HTTP response path (#1450).
+
 ## v0.6.11 — 2026-12-14
 
 ### Fixed
