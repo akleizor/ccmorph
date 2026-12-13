@@ -89,6 +89,16 @@ func (p price) estimateCounts(in, read, write, out float64) (float64, bool) {
 	return p.estimateSplitCounts(in, read, write, 0, out)
 }
 
+func (p price) write1hRate() float64 {
+	// 1-hour ephemeral cache writes bill at 2x base input; models.dev's single
+	// cache_write price is the 5-minute (1.25x) tier.
+	r := 2 * p.Input
+	if p.CacheWrite != nil && *p.CacheWrite > r {
+		r = *p.CacheWrite
+	}
+	return r
+}
+
 func (p price) estimateSplitCounts(in, read, write5m, write1h, out float64) (float64, bool) {
 	or := func(v *float64) float64 {
 		if v == nil {
@@ -99,13 +109,7 @@ func (p price) estimateSplitCounts(in, read, write5m, write1h, out float64) (flo
 	if in < 0 || read < 0 || write5m < 0 || write1h < 0 || out < 0 || in+out+read+write5m+write1h == 0 {
 		return 0, false
 	}
-	// 1-hour ephemeral cache writes bill at 2x base input; models.dev's single
-	// cache_write price is the 5-minute (1.25x) tier.
-	write1hRate := 2 * p.Input
-	if p.CacheWrite != nil && *p.CacheWrite > write1hRate {
-		write1hRate = *p.CacheWrite
-	}
-	c := (in*p.Input + out*p.Output + read*or(p.CacheRead) + write5m*or(p.CacheWrite) + write1h*write1hRate) / 1e6
+	c := (in*p.Input + out*p.Output + read*or(p.CacheRead) + write5m*or(p.CacheWrite) + write1h*p.write1hRate()) / 1e6
 	return math.Round(c*1e9) / 1e9, c >= 0 && c < costLimit
 }
 
@@ -322,10 +326,39 @@ func (b *priceBook) HasCachedPrices() bool {
 	return len(b.readCache()) > 0
 }
 
+// ModelPrice is one model's cached list rates per million tokens.
+type ModelPrice struct {
+	Input        float64  `json:"input"`
+	Output       float64  `json:"output"`
+	CacheRead    *float64 `json:"cache_read,omitempty"`
+	CacheWrite   *float64 `json:"cache_write,omitempty"`
+	CacheWrite1h *float64 `json:"cache_write_1h,omitempty"`
+}
+
 // Lookup returns the input and output list prices per million tokens for model.
 func (b *priceBook) Lookup(model string) (input, output float64, ok bool) {
 	p, ok := b.lookup(model)
 	return p.Input, p.Output, ok
+}
+
+// LookupPrice returns the full cached list prices (including cache read, 5m
+// cache write, and derived 1h cache write when cache write is priced).
+func (b *priceBook) LookupPrice(model string) (ModelPrice, bool) {
+	p, ok := b.lookup(model)
+	if !ok {
+		return ModelPrice{}, false
+	}
+	out := ModelPrice{
+		Input:      p.Input,
+		Output:     p.Output,
+		CacheRead:  p.CacheRead,
+		CacheWrite: p.CacheWrite,
+	}
+	if p.CacheWrite != nil && *p.CacheWrite > 0 {
+		r := p.write1hRate()
+		out.CacheWrite1h = &r
+	}
+	return out, true
 }
 
 // EstimateTokens estimates the US dollar cost of one turn's token counts using
