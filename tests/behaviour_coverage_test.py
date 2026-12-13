@@ -2254,13 +2254,15 @@ def test_router_status_with_no_profiles_keeps_no_decision_or_legend_1212(box):
 # --- dispatch --dry-run writes no route bookkeeping ---------------------------
 
 def _seed_dryrun_fixture(box):
-    """Two API profiles: one serves a mid-tier model (gpt-terra) the writing/mid
-    brief qualifies for, the other only a small-tier one (gpt-mini). A fresh
-    quota snapshot in the route store means no quota subprocess and no network;
-    a `ccmorph` sentinel on PATH logs every worker run, so a preview that ran
-    a worker would leave a log line."""
-    box.conf('apiter', _api_conf('gpt-terra'))
-    box.conf('apimini', _api_conf('gpt-mini'))
+    """Three API profiles: apiter declares gpt-terra in its sonnet (mid) slot,
+    apimini declares gpt-mini in its haiku (small) slot so apiter wins on
+    writing/mid via its ceiling prior, and apioff is disabled so --explain and
+    --json exercise both shortlist and dropped entries. A fresh quota snapshot
+    means no quota subprocess and no network; a `ccmorph` sentinel on PATH logs
+    every worker run."""
+    box.conf('apiter', _api_conf('gpt-terra') + 'env.ANTHROPIC_DEFAULT_SONNET_MODEL=gpt-terra\n')
+    box.conf('apimini', _api_conf('gpt-mini') + 'env.ANTHROPIC_DEFAULT_HAIKU_MODEL=gpt-mini\n')
+    box.conf('apioff', _api_conf('gpt-off'))
     store = _router_state(box)
     store.mkdir(parents=True, exist_ok=True)
     (store / 'quota.json').write_text(json.dumps({'read_at': time.time(), 'entries': []}))
@@ -2315,6 +2317,8 @@ def test_router_dispatch_dry_run_leaves_no_route(box, enabled, history, mode):
     _seed_dryrun_fixture(box)
     toggle = box.run('router', 'on' if enabled else 'off')
     assert toggle.returncode == 0, toggle.stderr
+    off = box.run('router', 'off', 'apioff')
+    assert off.returncode == 0, off.stderr
     if history:
         _seed_route_history(box)
     config_before = (box.state / 'router.json').read_bytes()
@@ -2344,13 +2348,13 @@ def test_router_dispatch_dry_run_leaves_no_route(box, enabled, history, mode):
             assert d['pick']['profile'] == 'apiter' and d['pick']['model'] == 'gpt-terra', d['pick']
             assert d['pick']['effort'] == 'medium', d['pick']
             assert d['task']['kind'] == 'writing' and d['task']['tier'] == 'mid', d['task']
-            assert [o['profile'] for o in d['shortlist']] == ['apiter'], d['shortlist']
-            assert 'apimini/gpt-mini: not mid tier' in d['dropped'], d['dropped']
+            assert [o['profile'] for o in d['shortlist']] == ['apiter', 'apimini'], d['shortlist']
+            assert 'apioff: disabled' in d['dropped'], d['dropped']
         else:
             assert '→ apiter · gpt-terra · effort medium' in out, out
             assert 'writing / mid · api · λ 1.00 (api)' in out, out
         if mode == ('--explain',):
-            assert 'dropped: apimini/gpt-mini: not mid tier' in out, out
+            assert 'dropped: apioff: disabled' in out, out
             assert 'apiter · gpt-terra · λ 1.00 (api)' in out, out
 
     # No route bookkeeping exists or changed: no ledger row, no lock, no

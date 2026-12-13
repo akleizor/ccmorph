@@ -199,9 +199,7 @@ func classifyTask(prompt string, d *Decider, cls *ClassifierConfig, timeout time
 }
 
 var (
-	tokenSplit = regexp.MustCompile(`[-_/.\s]+`)
-	tierWords  = []string{"haiku", "sonnet", "opus", "luna", "terra", "sol", "mini", "nano", "flash", "lite", "small",
-		"pro", "ultra", "max", "argon", "reasoner"}
+	tokenSplit    = regexp.MustCompile(`[-_/.\s]+`)
 	knownFamilies = []string{"claude", "gpt", "gemini", "grok", "qwen", "deepseek", "glm", "kimi"}
 )
 
@@ -209,17 +207,10 @@ func tokens(model string) []string {
 	return tokenSplit.Split(strings.ToLower(modelid.TrimWindowMarker(model)), -1)
 }
 
-// namedTier: a vendor tier word in the ID is the vendor's own label.
-func namedTier(model string) bool {
-	for _, t := range tokens(model) {
-		if slices.Contains(tierWords, t) {
-			return true
-		}
-	}
-	return false
-}
-
-// HeuristicLabel reads family and tier from the served ID's own words.
+// HeuristicLabel reads a served ID's model family from its name. It never
+// guesses a capability tier from name words: Day-0 ceilings come from config,
+// profile alias slots, or a judge, and unjudged models carry Tier == ""
+// (neutral prior, corrected by real ledger outcomes).
 func HeuristicLabel(model string) Label {
 	toks := tokens(model)
 	has := func(w ...string) bool {
@@ -230,11 +221,12 @@ func HeuristicLabel(model string) Label {
 		}
 		return false
 	}
-	for fam, aliases := range map[string][3]string{"claude": {"haiku", "sonnet", "opus"}, "gpt": {"luna", "terra", "sol"}} {
-		for i, a := range aliases {
-			if has(a) {
-				return Label{Family: fam, Tier: Tiers[i]}
-			}
+	for fam, aliases := range map[string][]string{
+		"claude": modelid.TierWords,
+		"gpt":    {"luna", "terra", "sol"},
+	} {
+		if has(aliases...) {
+			return Label{Family: fam}
 		}
 	}
 	family := ""
@@ -259,51 +251,49 @@ func HeuristicLabel(model string) Label {
 			family = "unknown"
 		}
 	}
-	tier := "mid"
-	if has("mini", "nano", "flash", "lite", "small") {
-		tier = "small"
-	} else if has("pro", "ultra", "max", "argon", "reasoner", "top") {
-		tier = "top"
-	}
-	return Label{Family: family, Tier: tier}
+	return Label{Family: family}
 }
 
-// labelModel labels an unseen served ID once and caches it: the decider (or
-// built-in profile classifier) when the ID names no tier, the ID's own words
-// otherwise. readOnly stops before both network calls and the cache write, so a
-// status preview has no side effect (#1212).
-func labelModel(model string, d *Decider, cls *ClassifierConfig, timeout time.Duration, readOnly bool) Label {
+func labelCachePath(model string) string {
 	sum := sha256.Sum256([]byte(model))
-	path := filepath.Join(routerDir(), "labels", hex.EncodeToString(sum[:])+".json")
+	return filepath.Join(routerDir(), "labels", hex.EncodeToString(sum[:])+".json")
+}
+
+// labelModel labels an unseen served ID once via the decider or profile
+// classifier and caches only judged answers (with Source set). Legacy cache
+// entries without Source count as misses so they are re-judged once in place.
+// readOnly stops before both network calls and cache writes (#1212).
+func labelModel(model string, d *Decider, cls *ClassifierConfig, timeout time.Duration, readOnly bool) Label {
+	path := labelCachePath(model)
 	var hit Label
-	if readJSON(path, &hit) && hit.Family != "" && Efforts[hit.Tier] != "" {
+	if readJSON(path, &hit) && hit.Family != "" && hit.Source != "" && Efforts[hit.Tier] != "" {
 		return hit
 	}
 	l := HeuristicLabel(model)
-	if readOnly {
+	if readOnly || timeout <= 0 {
 		return l
 	}
-	if !namedTier(model) && timeout > 0 {
-		switch {
-		case d.set():
-			criteria := map[string]string{l.Family: l.Family}
-			for _, f := range append(knownFamilies, "gemini-flash") {
-				criteria[f] = f
-			}
-			a, err := d.ask(map[string]any{"model": model}, map[string]any{
-				"family": choice("Which model family does this served ID belong to?", criteria),
-				"tier":   choice("Which tier is this model within its family?", tierCriteria),
-			}, timeout)
-			if err == nil && criteria[a["family"].Choice] != "" && Efforts[a["tier"].Choice] != "" {
-				l = Label{Family: a["family"].Choice, Tier: a["tier"].Choice}
-			}
-		case cls.set():
-			if got, err := labelWithProfile(cls, model, timeout); err == nil {
-				l = got
-			}
+	switch {
+	case d.set():
+		criteria := map[string]string{l.Family: l.Family}
+		for _, f := range append(knownFamilies, "gemini-flash") {
+			criteria[f] = f
+		}
+		a, err := d.ask(map[string]any{"model": model}, map[string]any{
+			"family": choice("Which model family does this served ID belong to?", criteria),
+			"tier":   choice("Which is the hardest task tier this model does reliably?", tierCriteria),
+		}, timeout)
+		if err == nil && criteria[a["family"].Choice] != "" && Efforts[a["tier"].Choice] != "" {
+			l = Label{Family: a["family"].Choice, Tier: a["tier"].Choice, Source: "decider"}
+			_ = writeJSON(path, l)
+		}
+	case cls.set():
+		if got, err := labelWithProfile(cls, model, timeout); err == nil {
+			got.Source = "classifier"
+			l = got
+			_ = writeJSON(path, l)
 		}
 	}
-	_ = writeJSON(path, l)
 	return l
 }
 

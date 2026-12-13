@@ -213,7 +213,7 @@ Tiers: small (routine/bounded), mid (everyday reasoning/implementation), top (ha
 
 const labelClassifierSystem = `Classify the served LLM model ID into JSON with two keys: "family" and "tier". Reply with JSON only, no explanation.
 Families: claude, gpt, gemini, gemini-flash, grok, qwen, deepseek, glm, kimi, or the lowercase vendor/family name.
-Tiers: small (mini/nano/flash/lite/haiku/luna), mid (everyday flagship-mid/sonnet/terra), top (strongest/opus/sol/pro/ultra/reasoner).`
+Tiers (hardest task tier this model handles reliably): small (routine, bounded work), mid (everyday reasoning and implementation), top (hard, ambiguous or high-stakes work).`
 
 func normChoice(s string) string { return strings.ToLower(strings.TrimSpace(s)) }
 

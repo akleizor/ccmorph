@@ -6,6 +6,7 @@ import (
 	"errors"
 	"math"
 	"os"
+	"slices"
 
 	"github.com/akleizor/ccmorph/util"
 	"github.com/akleizor/ccmorph/util/modelid"
@@ -166,18 +167,55 @@ func familyPrior(rank int) belief {
 	}
 }
 
-// modelQuality returns q in (0, 1] for (canonicalModel, kind, tier) from family
-// rank prior plus accepted and decider verdicts only.
+// qualityPrior returns the Day-0 Beta prior for (rank, ceiling, taskTierIdx).
+// Tasks at or below the model's ceiling (or with no ceiling yet) use the
+// family-rank prior; tasks above the ceiling start penalized at Beta(1, 1+gap)
+// with no family-rank lift so the model must earn promotion via real passes.
+func qualityPrior(rank int, ceiling string, ti int) belief {
+	if ceiling == "" || ti < 0 {
+		return familyPrior(rank)
+	}
+	ci := slices.Index(Tiers, ceiling)
+	if ci < 0 || ti <= ci {
+		return familyPrior(rank)
+	}
+	return belief{1, 1 + float64(ti-ci)}
+}
+
+// pooledQuality aggregates monotone quality evidence for (canonicalModel, kind,
+// ti): passes at harder tiers count downward and fails at easier tiers count
+// upward.
+func (s banditStats) pooledQuality(model, kind string, ti int) belief {
+	if ti < 0 {
+		return belief{}
+	}
+	var out belief
+	m := canonicalQualityModel(model)
+	for i, tier := range Tiers {
+		e := s.quality[qualityKey{m, kind, tier}]
+		if i >= ti {
+			out.pass += e.pass
+		}
+		if i <= ti {
+			out.fail += e.fail
+		}
+	}
+	return out
+}
+
+// modelQuality returns q in (0, 1] for (canonicalModel, kind, taskTier) from
+// qualityPrior plus monotonically pooled accepted and decider verdicts.
 func (s banditStats) modelQuality(o Option, t Task) float64 {
-	p := familyPrior(o.Rank)
-	e := s.quality[qualityKey{canonicalQualityModel(o.Model), t.Kind, t.Tier}]
+	ti := slices.Index(Tiers, t.Tier)
+	p := qualityPrior(o.Rank, o.Ceiling, ti)
+	e := s.pooledQuality(o.Model, t.Kind, ti)
 	return (p.pass + e.pass) / (p.pass + p.fail + e.pass + e.fail)
 }
 
 func (s banditStats) observations(o Option, t Task) float64 {
 	r := s.reliability[routeKey{o.RouterProfile(), o.Model}]
-	q := s.quality[qualityKey{canonicalQualityModel(o.Model), t.Kind, t.Tier}]
-	return r.pass + r.fail + q.pass + q.fail
+	e := s.pooledQuality(o.Model, t.Kind, slices.Index(Tiers, t.Tier))
+	return r.pass + r.fail + e.pass + e.fail
 }
 
 // banditRow is the part of a ledger row the scorer reads. Decoding only these

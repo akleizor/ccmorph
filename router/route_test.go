@@ -313,17 +313,17 @@ func TestUncoveredModelIsQuotaUnknownAndHeuristicSkipsGatedKinds(t *testing.T) {
 	}
 }
 
-func TestLabelsReadTheVendorsOwnTierWords(t *testing.T) {
-	for model, want := range map[string]Label{
-		"haiku":                  {Family: "claude", Tier: "small"},
-		"claude-opus-5[1m]":      {Family: "claude", Tier: "top"},
-		"gpt-6.1-terra":          {Family: "gpt", Tier: "mid"},
-		"gemini-3.5-flash-lite":  {Family: "gemini-flash", Tier: "small"},
-		"deepseek-reasoner":      {Family: "deepseek", Tier: "top"},
-		"Qwen3.8-Flash-Next-FP8": {Family: "qwen", Tier: "small"},
+func TestHeuristicLabelReadsFamilyWithoutGuessingTier(t *testing.T) {
+	for model, wantFamily := range map[string]string{
+		"haiku":                  "claude",
+		"claude-opus-5[1m]":      "claude",
+		"gpt-6.1-terra":          "gpt",
+		"gemini-3.5-flash-lite":  "gemini-flash",
+		"deepseek-reasoner":      "deepseek",
+		"Qwen3.8-Flash-Next-FP8": "qwen",
 	} {
-		if got := HeuristicLabel(model); got.Family != want.Family || got.Tier != want.Tier {
-			t.Errorf("%s: got %+v, want %+v", model, got, want)
+		if got := HeuristicLabel(model); got.Family != wantFamily || got.Tier != "" {
+			t.Errorf("%s: got %+v, want {Family:%s Tier:\"\"}", model, got, wantFamily)
 		}
 	}
 	if got := Heuristic("Rename every file in the folder"); got.Kind != "mechanical" || got.Tier != "small" {
@@ -678,5 +678,48 @@ func TestTranscriptUsageDeduplicatesStreamingBlocksAndRecordsLedgerUsage(t *test
 	rows := readRows(ledgerPath())
 	if len(rows) != 1 || rows[0]["in_tok"] != float64(120) || rows[0]["cache_write"] != float64(40000) || rows[0]["cache_read"] != float64(40200) || rows[0]["out_tok"] != float64(500) {
 		t.Fatalf("ledger row did not record transcript usage: %+v", rows)
+	}
+}
+
+func TestOptionsDedupeByModelLineAndMatchBakedEffortVariant(t *testing.T) {
+	labels := func(_, m string) (Label, bool) { return HeuristicLabel(m), true }
+	ps := []Profile{{
+		Name: "agy:gemini", Conf: "agy", Class: "subscription", Enabled: true,
+		Models: []string{
+			"gemini-4-neon-low", "gemini-4-neon-medium", "gemini-4-neon-high", "gemini-4-neon-xhigh",
+			"gemini-4-carbon-low", "gemini-4-carbon-high",
+			"claude-opus-4", "claude-opus-5", "claude-opus-5-5",
+		},
+	}}
+	// Sibling lines in one family (gemini-4-neon and gemini-4-carbon) both survive,
+	// versioned releases collapse (claude-opus-5-5 drops 4 and 5), and effort variants
+	// select the exact match for Efforts[task.Tier] rather than ASCII newer().
+	opts, _, err := Options(Task{Kind: "writing", Tier: "top"}, ps, labels, defaultKinds, 0, Pin{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var models []string
+	for _, o := range opts {
+		models = append(models, o.Model)
+	}
+	for _, want := range []string{"gemini-4-neon-high", "gemini-4-carbon-high", "claude-opus-5-5"} {
+		if !slices.Contains(models, want) {
+			t.Fatalf("top options = %v, missing %q", models, want)
+		}
+	}
+	if slices.Contains(models, "gemini-4-neon-xhigh") || slices.Contains(models, "claude-opus-5") {
+		t.Fatalf("top options kept wrong variant or older release: %v", models)
+	}
+	// Explicit --effort xhigh selects the -xhigh variant over -high.
+	optsX, _, err := Options(Task{Kind: "writing", Tier: "top"}, ps, labels, defaultKinds, 0, Pin{Effort: "xhigh"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var modelsX []string
+	for _, o := range optsX {
+		modelsX = append(modelsX, o.Model)
+	}
+	if !slices.Contains(modelsX, "gemini-4-neon-xhigh") {
+		t.Fatalf("explicit effort xhigh options = %v, want gemini-4-neon-xhigh", modelsX)
 	}
 }

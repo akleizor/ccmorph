@@ -100,8 +100,8 @@ func TestLabelerReadOnlyNeverAsksTheDeciderOrWritesTheCache(t *testing.T) {
 
 	labels := labeler(Config{}, profiles, d, time.Time{}, true)
 	l, ok := labels("gw", "frobnicator")
-	if !ok || l.Family != "frobnicator" || l.Tier != "mid" {
-		t.Fatalf("read-only labeler = %+v, %v; want the ID's own words (frobnicator/mid)", l, ok)
+	if !ok || l.Family != "frobnicator" || l.Tier != "" {
+		t.Fatalf("read-only labeler = %+v, %v; want family from ID with neutral tier (frobnicator/\"\")", l, ok)
 	}
 	if hits != 0 {
 		t.Fatalf("the read-only labeler asked the decider %d times; status must not call it", hits)
@@ -610,5 +610,81 @@ func TestMultiPoolValidationReportAndBackoffWindows(t *testing.T) {
 	complete(c, "job-quota", "", "quota")
 	if u := unavailableUntil("agy:claude"); int64(u) != spentReset {
 		t.Fatalf("quota refusal picked reset %v, want spent 5h reset %d (not 7d %d)", u, spentReset, partialReset)
+	}
+}
+
+func TestLabelerPrecedenceCanonicalFallbackAndCacheHygiene(t *testing.T) {
+	root, state := t.TempDir(), t.TempDir()
+	t.Setenv("CCMORPH_STATE_DIR", root)
+	t.Setenv("XDG_STATE_HOME", state)
+
+	// Profile conf declares an alias slot for m-alias (sonnet -> mid).
+	conf := "env.ANTHROPIC_DEFAULT_SONNET_MODEL=m-alias\n"
+	if err := os.WriteFile(filepath.Join(root, "gw.conf"), []byte(conf), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	// Seed a legacy cache entry WITHOUT Source for m-legacy: must be treated as a miss and re-judged once.
+	legacySum := labelCachePath("m-legacy")
+	if err := writeJSON(legacySum, Label{Family: "qwen", Tier: "small"}); err != nil {
+		t.Fatal(err)
+	}
+
+	var judged []string
+	failNext := false
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var body struct {
+			State map[string]string `json:"state"`
+		}
+		_ = json.NewDecoder(r.Body).Decode(&body)
+		judged = append(judged, body.State["model"])
+		if failNext {
+			w.WriteHeader(http.StatusInternalServerError)
+			return
+		}
+		w.Header().Set("content-type", "application/json")
+		_, _ = w.Write([]byte(`{"answers":{"family":{"choice":"deepseek"},"tier":{"choice":"mid"}}}`))
+	}))
+	t.Cleanup(srv.Close)
+	d := &Decider{URL: srv.URL}
+
+	cfg := Config{Labels: map[string]Label{
+		"gemini-4-carbon": {Family: "gemini", Tier: "top"},
+	}}
+	ps := []Profile{{
+		Name: "gw", Class: "api", Enabled: true,
+		Models: []string{"gemini-4-carbon-medium", "m-alias", "m-legacy"},
+	}}
+	labels := labeler(cfg, ps, d, time.Now().Add(5*time.Second), false)
+
+	// Priority 1: effort variant inherits canonical base router.json label without calling judge.
+	lCfg, _ := labels("gw", "gemini-4-carbon-medium")
+	if lCfg.Family != "gemini" || lCfg.Tier != "top" || lCfg.Source != "config" {
+		t.Fatalf("canonical config label = %+v, want gemini/top/config", lCfg)
+	}
+	// Priority 2: profile alias slot sets ceiling without calling judge.
+	lAlias, _ := labels("gw", "m-alias")
+	if lAlias.Tier != "mid" || lAlias.Source != "alias" {
+		t.Fatalf("alias slot label = %+v, want mid/alias", lAlias)
+	}
+	// Priority 3: legacy sourceless cache entry is re-judged and replaced with Source="decider".
+	lLeg, _ := labels("gw", "m-legacy")
+	if lLeg.Family != "deepseek" || lLeg.Tier != "mid" || lLeg.Source != "decider" {
+		t.Fatalf("re-judged legacy label = %+v, want deepseek/mid/decider", lLeg)
+	}
+	if !slices.Equal(judged, []string{"m-legacy"}) {
+		t.Fatalf("judge calls = %v, want only [m-legacy]", judged)
+	}
+
+	// Priority 4: failed judge call returns neutral Tier="" and MUST NOT write a poisoned cache file.
+	failNext = true
+	psFail := []Profile{{Name: "gw", Class: "api", Enabled: true, Models: []string{"m-unseen"}}}
+	labelsFail := labeler(Config{}, psFail, d, time.Now().Add(5*time.Second), false)
+	lFail, _ := labelsFail("gw", "m-unseen")
+	if lFail.Tier != "" || lFail.Source != "" {
+		t.Fatalf("failed judge label = %+v, want neutral empty Tier/Source", lFail)
+	}
+	if _, err := os.Stat(labelCachePath("m-unseen")); !os.IsNotExist(err) {
+		t.Fatalf("failed judge call wrote poisoned cache file: %v", err)
 	}
 }
