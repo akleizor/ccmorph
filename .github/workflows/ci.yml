@@ -349,7 +349,9 @@ jobs:
             sudo dpkg --force-unsafe-io --no-triggers -i /tmp/zsh-debs/*.deb >/dev/null
           fi
       - name: go test variant (${{ matrix.variant }}, ${{ matrix.slice }})
-        run: make "test-go-${{ matrix.variant }}"
+        run: |
+          go mod download
+          make "test-go-${{ matrix.variant }}"
 
   # Go macOS: runs on push to main and workflow_dispatch (full cross-OS matrix).
   test-go-macos:
