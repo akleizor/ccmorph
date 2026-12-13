@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
@@ -1781,5 +1782,121 @@ func TestACPTruncatedStreamToolUseNotRecordedInStore(t *testing.T) {
 	logRaw, _ := os.ReadFile(logPath)
 	if !strings.Contains(string(logRaw), `"method":"session/close"`) {
 		t.Fatalf("expected session/close for truncated streaming tool_use:\n%s", logRaw)
+	}
+}
+
+func TestACPCloseSessionRepeatedDoesNotKillHealthyWorker(t *testing.T) {
+	agy, _, _ := fullCapACPAgy(t, "")
+	w, err := startACPWorker(context.Background(), agy, t.TempDir())
+	if err != nil {
+		t.Fatalf("startACPWorker: %v", err)
+	}
+	defer w.close(true)
+
+	// 20 consecutive healthy closeSession calls would hit the old
+	// watchContext select race with probability 1 - 0.5^20 (~99.9999%).
+	for i := 0; i < 20; i++ {
+		w.closeSession(context.Background(), fmt.Sprintf("sid-%d", i))
+		if !w.alive() || w.cancelAt.Load() != 0 {
+			t.Fatalf("healthy worker killed on closeSession #%d (alive=%v cancelAt=%d)", i+1, w.alive(), w.cancelAt.Load())
+		}
+	}
+
+	// Once signalTerm marks cancelAt, alive() must immediately report false
+	// even before cmd.Wait closes waitDone so release() never pools a dying worker.
+	w.cancelAt.Store(1)
+	if w.alive() {
+		t.Fatalf("alive() returned true after cancelAt was set")
+	}
+	w.cancelAt.Store(0)
+}
+
+func TestACPMaybeReplenishTracksMultipleReplenishesWithoutLifecycle(t *testing.T) {
+	agy, _, _ := fullCapACPAgy(t, "")
+	var p acpPool
+	p.setMinWarm(1)
+	workDir := t.TempDir()
+
+	// Trigger two replenishes without calling setLifecycle.
+	for round := 1; round <= 2; round++ {
+		p.maybeReplenish(agy, workDir)
+		p.mu.Lock()
+		done := p.warming
+		bg := p.lifeBG
+		p.mu.Unlock()
+		if bg != &p.replenishWG {
+			t.Fatalf("round %d: lifeBG=%p, want &p.replenishWG (%p)", round, bg, &p.replenishWG)
+		}
+		if done != nil {
+			<-done
+		}
+		w, reused, err := p.acquire(context.Background(), agy, workDir, true, nil)
+		if err != nil || !reused {
+			t.Fatalf("round %d: acquire reused=%v err=%v", round, reused, err)
+		}
+		w.close(true)
+	}
+	p.closeAll()
+}
+
+func TestACPStartChecksCancelledCtxAndResumeAbortsOnWorkerGone(t *testing.T) {
+	// startACPWorker must reject an already-cancelled ctx without invoking agy.
+	marker := filepath.Join(t.TempDir(), "invoked")
+	agy := fakeAgy(t, `touch "`+marker+`"`)
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	if _, err := startACPWorker(ctx, agy, t.TempDir()); !errors.Is(err, context.Canceled) {
+		t.Fatalf("startACPWorker(cancelled) err = %v, want context.Canceled", err)
+	}
+	if _, err := os.Stat(marker); !os.IsNotExist(err) {
+		t.Fatalf("startACPWorker invoked agy despite already-cancelled ctx")
+	}
+
+	// prepareSession path 3 (session/resume) must return errACPWorkerGone
+	// immediately instead of falling through to readySessionID when the worker dies.
+	dieOnResume := fakeAgy(t, `while IFS= read -r line; do
+  id=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9]*\).*/\1/p')
+  case "$line" in
+    *'"method":"initialize"'*)
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"protocolVersion":1,"agentCapabilities":{"sessionCapabilities":{"resume":{},"close":{}}}}}\n' "$id"
+      ;;
+    *'"method":"session/resume"'*)
+      exit 0
+      ;;
+  esac
+done`)
+	w, err := startACPWorker(context.Background(), dieOnResume, t.TempDir())
+	if err != nil {
+		t.Fatalf("startACPWorker: %v", err)
+	}
+	defer w.close(true)
+	w.readySessionID = "stale-ready"
+	w.readyCWD = "."
+
+	var store acpSessionStore
+	fp := acpSessionFingerprint("m", "", "")
+	h1 := messageDigest(message{Role: "user", Content: "u1"})
+	h2 := messageDigest(message{Role: "assistant", Content: "a1"})
+	h3 := messageDigest(message{Role: "user", Content: "u2"})
+	store.upsert(&acpSession{
+		sessionID:   "saved-sid",
+		fingerprint: fp,
+		msgHashes:   [][32]byte{h1, h2},
+	})
+	in := acpTurnInput{
+		opts:        agyOpts{model: "m"},
+		fingerprint: fp,
+		msgHashes:   [][32]byte{h1, h2, h3},
+		messages: []message{
+			{Role: "user", Content: "u1"},
+			{Role: "assistant", Content: "a1"},
+			{Role: "user", Content: "u2"},
+		},
+	}
+	if _, err := w.prepareSession(context.Background(), in, &store, "."); !errors.Is(err, errACPWorkerGone) {
+		t.Fatalf("prepareSession err = %v, want errACPWorkerGone", err)
+	}
+	if len(store.entries) != 1 || store.entries[0].sessionID != "saved-sid" {
+		t.Fatalf("saved-sid should have been restored to store on worker death, got %d entries", len(store.entries))
 	}
 }

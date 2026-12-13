@@ -79,7 +79,10 @@ func activeTools(tools []toolDef, choice *toolChoice) ([]toolDef, map[string]boo
 	if len(named) == 0 {
 		return nil, nil, nil
 	}
-	if choice != nil && choice.Type == "tool" && choice.Name != "" {
+	if choice != nil && choice.Type == "tool" {
+		if choice.Name == "" {
+			return nil, nil, fmt.Errorf("tool_choice of type \"tool\" requires a non-empty name")
+		}
 		for _, t := range named {
 			if t.Name == choice.Name {
 				// Keep the full declared tool list in pt.tools so toolDigests

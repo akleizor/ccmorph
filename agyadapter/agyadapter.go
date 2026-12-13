@@ -132,7 +132,8 @@ func (s *Server) authorized(r *http.Request) bool {
 	if r.Header.Get("x-api-key") == s.Key {
 		return true
 	}
-	return strings.TrimPrefix(r.Header.Get("Authorization"), "Bearer ") == s.Key
+	tok, ok := strings.CutPrefix(r.Header.Get("Authorization"), "Bearer ")
+	return ok && tok == s.Key
 }
 
 func (s *Server) modelsTTL() time.Duration {
@@ -1360,6 +1361,11 @@ func (s *streamTurn) thought(chunk string) {
 	if !s.emitThinking || chunk == "" || s.stopped {
 		return
 	}
+	// Never interrupt an active tool_use input stream: closing blockTool
+	// mid-JSON would emit truncated invalid arguments and drop the rest.
+	if s.openBlock == blockTool {
+		return
+	}
 	s.sawThought = true
 	s.openThinkingBlock()
 	s.send("content_block_delta", map[string]any{"type": "content_block_delta", "index": s.blockIdx,
@@ -1492,6 +1498,15 @@ func (s *streamTurn) advanceToolInput(chunk string) {
 func (s *streamTurn) advanceToolTrailer() {
 	buf := s.toolBuf.String()
 	end := strings.Index(buf, s.closeTag)
+	if openIdx := strings.Index(buf, s.openTag); openIdx >= 0 && (end < 0 || openIdx < end) {
+		// The model omitted </tag> before starting another <tag>: stop
+		// consuming trailer bytes at the next open tag and replay from there.
+		replay := buf[openIdx:]
+		s.toolBuf.Reset()
+		s.toolMode = toolModeProse
+		s.delta(replay)
+		return
+	}
 	if end < 0 {
 		return
 	}
@@ -1579,6 +1594,12 @@ func (s *streamTurn) finishBlocks(res Result) (stopReason string, stopSeq any) {
 		switch s.toolMode {
 		case toolModeHeader:
 			rem = s.pending.String() + s.openTag + s.toolBuf.String()
+		case toolModeTrailer:
+			tail := strings.TrimSpace(s.toolBuf.String())
+			tail = strings.TrimSpace(strings.TrimPrefix(tail, "}"))
+			if tail != "" {
+				rem = stripLeadingFenceClose(tail)
+			}
 		case toolModeFallback:
 			rem = s.pending.String() + s.toolBuf.String()
 		case toolModeProse:
@@ -1586,6 +1607,17 @@ func (s *streamTurn) finishBlocks(res Result) (stopReason string, stopSeq any) {
 		}
 	}
 
+	if !s.stopped && rem != "" && len(s.stops) > 0 {
+		tagIdx := -1
+		if s.openTag != "" {
+			tagIdx = strings.Index(rem, s.openTag)
+		}
+		if trimmed, matched := applyStopSequences(rem, s.stops); matched != "" && (tagIdx < 0 || len(trimmed) < tagIdx) {
+			rem = trimmed
+			s.matchedStop = matched
+			s.stopped = true
+		}
+	}
 	prose, calls := parseToolResponse(rem, s.tag, s.allowed)
 	stopReason = "end_turn"
 

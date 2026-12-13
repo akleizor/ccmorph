@@ -382,6 +382,9 @@ func prepareStrictACPDir() (string, error) {
 }
 
 func startACPWorker(ctx context.Context, agy, workDir string) (*acpWorker, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	cliDirName, err := prepareStrictACPDir()
 	if err != nil {
 		return nil, fmt.Errorf("prepare agy acp settings: %w", err)
@@ -478,24 +481,28 @@ func rawJSONSet(r json.RawMessage) bool {
 // watchContext cancels the worker's process group if ctx ends while a turn or
 // handshake is blocked reading stdout. If the group ignores SIGTERM past
 // termGrace, watchContext escalates to SIGKILL so the stdout pipe closes and
-// blocked reads unblock deterministically. Calling the returned stop function
-// disarms the watcher once the operation finishes.
+// blocked reads unblock deterministically. Using context.AfterFunc guarantees
+// calling the returned stop function before ctx is cancelled prevents the
+// callback from running (no select race with a subsequent defer cancel()), and
+// if ctx had already fired, ensures cancelAt is set synchronously before stop
+// returns so alive() immediately reports false.
 func (w *acpWorker) watchContext(ctx context.Context) func() {
-	done := make(chan struct{})
-	var once sync.Once
-	go func() {
+	stop := context.AfterFunc(ctx, func() {
+		w.signalTerm()
 		select {
-		case <-ctx.Done():
-			w.signalTerm()
-			select {
-			case <-w.waitDone:
-			case <-time.After(termGrace):
-				reapGroup(w.pgid, w.cancelAt.Load())
-			}
-		case <-done:
+		case <-w.waitDone:
+		case <-time.After(termGrace):
+			reapGroup(w.pgid, w.cancelAt.Load())
 		}
-	}()
-	return func() { once.Do(func() { close(done) }) }
+	})
+	var once sync.Once
+	return func() {
+		once.Do(func() {
+			if !stop() {
+				w.signalTerm()
+			}
+		})
+	}
 }
 
 func (w *acpWorker) signalTerm() {
@@ -529,7 +536,7 @@ func (w *acpWorker) close(forceReap bool) {
 }
 
 func (w *acpWorker) alive() bool {
-	if w.closed.Load() {
+	if w.closed.Load() || w.cancelAt.Load() != 0 {
 		return false
 	}
 	select {
@@ -848,17 +855,20 @@ func (w *acpWorker) prepareSession(ctx context.Context, in acpTurnInput, store *
 		}
 	}
 
-	tryFork := func(src *acpSession, pLen int, forkMsgID string, added []toolDef, dropFromStore bool) (acpSessionPlan, bool) {
+	tryFork := func(src *acpSession, pLen int, forkMsgID string, added []toolDef, dropFromStore bool) (acpSessionPlan, bool, error) {
 		dp, dm := buildDeltaPrompt(in.messages, pLen, in.tag, added, in.toolFooter)
 		if dp == "" && len(dm) == 0 {
-			return acpSessionPlan{}, false
+			return acpSessionPlan{}, false, nil
 		}
 		forkedID, err := w.forkSession(ctx, src.sessionID, forkMsgID, cwd, in.sys)
 		if err != nil {
-			if dropFromStore && store != nil && ctx.Err() == nil && !errors.Is(err, errACPWorkerGone) && isACPNotFoundError(err) {
+			if ctx.Err() != nil || errors.Is(err, errACPWorkerGone) {
+				return acpSessionPlan{}, false, err
+			}
+			if dropFromStore && store != nil && isACPNotFoundError(err) {
 				store.delete(src.sessionID)
 			}
-			return acpSessionPlan{}, false
+			return acpSessionPlan{}, false, nil
 		}
 		base := src.clone()
 		if w.session != nil {
@@ -874,13 +884,17 @@ func (w *acpWorker) prepareSession(ctx context.Context, in acpTurnInput, store *
 			prefixLen:    pLen,
 			needModelSet: true,
 			needEffort:   true,
-		}, true
+		}, true, nil
 	}
 
 	// 2. In-memory /rewind fork.
 	if w.canFork {
 		if pLen, forkMsgID, added, ok := w.session.matchesFork(q); ok {
-			if plan, ok := tryFork(w.session, pLen, forkMsgID, added, false); ok {
+			plan, ok, err := tryFork(w.session, pLen, forkMsgID, added, false)
+			if err != nil {
+				return acpSessionPlan{}, err
+			}
+			if ok {
 				return plan, nil
 			}
 		}
@@ -908,10 +922,15 @@ func (w *acpWorker) prepareSession(ctx context.Context, in acpTurnInput, store *
 					needModelSet: true,
 					needEffort:   true,
 				}, nil
-			} else if !isACPNotFoundError(err) {
-				// Transient/cancelled/worker-gone failure before session/prompt ran:
-				// restore the untouched session entry to the store.
-				store.upsert(cand)
+			} else {
+				if !isACPNotFoundError(err) {
+					// Transient/cancelled/worker-gone failure before session/prompt ran:
+					// restore the untouched session entry to the store.
+					store.upsert(cand)
+				}
+				if ctx.Err() != nil || errors.Is(err, errACPWorkerGone) {
+					return acpSessionPlan{}, err
+				}
 			}
 		}
 	}
@@ -919,7 +938,11 @@ func (w *acpWorker) prepareSession(ctx context.Context, in acpTurnInput, store *
 	// 4. Cross-worker / post-restart /rewind via session/fork.
 	if w.canFork && store != nil {
 		if cand, pLen, forkMsgID, added := store.findBestFork(q); cand != nil {
-			if plan, ok := tryFork(cand, pLen, forkMsgID, added, true); ok {
+			plan, ok, err := tryFork(cand, pLen, forkMsgID, added, true)
+			if err != nil {
+				return acpSessionPlan{}, err
+			}
+			if ok {
 				return plan, nil
 			}
 		}
@@ -1130,22 +1153,18 @@ func (p *acpPool) maybeReplenish(agy, workDir string) {
 		p.mu.Unlock()
 		return
 	}
+	if p.lifeCtx == nil {
+		ctx, cancel := context.WithCancel(context.Background())
+		p.lifeCtx = ctx
+		p.replenishCancel = cancel
+		p.lifeBG = &p.replenishWG
+	}
+	if p.lifeCtx.Err() != nil {
+		p.mu.Unlock()
+		return
+	}
 	ctx := p.lifeCtx
 	bg := p.lifeBG
-	if ctx != nil {
-		if ctx.Err() != nil {
-			p.mu.Unlock()
-			return
-		}
-	} else {
-		if p.replenishCancel == nil {
-			ctx, p.replenishCancel = context.WithCancel(context.Background())
-			p.lifeCtx = ctx
-		} else {
-			ctx = p.lifeCtx
-		}
-		bg = &p.replenishWG
-	}
 	done := make(chan struct{})
 	p.warming = done
 	if bg != nil {

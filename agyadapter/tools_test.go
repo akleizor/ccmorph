@@ -503,3 +503,97 @@ func TestBuildMessagesPromptAppendsToolFooter(t *testing.T) {
 		}
 	}
 }
+
+func TestStreamTurnInterleavedThoughtDuringToolInputDoesNotCorruptTool(t *testing.T) {
+	rec := httptest.NewRecorder()
+	tag := "ccmorph_tool_call_test"
+	turn := newStreamTurn(rec, "msg_1", "m", tag, map[string]bool{"Write": true}, nil, true)
+
+	turn.delta(`<` + tag + `>{"name":"Write","input":{"path":"a.go",`)
+	turn.thought("interleaved reasoning chunk")
+	turn.delta(`"content":"hello"}}</` + tag + `>`)
+	stopReason, _ := turn.finishBlocks(Result{Thought: "interleaved reasoning chunk"})
+
+	if stopReason != "tool_use" {
+		t.Fatalf("stopReason = %q, want tool_use", stopReason)
+	}
+	if turn.corruptedTool {
+		t.Fatalf("tool call unexpectedly marked corruptedTool")
+	}
+	if len(turn.emitted) != 1 {
+		t.Fatalf("emitted blocks = %d, want 1: %#v", len(turn.emitted), turn.emitted)
+	}
+	blk, _ := turn.emitted[0].(map[string]any)
+	inp, _ := blk["input"].(map[string]any)
+	if inp["path"] != "a.go" || inp["content"] != "hello" {
+		t.Fatalf("emitted tool input = %#v, want path=a.go content=hello", inp)
+	}
+}
+
+func TestStreamTurnMissingCloseTagPreservesNextToolAndTrailingProse(t *testing.T) {
+	tag := "ccmorph_tool_call_test"
+	allowed := map[string]bool{"Read": true, "Grep": true}
+
+	// Case 1: first tool omits </tag> before a second <tag>...</tag>.
+	rec1 := httptest.NewRecorder()
+	t1 := newStreamTurn(rec1, "msg_1", "m", tag, allowed, nil, false)
+	t1.delta(`<` + tag + `>{"name":"Read","input":{"path":"a.go"}}}` + "\n" + `<` + tag + `>{"name":"Grep","input":{"pattern":"ok"}}</` + tag + `>`)
+	sr1, _ := t1.finishBlocks(Result{})
+	if sr1 != "tool_use" || t1.emittedTools != 2 {
+		t.Fatalf("missing </tag> before 2nd tool: stopReason=%q emittedTools=%d emitted=%#v", sr1, t1.emittedTools, t1.emitted)
+	}
+
+	// Case 2: trailing prose after a tool call that omitted </tag>.
+	rec2 := httptest.NewRecorder()
+	t2 := newStreamTurn(rec2, "msg_2", "m", tag, allowed, nil, false)
+	t2.delta(`<` + tag + `>{"name":"Read","input":{"path":"a.go"}}}` + "\nDone!")
+	sr2, _ := t2.finishBlocks(Result{})
+	if sr2 != "tool_use" {
+		t.Fatalf("stopReason = %q, want tool_use", sr2)
+	}
+	if !strings.Contains(rec2.Body.String(), "Done!") {
+		t.Fatalf("trailing prose dropped after missing </tag>: %s", rec2.Body.String())
+	}
+}
+
+func TestStreamTurnFinishBlocksAppliesStopSequencesBeforeTools(t *testing.T) {
+	tag := "ccmorph_tool_call_test"
+	allowed := map[string]bool{"Read": true}
+
+	// Terminal-only response (!sawDelta) with stop sequence before tool tag.
+	rec := httptest.NewRecorder()
+	turn := newStreamTurn(rec, "msg_1", "m", tag, allowed, []string{"STOP"}, false)
+	sr, seq := turn.finishBlocks(Result{
+		Response: `hello STOP <` + tag + `>{"name":"Read","input":{"path":"a.go"}}</` + tag + `>`,
+	})
+	if sr != "stop_sequence" || seq != "STOP" || turn.emittedTools != 0 {
+		t.Fatalf("got stopReason=%q stopSeq=%v emittedTools=%d, want stop_sequence/STOP/0", sr, seq, turn.emittedTools)
+	}
+	if strings.Contains(rec.Body.String(), `"type":"tool_use"`) {
+		t.Fatalf("tool call after stop sequence should not be emitted: %s", rec.Body.String())
+	}
+}
+
+func TestActiveToolsRejectsEmptyToolChoiceNameAndAuthorizedRequiresBearer(t *testing.T) {
+	tools := []toolDef{{Name: "Read"}}
+	if _, _, err := activeTools(tools, &toolChoice{Type: "tool", Name: ""}); err == nil {
+		t.Fatalf("activeTools accepted tool_choice type=tool with empty name")
+	}
+
+	s := &Server{Key: "secret-key"}
+	reqBare := httptest.NewRequest(http.MethodPost, "/v1/messages", nil)
+	reqBare.Header.Set("Authorization", "secret-key")
+	if s.authorized(reqBare) {
+		t.Fatalf("authorized accepted Authorization without Bearer prefix")
+	}
+	reqBearer := httptest.NewRequest(http.MethodPost, "/v1/messages", nil)
+	reqBearer.Header.Set("Authorization", "Bearer secret-key")
+	if !s.authorized(reqBearer) {
+		t.Fatalf("authorized rejected valid Bearer token")
+	}
+	reqAPIKey := httptest.NewRequest(http.MethodPost, "/v1/messages", nil)
+	reqAPIKey.Header.Set("x-api-key", "secret-key")
+	if !s.authorized(reqAPIKey) {
+		t.Fatalf("authorized rejected valid x-api-key")
+	}
+}
