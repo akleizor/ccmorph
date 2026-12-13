@@ -126,65 +126,25 @@ jobs:
             echo "release artifact carries live state"; exit 1
           fi
           python3 -m pytest tests/repo_layout_test.py tests/ci_workflow_test.py -q 2>/dev/null || true
-      - name: restore cached ccmorph-core and prebuilt Go tests (linux)
+      - name: restore cached ccmorph-core binary (linux)
         id: core-cache
         if: steps.dedupe.outputs.skip != 'true' && (steps.scope.outputs.run_go == 'true' || steps.scope.outputs.run_shell == 'true' || steps.scope.outputs.run_python == 'true' || steps.scope.outputs.run_install == 'true')
         uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
         with:
-          path: |
-            libexec/ccmorph-core
-            ${{ runner.temp }}/gotest
-          key: core-linux-${{ runner.arch }}-${{ hashFiles('**/*.go', 'go.mod', 'go.sum', 'Makefile') }}
+          path: libexec/ccmorph-core
+          key: core-bin-linux-${{ runner.arch }}-${{ hashFiles('**/*.go', 'go.mod', 'go.sum', 'Makefile') }}
       - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5
         if: steps.dedupe.outputs.skip != 'true' && steps.core-cache.outputs.cache-hit != 'true' && (steps.scope.outputs.run_go == 'true' || steps.scope.outputs.run_shell == 'true' || steps.scope.outputs.run_python == 'true' || steps.scope.outputs.run_install == 'true')
         with:
           go-version-file: go.mod
-      - name: build ccmorph-core and precompiled Go test binaries (linux)
+      - name: build ccmorph-core binary (linux)
         if: steps.dedupe.outputs.skip != 'true' && steps.core-cache.outputs.cache-hit != 'true' && (steps.scope.outputs.run_go == 'true' || steps.scope.outputs.run_shell == 'true' || steps.scope.outputs.run_python == 'true' || steps.scope.outputs.run_install == 'true')
-        run: |
-          mkdir -p "$RUNNER_TEMP/gotest"
-          make shim
-          python3 - <<'PY'
-          import os, subprocess, sys
-          from concurrent.futures import ThreadPoolExecutor
-
-          mod = subprocess.check_output(["go", "list", "-m"], text=True).strip()
-          out = subprocess.check_output(
-              ["go", "list", "-f", "{{if or .TestGoFiles .XTestGoFiles}}{{.ImportPath}}{{end}}", "./..."],
-              text=True,
-          )
-          rels = [p[len(mod)+1:] if p.startswith(mod + "/") else "." for p in out.splitlines() if p.strip()]
-          dest = os.path.join(os.environ["RUNNER_TEMP"], "gotest")
-
-          def build(rel):
-              name = rel.replace("/", "__") + ".test"
-              r = subprocess.run(
-                  ["go", "test", "-c", "-ldflags=-s -w", f"./{rel}", "-o", os.path.join(dest, name)],
-                  stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
-              )
-              return rel, r.returncode, r.stdout
-
-          rc = 0
-          with ThreadPoolExecutor(max_workers=4) as pool:
-              for rel, code, log in pool.map(build, rels):
-                  if log:
-                      sys.stdout.write(f"== {rel}\n{log}")
-                  if code != 0:
-                      rc = 1
-          raise SystemExit(rc)
-          PY
+        run: make shim
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         if: steps.dedupe.outputs.skip != 'true' && (steps.scope.outputs.run_go == 'true' || steps.scope.outputs.run_shell == 'true' || steps.scope.outputs.run_python == 'true' || steps.scope.outputs.run_install == 'true')
         with:
           name: ccmorph-core-ubuntu-24.04
           path: libexec/ccmorph-core
-          retention-days: 1
-          compression-level: 0
-      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
-        if: steps.dedupe.outputs.skip != 'true' && steps.scope.outputs.run_go == 'true'
-        with:
-          name: ccmorph-gotest-ubuntu-24.04
-          path: ${{ runner.temp }}/gotest
           retention-days: 1
           compression-level: 0
       - name: publish green merge tree stamp (1-hop inline)
@@ -304,7 +264,8 @@ jobs:
           retention-days: 1
           compression-level: 0
 
-  # Go Linux: run each of the 5 env variants on its own parallel VM (~20-25s each instead of 1m48s serial).
+  # Go Linux: run each of the 5 env variants on its own parallel VM directly from cached GOCACHE
+  # so plan never blocks 15 VMs on a serial 79s test-binary build.
   test:
     name: test (ubuntu-24.04, ${{ matrix.variant }})
     needs: [plan]
@@ -317,8 +278,6 @@ jobs:
     timeout-minutes: 30
     env:
       CCMORPH_GO_SHARDS: "6"
-      CCMORPH_GO_JOB_SHARD: "1/1"
-      CCMORPH_GO_INCLUDE_OTHER: "1"
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
       - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5
@@ -340,16 +299,8 @@ jobs:
             sudo rm -rf /tmp/zsh-debs/lock /tmp/zsh-debs/partial
             sudo dpkg -i /tmp/zsh-debs/*.deb >/dev/null
           fi
-      - name: fetch precompiled Go test binaries
-        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
-        with:
-          name: ccmorph-gotest-ubuntu-24.04
-          path: ${{ runner.temp }}/gotest
-      - run: chmod +x "$RUNNER_TEMP"/gotest/*.test
       - name: go test variant (${{ matrix.variant }})
-        run: |
-          export CCMORPH_GO_PREBUILT_DIR="$RUNNER_TEMP/gotest"
-          make "test-go-${{ matrix.variant }}"
+        run: make "test-go-${{ matrix.variant }}"
 
   # Go macOS: runs on push to main and workflow_dispatch (full cross-OS matrix).
   test-go-macos:
@@ -491,13 +442,13 @@ jobs:
           esac
 
   test-python-linux:
-    name: test-python (ubuntu-24.04, ${{ matrix.shard }}/6)
+    name: test-python (ubuntu-24.04, ${{ matrix.shard }}/8)
     needs: [plan]
     if: ${{ !cancelled() && needs.plan.outputs.skip != 'true' && needs.plan.outputs.run_python == 'true' }}
     strategy:
       fail-fast: false
       matrix:
-        shard: [1, 2, 3, 4, 5, 6]
+        shard: [1, 2, 3, 4, 5, 6, 7, 8]
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     steps:
@@ -535,14 +486,14 @@ jobs:
           name: ccmorph-core-ubuntu-24.04
           path: libexec
       - run: chmod +x libexec/ccmorph-core
-      - name: python suite, shard ${{ matrix.shard }} of 6
+      - name: python suite, shard ${{ matrix.shard }} of 8
         run: |
           if [ ! -x /tmp/ccmorph-py313-venv/bin/pytest ]; then
             python -m venv /tmp/ccmorph-py313-venv
             /tmp/ccmorph-py313-venv/bin/pip install -q -r scripts/ci/requirements-test.txt
           fi
           CCMORPH_LIB_DIR="$PWD/lib" /tmp/ccmorph-py313-venv/bin/python -m pytest -n 4 --dist worksteal -q --durations=10 \
-            $(python scripts/ci/shard-tests ${{ matrix.shard }} 6)
+            $(python scripts/ci/shard-tests ${{ matrix.shard }} 8)
 
   test-python-macos:
     name: test-python (macos-latest, ${{ matrix.shard }}/2)
@@ -591,8 +542,11 @@ jobs:
       - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
         with:
           python-version: ${{ matrix.python }}
-          cache: pip
-          cache-dependency-path: scripts/ci/requirements-test.txt
+      - name: cache python floor venv
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: /tmp/ccmorph-py${{ matrix.python }}-venv
+          key: py${{ matrix.python }}-venv-linux-${{ runner.arch }}-${{ hashFiles('scripts/ci/requirements-test.txt') }}
       - name: cache zsh debs
         uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
         with:
@@ -616,10 +570,14 @@ jobs:
           path: libexec
       - run: chmod +x libexec/ccmorph-core
       - run: |
-          python -m pip install -q -r scripts/ci/requirements-test.txt
-          python -m py_compile $(git ls-files 'addons/remote-control/*.py') \
+          venv="/tmp/ccmorph-py${{ matrix.python }}-venv"
+          if [ ! -x "$venv/bin/pytest" ]; then
+            python -m venv "$venv"
+            "$venv/bin/pip" install -q -r scripts/ci/requirements-test.txt
+          fi
+          "$venv/bin/python" -m py_compile $(git ls-files 'addons/remote-control/*.py') \
             addons/remote-control/ccmorph-rc addons/remote-control/ccmorph-rc-hosts
-          CCMORPH_LIB_DIR="$PWD/lib" python -m pytest -n 8 --dist worksteal -q tests/
+          CCMORPH_LIB_DIR="$PWD/lib" "$venv/bin/python" -m pytest -n 8 --dist worksteal -q tests/
 
   install-check:
     needs: [plan, build-core-macos]
