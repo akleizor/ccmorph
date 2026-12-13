@@ -32,10 +32,16 @@ for cmd in ccmorph-rc ccmorph-rc-hosts; do
   if [[ -e "$BIN/$cmd" && ! -L "$BIN/$cmd" ]]; then
     print -u2 "refusing: $BIN/$cmd exists and is not a symlink"
     exit 1
-  elif [[ -L "$BIN/$cmd" && "$(readlink "$BIN/$cmd")" != "$HERE/$cmd" ]]; then
+  elif [[ -L "$BIN/$cmd" ]]; then
     cur="$(readlink "$BIN/$cmd")"
-    print -u2 "refusing: $BIN/$cmd points to $cur (not $HERE/$cmd); run ${cur:h}/install.sh --uninstall first"
-    exit 1
+    if [[ "$cur" != "$HERE/$cmd" ]]; then
+      if [[ -e "${cur:h}/install.sh" ]]; then
+        print -u2 "refusing: $BIN/$cmd points to $cur (not $HERE/$cmd); run \"${cur:h}/install.sh\" --uninstall first"
+      else
+        print -u2 "refusing: $BIN/$cmd points to $cur (not $HERE/$cmd); remove it before installing from here"
+      fi
+      exit 1
+    fi
   fi
   ln -sfn "$HERE/$cmd" "$BIN/$cmd"
 done

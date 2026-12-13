@@ -66,22 +66,32 @@ def test_install_preserves_homebrew_opt_symlink(tmp_path):
     for cmd in ("ccmorph-rc", "ccmorph-rc-hosts"):
         assert os.readlink(home / ".local" / "bin" / cmd) == str(opt_addons / cmd)
     assert plist["ProgramArguments"][-1] == str(opt_addons / "ccmorph-rc-hosts")
-    assert "Cellar" not in plist["ProgramArguments"][-1]
 
 
 def test_install_refuses_foreign_symlink_with_uninstall_hint(tmp_path):
-    """Migrating from a clone to Homebrew refuses to clobber the old link and
-    names both the existing target and its --uninstall command."""
+    """Migrating from a clone to Homebrew refuses to clobber the old link:
+    names the existing target and quotes its --uninstall command when present,
+    or advises removing the link when the old installer is gone."""
     home = tmp_path / "home"
-    old_dir = tmp_path / "old-clone" / "addons" / "remote-control"
+    old_dir = tmp_path / "old clone" / "addons" / "remote-control"
     old_dir.mkdir(parents=True)
+    old_installer = old_dir / "install.sh"
+    old_installer.write_text("#!/bin/zsh\n")
     local_bin = home / ".local" / "bin"
     local_bin.mkdir(parents=True)
     (local_bin / "ccmorph-rc").symlink_to(old_dir / "ccmorph-rc")
+
     done = _invoke_install(INSTALL, home)
     assert done.returncode != 0
     assert str(old_dir / "ccmorph-rc") in done.stderr
-    assert f"{old_dir}/install.sh --uninstall" in done.stderr
+    assert f'"{old_installer}" --uninstall' in done.stderr
+
+    old_installer.unlink()
+    gone = _invoke_install(INSTALL, home)
+    assert gone.returncode != 0
+    assert str(old_dir / "ccmorph-rc") in gone.stderr
+    assert "--uninstall" not in gone.stderr
+    assert "remove it" in gone.stderr
 
 
 def test_every_example_writes_the_profile_where_a_profile_goes():
@@ -105,6 +115,7 @@ def test_the_page_opens_with_requirements_and_reach_before_the_first_command():
     clone, and one-line installer caveat) with runnable install commands."""
     text = README.read_text(encoding="utf-8")
     opening = text.split("ccmorph-rc <route-profile>", 1)[0]
-    for word in ("macOS", "Python", "Homebrew", "one-line", "clone", "brew --prefix ccmorph"):
+    for word in ("macOS", "Python", "Homebrew", "one-line", "clone"):
         assert word in opening, f"the opening no longer names {word}"
+    assert '"$(brew --prefix ccmorph)/libexec/addons/remote-control/install.sh"' in opening
     assert "git clone" in opening and "addons/remote-control/install.sh" in opening
