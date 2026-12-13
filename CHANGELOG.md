@@ -7,6 +7,12 @@
 
 ## Unreleased
 
+## v0.6.10 — 2026-12-14
+
+### Added
+
+- `router`: stream live structural worker progress (`started`, `turn N: <tools|thinking|text>`, `done`) to `stderr` during `ccmorph router dispatch` in a single `stream-json` pass while keeping `stdout` strictly the final answer, and clarify `--timeout` help text to leave it unset unless an outer budget requires one (#1439).
+
 ## v0.6.9 — 2026-12-14
 
 ### Fixed
