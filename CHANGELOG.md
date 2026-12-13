@@ -7,6 +7,18 @@
 
 ## Unreleased
 
+## v0.6.4 — 2026-12-13
+
+### Added
+
+- `rc-hosts`: preserve logical Homebrew `opt` paths across `brew upgrade` in `addons/remote-control/{install.sh,ccmorph-rc,ccmorph-rc-hosts}` and ensure `$STATE` exists on fresh installs (#1416).
+
+### Fixed
+
+- `cli`: clear Remote Control edge markers on named launch even when `local.sh` replaces `HTTPS_PROXY` (#1417).
+- `settingscompose`: strip all `HTTP_PROXY`/`HTTPS_PROXY`/`ALL_PROXY` spellings when projecting profile `settings.json` so canonical settings cannot override launch-owned proxies such as Remote Control's `edge-proxy` (#1401).
+- `budget`: enforce remaining ticket budget at the provider boundary (#1413).
+
 ## v0.6.3 — 2026-12-12
 
 ### Added
