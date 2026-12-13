@@ -6,6 +6,9 @@ import (
 	"errors"
 	"math"
 	"os"
+	"strings"
+
+	"github.com/akleizor/ccmorph/util/modelid"
 )
 
 // TimeValue is US dollars per minute a caller waits: the one price that turns
@@ -21,9 +24,19 @@ const (
 	deciderWeight  = 0.5
 )
 
-// tieBandUSD is the cost tolerance inside which two options are treated as
-// tied so runway (expiring quota), family rank, and warm cache spread work.
-const tieBandUSD = 0.01
+// tieBandUSD and tieBandRel bound the cost tolerance inside which two options
+// are treated as tied so runway (expiring quota), family rank, and warm cache
+// spread work. Scaling with bucket minimum cost keeps small estimation noise on
+// multi-dollar tasks from defeating expiring-subscription runway while real
+// quality (rank 1 vs rank 2 ≈ 12.5%) or overburn cash gaps still separate cleanly.
+const (
+	tieBandUSD = 0.01
+	tieBandRel = 0.05
+)
+
+func tieBand(minCost float64) float64 {
+	return max(tieBandUSD, minCost*tieBandRel)
+}
 
 // maxDurationMin caps one route's observed duration when estimating expected
 // wait time so an overnight sleep or suspended async agent cannot poison the mean.
@@ -43,10 +56,27 @@ const coldTimeMin = 0.25
 // coldWrite is the 1.25x list input multiplier for a cold prompt-cache prefix write.
 const coldWrite = 1.25
 
-// reliabilityPriorN is the pseudo-count pulling a route's observed reliability
-// toward the fleet-wide pooled rate so new routes start at parity (exploration
-// without randomness).
+// reliabilityPriorN is the optimistic healthy-route pseudo-count (Beta(N, 0))
+// so untested routes start at parity (r = 1.0) with proven clean routes without
+// other providers' outages bleeding in, while a first failure drops r immediately
+// (e.g. 0 pass, 1 fail → 2/3 ≈ 0.667).
 const reliabilityPriorN = 2.0
+
+var effortSuffixes = []string{"-xhigh", "-high", "-medium", "-low"}
+
+// canonicalQualityModel strips any trailing context-window marker ([1m]) and
+// provider effort suffix (-low, -medium, -high, -xhigh) so effort-variant IDs
+// such as gemini-4-neon-xhigh share quality observations with gemini-4-neon
+// inside the same (kind, tier) bucket.
+func canonicalQualityModel(model string) string {
+	m := modelid.TrimWindowMarker(model)
+	for _, s := range effortSuffixes {
+		if len(m) > len(s) && strings.EqualFold(m[len(m)-len(s):], s) {
+			return m[:len(m)-len(s)]
+		}
+	}
+	return m
+}
 
 // unknownAPIPrice conservatively prices a model absent from the price book
 // (US$ per 1M tokens) when lambda > 0.
@@ -76,13 +106,12 @@ type durations struct{ sum, n float64 }
 func (d *durations) add(v float64) { d.sum += v; d.n++ }
 
 // banditStats holds the ledger evidence used by scoreOptions:
-//   - reliability per (routerProfile, model) across all kinds, shrunk to pooled;
-//   - quality per (model, kind, tier) from accepted + decider rows only;
+//   - reliability per (routerProfile, model) across all kinds, with optimistic healthy prior;
+//   - quality per (canonicalModel, kind, tier) from accepted + decider rows only;
 //   - expected duration per (kind, tier) — never per model;
 //   - base billable tokens (excluding cache writes) and cache-write tokens per (kind, tier).
 type banditStats struct {
 	reliability   map[routeKey]belief
-	allRel        belief
 	quality       map[qualityKey]belief
 	task          map[[2]string]durations // duration in minutes per (kind, tier)
 	allDur        durations
@@ -122,12 +151,13 @@ func (s banditStats) expectedCacheWrite(kind, tier string) float64 {
 	return shrunkTokens(s.cacheWrite, s.allCacheWrite, kind, tier)
 }
 
-// routeReliability returns r in (0, 1] for (routerProfile, model), shrunk
-// toward the pooled fleet reliability so new routes start at parity.
+// routeReliability returns r in (0, 1] for (routerProfile, model) under an
+// optimistic healthy-route prior Beta(reliabilityPriorN, 0) so uncalled routes
+// start at parity (1.0) with proven clean routes and other providers' outages
+// never bleed in, while hard failures demote the route on its first error.
 func (s banditStats) routeReliability(routerProfile, model string) float64 {
-	pooled := (s.allRel.pass + 19.0) / (s.allRel.pass + s.allRel.fail + 20.0)
 	b := s.reliability[routeKey{routerProfile, model}]
-	return (b.pass + reliabilityPriorN*pooled) / (b.pass + b.fail + reliabilityPriorN)
+	return (b.pass + reliabilityPriorN) / (b.pass + b.fail + reliabilityPriorN)
 }
 
 // familyPrior maps a model's 1-indexed family rank for the task's kind to its
@@ -143,17 +173,17 @@ func familyPrior(rank int) belief {
 	}
 }
 
-// modelQuality returns q in (0, 1] for (model, kind, tier) from family rank
-// prior plus accepted and decider verdicts only.
+// modelQuality returns q in (0, 1] for (canonicalModel, kind, tier) from family
+// rank prior plus accepted and decider verdicts only.
 func (s banditStats) modelQuality(o Option, t Task) float64 {
 	p := familyPrior(o.Rank)
-	e := s.quality[qualityKey{o.Model, t.Kind, t.Tier}]
+	e := s.quality[qualityKey{canonicalQualityModel(o.Model), t.Kind, t.Tier}]
 	return (p.pass + e.pass) / (p.pass + p.fail + e.pass + e.fail)
 }
 
 func (s banditStats) observations(o Option, t Task) float64 {
 	r := s.reliability[routeKey{o.RouterProfile(), o.Model}]
-	q := s.quality[qualityKey{o.Model, t.Kind, t.Tier}]
+	q := s.quality[qualityKey{canonicalQualityModel(o.Model), t.Kind, t.Tier}]
 	return r.pass + r.fail + q.pass + q.fail
 }
 
@@ -305,15 +335,13 @@ func loadBanditStats(rows []banditRow) banditStats {
 			b := s.reliability[rk]
 			if pass {
 				b.pass += decay
-				s.allRel.pass += decay
 			} else {
 				b.fail += decay
-				s.allRel.fail += decay
 			}
 			s.reliability[rk] = b
 		}
 		if pass, w, ok := r.qualityEvidence(); ok {
-			qk := qualityKey{r.Model, r.Kind, r.Tier}
+			qk := qualityKey{canonicalQualityModel(r.Model), r.Kind, r.Tier}
 			b := s.quality[qk]
 			if pass {
 				b.pass += w * decay

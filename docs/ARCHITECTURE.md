@@ -2260,22 +2260,27 @@ One route, in order:
      turn / aliases) adds the expected prefix write (`1.25×` list input, priced
      at `λ`) plus `0.25` min latency (`cold_min`), with no double-counting.
    - `r` is route reliability per `(routerProfile, model)` across all kinds
-     (hard failures vs answers, 7-day half-life decay, shrunk toward the pooled
-     fleet rate so new routes start at parity without random exploration).
-   - `q` is model quality per `(model, kind, tier)` from `accepted` (weight 1.0)
-     and decider `pass`/`wrong` verdicts (weight 0.5, 7-day decay), with a
-     family-rank Beta prior (`rank 1: Beta(3,1)`, `rank 2: Beta(2,1)`, else
-     `Beta(1,1)`). Format verdicts and unjudged completions do not alter `q`.
-   - Options within `$0.01` of the cheapest cost in their `order` bucket form a
-     tie band ordered by known quota, largest runway `R` (spreading work across
-     expiring subscriptions ahead of non-expiring free gateways), family rank,
-     then warm cache.
+     (hard failures vs answers, 7-day half-life decay, with an optimistic
+     healthy-route prior `Beta(2, 0)` so untested routes start at parity with
+     clean routes without other providers' outages bleeding in, while failing
+     routes are demoted on the first error).
+   - `q` is model quality per `(canonicalModel, kind, tier)` (stripping trailing
+     `[1m]` and effort suffixes `-low`/`-medium`/`-high`/`-xhigh` so provider
+     effort-variant IDs share verdicts with the base model) from `accepted`
+     (weight 1.0) and decider `pass`/`wrong` verdicts (weight 0.5, 7-day decay),
+     with a family-rank Beta prior (`rank 1: Beta(3,1)`, `rank 2: Beta(2,1)`,
+     else `Beta(1,1)`). Format verdicts and unjudged completions do not alter
+     `q`.
+   - Options within `max($0.01, 5%)` of the cheapest cost in their `order`
+     bucket form a tie band ordered by known quota, largest behind-pace runway
+     `R >= 1` (spreading work across expiring subscriptions ahead of
+     non-expiring free gateways), family rank, then warm cache.
    Top tier keeps the kind's first two families; `only` limits a tier to named
    models with no fallback.
 
 A refused subscription quota waits until the spent covering window resets (auth
 refusals back off 15 minutes); any other failure backs off that one model for
-15 minutes. `delegate` retries once at the same tier. `ccmorph router report`
+15 minutes. `dispatch` retries once at the same tier. `ccmorph router report`
 checks real traffic by pool: reserved profiles take no calls, enabled
 subscriptions with available runway (`R >= 1` or unread) are not starved when
 traffic ran, top-tier routes stay in rank-1/2 families, and at most a fifth of

@@ -33,7 +33,7 @@ override MAIN_COMMIT := $(call exact_commit,$(MAIN_REF))
 DIST := dist
 TARBALL := $(DIST)/ccmorph-$(TAG).tar.gz
 
-.PHONY: help shim test test-go test-go-vet test-go-default test-go-umask test-go-proxy test-go-session test-go-tier test-file verify gate gate-launch gate-install gate-configure gate-py check-psgrace boundaries check-version tag-on-main dist release clean
+.PHONY: help shim test test-go test-go-vet test-go-default test-go-umask test-go-proxy test-go-session test-go-tier test-file verify gate gate-launch gate-install gate-configure gate-py check-psgrace boundaries deadcode check-version tag-on-main dist release clean
 
 help:
 	@echo "ccmorph $(VERSION)"
@@ -140,7 +140,7 @@ test-go-tier:
 # its own scratch homes and mostly waits on process spawns, so they overlap: 185 s
 # one after another, about a minute at once on a quiet host. Never chain them.
 gate: shim check-psgrace
-	@$(MAKE) -j6 boundaries gate-launch gate-install gate-configure gate-py test-go
+	@$(MAKE) -j7 boundaries deadcode gate-launch gate-install gate-configure gate-py test-go
 
 gate-launch:
 	@zsh tests/ccmorph_test.zsh
@@ -170,6 +170,20 @@ GO_ARCH_LINT := github.com/fe3dback/go-arch-lint@v1.19.3
 GO_ARCH_LINT_CMD ?= go run $(GO_ARCH_LINT)
 boundaries:
 	@$(GO_ARCH_LINT_CMD) check || { echo "ERROR: an import crosses a boundary in .go-arch-lint.yml. Fix: import from the tier below, or move the code; see docs/ARCHITECTURE.md \"Import boundaries\"."; exit 1; }
+
+# Dead-code gate (#1351): unreachable functions in production or test packages
+# fail the gate. Pinned and run by version, matching GO_ARCH_LINT above, so
+# go.mod gains no tool dependency.
+DEADCODE := golang.org/x/tools/cmd/deadcode@v0.54.0
+DEADCODE_CMD ?= go run $(DEADCODE)
+deadcode:
+	@out=$$($(DEADCODE_CMD) -test ./...); \
+	rc=$$?; \
+	if [ $$rc -ne 0 ] || [ -n "$$out" ]; then \
+		[ -n "$$out" ] && printf '%s\n' "$$out"; \
+		echo "ERROR: deadcode found unreachable func(s) — delete it or wire it."; \
+		exit 1; \
+	fi
 
 # Only the body of psOutput owns the ps spawn and pipe grace (#1064/#1072).
 # The Go parser guard in util/psgrace_guard_test.go sees function scope: a

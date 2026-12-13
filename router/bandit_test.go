@@ -156,7 +156,7 @@ func TestWorkedScoringCases(t *testing.T) {
 		}
 	})
 
-	t.Run("new route starts at parity with fleet reliability and gateway outage stays isolated", func(t *testing.T) {
+	t.Run("new route starts at parity with clean incumbent and gateway outage stays isolated", func(t *testing.T) {
 		var rows []Row
 		// Incumbent llmgate/m has 10 clean completions; broken/m fails 5 times.
 		for range 10 {
@@ -173,12 +173,83 @@ func TestWorkedScoringCases(t *testing.T) {
 		}
 		scoreOptions(Config{}, opts, task, s)
 		ranked := Choose(opts, nil)
-		// broken/m is demoted despite highest runway; freshsub starts near parity and wins via runway (or llmgate if gap > 1c).
+		// freshsub starts at r=1.0 parity with clean llmgate and wins via runway; broken is demoted last.
+		if ranked[0].Profile != "freshsub" || ranked[0].TieReason != "tie → runway" {
+			t.Fatalf("untested healthy subscription must not be starved by another route's failures: %+v", ranked)
+		}
 		if ranked[len(ranked)-1].Profile != "broken" {
 			t.Fatalf("broken route must rank last: %+v", ranked)
 		}
-		if opts[1].Reliability >= opts[2].Reliability {
-			t.Fatalf("gateway outage bled into freshsub reliability: broken=%.3f freshsub=%.3f", opts[1].Reliability, opts[2].Reliability)
+		if opts[2].Reliability != 1.0 {
+			t.Fatalf("freshsub reliability = %.3f, want 1.000 (outage bled in)", opts[2].Reliability)
+		}
+		if opts[1].Reliability >= 0.5 {
+			t.Fatalf("broken route was not demoted: %.3f", opts[1].Reliability)
+		}
+	})
+
+	t.Run("effort-suffixed model IDs share quality history with base model", func(t *testing.T) {
+		topWriting := Task{Kind: "writing", Tier: "top"}
+		var rows []Row
+		// Base model gemini-4-neon earns strong accepted quality on llmgate; agy serves gemini-4-neon-xhigh.
+		for range 6 {
+			rows = append(rows, Row{
+				"profile": "llmgate", "model": "gemini-4-neon", "kind": "writing", "tier": "top",
+				"outcome": "completed", "accepted": true, "ts": 1000.0, "finished": 1900.0,
+			})
+		}
+		s := loadBanditStats(banditRows(t, rows...))
+		opts := []Option{
+			{Profile: "llmgate", Model: "gemini-4-neon", Class: "free", Rank: 1, Lambda: 0, Runway: 0},
+			{Profile: "agy", Pool: "agy:gemini", Model: "gemini-4-neon-xhigh", Class: "subscription", Rank: 1, Lambda: 0, Runway: 1.04, RunwayWindow: "7d"},
+			{Profile: "agy", Pool: "agy:claude", Model: "claude-opus-5-5-high[1m]", Class: "subscription", Rank: 1, Lambda: 0, Runway: 1.00, RunwayWindow: "7d"},
+		}
+		scoreOptions(Config{}, opts, topWriting, s)
+		if opts[0].Quality != opts[1].Quality {
+			t.Fatalf("effort-suffixed model did not share quality with base model: base=%.3f suffixed=%.3f", opts[0].Quality, opts[1].Quality)
+		}
+		if opts[1].Quality <= opts[2].Quality {
+			t.Fatalf("unrelated model wrongly shared quality: gemini=%.3f claude=%.3f", opts[1].Quality, opts[2].Quality)
+		}
+		ranked := Choose(opts, nil)
+		if ranked[0].RouterProfile() != "agy:gemini" || ranked[0].TieReason != "tie → runway" {
+			t.Fatalf("expiring agy:gemini should win tie over free llmgate once quality is shared: %+v", ranked)
+		}
+	})
+
+	t.Run("proportional tie band spreads multi-dollar tasks to behind-pace subscriptions without letting overburn beat free", func(t *testing.T) {
+		longTask := Task{Kind: "writing", Tier: "top"}
+		// 20-minute task → waitCost = $1.00, ExpectedCost ≈ $1.30.
+		// One decider pass (weight 0.5) on m-free gives q = 3.5/4.5 = 0.778 vs prior 0.750 on m-sub:
+		// gap is ~3.7% (~$0.047 on a $1.29 task), outside fixed $0.01 yet inside the 5% tie band.
+		rows := []Row{
+			{"profile": "llmgate", "model": "m-free", "kind": "writing", "tier": "top", "outcome": "completed", "verdict": "pass", "ts": 1000.0, "finished": 2200.0},
+			{"profile": "sub", "model": "m-sub", "kind": "writing", "tier": "top", "outcome": "completed", "ts": 1000.0, "finished": 2200.0},
+		}
+		s := loadBanditStats(banditRows(t, rows...))
+		opts := []Option{
+			{Profile: "llmgate", Model: "m-free", Class: "free", Rank: 1, Lambda: 0, Runway: 0, Price: 10},
+			{Profile: "sub", Model: "m-sub", Class: "subscription", Rank: 1, Lambda: 0, Runway: 1.05, RunwayWindow: "7d", Price: 10},
+			{Profile: "rank2", Model: "m-rank2", Class: "subscription", Rank: 2, Lambda: 0, Runway: 2.0, RunwayWindow: "7d", Price: 10},
+		}
+		scoreOptions(Config{}, opts, longTask, s)
+		ranked := Choose(opts, nil)
+		if ranked[0].Profile != "sub" || ranked[0].TieReason != "tie → runway" {
+			t.Fatalf("behind-pace sub within 5%% tie band should beat free on multi-dollar task: %+v", ranked)
+		}
+		if ranked[len(ranked)-1].Profile != "rank2" {
+			t.Fatalf("rank-2 option (12.5%%+ gap) must stay outside 5%% tie band: %+v", ranked)
+		}
+		// Mildly overburned subscription (R=0.95, λ=0.05) falls within 5% of free in dollars,
+		// yet must NEVER outrank free via runway because R < 1 means ahead of pace.
+		overburnOpts := []Option{
+			{Profile: "llmgate", Model: "m-same", Class: "free", Rank: 1, Lambda: 0, Runway: 0, Price: 10},
+			{Profile: "mildhot", Model: "m-same", Class: "subscription", Rank: 1, Lambda: 0.05, Runway: 0.95, RunwayWindow: "7d", Price: 10},
+		}
+		scoreOptions(Config{}, overburnOpts, longTask, s)
+		rankedHot := Choose(overburnOpts, nil)
+		if rankedHot[0].Profile != "llmgate" {
+			t.Fatalf("overburned subscription (R<1) must never beat free gateway in tie band: %+v", rankedHot)
 		}
 	})
 
