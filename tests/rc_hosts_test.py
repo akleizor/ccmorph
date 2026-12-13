@@ -1697,6 +1697,28 @@ def test_the_profile_tiers_are_read_from_ccmorph_get(monkeypatch):
     assert m.read_profile_tiers("gw") is None
 
 
+def test_model_map_is_read_from_ccmorph_get_and_restarts_only_the_edge(tmp_path, monkeypatch):
+    m = load()
+    doc = {"profile": "gw", "type": "apikey", "tiers": {"opus": "gemini-4-neon"},
+           "model_map": {"claude-opus-4-8": "gpt-6-astra[1m]"}}
+    monkeypatch.setattr(m, "subprocess", ScriptedPopen(
+        m.subprocess, run=lambda cmd, **kw: SimpleNamespace(returncode=0, stdout=json.dumps(doc))))
+    assert m.read_profile_tiers("gw") == {"opus": "gemini-4-neon"}
+    assert m.route_model_map("gw") == {"claude-opus-4-8": "gpt-6-astra"}
+
+    # Adopting a live edge whose published model_map is stale kills it for restart.
+    killed = []
+    monkeypatch.setattr(m, "edge_ready", lambda route: {"pid": 4321, "tiers": {"opus": "gemini-4-neon"}, "model_map": {}})
+    monkeypatch.setattr(m, "is_our_edge", lambda pid, route: True)
+    monkeypatch.setattr(m, "probe", lambda pid: "live")
+    monkeypatch.setattr(m.os, "kill", lambda pid, sig: killed.append((pid, sig)))
+    edge = m.Host(str(tmp_path), "gw", tiers={"opus": "gemini-4-neon"},
+                  model_map={"claude-opus-4-8": "gpt-6-astra"})
+    edge.edge = True
+    edge.start()
+    assert killed == [(4321, m.signal.SIGTERM)]
+
+
 def test_hosted_record_is_the_routes_the_tier_overrides_and_its_writer_gh_881_926():
     """GH-881: what the supervisor alone knows -- the routes its parse() hosts
     and the `tier.` pins -- in one record `ccmorph doctor` reads, so no other

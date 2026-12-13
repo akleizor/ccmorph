@@ -569,3 +569,24 @@ func TestEdgeNameKeepsAProfileNameAndCleansEveryOtherRoute(t *testing.T) {
 		seen[n] = route
 	}
 }
+
+func TestHandoffEndpointCarriesModelMap(t *testing.T) {
+	raw := map[string]any{
+		"upstream":  "http://127.0.0.1:50000",
+		"key":       "k",
+		"tiers":     map[string]any{"opus": "gemini-4-neon"},
+		"model_map": map[string]any{"claude-opus-4-8": "gpt-6-astra"},
+	}
+	ep, ok := handoffEndpoint(raw)
+	if !ok {
+		t.Fatal("expected valid handoff")
+	}
+	if ep.modelMap["claude-opus-4-8"] != "gpt-6-astra" {
+		t.Fatalf("modelMap = %v, want claude-opus-4-8 -> gpt-6-astra", ep.modelMap)
+	}
+	delete(raw, "model_map")
+	ep, ok = handoffEndpoint(raw)
+	if !ok || ep.modelMap != nil {
+		t.Fatalf("absent model_map: ok=%v modelMap=%v", ok, ep.modelMap)
+	}
+}

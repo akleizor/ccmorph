@@ -26,6 +26,17 @@ import (
 // whole family.
 var claudeFamily = regexp.MustCompile(`^claude-(` + strings.Join(modelid.TierWords, "|") + `)-\d`)
 
+// mappedModel is the exact-ID override a profile's model_map sends model to,
+// "" when none matches. Checked before family-tier pinning so an explicit
+// model_map entry (e.g. claude-opus-4-8 -> gpt-6-astra) wins over the family
+// tier while unmapped models still fall through to tiers or passthrough.
+func mappedModel(model string, modelMap map[string]string) string {
+	if len(modelMap) == 0 {
+		return ""
+	}
+	return modelid.TrimWindowMarker(modelMap[modelid.TrimWindowMarker(model)])
+}
+
 // pinnedModel is the model a pinned tier sends model to, "" when none does.
 func pinnedModel(model string, tiers map[string]string) string {
 	key := model
@@ -53,23 +64,29 @@ func routeAlias(model string, routeTiers map[string]string) string {
 	return ""
 }
 
-// modelRule is how a body's model is read: the target's tiers, the route's own
-// (the edge's, from its start), whether this target is that route, and whether
-// a real Claude id the phone picked is pinned by family too.
+// modelRule is how a body's model is read: the target's tiers and exact-ID
+// model_map, the route's own tiers (the edge's, from its start), whether this
+// target is that route, and whether a real Claude id the phone picked is pinned
+// by family too.
 type modelRule struct {
-	tiers, routeTiers map[string]string
-	isRoute           bool
-	family            bool
+	tiers, routeTiers, modelMap map[string]string
+	isRoute                     bool
+	family                      bool
 }
 
 // served is the model a request for model is served as, "" when it stays.
 //
-// A session's env pins the route's out-of-family tiers on the bare alias, so
-// under another target its fable arrives as the route's model (gpt-6-astra):
-// that id is read back to its alias first, then served as the target's own
-// model for it. family=false stops there: a real Claude id the phone picked
-// stays as picked.
+// An exact-ID override in modelMap wins first so a specific model picked in
+// Remote Control (e.g. claude-opus-4-8) can map to its own target instead of
+// being collapsed into its Claude family tier. Otherwise, a session's env pins
+// the route's out-of-family tiers on the bare alias, so under another target
+// its fable arrives as the route's model (gpt-6-astra): that id is read back to
+// its alias first, then served as the target's own model for it. family=false
+// stops there: a real Claude id the phone picked stays as picked.
 func (r modelRule) served(model string) string {
+	if m := mappedModel(model, r.modelMap); m != "" {
+		return m
+	}
 	if len(r.routeTiers) > 0 && !r.isRoute {
 		if alias := routeAlias(model, r.routeTiers); alias != "" {
 			if own := pinnedModel(alias, r.tiers); own != "" {

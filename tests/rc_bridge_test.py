@@ -459,7 +459,23 @@ def test_the_edge_record_names_the_tiers_its_proxy_pins():
     record = rc.edge_record(1, 47100, "/ca.pem", "http://u", {},
                             {"ANTHROPIC_DEFAULT_FABLE_MODEL": "new-model[1m]", "PATH": "/bin"})
     assert record["tiers"] == {"fable": "new-model"}
+    assert record["model_map"] == {}
     assert (record["pid"], record["port"], record["ca"]) == (1, 47100, "/ca.pem")
+
+
+def test_edge_record_and_brought_up_track_model_map(tmp_path, monkeypatch):
+    rc = _launcher()
+    route_env = {"CCMORPH_MODEL_MAP": json.dumps({"claude-opus-4-8": "gpt-6-astra[1m]"})}
+    record = rc.edge_record(1, 47100, "/ca.pem", "http://u", route_env, {})
+    assert record["model_map"] == {"claude-opus-4-8": "gpt-6-astra"}
+
+    monkeypatch.setattr(rc, "hand_held", lambda profile, owner, started: {
+        "tiers": {"opus": "gemini-4-neon"},
+        "model_map": {"claude-opus-4-8": "gpt-6-astra"},
+    })
+    assert rc.brought_up("gw", 1, "s", {"opus": "gemini-4-neon"}, {"claude-opus-4-8": "gpt-6-astra"})
+    assert not rc.brought_up("gw", 1, "s", {"opus": "gemini-4-neon"}, {"claude-opus-4-8": "gpt-6.1-sol"})
+    assert not rc.brought_up("gw", 1, "s", {"opus": "gemini-4-neon"}, {})
 
 
 @pytest.fixture

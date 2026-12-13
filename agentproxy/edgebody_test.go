@@ -186,6 +186,66 @@ func TestARoutePinnedTierIsServedAsTheTargetsOwnModel(t *testing.T) {
 	}
 }
 
+func TestModelMapOverridesFamilyTier(t *testing.T) {
+	tiers := map[string]string{"opus": "gemini-4-neon", "haiku": "deepseek-v4.1-flash"}
+	mm := map[string]string{
+		"claude-opus-4-8":   "gpt-6-astra[1m]",
+		"claude-opus-4-7":   "claude-opus-4-7",
+		"claude-sonnet-4-5": "gpt-6.1-sol",
+	}
+	rule := modelRule{tiers: tiers, routeTiers: tiers, modelMap: mm, isRoute: true}
+
+	// Exact-ID override wins over opus family tier, stripping [1m].
+	p := mustObj(t, `{"model":"claude-opus-4-8"}`)
+	if !normalizeBody(p, rule) {
+		t.Fatal("expected claude-opus-4-8 to rewrite via model_map")
+	}
+	if m, _ := str(p, "model"); m != "gpt-6-astra" {
+		t.Fatalf("got %q, want gpt-6-astra", m)
+	}
+
+	// Window marker on incoming model still matches exact-ID key.
+	p = mustObj(t, `{"model":"claude-opus-4-8[1m]"}`)
+	if !normalizeBody(p, rule) {
+		t.Fatal("expected [1m] key to rewrite via model_map")
+	}
+	if m, _ := str(p, "model"); m != "gpt-6-astra" {
+		t.Fatalf("got %q, want gpt-6-astra", m)
+	}
+
+	// Identity model_map prevents family tier from hijacking the model.
+	p = mustObj(t, `{"model":"claude-opus-4-7"}`)
+	if normalizeBody(p, rule) {
+		t.Fatal("identity model_map entry should stay unchanged")
+	}
+	if m, _ := str(p, "model"); m != "claude-opus-4-7" {
+		t.Fatalf("got %q, want claude-opus-4-7", m)
+	}
+
+	// Unmapped opus model still falls back to opus family tier.
+	p = mustObj(t, `{"model":"claude-opus-4-6"}`)
+	if !normalizeBody(p, rule) {
+		t.Fatal("expected unmapped opus to fall back to family tier")
+	}
+	if m, _ := str(p, "model"); m != "gemini-4-neon" {
+		t.Fatalf("got %q, want gemini-4-neon", m)
+	}
+
+	// Unmapped sonnet model with no sonnet tier passes through untouched.
+	p = mustObj(t, `{"model":"claude-sonnet-4-6"}`)
+	if normalizeBody(p, rule) {
+		t.Fatal("unmapped model with no tier should pass through")
+	}
+
+	// pickModel respects model_map before tiers.
+	if got := pickModel("claude-opus-4-8", tiers, mm); got != "gpt-6-astra" {
+		t.Fatalf("pickModel(claude-opus-4-8) = %q, want gpt-6-astra", got)
+	}
+	if got := pickModel("claude-opus-4-6", tiers, mm); got != "gemini-4-neon" {
+		t.Fatalf("pickModel(claude-opus-4-6) = %q, want gemini-4-neon", got)
+	}
+}
+
 // test_event_uploads_keep_only_what_the_phone_shows
 func TestEventUploadsKeepOnlyWhatThePhoneShows(t *testing.T) {
 	long := strings.Repeat("x", textMax*3)

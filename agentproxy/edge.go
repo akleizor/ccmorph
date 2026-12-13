@@ -47,10 +47,12 @@ import (
 type Edge struct {
 	// Upstream and Key are the route: where the word "route" (and every word
 	// this proxy holds no endpoint for) goes. Tiers is the route's own
-	// {alias: model} (the session's env pins them).
+	// {alias: model} (the session's env pins them), and ModelMap is its
+	// exact-ID {model: model} override map (checked before family-tier pinning).
 	Upstream *url.URL
 	Key      string
 	Tiers    map[string]string
+	ModelMap map[string]string
 	// Inference is the switch file; everything else is read beside it. "" runs
 	// the route only.
 	Inference string
@@ -83,6 +85,7 @@ type Edge struct {
 type endpoint struct {
 	upstream, key string
 	tiers         map[string]string
+	modelMap      map[string]string
 }
 
 // NewEdge is an edge that holds nothing yet.
@@ -214,7 +217,16 @@ func handoffEndpoint(h map[string]any) (endpoint, bool) {
 			}
 		}
 	}
-	return endpoint{up, key, tiers}, true
+	var modelMap map[string]string
+	if raw, ok := h["model_map"].(map[string]any); ok && len(raw) > 0 {
+		modelMap = map[string]string{}
+		for k, v := range raw {
+			if s, ok := v.(string); ok {
+				modelMap[k] = s
+			}
+		}
+	}
+	return endpoint{up, key, tiers, modelMap}, true
 }
 
 func parseHandoff(b []byte) map[string]any {
@@ -529,21 +541,21 @@ func (e *Edge) route(r *http.Request, u *url.URL, d *decision, word, via, model 
 		es.asked, es.via, es.account = "account", "account", true
 		e.logf("account   %s %s%s", r.Method, u.Path, via)
 		rule := modelRule{tiers: e.accountTiers(), routeTiers: e.Tiers}
-		model = pickModel(model, rule.tiers)
+		model = pickModel(model, rule.tiers, nil)
 		if len(rule.tiers) == 0 && model == "" {
 			return nil
 		}
 		return e.rewrite(r, d, func(p *ordjson.Obj) bool { c := rule.setModel(p); return setPick(p, model) || c })
 	}
 	es.asked = target
-	up, key, tiers, isRoute := e.Upstream, e.Key, e.Tiers, true
+	up, key, tiers, modelMap, isRoute := e.Upstream, e.Key, e.Tiers, e.ModelMap, true
 	if target != "route" {
 		if ep, ok := e.endpoint(target); ok {
 			base, err := url.Parse(ep.upstream)
 			if err != nil {
 				return err
 			}
-			up, key, tiers, isRoute = base, ep.key, ep.tiers, false
+			up, key, tiers, modelMap, isRoute = base, ep.key, ep.tiers, ep.modelMap, false
 		} else {
 			// Which repair is true depends on the state dir, so lostEndpointNote
 			// decides what this line may name (a session's own word is repaired
@@ -560,11 +572,11 @@ func (e *Edge) route(r *http.Request, u *url.URL, d *decision, word, via, model 
 			target, model = "route", ""
 		}
 	}
-	model = pickModel(model, tiers)
+	model = pickModel(model, tiers, modelMap)
 	if up == nil || (up.Scheme != "http" && up.Scheme != "https") || up.Hostname() == "" {
 		return fmt.Errorf("route upstream is not an http(s) URL: %v", up)
 	}
-	rule := modelRule{tiers: tiers, routeTiers: e.Tiers, isRoute: isRoute}
+	rule := modelRule{tiers: tiers, routeTiers: e.Tiers, modelMap: modelMap, isRoute: isRoute}
 	if err := e.rewrite(r, d, func(p *ordjson.Obj) bool { c := normalizeBody(p, rule); return setPick(p, model) || c }); err != nil {
 		return err
 	}
@@ -608,12 +620,16 @@ func (e *Edge) pinned(r *http.Request, d *decision, target, via string) (string,
 	return target, via
 }
 
-// pickModel is the model an agent's pick forces under tiers: the tier's own
-// model when one pins it (so a bare opus/sonnet/haiku alias never goes out
-// where a pin exists), without Claude Code's `[1m]` context marker.
-func pickModel(model string, tiers map[string]string) string {
+// pickModel is the model an agent's pick forces under modelMap and tiers: an
+// exact-ID override in modelMap wins first, then a tier pin (so a bare
+// opus/sonnet/haiku alias never goes out where a pin exists), without Claude
+// Code's `[1m]` context marker.
+func pickModel(model string, tiers, modelMap map[string]string) string {
 	if model == "" {
 		return ""
+	}
+	if own := mappedModel(model, modelMap); own != "" {
+		return own
 	}
 	if own := pinnedModel(model, tiers); own != "" {
 		return own

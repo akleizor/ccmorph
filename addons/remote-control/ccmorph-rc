@@ -420,6 +420,26 @@ def pinned_tiers(base) -> dict[str, str]:
             if k in MODEL_ENV and k.startswith("ANTHROPIC_DEFAULT_") and v}
 
 
+def _clean_model_map(parsed) -> dict[str, str]:
+    if not isinstance(parsed, dict):
+        return {}
+    return {k: (v[:-4] if v.endswith("[1m]") else v)
+            for k, v in parsed.items()
+            if isinstance(k, str) and isinstance(v, str) and k and v}
+
+
+def pinned_model_map(base) -> dict[str, str]:
+    """Exact-ID {model: model} overrides from CCMORPH_MODEL_MAP, with any `[1m]`
+    suffix stripped from target values to match pinned_tiers."""
+    raw = (base or {}).get("CCMORPH_MODEL_MAP", "")
+    if not raw:
+        return {}
+    try:
+        return _clean_model_map(json.loads(raw))
+    except ValueError:
+        return {}
+
+
 def edge_tiers(base, route_env: dict, route_models: bool,
                overrides: dict[str, str] | None = None) -> dict[str, str]:
     """{alias: model} the edge proxy pins: for a provider route (or --route-models),
@@ -874,6 +894,7 @@ def own_edge(route: str, me: int, args, fixed_port: int | None, route_models: bo
         proxy_env.update(RC_UPSTREAM=upstream, RC_KEY_FILE=key_file, RC_PARENT_PID=str(me),
                          RC_PARENT_STARTED=edge_started(me) or "",
                          RC_TIERS=json.dumps(edge_tiers(os.environ, route_env, route_models, tier_overrides)),
+                         RC_MODEL_MAP=json.dumps(pinned_model_map(route_env)),
                          RC_INFERENCE=str(INFERENCE),
                          RC_ROUTE_PROFILE=route or "")
         if args.debug:
@@ -959,6 +980,7 @@ def edge_record(me: int, port: int, ca, upstream: str, route_env: dict, env,
     """
     return {"pid": me, "port": port, "ca": str(ca), "upstream": upstream,
             "tiers": edge_tiers(env, route_env, route_models, tier_overrides),
+            "model_map": pinned_model_map(route_env),
             "route_env": {k: route_env[k]
                           for k in (*MODEL_ENV, *ROUTE_ENV) if k in route_env}}
 
@@ -1011,6 +1033,20 @@ def get_tiers(profile: str) -> dict[str, str] | None:
     if not isinstance(tiers, dict):
         return None
     return {a: (m[:-4] if m.endswith("[1m]") else m) for a, m in tiers.items() if isinstance(m, str) and m}
+
+
+def get_model_map(profile: str) -> dict[str, str] | None:
+    """The profile's exact-ID model_map from `ccmorph get <profile> --json`, `[1m]`
+    stripped as pinned_model_map does; {} when unset, None if unread."""
+    try:
+        out = subprocess.run([str(ADAPTER), "cli", "get", profile, "--json"], stdin=subprocess.DEVNULL,
+                             capture_output=True, text=True, timeout=30)
+        doc = json.loads(out.stdout) if getattr(out, "returncode", None) == 0 else None
+    except (OSError, subprocess.TimeoutExpired, ValueError, TypeError, AttributeError):
+        return None
+    if not isinstance(doc, dict):
+        return None
+    return _clean_model_map(doc.get("model_map"))
 
 
 def write_json(path: Path, obj) -> None:
@@ -1143,15 +1179,20 @@ def hand_held(profile: str, owner: int, started: str) -> dict | None:
     return up
 
 
-def brought_up(profile: str, owner: int, started: str, tiers: dict | None) -> bool:
-    """Whether `profile` is already up beside this edge with these tiers: its proxy
-    holds the endpoint (hand_held), and a second bring-up would only hand the same
-    thing over again. Several sessions on one profile share the first bring-up.
+def brought_up(profile: str, owner: int, started: str, tiers: dict | None,
+               model_map: dict | None = None) -> bool:
+    """Whether `profile` is already up beside this edge with these tiers and model_map:
+    its proxy holds the endpoint (hand_held), and a second bring-up would only hand the
+    same thing over again. Several sessions on one profile share the first bring-up.
     The endpoint's liveness is proved against the host and port the record's own
     upstream names (_listening), never 127.0.0.1 in its place: a local process
     holding the same port never proves a remote endpoint up (issue #899)."""
     up = hand_held(profile, owner, started)
-    return up is not None and up.get("tiers") == tiers
+    if up is None or up.get("tiers") != tiers:
+        return False
+    if model_map is None:
+        return True
+    return (up.get("model_map") or {}) == model_map
 
 
 HANDOFF_WAIT = 5.0      # seconds; the proxy looks for a handoff every half second
@@ -1238,17 +1279,21 @@ def switch(profile: str, account: str, session: str | None = None, rehand: bool 
                 "tell its proxy from a later one; nothing was switched (issue #595)")
         owner, started = int(edge["pid"]), str(edge["started"])   # the profile lives as long as that edge
         current = get_tiers(profile)
-        if not brought_up(profile, owner, started, current):
+        current_map = get_model_map(profile)
+        if not brought_up(profile, owner, started, current, current_map):
             route_env = resolve_route(profile)
             retire_route_with(owner, route_env.get("CCMORPH_ROUTE_HANDLE", ""))
             key = route_env.get("ANTHROPIC_API_KEY") or die(f"profile '{profile}' has no key")
             upstream = provider_endpoint(profile, route_env) or sidecar(profile, owner, started)[0]
             tiers = pinned_tiers(route_env)
+            model_map = pinned_model_map(route_env)
             hid = os.urandom(8).hex()        # this handoff, as the proxy reports it in held.<edge>.json
             hand = STATE / f"switch-{profile}.json"
             payload = json.dumps({"upstream": upstream, "key": key, "tiers": tiers,
+                                  "model_map": model_map,
                                   "edge": owner, "edge_started": started, "id": hid}).encode()
-            up = {"edge": owner, "edge_started": started, "upstream": upstream, "tiers": current, "hand": hid}
+            up = {"edge": owner, "edge_started": started, "upstream": upstream,
+                  "tiers": current, "model_map": current_map or {}, "hand": hid}
     # From the temp's first byte until the proxy took it (or the switch took it back),
     # the handoff is the route key on disk with nothing else to remove it. The cleanup
     # below runs only when Python unwinds: TERM/HUP/QUIT at their default kill without
