@@ -120,43 +120,10 @@ jobs:
         if: success() && (steps.dedupe.outputs.skip == 'true' || (steps.scope.outputs.run_go == 'false' && steps.scope.outputs.run_shell == 'false' && steps.scope.outputs.run_python == 'false' && steps.scope.outputs.run_install == 'false'))
         run: echo "done=true" >> "$GITHUB_OUTPUT"
 
-  # On pull_request, start building ccmorph-core at t=0 in parallel with `plan` so
-  # test-python and test-shell start in ~8-14s without waiting for Go test compilation.
   build-core-linux:
     name: build-core (ubuntu-24.04)
-    if: ${{ github.event_name == 'pull_request' }}
-    timeout-minutes: 15
-    runs-on: ubuntu-24.04
-    steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
-        with:
-          persist-credentials: false
-      - name: restore cached ccmorph-core binary (linux)
-        id: core-cache
-        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
-        with:
-          path: libexec/ccmorph-core
-          key: core-bin-linux-${{ runner.arch }}-${{ hashFiles('**/*.go', 'go.mod', 'go.sum', 'Makefile') }}
-      - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5
-        if: steps.core-cache.outputs.cache-hit != 'true'
-        with:
-          go-version-file: go.mod
-      - name: build ccmorph-core binary (linux)
-        if: steps.core-cache.outputs.cache-hit != 'true'
-        run: make shim
-      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
-        with:
-          name: ccmorph-core-ubuntu-24.04
-          path: libexec/ccmorph-core
-          retention-days: 1
-          compression-level: 0
-
-  # On push:main / workflow_dispatch, gate Linux core build behind `plan` so green-tree
-  # dedupe skips it cleanly in ~10s.
-  build-core-linux-main:
-    name: build-core-main (ubuntu-24.04)
     needs: plan
-    if: ${{ !cancelled() && github.event_name != 'pull_request' && needs.plan.outputs.skip != 'true' && (needs.plan.outputs.run_shell == 'true' || needs.plan.outputs.run_python == 'true' || needs.plan.outputs.run_install == 'true') }}
+    if: ${{ !cancelled() && needs.plan.outputs.skip != 'true' && (needs.plan.outputs.run_shell == 'true' || needs.plan.outputs.run_python == 'true' || needs.plan.outputs.run_install == 'true') }}
     timeout-minutes: 15
     runs-on: ubuntu-24.04
     steps:
@@ -420,8 +387,8 @@ jobs:
 
   test-shell-linux:
     name: test-shell (ubuntu-24.04, ${{ matrix.suite }})
-    needs: [plan, build-core-linux, build-core-linux-main]
-    if: ${{ !cancelled() && needs.plan.outputs.skip != 'true' && needs.plan.outputs.run_shell == 'true' && (needs.build-core-linux.result == 'success' || needs.build-core-linux-main.result == 'success') }}
+    needs: [plan, build-core-linux]
+    if: ${{ !cancelled() && needs.plan.outputs.skip != 'true' && needs.plan.outputs.run_shell == 'true' && needs.build-core-linux.result == 'success' }}
     strategy:
       fail-fast: false
       matrix:
@@ -532,8 +499,8 @@ jobs:
 
   test-python-linux:
     name: test-python (ubuntu-24.04, ${{ matrix.shard }}/5)
-    needs: [plan, build-core-linux, build-core-linux-main]
-    if: ${{ !cancelled() && needs.plan.outputs.skip != 'true' && needs.plan.outputs.run_python == 'true' && (needs.build-core-linux.result == 'success' || needs.build-core-linux-main.result == 'success') }}
+    needs: [plan, build-core-linux]
+    if: ${{ !cancelled() && needs.plan.outputs.skip != 'true' && needs.plan.outputs.run_python == 'true' && needs.build-core-linux.result == 'success' }}
     strategy:
       fail-fast: false
       matrix:
@@ -619,8 +586,8 @@ jobs:
   # Python 3.8 + 3.12 floor (runs on push:main & workflow_dispatch; PRs verify Python 3.13).
   python-floor:
     name: python-floor (${{ matrix.python }})
-    needs: [plan, build-core-linux, build-core-linux-main]
-    if: ${{ !cancelled() && github.event_name != 'pull_request' && needs.plan.outputs.skip != 'true' && needs.plan.outputs.run_python == 'true' && needs.build-core-linux-main.result == 'success' }}
+    needs: [plan, build-core-linux]
+    if: ${{ !cancelled() && github.event_name != 'pull_request' && needs.plan.outputs.skip != 'true' && needs.plan.outputs.run_python == 'true' && needs.build-core-linux.result == 'success' }}
     timeout-minutes: 25
     strategy:
       fail-fast: false
@@ -672,8 +639,8 @@ jobs:
           CCMORPH_LIB_DIR="$PWD/lib" "$venv/bin/python" -m pytest -n 8 --dist worksteal -q tests/
 
   install-check:
-    needs: [plan, build-core-linux, build-core-linux-main, build-core-macos]
-    if: ${{ !cancelled() && github.event_name != 'pull_request' && needs.plan.outputs.skip != 'true' && needs.plan.outputs.run_install == 'true' && needs.build-core-linux-main.result == 'success' && needs.build-core-macos.result == 'success' }}
+    needs: [plan, build-core-linux, build-core-macos]
+    if: ${{ !cancelled() && github.event_name != 'pull_request' && needs.plan.outputs.skip != 'true' && needs.plan.outputs.run_install == 'true' && needs.build-core-linux.result == 'success' && needs.build-core-macos.result == 'success' }}
     timeout-minutes: 20
     strategy:
       fail-fast: false
@@ -752,7 +719,7 @@ jobs:
           test -d "$HOME/.config/ccmorph"
 
   ci-gate:
-    needs: [plan, build-core-linux, build-core-linux-main, lint-go, build-core-macos, test, test-go-macos, test-shell-linux, test-shell-macos, test-python-linux, test-python-macos, python-floor, install-check]
+    needs: [plan, build-core-linux, lint-go, build-core-macos, test, test-go-macos, test-shell-linux, test-shell-macos, test-python-linux, test-python-macos, python-floor, install-check]
     if: always() && needs.plan.outputs.inline_done != 'true'
     runs-on: ubuntu-24.04
     timeout-minutes: 5

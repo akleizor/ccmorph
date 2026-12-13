@@ -28,6 +28,13 @@ def test_every_job_ends_inside_merge_gates_30_minutes():
     assert not late, f"set timeout-minutes <= 30 on {late}: a hung step otherwise holds CI for GitHub's 6 h default"
 
 
+def test_linux_core_build_waits_for_plan_and_skips_green_trees():
+    build = CI.read_text().split("\n  build-core-linux:\n", 1)[1]
+    job = build.split("\n    steps:\n", 1)[0]
+    assert "\n    needs: plan\n" in job, "#1470: building before plan bypasses dedupe"
+    assert re.search(r"^    if: .*needs\.plan\.outputs\.skip != 'true'", job, re.M)
+
+
 def test_apt_gives_up_on_a_dead_mirror():
     apt_updates = [line for line in CI.read_text().splitlines()
                    if re.search(r"\bapt-get\b.*\bupdate\b", line)]
