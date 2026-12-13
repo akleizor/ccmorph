@@ -146,7 +146,7 @@ def main() -> int:
             sys.stdout.write(out)
         return rc
 
-    active_pkgs = ("cli",) if mode == "cli" else ("cli", "agyadapter") if mode == "cli+other" else ("util",) if mode == "util+other" else SHARDED_PKGS
+    active_pkgs = ("cli",) if mode == "cli" else ("cli", "agyadapter", "ctxwindow") if mode == "cli+other" else ("util",) if mode == "util+other" else SHARDED_PKGS
     need_other = mode in ("all", "cli+other", "util+other")
     if mode in ("cli+other", "util+other"):
         other_idx, other_total = job_idx, job_total
@@ -171,15 +171,14 @@ def main() -> int:
 
         other_pkgs: list[str] = []
         if to_compile or need_other:
-            # Compile any unbuilt sharded test binaries in parallel (and overlap `go list` when needed).
-            with ThreadPoolExecutor(max_workers=len(active_pkgs) + 1) as pool:
-                compiles = {
-                    pkg: pool.submit(_run, ["go", "test", "-c", "-ldflags=-s -w", f"./{pkg}", "-o", bin_paths[pkg]], root)
-                    for pkg in to_compile
-                }
-                list_fut = pool.submit(_other_pkgs, root) if need_other else None
-                for fut in compiles.values():
-                    rc, out = fut.result()
+            # Compile sharded test binaries sequentially so `go test -c` uses all cores per binary
+            # and shares GOCACHE across packages instead of duplicating cold compiles concurrently.
+            list_fut = None
+            with ThreadPoolExecutor(max_workers=1) as pool:
+                if need_other:
+                    list_fut = pool.submit(_other_pkgs, root)
+                for pkg in to_compile:
+                    rc, out = _run(["go", "test", "-c", "-ldflags=-s -w", f"./{pkg}", "-o", bin_paths[pkg]], root)
                     if rc != 0:
                         sys.stdout.write(out)
                         return rc
@@ -242,7 +241,7 @@ def main() -> int:
             code, out = _run(cmd, cwd)
             return code, out, time.monotonic() - t0
 
-        workers = min(len(jobs), 12)
+        workers = min(len(jobs), 18)
         with ThreadPoolExecutor(max_workers=workers) as pool:
             futs = [(label, pool.submit(_run_timed, cmd, cwd)) for label, cmd, cwd in jobs]
             for label, fut in futs:
