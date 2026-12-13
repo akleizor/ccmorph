@@ -1,12 +1,14 @@
 package router
 
 import (
+	"bufio"
 	"context"
 	"crypto/rand"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"math"
 	"os"
 	"os/exec"
@@ -15,6 +17,7 @@ import (
 	"strings"
 	"syscall"
 	"time"
+	"unicode/utf8"
 
 	"github.com/akleizor/ccmorph/shim"
 	"github.com/akleizor/ccmorph/util/modelid"
@@ -39,6 +42,7 @@ type Request struct {
 	Home                   string            // the caller session's own profile: the only warm route
 	HomeModel              string            // the model that session's last turn ran, when known
 	Deadline               time.Time         // the hook's budget: cached quota, no decider past it
+	Progress               io.Writer         // optional stderr stream for live worker turn progress
 }
 
 type Decision struct {
@@ -306,7 +310,7 @@ func Dispatch(ctx context.Context, r Request, cwd string) Outcome {
 			caller = Row{"caller_id": r.ID} // the caller's name for the run, so `router accept` can settle it later
 		}
 		reserve(job, d, prompt, caller)
-		w := runWorker(ctx, d.Pick, prompt, cwd, job, deadline, r.ClaudeArgs)
+		w := runWorker(ctx, d.Pick, prompt, cwd, job, deadline, r.ClaudeArgs, r.Progress)
 		if ctx.Err() == context.DeadlineExceeded {
 			w.status = 124
 		} else if ctx.Err() != nil {
@@ -400,7 +404,7 @@ type workerRun struct {
 // tells the worker when it is killed, in epoch seconds. Unless the caller chose
 // an output format, the worker streams JSON so the router sees every tool call,
 // and the caller gets the final answer alone, as plain -p prints it.
-func runWorker(ctx context.Context, pick *Option, prompt, cwd, job string, deadline time.Time, claudeArgs []string) workerRun {
+func runWorker(ctx context.Context, pick *Option, prompt, cwd, job string, deadline time.Time, claudeArgs []string, progress io.Writer) workerRun {
 	argv := []string{"run", pick.Profile, "--model", pick.Model, "--", "--effort", pick.Effort}
 	if !slices.Contains(claudeArgs, "--strict-mcp-config") {
 		argv = append(argv, "--strict-mcp-config")
@@ -419,12 +423,46 @@ func runWorker(ctx context.Context, pick *Option, prompt, cwd, job string, deadl
 	cmd.Env = append(os.Environ(), "CCMORPH_TASK="+task, WorkerEnv+"=1", fmt.Sprintf("CCMORPH_DEADLINE=%d", deadline.Unix()))
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
 	var out, errb strings.Builder
-	cmd.Stdout, cmd.Stderr = &out, &errb
+	cmd.Stderr = &errb
+	var stdoutPipe io.ReadCloser
+	if stream && progress != nil {
+		var err error
+		stdoutPipe, err = cmd.StdoutPipe()
+		if err != nil {
+			return workerRun{errText: err.Error(), status: 1}
+		}
+	} else {
+		cmd.Stdout = &out
+	}
+	start := time.Now()
 	if err := cmd.Start(); err != nil {
 		return workerRun{errText: err.Error(), status: 1}
 	}
+	// Write the start line before spawning the stdout reader so progress stays single-writer.
+	if progress != nil {
+		fmt.Fprintf(progress, "ccmorph: router: started %s/%s (effort %s, job %s, pid %d)\n",
+			pick.Profile, pick.Model, pick.Effort, job, cmd.Process.Pid)
+	}
+	var sr streamReader
 	done := make(chan error, 1)
-	go func() { done <- cmd.Wait() }()
+	if stdoutPipe != nil {
+		go func() {
+			rd := bufio.NewReader(stdoutPipe)
+			for {
+				line, err := rd.ReadString('\n')
+				if line != "" {
+					out.WriteString(line)
+					sr.feed(line, progress, start)
+				}
+				if err != nil {
+					break
+				}
+			}
+			done <- cmd.Wait()
+		}()
+	} else {
+		go func() { done <- cmd.Wait() }()
+	}
 	w := workerRun{}
 	select {
 	case err := <-done:
@@ -444,40 +482,109 @@ func runWorker(ctx context.Context, pick *Option, prompt, cwd, job string, deadl
 		w.toolRan = true // a format the caller chose hides the tool calls: never assume none ran
 		return w
 	}
+	if stdoutPipe != nil {
+		if sr.ok {
+			w.out, w.answer, w.toolRan = sr.answer, sr.answer, sr.toolRan
+		}
+		return w
+	}
 	if answer, toolRan, ok := readStream(w.out); ok {
 		w.out, w.answer, w.toolRan = answer, answer, toolRan
 	}
 	return w
 }
 
+type streamEvent struct {
+	Type    string `json:"type"`
+	Result  string `json:"result"`
+	Message struct {
+		Content []struct {
+			Type string `json:"type"`
+			Name string `json:"name"`
+			Text string `json:"text"`
+		} `json:"content"`
+	} `json:"message"`
+}
+
+func formatElapsed(d time.Duration) string {
+	s := int(d.Round(time.Second) / time.Second)
+	if s < 60 {
+		return fmt.Sprintf("%ds", s)
+	}
+	if s < 3600 {
+		return fmt.Sprintf("%dm%02ds", s/60, s%60)
+	}
+	return fmt.Sprintf("%dh%02dm%02ds", s/3600, (s%3600)/60, s%60)
+}
+
+// streamReader parses Claude Code's stream-json lines in a single pass, tracking
+// the final result and tool activity while optionally printing concise progress
+// lines to stderr.
+type streamReader struct {
+	answer  string
+	toolRan bool
+	ok      bool
+	turns   int
+}
+
+func (sr *streamReader) feed(line string, progress io.Writer, start time.Time) {
+	var ev streamEvent
+	if json.Unmarshal([]byte(line), &ev) != nil || ev.Type == "" {
+		return
+	}
+	sr.ok = true
+	switch ev.Type {
+	case "assistant":
+		sr.turns++
+		var tools []string
+		textChars := 0
+		thinking := false
+		for _, b := range ev.Message.Content {
+			switch b.Type {
+			case "tool_use":
+				sr.toolRan = true
+				if b.Name != "" && !slices.Contains(tools, b.Name) {
+					tools = append(tools, b.Name)
+				}
+			case "text":
+				textChars += utf8.RuneCountInString(b.Text)
+			case "thinking":
+				thinking = true
+			}
+		}
+		if progress == nil {
+			return
+		}
+		elapsed := formatElapsed(time.Since(start))
+		switch {
+		case len(tools) > 0:
+			fmt.Fprintf(progress, "ccmorph: router: [%s] turn %d: %s\n", elapsed, sr.turns, strings.Join(tools, ", "))
+		case textChars > 0:
+			fmt.Fprintf(progress, "ccmorph: router: [%s] turn %d: text (%d chars)\n", elapsed, sr.turns, textChars)
+		case thinking:
+			fmt.Fprintf(progress, "ccmorph: router: [%s] turn %d: thinking\n", elapsed, sr.turns)
+		}
+	case "result":
+		sr.answer = ev.Result
+		if progress != nil {
+			unit := "turns"
+			if sr.turns == 1 {
+				unit = "turn"
+			}
+			fmt.Fprintf(progress, "ccmorph: router: [%s] done (%d %s)\n", formatElapsed(time.Since(start)), sr.turns, unit)
+		}
+	}
+}
+
 // readStream reads Claude Code's stream-json output: the result event's text,
 // and whether any assistant turn called a tool. ok is false when the output is
 // not a stream (a worker that died before claude started, or another program).
 func readStream(raw string) (answer string, toolRan, ok bool) {
-	for _, line := range strings.Split(raw, "\n") {
-		var ev struct {
-			Type    string `json:"type"`
-			Result  string `json:"result"`
-			Message struct {
-				Content []struct {
-					Type string `json:"type"`
-				} `json:"content"`
-			} `json:"message"`
-		}
-		if json.Unmarshal([]byte(line), &ev) != nil || ev.Type == "" {
-			continue
-		}
-		ok = true
-		switch ev.Type {
-		case "assistant":
-			for _, b := range ev.Message.Content {
-				toolRan = toolRan || b.Type == "tool_use"
-			}
-		case "result":
-			answer = ev.Result
-		}
+	var sr streamReader
+	for line := range strings.SplitSeq(raw, "\n") {
+		sr.feed(line, nil, time.Time{})
 	}
-	return answer, toolRan, ok
+	return sr.answer, sr.toolRan, sr.ok
 }
 
 var (

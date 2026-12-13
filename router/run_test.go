@@ -1,6 +1,7 @@
 package router
 
 import (
+	"bufio"
 	"bytes"
 	"fmt"
 	"io"
@@ -294,5 +295,58 @@ func TestDispatchIsolatesMCPByDefault(t *testing.T) {
 	// Caller already passing --strict-mcp-config does not duplicate the flag.
 	if got := run("brief", "--", "--strict-mcp-config"); strings.Count(got, "--strict-mcp-config\n") != 1 {
 		t.Fatalf("duplicate --strict-mcp-config: %q", got)
+	}
+}
+
+func TestDispatchStreamsProgressToStderrWithoutPollutingStdout(t *testing.T) {
+	hookEnv(t, true)
+	gate := filepath.Join(t.TempDir(), "release")
+	fakeWorker(t, `cat <<'EOF'
+{"type":"assistant","message":{"content":[{"type":"tool_use","name":"Read"},{"type":"tool_use","name":"Grep"},{"type":"tool_use","name":"Read"}]}}
+EOF
+while [ ! -f "`+gate+`" ]; do sleep 0.01; done
+cat <<'EOF'
+{"type":"assistant","message":{"content":[{"type":"thinking"}]}}
+{"type":"assistant","message":{"content":[{"type":"text","text":"verified answer"}]}}
+{"type":"result","result":"verified answer"}
+EOF`)
+
+	pr, pw := io.Pipe()
+	var out bytes.Buffer
+	done := make(chan int, 1)
+	go func() {
+		code := Main([]string{"dispatch", "--kind", "code", "--tier", "small", "brief"}, strings.NewReader(""), &out, pw)
+		_ = pw.Close()
+		done <- code
+	}()
+
+	var lines []string
+	released := false
+	sc := bufio.NewScanner(pr)
+	for sc.Scan() {
+		line := sc.Text()
+		lines = append(lines, line)
+		if !released && strings.Contains(line, "turn 1: Read, Grep") {
+			// Proves turn 1 reached stderr while the worker is still blocked on the gate.
+			if err := os.WriteFile(gate, []byte("go"), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			released = true
+		}
+	}
+	if code := <-done; code != 0 {
+		t.Fatalf("dispatch exit %d, stderr:\n%s", code, strings.Join(lines, "\n"))
+	}
+	if !released {
+		t.Fatalf("never observed live turn 1 progress before worker exit; stderr:\n%s", strings.Join(lines, "\n"))
+	}
+	if out.String() != "verified answer" {
+		t.Fatalf("stdout polluted: got %q, want %q", out.String(), "verified answer")
+	}
+	gotErr := strings.Join(lines, "\n")
+	for _, want := range []string{"started ", "turn 1: Read, Grep", "turn 2: thinking", "turn 3: text (15 chars)", "done (3 turns)"} {
+		if !strings.Contains(gotErr, want) {
+			t.Errorf("stderr missing %q:\n%s", want, gotErr)
+		}
 	}
 }
