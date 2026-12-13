@@ -47,18 +47,21 @@ runs:
         find "$root/.runs" -mindepth 1 -maxdepth 1 -mmin +60 -exec rm -rf {} + 2>/dev/null || true
         find "$root" -mindepth 1 -maxdepth 1 ! -name '.runs' ! -name "$key" -mtime +14 -exec rm -rf {} + 2>/dev/null || true
         if [ ! -f "$cached/.deps-ready" ]; then
-          tmp="$root/.tmp-${key}-$$"
-          rm -rf "$tmp"
+          tmp_dir="$(mktemp -d "$root/.tmp-${key}-XXXXXX")"
+          tmp="$tmp_dir/venv"
           uv venv --relocatable "$tmp"
           # shellcheck disable=SC2086
           UV_PROJECT_ENVIRONMENT="$tmp" uv sync --locked --no-install-project $SYNC_ARGS
           touch "$tmp/.deps-ready"
           if ! mv "$tmp" "$cached" 2>/dev/null; then
-            rm -rf "$tmp"
+            rm -rf "$tmp_dir"
+          else
+            rmdir "$tmp_dir" 2>/dev/null || rm -rf "$tmp_dir"
           fi
         fi
-        job_venv="$root/.runs/${GITHUB_RUN_ID:-0}-${GITHUB_JOB:-job}-$$"
-        rm -rf "$job_venv" "$VENV_PATH"
+        job_dir="$(mktemp -d "$root/.runs/${GITHUB_RUN_ID:-0}-${GITHUB_JOB:-job}-XXXXXX")"
+        job_venv="$job_dir/venv"
+        rm -rf "$VENV_PATH"
         mkdir -p "$(dirname "$VENV_PATH")"
         if [ "$(uname -s)" = "Darwin" ]; then
           cp -cR "$cached" "$job_venv" 2>/dev/null || cp -a "$cached" "$job_venv"
