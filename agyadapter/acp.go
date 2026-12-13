@@ -268,9 +268,10 @@ func denyPermissionResult(params json.RawMessage) map[string]any {
 }
 
 const (
-	acpMaxIdleWorkers   = 2
-	acpIdleTimeout      = 30 * time.Minute
-	acpStrictCLIDirName = "ccmorph-strict"
+	acpMaxIdleWorkers      = 2
+	acpIdleTimeout         = 30 * time.Minute
+	acpCloseSessionTimeout = 2 * time.Second
+	acpStrictCLIDirName    = "ccmorph-strict"
 )
 
 // acpTurnInput carries both the full stateless fallback payload and the
@@ -705,7 +706,11 @@ func (w *acpWorker) closeSession(ctx context.Context, sessionID string) {
 	if !w.canClose || sessionID == "" || ctx.Err() != nil {
 		return
 	}
-	_, _ = w.roundTrip(ctx, "session/close", map[string]any{
+	closeCtx, cancel := context.WithTimeout(ctx, acpCloseSessionTimeout)
+	defer cancel()
+	stopWatch := w.watchContext(closeCtx)
+	defer stopWatch()
+	_, _ = w.roundTrip(closeCtx, "session/close", map[string]any{
 		"sessionId": sessionID,
 	}, nil)
 }
@@ -762,8 +767,20 @@ func (w *acpWorker) setEffort(ctx context.Context, sessionID, effort string) err
 	return err
 }
 
+func (in acpTurnInput) matchQuery() sessionMatchQuery {
+	return sessionMatchQuery{
+		fingerprint: in.fingerprint,
+		effort:      in.opts.effort,
+		hasTools:    in.hasTools,
+		toolTag:     in.tag,
+		tools:       in.tools,
+		toolDigests: in.toolDigests,
+		msgHashes:   in.msgHashes,
+	}
+}
+
 func buildDeltaPrompt(allMsgs []message, prefixLen int, tag string, addedTools []toolDef, toolFooter string) (string, []mediaAttachment) {
-	deltaPrompt, deltaMedia := buildDeltaMessages(allMsgs[prefixLen:], toolNamesByUseID(allMsgs))
+	deltaPrompt, deltaMedia, _, _ := flattenMessages(allMsgs[prefixLen:], toolNamesByUseID(allMsgs))
 	if len(addedTools) > 0 && tag != "" {
 		extra := formatAdditionalTools(tag, addedTools)
 		if deltaPrompt != "" {
@@ -809,8 +826,9 @@ type acpSessionPlan struct {
 // request, Esc cancel, 429 banner, stop-sequence truncation, or worker crash
 // can never double-resume or replay a delta against a partially mutated prefix.
 func (w *acpWorker) prepareSession(ctx context.Context, in acpTurnInput, store *acpSessionStore, cwd string) (acpSessionPlan, error) {
+	q := in.matchQuery()
 	// 1. In-memory strict continuation (same worker, same session, monotonic tools).
-	if added, ok := w.session.matchesContinuation(in.fingerprint, in.hasTools, in.tools, in.toolDigests, in.msgHashes); ok {
+	if added, ok := w.session.matchesContinuation(q); ok {
 		pLen := len(w.session.msgHashes)
 		if dp, dm := buildDeltaPrompt(in.messages, pLen, in.tag, added, in.toolFooter); dp != "" || len(dm) > 0 {
 			base := w.session
@@ -861,7 +879,7 @@ func (w *acpWorker) prepareSession(ctx context.Context, in acpTurnInput, store *
 
 	// 2. In-memory /rewind fork.
 	if w.canFork {
-		if pLen, forkMsgID, added, ok := w.session.matchesFork(in.fingerprint, in.hasTools, in.tools, in.toolDigests, in.msgHashes); ok {
+		if pLen, forkMsgID, added, ok := w.session.matchesFork(q); ok {
 			if plan, ok := tryFork(w.session, pLen, forkMsgID, added, false); ok {
 				return plan, nil
 			}
@@ -870,7 +888,7 @@ func (w *acpWorker) prepareSession(ctx context.Context, in acpTurnInput, store *
 
 	// 3. Cross-worker / post-eviction / post-restart continuation via session/resume.
 	if w.canResume && store != nil {
-		if cand, added := store.claimBestContinuation(in.fingerprint, in.hasTools, in.tools, in.toolDigests, in.msgHashes); cand != nil {
+		if cand, added := store.claimBestContinuation(q); cand != nil {
 			pLen := len(cand.msgHashes)
 			dp, dm := buildDeltaPrompt(in.messages, pLen, in.tag, added, in.toolFooter)
 			if dp == "" && len(dm) == 0 {
@@ -900,7 +918,7 @@ func (w *acpWorker) prepareSession(ctx context.Context, in acpTurnInput, store *
 
 	// 4. Cross-worker / post-restart /rewind via session/fork.
 	if w.canFork && store != nil {
-		if cand, pLen, forkMsgID, added := store.findBestFork(in.fingerprint, in.hasTools, in.tools, in.toolDigests, in.msgHashes); cand != nil {
+		if cand, pLen, forkMsgID, added := store.findBestFork(q); cand != nil {
 			if plan, ok := tryFork(cand, pLen, forkMsgID, added, true); ok {
 				return plan, nil
 			}
@@ -1031,6 +1049,7 @@ type acpPool struct {
 	closed          bool
 	idle            []*acpWorker
 	warming         chan struct{}
+	warmWaiter      bool
 	minWarm         int
 	lifeCtx         context.Context
 	lifeBG          *sync.WaitGroup
@@ -1083,6 +1102,7 @@ func (p *acpPool) runWarm(ctx context.Context, agy, workDir string, done chan st
 	p.mu.Lock()
 	if p.warming == done {
 		p.warming = nil
+		p.warmWaiter = false
 	}
 	close(done)
 	p.mu.Unlock()
@@ -1141,7 +1161,7 @@ func (p *acpPool) maybeReplenish(agy, workDir string) {
 	}()
 }
 
-func (p *acpPool) takeIdleLocked(i int) *acpWorker {
+func (p *acpPool) takeIdleLocked(i int) (live, dead *acpWorker) {
 	w := p.idle[i]
 	copy(p.idle[i:], p.idle[i+1:])
 	p.idle[len(p.idle)-1] = nil
@@ -1151,13 +1171,12 @@ func (p *acpPool) takeIdleLocked(i int) *acpWorker {
 		w.idleTimer = nil
 	}
 	if w.alive() {
-		return w
+		return w, nil
 	}
-	go w.close(false)
-	return nil
+	return nil, w
 }
 
-func (p *acpPool) popMatchingIdleLocked(score func(*acpWorker) int) *acpWorker {
+func (p *acpPool) popMatchingIdleLocked(score func(*acpWorker) int) (live *acpWorker, dead []*acpWorker) {
 	if score != nil {
 		for {
 			bestIdx := -1
@@ -1171,42 +1190,62 @@ func (p *acpPool) popMatchingIdleLocked(score func(*acpWorker) int) *acpWorker {
 			if bestIdx < 0 {
 				break
 			}
-			if w := p.takeIdleLocked(bestIdx); w != nil {
-				return w
+			if w, d := p.takeIdleLocked(bestIdx); w != nil {
+				return w, dead
+			} else if d != nil {
+				dead = append(dead, d)
 			}
 		}
 	}
 	for len(p.idle) > 0 {
-		if w := p.takeIdleLocked(len(p.idle) - 1); w != nil {
-			return w
+		if w, d := p.takeIdleLocked(len(p.idle) - 1); w != nil {
+			return w, dead
+		} else if d != nil {
+			dead = append(dead, d)
 		}
 	}
-	return nil
+	return nil, dead
+}
+
+func closeDeadWorkers(dead []*acpWorker) {
+	for _, w := range dead {
+		w.close(false)
+	}
 }
 
 func (p *acpPool) acquire(ctx context.Context, agy, workDir string, allowIdle bool, score func(*acpWorker) int) (*acpWorker, bool, error) {
 	if allowIdle {
 		p.mu.Lock()
-		if w := p.popMatchingIdleLocked(score); w != nil {
-			p.mu.Unlock()
+		w, dead := p.popMatchingIdleLocked(score)
+		var done chan struct{}
+		if w == nil && p.warming != nil && !p.warmWaiter {
+			p.warmWaiter = true
+			done = p.warming
+		}
+		p.mu.Unlock()
+		closeDeadWorkers(dead)
+		if w != nil {
 			p.maybeReplenish(agy, workDir)
 			return w, true, nil
 		}
-		done := p.warming
-		p.warming = nil
-		p.mu.Unlock()
 
 		if done != nil {
 			select {
 			case <-done:
 				p.mu.Lock()
-				w := p.popMatchingIdleLocked(score)
+				w, deadAfter := p.popMatchingIdleLocked(score)
 				p.mu.Unlock()
+				closeDeadWorkers(deadAfter)
 				if w != nil {
 					p.maybeReplenish(agy, workDir)
 					return w, true, nil
 				}
 			case <-ctx.Done():
+				p.mu.Lock()
+				if p.warming == done {
+					p.warmWaiter = false
+				}
+				p.mu.Unlock()
 				return nil, false, ctx.Err()
 			}
 		}
@@ -1303,6 +1342,7 @@ func buildUpdatedSession(in acpTurnInput, out acpTurnOutcome, assistantHash [32]
 		fingerprint:     in.fingerprint,
 		effort:          in.opts.effort,
 		hasTools:        in.hasTools,
+		toolTag:         in.tag,
 		toolDigests:     in.toolDigests,
 		msgHashes:       append(in.msgHashes[:len(in.msgHashes):len(in.msgHashes)], assistantHash),
 		turnMsgIDs:      turnMsgIDs,
@@ -1319,12 +1359,13 @@ func (p *acpPool) run(
 	onDelta func(string),
 	onResult func(Result) ([32]byte, bool),
 ) (Result, error) {
+	q := in.matchQuery()
 	score := func(w *acpWorker) int {
-		if _, ok := w.session.matchesContinuation(in.fingerprint, in.hasTools, in.tools, in.toolDigests, in.msgHashes); ok {
+		if _, ok := w.session.matchesContinuation(q); ok {
 			return 2
 		}
 		if w.canFork {
-			if _, _, _, ok := w.session.matchesFork(in.fingerprint, in.hasTools, in.tools, in.toolDigests, in.msgHashes); ok {
+			if _, _, _, ok := w.session.matchesFork(q); ok {
 				return 1
 			}
 		}

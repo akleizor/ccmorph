@@ -23,6 +23,7 @@ type acpSession struct {
 	fingerprint     [32]byte
 	effort          string
 	hasTools        bool
+	toolTag         string
 	toolDigests     map[string][32]byte
 	msgHashes       [][32]byte
 	turnMsgIDs      map[int]string
@@ -39,6 +40,7 @@ func (s *acpSession) clone() *acpSession {
 		fingerprint:     s.fingerprint,
 		effort:          s.effort,
 		hasTools:        s.hasTools,
+		toolTag:         s.toolTag,
 		toolDigests:     maps.Clone(s.toolDigests),
 		msgHashes:       slices.Clone(s.msgHashes),
 		turnMsgIDs:      maps.Clone(s.turnMsgIDs),
@@ -47,15 +49,41 @@ func (s *acpSession) clone() *acpSession {
 	}
 }
 
+// sessionMatchQuery groups the per-turn matching inputs so continuation, fork,
+// and tag-lookup helpers do not thread seven positional arguments (including
+// adjacent string fields that could be transposed).
+type sessionMatchQuery struct {
+	fingerprint [32]byte
+	effort      string
+	hasTools    bool
+	toolTag     string
+	tools       []toolDef
+	toolDigests map[string][32]byte
+	msgHashes   [][32]byte
+}
+
+// effortCompatible reports whether s can serve a turn requesting incomingEffort.
+// Switching between explicit effort levels works via session/set_config_option,
+// whereas reverting from an explicit effort back to unspecified default ("")
+// cannot be applied (setEffort("") is a no-op) and would leave agy stuck at the
+// previous thought_level.
+func (s *acpSession) effortCompatible(incomingEffort string) bool {
+	return s != nil && (incomingEffort != "" || s.effort == "")
+}
+
 // toolsCompatible reports whether incoming tools are a monotonic superset of
-// the session's previously declared tools with unchanged definitions, returning
-// only the newly added tools to inject in the delta prompt.
-func (s *acpSession) toolsCompatible(hasTools bool, tools []toolDef, incoming map[string][32]byte) ([]toolDef, bool) {
+// the session's previously declared tools with unchanged definitions (and, when
+// tools are active, a matching XML tool tag), returning only the newly added
+// tools to inject in the delta prompt.
+func (s *acpSession) toolsCompatible(hasTools bool, tag string, tools []toolDef, incoming map[string][32]byte) ([]toolDef, bool) {
 	if s == nil || s.hasTools != hasTools {
 		return nil, false
 	}
 	if !hasTools {
 		return nil, true
+	}
+	if tag != "" && s.toolTag != tag {
+		return nil, false
 	}
 	for name, oldDigest := range s.toolDigests {
 		if cur, ok := incoming[name]; !ok || cur != oldDigest {
@@ -85,33 +113,33 @@ func (s *acpSession) matchesPrefix(fp [32]byte, hashes [][32]byte, allowEqual bo
 	return slices.Equal(s.msgHashes, hashes[:len(s.msgHashes)])
 }
 
-func (s *acpSession) matchesContinuation(fp [32]byte, hasTools bool, tools []toolDef, digests map[string][32]byte, hashes [][32]byte) ([]toolDef, bool) {
-	if !s.matchesPrefix(fp, hashes, false) {
+func (s *acpSession) matchesContinuation(q sessionMatchQuery) ([]toolDef, bool) {
+	if !s.effortCompatible(q.effort) || !s.matchesPrefix(q.fingerprint, q.msgHashes, false) {
 		return nil, false
 	}
-	return s.toolsCompatible(hasTools, tools, digests)
+	return s.toolsCompatible(q.hasTools, q.toolTag, q.tools, q.toolDigests)
 }
 
 // matchesFork checks whether hashes diverged from s after a recorded assistant
 // messageId (e.g. Claude Code /rewind), returning the common prefix length,
 // the fork point messageId, and any monotonically added tools.
-func (s *acpSession) matchesFork(fp [32]byte, hasTools bool, tools []toolDef, digests map[string][32]byte, hashes [][32]byte) (prefixLen int, forkMsgID string, added []toolDef, ok bool) {
-	if s == nil || s.sessionID == "" || s.fingerprint != fp || len(s.turnMsgIDs) == 0 {
+func (s *acpSession) matchesFork(q sessionMatchQuery) (prefixLen int, forkMsgID string, added []toolDef, ok bool) {
+	if s == nil || s.sessionID == "" || s.fingerprint != q.fingerprint || len(s.turnMsgIDs) == 0 || !s.effortCompatible(q.effort) {
 		return 0, "", nil, false
 	}
-	added, compat := s.toolsCompatible(hasTools, tools, digests)
+	added, compat := s.toolsCompatible(q.hasTools, q.toolTag, q.tools, q.toolDigests)
 	if !compat {
 		return 0, "", nil, false
 	}
-	limit := min(len(s.msgHashes), len(hashes))
+	limit := min(len(s.msgHashes), len(q.msgHashes))
 	common := 0
-	for common < limit && s.msgHashes[common] == hashes[common] {
+	for common < limit && s.msgHashes[common] == q.msgHashes[common] {
 		common++
 	}
 	// Need a strict common prefix ending at a recorded assistant messageId, plus
 	// at least one trailing message in hashes. common == len(s.msgHashes) is a
 	// normal continuation rather than a fork.
-	if common == 0 || common >= len(hashes) || common == len(s.msgHashes) {
+	if common == 0 || common >= len(q.msgHashes) || common == len(s.msgHashes) {
 		return 0, "", nil, false
 	}
 	for p := common; p > 0; p-- {
@@ -138,7 +166,9 @@ func buildToolDigests(tools []toolDef) map[string][32]byte {
 type persistedSessionRecord struct {
 	SessionID       string            `json:"session_id"`
 	Fingerprint     string            `json:"fingerprint"`
+	Effort          string            `json:"effort,omitempty"`
 	HasTools        bool              `json:"has_tools,omitempty"`
+	ToolTag         string            `json:"tool_tag,omitempty"`
 	ToolDigests     map[string]string `json:"tool_digests,omitempty"`
 	MsgHashes       []string          `json:"msg_hashes"`
 	TurnMsgIDs      map[int]string    `json:"turn_msg_ids,omitempty"`
@@ -150,7 +180,9 @@ func encodeSessionRecord(s *acpSession) persistedSessionRecord {
 	rec := persistedSessionRecord{
 		SessionID:       s.sessionID,
 		Fingerprint:     hex.EncodeToString(s.fingerprint[:]),
+		Effort:          s.effort,
 		HasTools:        s.hasTools,
+		ToolTag:         s.toolTag,
 		MsgHashes:       make([]string, len(s.msgHashes)),
 		TurnMsgIDs:      s.turnMsgIDs,
 		LastTotalTokens: s.lastTotalTokens,
@@ -182,6 +214,12 @@ func decodeSessionRecord(rec persistedSessionRecord) (*acpSession, bool) {
 	if rec.SessionID == "" || len(rec.MsgHashes) == 0 {
 		return nil, false
 	}
+	// Drop legacy tool-bearing records that lack tool_tag at the load boundary:
+	// without the original XML tag baked into agy's history, resuming would leak
+	// unparsed tool XML as prose.
+	if rec.HasTools && rec.ToolTag == "" {
+		return nil, false
+	}
 	fp, ok := decodeHash32(rec.Fingerprint)
 	if !ok {
 		return nil, false
@@ -208,7 +246,9 @@ func decodeSessionRecord(rec persistedSessionRecord) (*acpSession, bool) {
 	return &acpSession{
 		sessionID:       rec.SessionID,
 		fingerprint:     fp,
+		effort:          rec.Effort,
 		hasTools:        rec.HasTools,
+		toolTag:         rec.ToolTag,
 		toolDigests:     toolDigests,
 		msgHashes:       hashes,
 		turnMsgIDs:      rec.TurnMsgIDs,
@@ -359,11 +399,48 @@ func (st *acpSessionStore) bestEntry(rankFn func(*acpSession) (int, bool)) *acpS
 	return best.clone()
 }
 
+// preferredToolTag returns the persisted XML tool tag of the best stored
+// continuation or fork candidate (continuations strictly outranking forks) so a
+// restarted Server reuses the exact tag already baked into agy's history.
+func (st *acpSessionStore) preferredToolTag(q sessionMatchQuery) string {
+	q.hasTools = true
+	q.toolTag = ""
+	st.mu.Lock()
+	defer st.mu.Unlock()
+	st.loadLocked()
+	var (
+		bestTag    string
+		bestIsCont bool
+		bestRank   int
+	)
+	for _, e := range st.entries {
+		if e.toolTag == "" {
+			continue
+		}
+		if _, ok := e.matchesContinuation(q); ok {
+			if !bestIsCont || len(e.msgHashes) > bestRank {
+				bestTag = e.toolTag
+				bestIsCont = true
+				bestRank = len(e.msgHashes)
+			}
+			continue
+		}
+		if bestIsCont {
+			continue
+		}
+		if p, _, _, ok := e.matchesFork(q); ok && (bestTag == "" || p > bestRank) {
+			bestTag = e.toolTag
+			bestRank = p
+		}
+	}
+	return bestTag
+}
+
 // claimBestContinuation atomically finds and removes the longest matching
 // session from the store so only one in-flight turn can resume and mutate it.
 // Callers re-upsert it on recorded success (or if session/resume fails with a
 // transient error before session/prompt runs).
-func (st *acpSessionStore) claimBestContinuation(fp [32]byte, hasTools bool, tools []toolDef, digests map[string][32]byte, hashes [][32]byte) (*acpSession, []toolDef) {
+func (st *acpSessionStore) claimBestContinuation(q sessionMatchQuery) (*acpSession, []toolDef) {
 	st.mu.Lock()
 	defer st.mu.Unlock()
 	st.loadLocked()
@@ -371,7 +448,7 @@ func (st *acpSessionStore) claimBestContinuation(fp [32]byte, hasTools bool, too
 	bestRank := 0
 	var bestAdded []toolDef
 	for i, e := range st.entries {
-		added, ok := e.matchesContinuation(fp, hasTools, tools, digests, hashes)
+		added, ok := e.matchesContinuation(q)
 		if !ok {
 			continue
 		}
@@ -390,15 +467,15 @@ func (st *acpSessionStore) claimBestContinuation(fp [32]byte, hasTools bool, too
 	return best.clone(), bestAdded
 }
 
-func (st *acpSessionStore) findBestFork(fp [32]byte, hasTools bool, tools []toolDef, digests map[string][32]byte, hashes [][32]byte) (*acpSession, int, string, []toolDef) {
+func (st *acpSessionStore) findBestFork(q sessionMatchQuery) (*acpSession, int, string, []toolDef) {
 	best := st.bestEntry(func(e *acpSession) (int, bool) {
-		p, _, _, ok := e.matchesFork(fp, hasTools, tools, digests, hashes)
+		p, _, _, ok := e.matchesFork(q)
 		return p, ok
 	})
 	if best == nil {
 		return nil, 0, "", nil
 	}
-	p, msgID, added, _ := best.matchesFork(fp, hasTools, tools, digests, hashes)
+	p, msgID, added, _ := best.matchesFork(q)
 	return best, p, msgID, added
 }
 
@@ -407,13 +484,13 @@ func (st *acpSessionStore) estimateCalibrated(fp [32]byte, pt preparedTurn, msgs
 		if e.lastTotalTokens <= 0 || !e.matchesPrefix(fp, pt.msgHashes, true) {
 			return 0, false
 		}
-		_, ok := e.toolsCompatible(pt.hasActiveTools, pt.tools, pt.toolDigests)
+		_, ok := e.toolsCompatible(pt.hasActiveTools, "", pt.tools, pt.toolDigests)
 		return len(e.msgHashes), ok
 	})
 	if best == nil {
 		return 0, false
 	}
-	added, _ := best.toolsCompatible(pt.hasActiveTools, pt.tools, pt.toolDigests)
+	added, _ := best.toolsCompatible(pt.hasActiveTools, "", pt.tools, pt.toolDigests)
 	est := best.lastTotalTokens
 	if len(pt.msgHashes) > len(best.msgHashes) || len(added) > 0 {
 		dp, dm := buildDeltaPrompt(msgs, len(best.msgHashes), pt.tag, added, pt.toolFooter)

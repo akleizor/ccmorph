@@ -82,7 +82,11 @@ func activeTools(tools []toolDef, choice *toolChoice) ([]toolDef, map[string]boo
 	if choice != nil && choice.Type == "tool" && choice.Name != "" {
 		for _, t := range named {
 			if t.Name == choice.Name {
-				return []toolDef{t}, map[string]bool{t.Name: true}, nil
+				// Keep the full declared tool list in pt.tools so toolDigests
+				// remain stable across single-turn forced tool_choice switches
+				// (avoiding unnecessary ACP session resets), while restricting
+				// allowed parsing strictly to the requested tool.
+				return named, map[string]bool{t.Name: true}, nil
 			}
 		}
 		return nil, nil, fmt.Errorf("tool_choice names unknown tool %q", choice.Name)
@@ -218,12 +222,23 @@ func parseToolResponse(text, tag string, allowed map[string]bool) (string, []too
 }
 
 func decodeToolCall(payload string, allowed map[string]bool) (toolCall, bool) {
-	var call toolCall
-	if err := json.Unmarshal([]byte(payload), &call); err != nil {
+	var raw struct {
+		Name      string          `json:"name"`
+		Input     json.RawMessage `json:"input"`
+		Arguments json.RawMessage `json:"arguments"`
+	}
+	if err := json.Unmarshal([]byte(payload), &raw); err != nil {
 		return toolCall{}, false
 	}
-	if call.Name == "" || !allowed[call.Name] {
+	if raw.Name == "" || !allowed[raw.Name] {
 		return toolCall{}, false
+	}
+	call := toolCall{
+		Name:  raw.Name,
+		Input: raw.Input,
+	}
+	if len(bytes.TrimSpace(call.Input)) == 0 && len(bytes.TrimSpace(raw.Arguments)) > 0 {
+		call.Input = raw.Arguments
 	}
 	trimmed := bytes.TrimSpace(call.Input)
 	switch {
@@ -425,7 +440,7 @@ func matchToolStreamHeader(s string) (name string, inputStart int, st toolHeader
 	if st != toolHeaderMatched {
 		return "", 0, st
 	}
-	if key != "input" {
+	if key != "input" && key != "arguments" {
 		return "", 0, toolHeaderMismatch
 	}
 	if st = c.expect(':'); st != toolHeaderMatched {
