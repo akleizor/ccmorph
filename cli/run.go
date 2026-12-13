@@ -1691,6 +1691,17 @@ func stableCore(libexec string) string {
 		}
 		return filepath.Join(stable, "ccmorph-core")
 	}
+	if r, err := filepath.EvalSymlinks(libexec); err == nil {
+		if m := brewCellarRE.FindStringSubmatch(r); m != nil {
+			stableCorePath := filepath.Join(filepath.Clean(m[1]+"/opt/ccmorph"+m[2]), "ccmorph-core")
+			if paths.IsFile(stableCorePath) {
+				if paths.SameFile(stableCorePath, core) {
+					return core
+				}
+				return stableCorePath
+			}
+		}
+	}
 	installed := installedCore()
 	if installed != "" && paths.SameFile(installed, core) {
 		return core // this launch runs from the install: its own path is the stable one

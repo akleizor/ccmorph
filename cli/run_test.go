@@ -89,3 +89,45 @@ func TestPluginDirsNeverInheritsTheRouterPlugin(t *testing.T) {
 		t.Fatalf("a second ccmorph run layer must not duplicate the router plugin: got %q", again)
 	}
 }
+
+func TestStableCoreResolvesHomebrewOptSymlinkWithoutHomebrewPrefix(t *testing.T) {
+	root, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Seed a stale legacy installer copy alongside a Homebrew opt->Cellar keg.
+	home := filepath.Join(root, "home")
+	legacy := filepath.Join(home, ".config", "ccmorph", "libexec", "ccmorph-core")
+	if err := os.MkdirAll(filepath.Dir(legacy), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(legacy, []byte("old"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("HOME", home)
+	t.Setenv("XDG_CONFIG_HOME", "")
+	t.Setenv("HOMEBREW_PREFIX", "")
+
+	cellarLibexec := filepath.Join(root, "brew", "Cellar", "ccmorph", "0.6.6", "libexec", "libexec")
+	if err := os.MkdirAll(cellarLibexec, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(cellarLibexec, "ccmorph-core"), []byte("new"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	optDir := filepath.Join(root, "brew", "opt")
+	if err := os.MkdirAll(optDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink("../Cellar/ccmorph/0.6.6", filepath.Join(optDir, "ccmorph")); err != nil {
+		t.Fatal(err)
+	}
+	optLibexec := filepath.Join(optDir, "ccmorph", "libexec", "libexec")
+	want := filepath.Join(optLibexec, "ccmorph-core")
+	if got := stableCore(optLibexec); got != want {
+		t.Fatalf("stableCore(opt symlink) = %q, want %q (must not fall back to legacy %q)", got, want, legacy)
+	}
+	if got := stableCore(cellarLibexec); got != want {
+		t.Fatalf("stableCore(cellar) = %q, want %q", got, want)
+	}
+}
