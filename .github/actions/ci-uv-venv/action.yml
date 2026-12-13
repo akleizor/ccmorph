@@ -1,0 +1,73 @@
+name: CI relocatable uv virtualenv cache
+description: Reuse a persistent per-lockfile relocatable uv virtualenv via same-FS hardlink/CoW clone (~1-4s).
+inputs:
+  args:
+    description: Extra flags passed to uv sync (e.g. "--extra dev" or "--all-extras --group dev")
+    required: false
+    default: ""
+  venv_path:
+    description: Target virtualenv path (workspace-relative or absolute)
+    required: false
+    default: ".venv"
+  python:
+    description: Optional UV_PYTHON version override
+    required: false
+    default: ""
+  sync_project:
+    description: Install the current project editable into the cloned venv ("true" or "false")
+    required: false
+    default: "true"
+runs:
+  using: composite
+  steps:
+    - shell: bash
+      env:
+        SYNC_ARGS: ${{ inputs.args }}
+        VENV_PATH: ${{ inputs.venv_path }}
+        PY_SPEC: ${{ inputs.python }}
+        SYNC_PROJECT: ${{ inputs.sync_project }}
+      run: |
+        set -euo pipefail
+        [ -z "$PY_SPEC" ] || export UV_PYTHON="$PY_SPEC"
+        export UV_LINK_MODE=hardlink
+        repo="$(basename "$GITHUB_REPOSITORY")"
+        hash_cmd="sha256sum"
+        command -v sha256sum >/dev/null 2>&1 || hash_cmd="shasum -a 256"
+        key="$(
+          {
+            [ -f pyproject.toml ] && cat pyproject.toml
+            [ -f uv.lock ] && cat uv.lock
+            [ -f .python-version ] && cat .python-version
+            printf '\n%s|%s|%s|%s\n' "$(uname -sm)" "${UV_PYTHON:-}" "$SYNC_ARGS" "$(uv --version)"
+          } | $hash_cmd | awk '{print $1}'
+        )"
+        root="$HOME/.cache/${repo}-venv-v2"
+        cached="$root/$key"
+        mkdir -p "$root/.runs"
+        find "$root/.runs" -mindepth 1 -maxdepth 1 -mmin +60 -exec rm -rf {} + 2>/dev/null || true
+        find "$root" -mindepth 1 -maxdepth 1 ! -name '.runs' ! -name "$key" -mtime +14 -exec rm -rf {} + 2>/dev/null || true
+        if [ ! -f "$cached/.deps-ready" ]; then
+          tmp="$root/.tmp-${key}-$$"
+          rm -rf "$tmp"
+          uv venv --relocatable "$tmp"
+          # shellcheck disable=SC2086
+          UV_PROJECT_ENVIRONMENT="$tmp" uv sync --locked --no-install-project $SYNC_ARGS
+          touch "$tmp/.deps-ready"
+          if ! mv "$tmp" "$cached" 2>/dev/null; then
+            rm -rf "$tmp"
+          fi
+        fi
+        job_venv="$root/.runs/${GITHUB_RUN_ID:-0}-${GITHUB_JOB:-job}-$$"
+        rm -rf "$job_venv" "$VENV_PATH"
+        mkdir -p "$(dirname "$VENV_PATH")"
+        if [ "$(uname -s)" = "Darwin" ]; then
+          cp -cR "$cached" "$job_venv" 2>/dev/null || cp -a "$cached" "$job_venv"
+        else
+          cp -al "$cached" "$job_venv"
+        fi
+        ln -sfn "$job_venv" "$VENV_PATH"
+        if [ "$SYNC_PROJECT" = "true" ]; then
+          # shellcheck disable=SC2086
+          UV_PROJECT_ENVIRONMENT="$VENV_PATH" uv sync --locked $SYNC_ARGS
+        fi
+        echo "$(cd "$VENV_PATH" && pwd -P)/bin" >> "$GITHUB_PATH"

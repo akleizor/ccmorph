@@ -1,0 +1,25 @@
+name: CI green merge-tree stamp
+description: Publish the same-repo green merge-tree stamp artifact so push runs for an already-tested tree skip in 1 hop.
+inputs:
+  tree_sha:
+    description: Git tree SHA of HEAD^{tree}
+    required: true
+runs:
+  using: composite
+  steps:
+    - name: stamp green merge tree
+      if: inputs.tree_sha != '' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.id == github.event.repository.id)
+      shell: bash
+      env:
+        TREE_SHA: ${{ inputs.tree_sha }}
+      run: printf '%s\n' "$TREE_SHA" > "$RUNNER_TEMP/green-tree.txt"
+    - name: publish green merge tree stamp
+      if: inputs.tree_sha != '' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.id == github.event.repository.id)
+      continue-on-error: true
+      uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+      with:
+        name: ci-green-tree-${{ inputs.tree_sha }}
+        path: ${{ runner.temp }}/green-tree.txt
+        if-no-files-found: error
+        retention-days: 2
+        compression-level: 0

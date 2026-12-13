@@ -31,6 +31,7 @@ jobs:
     outputs:
       skip: ${{ steps.dedupe.outputs.skip || 'false' }}
       tree_sha: ${{ steps.dedupe.outputs.tree_sha || '' }}
+      inline_done: ${{ steps.inline.outputs.done || 'false' }}
       run_go: ${{ steps.scope.outputs.run_go || 'true' }}
       run_shell: ${{ steps.scope.outputs.run_shell || 'true' }}
       run_python: ${{ steps.scope.outputs.run_python || 'true' }}
@@ -139,6 +140,14 @@ jobs:
             echo "release artifact carries live state"; exit 1
           fi
           python3 -m pytest tests/repo_layout_test.py tests/ci_workflow_test.py -q 2>/dev/null || true
+      - name: publish green merge tree stamp (1-hop inline)
+        if: success() && steps.dedupe.outputs.skip != 'true' && steps.scope.outputs.run_go == 'false' && steps.scope.outputs.run_shell == 'false' && steps.scope.outputs.run_python == 'false' && steps.scope.outputs.run_install == 'false'
+        uses: ./.github/actions/ci-stamp
+        with:
+          tree_sha: ${{ steps.dedupe.outputs.tree_sha }}
+      - id: inline
+        if: success() && (steps.dedupe.outputs.skip == 'true' || (steps.scope.outputs.run_go == 'false' && steps.scope.outputs.run_shell == 'false' && steps.scope.outputs.run_python == 'false' && steps.scope.outputs.run_install == 'false'))
+        run: echo "done=true" >> "$GITHUB_OUTPUT"
 
   build-core-linux:
     name: build-core (ubuntu-24.04)
@@ -698,7 +707,7 @@ jobs:
 
   ci-gate:
     needs: [plan, build-core-linux, build-core-macos, test, test-go-macos, test-shell-linux, test-shell-macos, test-python-linux, test-python-macos, python-floor, install-check]
-    if: always()
+    if: always() && needs.plan.outputs.inline_done != 'true'
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     env:
