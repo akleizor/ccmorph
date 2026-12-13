@@ -199,7 +199,7 @@ func TestChooseOnAFreeProfileFollowsTheKindBeforeListPrice(t *testing.T) {
 	}
 }
 
-func TestOptionsDropReservedProfilesAndKeepTopTierToTheKindsTwoFamilies(t *testing.T) {
+func TestOptionsDropReservedProfilesAndKeepUnrankedFamiliesOnTopTier(t *testing.T) {
 	labels := func(_, m string) (Label, bool) { return HeuristicLabel(m), true }
 	ps := []Profile{
 		{Name: "main", Class: "subscription", Models: []string{"opus"}, Reserved: true, Enabled: true},
@@ -210,18 +210,26 @@ func TestOptionsDropReservedProfilesAndKeepTopTierToTheKindsTwoFamilies(t *testi
 	if err != nil {
 		t.Fatal(err)
 	}
+	ranks := map[string]int{}
 	var got []string
 	for _, o := range opts {
 		got = append(got, o.Model)
+		ranks[o.Model] = o.Rank
 	}
-	if strings.Join(got, ",") != "claude-opus-5,gpt-6-sol" {
+	if strings.Join(got, ",") != "claude-opus-5,gemini-3-pro,gpt-6-sol" {
 		t.Fatalf("options %v; dropped %v", got, dropped)
 	}
+	if ranks["claude-opus-5"] != 1 || ranks["gpt-6-sol"] != 2 || ranks["gemini-3-pro"] != 3 {
+		t.Fatalf("ranks = %v, want claude=1 gpt=2 gemini=3", ranks)
+	}
 	joined := strings.Join(dropped, "\n")
-	for _, want := range []string{"main: reserved", "gw/claude-opus-4: older served model", "gw/gemini-3-pro: outside the kind's top two families"} {
+	for _, want := range []string{"main: reserved", "gw/claude-opus-4: older served model"} {
 		if !strings.Contains(joined, want) {
 			t.Fatalf("dropped %q missing from:\n%s", want, joined)
 		}
+	}
+	if strings.Contains(joined, "outside the kind's top two families") {
+		t.Fatalf("hard top-two family filter still active:\n%s", joined)
 	}
 	if _, _, err := Options(Task{Kind: "nonsense", Tier: "mid"}, ps, labels, kinds, 0, Pin{}); err == nil {
 		t.Fatal("an unknown kind is refused")
@@ -738,5 +746,31 @@ func TestOptionsDedupeByModelLineAndMatchBakedEffortVariant(t *testing.T) {
 	}
 	if len(imgOpts) != 1 || imgOpts[0].Model != "gpt-image-2.6" {
 		t.Fatalf("image_gen/top dropped image model: opts=%+v", imgOpts)
+	}
+	// Explicit Label.ImageGen keeps the model regardless of kinds["image_gen"],
+	// while an unlabelled name-matched model still respects image_gen opt-out.
+	customLabels := func(_, m string) (Label, bool) {
+		l := HeuristicLabel(m)
+		if m == "gemini-imagen-4" {
+			l.ImageGen = true
+		}
+		return l, true
+	}
+	psCap := []Profile{{Name: "gw", Class: "free", Enabled: true, Models: []string{"gemini-imagen-4", "gpt-image-2.6"}}}
+	capOpts, _, err := Options(Task{Kind: "image_gen", Tier: "top"}, psCap, customLabels, map[string][]string{}, 0, Pin{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(capOpts) != 1 || capOpts[0].Model != "gemini-imagen-4" {
+		t.Fatalf("explicit Label.ImageGen blocked by empty kinds: opts=%+v", capOpts)
+	}
+	// Kind "x" no longer hardcodes grok when kinds["x"] is unconfigured.
+	psX := []Profile{{Name: "gw", Class: "free", Enabled: true, Models: []string{"grok-4"}}}
+	xOpts, _, err := Options(Task{Kind: "x", Tier: "mid"}, psX, labels, map[string][]string{}, 0, Pin{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(xOpts) != 0 {
+		t.Fatalf("empty kinds[\"x\"] still hardcoded grok: opts=%+v", xOpts)
 	}
 }

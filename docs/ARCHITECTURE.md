@@ -2290,16 +2290,16 @@ One route, in order:
      `R >= 1` (spreading work across expiring subscriptions ahead of
      non-expiring free gateways), family rank, warm cache, exact cost, list
      price, smallest sufficient ceiling fit, then baked effort match.
-   Top tier keeps the kind's first two families; `only` limits a tier to named
-   models with no fallback.
+   `kinds` supplies a soft Day-0 family-rank prior without hard-dropping
+   unranked families at top tier; `only` limits a tier to named models with no
+   fallback.
 
 A refused subscription quota waits until the spent covering window resets (auth
 refusals back off 15 minutes); any other failure backs off that one model for
 15 minutes. `dispatch` retries once at the same tier. `ccmorph router report`
 checks real traffic by pool: reserved profiles take no calls, enabled
 subscriptions with available runway (`R >= 1` or unread) are not starved when
-traffic ran, top-tier routes stay in rank-1/2 families, and at most a fifth of
-routes fail. Settled ledger rows drop their `brief`; background maintenance
+traffic ran, and at most a fifth of routes fail. Settled ledger rows drop their `brief`; background maintenance
 prunes rows past 8 weeks, orphaned temp files, and expired backoff files.
 
 ## 7. Known gaps
