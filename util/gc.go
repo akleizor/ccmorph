@@ -43,6 +43,12 @@ import (
 // bound runningAdapter's table read has (GH-467).
 const gcScanLimit = time.Second
 
+// gcProcessScan answers the one scan the overlay and bridge sweep makes.
+// Production runs psOutput; a test about the sweep's file handling answers
+// the scan itself, so a ps slower than gcScanLimit under a loaded CI host
+// cannot keep a candidate the test is not about (#1414).
+var gcProcessScan = psOutput
+
 func GCStale(state, profiles, tmp string) {
 	now := time.Now()
 	old := func(p string, age time.Duration) bool {
@@ -213,7 +219,7 @@ func GCStale(state, profiles, tmp string) {
 			// live session's overlay and bridge dir reaped on an edge-case
 			// scan costs the session.
 			ctx, cancel := context.WithTimeout(context.Background(), gcScanLimit)
-			raw, graced, err := psOutput(ctx, nil, "-axo", "command")
+			raw, graced, err := gcProcessScan(ctx, nil, "-axo", "command")
 			unknown = ctx.Err() != nil || graced
 			cancel()
 			if unknown {

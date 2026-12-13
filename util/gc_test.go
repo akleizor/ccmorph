@@ -1,6 +1,7 @@
 package util
 
 import (
+	"context"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -225,6 +226,13 @@ func TestGCReapsAStaleSessionEndRecord(t *testing.T) {
 // ignored errors enumerated nothing, and the credential-carrying overlays the
 // comment says go after 12h were kept indefinitely.
 func TestGCStaleSweepsUnderABracketedRoot(t *testing.T) {
+	// This test is about the bracketed roots reaching the globs, not ps: the
+	// sweep's one process scan is answered here, in-process, so a ps that
+	// outlasts gcScanLimit on a loaded host cannot keep the stale overlay for
+	// a reason the test does not witness (#1414).
+	orig := gcProcessScan
+	gcProcessScan = func(context.Context, []string, ...string) ([]byte, bool, error) { return nil, false, nil }
+	t.Cleanup(func() { gcProcessScan = orig })
 	root := t.TempDir()
 	state := filepath.Join(root, "state[6")
 	profiles := filepath.Join(root, "profiles[6")
