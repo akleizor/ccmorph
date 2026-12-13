@@ -302,7 +302,6 @@ share/claude-plugin/commands/hop.md
 share/claude-plugin/commands/profile.md
 share/claude-plugin/hooks/hooks.json
 share/claude-plugin-router/.claude-plugin/plugin.json
-share/claude-plugin-router/.mcp.json
 share/claude-plugin-router/hooks/hooks.json
 share/claude-plugin-router/skills/router/SKILL.md
 share/zsh/site-functions/_ccmorph"
@@ -1422,8 +1421,9 @@ if [ "$REPLY" != "$CONFIG_REAL/libexec/ccmorph-core" ]; then
 fi
 chmod +x "$CONFIG_DIR/libexec/ccmorph-core"
 # The command now finds its install by following its own link, so the record
-# an older release kept beside it (#834) is dead wiring.
-rm -f "$BIN_DIR/.ccmorph-libdir"
+# an older release kept beside it (#834) is dead wiring. Also remove the
+# retired router plugin .mcp.json so Claude Code uses native Agent routing.
+rm -f "$BIN_DIR/.ccmorph-libdir" "$CONFIG_DIR/share/claude-plugin-router/.mcp.json"
 # Move profile homes through the same guarded owner used by normal launches.
 # The SOURCE tree's lib, for the reason the migrate below states: same bytes,
 # but macOS validates a freshly copied binary's signature on its first exec,

@@ -264,3 +264,35 @@ func TestDispatchRefusesASecondSeparatorAndAPrintBundle(t *testing.T) {
 		}
 	}
 }
+
+func TestDispatchIsolatesMCPByDefault(t *testing.T) {
+	hookEnv(t, true)
+	dir := t.TempDir()
+	fakeWorker(t, `printf '%s\n' "$@" > `+dir+`/argv; echo ok`)
+
+	run := func(args ...string) string {
+		t.Helper()
+		var out, errOut bytes.Buffer
+		if code := Main(append([]string{"dispatch", "--kind", "code", "--tier", "small"}, args...), strings.NewReader(""), &out, &errOut); code != 0 {
+			t.Fatalf("dispatch %v exit %d: %s", args, code, errOut.String())
+		}
+		b, err := os.ReadFile(filepath.Join(dir, "argv"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		return string(b)
+	}
+
+	// Default dispatch passes --strict-mcp-config once so headless workers skip global MCP servers.
+	if got := run("brief"); strings.Count(got, "--strict-mcp-config\n") != 1 {
+		t.Fatalf("default dispatch missing --strict-mcp-config: %q", got)
+	}
+	// Passing --mcp-config after -- keeps --strict-mcp-config so only the caller's config loads.
+	if got := run("brief", "--", "--mcp-config", "only.json"); strings.Count(got, "--strict-mcp-config\n") != 1 || !strings.Contains(got, "--mcp-config\nonly.json\n") {
+		t.Fatalf("custom --mcp-config argv unexpected: %q", got)
+	}
+	// Caller already passing --strict-mcp-config does not duplicate the flag.
+	if got := run("brief", "--", "--strict-mcp-config"); strings.Count(got, "--strict-mcp-config\n") != 1 {
+		t.Fatalf("duplicate --strict-mcp-config: %q", got)
+	}
+}

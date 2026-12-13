@@ -402,6 +402,9 @@ type workerRun struct {
 // and the caller gets the final answer alone, as plain -p prints it.
 func runWorker(ctx context.Context, pick *Option, prompt, cwd, job string, deadline time.Time, claudeArgs []string) workerRun {
 	argv := []string{"run", pick.Profile, "--model", pick.Model, "--", "--effort", pick.Effort}
+	if !slices.Contains(claudeArgs, "--strict-mcp-config") {
+		argv = append(argv, "--strict-mcp-config")
+	}
 	stream := !slices.ContainsFunc(claudeArgs, func(a string) bool { return a == "--output-format" || strings.HasPrefix(a, "--output-format=") })
 	if stream {
 		argv = append(argv, "--output-format", "stream-json", "--verbose")

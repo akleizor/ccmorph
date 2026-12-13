@@ -832,8 +832,7 @@ func yesNo(b bool) string {
 }
 
 // pluginDirs is the session's plugin path: ccmorph's own plugin, and the
-// router's hooks and delegate tool only while it is on and never in its own
-// workers. A worker inherits the parent session's value, which names the
+// router's Agent hooks only while it is on and never in its own workers. A worker inherits the parent session's value, which names the
 // router plugin there, so the inherited entries are filtered first: the guard
 // below owns that entry alone.
 func pluginDirs(libDir string) string {
