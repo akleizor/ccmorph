@@ -1494,6 +1494,52 @@ class AdapterTest(unittest.TestCase):
                                          "--inbound-token-file", str(f))
         self.assertEqual(line, f"PORT={p}")
 
+    def test_only_no_route_selection_failure_skips_the_second_address_fixture(self):
+        # The review of the skip above: a route-selection OSError proves
+        # "no second address" only when it means no route (ENETUNREACH,
+        # EHOSTUNREACH); descriptor exhaustion or a permission refusal is a
+        # different fault and must reach the endpoint assertions as a failure,
+        # not disappear into a skip. This drives the real fixture with
+        # socket(2) stubbed per errno, so the guard -- not a paraphrase --
+        # answers each case on any machine, sandboxed or not.
+        class FakeFinder:
+            def __init__(self, err):
+                self.err = err
+
+            def connect(self, addr):
+                raise OSError(self.err, "route selection refused")
+
+            def getsockname(self):
+                raise AssertionError("connect never succeeded")
+
+            def close(self):
+                pass
+
+        for err, skip in ((errno.ENETUNREACH, True), (errno.EHOSTUNREACH, True),
+                          (errno.EMFILE, False), (errno.EPERM, False),
+                          (errno.EACCES, False)):
+            real = socket.socket
+
+            def fake(fam, typ, *a, **k):
+                if (fam, typ) == (socket.AF_INET, socket.SOCK_DGRAM):
+                    return FakeFinder(err)
+                return real(fam, typ, *a, **k)
+
+            with mock.patch.object(socket, "socket", fake):
+                try:
+                    self.test_a_listener_on_another_address_does_not_block_the_endpoint()
+                    outcome = "ran"
+                except unittest.SkipTest:
+                    outcome = "skip"
+                except OSError as e:
+                    outcome = f"fail({e.errno})"
+            where = errno.errorcode.get(err, err)
+            if skip:
+                self.assertEqual(outcome, "skip", f"{where} must skip: no route")
+            else:
+                self.assertEqual(outcome, f"fail({err})",
+                                 f"{where} must fail the test, not skip it")
+
     def _install_no_list_gateway(self):
         """A stand-in gateway that answers messages but 404s /v1/models (#357).
         Returns the handler class, whose `hits` counts the listing requests."""
