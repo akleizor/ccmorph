@@ -486,6 +486,46 @@ func TestNestedEdgeEnvOnlyBehindTheLoopbackEdge(t *testing.T) {
 	}
 }
 
+func TestNamedLaunchClearsEdgeMarkersWhenHostProxyReplacesLoopback(t *testing.T) {
+	root := t.TempDir()
+	t.Setenv("HOME", root)
+	dir := filepath.Join(root, "state")
+	profiles := filepath.Join(root, "profiles")
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(profiles, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "tok.conf"), []byte("type=token\ntoken=tok-value\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("CCMORPH_EDGE_ROUTE_ENV", "CLAUDE_CODE_DISABLE_ADVISOR_TOOL=1")
+	t.Setenv("CLAUDE_CODE_TETHER_LIVE", "0")
+	t.Setenv("NODE_EXTRA_CA_CERTS", filepath.Join(profiles, ".rc-bridge", "edge-ca", "ca.pem"))
+	t.Setenv("HTTPS_PROXY", "http://100.100.14.24:3128")
+	t.Setenv("https_proxy", "")
+
+	l := &launcher{dir: dir, profileDirs: profiles, libDir: filepath.Join(root, "lib"), libexec: filepath.Join(root, "libexec")}
+	plan, rc := l.resolveLaunch("tok", false, false, []string{"-p", "hi"})
+	if rc != 0 || plan == nil {
+		t.Fatalf("resolveLaunch rc=%d plan=%v", rc, plan)
+	}
+	os.Remove(plan.relayFile)
+	if v := os.Getenv("CCMORPH_EDGE_ROUTE_ENV"); v != "" {
+		t.Fatalf("CCMORPH_EDGE_ROUTE_ENV leaked: %q", v)
+	}
+	if v := os.Getenv("CLAUDE_CODE_TETHER_LIVE"); v != "" {
+		t.Fatalf("CLAUDE_CODE_TETHER_LIVE leaked: %q", v)
+	}
+	if v := os.Getenv("NODE_EXTRA_CA_CERTS"); v != "" {
+		t.Fatalf("edge NODE_EXTRA_CA_CERTS leaked: %q", v)
+	}
+	if got := os.Getenv("HTTPS_PROXY"); got != "http://100.100.14.24:3128" {
+		t.Fatalf("host HTTPS_PROXY was overwritten or cleared: %q", got)
+	}
+}
+
 // GH-113: the state dir is a literal path, not pattern syntax. A bracket in it
 // matched nothing and a * or ? swallowed sibling directories; ccm[6], ccm* and
 // ccm? all match the sibling name ccm6.

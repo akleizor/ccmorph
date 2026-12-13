@@ -453,6 +453,16 @@ func (l *launcher) resolveLaunch(name string, interactive, native bool, argv []s
 			for _, k := range edgeEnv {
 				os.Unsetenv(k)
 			}
+		} else if os.Getenv("CCMORPH_EDGE_ROUTE_ENV") != "" {
+			// local.sh or the caller may already have replaced the edge's loopback
+			// HTTPS_PROXY with a host proxy, leaving inEdge() false while the edge's
+			// own markers remain set. Clear those markers while keeping the host proxy:
+			// leaving CCMORPH_EDGE_ROUTE_ENV set suppresses usage-row for this profile.
+			os.Unsetenv("CCMORPH_EDGE_ROUTE_ENV")
+			os.Unsetenv("CLAUDE_CODE_TETHER_LIVE")
+			if strings.Contains(os.Getenv("NODE_EXTRA_CA_CERTS"), ".rc-bridge") {
+				os.Unsetenv("NODE_EXTRA_CA_CERTS")
+			}
 		}
 		penv, ok := l.profileEnvironment(name, func(line string) { fmt.Fprintln(os.Stderr, line) })
 		if !ok {
