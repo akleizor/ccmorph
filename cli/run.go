@@ -307,6 +307,11 @@ func (l *launcher) resolveLaunch(name string, interactive, native bool, argv []s
 	// walk (#334) tells both from a flag-shaped option value.
 	opensSession := !subcommand && !opensNoSession(args, table)
 
+	if l.ticket != nil && (!opensSession || !needsAdapter || router.Enabled() || os.Getenv("CCMORPH_EDGE_ROUTE_ENV") != "") {
+		l.err("a guarded launch requires a shim-fronted gateway session without the agent router or Remote Control edge routing; select that route or relaunch without the budget knobs")
+		return nil, 1
+	}
+
 	// A gateway launch asks its endpoint first, bounded the way doctor is, so
 	// nothing after it can wait on a gateway in silence (#260). Silence ends
 	// the launch here; a cause named at once lets it go on as it always has.
@@ -422,10 +427,15 @@ func (l *launcher) resolveLaunch(name string, interactive, native bool, argv []s
 	}
 	fail := func() (*launchPlan, int) { os.Remove(relayFile); return nil, 1 }
 
+	plugins := pluginDirs(l.libDir)
+	if l.ticket != nil {
+		relayID = ""
+		plugins = sessionPluginDirs(l.libDir, false)
+	}
 	common := []string{
 		"CCMORPH_RELAY_ID=" + relayID,
 		"CCMORPH_LIB_DIR=" + l.libDir,
-		"CLAUDE_CODE_PLUGIN_DIRS=" + pluginDirs(l.libDir),
+		"CLAUDE_CODE_PLUGIN_DIRS=" + plugins,
 	}
 	plan := &launchPlan{
 		name: name, native: native, args: args, arity: table,
@@ -567,7 +577,7 @@ func (l *launcher) runLaunch(p *launchPlan) (*relayNext, int) {
 		if opensSession {
 			if listing, ok := l.listing(base, key); ok {
 				l.noteUnservedMappings(name, listing)
-				if unsized, ok := try(l, "listing-has-unsized", func() bool { return util.ListingHasUnsized(l.conf(name), listing) }); !ok || unsized {
+				if unsized, ok := try(l, "listing-has-unsized", func() bool { return l.ticket == nil && util.ListingHasUnsized(l.conf(name), listing) }); l.ticket == nil && (!ok || unsized) {
 					l.logInit()
 					// The sizing save waits on the profile lock, which a person at
 					// `ccmorph rm`'s confirm can hold for as long as they think:
@@ -650,7 +660,7 @@ func (l *launcher) runLaunch(p *launchPlan) (*relayNext, int) {
 				setLayers = append(setLayers, k)
 			}
 		}
-		if opensSession {
+		if opensSession && l.ticket == nil {
 			penv = l.agentProxyEnv(name, penv)
 		}
 		env := append(append(penv, "CCMORPH_SET_ENV="+strings.Join(setLayers, " ")), common...)
@@ -813,9 +823,13 @@ func yesNo(b bool) string {
 // router plugin there, so the inherited entries are filtered first: the guard
 // below owns that entry alone.
 func pluginDirs(libDir string) string {
+	return sessionPluginDirs(libDir, os.Getenv(router.WorkerEnv) != "1" && router.Enabled())
+}
+
+func sessionPluginDirs(libDir string, withRouter bool) string {
 	share := filepath.Join(filepath.Dir(libDir), "share")
 	dirs := prefixed(withoutOwn(os.Getenv("CLAUDE_CODE_PLUGIN_DIRS"), share)) + filepath.Join(share, "claude-plugin")
-	if os.Getenv(router.WorkerEnv) != "1" && router.Enabled() {
+	if withRouter {
 		dirs += ":" + filepath.Join(share, "claude-plugin-router")
 	}
 	return dirs
@@ -1367,7 +1381,9 @@ func (l *launcher) profileEnvironment(name string, notice func(string)) ([]strin
 	if !l.setupDir(name, typ, liveRefuse) {
 		return nil, false
 	}
-	l.prelaunch(name)
+	if l.ticket == nil {
+		l.prelaunch(name)
+	}
 	return env, true
 }
 
@@ -1729,7 +1745,15 @@ func (l *launcher) nestedEdgeEnv(keys ...string) []string {
 // providerStartRefusal is why a profile's bridge cannot start at all, in the
 // words its own launch would say; "" when the prerequisites are there. hop asks
 // before it ends the session it runs in (#286).
-func (l *launcher) providerStartRefusal(name string) string { return bridgeRefusal(l.dir, name) }
+func (l *launcher) providerStartRefusal(name string) string {
+	if l.ticket != nil {
+		// The bridge is shared by every session of the profile and is not
+		// guarded by this launch's knobs; joining it would silently drop the
+		// opt-in, so a guarded launch refuses instead (#1285).
+		return "a guarded launch (CCMORPH_REMAINING_BUDGET_MICRO_USD) cannot run on a shared provider bridge: the bridge is not guarded; start this session without the budget knobs"
+	}
+	return bridgeRefusal(l.dir, name)
+}
 
 func bridgeRefusal(dir, name string) string {
 	// An agy route is served by the core's own adapter and keeps its sign-in
@@ -1981,6 +2005,19 @@ func (l *launcher) adapterStart(name, model string) bool {
 		l.err("profile '" + name + "' needs an adapter but " + bin + " is not executable")
 		return false
 	}
+	if l.ticket != nil {
+		// A guarded launch (issue #1285) gets its own adapter, tailed to this
+		// process and registered nowhere: a shared listener serves its profile
+		// without a guard, and two guarded launches of one profile cannot
+		// share one allowance or one listener. The knobs travel to it in the
+		// inherited environment, where its shim parses them.
+		pid, port, stop, ok := util.GuardedAdapter(bin, name, model, l.logOrNull(), l.ticket, os.Stderr)
+		if !ok {
+			return false
+		}
+		l.adapterPID, l.adapterPort, l.adapterProfile, l.guardedAdapterStop = pid, port, name, stop
+		return true
+	}
 	// The adapter is shared by every session of this profile and model: joined
 	// when one runs, started when none does, and held until adapterStop.
 	sa, ok := util.AcquireAdapter(bin, filepath.Join(l.dir, "auth"), name, model, l.conf(name), os.Stderr)
@@ -2014,6 +2051,10 @@ func (l *launcher) adapterStart(name, model string) bool {
 // is never signalled here while another session holds it: the last session out
 // stops it, and one whose holders all died ends by itself.
 func (l *launcher) adapterStop() {
+	if l.guardedAdapterStop != nil {
+		l.guardedAdapterStop()
+		l.guardedAdapterStop = nil
+	}
 	l.sharedAdapter.Release()
 	l.sharedAdapter = nil
 	l.adapterPID, l.adapterProfile, l.adapterPort = 0, "", ""

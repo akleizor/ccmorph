@@ -255,6 +255,7 @@ type routeSpec struct {
 	AdapterArgs []string           `json:"adapter_args"`
 	Profile     string             `json:"profile"`
 	Config      string             `json:"config"`
+	Guarded     bool               `json:"guarded"`
 	Port        any                `json:"port"`
 	Identity    string             `json:"identity"`
 	Models      []string           `json:"models"`
@@ -271,6 +272,7 @@ type routeSpec struct {
 // incompatible forwarding.
 type ModelRoutes struct {
 	command   []string
+	guarded   bool
 	adapter   string
 	known     map[string]bool
 	modelMap  map[string]*string
@@ -304,7 +306,7 @@ func newModelRoutes(raw string, client *http.Client) (*ModelRoutes, error) {
 		return nil, fmt.Errorf("CCMORPH_MODEL_ROUTE: timeout missing")
 	}
 	r := &ModelRoutes{
-		known: map[string]bool{}, modelMap: spec.ModelMap, keySHA256: spec.Key,
+		guarded: spec.Guarded, known: map[string]bool{}, modelMap: spec.ModelMap, keySHA256: spec.Key,
 		timeout:   time.Duration((seconds + 5) * float64(time.Second)),
 		catalogue: newCatalogue(spec.Upstream, spec.ModelsURL, client),
 		lock:      make(chan struct{}, 1),
@@ -392,6 +394,9 @@ func (r *ModelRoutes) ensure(d *doc, key string, requested *string, path string)
 	r.knownMu.Unlock()
 	if known {
 		return ""
+	}
+	if r.guarded {
+		return fmt.Sprintf("Model %s was not prepared for this guarded launch; reconcile the remaining allowance and resume with the model selected.", pyRepr(model))
 	}
 	select {
 	case r.lock <- struct{}{}:

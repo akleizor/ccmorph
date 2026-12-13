@@ -87,7 +87,12 @@ if [[ -z "${CCMORPH_INSTALL_SHARD:-}" ]] && (( ${CCMORPH_INSTALL_JOBS:-$_jobs_de
     _load[$_best]=$(( ${_load[$_best]:-0} + _unit_cost[$_u] ))
     _deal[$_best]="${_deal[$_best]:-}$_u "
   done
-  _run=$(mktemp -d /tmp/ccmorph-install-shard.XXXXXX)
+  _tmp_root="${TMPDIR:-/tmp}"
+  while [[ "$_tmp_root" == */ && "$_tmp_root" != / ]]; do _tmp_root="${_tmp_root%/}"; done
+  _run=$(mktemp -d "${_tmp_root}/ccmorph-install-shard.XXXXXX") || {
+    print -u2 -- "FAIL: cannot create install shard scratch under ${_tmp_root}"
+    exit 1
+  }
   trap 'rm -rf "$_run"' EXIT
   for (( _s = 0; _s < _jobs; _s++ )); do
     CCMORPH_INSTALL_SHARD="$_s" CCMORPH_INSTALL_RUN_DIR="$_run" \
@@ -115,7 +120,12 @@ if [[ -z "${CCMORPH_INSTALL_SHARD:-}" ]] && (( ${CCMORPH_INSTALL_JOBS:-$_jobs_de
 fi
 typeset -ga _mine=(${=CCMORPH_INSTALL_UNITS:-})
 
-TMP=$(mktemp -d /tmp/ccmorph-install-test.XXXXXX)
+_tmp_root="${TMPDIR:-/tmp}"
+while [[ "$_tmp_root" == */ && "$_tmp_root" != / ]]; do _tmp_root="${_tmp_root%/}"; done
+TMP=$(mktemp -d "${_tmp_root}/ccmorph-install-test.XXXXXX") || {
+  print -u2 -- "FAIL: cannot create install case scratch under ${_tmp_root}"
+  exit 1
+}
 trap 'rm -rf "$TMP"' EXIT
 
 passed=0; failed=0

@@ -5,6 +5,7 @@ import (
 	"io"
 	"os"
 	"os/exec"
+	"strconv"
 	"strings"
 	"syscall"
 	"time"
@@ -61,6 +62,27 @@ func adapterStart(args []string, _ io.Reader, out, errw io.Writer) int {
 	return spawnAdapter(core, profile, model, []string{"--parent-pid", parent}, false, logPath, out, errw)
 }
 
+// GuardedAdapter uses the usual readiness protocol but sends a validated pair
+// only to a private adapter. The stop handle belongs to that exact child.
+func GuardedAdapter(core, profile, model, logPath string, budget *TicketBudget, errw io.Writer) (pid int, port string, stop func(), ok bool) {
+	var out strings.Builder
+	var child *os.Process
+	code := spawnAdapterProcess(core, profile, model, []string{"--parent-pid", strconv.Itoa(os.Getpid())},
+		false, logPath, &out, errw, budget, &child)
+	if code != 0 {
+		return 0, "", nil, false
+	}
+	_, ready, _ := strings.Cut(out.String(), "\n")
+	value := strings.TrimSpace(strings.TrimPrefix(ready, "PORT="))
+	portNumber, err := strconv.Atoi(value)
+	if !strings.HasPrefix(ready, "PORT=") || err != nil || portNumber < 1 || portNumber > 65535 {
+		_ = child.Signal(syscall.SIGTERM)
+		fmt.Fprintln(errw, "ccmorph: a guarded launch needs a private shim listener; choose a supported gateway or relaunch without the budget knobs")
+		return 0, "", nil, false
+	}
+	return child.Pid, value, func() { _ = child.Signal(syscall.SIGTERM) }, true
+}
+
 // spawnAdapter starts `<core> adapter <profile> --auto [--model m] <lifetime>`
 // and waits for its first readiness line, as adapterStart's doc says. lifetime
 // is what ends the adapter: --parent-pid <launcher> for a private one, --shared
@@ -68,6 +90,11 @@ func adapterStart(args []string, _ io.Reader, out, errw io.Writer) int {
 // of its own, so a Ctrl-C or a hang-up on the terminal of the launch that
 // happened to start it never reaches the sessions that joined it.
 func spawnAdapter(core, profile, model string, lifetime []string, detach bool, logPath string, out, errw io.Writer) int {
+	return spawnAdapterProcess(core, profile, model, lifetime, detach, logPath, out, errw, nil, nil)
+}
+
+func spawnAdapterProcess(core, profile, model string, lifetime []string, detach bool, logPath string, out, errw io.Writer,
+	budget *TicketBudget, process **os.Process) int {
 	// The bare id is the one the adapter is asked for and the one the
 	// progress line names: a trailing [1m] is ccmorph's own context-window
 	// marker, an internal that a person saw in "Starting adapter for
@@ -82,6 +109,9 @@ func spawnAdapter(core, profile, model string, lifetime []string, detach bool, l
 	if err != nil {
 		logf, _ = os.OpenFile(os.DevNull, os.O_WRONLY, 0)
 	}
+	if logf == nil {
+		return 1
+	}
 	defer logf.Close()
 	ready, err := os.CreateTemp(os.Getenv("TMPDIR"), "ccmorph-adapter-ready.")
 	if err != nil {
@@ -90,6 +120,10 @@ func spawnAdapter(core, profile, model string, lifetime []string, detach bool, l
 	defer os.Remove(ready.Name())
 	defer ready.Close()
 	cmd := exec.Command(core, argv...)
+	if budget != nil {
+		cmd.Env = append(WithoutTicketBudget(os.Environ()), RemainingBudgetEnv+"="+strconv.FormatInt(budget.Remaining, 10),
+			MaxAttemptBudgetEnv+"="+strconv.FormatInt(budget.MaxAttempt, 10))
+	}
 	devnull, _ := os.Open(os.DevNull)
 	defer devnull.Close()
 	cmd.Stdin, cmd.Stdout, cmd.Stderr = devnull, ready, logf
@@ -99,6 +133,9 @@ func spawnAdapter(core, profile, model string, lifetime []string, detach bool, l
 	if cmd.Start() != nil {
 		fmt.Fprintf(errw, "ccmorph: '%s': adapter exited before readiness; session not started.\n", profile)
 		return 1
+	}
+	if process != nil {
+		*process = cmd.Process
 	}
 	died := make(chan struct{})
 	go func() { _ = cmd.Wait(); close(died) }()
@@ -116,7 +153,7 @@ func spawnAdapter(core, profile, model string, lifetime []string, detach bool, l
 	tick, stopTick := adapterTicker()
 	defer stopTick()
 	fail := func(msg string) int {
-		_ = syscall.Kill(cmd.Process.Pid, syscall.SIGTERM)
+		_ = cmd.Process.Signal(syscall.SIGTERM)
 		fmt.Fprintln(errw, "ccmorph: "+msg)
 		return 1
 	}

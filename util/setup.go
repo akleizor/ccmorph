@@ -49,6 +49,15 @@ func resolved(p string) string {
 	return a
 }
 
+// ensureSymlink creates link -> src, tolerating a concurrent launch that linked
+// the exact same target between our Lexists check and os.Symlink.
+func ensureSymlink(src, link string) bool {
+	if err := os.Symlink(src, link); err != nil {
+		return errors.Is(err, os.ErrExist) && paths.IsSymlink(link) && resolved(link) == resolved(src)
+	}
+	return true
+}
+
 // linkTargetIs reports whether the link at p spells path; a resolution would
 // follow a dangling store link to nowhere, so the spelled target is compared
 // (#185).
@@ -290,7 +299,7 @@ func setupProfile(profiles, name, kind string, withoutLive bool, log, errf func(
 				}
 			}
 			if os.Remove(link) == nil {
-				if os.Symlink(src, link) != nil {
+				if !ensureSymlink(src, link) {
 					return fail("could not link '" + item + "' for '" + name + "'")
 				}
 				continue
@@ -314,7 +323,7 @@ func setupProfile(profiles, name, kind string, withoutLive bool, log, errf func(
 			if busy && historyShares[item] {
 				continue
 			}
-			if os.Symlink(src, link) != nil {
+			if !ensureSymlink(src, link) {
 				return fail("could not link '" + item + "' for '" + name + "'")
 			}
 		}

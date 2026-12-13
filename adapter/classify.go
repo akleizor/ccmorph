@@ -339,6 +339,14 @@ func classifyLocked(base, key, cache, required string, auto bool) ([]Row, error)
 				if dialect == "unusable" && model == required && status != 401 && status != 403 {
 					// A key the endpoint rejected answers every inference request
 					// the same way; the listing already said so (#374).
+					if guardedLaunch() {
+						// A guarded launch (#1285) sends nothing it has not
+						// admitted, and a probe is a billed message like any
+						// other: the metadata verdict stands, and a launch that
+						// needs more than metadata refuses rather than buying
+						// the answer with the caller's allowance.
+						return Row{Model: model, Dialect: dialect, Note: noInference + ": guarded launch needs declared endpoints or a cached dialect"}
+					}
 					logf("Checking compatibility for %s: up to four small inference requests (8/16 output tokens each); charges may apply.", shim.PyRepr(model))
 					dialect, note, status = dialectOfFn(base, key, model, true)
 				}
@@ -429,6 +437,9 @@ func classifyLocked(base, key, cache, required string, auto bool) ([]Row, error)
 	if required != "" {
 		for _, r := range rows {
 			if r.Model == required && r.Dialect == "unusable" {
+				if guardedLaunch() && strings.HasPrefix(r.Note, noInference) {
+					return nil, fmt.Errorf("model %s has no known dialect; use a gateway that declares its endpoints or relaunch without the budget knobs", shim.PyRepr(required))
+				}
 				// A refusal the gateway answered is the launch's true cause: it
 				// must reach the ready-file reader with the gateway's own words,
 				// never end as an adapter death (#375).
