@@ -706,10 +706,13 @@ jobs:
     steps:
       - name: verify all required jobs passed
         run: |
-          python3 - <<'PY'
+          /usr/bin/python3 -I - <<'PY'
           import json, os, sys
           needs = json.loads(os.environ["NEEDS_JSON"])
-          bad = {k: v["result"] for k, v in needs.items() if v["result"] in ("failure", "cancelled", "timed_out")}
+          # Fail closed (GH-1308): only success and a legitimate skip (path-gated
+          # jobs, PR deploys) prove a job. startup_failure, action_required and any
+          # future result that is neither exits the required check red.
+          bad = {k: v["result"] for k, v in needs.items() if v["result"] not in ("success", "skipped")}
           if bad:
               print(f"::error::CI gate failed: {bad}")
               sys.exit(1)

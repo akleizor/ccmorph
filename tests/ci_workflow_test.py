@@ -1,6 +1,10 @@
-"""Every CI job ends inside merge-gate's 30 minutes, so a hung step fails and is retried (#827)."""
+"""Check CI time bounds and the gate's verdict on job results."""
+import json
 import re
 from pathlib import Path
+from textwrap import dedent
+
+import pytest
 
 CI = Path(__file__).resolve().parent.parent / ".github/workflows/ci.yml"
 
@@ -31,3 +35,19 @@ def test_apt_gives_up_on_a_dead_mirror():
     for line in apt_updates:
         assert "Acquire::http::Timeout" in line, line
         assert "Acquire::Retries" in line, line
+
+
+@pytest.mark.parametrize(("result", "status"), [
+    ("success", None), ("skipped", None), ("failure", 1),
+    pytest.param("startup_failure", 1, id="unknown-result-1419"),
+])
+def test_ci_gate_accepts_only_success_or_skip(monkeypatch, result, status):
+    gate = CI.read_text().split("\n  ci-gate:\n", 1)[1]
+    verdict = gate.split("<<'PY'\n", 1)[1].split("\n          PY", 1)[0]
+    monkeypatch.setenv("NEEDS_JSON", json.dumps({"plan": {"result": "success"}, "test": {"result": result}}))
+    try:
+        exec(compile(dedent(verdict), str(CI), "exec"), {})
+    except SystemExit as exc:
+        assert exc.code == status
+    else:
+        assert status is None
