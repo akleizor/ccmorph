@@ -61,22 +61,51 @@ func (p price) estimate(u usageRow) (float64, bool) {
 		}
 		return 0
 	}
+	var write1h float64
+	for _, n := range u {
+		if n.key == "cache_creation" && len(n.raw) > 0 && n.raw[0] == '{' {
+			ms, _ := Object(n.raw, 0)
+			if sp, ok := lastMember(ms, "ephemeral_1h_input_tokens"); ok {
+				if f, fin := finiteNumber(n.raw[sp.Start:sp.End]); fin && f > 0 {
+					write1h = f
+				}
+			}
+		}
+	}
 	in, out := count("input_tokens"), count("output_tokens")
 	read, write := count("cache_read_input_tokens"), count("cache_creation_input_tokens")
-	return p.estimateCounts(in, read, write, out)
+	if write1h > 0 {
+		if write >= write1h {
+			write -= write1h
+		} else if write > 0 {
+			write1h = write
+			write = 0
+		}
+	}
+	return p.estimateSplitCounts(in, read, write, write1h, out)
 }
 
 func (p price) estimateCounts(in, read, write, out float64) (float64, bool) {
+	return p.estimateSplitCounts(in, read, write, 0, out)
+}
+
+func (p price) estimateSplitCounts(in, read, write5m, write1h, out float64) (float64, bool) {
 	or := func(v *float64) float64 {
 		if v == nil {
 			return p.Input
 		}
 		return *v
 	}
-	if in < 0 || read < 0 || write < 0 || out < 0 || in+out+read+write == 0 {
+	if in < 0 || read < 0 || write5m < 0 || write1h < 0 || out < 0 || in+out+read+write5m+write1h == 0 {
 		return 0, false
 	}
-	c := (in*p.Input + out*p.Output + read*or(p.CacheRead) + write*or(p.CacheWrite)) / 1e6
+	// 1-hour ephemeral cache writes bill at 2x base input; models.dev's single
+	// cache_write price is the 5-minute (1.25x) tier.
+	write1hRate := 2 * p.Input
+	if p.CacheWrite != nil && *p.CacheWrite > write1hRate {
+		write1hRate = *p.CacheWrite
+	}
+	c := (in*p.Input + out*p.Output + read*or(p.CacheRead) + write5m*or(p.CacheWrite) + write1h*write1hRate) / 1e6
 	return math.Round(c*1e9) / 1e9, c >= 0 && c < costLimit
 }
 

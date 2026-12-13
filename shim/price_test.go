@@ -58,6 +58,34 @@ func TestEstimateIsTokenClassesTimesPrice(t *testing.T) {
 	}
 }
 
+func TestEstimatePricesOneHourCacheWritesAtTwiceInput(t *testing.T) {
+	cw5m := 10.0
+	cr := 0.2
+	p := price{Input: 8, Output: 40, CacheRead: &cr, CacheWrite: &cw5m}
+	// Full 1-hour cache creation bills at 2x input ($16/M), not the 5m tier ($10/M).
+	c, ok := p.estimate(usageOf(`{"input_tokens":2,"output_tokens":566,"cache_read_input_tokens":49232,"cache_creation_input_tokens":2805,"cache_creation":{"ephemeral_5m_input_tokens":0,"ephemeral_1h_input_tokens":2805}}`))
+	want := (2*8 + 566*40 + 49232*0.2 + 2805*16) / 1e6
+	if !ok || c != float64(int64(want*1e9+0.5))/1e9 {
+		t.Fatalf("got %v (%v), want %v", c, ok, want)
+	}
+	// Mixed 5m + 1h splits cleanly: 1M at 5m ($10) + 1M at 1h ($16) = $26.
+	if c, ok = p.estimate(usageOf(`{"cache_creation_input_tokens":2000000,"cache_creation":{"ephemeral_5m_input_tokens":1000000,"ephemeral_1h_input_tokens":1000000}}`)); !ok || c != 26 {
+		t.Fatalf("mixed split got %v (%v), want 26", c, ok)
+	}
+	// Unsplit remainder beyond ephemeral_1h_input_tokens stays at the 5m tier.
+	if c, ok = p.estimate(usageOf(`{"cache_creation_input_tokens":3000000,"cache_creation":{"ephemeral_1h_input_tokens":1000000}}`)); !ok || c != 36 {
+		t.Fatalf("partial split got %v (%v), want 36", c, ok)
+	}
+	// Missing top-level cache_creation_input_tokens still prices the nested 1h count.
+	if c, ok = p.estimate(usageOf(`{"cache_creation":{"ephemeral_1h_input_tokens":1000000}}`)); !ok || c != 16 {
+		t.Fatalf("nested-only 1h got %v (%v), want 16", c, ok)
+	}
+	// Oversized nested 1h count clamps to the top-level total and never double-counts.
+	if c, ok = p.estimate(usageOf(`{"cache_creation_input_tokens":1000000,"cache_creation":{"ephemeral_1h_input_tokens":2000000}}`)); !ok || c != 16 {
+		t.Fatalf("clamped 1h got %v (%v), want 16", c, ok)
+	}
+}
+
 func TestPricesAreThisHostsProvidersOnly(t *testing.T) {
 	m := parsePrices([]byte(apiDoc), "api.deepseek.com")
 	if len(m) != 2 || m["deepseek-flash"].Input != 0.15 || m["gpt"].Input != 0 || m["free"].Output != 0 {
