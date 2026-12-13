@@ -14,7 +14,7 @@ import (
 // The plugin's one stdio MCP tool, delegate. JSON-RPC 2.0, one message per
 // line, as the MCP stdio transport defines it.
 
-const delegateDoc = `Run delegated work and return only its final answer. Use this instead of the Agent tool for delegated work; send independent briefs as parallel calls. Keep the Agent tool for work that needs this session.
+const delegateDoc = `Run headless delegated work through ccmorph run -p and return only its final answer. Inside Claude Code, prefer the native Agent tool (which ccmorph's PreToolUse hook and agent proxy route across profiles automatically); use this tool only from MCP clients without native subagent routing.
 
 Set kind and tier yourself: you know the task. tier small = search, read, list, summarise or a mechanical edit; mid = ordinary coding or investigation; top = research, design or hard multi-step debugging. Omit them only when unsure; the router then guesses from the prompt. Leave profile and model unset unless the user pinned them.
 

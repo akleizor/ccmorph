@@ -1145,9 +1145,10 @@ Omit the profile to list every profile.`},
 		"setup walks through profile classes, optional classifier, and turns routing\n" +
 		"on. on and off toggle routing globally (for sessions started afterwards) or,\n" +
 		"with a profile name, for that one profile. With the router on, each session\n" +
-		"gets a delegate tool and Agent hooks: lowest expected cost per passed task,\n" +
-		"using expiring subscriptions behind pace and free gateways before paid keys\n" +
-		"while demoting unreliable models and preserving warm cache.\n" +
+		"gets Agent hooks that route native subagents across your profiles: lowest\n" +
+		"expected cost per passed task, using expiring subscriptions behind pace and\n" +
+		"free gateways before paid keys while demoting unreliable models and preserving\n" +
+		"warm cache.\n" +
 		"status (the default) lists each profile's class and pace. set configures a\n" +
 		"profile's class or a built-in LLM task classifier (see router set --help).\n" +
 		"dispatch \"<task>\" runs a task where the router picks; with --dry-run it only\n" +

@@ -2130,13 +2130,19 @@ unchanged: `pluginDirs` (cli/run.go) adds `share/claude-plugin-router` to
 ledger exist without it. A delegated worker (`CCMORPH_ROUTER_WORKER=1`) never
 loads it, so a worker cannot delegate again.
 
-The plugin gives a session two things. The `delegate` MCP tool
-(`ccmorph router mcp`) runs a brief through `ccmorph run <profile> --model <id>
--- --effort <e> -p` and returns the final answer. The Agent hooks (`ccmorph
-router hook pre|post|stop`) fill a same-profile pick into the call's model and
-effort and join outcomes to the ledger. The hooks never deny a call: another
-profile's pick, no pick, or a delegated worker's own Agent call runs as written. An Agent call with an explicit model, or a fork, is
-never touched (promise 2).
+The plugin gives a session Claude Code's native Agent hooks (`ccmorph router hook
+pre|post|stop`) and routing skill — no MCP server is auto-loaded into Claude Code
+sessions. Same-profile picks fill the call's native model alias and effort;
+cross-profile picks route transparently through the agent proxy or RC edge while
+keeping native Agent subagents. The hooks never deny a call: an unroutable pick,
+no pick, or a delegated worker's own Agent call runs as written. An Agent call
+with an explicit model, or a fork, is never touched (promise 2).
+
+For standalone CLI delegation outside Claude Code (and the opt-in `ccmorph router
+mcp` server), `ccmorph router dispatch` runs a brief through `ccmorph run
+<profile> --model <id> -- --effort <e> --strict-mcp-config -p`, skipping global
+MCP servers by default (callers can attach specific servers via `-- --mcp-config
+<file>`).
 
 In a Remote Control edge session (section on `ccmorph-rc`), a pick on any
 profile still runs as Claude Code's own subagent. The Agent tool takes only
