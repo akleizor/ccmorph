@@ -8568,6 +8568,36 @@ def test_gh1270_a_poll_200_read_alongside_a_pty_denial_does_not_unblock_it(
     assert m._rc_blocked == {("alex", "registration"): {folder}}
 
 
+def test_gh1270_the_pty_log_is_read_first_whatever_order_the_bookmarks_were_built(
+        tmp_path, monkeypatch, capsys):
+    """The same-pass rule above holds only because the PTY log is read before
+    the debug file, and that order must be the reader's stated rule, not the
+    order mark_logs happened to insert its bookmarks in. Read the other way, a
+    same-pass 200 would clear this folder's standing episode a moment before
+    the denial behind it put it back — and a clear is what re-arms the line, so
+    one continuous episode would print twice. Built in the hostile order on
+    purpose: the run below must keep the episode and stay silent."""
+    m = load()
+    folder = str(tmp_path / "a")
+    h = m.Host(folder, "gw")
+    _start_1270(m, h, log=GH1270_AS + GH1270_REG_DENY)
+    _exit_1270(h, 69, 1001.0)                        # the episode's one line
+    _start_1270(m, h, log=GH1270_AS)
+    h.block_state = {h.debugfile: h.block_state[h.debugfile],
+                     h.logfile: h.block_state[h.logfile]}   # debug first, on purpose
+    assert next(iter(h.block_state)) == h.debugfile
+    with h.debugfile.open("a") as f:
+        f.write(GH1270_POLL_OK)
+    with h.logfile.open("a") as f:
+        f.write(GH1270_REG_DENY)
+    h.tend(1002.0)
+    _exit_1270(h, 69, 1003.0)
+    out = capsys.readouterr().out
+    assert out.count("Remote Control blocked") == 1  # one line per continuous episode
+    assert "exited rc=69" not in out
+    assert m._rc_blocked == {("alex", "registration"): {folder}}
+
+
 def test_gh1270_a_poll_200_from_a_later_pass_still_clears_a_pty_denial(
         tmp_path, monkeypatch, capsys):
     """The other half of the same rule, so the guard stays honest: a 200 first
@@ -8648,6 +8678,35 @@ def test_gh1270_readme_lookup_shape_actually_selects_the_bridge_profile(tmp_path
     assert done.returncode == 0, done.stderr
     saw = json.loads(done.stdout)["saw_profile"]
     assert saw == str(chosen), f"the lookup queried {saw}, not the folder's profile"
+
+
+def test_gh1270_the_review_s_old_lookup_shape_cannot_select_the_profile(tmp_path):
+    """The review's own reproduction, kept as a witness: `CLAUDE_CONFIG_DIR="$d"
+    env -i ... sh -c '...${CLAUDE_CONFIG_DIR-<unset>}'` prints `<unset>`, and it
+    does so whatever the repository says — env -i rebuilds the environment, so an
+    assignment placed before it lands in the *caller* the exec throws away. No
+    state the repo can hold makes that shape right; only moving the name past
+    `env -i` does. So the two halves are asserted together: the old shape prints
+    the placeholder (the failure is real and unchanged), and the README does not
+    carry it. A reader who "fixes" this finding by editing prose instead of the
+    shape gets a red test here."""
+    old = ('dir=/fixture/selected-profile; CLAUDE_CONFIG_DIR="$dir" '
+           'env -i HOME=/fixture/home USER=fixture PATH=/usr/bin:/bin '
+           "sh -c 'printf \"CLAUDE_CONFIG_DIR=%s\\n\" "
+           "\"${CLAUDE_CONFIG_DIR-<unset>}\"'")
+    broken = subprocess.run(["/bin/sh", "-c", old], capture_output=True,
+                            text=True, timeout=HANG_TIMEOUT)
+    assert broken.stdout.strip() == "CLAUDE_CONFIG_DIR=<unset>", broken.stdout
+    readme = (SCRIPT.parent / "README.md").read_text()
+    assert 'CLAUDE_CONFIG_DIR="$dir" env -i' not in readme, (
+        "the README carries the assignment-before-env-i shape again: env -i "
+        "discards it, so the lookup would query the shell's own sign-in")
+    assert 'env -i CLAUDE_CONFIG_DIR="$dir"' in readme, (
+        "the README's lookup must pass CLAUDE_CONFIG_DIR to env itself")
+    fixed = old.replace('CLAUDE_CONFIG_DIR="$dir" env -i', 'env -i CLAUDE_CONFIG_DIR="$dir"')
+    ok = subprocess.run(["/bin/sh", "-c", fixed], capture_output=True,
+                        text=True, timeout=HANG_TIMEOUT)
+    assert ok.stdout.strip() == "CLAUDE_CONFIG_DIR=/fixture/selected-profile", ok.stdout
 
 
 def _registry_denied_scene(m, monkeypatch, answer):

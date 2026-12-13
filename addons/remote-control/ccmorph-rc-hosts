@@ -818,7 +818,7 @@ class Host:
         self.launch_account: str | None = None            # who this run signed in as
         self.denial_phase: str | None = None              # this run's unrecovered denial
         self.blocked: tuple[str, str] | None = None       # the episode this folder is in
-        self._pty_denied_this_batch = False               # PTY denial in the scan in progress
+        self._pty_denied_this_pass = False                # PTY denial in the scan in progress
         name = safe_part(folder.replace(str(Path.home()), "~"))
         self.logfile = LOGS / f"{name}.log"
         self.debugfile = LOGS / f"{name}.debug.log"
@@ -922,11 +922,19 @@ class Host:
         are this run's."""
         if self.edge:
             return
-        # Cross-file order exists only across scans, never within one: a
-        # denial read from the PTY this pass cannot be shown to precede a
-        # poll 200 read from the debug file in the same pass.
-        self._pty_denied_this_batch = False
-        for path, state in self.block_state.items():
+        # The PTY log is read before the debug file -- by this list, not by the
+        # order the bookmarks happened to be built in. A pass that holds a PTY
+        # denial must already know it when it reads a debug poll 200: the two
+        # files carry clocks that cannot be compared (the PTY prints local
+        # HH:MM:SS, the debug file UTC), so no pass can prove which record is
+        # the later one across them. The one order it can prove is the order it
+        # read in, so the reader fixes that order here. Anything that watches
+        # another parent file belongs in this list, after these two.
+        self._pty_denied_this_pass = False
+        for path in (self.logfile, self.debugfile):
+            state = self.block_state.get(path)
+            if state is None:
+                continue
             if state[0] is None:
                 continue
             data, state[0], problem = read_fresh(path, state[0], state[1])
@@ -967,7 +975,7 @@ class Host:
                 self.launch_account = m.group(1)
         if path == self.debugfile:
             if POLL_OK.search(line):
-                if self._pty_denied_this_batch:
+                if self._pty_denied_this_pass:
                     # Two files, one scan: this 200 and a PTY denial read in
                     # the same pass carry no order between them, and dict
                     # order reads the PTY first — so this 200 may predate that
@@ -984,7 +992,7 @@ class Host:
         else:
             m = PTY_DENY.search(line)          # script(1) can echo input before the record
             if m:
-                self._pty_denied_this_batch = True
+                self._pty_denied_this_pass = True
         if m:
             self.denial_phase = m.group(1).lower()
 
