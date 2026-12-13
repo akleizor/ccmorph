@@ -426,12 +426,13 @@ func quotaResetUntil(p Profile, m string, now float64) float64 {
 
 // Choose ranks options with one transitive comparator:
 //  1. Explicit user model order (router.json "order").
-//  2. Expected cost per passed task, with options within tieBandUSD ($0.01) of
-//     their order bucket's minimum cost forming a winning tie band.
+//  2. Expected cost per passed task, with options within tieBand(minCost)
+//     (max($0.01, 5% of bucket minimum)) forming a winning tie band.
 //  3. Inside the tie band (and to break equal costs outside it): known quota
-//     before unknown, largest runway R (spreading work across expiring
-//     subscriptions ahead of non-expiring free gateways), best family rank,
-//     warm cache before cold, lower exact cost, then name.
+//     before unknown, largest behind-pace runway R >= 1 (spreading work across
+//     expiring subscriptions ahead of non-expiring free gateways without
+//     letting overburned plans outrank free), best family rank, warm cache
+//     before cold, lower exact cost, then name.
 func Choose(opts []Option, order []string) []Option {
 	out := slices.Clone(opts)
 	if len(out) == 0 {
@@ -468,7 +469,8 @@ func Choose(opts []Option, order []string) []Option {
 		if math.IsInf(c, 1) {
 			return false
 		}
-		return c <= minCostByPos[pos(o.Model)]+tieBandUSD+1e-9
+		minCost := minCostByPos[pos(o.Model)]
+		return c <= minCost+tieBand(minCost)+1e-9
 	}
 	boolDiff := func(a, b bool) int {
 		if a == b {
@@ -479,11 +481,17 @@ func Choose(opts []Option, order []string) []Option {
 		}
 		return -1
 	}
+	burnRunway := func(o Option) float64 {
+		if o.Runway >= 1 {
+			return o.Runway
+		}
+		return 0
+	}
 	tieCompare := func(a, b Option) (int, string) {
 		if d := boolDiff(a.QuotaUnknown, b.QuotaUnknown); d != 0 {
 			return d, "tie → known quota"
 		}
-		if d := b.Runway - a.Runway; math.Abs(d) > 1e-9 {
+		if d := burnRunway(b) - burnRunway(a); math.Abs(d) > 1e-9 {
 			return sign(d), "tie → runway"
 		}
 		if d := a.Rank - b.Rank; d != 0 {
@@ -522,7 +530,7 @@ func Choose(opts []Option, order []string) []Option {
 		return d
 	})
 	// Annotate why the winning option beat its runner-up when both sat in the
-	// 1-cent tie band so --explain and status surface the exact fairness rule.
+	// tie band so --explain and status surface the exact fairness rule.
 	if len(out) >= 2 && pos(out[0].Model) == pos(out[1].Model) && inBand(out[0]) && inBand(out[1]) {
 		if _, reason := tieCompare(out[0], out[1]); reason != "" {
 			out[0].TieReason = reason

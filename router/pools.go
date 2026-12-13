@@ -75,11 +75,6 @@ func registeredPoolsFrom(reg map[string]PoolRecord, conf string) []PoolRecord {
 	return out
 }
 
-// registeredPools returns the registered PoolRecords for conf, sorted by slug.
-func registeredPools(conf string) []PoolRecord {
-	return registeredPoolsFrom(loadPoolRegistry(), conf)
-}
-
 // knownPoolsFrom returns every split pool known for conf from either reg
 // (pools.json) or router.json ("<conf>:<slug>" keys), sorted by slug. When
 // non-empty, Profiles fails closed and emits these split pools instead of an

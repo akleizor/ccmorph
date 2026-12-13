@@ -23,8 +23,6 @@ import (
 	"github.com/akleizor/ccmorph/util/modelid"
 )
 
-const abortedAnswer = "Error: aborted"
-
 // WorkerEnv marks a delegated worker; the hooks leave its own Agent calls unrouted.
 const WorkerEnv = "CCMORPH_ROUTER_WORKER"
 
@@ -220,19 +218,6 @@ type Outcome struct {
 	Aborted bool // the caller cancelled
 }
 
-// Delegate is Dispatch as one answer string, the shape the MCP tool returns:
-// the worker's answer, or "Error: ..." with the worker's words, plus the notes.
-func Delegate(ctx context.Context, r Request, cwd string) string {
-	o := Dispatch(ctx, r, cwd)
-	switch {
-	case o.Aborted:
-		return abortedAnswer // the MCP caller expects this exact string, with no note
-	case o.Err != "":
-		return withHints("Error: "+o.Err, o.Hints)
-	}
-	return withHints(o.Out, o.Hints)
-}
-
 // Dispatch runs delegated work through `ccmorph run`. The request carries the
 // caller's whole say — kind, tier, pins, family, decider and refresh included —
 // and every one of them routes this dispatch as surely as it routes
@@ -378,16 +363,6 @@ func decideBy(deadline time.Time, c Config, r Request) (Decision, error) {
 	case <-ctx.Done():
 		return Decision{}, errStopped
 	}
-}
-
-// withHints appends complete()'s notes to an answer: a dispatch or MCP caller
-// has no PostToolUse additionalContext, so the verdict rides on the answer.
-// Without a note the answer stays byte-identical.
-func withHints(answer string, hints []string) string {
-	if len(hints) == 0 {
-		return answer
-	}
-	return answer + "\n" + strings.Join(hints, "\n")
 }
 
 // workerRun is one attempt: its stdout as the caller asked for it, the final

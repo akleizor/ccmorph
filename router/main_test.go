@@ -452,7 +452,7 @@ func TestStatusStatesTheRoutingOrderAndThePreviewedPick(t *testing.T) {
 			t.Fatalf("the preview pick line does not name the pick: %q, want prefix %q", pickLine, want)
 		}
 		for _, fragment := range []string{"  picks in order: configured model order → lowest expected $/pass",
-			"ties within $0.01 go to largest runway R"} {
+			"ties within max($0.01, 5%) go to largest runway R"} {
 			if !strings.Contains(line, fragment) {
 				t.Errorf("the priority line omits the order it states: %q missing from %q", fragment, line)
 			}

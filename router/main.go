@@ -154,8 +154,6 @@ func Main(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 			return accept(args[1:], stdout, stderr)
 		}
 		return report(args, stdout, stderr)
-	case "mcp":
-		return MCPMain()
 	case "hook":
 		event := ""
 		if len(args) > 0 {
@@ -378,7 +376,7 @@ func statusDecision(w io.Writer, c Config, ps []Profile, now float64) {
 	if !c.Enabled {
 		word = "first pick if enabled"
 	}
-	fmt.Fprintf(w, "  picks in order: configured model order → lowest expected $/pass = (λ·price·tokens + time_value·(T+cold)) / (r·q); ties within $0.01 go to largest runway R, then family rank, then warm cache.\n  %s (writing/mid, no decider): %s\n", word, pick)
+	fmt.Fprintf(w, "  picks in order: configured model order → lowest expected $/pass = (λ·price·tokens + time_value·(T+cold)) / (r·q); ties within max($0.01, 5%%) go to largest runway R, then family rank, then warm cache.\n  %s (writing/mid, no decider): %s\n", word, pick)
 }
 
 // statusLegend defines the words status's table prints, so the table reads
@@ -389,9 +387,9 @@ func statusLegend(w io.Writer, notPacedRow, awaitingRow bool) {
 	fmt.Fprintln(w, "  monthly cap) or api (a key billed per call). Runway R is (1-used)/(1-elapsed)")
 	fmt.Fprintln(w, "  for the tightest active window: R >= 1 means behind pace (λ = 0, free to")
 	fmt.Fprintln(w, "  burn); R < 1 means ahead of pace (λ = clamp(1-R, 0, 1) share of list price).")
-	fmt.Fprintln(w, "  Costs within $0.01 tie and pick the largest runway R first, spreading work")
-	fmt.Fprintln(w, "  across expiring subscriptions ahead of free gateways. Actual picks also")
-	fmt.Fprintln(w, "  depend on the task and session.")
+	fmt.Fprintln(w, "  Costs within max($0.01, 5%) tie and pick the largest runway R first,")
+	fmt.Fprintln(w, "  spreading work across expiring subscriptions ahead of free gateways. Actual")
+	fmt.Fprintln(w, "  picks also depend on the task and session.")
 	fmt.Fprintln(w, "  A trailing reserved, disabled or unavailable means the router skips it:")
 	fmt.Fprintln(w, "  reserved keeps it for you alone, disabled is off, unavailable is in a")
 	fmt.Fprintln(w, "  backoff after a failure.")

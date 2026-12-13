@@ -2140,7 +2140,7 @@ def _check_status_page(out, expected, on):
         f'the legend lost the runway formula:\n{out}'
     assert 'R >= 1 means behind pace (λ = 0, free to burn)' in flat, \
         f'the legend does not explain behind-pace runway:\n{out}'
-    assert 'Costs within $0.01 tie and pick the largest runway R first' in flat, \
+    assert 'Costs within max($0.01, 5%) tie and pick the largest runway R first' in flat, \
         f'the legend does not explain the tie band:\n{out}'
     assert 'Actual picks also depend on the task and session.' in flat, \
         f'the legend overstates the preview:\n{out}'
@@ -2234,7 +2234,7 @@ def test_router_status_legend_links_pace_to_priority_1212(box):
     for kept in (
         'Runway R is (1-used)/(1-elapsed)',
         'R >= 1 means behind pace (λ = 0, free to burn)',
-        'Costs within $0.01 tie and pick the largest runway R first',
+        'Costs within max($0.01, 5%) tie and pick the largest runway R first',
         'free (no plan)', 'subscription (a paid plan)', 'budget (a',
         'api (a key billed per call)', 'not quota-paced',
         'reserved keeps it for you alone, disabled is off, unavailable is in a backoff',
