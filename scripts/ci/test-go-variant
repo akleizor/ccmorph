@@ -172,7 +172,7 @@ def main() -> int:
             # Compile any unbuilt sharded test binaries in parallel (and overlap `go list` when needed).
             with ThreadPoolExecutor(max_workers=len(active_pkgs) + 1) as pool:
                 compiles = {
-                    pkg: pool.submit(_run, ["go", "test", "-c", f"./{pkg}", "-o", bin_paths[pkg]], root)
+                    pkg: pool.submit(_run, ["go", "test", "-c", "-ldflags=-s -w", f"./{pkg}", "-o", bin_paths[pkg]], root)
                     for pkg in to_compile
                 }
                 list_fut = pool.submit(_other_pkgs, root) if need_other else None
@@ -234,7 +234,7 @@ def main() -> int:
                         ))
 
         rc = 0
-        workers = min(len(jobs), max(8, shards * len(active_pkgs)))
+        workers = min(len(jobs), max(8, shards * len(active_pkgs) + (1 if need_other else 0)))
         with ThreadPoolExecutor(max_workers=workers) as pool:
             futs = [(label, pool.submit(_run, cmd, cwd)) for label, cmd, cwd in jobs]
             for label, fut in futs:
