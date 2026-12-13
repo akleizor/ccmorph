@@ -290,6 +290,49 @@ func TestWorkedScoringCases(t *testing.T) {
 			t.Fatalf("cold CashCost = %.6f, want %.6f", opts[1].CashCost, wantColdCash)
 		}
 	})
+
+	t.Run("ceiling prior penalizes out-of-band tiers and monotone pooling promotes or demotes from real verdicts", func(t *testing.T) {
+		midTask := Task{Kind: "code", Tier: "mid"}
+		topTask := Task{Kind: "code", Tier: "top"}
+		smallTask := Task{Kind: "code", Tier: "small"}
+
+		// Day 0: ceiling=small gets Beta(1, 2)=0.333 at mid and Beta(1, 3)=0.250 at top (no family-rank lift),
+		// while ceiling=mid gets familyPrior(1)=0.750 at mid and small.
+		empty := loadBanditStats(nil)
+		oSmall := []Option{{Profile: "gw", Model: "deepseek-v4.1-flash", Class: "free", Rank: 1, Ceiling: "small"}}
+		scoreOptions(Config{}, oSmall, midTask, empty)
+		if math.Abs(oSmall[0].Quality-1.0/3.0) > 0.01 {
+			t.Fatalf("gap=1 prior = %.3f, want 0.333", oSmall[0].Quality)
+		}
+		scoreOptions(Config{}, oSmall, topTask, empty)
+		if math.Abs(oSmall[0].Quality-0.25) > 0.01 {
+			t.Fatalf("gap=2 prior = %.3f, want 0.250", oSmall[0].Quality)
+		}
+
+		// Four accepted mid passes promote ceiling=small from 0.333 to 5/7 ≈ 0.714 at mid,
+		// AND monotone pooling flows those passes downward to lift small as well.
+		var rows []Row
+		for range 4 {
+			rows = append(rows, Row{"profile": "gw", "model": "deepseek-v4.1-flash", "kind": "code", "tier": "mid", "outcome": "completed", "accepted": true})
+		}
+		// One accepted fail at small flows upward to demote mid and top for bad-model.
+		rows = append(rows, Row{"profile": "gw", "model": "bad-model", "kind": "code", "tier": "small", "outcome": "completed", "accepted": false})
+		s := loadBanditStats(banditRows(t, rows...))
+
+		scoreOptions(Config{}, oSmall, midTask, s)
+		if math.Abs(oSmall[0].Quality-5.0/7.0) > 0.01 {
+			t.Fatalf("4 accepted mid passes = %.3f, want ~0.714", oSmall[0].Quality)
+		}
+		scoreOptions(Config{}, oSmall, smallTask, s)
+		if oSmall[0].Quality <= 0.85 { // Beta(3,1) + 4 passes = 7/8 = 0.875
+			t.Fatalf("mid passes must pool downward to small: got %.3f", oSmall[0].Quality)
+		}
+		oBad := []Option{{Profile: "gw", Model: "bad-model", Class: "free", Rank: 1, Ceiling: "top"}}
+		scoreOptions(Config{}, oBad, topTask, s)
+		if math.Abs(oBad[0].Quality-3.0/5.0) > 0.01 { // Beta(3,1) + 1 fail from small = 3/5 = 0.600
+			t.Fatalf("small fail must pool upward to top: got %.3f, want 0.600", oBad[0].Quality)
+		}
+	})
 }
 
 func TestLedgerMaintenanceStripsBriefPrunesOldAndCleansOrphans(t *testing.T) {

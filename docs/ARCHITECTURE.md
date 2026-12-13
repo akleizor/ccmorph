@@ -2264,17 +2264,32 @@ One route, in order:
      healthy-route prior `Beta(2, 0)` so untested routes start at parity with
      clean routes without other providers' outages bleeding in, while failing
      routes are demoted on the first error).
-   - `q` is model quality per `(canonicalModel, kind, tier)` (stripping trailing
-     `[1m]` and effort suffixes via `util.StripAgyEffortSuffix` so provider
-     effort-variant IDs share verdicts with the base model) from `accepted`
-     (weight 1.0) and decider `pass`/`wrong` verdicts (weight 0.5, 7-day decay),
-     with a family-rank Beta prior (`rank 1: Beta(3,1)`, `rank 2: Beta(2,1)`,
-     else `Beta(1,1)`). Format verdicts and unjudged completions do not alter
-     `q`.
+   - `q` is model quality per `(canonicalModel, kind, taskTier)` (stripping
+     trailing `[1m]` and effort suffixes via `util.StripAgyEffortSuffix` so
+     provider effort-variant IDs share verdicts with the base model). Hard
+     model-tier filtering is gone: a model's `Label.Tier` is a Day-0 capability
+     ceiling resolved without keyword tables in order — (1) `router.json`
+     `labels` (falling back to the canonical base model), (2) declared profile
+     alias slots (`fable`/`opus`/`sonnet`/`haiku`), (3) judged once by the
+     decider or classifier and cached only on success (`Source` set), else (4)
+     neutral `""` (not cached). Tasks at or below the ceiling use the
+     family-rank Beta prior (`rank 1: Beta(3,1)`, `rank 2: Beta(2,1)`, else
+     `Beta(1,1)`); tasks above it start at `Beta(1, 1 + gap)` with no rank
+     lift. Evidence from `accepted` (weight 1.0) and decider `pass`/`wrong`
+     verdicts (weight 0.5, 7-day decay) pools monotonically across tiers
+     (harder-tier passes count downward; easier-tier fails count upward), so
+     mislabelled models self-correct from real traffic. Format verdicts and
+     unjudged completions do not alter `q`.
+   - Per profile, models deduplicate by product line (`lineOf`, collapsing
+     version spans after stripping effort suffixes so sibling lines such as
+     `gemini-4-neon` and `gemini-4-carbon` stay distinct), picking the newest
+     release and the effort-suffixed variant matching `Efforts[task.Tier]`
+     (or explicit `--effort`).
    - Options within `max($0.01, 5%)` of the cheapest cost in their `order`
      bucket form a tie band ordered by known quota, largest behind-pace runway
      `R >= 1` (spreading work across expiring subscriptions ahead of
-     non-expiring free gateways), family rank, then warm cache.
+     non-expiring free gateways), family rank, warm cache, exact cost, list
+     price, smallest sufficient ceiling fit, then baked effort match.
    Top tier keeps the kind's first two families; `only` limits a tier to named
    models with no fallback.
 

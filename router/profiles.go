@@ -834,49 +834,144 @@ func labeler(c Config, profiles []Profile, d *Decider, deadline time.Time, readO
 	return labelerWith(c, profiles, d, c.Classifier, deadline, readOnly)
 }
 
+// tierWordCeilings maps modelid.TierWords (highest ceiling first: fable, opus,
+// sonnet, haiku) to router task tiers without re-spelling tier words (#544).
+var tierWordCeilings = []string{"top", "top", "mid", "small"}
+
+// confAliasMap builds a lowercased-model → tier lookup from one profile conf's
+// declared tier alias slots (highest ceiling wins when a model fills two slots).
+func confAliasMap(confFields map[string]string) map[string]string {
+	m := map[string]string{}
+	for i, word := range modelid.TierWords {
+		if i >= len(tierWordCeilings) {
+			break
+		}
+		mapped := modelid.TierWord(confFields["env."+modelid.TierEnvKey(word)])
+		if mapped != "" {
+			if _, exists := m[mapped]; !exists {
+				m[mapped] = tierWordCeilings[i]
+			}
+		}
+	}
+	return m
+}
+
+// bareTierWordCeiling returns the ceiling for a bare Claude Code tier alias
+// served directly on a subscription profile (e.g. subscriptionModels).
+func bareTierWordCeiling(model string) string {
+	if i := slices.Index(modelid.TierWords, modelid.TierWord(model)); i >= 0 && i < len(tierWordCeilings) {
+		return tierWordCeilings[i]
+	}
+	return ""
+}
+
+// configLabel looks up an explicit router.json label for m, falling back to its
+// canonical base model (e.g. gemini-4-carbon-medium inherits gemini-4-carbon)
+// when no exact variant override exists.
+func configLabel(labels map[string]Label, m string) (Label, bool) {
+	if l, ok := labels[m]; ok {
+		return l, true
+	}
+	if base := canonicalQualityModel(m); base != m {
+		if l, ok := labels[base]; ok {
+			return l, true
+		}
+	}
+	return Label{}, false
+}
+
+func applyConfigLabel(l, fixed Label) Label {
+	if fixed.Family != "" {
+		l.Family = fixed.Family
+	}
+	if fixed.Tier != "" {
+		l.Tier = fixed.Tier
+		l.Source = "config"
+	}
+	if fixed.Vision != nil {
+		l.Vision = fixed.Vision
+	}
+	l.ImageGen = l.ImageGen || fixed.ImageGen
+	return l
+}
+
 func labelerWith(c Config, profiles []Profile, d *Decider, cls *ClassifierConfig, deadline time.Time, readOnly bool) func(string, string) (Label, bool) {
-	labels := map[string]Label{}
+	type pmKey struct{ profile, model string }
+	perProfile := map[pmKey]Label{}
+	judged := map[string]Label{}
+	heur := map[string]Label{}
+	aliasCache := map[string]map[string]string{}
+	seenModel := map[string]bool{}
 	var models []string
+	heurOf := func(m string) Label {
+		if l, ok := heur[m]; ok {
+			return l
+		}
+		l := HeuristicLabel(m)
+		heur[m] = l
+		return l
+	}
 	for _, p := range profiles {
 		if p.Reserved || !p.Enabled {
 			continue
 		}
+		confName := p.ConfName()
+		aliases, loaded := aliasCache[confName]
+		if !loaded {
+			if f, err := readProfileConf(confName); err == nil {
+				aliases = confAliasMap(f)
+			}
+			aliasCache[confName] = aliases
+		}
 		for _, m := range p.Models {
-			if _, done := labels[m]; done {
+			if !seenModel[m] {
+				seenModel[m] = true
+				models = append(models, m)
+			}
+			// Priority 1: explicit router.json labels override (skip judge if tier is set).
+			if fixed, ok := configLabel(c.Labels, m); ok && fixed.Tier != "" {
+				perProfile[pmKey{p.Name, m}] = applyConfigLabel(heurOf(m), fixed)
 				continue
 			}
-			models = append(models, m)
-			if p.Class == "subscription" && namedTier(m) {
-				labels[m] = HeuristicLabel(m)
+			// Priority 2: declared profile alias slot (or bare tier alias on subscription).
+			tier := aliases[modelid.TierWord(m)]
+			if tier == "" && p.Class == "subscription" {
+				tier = bareTierWordCeiling(m)
+			}
+			if tier != "" {
+				l := heurOf(m)
+				l.Tier = tier
+				l.Source = "alias"
+				perProfile[pmKey{p.Name, m}] = l
 				continue
 			}
-			left := time.Until(deadline)
-			if deadline.IsZero() {
-				left = 3 * time.Second
+			// Priority 3 & 4: judge by canonical base model (cached once judged) or neutral Tier == "".
+			cm := canonicalQualityModel(m)
+			l, ok := judged[cm]
+			if !ok {
+				left := time.Until(deadline)
+				if deadline.IsZero() {
+					left = 3 * time.Second
+				}
+				l = labelModel(cm, d, cls, min(left, 3*time.Second), readOnly)
+				judged[cm] = l
 			}
-			labels[m] = labelModel(m, d, cls, min(left, 3*time.Second), readOnly)
+			perProfile[pmKey{p.Name, m}] = l
 		}
 	}
 	prices := blendedPrices(models)
-	for m, l := range labels {
-		if fixed, ok := c.Labels[m]; ok {
-			if fixed.Family != "" {
-				l.Family = fixed.Family
+	for k, l := range perProfile {
+		if l.Source != "config" {
+			if fixed, ok := configLabel(c.Labels, k.model); ok {
+				l = applyConfigLabel(l, fixed)
 			}
-			if fixed.Tier != "" {
-				l.Tier = fixed.Tier
-			}
-			if fixed.Vision != nil {
-				l.Vision = fixed.Vision
-			}
-			l.ImageGen = l.ImageGen || fixed.ImageGen
 		}
-		if p, ok := prices[m]; ok {
+		if p, ok := prices[k.model]; ok {
 			l.Price = p
 		}
-		labels[m] = l
+		perProfile[k] = l
 	}
-	return func(_, m string) (Label, bool) { l, ok := labels[m]; return l, ok }
+	return func(profileName, m string) (Label, bool) { l, ok := perProfile[pmKey{profileName, m}]; return l, ok }
 }
 
 // SessionProfile is the profile this Claude Code session's inference runs on.

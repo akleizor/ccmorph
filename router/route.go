@@ -12,6 +12,8 @@ import (
 	"strconv"
 	"strings"
 
+	"github.com/akleizor/ccmorph/profile"
+	"github.com/akleizor/ccmorph/util"
 	"github.com/akleizor/ccmorph/util/modelid"
 )
 
@@ -71,10 +73,15 @@ func (p Profile) ConfName() string {
 	return p.Name
 }
 
-// Label is what the router knows of one served model.
+// Label is what the router knows of one served model. Tier is the model's
+// Day-0 capability ceiling (hardest task tier it handles reliably), used as a
+// prior on q rather than a hard filter. Source names where Tier came from
+// ("config", "alias", "decider", "classifier"); cached labels without Source
+// are treated as misses and re-judged once.
 type Label struct {
 	Family   string  `json:"family"`
 	Tier     string  `json:"tier"`
+	Source   string  `json:"source,omitempty"`
 	Vision   *bool   `json:"vision,omitempty"`
 	ImageGen bool    `json:"image_gen,omitempty"`
 	Price    float64 `json:"-"` // blended $ per 1M tokens; +Inf when unknown
@@ -91,6 +98,7 @@ type Option struct {
 	Class        string  `json:"class"`
 	Family       string  `json:"family"`
 	Tier         string  `json:"tier"`
+	Ceiling      string  `json:"ceiling,omitempty"`
 	Runway       float64 `json:"runway,omitempty"`
 	RunwayWindow string  `json:"runway_window,omitempty"`
 	Lambda       float64 `json:"lambda"`
@@ -237,7 +245,10 @@ func Capped(t Task, caps map[string]string) Task {
 	return t
 }
 
-var digits = regexp.MustCompile(`\d+`)
+var (
+	digits      = regexp.MustCompile(`\d+`)
+	versionSpan = regexp.MustCompile(`\d+(?:[.-]\d+)*`)
+)
 
 // newer compares served IDs by their numbers, then by name.
 func newer(a, b string) bool {
@@ -256,8 +267,74 @@ func newer(a, b string) bool {
 	return a > b
 }
 
-// Options is one newest served model per family on each eligible profile, with
-// the reason every other model was dropped.
+// lineOf groups versioned releases and effort variants of one model line
+// (e.g. gemini-4-neon-xhigh and gemini-3.5-neon → gemini-#-neon; claude-opus-5
+// and claude-opus-5-5 → claude-opus-#) without collapsing sibling lines in the
+// same family (gemini-#-neon vs gemini-#-carbon).
+func lineOf(m string) string {
+	return versionSpan.ReplaceAllString(strings.ToLower(canonicalQualityModel(m)), "#")
+}
+
+// bakedEffort returns the lowercased effort suffix baked into a served model ID
+// (e.g. "xhigh" from "gemini-4-neon-xhigh"), or "" for a bare model ID.
+func bakedEffort(m string) string {
+	trimmed := modelid.TrimWindowMarker(m)
+	base, ok := util.StripAgyEffortSuffix(trimmed)
+	if !ok || len(trimmed) <= len(base)+1 {
+		return ""
+	}
+	return strings.ToLower(trimmed[len(base)+1:])
+}
+
+// effortRank orders variants of the same canonical base model by how closely
+// their baked effort matches wantEffort: exact match (0), bare model accepting
+// --effort (1), then closest distance in profile.Efforts order (encoded in one
+// comparable int).
+func effortRank(m, wantEffort string) int {
+	baked := bakedEffort(m)
+	if baked == wantEffort {
+		return 0
+	}
+	if baked == "" {
+		return 1
+	}
+	wi := slices.Index(profile.Efforts, wantEffort)
+	bi := slices.Index(profile.Efforts, baked)
+	if wi < 0 || bi < 0 {
+		return 100
+	}
+	dist := bi - wi
+	if dist < 0 {
+		dist = -dist
+	}
+	// Tie-break equal distance: prefer higher effort for top-tier+ targets, lower otherwise.
+	tie := 0
+	if wi >= slices.Index(profile.Efforts, Efforts["top"]) {
+		if bi < wi {
+			tie = 1
+		}
+	} else if bi > wi {
+		tie = 1
+	}
+	return 2 + dist*2 + tie
+}
+
+// betterVariant compares two served IDs in the same model line: newer canonical
+// version wins across releases, and for effort variants of one base model the
+// variant matching wantEffort wins over arbitrary ASCII order.
+func betterVariant(m, prev, wantEffort string) bool {
+	bm, bp := canonicalQualityModel(m), canonicalQualityModel(prev)
+	if !strings.EqualFold(bm, bp) {
+		return newer(bm, bp)
+	}
+	if rm, rp := effortRank(m, wantEffort), effortRank(prev, wantEffort); rm != rp {
+		return rm < rp
+	}
+	return m > prev
+}
+
+// Options is one newest/best-effort served model per model line on each
+// eligible profile, with the reason every other model was dropped.
 func Options(t Task, profiles []Profile, labels func(profile, model string) (Label, bool),
 	kinds map[string][]string, now float64, pin Pin) ([]Option, []string, error) {
 	if !slices.Contains(Kinds, t.Kind) || Efforts[t.Tier] == "" {
@@ -268,7 +345,10 @@ func Options(t Task, profiles []Profile, labels func(profile, model string) (Lab
 	if len(capable) == 0 && t.Kind == "x" {
 		capable = []string{"grok"}
 	}
-	chosen := pin.Only != nil || pin.Model != ""
+	wantEffort := Efforts[t.Tier]
+	if pin.Effort != "" {
+		wantEffort = pin.Effort
+	}
 	var out []Option
 	var dropped []string
 	for _, p := range profiles {
@@ -291,7 +371,7 @@ func Options(t Task, profiles []Profile, labels func(profile, model string) (Lab
 		}
 		type pick struct{ model, family string }
 		newest := map[string]pick{}
-		var families []string
+		var lines []string
 		for _, m := range p.Models {
 			if pin.Model != "" && m != pin.Model || pin.Only != nil && !slices.Contains(pin.Only, m) {
 				continue
@@ -299,10 +379,8 @@ func Options(t Task, profiles []Profile, labels func(profile, model string) (Lab
 			l, ok := labels(p.Name, m)
 			reason := ""
 			switch {
-			case !ok || l.Family == "" || Efforts[l.Tier] == "":
-				reason = "no family/tier label"
-			case l.Tier != t.Tier && !chosen:
-				reason = "not " + t.Tier + " tier"
+			case !ok || l.Family == "" || (l.Tier != "" && Efforts[l.Tier] == ""):
+				reason = "no family label"
 			case (t.Kind == "search" || t.Kind == "x" || t.Kind == "image_gen") && !slices.Contains(capable, l.Family):
 				reason = "no " + t.Kind + " capability in config"
 			case t.Kind == "image_gen" && !l.ImageGen && !imageWord.MatchString(m):
@@ -320,16 +398,16 @@ func Options(t Task, profiles []Profile, labels func(profile, model string) (Lab
 				dropped = append(dropped, p.Name+"/"+m+": "+reason)
 				continue
 			}
-			// One model per family, the newest (or earliest in pin.Order).
-			key := l.Family
+			// One model per line, the newest/matching effort (or earliest in pin.Order).
+			key := lineOf(m)
 			prev, seen := newest[key]
-			// The user's order outranks a newer version of the same family:
-			// when both are ordered, the earlier entry wins; a newer model
+			// The user's order outranks a newer version of the same line:
+			// when both are ordered, the earlier entry wins; version/effort
 			// only decides between two the order says nothing about.
 			mPref, pPref := preferred(m, pin.Order), preferred(prev.model, pin.Order)
 			better := !seen || mPref && !pPref ||
 				mPref && pPref && slices.Index(pin.Order, m) < slices.Index(pin.Order, prev.model) ||
-				!mPref && !pPref && newer(m, prev.model)
+				!mPref && !pPref && betterVariant(m, prev.model, wantEffort)
 			if !better {
 				dropped = append(dropped, p.Name+"/"+m+": older served model")
 				continue
@@ -337,11 +415,11 @@ func Options(t Task, profiles []Profile, labels func(profile, model string) (Lab
 			if seen {
 				dropped = append(dropped, p.Name+"/"+prev.model+": older served model")
 			} else {
-				families = append(families, key)
+				lines = append(lines, key)
 			}
 			newest[key] = pick{m, l.Family}
 		}
-		for _, k := range families {
+		for _, k := range lines {
 			m, f := newest[k].model, newest[k].family
 			l, _ := labels(p.Name, m)
 			rank := slices.Index(order, f) + 1
@@ -356,15 +434,11 @@ func Options(t Task, profiles []Profile, labels func(profile, model string) (Lab
 			if p.Conf != "" && p.Name != p.Conf {
 				pool = p.Name
 			}
-			effort := Efforts[t.Tier]
-			if pin.Effort != "" {
-				effort = pin.Effort
-			}
 			runway, lambda, winName, unknown := quotaPrice(p, now, m)
 			out = append(out, Option{
-				Profile: p.ConfName(), Pool: pool, Model: m, Effort: effort, Class: p.Class,
-				Family: f, Tier: t.Tier, Runway: runway, RunwayWindow: winName, Lambda: lambda,
-				Rank: rank, QuotaUnknown: unknown, Price: price,
+				Profile: p.ConfName(), Pool: pool, Model: m, Effort: wantEffort, Class: p.Class,
+				Family: f, Tier: t.Tier, Ceiling: l.Tier, Runway: runway, RunwayWindow: winName,
+				Lambda: lambda, Rank: rank, QuotaUnknown: unknown, Price: price,
 			})
 		}
 	}
@@ -487,6 +561,20 @@ func Choose(opts []Option, order []string) []Option {
 		}
 		return 0
 	}
+	// ceilingFit prefers the smallest sufficient capability ceiling on a tie
+	// (e.g. sonnet over opus for a mid task on the same behind-pace plan) so
+	// alphabetical name order never hands mid/small work to an oversized model.
+	ceilingFit := func(o Option) int {
+		ti := slices.Index(Tiers, o.Tier)
+		ci := slices.Index(Tiers, o.Ceiling)
+		if ti < 0 || ci < 0 {
+			return len(Tiers)
+		}
+		if ci >= ti {
+			return ci - ti
+		}
+		return len(Tiers) + (ti - ci)
+	}
 	tieCompare := func(a, b Option) (int, string) {
 		if d := boolDiff(a.QuotaUnknown, b.QuotaUnknown); d != 0 {
 			return d, "tie → known quota"
@@ -505,6 +593,12 @@ func Choose(opts []Option, order []string) []Option {
 		}
 		if d := cmpInf(a.Price, b.Price); math.Abs(d) > 1e-9 {
 			return sign(d), "tie → price"
+		}
+		if d := ceilingFit(a) - ceilingFit(b); d != 0 {
+			return sign(float64(d)), "tie → ceiling"
+		}
+		if d := effortRank(a.Model, a.Effort) - effortRank(b.Model, b.Effort); d != 0 {
+			return sign(float64(d)), "tie → effort"
 		}
 		return strings.Compare(a.RouterProfile()+"\x00"+a.Model, b.RouterProfile()+"\x00"+b.Model), "tie → name"
 	}
