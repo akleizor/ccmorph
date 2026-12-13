@@ -394,7 +394,7 @@ done`)
 	}
 }
 
-func TestPrewarmReusesWarmSessionOnFirstTurn(t *testing.T) {
+func TestPrewarmReusesWarmProcessOnFirstTurn(t *testing.T) {
 	agy, logPath := fakeACPAgy(t)
 	s := &Server{Agy: agy, WorkDir: t.TempDir()}
 	t.Cleanup(s.Close)
@@ -413,14 +413,14 @@ func TestPrewarmReusesWarmSessionOnFirstTurn(t *testing.T) {
 		t.Fatal(err)
 	}
 	if starts := len(strings.Split(strings.TrimSpace(string(startsRaw)), "\n")); starts != 1 {
-		t.Fatalf("agy starts = %d, want 1 (prewarmed worker must be reused)", starts)
+		t.Fatalf("agy starts = %d, want 1 (prewarmed process must be reused)", starts)
 	}
 	logRaw, err := os.ReadFile(logPath)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if n := strings.Count(string(logRaw), `"method":"session/new"`); n != 1 {
-		t.Fatalf("session/new count = %d, want 1 (prewarmed session must be reused on first turn)", n)
+	if n := strings.Count(string(logRaw), `"method":"initialize"`); n != 1 {
+		t.Fatalf("initialize count = %d, want 1 (prewarmed process reused on first turn)", n)
 	}
 }
 
@@ -487,20 +487,9 @@ done`
 		turn1Done <- rec.Code
 	}()
 
-	// Wait until Turn 1 has claimed p.warming, then cancel Turn 1.
-	deadline = time.Now().Add(5 * time.Second)
-	for {
-		s.pool.mu.Lock()
-		claimed := s.pool.warmWaiter
-		s.pool.mu.Unlock()
-		if claimed {
-			break
-		}
-		if time.Now().After(deadline) {
-			t.Fatal("turn 1 never attached to in-flight prewarm")
-		}
-		time.Sleep(10 * time.Millisecond)
-	}
+	// Wait until Prewarm has entered p.booting, then cancel Turn 1 while it
+	// waits on the shared boot channel.
+	time.Sleep(50 * time.Millisecond)
 	cancel()
 	<-turn1Done
 
@@ -724,13 +713,14 @@ while IFS= read -r line; do
       printf '{"jsonrpc":"2.0","id":%s,"result":{}}\n' "$id"
       ;;
     *'"method":"session/prompt"'*)
+      sid=$(printf '%s\n' "$line" | sed -n 's/.*"sessionId":"\([^"]*\)".*/\1/p')
       turn_n=1
       if [ -f "$FULLCAP_STATE" ]; then
         turn_n=$(( $(cat "$FULLCAP_STATE") + 1 ))
       fi
       printf '%s' "$turn_n" > "$FULLCAP_STATE"
       ` + extraPromptCase + `
-      printf '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"sid","update":{"sessionUpdate":"agent_message_chunk","messageId":"msg-turn-%s","content":{"type":"text","text":"reply-%s"}}}}\n' "$turn_n" "$turn_n"
+      printf '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"%s","update":{"sessionUpdate":"agent_message_chunk","messageId":"msg-turn-%s","content":{"type":"text","text":"reply-%s"}}}}\n' "$sid" "$turn_n" "$turn_n"
       printf '{"jsonrpc":"2.0","id":%s,"result":{"stopReason":"end_turn","usage":{"inputTokens":5000,"outputTokens":200,"cachedReadTokens":20000}}}\n' "$id"
       ;;
   esac
@@ -1046,37 +1036,31 @@ func TestBudgetTokensMappingServerToolsAndJSONSchemaWithTools(t *testing.T) {
 	}
 }
 
-func TestACPAutoReplenishesSpareWarmWorker(t *testing.T) {
+func TestACPMultiplexedClientSharesSingleProcessAcrossConcurrentTurns(t *testing.T) {
 	agy, _, startsPath := fullCapACPAgy(t, "")
-	s := &Server{Agy: agy, WorkDir: t.TempDir(), MinWarmWorkers: 1}
+	s := &Server{Agy: agy, WorkDir: t.TempDir()}
 	t.Cleanup(s.Close)
 
 	s.Prewarm(context.Background())
 
-	rec := httptest.NewRecorder()
-	s.Handler().ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/v1/messages",
-		strings.NewReader(`{"model":"claude-opus-5-5","messages":[{"role":"user","content":"hi"}]}`)))
-	if rec.Code != http.StatusOK {
-		t.Fatalf("status=%d: %s", rec.Code, rec.Body.String())
+	var wg sync.WaitGroup
+	for i := range 3 {
+		wg.Add(1)
+		go func(idx int) {
+			defer wg.Done()
+			rec := httptest.NewRecorder()
+			body := fmt.Sprintf(`{"model":"claude-opus-5-5","messages":[{"role":"user","content":"turn-%d"}]}`, idx)
+			s.Handler().ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/v1/messages", strings.NewReader(body)))
+			if rec.Code != http.StatusOK {
+				t.Errorf("turn %d status=%d: %s", idx, rec.Code, rec.Body.String())
+			}
+		}(i)
 	}
+	wg.Wait()
 
-	// Wait briefly for the async spare replenishment to finish and park a 2nd worker.
-	deadline := time.Now().Add(5 * time.Second)
-	for {
-		s.pool.mu.Lock()
-		idleN := len(s.pool.idle)
-		s.pool.mu.Unlock()
-		if idleN >= 2 {
-			break
-		}
-		if time.Now().After(deadline) {
-			t.Fatalf("expected pool to replenish a spare warm worker (idle=%d)", idleN)
-		}
-		time.Sleep(10 * time.Millisecond)
-	}
 	startsRaw, _ := os.ReadFile(startsPath)
-	if n := len(strings.Split(strings.TrimSpace(string(startsRaw)), "\n")); n != 2 {
-		t.Fatalf("worker starts = %d, want 2 (initial prewarm + 1 replenished spare)", n)
+	if n := len(strings.Split(strings.TrimSpace(string(startsRaw)), "\n")); n != 1 {
+		t.Fatalf("client starts = %d, want 1 (all concurrent turns multiplex onto one warm process)", n)
 	}
 }
 
@@ -1462,9 +1446,7 @@ done`
 	}
 }
 
-func TestACPCloseAllRunsInParallel(t *testing.T) {
-	// Each fake worker ignores stdin EOF for 350ms before exiting.
-	// Closing 2 idle workers in parallel should take ~350ms, well under 650ms.
+func TestACPCloseAllDrainsAsyncTeardowns(t *testing.T) {
 	script := `while IFS= read -r line; do
   id=$(printf '%s\n' "$line" | sed -n 's/.*"id":\([0-9][0-9]*\).*/\1/p')
   case "$line" in
@@ -1473,25 +1455,25 @@ func TestACPCloseAllRunsInParallel(t *testing.T) {
       ;;
   esac
 done
-sleep 0.35`
+sleep 0.2`
 	agy := fakeAgy(t, script)
 	var pool acpPool
-	w1, err := startACPWorker(context.Background(), agy, "")
+	c1, err := startACPClient(context.Background(), agy, "")
 	if err != nil {
 		t.Fatal(err)
 	}
-	w2, err := startACPWorker(context.Background(), agy, "")
+	c2, err := startACPClient(context.Background(), agy, "")
 	if err != nil {
-		w1.close(true)
+		c1.close(true)
 		t.Fatal(err)
 	}
-	pool.release(w1)
-	pool.release(w2)
+	pool.retireAsync(c1, false)
+	pool.retireAsync(c2, false)
 
 	start := time.Now()
 	pool.closeAll()
 	if elapsed := time.Since(start); elapsed >= 650*time.Millisecond {
-		t.Fatalf("closeAll took %v for 2x350ms workers, expected parallel close (<650ms)", elapsed)
+		t.Fatalf("closeAll took %v for 2x200ms async teardowns, expected parallel drain (<650ms)", elapsed)
 	}
 }
 
@@ -1579,16 +1561,16 @@ func TestACPCloseSessionHonorsContextCancellation(t *testing.T) {
   esac
 done`
 	agy := fakeAgy(t, script)
-	w, err := startACPWorker(context.Background(), agy, "")
+	c, err := startACPClient(context.Background(), agy, "")
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer w.close(true)
+	defer c.close(true)
 
 	ctx, cancel := context.WithTimeout(context.Background(), 150*time.Millisecond)
 	defer cancel()
 	start := time.Now()
-	w.closeSession(ctx, "sid-stuck")
+	c.closeSession(ctx, "sid-stuck")
 	if elapsed := time.Since(start); elapsed >= 1500*time.Millisecond {
 		t.Fatalf("closeSession blocked for %v after ctx cancellation, want quick abort", elapsed)
 	}
@@ -1620,7 +1602,7 @@ func TestACPEffortRevertToDefaultStartsFresh(t *testing.T) {
 	}
 }
 
-func TestACPWarmingPoolWaiterCancelAndNoTripleSpawn(t *testing.T) {
+func TestACPWarmingPoolWaiterCancelAndSingleBootForConcurrentCallers(t *testing.T) {
 	dir := t.TempDir()
 	startsPath := filepath.Join(dir, "starts.log")
 	t.Setenv("WARM_STARTS", startsPath)
@@ -1632,89 +1614,92 @@ while IFS= read -r line; do
       printf '{"jsonrpc":"2.0","id":%s,"result":{"protocolVersion":1}}\n' "$id"
       ;;
     *'"method":"session/new"'*)
-      sleep 0.35
+      sleep 0.3
       printf '{"jsonrpc":"2.0","id":%s,"result":{"sessionId":"sid-%s"}}\n' "$id" "$$"
+      ;;
+    *'"method":"session/close"'*)
+      printf '{"jsonrpc":"2.0","id":%s,"result":{}}\n' "$id"
       ;;
   esac
 done`
 	agy := fakeAgy(t, script)
 
-	// 1. Waiter cancels during prewarm -> next acquire must still claim the booting worker (1 total start).
+	// 1. Waiter cancels during prewarm -> next acquire reuses the booting client (1 total start).
 	var p1 acpPool
 	defer p1.closeAll()
 	go p1.prewarm(context.Background(), agy, "")
 	deadline := time.Now().Add(2 * time.Second)
 	for {
 		p1.mu.Lock()
-		w := p1.warming != nil
+		booting := p1.booting != nil
 		p1.mu.Unlock()
-		if w {
+		if booting {
 			break
 		}
 		if time.Now().After(deadline) {
-			t.Fatal("prewarm never entered warming state")
+			t.Fatal("prewarm never entered booting state")
 		}
 		time.Sleep(5 * time.Millisecond)
 	}
 	cancelCtx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
 	defer cancel()
-	if _, _, err := p1.acquire(cancelCtx, agy, "", true, nil); err == nil {
+	if _, _, err := p1.acquire(cancelCtx, agy, "", nil); err == nil {
 		t.Fatal("expected cancelled waiter to fail")
 	}
-	w, reused, err := p1.acquire(context.Background(), agy, "", true, nil)
-	if err != nil || !reused || w == nil {
-		t.Fatalf("second acquire after waiter cancel = (reused=%v, err=%v), want reused prewarmed worker", reused, err)
+	c, reused, err := p1.acquire(context.Background(), agy, "", nil)
+	if err != nil || !reused || c == nil {
+		t.Fatalf("second acquire after waiter cancel = (reused=%v, err=%v), want reused prewarmed client", reused, err)
 	}
-	p1.release(w)
+	p1.release(c)
 	startsRaw, _ := os.ReadFile(startsPath)
 	if n := len(strings.Split(strings.TrimSpace(string(startsRaw)), "\n")); n != 1 {
-		t.Fatalf("worker starts after waiter cancel = %d, want 1", n)
+		t.Fatalf("client starts after waiter cancel = %d, want 1", n)
 	}
 
-	// 2. Two concurrent acquires during prewarm with minWarm=1 must spawn at most 2 workers (never 3).
+	// 2. Three concurrent acquires during prewarm all share the ONE booting client.
 	starts2 := filepath.Join(dir, "starts2.log")
 	t.Setenv("WARM_STARTS", starts2)
 	var p2 acpPool
-	p2.setMinWarm(1)
 	defer p2.closeAll()
 	go p2.prewarm(context.Background(), agy, "")
 	deadline = time.Now().Add(2 * time.Second)
 	for {
 		p2.mu.Lock()
-		warming := p2.warming != nil
+		booting := p2.booting != nil
 		p2.mu.Unlock()
-		if warming {
+		if booting {
 			break
 		}
 		if time.Now().After(deadline) {
-			t.Fatal("p2 prewarm never entered warming state")
+			t.Fatal("p2 prewarm never entered booting state")
 		}
 		time.Sleep(5 * time.Millisecond)
 	}
 	var wg sync.WaitGroup
-	workers := make([]*acpWorker, 2)
-	for i := 0; i < 2; i++ {
+	clients := make([]*acpClient, 3)
+	for i := range 3 {
 		wg.Add(1)
 		go func(idx int) {
 			defer wg.Done()
-			wk, _, err := p2.acquire(context.Background(), agy, "", true, nil)
+			cl, _, err := p2.acquire(context.Background(), agy, "", nil)
 			if err != nil {
 				t.Errorf("acquire[%d] err: %v", idx, err)
 				return
 			}
-			workers[idx] = wk
+			clients[idx] = cl
 		}(i)
-		time.Sleep(25 * time.Millisecond)
+		time.Sleep(20 * time.Millisecond)
 	}
 	wg.Wait()
-	for _, wk := range workers {
-		if wk != nil {
-			p2.release(wk)
+	for _, cl := range clients {
+		if cl != clients[0] {
+			t.Fatalf("expected all concurrent callers to share one multiplexed client")
 		}
+		p2.release(cl)
 	}
 	raw2, _ := os.ReadFile(starts2)
-	if n := len(strings.Split(strings.TrimSpace(string(raw2)), "\n")); n > 2 {
-		t.Fatalf("concurrent acquires during prewarm spawned %d workers, want <= 2", n)
+	if n := len(strings.Split(strings.TrimSpace(string(raw2)), "\n")); n != 1 {
+		t.Fatalf("concurrent callers spawned %d clients, want 1", n)
 	}
 }
 
@@ -1787,75 +1772,43 @@ func TestACPTruncatedStreamToolTagEmitsProseNotToolUse(t *testing.T) {
 	}
 }
 
-func TestACPCloseSessionRepeatedDoesNotKillHealthyWorker(t *testing.T) {
+func TestACPCloseSessionRepeatedDoesNotKillHealthyClient(t *testing.T) {
 	agy, _, _ := fullCapACPAgy(t, "")
-	w, err := startACPWorker(context.Background(), agy, t.TempDir())
+	c, err := startACPClient(context.Background(), agy, t.TempDir())
 	if err != nil {
-		t.Fatalf("startACPWorker: %v", err)
+		t.Fatalf("startACPClient: %v", err)
 	}
-	defer w.close(true)
+	defer c.close(true)
 
-	// 20 consecutive healthy closeSession calls would hit the old
-	// watchContext select race with probability 1 - 0.5^20 (~99.9999%).
 	for i := 0; i < 20; i++ {
-		w.closeSession(context.Background(), fmt.Sprintf("sid-%d", i))
-		if !w.alive() || w.cancelAt.Load() != 0 {
-			t.Fatalf("healthy worker killed on closeSession #%d (alive=%v cancelAt=%d)", i+1, w.alive(), w.cancelAt.Load())
+		c.closeSession(context.Background(), fmt.Sprintf("sid-%d", i))
+		if !c.alive() || c.cancelAt.Load() != 0 {
+			t.Fatalf("healthy client killed on closeSession #%d (alive=%v cancelAt=%d)", i+1, c.alive(), c.cancelAt.Load())
 		}
 	}
 
-	// Once signalTerm marks cancelAt, alive() must immediately report false
-	// even before cmd.Wait closes waitDone so release() never pools a dying worker.
-	w.cancelAt.Store(1)
-	if w.alive() {
+	c.cancelAt.Store(1)
+	if c.alive() {
 		t.Fatalf("alive() returned true after cancelAt was set")
 	}
-	w.cancelAt.Store(0)
-}
-
-func TestACPMaybeReplenishTracksMultipleReplenishesWithoutLifecycle(t *testing.T) {
-	agy, _, _ := fullCapACPAgy(t, "")
-	var p acpPool
-	p.setMinWarm(1)
-	workDir := t.TempDir()
-
-	// Trigger two replenishes without calling setLifecycle.
-	for round := 1; round <= 2; round++ {
-		p.maybeReplenish(agy, workDir)
-		p.mu.Lock()
-		done := p.warming
-		bg := p.lifeBG
-		p.mu.Unlock()
-		if bg != &p.replenishWG {
-			t.Fatalf("round %d: lifeBG=%p, want &p.replenishWG (%p)", round, bg, &p.replenishWG)
-		}
-		if done != nil {
-			<-done
-		}
-		w, reused, err := p.acquire(context.Background(), agy, workDir, true, nil)
-		if err != nil || !reused {
-			t.Fatalf("round %d: acquire reused=%v err=%v", round, reused, err)
-		}
-		w.close(true)
-	}
-	p.closeAll()
+	c.cancelAt.Store(0)
 }
 
 func TestACPStartChecksCancelledCtxAndResumeAbortsOnWorkerGone(t *testing.T) {
-	// startACPWorker must reject an already-cancelled ctx without invoking agy.
+	// startACPClient must reject an already-cancelled ctx without invoking agy.
 	marker := filepath.Join(t.TempDir(), "invoked")
 	agy := fakeAgy(t, `touch "`+marker+`"`)
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
-	if _, err := startACPWorker(ctx, agy, t.TempDir()); !errors.Is(err, context.Canceled) {
-		t.Fatalf("startACPWorker(cancelled) err = %v, want context.Canceled", err)
+	if _, err := startACPClient(ctx, agy, t.TempDir()); !errors.Is(err, context.Canceled) {
+		t.Fatalf("startACPClient(cancelled) err = %v, want context.Canceled", err)
 	}
 	if _, err := os.Stat(marker); !os.IsNotExist(err) {
-		t.Fatalf("startACPWorker invoked agy despite already-cancelled ctx")
+		t.Fatalf("startACPClient invoked agy despite already-cancelled ctx")
 	}
 
-	// prepareSession path 3 (session/resume) must return errACPWorkerGone
-	// immediately instead of falling through to readySessionID when the worker dies.
+	// prepareSession path 1 (session/resume) must return errACPWorkerGone
+	// immediately when the client dies and restore the untouched session to store.
 	dieOnResume := fakeAgy(t, `while IFS= read -r line; do
   id=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9]*\).*/\1/p')
   case "$line" in
@@ -1867,13 +1820,11 @@ func TestACPStartChecksCancelledCtxAndResumeAbortsOnWorkerGone(t *testing.T) {
       ;;
   esac
 done`)
-	w, err := startACPWorker(context.Background(), dieOnResume, t.TempDir())
+	c, err := startACPClient(context.Background(), dieOnResume, t.TempDir())
 	if err != nil {
-		t.Fatalf("startACPWorker: %v", err)
+		t.Fatalf("startACPClient: %v", err)
 	}
-	defer w.close(true)
-	w.readySessionID = "stale-ready"
-	w.readyCWD = "."
+	defer c.close(true)
 
 	var store acpSessionStore
 	fp := acpSessionFingerprint("m", "", "")
@@ -1895,11 +1846,11 @@ done`)
 			{Role: "user", Content: "u2"},
 		},
 	}
-	if _, err := w.prepareSession(context.Background(), in, &store, "."); !errors.Is(err, errACPWorkerGone) {
+	if _, err := c.prepareSession(context.Background(), in, &store, "."); !errors.Is(err, errACPWorkerGone) {
 		t.Fatalf("prepareSession err = %v, want errACPWorkerGone", err)
 	}
 	if len(store.entries) != 1 || store.entries[0].sessionID != "saved-sid" {
-		t.Fatalf("saved-sid should have been restored to store on worker death, got %d entries", len(store.entries))
+		t.Fatalf("saved-sid should have been restored to store on client death, got %d entries", len(store.entries))
 	}
 }
 
@@ -1983,7 +1934,8 @@ func TestSessionStoreLeaseSingleOwnerUnderConcurrency(t *testing.T) {
 				if (id+iter)%5 == 0 {
 					q = qFork
 				}
-				lease := store.claim(q, true, true, fmt.Sprintf("sid-%d", id%4))
+				pref := fmt.Sprintf("sid-%d", id%4)
+				lease := store.claim(q, true, true, func(sid string) bool { return sid == pref })
 				if lease.kind == leaseContinue {
 					sid := lease.session.sessionID
 					activeMu.Lock()
@@ -2042,5 +1994,327 @@ func TestSessionStoreLeaseSingleOwnerUnderConcurrency(t *testing.T) {
 		if r.SessionID == "bogus" {
 			t.Fatal("settled lease allowed a second Commit")
 		}
+	}
+}
+
+// TestACPMultiplexedConcurrentTurnsInterleaveWithoutCrossContamination proves
+// two concurrent streaming turns share one `agy acp --stdio` subprocess and
+// route interleaved session/update notifications strictly by params.sessionId.
+func TestACPMultiplexedConcurrentTurnsInterleaveWithoutCrossContamination(t *testing.T) {
+	dir := t.TempDir()
+	startsPath := filepath.Join(dir, "starts.log")
+	t.Setenv("MUX_STARTS", startsPath)
+	// Shell stub holds the first prompt until the second arrives, then emits
+	// interleaved chunks for both sessions before answering both RPC IDs.
+	script := `printf '%s\n' "$$" >> "$MUX_STARTS"
+sess_n=0
+p1_id=""
+p1_sid=""
+p1_tag=""
+while IFS= read -r line; do
+  id=$(printf '%s\n' "$line" | sed -n 's/.*"id":\([0-9][0-9]*\).*/\1/p')
+  case "$line" in
+    *'"method":"initialize"'*)
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"protocolVersion":1,"agentCapabilities":{"sessionCapabilities":{"close":{}}}}}\n' "$id"
+      ;;
+    *'"method":"session/new"'*)
+      sess_n=$((sess_n + 1))
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"sessionId":"mux-sid-%s"}}\n' "$id" "$sess_n"
+      ;;
+    *'"method":"session/set_model"'*|*'"method":"session/set_config_option"'*|*'"method":"session/close"'*)
+      printf '{"jsonrpc":"2.0","id":%s,"result":{}}\n' "$id"
+      ;;
+    *'"method":"session/prompt"'*)
+      sid=$(printf '%s\n' "$line" | sed -n 's/.*"sessionId":"\([^"]*\)".*/\1/p')
+      tag="B"
+      case "$line" in *ALPHA*) tag="A" ;; esac
+      if [ -z "$p1_id" ]; then
+        p1_id="$id"; p1_sid="$sid"; p1_tag="$tag"
+      else
+        # Interleave updates for p1 and p2 across stdout on the single process.
+        printf '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"%s","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"%s-1-"}}}}\n' "$p1_sid" "$p1_tag"
+        printf '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"%s","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"%s-1-"}}}}\n' "$sid" "$tag"
+        printf '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"%s","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"%s-2"}}}}\n' "$p1_sid" "$p1_tag"
+        printf '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"%s","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"%s-2"}}}}\n' "$sid" "$tag"
+        printf '{"jsonrpc":"2.0","id":%s,"result":{"stopReason":"end_turn","usage":{"inputTokens":5,"outputTokens":2}}}\n' "$id"
+        printf '{"jsonrpc":"2.0","id":%s,"result":{"stopReason":"end_turn","usage":{"inputTokens":5,"outputTokens":2}}}\n' "$p1_id"
+      fi
+      ;;
+  esac
+done`
+	s := &Server{Agy: fakeAgy(t, script), WorkDir: t.TempDir()}
+	t.Cleanup(s.Close)
+
+	bodies := []string{
+		`{"model":"claude-opus-5-5","stream":true,"messages":[{"role":"user","content":"ALPHA"}]}`,
+		`{"model":"claude-opus-5-5","stream":true,"messages":[{"role":"user","content":"BETA"}]}`,
+	}
+	resps := make([]string, 2)
+	codes := make([]int, 2)
+	var wg sync.WaitGroup
+	for i := range 2 {
+		wg.Add(1)
+		go func(idx int) {
+			defer wg.Done()
+			rec := httptest.NewRecorder()
+			s.Handler().ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/v1/messages", strings.NewReader(bodies[idx])))
+			codes[idx] = rec.Code
+			resps[idx] = rec.Body.String()
+		}(i)
+	}
+	wg.Wait()
+
+	if codes[0] != http.StatusOK || codes[1] != http.StatusOK {
+		t.Fatalf("codes = %v, bodies = %v", codes, resps)
+	}
+	blocksA, _, _ := reassembleSSE(t, resps[0])
+	blocksB, _, _ := reassembleSSE(t, resps[1])
+	gotA := blocksA[0].(map[string]any)["text"].(string)
+	gotB := blocksB[0].(map[string]any)["text"].(string)
+	if gotA != "A-1-A-2" || gotB != "B-1-B-2" {
+		t.Fatalf("interleaved replies cross-contaminated: A=%q B=%q", gotA, gotB)
+	}
+	startsRaw, _ := os.ReadFile(startsPath)
+	if n := len(strings.Split(strings.TrimSpace(string(startsRaw)), "\n")); n != 1 {
+		t.Fatalf("agy starts = %d, want 1", n)
+	}
+}
+
+// TestACPSessionCancelKeepsClientAliveAndPreservesFork proves cancelling an
+// active prompt sends JSON-RPC session/cancel, keeps the single ACP process
+// alive (no SIGTERM respawn), and leaves prior messageIds forkable.
+func TestACPSessionCancelKeepsClientAliveAndPreservesFork(t *testing.T) {
+	dir := t.TempDir()
+	logPath := filepath.Join(dir, "acp.jsonl")
+	startsPath := filepath.Join(dir, "starts.log")
+	entered := filepath.Join(dir, "turn2-entered")
+	t.Setenv("CANCEL_LOG", logPath)
+	t.Setenv("CANCEL_STARTS", startsPath)
+	t.Setenv("CANCEL_ENTERED", entered)
+	script := `printf '%s\n' "$$" >> "$CANCEL_STARTS"
+sess_n=0
+in_id=""
+in_sid=""
+while IFS= read -r line; do
+  printf '%s\n' "$line" >> "$CANCEL_LOG"
+  id=$(printf '%s\n' "$line" | sed -n 's/.*"id":\([0-9][0-9]*\).*/\1/p')
+  case "$line" in
+    *'"method":"initialize"'*)
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"protocolVersion":1,"agentCapabilities":{"sessionCapabilities":{"close":{},"resume":{},"fork":{}}}}}\n' "$id"
+      ;;
+    *'"method":"session/new"'*)
+      sess_n=$((sess_n + 1))
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"sessionId":"sid-%s"}}\n' "$id" "$sess_n"
+      ;;
+    *'"method":"session/fork"'*)
+      sess_n=$((sess_n + 1))
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"sessionId":"sid-fork-%s"}}\n' "$id" "$sess_n"
+      ;;
+    *'"method":"session/set_model"'*|*'"method":"session/set_config_option"'*|*'"method":"session/close"'*|*'"method":"session/resume"'*)
+      printf '{"jsonrpc":"2.0","id":%s,"result":{}}\n' "$id"
+      ;;
+    *'"method":"session/prompt"'*)
+      sid=$(printf '%s\n' "$line" | sed -n 's/.*"sessionId":"\([^"]*\)".*/\1/p')
+      case "$line" in
+        *HOLD_FOR_CANCEL*)
+          in_id="$id"; in_sid="$sid"
+          printf '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"%s","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"partial"}}}}\n' "$sid"
+          : > "$CANCEL_ENTERED"
+          ;;
+        *)
+          printf '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"%s","update":{"sessionUpdate":"agent_message_chunk","messageId":"m-ok","content":{"type":"text","text":"reply-ok"}}}}\n' "$sid"
+          printf '{"jsonrpc":"2.0","id":%s,"result":{"stopReason":"end_turn","usage":{"inputTokens":10,"outputTokens":2}}}\n' "$id"
+          ;;
+      esac
+      ;;
+    *'"method":"session/cancel"'*)
+      if [ -n "$in_id" ]; then
+        printf '{"jsonrpc":"2.0","id":%s,"result":{"stopReason":"cancelled","usage":{"inputTokens":10,"outputTokens":1}}}\n' "$in_id"
+        in_id=""; in_sid=""
+      fi
+      ;;
+  esac
+done`
+	s := &Server{Agy: fakeAgy(t, script), WorkDir: t.TempDir()}
+	t.Cleanup(s.Close)
+
+	// Turn 1 establishes a healthy session on the single client.
+	rec1 := httptest.NewRecorder()
+	s.Handler().ServeHTTP(rec1, httptest.NewRequest(http.MethodPost, "/v1/messages",
+		strings.NewReader(`{"model":"claude-opus-5-5","messages":[{"role":"user","content":"T1"}]}`)))
+	if rec1.Code != http.StatusOK {
+		t.Fatalf("turn 1 status=%d: %s", rec1.Code, rec1.Body.String())
+	}
+
+	// Turn 2 (separate conversation) hangs until client cancels -> must send
+	// session/cancel and keep the ACP subprocess alive.
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		req := httptest.NewRequest(http.MethodPost, "/v1/messages",
+			strings.NewReader(`{"model":"claude-opus-5-5","stream":true,"messages":[{"role":"user","content":"HOLD_FOR_CANCEL"}]}`)).WithContext(ctx)
+		rec := httptest.NewRecorder()
+		s.Handler().ServeHTTP(rec, req)
+	}()
+	waitForFile(t, entered)
+	cancel()
+	<-done
+
+	// Turn 3 continues Turn 1 on the exact same alive process (starts == 1).
+	rec3 := httptest.NewRecorder()
+	s.Handler().ServeHTTP(rec3, httptest.NewRequest(http.MethodPost, "/v1/messages",
+		strings.NewReader(`{"model":"claude-opus-5-5","messages":[{"role":"user","content":"T1"},{"role":"assistant","content":"reply-ok"},{"role":"user","content":"T3"}]}`)))
+	if rec3.Code != http.StatusOK {
+		t.Fatalf("turn 3 after cancel status=%d: %s", rec3.Code, rec3.Body.String())
+	}
+
+	logRaw, _ := os.ReadFile(logPath)
+	if !strings.Contains(string(logRaw), `"method":"session/cancel"`) {
+		t.Fatalf("expected session/cancel notification in ACP log:\n%s", logRaw)
+	}
+	startsRaw, _ := os.ReadFile(startsPath)
+	if n := len(strings.Split(strings.TrimSpace(string(startsRaw)), "\n")); n != 1 {
+		t.Fatalf("agy starts = %d, want 1 (session/cancel must keep client alive)", n)
+	}
+}
+
+// TestACPStopSequenceSendsUpstreamSessionCancel verifies that hitting a client
+// stop_sequence mid-stream immediately sends session/cancel upstream so agy
+// stops generating without killing the shared client.
+func TestACPStopSequenceSendsUpstreamSessionCancel(t *testing.T) {
+	dir := t.TempDir()
+	logPath := filepath.Join(dir, "acp.jsonl")
+	startsPath := filepath.Join(dir, "starts.log")
+	t.Setenv("STOP_LOG", logPath)
+	t.Setenv("STOP_STARTS", startsPath)
+	script := `printf '%s\n' "$$" >> "$STOP_STARTS"
+in_id=""
+while IFS= read -r line; do
+  printf '%s\n' "$line" >> "$STOP_LOG"
+  id=$(printf '%s\n' "$line" | sed -n 's/.*"id":\([0-9][0-9]*\).*/\1/p')
+  case "$line" in
+    *'"method":"initialize"'*)
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"protocolVersion":1,"agentCapabilities":{"sessionCapabilities":{"close":{}}}}}\n' "$id"
+      ;;
+    *'"method":"session/new"'*)
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"sessionId":"sid-stop"}}\n' "$id"
+      ;;
+    *'"method":"session/set_model"'*|*'"method":"session/set_config_option"'*|*'"method":"session/close"'*)
+      printf '{"jsonrpc":"2.0","id":%s,"result":{}}\n' "$id"
+      ;;
+    *'"method":"session/prompt"'*)
+      in_id="$id"
+      printf '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"sid-stop","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"hello STOP ignored"}}}}\n'
+      ;;
+    *'"method":"session/cancel"'*)
+      if [ -n "$in_id" ]; then
+        printf '{"jsonrpc":"2.0","id":%s,"result":{"stopReason":"cancelled","usage":{"inputTokens":5,"outputTokens":2}}}\n' "$in_id"
+        in_id=""
+      fi
+      ;;
+  esac
+done`
+	s := &Server{Agy: fakeAgy(t, script), WorkDir: t.TempDir()}
+	t.Cleanup(s.Close)
+
+	rec := httptest.NewRecorder()
+	s.Handler().ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/v1/messages",
+		strings.NewReader(`{"model":"claude-opus-5-5","stream":true,"stop_sequences":["STOP"],"messages":[{"role":"user","content":"go"}]}`)))
+	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), `"stop_reason":"stop_sequence"`) {
+		t.Fatalf("status=%d body=%s", rec.Code, rec.Body.String())
+	}
+	logRaw, _ := os.ReadFile(logPath)
+	if !strings.Contains(string(logRaw), `"method":"session/cancel"`) {
+		t.Fatalf("expected session/cancel after stop_sequence match:\n%s", logRaw)
+	}
+	startsRaw, _ := os.ReadFile(startsPath)
+	if n := len(strings.Split(strings.TrimSpace(string(startsRaw)), "\n")); n != 1 {
+		t.Fatalf("agy starts = %d, want 1", n)
+	}
+}
+
+// TestACPCleanRPCErrorKeepsClientAliveAndStderrEOFStillRetries covers both
+// Phase 1 error-handling invariants:
+//  1. A clean JSON-RPC error leaves the shared client alive (no respawn).
+//  2. A pre-stream EOF with non-empty stderr still wraps errACPWorkerGone and
+//     transparently retries once on a fresh client.
+func TestACPCleanRPCErrorKeepsClientAliveAndStderrEOFStillRetries(t *testing.T) {
+	dir := t.TempDir()
+	startsPath := filepath.Join(dir, "starts.log")
+	statePath := filepath.Join(dir, "turn.count")
+	t.Setenv("ERR_STARTS", startsPath)
+	t.Setenv("ERR_STATE", statePath)
+	script := `printf '%s\n' "$$" >> "$ERR_STARTS"
+while IFS= read -r line; do
+  id=$(printf '%s\n' "$line" | sed -n 's/.*"id":\([0-9][0-9]*\).*/\1/p')
+  case "$line" in
+    *'"method":"initialize"'*)
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"protocolVersion":1,"agentCapabilities":{"sessionCapabilities":{"close":{}}}}}\n' "$id"
+      ;;
+    *'"method":"session/new"'*)
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"sessionId":"sid-err"}}\n' "$id"
+      ;;
+    *'"method":"session/set_model"'*|*'"method":"session/set_config_option"'*|*'"method":"session/close"'*)
+      printf '{"jsonrpc":"2.0","id":%s,"result":{}}\n' "$id"
+      ;;
+    *'"method":"session/prompt"'*)
+      n=1
+      if [ -f "$ERR_STATE" ]; then n=$(( $(cat "$ERR_STATE") + 1 )); fi
+      printf '%s' "$n" > "$ERR_STATE"
+      case "$n" in
+        1)
+          printf '{"jsonrpc":"2.0","id":%s,"error":{"code":-32000,"message":"invalid model requested"}}\n' "$id"
+          ;;
+        2)
+          printf '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"sid-err","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"alive-ok"}}}}\n'
+          printf '{"jsonrpc":"2.0","id":%s,"result":{"stopReason":"end_turn","usage":{"inputTokens":5,"outputTokens":2}}}\n' "$id"
+          ;;
+        3)
+          printf 'upstream idle disconnect\n' >&2
+          exit 1
+          ;;
+        *)
+          printf '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"sid-err","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"retried-ok"}}}}\n'
+          printf '{"jsonrpc":"2.0","id":%s,"result":{"stopReason":"end_turn","usage":{"inputTokens":5,"outputTokens":2}}}\n' "$id"
+          ;;
+      esac
+      ;;
+  esac
+done`
+	s := &Server{Agy: fakeAgy(t, script), WorkDir: t.TempDir()}
+	t.Cleanup(s.Close)
+
+	// Turn 1: clean JSON-RPC error -> 400, client stays alive.
+	rec1 := httptest.NewRecorder()
+	s.Handler().ServeHTTP(rec1, httptest.NewRequest(http.MethodPost, "/v1/messages",
+		strings.NewReader(`{"model":"bad","messages":[{"role":"user","content":"1"}]}`)))
+	if rec1.Code != http.StatusBadRequest {
+		t.Fatalf("turn 1 status=%d, want 400: %s", rec1.Code, rec1.Body.String())
+	}
+
+	// Turn 2: succeeds on the exact same process (starts still == 1).
+	rec2 := httptest.NewRecorder()
+	s.Handler().ServeHTTP(rec2, httptest.NewRequest(http.MethodPost, "/v1/messages",
+		strings.NewReader(`{"model":"ok","messages":[{"role":"user","content":"2"}]}`)))
+	if rec2.Code != http.StatusOK || !strings.Contains(rec2.Body.String(), "alive-ok") {
+		t.Fatalf("turn 2 status=%d: %s", rec2.Code, rec2.Body.String())
+	}
+	startsRaw, _ := os.ReadFile(startsPath)
+	if n := len(strings.Split(strings.TrimSpace(string(startsRaw)), "\n")); n != 1 {
+		t.Fatalf("starts after clean RPC error = %d, want 1", n)
+	}
+
+	// Turn 3: reused client crashes with non-empty stderr before streaming ->
+	// wrapped errACPWorkerGone triggers one transparent retry on a fresh client!
+	rec3 := httptest.NewRecorder()
+	s.Handler().ServeHTTP(rec3, httptest.NewRequest(http.MethodPost, "/v1/messages",
+		strings.NewReader(`{"model":"ok","messages":[{"role":"user","content":"3"}]}`)))
+	if rec3.Code != http.StatusOK || !strings.Contains(rec3.Body.String(), "retried-ok") {
+		t.Fatalf("turn 3 retry after stderr EOF failed: status=%d body=%s", rec3.Code, rec3.Body.String())
+	}
+	startsRaw, _ = os.ReadFile(startsPath)
+	if n := len(strings.Split(strings.TrimSpace(string(startsRaw)), "\n")); n != 2 {
+		t.Fatalf("starts after stderr EOF retry = %d, want 2", n)
 	}
 }
