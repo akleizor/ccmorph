@@ -80,15 +80,13 @@ func Serve(args []string) int {
 		Agy:              *agy,
 		Key:              key,
 		WorkDir:          workDir,
-		MinWarmWorkers:   1,
 		SessionStorePath: sessionStore,
 		PathLog:          os.Stderr,
 	}
-	s.pool.setLifecycle(baseCtx, &bg, s.MinWarmWorkers)
 	defer s.Close()
-	// Prewarm one ACP worker in the background so the first turn skips agy's
-	// language-server cold boot; joining it in bg guarantees SIGTERM reaps its
-	// process group before Serve returns.
+	// Prewarm the shared multiplexed ACP client in the background so the first
+	// turn skips agy's language-server cold boot; joining it in bg guarantees
+	// SIGTERM reaps its process group before Serve returns.
 	bg.Add(1)
 	go func() {
 		defer bg.Done()

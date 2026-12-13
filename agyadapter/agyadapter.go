@@ -57,15 +57,13 @@ type Result struct {
 
 // Server answers Anthropic requests from agy turns. Agy is the CLI to run,
 // Key (when set) must match the caller's x-api-key or bearer token, WorkDir
-// (when set) isolates agy's working directory from the bridge daemon,
-// MinWarmWorkers keeps spare prewarmed ACP workers ready for concurrent turns,
-// and SessionStorePath persists opaque session metadata across restarts.
+// (when set) isolates agy's working directory from the bridge daemon, and
+// SessionStorePath persists opaque session metadata across restarts.
 type Server struct {
 	Agy              string
 	Key              string
 	WorkDir          string
 	ModelsTTL        time.Duration
-	MinWarmWorkers   int
 	SessionStorePath string
 	PathLog          io.Writer
 
@@ -80,13 +78,13 @@ type Server struct {
 	tag     string
 }
 
-// Prewarm boots one ACP worker through initialize and its first session/new so
-// the first user turn avoids agy's multi-second language-server cold start.
+// Prewarm boots the shared multiplexed ACP client through initialize and a
+// warm-up session/new so the first user turn avoids agy's cold start.
 func (s *Server) Prewarm(ctx context.Context) {
 	s.pool.prewarm(ctx, s.Agy, s.WorkDir)
 }
 
-// Close releases any idle warm ACP worker processes owned by this Server.
+// Close shuts down the shared ACP client process owned by this Server.
 func (s *Server) Close() {
 	s.pool.closeAll()
 }
@@ -512,9 +510,6 @@ func (s *Server) messages(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "invalid_request_error", "request carries no messages")
 		return
 	}
-	if s.MinWarmWorkers > 0 {
-		s.pool.setMinWarm(s.MinWarmWorkers)
-	}
 	opts := agyOpts{
 		model:      pt.model,
 		effort:     pt.effort,
@@ -548,7 +543,7 @@ func (s *Server) messages(w http.ResponseWriter, r *http.Request) {
 			stopReason string
 			stopSeq    any
 		)
-		res, err := s.pool.run(ctx, s.Agy, turnIn, turn.thought, turn.delta, func(res Result) ([32]byte, bool) {
+		res, err := s.pool.run(ctx, s.Agy, turnIn, turn.thought, turn.delta, turn.isStopped, func(res Result) ([32]byte, bool) {
 			stopReason, stopSeq = turn.finishBlocks(res)
 			return messageDigest(message{Role: "assistant", Content: turn.emitted}), !turn.stopped
 		})
@@ -560,7 +555,7 @@ func (s *Server) messages(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var respMsg map[string]any
-	_, err = s.pool.run(ctx, s.Agy, turnIn, nil, nil, func(res Result) ([32]byte, bool) {
+	_, err = s.pool.run(ctx, s.Agy, turnIn, nil, nil, nil, func(res Result) ([32]byte, bool) {
 		respMsg = anthropicMessageWithTools(id, req.Model, res, pt.tag, pt.allowed, req.StopSequences, emitThinking)
 		blocks, _ := respMsg["content"].([]map[string]any)
 		return assistantBlocksDigest(blocks), respMsg["stop_reason"] != "stop_sequence"
@@ -1133,6 +1128,10 @@ func (s *streamTurn) openThinkingBlock() {
 	s.openBlock = blockThinking
 	s.send("content_block_start", map[string]any{"type": "content_block_start", "index": s.blockIdx,
 		"content_block": map[string]any{"type": "thinking", "thinking": ""}})
+}
+
+func (s *streamTurn) isStopped() bool {
+	return s.stopped
 }
 
 func (s *streamTurn) thought(chunk string) {

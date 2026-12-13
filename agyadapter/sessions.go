@@ -535,37 +535,12 @@ func (st *acpSessionStore) preferredToolTag(q sessionMatchQuery) string {
 	return bestTag
 }
 
-// matchSessionIDs returns the sessionIDs of the best continuation and fork
-// candidates for q so worker selection can prefer a worker that already has the
-// session loaded in memory without storing a duplicate *acpSession on the worker.
-func (st *acpSessionStore) matchSessionIDs(q sessionMatchQuery) (contID, forkID string) {
-	st.mu.Lock()
-	defer st.mu.Unlock()
-	st.loadLocked()
-	var bestContRank, bestForkRank int
-	for _, e := range st.entries {
-		if _, ok := e.matchesContinuation(q); ok {
-			if rank := len(e.msgHashes); contID == "" || rank > bestContRank {
-				contID = e.sessionID
-				bestContRank = rank
-			}
-		}
-		if p, _, _, ok := e.matchesFork(q); ok {
-			if forkID == "" || p > bestForkRank {
-				forkID = e.sessionID
-				bestForkRank = p
-			}
-		}
-	}
-	return contID, forkID
-}
-
 // claim atomically selects and leases the best available session for q:
 //  1. longest matching continuation (eligible when canResume or already loaded
-//     as preferSessionID), removed from st.entries until Commit/Abort;
+//     in the active ACP process), removed from st.entries until Commit/Abort;
 //  2. longest matching fork (when canFork), cloned without removing the parent;
 //  3. a fresh lease when no compatible session exists.
-func (st *acpSessionStore) claim(q sessionMatchQuery, canResume, canFork bool, preferSessionID string) *sessionLease {
+func (st *acpSessionStore) claim(q sessionMatchQuery, canResume, canFork bool, isLoaded func(string) bool) *sessionLease {
 	if st == nil {
 		return &sessionLease{kind: leaseFresh}
 	}
@@ -574,10 +549,11 @@ func (st *acpSessionStore) claim(q sessionMatchQuery, canResume, canFork bool, p
 
 	bestIdx := -1
 	bestRank := 0
-	bestPrefer := false
+	bestLoaded := false
 	var bestAdded []toolDef
 	for i, e := range st.entries {
-		if !canResume && e.sessionID != preferSessionID {
+		loaded := isLoaded != nil && isLoaded(e.sessionID)
+		if !canResume && !loaded {
 			continue
 		}
 		added, ok := e.matchesContinuation(q)
@@ -585,11 +561,10 @@ func (st *acpSessionStore) claim(q sessionMatchQuery, canResume, canFork bool, p
 			continue
 		}
 		rank := len(e.msgHashes)
-		pref := preferSessionID != "" && e.sessionID == preferSessionID
-		if bestIdx < 0 || rank > bestRank || (rank == bestRank && pref && !bestPrefer) {
+		if bestIdx < 0 || rank > bestRank || (rank == bestRank && loaded && !bestLoaded) {
 			bestIdx = i
 			bestRank = rank
-			bestPrefer = pref
+			bestLoaded = loaded
 			bestAdded = added
 		}
 	}
@@ -609,38 +584,9 @@ func (st *acpSessionStore) claim(q sessionMatchQuery, canResume, canFork bool, p
 	}
 
 	if canFork {
-		var (
-			forkCand   *acpSession
-			forkPrefix int
-			forkMsgID  string
-			forkAdded  []toolDef
-			forkPref   bool
-		)
-		for _, e := range st.entries {
-			p, msgID, added, ok := e.matchesFork(q)
-			if !ok {
-				continue
-			}
-			pref := preferSessionID != "" && e.sessionID == preferSessionID
-			if forkCand == nil || p > forkPrefix || (p == forkPrefix && pref && !forkPref) {
-				forkCand = e
-				forkPrefix = p
-				forkMsgID = msgID
-				forkAdded = added
-				forkPref = pref
-			}
-		}
-		if forkCand != nil {
-			cp := forkCand.clone()
+		if lease := st.claimForkLocked(q, isLoaded); lease.kind == leaseFork {
 			st.mu.Unlock()
-			return &sessionLease{
-				store:      st,
-				kind:       leaseFork,
-				session:    cp,
-				addedTools: forkAdded,
-				prefixLen:  forkPrefix,
-				forkMsgID:  forkMsgID,
-			}
+			return lease
 		}
 	}
 
@@ -648,34 +594,26 @@ func (st *acpSessionStore) claim(q sessionMatchQuery, canResume, canFork bool, p
 	return &sessionLease{store: st, kind: leaseFresh}
 }
 
-// claimFork selects the best fork candidate (used as a fallback if a claimed
-// continuation could not be resumed).
-func (st *acpSessionStore) claimFork(q sessionMatchQuery, preferSessionID string) *sessionLease {
-	if st == nil {
-		return &sessionLease{kind: leaseFresh}
-	}
-	st.mu.Lock()
-	defer st.mu.Unlock()
-	st.loadLocked()
+func (st *acpSessionStore) claimForkLocked(q sessionMatchQuery, isLoaded func(string) bool) *sessionLease {
 	var (
 		forkCand   *acpSession
 		forkPrefix int
 		forkMsgID  string
 		forkAdded  []toolDef
-		forkPref   bool
+		forkLoaded bool
 	)
 	for _, e := range st.entries {
 		p, msgID, added, ok := e.matchesFork(q)
 		if !ok {
 			continue
 		}
-		pref := preferSessionID != "" && e.sessionID == preferSessionID
-		if forkCand == nil || p > forkPrefix || (p == forkPrefix && pref && !forkPref) {
+		loaded := isLoaded != nil && isLoaded(e.sessionID)
+		if forkCand == nil || p > forkPrefix || (p == forkPrefix && loaded && !forkLoaded) {
 			forkCand = e
 			forkPrefix = p
 			forkMsgID = msgID
 			forkAdded = added
-			forkPref = pref
+			forkLoaded = loaded
 		}
 	}
 	if forkCand == nil {
@@ -689,6 +627,18 @@ func (st *acpSessionStore) claimFork(q sessionMatchQuery, preferSessionID string
 		prefixLen:  forkPrefix,
 		forkMsgID:  forkMsgID,
 	}
+}
+
+// claimFork selects the best fork candidate (used as a fallback if a claimed
+// continuation could not be resumed).
+func (st *acpSessionStore) claimFork(q sessionMatchQuery, isLoaded func(string) bool) *sessionLease {
+	if st == nil {
+		return &sessionLease{kind: leaseFresh}
+	}
+	st.mu.Lock()
+	defer st.mu.Unlock()
+	st.loadLocked()
+	return st.claimForkLocked(q, isLoaded)
 }
 
 func (st *acpSessionStore) estimateCalibrated(pt preparedTurn, msgs []message) (int, bool) {
