@@ -9,6 +9,7 @@ not gitignored is product and must be in the list; one that is gitignored
 REVIEW.md is on the surface because the nightly ledger promoter reads
 `git show origin/main:REVIEW.md` — only the root path keeps the ledger alive.
 """
+import re
 import subprocess
 from pathlib import Path
 
@@ -77,3 +78,40 @@ def test_libexec_tracks_no_build_output():
         ["git", "ls-files", "--", "libexec"], cwd=ROOT,
         capture_output=True, text=True, timeout=HANG_TIMEOUT).stdout.split()
     assert tracked == ["libexec/.gitkeep"], f"libexec/ tracks build output: {tracked}"
+
+
+def _makefile_head():
+    """The bytes rig reads when it decides where a `make` job runs."""
+    return (ROOT / "Makefile").read_bytes()[:4096].decode("utf-8", "replace")
+
+
+def test_the_makefile_declares_its_rig_needs_issue_1408():
+    """rig turns `make X` into this checkout's Makefile and ships it to a pool
+    node only when that file carries a `# rig-needs:` line in its first 4096
+    bytes (harness bin/rig carried_needs). With none, every `rig run cpu -- make
+    …` — the suite run a checkout dispatches off the interactive Mac — is pinned
+    to the submitting Mac with "it runs here" (#1408). The line names the tools
+    the targets exec; a name no node has parks the job at exit 75 instead of
+    pinning it, which is why the line must track what the targets actually run."""
+    declared = re.findall(r"^#\s*rig-needs:(.*)$", _makefile_head(), re.M)
+    assert declared, (
+        "Makefile carries no `# rig-needs:` line in its first 4096 bytes, so rig "
+        "pins every `make` job to the submitting Mac (#1408)")
+    assert declared[0].split() == ["go", "uv", "zsh", "curl"], (
+        "Makefile's `# rig-needs:` must name the tools its targets exec, "
+        f"got {declared[0].split()!r}")
+
+
+def test_the_makefile_records_the_rig_needs_trade_issue_1408():
+    """A declared tool no node has parks the job at exit 75 rather than pinning
+    it to the caller, so the line is only safe with that trade written beside
+    it: the next editor who adds a hard tool dependency knows what the cost is
+    before naming it."""
+    head = _makefile_head()
+    marker = re.search(r"^#\s*rig-needs:.*$", head, re.M)
+    assert marker, "the rig-needs line is missing; see test_the_makefile_declares_its_rig_needs_issue_1408"
+    beside = head[marker.end():].split("\n\n")[0]
+    assert "exit 75" in beside, (
+        "the comment beside `# rig-needs:` must name the exit 75 trade a tool "
+        "no node has costs, or the next editor cannot know it (#1408)")
+

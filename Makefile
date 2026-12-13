@@ -1,3 +1,5 @@
+# rig-needs: go uv zsh curl
+# rig reads this line (in the first 4096 bytes) to place `make` on a pool node with these tools; a name no node has parks the job at exit 75 instead of pinning it here.
 # ccmorph — test and release.
 #
 # `make release` exists because a release tarball must never be built from a
