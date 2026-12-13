@@ -7,6 +7,13 @@
 
 ## Unreleased
 
+## v0.6.5 — 2026-12-13
+
+### Fixed
+
+- `cli`: preserve Remote Control edge loopback proxy when `Entry` loads `local.sh`, re-apply host proxy vars after named launches leave the edge, and load host proxy vars for `ccmorph doctor` without applying host opt-ins (#1421).
+- `settingscompose`: strip `NO_PROXY`/`no_proxy` alongside proxy URL variables when projecting profile `settings.json` (#1403, #1421).
+
 ## v0.6.4 — 2026-12-13
 
 ### Added
