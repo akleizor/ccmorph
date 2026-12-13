@@ -7,6 +7,12 @@
 
 ## Unreleased
 
+## v0.6.8 — 2026-12-14
+
+### Added
+
+- `cli`: expose optional `cache_read`, `cache_write` (5m), and derived `cache_write_1h` rates in `ccmorph price --json` (#1433).
+
 ## v0.6.7 — 2026-12-13
 
 ### Fixed
