@@ -42,7 +42,11 @@ def _parse_job_shard() -> tuple[str, int, int]:
         return "all", 0, 1
     if spec in ("other", "cli", "util+other"):
         return spec, 0, 1
-    if spec.startswith("other-"):
+    if spec.startswith("cli+other-"):
+        mode, spec = "cli+other", spec[len("cli+other-"):]
+    elif spec.startswith("util+other-"):
+        mode, spec = "util+other", spec[len("util+other-"):]
+    elif spec.startswith("other-"):
         mode, spec = "other", spec[len("other-"):]
     else:
         mode = "sharded"
@@ -140,8 +144,13 @@ def main() -> int:
             sys.stdout.write(out)
         return rc
 
-    active_pkgs = ("cli",) if mode == "cli" else ("util",) if mode == "util+other" else SHARDED_PKGS
-    need_other = mode in ("all", "util+other")
+    active_pkgs = ("cli",) if mode in ("cli", "cli+other") else ("util",) if mode == "util+other" else SHARDED_PKGS
+    need_other = mode in ("all", "cli+other", "util+other")
+    if mode in ("cli+other", "util+other"):
+        other_idx, other_total = job_idx, job_total
+        job_idx, job_total = 0, 1
+    else:
+        other_idx, other_total = 0, 1
     prebuilt_other = _prebuilt_other_bins(prebuilt_dir, root) if (include_other and mode == "sharded") else []
     if include_other and mode == "sharded" and not prebuilt_other:
         print("test-go-variant: CCMORPH_GO_INCLUDE_OTHER=1 requires precompiled non-util/cli *.test binaries", file=sys.stderr)
@@ -180,7 +189,10 @@ def main() -> int:
 
         jobs: list[tuple[str, list[str], str]] = []
         if need_other and other_pkgs:
-            jobs.append(("== other packages", _other_cmd(flags, other_pkgs), root))
+            if other_total > 1:
+                other_pkgs = [p for i, p in enumerate(other_pkgs) if i % other_total == other_idx]
+            if other_pkgs:
+                jobs.append(("== other packages", _other_cmd(flags, other_pkgs), root))
         for i, (rel, binary) in enumerate(prebuilt_other):
             if i % job_total == job_idx:
                 jobs.append((
