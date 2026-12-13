@@ -337,6 +337,16 @@ type preparedTurn struct {
 	msgHashes      [][32]byte
 }
 
+func (pt preparedTurn) sessionConfig() sessionConfig {
+	return sessionConfig{
+		fingerprint: pt.fp,
+		effort:      pt.effort,
+		hasTools:    pt.hasActiveTools,
+		toolTag:     pt.tag,
+		toolDigests: pt.toolDigests,
+	}
+}
+
 func (s *Server) buildMessagesPrompt(req messagesRequest) (preparedTurn, error) {
 	tools, allowed, err := activeTools(req.Tools, req.ToolChoice)
 	if err != nil {
@@ -371,12 +381,9 @@ func (s *Server) buildMessagesPrompt(req messagesRequest) (preparedTurn, error) 
 		pt.hasActiveTools = true
 		pt.fp = acpSessionFingerprint(model, pt.cliJSONSchema, pt.baseSys)
 		if tag := s.pool.store.preferredToolTag(sessionMatchQuery{
-			fingerprint: pt.fp,
-			effort:      effort,
-			hasTools:    true,
-			tools:       tools,
-			toolDigests: pt.toolDigests,
-			msgHashes:   msgHashes,
+			cfg:       pt.sessionConfig(),
+			tools:     tools,
+			msgHashes: msgHashes,
 		}); tag != "" {
 			pt.tag = tag
 		} else {
@@ -473,7 +480,7 @@ func (s *Server) countTokens(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "invalid_request_error", err.Error())
 		return
 	}
-	if est, ok := s.pool.store.estimateCalibrated(pt.fp, pt, req.Messages); ok {
+	if est, ok := s.pool.store.estimateCalibrated(pt, req.Messages); ok {
 		writeJSON(w, http.StatusOK, map[string]int{"input_tokens": est})
 		return
 	}
@@ -516,15 +523,12 @@ func (s *Server) messages(w http.ResponseWriter, r *http.Request) {
 	}
 	turnIn := acpTurnInput{
 		opts:           opts,
+		cfg:            pt.sessionConfig(),
 		sys:            pt.sys,
 		messagesPrompt: pt.messagesPrompt,
 		fullPrompt:     pt.prompt,
 		fullMedia:      pt.media,
-		fingerprint:    pt.fp,
-		hasTools:       pt.hasActiveTools,
 		tools:          pt.tools,
-		toolDigests:    pt.toolDigests,
-		tag:            pt.tag,
 		msgHashes:      pt.msgHashes,
 		messages:       req.Messages,
 		toolFooter:     pt.toolFooter,

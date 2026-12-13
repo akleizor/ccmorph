@@ -6,6 +6,7 @@ import (
 	"maps"
 	"slices"
 	"sync"
+	"sync/atomic"
 	"time"
 	"unicode"
 
@@ -14,17 +15,78 @@ import (
 
 const acpMaxStoredSessions = 64
 
+// sessionConfig holds every request property that determines whether an
+// existing ACP session can be continued or forked for a follow-up turn.
+// Keeping these fields in one struct (and classifying every messagesRequest
+// field in tests) prevents compatibility checks from drifting apart.
+type sessionConfig struct {
+	fingerprint [32]byte
+	effort      string
+	hasTools    bool
+	toolTag     string
+	toolDigests map[string][32]byte
+}
+
+func (c sessionConfig) clone() sessionConfig {
+	return sessionConfig{
+		fingerprint: c.fingerprint,
+		effort:      c.effort,
+		hasTools:    c.hasTools,
+		toolTag:     c.toolTag,
+		toolDigests: maps.Clone(c.toolDigests),
+	}
+}
+
+// toolsCompatible reports whether want's tool set is a monotonic superset of c's
+// previously declared tools with unchanged definitions (and, when checkTag is
+// true and tools are active, a matching XML tool tag), returning only the newly
+// added tools to inject in the delta prompt.
+func (c sessionConfig) toolsCompatible(want sessionConfig, wantTools []toolDef, checkTag bool) ([]toolDef, bool) {
+	if c.hasTools != want.hasTools {
+		return nil, false
+	}
+	if !want.hasTools {
+		return nil, true
+	}
+	if checkTag && want.toolTag != "" && c.toolTag != want.toolTag {
+		return nil, false
+	}
+	for name, oldDigest := range c.toolDigests {
+		if cur, ok := want.toolDigests[name]; !ok || cur != oldDigest {
+			return nil, false
+		}
+	}
+	var added []toolDef
+	for _, t := range wantTools {
+		if _, existed := c.toolDigests[t.Name]; !existed {
+			added = append(added, t)
+		}
+	}
+	return added, true
+}
+
+// compatibleWith reports whether a session created with c can serve a turn
+// requesting want. Switching between explicit effort levels works via
+// session/set_config_option, whereas reverting from an explicit effort back to
+// unspecified default ("") cannot be applied (setEffort("") is a no-op) and
+// would leave agy stuck at the previous thought_level.
+func (c sessionConfig) compatibleWith(want sessionConfig, wantTools []toolDef, checkTag bool) ([]toolDef, bool) {
+	if c.fingerprint != want.fingerprint {
+		return nil, false
+	}
+	if want.effort == "" && c.effort != "" {
+		return nil, false
+	}
+	return c.toolsCompatible(want, wantTools, checkTag)
+}
+
 // acpSession records the conversation state held inside an ACP session so a
 // follow-up request can either continue the session in place, fork from an
 // earlier agent messageId on /rewind, resume across worker eviction or bridge
 // restart, or calibrate /v1/messages/count_tokens against agy's real usage.
 type acpSession struct {
 	sessionID       string
-	fingerprint     [32]byte
-	effort          string
-	hasTools        bool
-	toolTag         string
-	toolDigests     map[string][32]byte
+	cfg             sessionConfig
 	msgHashes       [][32]byte
 	turnMsgIDs      map[int]string
 	lastTotalTokens int
@@ -37,11 +99,7 @@ func (s *acpSession) clone() *acpSession {
 	}
 	return &acpSession{
 		sessionID:       s.sessionID,
-		fingerprint:     s.fingerprint,
-		effort:          s.effort,
-		hasTools:        s.hasTools,
-		toolTag:         s.toolTag,
-		toolDigests:     maps.Clone(s.toolDigests),
+		cfg:             s.cfg.clone(),
 		msgHashes:       slices.Clone(s.msgHashes),
 		turnMsgIDs:      maps.Clone(s.turnMsgIDs),
 		lastTotalTokens: s.lastTotalTokens,
@@ -50,57 +108,15 @@ func (s *acpSession) clone() *acpSession {
 }
 
 // sessionMatchQuery groups the per-turn matching inputs so continuation, fork,
-// and tag-lookup helpers do not thread seven positional arguments (including
-// adjacent string fields that could be transposed).
+// and tag-lookup helpers share one typed contract.
 type sessionMatchQuery struct {
-	fingerprint [32]byte
-	effort      string
-	hasTools    bool
-	toolTag     string
-	tools       []toolDef
-	toolDigests map[string][32]byte
-	msgHashes   [][32]byte
-}
-
-// effortCompatible reports whether s can serve a turn requesting incomingEffort.
-// Switching between explicit effort levels works via session/set_config_option,
-// whereas reverting from an explicit effort back to unspecified default ("")
-// cannot be applied (setEffort("") is a no-op) and would leave agy stuck at the
-// previous thought_level.
-func (s *acpSession) effortCompatible(incomingEffort string) bool {
-	return s != nil && (incomingEffort != "" || s.effort == "")
-}
-
-// toolsCompatible reports whether incoming tools are a monotonic superset of
-// the session's previously declared tools with unchanged definitions (and, when
-// tools are active, a matching XML tool tag), returning only the newly added
-// tools to inject in the delta prompt.
-func (s *acpSession) toolsCompatible(hasTools bool, tag string, tools []toolDef, incoming map[string][32]byte) ([]toolDef, bool) {
-	if s == nil || s.hasTools != hasTools {
-		return nil, false
-	}
-	if !hasTools {
-		return nil, true
-	}
-	if tag != "" && s.toolTag != tag {
-		return nil, false
-	}
-	for name, oldDigest := range s.toolDigests {
-		if cur, ok := incoming[name]; !ok || cur != oldDigest {
-			return nil, false
-		}
-	}
-	var added []toolDef
-	for _, t := range tools {
-		if _, existed := s.toolDigests[t.Name]; !existed {
-			added = append(added, t)
-		}
-	}
-	return added, true
+	cfg       sessionConfig
+	tools     []toolDef
+	msgHashes [][32]byte
 }
 
 func (s *acpSession) matchesPrefix(fp [32]byte, hashes [][32]byte, allowEqual bool) bool {
-	if s == nil || s.sessionID == "" || s.fingerprint != fp {
+	if s == nil || s.sessionID == "" || s.cfg.fingerprint != fp {
 		return false
 	}
 	if allowEqual {
@@ -114,20 +130,20 @@ func (s *acpSession) matchesPrefix(fp [32]byte, hashes [][32]byte, allowEqual bo
 }
 
 func (s *acpSession) matchesContinuation(q sessionMatchQuery) ([]toolDef, bool) {
-	if !s.effortCompatible(q.effort) || !s.matchesPrefix(q.fingerprint, q.msgHashes, false) {
+	if !s.matchesPrefix(q.cfg.fingerprint, q.msgHashes, false) {
 		return nil, false
 	}
-	return s.toolsCompatible(q.hasTools, q.toolTag, q.tools, q.toolDigests)
+	return s.cfg.compatibleWith(q.cfg, q.tools, true)
 }
 
 // matchesFork checks whether hashes diverged from s after a recorded assistant
 // messageId (e.g. Claude Code /rewind), returning the common prefix length,
 // the fork point messageId, and any monotonically added tools.
 func (s *acpSession) matchesFork(q sessionMatchQuery) (prefixLen int, forkMsgID string, added []toolDef, ok bool) {
-	if s == nil || s.sessionID == "" || s.fingerprint != q.fingerprint || len(s.turnMsgIDs) == 0 || !s.effortCompatible(q.effort) {
+	if s == nil || s.sessionID == "" || len(s.turnMsgIDs) == 0 {
 		return 0, "", nil, false
 	}
-	added, compat := s.toolsCompatible(q.hasTools, q.toolTag, q.tools, q.toolDigests)
+	added, compat := s.cfg.compatibleWith(q.cfg, q.tools, true)
 	if !compat {
 		return 0, "", nil, false
 	}
@@ -179,10 +195,10 @@ type persistedSessionRecord struct {
 func encodeSessionRecord(s *acpSession) persistedSessionRecord {
 	rec := persistedSessionRecord{
 		SessionID:       s.sessionID,
-		Fingerprint:     hex.EncodeToString(s.fingerprint[:]),
-		Effort:          s.effort,
-		HasTools:        s.hasTools,
-		ToolTag:         s.toolTag,
+		Fingerprint:     hex.EncodeToString(s.cfg.fingerprint[:]),
+		Effort:          s.cfg.effort,
+		HasTools:        s.cfg.hasTools,
+		ToolTag:         s.cfg.toolTag,
 		MsgHashes:       make([]string, len(s.msgHashes)),
 		TurnMsgIDs:      s.turnMsgIDs,
 		LastTotalTokens: s.lastTotalTokens,
@@ -191,9 +207,9 @@ func encodeSessionRecord(s *acpSession) persistedSessionRecord {
 	for i, h := range s.msgHashes {
 		rec.MsgHashes[i] = hex.EncodeToString(h[:])
 	}
-	if len(s.toolDigests) > 0 {
-		rec.ToolDigests = make(map[string]string, len(s.toolDigests))
-		for k, v := range s.toolDigests {
+	if len(s.cfg.toolDigests) > 0 {
+		rec.ToolDigests = make(map[string]string, len(s.cfg.toolDigests))
+		for k, v := range s.cfg.toolDigests {
 			rec.ToolDigests[k] = hex.EncodeToString(v[:])
 		}
 	}
@@ -244,12 +260,14 @@ func decodeSessionRecord(rec persistedSessionRecord) (*acpSession, bool) {
 		}
 	}
 	return &acpSession{
-		sessionID:       rec.SessionID,
-		fingerprint:     fp,
-		effort:          rec.Effort,
-		hasTools:        rec.HasTools,
-		toolTag:         rec.ToolTag,
-		toolDigests:     toolDigests,
+		sessionID: rec.SessionID,
+		cfg: sessionConfig{
+			fingerprint: fp,
+			effort:      rec.Effort,
+			hasTools:    rec.HasTools,
+			toolTag:     rec.ToolTag,
+			toolDigests: toolDigests,
+		},
 		msgHashes:       hashes,
 		turnMsgIDs:      rec.TurnMsgIDs,
 		lastTotalTokens: rec.LastTotalTokens,
@@ -257,13 +275,64 @@ func decodeSessionRecord(rec persistedSessionRecord) (*acpSession, bool) {
 	}, true
 }
 
-// acpSessionStore tracks recent ACP sessions in memory and optionally mirrors
-// them to an atomic JSON file so worker idle evictions, concurrent turns, and
-// bridge restarts can resume or fork existing agy sessions cleanly.
+type leaseKind int
+
+const (
+	leaseFresh leaseKind = iota
+	leaseContinue
+	leaseFork
+)
+
+// sessionLease is the sole handle by which an in-flight turn borrows or creates
+// an acpSession in acpSessionStore. Continue leases atomically remove their
+// entry from the store on claim so no second turn can concurrently mutate the
+// same upstream session; every lease settles at most once via Commit or Abort.
+type sessionLease struct {
+	store      *acpSessionStore
+	kind       leaseKind
+	session    *acpSession
+	addedTools []toolDef
+	prefixLen  int
+	forkMsgID  string
+	settled    atomic.Bool
+}
+
+func (l *sessionLease) Commit(updated *acpSession) {
+	if l == nil || !l.settled.CompareAndSwap(false, true) {
+		return
+	}
+	if l.store != nil && updated != nil && updated.sessionID != "" {
+		l.store.upsert(updated)
+	}
+}
+
+// Abort finishes a lease without committing a new turn. If this was a continue
+// lease whose upstream session was never prompted (mutated == false), the
+// untouched original entry is restored to the store; when mutated == true, the
+// entry stays evicted so a partially mutated prefix can never be replayed.
+func (l *sessionLease) Abort(mutated bool) {
+	if l == nil || !l.settled.CompareAndSwap(false, true) {
+		return
+	}
+	if l.store == nil || l.kind != leaseContinue || l.session == nil {
+		return
+	}
+	if !mutated {
+		l.store.upsert(l.session)
+	} else {
+		l.store.flush()
+	}
+}
+
+// acpSessionStore is the single owner of recent ACP session metadata in memory
+// and mirrors snapshots to an atomic JSON file off the hot mutex so worker
+// evictions, concurrent turns, and bridge restarts resume or fork cleanly.
 type acpSessionStore struct {
 	mu      sync.Mutex
+	saveMu  sync.Mutex
 	path    string
 	loaded  bool
+	saveSeq uint64
 	entries []*acpSession
 }
 
@@ -313,25 +382,48 @@ func (st *acpSessionStore) loadLocked() {
 	}
 }
 
-func (st *acpSessionStore) saveLocked() {
+func (st *acpSessionStore) snapshotLocked() (string, uint64, []persistedSessionRecord) {
 	if st.path == "" {
-		return
+		return "", 0, nil
 	}
+	st.saveSeq++
 	recs := make([]persistedSessionRecord, len(st.entries))
 	for i, e := range st.entries {
 		recs[i] = encodeSessionRecord(e)
+	}
+	return st.path, st.saveSeq, recs
+}
+
+func (st *acpSessionStore) writeSnapshot(path string, seq uint64, recs []persistedSessionRecord) {
+	if path == "" {
+		return
+	}
+	st.saveMu.Lock()
+	defer st.saveMu.Unlock()
+	st.mu.Lock()
+	stale := seq < st.saveSeq || st.path != path
+	st.mu.Unlock()
+	if stale {
+		return
 	}
 	data, err := json.Marshal(recs)
 	if err != nil {
 		return
 	}
 	_ = paths.AtomicWrite(paths.WriteIn{
-		Path:  st.path,
+		Path:  path,
 		Temp:  ".agy-sessions-*.tmp",
 		Data:  data,
 		Mode:  0o600,
 		Mkdir: 0o700,
 	})
+}
+
+func (st *acpSessionStore) flush() {
+	st.mu.Lock()
+	path, seq, recs := st.snapshotLocked()
+	st.mu.Unlock()
+	st.writeSnapshot(path, seq, recs)
 }
 
 func (st *acpSessionStore) upsert(s *acpSession) {
@@ -343,7 +435,6 @@ func (st *acpSessionStore) upsert(s *acpSession) {
 		cp.updatedAt = time.Now().Unix()
 	}
 	st.mu.Lock()
-	defer st.mu.Unlock()
 	st.loadLocked()
 	next := make([]*acpSession, 0, min(len(st.entries)+1, acpMaxStoredSessions))
 	next = append(next, cp)
@@ -357,7 +448,9 @@ func (st *acpSessionStore) upsert(s *acpSession) {
 		next = append(next, e)
 	}
 	st.entries = next
-	st.saveLocked()
+	path, seq, recs := st.snapshotLocked()
+	st.mu.Unlock()
+	st.writeSnapshot(path, seq, recs)
 }
 
 func (st *acpSessionStore) delete(sessionID string) {
@@ -365,15 +458,21 @@ func (st *acpSessionStore) delete(sessionID string) {
 		return
 	}
 	st.mu.Lock()
-	defer st.mu.Unlock()
 	st.loadLocked()
 	before := len(st.entries)
 	st.entries = slices.DeleteFunc(st.entries, func(e *acpSession) bool {
 		return e.sessionID == sessionID
 	})
+	var (
+		path string
+		seq  uint64
+		recs []persistedSessionRecord
+	)
 	if len(st.entries) != before {
-		st.saveLocked()
+		path, seq, recs = st.snapshotLocked()
 	}
+	st.mu.Unlock()
+	st.writeSnapshot(path, seq, recs)
 }
 
 // bestEntry returns a clone of the stored session with the highest positive
@@ -403,8 +502,8 @@ func (st *acpSessionStore) bestEntry(rankFn func(*acpSession) (int, bool)) *acpS
 // continuation or fork candidate (continuations strictly outranking forks) so a
 // restarted Server reuses the exact tag already baked into agy's history.
 func (st *acpSessionStore) preferredToolTag(q sessionMatchQuery) string {
-	q.hasTools = true
-	q.toolTag = ""
+	q.cfg.hasTools = true
+	q.cfg.toolTag = ""
 	st.mu.Lock()
 	defer st.mu.Unlock()
 	st.loadLocked()
@@ -414,12 +513,12 @@ func (st *acpSessionStore) preferredToolTag(q sessionMatchQuery) string {
 		bestRank   int
 	)
 	for _, e := range st.entries {
-		if e.toolTag == "" {
+		if e.cfg.toolTag == "" {
 			continue
 		}
 		if _, ok := e.matchesContinuation(q); ok {
 			if !bestIsCont || len(e.msgHashes) > bestRank {
-				bestTag = e.toolTag
+				bestTag = e.cfg.toolTag
 				bestIsCont = true
 				bestRank = len(e.msgHashes)
 			}
@@ -429,68 +528,182 @@ func (st *acpSessionStore) preferredToolTag(q sessionMatchQuery) string {
 			continue
 		}
 		if p, _, _, ok := e.matchesFork(q); ok && (bestTag == "" || p > bestRank) {
-			bestTag = e.toolTag
+			bestTag = e.cfg.toolTag
 			bestRank = p
 		}
 	}
 	return bestTag
 }
 
-// claimBestContinuation atomically finds and removes the longest matching
-// session from the store so only one in-flight turn can resume and mutate it.
-// Callers re-upsert it on recorded success (or if session/resume fails with a
-// transient error before session/prompt runs).
-func (st *acpSessionStore) claimBestContinuation(q sessionMatchQuery) (*acpSession, []toolDef) {
+// matchSessionIDs returns the sessionIDs of the best continuation and fork
+// candidates for q so worker selection can prefer a worker that already has the
+// session loaded in memory without storing a duplicate *acpSession on the worker.
+func (st *acpSessionStore) matchSessionIDs(q sessionMatchQuery) (contID, forkID string) {
 	st.mu.Lock()
 	defer st.mu.Unlock()
 	st.loadLocked()
+	var bestContRank, bestForkRank int
+	for _, e := range st.entries {
+		if _, ok := e.matchesContinuation(q); ok {
+			if rank := len(e.msgHashes); contID == "" || rank > bestContRank {
+				contID = e.sessionID
+				bestContRank = rank
+			}
+		}
+		if p, _, _, ok := e.matchesFork(q); ok {
+			if forkID == "" || p > bestForkRank {
+				forkID = e.sessionID
+				bestForkRank = p
+			}
+		}
+	}
+	return contID, forkID
+}
+
+// claim atomically selects and leases the best available session for q:
+//  1. longest matching continuation (eligible when canResume or already loaded
+//     as preferSessionID), removed from st.entries until Commit/Abort;
+//  2. longest matching fork (when canFork), cloned without removing the parent;
+//  3. a fresh lease when no compatible session exists.
+func (st *acpSessionStore) claim(q sessionMatchQuery, canResume, canFork bool, preferSessionID string) *sessionLease {
+	if st == nil {
+		return &sessionLease{kind: leaseFresh}
+	}
+	st.mu.Lock()
+	st.loadLocked()
+
 	bestIdx := -1
 	bestRank := 0
+	bestPrefer := false
 	var bestAdded []toolDef
 	for i, e := range st.entries {
+		if !canResume && e.sessionID != preferSessionID {
+			continue
+		}
 		added, ok := e.matchesContinuation(q)
 		if !ok {
 			continue
 		}
-		if rank := len(e.msgHashes); bestIdx < 0 || rank > bestRank {
+		rank := len(e.msgHashes)
+		pref := preferSessionID != "" && e.sessionID == preferSessionID
+		if bestIdx < 0 || rank > bestRank || (rank == bestRank && pref && !bestPrefer) {
 			bestIdx = i
 			bestRank = rank
+			bestPrefer = pref
 			bestAdded = added
 		}
 	}
-	if bestIdx < 0 {
-		return nil, nil
+	if bestIdx >= 0 {
+		best := st.entries[bestIdx]
+		st.entries = slices.Delete(st.entries, bestIdx, bestIdx+1)
+		path, seq, recs := st.snapshotLocked()
+		st.mu.Unlock()
+		st.writeSnapshot(path, seq, recs)
+		return &sessionLease{
+			store:      st,
+			kind:       leaseContinue,
+			session:    best.clone(),
+			addedTools: bestAdded,
+			prefixLen:  len(best.msgHashes),
+		}
 	}
-	best := st.entries[bestIdx]
-	st.entries = slices.Delete(st.entries, bestIdx, bestIdx+1)
-	st.saveLocked()
-	return best.clone(), bestAdded
+
+	if canFork {
+		var (
+			forkCand   *acpSession
+			forkPrefix int
+			forkMsgID  string
+			forkAdded  []toolDef
+			forkPref   bool
+		)
+		for _, e := range st.entries {
+			p, msgID, added, ok := e.matchesFork(q)
+			if !ok {
+				continue
+			}
+			pref := preferSessionID != "" && e.sessionID == preferSessionID
+			if forkCand == nil || p > forkPrefix || (p == forkPrefix && pref && !forkPref) {
+				forkCand = e
+				forkPrefix = p
+				forkMsgID = msgID
+				forkAdded = added
+				forkPref = pref
+			}
+		}
+		if forkCand != nil {
+			cp := forkCand.clone()
+			st.mu.Unlock()
+			return &sessionLease{
+				store:      st,
+				kind:       leaseFork,
+				session:    cp,
+				addedTools: forkAdded,
+				prefixLen:  forkPrefix,
+				forkMsgID:  forkMsgID,
+			}
+		}
+	}
+
+	st.mu.Unlock()
+	return &sessionLease{store: st, kind: leaseFresh}
 }
 
-func (st *acpSessionStore) findBestFork(q sessionMatchQuery) (*acpSession, int, string, []toolDef) {
-	best := st.bestEntry(func(e *acpSession) (int, bool) {
-		p, _, _, ok := e.matchesFork(q)
-		return p, ok
-	})
-	if best == nil {
-		return nil, 0, "", nil
+// claimFork selects the best fork candidate (used as a fallback if a claimed
+// continuation could not be resumed).
+func (st *acpSessionStore) claimFork(q sessionMatchQuery, preferSessionID string) *sessionLease {
+	if st == nil {
+		return &sessionLease{kind: leaseFresh}
 	}
-	p, msgID, added, _ := best.matchesFork(q)
-	return best, p, msgID, added
+	st.mu.Lock()
+	defer st.mu.Unlock()
+	st.loadLocked()
+	var (
+		forkCand   *acpSession
+		forkPrefix int
+		forkMsgID  string
+		forkAdded  []toolDef
+		forkPref   bool
+	)
+	for _, e := range st.entries {
+		p, msgID, added, ok := e.matchesFork(q)
+		if !ok {
+			continue
+		}
+		pref := preferSessionID != "" && e.sessionID == preferSessionID
+		if forkCand == nil || p > forkPrefix || (p == forkPrefix && pref && !forkPref) {
+			forkCand = e
+			forkPrefix = p
+			forkMsgID = msgID
+			forkAdded = added
+			forkPref = pref
+		}
+	}
+	if forkCand == nil {
+		return &sessionLease{store: st, kind: leaseFresh}
+	}
+	return &sessionLease{
+		store:      st,
+		kind:       leaseFork,
+		session:    forkCand.clone(),
+		addedTools: forkAdded,
+		prefixLen:  forkPrefix,
+		forkMsgID:  forkMsgID,
+	}
 }
 
-func (st *acpSessionStore) estimateCalibrated(fp [32]byte, pt preparedTurn, msgs []message) (int, bool) {
+func (st *acpSessionStore) estimateCalibrated(pt preparedTurn, msgs []message) (int, bool) {
+	want := pt.sessionConfig()
 	best := st.bestEntry(func(e *acpSession) (int, bool) {
-		if e.lastTotalTokens <= 0 || !e.matchesPrefix(fp, pt.msgHashes, true) {
+		if e.lastTotalTokens <= 0 || !e.matchesPrefix(want.fingerprint, pt.msgHashes, true) {
 			return 0, false
 		}
-		_, ok := e.toolsCompatible(pt.hasActiveTools, "", pt.tools, pt.toolDigests)
+		_, ok := e.cfg.toolsCompatible(want, pt.tools, false)
 		return len(e.msgHashes), ok
 	})
 	if best == nil {
 		return 0, false
 	}
-	added, _ := best.toolsCompatible(pt.hasActiveTools, "", pt.tools, pt.toolDigests)
+	added, _ := best.cfg.toolsCompatible(want, pt.tools, false)
 	est := best.lastTotalTokens
 	if len(pt.msgHashes) > len(best.msgHashes) || len(added) > 0 {
 		dp, dm := buildDeltaPrompt(msgs, len(best.msgHashes), pt.tag, added, pt.toolFooter)
