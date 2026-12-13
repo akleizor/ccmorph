@@ -7,6 +7,16 @@
 
 ## Unreleased
 
+## v0.6.6 — 2026-12-13
+
+### Changed
+
+- `router`: remove `.mcp.json` (`delegate` MCP server) from `share/claude-plugin-router` and update plugin docs/skill so Claude Code sessions route subagents natively through the `Agent` tool + `PreToolUse` hook + `agentproxy`/edge; pass `--strict-mcp-config` by default in `ccmorph router dispatch` so headless `-p` workers skip global MCP servers unless specific ones are attached via `-- --mcp-config FILE` (#1426).
+
+### Fixed
+
+- `rc-hosts`: document Homebrew add-on install, improve migration errors, and guard symlink loops (#1423).
+
 ## v0.6.5 — 2026-12-13
 
 ### Fixed
