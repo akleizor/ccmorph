@@ -60,10 +60,11 @@ def _script_dir(file: str) -> Path:
     p = Path(os.path.abspath(file))
     for _ in range(40):
         if not p.is_symlink():
-            break
+            return p.parent
         target = Path(os.readlink(p))
         p = Path(os.path.abspath(target if target.is_absolute() else p.parent / target))
-    return p.parent
+    import errno
+    raise OSError(errno.ELOOP, "too many levels of symbolic links", str(p))
 
 
 HERE = _script_dir(__file__)

@@ -8276,3 +8276,13 @@ def test_homebrew_opt_symlink_preserved_by_rc_and_supervisor(tmp_path, monkeypat
     assert rc_mod.HERE == opt_addons
     assert rc_mod.CORE == expected_core
     assert rc_mod.ADAPTER == expected_core
+
+    # A symlink loop raises ELOOP instead of returning a bogus directory
+    import errno
+    loop_a, loop_b = tmp_path / "loop_a", tmp_path / "loop_b"
+    loop_a.symlink_to(loop_b)
+    loop_b.symlink_to(loop_a)
+    for mod in (hosts_mod, rc_mod):
+        with pytest.raises(OSError) as exc:
+            mod._script_dir(str(loop_a))
+        assert exc.value.errno == errno.ELOOP

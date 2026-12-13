@@ -19,7 +19,7 @@ README = INSTALL.parent / "README.md"
 INVOCATION = re.compile(r"(?<![\w-])ccmorph-rc\s+(\S+)")
 
 
-def _run_install(script: Path, home: Path) -> dict:
+def _invoke_install(script: Path, home: Path) -> subprocess.CompletedProcess:
     # A stub launchctl: bootstrap must not reach the operator's real launchd.
     stub = home / "bin"
     stub.mkdir(parents=True, exist_ok=True)
@@ -28,8 +28,12 @@ def _run_install(script: Path, home: Path) -> dict:
     env = {k: v for k, v in os.environ.items() if not k.startswith(("CCMORPH_", "_CCMORPH_"))}
     env.update(HOME=str(home), ZDOTDIR=str(home), XDG_CONFIG_HOME=str(home / ".config"),
                PATH=f"{stub}:/usr/bin:/bin")
-    done = subprocess.run(["zsh", str(script)], env=env, text=True,
+    return subprocess.run(["zsh", str(script)], env=env, text=True,
                           capture_output=True, timeout=HANG_TIMEOUT)
+
+
+def _run_install(script: Path, home: Path) -> dict:
+    done = _invoke_install(script, home)
     assert done.returncode == 0, done.stdout + done.stderr
     return plistlib.loads((home / "Library/LaunchAgents/com.ccmorph.rc-hosts.plist").read_bytes())
 
@@ -62,7 +66,32 @@ def test_install_preserves_homebrew_opt_symlink(tmp_path):
     for cmd in ("ccmorph-rc", "ccmorph-rc-hosts"):
         assert os.readlink(home / ".local" / "bin" / cmd) == str(opt_addons / cmd)
     assert plist["ProgramArguments"][-1] == str(opt_addons / "ccmorph-rc-hosts")
-    assert "Cellar" not in plist["ProgramArguments"][-1]
+
+
+def test_install_refuses_foreign_symlink_with_uninstall_hint(tmp_path):
+    """Migrating from a clone to Homebrew refuses to clobber the old link:
+    names the existing target and quotes its --uninstall command when present,
+    or advises removing the link when the old installer is gone."""
+    home = tmp_path / "home"
+    old_dir = tmp_path / "old clone" / "addons" / "remote-control"
+    old_dir.mkdir(parents=True)
+    old_installer = old_dir / "install.sh"
+    old_installer.write_text("#!/bin/zsh\n")
+    local_bin = home / ".local" / "bin"
+    local_bin.mkdir(parents=True)
+    (local_bin / "ccmorph-rc").symlink_to(old_dir / "ccmorph-rc")
+
+    done = _invoke_install(INSTALL, home)
+    assert done.returncode != 0
+    assert str(old_dir / "ccmorph-rc") in done.stderr
+    assert f'"{old_installer}" --uninstall' in done.stderr
+
+    old_installer.unlink()
+    gone = _invoke_install(INSTALL, home)
+    assert gone.returncode != 0
+    assert str(old_dir / "ccmorph-rc") in gone.stderr
+    assert "--uninstall" not in gone.stderr
+    assert "remove it" in gone.stderr
 
 
 def test_every_example_writes_the_profile_where_a_profile_goes():
@@ -81,15 +110,12 @@ def test_every_example_writes_the_profile_where_a_profile_goes():
 
 
 def test_the_page_opens_with_requirements_and_reach_before_the_first_command():
-    """Issue #276: the page opened with `addons/remote-control/install.sh`, a
-    path that exists only inside a source checkout, although the main README
-    installs ccmorph three ways — and Homebrew ships no addons folder, and the
-    one-line installer deletes its download afterwards, so neither reader can
-    run that line. It also never said what the add-on needs. Before the first
-    `ccmorph-rc` invocation, the page must name its requirements and every
-    install route, and carry the commands that get a working clone."""
+    """Issue #276: before the first `ccmorph-rc` invocation, the page must name
+    its requirements and every install route (Homebrew opt-in add-on, source
+    clone, and one-line installer caveat) with runnable install commands."""
     text = README.read_text(encoding="utf-8")
     opening = text.split("ccmorph-rc <route-profile>", 1)[0]
     for word in ("macOS", "Python", "Homebrew", "one-line", "clone"):
         assert word in opening, f"the opening no longer names {word}"
+    assert '"$(brew --prefix ccmorph)/libexec/addons/remote-control/install.sh"' in opening
     assert "git clone" in opening and "addons/remote-control/install.sh" in opening
