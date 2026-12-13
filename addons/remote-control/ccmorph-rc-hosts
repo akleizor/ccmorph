@@ -977,13 +977,13 @@ class Host:
             if POLL_OK.search(line):
                 if self._pty_denied_this_pass:
                     # Two files, one scan: this 200 and a PTY denial read in
-                    # the same pass carry no order between them, and dict
-                    # order reads the PTY first — so this 200 may predate that
-                    # denial, which is the last fact of the run, not something
-                    # it recovered from. Recovery needs a 200 first read after
-                    # the denial (a later scan proves it, or the same debug
-                    # file's own line order does); a same-batch cross-file 200
-                    # proves nothing and clears nothing.
+                    # the same pass carry no order between them (scan_run reads
+                    # the PTY first only so this flag is known here), so this
+                    # 200 may predate that denial -- which is then the last
+                    # fact of the run, not something it recovered from.
+                    # Recovery needs a 200 first read after the denial: a later
+                    # scan proves it, or the same debug file's own line order
+                    # does. A same-pass cross-file 200 clears nothing.
                     return
                 self.denial_phase = None       # the bridge is polling again: recovered
                 self.clear_blocked()
