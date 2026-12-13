@@ -7,6 +7,12 @@
 
 ## Unreleased
 
+## v0.6.9 — 2026-12-14
+
+### Fixed
+
+- `agyadapter`: persist `tool_tag` and `effort` in ACP session records (reusing the persisted tag across bridge restarts and starting fresh when reverting from explicit effort to default), bound `session/close` with a 2s cancellation watch, accept `"arguments"` as a tool-input alias, fix pool `warming` waiter ownership, keep full `toolDigests` across forced `tool_choice`, skip persisting truncated streaming `tool_use` turns, and close dead idle workers synchronously (#1436).
+
 ## v0.6.8 — 2026-12-14
 
 ### Added
