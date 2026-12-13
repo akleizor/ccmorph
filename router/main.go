@@ -64,8 +64,9 @@ runs, no route is reserved, and report counts nothing for the preview.
                 ignores --id
   -- FLAGS      pass FLAGS to the worker's claude; --model, --effort, -p
                 and a second -- belong to the dispatch and are refused there.
-                Workers run with --strict-mcp-config so global MCP servers are
-                skipped; pass -- --mcp-config FILE to attach specific servers
+                Workers run with --strict-mcp-config and default both prompt
+                cache TTLs to 5m via --settings; pass -- --mcp-config FILE or
+                explicit TTL env keys in --settings to override
 A failed run is retried once, on the next profile, only when the account
 refused it (quota or auth) before the worker ran any tool. A caller's CCMORPH_TASK tags the worker's spend.
   --dry-run     print the pick only: run nothing, reserve no route, and add

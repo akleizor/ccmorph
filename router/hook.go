@@ -259,7 +259,7 @@ func PostToolUse(in io.Reader, w io.Writer) {
 		hard = hardFailure(text, false, status)
 	}
 	if hard == "" && failed {
-		hard = "error" // Delegate's status != 0 fallback: a failed run is never a real answer
+		hard = "error" // Dispatch's status != 0 fallback: a failed run is never a real answer
 	}
 	if hint := completeWithUsage(c, ev.ToolUseID, text, hard, responseUsage(resp)); hint != "" {
 		hookOut(w, map[string]any{"hookSpecificOutput": map[string]any{"hookEventName": "PostToolUse", "additionalContext": hint}})

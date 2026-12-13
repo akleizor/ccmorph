@@ -2138,11 +2138,11 @@ keeping native Agent subagents. The hooks never deny a call: an unroutable pick,
 no pick, or a delegated worker's own Agent call runs as written. An Agent call
 with an explicit model, or a fork, is never touched (promise 2).
 
-For standalone CLI delegation outside Claude Code (and the opt-in `ccmorph router
-mcp` server), `ccmorph router dispatch` runs a brief through `ccmorph run
-<profile> --model <id> -- --effort <e> --strict-mcp-config -p`, skipping global
-MCP servers by default (callers can attach specific servers via `-- --mcp-config
-<file>`).
+For standalone CLI delegation outside Claude Code, `ccmorph router dispatch`
+runs a brief through `ccmorph run <profile> --model <id> -- --effort <e>
+--strict-mcp-config --settings <5m cache TTL> -p`, skipping global MCP servers
+and defaulting both prompt cache TTLs to 5m (callers can attach specific servers
+via `-- --mcp-config <file>` or override TTL keys in `-- --settings`).
 
 In a Remote Control edge session (section on `ccmorph-rc`), a pick on any
 profile still runs as Claude Code's own subagent. The Agent tool takes only
