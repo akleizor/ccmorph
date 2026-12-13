@@ -7,6 +7,21 @@
 
 ## Unreleased
 
+## v0.6.11 — 2026-12-14
+
+### Fixed
+
+- `router`: replace fleet-pooled reliability shrinkage with an optimistic healthy-route `Beta(2, 0)` prior so untested routes start at parity without other providers' outages bleeding in; canonicalize `[1m]` and effort suffixes via `util.StripAgyEffortSuffix` in `qualityKey`; scale the tie band to `max($0.01, 5%)` and restrict runway tie-breaking to behind-pace plans (`R >= 1`); delete unreachable `router.Classify` and `router.registeredPools`, retire unused `router mcp`, and add a pinned `deadcode` gate (#1445).
+
+### Added
+
+- `rc`: honor exact-ID `model_map` overrides before family tier pinning (#1443).
+
+### Changed
+
+- `agyadapter`: unify on the single incremental XML parser, drop the CLI `-p=` fallback (#1444), and consolidate session ownership into `sessionLease` and `sessionConfig` (#1447).
+- `ci`: shard Go tests 10-way within the 20-VM cap and fix concurrent store flake (#1442).
+
 ## v0.6.10 — 2026-12-14
 
 ### Added
