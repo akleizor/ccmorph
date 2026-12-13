@@ -341,10 +341,6 @@ func Options(t Task, profiles []Profile, labels func(profile, model string) (Lab
 		return nil, nil, fmt.Errorf("task needs a valid kind and tier")
 	}
 	order := familyOrder(kinds, t.Kind, t.Lang)
-	capable := order
-	if len(capable) == 0 && t.Kind == "x" {
-		capable = []string{"grok"}
-	}
 	wantEffort := Efforts[t.Tier]
 	if pin.Effort != "" {
 		wantEffort = pin.Effort
@@ -381,18 +377,14 @@ func Options(t Task, profiles []Profile, labels func(profile, model string) (Lab
 			switch {
 			case !ok || l.Family == "" || (l.Tier != "" && Efforts[l.Tier] == ""):
 				reason = "no family label"
-			case (t.Kind == "search" || t.Kind == "x" || t.Kind == "image_gen") && !slices.Contains(capable, l.Family):
+			case (t.Kind == "search" || t.Kind == "x") && !slices.Contains(order, l.Family):
 				reason = "no " + t.Kind + " capability in config"
-			case t.Kind == "image_gen" && !l.ImageGen && !imageWord.MatchString(m):
+			case t.Kind == "image_gen" && !l.ImageGen && (!slices.Contains(order, l.Family) || !imageWord.MatchString(m)):
 				reason = "cannot generate images"
 			case t.Kind != "image_gen" && (l.ImageGen || imageWord.MatchString(m)):
 				reason = "image generation model only"
 			case t.Kind == "vision" && !visionCapable(m, l):
 				reason = "cannot read images"
-			// Mechanical work wants the cheapest families, which many profiles
-			// do not serve at all: its order ranks a top pick, never empties it.
-			case t.Tier == "top" && t.Kind != "mechanical" && len(order) > 0 && !slices.Contains(order[:min(2, len(order))], l.Family):
-				reason = "outside the kind's top two families"
 			case poolSpent(p, m, now):
 				reason = "its quota pool is used up"
 			}
