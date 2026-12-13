@@ -93,9 +93,6 @@ func Decide(c Config, r Request) (Decision, error) {
 	if r.Tier == "" {
 		d.Task = Capped(d.Task, c.TierCap)
 	}
-	if d.Task.Kind == "writing" {
-		d.Task.Lang = writtenLang(r.Prompt)
-	}
 	if r.Profile != "" && r.Model != "" {
 		// A named profile and model is the caller's choice: run it as named, past
 		// every routing filter (disabled, reserved, advisor-only), or fail loudly.
@@ -206,9 +203,6 @@ func reserve(id string, d Decision, brief string, extra Row) {
 	if d.Pick.Pool != "" {
 		row["pool"] = d.Pick.Pool
 	}
-	if d.Task.Lang != "" {
-		row["lang"] = d.Task.Lang
-	}
 	for k, v := range extra {
 		row[k] = v
 	}
@@ -315,10 +309,7 @@ func Dispatch(ctx context.Context, r Request, cwd string) Outcome {
 		case w.status == 124 || w.status == 137:
 			hard = "timeout"
 		default:
-			hard = hardFailure(w.answer+"\n"+w.errText, w.status != 0, "")
-		}
-		if hard == "" && w.status != 0 {
-			hard = "error"
+			hard = classifyFailure(c, w.answer+"\n"+w.errText, w.status != 0, "")
 		}
 		o.Out, o.Status = w.out, w.status
 		if hard != "" {
@@ -639,27 +630,23 @@ func readStream(raw string) (answer string, toolRan, ok bool) {
 }
 
 var (
-	failurePatterns = []struct {
+	protocolFailures = []struct {
 		kind string
 		re   *regexp.Regexp
 	}{
-		{"quota", regexp.MustCompile(`(?i)\b(quota|rate.?limit|usage limit|monthly budget cap|429)\b`)},
-		// The bare word "auth" is a refusal only beside failed/required, the
-		// context errorOpening names below: Claude Code prints a routine startup
-		// warning naming an "auth source" on every run, and its lone word would
-		// otherwise hide the real failure (a gateway 500, a TLS timeout) behind auth.
-		{"auth", regexp.MustCompile(`(?i)\b(authentication|authorization|unauthorized|forbidden|401|403)\b|\bauth\s+(?:failed|required)\b`)},
-		{"timeout", regexp.MustCompile(`(?i)\b(timed?\s*out|timeout|deadline exceeded)\b`)},
+		{"quota", regexp.MustCompile(`(?i)\b429\b|monthly budget cap`)},
+		{"auth", regexp.MustCompile(`\b(?:401|403)\b`)},
+		{"timeout", regexp.MustCompile(`(?i)\b(?:timed?\s*out|timeout|deadline exceeded)\b`)},
 	}
-	errorOpening = regexp.MustCompile(`(?i)^\s*(?:(?:api )?(?:error|failed)\s*:|(?:quota|rate.?limit|usage limit|monthly budget cap) (?:exceeded|reached)|` +
-		`(?:auth(?:entication|orization)?) (?:failed|required)|unauthorized\b|forbidden\b|(?:request )?(?:timed?\s*out|timeout)\b)`)
+	cliErrorPrefix = regexp.MustCompile(`(?i)^\s*(?:(?:api )?(?:error|failed)\s*:|monthly budget cap\b)`)
 )
 
-// hardFailure names a failed run: quota and auth are the account's refusal,
-// anything else one model's failure. "" is a real answer.
+// hardFailure detects structured protocol/transport failures (HTTP 429/401/403,
+// ccmorph's own monthly budget cap notice, Go transport timeouts, empty output)
+// without English keyword heuristics.
 func hardFailure(text string, isError bool, status string) string {
-	isError = isError || errorOpening.MatchString(text)
-	for _, p := range failurePatterns {
+	isError = isError || cliErrorPrefix.MatchString(text)
+	for _, p := range protocolFailures {
 		if p.re.MatchString(status) || isError && p.re.MatchString(text) {
 			return p.kind
 		}
@@ -668,6 +655,21 @@ func hardFailure(text string, isError bool, status string) string {
 		return "empty"
 	}
 	return ""
+}
+
+// classifyFailure identifies a failed run using protocol codes first, then
+// model judgment via the configured decider/classifier for unstructured errors.
+func classifyFailure(c Config, text string, isError bool, status string) string {
+	if kind := hardFailure(text, isError, status); kind != "" {
+		return kind
+	}
+	if !isError {
+		return ""
+	}
+	if kind := judgeFailure(c.Decider, c.Classifier, text, judgeTimeout); kind != "" {
+		return kind
+	}
+	return "error"
 }
 
 // turnUsage holds summed token counts captured from a completed subagent run.
@@ -808,11 +810,11 @@ func completeWithUsage(c Config, id, text, hard string, usage turnUsage) string 
 	if row["escalated"] == true {
 		return "router: quality failed after the one escalation; return the failure to the main agent."
 	}
-	lang, _ := row["lang"].(string)
-	families := familyOrder(c.Kinds, fmt.Sprint(row["kind"]), lang)
-	if len(families) == 0 {
-		return fmt.Sprintf("router: quality fail; %s has no rank-1 family configured. Return to the main agent.", row["kind"])
+	families := c.Kinds[fmt.Sprint(row["kind"])]
+	if len(families) > 0 {
+		return fmt.Sprintf("router: quality fail. Escalate once: rerun the same %s brief at top tier on family %s. "+
+			"If this was already the escalation, return the failure to the main agent.", row["kind"], families[0])
 	}
-	return fmt.Sprintf("router: quality fail. Escalate once: rerun the same %s brief at top tier on family %s. "+
-		"If this was already the escalation, return the failure to the main agent.", row["kind"], families[0])
+	return fmt.Sprintf("router: quality fail. Escalate once: rerun the same %s brief at top tier. "+
+		"If this was already the escalation, return the failure to the main agent.", row["kind"])
 }

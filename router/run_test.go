@@ -145,7 +145,7 @@ func TestDispatchCarriesTheBackoffNoteOfARetriedRoute(t *testing.T) {
 	hookEnv(t, true)
 	fakeWorker(t, `HERE=${0%/*}
 if [ -f "$HERE/ran" ]; then printf '%s' 'a decent answer'; exit 0; fi
-: > "$HERE/ran"; printf 'quota exceeded' ; exit 1`)
+: > "$HERE/ran"; printf 'API Error: 429 quota exceeded' ; exit 1`)
 	var out, errOut bytes.Buffer
 	if code := Main([]string{"dispatch", "--kind", "code", "--tier", "mid", "fix the bug"}, strings.NewReader(""), &out, &errOut); code != 0 {
 		t.Fatalf("dispatch exit %d: %s", code, errOut.String())

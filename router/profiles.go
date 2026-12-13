@@ -14,6 +14,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
 	"syscall"
 	"time"
 
@@ -117,9 +118,6 @@ func readServed(name string) (served, error) {
 		}
 	}
 	sort.Strings(s.models)
-	if len(s.models) == 0 && f["provider"] == "codex" {
-		s.models = []string{"luna", "terra", "sol"}
-	}
 	return s, nil
 }
 
@@ -913,7 +911,9 @@ func applyConfigLabel(l, fixed Label) Label {
 func labelerWith(c Config, profiles []Profile, d *Decider, cls *ClassifierConfig, deadline time.Time, readOnly bool) func(string, string) (Label, bool) {
 	type pmKey struct{ profile, model string }
 	perProfile := map[pmKey]Label{}
-	judged := map[string]Label{}
+	pending := map[pmKey]string{} // pmKey -> canonical model awaiting judge
+	var toJudge []string
+	seenJudge := map[string]bool{}
 	heur := map[string]Label{}
 	aliasCache := map[string]map[string]string{}
 	seenModel := map[string]bool{}
@@ -962,16 +962,37 @@ func labelerWith(c Config, profiles []Profile, d *Decider, cls *ClassifierConfig
 			}
 			// Priority 3 & 4: judge by canonical base model (cached once judged) or neutral Tier == "".
 			cm := canonicalQualityModel(m)
-			l, ok := judged[cm]
-			if !ok {
+			pending[pmKey{p.Name, m}] = cm
+			if !seenJudge[cm] {
+				seenJudge[cm] = true
+				toJudge = append(toJudge, cm)
+			}
+		}
+	}
+	judged := make(map[string]Label, len(toJudge))
+	if len(toJudge) > 0 {
+		results := make([]Label, len(toJudge))
+		sem := make(chan struct{}, min(8, len(toJudge)))
+		var wg sync.WaitGroup
+		for i, cm := range toJudge {
+			wg.Add(1)
+			go func(idx int, model string) {
+				defer wg.Done()
+				sem <- struct{}{}
+				defer func() { <-sem }()
 				left := time.Until(deadline)
 				if deadline.IsZero() {
-					left = 3 * time.Second
+					left = judgeTimeout
 				}
-				l = labelModel(cm, d, cls, min(left, 3*time.Second), readOnly)
-				judged[cm] = l
-			}
-			perProfile[pmKey{p.Name, m}] = l
+				results[idx] = labelModel(model, d, cls, min(left, judgeTimeout), readOnly)
+			}(i, cm)
+		}
+		wg.Wait()
+		for i, cm := range toJudge {
+			judged[cm] = results[i]
+		}
+		for k, cm := range pending {
+			perProfile[k] = judged[cm]
 		}
 	}
 	prices := blendedPrices(models)

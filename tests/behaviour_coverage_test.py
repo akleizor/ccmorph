@@ -2347,12 +2347,12 @@ def test_router_dispatch_dry_run_leaves_no_route(box, enabled, history, mode):
             assert set(d) <= {'pick', 'task', 'shortlist', 'dropped', 'notes'}, sorted(d)
             assert d['pick']['profile'] == 'apiter' and d['pick']['model'] == 'gpt-terra', d['pick']
             assert d['pick']['effort'] == 'medium', d['pick']
-            assert d['task']['kind'] == 'writing' and d['task']['tier'] == 'mid', d['task']
+            assert d['task']['kind'] == 'code' and d['task']['tier'] == 'mid', d['task']
             assert [o['profile'] for o in d['shortlist']] == ['apiter', 'apimini'], d['shortlist']
             assert 'apioff: disabled' in d['dropped'], d['dropped']
         else:
             assert '→ apiter · gpt-terra · effort medium' in out, out
-            assert 'writing / mid · api · λ 1.00 (api)' in out, out
+            assert 'code / mid · api · λ 1.00 (api)' in out, out
         if mode == ('--explain',):
             assert 'dropped: apioff: disabled' in out, out
             assert 'apiter · gpt-terra · λ 1.00 (api)' in out, out

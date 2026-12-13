@@ -49,18 +49,6 @@ type Config struct {
 	TimeValue float64 `json:"time_value,omitempty"`
 }
 
-var defaultKinds = map[string][]string{
-	"writing":    {"gemini", "claude", "gpt"},
-	"writing_zh": {"deepseek", "gemini", "claude", "gpt"},
-	"mechanical": {"qwen", "deepseek"},
-	"code":       {"claude", "gpt"},
-	"design":     {"claude", "gpt"},
-	"search":     {"grok", "gemini-flash", "qwen"},
-	"vision":     {"gemini", "gemini-flash", "claude", "gpt"},
-	"x":          {"grok"},
-	"image_gen":  {"gpt"},
-}
-
 func ConfigPath() string { return filepath.Join(paths.ProfileRoot(), "router.json") }
 
 func routerDir() string { return filepath.Join(paths.StateDir(), "router") }
@@ -76,21 +64,6 @@ func LoadConfig() (Config, error) {
 		if err := json.Unmarshal(b, &c); err != nil {
 			return c, err
 		}
-	}
-	// A kind router.json names replaces that kind's default; a kind it omits
-	// keeps it, except image_gen: its families are the only ones allowed to
-	// generate (and bill) images, so a config that names kinds without it
-	// keeps image generation off as before.
-	_, named := c.Kinds["image_gen"]
-	kinds := maps.Clone(defaultKinds)
-	if c.Kinds != nil && !named {
-		delete(kinds, "image_gen")
-	}
-	maps.Copy(kinds, c.Kinds)
-	c.Kinds = kinds
-	if c.TierCap == nil {
-		// Size benchmarks rank coding and reasoning, not prose.
-		c.TierCap = map[string]string{"writing": "mid"}
 	}
 	if c.Timeout <= 0 || math.IsNaN(c.Timeout) || math.IsInf(c.Timeout, 0) {
 		c.Timeout = 3600

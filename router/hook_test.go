@@ -739,7 +739,7 @@ func TestPreToolUseHandsAnotherProfilesPickToTheAgentProxy(t *testing.T) {
 
 	// A provider or another subscription account is left for the proxy too.
 	for _, typ := range []string{"provider", "sub"} {
-		if err := os.WriteFile(filepath.Join(root, "there.conf"), []byte("type="+typ+"\nprovider=codex\nemail=a@b\n"), 0o600); err != nil {
+		if err := os.WriteFile(filepath.Join(root, "there.conf"), []byte("type="+typ+"\nprovider=codex\nemail=a@b\nmodel=gpt-6.1-terra\n"), 0o600); err != nil {
 			t.Fatal(err)
 		}
 		out.Reset()

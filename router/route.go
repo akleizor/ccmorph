@@ -27,18 +27,6 @@ type Task struct {
 	Kind   string `json:"kind"`
 	Tier   string `json:"tier"`
 	Source string `json:"source"`
-	// Lang is "zh" for writing whose text is Chinese; its families then come
-	// from the writing_zh order.
-	Lang string `json:"lang,omitempty"`
-}
-
-// familyOrder is the kind's family preference: Chinese writing takes
-// writing_zh when one is set, every other task its kind's own order.
-func familyOrder(kinds map[string][]string, kind, lang string) []string {
-	if zh := kinds["writing_zh"]; kind == "writing" && lang == "zh" && len(zh) > 0 {
-		return zh
-	}
-	return kinds[kind]
 }
 
 // Window is one quota window: Used is the share spent (0..1), times are Unix seconds.
@@ -221,20 +209,9 @@ func Slack(p Profile, now float64, model string) float64 {
 	return 100 * best
 }
 
-var visionWord = regexp.MustCompile(`(?:^|[-_/])(?:vl|vision)(?:$|[-_/])`)
-
-func visionCapable(model string, l Label) bool {
-	if l.Vision != nil {
-		return *l.Vision
-	}
-	switch l.Family {
-	case "claude", "gpt", "gemini", "gemini-flash":
-		return true
-	}
-	return visionWord.MatchString(strings.ToLower(model))
+func visionCapable(l Label) bool {
+	return l.Vision == nil || *l.Vision
 }
-
-var imageWord = regexp.MustCompile(`(?i)image|dall-e|imagen`)
 
 // Capped stops a kind whose quality does not grow with model size at its tier.
 func Capped(t Task, caps map[string]string) Task {
@@ -340,7 +317,7 @@ func Options(t Task, profiles []Profile, labels func(profile, model string) (Lab
 	if !slices.Contains(Kinds, t.Kind) || Efforts[t.Tier] == "" {
 		return nil, nil, fmt.Errorf("task needs a valid kind and tier")
 	}
-	order := familyOrder(kinds, t.Kind, t.Lang)
+	order := kinds[t.Kind]
 	wantEffort := Efforts[t.Tier]
 	if pin.Effort != "" {
 		wantEffort = pin.Effort
@@ -379,11 +356,11 @@ func Options(t Task, profiles []Profile, labels func(profile, model string) (Lab
 				reason = "no family label"
 			case (t.Kind == "search" || t.Kind == "x") && !slices.Contains(order, l.Family):
 				reason = "no " + t.Kind + " capability in config"
-			case t.Kind == "image_gen" && !l.ImageGen && (!slices.Contains(order, l.Family) || !imageWord.MatchString(m)):
+			case t.Kind == "image_gen" && !l.ImageGen:
 				reason = "cannot generate images"
-			case t.Kind != "image_gen" && (l.ImageGen || imageWord.MatchString(m)):
+			case t.Kind != "image_gen" && l.ImageGen:
 				reason = "image generation model only"
-			case t.Kind == "vision" && !visionCapable(m, l):
+			case t.Kind == "vision" && !visionCapable(l):
 				reason = "cannot read images"
 			case poolSpent(p, m, now):
 				reason = "its quota pool is used up"
