@@ -17,8 +17,8 @@ import tempfile
 import time
 from concurrent.futures import ThreadPoolExecutor
 
-SHARDED_PKGS = ("util", "cli", "agyadapter")
-PKG_SHARD_CAP = {"cli": 8, "agyadapter": 3}
+SHARDED_PKGS = ("util", "cli", "agyadapter", "ctxwindow")
+PKG_SHARD_CAP = {"cli": 8, "agyadapter": 3, "ctxwindow": 3}
 
 
 def _reset_signals() -> None:

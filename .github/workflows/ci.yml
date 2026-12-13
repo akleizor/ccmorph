@@ -298,9 +298,13 @@ jobs:
           compression-level: 0
 
   lint-go:
-    name: lint-go (ubuntu-24.04)
+    name: lint-go (ubuntu-24.04, ${{ matrix.check }})
     needs: plan
     if: ${{ !cancelled() && needs.plan.outputs.skip != 'true' && needs.plan.outputs.run_go == 'true' }}
+    strategy:
+      fail-fast: false
+      matrix:
+        check: [boundaries-vet, deadcode]
     timeout-minutes: 15
     runs-on: ubuntu-24.04
     env:
@@ -312,6 +316,7 @@ jobs:
         with:
           go-version-file: go.mod
       - name: gofmt check
+        if: matrix.check == 'boundaries-vet'
         run: |
           unformatted=$(gofmt -l .)
           if [ -n "$unformatted" ]; then
@@ -326,19 +331,25 @@ jobs:
         with:
           path: ~/go/bin
           key: go-lint-tools-${{ runner.os }}-${{ runner.arch }}-${{ env.GO_ARCH_LINT_VERSION }}-${{ env.DEADCODE_VERSION }}
-      - name: import boundaries, deadcode and go vet
+      - name: run ${{ matrix.check }}
         run: |
           if [ "${{ steps.archlint.outputs.cache-hit }}" != "true" ]; then
             go install "github.com/fe3dback/go-arch-lint@$GO_ARCH_LINT_VERSION"
             go install "golang.org/x/tools/cmd/deadcode@$DEADCODE_VERSION"
           fi
-          d=$(mktemp -d); trap 'rm -rf "$d"' EXIT
-          ( make boundaries GO_ARCH_LINT_CMD="$HOME/go/bin/go-arch-lint" >"$d/b.log" 2>&1; printf '%s\n' "$?" >"$d/b.rc" ) & p1=$!
-          ( make deadcode DEADCODE_CMD="$HOME/go/bin/deadcode" >"$d/d.log" 2>&1; printf '%s\n' "$?" >"$d/d.rc" ) & p2=$!
-          ( make test-go-vet >"$d/v.log" 2>&1; printf '%s\n' "$?" >"$d/v.rc" ) & p3=$!
-          wait "$p1" || :; wait "$p2" || :; wait "$p3" || :
-          cat "$d/b.log" "$d/d.log" "$d/v.log"
-          [ "$(cat "$d/b.rc")" = 0 ] && [ "$(cat "$d/d.rc")" = 0 ] && [ "$(cat "$d/v.rc")" = 0 ]
+          case "${{ matrix.check }}" in
+            boundaries-vet)
+              d=$(mktemp -d); trap 'rm -rf "$d"' EXIT
+              ( make boundaries GO_ARCH_LINT_CMD="$HOME/go/bin/go-arch-lint" >"$d/b.log" 2>&1; printf '%s\n' "$?" >"$d/b.rc" ) & p1=$!
+              ( make test-go-vet >"$d/v.log" 2>&1; printf '%s\n' "$?" >"$d/v.rc" ) & p2=$!
+              wait "$p1" || :; wait "$p2" || :
+              cat "$d/b.log" "$d/v.log"
+              [ "$(cat "$d/b.rc")" = 0 ] && [ "$(cat "$d/v.rc")" = 0 ]
+              ;;
+            deadcode)
+              make deadcode DEADCODE_CMD="$HOME/go/bin/deadcode"
+              ;;
+          esac
 
   build-core-macos:
     name: build-core (macos-latest)
@@ -421,7 +432,7 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     env:
-      CCMORPH_GO_SHARDS: "10"
+      CCMORPH_GO_SHARDS: "11"
       CCMORPH_GO_JOB_SHARD: "1/1"
       CCMORPH_GO_INCLUDE_OTHER: "1"
     steps:
