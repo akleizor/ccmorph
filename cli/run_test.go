@@ -58,7 +58,7 @@ func TestResolveLaunchRefusesAnInvalidDefaultPointer(t *testing.T) {
 // A router worker is launched by the parent session with os.Environ(), so it
 // inherits the parent's CLAUDE_CODE_PLUGIN_DIRS, which names the router plugin
 // there. pluginDirs must drop that inherited entry: the worker must never load
-// the router's hooks and MCP server the launch guard refuses it, and a nested
+// the router's hooks that the launch guard refuses it, and a nested
 // ccmorph run must not accumulate a second copy.
 func TestPluginDirsNeverInheritsTheRouterPlugin(t *testing.T) {
 	t.Setenv("CCMORPH_STATE_DIR", t.TempDir())

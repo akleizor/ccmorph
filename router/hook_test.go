@@ -86,7 +86,7 @@ func TestPreToolUseRunsASameProfilePickNativelyAndAnotherProfilesPickFallsBackTo
 
 // A failed run whose text names no quota, auth or timeout is still not an
 // answer: it must be ledgered as an error and back its model off, exactly as
-// Delegate's status != 0 fallback does.
+// Dispatch's status != 0 fallback does.
 func TestAHookFailureWithUnmatchedTextIsLedgeredErrorAndBacksTheModelOff(t *testing.T) {
 	for _, tc := range []struct {
 		name  string

@@ -3,6 +3,7 @@ package router
 import (
 	"bufio"
 	"bytes"
+	"encoding/json"
 	"fmt"
 	"io"
 	"net/http"
@@ -14,7 +15,7 @@ import (
 	"time"
 )
 
-// fakeWorker puts a ccmorph on PATH that runs body, so Delegate's worker meets
+// fakeWorker puts a ccmorph on PATH that runs body, so Dispatch's worker meets
 // a predictable process without launching a model.
 func fakeWorker(t *testing.T, body string) {
 	t.Helper()
@@ -36,7 +37,7 @@ func fakeGrader(t *testing.T, verdict string) *Decider {
 	return &Decider{URL: srv.URL}
 }
 
-// Delegate has no PostToolUse caller to carry complete()'s hint, so the
+// Dispatch has no PostToolUse caller to carry complete()'s hint, so the
 // dispatch answer itself must say the run failed quality; a passing answer
 // stays byte-identical. A format problem is recorded apart from a wrong answer
 // and is not escalated: the model did the work. The caller's --id names the
@@ -348,5 +349,99 @@ EOF`)
 		if !strings.Contains(gotErr, want) {
 			t.Errorf("stderr missing %q:\n%s", want, gotErr)
 		}
+	}
+}
+
+func TestDispatchDefaultsCacheTTLTo5mAndRespectsCallerSettings(t *testing.T) {
+	hookEnv(t, true)
+	dir := t.TempDir()
+	fakeWorker(t, `printf '%s\n' "$@" > `+dir+`/argv; echo ok`)
+
+	run := func(args ...string) []string {
+		t.Helper()
+		var out, errOut bytes.Buffer
+		if code := Main(append([]string{"dispatch", "--kind", "code", "--tier", "small"}, args...), strings.NewReader(""), &out, &errOut); code != 0 {
+			t.Fatalf("dispatch %v exit %d: %s", args, code, errOut.String())
+		}
+		b, err := os.ReadFile(filepath.Join(dir, "argv"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		return strings.Split(strings.TrimSuffix(string(b), "\n"), "\n")
+	}
+
+	settingsVal := func(argv []string) string {
+		t.Helper()
+		count, val := 0, ""
+		for i := 0; i < len(argv); i++ {
+			if argv[i] == "--settings" && i+1 < len(argv) {
+				count++
+				val = argv[i+1]
+				i++
+			} else if after, ok := strings.CutPrefix(argv[i], "--settings="); ok {
+				count++
+				val = after
+			}
+		}
+		if count != 1 {
+			t.Fatalf("want exactly 1 --settings flag, got %d in %v", count, argv)
+		}
+		return val
+	}
+
+	parseJSON := func(raw string) map[string]any {
+		t.Helper()
+		var m map[string]any
+		if err := json.Unmarshal([]byte(raw), &m); err != nil {
+			t.Fatalf("settings not JSON (%q): %v", raw, err)
+		}
+		return m
+	}
+
+	// 1. Default dispatch passes 5m for both main and subagent prompt cache TTLs.
+	got := parseJSON(settingsVal(run("brief")))
+	env := got["env"].(map[string]any)
+	if env[promptCacheTTLEnv] != "5m" || env[subagentPromptCacheTTLEnv] != "5m" {
+		t.Fatalf("default settings env = %v, want 5m/5m", env)
+	}
+
+	// 2. Caller inline --settings without TTL keys keeps its keys and receives 5m defaults.
+	got = parseJSON(settingsVal(run("brief", "--", "--settings", `{"disableAllHooks":true}`)))
+	env = got["env"].(map[string]any)
+	if got["disableAllHooks"] != true || env[promptCacheTTLEnv] != "5m" || env[subagentPromptCacheTTLEnv] != "5m" {
+		t.Fatalf("merged inline settings = %v", got)
+	}
+
+	// 3. Explicit caller TTL in --settings=VALUE is preserved; missing key still gets 5m.
+	got = parseJSON(settingsVal(run("brief", "--", `--settings={"env":{"CLAUDE_CODE_PROMPT_CACHE_TTL":"1h"}}`)))
+	env = got["env"].(map[string]any)
+	if env[promptCacheTTLEnv] != "1h" || env[subagentPromptCacheTTLEnv] != "5m" {
+		t.Fatalf("explicit caller TTL overwritten: %v", env)
+	}
+
+	// 4. Caller --settings file that already specifies both TTLs stays untouched as a file path.
+	completeFile := filepath.Join(dir, "complete.json")
+	if err := os.WriteFile(completeFile, []byte(`{"env":{"CLAUDE_CODE_PROMPT_CACHE_TTL":"5m","CLAUDE_CODE_SUBAGENT_PROMPT_CACHE_TTL":"5m"}}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if gotVal := settingsVal(run("brief", "--", "--settings", completeFile)); gotVal != completeFile {
+		t.Fatalf("complete settings file rewritten to %q, want %q", gotVal, completeFile)
+	}
+
+	// 5. Caller --settings file (including relative path under --cwd) missing TTL keys is merged with 5m defaults.
+	if err := os.WriteFile(filepath.Join(dir, "partial.json"), []byte(`{"disableAllHooks":true}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	got = parseJSON(settingsVal(run("--cwd", dir, "brief", "--", "--settings", "partial.json")))
+	env = got["env"].(map[string]any)
+	if got["disableAllHooks"] != true || env[promptCacheTTLEnv] != "5m" || env[subagentPromptCacheTTLEnv] != "5m" {
+		t.Fatalf("merged relative file settings = %v", got)
+	}
+}
+
+func TestRetiredMCPSubcommandIsRefused(t *testing.T) {
+	var errOut bytes.Buffer
+	if code := Main([]string{"mcp"}, strings.NewReader(""), io.Discard, &errOut); code != 2 {
+		t.Fatalf("ccmorph router mcp exit = %d, want 2 (err=%q)", code, errOut.String())
 	}
 }

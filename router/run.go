@@ -12,6 +12,7 @@ import (
 	"math"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"regexp"
 	"slices"
 	"strings"
@@ -25,6 +26,13 @@ import (
 
 // WorkerEnv marks a delegated worker; the hooks leave its own Agent calls unrouted.
 const WorkerEnv = "CCMORPH_ROUTER_WORKER"
+
+const (
+	promptCacheTTLEnv         = "CLAUDE_CODE_PROMPT_CACHE_TTL"
+	subagentPromptCacheTTLEnv = "CLAUDE_CODE_SUBAGENT_PROMPT_CACHE_TTL"
+	dispatchCacheTTL          = "5m"
+	defaultDispatchSettings   = `{"env":{"` + promptCacheTTLEnv + `":"` + dispatchCacheTTL + `","` + subagentPromptCacheTTLEnv + `":"` + dispatchCacheTTL + `"}}`
+)
 
 type Request struct {
 	Prompt                 string
@@ -365,6 +373,73 @@ func decideBy(deadline time.Time, c Config, r Request) (Decision, error) {
 	}
 }
 
+// withDefaultCacheTTL ensures a headless dispatch worker defaults both prompt
+// cache TTLs to 5m via --settings (which wins over ~/.claude/settings.json's
+// env block, where interactive sessions may keep 1h). A caller-supplied
+// --settings (last flag wins, matching Claude CLI) is merged in place without
+// overwriting explicit TTL keys, resolving relative file paths against cwd.
+func withDefaultCacheTTL(claudeArgs []string, cwd string) []string {
+	idx, val, eq := -1, "", false
+	for i := 0; i < len(claudeArgs); i++ {
+		a := claudeArgs[i]
+		if a == "--settings" && i+1 < len(claudeArgs) {
+			idx, val, eq = i+1, claudeArgs[i+1], false
+			i++
+		} else if after, ok := strings.CutPrefix(a, "--settings="); ok {
+			idx, val, eq = i, after, true
+		}
+	}
+	if idx < 0 {
+		out := make([]string, 0, len(claudeArgs)+2)
+		return append(append(out, "--settings", defaultDispatchSettings), claudeArgs...)
+	}
+	raw := []byte(strings.TrimSpace(val))
+	if len(raw) == 0 || raw[0] != '{' {
+		path := val
+		if !filepath.IsAbs(path) && cwd != "" {
+			path = filepath.Join(cwd, path)
+		}
+		b, err := os.ReadFile(path)
+		if err != nil {
+			return claudeArgs
+		}
+		raw = b
+	}
+	var obj map[string]any
+	if err := json.Unmarshal(raw, &obj); err != nil || obj == nil {
+		return claudeArgs
+	}
+	env, ok := obj["env"].(map[string]any)
+	if !ok {
+		if obj["env"] != nil {
+			return claudeArgs
+		}
+		env = map[string]any{}
+	}
+	changed := false
+	for _, k := range []string{promptCacheTTLEnv, subagentPromptCacheTTLEnv} {
+		if _, set := env[k]; !set {
+			env[k] = dispatchCacheTTL
+			changed = true
+		}
+	}
+	if !changed {
+		return claudeArgs
+	}
+	obj["env"] = env
+	merged, err := json.Marshal(obj)
+	if err != nil {
+		return claudeArgs
+	}
+	out := slices.Clone(claudeArgs)
+	if eq {
+		out[idx] = "--settings=" + string(merged)
+	} else {
+		out[idx] = string(merged)
+	}
+	return out
+}
+
 // workerRun is one attempt: its stdout as the caller asked for it, the final
 // answer within it, its stderr, its exit status, and whether it ran a tool.
 type workerRun struct {
@@ -384,11 +459,12 @@ func runWorker(ctx context.Context, pick *Option, prompt, cwd, job string, deadl
 	if !slices.Contains(claudeArgs, "--strict-mcp-config") {
 		argv = append(argv, "--strict-mcp-config")
 	}
-	stream := !slices.ContainsFunc(claudeArgs, func(a string) bool { return a == "--output-format" || strings.HasPrefix(a, "--output-format=") })
+	workerArgs := withDefaultCacheTTL(claudeArgs, cwd)
+	stream := !slices.ContainsFunc(workerArgs, func(a string) bool { return a == "--output-format" || strings.HasPrefix(a, "--output-format=") })
 	if stream {
 		argv = append(argv, "--output-format", "stream-json", "--verbose")
 	}
-	argv = append(append(argv, claudeArgs...), "-p", prompt)
+	argv = append(append(argv, workerArgs...), "-p", prompt)
 	cmd := exec.Command("ccmorph", argv...)
 	cmd.Dir = cwd
 	task := os.Getenv("CCMORPH_TASK")
