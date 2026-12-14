@@ -27,7 +27,49 @@ var ErrBridgeNotStarted = errors.New("bridge did not start")
 type SharedBridge struct {
 	PID, Port, Key, TmpDir string
 	mutex, state           string
-	users                  *os.File // held shared while this session uses the bridge
+	users                  *os.File // profile-wide shared lock while this session uses the bridge
+	instanceUsers          *os.File // per-bridge shared lock (<TmpDir>/.holders) for safe superseded retirement
+}
+
+// BridgeHoldersPath is the per-bridge shared lock file inside tmp so a
+// superseded agy-serve knows whether any holder still uses this specific bridge
+// instance even while newer holders keep the profile-wide .users lock held.
+func BridgeHoldersPath(tmp string) string {
+	if tmp == "" {
+		return ""
+	}
+	return filepath.Join(tmp, ".holders")
+}
+
+// BridgeHoldersFree reports whether no live process holds a shared lock on
+// tmp's per-bridge .holders file. A missing file means no holder ever locked
+// it (free); any other error is treated conservatively as held.
+func BridgeHoldersFree(tmp string) bool {
+	p := BridgeHoldersPath(tmp)
+	if p == "" {
+		return true
+	}
+	f, err := os.OpenFile(p, os.O_RDWR, 0)
+	if err != nil {
+		return os.IsNotExist(err)
+	}
+	defer f.Close()
+	return syscall.Flock(int(f.Fd()), syscall.LOCK_EX|syscall.LOCK_NB) == nil
+}
+
+func acquireInstanceHold(tmp string) *os.File {
+	if tmp == "" {
+		return nil
+	}
+	fi, err := os.Stat(tmp)
+	if err != nil || !fi.IsDir() {
+		return nil
+	}
+	f, err := lockFile(BridgeHoldersPath(tmp), syscall.LOCK_SH)
+	if err != nil {
+		return nil
+	}
+	return f
 }
 
 func lockFile(path string, how int) (*os.File, error) {
@@ -67,8 +109,10 @@ func isAgyBridge(pid int) bool {
 
 // staleAgyBridge reports whether a live agy-serve bridge was started from a
 // strictly older ccmorph-core binary than the caller (e.g. after a Homebrew
-// upgrade). External cliproxyapi bridges, transient /health probe failures,
-// and newer bridges are never marked stale here.
+// upgrade), or from a binary path that has since been removed from disk (e.g.
+// after brew cleanup, reinstall, or downgrade). External cliproxyapi bridges,
+// transient /health probe failures, and live newer bridges are never marked
+// stale here.
 func staleAgyBridge(pid, port, tmp string) bool {
 	n, err := strconv.Atoi(pid)
 	if err != nil || !isAgyBridge(n) {
@@ -85,7 +129,20 @@ func staleAgyBridge(pid, port, tmp string) bool {
 	if !ok {
 		return false
 	}
-	return IsCoreIdentityOlder(got, want)
+	if IsCoreIdentityOlder(got, want) {
+		return true
+	}
+	// If the live bridge's own binary path was removed from disk (e.g. Cellar
+	// cleanup after reinstall/downgrade) and its identity differs from ours,
+	// replace it even when semver/mtime did not strictly increase.
+	if got != want {
+		if argv, aok := argvOfPID(n); aok && len(argv) > 0 && filepath.IsAbs(argv[0]) {
+			if _, serr := os.Stat(argv[0]); os.IsNotExist(serr) {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 // bridgeProbeTries bounds how often a launch asks a recorded bridge whether it
@@ -159,6 +216,7 @@ func AcquireBridge(root, name string, start func() (pid, port, key, tmp string, 
 		if ok && answers(pid, port, key, tmp, held) {
 			if !staleAgyBridge(pid, port, tmp) {
 				b.PID, b.Port, b.Key, b.TmpDir = pid, port, key, tmp
+				b.instanceUsers = acquireInstanceHold(tmp)
 				return b, true, nil
 			}
 			// An agy-serve started by a strictly older ccmorph-core binary must
@@ -183,9 +241,14 @@ func AcquireBridge(root, name string, start func() (pid, port, key, tmp string, 
 		return nil, false, ErrBridgeNotStarted
 	}
 	b.PID, b.Port, b.Key, b.TmpDir = pid, port, key, tmp
+	b.instanceUsers = acquireInstanceHold(tmp)
 	if werr := os.WriteFile(base, []byte(strings.Join([]string{pid, port, key, tmp}, " ")), 0o600); werr != nil {
 		// A bridge nobody recorded must not outlive the launch: the next launch
 		// would find no handle and start a second on the same auth dir.
+		if b.instanceUsers != nil {
+			b.instanceUsers.Close()
+			b.instanceUsers = nil
+		}
 		n, _ := strconv.Atoi(pid)
 		bridgeStop(n, tmp, filepath.Join(root, name))
 		os.Remove(base)
@@ -374,10 +437,23 @@ func recordNames(path, tmp string) bool {
 	return len(f) == 4 && f[3] == tmp
 }
 
+func sameFile(f *os.File, path string) bool {
+	if f == nil || path == "" {
+		return false
+	}
+	fi1, err1 := f.Stat()
+	fi2, err2 := os.Stat(path)
+	return err1 == nil && err2 == nil && os.SameFile(fi1, fi2)
+}
+
 // Release ends this session's use; the last user stops the bridge.
 func (b *SharedBridge) Release(authDir string) {
 	if b == nil || b.users == nil {
 		return
+	}
+	if b.instanceUsers != nil {
+		b.instanceUsers.Close()
+		b.instanceUsers = nil
 	}
 	// No O_CREATE: rm takes these files with the profile, and a session that
 	// outlives it must not put them back.
@@ -406,6 +482,23 @@ func (b *SharedBridge) Release(authDir string) {
 			// starts a second on the same auth dir (#250, GH-837).
 			if recordNames(b.state, b.TmpDir) {
 				os.Remove(b.state)
+			} else if sameFile(b.users, b.state+".users") {
+				// Same profile generation (not an rm-recreated generation): we hold
+				// LOCK_EX on the live .users file, so zero holders remain on any
+				// superseded replacement recorded in b.state either. Reap it too so
+				// a v2 whose holders exited before v1's last holder does not linger.
+				if raw, err := os.ReadFile(b.state); err == nil {
+					if rpid, _, _, rtmp, ok := parseHandle(string(raw)); ok && rtmp != b.TmpDir && BridgeHoldersFree(rtmp) {
+						rn, _ := strconv.Atoi(rpid)
+						if ryours, rknown := owns(rn, rtmp); rknown {
+							if !ryours {
+								rn = 0
+							}
+							bridgeStop(rn, rtmp, authDir)
+							os.Remove(b.state)
+						}
+					}
+				}
 			}
 		}
 	}
@@ -489,6 +582,15 @@ func routeHold(args []string, in io.Reader, out, errw io.Writer) int {
 		return 1
 	}
 	defer f.Close()
+	// Optional per-bridge holder lock (passed via env so argv stays identical
+	// for #408/#1022 ownership checks).
+	if hp := os.Getenv("CCMORPH_BRIDGE_HOLDERS"); hp != "" {
+		if fi, serr := os.Stat(filepath.Dir(hp)); serr == nil && fi.IsDir() {
+			if ih, ierr := lockFile(hp, syscall.LOCK_SH); ierr == nil {
+				defer ih.Close()
+			}
+		}
+	}
 	fmt.Fprint(out, "1") // the hold has landed
 	c := make(chan os.Signal, 1)
 	signal.Notify(c, syscall.SIGTERM, syscall.SIGINT)

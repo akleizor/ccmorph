@@ -1104,8 +1104,15 @@ def _stop_live(targets: list[Host]) -> None:
     escalation stage (SIGINT -> SIGTERM -> SIGKILL) once across the batch."""
     live: list[tuple[Host, int]] = []
     for h in targets:
-        if h.proc and h.proc.poll() is None:
-            mark = h.logfile.stat().st_size if h.logfile.exists() else 0
+        try:
+            running = bool(h.proc and h.proc.poll() is None)
+        except OSError:
+            running = False
+        if running:
+            try:
+                mark = h.logfile.stat().st_size if h.logfile.exists() else 0
+            except OSError:
+                mark = 0
             live.append((h, mark))
         else:
             h.proc = None
@@ -1114,7 +1121,7 @@ def _stop_live(targets: list[Host]) -> None:
 
     def send_all(batch: list[tuple[Host, int]], sig: int) -> None:
         for h, _ in batch:
-            with suppress(ProcessLookupError):
+            with suppress(ProcessLookupError, PermissionError, OSError):
                 os.killpg(h.proc.pid, sig)
 
     def wait_all(batch: list[tuple[Host, int]], grace: float) -> list[tuple[Host, int]]:
@@ -1151,25 +1158,40 @@ def _stop_live(targets: list[Host]) -> None:
     if survivors:
         send_all(survivors, signal.SIGKILL)
         for h, _ in survivors:
-            h.proc.wait()
+            with suppress(subprocess.TimeoutExpired, OSError):
+                h.proc.wait(GRACE_TERM)
     for h, mark in live:
-        log(f"{h.folder}: stopped ({'environment released' if h.deregistered(mark) else 'no release reported'})")
+        try:
+            released = h.deregistered(mark)
+        except OSError:
+            released = False
+        log(f"{h.folder}: stopped ({'environment released' if released else 'no release reported'})")
         h.proc = None
 
 
 _STOCK_HOST_STOP = Host.stop
 
 
-def stop_hosts(targets) -> None:
-    """Stop hosts in parallel so a reload or restart pays one grace window
-    instead of waiting sequentially for each host to deregister."""
-    hs = list(targets)
+def _stop_batch(hs: list[Host]) -> None:
     stock = [h for h in hs if type(h).stop is _STOCK_HOST_STOP and "stop" not in h.__dict__]
     custom = [h for h in hs if not (type(h).stop is _STOCK_HOST_STOP and "stop" not in h.__dict__)]
     if stock:
         _stop_live(stock)
     for h in custom:
         h.stop()
+
+
+def stop_hosts(targets) -> None:
+    """Stop folder hosts in parallel first (so deregistration still has a live
+    edge when needed), then stop edges in parallel. Each batch shares one grace
+    window instead of waiting sequentially per host."""
+    hs = list(targets)
+    folders = [h for h in hs if not h.edge]
+    edges = [h for h in hs if h.edge]
+    if folders:
+        _stop_batch(folders)
+    if edges:
+        _stop_batch(edges)
 
 
 def days_setting(text: str, reader, default: float) -> float:
@@ -3745,6 +3767,7 @@ def main(argv: list[str]) -> int:
     clock = Clock()
     stopping = []
     pending = None   # a hosted record not yet written
+    edge_boot_until = 0.0   # bounded fast-poll window after launching an edge
     signal.signal(signal.SIGTERM, lambda *_: stopping.append(1))
     signal.signal(signal.SIGINT, lambda *_: stopping.append(1))
     log(f"watching {config}")
@@ -3845,15 +3868,19 @@ def main(argv: list[str]) -> int:
             if after[1] is not None:           # acknowledged: our own edit, no reload churn
                 text, seen = after             # (unacknowledged: `text` stays the loaded config)
             log(f"{folder}: archived marker recorded")
-        # Launch every ready host in parallel: each route owns one shared edge
-        # that probes the gateway once, so folder hosts behind a ready edge
-        # connect locally and reconnect immediately with no per-tick stagger.
-        now, ready = time.time(), {}
+        # Stagger edge boots across distinct routes (at most one edge launch per
+        # tick so gateway probes never stampede), while launching every folder
+        # host behind an already-ready shared edge in parallel in the same tick.
+        now, edge_launched, ready = time.time(), False, {}
         for folder, h in list(hosts.items()):
-            if not h.edge and h.route not in ready:
-                ready[h.route] = edge_ready(h.route)   # once per route per tick (#381)
-            may_start = h.edge or ready[h.route]
-            h.tend(now, may_start)
+            if h.edge:
+                if h.tend(now, not edge_launched):
+                    edge_launched = True
+                    edge_boot_until = max(edge_boot_until, now + 15.0)
+            else:
+                if h.route not in ready:
+                    ready[h.route] = edge_ready(h.route)   # once per route per tick (#381)
+                h.tend(now, ready[h.route])
             if h.exited is not None and h.session_id and h.archived():
                 hosts.pop(folder)
                 after = edit_config(config, folder, loaded=text)
@@ -3899,7 +3926,7 @@ def main(argv: list[str]) -> int:
             not h.edge and h.proc is None and not ready.get(h.route, True)
             for h in hosts.values()
         )
-        time.sleep(0.1 if waiting_for_edge else TICK)
+        time.sleep(0.1 if (waiting_for_edge and now < edge_boot_until) else TICK)
     stop_hosts(hosts.values())
     unpublish_hosted()
     return 0

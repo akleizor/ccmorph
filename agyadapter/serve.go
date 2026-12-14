@@ -105,39 +105,6 @@ func Serve(args []string) int {
 		}
 	}()
 	defer s.Close()
-	if *bridgeState != "" && *tmp != "" {
-		bg.Add(1)
-		go func() {
-			defer bg.Done()
-			ticker := time.NewTicker(supersededCheckInterval)
-			defer ticker.Stop()
-			var supersededAt time.Time
-			for {
-				select {
-				case <-baseCtx.Done():
-					return
-				case <-ticker.C:
-					if !util.BridgeSuperseded(*bridgeState, *tmp) {
-						supersededAt = time.Time{}
-						continue
-					}
-					if supersededAt.IsZero() {
-						supersededAt = time.Now()
-					}
-					inFlight, lastActive := s.Activity()
-					idleSince := supersededAt
-					if lastActive.After(idleSince) {
-						idleSince = lastActive
-					}
-					if inFlight == 0 && time.Since(idleSince) >= supersededIdleGrace {
-						supersededShutdown.Store(true)
-						cancelAll()
-						return
-					}
-				}
-			}
-		}()
-	}
 	// Prewarm the shared multiplexed ACP client in the background so the first
 	// turn skips agy's language-server cold boot; joining it in bg guarantees
 	// SIGTERM reaps its process group before Serve returns.
@@ -157,6 +124,58 @@ func Serve(args []string) int {
 			}
 		},
 		Handler: s.Handler(),
+	}
+	if *bridgeState != "" && *tmp != "" {
+		bg.Add(1)
+		go func() {
+			defer bg.Done()
+			ticker := time.NewTicker(supersededCheckInterval)
+			defer ticker.Stop()
+			var seenOwn bool
+			var supersededAt time.Time
+			for {
+				select {
+				case <-baseCtx.Done():
+					return
+				case <-ticker.C:
+					if util.BridgeRecordsTmp(*bridgeState, *tmp) {
+						seenOwn = true
+						supersededAt = time.Time{}
+						continue
+					}
+					// Never self-retire before this bridge has been recorded at
+					// least once (e.g. while start() is still finishing).
+					if !seenOwn || !util.BridgeSuperseded(*bridgeState, *tmp) {
+						supersededAt = time.Time{}
+						continue
+					}
+					// Keep serving as long as any live session holds this bridge's
+					// per-instance .holders lock (even while idle between turns).
+					if !util.BridgeHoldersFree(*tmp) {
+						supersededAt = time.Time{}
+						continue
+					}
+					if supersededAt.IsZero() {
+						supersededAt = time.Now()
+					}
+					inFlight, lastActive := s.Activity()
+					idleSince := supersededAt
+					if lastActive.After(idleSince) {
+						idleSince = lastActive
+					}
+					if inFlight == 0 && time.Since(idleSince) >= supersededIdleGrace {
+						supersededShutdown.Store(true)
+						// Stop accepting new connections and drain any request that
+						// raced in before cancelling baseCtx (no mid-stream kill).
+						drainCtx, drainCancel := context.WithTimeout(context.Background(), 30*time.Second)
+						_ = srv.Shutdown(drainCtx)
+						drainCancel()
+						cancelAll()
+						return
+					}
+				}
+			}
+		}()
 	}
 	bg.Add(1)
 	go func() {

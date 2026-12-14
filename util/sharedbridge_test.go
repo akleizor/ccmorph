@@ -1296,7 +1296,7 @@ func TestAcquireBridgeReplacesStaleAgyServe(t *testing.T) {
 		selfCoreID = func() string { return idV2 } // older resident caller
 		probeAgyCore = func(string) (string, bool) { return idV3, true }
 		argvOfPID = func(pid int) ([]string, bool) {
-			return []string{"/opt/homebrew/Cellar/ccmorph/0.6.22/libexec/ccmorph-core", "agy-serve", "--tmp", filepath.Join(root, "tmp-v3")}, true
+			return []string{os.Args[0], "agy-serve", "--tmp", filepath.Join(root, "tmp-v3")}, true
 		}
 
 		files := BridgeFiles(root, "agy")
@@ -1529,6 +1529,105 @@ func TestAcquireBridgeReplacesStaleAgyServe(t *testing.T) {
 			t.Fatalf("cliproxyapi bridge must be reused: starts=%d ok=%v err=%v", starts, ok, err)
 		}
 		b.Release(filepath.Join(root, "gpro"))
+	})
+
+	t.Run("last v1 holder exiting after v2 holders reaps lingering v2 bridge", func(t *testing.T) {
+		root := t.TempDir()
+		oldTmp := filepath.Join(root, "ccmorph-bridge-v1")
+		newTmp := filepath.Join(root, "ccmorph-bridge-v2")
+		if err := os.MkdirAll(oldTmp, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.MkdirAll(newTmp, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		oldCmd := bridgeProc(t, oldTmp)
+		newCmd := bridgeProc(t, newTmp)
+
+		origProbe, origCore, origSelf, origArgv := probeBridge, probeAgyCore, selfCoreID, argvOfPID
+		t.Cleanup(func() {
+			probeBridge, probeAgyCore, selfCoreID, argvOfPID = origProbe, origCore, origSelf, origArgv
+		})
+		probeBridge = func(string, string) bool { return true }
+		selfCoreID = func() string { return idV1 }
+		probeAgyCore = func(port string) (string, bool) {
+			if port == "54314" {
+				return idV1, true
+			}
+			return idV2, true
+		}
+		argvOfPID = func(pid int) ([]string, bool) {
+			switch pid {
+			case oldCmd.Process.Pid:
+				return []string{os.Args[0], "agy-serve", "--tmp", oldTmp}, true
+			case newCmd.Process.Pid:
+				return []string{os.Args[0], "agy-serve", "--tmp", newTmp}, true
+			default:
+				return origArgv(pid)
+			}
+		}
+
+		// Session A acquires v1.
+		a, ok, err := AcquireBridge(root, "agy", func() (string, string, string, string, bool) {
+			return strconv.Itoa(oldCmd.Process.Pid), "54314", "k1", oldTmp, true
+		})
+		if err != nil || !ok {
+			t.Fatalf("acquire v1: ok=%v err=%v", ok, err)
+		}
+		// Session B upgrades to v2 while A still holds v1.
+		selfCoreID = func() string { return idV2 }
+		b, ok, err := AcquireBridge(root, "agy", func() (string, string, string, string, bool) {
+			return strconv.Itoa(newCmd.Process.Pid), "54399", "k2", newTmp, true
+		})
+		if err != nil || !ok {
+			t.Fatalf("acquire v2: ok=%v err=%v", ok, err)
+		}
+		// B exits first: v2 stays alive because A still holds .users.
+		b.Release(filepath.Join(root, "agy"))
+		if !BridgeHoldersFree(newTmp) {
+			t.Fatal("v2 per-bridge .holders lock must be free after B released")
+		}
+		if BridgeHoldersFree(oldTmp) {
+			t.Fatal("v1 per-bridge .holders lock must stay held while A is active")
+		}
+		// A exits last: both v1 and lingering v2 must be stopped and record removed.
+		a.Release(filepath.Join(root, "agy"))
+		if proc.Probe(oldCmd.Process.Pid) == proc.Alive {
+			t.Fatalf("v1 pid %d should have been stopped", oldCmd.Process.Pid)
+		}
+		if proc.Probe(newCmd.Process.Pid) == proc.Alive {
+			t.Fatalf("lingering v2 pid %d should have been reaped by last releaser", newCmd.Process.Pid)
+		}
+		if _, err := os.Stat(BridgeFiles(root, "agy")[0]); !os.IsNotExist(err) {
+			t.Fatalf("bridge record should have been removed after last releaser exited: %v", err)
+		}
+	})
+
+	t.Run("deleted binary path marks live agy-serve stale even without semver increase", func(t *testing.T) {
+		root := t.TempDir()
+		oldTmp := filepath.Join(root, "ccmorph-bridge-deleted-bin")
+		if err := os.MkdirAll(oldTmp, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		oldCmd := bridgeProc(t, oldTmp)
+		origProbe, origCore, origSelf, origArgv := probeBridge, probeAgyCore, selfCoreID, argvOfPID
+		t.Cleanup(func() {
+			probeBridge, probeAgyCore, selfCoreID, argvOfPID = origProbe, origCore, origSelf, origArgv
+		})
+		probeBridge = func(string, string) bool { return true }
+		selfCoreID = func() string { return idV2 }
+		// Live bridge reports newer idV3, but its Cellar binary path was deleted.
+		probeAgyCore = func(string) (string, bool) { return idV3, true }
+		deletedBin := filepath.Join(root, "removed-cellar-ccmorph-core")
+		argvOfPID = func(pid int) ([]string, bool) {
+			if pid == oldCmd.Process.Pid {
+				return []string{deletedBin, "agy-serve", "--tmp", oldTmp}, true
+			}
+			return origArgv(pid)
+		}
+		if !staleAgyBridge(strconv.Itoa(oldCmd.Process.Pid), "54314", oldTmp) {
+			t.Fatal("live agy-serve whose binary path was removed from disk must be marked stale")
+		}
 	})
 }
 

@@ -288,6 +288,20 @@ func probeHealth(port string) (coreID string, ok bool) {
 	return strings.TrimSpace(resp.Header.Get(CoreIdentityHeader)), true
 }
 
+// BridgeRecordsTmp reports whether statePath exists, parses as a valid bridge
+// handle, and names ownTmp as its active TMPDIR.
+func BridgeRecordsTmp(statePath, ownTmp string) bool {
+	if statePath == "" || ownTmp == "" {
+		return false
+	}
+	raw, err := os.ReadFile(statePath)
+	if err != nil {
+		return false
+	}
+	_, _, _, rtmp, ok := parseHandle(string(raw))
+	return ok && rtmp == ownTmp
+}
+
 // BridgeSuperseded reports whether statePath exists, parses as a valid bridge
 // handle, and names a different bridge TMPDIR than ownTmp. Used by a superseded
 // agy-serve to self-retire cleanly once its last in-flight turns go idle.
