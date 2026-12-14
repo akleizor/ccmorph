@@ -57,7 +57,14 @@ runs:
         fi
         rm -rf node_modules
         if [ "$(uname -s)" = "Darwin" ]; then
-          cp -cRP "$cached" node_modules 2>/dev/null || cp -a "$cached" node_modules
+          if ! cp -cRP "$cached" node_modules 2>/dev/null; then
+            rm -rf node_modules
+            cp -a "$cached" node_modules
+          fi
         else
-          cp -al "$cached" node_modules 2>/dev/null || cp -a "$cached" node_modules
+          if ! cp -al "$cached" node_modules 2>/dev/null; then
+            rm -rf node_modules
+            cp -a "$cached" node_modules
+          fi
         fi
+        test -f node_modules/.deps-ready
