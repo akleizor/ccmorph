@@ -77,9 +77,17 @@ type Edge struct {
 	ownTag  string
 	handoff map[string]endpoint
 	held    map[string]any
-	backoff map[string]time.Time // switched profile -> quota cooldown deadline (protected by mu)
-	pins    loopPins             // each conversation's route for the loop it is in (edgeloop.go)
-	served  servedOutcome        // the asked-vs-served count of this edge run (edgeserved.go)
+	backoff map[backoffKey]time.Time // (switched profile, resolved upstream model) -> quota cooldown deadline (protected by mu)
+	pins    loopPins                 // each conversation's route for the loop it is in (edgeloop.go)
+	served  servedOutcome            // the asked-vs-served count of this edge run (edgeserved.go)
+}
+
+// backoffKey scopes a 429 quota cooldown to one resolved upstream model on a
+// switched profile (empty model acts as a profile-wide wildcard when a request
+// carried no model field).
+type backoffKey struct {
+	profile string
+	model   string
 }
 
 // Quota fallback cooldown bounds for a switched profile that answered 429.
@@ -101,7 +109,7 @@ type endpoint struct {
 func NewEdge(e *Edge) *Edge {
 	e.handoff = map[string]endpoint{}
 	e.held = map[string]any{}
-	e.backoff = map[string]time.Time{}
+	e.backoff = map[backoffKey]time.Time{}
 	if started, ok := procStarted(os.Getpid()); ok {
 		e.ownTag = startTag(started)
 	} else {
@@ -321,7 +329,7 @@ func (e *Edge) Take(profile string) {
 	e.mu.Lock()
 	e.handoff[profile] = ep
 	e.held[profile] = moved["id"]
-	delete(e.backoff, profile) // a fresh handoff starts unblocked
+	e.clearBackoffLocked(profile) // a fresh handoff starts unblocked
 	e.mu.Unlock()
 	e.PublishHeld() // an unwritten word never loses the take
 }
@@ -446,12 +454,15 @@ func (e *Edge) Run(done <-chan struct{}, stop func()) {
 
 // edgeState is what the edge decided about one request, kept for its reply.
 type edgeState struct {
-	asked, via string   // the word the pick set; what routed it (the route after a fallback)
-	chain      []string // ordered fallback targets for this request (terminates in "route", or ["account"])
-	account    bool     // the account word: a first-party call left on the session's login
-	inference  bool     // the request as it came was a first-party inference turn
-	origPath   string   // original /v1/messages path before target base-path join
-	origQuery  string   // original query string
+	asked, via  string   // the word the pick set; what routed it (the route after a fallback)
+	chain       []string // ordered fallback targets for this request (terminates in "route", or ["account"])
+	account     bool     // the account word: a first-party call left on the session's login
+	inference   bool     // the request as it came was a first-party inference turn
+	origPath    string   // original /v1/messages path before target base-path join
+	origQuery   string   // original query string
+	reqModel    string   // model from the un-mutated request body (cached once parsed)
+	reqModelOK  bool     // true once reqModel has been extracted from plain
+	servedModel string   // model actually sent upstream after target tiers/modelMap/pick
 	// The body as its sender meant it, decoded once (coding.go), and the coding
 	// it came in, so a changed body goes on encoded the same way.
 	plain     []byte
@@ -565,10 +576,14 @@ func (e *Edge) route(r *http.Request, u *url.URL, d *decision, word, via, model 
 			es.chain = []string{word, "route"}
 		}
 	}
-	if e.isBackedOff(target, now) {
-		if next, ok := e.nextFallback(es.chain, target, nil, now); ok {
-			e.logf("fallback  %s backed off; routing %s %s%s to %s", target, r.Method, u.Path, via, next)
-			target, model, via = next, "", via+" (quota fallback)"
+	reqModel := ""
+	if e.hasAnyBackoff() {
+		reqModel = e.requestModel(r, d)
+		if tm := e.targetModelFor(target, reqModel, model); e.isBackedOff(target, tm, now) {
+			if next, ok := e.nextFallback(es.chain, target, nil, reqModel, now); ok {
+				e.logf("fallback  %s (%s) backed off; routing %s %s%s to %s", target, tm, r.Method, u.Path, via, next)
+				target, model, via = next, "", via+" (quota fallback)"
+			}
 		}
 	}
 	if word == "" {
@@ -609,7 +624,7 @@ func (e *Edge) route(r *http.Request, u *url.URL, d *decision, word, via, model 
 			// held, non-backed-off fallback in the chain (or base route), without
 			// carrying the missing target's model pick.
 			target, model = "route", ""
-			if fb, ok := e.nextFallback(es.chain, es.asked, nil, now); ok && fb != "route" {
+			if fb, ok := e.nextFallback(es.chain, es.asked, nil, reqModel, now); ok && fb != "route" {
 				if ep, ok := e.endpoint(fb); ok {
 					chosen, target = &ep, fb
 				}
@@ -628,7 +643,19 @@ func (e *Edge) route(r *http.Request, u *url.URL, d *decision, word, via, model 
 		return fmt.Errorf("route upstream is not an http(s) URL: %v", up)
 	}
 	rule := modelRule{tiers: tiers, routeTiers: e.Tiers, modelMap: modelMap, isRoute: isRoute}
-	if err := e.rewrite(r, d, func(p *ordjson.Obj) bool { c := normalizeBody(p, rule); return setPick(p, model) || c }); err != nil {
+	es.servedModel = ""
+	if err := e.rewrite(r, d, func(p *ordjson.Obj) bool {
+		if !es.reqModelOK {
+			es.reqModel, _ = str(p, "model")
+			es.reqModelOK = true
+		}
+		c := normalizeBody(p, rule)
+		if setPick(p, model) {
+			c = true
+		}
+		es.servedModel, _ = str(p, "model")
+		return c
+	}); err != nil {
 		return err
 	}
 	d.url = join(up, &url.URL{Path: u.Path, RawQuery: u.RawQuery})
@@ -657,7 +684,12 @@ func (e *Edge) pinned(r *http.Request, d *decision, target, via string) (string,
 			e.pins.set(key, target, via, now)
 			return target, via
 		}
-		if !e.isBackedOff(p.target, now) {
+		backedOff := false
+		if e.hasAnyBackoff() {
+			reqModel := e.requestModel(r, d)
+			backedOff = e.isBackedOff(p.target, e.targetModelFor(p.target, reqModel, ""), now)
+		}
+		if !backedOff {
 			if plain, err := e.plainBody(r, d, inferenceMax); err == nil {
 				if v, perr := ordjson.Parse(plain); perr == nil {
 					if o, ok := v.(*ordjson.Obj); ok && midLoop(o) {
@@ -673,23 +705,102 @@ func (e *Edge) pinned(r *http.Request, d *decision, target, via string) (string,
 	return target, via
 }
 
-// isBackedOff reports whether a switched profile is inside its 429 quota
-// cooldown window, pruning an expired entry.
-func (e *Edge) isBackedOff(profile string, now time.Time) bool {
-	if profile == "" || profile == "route" || profile == "account" {
+func isSwitchedProfile(word string) bool {
+	return word != "" && word != "route" && word != "account"
+}
+
+func (e *Edge) hasAnyBackoff() bool {
+	e.mu.Lock()
+	n := len(e.backoff)
+	e.mu.Unlock()
+	return n > 0
+}
+
+func (e *Edge) clearBackoffLocked(profile string) {
+	for k := range e.backoff {
+		if k.profile == profile {
+			delete(e.backoff, k)
+		}
+	}
+}
+
+// requestModel extracts and caches the incoming request's model field without
+// modifying the buffered body.
+func (e *Edge) requestModel(r *http.Request, d *decision) string {
+	es := d.edge
+	if es == nil {
+		return ""
+	}
+	if es.reqModelOK {
+		return es.reqModel
+	}
+	es.reqModelOK = true
+	plain, err := e.plainBody(r, d, inferenceMax)
+	if err != nil || len(plain) == 0 {
+		return ""
+	}
+	if v, perr := ordjson.Parse(plain); perr == nil {
+		if o, ok := v.(*ordjson.Obj); ok {
+			es.reqModel, _ = str(o, "model")
+		}
+	}
+	return es.reqModel
+}
+
+func (e *Edge) resolveEndpointModel(ep endpoint, reqModel, pickOverride string) string {
+	if pickOverride != "" {
+		return pickModel(pickOverride, ep.tiers, ep.modelMap)
+	}
+	if reqModel == "" {
+		return ""
+	}
+	rule := modelRule{tiers: ep.tiers, routeTiers: e.Tiers, modelMap: ep.modelMap, family: true}
+	if s := rule.served(reqModel); s != "" {
+		return s
+	}
+	return reqModel
+}
+
+// targetModelFor resolves the upstream model name that profile will actually
+// send for a request carrying reqModel (and optional pickOverride), matching
+// Edge.route's rewrite logic so 429 cooldowns are scoped per upstream model.
+func (e *Edge) targetModelFor(profile, reqModel, pickOverride string) string {
+	if !isSwitchedProfile(profile) || (pickOverride == "" && reqModel == "") {
+		return ""
+	}
+	ep, ok := e.endpoint(profile)
+	if !ok {
+		return ""
+	}
+	return e.resolveEndpointModel(ep, reqModel, pickOverride)
+}
+
+func (e *Edge) isBackedOffLocked(profile, model string, now time.Time) bool {
+	check := func(k backoffKey) bool {
+		until, ok := e.backoff[k]
+		if !ok {
+			return false
+		}
+		if !now.Before(until) {
+			delete(e.backoff, k)
+			return false
+		}
+		return true
+	}
+	return check(backoffKey{profile: profile, model: model}) ||
+		(model != "" && check(backoffKey{profile: profile, model: ""}))
+}
+
+// isBackedOff reports whether (profile, model) — or a profile-wide wildcard
+// entry with empty model — is inside its 429 quota cooldown window, pruning
+// expired entries.
+func (e *Edge) isBackedOff(profile, model string, now time.Time) bool {
+	if !isSwitchedProfile(profile) {
 		return false
 	}
 	e.mu.Lock()
 	defer e.mu.Unlock()
-	until, ok := e.backoff[profile]
-	if !ok {
-		return false
-	}
-	if !now.Before(until) {
-		delete(e.backoff, profile)
-		return false
-	}
-	return true
+	return e.isBackedOffLocked(profile, model, now)
 }
 
 func parseRetryAfter(hdr string, now time.Time) time.Duration {
@@ -710,9 +821,9 @@ func parseRetryAfter(hdr string, now time.Time) time.Duration {
 }
 
 // nextFallback returns the next servable candidate in chain after failed that
-// has not been tried yet and is not on 429 cooldown. Chains terminate in
-// "route", and automatic fallback never returns "account".
-func (e *Edge) nextFallback(chain []string, failed string, tried map[string]bool, now time.Time) (string, bool) {
+// has not been tried yet and is not on 429 cooldown for reqModel. Chains
+// terminate in "route", and automatic fallback never returns "account".
+func (e *Edge) nextFallback(chain []string, failed string, tried map[string]bool, reqModel string, now time.Time) (string, bool) {
 	start := 0
 	for i, w := range chain {
 		if w == failed {
@@ -720,25 +831,35 @@ func (e *Edge) nextFallback(chain []string, failed string, tried map[string]bool
 			break
 		}
 	}
+	e.mu.Lock()
+	defer e.mu.Unlock()
 	for _, c := range chain[start:] {
 		if c == "" || c == "account" || c == failed || tried[c] {
 			continue
 		}
-		if c == "route" || (!e.isBackedOff(c, now) && e.hasHeld(c)) {
+		if c == "route" {
+			return c, true
+		}
+		ep, ok := e.handoff[c]
+		if ok && !e.isBackedOffLocked(c, e.resolveEndpointModel(ep, reqModel, ""), now) {
 			return c, true
 		}
 	}
 	return "", false
 }
 
-// noteQuotaBackoff puts profile on quota cooldown after a 429.
-func (e *Edge) noteQuotaBackoff(profile, retryAfter string) {
+// noteQuotaBackoff puts (profile, model) on quota cooldown after a 429.
+func (e *Edge) noteQuotaBackoff(profile, model, retryAfter string) {
 	now := time.Now()
 	d := parseRetryAfter(retryAfter, now)
 	e.mu.Lock()
-	e.backoff[profile] = now.Add(d)
+	e.backoff[backoffKey{profile: profile, model: model}] = now.Add(d)
 	e.mu.Unlock()
-	e.logf("fallback  %s returned 429 (cooldown %s)", profile, d.Round(time.Second))
+	suffix := ""
+	if model != "" {
+		suffix = " (" + model + ")"
+	}
+	e.logf("fallback  %s%s returned 429 (cooldown %s)", profile, suffix, d.Round(time.Second))
 }
 
 // prepareFallback rebuilds a switched-profile inference request from its

@@ -418,19 +418,19 @@ func (q quotaFallback) RoundTrip(r *http.Request) (*http.Response, error) {
 	tried := map[string]bool{}
 	for {
 		failed := d.edge.via
-		if failed == "" || failed == "route" || failed == "account" {
+		if !isSwitchedProfile(failed) {
 			return resp, nil
 		}
 		tried[failed] = true
 		now := time.Now()
-		q.proxy.Edge.noteQuotaBackoff(failed, resp.Header.Get("Retry-After"))
+		q.proxy.Edge.noteQuotaBackoff(failed, d.edge.servedModel, resp.Header.Get("Retry-After"))
 		if !d.edge.decoded {
 			return resp, nil
 		}
 		var lastBlocked *http.Response
 		var retryReq *http.Request
 		for {
-			nextTarget, ok := q.proxy.Edge.nextFallback(d.edge.chain, failed, tried, now)
+			nextTarget, ok := q.proxy.Edge.nextFallback(d.edge.chain, failed, tried, d.edge.reqModel, now)
 			if !ok {
 				if lastBlocked != nil {
 					drainResponse(resp)
