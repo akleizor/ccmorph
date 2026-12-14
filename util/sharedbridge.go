@@ -46,6 +46,39 @@ func lockFile(path string, how int) (*os.File, error) {
 // that never answers to model a slow bridge.
 var probeBridge = listsModel
 
+// probeAgyCore reads a live agy-serve bridge's binary identity header; a test
+// swaps it to model an outdated or upgraded core binary.
+var probeAgyCore = fetchBridgeCoreID
+
+// selfCoreID returns this ccmorph-core binary's identity; a test swaps it to
+// model a binary upgrade without replacing the test binary on disk.
+var selfCoreID = CurrentCoreIdentity
+
+// isAgyBridge reports whether pid runs ccmorph-core's built-in agy-serve bridge
+// rather than an external cliproxyapi process.
+func isAgyBridge(pid int) bool {
+	if pid <= 0 {
+		return false
+	}
+	argv, ok := argvOfPID(pid)
+	return ok && len(argv) >= 2 && argv[1] == "agy-serve"
+}
+
+// staleAgyBridge reports whether a live agy-serve bridge was started from a
+// different ccmorph-core binary than the caller (e.g. after a Homebrew upgrade).
+// External cliproxyapi bridges are never marked stale here.
+func staleAgyBridge(pid, port string) bool {
+	n, err := strconv.Atoi(pid)
+	if err != nil || !isAgyBridge(n) {
+		return false
+	}
+	want := selfCoreID()
+	if want == "" {
+		return false
+	}
+	return probeAgyCore(port) != want
+}
+
 // bridgeProbeTries bounds how often a launch asks a recorded bridge whether it
 // serves before the record counts as dead.
 const bridgeProbeTries = 3
@@ -114,10 +147,20 @@ func AcquireBridge(root, name string, start func() (pid, port, key, tmp string, 
 	if raw, err := os.ReadFile(base); err == nil {
 		pid, port, key, tmp, ok := parseHandle(string(raw))
 		if ok && answers(pid, port, key, tmp, held) {
-			b.PID, b.Port, b.Key, b.TmpDir = pid, port, key, tmp
-			return b, true, nil
-		}
-		if ok {
+			if !staleAgyBridge(pid, port) {
+				b.PID, b.Port, b.Key, b.TmpDir = pid, port, key, tmp
+				return b, true, nil
+			}
+			// An agy-serve started by an older ccmorph-core binary must not
+			// keep serving upgraded launches. Stop it right away when nobody
+			// else holds it; when another live session still holds it, leave
+			// the old process for in-flight turns and record the fresh bridge
+			// for new sessions (RetireRoute stops the superseded bridge once
+			// its old holder exits).
+			if !held {
+				stopIfOurs(pid, tmp)
+			}
+		} else if ok {
 			stopIfOurs(pid, tmp) // a stuck bridge would still refresh the token
 		} else if held {
 			users.Close()

@@ -405,7 +405,17 @@ const (
 	acpIsolatedGeminiDirName = "ccmorph-acp"
 	acpStrictCLIDirName      = "ccmorph-strict"
 	acpStderrTailCap         = 16 << 10
+	acpSeedContinueCue       = "Continue the conversation by responding to the latest user message at the end of the transcript above."
 )
+
+// acpMaxPromptBytes bounds a single ACP session/prompt text payload. agy 1.5.30
+// silently truncates any single session/prompt user message above ~191.5 KB of
+// UTF-8 bytes (inserting "<truncated N bytes>" and reporting truncated token
+// usage, which also hides context growth from Claude Code auto-compact), while
+// _meta.antigravity.systemPrompt.append accepts 1 MB+ with full prompt caching.
+// Keeping session/prompt under 160 KB leaves ~30 KB margin for upstream framing.
+// Variable so unit tests can exercise seeding and overflow paths with tiny inputs.
+var acpMaxPromptBytes = 160 * 1024
 
 // acpTurnInput carries both the full stateless fallback payload and the
 // prefix-matching metadata needed to continue, fork, or resume an ACP session.
@@ -1312,22 +1322,85 @@ func buildDeltaPrompt(allMsgs []message, prefixLen int, tag string, addedTools [
 	return deltaPrompt, deltaMedia
 }
 
+func appendPromptBlock(prompt, extra string) string {
+	if extra == "" {
+		return prompt
+	}
+	if prompt == "" {
+		return extra
+	}
+	return prompt + "\n\n" + extra
+}
+
+func appendJSONSchema(prompt, schema string) string {
+	if schema == "" {
+		return prompt
+	}
+	return appendPromptBlock(prompt, jsonSchemaInstruction(schema, false))
+}
+
+func appendSeedHistory(sys, seedText string) string {
+	if seedText == "" {
+		return sys
+	}
+	section := "Prior conversation transcript (already completed — continue directly from the next user turn):\n" + seedText
+	if sys == "" {
+		return section
+	}
+	return sys + "\n\n" + section
+}
+
+// buildSeededSystem deterministically reconstructs the exact systemPrompt.append
+// string used when a session was originally seeded with msgs[:seedPrefixLen],
+// without storing any prompt text on disk. Passing a non-nil media sink ensures
+// "[attached image #N ...]" placeholders match planFreshSeeded byte-for-byte.
+func buildSeededSystem(sys string, msgs []message, seedPrefixLen int) string {
+	if seedPrefixLen <= 0 || seedPrefixLen > len(msgs) {
+		return sys
+	}
+	var ignoredMedia []mediaAttachment
+	seedText, _, _ := flattenMessageSlice(msgs[:seedPrefixLen], &ignoredMedia, nil, false)
+	return appendSeedHistory(sys, seedText)
+}
+
+// planFreshSeeded moves prior conversation history (or all messages when the
+// latest user turn alone exceeds acpMaxPromptBytes) into systemPrompt.append so
+// session/prompt stays strictly under agy's ~191.5 KB silent-truncation cap.
+func planFreshSeeded(in acpTurnInput) (sysAppend, prompt string, media []mediaAttachment, seedPrefixLen int) {
+	if len(in.messages) > 1 {
+		seedLen := len(in.messages) - 1
+		var splitMedia []mediaAttachment
+		seedText, _, _ := flattenMessageSlice(in.messages[:seedLen], &splitMedia, nil, false)
+		tailText, _, _ := flattenMessageSlice(in.messages[seedLen:], &splitMedia, toolNamesByUseID(in.messages[:seedLen]), false)
+		tailPrompt := appendJSONSchema(appendPromptBlock(tailText, in.toolFooter), in.opts.jsonSchema)
+		if (tailPrompt != "" || len(splitMedia) > 0) && len(tailPrompt) <= acpMaxPromptBytes {
+			return appendSeedHistory(in.sys, seedText), tailPrompt, splitMedia, seedLen
+		}
+	}
+	var allMedia []mediaAttachment
+	seedText, _, _ := flattenMessageSlice(in.messages, &allMedia, nil, false)
+	cuePrompt := appendJSONSchema(appendPromptBlock(acpSeedContinueCue, in.toolFooter), in.opts.jsonSchema)
+	return appendSeedHistory(in.sys, seedText), cuePrompt, allMedia, len(in.messages)
+}
+
 type acpTurnOutcome struct {
-	res        Result
-	agentMsgID string
-	usedTokens int
-	lease      *sessionLease
-	streamed   bool
+	res           Result
+	agentMsgID    string
+	usedTokens    int
+	seedPrefixLen int
+	lease         *sessionLease
+	streamed      bool
 }
 
 type acpSessionPlan struct {
-	sessionID    string
-	path         string
-	prompt       string
-	media        []mediaAttachment
-	lease        *sessionLease
-	needModelSet bool
-	needEffort   bool
+	sessionID     string
+	path          string
+	prompt        string
+	media         []mediaAttachment
+	seedPrefixLen int
+	lease         *sessionLease
+	needModelSet  bool
+	needEffort    bool
 }
 
 // prepareSession claims a single-owner sessionLease from store and resolves
@@ -1345,28 +1418,35 @@ func (c *acpClient) prepareSession(ctx context.Context, in acpTurnInput, store *
 	// 1. Continue (already loaded in c, or resumed via session/resume).
 	if lease.kind == leaseContinue {
 		dp, dm := buildDeltaPrompt(in.messages, lease.prefixLen, in.cfg.toolTag, lease.addedTools, in.toolFooter)
+		dp = appendJSONSchema(dp, in.opts.jsonSchema)
 		switch {
-		case dp == "" && len(dm) == 0:
+		case (dp == "" && len(dm) == 0) || len(dp) > acpMaxPromptBytes:
+			// Empty delta or a single turn delta exceeding agy's prompt byte cap:
+			// leave the untouched session in store and fall through to fresh
+			// (which seeds into systemPrompt.append instead of silently truncating).
 			lease.Abort(false)
 		case c.isLoaded(lease.session.sessionID):
 			return acpSessionPlan{
-				sessionID:  lease.session.sessionID,
-				path:       "continue",
-				prompt:     dp,
-				media:      dm,
-				lease:      lease,
-				needEffort: in.cfg.effort != lease.session.cfg.effort,
+				sessionID:     lease.session.sessionID,
+				path:          "continue",
+				prompt:        dp,
+				media:         dm,
+				seedPrefixLen: lease.session.seedPrefixLen,
+				lease:         lease,
+				needEffort:    in.cfg.effort != lease.session.cfg.effort,
 			}, nil
 		default:
-			if err := c.resumeSession(ctx, lease.session.sessionID, cwd, in.sys); err == nil {
+			resumeSys := buildSeededSystem(in.sys, in.messages, lease.session.seedPrefixLen)
+			if err := c.resumeSession(ctx, lease.session.sessionID, cwd, resumeSys); err == nil {
 				return acpSessionPlan{
-					sessionID:    lease.session.sessionID,
-					path:         "resume",
-					prompt:       dp,
-					media:        dm,
-					lease:        lease,
-					needModelSet: true,
-					needEffort:   true,
+					sessionID:     lease.session.sessionID,
+					path:          "resume",
+					prompt:        dp,
+					media:         dm,
+					seedPrefixLen: lease.session.seedPrefixLen,
+					lease:         lease,
+					needModelSet:  true,
+					needEffort:    true,
 				}, nil
 			} else {
 				lease.Abort(isACPNotFoundError(err))
@@ -1385,17 +1465,24 @@ func (c *acpClient) prepareSession(ctx context.Context, in acpTurnInput, store *
 	// 2. Fork from a recorded assistant messageId (/rewind or branch).
 	if lease.kind == leaseFork && c.canFork {
 		dp, dm := buildDeltaPrompt(in.messages, lease.prefixLen, in.cfg.toolTag, lease.addedTools, in.toolFooter)
-		if dp != "" || len(dm) > 0 {
-			forkedID, err := c.forkSession(ctx, lease.session.sessionID, lease.forkMsgID, cwd, in.sys)
+		dp = appendJSONSchema(dp, in.opts.jsonSchema)
+		if (dp != "" || len(dm) > 0) && len(dp) <= acpMaxPromptBytes {
+			seedLen := lease.session.seedPrefixLen
+			if seedLen > lease.prefixLen {
+				seedLen = 0
+			}
+			forkSys := buildSeededSystem(in.sys, in.messages, seedLen)
+			forkedID, err := c.forkSession(ctx, lease.session.sessionID, lease.forkMsgID, cwd, forkSys)
 			if err == nil {
 				return acpSessionPlan{
-					sessionID:    forkedID,
-					path:         "fork",
-					prompt:       dp,
-					media:        dm,
-					lease:        lease,
-					needModelSet: true,
-					needEffort:   true,
+					sessionID:     forkedID,
+					path:          "fork",
+					prompt:        dp,
+					media:         dm,
+					seedPrefixLen: seedLen,
+					lease:         lease,
+					needModelSet:  true,
+					needEffort:    true,
 				}, nil
 			}
 			if ctx.Err() != nil || errors.Is(err, errACPWorkerGone) {
@@ -1408,22 +1495,33 @@ func (c *acpClient) prepareSession(ctx context.Context, in acpTurnInput, store *
 	}
 
 	// 3. Fresh session.
-	sessionID, err := c.newSession(ctx, cwd, in.sys)
-	if err != nil {
-		return acpSessionPlan{}, err
-	}
+	sysAppend := in.sys
 	prompt := in.fullPrompt
+	media := in.fullMedia
+	seedPrefixLen := 0
 	if c.canSystemAppend && in.sys != "" {
 		prompt = in.messagesPrompt
 	}
+	prompt = appendJSONSchema(prompt, in.opts.jsonSchema)
+	if len(prompt) > acpMaxPromptBytes && c.canSystemAppend {
+		sysAppend, prompt, media, seedPrefixLen = planFreshSeeded(in)
+	}
+	if len(prompt) > acpMaxPromptBytes {
+		return acpSessionPlan{}, fmt.Errorf("prompt is too long: single-turn prompt (%d bytes) exceeds agy limit (%d bytes)", len(prompt), acpMaxPromptBytes)
+	}
+	sessionID, err := c.newSession(ctx, cwd, sysAppend)
+	if err != nil {
+		return acpSessionPlan{}, err
+	}
 	return acpSessionPlan{
-		sessionID:    sessionID,
-		path:         "fresh",
-		prompt:       prompt,
-		media:        in.fullMedia,
-		lease:        &sessionLease{store: store, kind: leaseFresh},
-		needModelSet: true,
-		needEffort:   true,
+		sessionID:     sessionID,
+		path:          "fresh",
+		prompt:        prompt,
+		media:         media,
+		seedPrefixLen: seedPrefixLen,
+		lease:         &sessionLease{store: store, kind: leaseFresh},
+		needModelSet:  true,
+		needEffort:    true,
 	}, nil
 }
 
@@ -1478,20 +1576,11 @@ func (c *acpClient) runTurn(
 	// setModel/setEffort failure never skips them on a subsequent continue.
 	c.markLoaded(sid)
 
-	prompt := plan.prompt
-	if opts.jsonSchema != "" {
-		note := jsonSchemaInstruction(opts.jsonSchema, false)
-		if prompt != "" {
-			prompt += "\n\n" + note
-		} else {
-			prompt = note
-		}
-	}
 	sink := newACPStreamSink(onThought, onDelta, isStopped, func() { c.cancelSession(sid) }, onPing)
 	mutated = true
 	promptResRaw, err := c.roundTrip(ctx, "session/prompt", map[string]any{
 		"sessionId": sid,
-		"prompt":    acpPromptBlocks(prompt, plan.media),
+		"prompt":    acpPromptBlocks(plan.prompt, plan.media),
 	}, sid, sink)
 	if err != nil {
 		// If we ourselves sent session/cancel after matching a client stop
@@ -1540,11 +1629,12 @@ func (c *acpClient) runTurn(
 	res.Usage.ThinkingTokens = pr.Usage.ThoughtTokens
 	handedOff = true
 	return acpTurnOutcome{
-		res:        res,
-		agentMsgID: sink.msgID,
-		usedTokens: sink.usedTokens,
-		lease:      plan.lease,
-		streamed:   sink.streamed.Load(),
+		res:           res,
+		agentMsgID:    sink.msgID,
+		usedTokens:    sink.usedTokens,
+		seedPrefixLen: plan.seedPrefixLen,
+		lease:         plan.lease,
+		streamed:      sink.streamed.Load(),
 	}, nil
 }
 
@@ -1895,6 +1985,7 @@ func buildUpdatedSession(in acpTurnInput, out acpTurnOutcome, assistantHash [32]
 		msgHashes:       append(in.msgHashes[:len(in.msgHashes):len(in.msgHashes)], assistantHash),
 		turnMsgIDs:      turnMsgIDs,
 		turnToolNames:   turnToolNames,
+		seedPrefixLen:   out.seedPrefixLen,
 		lastTotalTokens: totalTokens,
 		updatedAt:       time.Now().Unix(),
 	}

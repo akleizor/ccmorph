@@ -12,6 +12,8 @@ import (
 	"syscall"
 	"testing"
 	"time"
+
+	"github.com/akleizor/ccmorph/util/proc"
 )
 
 // bridgeProc starts a stand-in for a bridge: a sleeper whose argv carries the
@@ -1241,5 +1243,227 @@ func TestTheLastReleaseRemovesOnlyTheRecordOfItsOwnBridge(t *testing.T) {
 				t.Fatalf("the last Release must keep a record that does not name its bridge: %q (%v), want %q", raw, err, want)
 			}
 		})
+	}
+}
+
+func TestAcquireBridgeReplacesStaleAgyServe(t *testing.T) {
+	t.Run("matching core identity reuses agy-serve", func(t *testing.T) {
+		root := t.TempDir()
+		origProbe, origCore, origSelf, origArgv := probeBridge, probeAgyCore, selfCoreID, argvOfPID
+		t.Cleanup(func() {
+			probeBridge, probeAgyCore, selfCoreID, argvOfPID = origProbe, origCore, origSelf, origArgv
+		})
+		probeBridge = func(string, string) bool { return true }
+		selfCoreID = func() string { return "core-v2" }
+		probeAgyCore = func(string) string { return "core-v2" }
+		argvOfPID = func(pid int) ([]string, bool) {
+			return []string{"/opt/homebrew/Cellar/ccmorph/0.6.21/libexec/ccmorph-core", "agy-serve", "--tmp", filepath.Join(root, "tmp-1")}, true
+		}
+
+		starts := 0
+		start := func() (string, string, string, string, bool) {
+			starts++
+			return "1001", "54314", "k1", filepath.Join(root, "tmp-1"), true
+		}
+		a, ok, err := AcquireBridge(root, "agy", start)
+		if err != nil || !ok {
+			t.Fatalf("first AcquireBridge: ok=%v err=%v", ok, err)
+		}
+		defer a.Release(filepath.Join(root, "agy"))
+		b, ok, err := AcquireBridge(root, "agy", start)
+		if err != nil || !ok {
+			t.Fatalf("second AcquireBridge: ok=%v err=%v", ok, err)
+		}
+		defer b.Release(filepath.Join(root, "agy"))
+		if starts != 1 || b.Port != "54314" {
+			t.Fatalf("expected reuse of matching agy-serve: starts=%d port=%s", starts, b.Port)
+		}
+	})
+
+	t.Run("stale unheld agy-serve is stopped and replaced", func(t *testing.T) {
+		root := t.TempDir()
+		oldTmp := filepath.Join(root, "ccmorph-bridge-old")
+		if err := os.MkdirAll(oldTmp, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		oldCmd := bridgeProc(t, oldTmp)
+		oldPID := strconv.Itoa(oldCmd.Process.Pid)
+
+		origProbe, origCore, origSelf, origArgv := probeBridge, probeAgyCore, selfCoreID, argvOfPID
+		t.Cleanup(func() {
+			probeBridge, probeAgyCore, selfCoreID, argvOfPID = origProbe, origCore, origSelf, origArgv
+		})
+		probeBridge = func(string, string) bool { return true }
+		selfCoreID = func() string { return "core-v2" }
+		// Pre-fix v0.5.58 agy-serve returns no X-Ccmorph-Core header ("").
+		probeAgyCore = func(port string) string {
+			if port == "54314" {
+				return ""
+			}
+			return "core-v2"
+		}
+		argvOfPID = func(pid int) ([]string, bool) {
+			if pid == oldCmd.Process.Pid {
+				return []string{"/opt/homebrew/Cellar/ccmorph/0.5.58/libexec/ccmorph-core", "agy-serve", "--tmp", oldTmp}, true
+			}
+			return origArgv(pid)
+		}
+
+		files := BridgeFiles(root, "agy")
+		if err := os.WriteFile(files[0], []byte(oldPID+" 54314 oldkey "+oldTmp), 0o600); err != nil {
+			t.Fatal(err)
+		}
+
+		newTmp := filepath.Join(root, "ccmorph-bridge-new")
+		starts := 0
+		b, ok, err := AcquireBridge(root, "agy", func() (string, string, string, string, bool) {
+			starts++
+			return "2002", "54399", "newkey", newTmp, true
+		})
+		if err != nil || !ok {
+			t.Fatalf("AcquireBridge: ok=%v err=%v", ok, err)
+		}
+		defer b.Release(filepath.Join(root, "agy"))
+		if starts != 1 || b.Port != "54399" || b.PID != "2002" {
+			t.Fatalf("expected fresh agy-serve replacement: starts=%d pid=%s port=%s", starts, b.PID, b.Port)
+		}
+		if proc.Probe(oldCmd.Process.Pid) == proc.Alive {
+			t.Fatalf("stale unheld agy-serve pid %d should have been stopped", oldCmd.Process.Pid)
+		}
+	})
+
+	t.Run("stale held agy-serve stays alive for active holder while new launches use fresh bridge", func(t *testing.T) {
+		root := t.TempDir()
+		oldTmp := filepath.Join(root, "ccmorph-bridge-old")
+		if err := os.MkdirAll(oldTmp, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		oldCmd := bridgeProc(t, oldTmp)
+		oldPID := strconv.Itoa(oldCmd.Process.Pid)
+
+		origProbe, origCore, origSelf, origArgv := probeBridge, probeAgyCore, selfCoreID, argvOfPID
+		t.Cleanup(func() {
+			probeBridge, probeAgyCore, selfCoreID, argvOfPID = origProbe, origCore, origSelf, origArgv
+		})
+		probeBridge = func(string, string) bool { return true }
+		selfCoreID = func() string { return "core-v2" }
+		probeAgyCore = func(port string) string {
+			if port == "54314" {
+				return "core-v1"
+			}
+			return "core-v2"
+		}
+		argvOfPID = func(pid int) ([]string, bool) {
+			if pid == oldCmd.Process.Pid {
+				return []string{"/opt/homebrew/Cellar/ccmorph/0.6.20/libexec/ccmorph-core", "agy-serve", "--tmp", oldTmp}, true
+			}
+			return []string{"/opt/homebrew/Cellar/ccmorph/0.6.21/libexec/ccmorph-core", "agy-serve", "--tmp", filepath.Join(root, "ccmorph-bridge-new")}, true
+		}
+
+		// Simulate an older session still holding .agy.bridge.users.
+		files := BridgeFiles(root, "agy")
+		oldHolder, err := lockFile(files[2], syscall.LOCK_SH)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer oldHolder.Close()
+		if err := os.WriteFile(files[0], []byte(oldPID+" 54314 oldkey "+oldTmp), 0o600); err != nil {
+			t.Fatal(err)
+		}
+
+		newTmp := filepath.Join(root, "ccmorph-bridge-new")
+		starts := 0
+		b, ok, err := AcquireBridge(root, "agy", func() (string, string, string, string, bool) {
+			starts++
+			return "2002", "54399", "newkey", newTmp, true
+		})
+		if err != nil || !ok {
+			t.Fatalf("AcquireBridge: ok=%v err=%v", ok, err)
+		}
+		defer b.Release(filepath.Join(root, "agy"))
+		if starts != 1 || b.Port != "54399" {
+			t.Fatalf("expected fresh agy-serve on upgrade: starts=%d port=%s", starts, b.Port)
+		}
+		if proc.Probe(oldCmd.Process.Pid) != proc.Alive {
+			t.Fatalf("held stale agy-serve pid %d must stay alive for in-flight turns", oldCmd.Process.Pid)
+		}
+		// A subsequent upgraded caller joins the new v2 bridge without starting a third.
+		c, ok, err := AcquireBridge(root, "agy", func() (string, string, string, string, bool) {
+			starts++
+			return "3003", "54400", "k3", filepath.Join(root, "tmp-3"), true
+		})
+		if err != nil || !ok || c.Port != "54399" || starts != 1 {
+			t.Fatalf("subsequent upgraded launch should reuse v2 bridge: starts=%d port=%s err=%v", starts, c.Port, err)
+		}
+		c.Release(filepath.Join(root, "agy"))
+	})
+
+	t.Run("cliproxyapi bridge is never treated as stale", func(t *testing.T) {
+		root := t.TempDir()
+		origProbe, origCore, origSelf, origArgv := probeBridge, probeAgyCore, selfCoreID, argvOfPID
+		t.Cleanup(func() {
+			probeBridge, probeAgyCore, selfCoreID, argvOfPID = origProbe, origCore, origSelf, origArgv
+		})
+		probeBridge = func(string, string) bool { return true }
+		selfCoreID = func() string { return "core-v2" }
+		probeAgyCore = func(string) string { return "" }
+		argvOfPID = func(int) ([]string, bool) {
+			return []string{"/opt/homebrew/bin/cliproxyapi", "-config", filepath.Join(root, "tmp-1", "config.yaml")}, true
+		}
+
+		starts := 0
+		start := func() (string, string, string, string, bool) {
+			starts++
+			return "1001", "54314", "k1", filepath.Join(root, "tmp-1"), true
+		}
+		a, ok, err := AcquireBridge(root, "gpro", start)
+		if err != nil || !ok {
+			t.Fatalf("first AcquireBridge: ok=%v err=%v", ok, err)
+		}
+		defer a.Release(filepath.Join(root, "gpro"))
+		b, ok, err := AcquireBridge(root, "gpro", start)
+		if err != nil || !ok || starts != 1 {
+			t.Fatalf("cliproxyapi bridge must be reused: starts=%d ok=%v err=%v", starts, ok, err)
+		}
+		b.Release(filepath.Join(root, "gpro"))
+	})
+}
+
+func TestBinaryIdentityChangesOnSymlinkSwapAndRebuild(t *testing.T) {
+	dir := t.TempDir()
+	v1 := filepath.Join(dir, "core-v1")
+	v2 := filepath.Join(dir, "core-v2")
+	link := filepath.Join(dir, "core")
+	if err := os.WriteFile(v1, []byte("v1-binary"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(v2, []byte("v2-binary-longer"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(v1, link); err != nil {
+		t.Fatal(err)
+	}
+	id1 := BinaryIdentity(link)
+	if id1 == "" {
+		t.Fatal("BinaryIdentity returned empty string")
+	}
+	// Symlink swap (Homebrew Cellar upgrade).
+	if err := os.Remove(link); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(v2, link); err != nil {
+		t.Fatal(err)
+	}
+	id2 := BinaryIdentity(link)
+	if id2 == id1 {
+		t.Fatalf("symlink swap produced identical BinaryIdentity %q", id2)
+	}
+	// In-place rebuild (same path, different size/mtime).
+	if err := os.WriteFile(v2, []byte("v2-rebuilt-even-longer"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	id3 := BinaryIdentity(link)
+	if id3 == id2 {
+		t.Fatalf("in-place rebuild produced identical BinaryIdentity %q", id3)
 	}
 }

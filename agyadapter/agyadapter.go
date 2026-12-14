@@ -72,6 +72,7 @@ type Server struct {
 	ModelsTTL        time.Duration
 	SessionStorePath string
 	PathLog          io.Writer
+	BinaryID         string
 
 	mu             sync.Mutex
 	cachedModels   []Model
@@ -118,6 +119,9 @@ const (
 func (s *Server) Handler() http.Handler {
 	mux := http.NewServeMux()
 	mux.HandleFunc("/health", func(w http.ResponseWriter, _ *http.Request) {
+		if s.BinaryID != "" {
+			w.Header().Set(util.CoreIdentityHeader, s.BinaryID)
+		}
 		w.WriteHeader(http.StatusOK)
 	})
 	mux.HandleFunc("/v1/models", s.models)
@@ -221,6 +225,9 @@ func (s *Server) models(w http.ResponseWriter, r *http.Request) {
 	if err != nil {
 		writeError(w, http.StatusBadGateway, "api_error", "agy models failed: "+err.Error())
 		return
+	}
+	if s.BinaryID != "" {
+		w.Header().Set(util.CoreIdentityHeader, s.BinaryID)
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"data": rows, "has_more": false})
 }
@@ -664,21 +671,32 @@ func formatFullPrompt(system, bare string, singleUser bool) string {
 	return "System instructions:\n" + system + "\n\n" + bare
 }
 
-// flattenMessages flattens msgs once into the bare messages-only prompt, any
-// extracted media attachments, per-message SHA-256 digests (computed only when
-// toolNames is nil), and whether msgs is a single user turn.
-func flattenMessages(msgs []message, toolNames map[string]string) (bare string, media []mediaAttachment, digests [][32]byte, singleUser bool) {
-	var b strings.Builder
-	if toolNames == nil {
+// flattenMessageSlice renders msgs into text while appending extracted base64
+// media to *media (when non-nil). When allowSingleUserBare is true and msgs is
+// one user turn, the leading "user: " prefix is omitted; seeded transcripts
+// pass false so role labels stay explicit and deterministic across resume/fork.
+func flattenMessageSlice(msgs []message, media *[]mediaAttachment, toolNames map[string]string, allowSingleUserBare bool) (string, [][32]byte, bool) {
+	var (
+		b       strings.Builder
+		digests [][32]byte
+	)
+	if toolNames == nil && allowSingleUserBare {
 		digests = make([][32]byte, len(msgs), len(msgs)+1)
 	}
-	singleUser = len(msgs) == 1 && roleOf(msgs[0]) == "user"
+	singleUser := allowSingleUserBare && len(msgs) == 1 && roleOf(msgs[0]) == "user"
 	for i, m := range msgs {
 		role := roleOf(m)
-		mediaStart := len(media)
-		text := strings.TrimSpace(flattenContent(m.Content, &media, toolNames))
+		mediaStart := 0
+		if media != nil {
+			mediaStart = len(*media)
+		}
+		text := strings.TrimSpace(flattenContent(m.Content, media, toolNames))
 		if digests != nil {
-			digests[i] = digestMessageParts(role, text, media[mediaStart:])
+			var attached []mediaAttachment
+			if media != nil {
+				attached = (*media)[mediaStart:]
+			}
+			digests[i] = digestMessageParts(role, text, attached)
 		}
 		if text == "" {
 			continue
@@ -689,7 +707,15 @@ func flattenMessages(msgs []message, toolNames map[string]string) (bare string, 
 		}
 		b.WriteString(role + ": " + text + "\n\n")
 	}
-	return strings.TrimSpace(b.String()), media, digests, singleUser
+	return strings.TrimSpace(b.String()), digests, singleUser
+}
+
+// flattenMessages flattens msgs once into the bare messages-only prompt, any
+// extracted media attachments, per-message SHA-256 digests (computed only when
+// toolNames is nil), and whether msgs is a single user turn.
+func flattenMessages(msgs []message, toolNames map[string]string) (bare string, media []mediaAttachment, digests [][32]byte, singleUser bool) {
+	bare, digests, singleUser = flattenMessageSlice(msgs, &media, toolNames, true)
+	return bare, media, digests, singleUser
 }
 
 // extractSystemText flattens req.System while stripping Claude Code's per-turn
@@ -982,6 +1008,7 @@ func classifyAgyError(err error) (int, string) {
 		strings.Contains(low, "is not available") ||
 		strings.Contains(low, "is not offered for") ||
 		strings.Contains(low, "has no \"") ||
+		strings.Contains(low, "prompt is too long") ||
 		strings.Contains(low, "context length"):
 		return http.StatusBadRequest, "invalid_request_error"
 	case strings.Contains(low, "unavailable") ||

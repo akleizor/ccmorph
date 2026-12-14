@@ -1212,8 +1212,20 @@ def hand_held(profile: str, owner: int, started: str) -> dict | None:
     return up
 
 
+def core_stamp() -> str:
+    """Identity of the ccmorph-core binary this ccmorph-rc drives: resolved path,
+    mtime and size, so a provider profile brought up before a Homebrew upgrade is
+    re-resolved against the upgraded binary on the next --switch."""
+    try:
+        real = os.path.realpath(str(ADAPTER))
+        st = os.stat(real)
+        return f"{real}:{st.st_mtime_ns}:{st.st_size}"
+    except OSError:
+        return ""
+
+
 def brought_up(profile: str, owner: int, started: str, tiers: dict | None,
-               model_map: dict | None = None) -> bool:
+               model_map: dict | None = None, core: str | None = None) -> bool:
     """Whether `profile` is already up beside this edge with these tiers and model_map:
     its proxy holds the endpoint (hand_held), and a second bring-up would only hand the
     same thing over again. Several sessions on one profile share the first bring-up.
@@ -1223,9 +1235,11 @@ def brought_up(profile: str, owner: int, started: str, tiers: dict | None,
     up = hand_held(profile, owner, started)
     if up is None or up.get("tiers") != tiers:
         return False
-    if model_map is None:
-        return True
-    return (up.get("model_map") or {}) == model_map
+    if model_map is not None and (up.get("model_map") or {}) != model_map:
+        return False
+    if core is not None and up.get("core") != core:
+        return False
+    return True
 
 
 HANDOFF_WAIT = 5.0      # seconds; the proxy looks for a handoff every half second
@@ -1327,7 +1341,8 @@ def switch(profile: str, account: str, session: str | None = None, rehand: bool 
         for target in targets:
             current = get_tiers(target)
             current_map = get_model_map(target)
-            if not brought_up(target, owner, started, current, current_map):
+            current_core = core_stamp() if profile_type(target) == "provider" else None
+            if not brought_up(target, owner, started, current, current_map, current_core):
                 route_env = resolve_route(target)
                 retire_route_with(owner, route_env.get("CCMORPH_ROUTE_HANDLE", ""))
                 key = route_env.get("ANTHROPIC_API_KEY") or die(f"profile '{target}' has no key")
@@ -1341,6 +1356,8 @@ def switch(profile: str, account: str, session: str | None = None, rehand: bool 
                                       "edge": owner, "edge_started": started, "id": hid}).encode()
                 up = {"edge": owner, "edge_started": started, "upstream": upstream,
                       "tiers": current, "model_map": current_map or {}, "hand": hid}
+                if current_core is not None:
+                    up["core"] = current_core
                 handoffs.append((target, hand, payload, up))
     # From the temp's first byte until the proxy took it (or the switch took it back),
     # the handoff is the route key on disk with nothing else to remove it. The cleanup

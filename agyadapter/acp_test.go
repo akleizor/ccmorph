@@ -19,6 +19,8 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
+
+	"github.com/akleizor/ccmorph/util"
 )
 
 func TestMain(m *testing.M) {
@@ -3278,5 +3280,269 @@ func TestPrepareStrictACPDirIsolatesConfigAndSyncsAuth(t *testing.T) {
 	}
 	if _, err := os.Lstat(dstToken); !os.IsNotExist(err) {
 		t.Fatalf("expected dangling symlink %s removed, err=%v", dstToken, err)
+	}
+}
+
+func TestACPLongHistorySeedsSystemPromptAndSurvivesResumeAndFork(t *testing.T) {
+	origLimit := acpMaxPromptBytes
+	acpMaxPromptBytes = 240
+	t.Cleanup(func() { acpMaxPromptBytes = origLimit })
+
+	agy, logPath, _ := fullCapACPAgy(t, "")
+	storePath := filepath.Join(t.TempDir(), ".agy-acp-sessions.json")
+	s := &Server{Agy: agy, WorkDir: t.TempDir(), SessionStorePath: storePath}
+	t.Cleanup(s.Close)
+
+	longPrior := "PRIOR_CANARY_HEAD " + strings.Repeat("history-word ", 30) + "PRIOR_CANARY_TAIL"
+	turn1Body := map[string]any{
+		"model":  "gemini-4-neon-medium",
+		"system": "BASE_SYS_MARKER",
+		"messages": []map[string]any{
+			{"role": "user", "content": longPrior},
+			{"role": "assistant", "content": "Understood prior context."},
+			{"role": "user", "content": "SHORT_LATEST_TURN"},
+		},
+	}
+	raw1, _ := json.Marshal(turn1Body)
+	rec1 := httptest.NewRecorder()
+	s.Handler().ServeHTTP(rec1, httptest.NewRequest(http.MethodPost, "/v1/messages", bytes.NewReader(raw1)))
+	if rec1.Code != http.StatusOK || !strings.Contains(rec1.Body.String(), "reply-1") {
+		t.Fatalf("turn 1 status=%d body=%s", rec1.Code, rec1.Body.String())
+	}
+
+	// Turn 2: normal continuation on the seeded session.
+	turn2Msgs := append(append([]map[string]any{}, turn1Body["messages"].([]map[string]any)...),
+		map[string]any{"role": "assistant", "content": "reply-1"},
+		map[string]any{"role": "user", "content": "FOLLOW_UP_TURN_2"},
+	)
+	raw2, _ := json.Marshal(map[string]any{"model": "gemini-4-neon-medium", "system": "BASE_SYS_MARKER", "messages": turn2Msgs})
+	rec2 := httptest.NewRecorder()
+	s.Handler().ServeHTTP(rec2, httptest.NewRequest(http.MethodPost, "/v1/messages", bytes.NewReader(raw2)))
+	if rec2.Code != http.StatusOK || !strings.Contains(rec2.Body.String(), "reply-2") {
+		t.Fatalf("turn 2 status=%d body=%s", rec2.Code, rec2.Body.String())
+	}
+
+	// Persisted session store must record seed_prefix_len=2 and zero prompt text.
+	persisted, err := os.ReadFile(storePath)
+	if err != nil {
+		t.Fatalf("read persisted store: %v", err)
+	}
+	if !strings.Contains(string(persisted), `"seed_prefix_len":2`) {
+		t.Fatalf("persisted store missing seed_prefix_len=2: %s", persisted)
+	}
+	if strings.Contains(string(persisted), "PRIOR_CANARY_HEAD") {
+		t.Fatalf("persisted store leaked prompt text: %s", persisted)
+	}
+
+	// Restart Server and send Turn 3 -> session/resume must reconstruct the exact
+	// same seeded systemPrompt.append from seed_prefix_len.
+	s.Close()
+	s2 := &Server{Agy: agy, WorkDir: t.TempDir(), SessionStorePath: storePath}
+	t.Cleanup(s2.Close)
+
+	turn3Msgs := append(append([]map[string]any{}, turn2Msgs...),
+		map[string]any{"role": "assistant", "content": "reply-2"},
+		map[string]any{"role": "user", "content": "AFTER_RESTART_TURN_3"},
+	)
+	raw3, _ := json.Marshal(map[string]any{"model": "gemini-4-neon-medium", "system": "BASE_SYS_MARKER", "messages": turn3Msgs})
+	rec3 := httptest.NewRecorder()
+	s2.Handler().ServeHTTP(rec3, httptest.NewRequest(http.MethodPost, "/v1/messages", bytes.NewReader(raw3)))
+	if rec3.Code != http.StatusOK {
+		t.Fatalf("turn 3 resume status=%d body=%s", rec3.Code, rec3.Body.String())
+	}
+
+	// Turn 4: /rewind fork back to Turn 1's assistant message must also send the
+	// exact same seeded systemPrompt.append.
+	forkMsgs := append(append([]map[string]any{}, turn1Body["messages"].([]map[string]any)...),
+		map[string]any{"role": "assistant", "content": "reply-1"},
+		map[string]any{"role": "user", "content": "FORKED_BRANCH_TURN"},
+	)
+	raw4, _ := json.Marshal(map[string]any{"model": "gemini-4-neon-medium", "system": "BASE_SYS_MARKER", "messages": forkMsgs})
+	rec4 := httptest.NewRecorder()
+	s2.Handler().ServeHTTP(rec4, httptest.NewRequest(http.MethodPost, "/v1/messages", bytes.NewReader(raw4)))
+	if rec4.Code != http.StatusOK {
+		t.Fatalf("turn 4 fork status=%d body=%s", rec4.Code, rec4.Body.String())
+	}
+
+	logRaw, err := os.ReadFile(logPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	extractAppend := func(line string) string {
+		var msg struct {
+			Params struct {
+				Meta struct {
+					Antigravity struct {
+						SystemPrompt struct {
+							Append string `json:"append"`
+						} `json:"systemPrompt"`
+					} `json:"antigravity"`
+				} `json:"_meta"`
+			} `json:"params"`
+		}
+		_ = json.Unmarshal([]byte(line), &msg)
+		return msg.Params.Meta.Antigravity.SystemPrompt.Append
+	}
+	var newAppends, resumeAppends, forkAppends, promptTexts []string
+	for _, l := range strings.Split(strings.TrimSpace(string(logRaw)), "\n") {
+		switch {
+		case strings.Contains(l, `"method":"session/new"`):
+			newAppends = append(newAppends, extractAppend(l))
+		case strings.Contains(l, `"method":"session/resume"`):
+			resumeAppends = append(resumeAppends, extractAppend(l))
+		case strings.Contains(l, `"method":"session/fork"`):
+			forkAppends = append(forkAppends, extractAppend(l))
+		case strings.Contains(l, `"method":"session/prompt"`):
+			var msg struct {
+				Params struct {
+					Prompt []struct {
+						Text string `json:"text"`
+					} `json:"prompt"`
+				} `json:"params"`
+			}
+			_ = json.Unmarshal([]byte(l), &msg)
+			for _, b := range msg.Params.Prompt {
+				promptTexts = append(promptTexts, b.Text)
+			}
+		}
+	}
+	if len(newAppends) != 1 {
+		t.Fatalf("session/new count = %d, want 1", len(newAppends))
+	}
+	if !strings.Contains(newAppends[0], "BASE_SYS_MARKER") ||
+		!strings.Contains(newAppends[0], "PRIOR_CANARY_HEAD") ||
+		!strings.Contains(newAppends[0], "PRIOR_CANARY_TAIL") {
+		t.Fatalf("session/new systemPrompt.append missing base sys or prior transcript: %q", newAppends[0])
+	}
+	if len(resumeAppends) != 1 || resumeAppends[0] != newAppends[0] {
+		t.Fatalf("session/resume systemPrompt.append mismatch:\ngot:  %q\nwant: %q", resumeAppends, newAppends[0])
+	}
+	if len(forkAppends) != 1 || forkAppends[0] != newAppends[0] {
+		t.Fatalf("session/fork systemPrompt.append mismatch:\ngot:  %q\nwant: %q", forkAppends, newAppends[0])
+	}
+	for i, pt := range promptTexts {
+		if len(pt) > acpMaxPromptBytes {
+			t.Fatalf("session/prompt #%d exceeded acpMaxPromptBytes (%d > %d): %q", i, len(pt), acpMaxPromptBytes, pt)
+		}
+	}
+	if !strings.Contains(promptTexts[0], "SHORT_LATEST_TURN") || strings.Contains(promptTexts[0], "PRIOR_CANARY_HEAD") {
+		t.Fatalf("first session/prompt should contain only final turn, got: %q", promptTexts[0])
+	}
+}
+
+func TestACPOversizedSingleTurnAndDeltaFallBackAndNoAppendReturns400(t *testing.T) {
+	origLimit := acpMaxPromptBytes
+	acpMaxPromptBytes = 200
+	t.Cleanup(func() { acpMaxPromptBytes = origLimit })
+
+	// 1. Giant single user turn (> acpMaxPromptBytes) with systemPrompt.append:
+	//    seeds all messages into systemPrompt.append and sends short continue cue,
+	//    then next short turn continues in place; an oversized continue delta falls
+	//    back to a fresh seeded session instead of truncating.
+	agy, logPath, _ := fullCapACPAgy(t, "")
+	s := &Server{Agy: agy, WorkDir: t.TempDir()}
+	t.Cleanup(s.Close)
+
+	giantMsg := "GIANT_HEAD " + strings.Repeat("payload ", 40) + "GIANT_TAIL"
+	raw1, _ := json.Marshal(map[string]any{
+		"model":    "gemini-4-neon-medium",
+		"messages": []map[string]any{{"role": "user", "content": giantMsg}},
+	})
+	rec1 := httptest.NewRecorder()
+	s.Handler().ServeHTTP(rec1, httptest.NewRequest(http.MethodPost, "/v1/messages", bytes.NewReader(raw1)))
+	if rec1.Code != http.StatusOK {
+		t.Fatalf("giant single turn status=%d body=%s", rec1.Code, rec1.Body.String())
+	}
+
+	// Next turn with an oversized delta (> acpMaxPromptBytes) must fall back to
+	// seeded fresh instead of sending an over-limit session/prompt.
+	giantDelta := "DELTA_HEAD " + strings.Repeat("tool-output ", 35) + "DELTA_TAIL"
+	raw2, _ := json.Marshal(map[string]any{
+		"model": "gemini-4-neon-medium",
+		"messages": []map[string]any{
+			{"role": "user", "content": giantMsg},
+			{"role": "assistant", "content": "reply-1"},
+			{"role": "user", "content": giantDelta},
+		},
+	})
+	rec2 := httptest.NewRecorder()
+	s.Handler().ServeHTTP(rec2, httptest.NewRequest(http.MethodPost, "/v1/messages", bytes.NewReader(raw2)))
+	if rec2.Code != http.StatusOK {
+		t.Fatalf("giant delta fallback status=%d body=%s", rec2.Code, rec2.Body.String())
+	}
+
+	logRaw, _ := os.ReadFile(logPath)
+	newCount := 0
+	for _, l := range strings.Split(strings.TrimSpace(string(logRaw)), "\n") {
+		if strings.Contains(l, `"method":"session/new"`) {
+			newCount++
+		}
+		if strings.Contains(l, `"method":"session/prompt"`) {
+			var msg struct {
+				Params struct {
+					Prompt []struct {
+						Text string `json:"text"`
+					} `json:"prompt"`
+				} `json:"params"`
+			}
+			_ = json.Unmarshal([]byte(l), &msg)
+			for _, b := range msg.Params.Prompt {
+				if len(b.Text) > acpMaxPromptBytes {
+					t.Fatalf("session/prompt exceeded acpMaxPromptBytes (%d > %d)", len(b.Text), acpMaxPromptBytes)
+				}
+			}
+		}
+	}
+	if newCount != 2 {
+		t.Fatalf("expected 2 fresh seeded sessions (giant first turn + giant delta fallback), got %d:\n%s", newCount, logRaw)
+	}
+
+	// 2. Without systemPrompt.append capability, an oversized prompt must fail
+	//    loudly with Anthropic HTTP 400 invalid_request_error ("prompt is too long")
+	//    so Claude Code triggers native auto-compact rather than silently truncating.
+	noAppendAgy := fakeAgy(t, `
+while IFS= read -r line; do
+  id=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9]*\).*/\1/p')
+  case "$line" in
+    *'"method":"initialize"'*)
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"protocolVersion":1,"agentCapabilities":{}}}\n' "$id"
+      ;;
+    *'"method":"session/new"'*)
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"sessionId":"s-no-append"}}\n' "$id"
+      ;;
+    *'"method":"session/prompt"'*)
+      exit 99
+      ;;
+  esac
+done
+`)
+	sNoAppend := &Server{Agy: noAppendAgy, WorkDir: t.TempDir()}
+	t.Cleanup(sNoAppend.Close)
+	rec3 := httptest.NewRecorder()
+	sNoAppend.Handler().ServeHTTP(rec3, httptest.NewRequest(http.MethodPost, "/v1/messages", bytes.NewReader(raw1)))
+	if rec3.Code != http.StatusBadRequest ||
+		!strings.Contains(rec3.Body.String(), `"invalid_request_error"`) ||
+		!strings.Contains(rec3.Body.String(), "prompt is too long") {
+		t.Fatalf("expected 400 invalid_request_error prompt is too long, got status=%d body=%s", rec3.Code, rec3.Body.String())
+	}
+}
+
+func TestServerHealthAndModelsExposeCoreIdentityHeader(t *testing.T) {
+	agy := fakeAgy(t, `
+if [ "$1" = "models" ]; then
+  printf 'gemini-4-neon-medium   Gemini 4 Neon\n'
+  exit 0
+fi
+`)
+	s := &Server{Agy: agy, BinaryID: "deadbeef12345678"}
+	recH := httptest.NewRecorder()
+	s.Handler().ServeHTTP(recH, httptest.NewRequest(http.MethodGet, "/health", nil))
+	if recH.Code != http.StatusOK || recH.Header().Get(util.CoreIdentityHeader) != "deadbeef12345678" {
+		t.Fatalf("/health status=%d header=%q", recH.Code, recH.Header().Get(util.CoreIdentityHeader))
+	}
+	recM := httptest.NewRecorder()
+	s.Handler().ServeHTTP(recM, httptest.NewRequest(http.MethodGet, "/v1/models", nil))
+	if recM.Code != http.StatusOK || recM.Header().Get(util.CoreIdentityHeader) != "deadbeef12345678" {
+		t.Fatalf("/v1/models status=%d header=%q body=%s", recM.Code, recM.Header().Get(util.CoreIdentityHeader), recM.Body.String())
 	}
 }

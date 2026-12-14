@@ -472,10 +472,15 @@ def test_edge_record_and_brought_up_track_model_map(tmp_path, monkeypatch):
     monkeypatch.setattr(rc, "hand_held", lambda profile, owner, started: {
         "tiers": {"opus": "gemini-4-neon"},
         "model_map": {"claude-opus-4-8": "gpt-6-astra"},
+        "core": "/cellar/0.6.20/ccmorph-core:100:200",
     })
     assert rc.brought_up("gw", 1, "s", {"opus": "gemini-4-neon"}, {"claude-opus-4-8": "gpt-6-astra"})
     assert not rc.brought_up("gw", 1, "s", {"opus": "gemini-4-neon"}, {"claude-opus-4-8": "gpt-6.1-sol"})
     assert not rc.brought_up("gw", 1, "s", {"opus": "gemini-4-neon"}, {})
+    assert rc.brought_up("agy", 1, "s", {"opus": "gemini-4-neon"}, {"claude-opus-4-8": "gpt-6-astra"},
+                         "/cellar/0.6.20/ccmorph-core:100:200")
+    assert not rc.brought_up("agy", 1, "s", {"opus": "gemini-4-neon"}, {"claude-opus-4-8": "gpt-6-astra"},
+                             "/cellar/0.6.21/ccmorph-core:101:201")
 
 
 @pytest.fixture

@@ -144,8 +144,11 @@ func TestLargePromptTravelsOnStdin(t *testing.T) {
 			agy, dir := stubAgy(t, `while IFS= read -r line; do
   id=$(printf '%s\n' "$line" | sed -n 's/.*"id":\([0-9][0-9]*\).*/\1/p')
   case "$line" in
-    *'"method":"initialize"'*) printf '{"jsonrpc":"2.0","id":%s,"result":{"protocolVersion":1}}\n' "$id" ;;
-    *'"method":"session/new"'*) printf '{"jsonrpc":"2.0","id":%s,"result":{"sessionId":"c1"}}\n' "$id" ;;
+    *'"method":"initialize"'*) printf '{"jsonrpc":"2.0","id":%s,"result":{"protocolVersion":1,"agentCapabilities":{"_meta":{"antigravity":{"systemPrompt":{"append":true}}}}}}\n' "$id" ;;
+    *'"method":"session/new"'*)
+      printf '%s\n' "$line" > "$AGY_STUB_DIR/new_stdin"
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"sessionId":"c1"}}\n' "$id"
+      ;;
     *'"method":"session/set_model"'*) printf '{"jsonrpc":"2.0","id":%s,"result":{}}\n' "$id" ;;
     *'"method":"session/prompt"'*)
       printf '%s\n' "$line" > "$AGY_STUB_DIR/stdin"
@@ -196,8 +199,34 @@ done`)
 			if err := json.Unmarshal([]byte(strings.TrimSpace(readStubFile(t, dir, "stdin"))), &in); err != nil {
 				t.Fatalf("stdin is not one ACP JSON-RPC record: %v", err)
 			}
-			if in.Method != "session/prompt" || len(in.Params.Prompt) != 1 || in.Params.Prompt[0].Text != big {
-				t.Fatalf("stdin carried %d bytes of content, want the prompt's %d", len(in.Params.Prompt[0].Text), len(big))
+			if tc.size <= acpMaxPromptBytes {
+				if in.Method != "session/prompt" || len(in.Params.Prompt) != 1 || in.Params.Prompt[0].Text != big {
+					t.Fatalf("stdin carried %d bytes of content, want the prompt's %d", len(in.Params.Prompt[0].Text), len(big))
+				}
+			} else {
+				// Prompts above agy's single-turn truncation threshold travel on stdin
+				// inside session/new's systemPrompt.append, keeping session/prompt short.
+				var newIn struct {
+					Method string `json:"method"`
+					Params struct {
+						Meta struct {
+							Antigravity struct {
+								SystemPrompt struct {
+									Append string `json:"append"`
+								} `json:"systemPrompt"`
+							} `json:"antigravity"`
+						} `json:"_meta"`
+					} `json:"params"`
+				}
+				if err := json.Unmarshal([]byte(strings.TrimSpace(readStubFile(t, dir, "new_stdin"))), &newIn); err != nil {
+					t.Fatalf("new_stdin is not one ACP JSON-RPC record: %v", err)
+				}
+				if !strings.Contains(newIn.Params.Meta.Antigravity.SystemPrompt.Append, big) {
+					t.Fatalf("session/new systemPrompt.append did not carry the %d-byte prompt on stdin", len(big))
+				}
+				if len(in.Params.Prompt) != 1 || len(in.Params.Prompt[0].Text) > acpMaxPromptBytes {
+					t.Fatalf("session/prompt exceeded single-turn cap: %d bytes", len(in.Params.Prompt[0].Text))
+				}
 			}
 		})
 	}

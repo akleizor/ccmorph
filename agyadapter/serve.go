@@ -12,6 +12,7 @@ import (
 	"sync"
 	"syscall"
 
+	"github.com/akleizor/ccmorph/util"
 	"github.com/akleizor/ccmorph/util/paths"
 )
 
@@ -82,6 +83,7 @@ func Serve(args []string) int {
 		WorkDir:          workDir,
 		SessionStorePath: sessionStore,
 		PathLog:          os.Stderr,
+		BinaryID:         util.CurrentCoreIdentity(),
 	}
 	defer s.Close()
 	// Prewarm the shared multiplexed ACP client in the background so the first
