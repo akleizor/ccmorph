@@ -48,6 +48,7 @@ fi
 printf '%s\n' "$$" >> "$AGY_ACP_STARTS"
 printf '%s\n' "$*" >> "$AGY_ACP_ARGV"
 pending_prompt_id=""
+pending_sid=""
 while IFS= read -r line; do
   printf '%s\n' "$line" >> "$AGY_ACP_LOG"
   id=$(printf '%s\n' "$line" | sed -n 's/.*"id":\([0-9][0-9]*\).*/\1/p')
@@ -63,15 +64,16 @@ while IFS= read -r line; do
       ;;
     *'"method":"session/prompt"'*)
       pending_prompt_id="$id"
+      pending_sid=$(printf '%s\n' "$line" | sed -n 's/.*"sessionId":"\([^"]*\)".*/\1/p')
       # Ask the client for permission to run a built-in tool; the adapter must select reject_once.
       printf '%s\n' '{"jsonrpc":"2.0","id":99,"method":"session/request_permission","params":{"tool":"run_command","options":[{"optionId":"allow","kind":"allow_once"},{"optionId":"deny","kind":"reject_once"}]}}'
       ;;
     *'"id":99'*)
       # Once permission denial arrives, stream thought + answer and finish the prompt.
-      printf '%s\n' '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"sid-acp","update":{"sessionUpdate":"agent_thought_chunk","content":{"type":"text","text":"Checking "}}}}'
-      printf '%s\n' '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"sid-acp","update":{"sessionUpdate":"agent_thought_chunk","content":{"type":"text","text":"pixels."}}}}'
-      printf '%s\n' '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"sid-acp","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"Red "}}}}'
-      printf '%s\n' '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"sid-acp","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"swatch"}}}}'
+      printf '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"%s","update":{"sessionUpdate":"agent_thought_chunk","content":{"type":"text","text":"Checking "}}}}\n' "$pending_sid"
+      printf '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"%s","update":{"sessionUpdate":"agent_thought_chunk","content":{"type":"text","text":"pixels."}}}}\n' "$pending_sid"
+      printf '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"%s","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"Red "}}}}\n' "$pending_sid"
+      printf '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"%s","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"swatch"}}}}\n' "$pending_sid"
       printf '{"jsonrpc":"2.0","id":%s,"result":{"stopReason":"end_turn","usage":{"inputTokens":120,"outputTokens":5,"cachedReadTokens":80,"cachedWriteTokens":40,"thoughtTokens":12}}}\n' "$pending_prompt_id"
       ;;
   esac
@@ -478,20 +480,24 @@ done`
 	// Fire a turn that attaches to the in-flight prewarm, then cancel it before
 	// prewarm finishes. It must not spawn a duplicate agy or leak the warm worker.
 	reqCtx, cancel := context.WithCancel(context.Background())
+	turn1Entered := make(chan struct{})
 	turn1Done := make(chan int, 1)
 	go func() {
 		body := `{"model":"claude-sonnet-5-5","stream":true,"messages":[{"role":"user","content":"cancel me"}]}`
 		req := httptest.NewRequest(http.MethodPost, "/v1/messages", strings.NewReader(body)).WithContext(reqCtx)
 		rec := httptest.NewRecorder()
+		close(turn1Entered)
 		s.Handler().ServeHTTP(rec, req)
 		turn1Done <- rec.Code
 	}()
-
-	// Wait until Prewarm has entered p.booting, then cancel Turn 1 while it
-	// waits on the shared boot channel.
+	<-turn1Entered
+	// Wait briefly for Turn 1 to reach pool.acquire's <-done select while
+	// prewarm is still blocked on the gate file.
 	time.Sleep(50 * time.Millisecond)
 	cancel()
-	<-turn1Done
+	if code := <-turn1Done; code == http.StatusOK {
+		t.Fatalf("cancelled turn 1 unexpectedly returned 200 OK")
+	}
 
 	// Release the prewarm gate; because Turn 1 abandoned it, Prewarm must park
 	// the finished warm worker in p.idle for Turn 2 to reuse.
@@ -777,7 +783,7 @@ func TestACPSystemPromptAppendAndDisableBuiltInTools(t *testing.T) {
 
 func TestACPWarningBannerPreservesWarmWorker(t *testing.T) {
 	warnCase := `if [ "$turn_n" -eq 1 ]; then
-        printf '%s\n' '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"sid","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"\n⚠ Individual quota reached.\n"}}}}'
+        printf '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"%s","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"\\n⚠ Individual quota reached.\\n"}}}}\n' "$sid"
         printf '{"jsonrpc":"2.0","id":%s,"result":{"stopReason":"end_turn"}}\n' "$id"
         continue
       fi`
@@ -1070,7 +1076,7 @@ func TestACPSessionOwnershipOn429StopSequenceAndConcurrentTurn(t *testing.T) {
 	// session on the next turn (never replaying a delta onto a mutated session).
 	agy429, log429, starts429 := fullCapACPAgy(t, `
       if [ "$turn_n" = "2" ]; then
-        printf '%s\n' '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"sid","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"\n⚠ Quota reached. Try again later.\n"}}}}'
+        printf '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"%s","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"\\n⚠ Quota reached. Try again later.\\n"}}}}\n' "$sid"
         printf '{"jsonrpc":"2.0","id":%s,"result":{"stopReason":"end_turn","usage":{"inputTokens":0,"outputTokens":0}}}\n' "$id"
         continue
       fi`)
@@ -1113,7 +1119,7 @@ func TestACPSessionOwnershipOn429StopSequenceAndConcurrentTurn(t *testing.T) {
 	// 2. Streaming stop_sequence truncation closes and drops the unrecorded session.
 	agyStop, logStop, _ := fullCapACPAgy(t, `
       if [ "$turn_n" = "1" ]; then
-        printf '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"sid","update":{"sessionUpdate":"agent_message_chunk","messageId":"m1","content":{"type":"text","text":"hello STOP world"}}}}\n'
+        printf '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"%s","update":{"sessionUpdate":"agent_message_chunk","messageId":"m1","content":{"type":"text","text":"hello STOP world"}}}}\n' "$sid"
         printf '{"jsonrpc":"2.0","id":%s,"result":{"stopReason":"end_turn","usage":{"inputTokens":10,"outputTokens":5}}}\n' "$id"
         continue
       fi`)
@@ -1205,7 +1211,8 @@ while IFS= read -r line; do
       printf '{"jsonrpc":"2.0","id":%s,"result":{}}\n' "$id"
       ;;
     *'"method":"session/prompt"'*)
-      printf '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"sid","update":{"sessionUpdate":"agent_message_chunk","messageId":"m-1","content":{"type":"text","text":"ok"}}}}\n'
+      sid=$(printf '%s\n' "$line" | sed -n 's/.*"sessionId":"\([^"]*\)".*/\1/p')
+      printf '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"%s","update":{"sessionUpdate":"agent_message_chunk","messageId":"m-1","content":{"type":"text","text":"ok"}}}}\n' "$sid"
       printf '{"jsonrpc":"2.0","id":%s,"result":{"stopReason":"end_turn","usage":{"inputTokens":10,"outputTokens":2}}}\n' "$id"
       ;;
   esac
@@ -1299,7 +1306,7 @@ func TestACPNonStreamToolUseContinuationAndParallelToolResultAttribution(t *test
         tag="$TEST_TOOL_TAG"
         # Emit two parallel tool calls: Read uses "input" with UNSORTED JSON keys
         # (z before a) and Grep uses OpenAI-style "arguments" fallback alias.
-        printf '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"sid","update":{"sessionUpdate":"agent_message_chunk","messageId":"m-tools","content":{"type":"text","text":"<%s>{\\"name\\":\\"Read\\",\\"input\\":{\\"z\\":1,\\"a\\":\\"foo\\"}}</%s><%s>{\\"name\\":\\"Grep\\",\\"arguments\\":{\\"pattern\\":\\"bar\\"}}</%s>"}}}}\n' "$tag" "$tag" "$tag" "$tag"
+        printf '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"%s","update":{"sessionUpdate":"agent_message_chunk","messageId":"m-tools","content":{"type":"text","text":"<%s>{\\"name\\":\\"Read\\",\\"input\\":{\\"z\\":1,\\"a\\":\\"foo\\"}}</%s><%s>{\\"name\\":\\"Grep\\",\\"arguments\\":{\\"pattern\\":\\"bar\\"}}</%s>"}}}}\n' "$sid" "$tag" "$tag" "$tag" "$tag"
         printf '{"jsonrpc":"2.0","id":%s,"result":{"stopReason":"end_turn","usage":{"inputTokens":100,"outputTokens":20}}}\n' "$id"
         continue
       fi`)
@@ -1467,8 +1474,10 @@ sleep 0.2`
 		c1.close(true)
 		t.Fatal(err)
 	}
-	pool.retireAsync(c1, false)
-	pool.retireAsync(c2, false)
+	pool.mu.Lock()
+	pool.retireAsyncLocked(c1, false)
+	pool.retireAsyncLocked(c2, false)
+	pool.mu.Unlock()
 
 	start := time.Now()
 	pool.closeAll()
@@ -1483,7 +1492,7 @@ func TestACPRestartResumesToolSessionWithPersistedToolTag(t *testing.T) {
 	// persisted tool_tag across restart and parse it as tool_use.
 	agy, _, _ := fullCapACPAgy(t, `
       if [ "$turn_n" = "2" ]; then
-        printf '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"sid","update":{"sessionUpdate":"agent_message_chunk","messageId":"m-2","content":{"type":"text","text":"<%s>{\\"name\\":\\"Read\\",\\"input\\":{\\"path\\":\\"a.go\\"}}</%s>"}}}}\n' "$S1_TAG" "$S1_TAG"
+        printf '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"%s","update":{"sessionUpdate":"agent_message_chunk","messageId":"m-2","content":{"type":"text","text":"<%s>{\\"name\\":\\"Read\\",\\"input\\":{\\"path\\":\\"a.go\\"}}</%s>"}}}}\n' "$sid" "$S1_TAG" "$S1_TAG"
         printf '{"jsonrpc":"2.0","id":%s,"result":{"stopReason":"end_turn","usage":{"inputTokens":20,"outputTokens":10}}}\n' "$id"
         continue
       fi`)
@@ -1748,7 +1757,7 @@ func TestACPTruncatedStreamToolTagEmitsProseNotToolUse(t *testing.T) {
       if [ "$turn_n" = "1" ]; then
         tag="$TRUNC_TAG"
         # Truncated JSON inside tool_use input (never closes brace or tag).
-        printf '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"sid","update":{"sessionUpdate":"agent_message_chunk","messageId":"m-trunc","content":{"type":"text","text":"<%s>{\\"name\\":\\"Read\\",\\"input\\":{\\"path\\":\\"half"}}}}\n' "$tag"
+        printf '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"%s","update":{"sessionUpdate":"agent_message_chunk","messageId":"m-trunc","content":{"type":"text","text":"<%s>{\\"name\\":\\"Read\\",\\"input\\":{\\"path\\":\\"half"}}}}\n' "$sid" "$tag"
         printf '{"jsonrpc":"2.0","id":%s,"result":{"stopReason":"end_turn","usage":{"inputTokens":10,"outputTokens":5}}}\n' "$id"
         continue
       fi`)
@@ -2161,7 +2170,8 @@ done`
 	cancel()
 	<-done
 
-	// Turn 3 continues Turn 1 on the exact same alive process (starts == 1).
+	// Turn 3 continues Turn 1 on the exact same alive process (starts == 1),
+	// advancing Turn 1's session to 2 turns.
 	rec3 := httptest.NewRecorder()
 	s.Handler().ServeHTTP(rec3, httptest.NewRequest(http.MethodPost, "/v1/messages",
 		strings.NewReader(`{"model":"claude-opus-5-5","messages":[{"role":"user","content":"T1"},{"role":"assistant","content":"reply-ok"},{"role":"user","content":"T3"}]}`)))
@@ -2169,9 +2179,23 @@ done`
 		t.Fatalf("turn 3 after cancel status=%d: %s", rec3.Code, rec3.Body.String())
 	}
 
+	// Turn 4 rewinds back to Turn 1's assistant messageId (m-ok) and forks.
+	rec4 := httptest.NewRecorder()
+	s.Handler().ServeHTTP(rec4, httptest.NewRequest(http.MethodPost, "/v1/messages",
+		strings.NewReader(`{"model":"claude-opus-5-5","messages":[{"role":"user","content":"T1"},{"role":"assistant","content":"reply-ok"},{"role":"user","content":"T4_FORK"}]}`)))
+	if rec4.Code != http.StatusOK {
+		t.Fatalf("turn 4 fork status=%d: %s", rec4.Code, rec4.Body.String())
+	}
+
 	logRaw, _ := os.ReadFile(logPath)
 	if !strings.Contains(string(logRaw), `"method":"session/cancel"`) {
 		t.Fatalf("expected session/cancel notification in ACP log:\n%s", logRaw)
+	}
+	if !strings.Contains(string(logRaw), `"method":"session/close"`) {
+		t.Fatalf("expected cancelled session to be closed via session/close:\n%s", logRaw)
+	}
+	if !strings.Contains(string(logRaw), `"method":"session/fork"`) {
+		t.Fatalf("expected rewind after cancel to invoke session/fork:\n%s", logRaw)
 	}
 	startsRaw, _ := os.ReadFile(startsPath)
 	if n := len(strings.Split(strings.TrimSpace(string(startsRaw)), "\n")); n != 1 {
@@ -2316,5 +2340,510 @@ done`
 	startsRaw, _ = os.ReadFile(startsPath)
 	if n := len(strings.Split(strings.TrimSpace(string(startsRaw)), "\n")); n != 2 {
 		t.Fatalf("starts after stderr EOF retry = %d, want 2", n)
+	}
+}
+
+func TestACPLookupSinkStrictSessionIsolation(t *testing.T) {
+	c := &acpClient{
+		sinks: make(map[string]*acpStreamSink),
+	}
+	active := newACPStreamSink(nil, nil, nil, nil)
+	c.sinks["sid-active"] = active
+
+	// A notification tagged with a different sessionId must never fall back to
+	// the sole active sink.
+	if got := c.lookupSink("sid-old"); got != nil {
+		t.Fatalf("lookupSink(sid-old) leaked active sink: %v", got)
+	}
+	if got := c.lookupSink("sid-active"); got != active {
+		t.Fatalf("lookupSink(sid-active) = %v, want active", got)
+	}
+	// Legacy notification with empty sessionId still falls back when only one sink exists.
+	if got := c.lookupSink(""); got != active {
+		t.Fatalf("lookupSink('') = %v, want active", got)
+	}
+}
+
+type blockingResponseWriter struct {
+	header  http.Header
+	code    int
+	buf     bytes.Buffer
+	entered chan struct{}
+	release chan struct{}
+	once    sync.Once
+}
+
+func (w *blockingResponseWriter) Header() http.Header {
+	if w.header == nil {
+		w.header = make(http.Header)
+	}
+	return w.header
+}
+
+func (w *blockingResponseWriter) WriteHeader(statusCode int) {
+	if w.code == 0 {
+		w.code = statusCode
+	}
+}
+
+func (w *blockingResponseWriter) Write(p []byte) (int, error) {
+	w.once.Do(func() {
+		close(w.entered)
+		<-w.release
+	})
+	return w.buf.Write(p)
+}
+
+func (w *blockingResponseWriter) Flush() {}
+
+func TestACPDecoupledSinkNoRaceAndNoHOLBlocking(t *testing.T) {
+	// Turn A has a blocked HTTP ResponseWriter; Turn B on the same multiplexed
+	// client must still complete immediately while Turn A is blocked in Write().
+	script := `sess_n=0
+while IFS= read -r line; do
+  id=$(printf '%s\n' "$line" | sed -n 's/.*"id":\([0-9][0-9]*\).*/\1/p')
+  case "$line" in
+    *'"method":"initialize"'*)
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"protocolVersion":1,"agentCapabilities":{"sessionCapabilities":{"close":{}}}}}\n' "$id"
+      ;;
+    *'"method":"session/new"'*)
+      sess_n=$((sess_n + 1))
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"sessionId":"sid-%s"}}\n' "$id" "$sess_n"
+      ;;
+    *'"method":"session/set_model"'*|*'"method":"session/set_config_option"'*|*'"method":"session/close"'*)
+      printf '{"jsonrpc":"2.0","id":%s,"result":{}}\n' "$id"
+      ;;
+    *'"method":"session/prompt"'*)
+      sid=$(printf '%s\n' "$line" | sed -n 's/.*"sessionId":"\([^"]*\)".*/\1/p')
+      # Emit multiple updates + response immediately, plus a trailing stale update
+      # after the response to stress the race boundary between readLoop and HTTP handler.
+      printf '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"%s","update":{"sessionUpdate":"agent_thought_chunk","content":{"type":"text","text":"think"}}}}\n' "$sid"
+      printf '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"%s","update":{"sessionUpdate":"agent_message_chunk","messageId":"m-%s","content":{"type":"text","text":"hello-%s"}}}}\n' "$sid" "$id" "$sid"
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"stopReason":"end_turn","usage":{"inputTokens":5,"outputTokens":2}}}\n' "$id"
+      printf '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"%s","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"trailing-ignored"}}}}\n' "$sid"
+      ;;
+  esac
+done`
+	s := &Server{Agy: fakeAgy(t, script), WorkDir: t.TempDir()}
+	t.Cleanup(s.Close)
+
+	bw := &blockingResponseWriter{
+		entered: make(chan struct{}),
+		release: make(chan struct{}),
+	}
+	turnADone := make(chan struct{})
+	go func() {
+		defer close(turnADone)
+		req := httptest.NewRequest(http.MethodPost, "/v1/messages",
+			strings.NewReader(`{"model":"claude-opus-5-5","stream":true,"messages":[{"role":"user","content":"turn-a"}]}`))
+		s.Handler().ServeHTTP(bw, req)
+	}()
+
+	select {
+	case <-bw.entered:
+	case <-time.After(5 * time.Second):
+		t.Fatal("turn A never entered blocking Write")
+	}
+
+	// While Turn A is blocked in its HTTP Write(), Turn B must complete cleanly
+	// without being head-of-line blocked by readLoop.
+	turnBDone := make(chan int, 1)
+	go func() {
+		rec := httptest.NewRecorder()
+		s.Handler().ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/v1/messages",
+			strings.NewReader(`{"model":"claude-opus-5-5","stream":true,"messages":[{"role":"user","content":"turn-b"}]}`)))
+		turnBDone <- rec.Code
+	}()
+
+	select {
+	case code := <-turnBDone:
+		if code != http.StatusOK {
+			t.Fatalf("turn B status = %d, want 200", code)
+		}
+	case <-time.After(3 * time.Second):
+		close(bw.release)
+		t.Fatal("turn B was head-of-line blocked by turn A's slow ResponseWriter")
+	}
+
+	close(bw.release)
+	<-turnADone
+}
+
+func TestACPRetireAsyncConcurrentCloseAllNoRace(t *testing.T) {
+	script := `while IFS= read -r line; do
+  id=$(printf '%s\n' "$line" | sed -n 's/.*"id":\([0-9][0-9]*\).*/\1/p')
+  case "$line" in
+    *'"method":"initialize"'*)
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"protocolVersion":1}}\n' "$id"
+      ;;
+  esac
+done`
+	agy := fakeAgy(t, script)
+	var pool acpPool
+	c, err := startACPClient(context.Background(), agy, t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	pool.mu.Lock()
+	pool.client = c
+	pool.idleGen = 7
+	pool.mu.Unlock()
+
+	var wg sync.WaitGroup
+	wg.Add(3)
+	go func() {
+		defer wg.Done()
+		// Stale idle generation must be a no-op.
+		pool.evictIdle(c, 6)
+		pool.evictIdle(c, 7)
+	}()
+	go func() {
+		defer wg.Done()
+		pool.evictClient(c, false)
+	}()
+	go func() {
+		defer wg.Done()
+		pool.closeAll()
+	}()
+	wg.Wait()
+}
+
+func TestACPCloseUnblocksWedgedStdinWrite(t *testing.T) {
+	// Subprocess replies to initialize, then stops reading stdin completely so
+	// a large write fills the OS pipe buffer and blocks inside stdin.Write.
+	script := `IFS= read -r line
+id=$(printf '%s\n' "$line" | sed -n 's/.*"id":\([0-9][0-9]*\).*/\1/p')
+printf '{"jsonrpc":"2.0","id":%s,"result":{"protocolVersion":1}}\n' "$id"
+exec sleep 30`
+	c, err := startACPClient(context.Background(), fakeAgy(t, script), t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	big := strings.Repeat("x", 512*1024)
+	ctx, cancel := context.WithTimeout(context.Background(), 200*time.Millisecond)
+	defer cancel()
+	writeDone := make(chan error, 1)
+	go func() {
+		_, werr := c.roundTrip(ctx, "session/prompt", map[string]any{"data": big}, "", nil)
+		writeDone <- werr
+	}()
+
+	select {
+	case err := <-writeDone:
+		if err == nil {
+			t.Fatal("expected error from wedged stdin write")
+		}
+	case <-time.After(3 * time.Second):
+		c.close(true)
+		t.Fatal("ctx-cancelled wedged stdin write did not unblock")
+	}
+	if c.alive() {
+		t.Fatal("client must be marked dead after failed/cancelled stdin write")
+	}
+
+	closeDone := make(chan struct{})
+	go func() {
+		c.close(true)
+		close(closeDone)
+	}()
+	select {
+	case <-closeDone:
+	case <-time.After(5 * time.Second):
+		t.Fatal("c.close(true) deadlocked on wedged subprocess")
+	}
+}
+
+func TestACPSetModelFailureDoesNotMarkLoadedAndClosesFresh(t *testing.T) {
+	dir := t.TempDir()
+	logPath := filepath.Join(dir, "acp.jsonl")
+	failFlag := filepath.Join(dir, "fail-set-model")
+	if err := os.WriteFile(failFlag, []byte("1"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("SM_LOG", logPath)
+	t.Setenv("SM_FAIL", failFlag)
+
+	script := `sess_n=0
+while IFS= read -r line; do
+  printf '%s\n' "$line" >> "$SM_LOG"
+  id=$(printf '%s\n' "$line" | sed -n 's/.*"id":\([0-9][0-9]*\).*/\1/p')
+  case "$line" in
+    *'"method":"initialize"'*)
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"protocolVersion":1,"agentCapabilities":{"sessionCapabilities":{"close":{},"resume":{}}}}}\n' "$id"
+      ;;
+    *'"method":"session/new"'*)
+      sess_n=$((sess_n + 1))
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"sessionId":"sid-%s"}}\n' "$id" "$sess_n"
+      ;;
+    *'"method":"session/set_model"'*)
+      if [ -f "$SM_FAIL" ]; then
+        rm -f "$SM_FAIL"
+        printf '{"jsonrpc":"2.0","id":%s,"error":{"code":-32000,"message":"temporary model switch error"}}\n' "$id"
+      else
+        printf '{"jsonrpc":"2.0","id":%s,"result":{}}\n' "$id"
+      fi
+      ;;
+    *'"method":"session/resume"'*|*'"method":"session/close"'*|*'"method":"session/set_config_option"'*)
+      printf '{"jsonrpc":"2.0","id":%s,"result":{}}\n' "$id"
+      ;;
+    *'"method":"session/prompt"'*)
+      sid=$(printf '%s\n' "$line" | sed -n 's/.*"sessionId":"\([^"]*\)".*/\1/p')
+      printf '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"%s","update":{"sessionUpdate":"agent_message_chunk","messageId":"m-1","content":{"type":"text","text":"ok"}}}}\n' "$sid"
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"stopReason":"end_turn","usage":{"inputTokens":5,"outputTokens":2}}}\n' "$id"
+      ;;
+  esac
+done`
+	agy := fakeAgy(t, script)
+	storePath := filepath.Join(dir, "sessions.json")
+
+	// 1. Fresh turn where set_model fails: fresh session must be closed via session/close.
+	s1 := &Server{Agy: agy, WorkDir: t.TempDir(), SessionStorePath: storePath}
+	rec1 := httptest.NewRecorder()
+	s1.Handler().ServeHTTP(rec1, httptest.NewRequest(http.MethodPost, "/v1/messages",
+		strings.NewReader(`{"model":"claude-opus-5-5","messages":[{"role":"user","content":"U1"}]}`)))
+	if rec1.Code == http.StatusOK {
+		t.Fatalf("expected error on failed set_model, got 200")
+	}
+	// Retry fresh turn succeeds and seeds persisted session in storePath.
+	rec2 := httptest.NewRecorder()
+	s1.Handler().ServeHTTP(rec2, httptest.NewRequest(http.MethodPost, "/v1/messages",
+		strings.NewReader(`{"model":"claude-opus-5-5","messages":[{"role":"user","content":"U1"}]}`)))
+	if rec2.Code != http.StatusOK {
+		t.Fatalf("seed turn failed: %d %s", rec2.Code, rec2.Body.String())
+	}
+	s1.Close()
+
+	// 2. Restarted server attempts resume -> set_model fails once -> session is
+	// restored to store AND NOT marked loaded, so the immediate retry must call
+	// session/resume + session/set_model + session/set_config_option again!
+	if err := os.WriteFile(failFlag, []byte("1"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	s2 := &Server{Agy: agy, WorkDir: t.TempDir(), SessionStorePath: storePath}
+	t.Cleanup(s2.Close)
+	body2 := `{"model":"claude-opus-5-5","output_config":{"effort":"high"},"messages":[{"role":"user","content":"U1"},{"role":"assistant","content":"ok"},{"role":"user","content":"U2"}]}`
+	recFail := httptest.NewRecorder()
+	s2.Handler().ServeHTTP(recFail, httptest.NewRequest(http.MethodPost, "/v1/messages", strings.NewReader(body2)))
+	if recFail.Code == http.StatusOK {
+		t.Fatalf("expected resumed set_model failure, got 200")
+	}
+	recRetry := httptest.NewRecorder()
+	s2.Handler().ServeHTTP(recRetry, httptest.NewRequest(http.MethodPost, "/v1/messages", strings.NewReader(body2)))
+	if recRetry.Code != http.StatusOK {
+		t.Fatalf("retry after resumed set_model failure failed: %d %s", recRetry.Code, recRetry.Body.String())
+	}
+
+	logRaw, _ := os.ReadFile(logPath)
+	logStr := string(logRaw)
+	if !strings.Contains(logStr, `"method":"session/close"`) {
+		t.Fatalf("expected session/close for unprompted fresh session:\n%s", logStr)
+	}
+	if n := strings.Count(logStr, `"method":"session/resume"`); n != 2 {
+		t.Fatalf("session/resume count = %d, want 2 (retry must re-resume + set_model instead of skipping):\n%s", n, logStr)
+	}
+	if !strings.Contains(logStr, `"configId":"thought_level"`) {
+		t.Fatalf("retry skipped setEffort after failed set_model:\n%s", logStr)
+	}
+}
+
+func TestACPErrorLRUEvictionAndStopReasonPropagation(t *testing.T) {
+	t.Run("non-streaming tool_use plus stop_sequence drops session and closes it", func(t *testing.T) {
+		agy, logPath, _ := fullCapACPAgy(t, `
+      if [ "$turn_n" = "1" ]; then
+        tag="$NONSTREAM_STOP_TAG"
+        printf '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"%s","update":{"sessionUpdate":"agent_message_chunk","messageId":"m-1","content":{"type":"text","text":"<%s>{\\"name\\":\\"Read\\",\\"input\\":{\\"path\\":\\"a.go\\"}}</%s> tail STOP ignored"}}}}\n' "$sid" "$tag" "$tag"
+        printf '{"jsonrpc":"2.0","id":%s,"result":{"stopReason":"end_turn","usage":{"inputTokens":10,"outputTokens":5}}}\n' "$id"
+        continue
+      fi`)
+		s := &Server{Agy: agy, WorkDir: t.TempDir()}
+		t.Cleanup(s.Close)
+		t.Setenv("NONSTREAM_STOP_TAG", s.toolTag())
+
+		toolsJSON := `[{"name":"Read","description":"Read file","input_schema":{"type":"object","properties":{"path":{"type":"string"}}}}]`
+		body := fmt.Sprintf(`{"model":"claude-opus-5-5","stop_sequences":["STOP"],"tools":%s,"messages":[{"role":"user","content":"go"}]}`, toolsJSON)
+		rec := httptest.NewRecorder()
+		s.Handler().ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/v1/messages", strings.NewReader(body)))
+		if rec.Code != http.StatusOK {
+			t.Fatalf("status=%d body=%s", rec.Code, rec.Body.String())
+		}
+		if !strings.Contains(rec.Body.String(), `"stop_reason":"tool_use"`) || strings.Contains(rec.Body.String(), "ignored") {
+			t.Fatalf("expected truncated tool_use response without 'ignored', got: %s", rec.Body.String())
+		}
+		if len(s.pool.store.entries) != 0 {
+			t.Fatalf("stop_sequence turn leaked into store: %d entries", len(s.pool.store.entries))
+		}
+		logRaw, _ := os.ReadFile(logPath)
+		if !strings.Contains(string(logRaw), `"method":"session/close"`) {
+			t.Fatalf("expected session/close for non-streaming stop_sequence:\n%s", logRaw)
+		}
+	})
+
+	t.Run("upstream max_tokens and refusal propagate and unexpected cancelled errors without commit", func(t *testing.T) {
+		agy, logPath, _ := fullCapACPAgy(t, `
+      case "$turn_n" in
+        1)
+          printf '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"%s","update":{"sessionUpdate":"agent_message_chunk","messageId":"m-1","content":{"type":"text","text":"cut off"}}}}\n' "$sid"
+          printf '{"jsonrpc":"2.0","id":%s,"result":{"stopReason":"max_tokens","usage":{"inputTokens":10,"outputTokens":5}}}\n' "$id"
+          continue
+          ;;
+        2)
+          printf '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"%s","update":{"sessionUpdate":"agent_message_chunk","messageId":"m-2","content":{"type":"text","text":"cannot do"}}}}\n' "$sid"
+          printf '{"jsonrpc":"2.0","id":%s,"result":{"stopReason":"refusal","usage":{"inputTokens":10,"outputTokens":5}}}\n' "$id"
+          continue
+          ;;
+        3)
+          printf '{"jsonrpc":"2.0","id":%s,"result":{"stopReason":"cancelled","usage":{"inputTokens":10,"outputTokens":0}}}\n' "$id"
+          continue
+          ;;
+      esac`)
+		s := &Server{Agy: agy, WorkDir: t.TempDir()}
+		t.Cleanup(s.Close)
+
+		rec1 := httptest.NewRecorder()
+		s.Handler().ServeHTTP(rec1, httptest.NewRequest(http.MethodPost, "/v1/messages",
+			strings.NewReader(`{"model":"claude-opus-5-5","messages":[{"role":"user","content":"m1"}]}`)))
+		if rec1.Code != http.StatusOK || !strings.Contains(rec1.Body.String(), `"stop_reason":"max_tokens"`) {
+			t.Fatalf("turn 1 want stop_reason=max_tokens: %d %s", rec1.Code, rec1.Body.String())
+		}
+
+		rec2 := httptest.NewRecorder()
+		s.Handler().ServeHTTP(rec2, httptest.NewRequest(http.MethodPost, "/v1/messages",
+			strings.NewReader(`{"model":"claude-opus-5-5","stream":true,"messages":[{"role":"user","content":"m2"}]}`)))
+		if rec2.Code != http.StatusOK || !strings.Contains(rec2.Body.String(), `"stop_reason":"refusal"`) {
+			t.Fatalf("turn 2 want stop_reason=refusal: %d %s", rec2.Code, rec2.Body.String())
+		}
+
+		beforeCount := len(s.pool.store.entries)
+		rec3 := httptest.NewRecorder()
+		s.Handler().ServeHTTP(rec3, httptest.NewRequest(http.MethodPost, "/v1/messages",
+			strings.NewReader(`{"model":"claude-opus-5-5","messages":[{"role":"user","content":"m3"}]}`)))
+		if rec3.Code == http.StatusOK {
+			t.Fatalf("unexpected upstream cancelled returned 200 OK: %s", rec3.Body.String())
+		}
+		if len(s.pool.store.entries) != beforeCount {
+			t.Fatalf("unexpected cancelled committed session into store")
+		}
+		logRaw, _ := os.ReadFile(logPath)
+		if !strings.Contains(string(logRaw), `"method":"session/close"`) {
+			t.Fatalf("expected session/close on unexpected upstream cancel:\n%s", logRaw)
+		}
+	})
+
+	t.Run("store LRU eviction closes evicted upstream session", func(t *testing.T) {
+		agy, logPath, _ := fullCapACPAgy(t, "")
+		s := &Server{Agy: agy, WorkDir: t.TempDir()}
+		t.Cleanup(s.Close)
+
+		// Pre-fill 64 loaded sessions in store and client, then run 1 fresh turn
+		// so the 65th commit evicts the oldest entry and triggers session/close.
+		c, _, err := s.pool.acquire(context.Background(), agy, s.WorkDir, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		s.pool.release(c)
+
+		for i := 0; i < acpMaxStoredSessions; i++ {
+			evID := fmt.Sprintf("sid-old-%d", i)
+			c.markLoaded(evID)
+			s.pool.store.upsert(&acpSession{
+				sessionID: evID,
+				updatedAt: int64(100 + i),
+			})
+		}
+		rec := httptest.NewRecorder()
+		s.Handler().ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/v1/messages",
+			strings.NewReader(`{"model":"claude-opus-5-5","messages":[{"role":"user","content":"trigger-evict"}]}`)))
+		if rec.Code != http.StatusOK {
+			t.Fatalf("status=%d: %s", rec.Code, rec.Body.String())
+		}
+		logRaw, _ := os.ReadFile(logPath)
+		if !strings.Contains(string(logRaw), `"method":"session/close"`) || !strings.Contains(string(logRaw), `"sessionId":"sid-old-0"`) {
+			t.Fatalf("expected LRU eviction to close sid-old-0:\n%s", logRaw)
+		}
+	})
+}
+
+func TestACPForkUsesToolSetActiveAtForkPoint(t *testing.T) {
+	agy, logPath, _ := fullCapACPAgy(t, "")
+	var pathBuf bytes.Buffer
+	s := &Server{Agy: agy, WorkDir: t.TempDir(), PathLog: &pathBuf}
+	t.Cleanup(s.Close)
+
+	toolRead := `[{"name":"Read","description":"Read file","input_schema":{"type":"object","properties":{"path":{"type":"string"}}}}]`
+	toolReadGrep := `[{"name":"Read","description":"Read file","input_schema":{"type":"object","properties":{"path":{"type":"string"}}}},{"name":"Grep","description":"Search","input_schema":{"type":"object","properties":{"pattern":{"type":"string"}}}}]`
+
+	// Turn 1: [Read]
+	rec1 := httptest.NewRecorder()
+	s.Handler().ServeHTTP(rec1, httptest.NewRequest(http.MethodPost, "/v1/messages",
+		strings.NewReader(fmt.Sprintf(`{"model":"claude-opus-5-5","tools":%s,"messages":[{"role":"user","content":"U1"}]}`, toolRead))))
+	if rec1.Code != http.StatusOK {
+		t.Fatalf("turn 1: %d %s", rec1.Code, rec1.Body.String())
+	}
+	// Turn 2: continues and adds [Grep]
+	rec2 := httptest.NewRecorder()
+	s.Handler().ServeHTTP(rec2, httptest.NewRequest(http.MethodPost, "/v1/messages",
+		strings.NewReader(fmt.Sprintf(`{"model":"claude-opus-5-5","tools":%s,"messages":[{"role":"user","content":"U1"},{"role":"assistant","content":"reply-1"},{"role":"user","content":"U2"}]}`, toolReadGrep))))
+	if rec2.Code != http.StatusOK {
+		t.Fatalf("turn 2: %d %s", rec2.Code, rec2.Body.String())
+	}
+	// Turn 3: rewinds to Turn 1's assistant reply WITH [Read, Grep]. Since Turn 1
+	// only had [Read] in its context, the forked delta MUST inject Grep!
+	rec3 := httptest.NewRecorder()
+	s.Handler().ServeHTTP(rec3, httptest.NewRequest(http.MethodPost, "/v1/messages",
+		strings.NewReader(fmt.Sprintf(`{"model":"claude-opus-5-5","tools":%s,"messages":[{"role":"user","content":"U1"},{"role":"assistant","content":"reply-1"},{"role":"user","content":"U3_FORK"}]}`, toolReadGrep))))
+	if rec3.Code != http.StatusOK {
+		t.Fatalf("turn 3 fork: %d %s", rec3.Code, rec3.Body.String())
+	}
+
+	if got := strings.TrimSpace(pathBuf.String()); got != "agy-acp path=fresh\nagy-acp path=continue\nagy-acp path=fork" {
+		t.Fatalf("paths = %q, want fresh -> continue -> fork", got)
+	}
+	logRaw, _ := os.ReadFile(logPath)
+	var forkPrompt string
+	for _, l := range strings.Split(strings.TrimSpace(string(logRaw)), "\n") {
+		if strings.Contains(l, `"method":"session/prompt"`) && strings.Contains(l, "U3_FORK") {
+			forkPrompt = l
+		}
+	}
+	if !strings.Contains(forkPrompt, "Newly available client tools") || !strings.Contains(forkPrompt, "Grep") {
+		t.Fatalf("fork prompt missing Grep added after fork point:\n%s", forkPrompt)
+	}
+}
+
+func TestACPLargeStdoutLineExceeding4MiB(t *testing.T) {
+	// Verify bufio.Reader in readLoop cleanly processes a >4.5 MiB JSON-RPC line
+	// without breaking the multiplexed client.
+	script := `while IFS= read -r line; do
+  id=$(printf '%s\n' "$line" | sed -n 's/.*"id":\([0-9][0-9]*\).*/\1/p')
+  case "$line" in
+    *'"method":"initialize"'*)
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"protocolVersion":1}}\n' "$id"
+      ;;
+    *'"method":"session/new"'*)
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"sessionId":"sid-big"}}\n' "$id"
+      ;;
+    *'"method":"session/set_model"'*|*'"method":"session/set_config_option"'*)
+      printf '{"jsonrpc":"2.0","id":%s,"result":{}}\n' "$id"
+      ;;
+    *'"method":"session/prompt"'*)
+      printf '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"sid-big","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"'
+      head -c 4718592 /dev/zero | tr '\0' 'A'
+      printf '"}}}}\n'
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"stopReason":"end_turn","usage":{"inputTokens":10,"outputTokens":10}}}\n' "$id"
+      ;;
+  esac
+done`
+	s := &Server{Agy: fakeAgy(t, script), WorkDir: t.TempDir()}
+	t.Cleanup(s.Close)
+
+	rec := httptest.NewRecorder()
+	s.Handler().ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/v1/messages",
+		strings.NewReader(`{"model":"claude-opus-5-5","messages":[{"role":"user","content":"big"}]}`)))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("large line status = %d: %s", rec.Code, rec.Body.String())
+	}
+	if rec.Body.Len() < 4718592 {
+		t.Fatalf("large line body len = %d, want >= 4718592", rec.Body.Len())
 	}
 }

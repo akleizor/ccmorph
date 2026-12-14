@@ -89,8 +89,20 @@ type acpSession struct {
 	cfg             sessionConfig
 	msgHashes       [][32]byte
 	turnMsgIDs      map[int]string
+	turnToolNames   map[int][]string
 	lastTotalTokens int
 	updatedAt       int64
+}
+
+func cloneTurnToolNames(src map[int][]string) map[int][]string {
+	if len(src) == 0 {
+		return nil
+	}
+	out := make(map[int][]string, len(src))
+	for k, v := range src {
+		out[k] = slices.Clone(v)
+	}
+	return out
 }
 
 func (s *acpSession) clone() *acpSession {
@@ -102,6 +114,7 @@ func (s *acpSession) clone() *acpSession {
 		cfg:             s.cfg.clone(),
 		msgHashes:       slices.Clone(s.msgHashes),
 		turnMsgIDs:      maps.Clone(s.turnMsgIDs),
+		turnToolNames:   cloneTurnToolNames(s.turnToolNames),
 		lastTotalTokens: s.lastTotalTokens,
 		updatedAt:       s.updatedAt,
 	}
@@ -160,6 +173,22 @@ func (s *acpSession) matchesFork(q sessionMatchQuery) (prefixLen int, forkMsgID 
 	}
 	for p := common; p > 0; p-- {
 		if msgID := s.turnMsgIDs[p-1]; msgID != "" {
+			// When we recorded which tools were declared at fork point p-1,
+			// inject any tool added after that turn so the forked session
+			// does not reference an undeclared schema.
+			if q.cfg.hasTools && len(s.turnToolNames[p-1]) > 0 {
+				known := make(map[string]bool, len(s.turnToolNames[p-1]))
+				for _, name := range s.turnToolNames[p-1] {
+					known[name] = true
+				}
+				var forkAdded []toolDef
+				for _, t := range q.tools {
+					if !known[t.Name] {
+						forkAdded = append(forkAdded, t)
+					}
+				}
+				added = forkAdded
+			}
 			return p, msgID, added, true
 		}
 	}
@@ -188,6 +217,7 @@ type persistedSessionRecord struct {
 	ToolDigests     map[string]string `json:"tool_digests,omitempty"`
 	MsgHashes       []string          `json:"msg_hashes"`
 	TurnMsgIDs      map[int]string    `json:"turn_msg_ids,omitempty"`
+	TurnToolNames   map[int][]string  `json:"turn_tool_names,omitempty"`
 	LastTotalTokens int               `json:"last_total_tokens,omitempty"`
 	UpdatedAt       int64             `json:"updated_at"`
 }
@@ -201,6 +231,7 @@ func encodeSessionRecord(s *acpSession) persistedSessionRecord {
 		ToolTag:         s.cfg.toolTag,
 		MsgHashes:       make([]string, len(s.msgHashes)),
 		TurnMsgIDs:      s.turnMsgIDs,
+		TurnToolNames:   s.turnToolNames,
 		LastTotalTokens: s.lastTotalTokens,
 		UpdatedAt:       s.updatedAt,
 	}
@@ -270,6 +301,7 @@ func decodeSessionRecord(rec persistedSessionRecord) (*acpSession, bool) {
 		},
 		msgHashes:       hashes,
 		turnMsgIDs:      rec.TurnMsgIDs,
+		turnToolNames:   cloneTurnToolNames(rec.TurnToolNames),
 		lastTotalTokens: rec.LastTotalTokens,
 		updatedAt:       rec.UpdatedAt,
 	}, true
@@ -297,13 +329,14 @@ type sessionLease struct {
 	settled    atomic.Bool
 }
 
-func (l *sessionLease) Commit(updated *acpSession) {
+func (l *sessionLease) Commit(updated *acpSession) []string {
 	if l == nil || !l.settled.CompareAndSwap(false, true) {
-		return
+		return nil
 	}
 	if l.store != nil && updated != nil && updated.sessionID != "" {
-		l.store.upsert(updated)
+		return l.store.upsert(updated)
 	}
+	return nil
 }
 
 // Abort finishes a lease without committing a new turn. If this was a continue
@@ -426,9 +459,9 @@ func (st *acpSessionStore) flush() {
 	st.writeSnapshot(path, seq, recs)
 }
 
-func (st *acpSessionStore) upsert(s *acpSession) {
+func (st *acpSessionStore) upsert(s *acpSession) []string {
 	if s == nil || s.sessionID == "" {
-		return
+		return nil
 	}
 	cp := s.clone()
 	if cp.updatedAt == 0 {
@@ -438,12 +471,14 @@ func (st *acpSessionStore) upsert(s *acpSession) {
 	st.loadLocked()
 	next := make([]*acpSession, 0, min(len(st.entries)+1, acpMaxStoredSessions))
 	next = append(next, cp)
+	var evicted []string
 	for _, e := range st.entries {
 		if e.sessionID == cp.sessionID {
 			continue
 		}
 		if len(next) >= acpMaxStoredSessions {
-			break
+			evicted = append(evicted, e.sessionID)
+			continue
 		}
 		next = append(next, e)
 	}
@@ -451,6 +486,7 @@ func (st *acpSessionStore) upsert(s *acpSession) {
 	path, seq, recs := st.snapshotLocked()
 	st.mu.Unlock()
 	st.writeSnapshot(path, seq, recs)
+	return evicted
 }
 
 func (st *acpSessionStore) delete(sessionID string) {
