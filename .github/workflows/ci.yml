@@ -39,6 +39,7 @@ jobs:
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
+          persist-credentials: false
           fetch-depth: 10
       - id: dedupe
         uses: ./.github/actions/ci-dedupe
@@ -128,6 +129,8 @@ jobs:
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
       - name: restore cached ccmorph-core binary (linux)
         id: core-cache
         uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
@@ -158,6 +161,8 @@ jobs:
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
       - name: restore cached ccmorph-core binary (linux)
         id: core-cache
         uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
@@ -193,6 +198,8 @@ jobs:
       DEADCODE_VERSION: v0.54.0
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
       - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5
         with:
           go-version-file: go.mod
@@ -251,6 +258,8 @@ jobs:
     runs-on: macos-latest
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
       - name: restore cached ccmorph-core and prebuilt Go tests
         id: core-cache
         uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
@@ -329,6 +338,8 @@ jobs:
       CCMORPH_GO_JOB_SHARD: ${{ matrix.slice }}
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
       - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5
         with:
           go-version-file: go.mod
@@ -381,6 +392,8 @@ jobs:
       CCMORPH_GO_INCLUDE_OTHER: "1"
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
       - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5
         with:
           go-version-file: go.mod
@@ -418,6 +431,7 @@ jobs:
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
+          persist-credentials: false
           fetch-depth: ${{ matrix.suite == 'install' && '0' || '1' }}
       - name: cache zsh debs
         uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
@@ -481,6 +495,7 @@ jobs:
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
+          persist-credentials: false
           fetch-depth: 0
       - name: setup go (install runs make dist)
         if: matrix.suite == 'install'
@@ -527,6 +542,8 @@ jobs:
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
       - name: cache zsh debs
         uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
         with:
@@ -580,6 +597,7 @@ jobs:
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
+          persist-credentials: false
           fetch-depth: 0
       - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
         with:
@@ -611,6 +629,8 @@ jobs:
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
       - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
         with:
           python-version: ${{ matrix.python }}
@@ -662,6 +682,8 @@ jobs:
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
       - if: runner.os == 'Linux'
         run: |
           command -v python3 >/dev/null && command -v curl >/dev/null || {
@@ -736,12 +758,14 @@ jobs:
     timeout-minutes: 5
     env:
       NEEDS_JSON: ${{ toJSON(needs) }}
+      EXPECTED_JOBS: ${{ needs.plan.outputs.expected_jobs || '' }}
     steps:
       - name: verify all required jobs passed
         run: |
           /usr/bin/python3 -I - <<'PY'
           import json, os, sys
           needs = json.loads(os.environ["NEEDS_JSON"])
+          expected = {j.strip() for j in os.environ.get("EXPECTED_JOBS", "").split(",") if j.strip()}
           # Fail closed (GH-1308): only success and a legitimate skip (path-gated
           # jobs, PR deploys) prove a job. startup_failure, action_required and any
           # future result that is neither exits the required check red.
@@ -752,11 +776,17 @@ jobs:
           if needs.get("plan", {}).get("result") != "success":
               print(f"::error::CI gate failed: preflight 'plan' did not succeed ({needs.get('plan')})")
               sys.exit(1)
+          missed = {j: needs.get(j, {}).get("result") for j in sorted(expected) if needs.get(j, {}).get("result") != "success"}
+          if missed:
+              print(f"::error::CI gate failed: expected jobs did not succeed: {missed}")
+              sys.exit(1)
           print("ci-gate ok:", {k: v["result"] for k, v in needs.items()})
           PY
       - name: stamp green merge tree
         if: success() && needs.plan.outputs.skip != 'true' && needs.plan.outputs.tree_sha != '' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.id == github.event.repository.id)
-        run: printf '%s\n' "${{ needs.plan.outputs.tree_sha }}" > "$RUNNER_TEMP/green-tree.txt"
+        env:
+          TREE_SHA: ${{ needs.plan.outputs.tree_sha }}
+        run: printf '%s\n' "$TREE_SHA" > "$RUNNER_TEMP/green-tree.txt"
       - name: publish green merge tree stamp
         if: success() && needs.plan.outputs.skip != 'true' && needs.plan.outputs.tree_sha != '' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.id == github.event.repository.id)
         continue-on-error: true

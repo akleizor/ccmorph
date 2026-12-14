@@ -1,5 +1,5 @@
 name: CI relocatable uv virtualenv cache
-description: Reuse a persistent per-lockfile relocatable uv virtualenv via same-FS hardlink/CoW clone (~1-4s).
+description: Reuse a persistent lockfile-keyed relocatable uv virtualenv via read-only same-FS hardlink/CoW clone (~1-4s).
 inputs:
   args:
     description: Extra flags passed to uv sync (e.g. "--extra dev" or "--all-extras --group dev")
@@ -33,10 +33,14 @@ runs:
         repo="$(basename "$GITHUB_REPOSITORY")"
         hash_cmd="sha256sum"
         command -v sha256sum >/dev/null 2>&1 || hash_cmd="shasum -a 256"
+        # Key on lockfile only (fallback to pyproject.toml if no lockfile) so non-dependency edits do not churn the cache.
         key="$(
           {
-            [ -f pyproject.toml ] && cat pyproject.toml
-            [ -f uv.lock ] && cat uv.lock
+            if [ -f uv.lock ]; then
+              cat uv.lock
+            elif [ -f pyproject.toml ]; then
+              cat pyproject.toml
+            fi
             [ -f .python-version ] && cat .python-version
             printf '\n%s|%s|%s|%s\n' "$(uname -sm)" "${UV_PYTHON:-}" "$SYNC_ARGS" "$(uv --version)"
           } | $hash_cmd | awk '{print $1}'
@@ -44,8 +48,6 @@ runs:
         root="$HOME/.cache/${repo}-venv-v2"
         cached="$root/$key"
         mkdir -p "$root/.runs"
-        find "$root/.runs" -mindepth 1 -maxdepth 1 -mmin +60 -exec rm -rf {} + 2>/dev/null || true
-        find "$root" -mindepth 1 -maxdepth 1 ! -name '.runs' ! -name "$key" -mtime +14 -exec rm -rf {} + 2>/dev/null || true
         if [ ! -f "$cached/.deps-ready" ]; then
           tmp_dir="$(mktemp -d "$root/.tmp-${key}-XXXXXX")"
           tmp="$tmp_dir/venv"
@@ -53,7 +55,11 @@ runs:
           # shellcheck disable=SC2086
           UV_PROJECT_ENVIRONMENT="$tmp" uv sync --locked --no-install-project $SYNC_ARGS
           touch "$tmp/.deps-ready"
-          if ! mv "$tmp" "$cached" 2>/dev/null; then
+          # Read-only files prevent Linux cp -al hardlink jobs from poisoning shared cache inodes.
+          find "$tmp" -type f -exec chmod a-w {} + 2>/dev/null || true
+          # POSIX rename() onto an existing non-empty directory fails rather than nesting $cached/venv.
+          if ! python3 -c 'import os, sys; os.rename(sys.argv[1], sys.argv[2])' "$tmp" "$cached" 2>/dev/null; then
+            chmod -R u+w "$tmp_dir" 2>/dev/null || true
             rm -rf "$tmp_dir"
           else
             rmdir "$tmp_dir" 2>/dev/null || rm -rf "$tmp_dir"
@@ -64,7 +70,7 @@ runs:
         rm -rf "$VENV_PATH"
         mkdir -p "$(dirname "$VENV_PATH")"
         if [ "$(uname -s)" = "Darwin" ]; then
-          cp -cR "$cached" "$job_venv" 2>/dev/null || cp -a "$cached" "$job_venv"
+          cp -cRP "$cached" "$job_venv" 2>/dev/null || cp -a "$cached" "$job_venv"
         else
           cp -al "$cached" "$job_venv"
         fi
