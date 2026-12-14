@@ -106,7 +106,9 @@ func TestEdgeSwitchedProfile429FallsBackToRouteAndRecoversAfterCooldown(t *testi
 
 	// Turn 4: after cooldown expires and agy recovers, a new turn resumes on agy.
 	agyStatus.Store(http.StatusOK)
-	time.Sleep(150 * time.Millisecond)
+	rig.e.mu.Lock()
+	rig.e.backoff["agy"] = time.Now().Add(-time.Second)
+	rig.e.mu.Unlock()
 	if code, _ := rig.post(t, "/v1/messages", "cse_fb", "", "gemini-4-neon", "turn 4"); code != http.StatusOK {
 		t.Fatalf("turn 4: got %d, want 200", code)
 	}
@@ -387,7 +389,10 @@ func TestEdgeMultiLevelFallbackCascadesAndRecoversInOrder(t *testing.T) {
 	}
 
 	// Single-turn double 429 cascade: after cooldown expires, both agy & codex return 429 on Turn 6 -> lands on route in one turn.
-	time.Sleep(190 * time.Millisecond)
+	rig.e.mu.Lock()
+	rig.e.backoff["agy"] = time.Now().Add(-time.Second)
+	rig.e.backoff["codex"] = time.Now().Add(-time.Second)
+	rig.e.mu.Unlock()
 	if code, _ := rig.post(t, "/v1/messages", "cse_m", "", "gemini-4-neon", "t6"); code != http.StatusOK {
 		t.Fatalf("t6 double cascade: got %d, want 200", code)
 	}
@@ -400,7 +405,7 @@ func TestEdgeMultiLevelFallbackCascadesAndRecoversInOrder(t *testing.T) {
 	agy.status.Store(http.StatusOK)
 	codex.status.Store(http.StatusOK)
 	rig.e.mu.Lock()
-	rig.e.backoff["agy"] = time.Now().Add(200 * time.Millisecond)
+	rig.e.backoff["agy"] = time.Now().Add(time.Minute)
 	rig.e.backoff["codex"] = time.Now().Add(-time.Second)
 	rig.e.mu.Unlock()
 	if code, _ := rig.post(t, "/v1/messages", "cse_m", "", "gemini-4-neon", "t7"); code != http.StatusOK {
@@ -410,7 +415,9 @@ func TestEdgeMultiLevelFallbackCascadesAndRecoversInOrder(t *testing.T) {
 		t.Fatalf("t7 should resume codex while agy still backed off (agy=%d codex=%d)", agy.hits.Load(), codex.hits.Load())
 	}
 
-	time.Sleep(220 * time.Millisecond)
+	rig.e.mu.Lock()
+	rig.e.backoff["agy"] = time.Now().Add(-time.Second)
+	rig.e.mu.Unlock()
 	if code, _ := rig.post(t, "/v1/messages", "cse_m", "", "gemini-4-neon", "t8"); code != http.StatusOK {
 		t.Fatalf("t8: got %d, want 200 via agy", code)
 	}

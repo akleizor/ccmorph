@@ -215,8 +215,6 @@ func lostEndpointNote(target, bridgeDir string, parent int, session, parentStart
 		"it to (%d live); on the route", target, n)
 }
 
-// inferenceTarget is where inference goes for a request: "account" sends it to
-// Anthropic on the session's own claude.ai login, untouched; "route" (also a
 // parseSwitchChain parses a switch file's value ("account", "route", a profile,
 // or a comma-separated fallback chain like "agy,codex") into an ordered,
 // deduplicated target list. A standalone "account" stays ["account"]; any other
@@ -353,13 +351,6 @@ func switchChain(switchFile, session string) (chain []string, via string) {
 	return inferenceChain(switchFile), ""
 }
 
-// switchSelection is the primary word of switchChain, kept for callers that
-// inspect only the first choice.
-func switchSelection(switchFile, session string) (word, via string) {
-	chain, via := switchChain(switchFile, session)
-	return chain[0], via
-}
-
 // edgeAtPort is the edge whose record holds this proxy port, named as the
 // record names itself: its route and its pid. A record declaring a route
 // counts only when that name is a valid profile name and the record's own
@@ -439,9 +430,9 @@ func edgeHolds(bridge, word string, pid int, started string) bool {
 
 // EdgeSessionProfile is the hook's read-only view of where this edge's proxy
 // answers inference, decided with the evidence a request-free reader can see:
-// the word switchSelection reads (this session's own word when it has one,
-// else the switch every host shares) — "account" the account profile; a name
-// the edge's proxy published a hold for, that profile; "route", a missing or
+// the chain switchChain reads (this session's own chain when it has one, else
+// the switch every host shares) — "account" the account profile; the first name
+// in the chain the edge's proxy published a hold for, that profile; "route", a missing or
 // malformed word, a word that is not a profile name, and a name with no held
 // evidence, the route whose record holds this proxy port ("" when no single
 // record does). It dials nothing, takes no handoff, starts nothing and reads

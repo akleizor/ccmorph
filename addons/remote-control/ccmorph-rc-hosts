@@ -3485,8 +3485,7 @@ class Switcher:
                 log(f"inference: {word} for every proxy")
                 return
             n, edge = self.edge()
-            targets = word.split(",")
-            if live == word and all(self.held(p, edge) for p in targets):
+            if live == word and all(self.held(p, edge) for p in rc.chain_targets(word)):
                 self.record(ask)
                 self.failure = None
                 log(f"inference: {word} live")

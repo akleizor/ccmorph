@@ -260,6 +260,15 @@ func (e *Edge) endpoint(profile string) (endpoint, bool) {
 	return ep, ok
 }
 
+// hasHeld reports whether this proxy already holds profile's endpoint in memory,
+// without probing disk for a new handoff.
+func (e *Edge) hasHeld(profile string) bool {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	_, ok := e.handoff[profile]
+	return ok
+}
+
 // Take takes profile's handoff if one waits for this proxy: the file is
 // renamed to taken.<pid>.<start tag>.<profile>.json, and what this proxy
 // records, holds and removes is the one publication it moved (a publication
@@ -547,29 +556,23 @@ func (e *Edge) route(r *http.Request, u *url.URL, d *decision, word, via, model 
 		// switchChain is the switch file's one owner, shared with the hook's
 		// read-only EdgeSessionProfile so both readers answer one question
 		// the same way (#1187).
-		var chain []string
-		chain, via = switchChain(e.Inference, r.Header.Get(SessionHeader))
-		es.chain = chain
-		target = chain[0]
-		if e.isBackedOff(target, now) {
-			if next, ok := e.nextFallback(chain, target, nil, now); ok {
-				e.logf("fallback  %s backed off; routing %s %s%s to %s", target, r.Method, u.Path, via, next)
-				target, via = next, via+" (quota fallback)"
-			}
+		es.chain, via = switchChain(e.Inference, r.Header.Get(SessionHeader))
+		target = es.chain[0]
+	} else if len(es.chain) == 0 {
+		if word == "route" || word == "account" {
+			es.chain = []string{word}
+		} else {
+			es.chain = []string{word, "route"}
 		}
+	}
+	if e.isBackedOff(target, now) {
+		if next, ok := e.nextFallback(es.chain, target, nil, now); ok {
+			e.logf("fallback  %s backed off; routing %s %s%s to %s", target, r.Method, u.Path, via, next)
+			target, model, via = next, "", via+" (quota fallback)"
+		}
+	}
+	if word == "" {
 		target, via = e.pinned(r, d, target, via)
-	} else {
-		if len(es.chain) == 0 {
-			if word == "route" || word == "account" {
-				es.chain = []string{word}
-			} else {
-				es.chain = []string{word, "route"}
-			}
-		}
-		if e.isBackedOff(target, now) {
-			e.logf("fallback  %s backed off; routing %s %s%s to route", target, r.Method, u.Path, via)
-			target, model, via = "route", "", via+" (quota fallback)"
-		}
 	}
 	if target == "account" {
 		// A legitimate first-party call: left untouched on the session's own
@@ -587,13 +590,10 @@ func (e *Edge) route(r *http.Request, u *url.URL, d *decision, word, via, model 
 	}
 	es.asked = target
 	up, key, tiers, modelMap, isRoute := e.Upstream, e.Key, e.Tiers, e.ModelMap, true
+	var chosen *endpoint
 	if target != "route" {
 		if ep, ok := e.endpoint(target); ok {
-			base, err := url.Parse(ep.upstream)
-			if err != nil {
-				return err
-			}
-			up, key, tiers, modelMap, isRoute = base, ep.key, ep.tiers, ep.modelMap, false
+			chosen = &ep
 		} else {
 			// Which repair is true depends on the state dir, so lostEndpointNote
 			// decides what this line may name (a session's own word is repaired
@@ -611,14 +611,17 @@ func (e *Edge) route(r *http.Request, u *url.URL, d *decision, word, via, model 
 			target, model = "route", ""
 			if fb, ok := e.nextFallback(es.chain, es.asked, nil, now); ok && fb != "route" {
 				if ep, ok := e.endpoint(fb); ok {
-					base, err := url.Parse(ep.upstream)
-					if err != nil {
-						return err
-					}
-					up, key, tiers, modelMap, isRoute, target = base, ep.key, ep.tiers, ep.modelMap, false, fb
+					chosen, target = &ep, fb
 				}
 			}
 		}
+	}
+	if chosen != nil {
+		base, err := url.Parse(chosen.upstream)
+		if err != nil {
+			return err
+		}
+		up, key, tiers, modelMap, isRoute = base, chosen.key, chosen.tiers, chosen.modelMap, false
 	}
 	model = pickModel(model, tiers, modelMap)
 	if up == nil || (up.Scheme != "http" && up.Scheme != "https") || up.Hostname() == "" {
@@ -707,22 +710,9 @@ func parseRetryAfter(hdr string, now time.Time) time.Duration {
 }
 
 // nextFallback returns the next servable candidate in chain after failed that
-// has not been tried yet and is not on 429 cooldown. Automatic fallback never
-// returns "account".
+// has not been tried yet and is not on 429 cooldown. Chains terminate in
+// "route", and automatic fallback never returns "account".
 func (e *Edge) nextFallback(chain []string, failed string, tried map[string]bool, now time.Time) (string, bool) {
-	servable := func(c string) bool {
-		if c == "" || c == "account" || c == failed || tried[c] {
-			return false
-		}
-		if c == "route" {
-			return true
-		}
-		if e.isBackedOff(c, now) {
-			return false
-		}
-		_, ok := e.endpoint(c)
-		return ok
-	}
 	start := 0
 	for i, w := range chain {
 		if w == failed {
@@ -731,12 +721,10 @@ func (e *Edge) nextFallback(chain []string, failed string, tried map[string]bool
 		}
 	}
 	for _, c := range chain[start:] {
-		if servable(c) {
-			return c, true
+		if c == "" || c == "account" || c == failed || tried[c] {
+			continue
 		}
-	}
-	for _, c := range chain[:start] {
-		if servable(c) {
+		if c == "route" || (!e.isBackedOff(c, now) && e.hasHeld(c)) {
 			return c, true
 		}
 	}
@@ -764,12 +752,10 @@ func (e *Edge) prepareFallback(orig *http.Request, d *decision, target, billedPr
 	if target == "" || target == "account" {
 		return nil, fmt.Errorf("refusing fallback target %q", target)
 	}
-	chain := es.chain
-	d.body = encodeBody(es.plain, es.coding)
+	d.body = nil // rewrite encodes the new body once (changed or original plain)
 	if err := e.route(orig, &url.URL{Path: es.origPath, RawQuery: es.origQuery}, d, target, " (quota fallback)", ""); err != nil {
 		return nil, err
 	}
-	es.chain = chain
 	d.dialed = ""
 	d.billedProfile = billedProfile
 	if session := orig.Header.Get(SessionHeader); session != "" {
@@ -823,11 +809,16 @@ func (e *Edge) rewrite(r *http.Request, d *decision, change func(*ordjson.Obj) b
 		return nil
 	}
 	if len(content) == 0 {
+		if d.body == nil {
+			d.body = []byte{}
+		}
 		return nil
 	}
 	v, perr := ordjson.Parse(content)
 	if p, ok := v.(*ordjson.Obj); perr == nil && ok && change(p) {
 		d.body = encodeBody(ordjson.Marshal(p, false), d.edge.coding)
+	} else if d.body == nil {
+		d.body = encodeBody(content, d.edge.coding)
 	}
 	return nil
 }

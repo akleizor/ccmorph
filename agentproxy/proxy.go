@@ -284,13 +284,7 @@ func (p *Proxy) forward(w http.ResponseWriter, r *http.Request, u *url.URL) {
 			return
 		}
 		if d.edge != nil && d.edge.inference {
-			switch d.edge.via {
-			case "", "account":
-			case "route":
-				d.billedProfile = p.Profile
-			default:
-				d.billedProfile = d.edge.via
-			}
+			d.billedProfile = billingProfile(d.edge.via, p.Profile)
 		}
 	} else if isInference(strings.TrimPrefix(u.Path, originPath(p.Origin))) {
 		if agent := r.Header.Get(AgentHeader); agent != "" {
@@ -385,6 +379,24 @@ func (f failClosed) RoundTrip(r *http.Request) (*http.Response, error) {
 	return f.next.RoundTrip(r)
 }
 
+func billingProfile(via, routeProfile string) string {
+	switch via {
+	case "", "account":
+		return ""
+	case "route":
+		return routeProfile
+	default:
+		return via
+	}
+}
+
+func drainResponse(resp *http.Response) {
+	if resp != nil && resp.Body != nil {
+		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
+		resp.Body.Close()
+	}
+}
+
 // quotaFallback wraps failClosed for edge proxies: when a switched profile
 // answers 429 (quota exhausted), it puts that profile on cooldown and walks
 // the request's fallback chain (other held profiles, ending at the edge's base
@@ -421,28 +433,19 @@ func (q quotaFallback) RoundTrip(r *http.Request) (*http.Response, error) {
 			nextTarget, ok := q.proxy.Edge.nextFallback(d.edge.chain, failed, tried, now)
 			if !ok {
 				if lastBlocked != nil {
-					if resp.Body != nil {
-						_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
-						resp.Body.Close()
-					}
+					drainResponse(resp)
 					return lastBlocked, nil
 				}
 				return resp, nil
 			}
 			tried[nextTarget] = true
-			billed := nextTarget
-			if nextTarget == "route" {
-				billed = q.proxy.Profile
-			}
+			billed := billingProfile(nextTarget, q.proxy.Profile)
 			if limit, spent, exceeded := q.proxy.gateBudget(d, billed); exceeded {
 				q.proxy.Logf("agent proxy: fallback blocked %s %s on %s (monthly budget $%.2f / $%.2f)", r.Method, d.edge.origPath, billed, spent, limit)
 				lastBlocked, _ = budgetErrorResponse(r, billed, spent, limit)
 				continue
 			}
-			if resp.Body != nil {
-				_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
-				resp.Body.Close()
-			}
+			drainResponse(resp)
 			var prepErr error
 			retryReq, prepErr = q.proxy.Edge.prepareFallback(r, d, nextTarget, billed)
 			if prepErr != nil {

@@ -1134,6 +1134,19 @@ def read_inference(path: Path | None = None) -> str | None:
         return None
 
 
+def chain_targets(word: str | None) -> list[str]:
+    """The non-builtin profile names carried by a switch word or comma-separated
+    chain, deduplicated in order."""
+    if not word or word in ("account", "route"):
+        return []
+    out: list[str] = []
+    for raw in word.split(","):
+        p = raw.strip()
+        if p and p not in ("account", "route") and p not in out:
+            out.append(p)
+    return out
+
+
 def _single_inference_word(profile: str, account: str) -> str:
     if profile == account:
         return "account"
@@ -1287,7 +1300,7 @@ def switch(profile: str, account: str, session: str | None = None, rehand: bool 
     word_path = INFERENCE if session is None else STATE / "sessions" / session
     ticket = take_ticket(INFERENCE) if session is None and not rehand else None   # our place in line
     word = inference_word(profile, account)
-    targets = [] if word in ("account", "route") else word.split(",")
+    targets = chain_targets(word)
     if rehand and targets != [profile]:
         print(f"ccmorph-rc: '{profile}' is the '{word}' word now; nothing to hand over", file=sys.stderr)
         raise SystemExit(REHAND_NOT_HELD)   # the caller must not treat the profile as held
