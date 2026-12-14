@@ -7,6 +7,13 @@
 
 ## Unreleased
 
+## v0.6.22 — 2026-12-15
+
+### Fixed
+
+- `util`, `agyadapter`: harden `agy-serve` upgrade and seeding lifecycle — order `X-Ccmorph-Core` as `<semver>|<mtime_ns>|<sha256_16>` captured once at startup (preventing mixed-version ping-pong and same-mtime collisions), disable keep-alives/redirects in `/health` probes, treat transient `/health` errors as non-stale, start replacements before stopping unheld old bridges, self-retire superseded idle `agy-serve` processes via `--bridge-state`, guard seeded `resume`/`fork` on `systemPrompt.append` and rewind bounds, check substantive delta before appending `jsonSchema`, version the seed wrapper, and frame oversized active turns in `<latest_user_turn>` with tool attribution (#1489).
+- `rc`: parallelize `ccmorph-rc-hosts` host shutdown (`_stop_live` / `stop_hosts` sharing one grace window) and folder host launches behind a ready shared edge (removing the 1-per-second stagger) to minimize Remote Control restart downtime (#1489).
+
 ## v0.6.21 — 2026-12-14
 
 ### Fixed
