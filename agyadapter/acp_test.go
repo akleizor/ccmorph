@@ -252,14 +252,17 @@ func TestVisibleThinkingAndWarmACPPool(t *testing.T) {
 		t.Fatal(err)
 	}
 	argvStr := string(argvRaw)
-	if !strings.Contains(argvStr, "--cli_dir_name ccmorph-strict") || !strings.Contains(argvStr, "--include-default-customizations=false") {
-		t.Fatalf("acp argv = %q, want --cli_dir_name ccmorph-strict and --include-default-customizations=false", argvStr)
-	}
 	homeDir, err := os.UserHomeDir()
 	if err != nil {
 		t.Fatal(err)
 	}
-	settingsRaw, err := os.ReadFile(filepath.Join(homeDir, ".gemini", "antigravity-cli", acpStrictCLIDirName, "settings.json"))
+	wantGeminiDir := filepath.Join(homeDir, ".gemini", acpIsolatedGeminiDirName)
+	if !strings.Contains(argvStr, "--gemini-dir "+wantGeminiDir) ||
+		!strings.Contains(argvStr, "--cli_dir_name ccmorph-strict") ||
+		!strings.Contains(argvStr, "--include-default-customizations=false") {
+		t.Fatalf("acp argv = %q, want --gemini-dir %s, --cli_dir_name ccmorph-strict and --include-default-customizations=false", argvStr, wantGeminiDir)
+	}
+	settingsRaw, err := os.ReadFile(filepath.Join(wantGeminiDir, "antigravity-cli", acpStrictCLIDirName, "settings.json"))
 	if err != nil || !strings.Contains(string(settingsRaw), `"toolPermission":"strict"`) {
 		t.Fatalf("strict ACP settings.json = %q (err=%v)", string(settingsRaw), err)
 	}
@@ -3167,5 +3170,113 @@ func TestACPBeginShutdownSkipsCloseSession(t *testing.T) {
 	logRaw, _ := os.ReadFile(logPath)
 	if strings.Contains(string(logRaw), `"method":"session/close"`) {
 		t.Fatalf("expected BeginShutdown to skip session/close:\n%s", logRaw)
+	}
+}
+
+func TestPrepareStrictACPDirIsolatesConfigAndSyncsAuth(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+
+	userGemini := filepath.Join(home, ".gemini")
+	if err := os.MkdirAll(filepath.Join(userGemini, "config"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Join(userGemini, "antigravity-cli"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	// User personal hooks and MCP config must NOT leak into the isolated --gemini-dir.
+	if err := os.WriteFile(filepath.Join(userGemini, "config", "mcp_config.json"), []byte(`{"mcpServers":{"foo":{}}}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(userGemini, "config", "hooks.json"), []byte(`{"moshi-hook":{}}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(userGemini, "settings.json"), []byte(`{"hooks":{}}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	srcToken := filepath.Join(userGemini, "antigravity-cli", "antigravity-oauth-token")
+	if err := os.WriteFile(srcToken, []byte("token-v1"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	srcAccounts := filepath.Join(userGemini, "google_accounts.json")
+	if err := os.WriteFile(srcAccounts, []byte(`{"active":"a@example.com"}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	gdir, err := prepareStrictACPDir()
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, forbidden := range []string{
+		filepath.Join(gdir, "config"),
+		filepath.Join(gdir, "settings.json"),
+	} {
+		if _, err := os.Lstat(forbidden); !os.IsNotExist(err) {
+			t.Fatalf("expected %s to stay absent in isolated dir, err=%v", forbidden, err)
+		}
+	}
+	dstToken := filepath.Join(gdir, "antigravity-cli", "antigravity-oauth-token")
+	if target, err := os.Readlink(dstToken); err != nil || target != srcToken {
+		t.Fatalf("token symlink = %q (err=%v), want %q", target, err, srcToken)
+	}
+	if target, err := os.Readlink(filepath.Join(gdir, "google_accounts.json")); err != nil || target != srcAccounts {
+		t.Fatalf("accounts symlink = %q (err=%v), want %q", target, err, srcAccounts)
+	}
+
+	// Case 1: agy replaces dstToken via atomic rename with a newer refreshed token.
+	if err := os.Remove(dstToken); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(dstToken, []byte("token-v2-refreshed"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	now := time.Now()
+	_ = os.Chtimes(srcToken, now.Add(-time.Minute), now.Add(-time.Minute))
+	_ = os.Chtimes(dstToken, now, now)
+
+	if _, err := prepareStrictACPDir(); err != nil {
+		t.Fatal(err)
+	}
+	if target, err := os.Readlink(dstToken); err != nil || target != srcToken {
+		t.Fatalf("after refresh sync, token symlink = %q (err=%v), want %q", target, err, srcToken)
+	}
+	gotSrc, _ := os.ReadFile(srcToken)
+	if string(gotSrc) != "token-v2-refreshed" {
+		t.Fatalf("srcToken = %q, want token-v2-refreshed", string(gotSrc))
+	}
+
+	// Case 2: user runs `agy login` (srcToken is newer than regular dstToken).
+	if err := os.Remove(dstToken); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(dstToken, []byte("token-stale"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(srcToken, []byte("token-v3-relogin"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	_ = os.Chtimes(dstToken, now.Add(-time.Minute), now.Add(-time.Minute))
+	_ = os.Chtimes(srcToken, now.Add(time.Minute), now.Add(time.Minute))
+
+	if _, err := prepareStrictACPDir(); err != nil {
+		t.Fatal(err)
+	}
+	gotSrc, _ = os.ReadFile(srcToken)
+	if string(gotSrc) != "token-v3-relogin" {
+		t.Fatalf("srcToken after relogin = %q, want token-v3-relogin", string(gotSrc))
+	}
+	if target, err := os.Readlink(dstToken); err != nil || target != srcToken {
+		t.Fatalf("after relogin, token symlink = %q (err=%v), want %q", target, err, srcToken)
+	}
+
+	// Case 3: user logs out (srcToken removed) -> dangling symlink cleaned up.
+	if err := os.Remove(srcToken); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := prepareStrictACPDir(); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Lstat(dstToken); !os.IsNotExist(err) {
+		t.Fatalf("expected dangling symlink %s removed, err=%v", dstToken, err)
 	}
 }

@@ -399,11 +399,12 @@ func denyPermissionResult(params json.RawMessage) map[string]any {
 }
 
 const (
-	acpIdleTimeout         = 30 * time.Minute
-	acpCloseSessionTimeout = 2 * time.Second
-	acpCancelGrace         = 500 * time.Millisecond
-	acpStrictCLIDirName    = "ccmorph-strict"
-	acpStderrTailCap       = 16 << 10
+	acpIdleTimeout           = 30 * time.Minute
+	acpCloseSessionTimeout   = 2 * time.Second
+	acpCancelGrace           = 500 * time.Millisecond
+	acpIsolatedGeminiDirName = "ccmorph-acp"
+	acpStrictCLIDirName      = "ccmorph-strict"
+	acpStderrTailCap         = 16 << 10
 )
 
 // acpTurnInput carries both the full stateless fallback payload and the
@@ -496,36 +497,105 @@ func (b *syncBuffer) String() string {
 	return b.buf.String()
 }
 
-// prepareStrictACPDir writes settings.json with toolPermission=strict under
-// ~/.gemini/antigravity-cli/<acpStrictCLIDirName> and returns the relative
-// subdirectory name for `agy acp --cli_dir_name`. Passing a relative name
-// matches agy's contract ("CLI subdirectory name under app_data_dir") so agy
-// actually loads our strict settings without leaking absolute path trees under
-// ~/.gemini/antigravity-cli, even when the user's own settings.json sets
-// always-proceed.
+// prepareStrictACPDir prepares an isolated --gemini-dir under
+// ~/.gemini/<acpIsolatedGeminiDirName> with strict toolPermission settings and
+// symlinks to the user's OAuth/account files only. Isolating --gemini-dir keeps
+// agy acp from loading the user's personal MCP servers (~/.gemini/config/mcp_config.json),
+// hooks (~/.gemini/config/hooks.json, ~/.gemini/settings.json), and conversation DB
+// while preserving Google sign-in and cross-restart ACP session resume.
 func prepareStrictACPDir() (string, error) {
-	home, err := os.UserHomeDir()
-	if err != nil {
+	home := paths.Home()
+	if home == "" {
+		return "", errors.New("resolve user home directory")
+	}
+	userGemini := filepath.Join(home, ".gemini")
+	geminiDir := filepath.Join(userGemini, acpIsolatedGeminiDirName)
+	appDir := filepath.Join(geminiDir, "antigravity-cli")
+	if err := os.MkdirAll(appDir, 0o700); err != nil {
 		return "", err
 	}
-	settingsPath := filepath.Join(home, ".gemini", "antigravity-cli", acpStrictCLIDirName, "settings.json")
-	if err := paths.AtomicWrite(paths.WriteIn{
-		Path:  settingsPath,
-		Temp:  ".settings-*.tmp",
-		Data:  []byte(`{"toolPermission":"strict"}` + "\n"),
-		Mode:  0o600,
-		Mkdir: 0o700,
-	}); err != nil {
-		return "", err
+
+	authRelPaths := []string{
+		"oauth_creds.json",
+		"google_accounts.json",
+		"installation_id",
+		filepath.Join("antigravity-cli", "antigravity-oauth-token"),
+		filepath.Join("antigravity-cli", "installation_id"),
 	}
-	return acpStrictCLIDirName, nil
+	for _, rel := range authRelPaths {
+		if err := syncAuthSymlink(filepath.Join(userGemini, rel), filepath.Join(geminiDir, rel)); err != nil {
+			return "", err
+		}
+	}
+
+	const strictSettings = `{"toolPermission":"strict"}` + "\n"
+	settingsPath := filepath.Join(appDir, acpStrictCLIDirName, "settings.json")
+	if existing, err := os.ReadFile(settingsPath); err != nil || string(existing) != strictSettings {
+		if err := paths.AtomicWrite(paths.WriteIn{
+			Path:  settingsPath,
+			Temp:  ".settings-*.tmp",
+			Data:  []byte(strictSettings),
+			Mode:  0o600,
+			Mkdir: 0o700,
+		}); err != nil {
+			return "", err
+		}
+	}
+	return geminiDir, nil
+}
+
+// syncAuthSymlink keeps dst symlinked to src when src exists. If agy replaced
+// dst with a regular file via atomic rename during a token refresh and dst is
+// newer than src, syncAuthSymlink copies the refreshed bytes back to src before
+// restoring the symlink so both agy and ccmorph stay authenticated.
+func syncAuthSymlink(src, dst string) error {
+	target, lerr := os.Readlink(dst)
+	linked := lerr == nil && target == src
+
+	srcInfo, srcErr := os.Stat(src)
+	if srcErr != nil {
+		if !errors.Is(srcErr, os.ErrNotExist) {
+			return srcErr
+		}
+		if linked {
+			_ = os.Remove(dst)
+		}
+		return nil
+	}
+	if linked {
+		return nil
+	}
+	if dstInfo, err := os.Lstat(dst); err == nil && dstInfo.Mode().IsRegular() && dstInfo.ModTime().After(srcInfo.ModTime()) {
+		data, rerr := os.ReadFile(dst)
+		if rerr != nil {
+			return rerr
+		}
+		if werr := paths.AtomicWrite(paths.WriteIn{
+			Path:  src,
+			Temp:  ".auth-*.tmp",
+			Data:  data,
+			Mode:  0o600,
+			Mkdir: 0o700,
+		}); werr != nil {
+			return werr
+		}
+	}
+	tmpLink := fmt.Sprintf("%s.link.%d.%d", dst, os.Getpid(), time.Now().UnixNano())
+	if err := os.Symlink(src, tmpLink); err != nil {
+		return err
+	}
+	if err := os.Rename(tmpLink, dst); err != nil {
+		_ = os.Remove(tmpLink)
+		return err
+	}
+	return nil
 }
 
 func startACPClient(ctx context.Context, agy, workDir string) (*acpClient, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	cliDirName, err := prepareStrictACPDir()
+	geminiDir, err := prepareStrictACPDir()
 	if err != nil {
 		return nil, fmt.Errorf("prepare agy acp settings: %w", err)
 	}
@@ -556,7 +626,8 @@ func startACPClient(ctx context.Context, agy, workDir string) (*acpClient, error
 	args := []string{
 		"acp",
 		"--stdio",
-		"--cli_dir_name", cliDirName,
+		"--gemini-dir", geminiDir,
+		"--cli_dir_name", acpStrictCLIDirName,
 		"--include-default-customizations=false",
 	}
 	cmd := exec.Command(agy, args...)
