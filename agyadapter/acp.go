@@ -20,6 +20,7 @@ import (
 	"time"
 
 	"github.com/akleizor/ccmorph/util/paths"
+	"github.com/akleizor/ccmorph/util/proc"
 )
 
 // mediaAttachment is an inline base64 image or binary document (e.g. PDF)
@@ -33,11 +34,20 @@ type mediaAttachment struct {
 }
 
 type acpRPCError struct {
-	Code    int    `json:"code"`
-	Message string `json:"message"`
+	Code    int             `json:"code"`
+	Message string          `json:"message"`
+	Data    json.RawMessage `json:"data,omitempty"`
 }
 
-func (e *acpRPCError) Error() string { return e.Message }
+func (e *acpRPCError) Error() string {
+	if rawJSONSet(e.Data) {
+		var compact bytes.Buffer
+		if json.Compact(&compact, e.Data) == nil && compact.Len() > 0 {
+			return e.Message + ": " + compact.String()
+		}
+	}
+	return e.Message
+}
 
 // isACPNotFoundError reports whether an ACP session/resume or session/fork
 // failure indicates the session or fork messageId does not exist upstream
@@ -126,8 +136,33 @@ type acpPromptResult struct {
 	Usage      acpUsage `json:"usage"`
 }
 
+type acpSinkEventKind uint8
+
+const (
+	sinkEventThought acpSinkEventKind = iota + 1
+	sinkEventDelta
+	sinkEventUsage
+)
+
+type acpSinkEvent struct {
+	kind  acpSinkEventKind
+	msgID string
+	text  string
+	used  int
+}
+
+// acpStreamSink decouples acpClient.readLoop from per-turn HTTP writes:
+// readLoop only enqueues events under s.mu (O(1), never blocking on a slow
+// client socket), while the turn's own HTTP handler goroutine drains events
+// inside roundTrip, eliminating both head-of-line blocking and any data race
+// on streamTurn / http.ResponseWriter.
 type acpStreamSink struct {
-	mu             sync.Mutex
+	mu     sync.Mutex
+	closed bool
+	queue  []acpSinkEvent
+	notify chan struct{}
+
+	// Fields below are accessed exclusively by the turn's own goroutine.
 	thought        strings.Builder
 	resp           strings.Builder
 	pendingWarning string
@@ -141,6 +176,61 @@ type acpStreamSink struct {
 	stopOnce       sync.Once
 	stopCanceled   atomic.Bool
 	streamed       atomic.Bool
+}
+
+func newACPStreamSink(onThought, onDelta func(string), isStopped func() bool, onStop func()) *acpStreamSink {
+	return &acpStreamSink{
+		notify:    make(chan struct{}, 1),
+		onThought: onThought,
+		onDelta:   onDelta,
+		isStopped: isStopped,
+		onStop:    onStop,
+	}
+}
+
+func (s *acpStreamSink) enqueue(ev acpSinkEvent) {
+	s.mu.Lock()
+	if s.closed {
+		s.mu.Unlock()
+		return
+	}
+	s.queue = append(s.queue, ev)
+	s.mu.Unlock()
+	select {
+	case s.notify <- struct{}{}:
+	default:
+	}
+}
+
+func (s *acpStreamSink) close() {
+	s.mu.Lock()
+	s.closed = true
+	s.mu.Unlock()
+}
+
+func (s *acpStreamSink) drain() {
+	for {
+		s.mu.Lock()
+		if len(s.queue) == 0 {
+			s.mu.Unlock()
+			return
+		}
+		batch := s.queue
+		s.queue = nil
+		s.mu.Unlock()
+		for _, ev := range batch {
+			switch ev.kind {
+			case sinkEventThought:
+				s.pushThought(ev.msgID, ev.text)
+			case sinkEventDelta:
+				s.pushDelta(ev.msgID, ev.text)
+			case sinkEventUsage:
+				if ev.used > 0 {
+					s.usedTokens = ev.used
+				}
+			}
+		}
+	}
 }
 
 // acpWarningError represents a clean upstream warning banner (such as a 429
@@ -160,7 +250,7 @@ func acpWarningBanner(s string) (string, bool) {
 	return msg, ok && msg != ""
 }
 
-func (s *acpStreamSink) emitDeltaLocked(text string) {
+func (s *acpStreamSink) emitDelta(text string) {
 	s.resp.WriteString(text)
 	if s.onDelta != nil {
 		s.streamed.Store(true)
@@ -174,25 +264,23 @@ func (s *acpStreamSink) emitDeltaLocked(text string) {
 	}
 }
 
-func (s *acpStreamSink) flushPendingWarningLocked() {
+func (s *acpStreamSink) flushPendingWarning() {
 	if s.pendingWarning == "" {
 		return
 	}
 	text := s.pendingWarning
 	s.pendingWarning = ""
-	s.emitDeltaLocked(text)
+	s.emitDelta(text)
 }
 
 func (s *acpStreamSink) pushThought(msgID, text string) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
 	if msgID != "" && !s.hasAnswerMsgID {
 		s.msgID = msgID
 	}
 	if text == "" {
 		return
 	}
-	s.flushPendingWarningLocked()
+	s.flushPendingWarning()
 	s.thought.WriteString(text)
 	if s.onThought != nil {
 		s.streamed.Store(true)
@@ -201,8 +289,6 @@ func (s *acpStreamSink) pushThought(msgID, text string) {
 }
 
 func (s *acpStreamSink) pushDelta(msgID, text string) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
 	if msgID != "" {
 		s.msgID = msgID
 		s.hasAnswerMsgID = true
@@ -216,17 +302,8 @@ func (s *acpStreamSink) pushDelta(msgID, text string) {
 			return
 		}
 	}
-	s.flushPendingWarningLocked()
-	s.emitDeltaLocked(text)
-}
-
-func (s *acpStreamSink) setUsedTokens(used int) {
-	if used <= 0 {
-		return
-	}
-	s.mu.Lock()
-	s.usedTokens = used
-	s.mu.Unlock()
+	s.flushPendingWarning()
+	s.emitDelta(text)
 }
 
 var (
@@ -374,6 +451,7 @@ type acpClient struct {
 	closed   atomic.Bool
 	waitDone chan struct{}
 	readDone chan struct{}
+	sendWG   sync.WaitGroup
 
 	canSystemAppend bool
 	canClose        bool
@@ -531,41 +609,58 @@ func (c *acpClient) signalTerm() {
 	}
 }
 
+// close terminates the ACP subprocess and joins its cmd.Wait, readLoop, and
+// reply-sender goroutines. It intentionally avoids acquiring c.writeMu before
+// signaling and closing c.stdin: os.File.Close is internally synchronized by
+// Go's poller and immediately unblocks any goroutine stuck inside stdin.Write
+// on a wedged subprocess.
 func (c *acpClient) close(forceReap bool) {
 	if !c.closed.CompareAndSwap(false, true) {
 		<-c.waitDone
 		<-c.readDone
+		c.sendWG.Wait()
 		return
 	}
-	c.writeMu.Lock()
-	_ = c.stdin.Close()
-	c.writeMu.Unlock()
-
 	if forceReap {
 		c.signalTerm()
+		_ = c.stdin.Close()
 		select {
 		case <-c.waitDone:
 		case <-time.After(termGrace):
 			reapGroup(c.pgid, c.cancelAt.Load())
 		}
 		reapGroup(c.pgid, c.cancelAt.Load())
+		<-c.waitDone
 	} else {
+		_ = c.stdin.Close()
 		select {
 		case <-c.waitDone:
 		case <-time.After(500 * time.Millisecond):
 			c.signalTerm()
 			select {
 			case <-c.waitDone:
-			case <-time.After(termGrace + killConfirm):
+			case <-time.After(termGrace):
 				reapGroup(c.pgid, c.cancelAt.Load())
 			}
 		}
-		if c.cancelAt.Load() != 0 {
+		if c.cancelAt.Load() != 0 || proc.ProbeGroup(c.pgid) != proc.Gone {
+			c.signalTerm()
 			reapGroup(c.pgid, c.cancelAt.Load())
 		}
+		<-c.waitDone
 	}
 	_ = c.stdout.Close()
 	<-c.readDone
+	c.sendWG.Wait()
+}
+
+func (c *acpClient) markDead(err error) {
+	c.mu.Lock()
+	if !c.dead {
+		c.dead = true
+		c.termErr = err
+	}
+	c.mu.Unlock()
 }
 
 func (c *acpClient) alive() bool {
@@ -614,7 +709,12 @@ func (c *acpClient) unmarkLoaded(sessionID string) {
 	c.mu.Unlock()
 }
 
-func (c *acpClient) send(obj any) error {
+func (c *acpClient) send(ctx context.Context, obj any) error {
+	if ctx != nil {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+	}
 	raw, err := json.Marshal(obj)
 	if err != nil {
 		return err
@@ -622,6 +722,22 @@ func (c *acpClient) send(obj any) error {
 	raw = append(raw, '\n')
 	c.writeMu.Lock()
 	defer c.writeMu.Unlock()
+	if ctx != nil && ctx.Done() != nil {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		stop := context.AfterFunc(ctx, func() {
+			_ = c.stdin.SetWriteDeadline(time.Now())
+		})
+		_, err = c.stdin.Write(raw)
+		if !stop() {
+			_ = c.stdin.SetWriteDeadline(time.Time{})
+			if err != nil && ctx.Err() != nil {
+				return ctx.Err()
+			}
+		}
+		return err
+	}
 	_, err = c.stdin.Write(raw)
 	return err
 }
@@ -639,14 +755,13 @@ func (c *acpClient) waitStderr() string {
 func (c *acpClient) lookupSink(sessionID string) *acpStreamSink {
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	// Whenever a notification names a sessionId, route strictly to that exact
+	// session so late updates from a completed/cancelled session never leak
+	// into another active turn. Only fall back to the sole sink when a legacy
+	// stub omits sessionId entirely.
 	if sessionID != "" {
-		if sink := c.sinks[sessionID]; sink != nil {
-			return sink
-		}
+		return c.sinks[sessionID]
 	}
-	// Single-turn fallback for minimal fake stubs that omit or hardcode
-	// sessionId on session/update notifications. Concurrent turns (len > 1)
-	// strictly route by exact sessionId.
 	if len(c.sinks) == 1 {
 		for _, sink := range c.sinks {
 			return sink
@@ -657,92 +772,27 @@ func (c *acpClient) lookupSink(sessionID string) *acpStreamSink {
 
 func (c *acpClient) readLoop() {
 	defer close(c.readDone)
-	sc := bufio.NewScanner(c.stdout)
-	sc.Buffer(make([]byte, 0, 64*1024), 4<<20)
-	for sc.Scan() {
-		line := bytes.TrimSpace(sc.Bytes())
-		if len(line) == 0 || line[0] != '{' {
-			continue
+	br := bufio.NewReaderSize(c.stdout, 64*1024)
+	var readErr error
+	for {
+		rawLine, err := br.ReadBytes('\n')
+		if len(rawLine) > 0 {
+			line := bytes.TrimSpace(rawLine)
+			if len(line) > 0 && line[0] == '{' {
+				c.handleStdoutLine(line)
+			}
 		}
-		var msg acpMessage
-		if err := json.Unmarshal(line, &msg); err != nil {
-			continue
-		}
-		// Handle server-initiated requests off the reader goroutine so replying
-		// on stdin can never block stdout draining.
-		if msg.Method != "" && rawJSONSet(msg.ID) {
-			idCopy := append(json.RawMessage(nil), msg.ID...)
-			paramsCopy := append(json.RawMessage(nil), msg.Params...)
-			method := msg.Method
-			go func() {
-				if method == "session/request_permission" {
-					_ = c.send(map[string]any{
-						"jsonrpc": "2.0",
-						"id":      idCopy,
-						"result":  denyPermissionResult(paramsCopy),
-					})
-				} else {
-					_ = c.send(map[string]any{
-						"jsonrpc": "2.0",
-						"id":      idCopy,
-						"error": map[string]any{
-							"code":    -32601,
-							"message": "method not found: " + method,
-						},
-					})
-				}
-			}()
-			continue
-		}
-		if msg.Method == "session/update" {
-			var up acpUpdateParams
-			if json.Unmarshal(msg.Params, &up) != nil {
-				continue
+		if err != nil {
+			if !errors.Is(err, io.EOF) {
+				readErr = err
 			}
-			sink := c.lookupSink(up.SessionID)
-			if sink == nil {
-				continue
-			}
-			switch up.Update.SessionUpdate {
-			case "agent_thought_chunk":
-				var text string
-				if up.Update.Content.Type == "text" {
-					text = up.Update.Content.Text
-				}
-				sink.pushThought(up.Update.MessageID, text)
-			case "agent_message_chunk":
-				var text string
-				if up.Update.Content.Type == "text" {
-					text = up.Update.Content.Text
-				}
-				sink.pushDelta(up.Update.MessageID, text)
-			case "usage_update":
-				sink.setUsedTokens(up.Update.Used)
-			}
-			continue
-		}
-		if rawJSONSet(msg.ID) && (len(msg.Result) > 0 || msg.Error != nil) {
-			id, err := strconv.Atoi(strings.TrimSpace(string(msg.ID)))
-			if err != nil {
-				continue
-			}
-			c.mu.Lock()
-			ch := c.pending[id]
-			delete(c.pending, id)
-			c.mu.Unlock()
-			if ch != nil {
-				var rpcErr error
-				if msg.Error != nil {
-					rpcErr = msg.Error
-				}
-				ch <- acpRPCResult{result: msg.Result, err: rpcErr}
-			}
+			break
 		}
 	}
 
 	var termErr error
-	if err := sc.Err(); err != nil && !errors.Is(err, io.EOF) {
-		termErr = fmt.Errorf("%w: read acp stream: %v", errACPWorkerGone, err)
+	if readErr != nil {
+		termErr = fmt.Errorf("%w: read acp stream: %v", errACPWorkerGone, readErr)
 	} else if msg := c.waitStderr(); msg != "" {
 		// Always wrap errACPWorkerGone even when stderr is present so pre-stream
 		// retry can recover cleanly while still surfacing agy's own error words.
@@ -752,8 +802,12 @@ func (c *acpClient) readLoop() {
 	}
 
 	c.mu.Lock()
-	c.dead = true
-	c.termErr = termErr
+	if !c.dead {
+		c.dead = true
+		c.termErr = termErr
+	} else if c.termErr != nil {
+		termErr = c.termErr
+	}
 	waiters := c.pending
 	c.pending = make(map[int]chan acpRPCResult)
 	c.mu.Unlock()
@@ -762,11 +816,97 @@ func (c *acpClient) readLoop() {
 	}
 }
 
+func (c *acpClient) handleStdoutLine(line []byte) {
+	var msg acpMessage
+	if err := json.Unmarshal(line, &msg); err != nil {
+		return
+	}
+	// Handle server-initiated requests off the reader goroutine so replying
+	// on stdin can never block stdout draining; tracked in c.sendWG so close()
+	// waits for all replies before returning.
+	if msg.Method != "" && rawJSONSet(msg.ID) {
+		idCopy := append(json.RawMessage(nil), msg.ID...)
+		paramsCopy := append(json.RawMessage(nil), msg.Params...)
+		method := msg.Method
+		c.sendWG.Add(1)
+		go func() {
+			defer c.sendWG.Done()
+			replyCtx, cancel := context.WithTimeout(context.Background(), acpCloseSessionTimeout)
+			defer cancel()
+			if method == "session/request_permission" {
+				_ = c.send(replyCtx, map[string]any{
+					"jsonrpc": "2.0",
+					"id":      idCopy,
+					"result":  denyPermissionResult(paramsCopy),
+				})
+			} else {
+				_ = c.send(replyCtx, map[string]any{
+					"jsonrpc": "2.0",
+					"id":      idCopy,
+					"error": map[string]any{
+						"code":    -32601,
+						"message": "method not found: " + method,
+					},
+				})
+			}
+		}()
+		return
+	}
+	if msg.Method == "session/update" {
+		var up acpUpdateParams
+		if json.Unmarshal(msg.Params, &up) != nil {
+			return
+		}
+		sink := c.lookupSink(up.SessionID)
+		if sink == nil {
+			return
+		}
+		switch up.Update.SessionUpdate {
+		case "agent_thought_chunk":
+			var text string
+			if up.Update.Content.Type == "text" {
+				text = up.Update.Content.Text
+			}
+			sink.enqueue(acpSinkEvent{kind: sinkEventThought, msgID: up.Update.MessageID, text: text})
+		case "agent_message_chunk":
+			var text string
+			if up.Update.Content.Type == "text" {
+				text = up.Update.Content.Text
+			}
+			sink.enqueue(acpSinkEvent{kind: sinkEventDelta, msgID: up.Update.MessageID, text: text})
+		case "usage_update":
+			if up.Update.Used > 0 {
+				sink.enqueue(acpSinkEvent{kind: sinkEventUsage, used: up.Update.Used})
+			}
+		}
+		return
+	}
+	if rawJSONSet(msg.ID) && (len(msg.Result) > 0 || msg.Error != nil) {
+		id, err := strconv.Atoi(strings.TrimSpace(string(msg.ID)))
+		if err != nil {
+			return
+		}
+		c.mu.Lock()
+		ch := c.pending[id]
+		delete(c.pending, id)
+		c.mu.Unlock()
+		if ch != nil {
+			var rpcErr error
+			if msg.Error != nil {
+				rpcErr = msg.Error
+			}
+			ch <- acpRPCResult{result: msg.Result, err: rpcErr}
+		}
+	}
+}
+
 func (c *acpClient) cancelSession(sessionID string) {
 	if sessionID == "" {
 		return
 	}
-	_ = c.send(map[string]any{
+	cancelCtx, cancel := context.WithTimeout(context.Background(), acpCancelGrace)
+	defer cancel()
+	_ = c.send(cancelCtx, map[string]any{
 		"jsonrpc": "2.0",
 		"method":  "session/cancel",
 		"params": map[string]any{
@@ -794,41 +934,77 @@ func (c *acpClient) roundTrip(ctx context.Context, method string, params any, se
 	}
 	c.mu.Unlock()
 
-	defer func() {
+	unregisterSink := func() {
+		if sink == nil {
+			return
+		}
+		if sessionID != "" {
+			c.mu.Lock()
+			if c.sinks[sessionID] == sink {
+				delete(c.sinks, sessionID)
+			}
+			c.mu.Unlock()
+		}
+		sink.close()
+	}
+	unregisterPending := func() {
 		c.mu.Lock()
 		delete(c.pending, id)
-		if sink != nil && sessionID != "" && c.sinks[sessionID] == sink {
-			delete(c.sinks, sessionID)
-		}
 		c.mu.Unlock()
+	}
+	defer func() {
+		unregisterSink()
+		unregisterPending()
 	}()
 
-	if err := c.send(map[string]any{
+	if err := c.send(ctx, map[string]any{
 		"jsonrpc": "2.0",
 		"id":      id,
 		"method":  method,
 		"params":  params,
 	}); err != nil {
-		if msg := c.waitStderr(); msg != "" {
-			return nil, fmt.Errorf("%w: %s", errACPWorkerGone, msg)
+		// Any stdin write failure (including EPIPE or a cancelled write that
+		// may have written partial JSON bytes) invalidates the pipe framing:
+		// mark the client dead immediately so the pool evicts and retries.
+		var writeErr error
+		if ctx.Err() != nil {
+			writeErr = fmt.Errorf("%w: %w", errACPCancelHung, ctx.Err())
+		} else if msg := c.waitStderr(); msg != "" {
+			writeErr = fmt.Errorf("%w: %s", errACPWorkerGone, msg)
+		} else {
+			writeErr = fmt.Errorf("%w: write acp %s: %v", errACPWorkerGone, method, err)
 		}
-		return nil, fmt.Errorf("%w: write acp %s: %v", errACPWorkerGone, method, err)
+		c.markDead(writeErr)
+		return nil, writeErr
 	}
 
-	select {
-	case res := <-ch:
-		return res.result, res.err
-	case <-ctx.Done():
-		if method == "session/prompt" && sessionID != "" {
-			c.cancelSession(sessionID)
-			select {
-			case <-ch:
-				return nil, ctx.Err()
-			case <-time.After(acpCancelGrace):
-				return nil, fmt.Errorf("%w: %w", errACPCancelHung, ctx.Err())
+	var notify <-chan struct{}
+	if sink != nil {
+		notify = sink.notify
+	}
+	for {
+		select {
+		case <-notify:
+			sink.drain()
+		case res := <-ch:
+			unregisterSink()
+			if sink != nil {
+				sink.drain()
 			}
+			return res.result, res.err
+		case <-ctx.Done():
+			unregisterSink()
+			if method == "session/prompt" && sessionID != "" {
+				c.cancelSession(sessionID)
+				select {
+				case <-ch:
+					return nil, ctx.Err()
+				case <-time.After(acpCancelGrace):
+					return nil, fmt.Errorf("%w: %w", errACPCancelHung, ctx.Err())
+				}
+			}
+			return nil, ctx.Err()
 		}
-		return nil, ctx.Err()
 	}
 }
 
@@ -878,13 +1054,12 @@ func (c *acpClient) newSession(ctx context.Context, cwd, sysAppend string) (stri
 	if err := json.Unmarshal(newResRaw, &newRes); err != nil || newRes.SessionID == "" {
 		return "", fmt.Errorf("agy acp session/new returned no sessionId")
 	}
-	c.markLoaded(newRes.SessionID)
 	return newRes.SessionID, nil
 }
 
 func (c *acpClient) closeSession(ctx context.Context, sessionID string) {
 	c.unmarkLoaded(sessionID)
-	if !c.canClose || sessionID == "" || ctx.Err() != nil {
+	if !c.canClose || sessionID == "" || ctx.Err() != nil || !c.alive() {
 		return
 	}
 	closeCtx, cancel := context.WithTimeout(ctx, acpCloseSessionTimeout)
@@ -901,9 +1076,6 @@ func (c *acpClient) resumeSession(ctx context.Context, sessionID, cwd, sysAppend
 		"mcpServers": []any{},
 		"_meta":      c.sessionMeta(sysAppend, ""),
 	}, "", nil)
-	if err == nil {
-		c.markLoaded(sessionID)
-	}
 	return err
 }
 
@@ -923,7 +1095,6 @@ func (c *acpClient) forkSession(ctx context.Context, parentID, forkMsgID, cwd, s
 	if err := json.Unmarshal(resRaw, &forkRes); err != nil || forkRes.SessionID == "" {
 		return "", fmt.Errorf("agy acp session/fork returned no sessionId")
 	}
-	c.markLoaded(forkRes.SessionID)
 	return forkRes.SessionID, nil
 }
 
@@ -1113,16 +1284,32 @@ func (c *acpClient) runTurn(
 	if onPath != nil && plan.path != "" {
 		onPath(plan.path)
 	}
+	sid := plan.sessionID
+	cleanupUnprompted := func() {
+		// Only close newly minted fresh/forked sessions on setModel/setEffort
+		// failure; a resumed session is restored to store by lease.Abort(false)
+		// and remains unmarked in c.loaded so the next turn re-runs resume +
+		// setModel + setEffort.
+		if plan.path == "fresh" || plan.path == "fork" {
+			c.closeSession(context.Background(), sid)
+		}
+	}
 	if plan.needModelSet {
-		if err := c.setModel(ctx, plan.sessionID, opts.model); err != nil {
+		if err := c.setModel(ctx, sid, opts.model); err != nil {
+			cleanupUnprompted()
 			return acpTurnOutcome{}, err
 		}
 	}
 	if plan.needEffort {
-		if err := c.setEffort(ctx, plan.sessionID, opts.effort); err != nil {
+		if err := c.setEffort(ctx, sid, opts.effort); err != nil {
+			cleanupUnprompted()
 			return acpTurnOutcome{}, err
 		}
 	}
+	// Mark loaded only after model and effort are configured so a retry after
+	// setModel/setEffort failure never skips them on a subsequent continue.
+	c.markLoaded(sid)
+
 	prompt := plan.prompt
 	if opts.jsonSchema != "" {
 		note := jsonSchemaInstruction(opts.jsonSchema, false)
@@ -1132,13 +1319,7 @@ func (c *acpClient) runTurn(
 			prompt = note
 		}
 	}
-	sid := plan.sessionID
-	sink := &acpStreamSink{
-		onThought: onThought,
-		onDelta:   onDelta,
-		isStopped: isStopped,
-		onStop:    func() { go c.cancelSession(sid) },
-	}
+	sink := newACPStreamSink(onThought, onDelta, isStopped, func() { c.cancelSession(sid) })
 	mutated = true
 	promptResRaw, err := c.roundTrip(ctx, "session/prompt", map[string]any{
 		"sessionId": sid,
@@ -1153,7 +1334,11 @@ func (c *acpClient) runTurn(
 			err = nil
 			promptResRaw = nil
 		} else {
-			c.unmarkLoaded(sid)
+			if !errors.Is(err, errACPCancelHung) && !errors.Is(err, errACPWorkerGone) {
+				c.closeSession(context.Background(), sid)
+			} else {
+				c.unmarkLoaded(sid)
+			}
 			return acpTurnOutcome{streamed: sink.streamed.Load()}, err
 		}
 	}
@@ -1161,26 +1346,25 @@ func (c *acpClient) runTurn(
 	if len(promptResRaw) > 0 {
 		_ = json.Unmarshal(promptResRaw, &pr)
 	}
-	sink.mu.Lock()
+	if pr.StopReason == "cancelled" && !sink.stopCanceled.Load() {
+		c.closeSession(context.Background(), sid)
+		return acpTurnOutcome{streamed: sink.streamed.Load()}, errors.New("agy acp turn cancelled upstream")
+	}
 	if sink.pendingWarning != "" {
 		if pr.Usage.OutputTokens == 0 && pr.Usage.ThoughtTokens == 0 {
 			msg, _ := acpWarningBanner(sink.pendingWarning)
-			sink.mu.Unlock()
-			c.closeSession(ctx, sid)
+			c.closeSession(context.Background(), sid)
 			return acpTurnOutcome{}, &acpWarningError{msg: msg}
 		}
-		sink.flushPendingWarningLocked()
+		sink.flushPendingWarning()
 	}
 	res := Result{
 		ConversationID: sid,
 		Status:         "SUCCESS",
+		StopReason:     pr.StopReason,
 		Thought:        sink.thought.String(),
 		Response:       sink.resp.String(),
 	}
-	msgID := sink.msgID
-	usedTokens := sink.usedTokens
-	sink.mu.Unlock()
-
 	res.Usage.InputTokens = pr.Usage.InputTokens
 	res.Usage.OutputTokens = pr.Usage.OutputTokens
 	res.Usage.CacheReadTokens = pr.Usage.CachedReadTokens
@@ -1189,8 +1373,8 @@ func (c *acpClient) runTurn(
 	handedOff = true
 	return acpTurnOutcome{
 		res:        res,
-		agentMsgID: msgID,
-		usedTokens: usedTokens,
+		agentMsgID: sink.msgID,
+		usedTokens: sink.usedTokens,
 		lease:      plan.lease,
 		streamed:   sink.streamed.Load(),
 	}, nil
@@ -1203,21 +1387,31 @@ type acpPool struct {
 	closed     bool
 	client     *acpClient
 	booting    chan struct{}
+	bootCancel context.CancelFunc
 	idleTimer  *time.Timer
+	idleGen    uint64
 	teardownWG sync.WaitGroup
 	pathLogMu  sync.Mutex
 	store      acpSessionStore
 }
 
-func (p *acpPool) retireAsync(c *acpClient, forceReap bool) {
+// retireAsyncLocked closes c in a background goroutine tracked by teardownWG.
+// Caller MUST hold p.mu so teardownWG.Add(1) strictly happens-before closeAll's
+// teardownWG.Wait(). If p.closed is already true, returns c for synchronous
+// close outside p.mu instead of mutating teardownWG.
+func (p *acpPool) retireAsyncLocked(c *acpClient, forceReap bool) *acpClient {
 	if c == nil {
-		return
+		return nil
+	}
+	if p.closed {
+		return c
 	}
 	p.teardownWG.Add(1)
 	go func() {
 		defer p.teardownWG.Done()
 		c.close(forceReap)
 	}()
+	return nil
 }
 
 func (p *acpPool) armIdleLocked(c *acpClient) {
@@ -1225,17 +1419,19 @@ func (p *acpPool) armIdleLocked(c *acpClient) {
 		p.idleTimer.Stop()
 		p.idleTimer = nil
 	}
+	p.idleGen++
 	if p.closed || p.client != c || c == nil || c.active.Load() > 0 {
 		return
 	}
+	gen := p.idleGen
 	p.idleTimer = time.AfterFunc(acpIdleTimeout, func() {
-		p.evictIdle(c)
+		p.evictIdle(c, gen)
 	})
 }
 
-func (p *acpPool) evictIdle(target *acpClient) {
+func (p *acpPool) evictIdle(target *acpClient, gen uint64) {
 	p.mu.Lock()
-	if p.client != target || target.active.Load() > 0 {
+	if p.closed || p.client != target || p.idleGen != gen || target.active.Load() > 0 {
 		p.mu.Unlock()
 		return
 	}
@@ -1244,24 +1440,30 @@ func (p *acpPool) evictIdle(target *acpClient) {
 		p.idleTimer.Stop()
 		p.idleTimer = nil
 	}
+	p.retireAsyncLocked(target, false)
 	p.mu.Unlock()
-	p.retireAsync(target, false)
 }
 
 func (p *acpPool) evictClient(target *acpClient, syncReap bool) {
 	p.mu.Lock()
-	if p.client == target {
+	wasCurrent := p.client == target
+	if wasCurrent {
 		p.client = nil
 		if p.idleTimer != nil {
 			p.idleTimer.Stop()
 			p.idleTimer = nil
 		}
+		p.idleGen++
+	}
+	var syncTarget *acpClient
+	if syncReap {
+		syncTarget = target
+	} else if wasCurrent {
+		syncTarget = p.retireAsyncLocked(target, false)
 	}
 	p.mu.Unlock()
-	if syncReap {
-		target.close(true)
-	} else {
-		p.retireAsync(target, false)
+	if syncTarget != nil {
+		syncTarget.close(syncReap)
 	}
 }
 
@@ -1289,14 +1491,20 @@ func (p *acpPool) prewarm(ctx context.Context, agy, workDir string) {
 		p.mu.Unlock()
 		return
 	}
+	bootCtx, bootCancel := context.WithCancel(ctx)
 	done := make(chan struct{})
 	p.booting = done
+	p.bootCancel = bootCancel
 	old := p.client
 	p.client = nil
+	syncOld := p.retireAsyncLocked(old, false)
 	p.mu.Unlock()
 
-	p.retireAsync(old, false)
-	c, err := bootWarmACPClient(ctx, agy, workDir)
+	if syncOld != nil {
+		syncOld.close(false)
+	}
+	c, err := bootWarmACPClient(bootCtx, agy, workDir)
+	bootCancel()
 
 	var discard *acpClient
 	p.mu.Lock()
@@ -1308,15 +1516,21 @@ func (p *acpPool) prewarm(ctx context.Context, agy, workDir string) {
 			p.armIdleLocked(c)
 		}
 	}
-	if p.booting == done {
-		p.booting = nil
-	}
-	close(done)
 	p.mu.Unlock()
 
+	// Reap any discarded client BEFORE closing done so closeAll() waiting on
+	// <-booting never returns while the subprocess is still alive.
 	if discard != nil {
 		discard.close(true)
 	}
+
+	p.mu.Lock()
+	if p.booting == done {
+		p.booting = nil
+		p.bootCancel = nil
+	}
+	close(done)
+	p.mu.Unlock()
 }
 
 func (p *acpPool) acquire(ctx context.Context, agy, workDir string, avoid *acpClient) (*acpClient, bool, error) {
@@ -1333,6 +1547,7 @@ func (p *acpPool) acquire(ctx context.Context, agy, workDir string, avoid *acpCl
 				p.idleTimer.Stop()
 				p.idleTimer = nil
 			}
+			p.idleGen++
 			p.mu.Unlock()
 			return c, true, nil
 		}
@@ -1346,18 +1561,25 @@ func (p *acpPool) acquire(ctx context.Context, agy, workDir string, avoid *acpCl
 				return nil, false, ctx.Err()
 			}
 		}
+		bootCtx, bootCancel := context.WithCancel(ctx)
 		done := make(chan struct{})
 		p.booting = done
+		p.bootCancel = bootCancel
 		old := p.client
 		p.client = nil
 		if p.idleTimer != nil {
 			p.idleTimer.Stop()
 			p.idleTimer = nil
 		}
+		p.idleGen++
+		syncOld := p.retireAsyncLocked(old, false)
 		p.mu.Unlock()
 
-		p.retireAsync(old, false)
-		c, err := startACPClient(ctx, agy, workDir)
+		if syncOld != nil {
+			syncOld.close(false)
+		}
+		c, err := startACPClient(bootCtx, agy, workDir)
+		bootCancel()
 
 		var discard *acpClient
 		p.mu.Lock()
@@ -1370,15 +1592,20 @@ func (p *acpPool) acquire(ctx context.Context, agy, workDir string, avoid *acpCl
 				p.client = c
 			}
 		}
-		if p.booting == done {
-			p.booting = nil
-		}
-		close(done)
 		p.mu.Unlock()
 
 		if discard != nil {
 			discard.close(true)
 		}
+
+		p.mu.Lock()
+		if p.booting == done {
+			p.booting = nil
+			p.bootCancel = nil
+		}
+		close(done)
+		p.mu.Unlock()
+
 		if err != nil {
 			return nil, false, err
 		}
@@ -1404,18 +1631,42 @@ func (p *acpPool) closeAll() {
 		p.idleTimer.Stop()
 		p.idleTimer = nil
 	}
+	p.idleGen++
 	c := p.client
 	p.client = nil
+	booting := p.booting
+	bootCancel := p.bootCancel
 	p.mu.Unlock()
+
+	if bootCancel != nil {
+		bootCancel()
+	}
 	if c != nil {
 		c.close(true)
+	}
+	if booting != nil {
+		<-booting
 	}
 	p.teardownWG.Wait()
 }
 
+func toolNamesOf(tools []toolDef) []string {
+	if len(tools) == 0 {
+		return nil
+	}
+	names := make([]string, len(tools))
+	for i, t := range tools {
+		names[i] = t.Name
+	}
+	return names
+}
+
 func buildUpdatedSession(in acpTurnInput, out acpTurnOutcome, assistantHash [32]byte) *acpSession {
-	var turnMsgIDs map[int]string
-	if out.lease != nil && out.lease.session != nil && len(out.lease.session.turnMsgIDs) > 0 {
+	var (
+		turnMsgIDs    map[int]string
+		turnToolNames map[int][]string
+	)
+	if out.lease != nil && out.lease.session != nil {
 		for idx, id := range out.lease.session.turnMsgIDs {
 			if idx < out.lease.prefixLen {
 				if turnMsgIDs == nil {
@@ -1424,12 +1675,26 @@ func buildUpdatedSession(in acpTurnInput, out acpTurnOutcome, assistantHash [32]
 				turnMsgIDs[idx] = id
 			}
 		}
+		for idx, names := range out.lease.session.turnToolNames {
+			if idx < out.lease.prefixLen {
+				if turnToolNames == nil {
+					turnToolNames = make(map[int][]string)
+				}
+				turnToolNames[idx] = append([]string(nil), names...)
+			}
+		}
 	}
 	if out.agentMsgID != "" {
 		if turnMsgIDs == nil {
 			turnMsgIDs = make(map[int]string)
 		}
 		turnMsgIDs[len(in.msgHashes)] = out.agentMsgID
+		if len(in.tools) > 0 {
+			if turnToolNames == nil {
+				turnToolNames = make(map[int][]string)
+			}
+			turnToolNames[len(in.msgHashes)] = toolNamesOf(in.tools)
+		}
 	}
 	// Prefer agy's authoritative usage_update.used context-window count when
 	// present so count_tokens calibration never double-counts cached tokens if
@@ -1445,6 +1710,7 @@ func buildUpdatedSession(in acpTurnInput, out acpTurnOutcome, assistantHash [32]
 		cfg:             in.cfg.clone(),
 		msgHashes:       append(in.msgHashes[:len(in.msgHashes):len(in.msgHashes)], assistantHash),
 		turnMsgIDs:      turnMsgIDs,
+		turnToolNames:   turnToolNames,
 		lastTotalTokens: totalTokens,
 		updatedAt:       time.Now().Unix(),
 	}
@@ -1476,33 +1742,39 @@ func (p *acpPool) run(
 		out, err := c.runTurn(ctx, in, &p.store, logPath, onThought, onDelta, isStopped)
 		if err == nil {
 			recorded := false
+			var evicted []string
 			if onResult != nil {
 				if assistantHash, ok := onResult(out.res); ok && out.res.ConversationID != "" {
 					sess := buildUpdatedSession(in, out, assistantHash)
-					out.lease.Commit(sess)
+					evicted = out.lease.Commit(sess)
 					recorded = true
 				}
 			}
 			if !recorded {
 				out.lease.Abort(true)
 				if out.res.ConversationID != "" {
-					c.closeSession(ctx, out.res.ConversationID)
+					c.closeSession(context.Background(), out.res.ConversationID)
+				}
+			}
+			for _, evSID := range evicted {
+				if c.isLoaded(evSID) {
+					c.closeSession(context.Background(), evSID)
 				}
 			}
 			p.release(c)
 			return out.res, nil
 		}
 		p.release(c)
-		// If session/cancel hung past acpCancelGrace, the subprocess is wedged:
-		// evict and synchronously reap its process group before returning.
+		// If session/cancel or stdin write hung on a wedged subprocess, evict
+		// and synchronously reap its process group before returning.
 		if errors.Is(err, errACPCancelHung) {
 			p.evictClient(c, true)
 			return Result{}, err
 		}
 		// Clean JSON-RPC errors, 429 warning banners, and clean session/cancel
 		// aborts leave the multiplexed ACP client healthy for concurrent and
-		// subsequent turns; only evict when the transport itself died.
-		if !c.alive() {
+		// subsequent turns; evict when the transport itself died.
+		if !c.alive() || errors.Is(err, errACPWorkerGone) {
 			p.evictClient(c, ctx.Err() != nil)
 			if reused && !out.streamed && ctx.Err() == nil && errors.Is(err, errACPWorkerGone) {
 				avoid = c

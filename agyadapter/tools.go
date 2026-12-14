@@ -65,19 +65,23 @@ func newToolUseID() string {
 // activeTools filters declared tools according to tool_choice and returns the
 // active list plus a fast lookup set of allowed names. Returns (nil, nil, nil)
 // when tools are absent or disabled by tool_choice.type == "none", and an error
-// when tool_choice names a tool not present in tools.
+// when tool_choice forces a tool (or "any") that is unavailable.
 func activeTools(tools []toolDef, choice *toolChoice) ([]toolDef, map[string]bool, error) {
-	if len(tools) == 0 || (choice != nil && choice.Type == "none") {
-		return nil, nil, nil
+	if choice != nil {
+		switch choice.Type {
+		case "", "auto", "none", "any", "tool":
+		default:
+			return nil, nil, fmt.Errorf("unsupported tool_choice type %q", choice.Type)
+		}
+		if choice.Type == "none" {
+			return nil, nil, nil
+		}
 	}
 	named := make([]toolDef, 0, len(tools))
 	for _, t := range tools {
 		if t.Name != "" && !isUnsupportedServerTool(t) {
 			named = append(named, t)
 		}
-	}
-	if len(named) == 0 {
-		return nil, nil, nil
 	}
 	if choice != nil && choice.Type == "tool" {
 		if choice.Name == "" {
@@ -93,6 +97,12 @@ func activeTools(tools []toolDef, choice *toolChoice) ([]toolDef, map[string]boo
 			}
 		}
 		return nil, nil, fmt.Errorf("tool_choice names unknown tool %q", choice.Name)
+	}
+	if len(named) == 0 {
+		if choice != nil && choice.Type == "any" {
+			return nil, nil, fmt.Errorf("tool_choice of type \"any\" requires at least one declared client tool")
+		}
+		return nil, nil, nil
 	}
 	allowed := make(map[string]bool, len(named))
 	for _, t := range named {
@@ -451,6 +461,18 @@ func (p *responseParser) feed(chunk string, emit func(parsedEvent)) {
 		}
 
 		if p.afterTool {
+			// Check stop sequences before stripping a post-tool closing fence so
+			// caller stop_sequences like "\n" or "```" are never swallowed.
+			if trimmed, matched := applyStopSequences(p.buf, p.stops); matched != "" {
+				if trimmed != "" {
+					emit(parsedEvent{kind: parsedEventText, text: trimmed})
+				}
+				emit(parsedEvent{kind: parsedEventStop, stop: matched})
+				p.stopped = true
+				p.afterTool = false
+				p.buf = ""
+				return
+			}
 			rest, status := consumeLeadingFenceClose(p.buf)
 			if status == fenceNeedMore {
 				return
@@ -600,7 +622,10 @@ func isPotentialFenceOpen(s string) bool {
 	if ticks < 3 {
 		return i == len(s)
 	}
-	// Matched ```: allow optional fence info chars followed by trailing WS/newlines.
+	// Matched ```: allow optional horizontal spaces, fence info chars, and trailing WS/newlines.
+	for i < len(s) && (s[i] == ' ' || s[i] == '\t') {
+		i++
+	}
 	infoStart := i
 	for i < len(s) && s[i] != ' ' && s[i] != '\t' && s[i] != '\r' && s[i] != '\n' {
 		i++

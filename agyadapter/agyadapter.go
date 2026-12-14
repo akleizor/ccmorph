@@ -15,8 +15,10 @@ import (
 	"context"
 	"crypto/rand"
 	"crypto/sha256"
+	"crypto/subtle"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -43,6 +45,7 @@ type Model struct {
 type Result struct {
 	ConversationID string `json:"conversation_id"`
 	Status         string `json:"status"`
+	StopReason     string `json:"stop_reason,omitempty"`
 	Thought        string `json:"thought,omitempty"`
 	Response       string `json:"response"`
 	Error          string `json:"error,omitempty"`
@@ -121,11 +124,12 @@ func (s *Server) authorized(r *http.Request) bool {
 	if s.Key == "" {
 		return true
 	}
-	if r.Header.Get("x-api-key") == s.Key {
+	want := []byte(s.Key)
+	if subtle.ConstantTimeCompare([]byte(r.Header.Get("x-api-key")), want) == 1 {
 		return true
 	}
 	tok, ok := strings.CutPrefix(r.Header.Get("Authorization"), "Bearer ")
-	return ok && tok == s.Key
+	return ok && subtle.ConstantTimeCompare([]byte(tok), want) == 1
 }
 
 func (s *Server) modelsTTL() time.Duration {
@@ -506,7 +510,7 @@ func (s *Server) messages(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "invalid_request_error", err.Error())
 		return
 	}
-	if pt.prompt == "" && len(pt.media) == 0 {
+	if len(req.Messages) == 0 || (pt.messagesPrompt == "" && len(pt.media) == 0) {
 		writeError(w, http.StatusBadRequest, "invalid_request_error", "request carries no messages")
 		return
 	}
@@ -556,9 +560,10 @@ func (s *Server) messages(w http.ResponseWriter, r *http.Request) {
 	}
 	var respMsg map[string]any
 	_, err = s.pool.run(ctx, s.Agy, turnIn, nil, nil, nil, func(res Result) ([32]byte, bool) {
-		respMsg = anthropicMessageWithTools(id, req.Model, res, pt.tag, pt.allowed, req.StopSequences, emitThinking)
+		var stopped bool
+		respMsg, stopped = buildAnthropicMessageWithTools(id, req.Model, res, pt.tag, pt.allowed, req.StopSequences, emitThinking)
 		blocks, _ := respMsg["content"].([]map[string]any)
-		return assistantBlocksDigest(blocks), respMsg["stop_reason"] != "stop_sequence"
+		return assistantBlocksDigest(blocks), !stopped
 	})
 	if err != nil {
 		status, kind := classifyAgyError(err)
@@ -747,6 +752,10 @@ func flattenContent(v any, media *[]mediaAttachment, toolNames map[string]string
 				switch {
 				case nestedString(block, "source", "type") == "text" && nestedString(block, "source", "data") != "":
 					body = nestedString(block, "source", "data")
+				case nestedString(block, "source", "type") == "content":
+					if src, ok := block["source"].(map[string]any); ok {
+						body = flattenContent(src["content"], media, toolNames)
+					}
 				default:
 					if note, ok := attachBase64Media(block, "resource", "application/pdf", "document", media); ok {
 						body = note
@@ -872,12 +881,16 @@ func waitGroupGone(pgid int, d time.Duration) bool {
 // matching Anthropic HTTP status and error type so Claude Code handles rate
 // limits, auth expiry, bad models, and overload with its native behavior.
 func classifyAgyError(err error) (int, string) {
+	var rpcErr *acpRPCError
+	if errors.As(err, &rpcErr) && rpcErr.Code == -32602 {
+		return http.StatusBadRequest, "invalid_request_error"
+	}
 	msg := err.Error()
 	if _, raw, ok := strings.Cut(msg, "AGY_ERROR:"); ok {
 		var ae struct {
 			ShortError string `json:"short_error"`
 		}
-		if json.Unmarshal([]byte(strings.TrimSpace(raw)), &ae) == nil {
+		if json.NewDecoder(strings.NewReader(strings.TrimSpace(raw))).Decode(&ae) == nil {
 			switch strings.ToUpper(ae.ShortError) {
 			case "RESOURCE_EXHAUSTED":
 				return http.StatusTooManyRequests, "rate_limit_error"
@@ -937,7 +950,23 @@ func usagePayload(res Result) map[string]int {
 	return u
 }
 
+func mapUpstreamStopReason(upstream string) string {
+	switch upstream {
+	case "max_tokens":
+		return "max_tokens"
+	case "refusal":
+		return "refusal"
+	default:
+		return "end_turn"
+	}
+}
+
 func anthropicMessageWithTools(id, model string, res Result, tag string, allowed map[string]bool, stops []string, emitThinking bool) map[string]any {
+	msg, _ := buildAnthropicMessageWithTools(id, model, res, tag, allowed, stops, emitThinking)
+	return msg
+}
+
+func buildAnthropicMessageWithTools(id, model string, res Result, tag string, allowed map[string]bool, stops []string, emitThinking bool) (map[string]any, bool) {
 	var (
 		content     []map[string]any
 		curText     strings.Builder
@@ -998,7 +1027,7 @@ func anthropicMessageWithTools(id, model string, res Result, tag string, allowed
 	p.finish(handle)
 	flushText()
 
-	stopReason := "end_turn"
+	stopReason := mapUpstreamStopReason(res.StopReason)
 	var stopSeq any
 	switch {
 	case toolCount > 0:
@@ -1019,7 +1048,7 @@ func anthropicMessageWithTools(id, model string, res Result, tag string, allowed
 		"stop_reason":   stopReason,
 		"stop_sequence": stopSeq,
 		"usage":         usagePayload(res),
-	}
+	}, matchedStop != ""
 }
 
 const (
@@ -1248,7 +1277,7 @@ func (s *streamTurn) finishBlocks(res Result) (stopReason string, stopSeq any) {
 	}
 	s.parser.finish(s.handleEvent)
 
-	stopReason = "end_turn"
+	stopReason = mapUpstreamStopReason(res.StopReason)
 	switch {
 	case s.emittedTools > 0:
 		stopReason = "tool_use"
@@ -1256,7 +1285,7 @@ func (s *streamTurn) finishBlocks(res Result) (stopReason string, stopSeq any) {
 		stopReason = "stop_sequence"
 		stopSeq = s.matchedStop
 	}
-	if !s.msgOpen {
+	if s.blockIdx == 0 && s.openBlock == blockNone {
 		s.openTextBlock()
 	}
 	s.closeBlock()

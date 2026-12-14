@@ -2,6 +2,7 @@ package agyadapter
 
 import (
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -701,6 +702,7 @@ func TestResponseParserChunkParityWithBatch(t *testing.T) {
 		{"plain", "Just a plain answer."},
 		{"empty", ""},
 		{"fenced_tool", "Let me check.\n```xml\n<" + tag + `>{"name":"Read","input":{"path":"a.go"}}</` + tag + ">\n```\n"},
+		{"spaced_fence", "Let me check.\n``` xml\n<" + tag + `>{"name":"Read","input":{"path":"a.go"}}</` + tag + ">\n```\n"},
 		{"indented_fence", "Intro\n  ```json\n\n<" + tag + `>{"name":"Read","input":{"path":"a.go"}}</` + tag + ">\n```\nTail text"},
 		{"parallel_tools", "Checking.\n<" + tag + `>{"name":"Read","input":{"path":"a.go"}}</` + tag + ">\n<" + tag + `>{"name":"Grep","arguments":{"pattern":"x"}}</` + tag + ">"},
 		{"reversed_keys", "<" + tag + `>{"input":{"path":"b.go"},"name":"Read"}</` + tag + ">"},
@@ -808,4 +810,101 @@ func TestActiveToolsRejectsEmptyToolChoiceNameAndAuthorizedRequiresBearer(t *tes
 	if !s.authorized(reqAPIKey) {
 		t.Fatalf("authorized rejected valid x-api-key")
 	}
+}
+
+func TestParserAndProtocolHardening(t *testing.T) {
+	t.Run("stop_sequences checked before consumeLeadingFenceClose after tool", func(t *testing.T) {
+		const tag = "ccmorph_tool_call_stop"
+		allowed := map[string]bool{"Read": true}
+		raw := "<" + tag + `>{"name":"Read","input":{"path":"a.go"}}</` + tag + ">\n```\nAFTER"
+		for _, seq := range []string{"\n", "```"} {
+			msg, stopped := buildAnthropicMessageWithTools("msg_1", "m", Result{Response: raw}, tag, allowed, []string{seq}, false)
+			rawJSON, _ := json.Marshal(msg)
+			if !stopped || strings.Contains(string(rawJSON), "AFTER") {
+				t.Fatalf("seq=%q: expected stopped=true and AFTER truncated, got stopped=%v msg=%s", seq, stopped, rawJSON)
+			}
+		}
+	})
+
+	t.Run("empty messages rejected with 400 even when system and tools present", func(t *testing.T) {
+		s := &Server{Agy: fakeAgy(t, okScript)}
+		body := `{"model":"claude-opus-5-5","system":"be helpful","tools":[{"name":"Read","input_schema":{"type":"object"}}],"messages":[]}`
+		rec := httptest.NewRecorder()
+		s.Handler().ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/v1/messages", strings.NewReader(body)))
+		if rec.Code != http.StatusBadRequest {
+			t.Fatalf("empty messages status = %d, want 400: %s", rec.Code, rec.Body.String())
+		}
+	})
+
+	t.Run("activeTools validates tool_choice when tools empty or type unknown", func(t *testing.T) {
+		if _, _, err := activeTools(nil, &toolChoice{Type: "any"}); err == nil {
+			t.Fatal("expected error for tool_choice=any with no tools")
+		}
+		if _, _, err := activeTools(nil, &toolChoice{Type: "tool", Name: "Read"}); err == nil {
+			t.Fatal("expected error for tool_choice=tool with no tools")
+		}
+		if _, _, err := activeTools([]toolDef{{Name: "Read"}}, &toolChoice{Type: "bogus"}); err == nil {
+			t.Fatal("expected error for unknown tool_choice.type")
+		}
+		if got, allowed, err := activeTools(nil, &toolChoice{Type: "auto"}); err != nil || len(got) != 0 || len(allowed) != 0 {
+			t.Fatalf("tool_choice=auto with no tools: got=%v allowed=%v err=%v", got, allowed, err)
+		}
+	})
+
+	t.Run("classifyAgyError maps -32602 with data and trailing text after AGY_ERROR", func(t *testing.T) {
+		rpcErr := &acpRPCError{Code: -32602, Message: "Invalid params", Data: json.RawMessage(`{"field":"modelId"}`)}
+		if !strings.Contains(rpcErr.Error(), `"field":"modelId"`) {
+			t.Fatalf("acpRPCError.Error() dropped data: %q", rpcErr.Error())
+		}
+		if status, typ := classifyAgyError(rpcErr); status != http.StatusBadRequest || typ != "invalid_request_error" {
+			t.Fatalf("-32602 classified as %d/%s, want 400/invalid_request_error", status, typ)
+		}
+		trailErr := errors.New(`quota hit AGY_ERROR: {"short_error":"RESOURCE_EXHAUSTED"} (retry later)`)
+		if status, typ := classifyAgyError(trailErr); status != http.StatusTooManyRequests || typ != "rate_limit_error" {
+			t.Fatalf("trailing AGY_ERROR classified as %d/%s, want 429/rate_limit_error", status, typ)
+		}
+	})
+
+	t.Run("streamTurn emits empty text block even after ping-only message_start", func(t *testing.T) {
+		rec := httptest.NewRecorder()
+		turn := newStreamTurn(rec, "msg_empty", "m", "", nil, nil, false)
+		turn.beginMessage()
+		sr, _ := turn.finishBlocks(Result{})
+		turn.finishMessage(Result{}, sr, nil)
+		sse := rec.Body.String()
+		if !strings.Contains(sse, `"type":"content_block_start"`) || !strings.Contains(sse, `"type":"content_block_stop"`) {
+			t.Fatalf("expected fallback empty text block after ping-only message_start:\n%s", sse)
+		}
+	})
+
+	t.Run("document content-block source extracts nested text", func(t *testing.T) {
+		content := []any{
+			map[string]any{
+				"type": "document",
+				"source": map[string]any{
+					"type": "content",
+					"content": []any{
+						map[string]any{"type": "text", "text": "nested doc line"},
+					},
+				},
+			},
+		}
+		var media []mediaAttachment
+		got := flattenContent(content, &media, nil)
+		if !strings.Contains(got, "nested doc line") {
+			t.Fatalf("document content source not flattened: %q", got)
+		}
+	})
+
+	t.Run("mapUpstreamStopReason maps max_tokens and refusal", func(t *testing.T) {
+		if got := mapUpstreamStopReason("max_tokens"); got != "max_tokens" {
+			t.Fatalf("max_tokens -> %q", got)
+		}
+		if got := mapUpstreamStopReason("refusal"); got != "refusal" {
+			t.Fatalf("refusal -> %q", got)
+		}
+		if got := mapUpstreamStopReason("end_turn"); got != "end_turn" {
+			t.Fatalf("end_turn -> %q", got)
+		}
+	})
 }
