@@ -119,11 +119,12 @@ jobs:
         if: success() && (steps.dedupe.outputs.skip == 'true' || (steps.scope.outputs.run_go == 'false' && steps.scope.outputs.run_shell == 'false' && steps.scope.outputs.run_python == 'false' && steps.scope.outputs.run_install == 'false'))
         run: echo "done=true" >> "$GITHUB_OUTPUT"
 
-  # On pull_request, start building ccmorph-core at t=0 in parallel with `plan` so
+  # On pull_request, build ccmorph-core as soon as `plan` clears the dedupe gate so
   # test-python and test-shell start in ~8-14s without waiting for Go test compilation.
   build-core-linux:
     name: build-core (ubuntu-24.04)
-    if: ${{ github.event_name == 'pull_request' }}
+    needs: plan
+    if: ${{ !cancelled() && github.event_name == 'pull_request' && needs.plan.outputs.skip != 'true' }}
     timeout-minutes: 15
     runs-on: ubuntu-24.04
     steps:
