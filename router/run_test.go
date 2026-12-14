@@ -188,6 +188,27 @@ func TestDispatchPassesClaudeFlagsTaskTagAndDeadline(t *testing.T) {
 	}
 }
 
+func TestDispatchUnboundedByDefault(t *testing.T) {
+	hookEnv(t, true)
+	t.Setenv("CCMORPH_DEADLINE", "")
+	c, err := LoadConfig()
+	if err != nil {
+		t.Fatalf("LoadConfig: %v", err)
+	}
+	if c.Timeout != 0 {
+		t.Fatalf("default Timeout = %v, want 0 (unbounded)", c.Timeout)
+	}
+	fakeWorker(t, `echo "deadline=${CCMORPH_DEADLINE:-unset}"`)
+	var out, errOut bytes.Buffer
+	code := Main([]string{"dispatch", "--kind", "code", "--tier", "small", "brief"}, strings.NewReader(""), &out, &errOut)
+	if code != 0 {
+		t.Fatalf("exit %d: %s", code, errOut.String())
+	}
+	if got := strings.TrimSpace(out.String()); got != "deadline=unset" {
+		t.Fatalf("unbounded dispatch invented a deadline: %q", got)
+	}
+}
+
 func TestDispatchTimeoutKillsTheWorkerAndNeverRetries(t *testing.T) {
 	hookEnv(t, true)
 	dir := t.TempDir()

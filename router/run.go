@@ -246,8 +246,11 @@ func Dispatch(ctx context.Context, r Request, cwd string) Outcome {
 	if r.NoDecider { // no decider call at all, the result check included: a caller that judges the outcome itself asks for this
 		c.Decider = nil
 	}
-	ctx, cancel := context.WithTimeout(ctx, time.Duration(c.Timeout*float64(time.Second)))
-	defer cancel()
+	if c.Timeout > 0 {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(ctx, time.Duration(c.Timeout*float64(time.Second)))
+		defer cancel()
+	}
 	deadline, _ := ctx.Deadline()
 	if cwd == "" {
 		cwd, _ = os.Getwd()
@@ -348,6 +351,9 @@ var errStopped = errors.New("stopped")
 // finish, so the ledger records the pick the aborted worker would have run.
 // Decide itself runs on past the deadline; its result is dropped.
 func decideBy(deadline time.Time, c Config, r Request) (Decision, error) {
+	if deadline.IsZero() {
+		return Decide(c, r)
+	}
 	ctx, cancel := context.WithDeadline(context.Background(), deadline)
 	defer cancel()
 	type result struct {
@@ -462,7 +468,11 @@ func runWorker(ctx context.Context, pick *Option, prompt, cwd, job string, deadl
 	if task == "" {
 		task = job
 	}
-	cmd.Env = append(os.Environ(), "CCMORPH_TASK="+task, WorkerEnv+"=1", fmt.Sprintf("CCMORPH_DEADLINE=%d", deadline.Unix()))
+	env := append(os.Environ(), "CCMORPH_TASK="+task, WorkerEnv+"=1")
+	if !deadline.IsZero() {
+		env = append(env, fmt.Sprintf("CCMORPH_DEADLINE=%d", deadline.Unix()))
+	}
+	cmd.Env = env
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
 	var out, errb strings.Builder
 	cmd.Stderr = &errb
