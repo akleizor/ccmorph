@@ -7,6 +7,12 @@
 
 ## Unreleased
 
+## v0.6.20 — 2026-12-14
+
+### Fixed
+
+- `agentproxy`: scope 429 quota cooldowns per `(profile, resolved upstream model)` so a multi-pool provider profile (such as `agy` mixing Gemini and Claude tiers) only cools down and falls back the model that returned HTTP 429, keeping other models on the same profile serving uninterrupted (#1484).
+
 ## v0.6.19 — 2026-12-14
 
 ### Fixed
