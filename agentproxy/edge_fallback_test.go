@@ -107,7 +107,7 @@ func TestEdgeSwitchedProfile429FallsBackToRouteAndRecoversAfterCooldown(t *testi
 	// Turn 4: after cooldown expires and agy recovers, a new turn resumes on agy.
 	agyStatus.Store(http.StatusOK)
 	rig.e.mu.Lock()
-	rig.e.backoff["agy"] = time.Now().Add(-time.Second)
+	rig.e.backoff[backoffKey{profile: "agy", model: "gemini-4-neon-medium"}] = time.Now().Add(-time.Second)
 	rig.e.mu.Unlock()
 	if code, _ := rig.post(t, "/v1/messages", "cse_fb", "", "gemini-4-neon", "turn 4"); code != http.StatusOK {
 		t.Fatalf("turn 4: got %d, want 200", code)
@@ -125,14 +125,15 @@ func TestEdgeFreshHandoffClearsQuotaBackoff(t *testing.T) {
 		Parent:        os.Getpid(),
 		ParentStarted: "start-1",
 	})
-	e.noteQuotaBackoff("agy", "60")
-	if !e.isBackedOff("agy", time.Now()) {
-		t.Fatal("expected agy to be backed off")
+	e.noteQuotaBackoff("agy", "claude-sonnet-5-5-high", "60")
+	e.noteQuotaBackoff("agy", "gemini-4-neon-medium", "60")
+	if !e.isBackedOff("agy", "claude-sonnet-5-5-high", time.Now()) || !e.isBackedOff("agy", "gemini-4-neon-medium", time.Now()) {
+		t.Fatal("expected agy models to be backed off")
 	}
 	write(t, filepath.Join(dir, "switch-agy.json"), handoff("http://127.0.0.1:51010", "new-key", "h1", os.Getpid(), "start-1"))
 	e.Take("agy")
-	if e.isBackedOff("agy", time.Now()) {
-		t.Fatal("fresh handoff must clear prior quota backoff")
+	if e.isBackedOff("agy", "claude-sonnet-5-5-high", time.Now()) || e.isBackedOff("agy", "gemini-4-neon-medium", time.Now()) {
+		t.Fatal("fresh handoff must clear all prior per-model quota backoffs for profile")
 	}
 }
 
@@ -232,7 +233,7 @@ func TestEdgeQuotaFallbackBlockedByRouteBudget(t *testing.T) {
 	}
 	rig.quiet(t, rig.route, "over-budget route should not be hit")
 	rig.quiet(t, rig.first, "over-budget fallback must never hit Anthropic")
-	if !rig.e.isBackedOff("agy", time.Now()) {
+	if !rig.e.isBackedOff("agy", "gemini-4-neon", time.Now()) {
 		t.Fatal("agy should still be backed off even when route fallback is budget-blocked")
 	}
 }
@@ -390,8 +391,8 @@ func TestEdgeMultiLevelFallbackCascadesAndRecoversInOrder(t *testing.T) {
 
 	// Single-turn double 429 cascade: after cooldown expires, both agy & codex return 429 on Turn 6 -> lands on route in one turn.
 	rig.e.mu.Lock()
-	rig.e.backoff["agy"] = time.Now().Add(-time.Second)
-	rig.e.backoff["codex"] = time.Now().Add(-time.Second)
+	rig.e.backoff[backoffKey{profile: "agy", model: "gemini-4-neon-medium"}] = time.Now().Add(-time.Second)
+	rig.e.backoff[backoffKey{profile: "codex", model: "gpt-5.6-sol"}] = time.Now().Add(-time.Second)
 	rig.e.mu.Unlock()
 	if code, _ := rig.post(t, "/v1/messages", "cse_m", "", "gemini-4-neon", "t6"); code != http.StatusOK {
 		t.Fatalf("t6 double cascade: got %d, want 200", code)
@@ -405,8 +406,8 @@ func TestEdgeMultiLevelFallbackCascadesAndRecoversInOrder(t *testing.T) {
 	agy.status.Store(http.StatusOK)
 	codex.status.Store(http.StatusOK)
 	rig.e.mu.Lock()
-	rig.e.backoff["agy"] = time.Now().Add(time.Minute)
-	rig.e.backoff["codex"] = time.Now().Add(-time.Second)
+	rig.e.backoff[backoffKey{profile: "agy", model: "gemini-4-neon-medium"}] = time.Now().Add(time.Minute)
+	rig.e.backoff[backoffKey{profile: "codex", model: "gpt-5.6-sol"}] = time.Now().Add(-time.Second)
 	rig.e.mu.Unlock()
 	if code, _ := rig.post(t, "/v1/messages", "cse_m", "", "gemini-4-neon", "t7"); code != http.StatusOK {
 		t.Fatalf("t7: got %d, want 200 via codex", code)
@@ -416,7 +417,7 @@ func TestEdgeMultiLevelFallbackCascadesAndRecoversInOrder(t *testing.T) {
 	}
 
 	rig.e.mu.Lock()
-	rig.e.backoff["agy"] = time.Now().Add(-time.Second)
+	rig.e.backoff[backoffKey{profile: "agy", model: "gemini-4-neon-medium"}] = time.Now().Add(-time.Second)
 	rig.e.mu.Unlock()
 	if code, _ := rig.post(t, "/v1/messages", "cse_m", "", "gemini-4-neon", "t8"); code != http.StatusOK {
 		t.Fatalf("t8: got %d, want 200 via agy", code)
@@ -472,4 +473,99 @@ func TestEdgeMultiLevelFallbackSkipsOverBudgetIntermediate(t *testing.T) {
 	}
 	rig.expect(t, rig.route, "fallback landed on under-budget route")
 	rig.quiet(t, rig.first, "must never hit Anthropic")
+}
+
+func TestEdgePerModelQuotaCooldownIsolatesModelsOnSameProfile(t *testing.T) {
+	var sonnet429 atomic.Bool
+	sonnet429.Store(true)
+	var sonnetHits, neonHits, haikuHits atomic.Int32
+
+	agySrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var body map[string]any
+		_ = json.NewDecoder(r.Body).Decode(&body)
+		m, _ := body["model"].(string)
+		switch m {
+		case "claude-sonnet-5-5-high":
+			sonnetHits.Add(1)
+			if sonnet429.Load() {
+				w.Header().Set("Retry-After", "120")
+				w.WriteHeader(http.StatusTooManyRequests)
+				w.Write([]byte(`{"type":"error","error":{"type":"rate_limit_error","message":"claude pool exhausted"}}`))
+				return
+			}
+		case "gemini-4-neon-medium":
+			neonHits.Add(1)
+		case "gemini-4-hydrogen-low":
+			haikuHits.Add(1)
+		default:
+			t.Errorf("unexpected model sent to agy: %q", m)
+		}
+		w.WriteHeader(http.StatusOK)
+		w.Write([]byte(`{"id":"msg_agy","type":"message","content":[]}`))
+	}))
+	t.Cleanup(agySrv.Close)
+
+	rig := newEdgeRig(t, func(e *Edge, _ *edgeRig) {
+		e.mu.Lock()
+		e.handoff["agy"] = endpoint{
+			upstream: agySrv.URL,
+			key:      "agy-key",
+			tiers: map[string]string{
+				"opus":   "gemini-4-neon-medium",
+				"sonnet": "claude-sonnet-5-5-high",
+				"haiku":  "gemini-4-hydrogen-low",
+			},
+		}
+		e.mu.Unlock()
+	})
+	rig.word(t, "agy")
+
+	// Turn 1: sonnet hits agy -> 429 -> replays on base route and backs off ONLY (agy, claude-sonnet-5-5-high).
+	if code, _ := rig.post(t, "/v1/messages", "cse_pm1", "", "claude-sonnet-5-5", "sonnet 1"); code != http.StatusOK {
+		t.Fatalf("turn 1 sonnet: got %d, want 200 via fallback", code)
+	}
+	if sonnetHits.Load() != 1 {
+		t.Fatalf("sonnetHits = %d, want 1", sonnetHits.Load())
+	}
+	rig.expect(t, rig.route, "turn 1 sonnet fell back to route")
+
+	// Turn 2: another sonnet turn during cooldown skips agy straight to route.
+	if code, _ := rig.post(t, "/v1/messages", "cse_pm2", "", "claude-sonnet-5-5", "sonnet 2"); code != http.StatusOK {
+		t.Fatalf("turn 2 sonnet: got %d, want 200 via route", code)
+	}
+	if sonnetHits.Load() != 1 {
+		t.Fatalf("sonnet during cooldown must not hit agy (hits=%d)", sonnetHits.Load())
+	}
+	rig.expect(t, rig.route, "turn 2 sonnet skipped backed-off agy")
+
+	// Turn 3: opus (gemini-4-neon-medium) on the SAME agy profile is NOT backed off -> stays on agy!
+	if code, _ := rig.post(t, "/v1/messages", "cse_pm3", "", "claude-opus-5-5", "opus 1"); code != http.StatusOK {
+		t.Fatalf("turn 3 opus: got %d, want 200 via agy", code)
+	}
+	if neonHits.Load() != 1 {
+		t.Fatalf("opus (neon) should stay on agy while sonnet is backed off (neonHits=%d)", neonHits.Load())
+	}
+	rig.quiet(t, rig.route, "opus must not spill over to route")
+
+	// Turn 4: haiku (gemini-4-hydrogen-low) on the SAME agy profile is also NOT backed off -> stays on agy!
+	if code, _ := rig.post(t, "/v1/messages", "cse_pm4", "", "claude-haiku-5-5", "haiku 1"); code != http.StatusOK {
+		t.Fatalf("turn 4 haiku: got %d, want 200 via agy", code)
+	}
+	if haikuHits.Load() != 1 {
+		t.Fatalf("haiku (hydrogen) should stay on agy while sonnet is backed off (haikuHits=%d)", haikuHits.Load())
+	}
+	rig.quiet(t, rig.route, "haiku must not spill over to route")
+
+	// Turn 5: once sonnet's cooldown expires and agy recovers, sonnet resumes on agy.
+	sonnet429.Store(false)
+	rig.e.mu.Lock()
+	rig.e.backoff[backoffKey{profile: "agy", model: "claude-sonnet-5-5-high"}] = time.Now().Add(-time.Second)
+	rig.e.mu.Unlock()
+	if code, _ := rig.post(t, "/v1/messages", "cse_pm5", "", "claude-sonnet-5-5", "sonnet 3"); code != http.StatusOK {
+		t.Fatalf("turn 5 sonnet recovery: got %d, want 200 via agy", code)
+	}
+	if sonnetHits.Load() != 2 {
+		t.Fatalf("sonnet after cooldown should resume agy (hits=%d)", sonnetHits.Load())
+	}
+	rig.quiet(t, rig.route, "route untouched after sonnet recovers")
 }
