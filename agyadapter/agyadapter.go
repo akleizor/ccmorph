@@ -1039,6 +1039,7 @@ func classifyAgyError(err error) (int, string) {
 		strings.Contains(low, "is not offered for") ||
 		strings.Contains(low, "has no \"") ||
 		strings.Contains(low, "prompt is too long") ||
+		strings.Contains(low, "exceed agy limit") ||
 		strings.Contains(low, "context length"):
 		return http.StatusBadRequest, "invalid_request_error"
 	case strings.Contains(low, "unavailable") ||

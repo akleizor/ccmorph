@@ -122,6 +122,8 @@ type acpSession struct {
 	turnToolNames    map[int][]string
 	seedPrefixLen    int
 	seedIncludesLast bool
+	seedFooter       bool
+	seedDigest       string
 	lastTotalTokens  int
 	updatedAt        int64
 }
@@ -149,6 +151,8 @@ func (s *acpSession) clone() *acpSession {
 		turnToolNames:    cloneTurnToolNames(s.turnToolNames),
 		seedPrefixLen:    s.seedPrefixLen,
 		seedIncludesLast: s.seedIncludesLast,
+		seedFooter:       s.seedFooter,
+		seedDigest:       s.seedDigest,
 		lastTotalTokens:  s.lastTotalTokens,
 		updatedAt:        s.updatedAt,
 	}
@@ -247,6 +251,8 @@ type persistedSessionRecord struct {
 	TurnToolNames    map[int][]string  `json:"turn_tool_names,omitempty"`
 	SeedPrefixLen    int               `json:"seed_prefix_len,omitempty"`
 	SeedIncludesLast bool              `json:"seed_includes_last,omitempty"`
+	SeedFooter       bool              `json:"seed_footer,omitempty"`
+	SeedDigest       string            `json:"seed_digest,omitempty"`
 	SeedVersion      int               `json:"seed_version,omitempty"`
 	LastTotalTokens  int               `json:"last_total_tokens,omitempty"`
 	UpdatedAt        int64             `json:"updated_at"`
@@ -268,6 +274,8 @@ func encodeSessionRecord(s *acpSession) persistedSessionRecord {
 		TurnToolNames:    s.turnToolNames,
 		SeedPrefixLen:    s.seedPrefixLen,
 		SeedIncludesLast: s.seedIncludesLast,
+		SeedFooter:       s.seedFooter,
+		SeedDigest:       s.seedDigest,
 		SeedVersion:      seedVer,
 		LastTotalTokens:  s.lastTotalTokens,
 		UpdatedAt:        s.updatedAt,
@@ -301,10 +309,10 @@ func decodeSessionRecord(rec persistedSessionRecord) (*acpSession, bool) {
 	if rec.SeedPrefixLen < 0 || rec.SeedPrefixLen >= len(rec.MsgHashes) {
 		return nil, false
 	}
-	if rec.SeedPrefixLen > 0 && rec.SeedVersion != acpSeedFormatVersion {
+	if rec.SeedPrefixLen > 0 && (rec.SeedVersion != acpSeedFormatVersion || rec.SeedDigest == "") {
 		return nil, false
 	}
-	if rec.SeedPrefixLen == 0 && rec.SeedIncludesLast {
+	if rec.SeedPrefixLen == 0 && (rec.SeedIncludesLast || rec.SeedFooter || rec.SeedDigest != "") {
 		return nil, false
 	}
 	// Drop legacy tool-bearing records that lack tool_tag at the load boundary:
@@ -350,6 +358,8 @@ func decodeSessionRecord(rec persistedSessionRecord) (*acpSession, bool) {
 		turnToolNames:    cloneTurnToolNames(rec.TurnToolNames),
 		seedPrefixLen:    rec.SeedPrefixLen,
 		seedIncludesLast: rec.SeedIncludesLast,
+		seedFooter:       rec.SeedFooter,
+		seedDigest:       rec.SeedDigest,
 		lastTotalTokens:  rec.LastTotalTokens,
 		updatedAt:        rec.UpdatedAt,
 	}, true

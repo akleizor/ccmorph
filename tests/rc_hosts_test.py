@@ -1414,10 +1414,10 @@ def test_permission_and_tier_changes_restart_the_hosts_that_carry_them(
 
     shared, one, two = (True, str(m.EDGES.parent)), (False, str(a)), (False, str(b))
     assert [s[1] for s in starts[:3]] == [shared[1], one[1], two[1]]   # the edge, then the folders
-    assert stops == ([shared] if edge else []) + ([one, two] if folders else [])
+    assert stops == ([one, two] if folders else []) + ([shared] if edge else [])
     reloaded = f"# reloaded\nroute=gateway\n{after}\n{a}\n{b}\n"
     restarted = starts[3:]
-    assert [s[1] for s in restarted] == [h[1] for h in stops]
+    assert [s[1] for s in restarted] == ([shared[1]] if edge else []) + ([one[1], two[1]] if folders else [])
     for is_edge, _, permission, tiers in restarted:
         assert permission == (None if is_edge else m.permission_mode(reloaded))
         assert tiers == m.tier_map(reloaded)
@@ -8371,28 +8371,35 @@ def test_hosts_behind_ready_edge_start_in_parallel_in_one_tick(tmp_path, monkeyp
 
 
 def test_stop_hosts_signals_all_hosts_in_parallel(tmp_path, monkeypatch):
-    """stop_hosts sends SIGINT to every live host together and shares one grace
-    window rather than waiting sequentially per host."""
+    """stop_hosts sends SIGINT to every live host together (recording per-child
+    receipt timestamps rather than asserting a flaky wall-clock budget)."""
     import subprocess
     import sys
-    import time as pytime
 
     m = load()
     monkeypatch.setattr(m, "LOGS", tmp_path)
     monkeypatch.setattr(m, "GRACE_INTERRUPT", 5)
     monkeypatch.setattr(m, "GRACE_TERM", 2)
-    # Child traps SIGINT, sleeps 0.25s (simulating deregister), then exits 0.
+    # Each child traps SIGINT, records the exact receipt timestamp to a file,
+    # sleeps 0.3s (simulating deregistration), then exits 0.
     script = (
-        "import signal, sys, time; "
-        "signal.signal(signal.SIGINT, lambda *_: (time.sleep(0.25), sys.exit(0))); "
-        "print('ready', flush=True); "
-        "time.sleep(30)"
+        "import pathlib, signal, sys, time\n"
+        "out = pathlib.Path(sys.argv[1])\n"
+        "def on_int(*_):\n"
+        "    out.write_text(f'{time.monotonic():.6f}')\n"
+        "    time.sleep(0.3)\n"
+        "    sys.exit(0)\n"
+        "signal.signal(signal.SIGINT, on_int)\n"
+        "print('ready', flush=True)\n"
+        "time.sleep(30)\n"
     )
-    hs = []
+    hs, stamps = [], []
     for i in range(4):
+        stamp = tmp_path / f"sig-{i}.ts"
+        stamps.append(stamp)
         h = m.Host(str(tmp_path / f"h{i}"), "profile")
         h.proc = subprocess.Popen(
-            [sys.executable, "-c", script],
+            [sys.executable, "-c", script, str(stamp)],
             stdout=subprocess.PIPE,
             stderr=subprocess.DEVNULL,
             start_new_session=True,
@@ -8400,9 +8407,52 @@ def test_stop_hosts_signals_all_hosts_in_parallel(tmp_path, monkeypatch):
         assert h.proc.stdout.readline() == b"ready\n"
         hs.append(h)
 
-    t0 = pytime.monotonic()
     m.stop_hosts(hs)
-    elapsed = pytime.monotonic() - t0
     assert all(h.proc is None for h in hs)
-    # Sequential would take >= 4 * 0.25s = 1.0s; parallel completes in ~0.25-0.45s.
-    assert elapsed < 0.8, f"stop_hosts took {elapsed:.2f}s; expected parallel shutdown"
+    ts = [float(p.read_text()) for p in stamps]
+    # Sequential stop would separate SIGINT receipts by >= 3 * 0.3s = 0.9s.
+    # Parallel stop delivers all SIGINTs before the first child finishes its 0.3s sleep.
+    assert max(ts) - min(ts) < 0.25, f"SIGINT spread {max(ts) - min(ts):.3f}s; expected parallel delivery"
+
+
+def test_stop_hosts_stops_folders_before_edges(tmp_path):
+    """Folder hosts stop before shared edges so deregistration still has a live
+    edge when needed."""
+    m = load()
+    order = []
+    e = m.Host(str(tmp_path / "edge"), "gw")
+    e.edge = True
+    f1 = m.Host(str(tmp_path / "f1"), "gw")
+    f2 = m.Host(str(tmp_path / "f2"), "gw")
+    for label, h in (("edge", e), ("f1", f1), ("f2", f2)):
+        h.stop = lambda lbl=label: order.append(lbl)
+    m.stop_hosts([e, f1, f2])
+    assert order == ["f1", "f2", "edge"]
+
+
+def test_waiting_for_edge_fast_poll_reverts_to_tick_after_boot_window(tmp_path, monkeypatch):
+    """An edge that stays unready must not spin the supervisor at 10 Hz forever:
+    fast-poll runs only during the bounded boot window, then reverts to TICK."""
+    m = load()
+    folder = tmp_path / "f0"
+    folder.mkdir()
+    cfg = tmp_path / "rc-hosts"
+    cfg.write_text(f"route=gateway\n{folder}\n")
+    monkeypatch.setattr(m, "cycle", lambda *args: False)
+    now = [1000.0]
+    sleeps = []
+
+    def start(self):
+        self.proc, self.started = FakeProc(), now[0]
+
+    def sleep(dt):
+        sleeps.append(dt)
+        if len(sleeps) == 1:
+            now[0] += 20.0  # advance past the 15s edge boot window
+        elif len(sleeps) >= 2:
+            raise SystemExit
+
+    run_main(m, monkeypatch, tmp_path, cfg, start, sleep,
+             edge_ready=lambda route: False, clock=now)
+    assert sleeps[0] == 0.1
+    assert sleeps[1] == m.TICK

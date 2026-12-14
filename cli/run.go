@@ -1893,6 +1893,9 @@ func (l *launcher) routeHold(root, name string) (string, bool) {
 	}
 	defer pr.Close()
 	cmd := exec.Command(filepath.Join(l.libexec, "ccmorph-core"), "util", "route-hold", users)
+	if hp := util.BridgeHoldersPath(l.providerTD); hp != "" {
+		cmd.Env = append(os.Environ(), "CCMORPH_BRIDGE_HOLDERS="+hp)
+	}
 	// The holder outlives this process by design, so it keeps none of the
 	// caller's streams: a caller capturing _route_env's output (Remote Control,
 	// probe) reads until every writer is gone, and an inherited stderr would

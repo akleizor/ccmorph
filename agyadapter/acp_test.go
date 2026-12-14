@@ -17,6 +17,7 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"testing"
 	"time"
 
@@ -3518,12 +3519,24 @@ done
 `)
 	sNoAppend := &Server{Agy: noAppendAgy, WorkDir: t.TempDir()}
 	t.Cleanup(sNoAppend.Close)
+	// Single-turn overflow on a no-append worker returns a distinct 400 error
+	// (compaction cannot shrink a single turn).
 	rec3 := httptest.NewRecorder()
 	sNoAppend.Handler().ServeHTTP(rec3, httptest.NewRequest(http.MethodPost, "/v1/messages", bytes.NewReader(raw1)))
 	if rec3.Code != http.StatusBadRequest ||
 		!strings.Contains(rec3.Body.String(), `"invalid_request_error"`) ||
-		!strings.Contains(rec3.Body.String(), "prompt is too long") {
-		t.Fatalf("expected 400 invalid_request_error prompt is too long, got status=%d body=%s", rec3.Code, rec3.Body.String())
+		!strings.Contains(rec3.Body.String(), "exceed agy limit") {
+		t.Fatalf("expected 400 invalid_request_error exceed agy limit for single oversized turn, got status=%d body=%s", rec3.Code, rec3.Body.String())
+	}
+	// Multi-turn history overflow on a no-append worker returns Anthropic-shaped
+	// "prompt is too long: X tokens > Y maximum" so clients can size compaction.
+	rec4 := httptest.NewRecorder()
+	sNoAppend.Handler().ServeHTTP(rec4, httptest.NewRequest(http.MethodPost, "/v1/messages", bytes.NewReader(raw2)))
+	if rec4.Code != http.StatusBadRequest ||
+		!strings.Contains(rec4.Body.String(), `"invalid_request_error"`) ||
+		!strings.Contains(rec4.Body.String(), "prompt is too long:") ||
+		!strings.Contains(rec4.Body.String(), "maximum") {
+		t.Fatalf("expected 400 Anthropic-shaped prompt is too long for multi-turn overflow, got status=%d body=%s", rec4.Code, rec4.Body.String())
 	}
 }
 
@@ -3746,7 +3759,11 @@ func TestServeSelfRetiresWhenBridgeHandleSuperseded(t *testing.T) {
 		t.Fatal(err)
 	}
 	stateFile := filepath.Join(root, ".agy.bridge")
-	if err := os.WriteFile(stateFile, []byte("123 4100 k "+ownTmp), 0o600); err != nil {
+	// Start with a FOREIGN bridge in stateFile (simulating slow boot before
+	// AcquireBridge records ownTmp): Serve must NEVER self-retire before seeing
+	// its own tmp recorded at least once.
+	foreignTmp := filepath.Join(root, "ccmorph-bridge-prev")
+	if err := os.WriteFile(stateFile, []byte("99 4099 k0 "+foreignTmp), 0o600); err != nil {
 		t.Fatal(err)
 	}
 	agy := fakeAgy(t, `exit 0`)
@@ -3756,28 +3773,174 @@ func TestServeSelfRetiresWhenBridgeHandleSuperseded(t *testing.T) {
 		done <- Serve([]string{"--port", "0", "--tmp", ownTmp, "--agy", agy, "--bridge-state", stateFile})
 	}()
 
-	// Must stay running while stateFile still names ownTmp.
 	select {
 	case code := <-done:
-		t.Fatalf("Serve exited prematurely while still active: code=%d", code)
-	case <-time.After(100 * time.Millisecond):
+		t.Fatalf("Serve self-retired before its own tmp was ever recorded: code=%d", code)
+	case <-time.After(140 * time.Millisecond):
 	}
 
-	// Overwrite stateFile with a newer bridge's TMPDIR -> old Serve must self-retire
-	// cleanly and remove its own scratch dir even with no SIGTERM or RetireRoute.
+	// Now AcquireBridge records ownTmp AND a session holds <ownTmp>/.holders.
+	if err := os.WriteFile(stateFile, []byte("123 4100 k "+ownTmp), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	holderFile, err := os.OpenFile(util.BridgeHoldersPath(ownTmp), os.O_CREATE|os.O_RDWR, 0o600)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := syscall.Flock(int(holderFile.Fd()), syscall.LOCK_SH); err != nil {
+		holderFile.Close()
+		t.Fatal(err)
+	}
+	defer holderFile.Close()
+	time.Sleep(50 * time.Millisecond) // let watcher observe ownTmp
+
+	// Overwrite stateFile with a newer bridge's TMPDIR while holderFile is still
+	// held: an idle held session must stay alive well past supersededIdleGrace!
 	newTmp := filepath.Join(root, "ccmorph-bridge-new")
 	if err := os.WriteFile(stateFile, []byte("456 4200 k2 "+newTmp), 0o600); err != nil {
 		t.Fatal(err)
 	}
 	select {
 	case code := <-done:
+		t.Fatalf("superseded Serve exited while per-bridge .holders lock was held: code=%d", code)
+	case <-time.After(160 * time.Millisecond):
+	}
+
+	// Once the last holder releases .holders (or crashes), Serve self-retires
+	// cleanly and removes its own scratch dir.
+	holderFile.Close()
+	select {
+	case code := <-done:
 		if code != 0 {
 			t.Fatalf("superseded Serve exited with code %d, want 0", code)
 		}
 	case <-time.After(5 * time.Second):
-		t.Fatal("superseded Serve did not self-retire after idle grace")
+		t.Fatal("superseded Serve did not self-retire after holder released lock")
 	}
 	if _, err := os.Stat(ownTmp); !os.IsNotExist(err) {
 		t.Fatalf("superseded Serve must remove its own scratch dir %s: err=%v", ownTmp, err)
+	}
+}
+
+func TestACPOversizedToolFooterAndSeedDigestMismatch(t *testing.T) {
+	origLimit := acpMaxPromptBytes
+	acpMaxPromptBytes = 180
+	t.Cleanup(func() { acpMaxPromptBytes = origLimit })
+
+	logPath := filepath.Join(t.TempDir(), "rpc.log")
+	storePath := filepath.Join(t.TempDir(), "sessions.json")
+	agy := fakeAgy(t, fmt.Sprintf(`
+n=0
+while IFS= read -r line; do
+  printf '%%s\n' "$line" >> %q
+  id=$(printf '%%s' "$line" | sed -n 's/.*"id":\([0-9]*\).*/\1/p')
+  case "$line" in
+    *'"method":"initialize"'*)
+      printf '{"jsonrpc":"2.0","id":%%s,"result":{"protocolVersion":1,"agentCapabilities":{"sessionCapabilities":{"close":{},"resume":{},"fork":{}},"_meta":{"antigravity":{"systemPrompt":{"append":true}}}}}}\n' "$id"
+      ;;
+    *'"method":"session/new"'*)
+      n=$((n+1))
+      printf '{"jsonrpc":"2.0","id":%%s,"result":{"sessionId":"s-%%d"}}\n' "$id" "$n"
+      ;;
+    *'"method":"session/resume"'*)
+      printf '{"jsonrpc":"2.0","id":%%s,"result":{}}\n' "$id"
+      ;;
+    *'"method":"session/set_model"'*|*'"method":"session/set_config_option"'*)
+      printf '{"jsonrpc":"2.0","id":%%s,"result":{}}\n' "$id"
+      ;;
+    *'"method":"session/prompt"'*)
+      sid=$(printf '%%s' "$line" | sed -n 's/.*"sessionId":"\([^"]*\)".*/\1/p')
+      printf '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"%%s","update":{"sessionUpdate":"agent_message_chunk","messageId":"m-%%s-%%d","content":{"type":"text","text":"done"}}}}\n' "$sid" "$sid" "$n"
+      printf '{"jsonrpc":"2.0","id":%%s,"result":{"stopReason":"end_turn","usage":{"inputTokens":500,"outputTokens":4}}}\n' "$id"
+      ;;
+  esac
+done
+`, logPath))
+
+	s := &Server{Agy: agy, WorkDir: t.TempDir(), SessionStorePath: storePath}
+	t.Cleanup(s.Close)
+
+	// Large tool schema forces toolFooter itself > acpMaxPromptBytes (180 B).
+	// Must succeed by moving toolFooter into systemPrompt.append instead of 400 loop.
+	tools := []map[string]any{{
+		"name":        "BigMCPTool",
+		"description": strings.Repeat("detailed tool instructions ", 12),
+		"input_schema": map[string]any{
+			"type":       "object",
+			"properties": map[string]any{"arg": map[string]any{"type": "string"}},
+		},
+	}}
+	req1, _ := json.Marshal(map[string]any{
+		"model":    "gemini-4-neon-medium",
+		"tools":    tools,
+		"messages": []map[string]any{{"role": "user", "content": "hi"}},
+	})
+	rec1 := httptest.NewRecorder()
+	s.Handler().ServeHTTP(rec1, httptest.NewRequest(http.MethodPost, "/v1/messages", bytes.NewReader(req1)))
+	if rec1.Code != http.StatusOK {
+		t.Fatalf("oversized toolFooter fresh turn failed: status=%d body=%s", rec1.Code, rec1.Body.String())
+	}
+
+	// Follow-up continue must also stay under acpMaxPromptBytes (not re-appending footer).
+	req2, _ := json.Marshal(map[string]any{
+		"model": "gemini-4-neon-medium",
+		"tools": tools,
+		"messages": []map[string]any{
+			{"role": "user", "content": "hi"},
+			{"role": "assistant", "content": "done"},
+			{"role": "user", "content": "next"},
+		},
+	})
+	rec2 := httptest.NewRecorder()
+	s.Handler().ServeHTTP(rec2, httptest.NewRequest(http.MethodPost, "/v1/messages", bytes.NewReader(req2)))
+	if rec2.Code != http.StatusOK {
+		t.Fatalf("oversized toolFooter continue turn failed: status=%d body=%s", rec2.Code, rec2.Body.String())
+	}
+
+	// Tamper with seed_digest on disk to simulate a renderer change: a fresh
+	// Server loading the store must NOT resume with drifted systemPrompt.append;
+	// it must cleanly start fresh.
+	rawStore, err := os.ReadFile(storePath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var recs []persistedSessionRecord
+	if err := json.Unmarshal(rawStore, &recs); err != nil || len(recs) == 0 {
+		t.Fatalf("unexpected store: %s (%v)", rawStore, err)
+	}
+	if !recs[0].SeedFooter || recs[0].SeedDigest == "" {
+		t.Fatalf("expected seed_footer=true and non-empty seed_digest, got %+v", recs[0])
+	}
+	recs[0].SeedDigest = strings.Repeat("0", 64)
+	patched, _ := json.Marshal(recs)
+	if err := os.WriteFile(storePath, patched, 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	s2 := &Server{Agy: agy, WorkDir: t.TempDir(), SessionStorePath: storePath}
+	t.Cleanup(s2.Close)
+	req3, _ := json.Marshal(map[string]any{
+		"model": "gemini-4-neon-medium",
+		"tools": tools,
+		"messages": []map[string]any{
+			{"role": "user", "content": "hi"},
+			{"role": "assistant", "content": "done"},
+			{"role": "user", "content": "next"},
+			{"role": "assistant", "content": "done"},
+			{"role": "user", "content": "after restart"},
+		},
+	})
+	rec3 := httptest.NewRecorder()
+	s2.Handler().ServeHTTP(rec3, httptest.NewRequest(http.MethodPost, "/v1/messages", bytes.NewReader(req3)))
+	if rec3.Code != http.StatusOK {
+		t.Fatalf("seed_digest mismatch fallback failed: status=%d body=%s", rec3.Code, rec3.Body.String())
+	}
+
+	logRaw, _ := os.ReadFile(logPath)
+	if strings.Contains(string(logRaw), `"method":"session/resume"`) {
+		t.Fatalf("mismatched seed_digest must fall back to fresh, never resume:\n%s", logRaw)
+	}
+	if strings.Count(string(logRaw), `"method":"session/new"`) != 2 {
+		t.Fatalf("expected 2 session/new calls (initial + digest-mismatch fresh), got:\n%s", logRaw)
 	}
 }
