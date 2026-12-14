@@ -2,6 +2,9 @@ package agyadapter
 
 import (
 	"bytes"
+	"compress/flate"
+	"compress/gzip"
+	"compress/zlib"
 	"context"
 	"encoding/json"
 	"errors"
@@ -2347,7 +2350,7 @@ func TestACPLookupSinkStrictSessionIsolation(t *testing.T) {
 	c := &acpClient{
 		sinks: make(map[string]*acpStreamSink),
 	}
-	active := newACPStreamSink(nil, nil, nil, nil)
+	active := newACPStreamSink(nil, nil, nil, nil, nil)
 	c.sinks["sid-active"] = active
 
 	// A notification tagged with a different sessionId must never fall back to
@@ -2845,5 +2848,324 @@ done`
 	}
 	if rec.Body.Len() < 4718592 {
 		t.Fatalf("large line body len = %d, want >= 4718592", rec.Body.Len())
+	}
+}
+
+func TestRCGzipAndDeflateRequestBodies(t *testing.T) {
+	agy, _, _ := fullCapACPAgy(t, "")
+	s := &Server{Agy: agy, WorkDir: t.TempDir()}
+	t.Cleanup(s.Close)
+
+	plain := []byte(`{"model":"claude-opus-5-5","messages":[{"role":"user","content":"compressed hello"}]}`)
+
+	var gzBuf bytes.Buffer
+	gw := gzip.NewWriter(&gzBuf)
+	_, _ = gw.Write(plain)
+	_ = gw.Close()
+
+	var zlBuf bytes.Buffer
+	zw := zlib.NewWriter(&zlBuf)
+	_, _ = zw.Write(plain)
+	_ = zw.Close()
+
+	var rawBuf bytes.Buffer
+	fw, _ := flate.NewWriter(&rawBuf, flate.DefaultCompression)
+	_, _ = fw.Write(plain)
+	_ = fw.Close()
+
+	for _, tc := range []struct {
+		name string
+		enc  string
+		body []byte
+	}{
+		{"gzip", "gzip", gzBuf.Bytes()},
+		{"x-gzip", "x-gzip", gzBuf.Bytes()},
+		{"deflate-zlib", "deflate", zlBuf.Bytes()},
+		{"deflate-raw", "deflate", rawBuf.Bytes()},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			for _, ep := range []string{"/v1/messages", "/v1/messages/count_tokens"} {
+				req := httptest.NewRequest(http.MethodPost, ep, bytes.NewReader(tc.body))
+				req.Header.Set("Content-Encoding", tc.enc)
+				rec := httptest.NewRecorder()
+				s.Handler().ServeHTTP(rec, req)
+				if rec.Code != http.StatusOK {
+					t.Fatalf("%s %s status=%d: %s", tc.name, ep, rec.Code, rec.Body.String())
+				}
+			}
+		})
+	}
+
+	// Unsupported encoding returns 415.
+	reqBad := httptest.NewRequest(http.MethodPost, "/v1/messages", bytes.NewReader(plain))
+	reqBad.Header.Set("Content-Encoding", "br")
+	recBad := httptest.NewRecorder()
+	s.Handler().ServeHTTP(recBad, reqBad)
+	if recBad.Code != http.StatusUnsupportedMediaType {
+		t.Fatalf("br encoding status=%d, want 415", recBad.Code)
+	}
+}
+
+func TestACPPreWriteCancelAndDeadlineRacePreserveSharedClient(t *testing.T) {
+	agy, _, startsPath := fullCapACPAgy(t, "")
+	s := &Server{Agy: agy, WorkDir: t.TempDir()}
+	t.Cleanup(s.Close)
+
+	c, _, err := s.pool.acquire(context.Background(), agy, s.WorkDir, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. Pre-write cancellation while waiting for writeMu must NOT mark client
+	// dead or kill the shared subprocess.
+	c.writeMu.Lock()
+	ctxB, cancelB := context.WithCancel(context.Background())
+	errCh := make(chan error, 1)
+	go func() {
+		_, rerr := c.roundTrip(ctxB, "session/new", map[string]any{"cwd": ".", "mcpServers": []any{}}, "", nil)
+		errCh <- rerr
+	}()
+	time.Sleep(20 * time.Millisecond)
+	cancelB()
+	c.writeMu.Unlock()
+
+	if rerr := <-errCh; !errors.Is(rerr, context.Canceled) {
+		t.Fatalf("pre-write cancel err = %v, want context.Canceled", rerr)
+	}
+	if !c.alive() {
+		t.Fatal("pre-write ctx cancellation wrongly marked healthy client dead")
+	}
+
+	// 2. Rapid cancel-after-write cycles must never leave a stale SetWriteDeadline
+	// poisoning the next healthy write.
+	for i := 0; i < 40; i++ {
+		ctxLoop, cancelLoop := context.WithCancel(context.Background())
+		_ = c.send(ctxLoop, map[string]any{"jsonrpc": "2.0", "method": "noop"})
+		cancelLoop()
+	}
+	s.pool.release(c)
+
+	rec := httptest.NewRecorder()
+	s.Handler().ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/v1/messages",
+		strings.NewReader(`{"model":"claude-opus-5-5","messages":[{"role":"user","content":"still alive"}]}`)))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("healthy turn after cancel storm failed: %d %s", rec.Code, rec.Body.String())
+	}
+	startsRaw, _ := os.ReadFile(startsPath)
+	if n := len(strings.Split(strings.TrimSpace(string(startsRaw)), "\n")); n != 1 {
+		t.Fatalf("agy starts = %d, want 1 (shared client must stay alive)", n)
+	}
+}
+
+func TestACPDynamicEffortClampingAndCaching(t *testing.T) {
+	dir := t.TempDir()
+	logPath := filepath.Join(dir, "acp.jsonl")
+	t.Setenv("EFF_LOG", logPath)
+	script := `sess_n=0
+while IFS= read -r line; do
+  printf '%s\n' "$line" >> "$EFF_LOG"
+  id=$(printf '%s\n' "$line" | sed -n 's/.*"id":\([0-9][0-9]*\).*/\1/p')
+  case "$line" in
+    *'"method":"initialize"'*)
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"protocolVersion":1,"agentCapabilities":{"sessionCapabilities":{"close":{}}}}}\n' "$id"
+      ;;
+    *'"method":"session/new"'*)
+      sess_n=$((sess_n + 1))
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"sessionId":"sid-%s"}}\n' "$id" "$sess_n"
+      ;;
+    *'"method":"session/set_model"'*|*'"method":"session/close"'*)
+      printf '{"jsonrpc":"2.0","id":%s,"result":{}}\n' "$id"
+      ;;
+    *'"method":"session/set_config_option"'*)
+      case "$line" in
+        *'"value":"max"'*)
+          printf '{"jsonrpc":"2.0","id":%s,"error":{"code":-32602,"message":"Thinking level \\"max\\" is not offered for model \\"Claude Opus 5.5\\""}}\n' "$id"
+          ;;
+        *'"value":"xhigh"'*)
+          printf '{"jsonrpc":"2.0","id":%s,"error":{"code":-32602,"message":"Thinking level \\"xhigh\\" is not offered for model \\"Claude Opus 5.5\\""}}\n' "$id"
+          ;;
+        *)
+          printf '{"jsonrpc":"2.0","id":%s,"result":{}}\n' "$id"
+          ;;
+      esac
+      ;;
+    *'"method":"session/prompt"'*)
+      sid=$(printf '%s\n' "$line" | sed -n 's/.*"sessionId":"\([^"]*\)".*/\1/p')
+      printf '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"%s","update":{"sessionUpdate":"agent_message_chunk","messageId":"m-1","content":{"type":"text","text":"clamped-ok"}}}}\n' "$sid"
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"stopReason":"end_turn","usage":{"inputTokens":5,"outputTokens":2}}}\n' "$id"
+      ;;
+  esac
+done`
+	s := &Server{Agy: fakeAgy(t, script), WorkDir: t.TempDir()}
+	t.Cleanup(s.Close)
+
+	// Turn 1: /effort max on claude-opus-5-5 clamps max -> xhigh -> high cleanly.
+	rec1 := httptest.NewRecorder()
+	s.Handler().ServeHTTP(rec1, httptest.NewRequest(http.MethodPost, "/v1/messages",
+		strings.NewReader(`{"model":"claude-opus-5-5","output_config":{"effort":"max"},"messages":[{"role":"user","content":"U1"}]}`)))
+	if rec1.Code != http.StatusOK || !strings.Contains(rec1.Body.String(), "clamped-ok") {
+		t.Fatalf("turn 1 clamped effort failed: %d %s", rec1.Code, rec1.Body.String())
+	}
+
+	// Turn 2 (new session): cached clamp sends "high" immediately with zero extra max/xhigh rejections.
+	rec2 := httptest.NewRecorder()
+	s.Handler().ServeHTTP(rec2, httptest.NewRequest(http.MethodPost, "/v1/messages",
+		strings.NewReader(`{"model":"claude-opus-5-5","output_config":{"effort":"max"},"messages":[{"role":"user","content":"U2"}]}`)))
+	if rec2.Code != http.StatusOK {
+		t.Fatalf("turn 2 cached clamp failed: %d %s", rec2.Code, rec2.Body.String())
+	}
+
+	logRaw, _ := os.ReadFile(logPath)
+	if n := strings.Count(string(logRaw), `"value":"max"`); n != 1 {
+		t.Fatalf("expected cached clamp to try 'max' only once, got %d:\n%s", n, logRaw)
+	}
+	if n := strings.Count(string(logRaw), `"value":"high"`); n != 2 {
+		t.Fatalf("expected 'high' sent twice, got %d:\n%s", n, logRaw)
+	}
+}
+
+func TestACPForkRewindBeforeToolSearchWithFewerTools(t *testing.T) {
+	agy, _, _ := fullCapACPAgy(t, "")
+	var pathBuf bytes.Buffer
+	s := &Server{Agy: agy, WorkDir: t.TempDir(), PathLog: &pathBuf}
+	t.Cleanup(s.Close)
+
+	toolRead := `[{"name":"Read","description":"Read file","input_schema":{"type":"object","properties":{"path":{"type":"string"}}}}]`
+	toolReadGrep := `[{"name":"Read","description":"Read file","input_schema":{"type":"object","properties":{"path":{"type":"string"}}}},{"name":"Grep","description":"Search","input_schema":{"type":"object","properties":{"pattern":{"type":"string"}}}}]`
+
+	// Turn 1: [Read]
+	rec1 := httptest.NewRecorder()
+	s.Handler().ServeHTTP(rec1, httptest.NewRequest(http.MethodPost, "/v1/messages",
+		strings.NewReader(fmt.Sprintf(`{"model":"claude-opus-5-5","tools":%s,"messages":[{"role":"user","content":"U1"}]}`, toolRead))))
+	if rec1.Code != http.StatusOK {
+		t.Fatalf("turn 1: %d", rec1.Code)
+	}
+	// Turn 2: ToolSearch adds [Grep]
+	rec2 := httptest.NewRecorder()
+	s.Handler().ServeHTTP(rec2, httptest.NewRequest(http.MethodPost, "/v1/messages",
+		strings.NewReader(fmt.Sprintf(`{"model":"claude-opus-5-5","tools":%s,"messages":[{"role":"user","content":"U1"},{"role":"assistant","content":"reply-1"},{"role":"user","content":"U2"}]}`, toolReadGrep))))
+	if rec2.Code != http.StatusOK {
+		t.Fatalf("turn 2: %d", rec2.Code)
+	}
+	// Turn 3: /rewind back to Turn 1 with ONLY [Read] (fewer tools than Turn 2!) -> MUST fork!
+	rec3 := httptest.NewRecorder()
+	s.Handler().ServeHTTP(rec3, httptest.NewRequest(http.MethodPost, "/v1/messages",
+		strings.NewReader(fmt.Sprintf(`{"model":"claude-opus-5-5","tools":%s,"messages":[{"role":"user","content":"U1"},{"role":"assistant","content":"reply-1"},{"role":"user","content":"U3_REWIND"}]}`, toolRead))))
+	if rec3.Code != http.StatusOK {
+		t.Fatalf("turn 3 rewind fork: %d %s", rec3.Code, rec3.Body.String())
+	}
+	if got := strings.TrimSpace(pathBuf.String()); got != "agy-acp path=fresh\nagy-acp path=continue\nagy-acp path=fork" {
+		t.Fatalf("paths = %q, want fresh -> continue -> fork", got)
+	}
+}
+
+func TestACP30ConcurrentSessionsWithGzipCancelAndKeepalive(t *testing.T) {
+	origPing := ssePingInterval
+	ssePingInterval = 30 * time.Millisecond
+	t.Cleanup(func() { ssePingInterval = origPing })
+
+	dir := t.TempDir()
+	startsPath := filepath.Join(dir, "starts.log")
+	t.Setenv("CONC30_STARTS", startsPath)
+	script := `printf '%s\n' "$$" >> "$CONC30_STARTS"
+sess_n=0
+while IFS= read -r line; do
+  id=$(printf '%s\n' "$line" | sed -n 's/.*"id":\([0-9][0-9]*\).*/\1/p')
+  case "$line" in
+    *'"method":"initialize"'*)
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"protocolVersion":1,"agentCapabilities":{"sessionCapabilities":{"close":{},"resume":{},"fork":{}},"_meta":{"antigravity":{"systemPrompt":{"append":true}}}}}}\n' "$id"
+      ;;
+    *'"method":"session/new"'*)
+      sess_n=$((sess_n + 1))
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"sessionId":"sid-30-%s"}}\n' "$id" "$sess_n"
+      ;;
+    *'"method":"session/set_model"'*|*'"method":"session/set_config_option"'*|*'"method":"session/close"'*|*'"method":"session/resume"'*)
+      printf '{"jsonrpc":"2.0","id":%s,"result":{}}\n' "$id"
+      ;;
+    *'"method":"session/prompt"'*)
+      sid=$(printf '%s\n' "$line" | sed -n 's/.*"sessionId":"\([^"]*\)".*/\1/p')
+      tok=$(printf '%s\n' "$line" | sed -n 's/.*\(SESS_[0-9][0-9]\).*/\1/p')
+      printf '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"%s","update":{"sessionUpdate":"agent_message_chunk","messageId":"m-%s","content":{"type":"text","text":"%s_OK"}}}}\n' "$sid" "$id" "$tok"
+      if [ "$tok" = "SESS_00" ]; then
+        sleep 0.08
+      fi
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"stopReason":"end_turn","usage":{"inputTokens":20,"outputTokens":5}}}\n' "$id"
+      ;;
+  esac
+done`
+	s := &Server{Agy: fakeAgy(t, script), WorkDir: t.TempDir()}
+	t.Cleanup(s.Close)
+
+	const N = 30
+	var wg sync.WaitGroup
+	errs := make(chan error, N)
+	var sawPing atomic.Bool
+	for i := 0; i < N; i++ {
+		wg.Add(1)
+		go func(idx int) {
+			defer wg.Done()
+			tok := fmt.Sprintf("SESS_%02d", idx)
+			raw := []byte(fmt.Sprintf(`{"model":"claude-opus-5-5","stream":true,"messages":[{"role":"user","content":"echo %s"}]}`, tok))
+			var body []byte
+			enc := ""
+			if idx%2 == 0 {
+				var buf bytes.Buffer
+				gw := gzip.NewWriter(&buf)
+				_, _ = gw.Write(raw)
+				_ = gw.Close()
+				body = buf.Bytes()
+				enc = "gzip"
+			} else {
+				body = raw
+			}
+			req := httptest.NewRequest(http.MethodPost, "/v1/messages", bytes.NewReader(body))
+			if enc != "" {
+				req.Header.Set("Content-Encoding", enc)
+			}
+			rec := httptest.NewRecorder()
+			s.Handler().ServeHTTP(rec, req)
+			if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), tok+"_OK") {
+				errs <- fmt.Errorf("%s failed: status=%d body=%s", tok, rec.Code, rec.Body.String())
+				return
+			}
+			if idx == 0 && strings.Contains(rec.Body.String(), "event: ping") {
+				sawPing.Store(true)
+			}
+		}(i)
+	}
+	wg.Wait()
+	close(errs)
+	for err := range errs {
+		t.Fatal(err)
+	}
+	if !sawPing.Load() {
+		t.Fatal("expected idle SSE ping keepalive during slow turn SESS_00")
+	}
+	if len(s.pool.store.entries) != N {
+		t.Fatalf("stored sessions = %d, want %d", len(s.pool.store.entries), N)
+	}
+	startsRaw, _ := os.ReadFile(startsPath)
+	if n := len(strings.Split(strings.TrimSpace(string(startsRaw)), "\n")); n != 1 {
+		t.Fatalf("agy starts = %d, want 1 across 30 concurrent sessions", n)
+	}
+}
+
+func TestACPBeginShutdownSkipsCloseSession(t *testing.T) {
+	agy, logPath, _ := fullCapACPAgy(t, "")
+	s := &Server{Agy: agy, WorkDir: t.TempDir()}
+	t.Cleanup(s.Close)
+
+	c, _, err := s.pool.acquire(context.Background(), agy, s.WorkDir, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	s.pool.release(c)
+
+	s.BeginShutdown()
+	c.closeSession(context.Background(), "sid-skip-me")
+
+	logRaw, _ := os.ReadFile(logPath)
+	if strings.Contains(string(logRaw), `"method":"session/close"`) {
+		t.Fatalf("expected BeginShutdown to skip session/close:\n%s", logRaw)
 	}
 }

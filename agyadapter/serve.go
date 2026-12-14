@@ -108,6 +108,11 @@ func Serve(args []string) int {
 	go func() {
 		defer bg.Done()
 		<-baseCtx.Done()
+		// Skip per-turn session/close RPCs once server shutdown begins:
+		// defer s.Close() reaps the whole agy subprocess group right after
+		// conns.Wait(), so spending 2s per cancelled turn on session/close
+		// would burn bridgeStop's SIGTERM budget.
+		s.BeginShutdown()
 		// Signal cancels every active handler's context and stops accepting
 		// new connections. Each handler owns its child process group's bounded
 		// TERM→KILL escalation, and its conn goroutine only reaches the

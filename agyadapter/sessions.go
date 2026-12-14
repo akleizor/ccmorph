@@ -13,7 +13,10 @@ import (
 	"github.com/akleizor/ccmorph/util/paths"
 )
 
-const acpMaxStoredSessions = 64
+// acpMaxStoredSessions sizes the session LRU index generously enough for high
+// parallelism (e.g. 30+ concurrent Remote Control sessions plus subagents,
+// sidecar summary calls, and /rewind forks) without evicting live sessions.
+const acpMaxStoredSessions = 512
 
 // sessionConfig holds every request property that determines whether an
 // existing ACP session can be continued or forked for a follow-up turn.
@@ -37,11 +40,10 @@ func (c sessionConfig) clone() sessionConfig {
 	}
 }
 
-// toolsCompatible reports whether want's tool set is a monotonic superset of c's
-// previously declared tools with unchanged definitions (and, when checkTag is
-// true and tools are active, a matching XML tool tag), returning only the newly
-// added tools to inject in the delta prompt.
-func (c sessionConfig) toolsCompatible(want sessionConfig, wantTools []toolDef, checkTag bool) ([]toolDef, bool) {
+// toolsCompatibleAt reports whether want's tool set is a monotonic superset of
+// the tools declared at a specific turn (activeNames, or all c.toolDigests when
+// activeNames is empty for legacy records) with unchanged definitions.
+func (c sessionConfig) toolsCompatibleAt(want sessionConfig, wantTools []toolDef, activeNames []string, checkTag bool) ([]toolDef, bool) {
 	if c.hasTools != want.hasTools {
 		return nil, false
 	}
@@ -51,18 +53,41 @@ func (c sessionConfig) toolsCompatible(want sessionConfig, wantTools []toolDef, 
 	if checkTag && want.toolTag != "" && c.toolTag != want.toolTag {
 		return nil, false
 	}
-	for name, oldDigest := range c.toolDigests {
-		if cur, ok := want.toolDigests[name]; !ok || cur != oldDigest {
-			return nil, false
+	var known map[string]bool
+	if len(activeNames) > 0 {
+		known = make(map[string]bool, len(activeNames))
+		for _, name := range activeNames {
+			known[name] = true
+			oldDigest, hadDigest := c.toolDigests[name]
+			cur, ok := want.toolDigests[name]
+			if !ok || (hadDigest && cur != oldDigest) {
+				return nil, false
+			}
+		}
+	} else {
+		for name, oldDigest := range c.toolDigests {
+			if cur, ok := want.toolDigests[name]; !ok || cur != oldDigest {
+				return nil, false
+			}
 		}
 	}
 	var added []toolDef
 	for _, t := range wantTools {
-		if _, existed := c.toolDigests[t.Name]; !existed {
+		var existed bool
+		if known != nil {
+			existed = known[t.Name]
+		} else {
+			_, existed = c.toolDigests[t.Name]
+		}
+		if !existed {
 			added = append(added, t)
 		}
 	}
 	return added, true
+}
+
+func (c sessionConfig) toolsCompatible(want sessionConfig, wantTools []toolDef, checkTag bool) ([]toolDef, bool) {
+	return c.toolsCompatibleAt(want, wantTools, nil, checkTag)
 }
 
 // compatibleWith reports whether a session created with c can serve a turn
@@ -151,13 +176,16 @@ func (s *acpSession) matchesContinuation(q sessionMatchQuery) ([]toolDef, bool) 
 
 // matchesFork checks whether hashes diverged from s after a recorded assistant
 // messageId (e.g. Claude Code /rewind), returning the common prefix length,
-// the fork point messageId, and any monotonically added tools.
+// the fork point messageId, and any tools added relative to the tool set active
+// at that fork point.
 func (s *acpSession) matchesFork(q sessionMatchQuery) (prefixLen int, forkMsgID string, added []toolDef, ok bool) {
 	if s == nil || s.sessionID == "" || len(s.turnMsgIDs) == 0 {
 		return 0, "", nil, false
 	}
-	added, compat := s.cfg.compatibleWith(q.cfg, q.tools, true)
-	if !compat {
+	if s.cfg.fingerprint != q.cfg.fingerprint {
+		return 0, "", nil, false
+	}
+	if q.cfg.effort == "" && s.cfg.effort != "" {
 		return 0, "", nil, false
 	}
 	limit := min(len(s.msgHashes), len(q.msgHashes))
@@ -173,23 +201,13 @@ func (s *acpSession) matchesFork(q sessionMatchQuery) (prefixLen int, forkMsgID 
 	}
 	for p := common; p > 0; p-- {
 		if msgID := s.turnMsgIDs[p-1]; msgID != "" {
-			// When we recorded which tools were declared at fork point p-1,
-			// inject any tool added after that turn so the forked session
-			// does not reference an undeclared schema.
-			if q.cfg.hasTools && len(s.turnToolNames[p-1]) > 0 {
-				known := make(map[string]bool, len(s.turnToolNames[p-1]))
-				for _, name := range s.turnToolNames[p-1] {
-					known[name] = true
-				}
-				var forkAdded []toolDef
-				for _, t := range q.tools {
-					if !known[t.Name] {
-						forkAdded = append(forkAdded, t)
-					}
-				}
-				added = forkAdded
+			// Validate tool compatibility against the tools actually declared at
+			// fork point p-1 so rewinding to a turn before ToolSearch unlocked
+			// additional tools still forks cleanly instead of failing against
+			// later turns' toolDigests.
+			if forkAdded, compat := s.cfg.toolsCompatibleAt(q.cfg, q.tools, s.turnToolNames[p-1], true); compat {
+				return p, msgID, forkAdded, true
 			}
-			return p, msgID, added, true
 		}
 	}
 	return 0, "", nil, false
@@ -415,19 +433,17 @@ func (st *acpSessionStore) loadLocked() {
 	}
 }
 
-func (st *acpSessionStore) snapshotLocked() (string, uint64, []persistedSessionRecord) {
+func (st *acpSessionStore) snapshotLocked() (string, uint64, []*acpSession) {
 	if st.path == "" {
 		return "", 0, nil
 	}
 	st.saveSeq++
-	recs := make([]persistedSessionRecord, len(st.entries))
-	for i, e := range st.entries {
-		recs[i] = encodeSessionRecord(e)
-	}
-	return st.path, st.saveSeq, recs
+	// Entries in st.entries are immutable once inserted (upsert clones on write),
+	// so copying pointers under st.mu lets hex/JSON encoding run off the hot lock.
+	return st.path, st.saveSeq, slices.Clone(st.entries)
 }
 
-func (st *acpSessionStore) writeSnapshot(path string, seq uint64, recs []persistedSessionRecord) {
+func (st *acpSessionStore) writeSnapshot(path string, seq uint64, snap []*acpSession) {
 	if path == "" {
 		return
 	}
@@ -438,6 +454,10 @@ func (st *acpSessionStore) writeSnapshot(path string, seq uint64, recs []persist
 	st.mu.Unlock()
 	if stale {
 		return
+	}
+	recs := make([]persistedSessionRecord, len(snap))
+	for i, e := range snap {
+		recs[i] = encodeSessionRecord(e)
 	}
 	data, err := json.Marshal(recs)
 	if err != nil {
@@ -502,13 +522,13 @@ func (st *acpSessionStore) delete(sessionID string) {
 	var (
 		path string
 		seq  uint64
-		recs []persistedSessionRecord
+		snap []*acpSession
 	)
 	if len(st.entries) != before {
-		path, seq, recs = st.snapshotLocked()
+		path, seq, snap = st.snapshotLocked()
 	}
 	st.mu.Unlock()
-	st.writeSnapshot(path, seq, recs)
+	st.writeSnapshot(path, seq, snap)
 }
 
 // bestEntry returns a clone of the stored session with the highest positive
