@@ -7,6 +7,12 @@
 
 ## Unreleased
 
+## v0.6.19 — 2026-12-14
+
+### Fixed
+
+- `agyadapter`: isolate `agy acp` under `--gemini-dir ~/.gemini/ccmorph-acp` with symlinks to OAuth/account files only (including atomic-rename refresh write-back and logout cleanup), stopping `agy` from double-loading the user's personal MCP servers, hooks, and conversation DB on every adapter session (#1481).
+
 ## v0.6.18 — 2026-12-14
 
 ### Added
