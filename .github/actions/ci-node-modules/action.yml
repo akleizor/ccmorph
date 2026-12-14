@@ -40,7 +40,7 @@ runs:
         )"
         root="$HOME/.cache/${repo}-${subdir_tag}-nm-v1"
         cached="$root/$key"
-        mkdir -p "$root/.runs"
+        mkdir -p "$root"
         if [ ! -f "$cached/.deps-ready" ]; then
           tmp_dir="$(mktemp -d "$root/.tmp-${key}-XXXXXX")"
           rm -rf node_modules
@@ -55,12 +55,9 @@ runs:
             rmdir "$tmp_dir" 2>/dev/null || rm -rf "$tmp_dir"
           fi
         fi
-        job_dir="$(mktemp -d "$root/.runs/${GITHUB_RUN_ID:-0}-${GITHUB_JOB:-job}-XXXXXX")"
-        job_nm="$job_dir/node_modules"
         rm -rf node_modules
         if [ "$(uname -s)" = "Darwin" ]; then
-          cp -cRP "$cached" "$job_nm" 2>/dev/null || cp -a "$cached" "$job_nm"
+          cp -cRP "$cached" node_modules 2>/dev/null || cp -a "$cached" node_modules
         else
-          cp -al "$cached" "$job_nm"
+          cp -al "$cached" node_modules 2>/dev/null || cp -a "$cached" node_modules
         fi
-        ln -sfn "$job_nm" node_modules
