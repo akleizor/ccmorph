@@ -7,6 +7,13 @@
 
 ## Unreleased
 
+## v0.6.21 — 2026-12-14
+
+### Fixed
+
+- `agyadapter`: automatically seed long conversation history (and oversized single-turn deltas above 160 KB) into ACP `systemPrompt.append` — recording only `seed_prefix_len` on disk for deterministic `session/resume` and `session/fork` — and return HTTP `400 invalid_request_error` (`"prompt is too long"`) when `systemPrompt.append` is unavailable, preventing `agy`'s silent ~191.5 KB single-prompt truncation and token under-reporting from disabling Claude Code auto-compact (#1487).
+- `util`, `agyadapter`, `rc`: expose `X-Ccmorph-Core` binary identity on `agy-serve` and track `core_stamp()` in `ccmorph-rc` so upgraded launches and `--switch` automatically replace stale `agy-serve` processes across Homebrew upgrades without dropping in-flight held sessions (#1487).
+
 ## v0.6.20 — 2026-12-14
 
 ### Fixed
