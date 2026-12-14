@@ -55,9 +55,10 @@ runs, no route is reserved, and report counts nothing for the preview.
   --refresh     read quota live now instead of the stored snapshot, which is
                 served up to 5 minutes old; a named --profile and --model too
   --effort E    run at effort E instead of the tier's
-  --timeout S   override router.json's deadline in seconds (leave unset unless
-                an outer budget requires one); the worker reads its end, in
-                epoch seconds, from CCMORPH_DEADLINE
+  --timeout S   override router.json's deadline in seconds (unbounded when
+                neither sets one; leave unset unless an outer budget requires
+                one); when set, the worker reads its end, in epoch seconds,
+                from CCMORPH_DEADLINE
   --cwd DIR     run the worker in DIR (default: this directory)
   --id ID       name the run ID; once the real run's effect is known (merged,
                 tests passed), ccmorph router report accept ID pass|fail records it.

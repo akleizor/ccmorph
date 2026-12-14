@@ -66,7 +66,7 @@ func LoadConfig() (Config, error) {
 		}
 	}
 	if c.Timeout <= 0 || math.IsNaN(c.Timeout) || math.IsInf(c.Timeout, 0) {
-		c.Timeout = 3600
+		c.Timeout = 0
 	}
 	return c, nil
 }
