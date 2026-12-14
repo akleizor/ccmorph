@@ -16,6 +16,8 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 
@@ -52,7 +54,8 @@ func bridgeStart(args []string, _ io.Reader, out, errw io.Writer) int {
 		return 1
 	}
 	if ProviderOf(confPath) == "agy" {
-		return startAgyBridge(profile, port, key, tmp, logPath, out, errw)
+		statePath := BridgeFiles(filepath.Dir(authDir), profile)[0]
+		return startAgyBridge(profile, port, key, tmp, statePath, logPath, out, errw)
 	}
 	// The Antigravity rewrite is gated on the bridge that understands it. Read
 	// the version once, from the binary about to start, before rendering.
@@ -140,9 +143,24 @@ func serveBridge(profile string, cmd *exec.Cmd, port int, key, tmp, logPath stri
 // replaces an agy-serve left behind by an older binary after an upgrade.
 const CoreIdentityHeader = "X-Ccmorph-Core"
 
-// BinaryIdentity fingerprints a binary by its resolved path, mtime and size
-// (matching AdapterKey's identity semantics) so both symlink swaps (Homebrew
-// upgrades) and in-place rebuilds produce a new identity.
+var coreVersionVal atomic.Value
+
+// SetCoreVersion records the compiled-in release version (e.g. "0.6.22") so
+// CoreIdentity values carry a strict upgrade order across releases.
+func SetCoreVersion(v string) {
+	coreVersionVal.Store(strings.TrimSpace(v))
+}
+
+func currentCoreVersion() string {
+	if v, ok := coreVersionVal.Load().(string); ok && v != "" {
+		return v
+	}
+	return "0.0.0"
+}
+
+// BinaryIdentity fingerprints a binary by its version, mtime, and content hash
+// (falling back to resolved path/mtime/size if unreadable) in the ordered form
+// "<version>|<mtime_ns>|<sha256_16>".
 func BinaryIdentity(path string) string {
 	if path == "" {
 		return ""
@@ -150,30 +168,119 @@ func BinaryIdentity(path string) string {
 	if real, err := filepath.EvalSymlinks(path); err == nil && real != "" {
 		path = real
 	}
-	id := path
+	var mtime int64
+	var size int64
 	if fi, err := os.Stat(path); err == nil {
-		id += fmt.Sprintf(" %d %d", fi.ModTime().UnixNano(), fi.Size())
+		mtime = fi.ModTime().UnixNano()
+		size = fi.Size()
 	}
-	sum := sha256.Sum256([]byte(id))
-	return hex.EncodeToString(sum[:8])
+	h := sha256.New()
+	if f, err := os.Open(path); err == nil {
+		_, _ = io.Copy(h, f)
+		f.Close()
+	} else {
+		fmt.Fprintf(h, "%s %d %d", path, mtime, size)
+	}
+	sum := hex.EncodeToString(h.Sum(nil)[:8])
+	return fmt.Sprintf("%s|%d|%s", currentCoreVersion(), mtime, sum)
 }
 
-// CurrentCoreIdentity is this ccmorph-core binary's identity, or "" if the
-// executable path cannot be read.
+var (
+	currentCoreIDOnce sync.Once
+	currentCoreID     string
+)
+
+// CurrentCoreIdentity is this running ccmorph-core process's identity, captured
+// once per process so an in-place binary overwrite after startup cannot make old
+// running code advertise the new binary's identity.
 func CurrentCoreIdentity() string {
-	exe, err := os.Executable()
-	if err != nil {
-		return ""
+	currentCoreIDOnce.Do(func() {
+		exe, err := os.Executable()
+		if err != nil {
+			return
+		}
+		currentCoreID = BinaryIdentity(exe)
+	})
+	return currentCoreID
+}
+
+func parseSemver3(s string) ([3]int, bool) {
+	s = strings.TrimPrefix(strings.TrimSpace(s), "v")
+	if i := strings.IndexAny(s, "-+"); i >= 0 {
+		s = s[:i]
 	}
-	return BinaryIdentity(exe)
+	parts := strings.Split(s, ".")
+	if len(parts) != 3 {
+		return [3]int{}, false
+	}
+	var out [3]int
+	for i, p := range parts {
+		n, err := strconv.Atoi(p)
+		if err != nil || n < 0 {
+			return [3]int{}, false
+		}
+		out[i] = n
+	}
+	return out, true
+}
+
+func parseCoreIdentity(id string) (ver [3]int, mtime int64, hash string, ok bool) {
+	parts := strings.Split(strings.TrimSpace(id), "|")
+	if len(parts) != 3 || parts[2] == "" {
+		return [3]int{}, 0, "", false
+	}
+	v, vok := parseSemver3(parts[0])
+	mt, err := strconv.ParseInt(parts[1], 10, 64)
+	if !vok || err != nil {
+		return [3]int{}, 0, "", false
+	}
+	return v, mt, parts[2], true
+}
+
+// IsCoreIdentityOlder reports whether a live bridge's core identity (got) is
+// strictly older than the caller's (want). Using a strict partial order
+// (legacy < versioned, semver order, then mtime for same-version rebuilds)
+// guarantees that an older resident caller never downgrades or ping-pongs a
+// newer bridge.
+func IsCoreIdentityOlder(got, want string) bool {
+	got = strings.TrimSpace(got)
+	want = strings.TrimSpace(want)
+	if want == "" || got == want {
+		return false
+	}
+	if got == "" {
+		return true // legacy pre-header agy-serve
+	}
+	wv, wmt, _, wok := parseCoreIdentity(want)
+	if !wok {
+		return false
+	}
+	gv, gmt, _, gok := parseCoreIdentity(got)
+	if !gok {
+		return true // older unversioned hash format (e.g. v0.6.21)
+	}
+	for i := 0; i < 3; i++ {
+		if gv[i] != wv[i] {
+			return gv[i] < wv[i]
+		}
+	}
+	return gmt < wmt
 }
 
 func probeHealth(port string) (coreID string, ok bool) {
-	client := &http.Client{Timeout: 2 * time.Second, Transport: &http.Transport{Proxy: nil}}
+	tr := &http.Transport{Proxy: nil, DisableKeepAlives: true}
+	client := &http.Client{
+		Timeout:   2 * time.Second,
+		Transport: tr,
+		CheckRedirect: func(*http.Request, []*http.Request) error {
+			return http.ErrUseLastResponse
+		},
+	}
 	resp, err := client.Get("http://127.0.0.1:" + port + "/health")
 	if err != nil {
 		return "", false
 	}
+	_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
 	resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
 		return "", false
@@ -181,9 +288,19 @@ func probeHealth(port string) (coreID string, ok bool) {
 	return strings.TrimSpace(resp.Header.Get(CoreIdentityHeader)), true
 }
 
-func fetchBridgeCoreID(port string) string {
-	id, _ := probeHealth(port)
-	return id
+// BridgeSuperseded reports whether statePath exists, parses as a valid bridge
+// handle, and names a different bridge TMPDIR than ownTmp. Used by a superseded
+// agy-serve to self-retire cleanly once its last in-flight turns go idle.
+func BridgeSuperseded(statePath, ownTmp string) bool {
+	if statePath == "" || ownTmp == "" {
+		return false
+	}
+	raw, err := os.ReadFile(statePath)
+	if err != nil {
+		return false
+	}
+	_, _, _, rtmp, ok := parseHandle(string(raw))
+	return ok && rtmp != ownTmp
 }
 
 // listening is whether the adapter on port answers /health. The agy bridge is
@@ -209,7 +326,7 @@ func ProviderOf(confPath string) string {
 // contract once it lists a model. The process is detached in its own session,
 // like a cliproxyapi bridge, so a hang-up on the launch that started it never
 // reaches sessions that joined it; bridge-stop retires it.
-func startAgyBridge(profile string, port int, key, tmp, logPath string, out, errw io.Writer) int {
+func startAgyBridge(profile string, port int, key, tmp, statePath, logPath string, out, errw io.Writer) int {
 	fail := func(msg string) int { fmt.Fprintln(errw, "ccmorph: "+msg); return 1 }
 	agyPath, err := exec.LookPath("agy")
 	if err != nil {
@@ -224,7 +341,11 @@ func startAgyBridge(profile string, port int, key, tmp, logPath string, out, err
 	if real, err := filepath.EvalSymlinks(core); err == nil && real != "" {
 		core = real
 	}
-	cmd := exec.Command(core, "agy-serve", "--port", strconv.Itoa(port), "--tmp", tmp, "--agy", agyPath)
+	args := []string{"agy-serve", "--port", strconv.Itoa(port), "--tmp", tmp, "--agy", agyPath}
+	if statePath != "" {
+		args = append(args, "--bridge-state", statePath)
+	}
+	cmd := exec.Command(core, args...)
 	// The key arrives in the environment, never argv: the process table shows
 	// argv to every local user while the bridge runs.
 	cmd.Env = append(os.Environ(), "CCMORPH_AGY_KEY="+key)

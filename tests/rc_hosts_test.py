@@ -8341,3 +8341,68 @@ def test_homebrew_opt_symlink_preserved_by_rc_and_supervisor(tmp_path, monkeypat
         with pytest.raises(OSError) as exc:
             mod._script_dir(str(loop_a))
         assert exc.value.errno == errno.ELOOP
+
+
+def test_hosts_behind_ready_edge_start_in_parallel_in_one_tick(tmp_path, monkeypatch):
+    """Once the shared edge is ready, every folder host behind it launches in the
+    same tick in parallel rather than staggering 1 per TICK."""
+    m = load()
+    folders = [tmp_path / f"f{i}" for i in range(4)]
+    for d in folders:
+        d.mkdir()
+    cfg = tmp_path / "rc-hosts"
+    cfg.write_text("route=gateway\n" + "\n".join(str(d) for d in folders) + "\n")
+    monkeypatch.setattr(m, "cycle", lambda *args: False)
+    started_on_tick = {}
+    ticks = [0]
+
+    def start(self):
+        started_on_tick[self.folder] = ticks[0]
+        self.proc, self.started = FakeProc(), m.time.time()
+
+    def sleep(_):
+        ticks[0] += 1
+        if ticks[0] >= 2:
+            raise SystemExit
+
+    run_main(m, monkeypatch, tmp_path, cfg, start, sleep)
+    folder_ticks = [started_on_tick[str(d)] for d in folders]
+    assert len(set(folder_ticks)) == 1, f"expected all folder hosts in one tick, got {folder_ticks}"
+
+
+def test_stop_hosts_signals_all_hosts_in_parallel(tmp_path, monkeypatch):
+    """stop_hosts sends SIGINT to every live host together and shares one grace
+    window rather than waiting sequentially per host."""
+    import subprocess
+    import sys
+    import time as pytime
+
+    m = load()
+    monkeypatch.setattr(m, "LOGS", tmp_path)
+    monkeypatch.setattr(m, "GRACE_INTERRUPT", 5)
+    monkeypatch.setattr(m, "GRACE_TERM", 2)
+    # Child traps SIGINT, sleeps 0.25s (simulating deregister), then exits 0.
+    script = (
+        "import signal, sys, time; "
+        "signal.signal(signal.SIGINT, lambda *_: (time.sleep(0.25), sys.exit(0))); "
+        "print('ready', flush=True); "
+        "time.sleep(30)"
+    )
+    hs = []
+    for i in range(4):
+        h = m.Host(str(tmp_path / f"h{i}"), "profile")
+        h.proc = subprocess.Popen(
+            [sys.executable, "-c", script],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+            start_new_session=True,
+        )
+        assert h.proc.stdout.readline() == b"ready\n"
+        hs.append(h)
+
+    t0 = pytime.monotonic()
+    m.stop_hosts(hs)
+    elapsed = pytime.monotonic() - t0
+    assert all(h.proc is None for h in hs)
+    # Sequential would take >= 4 * 0.25s = 1.0s; parallel completes in ~0.25-0.45s.
+    assert elapsed < 0.8, f"stop_hosts took {elapsed:.2f}s; expected parallel shutdown"

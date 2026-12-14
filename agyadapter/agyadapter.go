@@ -27,6 +27,7 @@ import (
 	"net/http"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 
@@ -83,6 +84,35 @@ type Server struct {
 
 	tagOnce sync.Once
 	tag     string
+
+	inFlight   atomic.Int64
+	lastActive atomic.Int64
+}
+
+func (s *Server) touchActivity() {
+	s.lastActive.Store(time.Now().UnixNano())
+}
+
+// Activity returns the count of active non-health requests and the last
+// recorded activity timestamp (falling back to zero time if none yet).
+func (s *Server) Activity() (inFlight int64, lastActive time.Time) {
+	inFlight = s.inFlight.Load()
+	if ns := s.lastActive.Load(); ns > 0 {
+		lastActive = time.Unix(0, ns)
+	}
+	return inFlight, lastActive
+}
+
+func (s *Server) trackActivity(next http.HandlerFunc) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		s.inFlight.Add(1)
+		s.touchActivity()
+		defer func() {
+			s.touchActivity()
+			s.inFlight.Add(-1)
+		}()
+		next(w, r)
+	}
 }
 
 // Prewarm boots the shared multiplexed ACP client through initialize and a
@@ -124,9 +154,9 @@ func (s *Server) Handler() http.Handler {
 		}
 		w.WriteHeader(http.StatusOK)
 	})
-	mux.HandleFunc("/v1/models", s.models)
-	mux.HandleFunc("/v1/messages", s.messages)
-	mux.HandleFunc("/v1/messages/count_tokens", s.countTokens)
+	mux.HandleFunc("/v1/models", s.trackActivity(s.models))
+	mux.HandleFunc("/v1/messages", s.trackActivity(s.messages))
+	mux.HandleFunc("/v1/messages/count_tokens", s.trackActivity(s.countTokens))
 	return mux
 }
 

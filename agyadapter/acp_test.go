@@ -3546,3 +3546,238 @@ fi
 		t.Fatalf("/v1/models status=%d header=%q body=%s", recM.Code, recM.Header().Get(util.CoreIdentityHeader), recM.Body.String())
 	}
 }
+
+func TestACPSeededGuardsEmptyDeltaSchemaAndRewindIntoSeed(t *testing.T) {
+	origLimit := acpMaxPromptBytes
+	acpMaxPromptBytes = 220
+	t.Cleanup(func() { acpMaxPromptBytes = origLimit })
+
+	logPath := filepath.Join(t.TempDir(), "rpc.log")
+	storePath := filepath.Join(t.TempDir(), "sessions.json")
+	agy := fakeAgy(t, fmt.Sprintf(`
+n=0
+while IFS= read -r line; do
+  printf '%%s\n' "$line" >> %q
+  id=$(printf '%%s' "$line" | sed -n 's/.*"id":\([0-9]*\).*/\1/p')
+  case "$line" in
+    *'"method":"initialize"'*)
+      printf '{"jsonrpc":"2.0","id":%%s,"result":{"protocolVersion":1,"agentCapabilities":{"sessionCapabilities":{"close":{},"resume":{},"fork":{}},"_meta":{"antigravity":{"systemPrompt":{"append":true}}}}}}\n' "$id"
+      ;;
+    *'"method":"session/new"'*)
+      n=$((n+1))
+      printf '{"jsonrpc":"2.0","id":%%s,"result":{"sessionId":"s-%%d"}}\n' "$id" "$n"
+      ;;
+    *'"method":"session/resume"'*)
+      printf '{"jsonrpc":"2.0","id":%%s,"result":{}}\n' "$id"
+      ;;
+    *'"method":"session/fork"'*)
+      n=$((n+1))
+      printf '{"jsonrpc":"2.0","id":%%s,"result":{"sessionId":"s-fork-%%d"}}\n' "$id" "$n"
+      ;;
+    *'"method":"session/set_model"'*|*'"method":"session/set_config_option"'*)
+      printf '{"jsonrpc":"2.0","id":%%s,"result":{}}\n' "$id"
+      ;;
+    *'"method":"session/prompt"'*)
+      sid=$(printf '%%s' "$line" | sed -n 's/.*"sessionId":"\([^"]*\)".*/\1/p')
+      printf '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"%%s","update":{"sessionUpdate":"agent_message_chunk","messageId":"m-%%s-%%d","content":{"type":"text","text":"ok"}}}}\n' "$sid" "$sid" "$n"
+      printf '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"%%s","update":{"sessionUpdate":"usage_update","used":42000,"size":1000000}}}\n' "$sid"
+      printf '{"jsonrpc":"2.0","id":%%s,"result":{"stopReason":"end_turn","usage":{"inputTokens":42000,"outputTokens":5}}}\n' "$id"
+      ;;
+  esac
+done
+`, logPath))
+
+	s := &Server{Agy: agy, WorkDir: t.TempDir(), SessionStorePath: storePath}
+	t.Cleanup(s.Close)
+
+	// 1. All-seeded oversized tool_result turn must preserve tool attribution and
+	//    wrap the active turn inside <latest_user_turn> (never "already completed").
+	giantToolOut := strings.Repeat("output-line ", 30)
+	msgsAllSeed := []map[string]any{
+		{"role": "user", "content": "run lookup"},
+		{"role": "assistant", "content": []map[string]any{
+			{"type": "tool_use", "id": "tu_1", "name": "LookupPrice", "input": map[string]any{"sym": "BTC"}},
+		}},
+		{"role": "user", "content": []map[string]any{
+			{"type": "tool_result", "tool_use_id": "tu_1", "content": giantToolOut},
+		}},
+	}
+	raw1, _ := json.Marshal(map[string]any{"model": "gemini-4-neon-medium", "messages": msgsAllSeed})
+	rec1 := httptest.NewRecorder()
+	s.Handler().ServeHTTP(rec1, httptest.NewRequest(http.MethodPost, "/v1/messages", bytes.NewReader(raw1)))
+	if rec1.Code != http.StatusOK {
+		t.Fatalf("all-seeded turn status=%d body=%s", rec1.Code, rec1.Body.String())
+	}
+	// Verify cold-store count_tokens reflects real seeded usage (42000).
+	sCold := &Server{Agy: agy, WorkDir: t.TempDir(), SessionStorePath: storePath}
+	t.Cleanup(sCold.Close)
+	rawCT, _ := json.Marshal(map[string]any{
+		"model":    "gemini-4-neon-medium",
+		"messages": append(msgsAllSeed, map[string]any{"role": "assistant", "content": "ok"}),
+	})
+	recCT := httptest.NewRecorder()
+	sCold.Handler().ServeHTTP(recCT, httptest.NewRequest(http.MethodPost, "/v1/messages/count_tokens", bytes.NewReader(rawCT)))
+	if recCT.Code != http.StatusOK || !strings.Contains(recCT.Body.String(), "42000") {
+		t.Fatalf("cold-store count_tokens = %d %s, want 42000", recCT.Code, recCT.Body.String())
+	}
+
+	// 2. Rewinding BEFORE seedPrefixLen (e.g. prefixLen < seedPrefixLen) must go
+	//    fresh rather than forking with zeroed seedLen.
+	msgsRewind := []map[string]any{
+		{"role": "user", "content": "run lookup"},
+		{"role": "assistant", "content": "ok"},
+		{"role": "user", "content": "short branch"},
+	}
+	rawRewind, _ := json.Marshal(map[string]any{"model": "gemini-4-neon-medium", "messages": msgsRewind})
+	recRewind := httptest.NewRecorder()
+	s.Handler().ServeHTTP(recRewind, httptest.NewRequest(http.MethodPost, "/v1/messages", bytes.NewReader(rawRewind)))
+	if recRewind.Code != http.StatusOK {
+		t.Fatalf("rewind status=%d body=%s", recRewind.Code, recRewind.Body.String())
+	}
+
+	// 3. Schema-only request with empty substantive delta must NOT continue an
+	//    existing session on formatting instructions alone; must go fresh.
+	rawSchemaEmpty, _ := json.Marshal(map[string]any{
+		"model": "gemini-4-neon-medium",
+		"messages": []map[string]any{
+			{"role": "user", "content": "run lookup"},
+			{"role": "assistant", "content": "ok"},
+			{"role": "user", "content": "short branch"},
+			{"role": "assistant", "content": "ok"},
+			{"role": "user", "content": ""},
+		},
+		"output_config": map[string]any{"format": map[string]any{"type": "json_schema", "schema": map[string]any{"type": "object"}}},
+	})
+	recSchema := httptest.NewRecorder()
+	s.Handler().ServeHTTP(recSchema, httptest.NewRequest(http.MethodPost, "/v1/messages", bytes.NewReader(rawSchemaEmpty)))
+	if recSchema.Code != http.StatusOK {
+		t.Fatalf("schema-only empty delta status=%d body=%s", recSchema.Code, recSchema.Body.String())
+	}
+
+	// 4. Persisted seeded session must NOT resume on a worker lacking systemPrompt.append.
+	noAppendLog := filepath.Join(t.TempDir(), "noappend.log")
+	noAppendAgy := fakeAgy(t, fmt.Sprintf(`
+while IFS= read -r line; do
+  printf '%%s\n' "$line" >> %q
+  id=$(printf '%%s' "$line" | sed -n 's/.*"id":\([0-9]*\).*/\1/p')
+  case "$line" in
+    *'"method":"initialize"'*)
+      printf '{"jsonrpc":"2.0","id":%%s,"result":{"protocolVersion":1,"agentCapabilities":{"sessionCapabilities":{"close":{},"resume":{},"fork":{}}}}}\n' "$id"
+      ;;
+    *'"method":"session/resume"'*)
+      exit 99
+      ;;
+    *'"method":"session/new"'*)
+      printf '{"jsonrpc":"2.0","id":%%s,"result":{"sessionId":"s-na"}}\n' "$id"
+      ;;
+    *'"method":"session/set_model"'*|*'"method":"session/set_config_option"'*)
+      printf '{"jsonrpc":"2.0","id":%%s,"result":{}}\n' "$id"
+      ;;
+    *'"method":"session/prompt"'*)
+      printf '{"jsonrpc":"2.0","id":%%s,"result":{"stopReason":"end_turn"}}\n' "$id"
+      ;;
+  esac
+done
+`, noAppendLog))
+	sNA := &Server{Agy: noAppendAgy, WorkDir: t.TempDir(), SessionStorePath: storePath}
+	t.Cleanup(sNA.Close)
+	rawFollowUp, _ := json.Marshal(map[string]any{
+		"model": "gemini-4-neon-medium",
+		"messages": append(msgsAllSeed,
+			map[string]any{"role": "assistant", "content": "ok"},
+			map[string]any{"role": "user", "content": "follow up"},
+		),
+	})
+	recNA := httptest.NewRecorder()
+	sNA.Handler().ServeHTTP(recNA, httptest.NewRequest(http.MethodPost, "/v1/messages", bytes.NewReader(rawFollowUp)))
+	if recNA.Code != http.StatusBadRequest {
+		t.Fatalf("seeded session on no-append worker must refuse resume and return 400 (>limit), got %d %s", recNA.Code, recNA.Body.String())
+	}
+	naLog, _ := os.ReadFile(noAppendLog)
+	if strings.Contains(string(naLog), `"method":"session/resume"`) {
+		t.Fatalf("no-append worker must never call session/resume on a seeded session:\n%s", naLog)
+	}
+
+	logRaw, _ := os.ReadFile(logPath)
+	logStr := string(logRaw)
+	var firstAppend string
+	for _, l := range strings.Split(strings.TrimSpace(logStr), "\n") {
+		if !strings.Contains(l, `"method":"session/new"`) {
+			continue
+		}
+		var msg struct {
+			Params struct {
+				Meta struct {
+					Antigravity struct {
+						SystemPrompt struct {
+							Append string `json:"append"`
+						} `json:"systemPrompt"`
+					} `json:"antigravity"`
+				} `json:"_meta"`
+			} `json:"params"`
+		}
+		if json.Unmarshal([]byte(l), &msg) == nil && msg.Params.Meta.Antigravity.SystemPrompt.Append != "" {
+			firstAppend = msg.Params.Meta.Antigravity.SystemPrompt.Append
+			break
+		}
+	}
+	if !strings.Contains(firstAppend, "<latest_user_turn>") || !strings.Contains(firstAppend, "[tool result LookupPrice tool_use_id=tu_1]") {
+		t.Fatalf("all-seeded turn must wrap latest turn in <latest_user_turn> with tool name attribution, got:\n%s", firstAppend)
+	}
+	if strings.Contains(logStr, `"method":"session/fork"`) {
+		t.Fatalf("rewinding into seeded prefix must go fresh, not fork:\n%s", logStr)
+	}
+	if strings.Count(logStr, `"method":"session/new"`) != 3 {
+		t.Fatalf("expected 3 fresh sessions (all-seeded + rewind + schema-only empty delta), got:\n%s", logStr)
+	}
+}
+
+func TestServeSelfRetiresWhenBridgeHandleSuperseded(t *testing.T) {
+	origInterval, origGrace := supersededCheckInterval, supersededIdleGrace
+	supersededCheckInterval = 15 * time.Millisecond
+	supersededIdleGrace = 40 * time.Millisecond
+	t.Cleanup(func() {
+		supersededCheckInterval, supersededIdleGrace = origInterval, origGrace
+	})
+
+	root := t.TempDir()
+	ownTmp := filepath.Join(root, "ccmorph-bridge-old")
+	if err := os.MkdirAll(ownTmp, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	stateFile := filepath.Join(root, ".agy.bridge")
+	if err := os.WriteFile(stateFile, []byte("123 4100 k "+ownTmp), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	agy := fakeAgy(t, `exit 0`)
+
+	done := make(chan int, 1)
+	go func() {
+		done <- Serve([]string{"--port", "0", "--tmp", ownTmp, "--agy", agy, "--bridge-state", stateFile})
+	}()
+
+	// Must stay running while stateFile still names ownTmp.
+	select {
+	case code := <-done:
+		t.Fatalf("Serve exited prematurely while still active: code=%d", code)
+	case <-time.After(100 * time.Millisecond):
+	}
+
+	// Overwrite stateFile with a newer bridge's TMPDIR -> old Serve must self-retire
+	// cleanly and remove its own scratch dir even with no SIGTERM or RetireRoute.
+	newTmp := filepath.Join(root, "ccmorph-bridge-new")
+	if err := os.WriteFile(stateFile, []byte("456 4200 k2 "+newTmp), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case code := <-done:
+		if code != 0 {
+			t.Fatalf("superseded Serve exited with code %d, want 0", code)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("superseded Serve did not self-retire after idle grace")
+	}
+	if _, err := os.Stat(ownTmp); !os.IsNotExist(err) {
+		t.Fatalf("superseded Serve must remove its own scratch dir %s: err=%v", ownTmp, err)
+	}
+}
