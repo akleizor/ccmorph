@@ -268,15 +268,6 @@ func (e *Edge) endpoint(profile string) (endpoint, bool) {
 	return ep, ok
 }
 
-// hasHeld reports whether this proxy already holds profile's endpoint in memory,
-// without probing disk for a new handoff.
-func (e *Edge) hasHeld(profile string) bool {
-	e.mu.Lock()
-	defer e.mu.Unlock()
-	_, ok := e.handoff[profile]
-	return ok
-}
-
 // Take takes profile's handoff if one waits for this proxy: the file is
 // renamed to taken.<pid>.<start tag>.<profile>.json, and what this proxy
 // records, holds and removes is the one publication it moved (a publication
