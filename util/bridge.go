@@ -2,6 +2,7 @@ package util
 
 import (
 	"crypto/rand"
+	"crypto/sha256"
 	_ "embed"
 	"encoding/hex"
 	"encoding/json"
@@ -134,17 +135,63 @@ func serveBridge(profile string, cmd *exec.Cmd, port int, key, tmp, logPath stri
 	return 0
 }
 
+// CoreIdentityHeader carries the running ccmorph-core binary's identity on
+// agy-serve's /health and /v1/models responses so AcquireBridge detects and
+// replaces an agy-serve left behind by an older binary after an upgrade.
+const CoreIdentityHeader = "X-Ccmorph-Core"
+
+// BinaryIdentity fingerprints a binary by its resolved path, mtime and size
+// (matching AdapterKey's identity semantics) so both symlink swaps (Homebrew
+// upgrades) and in-place rebuilds produce a new identity.
+func BinaryIdentity(path string) string {
+	if path == "" {
+		return ""
+	}
+	if real, err := filepath.EvalSymlinks(path); err == nil && real != "" {
+		path = real
+	}
+	id := path
+	if fi, err := os.Stat(path); err == nil {
+		id += fmt.Sprintf(" %d %d", fi.ModTime().UnixNano(), fi.Size())
+	}
+	sum := sha256.Sum256([]byte(id))
+	return hex.EncodeToString(sum[:8])
+}
+
+// CurrentCoreIdentity is this ccmorph-core binary's identity, or "" if the
+// executable path cannot be read.
+func CurrentCoreIdentity() string {
+	exe, err := os.Executable()
+	if err != nil {
+		return ""
+	}
+	return BinaryIdentity(exe)
+}
+
+func probeHealth(port string) (coreID string, ok bool) {
+	client := &http.Client{Timeout: 2 * time.Second, Transport: &http.Transport{Proxy: nil}}
+	resp, err := client.Get("http://127.0.0.1:" + port + "/health")
+	if err != nil {
+		return "", false
+	}
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return "", false
+	}
+	return strings.TrimSpace(resp.Header.Get(CoreIdentityHeader)), true
+}
+
+func fetchBridgeCoreID(port string) string {
+	id, _ := probeHealth(port)
+	return id
+}
+
 // listening is whether the adapter on port answers /health. The agy bridge is
 // ready once its listener is; a listing is one `agy models` run the caller
 // makes, and its failure comes back to the caller with agy's own words.
 func listening(port string) bool {
-	client := &http.Client{Timeout: 2 * time.Second, Transport: &http.Transport{Proxy: nil}}
-	resp, err := client.Get("http://127.0.0.1:" + port + "/health")
-	if err != nil {
-		return false
-	}
-	resp.Body.Close()
-	return resp.StatusCode == http.StatusOK
+	_, ok := probeHealth(port)
+	return ok
 }
 
 // ProviderOf is a conf's provider key: "agy" routes the profile at this
@@ -173,6 +220,9 @@ func startAgyBridge(profile string, port int, key, tmp, logPath string, out, err
 	if err != nil {
 		os.RemoveAll(tmp)
 		return 1
+	}
+	if real, err := filepath.EvalSymlinks(core); err == nil && real != "" {
+		core = real
 	}
 	cmd := exec.Command(core, "agy-serve", "--port", strconv.Itoa(port), "--tmp", tmp, "--agy", agyPath)
 	// The key arrives in the environment, never argv: the process table shows

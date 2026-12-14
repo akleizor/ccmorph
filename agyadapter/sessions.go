@@ -115,6 +115,7 @@ type acpSession struct {
 	msgHashes       [][32]byte
 	turnMsgIDs      map[int]string
 	turnToolNames   map[int][]string
+	seedPrefixLen   int
 	lastTotalTokens int
 	updatedAt       int64
 }
@@ -140,6 +141,7 @@ func (s *acpSession) clone() *acpSession {
 		msgHashes:       slices.Clone(s.msgHashes),
 		turnMsgIDs:      maps.Clone(s.turnMsgIDs),
 		turnToolNames:   cloneTurnToolNames(s.turnToolNames),
+		seedPrefixLen:   s.seedPrefixLen,
 		lastTotalTokens: s.lastTotalTokens,
 		updatedAt:       s.updatedAt,
 	}
@@ -236,6 +238,7 @@ type persistedSessionRecord struct {
 	MsgHashes       []string          `json:"msg_hashes"`
 	TurnMsgIDs      map[int]string    `json:"turn_msg_ids,omitempty"`
 	TurnToolNames   map[int][]string  `json:"turn_tool_names,omitempty"`
+	SeedPrefixLen   int               `json:"seed_prefix_len,omitempty"`
 	LastTotalTokens int               `json:"last_total_tokens,omitempty"`
 	UpdatedAt       int64             `json:"updated_at"`
 }
@@ -250,6 +253,7 @@ func encodeSessionRecord(s *acpSession) persistedSessionRecord {
 		MsgHashes:       make([]string, len(s.msgHashes)),
 		TurnMsgIDs:      s.turnMsgIDs,
 		TurnToolNames:   s.turnToolNames,
+		SeedPrefixLen:   s.seedPrefixLen,
 		LastTotalTokens: s.lastTotalTokens,
 		UpdatedAt:       s.updatedAt,
 	}
@@ -277,6 +281,9 @@ func decodeHash32(s string) ([32]byte, bool) {
 
 func decodeSessionRecord(rec persistedSessionRecord) (*acpSession, bool) {
 	if rec.SessionID == "" || len(rec.MsgHashes) == 0 {
+		return nil, false
+	}
+	if rec.SeedPrefixLen < 0 || rec.SeedPrefixLen >= len(rec.MsgHashes) {
 		return nil, false
 	}
 	// Drop legacy tool-bearing records that lack tool_tag at the load boundary:
@@ -320,6 +327,7 @@ func decodeSessionRecord(rec persistedSessionRecord) (*acpSession, bool) {
 		msgHashes:       hashes,
 		turnMsgIDs:      rec.TurnMsgIDs,
 		turnToolNames:   cloneTurnToolNames(rec.TurnToolNames),
+		seedPrefixLen:   rec.SeedPrefixLen,
 		lastTotalTokens: rec.LastTotalTokens,
 		updatedAt:       rec.UpdatedAt,
 	}, true
