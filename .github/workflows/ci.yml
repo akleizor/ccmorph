@@ -753,7 +753,7 @@ jobs:
 
   ci-gate:
     needs: [plan, build-core-linux, build-core-linux-main, lint-go, build-core-macos, test, test-go-macos, test-shell-linux, test-shell-macos, test-python-linux, test-python-macos, python-floor, install-check]
-    if: always() && needs.plan.outputs.inline_done != 'true'
+    if: always() && needs.plan.outputs.inline_done != 'true' && !(needs.plan.outputs.solo_job != '' && needs[needs.plan.outputs.solo_job].result == 'success' && success())
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     env:
