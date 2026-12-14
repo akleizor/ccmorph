@@ -7,6 +7,12 @@
 
 ## Unreleased
 
+## v0.6.17 — 2026-12-14
+
+### Fixed
+
+- `agyadapter`: harden multiplexed ACP client lifecycle, session isolation, and streaming parser — strict `sessionId` sink routing, decoupled per-turn sink queue eliminating `ResponseWriter` races and head-of-line blocking, lock-ordered `retireAsyncLocked` + `idleGen` + `bootCancel`, non-deadlocking `close()` and context-aware `send()` with write-error eviction, deferred `markLoaded` until `setModel`/`setEffort` succeed, upstream `session/close` cleanup on error/cancel/LRU eviction, per-turn fork tool-set tracking, upstream `stopReason` propagation, `bufio.Reader` for >4 MiB stdout lines, and stricter `tool_choice`/empty-`messages`/fence/`stop_sequences` handling (#1474).
+
 ## v0.6.16 — 2026-12-14
 
 ### Changed
