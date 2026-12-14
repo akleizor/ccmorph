@@ -7,6 +7,16 @@
 
 ## Unreleased
 
+## v0.6.18 — 2026-12-14
+
+### Added
+
+- `rc`: support multi-level 429 fallback chains in `inference=` (#1476).
+
+### Fixed
+
+- `agyadapter`: harden Remote Control and high-parallelism operation — decompress `Content-Encoding: gzip`/`x-gzip`/`deflate` request bodies on `/v1/messages` and `/v1/messages/count_tokens`, synchronize `context.AfterFunc` write-deadline reset and separate pre-write cancellation from `stdin.Write` errors so one disconnecting session never kills the shared `agy` process, mark `errACPCancelHung` dead immediately, raise stored session cap from 64 to 512 with off-lock snapshot encoding, dynamically clamp unsupported `thought_level` values along `profile.Efforts` with per-client caching, emit periodic SSE `ping` keepalives on open streams, validate fork tool compatibility against the fork turn's active tool set (`turnToolNames`), align post-tool closing-fence/stop-sequence parity between streaming and batch, and skip per-turn `session/close` RPCs once `SIGTERM` shutdown begins (#1479).
+
 ## v0.6.17 — 2026-12-14
 
 ### Fixed
