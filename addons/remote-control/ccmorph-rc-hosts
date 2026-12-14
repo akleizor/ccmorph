@@ -1042,20 +1042,7 @@ class Host:
         interrupt a terminal sends), wait for the log to confirm the environment
         was released, and only force it if the host ignores the request.
         """
-        if self.proc and self.proc.poll() is None:
-            mark = self.logfile.stat().st_size if self.logfile.exists() else 0
-            os.killpg(self.proc.pid, signal.SIGINT)
-            try:
-                self.proc.wait(GRACE_INTERRUPT)
-            except subprocess.TimeoutExpired:
-                os.killpg(self.proc.pid, signal.SIGTERM)
-                try:
-                    self.proc.wait(GRACE_TERM)
-                except subprocess.TimeoutExpired:
-                    os.killpg(self.proc.pid, signal.SIGKILL)
-                    self.proc.wait()
-            log(f"{self.folder}: stopped ({'environment released' if self.deregistered(mark) else 'no release reported'})")
-        self.proc = None
+        _stop_live([self])
 
     def bound_logs(self) -> None:
         """Cap a running host's own log and its debug logs: claude appends to them for
@@ -1080,7 +1067,7 @@ class Host:
                 pass
 
     def tend(self, now: float, may_start: bool = True) -> bool:
-        """Returns True if it launched a host (the caller starts at most one per tick)."""
+        """Returns True if it launched a host."""
         if self.proc is None:
             if now >= self.next_try and may_start:
                 try:
@@ -1110,6 +1097,79 @@ class Host:
         self.exited = rc
         log(f"{self.folder}: exited rc={rc} after {int(ran)}s; retry in {self.backoff}s (log: {self.logfile})")
         return False
+
+
+def _stop_live(targets: list[Host]) -> None:
+    """Signal all live hosts in `targets` simultaneously and wait out each
+    escalation stage (SIGINT -> SIGTERM -> SIGKILL) once across the batch."""
+    live: list[tuple[Host, int]] = []
+    for h in targets:
+        if h.proc and h.proc.poll() is None:
+            mark = h.logfile.stat().st_size if h.logfile.exists() else 0
+            live.append((h, mark))
+        else:
+            h.proc = None
+    if not live:
+        return
+
+    def send_all(batch: list[tuple[Host, int]], sig: int) -> None:
+        for h, _ in batch:
+            with suppress(ProcessLookupError):
+                os.killpg(h.proc.pid, sig)
+
+    def wait_all(batch: list[tuple[Host, int]], grace: float) -> list[tuple[Host, int]]:
+        if len(batch) == 1:
+            h, _ = batch[0]
+            try:
+                h.proc.wait(grace)
+                return []
+            except subprocess.TimeoutExpired:
+                return batch
+        deadline = time.monotonic() + grace
+        pending = list(batch)
+        while pending:
+            still = [(h, mark) for h, mark in pending if h.proc.poll() is None]
+            if not still:
+                return []
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                return still
+            # Wait briefly on the first survivor; wakes immediately when it exits
+            # without spinning the CPU while keeping latency under 50ms.
+            try:
+                still[0][0].proc.wait(min(0.05, remaining))
+            except subprocess.TimeoutExpired:
+                pass
+            pending = still
+        return []
+
+    send_all(live, signal.SIGINT)
+    survivors = wait_all(live, GRACE_INTERRUPT)
+    if survivors:
+        send_all(survivors, signal.SIGTERM)
+        survivors = wait_all(survivors, GRACE_TERM)
+    if survivors:
+        send_all(survivors, signal.SIGKILL)
+        for h, _ in survivors:
+            h.proc.wait()
+    for h, mark in live:
+        log(f"{h.folder}: stopped ({'environment released' if h.deregistered(mark) else 'no release reported'})")
+        h.proc = None
+
+
+_STOCK_HOST_STOP = Host.stop
+
+
+def stop_hosts(targets) -> None:
+    """Stop hosts in parallel so a reload or restart pays one grace window
+    instead of waiting sequentially for each host to deregister."""
+    hs = list(targets)
+    stock = [h for h in hs if type(h).stop is _STOCK_HOST_STOP and "stop" not in h.__dict__]
+    custom = [h for h in hs if not (type(h).stop is _STOCK_HOST_STOP and "stop" not in h.__dict__)]
+    if stock:
+        _stop_live(stock)
+    for h in custom:
+        h.stop()
 
 
 def days_setting(text: str, reader, default: float) -> float:
@@ -3718,6 +3778,7 @@ def main(argv: list[str]) -> int:
                 # a host's process starts, so a host whose permission or tiers changed has
                 # to be restarted to carry them. The shared edge pins tiers and model_map;
                 # a model_map-only change restarts only the edge, never folder bridges.
+                to_stop = []
                 for folder in list(hosts):
                     h = hosts[folder]
                     if (h.edge and h.route in routes and h.tiers == tiers[h.route]
@@ -3725,7 +3786,9 @@ def main(argv: list[str]) -> int:
                         continue
                     if (h.edge or want.get(folder) != (h.route, h.args) or h.tiers != tiers.get(h.route)
                             or h.permission != perm):
-                        hosts.pop(folder).stop()
+                        to_stop.append(hosts.pop(folder))
+                if to_stop:
+                    stop_hosts(to_stop)
                 # Every route owns its edge's log and state name, and a running edge
                 # owns its name ACROSS reloads: a route added later whose name is the
                 # same never moves that name off the live edge (#846). A name is one
@@ -3782,14 +3845,15 @@ def main(argv: list[str]) -> int:
             if after[1] is not None:           # acknowledged: our own edit, no reload churn
                 text, seen = after             # (unacknowledged: `text` stays the loaded config)
             log(f"{folder}: archived marker recorded")
-        # One launch per tick: every host starts its own adapter, which probes the
-        # gateway; a dozen probes at once exceed its 30s budget and all fail together.
-        now, launched, ready = time.time(), False, {}
+        # Launch every ready host in parallel: each route owns one shared edge
+        # that probes the gateway once, so folder hosts behind a ready edge
+        # connect locally and reconnect immediately with no per-tick stagger.
+        now, ready = time.time(), {}
         for folder, h in list(hosts.items()):
-            if not (launched or h.edge or h.route in ready):
+            if not h.edge and h.route not in ready:
                 ready[h.route] = edge_ready(h.route)   # once per route per tick (#381)
-            may_start = not launched and (h.edge or ready[h.route])
-            launched |= h.tend(now, may_start)
+            may_start = h.edge or ready[h.route]
+            h.tend(now, may_start)
             if h.exited is not None and h.session_id and h.archived():
                 hosts.pop(folder)
                 after = edit_config(config, folder, loaded=text)
@@ -3831,9 +3895,12 @@ def main(argv: list[str]) -> int:
                 if after is not None and after[1] is not None:  # acknowledged: our own edit
                     text, seen = after             # (unacknowledged: `text` stays the loaded config)
                 log(f"{folder}: {sid} archived and idle > {limit / 86400:g} days; line retired")
-        time.sleep(TICK)
-    for h in hosts.values():
-        h.stop()
+        waiting_for_edge = any(
+            not h.edge and h.proc is None and not ready.get(h.route, True)
+            for h in hosts.values()
+        )
+        time.sleep(0.1 if waiting_for_edge else TICK)
+    stop_hosts(hosts.values())
     unpublish_hosted()
     return 0
 

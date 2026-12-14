@@ -105,19 +105,25 @@ func (c sessionConfig) compatibleWith(want sessionConfig, wantTools []toolDef, c
 	return c.toolsCompatible(want, wantTools, checkTag)
 }
 
+// acpSeedFormatVersion versions the systemPrompt.append transcript wrapper so
+// persisted seeded sessions from an older wrapper format start cleanly fresh
+// instead of resuming with a mismatched systemPrompt.append string.
+const acpSeedFormatVersion = 2
+
 // acpSession records the conversation state held inside an ACP session so a
 // follow-up request can either continue the session in place, fork from an
 // earlier agent messageId on /rewind, resume across worker eviction or bridge
 // restart, or calibrate /v1/messages/count_tokens against agy's real usage.
 type acpSession struct {
-	sessionID       string
-	cfg             sessionConfig
-	msgHashes       [][32]byte
-	turnMsgIDs      map[int]string
-	turnToolNames   map[int][]string
-	seedPrefixLen   int
-	lastTotalTokens int
-	updatedAt       int64
+	sessionID        string
+	cfg              sessionConfig
+	msgHashes        [][32]byte
+	turnMsgIDs       map[int]string
+	turnToolNames    map[int][]string
+	seedPrefixLen    int
+	seedIncludesLast bool
+	lastTotalTokens  int
+	updatedAt        int64
 }
 
 func cloneTurnToolNames(src map[int][]string) map[int][]string {
@@ -136,14 +142,15 @@ func (s *acpSession) clone() *acpSession {
 		return nil
 	}
 	return &acpSession{
-		sessionID:       s.sessionID,
-		cfg:             s.cfg.clone(),
-		msgHashes:       slices.Clone(s.msgHashes),
-		turnMsgIDs:      maps.Clone(s.turnMsgIDs),
-		turnToolNames:   cloneTurnToolNames(s.turnToolNames),
-		seedPrefixLen:   s.seedPrefixLen,
-		lastTotalTokens: s.lastTotalTokens,
-		updatedAt:       s.updatedAt,
+		sessionID:        s.sessionID,
+		cfg:              s.cfg.clone(),
+		msgHashes:        slices.Clone(s.msgHashes),
+		turnMsgIDs:       maps.Clone(s.turnMsgIDs),
+		turnToolNames:    cloneTurnToolNames(s.turnToolNames),
+		seedPrefixLen:    s.seedPrefixLen,
+		seedIncludesLast: s.seedIncludesLast,
+		lastTotalTokens:  s.lastTotalTokens,
+		updatedAt:        s.updatedAt,
 	}
 }
 
@@ -229,33 +236,41 @@ func buildToolDigests(tools []toolDef) map[string][32]byte {
 // persistedSessionRecord stores only opaque IDs, SHA-256 digests, and token
 // counts on disk — never prompt text, tool payloads, or secrets.
 type persistedSessionRecord struct {
-	SessionID       string            `json:"session_id"`
-	Fingerprint     string            `json:"fingerprint"`
-	Effort          string            `json:"effort,omitempty"`
-	HasTools        bool              `json:"has_tools,omitempty"`
-	ToolTag         string            `json:"tool_tag,omitempty"`
-	ToolDigests     map[string]string `json:"tool_digests,omitempty"`
-	MsgHashes       []string          `json:"msg_hashes"`
-	TurnMsgIDs      map[int]string    `json:"turn_msg_ids,omitempty"`
-	TurnToolNames   map[int][]string  `json:"turn_tool_names,omitempty"`
-	SeedPrefixLen   int               `json:"seed_prefix_len,omitempty"`
-	LastTotalTokens int               `json:"last_total_tokens,omitempty"`
-	UpdatedAt       int64             `json:"updated_at"`
+	SessionID        string            `json:"session_id"`
+	Fingerprint      string            `json:"fingerprint"`
+	Effort           string            `json:"effort,omitempty"`
+	HasTools         bool              `json:"has_tools,omitempty"`
+	ToolTag          string            `json:"tool_tag,omitempty"`
+	ToolDigests      map[string]string `json:"tool_digests,omitempty"`
+	MsgHashes        []string          `json:"msg_hashes"`
+	TurnMsgIDs       map[int]string    `json:"turn_msg_ids,omitempty"`
+	TurnToolNames    map[int][]string  `json:"turn_tool_names,omitempty"`
+	SeedPrefixLen    int               `json:"seed_prefix_len,omitempty"`
+	SeedIncludesLast bool              `json:"seed_includes_last,omitempty"`
+	SeedVersion      int               `json:"seed_version,omitempty"`
+	LastTotalTokens  int               `json:"last_total_tokens,omitempty"`
+	UpdatedAt        int64             `json:"updated_at"`
 }
 
 func encodeSessionRecord(s *acpSession) persistedSessionRecord {
+	seedVer := 0
+	if s.seedPrefixLen > 0 {
+		seedVer = acpSeedFormatVersion
+	}
 	rec := persistedSessionRecord{
-		SessionID:       s.sessionID,
-		Fingerprint:     hex.EncodeToString(s.cfg.fingerprint[:]),
-		Effort:          s.cfg.effort,
-		HasTools:        s.cfg.hasTools,
-		ToolTag:         s.cfg.toolTag,
-		MsgHashes:       make([]string, len(s.msgHashes)),
-		TurnMsgIDs:      s.turnMsgIDs,
-		TurnToolNames:   s.turnToolNames,
-		SeedPrefixLen:   s.seedPrefixLen,
-		LastTotalTokens: s.lastTotalTokens,
-		UpdatedAt:       s.updatedAt,
+		SessionID:        s.sessionID,
+		Fingerprint:      hex.EncodeToString(s.cfg.fingerprint[:]),
+		Effort:           s.cfg.effort,
+		HasTools:         s.cfg.hasTools,
+		ToolTag:          s.cfg.toolTag,
+		MsgHashes:        make([]string, len(s.msgHashes)),
+		TurnMsgIDs:       s.turnMsgIDs,
+		TurnToolNames:    s.turnToolNames,
+		SeedPrefixLen:    s.seedPrefixLen,
+		SeedIncludesLast: s.seedIncludesLast,
+		SeedVersion:      seedVer,
+		LastTotalTokens:  s.lastTotalTokens,
+		UpdatedAt:        s.updatedAt,
 	}
 	for i, h := range s.msgHashes {
 		rec.MsgHashes[i] = hex.EncodeToString(h[:])
@@ -284,6 +299,12 @@ func decodeSessionRecord(rec persistedSessionRecord) (*acpSession, bool) {
 		return nil, false
 	}
 	if rec.SeedPrefixLen < 0 || rec.SeedPrefixLen >= len(rec.MsgHashes) {
+		return nil, false
+	}
+	if rec.SeedPrefixLen > 0 && rec.SeedVersion != acpSeedFormatVersion {
+		return nil, false
+	}
+	if rec.SeedPrefixLen == 0 && rec.SeedIncludesLast {
 		return nil, false
 	}
 	// Drop legacy tool-bearing records that lack tool_tag at the load boundary:
@@ -324,12 +345,13 @@ func decodeSessionRecord(rec persistedSessionRecord) (*acpSession, bool) {
 			toolTag:     rec.ToolTag,
 			toolDigests: toolDigests,
 		},
-		msgHashes:       hashes,
-		turnMsgIDs:      rec.TurnMsgIDs,
-		turnToolNames:   cloneTurnToolNames(rec.TurnToolNames),
-		seedPrefixLen:   rec.SeedPrefixLen,
-		lastTotalTokens: rec.LastTotalTokens,
-		updatedAt:       rec.UpdatedAt,
+		msgHashes:        hashes,
+		turnMsgIDs:       rec.TurnMsgIDs,
+		turnToolNames:    cloneTurnToolNames(rec.TurnToolNames),
+		seedPrefixLen:    rec.SeedPrefixLen,
+		seedIncludesLast: rec.SeedIncludesLast,
+		lastTotalTokens:  rec.LastTotalTokens,
+		updatedAt:        rec.UpdatedAt,
 	}, true
 }
 

@@ -46,9 +46,10 @@ func lockFile(path string, how int) (*os.File, error) {
 // that never answers to model a slow bridge.
 var probeBridge = listsModel
 
-// probeAgyCore reads a live agy-serve bridge's binary identity header; a test
-// swaps it to model an outdated or upgraded core binary.
-var probeAgyCore = fetchBridgeCoreID
+// probeAgyCore reads a live agy-serve bridge's /health response and binary
+// identity header; ok is false on any transport error or non-200 status so a
+// transient probe blip never marks a healthy bridge stale.
+var probeAgyCore = probeHealth
 
 // selfCoreID returns this ccmorph-core binary's identity; a test swaps it to
 // model a binary upgrade without replacing the test binary on disk.
@@ -65,18 +66,26 @@ func isAgyBridge(pid int) bool {
 }
 
 // staleAgyBridge reports whether a live agy-serve bridge was started from a
-// different ccmorph-core binary than the caller (e.g. after a Homebrew upgrade).
-// External cliproxyapi bridges are never marked stale here.
-func staleAgyBridge(pid, port string) bool {
+// strictly older ccmorph-core binary than the caller (e.g. after a Homebrew
+// upgrade). External cliproxyapi bridges, transient /health probe failures,
+// and newer bridges are never marked stale here.
+func staleAgyBridge(pid, port, tmp string) bool {
 	n, err := strconv.Atoi(pid)
 	if err != nil || !isAgyBridge(n) {
+		return false
+	}
+	if yours, _ := owns(n, tmp); !yours {
 		return false
 	}
 	want := selfCoreID()
 	if want == "" {
 		return false
 	}
-	return probeAgyCore(port) != want
+	got, ok := probeAgyCore(port)
+	if !ok {
+		return false
+	}
+	return IsCoreIdentityOlder(got, want)
 }
 
 // bridgeProbeTries bounds how often a launch asks a recorded bridge whether it
@@ -144,21 +153,22 @@ func AcquireBridge(root, name string, start func() (pid, port, key, tmp string, 
 		return nil, false, fmt.Errorf("could not lock %s: %w", files[2], err)
 	}
 	b := &SharedBridge{mutex: base + ".lock", state: base, users: users}
+	var replacePID, replaceTmp string
 	if raw, err := os.ReadFile(base); err == nil {
 		pid, port, key, tmp, ok := parseHandle(string(raw))
 		if ok && answers(pid, port, key, tmp, held) {
-			if !staleAgyBridge(pid, port) {
+			if !staleAgyBridge(pid, port, tmp) {
 				b.PID, b.Port, b.Key, b.TmpDir = pid, port, key, tmp
 				return b, true, nil
 			}
-			// An agy-serve started by an older ccmorph-core binary must not
-			// keep serving upgraded launches. Stop it right away when nobody
-			// else holds it; when another live session still holds it, leave
-			// the old process for in-flight turns and record the fresh bridge
-			// for new sessions (RetireRoute stops the superseded bridge once
-			// its old holder exits).
+			// An agy-serve started by a strictly older ccmorph-core binary must
+			// not keep serving upgraded launches. Start and record the fresh
+			// bridge FIRST so a failed launch never turns an upgrade check into
+			// an outage. Once recorded: if nobody else held the old bridge, stop
+			// it right away; if another live session still holds it, leave it
+			// for in-flight turns (agy-serve self-retires once superseded + idle).
 			if !held {
-				stopIfOurs(pid, tmp)
+				replacePID, replaceTmp = pid, tmp
 			}
 		} else if ok {
 			stopIfOurs(pid, tmp) // a stuck bridge would still refresh the token
@@ -181,6 +191,9 @@ func AcquireBridge(root, name string, start func() (pid, port, key, tmp string, 
 		os.Remove(base)
 		users.Close()
 		return nil, false, fmt.Errorf("could not record the bridge for '%s' in %s (%v); stopped it, so no second bridge shares its login", name, base, werr)
+	}
+	if replacePID != "" {
+		stopIfOurs(replacePID, replaceTmp)
 	}
 	return b, true, nil
 }

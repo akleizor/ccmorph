@@ -23,6 +23,10 @@ import (
 	"github.com/akleizor/ccmorph/util"
 )
 
+func init() {
+	util.SetCoreVersion(cli.Version)
+}
+
 // commands is every first word the core answers to; the usage line is built
 // from it, so a new command is listed once. Each runs on the words after its
 // name and does not return.

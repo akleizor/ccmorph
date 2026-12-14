@@ -9,11 +9,19 @@ import (
 	"os"
 	"os/signal"
 	"path/filepath"
+	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall"
+	"time"
 
 	"github.com/akleizor/ccmorph/util"
 	"github.com/akleizor/ccmorph/util/paths"
+)
+
+var (
+	supersededCheckInterval = 5 * time.Second
+	supersededIdleGrace     = 30 * time.Second
 )
 
 // Serve is `ccmorph-core agy-serve --port N --tmp <dir> [--agy path]`: the
@@ -29,6 +37,7 @@ func Serve(args []string) int {
 	port := fs.Int("port", 0, "loopback port (0 picks a free one)")
 	tmp := fs.String("tmp", "", "this bridge's scratch dir, named in argv for ownership and empty workdir")
 	agy := fs.String("agy", "agy", "agy executable")
+	bridgeState := fs.String("bridge-state", "", "bridge handle file to watch for supersession self-retirement")
 	if err := fs.Parse(args); err != nil {
 		return 2
 	}
@@ -85,7 +94,50 @@ func Serve(args []string) int {
 		PathLog:          os.Stderr,
 		BinaryID:         util.CurrentCoreIdentity(),
 	}
+	s.touchActivity()
+	var supersededShutdown atomic.Bool
+	// Remove our scratch dir AFTER s.Close() completes when retiring because a
+	// newer ccmorph-core bridge superseded our handle (crash-safe retirement
+	// even if every prior holder crashed or newer holders keep .users locked).
+	defer func() {
+		if supersededShutdown.Load() && *tmp != "" && strings.Contains(filepath.Base(*tmp), "ccmorph-bridge-") {
+			_ = os.RemoveAll(*tmp)
+		}
+	}()
 	defer s.Close()
+	if *bridgeState != "" && *tmp != "" {
+		bg.Add(1)
+		go func() {
+			defer bg.Done()
+			ticker := time.NewTicker(supersededCheckInterval)
+			defer ticker.Stop()
+			var supersededAt time.Time
+			for {
+				select {
+				case <-baseCtx.Done():
+					return
+				case <-ticker.C:
+					if !util.BridgeSuperseded(*bridgeState, *tmp) {
+						supersededAt = time.Time{}
+						continue
+					}
+					if supersededAt.IsZero() {
+						supersededAt = time.Now()
+					}
+					inFlight, lastActive := s.Activity()
+					idleSince := supersededAt
+					if lastActive.After(idleSince) {
+						idleSince = lastActive
+					}
+					if inFlight == 0 && time.Since(idleSince) >= supersededIdleGrace {
+						supersededShutdown.Store(true)
+						cancelAll()
+						return
+					}
+				}
+			}
+		}()
+	}
 	// Prewarm the shared multiplexed ACP client in the background so the first
 	// turn skips agy's language-server cold boot; joining it in bg guarantees
 	// SIGTERM reaps its process group before Serve returns.
