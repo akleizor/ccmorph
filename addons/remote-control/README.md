@@ -141,9 +141,10 @@ always signs in with the account profile's own claude.ai login.
 ## Switch inference live
 
 ```sh
-ccmorph-rc <route-profile> --switch  # every host's next turn goes to that profile
-ccmorph-rc <route-profile> --switch  # an account profile the phone signs in with (Anthropic, its own quota)
-ccmorph-rc <route-profile> --switch  # back to the edge's route
+ccmorph-rc <route-profile> --switch           # every host's next turn goes to that profile
+ccmorph-rc <p1>,<p2> --switch                 # ordered 429 fallback chain (p1 -> p2 -> route)
+ccmorph-rc <route-profile> --switch           # an account profile the phone signs in with (Anthropic, its own quota)
+ccmorph-rc <route-profile> --switch           # back to the edge's route
 ```
 
 No host restarts and no session is interrupted: each proxy reads the switch on every

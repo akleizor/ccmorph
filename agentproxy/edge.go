@@ -437,11 +437,12 @@ func (e *Edge) Run(done <-chan struct{}, stop func()) {
 
 // edgeState is what the edge decided about one request, kept for its reply.
 type edgeState struct {
-	asked, via string // the word the pick set; what routed it (the route after a fallback)
-	account    bool   // the account word: a first-party call left on the session's login
-	inference  bool   // the request as it came was a first-party inference turn
-	origPath   string // original /v1/messages path before target base-path join
-	origQuery  string // original query string
+	asked, via string   // the word the pick set; what routed it (the route after a fallback)
+	chain      []string // ordered fallback targets for this request (terminates in "route", or ["account"])
+	account    bool     // the account word: a first-party call left on the session's login
+	inference  bool     // the request as it came was a first-party inference turn
+	origPath   string   // original /v1/messages path before target base-path join
+	origQuery  string   // original query string
 	// The body as its sender meant it, decoded once (coding.go), and the coding
 	// it came in, so a changed body goes on encoded the same way.
 	plain     []byte
@@ -536,22 +537,39 @@ func (e *Edge) plainBody(r *http.Request, d *decision, limit int64) ([]byte, err
 }
 
 // route sends an inference request where its word says: the agent's pick when
-// given (word), else its session's own word, else the switch every host shares.
+// given (word), else its session's own chain, else the switch chain every host
+// shares.
 func (e *Edge) route(r *http.Request, u *url.URL, d *decision, word, via, model string) error {
 	es := d.edge
+	now := time.Now()
 	target := word
 	if target == "" {
-		// switchSelection is the word's one owner, shared with the hook's
+		// switchChain is the switch file's one owner, shared with the hook's
 		// read-only EdgeSessionProfile so both readers answer one question
 		// the same way (#1187).
-		target, via = switchSelection(e.Inference, r.Header.Get(SessionHeader))
-	}
-	if e.isBackedOff(target, time.Now()) {
-		e.logf("fallback  %s backed off; routing %s %s%s to route", target, r.Method, u.Path, via)
-		target, model, via = "route", "", via+" (quota fallback)"
-	}
-	if word == "" {
+		var chain []string
+		chain, via = switchChain(e.Inference, r.Header.Get(SessionHeader))
+		es.chain = chain
+		target = chain[0]
+		if e.isBackedOff(target, now) {
+			if next, ok := e.nextFallback(chain, target, nil, now); ok {
+				e.logf("fallback  %s backed off; routing %s %s%s to %s", target, r.Method, u.Path, via, next)
+				target, via = next, via+" (quota fallback)"
+			}
+		}
 		target, via = e.pinned(r, d, target, via)
+	} else {
+		if len(es.chain) == 0 {
+			if word == "route" || word == "account" {
+				es.chain = []string{word}
+			} else {
+				es.chain = []string{word, "route"}
+			}
+		}
+		if e.isBackedOff(target, now) {
+			e.logf("fallback  %s backed off; routing %s %s%s to route", target, r.Method, u.Path, via)
+			target, model, via = "route", "", via+" (quota fallback)"
+		}
 	}
 	if target == "account" {
 		// A legitimate first-party call: left untouched on the session's own
@@ -587,9 +605,19 @@ func (e *Edge) route(r *http.Request, u *url.URL, d *decision, word, via, model 
 				}
 				e.logf("%s", lostEndpointNote(target, e.bridge(), e.Parent, session, e.ParentStarted))
 			}
-			// The pick named an endpoint this proxy does not hold: the request
-			// takes the route as it is, not the pick's model for another backend.
+			// The pick named an endpoint this proxy does not hold: try the next
+			// held, non-backed-off fallback in the chain (or base route), without
+			// carrying the missing target's model pick.
 			target, model = "route", ""
+			if fb, ok := e.nextFallback(es.chain, es.asked, nil, now); ok && fb != "route" {
+				if ep, ok := e.endpoint(fb); ok {
+					base, err := url.Parse(ep.upstream)
+					if err != nil {
+						return err
+					}
+					up, key, tiers, modelMap, isRoute, target = base, ep.key, ep.tiers, ep.modelMap, false, fb
+				}
+			}
 		}
 	}
 	model = pickModel(model, tiers, modelMap)
@@ -678,35 +706,75 @@ func parseRetryAfter(hdr string, now time.Time) time.Duration {
 	return d
 }
 
-// noteQuotaBackoff puts profile on quota cooldown after a 429 and moves any
-// active tool-loop pin for (session, agent) to "route" so the rest of the loop
-// stays off the exhausted profile.
-func (e *Edge) noteQuotaBackoff(profile, retryAfter, session, agent string) {
+// nextFallback returns the next servable candidate in chain after failed that
+// has not been tried yet and is not on 429 cooldown. Automatic fallback never
+// returns "account".
+func (e *Edge) nextFallback(chain []string, failed string, tried map[string]bool, now time.Time) (string, bool) {
+	servable := func(c string) bool {
+		if c == "" || c == "account" || c == failed || tried[c] {
+			return false
+		}
+		if c == "route" {
+			return true
+		}
+		if e.isBackedOff(c, now) {
+			return false
+		}
+		_, ok := e.endpoint(c)
+		return ok
+	}
+	start := 0
+	for i, w := range chain {
+		if w == failed {
+			start = i + 1
+			break
+		}
+	}
+	for _, c := range chain[start:] {
+		if servable(c) {
+			return c, true
+		}
+	}
+	for _, c := range chain[:start] {
+		if servable(c) {
+			return c, true
+		}
+	}
+	return "", false
+}
+
+// noteQuotaBackoff puts profile on quota cooldown after a 429.
+func (e *Edge) noteQuotaBackoff(profile, retryAfter string) {
 	now := time.Now()
 	d := parseRetryAfter(retryAfter, now)
 	e.mu.Lock()
 	e.backoff[profile] = now.Add(d)
 	e.mu.Unlock()
-	if session != "" {
-		e.pins.set(pinKey(session, agent), "route", " (quota fallback)", now)
-	}
-	e.logf("fallback  %s returned 429; falling back to route (cooldown %s)", profile, d.Round(time.Second))
+	e.logf("fallback  %s returned 429 (cooldown %s)", profile, d.Round(time.Second))
 }
 
-// prepareRouteFallback rebuilds a switched-profile inference request from its
-// un-mutated plain body so the edge can replay it transparently on its base
-// route (never on "account").
-func (e *Edge) prepareRouteFallback(orig *http.Request, d *decision, routeProfile string) (*http.Request, error) {
+// prepareFallback rebuilds a switched-profile inference request from its
+// un-mutated plain body so the edge can replay it transparently on target
+// (another held fallback profile or the base "route", never "account").
+func (e *Edge) prepareFallback(orig *http.Request, d *decision, target, billedProfile string) (*http.Request, error) {
 	es := d.edge
 	if es == nil || !es.decoded {
 		return nil, errors.New("fallback request body not buffered")
 	}
+	if target == "" || target == "account" {
+		return nil, fmt.Errorf("refusing fallback target %q", target)
+	}
+	chain := es.chain
 	d.body = encodeBody(es.plain, es.coding)
-	if err := e.route(orig, &url.URL{Path: es.origPath, RawQuery: es.origQuery}, d, "route", " (quota fallback)", ""); err != nil {
+	if err := e.route(orig, &url.URL{Path: es.origPath, RawQuery: es.origQuery}, d, target, " (quota fallback)", ""); err != nil {
 		return nil, err
 	}
+	es.chain = chain
 	d.dialed = ""
-	d.billedProfile = routeProfile
+	d.billedProfile = billedProfile
+	if session := orig.Header.Get(SessionHeader); session != "" {
+		e.pins.set(pinKey(session, orig.Header.Get(AgentHeader)), target, " (quota fallback)", time.Now())
+	}
 	retry := orig.Clone(orig.Context())
 	applyDecision(retry, d)
 	return retry, nil

@@ -6229,12 +6229,13 @@ def _switcher(m, monkeypatch, tmp_path):
                 child.rc = 1                         # a later switch landed first: it refuses
                 return
             if word != "route" and child.edge is not None:
-                hid = f"hand-{len(children)}-{child.word}"
-                took(m.INFERENCE.parent / f"switch-{word}.json", json.dumps(
-                    {"edge": child.edge, "edge_started": child.started, "id": hid}).encode())
-                (m.INFERENCE.parent / f"up-{word}.json").write_text(json.dumps(
-                    {"edge": child.edge, "edge_started": child.started, "upstream": "http://127.0.0.1:45111",
-                     "tiers": {}, "hand": hid}))
+                for target in word.split(","):
+                    hid = f"hand-{len(children)}-{target}"
+                    took(m.INFERENCE.parent / f"switch-{target}.json", json.dumps(
+                        {"edge": child.edge, "edge_started": child.started, "id": hid}).encode())
+                    (m.INFERENCE.parent / f"up-{target}.json").write_text(json.dumps(
+                        {"edge": child.edge, "edge_started": child.started, "upstream": "http://127.0.0.1:45111",
+                         "tiers": {}, "hand": hid}))
         child.rc = rc_
     def proxy_restart(pid):
         (m.INFERENCE.parent / f"held.{pid}.json").write_text(json.dumps(
@@ -6688,6 +6689,38 @@ def test_rehand_orders_the_words_and_writes_none_of_them(tmp_path, monkeypatch, 
     sw.tend(len(expected))
     assert len(w.children) == len(expected)                             # held: nothing further asked
     assert m.INFERENCE.read_text() == shared + "\n"                     # upkeep wrote no word
+
+
+def test_switcher_multi_fallback_applies_and_rehands_each_profile(tmp_path, monkeypatch):
+    """Multi-level `inference=agy, codex` dispatches the canonical chain once,
+    records the literal ask (no reload loop), and re-hands each profile after a
+    proxy restart without rewriting the switch file."""
+    m = load()
+    w = _switcher(m, monkeypatch, tmp_path)
+    w.edge("llmgate", 500)
+    sw = m.Switcher()
+    sw.reload("agy, codex")
+    sw.tend(0)
+    assert len(w.children) == 1
+    assert w.children[0].word == "agy,codex" and not w.children[0].rehand
+    w.finish(w.children[0])
+    sw.tend(1)
+    assert sw.done == "agy, codex"
+    assert m.WANTED.read_text().strip() == "agy, codex"
+    assert m.INFERENCE.read_text() == "agy,codex\n"
+    assert len(w.children) == 1                                         # settled: no extra child
+
+    # After a proxy restart (all held endpoints lost), rehand brings each profile back individually.
+    w.proxy_restart(500)
+    sw.tend(2)
+    assert w.children[1].word == "agy" and w.children[1].rehand
+    w.finish(w.children[1])
+    sw.tend(3)
+    assert w.children[2].word == "codex" and w.children[2].rehand
+    w.finish(w.children[2])
+    sw.tend(4)
+    assert len(w.children) == 3
+    assert m.INFERENCE.read_text() == "agy,codex\n"
 
 
 @pytest.mark.parametrize("shared, files, failing, expected_first", [

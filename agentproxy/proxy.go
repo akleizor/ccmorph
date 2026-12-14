@@ -386,8 +386,9 @@ func (f failClosed) RoundTrip(r *http.Request) (*http.Response, error) {
 }
 
 // quotaFallback wraps failClosed for edge proxies: when a switched profile
-// answers 429 (quota exhausted), it puts that profile on cooldown and replays
-// the request transparently on the edge's base route (never on "account").
+// answers 429 (quota exhausted), it puts that profile on cooldown and walks
+// the request's fallback chain (other held profiles, ending at the edge's base
+// "route", never Anthropic first-party "account").
 type quotaFallback struct {
 	next  http.RoundTripper
 	proxy *Proxy
@@ -402,29 +403,59 @@ func (q quotaFallback) RoundTrip(r *http.Request) (*http.Response, error) {
 	if d == nil || d.edge == nil || !d.edge.inference {
 		return resp, nil
 	}
-	failed := d.edge.via
-	if failed == "" || failed == "route" || failed == "account" {
-		return resp, nil
+	tried := map[string]bool{}
+	for {
+		failed := d.edge.via
+		if failed == "" || failed == "route" || failed == "account" {
+			return resp, nil
+		}
+		tried[failed] = true
+		now := time.Now()
+		q.proxy.Edge.noteQuotaBackoff(failed, resp.Header.Get("Retry-After"))
+		if !d.edge.decoded {
+			return resp, nil
+		}
+		var lastBlocked *http.Response
+		var retryReq *http.Request
+		for {
+			nextTarget, ok := q.proxy.Edge.nextFallback(d.edge.chain, failed, tried, now)
+			if !ok {
+				if lastBlocked != nil {
+					if resp.Body != nil {
+						_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
+						resp.Body.Close()
+					}
+					return lastBlocked, nil
+				}
+				return resp, nil
+			}
+			tried[nextTarget] = true
+			billed := nextTarget
+			if nextTarget == "route" {
+				billed = q.proxy.Profile
+			}
+			if limit, spent, exceeded := q.proxy.gateBudget(d, billed); exceeded {
+				q.proxy.Logf("agent proxy: fallback blocked %s %s on %s (monthly budget $%.2f / $%.2f)", r.Method, d.edge.origPath, billed, spent, limit)
+				lastBlocked, _ = budgetErrorResponse(r, billed, spent, limit)
+				continue
+			}
+			if resp.Body != nil {
+				_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
+				resp.Body.Close()
+			}
+			var prepErr error
+			retryReq, prepErr = q.proxy.Edge.prepareFallback(r, d, nextTarget, billed)
+			if prepErr != nil {
+				q.proxy.Edge.logf("fallback  %s -> %s failed: %v", failed, nextTarget, prepErr)
+				return nil, prepErr
+			}
+			break
+		}
+		resp, err = q.next.RoundTrip(retryReq)
+		if err != nil || resp == nil || resp.StatusCode != http.StatusTooManyRequests {
+			return resp, err
+		}
 	}
-	q.proxy.Edge.noteQuotaBackoff(failed, resp.Header.Get("Retry-After"), r.Header.Get(SessionHeader), r.Header.Get(AgentHeader))
-	if !d.edge.decoded {
-		return resp, nil
-	}
-	if resp.Body != nil {
-		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
-		resp.Body.Close()
-	}
-	if limit, spent, exceeded := q.proxy.gateBudget(d, q.proxy.Profile); exceeded {
-		q.proxy.Logf("agent proxy: fallback blocked %s %s on %s (monthly budget $%.2f / $%.2f)", r.Method, d.edge.origPath, q.proxy.Profile, spent, limit)
-		blocked, _ := budgetErrorResponse(r, q.proxy.Profile, spent, limit)
-		return blocked, nil
-	}
-	retryReq, prepErr := q.proxy.Edge.prepareRouteFallback(r, d, q.proxy.Profile)
-	if prepErr != nil {
-		q.proxy.Edge.logf("fallback  %s -> route failed: %v", failed, prepErr)
-		return nil, prepErr
-	}
-	return q.next.RoundTrip(retryReq)
 }
 
 // read buffers the request body as it came (body) and decoded (plain).

@@ -3423,7 +3423,7 @@ class Switcher:
                 else:                        # it landed, then a newer switch replaced it
                     log(f"inference: {word} landed, then the switch was set to {self.base} by hand")
                 if applies:
-                    self.record_after(word)
+                    self.record_after(context if context is not None else word)
                 self.failed.pop(word, None)  # the word is served again: it is no longer behind
             else:
                 if not applies:          # a re-hand that failed goes behind the words that have not
@@ -3485,7 +3485,8 @@ class Switcher:
                 log(f"inference: {word} for every proxy")
                 return
             n, edge = self.edge()
-            if live == word and self.held(word, edge):
+            targets = word.split(",")
+            if live == word and all(self.held(p, edge) for p in targets):
                 self.record(ask)
                 self.failure = None
                 log(f"inference: {word} live")
@@ -3493,7 +3494,7 @@ class Switcher:
             if n != 1:
                 self.say(f"inference: {word} waits for exactly one live shared edge ({n} live)")
                 return
-            self.dispatch(word, applies=True)    # --switch itself names any refusal (switch.log)
+            self.dispatch(word, applies=True, context=ask)    # --switch itself names any refusal (switch.log)
             self.failure = None
         except OSError as e:
             self.fail((word, type(e).__name__, e.errno),
@@ -3533,8 +3534,12 @@ class Switcher:
         never asked about. A word whose re-hand child failed goes behind the
         words that have not, so one broken word cannot keep another session's
         pick unserved (GH-977)."""
-        words = list(dict.fromkeys([live_word(), *self.session_words()]))
-        words = [w for w in words if w not in (None, "account", "route") and SWITCH_WORD.fullmatch(w)]
+        words = list(dict.fromkeys(
+            p
+            for entry in (live_word(), *self.session_words()) if entry
+            for p in (part.strip() for part in entry.split(","))
+            if p not in ("", "account", "route") and SWITCH_WORD.fullmatch(p)
+        ))
         self.failed = {w: k for w, k in self.failed.items() if w in words}   # a word nothing names keeps no mark
         if not words:
             self.not_held.clear()

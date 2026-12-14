@@ -2216,3 +2216,35 @@ def test_a_rehand_of_a_profile_another_edge_serves_exits_nonzero(tmp_path, monke
         rc.switch("gw", "me", rehand=True)
     assert e.value.code == rc.REHAND_NOT_HELD != 0
     assert not (rc.STATE / "switch-gw.json").exists()
+
+
+def test_inference_word_resolves_multi_fallback_chains(monkeypatch):
+    rc = _launcher()
+    monkeypatch.setattr(rc, "live_edge", lambda p: {"pid": 1} if p == "llmgate" else None)
+    assert rc.inference_word("agy,codex", "me") == "agy,codex"
+    assert rc.inference_word(" agy , codex , agy ", "me") == "agy,codex"
+    assert rc.inference_word("agy,llmgate", "me") == "agy"
+    assert rc.inference_word("agy,llmgate,codex", "me") == "agy"
+    assert rc.inference_word("llmgate,codex", "me") == "route"
+    assert rc.inference_word("agy,me,codex", "me") == "agy,codex"
+    assert rc.inference_word("me", "me") == "account"
+
+
+def test_switch_multi_fallback_hands_off_all_profiles_and_lands_chain(tmp_path, monkeypatch):
+    rc, _ = _switch_state(tmp_path, monkeypatch)
+    rc.switch("agy, codex", "me")
+    assert (rc.STATE / "switch-agy.json").exists()
+    assert (rc.STATE / "switch-codex.json").exists()
+    assert (rc.STATE / "up-agy.json").exists()
+    assert (rc.STATE / "up-codex.json").exists()
+    assert (rc.STATE / "inference").read_text() == "agy,codex\n"
+
+
+def test_switch_multi_fallback_rejects_account_and_empty_segments(tmp_path, monkeypatch):
+    rc, _ = _switch_state(tmp_path, monkeypatch)
+    for bad in ("agy,me", "agy,account", "agy,,codex", ",agy"):
+        with pytest.raises(SystemExit):
+            rc.switch(bad, "me")
+    with pytest.raises(SystemExit):
+        rc.switch("agy,codex", "me", rehand=True)
+    assert not (rc.STATE / "inference").exists()
