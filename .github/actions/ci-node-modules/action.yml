@@ -1,0 +1,66 @@
+name: CI host-local node_modules cache
+description: Reuse a persistent lockfile-keyed node_modules tree via read-only same-FS hardlink/CoW clone.
+inputs:
+  dir:
+    description: Working directory containing package.json and lockfile
+    required: false
+    default: "."
+  install_cmd:
+    description: Install command when cache misses
+    required: false
+    default: "npm ci --no-audit --no-fund"
+runs:
+  using: composite
+  steps:
+    - shell: bash
+      env:
+        PKG_DIR: ${{ inputs.dir }}
+        INSTALL_CMD: ${{ inputs.install_cmd }}
+      run: |
+        set -euo pipefail
+        cd "$PKG_DIR"
+        repo="$(basename "$GITHUB_REPOSITORY")"
+        subdir_tag="$(printf '%s' "$PKG_DIR" | tr '/.' '__' | tr -cd 'A-Za-z0-9_-')"
+        [ -n "$subdir_tag" ] || subdir_tag="root"
+        hash_cmd="sha256sum"
+        command -v sha256sum >/dev/null 2>&1 || hash_cmd="shasum -a 256"
+        key="$(
+          {
+            if [ -f package-lock.json ]; then
+              cat package-lock.json
+            elif [ -f pnpm-lock.yaml ]; then
+              cat pnpm-lock.yaml
+            elif [ -f bun.lock ]; then
+              cat bun.lock
+            elif [ -f package.json ]; then
+              cat package.json
+            fi
+            printf '\n%s|%s|%s\n' "$(uname -sm)" "$(node -v 2>/dev/null || echo none)" "$INSTALL_CMD"
+          } | $hash_cmd | awk '{print $1}'
+        )"
+        root="$HOME/.cache/${repo}-${subdir_tag}-nm-v1"
+        cached="$root/$key"
+        mkdir -p "$root/.runs"
+        if [ ! -f "$cached/.deps-ready" ]; then
+          tmp_dir="$(mktemp -d "$root/.tmp-${key}-XXXXXX")"
+          rm -rf node_modules
+          bash -c "$INSTALL_CMD"
+          mv node_modules "$tmp_dir/node_modules"
+          touch "$tmp_dir/node_modules/.deps-ready"
+          find "$tmp_dir/node_modules" -type f -exec chmod a-w {} + 2>/dev/null || true
+          if ! python3 -c 'import os, sys; os.rename(sys.argv[1], sys.argv[2])' "$tmp_dir/node_modules" "$cached" 2>/dev/null; then
+            chmod -R u+w "$tmp_dir" 2>/dev/null || true
+            rm -rf "$tmp_dir"
+          else
+            rmdir "$tmp_dir" 2>/dev/null || rm -rf "$tmp_dir"
+          fi
+        fi
+        job_dir="$(mktemp -d "$root/.runs/${GITHUB_RUN_ID:-0}-${GITHUB_JOB:-job}-XXXXXX")"
+        job_nm="$job_dir/node_modules"
+        rm -rf node_modules
+        if [ "$(uname -s)" = "Darwin" ]; then
+          cp -cRP "$cached" "$job_nm" 2>/dev/null || cp -a "$cached" "$job_nm"
+        else
+          cp -al "$cached" "$job_nm"
+        fi
+        ln -sfn "$job_nm" node_modules
