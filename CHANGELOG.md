@@ -7,6 +7,13 @@
 
 ## Unreleased
 
+## v0.6.23 — 2026-12-15
+
+### Fixed
+
+- `util`, `cli`, `agyadapter`: add per-bridge `<TmpDir>/.holders` locks (and `CCMORPH_BRIDGE_HOLDERS` in `route-hold`) so superseded `agy-serve` instances keep serving held-but-idle sessions and self-retire cleanly via `http.Server.Shutdown` only after observing their own record and seeing zero holders; reap lingering replacement bridges on last profile release, mark live bridges whose `argv[0]` path was deleted from disk stale, seed oversized MCP tool footers into `systemPrompt.append`, verify `sha256` `seed_digest` on `resume`/`fork`, and emit Anthropic-shaped compaction 400s vs distinct non-compaction 400s (#1494).
+- `rc`: stop folder hosts before shared edges in `stop_hosts` with per-host error isolation and bounded post-`SIGKILL` waits, stagger edge launches across routes while launching folder hosts behind ready edges in parallel, bound fast edge-readiness polling to a 15 s boot window, and gate `core_stamp()` in `ccmorph-rc` to `agy` provider profiles (#1494).
+
 ## v0.6.22 — 2026-12-15
 
 ### Fixed
