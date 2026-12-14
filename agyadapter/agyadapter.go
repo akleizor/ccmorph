@@ -12,6 +12,9 @@ package agyadapter
 
 import (
 	"bytes"
+	"compress/flate"
+	"compress/gzip"
+	"compress/zlib"
 	"context"
 	"crypto/rand"
 	"crypto/sha256"
@@ -85,6 +88,12 @@ type Server struct {
 // warm-up session/new so the first user turn avoids agy's cold start.
 func (s *Server) Prewarm(ctx context.Context) {
 	s.pool.prewarm(ctx, s.Agy, s.WorkDir)
+}
+
+// BeginShutdown marks the server as shutting down so cancelled turns skip
+// best-effort per-session session/close RPCs ahead of Close() reaping agy.
+func (s *Server) BeginShutdown() {
+	s.pool.shuttingDown.Store(true)
 }
 
 // Close shuts down the shared ACP client process owned by this Server.
@@ -462,6 +471,61 @@ func assistantBlocksDigest(blocks []map[string]any) [32]byte {
 	return messageDigest(message{Role: "assistant", Content: content})
 }
 
+// decodeRequestJSON reads an Anthropic JSON request body, transparently
+// decompressing Content-Encoding: gzip / x-gzip / deflate (matching the codings
+// agentproxy preserves and re-encodes for Remote Control) under maxRequestBytes.
+func decodeRequestJSON(r *http.Request, dst any) (int, string, error) {
+	var codings []string
+	for _, v := range r.Header.Values("Content-Encoding") {
+		for _, tok := range strings.Split(v, ",") {
+			if tok = strings.ToLower(strings.TrimSpace(tok)); tok != "" && tok != "identity" {
+				codings = append(codings, tok)
+			}
+		}
+	}
+	if len(codings) > 1 {
+		return http.StatusUnsupportedMediaType, "invalid_request_error", fmt.Errorf("unsupported Content-Encoding %q", strings.Join(codings, ", "))
+	}
+	wire, err := io.ReadAll(io.LimitReader(r.Body, maxRequestBytes+1))
+	if err != nil {
+		return http.StatusBadRequest, "invalid_request_error", fmt.Errorf("read request body: %w", err)
+	}
+	if len(wire) > maxRequestBytes {
+		return http.StatusRequestEntityTooLarge, "invalid_request_error", errors.New("request body exceeds maximum size")
+	}
+	plain := wire
+	if len(codings) == 1 {
+		var zr io.ReadCloser
+		switch codings[0] {
+		case "gzip", "x-gzip":
+			zr, err = gzip.NewReader(bytes.NewReader(wire))
+			if err != nil {
+				return http.StatusBadRequest, "invalid_request_error", fmt.Errorf("invalid gzip request body: %w", err)
+			}
+		case "deflate":
+			if rdr, zerr := zlib.NewReader(bytes.NewReader(wire)); zerr == nil {
+				zr = rdr
+			} else {
+				zr = flate.NewReader(bytes.NewReader(wire))
+			}
+		default:
+			return http.StatusUnsupportedMediaType, "invalid_request_error", fmt.Errorf("unsupported Content-Encoding %q", codings[0])
+		}
+		defer zr.Close()
+		plain, err = io.ReadAll(io.LimitReader(zr, maxRequestBytes+1))
+		if err != nil {
+			return http.StatusBadRequest, "invalid_request_error", fmt.Errorf("decompress request body: %w", err)
+		}
+		if len(plain) > maxRequestBytes {
+			return http.StatusRequestEntityTooLarge, "invalid_request_error", errors.New("decompressed request body exceeds maximum size")
+		}
+	}
+	if err := json.Unmarshal(plain, dst); err != nil {
+		return http.StatusBadRequest, "invalid_request_error", fmt.Errorf("request is not JSON: %w", err)
+	}
+	return 0, "", nil
+}
+
 func (s *Server) countTokens(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodPost {
 		writeError(w, http.StatusMethodNotAllowed, "invalid_request_error", "POST required")
@@ -472,9 +536,8 @@ func (s *Server) countTokens(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var req messagesRequest
-	dec := json.NewDecoder(io.LimitReader(r.Body, maxRequestBytes))
-	if err := dec.Decode(&req); err != nil {
-		writeError(w, http.StatusBadRequest, "invalid_request_error", "request is not JSON: "+err.Error())
+	if status, kind, err := decodeRequestJSON(r, &req); err != nil {
+		writeError(w, status, kind, err.Error())
 		return
 	}
 	pt, err := s.buildMessagesPrompt(req)
@@ -500,9 +563,8 @@ func (s *Server) messages(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var req messagesRequest
-	dec := json.NewDecoder(io.LimitReader(r.Body, maxRequestBytes))
-	if err := dec.Decode(&req); err != nil {
-		writeError(w, http.StatusBadRequest, "invalid_request_error", "request is not JSON: "+err.Error())
+	if status, kind, err := decodeRequestJSON(r, &req); err != nil {
+		writeError(w, status, kind, err.Error())
 		return
 	}
 	pt, err := s.buildMessagesPrompt(req)
@@ -547,7 +609,7 @@ func (s *Server) messages(w http.ResponseWriter, r *http.Request) {
 			stopReason string
 			stopSeq    any
 		)
-		res, err := s.pool.run(ctx, s.Agy, turnIn, turn.thought, turn.delta, turn.isStopped, func(res Result) ([32]byte, bool) {
+		res, err := s.pool.run(ctx, s.Agy, turnIn, turn.thought, turn.delta, turn.isStopped, turn.ping, func(res Result) ([32]byte, bool) {
 			stopReason, stopSeq = turn.finishBlocks(res)
 			return messageDigest(message{Role: "assistant", Content: turn.emitted}), !turn.stopped
 		})
@@ -559,7 +621,7 @@ func (s *Server) messages(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var respMsg map[string]any
-	_, err = s.pool.run(ctx, s.Agy, turnIn, nil, nil, nil, func(res Result) ([32]byte, bool) {
+	_, err = s.pool.run(ctx, s.Agy, turnIn, nil, nil, nil, nil, func(res Result) ([32]byte, bool) {
 		var stopped bool
 		respMsg, stopped = buildAnthropicMessageWithTools(id, req.Model, res, pt.tag, pt.allowed, req.StopSequences, emitThinking)
 		blocks, _ := respMsg["content"].([]map[string]any)
@@ -1252,6 +1314,19 @@ func (s *streamTurn) handleEvent(ev parsedEvent) {
 	case parsedEventStop:
 		s.stopped = true
 		s.matchedStop = ev.stop
+	}
+}
+
+// ping emits an SSE keepalive frame once the stream has already opened (after
+// message_start) if no bytes were written within ssePingInterval. It never opens
+// headers prematurely so pre-stream HTTP 429/400 errors stay intact for proxy
+// quota fallback.
+func (s *streamTurn) ping() {
+	if !s.msgOpen || s.stopped || ssePingInterval <= 0 {
+		return
+	}
+	if time.Since(s.lastWrite) >= ssePingInterval {
+		s.send("ping", map[string]any{"type": "ping"})
 	}
 }
 

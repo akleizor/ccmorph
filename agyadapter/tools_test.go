@@ -711,6 +711,7 @@ func TestResponseParserChunkParityWithBatch(t *testing.T) {
 		{"invalid_tool_name", "Before <" + tag + `>{"name":"Unknown","input":{}}</` + tag + "> after"},
 		{"stop_before_tool", "Hello STOP_NOW <" + tag + `>{"name":"Read","input":{"path":"a.go"}}</` + tag + ">"},
 		{"stop_after_tool", "<" + tag + `>{"name":"Read","input":{"path":"a.go"}}</` + tag + "> tail STOP_NOW ignored"},
+		{"stop_after_fenced_tool", "```xml\n<" + tag + `>{"name":"Read","input":{"path":"a.go"}}</` + tag + ">\n```\nAFTER STOP_NOW ignored"},
 		{"stop_inside_bad_tag", "Hi <" + tag + `>not-json STOP_NOW</` + tag + "> rest"},
 	}
 

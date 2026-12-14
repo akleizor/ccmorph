@@ -393,20 +393,30 @@ func newResponseParser(tag string, allowed map[string]bool, stops []string) *res
 	return p
 }
 
+func (p *responseParser) matchStop(s string, emit func(parsedEvent)) bool {
+	if len(p.stops) == 0 {
+		return false
+	}
+	trimmed, matched := applyStopSequences(s, p.stops)
+	if matched == "" {
+		return false
+	}
+	if trimmed != "" {
+		emit(parsedEvent{kind: parsedEventText, text: trimmed})
+	}
+	emit(parsedEvent{kind: parsedEventStop, stop: matched})
+	p.stopped = true
+	p.afterTool = false
+	p.buf = ""
+	return true
+}
+
 func (p *responseParser) emitLiteralWithStops(s string, emit func(parsedEvent)) {
 	if s == "" || p.stopped {
 		return
 	}
-	if len(p.stops) > 0 {
-		if trimmed, matched := applyStopSequences(s, p.stops); matched != "" {
-			if trimmed != "" {
-				emit(parsedEvent{kind: parsedEventText, text: trimmed})
-			}
-			emit(parsedEvent{kind: parsedEventStop, stop: matched})
-			p.stopped = true
-			p.buf = ""
-			return
-		}
+	if p.matchStop(s, emit) {
+		return
 	}
 	emit(parsedEvent{kind: parsedEventText, text: s})
 }
@@ -461,24 +471,24 @@ func (p *responseParser) feed(chunk string, emit func(parsedEvent)) {
 		}
 
 		if p.afterTool {
-			// Check stop sequences before stripping a post-tool closing fence so
-			// caller stop_sequences like "\n" or "```" are never swallowed.
-			if trimmed, matched := applyStopSequences(p.buf, p.stops); matched != "" {
-				if trimmed != "" {
-					emit(parsedEvent{kind: parsedEventText, text: trimmed})
-				}
-				emit(parsedEvent{kind: parsedEventStop, stop: matched})
-				p.stopped = true
-				p.afterTool = false
-				p.buf = ""
-				return
-			}
+			// Run consumeLeadingFenceClose first so stop sequences appearing
+			// AFTER a closing ``` line do not bypass fence stripping (preserving
+			// batch/streaming parity), while still checking stop sequences inside
+			// the fence-close prefix itself so "\n" or "```" are never swallowed.
 			rest, status := consumeLeadingFenceClose(p.buf)
-			if status == fenceNeedMore {
+			switch status {
+			case fenceNeedMore:
+				p.matchStop(p.buf, emit)
 				return
+			case fenceMatched:
+				if p.matchStop(p.buf[:len(p.buf)-len(rest)], emit) {
+					return
+				}
+				p.afterTool = false
+				p.buf = rest
+			case fenceNoMatch:
+				p.afterTool = false
 			}
-			p.afterTool = false
-			p.buf = rest
 		}
 
 		tagIdx := -1
@@ -525,7 +535,12 @@ func (p *responseParser) finish(emit func(parsedEvent)) {
 	}
 	if p.afterTool {
 		p.afterTool = false
-		p.buf = stripLeadingFenceClose(p.buf)
+		if rest := stripLeadingFenceClose(p.buf); len(rest) < len(p.buf) {
+			consumed := p.buf[:len(p.buf)-len(rest)]
+			if _, matched := applyStopSequences(consumed, p.stops); matched == "" {
+				p.buf = rest
+			}
+		}
 	}
 	if p.buf != "" {
 		rem := p.buf

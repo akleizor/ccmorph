@@ -19,6 +19,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/akleizor/ccmorph/profile"
 	"github.com/akleizor/ccmorph/util/paths"
 	"github.com/akleizor/ccmorph/util/proc"
 )
@@ -173,18 +174,20 @@ type acpStreamSink struct {
 	onDelta        func(string)
 	isStopped      func() bool
 	onStop         func()
+	onPing         func()
 	stopOnce       sync.Once
 	stopCanceled   atomic.Bool
 	streamed       atomic.Bool
 }
 
-func newACPStreamSink(onThought, onDelta func(string), isStopped func() bool, onStop func()) *acpStreamSink {
+func newACPStreamSink(onThought, onDelta func(string), isStopped func() bool, onStop, onPing func()) *acpStreamSink {
 	return &acpStreamSink{
 		notify:    make(chan struct{}, 1),
 		onThought: onThought,
 		onDelta:   onDelta,
 		isStopped: isStopped,
 		onStop:    onStop,
+		onPing:    onPing,
 	}
 }
 
@@ -311,6 +314,16 @@ var (
 	errACPCancelHung = errors.New("agy acp ignored session/cancel")
 )
 
+// acpWriteError wraps a failure from an actual c.stdin.Write call (as opposed
+// to a pre-write ctx.Err() or json.Marshal failure before stdin was touched),
+// so only genuine pipe write failures invalidate the shared ACP process.
+type acpWriteError struct {
+	err error
+}
+
+func (e *acpWriteError) Error() string { return e.err.Error() }
+func (e *acpWriteError) Unwrap() error { return e.err }
+
 func extForMIME(mime string) string {
 	switch strings.ToLower(strings.TrimSpace(mime)) {
 	case "application/pdf":
@@ -433,25 +446,27 @@ type acpRPCResult struct {
 // concurrent JSON-RPC calls and session/update streams over its stdio pipes via
 // a single background stdout reader goroutine.
 type acpClient struct {
-	cmd      *exec.Cmd
-	pgid     int
-	stdin    *os.File
-	stdout   *os.File
-	stderr   *syncBuffer
-	writeMu  sync.Mutex
-	mu       sync.Mutex
-	nextID   int
-	pending  map[int]chan acpRPCResult
-	sinks    map[string]*acpStreamSink
-	loaded   map[string]bool
-	dead     bool
-	termErr  error
-	active   atomic.Int32
-	cancelAt atomic.Int64
-	closed   atomic.Bool
-	waitDone chan struct{}
-	readDone chan struct{}
-	sendWG   sync.WaitGroup
+	cmd          *exec.Cmd
+	pgid         int
+	stdin        *os.File
+	stdout       *os.File
+	stderr       *syncBuffer
+	writeMu      sync.Mutex
+	mu           sync.Mutex
+	nextID       int
+	pending      map[int]chan acpRPCResult
+	sinks        map[string]*acpStreamSink
+	loaded       map[string]bool
+	effortClamp  map[string]string
+	dead         bool
+	termErr      error
+	active       atomic.Int32
+	cancelAt     atomic.Int64
+	closed       atomic.Bool
+	shuttingDown *atomic.Bool
+	waitDone     chan struct{}
+	readDone     chan struct{}
+	sendWG       sync.WaitGroup
 
 	canSystemAppend bool
 	canClose        bool
@@ -561,17 +576,18 @@ func startACPClient(ctx context.Context, agy, workDir string) (*acpClient, error
 	_ = stdoutW.Close()
 
 	c := &acpClient{
-		cmd:      cmd,
-		pgid:     cmd.Process.Pid,
-		stdin:    stdinW,
-		stdout:   stdoutR,
-		stderr:   stderr,
-		nextID:   1,
-		pending:  make(map[int]chan acpRPCResult),
-		sinks:    make(map[string]*acpStreamSink),
-		loaded:   make(map[string]bool),
-		waitDone: make(chan struct{}),
-		readDone: make(chan struct{}),
+		cmd:         cmd,
+		pgid:        cmd.Process.Pid,
+		stdin:       stdinW,
+		stdout:      stdoutR,
+		stderr:      stderr,
+		nextID:      1,
+		pending:     make(map[int]chan acpRPCResult),
+		sinks:       make(map[string]*acpStreamSink),
+		loaded:      make(map[string]bool),
+		effortClamp: make(map[string]string),
+		waitDone:    make(chan struct{}),
+		readDone:    make(chan struct{}),
 	}
 	go func() {
 		_ = cmd.Wait()
@@ -726,20 +742,31 @@ func (c *acpClient) send(ctx context.Context, obj any) error {
 		if err := ctx.Err(); err != nil {
 			return err
 		}
+		done := make(chan struct{})
 		stop := context.AfterFunc(ctx, func() {
+			defer close(done)
 			_ = c.stdin.SetWriteDeadline(time.Now())
 		})
 		_, err = c.stdin.Write(raw)
 		if !stop() {
+			// Wait for the AfterFunc goroutine to finish SetWriteDeadline before
+			// clearing the deadline, so a late callback can never poison the next
+			// healthy turn's write after writeMu is released.
+			<-done
 			_ = c.stdin.SetWriteDeadline(time.Time{})
-			if err != nil && ctx.Err() != nil {
-				return ctx.Err()
-			}
 		}
-		return err
+		if err != nil && ctx.Err() != nil {
+			err = ctx.Err()
+		}
+	} else {
+		_, err = c.stdin.Write(raw)
 	}
-	_, err = c.stdin.Write(raw)
-	return err
+	if err != nil {
+		werr := &acpWriteError{err: err}
+		c.markDead(fmt.Errorf("%w: %v", errACPWorkerGone, err))
+		return werr
+	}
+	return nil
 }
 
 // waitStderr waits briefly for the subprocess to finish exiting so any error
@@ -963,32 +990,51 @@ func (c *acpClient) roundTrip(ctx context.Context, method string, params any, se
 		"method":  method,
 		"params":  params,
 	}); err != nil {
-		// Any stdin write failure (including EPIPE or a cancelled write that
-		// may have written partial JSON bytes) invalidates the pipe framing:
-		// mark the client dead immediately so the pool evicts and retries.
+		var werr *acpWriteError
+		if !errors.As(err, &werr) {
+			// Failed before touching c.stdin (e.g. caller cancelled while waiting
+			// on writeMu): the shared subprocess and pipe framing are intact.
+			return nil, err
+		}
+		// Any actual stdin write failure (including EPIPE or a cancelled write
+		// that may have written partial JSON bytes) invalidates the pipe framing:
+		// mark the client dead so the pool evicts and retries.
 		var writeErr error
 		if ctx.Err() != nil {
 			writeErr = fmt.Errorf("%w: %w", errACPCancelHung, ctx.Err())
 		} else if msg := c.waitStderr(); msg != "" {
 			writeErr = fmt.Errorf("%w: %s", errACPWorkerGone, msg)
 		} else {
-			writeErr = fmt.Errorf("%w: write acp %s: %v", errACPWorkerGone, method, err)
+			writeErr = fmt.Errorf("%w: write acp %s: %v", errACPWorkerGone, method, werr.err)
 		}
 		c.markDead(writeErr)
 		return nil, writeErr
 	}
 
-	var notify <-chan struct{}
+	var (
+		notify <-chan struct{}
+		pingC  <-chan time.Time
+	)
 	if sink != nil {
 		notify = sink.notify
+		if sink.onPing != nil && ssePingInterval > 0 {
+			ticker := time.NewTicker(ssePingInterval)
+			defer ticker.Stop()
+			pingC = ticker.C
+		}
 	}
 	for {
 		select {
 		case <-notify:
 			sink.drain()
+		case <-pingC:
+			sink.onPing()
 		case res := <-ch:
 			unregisterSink()
 			if sink != nil {
+				// Prompt has already completed; suppress spurious late session/cancel
+				// if a stop sequence is drained from the final queued batch.
+				sink.onStop = nil
 				sink.drain()
 			}
 			return res.result, res.err
@@ -1000,7 +1046,9 @@ func (c *acpClient) roundTrip(ctx context.Context, method string, params any, se
 				case <-ch:
 					return nil, ctx.Err()
 				case <-time.After(acpCancelGrace):
-					return nil, fmt.Errorf("%w: %w", errACPCancelHung, ctx.Err())
+					hungErr := fmt.Errorf("%w: %w", errACPCancelHung, ctx.Err())
+					c.markDead(hungErr)
+					return nil, hungErr
 				}
 			}
 			return nil, ctx.Err()
@@ -1062,6 +1110,9 @@ func (c *acpClient) closeSession(ctx context.Context, sessionID string) {
 	if !c.canClose || sessionID == "" || ctx.Err() != nil || !c.alive() {
 		return
 	}
+	if c.shuttingDown != nil && c.shuttingDown.Load() {
+		return
+	}
 	closeCtx, cancel := context.WithTimeout(ctx, acpCloseSessionTimeout)
 	defer cancel()
 	_, _ = c.roundTrip(closeCtx, "session/close", map[string]any{
@@ -1109,16 +1160,61 @@ func (c *acpClient) setModel(ctx context.Context, sessionID, model string) error
 	return err
 }
 
-func (c *acpClient) setEffort(ctx context.Context, sessionID, effort string) error {
+func isEffortNotOfferedError(err error) bool {
+	if err == nil {
+		return false
+	}
+	low := strings.ToLower(err.Error())
+	return strings.Contains(low, "is not offered for") || strings.Contains(low, "not supported for model")
+}
+
+// lowerEffort returns the next lower tier in profile.Efforts (e.g. max -> xhigh
+// -> high -> medium -> low), or "" once at the bottom or outside the ladder.
+func lowerEffort(effort string) string {
+	for i, lvl := range profile.Efforts {
+		if lvl == effort && i > 0 {
+			return profile.Efforts[i-1]
+		}
+	}
+	return ""
+}
+
+func (c *acpClient) setEffort(ctx context.Context, sessionID, model, effort string) error {
 	if effort == "" {
 		return nil
 	}
-	_, err := c.roundTrip(ctx, "session/set_config_option", map[string]any{
-		"sessionId": sessionID,
-		"configId":  "thought_level",
-		"value":     effort,
-	}, "", nil)
-	return err
+	cacheKey := model + "\x00" + effort
+	cur := effort
+	if model != "" {
+		c.mu.Lock()
+		if clamped, ok := c.effortClamp[cacheKey]; ok {
+			cur = clamped
+		}
+		c.mu.Unlock()
+	}
+	for {
+		_, err := c.roundTrip(ctx, "session/set_config_option", map[string]any{
+			"sessionId": sessionID,
+			"configId":  "thought_level",
+			"value":     cur,
+		}, "", nil)
+		if err == nil {
+			if model != "" && cur != effort {
+				c.mu.Lock()
+				c.effortClamp[cacheKey] = cur
+				c.mu.Unlock()
+			}
+			return nil
+		}
+		if !isEffortNotOfferedError(err) {
+			return err
+		}
+		next := lowerEffort(cur)
+		if next == "" {
+			return err
+		}
+		cur = next
+	}
 }
 
 func (in acpTurnInput) matchQuery() sessionMatchQuery {
@@ -1268,6 +1364,7 @@ func (c *acpClient) runTurn(
 	onThought func(string),
 	onDelta func(string),
 	isStopped func() bool,
+	onPing func(),
 ) (acpTurnOutcome, error) {
 	opts := in.opts
 	plan, err := c.prepareSession(ctx, in, store, cwdOrDot(opts.workDir))
@@ -1301,7 +1398,7 @@ func (c *acpClient) runTurn(
 		}
 	}
 	if plan.needEffort {
-		if err := c.setEffort(ctx, sid, opts.effort); err != nil {
+		if err := c.setEffort(ctx, sid, opts.model, opts.effort); err != nil {
 			cleanupUnprompted()
 			return acpTurnOutcome{}, err
 		}
@@ -1319,7 +1416,7 @@ func (c *acpClient) runTurn(
 			prompt = note
 		}
 	}
-	sink := newACPStreamSink(onThought, onDelta, isStopped, func() { c.cancelSession(sid) })
+	sink := newACPStreamSink(onThought, onDelta, isStopped, func() { c.cancelSession(sid) }, onPing)
 	mutated = true
 	promptResRaw, err := c.roundTrip(ctx, "session/prompt", map[string]any{
 		"sessionId": sid,
@@ -1383,16 +1480,17 @@ func (c *acpClient) runTurn(
 // acpPool manages a single shared multiplexed `agy acp --stdio` client across
 // all concurrent turns, evicting it on idle timeout and respawning on crash.
 type acpPool struct {
-	mu         sync.Mutex
-	closed     bool
-	client     *acpClient
-	booting    chan struct{}
-	bootCancel context.CancelFunc
-	idleTimer  *time.Timer
-	idleGen    uint64
-	teardownWG sync.WaitGroup
-	pathLogMu  sync.Mutex
-	store      acpSessionStore
+	mu           sync.Mutex
+	closed       bool
+	shuttingDown atomic.Bool
+	client       *acpClient
+	booting      chan struct{}
+	bootCancel   context.CancelFunc
+	idleTimer    *time.Timer
+	idleGen      uint64
+	teardownWG   sync.WaitGroup
+	pathLogMu    sync.Mutex
+	store        acpSessionStore
 }
 
 // retireAsyncLocked closes c in a background goroutine tracked by teardownWG.
@@ -1480,6 +1578,14 @@ func bootWarmACPClient(ctx context.Context, agy, workDir string) (*acpClient, er
 		return nil, err
 	}
 	c.closeSession(ctx, sid)
+	if err := ctx.Err(); err != nil {
+		c.close(true)
+		return nil, err
+	}
+	if !c.alive() {
+		c.close(true)
+		return nil, errACPWorkerGone
+	}
 	return c, nil
 }
 
@@ -1505,6 +1611,9 @@ func (p *acpPool) prewarm(ctx context.Context, agy, workDir string) {
 	}
 	c, err := bootWarmACPClient(bootCtx, agy, workDir)
 	bootCancel()
+	if c != nil {
+		c.shuttingDown = &p.shuttingDown
+	}
 
 	var discard *acpClient
 	p.mu.Lock()
@@ -1580,6 +1689,9 @@ func (p *acpPool) acquire(ctx context.Context, agy, workDir string, avoid *acpCl
 		}
 		c, err := startACPClient(bootCtx, agy, workDir)
 		bootCancel()
+		if c != nil {
+			c.shuttingDown = &p.shuttingDown
+		}
 
 		var discard *acpClient
 		p.mu.Lock()
@@ -1625,6 +1737,7 @@ func (p *acpPool) release(c *acpClient) {
 }
 
 func (p *acpPool) closeAll() {
+	p.shuttingDown.Store(true)
 	p.mu.Lock()
 	p.closed = true
 	if p.idleTimer != nil {
@@ -1723,6 +1836,7 @@ func (p *acpPool) run(
 	onThought func(string),
 	onDelta func(string),
 	isStopped func() bool,
+	onPing func(),
 	onResult func(Result) ([32]byte, bool),
 ) (Result, error) {
 	var logPath func(string)
@@ -1739,7 +1853,7 @@ func (p *acpPool) run(
 		if err != nil {
 			return Result{}, err
 		}
-		out, err := c.runTurn(ctx, in, &p.store, logPath, onThought, onDelta, isStopped)
+		out, err := c.runTurn(ctx, in, &p.store, logPath, onThought, onDelta, isStopped, onPing)
 		if err == nil {
 			recorded := false
 			var evicted []string
