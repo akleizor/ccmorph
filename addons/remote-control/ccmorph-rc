@@ -1134,17 +1134,50 @@ def read_inference(path: Path | None = None) -> str | None:
         return None
 
 
-def inference_word(profile: str, account: str) -> str:
-    """The one rule for what a profile name becomes in the switch file: "account"
-    for the account profile, "route" ONLY while an edge really answers for that
-    profile (the word tells a proxy to serve from its own upstream), else the
-    profile itself, which has to be brought up beside the live edge. rc-hosts'
-    `inference=` asks this same question: its own answer used to be any
-    config-named route, edge or no edge, so `inference=gateway` with the gateway
-    edge down silently put the phone on whichever route did answer (issue #595)."""
+def chain_targets(word: str | None) -> list[str]:
+    """The non-builtin profile names carried by a switch word or comma-separated
+    chain, deduplicated in order."""
+    if not word or word in ("account", "route"):
+        return []
+    out: list[str] = []
+    for raw in word.split(","):
+        p = raw.strip()
+        if p and p not in ("account", "route") and p not in out:
+            out.append(p)
+    return out
+
+
+def _single_inference_word(profile: str, account: str) -> str:
     if profile == account:
         return "account"
     return "route" if live_edge(profile) else profile
+
+
+def inference_word(profile: str, account: str) -> str:
+    """The one rule for what a profile name (or comma-separated fallback chain,
+    e.g. `agy,codex`) becomes in the switch file: "account" for a standalone
+    account profile, "route" ONLY while an edge really answers for that profile
+    (the word tells a proxy to serve from its own upstream), else the profile
+    itself, which has to be brought up beside the live edge. In a multi-profile
+    chain, "account" is omitted (fail-closed: never auto-fallback to first-party)
+    and any "route" terminates the chain (omitted when profiles precede it, since
+    the edge's own route is always the implicit final fallback). rc-hosts'
+    `inference=` asks this same question (issue #595)."""
+    if "," not in profile:
+        return _single_inference_word(profile.strip(), account)
+    out: list[str] = []
+    for raw in profile.split(","):
+        p = raw.strip()
+        if not p:
+            continue
+        w = _single_inference_word(p, account)
+        if w == "account":
+            continue
+        if w == "route":
+            break
+        if w not in out:
+            out.append(w)
+    return ",".join(out) if out else "route"
 
 
 def held_by(owner: int, started: str) -> dict:
@@ -1255,21 +1288,34 @@ def switch(profile: str, account: str, session: str | None = None, rehand: bool 
     upkeep must not overtake a choice the person made meanwhile (issue #595)."""
     if session is not None and not SESSION_ID.fullmatch(session):
         die(f"'{session}' is not a session id")
+    raw_parts = [p.strip() for p in profile.split(",")]
+    if any(not p for p in raw_parts):
+        die(f"invalid inference profile list '{profile}'")
+    if len(raw_parts) > 1:
+        if rehand:
+            die("--rehand takes a single profile")
+        for p in raw_parts:
+            if p == "account" or p == account:
+                die(f"'{p}' cannot be combined in a fallback chain (automatic fallback never uses Anthropic first-party)")
     word_path = INFERENCE if session is None else STATE / "sessions" / session
     ticket = take_ticket(INFERENCE) if session is None and not rehand else None   # our place in line
     word = inference_word(profile, account)
-    if rehand and word != profile:
+    targets = chain_targets(word)
+    if rehand and targets != [profile]:
         print(f"ccmorph-rc: '{profile}' is the '{word}' word now; nothing to hand over", file=sys.stderr)
         raise SystemExit(REHAND_NOT_HELD)   # the caller must not treat the profile as held
-    hand = payload = up = None
+    handoffs: list[tuple[str, Path, bytes, dict]] = []
+    owner = 0
+    started = ""
     if word == "account":
         # The account's own model per alias, for a tier the route pinned (fable -> the
         # route's model): the proxy reads it back to the account's model for that alias.
         STATE.mkdir(parents=True, exist_ok=True)
         write_json(STATE / "account-tiers.json", get_tiers(account) or {})
-    if word == profile:
-        if profile_type(profile) == "sub":
-            die(f"'{profile}' is a Claude account profile, but the hosts sign in as '{account}'")
+    if targets:
+        for target in targets:
+            if profile_type(target) == "sub":
+                die(f"'{target}' is a Claude account profile, but the hosts sign in as '{account}'")
         # One shared edge (rc-hosts runs one route); the fallback note counts the same way.
         n, edge = switch_edge(EDGES)
         if n != 1:
@@ -1278,22 +1324,24 @@ def switch(profile: str, account: str, session: str | None = None, rehand: bool 
             die("the start of the live shared edge cannot be read on this system, so nothing could "
                 "tell its proxy from a later one; nothing was switched (issue #595)")
         owner, started = int(edge["pid"]), str(edge["started"])   # the profile lives as long as that edge
-        current = get_tiers(profile)
-        current_map = get_model_map(profile)
-        if not brought_up(profile, owner, started, current, current_map):
-            route_env = resolve_route(profile)
-            retire_route_with(owner, route_env.get("CCMORPH_ROUTE_HANDLE", ""))
-            key = route_env.get("ANTHROPIC_API_KEY") or die(f"profile '{profile}' has no key")
-            upstream = provider_endpoint(profile, route_env) or sidecar(profile, owner, started)[0]
-            tiers = pinned_tiers(route_env)
-            model_map = pinned_model_map(route_env)
-            hid = os.urandom(8).hex()        # this handoff, as the proxy reports it in held.<edge>.json
-            hand = STATE / f"switch-{profile}.json"
-            payload = json.dumps({"upstream": upstream, "key": key, "tiers": tiers,
-                                  "model_map": model_map,
-                                  "edge": owner, "edge_started": started, "id": hid}).encode()
-            up = {"edge": owner, "edge_started": started, "upstream": upstream,
-                  "tiers": current, "model_map": current_map or {}, "hand": hid}
+        for target in targets:
+            current = get_tiers(target)
+            current_map = get_model_map(target)
+            if not brought_up(target, owner, started, current, current_map):
+                route_env = resolve_route(target)
+                retire_route_with(owner, route_env.get("CCMORPH_ROUTE_HANDLE", ""))
+                key = route_env.get("ANTHROPIC_API_KEY") or die(f"profile '{target}' has no key")
+                upstream = provider_endpoint(target, route_env) or sidecar(target, owner, started)[0]
+                tiers = pinned_tiers(route_env)
+                model_map = pinned_model_map(route_env)
+                hid = os.urandom(8).hex()        # this handoff, as the proxy reports it in held.<edge>.json
+                hand = STATE / f"switch-{target}.json"
+                payload = json.dumps({"upstream": upstream, "key": key, "tiers": tiers,
+                                      "model_map": model_map,
+                                      "edge": owner, "edge_started": started, "id": hid}).encode()
+                up = {"edge": owner, "edge_started": started, "upstream": upstream,
+                      "tiers": current, "model_map": current_map or {}, "hand": hid}
+                handoffs.append((target, hand, payload, up))
     # From the temp's first byte until the proxy took it (or the switch took it back),
     # the handoff is the route key on disk with nothing else to remove it. The cleanup
     # below runs only when Python unwinds: TERM/HUP/QUIT at their default kill without
@@ -1309,41 +1357,45 @@ def switch(profile: str, account: str, session: str | None = None, rehand: bool 
             fcntl.flock(lock, fcntl.LOCK_EX)
             if ticket is not None and overtaken(ticket, INFERENCE):
                 landed = False               # a later switch landed: this one hands nothing over
-            elif hand is None:
+            elif not handoffs:
                 landed = rehand or _land(word, ticket, word_path)
             else:
-                # Looked at once more here, after every wait: the OS may have given the
-                # edge's pid to a replacement edge meanwhile (issue #595 review).
-                if edge_started(owner) != started:
-                    die(f"edge {owner} was replaced while this switch ran; nothing was handed over -- "
-                        f"run `ccmorph-rc {profile} --switch` again to hand {profile} to the edge live now")
-                # One temp per switch (mkstemp: unique name, 0600 from creation). A shared
-                # switch-<profile>.tmp let a failed switch's cleanup delete the temp another
-                # switch to the same profile had just staged there; this name is only ours.
-                fd, tmp = tempfile.mkstemp(dir=hand.parent, prefix=hand.name + ".", suffix=".tmp")
+                written: list[tuple[Path, bytes]] = []
                 try:
-                    try:
-                        os.write(fd, payload)
-                    finally:
-                        os.close(fd)
-                    os.replace(tmp, hand)
-                except BaseException:
-                    with suppress(OSError):
-                        os.unlink(tmp)    # a temp that never became the handoff still holds the route key
-                    raise
-                try:
-                    if not handoff_taken(hand, payload):
-                        die(f"the edge's proxy did not take '{profile}' within {HANDOFF_WAIT:g}s "
-                            f"(a proxy started before this ccmorph-rc does not); nothing changed")
-                    write_json(STATE / f"up-{edge_name(profile)}.json", up)
+                    for target, hand, payload, up in handoffs:
+                        # Looked at once more here, after every wait: the OS may have given the
+                        # edge's pid to a replacement edge meanwhile (issue #595 review).
+                        if edge_started(owner) != started:
+                            die(f"edge {owner} was replaced while this switch ran; nothing was handed over -- "
+                                f"run `ccmorph-rc {profile} --switch` again to hand {profile} to the edge live now")
+                        # One temp per switch (mkstemp: unique name, 0600 from creation). A shared
+                        # switch-<profile>.tmp let a failed switch's cleanup delete the temp another
+                        # switch to the same profile had just staged there; this name is only ours.
+                        fd, tmp = tempfile.mkstemp(dir=hand.parent, prefix=hand.name + ".", suffix=".tmp")
+                        try:
+                            try:
+                                os.write(fd, payload)
+                            finally:
+                                os.close(fd)
+                            os.replace(tmp, hand)
+                        except BaseException:
+                            with suppress(OSError):
+                                os.unlink(tmp)    # a temp that never became the handoff still holds the route key
+                            raise
+                        written.append((hand, payload))
+                        if not handoff_taken(hand, payload):
+                            die(f"the edge's proxy did not take '{target}' within {HANDOFF_WAIT:g}s "
+                                f"(a proxy started before this ccmorph-rc does not); nothing changed")
+                        write_json(STATE / f"up-{edge_name(target)}.json", up)
                     landed = rehand or _land(word, ticket, word_path)
                 except BaseException:
-                    # No word names this handoff, so no request would read it: leaving it
+                    # No word names these handoffs, so no request would read them: leaving one
                     # would keep the route key on disk for good (README: no lingering file).
-                    # Under the switch lock the file holds this switch's payload or nothing.
-                    with suppress(OSError):
-                        if hand.read_bytes() == payload:
-                            hand.unlink()
+                    # Under the switch lock each file holds this switch's payload or nothing.
+                    for hand, payload in written:
+                        with suppress(OSError):
+                            if hand.read_bytes() == payload:
+                                hand.unlink()
                     raise
     finally:
         signal.pthread_sigmask(signal.SIG_SETMASK, old_mask)

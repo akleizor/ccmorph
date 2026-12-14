@@ -6,7 +6,9 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"reflect"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -104,7 +106,9 @@ func TestEdgeSwitchedProfile429FallsBackToRouteAndRecoversAfterCooldown(t *testi
 
 	// Turn 4: after cooldown expires and agy recovers, a new turn resumes on agy.
 	agyStatus.Store(http.StatusOK)
-	time.Sleep(150 * time.Millisecond)
+	rig.e.mu.Lock()
+	rig.e.backoff["agy"] = time.Now().Add(-time.Second)
+	rig.e.mu.Unlock()
 	if code, _ := rig.post(t, "/v1/messages", "cse_fb", "", "gemini-4-neon", "turn 4"); code != http.StatusOK {
 		t.Fatalf("turn 4: got %d, want 200", code)
 	}
@@ -121,7 +125,7 @@ func TestEdgeFreshHandoffClearsQuotaBackoff(t *testing.T) {
 		Parent:        os.Getpid(),
 		ParentStarted: "start-1",
 	})
-	e.noteQuotaBackoff("agy", "60", "", "")
+	e.noteQuotaBackoff("agy", "60")
 	if !e.isBackedOff("agy", time.Now()) {
 		t.Fatal("expected agy to be backed off")
 	}
@@ -231,4 +235,241 @@ func TestEdgeQuotaFallbackBlockedByRouteBudget(t *testing.T) {
 	if !rig.e.isBackedOff("agy", time.Now()) {
 		t.Fatal("agy should still be backed off even when route fallback is budget-blocked")
 	}
+}
+
+func TestParseSwitchChain(t *testing.T) {
+	cases := []struct {
+		in   string
+		want []string
+	}{
+		{"", nil},
+		{"route", []string{"route"}},
+		{"account", []string{"account"}},
+		{"agy", []string{"agy", "route"}},
+		{"agy,codex", []string{"agy", "codex", "route"}},
+		{" agy , codex , ds ", []string{"agy", "codex", "ds", "route"}},
+		{"agy,codex,agy", []string{"agy", "codex", "route"}},
+		{"agy,route,codex", []string{"agy", "route"}},
+		{"agy,account,codex", []string{"agy", "codex", "route"}},
+		{"agy,,codex", nil},
+		{"bad!word", nil},
+	}
+	for _, tc := range cases {
+		if got := parseSwitchChain(tc.in); !reflect.DeepEqual(got, tc.want) {
+			t.Errorf("parseSwitchChain(%q) = %v, want %v", tc.in, got, tc.want)
+		}
+	}
+}
+
+func TestEdgeMultiLevelFallbackCascadesAndRecoversInOrder(t *testing.T) {
+	oldCD, oldMin := fallbackCooldown, minFallbackCooldown
+	fallbackCooldown = 160 * time.Millisecond
+	minFallbackCooldown = 10 * time.Millisecond
+	t.Cleanup(func() {
+		fallbackCooldown = oldCD
+		minFallbackCooldown = oldMin
+	})
+
+	type mockTarget struct {
+		status atomic.Int32
+		hits   atomic.Int32
+		mu     sync.Mutex
+		models []string
+		keys   []string
+		srv    *httptest.Server
+	}
+	newMock := func(name string) *mockTarget {
+		m := &mockTarget{}
+		m.status.Store(http.StatusOK)
+		m.srv = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			m.hits.Add(1)
+			var b map[string]any
+			_ = json.NewDecoder(r.Body).Decode(&b)
+			m.mu.Lock()
+			if mod, _ := b["model"].(string); mod != "" {
+				m.models = append(m.models, mod)
+			}
+			m.keys = append(m.keys, r.Header.Get("x-api-key"))
+			m.mu.Unlock()
+			code := int(m.status.Load())
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(code)
+			if code == http.StatusTooManyRequests {
+				w.Write([]byte(`{"type":"error","error":{"type":"rate_limit_error","message":"quota exhausted"}}`))
+				return
+			}
+			w.Write([]byte(`{"id":"` + name + `-ok"}`))
+		}))
+		t.Cleanup(m.srv.Close)
+		return m
+	}
+
+	agy := newMock("agy")
+	codex := newMock("codex")
+
+	rig := newEdgeRig(t, func(e *Edge, _ *edgeRig) {
+		e.Tiers = map[string]string{"opus": "gemini-4-neon"}
+		e.Parent = os.Getpid()
+		e.ParentStarted = "multi-start"
+		e.mu.Lock()
+		e.handoff["agy"] = endpoint{
+			upstream: agy.srv.URL,
+			key:      "agy-key",
+			tiers:    map[string]string{"opus": "gemini-4-neon-medium"},
+		}
+		e.handoff["codex"] = endpoint{
+			upstream: codex.srv.URL,
+			key:      "codex-key",
+			tiers:    map[string]string{"opus": "gpt-5.6-sol"},
+		}
+		e.mu.Unlock()
+	})
+	rig.word(t, "agy,codex")
+
+	// Turn 1: agy healthy -> served by agy.
+	if code, _ := rig.post(t, "/v1/messages", "cse_m", "", "gemini-4-neon", "t1"); code != http.StatusOK {
+		t.Fatalf("t1: got %d, want 200", code)
+	}
+	if agy.hits.Load() != 1 || codex.hits.Load() != 0 {
+		t.Fatalf("t1: agy=%d codex=%d", agy.hits.Load(), codex.hits.Load())
+	}
+
+	// Turn 2: agy 429 -> transparently cascades to codex with codex's tier model & key.
+	agy.status.Store(http.StatusTooManyRequests)
+	if code, _ := rig.post(t, "/v1/messages", "cse_m", "", "gemini-4-neon", "t2"); code != http.StatusOK {
+		t.Fatalf("t2: got %d, want 200 via codex", code)
+	}
+	if agy.hits.Load() != 2 || codex.hits.Load() != 1 {
+		t.Fatalf("t2: agy=%d codex=%d", agy.hits.Load(), codex.hits.Load())
+	}
+	codex.mu.Lock()
+	gotCodexModel, gotCodexKey := codex.models[0], codex.keys[0]
+	codex.mu.Unlock()
+	if gotCodexModel != "gpt-5.6-sol" || gotCodexKey != "codex-key" {
+		t.Fatalf("t2 codex got model=%q key=%q, want gpt-5.6-sol / codex-key", gotCodexModel, gotCodexKey)
+	}
+	rig.quiet(t, rig.route, "route untouched while codex healthy")
+
+	// Turn 3 (mid-loop tool_result while agy backed off): goes straight to codex.
+	midLoop := []byte(`{"model":"gemini-4-neon","messages":[{"role":"user","content":"hi"},{"role":"assistant","content":[{"type":"tool_use","id":"t1","name":"Bash","input":{}}]},{"role":"user","content":[{"type":"tool_result","tool_use_id":"t1","content":"ok"}]}]}`)
+	if code, _ := rig.send(t, "/v1/messages", "cse_m", "", midLoop, nil); code != http.StatusOK {
+		t.Fatalf("t3: got %d, want 200", code)
+	}
+	if agy.hits.Load() != 2 || codex.hits.Load() != 2 {
+		t.Fatalf("t3: agy=%d codex=%d", agy.hits.Load(), codex.hits.Load())
+	}
+
+	// Turn 4: codex also returns 429 -> cascades to base route.
+	codex.status.Store(http.StatusTooManyRequests)
+	if code, _ := rig.post(t, "/v1/messages", "cse_m", "", "gemini-4-neon", "t4"); code != http.StatusOK {
+		t.Fatalf("t4: got %d, want 200 via route", code)
+	}
+	if agy.hits.Load() != 2 || codex.hits.Load() != 3 {
+		t.Fatalf("t4: agy=%d codex=%d", agy.hits.Load(), codex.hits.Load())
+	}
+	g4 := rig.expect(t, rig.route, "t4 fallback to route")
+	if gotModel, _ := g4.body["model"].(string); gotModel != "gemini-4-neon" || g4.key != "route-key" {
+		t.Fatalf("t4 route got model=%q key=%q", gotModel, g4.key)
+	}
+	rig.quiet(t, rig.first, "multi-fallback must never touch Anthropic first-party")
+
+	// Turn 5: both agy & codex backed off -> goes straight to route without touching either.
+	if code, _ := rig.post(t, "/v1/messages", "cse_m", "", "gemini-4-neon", "t5"); code != http.StatusOK {
+		t.Fatalf("t5: got %d, want 200", code)
+	}
+	if agy.hits.Load() != 2 || codex.hits.Load() != 3 {
+		t.Fatalf("t5: neither backed-off profile should be hit (agy=%d codex=%d)", agy.hits.Load(), codex.hits.Load())
+	}
+	rig.expect(t, rig.route, "t5 straight to route")
+
+	// Zero misses recorded across all 5 turns.
+	rig.e.loadServed()
+	if rig.e.served.turns != 5 || rig.e.served.misses != 0 {
+		t.Fatalf("served = turns:%d misses:%d, want turns=5 misses=0", rig.e.served.turns, rig.e.served.misses)
+	}
+
+	// Single-turn double 429 cascade: after cooldown expires, both agy & codex return 429 on Turn 6 -> lands on route in one turn.
+	rig.e.mu.Lock()
+	rig.e.backoff["agy"] = time.Now().Add(-time.Second)
+	rig.e.backoff["codex"] = time.Now().Add(-time.Second)
+	rig.e.mu.Unlock()
+	if code, _ := rig.post(t, "/v1/messages", "cse_m", "", "gemini-4-neon", "t6"); code != http.StatusOK {
+		t.Fatalf("t6 double cascade: got %d, want 200", code)
+	}
+	if agy.hits.Load() != 3 || codex.hits.Load() != 4 {
+		t.Fatalf("t6 double cascade should try agy then codex then route (agy=%d codex=%d)", agy.hits.Load(), codex.hits.Load())
+	}
+	rig.expect(t, rig.route, "t6 double cascade landed on route")
+
+	// Recovery in priority order: codex expires before agy -> resumes codex; then agy expires -> resumes agy.
+	agy.status.Store(http.StatusOK)
+	codex.status.Store(http.StatusOK)
+	rig.e.mu.Lock()
+	rig.e.backoff["agy"] = time.Now().Add(time.Minute)
+	rig.e.backoff["codex"] = time.Now().Add(-time.Second)
+	rig.e.mu.Unlock()
+	if code, _ := rig.post(t, "/v1/messages", "cse_m", "", "gemini-4-neon", "t7"); code != http.StatusOK {
+		t.Fatalf("t7: got %d, want 200 via codex", code)
+	}
+	if agy.hits.Load() != 3 || codex.hits.Load() != 5 {
+		t.Fatalf("t7 should resume codex while agy still backed off (agy=%d codex=%d)", agy.hits.Load(), codex.hits.Load())
+	}
+
+	rig.e.mu.Lock()
+	rig.e.backoff["agy"] = time.Now().Add(-time.Second)
+	rig.e.mu.Unlock()
+	if code, _ := rig.post(t, "/v1/messages", "cse_m", "", "gemini-4-neon", "t8"); code != http.StatusOK {
+		t.Fatalf("t8: got %d, want 200 via agy", code)
+	}
+	if agy.hits.Load() != 4 || codex.hits.Load() != 5 {
+		t.Fatalf("t8 should resume primary agy after cooldown (agy=%d codex=%d)", agy.hits.Load(), codex.hits.Load())
+	}
+}
+
+func TestEdgeMultiLevelFallbackSkipsOverBudgetIntermediate(t *testing.T) {
+	confDir := t.TempDir()
+	write(t, filepath.Join(confDir, "codex.conf"), []byte("type=token\nmonthly_budget_usd=50\n"))
+	write(t, filepath.Join(confDir, "llmgate.conf"), []byte("type=token\nmonthly_budget_usd=500\n"))
+
+	agySrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusTooManyRequests)
+		w.Write([]byte(`{"type":"error","error":{"type":"rate_limit_error","message":"quota exhausted"}}`))
+	}))
+	t.Cleanup(agySrv.Close)
+
+	var codexHits atomic.Int32
+	codexSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		codexHits.Add(1)
+		w.WriteHeader(http.StatusOK)
+	}))
+	t.Cleanup(codexSrv.Close)
+
+	rig := newEdgeRig(t, func(e *Edge, _ *edgeRig) {
+		e.mu.Lock()
+		e.handoff["agy"] = endpoint{upstream: agySrv.URL, key: "agy-key"}
+		e.handoff["codex"] = endpoint{upstream: codexSrv.URL, key: "codex-key"}
+		e.mu.Unlock()
+	})
+	rig.p.Profile = "llmgate"
+	rig.p.budget = &BudgetGate{
+		ConfDir:   confDir,
+		ReadLimit: readConfBudget,
+		ReadSpend: func(prof string) (float64, error) {
+			if prof == "codex" {
+				return 60, nil
+			}
+			return 10, nil
+		},
+		Now: func() time.Time { return time.Date(2026, 12, 14, 12, 0, 0, 0, time.UTC) },
+	}
+	rig.word(t, "agy,codex")
+
+	if code, _ := rig.post(t, "/v1/messages", "cse_skip", "", "route-opus", "hi"); code != http.StatusOK {
+		t.Fatalf("got %d, want 200 via route after skipping over-budget codex", code)
+	}
+	if codexHits.Load() != 0 {
+		t.Fatalf("over-budget intermediate codex should not be hit (hits=%d)", codexHits.Load())
+	}
+	rig.expect(t, rig.route, "fallback landed on under-budget route")
+	rig.quiet(t, rig.first, "must never hit Anthropic")
 }

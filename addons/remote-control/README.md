@@ -157,10 +157,14 @@ applied, so a provider such as codex receives its own models. When two switches
 overlap, the one started last wins: an older one that finishes after it writes
 nothing, and says which profile is live.
 
-`inference=<profile>` in `rc-hosts` does the same from the config: the supervisor
-brings the profile up once exactly one shared edge is live, retries until it lands,
-and writes the switch only when the `inference=` value itself changes, so a manual
-`--switch` stays until that line is edited. A proxy holds a handoff in memory only,
+`inference=<profile>` (or a comma-separated fallback chain like `inference=<p1>,<p2>`,
+ending implicitly at the edge's `route`) in `rc-hosts` does the same from the config:
+the supervisor brings every profile in the chain up once exactly one shared edge is live,
+retries until it lands, and writes the switch only when the `inference=` value itself
+changes, so a manual `--switch` (which also accepts comma-separated profiles) stays until
+that line is edited. When a switched profile returns HTTP 429, the edge puts it on
+cooldown and replays the turn on the next held profile in the chain, falling back to
+the base route (never to Anthropic first-party). A proxy holds a handoff in memory only,
 so an edge or proxy restart loses it; the choice is to hand it again, never to keep
 the key on disk. Each proxy says what it holds in `held.<edge pid>.json` (profile
 names and handoff ids, no key), and the supervisor re-runs `--switch` for the live

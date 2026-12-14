@@ -215,26 +215,66 @@ func lostEndpointNote(target, bridgeDir string, parent int, session, parentStart
 		"it to (%d live); on the route", target, n)
 }
 
-// inferenceTarget is where inference goes for a request: "account" sends it to
-// Anthropic on the session's own claude.ai login, untouched; "route" (also a
-// missing, unreadable or malformed file) to the edge's own route; any other
-// word is a ccmorph profile `ccmorph-rc <profile> --switch` brought up beside
-// it. Read on every inference request, so a switch takes effect on the next
-// turn with no restart.
-func inferenceTarget(switchFile string) string {
+// parseSwitchChain parses a switch file's value ("account", "route", a profile,
+// or a comma-separated fallback chain like "agy,codex") into an ordered,
+// deduplicated target list. A standalone "account" stays ["account"]; any other
+// valid value drops "account" (automatic fallback never reaches first-party)
+// and terminates with "route". Empty or malformed input returns nil.
+func parseSwitchChain(raw string) []string {
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return nil
+	}
+	parts := strings.Split(raw, ",")
+	chain := make([]string, 0, len(parts)+1)
+	seen := make(map[string]bool, len(parts)+1)
+	for _, p := range parts {
+		w := strings.TrimSpace(p)
+		if !switchWord.MatchString(w) {
+			return nil
+		}
+		if w == "account" {
+			if len(parts) == 1 {
+				return []string{"account"}
+			}
+			continue
+		}
+		if seen[w] {
+			continue
+		}
+		seen[w] = true
+		chain = append(chain, w)
+		if w == "route" {
+			return chain
+		}
+	}
+	if len(chain) == 0 {
+		return nil
+	}
+	return append(chain, "route")
+}
+
+// inferenceChain reads the shared switch file as an ordered fallback chain,
+// defaulting to ["route"] when missing, unreadable, or malformed. Read on every
+// inference request, so a switch takes effect on the next turn with no restart.
+func inferenceChain(switchFile string) []string {
 	if switchFile == "" {
-		return "route"
+		return []string{"route"}
 	}
 	// Nonblocking: a FIFO planted under the switch name is not the word, and
 	// the hook's read of this owner must never wait on one.
 	b, err := paths.ReadRegularFile(switchFile)
 	if err != nil {
-		return "route"
+		return []string{"route"}
 	}
-	if w := strings.TrimSpace(string(b)); switchWord.MatchString(w) {
-		return w
+	if chain := parseSwitchChain(string(b)); len(chain) > 0 {
+		return chain
 	}
-	return "route"
+	return []string{"route"}
+}
+
+func inferenceTarget(switchFile string) string {
+	return inferenceChain(switchFile)[0]
 }
 
 // Claude Code stamps every request with the session it belongs to, the same
@@ -257,18 +297,18 @@ func headerID(cse string) string {
 	return h[:8] + "-" + h[8:12] + "-" + h[12:16] + "-" + h[16:20] + "-" + h[20:]
 }
 
-// sessionTarget is the target `ccmorph-rc <profile> --switch --session <id>`
-// chose for this one session ("account", "route" or a profile), else "": the
-// session follows the switch every host shares. session is the request's
-// header; a file is named by the cse_ id, so the header is matched against
-// each file's derived id. Read on every inference request, like the switch.
-func sessionTarget(sessions, session string) string {
+// sessionChain is the ordered fallback chain `ccmorph-rc <profile[,...]>
+// --switch --session <id>` chose for this one session, else nil: the session
+// follows the switch every host shares. session is the request's header; a file
+// is named by the cse_ id, so the header is matched against each file's derived
+// id. Read on every inference request, like the switch.
+func sessionChain(sessions, session string) []string {
 	if sessions == "" || !sessionID.MatchString(session) {
-		return ""
+		return nil
 	}
 	entries, err := os.ReadDir(sessions)
 	if err != nil {
-		return ""
+		return nil
 	}
 	for _, e := range entries {
 		if n := e.Name(); n == session || headerID(n) == session {
@@ -276,11 +316,15 @@ func sessionTarget(sessions, session string) string {
 			if err != nil {
 				continue
 			}
-			if w := strings.TrimSpace(string(b)); switchWord.MatchString(w) {
-				return w
-			}
-			return ""
+			return parseSwitchChain(string(b))
 		}
+	}
+	return nil
+}
+
+func sessionTarget(sessions, session string) string {
+	if chain := sessionChain(sessions, session); len(chain) > 0 {
+		return chain[0]
 	}
 	return ""
 }
@@ -298,16 +342,13 @@ func sessionsBeside(switchFile string) string {
 	return filepath.Join(filepath.Dir(switchFile), "sessions")
 }
 
-// switchSelection is the word's one owner: where a turn goes by the words on
-// disk — this session's own word when it has one, else the word every host
-// shares — with the via word that names the choice. Edge.route and the hook's
-// EdgeSessionProfile both ask it, so a switch word has one meaning on this
-// machine (#1187: the hook had ported the words without this reader).
-func switchSelection(switchFile, session string) (word, via string) {
-	if own := sessionTarget(sessionsBeside(switchFile), session); own != "" {
+// switchChain is the ordered preference chain on disk: this session's own chain
+// when it has one, else the chain every host shares, with the via label.
+func switchChain(switchFile, session string) (chain []string, via string) {
+	if own := sessionChain(sessionsBeside(switchFile), session); len(own) > 0 {
 		return own, " (session)"
 	}
-	return inferenceTarget(switchFile), ""
+	return inferenceChain(switchFile), ""
 }
 
 // edgeAtPort is the edge whose record holds this proxy port, named as the
@@ -389,9 +430,9 @@ func edgeHolds(bridge, word string, pid int, started string) bool {
 
 // EdgeSessionProfile is the hook's read-only view of where this edge's proxy
 // answers inference, decided with the evidence a request-free reader can see:
-// the word switchSelection reads (this session's own word when it has one,
-// else the switch every host shares) — "account" the account profile; a name
-// the edge's proxy published a hold for, that profile; "route", a missing or
+// the chain switchChain reads (this session's own chain when it has one, else
+// the switch every host shares) — "account" the account profile; the first name
+// in the chain the edge's proxy published a hold for, that profile; "route", a missing or
 // malformed word, a word that is not a profile name, and a name with no held
 // evidence, the route whose record holds this proxy port ("" when no single
 // record does). It dials nothing, takes no handoff, starts nothing and reads
@@ -400,19 +441,23 @@ func edgeHolds(bridge, word string, pid int, started string) bool {
 // or a pin inside a running loop stays the proxy's to honour on the request,
 // as it is today.
 func EdgeSessionProfile(bridge, session, account string, port int) string {
-	word, _ := switchSelection(filepath.Join(bridge, "inference"), session)
-	if word == "account" {
+	chain, _ := switchChain(filepath.Join(bridge, "inference"), session)
+	if len(chain) == 1 && chain[0] == "account" {
 		return account
 	}
 	route, pid, have := edgeAtPort(bridge, port)
 	if !have {
 		return ""
 	}
-	if word == "route" || !profile.ValidName(word) {
-		return route
-	}
+	started := ""
 	if pid > 0 {
-		if started, ok := procStarted(pid); ok && edgeHolds(bridge, word, pid, started) {
+		started, _ = procStarted(pid)
+	}
+	for _, word := range chain {
+		if word == "route" {
+			return route
+		}
+		if profile.ValidName(word) && started != "" && edgeHolds(bridge, word, pid, started) {
 			return word
 		}
 	}
