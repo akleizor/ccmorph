@@ -15,6 +15,7 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -4400,4 +4401,374 @@ func TestACPWarmContinueVerifiesModelFingerprint(t *testing.T) {
 	if news := acpLogLines(t, logPath, "session/new"); len(news) != 1 {
 		t.Fatalf("session/new count = %d, want 1 (continue must stay on the loaded session)", len(news))
 	}
+}
+
+// probeAGYScript is a fake `agy acp --stdio` that reproduces agy 1.5.30's
+// silent single-prompt truncation: a session/prompt whose JSON-RPC line exceeds
+// $PROBE_AGY_CAP bytes (the real cap is ~191.5 KB of prompt text) is answered
+// with a "<truncated N bytes>" message and the fixed $PROBE_AGY_TRUNC_TOKENS
+// usage agy reports once it truncates. Every other prompt is served whole, and
+// the reported usage is the byte count of everything the fake received for that
+// session (its systemPrompt.append plus every prompt, divided by four), so the
+// test can prove both the served context length and the reported token count
+// cover the whole request.
+const probeAGYScript = `dir="$PROBE_AGY_DIR"
+n=0
+while IFS= read -r line; do
+  printf '%s\n' "$line" >> "$dir/rpc.log"
+  id=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9][0-9]*\).*/\1/p')
+  case "$line" in
+    *'"method":"initialize"'*)
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"protocolVersion":1,"agentCapabilities":{"sessionCapabilities":{"close":{},"resume":{},"fork":{}},"_meta":{"antigravity":{"systemPrompt":{"append":true}}}}}}\n' "$id"
+      ;;
+    *'"method":"session/new"'*|*'"method":"session/fork"'*)
+      n=$((n+1))
+      sid="probe-session-$n"
+      printf '%s\n' "$line" | wc -c | tr -d ' ' > "$dir/$sid.bytes"
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"sessionId":"%s"}}\n' "$id" "$sid"
+      ;;
+    *'"method":"session/resume"'*|*'"method":"session/set_model"'*|*'"method":"session/set_config_option"'*|*'"method":"session/close"'*)
+      printf '{"jsonrpc":"2.0","id":%s,"result":{}}\n' "$id"
+      ;;
+    *'"method":"session/prompt"'*)
+      sid=$(printf '%s' "$line" | sed -n 's/.*"sessionId":"\([^"]*\)".*/\1/p')
+      plen=$(printf '%s\n' "$line" | wc -c | tr -d ' ')
+      if [ "$plen" -gt "$PROBE_AGY_CAP" ]; then
+        printf 'truncated' > "$dir/truncated"
+        printf '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"%s","update":{"sessionUpdate":"agent_message_chunk","messageId":"m-%s","content":{"type":"text","text":"reply <truncated %s bytes>"}}}}\n' "$sid" "$sid" "$plen"
+        printf '{"jsonrpc":"2.0","id":%s,"result":{"stopReason":"end_turn","usage":{"inputTokens":%s,"outputTokens":4}}}\n' "$id" "$PROBE_AGY_TRUNC_TOKENS"
+      else
+        total=0
+        [ -f "$dir/$sid.bytes" ] && total=$(cat "$dir/$sid.bytes" | tr -d ' ')
+        total=$((total + plen))
+        printf '%s\n' "$total" > "$dir/$sid.bytes"
+        toks=$(( (total + 3) / 4 ))
+        printf '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"%s","update":{"sessionUpdate":"agent_message_chunk","messageId":"m-%s","content":{"type":"text","text":"reply-OK"}}}}\n' "$sid" "$sid"
+        printf '{"jsonrpc":"2.0","id":%s,"result":{"stopReason":"end_turn","usage":{"inputTokens":%s,"outputTokens":4}}}\n' "$id" "$toks"
+      fi
+      ;;
+  esac
+done`
+
+// TestACPRequestedVersusServedContextLengthAndTokenCount is the probe for
+// GH-1496. agy 1.5.30 silently replaces any single ACP session/prompt above
+// ~191.5 KB with "<truncated N bytes>" and reports a fixed ~62K tokens, which
+// hid context growth from Claude Code's 80% auto-compact and left long agy
+// sessions looping. The v0.6.21 fix (#1487) seeds an oversized turn into
+// _meta.antigravity.systemPrompt.append. This test feeds turns far above the
+// cap to a fake agy that reproduces that truncation, and requires the adapter
+// to serve the whole requested context and report the whole served token count
+// on the first turn and on the next turn of the same seeded session.
+func TestACPRequestedVersusServedContextLengthAndTokenCount(t *testing.T) {
+	const (
+		agyPromptCapBytes  = 191*1024 + 512 // agy 1.5.30's silent single-prompt cap (~191.5 KB)
+		agyTruncatedTokens = 62000          // the usage agy reports once it truncates
+		model              = "gemini-4-neon-medium"
+	)
+	big := "HEAD_CANARY " + strings.Repeat("payload word ", 20000) +
+		"MIDDLE_CANARY " + strings.Repeat("payload word ", 20000) + "TAIL_CANARY"
+	if len(big) <= agyPromptCapBytes || len(big) <= acpMaxPromptBytes {
+		t.Fatalf("probe input %d bytes must exceed both agy's cap (%d) and acpMaxPromptBytes (%d)", len(big), agyPromptCapBytes, acpMaxPromptBytes)
+	}
+
+	// newProbeServer starts one fake agy (and its request log) for a test case.
+	newProbeServer := func(t *testing.T) (*Server, string) {
+		t.Helper()
+		dir := t.TempDir()
+		t.Setenv("PROBE_AGY_DIR", dir)
+		t.Setenv("PROBE_AGY_CAP", strconv.Itoa(agyPromptCapBytes))
+		t.Setenv("PROBE_AGY_TRUNC_TOKENS", strconv.Itoa(agyTruncatedTokens))
+		s := &Server{Agy: fakeAgy(t, probeAGYScript), WorkDir: t.TempDir()}
+		t.Cleanup(s.Close)
+		return s, dir
+	}
+	bodyOf := func(t *testing.T, messages []map[string]any) []byte {
+		t.Helper()
+		raw, err := json.Marshal(map[string]any{"model": model, "messages": messages})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return raw
+	}
+	post := func(t *testing.T, s *Server, path string, body []byte) (int, []byte) {
+		t.Helper()
+		rec := httptest.NewRecorder()
+		s.Handler().ServeHTTP(rec, httptest.NewRequest(http.MethodPost, path, bytes.NewReader(body)))
+		return rec.Code, rec.Body.Bytes()
+	}
+	type reply struct {
+		Content []struct {
+			Text string `json:"text"`
+		} `json:"content"`
+		Usage struct {
+			InputTokens int `json:"input_tokens"`
+		} `json:"usage"`
+	}
+	replyText := func(t *testing.T, raw []byte) string {
+		t.Helper()
+		var msg reply
+		if err := json.Unmarshal(raw, &msg); err != nil {
+			t.Fatalf("response is not Anthropic JSON: %v (%s)", err, raw)
+		}
+		if len(msg.Content) != 1 {
+			t.Fatalf("response content = %+v", msg.Content)
+		}
+		return msg.Content[0].Text
+	}
+	// requestedCount is what Claude Code's compaction decision reads: the
+	// count_tokens probe over the same request.
+	requestedCount := func(t *testing.T, s *Server, body []byte) int {
+		t.Helper()
+		code, raw := post(t, s, "/v1/messages/count_tokens", body)
+		if code != http.StatusOK {
+			t.Fatalf("count_tokens status=%d body=%s", code, raw)
+		}
+		var ct struct {
+			InputTokens int `json:"input_tokens"`
+		}
+		if err := json.Unmarshal(raw, &ct); err != nil || ct.InputTokens < 1 {
+			t.Fatalf("count_tokens = %d (%v): %s", ct.InputTokens, err, raw)
+		}
+		return ct.InputTokens
+	}
+
+	type probeRPC struct {
+		Method string `json:"method"`
+		Params struct {
+			SessionID string `json:"sessionId"`
+			Prompt    []struct {
+				Text string `json:"text"`
+			} `json:"prompt"`
+			Meta struct {
+				Antigravity struct {
+					SystemPrompt struct {
+						Append string `json:"append"`
+					} `json:"systemPrompt"`
+				} `json:"antigravity"`
+			} `json:"_meta"`
+		} `json:"params"`
+	}
+	type servedLog struct {
+		appends       []string
+		prompts       []string
+		sessionBytes  map[string]int
+		sessionTokens int // tokens the fake reported for the last prompt
+		newCount      int
+	}
+	readServed := func(t *testing.T, dir string) servedLog {
+		t.Helper()
+		raw, err := os.ReadFile(filepath.Join(dir, "rpc.log"))
+		if err != nil {
+			t.Fatalf("read fake agy request log: %v", err)
+		}
+		out := servedLog{sessionBytes: map[string]int{}}
+		n := 0
+		for _, line := range strings.Split(strings.TrimSuffix(string(raw), "\n"), "\n") {
+			var r probeRPC
+			if err := json.Unmarshal([]byte(line), &r); err != nil {
+				t.Fatalf("fake agy logged a non-JSON request: %v", err)
+			}
+			switch r.Method {
+			case "session/new", "session/fork":
+				n++
+				sid := fmt.Sprintf("probe-session-%d", n)
+				out.sessionBytes[sid] = len(line) + 1
+				out.appends = append(out.appends, r.Params.Meta.Antigravity.SystemPrompt.Append)
+				if r.Method == "session/new" {
+					out.newCount++
+				}
+			case "session/resume":
+				out.appends = append(out.appends, r.Params.Meta.Antigravity.SystemPrompt.Append)
+			case "session/prompt":
+				// The fake counts the whole JSON-RPC line, as wc -c does.
+				out.sessionBytes[r.Params.SessionID] += len(line) + 1
+				out.sessionTokens = (out.sessionBytes[r.Params.SessionID] + 3) / 4
+				for _, b := range r.Params.Prompt {
+					out.prompts = append(out.prompts, b.Text)
+				}
+			}
+		}
+		return out
+	}
+	// checkServed asserts the adapter never handed agy a prompt over its own
+	// cap and that the whole requested content reached agy across its
+	// systemPrompt.append and prompts.
+	checkServed := func(t *testing.T, pl servedLog, canaries []string, seedMustContain string, wantPrompts int) {
+		t.Helper()
+		if len(pl.prompts) != wantPrompts {
+			t.Fatalf("fake agy saw %d session/prompt turn(s), want %d", len(pl.prompts), wantPrompts)
+		}
+		served := strings.Join(pl.appends, "\n")
+		for i, p := range pl.prompts {
+			if len(p) > acpMaxPromptBytes {
+				t.Fatalf("session/prompt #%d is %d bytes, over acpMaxPromptBytes %d", i, len(p), acpMaxPromptBytes)
+			}
+			if strings.Contains(p, "<truncated") {
+				t.Fatalf("session/prompt #%d carries a truncation marker", i)
+			}
+			served += "\n" + p
+		}
+		for _, c := range canaries {
+			if !strings.Contains(served, c) {
+				t.Fatalf("requested content %q never reached agy; served %d bytes", c, len(served))
+			}
+		}
+		if seedMustContain != "" && !strings.Contains(strings.Join(pl.appends, "\n"), seedMustContain) {
+			t.Fatalf("oversized turn was not seeded whole into systemPrompt.append (%d append bytes)", len(strings.Join(pl.appends, "\n")))
+		}
+	}
+	// checkNotTruncated reads the fake's own witness that it never had to
+	// truncate a session/prompt.
+	checkNotTruncated := func(t *testing.T, dir string) {
+		t.Helper()
+		if _, err := os.Stat(filepath.Join(dir, "truncated")); err == nil {
+			t.Fatalf("agy truncated a session/prompt the adapter sent")
+		} else if !os.IsNotExist(err) {
+			t.Fatalf("stat truncation witness: %v", err)
+		}
+	}
+
+	t.Run("oversized history is seeded and the whole context is served", func(t *testing.T) {
+		s, dir := newProbeServer(t)
+		messages := []map[string]any{
+			{"role": "user", "content": big},
+			{"role": "assistant", "content": "acknowledged"},
+			{"role": "user", "content": "LATEST_TURN_CANARY"},
+		}
+		body := bodyOf(t, messages)
+		requested := requestedCount(t, s, body)
+		code, raw := post(t, s, "/v1/messages", body)
+		if code != http.StatusOK {
+			t.Fatalf("messages status=%d body=%s", code, raw)
+		}
+		if text := replyText(t, raw); text != "reply-OK" {
+			t.Fatalf("served reply = %q, want reply-OK (an agy truncation must surface here)", text)
+		}
+		checkNotTruncated(t, dir)
+		pl := readServed(t, dir)
+		checkServed(t, pl, []string{"HEAD_CANARY", "MIDDLE_CANARY", "TAIL_CANARY", "LATEST_TURN_CANARY"}, big, 1)
+		if pl.newCount != 1 {
+			t.Fatalf("session/new count = %d, want 1 seeded fresh session", pl.newCount)
+		}
+		var msg reply
+		_ = json.Unmarshal(raw, &msg)
+		if msg.Usage.InputTokens != pl.sessionTokens {
+			t.Fatalf("reported input tokens = %d, want the full served count %d", msg.Usage.InputTokens, pl.sessionTokens)
+		}
+		if msg.Usage.InputTokens <= agyTruncatedTokens {
+			t.Fatalf("reported input tokens = %d, still agy's truncated constant %d", msg.Usage.InputTokens, agyTruncatedTokens)
+		}
+		if served := msg.Usage.InputTokens - requested; served < -requested/50 || served > requested/50 {
+			t.Fatalf("reported %d served tokens vs %d requested tokens (count_tokens) disagree by more than 2%%", msg.Usage.InputTokens, requested)
+		}
+		t.Logf("requested count_tokens=%d reported served input_tokens=%d", requested, msg.Usage.InputTokens)
+	})
+
+	t.Run("oversized single turn is seeded whole", func(t *testing.T) {
+		s, dir := newProbeServer(t)
+		body := bodyOf(t, []map[string]any{{"role": "user", "content": big}})
+		requested := requestedCount(t, s, body)
+		code, raw := post(t, s, "/v1/messages", body)
+		if code != http.StatusOK {
+			t.Fatalf("messages status=%d body=%s", code, raw)
+		}
+		if text := replyText(t, raw); text != "reply-OK" {
+			t.Fatalf("served reply = %q, want reply-OK (an agy truncation must surface here)", text)
+		}
+		checkNotTruncated(t, dir)
+		pl := readServed(t, dir)
+		checkServed(t, pl, []string{"HEAD_CANARY", "MIDDLE_CANARY", "TAIL_CANARY"}, big, 1)
+		var msg reply
+		_ = json.Unmarshal(raw, &msg)
+		if msg.Usage.InputTokens != pl.sessionTokens {
+			t.Fatalf("reported input tokens = %d, want the full served count %d", msg.Usage.InputTokens, pl.sessionTokens)
+		}
+		if msg.Usage.InputTokens <= agyTruncatedTokens {
+			t.Fatalf("reported input tokens = %d, still agy's truncated constant %d", msg.Usage.InputTokens, agyTruncatedTokens)
+		}
+		if served := msg.Usage.InputTokens - requested; served < -requested/50 || served > requested/50 {
+			t.Fatalf("reported %d served tokens vs %d requested tokens (count_tokens) disagree by more than 2%%", msg.Usage.InputTokens, requested)
+		}
+		t.Logf("requested count_tokens=%d reported served input_tokens=%d", requested, msg.Usage.InputTokens)
+	})
+
+	t.Run("a seeded session reports growing context on its next turn", func(t *testing.T) {
+		s, dir := newProbeServer(t)
+		first := []map[string]any{
+			{"role": "user", "content": big},
+			{"role": "assistant", "content": "acknowledged"},
+			{"role": "user", "content": "LATEST_TURN_CANARY"},
+		}
+		body1 := bodyOf(t, first)
+		code, raw1 := post(t, s, "/v1/messages", body1)
+		if code != http.StatusOK {
+			t.Fatalf("turn 1 status=%d body=%s", code, raw1)
+		}
+		if text := replyText(t, raw1); text != "reply-OK" {
+			t.Fatalf("turn 1 reply = %q, want reply-OK", text)
+		}
+		var turn1 reply
+		_ = json.Unmarshal(raw1, &turn1)
+		second := append(append([]map[string]any{}, first...),
+			map[string]any{"role": "assistant", "content": "reply-OK"},
+			map[string]any{"role": "user", "content": "FOLLOW_UP_CANARY"},
+		)
+		body2 := bodyOf(t, second)
+		requested := requestedCount(t, s, body2)
+		code, raw2 := post(t, s, "/v1/messages", body2)
+		if code != http.StatusOK {
+			t.Fatalf("turn 2 status=%d body=%s", code, raw2)
+		}
+		if text := replyText(t, raw2); text != "reply-OK" {
+			t.Fatalf("turn 2 reply = %q, want reply-OK", text)
+		}
+		checkNotTruncated(t, dir)
+		pl := readServed(t, dir)
+		checkServed(t, pl, []string{"HEAD_CANARY", "MIDDLE_CANARY", "TAIL_CANARY", "LATEST_TURN_CANARY", "FOLLOW_UP_CANARY"}, big, 2)
+		if pl.newCount != 1 {
+			t.Fatalf("session/new count = %d after a normal continuation, want 1", pl.newCount)
+		}
+		var turn2 reply
+		_ = json.Unmarshal(raw2, &turn2)
+		if turn2.Usage.InputTokens != pl.sessionTokens {
+			t.Fatalf("turn 2 reported %d input tokens, want the full served count %d", turn2.Usage.InputTokens, pl.sessionTokens)
+		}
+		if turn2.Usage.InputTokens <= turn1.Usage.InputTokens {
+			t.Fatalf("context growth is hidden: turn 2 reports %d tokens, turn 1 reported %d", turn2.Usage.InputTokens, turn1.Usage.InputTokens)
+		}
+		if served := turn2.Usage.InputTokens - requested; served < -requested/50 || served > requested/50 {
+			t.Fatalf("turn 2 reported %d served tokens vs %d requested tokens (count_tokens) disagree by more than 2%%", turn2.Usage.InputTokens, requested)
+		}
+		t.Logf("turn 2 requested count_tokens=%d reported served input_tokens=%d (turn 1 reported %d)", requested, turn2.Usage.InputTokens, turn1.Usage.InputTokens)
+	})
+
+	t.Run("a turn under the cap is served directly", func(t *testing.T) {
+		s, dir := newProbeServer(t)
+		body := bodyOf(t, []map[string]any{{"role": "user", "content": "SMALL_TURN_CANARY"}})
+		requested := requestedCount(t, s, body)
+		code, raw := post(t, s, "/v1/messages", body)
+		if code != http.StatusOK {
+			t.Fatalf("messages status=%d body=%s", code, raw)
+		}
+		if text := replyText(t, raw); text != "reply-OK" {
+			t.Fatalf("served reply = %q, want reply-OK", text)
+		}
+		checkNotTruncated(t, dir)
+		pl := readServed(t, dir)
+		checkServed(t, pl, []string{"SMALL_TURN_CANARY"}, "", 1)
+		if joined := strings.Join(pl.appends, ""); joined != "" {
+			t.Fatalf("a turn under the cap was seeded into systemPrompt.append: %q", joined)
+		}
+		if pl.prompts[0] != "SMALL_TURN_CANARY" {
+			t.Fatalf("small turn served as %q, want it verbatim", pl.prompts[0])
+		}
+		var msg reply
+		_ = json.Unmarshal(raw, &msg)
+		if msg.Usage.InputTokens != pl.sessionTokens {
+			t.Fatalf("reported input tokens = %d, want the full served count %d", msg.Usage.InputTokens, pl.sessionTokens)
+		}
+		if requested < 1 {
+			t.Fatalf("count_tokens = %d", requested)
+		}
+	})
 }
