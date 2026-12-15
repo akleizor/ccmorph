@@ -1,6 +1,7 @@
 package agentproxy
 
 import (
+	"errors"
 	"os"
 	"path/filepath"
 	"testing"
@@ -111,8 +112,9 @@ func forkRequest(lastContent string) []byte {
 func TestClaimForkSubagentLastMessageAndStrictFlag(t *testing.T) {
 	t.Run("exact last message text block", func(t *testing.T) {
 		agents := t.TempDir()
-		want := Pick{Word: "llmgate", Model: "gemini-4-carbon", Strict: true}
-		if err := LeavePick(agents, "s1", "Review auth.go carefully", want); err != nil {
+		staged := Pick{Word: "llmgate", Model: "gemini-4-carbon", Strict: true}
+		want := Pick{Word: "llmgate", Model: "gemini-4-carbon", Strict: true, ForkPrefix: 3}
+		if err := LeavePick(agents, "s1", "Review auth.go carefully", staged); err != nil {
 			t.Fatal(err)
 		}
 		got, ok := Claim(agents, "s1", "fork-1", forkRequest("Review auth.go carefully\n"), time.Now())
@@ -126,17 +128,20 @@ func TestClaimForkSubagentLastMessageAndStrictFlag(t *testing.T) {
 
 	t.Run("boilerplate-wrapped fork directive", func(t *testing.T) {
 		for _, tc := range []struct {
-			name string
-			body string
+			name   string
+			prompt string
+			body   string
 		}{
-			{"suffix after blank line", "STOP. READ THIS FIRST.\nYou are a forked subagent.\n\nReview auth.go carefully"},
-			{"Directive prefix with epilogue", "STOP. READ THIS FIRST.\nDirective: Review auth.go carefully\nReturn concise findings."},
-			{"line-start with epilogue", "<fork>\nReview auth.go carefully\n</fork>"},
+			{"suffix after blank line", "Review auth.go carefully", "STOP. READ THIS FIRST.\nYou are a forked subagent.\n\nReview auth.go carefully"},
+			{"Directive prefix with epilogue", "Review auth.go carefully", "STOP. READ THIS FIRST.\nDirective: Review auth.go carefully\nReturn concise findings."},
+			{"indented prompt with epilogue", "  1. Check auth.go", "STOP. READ THIS FIRST.\nDirective:   1. Check auth.go\nReturn concise findings."},
+			{"line-start with epilogue", "Review auth.go carefully", "<fork>\nReview auth.go carefully\n</fork>"},
 		} {
 			t.Run(tc.name, func(t *testing.T) {
 				agents := t.TempDir()
-				want := Pick{Word: "route", Model: "claude-opus-5-5", Strict: true}
-				if err := LeavePick(agents, "s1", "Review auth.go carefully", want); err != nil {
+				staged := Pick{Word: "route", Model: "claude-opus-5-5", Strict: true}
+				want := Pick{Word: "route", Model: "claude-opus-5-5", Strict: true, ForkPrefix: 3}
+				if err := LeavePick(agents, "s1", tc.prompt, staged); err != nil {
 					t.Fatal(err)
 				}
 				if _, ok := Claim(agents, "s1", "other", forkRequest("STOP. READ THIS FIRST.\nDirective: unrelated task\n"), time.Now()); ok {
@@ -147,6 +152,32 @@ func TestClaimForkSubagentLastMessageAndStrictFlag(t *testing.T) {
 					t.Fatalf("got %+v ok=%v, want %+v", got, ok, want)
 				}
 			})
+		}
+	})
+
+	t.Run("unpinned fork does not steal pending pick via Messages[0]", func(t *testing.T) {
+		agents := t.TempDir()
+		if err := LeavePick(agents, "s1", "parent turn 1", Pick{Word: "llmgate", Model: "gemini-4-carbon", Strict: true}); err != nil {
+			t.Fatal(err)
+		}
+		if got, ok := Claim(agents, "s1", "unpinned-fork", forkRequest("Check tests"), time.Now()); ok {
+			t.Fatalf("unpinned fork stole fresh subagent pick via Messages[0]: %+v", got)
+		}
+		// Fresh single-message subagent still claims it cleanly.
+		got, ok := Claim(agents, "s1", "fresh-1", []byte(`{"model":"claude-opus-5-5","messages":[{"role":"user","content":"parent turn 1"}]}`), time.Now())
+		if !ok || got.Word != "llmgate" || got.ForkPrefix != 0 {
+			t.Fatalf("fresh subagent failed to claim pick: %+v ok=%v", got, ok)
+		}
+	})
+
+	t.Run("LeavePickExclusive rejects active collision", func(t *testing.T) {
+		agents := t.TempDir()
+		if err := LeavePickExclusive(agents, "s1", "Review diff", Pick{Word: "kathy", Model: "claude-fable-5-2", Strict: true}); err != nil {
+			t.Fatal(err)
+		}
+		err := LeavePickExclusive(agents, "s1", "Review diff", Pick{Word: "llmgate", Model: "gemini-4-carbon", Strict: true})
+		if !errors.Is(err, os.ErrExist) {
+			t.Fatalf("expected os.ErrExist on active collision, got %v", err)
 		}
 	})
 }

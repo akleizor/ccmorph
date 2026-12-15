@@ -516,11 +516,100 @@ func TestStrictPickFailsClosedInsteadOfFallingBackToOrigin(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	errBody, _ := io.ReadAll(resp.Body)
 	resp.Body.Close()
 	if resp.StatusCode != http.StatusBadGateway {
 		t.Fatalf("strict pick with unresolvable target answered %d, want 502", resp.StatusCode)
 	}
+	if strings.Contains(string(errBody), "the request body cannot be read") {
+		t.Fatalf("strict resolve failure misreported as unreadable body: %s", errBody)
+	}
 	if originHit {
 		t.Fatal("strict pick silently fell back to the session's origin upstream")
+	}
+}
+
+func TestProxyForkStripsInheritedParentThinkingAcrossTurnsAndKeepsOwn(t *testing.T) {
+	var seen []string
+	targetSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		b, _ := io.ReadAll(r.Body)
+		seen = append(seen, string(b))
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer targetSrv.Close()
+	originSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		t.Error("origin hit instead of strict fork target")
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer originSrv.Close()
+
+	ca, err := LoadCA(filepath.Join(t.TempDir(), "ca"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	dir := filepath.Join(t.TempDir(), "agents")
+	origin, _ := url.Parse(originSrv.URL)
+	targetU, _ := url.Parse(targetSrv.URL)
+	p, err := Start(ca, Options{
+		Dir: dir, Origin: origin, Profile: "llmgate", Logf: t.Logf,
+		Resolve: func(pk Pick) (Target, error) {
+			return Target{Base: targetU, Key: "k", Tiers: map[string]string{"opus": "claude-fable-5-2"}}, nil
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer p.Close()
+
+	if err := LeavePick(dir, "s1", "Review auth.go", Pick{Word: "kathy", Model: "claude-fable-5-2", Strict: true}); err != nil {
+		t.Fatal(err)
+	}
+	post := func(body string) {
+		req, _ := http.NewRequest("POST", "http://127.0.0.1:"+itoa(p.Port())+"/v1/messages", strings.NewReader(body))
+		req.Header.Set(AgentHeader, "fork-a1")
+		req.Header.Set(SessionHeader, "s1")
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil || resp.StatusCode != http.StatusOK {
+			t.Fatalf("post failed: resp=%v err=%v", resp, err)
+		}
+		resp.Body.Close()
+	}
+
+	turn1 := `{"model":"gemini-4-carbon","messages":[{"role":"user","content":"parent u0"},{"role":"assistant","content":[{"type":"thinking","thinking":"p","signature":"foreign-sig"},{"type":"redacted_thinking","data":"abc"},{"type":"text","text":"spawning"}]},{"role":"user","content":"STOP.\nDirective: Review auth.go"}]}`
+	post(turn1)
+	turn2 := `{"model":"gemini-4-carbon","messages":[{"role":"user","content":"parent u0"},{"role":"assistant","content":[{"type":"thinking","thinking":"p","signature":"foreign-sig"},{"type":"text","text":"spawning"}]},{"role":"user","content":"STOP.\nDirective: Review auth.go"},{"role":"assistant","content":[{"type":"thinking","thinking":"fork thought","signature":"own-fork-sig"},{"type":"text","text":"checking"}]},{"role":"user","content":"tool result"}]}`
+	post(turn2)
+
+	if len(seen) != 2 {
+		t.Fatalf("expected 2 requests, got %d", len(seen))
+	}
+	if strings.Contains(seen[0], "foreign-sig") || strings.Contains(seen[0], "redacted_thinking") {
+		t.Fatalf("turn 1 leaked parent thinking: %s", seen[0])
+	}
+	if strings.Contains(seen[1], "foreign-sig") {
+		t.Fatalf("turn 2 leaked parent thinking: %s", seen[1])
+	}
+	if !strings.Contains(seen[1], "own-fork-sig") {
+		t.Fatalf("turn 2 stripped fork's own thinking signature: %s", seen[1])
+	}
+}
+
+func TestRewriteBodyForPickAppliesProfileTiersAndRejectsBareTierOnStrict(t *testing.T) {
+	body := []byte(`{"model":"claude-opus-5-5","messages":[{"role":"user","content":"hi"}]}`)
+	tGateway := Target{Base: &url.URL{Scheme: "https", Host: "gw.example"}, Tiers: map[string]string{"opus": "deepseek-reasoner"}}
+	out, err := rewriteBodyForPick(body, Pick{Word: "ds", Strict: true}, tGateway, false)
+	if err != nil || !strings.Contains(string(out), `"deepseek-reasoner"`) {
+		t.Fatalf("profile-only pin must apply target tiers: out=%s err=%v", out, err)
+	}
+
+	tDefault := Target{Base: &url.URL{Scheme: "https", Host: "gw.example"}, DefaultModel: "deepseek-chat"}
+	out2, err := rewriteBodyForPick(body, Pick{Word: "ds", Strict: true}, tDefault, false)
+	if err != nil || !strings.Contains(string(out2), `"deepseek-chat"`) {
+		t.Fatalf("profile-only pin without tiers must apply DefaultModel: out=%s err=%v", out2, err)
+	}
+
+	tAccount := Target{Base: &url.URL{Scheme: "https", Host: anthropicHost}}
+	if _, err := rewriteBodyForPick(body, Pick{Word: "kathy", Model: "sonnet", Strict: true}, tAccount, false); err == nil {
+		t.Fatal("strict bare tier alias with no concrete model should fail closed instead of sending bare 'sonnet'")
 	}
 }

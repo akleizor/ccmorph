@@ -643,6 +643,55 @@ func writeChatModels(conf string, rows []Row) error {
 	return shim.AtomicWrite(chatModelsFile(conf), data, 0o600, ".chat-")
 }
 
+// activeRowsFile is the sidecar beside the rendered translator config holding
+// the rows currently active in that config. ensureConfig merges it into its
+// fresh classification so preparing a second model never evicts a provisional
+// model that shim.ModelRoutes already marked known.
+func activeRowsFile(conf string) string { return conf + ".rows" }
+
+func writeActiveRows(conf string, rows []Row) error {
+	data, err := json.Marshal(rows)
+	if err != nil {
+		return err
+	}
+	return shim.AtomicWrite(activeRowsFile(conf), data, 0o600, ".rows-")
+}
+
+func parseActiveRows(data []byte) []Row {
+	if len(data) == 0 {
+		return nil
+	}
+	var rows []Row
+	if json.Unmarshal(data, &rows) != nil {
+		return nil
+	}
+	return rows
+}
+
+func mergeActiveRows(rows, active []Row) []Row {
+	if len(active) == 0 {
+		return rows
+	}
+	seen := make(map[string]bool, len(rows))
+	for _, r := range rows {
+		seen[r.Model] = true
+	}
+	merged := append([]Row(nil), rows...)
+	added := false
+	for _, r := range active {
+		if r.Model != "" && r.Dialect != "" && r.Dialect != "unusable" && !seen[r.Model] {
+			merged = append(merged, r)
+			seen[r.Model] = true
+			added = true
+		}
+	}
+	if !added {
+		return rows
+	}
+	sortRows(merged)
+	return merged
+}
+
 func newToken() string {
 	b := make([]byte, 32)
 	rand.Read(b)
@@ -912,16 +961,18 @@ func ensureConfig(a *cliArgs, required, upstream, key, routeIdentity, cacheFile,
 		die("%v", err)
 	}
 	prevChat, chatErr := os.ReadFile(chatModelsFile(conf))
+	prevActive, activeErr := os.ReadFile(activeRowsFile(conf))
+	rows = mergeActiveRows(rows, parseActiveRows(prevActive))
 	rendered := render(rows, key, a.ensurePort, upstream, filepath.Join(filepath.Dir(conf), "auth"),
 		upstreamProxy, shimBinary, environWith(extras), cloakNeverFn())
 	replace := func(data []byte) error {
 		return shim.AtomicWrite(conf, data, 0o600, ".route-")
 	}
 	// Any failure or timeout from here, the chat model list's own write among
-	// them, restores the previous config and chat model list. It is armed before
+	// them, restores the previous config and sidecars. It is armed before
 	// either write, so no exit leaves the running translator on the new config
-	// (#646). A list that was absent is removed; one that could not be read is
-	// left alone.
+	// (#646). A sidecar that was absent is removed; one that could not be read
+	// is left alone.
 	restore := func() {
 		replace(previous)
 		switch {
@@ -930,6 +981,12 @@ func ensureConfig(a *cliArgs, required, upstream, key, routeIdentity, cacheFile,
 		case errors.Is(chatErr, os.ErrNotExist):
 			os.Remove(chatModelsFile(conf))
 		}
+		switch {
+		case activeErr == nil:
+			shim.AtomicWrite(activeRowsFile(conf), prevActive, 0o600, ".rows-")
+		case errors.Is(activeErr, os.ErrNotExist):
+			os.Remove(activeRowsFile(conf))
+		}
 	}
 	atExit(restore)
 	if err := replace([]byte(rendered)); err != nil {
@@ -937,6 +994,9 @@ func ensureConfig(a *cliArgs, required, upstream, key, routeIdentity, cacheFile,
 	}
 	if err := writeChatModels(conf, rows); err != nil {
 		die("cannot write the translator's chat model list: %v", err)
+	}
+	if err := writeActiveRows(conf, rows); err != nil {
+		die("cannot write the translator's active row list: %v", err)
 	}
 	deadline := time.Now().Add(10 * time.Second)
 	for {
@@ -1035,6 +1095,13 @@ func serve(a *cliArgs, rows []Row, required, upstream, key, routeIdentity, upstr
 	if err := writeChatModels(conf, rows); err != nil {
 		os.Remove(conf)
 		die("cannot write the translator's chat model list: %v", err)
+	}
+	if !a.printConfig {
+		if err := writeActiveRows(conf, rows); err != nil {
+			os.Remove(conf)
+			os.Remove(chatModelsFile(conf))
+			die("cannot write the translator's active row list: %v", err)
+		}
 	}
 
 	if a.printConfig {

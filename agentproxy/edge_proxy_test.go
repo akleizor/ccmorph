@@ -983,3 +983,56 @@ func TestEdgeProxyHonorsHTTPSProxy(t *testing.T) {
 		t.Fatalf("upstream proxy saw %v, want [example.com:443]", seenConnects)
 	}
 }
+
+func TestEdgeCrossProducerForkStripsParentThinkingAndRejectsUnresolvedBareTier(t *testing.T) {
+	rig := newEdgeRig(t, nil)
+	// Parent session runs on route (gw), establishing parent producer in e.pins.
+	if status, _ := rig.post(t, "/v1/messages", "s1", "", "claude-opus-5-5", "parent prompt"); status != http.StatusOK {
+		t.Fatalf("parent turn status = %d", status)
+	}
+	<-rig.route
+
+	// Fork pinned to first-party account with explicit concrete model.
+	if err := LeavePick(rig.e.AgentsDir(), "s1", "Review diff", Pick{Word: "account", Model: "claude-fable-5-2", Strict: true}); err != nil {
+		t.Fatal(err)
+	}
+	turn1 := []byte(`{"model":"claude-opus-5-5","messages":[{"role":"user","content":"parent prompt"},{"role":"assistant","content":[{"type":"thinking","thinking":"gw","signature":"opaque-foreign-sig"},{"type":"redacted_thinking","data":"xyz"},{"type":"text","text":"ok"}]},{"role":"user","content":"STOP.\nDirective: Review diff"}]}`)
+	if status, _ := rig.send(t, "/v1/messages", "s1", "fork-edge-1", turn1, nil); status != http.StatusOK {
+		t.Fatalf("fork turn 1 status = %d", status)
+	}
+	got1 := <-rig.first
+	if strings.Contains(string(got1.raw), "opaque-foreign-sig") || strings.Contains(string(got1.raw), "redacted_thinking") {
+		t.Fatalf("edge fork turn 1 leaked foreign thinking to first party: %s", got1.raw)
+	}
+
+	turn2 := []byte(`{"model":"claude-opus-5-5","messages":[{"role":"user","content":"parent prompt"},{"role":"assistant","content":[{"type":"thinking","thinking":"gw","signature":"opaque-foreign-sig"},{"type":"text","text":"ok"}]},{"role":"user","content":"STOP.\nDirective: Review diff"},{"role":"assistant","content":[{"type":"thinking","thinking":"fable","signature":"fable-own-sig"},{"type":"text","text":"done"}]},{"role":"user","content":"tool result"}]}`)
+	if status, _ := rig.send(t, "/v1/messages", "s1", "fork-edge-1", turn2, nil); status != http.StatusOK {
+		t.Fatalf("fork turn 2 status = %d", status)
+	}
+	got2 := <-rig.first
+	if strings.Contains(string(got2.raw), "opaque-foreign-sig") {
+		t.Fatalf("edge fork turn 2 leaked foreign parent thinking: %s", got2.raw)
+	}
+	if !strings.Contains(string(got2.raw), "fable-own-sig") {
+		t.Fatalf("edge fork turn 2 stripped fork's own thinking: %s", got2.raw)
+	}
+
+	// Bare tier alias on account without account-tiers.json: matching family passes, mismatching fails 502.
+	if err := LeavePick(rig.e.AgentsDir(), "s1", "Sonnet match", Pick{Word: "account", Model: "sonnet", Strict: true}); err != nil {
+		t.Fatal(err)
+	}
+	if status, _ := rig.post(t, "/v1/messages", "s1", "tier-ok", "claude-sonnet-5-5", "Sonnet match"); status != http.StatusOK {
+		t.Fatalf("matching family bare tier should succeed, got %d", status)
+	}
+	gotTier := <-rig.first
+	if !strings.Contains(string(gotTier.raw), `"claude-sonnet-5-5"`) {
+		t.Fatalf("bare tier rewrote matching claude-sonnet-5-5: %s", gotTier.raw)
+	}
+
+	if err := LeavePick(rig.e.AgentsDir(), "s1", "Sonnet mismatch", Pick{Word: "account", Model: "sonnet", Strict: true}); err != nil {
+		t.Fatal(err)
+	}
+	if status, _ := rig.post(t, "/v1/messages", "s1", "tier-bad", "claude-opus-5-5", "Sonnet mismatch"); status != http.StatusBadGateway {
+		t.Fatalf("unresolvable bare tier on strict pick should 502, got %d", status)
+	}
+}

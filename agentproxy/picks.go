@@ -43,18 +43,32 @@ const (
 )
 
 // Pick is where one subagent's requests go: a switch word (a profile name for
-// this proxy), the model to serve ("" to keep the request's own), and whether
-// the pick is an explicit caller pin that must never silently fall back to
-// another profile or model.
+// this proxy), the model to serve ("" to keep the request's own), whether the
+// pick is an explicit caller pin that must never silently fall back to another
+// profile or model, and (once bound on a multi-message fork request) the number
+// of inherited parent messages at the front of the fork's history.
 type Pick struct {
-	Word   string `json:"word"`
-	Model  string `json:"model,omitempty"`
-	Strict bool   `json:"strict,omitempty"`
+	Word       string `json:"word"`
+	Model      string `json:"model,omitempty"`
+	Strict     bool   `json:"strict,omitempty"`
+	ForkPrefix int    `json:"fork_prefix,omitempty"`
 }
 
 type pickRecord struct {
 	Pick
 	Len int `json:"len,omitempty"`
+}
+
+func marshalPick(prompt string, p Pick) []byte {
+	if p.Strict || p.ForkPrefix > 0 {
+		b, _ := json.Marshal(pickRecord{
+			Pick: p,
+			Len:  len(strings.TrimSpace(prompt)),
+		})
+		return b
+	}
+	b, _ := json.Marshal(map[string]string{"word": p.Word, "model": p.Model})
+	return b
 }
 
 // PromptKey names a pending pick: sha256 of the stripped prompt.
@@ -83,16 +97,29 @@ func LeavePick(dir, session, prompt string, p Pick) error {
 	if err := os.MkdirAll(folder, 0o700); err != nil {
 		return err
 	}
-	var b []byte
-	if p.Strict {
-		b, _ = json.Marshal(pickRecord{
-			Pick: p,
-			Len:  len(strings.TrimSpace(prompt)),
-		})
-	} else {
-		b, _ = json.Marshal(map[string]string{"word": p.Word, "model": p.Model})
-	}
+	b := marshalPick(prompt, p)
 	return paths.AtomicWrite(paths.WriteIn{Path: filepath.Join(folder, PromptKey(prompt)+".json"), Temp: ".pick.*.tmp", Data: b, NoChmod: true})
+}
+
+// LeavePickExclusive is LeavePick that refuses to overwrite an active pending
+// pick for the same prompt in the same session, returning os.ErrExist so the
+// caller can disambiguate parallel calls with identical task bodies.
+func LeavePickExclusive(dir, session, prompt string, p Pick) error {
+	folder, ok := pendingDir(dir, session)
+	if !ok {
+		return errors.New("no session id for the pick")
+	}
+	if err := os.MkdirAll(folder, 0o700); err != nil {
+		return err
+	}
+	sweep(folder, time.Now().Add(-pendingTTL))
+	return paths.AtomicWrite(paths.WriteIn{
+		Path:      filepath.Join(folder, PromptKey(prompt)+".json"),
+		Temp:      ".pick.*.tmp",
+		Data:      marshalPick(prompt, p),
+		NoChmod:   true,
+		Exclusive: true,
+	})
 }
 
 func readPickRecord(path string) (pickRecord, bool) {
@@ -165,9 +192,18 @@ func newWrappedCandidate(raw string) wrappedCandidate {
 		return wrappedCandidate{}
 	}
 	b := []int{0}
+	add := func(pos int) {
+		if pos > b[len(b)-1] && pos < len(s) {
+			b = append(b, pos)
+		}
+	}
 	for i := 1; i < len(s); i++ {
 		if s[i-1] == '\n' || (i >= 2 && s[i-2] == ':' && s[i-1] == ' ') {
-			b = append(b, i)
+			j := i
+			for j < len(s) && (s[j] == ' ' || s[j] == '\t') {
+				j++
+			}
+			add(j)
 		}
 	}
 	return wrappedCandidate{text: s, boundaries: b}
@@ -217,18 +253,31 @@ func Claim(dir, session, agent string, body []byte, now time.Time) (Pick, bool) 
 		return Pick{}, false
 	}
 	var texts, lastTexts []string
-	if len(payload.Messages) > 1 {
+	if len(payload.Messages) == 1 {
+		texts = messageTexts(payload.Messages[0].Content)
+	} else {
 		lastTexts = messageTexts(payload.Messages[len(payload.Messages)-1].Content)
-		texts = append(texts, lastTexts...)
+		texts = lastTexts
 	}
-	texts = append(texts, messageTexts(payload.Messages[0].Content)...)
 	bound := filepath.Join(dir, agent+".json")
+	finishBind := func(rec pickRecord) (Pick, bool) {
+		if len(payload.Messages) > 1 {
+			rec.Pick.ForkPrefix = len(payload.Messages)
+			if b, err := json.Marshal(rec); err == nil {
+				_ = paths.AtomicWrite(paths.WriteIn{Path: bound, Temp: ".bound.*.tmp", Data: b, NoChmod: true})
+			}
+		}
+		return rec.Pick, true
+	}
 	for _, t := range texts {
 		if strings.TrimSpace(t) == "" {
 			continue
 		}
 		if os.Rename(filepath.Join(folder, PromptKey(t)+".json"), bound) == nil {
-			return readPick(bound)
+			if rec, ok := readPickRecord(bound); ok {
+				return finishBind(rec)
+			}
+			return Pick{}, false
 		}
 	}
 	// A fork subagent may wrap the caller's prompt in boilerplate inside a
@@ -256,7 +305,7 @@ func Claim(dir, session, agent string, body []byte, now time.Time) (Pick, bool) 
 				for _, c := range cands {
 					if c.matches(rec.Len, stem) {
 						if os.Rename(path, bound) == nil {
-							return rec.Pick, true
+							return finishBind(rec)
 						}
 						break
 					}

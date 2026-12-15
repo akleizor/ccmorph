@@ -85,6 +85,10 @@ func leavePickWith(session, prompt string, pick agentproxy.Pick) error {
 	return agentproxy.LeavePick(edgeAgents(), session, prompt, pick)
 }
 
+func leavePickExclusive(session, prompt string, pick agentproxy.Pick) error {
+	return agentproxy.LeavePickExclusive(edgeAgents(), session, prompt, pick)
+}
+
 // proxyServes is whether the launcher's agent proxy can carry profile's sign-in:
 // a subscription sign-in or token, an API key, a gateway or a provider
 // (cli.agentProxyServes keeps the same list).

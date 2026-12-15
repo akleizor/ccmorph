@@ -1,6 +1,8 @@
 package router
 
 import (
+	"crypto/sha256"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"io"
@@ -109,12 +111,33 @@ func parseAgentPin(prompt string) (pin agentPin, found bool, err error) {
 	if pin.Effort != "" && !slices.Contains(profile.Efforts, pin.Effort) {
 		return agentPin{}, true, fmt.Errorf("ccmorph: @ccmorph directive has invalid effort %q (valid: %s)", pin.Effort, profile.EffortList())
 	}
-	clean := strings.TrimLeft(rest, "\r\n")
-	if !hasNL || strings.TrimSpace(clean) == "" {
+	clean := strings.TrimSpace(rest)
+	if !hasNL || clean == "" {
 		return agentPin{}, true, errors.New("ccmorph: @ccmorph directive has no task prompt after the first line")
 	}
 	pin.Prompt = clean
 	return pin, true, nil
+}
+
+// stageExclusivePick writes a strict pending pick without overwriting another
+// active pending pick for the same prompt in the same session. When two
+// parallel Agent calls share an identical task body (e.g. multi-model review
+// fan-out), the colliding call gets a short correlation tag appended to its
+// prompt so each subagent claims its own exact (profile, model, effort) pick.
+func stageExclusivePick(stage func(prompt string) error, prompt, toolUseID string) (string, error) {
+	if err := stage(prompt); !errors.Is(err, os.ErrExist) {
+		return prompt, err
+	}
+	base := strings.TrimRight(prompt, "\r\n")
+	for attempt := 0; attempt < 8; attempt++ {
+		seed := fmt.Sprintf("%s:%d:%d:%d", toolUseID, os.Getpid(), time.Now().UnixNano(), attempt)
+		sum := sha256.Sum256([]byte(seed))
+		tagged := base + "\n\n[ccmorph-pin:" + hex.EncodeToString(sum[:4]) + "]"
+		if err := stage(tagged); !errors.Is(err, os.ErrExist) {
+			return tagged, err
+		}
+	}
+	return prompt, os.ErrExist
 }
 
 func denyPreToolUse(w io.Writer, reason string) {
@@ -136,14 +159,15 @@ func denyPin(w io.Writer, pin agentPin, format string, args ...any) {
 // disabled_models, advisor_only, bandit) and NEVER silently fall back to
 // another profile or model: if the requested route cannot be served, the tool
 // call is denied with a clear reason.
-func routeAgentPin(w io.Writer, sessionID string, toolInput map[string]any, pin agentPin) {
+func routeAgentPin(w io.Writer, sessionID, toolUseID string, toolInput map[string]any, pin agentPin) {
 	if pin.Model == "" {
 		pin.Model = inputString(toolInput, "model")
 	}
 	if pin.Effort == "" {
 		pin.Effort = inputString(toolInput, "effort")
 	}
-	if _, err := readProfileConf(pin.Profile); err != nil {
+	conf, err := readProfileConf(pin.Profile)
+	if err != nil {
 		denyPin(w, pin, "profile %q is not configured (%v)", pin.Profile, err)
 		return
 	}
@@ -184,11 +208,13 @@ func routeAgentPin(w io.Writer, sessionID string, toolInput map[string]any, pin 
 
 	session := sessionProfile(sessionID)
 	isFork := inputString(toolInput, "subagent_type") == "fork"
+	_, hasEdge := edgePort()
 
-	// Same-profile native path: only valid for non-fork subagents (Claude Code
-	// ignores `model` overrides on `fork`, so a forked subagent with an
-	// explicit model must go through edge or agentproxy to rewrite on the wire).
-	if !isFork && pin.Profile == session {
+	// Same-profile native path: only valid outside RC edge (on an edge session,
+	// every explicit pin must stage Strict: true so 429/backoff/switch never
+	// silently falls back and stale startup tier env never misroutes) and only
+	// for non-fork subagents (Claude Code ignores `model` overrides on `fork`).
+	if !hasEdge && !isFork && pin.Profile == session {
 		if pin.Model == "" {
 			allow("", "")
 			return
@@ -203,18 +229,33 @@ func routeAgentPin(w io.Writer, sessionID string, toolInput map[string]any, pin 
 		}
 	}
 
+	// For a non-fork bare tier pin (e.g. `@ccmorph kathy/sonnet`) on a profile
+	// without its own tier override, keep `model: <tier>` when the parent
+	// session has not remapped that tier env so Claude Code resolves it to the
+	// real first-party Claude model ID before hitting the proxy.
+	keepTierAlias := ""
+	if !isFork && modelid.IsTier(pin.Model) &&
+		conf["env."+modelid.TierEnvKey(pin.Model)] == "" &&
+		os.Getenv(modelid.TierEnvKey(pin.Model)) == "" {
+		keepTierAlias = pin.Model
+	}
+
 	deadline := time.Now().Add(hookBudget)
-	if _, ok := edgePort(); ok {
+	if hasEdge {
 		word, ok := edgeWord(pin.Profile, deadline)
 		if !ok {
 			denyPin(w, pin, "edge proxy cannot serve profile %q", pin.Profile)
 			return
 		}
-		if err := leavePickWith(sessionID, pin.Prompt, agentproxy.Pick{Word: word, Model: pin.Model, Strict: true}); err != nil {
+		staged, err := stageExclusivePick(func(prompt string) error {
+			return leavePickExclusive(sessionID, prompt, agentproxy.Pick{Word: word, Model: pin.Model, Strict: true})
+		}, pin.Prompt, toolUseID)
+		if err != nil {
 			denyPin(w, pin, "failed to stage edge pick (%v)", err)
 			return
 		}
-		allow("", " (through the edge)")
+		input["prompt"] = staged
+		allow(keepTierAlias, " (through the edge)")
 		return
 	}
 
@@ -223,11 +264,15 @@ func routeAgentPin(w io.Writer, sessionID string, toolInput map[string]any, pin 
 			denyPin(w, pin, "agent proxy cannot serve profile %q", pin.Profile)
 			return
 		}
-		if err := agentproxy.LeavePick(dir, sessionID, pin.Prompt, agentproxy.Pick{Word: pin.Profile, Model: pin.Model, Strict: true}); err != nil {
+		staged, err := stageExclusivePick(func(prompt string) error {
+			return agentproxy.LeavePickExclusive(dir, sessionID, prompt, agentproxy.Pick{Word: pin.Profile, Model: pin.Model, Strict: true})
+		}, pin.Prompt, toolUseID)
+		if err != nil {
 			denyPin(w, pin, "failed to stage agent proxy pick (%v)", err)
 			return
 		}
-		allow("", " (through the agent proxy)")
+		input["prompt"] = staged
+		allow(keepTierAlias, " (through the agent proxy)")
 		return
 	}
 
