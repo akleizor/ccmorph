@@ -187,10 +187,8 @@ func TestDispatchRefusesAnUnknownFlagBeforeRouting(t *testing.T) {
 		{[]string{"fix the parser", "--cwd"}, "--cwd needs a value"},
 		{[]string{"--profile", "--dry-run", "fix the parser"}, "--profile needs a value, not the option '--dry-run'"},
 		{[]string{"--model", "--", "--tools", "Read"}, "--model needs a value"},
-		{[]string{"--timeout", "--bogus", "fix the parser"}, "--timeout needs a value, not the option '--bogus'"},
-		{[]string{"fix the parser", "--timeout"}, "--timeout needs a value"},
-		{[]string{"--timeout", "--", "fix the parser"}, "--timeout needs a value"},
-		{[]string{"--timeout", "x", "fix the parser"}, "--timeout has invalid value \"x\""},
+		{[]string{"--timeout", "300", "fix the parser"}, "unknown option '--timeout'"},
+		{[]string{"fix the parser", "--timeout", "300"}, "unknown option '--timeout'"},
 	} {
 		t.Run(strings.Join(c.args, "_"), func(t *testing.T) {
 			oneProfile(t)
