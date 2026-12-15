@@ -7,6 +7,13 @@
 
 ## Unreleased
 
+## v0.6.27 — 2026-12-15
+
+### Fixed
+
+- `adapter`: treat lower-priority dialect fallbacks reached after a transport failure (`status == 0`) on a higher-priority probe (`/v1/messages`, `/v1/responses`, or chat-with-reasoning) as provisional (served for the current launch, not written to `.adapter-cache`), and stamp `probed_at` so degraded `chat` / `chat-noreason` cache entries expire after 7 days and auto-upgrade when gateways enable `/v1/messages` (#1507).
+- `agentproxy`, `shim`, `quirks`, `agyadapter`: harden cross-model switching, loop pinning, and session handoff (#1505), and pin requested-vs-served context and token counts for oversized AGY turns (#1496).
+
 ## v0.6.26 — 2026-12-15
 
 ### Added
