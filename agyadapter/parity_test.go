@@ -18,11 +18,11 @@ import (
 
 func TestNormalizeACPUsage(t *testing.T) {
 	cases := []struct {
-		name                             string
-		u                                acpUsage
-		used                             int
-		wantIn, wantOut, wantCR, wantCW  int
-		wantThought                      int
+		name                            string
+		u                               acpUsage
+		used                            int
+		wantIn, wantOut, wantCR, wantCW int
+		wantThought                     int
 	}{
 		{
 			name:        "overlapping_input_and_separate_thought",

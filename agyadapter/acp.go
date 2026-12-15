@@ -172,18 +172,18 @@ type acpStreamSink struct {
 	pendingWarning    string
 	warningBodyChunks int
 	warningDone       bool
-	msgID          string
-	hasAnswerMsgID bool
-	usedTokens     int
-	contextWindow  int
-	onThought      func(string)
-	onDelta        func(string)
-	isStopped      func() bool
-	onStop         func()
-	onPing         func()
-	stopOnce       sync.Once
-	stopCanceled   atomic.Bool
-	streamed       atomic.Bool
+	msgID             string
+	hasAnswerMsgID    bool
+	usedTokens        int
+	contextWindow     int
+	onThought         func(string)
+	onDelta           func(string)
+	isStopped         func() bool
+	onStop            func()
+	onPing            func()
+	stopOnce          sync.Once
+	stopCanceled      atomic.Bool
+	streamed          atomic.Bool
 }
 
 func newACPStreamSink(onThought, onDelta func(string), isStopped func() bool, onStop, onPing func()) *acpStreamSink {
@@ -739,14 +739,14 @@ func startACPClient(ctx context.Context, agy, workDir string) (*acpClient, error
 	_ = stdoutW.Close()
 
 	c := &acpClient{
-		cmd:         cmd,
-		pgid:        cmd.Process.Pid,
-		stdin:       stdinW,
-		stdout:      stdoutR,
-		stderr:      stderr,
-		nextID:      1,
-		pending:     make(map[int]chan acpRPCResult),
-		sinks:       make(map[string]*acpStreamSink),
+		cmd:          cmd,
+		pgid:         cmd.Process.Pid,
+		stdin:        stdinW,
+		stdout:       stdoutR,
+		stderr:       stderr,
+		nextID:       1,
+		pending:      make(map[int]chan acpRPCResult),
+		sinks:        make(map[string]*acpStreamSink),
 		loaded:       make(map[string][32]byte),
 		effortClamp:  make(map[string]string),
 		modelEfforts: make(map[string][]string),
