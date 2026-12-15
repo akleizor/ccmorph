@@ -18,12 +18,35 @@ type toolDef struct {
 	InputSchema json.RawMessage `json:"input_schema,omitempty"`
 }
 
+// serverToolTypePrefixes lists known Anthropic server-executed tool type
+// prefixes that have no client input_schema. Client-executed typed tools
+// (such as bash_*, text_editor_*, computer_*, memory_*) stay active.
+var serverToolTypePrefixes = []string{
+	"web_search_",
+	"web_fetch_",
+	"code_execution_",
+	"advisor_",
+	"tool_search_tool_",
+}
+
 func isUnsupportedServerTool(t toolDef) bool {
-	return t.Type != "" && t.Type != "custom" && len(bytes.TrimSpace(t.InputSchema)) == 0
+	if t.Type == "" || t.Type == "custom" || len(bytes.TrimSpace(t.InputSchema)) > 0 {
+		return false
+	}
+	for _, pfx := range serverToolTypePrefixes {
+		if strings.HasPrefix(t.Type, pfx) {
+			return true
+		}
+	}
+	return false
 }
 
 func toolDefDigest(t toolDef) [32]byte {
 	h := sha256.New()
+	if t.Type != "" && t.Type != "custom" {
+		h.Write([]byte(t.Type))
+		h.Write([]byte{0})
+	}
 	h.Write([]byte(t.Name))
 	h.Write([]byte{0})
 	h.Write([]byte(t.Description))
@@ -39,10 +62,12 @@ func toolDefDigest(t toolDef) [32]byte {
 	return sum
 }
 
-// toolChoice is Anthropic's tool_choice directive: auto, any, none, or tool.
+// toolChoice is Anthropic's tool_choice directive: auto, any, none, or tool,
+// plus optional disable_parallel_tool_use.
 type toolChoice struct {
-	Type string `json:"type"`
-	Name string `json:"name,omitempty"`
+	Type                   string `json:"type"`
+	Name                   string `json:"name,omitempty"`
+	DisableParallelToolUse bool   `json:"disable_parallel_tool_use,omitempty"`
 }
 
 // toolCall is one parsed client tool invocation to return as an Anthropic
@@ -55,7 +80,7 @@ type toolCall struct {
 }
 
 func newToolTag() string {
-	return "ccmorph_tool_call_" + randHex(4)
+	return "ccmorph_tool_call_" + randHex(8)
 }
 
 func newToolUseID() string {
@@ -115,15 +140,19 @@ func toolChoiceRule(choice *toolChoice) string {
 	if choice == nil {
 		return ""
 	}
+	var parts []string
 	switch choice.Type {
 	case "any":
-		return "REQUIRED: You MUST invoke at least one of the available client tools in this turn."
+		parts = append(parts, "REQUIRED: You MUST invoke at least one of the available client tools in this turn.")
 	case "tool":
 		if choice.Name != "" {
-			return "REQUIRED: You MUST invoke the client tool named " + choice.Name + " in this turn."
+			parts = append(parts, "REQUIRED: You MUST invoke the client tool named "+choice.Name+" in this turn.")
 		}
 	}
-	return ""
+	if choice.DisableParallelToolUse {
+		parts = append(parts, "REQUIRED: Invoke at most ONE client tool in this turn; do not emit parallel tool calls.")
+	}
+	return strings.Join(parts, " ")
 }
 
 func toolCallSyntax(tag string) string {
@@ -132,8 +161,9 @@ func toolCallSyntax(tag string) string {
 
 // formatToolInstructions builds the system preamble instructing agy to act as
 // a raw Anthropic Messages API backend and emit client tool calls via <tag>.
-// Per-turn tool_choice directives belong in formatToolFooter so switching back
-// to auto on a later turn never leaves a stale REQUIRED rule in systemPrompt.append.
+// Per-turn tool_choice directives belong in toolChoiceRule (always placed in
+// session/prompt, never in systemPrompt.append) so switching back to auto on a
+// later turn never leaves a stale REQUIRED rule in systemPrompt.append.
 func formatToolInstructions(tag string, tools []toolDef) string {
 	openTag := "<" + tag + ">"
 	closeTag := "</" + tag + ">"
@@ -161,11 +191,12 @@ func formatAdditionalTools(tag string, added []toolDef) string {
 	)
 }
 
-// formatToolFooter returns a brief reminder placed after the conversation so
-// long system prompts do not push the client-tool protocol out of immediate
-// attention. Non-MCP tools (such as Agent, Bash, Read, StructuredOutput) are
-// always named even when many MCP tools are attached.
-func formatToolFooter(tag string, tools []toolDef, choice *toolChoice) string {
+// formatToolFooter returns a static reminder placed after the conversation (or
+// in systemPrompt.append when seeded) so long system prompts do not push the
+// client-tool protocol out of immediate attention. Per-turn tool_choice rules
+// are appended separately via toolChoiceRule so they never get baked into a
+// seeded session's immutable systemPrompt.append.
+func formatToolFooter(tag string, tools []toolDef) string {
 	names := make([]string, 0, len(tools))
 	for _, t := range tools {
 		if len(names) < 25 || !strings.HasPrefix(t.Name, "mcp__") {
@@ -176,15 +207,11 @@ func formatToolFooter(tag string, tools []toolDef, choice *toolChoice) string {
 	if omitted := len(tools) - len(names); omitted > 0 {
 		extra = fmt.Sprintf(" (+%d more declared above)", omitted)
 	}
-	req := ""
-	if rule := toolChoiceRule(choice); rule != "" {
-		req = " " + rule
-	}
 	return fmt.Sprintf(
 		"[Anthropic API Bridge Reminder: Your ONLY usable tools are the client tools declared above (%s%s). "+
 			"Built-in Antigravity tools are disabled. "+
-			"To call a client tool, emit raw %s and stop.%s]",
-		strings.Join(names, ", "), extra, toolCallSyntax(tag), req,
+			"To call a client tool, emit raw %s and stop.]",
+		strings.Join(names, ", "), extra, toolCallSyntax(tag),
 	)
 }
 
@@ -209,7 +236,7 @@ func parseToolResponse(text, tag string, allowed map[string]bool) (string, []too
 		}
 	}
 	p.feed(text, handle)
-	p.finish(handle)
+	p.finish(handle, false)
 	if len(calls) == 0 {
 		return text, nil
 	}
@@ -264,9 +291,56 @@ func isFenceInfo(s string) bool {
 	return true
 }
 
+// fenceState tracks markdown triple-backtick code-fence parity across emitted
+// prose so stripTrailingFenceOpen only strips a fence line that OPENS a fence,
+// never one that closes a legitimate markdown code block before a tool call.
+type fenceState struct {
+	inFence  bool
+	lineBuf  [128]byte
+	lineLen  int
+	notFence bool
+}
+
+func (fs *fenceState) line() string {
+	return string(fs.lineBuf[:fs.lineLen])
+}
+
+func (fs *fenceState) feed(s string) {
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if c == '\n' {
+			if !fs.notFence {
+				line := strings.TrimSpace(fs.line())
+				if strings.HasPrefix(line, "```") {
+					info := strings.TrimSpace(line[3:])
+					if !fs.inFence && isFenceInfo(info) {
+						fs.inFence = true
+					} else if fs.inFence && info == "" {
+						fs.inFence = false
+					}
+				}
+			}
+			fs.lineLen = 0
+			fs.notFence = false
+			continue
+		}
+		if fs.notFence {
+			continue
+		}
+		if fs.lineLen >= len(fs.lineBuf) {
+			fs.notFence = true
+			fs.lineLen = 0
+			continue
+		}
+		fs.lineBuf[fs.lineLen] = c
+		fs.lineLen++
+	}
+}
+
 // stripTrailingFenceOpen trims an empty ``` or ```json fence line immediately
-// preceding an extracted tool call tag.
-func stripTrailingFenceOpen(s string) string {
+// preceding an extracted tool call tag, ONLY when that line opens a fence
+// (even parity before it). A ``` that closes a preceding code block is kept.
+func stripTrailingFenceOpen(s string, base fenceState) string {
 	trimmed := strings.TrimRight(s, " \t\r\n")
 	idx := strings.LastIndex(trimmed, "\n")
 	lastLine := trimmed
@@ -275,11 +349,55 @@ func stripTrailingFenceOpen(s string) string {
 		prefix = trimmed[:idx+1]
 		lastLine = trimmed[idx+1:]
 	}
-	line := strings.TrimSpace(lastLine)
-	if strings.HasPrefix(line, "```") && isFenceInfo(strings.TrimSpace(line[3:])) {
-		return prefix
+	if idx < 0 && (base.notFence || strings.TrimSpace(base.line()) != "") {
+		return s
 	}
-	return s
+	line := strings.TrimSpace(lastLine)
+	if !strings.HasPrefix(line, "```") || !isFenceInfo(strings.TrimSpace(line[3:])) {
+		return s
+	}
+	sim := base
+	sim.feed(prefix)
+	if sim.inFence {
+		return s
+	}
+	return prefix
+}
+
+// stripJSONCodeFence removes outer ``` or ```json markdown fences around a
+// structured json_schema response when the unwrapped payload is valid JSON.
+func stripJSONCodeFence(s string) string {
+	trimmed := strings.TrimSpace(s)
+	if !strings.HasPrefix(trimmed, "```") {
+		return s
+	}
+	nl := strings.IndexByte(trimmed, '\n')
+	if nl < 0 {
+		return s
+	}
+	info := strings.TrimSpace(trimmed[3:nl])
+	if !isFenceInfo(info) {
+		return s
+	}
+	rest := trimmed[nl+1:]
+	restTrimmed := strings.TrimRight(rest, " \t\r\n")
+	if !strings.HasSuffix(restTrimmed, "```") {
+		return s
+	}
+	beforeClose := restTrimmed[:len(restTrimmed)-3]
+	if lastNL := strings.LastIndexByte(beforeClose, '\n'); lastNL >= 0 {
+		if strings.TrimSpace(beforeClose[lastNL+1:]) != "" {
+			return s
+		}
+		beforeClose = beforeClose[:lastNL]
+	} else if strings.TrimSpace(beforeClose) != "" {
+		return s
+	}
+	inner := strings.TrimSpace(beforeClose)
+	if !json.Valid([]byte(inner)) {
+		return s
+	}
+	return inner
 }
 
 // stripLeadingFenceClose trims a matching closing ``` line immediately after an
@@ -373,6 +491,7 @@ type responseParser struct {
 	inTag     bool
 	afterTool bool
 	stopped   bool
+	fences    fenceState
 }
 
 func newResponseParser(tag string, allowed map[string]bool, stops []string) *responseParser {
@@ -393,6 +512,14 @@ func newResponseParser(tag string, allowed map[string]bool, stops []string) *res
 	return p
 }
 
+func (p *responseParser) emitText(s string, emit func(parsedEvent)) {
+	if s == "" {
+		return
+	}
+	p.fences.feed(s)
+	emit(parsedEvent{kind: parsedEventText, text: s})
+}
+
 func (p *responseParser) matchStop(s string, emit func(parsedEvent)) bool {
 	if len(p.stops) == 0 {
 		return false
@@ -402,7 +529,7 @@ func (p *responseParser) matchStop(s string, emit func(parsedEvent)) bool {
 		return false
 	}
 	if trimmed != "" {
-		emit(parsedEvent{kind: parsedEventText, text: trimmed})
+		p.emitText(trimmed, emit)
 	}
 	emit(parsedEvent{kind: parsedEventStop, stop: matched})
 	p.stopped = true
@@ -418,7 +545,114 @@ func (p *responseParser) emitLiteralWithStops(s string, emit func(parsedEvent)) 
 	if p.matchStop(s, emit) {
 		return
 	}
-	emit(parsedEvent{kind: parsedEventText, text: s})
+	p.emitText(s, emit)
+}
+
+type tagScanStatus int
+
+const (
+	tagScanNeedMore tagScanStatus = iota
+	tagScanClose
+	tagScanNestedOpen
+)
+
+// scanToolTagClose locates the closing </tag> (or a nested unclosed <tag>)
+// inside buf while respecting JSON string literals so Write/Edit tool payloads
+// that happen to contain the tag string never split mid-JSON.
+func scanToolTagClose(buf, openTag, closeTag string) (idx int, status tagScanStatus) {
+	i := 0
+	for i < len(buf) && (buf[i] == ' ' || buf[i] == '\t' || buf[i] == '\r' || buf[i] == '\n') {
+		i++
+	}
+	if i == len(buf) {
+		return -1, tagScanNeedMore
+	}
+	if buf[i] == '{' {
+		depth := 0
+		inStr := false
+		escaped := false
+		j := i
+		for j < len(buf) {
+			c := buf[j]
+			if inStr {
+				if escaped {
+					escaped = false
+					j++
+					continue
+				}
+				switch c {
+				case '\\':
+					escaped = true
+				case '"':
+					inStr = false
+				case '\n':
+					// Raw newline inside a JSON string is invalid RFC 8259 JSON;
+					// fall back to plain tag search so an unclosed broken tag can
+					// still recover a subsequent valid <tag>.
+					goto fallback
+				}
+				j++
+				continue
+			}
+			switch c {
+			case '"':
+				inStr = true
+				j++
+			case '{':
+				depth++
+				j++
+			case '}':
+				depth--
+				j++
+				if depth == 0 {
+					// End of top-level JSON object: skip trailing whitespace and
+					// expect closeTag.
+					k := j
+					for k < len(buf) && (buf[k] == ' ' || buf[k] == '\t' || buf[k] == '\r' || buf[k] == '\n') {
+						k++
+					}
+					if k == len(buf) {
+						return -1, tagScanNeedMore
+					}
+					if strings.HasPrefix(buf[k:], closeTag) {
+						return k, tagScanClose
+					}
+					if strings.HasPrefix(closeTag, buf[k:]) {
+						return -1, tagScanNeedMore
+					}
+					// Unexpected bytes after closing '}': scan remaining tail.
+					goto fallback
+				}
+			case '<':
+				// Outside a JSON string, '<' cannot appear in valid JSON: check
+				// immediately for openTag / closeTag (or a partial prefix at EOF).
+				if strings.HasPrefix(buf[j:], openTag) {
+					return j, tagScanNestedOpen
+				}
+				if strings.HasPrefix(buf[j:], closeTag) {
+					return j, tagScanClose
+				}
+				if strings.HasPrefix(openTag, buf[j:]) || strings.HasPrefix(closeTag, buf[j:]) {
+					return -1, tagScanNeedMore
+				}
+				j++
+			default:
+				j++
+			}
+		}
+		return -1, tagScanNeedMore
+	}
+
+fallback:
+	end := strings.Index(buf, closeTag)
+	openIdx := strings.Index(buf, openTag)
+	if openIdx >= 0 && (end < 0 || openIdx < end) {
+		return openIdx, tagScanNestedOpen
+	}
+	if end >= 0 {
+		return end, tagScanClose
+	}
+	return -1, tagScanNeedMore
 }
 
 func (p *responseParser) feed(chunk string, emit func(parsedEvent)) {
@@ -429,45 +663,46 @@ func (p *responseParser) feed(chunk string, emit func(parsedEvent)) {
 	if len(p.needles) == 0 {
 		out := p.buf
 		p.buf = ""
-		emit(parsedEvent{kind: parsedEventText, text: out})
+		p.emitText(out, emit)
 		return
 	}
 	for !p.stopped {
 		if p.inTag {
-			end := strings.Index(p.buf, p.closeTag)
-			openIdx := strings.Index(p.buf, p.openTag)
-			if openIdx >= 0 && (end < 0 || openIdx < end) {
+			idx, status := scanToolTagClose(p.buf, p.openTag, p.closeTag)
+			switch status {
+			case tagScanNeedMore:
+				return
+			case tagScanNestedOpen:
 				// Unclosed <tag> before another <tag>: flush the first literally
 				// and re-enter tag state on the second.
-				literal := p.preTag + p.openTag + p.buf[:openIdx]
+				literal := p.preTag + p.openTag + p.buf[:idx]
 				p.preTag = ""
-				p.buf = p.buf[openIdx+len(p.openTag):]
+				p.buf = p.buf[idx+len(p.openTag):]
+				p.emitLiteralWithStops(literal, emit)
+				continue
+			case tagScanClose:
+				end := idx
+				payload := strings.TrimSpace(p.buf[:end])
+				after := p.buf[end+len(p.closeTag):]
+				p.inTag = false
+				if call, ok := decodeToolCall(payload, p.allowed); ok {
+					if stripped := stripTrailingFenceOpen(p.preTag, p.fences); stripped != "" {
+						p.emitLiteralWithStops(stripped, emit)
+					}
+					p.preTag = ""
+					if !p.stopped {
+						emit(parsedEvent{kind: parsedEventTool, call: call})
+						p.afterTool = true
+						p.buf = after
+					}
+					continue
+				}
+				literal := p.preTag + p.openTag + p.buf[:end+len(p.closeTag)]
+				p.preTag = ""
+				p.buf = after
 				p.emitLiteralWithStops(literal, emit)
 				continue
 			}
-			if end < 0 {
-				return
-			}
-			payload := strings.TrimSpace(p.buf[:end])
-			after := p.buf[end+len(p.closeTag):]
-			p.inTag = false
-			if call, ok := decodeToolCall(payload, p.allowed); ok {
-				if stripped := stripTrailingFenceOpen(p.preTag); stripped != "" {
-					p.emitLiteralWithStops(stripped, emit)
-				}
-				p.preTag = ""
-				if !p.stopped {
-					emit(parsedEvent{kind: parsedEventTool, call: call})
-					p.afterTool = true
-					p.buf = after
-				}
-				continue
-			}
-			literal := p.preTag + p.openTag + p.buf[:end+len(p.closeTag)]
-			p.preTag = ""
-			p.buf = after
-			p.emitLiteralWithStops(literal, emit)
-			continue
 		}
 
 		if p.afterTool {
@@ -498,7 +733,7 @@ func (p *responseParser) feed(chunk string, emit func(parsedEvent)) {
 		trimmed, matched := applyStopSequences(p.buf, p.stops)
 		if matched != "" && (tagIdx < 0 || len(trimmed) < tagIdx) {
 			if trimmed != "" {
-				emit(parsedEvent{kind: parsedEventText, text: trimmed})
+				p.emitText(trimmed, emit)
 			}
 			emit(parsedEvent{kind: parsedEventStop, stop: matched})
 			p.stopped = true
@@ -517,20 +752,26 @@ func (p *responseParser) feed(chunk string, emit func(parsedEvent)) {
 			hold += fenceOpenHoldback(p.buf[:len(p.buf)-hold])
 		}
 		if flushLen := len(p.buf) - hold; flushLen > 0 {
-			emit(parsedEvent{kind: parsedEventText, text: p.buf[:flushLen]})
+			p.emitText(p.buf[:flushLen], emit)
 			p.buf = p.buf[flushLen:]
 		}
 		return
 	}
 }
 
-func (p *responseParser) finish(emit func(parsedEvent)) {
+func (p *responseParser) finish(emit func(parsedEvent), dropUnclosedTag bool) {
 	if p.stopped {
 		return
 	}
 	if p.inTag {
 		p.inTag = false
-		p.buf = p.preTag + p.openTag + p.buf
+		if dropUnclosedTag {
+			// Truncated by max_tokens mid-tool-call: emit prose before <tag>
+			// and drop the incomplete XML fragment instead of leaking it.
+			p.buf = p.preTag
+		} else {
+			p.buf = p.preTag + p.openTag + p.buf
+		}
 		p.preTag = ""
 	}
 	if p.afterTool {

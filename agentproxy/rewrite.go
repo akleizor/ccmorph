@@ -130,6 +130,10 @@ func rewriteBodyForPick(body []byte, pick Pick, t Target, sameProfile bool) ([]b
 	if pick.ForkPrefix > 0 && len(list(p, "messages")) >= pick.ForkPrefix && (!sameProfile || (m != "" && m != asked)) {
 		changed = stripThinkingPrefix(p, pick.ForkPrefix, true) || changed
 	}
+	// Strip foreign placeholder/carrier thinking signatures (such as
+	// "agy-thought") on every proxied turn — including first-party targets,
+	// which reject non-Anthropic thinking signatures with HTTP 400.
+	changed = stripThinking(p, false) || changed
 	if !t.FirstParty() {
 		changed = makePortable(p, true) || changed
 	}

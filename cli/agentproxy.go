@@ -48,18 +48,30 @@ type agentHop struct {
 // wait on the first, and a failure is kept a while so a broken profile is not
 // retried by every request of a busy agent.
 type target struct {
-	once sync.Once
-	t    agentproxy.Target
-	err  error
-	at   time.Time
-	sub  bool                // a subscription token, which its own sessions refresh in place
-	sa   *util.SharedAdapter // its gateway adapter: a dead one evicts the cached target
+	once   sync.Once
+	t      agentproxy.Target
+	err    error
+	at     time.Time
+	sub    bool                // a subscription token, which its own sessions refresh in place
+	sa     *util.SharedAdapter // its gateway adapter: a dead one evicts the cached target
+	sb     *util.SharedBridge  // its provider bridge: a dead one evicts the cached target
+	sbAuth string              // the provider bridge's auth dir, for Release on eviction
 }
 
 // adapterGone: the adapter a cached target names has exited, so the target is
 // resolved again (a new adapter) instead of failing every later request.
 func adapterGone(sa *util.SharedAdapter) bool {
 	return sa != nil && sa.PID > 0 && proc.Probe(sa.PID) == proc.Gone
+}
+
+// bridgeGone: the provider bridge a cached target names has exited, so the
+// target is resolved again instead of returning 502 on every later subagent turn.
+func bridgeGone(sb *util.SharedBridge) bool {
+	if sb == nil {
+		return false
+	}
+	pid, err := strconv.Atoi(sb.PID)
+	return err == nil && pid > 0 && proc.Probe(pid) == proc.Gone
 }
 
 const failureKept = time.Minute
@@ -263,7 +275,7 @@ func agentProxyServes(typ string) bool {
 // read, never a method that changes it: this runs on the proxy's goroutines.
 func (h *agentHop) resolver(l *launcher) func(agentproxy.Pick) (agentproxy.Target, error) {
 	dir, profiles, core, logPath := l.dir, l.profileDirs, filepath.Join(l.libexec, "ccmorph-core"), l.logOrNull()
-	resolve := func(pick agentproxy.Pick, held **util.SharedAdapter) (agentproxy.Target, error) {
+	resolve := func(pick agentproxy.Pick, held **util.SharedAdapter, heldBridge **util.SharedBridge, heldAuth *string) (agentproxy.Target, error) {
 		typ, env, err := util.ProfileEnv(dir, profiles, pick.Word, func(string) {})
 		if err != nil {
 			return agentproxy.Target{}, err
@@ -294,7 +306,7 @@ func (h *agentHop) resolver(l *launcher) func(agentproxy.Pick) (agentproxy.Targe
 			return t, nil
 		case "provider":
 			// The profile's bridge, joined or started as its own launch does,
-			// and held for this session until it ends.
+			// and held for this session until it ends (or evicted if it dies).
 			b, err := acquireBridge(dir, filepath.Dir(core), logPath, pick.Word, io.Discard)
 			if err != nil {
 				return agentproxy.Target{}, err
@@ -303,6 +315,8 @@ func (h *agentHop) resolver(l *launcher) func(agentproxy.Pick) (agentproxy.Targe
 			h.mu.Lock()
 			h.bridges, h.auth = append(h.bridges, b), append(h.auth, auth)
 			h.mu.Unlock()
+			*heldBridge = b
+			*heldAuth = auth
 			t.Base, t.Key = &url.URL{Scheme: "http", Host: "127.0.0.1:" + b.Port}, b.Key
 			return t, nil
 		case "token":
@@ -361,24 +375,45 @@ func (h *agentHop) resolver(l *launcher) func(agentproxy.Pick) (agentproxy.Targe
 		// A gateway's adapter is started for one model (its translator is the
 		// model's), so a target is one profile and model.
 		id := pick.Word + "\x00" + pick.Model
-		var dead *util.SharedAdapter
+		var (
+			dead       *util.SharedAdapter
+			deadBridge *util.SharedBridge
+			deadAuth   string
+		)
 		h.mu.Lock()
 		e := h.targets[id]
-		if e == nil || (e.err != nil && time.Since(e.at) > failureKept) || (e.sub && time.Since(e.at) > subTokenKept) || adapterGone(e.sa) {
+		if e == nil || (e.err != nil && time.Since(e.at) > failureKept) || (e.sub && time.Since(e.at) > subTokenKept) || adapterGone(e.sa) || bridgeGone(e.sb) {
 			if e != nil && e.sa != nil { // the dead adapter's use and hold go with it
 				dead = e.sa
 				h.adapters = slices.DeleteFunc(h.adapters, func(a *util.SharedAdapter) bool { return a == dead })
+			}
+			if e != nil && e.sb != nil {
+				deadBridge, deadAuth = e.sb, e.sbAuth
+				for i, b := range h.bridges {
+					if b == deadBridge {
+						h.bridges = slices.Delete(h.bridges, i, i+1)
+						h.auth = slices.Delete(h.auth, i, i+1)
+						break
+					}
+				}
 			}
 			e = &target{}
 			h.targets[id] = e
 		}
 		h.mu.Unlock()
 		dead.Release() // outside h.mu: it takes the adapter's file locks
+		if deadBridge != nil {
+			deadBridge.Release(deadAuth)
+		}
 		e.once.Do(func() {
-			var sa *util.SharedAdapter
-			t, err := resolve(pick, &sa)
+			var (
+				sa     *util.SharedAdapter
+				sb     *util.SharedBridge
+				sbAuth string
+			)
+			t, err := resolve(pick, &sa, &sb, &sbAuth)
 			h.mu.Lock()
-			e.t, e.err, e.at, e.sub, e.sa = t, err, time.Now(), t.OAuth != "", sa
+			e.t, e.err, e.at, e.sub, e.sa, e.sb, e.sbAuth = t, err, time.Now(), t.OAuth != "", sa, sb, sbAuth
 			h.mu.Unlock()
 		})
 		h.mu.Lock()

@@ -121,7 +121,7 @@ func TestMultimodalImageAndPDFRouteThroughACP(t *testing.T) {
 		t.Fatalf("status %d: %s", rec.Code, rec.Body.String())
 	}
 	sse := rec.Body.String()
-	for _, want := range []string{`"text":"Red "`, `"text":"swatch"`, `"cache_read_input_tokens":80`, `"output_tokens":5`} {
+	for _, want := range []string{`"text":"Red "`, `"text":"swatch"`, `"cache_read_input_tokens":80`, `"input_tokens":0`, `"output_tokens":17`} {
 		if !strings.Contains(sse, want) {
 			t.Fatalf("SSE missing %q:\n%s", want, sse)
 		}
@@ -178,7 +178,7 @@ func TestVisibleThinkingAndWarmACPPool(t *testing.T) {
 	//    plus cache_creation_input_tokens from ACP cachedWriteTokens.
 	rec := httptest.NewRecorder()
 	s.Handler().ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/v1/messages",
-		strings.NewReader(`{"model":"claude-sonnet-5-5","stream":true,"messages":[{"role":"user","content":"first"}]}`)))
+		strings.NewReader(`{"model":"claude-sonnet-5-5","thinking":{"type":"enabled","budget_tokens":8192},"stream":true,"messages":[{"role":"user","content":"first"}]}`)))
 	if rec.Code != http.StatusOK {
 		t.Fatalf("stream status %d: %s", rec.Code, rec.Body.String())
 	}
@@ -206,7 +206,7 @@ func TestVisibleThinkingAndWarmACPPool(t *testing.T) {
 	//    and returns non-streaming thinking + text blocks.
 	rec2 := httptest.NewRecorder()
 	s.Handler().ServeHTTP(rec2, httptest.NewRequest(http.MethodPost, "/v1/messages",
-		strings.NewReader(`{"model":"claude-sonnet-5-5","messages":[{"role":"user","content":"second"}]}`)))
+		strings.NewReader(`{"model":"claude-sonnet-5-5","thinking":{"type":"enabled","budget_tokens":8192},"messages":[{"role":"user","content":"second"}]}`)))
 	if rec2.Code != http.StatusOK {
 		t.Fatalf("non-stream status %d: %s", rec2.Code, rec2.Body.String())
 	}
@@ -539,21 +539,6 @@ func TestStatefulACPSessionReusesSessionIDAcrossToolLoopAndResetsOnDivergence(t 
 	t.Setenv("STATEFUL_LOG", logPath)
 
 	s := &Server{WorkDir: t.TempDir()}
-	tag := s.toolTag()
-	toolCallChunk, _ := json.Marshal(map[string]any{
-		"jsonrpc": "2.0",
-		"method":  "session/update",
-		"params": map[string]any{
-			"sessionId": "sid-1",
-			"update": map[string]any{
-				"sessionUpdate": "agent_message_chunk",
-				"content": map[string]any{
-					"type": "text",
-					"text": fmt.Sprintf(`<%s>{"name":"Read","input":{"path":"/etc/hosts"}}</%s>`, tag, tag),
-				},
-			},
-		},
-	})
 	finalChunk, _ := json.Marshal(map[string]any{
 		"jsonrpc": "2.0",
 		"method":  "session/update",
@@ -587,7 +572,8 @@ while IFS= read -r line; do
     *'"method":"session/prompt"'*)
       turn_n=$((turn_n + 1))
       if [ "$turn_n" -eq 1 ]; then
-        printf '%s\n' '` + strings.ReplaceAll(string(toolCallChunk), "'", `'\''`) + `'
+        tag=$(printf '%s\n' "$line" | sed -n 's/.*\(ccmorph_tool_call_[0-9a-f][0-9a-f]*\).*/\1/p')
+        printf '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"sid-1","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"<%s>{\\"name\\":\\"Read\\",\\"input\\":{\\"path\\":\\"/etc/hosts\\"}}</%s>"}}}}\n' "$tag" "$tag"
       else
         printf '%s\n' '` + strings.ReplaceAll(string(finalChunk), "'", `'\''`) + `'
       fi
@@ -1292,7 +1278,8 @@ func TestACPSessionOwnershipOn429StopSequenceAndConcurrentTurn(t *testing.T) {
 	if rec2.Code != http.StatusTooManyRequests {
 		t.Fatalf("turn 2 status=%d, want 429: %s", rec2.Code, rec2.Body.String())
 	}
-	// Turn 3 retries the same request: must start fresh with full history (not continue/resume).
+	// Turn 3 retries the same request: forks from the clean turn-1 checkpoint
+	// (never continuing the 429'd session directly) without restarting the worker.
 	rec3 := httptest.NewRecorder()
 	s.Handler().ServeHTTP(rec3, httptest.NewRequest(http.MethodPost, "/v1/messages", strings.NewReader(b2)))
 	if rec3.Code != http.StatusOK {
@@ -1306,8 +1293,8 @@ func TestACPSessionOwnershipOn429StopSequenceAndConcurrentTurn(t *testing.T) {
 	if !strings.Contains(string(logRaw), `"method":"session/close"`) {
 		t.Fatalf("expected session/close after 429 on continued session:\n%s", logRaw)
 	}
-	if got := strings.TrimSpace(pathBuf.String()); got != "agy-acp path=fresh\nagy-acp path=continue\nagy-acp path=fresh" {
-		t.Fatalf("path telemetry = %q, want fresh -> continue -> fresh", got)
+	if got := strings.TrimSpace(pathBuf.String()); got != "agy-acp path=fresh\nagy-acp path=continue\nagy-acp path=fork" {
+		t.Fatalf("path telemetry = %q, want fresh -> continue -> fork", got)
 	}
 
 	// 2. Streaming stop_sequence truncation closes and drops the unrecorded session.
@@ -1497,7 +1484,7 @@ func TestACPBillingHeaderStrippedAndToolChoiceNotBaked(t *testing.T) {
 func TestACPNonStreamToolUseContinuationAndParallelToolResultAttribution(t *testing.T) {
 	agy, logPath, _ := fullCapACPAgy(t, `
       if [ "$turn_n" = "1" ]; then
-        tag="$TEST_TOOL_TAG"
+        tag=$(printf '%s\n' "$line" | sed -n 's/.*\(ccmorph_tool_call_[0-9a-f][0-9a-f]*\).*/\1/p')
         # Emit two parallel tool calls: Read uses "input" with UNSORTED JSON keys
         # (z before a) and Grep uses OpenAI-style "arguments" fallback alias.
         printf '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"%s","update":{"sessionUpdate":"agent_message_chunk","messageId":"m-tools","content":{"type":"text","text":"<%s>{\\"name\\":\\"Read\\",\\"input\\":{\\"z\\":1,\\"a\\":\\"foo\\"}}</%s><%s>{\\"name\\":\\"Grep\\",\\"arguments\\":{\\"pattern\\":\\"bar\\"}}</%s>"}}}}\n' "$sid" "$tag" "$tag" "$tag" "$tag"
@@ -1507,7 +1494,6 @@ func TestACPNonStreamToolUseContinuationAndParallelToolResultAttribution(t *test
 	var pathBuf bytes.Buffer
 	s := &Server{Agy: agy, WorkDir: t.TempDir(), PathLog: &pathBuf}
 	t.Cleanup(s.Close)
-	t.Setenv("TEST_TOOL_TAG", s.toolTag())
 
 	toolsJSON := `[
 		{"name":"Read","description":"Read file","input_schema":{"type":"object","properties":{"z":{"type":"integer"},"a":{"type":"string"}}}},
@@ -1694,8 +1680,6 @@ func TestACPRestartResumesToolSessionWithPersistedToolTag(t *testing.T) {
 	toolsJSON := `[{"name":"Read","description":"Read file","input_schema":{"type":"object","properties":{"path":{"type":"string"}}}}]`
 
 	s1 := &Server{Agy: agy, WorkDir: t.TempDir(), SessionStorePath: storePath}
-	s1Tag := s1.toolTag()
-	t.Setenv("S1_TAG", s1Tag)
 	b1 := fmt.Sprintf(`{"model":"claude-opus-5-5","tools":%s,"messages":[{"role":"user","content":"start"}]}`, toolsJSON)
 	rec1 := httptest.NewRecorder()
 	s1.Handler().ServeHTTP(rec1, httptest.NewRequest(http.MethodPost, "/v1/messages", strings.NewReader(b1)))
@@ -1704,12 +1688,21 @@ func TestACPRestartResumesToolSessionWithPersistedToolTag(t *testing.T) {
 	}
 	s1.Close()
 
+	// Read back the persisted per-session tool_tag minted by s1 on turn 1.
+	raw1, err := os.ReadFile(storePath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var recs1 []persistedSessionRecord
+	if err := json.Unmarshal(raw1, &recs1); err != nil || len(recs1) == 0 || recs1[0].ToolTag == "" {
+		t.Fatalf("expected persisted tool_tag from s1, got err=%v recs=%+v", err, recs1)
+	}
+	s1Tag := recs1[0].ToolTag
+	t.Setenv("S1_TAG", s1Tag)
+
 	var pathBuf bytes.Buffer
 	s2 := &Server{Agy: agy, WorkDir: t.TempDir(), SessionStorePath: storePath, PathLog: &pathBuf}
 	t.Cleanup(s2.Close)
-	if s2.toolTag() == s1Tag {
-		t.Fatalf("expected distinct default toolTag on restarted Server")
-	}
 	b2 := fmt.Sprintf(`{"model":"claude-opus-5-5","tools":%s,"messages":[{"role":"user","content":"start"},{"role":"assistant","content":"reply-1"},{"role":"user","content":"read a.go"}]}`, toolsJSON)
 	rec2 := httptest.NewRecorder()
 	s2.Handler().ServeHTTP(rec2, httptest.NewRequest(http.MethodPost, "/v1/messages", strings.NewReader(b2)))
@@ -1949,7 +1942,7 @@ func TestACPForcedToolChoicePreservesContinuation(t *testing.T) {
 func TestACPTruncatedStreamToolTagEmitsProseNotToolUse(t *testing.T) {
 	agy, _, _ := fullCapACPAgy(t, `
       if [ "$turn_n" = "1" ]; then
-        tag="$TRUNC_TAG"
+        tag=$(printf '%s\n' "$line" | sed -n 's/.*\(ccmorph_tool_call_[0-9a-f][0-9a-f]*\).*/\1/p')
         # Truncated JSON inside tool_use input (never closes brace or tag).
         printf '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"%s","update":{"sessionUpdate":"agent_message_chunk","messageId":"m-trunc","content":{"type":"text","text":"<%s>{\\"name\\":\\"Read\\",\\"input\\":{\\"path\\":\\"half"}}}}\n' "$sid" "$tag"
         printf '{"jsonrpc":"2.0","id":%s,"result":{"stopReason":"end_turn","usage":{"inputTokens":10,"outputTokens":5}}}\n' "$id"
@@ -1957,7 +1950,6 @@ func TestACPTruncatedStreamToolTagEmitsProseNotToolUse(t *testing.T) {
       fi`)
 	s := &Server{Agy: agy, WorkDir: t.TempDir()}
 	t.Cleanup(s.Close)
-	t.Setenv("TRUNC_TAG", s.toolTag())
 
 	toolsJSON := `[{"name":"Read","description":"Read file","input_schema":{"type":"object","properties":{"path":{"type":"string"}}}}]`
 	rec := httptest.NewRecorder()
@@ -2845,14 +2837,13 @@ func TestACPErrorLRUEvictionAndStopReasonPropagation(t *testing.T) {
 	t.Run("non-streaming tool_use plus stop_sequence drops session and closes it", func(t *testing.T) {
 		agy, logPath, _ := fullCapACPAgy(t, `
       if [ "$turn_n" = "1" ]; then
-        tag="$NONSTREAM_STOP_TAG"
+        tag=$(printf '%s\n' "$line" | sed -n 's/.*\(ccmorph_tool_call_[0-9a-f][0-9a-f]*\).*/\1/p')
         printf '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"%s","update":{"sessionUpdate":"agent_message_chunk","messageId":"m-1","content":{"type":"text","text":"<%s>{\\"name\\":\\"Read\\",\\"input\\":{\\"path\\":\\"a.go\\"}}</%s> tail STOP ignored"}}}}\n' "$sid" "$tag" "$tag"
         printf '{"jsonrpc":"2.0","id":%s,"result":{"stopReason":"end_turn","usage":{"inputTokens":10,"outputTokens":5}}}\n' "$id"
         continue
       fi`)
 		s := &Server{Agy: agy, WorkDir: t.TempDir()}
 		t.Cleanup(s.Close)
-		t.Setenv("NONSTREAM_STOP_TAG", s.toolTag())
 
 		toolsJSON := `[{"name":"Read","description":"Read file","input_schema":{"type":"object","properties":{"path":{"type":"string"}}}}]`
 		body := fmt.Sprintf(`{"model":"claude-opus-5-5","stop_sequences":["STOP"],"tools":%s,"messages":[{"role":"user","content":"go"}]}`, toolsJSON)

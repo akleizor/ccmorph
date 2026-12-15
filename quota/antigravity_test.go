@@ -58,8 +58,8 @@ func TestAntigravityReadsThePlansOwnPools(t *testing.T) {
 	got, _ := json.Marshal(e.Windows)
 	want := `[{"id":"7d","label":"7d gemini","used":0.75,"resets_at":1795501773,"models":["gemini-3-flash"]},` +
 		`{"id":"5h","label":"5h gemini","used":0.4,"resets_at":1795095879,"models":["gemini-3-flash"]},` +
-		`{"id":"7d","label":"7d claude","used":0.587422,"resets_at":1795501773,"models":["claude-sonnet-4-6","gpt-oss-120b-medium"]},` +
-		`{"id":"5h","label":"5h claude","used":0,"resets_at":null,"models":["claude-sonnet-4-6","gpt-oss-120b-medium"]}]`
+		`{"id":"7d","label":"7d claude","used":0.587422,"resets_at":1795501773,"models":["claude-sonnet-4-6","gpt-oss-120b","gpt-oss-120b-medium"]},` +
+		`{"id":"5h","label":"5h claude","used":0,"resets_at":null,"models":["claude-sonnet-4-6","gpt-oss-120b","gpt-oss-120b-medium"]}]`
 	if string(got) != want {
 		t.Fatalf("windows\n got %s\nwant %s", got, want)
 	}

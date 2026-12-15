@@ -274,7 +274,7 @@ MODEL_ENV = ("ANTHROPIC_DEFAULT_FABLE_MODEL", "ANTHROPIC_DEFAULT_OPUS_MODEL",
 # belongs here for the same reason: a route that declares its own mask is describing
 # the endpoint, and the adapter default below is only the gap-filler for a route that
 # declares none (2026-10-14: a conf-declared mask reached every launcher but the phone).
-ROUTE_ENV = ("CLAUDE_CODE_DISABLE_ADVISOR_TOOL", "CLAUDE_CODE_MODEL_CAPABILITIES")
+ROUTE_ENV = ("CLAUDE_CODE_DISABLE_ADVISOR_TOOL", "CLAUDE_CODE_MODEL_CAPABILITIES", "CLAUDE_CODE_ALWAYS_ENABLE_EFFORT")
 # Same value ccmorph.sh sets on an adapter launch; see session_env.
 ADAPTER_MODEL_CAPABILITIES = "-mid_conv_system,-mid_conv_tool_change,-per_turn_effort"
 # Anything that would take the session off the account's own claude.ai login: the
@@ -398,6 +398,8 @@ def session_env(base, route_env: dict, route_models: bool,
     env.setdefault("CLAUDE_CODE_MODEL_CAPABILITIES", ADAPTER_MODEL_CAPABILITIES)
     # Likewise the advisor: a server-side tool the adapter's routes do not serve.
     env.setdefault("CLAUDE_CODE_DISABLE_ADVISOR_TOOL", "1")
+    # Enable effort control for non-first-party and provider routes (matches routeDefaults).
+    env.setdefault("CLAUDE_CODE_ALWAYS_ENABLE_EFFORT", "1")
     if route_models:
         for k in MODEL_ENV:
             env.pop(k, None)

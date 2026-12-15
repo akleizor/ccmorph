@@ -135,12 +135,14 @@ func TestParseToolResponseVariants(t *testing.T) {
 		}
 	})
 
-	t.Run("server toolTag is stable across turns for prompt caching", func(t *testing.T) {
-		s := &Server{}
-		t1 := s.toolTag()
-		t2 := s.toolTag()
-		if t1 == "" || t1 != t2 {
-			t.Fatalf("toolTag drifted across turns: %q vs %q", t1, t2)
+	t.Run("per-session tool tag has 64-bit entropy and differs across sessions", func(t *testing.T) {
+		t1 := newToolTag()
+		t2 := newToolTag()
+		if !strings.HasPrefix(t1, "ccmorph_tool_call_") || len(t1) != len("ccmorph_tool_call_")+16 {
+			t.Fatalf("unexpected tool tag shape: %q", t1)
+		}
+		if t1 == t2 {
+			t.Fatalf("expected distinct per-session tool tags, got %q twice", t1)
 		}
 	})
 }
@@ -897,18 +899,23 @@ func TestParserAndProtocolHardening(t *testing.T) {
 		}
 	})
 
-	t.Run("unknown non-thinking content blocks leave omission markers", func(t *testing.T) {
+	t.Run("server tool, compaction, and future content blocks render legibly while thinking stays silent", func(t *testing.T) {
 		content := []any{
+			map[string]any{"type": "compaction", "content": "condensed prior state"},
 			map[string]any{"type": "server_tool_use", "id": "srvtoolu_1", "name": "web_search", "input": map[string]any{"query": "x"}},
-			map[string]any{"type": "web_search_tool_result", "tool_use_id": "srvtoolu_1", "content": []any{}},
+			map[string]any{"type": "web_search_tool_result", "tool_use_id": "srvtoolu_1", "content": []any{map[string]any{"type": "web_search_result", "title": "Docs", "url": "https://example.test"}}},
+			map[string]any{"type": "future_block", "text": "future text payload"},
 			map[string]any{"type": "thinking", "thinking": "internal reasoning", "signature": "sig"},
 			map[string]any{"type": "text", "text": "visible answer"},
 			"not-an-object",
 		}
 		got := flattenContent(content, nil, nil)
 		for _, want := range []string{
-			"[server_tool_use content block omitted: unsupported type]",
-			"[web_search_tool_result content block omitted: unsupported type]",
+			"[compaction summary]\ncondensed prior state",
+			`[server_tool_use web_search id=srvtoolu_1 {"query":"x"}]`,
+			"[web_search_tool_result tool_use_id=srvtoolu_1]",
+			"https://example.test",
+			"[future_block] future text payload",
 			"visible answer",
 			"[unknown content block omitted: not an object]",
 		} {

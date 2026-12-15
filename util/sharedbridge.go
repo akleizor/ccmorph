@@ -384,8 +384,17 @@ func retirable(pid, tmp string) (n int, ok bool) {
 // is what says dead; a table that could not answer for the PID is not death.
 func answers(pid, port, key, tmp string, held bool) bool {
 	n, _ := strconv.Atoi(pid)
+	agy := isAgyBridge(n)
 	doubt := false
 	for i := 0; i < bridgeProbeTries; i++ {
+		if agy {
+			// Probe agy-serve via /health so slow `agy models` refreshes (>5s)
+			// never kill a healthy bridge. Fall back to probeBridge only if /health
+			// fails (e.g. an older binary or transient /health blip).
+			if _, ok := probeAgyCore(port); ok {
+				return true
+			}
+		}
 		if probeBridge(port, key) {
 			return true
 		}

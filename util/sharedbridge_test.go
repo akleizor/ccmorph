@@ -1317,6 +1317,54 @@ func TestAcquireBridgeReplacesStaleAgyServe(t *testing.T) {
 		}
 	})
 
+	t.Run("healthy agy /health answers even when /v1/models is slow or fails", func(t *testing.T) {
+		root := t.TempDir()
+		oldTmp := filepath.Join(root, "ccmorph-bridge-fast-health")
+		if err := os.MkdirAll(oldTmp, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		oldCmd := bridgeProc(t, oldTmp)
+		oldPID := strconv.Itoa(oldCmd.Process.Pid)
+
+		origProbe, origCore, origSelf, origArgv := probeBridge, probeAgyCore, selfCoreID, argvOfPID
+		t.Cleanup(func() {
+			probeBridge, probeAgyCore, selfCoreID, argvOfPID = origProbe, origCore, origSelf, origArgv
+		})
+		modelsCalled := false
+		probeBridge = func(string, string) bool {
+			modelsCalled = true
+			return false
+		}
+		selfCoreID = func() string { return idV3 }
+		probeAgyCore = func(string) (string, bool) { return idV3, true }
+		argvOfPID = func(pid int) ([]string, bool) {
+			if pid == oldCmd.Process.Pid {
+				return []string{"/opt/homebrew/Cellar/ccmorph/0.6.28/libexec/ccmorph-core", "agy-serve", "--tmp", oldTmp}, true
+			}
+			return origArgv(pid)
+		}
+
+		files := BridgeFiles(root, "agy")
+		if err := os.WriteFile(files[0], []byte(oldPID+" 54315 k1 "+oldTmp), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		starts := 0
+		b, ok, err := AcquireBridge(root, "agy", func() (string, string, string, string, bool) {
+			starts++
+			return "2003", "54398", "k2", filepath.Join(root, "tmp-new"), true
+		})
+		if err != nil || !ok {
+			t.Fatalf("AcquireBridge: ok=%v err=%v", ok, err)
+		}
+		defer b.Release(filepath.Join(root, "agy"))
+		if starts != 0 || b.Port != "54315" {
+			t.Fatalf("healthy /health agy bridge was not reused: starts=%d port=%s", starts, b.Port)
+		}
+		if modelsCalled {
+			t.Fatalf("answers() should not invoke slow /v1/models probe when /health succeeded")
+		}
+	})
+
 	t.Run("transient /health probe failure never kills a healthy agy-serve", func(t *testing.T) {
 		root := t.TempDir()
 		oldTmp := filepath.Join(root, "ccmorph-bridge-healthy")

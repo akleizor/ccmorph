@@ -9,6 +9,7 @@ import (
 	"testing"
 
 	"github.com/akleizor/ccmorph/ctxwindow"
+	"github.com/akleizor/ccmorph/util"
 )
 
 func writeFakeBin(t *testing.T, dir, name, body string) {
@@ -152,5 +153,85 @@ func TestAgyGetJSONEmitsTiersRouteWithoutSettingsFallback(t *testing.T) {
 	}
 	if _, leaked := doc.TiersRoute["haiku"]; leaked {
 		t.Fatalf("tiers_route must not include settings.json fallback, got %v", doc.TiersRoute)
+	}
+}
+
+func TestCarrySessionSanitizesForeignThinkingOnAnthropicSwitch(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	profiles := t.TempDir()
+
+	srcDir := filepath.Join(profiles, "src", "projects", "proj-1")
+	dstProjects := filepath.Join(profiles, "dst", "projects")
+	dstDir := filepath.Join(dstProjects, "proj-1")
+	if err := os.MkdirAll(srcDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+
+	l := &launcher{profileDirs: profiles}
+
+	// 1. Transcript containing synthetic agy-thought block -> copied & sanitized when sanitizeForeignThinking=true.
+	dirtyID := "sess-dirty"
+	dirtyLines := strings.Join([]string{
+		`{"type":"assistant","message":{"role":"assistant","content":[{"type":"thinking","thinking":"internal","signature":"agy-thought"},{"type":"text","text":"kept answer"}]}}`,
+		`{"type":"assistant","message":{"role":"assistant","content":[{"type":"thinking","thinking":"real","signature":"real-sig"},{"type":"text","text":"second"}]}}`,
+		`{"type":"user","message":{"role":"user","content":"follow up"}}`,
+	}, "\n") + "\n"
+	if err := os.WriteFile(filepath.Join(srcDir, dirtyID+".jsonl"), []byte(dirtyLines), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	if !l.carrySessionFor(dirtyID, dstProjects, true) {
+		t.Fatal("dirty transcript was not carried")
+	}
+
+	dstFile := filepath.Join(dstDir, dirtyID+".jsonl")
+	fi, err := os.Lstat(dstFile)
+	if err != nil {
+		t.Fatalf("carried dirty transcript missing: %v", err)
+	}
+	if fi.Mode()&os.ModeSymlink != 0 {
+		t.Fatalf("sanitized transcript should be a regular file copy, not a symlink")
+	}
+	got, err := os.ReadFile(dstFile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(got), "agy-thought") {
+		t.Fatalf("agy-thought leaked into carried transcript:\n%s", got)
+	}
+	for _, want := range []string{"kept answer", "real-sig", "follow up"} {
+		if !strings.Contains(string(got), want) {
+			t.Fatalf("carried transcript missing %q:\n%s", want, got)
+		}
+	}
+
+	// 2. Clean transcript without agy-thought stays a lightweight symlink.
+	cleanID := "sess-clean"
+	cleanLine := `{"type":"assistant","message":{"role":"assistant","content":[{"type":"text","text":"plain"}]}}` + "\n"
+	if err := os.WriteFile(filepath.Join(srcDir, cleanID+".jsonl"), []byte(cleanLine), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if !l.carrySessionFor(cleanID, dstProjects, true) {
+		t.Fatal("clean transcript was not carried")
+	}
+	fiClean, err := os.Lstat(filepath.Join(dstDir, cleanID+".jsonl"))
+	if err != nil {
+		t.Fatalf("carried clean transcript missing: %v", err)
+	}
+	if fiClean.Mode()&os.ModeSymlink == 0 {
+		t.Fatalf("clean transcript should remain a symlink, got mode %v", fiClean.Mode())
+	}
+}
+
+func TestBridgeGoneDetectsDeadSharedBridgePID(t *testing.T) {
+	if bridgeGone(nil) {
+		t.Fatal("nil bridge must not report gone")
+	}
+	if bridgeGone(&util.SharedBridge{PID: ""}) {
+		t.Fatal("empty PID bridge must not report gone")
+	}
+	if !bridgeGone(&util.SharedBridge{PID: "9999999"}) {
+		t.Fatal("dead PID must report bridgeGone == true")
 	}
 }

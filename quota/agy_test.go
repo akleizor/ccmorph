@@ -61,10 +61,10 @@ func TestAgyReadsEachGroupWithItsModels(t *testing.T) {
 		models []string
 	}
 	wants := []want{
-		{"7d", 0.75, []string{"gemini-4-carbon-high", "gemini-4-carbon-low", "gemini-4-neon-high"}},
-		{"5h", 0.40, []string{"gemini-4-carbon-high", "gemini-4-carbon-low", "gemini-4-neon-high"}},
-		{"7d", 0.0, []string{"claude-opus-5-5-high"}},
-		{"5h", 0.0, []string{"claude-opus-5-5-high"}},
+		{"7d", 0.75, []string{"gemini-4-carbon", "gemini-4-carbon-high", "gemini-4-carbon-low", "gemini-4-neon", "gemini-4-neon-high"}},
+		{"5h", 0.40, []string{"gemini-4-carbon", "gemini-4-carbon-high", "gemini-4-carbon-low", "gemini-4-neon", "gemini-4-neon-high"}},
+		{"7d", 0.0, []string{"claude-opus-5-5", "claude-opus-5-5-high"}},
+		{"5h", 0.0, []string{"claude-opus-5-5", "claude-opus-5-5-high"}},
 	}
 	for i, w := range wants {
 		got := e.Windows[i]
@@ -150,7 +150,7 @@ func TestAgyKeepsAnUnattributedPoolDisplayOnly(t *testing.T) {
 	}
 	claude := e.Windows[1]
 	if claude.DisplayOnly || claude.Label != "7d Claude and GPT models" ||
-		!slices.Equal(claude.Models, []string{"claude-opus-5-5-high"}) {
+		!slices.Equal(claude.Models, []string{"claude-opus-5-5", "claude-opus-5-5-high"}) {
 		t.Fatalf("claude pool = %+v, want an attributed window", claude)
 	}
 }
@@ -166,8 +166,8 @@ func agyMarkerShapes() []agyMarkerShape {
 	return []agyMarkerShape{
 		{"marker-maps",
 			[]string{"Models within this group: Claude Opus 5.5"},
-			[][]string{{"claude-opus-5-5-high"}},
-			[][]string{{"claude-opus-5-5-high"}}},
+			[][]string{{"claude-opus-5-5", "claude-opus-5-5-high"}},
+			[][]string{{"claude-opus-5-5", "claude-opus-5-5-high"}}},
 		{"marker-absent",
 			[]string{"Shared across the plan, whatever it serves"},
 			nil,
@@ -177,8 +177,8 @@ func agyMarkerShapes() []agyMarkerShape {
 		{"markerless-beside-marker",
 			[]string{"Shared across the plan, whatever it serves",
 				"Models within this group: Gemini 4 Neon, Gemini 4 Carbon"},
-			[][]string{{"gemini-4-carbon-high", "gemini-4-carbon-low", "gemini-4-neon-high"}},
-			[][]string{nil, {"gemini-4-carbon-high", "gemini-4-carbon-low", "gemini-4-neon-high"}}},
+			[][]string{{"gemini-4-carbon", "gemini-4-carbon-high", "gemini-4-carbon-low", "gemini-4-neon", "gemini-4-neon-high"}},
+			[][]string{nil, {"gemini-4-carbon", "gemini-4-carbon-high", "gemini-4-carbon-low", "gemini-4-neon", "gemini-4-neon-high"}}},
 	}
 }
 
@@ -279,8 +279,14 @@ func TestAgyGroupModelsMatchesOnlyEffortSuffixedIds(t *testing.T) {
 	if err != nil {
 		t.Fatalf("a pool with matching ids must resolve: %v", err)
 	}
-	if len(got) != 2 || got[0] != "gemini-4-carbon-high" || got[1] != "gemini-4-carbon-low" {
+	if len(got) != 3 || got[0] != "gemini-4-carbon" || got[1] != "gemini-4-carbon-high" || got[2] != "gemini-4-carbon-low" {
 		t.Fatalf("group models = %v", got)
+	}
+	// When upstream already lists the bare id alongside effort-suffixed ids, do not duplicate it.
+	withBare := util.ParseAgyModels([]byte("model-alpha\tModel Alpha\nmodel-alpha-high\tModel Alpha (High)\nmodel-alpha-low\tModel Alpha (Low)\n"))
+	gotBare, err := agyGroupModels(agyGroup{Name: "Alpha", Description: "Models within this group: Model Alpha"}, withBare)
+	if err != nil || !slices.Equal(gotBare, []string{"model-alpha", "model-alpha-high", "model-alpha-low"}) {
+		t.Fatalf("deduped bare+suffixed = %v err=%v", gotBare, err)
 	}
 	if _, err := agyGroupModels(agyGroup{Name: "Ghost", Description: "Models within this group: Nothing Here"}, models); !errors.Is(err, errPoolMatchesNone) {
 		t.Fatalf("an unmatched pool must not resolve: %v", err)
@@ -358,9 +364,9 @@ func TestAgyReportsEachPoolsOwnNumbers(t *testing.T) {
 	}
 	wants := []want{
 		{"7d", "7d Claude", 0.4, time.Date(2026, 12, 10, 7, 8, 56, 0, time.UTC).Unix(),
-			[]string{"claude-opus-5-5-high"}},
+			[]string{"claude-opus-5-5", "claude-opus-5-5-high"}},
 		{"7d", "7d Codex", 0.09, time.Date(2026, 12, 11, 9, 30, 0, 0, time.UTC).Unix(),
-			[]string{"gpt-5-1-codex-high"}},
+			[]string{"gpt-5-1-codex", "gpt-5-1-codex-high"}},
 	}
 	for i, w := range wants {
 		got := e.Windows[i]
@@ -402,7 +408,7 @@ func TestAgyKeepsTheProvidersPoolsTogether(t *testing.T) {
 	}
 	shared := e.Windows[2]
 	if shared.Label != "7d Claude and GPT models" ||
-		!slices.Equal(shared.Models, []string{"claude-opus-5-5-high", "gpt-5-1-codex-high"}) {
+		!slices.Equal(shared.Models, []string{"claude-opus-5-5", "claude-opus-5-5-high", "gpt-5-1-codex", "gpt-5-1-codex-high"}) {
 		t.Fatalf("shared pool = %+v, want one window carrying both ids", shared)
 	}
 

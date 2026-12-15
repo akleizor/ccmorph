@@ -13,6 +13,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
 	"strconv"
 	"strings"
 	"sync"
@@ -151,6 +152,7 @@ type acpSinkEvent struct {
 	msgID string
 	text  string
 	used  int
+	size  int
 }
 
 // acpStreamSink decouples acpClient.readLoop from per-turn HTTP writes:
@@ -165,20 +167,23 @@ type acpStreamSink struct {
 	notify chan struct{}
 
 	// Fields below are accessed exclusively by the turn's own goroutine.
-	thought        strings.Builder
-	resp           strings.Builder
-	pendingWarning string
-	msgID          string
-	hasAnswerMsgID bool
-	usedTokens     int
-	onThought      func(string)
-	onDelta        func(string)
-	isStopped      func() bool
-	onStop         func()
-	onPing         func()
-	stopOnce       sync.Once
-	stopCanceled   atomic.Bool
-	streamed       atomic.Bool
+	thought           strings.Builder
+	resp              strings.Builder
+	pendingWarning    string
+	warningBodyChunks int
+	warningDone       bool
+	msgID             string
+	hasAnswerMsgID    bool
+	usedTokens        int
+	contextWindow     int
+	onThought         func(string)
+	onDelta           func(string)
+	isStopped         func() bool
+	onStop            func()
+	onPing            func()
+	stopOnce          sync.Once
+	stopCanceled      atomic.Bool
+	streamed          atomic.Bool
 }
 
 func newACPStreamSink(onThought, onDelta func(string), isStopped func() bool, onStop, onPing func()) *acpStreamSink {
@@ -232,6 +237,9 @@ func (s *acpStreamSink) drain() {
 				if ev.used > 0 {
 					s.usedTokens = ev.used
 				}
+				if ev.size > 0 {
+					s.contextWindow = ev.size
+				}
 			}
 		}
 	}
@@ -284,6 +292,7 @@ func (s *acpStreamSink) pushThought(msgID, text string) {
 	if text == "" {
 		return
 	}
+	s.warningDone = true
 	s.flushPendingWarning()
 	s.thought.WriteString(text)
 	if s.onThought != nil {
@@ -291,6 +300,11 @@ func (s *acpStreamSink) pushThought(msgID, text string) {
 		s.onThought(text)
 	}
 }
+
+const (
+	maxLeadingWarningWSBytes = 64
+	maxWarningBannerBytes    = 4096
+)
 
 func (s *acpStreamSink) pushDelta(msgID, text string) {
 	if msgID != "" {
@@ -300,11 +314,32 @@ func (s *acpStreamSink) pushDelta(msgID, text string) {
 	if text == "" {
 		return
 	}
-	if s.thought.Len() == 0 && s.resp.Len() == 0 && s.pendingWarning == "" {
-		if _, ok := acpWarningBanner(text); ok {
-			s.pendingWarning = text
+	if !s.warningDone && s.thought.Len() == 0 && s.resp.Len() == 0 {
+		s.pendingWarning += text
+		trimmed := strings.TrimLeft(s.pendingWarning, " \t\r\n")
+		switch {
+		case trimmed == "":
+			if len(s.pendingWarning) <= maxLeadingWarningWSBytes {
+				return
+			}
+		case strings.HasPrefix("⚠", trimmed):
+			// Partial UTF-8 bytes of the 3-byte "⚠" marker across chunk boundaries.
 			return
+		case strings.HasPrefix(trimmed, "⚠"):
+			// Hold a single-line warning banner until prompt completion (or until a
+			// second non-blank prose line arrives, proving it is normal output).
+			if _, ok := acpWarningBanner(s.pendingWarning); ok {
+				s.warningBodyChunks++
+			}
+			if len(s.pendingWarning) <= maxWarningBannerBytes {
+				if nl := strings.IndexByte(trimmed, '\n'); nl < 0 || strings.TrimSpace(trimmed[nl+1:]) == "" {
+					return
+				}
+			}
 		}
+		s.warningDone = true
+		s.flushPendingWarning()
+		return
 	}
 	s.flushPendingWarning()
 	s.emitDelta(text)
@@ -314,6 +349,16 @@ var (
 	errACPWorkerGone = errors.New("agy acp worker closed")
 	errACPCancelHung = errors.New("agy acp ignored session/cancel")
 )
+
+// acpCancelDetachedError wraps ctx.Err() when a cancelled turn timed out
+// waiting for session/cancel while sibling turns remained active on the shared
+// ACP client, so the turn detached cleanly without killing its siblings.
+type acpCancelDetachedError struct {
+	err error
+}
+
+func (e *acpCancelDetachedError) Error() string { return e.err.Error() }
+func (e *acpCancelDetachedError) Unwrap() error { return e.err }
 
 // acpWriteError wraps a failure from an actual c.stdin.Write call (as opposed
 // to a pre-write ctx.Err() or json.Marshal failure before stdin was touched),
@@ -416,7 +461,11 @@ const (
 // _meta.antigravity.systemPrompt.append accepts 1 MB+ with full prompt caching.
 // Keeping session/prompt under 160 KB leaves ~30 KB margin for upstream framing.
 // Variable so unit tests can exercise seeding and overflow paths with tiny inputs.
-var acpMaxPromptBytes = 160 * 1024
+var (
+	acpMaxPromptBytes    = 160 * 1024
+	acpBootTimeout       = 60 * time.Second
+	acpTruncatedMarkerRe = regexp.MustCompile(`<truncated\s+\d+\s+bytes>`)
+)
 
 // acpTurnInput carries both the full stateless fallback payload and the
 // prefix-matching metadata needed to continue, fork, or resume an ACP session.
@@ -431,6 +480,7 @@ type acpTurnInput struct {
 	msgHashes      [][32]byte
 	messages       []message
 	toolFooter     string
+	toolChoiceNote string
 	pathLog        io.Writer
 }
 
@@ -470,6 +520,7 @@ type acpClient struct {
 	sinks        map[string]*acpStreamSink
 	loaded       map[string][32]byte
 	effortClamp  map[string]string
+	modelEfforts map[string][]string
 	dead         bool
 	termErr      error
 	active       atomic.Int32
@@ -479,6 +530,7 @@ type acpClient struct {
 	waitDone     chan struct{}
 	readDone     chan struct{}
 	sendWG       sync.WaitGroup
+	warnCapsOnce sync.Once
 
 	canSystemAppend bool
 	canClose        bool
@@ -508,6 +560,38 @@ func (b *syncBuffer) String() string {
 	return b.buf.String()
 }
 
+var strictAuthRelPaths = []string{
+	"oauth_creds.json",
+	"google_accounts.json",
+	"installation_id",
+	filepath.Join("antigravity-cli", "antigravity-oauth-token"),
+	filepath.Join("antigravity-cli", "installation_id"),
+}
+
+// syncStrictAuthSymlinks refreshes the isolated --gemini-dir auth symlinks from
+// ~/.gemini and reports whether any symlink was created, updated, or removed.
+func syncStrictAuthSymlinks() (bool, error) {
+	home := paths.Home()
+	if home == "" {
+		return false, errors.New("resolve user home directory")
+	}
+	userGemini := filepath.Join(home, ".gemini")
+	geminiDir := filepath.Join(userGemini, acpIsolatedGeminiDirName)
+	appDir := filepath.Join(geminiDir, "antigravity-cli")
+	if err := os.MkdirAll(appDir, 0o700); err != nil {
+		return false, err
+	}
+	anyChanged := false
+	for _, rel := range strictAuthRelPaths {
+		changed, err := syncAuthSymlink(filepath.Join(userGemini, rel), filepath.Join(geminiDir, rel))
+		if err != nil {
+			return anyChanged, err
+		}
+		anyChanged = anyChanged || changed
+	}
+	return anyChanged, nil
+}
+
 // prepareStrictACPDir prepares an isolated --gemini-dir under
 // ~/.gemini/<acpIsolatedGeminiDirName> with strict toolPermission settings and
 // symlinks to the user's OAuth/account files only. Isolating --gemini-dir keeps
@@ -519,24 +603,10 @@ func prepareStrictACPDir() (string, error) {
 	if home == "" {
 		return "", errors.New("resolve user home directory")
 	}
-	userGemini := filepath.Join(home, ".gemini")
-	geminiDir := filepath.Join(userGemini, acpIsolatedGeminiDirName)
+	geminiDir := filepath.Join(home, ".gemini", acpIsolatedGeminiDirName)
 	appDir := filepath.Join(geminiDir, "antigravity-cli")
-	if err := os.MkdirAll(appDir, 0o700); err != nil {
+	if _, err := syncStrictAuthSymlinks(); err != nil {
 		return "", err
-	}
-
-	authRelPaths := []string{
-		"oauth_creds.json",
-		"google_accounts.json",
-		"installation_id",
-		filepath.Join("antigravity-cli", "antigravity-oauth-token"),
-		filepath.Join("antigravity-cli", "installation_id"),
-	}
-	for _, rel := range authRelPaths {
-		if err := syncAuthSymlink(filepath.Join(userGemini, rel), filepath.Join(geminiDir, rel)); err != nil {
-			return "", err
-		}
 	}
 
 	const strictSettings = `{"toolPermission":"strict"}` + "\n"
@@ -557,49 +627,60 @@ func prepareStrictACPDir() (string, error) {
 
 // syncAuthSymlink keeps dst symlinked to src when src exists. If agy replaced
 // dst with a regular file via atomic rename during a token refresh and dst is
-// newer than src, syncAuthSymlink copies the refreshed bytes back to src before
-// restoring the symlink so both agy and ccmorph stay authenticated.
-func syncAuthSymlink(src, dst string) error {
+// non-empty, valid, and strictly newer than src (verified again against a
+// concurrent re-login), syncAuthSymlink copies the refreshed bytes back to src
+// before restoring the symlink so both agy and ccmorph stay authenticated.
+func syncAuthSymlink(src, dst string) (bool, error) {
 	target, lerr := os.Readlink(dst)
 	linked := lerr == nil && target == src
 
 	srcInfo, srcErr := os.Stat(src)
 	if srcErr != nil {
 		if !errors.Is(srcErr, os.ErrNotExist) {
-			return srcErr
+			return false, srcErr
 		}
 		if linked {
 			_ = os.Remove(dst)
+			return true, nil
 		}
-		return nil
+		return false, nil
 	}
 	if linked {
-		return nil
+		return false, nil
 	}
 	if dstInfo, err := os.Lstat(dst); err == nil && dstInfo.Mode().IsRegular() && dstInfo.ModTime().After(srcInfo.ModTime()) {
 		data, rerr := os.ReadFile(dst)
 		if rerr != nil {
-			return rerr
+			return false, rerr
 		}
-		if werr := paths.AtomicWrite(paths.WriteIn{
-			Path:  src,
-			Temp:  ".auth-*.tmp",
-			Data:  data,
-			Mode:  0o600,
-			Mkdir: 0o700,
-		}); werr != nil {
-			return werr
+		valid := len(bytes.TrimSpace(data)) > 0
+		if valid && strings.HasSuffix(src, ".json") && !json.Valid(data) {
+			valid = false
+		}
+		// Re-stat src to guard against overwriting a concurrent re-login.
+		if valid {
+			if freshSrc, serr := os.Stat(src); serr == nil && !freshSrc.ModTime().After(srcInfo.ModTime()) && os.SameFile(srcInfo, freshSrc) {
+				if werr := paths.AtomicWrite(paths.WriteIn{
+					Path:  src,
+					Temp:  ".auth-*.tmp",
+					Data:  data,
+					Mode:  0o600,
+					Mkdir: 0o700,
+				}); werr != nil {
+					return false, werr
+				}
+			}
 		}
 	}
 	tmpLink := fmt.Sprintf("%s.link.%d.%d", dst, os.Getpid(), time.Now().UnixNano())
 	if err := os.Symlink(src, tmpLink); err != nil {
-		return err
+		return false, err
 	}
 	if err := os.Rename(tmpLink, dst); err != nil {
 		_ = os.Remove(tmpLink)
-		return err
+		return false, err
 	}
-	return nil
+	return true, nil
 }
 
 func startACPClient(ctx context.Context, agy, workDir string) (*acpClient, error) {
@@ -658,18 +739,19 @@ func startACPClient(ctx context.Context, agy, workDir string) (*acpClient, error
 	_ = stdoutW.Close()
 
 	c := &acpClient{
-		cmd:         cmd,
-		pgid:        cmd.Process.Pid,
-		stdin:       stdinW,
-		stdout:      stdoutR,
-		stderr:      stderr,
-		nextID:      1,
-		pending:     make(map[int]chan acpRPCResult),
-		sinks:       make(map[string]*acpStreamSink),
-		loaded:      make(map[string][32]byte),
-		effortClamp: make(map[string]string),
-		waitDone:    make(chan struct{}),
-		readDone:    make(chan struct{}),
+		cmd:          cmd,
+		pgid:         cmd.Process.Pid,
+		stdin:        stdinW,
+		stdout:       stdoutR,
+		stderr:       stderr,
+		nextID:       1,
+		pending:      make(map[int]chan acpRPCResult),
+		sinks:        make(map[string]*acpStreamSink),
+		loaded:       make(map[string][32]byte),
+		effortClamp:  make(map[string]string),
+		modelEfforts: make(map[string][]string),
+		waitDone:     make(chan struct{}),
+		readDone:     make(chan struct{}),
 	}
 	go func() {
 		_ = cmd.Wait()
@@ -828,6 +910,7 @@ func (c *acpClient) send(ctx context.Context, obj any) error {
 	raw = append(raw, '\n')
 	c.writeMu.Lock()
 	defer c.writeMu.Unlock()
+	var n int
 	if ctx != nil && ctx.Done() != nil {
 		if err := ctx.Err(); err != nil {
 			return err
@@ -837,7 +920,7 @@ func (c *acpClient) send(ctx context.Context, obj any) error {
 			defer close(done)
 			_ = c.stdin.SetWriteDeadline(time.Now())
 		})
-		_, err = c.stdin.Write(raw)
+		n, err = c.stdin.Write(raw)
 		if !stop() {
 			// Wait for the AfterFunc goroutine to finish SetWriteDeadline before
 			// clearing the deadline, so a late callback can never poison the next
@@ -849,9 +932,14 @@ func (c *acpClient) send(ctx context.Context, obj any) error {
 			err = ctx.Err()
 		}
 	} else {
-		_, err = c.stdin.Write(raw)
+		n, err = c.stdin.Write(raw)
 	}
 	if err != nil {
+		// If zero bytes reached stdin and the caller cancelled, the JSON-RPC
+		// framing is completely untouched: never poison the shared client.
+		if n == 0 && ctx != nil && ctx.Err() != nil {
+			return ctx.Err()
+		}
 		werr := &acpWriteError{err: err}
 		c.markDead(fmt.Errorf("%w: %v", errACPWorkerGone, err))
 		return werr
@@ -992,8 +1080,8 @@ func (c *acpClient) handleStdoutLine(line []byte) {
 			}
 			sink.enqueue(acpSinkEvent{kind: sinkEventDelta, msgID: up.Update.MessageID, text: text})
 		case "usage_update":
-			if up.Update.Used > 0 {
-				sink.enqueue(acpSinkEvent{kind: sinkEventUsage, used: up.Update.Used})
+			if up.Update.Used > 0 || up.Update.Size > 0 {
+				sink.enqueue(acpSinkEvent{kind: sinkEventUsage, used: up.Update.Used, size: up.Update.Size})
 			}
 		}
 		return
@@ -1069,9 +1157,12 @@ func (c *acpClient) roundTrip(ctx context.Context, method string, params any, se
 		delete(c.pending, id)
 		c.mu.Unlock()
 	}
+	keepPending := false
 	defer func() {
 		unregisterSink()
-		unregisterPending()
+		if !keepPending {
+			unregisterPending()
+		}
 	}()
 
 	if err := c.send(ctx, map[string]any{
@@ -1136,6 +1227,21 @@ func (c *acpClient) roundTrip(ctx context.Context, method string, params any, se
 				case <-ch:
 					return nil, ctx.Err()
 				case <-time.After(acpCancelGrace):
+					// When sibling turns are active on this shared multiplexed
+					// client, never mark it dead or SIGKILL its process group:
+					// detach this turn and close sessionID once its response drains.
+					if c.active.Load() > 1 {
+						keepPending = true
+						c.unmarkLoaded(sessionID)
+						c.sendWG.Add(1)
+						go func() {
+							defer c.sendWG.Done()
+							defer unregisterPending()
+							<-ch
+							c.closeSession(context.Background(), sessionID)
+						}()
+						return nil, &acpCancelDetachedError{err: ctx.Err()}
+					}
 					hungErr := fmt.Errorf("%w: %w", errACPCancelHung, ctx.Err())
 					c.markDead(hungErr)
 					return nil, hungErr
@@ -1177,6 +1283,36 @@ func (c *acpClient) sessionMeta(sysAppend, forkMsgID string) map[string]any {
 	return meta
 }
 
+type acpConfigOption struct {
+	ID      string `json:"id"`
+	Options []struct {
+		Value string `json:"value"`
+	} `json:"options"`
+}
+
+func (c *acpClient) cacheConfigOptions(model string, opts []acpConfigOption) {
+	if len(opts) == 0 {
+		return
+	}
+	for _, opt := range opts {
+		if opt.ID != "thought_level" || len(opt.Options) == 0 {
+			continue
+		}
+		vals := make([]string, 0, len(opt.Options))
+		for _, o := range opt.Options {
+			if v := strings.ToLower(strings.TrimSpace(o.Value)); v != "" {
+				vals = append(vals, v)
+			}
+		}
+		if len(vals) > 0 {
+			c.mu.Lock()
+			c.modelEfforts[model] = vals
+			c.mu.Unlock()
+		}
+		return
+	}
+}
+
 func (c *acpClient) newSession(ctx context.Context, cwd, sysAppend string) (string, error) {
 	newResRaw, err := c.roundTrip(ctx, "session/new", map[string]any{
 		"cwd":        cwdOrDot(cwd),
@@ -1187,10 +1323,17 @@ func (c *acpClient) newSession(ctx context.Context, cwd, sysAppend string) (stri
 		return "", err
 	}
 	var newRes struct {
-		SessionID string `json:"sessionId"`
+		SessionID     string            `json:"sessionId"`
+		ConfigOptions []acpConfigOption `json:"configOptions"`
+		Models        struct {
+			CurrentModelID string `json:"currentModelId"`
+		} `json:"models"`
 	}
 	if err := json.Unmarshal(newResRaw, &newRes); err != nil || newRes.SessionID == "" {
 		return "", fmt.Errorf("agy acp session/new returned no sessionId")
+	}
+	if len(newRes.ConfigOptions) > 0 && newRes.Models.CurrentModelID != "" {
+		c.cacheConfigOptions(newRes.Models.CurrentModelID, newRes.ConfigOptions)
 	}
 	return newRes.SessionID, nil
 }
@@ -1243,10 +1386,18 @@ func (c *acpClient) setModel(ctx context.Context, sessionID, model string) error
 	if model == "" {
 		return nil
 	}
-	_, err := c.roundTrip(ctx, "session/set_model", map[string]any{
+	resRaw, err := c.roundTrip(ctx, "session/set_model", map[string]any{
 		"sessionId": sessionID,
 		"modelId":   model,
 	}, "", nil)
+	if err == nil && len(resRaw) > 0 {
+		var setRes struct {
+			ConfigOptions []acpConfigOption `json:"configOptions"`
+		}
+		if json.Unmarshal(resRaw, &setRes) == nil && len(setRes.ConfigOptions) > 0 {
+			c.cacheConfigOptions(model, setRes.ConfigOptions)
+		}
+	}
 	return err
 }
 
@@ -1255,7 +1406,10 @@ func isEffortNotOfferedError(err error) bool {
 		return false
 	}
 	low := strings.ToLower(err.Error())
-	return strings.Contains(low, "is not offered for") || strings.Contains(low, "not supported for model")
+	return strings.Contains(low, "is not offered for") ||
+		strings.Contains(low, "not supported for model") ||
+		strings.Contains(low, "invalid thought_level") ||
+		strings.Contains(low, "unsupported thought_level")
 }
 
 // lowerEffort returns the next lower tier in profile.Efforts (e.g. max -> xhigh
@@ -1269,6 +1423,47 @@ func lowerEffort(effort string) string {
 	return ""
 }
 
+// higherEffort returns the next higher tier in profile.Efforts (e.g. low ->
+// medium -> high -> xhigh -> max), or "" once at the top or outside the ladder.
+func higherEffort(effort string) string {
+	for i, lvl := range profile.Efforts {
+		if lvl == effort && i+1 < len(profile.Efforts) {
+			return profile.Efforts[i+1]
+		}
+	}
+	return ""
+}
+
+// pickAdvertisedEffort chooses the closest supported thought_level from
+// advertised (downward first, then upward). For "none", returns ("", true) to
+// skip thought_level when "none" is not advertised.
+func pickAdvertisedEffort(effort string, advertised []string) (string, bool) {
+	if len(advertised) == 0 {
+		return effort, false
+	}
+	avail := make(map[string]bool, len(advertised))
+	for _, v := range advertised {
+		avail[v] = true
+	}
+	if avail[effort] {
+		return effort, true
+	}
+	if effort == "none" {
+		return "", true
+	}
+	for cur := lowerEffort(effort); cur != ""; cur = lowerEffort(cur) {
+		if avail[cur] {
+			return cur, true
+		}
+	}
+	for cur := higherEffort(effort); cur != ""; cur = higherEffort(cur) {
+		if avail[cur] {
+			return cur, true
+		}
+	}
+	return effort, false
+}
+
 func (c *acpClient) setEffort(ctx context.Context, sessionID, model, effort string) error {
 	if effort == "" {
 		return nil
@@ -1277,34 +1472,66 @@ func (c *acpClient) setEffort(ctx context.Context, sessionID, model, effort stri
 	cur := effort
 	if model != "" {
 		c.mu.Lock()
-		if clamped, ok := c.effortClamp[cacheKey]; ok {
-			cur = clamped
-		}
+		clamped, hasClamp := c.effortClamp[cacheKey]
+		advertised := c.modelEfforts[model]
 		c.mu.Unlock()
+		if hasClamp {
+			if clamped == "" {
+				return nil
+			}
+			cur = clamped
+		} else if len(advertised) > 0 {
+			if picked, ok := pickAdvertisedEffort(effort, advertised); ok {
+				if picked == "" {
+					return nil
+				}
+				cur = picked
+			}
+		}
 	}
-	for {
+	// Build ordered fallback candidates: requested -> lower tiers -> higher tiers.
+	candidates := []string{cur}
+	if cur != "none" {
+		for next := lowerEffort(cur); next != ""; next = lowerEffort(next) {
+			candidates = append(candidates, next)
+		}
+		for next := higherEffort(cur); next != ""; next = higherEffort(next) {
+			candidates = append(candidates, next)
+		}
+	}
+	var lastErr error
+	for _, cand := range candidates {
 		_, err := c.roundTrip(ctx, "session/set_config_option", map[string]any{
 			"sessionId": sessionID,
 			"configId":  "thought_level",
-			"value":     cur,
+			"value":     cand,
 		}, "", nil)
 		if err == nil {
-			if model != "" && cur != effort {
+			if model != "" && cand != effort {
 				c.mu.Lock()
-				c.effortClamp[cacheKey] = cur
+				c.effortClamp[cacheKey] = cand
 				c.mu.Unlock()
 			}
 			return nil
 		}
-		if !isEffortNotOfferedError(err) {
+		var rpcErr *acpRPCError
+		rejected := isEffortNotOfferedError(err) || (effort == "none" && errors.As(err, &rpcErr) && rpcErr.Code == -32602)
+		if !rejected {
 			return err
 		}
-		next := lowerEffort(cur)
-		if next == "" {
-			return err
+		lastErr = err
+		if effort == "none" {
+			// Models that do not accept thought_level="none" treat disabled
+			// thinking as non-fatal (skip thought_level instead of HTTP 400).
+			if model != "" {
+				c.mu.Lock()
+				c.effortClamp[cacheKey] = ""
+				c.mu.Unlock()
+			}
+			return nil
 		}
-		cur = next
 	}
+	return lastErr
 }
 
 func (in acpTurnInput) matchQuery() sessionMatchQuery {
@@ -1315,6 +1542,8 @@ func (in acpTurnInput) matchQuery() sessionMatchQuery {
 	}
 }
 
+const assistantPrefillCue = "Continue directly from the end of <assistant_prefill> without repeating it."
+
 func buildDeltaPrompt(allMsgs []message, prefixLen int, tag string, addedTools []toolDef, toolFooter string) (string, []mediaAttachment) {
 	delta := allMsgs[prefixLen:]
 	toolNames := toolNamesByUseID(allMsgs)
@@ -1322,19 +1551,28 @@ func buildDeltaPrompt(allMsgs []message, prefixLen int, tag string, addedTools [
 		deltaPrompt string
 		deltaMedia  []mediaAttachment
 	)
+	// A trailing role="assistant" message is an Anthropic assistant prefill:
+	// render it explicitly as <assistant_prefill> instead of wrapping it inside
+	// <completed_turns_handoff> ("do not repeat").
+	var prefillText string
+	bodyDelta := delta
+	if n := len(delta); n > 0 && roleOf(delta[n-1]) == "assistant" {
+		prefillText = strings.TrimSpace(flattenContent(delta[n-1].Content, &deltaMedia, toolNames))
+		bodyDelta = delta[:n-1]
+	}
 	// An assistant message after the stored prefix was completed outside this
 	// ACP session (the prefix ends at this session's own last reply). This is
 	// the agy -> another model -> agy switch: send every turn before the latest
 	// pending user message as explicit completed history, so the model
 	// continues from their state instead of treating a flattened replay as a
 	// fresh instruction to redo the work.
-	if firstAssistantIndex(delta) >= 0 {
-		latestStart := len(delta)
-		if n := len(delta); n > 0 && roleOf(delta[n-1]) == "user" {
+	if firstAssistantIndex(bodyDelta) >= 0 {
+		latestStart := len(bodyDelta)
+		if n := len(bodyDelta); n > 0 && roleOf(bodyDelta[n-1]) == "user" {
 			latestStart = n - 1
 		}
-		history, _, _ := flattenMessageSlice(delta[:latestStart], &deltaMedia, toolNames, false)
-		latest, _, _ := flattenMessageSlice(delta[latestStart:], &deltaMedia, toolNames, false)
+		history, _, _ := flattenMessageSlice(bodyDelta[:latestStart], &deltaMedia, toolNames, false, false)
+		latest, _, _ := flattenMessageSlice(bodyDelta[latestStart:], &deltaMedia, toolNames, false, false)
 		var b strings.Builder
 		if history != "" {
 			b.WriteString(completedHandoffPreamble)
@@ -1351,8 +1589,11 @@ func buildDeltaPrompt(allMsgs []message, prefixLen int, tag string, addedTools [
 			b.WriteString("\n</latest_user_turn>")
 		}
 		deltaPrompt = b.String()
-	} else {
-		deltaPrompt, deltaMedia, _, _ = flattenMessages(delta, toolNames)
+	} else if len(bodyDelta) > 0 {
+		deltaPrompt, _, _ = flattenMessageSlice(bodyDelta, &deltaMedia, toolNames, true, false)
+	}
+	if prefillText != "" {
+		deltaPrompt = appendPromptBlock(deltaPrompt, formatAssistantPrefill(prefillText))
 	}
 	if len(addedTools) > 0 && tag != "" {
 		extra := formatAdditionalTools(tag, addedTools)
@@ -1400,7 +1641,7 @@ func appendJSONSchema(prompt, schema string) string {
 
 // seedDigestLabel separates digest inputs so a future renderer change can
 // never collide with an older seed body.
-const seedDigestLabel = "agy-seed-v3"
+const seedDigestLabel = "agy-seed-v4"
 
 // seedDigestHex verifies a seeded session before resume/fork: it hashes the
 // seeded transcript section together with the session fingerprint (model, JSON
@@ -1469,40 +1710,46 @@ func buildSeededSystem(sys string, msgs []message, seedPrefixLen int, includesLa
 	}
 	var ignoredMedia []mediaAttachment
 	if !includesLast {
-		priorText, _, _ := flattenMessageSlice(msgs[:seedPrefixLen], &ignoredMedia, nil, false)
+		priorText, _, _ := flattenMessageSlice(msgs[:seedPrefixLen], &ignoredMedia, toolNamesByUseID(msgs[:seedPrefixLen]), false, false)
 		body = appendSeedHistory("", priorText, "", "")
 		return appendSeedHistory(sys, priorText, "", footer), body
 	}
 	priorLen := seedPrefixLen - 1
 	var priorText string
 	if priorLen > 0 {
-		priorText, _, _ = flattenMessageSlice(msgs[:priorLen], &ignoredMedia, nil, false)
+		priorText, _, _ = flattenMessageSlice(msgs[:priorLen], &ignoredMedia, toolNamesByUseID(msgs[:priorLen]), false, false)
 	}
-	latestText, _, _ := flattenMessageSlice(msgs[priorLen:seedPrefixLen], &ignoredMedia, toolNamesByUseID(msgs[:priorLen]), false)
+	latestText, _, _ := flattenMessageSlice(msgs[priorLen:seedPrefixLen], &ignoredMedia, toolNamesByUseID(msgs[:priorLen]), false, true)
 	body = appendSeedHistory("", priorText, latestText, "")
 	return appendSeedHistory(sys, priorText, latestText, footer), body
 }
 
-// planFreshSeeded moves prior conversation history (and, when needed, the tool
-// footer or oversized latest turn) into systemPrompt.append so session/prompt
-// stays strictly under agy's ~191.5 KB silent-truncation cap. The returned
-// digest covers the transcript section and session fingerprint only, so tool
-// growth (preamble and footer) never invalidates a cold resume.
+// planFreshSeeded moves prior conversation history (and, when needed, the
+// static tool footer or oversized latest turn) into systemPrompt.append so
+// session/prompt stays strictly under agy's ~191.5 KB silent-truncation cap.
+// Per-turn toolChoiceNote is NEVER placed into systemPrompt.append — it always
+// stays in session/prompt so a turn-1 REQUIRED rule never lingers on later auto
+// turns. The returned digest covers the transcript section and session
+// fingerprint only, so tool growth (preamble and footer) never invalidates a
+// cold resume.
 func planFreshSeeded(in acpTurnInput) (sysAppend, prompt string, media []mediaAttachment, seedPrefixLen int, seedIncludesLast, seedFooter bool, seedDigest string) {
+	fullFooter := appendPromptBlock(in.toolFooter, in.toolChoiceNote)
 	if len(in.messages) > 1 {
 		seedLen := len(in.messages) - 1
 		var splitMedia []mediaAttachment
-		seedText, _, _ := flattenMessageSlice(in.messages[:seedLen], &splitMedia, nil, false)
-		tailText, _, _ := flattenMessageSlice(in.messages[seedLen:], &splitMedia, toolNamesByUseID(in.messages[:seedLen]), false)
-		tailPrompt := appendJSONSchema(appendPromptBlock(tailText, in.toolFooter), in.opts.jsonSchema)
+		seedNames := toolNamesByUseID(in.messages[:seedLen])
+		seedText, _, _ := flattenMessageSlice(in.messages[:seedLen], &splitMedia, seedNames, false, false)
+		tailText, _, _ := flattenMessageSlice(in.messages[seedLen:], &splitMedia, seedNames, false, true)
+		tailPrompt := appendJSONSchema(appendPromptBlock(tailText, fullFooter), in.opts.jsonSchema)
 		if (tailPrompt != "" || len(splitMedia) > 0) && len(tailPrompt) <= acpMaxPromptBytes {
 			return appendSeedHistory(in.sys, seedText, "", ""), tailPrompt, splitMedia, seedLen, false, false,
 				seedDigestHex(in.cfg.fingerprint, appendSeedHistory("", seedText, "", ""))
 		}
-		// If a large toolFooter pushed the split tail over the cap, move toolFooter
-		// into systemPrompt.append while keeping the latest user turn live.
+		// If a large static toolFooter pushed the split tail over the cap, move
+		// static toolFooter into systemPrompt.append while keeping the latest user
+		// turn and per-turn toolChoiceNote live in session/prompt.
 		if in.toolFooter != "" {
-			tailNoFooter := appendJSONSchema(tailText, in.opts.jsonSchema)
+			tailNoFooter := appendJSONSchema(appendPromptBlock(tailText, in.toolChoiceNote), in.opts.jsonSchema)
 			if (tailNoFooter != "" || len(splitMedia) > 0) && len(tailNoFooter) <= acpMaxPromptBytes {
 				return appendSeedHistory(in.sys, seedText, "", in.toolFooter), tailNoFooter, splitMedia, seedLen, false, true,
 					seedDigestHex(in.cfg.fingerprint, appendSeedHistory("", seedText, "", ""))
@@ -1512,35 +1759,39 @@ func planFreshSeeded(in acpTurnInput) (sysAppend, prompt string, media []mediaAt
 	var allMedia []mediaAttachment
 	var priorText string
 	priorLen := len(in.messages) - 1
+	var priorNames map[string]string
 	if priorLen > 0 {
-		priorText, _, _ = flattenMessageSlice(in.messages[:priorLen], &allMedia, nil, false)
+		priorNames = toolNamesByUseID(in.messages[:priorLen])
+		priorText, _, _ = flattenMessageSlice(in.messages[:priorLen], &allMedia, priorNames, false, false)
 	}
 	var latestText string
 	if len(in.messages) > 0 {
-		latestText, _, _ = flattenMessageSlice(in.messages[priorLen:], &allMedia, toolNamesByUseID(in.messages[:priorLen]), false)
+		latestText, _, _ = flattenMessageSlice(in.messages[priorLen:], &allMedia, priorNames, false, true)
 	}
 	seedDigestBody := appendSeedHistory("", priorText, latestText, "")
-	cuePrompt := appendJSONSchema(appendPromptBlock(acpSeedContinueCue, in.toolFooter), in.opts.jsonSchema)
+	cuePrompt := appendJSONSchema(appendPromptBlock(acpSeedContinueCue, fullFooter), in.opts.jsonSchema)
 	if len(cuePrompt) <= acpMaxPromptBytes || in.toolFooter == "" {
 		return appendSeedHistory(in.sys, priorText, latestText, ""), cuePrompt, allMedia, len(in.messages), true, false,
 			seedDigestHex(in.cfg.fingerprint, seedDigestBody)
 	}
-	cueNoFooter := appendJSONSchema(acpSeedContinueCue, in.opts.jsonSchema)
+	cueNoFooter := appendJSONSchema(appendPromptBlock(acpSeedContinueCue, in.toolChoiceNote), in.opts.jsonSchema)
 	return appendSeedHistory(in.sys, priorText, latestText, in.toolFooter), cueNoFooter, allMedia, len(in.messages), true, true,
 		seedDigestHex(in.cfg.fingerprint, seedDigestBody)
 }
 
 // latestTurnPrompt renders the smallest prompt a client could send after
 // compacting every earlier turn into a summary: the system instructions, the
-// final message, the tool footer and the JSON schema. A request that still
-// exceeds acpMaxPromptBytes here cannot be made to fit by compaction.
+// final message, the tool footer, per-turn tool choice note and JSON schema. A
+// request that still exceeds acpMaxPromptBytes here cannot be made to fit by
+// compaction.
 func latestTurnPrompt(in acpTurnInput) string {
 	if len(in.messages) == 0 {
 		return ""
 	}
 	priorLen := len(in.messages) - 1
-	latest, _, _ := flattenMessageSlice(in.messages[priorLen:], nil, toolNamesByUseID(in.messages[:priorLen]), false)
+	latest, _, _ := flattenMessageSlice(in.messages[priorLen:], nil, toolNamesByUseID(in.messages[:priorLen]), false, true)
 	latest = appendPromptBlock(latest, in.toolFooter)
+	latest = appendPromptBlock(latest, in.toolChoiceNote)
 	latest = appendJSONSchema(latest, in.opts.jsonSchema)
 	return formatFullPrompt(in.sys, latest, true)
 }
@@ -1549,12 +1800,14 @@ type acpTurnOutcome struct {
 	res              Result
 	agentMsgID       string
 	usedTokens       int
+	contextWindow    int
 	seedPrefixLen    int
 	seedIncludesLast bool
 	seedFooter       bool
 	seedDigest       string
 	lease            *sessionLease
 	streamed         bool
+	truncated        bool
 }
 
 type acpSessionPlan struct {
@@ -1571,6 +1824,23 @@ type acpSessionPlan struct {
 	needEffort       bool
 }
 
+func buildLeaseDelta(lease *sessionLease, in acpTurnInput) (string, []mediaAttachment, bool) {
+	deltaFooter := in.toolFooter
+	if lease.session.seedFooter {
+		// Static tool reminder was already placed in systemPrompt.append for
+		// this seeded session; avoid re-sending a >160 KB footer in
+		// session/prompt while always keeping the short per-turn toolChoiceNote.
+		deltaFooter = ""
+	}
+	deltaFooter = appendPromptBlock(deltaFooter, in.toolChoiceNote)
+	dp, dm := buildDeltaPrompt(in.messages, lease.prefixLen, in.cfg.toolTag, lease.addedTools, deltaFooter)
+	hasDelta := dp != "" || len(dm) > 0
+	if hasDelta {
+		dp = appendJSONSchema(dp, in.opts.jsonSchema)
+	}
+	return dp, dm, hasDelta
+}
+
 // prepareSession claims a single-owner sessionLease from store and resolves
 // the ACP session across three uniform paths:
 //  1. continue (in-memory if loaded in c, else session/resume),
@@ -1582,25 +1852,20 @@ type acpSessionPlan struct {
 func (c *acpClient) prepareSession(ctx context.Context, in acpTurnInput, store *acpSessionStore, cwd string) (acpSessionPlan, error) {
 	q := in.matchQuery()
 	lease := store.claim(q, c.canResume, c.canFork, c.isLoaded)
+	supersededSID := ""
 
 	// 1. Continue (already loaded in c, or resumed via session/resume).
 	if lease.kind == leaseContinue {
-		deltaFooter := in.toolFooter
-		if lease.session.seedFooter {
-			// Tool definitions were already placed in systemPrompt.append for this
-			// seeded session; avoid re-sending a >160 KB footer in session/prompt.
-			deltaFooter = ""
-		}
-		dp, dm := buildDeltaPrompt(in.messages, lease.prefixLen, in.cfg.toolTag, lease.addedTools, deltaFooter)
-		hasDelta := dp != "" || len(dm) > 0
-		if hasDelta {
-			dp = appendJSONSchema(dp, in.opts.jsonSchema)
-		}
+		dp, dm, hasDelta := buildLeaseDelta(lease, in)
 		switch {
 		case !hasDelta || len(dp) > acpMaxPromptBytes:
 			// Empty substantive delta (ignoring formatting-only jsonSchema) or a
-			// single turn delta exceeding agy's prompt byte cap: leave the
-			// untouched session in store and fall through to fresh.
+			// single turn delta exceeding agy's prompt byte cap: release the lease
+			// and fall through to fresh. Remember any loaded session superseded by
+			// an oversized delta so we close it once the reseeded session opens.
+			if hasDelta && len(dp) > acpMaxPromptBytes && c.isLoaded(lease.session.sessionID) {
+				supersededSID = lease.session.sessionID
+			}
 			lease.Abort(false)
 		case c.isLoaded(lease.session.sessionID):
 			// Verify the in-process model fingerprint instead of trusting the
@@ -1647,7 +1912,11 @@ func (c *acpClient) prepareSession(ctx context.Context, in acpTurnInput, store *
 					needEffort:       true,
 				}, nil
 			} else {
-				lease.Abort(isACPNotFoundError(err))
+				if isACPNotFoundError(err) {
+					lease.Evict()
+				} else {
+					lease.Abort(false)
+				}
 				if ctx.Err() != nil || errors.Is(err, errACPWorkerGone) {
 					return acpSessionPlan{}, err
 				}
@@ -1662,15 +1931,7 @@ func (c *acpClient) prepareSession(ctx context.Context, in acpTurnInput, store *
 
 	// 2. Fork from a recorded assistant messageId (/rewind or branch).
 	if lease.kind == leaseFork && c.canFork {
-		deltaFooter := in.toolFooter
-		if lease.session.seedFooter {
-			deltaFooter = ""
-		}
-		dp, dm := buildDeltaPrompt(in.messages, lease.prefixLen, in.cfg.toolTag, lease.addedTools, deltaFooter)
-		hasDelta := dp != "" || len(dm) > 0
-		if hasDelta {
-			dp = appendJSONSchema(dp, in.opts.jsonSchema)
-		}
+		dp, dm, hasDelta := buildLeaseDelta(lease, in)
 		seedLen := lease.session.seedPrefixLen
 		seedOK := seedLen == 0 || (c.canSystemAppend && seedLen <= lease.prefixLen)
 		var forkSys string
@@ -1748,6 +2009,9 @@ func (c *acpClient) prepareSession(ctx context.Context, in acpTurnInput, store *
 	if err != nil {
 		return acpSessionPlan{}, err
 	}
+	if supersededSID != "" {
+		c.closeSession(context.Background(), supersededSID)
+	}
 	return acpSessionPlan{
 		sessionID:        sessionID,
 		path:             "fresh",
@@ -1763,11 +2027,86 @@ func (c *acpClient) prepareSession(ctx context.Context, in acpTurnInput, store *
 	}, nil
 }
 
+// normalizeACPUsage converts agy ACP token counts to Anthropic Messages API
+// semantics: input_tokens is non-cached input only (total_input = input_tokens
+// + cache_read_input_tokens + cache_creation_input_tokens), and output_tokens
+// includes thinking tokens (without double-counting if outputTokens already
+// includes thoughtTokens).
+func normalizeACPUsage(u acpUsage, usedTokens int) (inputTokens, outputTokens, cacheRead, cacheCreate, thought int) {
+	cacheRead = max(0, u.CachedReadTokens)
+	cacheCreate = max(0, u.CachedWriteTokens)
+	thought = max(0, u.ThoughtTokens)
+	rawIn := max(0, u.InputTokens)
+	rawOut := max(0, u.OutputTokens)
+	cached := cacheRead + cacheCreate
+
+	outputTokens = rawOut
+	if thought > 0 {
+		alreadyIncluded := usedTokens > 0 && rawOut >= thought &&
+			(rawIn+rawOut == usedTokens || rawIn+cached+rawOut == usedTokens)
+		if !alreadyIncluded {
+			outputTokens = rawOut + thought
+		}
+	}
+
+	if usedTokens > 0 && usedTokens >= outputTokens {
+		usedIn := usedTokens - outputTokens
+		if rawIn == 0 {
+			inputTokens = max(0, usedIn-cached)
+			return
+		}
+		if cached > 0 && rawIn+cached == usedIn {
+			inputTokens = rawIn
+			return
+		}
+		if cached > 0 && rawIn == usedIn {
+			inputTokens = max(0, usedIn-cached)
+			return
+		}
+	}
+	if cached > 0 && rawIn >= cached {
+		inputTokens = rawIn - cached
+	} else {
+		inputTokens = rawIn
+	}
+	return
+}
+
+func (c *acpClient) missingCapabilities() []string {
+	var missing []string
+	if !c.canSystemAppend {
+		missing = append(missing, "systemPrompt.append")
+	}
+	if !c.canClose {
+		missing = append(missing, "session.close")
+	}
+	if !c.canResume {
+		missing = append(missing, "session.resume")
+	}
+	if !c.canFork {
+		missing = append(missing, "session.fork")
+	}
+	return missing
+}
+
+func (c *acpClient) warnMissingCapabilities(w io.Writer, mu *sync.Mutex) {
+	if w == nil {
+		return
+	}
+	c.warnCapsOnce.Do(func() {
+		if missing := c.missingCapabilities(); len(missing) > 0 {
+			mu.Lock()
+			_, _ = fmt.Fprintf(w, "agy-acp warning: missing expected capabilities: %s\n", strings.Join(missing, ", "))
+			mu.Unlock()
+		}
+	})
+}
+
 func (c *acpClient) runTurn(
 	ctx context.Context,
 	in acpTurnInput,
 	store *acpSessionStore,
-	onPath func(string),
+	onLog func(string),
 	onThought func(string),
 	onDelta func(string),
 	isStopped func() bool,
@@ -1785,8 +2124,8 @@ func (c *acpClient) runTurn(
 			plan.lease.Abort(mutated)
 		}
 	}()
-	if onPath != nil && plan.path != "" {
-		onPath(plan.path)
+	if onLog != nil && plan.path != "" {
+		onLog("agy-acp path=" + plan.path)
 	}
 	sid := plan.sessionID
 	cleanupUnprompted := func() {
@@ -1829,7 +2168,8 @@ func (c *acpClient) runTurn(
 			err = nil
 			promptResRaw = nil
 		} else {
-			if !errors.Is(err, errACPCancelHung) && !errors.Is(err, errACPWorkerGone) {
+			var detachedErr *acpCancelDetachedError
+			if !errors.Is(err, errACPCancelHung) && !errors.Is(err, errACPWorkerGone) && !errors.As(err, &detachedErr) {
 				c.closeSession(context.Background(), sid)
 			} else {
 				c.unmarkLoaded(sid)
@@ -1846,36 +2186,55 @@ func (c *acpClient) runTurn(
 		return acpTurnOutcome{streamed: sink.streamed.Load()}, errors.New("agy acp turn cancelled upstream")
 	}
 	if sink.pendingWarning != "" {
-		if pr.Usage.OutputTokens == 0 && pr.Usage.ThoughtTokens == 0 {
-			msg, _ := acpWarningBanner(sink.pendingWarning)
-			c.closeSession(context.Background(), sid)
-			return acpTurnOutcome{}, &acpWarningError{msg: msg}
+		if msg, ok := acpWarningBanner(sink.pendingWarning); ok && pr.Usage.OutputTokens == 0 && pr.Usage.ThoughtTokens == 0 {
+			werr := &acpWarningError{msg: msg}
+			status, _ := classifyAgyError(werr)
+			if sink.warningBodyChunks <= 1 || status != 502 || strings.Contains(strings.ToLower(msg), "agent executor error") {
+				c.closeSession(context.Background(), sid)
+				return acpTurnOutcome{}, werr
+			}
 		}
 		sink.flushPendingWarning()
 	}
+	respText := sink.resp.String()
+	truncated := false
+	if marker := acpTruncatedMarkerRe.FindString(respText); marker != "" && !strings.Contains(plan.prompt, marker) && !strings.Contains(in.fullPrompt, marker) {
+		truncated = true
+		if onLog != nil {
+			onLog(fmt.Sprintf("agy-acp warning: upstream response contained silent truncation marker %s (prompt=%d bytes)", marker, len(plan.prompt)))
+		}
+		if !sink.streamed.Load() {
+			c.closeSession(context.Background(), sid)
+			return acpTurnOutcome{}, fmt.Errorf("agy silently truncated prompt (%s)", marker)
+		}
+	}
+	inTok, outTok, cacheRead, cacheCreate, thoughtTok := normalizeACPUsage(pr.Usage, sink.usedTokens)
 	res := Result{
 		ConversationID: sid,
 		Status:         "SUCCESS",
 		StopReason:     pr.StopReason,
 		Thought:        sink.thought.String(),
-		Response:       sink.resp.String(),
+		Response:       respText,
+		ContextWindow:  sink.contextWindow,
 	}
-	res.Usage.InputTokens = pr.Usage.InputTokens
-	res.Usage.OutputTokens = pr.Usage.OutputTokens
-	res.Usage.CacheReadTokens = pr.Usage.CachedReadTokens
-	res.Usage.CacheCreationTokens = pr.Usage.CachedWriteTokens
-	res.Usage.ThinkingTokens = pr.Usage.ThoughtTokens
+	res.Usage.InputTokens = inTok
+	res.Usage.OutputTokens = outTok
+	res.Usage.CacheReadTokens = cacheRead
+	res.Usage.CacheCreationTokens = cacheCreate
+	res.Usage.ThinkingTokens = thoughtTok
 	handedOff = true
 	return acpTurnOutcome{
 		res:              res,
 		agentMsgID:       sink.msgID,
 		usedTokens:       sink.usedTokens,
+		contextWindow:    sink.contextWindow,
 		seedPrefixLen:    plan.seedPrefixLen,
 		seedIncludesLast: plan.seedIncludesLast,
 		seedFooter:       plan.seedFooter,
 		seedDigest:       plan.seedDigest,
 		lease:            plan.lease,
 		streamed:         sink.streamed.Load(),
+		truncated:        truncated,
 	}, nil
 }
 
@@ -1999,7 +2358,7 @@ func (p *acpPool) prewarm(ctx context.Context, agy, workDir string) {
 		p.mu.Unlock()
 		return
 	}
-	bootCtx, bootCancel := context.WithCancel(ctx)
+	bootCtx, bootCancel := context.WithTimeout(ctx, acpBootTimeout)
 	done := make(chan struct{})
 	p.booting = done
 	p.bootCancel = bootCancel
@@ -2072,7 +2431,7 @@ func (p *acpPool) acquire(ctx context.Context, agy, workDir string, avoid *acpCl
 				return nil, false, ctx.Err()
 			}
 		}
-		bootCtx, bootCancel := context.WithCancel(ctx)
+		bootCtx, bootCancel := context.WithTimeout(ctx, acpBootTimeout)
 		done := make(chan struct{})
 		p.booting = done
 		p.bootCancel = bootCancel
@@ -2245,11 +2604,11 @@ func (p *acpPool) run(
 	onPing func(),
 	onResult func(Result) ([32]byte, bool),
 ) (Result, error) {
-	var logPath func(string)
+	var logLine func(string)
 	if in.pathLog != nil {
-		logPath = func(path string) {
+		logLine = func(line string) {
 			p.pathLogMu.Lock()
-			_, _ = fmt.Fprintf(in.pathLog, "agy-acp path=%s\n", path)
+			_, _ = fmt.Fprintf(in.pathLog, "%s\n", line)
 			p.pathLogMu.Unlock()
 		}
 	}
@@ -2259,12 +2618,13 @@ func (p *acpPool) run(
 		if err != nil {
 			return Result{}, err
 		}
-		out, err := c.runTurn(ctx, in, &p.store, logPath, onThought, onDelta, isStopped, onPing)
+		c.warnMissingCapabilities(in.pathLog, &p.pathLogMu)
+		out, err := c.runTurn(ctx, in, &p.store, logLine, onThought, onDelta, isStopped, onPing)
 		if err == nil {
 			recorded := false
 			var evicted []string
 			if onResult != nil {
-				if assistantHash, ok := onResult(out.res); ok && out.res.ConversationID != "" {
+				if assistantHash, ok := onResult(out.res); ok && !out.truncated && out.res.ConversationID != "" {
 					sess := buildUpdatedSession(in, out, assistantHash)
 					evicted = out.lease.Commit(sess)
 					recorded = true
@@ -2290,6 +2650,18 @@ func (p *acpPool) run(
 		if errors.Is(err, errACPCancelHung) {
 			p.evictClient(c, true)
 			return Result{}, err
+		}
+		// Refresh auth symlinks on authentication errors: if the user signed in
+		// after agy-serve prewarmed, evict the stale unauthenticated worker so
+		// the next request (or retry if unstreamed) picks up the fresh login.
+		if status, _ := classifyAgyError(err); status == 401 {
+			if changed, _ := syncStrictAuthSymlinks(); changed {
+				p.evictClient(c, false)
+				if !out.streamed && ctx.Err() == nil {
+					avoid = c
+					continue
+				}
+			}
 		}
 		// Clean JSON-RPC errors, 429 warning banners, and clean session/cancel
 		// aborts leave the multiplexed ACP client healthy for concurrent and

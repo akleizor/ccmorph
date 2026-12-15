@@ -1,12 +1,14 @@
 package agyadapter
 
 import (
+	"cmp"
 	"encoding/hex"
 	"encoding/json"
 	"maps"
 	"slices"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"time"
 	"unicode"
 
@@ -109,7 +111,7 @@ func (c sessionConfig) compatibleWith(want sessionConfig, wantTools []toolDef, c
 // persisted seeded sessions from an older wrapper format (including the plain
 // "[tool call ...]" history form) start cleanly fresh instead of resuming with
 // a mismatched systemPrompt.append string.
-const acpSeedFormatVersion = 3
+const acpSeedFormatVersion = 4
 
 // acpSession records the conversation state held inside an ACP session so a
 // follow-up request can either continue the session in place, fork from an
@@ -126,6 +128,7 @@ type acpSession struct {
 	seedFooter       bool
 	seedDigest       string
 	lastTotalTokens  int
+	forkOnly         bool
 	updatedAt        int64
 }
 
@@ -155,6 +158,7 @@ func (s *acpSession) clone() *acpSession {
 		seedFooter:       s.seedFooter,
 		seedDigest:       s.seedDigest,
 		lastTotalTokens:  s.lastTotalTokens,
+		forkOnly:         s.forkOnly,
 		updatedAt:        s.updatedAt,
 	}
 }
@@ -182,6 +186,9 @@ func (s *acpSession) matchesPrefix(fp [32]byte, hashes [][32]byte, allowEqual bo
 }
 
 func (s *acpSession) matchesContinuation(q sessionMatchQuery) ([]toolDef, bool) {
+	if s == nil || s.forkOnly {
+		return nil, false
+	}
 	if !s.matchesPrefix(q.cfg.fingerprint, q.msgHashes, false) {
 		return nil, false
 	}
@@ -189,9 +196,10 @@ func (s *acpSession) matchesContinuation(q sessionMatchQuery) ([]toolDef, bool) 
 }
 
 // matchesFork checks whether hashes diverged from s after a recorded assistant
-// messageId (e.g. Claude Code /rewind), returning the common prefix length,
-// the fork point messageId, and any tools added relative to the tool set active
-// at that fork point.
+// messageId (e.g. Claude Code /rewind), or whether a forkOnly session's clean
+// prefix can be forked on retry/follow-up after a cancelled or 429 turn,
+// returning the common prefix length, the fork point messageId, and any tools
+// added relative to the tool set active at that fork point.
 func (s *acpSession) matchesFork(q sessionMatchQuery) (prefixLen int, forkMsgID string, added []toolDef, ok bool) {
 	if s == nil || s.sessionID == "" || len(s.turnMsgIDs) == 0 {
 		return 0, "", nil, false
@@ -207,10 +215,11 @@ func (s *acpSession) matchesFork(q sessionMatchQuery) (prefixLen int, forkMsgID 
 	for common < limit && s.msgHashes[common] == q.msgHashes[common] {
 		common++
 	}
-	// Need a strict common prefix ending at a recorded assistant messageId, plus
-	// at least one trailing message in hashes. common == len(s.msgHashes) is a
-	// normal continuation rather than a fork.
-	if common == 0 || common >= len(q.msgHashes) || common == len(s.msgHashes) {
+	// Need a common prefix ending at a recorded assistant messageId, plus at
+	// least one trailing message in hashes. common == len(s.msgHashes) is a
+	// normal continuation unless s.forkOnly is true (prior turn failed/cancelled
+	// mid-flight, so the clean pre-turn prefix must be forked rather than continued).
+	if common == 0 || common >= len(q.msgHashes) || (!s.forkOnly && common == len(s.msgHashes)) {
 		return 0, "", nil, false
 	}
 	for p := common; p > 0; p-- {
@@ -256,6 +265,7 @@ type persistedSessionRecord struct {
 	SeedDigest       string            `json:"seed_digest,omitempty"`
 	SeedVersion      int               `json:"seed_version,omitempty"`
 	LastTotalTokens  int               `json:"last_total_tokens,omitempty"`
+	ForkOnly         bool              `json:"fork_only,omitempty"`
 	UpdatedAt        int64             `json:"updated_at"`
 }
 
@@ -279,6 +289,7 @@ func encodeSessionRecord(s *acpSession) persistedSessionRecord {
 		SeedDigest:       s.seedDigest,
 		SeedVersion:      seedVer,
 		LastTotalTokens:  s.lastTotalTokens,
+		ForkOnly:         s.forkOnly,
 		UpdatedAt:        s.updatedAt,
 	}
 	for i, h := range s.msgHashes {
@@ -362,6 +373,7 @@ func decodeSessionRecord(rec persistedSessionRecord) (*acpSession, bool) {
 		seedFooter:       rec.SeedFooter,
 		seedDigest:       rec.SeedDigest,
 		lastTotalTokens:  rec.LastTotalTokens,
+		forkOnly:         rec.ForkOnly,
 		updatedAt:        rec.UpdatedAt,
 	}, true
 }
@@ -375,9 +387,11 @@ const (
 )
 
 // sessionLease is the sole handle by which an in-flight turn borrows or creates
-// an acpSession in acpSessionStore. Continue leases atomically remove their
-// entry from the store on claim so no second turn can concurrently mutate the
-// same upstream session; every lease settles at most once via Commit or Abort.
+// an acpSession in acpSessionStore. Continue leases mark their entry inUse in
+// memory (without deleting it from disk ahead of session/prompt) so no second
+// turn can concurrently mutate the same upstream session while crashes, cancels,
+// or 429s preserve prior forkable turns. Every lease settles at most once via
+// Commit, Abort, or Evict.
 type sessionLease struct {
 	store      *acpSessionStore
 	kind       leaseKind
@@ -388,20 +402,30 @@ type sessionLease struct {
 	settled    atomic.Bool
 }
 
+func (l *sessionLease) releaseInUse() {
+	if l.store == nil || l.kind != leaseContinue || l.session == nil {
+		return
+	}
+	l.store.releaseInUse(l.session.sessionID)
+}
+
 func (l *sessionLease) Commit(updated *acpSession) []string {
 	if l == nil || !l.settled.CompareAndSwap(false, true) {
 		return nil
 	}
+	l.releaseInUse()
 	if l.store != nil && updated != nil && updated.sessionID != "" {
+		updated.forkOnly = false
 		return l.store.upsert(updated)
 	}
 	return nil
 }
 
-// Abort finishes a lease without committing a new turn. If this was a continue
-// lease whose upstream session was never prompted (mutated == false), the
-// untouched original entry is restored to the store; when mutated == true, the
-// entry stays evicted so a partially mutated prefix can never be replayed.
+// Abort finishes a lease without committing a new turn. When mutated == false
+// (the upstream session was never prompted), the untouched original entry stays
+// available for continuation. When mutated == true and clean prior turnMsgIDs
+// exist, the entry is retained as forkOnly so retries and post-cancel follow-ups
+// can session/fork and keep upstream prompt cache; otherwise it is removed.
 func (l *sessionLease) Abort(mutated bool) {
 	if l == nil || !l.settled.CompareAndSwap(false, true) {
 		return
@@ -410,15 +434,31 @@ func (l *sessionLease) Abort(mutated bool) {
 		return
 	}
 	if !mutated {
-		l.store.upsert(l.session)
-	} else {
-		l.store.flush()
+		l.releaseInUse()
+		return
 	}
+	if len(l.session.turnMsgIDs) > 0 {
+		l.store.markForkOnly(l.session.sessionID)
+		return
+	}
+	l.store.releaseAndDelete(l.session.sessionID)
+}
+
+// Evict settles a continue or fork lease and unconditionally deletes its record
+// (used when upstream reports the session no longer exists).
+func (l *sessionLease) Evict() {
+	if l == nil || !l.settled.CompareAndSwap(false, true) {
+		return
+	}
+	if l.store == nil || l.session == nil {
+		return
+	}
+	l.store.releaseAndDelete(l.session.sessionID)
 }
 
 // acpSessionStore is the single owner of recent ACP session metadata in memory
-// and mirrors snapshots to an atomic JSON file off the hot mutex so worker
-// evictions, concurrent turns, and bridge restarts resume or fork cleanly.
+// and mirrors snapshots to an advisory-locked, merge-on-write atomic JSON file
+// off the hot mutex so concurrent or upgrading bridges never clobber sessions.
 type acpSessionStore struct {
 	mu      sync.Mutex
 	saveMu  sync.Mutex
@@ -426,6 +466,55 @@ type acpSessionStore struct {
 	loaded  bool
 	saveSeq uint64
 	entries []*acpSession
+	inUse   map[string]bool
+	deleted map[string]int64
+}
+
+func (st *acpSessionStore) releaseInUse(sessionID string) {
+	if sessionID == "" {
+		return
+	}
+	st.mu.Lock()
+	delete(st.inUse, sessionID)
+	st.mu.Unlock()
+}
+
+func (st *acpSessionStore) markForkOnly(sessionID string) {
+	if sessionID == "" {
+		return
+	}
+	st.mu.Lock()
+	delete(st.inUse, sessionID)
+	changed := false
+	for i, e := range st.entries {
+		if e.sessionID == sessionID {
+			if !e.forkOnly {
+				cp := e.clone()
+				cp.forkOnly = true
+				cp.updatedAt = max(cp.updatedAt, time.Now().Unix())
+				st.entries[i] = cp
+				changed = true
+			}
+			break
+		}
+	}
+	var (
+		path    string
+		seq     uint64
+		snap    []*acpSession
+		deleted map[string]int64
+	)
+	if changed {
+		path, seq, snap, deleted = st.snapshotLocked()
+	}
+	st.mu.Unlock()
+	if changed {
+		st.writeSnapshot(path, seq, snap, deleted)
+	}
+}
+
+func (st *acpSessionStore) releaseAndDelete(sessionID string) {
+	st.deleteEntry(sessionID, true)
 }
 
 func (st *acpSessionStore) setPath(path string) {
@@ -474,17 +563,67 @@ func (st *acpSessionStore) loadLocked() {
 	}
 }
 
-func (st *acpSessionStore) snapshotLocked() (string, uint64, []*acpSession) {
+func (st *acpSessionStore) snapshotLocked() (string, uint64, []*acpSession, map[string]int64) {
 	if st.path == "" {
-		return "", 0, nil
+		return "", 0, nil, nil
 	}
 	st.saveSeq++
 	// Entries in st.entries are immutable once inserted (upsert clones on write),
 	// so copying pointers under st.mu lets hex/JSON encoding run off the hot lock.
-	return st.path, st.saveSeq, slices.Clone(st.entries)
+	return st.path, st.saveSeq, slices.Clone(st.entries), maps.Clone(st.deleted)
 }
 
-func (st *acpSessionStore) writeSnapshot(path string, seq uint64, snap []*acpSession) {
+func mergeSessionRecords(snap []*acpSession, disk []persistedSessionRecord, deleted map[string]int64) []persistedSessionRecord {
+	type rankedRec struct {
+		rec   persistedSessionRecord
+		order int
+	}
+	byID := make(map[string]rankedRec, len(snap)+len(disk))
+	for i, e := range snap {
+		byID[e.sessionID] = rankedRec{rec: encodeSessionRecord(e), order: i}
+	}
+	nextOrder := len(snap)
+	for _, r := range disk {
+		if r.SessionID == "" {
+			continue
+		}
+		if delAt, wasDel := deleted[r.SessionID]; wasDel && r.UpdatedAt <= delAt {
+			continue
+		}
+		if _, ok := decodeSessionRecord(r); !ok {
+			continue
+		}
+		if cur, exists := byID[r.SessionID]; exists {
+			if r.UpdatedAt > cur.rec.UpdatedAt || (r.UpdatedAt == cur.rec.UpdatedAt && len(r.MsgHashes) > len(cur.rec.MsgHashes)) {
+				cur.rec = r
+				byID[r.SessionID] = cur
+			}
+			continue
+		}
+		byID[r.SessionID] = rankedRec{rec: r, order: nextOrder}
+		nextOrder++
+	}
+	merged := make([]rankedRec, 0, len(byID))
+	for _, v := range byID {
+		merged = append(merged, v)
+	}
+	slices.SortStableFunc(merged, func(a, b rankedRec) int {
+		if c := cmp.Compare(b.rec.UpdatedAt, a.rec.UpdatedAt); c != 0 {
+			return c
+		}
+		return cmp.Compare(a.order, b.order)
+	})
+	if len(merged) > acpMaxStoredSessions {
+		merged = merged[:acpMaxStoredSessions]
+	}
+	out := make([]persistedSessionRecord, len(merged))
+	for i, v := range merged {
+		out[i] = v.rec
+	}
+	return out
+}
+
+func (st *acpSessionStore) writeSnapshot(path string, seq uint64, snap []*acpSession, deleted map[string]int64) {
 	if path == "" {
 		return
 	}
@@ -496,10 +635,14 @@ func (st *acpSessionStore) writeSnapshot(path string, seq uint64, snap []*acpSes
 	if stale {
 		return
 	}
-	recs := make([]persistedSessionRecord, len(snap))
-	for i, e := range snap {
-		recs[i] = encodeSessionRecord(e)
+	if lockF, err := paths.TakeLive(path+".lock", syscall.LOCK_EX, nil, nil); err == nil {
+		defer lockF.Close()
 	}
+	var diskRecs []persistedSessionRecord
+	if raw, err := paths.ReadRegularFile(path); err == nil {
+		_ = json.Unmarshal(raw, &diskRecs)
+	}
+	recs := mergeSessionRecords(snap, diskRecs, deleted)
 	data, err := json.Marshal(recs)
 	if err != nil {
 		return
@@ -513,13 +656,6 @@ func (st *acpSessionStore) writeSnapshot(path string, seq uint64, snap []*acpSes
 	})
 }
 
-func (st *acpSessionStore) flush() {
-	st.mu.Lock()
-	path, seq, recs := st.snapshotLocked()
-	st.mu.Unlock()
-	st.writeSnapshot(path, seq, recs)
-}
-
 func (st *acpSessionStore) upsert(s *acpSession) []string {
 	if s == nil || s.sessionID == "" {
 		return nil
@@ -530,6 +666,7 @@ func (st *acpSessionStore) upsert(s *acpSession) []string {
 	}
 	st.mu.Lock()
 	st.loadLocked()
+	delete(st.deleted, cp.sessionID)
 	next := make([]*acpSession, 0, min(len(st.entries)+1, acpMaxStoredSessions))
 	next = append(next, cp)
 	var evicted []string
@@ -544,32 +681,44 @@ func (st *acpSessionStore) upsert(s *acpSession) []string {
 		next = append(next, e)
 	}
 	st.entries = next
-	path, seq, recs := st.snapshotLocked()
+	path, seq, recs, deleted := st.snapshotLocked()
 	st.mu.Unlock()
-	st.writeSnapshot(path, seq, recs)
+	st.writeSnapshot(path, seq, recs, deleted)
 	return evicted
 }
 
 func (st *acpSessionStore) delete(sessionID string) {
+	st.deleteEntry(sessionID, false)
+}
+
+func (st *acpSessionStore) deleteEntry(sessionID string, release bool) {
 	if sessionID == "" {
 		return
 	}
 	st.mu.Lock()
+	if release {
+		delete(st.inUse, sessionID)
+	}
 	st.loadLocked()
 	before := len(st.entries)
 	st.entries = slices.DeleteFunc(st.entries, func(e *acpSession) bool {
 		return e.sessionID == sessionID
 	})
+	if st.deleted == nil {
+		st.deleted = make(map[string]int64)
+	}
+	st.deleted[sessionID] = time.Now().Unix()
 	var (
-		path string
-		seq  uint64
-		snap []*acpSession
+		path    string
+		seq     uint64
+		snap    []*acpSession
+		deleted map[string]int64
 	)
 	if len(st.entries) != before {
-		path, seq, snap = st.snapshotLocked()
+		path, seq, snap, deleted = st.snapshotLocked()
 	}
 	st.mu.Unlock()
-	st.writeSnapshot(path, seq, snap)
+	st.writeSnapshot(path, seq, snap, deleted)
 }
 
 // bestEntry returns a clone of the stored session with the highest positive
@@ -649,6 +798,9 @@ func (st *acpSessionStore) claim(q sessionMatchQuery, canResume, canFork bool, i
 	bestLoaded := false
 	var bestAdded []toolDef
 	for i, e := range st.entries {
+		if st.inUse[e.sessionID] {
+			continue
+		}
 		loaded := isLoaded != nil && isLoaded(e.sessionID)
 		if !canResume && !loaded {
 			continue
@@ -667,10 +819,11 @@ func (st *acpSessionStore) claim(q sessionMatchQuery, canResume, canFork bool, i
 	}
 	if bestIdx >= 0 {
 		best := st.entries[bestIdx]
-		st.entries = slices.Delete(st.entries, bestIdx, bestIdx+1)
-		path, seq, recs := st.snapshotLocked()
+		if st.inUse == nil {
+			st.inUse = make(map[string]bool)
+		}
+		st.inUse[best.sessionID] = true
 		st.mu.Unlock()
-		st.writeSnapshot(path, seq, recs)
 		return &sessionLease{
 			store:      st,
 			kind:       leaseContinue,
@@ -753,7 +906,7 @@ func (st *acpSessionStore) estimateCalibrated(pt preparedTurn, msgs []message) (
 	added, _ := best.cfg.toolsCompatible(want, pt.tools, false)
 	est := best.lastTotalTokens
 	if len(pt.msgHashes) > len(best.msgHashes) || len(added) > 0 {
-		dp, dm := buildDeltaPrompt(msgs, len(best.msgHashes), pt.tag, added, pt.toolFooter)
+		dp, dm := buildDeltaPrompt(msgs, len(best.msgHashes), pt.tag, added, appendPromptBlock(pt.toolFooter, pt.toolChoiceNote))
 		if dp != "" || len(dm) > 0 {
 			est += estimateTokens(dp, dm)
 		}
