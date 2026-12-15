@@ -7,6 +7,12 @@
 
 ## Unreleased
 
+## v0.6.28 — 2026-12-15
+
+### Fixed
+
+- `cli`, `install`, `util`: keep `ccmorph` as the running process name in `tmux` (staying in-process in `runVerb` when `os.Executable()` matches `libexec/ccmorph-core`, and hard-linking `bin/ccmorph` to `libexec/ccmorph-core` in `install.sh`) while preserving `libexec/ccmorph-core` for existing services, hooks, and scripts (#1509).
+
 ## v0.6.27 — 2026-12-15
 
 ### Fixed
