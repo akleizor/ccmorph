@@ -495,7 +495,7 @@ func (e *Edge) decide(r *http.Request, u *url.URL, d *decision) error {
 	agents := e.AgentsDir()
 	if agent := r.Header.Get(AgentHeader); agent != "" && agents != "" {
 		if pick, ok := Bound(agents, agent); ok {
-			return e.route(r, u, d, pick.Word, " (agent)", pick.Model, pick.Strict)
+			return e.route(r, u, d, pick, " (agent)")
 		}
 		if session := r.Header.Get(SessionHeader); HasPending(agents, session) {
 			// Its prompt, in the body, may name a pick. A body the edge cannot
@@ -505,14 +505,14 @@ func (e *Edge) decide(r *http.Request, u *url.URL, d *decision) error {
 				return fmt.Errorf("a pick waits for this session and the request body cannot be read: %w", err)
 			}
 			if pick, ok := Claim(agents, session, agent, plain, time.Now()); ok {
-				return e.route(r, u, d, pick.Word, " (agent)", pick.Model, pick.Strict)
+				return e.route(r, u, d, pick, " (agent)")
 			}
 		}
 		if pick, ok := Bound(agents, agent); ok { // a parallel first request claimed it
-			return e.route(r, u, d, pick.Word, " (agent)", pick.Model, pick.Strict)
+			return e.route(r, u, d, pick, " (agent)")
 		}
 	}
-	return e.route(r, u, d, "", "", "", false)
+	return e.route(r, u, d, Pick{}, "")
 }
 
 // errUnread is a body that could not be read off the wire: the request ends.
@@ -547,13 +547,14 @@ func (e *Edge) plainBody(r *http.Request, d *decision, limit int64) ([]byte, err
 	return plain, nil
 }
 
-// route sends an inference request where its word says: the agent's pick when
-// given (word), else its session's own chain, else the switch chain every host
-// shares. When strict is true (an explicit caller pin), no backoff swap,
-// quota fallback, or missing-endpoint fallback to the base route is permitted.
-func (e *Edge) route(r *http.Request, u *url.URL, d *decision, word, via, model string, strict bool) error {
+// route sends an inference request where its pick says: the agent's pick when
+// given (pick.Word), else its session's own chain, else the switch chain every
+// host shares. When pick.Strict is true (an explicit caller pin), no backoff
+// swap, quota fallback, or missing-endpoint fallback to the base route is permitted.
+func (e *Edge) route(r *http.Request, u *url.URL, d *decision, pick Pick, via string) error {
 	es := d.edge
 	now := time.Now()
+	word, model, strict := pick.Word, pick.Model, pick.Strict
 	target := word
 	if target == "" {
 		// switchChain is the switch file's one owner, shared with the hook's
@@ -869,7 +870,7 @@ func (e *Edge) prepareFallback(orig *http.Request, d *decision, target, billedPr
 		return nil, fmt.Errorf("refusing fallback target %q", target)
 	}
 	d.body = nil // rewrite encodes the new body once (changed or original plain)
-	if err := e.route(orig, &url.URL{Path: es.origPath, RawQuery: es.origQuery}, d, target, " (quota fallback)", "", false); err != nil {
+	if err := e.route(orig, &url.URL{Path: es.origPath, RawQuery: es.origQuery}, d, Pick{Word: target}, " (quota fallback)"); err != nil {
 		return nil, err
 	}
 	d.dialed = ""

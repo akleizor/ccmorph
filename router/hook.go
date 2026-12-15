@@ -193,7 +193,7 @@ func PreToolUse(in io.Reader, w io.Writer) {
 	if json.NewDecoder(in).Decode(&ev) != nil || ev.ToolName != "Agent" && ev.ToolName != "Task" {
 		return
 	}
-	str := func(k string) string { s, _ := ev.ToolInput[k].(string); return s }
+	str := func(k string) string { return inputString(ev.ToolInput, k) }
 	if pin, found, err := parseAgentPin(str("prompt")); found {
 		if err != nil {
 			denyPreToolUse(w, err.Error())

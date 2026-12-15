@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/akleizor/ccmorph/agentproxy"
+	"github.com/akleizor/ccmorph/profile"
 	"github.com/akleizor/ccmorph/util/modelid"
 )
 
@@ -38,7 +39,12 @@ func (p agentPin) label() string {
 	return s
 }
 
-var validEfforts = []string{"low", "medium", "high", "xhigh", "max"}
+var errPinNoProfile = errors.New("ccmorph: @ccmorph directive requires a profile (usage: @ccmorph <profile>[/<model>] [effort=<level>])")
+
+func inputString(m map[string]any, k string) string {
+	s, _ := m[k].(string)
+	return s
+}
 
 // parseAgentPin parses a leading `@ccmorph` directive on the first line of
 // prompt. found is false when the prompt does not begin with `@ccmorph`.
@@ -53,7 +59,7 @@ func parseAgentPin(prompt string) (pin agentPin, found bool, err error) {
 	}
 	fields := strings.Fields(trimmed)[1:]
 	if len(fields) == 0 {
-		return agentPin{}, true, errors.New("ccmorph: @ccmorph directive requires a profile (usage: @ccmorph <profile>[/<model>] [effort=<level>])")
+		return agentPin{}, true, errPinNoProfile
 	}
 	for _, tok := range fields {
 		if k, v, isKV := strings.Cut(tok, "="); isKV {
@@ -98,10 +104,10 @@ func parseAgentPin(prompt string) (pin agentPin, found bool, err error) {
 		}
 	}
 	if pin.Profile == "" {
-		return agentPin{}, true, errors.New("ccmorph: @ccmorph directive requires a profile (usage: @ccmorph <profile>[/<model>] [effort=<level>])")
+		return agentPin{}, true, errPinNoProfile
 	}
-	if pin.Effort != "" && !slices.Contains(validEfforts, pin.Effort) {
-		return agentPin{}, true, fmt.Errorf("ccmorph: @ccmorph directive has invalid effort %q (valid: %s)", pin.Effort, strings.Join(validEfforts, ", "))
+	if pin.Effort != "" && !slices.Contains(profile.Efforts, pin.Effort) {
+		return agentPin{}, true, fmt.Errorf("ccmorph: @ccmorph directive has invalid effort %q (valid: %s)", pin.Effort, profile.EffortList())
 	}
 	clean := strings.TrimLeft(rest, "\r\n")
 	if !hasNL || strings.TrimSpace(clean) == "" {
@@ -121,21 +127,24 @@ func denyPreToolUse(w io.Writer, reason string) {
 	})
 }
 
+func denyPin(w io.Writer, pin agentPin, format string, args ...any) {
+	denyPreToolUse(w, fmt.Sprintf("ccmorph: cannot route explicit pin %s: "+format, append([]any{pin.label()}, args...)...))
+}
+
 // routeAgentPin applies an explicit `@ccmorph` pin to an Agent/Task call.
 // Explicit pins bypass automatic router config/restrictions (disabled router,
 // disabled_models, advisor_only, bandit) and NEVER silently fall back to
 // another profile or model: if the requested route cannot be served, the tool
 // call is denied with a clear reason.
 func routeAgentPin(w io.Writer, sessionID string, toolInput map[string]any, pin agentPin) {
-	str := func(k string) string { s, _ := toolInput[k].(string); return s }
 	if pin.Model == "" {
-		pin.Model = str("model")
+		pin.Model = inputString(toolInput, "model")
 	}
 	if pin.Effort == "" {
-		pin.Effort = str("effort")
+		pin.Effort = inputString(toolInput, "effort")
 	}
 	if _, err := readProfileConf(pin.Profile); err != nil {
-		denyPreToolUse(w, fmt.Sprintf("ccmorph: cannot route explicit pin %s: profile %q is not configured (%v)", pin.label(), pin.Profile, err))
+		denyPin(w, pin, "profile %q is not configured (%v)", pin.Profile, err)
 		return
 	}
 
@@ -174,7 +183,7 @@ func routeAgentPin(w io.Writer, sessionID string, toolInput map[string]any, pin 
 	}
 
 	session := sessionProfile(sessionID)
-	isFork := str("subagent_type") == "fork"
+	isFork := inputString(toolInput, "subagent_type") == "fork"
 
 	// Same-profile native path: only valid for non-fork subagents (Claude Code
 	// ignores `model` overrides on `fork`, so a forked subagent with an
@@ -198,11 +207,11 @@ func routeAgentPin(w io.Writer, sessionID string, toolInput map[string]any, pin 
 	if _, ok := edgePort(); ok {
 		word, ok := edgeWord(pin.Profile, deadline)
 		if !ok {
-			denyPreToolUse(w, fmt.Sprintf("ccmorph: cannot route explicit pin %s on this edge session: edge proxy cannot serve profile %q", pin.label(), pin.Profile))
+			denyPin(w, pin, "edge proxy cannot serve profile %q", pin.Profile)
 			return
 		}
 		if err := leavePickWith(sessionID, pin.Prompt, agentproxy.Pick{Word: word, Model: pin.Model, Strict: true}); err != nil {
-			denyPreToolUse(w, fmt.Sprintf("ccmorph: failed to stage edge pick for %s: %v", pin.label(), err))
+			denyPin(w, pin, "failed to stage edge pick (%v)", err)
 			return
 		}
 		allow("", " (through the edge)")
@@ -211,16 +220,16 @@ func routeAgentPin(w io.Writer, sessionID string, toolInput map[string]any, pin 
 
 	if dir := os.Getenv(agentproxy.DirEnv); dir != "" {
 		if !proxyServes(pin.Profile) {
-			denyPreToolUse(w, fmt.Sprintf("ccmorph: cannot route explicit pin %s: agent proxy cannot serve profile %q", pin.label(), pin.Profile))
+			denyPin(w, pin, "agent proxy cannot serve profile %q", pin.Profile)
 			return
 		}
 		if err := agentproxy.LeavePick(dir, sessionID, pin.Prompt, agentproxy.Pick{Word: pin.Profile, Model: pin.Model, Strict: true}); err != nil {
-			denyPreToolUse(w, fmt.Sprintf("ccmorph: failed to stage agent proxy pick for %s: %v", pin.label(), err))
+			denyPin(w, pin, "failed to stage agent proxy pick (%v)", err)
 			return
 		}
 		allow("", " (through the agent proxy)")
 		return
 	}
 
-	denyPreToolUse(w, fmt.Sprintf("ccmorph: cannot route explicit pin %s: no edge or agent proxy is active in this session (enable router or run in an edge session)", pin.label()))
+	denyPin(w, pin, "no edge or agent proxy is active in this session (enable router or run in an edge session)")
 }

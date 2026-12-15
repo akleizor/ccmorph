@@ -154,21 +154,40 @@ func messageTexts(raw json.RawMessage) []string {
 	return nil
 }
 
-// matchWrapped checks whether a boilerplate-wrapped fork message block s
-// contains a prompt of byte length pickLen whose SHA-256 equals stem.
-// Candidates are checked at natural prompt boundaries: the suffix of s, each
-// line start, and right after ": " (e.g. "Directive: <prompt>").
-func matchWrapped(s string, pickLen int, stem string) bool {
-	if pickLen <= 0 || len(s) <= pickLen {
+type wrappedCandidate struct {
+	text       string
+	boundaries []int // candidate prompt start offsets: 0, after '\n', after ": "
+}
+
+func newWrappedCandidate(raw string) wrappedCandidate {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return wrappedCandidate{}
+	}
+	b := []int{0}
+	for i := 1; i < len(s); i++ {
+		if s[i-1] == '\n' || (i >= 2 && s[i-2] == ':' && s[i-1] == ' ') {
+			b = append(b, i)
+		}
+	}
+	return wrappedCandidate{text: s, boundaries: b}
+}
+
+// matches reports whether c contains a prompt of byte length pickLen whose
+// SHA-256 equals stem at either the suffix or a precomputed prompt boundary.
+func (c wrappedCandidate) matches(pickLen int, stem string) bool {
+	if pickLen <= 0 || len(c.text) <= pickLen {
 		return false
 	}
-	if PromptKey(s[len(s)-pickLen:]) == stem {
+	limit := len(c.text) - pickLen
+	if PromptKey(c.text[limit:]) == stem {
 		return true
 	}
-	limit := len(s) - pickLen
-	for i := 0; i < limit; i++ {
-		boundary := i == 0 || s[i-1] == '\n' || (i >= 2 && s[i-2] == ':' && s[i-1] == ' ')
-		if boundary && PromptKey(s[i:i+pickLen]) == stem {
+	for _, i := range c.boundaries {
+		if i >= limit {
+			break
+		}
+		if PromptKey(c.text[i:i+pickLen]) == stem {
 			return true
 		}
 	}
@@ -213,10 +232,16 @@ func Claim(dir, session, agent string, body []byte, now time.Time) (Pick, bool) 
 		}
 	}
 	// A fork subagent may wrap the caller's prompt in boilerplate inside a
-	// single text block of the last message. Only scan pending picks here.
+	// single text block of the last message. Only scan strict pending picks here.
 	if len(lastTexts) > 0 {
 		entries, err := os.ReadDir(folder)
-		if err == nil {
+		if err == nil && len(entries) > 0 {
+			var cands []wrappedCandidate
+			for _, t := range lastTexts {
+				if c := newWrappedCandidate(t); c.text != "" {
+					cands = append(cands, c)
+				}
+			}
 			for _, e := range entries {
 				name := e.Name()
 				if e.IsDir() || !strings.HasSuffix(name, ".json") {
@@ -224,14 +249,14 @@ func Claim(dir, session, agent string, body []byte, now time.Time) (Pick, bool) 
 				}
 				path := filepath.Join(folder, name)
 				rec, ok := readPickRecord(path)
-				if !ok || rec.Len <= 0 {
+				if !ok || !rec.Strict || rec.Len <= 0 {
 					continue
 				}
 				stem := strings.TrimSuffix(name, ".json")
-				for _, t := range lastTexts {
-					if matchWrapped(strings.TrimSpace(t), rec.Len, stem) {
+				for _, c := range cands {
+					if c.matches(rec.Len, stem) {
 						if os.Rename(path, bound) == nil {
-							return readPick(bound)
+							return rec.Pick, true
 						}
 						break
 					}
