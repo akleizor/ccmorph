@@ -611,7 +611,7 @@ unserved `claude-*` id goes to a served model of the same family at the same
 version or newer — never an older one, and through unchanged when none exists —
 replies carry that Anthropic id, and hex-wrapped gateway errors are unwrapped so
 Code's own recovery can run. A gateway silent for `env.CCMORPH_STALL_TIMEOUT`
-seconds (default 300), before its reply or mid-stream, ends the turn with an error
+seconds (default 1800), before its reply or mid-stream, ends the turn with an error
 Claude Code can retry instead of a reply that never comes; launch waits up to
 `env.CCMORPH_ADAPTER_START_TIMEOUT` seconds (default 600) for the translator to
 become ready. Both take a whole or fractional number of seconds from 0.000000001 to

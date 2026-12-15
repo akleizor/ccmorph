@@ -11,7 +11,7 @@ import (
 )
 
 func startPaidForwarder(base, proxy, key string, env map[string]string, budget *util.TicketBudget) (string, error) {
-	stall, err := util.EnvSeconds(shimGetenv(env), "CCMORPH_STALL_TIMEOUT", 300)
+	stall, err := util.EnvSeconds(shimGetenv(env), "CCMORPH_STALL_TIMEOUT", shim.DefaultStallSeconds)
 	if err != nil {
 		return "", err
 	}
