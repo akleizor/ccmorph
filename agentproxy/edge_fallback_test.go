@@ -569,3 +569,34 @@ func TestEdgePerModelQuotaCooldownIsolatesModelsOnSameProfile(t *testing.T) {
 	}
 	rig.quiet(t, rig.route, "route untouched after sonnet recovers")
 }
+
+func TestStrictEdgePick429DoesNotFallBackToRoute(t *testing.T) {
+	var agyHits atomic.Int32
+	agySrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		agyHits.Add(1)
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusTooManyRequests)
+		w.Write([]byte(`{"type":"error","error":{"type":"rate_limit_error","message":"quota"}}`))
+	}))
+	t.Cleanup(agySrv.Close)
+
+	rig := newEdgeRig(t, func(e *Edge, _ *edgeRig) {
+		e.mu.Lock()
+		e.handoff["agy"] = endpoint{upstream: agySrv.URL, key: "agy-key"}
+		e.mu.Unlock()
+	})
+	rig.word(t, "route")
+
+	if err := LeavePick(rig.e.AgentsDir(), "s1", "Explicit carbon check", Pick{Word: "agy", Model: "gemini-4-carbon", Strict: true}); err != nil {
+		t.Fatal(err)
+	}
+	code, _ := rig.post(t, "/v1/messages", "s1", "strict-429-1", "claude-opus-5-5", "Explicit carbon check")
+	if code != http.StatusTooManyRequests {
+		t.Fatalf("strict pick 429: got %d, want 429", code)
+	}
+	if agyHits.Load() != 1 {
+		t.Fatalf("expected 1 hit on agy, got %d", agyHits.Load())
+	}
+	rig.quiet(t, rig.route, "strict pick 429 must never fall back to base route")
+	rig.quiet(t, rig.first, "strict pick 429 must never fall back to account")
+}

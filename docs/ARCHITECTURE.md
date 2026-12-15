@@ -2134,9 +2134,16 @@ The plugin gives a session Claude Code's native Agent hooks (`ccmorph router hoo
 pre|post|stop`) and routing skill — no MCP server is auto-loaded into Claude Code
 sessions. Same-profile picks fill the call's native model alias and effort;
 cross-profile picks route transparently through the agent proxy or RC edge while
-keeping native Agent subagents. The hooks never deny a call: an unroutable pick,
-no pick, or a delegated worker's own Agent call runs as written. An Agent call
-with an explicit model, or a fork, is never touched (promise 2).
+keeping native Agent subagents. Unpinned auto-routing never denies a call: an
+unroutable pick, no pick, or a delegated worker's own Agent call runs as written.
+An Agent call with an explicit model, or a fork, is never auto-routed (promise 2).
+A caller can still explicitly pin `(profile, model, effort)` on any native Agent
+call (including `fork`) with a leading `@ccmorph <profile>[/<model>] [effort=<level>]`
+line in `prompt` (`router/pin.go`): `PreToolUse` strips that line from `updatedInput`,
+bypasses auto-router restrictions, stages a `Strict: true` pick when routed through
+edge or `agentproxy` (matching both `messages[0]` and a forked subagent's last
+message in `agentproxy.Claim`), and denies loudly rather than silently falling back
+if the requested target cannot be served.
 
 For standalone CLI delegation outside Claude Code, `ccmorph router dispatch`
 runs a brief through `ccmorph run <profile> --model <id> -- --effort <e>

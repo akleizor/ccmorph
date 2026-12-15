@@ -5,6 +5,7 @@ import (
 	"crypto/tls"
 	"crypto/x509"
 	"encoding/json"
+	"errors"
 	"io"
 	"net"
 	"net/http"
@@ -477,5 +478,49 @@ func TestACompressedAgentTurnInASessionIsClaimedAndStaysCompressed(t *testing.T)
 	body, _, err := decodeBody(g.body, h, 1<<20)
 	if g.enc != "gzip" || err != nil || !strings.Contains(string(body), `"model":"picked-model"`) {
 		t.Fatalf("the gzipped first turn was not claimed and sent on gzipped: enc=%q err=%v %.200s", g.enc, err, body)
+	}
+}
+
+func TestStrictPickFailsClosedInsteadOfFallingBackToOrigin(t *testing.T) {
+	ca, err := LoadCA(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	originHit := false
+	originSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		originHit = true
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer originSrv.Close()
+	originURL, _ := url.Parse(originSrv.URL)
+
+	dir := filepath.Join(t.TempDir(), "agents")
+	p, err := Start(ca, Options{
+		Dir: dir, Origin: originURL, Logf: t.Logf,
+		Resolve: func(Pick) (Target, error) { return Target{}, errors.New("profile unavailable") },
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer p.Close()
+
+	const prompt = "Strict review task"
+	if err := LeavePick(dir, "s1", prompt, Pick{Word: "gw", Model: "gemini-4-carbon", Strict: true}); err != nil {
+		t.Fatal(err)
+	}
+	plain := `{"model":"claude-opus-5-5","messages":[{"role":"user","content":"` + prompt + `"}]}`
+	req, _ := http.NewRequest("POST", "http://127.0.0.1:"+itoa(p.Port())+"/v1/messages", strings.NewReader(plain))
+	req.Header.Set(AgentHeader, "strict-1")
+	req.Header.Set(SessionHeader, "s1")
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusBadGateway {
+		t.Fatalf("strict pick with unresolvable target answered %d, want 502", resp.StatusCode)
+	}
+	if originHit {
+		t.Fatal("strict pick silently fell back to the session's origin upstream")
 	}
 }

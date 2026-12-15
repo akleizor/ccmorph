@@ -899,6 +899,26 @@ whose `model` is left unset across your configured profiles — keeping subagent
 native inside Claude Code and leaving explicit `--model` or pinned agent calls
 untouched.
 
+### Explicit per-call pinning on native `Agent`
+
+When a Claude Code session needs a specific `(profile, model, effort)` for one
+native `Agent` call — including non-alias gateway models or `subagent_type: "fork"`
+— put a `@ccmorph` directive on the first line of `prompt`:
+
+```
+@ccmorph <profile>[/<model>] [effort=<level>]
+
+<task prompt>
+```
+
+Key=value forms (`@ccmorph profile=... model=... effort=...`) are also accepted,
+and `effort` may be passed via Claude Code's native `Agent` `effort` parameter.
+`PreToolUse` strips the directive line before the subagent sees the prompt, routes
+the subagent through the session's native alias, RC edge, or launcher agent proxy,
+and fails closed (`deny` / 502) if the requested profile cannot be served — an
+explicit pin never silently falls back to another profile or model, and works even
+when automatic routing is turned off.
+
 ### Prerequisites
 
 Add at least two profiles first (for example, a Claude subscription plus a free

@@ -43,10 +43,18 @@ const (
 )
 
 // Pick is where one subagent's requests go: a switch word (a profile name for
-// this proxy) and the model to serve, "" to keep the request's own.
+// this proxy), the model to serve ("" to keep the request's own), and whether
+// the pick is an explicit caller pin that must never silently fall back to
+// another profile or model.
 type Pick struct {
-	Word  string `json:"word"`
-	Model string `json:"model,omitempty"`
+	Word   string `json:"word"`
+	Model  string `json:"model,omitempty"`
+	Strict bool   `json:"strict,omitempty"`
+}
+
+type pickRecord struct {
+	Pick
+	Len int `json:"len,omitempty"`
 }
 
 // PromptKey names a pending pick: sha256 of the stripped prompt.
@@ -75,25 +83,36 @@ func LeavePick(dir, session, prompt string, p Pick) error {
 	if err := os.MkdirAll(folder, 0o700); err != nil {
 		return err
 	}
-	b, _ := json.Marshal(map[string]string{"word": p.Word, "model": p.Model})
+	var b []byte
+	if p.Strict {
+		b, _ = json.Marshal(pickRecord{
+			Pick: p,
+			Len:  len(strings.TrimSpace(prompt)),
+		})
+	} else {
+		b, _ = json.Marshal(map[string]string{"word": p.Word, "model": p.Model})
+	}
 	return paths.AtomicWrite(paths.WriteIn{Path: filepath.Join(folder, PromptKey(prompt)+".json"), Temp: ".pick.*.tmp", Data: b, NoChmod: true})
 }
 
-func readPick(path string) (Pick, bool) {
+func readPickRecord(path string) (pickRecord, bool) {
 	b, err := os.ReadFile(path)
 	if err != nil {
+		return pickRecord{}, false
+	}
+	var rec pickRecord
+	if json.Unmarshal(b, &rec) != nil || !switchWord.MatchString(rec.Word) {
+		return pickRecord{}, false
+	}
+	return rec, true
+}
+
+func readPick(path string) (Pick, bool) {
+	rec, ok := readPickRecord(path)
+	if !ok {
 		return Pick{}, false
 	}
-	var raw map[string]any
-	if json.Unmarshal(b, &raw) != nil {
-		return Pick{}, false
-	}
-	word, _ := raw["word"].(string)
-	if !switchWord.MatchString(word) {
-		return Pick{}, false
-	}
-	model, _ := raw["model"].(string)
-	return Pick{Word: word, Model: model}, true
+	return rec.Pick, true
 }
 
 // Bound is the pick bound to agent.
@@ -115,11 +134,54 @@ func HasPending(dir, session string) bool {
 	return len(names) > 0
 }
 
+func messageTexts(raw json.RawMessage) []string {
+	var s string
+	if json.Unmarshal(raw, &s) == nil {
+		return []string{s}
+	}
+	var blocks []struct {
+		Text *string `json:"text"`
+	}
+	if json.Unmarshal(raw, &blocks) == nil {
+		var texts []string
+		for _, b := range blocks {
+			if b.Text != nil {
+				texts = append(texts, *b.Text)
+			}
+		}
+		return texts
+	}
+	return nil
+}
+
+// matchWrapped checks whether a boilerplate-wrapped fork message block s
+// contains a prompt of byte length pickLen whose SHA-256 equals stem.
+// Candidates are checked at natural prompt boundaries: the suffix of s, each
+// line start, and right after ": " (e.g. "Directive: <prompt>").
+func matchWrapped(s string, pickLen int, stem string) bool {
+	if pickLen <= 0 || len(s) <= pickLen {
+		return false
+	}
+	if PromptKey(s[len(s)-pickLen:]) == stem {
+		return true
+	}
+	limit := len(s) - pickLen
+	for i := 0; i < limit; i++ {
+		boundary := i == 0 || s[i-1] == '\n' || (i >= 2 && s[i-2] == ':' && s[i-1] == ' ')
+		if boundary && PromptKey(s[i:i+pickLen]) == stem {
+			return true
+		}
+	}
+	return false
+}
+
 // Claim binds agent to the pick its prompt names in ITS session's folder, read
-// from the first message of the request body. A rename takes the pick, so one
-// pick binds one agent. Same-session fan-out with one prompt: the first agent
-// takes the pick and the others find none, running on the session's own route --
-// under-routing, never a foreign pick. Stale picks and bindings are swept here.
+// from the first message of a fresh subagent or the last message of a forked
+// subagent (whose earlier messages carry the parent's history). A rename takes
+// the pick, so one pick binds one agent. Same-session fan-out with one prompt:
+// the first agent takes the pick and the others find none, running on the
+// session's own route -- under-routing, never a foreign pick. Stale picks and
+// bindings are swept here.
 func Claim(dir, session, agent string, body []byte, now time.Time) (Pick, bool) {
 	folder, ok := pendingDir(dir, session)
 	if !ok || !agentID.MatchString(agent) {
@@ -135,20 +197,12 @@ func Claim(dir, session, agent string, body []byte, now time.Time) (Pick, bool) 
 	if json.Unmarshal(body, &payload) != nil || len(payload.Messages) == 0 {
 		return Pick{}, false
 	}
-	var texts []string
-	var s string
-	var blocks []struct {
-		Text *string `json:"text"`
+	var texts, lastTexts []string
+	if len(payload.Messages) > 1 {
+		lastTexts = messageTexts(payload.Messages[len(payload.Messages)-1].Content)
+		texts = append(texts, lastTexts...)
 	}
-	if json.Unmarshal(payload.Messages[0].Content, &s) == nil {
-		texts = []string{s}
-	} else if json.Unmarshal(payload.Messages[0].Content, &blocks) == nil {
-		for _, b := range blocks {
-			if b.Text != nil {
-				texts = append(texts, *b.Text)
-			}
-		}
-	}
+	texts = append(texts, messageTexts(payload.Messages[0].Content)...)
 	bound := filepath.Join(dir, agent+".json")
 	for _, t := range texts {
 		if strings.TrimSpace(t) == "" {
@@ -156,6 +210,33 @@ func Claim(dir, session, agent string, body []byte, now time.Time) (Pick, bool) 
 		}
 		if os.Rename(filepath.Join(folder, PromptKey(t)+".json"), bound) == nil {
 			return readPick(bound)
+		}
+	}
+	// A fork subagent may wrap the caller's prompt in boilerplate inside a
+	// single text block of the last message. Only scan pending picks here.
+	if len(lastTexts) > 0 {
+		entries, err := os.ReadDir(folder)
+		if err == nil {
+			for _, e := range entries {
+				name := e.Name()
+				if e.IsDir() || !strings.HasSuffix(name, ".json") {
+					continue
+				}
+				path := filepath.Join(folder, name)
+				rec, ok := readPickRecord(path)
+				if !ok || rec.Len <= 0 {
+					continue
+				}
+				stem := strings.TrimSuffix(name, ".json")
+				for _, t := range lastTexts {
+					if matchWrapped(strings.TrimSpace(t), rec.Len, stem) {
+						if os.Rename(path, bound) == nil {
+							return readPick(bound)
+						}
+						break
+					}
+				}
+			}
 		}
 	}
 	return Pick{}, false

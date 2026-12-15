@@ -495,7 +495,7 @@ func (e *Edge) decide(r *http.Request, u *url.URL, d *decision) error {
 	agents := e.AgentsDir()
 	if agent := r.Header.Get(AgentHeader); agent != "" && agents != "" {
 		if pick, ok := Bound(agents, agent); ok {
-			return e.route(r, u, d, pick.Word, " (agent)", pick.Model)
+			return e.route(r, u, d, pick.Word, " (agent)", pick.Model, pick.Strict)
 		}
 		if session := r.Header.Get(SessionHeader); HasPending(agents, session) {
 			// Its prompt, in the body, may name a pick. A body the edge cannot
@@ -505,14 +505,14 @@ func (e *Edge) decide(r *http.Request, u *url.URL, d *decision) error {
 				return fmt.Errorf("a pick waits for this session and the request body cannot be read: %w", err)
 			}
 			if pick, ok := Claim(agents, session, agent, plain, time.Now()); ok {
-				return e.route(r, u, d, pick.Word, " (agent)", pick.Model)
+				return e.route(r, u, d, pick.Word, " (agent)", pick.Model, pick.Strict)
 			}
 		}
 		if pick, ok := Bound(agents, agent); ok { // a parallel first request claimed it
-			return e.route(r, u, d, pick.Word, " (agent)", pick.Model)
+			return e.route(r, u, d, pick.Word, " (agent)", pick.Model, pick.Strict)
 		}
 	}
-	return e.route(r, u, d, "", "", "")
+	return e.route(r, u, d, "", "", "", false)
 }
 
 // errUnread is a body that could not be read off the wire: the request ends.
@@ -549,8 +549,9 @@ func (e *Edge) plainBody(r *http.Request, d *decision, limit int64) ([]byte, err
 
 // route sends an inference request where its word says: the agent's pick when
 // given (word), else its session's own chain, else the switch chain every host
-// shares.
-func (e *Edge) route(r *http.Request, u *url.URL, d *decision, word, via, model string) error {
+// shares. When strict is true (an explicit caller pin), no backoff swap,
+// quota fallback, or missing-endpoint fallback to the base route is permitted.
+func (e *Edge) route(r *http.Request, u *url.URL, d *decision, word, via, model string, strict bool) error {
 	es := d.edge
 	now := time.Now()
 	target := word
@@ -561,14 +562,14 @@ func (e *Edge) route(r *http.Request, u *url.URL, d *decision, word, via, model 
 		es.chain, via = switchChain(e.Inference, r.Header.Get(SessionHeader))
 		target = es.chain[0]
 	} else if len(es.chain) == 0 {
-		if word == "route" || word == "account" {
+		if strict || word == "route" || word == "account" {
 			es.chain = []string{word}
 		} else {
 			es.chain = []string{word, "route"}
 		}
 	}
 	reqModel := ""
-	if e.hasAnyBackoff() {
+	if !strict && e.hasAnyBackoff() {
 		reqModel = e.requestModel(r, d)
 		if tm := e.targetModelFor(target, reqModel, model); e.isBackedOff(target, tm, now) {
 			if next, ok := e.nextFallback(es.chain, target, nil, reqModel, now); ok {
@@ -610,6 +611,9 @@ func (e *Edge) route(r *http.Request, u *url.URL, d *decision, word, via, model 
 					session = r.Header.Get(SessionHeader)
 				}
 				e.logf("%s", lostEndpointNote(target, e.bridge(), e.Parent, session, e.ParentStarted))
+			}
+			if strict {
+				return fmt.Errorf("explicit pick %q cannot be served: endpoint is not held by this edge", target)
 			}
 			// The pick named an endpoint this proxy does not hold: try the next
 			// held, non-backed-off fallback in the chain (or base route), without
@@ -865,7 +869,7 @@ func (e *Edge) prepareFallback(orig *http.Request, d *decision, target, billedPr
 		return nil, fmt.Errorf("refusing fallback target %q", target)
 	}
 	d.body = nil // rewrite encodes the new body once (changed or original plain)
-	if err := e.route(orig, &url.URL{Path: es.origPath, RawQuery: es.origQuery}, d, target, " (quota fallback)", ""); err != nil {
+	if err := e.route(orig, &url.URL{Path: es.origPath, RawQuery: es.origQuery}, d, target, " (quota fallback)", "", false); err != nil {
 		return nil, err
 	}
 	d.dialed = ""

@@ -124,7 +124,7 @@ func frontmatterModel(doc string) string {
 // default, which is what a Remote Control edge serves when it passes the
 // aliases through as real Claude ids.
 func aliasFor(profile, model string) string {
-	for _, a := range []string{"haiku", "sonnet", "opus"} {
+	for _, a := range modelid.TierWords {
 		v := os.Getenv(modelid.TierEnvKey(a))
 		if v == "" {
 			v = profileTier(profile, a)
@@ -178,10 +178,10 @@ func profileTier(name, tier string) string {
 // the 20 s hooks.json timeout. A variable so a test can shorten it.
 var hookBudget = 16 * time.Second
 
-// PreToolUse routes an Agent call: a pick the session runs natively gets its
-// alias and effort filled in; when the pick is not one, the router picks again
-// among the session's native aliases, and only then, or with no pick, is the
-// call left as written. The hook never denies a call. An explicit model or a fork stays the caller's.
+// PreToolUse routes an Agent call: an explicit `@ccmorph` directive on the
+// first line of the prompt pins (profile, model, effort) strictly and never
+// falls back silently; otherwise a pick the session runs natively gets its
+// alias and effort filled in, and unpinned auto-routing never denies a call.
 func PreToolUse(in io.Reader, w io.Writer) {
 	var ev struct {
 		SessionID      string         `json:"session_id"`
@@ -193,10 +193,18 @@ func PreToolUse(in io.Reader, w io.Writer) {
 	if json.NewDecoder(in).Decode(&ev) != nil || ev.ToolName != "Agent" && ev.ToolName != "Task" {
 		return
 	}
+	str := func(k string) string { s, _ := ev.ToolInput[k].(string); return s }
+	if pin, found, err := parseAgentPin(str("prompt")); found {
+		if err != nil {
+			denyPreToolUse(w, err.Error())
+			return
+		}
+		routeAgentPin(w, ev.SessionID, ev.ToolInput, pin)
+		return
+	}
 	if os.Getenv(WorkerEnv) == "1" { // a worker's own subagents run as it asked
 		return
 	}
-	str := func(k string) string { s, _ := ev.ToolInput[k].(string); return s }
 	unrouted := func(reason string) {
 		outcomeAppend(Row{"ts": nowSec(), "event": "unrouted", "reason": reason, "tool_use_id": ev.ToolUseID})
 	}

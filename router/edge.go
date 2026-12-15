@@ -78,7 +78,11 @@ func edgeAgents() string { return filepath.Join(rcBridge(), "agents") }
 // leavePick leaves the pick for the agent whose prompt this is, in its session's
 // folder, where the proxy claims it on that agent's first request.
 func leavePick(session, prompt, word, model string) error {
-	return agentproxy.LeavePick(edgeAgents(), session, prompt, agentproxy.Pick{Word: word, Model: model})
+	return leavePickWith(session, prompt, agentproxy.Pick{Word: word, Model: model})
+}
+
+func leavePickWith(session, prompt string, pick agentproxy.Pick) error {
+	return agentproxy.LeavePick(edgeAgents(), session, prompt, pick)
 }
 
 // proxyServes is whether the launcher's agent proxy can carry profile's sign-in:
