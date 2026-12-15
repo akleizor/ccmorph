@@ -7,6 +7,16 @@
 
 ## Unreleased
 
+## v0.6.24 — 2026-12-15
+
+### Fixed
+
+- `shim`, `adapter`: raise default `CCMORPH_STALL_TIMEOUT` from `300` s to `1800` s via shared `shim.DefaultStallSeconds` so high-effort reasoning models thinking silently before streaming are not cut off mid-turn, while capping TCP dial and TLS handshake timeouts at `min(stall, 30 s)` so unreachable hosts still fail fast (#1499).
+
+### Changed
+
+- `router`: remove the `--timeout` CLI flag from `ccmorph router dispatch` (exits 2 as an unknown option) so agents cannot pass arbitrary wall-clock cutoffs on dispatches; dispatches stay unbounded by default and outer schedulers may supply `CCMORPH_DEADLINE` (unix epoch seconds) or `router.json`'s `timeout` (#1499).
+
 ## v0.6.23 — 2026-12-15
 
 ### Fixed
