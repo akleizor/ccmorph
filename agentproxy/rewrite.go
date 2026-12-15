@@ -1,6 +1,7 @@
 package agentproxy
 
 import (
+	"fmt"
 	"github.com/akleizor/ccmorph/ordjson"
 	"github.com/akleizor/ccmorph/util/modelid"
 	"net/http"
@@ -15,8 +16,13 @@ type Target struct {
 	// Key is an API key, sent as x-api-key and as a bearer token (a gateway
 	// may read either). OAuth is a Claude subscription token instead.
 	Key, OAuth string
-	// Tiers is the profile's {alias: model}, for a pick that names an alias.
+	// Tiers is the profile's {alias: model}, for a pick that names an alias or
+	// leaves the model empty.
 	Tiers map[string]string
+	// DefaultModel is the profile's configured default model (model= or
+	// env.ANTHROPIC_MODEL), used on a non-first-party profile-only pin when no
+	// tier entry matches the request's model.
+	DefaultModel string
 }
 
 // FirstParty is whether the target is Anthropic's own API, which takes the
@@ -63,6 +69,9 @@ func (t Target) setAuth(h http.Header) {
 // of that family, else the alias as named.
 func servedModel(pick string, asked string, tiers map[string]string) string {
 	if pick == "" {
+		if m := pinnedModel(asked, tiers); m != "" {
+			return m
+		}
 		return asked
 	}
 	if modelid.IsTier(pick) {
@@ -87,21 +96,41 @@ const billingHeader = "x-anthropic-billing-header:"
 // is not first party, drops what only first party accepts. It returns the body
 // unchanged when nothing changed or it is not a JSON object.
 func rewriteBody(body []byte, pick string, t Target) []byte {
+	out, _ := rewriteBodyForPick(body, Pick{Model: pick}, t, false)
+	return out
+}
+
+// rewriteBodyForPick is rewriteBody with fork history portability and strict
+// bare-tier refusal. When a fork subagent (pick.ForkPrefix > 0) crosses
+// profiles or models, inherited parent thinking/redacted_thinking blocks in
+// messages[:pick.ForkPrefix] are stripped on every turn while the fork's own
+// assistant turns at messages[pick.ForkPrefix:] stay untouched.
+func rewriteBodyForPick(body []byte, pick Pick, t Target, sameProfile bool) ([]byte, error) {
 	v, err := ordjson.Parse(body)
 	p, ok := v.(*ordjson.Obj)
 	if err != nil || !ok {
-		return body
+		return body, nil
 	}
 	changed := normalizeWindowMarker(p)
 	asked, _ := str(p, "model")
-	if m := servedModel(pick, asked, t.Tiers); m != "" && m != asked {
+	m := servedModel(pick.Model, asked, t.Tiers)
+	if pick.Model == "" && m == asked && t.DefaultModel != "" && !t.FirstParty() && pinnedModel(asked, t.Tiers) == "" {
+		m = modelid.TrimWindowMarker(t.DefaultModel)
+	}
+	if pick.Strict && pick.Model != "" && modelid.IsTier(m) {
+		return nil, fmt.Errorf("agent proxy: explicit pick %s/%s has no concrete model configured for tier %q; pass a full model ID", pick.Word, pick.Model, m)
+	}
+	if m != "" && m != asked {
 		p.Set("model", m)
 		changed = true
+	}
+	if pick.ForkPrefix > 0 && (!sameProfile || (m != "" && m != asked)) {
+		changed = stripThinkingPrefix(p, pick.ForkPrefix, true) || changed
 	}
 	if !t.FirstParty() {
 		changed = makePortable(p, true) || changed
 	}
-	return reencode(body, p, changed)
+	return reencode(body, p, changed), nil
 }
 
 // normalizeWindowMarker drops ccmorph's trailing context-window marker from
@@ -186,8 +215,15 @@ func makePortable(p *ordjson.Obj, serverTools bool) bool {
 // when a message actually drops a block. An emptied message keeps a text
 // placeholder because neither API accepts an empty turn.
 func filterMessageBlocks(p *ordjson.Obj, assistantOnly bool, drop func(*ordjson.Obj) bool) bool {
+	return filterMessageBlocksPrefix(p, -1, assistantOnly, drop)
+}
+
+func filterMessageBlocksPrefix(p *ordjson.Obj, limit int, assistantOnly bool, drop func(*ordjson.Obj) bool) bool {
 	changed := false
-	for _, m := range list(p, "messages") {
+	for idx, m := range list(p, "messages") {
+		if limit >= 0 && idx >= limit {
+			break
+		}
 		msg, ok := m.(*ordjson.Obj)
 		if !ok {
 			continue

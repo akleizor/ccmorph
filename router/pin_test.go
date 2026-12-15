@@ -154,8 +154,24 @@ func TestPreToolUseExplicitPinThroughEdgeAndFork(t *testing.T) {
 	agents := filepath.Join(root, "profiles", ".rc-bridge", "agents")
 	forkBody := []byte(`{"model":"claude-opus-5-5","messages":[{"role":"user","content":"earlier"},{"role":"assistant","content":"ok"},{"role":"user","content":"STOP.\nDirective: Review our diff"}]}`)
 	pick, ok := agentproxy.Claim(agents, "s1", "fork-agent-1", forkBody, time.Now())
-	if !ok || pick != (agentproxy.Pick{Word: "route", Model: "gemini-4-carbon", Strict: true}) {
+	if !ok || pick != (agentproxy.Pick{Word: "route", Model: "gemini-4-carbon", Strict: true, ForkPrefix: 3}) {
 		t.Fatalf("claimed pick = %+v ok=%v", pick, ok)
+	}
+
+	// 1b. Same-profile non-fork pin on edge MUST also stage Strict: true via edge
+	// (never take the local shortcut that bypasses Strict and reads stale host env).
+	t.Setenv(modelid.TierEnvKey("sonnet"), "claude-sonnet-5-5")
+	evSame := `{"session_id":"s1","tool_name":"Agent","tool_use_id":"tu1b","tool_input":{"prompt":"@ccmorph gate/claude-sonnet-5-5\n\nSame profile strict check","description":"review"}}`
+	out.Reset()
+	PreToolUse(strings.NewReader(evSame), &out)
+	hsoSame := decodeHookOutput(t, out.String())
+	if hsoSame["permissionDecision"] == "deny" {
+		t.Fatalf("unexpected deny on same-profile edge pin: %v", hsoSame)
+	}
+	sameBody := []byte(`{"model":"claude-opus-5-5","messages":[{"role":"user","content":"Same profile strict check"}]}`)
+	samePick, ok := agentproxy.Claim(agents, "s1", "same-agent-1", sameBody, time.Now())
+	if !ok || samePick != (agentproxy.Pick{Word: "route", Model: "claude-sonnet-5-5", Strict: true}) {
+		t.Fatalf("same-profile edge pin must stage strict pick, got %+v ok=%v", samePick, ok)
 	}
 
 	// 2. Foreign profile on edge whose rcHold fails: MUST deny loudly, NEVER fall back.
@@ -246,5 +262,59 @@ func TestPreToolUseExplicitPinDeniesWhenAgentProxyCannotServeProfile(t *testing.
 	hso := decodeHookOutput(t, out.String())
 	if hso["permissionDecision"] != "deny" {
 		t.Fatalf("want deny, got %#v", hso)
+	}
+}
+
+func TestPreToolUseParallelIdenticalPromptsDoNotOverwritePendingPick(t *testing.T) {
+	root := hookEnv(t, false)
+	if err := os.WriteFile(filepath.Join(root, "gate.conf"), []byte("type=apikey\nbase_url=https://gw.example\napi_key=k\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	proxyDir := filepath.Join(t.TempDir(), "agents")
+	t.Setenv(agentproxy.DirEnv, proxyDir)
+
+	var out1, out2 bytes.Buffer
+	PreToolUse(strings.NewReader(`{"session_id":"s1","tool_name":"Agent","tool_use_id":"tu-fable","tool_input":{"prompt":"@ccmorph there/claude-fable-5-2\nReview diff"}}`), &out1)
+	PreToolUse(strings.NewReader(`{"session_id":"s1","tool_name":"Agent","tool_use_id":"tu-carbon","tool_input":{"prompt":"@ccmorph gate/gemini-4-carbon\nReview diff"}}`), &out2)
+
+	hso1 := decodeHookOutput(t, out1.String())
+	hso2 := decodeHookOutput(t, out2.String())
+	if hso1["permissionDecision"] == "deny" || hso2["permissionDecision"] == "deny" {
+		t.Fatalf("unexpected deny: hso1=%#v hso2=%#v", hso1, hso2)
+	}
+	upd1 := hso1["updatedInput"].(map[string]any)
+	upd2 := hso2["updatedInput"].(map[string]any)
+	p1, _ := upd1["prompt"].(string)
+	p2, _ := upd2["prompt"].(string)
+	if p1 != "Review diff" {
+		t.Fatalf("first call prompt unexpectedly modified: %q", p1)
+	}
+	if p2 == p1 || !strings.HasPrefix(p2, "Review diff") || !strings.Contains(p2, "[ccmorph-pin:") {
+		t.Fatalf("colliding second call should carry correlation tag: %q", p2)
+	}
+
+	b1, _ := json.Marshal(map[string]any{"model": "claude-opus-5-5", "messages": []any{map[string]any{"role": "user", "content": p1}}})
+	b2, _ := json.Marshal(map[string]any{"model": "claude-opus-5-5", "messages": []any{map[string]any{"role": "user", "content": p2}}})
+	pick1, ok1 := agentproxy.Claim(proxyDir, "s1", "agent-1", b1, time.Now())
+	pick2, ok2 := agentproxy.Claim(proxyDir, "s1", "agent-2", b2, time.Now())
+	if !ok1 || pick1.Word != "there" || pick1.Model != "claude-fable-5-2" {
+		t.Fatalf("agent-1 got wrong pick: %+v ok=%v", pick1, ok1)
+	}
+	if !ok2 || pick2.Word != "gate" || pick2.Model != "gemini-4-carbon" {
+		t.Fatalf("agent-2 got wrong pick: %+v ok=%v", pick2, ok2)
+	}
+}
+
+func TestPreToolUseNonForkBareTierPinPreservesAliasForFirstPartyResolution(t *testing.T) {
+	hookEnv(t, false)
+	proxyDir := filepath.Join(t.TempDir(), "agents")
+	t.Setenv(agentproxy.DirEnv, proxyDir)
+	t.Setenv(modelid.TierEnvKey("sonnet"), "")
+
+	var out bytes.Buffer
+	PreToolUse(strings.NewReader(`{"session_id":"s1","tool_name":"Agent","tool_use_id":"tu1","tool_input":{"prompt":"@ccmorph there/sonnet\nCheck code"}}`), &out)
+	upd := decodeHookOutput(t, out.String())["updatedInput"].(map[string]any)
+	if upd["model"] != "sonnet" {
+		t.Fatalf("non-fork bare tier pin on unremapped first-party profile should keep model=sonnet for Claude Code to resolve, got %#v", upd)
 	}
 }

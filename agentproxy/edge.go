@@ -454,6 +454,8 @@ type edgeState struct {
 	prior      loopPin  // last successful producer, if known
 	origin     *url.URL
 	session    string
+	agent      string
+	pick       Pick
 	pinKey     string
 	release    func()
 	// The body as its sender meant it, decoded once (coding.go), and the coding
@@ -497,7 +499,8 @@ func (e *Edge) decide(r *http.Request, u *url.URL, d *decision) error {
 	es.origin = u
 	if session := r.Header.Get(SessionHeader); session != "" {
 		es.session = session
-		es.pinKey = pinKey(session, r.Header.Get(AgentHeader))
+		es.agent = r.Header.Get(AgentHeader)
+		es.pinKey = pinKey(session, es.agent)
 		if r.Method == http.MethodPost && u.Path == "/v1/messages" {
 			var err error
 			es.release, err = e.pins.begin(r.Context(), es.pinKey)
@@ -568,6 +571,7 @@ func (e *Edge) plainBody(r *http.Request, d *decision, limit int64) ([]byte, err
 // fallback, or missing-endpoint fallback to another target is permitted.
 func (e *Edge) route(r *http.Request, d *decision, pick Pick, via string) error {
 	es := d.edge
+	es.pick = pick
 	word, model, strict := pick.Word, pick.Model, pick.Strict
 	chain, source := switchChain(e.Inference, es.session)
 	if word == "" {
@@ -660,7 +664,10 @@ func (e *Edge) resolveProducer(es *edgeState, target, via, pick string) (loopPin
 		p.base, p.key = ep.upstream, ep.key
 		rule.tiers, rule.modelMap = ep.tiers, ep.modelMap
 	}
-	p.model = pickModel(pick, rule.tiers, rule.modelMap)
+	p.model = pickModelForRequest(pick, es.reqModel, rule.tiers, rule.modelMap)
+	if es.pick.Strict && pick != "" && modelid.IsTier(p.model) {
+		return p, true, fmt.Errorf("explicit pick %s/%s has no concrete model configured for tier %q; pass a full model ID", target, pick, p.model)
+	}
 	if p.model == "" {
 		p.model = rule.served(es.reqModel)
 		if p.model == "" && es.reqModel != "" {
@@ -702,8 +709,30 @@ func (e *Edge) applyRoute(method string, d *decision, p *ordjson.Obj, asked stri
 		changed := setPick(p, pin.model)
 		switched := es.prior.target != "" && es.prior.producer != pin.producer &&
 			!(es.account && es.prior.target == "account")
+		var parentPin loopPin
+		var hasParent bool
+		if es.agent != "" && (es.pick.ForkPrefix > 0 || (es.prior.target == "" && len(list(p, "messages")) > 1)) {
+			parentPin, hasParent = e.pins.get(pinKey(es.session, ""), time.Now())
+		}
+		if !switched && es.prior.target == "" && es.agent != "" && len(list(p, "messages")) > 1 {
+			if hasParent {
+				switched = parentPin.producer != pin.producer && !(es.account && parentPin.target == "account")
+			} else if es.pick.Word != "" {
+				switched = true
+			}
+		}
 		if es.account || switched {
 			changed = stripThinking(p, switched) || changed
+		}
+		// On subsequent turns of a cross-producer fork (es.prior now equals
+		// pin), inherited parent turns in messages[:ForkPrefix] still carry
+		// the parent's reasoning blocks on disk; strip only that prefix so
+		// the fork's own turns at messages[ForkPrefix:] keep their signatures.
+		if !switched && es.pick.ForkPrefix > 0 {
+			forkCross := !hasParent || (parentPin.producer != pin.producer && !(es.account && parentPin.target == "account"))
+			if forkCross {
+				changed = stripThinkingPrefix(p, es.pick.ForkPrefix, true) || changed
+			}
 		}
 		if !es.account {
 			changed = makePortable(p, false) || changed
@@ -847,6 +876,14 @@ func pickModel(model string, tiers, modelMap map[string]string) string {
 		return own
 	}
 	return modelid.TrimWindowMarker(model)
+}
+
+func pickModelForRequest(model, reqModel string, tiers, modelMap map[string]string) string {
+	got := pickModel(model, tiers, modelMap)
+	if modelid.IsTier(got) && strings.HasPrefix(modelid.TierWord(reqModel), "claude-"+got+"-") {
+		return modelid.TrimWindowMarker(reqModel)
+	}
+	return got
 }
 
 // setPick names the model outright when an agent's pick does.

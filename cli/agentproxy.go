@@ -277,6 +277,13 @@ func (h *agentHop) resolver(l *launcher) func(agentproxy.Pick) (agentproxy.Targe
 				t.Tiers[tier] = v
 			}
 		}
+		defaultModel, _ := envGet(env, "ANTHROPIC_MODEL")
+		if defaultModel == "" {
+			if f, err := profile.Read(dir, pick.Word, false, profile.Defaults(), func(string) {}); err == nil {
+				defaultModel = f["model"]
+			}
+		}
+		t.DefaultModel = modelid.TrimWindowMarker(defaultModel)
 		switch typ {
 		case "sub":
 			tok, err := subToken(filepath.Join(profiles, pick.Word), quota.SubscriptionToken, l.claudeAuthCtx)
@@ -316,8 +323,18 @@ func (h *agentHop) resolver(l *launcher) func(agentproxy.Pick) (agentproxy.Targe
 		// The adapter is the one every session of this profile and model shares,
 		// held for this session until it ends. It is a subagent's route, not the
 		// profile this session runs on, so its hold must never answer `ccmorph hop`
-		// for the session (#1022).
-		sa, ok := util.AcquireAdapterForSubagent(core, filepath.Join(dir, "auth"), pick.Word, pick.Model, filepath.Join(dir, pick.Word+".conf"), io.Discard)
+		// for the session (#1022). Resolve tier aliases and profile default model=
+		// before acquiring so the adapter never probes a bare alias like "opus".
+		adapterModel := modelid.TrimWindowMarker(pick.Model)
+		if adapterModel == "" {
+			adapterModel = t.DefaultModel
+		}
+		if modelid.IsTier(adapterModel) {
+			if mapped := modelid.TrimWindowMarker(t.Tiers[adapterModel]); mapped != "" {
+				adapterModel = mapped
+			}
+		}
+		sa, ok := util.AcquireAdapterForSubagent(core, filepath.Join(dir, "auth"), pick.Word, adapterModel, filepath.Join(dir, pick.Word+".conf"), io.Discard)
 		if !ok {
 			return agentproxy.Target{}, fmt.Errorf("adapter for %s did not start", pick.Word)
 		}

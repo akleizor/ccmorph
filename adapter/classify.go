@@ -52,6 +52,11 @@ type Row struct {
 	// probe failed with a transport error (status 0): served for this launch,
 	// not written to the permanent cache.
 	provisional bool
+	// staleFallback marks a cached chat/chat-noreason row whose fallbackTTL has
+	// elapsed. Kept on load so offline fallback, --print-config, and mid-session
+	// ensureConfig for other models never evict an active model; triggers a
+	// re-probe when selected directly or on a live full sweep.
+	staleFallback bool
 }
 
 func (r Row) capped() bool { return r.Cap != nil && *r.Cap != 0 }
@@ -159,9 +164,7 @@ func cachedRows(base, cache string) []Row {
 	var rows []Row
 	for _, v := range rowsIn {
 		if r, ok := usableRow(v); ok && !(oldThinking && r.Nothink) {
-			if staleFallback(r, now) {
-				continue
-			}
+			r.staleFallback = staleFallback(r, now)
 			r.preRefusal = oldRefusals && r.Dialect == "unusable"
 			rows = append(rows, r)
 		}
@@ -191,7 +194,7 @@ func cachedSelection(base, cache string, cached []Row, required string) []Row {
 			break
 		}
 	}
-	if row == nil {
+	if row == nil || row.staleFallback {
 		return nil
 	}
 	if row.Dialect == "unusable" {
@@ -243,7 +246,7 @@ func classify(base, key, cache, required string, auto bool) ([]Row, error) {
 			if required != "" {
 				found := false
 				for _, r := range cached {
-					found = found || (r.Model == required && !unsettled(r))
+					found = found || (r.Model == required && !unsettled(r) && !r.staleFallback)
 				}
 				if !found {
 					die("another classification of %s has held the lock for %ds and %s is still not cached; retry after the active check finishes",
@@ -312,10 +315,14 @@ func classifyLocked(base, key, cache, required string, auto bool) ([]Row, error)
 	// sweep answers its fresh models from it rather than GET it once per model.
 	var listing []any
 	var models []string
-	if _, have := known[required]; required != "" && !have {
+	fellBackToCache := false
+	if cur, have := known[required]; required != "" && (!have || cur.staleFallback) {
 		logf("classifying only the requested model %s on %s (%d cached row(s) kept, no inventory scan)",
 			shim.PyRepr(required), base, len(known))
-		models = append(knownNames(), required)
+		models = knownNames()
+		if !have {
+			models = append(models, required)
+		}
 	} else {
 		// Inventory only discovers models NEW since the last launch; if it fails,
 		// fall back to the cache rather than dying.
@@ -336,6 +343,7 @@ func classifyLocked(base, key, cache, required string, auto bool) ([]Row, error)
 			// The cache answers with no error from here on, so record why: a
 			// --print-config pass must still know its probes failed (GH-592).
 			classifyFallback = err
+			fellBackToCache = true
 			logf("inventory failed (%v); falling back to %d cached model(s) for %s", err, len(known), base)
 			models = knownNames()
 		}
@@ -343,7 +351,8 @@ func classifyLocked(base, key, cache, required string, auto bool) ([]Row, error)
 
 	var fresh []string
 	for _, m := range models {
-		if _, ok := known[m]; !ok {
+		cur, ok := known[m]
+		if !ok || (!fellBackToCache && cur.staleFallback && (required == "" || m == required)) {
 			fresh = append(fresh, m)
 		}
 	}

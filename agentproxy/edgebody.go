@@ -167,7 +167,14 @@ func placeholderBlock() *ordjson.Obj {
 // A turn emptied by the removal keeps a text placeholder. Nothing inside
 // tool_use.input or a tool_result's content is read.
 func stripThinking(p *ordjson.Obj, all bool) bool {
-	return filterMessageBlocks(p, true, func(blk *ordjson.Obj) bool {
+	return stripThinkingPrefix(p, -1, all)
+}
+
+// stripThinkingPrefix is stripThinking bounded to messages[:prefix] when
+// prefix >= 0, so a cross-producer fork subagent drops inherited parent
+// reasoning blocks without touching its own assistant turns.
+func stripThinkingPrefix(p *ordjson.Obj, prefix int, all bool) bool {
+	return filterMessageBlocksPrefix(p, prefix, true, func(blk *ordjson.Obj) bool {
 		t, _ := str(blk, "type")
 		switch t {
 		case "thinking":
