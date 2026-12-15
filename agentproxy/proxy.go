@@ -481,6 +481,9 @@ func (d *decision) read(r *http.Request) error {
 func (p *Proxy) route(r *http.Request, d *decision, pick Pick) error {
 	t, err := p.Resolve(pick)
 	if err != nil {
+		if pick.Strict {
+			return fmt.Errorf("agent proxy: explicit pick %s cannot be served: %w", pick.Word, err)
+		}
 		p.Logf("agent proxy: %s cannot be served (%v); the agent stays on the session's route", pick.Word, err)
 		return nil
 	}

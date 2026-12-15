@@ -544,6 +544,20 @@ func TestAPickedSubagentIsServedByItsPick(t *testing.T) {
 	}
 }
 
+func TestStrictEdgePickNeverFallsBackToBaseRoute(t *testing.T) {
+	r := newEdgeRig(t, nil)
+	r.word(t, "route")
+	if err := LeavePick(r.e.AgentsDir(), "s1", "Strict task", Pick{Word: "missing-gw", Model: "gemini-4-carbon", Strict: true}); err != nil {
+		t.Fatal(err)
+	}
+	code, _ := r.post(t, msgs, "s1", "strict-edge-1", "claude-opus-5-5", "Strict task")
+	if code != http.StatusBadGateway {
+		t.Fatalf("strict pick with missing endpoint answered %d, want 502", code)
+	}
+	r.quiet(t, r.route, "base route must not receive a strict pick whose target is missing")
+	r.quiet(t, r.first, "first party must not receive a strict pick")
+}
+
 // test_dead_route_fails_closed_and_key_file_is_consumed: a dead route is an
 // error, never a fallback to the subscription.
 func TestADeadRouteFailsClosed(t *testing.T) {

@@ -1,0 +1,250 @@
+package router
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/akleizor/ccmorph/agentproxy"
+	"github.com/akleizor/ccmorph/util/modelid"
+)
+
+func TestParseAgentPin(t *testing.T) {
+	t.Run("plain prompts are not directives", func(t *testing.T) {
+		for _, p := range []string{
+			"Fix parse()",
+			"@ccmorph-extra foo\nbar",
+			"please use @ccmorph llmgate/gemini-4-carbon",
+		} {
+			if _, found, err := parseAgentPin(p); found || err != nil {
+				t.Errorf("%q: found=%v err=%v", p, found, err)
+			}
+		}
+	})
+
+	t.Run("valid forms", func(t *testing.T) {
+		cases := []struct {
+			in      string
+			profile string
+			model   string
+			effort  string
+			prompt  string
+		}{
+			{
+				in:      "@ccmorph llmgate/gemini-4-carbon\n\nReview auth.go",
+				profile: "llmgate", model: "gemini-4-carbon", prompt: "Review auth.go",
+			},
+			{
+				in:      "@ccmorph llmgate/anthropic/claude-opus-5-5 effort=high\nReview diff",
+				profile: "llmgate", model: "anthropic/claude-opus-5-5", effort: "high", prompt: "Review diff",
+			},
+			{
+				in:      "  @ccmorph profile=kathy model=claude-fable-5-2 effort=max\r\n\r\nCheck this",
+				profile: "kathy", model: "claude-fable-5-2", effort: "max", prompt: "Check this",
+			},
+			{
+				in:      "@ccmorph llmgate\nJust pin profile",
+				profile: "llmgate", prompt: "Just pin profile",
+			},
+		}
+		for _, tc := range cases {
+			pin, found, err := parseAgentPin(tc.in)
+			if !found || err != nil {
+				t.Fatalf("%q: found=%v err=%v", tc.in, found, err)
+			}
+			if pin.Profile != tc.profile || pin.Model != tc.model || pin.Effort != tc.effort || pin.Prompt != tc.prompt {
+				t.Fatalf("%q: got %+v", tc.in, pin)
+			}
+		}
+	})
+
+	t.Run("invalid directives return found=true and error", func(t *testing.T) {
+		for _, bad := range []string{
+			"@ccmorph\nDo work",
+			"@ccmorph llmgate/",
+			"@ccmorph llmgate/\nDo work",
+			"@ccmorph llmgate/m effort=turbo\nDo work",
+			"@ccmorph llmgate/m unknown=1\nDo work",
+			"@ccmorph llmgate/m extra\nDo work",
+			"@ccmorph llmgate/m model=other\nDo work",
+			"@ccmorph profile=llmgate profile=other\nDo work",
+			"@ccmorph llmgate/m",
+			"@ccmorph llmgate/m\n   \n",
+		} {
+			if _, found, err := parseAgentPin(bad); !found || err == nil {
+				t.Errorf("%q: want found=true err!=nil, got found=%v err=%v", bad, found, err)
+			}
+		}
+	})
+}
+
+func decodeHookOutput(t *testing.T, raw string) map[string]any {
+	t.Helper()
+	var m map[string]any
+	if err := json.Unmarshal([]byte(raw), &m); err != nil {
+		t.Fatalf("invalid hook JSON %q: %v", raw, err)
+	}
+	hso, _ := m["hookSpecificOutput"].(map[string]any)
+	return hso
+}
+
+func TestPreToolUseExplicitPinSameProfileNativeAndBypassRouterDisabled(t *testing.T) {
+	hookEnv(t, false) // auto-router disabled; explicit pin must still work
+	t.Setenv(modelid.TierEnvKey("opus"), "claude-opus-5-5")
+	t.Setenv(WorkerEnv, "1") // even inside a worker, explicit pin is honored and stripped
+
+	ev := `{"session_id":"s1","tool_name":"Agent","tool_use_id":"tu1","tool_input":{"prompt":"@ccmorph here/claude-opus-5-5 effort=high\n\nReview main.go","description":"review","subagent_type":"Explore"}}`
+	var out bytes.Buffer
+	PreToolUse(strings.NewReader(ev), &out)
+
+	hso := decodeHookOutput(t, out.String())
+	if hso["permissionDecision"] == "deny" {
+		t.Fatalf("unexpected deny: %v", hso)
+	}
+	upd, _ := hso["updatedInput"].(map[string]any)
+	if upd["prompt"] != "Review main.go" || upd["model"] != "opus" || upd["effort"] != "high" {
+		t.Fatalf("updatedInput = %#v", upd)
+	}
+	if rows := readRows(ledgerPath()); len(rows) != 0 {
+		t.Fatalf("explicit pin must not write to auto-router bandit ledger: %v", rows)
+	}
+}
+
+func TestPreToolUseExplicitPinThroughEdgeAndFork(t *testing.T) {
+	root := hookEnv(t, false)
+	gateProfile(t, root)
+	t.Setenv("CLAUDE_CONFIG_DIR", filepath.Join(root, "profiles", "here"))
+	edgeSession(t, root, "route", map[string]int{"gate": 47670})
+
+	var held []string
+	defer func(f func(context.Context, string, string) error) { rcHold = f }(rcHold)
+	rcHold = func(_ context.Context, profile, account string) error {
+		held = append(held, profile+"@"+account)
+		return nil
+	}
+
+	// 1. Fork subagent pinned to gate/gemini-4-carbon (even if same profile,
+	// fork must go through edge so the proxy rewrites the wire model).
+	ev := `{"session_id":"s1","tool_name":"Agent","tool_use_id":"tu1","tool_input":{"prompt":"@ccmorph gate/gemini-4-carbon effort=high\n\nReview our diff","description":"review","subagent_type":"fork","model":"opus"}}`
+	var out bytes.Buffer
+	PreToolUse(strings.NewReader(ev), &out)
+
+	hso := decodeHookOutput(t, out.String())
+	if hso["permissionDecision"] == "deny" {
+		t.Fatalf("unexpected deny: %v", hso)
+	}
+	upd, _ := hso["updatedInput"].(map[string]any)
+	if upd["prompt"] != "Review our diff" || upd["effort"] != "high" {
+		t.Fatalf("updatedInput = %#v", upd)
+	}
+	if _, hasModel := upd["model"]; hasModel {
+		t.Fatalf("conflicting alias should be removed when proxy rewrites model: %#v", upd)
+	}
+	if len(held) != 0 {
+		t.Fatalf("gate is the edge base route; expected no rcHold, got %v", held)
+	}
+
+	// Verify the staged pick is Strict and claimable by a fork request.
+	agents := filepath.Join(root, "profiles", ".rc-bridge", "agents")
+	forkBody := []byte(`{"model":"claude-opus-5-5","messages":[{"role":"user","content":"earlier"},{"role":"assistant","content":"ok"},{"role":"user","content":"STOP.\nDirective: Review our diff"}]}`)
+	pick, ok := agentproxy.Claim(agents, "s1", "fork-agent-1", forkBody, time.Now())
+	if !ok || pick != (agentproxy.Pick{Word: "route", Model: "gemini-4-carbon", Strict: true}) {
+		t.Fatalf("claimed pick = %+v ok=%v", pick, ok)
+	}
+
+	// 2. Foreign profile on edge whose rcHold fails: MUST deny loudly, NEVER fall back.
+	rcHold = func(context.Context, string, string) error { return errors.New("not supported") }
+	ev2 := `{"session_id":"s1","tool_name":"Agent","tool_use_id":"tu2","tool_input":{"prompt":"@ccmorph there/claude-fable-5-2\n\nSecond opinion","description":"review"}}`
+	out.Reset()
+	PreToolUse(strings.NewReader(ev2), &out)
+	hso2 := decodeHookOutput(t, out.String())
+	if hso2["permissionDecision"] != "deny" {
+		t.Fatalf("unservable explicit pin on edge must deny loudly: %#v", hso2)
+	}
+}
+
+func TestPreToolUseExplicitPinThroughAgentProxy(t *testing.T) {
+	hookEnv(t, false)
+	proxyDir := filepath.Join(t.TempDir(), "agents")
+	t.Setenv(agentproxy.DirEnv, proxyDir)
+
+	ev := `{"session_id":"s1","tool_name":"Agent","tool_use_id":"tu1","tool_input":{"prompt":"@ccmorph there/claude-fable-5-2\n\nCheck design","description":"review","effort":"xhigh"}}`
+	var out bytes.Buffer
+	PreToolUse(strings.NewReader(ev), &out)
+
+	hso := decodeHookOutput(t, out.String())
+	if hso["permissionDecision"] == "deny" {
+		t.Fatalf("unexpected deny: %v", hso)
+	}
+	upd, _ := hso["updatedInput"].(map[string]any)
+	if upd["prompt"] != "Check design" || upd["effort"] != "xhigh" {
+		t.Fatalf("updatedInput = %#v", upd)
+	}
+	body := []byte(`{"model":"claude-sonnet-5-5","messages":[{"role":"user","content":"Check design"}]}`)
+	pick, ok := agentproxy.Claim(proxyDir, "s1", "a1", body, time.Now())
+	if !ok || pick != (agentproxy.Pick{Word: "there", Model: "claude-fable-5-2", Strict: true}) {
+		t.Fatalf("claimed pick = %+v ok=%v", pick, ok)
+	}
+}
+
+func TestPreToolUseExplicitPinDeniesLoudlyWhenUnroutableOrMalformed(t *testing.T) {
+	hookEnv(t, false)
+	// No edge, no CCMORPH_AGENT_PROXY.
+	for _, tc := range []struct {
+		name   string
+		prompt string
+		want   string
+	}{
+		{"malformed directive", "@ccmorph\nDo work", "requires a profile"},
+		{"unknown profile", "@ccmorph ghost/model-x\nDo work", `profile "ghost"`},
+		{"no proxy for foreign profile", "@ccmorph there/claude-fable-5-2\nDo work", "no edge or agent proxy"},
+		{"no proxy for non-alias model on same profile", "@ccmorph here/gemini-4-carbon\nDo work", "no edge or agent proxy"},
+		{"no proxy for fork on same profile with explicit model", "@ccmorph here/sonnet\nDo work", "no edge or agent proxy"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			st := "general-purpose"
+			if strings.Contains(tc.name, "fork") {
+				st = "fork"
+			}
+			in, _ := json.Marshal(map[string]any{
+				"session_id":  "s1",
+				"tool_name":   "Agent",
+				"tool_use_id": "tu1",
+				"tool_input":  map[string]any{"prompt": tc.prompt, "subagent_type": st},
+			})
+			var out bytes.Buffer
+			PreToolUse(bytes.NewReader(in), &out)
+			hso := decodeHookOutput(t, out.String())
+			if hso["permissionDecision"] != "deny" {
+				t.Fatalf("want deny, got %#v", hso)
+			}
+			reason, _ := hso["permissionDecisionReason"].(string)
+			if !strings.Contains(reason, tc.want) {
+				t.Fatalf("reason %q does not mention %q", reason, tc.want)
+			}
+		})
+	}
+}
+
+// Verify that when a profile has type=cmd/unknown, proxyServes denies loudly.
+func TestPreToolUseExplicitPinDeniesWhenAgentProxyCannotServeProfile(t *testing.T) {
+	root := hookEnv(t, false)
+	if err := os.WriteFile(filepath.Join(root, "unsupported.conf"), []byte("type=other\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv(agentproxy.DirEnv, filepath.Join(t.TempDir(), "agents"))
+
+	ev := `{"session_id":"s1","tool_name":"Agent","tool_use_id":"tu1","tool_input":{"prompt":"@ccmorph unsupported/m1\nDo work"}}`
+	var out bytes.Buffer
+	PreToolUse(strings.NewReader(ev), &out)
+	hso := decodeHookOutput(t, out.String())
+	if hso["permissionDecision"] != "deny" {
+		t.Fatalf("want deny, got %#v", hso)
+	}
+}

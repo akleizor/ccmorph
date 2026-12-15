@@ -30,7 +30,7 @@ func TestAPickBindsTheOneAgentWhoseSessionAndPromptItNames(t *testing.T) {
 	if p, ok := Claim(agents, "s1", "a1", firstRequest("other work"), time.Now()); ok {
 		t.Fatalf("an unrelated prompt bound %+v", p)
 	}
-	if p, ok := Claim(agents, "s1", "a1", firstRequest("Fix parse()\n"), time.Now()); !ok || p != (Pick{"kathy", "claude-sonnet-5-5"}) {
+	if p, ok := Claim(agents, "s1", "a1", firstRequest("Fix parse()\n"), time.Now()); !ok || p != (Pick{Word: "kathy", Model: "claude-sonnet-5-5"}) {
 		t.Fatalf("%+v %v", p, ok)
 	}
 	if HasPending(agents, "s1") {
@@ -102,4 +102,51 @@ func TestAPickNobodyClaimsIsSwept(t *testing.T) {
 	if HasPending(agents, "s1") {
 		t.Fatal("the expired pick was not swept")
 	}
+}
+
+func forkRequest(lastContent string) []byte {
+	return []byte(`{"model":"claude-opus-5-5","messages":[{"role":"user","content":"parent turn 1"},{"role":"assistant","content":"parent reply"},{"role":"user","content":[{"type":"text","text":"<system-reminder>ctx</system-reminder>"},{"type":"text","text":` + quote(lastContent) + `}]}]}`)
+}
+
+func TestClaimForkSubagentLastMessageAndStrictFlag(t *testing.T) {
+	t.Run("exact last message text block", func(t *testing.T) {
+		agents := t.TempDir()
+		want := Pick{Word: "llmgate", Model: "gemini-4-carbon", Strict: true}
+		if err := LeavePick(agents, "s1", "Review auth.go carefully", want); err != nil {
+			t.Fatal(err)
+		}
+		got, ok := Claim(agents, "s1", "fork-1", forkRequest("Review auth.go carefully\n"), time.Now())
+		if !ok || got != want {
+			t.Fatalf("got %+v ok=%v, want %+v", got, ok, want)
+		}
+		if b, ok := Bound(agents, "fork-1"); !ok || b != want {
+			t.Fatalf("bound=%+v ok=%v, want %+v", b, ok, want)
+		}
+	})
+
+	t.Run("boilerplate-wrapped fork directive", func(t *testing.T) {
+		for _, tc := range []struct {
+			name string
+			body string
+		}{
+			{"suffix after blank line", "STOP. READ THIS FIRST.\nYou are a forked subagent.\n\nReview auth.go carefully"},
+			{"Directive prefix with epilogue", "STOP. READ THIS FIRST.\nDirective: Review auth.go carefully\nReturn concise findings."},
+			{"line-start with epilogue", "<fork>\nReview auth.go carefully\n</fork>"},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				agents := t.TempDir()
+				want := Pick{Word: "route", Model: "claude-opus-5-5", Strict: true}
+				if err := LeavePick(agents, "s1", "Review auth.go carefully", want); err != nil {
+					t.Fatal(err)
+				}
+				if _, ok := Claim(agents, "s1", "other", forkRequest("STOP. READ THIS FIRST.\nDirective: unrelated task\n"), time.Now()); ok {
+					t.Fatal("unrelated wrapped message claimed the pick")
+				}
+				got, ok := Claim(agents, "s1", "fork-2", forkRequest(tc.body), time.Now())
+				if !ok || got != want {
+					t.Fatalf("got %+v ok=%v, want %+v", got, ok, want)
+				}
+			})
+		}
+	})
 }
