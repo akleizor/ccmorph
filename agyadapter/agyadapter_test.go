@@ -307,6 +307,20 @@ exec sleep 60`)
 	}
 }
 
+// TestUnknownOnlyMessageReachesUpstream: a message whose only block type this
+// adapter does not model must still reach agy with an explicit omission marker
+// instead of collapsing to an empty request ("request carries no messages").
+func TestUnknownOnlyMessageReachesUpstream(t *testing.T) {
+	s := &Server{Agy: fakeAgy(t, okScript)}
+	t.Cleanup(s.Close)
+	body := `{"model":"adapter-test-model","max_tokens":16,"messages":[{"role":"user","content":[{"type":"server_tool_use","id":"srvtoolu_1","name":"web_search","input":{"query":"x"}}]}]}`
+	rec := httptest.NewRecorder()
+	s.Handler().ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/v1/messages", strings.NewReader(body)))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("unknown-only message status=%d body=%s", rec.Code, rec.Body.String())
+	}
+}
+
 // TestMessagesAnswersWithAnAnthropicMessage: the response is the shape
 // Claude Code reads — content blocks, stop_reason, usage from agy's result.
 func TestMessagesAnswersWithAnAnthropicMessage(t *testing.T) {

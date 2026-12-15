@@ -15,11 +15,14 @@ import (
 
 // chatRoute is the stock hooks as the adapter builds them behind the
 // translator, where gemini-4-carbon is a chat-path model (#646).
-func chatRoute(t *testing.T) shim.Hooks {
+func chatRoute(t *testing.T) shim.Hooks { return chatRouteFor(t, "gpt-x, gemini-4-carbon") }
+
+// chatRouteFor is chatRoute over any chat-path list.
+func chatRouteFor(t *testing.T, listed string) shim.Hooks {
 	t.Helper()
 	h, err := FromGetenv(func(k string) string {
 		if k == "CCMORPH_TRANSLATOR_CHAT_MODELS" {
-			return "gpt-x, gemini-4-carbon"
+			return listed
 		}
 		return ""
 	})
@@ -37,10 +40,33 @@ const (
 )
 
 // On a translator chat route the resend drops the other thinking blocks and
-// keeps the carrier, so Gemini still gets its thought signature back.
+// keeps the carrier, so the route still gets its thought signature back. Both
+// sides are compared after ccmorph's window-marker strip, so a listed id and
+// the request agree whichever spelling carries the marker.
 func TestTheResendKeepsTheCarrierOnATranslatorChatModel(t *testing.T) {
-	got := string(chatRoute(t).ResendBody([]byte(carrierRequest), nil))
-	want := strings.Replace(carrierRequest, unsignedThinking, "", 1)
+	for _, tc := range []struct{ name, listed, request string }{
+		{"exact id", "chat-model-a", "chat-model-a"},
+		{"marker on the list", "chat-model-a[1m]", "chat-model-a"},
+		{"marker on the request", "chat-model-a", "chat-model-a[1M]"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			request := strings.Replace(carrierRequest, `"model":"gemini-4-carbon"`, `"model":"`+tc.request+`"`, 1)
+			got := string(chatRouteFor(t, tc.listed).ResendBody([]byte(request), nil))
+			want := strings.Replace(request, unsignedThinking, "", 1)
+			if got != want {
+				t.Fatalf("resend\n%s\nwant\n%s", got, want)
+			}
+		})
+	}
+}
+
+// Only the translator's carrier is kept: a signed block from another producer
+// goes with the rest, so the signature's prefix decides, not its presence.
+func TestTheResendKeepsOnlyTheCarrier(t *testing.T) {
+	const other = `{"type":"thinking","thinking":"x","signature":"other-producer"},`
+	request := strings.Replace(carrierRequest, unsignedThinking, other, 1)
+	got := string(chatRoute(t).ResendBody([]byte(request), nil))
+	want := strings.Replace(request, other, "", 1)
 	if got != want {
 		t.Fatalf("resend\n%s\nwant\n%s", got, want)
 	}

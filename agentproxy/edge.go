@@ -445,18 +445,21 @@ func (e *Edge) Run(done <-chan struct{}, stop func()) {
 
 // edgeState is what the edge decided about one request, kept for its reply.
 type edgeState struct {
-	asked, via  string   // the word the pick set; what routed it (the route after a fallback)
-	chain       []string // ordered fallback targets for this request (terminates in "route", or ["account"])
-	account     bool     // the account word: a first-party call left on the session's login
-	inference   bool     // the request as it came was a first-party inference turn
-	origPath    string   // original /v1/messages path before target base-path join
-	origQuery   string   // original query string
-	reqModel    string   // model from the un-mutated request body (cached once parsed)
-	reqModelOK  bool     // true once reqModel has been extracted from plain
-	servedModel string   // model actually sent upstream after target tiers/modelMap/pick
+	asked, via string   // the word the pick set; what routed it (the route after a fallback)
+	chain      []string // ordered fallback targets for this request
+	account    bool     // the account word: a first-party call left on the session's login
+	inference  bool     // the request as it came was a first-party inference turn
+	reqModel   string   // model from the un-mutated request body (cached once parsed)
+	served     loopPin  // resolved producer for a successful response to publish
+	prior      loopPin  // last successful producer, if known
+	origin     *url.URL
+	session    string
+	pinKey     string
+	release    func()
 	// The body as its sender meant it, decoded once (coding.go), and the coding
 	// it came in, so a changed body goes on encoded the same way.
 	plain     []byte
+	wire      []byte
 	coding    coding
 	decoded   bool
 	undecoded error // why the body could not be decoded, once that is known
@@ -491,11 +494,23 @@ func (e *Edge) decide(r *http.Request, u *url.URL, d *decision) error {
 	// check refuses it Anthropic unless the account word was chosen, wherever
 	// the path it is sent on leads.
 	es.inference = true
-	es.origPath, es.origQuery = u.Path, u.RawQuery
+	es.origin = u
+	if session := r.Header.Get(SessionHeader); session != "" {
+		es.session = session
+		es.pinKey = pinKey(session, r.Header.Get(AgentHeader))
+		if r.Method == http.MethodPost && u.Path == "/v1/messages" {
+			var err error
+			es.release, err = e.pins.begin(r.Context(), es.pinKey)
+			if err != nil {
+				return err
+			}
+		}
+		es.prior, _ = e.pins.get(es.pinKey, time.Now())
+	}
 	agents := e.AgentsDir()
 	if agent := r.Header.Get(AgentHeader); agent != "" && agents != "" {
 		if pick, ok := Bound(agents, agent); ok {
-			return e.route(r, u, d, pick, " (agent)")
+			return e.route(r, d, pick, " (agent)")
 		}
 		if session := r.Header.Get(SessionHeader); HasPending(agents, session) {
 			// Its prompt, in the body, may name a pick. A body the edge cannot
@@ -505,14 +520,14 @@ func (e *Edge) decide(r *http.Request, u *url.URL, d *decision) error {
 				return fmt.Errorf("a pick waits for this session and the request body cannot be read: %w", err)
 			}
 			if pick, ok := Claim(agents, session, agent, plain, time.Now()); ok {
-				return e.route(r, u, d, pick, " (agent)")
+				return e.route(r, d, pick, " (agent)")
 			}
 		}
 		if pick, ok := Bound(agents, agent); ok { // a parallel first request claimed it
-			return e.route(r, u, d, pick, " (agent)")
+			return e.route(r, d, pick, " (agent)")
 		}
 	}
-	return e.route(r, u, d, Pick{}, "")
+	return e.route(r, d, Pick{}, "")
 }
 
 // errUnread is a body that could not be read off the wire: the request ends.
@@ -543,173 +558,166 @@ func (e *Edge) plainBody(r *http.Request, d *decision, limit int64) ([]byte, err
 		es.undecoded = err
 		return nil, err
 	}
-	es.plain, es.coding, es.decoded = plain, c, true
+	es.plain, es.wire, es.coding, es.decoded = plain, wire, c, true
 	return plain, nil
 }
 
-// route sends an inference request where its pick says: the agent's pick when
-// given (pick.Word), else its session's own chain, else the switch chain every
-// host shares. When pick.Strict is true (an explicit caller pin), no backoff
-// swap, quota fallback, or missing-endpoint fallback to the base route is permitted.
-func (e *Edge) route(r *http.Request, u *url.URL, d *decision, pick Pick, via string) error {
+// route resolves the current preference, then honors the producer of an
+// unfinished tool loop before writing any destination-specific fields. When
+// pick.Strict is true (an explicit caller pin), no backoff swap, quota
+// fallback, or missing-endpoint fallback to another target is permitted.
+func (e *Edge) route(r *http.Request, d *decision, pick Pick, via string) error {
 	es := d.edge
-	now := time.Now()
 	word, model, strict := pick.Word, pick.Model, pick.Strict
-	target := word
-	if target == "" {
-		// switchChain is the switch file's one owner, shared with the hook's
-		// read-only EdgeSessionProfile so both readers answer one question
-		// the same way (#1187).
-		es.chain, via = switchChain(e.Inference, r.Header.Get(SessionHeader))
-		target = es.chain[0]
-	} else if len(es.chain) == 0 {
-		if strict || word == "route" || word == "account" {
-			es.chain = []string{word}
-		} else {
-			es.chain = []string{word, "route"}
-		}
-	}
-	reqModel := ""
-	if !strict && e.hasAnyBackoff() {
-		reqModel = e.requestModel(r, d)
-		if tm := e.targetModelFor(target, reqModel, model); e.isBackedOff(target, tm, now) {
-			if next, ok := e.nextFallback(es.chain, target, nil, reqModel, now); ok {
-				e.logf("fallback  %s (%s) backed off; routing %s %s%s to %s", target, tm, r.Method, u.Path, via, next)
-				target, model, via = next, "", via+" (quota fallback)"
-			}
-		}
-	}
+	chain, source := switchChain(e.Inference, es.session)
 	if word == "" {
-		target, via = e.pinned(r, d, target, via)
-	}
-	if target == "account" {
-		// A legitimate first-party call: left untouched on the session's own
-		// login. Only its model may change: a tier the route pinned (fable ->
-		// the route's model) is read back to the account's own model for that
-		// alias.
-		es.asked, es.via, es.account = "account", "account", true
-		e.logf("account   %s %s%s", r.Method, u.Path, via)
-		rule := modelRule{tiers: e.accountTiers(), routeTiers: e.Tiers}
-		model = pickModel(model, rule.tiers, nil)
-		if len(rule.tiers) == 0 && model == "" {
-			return nil
+		es.chain, word, via = chain, chain[0], source
+	} else if !strict && isSwitchedProfile(word) {
+		es.chain = []string{word, "route"}
+		if chain[0] == "account" {
+			// A missing agent pick can rejoin its explicitly selected account.
+			// A quota retry still cannot fall back to first-party billing.
+			es.chain = []string{word, "account", "route"}
 		}
-		return e.rewrite(r, d, func(p *ordjson.Obj) bool { c := rule.setModel(p); return setPick(p, model) || c })
+	} else {
+		es.chain = []string{word}
 	}
-	es.asked = target
-	up, key, tiers, modelMap, isRoute := e.Upstream, e.Key, e.Tiers, e.ModelMap, true
-	var chosen *endpoint
-	if target != "route" {
-		if ep, ok := e.endpoint(target); ok {
-			chosen = &ep
-		} else {
-			// Which repair is true depends on the state dir, so lostEndpointNote
-			// decides what this line may name (a session's own word is repaired
-			// with --session).
-			if e.Log != nil && e.Inference != "" {
-				session := ""
-				if via == " (session)" {
-					session = r.Header.Get(SessionHeader)
-				}
-				e.logf("%s", lostEndpointNote(target, e.bridge(), e.Parent, session, e.ParentStarted))
-			}
-			if strict {
-				return fmt.Errorf("explicit pick %q cannot be served: endpoint is not held by this edge", target)
-			}
-			// The pick named an endpoint this proxy does not hold: try the next
-			// held, non-backed-off fallback in the chain (or base route), without
-			// carrying the missing target's model pick.
-			target, model = "route", ""
-			if fb, ok := e.nextFallback(es.chain, es.asked, nil, reqModel, now); ok && fb != "route" {
-				if ep, ok := e.endpoint(fb); ok {
-					chosen, target = &ep, fb
-				}
-			}
-		}
-	}
-	if chosen != nil {
-		base, err := url.Parse(chosen.upstream)
-		if err != nil {
-			return err
-		}
-		up, key, tiers, modelMap, isRoute = base, chosen.key, chosen.tiers, chosen.modelMap, false
-	}
-	model = pickModel(model, tiers, modelMap)
-	if up == nil || (up.Scheme != "http" && up.Scheme != "https") || up.Hostname() == "" {
-		return fmt.Errorf("route upstream is not an http(s) URL: %v", up)
-	}
-	rule := modelRule{tiers: tiers, routeTiers: e.Tiers, modelMap: modelMap, isRoute: isRoute}
-	es.servedModel = ""
-	if err := e.rewrite(r, d, func(p *ordjson.Obj) bool {
-		if !es.reqModelOK {
-			es.reqModel, _ = str(p, "model")
-			es.reqModelOK = true
-		}
-		c := normalizeBody(p, rule)
-		if setPick(p, model) {
-			c = true
-		}
-		es.servedModel, _ = str(p, "model")
-		return c
-	}); err != nil {
+	now := time.Now()
+	p, err := e.inferenceBody(r, d)
+	if err != nil {
 		return err
 	}
-	d.url = join(up, &url.URL{Path: u.Path, RawQuery: u.RawQuery})
-	d.target = &Target{Base: up, Key: key, Tiers: tiers}
-	es.via = target
-	note := ""
-	if target != "route" {
-		note = " via " + target
+	if p != nil {
+		es.reqModel, _ = str(p, "model")
 	}
-	e.logf("route     %s %s%s%s", r.Method, u.Path, note, via)
-	return nil
+	candidate, asked, err := e.resolveRoute(es, word, via, model, strict, now)
+	prior := es.prior
+	if !strict && prior.target != "" && (p == nil || (midLoop(p) && !e.isBackedOff(prior.target, prior.model, now))) &&
+		(err != nil || prior.producer != candidate.producer) {
+		e.logf("loop      stays on %s until its next turn (switch to %s waits)", prior.target, word)
+		candidate, asked, err = prior, prior.target, nil
+	}
+	if err != nil {
+		return err
+	}
+	return e.applyRoute(r.Method, d, p, asked, candidate)
 }
 
-// pinned is where this request goes once its conversation's loop is honoured:
-// the word as read now (target, via) unless the request continues a tool loop
-// that began on another route, which stays there. A new turn takes the word
-// held now and pins it. The body is read only when the pin and the word differ.
-func (e *Edge) pinned(r *http.Request, d *decision, target, via string) (string, string) {
-	session := r.Header.Get(SessionHeader)
-	if session == "" {
-		return target, via
+// resolveRoute takes one endpoint snapshot and applies the same model rule for
+// cooldown lookup, loop comparison, and the model sent on the wire.
+func (e *Edge) resolveRoute(es *edgeState, word, via, model string, strict bool, now time.Time) (loopPin, string, error) {
+	p, found, err := e.resolveProducer(es, word, via, model)
+	if err != nil {
+		return p, word, err
 	}
-	key, now := pinKey(session, r.Header.Get(AgentHeader)), time.Now()
-	if p, ok := e.pins.get(key, now); ok {
-		if p.target == target {
-			e.pins.set(key, target, via, now)
-			return target, via
+	if found && (strict || !e.isBackedOff(word, p.model, now)) {
+		return p, word, nil
+	}
+	if !found && e.Log != nil && e.Inference != "" {
+		session := ""
+		if via == " (session)" {
+			session = es.session
 		}
-		backedOff := false
-		if e.hasAnyBackoff() {
-			reqModel := e.requestModel(r, d)
-			backedOff = e.isBackedOff(p.target, e.targetModelFor(p.target, reqModel, ""), now)
+		e.logf("%s", lostEndpointNote(word, e.bridge(), e.Parent, session, e.ParentStarted))
+	}
+	if !found && strict {
+		return p, word, fmt.Errorf("explicit pick %q cannot be served: endpoint is not held by this edge", word)
+	}
+	next, ok := e.nextFallback(es, word, via, nil, now, !found)
+	if !ok && found {
+		return p, word, nil // let the selected profile report its own quota error
+	}
+	if !ok {
+		next, _, err = e.resolveProducer(es, "route", via, "")
+		return next, word, err
+	}
+	asked := word
+	if found {
+		e.logf("fallback  %s (%s) backed off; routing to %s", word, p.model, next.target)
+		asked, next.via = next.target, via+" (quota fallback)"
+	}
+	return next, asked, nil
+}
+
+func (e *Edge) resolveProducer(es *edgeState, target, via, pick string) (loopPin, bool, error) {
+	p := loopPin{producer: producer{target: target}, via: via}
+	rule := modelRule{routeTiers: e.Tiers, family: true}
+	switch target {
+	case "account":
+		rule.tiers, rule.account, rule.family = e.accountTiers(), true, false
+		p.base = (&url.URL{Scheme: es.origin.Scheme, Host: es.origin.Host}).String()
+	case "route":
+		if e.Upstream != nil {
+			p.base = e.Upstream.String()
 		}
-		if !backedOff {
-			if plain, err := e.plainBody(r, d, inferenceMax); err == nil {
-				if v, perr := ordjson.Parse(plain); perr == nil {
-					if o, ok := v.(*ordjson.Obj); ok && midLoop(o) {
-						e.pins.set(key, p.target, p.via, now)
-						e.logf("loop      %s stays on %s until its next turn (switch to %s waits)", session, p.target, target)
-						return p.target, p.via
-					}
-				}
+		p.key = e.Key
+		rule.tiers, rule.modelMap, rule.isRoute = e.Tiers, e.ModelMap, true
+	default:
+		ep, ok := e.endpoint(target)
+		if !ok {
+			return p, false, nil
+		}
+		p.base, p.key = ep.upstream, ep.key
+		rule.tiers, rule.modelMap = ep.tiers, ep.modelMap
+	}
+	p.model = pickModel(pick, rule.tiers, rule.modelMap)
+	if p.model == "" {
+		p.model = rule.served(es.reqModel)
+		if p.model == "" && es.reqModel != "" {
+			if target == "account" {
+				return p, true, errors.New("the account has no model configured for the requested route tier")
 			}
+			p.model = modelid.TrimWindowMarker(es.reqModel)
 		}
 	}
-	e.pins.set(key, target, via, now)
-	return target, via
+	return p, true, nil
+}
+
+func (e *Edge) applyRoute(method string, d *decision, p *ordjson.Obj, asked string, pin loopPin) error {
+	es := d.edge
+	u := es.origin
+	base, err := url.Parse(pin.base)
+	if err != nil {
+		return errors.New("route upstream is not a valid URL")
+	}
+	if (base.Scheme != "http" && base.Scheme != "https") || base.Hostname() == "" {
+		return errors.New("route upstream is not an http(s) URL")
+	}
+	es.asked, es.via, es.account = asked, pin.target, pin.target == "account"
+	if es.account {
+		d.url, d.target = join(base, u), nil
+		d.url.RawPath = u.RawPath
+		e.logf("account   %s %s%s", method, u.Path, pin.via)
+	} else {
+		d.url = join(base, u)
+		d.target = &Target{Base: base, Key: pin.key}
+		note := ""
+		if pin.target != "route" {
+			note = " via " + pin.target
+		}
+		e.logf("route     %s %s%s%s", method, u.Path, note, pin.via)
+	}
+	es.served = loopPin{}
+	if p != nil {
+		changed := setPick(p, pin.model)
+		switched := es.prior.target != "" && es.prior.producer != pin.producer &&
+			!(es.account && es.prior.target == "account")
+		if es.account || switched {
+			changed = stripThinking(p, switched) || changed
+		}
+		if !es.account {
+			changed = makePortable(p, false) || changed
+		}
+		if changed {
+			d.body = encodeBody(ordjson.Marshal(p, false), es.coding)
+		}
+		es.served = pin
+	}
+	return nil
 }
 
 func isSwitchedProfile(word string) bool {
 	return word != "" && word != "route" && word != "account"
-}
-
-func (e *Edge) hasAnyBackoff() bool {
-	e.mu.Lock()
-	n := len(e.backoff)
-	e.mu.Unlock()
-	return n > 0
 }
 
 func (e *Edge) clearBackoffLocked(profile string) {
@@ -718,57 +726,6 @@ func (e *Edge) clearBackoffLocked(profile string) {
 			delete(e.backoff, k)
 		}
 	}
-}
-
-// requestModel extracts and caches the incoming request's model field without
-// modifying the buffered body.
-func (e *Edge) requestModel(r *http.Request, d *decision) string {
-	es := d.edge
-	if es == nil {
-		return ""
-	}
-	if es.reqModelOK {
-		return es.reqModel
-	}
-	es.reqModelOK = true
-	plain, err := e.plainBody(r, d, inferenceMax)
-	if err != nil || len(plain) == 0 {
-		return ""
-	}
-	if v, perr := ordjson.Parse(plain); perr == nil {
-		if o, ok := v.(*ordjson.Obj); ok {
-			es.reqModel, _ = str(o, "model")
-		}
-	}
-	return es.reqModel
-}
-
-func (e *Edge) resolveEndpointModel(ep endpoint, reqModel, pickOverride string) string {
-	if pickOverride != "" {
-		return pickModel(pickOverride, ep.tiers, ep.modelMap)
-	}
-	if reqModel == "" {
-		return ""
-	}
-	rule := modelRule{tiers: ep.tiers, routeTiers: e.Tiers, modelMap: ep.modelMap, family: true}
-	if s := rule.served(reqModel); s != "" {
-		return s
-	}
-	return reqModel
-}
-
-// targetModelFor resolves the upstream model name that profile will actually
-// send for a request carrying reqModel (and optional pickOverride), matching
-// Edge.route's rewrite logic so 429 cooldowns are scoped per upstream model.
-func (e *Edge) targetModelFor(profile, reqModel, pickOverride string) string {
-	if !isSwitchedProfile(profile) || (pickOverride == "" && reqModel == "") {
-		return ""
-	}
-	ep, ok := e.endpoint(profile)
-	if !ok {
-		return ""
-	}
-	return e.resolveEndpointModel(ep, reqModel, pickOverride)
 }
 
 func (e *Edge) isBackedOffLocked(profile, model string, now time.Time) bool {
@@ -816,32 +773,26 @@ func parseRetryAfter(hdr string, now time.Time) time.Duration {
 	return d
 }
 
-// nextFallback returns the next servable candidate in chain after failed that
-// has not been tried yet and is not on 429 cooldown for reqModel. Chains
-// terminate in "route", and automatic fallback never returns "account".
-func (e *Edge) nextFallback(chain []string, failed string, tried map[string]bool, reqModel string, now time.Time) (string, bool) {
+// nextFallback takes the first usable candidate after failed. Only recovery
+// from a missing endpoint may rejoin an explicitly selected account.
+func (e *Edge) nextFallback(es *edgeState, failed, via string, tried map[string]bool, now time.Time, missing bool) (loopPin, bool) {
 	start := 0
-	for i, w := range chain {
+	for i, w := range es.chain {
 		if w == failed {
 			start = i + 1
 			break
 		}
 	}
-	e.mu.Lock()
-	defer e.mu.Unlock()
-	for _, c := range chain[start:] {
-		if c == "" || c == "account" || c == failed || tried[c] {
+	for _, target := range es.chain[start:] {
+		if target == failed || tried[target] || (target == "account" && !missing) {
 			continue
 		}
-		if c == "route" {
-			return c, true
-		}
-		ep, ok := e.handoff[c]
-		if ok && !e.isBackedOffLocked(c, e.resolveEndpointModel(ep, reqModel, ""), now) {
-			return c, true
+		pin, found, err := e.resolveProducer(es, target, via, "")
+		if found && err == nil && !e.isBackedOff(target, pin.model, now) {
+			return pin, true
 		}
 	}
-	return "", false
+	return loopPin{}, false
 }
 
 // noteQuotaBackoff puts (profile, model) on quota cooldown after a 429.
@@ -861,23 +812,21 @@ func (e *Edge) noteQuotaBackoff(profile, model, retryAfter string) {
 // prepareFallback rebuilds a switched-profile inference request from its
 // un-mutated plain body so the edge can replay it transparently on target
 // (another held fallback profile or the base "route", never "account").
-func (e *Edge) prepareFallback(orig *http.Request, d *decision, target, billedProfile string) (*http.Request, error) {
+func (e *Edge) prepareFallback(orig *http.Request, d *decision, pin loopPin, billedProfile string) (*http.Request, error) {
 	es := d.edge
-	if es == nil || !es.decoded {
-		return nil, errors.New("fallback request body not buffered")
+	d.body = es.wire
+	p, err := e.inferenceBody(orig, d)
+	if err != nil {
+		return nil, err
 	}
-	if target == "" || target == "account" {
-		return nil, fmt.Errorf("refusing fallback target %q", target)
+	if pin.target == "" || pin.target == "account" {
+		return nil, fmt.Errorf("refusing fallback target %q", pin.target)
 	}
-	d.body = nil // rewrite encodes the new body once (changed or original plain)
-	if err := e.route(orig, &url.URL{Path: es.origPath, RawQuery: es.origQuery}, d, Pick{Word: target}, " (quota fallback)"); err != nil {
+	if err := e.applyRoute(orig.Method, d, p, pin.target, pin); err != nil {
 		return nil, err
 	}
 	d.dialed = ""
 	d.billedProfile = billedProfile
-	if session := orig.Header.Get(SessionHeader); session != "" {
-		e.pins.set(pinKey(session, orig.Header.Get(AgentHeader)), target, " (quota fallback)", time.Now())
-	}
 	retry := orig.Clone(orig.Context())
 	applyDecision(retry, d)
 	return retry, nil
@@ -912,32 +861,24 @@ func setPick(p *ordjson.Obj, model string) bool {
 	return true
 }
 
-// rewrite reads the body, lets change edit it in place, and keeps the result
-// as the body to send, encoded as the body came. A body that is not a JSON
-// object, or that the edge cannot decode, goes on as it was.
-func (e *Edge) rewrite(r *http.Request, d *decision, change func(*ordjson.Obj) bool) error {
+// inferenceBody decodes the original body for routing. An opaque body cannot prove
+// a turn boundary or publish a pin.
+func (e *Edge) inferenceBody(r *http.Request, d *decision) (*ordjson.Obj, error) {
 	content, err := e.plainBody(r, d, inferenceMax)
 	if err != nil {
 		var unread errUnread
 		if errors.As(err, &unread) {
-			return unread.error
+			return nil, unread.error
 		}
 		e.logf("body      %s %s sent as it came: %v", r.Method, r.URL.Path, err)
-		return nil
+		return nil, nil
 	}
-	if len(content) == 0 {
-		if d.body == nil {
-			d.body = []byte{}
-		}
-		return nil
+	v, err := ordjson.Parse(content)
+	if err != nil {
+		return nil, nil
 	}
-	v, perr := ordjson.Parse(content)
-	if p, ok := v.(*ordjson.Obj); perr == nil && ok && change(p) {
-		d.body = encodeBody(ordjson.Marshal(p, false), d.edge.coding)
-	} else if d.body == nil {
-		d.body = encodeBody(content, d.edge.coding)
-	}
-	return nil
+	p, _ := v.(*ordjson.Obj)
+	return p, nil
 }
 
 // imageBudget is how long one upload's image work may take, the wait for a

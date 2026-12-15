@@ -122,10 +122,13 @@ var shimID = regexp.MustCompile(`toolu_shim_[0-9a-f]{8}_\d+`)
 
 func TestRewriteIDsUniqueAndNested(t *testing.T) {
 	s := NewServer("http://x")
-	in := `{"content":[{"type":"tool_use","id":"Bash_0","input":{"x":{"type":"tool_use","id":"in_0"}}},{"type":"text","id":"keep"}]}`
+	// The objects under "input" are tool arguments, not protocol blocks: one
+	// that happens to spell type tool_use keeps its own id, at any nesting.
+	in := `{"content":[{"type":"tool_use","id":"Bash_0","input":{"x":{"type":"tool_use","id":"in_0"},"y":[{"type":"tool_use","id":"in_1"}]}},{"type":"text","id":"keep"}]}`
 	out := rewritten(t, s, in, "", true)
 	ids := shimID.FindAllString(out, -1)
-	if len(ids) != 2 || ids[0] == ids[1] || strings.Contains(out, "Bash_0") || strings.Contains(out, "in_0") || !strings.Contains(out, `"id": "keep"`) {
+	if len(ids) != 1 || strings.Contains(out, "Bash_0") || !strings.Contains(out, `"id": "in_0"`) ||
+		!strings.Contains(out, `"id": "in_1"`) || !strings.Contains(out, `"id": "keep"`) {
 		t.Fatalf("%s", out)
 	}
 	s.PreserveIDs = true
@@ -150,11 +153,11 @@ func emptyThinkingRemovedFromJSON(t *testing.T, preserve bool) {
 		"signed empty kept":                   {`{"content":[{"type":"thinking","thinking":"","signature":"s"}]}`, ""},
 		"text kept":                           {`{"content":[{"type":"thinking","thinking":"hm"}]}`, ""},
 		"mixed: only the unsigned block goes": {`{"content":[{"type":"thinking","thinking":""},{"type":"thinking","thinking":"","signature":"s","extra":"keep"},{"type":"tool_use","name":"E","input":{"content":[{"type":"thinking","thinking":""}]}}]}`, `{"content":[{"type":"thinking","thinking":"","signature":"s","extra":"keep"},{"type":"tool_use","name":"E","input":{"content":[{"type":"thinking","thinking":""}]}}]}`},
-		"tool input untouched":                {`{"content":[{"type":"tool_use","id":"","input":{"content":[{"type":"thinking"}]}}]}`, ""},
+		"tool input untouched":                {`{"content":[{"type":"tool_use","name":"E","input":{"content":[{"type":"thinking"}]}}]}`, ""},
 	} {
 		out, changed := s.rewrite([]byte(tc.in), "", false)
 		if tc.want == "" {
-			if changed && !strings.Contains(tc.in, `"id":""`) {
+			if changed {
 				t.Errorf("%s: changed %s", name, out)
 			}
 			continue

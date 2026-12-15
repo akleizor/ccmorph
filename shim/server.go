@@ -8,10 +8,12 @@
 // interrupted]" placeholders in its place; the model then spirals and finally
 // parrots the placeholder as its own reply, poisoning every later turn.
 //
-// This shim kills the seed at the wire: every tool_use id in a response is
-// rewritten to a globally unique value before Claude Code sees it. Claude Code
-// echoes the rewritten id in its tool_result, so the history stays
-// self-consistent; the upstream treats ids as opaque.
+// This shim kills the seed at the wire: every tool_use id a response's protocol
+// content carries is rewritten to a globally unique value before Claude Code
+// sees it. The tool's input is its own data: an object inside it that happens to
+// spell type tool_use keeps its id. Claude Code echoes the rewritten id in its
+// tool_result, so the history stays self-consistent; the upstream treats ids as
+// opaque.
 //
 // Everything else passes through: non-SSE responses are byte-identical unless
 // they are JSON that needs an edit; SSE streams are filtered line by line so

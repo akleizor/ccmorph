@@ -6,6 +6,7 @@ import (
 	"compress/gzip"
 	"compress/zlib"
 	"context"
+	"crypto/sha256"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -741,6 +742,189 @@ while IFS= read -r line; do
   esac
 done`
 	return fakeAgy(t, script), logPath, startsPath
+}
+
+// acpLogLines returns every logged JSON-RPC request line for method.
+func acpLogLines(t *testing.T, logPath, method string) []string {
+	t.Helper()
+	raw, err := os.ReadFile(logPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var out []string
+	for _, l := range strings.Split(strings.TrimSpace(string(raw)), "\n") {
+		if strings.Contains(l, `"method":"`+method+`"`) {
+			out = append(out, l)
+		}
+	}
+	return out
+}
+
+// acpLinePromptText joins the text blocks of one logged session/prompt line.
+func acpLinePromptText(t *testing.T, line string) string {
+	t.Helper()
+	var msg struct {
+		Params struct {
+			Prompt []struct {
+				Text string `json:"text"`
+			} `json:"prompt"`
+		} `json:"params"`
+	}
+	if err := json.Unmarshal([]byte(line), &msg); err != nil {
+		t.Fatalf("decode session/prompt: %v", err)
+	}
+	var b strings.Builder
+	for _, p := range msg.Params.Prompt {
+		b.WriteString(p.Text)
+	}
+	return b.String()
+}
+
+// acpLineAppend extracts _meta.antigravity.systemPrompt.append from a logged
+// session/new, session/resume or session/fork line.
+func acpLineAppend(t *testing.T, line string) string {
+	t.Helper()
+	var msg struct {
+		Params struct {
+			Meta struct {
+				Antigravity struct {
+					SystemPrompt struct {
+						Append string `json:"append"`
+					} `json:"systemPrompt"`
+				} `json:"antigravity"`
+			} `json:"_meta"`
+		} `json:"params"`
+	}
+	if err := json.Unmarshal([]byte(line), &msg); err != nil {
+		return ""
+	}
+	return msg.Params.Meta.Antigravity.SystemPrompt.Append
+}
+
+// TestACPPingPongDeltaSendsCompletedHandoff: switching away from agy and back
+// replays assistant turns this ACP session never produced. They must reach agy
+// as explicit completed history (never a fresh instruction to redo the work),
+// while an ordinary follow-up delta stays a plain user turn.
+func TestACPPingPongDeltaSendsCompletedHandoff(t *testing.T) {
+	agy, logPath, _ := fullCapACPAgy(t, "")
+	s := &Server{Agy: agy, WorkDir: t.TempDir()}
+	t.Cleanup(s.Close)
+
+	send := func(t *testing.T, messages string) {
+		t.Helper()
+		body := `{"model":"adapter-test-model","system":"SYS","messages":` + messages + `}`
+		rec := httptest.NewRecorder()
+		s.Handler().ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/v1/messages", strings.NewReader(body)))
+		if rec.Code != http.StatusOK {
+			t.Fatalf("status=%d body=%s", rec.Code, rec.Body.String())
+		}
+	}
+	send(t, `[{"role":"user","content":"U1"}]`)
+	// The middle turn was answered by another model while agy was paused,
+	// including a completed client-tool call and its result.
+	foreign := `[
+		{"role":"user","content":"U1"},
+		{"role":"assistant","content":"reply-1"},
+		{"role":"user","content":"U2"},
+		{"role":"assistant","content":[
+			{"type":"text","text":"FOREIGN_REPLY"},
+			{"type":"tool_use","id":"tu_f","name":"Bash","input":{"command":"ls"}}
+		]},
+		{"role":"user","content":[
+			{"type":"tool_result","tool_use_id":"tu_f","content":"file.txt"}
+		]},
+		{"role":"user","content":"U3"}
+	]`
+	send(t, foreign)
+	// A normal follow-up continues the session the handoff left behind.
+	send(t, `[
+		{"role":"user","content":"U1"},
+		{"role":"assistant","content":"reply-1"},
+		{"role":"user","content":"U2"},
+		{"role":"assistant","content":[
+			{"type":"text","text":"FOREIGN_REPLY"},
+			{"type":"tool_use","id":"tu_f","name":"Bash","input":{"command":"ls"}}
+		]},
+		{"role":"user","content":[
+			{"type":"tool_result","tool_use_id":"tu_f","content":"file.txt"}
+		]},
+		{"role":"user","content":"U3"},
+		{"role":"assistant","content":"reply-2"},
+		{"role":"user","content":"U4"}
+	]`)
+
+	prompts := acpLogLines(t, logPath, "session/prompt")
+	if len(prompts) != 3 {
+		t.Fatalf("session/prompt count = %d, want 3", len(prompts))
+	}
+	for i, name := range []string{"turn 1", "turn 2", "turn 3"} {
+		if !strings.Contains(prompts[i], `"sessionId":"sid-`) {
+			t.Fatalf("%s prompt missing sessionId: %s", name, prompts[i])
+		}
+	}
+	handoff := acpLinePromptText(t, prompts[1])
+	for _, want := range []string{
+		"already completed",
+		"never an invocation",
+		"<completed_turns_handoff>",
+		"FOREIGN_REPLY",
+		"[tool call Bash id=tu_f {\"command\":\"ls\"}]",
+		"[tool result Bash tool_use_id=tu_f] file.txt",
+		"</completed_turns_handoff>",
+		"<latest_user_turn>\nuser: U3\n</latest_user_turn>",
+	} {
+		if !strings.Contains(handoff, want) {
+			t.Fatalf("ping-pong delta missing %q:\n%s", want, handoff)
+		}
+	}
+	block := handoff[strings.Index(handoff, "<completed_turns_handoff>"):strings.Index(handoff, "</completed_turns_handoff>")]
+	if strings.Contains(block, "<ccmorph_tool_call_") {
+		t.Fatalf("handoff must keep historical calls as prose, never the current XML invocation form:\n%s", block)
+	}
+	if !strings.Contains(block, "user: U2") {
+		t.Fatalf("every turn before the latest pending user message belongs inside the handoff:\n%s", block)
+	}
+	if strings.Contains(handoff, "reply-1") {
+		t.Fatalf("ping-pong delta resent stored history:\n%s", handoff)
+	}
+	if latestAt := strings.Index(handoff, "<latest_user_turn>"); latestAt < 0 || latestAt < strings.Index(handoff, "</completed_turns_handoff>") {
+		t.Fatalf("latest pending user turn must follow the completed handoff:\n%s", handoff)
+	}
+	normal := acpLinePromptText(t, prompts[2])
+	if strings.Contains(normal, "<completed_turns_handoff>") || strings.Contains(normal, "U3") {
+		t.Fatalf("normal follow-up must not resend history or add a handoff:\n%s", normal)
+	}
+	if !strings.Contains(normal, "U4") {
+		t.Fatalf("normal follow-up missing latest turn:\n%s", normal)
+	}
+}
+
+// TestBuildDeltaPromptHandoffKeepsMedia: wrapping a ping-pong delta as
+// completed history must not drop inline media from the turns it covers.
+func TestBuildDeltaPromptHandoffKeepsMedia(t *testing.T) {
+	msgs := []message{
+		{Role: "user", Content: "U1"},
+		{Role: "assistant", Content: "reply-1"},
+		{Role: "user", Content: []any{map[string]any{
+			"type": "image",
+			"source": map[string]any{
+				"type":       "base64",
+				"media_type": "image/png",
+				"data":       "aGk=",
+			},
+		}}},
+		{Role: "assistant", Content: "FOREIGN_REPLY"},
+		{Role: "user", Content: "latest turn"},
+	}
+	prompt, media := buildDeltaPrompt(msgs, 2, "", nil, "")
+	if len(media) != 1 || media[0].kind != "image" || media[0].payload != "aGk=" {
+		t.Fatalf("handoff media = %+v, want the inline image retained", media)
+	}
+	for _, want := range []string{"<completed_turns_handoff>", "[attached image #1 (image/png)]", "FOREIGN_REPLY", "<latest_user_turn>\nuser: latest turn\n</latest_user_turn>"} {
+		if !strings.Contains(prompt, want) {
+			t.Fatalf("handoff prompt missing %q:\n%s", want, prompt)
+		}
+	}
 }
 
 func TestACPSystemPromptAppendAndDisableBuiltInTools(t *testing.T) {
@@ -2754,7 +2938,7 @@ func TestACPErrorLRUEvictionAndStopReasonPropagation(t *testing.T) {
 
 		for i := 0; i < acpMaxStoredSessions; i++ {
 			evID := fmt.Sprintf("sid-old-%d", i)
-			c.markLoaded(evID)
+			c.markLoaded(evID, [32]byte{})
 			s.pool.store.upsert(&acpSession{
 				sessionID: evID,
 				updatedAt: int64(100 + i),
@@ -3528,15 +3712,43 @@ done
 		!strings.Contains(rec3.Body.String(), "exceed agy limit") {
 		t.Fatalf("expected 400 invalid_request_error exceed agy limit for single oversized turn, got status=%d body=%s", rec3.Code, rec3.Body.String())
 	}
-	// Multi-turn history overflow on a no-append worker returns Anthropic-shaped
-	// "prompt is too long: X tokens > Y maximum" so clients can size compaction.
+	// Multi-turn history overflow with a small latest turn on a no-append worker
+	// returns Anthropic-shaped "prompt is too long: X tokens > Y maximum" so
+	// clients can size compaction.
+	rawCompactable, _ := json.Marshal(map[string]any{
+		"model": "adapter-test-model",
+		"messages": []map[string]any{
+			{"role": "user", "content": giantMsg},
+			{"role": "assistant", "content": "reply-1"},
+			{"role": "user", "content": "short latest"},
+		},
+	})
 	rec4 := httptest.NewRecorder()
-	sNoAppend.Handler().ServeHTTP(rec4, httptest.NewRequest(http.MethodPost, "/v1/messages", bytes.NewReader(raw2)))
+	sNoAppend.Handler().ServeHTTP(rec4, httptest.NewRequest(http.MethodPost, "/v1/messages", bytes.NewReader(rawCompactable)))
 	if rec4.Code != http.StatusBadRequest ||
 		!strings.Contains(rec4.Body.String(), `"invalid_request_error"`) ||
 		!strings.Contains(rec4.Body.String(), "prompt is too long:") ||
 		!strings.Contains(rec4.Body.String(), "maximum") {
-		t.Fatalf("expected 400 Anthropic-shaped prompt is too long for multi-turn overflow, got status=%d body=%s", rec4.Code, rec4.Body.String())
+		t.Fatalf("expected 400 Anthropic-shaped prompt is too long for compactable multi-turn overflow, got status=%d body=%s", rec4.Code, rec4.Body.String())
+	}
+	// An oversized *latest* turn cannot be compacted away: the latest turn alone
+	// already exceeds the cap, so the client must get the non-compaction error
+	// instead of a "prompt is too long" that starts a fruitless compact loop.
+	rawOversizedLatest, _ := json.Marshal(map[string]any{
+		"model": "adapter-test-model",
+		"messages": []map[string]any{
+			{"role": "user", "content": "brief"},
+			{"role": "assistant", "content": "reply-1"},
+			{"role": "user", "content": giantDelta},
+		},
+	})
+	rec5 := httptest.NewRecorder()
+	sNoAppend.Handler().ServeHTTP(rec5, httptest.NewRequest(http.MethodPost, "/v1/messages", bytes.NewReader(rawOversizedLatest)))
+	if rec5.Code != http.StatusBadRequest ||
+		!strings.Contains(rec5.Body.String(), `"invalid_request_error"`) ||
+		!strings.Contains(rec5.Body.String(), "exceed agy limit") ||
+		strings.Contains(rec5.Body.String(), "prompt is too long") {
+		t.Fatalf("expected 400 non-compaction exceed agy limit for oversized latest turn, got status=%d body=%s", rec5.Code, rec5.Body.String())
 	}
 }
 
@@ -3942,5 +4154,250 @@ done
 	}
 	if strings.Count(string(logRaw), `"method":"session/new"`) != 2 {
 		t.Fatalf("expected 2 session/new calls (initial + digest-mismatch fresh), got:\n%s", logRaw)
+	}
+}
+
+// TestACPSeededHistoryKeepsProseCallsAndTagInstruction: seeded transcripts are
+// historical records, so completed tool calls stay in the "[tool call ...]"
+// prose form and the preamble tells the model those lines are never
+// invocations; only the active XML tool block invokes a tool now. The same
+// rendering must survive a cold restart byte for byte.
+func TestACPSeededHistoryKeepsProseCallsAndTagInstruction(t *testing.T) {
+	origLimit := acpMaxPromptBytes
+	acpMaxPromptBytes = 120
+	t.Cleanup(func() { acpMaxPromptBytes = origLimit })
+
+	agy, logPath, _ := fullCapACPAgy(t, "")
+	storePath := filepath.Join(t.TempDir(), "sessions.json")
+	s := &Server{Agy: agy, WorkDir: t.TempDir(), SessionStorePath: storePath}
+	t.Cleanup(s.Close)
+
+	tools := `[{"name":"Lookup","description":"Look up a symbol","input_schema":{"type":"object","properties":{"sym":{"type":"string"}}}}]`
+	prior := strings.Repeat("prior context ", 12) + "prior end"
+	priorTurn := fmt.Sprintf(`[
+		{"role":"user","content":%q},
+		{"role":"assistant","content":[{"type":"tool_use","id":"tu_1","name":"Lookup","input":{"sym":"BTC"}}]},
+		{"role":"user","content":"small latest"}
+	]`, prior)
+	send := func(t *testing.T, messages string) {
+		t.Helper()
+		body := fmt.Sprintf(`{"model":"adapter-test-model","system":"SYS_XML","tools":%s,"messages":%s}`, tools, messages)
+		rec := httptest.NewRecorder()
+		s.Handler().ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/v1/messages", strings.NewReader(body)))
+		if rec.Code != http.StatusOK {
+			t.Fatalf("status=%d body=%s", rec.Code, rec.Body.String())
+		}
+	}
+	send(t, priorTurn)
+
+	newLines := acpLogLines(t, logPath, "session/new")
+	if len(newLines) != 1 {
+		t.Fatalf("session/new count = %d, want 1", len(newLines))
+	}
+	seededAppend := acpLineAppend(t, newLines[0])
+	if !strings.Contains(seededAppend, "it is not an invocation") || !strings.Contains(seededAppend, "emit only the active XML tool-call block") {
+		t.Fatalf("seeded append must state that prose calls are history and XML tags are for new invocations:\n%s", seededAppend)
+	}
+	transcriptAt := strings.Index(seededAppend, "<prior_conversation_transcript>")
+	if transcriptAt < 0 {
+		t.Fatalf("seeded append missing prior transcript:\n%s", seededAppend)
+	}
+	transcript := seededAppend[transcriptAt:]
+	transcriptEnd := strings.Index(transcript, "</prior_conversation_transcript>")
+	if transcriptEnd >= 0 {
+		transcript = transcript[:transcriptEnd]
+	}
+	for _, want := range []string{prior, `[tool call Lookup id=tu_1 {"sym":"BTC"}]`} {
+		if !strings.Contains(transcript, want) {
+			t.Fatalf("seeded transcript missing historical record %q:\n%s", want, transcript)
+		}
+	}
+	if strings.Contains(transcript, "</ccmorph_tool_call_") {
+		t.Fatalf("seeded history must never render the live XML invocation form:\n%s", transcript)
+	}
+	prompts := acpLogLines(t, logPath, "session/prompt")
+	if len(prompts) != 1 || strings.Contains(acpLinePromptText(t, prompts[0]), prior) {
+		t.Fatalf("first prompt must carry only the latest turn, got:\n%s", prompts)
+	}
+
+	// Warm continuation after the seeded turn keeps the same session.
+	send(t, fmt.Sprintf(`[
+		{"role":"user","content":%q},
+		{"role":"assistant","content":[{"type":"tool_use","id":"tu_1","name":"Lookup","input":{"sym":"BTC"}}]},
+		{"role":"user","content":"small latest"},
+		{"role":"assistant","content":"reply-1"},
+		{"role":"user","content":"next"}
+	]`, prior))
+	prompts = acpLogLines(t, logPath, "session/prompt")
+	if len(prompts) != 2 {
+		t.Fatalf("session/prompt count = %d, want 2", len(prompts))
+	}
+	if next := acpLinePromptText(t, prompts[1]); strings.Contains(next, "[tool call") || strings.Contains(next, prior) || !strings.Contains(next, "next") {
+		t.Fatalf("continuation prompt unexpected:\n%s", next)
+	}
+
+	// Cold restart must resume with the exact same seeded append.
+	s.Close()
+	s2 := &Server{Agy: agy, WorkDir: t.TempDir(), SessionStorePath: storePath}
+	t.Cleanup(s2.Close)
+	rec := httptest.NewRecorder()
+	body := fmt.Sprintf(`{"model":"adapter-test-model","system":"SYS_XML","tools":%s,"messages":[
+		{"role":"user","content":%q},
+		{"role":"assistant","content":[{"type":"tool_use","id":"tu_1","name":"Lookup","input":{"sym":"BTC"}}]},
+		{"role":"user","content":"small latest"},
+		{"role":"assistant","content":"reply-1"},
+		{"role":"user","content":"next"},
+		{"role":"assistant","content":"reply-2"},
+		{"role":"user","content":"after restart"}
+	]}`, tools, prior)
+	s2.Handler().ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/v1/messages", strings.NewReader(body)))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("cold resume status=%d body=%s", rec.Code, rec.Body.String())
+	}
+	resumes := acpLogLines(t, logPath, "session/resume")
+	if len(resumes) != 1 {
+		t.Fatalf("session/resume count = %d, want 1", len(resumes))
+	}
+	if got := acpLineAppend(t, resumes[0]); got != seededAppend {
+		t.Fatalf("cold resume systemPrompt.append drifted from the seeded append:\ngot:  %q\nwant: %q", got, seededAppend)
+	}
+}
+
+// TestACPSeedDigestStableAcrossToolGrowth: ToolSearch grows the tool set
+// monotonically, which regenerates the tool preamble and footer. A seeded
+// session must cold-resume after that growth; a digest over either would send
+// it fresh while warm continue keeps working, splitting the two paths. The cap
+// stays above the added-tool delta so the continue path is not rejected.
+func TestACPSeedDigestStableAcrossToolGrowth(t *testing.T) {
+	origLimit := acpMaxPromptBytes
+	acpMaxPromptBytes = 512
+	t.Cleanup(func() { acpMaxPromptBytes = origLimit })
+
+	agy, logPath, _ := fullCapACPAgy(t, "")
+	storePath := filepath.Join(t.TempDir(), "sessions.json")
+	s1 := &Server{Agy: agy, WorkDir: t.TempDir(), SessionStorePath: storePath}
+	t.Cleanup(s1.Close)
+
+	// Many long tool names force the reminder footer over the cap while each
+	// tool's own JSON stays small enough in systemPrompt.append.
+	var tools []any
+	for i := 0; i < 30; i++ {
+		tools = append(tools, map[string]any{
+			"name":         fmt.Sprintf("ClientToolWithLongName_%02d", i),
+			"description":  "small schema",
+			"input_schema": map[string]any{"type": "object"},
+		})
+	}
+	req1, _ := json.Marshal(map[string]any{
+		"model":    "adapter-test-model",
+		"tools":    tools,
+		"messages": []map[string]any{{"role": "user", "content": "hi"}},
+	})
+	rec1 := httptest.NewRecorder()
+	s1.Handler().ServeHTTP(rec1, httptest.NewRequest(http.MethodPost, "/v1/messages", bytes.NewReader(req1)))
+	if rec1.Code != http.StatusOK {
+		t.Fatalf("seed turn status=%d body=%s", rec1.Code, rec1.Body.String())
+	}
+	rawStore, err := os.ReadFile(storePath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var recs []persistedSessionRecord
+	if err := json.Unmarshal(rawStore, &recs); err != nil || len(recs) == 0 {
+		t.Fatalf("unexpected store: %s (%v)", rawStore, err)
+	}
+	if !recs[0].SeedFooter || recs[0].SeedDigest == "" || recs[0].SeedVersion != acpSeedFormatVersion {
+		t.Fatalf("expected a versioned seeded record with footer and digest, got %+v", recs[0])
+	}
+	s1.Close()
+
+	addedTool := map[string]any{
+		"name":         "AddedTool",
+		"description":  "unlocked later by ToolSearch",
+		"input_schema": map[string]any{"type": "object"},
+	}
+	req2, _ := json.Marshal(map[string]any{
+		"model": "adapter-test-model",
+		"tools": append(tools, addedTool),
+		"messages": []map[string]any{
+			{"role": "user", "content": "hi"},
+			{"role": "assistant", "content": "reply-1"},
+			{"role": "user", "content": "next"},
+		},
+	})
+	s2 := &Server{Agy: agy, WorkDir: t.TempDir(), SessionStorePath: storePath}
+	t.Cleanup(s2.Close)
+	rec2 := httptest.NewRecorder()
+	s2.Handler().ServeHTTP(rec2, httptest.NewRequest(http.MethodPost, "/v1/messages", bytes.NewReader(req2)))
+	if rec2.Code != http.StatusOK {
+		t.Fatalf("cold resume after tool growth status=%d body=%s", rec2.Code, rec2.Body.String())
+	}
+	if resumes := acpLogLines(t, logPath, "session/resume"); len(resumes) != 1 {
+		raw, _ := os.ReadFile(logPath)
+		t.Fatalf("session/resume count = %d, want 1 (cold resume must survive tool growth):\n%s", len(resumes), raw)
+	}
+	if news := acpLogLines(t, logPath, "session/new"); len(news) != 1 {
+		raw, _ := os.ReadFile(logPath)
+		t.Fatalf("session/new count = %d, want 1 (no fresh fallback after tool growth):\n%s", len(news), raw)
+	}
+	resumeAppend := acpLineAppend(t, acpLogLines(t, logPath, "session/resume")[0])
+	for _, want := range []string{"ClientToolWithLongName_00", "AddedTool"} {
+		if !strings.Contains(resumeAppend, want) {
+			t.Fatalf("resume append missing grown tool %q:\n%s", want, resumeAppend)
+		}
+	}
+	for _, prompt := range acpLogLines(t, logPath, "session/prompt") {
+		if text := acpLinePromptText(t, prompt); len(text) > acpMaxPromptBytes {
+			t.Fatalf("session/prompt exceeded cap after tool growth (%d > %d)", len(text), acpMaxPromptBytes)
+		}
+	}
+}
+
+// TestACPWarmContinueVerifiesModelFingerprint: a loaded session is trusted only
+// while its recorded model fingerprint matches the request; a stale in-process
+// record must re-apply the model instead of answering under the wrong one.
+func TestACPWarmContinueVerifiesModelFingerprint(t *testing.T) {
+	agy, logPath, _ := fullCapACPAgy(t, "")
+	s := &Server{Agy: agy, WorkDir: t.TempDir()}
+	t.Cleanup(s.Close)
+
+	send := func(t *testing.T, messages string) {
+		t.Helper()
+		body := `{"model":"adapter-test-model","system":"SYS_FP","messages":` + messages + `}`
+		rec := httptest.NewRecorder()
+		s.Handler().ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/v1/messages", strings.NewReader(body)))
+		if rec.Code != http.StatusOK {
+			t.Fatalf("status=%d body=%s", rec.Code, rec.Body.String())
+		}
+	}
+	send(t, `[{"role":"user","content":"U1"}]`)
+
+	s.pool.mu.Lock()
+	c := s.pool.client
+	s.pool.mu.Unlock()
+	if c == nil {
+		t.Fatal("no pooled ACP client after turn 1")
+	}
+	s.pool.store.mu.Lock()
+	sid := s.pool.store.entries[0].sessionID
+	s.pool.store.mu.Unlock()
+	// Simulate a stale in-process record: the session is loaded, but under a
+	// different model fingerprint than the request that will continue it.
+	c.markLoaded(sid, sha256.Sum256([]byte("stale-model-fingerprint")))
+
+	send(t, `[
+		{"role":"user","content":"U1"},
+		{"role":"assistant","content":"reply-1"},
+		{"role":"user","content":"U2"}
+	]`)
+	want := acpSessionFingerprint("adapter-test-model", "", "SYS_FP")
+	if got, ok := c.loadedFingerprint(sid); !ok || got != want {
+		t.Fatalf("loaded fingerprint after continue = %x (present=%v), want %x", got, ok, want)
+	}
+	if setModels := acpLogLines(t, logPath, "session/set_model"); len(setModels) != 2 {
+		t.Fatalf("session/set_model count = %d, want 2 (fresh + verified continue)", len(setModels))
+	}
+	if news := acpLogLines(t, logPath, "session/new"); len(news) != 1 {
+		t.Fatalf("session/new count = %d, want 1 (continue must stay on the loaded session)", len(news))
 	}
 }

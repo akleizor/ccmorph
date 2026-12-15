@@ -8,6 +8,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"runtime"
+	"sort"
 	"strings"
 	"time"
 	"unicode/utf8"
@@ -49,29 +50,44 @@ func pinnedModel(model string, tiers map[string]string) string {
 	return modelid.TrimWindowMarker(tiers[key])
 }
 
-// routeAlias is the alias the route's own tiers map to model, "" when none.
-func routeAlias(model string, routeTiers map[string]string) string {
+// routeAliases are the route's aliases whose model is model, in a stable
+// order: the four tier words in the picker's order first, then any other alias
+// alphabetically. A route may pin several aliases to one model while a body
+// carries only the model, so a stable order is what makes reading one back (the
+// account's own model for that alias) the same on every turn.
+func routeAliases(model string, routeTiers map[string]string) []string {
+	model = modelid.TrimWindowMarker(model)
+	if model == "" {
+		return nil
+	}
+	var out []string
 	for _, a := range modelid.TierWords {
-		if routeTiers[a] == model {
-			return a
+		if v := modelid.TrimWindowMarker(routeTiers[a]); v != "" && v == model {
+			out = append(out, a)
 		}
 	}
-	for a, m := range routeTiers {
-		if m == model {
-			return a
+	var rest []string
+	for a, v := range routeTiers {
+		if modelid.IsTier(a) {
+			continue
+		}
+		if v := modelid.TrimWindowMarker(v); v != "" && v == model {
+			rest = append(rest, a)
 		}
 	}
-	return ""
+	sort.Strings(rest)
+	return append(out, rest...)
 }
 
 // modelRule is how a body's model is read: the target's tiers and exact-ID
 // model_map, the route's own tiers (the edge's, from its start), whether this
-// target is that route, and whether a real Claude id the phone picked is pinned
-// by family too.
+// target is that route, whether a real Claude id the phone picked is pinned
+// by family too, and whether this target is the first-party account.
 type modelRule struct {
 	tiers, routeTiers, modelMap map[string]string
 	isRoute                     bool
 	family                      bool
+	account                     bool
 }
 
 // served is the model a request for model is served as, "" when it stays.
@@ -83,42 +99,86 @@ type modelRule struct {
 // its fable arrives as the route's model (gpt-6-astra): that id is read back to
 // its alias first, then served as the target's own model for it. family=false
 // stops there: a real Claude id the phone picked stays as picked.
+//
+// account=true resolves what the first-party account should receive, so a
+// router can decide before it mutates anything: the account's own model for
+// the alias a route pin or a bare tier word gives, else the id the phone
+// picked with its window marker removed. A route-pinned id the account holds
+// no tier for is "" — nothing there can serve it — unless the id is itself a
+// full first-party one.
 func (r modelRule) served(model string) string {
-	if m := mappedModel(model, r.modelMap); m != "" {
+	asked := modelid.TrimWindowMarker(model)
+	if m := mappedModel(asked, r.modelMap); m != "" {
 		return m
 	}
 	if len(r.routeTiers) > 0 && !r.isRoute {
-		if alias := routeAlias(model, r.routeTiers); alias != "" {
-			if own := pinnedModel(alias, r.tiers); own != "" {
+		aliases := routeAliases(asked, r.routeTiers)
+		for _, a := range aliases {
+			if own := pinnedModel(a, r.tiers); own != "" {
 				return own
 			}
 		}
+		if len(aliases) > 0 && r.account && !claudeFamily.MatchString(asked) {
+			return ""
+		}
+	}
+	if r.account {
+		if w := modelid.TierWord(asked); modelid.IsTier(w) {
+			if own := pinnedModel(w, r.tiers); own != "" {
+				return own
+			}
+		}
+		return asked
 	}
 	if r.family {
-		return pinnedModel(model, r.tiers)
+		return pinnedModel(asked, r.tiers)
 	}
 	return ""
 }
 
-// setModel points the body's model at what served says; true if it changed.
-func (r modelRule) setModel(p *ordjson.Obj) bool {
-	model, ok := str(p, "model")
-	if !ok {
-		return false
-	}
-	if s := r.served(model); s != "" && s != model {
-		p.Set("model", s)
-		return true
-	}
-	return false
+// Known foreign reasoning markers: a signature that names its producer (an
+// adapter's fixed placeholder, a translator's carrier for another backend's
+// thought state) and that no endpoint but that producer can verify.
+const (
+	placeholderSignature = "agy-thought"
+	carrierSignature     = "cliproxy-reasoning-details:"
+)
+
+// foreignThinking is whether a thinking block's signature is one of those
+// markers.
+func foreignThinking(signature string) bool {
+	return signature == placeholderSignature || strings.HasPrefix(signature, carrierSignature)
 }
 
-// normalizeBody rewrites first-party-only fields of an inference body in place
-// for a routed target; true if anything changed.
-func normalizeBody(p *ordjson.Obj, r modelRule) bool {
-	r.family = true
-	changed := r.setModel(p)
-	return makePortable(p, false) || changed
+// placeholderBlock is a turn's content when every block was removed: neither
+// API accepts an empty message, and a text placeholder keeps the turn's place.
+func placeholderBlock() *ordjson.Obj {
+	o := ordjson.New()
+	o.Set("type", "text")
+	o.Set("text", ".")
+	return o
+}
+
+// stripThinking removes reasoning blocks from assistant turns and reports
+// whether it changed one. all=false removes only blocks whose signature is a
+// known foreign marker — what the first-party account needs, since it must keep
+// its own thinking. all=true removes every thinking and redacted_thinking block
+// (a known producer change: no target verifies another producer's reasoning).
+// A turn emptied by the removal keeps a text placeholder. Nothing inside
+// tool_use.input or a tool_result's content is read.
+func stripThinking(p *ordjson.Obj, all bool) bool {
+	return filterMessageBlocks(p, true, func(blk *ordjson.Obj) bool {
+		t, _ := str(blk, "type")
+		switch t {
+		case "thinking":
+			sig, _ := str(blk, "signature")
+			return all || foreignThinking(sig)
+		case "redacted_thinking":
+			return all
+		default:
+			return false
+		}
+	})
 }
 
 // The phone opens a session by downloading every event the host ever uploaded,
