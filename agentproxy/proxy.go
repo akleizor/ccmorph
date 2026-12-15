@@ -278,9 +278,14 @@ func (p *Proxy) forward(w http.ResponseWriter, r *http.Request, u *url.URL) {
 				w.WriteHeader(http.StatusBadGateway)
 			}
 		}()
+		defer func() {
+			if d.edge != nil && d.edge.release != nil {
+				d.edge.release()
+			}
+		}()
 		if err := p.Edge.decide(r, u, d); err != nil {
 			p.Logf("agent proxy: %s %s: %v", r.Method, u.Path, err)
-			w.WriteHeader(http.StatusBadGateway)
+			writeAPIError(w, http.StatusBadGateway, err.Error())
 			return
 		}
 		if d.edge != nil && d.edge.inference {
@@ -406,12 +411,21 @@ type quotaFallback struct {
 	proxy *Proxy
 }
 
-func (q quotaFallback) RoundTrip(r *http.Request) (*http.Response, error) {
-	resp, err := q.next.RoundTrip(r)
+func (q quotaFallback) RoundTrip(r *http.Request) (resp *http.Response, err error) {
+	d, _ := r.Context().Value(ctxKey{}).(*decision)
+	if d != nil && d.edge != nil && d.edge.release != nil {
+		es := d.edge
+		defer func() {
+			defer es.release()
+			if err == nil && resp != nil && resp.StatusCode >= 200 && resp.StatusCode < 300 && es.served.model != "" {
+				q.proxy.Edge.pins.set(es.pinKey, es.served, time.Now())
+			}
+		}()
+	}
+	resp, err = q.next.RoundTrip(r)
 	if err != nil || resp == nil || resp.StatusCode != http.StatusTooManyRequests {
 		return resp, err
 	}
-	d, _ := r.Context().Value(ctxKey{}).(*decision)
 	if d == nil || d.edge == nil || !d.edge.inference {
 		return resp, nil
 	}
@@ -423,14 +437,14 @@ func (q quotaFallback) RoundTrip(r *http.Request) (*http.Response, error) {
 		}
 		tried[failed] = true
 		now := time.Now()
-		q.proxy.Edge.noteQuotaBackoff(failed, d.edge.servedModel, resp.Header.Get("Retry-After"))
+		q.proxy.Edge.noteQuotaBackoff(failed, d.edge.served.model, resp.Header.Get("Retry-After"))
 		if !d.edge.decoded {
 			return resp, nil
 		}
 		var lastBlocked *http.Response
 		var retryReq *http.Request
 		for {
-			nextTarget, ok := q.proxy.Edge.nextFallback(d.edge.chain, failed, tried, d.edge.reqModel, now)
+			pin, ok := q.proxy.Edge.nextFallback(d.edge, failed, " (quota fallback)", tried, now, false)
 			if !ok {
 				if lastBlocked != nil {
 					drainResponse(resp)
@@ -438,16 +452,17 @@ func (q quotaFallback) RoundTrip(r *http.Request) (*http.Response, error) {
 				}
 				return resp, nil
 			}
+			nextTarget := pin.target
 			tried[nextTarget] = true
 			billed := billingProfile(nextTarget, q.proxy.Profile)
 			if limit, spent, exceeded := q.proxy.gateBudget(d, billed); exceeded {
-				q.proxy.Logf("agent proxy: fallback blocked %s %s on %s (monthly budget $%.2f / $%.2f)", r.Method, d.edge.origPath, billed, spent, limit)
+				q.proxy.Logf("agent proxy: fallback blocked %s %s on %s (monthly budget $%.2f / $%.2f)", r.Method, d.edge.origin.Path, billed, spent, limit)
 				lastBlocked, _ = budgetErrorResponse(r, billed, spent, limit)
 				continue
 			}
 			drainResponse(resp)
 			var prepErr error
-			retryReq, prepErr = q.proxy.Edge.prepareFallback(r, d, nextTarget, billed)
+			retryReq, prepErr = q.proxy.Edge.prepareFallback(r, d, pin, billed)
 			if prepErr != nil {
 				q.proxy.Edge.logf("fallback  %s -> %s failed: %v", failed, nextTarget, prepErr)
 				return nil, prepErr

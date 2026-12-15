@@ -7,6 +7,27 @@ import (
 	"testing"
 )
 
+// setModel points the body's model at what served says; true if it changed.
+func (r modelRule) setModel(p *ordjson.Obj) bool {
+	model, ok := str(p, "model")
+	if !ok {
+		return false
+	}
+	if s := r.served(model); s != "" && s != model {
+		p.Set("model", s)
+		return true
+	}
+	return false
+}
+
+// normalizeBody rewrites first-party-only fields of an inference body in place
+// for a routed target; true if anything changed.
+func normalizeBody(p *ordjson.Obj, r modelRule) bool {
+	r.family = true
+	changed := r.setModel(p)
+	return makePortable(p, false) || changed
+}
+
 func mustObj(t *testing.T, s string) *ordjson.Obj {
 	t.Helper()
 	v, err := ordjson.Parse([]byte(s))

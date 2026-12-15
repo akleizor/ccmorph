@@ -77,14 +77,16 @@ func chatNow(static map[string]bool, file string) map[string]bool {
 	return set
 }
 
-// modelSet is a comma-, space- or newline-separated list of model ids as a set.
+// modelSet is a comma-, space- or newline-separated list of model ids as a set,
+// each under the one window-marker strip the request side uses, so a listed id
+// and the id the client sends agree whichever side carries the marker.
 func modelSet(list string) map[string]bool {
 	set := map[string]bool{}
 	for _, m := range strings.FieldsFunc(list, func(r rune) bool {
 		return r == ',' || r == ' ' || r == '\t' || r == '\n' || r == '\r'
 	}) {
 		if m != "" {
-			set[m] = true
+			set[modelid.TrimWindowMarker(m)] = true
 		}
 	}
 	return set
@@ -281,7 +283,11 @@ const carrierPrefix = "cliproxy-reasoning-details:"
 // without thinking and redacted_thinking blocks in assistant turns (a gateway
 // that spreads a conversation over backends cannot verify another's signatures).
 // nil when the request carries none. The status code alone triggers it, so the
-// response is not read.
+// response is not read: gateway 400 texts differ and some are opaque, and the
+// request's structure is the only portable signal. An unrelated 400 therefore
+// costs one speculative request at most; when the resend is refused too, the
+// shim gives the client the first 400 (shim/server.go), so the real error is
+// never replaced by the repair's own refusal.
 func resendWithoutThinking(request, _ []byte) []byte { return stripThinking(request, nil) }
 
 // stripThinking is resendWithoutThinking, except that when the request's model

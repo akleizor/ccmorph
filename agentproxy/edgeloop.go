@@ -1,6 +1,7 @@
 package agentproxy
 
 import (
+	"context"
 	"sync"
 	"time"
 
@@ -44,10 +45,17 @@ func midLoop(p *ordjson.Obj) bool {
 	return false
 }
 
-// loopPin is the route one conversation's current loop is on.
+// producer is the resolved destination, not the currently configured route.
+// Keep the endpoint snapshot so a same-profile handoff cannot move a live loop.
+type producer struct {
+	target, model string
+	base, key     string
+}
+
 type loopPin struct {
-	target, via string
-	seen        time.Time
+	producer
+	via  string
+	seen time.Time
 }
 
 // Pins live in memory only. One idle for pinTTL is dropped (a request after
@@ -59,8 +67,38 @@ var (
 )
 
 type loopPins struct {
-	mu sync.Mutex
-	m  map[string]loopPin
+	mu     sync.Mutex
+	m      map[string]loopPin
+	active map[string]chan struct{}
+}
+
+// begin serializes selection and successful publication for this conversation
+// until upstream response headers arrive. Other conversations can run freely.
+func (l *loopPins) begin(ctx context.Context, key string) (func(), error) {
+	for {
+		l.mu.Lock()
+		prev := l.active[key]
+		if prev == nil {
+			if l.active == nil {
+				l.active = make(map[string]chan struct{})
+			}
+			turn := make(chan struct{})
+			l.active[key] = turn
+			l.mu.Unlock()
+			return sync.OnceFunc(func() {
+				l.mu.Lock()
+				delete(l.active, key)
+				close(turn)
+				l.mu.Unlock()
+			}), nil
+		}
+		l.mu.Unlock()
+		select {
+		case <-prev:
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		}
+	}
 }
 
 // pinKey names one conversation: a subagent shares its session's header, and
@@ -72,13 +110,12 @@ func (l *loopPins) get(key string, now time.Time) (loopPin, bool) {
 	defer l.mu.Unlock()
 	p, ok := l.m[key]
 	if ok && now.Sub(p.seen) > pinTTL {
-		delete(l.m, key)
 		return loopPin{}, false
 	}
 	return p, ok
 }
 
-func (l *loopPins) set(key, target, via string, now time.Time) {
+func (l *loopPins) set(key string, pin loopPin, now time.Time) {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	if l.m == nil {
@@ -100,5 +137,6 @@ func (l *loopPins) set(key, target, via string, now time.Time) {
 			delete(l.m, oldest)
 		}
 	}
-	l.m[key] = loopPin{target, via, now}
+	pin.seen = now
+	l.m[key] = pin
 }

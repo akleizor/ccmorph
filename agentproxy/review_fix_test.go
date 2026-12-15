@@ -342,7 +342,6 @@ func TestPickModelIsResolvedThroughTiers(t *testing.T) {
 // the pick's model is not forced onto the route.
 func TestALostEndpointPickDoesNotForceItsModelOnTheRoute(t *testing.T) {
 	r := newEdgeRig(t, nil)
-	r.word(t, "account")
 	if err := LeavePick(r.e.AgentsDir(), "s1", "Fix parse()", Pick{Word: "ghost", Model: "kimi-k3"}); err != nil {
 		t.Fatal(err)
 	}

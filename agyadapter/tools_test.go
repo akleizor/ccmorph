@@ -897,6 +897,30 @@ func TestParserAndProtocolHardening(t *testing.T) {
 		}
 	})
 
+	t.Run("unknown non-thinking content blocks leave omission markers", func(t *testing.T) {
+		content := []any{
+			map[string]any{"type": "server_tool_use", "id": "srvtoolu_1", "name": "web_search", "input": map[string]any{"query": "x"}},
+			map[string]any{"type": "web_search_tool_result", "tool_use_id": "srvtoolu_1", "content": []any{}},
+			map[string]any{"type": "thinking", "thinking": "internal reasoning", "signature": "sig"},
+			map[string]any{"type": "text", "text": "visible answer"},
+			"not-an-object",
+		}
+		got := flattenContent(content, nil, nil)
+		for _, want := range []string{
+			"[server_tool_use content block omitted: unsupported type]",
+			"[web_search_tool_result content block omitted: unsupported type]",
+			"visible answer",
+			"[unknown content block omitted: not an object]",
+		} {
+			if !strings.Contains(got, want) {
+				t.Fatalf("flattened content missing %q: %q", want, got)
+			}
+		}
+		if strings.Contains(got, "internal reasoning") {
+			t.Fatalf("thinking must stay silent, got: %q", got)
+		}
+	})
+
 	t.Run("mapUpstreamStopReason maps max_tokens and refusal", func(t *testing.T) {
 		if got := mapUpstreamStopReason("max_tokens"); got != "max_tokens" {
 			t.Fatalf("max_tokens -> %q", got)

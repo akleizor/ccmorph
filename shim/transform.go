@@ -12,9 +12,11 @@ import (
 
 // --- response side: tool_use ids, empty thinking, model identity -------------
 
-// walker finds the edits one response body needs: every tool_use id made
-// unique, malformed empty thinking blocks removed, and the message's model
+// walker finds the edits one response body needs: every protocol tool_use id
+// made unique, malformed empty thinking blocks removed, and the message's model
 // renamed to the Anthropic id the client asked under. It never builds a tree.
+// noDrop marks the inside of a tool_use input: that is the tool's own data, not
+// protocol, so nothing in it is renamed or removed.
 type walker struct {
 	b         []byte
 	s         *Server
@@ -53,7 +55,7 @@ func (w *walker) object(i, depth int, noDrop bool, mode int, _ bool) int {
 	}
 	toolUse := typ == "tool_use"
 	idIdx, contentIdx, msgIdx, modelIdx := -1, -1, -1, -1
-	if toolUse && !w.keepIDs {
+	if toolUse && !w.keepIDs && !noDrop {
 		if k := lastIndex(ms, "id"); k >= 0 && w.b[ms[k].Value.Start] == '"' {
 			idIdx = k
 		}

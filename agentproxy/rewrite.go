@@ -92,7 +92,7 @@ func rewriteBody(body []byte, pick string, t Target) []byte {
 	if err != nil || !ok {
 		return body
 	}
-	changed := false
+	changed := normalizeWindowMarker(p)
 	asked, _ := str(p, "model")
 	if m := servedModel(pick, asked, t.Tiers); m != "" && m != asked {
 		p.Set("model", m)
@@ -104,6 +104,21 @@ func rewriteBody(body []byte, pick string, t Target) []byte {
 	return reencode(body, p, changed)
 }
 
+// normalizeWindowMarker drops ccmorph's trailing context-window marker from
+// the body's model; true if it did. The marker is ccmorph's own spelling and
+// never part of an id any route serves, so no target should receive it.
+func normalizeWindowMarker(p *ordjson.Obj) bool {
+	m, ok := str(p, "model")
+	if !ok {
+		return false
+	}
+	if bare := modelid.TrimWindowMarker(m); bare != m {
+		p.Set("model", bare)
+		return true
+	}
+	return false
+}
+
 // reencode is p as bytes when it changed, else the original body.
 func reencode(body []byte, p *ordjson.Obj, changed bool) []byte {
 	if !changed {
@@ -113,30 +128,40 @@ func reencode(body []byte, p *ordjson.Obj, changed bool) []byte {
 }
 
 // makePortable drops from p what only first party accepts and reports whether
-// it changed anything: the display mode streamed thinking asks for, the cache
-// breakpoints' scope, and the per-turn fields of the billing header (they
-// rewrite the whole prompt each turn, so no endpoint's cache survives them).
+// it changed anything: ccmorph's own context-window marker on the model (never
+// part of an id a route serves), the display mode streamed thinking asks for,
+// the cache breakpoints' scope, and the per-turn fields of the billing header
+// (they rewrite the whole prompt each turn, so no endpoint's cache survives
+// them).
 // serverTools also drops Anthropic's server tools (web search, the advisor):
 // typed, with no input_schema, which another endpoint refuses the whole request
-// for, and no gateway session ever sends them.
+// for, and no gateway session ever sends them. With them go the history's
+// server_tool_use and server tool result blocks, which that endpoint cannot
+// read either, and a tool_choice that named a tool the drop removed. A route
+// that may serve those tools keeps both by calling with serverTools false;
+// the launcher's agent proxy calls with true.
 func makePortable(p *ordjson.Obj, serverTools bool) bool {
-	changed := false
+	changed := normalizeWindowMarker(p)
 	if th := child(p, "thinking"); th != nil && field(th, "display") == "updates" {
 		th.Set("display", "omitted")
 		changed = true
 	}
-	if l := list(p, "tools"); serverTools && l != nil {
-		kept := l[:0:0]
-		for _, t := range l {
-			if m, ok := t.(*ordjson.Obj); ok && field(m, "input_schema") == nil && field(m, "type") != nil && field(m, "type") != "custom" {
-				continue
+	if serverTools {
+		if l := list(p, "tools"); l != nil {
+			kept := l[:0:0]
+			for _, t := range l {
+				if m, ok := t.(*ordjson.Obj); ok && field(m, "input_schema") == nil && field(m, "type") != nil && field(m, "type") != "custom" {
+					continue
+				}
+				kept = append(kept, t)
 			}
-			kept = append(kept, t)
+			if len(kept) != len(l) {
+				p.Set("tools", kept)
+				changed = true
+			}
 		}
-		if len(kept) != len(l) {
-			p.Set("tools", kept)
-			changed = true
-		}
+		changed = dropServerToolHistory(p) || changed
+		changed = sanitizeToolChoice(p) || changed
 	}
 	for _, f := range []string{"system", "messages", "tools"} {
 		if v, ok := p.Get(f); ok {
@@ -154,6 +179,95 @@ func makePortable(p *ordjson.Obj, serverTools bool) bool {
 		}
 	}
 	return changed
+}
+
+// filterMessageBlocks removes blocks matching drop from messages (assistant
+// turns only when assistantOnly is true), allocating a new content slice only
+// when a message actually drops a block. An emptied message keeps a text
+// placeholder because neither API accepts an empty turn.
+func filterMessageBlocks(p *ordjson.Obj, assistantOnly bool, drop func(*ordjson.Obj) bool) bool {
+	changed := false
+	for _, m := range list(p, "messages") {
+		msg, ok := m.(*ordjson.Obj)
+		if !ok {
+			continue
+		}
+		if assistantOnly {
+			if role, _ := str(msg, "role"); role != "assistant" {
+				continue
+			}
+		}
+		content, ok := field(msg, "content").([]any)
+		if !ok {
+			continue
+		}
+		var kept []any
+		for i, b := range content {
+			if blk, ok := b.(*ordjson.Obj); ok && drop(blk) {
+				if kept == nil {
+					kept = make([]any, 0, len(content)-1)
+					kept = append(kept, content[:i]...)
+				}
+				continue
+			}
+			if kept != nil {
+				kept = append(kept, b)
+			}
+		}
+		if kept == nil {
+			continue
+		}
+		changed = true
+		if len(kept) == 0 {
+			kept = []any{placeholderBlock()}
+		}
+		msg.Set("content", kept)
+	}
+	return changed
+}
+
+// dropServerToolHistory removes server tool blocks from message history, for
+// an endpoint whose tools no longer declare them; true if it did.
+func dropServerToolHistory(p *ordjson.Obj) bool {
+	return filterMessageBlocks(p, false, serverToolBlock)
+}
+
+// serverToolBlock is whether b is a server tool's use or result block. A
+// client tool's tool_use/tool_result pair is never one.
+func serverToolBlock(b *ordjson.Obj) bool {
+	t, _ := str(b, "type")
+	return strings.HasSuffix(t, "_tool_use") || strings.HasSuffix(t, "_tool_result")
+}
+
+// sanitizeToolChoice drops a tool_choice that cannot name a tool the body now
+// declares: type "tool" whose name is not there, or type "any" with no tools
+// left. "none" and the default stay valid with no tools. True if it dropped it.
+func sanitizeToolChoice(p *ordjson.Obj) bool {
+	tc := child(p, "tool_choice")
+	if tc == nil {
+		return false
+	}
+	typ, _ := str(tc, "type")
+	if typ != "tool" && typ != "any" {
+		return false
+	}
+	names := map[string]bool{}
+	for _, t := range list(p, "tools") {
+		if m, ok := t.(*ordjson.Obj); ok {
+			if n, ok := str(m, "name"); ok {
+				names[n] = true
+			}
+		}
+	}
+	if typ == "tool" {
+		if name, _ := str(tc, "name"); name != "" && names[name] {
+			return false
+		}
+	}
+	if len(names) > 0 && typ == "any" {
+		return false
+	}
+	return del(p, "tool_choice")
 }
 
 func dropCacheScope(node any) bool {

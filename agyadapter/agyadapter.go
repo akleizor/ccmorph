@@ -803,6 +803,11 @@ func textOf(v any) string {
 	return flattenContent(v, nil, nil)
 }
 
+// flattenContent renders Anthropic system or message content into text. Prior
+// tool calls stay prose records ("[tool call ...]"); the seeded/handoff
+// preamble tells the model those lines are history, never invocations. Unknown
+// non-thinking blocks leave an explicit omission marker instead of evaporating,
+// so a message whose blocks are all unsupported never becomes an empty request.
 func flattenContent(v any, media *[]mediaAttachment, toolNames map[string]string) string {
 	switch x := v.(type) {
 	case nil:
@@ -814,16 +819,21 @@ func flattenContent(v any, media *[]mediaAttachment, toolNames map[string]string
 		for _, raw := range x {
 			block, ok := raw.(map[string]any)
 			if !ok {
+				parts = append(parts, "[unknown content block omitted: not an object]")
 				continue
 			}
 			switch block["type"] {
 			case "text":
 				if t, ok := block["text"].(string); ok {
 					parts = append(parts, t)
+				} else {
+					parts = append(parts, "[text content block omitted: text is not a string]")
 				}
 			case "tool_reference":
 				if name, ok := block["tool_name"].(string); ok && name != "" {
 					parts = append(parts, "[tool reference "+name+"]")
+				} else {
+					parts = append(parts, "[tool reference omitted: missing tool_name]")
 				}
 			case "tool_use":
 				name, _ := block["name"].(string)
@@ -887,6 +897,13 @@ func flattenContent(v any, media *[]mediaAttachment, toolNames map[string]string
 			case "thinking", "redacted_thinking":
 				// Internal model reasoning from an earlier turn is not replayed
 				// as user-visible prompt prose.
+			default:
+				typ, _ := block["type"].(string)
+				if typ == "" {
+					parts = append(parts, "[unknown content block omitted: missing type]")
+				} else {
+					parts = append(parts, "["+typ+" content block omitted: unsupported type]")
+				}
 			}
 		}
 		return strings.Join(parts, "\n")

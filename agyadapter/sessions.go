@@ -106,9 +106,10 @@ func (c sessionConfig) compatibleWith(want sessionConfig, wantTools []toolDef, c
 }
 
 // acpSeedFormatVersion versions the systemPrompt.append transcript wrapper so
-// persisted seeded sessions from an older wrapper format start cleanly fresh
-// instead of resuming with a mismatched systemPrompt.append string.
-const acpSeedFormatVersion = 2
+// persisted seeded sessions from an older wrapper format (including the plain
+// "[tool call ...]" history form) start cleanly fresh instead of resuming with
+// a mismatched systemPrompt.append string.
+const acpSeedFormatVersion = 3
 
 // acpSession records the conversation state held inside an ACP session so a
 // follow-up request can either continue the session in place, fork from an

@@ -75,6 +75,8 @@ func TestResendWithoutThinking(t *testing.T) {
 			`{"messages":[{"role":"assistant","content":[{"type":"text","text":"."}]}]}`},
 		{"user turns are not touched",
 			`{"messages":[{"role":"user","content":[{"type":"thinking"}]}]}`, ""},
+		{"thinking inside tool input is data",
+			`{"messages":[{"role":"assistant","content":[{"type":"tool_use","name":"E","input":{"x":{"type":"thinking"}}}]}]}`, ""},
 		{"no thinking", `{"messages":[{"role":"assistant","content":"x"}]}`, ""},
 		{"top-level thinking config is not a block", `{"thinking":{"type":"enabled"},"messages":[]}`, ""},
 		{"not an object", `[]`, ""},
