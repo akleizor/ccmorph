@@ -7,6 +7,12 @@
 
 ## Unreleased
 
+## v0.6.26 — 2026-12-15
+
+### Added
+
+- `router`, `agentproxy`: support explicit `(profile, model, effort)` pinning on native Claude Code `Agent` calls — including non-alias gateway models and `subagent_type: "fork"` — via a leading `@ccmorph <profile>[/<model>] [effort=<level>]` (or `profile=/model=/effort=`) directive line in `prompt`. `PreToolUse` strips the directive line, bypasses auto-router restrictions, stages a `Strict: true` pick when routed through RC edge or launcher `agentproxy`, and fails closed (`deny` / 502 / direct 429) without silent fallback; `agentproxy.Claim` now matches forked subagents on `messages[len-1]` (both exact text blocks and boilerplate-wrapped directives) (#1503).
+
 ## v0.6.25 — 2026-12-15
 
 ### Changed
