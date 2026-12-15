@@ -71,6 +71,15 @@ func TestHopTargetSkipsTheCoreLauncher(t *testing.T) {
 	if got := HopTarget(tab, 200, 204); got != 202 {
 		t.Fatalf("a bare comm name must be found too, got %d", got)
 	}
+	// The launcher running under its public `ccmorph` name is skipped identically.
+	tab[201] = psRow{ppid: 200, comm: "/Users/u/.config/ccmorph/bin/ccmorph"}
+	if got := HopTarget(tab, 200, 204); got != 202 {
+		t.Fatalf("a ccmorph-named launcher must be skipped too, got %d", got)
+	}
+	tab[201] = psRow{ppid: 200, comm: "ccmorph"}
+	if got := HopTarget(tab, 200, 204); got != 202 {
+		t.Fatalf("a bare ccmorph comm must be skipped too, got %d", got)
+	}
 	// A core with nothing but shells below it has no Claude Code to end.
 	tab[202] = psRow{ppid: 201, comm: "sh"}
 	if got := HopTarget(tab, 200, 204); got != 0 {

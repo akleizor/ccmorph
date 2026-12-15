@@ -333,8 +333,8 @@ func routeHoldUsers(pid int) (users string, role holdRole, ok bool) {
 		return "", holdNone, false
 	}
 	exe, argv, ok := imageOf(pid)
-	if !ok || len(argv) == 0 || filepath.Base(exe) != launcherComm ||
-		filepath.Base(argv[0]) != launcherComm {
+	if !ok || len(argv) == 0 || !isLauncherComm(filepath.Base(exe)) ||
+		!isLauncherComm(filepath.Base(argv[0])) {
 		return "", holdNone, false
 	}
 	switch {

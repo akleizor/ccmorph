@@ -2413,6 +2413,15 @@ func storeTestLauncher(t *testing.T, name, conf, settings string) *launcher {
 	return &launcher{dir: state, profileDirs: profiles}
 }
 
+func TestLibexecForExecutableHandlesHardlinkedBin(t *testing.T) {
+	if got := libexecForExecutable("/opt/ccmorph/bin/ccmorph"); got != "/opt/ccmorph/libexec" {
+		t.Fatalf("bin/ccmorph -> %q, want /opt/ccmorph/libexec", got)
+	}
+	if got := libexecForExecutable("/opt/ccmorph/libexec/ccmorph-core"); got != "/opt/ccmorph/libexec" {
+		t.Fatalf("libexec/ccmorph-core -> %q, want /opt/ccmorph/libexec", got)
+	}
+}
+
 // TestOneCommandParsesAProfileStoreOnce is #478: one command stacks three to
 // six reads of the same profile's conf, settings layer and shared settings —
 // inspect reads its model, effort and projection; doctor adds each tier's

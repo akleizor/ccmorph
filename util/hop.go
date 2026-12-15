@@ -144,11 +144,16 @@ func psProcessTable(ctx context.Context) map[int]psRow {
 
 var shellComm = regexp.MustCompile(`^-?(zsh|bash|sh|dash)$`)
 
-// launcherComm is the Go launcher. claude runs as its child (the core's
-// claude-session execs into it), so it stands between the relay and Claude Code
-// and must never be the hop's target: TERM to it is read as a signal this launch
-// forwarded, which discards the queued switch.
+// launcherComm is the core binary's name in libexec/; isLauncherComm matches
+// both the public `ccmorph` command name and `ccmorph-core`. claude runs as its
+// child (the core's claude-session execs into it), so it stands between the
+// relay and Claude Code and must never be the hop's target: TERM to it is read
+// as a signal this launch forwarded, which discards the queued switch.
 const launcherComm = "ccmorph-core"
+
+func isLauncherComm(base string) bool {
+	return base == launcherComm || base == "ccmorph"
+}
 
 // ProcTable is one read of the process table, for a command that asks more
 // than one question of the same machine: a hop asks which profile this session
@@ -176,7 +181,7 @@ func HopTarget(t ProcTable, relay, pid int) int {
 			// Nearest the relay first.
 			for i := len(chain) - 1; i >= 0; i-- {
 				base := filepath.Base(t[chain[i]].comm)
-				if !shellComm.MatchString(base) && base != launcherComm {
+				if !shellComm.MatchString(base) && !isLauncherComm(base) {
 					return chain[i]
 				}
 			}
