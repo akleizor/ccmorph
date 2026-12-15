@@ -487,6 +487,19 @@ func (l *launcher) runVerb(args []string) int {
 		"_CCMORPH_INTERACTIVE="+map[bool]string{true: "1", false: "0"}[interactive],
 		"CCMORPH_SUBCOMMAND_LAUNCH="+sub)
 	core := filepath.Join(l.libexec, "ccmorph-core")
+	// When the configured core is this same executable (the normal case for
+	// `ccmorph run`), stay in-process: same PID, no extra execve, and the
+	// process keeps its `ccmorph` name (so tmux/ps never see `ccmorph-core`).
+	// A different target (a test stub or a redirected CCMORPH_LIB_DIR install)
+	// still execs that binary.
+	if exe, err := os.Executable(); err == nil && paths.SameFile(exe, core) {
+		for _, e := range env {
+			if k, v, ok := strings.Cut(e, "="); ok {
+				os.Setenv(k, v)
+			}
+		}
+		return Main(args)
+	}
 	base := os.Environ()
 	for _, e := range env {
 		k, _, _ := strings.Cut(e, "=")

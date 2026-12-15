@@ -282,7 +282,7 @@ func adapterSession(t map[int]psRow, profile string) string {
 			continue
 		}
 		if ci := execIndex(argv); ci >= 0 {
-			if base := filepath.Base(argv[ci]); base != "ccmorph-core" {
+			if base := filepath.Base(argv[ci]); !isLauncherComm(base) {
 				children = append(children, fmt.Sprintf("%d:%s", cpid, base))
 				shimChild = shimChild || base != "cliproxyapi"
 			}

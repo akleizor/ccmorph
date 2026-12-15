@@ -210,6 +210,17 @@ func fromEnv() *launcher {
 	return l
 }
 
+// libexecForExecutable maps a resolved binary path to the install's libexec/
+// directory. When bin/ccmorph is hard-linked to libexec/ccmorph-core, exe sits
+// in <root>/bin; otherwise it sits directly in <root>/libexec.
+func libexecForExecutable(exe string) string {
+	dir := filepath.Dir(exe)
+	if filepath.Base(dir) == "bin" {
+		return filepath.Join(filepath.Dir(dir), "libexec")
+	}
+	return dir
+}
+
 // handoff is the _CCMORPH_* env fromEnv consumed, for a core child that reads it again.
 func (l *launcher) handoff() []string {
 	return []string{"_CCMORPH_DIR=" + l.dir, "_CCMORPH_LIB_DIR=" + l.libDir,
@@ -240,7 +251,7 @@ func (l *launcher) defaultPaths() {
 			if r, err := filepath.EvalSymlinks(exe); err == nil {
 				exe = r
 			}
-			l.libexec = filepath.Dir(exe)
+			l.libexec = libexecForExecutable(exe)
 		}
 	}
 	if l.libDir == "" {

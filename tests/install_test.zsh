@@ -801,9 +801,12 @@ env -i HOME="$d/home" ZDOTDIR="$d/home" PATH="$d/bin:/usr/bin:/bin:/opt/homebrew
 [[ -x "$d/home/otherxdg/ccmorph/libexec/ccmorph-core" && ! -e "$d/home/.config/ccmorph/libexec" ]] \
   && ok "xdg-install: the runtime lives only under the exported root" \
   || fail "xdg-install: runtime not where the exported XDG_CONFIG_HOME put it"
-[[ "$(readlink "$d/home/.local/bin/ccmorph")" == "$d/home/otherxdg/ccmorph/libexec/ccmorph-core" ]] \
-  && ok "xdg-install: the command links to the core where the install put it" \
-  || fail "xdg-install: the command does not link to the installed core"
+[[ "$(readlink "$d/home/.local/bin/ccmorph")" == "$d/home/otherxdg/ccmorph/bin/ccmorph" ]] \
+  && ok "xdg-install: the command links to the installed bin/ccmorph" \
+  || fail "xdg-install: the command does not link to the installed bin/ccmorph"
+[[ "$d/home/otherxdg/ccmorph/bin/ccmorph" -ef "$d/home/otherxdg/ccmorph/libexec/ccmorph-core" && ! -L "$d/home/otherxdg/ccmorph/bin/ccmorph" ]] \
+  && ok "xdg-install: bin/ccmorph is hard-linked to libexec/ccmorph-core" \
+  || fail "xdg-install: bin/ccmorph is not a hard link to libexec/ccmorph-core"
 run_version "$d"; rc=$?
 (( rc == 0 )) && grep -qE '^ccmorph [0-9]' "$d/out" \
   && ok "xdg-install: --version answers with the variable gone" \

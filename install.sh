@@ -353,7 +353,7 @@ if [ "${1:-}" = "--uninstall" ]; then
   if [ ! -d "$CONFIG_DIR/libexec" ] && [ -L "$BIN_DIR/ccmorph" ]; then
     _un_core="$(readlink -- "$BIN_DIR/ccmorph")"
     case $_un_core in
-      /*/libexec/ccmorph-core)
+      /*/libexec/ccmorph-core|/*/bin/ccmorph)
         _p_h "$_un_core"; _p_h "$REPLY"
         [ -d "$REPLY/libexec" ] && CONFIG_DIR=$REPLY ;;
     esac
@@ -1398,11 +1398,19 @@ _link() {
   printf '%s\n' "ccmorph install: could not place $2" >&2
   return 1
 }
-# The command is the core itself, run under the name ccmorph: links, so the core
-# finds lib/, libexec/ and share/ from where it really lives. The install root's
-# own bin/ccmorph is relative, so the tree still works when it is moved whole.
-[ "$SRC" = "$CONFIG_REAL" ] || _link ../libexec/ccmorph-core "$CONFIG_DIR/bin/ccmorph"
-_link "$CONFIG_DIR/libexec/ccmorph-core" "$BIN_DIR/ccmorph"
+# _hardlink SRC DST: make DST a hard link to SRC by atomic rename (same inode,
+# zero extra disk space, and macOS proc_name() / tmux reports DST's own name
+# `ccmorph` instead of resolving a symlink to `ccmorph-core`). Returns non-zero
+# if hard-linking fails so the caller can fall back to a symlink.
+_hardlink() {
+  local tmp h
+  _p_h "$2"; h=$REPLY
+  _p_t "$2"
+  tmp="$h/.$REPLY.new.$$"
+  if ln "$1" "$tmp" 2>/dev/null && mv -f "$tmp" "$2"; then return 0; fi
+  rm -f "$tmp"
+  return 1
+}
 # The opt-in reference, so a host can see every seam without reading the source.
 # Copied, never activated: local.sh itself stays absent until someone writes it.
 # Same directory guard as above: in-place, this is a copy onto itself.
@@ -1420,6 +1428,16 @@ if [ "$REPLY" != "$CONFIG_REAL/libexec/ccmorph-core" ]; then
   _replace "$_core_src" "$CONFIG_DIR/libexec/ccmorph-core"
 fi
 chmod +x "$CONFIG_DIR/libexec/ccmorph-core"
+# The command is the core itself, run under the name ccmorph: hard-linked in
+# bin/ccmorph (same inode, keeps `ccmorph` as the OS process name in tmux/ps;
+# re-linked on every install so an atomic core replacement never leaves a stale
+# inode), with BIN_DIR/ccmorph linked to it so the core finds lib/, libexec/
+# and share/ from where it really lives.
+if [ "$SRC" != "$CONFIG_REAL" ]; then
+  _hardlink "$CONFIG_DIR/libexec/ccmorph-core" "$CONFIG_DIR/bin/ccmorph" \
+    || _link ../libexec/ccmorph-core "$CONFIG_DIR/bin/ccmorph"
+fi
+_link "$CONFIG_DIR/bin/ccmorph" "$BIN_DIR/ccmorph"
 # The command now finds its install by following its own link, so the record
 # an older release kept beside it (#834) is dead wiring. Also remove the
 # retired router plugin .mcp.json so Claude Code uses native Agent routing.
