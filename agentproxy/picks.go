@@ -113,21 +113,13 @@ func LeavePickExclusive(dir, session, prompt string, p Pick) error {
 		return err
 	}
 	sweep(folder, time.Now().Add(-pendingTTL))
-	b := marshalPick(prompt, p)
-	f, err := os.CreateTemp(folder, ".pick.*.tmp")
-	if err != nil {
-		return err
-	}
-	tmp := f.Name()
-	defer os.Remove(tmp)
-	if _, err := f.Write(b); err != nil {
-		f.Close()
-		return err
-	}
-	if err := f.Close(); err != nil {
-		return err
-	}
-	return os.Link(tmp, filepath.Join(folder, PromptKey(prompt)+".json"))
+	return paths.AtomicWrite(paths.WriteIn{
+		Path:      filepath.Join(folder, PromptKey(prompt)+".json"),
+		Temp:      ".pick.*.tmp",
+		Data:      marshalPick(prompt, p),
+		NoChmod:   true,
+		Exclusive: true,
+	})
 }
 
 func readPickRecord(path string) (pickRecord, bool) {

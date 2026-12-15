@@ -37,6 +37,9 @@ type WriteIn struct {
 	// rename happens only when it returns nil, and its error is the write's.
 	// nil guards nothing.
 	Guard func() error
+	// Exclusive links the temp to Path instead of renaming over it, returning
+	// os.ErrExist when Path already exists.
+	Exclusive bool
 }
 
 // AtomicWrite replaces in.Path's content through a temp file in its own
@@ -78,6 +81,11 @@ func AtomicWrite(in WriteIn) error {
 			os.Remove(tmp)
 			return err
 		}
+	}
+	if in.Exclusive {
+		err := os.Link(tmp, in.Path)
+		os.Remove(tmp)
+		return err
 	}
 	if err := os.Rename(tmp, in.Path); err != nil {
 		os.Remove(tmp)
