@@ -310,6 +310,20 @@ func (p *Proxy) forward(w http.ResponseWriter, r *http.Request, u *url.URL) {
 				// between the check above and the claim.
 				pick, ok = Bound(p.Dir, agent)
 			}
+			if !ok && r.Method == http.MethodPost {
+				// Fail closed if an unbound subagent carries an explicit strict pin
+				// marker whose pending pick was expired or missing (even when no
+				// other pending picks remain in the session folder).
+				if d.plain == nil {
+					_ = d.read(r)
+				}
+				if id, hasMarker := FindPinMarker(d.plain); hasMarker {
+					msg := fmt.Sprintf("agent proxy: explicit pin marker %s has no pending pick (expired or already claimed)", id)
+					p.Logf("agent proxy: %s %s: %s", r.Method, u.Path, msg)
+					writeAPIError(w, http.StatusBadGateway, msg)
+					return
+				}
+			}
 			if ok {
 				if err := p.route(r, d, pick); err != nil {
 					p.Logf("agent proxy: %s %s: %v", r.Method, u.Path, err)

@@ -199,7 +199,7 @@ func PreToolUse(in io.Reader, w io.Writer) {
 			denyPreToolUse(w, err.Error())
 			return
 		}
-		routeAgentPin(w, ev.SessionID, ev.ToolUseID, ev.ToolInput, pin)
+		routeAgentPin(w, ev.SessionID, ev.ToolInput, pin)
 		return
 	}
 	if os.Getenv(WorkerEnv) == "1" { // a worker's own subagents run as it asked

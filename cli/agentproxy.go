@@ -332,6 +332,8 @@ func (h *agentHop) resolver(l *launcher) func(agentproxy.Pick) (agentproxy.Targe
 		if modelid.IsTier(adapterModel) {
 			if mapped := modelid.TrimWindowMarker(t.Tiers[adapterModel]); mapped != "" {
 				adapterModel = mapped
+			} else if pick.Strict {
+				return agentproxy.Target{}, fmt.Errorf("explicit pick %s/%s has no concrete model configured for tier %q; pass a full model ID", pick.Word, pick.Model, adapterModel)
 			}
 		}
 		sa, ok := util.AcquireAdapterForSubagent(core, filepath.Join(dir, "auth"), pick.Word, adapterModel, filepath.Join(dir, pick.Word+".conf"), io.Discard)

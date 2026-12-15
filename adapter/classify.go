@@ -194,7 +194,7 @@ func cachedSelection(base, cache string, cached []Row, required string) []Row {
 			break
 		}
 	}
-	if row == nil || row.staleFallback {
+	if row == nil || (row.staleFallback && !guardedLaunch()) {
 		return nil
 	}
 	if row.Dialect == "unusable" {
@@ -246,7 +246,7 @@ func classify(base, key, cache, required string, auto bool) ([]Row, error) {
 			if required != "" {
 				found := false
 				for _, r := range cached {
-					found = found || (r.Model == required && !unsettled(r) && !r.staleFallback)
+					found = found || (r.Model == required && !unsettled(r))
 				}
 				if !found {
 					die("another classification of %s has held the lock for %ds and %s is still not cached; retry after the active check finishes",
@@ -316,7 +316,7 @@ func classifyLocked(base, key, cache, required string, auto bool) ([]Row, error)
 	var listing []any
 	var models []string
 	fellBackToCache := false
-	if cur, have := known[required]; required != "" && (!have || cur.staleFallback) {
+	if cur, have := known[required]; required != "" && (!have || (cur.staleFallback && !guardedLaunch())) {
 		logf("classifying only the requested model %s on %s (%d cached row(s) kept, no inventory scan)",
 			shim.PyRepr(required), base, len(known))
 		models = knownNames()
@@ -352,9 +352,27 @@ func classifyLocked(base, key, cache, required string, auto bool) ([]Row, error)
 	var fresh []string
 	for _, m := range models {
 		cur, ok := known[m]
-		if !ok || (!fellBackToCache && cur.staleFallback && (required == "" || m == required)) {
+		if !ok {
 			fresh = append(fresh, m)
+			continue
 		}
+		if fellBackToCache || !cur.staleFallback {
+			continue
+		}
+		if required != "" {
+			if m == required && !guardedLaunch() {
+				fresh = append(fresh, m)
+			}
+			continue
+		}
+		// In a no-model auto sweep, only re-probe a stale row if the listing
+		// declares a usable endpoint for it; otherwise keep the working row.
+		if auto {
+			if d, _, _ := declaredVerdict(listing, m); d == "unusable" {
+				continue
+			}
+		}
+		fresh = append(fresh, m)
 	}
 	if len(fresh) > 0 {
 		logf("probing %d new model(s) of %d on %s", len(fresh), len(models), base)
@@ -396,6 +414,17 @@ func classifyLocked(base, key, cache, required string, auto bool) ([]Row, error)
 			r.provisional = r.Dialect != "unusable" && r.Status == 0
 			return r
 		}
+		// Re-probing a staleFallback row is an upgrade attempt: only replace
+		// the working cached row when the fresh probe settled on a usable
+		// dialect (never evict it on transient failure, provisional result, or
+		// noInference).
+		applyProbeResult := func(r Row) {
+			if prev, ok := known[r.Model]; ok && prev.staleFallback &&
+				(r.Dialect == "unusable" || unsettled(r) || strings.HasPrefix(r.Note, noInference)) {
+				return
+			}
+			known[r.Model] = r
+		}
 		if required != "" {
 			row := one(required)
 			// A key the endpoint rejected is not a verdict about the model: the
@@ -404,7 +433,7 @@ func classifyLocked(base, key, cache, required string, auto bool) ([]Row, error)
 			if auto && row.Dialect == "unusable" && (row.Status == 401 || row.Status == 403) {
 				return nil, refusingStatus{row.Status}
 			}
-			known[row.Model] = row
+			applyProbeResult(row)
 		} else {
 			results := make([]Row, len(fresh))
 			sem := make(chan struct{}, jobs)
@@ -420,7 +449,7 @@ func classifyLocked(base, key, cache, required string, auto bool) ([]Row, error)
 			}
 			wg.Wait()
 			for _, r := range results {
-				known[r.Model] = r
+				applyProbeResult(r)
 			}
 		}
 	} else {

@@ -607,9 +607,46 @@ func TestRewriteBodyForPickAppliesProfileTiersAndRejectsBareTierOnStrict(t *test
 	if err != nil || !strings.Contains(string(out2), `"deepseek-chat"`) {
 		t.Fatalf("profile-only pin without tiers must apply DefaultModel: out=%s err=%v", out2, err)
 	}
+	// Same-profile profile-only pin must keep the session's current model instead of switching to DefaultModel.
+	outSame, err := rewriteBodyForPick(body, Pick{Word: "ds", Strict: true}, tDefault, true)
+	if err != nil || !strings.Contains(string(outSame), `"claude-opus-5-5"`) {
+		t.Fatalf("same-profile profile-only pin must keep current model: out=%s err=%v", outSame, err)
+	}
 
 	tAccount := Target{Base: &url.URL{Scheme: "https", Host: anthropicHost}}
 	if _, err := rewriteBodyForPick(body, Pick{Word: "kathy", Model: "sonnet", Strict: true}, tAccount, false); err == nil {
 		t.Fatal("strict bare tier alias with no concrete model should fail closed instead of sending bare 'sonnet'")
+	}
+}
+
+func TestProxyFailsClosed502WhenStrictPinMarkerHasNoPendingPick(t *testing.T) {
+	originHit := false
+	originSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		originHit = true
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer originSrv.Close()
+	ca, err := LoadCA(filepath.Join(t.TempDir(), "ca"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	origin, _ := url.Parse(originSrv.URL)
+	p, err := Start(ca, Options{Dir: filepath.Join(t.TempDir(), "agents"), Origin: origin, Logf: t.Logf})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer p.Close()
+
+	body := `{"model":"claude-opus-5-5","messages":[{"role":"user","content":"Review diff\n\n[ccmorph-pin:0123456789abcdef]"}]}`
+	req, _ := http.NewRequest("POST", "http://127.0.0.1:"+itoa(p.Port())+"/v1/messages", strings.NewReader(body))
+	req.Header.Set(AgentHeader, "expired-agent")
+	req.Header.Set(SessionHeader, "s1")
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusBadGateway || originHit {
+		t.Fatalf("missing strict marker must 502 without hitting origin: status=%d originHit=%v", resp.StatusCode, originHit)
 	}
 }

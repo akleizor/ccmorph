@@ -1035,4 +1035,22 @@ func TestEdgeCrossProducerForkStripsParentThinkingAndRejectsUnresolvedBareTier(t
 	if status, _ := rig.post(t, "/v1/messages", "s1", "tier-bad", "claude-opus-5-5", "Sonnet mismatch"); status != http.StatusBadGateway {
 		t.Fatalf("unresolvable bare tier on strict pick should 502, got %d", status)
 	}
+
+	// Explicit full Claude ID on a strict pick must NOT collapse through the route's family tier (opus -> route-opus).
+	idFull := NewPinMarker()
+	if err := LeaveMarkedPick(rig.e.AgentsDir(), "s1", idFull, Pick{Word: "route", Model: "claude-opus-4-8", Strict: true}); err != nil {
+		t.Fatal(err)
+	}
+	if status, _ := rig.post(t, "/v1/messages", "s1", "full-id-1", "claude-opus-5-5", AppendPinMarker("Explicit full ID", idFull)); status != http.StatusOK {
+		t.Fatalf("explicit full ID strict pick failed: %d", status)
+	}
+	gotFull := <-rig.route
+	if !strings.Contains(string(gotFull.raw), `"claude-opus-4-8"`) {
+		t.Fatalf("strict full ID was collapsed through family tier: %s", gotFull.raw)
+	}
+
+	// Unbound agent carrying an expired/missing strict marker must 502 instead of falling back to route.
+	if status, _ := rig.post(t, "/v1/messages", "s1", "expired-marker", "claude-opus-5-5", AppendPinMarker("Gone", NewPinMarker())); status != http.StatusBadGateway {
+		t.Fatalf("missing strict marker on edge must 502, got %d", status)
+	}
 }

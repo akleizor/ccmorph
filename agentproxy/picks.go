@@ -1,6 +1,7 @@
 package agentproxy
 
 import (
+	"crypto/rand"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
@@ -9,6 +10,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"sort"
 	"strings"
 	"time"
 )
@@ -32,15 +34,83 @@ const SessionHeader = "x-claude-code-session-id"
 const DirEnv = "CCMORPH_AGENT_PROXY"
 
 var (
-	agentID    = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9_-]{0,127}$`)
-	sessionID  = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9_-]{0,127}$`)
-	switchWord = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9_.-]*$`)
+	agentID     = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9_-]{0,127}$`)
+	sessionID   = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9_-]{0,127}$`)
+	switchWord  = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9_.-]*$`)
+	pinMarkerRe = regexp.MustCompile(`\[ccmorph-pin:([0-9a-f]{16})\]`)
 )
 
 const (
-	pendingTTL = 600 * time.Second  // a pick waits this long for its agent's first request
-	boundTTL   = 7 * 24 * time.Hour // a binding is swept this long after its agent was bound
+	pendingTTL       = 600 * time.Second  // an auto-routed pick waits this long for its agent's first request
+	markedPendingTTL = 24 * time.Hour     // a marker-keyed strict pin cannot collide and survives queued approvals
+	boundTTL         = 7 * 24 * time.Hour // a binding is swept this long after its agent was bound
 )
+
+// NewPinMarker returns a fresh 16-hex correlation ID for an explicit strict pin.
+func NewPinMarker() string {
+	var b [8]byte
+	_, _ = rand.Read(b[:])
+	return hex.EncodeToString(b[:])
+}
+
+// AppendPinMarker appends the strict correlation marker to prompt.
+func AppendPinMarker(prompt, id string) string {
+	return strings.TrimRight(prompt, "\r\n") + "\n\n[ccmorph-pin:" + id + "]"
+}
+
+// LeaveMarkedPick stages a strict pick under a disjoint `pin-<id>.json` key in
+// the session's pending folder so neither parallel identical prompts nor
+// auto-router picks can ever collide with or overwrite it.
+func LeaveMarkedPick(dir, session, id string, p Pick) error {
+	if len(id) != 16 {
+		return errors.New("invalid pin marker id")
+	}
+	folder, ok := pendingDir(dir, session)
+	if !ok {
+		return errors.New("no session id for the pick")
+	}
+	if err := os.MkdirAll(folder, 0o700); err != nil {
+		return err
+	}
+	p.Strict = true
+	b, _ := json.Marshal(pickRecord{Pick: p})
+	return paths.AtomicWrite(paths.WriteIn{
+		Path:      filepath.Join(folder, "pin-"+id+".json"),
+		Temp:      ".pick.*.tmp",
+		Data:      b,
+		NoChmod:   true,
+		Exclusive: true,
+	})
+}
+
+func findMarkerInTexts(texts []string) (string, bool) {
+	var found string
+	for _, t := range texts {
+		matches := pinMarkerRe.FindAllStringSubmatch(t, -1)
+		if len(matches) > 0 {
+			found = matches[len(matches)-1][1]
+		}
+	}
+	return found, found != ""
+}
+
+// FindPinMarker reports the explicit strict pin marker carried by the agent
+// request body (Messages[0] for fresh subagents, Messages[len-1] for forks).
+func FindPinMarker(body []byte) (string, bool) {
+	var payload struct {
+		Messages []struct {
+			Content json.RawMessage `json:"content"`
+		} `json:"messages"`
+	}
+	if json.Unmarshal(body, &payload) != nil || len(payload.Messages) == 0 {
+		return "", false
+	}
+	idx := 0
+	if len(payload.Messages) > 1 {
+		idx = len(payload.Messages) - 1
+	}
+	return findMarkerInTexts(messageTexts(payload.Messages[idx].Content))
+}
 
 // Pick is where one subagent's requests go: a switch word (a profile name for
 // this proxy), the model to serve ("" to keep the request's own), whether the
@@ -99,27 +169,6 @@ func LeavePick(dir, session, prompt string, p Pick) error {
 	}
 	b := marshalPick(prompt, p)
 	return paths.AtomicWrite(paths.WriteIn{Path: filepath.Join(folder, PromptKey(prompt)+".json"), Temp: ".pick.*.tmp", Data: b, NoChmod: true})
-}
-
-// LeavePickExclusive is LeavePick that refuses to overwrite an active pending
-// pick for the same prompt in the same session, returning os.ErrExist so the
-// caller can disambiguate parallel calls with identical task bodies.
-func LeavePickExclusive(dir, session, prompt string, p Pick) error {
-	folder, ok := pendingDir(dir, session)
-	if !ok {
-		return errors.New("no session id for the pick")
-	}
-	if err := os.MkdirAll(folder, 0o700); err != nil {
-		return err
-	}
-	sweep(folder, time.Now().Add(-pendingTTL))
-	return paths.AtomicWrite(paths.WriteIn{
-		Path:      filepath.Join(folder, PromptKey(prompt)+".json"),
-		Temp:      ".pick.*.tmp",
-		Data:      marshalPick(prompt, p),
-		NoChmod:   true,
-		Exclusive: true,
-	})
 }
 
 func readPickRecord(path string) (pickRecord, bool) {
@@ -224,6 +273,9 @@ func (c wrappedCandidate) matches(pickLen int, stem string) bool {
 			break
 		}
 		if PromptKey(c.text[i:i+pickLen]) == stem {
+			if strings.HasPrefix(c.text[i+pickLen:], "\n\n[ccmorph-pin:") {
+				continue
+			}
 			return true
 		}
 	}
@@ -232,17 +284,15 @@ func (c wrappedCandidate) matches(pickLen int, stem string) bool {
 
 // Claim binds agent to the pick its prompt names in ITS session's folder, read
 // from the first message of a fresh subagent or the last message of a forked
-// subagent (whose earlier messages carry the parent's history). A rename takes
-// the pick, so one pick binds one agent. Same-session fan-out with one prompt:
-// the first agent takes the pick and the others find none, running on the
-// session's own route -- under-routing, never a foreign pick. Stale picks and
-// bindings are swept here.
+// subagent (whose earlier messages carry the parent's history). Marker-keyed
+// strict picks (`[ccmorph-pin:<16-hex>]`) are matched exclusively by marker ID
+// and never fall through to prompt-hash or wrapped matching.
 func Claim(dir, session, agent string, body []byte, now time.Time) (Pick, bool) {
 	folder, ok := pendingDir(dir, session)
 	if !ok || !agentID.MatchString(agent) {
 		return Pick{}, false
 	}
-	sweepPending(filepath.Join(dir, "pending"), now.Add(-pendingTTL))
+	sweepPending(filepath.Join(dir, "pending"), now)
 	sweep(dir, now.Add(-boundTTL))
 	var payload struct {
 		Messages []struct {
@@ -253,35 +303,60 @@ func Claim(dir, session, agent string, body []byte, now time.Time) (Pick, bool) 
 		return Pick{}, false
 	}
 	var texts, lastTexts []string
+	forkPrefix := 0
 	if len(payload.Messages) == 1 {
 		texts = messageTexts(payload.Messages[0].Content)
 	} else {
+		forkPrefix = len(payload.Messages)
 		lastTexts = messageTexts(payload.Messages[len(payload.Messages)-1].Content)
 		texts = lastTexts
 	}
 	bound := filepath.Join(dir, agent+".json")
-	finishBind := func(rec pickRecord) (Pick, bool) {
-		if len(payload.Messages) > 1 {
-			rec.Pick.ForkPrefix = len(payload.Messages)
-			if b, err := json.Marshal(rec); err == nil {
-				_ = paths.AtomicWrite(paths.WriteIn{Path: bound, Temp: ".bound.*.tmp", Data: b, NoChmod: true})
+	claimPath := func(src string) (Pick, bool) {
+		if forkPrefix == 0 {
+			if os.Rename(src, bound) != nil {
+				return Pick{}, false
 			}
+			return readPick(bound)
+		}
+		// Atomically claim src into a private temp path before publishing bound
+		// with ForkPrefix already populated so Bound() never observes ForkPrefix=0.
+		tmp := filepath.Join(dir, ".claim-"+agent+"-"+NewPinMarker()+".tmp")
+		if os.Rename(src, tmp) != nil {
+			return Pick{}, false
+		}
+		defer os.Remove(tmp)
+		rec, ok := readPickRecord(tmp)
+		if !ok {
+			return Pick{}, false
+		}
+		rec.Pick.ForkPrefix = forkPrefix
+		b, err := json.Marshal(rec)
+		if err != nil {
+			return Pick{}, false
+		}
+		if err := paths.AtomicWrite(paths.WriteIn{Path: bound, Temp: ".bound.*.tmp", Data: b, NoChmod: true}); err != nil {
+			return Pick{}, false
 		}
 		return rec.Pick, true
 	}
+
+	// Marker-keyed strict picks are matched exclusively by their unique marker ID.
+	if markerID, hasMarker := findMarkerInTexts(texts); hasMarker {
+		return claimPath(filepath.Join(folder, "pin-"+markerID+".json"))
+	}
+
 	for _, t := range texts {
 		if strings.TrimSpace(t) == "" {
 			continue
 		}
-		if os.Rename(filepath.Join(folder, PromptKey(t)+".json"), bound) == nil {
-			if rec, ok := readPickRecord(bound); ok {
-				return finishBind(rec)
-			}
-			return Pick{}, false
+		if pick, ok := claimPath(filepath.Join(folder, PromptKey(t)+".json")); ok {
+			return pick, true
 		}
 	}
 	// A fork subagent may wrap the caller's prompt in boilerplate inside a
-	// single text block of the last message. Only scan strict pending picks here.
+	// single text block of the last message. Scan legacy strict prompt-hash picks
+	// longest-first so a shorter prefix cannot shadow a longer prompt.
 	if len(lastTexts) > 0 {
 		entries, err := os.ReadDir(folder)
 		if err == nil && len(entries) > 0 {
@@ -291,9 +366,15 @@ func Claim(dir, session, agent string, body []byte, now time.Time) (Pick, bool) 
 					cands = append(cands, c)
 				}
 			}
+			type pendingItem struct {
+				path string
+				stem string
+				rec  pickRecord
+			}
+			var items []pendingItem
 			for _, e := range entries {
 				name := e.Name()
-				if e.IsDir() || !strings.HasSuffix(name, ".json") {
+				if e.IsDir() || !strings.HasSuffix(name, ".json") || strings.HasPrefix(name, "pin-") {
 					continue
 				}
 				path := filepath.Join(folder, name)
@@ -301,11 +382,14 @@ func Claim(dir, session, agent string, body []byte, now time.Time) (Pick, bool) 
 				if !ok || !rec.Strict || rec.Len <= 0 {
 					continue
 				}
-				stem := strings.TrimSuffix(name, ".json")
+				items = append(items, pendingItem{path: path, stem: strings.TrimSuffix(name, ".json"), rec: rec})
+			}
+			sort.Slice(items, func(i, j int) bool { return items[i].rec.Len > items[j].rec.Len })
+			for _, item := range items {
 				for _, c := range cands {
-					if c.matches(rec.Len, stem) {
-						if os.Rename(path, bound) == nil {
-							return finishBind(rec)
+					if c.matches(item.rec.Len, item.stem) {
+						if pick, ok := claimPath(item.path); ok {
+							return pick, true
 						}
 						break
 					}
@@ -318,7 +402,7 @@ func Claim(dir, session, agent string, body []byte, now time.Time) (Pick, bool) 
 
 // sweepPending sweeps unanswered picks in every session's folder, and a folder
 // left empty; a flat pick from before the session folders existed goes too.
-func sweepPending(pending string, before time.Time) {
+func sweepPending(pending string, now time.Time) {
 	entries, err := os.ReadDir(pending)
 	if err != nil {
 		return
@@ -326,12 +410,29 @@ func sweepPending(pending string, before time.Time) {
 	for _, entry := range entries {
 		path := filepath.Join(pending, entry.Name())
 		if entry.IsDir() {
-			sweep(path, before)
+			sweepPendingFolder(path, now)
 			os.Remove(path) // only when the sweep left it empty
 		} else if strings.HasSuffix(entry.Name(), ".json") {
+			before := now.Add(-pendingTTL)
+			if strings.HasPrefix(entry.Name(), "pin-") {
+				before = now.Add(-markedPendingTTL)
+			}
 			if fi, err := entry.Info(); err == nil && fi.ModTime().Before(before) {
 				os.Remove(path)
 			}
+		}
+	}
+}
+
+func sweepPendingFolder(dir string, now time.Time) {
+	names, _ := filepath.Glob(filepath.Join(paths.GlobQuote(dir), "*.json"))
+	for _, n := range names {
+		before := now.Add(-pendingTTL)
+		if strings.HasPrefix(filepath.Base(n), "pin-") {
+			before = now.Add(-markedPendingTTL)
+		}
+		if fi, err := os.Stat(n); err == nil && fi.ModTime().Before(before) {
+			os.Remove(n)
 		}
 	}
 }
