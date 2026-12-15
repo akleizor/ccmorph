@@ -37,7 +37,7 @@ func readAgy(name, agyPath string) Entry {
 	wg.Add(2)
 	go func() {
 		defer wg.Done()
-		usage, uerr = exec.CommandContext(ctx, agyPath, "usage", "--json").Output()
+		usage, uerr = util.AgyOutput(ctx, agyPath, "usage", "--json")
 	}()
 	go func() {
 		defer wg.Done()
@@ -274,10 +274,20 @@ func agyGroupModels(g agyGroup, models []util.AgyModel) ([]string, error) {
 		}
 	}
 	var ids []string
+	seen := make(map[string]bool)
 	for _, m := range models {
 		for _, n := range names {
 			if m.Name == n || strings.HasPrefix(m.Name, n+" (") {
-				ids = append(ids, m.ID)
+				if !seen[m.ID] {
+					seen[m.ID] = true
+					ids = append(ids, m.ID)
+				}
+				// Mirror agyadapter's bare base ID synthesis so bare IDs are
+				// attributed to the same quota pool and split-pool router profiles.
+				if base, ok := util.StripAgyEffortSuffix(m.ID); ok && !seen[base] {
+					seen[base] = true
+					ids = append(ids, base)
+				}
 				break
 			}
 		}

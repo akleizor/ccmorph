@@ -1,9 +1,11 @@
 package cli
 
 import (
+	"bytes"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"github.com/akleizor/ccmorph/ordjson"
 	"github.com/akleizor/ccmorph/router"
 	"github.com/akleizor/ccmorph/util/modelid"
 	"io"
@@ -666,7 +668,7 @@ func (l *launcher) runLaunch(p *launchPlan) (*relayNext, int) {
 			os.Stderr.WriteString("ccmorph: Gateway ready; starting Claude Code…\n")
 		}
 		if resume != "" {
-			l.carrySession(resume, filepath.Join(l.profileDirs, name, "projects"))
+			l.carrySessionFor(resume, filepath.Join(l.profileDirs, name, "projects"), !isProvider)
 		}
 		setLayers := []string{}
 		for _, k := range l.tuning {
@@ -721,10 +723,10 @@ func (l *launcher) runLaunch(p *launchPlan) (*relayNext, int) {
 		}
 		l.log(fmt.Sprintf("exit rc=%d profile=%s relay_file_exists=%s", rcClaude, name, yesNo(paths.IsFile(relayFile))))
 	} else {
-		edge := l.nestedEdgeEnv("CLAUDE_CODE_DISABLE_ADVISOR_TOOL", "CLAUDE_CODE_MODEL_CAPABILITIES")
+		edge := l.nestedEdgeEnv("CLAUDE_CODE_DISABLE_ADVISOR_TOOL", "CLAUDE_CODE_MODEL_CAPABILITIES", "CLAUDE_CODE_ALWAYS_ENABLE_EFFORT")
 		l.stopForeignBridge("", false)
 		if resume != "" {
-			l.carrySession(resume, filepath.Join(paths.ClaudeHome(), "projects"))
+			l.carrySessionFor(resume, filepath.Join(paths.ClaudeHome(), "projects"), true)
 		}
 		rcClaude = l.runClaude(append(edge, common...), args)
 		if l.forwardedSig() != 0 {
@@ -1110,12 +1112,36 @@ func (l *launcher) resumeModel(id string) (string, bool) {
 // carrySession links session <id> into dst so Claude Code can resume it there;
 // false when the id is not a session id or no profile holds it.
 func (l *launcher) carrySession(id, dst string) bool {
+	return l.carrySessionFor(id, dst, true)
+}
+
+// carrySessionFor carries session <id> into dst. When sanitizeForeignThinking
+// is true (carrying onto a non-provider/Anthropic profile) and the transcript
+// contains foreign placeholder thinking signatures ("agy-thought"), it writes a
+// sanitized copy instead of symlinking so Anthropic does not reject the resumed
+// conversation with HTTP 400. Clean transcripts keep a direct symlink.
+func (l *launcher) carrySessionFor(id, dst string, sanitizeForeignThinking bool) bool {
 	if !sessionID.MatchString(id) {
 		return false
 	}
 	hits, _ := filepath.Glob(filepath.Join(paths.GlobQuote(dst), "*", id+".jsonl"))
 	for _, h := range hits {
 		if paths.IsFile(h) {
+			if sanitizeForeignThinking {
+				if raw, err := os.ReadFile(h); err == nil {
+					if clean, changed := sanitizeForeignThinkingJSONL(raw); changed {
+						// Write directly to h (atomically replacing any symlink in dst)
+						// so we never mutate another profile's source transcript.
+						_ = paths.AtomicWrite(paths.WriteIn{
+							Path:  h,
+							Temp:  ".session-clean-*.tmp",
+							Data:  clean,
+							Mode:  0o600,
+							Mkdir: 0o700,
+						})
+					}
+				}
+			}
 			return true
 		}
 	}
@@ -1129,8 +1155,27 @@ func (l *launcher) carrySession(id, dst string) bool {
 	}
 	link := filepath.Join(dst, slug, id+".jsonl")
 	os.Remove(link)
-	if os.Symlink(f, link) != nil {
-		return false
+	wroteSanitized := false
+	if sanitizeForeignThinking {
+		if raw, err := os.ReadFile(f); err == nil {
+			if clean, changed := sanitizeForeignThinkingJSONL(raw); changed {
+				if paths.AtomicWrite(paths.WriteIn{
+					Path:  link,
+					Temp:  ".session-clean-*.tmp",
+					Data:  clean,
+					Mode:  0o600,
+					Mkdir: 0o700,
+				}) != nil {
+					return false
+				}
+				wroteSanitized = true
+			}
+		}
+	}
+	if !wroteSanitized {
+		if os.Symlink(f, link) != nil {
+			return false
+		}
 	}
 	side := strings.TrimSuffix(f, ".jsonl")
 	if os.MkdirAll(side, 0o777) == nil {
@@ -1139,6 +1184,105 @@ func (l *launcher) carrySession(id, dst string) bool {
 		}
 	}
 	return true
+}
+
+const agyPlaceholderSignature = "agy-thought"
+
+// sanitizeForeignThinkingJSONL strips assistant thinking blocks carrying the
+// foreign placeholder signature "agy-thought" from a Claude Code JSONL
+// transcript, preserving all other lines byte-for-byte.
+func sanitizeForeignThinkingJSONL(raw []byte) ([]byte, bool) {
+	if !bytes.Contains(raw, []byte(`"`+agyPlaceholderSignature+`"`)) {
+		return nil, false
+	}
+	var out bytes.Buffer
+	out.Grow(len(raw))
+	changed := false
+	rem := raw
+	for len(rem) > 0 {
+		var line []byte
+		hasNL := false
+		if idx := bytes.IndexByte(rem, '\n'); idx >= 0 {
+			line = rem[:idx]
+			rem = rem[idx+1:]
+			hasNL = true
+		} else {
+			line = rem
+			rem = nil
+		}
+		if bytes.Contains(line, []byte(`"`+agyPlaceholderSignature+`"`)) {
+			if rewritten, ok := stripForeignThinkingLine(line); ok {
+				line = rewritten
+				changed = true
+			}
+		}
+		out.Write(line)
+		if hasNL {
+			out.WriteByte('\n')
+		}
+	}
+	if !changed {
+		return nil, false
+	}
+	return out.Bytes(), true
+}
+
+func stripForeignThinkingLine(line []byte) ([]byte, bool) {
+	v, err := ordjson.Parse(line)
+	root, ok := v.(*ordjson.Obj)
+	if err != nil || !ok {
+		return nil, false
+	}
+	msgVal, ok := root.Get("message")
+	if !ok {
+		return nil, false
+	}
+	msg, ok := msgVal.(*ordjson.Obj)
+	if !ok {
+		return nil, false
+	}
+	if roleVal, ok := msg.Get("role"); ok {
+		if role, _ := roleVal.(string); role != "" && role != "assistant" {
+			return nil, false
+		}
+	}
+	contentVal, ok := msg.Get("content")
+	if !ok {
+		return nil, false
+	}
+	content, ok := contentVal.([]any)
+	if !ok {
+		return nil, false
+	}
+	var kept []any
+	for i, item := range content {
+		blk, ok := item.(*ordjson.Obj)
+		if ok {
+			typVal, _ := blk.Get("type")
+			sigVal, _ := blk.Get("signature")
+			if typVal == "thinking" && sigVal == agyPlaceholderSignature {
+				if kept == nil {
+					kept = make([]any, 0, len(content)-1)
+					kept = append(kept, content[:i]...)
+				}
+				continue
+			}
+		}
+		if kept != nil {
+			kept = append(kept, item)
+		}
+	}
+	if kept == nil {
+		return nil, false
+	}
+	if len(kept) == 0 {
+		ph := ordjson.New()
+		ph.Set("type", "text")
+		ph.Set("text", ".")
+		kept = []any{ph}
+	}
+	msg.Set("content", kept)
+	return ordjson.Marshal(root, false), true
 }
 
 // migrateState is _ccm_migrate_state: move legacy context state forward once.

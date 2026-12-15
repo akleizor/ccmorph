@@ -387,10 +387,10 @@ func TestRefusalBecomesAnAnthropicError(t *testing.T) {
 	body := `{"messages":[{"role":"user","content":"hi"}]}`
 	rec := httptest.NewRecorder()
 	s.Handler().ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/v1/messages", strings.NewReader(body)))
-	if rec.Code != http.StatusBadGateway {
-		t.Fatalf("status %d", rec.Code)
+	if rec.Code != http.StatusForbidden {
+		t.Fatalf("status %d, want 403", rec.Code)
 	}
-	if !strings.Contains(rec.Body.String(), "PERMISSION_DENIED") {
+	if !strings.Contains(rec.Body.String(), `"type":"permission_error"`) || !strings.Contains(rec.Body.String(), "PERMISSION_DENIED") {
 		t.Fatalf("error body %q", rec.Body.String())
 	}
 }

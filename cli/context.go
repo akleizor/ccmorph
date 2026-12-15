@@ -211,7 +211,7 @@ func (l *launcher) contextEnv(name string, penv []string, explicit, defaultModel
 	}
 
 	var defaults, routeKeys []string
-	if needsAdapter {
+	if needsAdapter || isProvider {
 		defaults = routeDefaults
 	}
 	for _, d := range defaults {

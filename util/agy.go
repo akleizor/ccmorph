@@ -1,22 +1,81 @@
 package util
 
 import (
+	"bytes"
 	"context"
+	"errors"
 	"os/exec"
 	"strings"
+	"syscall"
+	"time"
 
 	"github.com/akleizor/ccmorph/profile"
+	"github.com/akleizor/ccmorph/util/proc"
 )
 
 // AgyModel is one row of the Antigravity CLI's `agy models`: the id a request
 // names and its display name.
 type AgyModel struct{ ID, Name string }
 
+var agyCmdTermGrace = 2 * time.Second
+
+// AgyOutput runs an `agy` subcommand in its own process group (Setpgid: true)
+// and reaps the entire group (SIGTERM -> grace -> SIGKILL) if ctx expires or is
+// cancelled, so descendant helpers spawned by `agy` cannot leak.
+func AgyOutput(ctx context.Context, agy string, args ...string) ([]byte, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	cmd := exec.Command(agy, args...)
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+	var stdout, stderr bytes.Buffer
+	cmd.Stdout = &stdout
+	cmd.Stderr = &stderr
+	if err := cmd.Start(); err != nil {
+		return nil, err
+	}
+	pgid := cmd.Process.Pid
+	waitDone := make(chan error, 1)
+	go func() {
+		waitDone <- cmd.Wait()
+	}()
+	var err error
+	select {
+	case err = <-waitDone:
+	case <-ctx.Done():
+		_ = syscall.Kill(-pgid, syscall.SIGTERM)
+		select {
+		case err = <-waitDone:
+		case <-time.After(agyCmdTermGrace):
+			_ = syscall.Kill(-pgid, syscall.SIGKILL)
+			err = <-waitDone
+		}
+		if proc.ProbeGroup(pgid) != proc.Gone {
+			_ = syscall.Kill(-pgid, syscall.SIGKILL)
+			deadline := time.Now().Add(time.Second)
+			for proc.ProbeGroup(pgid) != proc.Gone && time.Now().Before(deadline) {
+				time.Sleep(50 * time.Millisecond)
+			}
+		}
+		if ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
+	}
+	if err != nil {
+		var exitErr *exec.ExitError
+		if errors.As(err, &exitErr) {
+			exitErr.Stderr = stderr.Bytes()
+		}
+		return nil, err
+	}
+	return stdout.Bytes(), nil
+}
+
 // AgyModels runs `agy models` and reads its tab-separated rows. The core's
 // adapter serves this catalogue and the quota reader maps pools onto it, so one
 // reader owns the format.
 func AgyModels(ctx context.Context, agy string) ([]AgyModel, error) {
-	out, err := exec.CommandContext(ctx, agy, "models").Output()
+	out, err := AgyOutput(ctx, agy, "models")
 	if err != nil {
 		return nil, err
 	}

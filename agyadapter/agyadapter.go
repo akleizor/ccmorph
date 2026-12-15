@@ -37,12 +37,14 @@ import (
 )
 
 // Model is one row of `agy models` in the listing's own shape: the id a
-// request names, its display name, and the endpoint this adapter serves.
+// request names, its display name, the endpoint this adapter serves, and the
+// observed context window once reported by ACP usage_update.size.
 type Model struct {
 	ID                 string   `json:"id"`
 	Object             string   `json:"object"`
 	DisplayName        string   `json:"display_name,omitempty"`
 	SupportedEndpoints []string `json:"supported_endpoints"`
+	ContextWindow      int      `json:"context_window,omitempty"`
 }
 
 // Result is the terminal result event of one agy turn.
@@ -53,6 +55,7 @@ type Result struct {
 	Thought        string `json:"thought,omitempty"`
 	Response       string `json:"response"`
 	Error          string `json:"error,omitempty"`
+	ContextWindow  int    `json:"context_window,omitempty"`
 	Usage          struct {
 		InputTokens         int `json:"input_tokens"`
 		OutputTokens        int `json:"output_tokens"`
@@ -79,11 +82,9 @@ type Server struct {
 	cachedModels   []Model
 	modelsAt       time.Time
 	modelsInflight chan struct{}
+	modelWindows   map[string]int
 
 	pool acpPool
-
-	tagOnce sync.Once
-	tag     string
 
 	inFlight   atomic.Int64
 	lastActive atomic.Int64
@@ -132,9 +133,37 @@ func (s *Server) Close() {
 	s.pool.closeAll()
 }
 
-func (s *Server) toolTag() string {
-	s.tagOnce.Do(func() { s.tag = newToolTag() })
-	return s.tag
+func (s *Server) recordContextWindow(model string, size int) {
+	if size <= 0 || model == "" {
+		return
+	}
+	s.mu.Lock()
+	if s.modelWindows == nil {
+		s.modelWindows = make(map[string]int)
+	}
+	s.modelWindows[model] = size
+	if base, ok := util.StripAgyEffortSuffix(model); ok && s.modelWindows[base] == 0 {
+		s.modelWindows[base] = size
+	}
+	s.mu.Unlock()
+}
+
+func (s *Server) applyContextWindowsLocked(rows []Model) []Model {
+	out := make([]Model, len(rows))
+	copy(out, rows)
+	if len(s.modelWindows) == 0 {
+		return out
+	}
+	for i := range out {
+		if w := s.modelWindows[out[i].ID]; w > 0 {
+			out[i].ContextWindow = w
+		} else if base, ok := util.StripAgyEffortSuffix(out[i].ID); ok {
+			if w := s.modelWindows[base]; w > 0 {
+				out[i].ContextWindow = w
+			}
+		}
+	}
+	return out
 }
 
 // turnTimeout bounds one turn: an agentic turn may take several minutes, and
@@ -155,9 +184,16 @@ func (s *Server) Handler() http.Handler {
 		w.WriteHeader(http.StatusOK)
 	})
 	mux.HandleFunc("/v1/models", s.trackActivity(s.models))
+	mux.HandleFunc("/v1/models/", s.trackActivity(s.modelByID))
 	mux.HandleFunc("/v1/messages", s.trackActivity(s.messages))
 	mux.HandleFunc("/v1/messages/count_tokens", s.trackActivity(s.countTokens))
-	return mux
+	mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
+		writeError(w, http.StatusNotFound, "not_found_error", "not found: "+r.URL.Path)
+	})
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("request-id", "req_"+randHex(12))
+		mux.ServeHTTP(w, r)
+	})
 }
 
 // authorized is whether the caller may use this endpoint: an empty Key keeps
@@ -188,7 +224,7 @@ func (s *Server) loadModels(ctx context.Context) ([]Model, error) {
 	for {
 		s.mu.Lock()
 		if len(s.cachedModels) > 0 && time.Since(s.modelsAt) < s.modelsTTL() {
-			rows := append([]Model(nil), s.cachedModels...)
+			rows := s.applyContextWindowsLocked(s.cachedModels)
 			s.mu.Unlock()
 			return rows, nil
 		}
@@ -228,10 +264,12 @@ func (s *Server) loadModels(ctx context.Context) ([]Model, error) {
 			}
 		}
 
+		var out []Model
 		s.mu.Lock()
 		if err == nil {
 			s.cachedModels = rows
 			s.modelsAt = time.Now()
+			out = s.applyContextWindowsLocked(rows)
 		}
 		s.modelsInflight = nil
 		close(done)
@@ -240,7 +278,7 @@ func (s *Server) loadModels(ctx context.Context) ([]Model, error) {
 		if err != nil {
 			return nil, err
 		}
-		return append([]Model(nil), rows...), nil
+		return out, nil
 	}
 }
 
@@ -262,9 +300,57 @@ func (s *Server) models(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]any{"data": rows, "has_more": false})
 }
 
+func (s *Server) modelByID(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet {
+		writeError(w, http.StatusMethodNotAllowed, "invalid_request_error", "GET required")
+		return
+	}
+	if !s.authorized(r) {
+		writeError(w, http.StatusUnauthorized, "authentication_error", "invalid API key")
+		return
+	}
+	id := strings.TrimPrefix(r.URL.Path, "/v1/models/")
+	if id == "" || strings.Contains(id, "/") {
+		writeError(w, http.StatusNotFound, "not_found_error", "model not found")
+		return
+	}
+	ctx, cancel := context.WithTimeout(r.Context(), 60*time.Second)
+	defer cancel()
+	rows, err := s.loadModels(ctx)
+	if err != nil {
+		writeError(w, http.StatusBadGateway, "api_error", "agy models failed: "+err.Error())
+		return
+	}
+	trimmed := modelid.TrimWindowMarker(id)
+	var matched *Model
+	for i := range rows {
+		if rows[i].ID == id {
+			matched = &rows[i]
+			break
+		}
+	}
+	if matched == nil && trimmed != id {
+		for i := range rows {
+			if rows[i].ID == trimmed {
+				matched = &rows[i]
+				break
+			}
+		}
+	}
+	if matched == nil {
+		writeError(w, http.StatusNotFound, "not_found_error", "model not found: "+id)
+		return
+	}
+	if s.BinaryID != "" {
+		w.Header().Set(util.CoreIdentityHeader, s.BinaryID)
+	}
+	writeJSON(w, http.StatusOK, matched)
+}
+
 type thinkingConfig struct {
 	Type         string `json:"type"`
 	BudgetTokens int    `json:"budget_tokens,omitempty"`
+	Display      string `json:"display,omitempty"`
 }
 
 type outputFormat struct {
@@ -367,22 +453,25 @@ func jsonSchemaInstruction(schema string, withTools bool) string {
 }
 
 type preparedTurn struct {
-	model          string
-	effort         string
-	fp             [32]byte
-	baseSys        string
-	sys            string
-	toolFooter     string
-	messagesPrompt string
-	prompt         string
-	tag            string
-	tools          []toolDef
-	toolDigests    map[string][32]byte
-	allowed        map[string]bool
-	hasActiveTools bool
-	cliJSONSchema  string
-	media          []mediaAttachment
-	msgHashes      [][32]byte
+	model           string
+	effort          string
+	fp              [32]byte
+	baseSys         string
+	sys             string
+	toolFooter      string
+	toolChoiceNote  string
+	messagesPrompt  string
+	prompt          string
+	tag             string
+	tools           []toolDef
+	toolDigests     map[string][32]byte
+	allowed         map[string]bool
+	hasActiveTools  bool
+	disableParallel bool
+	hasJSONSchema   bool
+	cliJSONSchema   string
+	media           []mediaAttachment
+	msgHashes       [][32]byte
 }
 
 func (pt preparedTurn) sessionConfig() sessionConfig {
@@ -409,7 +498,9 @@ func (s *Server) buildMessagesPrompt(req messagesRequest) (preparedTurn, error) 
 	pt.tools = tools
 	pt.toolDigests = buildToolDigests(tools)
 	pt.allowed = allowed
+	pt.disableParallel = req.ToolChoice != nil && req.ToolChoice.DisableParallelToolUse
 	schema := resolveJSONSchema(req)
+	pt.hasJSONSchema = schema != ""
 	pt.baseSys = extractSystemText(req.System)
 	// Flatten messages once before selecting the tool tag so we can look up any
 	// persisted session's tool_tag across bridge restarts without flattening twice.
@@ -435,7 +526,7 @@ func (s *Server) buildMessagesPrompt(req messagesRequest) (preparedTurn, error) 
 		}); tag != "" {
 			pt.tag = tag
 		} else {
-			pt.tag = s.toolTag()
+			pt.tag = newToolTag()
 		}
 		preamble := formatToolInstructions(pt.tag, tools)
 		if pt.baseSys != "" {
@@ -443,7 +534,8 @@ func (s *Server) buildMessagesPrompt(req messagesRequest) (preparedTurn, error) 
 		} else {
 			pt.sys = preamble
 		}
-		pt.toolFooter = formatToolFooter(pt.tag, tools, req.ToolChoice)
+		pt.toolFooter = formatToolFooter(pt.tag, tools)
+		pt.toolChoiceNote = toolChoiceRule(req.ToolChoice)
 	} else {
 		pt.cliJSONSchema = schema
 		if len(req.Tools) > 0 && req.ToolChoice != nil && req.ToolChoice.Type == "none" {
@@ -458,12 +550,13 @@ func (s *Server) buildMessagesPrompt(req messagesRequest) (preparedTurn, error) 
 		pt.fp = acpSessionFingerprint(model, pt.cliJSONSchema, pt.baseSys)
 	}
 	pt.prompt = formatFullPrompt(pt.sys, pt.messagesPrompt, singleUser)
-	if pt.toolFooter != "" {
+	fullFooter := appendPromptBlock(pt.toolFooter, pt.toolChoiceNote)
+	if fullFooter != "" {
 		if pt.prompt != "" {
-			pt.prompt += "\n\n" + pt.toolFooter
+			pt.prompt += "\n\n" + fullFooter
 		}
 		if pt.messagesPrompt != "" {
-			pt.messagesPrompt += "\n\n" + pt.toolFooter
+			pt.messagesPrompt += "\n\n" + fullFooter
 		}
 	}
 	return pt, nil
@@ -630,11 +723,12 @@ func (s *Server) messages(w http.ResponseWriter, r *http.Request) {
 		msgHashes:      pt.msgHashes,
 		messages:       req.Messages,
 		toolFooter:     pt.toolFooter,
+		toolChoiceNote: pt.toolChoiceNote,
 		pathLog:        s.PathLog,
 	}
 	ctx, cancel := context.WithTimeout(r.Context(), turnTimeout)
 	defer cancel()
-	emitThinking := req.Thinking == nil || req.Thinking.Type != "disabled"
+	emitThinking := req.Thinking != nil && req.Thinking.Type != "disabled" && req.Thinking.Display != "omitted"
 	id := "msg_" + randHex(12)
 	if req.Stream {
 		// One event stream written as agy produces the answer: thinking streams
@@ -642,13 +736,18 @@ func (s *Server) messages(w http.ResponseWriter, r *http.Request) {
 		// until </tag> so only validated tool_use blocks are emitted (with
 		// periodic SSE ping keepalives while buffering large arguments).
 		turn := newStreamTurn(w, id, req.Model, pt.tag, pt.allowed, req.StopSequences, emitThinking)
+		turn.disableParallel = pt.disableParallel
+		turn.stripJSONFence = pt.hasJSONSchema
 		var (
 			stopReason string
 			stopSeq    any
 		)
 		res, err := s.pool.run(ctx, s.Agy, turnIn, turn.thought, turn.delta, turn.isStopped, turn.ping, func(res Result) ([32]byte, bool) {
+			if res.ContextWindow > 0 {
+				s.recordContextWindow(pt.model, res.ContextWindow)
+			}
 			stopReason, stopSeq = turn.finishBlocks(res)
-			return messageDigest(message{Role: "assistant", Content: turn.emitted}), !turn.stopped
+			return messageDigest(message{Role: "assistant", Content: turn.emitted}), !turn.stopped && !turn.droppedExtraTool
 		})
 		if err != nil {
 			turn.fail(err)
@@ -659,10 +758,13 @@ func (s *Server) messages(w http.ResponseWriter, r *http.Request) {
 	}
 	var respMsg map[string]any
 	_, err = s.pool.run(ctx, s.Agy, turnIn, nil, nil, nil, nil, func(res Result) ([32]byte, bool) {
-		var stopped bool
-		respMsg, stopped = buildAnthropicMessageWithTools(id, req.Model, res, pt.tag, pt.allowed, req.StopSequences, emitThinking)
+		if res.ContextWindow > 0 {
+			s.recordContextWindow(pt.model, res.ContextWindow)
+		}
+		var unrecordable bool
+		respMsg, unrecordable = buildAnthropicMessageWithToolsOpts(id, req.Model, res, pt.tag, pt.allowed, req.StopSequences, emitThinking, pt.disableParallel, pt.hasJSONSchema)
 		blocks, _ := respMsg["content"].([]map[string]any)
-		return assistantBlocksDigest(blocks), !stopped
+		return assistantBlocksDigest(blocks), !unrecordable
 	})
 	if err != nil {
 		status, kind := classifyAgyError(err)
@@ -705,7 +807,10 @@ func formatFullPrompt(system, bare string, singleUser bool) string {
 // media to *media (when non-nil). When allowSingleUserBare is true and msgs is
 // one user turn, the leading "user: " prefix is omitted; seeded transcripts
 // pass false so role labels stay explicit and deterministic across resume/fork.
-func flattenMessageSlice(msgs []message, media *[]mediaAttachment, toolNames map[string]string, allowSingleUserBare bool) (string, [][32]byte, bool) {
+// When markTrailingPrefill is true and the final message has role "assistant",
+// it is wrapped as an explicit <assistant_prefill> continuation cue instead of
+// an already-completed history line.
+func flattenMessageSlice(msgs []message, media *[]mediaAttachment, toolNames map[string]string, allowSingleUserBare, markTrailingPrefill bool) (string, [][32]byte, bool) {
 	var (
 		b       strings.Builder
 		digests [][32]byte
@@ -735,16 +840,24 @@ func flattenMessageSlice(msgs []message, media *[]mediaAttachment, toolNames map
 			b.WriteString(text)
 			continue
 		}
+		if markTrailingPrefill && i == len(msgs)-1 && role == "assistant" {
+			b.WriteString(formatAssistantPrefill(text) + "\n\n")
+			continue
+		}
 		b.WriteString(role + ": " + text + "\n\n")
 	}
 	return strings.TrimSpace(b.String()), digests, singleUser
+}
+
+func formatAssistantPrefill(text string) string {
+	return "<assistant_prefill>\n" + text + "\n</assistant_prefill>\n\n" + assistantPrefillCue
 }
 
 // flattenMessages flattens msgs once into the bare messages-only prompt, any
 // extracted media attachments, per-message SHA-256 digests (computed only when
 // toolNames is nil), and whether msgs is a single user turn.
 func flattenMessages(msgs []message, toolNames map[string]string) (bare string, media []mediaAttachment, digests [][32]byte, singleUser bool) {
-	bare, digests, singleUser = flattenMessageSlice(msgs, &media, toolNames, true)
+	bare, digests, singleUser = flattenMessageSlice(msgs, &media, toolNames, true, true)
 	return bare, media, digests, singleUser
 }
 
@@ -779,7 +892,11 @@ func toolNamesByUseID(msgs []message) map[string]string {
 		}
 		for _, raw := range blocks {
 			block, ok := raw.(map[string]any)
-			if !ok || block["type"] != "tool_use" {
+			if !ok {
+				continue
+			}
+			typ, _ := block["type"].(string)
+			if typ != "tool_use" && !strings.HasSuffix(typ, "_tool_use") {
 				continue
 			}
 			id, _ := block["id"].(string)
@@ -894,15 +1011,78 @@ func flattenContent(v any, media *[]mediaAttachment, toolNames map[string]string
 					}
 				}
 				parts = append(parts, prefix+body)
+			case "compaction":
+				body := strings.TrimSpace(flattenContent(block["content"], media, toolNames))
+				if body != "" {
+					parts = append(parts, "[compaction summary]\n"+body)
+				} else {
+					parts = append(parts, "[compaction content block omitted: empty content]")
+				}
 			case "thinking", "redacted_thinking":
 				// Internal model reasoning from an earlier turn is not replayed
 				// as user-visible prompt prose.
 			default:
 				typ, _ := block["type"].(string)
-				if typ == "" {
+				switch {
+				case typ == "":
 					parts = append(parts, "[unknown content block omitted: missing type]")
-				} else {
-					parts = append(parts, "["+typ+" content block omitted: unsupported type]")
+				case strings.HasSuffix(typ, "_tool_use"):
+					name, _ := block["name"].(string)
+					id, _ := block["id"].(string)
+					srv, _ := block["server_name"].(string)
+					var hdr strings.Builder
+					hdr.WriteString("[" + typ)
+					if name != "" {
+						hdr.WriteString(" " + name)
+					}
+					if srv != "" {
+						hdr.WriteString(" server=" + srv)
+					}
+					if id != "" {
+						hdr.WriteString(" id=" + id)
+					}
+					if args := compactJSON(block["input"]); args != "" {
+						hdr.WriteString(" " + args)
+					}
+					hdr.WriteString("]")
+					parts = append(parts, hdr.String())
+				case strings.HasSuffix(typ, "_tool_result"):
+					id, _ := block["tool_use_id"].(string)
+					isErr, _ := block["is_error"].(bool)
+					body := flattenContent(block["content"], media, toolNames)
+					name := ""
+					if id != "" && len(toolNames) > 0 {
+						name = toolNames[id]
+					}
+					var hdr strings.Builder
+					hdr.WriteString("[" + typ)
+					if name != "" {
+						hdr.WriteString(" " + name)
+					}
+					if id != "" {
+						hdr.WriteString(" tool_use_id=" + id)
+					}
+					if isErr {
+						hdr.WriteString(" is_error=true")
+					}
+					hdr.WriteString("]")
+					if body != "" {
+						parts = append(parts, hdr.String()+" "+body)
+					} else {
+						parts = append(parts, hdr.String())
+					}
+				default:
+					if t, ok := block["text"].(string); ok && t != "" {
+						parts = append(parts, "["+typ+"] "+t)
+					} else if c, ok := block["content"]; ok && c != nil {
+						if body := strings.TrimSpace(flattenContent(c, media, toolNames)); body != "" {
+							parts = append(parts, "["+typ+"] "+body)
+						} else {
+							parts = append(parts, "["+typ+" "+boundedCompactJSON(block, 4096)+"]")
+						}
+					} else {
+						parts = append(parts, "["+typ+" "+boundedCompactJSON(block, 4096)+"]")
+					}
 				}
 			}
 		}
@@ -972,6 +1152,14 @@ func compactJSON(v any) string {
 	return string(out)
 }
 
+func boundedCompactJSON(v any, maxBytes int) string {
+	s := compactJSON(v)
+	if maxBytes > 0 && len(s) > maxBytes {
+		return s[:maxBytes] + "..."
+	}
+	return s
+}
+
 // termGrace is the time a cancelled turn's agy process group gets after SIGTERM
 // before escalating to SIGKILL; killConfirm bounds the wait for ESRCH after
 // SIGKILL. Together they finish well inside util.bridgeStop's 5s SIGTERM window
@@ -1014,12 +1202,9 @@ func waitGroupGone(pgid int, d time.Duration) bool {
 
 // classifyAgyError maps agy CLI error text and AGY_ERROR JSON codes to the
 // matching Anthropic HTTP status and error type so Claude Code handles rate
-// limits, auth expiry, bad models, and overload with its native behavior.
+// limits, auth expiry, permissions, bad models, and overload with its native
+// behavior.
 func classifyAgyError(err error) (int, string) {
-	var rpcErr *acpRPCError
-	if errors.As(err, &rpcErr) && rpcErr.Code == -32602 {
-		return http.StatusBadRequest, "invalid_request_error"
-	}
 	msg := err.Error()
 	if _, raw, ok := strings.Cut(msg, "AGY_ERROR:"); ok {
 		var ae struct {
@@ -1031,6 +1216,10 @@ func classifyAgyError(err error) (int, string) {
 				return http.StatusTooManyRequests, "rate_limit_error"
 			case "UNAUTHENTICATED":
 				return http.StatusUnauthorized, "authentication_error"
+			case "PERMISSION_DENIED":
+				return http.StatusForbidden, "permission_error"
+			case "NOT_FOUND":
+				return http.StatusNotFound, "not_found_error"
 			case "INVALID_ARGUMENT":
 				return http.StatusBadRequest, "invalid_request_error"
 			case "UNAVAILABLE":
@@ -1039,16 +1228,24 @@ func classifyAgyError(err error) (int, string) {
 		}
 	}
 	low := strings.ToLower(msg)
-	switch {
-	case strings.Contains(low, "resource_exhausted") ||
+	if strings.Contains(low, "resource_exhausted") ||
 		strings.Contains(low, "quota reached") ||
 		strings.Contains(low, "quota exhausted") ||
 		strings.Contains(low, "rate limit") ||
-		strings.Contains(low, "too many requests"):
+		strings.Contains(low, "too many requests") {
 		return http.StatusTooManyRequests, "rate_limit_error"
+	}
+	var rpcErr *acpRPCError
+	if errors.As(err, &rpcErr) && rpcErr.Code == -32602 {
+		return http.StatusBadRequest, "invalid_request_error"
+	}
+	switch {
 	case strings.Contains(low, "unauthenticated") ||
 		strings.Contains(low, "not logged in"):
 		return http.StatusUnauthorized, "authentication_error"
+	case strings.Contains(low, "permission_denied") ||
+		strings.Contains(low, "permission denied"):
+		return http.StatusForbidden, "permission_error"
 	case strings.Contains(low, "invalid_argument") ||
 		strings.Contains(low, "unknown model") ||
 		strings.Contains(low, "invalid model") ||
@@ -1059,6 +1256,9 @@ func classifyAgyError(err error) (int, string) {
 		strings.Contains(low, "exceed agy limit") ||
 		strings.Contains(low, "context length"):
 		return http.StatusBadRequest, "invalid_request_error"
+	case strings.Contains(low, "not_found") ||
+		strings.Contains(low, "not found"):
+		return http.StatusNotFound, "not_found_error"
 	case strings.Contains(low, "unavailable") ||
 		strings.Contains(low, "overloaded"):
 		return 529, "overloaded_error"
@@ -1091,6 +1291,10 @@ func mapUpstreamStopReason(upstream string) string {
 	switch upstream {
 	case "max_tokens":
 		return "max_tokens"
+	case "max_turn_requests":
+		return "pause_turn"
+	case "model_context_window_exceeded":
+		return "model_context_window_exceeded"
 	case "refusal":
 		return "refusal"
 	default:
@@ -1099,18 +1303,23 @@ func mapUpstreamStopReason(upstream string) string {
 }
 
 func anthropicMessageWithTools(id, model string, res Result, tag string, allowed map[string]bool, stops []string, emitThinking bool) map[string]any {
-	msg, _ := buildAnthropicMessageWithTools(id, model, res, tag, allowed, stops, emitThinking)
+	msg, _ := buildAnthropicMessageWithToolsOpts(id, model, res, tag, allowed, stops, emitThinking, false, false)
 	return msg
 }
 
 func buildAnthropicMessageWithTools(id, model string, res Result, tag string, allowed map[string]bool, stops []string, emitThinking bool) (map[string]any, bool) {
+	return buildAnthropicMessageWithToolsOpts(id, model, res, tag, allowed, stops, emitThinking, false, false)
+}
+
+func buildAnthropicMessageWithToolsOpts(id, model string, res Result, tag string, allowed map[string]bool, stops []string, emitThinking, disableParallel, stripJSONFence bool) (map[string]any, bool) {
 	var (
-		content     []map[string]any
-		curText     strings.Builder
-		postToolWS  strings.Builder
-		hasTextOpen bool
-		toolCount   int
-		matchedStop string
+		content          []map[string]any
+		curText          strings.Builder
+		postToolWS       strings.Builder
+		hasTextOpen      bool
+		toolCount        int
+		droppedExtraTool bool
+		matchedStop      string
 	)
 	if emitThinking && res.Thought != "" {
 		content = append(content, map[string]any{
@@ -1121,7 +1330,11 @@ func buildAnthropicMessageWithTools(id, model string, res Result, tag string, al
 	}
 	flushText := func() {
 		if hasTextOpen {
-			content = append(content, map[string]any{"type": "text", "text": curText.String()})
+			text := curText.String()
+			if stripJSONFence && toolCount == 0 {
+				text = stripJSONCodeFence(text)
+			}
+			content = append(content, map[string]any{"type": "text", "text": text})
 			curText.Reset()
 			hasTextOpen = false
 		}
@@ -1146,6 +1359,10 @@ func buildAnthropicMessageWithTools(id, model string, res Result, tag string, al
 			hasTextOpen = true
 			curText.WriteString(text)
 		case parsedEventTool:
+			if disableParallel && toolCount > 0 {
+				droppedExtraTool = true
+				return
+			}
 			flushText()
 			postToolWS.Reset()
 			toolCount++
@@ -1161,18 +1378,10 @@ func buildAnthropicMessageWithTools(id, model string, res Result, tag string, al
 	}
 	p := newResponseParser(tag, allowed, stops)
 	p.feed(res.Response, handle)
-	p.finish(handle)
+	p.finish(handle, res.StopReason == "max_tokens")
 	flushText()
 
-	stopReason := mapUpstreamStopReason(res.StopReason)
-	var stopSeq any
-	switch {
-	case toolCount > 0:
-		stopReason = "tool_use"
-	case matchedStop != "":
-		stopReason = "stop_sequence"
-		stopSeq = matchedStop
-	}
+	stopReason, stopSeq := resolveStopReason(res.StopReason, toolCount, matchedStop)
 	if len(content) == 0 {
 		content = append(content, map[string]any{"type": "text", "text": ""})
 	}
@@ -1185,7 +1394,7 @@ func buildAnthropicMessageWithTools(id, model string, res Result, tag string, al
 		"stop_reason":   stopReason,
 		"stop_sequence": stopSeq,
 		"usage":         usagePayload(res),
-	}, matchedStop != ""
+	}, matchedStop != "" || droppedExtraTool
 }
 
 const (
@@ -1203,24 +1412,30 @@ var ssePingInterval = 5 * time.Second
 // tool calls are parsed by the same incremental responseParser used for batch
 // responses (emitting periodic SSE ping keepalives while buffering inside <tag>).
 type streamTurn struct {
-	w            http.ResponseWriter
-	flush        http.Flusher
-	id           string
-	model        string
-	emitThinking bool
-	parser       *responseParser
+	w               http.ResponseWriter
+	flush           http.Flusher
+	id              string
+	model           string
+	emitThinking    bool
+	disableParallel bool
+	stripJSONFence  bool
+	parser          *responseParser
 
-	msgOpen      bool
-	openBlock    int
-	blockIdx     int
-	sawThought   bool
-	sawDelta     bool
-	emittedTools int
-	stopped      bool
-	matchedStop  string
-	lastWrite    time.Time
+	msgOpen          bool
+	openBlock        int
+	blockIdx         int
+	sawThought       bool
+	sawDelta         bool
+	emittedTools     int
+	droppedExtraTool bool
+	stopped          bool
+	matchedStop      string
+	lastWrite        time.Time
 
-	postToolWS strings.Builder
+	postToolWS    strings.Builder
+	jsonFenceBuf  strings.Builder
+	jsonFenceHeld bool
+	jsonFenceDone bool
 
 	// Emitted non-thinking content blocks recorded so stateful ACP session
 	// tracking computes the exact assistant message digest Claude Code echoes
@@ -1321,6 +1536,28 @@ func (s *streamTurn) openTextBlock() {
 		"content_block": map[string]any{"type": "text", "text": ""}})
 }
 
+func (s *streamTurn) writeTextDelta(text string) {
+	if text == "" {
+		return
+	}
+	s.openTextBlock()
+	s.curText.WriteString(text)
+	s.send("content_block_delta", map[string]any{"type": "content_block_delta", "index": s.blockIdx,
+		"delta": map[string]any{"type": "text_delta", "text": text}})
+}
+
+func (s *streamTurn) flushJSONFenceBuf(strip bool) {
+	if s.jsonFenceBuf.Len() == 0 {
+		return
+	}
+	text := s.jsonFenceBuf.String()
+	s.jsonFenceBuf.Reset()
+	if strip {
+		text = stripJSONCodeFence(text)
+	}
+	s.writeTextDelta(text)
+}
+
 func (s *streamTurn) emitText(text string) {
 	if text == "" {
 		return
@@ -1335,13 +1572,36 @@ func (s *streamTurn) emitText(text string) {
 			s.postToolWS.Reset()
 		}
 	}
-	s.openTextBlock()
-	s.curText.WriteString(text)
-	s.send("content_block_delta", map[string]any{"type": "content_block_delta", "index": s.blockIdx,
-		"delta": map[string]any{"type": "text_delta", "text": text}})
+	if s.stripJSONFence && !s.jsonFenceDone && s.emittedTools == 0 {
+		s.jsonFenceBuf.WriteString(text)
+		if s.jsonFenceHeld {
+			return
+		}
+		trimmed := strings.TrimLeft(text, " \t\r\n")
+		if trimmed == "" {
+			return
+		}
+		if trimmed[0] == '`' {
+			// Might be an outer ```json ... ``` fence; hold until finishBlocks.
+			s.jsonFenceHeld = true
+			return
+		}
+		s.jsonFenceDone = true
+		s.flushJSONFenceBuf(false)
+		return
+	}
+	s.writeTextDelta(text)
 }
 
 func (s *streamTurn) emitToolCall(c toolCall) {
+	if s.disableParallel && s.emittedTools > 0 {
+		s.droppedExtraTool = true
+		return
+	}
+	if s.jsonFenceBuf.Len() > 0 {
+		s.jsonFenceDone = true
+		s.flushJSONFenceBuf(false)
+	}
 	s.beginMessage()
 	s.closeBlock()
 	s.postToolWS.Reset()
@@ -1425,20 +1685,29 @@ func (s *streamTurn) finishBlocks(res Result) (stopReason string, stopSeq any) {
 	if !s.sawDelta && res.Response != "" {
 		s.parser.feed(res.Response, s.handleEvent)
 	}
-	s.parser.finish(s.handleEvent)
+	s.parser.finish(s.handleEvent, res.StopReason == "max_tokens")
+	s.flushJSONFenceBuf(s.stripJSONFence && s.emittedTools == 0)
 
-	stopReason = mapUpstreamStopReason(res.StopReason)
-	switch {
-	case s.emittedTools > 0:
-		stopReason = "tool_use"
-	case s.matchedStop != "":
-		stopReason = "stop_sequence"
-		stopSeq = s.matchedStop
-	}
+	stopReason, stopSeq = resolveStopReason(res.StopReason, s.emittedTools, s.matchedStop)
 	if s.blockIdx == 0 && s.openBlock == blockNone {
 		s.openTextBlock()
 	}
 	s.closeBlock()
+	return stopReason, stopSeq
+}
+
+func resolveStopReason(upstream string, toolCount int, matchedStop string) (string, any) {
+	stopReason := mapUpstreamStopReason(upstream)
+	var stopSeq any
+	switch {
+	case stopReason == "max_tokens" || stopReason == "model_context_window_exceeded":
+		// Preserve upstream limit stop reasons even if an earlier tool block completed.
+	case toolCount > 0:
+		stopReason = "tool_use"
+	case matchedStop != "":
+		stopReason = "stop_sequence"
+		stopSeq = matchedStop
+	}
 	return stopReason, stopSeq
 }
 
@@ -1471,8 +1740,12 @@ func writeJSON(w http.ResponseWriter, status int, v any) {
 }
 
 // writeError answers with the Anthropic error envelope, so a client's own
-// error reader shows agy's words.
+// error reader shows agy's words. Retryable 429/529 errors carry a Retry-After
+// header so SDK retry loops back off cleanly.
 func writeError(w http.ResponseWriter, status int, kind, msg string) {
+	if (status == http.StatusTooManyRequests || status == 529) && w.Header().Get("Retry-After") == "" {
+		w.Header().Set("Retry-After", "5")
+	}
 	writeJSON(w, status, map[string]any{"type": "error", "error": map[string]string{"type": kind, "message": msg}})
 }
 
