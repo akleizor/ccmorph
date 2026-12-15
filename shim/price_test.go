@@ -260,15 +260,47 @@ func TestLookupIgnoresADateSuffix(t *testing.T) {
 }
 
 func TestLookupIgnoresAServedPrecisionSuffix(t *testing.T) {
-	table := map[string]price{"Qwen3.8-Flash-Next": {Input: 0, Output: 0}, "glm-5.3": {Input: 1, Output: 3}}
-	for _, m := range []string{"Qwen3.8-Flash-Next-FP8", "glm-5.3-NVFP4", "glm-5.3_awq"} {
+	table := map[string]price{"Qwen3.8-Flash-Next": {Input: 0, Output: 0}, "glm-5.3": {Input: 1, Output: 3}, "gemini-4-carbon": {Input: 4, Output: 20}}
+	for _, m := range []string{"Qwen3.8-Flash-Next-FP8", "glm-5.3-NVFP4", "glm-5.3_awq", "gemini-4-carbon-high", "gemini-4-carbon-low"} {
 		if _, ok := lookupIn(table, m); !ok {
 			t.Fatalf("%s must price as its base model", m)
 		}
 	}
 	if _, ok := lookupIn(table, "glm-5.3-air"); ok {
-		t.Fatal("a suffix that is not a precision must not be stripped")
+		t.Fatal("a suffix that is not a precision or effort level must not be stripped")
 	}
+}
+
+func TestStaleDiskCachePricesFirstLookupWithoutWaitingOnFetch(t *testing.T) {
+	stateHome(t)
+	b := newOwnedPriceBook("")
+	t0 := time.Unix(1_700_000_000, 0)
+	b.now = func() time.Time { return t0 }
+	b.fetch = func() ([]byte, error) { return []byte(ownedDoc), nil }
+	b.load()
+
+	// New book reading the now-stale cache (>24h old) while fetch blocks on release.
+	b2 := newOwnedPriceBook("")
+	b2.now = func() time.Time { return t0.Add(pricesMaxAge + time.Hour) }
+	started := make(chan struct{})
+	release := make(chan struct{})
+	b2.fetch = func() ([]byte, error) {
+		close(started)
+		<-release
+		return []byte(ownedDoc), nil
+	}
+	defer close(release)
+
+	p, ok := b2.lookup("gpt-5.6-sol")
+	if !ok || p.Input != 2 {
+		t.Fatalf("first lookup must read disk cache synchronously even when stale: got %v, %v", p, ok)
+	}
+	select {
+	case <-b2.done:
+	default:
+		t.Fatal("done channel must already be closed once the cached table is loaded")
+	}
+	<-started
 }
 
 func TestGatewayRowWithNoBilledCostIsPricedFromTheVendor(t *testing.T) {

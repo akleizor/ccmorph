@@ -278,13 +278,7 @@ type priceCache struct {
 	Models  map[string]price `json:"models"`
 }
 
-func (b *priceBook) load() {
-	if c, ok := b.readCacheDoc(); ok {
-		b.set(c.Models)
-		if b.now().Sub(time.Unix(c.Fetched, 0)) < pricesMaxAge {
-			return
-		}
-	}
+func (b *priceBook) refresh() {
 	api, err := b.fetch()
 	if err != nil {
 		return // a stale table keeps serving; the next session retries
@@ -303,6 +297,16 @@ func (b *priceBook) load() {
 		os.MkdirAll(filepath.Dir(b.path), 0o700)
 		AtomicWrite(b.path, data, 0o600, filepath.Base(b.path)+".*.tmp")
 	}
+}
+
+func (b *priceBook) load() {
+	if c, ok := b.readCacheDoc(); ok {
+		b.set(c.Models)
+		if b.now().Sub(time.Unix(c.Fetched, 0)) < pricesMaxAge {
+			return
+		}
+	}
+	b.refresh()
 }
 
 func (b *priceBook) set(m map[string]price) {
@@ -405,9 +409,20 @@ func (b *priceBook) lookup(model string) (price, bool) {
 		b.mu.Unlock()
 		return lookupIn(table, model)
 	}
-	b.once.Do(func() { go func() { defer close(b.done); b.load() }() })
-	// The session's first turn waits briefly for the cached table (a disk read) so it is
-	// priced; a cold fetch that outlasts the wait leaves that row unpriced.
+	b.once.Do(func() {
+		if c, ok := b.readCacheDoc(); ok {
+			b.set(c.Models)
+			close(b.done)
+			if b.now().Sub(time.Unix(c.Fetched, 0)) >= pricesMaxAge {
+				go b.refresh()
+			}
+			return
+		}
+		go func() { defer close(b.done); b.refresh() }()
+	})
+	// When no cached table exists on disk, the first turn waits briefly for the
+	// cold fetch so it is priced; a slow cold fetch that outlasts the wait leaves
+	// that row unpriced until the fetch finishes.
 	b.waited.Do(func() {
 		select {
 		case <-b.done:
@@ -424,9 +439,9 @@ func (b *priceBook) lookup(model string) (price, bool) {
 }
 
 // lookupIn finds model in one price table. Claude Code can name a dated id
-// (claude-opus-4-5-20251101) for a model models.dev lists undated too, and a
-// gateway names the weights it serves (Qwen3.8-Flash-Next-FP8); the date and the
-// precision are spelling, not another model.
+// (claude-opus-4-5-20251101) for a model models.dev lists undated too, a gateway
+// names the weights it serves (Qwen3.8-Flash-Next-FP8), and reasoning tiers can
+// carry an effort suffix (gemini-4-carbon-high); those are spelling, not another model.
 func lookupIn(table map[string]price, model string) (price, bool) {
 	name := modelid.TrimWindowMarker(model)
 	if p, ok := table[name]; ok {
@@ -440,8 +455,15 @@ func lookupIn(table map[string]price, model string) (price, bool) {
 		p, ok := table[base]
 		return p, ok
 	}
+	if base := effort.ReplaceAllString(name, ""); base != name {
+		p, ok := table[base]
+		return p, ok
+	}
 	return price{}, false
 }
 
 // precision is a served-weights suffix: -FP8, -NVFP4, -BF16, -INT4, -AWQ, -GPTQ.
 var precision = regexp.MustCompile(`(?i)[-_](?:(?:nv|mx)?fp\d+|bf16|int\d+|awq|gptq)$`)
+
+// effort is a reasoning-effort suffix: -minimal, -low, -medium, -high, -xhigh, -max.
+var effort = regexp.MustCompile(`(?i)-(?:minimal|low|medium|high|xhigh|max)$`)
