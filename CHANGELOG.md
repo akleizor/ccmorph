@@ -7,6 +7,12 @@
 
 ## Unreleased
 
+## v0.6.25 — 2026-12-15
+
+### Changed
+
+- `shim`, `adapter`: remove the default upstream read/stall timeout (`CCMORPH_STALL_TIMEOUT` defaults to `0`, unbounded, and stays available as an explicit opt-in). Upstream requests now bind directly to the client request's context so Claude Code's native SDK owns HTTP request deadlines and retries, client cancellations abort upstream immediately without tripping the provider breaker, and TCP dial, TLS handshake, and loopback request-header reads stay capped at `30 s` via `shim.ConnectTimeout` (#1501).
+
 ## v0.6.24 — 2026-12-15
 
 ### Fixed
