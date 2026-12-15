@@ -54,8 +54,9 @@ type producer struct {
 
 type loopPin struct {
 	producer
-	via  string
-	seen time.Time
+	via       string
+	seen      time.Time
+	forkCross bool // true when a claimed fork crossed producers on Turn 1
 }
 
 // Pins live in memory only. One idle for pinTTL is dropped (a request after

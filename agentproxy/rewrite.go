@@ -113,9 +113,12 @@ func rewriteBodyForPick(body []byte, pick Pick, t Target, sameProfile bool) ([]b
 	}
 	changed := normalizeWindowMarker(p)
 	asked, _ := str(p, "model")
-	m := servedModel(pick.Model, asked, t.Tiers)
-	if pick.Model == "" && m == asked && t.DefaultModel != "" && !t.FirstParty() && pinnedModel(asked, t.Tiers) == "" {
-		m = modelid.TrimWindowMarker(t.DefaultModel)
+	m := asked
+	if pick.Model != "" || !sameProfile {
+		m = servedModel(pick.Model, asked, t.Tiers)
+		if pick.Model == "" && m == asked && t.DefaultModel != "" && !t.FirstParty() && pinnedModel(asked, t.Tiers) == "" {
+			m = modelid.TrimWindowMarker(t.DefaultModel)
+		}
 	}
 	if pick.Strict && pick.Model != "" && modelid.IsTier(m) {
 		return nil, fmt.Errorf("agent proxy: explicit pick %s/%s has no concrete model configured for tier %q; pass a full model ID", pick.Word, pick.Model, m)
@@ -124,7 +127,7 @@ func rewriteBodyForPick(body []byte, pick Pick, t Target, sameProfile bool) ([]b
 		p.Set("model", m)
 		changed = true
 	}
-	if pick.ForkPrefix > 0 && (!sameProfile || (m != "" && m != asked)) {
+	if pick.ForkPrefix > 0 && len(list(p, "messages")) >= pick.ForkPrefix && (!sameProfile || (m != "" && m != asked)) {
 		changed = stripThinkingPrefix(p, pick.ForkPrefix, true) || changed
 	}
 	if !t.FirstParty() {

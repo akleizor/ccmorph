@@ -593,6 +593,13 @@ func (e *Edge) route(r *http.Request, d *decision, pick Pick, via string) error 
 	}
 	if p != nil {
 		es.reqModel, _ = str(p, "model")
+		// Fail closed if an unbound subagent carries an explicit strict pin
+		// marker whose pending pick was expired or missing.
+		if pick.Word == "" && es.agent != "" && es.prior.target == "" {
+			if id, hasMarker := FindPinMarker(es.plain); hasMarker {
+				return fmt.Errorf("explicit pin marker %s has no pending pick (expired or already claimed)", id)
+			}
+		}
 	}
 	candidate, asked, err := e.resolveRoute(es, word, via, model, strict, now)
 	prior := es.prior
@@ -664,7 +671,7 @@ func (e *Edge) resolveProducer(es *edgeState, target, via, pick string) (loopPin
 		p.base, p.key = ep.upstream, ep.key
 		rule.tiers, rule.modelMap = ep.tiers, ep.modelMap
 	}
-	p.model = pickModelForRequest(pick, es.reqModel, rule.tiers, rule.modelMap)
+	p.model = pickModelForRequest(pick, es.reqModel, rule.tiers, rule.modelMap, es.pick.Strict)
 	if es.pick.Strict && pick != "" && modelid.IsTier(p.model) {
 		return p, true, fmt.Errorf("explicit pick %s/%s has no concrete model configured for tier %q; pass a full model ID", target, pick, p.model)
 	}
@@ -709,30 +716,31 @@ func (e *Edge) applyRoute(method string, d *decision, p *ordjson.Obj, asked stri
 		changed := setPick(p, pin.model)
 		switched := es.prior.target != "" && es.prior.producer != pin.producer &&
 			!(es.account && es.prior.target == "account")
-		var parentPin loopPin
-		var hasParent bool
-		if es.agent != "" && (es.pick.ForkPrefix > 0 || (es.prior.target == "" && len(list(p, "messages")) > 1)) {
-			parentPin, hasParent = e.pins.get(pinKey(es.session, ""), time.Now())
-		}
-		if !switched && es.prior.target == "" && es.agent != "" && len(list(p, "messages")) > 1 {
+		msgs := list(p, "messages")
+		forkCross := es.prior.forkCross
+		if es.prior.target == "" && es.agent != "" && len(msgs) > 1 {
+			parentPin, hasParent := e.pins.get(pinKey(es.session, ""), time.Now())
 			if hasParent {
-				switched = parentPin.producer != pin.producer && !(es.account && parentPin.target == "account")
+				forkCross = parentPin.producer != pin.producer && !(es.account && parentPin.target == "account")
 			} else if es.pick.Word != "" {
+				forkCross = true
+			}
+			if !switched && forkCross {
 				switched = true
 			}
 		}
+		pin.forkCross = forkCross
 		if es.account || switched {
 			changed = stripThinking(p, switched) || changed
 		}
 		// On subsequent turns of a cross-producer fork (es.prior now equals
 		// pin), inherited parent turns in messages[:ForkPrefix] still carry
-		// the parent's reasoning blocks on disk; strip only that prefix so
-		// the fork's own turns at messages[ForkPrefix:] keep their signatures.
-		if !switched && es.pick.ForkPrefix > 0 {
-			forkCross := !hasParent || (parentPin.producer != pin.producer && !(es.account && parentPin.target == "account"))
-			if forkCross {
-				changed = stripThinkingPrefix(p, es.pick.ForkPrefix, true) || changed
-			}
+		// the parent's reasoning blocks on disk; strip only that prefix (when
+		// history has not been compacted shorter than ForkPrefix) so the fork's
+		// own turns at messages[ForkPrefix:] keep their signatures even if the
+		// parent later switches producers.
+		if !switched && es.pick.ForkPrefix > 0 && pin.forkCross && len(msgs) >= es.pick.ForkPrefix {
+			changed = stripThinkingPrefix(p, es.pick.ForkPrefix, true) || changed
 		}
 		if !es.account {
 			changed = makePortable(p, false) || changed
@@ -878,7 +886,27 @@ func pickModel(model string, tiers, modelMap map[string]string) string {
 	return modelid.TrimWindowMarker(model)
 }
 
-func pickModelForRequest(model, reqModel string, tiers, modelMap map[string]string) string {
+func pickModelForRequest(model, reqModel string, tiers, modelMap map[string]string, strict bool) string {
+	if model == "" {
+		return ""
+	}
+	if strict {
+		// An explicit strict pin honors exact model_map entries and bare tier
+		// aliases, but NEVER collapses an explicit full model ID (e.g.
+		// claude-opus-4-8) through the profile's family tier pin.
+		if own := mappedModel(model, modelMap); own != "" {
+			return own
+		}
+		if modelid.IsTier(model) {
+			if own := modelid.TrimWindowMarker(tiers[model]); own != "" {
+				return own
+			}
+			if strings.HasPrefix(modelid.TierWord(reqModel), "claude-"+model+"-") {
+				return modelid.TrimWindowMarker(reqModel)
+			}
+		}
+		return modelid.TrimWindowMarker(model)
+	}
 	got := pickModel(model, tiers, modelMap)
 	if modelid.IsTier(got) && strings.HasPrefix(modelid.TierWord(reqModel), "claude-"+got+"-") {
 		return modelid.TrimWindowMarker(reqModel)

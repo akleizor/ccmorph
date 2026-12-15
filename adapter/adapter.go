@@ -668,25 +668,32 @@ func parseActiveRows(data []byte) []Row {
 	return rows
 }
 
-func mergeActiveRows(rows, active []Row) []Row {
+// mergeActiveRows combines freshly classified rows with rows already active in
+// the running translator config. Active rows win for every model except
+// required so preparing a second model never evicts a provisional model or
+// flips another live model's dialect mid-session.
+func mergeActiveRows(rows, active []Row, required string) []Row {
 	if len(active) == 0 {
 		return rows
 	}
-	seen := make(map[string]bool, len(rows))
+	byModel := make(map[string]Row, len(rows)+len(active))
 	for _, r := range rows {
-		seen[r.Model] = true
+		byModel[r.Model] = r
 	}
-	merged := append([]Row(nil), rows...)
-	added := false
 	for _, r := range active {
-		if r.Model != "" && r.Dialect != "" && r.Dialect != "unusable" && !seen[r.Model] {
-			merged = append(merged, r)
-			seen[r.Model] = true
-			added = true
+		if r.Model == "" || r.Dialect == "" || r.Dialect == "unusable" {
+			continue
 		}
+		if r.Model == required {
+			if _, hasFresh := byModel[r.Model]; hasFresh {
+				continue
+			}
+		}
+		byModel[r.Model] = r
 	}
-	if !added {
-		return rows
+	merged := make([]Row, 0, len(byModel))
+	for _, r := range byModel {
+		merged = append(merged, r)
 	}
 	sortRows(merged)
 	return merged
@@ -962,7 +969,7 @@ func ensureConfig(a *cliArgs, required, upstream, key, routeIdentity, cacheFile,
 	}
 	prevChat, chatErr := os.ReadFile(chatModelsFile(conf))
 	prevActive, activeErr := os.ReadFile(activeRowsFile(conf))
-	rows = mergeActiveRows(rows, parseActiveRows(prevActive))
+	rows = mergeActiveRows(rows, parseActiveRows(prevActive), required)
 	rendered := render(rows, key, a.ensurePort, upstream, filepath.Join(filepath.Dir(conf), "auth"),
 		upstreamProxy, shimBinary, environWith(extras), cloakNeverFn())
 	replace := func(data []byte) error {

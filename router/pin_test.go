@@ -52,6 +52,10 @@ func TestParseAgentPin(t *testing.T) {
 				in:      "@ccmorph llmgate\nJust pin profile",
 				profile: "llmgate", prompt: "Just pin profile",
 			},
+			{
+				in:      "\n\n@ccmorph llmgate/gemini-4-carbon\nLeading blank lines",
+				profile: "llmgate", model: "gemini-4-carbon", prompt: "Leading blank lines",
+			},
 		}
 		for _, tc := range cases {
 			pin, found, err := parseAgentPin(tc.in)
@@ -140,7 +144,8 @@ func TestPreToolUseExplicitPinThroughEdgeAndFork(t *testing.T) {
 		t.Fatalf("unexpected deny: %v", hso)
 	}
 	upd, _ := hso["updatedInput"].(map[string]any)
-	if upd["prompt"] != "Review our diff" || upd["effort"] != "high" {
+	prompt1, _ := upd["prompt"].(string)
+	if !strings.HasPrefix(prompt1, "Review our diff") || !strings.Contains(prompt1, "[ccmorph-pin:") || upd["effort"] != "high" {
 		t.Fatalf("updatedInput = %#v", upd)
 	}
 	if _, hasModel := upd["model"]; hasModel {
@@ -150,9 +155,16 @@ func TestPreToolUseExplicitPinThroughEdgeAndFork(t *testing.T) {
 		t.Fatalf("gate is the edge base route; expected no rcHold, got %v", held)
 	}
 
-	// Verify the staged pick is Strict and claimable by a fork request.
+	// Verify the staged pick is Strict and claimable by a fork request using the marked prompt.
 	agents := filepath.Join(root, "profiles", ".rc-bridge", "agents")
-	forkBody := []byte(`{"model":"claude-opus-5-5","messages":[{"role":"user","content":"earlier"},{"role":"assistant","content":"ok"},{"role":"user","content":"STOP.\nDirective: Review our diff"}]}`)
+	forkBody, _ := json.Marshal(map[string]any{
+		"model": "claude-opus-5-5",
+		"messages": []any{
+			map[string]any{"role": "user", "content": "earlier"},
+			map[string]any{"role": "assistant", "content": "ok"},
+			map[string]any{"role": "user", "content": "STOP.\nDirective: " + prompt1},
+		},
+	})
 	pick, ok := agentproxy.Claim(agents, "s1", "fork-agent-1", forkBody, time.Now())
 	if !ok || pick != (agentproxy.Pick{Word: "route", Model: "gemini-4-carbon", Strict: true, ForkPrefix: 3}) {
 		t.Fatalf("claimed pick = %+v ok=%v", pick, ok)
@@ -168,7 +180,11 @@ func TestPreToolUseExplicitPinThroughEdgeAndFork(t *testing.T) {
 	if hsoSame["permissionDecision"] == "deny" {
 		t.Fatalf("unexpected deny on same-profile edge pin: %v", hsoSame)
 	}
-	sameBody := []byte(`{"model":"claude-opus-5-5","messages":[{"role":"user","content":"Same profile strict check"}]}`)
+	samePrompt, _ := hsoSame["updatedInput"].(map[string]any)["prompt"].(string)
+	sameBody, _ := json.Marshal(map[string]any{
+		"model":    "claude-opus-5-5",
+		"messages": []any{map[string]any{"role": "user", "content": samePrompt}},
+	})
 	samePick, ok := agentproxy.Claim(agents, "s1", "same-agent-1", sameBody, time.Now())
 	if !ok || samePick != (agentproxy.Pick{Word: "route", Model: "claude-sonnet-5-5", Strict: true}) {
 		t.Fatalf("same-profile edge pin must stage strict pick, got %+v ok=%v", samePick, ok)
@@ -199,10 +215,14 @@ func TestPreToolUseExplicitPinThroughAgentProxy(t *testing.T) {
 		t.Fatalf("unexpected deny: %v", hso)
 	}
 	upd, _ := hso["updatedInput"].(map[string]any)
-	if upd["prompt"] != "Check design" || upd["effort"] != "xhigh" {
+	p, _ := upd["prompt"].(string)
+	if !strings.HasPrefix(p, "Check design") || !strings.Contains(p, "[ccmorph-pin:") || upd["effort"] != "xhigh" {
 		t.Fatalf("updatedInput = %#v", upd)
 	}
-	body := []byte(`{"model":"claude-sonnet-5-5","messages":[{"role":"user","content":"Check design"}]}`)
+	body, _ := json.Marshal(map[string]any{
+		"model":    "claude-sonnet-5-5",
+		"messages": []any{map[string]any{"role": "user", "content": p}},
+	})
 	pick, ok := agentproxy.Claim(proxyDir, "s1", "a1", body, time.Now())
 	if !ok || pick != (agentproxy.Pick{Word: "there", Model: "claude-fable-5-2", Strict: true}) {
 		t.Fatalf("claimed pick = %+v ok=%v", pick, ok)
@@ -286,22 +306,51 @@ func TestPreToolUseParallelIdenticalPromptsDoNotOverwritePendingPick(t *testing.
 	upd2 := hso2["updatedInput"].(map[string]any)
 	p1, _ := upd1["prompt"].(string)
 	p2, _ := upd2["prompt"].(string)
-	if p1 != "Review diff" {
-		t.Fatalf("first call prompt unexpectedly modified: %q", p1)
-	}
-	if p2 == p1 || !strings.HasPrefix(p2, "Review diff") || !strings.Contains(p2, "[ccmorph-pin:") {
-		t.Fatalf("colliding second call should carry correlation tag: %q", p2)
+	if p1 == p2 || !strings.Contains(p1, "[ccmorph-pin:") || !strings.Contains(p2, "[ccmorph-pin:") {
+		t.Fatalf("both parallel calls must carry distinct strict markers: p1=%q p2=%q", p1, p2)
 	}
 
-	b1, _ := json.Marshal(map[string]any{"model": "claude-opus-5-5", "messages": []any{map[string]any{"role": "user", "content": p1}}})
-	b2, _ := json.Marshal(map[string]any{"model": "claude-opus-5-5", "messages": []any{map[string]any{"role": "user", "content": p2}}})
-	pick1, ok1 := agentproxy.Claim(proxyDir, "s1", "agent-1", b1, time.Now())
+	// Claim in reverse order as wrapped fork subagents: neither can mis-claim the other.
+	b1, _ := json.Marshal(map[string]any{"model": "claude-opus-5-5", "messages": []any{
+		map[string]any{"role": "user", "content": "u0"},
+		map[string]any{"role": "assistant", "content": "a0"},
+		map[string]any{"role": "user", "content": "STOP.\nDirective: " + p1 + "\nBe concise."},
+	}})
+	b2, _ := json.Marshal(map[string]any{"model": "claude-opus-5-5", "messages": []any{
+		map[string]any{"role": "user", "content": "u0"},
+		map[string]any{"role": "assistant", "content": "a0"},
+		map[string]any{"role": "user", "content": "STOP.\nDirective: " + p2 + "\nBe concise."},
+	}})
 	pick2, ok2 := agentproxy.Claim(proxyDir, "s1", "agent-2", b2, time.Now())
+	pick1, ok1 := agentproxy.Claim(proxyDir, "s1", "agent-1", b1, time.Now())
 	if !ok1 || pick1.Word != "there" || pick1.Model != "claude-fable-5-2" {
 		t.Fatalf("agent-1 got wrong pick: %+v ok=%v", pick1, ok1)
 	}
 	if !ok2 || pick2.Word != "gate" || pick2.Model != "gemini-4-carbon" {
 		t.Fatalf("agent-2 got wrong pick: %+v ok=%v", pick2, ok2)
+	}
+}
+
+func TestPreToolUseSameProfileForkProfileOnlyPinRunsNativelyAndUnconfiguredGatewayTierDenies(t *testing.T) {
+	root := hookEnv(t, false)
+	// No edge, no agent proxy: `@ccmorph here` on a fork keeps the session's own model natively.
+	var out bytes.Buffer
+	PreToolUse(strings.NewReader(`{"session_id":"s1","tool_name":"Agent","tool_use_id":"tu1","tool_input":{"prompt":"@ccmorph here\nKeep model","subagent_type":"fork"}}`), &out)
+	hso := decodeHookOutput(t, out.String())
+	if hso["permissionDecision"] == "deny" {
+		t.Fatalf("same-profile profile-only fork pin should succeed natively: %#v", hso)
+	}
+
+	// Gateway profile without an opus tier pin: fork `@ccmorph gw/opus` is denied right in PreToolUse.
+	if err := os.WriteFile(filepath.Join(root, "gw.conf"), []byte("type=apikey\nbase_url=https://gw.example\napi_key=k\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv(agentproxy.DirEnv, filepath.Join(t.TempDir(), "agents"))
+	out.Reset()
+	PreToolUse(strings.NewReader(`{"session_id":"s1","tool_name":"Agent","tool_use_id":"tu2","tool_input":{"prompt":"@ccmorph gw/opus\nReview","subagent_type":"fork"}}`), &out)
+	hso2 := decodeHookOutput(t, out.String())
+	if hso2["permissionDecision"] != "deny" {
+		t.Fatalf("unconfigured bare tier on gateway fork should deny in hook: %#v", hso2)
 	}
 }
 

@@ -1,8 +1,6 @@
 package router
 
 import (
-	"crypto/sha256"
-	"encoding/hex"
 	"errors"
 	"fmt"
 	"io"
@@ -54,6 +52,7 @@ func inputString(m map[string]any, k string) string {
 // PreToolUse denies the call rather than leaking the raw directive or silently
 // falling back to another model.
 func parseAgentPin(prompt string) (pin agentPin, found bool, err error) {
+	prompt = strings.TrimLeft(prompt, "\r\n")
 	line, rest, hasNL := strings.Cut(prompt, "\n")
 	trimmed := strings.TrimSpace(strings.TrimSuffix(line, "\r"))
 	if trimmed != "@ccmorph" && !strings.HasPrefix(trimmed, "@ccmorph ") && !strings.HasPrefix(trimmed, "@ccmorph\t") {
@@ -119,27 +118,6 @@ func parseAgentPin(prompt string) (pin agentPin, found bool, err error) {
 	return pin, true, nil
 }
 
-// stageExclusivePick writes a strict pending pick without overwriting another
-// active pending pick for the same prompt in the same session. When two
-// parallel Agent calls share an identical task body (e.g. multi-model review
-// fan-out), the colliding call gets a short correlation tag appended to its
-// prompt so each subagent claims its own exact (profile, model, effort) pick.
-func stageExclusivePick(stage func(prompt string) error, prompt, toolUseID string) (string, error) {
-	if err := stage(prompt); !errors.Is(err, os.ErrExist) {
-		return prompt, err
-	}
-	base := strings.TrimRight(prompt, "\r\n")
-	for attempt := 0; attempt < 8; attempt++ {
-		seed := fmt.Sprintf("%s:%d:%d:%d", toolUseID, os.Getpid(), time.Now().UnixNano(), attempt)
-		sum := sha256.Sum256([]byte(seed))
-		tagged := base + "\n\n[ccmorph-pin:" + hex.EncodeToString(sum[:4]) + "]"
-		if err := stage(tagged); !errors.Is(err, os.ErrExist) {
-			return tagged, err
-		}
-	}
-	return prompt, os.ErrExist
-}
-
 func denyPreToolUse(w io.Writer, reason string) {
 	hookOut(w, map[string]any{
 		"hookSpecificOutput": map[string]any{
@@ -155,11 +133,12 @@ func denyPin(w io.Writer, pin agentPin, format string, args ...any) {
 }
 
 // routeAgentPin applies an explicit `@ccmorph` pin to an Agent/Task call.
-// Explicit pins bypass automatic router config/restrictions (disabled router,
-// disabled_models, advisor_only, bandit) and NEVER silently fall back to
-// another profile or model: if the requested route cannot be served, the tool
-// call is denied with a clear reason.
-func routeAgentPin(w io.Writer, sessionID, toolUseID string, toolInput map[string]any, pin agentPin) {
+// Explicit pins bypass automatic router rules (disabled_models, advisor_only,
+// bandit, and disabled router on same-profile or edge sessions; cross-profile
+// pins outside an edge require an active agent proxy) and NEVER silently fall
+// back to another profile or model: if the requested route cannot be served,
+// the tool call is denied with a clear reason.
+func routeAgentPin(w io.Writer, sessionID string, toolInput map[string]any, pin agentPin) {
 	if pin.Model == "" {
 		pin.Model = inputString(toolInput, "model")
 	}
@@ -212,20 +191,24 @@ func routeAgentPin(w io.Writer, sessionID, toolUseID string, toolInput map[strin
 
 	// Same-profile native path: only valid outside RC edge (on an edge session,
 	// every explicit pin must stage Strict: true so 429/backoff/switch never
-	// silently falls back and stale startup tier env never misroutes) and only
-	// for non-fork subagents (Claude Code ignores `model` overrides on `fork`).
-	if !hasEdge && !isFork && pin.Profile == session {
+	// silently falls back and stale startup tier env never misroutes). A
+	// profile-only pin (pin.Model == "") keeps the session's own model and runs
+	// natively even on `fork`; explicit model pins on `fork` must go through a
+	// proxy because Claude Code ignores `model` overrides on `fork`.
+	if !hasEdge && pin.Profile == session {
 		if pin.Model == "" {
 			allow("", "")
 			return
 		}
-		if modelid.IsTier(pin.Model) {
-			allow(pin.Model, "")
-			return
-		}
-		if alias := aliasFor(session, pin.Model); alias != "" {
-			allow(alias, "")
-			return
+		if !isFork {
+			if modelid.IsTier(pin.Model) {
+				allow(pin.Model, "")
+				return
+			}
+			if alias := aliasFor(session, pin.Model); alias != "" {
+				allow(alias, "")
+				return
+			}
 		}
 	}
 
@@ -247,14 +230,12 @@ func routeAgentPin(w io.Writer, sessionID, toolUseID string, toolInput map[strin
 			denyPin(w, pin, "edge proxy cannot serve profile %q", pin.Profile)
 			return
 		}
-		staged, err := stageExclusivePick(func(prompt string) error {
-			return leavePickExclusive(sessionID, prompt, agentproxy.Pick{Word: word, Model: pin.Model, Strict: true})
-		}, pin.Prompt, toolUseID)
-		if err != nil {
+		id := agentproxy.NewPinMarker()
+		if err := leaveMarkedPick(sessionID, id, agentproxy.Pick{Word: word, Model: pin.Model, Strict: true}); err != nil {
 			denyPin(w, pin, "failed to stage edge pick (%v)", err)
 			return
 		}
-		input["prompt"] = staged
+		input["prompt"] = agentproxy.AppendPinMarker(pin.Prompt, id)
 		allow(keepTierAlias, " (through the edge)")
 		return
 	}
@@ -264,14 +245,18 @@ func routeAgentPin(w io.Writer, sessionID, toolUseID string, toolInput map[strin
 			denyPin(w, pin, "agent proxy cannot serve profile %q", pin.Profile)
 			return
 		}
-		staged, err := stageExclusivePick(func(prompt string) error {
-			return agentproxy.LeavePickExclusive(dir, sessionID, prompt, agentproxy.Pick{Word: pin.Profile, Model: pin.Model, Strict: true})
-		}, pin.Prompt, toolUseID)
-		if err != nil {
+		if modelid.IsTier(pin.Model) && keepTierAlias == "" &&
+			conf["env."+modelid.TierEnvKey(pin.Model)] == "" &&
+			conf["type"] != "sub" && conf["type"] != "token" {
+			denyPin(w, pin, "profile %q has no model configured for tier %q; pass a full model ID", pin.Profile, pin.Model)
+			return
+		}
+		id := agentproxy.NewPinMarker()
+		if err := agentproxy.LeaveMarkedPick(dir, sessionID, id, agentproxy.Pick{Word: pin.Profile, Model: pin.Model, Strict: true}); err != nil {
 			denyPin(w, pin, "failed to stage agent proxy pick (%v)", err)
 			return
 		}
-		input["prompt"] = staged
+		input["prompt"] = agentproxy.AppendPinMarker(pin.Prompt, id)
 		allow(keepTierAlias, " (through the agent proxy)")
 		return
 	}

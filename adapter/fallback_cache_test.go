@@ -185,14 +185,62 @@ func TestMergeActiveRowsPreservesProvisionalModelAcrossEnsureConfig(t *testing.T
 	if err != nil {
 		t.Fatal(err)
 	}
-	fresh := []Row{{Model: "m2-new", Dialect: "anthropic", Status: 200}}
-	merged := mergeActiveRows(fresh, parseActiveRows(raw))
+	fresh := []Row{
+		{Model: "m1-prov", Dialect: "anthropic", Status: 200},
+		{Model: "m2-new", Dialect: "anthropic", Status: 200},
+	}
+	// Preparing m2-new must keep m1-prov on its live chat dialect (never flip
+	// another active model's dialect mid-session).
+	merged := mergeActiveRows(fresh, parseActiveRows(raw), "m2-new")
 	if len(merged) != 2 {
 		t.Fatalf("expected provisional m1-prov preserved alongside m2-new, got %+v", merged)
 	}
-	// If m1-prov is now freshly classified as anthropic, the fresh row wins.
-	upgraded := mergeActiveRows([]Row{{Model: "m1-prov", Dialect: "anthropic", Status: 200}}, parseActiveRows(raw))
+	for _, r := range merged {
+		if r.Model == "m1-prov" && r.Dialect != "chat" {
+			t.Fatalf("preparing m2-new must not flip active m1-prov dialect: %+v", merged)
+		}
+	}
+	// When m1-prov itself is the required model, the fresh classification wins.
+	upgraded := mergeActiveRows([]Row{{Model: "m1-prov", Dialect: "anthropic", Status: 200}}, parseActiveRows(raw), "m1-prov")
 	if len(upgraded) != 1 || upgraded[0].Dialect != "anthropic" {
-		t.Fatalf("fresh classification must override active sidecar row: %+v", upgraded)
+		t.Fatalf("fresh classification must override active sidecar row for required model: %+v", upgraded)
+	}
+}
+
+func TestStaleFallbackUpgradeFailurePreservesWorkingRow(t *testing.T) {
+	const base = "https://gw.example"
+	t0 := time.Unix(1_800_000_000, 0)
+	swap(t, &nowFn, func() time.Time { return t0 })
+
+	// 1. No-model --auto launch on a gateway declaring no supported_endpoints:
+	// stale chat row must survive (not wiped by noInference).
+	cache1 := filepath.Join(t.TempDir(), "cache1.json")
+	if err := writeCache(cache1, base, []Row{
+		{Model: "chat-only", Dialect: "chat", Status: 200, ProbedAt: t0.Unix()},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	swap(t, &nowFn, func() time.Time { return t0.Add(fallbackTTL) })
+	swap(t, &inventoryFn, func(_, _ string, _ *http.Client) ([]any, []string, error) {
+		return []any{map[string]any{"id": "chat-only"}}, []string{"chat-only"}, nil
+	})
+	rows, err := classify(base, "k", cache1, "", true)
+	if err != nil || len(rows) != 1 || rows[0].Dialect != "chat" {
+		t.Fatalf("no-model auto launch wiped stale chat row: rows=%+v err=%v", rows, err)
+	}
+	if got := cachedRows(base, cache1); len(got) != 1 || got[0].Dialect != "chat" {
+		t.Fatalf("cache lost stale chat row after no-model auto launch: %+v", got)
+	}
+
+	// 2. Direct selection of stale chat row hits transient 503 on re-probe:
+	// must keep serving and caching the working stale row instead of dying.
+	swap(t, &dialectAutoFn, func(_, _, _ string) (string, string, int) { return "unusable", "", 0 })
+	swap(t, &dialectOfFn, func(_, _, _ string, _ bool) (string, string, int) { return "unusable", "503 overloaded", 503 })
+	rows2, err := classify(base, "k", cache1, "chat-only", true)
+	if err != nil || len(rows2) != 1 || rows2[0].Dialect != "chat" {
+		t.Fatalf("transient 503 on stale re-probe must preserve working chat row: rows=%+v err=%v", rows2, err)
+	}
+	if got := cachedRows(base, cache1); len(got) != 1 || got[0].Dialect != "chat" {
+		t.Fatalf("cache lost stale chat row after transient re-probe failure: %+v", got)
 	}
 }

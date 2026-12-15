@@ -170,14 +170,39 @@ func TestClaimForkSubagentLastMessageAndStrictFlag(t *testing.T) {
 		}
 	})
 
-	t.Run("LeavePickExclusive rejects active collision", func(t *testing.T) {
+	t.Run("LeaveMarkedPick isolates parallel forks and auto-router picks", func(t *testing.T) {
 		agents := t.TempDir()
-		if err := LeavePickExclusive(agents, "s1", "Review diff", Pick{Word: "kathy", Model: "claude-fable-5-2", Strict: true}); err != nil {
+		id1, id2 := NewPinMarker(), NewPinMarker()
+		if err := LeaveMarkedPick(agents, "s1", id1, Pick{Word: "kathy", Model: "claude-fable-5-2", Strict: true}); err != nil {
 			t.Fatal(err)
 		}
-		err := LeavePickExclusive(agents, "s1", "Review diff", Pick{Word: "llmgate", Model: "gemini-4-carbon", Strict: true})
-		if !errors.Is(err, os.ErrExist) {
-			t.Fatalf("expected os.ErrExist on active collision, got %v", err)
+		if err := LeaveMarkedPick(agents, "s1", id2, Pick{Word: "llmgate", Model: "gemini-4-carbon", Strict: true}); err != nil {
+			t.Fatal(err)
+		}
+		// Duplicate marker ID is rejected atomically.
+		if err := LeaveMarkedPick(agents, "s1", id1, Pick{Word: "other", Strict: true}); !errors.Is(err, os.ErrExist) {
+			t.Fatalf("expected os.ErrExist on duplicate marker ID, got %v", err)
+		}
+		// Auto-router pick for the same bare prompt does NOT overwrite either strict marked pick.
+		if err := LeavePick(agents, "s1", "Review diff", Pick{Word: "ds", Model: "deepseek-reasoner"}); err != nil {
+			t.Fatal(err)
+		}
+		// Second fork arrives first with wrapped boilerplate: claims id2 cleanly.
+		got2, ok2 := Claim(agents, "s1", "fork-2", forkRequest("STOP.\nDirective: "+AppendPinMarker("Review diff", id2)+"\nBe brief."), time.Now())
+		if !ok2 || got2 != (Pick{Word: "llmgate", Model: "gemini-4-carbon", Strict: true, ForkPrefix: 3}) {
+			t.Fatalf("fork-2 got %+v ok=%v", got2, ok2)
+		}
+		got1, ok1 := Claim(agents, "s1", "fork-1", forkRequest("STOP.\nDirective: "+AppendPinMarker("Review diff", id1)+"\nBe brief."), time.Now())
+		if !ok1 || got1 != (Pick{Word: "kathy", Model: "claude-fable-5-2", Strict: true, ForkPrefix: 3}) {
+			t.Fatalf("fork-1 got %+v ok=%v", got1, ok1)
+		}
+		// Unmarked missing marker returns false (never falls back to auto-router pick) and FindPinMarker detects it.
+		missingBody := forkRequest(AppendPinMarker("Review diff", NewPinMarker()))
+		if _, ok := Claim(agents, "s1", "fork-missing", missingBody, time.Now()); ok {
+			t.Fatal("missing marker must not fall through to prompt-hash pick")
+		}
+		if _, has := FindPinMarker(missingBody); !has {
+			t.Fatal("FindPinMarker should detect strict marker in fork body")
 		}
 	})
 }
