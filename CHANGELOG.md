@@ -7,6 +7,12 @@
 
 ## Unreleased
 
+## v0.6.30 — 2026-12-16
+
+### Fixed
+
+- `adapter`, `agentproxy`, `router`, `cli`: treat expired `staleFallback` re-probes as upgrade-only (keeping the working cached row on transient failures, provisional results, guarded launches, lock-wait timeouts, and no-model auto sweeps without declared endpoints); preserve live active rows in `mergeActiveRows` for every model except `required`; key every proxied strict `@ccmorph` pin under a disjoint `pin-<16-hex>.json` marker (24h TTL) and fail closed with 502 on missing/expired markers across both `Proxy` and `Edge`; atomically publish `ForkPrefix`, persist `forkCross` on `Edge`'s `loopPin`, and guard prefix stripping against post-compaction history shrinkage; keep explicit full model IDs verbatim on strict `Edge` picks, allow same-profile profile-only `fork` pins natively, deny unconfigured gateway tier aliases early, and trim leading blank lines before `@ccmorph` directives (#1516).
+
 ## v0.6.29 — 2026-12-16
 
 ### Fixed
