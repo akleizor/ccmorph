@@ -7,6 +7,13 @@
 
 ## Unreleased
 
+## v0.6.29 — 2026-12-16
+
+### Fixed
+
+- `adapter`, `agentproxy`, `router`, `cli`: keep TTL-expired `chat`/`chat-noreason` rows loaded (re-probing only on direct selection or live full sweep) and persist active `.rows` beside translator config so `ensureConfig` never evicts provisional or expired models; strip inherited parent reasoning blocks across turns on cross-producer `fork` subagents while keeping the fork's own signatures; always stage strict `@ccmorph` picks through RC `Edge`; disambiguate colliding parallel identical-prompt pins via `paths.AtomicWrite` (`Exclusive: true`); resolve tier aliases and profile defaults before acquiring subagent adapters and fail closed on unresolved bare tier words; fix indented `fork` boundary matching, `Messages[0]` cross-agent theft, and strict proxy error wording (#1512).
+- `shim`: load disk price cache synchronously and strip reasoning effort suffix (#1511).
+
 ## v0.6.28 — 2026-12-15
 
 ### Fixed
