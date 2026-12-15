@@ -473,13 +473,31 @@ func hi() []any { return []any{map[string]any{"role": "user", "content": "hi"}} 
 func dialectOf(base, key, model string, bounded bool) (string, string, int) {
 	var seen []int
 	var notes []string
+	// missedPrior tracks whether any higher-priority dialect had a transport
+	// failure (status 0, no HTTP answer). When a lower-priority dialect still
+	// answers 200, we return status 0 so this launch succeeds without etching
+	// the degraded fallback into the permanent cache.
+	missedPrior := false
+	record := func(status int, note string) {
+		seen, notes = append(seen, status), append(notes, note)
+		if status == 0 {
+			missedPrior = true
+		}
+	}
+	fallbackStatus := func() int {
+		if missedPrior {
+			return 0
+		}
+		return 200
+	}
+
 	status, first := post(ctxwindow.APIURL(base, "/v1/messages"),
 		map[string]any{"model": model, "max_tokens": 8, "tools": toolAnthropic, "messages": hi()},
 		anthropicHeaders(key))
-	seen, notes = append(seen, status), append(notes, first)
 	if status == 200 {
 		return "anthropic", "", 200
 	}
+	record(status, first)
 	if refusedMessage(status) {
 		return "unusable", ordjson.TruncRunes(first, 150), status
 	}
@@ -490,10 +508,10 @@ func dialectOf(base, key, model string, bounded bool) (string, string, int) {
 		resp["max_output_tokens"] = 16
 	}
 	status, note := post(ctxwindow.APIURL(base, "/v1/responses"), resp, bearer(key))
-	seen, notes = append(seen, status), append(notes, note)
 	if status == 200 {
-		return "responses", "", 200
+		return "responses", "", fallbackStatus()
 	}
+	record(status, note)
 	if refusedMessage(status) {
 		return "unusable", ordjson.TruncRunes(note, 150), status
 	}
@@ -501,10 +519,10 @@ func dialectOf(base, key, model string, bounded bool) (string, string, int) {
 	status, note = post(ctxwindow.APIURL(base, "/v1/chat/completions"),
 		map[string]any{"model": model, "max_tokens": 8, "tools": toolChat,
 			"reasoning_effort": "low", "messages": hi()}, bearer(key))
-	seen, notes = append(seen, status), append(notes, note)
 	if status == 200 {
-		return "chat", "", 200
+		return "chat", "", fallbackStatus()
 	}
+	record(status, note)
 	if refusedMessage(status) {
 		return "unusable", ordjson.TruncRunes(note, 150), status
 	}
@@ -513,10 +531,10 @@ func dialectOf(base, key, model string, bounded bool) (string, string, int) {
 	// can strip it.
 	status, noteNR := post(ctxwindow.APIURL(base, "/v1/chat/completions"),
 		map[string]any{"model": model, "max_tokens": 8, "tools": toolChat, "messages": hi()}, bearer(key))
-	seen, notes = append(seen, status), append(notes, noteNR)
 	if status == 200 {
-		return "chat-noreason", "", 200
+		return "chat-noreason", "", fallbackStatus()
 	}
+	record(status, noteNR)
 	if refusedMessage(status) {
 		return "unusable", ordjson.TruncRunes(noteNR, 150), status
 	}

@@ -26,7 +26,13 @@ const (
 	// How long to wait for another process's classification before falling back
 	// to the cache. Must stay under the caller's readiness budget (600 s).
 	lockWait = 120 * time.Second
+	// fallbackTTL is how long a degraded chat/chat-noreason verdict stays cached
+	// before re-probing, so gateway upgrades adding /v1/messages or /v1/responses
+	// (or transient 403 downgrades) heal automatically without manual cache edits.
+	fallbackTTL = 7 * 24 * time.Hour
 )
+
+var nowFn = time.Now
 
 // Row is one model's cached classification.
 type Row struct {
@@ -37,10 +43,15 @@ type Row struct {
 	Cap       *int   `json:"cap"`
 	Nothink   bool   `json:"nothink"`
 	IDRecycle bool   `json:"id_recycle"`
+	ProbedAt  int64  `json:"probed_at,omitempty"`
 	// preRefusal marks an unusable row read from a cache written before
 	// refusal_verdicts: a later probe's 404 may hide a refused message behind
 	// it, so it is listed but re-asked, never served or written back (#375).
 	preRefusal bool
+	// provisional marks a lower-priority dialect reached after a higher-priority
+	// probe failed with a transport error (status 0): served for this launch,
+	// not written to the permanent cache.
+	provisional bool
 }
 
 func (r Row) capped() bool { return r.Cap != nil && *r.Cap != 0 }
@@ -82,6 +93,9 @@ func usableRow(v any) (Row, bool) {
 	if f, ok := m["cap"].(float64); ok {
 		n := int(f)
 		r.Cap = &n
+	}
+	if f, ok := m["probed_at"].(float64); ok && f > 0 {
+		r.ProbedAt = int64(f)
 	}
 	return r, true
 }
@@ -141,9 +155,13 @@ func cachedRows(base, cache string) []Row {
 	// carrying the LAST probe's 404 and its note instead of the refusal, so an
 	// old unusable row is listed but marked: it is not knowledge about the model.
 	oldRefusals := blob["refusal_verdicts"] != float64(refusalVerdicts)
+	now := nowFn()
 	var rows []Row
 	for _, v := range rowsIn {
 		if r, ok := usableRow(v); ok && !(oldThinking && r.Nothink) {
+			if staleFallback(r, now) {
+				continue
+			}
 			r.preRefusal = oldRefusals && r.Dialect == "unusable"
 			rows = append(rows, r)
 		}
@@ -151,13 +169,18 @@ func cachedRows(base, cache string) []Row {
 	return rows
 }
 
+func staleFallback(r Row, now time.Time) bool {
+	return (r.Dialect == "chat" || r.Dialect == "chat-noreason") &&
+		r.ProbedAt > 0 && now.Unix()-r.ProbedAt >= int64(fallbackTTL.Seconds())
+}
+
 // unsettled is true of a cached or fresh row whose unusable verdict the gateway
-// itself caused -- a refusal, or no answer at all -- and of an unusable row a
-// cache from before refusal_verdicts holds. Such a verdict is not knowledge
-// about the model: it is re-asked on the next launch, never served and never
-// written back as settled (#375).
+// itself caused -- a refusal, or no answer at all -- of an unusable row a
+// cache from before refusal_verdicts holds, or of a provisional fallback reached
+// after a higher-priority probe hit a transport error. Such a verdict is not
+// permanent knowledge about the model: it is not written back as settled (#375).
 func unsettled(r Row) bool {
-	return r.Dialect == "unusable" && (r.preRefusal || indeterminate(r.Status))
+	return r.provisional || (r.Dialect == "unusable" && (r.preRefusal || indeterminate(r.Status)))
 }
 
 func cachedSelection(base, cache string, cached []Row, required string) []Row {
@@ -334,6 +357,7 @@ func classifyLocked(base, key, cache, required string, auto bool) ([]Row, error)
 		logf("Cache: %s", cache)
 
 		one := func(model string) Row {
+			var r Row
 			if auto {
 				dialect, note, status := autoVerdict(listing, base, key, model)
 				if dialect == "unusable" && model == required && status != 401 && status != 403 {
@@ -350,14 +374,17 @@ func classifyLocked(base, key, cache, required string, auto bool) ([]Row, error)
 					logf("Checking compatibility for %s: up to four small inference requests (8/16 output tokens each); charges may apply.", shim.PyRepr(model))
 					dialect, note, status = dialectOfFn(base, key, model, true)
 				}
-				return Row{Model: model, Dialect: dialect, Note: note, Status: status}
+				r = Row{Model: model, Dialect: dialect, Note: note, Status: status}
+			} else {
+				dialect, note, status := dialectOfFn(base, key, model, false)
+				r = Row{Model: model, Dialect: dialect, Note: note, Status: status, Cap: outputCapFn(base, key, model, dialect)}
+				if dialect == "anthropic" {
+					r.Nothink = reasonsFn(base, key, model)
+					r.IDRecycle = recyclesFn(base, key, model)
+				}
 			}
-			dialect, note, status := dialectOfFn(base, key, model, false)
-			r := Row{Model: model, Dialect: dialect, Note: note, Status: status, Cap: outputCapFn(base, key, model, dialect)}
-			if dialect == "anthropic" {
-				r.Nothink = reasonsFn(base, key, model)
-				r.IDRecycle = recyclesFn(base, key, model)
-			}
+			r.ProbedAt = nowFn().Unix()
+			r.provisional = r.Dialect != "unusable" && r.Status == 0
 			return r
 		}
 		if required != "" {
