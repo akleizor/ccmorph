@@ -11,7 +11,7 @@ import (
 )
 
 func startPaidForwarder(base, proxy, key string, env map[string]string, budget *util.TicketBudget) (string, error) {
-	stall, err := util.EnvSeconds(shimGetenv(env), "CCMORPH_STALL_TIMEOUT", shim.DefaultStallSeconds)
+	stall, err := util.EnvSeconds(shimGetenv(env), "CCMORPH_STALL_TIMEOUT", 0)
 	if err != nil {
 		return "", err
 	}
@@ -24,7 +24,7 @@ func startPaidForwarder(base, proxy, key string, env map[string]string, budget *
 	if err != nil {
 		return "", err
 	}
-	server := &http.Server{Handler: handler, ReadHeaderTimeout: stall}
+	server := &http.Server{Handler: handler, ReadHeaderTimeout: shim.ConnectTimeout(stall)}
 	atExit(func() { server.Close(); ln.Close() })
 	go server.Serve(ln)
 	target, _ := url.Parse(base)

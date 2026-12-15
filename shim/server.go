@@ -220,23 +220,21 @@ type Server struct {
 
 type inbound struct{ sha256, key string }
 
-// DefaultStallSeconds is the default upstream silence limit when
-// CCMORPH_STALL_TIMEOUT is unset (30 minutes, so high-effort reasoning models
-// thinking silently before streaming are not cut off mid-turn).
-const DefaultStallSeconds = 1800
-
 const maxConnectTimeout = 30 * time.Second
 
-func connectTimeout(stall time.Duration) time.Duration {
+// ConnectTimeout bounds TCP dial, TLS handshake, and loopback request-header
+// reads at 30 s (or stall when an explicit shorter stall opt-in is set).
+func ConnectTimeout(stall time.Duration) time.Duration {
 	if stall > 0 && stall < maxConnectTimeout {
 		return stall
 	}
 	return maxConnectTimeout
 }
 
-// NewServer builds a Server with its HTTP clients.
+// NewServer builds a Server with its HTTP clients. Stall defaults to 0 (no
+// read/stall timeout; upstream requests stay bound to the client connection).
 func NewServer(target string) *Server {
-	s := &Server{Target: target, Stall: DefaultStallSeconds * time.Second, RetryBase: 500 * time.Millisecond,
+	s := &Server{Target: target, RetryBase: 500 * time.Millisecond,
 		Sleep: time.Sleep, devices: map[string]string{}}
 	s.setClients()
 	return s
@@ -258,7 +256,7 @@ func (s *Server) setClients() {
 			Transport: &http.Transport{
 				Proxy:             proxy,
 				DisableKeepAlives: true, // one connection per request, as urllib did
-				DialContext:       (&net.Dialer{Timeout: connectTimeout(s.Stall)}).DialContext,
+				DialContext:       (&net.Dialer{Timeout: ConnectTimeout(s.Stall)}).DialContext,
 			},
 		}
 	}
@@ -646,6 +644,9 @@ func (s *Server) relay(rq *request) {
 				rq.errorBody(http.StatusPaymentRequired, budgetDeniedBody(s.Budget))
 				return
 			}
+			if rq.r.Context().Err() != nil {
+				return
+			}
 			if !errors.Is(err, errStall) && retrying && retries < limit && !errors.Is(err, errConnectStall) {
 				retries++
 				s.Sleep(s.retryDelay(retries))
@@ -669,6 +670,9 @@ func (s *Server) relay(rq *request) {
 			data, err = io.ReadAll(up)
 			if err != nil {
 				up.close()
+				if rq.r.Context().Err() != nil {
+					return
+				}
 				if breaker != nil {
 					breaker.record(false)
 				}
@@ -837,9 +841,13 @@ type upstream struct {
 }
 
 func (u *upstream) Read(p []byte) (int, error) {
-	u.timer.Reset(u.stall)
+	if u.timer != nil {
+		u.timer.Reset(u.stall)
+	}
 	n, err := u.resp.Body.Read(p)
-	u.timer.Stop()
+	if u.timer != nil {
+		u.timer.Stop()
+	}
 	if err != nil && errors.Is(context.Cause(u.ctx), errStall) {
 		err = errStall
 	}
@@ -847,7 +855,9 @@ func (u *upstream) Read(p []byte) (int, error) {
 }
 
 func (u *upstream) close() {
-	u.timer.Stop()
+	if u.timer != nil {
+		u.timer.Stop()
+	}
 	u.resp.Body.Close()
 	u.cancel(nil)
 }
@@ -880,20 +890,28 @@ func (s *Server) outboundHeaders(rq *request) http.Header {
 // errors come back as errors so the caller can return one finite 502 (or 504 for
 // a stall once the request was written).
 func (s *Server) open(rq *request, body []byte) (*upstream, error) {
-	ctx, cancel := context.WithCancelCause(context.Background())
-	timer := time.AfterFunc(s.Stall, func() { cancel(errStall) })
+	ctx, cancel := context.WithCancelCause(rq.r.Context())
+	var timer *time.Timer
 	var wrote atomic.Bool
-	ctx = httptrace.WithClientTrace(ctx, &httptrace.ClientTrace{
-		WroteRequest:         func(httptrace.WroteRequestInfo) { wrote.Store(true); timer.Reset(s.Stall) },
-		GotFirstResponseByte: func() { timer.Reset(s.Stall) },
-	})
+	if s.Stall > 0 {
+		timer = time.AfterFunc(s.Stall, func() { cancel(errStall) })
+		ctx = httptrace.WithClientTrace(ctx, &httptrace.ClientTrace{
+			WroteRequest:         func(httptrace.WroteRequestInfo) { wrote.Store(true); timer.Reset(s.Stall) },
+			GotFirstResponseByte: func() { timer.Reset(s.Stall) },
+		})
+	}
+	stopTimer := func() {
+		if timer != nil {
+			timer.Stop()
+		}
+	}
 	var reader io.Reader
 	if len(body) > 0 {
 		reader = bytes.NewReader(body)
 	}
 	req, err := http.NewRequestWithContext(ctx, rq.r.Method, s.Target+rq.r.RequestURI, reader)
 	if err != nil {
-		timer.Stop()
+		stopTimer()
 		cancel(nil)
 		return nil, err
 	}
@@ -917,13 +935,13 @@ func (s *Server) open(rq *request, body []byte) (*upstream, error) {
 	// (#1285). A denial is terminal and local: the caller answers 402 without
 	// touching the breaker or writing a receipt.
 	if s.Budget != nil && rq.meter && !s.Budget.reserve() {
-		timer.Stop()
+		stopTimer()
 		cancel(nil)
 		return nil, errTicketBudget
 	}
 	resp, err := client.Do(req)
 	if err != nil {
-		timer.Stop()
+		stopTimer()
 		stalled := errors.Is(context.Cause(ctx), errStall)
 		cancel(nil)
 		var ne net.Error
@@ -935,7 +953,7 @@ func (s *Server) open(rq *request, body []byte) (*upstream, error) {
 		}
 		return nil, err
 	}
-	timer.Stop()
+	stopTimer()
 	up := &upstream{resp: resp, timer: timer, ctx: ctx, cancel: cancel, stall: s.Stall}
 	return up, nil
 }
