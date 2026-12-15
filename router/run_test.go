@@ -156,15 +156,16 @@ if [ -f "$HERE/ran" ]; then printf '%s' 'a decent answer'; exit 0; fi
 }
 
 // A service dispatches through the router like a person: its claude flags reach
-// the worker in order, its task tag stays its own, the worker learns its
-// deadline, and --timeout kills the whole run, retry included.
+// the worker in order, its task tag stays its own, an outer CCMORPH_DEADLINE
+// reaches the worker, and --timeout is refused as an unknown flag.
 func TestDispatchPassesClaudeFlagsTaskTagAndDeadline(t *testing.T) {
 	hookEnv(t, true)
 	dir := t.TempDir()
 	fakeWorker(t, `printf '%s\n' "$@" > `+dir+`/argv; echo "task=$CCMORPH_TASK deadline=$CCMORPH_DEADLINE"`)
 	t.Setenv("CCMORPH_TASK", "log-triage")
+	t.Setenv("CCMORPH_DEADLINE", fmt.Sprintf("%d", time.Now().Add(60*time.Second).Unix()))
 	var out, errOut bytes.Buffer
-	code := Main([]string{"dispatch", "--kind", "code", "--tier", "small", "--timeout", "60", "brief",
+	code := Main([]string{"dispatch", "--kind", "code", "--tier", "small", "brief",
 		"--", "--tools", "Read", "--max-turns", "1"}, strings.NewReader(""), &out, &errOut)
 	if code != 0 {
 		t.Fatalf("exit %d: %s", code, errOut.String())
@@ -181,10 +182,8 @@ func TestDispatchPassesClaudeFlagsTaskTagAndDeadline(t *testing.T) {
 			t.Errorf("%s after -- is the dispatch's own and must be refused", bad)
 		}
 	}
-	for _, bad := range []string{"0", "-1", "NaN", "Inf", "x"} {
-		if Main([]string{"dispatch", "--timeout", bad, "x"}, strings.NewReader(""), io.Discard, io.Discard) != 2 {
-			t.Errorf("--timeout %s must be refused", bad)
-		}
+	if Main([]string{"dispatch", "--timeout", "300", "x"}, strings.NewReader(""), io.Discard, io.Discard) != 2 {
+		t.Errorf("--timeout must be refused on dispatch CLI")
 	}
 }
 
@@ -213,14 +212,20 @@ func TestDispatchTimeoutKillsTheWorkerAndNeverRetries(t *testing.T) {
 	hookEnv(t, true)
 	dir := t.TempDir()
 	fakeWorker(t, `echo run >> `+dir+`/runs; exec sleep 30`)
+	t.Setenv("CCMORPH_DEADLINE", fmt.Sprintf("%d", time.Now().Add(2*time.Second).Unix()))
 	start := time.Now()
 	var errOut bytes.Buffer
-	code := Main([]string{"dispatch", "--kind", "code", "--tier", "small", "--timeout", "1", "brief"}, strings.NewReader(""), io.Discard, &errOut)
+	code := Main([]string{"dispatch", "--kind", "code", "--tier", "small", "brief"}, strings.NewReader(""), io.Discard, &errOut)
 	if code != 124 || time.Since(start) > 5*time.Second || !strings.Contains(errOut.String(), "timeout (exit 124)") {
 		t.Fatalf("exit %d after %s: %q", code, time.Since(start), errOut.String())
 	}
 	if runs, _ := os.ReadFile(filepath.Join(dir, "runs")); strings.Count(string(runs), "run") != 1 {
 		t.Fatalf("a timed-out run was run again: %q", runs)
+	}
+	t.Setenv("CCMORPH_DEADLINE", "not-a-timestamp")
+	errOut.Reset()
+	if code := Main([]string{"dispatch", "--kind", "code", "--tier", "small", "brief"}, strings.NewReader(""), io.Discard, &errOut); code != 1 || !strings.Contains(errOut.String(), "CCMORPH_DEADLINE") {
+		t.Fatalf("invalid CCMORPH_DEADLINE: exit %d %q", code, errOut.String())
 	}
 }
 
@@ -269,12 +274,12 @@ func TestDispatchDeadlineBoundsRouting(t *testing.T) {
 	block := make(chan struct{})
 	srv := httptest.NewServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) { <-block }))
 	t.Cleanup(func() { close(block); srv.Close() })
-	if err := writeJSON(ConfigPath(), Config{Enabled: true, Decider: &Decider{URL: srv.URL}}); err != nil {
+	if err := writeJSON(ConfigPath(), Config{Enabled: true, Timeout: 0.3, Decider: &Decider{URL: srv.URL}}); err != nil {
 		t.Fatal(err)
 	}
 	start := time.Now()
 	var out bytes.Buffer
-	code := Main([]string{"dispatch", "--timeout", "0.3", "fix the bug"}, strings.NewReader(""), &out, io.Discard)
+	code := Main([]string{"dispatch", "fix the bug"}, strings.NewReader(""), &out, io.Discard)
 	if code != 124 || time.Since(start) > 3*time.Second || out.String() != "" {
 		t.Fatalf("exit %d after %s, out %q", code, time.Since(start), out.String())
 	}

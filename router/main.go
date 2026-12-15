@@ -5,7 +5,6 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
-	"math"
 	"os"
 	"os/signal"
 	"path/filepath"
@@ -55,10 +54,6 @@ runs, no route is reserved, and report counts nothing for the preview.
   --refresh     read quota live now instead of the stored snapshot, which is
                 served up to 5 minutes old; a named --profile and --model too
   --effort E    run at effort E instead of the tier's
-  --timeout S   override router.json's deadline in seconds (unbounded when
-                neither sets one; leave unset unless an outer budget requires
-                one); when set, the worker reads its end, in epoch seconds,
-                from CCMORPH_DEADLINE
   --cwd DIR     run the worker in DIR (default: this directory)
   --id ID       name the run ID; once the real run's effect is known (merged,
                 tests passed), ccmorph router report accept ID pass|fail records it.
@@ -71,6 +66,7 @@ runs, no route is reserved, and report counts nothing for the preview.
                 explicit TTL env keys in --settings to override
 A failed run is retried once, on the next profile, only when the account
 refused it (quota or auth) before the worker ran any tool. A caller's CCMORPH_TASK tags the worker's spend.
+Dispatches run unbounded by default; an outer scheduler may set CCMORPH_DEADLINE (unix epoch seconds) or router.json's timeout.
   --dry-run     print the pick only: run nothing, reserve no route, and add
                 no call or recent route to router report
   --json        with --dry-run: the decision as JSON
@@ -438,25 +434,6 @@ func task(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 					return 2
 				}
 			}
-		case "--timeout":
-			if i+1 >= len(args) || args[i+1] == "--" {
-				return needsValue(stderr, "--timeout")
-			}
-			arg := args[i+1]
-			v, err := strconv.ParseFloat(arg, 64)
-			// A flag where the number belongs is named as the option it is, not
-			// swallowed as an invalid duration (#784). -1 still parses, so a
-			// negative number keeps the invalid-value answer that names it.
-			if err != nil && strings.HasPrefix(arg, "-") {
-				return needsValueNotOption(stderr, "--timeout", arg)
-			}
-			if err != nil || !(v > 0) || math.IsInf(v, 0) {
-				fmt.Fprintf(stderr, "ccmorph: router: --timeout has invalid value %q; it takes a positive number of seconds\n", arg)
-				fmt.Fprintln(stderr, "usage: "+Usage)
-				return 2
-			}
-			i++
-			r.Timeout = v
 		case "-h", "--help":
 			fmt.Fprint(stdout, TaskHelp)
 			return 0

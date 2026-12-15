@@ -3,7 +3,29 @@ package shim
 import (
 	"strings"
 	"testing"
+	"time"
 )
+
+func TestDefaultStallAndConnectTimeout(t *testing.T) {
+	s := NewServer("http://127.0.0.1:1")
+	if s.Stall != DefaultStallSeconds*time.Second || DefaultStallSeconds != 1800 {
+		t.Fatalf("NewServer default Stall = %v (DefaultStallSeconds=%d), want 1800s", s.Stall, DefaultStallSeconds)
+	}
+	srv, ln, err := Listen(Hooks{}, Options{Port: 0, Target: "http://127.0.0.1:1"}, func(string) string { return "" })
+	if err != nil {
+		t.Fatalf("Listen default: %v", err)
+	}
+	defer ln.Close()
+	if got := srv.Handler.(*Server).Stall; got != DefaultStallSeconds*time.Second {
+		t.Fatalf("Listen default Stall = %v, want %v", got, DefaultStallSeconds*time.Second)
+	}
+	if got := connectTimeout(s.Stall); got != maxConnectTimeout {
+		t.Fatalf("connectTimeout(default) = %v, want %v", got, maxConnectTimeout)
+	}
+	if got := connectTimeout(5 * time.Second); got != 5*time.Second {
+		t.Fatalf("connectTimeout(5s) = %v, want 5s", got)
+	}
+}
 
 // TestListenRefusesUnusableTimeouts pins #770's intentional change: both
 // seconds knobs share util.EnvSeconds, so a zero stall (which used to end

@@ -55,11 +55,11 @@ func PaidForwarder(base, key string, via *url.URL, stall time.Duration, budget *
 		return nil, fmt.Errorf("invalid guarded gateway models path")
 	}
 	transport := &http.Transport{
-		DialContext:           (&net.Dialer{Timeout: stall}).DialContext,
+		DialContext:           (&net.Dialer{Timeout: connectTimeout(stall)}).DialContext,
 		Proxy:                 func(r *http.Request) (*url.URL, error) { return netroute.Proxy(via, r) },
 		DisableKeepAlives:     true,
 		ResponseHeaderTimeout: stall,
-		TLSHandshakeTimeout:   stall,
+		TLSHandshakeTimeout:   connectTimeout(stall),
 		TLSClientConfig:       netroute.ExtraCAs(),
 		DisableCompression:    true,
 	}

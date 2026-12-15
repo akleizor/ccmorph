@@ -40,7 +40,7 @@ func Listen(h Hooks, o Options, getenv func(string) string) (*http.Server, net.L
 	var err error
 	s := NewServer(o.Target)
 	s.Hooks = h
-	if s.Stall, err = util.EnvSeconds(getenv, "CCMORPH_STALL_TIMEOUT", 300); err != nil {
+	if s.Stall, err = util.EnvSeconds(getenv, "CCMORPH_STALL_TIMEOUT", DefaultStallSeconds); err != nil {
 		return nil, nil, fmt.Errorf("shim: %w", err)
 	}
 	if s.RetryBase, err = util.EnvSeconds(getenv, "CCMORPH_RETRY_BASE", 0.5); err != nil {

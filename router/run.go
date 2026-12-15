@@ -15,6 +15,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"slices"
+	"strconv"
 	"strings"
 	"syscall"
 	"time"
@@ -41,7 +42,6 @@ type Request struct {
 	Family                 string
 	ID                     string // the caller's name for this run (--id), for `router accept`
 	NoDecider, Refresh     bool
-	Timeout                float64           // seconds for the whole dispatch, retry included; 0 keeps router.json's
 	ClaudeArgs             []string          // passed to the worker's claude before -p
 	Only                   []string          // profiles this route may use; nil for any
 	Keep                   func(Option) bool // when set, only options it accepts may be picked
@@ -240,11 +240,17 @@ func Dispatch(ctx context.Context, r Request, cwd string) Outcome {
 	if err != nil {
 		return fail(ConfigPath() + ": " + err.Error())
 	}
-	if r.Timeout > 0 {
-		c.Timeout = r.Timeout
-	}
 	if r.NoDecider { // no decider call at all, the result check included: a caller that judges the outcome itself asks for this
 		c.Decider = nil
+	}
+	if raw := strings.TrimSpace(os.Getenv("CCMORPH_DEADLINE")); raw != "" {
+		ts, err := strconv.ParseInt(raw, 10, 64)
+		if err != nil || ts <= 0 {
+			return fail(fmt.Sprintf("CCMORPH_DEADLINE has invalid value %q; it takes unix epoch seconds", raw))
+		}
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithDeadline(ctx, time.Unix(ts, 0))
+		defer cancel()
 	}
 	if c.Timeout > 0 {
 		var cancel context.CancelFunc
@@ -468,7 +474,10 @@ func runWorker(ctx context.Context, pick *Option, prompt, cwd, job string, deadl
 	if task == "" {
 		task = job
 	}
-	env := append(os.Environ(), "CCMORPH_TASK="+task, WorkerEnv+"=1")
+	env := slices.DeleteFunc(os.Environ(), func(kv string) bool {
+		return strings.HasPrefix(kv, "CCMORPH_DEADLINE=")
+	})
+	env = append(env, "CCMORPH_TASK="+task, WorkerEnv+"=1")
 	if !deadline.IsZero() {
 		env = append(env, fmt.Sprintf("CCMORPH_DEADLINE=%d", deadline.Unix()))
 	}

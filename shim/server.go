@@ -220,9 +220,23 @@ type Server struct {
 
 type inbound struct{ sha256, key string }
 
+// DefaultStallSeconds is the default upstream silence limit when
+// CCMORPH_STALL_TIMEOUT is unset (30 minutes, so high-effort reasoning models
+// thinking silently before streaming are not cut off mid-turn).
+const DefaultStallSeconds = 1800
+
+const maxConnectTimeout = 30 * time.Second
+
+func connectTimeout(stall time.Duration) time.Duration {
+	if stall > 0 && stall < maxConnectTimeout {
+		return stall
+	}
+	return maxConnectTimeout
+}
+
 // NewServer builds a Server with its HTTP clients.
 func NewServer(target string) *Server {
-	s := &Server{Target: target, Stall: 300 * time.Second, RetryBase: 500 * time.Millisecond,
+	s := &Server{Target: target, Stall: DefaultStallSeconds * time.Second, RetryBase: 500 * time.Millisecond,
 		Sleep: time.Sleep, devices: map[string]string{}}
 	s.setClients()
 	return s
@@ -244,7 +258,7 @@ func (s *Server) setClients() {
 			Transport: &http.Transport{
 				Proxy:             proxy,
 				DisableKeepAlives: true, // one connection per request, as urllib did
-				DialContext:       (&net.Dialer{Timeout: s.Stall}).DialContext,
+				DialContext:       (&net.Dialer{Timeout: connectTimeout(s.Stall)}).DialContext,
 			},
 		}
 	}

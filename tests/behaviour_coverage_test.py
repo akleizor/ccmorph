@@ -1870,11 +1870,10 @@ ROUTER_REFUSED = [
     (['router', 'dispatch', 'fix the parser', '--tier'], '--tier needs a value'),
     (['router', 'dispatch', '--profile', '--dry-run', 'fix the parser'],
      "--profile needs a value, not the option '--dry-run'"),
-    (['router', 'dispatch', '--timeout', '--bogus', 'fix the parser'],
-     "--timeout needs a value, not the option '--bogus'"),
-    (['router', 'dispatch', 'fix the parser', '--timeout'], '--timeout needs a value'),
-    (['router', 'dispatch', '--timeout', '--', 'fix the parser'], '--timeout needs a value'),
-    (['router', 'dispatch', '--timeout', 'x', 'fix the parser'], '--timeout has invalid value "x"'),
+    (['router', 'dispatch', '--timeout', '300', 'fix the parser'],
+     "unknown option '--timeout'"),
+    (['router', 'dispatch', 'fix the parser', '--timeout', '300'],
+     "unknown option '--timeout'"),
 ]
 
 
