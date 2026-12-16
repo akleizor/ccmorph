@@ -344,14 +344,14 @@ func TestServedModel(t *testing.T) {
 		{"gpt-x[1m]", "claude-opus-5-5", "gpt-x"},
 	}
 	for _, c := range cases {
-		if got := servedModel(c.pick, c.asked, nil, false, true); got != c.want {
+		if got, err := (TargetSpec{FirstParty: true}).Resolve(Pick{Model: c.pick}, c.asked, false); err != nil || got != c.want {
 			t.Errorf("servedModel(%q,%q)=%q want %q", c.pick, c.asked, got, c.want)
 		}
 	}
-	if got := servedModel("opus", "claude-opus-5-5", nil, true, false); got != "opus" {
-		t.Errorf("strict non-first-party tier: %q want opus", got)
+	if got, err := (TargetSpec{}).Resolve(Pick{Model: "opus", Strict: true}, "claude-opus-5-5", false); err == nil || got != "" {
+		t.Errorf("strict non-first-party tier: %q, expected rejection", got)
 	}
-	if got := servedModel("opus", "claude-opus-5-5", map[string]string{"opus": "claude-opus-5-1[1m]"}, false, true); got != "claude-opus-5-1" {
+	if got, err := (TargetSpec{Tiers: map[string]string{"opus": "claude-opus-5-1[1m]"}}).Resolve(Pick{Model: "opus"}, "claude-opus-5-5", false); err != nil || got != "claude-opus-5-1" {
 		t.Errorf("pinned tier: %q", got)
 	}
 }
@@ -567,21 +567,22 @@ func TestProxyForkStripsInheritedParentThinkingAcrossTurnsAndKeepsOwn(t *testing
 	if err := LeavePick(dir, "s1", "Review auth.go", Pick{Word: "kathy", Model: "claude-fable-5-2", Strict: true}); err != nil {
 		t.Fatal(err)
 	}
-	post := func(body string) {
+	post := func(body string, want int) {
 		req, _ := http.NewRequest("POST", "http://127.0.0.1:"+itoa(p.Port())+"/v1/messages", strings.NewReader(body))
 		req.Header.Set(AgentHeader, "fork-a1")
 		req.Header.Set(SessionHeader, "s1")
 		resp, err := http.DefaultClient.Do(req)
-		if err != nil || resp.StatusCode != http.StatusOK {
+		if err != nil || resp.StatusCode != want {
 			t.Fatalf("post failed: resp=%v err=%v", resp, err)
 		}
 		resp.Body.Close()
 	}
 
 	turn1 := `{"model":"gemini-4-carbon","messages":[{"role":"user","content":"parent u0"},{"role":"assistant","content":[{"type":"thinking","thinking":"p","signature":"foreign-sig"},{"type":"redacted_thinking","data":"abc"},{"type":"text","text":"spawning"}]},{"role":"user","content":"STOP.\nDirective: Review auth.go"}]}`
-	post(turn1)
+	post(turn1, http.StatusOK)
 	turn2 := `{"model":"gemini-4-carbon","messages":[{"role":"user","content":"parent u0"},{"role":"assistant","content":[{"type":"thinking","thinking":"p","signature":"foreign-sig"},{"type":"text","text":"spawning"}]},{"role":"user","content":"STOP.\nDirective: Review auth.go"},{"role":"assistant","content":[{"type":"thinking","thinking":"fork thought","signature":"own-fork-sig"},{"type":"text","text":"checking"}]},{"role":"user","content":"tool result"}]}`
-	post(turn2)
+	post(turn2, http.StatusOK)
+	post("not-json", http.StatusBadGateway)
 
 	if len(seen) != 2 {
 		t.Fatalf("expected 2 requests, got %d", len(seen))
@@ -600,24 +601,24 @@ func TestProxyForkStripsInheritedParentThinkingAcrossTurnsAndKeepsOwn(t *testing
 func TestRewriteBodyForPickAppliesProfileTiersAndRejectsBareTierOnStrict(t *testing.T) {
 	body := []byte(`{"model":"claude-opus-5-5","messages":[{"role":"user","content":"hi"}]}`)
 	tGateway := Target{Base: &url.URL{Scheme: "https", Host: "gw.example"}, Tiers: map[string]string{"opus": "deepseek-reasoner"}}
-	out, _, err := rewriteBodyForPick(body, Pick{Word: "ds", Strict: true}, tGateway, false)
+	out, err := rewriteBodyForPick(body, mustObj(t, string(body)), &Pick{Word: "ds", Strict: true}, tGateway, false, "", "")
 	if err != nil || !strings.Contains(string(out), `"deepseek-reasoner"`) {
 		t.Fatalf("profile-only pin must apply target tiers: out=%s err=%v", out, err)
 	}
 
 	tDefault := Target{Base: &url.URL{Scheme: "https", Host: "gw.example"}, DefaultModel: "deepseek-chat"}
-	out2, _, err := rewriteBodyForPick(body, Pick{Word: "ds", Strict: true}, tDefault, false)
+	out2, err := rewriteBodyForPick(body, mustObj(t, string(body)), &Pick{Word: "ds", Strict: true}, tDefault, false, "", "")
 	if err != nil || !strings.Contains(string(out2), `"deepseek-chat"`) {
 		t.Fatalf("profile-only pin without tiers must apply DefaultModel: out=%s err=%v", out2, err)
 	}
 	// Same-profile profile-only pin must keep the session's current model instead of switching to DefaultModel.
-	outSame, _, err := rewriteBodyForPick(body, Pick{Word: "ds", Strict: true}, tDefault, true)
+	outSame, err := rewriteBodyForPick(body, mustObj(t, string(body)), &Pick{Word: "ds", Strict: true}, tDefault, true, "", "")
 	if err != nil || !strings.Contains(string(outSame), `"claude-opus-5-5"`) {
 		t.Fatalf("same-profile profile-only pin must keep current model: out=%s err=%v", outSame, err)
 	}
 
 	tAccount := Target{Base: &url.URL{Scheme: "https", Host: anthropicHost}}
-	if _, _, err := rewriteBodyForPick(body, Pick{Word: "kathy", Model: "sonnet", Strict: true}, tAccount, false); err == nil {
+	if _, err := rewriteBodyForPick(body, mustObj(t, string(body)), &Pick{Word: "kathy", Model: "sonnet", Strict: true}, tAccount, false, "", ""); err == nil {
 		t.Fatal("strict bare tier alias with no concrete model should fail closed instead of sending bare 'sonnet'")
 	}
 }

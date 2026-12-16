@@ -96,7 +96,7 @@ func TestFallbackDialectCacheExpiresAfterTTLWhileAnthropicPersists(t *testing.T)
 	}
 	stale := map[string]bool{}
 	for _, r := range got {
-		stale[r.Model] = r.staleFallback
+		stale[r.Model] = r.origin == expiredFallback
 	}
 	if !stale["m-chat"] || !stale["m-chat-nr"] {
 		t.Fatalf("expected m-chat and m-chat-nr marked staleFallback: %+v", stale)
@@ -178,7 +178,7 @@ func TestStaleFallbackSurvivesOtherModelClassifyAndOfflineOutage(t *testing.T) {
 
 func TestMergeActiveRowsPreservesProvisionalModelAcrossEnsureConfig(t *testing.T) {
 	conf := filepath.Join(t.TempDir(), "config.yaml")
-	initial := []Row{{Model: "m1-prov", Dialect: "chat", Status: 0, provisional: true}}
+	initial := []Row{{Model: "m1-prov", Dialect: "chat", Status: 0, origin: provisionalProbe}}
 	if err := writeActiveRows(conf, initial); err != nil {
 		t.Fatal(err)
 	}
@@ -205,6 +205,12 @@ func TestMergeActiveRowsPreservesProvisionalModelAcrossEnsureConfig(t *testing.T
 	upgraded := mergeActiveRows([]Row{{Model: "m1-prov", Dialect: "anthropic", Status: 200}}, parseActiveRows(raw), "m1-prov")
 	if len(upgraded) != 1 || upgraded[0].Dialect != "anthropic" {
 		t.Fatalf("fresh classification must override active sidecar row for required model: %+v", upgraded)
+	}
+	for _, failed := range []Row{{Model: "m1-prov", Dialect: "unusable", Status: 404}, {Model: "m1-prov", Dialect: "responses", origin: provisionalProbe}} {
+		kept := mergeActiveRows([]Row{failed}, parseActiveRows(raw), failed.Model)
+		if len(kept) != 1 || kept[0].Dialect != "chat" {
+			t.Errorf("failed refresh %+v replaced the active model: %+v", failed, kept)
+		}
 	}
 }
 

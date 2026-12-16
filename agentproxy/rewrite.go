@@ -71,38 +71,6 @@ func (t Target) setAuth(h http.Header) {
 	}
 }
 
-// resolveTierPick resolves a bare tier word against tiers, or passes through
-// the request's own claude-<tier>-* model when allowAskedFamily is true.
-func resolveTierPick(tier, asked string, tiers map[string]string, allowAskedFamily bool) string {
-	if m := modelid.TrimWindowMarker(tiers[tier]); m != "" {
-		return m
-	}
-	if allowAskedFamily && strings.HasPrefix(modelid.TierWord(asked), "claude-"+tier+"-") {
-		return modelid.TrimWindowMarker(asked)
-	}
-	return ""
-}
-
-// servedModel is the model the pick serves for a request that asked for asked.
-// A pick on an alias (the subscription's opus) is that profile's own model for
-// the alias when it pins one, else (for first-party targets or non-strict
-// picks) the request's own model when it is already of that family, else the
-// alias as named.
-func servedModel(pick string, asked string, tiers map[string]string, strict, firstParty bool) string {
-	if pick == "" {
-		if m := pinnedModel(asked, tiers); m != "" {
-			return m
-		}
-		return asked
-	}
-	if modelid.IsTier(pick) {
-		if m := resolveTierPick(pick, asked, tiers, !strict || firstParty); m != "" {
-			return m
-		}
-	}
-	return modelid.TrimWindowMarker(pick)
-}
-
 // The session believes it talks to api.anthropic.com, so it sends request
 // fields only first party accepts; another endpoint gets their portable form
 // (makePortable holds the reasons, case by case).
@@ -110,65 +78,50 @@ var turnFields = regexp.MustCompile(`\s*\b(?:cch|cc_prev_req|cc_prompt_id|cc_tur
 
 const billingHeader = "x-anthropic-billing-header:"
 
-// rewriteBody points the body at the served model and, for an endpoint that
-// is not first party, drops what only first party accepts. It returns the body
-// unchanged when nothing changed or it is not a JSON object.
-func rewriteBody(body []byte, pick string, t Target) []byte {
-	out, _, _ := rewriteBodyForPick(body, Pick{Model: pick}, t, false)
-	return out
-}
-
-// rewriteBodyForPick is rewriteBody with fork history portability and strict
-// bare-tier refusal. When a fork subagent (pick.ForkPrefix > 0) crosses
-// profiles or models, inherited parent thinking/redacted_thinking blocks in
-// messages[:pick.ForkPrefix] are stripped on every turn while the fork's own
-// assistant turns at messages[pick.ForkPrefix:] stay untouched. It also returns
-// len(messages) so the caller can settle ForkPrefix after compaction.
-func rewriteBodyForPick(body []byte, pick Pick, t Target, sameProfile bool) ([]byte, int, error) {
-	v, err := ordjson.Parse(body)
-	p, ok := v.(*ordjson.Obj)
-	if err != nil || !ok {
-		return body, 0, nil
+// rewriteBodyForPick applies the local target's model and portability policies.
+func rewriteBodyForPick(body []byte, p *ordjson.Obj, pick *Pick, t Target, sameProfile bool, dir, agent string) ([]byte, error) {
+	if p == nil {
+		return body, nil
 	}
 	changed := normalizeWindowMarker(p)
 	asked, _ := str(p, "model")
-	m := asked
-	if pick.Model != "" || !sameProfile {
-		m = servedModel(pick.Model, asked, t.Tiers, pick.Strict, t.FirstParty())
-		if pick.Model == "" && m == asked && t.DefaultModel != "" && !t.FirstParty() && pinnedModel(asked, t.Tiers) == "" {
-			m = modelid.TrimWindowMarker(t.DefaultModel)
-		}
-	}
-	if pick.Strict && pick.Model != "" && modelid.IsTier(m) {
-		return nil, 0, fmt.Errorf("agent proxy: %w", ErrNoConcreteModel(pick.Word, pick.Model, m))
+	m, err := t.Spec().Resolve(*pick, asked, sameProfile)
+	if err != nil {
+		return nil, fmt.Errorf("agent proxy: %w", err)
 	}
 	if m != "" && m != asked {
 		p.Set("model", m)
 		changed = true
 	}
-	msgs := list(p, "messages")
-	prefixStripped := false
-	if pick.ForkPrefix > 0 && len(msgs) >= pick.ForkPrefix && (!sameProfile || (m != "" && m != asked)) {
-		changed = stripThinkingPrefix(p, pick.ForkPrefix, true) || changed
-		prefixStripped = true
+	// Translator carriers survive on a gateway; an account accepts neither foreign signature.
+	filter := stripPlaceholderThinking
+	if t.FirstParty() {
+		filter = stripForeignThinking
 	}
-	// Strip foreign thinking signatures appropriate to the target: first-party
-	// rejects all non-Anthropic signatures (both placeholder and translator
-	// carriers), while non-first-party gateway/translator routes strip only the
-	// synthetic placeholder so translator carrier signatures survive turn-to-turn.
-	// Skip when the prefix pass above already stripped every message.
-	if !prefixStripped || pick.ForkPrefix < len(msgs) {
-		if t.FirstParty() {
-			changed = stripThinking(p, false) || changed
-		} else {
-			changed = stripPlaceholderThinking(p) || changed
-		}
-	}
+	changed = applyForkPortability(p, dir, agent, pick, !sameProfile || (m != "" && m != asked), filter) || changed
 	if !t.FirstParty() {
 		changed = makePortable(p, true) || changed
 	}
-	return reencode(body, p, changed), len(msgs), nil
+	return reencode(body, p, changed), nil
 }
+
+// applyForkPortability retires a compacted boundary before inspecting the fork.
+// Only inherited history loses all reasoning. The transport chooses the filter
+// for the remaining history (nil when the route needs no further stripping).
+func applyForkPortability(p *ordjson.Obj, dir, agent string, pick *Pick, crossed bool, filter func(*ordjson.Obj) bool) bool {
+	n := len(list(p, "messages"))
+	settleForkPrefix(dir, agent, pick, n)
+	changed := false
+	if crossed && pick.ForkPrefix > 0 && n >= pick.ForkPrefix {
+		changed = stripThinkingPrefix(p, pick.ForkPrefix, true)
+		if n == pick.ForkPrefix {
+			return changed
+		}
+	}
+	return (filter != nil && filter(p)) || changed
+}
+
+func stripForeignThinking(p *ordjson.Obj) bool { return stripThinking(p, false) }
 
 // normalizeWindowMarker drops ccmorph's trailing context-window marker from
 // the body's model; true if it did. The marker is ccmorph's own spelling and

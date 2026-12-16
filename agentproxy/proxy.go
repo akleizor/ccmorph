@@ -21,6 +21,7 @@ import (
 	"time"
 
 	"github.com/akleizor/ccmorph/netroute"
+	"github.com/akleizor/ccmorph/ordjson"
 )
 
 // Options is one session's proxy: fixed for its life, so a session that
@@ -293,33 +294,11 @@ func (p *Proxy) forward(w http.ResponseWriter, r *http.Request, u *url.URL) {
 		}
 	} else if isInference(strings.TrimPrefix(u.Path, originPath(p.Origin))) {
 		if agent := r.Header.Get(AgentHeader); agent != "" {
-			session := r.Header.Get(SessionHeader)
-			pick, ok := Bound(p.Dir, agent)
-			if !ok {
-				if HasPending(p.Dir, session) {
-					// A pick waits for this agent: read the body outside the
-					// per-agent lock so network I/O never stalls siblings.
-					if err := d.read(r); err != nil {
-						p.Logf("agent proxy: %s %s: %v", r.Method, u.Path, err)
-						w.WriteHeader(http.StatusBadGateway)
-						return
-					}
-				}
-				pick, ok = boundOrClaim(p.Dir, session, agent, d.plain, time.Now())
-			}
-			if !ok && r.Method == http.MethodPost {
-				// Fail closed if an unbound subagent carries an explicit strict pin
-				// marker whose pending pick was expired or missing (even when no
-				// other pending picks remain in the session folder).
-				if d.plain == nil {
-					_ = d.read(r)
-				}
-				if id, hasMarker := FindPinMarker(d.plain); hasMarker {
-					msg := "agent proxy: " + errOrphanPinMarker(id).Error()
-					p.Logf("agent proxy: %s %s: %s", r.Method, u.Path, msg)
-					writeAPIError(w, http.StatusBadGateway, msg)
-					return
-				}
+			pick, ok, err := resolveAgentPick(p.Dir, r.Header.Get(SessionHeader), agent, r.Method == http.MethodPost, func() ([]byte, error) { return d.read(r) })
+			if err != nil {
+				p.Logf("agent proxy: %s %s: %v", r.Method, u.Path, err)
+				writeAPIError(w, http.StatusBadGateway, "agent proxy: "+err.Error())
+				return
 			}
 			if ok {
 				if err := p.route(r, d, agent, pick); err != nil {
@@ -488,23 +467,35 @@ func (q quotaFallback) RoundTrip(r *http.Request) (resp *http.Response, err erro
 }
 
 // read buffers the request body as it came (body) and decoded (plain).
-func (d *decision) read(r *http.Request) error {
+func (d *decision) read(r *http.Request) ([]byte, error) {
+	if d.plain != nil {
+		return d.plain, nil
+	}
 	wire, whole, err := readUpTo(r, inferenceMax)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	if !whole { // r.Body still sends every byte as it came
-		return errTooLarge
+		return nil, errTooLarge
 	}
 	d.body = wire
 	d.plain, d.coding, err = decodeBody(wire, r.Header, inferenceMax)
-	return err
+	return d.plain, err
 }
 
 // route points the request at pick's target. An error (unreadable body, or an
 // unservable strict explicit pick / unresolvable bare tier alias) ends the
 // request as a 502 rather than falling back to the session's route.
 func (p *Proxy) route(r *http.Request, d *decision, agent string, pick Pick) error {
+	plain, err := d.read(r)
+	if err != nil {
+		return fmt.Errorf("agent proxy: the request body cannot be read: %w", err)
+	}
+	v, _ := ordjson.Parse(plain)
+	obj, _ := v.(*ordjson.Obj)
+	if err := checkBoundBody(pick, obj, r.Method, strings.TrimPrefix(d.url.Path, originPath(p.Origin))); err != nil {
+		return fmt.Errorf("agent proxy: %w", err)
+	}
 	t, err := p.Resolve(pick)
 	if err != nil {
 		if pick.Strict {
@@ -513,18 +504,10 @@ func (p *Proxy) route(r *http.Request, d *decision, agent string, pick Pick) err
 		p.Logf("agent proxy: %s cannot be served (%v); the agent stays on the session's route", pick.Word, err)
 		return nil
 	}
-	if d.plain == nil {
-		if err := d.read(r); err != nil {
-			return fmt.Errorf("agent proxy: the request body cannot be read: %w", err)
-		}
-	}
-	// The body is read decoded and goes on in the coding it came in: byte for
-	// byte when nothing changed.
-	out, msgCount, err := rewriteBodyForPick(d.plain, pick, t, pick.Word == p.Profile)
+	out, err := rewriteBodyForPick(d.plain, obj, &pick, t, pick.Word == p.Profile, p.Dir, agent)
 	if err != nil {
 		return err
 	}
-	settleForkPrefix(p.Dir, agent, &pick, msgCount)
 	if !bytes.Equal(out, d.plain) {
 		d.body = encodeBody(out, d.coding)
 	}

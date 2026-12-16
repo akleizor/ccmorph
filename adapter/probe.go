@@ -332,6 +332,20 @@ var endpointPrecedence = [][2]string{
 	{"/v1/chat/completions", "chat"},
 }
 
+// dialectRank shares the listing's endpoint order. Chat without reasoning
+// speaks the same dialect; only an inference probe distinguishes it.
+func dialectRank(dialect string) int {
+	if dialect == "chat-noreason" {
+		dialect = "chat"
+	}
+	for i, p := range endpointPrecedence {
+		if p[1] == dialect {
+			return len(endpointPrecedence) - i
+		}
+	}
+	return 0
+}
+
 // walkListing walks a /v1/models listing's data rows in listing order,
 // decoding each row once into what every reader of the listing needs; the
 // filters live here, once, so the id list and the endpoint lookup cannot

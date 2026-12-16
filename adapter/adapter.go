@@ -160,19 +160,22 @@ func TranslatorVerdict(base, cacheDir, model, listing string) (needed, known boo
 	}
 	applyDeclared := func(m string) bool {
 		idx := cachedIndex(m)
-		if idx < 0 {
-			if d := declaredDialect(data, m); d != "" {
-				rows = append(rows, Row{Model: m, Dialect: d})
+		prev := Row{Model: m}
+		if idx >= 0 {
+			prev = rows[idx]
+			if prev.origin != expiredFallback {
 				return true
 			}
-			return false
 		}
-		if rows[idx].staleFallback {
-			if d := declaredDialect(data, m); declaredUpgrades(d) {
-				rows[idx] = Row{Model: m, Dialect: d}
+		if row, ok := upgradeDeclaredRow(prev, declaredDialect(data, m)); ok {
+			if idx < 0 {
+				rows = append(rows, row)
+			} else {
+				rows[idx] = row
 			}
+			return true
 		}
-		return true
+		return idx >= 0
 	}
 	model = modelid.TrimWindowMarker(strings.TrimSpace(model))
 	undecided := false
@@ -692,7 +695,7 @@ func mergeActiveRows(rows, active []Row, required string) []Row {
 			continue
 		}
 		if r.Model == required {
-			if _, hasFresh := byModel[r.Model]; hasFresh {
+			if byModel[r.Model].canReplaceWorking() {
 				continue
 			}
 		}
