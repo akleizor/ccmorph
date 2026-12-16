@@ -59,13 +59,25 @@ runs:
           find "$tmp" -type f -exec chmod a-w {} + 2>/dev/null || true
           # POSIX rename() onto an existing non-empty directory fails rather than nesting $cached/venv.
           if ! python3 -c 'import os, sys; os.rename(sys.argv[1], sys.argv[2])' "$tmp" "$cached" 2>/dev/null; then
-            chmod -R u+w "$tmp_dir" 2>/dev/null || true
+            find "$tmp_dir" -type d -exec chmod u+w {} + 2>/dev/null || true
             rm -rf "$tmp_dir"
           else
             rmdir "$tmp_dir" 2>/dev/null || rm -rf "$tmp_dir"
           fi
         fi
+        # Refresh the key's mtime so prune's age GC keeps an actively used cache entry.
+        touch "$cached"
+        # Record the owning Runner.Worker PID so prune retains this run copy while the job lives.
+        owner_pid=""
+        p=$$
+        while [ -n "$p" ] && [ "$p" -gt 1 ]; do
+          case "$(ps -o comm= -p "$p" 2>/dev/null || true)" in
+            *Runner.Worker*) owner_pid=$p; break;;
+          esac
+          p=$(ps -o ppid= -p "$p" 2>/dev/null | tr -cd '0-9' || true)
+        done
         job_dir="$(mktemp -d "$root/.runs/${GITHUB_RUN_ID:-0}-${GITHUB_JOB:-job}-XXXXXX")"
+        [ -z "$owner_pid" ] || printf '%s\n' "$owner_pid" > "$job_dir/.owner"
         job_venv="$job_dir/venv"
         rm -rf "$VENV_PATH"
         mkdir -p "$(dirname "$VENV_PATH")"
