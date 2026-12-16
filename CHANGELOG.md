@@ -7,6 +7,12 @@
 
 ## Unreleased
 
+## v0.6.34 — 2026-12-16
+
+### Fixed
+
+- `router`, `agentproxy`, `adapter`: validate Edge bare-tier pins against each target's real tier source (`account-tiers.json` for `account`, `edges/<route>.json` via `agentproxy.EdgeRouteTiers` for `route`, and profile conf for held profiles) and restrict `model_map` tier-key checks to the Edge path only; permanently zero `ForkPrefix` on disk once compacted non-empty history shrinks below it so regrown forks keep their own thinking signatures; gate stale `Cap` carry-over on `auto` in `classifyLocked` and clear stale `Cap` when `TranslatorVerdict` upgrades a `staleFallback` row via declared endpoints (#1527).
+
 ## v0.6.33 — 2026-12-16
 
 ### Fixed
