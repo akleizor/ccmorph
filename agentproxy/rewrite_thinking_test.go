@@ -52,7 +52,7 @@ func TestRewriteBodyPreservesCarrierSignatureOnNonFirstPartyAndStripsBothOnFirst
 		]
 	}`
 
-	gwURL, err := url.Parse("http://127.0.0.1:8317")
+	gwURL, err := url.Parse("http://gateway.example.test")
 	if err != nil {
 		t.Fatal(err)
 	}
