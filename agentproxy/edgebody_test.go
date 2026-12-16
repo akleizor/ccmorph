@@ -259,10 +259,10 @@ func TestModelMapOverridesFamilyTier(t *testing.T) {
 	}
 
 	// pickModel respects model_map before tiers.
-	if got := pickModel("claude-opus-4-8", tiers, mm); got != "gpt-6-astra" {
+	if got := (TargetSpec{Tiers: tiers, ModelMap: mm}).explicitModel(Pick{Model: "claude-opus-4-8"}, "", true); got != "gpt-6-astra" {
 		t.Fatalf("pickModel(claude-opus-4-8) = %q, want gpt-6-astra", got)
 	}
-	if got := pickModel("claude-opus-4-6", tiers, mm); got != "gemini-4-neon" {
+	if got := (TargetSpec{Tiers: tiers, ModelMap: mm}).explicitModel(Pick{Model: "claude-opus-4-6"}, "", true); got != "gemini-4-neon" {
 		t.Fatalf("pickModel(claude-opus-4-6) = %q, want gemini-4-neon", got)
 	}
 }

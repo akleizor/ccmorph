@@ -36,38 +36,61 @@ var nowFn = time.Now
 
 // Row is one model's cached classification.
 type Row struct {
-	Model     string `json:"model"`
-	Dialect   string `json:"dialect"`
-	Note      string `json:"note"`
-	Status    int    `json:"status"`
-	Cap       *int   `json:"cap"`
-	Nothink   bool   `json:"nothink"`
-	IDRecycle bool   `json:"id_recycle"`
-	ProbedAt  int64  `json:"probed_at,omitempty"`
-	// preRefusal marks an unusable row read from a cache written before
-	// refusal_verdicts: a later probe's 404 may hide a refused message behind
-	// it, so it is listed but re-asked, never served or written back (#375).
-	preRefusal bool
-	// provisional marks a lower-priority dialect reached after a higher-priority
-	// probe failed with a transport error (status 0): served for this launch,
-	// not written to the permanent cache.
-	provisional bool
-	// staleFallback marks a cached chat/chat-noreason row whose fallbackTTL has
-	// elapsed. Kept on load so offline fallback, --print-config, and mid-session
-	// ensureConfig for other models never evict an active model; triggers a
-	// re-probe when selected directly or on a live full sweep.
-	staleFallback bool
-	// fromMetadata marks a verdict inferred solely from /v1/models
-	// supported_endpoints metadata (not an inference probe). Metadata cannot
-	// prove reasoning support or output caps, so it may only lift a
-	// staleFallback row to a higher-precedence dialect (anthropic/responses).
-	fromMetadata bool
+	Model     string    `json:"model"`
+	Dialect   string    `json:"dialect"`
+	Note      string    `json:"note"`
+	Status    int       `json:"status"`
+	Cap       *int      `json:"cap"`
+	Nothink   bool      `json:"nothink"`
+	IDRecycle bool      `json:"id_recycle"`
+	ProbedAt  int64     `json:"probed_at,omitempty"`
+	origin    rowOrigin // never serialized; cache reads reconstruct age and legacy evidence
 }
 
-// declaredUpgrades reports whether a metadata-only /v1/models verdict strictly
-// upgrades a stale chat/chat-noreason fallback row.
-func declaredUpgrades(dialect string) bool {
-	return dialect == "anthropic" || dialect == "responses"
+type rowOrigin uint8
+
+const (
+	probeRow         rowOrigin = iota // includes persisted settled verdicts
+	legacyRefusal                     // the pre-refusal cache may have hidden a gateway refusal
+	provisionalProbe                  // higher-priority probe had a transport failure
+	expiredFallback                   // working chat verdict due for an upgrade attempt
+	declaredRow                       // model listing, not an inference or output-cap probe
+)
+
+// upgradeDeclaredRow admits new metadata or a strictly better declared dialect
+// for an expired fallback. Moving dialects invalidates the old dialect's cap.
+func upgradeDeclaredRow(prev Row, dialect string) (Row, bool) {
+	if dialectRank(dialect) == 0 || (prev.Dialect != "" && (prev.origin != expiredFallback || dialectRank(dialect) <= dialectRank(prev.Dialect))) {
+		return prev, false
+	}
+	return Row{Model: prev.Model, Dialect: dialect, origin: declaredRow}, true
+}
+
+// canReplaceWorking is stronger than cacheable: even a definitive "unusable"
+// verdict cannot evict a model already serving traffic.
+func (r Row) canReplaceWorking() bool {
+	return r.Dialect != "" && r.Dialect != "unusable" && !unsettled(r) && !strings.HasPrefix(r.Note, noInference)
+}
+
+func mergeProbeRow(prev, fresh Row, auto bool) Row {
+	if prev.origin != expiredFallback {
+		return fresh
+	}
+	if !fresh.canReplaceWorking() {
+		return prev
+	}
+	if fresh.origin == declaredRow {
+		if _, upgrade := upgradeDeclaredRow(prev, fresh.Dialect); !upgrade {
+			// Metadata confirms chat, but cannot measure reasoning support or the cap.
+			prev.ProbedAt = fresh.ProbedAt
+			prev.origin = probeRow
+			return prev
+		}
+	}
+	if auto && dialectRank(fresh.Dialect) == dialectRank("chat") && fresh.Cap == nil {
+		fresh.Cap = prev.Cap
+	}
+	return fresh
 }
 
 func (r Row) capped() bool { return r.Cap != nil && *r.Cap != 0 }
@@ -175,16 +198,19 @@ func cachedRows(base, cache string) []Row {
 	var rows []Row
 	for _, v := range rowsIn {
 		if r, ok := usableRow(v); ok && !(oldThinking && r.Nothink) {
-			r.staleFallback = staleFallback(r, now)
-			r.preRefusal = oldRefusals && r.Dialect == "unusable"
+			if r.stale(now) {
+				r.origin = expiredFallback
+			} else if oldRefusals && r.Dialect == "unusable" {
+				r.origin = legacyRefusal
+			}
 			rows = append(rows, r)
 		}
 	}
 	return rows
 }
 
-func staleFallback(r Row, now time.Time) bool {
-	return (r.Dialect == "chat" || r.Dialect == "chat-noreason") &&
+func (r Row) stale(now time.Time) bool {
+	return (dialectRank(r.Dialect) == dialectRank("chat")) &&
 		r.ProbedAt > 0 && now.Unix()-r.ProbedAt >= int64(fallbackTTL.Seconds())
 }
 
@@ -194,7 +220,7 @@ func staleFallback(r Row, now time.Time) bool {
 // after a higher-priority probe hit a transport error. Such a verdict is not
 // permanent knowledge about the model: it is not written back as settled (#375).
 func unsettled(r Row) bool {
-	return r.provisional || (r.Dialect == "unusable" && (r.preRefusal || indeterminate(r.Status)))
+	return r.origin == provisionalProbe || (r.Dialect == "unusable" && (r.origin == legacyRefusal || indeterminate(r.Status)))
 }
 
 func cachedSelection(base, cache string, cached []Row, required string) []Row {
@@ -205,7 +231,7 @@ func cachedSelection(base, cache string, cached []Row, required string) []Row {
 			break
 		}
 	}
-	if row == nil || (row.staleFallback && !guardedLaunch()) {
+	if row == nil || (row.origin == expiredFallback && !guardedLaunch()) {
 		return nil
 	}
 	if row.Dialect == "unusable" {
@@ -327,7 +353,7 @@ func classifyLocked(base, key, cache, required string, auto bool) ([]Row, error)
 	var listing []any
 	var models []string
 	fellBackToCache := false
-	if cur, have := known[required]; required != "" && (!have || (cur.staleFallback && !guardedLaunch())) {
+	if cur, have := known[required]; required != "" && (!have || (cur.origin == expiredFallback && !guardedLaunch())) {
 		logf("classifying only the requested model %s on %s (%d cached row(s) kept, no inventory scan)",
 			shim.PyRepr(required), base, len(known))
 		models = knownNames()
@@ -367,7 +393,7 @@ func classifyLocked(base, key, cache, required string, auto bool) ([]Row, error)
 			fresh = append(fresh, m)
 			continue
 		}
-		if fellBackToCache || !cur.staleFallback {
+		if fellBackToCache || cur.origin != expiredFallback {
 			continue
 		}
 		if required != "" {
@@ -380,7 +406,7 @@ func classifyLocked(base, key, cache, required string, auto bool) ([]Row, error)
 		// listing declares a strictly higher-precedence dialect (anthropic or
 		// responses); never overwrite chat-noreason / Cap with metadata-only chat.
 		if auto {
-			if d, _, _ := declaredVerdict(listing, m); !declaredUpgrades(d) {
+			if _, upgrade := upgradeDeclaredRow(cur, declaredDialect(listing, m)); !upgrade {
 				continue
 			}
 		}
@@ -414,7 +440,10 @@ func classifyLocked(base, key, cache, required string, auto bool) ([]Row, error)
 					logf("Checking compatibility for %s: up to four small inference requests (8/16 output tokens each); charges may apply.", shim.PyRepr(model))
 					dialect, note, status = dialectOfFn(base, key, model, true)
 				}
-				r = Row{Model: model, Dialect: dialect, Note: note, Status: status, fromMetadata: fromMeta}
+				r = Row{Model: model, Dialect: dialect, Note: note, Status: status}
+				if fromMeta {
+					r.origin = declaredRow
+				}
 			} else {
 				dialect, note, status := dialectOfFn(base, key, model, false)
 				r = Row{Model: model, Dialect: dialect, Note: note, Status: status, Cap: outputCapFn(base, key, model, dialect)}
@@ -424,32 +453,12 @@ func classifyLocked(base, key, cache, required string, auto bool) ([]Row, error)
 				}
 			}
 			r.ProbedAt = nowFn().Unix()
-			r.provisional = r.Dialect != "unusable" && r.Status == 0
+			if r.Dialect != "unusable" && r.Status == 0 {
+				r.origin = provisionalProbe
+			}
 			return r
 		}
-		// Re-probing a staleFallback row is an upgrade attempt: only replace
-		// the working cached row when the fresh probe settled on a usable
-		// dialect (never evict it on transient failure, provisional result, or
-		// noInference), never let metadata-only /v1/chat/completions overwrite
-		// chat-noreason, and preserve a previously discovered Cap when --auto
-		// stays on chat/chat-noreason without running outputCapFn.
-		applyProbeResult := func(r Row) {
-			if prev, ok := known[r.Model]; ok && prev.staleFallback {
-				if r.Dialect == "unusable" || unsettled(r) || strings.HasPrefix(r.Note, noInference) {
-					return
-				}
-				if r.fromMetadata && !declaredUpgrades(r.Dialect) {
-					prev.ProbedAt = r.ProbedAt
-					prev.staleFallback = false
-					known[r.Model] = prev
-					return
-				}
-				if auto && (r.Dialect == "chat" || r.Dialect == "chat-noreason") && r.Cap == nil && prev.Cap != nil {
-					r.Cap = prev.Cap
-				}
-			}
-			known[r.Model] = r
-		}
+		applyProbeResult := func(r Row) { known[r.Model] = mergeProbeRow(known[r.Model], r, auto) }
 		if required != "" {
 			row := one(required)
 			// A key the endpoint rejected is not a verdict about the model: the

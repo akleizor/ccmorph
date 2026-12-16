@@ -8,7 +8,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"github.com/akleizor/ccmorph/util/paths"
+	"net/http"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -16,6 +16,9 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/akleizor/ccmorph/ordjson"
+	"github.com/akleizor/ccmorph/util/paths"
 )
 
 type agentLockEntry struct {
@@ -134,6 +137,41 @@ func findMarkerInTexts(texts []string) (string, bool) {
 	return found, found != ""
 }
 
+// resolveAgentPick reads the prompt outside lockAgent, then rechecks the binding
+// under the claim lock. A marker without its pick must never use a default route.
+func resolveAgentPick(dir, session, agent string, checkMarker bool, read func() ([]byte, error)) (Pick, bool, error) {
+	if agent == "" {
+		return Pick{}, false, nil
+	}
+	var plain []byte
+	pending := false
+	if dir != "" {
+		if pick, ok := Bound(dir, agent); ok {
+			return pick, true, nil
+		}
+		pending = HasPending(dir, session)
+		if pending {
+			var err error
+			plain, err = read()
+			if err != nil {
+				return Pick{}, false, fmt.Errorf("a pick waits for this session and the request body cannot be read: %w", err)
+			}
+		}
+		if pick, ok := boundOrClaim(dir, session, agent, plain, time.Now()); ok {
+			return pick, true, nil
+		}
+	}
+	if checkMarker {
+		if !pending {
+			plain, _ = read()
+		}
+		if id, ok := FindPinMarker(plain); ok {
+			return Pick{}, false, errOrphanPinMarker(id)
+		}
+	}
+	return Pick{}, false, nil
+}
+
 // boundOrClaim serializes the Bound -> Claim transition for one (dir, agent)
 // pair so concurrent first requests of a fork subagent cannot observe the
 // window between pending removal and bound publication.
@@ -147,6 +185,13 @@ func boundOrClaim(dir, session, agent string, plain []byte, now time.Time) (Pick
 		return Claim(dir, session, agent, plain, now)
 	}
 	return Pick{}, false
+}
+
+func checkBoundBody(pick Pick, body *ordjson.Obj, method, path string) error {
+	if body == nil && pick.Word != "" && method == http.MethodPost && path == "/v1/messages" {
+		return fmt.Errorf("explicit or bound pick %s cannot rewrite undecodable request body", pick.Word)
+	}
+	return nil
 }
 
 func errOrphanPinMarker(id string) error {

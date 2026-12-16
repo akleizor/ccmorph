@@ -5,6 +5,8 @@ import (
 	"net/url"
 	"strings"
 	"testing"
+
+	"github.com/akleizor/ccmorph/ordjson"
 )
 
 func TestRewriteBodyStripsForeignAgyThinkingForFirstPartyTarget(t *testing.T) {
@@ -75,4 +77,11 @@ func TestRewriteBodyPreservesCarrierSignatureOnNonFirstPartyAndStripsBothOnFirst
 	if strings.Contains(fpOut, "agy-thought") || strings.Contains(fpOut, "cliproxy-reasoning-details:") {
 		t.Fatalf("first-party target must strip both placeholder and carrier signatures:\n%s", fpOut)
 	}
+}
+
+func rewriteBody(body []byte, model string, target Target) []byte {
+	v, _ := ordjson.Parse(body)
+	obj, _ := v.(*ordjson.Obj)
+	out, _ := rewriteBodyForPick(body, obj, &Pick{Model: model}, target, false, "", "")
+	return out
 }

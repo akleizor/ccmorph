@@ -349,24 +349,9 @@ func (h *agentHop) resolver(l *launcher) func(agentproxy.Pick) (agentproxy.Targe
 		// profile this session runs on, so its hold must never answer `ccmorph hop`
 		// for the session (#1022). Resolve tier aliases and profile default model=
 		// before acquiring so the adapter never probes a bare alias like "opus".
-		adapterModel := modelid.TrimWindowMarker(pick.Model)
-		if adapterModel == "" {
-			adapterModel = t.DefaultModel
-		}
-		if adapterModel == "" {
-			for _, tier := range modelid.TierWords {
-				if mapped := modelid.TrimWindowMarker(t.Tiers[tier]); mapped != "" {
-					adapterModel = mapped
-					break
-				}
-			}
-		}
-		if modelid.IsTier(adapterModel) {
-			if mapped := modelid.TrimWindowMarker(t.Tiers[adapterModel]); mapped != "" {
-				adapterModel = mapped
-			} else if pick.Strict {
-				return agentproxy.Target{}, holds, agentproxy.ErrNoConcreteModel(pick.Word, pick.Model, adapterModel)
-			}
+		adapterModel, err := t.Spec().AdapterModel(pick)
+		if err != nil {
+			return agentproxy.Target{}, holds, err
 		}
 		sa, ok := util.AcquireAdapterForSubagent(core, filepath.Join(dir, "auth"), pick.Word, adapterModel, filepath.Join(dir, pick.Word+".conf"), io.Discard)
 		if !ok {

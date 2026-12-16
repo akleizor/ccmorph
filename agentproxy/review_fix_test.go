@@ -332,7 +332,7 @@ func TestPickModelIsResolvedThroughTiers(t *testing.T) {
 	for in, want := range map[string]string{
 		"opus": "gpt-6", "claude-opus-5-5": "gpt-6", "haiku": "haiku", "kimi-k3[1m]": "kimi-k3", "": "",
 	} {
-		if got := pickModel(in, tiers, nil); got != want {
+		if got := (TargetSpec{Tiers: tiers}).explicitModel(Pick{Model: in}, "", true); got != want {
 			t.Errorf("pickModel(%q)=%q want %q", in, got, want)
 		}
 	}

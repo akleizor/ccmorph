@@ -1049,6 +1049,11 @@ func TestEdgeCrossProducerForkStripsParentThinkingAndRejectsUnresolvedBareTier(t
 		t.Fatalf("strict full ID was collapsed through family tier: %s", gotFull.raw)
 	}
 
+	// An earlier unbound turn left a live loop pin for this agent.
+	if status, _ := rig.post(t, "/v1/messages", "s1", "expired-marker", "claude-opus-5-5", "ordinary turn"); status != http.StatusOK {
+		t.Fatalf("initial unbound turn: %d", status)
+	}
+	<-rig.route
 	// Unbound agent carrying an expired/missing strict marker must 502 instead of falling back to route.
 	if status, _ := rig.post(t, "/v1/messages", "s1", "expired-marker", "claude-opus-5-5", AppendPinMarker("Gone", NewPinMarker())); status != http.StatusBadGateway {
 		t.Fatalf("missing strict marker on edge must 502, got %d", status)
@@ -1067,7 +1072,7 @@ func TestEdgeCrossProducerForkStripsParentThinkingAndRejectsUnresolvedBareTier(t
 	}
 
 	// Non-first-party strict bare tier must NOT pass through claude-<tier>-* when tier is unconfigured.
-	if got := pickModelForRequest("haiku", "claude-haiku-5-5", nil, nil, true, false); got != "haiku" {
+	if got, err := (TargetSpec{}).resolveExplicit(Pick{Model: "haiku", Strict: true}, "claude-haiku-5-5", true); err == nil || got != "" {
 		t.Fatalf("non-first-party strict bare tier leaked claude model ID: %q", got)
 	}
 

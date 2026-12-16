@@ -171,23 +171,6 @@ func parseConfModelMap(conf map[string]string) map[string]string {
 	return mm
 }
 
-func hasEnvTier(conf map[string]string, tier string) bool {
-	return strings.TrimSpace(conf["env."+modelid.TierEnvKey(tier)]) != ""
-}
-
-func mapHasTier(m map[string]string, tier string) bool {
-	return strings.TrimSpace(m[tier]) != ""
-}
-
-func mapsHaveAnyTier(tiers, modelMap map[string]string) bool {
-	for _, t := range modelid.TierWords {
-		if mapHasTier(tiers, t) || mapHasTier(modelMap, t) {
-			return true
-		}
-	}
-	return false
-}
-
 func confEnvTiers(conf map[string]string) map[string]string {
 	out := map[string]string{}
 	for _, t := range modelid.TierWords {
@@ -198,22 +181,20 @@ func confEnvTiers(conf map[string]string) map[string]string {
 	return out
 }
 
-// edgeTargetMaps returns the concrete {tier: model} and model_map that the
-// running edge proxy actually consults for word: account-tiers.json for
-// "account", edges/<route>.json for "route" (falling back to conf when a
-// legacy record omits tiers), and the held profile's conf otherwise.
-func edgeTargetMaps(word string, port int, conf map[string]string) (tiers, modelMap map[string]string) {
+// edgeTargetSpec overlays the map snapshot actually held by the running edge.
+func edgeTargetSpec(word string, port int, conf map[string]string, spec agentproxy.TargetSpec) agentproxy.TargetSpec {
 	switch word {
 	case "account":
-		return agentproxy.AccountTiers(rcBridge()), nil
+		spec.Tiers = agentproxy.AccountTiers(rcBridge())
+		return spec
 	case "route":
 		if rt, rm, ok := agentproxy.EdgeRouteTiers(rcBridge(), port); ok {
-			return rt, rm
+			spec.Tiers, spec.ModelMap = rt, rm
+			return spec
 		}
-		return confEnvTiers(conf), parseConfModelMap(conf)
-	default:
-		return confEnvTiers(conf), parseConfModelMap(conf)
 	}
+	spec.ModelMap = parseConfModelMap(conf)
+	return spec
 }
 
 func denyBareTierGap(w io.Writer, pin agentPin, firstParty bool) {
@@ -275,7 +256,11 @@ func routeAgentPin(w io.Writer, sessionID string, toolInput map[string]any, pin 
 		})
 	}
 
-	firstParty := isFirstPartyConf(conf)
+	def := strings.TrimSpace(conf["env.ANTHROPIC_MODEL"])
+	if def == "" {
+		def = strings.TrimSpace(conf["model"])
+	}
+	spec := agentproxy.TargetSpec{FirstParty: isFirstPartyConf(conf), Tiers: confEnvTiers(conf), DefaultModel: def}
 	session := sessionProfile(sessionID)
 	isFork := inputString(toolInput, "subagent_type") == "fork"
 	ePort, hasEdge := edgePort()
@@ -293,7 +278,7 @@ func routeAgentPin(w io.Writer, sessionID string, toolInput map[string]any, pin 
 		}
 		if !isFork {
 			if modelid.IsTier(pin.Model) {
-				if firstParty || hasEnvTier(conf, pin.Model) {
+				if spec.FirstParty || spec.HasTier(pin.Model) {
 					allow(pin.Model, "")
 					return
 				}
@@ -313,14 +298,15 @@ func routeAgentPin(w io.Writer, sessionID string, toolInput map[string]any, pin 
 	// Claude Code resolves it to the real first-party Claude model ID before
 	// hitting the proxy. Never do this for non-first-party profiles (which would
 	// leak a Claude ID to a non-Claude gateway/provider).
-	stageAndAllow := func(hasTargetTier bool, leave func(id string) error, via, kind string) {
+	stageAndAllow := func(spec agentproxy.TargetSpec, leave func(id string) error, via, kind string) {
+		hasTargetTier := spec.HasTier(pin.Model)
 		keepTierAlias := ""
-		if !isFork && modelid.IsTier(pin.Model) && firstParty &&
+		if !isFork && modelid.IsTier(pin.Model) && spec.FirstParty &&
 			!hasTargetTier && os.Getenv(modelid.TierEnvKey(pin.Model)) == "" {
 			keepTierAlias = pin.Model
 		}
 		if modelid.IsTier(pin.Model) && keepTierAlias == "" && !hasTargetTier {
-			denyBareTierGap(w, pin, firstParty)
+			denyBareTierGap(w, pin, spec.FirstParty)
 			return
 		}
 		id := agentproxy.NewPinMarker()
@@ -339,17 +325,9 @@ func routeAgentPin(w io.Writer, sessionID string, toolInput map[string]any, pin 
 			denyPin(w, pin, "edge proxy cannot serve profile %q", pin.Profile)
 			return
 		}
-		edgeTiers, edgeModelMap := edgeTargetMaps(word, ePort, conf)
-		edgeHasTier := mapHasTier(edgeTiers, pin.Model) || mapHasTier(edgeModelMap, pin.Model)
-		pickModel := pin.Model
-		if pickModel == "" && pin.Profile != session && !firstParty && !mapsHaveAnyTier(edgeTiers, edgeModelMap) {
-			def := strings.TrimSpace(conf["env.ANTHROPIC_MODEL"])
-			if def == "" {
-				def = strings.TrimSpace(conf["model"])
-			}
-			pickModel = modelid.TrimWindowMarker(def)
-		}
-		stageAndAllow(edgeHasTier, func(id string) error {
+		spec = edgeTargetSpec(word, ePort, conf, spec)
+		pickModel := spec.StagedModel(pin.Model, pin.Profile == session)
+		stageAndAllow(spec, func(id string) error {
 			return leaveMarkedPick(sessionID, id, agentproxy.Pick{Word: word, Model: pickModel, Strict: true})
 		}, " (through the edge)", "edge")
 		return
@@ -360,7 +338,7 @@ func routeAgentPin(w io.Writer, sessionID string, toolInput map[string]any, pin 
 			denyPin(w, pin, "agent proxy cannot serve profile %q", pin.Profile)
 			return
 		}
-		stageAndAllow(hasEnvTier(conf, pin.Model), func(id string) error {
+		stageAndAllow(spec, func(id string) error {
 			return agentproxy.LeaveMarkedPick(dir, sessionID, id, agentproxy.Pick{Word: pin.Profile, Model: pin.Model, Strict: true})
 		}, " (through the agent proxy)", "agent proxy")
 		return
