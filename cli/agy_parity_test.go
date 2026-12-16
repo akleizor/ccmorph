@@ -224,6 +224,30 @@ func TestCarrySessionSanitizesForeignThinkingOnAnthropicSwitch(t *testing.T) {
 	}
 }
 
+func TestSanitizeForeignThinkingForProfileTargets(t *testing.T) {
+	dir := t.TempDir()
+	writeConf := func(name, body string) {
+		t.Helper()
+		if err := os.WriteFile(filepath.Join(dir, name+".conf"), []byte(body), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	writeConf("agy-prof", "type=provider\nprovider=agy\n")
+	writeConf("other-prov", "type=provider\nprovider=codex\n")
+	writeConf("gw-prof", "type=api\n")
+
+	l := &launcher{dir: dir}
+	if l.sanitizeForeignThinkingFor("agy-prof", true) {
+		t.Fatal("resuming onto provider=agy must not sanitize agy-thought")
+	}
+	if !l.sanitizeForeignThinkingFor("other-prov", true) {
+		t.Fatal("resuming onto a non-agy provider profile must sanitize agy-thought")
+	}
+	if !l.sanitizeForeignThinkingFor("gw-prof", false) {
+		t.Fatal("resuming onto a non-provider profile must sanitize agy-thought")
+	}
+}
+
 func TestBridgeGoneDetectsDeadSharedBridgePID(t *testing.T) {
 	if bridgeGone(nil) {
 		t.Fatal("nil bridge must not report gone")

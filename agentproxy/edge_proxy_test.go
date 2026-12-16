@@ -416,7 +416,7 @@ func TestTheAccountWordLeavesTheCallOnTheAccountAndTheRouteWordNeverCarriesIt(t 
 	if g.key != "route-key" || g.auth != "Bearer route-key" || g.beta != "fine-grained-tool-streaming-2025-05-14" {
 		t.Fatalf("route credential: %+v", g)
 	}
-	if g.path != "/v1/messages" || g.query != "beta=true" || g.body["model"] != "route-opus" || g.body["thinking"].(map[string]any)["display"] != "omitted" {
+	if g.path != "/v1/messages" || g.query != "beta=true" || g.body["model"] != "route-opus" || g.body["thinking"].(map[string]any)["display"] != "summarized" {
 		t.Fatalf("routed body or path: %+v", g)
 	}
 	r.quiet(t, r.first, "the account")

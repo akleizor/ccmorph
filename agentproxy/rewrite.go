@@ -150,12 +150,17 @@ func rewriteBodyForPick(body []byte, pick Pick, t Target, sameProfile bool) ([]b
 		changed = stripThinkingPrefix(p, pick.ForkPrefix, true) || changed
 		prefixStripped = true
 	}
-	// Strip foreign placeholder/carrier thinking signatures (such as
-	// "agy-thought") on every proxied turn — including first-party targets,
-	// which reject non-Anthropic thinking signatures with HTTP 400. Skip when
-	// the prefix pass above already stripped every message.
+	// Strip foreign thinking signatures appropriate to the target: first-party
+	// rejects all non-Anthropic signatures (both placeholder and translator
+	// carriers), while non-first-party gateway/translator routes strip only the
+	// synthetic placeholder so translator carrier signatures survive turn-to-turn.
+	// Skip when the prefix pass above already stripped every message.
 	if !prefixStripped || pick.ForkPrefix < len(msgs) {
-		changed = stripThinking(p, false) || changed
+		if t.FirstParty() {
+			changed = stripThinking(p, false) || changed
+		} else {
+			changed = stripPlaceholderThinking(p) || changed
+		}
 	}
 	if !t.FirstParty() {
 		changed = makePortable(p, true) || changed
@@ -202,7 +207,7 @@ func reencode(body []byte, p *ordjson.Obj, changed bool) []byte {
 func makePortable(p *ordjson.Obj, serverTools bool) bool {
 	changed := normalizeWindowMarker(p)
 	if th := child(p, "thinking"); th != nil && field(th, "display") == "updates" {
-		th.Set("display", "omitted")
+		th.Set("display", "summarized")
 		changed = true
 	}
 	if serverTools {

@@ -92,25 +92,43 @@ func newToolUseID() string {
 // when tools are absent or disabled by tool_choice.type == "none", and an error
 // when tool_choice forces a tool (or "any") that is unavailable.
 func activeTools(tools []toolDef, choice *toolChoice) ([]toolDef, map[string]bool, error) {
+	named, allowed, _, err := resolveActiveTools(tools, choice)
+	return named, allowed, err
+}
+
+// resolveActiveTools filters declared tools according to tool_choice and also
+// returns the effective tool_choice after downgrading any "any"/"tool" choice
+// that targeted only stripped server-executed tools (such as web_search_*).
+func resolveActiveTools(tools []toolDef, choice *toolChoice) ([]toolDef, map[string]bool, *toolChoice, error) {
 	if choice != nil {
 		switch choice.Type {
 		case "", "auto", "none", "any", "tool":
 		default:
-			return nil, nil, fmt.Errorf("unsupported tool_choice type %q", choice.Type)
+			return nil, nil, nil, fmt.Errorf("unsupported tool_choice type %q", choice.Type)
 		}
 		if choice.Type == "none" {
-			return nil, nil, nil
+			return nil, nil, choice, nil
 		}
 	}
 	named := make([]toolDef, 0, len(tools))
+	var droppedServer map[string]bool
 	for _, t := range tools {
-		if t.Name != "" && !isUnsupportedServerTool(t) {
-			named = append(named, t)
+		if t.Name == "" {
+			continue
 		}
+		if isUnsupportedServerTool(t) {
+			if droppedServer == nil {
+				droppedServer = make(map[string]bool)
+			}
+			droppedServer[t.Name] = true
+			continue
+		}
+		named = append(named, t)
 	}
+	effectiveChoice := choice
 	if choice != nil && choice.Type == "tool" {
 		if choice.Name == "" {
-			return nil, nil, fmt.Errorf("tool_choice of type \"tool\" requires a non-empty name")
+			return nil, nil, nil, fmt.Errorf("tool_choice of type \"tool\" requires a non-empty name")
 		}
 		for _, t := range named {
 			if t.Name == choice.Name {
@@ -118,22 +136,33 @@ func activeTools(tools []toolDef, choice *toolChoice) ([]toolDef, map[string]boo
 				// remain stable across single-turn forced tool_choice switches
 				// (avoiding unnecessary ACP session resets), while restricting
 				// allowed parsing strictly to the requested tool.
-				return named, map[string]bool{t.Name: true}, nil
+				return named, map[string]bool{t.Name: true}, choice, nil
 			}
 		}
-		return nil, nil, fmt.Errorf("tool_choice names unknown tool %q", choice.Name)
+		if droppedServer[choice.Name] {
+			if choice.DisableParallelToolUse {
+				effectiveChoice = &toolChoice{Type: "auto", DisableParallelToolUse: true}
+			} else {
+				effectiveChoice = nil
+			}
+		} else {
+			return nil, nil, nil, fmt.Errorf("tool_choice names unknown tool %q", choice.Name)
+		}
 	}
 	if len(named) == 0 {
-		if choice != nil && choice.Type == "any" {
-			return nil, nil, fmt.Errorf("tool_choice of type \"any\" requires at least one declared client tool")
+		if effectiveChoice != nil && effectiveChoice.Type == "any" {
+			if len(droppedServer) > 0 {
+				return nil, nil, nil, nil
+			}
+			return nil, nil, nil, fmt.Errorf("tool_choice of type \"any\" requires at least one declared client tool")
 		}
-		return nil, nil, nil
+		return nil, nil, nil, nil
 	}
 	allowed := make(map[string]bool, len(named))
 	for _, t := range named {
 		allowed[t.Name] = true
 	}
-	return named, allowed, nil
+	return named, allowed, effectiveChoice, nil
 }
 
 func toolChoiceRule(choice *toolChoice) string {
@@ -481,17 +510,18 @@ type parsedEvent struct {
 // closing tag arrives and JSON decodes cleanly, guaranteeing streaming and
 // batch produce identical blocks regardless of chunk boundaries.
 type responseParser struct {
-	openTag   string
-	closeTag  string
-	allowed   map[string]bool
-	stops     []string
-	needles   []string
-	buf       string
-	preTag    string
-	inTag     bool
-	afterTool bool
-	stopped   bool
-	fences    fenceState
+	openTag            string
+	closeTag           string
+	allowed            map[string]bool
+	stops              []string
+	needles            []string
+	buf                string
+	preTag             string
+	inTag              bool
+	afterTool          bool
+	stopped            bool
+	droppedUnclosedTag bool
+	fences             fenceState
 }
 
 func newResponseParser(tag string, allowed map[string]bool, stops []string) *responseParser {
@@ -686,13 +716,15 @@ func (p *responseParser) feed(chunk string, emit func(parsedEvent)) {
 				after := p.buf[end+len(p.closeTag):]
 				p.inTag = false
 				if call, ok := decodeToolCall(payload, p.allowed); ok {
-					if stripped := stripTrailingFenceOpen(p.preTag, p.fences); stripped != "" {
+					stripped := stripTrailingFenceOpen(p.preTag, p.fences)
+					removedFence := len(stripped) < len(p.preTag)
+					if stripped != "" {
 						p.emitLiteralWithStops(stripped, emit)
 					}
 					p.preTag = ""
 					if !p.stopped {
 						emit(parsedEvent{kind: parsedEventTool, call: call})
-						p.afterTool = true
+						p.afterTool = removedFence
 						p.buf = after
 					}
 					continue
@@ -768,6 +800,7 @@ func (p *responseParser) finish(emit func(parsedEvent), dropUnclosedTag bool) {
 		if dropUnclosedTag {
 			// Truncated by max_tokens mid-tool-call: emit prose before <tag>
 			// and drop the incomplete XML fragment instead of leaking it.
+			p.droppedUnclosedTag = true
 			p.buf = p.preTag
 		} else {
 			p.buf = p.preTag + p.openTag + p.buf

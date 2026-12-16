@@ -14,6 +14,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -651,6 +652,100 @@ func TestEmptyThinkingStream(t *testing.T) {
 	up = start(0, `{"type":"thinking","thinking":"","signature":"s"}`) + stop(0)
 	if got := streamThrough(t, s, up, nil, ""); got != up {
 		t.Fatalf("signed block changed: %q", got)
+	}
+}
+
+func TestTrailingEmptyThinkingAfterText(t *testing.T) {
+	s := NewServer("http://x")
+	s.PreserveIDs = true
+
+	// JSON path
+	for name, tc := range map[string]struct{ in, want string }{
+		"trailing signed empty thinking after text dropped": {
+			`{"content":[{"type":"text","text":"0.6.31"},{"type":"thinking","thinking":"","signature":"S"}]}`,
+			`{"content":[{"type":"text","text":"0.6.31"}]}`,
+		},
+		"signed empty thinking before tool_use kept": {
+			`{"content":[{"type":"text","text":"checking"},{"type":"thinking","thinking":"","signature":"S"},{"type":"tool_use","id":"toolu_1","name":"Read","input":{}}]}`,
+			"",
+		},
+		"leading signed empty thinking before tool_use kept": {
+			`{"content":[{"type":"thinking","thinking":"","signature":"S"},{"type":"tool_use","id":"toolu_1","name":"Read","input":{}}]}`,
+			"",
+		},
+		"trailing non-empty thinking after text kept": {
+			`{"content":[{"type":"text","text":"a"},{"type":"thinking","thinking":"real thought","signature":"S"}]}`,
+			"",
+		},
+	} {
+		out, changed := s.rewrite([]byte(tc.in), "", false)
+		if tc.want == "" {
+			if changed {
+				t.Errorf("json %s: unexpectedly changed to %s", name, out)
+			}
+			continue
+		}
+		if string(out) != tc.want {
+			t.Errorf("json %s: got %s, want %s", name, out, tc.want)
+		}
+	}
+
+	// SSE path
+	ev := func(kind, data string) string { return "event: " + kind + "\ndata: " + data + "\n\n" }
+	start := func(i int, cb string) string {
+		return ev("content_block_start", `{"type":"content_block_start","index":`+strconv.Itoa(i)+`,"content_block":`+cb+`}`)
+	}
+	stop := func(i int) string {
+		return ev("content_block_stop", `{"type":"content_block_stop","index":`+strconv.Itoa(i)+`}`)
+	}
+	textDelta := func(i int, txt string) string {
+		return ev("content_block_delta", `{"type":"content_block_delta","index":`+strconv.Itoa(i)+`,"delta":{"type":"text_delta","text":`+strconv.Quote(txt)+`}}`)
+	}
+	sigDelta := func(i int, sig string) string {
+		return ev("content_block_delta", `{"type":"content_block_delta","index":`+strconv.Itoa(i)+`,"delta":{"type":"signature_delta","signature":`+strconv.Quote(sig)+`}}`)
+	}
+	thinkDelta := func(i int, txt string) string {
+		return ev("content_block_delta", `{"type":"content_block_delta","index":`+strconv.Itoa(i)+`,"delta":{"type":"thinking_delta","thinking":`+strconv.Quote(txt)+`}}`)
+	}
+	msgDelta := ev("message_delta", `{"type":"message_delta","delta":{"stop_reason":"end_turn"}}`)
+	msgStop := ev("message_stop", `{"type":"message_stop"}`)
+	ping := ev("ping", `{"type":"ping"}`)
+
+	// 1a. [text("0.6.31"), thinking("", sig="S")] + message_delta -> trailing thinking dropped (inline signature)
+	textBlock := start(0, `{"type":"text","text":""}`) + textDelta(0, "0.6.31") + stop(0)
+	up := textBlock + start(1, `{"type":"thinking","thinking":"","signature":"S"}`) + stop(1) + msgDelta + msgStop
+	want := textBlock + msgDelta + msgStop
+	if got := streamThrough(t, s, up, nil, ""); got != want {
+		t.Fatalf("sse trailing inline sig:\n got %q\nwant %q", got, want)
+	}
+
+	// 1b. [text("0.6.31"), thinking("") + signature_delta("S")] + ping + message_delta -> trailing thinking dropped, ping kept
+	up = textBlock + start(1, `{"type":"thinking","thinking":""}`) + sigDelta(1, "S") + stop(1) + ping + msgDelta + msgStop
+	want = textBlock + ping + msgDelta + msgStop
+	if got := streamThrough(t, s, up, nil, ""); got != want {
+		t.Fatalf("sse trailing signature_delta:\n got %q\nwant %q", got, want)
+	}
+
+	// 2. [text("checking"), thinking("", sig="S"), tool_use(Read)] -> signed thinking kept before tool_use
+	checkBlock := start(0, `{"type":"text","text":""}`) + textDelta(0, "checking") + stop(0)
+	toolBlock := start(2, `{"type":"tool_use","id":"toolu_1","name":"Read","input":{}}`) + stop(2)
+	up = checkBlock + start(1, `{"type":"thinking","thinking":""}`) + sigDelta(1, "S") + stop(1) + toolBlock + msgDelta + msgStop
+	if got := streamThrough(t, s, up, nil, ""); got != up {
+		t.Fatalf("sse signed thinking before tool_use changed:\n got %q\nwant %q", got, up)
+	}
+
+	// 3. [thinking("", sig="S"), tool_use(Read)] -> kept
+	up = start(0, `{"type":"thinking","thinking":"","signature":"S"}`) + stop(0) +
+		start(1, `{"type":"tool_use","id":"toolu_1","name":"Read","input":{}}`) + stop(1) + msgDelta + msgStop
+	if got := streamThrough(t, s, up, nil, ""); got != up {
+		t.Fatalf("sse leading signed thinking before tool_use changed:\n got %q\nwant %q", got, up)
+	}
+
+	// 4. [text("a"), thinking("real thought", sig="S")] -> kept
+	up = start(0, `{"type":"text","text":""}`) + textDelta(0, "a") + stop(0) +
+		start(1, `{"type":"thinking","thinking":""}`) + thinkDelta(1, "real thought") + sigDelta(1, "S") + stop(1) + msgDelta + msgStop
+	if got := streamThrough(t, s, up, nil, ""); got != up {
+		t.Fatalf("sse non-empty trailing thinking changed:\n got %q\nwant %q", got, up)
 	}
 }
 

@@ -58,7 +58,7 @@ func TestFirstPartyOnlyThinkingDisplayIsMadePortable(t *testing.T) {
 	if !normalizeBody(p, modelRule{}) {
 		t.Fatal("nothing changed")
 	}
-	if got := enc(t, p); got != `{"thinking":{"type":"adaptive","display":"omitted"}}` {
+	if got := enc(t, p); got != `{"thinking":{"type":"adaptive","display":"summarized"}}` {
 		t.Fatal(got)
 	}
 }

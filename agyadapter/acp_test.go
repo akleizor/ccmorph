@@ -349,12 +349,36 @@ func TestACPWarningBannerMapsToAnthropicError(t *testing.T) {
 			wantTexts: []string{"⚠ Handle with care"},
 		},
 		{
-			name:      "real_reply_multi_chunk",
+			name:      "real_reply_multi_chunk_with_usage",
 			chunks:    []string{"⚠ Note: ", "proceed"},
-			result:    `{"stopReason":"end_turn"}`,
+			result:    `{"stopReason":"end_turn","usage":{"inputTokens":12,"outputTokens":5}}`,
 			stream:    true,
 			wantCode:  http.StatusOK,
 			wantTexts: []string{"⚠ Note: ", "proceed"},
+		},
+		{
+			name:      "unrecognized_multi_chunk_zero_output_banner",
+			chunks:    []string{"⚠ ", "upstream ", "hiccup"},
+			result:    `{"stopReason":"end_turn"}`,
+			stream:    true,
+			wantCode:  http.StatusBadGateway,
+			wantTexts: []string{`"type":"api_error"`, "upstream hiccup"},
+		},
+		{
+			name:      "multiline_zero_output_banner",
+			chunks:    []string{"\n⚠ Quota exceeded on this account.\n", "Line 2 details.\n", "Line 3 reset info.\n"},
+			result:    `{"stopReason":"end_turn","usage":{"inputTokens":50,"outputTokens":0}}`,
+			stream:    true,
+			wantCode:  http.StatusTooManyRequests,
+			wantTexts: []string{`"type":"rate_limit_error"`, "Quota exceeded on this account", "Line 3 reset info"},
+		},
+		{
+			name:      "five_line_warning_prefixed_prose_flushes_as_text",
+			chunks:    []string{"⚠ line 1\nline 2\nline 3\nline 4\nline 5\n"},
+			result:    `{"stopReason":"end_turn"}`,
+			stream:    true,
+			wantCode:  http.StatusOK,
+			wantTexts: []string{"⚠ line 1", "line 5"},
 		},
 	}
 

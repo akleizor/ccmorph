@@ -275,6 +275,7 @@ func agyGroupModels(g agyGroup, models []util.AgyModel) ([]string, error) {
 	}
 	var ids []string
 	seen := make(map[string]bool)
+	counts := util.AgyEffortBaseCounts(models)
 	for _, m := range models {
 		for _, n := range names {
 			if m.Name == n || strings.HasPrefix(m.Name, n+" (") {
@@ -283,8 +284,9 @@ func agyGroupModels(g agyGroup, models []util.AgyModel) ([]string, error) {
 					ids = append(ids, m.ID)
 				}
 				// Mirror agyadapter's bare base ID synthesis so bare IDs are
-				// attributed to the same quota pool and split-pool router profiles.
-				if base, ok := util.StripAgyEffortSuffix(m.ID); ok && !seen[base] {
+				// attributed to the same quota pool and split-pool router profiles
+				// without inventing bogus base IDs for standalone "-max" models.
+				if base, ok := util.AgyEffortVariantBase(m, counts); ok && !seen[base] {
 					seen[base] = true
 					ids = append(ids, base)
 				}

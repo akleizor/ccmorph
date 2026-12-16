@@ -51,6 +51,25 @@ func TestStripAgyEffortSuffixAndProviderModelServedBare(t *testing.T) {
 	}
 }
 
+func TestAgyEffortVariantBaseRejectsStandaloneMaxModel(t *testing.T) {
+	catalogue := []AgyModel{
+		{ID: "model-standalone-max", Name: "Model Standalone Max"},
+		{ID: "model-labeled-max", Name: "Model Labeled (Max)"},
+		{ID: "model-pair-low", Name: "Model Pair Low"},
+		{ID: "model-pair-high", Name: "Model Pair High"},
+	}
+	counts := AgyEffortBaseCounts(catalogue)
+	if base, ok := AgyEffortVariantBase(catalogue[0], counts); ok {
+		t.Fatalf("standalone -max model falsely treated as effort variant: base=%q", base)
+	}
+	if base, ok := AgyEffortVariantBase(catalogue[1], counts); !ok || base != "model-labeled" {
+		t.Fatalf("labeled (Max) model = (%q, %v), want (model-labeled, true)", base, ok)
+	}
+	if base, ok := AgyEffortVariantBase(catalogue[2], counts); !ok || base != "model-pair" {
+		t.Fatalf("multi-variant pair = (%q, %v), want (model-pair, true)", base, ok)
+	}
+}
+
 func TestAgyOutputReapsProcessGroupOnCancelAndPreservesStderr(t *testing.T) {
 	dir := t.TempDir()
 	pidFile := filepath.Join(dir, "grandchild.pid")

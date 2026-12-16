@@ -188,6 +188,20 @@ func stripThinkingPrefix(p *ordjson.Obj, prefix int, all bool) bool {
 	})
 }
 
+// stripPlaceholderThinking removes only placeholder thinking signatures
+// ("agy-thought") while preserving translator carrier signatures
+// ("cliproxy-reasoning-details:") required on non-first-party gateway routes.
+func stripPlaceholderThinking(p *ordjson.Obj) bool {
+	return filterMessageBlocksPrefix(p, -1, true, func(blk *ordjson.Obj) bool {
+		t, _ := str(blk, "type")
+		if t != "thinking" {
+			return false
+		}
+		sig, _ := str(blk, "signature")
+		return sig == placeholderSignature
+	})
+}
+
 // The phone opens a session by downloading every event the host ever uploaded,
 // so event weight is open time (one session: 139 MB, 80 s). The app only
 // renders this copy; the model reads its local transcript, which this never

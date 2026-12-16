@@ -111,19 +111,58 @@ func IsAgyEffort(level string) bool {
 	return false
 }
 
-// StripAgyEffortSuffix splits an effort-suffixed agy model id (such as
-// "gemini-4-neon-medium") into its bare base id ("gemini-4-neon"). The base id
-// accepts `--effort <level>` / ACP `thought_level`, letting Claude Code's
-// /effort control drive the thinking tier directly.
-func StripAgyEffortSuffix(model string) (string, bool) {
+// SplitAgyEffortSuffix splits an effort-suffixed agy model id (such as
+// "model-alpha-medium") into its bare base id ("model-alpha") and lowercased
+// effort level ("medium").
+func SplitAgyEffortSuffix(model string) (base, level string, ok bool) {
 	low := strings.ToLower(model)
 	for _, lvl := range agyEffortLevels {
 		s := "-" + lvl
 		if len(model) > len(s) && strings.HasSuffix(low, s) {
-			return model[:len(model)-len(s)], true
+			return model[:len(model)-len(s)], lvl, true
 		}
 	}
-	return model, false
+	return model, "", false
+}
+
+// StripAgyEffortSuffix splits an effort-suffixed agy model id into its bare
+// base id. The base id accepts `--effort <level>` / ACP `thought_level`,
+// letting Claude Code's /effort control drive the thinking tier directly.
+func StripAgyEffortSuffix(model string) (string, bool) {
+	base, _, ok := SplitAgyEffortSuffix(model)
+	return base, ok
+}
+
+// AgyEffortBaseCounts counts how many catalogue rows strip to each candidate
+// base id, so callers can distinguish true multi-variant effort families from
+// standalone models whose own name happens to end in "-max" or "-low".
+func AgyEffortBaseCounts(models []AgyModel) map[string]int {
+	counts := make(map[string]int, len(models))
+	for _, m := range models {
+		if base, _, ok := SplitAgyEffortSuffix(m.ID); ok {
+			counts[base]++
+		}
+	}
+	return counts
+}
+
+// AgyEffortVariantBase returns the bare base id for m when m is an effort
+// variant: either its display name ends with the matching "(<Level>)" label or
+// at least two catalogue rows share that base id. Standalone models whose own
+// id happens to end in an effort word (e.g. "model-alpha-max" / "Model Alpha Max")
+// return ("", false).
+func AgyEffortVariantBase(m AgyModel, counts map[string]int) (string, bool) {
+	base, lvl, ok := SplitAgyEffortSuffix(m.ID)
+	if !ok {
+		return "", false
+	}
+	if strings.HasSuffix(strings.ToLower(strings.TrimSpace(m.Name)), " ("+lvl+")") {
+		return base, true
+	}
+	if counts[base] >= 2 {
+		return base, true
+	}
+	return "", false
 }
 
 // StripAgyEffortLabel removes a trailing parenthesized effort tier from an agy
