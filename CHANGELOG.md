@@ -7,6 +7,16 @@
 
 ## Unreleased
 
+## v0.6.35 — 2026-12-16
+
+### Fixed
+
+- `agyadapter`, `shim`, `agentproxy`, `cli`, `quota`, `util`: drop trailing empty `thinking` blocks after `text` when no `tool_use` follows (fixing empty `-p` stdout while preserving signed thinking before `tool_use`); preserve `cliproxy-reasoning-details:` carrier signatures on non-first-party gateway targets while stripping `agy-thought` everywhere and both on first-party targets; rewrite `thinking.display: "updates"` to `"summarized"` on non-first-party routes; tighten `isClaudeCodeHarnessBlock` to multi-signal matching and sanitize `AppendClientSystem=true` harness text; give `thinking.type == "disabled"` precedence over `output_config.effort` and step down unsupported `"none"` on continued sessions; disambiguate input-only `usage_update.used`; mark `max_tokens` unclosed-tag truncation unrecordable; skip `inUse` in `preferredToolTag` and `claimForkLocked`; reload external `.agy-acp-sessions.json` updates and prune aged tombstones; persist observed model context windows to `.agy-model-windows.json`; buffer multi-line leading `⚠` warning banners; sync strict OAuth symlinks before `loadModels`; harden `classifyAgyError`; sanitize `agy-thought` on resume onto any non-`agy` profile; avoid false bare-ID synthesis on standalone `-max` models; downgrade server-tool-only `tool_choice`, gate `afterTool` on actual stripped fences, and render URL media and empty text documents cleanly (#1531).
+
+### Changed
+
+- `agentproxy`, `router`, `cli`, `adapter`: consolidate pin routing, fork settlement, and fallback probe helpers (#1530).
+
 ## v0.6.34 — 2026-12-16
 
 ### Fixed
