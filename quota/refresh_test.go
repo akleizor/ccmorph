@@ -4,6 +4,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 )
@@ -48,5 +49,29 @@ func TestFindClipAuthReadsTheAuthFileUnderABracketedRoot(t *testing.T) {
 	a, err := findClipAuth(dir, "codex")
 	if err != nil || a.AccessToken != "tok" {
 		t.Fatalf("findClipAuth under a root holding `[` = %+v (%v), want the codex sign-in", a, err)
+	}
+}
+
+func TestRefreshConfigIncludesProviderProxy(t *testing.T) {
+	t.Setenv("HTTPS_PROXY", "http://proxy.example:3128")
+	t.Setenv("https_proxy", "")
+	t.Setenv("NO_PROXY", "")
+	t.Setenv("no_proxy", "")
+
+	base := t.TempDir()
+	auth := filepath.Join(base, "auth", "codex")
+	got := refreshConfig(auth)
+	if want := "proxy-url: \"http://proxy.example:3128\"\n"; !strings.Contains(got, want) {
+		t.Fatalf("refreshConfig missing %q:\n%s", want, got)
+	}
+
+	// Per-profile override takes precedence.
+	if err := os.WriteFile(filepath.Join(base, "codex.conf"),
+		[]byte("type=provider\nprovider=codex\nenv.CCMORPH_UPSTREAM_PROXY=http://192.0.2.5:8080\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	got = refreshConfig(auth)
+	if want := "proxy-url: \"http://192.0.2.5:8080\"\n"; !strings.Contains(got, want) {
+		t.Fatalf("refreshConfig did not apply per-profile proxy %q:\n%s", want, got)
 	}
 }

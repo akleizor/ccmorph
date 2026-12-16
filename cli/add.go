@@ -1101,7 +1101,9 @@ func (l *launcher) providerLogin(name, provider string) bool {
 		}
 	}()
 	conf := filepath.Join(tmp, "config.yaml")
-	yaml := "host: \"127.0.0.1\"\nport: 0\nauth-dir: \"" + auth + "\"\napi-keys:\n  - \"unused\"\n"
+	confPath := filepath.Join(l.dir, name+".conf")
+	yaml := "host: \"127.0.0.1\"\nport: 0\nauth-dir: \"" + auth + "\"\napi-keys:\n  - \"unused\"\n" +
+		util.ClipProxyLine(util.ProviderProxy(confPath))
 	if atomicWrite(conf, yaml) != nil {
 		return false
 	}

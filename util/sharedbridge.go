@@ -189,6 +189,21 @@ func othersHold(path string) bool {
 	return syscall.Flock(int(f.Fd()), syscall.LOCK_EX|syscall.LOCK_NB) != nil
 }
 
+// staleClipBridgeProxy reports whether an existing cliproxyapi bridge's
+// rendered config.yaml was written with a different top-level proxy-url than
+// ProviderProxy(confPath) resolves now. Non-cliproxyapi bridges (such as
+// agy-serve) carry no config.yaml and return false.
+func staleClipBridgeProxy(tmp, confPath string) bool {
+	if tmp == "" {
+		return false
+	}
+	raw, err := os.ReadFile(filepath.Join(tmp, "config.yaml"))
+	if err != nil {
+		return false
+	}
+	return parseConfigProxy(string(raw)) != ProviderProxy(confPath)
+}
+
 // AcquireBridge returns the profile's running bridge, or starts one with start.
 // Files <root>/.<name>.bridge{,.lock,.users} hold its handle, the start/stop
 // mutex and the users' shared locks. Ok is false when start failed; err names
@@ -211,22 +226,29 @@ func AcquireBridge(root, name string, start func() (pid, port, key, tmp string, 
 	}
 	b := &SharedBridge{mutex: base + ".lock", state: base, users: users}
 	var replacePID, replaceTmp string
+	confPath := filepath.Join(filepath.Dir(root), name+".conf")
 	if raw, err := os.ReadFile(base); err == nil {
 		pid, port, key, tmp, ok := parseHandle(string(raw))
 		if ok && answers(pid, port, key, tmp, held) {
-			if !staleAgyBridge(pid, port, tmp) {
+			if staleAgyBridge(pid, port, tmp) {
+				// An agy-serve started by a strictly older ccmorph-core binary must
+				// not keep serving upgraded launches. Start and record the fresh
+				// bridge FIRST so a failed launch never turns an upgrade check into
+				// an outage. Once recorded: if nobody else held the old bridge, stop
+				// it right away; if another live session still holds it, leave it
+				// for in-flight turns (agy-serve self-retires once superseded + idle).
+				if !held {
+					replacePID, replaceTmp = pid, tmp
+				}
+			} else if !held && staleClipBridgeProxy(tmp, confPath) {
+				// An idle cliproxyapi bridge whose proxy-url no longer matches the
+				// current proxy setting is stopped BEFORE starting its replacement
+				// so two cliproxyapi processes never share the same auth dir (#250).
+				stopIfOurs(pid, tmp)
+			} else {
 				b.PID, b.Port, b.Key, b.TmpDir = pid, port, key, tmp
 				b.instanceUsers = acquireInstanceHold(tmp)
 				return b, true, nil
-			}
-			// An agy-serve started by a strictly older ccmorph-core binary must
-			// not keep serving upgraded launches. Start and record the fresh
-			// bridge FIRST so a failed launch never turns an upgrade check into
-			// an outage. Once recorded: if nobody else held the old bridge, stop
-			// it right away; if another live session still holds it, leave it
-			// for in-flight turns (agy-serve self-retires once superseded + idle).
-			if !held {
-				replacePID, replaceTmp = pid, tmp
 			}
 		} else if ok {
 			stopIfOurs(pid, tmp) // a stuck bridge would still refresh the token
