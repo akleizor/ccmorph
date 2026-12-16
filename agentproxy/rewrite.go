@@ -97,7 +97,7 @@ const billingHeader = "x-anthropic-billing-header:"
 // is not first party, drops what only first party accepts. It returns the body
 // unchanged when nothing changed or it is not a JSON object.
 func rewriteBody(body []byte, pick string, t Target) []byte {
-	out, _ := rewriteBodyForPick(body, Pick{Model: pick}, t, false)
+	out, _, _ := rewriteBodyForPick(body, Pick{Model: pick}, t, false)
 	return out
 }
 
@@ -105,12 +105,14 @@ func rewriteBody(body []byte, pick string, t Target) []byte {
 // bare-tier refusal. When a fork subagent (pick.ForkPrefix > 0) crosses
 // profiles or models, inherited parent thinking/redacted_thinking blocks in
 // messages[:pick.ForkPrefix] are stripped on every turn while the fork's own
-// assistant turns at messages[pick.ForkPrefix:] stay untouched.
-func rewriteBodyForPick(body []byte, pick Pick, t Target, sameProfile bool) ([]byte, error) {
+// assistant turns at messages[pick.ForkPrefix:] stay untouched. compacted is
+// true when a non-empty messages array shrank below pick.ForkPrefix, signaling
+// the caller to permanently clear ForkPrefix on the bound pick.
+func rewriteBodyForPick(body []byte, pick Pick, t Target, sameProfile bool) ([]byte, bool, error) {
 	v, err := ordjson.Parse(body)
 	p, ok := v.(*ordjson.Obj)
 	if err != nil || !ok {
-		return body, nil
+		return body, false, nil
 	}
 	changed := normalizeWindowMarker(p)
 	asked, _ := str(p, "model")
@@ -122,13 +124,15 @@ func rewriteBodyForPick(body []byte, pick Pick, t Target, sameProfile bool) ([]b
 		}
 	}
 	if pick.Strict && pick.Model != "" && modelid.IsTier(m) {
-		return nil, fmt.Errorf("agent proxy: explicit pick %s/%s has no concrete model configured for tier %q; pass a full model ID", pick.Word, pick.Model, m)
+		return nil, false, fmt.Errorf("agent proxy: explicit pick %s/%s has no concrete model configured for tier %q; pass a full model ID", pick.Word, pick.Model, m)
 	}
 	if m != "" && m != asked {
 		p.Set("model", m)
 		changed = true
 	}
-	if pick.ForkPrefix > 0 && len(list(p, "messages")) >= pick.ForkPrefix && (!sameProfile || (m != "" && m != asked)) {
+	msgs := list(p, "messages")
+	compacted := pick.ForkPrefix > 0 && len(msgs) > 0 && len(msgs) < pick.ForkPrefix
+	if pick.ForkPrefix > 0 && len(msgs) >= pick.ForkPrefix && (!sameProfile || (m != "" && m != asked)) {
 		changed = stripThinkingPrefix(p, pick.ForkPrefix, true) || changed
 	}
 	// Strip foreign placeholder/carrier thinking signatures (such as
@@ -138,7 +142,7 @@ func rewriteBodyForPick(body []byte, pick Pick, t Target, sameProfile bool) ([]b
 	if !t.FirstParty() {
 		changed = makePortable(p, true) || changed
 	}
-	return reencode(body, p, changed), nil
+	return reencode(body, p, changed), compacted, nil
 }
 
 // normalizeWindowMarker drops ccmorph's trailing context-window marker from

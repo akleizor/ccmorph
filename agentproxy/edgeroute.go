@@ -360,9 +360,18 @@ func switchChain(switchFile, session string) (chain []string, via string) {
 // here, because a route's name is all a reader needs to name it, while proof
 // a named profile was brought up beside it is edgeHolds' question, asked of a
 // pid that must be readable. Two usable rows claiming the port name no route.
-func edgeAtPort(bridge string, port int) (route string, pid int, ok bool) {
+type edgePortRec struct {
+	route    string
+	pid      int
+	tiers    map[string]string
+	modelMap map[string]string
+	hasTiers bool
+}
+
+func edgeRecordAtPort(bridge string, port int) (edgePortRec, bool) {
 	files, _ := filepath.Glob(filepath.Join(paths.GlobQuote(bridge), "edges", "*.json"))
 	sort.Strings(files)
+	var out edgePortRec
 	claim := 0
 	for _, f := range files {
 		b, err := paths.ReadRegularFile(f)
@@ -370,9 +379,11 @@ func edgeAtPort(bridge string, port int) (route string, pid int, ok bool) {
 			continue
 		}
 		var rec struct {
-			Port  int     `json:"port"`
-			PID   int     `json:"pid"`
-			Route *string `json:"route"`
+			Port     int                `json:"port"`
+			PID      int                `json:"pid"`
+			Route    *string            `json:"route"`
+			Tiers    *map[string]string `json:"tiers"`
+			ModelMap map[string]string  `json:"model_map"`
 		}
 		if json.Unmarshal(b, &rec) != nil || rec.Port != port {
 			continue
@@ -387,13 +398,22 @@ func edgeAtPort(bridge string, port int) (route string, pid int, ok bool) {
 		}
 		switch claim {
 		case 0:
-			route, pid = base, rec.PID
+			out = edgePortRec{route: base, pid: rec.PID, modelMap: rec.ModelMap}
+			if rec.Tiers != nil {
+				out.tiers = *rec.Tiers
+				out.hasTiers = true
+			}
 		case 1:
-			return "", 0, false // two usable rows claim this port: no single route
+			return edgePortRec{}, false // two usable rows claim this port: no single route
 		}
 		claim++
 	}
-	return route, pid, claim == 1
+	return out, claim == 1
+}
+
+func edgeAtPort(bridge string, port int) (route string, pid int, ok bool) {
+	rec, ok := edgeRecordAtPort(bridge, port)
+	return rec.route, rec.pid, ok
 }
 
 // EdgeRoute is the route whose edge record alone holds this proxy port, ""
@@ -402,6 +422,17 @@ func edgeAtPort(bridge string, port int) (route string, pid int, ok bool) {
 func EdgeRoute(bridge string, port int) string {
 	route, _, _ := edgeAtPort(bridge, port)
 	return route
+}
+
+// EdgeRouteTiers returns the tiers and model_map published by the single edge
+// record claiming port under bridge/edges/. ok is false when no single record
+// claims port or the record carries no tiers field.
+func EdgeRouteTiers(bridge string, port int) (tiers, modelMap map[string]string, ok bool) {
+	rec, found := edgeRecordAtPort(bridge, port)
+	if !found || !rec.hasTiers {
+		return nil, nil, false
+	}
+	return rec.tiers, rec.modelMap, true
 }
 
 // edgeHolds is whether the edge the record at this port describes has

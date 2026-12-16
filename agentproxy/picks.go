@@ -260,6 +260,26 @@ func Bound(dir, agent string) (Pick, bool) {
 	return readPick(filepath.Join(dir, agent+".json"))
 }
 
+// clearForkPrefix permanently zeros ForkPrefix on agent's bound pick once
+// post-compaction history shrinks below it, so later turns that grow past the
+// old boundary do not strip the fork's own thinking signatures.
+func clearForkPrefix(dir, agent string) {
+	if dir == "" || !agentID.MatchString(agent) {
+		return
+	}
+	unlock := lockAgent(dir, agent)
+	defer unlock()
+	dst := filepath.Join(dir, agent+".json")
+	rec, ok := readPickRecord(dst)
+	if !ok || rec.ForkPrefix == 0 {
+		return
+	}
+	rec.ForkPrefix = 0
+	if b, err := json.Marshal(rec); err == nil {
+		_ = paths.AtomicWrite(paths.WriteIn{Path: dst, Temp: ".bound.*.tmp", Data: b, NoChmod: true})
+	}
+}
+
 // HasPending is whether a pick waits for this session's agent: only then is a
 // new agent's body read. Another session's pick never parks this session's request.
 func HasPending(dir, session string) bool {

@@ -171,29 +171,57 @@ func parseConfModelMap(conf map[string]string) map[string]string {
 	return mm
 }
 
-func hasConfiguredTier(conf, modelMap map[string]string, tier string) bool {
-	return strings.TrimSpace(conf["env."+modelid.TierEnvKey(tier)]) != "" || strings.TrimSpace(modelMap[tier]) != ""
+func hasEnvTier(conf map[string]string, tier string) bool {
+	return strings.TrimSpace(conf["env."+modelid.TierEnvKey(tier)]) != ""
 }
 
-func hasAnyConfiguredTier(conf, modelMap map[string]string) bool {
+func mapHasTier(m map[string]string, tier string) bool {
+	return strings.TrimSpace(m[tier]) != ""
+}
+
+func mapsHaveAnyTier(tiers, modelMap map[string]string) bool {
 	for _, t := range modelid.TierWords {
-		if hasConfiguredTier(conf, modelMap, t) {
+		if mapHasTier(tiers, t) || mapHasTier(modelMap, t) {
 			return true
 		}
 	}
 	return false
 }
 
-func denyBareTierGap(w io.Writer, pin agentPin, firstParty, edgeAccountTier bool) bool {
+func confEnvTiers(conf map[string]string) map[string]string {
+	out := map[string]string{}
+	for _, t := range modelid.TierWords {
+		if v := strings.TrimSpace(conf["env."+modelid.TierEnvKey(t)]); v != "" {
+			out[t] = v
+		}
+	}
+	return out
+}
+
+// edgeTargetMaps returns the concrete {tier: model} and model_map that the
+// running edge proxy actually consults for word: account-tiers.json for
+// "account", edges/<route>.json for "route" (falling back to conf when a
+// legacy record omits tiers), and the held profile's conf otherwise.
+func edgeTargetMaps(word string, port int, conf map[string]string) (tiers, modelMap map[string]string) {
+	switch word {
+	case "account":
+		return agentproxy.AccountTiers(rcBridge()), nil
+	case "route":
+		if rt, rm, ok := agentproxy.EdgeRouteTiers(rcBridge(), port); ok {
+			return rt, rm
+		}
+		return confEnvTiers(conf), parseConfModelMap(conf)
+	default:
+		return confEnvTiers(conf), parseConfModelMap(conf)
+	}
+}
+
+func denyBareTierGap(w io.Writer, pin agentPin, firstParty bool) {
 	if !firstParty {
 		denyPin(w, pin, "profile %q has no model configured for tier %q; pass a full model ID", pin.Profile, pin.Model)
-		return true
+		return
 	}
-	if !edgeAccountTier {
-		denyPin(w, pin, "pass a full model ID when pinning tier %q on a fork or remapped session", pin.Model)
-		return true
-	}
-	return false
+	denyPin(w, pin, "pass a full model ID when pinning tier %q on a fork or remapped session", pin.Model)
 }
 
 func routeAgentPin(w io.Writer, sessionID string, toolInput map[string]any, pin agentPin) {
@@ -248,10 +276,9 @@ func routeAgentPin(w io.Writer, sessionID string, toolInput map[string]any, pin 
 	}
 
 	firstParty := isFirstPartyConf(conf)
-	modelMap := parseConfModelMap(conf)
 	session := sessionProfile(sessionID)
 	isFork := inputString(toolInput, "subagent_type") == "fork"
-	_, hasEdge := edgePort()
+	ePort, hasEdge := edgePort()
 
 	// Same-profile native path: only valid outside RC edge (on an edge session,
 	// every explicit pin must stage Strict: true so 429/backoff/switch never
@@ -266,7 +293,7 @@ func routeAgentPin(w io.Writer, sessionID string, toolInput map[string]any, pin 
 		}
 		if !isFork {
 			if modelid.IsTier(pin.Model) {
-				if firstParty || hasConfiguredTier(conf, modelMap, pin.Model) {
+				if firstParty || hasEnvTier(conf, pin.Model) {
 					allow(pin.Model, "")
 					return
 				}
@@ -281,18 +308,18 @@ func routeAgentPin(w io.Writer, sessionID string, toolInput map[string]any, pin 
 	}
 
 	// For a non-fork bare tier pin (e.g. `@ccmorph kathy/sonnet`) on a
-	// first-party profile without its own tier override, keep `model: <tier>`
-	// when the parent session has not remapped that tier env so Claude Code
-	// resolves it to the real first-party Claude model ID before hitting the
-	// proxy. Never do this for non-first-party profiles (which would leak a
-	// Claude ID to a non-Claude gateway/provider).
-	keepTierAlias := ""
-	if !isFork && modelid.IsTier(pin.Model) && firstParty &&
-		!hasConfiguredTier(conf, modelMap, pin.Model) &&
-		os.Getenv(modelid.TierEnvKey(pin.Model)) == "" {
-		keepTierAlias = pin.Model
+	// first-party profile without a target-configured tier override, keep
+	// `model: <tier>` when the parent session has not remapped that tier env so
+	// Claude Code resolves it to the real first-party Claude model ID before
+	// hitting the proxy. Never do this for non-first-party profiles (which would
+	// leak a Claude ID to a non-Claude gateway/provider).
+	keepTierAliasFor := func(hasTargetTier bool) string {
+		if !isFork && modelid.IsTier(pin.Model) && firstParty &&
+			!hasTargetTier && os.Getenv(modelid.TierEnvKey(pin.Model)) == "" {
+			return pin.Model
+		}
+		return ""
 	}
-	bareTierGap := modelid.IsTier(pin.Model) && keepTierAlias == "" && !hasConfiguredTier(conf, modelMap, pin.Model)
 
 	deadline := time.Now().Add(hookBudget)
 	if hasEdge {
@@ -301,14 +328,15 @@ func routeAgentPin(w io.Writer, sessionID string, toolInput map[string]any, pin 
 			denyPin(w, pin, "edge proxy cannot serve profile %q", pin.Profile)
 			return
 		}
-		if bareTierGap {
-			edgeHas := word == "account" && strings.TrimSpace(agentproxy.AccountTiers(rcBridge())[pin.Model]) != ""
-			if denyBareTierGap(w, pin, firstParty, edgeHas) {
-				return
-			}
+		edgeTiers, edgeModelMap := edgeTargetMaps(word, ePort, conf)
+		edgeHasTier := mapHasTier(edgeTiers, pin.Model) || mapHasTier(edgeModelMap, pin.Model)
+		keepTierAlias := keepTierAliasFor(edgeHasTier)
+		if modelid.IsTier(pin.Model) && keepTierAlias == "" && !edgeHasTier {
+			denyBareTierGap(w, pin, firstParty)
+			return
 		}
 		pickModel := pin.Model
-		if pickModel == "" && pin.Profile != session && !firstParty && !hasAnyConfiguredTier(conf, modelMap) {
+		if pickModel == "" && pin.Profile != session && !firstParty && !mapsHaveAnyTier(edgeTiers, edgeModelMap) {
 			def := strings.TrimSpace(conf["env.ANTHROPIC_MODEL"])
 			if def == "" {
 				def = strings.TrimSpace(conf["model"])
@@ -330,7 +358,10 @@ func routeAgentPin(w io.Writer, sessionID string, toolInput map[string]any, pin 
 			denyPin(w, pin, "agent proxy cannot serve profile %q", pin.Profile)
 			return
 		}
-		if bareTierGap && denyBareTierGap(w, pin, firstParty, false) {
+		proxyHasTier := hasEnvTier(conf, pin.Model)
+		keepTierAlias := keepTierAliasFor(proxyHasTier)
+		if modelid.IsTier(pin.Model) && keepTierAlias == "" && !proxyHasTier {
+			denyBareTierGap(w, pin, firstParty)
 			return
 		}
 		id := agentproxy.NewPinMarker()

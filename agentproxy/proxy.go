@@ -322,7 +322,7 @@ func (p *Proxy) forward(w http.ResponseWriter, r *http.Request, u *url.URL) {
 				}
 			}
 			if ok {
-				if err := p.route(r, d, pick); err != nil {
+				if err := p.route(r, d, agent, pick); err != nil {
 					p.Logf("agent proxy: %s %s: %v", r.Method, u.Path, err)
 					writeAPIError(w, http.StatusBadGateway, err.Error())
 					return
@@ -504,7 +504,7 @@ func (d *decision) read(r *http.Request) error {
 // route points the request at pick's target. An error (unreadable body, or an
 // unservable strict explicit pick / unresolvable bare tier alias) ends the
 // request as a 502 rather than falling back to the session's route.
-func (p *Proxy) route(r *http.Request, d *decision, pick Pick) error {
+func (p *Proxy) route(r *http.Request, d *decision, agent string, pick Pick) error {
 	t, err := p.Resolve(pick)
 	if err != nil {
 		if pick.Strict {
@@ -520,9 +520,13 @@ func (p *Proxy) route(r *http.Request, d *decision, pick Pick) error {
 	}
 	// The body is read decoded and goes on in the coding it came in: byte for
 	// byte when nothing changed.
-	out, err := rewriteBodyForPick(d.plain, pick, t, pick.Word == p.Profile)
+	out, compacted, err := rewriteBodyForPick(d.plain, pick, t, pick.Word == p.Profile)
 	if err != nil {
 		return err
+	}
+	if compacted {
+		clearForkPrefix(p.Dir, agent)
+		pick.ForkPrefix = 0
 	}
 	if !bytes.Equal(out, d.plain) {
 		d.body = encodeBody(out, d.coding)

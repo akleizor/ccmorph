@@ -306,12 +306,12 @@ func TestStaleFallbackPreservesChatNoReasonCapAndHandles403PlusTransportZero(t *
 		t.Fatalf("expected (unusable, 0) for /v1/messages 403 + /v1/chat/completions transport 0, got (%q, %d)", d, st)
 	}
 
-	// 3. TranslatorVerdict upgrades staleFallback when /v1/models declares /v1/messages,
-	// and CachedRoute returns "" for staleFallback rows.
+	// 3. TranslatorVerdict upgrades staleFallback (and clears stale Cap) when /v1/models
+	// declares /v1/messages, and CachedRoute returns "" for staleFallback rows.
 	profDir := t.TempDir()
 	cp := cachePath(profDir, base)
 	if err := writeCache(cp, base, []Row{
-		{Model: "m-nr", Dialect: "chat", Status: 200, ProbedAt: t0.Unix()},
+		{Model: "m-nr", Dialect: "chat", Status: 200, Cap: &capVal, ProbedAt: t0.Unix()},
 	}); err != nil {
 		t.Fatal(err)
 	}
@@ -321,6 +321,20 @@ func TestStaleFallbackPreservesChatNoReasonCapAndHandles403PlusTransportZero(t *
 	rawModels := `{"data":[{"id":"m-nr","supported_endpoints":["/v1/messages"]}]}`
 	need, known := TranslatorVerdict(base, profDir, "m-nr", rawModels)
 	if !known || need {
-		t.Fatalf("TranslatorVerdict should upgrade staleFallback via declared /v1/messages: need=%v known=%v", need, known)
+		t.Fatalf("TranslatorVerdict should upgrade staleFallback via declared /v1/messages and drop stale Cap: need=%v known=%v", need, known)
+	}
+
+	// 4. Non-auto re-probe that runs outputCapFn and finds no cap (nil) must clear stale Cap.
+	cacheManual := filepath.Join(t.TempDir(), "cache-manual.json")
+	if err := writeCache(cacheManual, base, []Row{
+		{Model: "m-nr", Dialect: "chat", Status: 200, Cap: &capVal, ProbedAt: t0.Unix()},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	swap(t, &dialectOfFn, func(_, _, _ string, _ bool) (string, string, int) { return "chat", "probed", 200 })
+	swap(t, &outputCapFn, func(_, _, _, _ string) *int { return nil })
+	rowsManual, err := classify(base, "k", cacheManual, "m-nr", false)
+	if err != nil || len(rowsManual) != 1 || rowsManual[0].Cap != nil {
+		t.Fatalf("manual non-auto re-probe with nil outputCapFn must clear stale Cap: rows=%+v err=%v", rowsManual, err)
 	}
 }

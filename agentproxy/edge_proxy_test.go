@@ -1092,4 +1092,43 @@ func TestEdgeCrossProducerForkStripsParentThinkingAndRejectsUnresolvedBareTier(t
 	if status, _ := rig.send(t, "/v1/messages", "s1", "fork-edge-1", []byte("not-json"), nil); status != http.StatusBadGateway {
 		t.Fatalf("undecodable bound POST /v1/messages body must 502, got %d", status)
 	}
+
+	// Compaction below ForkPrefix must permanently clear ForkPrefix on disk so when
+	// the fork's own history later grows back past the old boundary, its own thinking
+	// signatures at messages[:oldForkPrefix] are preserved.
+	compactedBody, err := json.Marshal(map[string]any{
+		"model":    "claude-opus-5-5",
+		"messages": []map[string]any{{"role": "user", "content": "compacted summary"}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if status, _ := rig.send(t, "/v1/messages", "s1", "fork-edge-1", compactedBody, nil); status != http.StatusOK {
+		t.Fatalf("compacted fork turn status = %d", status)
+	}
+	<-rig.first
+	if bound, ok := Bound(rig.e.AgentsDir(), "fork-edge-1"); !ok || bound.ForkPrefix != 0 {
+		t.Fatalf("compaction below ForkPrefix must permanently zero ForkPrefix: ok=%v bound=%+v", ok, bound)
+	}
+	regrownBody, err := json.Marshal(map[string]any{
+		"model": "claude-opus-5-5",
+		"messages": []map[string]any{
+			{"role": "user", "content": "compacted summary"},
+			{"role": "assistant", "content": []map[string]any{
+				{"type": "thinking", "thinking": "post-compact fork thought", "signature": "post-compact-sig"},
+				{"type": "text", "text": "step 1"},
+			}},
+			{"role": "user", "content": "next step"},
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if status, _ := rig.send(t, "/v1/messages", "s1", "fork-edge-1", regrownBody, nil); status != http.StatusOK {
+		t.Fatalf("regrown post-compaction fork turn status = %d", status)
+	}
+	gotRegrown := <-rig.first
+	if !strings.Contains(string(gotRegrown.raw), "post-compact-sig") {
+		t.Fatalf("post-compaction regrown fork lost its own thinking signature: %s", gotRegrown.raw)
+	}
 }
