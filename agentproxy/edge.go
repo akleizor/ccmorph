@@ -62,6 +62,8 @@ type Edge struct {
 	ParentStarted string
 	// Log, when set, gets one line per request: method and path only.
 	Log io.Writer
+	// Now returns the current time for cooldown and loop-pin checks; defaults to time.Now when nil.
+	Now func() time.Time
 
 	testHook func(stage string) // a test seam: called between a take's steps
 	logMu    sync.Mutex
@@ -116,6 +118,13 @@ func NewEdge(e *Edge) *Edge {
 		e.ownTag = startTag("")
 	}
 	return e
+}
+
+func (e *Edge) now() time.Time {
+	if e.Now != nil {
+		return e.Now()
+	}
+	return time.Now()
 }
 
 func (e *Edge) bridge() string { return filepath.Dir(e.Inference) }
@@ -517,7 +526,7 @@ func (e *Edge) decide(r *http.Request, u *url.URL, d *decision) error {
 				return err
 			}
 		}
-		es.prior, _ = e.pins.get(es.pinKey, time.Now())
+		es.prior, _ = e.pins.get(es.pinKey, e.now())
 	}
 	pick, ok, err := resolveAgentPick(e.AgentsDir(), es.session, es.agent, true, func() ([]byte, error) { return e.plainBody(r, d, inferenceMax) })
 	if err != nil {
@@ -582,7 +591,7 @@ func (e *Edge) route(r *http.Request, d *decision, pick Pick, via string) error 
 	} else {
 		es.chain = []string{word}
 	}
-	now := time.Now()
+	now := e.now()
 	p, err := e.inferenceBody(r, d)
 	if err != nil {
 		return err
@@ -720,7 +729,7 @@ func (e *Edge) applyRoute(method string, d *decision, p *ordjson.Obj, asked stri
 		msgs := list(p, "messages")
 		forkCross := es.prior.forkCross
 		if es.prior.target == "" && es.agent != "" && len(msgs) > 1 {
-			parentPin, hasParent := e.pins.get(pinKey(es.session, ""), time.Now())
+			parentPin, hasParent := e.pins.get(pinKey(es.session, ""), e.now())
 			if hasParent {
 				forkCross = parentPin.mixedHistory || (parentPin.producer != pin.producer && !(es.account && parentPin.target == "account"))
 			} else if es.pick.Word != "" {
@@ -835,7 +844,7 @@ func (e *Edge) nextFallback(es *edgeState, failed, via string, tried map[string]
 
 // noteQuotaBackoff puts (profile, model) on quota cooldown after a 429.
 func (e *Edge) noteQuotaBackoff(profile, model, retryAfter string) {
-	now := time.Now()
+	now := e.now()
 	d := parseRetryAfter(retryAfter, now)
 	e.mu.Lock()
 	e.backoff[backoffKey{profile: profile, model: model}] = now.Add(d)

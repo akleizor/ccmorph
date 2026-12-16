@@ -68,3 +68,24 @@ def test_ci_gate_accepts_only_success_or_skip(monkeypatch, result, status):
         assert exc.code == status
     else:
         assert status is None
+
+
+def test_macos_test_jobs_require_build_core_macos_success():
+    text = CI.read_text().split("jobs:\n", 1)[1]
+    jobs, job = {}, None
+    for line in text.splitlines():
+        if m := re.match(r"  ([\w-]+):\s*$", line):
+            job = m.group(1)
+            jobs[job] = {"needs": "", "if": ""}
+        elif job and (m := re.match(r"    (needs|if):\s*(.+)$", line)):
+            jobs[job][m.group(1)] = m.group(2)
+    checked = [
+        name for name, cfg in jobs.items()
+        if name != "ci-gate" and "build-core-macos" in cfg["needs"]
+    ]
+    assert {"test-go-macos", "test-shell-macos", "test-python-macos", "install-check"} <= set(checked)
+    unguarded = [
+        name for name in checked
+        if "needs.build-core-macos.result == 'success'" not in jobs[name]["if"]
+    ]
+    assert not unguarded, f"jobs depending on build-core-macos must require its success: {unguarded}"

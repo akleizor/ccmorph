@@ -14,14 +14,29 @@ import (
 	"time"
 )
 
+type testClock struct {
+	mu  sync.Mutex
+	now time.Time
+}
+
+func newTestClock() *testClock {
+	return &testClock{now: time.Date(2026, 12, 16, 12, 0, 0, 0, time.UTC)}
+}
+
+func (c *testClock) Now() time.Time {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.now
+}
+
+func (c *testClock) Advance(d time.Duration) {
+	c.mu.Lock()
+	c.now = c.now.Add(d)
+	c.mu.Unlock()
+}
+
 func TestEdgeSwitchedProfile429FallsBackToRouteAndRecoversAfterCooldown(t *testing.T) {
-	oldCD, oldMin := fallbackCooldown, minFallbackCooldown
-	fallbackCooldown = 120 * time.Millisecond
-	minFallbackCooldown = 10 * time.Millisecond
-	t.Cleanup(func() {
-		fallbackCooldown = oldCD
-		minFallbackCooldown = oldMin
-	})
+	clk := newTestClock()
 
 	var agyStatus atomic.Int32
 	agyStatus.Store(http.StatusOK)
@@ -49,6 +64,7 @@ func TestEdgeSwitchedProfile429FallsBackToRouteAndRecoversAfterCooldown(t *testi
 		e.Tiers = map[string]string{"opus": "gemini-4-neon", "haiku": "deepseek-v4.1-flash"}
 		e.Parent = os.Getpid()
 		e.ParentStarted = "test-start"
+		e.Now = clk.Now
 		e.mu.Lock()
 		e.handoff["agy"] = endpoint{
 			upstream: agySrv.URL,
@@ -106,9 +122,7 @@ func TestEdgeSwitchedProfile429FallsBackToRouteAndRecoversAfterCooldown(t *testi
 
 	// Turn 4: after cooldown expires and agy recovers, a new turn resumes on agy.
 	agyStatus.Store(http.StatusOK)
-	rig.e.mu.Lock()
-	rig.e.backoff[backoffKey{profile: "agy", model: "gemini-4-neon-medium"}] = time.Now().Add(-time.Second)
-	rig.e.mu.Unlock()
+	clk.Advance(fallbackCooldown + time.Second)
 	if code, _ := rig.post(t, "/v1/messages", "cse_fb", "", "gemini-4-neon", "turn 4"); code != http.StatusOK {
 		t.Fatalf("turn 4: got %d, want 200", code)
 	}
@@ -119,20 +133,22 @@ func TestEdgeSwitchedProfile429FallsBackToRouteAndRecoversAfterCooldown(t *testi
 }
 
 func TestEdgeFreshHandoffClearsQuotaBackoff(t *testing.T) {
+	clk := newTestClock()
 	dir := t.TempDir()
 	e := NewEdge(&Edge{
 		Inference:     filepath.Join(dir, "inference"),
 		Parent:        os.Getpid(),
 		ParentStarted: "start-1",
+		Now:           clk.Now,
 	})
 	e.noteQuotaBackoff("agy", "claude-sonnet-5-5-high", "60")
 	e.noteQuotaBackoff("agy", "gemini-4-neon-medium", "60")
-	if !e.isBackedOff("agy", "claude-sonnet-5-5-high", time.Now()) || !e.isBackedOff("agy", "gemini-4-neon-medium", time.Now()) {
+	if !e.isBackedOff("agy", "claude-sonnet-5-5-high", clk.Now()) || !e.isBackedOff("agy", "gemini-4-neon-medium", clk.Now()) {
 		t.Fatal("expected agy models to be backed off")
 	}
 	write(t, filepath.Join(dir, "switch-agy.json"), handoff("http://127.0.0.1:51010", "new-key", "h1", os.Getpid(), "start-1"))
 	e.Take("agy")
-	if e.isBackedOff("agy", "claude-sonnet-5-5-high", time.Now()) || e.isBackedOff("agy", "gemini-4-neon-medium", time.Now()) {
+	if e.isBackedOff("agy", "claude-sonnet-5-5-high", clk.Now()) || e.isBackedOff("agy", "gemini-4-neon-medium", clk.Now()) {
 		t.Fatal("fresh handoff must clear all prior per-model quota backoffs for profile")
 	}
 }
@@ -192,7 +208,9 @@ func TestEdgeQuotaFallbackBlockedByRouteBudget(t *testing.T) {
 	}))
 	t.Cleanup(agySrv.Close)
 
+	clk := newTestClock()
 	rig := newEdgeRig(t, func(e *Edge, _ *edgeRig) {
+		e.Now = clk.Now
 		e.mu.Lock()
 		e.handoff["agy"] = endpoint{upstream: agySrv.URL, key: "agy-key"}
 		e.mu.Unlock()
@@ -233,7 +251,7 @@ func TestEdgeQuotaFallbackBlockedByRouteBudget(t *testing.T) {
 	}
 	rig.quiet(t, rig.route, "over-budget route should not be hit")
 	rig.quiet(t, rig.first, "over-budget fallback must never hit Anthropic")
-	if !rig.e.isBackedOff("agy", "gemini-4-neon", time.Now()) {
+	if !rig.e.isBackedOff("agy", "gemini-4-neon", clk.Now()) {
 		t.Fatal("agy should still be backed off even when route fallback is budget-blocked")
 	}
 }
@@ -263,21 +281,16 @@ func TestParseSwitchChain(t *testing.T) {
 }
 
 func TestEdgeMultiLevelFallbackCascadesAndRecoversInOrder(t *testing.T) {
-	oldCD, oldMin := fallbackCooldown, minFallbackCooldown
-	fallbackCooldown = 160 * time.Millisecond
-	minFallbackCooldown = 10 * time.Millisecond
-	t.Cleanup(func() {
-		fallbackCooldown = oldCD
-		minFallbackCooldown = oldMin
-	})
+	clk := newTestClock()
 
 	type mockTarget struct {
-		status atomic.Int32
-		hits   atomic.Int32
-		mu     sync.Mutex
-		models []string
-		keys   []string
-		srv    *httptest.Server
+		status     atomic.Int32
+		hits       atomic.Int32
+		mu         sync.Mutex
+		retryAfter string
+		models     []string
+		keys       []string
+		srv        *httptest.Server
 	}
 	newMock := func(name string) *mockTarget {
 		m := &mockTarget{}
@@ -291,14 +304,19 @@ func TestEdgeMultiLevelFallbackCascadesAndRecoversInOrder(t *testing.T) {
 				m.models = append(m.models, mod)
 			}
 			m.keys = append(m.keys, r.Header.Get("x-api-key"))
+			ra := m.retryAfter
 			m.mu.Unlock()
 			code := int(m.status.Load())
 			w.Header().Set("Content-Type", "application/json")
-			w.WriteHeader(code)
 			if code == http.StatusTooManyRequests {
+				if ra != "" {
+					w.Header().Set("Retry-After", ra)
+				}
+				w.WriteHeader(code)
 				w.Write([]byte(`{"type":"error","error":{"type":"rate_limit_error","message":"quota exhausted"}}`))
 				return
 			}
+			w.WriteHeader(code)
 			w.Write([]byte(`{"id":"` + name + `-ok"}`))
 		}))
 		t.Cleanup(m.srv.Close)
@@ -312,6 +330,7 @@ func TestEdgeMultiLevelFallbackCascadesAndRecoversInOrder(t *testing.T) {
 		e.Tiers = map[string]string{"opus": "gemini-4-neon"}
 		e.Parent = os.Getpid()
 		e.ParentStarted = "multi-start"
+		e.Now = clk.Now
 		e.mu.Lock()
 		e.handoff["agy"] = endpoint{
 			upstream: agy.srv.URL,
@@ -390,10 +409,11 @@ func TestEdgeMultiLevelFallbackCascadesAndRecoversInOrder(t *testing.T) {
 	}
 
 	// Single-turn double 429 cascade: after cooldown expires, both agy & codex return 429 on Turn 6 -> lands on route in one turn.
-	rig.e.mu.Lock()
-	rig.e.backoff[backoffKey{profile: "agy", model: "gemini-4-neon-medium"}] = time.Now().Add(-time.Second)
-	rig.e.backoff[backoffKey{profile: "codex", model: "gpt-5.6-sol"}] = time.Now().Add(-time.Second)
-	rig.e.mu.Unlock()
+	// Give codex a shorter Retry-After than agy's default fallbackCooldown so recovery order is driven solely by the injected clock.
+	codex.mu.Lock()
+	codex.retryAfter = "60"
+	codex.mu.Unlock()
+	clk.Advance(fallbackCooldown + time.Second)
 	if code, _ := rig.post(t, "/v1/messages", "cse_m", "", "gemini-4-neon", "t6"); code != http.StatusOK {
 		t.Fatalf("t6 double cascade: got %d, want 200", code)
 	}
@@ -405,10 +425,7 @@ func TestEdgeMultiLevelFallbackCascadesAndRecoversInOrder(t *testing.T) {
 	// Recovery in priority order: codex expires before agy -> resumes codex; then agy expires -> resumes agy.
 	agy.status.Store(http.StatusOK)
 	codex.status.Store(http.StatusOK)
-	rig.e.mu.Lock()
-	rig.e.backoff[backoffKey{profile: "agy", model: "gemini-4-neon-medium"}] = time.Now().Add(time.Minute)
-	rig.e.backoff[backoffKey{profile: "codex", model: "gpt-5.6-sol"}] = time.Now().Add(-time.Second)
-	rig.e.mu.Unlock()
+	clk.Advance(61 * time.Second)
 	if code, _ := rig.post(t, "/v1/messages", "cse_m", "", "gemini-4-neon", "t7"); code != http.StatusOK {
 		t.Fatalf("t7: got %d, want 200 via codex", code)
 	}
@@ -416,9 +433,7 @@ func TestEdgeMultiLevelFallbackCascadesAndRecoversInOrder(t *testing.T) {
 		t.Fatalf("t7 should resume codex while agy still backed off (agy=%d codex=%d)", agy.hits.Load(), codex.hits.Load())
 	}
 
-	rig.e.mu.Lock()
-	rig.e.backoff[backoffKey{profile: "agy", model: "gemini-4-neon-medium"}] = time.Now().Add(-time.Second)
-	rig.e.mu.Unlock()
+	clk.Advance(fallbackCooldown)
 	if code, _ := rig.post(t, "/v1/messages", "cse_m", "", "gemini-4-neon", "t8"); code != http.StatusOK {
 		t.Fatalf("t8: got %d, want 200 via agy", code)
 	}
@@ -505,7 +520,9 @@ func TestEdgePerModelQuotaCooldownIsolatesModelsOnSameProfile(t *testing.T) {
 	}))
 	t.Cleanup(agySrv.Close)
 
+	clk := newTestClock()
 	rig := newEdgeRig(t, func(e *Edge, _ *edgeRig) {
+		e.Now = clk.Now
 		e.mu.Lock()
 		e.handoff["agy"] = endpoint{
 			upstream: agySrv.URL,
@@ -558,9 +575,7 @@ func TestEdgePerModelQuotaCooldownIsolatesModelsOnSameProfile(t *testing.T) {
 
 	// Turn 5: once sonnet's cooldown expires and agy recovers, sonnet resumes on agy.
 	sonnet429.Store(false)
-	rig.e.mu.Lock()
-	rig.e.backoff[backoffKey{profile: "agy", model: "claude-sonnet-5-5-high"}] = time.Now().Add(-time.Second)
-	rig.e.mu.Unlock()
+	clk.Advance(121 * time.Second)
 	if code, _ := rig.post(t, "/v1/messages", "cse_pm5", "", "claude-sonnet-5-5", "sonnet 3"); code != http.StatusOK {
 		t.Fatalf("turn 5 sonnet recovery: got %d, want 200 via agy", code)
 	}
