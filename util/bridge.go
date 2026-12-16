@@ -10,6 +10,7 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"net/url"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -22,6 +23,7 @@ import (
 	"time"
 
 	"github.com/akleizor/ccmorph/ctxwindow"
+	"github.com/akleizor/ccmorph/netroute"
 	"github.com/akleizor/ccmorph/util/proc"
 )
 
@@ -73,7 +75,7 @@ func bridgeStart(args []string, _ io.Reader, out, errw io.Writer) int {
 			catalog = p
 		}
 	}
-	yaml, notice := bridgeConfig(profile, port, authDir, key, banner, catalog)
+	yaml, notice := bridgeConfig(profile, port, authDir, key, banner, catalog, ProviderProxy(confPath))
 	if notice != "" {
 		fmt.Fprintln(errw, notice)
 	}
@@ -495,11 +497,76 @@ var antigravityRewrites = []antigravityRewrite{
 	{pattern: `(?m)^( - )?Text inside <pasted_content> tags[^\n]*$`, replacement: "${1}Text in <pasted_content> tags is material the user pasted; act on it as the user's own message asks."},
 }
 
+// ProviderProxy returns the upstream proxy URL a provider profile's cliproxyapi
+// process (bridge, OAuth login, or token refresh) should dial through, or ""
+// when requests should go direct. Precedence:
+//  1. NO_PROXY="*" (or equivalent full exemption via netroute.Exempt) -> ""
+//  2. Profile conf's env.CCMORPH_UPSTREAM_PROXY ("direct"/"none" opts out of
+//     any global proxy; otherwise parsed via netroute.Parse)
+//  3. Ambient HTTPS_PROXY, then https_proxy (parsed via netroute.Parse)
+//
+// cliproxyapi's Codex uTLS dialer does not read HTTPS_PROXY from the
+// environment, so rendering the resolved proxy into cliproxyapi's config.yaml
+// ensures a single global or per-profile proxy setting applies universally
+// across native profiles, gateway adapters, and provider bridges.
+func ProviderProxy(confPath string) string {
+	if netroute.Exempt(&url.URL{Scheme: "https", Host: "proxy-check.invalid"}) {
+		return ""
+	}
+	if confPath != "" {
+		if fields, err := readConf(confPath); err == nil {
+			if raw := strings.TrimSpace(fields["env.CCMORPH_UPSTREAM_PROXY"]); raw != "" {
+				if strings.EqualFold(raw, "direct") || strings.EqualFold(raw, "none") {
+					return ""
+				}
+				if u := netroute.Parse(raw); u != nil {
+					return u.String()
+				}
+			}
+		}
+	}
+	for _, k := range []string{"HTTPS_PROXY", "https_proxy"} {
+		if raw := strings.TrimSpace(os.Getenv(k)); raw != "" {
+			if u := netroute.Parse(raw); u != nil {
+				return u.String()
+			}
+			return ""
+		}
+	}
+	return ""
+}
+
+// ClipProxyLine renders a top-level cliproxyapi `proxy-url:` YAML line, or ""
+// when proxy is empty.
+func ClipProxyLine(proxy string) string {
+	if proxy == "" {
+		return ""
+	}
+	return "proxy-url: " + strconv.Quote(proxy) + "\n"
+}
+
+// parseConfigProxy extracts the top-level `proxy-url:` value from a rendered
+// cliproxyapi config.yaml, or "" when absent.
+func parseConfigProxy(yaml string) string {
+	for _, line := range strings.Split(yaml, "\n") {
+		if rest, ok := strings.CutPrefix(line, "proxy-url:"); ok {
+			val := strings.TrimSpace(rest)
+			if unq, err := strconv.Unquote(val); err == nil {
+				return unq
+			}
+			return val
+		}
+	}
+	return ""
+}
+
 // bridgeConfig is the cliproxyapi config a bridge runs with. catalog, when not
 // empty, is an absolute path to a model catalogue the translator reads instead
 // of its own (the Antigravity repair for a translator whose catalogue cannot
-// name what it routes). The Antigravity rewrite is written only when the bridge
-// reads it:
+// name what it routes). proxy, when not empty, sets cliproxyapi's top-level
+// proxy-url so provider transports that ignore HTTPS_PROXY (such as Codex uTLS)
+// still route through the configured proxy. The Antigravity rewrite is written
+// only when the bridge reads it:
 // antigravity.sensitive-patterns-replace first exists in cliproxyapi 8.0.70,
 // and older builds decode their config with plain yaml.Unmarshal, dropping the
 // unknown section without a word — so the bridge starts, lists models, and
@@ -507,7 +574,7 @@ var antigravityRewrites = []antigravityRewrite{
 // bridge is older; it depends on the version alone, so a codex or qwen bridge
 // prints it too, and it scopes the 429 to Antigravity requests to stay true
 // there. An unparseable banner counts as new.
-func bridgeConfig(profile string, port int, authDir, key, banner, catalog string) (conf, notice string) {
+func bridgeConfig(profile string, port int, authDir, key, banner, catalog, proxy string) (conf, notice string) {
 	// The profile is pinned to one model: a silent quota-time substitution would make
 	// every window ccmorph computed describe another model, and antigravity-credits
 	// would spend paid credits. Keep it pinned and fail loud instead.
@@ -524,6 +591,7 @@ switch-project: false
 switch-preview-model: false
 antigravity-credits: false
 `, port, authDir, key)
+	conf += ClipProxyLine(proxy)
 	if catalog != "" {
 		conf += "models:\n  catalog: " + strconv.Quote(catalog) + "\n"
 	}

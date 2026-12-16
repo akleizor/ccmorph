@@ -13,6 +13,12 @@ import (
 	"github.com/akleizor/ccmorph/util"
 )
 
+func refreshConfig(dir string) string {
+	confPath := filepath.Join(filepath.Dir(filepath.Dir(dir)), filepath.Base(dir)+".conf")
+	return fmt.Sprintf("host: \"127.0.0.1\"\nport: 0\nauth-dir: %q\napi-keys:\n  - \"unused\"\n", dir) +
+		util.ClipProxyLine(util.ProviderProxy(confPath))
+}
+
 // refreshAuthDir runs cliproxyapi's one-shot refresh on a profile's auth dir:
 // every OAuth sign-in there that expires soon is refreshed and saved. cliproxyapi
 // owns each provider's OAuth client and the file; ccmorph only reads the token.
@@ -28,8 +34,7 @@ var refreshAuthDir = func(dir string) error {
 	}
 	defer os.RemoveAll(tmp)
 	conf := filepath.Join(tmp, "config.yaml")
-	yaml := fmt.Sprintf("host: \"127.0.0.1\"\nport: 0\nauth-dir: %q\napi-keys:\n  - \"unused\"\n", dir)
-	if err := os.WriteFile(conf, []byte(yaml), 0o600); err != nil {
+	if err := os.WriteFile(conf, []byte(refreshConfig(dir)), 0o600); err != nil {
 		return err
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 45*time.Second)
