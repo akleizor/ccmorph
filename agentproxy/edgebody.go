@@ -40,7 +40,7 @@ func mappedModel(model string, modelMap map[string]string) string {
 
 // pinnedModel is the model a pinned tier sends model to, "" when none does.
 func pinnedModel(model string, tiers map[string]string) string {
-	key := model
+	key := tierKey(model)
 	if m := claudeFamily.FindStringSubmatch(model); m != nil {
 		key = m[1]
 	}

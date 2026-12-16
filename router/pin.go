@@ -277,9 +277,12 @@ func routeAgentPin(w io.Writer, sessionID string, toolInput map[string]any, pin 
 			return
 		}
 		if !isFork {
-			if modelid.IsTier(pin.Model) {
-				if spec.FirstParty || spec.HasTier(pin.Model) {
-					allow(pin.Model, "")
+			// The pin carries its model as the caller wrote it (opus[1m], OPUS):
+			// the tier question is asked of the normalized word, and a kept
+			// alias is that word — what Claude Code resolves.
+			if tier := modelid.TierWord(pin.Model); modelid.IsTier(tier) {
+				if spec.FirstParty || spec.HasTier(tier) {
+					allow(tier, "")
 					return
 				}
 				denyBareTierGap(w, pin, false)
@@ -299,13 +302,19 @@ func routeAgentPin(w io.Writer, sessionID string, toolInput map[string]any, pin 
 	// hitting the proxy. Never do this for non-first-party profiles (which would
 	// leak a Claude ID to a non-Claude gateway/provider).
 	stageAndAllow := func(spec agentproxy.TargetSpec, leave func(id string) error, via, kind string) {
+		// The same normalization as the native path: IsTier, HasTier and the
+		// tier env key all answer the bare word, so a marked or uppercased pin
+		// can never slip past denyBareTierGap; the staged pick keeps the model
+		// as pinned, marker included, for the proxy to resolve.
+		tier := modelid.TierWord(pin.Model)
+		isTier := modelid.IsTier(tier)
 		hasTargetTier := spec.HasTier(pin.Model)
 		keepTierAlias := ""
-		if !isFork && modelid.IsTier(pin.Model) && spec.FirstParty &&
-			!hasTargetTier && os.Getenv(modelid.TierEnvKey(pin.Model)) == "" {
-			keepTierAlias = pin.Model
+		if !isFork && isTier && spec.FirstParty &&
+			!hasTargetTier && os.Getenv(modelid.TierEnvKey(tier)) == "" {
+			keepTierAlias = tier
 		}
-		if modelid.IsTier(pin.Model) && keepTierAlias == "" && !hasTargetTier {
+		if isTier && keepTierAlias == "" && !hasTargetTier {
 			denyBareTierGap(w, pin, spec.FirstParty)
 			return
 		}

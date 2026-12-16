@@ -13,14 +13,46 @@ type TargetSpec struct {
 	DefaultModel    string
 }
 
+// tierKey is how a tier lookup asks the tier question of model: the
+// modelid.TierWord of it when it is one (a pin can arrive uppercased or
+// window-marked: OPUS, opus[1m]), otherwise the literal ID. The maps are keyed
+// by TierWords, so only a word's spellings normalize; a case-sensitive
+// upstream ID (Qwen3.8-...) reaches them exactly as written (#539, GH-1540).
+func tierKey(model string) string {
+	if w := modelid.TierWord(model); modelid.IsTier(w) {
+		return w
+	}
+	return model
+}
+
 // Spec returns the local profile's model configuration (no edge model map).
 func (t Target) Spec() TargetSpec {
 	return TargetSpec{FirstParty: t.FirstParty(), Tiers: t.Tiers, DefaultModel: t.DefaultModel}
 }
 
-// HasTier reports an explicitly configured alias, not an inferred family match.
+// exactOverride is model_map's answer for a model as pinned, falling back to
+// the normalized tier word. model_map is a separate exact-ID override keyed as
+// its author wrote it (uppercase keys are valid), so the model as pinned is
+// asked first; only a miss on a tier word spelling (OPUS, opus[1m]) retries
+// the lowercased word. A literal ID keeps its case and is never rewritten
+// (GH-1540 review).
+func (s TargetSpec) exactOverride(model string) string {
+	if m := mappedModel(model, s.ModelMap); m != "" {
+		return m
+	}
+	if key := tierKey(model); key != model {
+		return mappedModel(key, s.ModelMap)
+	}
+	return ""
+}
+
+// HasTier reports an explicitly configured alias, not an inferred family
+// match. It asks model_map the same way explicitModel resolves so the hook's
+// configuration check and the edge's resolution never disagree (GH-1540
+// review).
 func (s TargetSpec) HasTier(tier string) bool {
-	return strings.TrimSpace(s.Tiers[tier]) != "" || strings.TrimSpace(s.ModelMap[tier]) != ""
+	return strings.TrimSpace(s.exactOverride(tier)) != "" ||
+		strings.TrimSpace(s.Tiers[tierKey(tier)]) != ""
 }
 
 // StagedModel supplies the cross-profile default when no tier might match.
@@ -37,7 +69,7 @@ func (s TargetSpec) StagedModel(model string, sameProfile bool) string {
 	return modelid.TrimWindowMarker(s.DefaultModel)
 }
 
-func (s TargetSpec) tier(tier string) string { return modelid.TrimWindowMarker(s.Tiers[tier]) }
+func (s TargetSpec) tier(tier string) string { return modelid.TrimWindowMarker(s.Tiers[tierKey(tier)]) }
 
 // explicitModel resolves an explicit model. Only automatic edge picks remap a
 // full Claude ID through its family. A strict pick is never resolved that way.
@@ -46,21 +78,28 @@ func (s TargetSpec) explicitModel(pick Pick, asked string, edge bool) string {
 	if model == "" {
 		return ""
 	}
+	// model_map is the separate exact-ID override, keyed as its author wrote
+	// it (uppercase keys are valid), so its entry for the model exactly as
+	// pinned wins before the tier question is asked of the normalized word
+	// (GH-1540 review; edgebody.go keeps the same precedence).
+	exact := s.exactOverride(model)
+	// A pin carries its model as the caller wrote it: the tier question is
+	// asked of the normalized word, while a literal ID keeps its case for the
+	// exact maps (an auto pick answers the same way through the maps below).
+	model = tierKey(model)
 	// Start with the literal ID. Only the edge understands exact map entries
 	// and automatic family remaps; a local pin accepts only a bare tier entry.
 	candidate := modelid.TrimWindowMarker(model)
 	if edge && !pick.Strict {
-		if mapped := mappedModel(model, s.ModelMap); mapped != "" {
-			candidate = mapped
+		if exact != "" {
+			candidate = exact
 		} else if own := pinnedModel(model, s.Tiers); own != "" {
 			candidate = own
 		}
 		model = candidate // the mapped result itself can be a tier alias
 	} else {
-		if edge {
-			if mapped := mappedModel(model, s.ModelMap); mapped != "" {
-				return mapped
-			}
+		if edge && exact != "" {
+			return exact
 		}
 		if modelid.IsTier(model) {
 			if own := s.tier(model); own != "" {
@@ -76,7 +115,7 @@ func (s TargetSpec) explicitModel(pick Pick, asked string, edge bool) string {
 
 func (s TargetSpec) resolveExplicit(pick Pick, asked string, edge bool) (string, error) {
 	model := s.explicitModel(pick, asked, edge)
-	if pick.Strict && modelid.IsTier(model) {
+	if pick.Strict && modelid.IsTier(modelid.TierWord(model)) {
 		return "", ErrNoConcreteModel(pick.Word, pick.Model, model)
 	}
 	return model, nil
@@ -112,8 +151,9 @@ func (s TargetSpec) AdapterModel(pick Pick) (string, error) {
 			}
 		}
 	}
-	if modelid.IsTier(m) {
-		if own := s.tier(m); own != "" {
+	if w := tierKey(m); modelid.IsTier(w) {
+		m = w
+		if own := s.tier(w); own != "" {
 			return own, nil
 		}
 		if pick.Strict {

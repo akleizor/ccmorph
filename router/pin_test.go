@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -366,6 +367,219 @@ func TestPreToolUseNonForkBareTierPinPreservesAliasForFirstPartyResolution(t *te
 	if upd["model"] != "sonnet" {
 		t.Fatalf("non-fork bare tier pin on unremapped first-party profile should keep model=sonnet for Claude Code to resolve, got %#v", upd)
 	}
+}
+
+// A tier pin may arrive window-marked or uppercased (`@ccmorph x/opus[1m]`,
+// `x/OPUS`). Every tier check in the hook — IsTier, HasTier, TierEnvKey and the
+// kept alias — must ask it the same normalized way a lowercase pin does, so the
+// alias stays the bare word, denyBareTierGap is never bypassed, and the staged
+// pick keeps the marker only for the proxy that resolves it (GH-1540).
+func TestPreToolUseWindowMarkedAndUppercaseTierPins(t *testing.T) {
+	pins := []string{"opus", "OPUS", "opus[1m]"}
+
+	t.Run("same-profile native first party", func(t *testing.T) {
+		hookEnv(t, false)
+		// The session remapped the tier env, so aliasFor cannot answer a bare word:
+		// only the tier branch may keep it native.
+		t.Setenv(modelid.TierEnvKey("opus"), "claude-opus-5-5")
+		for _, pin := range pins {
+			var out bytes.Buffer
+			PreToolUse(strings.NewReader(`{"session_id":"s1","tool_name":"Agent","tool_use_id":"tu1","tool_input":{"prompt":"@ccmorph here/`+pin+`\nReview","description":"review"}}`), &out)
+			hso := decodeHookOutput(t, out.String())
+			if hso["permissionDecision"] == "deny" {
+				t.Fatalf("@ccmorph here/%s must run natively like the lowercase pin: %#v", pin, hso)
+			}
+			upd, _ := hso["updatedInput"].(map[string]any)
+			if upd["model"] != "opus" {
+				t.Fatalf("@ccmorph here/%s must keep the resolved tier alias: %#v", pin, upd)
+			}
+		}
+	})
+
+	t.Run("first-party alias kept through the agent proxy", func(t *testing.T) {
+		hookEnv(t, false)
+		proxyDir := filepath.Join(t.TempDir(), "agents")
+		t.Setenv(agentproxy.DirEnv, proxyDir)
+		for i, pin := range pins {
+			var out bytes.Buffer
+			PreToolUse(strings.NewReader(`{"session_id":"s1","tool_name":"Agent","tool_use_id":"tu1","tool_input":{"prompt":"@ccmorph there/`+pin+`\nCheck"}}`), &out)
+			hso := decodeHookOutput(t, out.String())
+			if hso["permissionDecision"] == "deny" {
+				t.Fatalf("unremapped first-party bare tier must keep its alias, not deny: %#v", hso)
+			}
+			upd, _ := hso["updatedInput"].(map[string]any)
+			if upd["model"] != "opus" {
+				t.Fatalf("@ccmorph there/%s must keep model=opus for Claude Code to resolve: %#v", pin, upd)
+			}
+			p, _ := upd["prompt"].(string)
+			body, _ := json.Marshal(map[string]any{"model": "claude-opus-5-5", "messages": []any{
+				map[string]any{"role": "user", "content": p},
+			}})
+			// The staged pick carries the pin as given: the proxy resolves the
+			// marker, the hook does not eat it.
+			if got, ok := agentproxy.Claim(proxyDir, "s1", fmt.Sprintf("agent-%d", i), body, time.Now()); !ok || got != (agentproxy.Pick{Word: "there", Model: pin, Strict: true}) {
+				t.Fatalf("staged pick = %+v ok=%v, want there/%s strict", got, ok, pin)
+			}
+		}
+	})
+
+	t.Run("unconfigured gateway tier denies in the hook", func(t *testing.T) {
+		root := hookEnv(t, false)
+		if err := os.WriteFile(filepath.Join(root, "gw.conf"), []byte("type=apikey\nbase_url=https://gw.example\napi_key=k\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		t.Setenv(agentproxy.DirEnv, filepath.Join(t.TempDir(), "agents"))
+		for _, pin := range pins {
+			for _, fork := range []bool{false, true} {
+				st := `"subagent_type":"fork",`
+				if !fork {
+					st = ""
+				}
+				var out bytes.Buffer
+				PreToolUse(strings.NewReader(`{"session_id":"s1","tool_name":"Agent","tool_use_id":"tu1","tool_input":{`+st+`"prompt":"@ccmorph gw/`+pin+`\nWork"}}`), &out)
+				hso := decodeHookOutput(t, out.String())
+				if hso["permissionDecision"] != "deny" {
+					t.Fatalf("unconfigured gateway tier %s (fork=%v) must deny in the hook, never stage a literal: %#v", pin, fork, hso)
+				}
+				if reason, _ := hso["permissionDecisionReason"].(string); !strings.Contains(reason, "no model configured for tier") {
+					t.Fatalf("reason %q must name the missing tier", reason)
+				}
+			}
+		}
+	})
+
+	// The configured gateway is the case the deny table cannot show: the hook
+	// must ALLOW and stage, keep the pin as given in the pick, and leave the
+	// proxy a pick that resolves to the gateway's configured model.
+	t.Run("configured gateway stages the pin and the proxy resolves it", func(t *testing.T) {
+		root := hookEnv(t, false)
+		gwConf := "type=apikey\nbase_url=https://gw.example\napi_key=k\nenv." + modelid.TierEnvKey("opus") + "=gpt-6-astra\n"
+		if err := os.WriteFile(filepath.Join(root, "gw.conf"), []byte(gwConf), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		proxyDir := filepath.Join(t.TempDir(), "agents")
+		t.Setenv(agentproxy.DirEnv, proxyDir)
+		for i, pin := range pins {
+			var out bytes.Buffer
+			PreToolUse(strings.NewReader(`{"session_id":"s1","tool_name":"Agent","tool_use_id":"tu1","tool_input":{"prompt":"@ccmorph gw/`+pin+`\nWork"}}`), &out)
+			hso := decodeHookOutput(t, out.String())
+			if hso["permissionDecision"] == "deny" {
+				t.Fatalf("a gateway with tier opus configured must allow %s and stage it: %#v", pin, hso)
+			}
+			p, _ := hso["updatedInput"].(map[string]any)["prompt"].(string)
+			body, _ := json.Marshal(map[string]any{"model": "claude-opus-5-5", "messages": []any{
+				map[string]any{"role": "user", "content": p},
+			}})
+			got, ok := agentproxy.Claim(proxyDir, "s1", fmt.Sprintf("agent-%d", i), body, time.Now())
+			if !ok || got != (agentproxy.Pick{Word: "gw", Model: pin, Strict: true}) {
+				t.Fatalf("staged pick = %+v ok=%v, want gw/%s strict (the pin kept as given)", got, ok, pin)
+			}
+			// The pick exactly as the hook staged it resolves on the proxy side
+			// to the configured gateway model: alias kept, nothing literal leaks.
+			spec := agentproxy.TargetSpec{Tiers: map[string]string{"opus": "gpt-6-astra"}}
+			if m, err := spec.Resolve(got, "claude-opus-5-5", false); err != nil || m != "gpt-6-astra" {
+				t.Fatalf("hook-staged pick %v resolves to %q (%v), want gpt-6-astra", got, m, err)
+			}
+		}
+	})
+
+	// A first-party edge session: the pin keeps its alias through the edge for
+	// every spelling, and the staged account pick resolves to the asked model.
+	t.Run("first-party edge keeps the alias", func(t *testing.T) {
+		root := hookEnv(t, false)
+		edgeSession(t, root, "", map[string]int{"here": 47670})
+		for i, pin := range pins {
+			var out bytes.Buffer
+			PreToolUse(strings.NewReader(`{"session_id":"s1","tool_name":"Agent","tool_use_id":"tu1","tool_input":{"prompt":"@ccmorph here/`+pin+`\nWork"}}`), &out)
+			hso := decodeHookOutput(t, out.String())
+			if hso["permissionDecision"] == "deny" {
+				t.Fatalf("first-party edge pin %s must be allowed: %#v", pin, hso)
+			}
+			upd, _ := hso["updatedInput"].(map[string]any)
+			if upd["model"] != "opus" {
+				t.Fatalf("first-party edge pin %s must keep model=opus (the normalized alias): %#v", pin, upd)
+			}
+			p, _ := upd["prompt"].(string)
+			body, _ := json.Marshal(map[string]any{"model": "claude-opus-5-5", "messages": []any{
+				map[string]any{"role": "user", "content": p},
+			}})
+			got, ok := agentproxy.Claim(filepath.Join(rcBridge(), "agents"), "s1", fmt.Sprintf("edge-%d", i), body, time.Now())
+			if !ok || got != (agentproxy.Pick{Word: "account", Model: pin, Strict: true}) {
+				t.Fatalf("edge staged pick = %+v ok=%v, want account/%s strict (the pin kept as given)", got, ok, pin)
+			}
+			spec := agentproxy.TargetSpec{FirstParty: true}
+			if m, err := spec.Resolve(got, "claude-opus-5-5", false); err != nil || m != "claude-opus-5-5" {
+				t.Fatalf("edge-staged pick %v resolves to %q (%v), want the asked claude-opus-5-5", got, m, err)
+			}
+		}
+	})
+
+	// A route record whose model_map carries a lowercase alias key answers the
+	// uppercased and window-marked spellings too: the hook's HasTier check and
+	// the edge's resolution must agree, or the hook denies a pin the edge can
+	// serve (GH-1540 review).
+	t.Run("edge route model_map answers normalized tier spellings", func(t *testing.T) {
+		root := hookEnv(t, false)
+		if err := os.WriteFile(filepath.Join(root, "gwmap.conf"), []byte("type=apikey\nbase_url=https://gw.example\napi_key=k\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		edgeSession(t, root, "route", map[string]int{"gwmap": 47670})
+		rec := `{"pid":1,"port":47670,"tiers":{},"model_map":{"opus":"gpt-n"}}`
+		if err := os.WriteFile(filepath.Join(rcBridge(), "edges", "gwmap.json"), []byte(rec), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		for i, pin := range pins {
+			var out bytes.Buffer
+			PreToolUse(strings.NewReader(`{"session_id":"s1","tool_name":"Agent","tool_use_id":"tu1","tool_input":{"prompt":"@ccmorph gwmap/`+pin+`\nWork"}}`), &out)
+			hso := decodeHookOutput(t, out.String())
+			if hso["permissionDecision"] == "deny" {
+				t.Fatalf("edge route model_map[\"opus\"] must allow %s like the lowercase pin: %#v", pin, hso)
+			}
+			p, _ := hso["updatedInput"].(map[string]any)["prompt"].(string)
+			body, _ := json.Marshal(map[string]any{"model": "claude-opus-5-5", "messages": []any{
+				map[string]any{"role": "user", "content": p},
+			}})
+			if got, ok := agentproxy.Claim(filepath.Join(rcBridge(), "agents"), "s1", fmt.Sprintf("edge-%d", i), body, time.Now()); !ok || got != (agentproxy.Pick{Word: "route", Model: pin, Strict: true}) {
+				t.Fatalf("edge staged pick = %+v ok=%v, want route/%s strict", got, ok, pin)
+			}
+		}
+	})
+
+	t.Run("edge route", func(t *testing.T) {
+		root := hookEnv(t, false)
+		if err := os.WriteFile(filepath.Join(root, "gwno.conf"), []byte("type=apikey\nbase_url=https://gw.example\napi_key=k\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		edgeSession(t, root, "route", map[string]int{"gwno": 47670})
+		edge := func(pin string) map[string]any {
+			var out bytes.Buffer
+			PreToolUse(strings.NewReader(`{"session_id":"s1","tool_name":"Agent","tool_use_id":"tu1","tool_input":{"prompt":"@ccmorph gwno/`+pin+`\nWork"}}`), &out)
+			return decodeHookOutput(t, out.String())
+		}
+		for _, pin := range pins {
+			if hso := edge(pin); hso["permissionDecision"] != "deny" {
+				t.Fatalf("edge route with no published tier: %s must deny in the hook: %#v", pin, hso)
+			}
+		}
+		// The route publishes an opus tier: every spelling is allowed and stages
+		// its pick with the marker kept for the proxy.
+		if err := os.WriteFile(filepath.Join(rcBridge(), "edges", "gwno.json"), []byte(`{"pid":1,"port":47670,"tiers":{"opus":"gpt-6-astra"}}`), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		for i, pin := range pins {
+			hso := edge(pin)
+			if hso["permissionDecision"] == "deny" {
+				t.Fatalf("edge route with a published opus tier: %s must be allowed: %#v", pin, hso)
+			}
+			p, _ := hso["updatedInput"].(map[string]any)["prompt"].(string)
+			body, _ := json.Marshal(map[string]any{"model": "claude-opus-5-5", "messages": []any{
+				map[string]any{"role": "user", "content": p},
+			}})
+			if got, ok := agentproxy.Claim(filepath.Join(rcBridge(), "agents"), "s1", fmt.Sprintf("edge-%d", i), body, time.Now()); !ok || got != (agentproxy.Pick{Word: "route", Model: pin, Strict: true}) {
+				t.Fatalf("edge staged pick = %+v ok=%v, want route/%s strict", got, ok, pin)
+			}
+		}
+	})
 }
 
 func TestPreToolUseStrictPinEdgeCasesAndHardening(t *testing.T) {

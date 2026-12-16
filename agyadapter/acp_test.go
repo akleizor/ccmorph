@@ -4020,7 +4020,11 @@ func TestServeSelfRetiresWhenBridgeHandleSuperseded(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer holderFile.Close()
-	time.Sleep(50 * time.Millisecond) // let watcher observe ownTmp
+	// Let the watcher observe ownTmp. A loaded gate runs this package in five
+	// variants at once, where the 15ms tick or even Serve's first turn can be
+	// delayed past a 50ms window; the watcher must see its own state before the
+	// supersession write or seenOwn stays false and it never retires.
+	time.Sleep(time.Second)
 
 	// Overwrite stateFile with a newer bridge's TMPDIR while holderFile is still
 	// held: an idle held session must stay alive well past supersededIdleGrace!
