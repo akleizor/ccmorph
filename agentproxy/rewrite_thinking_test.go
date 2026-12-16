@@ -36,3 +36,43 @@ func TestRewriteBodyStripsForeignAgyThinkingForFirstPartyTarget(t *testing.T) {
 		t.Fatalf("rewritten body is not valid JSON: %v\n%s", err, out)
 	}
 }
+
+func TestRewriteBodyPreservesCarrierSignatureOnNonFirstPartyAndStripsBothOnFirstParty(t *testing.T) {
+	body := `{
+		"model": "model-alpha",
+		"thinking": {"type": "adaptive", "display": "updates"},
+		"messages": [
+			{"role": "user", "content": "hi"},
+			{"role": "assistant", "content": [
+				{"type": "thinking", "thinking": "placeholder", "signature": "agy-thought"},
+				{"type": "thinking", "thinking": "", "signature": "cliproxy-reasoning-details:opaque-sig"},
+				{"type": "text", "text": "calling tool"}
+			]},
+			{"role": "user", "content": "tool result"}
+		]
+	}`
+
+	gwURL, err := url.Parse("http://gateway.example.test")
+	if err != nil {
+		t.Fatal(err)
+	}
+	gwOut := string(rewriteBody([]byte(body), "model-alpha", Target{Base: gwURL}))
+	if strings.Contains(gwOut, "agy-thought") {
+		t.Fatalf("non-first-party target did not strip placeholder agy-thought:\n%s", gwOut)
+	}
+	if !strings.Contains(gwOut, "cliproxy-reasoning-details:opaque-sig") {
+		t.Fatalf("non-first-party target stripped translator carrier signature:\n%s", gwOut)
+	}
+	if !strings.Contains(gwOut, `"display":"summarized"`) {
+		t.Fatalf("non-first-party target did not rewrite display=updates to summarized:\n%s", gwOut)
+	}
+
+	fpURL, err := url.Parse("https://api.anthropic.com")
+	if err != nil {
+		t.Fatal(err)
+	}
+	fpOut := string(rewriteBody([]byte(body), "model-alpha", Target{Base: fpURL}))
+	if strings.Contains(fpOut, "agy-thought") || strings.Contains(fpOut, "cliproxy-reasoning-details:") {
+		t.Fatalf("first-party target must strip both placeholder and carrier signatures:\n%s", fpOut)
+	}
+}

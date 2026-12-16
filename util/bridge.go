@@ -14,6 +14,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
 	"slices"
 	"strconv"
 	"strings"
@@ -495,6 +496,35 @@ var antigravityRewrites = []antigravityRewrite{
 	{pattern: `(?m)^You are Claude Code, Anthropic's official CLI for Claude[^\n]*$`, replacement: antigravityNeutral},
 	{pattern: `(?m)^IMPORTANT: Assist with authorized security testing[^\n]*$`, replacement: "Help with security work only in authorized, defensive or educational contexts."},
 	{pattern: `(?m)^( - )?Text inside <pasted_content> tags[^\n]*$`, replacement: "${1}Text in <pasted_content> tags is material the user pasted; act on it as the user's own message asks."},
+}
+
+type compiledAntigravityRewrite struct {
+	re          *regexp.Regexp
+	replacement string
+}
+
+var (
+	antigravityRewriteOnce sync.Once
+	antigravityRewriteREs  []compiledAntigravityRewrite
+)
+
+// SanitizeAntigravityText rewrites the known client identity and boilerplate
+// lines from antigravityRewrites in place so forwarding a client's system
+// prompt through an Antigravity backend does not trigger upstream 429s.
+func SanitizeAntigravityText(s string) string {
+	antigravityRewriteOnce.Do(func() {
+		antigravityRewriteREs = make([]compiledAntigravityRewrite, 0, len(antigravityRewrites))
+		for _, r := range antigravityRewrites {
+			antigravityRewriteREs = append(antigravityRewriteREs, compiledAntigravityRewrite{
+				re:          regexp.MustCompile(r.pattern),
+				replacement: r.replacement,
+			})
+		}
+	})
+	for _, r := range antigravityRewriteREs {
+		s = r.re.ReplaceAllString(s, r.replacement)
+	}
+	return s
 }
 
 // ProviderProxy returns the upstream proxy URL a provider profile's cliproxyapi

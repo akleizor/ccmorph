@@ -668,7 +668,7 @@ func (l *launcher) runLaunch(p *launchPlan) (*relayNext, int) {
 			os.Stderr.WriteString("ccmorph: Gateway ready; starting Claude Code…\n")
 		}
 		if resume != "" {
-			l.carrySessionFor(resume, filepath.Join(l.profileDirs, name, "projects"), !isProvider)
+			l.carrySessionFor(resume, filepath.Join(l.profileDirs, name, "projects"), l.sanitizeForeignThinkingFor(name, isProvider))
 		}
 		setLayers := []string{}
 		for _, k := range l.tuning {
@@ -1115,10 +1115,17 @@ func (l *launcher) carrySession(id, dst string) bool {
 	return l.carrySessionFor(id, dst, true)
 }
 
+// sanitizeForeignThinkingFor reports whether resuming a transcript onto profile
+// name should strip synthetic "agy-thought" thinking signatures: true for every
+// target except provider=agy itself (including other type=provider profiles).
+func (l *launcher) sanitizeForeignThinkingFor(name string, isProvider bool) bool {
+	return !isProvider || util.ProviderOf(l.conf(name)) != "agy"
+}
+
 // carrySessionFor carries session <id> into dst. When sanitizeForeignThinking
-// is true (carrying onto a non-provider/Anthropic profile) and the transcript
+// is true (carrying onto any non-agy profile) and the transcript
 // contains foreign placeholder thinking signatures ("agy-thought"), it writes a
-// sanitized copy instead of symlinking so Anthropic does not reject the resumed
+// sanitized copy instead of symlinking so the target does not reject the resumed
 // conversation with HTTP 400. Clean transcripts keep a direct symlink.
 func (l *launcher) carrySessionFor(id, dst string, sanitizeForeignThinking bool) bool {
 	if !sessionID.MatchString(id) {

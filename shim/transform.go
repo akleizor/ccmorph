@@ -93,8 +93,23 @@ func (w *walker) object(i, depth int, noDrop bool, mode int, _ bool) int {
 
 func (w *walker) array(i, depth int, noDrop, filter bool) int {
 	es, end := Array(w.b, i)
-	for _, e := range es {
-		if filter && malformedThinking(w.b, e) {
+	dropTrailingFrom := len(es)
+	if filter {
+		trailStart := len(es)
+		for trailStart > 0 && emptyThinking(w.b, es[trailStart-1]) {
+			trailStart--
+		}
+		if trailStart < len(es) {
+			for _, e := range es[:trailStart] {
+				if isTextBlock(w.b, e) {
+					dropTrailingFrom = trailStart
+					break
+				}
+			}
+		}
+	}
+	for idx, e := range es {
+		if filter && (idx >= dropTrailingFrom || malformedThinking(w.b, e)) {
 			w.edits = append(w.edits, Edit{Start: e.Start, End: e.End, Remove: true})
 			continue
 		}
@@ -103,9 +118,23 @@ func (w *walker) array(i, depth int, noDrop, filter bool) int {
 	return end
 }
 
-// malformedThinking is a thinking block with no text and no signature. A signed
-// empty block is a valid omitted-display block the client replays unchanged.
-func malformedThinking(b []byte, sp Span) bool {
+// isTextBlock reports whether sp is a JSON object with "type": "text".
+func isTextBlock(b []byte, sp Span) bool {
+	if b[sp.Start] != '{' {
+		return false
+	}
+	ms, _ := Object(b, sp.Start)
+	t, ok := lastMember(ms, "type")
+	if !ok {
+		return false
+	}
+	typ, isStr := str(b, t)
+	return isStr && typ == "text"
+}
+
+// emptyThinking reports whether sp is a thinking block with no thinking text
+// (empty or absent), regardless of whether it carries a signature.
+func emptyThinking(b []byte, sp Span) bool {
 	if b[sp.Start] != '{' {
 		return false
 	}
@@ -120,12 +149,29 @@ func malformedThinking(b []byte, sp Span) bool {
 	if th, ok := lastMember(ms, "thinking"); ok && !falsy(b, th) {
 		return false
 	}
+	return true
+}
+
+// hasSignature reports whether sp is a JSON object carrying a non-empty string
+// "signature" field.
+func hasSignature(b []byte, sp Span) bool {
+	if b[sp.Start] != '{' {
+		return false
+	}
+	ms, _ := Object(b, sp.Start)
 	if sg, ok := lastMember(ms, "signature"); ok {
 		if s, isStr := str(b, sg); isStr && s != "" {
-			return false
+			return true
 		}
 	}
-	return true
+	return false
+}
+
+// malformedThinking is a thinking block with no text and no signature. A signed
+// empty block is a valid omitted-display block the client replays unchanged
+// unless it trails a text block with no following tool_use.
+func malformedThinking(b []byte, sp Span) bool {
+	return emptyThinking(b, sp) && !hasSignature(b, sp)
 }
 
 // falsy is Python truthiness for a JSON value.

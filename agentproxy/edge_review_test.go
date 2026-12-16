@@ -81,7 +81,7 @@ func TestACompressedSubagentTurnIsClaimedByItsPick(t *testing.T) {
 	if err := json.Unmarshal(gunzip(t, g.raw), &body); err != nil {
 		t.Fatal(err)
 	}
-	if body["model"] != "kimi-k3" || body["thinking"].(map[string]any)["display"] != "omitted" {
+	if body["model"] != "kimi-k3" || body["thinking"].(map[string]any)["display"] != "summarized" {
 		t.Fatalf("the compressed body was not rewritten: %v", body)
 	}
 }

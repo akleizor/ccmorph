@@ -167,23 +167,22 @@ type acpStreamSink struct {
 	notify chan struct{}
 
 	// Fields below are accessed exclusively by the turn's own goroutine.
-	thought           strings.Builder
-	resp              strings.Builder
-	pendingWarning    string
-	warningBodyChunks int
-	warningDone       bool
-	msgID             string
-	hasAnswerMsgID    bool
-	usedTokens        int
-	contextWindow     int
-	onThought         func(string)
-	onDelta           func(string)
-	isStopped         func() bool
-	onStop            func()
-	onPing            func()
-	stopOnce          sync.Once
-	stopCanceled      atomic.Bool
-	streamed          atomic.Bool
+	thought        strings.Builder
+	resp           strings.Builder
+	pendingWarning string
+	warningDone    bool
+	msgID          string
+	hasAnswerMsgID bool
+	usedTokens     int
+	contextWindow  int
+	onThought      func(string)
+	onDelta        func(string)
+	isStopped      func() bool
+	onStop         func()
+	onPing         func()
+	stopOnce       sync.Once
+	stopCanceled   atomic.Bool
+	streamed       atomic.Bool
 }
 
 func newACPStreamSink(onThought, onDelta func(string), isStopped func() bool, onStop, onPing func()) *acpStreamSink {
@@ -304,6 +303,7 @@ func (s *acpStreamSink) pushThought(msgID, text string) {
 const (
 	maxLeadingWarningWSBytes = 64
 	maxWarningBannerBytes    = 4096
+	maxWarningBannerLines    = 4
 )
 
 func (s *acpStreamSink) pushDelta(msgID, text string) {
@@ -326,13 +326,12 @@ func (s *acpStreamSink) pushDelta(msgID, text string) {
 			// Partial UTF-8 bytes of the 3-byte "⚠" marker across chunk boundaries.
 			return
 		case strings.HasPrefix(trimmed, "⚠"):
-			// Hold a single-line warning banner until prompt completion (or until a
-			// second non-blank prose line arrives, proving it is normal output).
-			if _, ok := acpWarningBanner(s.pendingWarning); ok {
-				s.warningBodyChunks++
-			}
+			// Hold leading "⚠"-prefixed output up to maxWarningBannerLines lines
+			// and maxWarningBannerBytes so multi-line / multi-chunk upstream error
+			// banners are classified before streaming anything to the client.
 			if len(s.pendingWarning) <= maxWarningBannerBytes {
-				if nl := strings.IndexByte(trimmed, '\n'); nl < 0 || strings.TrimSpace(trimmed[nl+1:]) == "" {
+				body := strings.TrimRight(trimmed, " \t\r\n")
+				if strings.Count(body, "\n") < maxWarningBannerLines {
 					return
 				}
 			}
@@ -590,6 +589,21 @@ func syncStrictAuthSymlinks() (bool, error) {
 		anyChanged = anyChanged || changed
 	}
 	return anyChanged, nil
+}
+
+// syncExistingStrictAuthSymlinks mirrors refreshed OAuth files from an already
+// initialized isolated --gemini-dir back to ~/.gemini on a best-effort basis,
+// without creating the isolated directory if it does not exist yet.
+func syncExistingStrictAuthSymlinks() {
+	home := paths.Home()
+	if home == "" {
+		return
+	}
+	geminiDir := filepath.Join(home, ".gemini", acpIsolatedGeminiDirName)
+	if _, err := os.Stat(geminiDir); err != nil {
+		return
+	}
+	_, _ = syncStrictAuthSymlinks()
 }
 
 // prepareStrictACPDir prepares an isolated --gemini-dir under
@@ -1435,8 +1449,9 @@ func higherEffort(effort string) string {
 }
 
 // pickAdvertisedEffort chooses the closest supported thought_level from
-// advertised (downward first, then upward). For "none", returns ("", true) to
-// skip thought_level when "none" is not advertised.
+// advertised (downward first, then upward). For "none", falls back to the
+// lowest advertised tier so a continued session steps down instead of staying
+// stuck at a previous high tier.
 func pickAdvertisedEffort(effort string, advertised []string) (string, bool) {
 	if len(advertised) == 0 {
 		return effort, false
@@ -1449,6 +1464,11 @@ func pickAdvertisedEffort(effort string, advertised []string) (string, bool) {
 		return effort, true
 	}
 	if effort == "none" {
+		for _, lvl := range profile.Efforts {
+			if avail[lvl] {
+				return lvl, true
+			}
+		}
 		return "", true
 	}
 	for cur := lowerEffort(effort); cur != ""; cur = lowerEffort(cur) {
@@ -1490,8 +1510,12 @@ func (c *acpClient) setEffort(ctx context.Context, sessionID, model, effort stri
 		}
 	}
 	// Build ordered fallback candidates: requested -> lower tiers -> higher tiers.
+	// For "none", step up from the lowest effort tier if "none" itself is rejected
+	// so continued sessions still step down from a prior higher effort tier.
 	candidates := []string{cur}
-	if cur != "none" {
+	if cur == "none" {
+		candidates = append(candidates, profile.Efforts...)
+	} else {
 		for next := lowerEffort(cur); next != ""; next = lowerEffort(next) {
 			candidates = append(candidates, next)
 		}
@@ -1520,16 +1544,16 @@ func (c *acpClient) setEffort(ctx context.Context, sessionID, model, effort stri
 			return err
 		}
 		lastErr = err
-		if effort == "none" {
-			// Models that do not accept thought_level="none" treat disabled
-			// thinking as non-fatal (skip thought_level instead of HTTP 400).
-			if model != "" {
-				c.mu.Lock()
-				c.effortClamp[cacheKey] = ""
-				c.mu.Unlock()
-			}
-			return nil
+	}
+	if effort == "none" {
+		// Models that reject "none" and every fallback tier treat disabled
+		// thinking as non-fatal (skip thought_level instead of HTTP 400).
+		if model != "" {
+			c.mu.Lock()
+			c.effortClamp[cacheKey] = ""
+			c.mu.Unlock()
 		}
+		return nil
 	}
 	return lastErr
 }
@@ -2049,19 +2073,28 @@ func normalizeACPUsage(u acpUsage, usedTokens int) (inputTokens, outputTokens, c
 		}
 	}
 
-	if usedTokens > 0 && usedTokens >= outputTokens {
-		usedIn := usedTokens - outputTokens
-		if rawIn == 0 {
-			inputTokens = max(0, usedIn-cached)
+	if usedTokens > 0 {
+		if rawIn == 0 && usedTokens >= outputTokens {
+			inputTokens = max(0, usedTokens-outputTokens-cached)
 			return
 		}
-		if cached > 0 && rawIn+cached == usedIn {
-			inputTokens = rawIn
-			return
-		}
-		if cached > 0 && rawIn == usedIn {
-			inputTokens = max(0, usedIn-cached)
-			return
+		// Match usedTokens against total (input+output) first, then input-only
+		// (some ACP implementations exclude outputTokens from usage_update.used),
+		// to disambiguate whether rawIn already excludes cached or includes it.
+		if cached > 0 && rawIn > 0 {
+			for _, usedIn := range []int{usedTokens - outputTokens, usedTokens} {
+				if usedIn < 0 {
+					continue
+				}
+				if rawIn+cached == usedIn {
+					inputTokens = rawIn
+					return
+				}
+				if rawIn == usedIn {
+					inputTokens = max(0, rawIn-cached)
+					return
+				}
+			}
 		}
 	}
 	if cached > 0 && rawIn >= cached {
@@ -2187,12 +2220,8 @@ func (c *acpClient) runTurn(
 	}
 	if sink.pendingWarning != "" {
 		if msg, ok := acpWarningBanner(sink.pendingWarning); ok && pr.Usage.OutputTokens == 0 && pr.Usage.ThoughtTokens == 0 {
-			werr := &acpWarningError{msg: msg}
-			status, _ := classifyAgyError(werr)
-			if sink.warningBodyChunks <= 1 || status != 502 || strings.Contains(strings.ToLower(msg), "agent executor error") {
-				c.closeSession(context.Background(), sid)
-				return acpTurnOutcome{}, werr
-			}
+			c.closeSession(context.Background(), sid)
+			return acpTurnOutcome{}, &acpWarningError{msg: msg}
 		}
 		sink.flushPendingWarning()
 	}

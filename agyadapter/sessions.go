@@ -5,6 +5,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"maps"
+	"os"
 	"slices"
 	"sync"
 	"sync/atomic"
@@ -456,18 +457,22 @@ func (l *sessionLease) Evict() {
 	l.store.releaseAndDelete(l.session.sessionID)
 }
 
+var deletedTombstoneTTL = 24 * time.Hour
+
 // acpSessionStore is the single owner of recent ACP session metadata in memory
 // and mirrors snapshots to an advisory-locked, merge-on-write atomic JSON file
 // off the hot mutex so concurrent or upgrading bridges never clobber sessions.
 type acpSessionStore struct {
-	mu      sync.Mutex
-	saveMu  sync.Mutex
-	path    string
-	loaded  bool
-	saveSeq uint64
-	entries []*acpSession
-	inUse   map[string]bool
-	deleted map[string]int64
+	mu            sync.Mutex
+	saveMu        sync.Mutex
+	path          string
+	loaded        bool
+	loadedModTime time.Time
+	loadedSize    int64
+	saveSeq       uint64
+	entries       []*acpSession
+	inUse         map[string]bool
+	deleted       map[string]int64
 }
 
 func (st *acpSessionStore) releaseInUse(sessionID string) {
@@ -525,18 +530,38 @@ func (st *acpSessionStore) setPath(path string) {
 	if st.path != path {
 		st.path = path
 		st.loaded = false
+		st.loadedModTime = time.Time{}
+		st.loadedSize = 0
 	}
 	st.mu.Unlock()
 }
 
+func (st *acpSessionStore) pruneDeletedLocked(diskIDs map[string]bool, nowUnix int64) {
+	if len(st.deleted) == 0 {
+		return
+	}
+	cutoff := nowUnix - int64(deletedTombstoneTTL/time.Second)
+	for id, delAt := range st.deleted {
+		if delAt <= cutoff && !diskIDs[id] {
+			delete(st.deleted, id)
+		}
+	}
+}
+
 func (st *acpSessionStore) loadLocked() {
-	if st.loaded {
+	if st.path == "" {
+		st.loaded = true
+		return
+	}
+	fi, statErr := os.Stat(st.path)
+	if statErr != nil {
+		st.loaded = true
+		return
+	}
+	if st.loaded && fi.ModTime().Equal(st.loadedModTime) && fi.Size() == st.loadedSize {
 		return
 	}
 	st.loaded = true
-	if st.path == "" {
-		return
-	}
 	raw, err := paths.ReadRegularFile(st.path)
 	if err != nil {
 		return
@@ -545,22 +570,52 @@ func (st *acpSessionStore) loadLocked() {
 	if json.Unmarshal(raw, &recs) != nil {
 		return
 	}
-	seen := make(map[string]bool, len(st.entries))
-	for _, e := range st.entries {
-		seen[e.sessionID] = true
+	st.loadedModTime = fi.ModTime()
+	st.loadedSize = fi.Size()
+	byID := make(map[string]int, len(st.entries))
+	for i, e := range st.entries {
+		byID[e.sessionID] = i
 	}
+	diskIDs := make(map[string]bool, len(recs))
+	merged := false
 	for _, r := range recs {
-		if seen[r.SessionID] {
+		if r.SessionID == "" {
 			continue
 		}
-		if s, ok := decodeSessionRecord(r); ok {
-			st.entries = append(st.entries, s)
-			seen[s.sessionID] = true
+		diskIDs[r.SessionID] = true
+		if delAt, wasDel := st.deleted[r.SessionID]; wasDel && r.UpdatedAt <= delAt {
+			continue
 		}
+		s, ok := decodeSessionRecord(r)
+		if !ok {
+			continue
+		}
+		if idx, exists := byID[s.sessionID]; exists {
+			if st.inUse[s.sessionID] {
+				continue
+			}
+			cur := st.entries[idx]
+			if s.updatedAt > cur.updatedAt || (s.updatedAt == cur.updatedAt && len(s.msgHashes) > len(cur.msgHashes)) {
+				st.entries[idx] = s
+				delete(st.deleted, s.sessionID)
+				merged = true
+			}
+			continue
+		}
+		st.entries = append(st.entries, s)
+		byID[s.sessionID] = len(st.entries) - 1
+		delete(st.deleted, s.sessionID)
+		merged = true
+	}
+	if merged {
+		slices.SortStableFunc(st.entries, func(a, b *acpSession) int {
+			return cmp.Compare(b.updatedAt, a.updatedAt)
+		})
 	}
 	if len(st.entries) > acpMaxStoredSessions {
 		st.entries = st.entries[:acpMaxStoredSessions]
 	}
+	st.pruneDeletedLocked(diskIDs, time.Now().Unix())
 }
 
 func (st *acpSessionStore) snapshotLocked() (string, uint64, []*acpSession, map[string]int64) {
@@ -647,13 +702,26 @@ func (st *acpSessionStore) writeSnapshot(path string, seq uint64, snap []*acpSes
 	if err != nil {
 		return
 	}
-	_ = paths.AtomicWrite(paths.WriteIn{
+	if err := paths.AtomicWrite(paths.WriteIn{
 		Path:  path,
 		Temp:  ".agy-sessions-*.tmp",
 		Data:  data,
 		Mode:  0o600,
 		Mkdir: 0o700,
-	})
+	}); err == nil {
+		fi, statErr := os.Stat(path)
+		diskIDs := make(map[string]bool, len(recs))
+		for _, r := range recs {
+			diskIDs[r.SessionID] = true
+		}
+		st.mu.Lock()
+		if st.path == path && seq == st.saveSeq && statErr == nil {
+			st.loadedModTime = fi.ModTime()
+			st.loadedSize = fi.Size()
+		}
+		st.pruneDeletedLocked(diskIDs, time.Now().Unix())
+		st.mu.Unlock()
+	}
 }
 
 func (st *acpSessionStore) upsert(s *acpSession) []string {
@@ -707,7 +775,11 @@ func (st *acpSessionStore) deleteEntry(sessionID string, release bool) {
 	if st.deleted == nil {
 		st.deleted = make(map[string]int64)
 	}
-	st.deleted[sessionID] = time.Now().Unix()
+	nowUnix := time.Now().Unix()
+	st.deleted[sessionID] = nowUnix
+	if st.path == "" {
+		st.pruneDeletedLocked(nil, nowUnix)
+	}
 	var (
 		path    string
 		seq     uint64
@@ -759,7 +831,7 @@ func (st *acpSessionStore) preferredToolTag(q sessionMatchQuery) string {
 		bestRank   int
 	)
 	for _, e := range st.entries {
-		if e.cfg.toolTag == "" {
+		if e.cfg.toolTag == "" || st.inUse[e.sessionID] {
 			continue
 		}
 		if _, ok := e.matchesContinuation(q); ok {
@@ -853,6 +925,9 @@ func (st *acpSessionStore) claimForkLocked(q sessionMatchQuery, isLoaded func(st
 		forkLoaded bool
 	)
 	for _, e := range st.entries {
+		if st.inUse[e.sessionID] {
+			continue
+		}
 		p, msgID, added, ok := e.matchesFork(q)
 		if !ok {
 			continue

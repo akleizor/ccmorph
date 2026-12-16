@@ -142,7 +142,7 @@ func TestPickedAgentGoesToItsProfile(t *testing.T) {
 	if got.auth != "Bearer gw-key-ds" || got.key != "gw-key-ds" || strings.Contains(got.beta, "oauth-") {
 		t.Fatalf("credential: %+v", got)
 	}
-	if got.body["model"] != "deepseek-v5" || got.body["thinking"].(map[string]any)["display"] != "omitted" {
+	if got.body["model"] != "deepseek-v5" || got.body["thinking"].(map[string]any)["display"] != "summarized" {
 		t.Fatalf("body: %v", got.body)
 	}
 	if tools := got.body["tools"].([]any); len(tools) != 1 || tools[0].(map[string]any)["name"] != "Read" {

@@ -98,8 +98,8 @@ so a restart, reboot or Ctrl-C reattaches the same row in the app and its sessio
 instead of registering a new one. `ccmorph-rc` marks the folder trusted before
 launching, so nothing waits on a first-run prompt.
 
-Thinking: shown collapsed as "omitted" (a gateway rejects the live-thinking mode, and
-its summarized mode costs ~2.5s per Opus turn on the measured gateway).
+Thinking: rewritten from "updates" to "summarized" for non-first-party routes so
+thinking remains visible on adapters and gateways that reject live-update mode.
 
 Billing header: a claude.ai login makes Claude Code write per-request fields
 (`cch`, `cc_prev_req`, `cc_prompt_id`, `cc_turn_origin`, `cc_prompt_index`,

@@ -288,6 +288,13 @@ func TestAgyGroupModelsMatchesOnlyEffortSuffixedIds(t *testing.T) {
 	if err != nil || !slices.Equal(gotBare, []string{"model-alpha", "model-alpha-high", "model-alpha-low"}) {
 		t.Fatalf("deduped bare+suffixed = %v err=%v", gotBare, err)
 	}
+	// Standalone model whose own ID ends in "-max" without a "(Max)" label or
+	// sibling effort variants must not synthesize a bogus bare base ID.
+	withStandaloneMax := util.ParseAgyModels([]byte("model-zeta-max\tModel Zeta Max\n"))
+	gotMax, err := agyGroupModels(agyGroup{Name: "Zeta", Description: "Models within this group: Model Zeta Max"}, withStandaloneMax)
+	if err != nil || !slices.Equal(gotMax, []string{"model-zeta-max"}) {
+		t.Fatalf("standalone -max models = %v err=%v, want [model-zeta-max]", gotMax, err)
+	}
 	if _, err := agyGroupModels(agyGroup{Name: "Ghost", Description: "Models within this group: Nothing Here"}, models); !errors.Is(err, errPoolMatchesNone) {
 		t.Fatalf("an unmatched pool must not resolve: %v", err)
 	}

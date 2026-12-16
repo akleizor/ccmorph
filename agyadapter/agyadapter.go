@@ -24,7 +24,11 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"net/http"
+	"os/exec"
+	"path/filepath"
+	"regexp"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -33,6 +37,7 @@ import (
 
 	"github.com/akleizor/ccmorph/util"
 	"github.com/akleizor/ccmorph/util/modelid"
+	"github.com/akleizor/ccmorph/util/paths"
 	"github.com/akleizor/ccmorph/util/proc"
 )
 
@@ -81,11 +86,16 @@ type Server struct {
 	BinaryID           string
 	AppendClientSystem bool
 
-	mu             sync.Mutex
-	cachedModels   []Model
-	modelsAt       time.Time
-	modelsInflight chan struct{}
-	modelWindows   map[string]int
+	mu                 sync.Mutex
+	cachedModels       []Model
+	knownModels        map[string]bool
+	effortVariants     map[string]string // effort-suffixed model ID -> bare base ID
+	modelsAt           time.Time
+	modelsInflight     chan struct{}
+	modelWindows       map[string]int
+	modelWindowsLoaded bool
+	modelWindowsPath   string
+	modelWindowsSaveMu sync.Mutex
 
 	pool acpPool
 
@@ -136,22 +146,121 @@ func (s *Server) Close() {
 	s.pool.closeAll()
 }
 
+func (s *Server) modelWindowsCachePath() string {
+	if s.SessionStorePath == "" {
+		return ""
+	}
+	return filepath.Join(filepath.Dir(s.SessionStorePath), ".agy-model-windows.json")
+}
+
+func (s *Server) loadModelWindowsLocked() {
+	path := s.modelWindowsCachePath()
+	if path == "" || (s.modelWindowsLoaded && s.modelWindowsPath == path) {
+		return
+	}
+	s.modelWindowsLoaded = true
+	s.modelWindowsPath = path
+	raw, err := paths.ReadRegularFile(path)
+	if err != nil {
+		return
+	}
+	var disk map[string]int
+	if err := json.Unmarshal(raw, &disk); err != nil || len(disk) == 0 {
+		return
+	}
+	if s.modelWindows == nil {
+		s.modelWindows = make(map[string]int, len(disk))
+	}
+	for k, v := range disk {
+		if k != "" && v > 0 && s.modelWindows[k] == 0 {
+			s.modelWindows[k] = v
+		}
+	}
+}
+
+func (s *Server) saveModelWindows(path string, snap map[string]int) {
+	if path == "" || len(snap) == 0 {
+		return
+	}
+	s.modelWindowsSaveMu.Lock()
+	defer s.modelWindowsSaveMu.Unlock()
+	merged := make(map[string]int, len(snap))
+	if raw, err := paths.ReadRegularFile(path); err == nil {
+		var disk map[string]int
+		if json.Unmarshal(raw, &disk) == nil {
+			for k, v := range disk {
+				if k != "" && v > 0 {
+					merged[k] = v
+				}
+			}
+		}
+	}
+	for k, v := range snap {
+		if k != "" && v > 0 {
+			merged[k] = v
+		}
+	}
+	data, err := json.Marshal(merged)
+	if err != nil {
+		return
+	}
+	_ = paths.AtomicWrite(paths.WriteIn{
+		Path:  path,
+		Temp:  ".agy-model-windows-*.tmp",
+		Data:  data,
+		Mode:  0o600,
+		Mkdir: 0o700,
+	})
+}
+
+func (s *Server) effortVariantBaseLocked(model string) (string, bool) {
+	if len(s.knownModels) > 0 {
+		base, ok := s.effortVariants[model]
+		return base, ok
+	}
+	return util.StripAgyEffortSuffix(model)
+}
+
+func (s *Server) isFixedEffortModel(model string) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	_, ok := s.effortVariantBaseLocked(model)
+	return ok
+}
+
 func (s *Server) recordContextWindow(model string, size int) {
 	if size <= 0 || model == "" {
 		return
 	}
 	s.mu.Lock()
+	s.loadModelWindowsLocked()
 	if s.modelWindows == nil {
 		s.modelWindows = make(map[string]int)
 	}
+	changed := s.modelWindows[model] != size
 	s.modelWindows[model] = size
-	if base, ok := util.StripAgyEffortSuffix(model); ok && s.modelWindows[base] == 0 {
+	if base, ok := s.effortVariantBaseLocked(model); ok && s.modelWindows[base] == 0 {
 		s.modelWindows[base] = size
+		changed = true
+	}
+	var (
+		path string
+		snap map[string]int
+	)
+	if changed {
+		path = s.modelWindowsCachePath()
+		if path != "" {
+			snap = maps.Clone(s.modelWindows)
+		}
 	}
 	s.mu.Unlock()
+	if path != "" {
+		s.saveModelWindows(path, snap)
+	}
 }
 
 func (s *Server) applyContextWindowsLocked(rows []Model) []Model {
+	s.loadModelWindowsLocked()
 	out := make([]Model, len(rows))
 	copy(out, rows)
 	if len(s.modelWindows) == 0 {
@@ -160,7 +269,7 @@ func (s *Server) applyContextWindowsLocked(rows []Model) []Model {
 	for i := range out {
 		if w := s.modelWindows[out[i].ID]; w > 0 {
 			out[i].ContextWindow = w
-		} else if base, ok := util.StripAgyEffortSuffix(out[i].ID); ok {
+		} else if base, ok := s.effortVariantBaseLocked(out[i].ID); ok {
 			if w := s.modelWindows[base]; w > 0 {
 				out[i].ContextWindow = w
 			}
@@ -244,25 +353,36 @@ func (s *Server) loadModels(ctx context.Context) ([]Model, error) {
 		s.modelsInflight = done
 		s.mu.Unlock()
 
+		syncExistingStrictAuthSymlinks()
 		list, err := util.AgyModels(ctx, s.Agy)
-		var rows []Model
+		var (
+			rows           []Model
+			knownModels    map[string]bool
+			effortVariants map[string]string
+		)
 		if err == nil {
 			rows = make([]Model, 0, len(list))
-			seen := make(map[string]bool, len(list))
+			knownModels = make(map[string]bool, len(list))
+			effortVariants = make(map[string]string)
+			counts := util.AgyEffortBaseCounts(list)
 			for _, m := range list {
-				seen[m.ID] = true
+				knownModels[m.ID] = true
 				rows = append(rows, newAgyModelRow(m.ID, m.Name))
 			}
-			// Also expose each effort-suffixed family's bare base id (e.g.
-			// "gemini-4-neon") so users can pick a bare model and control effort
-			// directly from Claude Code's /effort UI instead of baking a tier
-			// into the model id.
+			// Also expose each effort-suffixed family's bare base id when the
+			// display name carries a matching "(<Level>)" label or multiple
+			// effort variants share that base id, so standalone "-max" models
+			// are never split into bogus bare ids.
 			for _, m := range list {
-				base, ok := util.StripAgyEffortSuffix(m.ID)
-				if !ok || seen[base] {
+				base, ok := util.AgyEffortVariantBase(m, counts)
+				if !ok {
 					continue
 				}
-				seen[base] = true
+				effortVariants[m.ID] = base
+				if knownModels[base] {
+					continue
+				}
+				knownModels[base] = true
 				rows = append(rows, newAgyModelRow(base, util.StripAgyEffortLabel(m.Name)))
 			}
 		}
@@ -271,6 +391,8 @@ func (s *Server) loadModels(ctx context.Context) ([]Model, error) {
 		s.mu.Lock()
 		if err == nil {
 			s.cachedModels = rows
+			s.knownModels = knownModels
+			s.effortVariants = effortVariants
 			s.modelsAt = time.Now()
 			out = s.applyContextWindowsLocked(rows)
 		}
@@ -403,10 +525,18 @@ func newAgyModelRow(id, name string) Model {
 }
 
 func resolveEffort(model string, req messagesRequest) string {
-	// Effort-suffixed agy model ids (e.g. gemini-4-hydrogen-xhigh) already fix
-	// the tier; agy rejects combining them with a conflicting --effort flag.
-	if _, ok := util.StripAgyEffortSuffix(model); ok {
+	_, fixed := util.StripAgyEffortSuffix(model)
+	return resolveEffortWithFixed(req, fixed)
+}
+
+func resolveEffortWithFixed(req messagesRequest, fixedEffortModel bool) string {
+	// Effort-suffixed agy model ids already fix the tier; agy rejects combining
+	// them with a conflicting --effort / thought_level setting.
+	if fixedEffortModel {
 		return ""
+	}
+	if req.Thinking != nil && req.Thinking.Type == "disabled" {
+		return "none"
 	}
 	if req.OutputConfig != nil {
 		if e := strings.ToLower(strings.TrimSpace(req.OutputConfig.Effort)); util.IsAgyEffort(e) {
@@ -414,9 +544,6 @@ func resolveEffort(model string, req messagesRequest) string {
 		}
 	}
 	if req.Thinking != nil {
-		if req.Thinking.Type == "disabled" {
-			return "none"
-		}
 		if b := req.Thinking.BudgetTokens; b > 0 {
 			switch {
 			case b <= 4096:
@@ -488,20 +615,20 @@ func (pt preparedTurn) sessionConfig() sessionConfig {
 }
 
 func (s *Server) buildMessagesPrompt(req messagesRequest) (preparedTurn, error) {
-	tools, allowed, err := activeTools(req.Tools, req.ToolChoice)
+	tools, allowed, effectiveChoice, err := resolveActiveTools(req.Tools, req.ToolChoice)
 	if err != nil {
 		return preparedTurn{}, err
 	}
 	s.pool.store.setPath(s.SessionStorePath)
 	model := modelid.TrimWindowMarker(req.Model)
-	effort := resolveEffort(model, req)
+	effort := resolveEffortWithFixed(req, s.isFixedEffortModel(model))
 	var pt preparedTurn
 	pt.model = model
 	pt.effort = effort
 	pt.tools = tools
 	pt.toolDigests = buildToolDigests(tools)
 	pt.allowed = allowed
-	pt.disableParallel = req.ToolChoice != nil && req.ToolChoice.DisableParallelToolUse
+	pt.disableParallel = effectiveChoice != nil && effectiveChoice.DisableParallelToolUse
 	schema := resolveJSONSchema(req)
 	pt.hasJSONSchema = schema != ""
 	pt.baseSys = extractSystemText(req.System, s.AppendClientSystem)
@@ -528,10 +655,10 @@ func (s *Server) buildMessagesPrompt(req messagesRequest) (preparedTurn, error) 
 		}
 		pt.sys = appendPromptBlock(formatToolInstructions(pt.tag, tools), pt.baseSys)
 		pt.toolFooter = formatToolFooter(pt.tag, tools)
-		pt.toolChoiceNote = toolChoiceRule(req.ToolChoice)
+		pt.toolChoiceNote = toolChoiceRule(effectiveChoice)
 	} else {
 		pt.cliJSONSchema = schema
-		if len(req.Tools) > 0 && req.ToolChoice != nil && req.ToolChoice.Type == "none" {
+		if len(req.Tools) > 0 && effectiveChoice != nil && effectiveChoice.Type == "none" {
 			const noToolsNote = "Do not invoke any tools (neither client tools nor your own built-in tools); answer in plain text only."
 			pt.baseSys = appendPromptBlock(noToolsNote, pt.baseSys)
 		}
@@ -736,7 +863,7 @@ func (s *Server) messages(w http.ResponseWriter, r *http.Request) {
 				s.recordContextWindow(pt.model, res.ContextWindow)
 			}
 			stopReason, stopSeq = turn.finishBlocks(res)
-			return messageDigest(message{Role: "assistant", Content: turn.emitted}), !turn.stopped && !turn.droppedExtraTool
+			return messageDigest(message{Role: "assistant", Content: turn.emitted}), !turn.stopped && !turn.droppedExtraTool && !turn.parser.droppedUnclosedTag
 		})
 		if err != nil {
 			turn.fail(err)
@@ -883,6 +1010,9 @@ func extractSystemText(v any, appendClientSystem bool) string {
 		if !appendClientSystem && hasBillingHeader && (isClaudeCodeIdentityBlock(cleaned) || isClaudeCodeHarnessBlock(cleaned)) {
 			continue
 		}
+		if appendClientSystem && hasBillingHeader {
+			cleaned = util.SanitizeAntigravityText(cleaned)
+		}
 		kept = append(kept, cleaned)
 	}
 	return strings.TrimSpace(strings.Join(kept, "\n"))
@@ -911,8 +1041,18 @@ func isClaudeCodeIdentityBlock(s string) bool {
 }
 
 func isClaudeCodeHarnessBlock(s string) bool {
-	return strings.HasPrefix(s, "You are an interactive agent") ||
-		strings.Contains(s, "\n# Harness\n")
+	if strings.Contains(s, "\n# Harness\n") {
+		return true
+	}
+	if !strings.HasPrefix(s, "You are an interactive agent") || len(s) <= 500 {
+		return false
+	}
+	return strings.Contains(s, "# Environment") ||
+		strings.Contains(s, "# Context management") ||
+		strings.Contains(s, "# Memory") ||
+		strings.Contains(s, "Output Style") ||
+		strings.Contains(s, "# Using your tools") ||
+		strings.Contains(s, "# Doing tasks")
 }
 
 // toolNamesByUseID indexes tool_use id -> tool name across prior assistant
@@ -1021,6 +1161,12 @@ func flattenContent(v any, media *[]mediaAttachment, toolNames map[string]string
 					parts = append(parts, note)
 					continue
 				}
+				if nestedString(block, "source", "type") == "url" {
+					if u := nestedString(block, "source", "url"); u != "" {
+						parts = append(parts, "[image url: "+u+"]")
+						continue
+					}
+				}
 				if mt := nestedString(block, "source", "media_type"); mt != "" {
 					parts = append(parts, "[image ("+mt+") omitted: base64 source required]")
 				} else {
@@ -1029,12 +1175,21 @@ func flattenContent(v any, media *[]mediaAttachment, toolNames map[string]string
 			case "document":
 				prefix := formatDocumentHeader(block)
 				var body string
-				switch {
-				case nestedString(block, "source", "type") == "text" && nestedString(block, "source", "data") != "":
+				switch nestedString(block, "source", "type") {
+				case "text":
 					body = nestedString(block, "source", "data")
-				case nestedString(block, "source", "type") == "content":
+					if body == "" && prefix == "" {
+						body = "[empty text document]"
+					}
+				case "content":
 					if src, ok := block["source"].(map[string]any); ok {
 						body = flattenContent(src["content"], media, toolNames)
+					}
+				case "url":
+					if u := nestedString(block, "source", "url"); u != "" {
+						body = "[document url: " + u + "]"
+					} else {
+						body = "[document omitted: url source missing url]"
 					}
 				default:
 					if note, ok := attachBase64Media(block, "resource", "application/pdf", "document", media); ok {
@@ -1235,11 +1390,19 @@ func waitGroupGone(pgid int, d time.Duration) bool {
 	}
 }
 
+var rateLimit429Re = regexp.MustCompile(`\b(?:http|status|code|error|returned|got)\s*[:=]?\s*429\b|\(429\)|\b429\s*[:,-]?\s*(?:too many|rate|quota|resource)`)
+
 // classifyAgyError maps agy CLI error text and AGY_ERROR JSON codes to the
 // matching Anthropic HTTP status and error type so Claude Code handles rate
 // limits, auth expiry, permissions, bad models, and overload with its native
 // behavior.
 func classifyAgyError(err error) (int, string) {
+	if errors.Is(err, exec.ErrNotFound) {
+		return http.StatusBadGateway, "api_error"
+	}
+	if errors.Is(err, context.DeadlineExceeded) {
+		return http.StatusGatewayTimeout, "api_error"
+	}
 	msg := err.Error()
 	if _, raw, ok := strings.Cut(msg, "AGY_ERROR:"); ok {
 		var ae struct {
@@ -1266,8 +1429,10 @@ func classifyAgyError(err error) (int, string) {
 	if strings.Contains(low, "resource_exhausted") ||
 		strings.Contains(low, "quota reached") ||
 		strings.Contains(low, "quota exhausted") ||
+		strings.Contains(low, "quota exceeded") ||
 		strings.Contains(low, "rate limit") ||
-		strings.Contains(low, "too many requests") {
+		strings.Contains(low, "too many requests") ||
+		rateLimit429Re.MatchString(low) {
 		return http.StatusTooManyRequests, "rate_limit_error"
 	}
 	var rpcErr *acpRPCError
@@ -1291,12 +1456,14 @@ func classifyAgyError(err error) (int, string) {
 		strings.Contains(low, "exceed agy limit") ||
 		strings.Contains(low, "context length"):
 		return http.StatusBadRequest, "invalid_request_error"
-	case strings.Contains(low, "not_found") ||
-		strings.Contains(low, "not found"):
-		return http.StatusNotFound, "not_found_error"
 	case strings.Contains(low, "unavailable") ||
 		strings.Contains(low, "overloaded"):
 		return 529, "overloaded_error"
+	case errors.Is(err, errACPWorkerGone):
+		return http.StatusBadGateway, "api_error"
+	case strings.Contains(low, "not_found") ||
+		strings.Contains(low, "not found"):
+		return http.StatusNotFound, "not_found_error"
 	default:
 		return http.StatusBadGateway, "api_error"
 	}
@@ -1429,7 +1596,7 @@ func buildAnthropicMessageWithToolsOpts(id, model string, res Result, tag string
 		"stop_reason":   stopReason,
 		"stop_sequence": stopSeq,
 		"usage":         usagePayload(res),
-	}, matchedStop != "" || droppedExtraTool
+	}, matchedStop != "" || droppedExtraTool || p.droppedUnclosedTag
 }
 
 const (
