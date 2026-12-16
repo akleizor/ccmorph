@@ -31,6 +31,8 @@ jobs:
     outputs:
       skip: ${{ steps.dedupe.outputs.skip || 'false' }}
       tree_sha: ${{ steps.dedupe.outputs.tree_sha || '' }}
+      scope_hash: ${{ steps.dedupe.outputs.scope_hash || '' }}
+      stamp_name: ${{ steps.dedupe.outputs.stamp_name || '' }}
       inline_done: ${{ steps.inline.outputs.done || 'false' }}
       run_go: ${{ steps.scope.outputs.run_go || 'true' }}
       run_shell: ${{ steps.scope.outputs.run_shell || 'true' }}
@@ -116,6 +118,7 @@ jobs:
         uses: ./.github/actions/ci-stamp
         with:
           tree_sha: ${{ steps.dedupe.outputs.tree_sha }}
+          stamp_name: ${{ steps.dedupe.outputs.stamp_name }}
       - id: inline
         if: success() && (steps.dedupe.outputs.skip == 'true' || (steps.scope.outputs.run_go == 'false' && steps.scope.outputs.run_shell == 'false' && steps.scope.outputs.run_python == 'false' && steps.scope.outputs.run_install == 'false'))
         run: echo "done=true" >> "$GITHUB_OUTPUT"
@@ -753,7 +756,7 @@ jobs:
 
   ci-gate:
     needs: [plan, build-core-linux, build-core-linux-main, lint-go, build-core-macos, test, test-go-macos, test-shell-linux, test-shell-macos, test-python-linux, test-python-macos, python-floor, install-check]
-    if: always() && needs.plan.outputs.inline_done != 'true' && !(needs.plan.outputs.solo_job != '' && needs[needs.plan.outputs.solo_job].result == 'success' && success())
+    if: always() && needs.plan.outputs.inline_done != 'true' && !(needs.plan.outputs.solo_job != '' && needs[needs.plan.outputs.solo_job].result == 'success' && !failure() && !cancelled())
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     env:
@@ -783,16 +786,16 @@ jobs:
           print("ci-gate ok:", {k: v["result"] for k, v in needs.items()})
           PY
       - name: stamp green merge tree
-        if: success() && needs.plan.outputs.skip != 'true' && needs.plan.outputs.tree_sha != '' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.id == github.event.repository.id)
+        if: success() && needs.plan.outputs.skip != 'true' && needs.plan.outputs.tree_sha != '' && needs.plan.outputs.scope_hash != '' && needs.plan.outputs.stamp_name != '' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.id == github.event.repository.id)
         env:
           TREE_SHA: ${{ needs.plan.outputs.tree_sha }}
         run: printf '%s\n' "$TREE_SHA" > "$RUNNER_TEMP/green-tree.txt"
       - name: publish green merge tree stamp
-        if: success() && needs.plan.outputs.skip != 'true' && needs.plan.outputs.tree_sha != '' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.id == github.event.repository.id)
+        if: success() && needs.plan.outputs.skip != 'true' && needs.plan.outputs.tree_sha != '' && needs.plan.outputs.scope_hash != '' && needs.plan.outputs.stamp_name != '' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.id == github.event.repository.id)
         continue-on-error: true
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
-          name: ci-green-tree-${{ needs.plan.outputs.tree_sha }}
+          name: ${{ needs.plan.outputs.stamp_name }}
           path: ${{ runner.temp }}/green-tree.txt
           if-no-files-found: error
           retention-days: 2

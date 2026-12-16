@@ -4,21 +4,70 @@ inputs:
   tree_sha:
     description: Git tree SHA of HEAD^{tree}
     required: true
+  stamp_name:
+    description: Scoped green-tree artifact name from ci-dedupe/plan; empty computes the canonical scoped name through the shared key writer
+    required: false
+    default: ''
+  scope:
+    description: "Verification scope when computing the key: `full` (whole suite) or `selective` (affected subset)"
+    required: false
+    default: full
+  env_digest:
+    description: Toolchain/environment footprint digest; calculated from the runner when empty
+    required: false
+    default: ''
 runs:
   using: composite
   steps:
+    - id: key
+      shell: bash
+      env:
+        ACTION_PATH: ${{ github.action_path }}
+        TREE_SHA: ${{ inputs.tree_sha }}
+        STAMP_NAME: ${{ inputs.stamp_name }}
+        SCOPE: ${{ inputs.scope }}
+        ENV_DIGEST: ${{ inputs.env_digest }}
+        EXPECTED_SHA: ${{ github.sha }}
+      run: |
+        set -euo pipefail
+        if [ -z "${TREE_SHA:-}" ]; then
+          echo "name=" >> "$GITHUB_OUTPUT"
+          exit 0
+        fi
+        if [ -n "${EXPECTED_SHA:-}" ] && command -v git >/dev/null 2>&1 && git rev-parse --git-dir >/dev/null 2>&1; then
+          head=$(git rev-parse HEAD)
+          if [ "$head" != "$EXPECTED_SHA" ]; then
+            echo "::error::checked out $head but github.sha is $EXPECTED_SHA; refusing to stamp a mutable tip" >&2
+            exit 1
+          fi
+        fi
+        name="${STAMP_NAME:-}"
+        if [ -z "$name" ]; then
+          out=$(bash "$ACTION_PATH/../ci-dedupe/stamp-key.sh")
+          while IFS= read -r line; do
+            case "$line" in
+              name=*) name=${line#name=} ;;
+              *) printf '%s\n' "$line" >> "$GITHUB_OUTPUT" ;;
+            esac
+          done <<< "$out"
+        fi
+        if ! [[ "$name" =~ ^ci-green-tree-[0-9a-f]{40}-[0-9a-f]{16}$ ]]; then
+          echo "::error::ci-stamp stamp_name must be a scoped ci-green-tree-<tree_sha>-<scope_hash> name (got '$name')" >&2
+          exit 1
+        fi
+        echo "name=$name" >> "$GITHUB_OUTPUT"
     - name: stamp green merge tree
-      if: inputs.tree_sha != '' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.id == github.event.repository.id)
+      if: inputs.tree_sha != '' && steps.key.outputs.name != '' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.id == github.event.repository.id)
       shell: bash
       env:
         TREE_SHA: ${{ inputs.tree_sha }}
       run: printf '%s\n' "$TREE_SHA" > "$RUNNER_TEMP/green-tree.txt"
     - name: publish green merge tree stamp
-      if: inputs.tree_sha != '' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.id == github.event.repository.id)
+      if: inputs.tree_sha != '' && steps.key.outputs.name != '' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.id == github.event.repository.id)
       continue-on-error: true
       uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
       with:
-        name: ci-green-tree-${{ inputs.tree_sha }}
+        name: ${{ steps.key.outputs.name }}
         path: ${{ runner.temp }}/green-tree.txt
         if-no-files-found: error
         retention-days: 2
