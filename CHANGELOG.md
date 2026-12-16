@@ -7,6 +7,12 @@
 
 ## Unreleased
 
+## v0.6.32 — 2026-12-16
+
+### Fixed
+
+- `router`, `agentproxy`, `adapter`, `cli`, `plugin`: move the `PreToolUse` (`Agent|Task`) hook into the always-loaded base plugin so `@ccmorph` pins work even with auto-router disabled (short-circuiting non-pin calls before ledger I/O); gate bare-tier passthrough and family matching on first-party or configured tiers and deny unresolvable fork/remapped bare tiers or `@ccmorph` on resumed agents; protect `staleFallback` rows from metadata-only `/v1/chat/completions` downgrades, preserve `chat-noreason` and output `Cap`, upgrade via declared dialects in `TranslatorVerdict`, and skip `staleFallback` in `CachedRoute`; prevent `/v1/messages` `401`/`403` from masking Bearer transport failure `0` on OpenAI-only gateways; serialize per-agent `Bound -> Claim` with a ref-counted mutex; preserve fork thinking signatures across `pinTTL` expiry via `mixedHistory` on edge loop pins; hoist `es.agent` and marker scanning regardless of session header or prior target, fail closed with 502 on undecodable bound `/v1/messages`, check `Messages[0]` for resumed markers, resolve cold gateway profile-only defaults, trim `[1m]` in `aliasFor`, and skip whitespace-only leading lines in `parseAgentPin` (#1521).
+
 ## v0.6.31 — 2026-12-16
 
 ### Fixed
