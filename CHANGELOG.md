@@ -7,6 +7,13 @@
 
 ## Unreleased
 
+## v0.6.31 — 2026-12-16
+
+### Fixed
+
+- `agyadapter`: respect `agy`'s native system prompt by omitting Claude Code's built-in identity and harness system prompt blocks when forwarding to `agy acp` (keeping tool definitions, user/project context in `messages`, custom `--system-prompt` / compaction prompts, and non-Claude-Code callers intact, with `CCMORPH_AGY_SYSTEM_PROMPT=append` opt-out) (#1519).
+- `agyadapter`, `cli`, `agentproxy`, `util`, `quota`, `remote-control`: normalize ACP usage to Anthropic semantics (non-cached `input_tokens` and thinking included in `output_tokens`); protect shared multiplexed ACP workers from single-turn cancel/write failures and bound cold boot with `acpBootTimeout`; isolate per-turn `tool_choice` rules from static seeded `toolFooter`; harden tool-tag parsing (per-session 64-bit tags, markdown code-fence parity, JSON-string-aware tag scanning, `disable_parallel_tool_use`); add `flock` + merge-on-write and `forkOnly` retention on `.agy-acp-sessions.json`; gate thinking blocks on `req.Thinking` and strip foreign `agy-thought` signatures on local subagents and cross-profile session handoff; apply `routeDefaults` and `CLAUDE_CODE_ALWAYS_ENABLE_EFFORT` to `provider=agy` and Remote Control; include bare AGY model IDs in quota pools; probe `agy-serve` via `/health` and evict dead bridges; reap `agy` subcommands by process group (`Setpgid`); render `compaction` and typed tool history blocks, clamp effort against advertised `configOptions`, preserve `max_tokens` stop reasons, strip outer `json_schema` fences, emit `request-id`/`Retry-After`/JSON-404 headers, surface `usage_update.size` as `context_window`, and guard against missing ACP capabilities or silent upstream truncation (#1518).
+
 ## v0.6.30 — 2026-12-16
 
 ### Fixed
