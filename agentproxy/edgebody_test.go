@@ -331,7 +331,7 @@ func TestEventUploadsKeepOnlyWhatThePhoneShows(t *testing.T) {
 // own eventsPath regexp names is the host's upload of session events.
 func TestEventUploadPath(t *testing.T) {
 	isUpload := func(host, path string) bool {
-		return isFirstPartyHost(host) && eventsPath.MatchString(path)
+		return IsFirstPartyHost(host) && eventsPath.MatchString(path)
 	}
 	for path, want := range map[string]bool{
 		"/v1/code/sessions/cse_01Ab/worker/events":        true,

@@ -156,7 +156,7 @@ func isFirstPartyConf(conf map[string]string) bool {
 		return true
 	}
 	u, err := url.Parse(base)
-	return err == nil && strings.EqualFold(u.Hostname(), "api.anthropic.com")
+	return err == nil && agentproxy.IsFirstPartyHost(u.Hostname())
 }
 
 func parseConfModelMap(conf map[string]string) map[string]string {
@@ -297,7 +297,7 @@ func routeAgentPin(w io.Writer, sessionID string, toolInput map[string]any, pin 
 					allow(pin.Model, "")
 					return
 				}
-				denyPin(w, pin, "profile %q has no model configured for tier %q; pass a full model ID", pin.Profile, pin.Model)
+				denyBareTierGap(w, pin, false)
 				return
 			}
 			if alias := aliasFor(session, pin.Model); alias != "" {
@@ -313,12 +313,23 @@ func routeAgentPin(w io.Writer, sessionID string, toolInput map[string]any, pin 
 	// Claude Code resolves it to the real first-party Claude model ID before
 	// hitting the proxy. Never do this for non-first-party profiles (which would
 	// leak a Claude ID to a non-Claude gateway/provider).
-	keepTierAliasFor := func(hasTargetTier bool) string {
+	stageAndAllow := func(hasTargetTier bool, leave func(id string) error, via, kind string) {
+		keepTierAlias := ""
 		if !isFork && modelid.IsTier(pin.Model) && firstParty &&
 			!hasTargetTier && os.Getenv(modelid.TierEnvKey(pin.Model)) == "" {
-			return pin.Model
+			keepTierAlias = pin.Model
 		}
-		return ""
+		if modelid.IsTier(pin.Model) && keepTierAlias == "" && !hasTargetTier {
+			denyBareTierGap(w, pin, firstParty)
+			return
+		}
+		id := agentproxy.NewPinMarker()
+		if err := leave(id); err != nil {
+			denyPin(w, pin, "failed to stage %s pick (%v)", kind, err)
+			return
+		}
+		input["prompt"] = agentproxy.AppendPinMarker(pin.Prompt, id)
+		allow(keepTierAlias, via)
 	}
 
 	deadline := time.Now().Add(hookBudget)
@@ -330,11 +341,6 @@ func routeAgentPin(w io.Writer, sessionID string, toolInput map[string]any, pin 
 		}
 		edgeTiers, edgeModelMap := edgeTargetMaps(word, ePort, conf)
 		edgeHasTier := mapHasTier(edgeTiers, pin.Model) || mapHasTier(edgeModelMap, pin.Model)
-		keepTierAlias := keepTierAliasFor(edgeHasTier)
-		if modelid.IsTier(pin.Model) && keepTierAlias == "" && !edgeHasTier {
-			denyBareTierGap(w, pin, firstParty)
-			return
-		}
 		pickModel := pin.Model
 		if pickModel == "" && pin.Profile != session && !firstParty && !mapsHaveAnyTier(edgeTiers, edgeModelMap) {
 			def := strings.TrimSpace(conf["env.ANTHROPIC_MODEL"])
@@ -343,13 +349,9 @@ func routeAgentPin(w io.Writer, sessionID string, toolInput map[string]any, pin 
 			}
 			pickModel = modelid.TrimWindowMarker(def)
 		}
-		id := agentproxy.NewPinMarker()
-		if err := leaveMarkedPick(sessionID, id, agentproxy.Pick{Word: word, Model: pickModel, Strict: true}); err != nil {
-			denyPin(w, pin, "failed to stage edge pick (%v)", err)
-			return
-		}
-		input["prompt"] = agentproxy.AppendPinMarker(pin.Prompt, id)
-		allow(keepTierAlias, " (through the edge)")
+		stageAndAllow(edgeHasTier, func(id string) error {
+			return leaveMarkedPick(sessionID, id, agentproxy.Pick{Word: word, Model: pickModel, Strict: true})
+		}, " (through the edge)", "edge")
 		return
 	}
 
@@ -358,19 +360,9 @@ func routeAgentPin(w io.Writer, sessionID string, toolInput map[string]any, pin 
 			denyPin(w, pin, "agent proxy cannot serve profile %q", pin.Profile)
 			return
 		}
-		proxyHasTier := hasEnvTier(conf, pin.Model)
-		keepTierAlias := keepTierAliasFor(proxyHasTier)
-		if modelid.IsTier(pin.Model) && keepTierAlias == "" && !proxyHasTier {
-			denyBareTierGap(w, pin, firstParty)
-			return
-		}
-		id := agentproxy.NewPinMarker()
-		if err := agentproxy.LeaveMarkedPick(dir, sessionID, id, agentproxy.Pick{Word: pin.Profile, Model: pin.Model, Strict: true}); err != nil {
-			denyPin(w, pin, "failed to stage agent proxy pick (%v)", err)
-			return
-		}
-		input["prompt"] = agentproxy.AppendPinMarker(pin.Prompt, id)
-		allow(keepTierAlias, " (through the agent proxy)")
+		stageAndAllow(hasEnvTier(conf, pin.Model), func(id string) error {
+			return agentproxy.LeaveMarkedPick(dir, sessionID, id, agentproxy.Pick{Word: pin.Profile, Model: pin.Model, Strict: true})
+		}, " (through the agent proxy)", "agent proxy")
 		return
 	}
 

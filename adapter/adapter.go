@@ -987,20 +987,18 @@ func ensureConfig(a *cliArgs, required, upstream, key, routeIdentity, cacheFile,
 	// either write, so no exit leaves the running translator on the new config
 	// (#646). A sidecar that was absent is removed; one that could not be read
 	// is left alone.
+	restoreSidecar := func(path string, prev []byte, readErr error, temp string) {
+		switch {
+		case readErr == nil:
+			shim.AtomicWrite(path, prev, 0o600, temp)
+		case errors.Is(readErr, os.ErrNotExist):
+			os.Remove(path)
+		}
+	}
 	restore := func() {
 		replace(previous)
-		switch {
-		case chatErr == nil:
-			shim.AtomicWrite(chatModelsFile(conf), prevChat, 0o600, ".chat-")
-		case errors.Is(chatErr, os.ErrNotExist):
-			os.Remove(chatModelsFile(conf))
-		}
-		switch {
-		case activeErr == nil:
-			shim.AtomicWrite(activeRowsFile(conf), prevActive, 0o600, ".rows-")
-		case errors.Is(activeErr, os.ErrNotExist):
-			os.Remove(activeRowsFile(conf))
-		}
+		restoreSidecar(chatModelsFile(conf), prevChat, chatErr, ".chat-")
+		restoreSidecar(activeRowsFile(conf), prevActive, activeErr, ".rows-")
 	}
 	atExit(restore)
 	if err := replace([]byte(rendered)); err != nil {

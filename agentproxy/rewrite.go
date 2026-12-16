@@ -27,7 +27,13 @@ type Target struct {
 
 // FirstParty is whether the target is Anthropic's own API, which takes the
 // session's request as it is: only another endpoint needs it made portable.
-func (t Target) FirstParty() bool { return t.Base.Hostname() == anthropicHost }
+func (t Target) FirstParty() bool { return IsFirstPartyHost(t.Base.Hostname()) }
+
+// ErrNoConcreteModel reports that a strict explicit pin named a bare tier word
+// with no concrete model configured on the target.
+func ErrNoConcreteModel(word, pick, tier string) error {
+	return fmt.Errorf("explicit pick %s/%s has no concrete model configured for tier %q; pass a full model ID", word, pick, tier)
+}
 
 const anthropicHost = "api.anthropic.com"
 
@@ -63,6 +69,18 @@ func (t Target) setAuth(h http.Header) {
 	}
 }
 
+// resolveTierPick resolves a bare tier word against tiers, or passes through
+// the request's own claude-<tier>-* model when allowAskedFamily is true.
+func resolveTierPick(tier, asked string, tiers map[string]string, allowAskedFamily bool) string {
+	if m := modelid.TrimWindowMarker(tiers[tier]); m != "" {
+		return m
+	}
+	if allowAskedFamily && strings.HasPrefix(modelid.TierWord(asked), "claude-"+tier+"-") {
+		return modelid.TrimWindowMarker(asked)
+	}
+	return ""
+}
+
 // servedModel is the model the pick serves for a request that asked for asked.
 // A pick on an alias (the subscription's opus) is that profile's own model for
 // the alias when it pins one, else (for first-party targets or non-strict
@@ -76,11 +94,8 @@ func servedModel(pick string, asked string, tiers map[string]string, strict, fir
 		return asked
 	}
 	if modelid.IsTier(pick) {
-		if m := modelid.TrimWindowMarker(tiers[pick]); m != "" {
+		if m := resolveTierPick(pick, asked, tiers, !strict || firstParty); m != "" {
 			return m
-		}
-		if (!strict || firstParty) && strings.HasPrefix(modelid.TierWord(asked), "claude-"+pick+"-") {
-			return asked
 		}
 	}
 	return modelid.TrimWindowMarker(pick)
@@ -105,14 +120,13 @@ func rewriteBody(body []byte, pick string, t Target) []byte {
 // bare-tier refusal. When a fork subagent (pick.ForkPrefix > 0) crosses
 // profiles or models, inherited parent thinking/redacted_thinking blocks in
 // messages[:pick.ForkPrefix] are stripped on every turn while the fork's own
-// assistant turns at messages[pick.ForkPrefix:] stay untouched. compacted is
-// true when a non-empty messages array shrank below pick.ForkPrefix, signaling
-// the caller to permanently clear ForkPrefix on the bound pick.
-func rewriteBodyForPick(body []byte, pick Pick, t Target, sameProfile bool) ([]byte, bool, error) {
+// assistant turns at messages[pick.ForkPrefix:] stay untouched. It also returns
+// len(messages) so the caller can settle ForkPrefix after compaction.
+func rewriteBodyForPick(body []byte, pick Pick, t Target, sameProfile bool) ([]byte, int, error) {
 	v, err := ordjson.Parse(body)
 	p, ok := v.(*ordjson.Obj)
 	if err != nil || !ok {
-		return body, false, nil
+		return body, 0, nil
 	}
 	changed := normalizeWindowMarker(p)
 	asked, _ := str(p, "model")
@@ -124,25 +138,29 @@ func rewriteBodyForPick(body []byte, pick Pick, t Target, sameProfile bool) ([]b
 		}
 	}
 	if pick.Strict && pick.Model != "" && modelid.IsTier(m) {
-		return nil, false, fmt.Errorf("agent proxy: explicit pick %s/%s has no concrete model configured for tier %q; pass a full model ID", pick.Word, pick.Model, m)
+		return nil, 0, fmt.Errorf("agent proxy: %w", ErrNoConcreteModel(pick.Word, pick.Model, m))
 	}
 	if m != "" && m != asked {
 		p.Set("model", m)
 		changed = true
 	}
 	msgs := list(p, "messages")
-	compacted := pick.ForkPrefix > 0 && len(msgs) > 0 && len(msgs) < pick.ForkPrefix
+	prefixStripped := false
 	if pick.ForkPrefix > 0 && len(msgs) >= pick.ForkPrefix && (!sameProfile || (m != "" && m != asked)) {
 		changed = stripThinkingPrefix(p, pick.ForkPrefix, true) || changed
+		prefixStripped = true
 	}
 	// Strip foreign placeholder/carrier thinking signatures (such as
 	// "agy-thought") on every proxied turn — including first-party targets,
-	// which reject non-Anthropic thinking signatures with HTTP 400.
-	changed = stripThinking(p, false) || changed
+	// which reject non-Anthropic thinking signatures with HTTP 400. Skip when
+	// the prefix pass above already stripped every message.
+	if !prefixStripped || pick.ForkPrefix < len(msgs) {
+		changed = stripThinking(p, false) || changed
+	}
 	if !t.FirstParty() {
 		changed = makePortable(p, true) || changed
 	}
-	return reencode(body, p, changed), compacted, nil
+	return reencode(body, p, changed), len(msgs), nil
 }
 
 // normalizeWindowMarker drops ccmorph's trailing context-window marker from

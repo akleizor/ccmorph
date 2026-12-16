@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"net/url"
 	"regexp"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -473,19 +474,12 @@ func hi() []any { return []any{map[string]any{"role": "user", "content": "hi"}} 
 func dialectOf(base, key, model string, bounded bool) (string, string, int) {
 	var seen []int
 	var notes []string
-	// missedPrior tracks whether any higher-priority dialect had a transport
-	// failure (status 0, no HTTP answer). When a lower-priority dialect still
-	// answers 200, we return status 0 so this launch succeeds without etching
-	// the degraded fallback into the permanent cache.
-	missedPrior := false
-	record := func(status int, note string) {
-		seen, notes = append(seen, status), append(notes, note)
-		if status == 0 {
-			missedPrior = true
-		}
-	}
+	// When any higher-priority dialect had a transport failure (status 0, no
+	// HTTP answer) and a lower-priority dialect still answers 200, return
+	// status 0 so this launch succeeds without etching the degraded fallback
+	// into the permanent cache.
 	fallbackStatus := func() int {
-		if missedPrior {
+		if slices.Contains(seen, 0) {
 			return 0
 		}
 		return 200
@@ -497,7 +491,7 @@ func dialectOf(base, key, model string, bounded bool) (string, string, int) {
 	if status == 200 {
 		return "anthropic", "", 200
 	}
-	record(status, first)
+	seen, notes = append(seen, status), append(notes, first)
 	if refusedMessage(status) {
 		return "unusable", ordjson.TruncRunes(first, 150), status
 	}
@@ -511,7 +505,7 @@ func dialectOf(base, key, model string, bounded bool) (string, string, int) {
 	if status == 200 {
 		return "responses", "", fallbackStatus()
 	}
-	record(status, note)
+	seen, notes = append(seen, status), append(notes, note)
 	if refusedMessage(status) {
 		return "unusable", ordjson.TruncRunes(note, 150), status
 	}
@@ -522,7 +516,7 @@ func dialectOf(base, key, model string, bounded bool) (string, string, int) {
 	if status == 200 {
 		return "chat", "", fallbackStatus()
 	}
-	record(status, note)
+	seen, notes = append(seen, status), append(notes, note)
 	if refusedMessage(status) {
 		return "unusable", ordjson.TruncRunes(note, 150), status
 	}
@@ -534,7 +528,7 @@ func dialectOf(base, key, model string, bounded bool) (string, string, int) {
 	if status == 200 {
 		return "chat-noreason", "", fallbackStatus()
 	}
-	record(status, noteNR)
+	seen, notes = append(seen, status), append(notes, noteNR)
 	if refusedMessage(status) {
 		return "unusable", ordjson.TruncRunes(noteNR, 150), status
 	}
@@ -550,18 +544,12 @@ func dialectOf(base, key, model string, bounded bool) (string, string, int) {
 	// endpoint hit a transient transport failure (0) and no Bearer endpoint
 	// returned 401/403, do not mistake the /v1/messages rejection on an
 	// OpenAI-only gateway for a dead Bearer API key.
-	bearerTransportErr := false
-	bearerAuthRejected := false
-	for _, s := range seen[1:] {
-		if s == 0 {
-			bearerTransportErr = true
-		}
-		if s == 401 || s == 403 {
-			bearerAuthRejected = true
-		}
-	}
+	skipAnthropicAuth := (seen[0] == 401 || seen[0] == 403) &&
+		slices.Contains(seen[1:], 0) &&
+		!slices.Contains(seen[1:], 401) &&
+		!slices.Contains(seen[1:], 403)
 	for i, s := range seen {
-		if i == 0 && (s == 401 || s == 403) && bearerTransportErr && !bearerAuthRejected {
+		if i == 0 && skipAnthropicAuth {
 			continue
 		}
 		if indeterminate(s) {
