@@ -608,11 +608,11 @@ func (e *Edge) route(r *http.Request, d *decision, pick Pick, via string) error 
 		// marker whose pending pick was expired or missing.
 		if pick.Word == "" && es.agent != "" {
 			if id, hasMarker := FindPinMarker(es.plain); hasMarker {
-				return fmt.Errorf("explicit pin marker %s has no pending pick (expired or already claimed)", id)
+				return errOrphanPinMarker(id)
 			}
 		}
 	}
-	candidate, asked, err := e.resolveRoute(es, word, via, model, strict, now)
+	candidate, asked, err := e.resolveRoute(es, word, via, model, now)
 	prior := es.prior
 	if !strict && prior.target != "" && (p == nil || (midLoop(p) && !e.isBackedOff(prior.target, prior.model, now))) &&
 		(err != nil || prior.producer != candidate.producer) {
@@ -627,7 +627,8 @@ func (e *Edge) route(r *http.Request, d *decision, pick Pick, via string) error 
 
 // resolveRoute takes one endpoint snapshot and applies the same model rule for
 // cooldown lookup, loop comparison, and the model sent on the wire.
-func (e *Edge) resolveRoute(es *edgeState, word, via, model string, strict bool, now time.Time) (loopPin, string, error) {
+func (e *Edge) resolveRoute(es *edgeState, word, via, model string, now time.Time) (loopPin, string, error) {
+	strict := es.pick.Strict
 	p, found, err := e.resolveProducer(es, word, via, model)
 	if err != nil {
 		return p, word, err
@@ -685,12 +686,12 @@ func (e *Edge) resolveProducer(es *edgeState, target, via, pick string) (loopPin
 	firstParty := target == "account"
 	if !firstParty && p.base != "" {
 		if u, err := url.Parse(p.base); err == nil {
-			firstParty = isFirstPartyHost(u.Hostname())
+			firstParty = isFirst(u)
 		}
 	}
 	p.model = pickModelForRequest(pick, es.reqModel, rule.tiers, rule.modelMap, es.pick.Strict, firstParty)
 	if es.pick.Strict && pick != "" && modelid.IsTier(p.model) {
-		return p, true, fmt.Errorf("explicit pick %s/%s has no concrete model configured for tier %q; pass a full model ID", target, pick, p.model)
+		return p, true, ErrNoConcreteModel(target, pick, p.model)
 	}
 	if p.model == "" {
 		p.model = rule.served(es.reqModel)
@@ -762,10 +763,7 @@ func (e *Edge) applyRoute(method string, d *decision, p *ordjson.Obj, asked stri
 		// compaction shrinks a non-empty history below ForkPrefix, permanently
 		// clear ForkPrefix on disk so subsequent turns never strip the fork's own
 		// history after it grows back past the old boundary.
-		if es.pick.ForkPrefix > 0 && len(msgs) > 0 && len(msgs) < es.pick.ForkPrefix {
-			clearForkPrefix(e.AgentsDir(), es.agent)
-			es.pick.ForkPrefix = 0
-		}
+		settleForkPrefix(e.AgentsDir(), es.agent, &es.pick, len(msgs))
 		if !switched && es.pick.ForkPrefix > 0 && pin.forkCross && len(msgs) >= es.pick.ForkPrefix {
 			changed = stripThinkingPrefix(p, es.pick.ForkPrefix, true) || changed
 		}
@@ -927,18 +925,17 @@ func pickModelForRequest(model, reqModel string, tiers, modelMap map[string]stri
 			return own
 		}
 		if modelid.IsTier(model) {
-			if own := modelid.TrimWindowMarker(tiers[model]); own != "" {
+			if own := resolveTierPick(model, reqModel, tiers, firstParty); own != "" {
 				return own
-			}
-			if firstParty && strings.HasPrefix(modelid.TierWord(reqModel), "claude-"+model+"-") {
-				return modelid.TrimWindowMarker(reqModel)
 			}
 		}
 		return modelid.TrimWindowMarker(model)
 	}
 	got := pickModel(model, tiers, modelMap)
-	if modelid.IsTier(got) && strings.HasPrefix(modelid.TierWord(reqModel), "claude-"+got+"-") {
-		return modelid.TrimWindowMarker(reqModel)
+	if modelid.IsTier(got) {
+		if own := resolveTierPick(got, reqModel, nil, true); own != "" {
+			return own
+		}
 	}
 	return got
 }
@@ -1106,7 +1103,7 @@ func hostPort(u *url.URL) (string, int) {
 // isFirst is whether u addresses Anthropic's own API: api.anthropic.com, or
 // wherever a decrypted request to it is sent (a test points that elsewhere).
 func isFirst(u *url.URL) bool {
-	if isFirstPartyHost(u.Hostname()) {
+	if IsFirstPartyHost(u.Hostname()) {
 		return true
 	}
 	h, p := hostPort(u)

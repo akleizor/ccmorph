@@ -315,7 +315,7 @@ func (p *Proxy) forward(w http.ResponseWriter, r *http.Request, u *url.URL) {
 					_ = d.read(r)
 				}
 				if id, hasMarker := FindPinMarker(d.plain); hasMarker {
-					msg := fmt.Sprintf("agent proxy: explicit pin marker %s has no pending pick (expired or already claimed)", id)
+					msg := "agent proxy: " + errOrphanPinMarker(id).Error()
 					p.Logf("agent proxy: %s %s: %s", r.Method, u.Path, msg)
 					writeAPIError(w, http.StatusBadGateway, msg)
 					return
@@ -520,14 +520,11 @@ func (p *Proxy) route(r *http.Request, d *decision, agent string, pick Pick) err
 	}
 	// The body is read decoded and goes on in the coding it came in: byte for
 	// byte when nothing changed.
-	out, compacted, err := rewriteBodyForPick(d.plain, pick, t, pick.Word == p.Profile)
+	out, msgCount, err := rewriteBodyForPick(d.plain, pick, t, pick.Word == p.Profile)
 	if err != nil {
 		return err
 	}
-	if compacted {
-		clearForkPrefix(p.Dir, agent)
-		pick.ForkPrefix = 0
-	}
+	settleForkPrefix(p.Dir, agent, &pick, msgCount)
 	if !bytes.Equal(out, d.plain) {
 		d.body = encodeBody(out, d.coding)
 	}

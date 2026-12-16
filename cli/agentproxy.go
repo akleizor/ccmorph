@@ -32,14 +32,24 @@ import (
 // endpoint, the targets it resolved) never outlives that run. A subagent the
 // router picked on another profile goes to that profile, as Claude Code's own
 // subagent.
+type heldBridge struct {
+	b    *util.SharedBridge
+	auth string
+}
+
+type resolvedHolds struct {
+	sa     *util.SharedAdapter
+	sb     *util.SharedBridge
+	sbAuth string
+}
+
 type agentHop struct {
 	p   *agentproxy.Proxy
 	run string // its run dir: picks, the trust bundle, the Bash env file
 
 	mu       sync.Mutex
 	targets  map[string]*target
-	bridges  []*util.SharedBridge  // provider bridges this session holds a use of
-	auth     []string              // each one's auth dir, for its release
+	bridges  []heldBridge          // provider bridges this session holds a use of
 	adapters []*util.SharedAdapter // gateway adapters this session holds a use of
 	logMu    sync.Mutex
 }
@@ -245,9 +255,9 @@ func (h *agentHop) stop() {
 	}
 	h.mu.Lock()
 	p := h.p
-	bridges, auth := h.bridges, h.auth
+	bridges := h.bridges
 	adapters := h.adapters
-	h.bridges, h.auth, h.adapters = nil, nil, nil
+	h.bridges, h.adapters = nil, nil
 	h.mu.Unlock()
 	if p != nil {
 		p.Close()
@@ -255,8 +265,8 @@ func (h *agentHop) stop() {
 	for _, a := range adapters {
 		a.Release()
 	}
-	for i, b := range bridges {
-		b.Release(auth[i])
+	for _, b := range bridges {
+		b.b.Release(b.auth)
 	}
 	os.RemoveAll(h.run)
 }
@@ -275,13 +285,14 @@ func agentProxyServes(typ string) bool {
 // read, never a method that changes it: this runs on the proxy's goroutines.
 func (h *agentHop) resolver(l *launcher) func(agentproxy.Pick) (agentproxy.Target, error) {
 	dir, profiles, core, logPath := l.dir, l.profileDirs, filepath.Join(l.libexec, "ccmorph-core"), l.logOrNull()
-	resolve := func(pick agentproxy.Pick, held **util.SharedAdapter, heldBridge **util.SharedBridge, heldAuth *string) (agentproxy.Target, error) {
+	resolve := func(pick agentproxy.Pick) (agentproxy.Target, resolvedHolds, error) {
+		var holds resolvedHolds
 		typ, env, err := util.ProfileEnv(dir, profiles, pick.Word, func(string) {})
 		if err != nil {
-			return agentproxy.Target{}, err
+			return agentproxy.Target{}, holds, err
 		}
 		if !agentProxyServes(typ) {
-			return agentproxy.Target{}, errNotServed
+			return agentproxy.Target{}, holds, errNotServed
 		}
 		t := agentproxy.Target{Base: anthropicURL, Tiers: map[string]string{}}
 		for _, tier := range modelid.TierWords {
@@ -300,39 +311,38 @@ func (h *agentHop) resolver(l *launcher) func(agentproxy.Pick) (agentproxy.Targe
 		case "sub":
 			tok, err := subToken(filepath.Join(profiles, pick.Word), quota.SubscriptionToken, l.claudeAuthCtx)
 			if err != nil {
-				return agentproxy.Target{}, err
+				return agentproxy.Target{}, holds, err
 			}
 			t.OAuth = tok
-			return t, nil
+			return t, holds, nil
 		case "provider":
 			// The profile's bridge, joined or started as its own launch does,
 			// and held for this session until it ends (or evicted if it dies).
 			b, err := acquireBridge(dir, filepath.Dir(core), logPath, pick.Word, io.Discard)
 			if err != nil {
-				return agentproxy.Target{}, err
+				return agentproxy.Target{}, holds, err
 			}
 			auth := filepath.Join(dir, "auth", pick.Word)
 			h.mu.Lock()
-			h.bridges, h.auth = append(h.bridges, b), append(h.auth, auth)
+			h.bridges = append(h.bridges, heldBridge{b: b, auth: auth})
 			h.mu.Unlock()
-			*heldBridge = b
-			*heldAuth = auth
+			holds.sb, holds.sbAuth = b, auth
 			t.Base, t.Key = &url.URL{Scheme: "http", Host: "127.0.0.1:" + b.Port}, b.Key
-			return t, nil
+			return t, holds, nil
 		case "token":
 			if t.OAuth, _ = envGet(env, "CLAUDE_CODE_OAUTH_TOKEN"); t.OAuth == "" {
-				return agentproxy.Target{}, errors.New("no OAuth token")
+				return agentproxy.Target{}, holds, errors.New("no OAuth token")
 			}
-			return t, nil
+			return t, holds, nil
 		}
 		t.Key, _ = envGet(env, "ANTHROPIC_API_KEY")
 		base, _ := envGet(env, "ANTHROPIC_BASE_URL")
 		b, native := nativeBase(base)
 		if t.Base, err = url.Parse(b); err != nil || t.Base.Host == "" {
-			return agentproxy.Target{}, fmt.Errorf("profile %s has no usable base URL", pick.Word)
+			return agentproxy.Target{}, holds, fmt.Errorf("profile %s has no usable base URL", pick.Word)
 		}
 		if native {
-			return t, nil
+			return t, holds, nil
 		}
 		// The adapter is the one every session of this profile and model shares,
 		// held for this session until it ends. It is a subagent's route, not the
@@ -355,29 +365,29 @@ func (h *agentHop) resolver(l *launcher) func(agentproxy.Pick) (agentproxy.Targe
 			if mapped := modelid.TrimWindowMarker(t.Tiers[adapterModel]); mapped != "" {
 				adapterModel = mapped
 			} else if pick.Strict {
-				return agentproxy.Target{}, fmt.Errorf("explicit pick %s/%s has no concrete model configured for tier %q; pass a full model ID", pick.Word, pick.Model, adapterModel)
+				return agentproxy.Target{}, holds, agentproxy.ErrNoConcreteModel(pick.Word, pick.Model, adapterModel)
 			}
 		}
 		sa, ok := util.AcquireAdapterForSubagent(core, filepath.Join(dir, "auth"), pick.Word, adapterModel, filepath.Join(dir, pick.Word+".conf"), io.Discard)
 		if !ok {
-			return agentproxy.Target{}, fmt.Errorf("adapter for %s did not start", pick.Word)
+			return agentproxy.Target{}, holds, fmt.Errorf("adapter for %s did not start", pick.Word)
 		}
 		port := sa.Port
 		if sa.Native {
 			port = ""
 		} else if port == "" {
 			sa.Release()
-			return agentproxy.Target{}, fmt.Errorf("adapter for %s named no port", pick.Word)
+			return agentproxy.Target{}, holds, fmt.Errorf("adapter for %s named no port", pick.Word)
 		} else {
 			h.mu.Lock()
 			h.adapters = append(h.adapters, sa)
 			h.mu.Unlock()
-			*held = sa
+			holds.sa = sa
 		}
 		if port != "" { // else the endpoint serves this model as it is
 			t.Base = &url.URL{Scheme: "http", Host: "127.0.0.1:" + port}
 		}
-		return t, nil
+		return t, holds, nil
 	}
 	return func(pick agentproxy.Pick) (agentproxy.Target, error) {
 		// A gateway's adapter is started for one model (its translator is the
@@ -385,8 +395,7 @@ func (h *agentHop) resolver(l *launcher) func(agentproxy.Pick) (agentproxy.Targe
 		id := pick.Word + "\x00" + pick.Model
 		var (
 			dead       *util.SharedAdapter
-			deadBridge *util.SharedBridge
-			deadAuth   string
+			deadBridge heldBridge
 		)
 		h.mu.Lock()
 		e := h.targets[id]
@@ -396,32 +405,21 @@ func (h *agentHop) resolver(l *launcher) func(agentproxy.Pick) (agentproxy.Targe
 				h.adapters = slices.DeleteFunc(h.adapters, func(a *util.SharedAdapter) bool { return a == dead })
 			}
 			if e != nil && e.sb != nil {
-				deadBridge, deadAuth = e.sb, e.sbAuth
-				for i, b := range h.bridges {
-					if b == deadBridge {
-						h.bridges = slices.Delete(h.bridges, i, i+1)
-						h.auth = slices.Delete(h.auth, i, i+1)
-						break
-					}
-				}
+				deadBridge = heldBridge{b: e.sb, auth: e.sbAuth}
+				h.bridges = slices.DeleteFunc(h.bridges, func(hb heldBridge) bool { return hb.b == deadBridge.b })
 			}
 			e = &target{}
 			h.targets[id] = e
 		}
 		h.mu.Unlock()
 		dead.Release() // outside h.mu: it takes the adapter's file locks
-		if deadBridge != nil {
-			deadBridge.Release(deadAuth)
+		if deadBridge.b != nil {
+			deadBridge.b.Release(deadBridge.auth)
 		}
 		e.once.Do(func() {
-			var (
-				sa     *util.SharedAdapter
-				sb     *util.SharedBridge
-				sbAuth string
-			)
-			t, err := resolve(pick, &sa, &sb, &sbAuth)
+			t, holds, err := resolve(pick)
 			h.mu.Lock()
-			e.t, e.err, e.at, e.sub, e.sa, e.sb, e.sbAuth = t, err, time.Now(), t.OAuth != "", sa, sb, sbAuth
+			e.t, e.err, e.at, e.sub, e.sa, e.sb, e.sbAuth = t, err, time.Now(), t.OAuth != "", holds.sa, holds.sb, holds.sbAuth
 			h.mu.Unlock()
 		})
 		h.mu.Lock()

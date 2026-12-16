@@ -329,7 +329,8 @@ func sessionTarget(sessions, session string) string {
 	return ""
 }
 
-func isFirstPartyHost(host string) bool {
+// IsFirstPartyHost reports whether host names Anthropic's own API endpoint.
+func IsFirstPartyHost(host string) bool {
 	return strings.EqualFold(strings.TrimSuffix(host, "."), anthropicHost)
 }
 
