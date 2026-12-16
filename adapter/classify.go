@@ -444,7 +444,7 @@ func classifyLocked(base, key, cache, required string, auto bool) ([]Row, error)
 					known[r.Model] = prev
 					return
 				}
-				if (r.Dialect == "chat" || r.Dialect == "chat-noreason") && r.Cap == nil && prev.Cap != nil {
+				if auto && (r.Dialect == "chat" || r.Dialect == "chat-noreason") && r.Cap == nil && prev.Cap != nil {
 					r.Cap = prev.Cap
 				}
 			}

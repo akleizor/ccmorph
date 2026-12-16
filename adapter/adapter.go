@@ -169,8 +169,7 @@ func TranslatorVerdict(base, cacheDir, model, listing string) (needed, known boo
 		}
 		if rows[idx].staleFallback {
 			if d := declaredDialect(data, m); declaredUpgrades(d) {
-				rows[idx].Dialect = d
-				rows[idx].staleFallback = false
+				rows[idx] = Row{Model: m, Dialect: d}
 			}
 		}
 		return true

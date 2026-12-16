@@ -600,24 +600,24 @@ func TestProxyForkStripsInheritedParentThinkingAcrossTurnsAndKeepsOwn(t *testing
 func TestRewriteBodyForPickAppliesProfileTiersAndRejectsBareTierOnStrict(t *testing.T) {
 	body := []byte(`{"model":"claude-opus-5-5","messages":[{"role":"user","content":"hi"}]}`)
 	tGateway := Target{Base: &url.URL{Scheme: "https", Host: "gw.example"}, Tiers: map[string]string{"opus": "deepseek-reasoner"}}
-	out, err := rewriteBodyForPick(body, Pick{Word: "ds", Strict: true}, tGateway, false)
+	out, _, err := rewriteBodyForPick(body, Pick{Word: "ds", Strict: true}, tGateway, false)
 	if err != nil || !strings.Contains(string(out), `"deepseek-reasoner"`) {
 		t.Fatalf("profile-only pin must apply target tiers: out=%s err=%v", out, err)
 	}
 
 	tDefault := Target{Base: &url.URL{Scheme: "https", Host: "gw.example"}, DefaultModel: "deepseek-chat"}
-	out2, err := rewriteBodyForPick(body, Pick{Word: "ds", Strict: true}, tDefault, false)
+	out2, _, err := rewriteBodyForPick(body, Pick{Word: "ds", Strict: true}, tDefault, false)
 	if err != nil || !strings.Contains(string(out2), `"deepseek-chat"`) {
 		t.Fatalf("profile-only pin without tiers must apply DefaultModel: out=%s err=%v", out2, err)
 	}
 	// Same-profile profile-only pin must keep the session's current model instead of switching to DefaultModel.
-	outSame, err := rewriteBodyForPick(body, Pick{Word: "ds", Strict: true}, tDefault, true)
+	outSame, _, err := rewriteBodyForPick(body, Pick{Word: "ds", Strict: true}, tDefault, true)
 	if err != nil || !strings.Contains(string(outSame), `"claude-opus-5-5"`) {
 		t.Fatalf("same-profile profile-only pin must keep current model: out=%s err=%v", outSame, err)
 	}
 
 	tAccount := Target{Base: &url.URL{Scheme: "https", Host: anthropicHost}}
-	if _, err := rewriteBodyForPick(body, Pick{Word: "kathy", Model: "sonnet", Strict: true}, tAccount, false); err == nil {
+	if _, _, err := rewriteBodyForPick(body, Pick{Word: "kathy", Model: "sonnet", Strict: true}, tAccount, false); err == nil {
 		t.Fatal("strict bare tier alias with no concrete model should fail closed instead of sending bare 'sonnet'")
 	}
 }

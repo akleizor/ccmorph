@@ -758,7 +758,14 @@ func (e *Edge) applyRoute(method string, d *decision, p *ordjson.Obj, asked stri
 		// expiry or edge restart), inherited parent turns in messages[:ForkPrefix]
 		// carry the parent's reasoning blocks; strip only that prefix (when
 		// history has not been compacted shorter than ForkPrefix) so the fork's
-		// own turns at messages[ForkPrefix:] keep their signatures.
+		// own turns at messages[ForkPrefix:] keep their signatures. Once
+		// compaction shrinks a non-empty history below ForkPrefix, permanently
+		// clear ForkPrefix on disk so subsequent turns never strip the fork's own
+		// history after it grows back past the old boundary.
+		if es.pick.ForkPrefix > 0 && len(msgs) > 0 && len(msgs) < es.pick.ForkPrefix {
+			clearForkPrefix(e.AgentsDir(), es.agent)
+			es.pick.ForkPrefix = 0
+		}
 		if !switched && es.pick.ForkPrefix > 0 && pin.forkCross && len(msgs) >= es.pick.ForkPrefix {
 			changed = stripThinkingPrefix(p, es.pick.ForkPrefix, true) || changed
 		}

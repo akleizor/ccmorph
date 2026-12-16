@@ -419,4 +419,43 @@ func TestPreToolUseStrictPinEdgeCasesAndHardening(t *testing.T) {
 	if out.Len() != 0 {
 		t.Fatalf("non-@ccmorph call with router disabled should emit nothing, got %q", out.String())
 	}
+
+	// 7. Non-edge agentproxy path must NOT treat model_map tier keys as configured tiers
+	// (only Edge reads model_map; agentproxy reads env tier keys only).
+	if err := os.WriteFile(filepath.Join(root, "gwmap.conf"), []byte("type=apikey\nbase_url=https://gw.example\nmodel_map={\"sonnet\":\"gpt-x\"}\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	out.Reset()
+	PreToolUse(strings.NewReader(`{"session_id":"s1","tool_name":"Agent","tool_use_id":"tu5","tool_input":{"prompt":"@ccmorph gwmap/sonnet\nWork"}}`), &out)
+	if hso := decodeHookOutput(t, out.String()); hso["permissionDecision"] != "deny" {
+		t.Fatalf("agentproxy bare tier backed only by model_map must deny upfront: %#v", hso)
+	}
+
+	// 8. Edge route bare tier configured in edges/<route>.json (e.g. rc-hosts --tier)
+	// must be allowed even when the route's profile conf omits that tier env.
+	t.Setenv("CCMORPH_EDGE_ROUTE_ENV", "1")
+	t.Setenv("HTTPS_PROXY", "http://127.0.0.1:47670")
+	t.Setenv("CLAUDE_CONFIG_DIR", filepath.Join(root, "profiles", "here"))
+	edgesDir := filepath.Join(rcBridge(), "edges")
+	if err := os.MkdirAll(edgesDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(edgesDir, "gw.json"), []byte(`{"pid":1,"port":47670,"route":"gw","tiers":{"fable":"gpt-6.2-astra"}}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	out.Reset()
+	PreToolUse(strings.NewReader(`{"session_id":"s1","tool_name":"Agent","tool_use_id":"tu6","tool_input":{"prompt":"@ccmorph gw/fable\nReview"}}`), &out)
+	if hso := decodeHookOutput(t, out.String()); hso["permissionDecision"] == "deny" {
+		t.Fatalf("edge route bare tier declared in edges/<route>.json must be allowed: %#v", hso)
+	}
+
+	// 9. Edge account bare tier on a fork must check account-tiers.json, not profile conf env.
+	if err := os.WriteFile(filepath.Join(root, "here.conf"), []byte("type=sub\nenv.ANTHROPIC_DEFAULT_SONNET_MODEL=claude-sonnet-5-5\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	out.Reset()
+	PreToolUse(strings.NewReader(`{"session_id":"s1","tool_name":"Agent","tool_use_id":"tu7","tool_input":{"prompt":"@ccmorph here/sonnet\nFork work","subagent_type":"fork"}}`), &out)
+	if hso := decodeHookOutput(t, out.String()); hso["permissionDecision"] != "deny" {
+		t.Fatalf("edge account fork bare tier without account-tiers.json must deny upfront: %#v", hso)
+	}
 }
