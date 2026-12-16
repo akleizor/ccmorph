@@ -884,3 +884,68 @@ func TestSyncAuthSymlinkValidationAndRevalidation(t *testing.T) {
 		t.Fatalf("dst symlink not restored: target=%q err=%v", target, err)
 	}
 }
+
+func TestExtractSystemTextNativeAgyMode(t *testing.T) {
+	billing := map[string]any{"type": "text", "text": "x-anthropic-billing-header: cc_version=2.1.337; cc_entrypoint=cli;"}
+	sdkID := map[string]any{"type": "text", "text": "You are a Claude agent, built on Anthropic's Claude Agent SDK."}
+	cliID := map[string]any{"type": "text", "text": "You are Claude Code, Anthropic's official CLI for Claude, running within the Claude Agent SDK."}
+	harness := map[string]any{"type": "text", "text": "\nYou are an interactive agent that helps users.\n\n# Harness\n - Text output\n"}
+	custom := map[string]any{"type": "text", "text": "You are a strict SQL reviewer."}
+
+	if got := extractSystemText([]any{billing, sdkID, harness}, false); got != "" {
+		t.Fatalf("default SDK system prompt must yield empty baseSys in native mode, got %q", got)
+	}
+	if got := extractSystemText([]any{billing, cliID, harness}, false); got != "" {
+		t.Fatalf("default CLI system prompt must yield empty baseSys in native mode, got %q", got)
+	}
+	if got := extractSystemText([]any{billing, sdkID, custom}, false); got != "You are a strict SQL reviewer." {
+		t.Fatalf("custom --system-prompt must be preserved in native mode, got %q", got)
+	}
+	if got := extractSystemText([]any{custom}, false); got != "You are a strict SQL reviewer." {
+		t.Fatalf("non-Claude-Code API block array must be preserved verbatim, got %q", got)
+	}
+	if got := extractSystemText([]any{cliID, harness}, false); !strings.Contains(got, "# Harness") {
+		t.Fatalf("block array without billing header must be preserved verbatim, got %q", got)
+	}
+	customMention := map[string]any{"type": "text", "text": "Review PRs for the Claude Agent SDK docs."}
+	if got := extractSystemText([]any{billing, sdkID, customMention}, false); got != "Review PRs for the Claude Agent SDK docs." {
+		t.Fatalf("custom prompt mentioning SDK must not be falsely dropped, got %q", got)
+	}
+	if got := extractSystemText("Summarize this conversation.", false); got != "Summarize this conversation." {
+		t.Fatalf("plain string system prompt must be preserved verbatim, got %q", got)
+	}
+	if got := extractSystemText([]any{billing, sdkID, harness}, true); !strings.Contains(got, "# Harness") || strings.Contains(got, "x-anthropic-billing-header:") {
+		t.Fatalf("appendClientSystem=true must keep client harness while stripping billing header, got %q", got)
+	}
+
+	// End-to-end ACP check: a default Claude Code request with tools sends only the
+	// tool bridge in systemPrompt.append and omits Claude Code's built-in identity/harness.
+	agy, logPath, _ := fullCapACPAgy(t, "")
+	s := &Server{Agy: agy, WorkDir: t.TempDir()}
+	t.Cleanup(s.Close)
+
+	body, _ := json.Marshal(map[string]any{
+		"model":    "model-alpha",
+		"system":   []any{billing, sdkID, harness},
+		"tools":    []any{map[string]any{"name": "Read", "description": "Read a file", "input_schema": map[string]any{"type": "object"}}},
+		"messages": []any{map[string]any{"role": "user", "content": "hello"}},
+	})
+	rec := httptest.NewRecorder()
+	s.Handler().ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/v1/messages", bytes.NewReader(body)))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("native agy system mode turn status=%d body=%s", rec.Code, rec.Body.String())
+	}
+	logRaw, _ := os.ReadFile(logPath)
+	var appended string
+	for _, line := range strings.Split(string(logRaw), "\n") {
+		if strings.Contains(line, `"method":"session/new"`) {
+			appended = acpLineAppend(t, line)
+		}
+	}
+	if strings.Contains(appended, "Claude Agent SDK") || strings.Contains(appended, "# Harness") {
+		t.Fatalf("systemPrompt.append must not include Claude Code built-in prompt in native mode:\n%s", appended)
+	}
+	if !strings.Contains(appended, "Read") {
+		t.Fatalf("systemPrompt.append must still carry tool bridge instructions:\n%s", appended)
+	}
+}

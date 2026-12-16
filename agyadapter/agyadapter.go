@@ -67,16 +67,19 @@ type Result struct {
 
 // Server answers Anthropic requests from agy turns. Agy is the CLI to run,
 // Key (when set) must match the caller's x-api-key or bearer token, WorkDir
-// (when set) isolates agy's working directory from the bridge daemon, and
-// SessionStorePath persists opaque session metadata across restarts.
+// (when set) isolates agy's working directory from the bridge daemon,
+// SessionStorePath persists opaque session metadata across restarts, and
+// AppendClientSystem opts out of native agy system-prompt mode by forwarding
+// Claude Code's built-in identity and harness prompt blocks verbatim.
 type Server struct {
-	Agy              string
-	Key              string
-	WorkDir          string
-	ModelsTTL        time.Duration
-	SessionStorePath string
-	PathLog          io.Writer
-	BinaryID         string
+	Agy                string
+	Key                string
+	WorkDir            string
+	ModelsTTL          time.Duration
+	SessionStorePath   string
+	PathLog            io.Writer
+	BinaryID           string
+	AppendClientSystem bool
 
 	mu             sync.Mutex
 	cachedModels   []Model
@@ -501,7 +504,7 @@ func (s *Server) buildMessagesPrompt(req messagesRequest) (preparedTurn, error) 
 	pt.disableParallel = req.ToolChoice != nil && req.ToolChoice.DisableParallelToolUse
 	schema := resolveJSONSchema(req)
 	pt.hasJSONSchema = schema != ""
-	pt.baseSys = extractSystemText(req.System)
+	pt.baseSys = extractSystemText(req.System, s.AppendClientSystem)
 	// Flatten messages once before selecting the tool tag so we can look up any
 	// persisted session's tool_tag across bridge restarts without flattening twice.
 	bare, media, msgHashes, singleUser := flattenMessages(req.Messages, nil)
@@ -510,12 +513,7 @@ func (s *Server) buildMessagesPrompt(req messagesRequest) (preparedTurn, error) 
 	pt.msgHashes = msgHashes
 	if len(tools) > 0 {
 		if schema != "" {
-			schemaNote := jsonSchemaInstruction(schema, true)
-			if pt.baseSys != "" {
-				pt.baseSys += "\n\n" + schemaNote
-			} else {
-				pt.baseSys = schemaNote
-			}
+			pt.baseSys = appendPromptBlock(pt.baseSys, jsonSchemaInstruction(schema, true))
 		}
 		pt.hasActiveTools = true
 		pt.fp = acpSessionFingerprint(model, pt.cliJSONSchema, pt.baseSys)
@@ -528,23 +526,14 @@ func (s *Server) buildMessagesPrompt(req messagesRequest) (preparedTurn, error) 
 		} else {
 			pt.tag = newToolTag()
 		}
-		preamble := formatToolInstructions(pt.tag, tools)
-		if pt.baseSys != "" {
-			pt.sys = preamble + "\n\n" + pt.baseSys
-		} else {
-			pt.sys = preamble
-		}
+		pt.sys = appendPromptBlock(formatToolInstructions(pt.tag, tools), pt.baseSys)
 		pt.toolFooter = formatToolFooter(pt.tag, tools)
 		pt.toolChoiceNote = toolChoiceRule(req.ToolChoice)
 	} else {
 		pt.cliJSONSchema = schema
 		if len(req.Tools) > 0 && req.ToolChoice != nil && req.ToolChoice.Type == "none" {
 			const noToolsNote = "Do not invoke any tools (neither client tools nor your own built-in tools); answer in plain text only."
-			if pt.baseSys != "" {
-				pt.baseSys = noToolsNote + "\n\n" + pt.baseSys
-			} else {
-				pt.baseSys = noToolsNote
-			}
+			pt.baseSys = appendPromptBlock(noToolsNote, pt.baseSys)
 		}
 		pt.sys = pt.baseSys
 		pt.fp = acpSessionFingerprint(model, pt.cliJSONSchema, pt.baseSys)
@@ -864,10 +853,44 @@ func flattenMessages(msgs []message, toolNames map[string]string) (bare string, 
 // extractSystemText flattens req.System while stripping Claude Code's per-turn
 // x-anthropic-billing-header block (which rotates cch=/cc_turn_index= on every
 // request and has no meaning to agy, otherwise breaking stateful continuation).
-func extractSystemText(v any) string {
-	raw := textOf(v)
+//
+// When appendClientSystem is false (the default), Claude Code's built-in client
+// identity and harness system prompt blocks are omitted so agy's own native
+// system prompt governs the agent without conflicting identities or duplicate
+// instructions. Custom system prompts (e.g. --system-prompt, compaction, custom
+// subagents, or non-Claude-Code API callers) and all user context in messages
+// (CLAUDE.md, AGENTS.md, skills, MCP instructions) remain intact.
+func extractSystemText(v any, appendClientSystem bool) string {
+	blocks, isSlice := v.([]any)
+	if !isSlice {
+		return stripBillingHeaderLines(textOf(v))
+	}
+	rawTexts := make([]string, 0, len(blocks))
+	hasBillingHeader := false
+	for _, blk := range blocks {
+		t := textOf([]any{blk})
+		if strings.Contains(t, "x-anthropic-billing-header:") {
+			hasBillingHeader = true
+		}
+		rawTexts = append(rawTexts, t)
+	}
+	kept := make([]string, 0, len(rawTexts))
+	for _, t := range rawTexts {
+		cleaned := stripBillingHeaderLines(t)
+		if cleaned == "" {
+			continue
+		}
+		if !appendClientSystem && hasBillingHeader && (isClaudeCodeIdentityBlock(cleaned) || isClaudeCodeHarnessBlock(cleaned)) {
+			continue
+		}
+		kept = append(kept, cleaned)
+	}
+	return strings.TrimSpace(strings.Join(kept, "\n"))
+}
+
+func stripBillingHeaderLines(raw string) string {
 	if !strings.Contains(raw, "x-anthropic-billing-header:") {
-		return raw
+		return strings.TrimSpace(raw)
 	}
 	lines := strings.Split(raw, "\n")
 	kept := make([]string, 0, len(lines))
@@ -878,6 +901,18 @@ func extractSystemText(v any) string {
 		kept = append(kept, line)
 	}
 	return strings.TrimSpace(strings.Join(kept, "\n"))
+}
+
+func isClaudeCodeIdentityBlock(s string) bool {
+	if len(s) >= 300 || strings.ContainsRune(s, '\n') {
+		return false
+	}
+	return strings.HasPrefix(s, "You are Claude Code") || strings.HasPrefix(s, "You are a Claude agent")
+}
+
+func isClaudeCodeHarnessBlock(s string) bool {
+	return strings.HasPrefix(s, "You are an interactive agent") ||
+		strings.Contains(s, "\n# Harness\n")
 }
 
 // toolNamesByUseID indexes tool_use id -> tool name across prior assistant
