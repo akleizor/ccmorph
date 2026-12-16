@@ -1,6 +1,7 @@
 package agentproxy
 
 import (
+	"bytes"
 	"crypto/rand"
 	"crypto/sha256"
 	"encoding/hex"
@@ -12,8 +13,46 @@ import (
 	"regexp"
 	"sort"
 	"strings"
+	"sync"
 	"time"
 )
+
+type agentLockEntry struct {
+	mu   sync.Mutex
+	refs int
+}
+
+var (
+	agentLocksMu sync.Mutex
+	agentLocks   = map[string]*agentLockEntry{}
+)
+
+// lockAgent serializes Bound/Claim transitions for one (dir, agent) pair within
+// the proxy process so concurrent first requests of a fork subagent cannot
+// observe the window between renaming pending -> .claim-*.tmp and publishing
+// <agent>.json.
+func lockAgent(dir, agent string) func() {
+	key := dir + "\x00" + agent
+	agentLocksMu.Lock()
+	e := agentLocks[key]
+	if e == nil {
+		e = &agentLockEntry{}
+		agentLocks[key] = e
+	}
+	e.refs++
+	agentLocksMu.Unlock()
+
+	e.mu.Lock()
+	return func() {
+		e.mu.Unlock()
+		agentLocksMu.Lock()
+		e.refs--
+		if e.refs == 0 {
+			delete(agentLocks, key)
+		}
+		agentLocksMu.Unlock()
+	}
+}
 
 // The pick protocol the router's PreToolUse hook and a proxy share: the hook
 // writes {word, model} to <dir>/pending/<session id>/<sha256 of the agent's
@@ -94,9 +133,28 @@ func findMarkerInTexts(texts []string) (string, bool) {
 	return found, found != ""
 }
 
+// boundOrClaim serializes the Bound -> Claim transition for one (dir, agent)
+// pair so concurrent first requests of a fork subagent cannot observe the
+// window between pending removal and bound publication.
+func boundOrClaim(dir, session, agent string, plain []byte, now time.Time) (Pick, bool) {
+	unlock := lockAgent(dir, agent)
+	defer unlock()
+	if pick, ok := Bound(dir, agent); ok {
+		return pick, true
+	}
+	if plain != nil {
+		return Claim(dir, session, agent, plain, now)
+	}
+	return Pick{}, false
+}
+
 // FindPinMarker reports the explicit strict pin marker carried by the agent
-// request body (Messages[0] for fresh subagents, Messages[len-1] for forks).
+// request body (Messages[len-1] first for forks, then Messages[0] for fresh or
+// resumed subagents whose bound file was cleaned up).
 func FindPinMarker(body []byte) (string, bool) {
+	if !bytes.Contains(body, []byte("[ccmorph-pin:")) {
+		return "", false
+	}
 	var payload struct {
 		Messages []struct {
 			Content json.RawMessage `json:"content"`
@@ -105,11 +163,14 @@ func FindPinMarker(body []byte) (string, bool) {
 	if json.Unmarshal(body, &payload) != nil || len(payload.Messages) == 0 {
 		return "", false
 	}
-	idx := 0
-	if len(payload.Messages) > 1 {
-		idx = len(payload.Messages) - 1
+	last := len(payload.Messages) - 1
+	if id, ok := findMarkerInTexts(messageTexts(payload.Messages[last].Content)); ok {
+		return id, true
 	}
-	return findMarkerInTexts(messageTexts(payload.Messages[idx].Content))
+	if last > 0 {
+		return findMarkerInTexts(messageTexts(payload.Messages[0].Content))
+	}
+	return "", false
 }
 
 // Pick is where one subagent's requests go: a switch word (a profile name for

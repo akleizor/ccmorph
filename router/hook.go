@@ -124,12 +124,13 @@ func frontmatterModel(doc string) string {
 // default, which is what a Remote Control edge serves when it passes the
 // aliases through as real Claude ids.
 func aliasFor(profile, model string) string {
+	want := modelid.TrimWindowMarker(model)
 	for _, a := range modelid.TierWords {
 		v := os.Getenv(modelid.TierEnvKey(a))
 		if v == "" {
 			v = profileTier(profile, a)
 		}
-		if v != "" && modelid.TrimWindowMarker(v) == model || v == "" && model == a {
+		if v != "" && modelid.TrimWindowMarker(v) == want || v == "" && want == a {
 			return a
 		}
 	}
@@ -205,15 +206,15 @@ func PreToolUse(in io.Reader, w io.Writer) {
 	if os.Getenv(WorkerEnv) == "1" { // a worker's own subagents run as it asked
 		return
 	}
+	c, err := LoadConfig()
+	if err != nil || !c.Enabled {
+		return
+	}
 	unrouted := func(reason string) {
 		outcomeAppend(Row{"ts": nowSec(), "event": "unrouted", "reason": reason, "tool_use_id": ev.ToolUseID})
 	}
 	if str("model") != "" || str("subagent_type") == "fork" || agentPinnedModel(str("subagent_type")) != "" {
 		unrouted("pinned")
-		return
-	}
-	c, err := LoadConfig()
-	if err != nil || !c.Enabled {
 		return
 	}
 	session := sessionProfile(ev.SessionID)

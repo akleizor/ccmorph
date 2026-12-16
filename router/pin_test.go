@@ -367,3 +367,56 @@ func TestPreToolUseNonForkBareTierPinPreservesAliasForFirstPartyResolution(t *te
 		t.Fatalf("non-fork bare tier pin on unremapped first-party profile should keep model=sonnet for Claude Code to resolve, got %#v", upd)
 	}
 }
+
+func TestPreToolUseStrictPinEdgeCasesAndHardening(t *testing.T) {
+	root := hookEnv(t, false)
+	proxyDir := filepath.Join(t.TempDir(), "agents")
+	t.Setenv(agentproxy.DirEnv, proxyDir)
+	t.Setenv(modelid.TierEnvKey("opus"), "")
+	t.Setenv(modelid.TierEnvKey("sonnet"), "")
+
+	// Gateway profile with no tiers configured.
+	if err := os.WriteFile(filepath.Join(root, "gw.conf"), []byte("type=apikey\nbase_url=https://gw.example\napi_key=k\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. Non-fork bare tier on unconfigured gateway must deny upfront (never keep model=opus).
+	var out bytes.Buffer
+	PreToolUse(strings.NewReader(`{"session_id":"s1","tool_name":"Agent","tool_use_id":"tu1","tool_input":{"prompt":"@ccmorph gw/opus\nReview"}}`), &out)
+	if hso := decodeHookOutput(t, out.String()); hso["permissionDecision"] != "deny" {
+		t.Fatalf("non-fork unconfigured gateway bare tier must deny upfront: %#v", hso)
+	}
+
+	// 2. First-party bare tier on fork (no tier override) must deny upfront instead of 502ing mid-flight.
+	out.Reset()
+	PreToolUse(strings.NewReader(`{"session_id":"s1","tool_name":"Agent","tool_use_id":"tu2","tool_input":{"prompt":"@ccmorph there/sonnet\nReview","subagent_type":"fork"}}`), &out)
+	if hso := decodeHookOutput(t, out.String()); hso["permissionDecision"] != "deny" {
+		t.Fatalf("first-party bare tier on fork must deny upfront: %#v", hso)
+	}
+
+	// 3. Resumed agent cannot be silently re-pinned.
+	out.Reset()
+	PreToolUse(strings.NewReader(`{"session_id":"s1","tool_name":"Agent","tool_use_id":"tu3","tool_input":{"prompt":"@ccmorph there/claude-fable-5-2\nContinue","resume":"agent-old"}}`), &out)
+	if hso := decodeHookOutput(t, out.String()); hso["permissionDecision"] != "deny" {
+		t.Fatalf("resumed agent with @ccmorph pin must deny upfront: %#v", hso)
+	}
+
+	// 4. Leading whitespace-only line before @ccmorph is parsed and stripped.
+	pin, found, err := parseAgentPin("  \t \n@ccmorph there/claude-fable-5-2\nCheck")
+	if err != nil || !found || pin.Profile != "there" || pin.Model != "claude-fable-5-2" || pin.Prompt != "Check" {
+		t.Fatalf("whitespace-only leading line broke parseAgentPin: pin=%+v found=%v err=%v", pin, found, err)
+	}
+
+	// 5. Same-profile [1m] window marker matches aliasFor natively.
+	t.Setenv(modelid.TierEnvKey("opus"), "claude-opus-5-5")
+	if got := aliasFor("here", "claude-opus-5-5[1m]"); got != "opus" {
+		t.Fatalf("aliasFor should trim [1m] on requested model, got %q", got)
+	}
+
+	// 6. Non-@ccmorph fork/pinned calls when router is disabled must be a zero-output no-op.
+	out.Reset()
+	PreToolUse(strings.NewReader(`{"session_id":"s1","tool_name":"Agent","tool_use_id":"tu4","tool_input":{"prompt":"Plain task","subagent_type":"fork"}}`), &out)
+	if out.Len() != 0 {
+		t.Fatalf("non-@ccmorph call with router disabled should emit nothing, got %q", out.String())
+	}
+}

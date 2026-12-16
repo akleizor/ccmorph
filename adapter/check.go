@@ -32,7 +32,7 @@ var Routes = []string{"anthropic", "responses", "chat"}
 func CachedRoute(base, profileDirs, model string) string {
 	upstream := strings.TrimRight(base, "/")
 	for _, r := range cachedRows(upstream, cachePath(profileDirs, upstream)) {
-		if r.Model != model {
+		if r.Model != model || r.staleFallback {
 			continue
 		}
 		switch r.Dialect {

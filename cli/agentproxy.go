@@ -343,6 +343,14 @@ func (h *agentHop) resolver(l *launcher) func(agentproxy.Pick) (agentproxy.Targe
 		if adapterModel == "" {
 			adapterModel = t.DefaultModel
 		}
+		if adapterModel == "" {
+			for _, tier := range modelid.TierWords {
+				if mapped := modelid.TrimWindowMarker(t.Tiers[tier]); mapped != "" {
+					adapterModel = mapped
+					break
+				}
+			}
+		}
 		if modelid.IsTier(adapterModel) {
 			if mapped := modelid.TrimWindowMarker(t.Tiers[adapterModel]); mapped != "" {
 				adapterModel = mapped

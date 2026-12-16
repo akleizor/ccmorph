@@ -1,13 +1,16 @@
 package router
 
 import (
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
+	"net/url"
 	"os"
 	"slices"
 	"strings"
 	"time"
+	"unicode"
 
 	"github.com/akleizor/ccmorph/agentproxy"
 	"github.com/akleizor/ccmorph/profile"
@@ -52,7 +55,7 @@ func inputString(m map[string]any, k string) string {
 // PreToolUse denies the call rather than leaking the raw directive or silently
 // falling back to another model.
 func parseAgentPin(prompt string) (pin agentPin, found bool, err error) {
-	prompt = strings.TrimLeft(prompt, "\r\n")
+	prompt = strings.TrimLeftFunc(prompt, unicode.IsSpace)
 	line, rest, hasNL := strings.Cut(prompt, "\n")
 	trimmed := strings.TrimSpace(strings.TrimSuffix(line, "\r"))
 	if trimmed != "@ccmorph" && !strings.HasPrefix(trimmed, "@ccmorph ") && !strings.HasPrefix(trimmed, "@ccmorph\t") {
@@ -138,7 +141,66 @@ func denyPin(w io.Writer, pin agentPin, format string, args ...any) {
 // pins outside an edge require an active agent proxy) and NEVER silently fall
 // back to another profile or model: if the requested route cannot be served,
 // the tool call is denied with a clear reason.
+func isFirstPartyConf(conf map[string]string) bool {
+	switch conf["type"] {
+	case "sub", "token":
+		return true
+	case "provider":
+		return false
+	}
+	base := strings.TrimSpace(conf["base_url"])
+	if base == "" {
+		base = strings.TrimSpace(conf["env.ANTHROPIC_BASE_URL"])
+	}
+	if base == "" {
+		return true
+	}
+	u, err := url.Parse(base)
+	return err == nil && strings.EqualFold(u.Hostname(), "api.anthropic.com")
+}
+
+func parseConfModelMap(conf map[string]string) map[string]string {
+	raw := strings.TrimSpace(conf["model_map"])
+	if raw == "" {
+		return nil
+	}
+	var mm map[string]string
+	if json.Unmarshal([]byte(raw), &mm) != nil {
+		return nil
+	}
+	return mm
+}
+
+func hasConfiguredTier(conf, modelMap map[string]string, tier string) bool {
+	return strings.TrimSpace(conf["env."+modelid.TierEnvKey(tier)]) != "" || strings.TrimSpace(modelMap[tier]) != ""
+}
+
+func hasAnyConfiguredTier(conf, modelMap map[string]string) bool {
+	for _, t := range modelid.TierWords {
+		if hasConfiguredTier(conf, modelMap, t) {
+			return true
+		}
+	}
+	return false
+}
+
+func denyBareTierGap(w io.Writer, pin agentPin, firstParty, edgeAccountTier bool) bool {
+	if !firstParty {
+		denyPin(w, pin, "profile %q has no model configured for tier %q; pass a full model ID", pin.Profile, pin.Model)
+		return true
+	}
+	if !edgeAccountTier {
+		denyPin(w, pin, "pass a full model ID when pinning tier %q on a fork or remapped session", pin.Model)
+		return true
+	}
+	return false
+}
+
 func routeAgentPin(w io.Writer, sessionID string, toolInput map[string]any, pin agentPin) {
+	if inputString(toolInput, "resume") != "" {
+		denyPin(w, pin, "cannot re-pin a resumed agent; start a new Agent call instead")
+		return
+	}
 	if pin.Model == "" {
 		pin.Model = inputString(toolInput, "model")
 	}
@@ -185,6 +247,8 @@ func routeAgentPin(w io.Writer, sessionID string, toolInput map[string]any, pin 
 		})
 	}
 
+	firstParty := isFirstPartyConf(conf)
+	modelMap := parseConfModelMap(conf)
 	session := sessionProfile(sessionID)
 	isFork := inputString(toolInput, "subagent_type") == "fork"
 	_, hasEdge := edgePort()
@@ -202,7 +266,11 @@ func routeAgentPin(w io.Writer, sessionID string, toolInput map[string]any, pin 
 		}
 		if !isFork {
 			if modelid.IsTier(pin.Model) {
-				allow(pin.Model, "")
+				if firstParty || hasConfiguredTier(conf, modelMap, pin.Model) {
+					allow(pin.Model, "")
+					return
+				}
+				denyPin(w, pin, "profile %q has no model configured for tier %q; pass a full model ID", pin.Profile, pin.Model)
 				return
 			}
 			if alias := aliasFor(session, pin.Model); alias != "" {
@@ -212,16 +280,19 @@ func routeAgentPin(w io.Writer, sessionID string, toolInput map[string]any, pin 
 		}
 	}
 
-	// For a non-fork bare tier pin (e.g. `@ccmorph kathy/sonnet`) on a profile
-	// without its own tier override, keep `model: <tier>` when the parent
-	// session has not remapped that tier env so Claude Code resolves it to the
-	// real first-party Claude model ID before hitting the proxy.
+	// For a non-fork bare tier pin (e.g. `@ccmorph kathy/sonnet`) on a
+	// first-party profile without its own tier override, keep `model: <tier>`
+	// when the parent session has not remapped that tier env so Claude Code
+	// resolves it to the real first-party Claude model ID before hitting the
+	// proxy. Never do this for non-first-party profiles (which would leak a
+	// Claude ID to a non-Claude gateway/provider).
 	keepTierAlias := ""
-	if !isFork && modelid.IsTier(pin.Model) &&
-		conf["env."+modelid.TierEnvKey(pin.Model)] == "" &&
+	if !isFork && modelid.IsTier(pin.Model) && firstParty &&
+		!hasConfiguredTier(conf, modelMap, pin.Model) &&
 		os.Getenv(modelid.TierEnvKey(pin.Model)) == "" {
 		keepTierAlias = pin.Model
 	}
+	bareTierGap := modelid.IsTier(pin.Model) && keepTierAlias == "" && !hasConfiguredTier(conf, modelMap, pin.Model)
 
 	deadline := time.Now().Add(hookBudget)
 	if hasEdge {
@@ -230,8 +301,22 @@ func routeAgentPin(w io.Writer, sessionID string, toolInput map[string]any, pin 
 			denyPin(w, pin, "edge proxy cannot serve profile %q", pin.Profile)
 			return
 		}
+		if bareTierGap {
+			edgeHas := word == "account" && strings.TrimSpace(agentproxy.AccountTiers(rcBridge())[pin.Model]) != ""
+			if denyBareTierGap(w, pin, firstParty, edgeHas) {
+				return
+			}
+		}
+		pickModel := pin.Model
+		if pickModel == "" && pin.Profile != session && !firstParty && !hasAnyConfiguredTier(conf, modelMap) {
+			def := strings.TrimSpace(conf["env.ANTHROPIC_MODEL"])
+			if def == "" {
+				def = strings.TrimSpace(conf["model"])
+			}
+			pickModel = modelid.TrimWindowMarker(def)
+		}
 		id := agentproxy.NewPinMarker()
-		if err := leaveMarkedPick(sessionID, id, agentproxy.Pick{Word: word, Model: pin.Model, Strict: true}); err != nil {
+		if err := leaveMarkedPick(sessionID, id, agentproxy.Pick{Word: word, Model: pickModel, Strict: true}); err != nil {
 			denyPin(w, pin, "failed to stage edge pick (%v)", err)
 			return
 		}
@@ -245,10 +330,7 @@ func routeAgentPin(w io.Writer, sessionID string, toolInput map[string]any, pin 
 			denyPin(w, pin, "agent proxy cannot serve profile %q", pin.Profile)
 			return
 		}
-		if modelid.IsTier(pin.Model) && keepTierAlias == "" &&
-			conf["env."+modelid.TierEnvKey(pin.Model)] == "" &&
-			conf["type"] != "sub" && conf["type"] != "token" {
-			denyPin(w, pin, "profile %q has no model configured for tier %q; pass a full model ID", pin.Profile, pin.Model)
+		if bareTierGap && denyBareTierGap(w, pin, firstParty, false) {
 			return
 		}
 		id := agentproxy.NewPinMarker()

@@ -137,17 +137,26 @@ func (e *Edge) logf(format string, args ...any) {
 	fmt.Fprintf(e.Log, "%s %s\n", time.Now().Format("15:04:05"), fmt.Sprintf(format, args...))
 }
 
+// AccountTiers reads the account profile's {alias: model} file beside the RC
+// bridge switch; nil when absent.
+func AccountTiers(bridge string) map[string]string {
+	if bridge == "" {
+		return nil
+	}
+	b, err := os.ReadFile(filepath.Join(bridge, "account-tiers.json"))
+	if err != nil {
+		return nil
+	}
+	return stringMap(b)
+}
+
 // accountTiers is the account profile's {alias: model}, written beside the
 // switch by --switch; none when absent.
 func (e *Edge) accountTiers() map[string]string {
 	if e.Inference == "" {
 		return nil
 	}
-	b, err := os.ReadFile(filepath.Join(e.bridge(), "account-tiers.json"))
-	if err != nil {
-		return nil
-	}
-	return stringMap(b)
+	return AccountTiers(e.bridge())
 }
 
 func stringMap(b []byte) map[string]string {
@@ -497,9 +506,9 @@ func (e *Edge) decide(r *http.Request, u *url.URL, d *decision) error {
 	// the path it is sent on leads.
 	es.inference = true
 	es.origin = u
+	es.agent = r.Header.Get(AgentHeader)
 	if session := r.Header.Get(SessionHeader); session != "" {
 		es.session = session
-		es.agent = r.Header.Get(AgentHeader)
 		es.pinKey = pinKey(session, es.agent)
 		if r.Method == http.MethodPost && u.Path == "/v1/messages" {
 			var err error
@@ -511,22 +520,21 @@ func (e *Edge) decide(r *http.Request, u *url.URL, d *decision) error {
 		es.prior, _ = e.pins.get(es.pinKey, time.Now())
 	}
 	agents := e.AgentsDir()
-	if agent := r.Header.Get(AgentHeader); agent != "" && agents != "" {
+	if agent := es.agent; agent != "" && agents != "" {
 		if pick, ok := Bound(agents, agent); ok {
 			return e.route(r, d, pick, " (agent)")
 		}
-		if session := r.Header.Get(SessionHeader); HasPending(agents, session) {
-			// Its prompt, in the body, may name a pick. A body the edge cannot
-			// read may hold one, so it goes nowhere.
-			plain, err := e.plainBody(r, d, inferenceMax)
+		var plain []byte
+		if HasPending(agents, es.session) {
+			// Its prompt, in the body, may name a pick. Read outside lockAgent
+			// so network I/O never stalls concurrent requests of this agent.
+			var err error
+			plain, err = e.plainBody(r, d, inferenceMax)
 			if err != nil {
 				return fmt.Errorf("a pick waits for this session and the request body cannot be read: %w", err)
 			}
-			if pick, ok := Claim(agents, session, agent, plain, time.Now()); ok {
-				return e.route(r, d, pick, " (agent)")
-			}
 		}
-		if pick, ok := Bound(agents, agent); ok { // a parallel first request claimed it
+		if pick, ok := boundOrClaim(agents, es.session, agent, plain, time.Now()); ok {
 			return e.route(r, d, pick, " (agent)")
 		}
 	}
@@ -591,11 +599,14 @@ func (e *Edge) route(r *http.Request, d *decision, pick Pick, via string) error 
 	if err != nil {
 		return err
 	}
+	if p == nil && pick.Word != "" && r.Method == http.MethodPost && es.origin.Path == "/v1/messages" {
+		return fmt.Errorf("explicit or bound pick %s cannot rewrite undecodable request body", pick.Word)
+	}
 	if p != nil {
 		es.reqModel, _ = str(p, "model")
 		// Fail closed if an unbound subagent carries an explicit strict pin
 		// marker whose pending pick was expired or missing.
-		if pick.Word == "" && es.agent != "" && es.prior.target == "" {
+		if pick.Word == "" && es.agent != "" {
 			if id, hasMarker := FindPinMarker(es.plain); hasMarker {
 				return fmt.Errorf("explicit pin marker %s has no pending pick (expired or already claimed)", id)
 			}
@@ -671,7 +682,13 @@ func (e *Edge) resolveProducer(es *edgeState, target, via, pick string) (loopPin
 		p.base, p.key = ep.upstream, ep.key
 		rule.tiers, rule.modelMap = ep.tiers, ep.modelMap
 	}
-	p.model = pickModelForRequest(pick, es.reqModel, rule.tiers, rule.modelMap, es.pick.Strict)
+	firstParty := target == "account"
+	if !firstParty && p.base != "" {
+		if u, err := url.Parse(p.base); err == nil {
+			firstParty = isFirstPartyHost(u.Hostname())
+		}
+	}
+	p.model = pickModelForRequest(pick, es.reqModel, rule.tiers, rule.modelMap, es.pick.Strict, firstParty)
 	if es.pick.Strict && pick != "" && modelid.IsTier(p.model) {
 		return p, true, fmt.Errorf("explicit pick %s/%s has no concrete model configured for tier %q; pass a full model ID", target, pick, p.model)
 	}
@@ -721,24 +738,27 @@ func (e *Edge) applyRoute(method string, d *decision, p *ordjson.Obj, asked stri
 		if es.prior.target == "" && es.agent != "" && len(msgs) > 1 {
 			parentPin, hasParent := e.pins.get(pinKey(es.session, ""), time.Now())
 			if hasParent {
-				forkCross = parentPin.producer != pin.producer && !(es.account && parentPin.target == "account")
+				forkCross = parentPin.mixedHistory || (parentPin.producer != pin.producer && !(es.account && parentPin.target == "account"))
 			} else if es.pick.Word != "" {
 				forkCross = true
 			}
-			if !switched && forkCross {
+			// Only set switched = true when no ForkPrefix bounds the inherited
+			// history; bounded forks use stripThinkingPrefix below so Turn 2+
+			// keeps the fork's own signatures even if es.prior expired.
+			if !switched && forkCross && es.pick.ForkPrefix == 0 {
 				switched = true
 			}
 		}
 		pin.forkCross = forkCross
+		pin.mixedHistory = es.prior.mixedHistory || switched
 		if es.account || switched {
 			changed = stripThinking(p, switched) || changed
 		}
-		// On subsequent turns of a cross-producer fork (es.prior now equals
-		// pin), inherited parent turns in messages[:ForkPrefix] still carry
-		// the parent's reasoning blocks on disk; strip only that prefix (when
+		// On a cross-producer fork (Turn 1 or Turn 2+, including after pinTTL
+		// expiry or edge restart), inherited parent turns in messages[:ForkPrefix]
+		// carry the parent's reasoning blocks; strip only that prefix (when
 		// history has not been compacted shorter than ForkPrefix) so the fork's
-		// own turns at messages[ForkPrefix:] keep their signatures even if the
-		// parent later switches producers.
+		// own turns at messages[ForkPrefix:] keep their signatures.
 		if !switched && es.pick.ForkPrefix > 0 && pin.forkCross && len(msgs) >= es.pick.ForkPrefix {
 			changed = stripThinkingPrefix(p, es.pick.ForkPrefix, true) || changed
 		}
@@ -886,14 +906,16 @@ func pickModel(model string, tiers, modelMap map[string]string) string {
 	return modelid.TrimWindowMarker(model)
 }
 
-func pickModelForRequest(model, reqModel string, tiers, modelMap map[string]string, strict bool) string {
+func pickModelForRequest(model, reqModel string, tiers, modelMap map[string]string, strict, firstParty bool) string {
 	if model == "" {
 		return ""
 	}
 	if strict {
 		// An explicit strict pin honors exact model_map entries and bare tier
 		// aliases, but NEVER collapses an explicit full model ID (e.g.
-		// claude-opus-4-8) through the profile's family tier pin.
+		// claude-opus-4-8) through the profile's family tier pin, and NEVER
+		// leaks a claude-<tier>-* request model to a non-first-party target
+		// that has not configured that tier.
 		if own := mappedModel(model, modelMap); own != "" {
 			return own
 		}
@@ -901,7 +923,7 @@ func pickModelForRequest(model, reqModel string, tiers, modelMap map[string]stri
 			if own := modelid.TrimWindowMarker(tiers[model]); own != "" {
 				return own
 			}
-			if strings.HasPrefix(modelid.TierWord(reqModel), "claude-"+model+"-") {
+			if firstParty && strings.HasPrefix(modelid.TierWord(reqModel), "claude-"+model+"-") {
 				return modelid.TrimWindowMarker(reqModel)
 			}
 		}

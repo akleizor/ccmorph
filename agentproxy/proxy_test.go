@@ -344,11 +344,14 @@ func TestServedModel(t *testing.T) {
 		{"gpt-x[1m]", "claude-opus-5-5", "gpt-x"},
 	}
 	for _, c := range cases {
-		if got := servedModel(c.pick, c.asked, nil); got != c.want {
+		if got := servedModel(c.pick, c.asked, nil, false, true); got != c.want {
 			t.Errorf("servedModel(%q,%q)=%q want %q", c.pick, c.asked, got, c.want)
 		}
 	}
-	if got := servedModel("opus", "claude-opus-5-5", map[string]string{"opus": "claude-opus-5-1[1m]"}); got != "claude-opus-5-1" {
+	if got := servedModel("opus", "claude-opus-5-5", nil, true, false); got != "opus" {
+		t.Errorf("strict non-first-party tier: %q want opus", got)
+	}
+	if got := servedModel("opus", "claude-opus-5-5", map[string]string{"opus": "claude-opus-5-1[1m]"}, false, true); got != "claude-opus-5-1" {
 		t.Errorf("pinned tier: %q", got)
 	}
 }
