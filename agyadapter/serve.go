@@ -87,12 +87,13 @@ func Serve(args []string) int {
 	// entries like .agy.bridge) never mistakes the session index for a sign-in.
 	sessionStore := filepath.Join(paths.ProfileRoot(), "auth", ".agy-acp-sessions.json")
 	s := &Server{
-		Agy:              *agy,
-		Key:              key,
-		WorkDir:          workDir,
-		SessionStorePath: sessionStore,
-		PathLog:          os.Stderr,
-		BinaryID:         util.CurrentCoreIdentity(),
+		Agy:                *agy,
+		Key:                key,
+		WorkDir:            workDir,
+		SessionStorePath:   sessionStore,
+		PathLog:            os.Stderr,
+		BinaryID:           util.CurrentCoreIdentity(),
+		AppendClientSystem: strings.EqualFold(strings.TrimSpace(os.Getenv("CCMORPH_AGY_SYSTEM_PROMPT")), "append"),
 	}
 	s.touchActivity()
 	var supersededShutdown atomic.Bool
