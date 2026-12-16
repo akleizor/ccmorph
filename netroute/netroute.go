@@ -13,6 +13,14 @@ import (
 	"golang.org/x/net/http/httpproxy"
 )
 
+// AnthropicHost is Anthropic's own API host, the only first-party target.
+const AnthropicHost = "api.anthropic.com"
+
+// IsFirstPartyHost reports whether host names Anthropic's own API endpoint.
+func IsFirstPartyHost(host string) bool {
+	return strings.EqualFold(strings.TrimSuffix(host, "."), AnthropicHost)
+}
+
 // Parse returns the proxy a profile's CCMORPH_UPSTREAM_PROXY names, or nil when
 // the knob is empty or unusable: the environment's resolution then stands, as
 // it always did for the translator. A value without a scheme and host is

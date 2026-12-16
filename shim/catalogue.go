@@ -277,6 +277,7 @@ type ModelRoutes struct {
 	known     map[string]bool
 	modelMap  map[string]*string
 	catalogue *Catalogue
+	upstream  string
 	keySHA256 string
 	timeout   time.Duration
 	lock      chan struct{}
@@ -309,6 +310,7 @@ func newModelRoutes(raw string, client *http.Client) (*ModelRoutes, error) {
 		guarded: spec.Guarded, known: map[string]bool{}, modelMap: spec.ModelMap, keySHA256: spec.Key,
 		timeout:   time.Duration((seconds + 5) * float64(time.Second)),
 		catalogue: newCatalogue(spec.Upstream, spec.ModelsURL, client),
+		upstream:  spec.Upstream,
 		lock:      make(chan struct{}, 1),
 	}
 	for _, m := range spec.Models {

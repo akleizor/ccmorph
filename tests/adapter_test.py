@@ -527,6 +527,55 @@ class AdapterTest(unittest.TestCase):
         stub.chmod(0o755)
         self._install_fake_translator(stub)
 
+    def install_recording_stub_translator(self, record: Path, strict: bool = False):
+        """A serving stub translator that records every POST body the shim
+        forwards to it, one JSON document per line, and answers a message.
+        With strict it returns the reported aliyun-style HTTP 400 for any tool
+        lacking input_schema."""
+        stub = self.home / "recording-translator"
+        stub.write_text(
+            "#!/usr/bin/env python3\n"
+            "import sys, json, re\n"
+            "from http.server import BaseHTTPRequestHandler, HTTPServer\n" + FAKE_SERVER_NO_DNS +
+            f"record = {str(record)!r}\n"
+            "conf = open(sys.argv[2]).read()\n"
+            "port = int(re.search(r'^port: (\\d+)', conf, re.M).group(1))\n"
+            "class H(BaseHTTPRequestHandler):\n"
+            "    protocol_version = 'HTTP/1.1'\n"
+            "    def log_message(self, *a): pass\n"
+            "    def _json(self, obj, status=200):\n"
+            "        d = json.dumps(obj).encode()\n"
+            "        self.send_response(status)\n"
+            "        self.send_header('content-type', 'application/json')\n"
+            "        self.send_header('content-length', str(len(d)))\n"
+            "        self.end_headers()\n"
+            "        self.wfile.write(d)\n"
+            "    def do_GET(self):\n"
+            "        self._json({'data': []})\n"
+            "    def do_POST(self):\n"
+            "        raw = self.rfile.read(int(self.headers.get('content-length') or 0))\n"
+            "        with open(record, 'ab') as fh:\n"
+            "            fh.write(raw + b'\\n')\n"
+            f"        strict = {strict!r}\n"
+            "        if strict:\n"
+            "            try:\n"
+            "                doc = json.loads(raw or b'{}')\n"
+            "            except ValueError:\n"
+            "                doc = {}\n"
+            "            for tool in (doc.get('tools') or []):\n"
+            "                if isinstance(tool, dict) and 'input_schema' not in tool:\n"
+            "                    self._json({'code': 400, 'msg': 'client_error',\n"
+            "                                'detailMsg': 'aliyun-qwen 400 client error',\n"
+            "                                'error': {'type': 'invalid_request_error',\n"
+            "                                          'message': 'body.tools.0.input_schema: Field required'}}, 400)\n"
+            "                    return\n"
+            "        self._json({'type': 'message', 'role': 'assistant',\n"
+            "                    'model': 'm-anthropic', 'content': [{'type': 'text', 'text': 'clean reply'}],\n"
+            "                    'usage': {}})\n"
+            "HTTPServer(('127.0.0.1', port), H).serve_forever()\n")
+        stub.chmod(0o755)
+        self._install_fake_translator(stub)
+
     def start_endpoint(self, *args, env=None) -> tuple[subprocess.Popen, str]:
         """Run the adapter as a real serving process; return it with its first
         stdout line (the PORT= contract). Cleanup terminates it and drains both
@@ -1331,6 +1380,75 @@ class AdapterTest(unittest.TestCase):
             parent.terminate()
             parent.wait(timeout=HANG_TIMEOUT)
             proc.wait(timeout=HANG_TIMEOUT)
+
+    def test_web_search_server_tool_is_not_forwarded_on_a_non_first_party_route(self):
+        # A WebSearch turn on a translated gateway route: Claude Code declares
+        # web_search_20250305 with no input_schema. A non-first-party upstream
+        # refuses the whole request for it, so the shim must drop the server
+        # tool before the translator forwards the request.
+        import urllib.request
+        self.seeded_cache(id_recycle=True)
+        record = self.home / "translator-bodies"
+        self.install_recording_stub_translator(record)
+        proc, line = self.start_endpoint("--auto", "--model", "m-anthropic")
+        self.assertTrue(line.startswith("PORT="), f"no PORT contract line: {line!r}")
+        shim_port = int(line[5:])
+        body = {
+            "model": "m-anthropic", "max_tokens": 32,
+            "tools": [
+                {"name": "Read", "input_schema": {"type": "object"}},
+                {"type": "web_search_20250305", "name": "web_search", "max_uses": 8},
+            ],
+            "messages": [{"role": "user", "content": "q"}],
+        }
+        req = urllib.request.Request(
+            f"http://127.0.0.1:{shim_port}/v1/messages",
+            data=json.dumps(body).encode(),
+            headers={"content-type": "application/json", "x-api-key": "stub-key",
+                     "anthropic-version": "2023-06-01"},
+            method="POST")
+        with urllib.request.urlopen(req, timeout=HANG_TIMEOUT) as r:
+            self.assertEqual(r.status, 200)
+        forwarded = [json.loads(line) for line in record.read_text().splitlines()]
+        self.assertTrue(forwarded, "the shim never reached the translator")
+        tools = forwarded[-1].get("tools", [])
+        for tool in tools:
+            if "input_schema" not in tool:
+                self.assertNotEqual(tool.get("type"), "web_search_20250305", forwarded[-1])
+        self.assertEqual([t.get("name") for t in tools], ["Read"], forwarded[-1])
+
+    def test_market_pulse_web_search_gets_a_clean_reply_not_aliyun_qwen_400(self):
+        # The market-pulse worker's WebSearch turn on a translated gateway
+        # route: a strict non-first-party upstream returns the reported
+        # aliyun-qwen 400 for any tool without input_schema. The shim must drop
+        # web_search_20250305 so the turn gets a clean message, never that 400.
+        import urllib.request
+        self.seeded_cache(id_recycle=True)
+        record = self.home / "strict-translator-bodies"
+        self.install_recording_stub_translator(record, strict=True)
+        proc, line = self.start_endpoint("--auto", "--model", "m-anthropic")
+        self.assertTrue(line.startswith("PORT="), f"no PORT contract line: {line!r}")
+        shim_port = int(line[5:])
+        body = {
+            "model": "m-anthropic", "max_tokens": 64,
+            "tools": [
+                {"name": "Read", "input_schema": {"type": "object"}},
+                {"type": "web_search_20250305", "name": "web_search", "max_uses": 8},
+            ],
+            "messages": [{"role": "user", "content": "search today's market news"}],
+        }
+        req = urllib.request.Request(
+            f"http://127.0.0.1:{shim_port}/v1/messages",
+            data=json.dumps(body).encode(),
+            headers={"content-type": "application/json", "x-api-key": "stub-key",
+                     "anthropic-version": "2023-06-01"},
+            method="POST")
+        with urllib.request.urlopen(req, timeout=HANG_TIMEOUT) as r:
+            self.assertEqual(r.status, 200)
+            reply = json.loads(r.read())
+        self.assertEqual(reply.get("content"), [{"type": "text", "text": "clean reply"}])
+        forwarded = [json.loads(line) for line in record.read_text().splitlines()]
+        self.assertEqual([t.get("name") for t in forwarded[-1].get("tools", [])], ["Read"])
 
     def test_fixed_port_and_token_file_serve_the_translator_path(self):
         # The long-lived endpoint on the translator path (Hermes, #176): the

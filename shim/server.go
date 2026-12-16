@@ -586,6 +586,12 @@ func (s *Server) relay(rq *request) {
 			return
 		}
 	}
+	// Anthropic server tools (typed, with no input_schema) are refused by a
+	// non-first-party upstream; drop them and their server tool history there
+	// before hooks see the body. A first-party target keeps its own server tools.
+	if isPost && len(body) > 0 && (rq.path == pathMessages || rq.path == pathCount) && !s.firstParty() {
+		body, d = s.dropServerTools(body, docOf())
+	}
 	// Request hooks (if any) read every POST body, whatever the path; the
 	// device-id swap only the two metadata endpoints.
 	swap := s.RandomDeviceID && isPost && (rq.path == pathMessages || rq.path == pathCount)

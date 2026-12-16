@@ -2,7 +2,9 @@ package agentproxy
 
 import (
 	"fmt"
+	"github.com/akleizor/ccmorph/netroute"
 	"github.com/akleizor/ccmorph/ordjson"
+	"github.com/akleizor/ccmorph/shim"
 	"github.com/akleizor/ccmorph/util/modelid"
 	"net/http"
 	"net/url"
@@ -35,7 +37,7 @@ func ErrNoConcreteModel(word, pick, tier string) error {
 	return fmt.Errorf("explicit pick %s/%s has no concrete model configured for tier %q; pass a full model ID", word, pick, tier)
 }
 
-const anthropicHost = "api.anthropic.com"
+const anthropicHost = netroute.AnthropicHost
 
 var authHeaders = []string{"Authorization", "X-Api-Key", "Cookie", "Proxy-Authorization"}
 
@@ -211,21 +213,7 @@ func makePortable(p *ordjson.Obj, serverTools bool) bool {
 		changed = true
 	}
 	if serverTools {
-		if l := list(p, "tools"); l != nil {
-			kept := l[:0:0]
-			for _, t := range l {
-				if m, ok := t.(*ordjson.Obj); ok && field(m, "input_schema") == nil && field(m, "type") != nil && field(m, "type") != "custom" {
-					continue
-				}
-				kept = append(kept, t)
-			}
-			if len(kept) != len(l) {
-				p.Set("tools", kept)
-				changed = true
-			}
-		}
-		changed = dropServerToolHistory(p) || changed
-		changed = sanitizeToolChoice(p) || changed
+		changed = shim.DropServerTools(p) || changed
 	}
 	for _, f := range []string{"system", "messages", "tools"} {
 		if v, ok := p.Get(f); ok {
@@ -245,14 +233,10 @@ func makePortable(p *ordjson.Obj, serverTools bool) bool {
 	return changed
 }
 
-// filterMessageBlocks removes blocks matching drop from messages (assistant
+// filterMessageBlocksPrefix removes matching blocks from messages (assistant
 // turns only when assistantOnly is true), allocating a new content slice only
 // when a message actually drops a block. An emptied message keeps a text
 // placeholder because neither API accepts an empty turn.
-func filterMessageBlocks(p *ordjson.Obj, assistantOnly bool, drop func(*ordjson.Obj) bool) bool {
-	return filterMessageBlocksPrefix(p, -1, assistantOnly, drop)
-}
-
 func filterMessageBlocksPrefix(p *ordjson.Obj, limit int, assistantOnly bool, drop func(*ordjson.Obj) bool) bool {
 	changed := false
 	for idx, m := range list(p, "messages") {
@@ -295,50 +279,6 @@ func filterMessageBlocksPrefix(p *ordjson.Obj, limit int, assistantOnly bool, dr
 		msg.Set("content", kept)
 	}
 	return changed
-}
-
-// dropServerToolHistory removes server tool blocks from message history, for
-// an endpoint whose tools no longer declare them; true if it did.
-func dropServerToolHistory(p *ordjson.Obj) bool {
-	return filterMessageBlocks(p, false, serverToolBlock)
-}
-
-// serverToolBlock is whether b is a server tool's use or result block. A
-// client tool's tool_use/tool_result pair is never one.
-func serverToolBlock(b *ordjson.Obj) bool {
-	t, _ := str(b, "type")
-	return strings.HasSuffix(t, "_tool_use") || strings.HasSuffix(t, "_tool_result")
-}
-
-// sanitizeToolChoice drops a tool_choice that cannot name a tool the body now
-// declares: type "tool" whose name is not there, or type "any" with no tools
-// left. "none" and the default stay valid with no tools. True if it dropped it.
-func sanitizeToolChoice(p *ordjson.Obj) bool {
-	tc := child(p, "tool_choice")
-	if tc == nil {
-		return false
-	}
-	typ, _ := str(tc, "type")
-	if typ != "tool" && typ != "any" {
-		return false
-	}
-	names := map[string]bool{}
-	for _, t := range list(p, "tools") {
-		if m, ok := t.(*ordjson.Obj); ok {
-			if n, ok := str(m, "name"); ok {
-				names[n] = true
-			}
-		}
-	}
-	if typ == "tool" {
-		if name, _ := str(tc, "name"); name != "" && names[name] {
-			return false
-		}
-	}
-	if len(names) > 0 && typ == "any" {
-		return false
-	}
-	return del(p, "tool_choice")
 }
 
 func dropCacheScope(node any) bool {
