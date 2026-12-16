@@ -7,6 +7,12 @@
 
 ## Unreleased
 
+## v0.6.33 — 2026-12-16
+
+### Fixed
+
+- `bridge`, `quota`, `cli`: propagate global (`HTTPS_PROXY` / `https_proxy`, respecting `NO_PROXY='*'`) and per-profile (`env.CCMORPH_UPSTREAM_PROXY`, with `direct`/`none` opt-out) proxy settings into `cliproxyapi` `config.yaml` (`proxy-url:`) for provider bridges, OAuth logins, and quota refreshes, and replace an idle shared bridge when its rendered proxy changes (#1524).
+
 ## v0.6.32 — 2026-12-16
 
 ### Fixed
