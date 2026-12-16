@@ -65,9 +65,10 @@ func (t Target) setAuth(h http.Header) {
 
 // servedModel is the model the pick serves for a request that asked for asked.
 // A pick on an alias (the subscription's opus) is that profile's own model for
-// the alias when it pins one, else the request's own model when it is already
-// of that family, else the alias as named.
-func servedModel(pick string, asked string, tiers map[string]string) string {
+// the alias when it pins one, else (for first-party targets or non-strict
+// picks) the request's own model when it is already of that family, else the
+// alias as named.
+func servedModel(pick string, asked string, tiers map[string]string, strict, firstParty bool) string {
 	if pick == "" {
 		if m := pinnedModel(asked, tiers); m != "" {
 			return m
@@ -78,7 +79,7 @@ func servedModel(pick string, asked string, tiers map[string]string) string {
 		if m := modelid.TrimWindowMarker(tiers[pick]); m != "" {
 			return m
 		}
-		if strings.HasPrefix(modelid.TierWord(asked), "claude-"+pick+"-") {
+		if (!strict || firstParty) && strings.HasPrefix(modelid.TierWord(asked), "claude-"+pick+"-") {
 			return asked
 		}
 	}
@@ -115,7 +116,7 @@ func rewriteBodyForPick(body []byte, pick Pick, t Target, sameProfile bool) ([]b
 	asked, _ := str(p, "model")
 	m := asked
 	if pick.Model != "" || !sameProfile {
-		m = servedModel(pick.Model, asked, t.Tiers)
+		m = servedModel(pick.Model, asked, t.Tiers, pick.Strict, t.FirstParty())
 		if pick.Model == "" && m == asked && t.DefaultModel != "" && !t.FirstParty() && pinnedModel(asked, t.Tiers) == "" {
 			m = modelid.TrimWindowMarker(t.DefaultModel)
 		}

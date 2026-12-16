@@ -1,6 +1,7 @@
 package agentproxy
 
 import (
+	"encoding/json"
 	"errors"
 	"os"
 	"path/filepath"
@@ -203,6 +204,21 @@ func TestClaimForkSubagentLastMessageAndStrictFlag(t *testing.T) {
 		}
 		if _, has := FindPinMarker(missingBody); !has {
 			t.Fatal("FindPinMarker should detect strict marker in fork body")
+		}
+		// Resumed multi-message fresh subagent: marker sits in Messages[0], not Messages[len-1].
+		resumedBody, err := json.Marshal(map[string]any{
+			"model": "claude-opus-5-5",
+			"messages": []map[string]any{
+				{"role": "user", "content": AppendPinMarker("Initial task", id1)},
+				{"role": "assistant", "content": "ok"},
+				{"role": "user", "content": "follow-up"},
+			},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if gotID, has := FindPinMarker(resumedBody); !has || gotID != id1 {
+			t.Fatalf("FindPinMarker should detect strict marker in Messages[0] of resumed subagent, got id=%q has=%v", gotID, has)
 		}
 	})
 }

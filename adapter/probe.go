@@ -546,7 +546,24 @@ func dialectOf(base, key, model string, bounded bool) (string, string, int) {
 	if n == "" {
 		n = first
 	}
+	// If /v1/messages (Anthropic headers) returned 401/403 while a Bearer
+	// endpoint hit a transient transport failure (0) and no Bearer endpoint
+	// returned 401/403, do not mistake the /v1/messages rejection on an
+	// OpenAI-only gateway for a dead Bearer API key.
+	bearerTransportErr := false
+	bearerAuthRejected := false
+	for _, s := range seen[1:] {
+		if s == 0 {
+			bearerTransportErr = true
+		}
+		if s == 401 || s == 403 {
+			bearerAuthRejected = true
+		}
+	}
 	for i, s := range seen {
+		if i == 0 && (s == 401 || s == 403) && bearerTransportErr && !bearerAuthRejected {
+			continue
+		}
 		if indeterminate(s) {
 			verdict = s
 			// An indeterminate answer the gateway actually gave outranks a

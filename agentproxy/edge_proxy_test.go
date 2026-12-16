@@ -1053,4 +1053,43 @@ func TestEdgeCrossProducerForkStripsParentThinkingAndRejectsUnresolvedBareTier(t
 	if status, _ := rig.post(t, "/v1/messages", "s1", "expired-marker", "claude-opus-5-5", AppendPinMarker("Gone", NewPinMarker())); status != http.StatusBadGateway {
 		t.Fatalf("missing strict marker on edge must 502, got %d", status)
 	}
+
+	// Unbound agent carrying a strict marker with NO SessionHeader must still fail closed (502).
+	noSessBody, err := json.Marshal(map[string]any{
+		"model":    "claude-opus-5-5",
+		"messages": []map[string]any{{"role": "user", "content": AppendPinMarker("Gone", NewPinMarker())}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if status, _ := rig.send(t, "/v1/messages", "", "no-session-agent", noSessBody, nil); status != http.StatusBadGateway {
+		t.Fatalf("missing strict marker with empty SessionHeader must 502, got %d", status)
+	}
+
+	// Non-first-party strict bare tier must NOT pass through claude-<tier>-* when tier is unconfigured.
+	if got := pickModelForRequest("haiku", "claude-haiku-5-5", nil, nil, true, false); got != "haiku" {
+		t.Fatalf("non-first-party strict bare tier leaked claude model ID: %q", got)
+	}
+
+	// Cross-producer fork Turn 2+ after pinTTL expiry (cold e.pins) must strip only
+	// messages[:ForkPrefix] and preserve the fork's own signatures at messages[ForkPrefix:].
+	rig.e.pins.mu.Lock()
+	rig.e.pins.m = map[string]loopPin{}
+	rig.e.pins.mu.Unlock()
+	if status, _ := rig.send(t, "/v1/messages", "s1", "fork-edge-1", turn2, nil); status != http.StatusOK {
+		t.Fatalf("fork turn 2 after pinTTL expiry status = %d", status)
+	}
+	got2Cold := <-rig.first
+	if strings.Contains(string(got2Cold.raw), "opaque-foreign-sig") {
+		t.Fatalf("cold-pin fork turn 2 leaked foreign parent thinking: %s", got2Cold.raw)
+	}
+	if !strings.Contains(string(got2Cold.raw), "fable-own-sig") {
+		t.Fatalf("cold-pin fork turn 2 destroyed fork's own thinking: %s", got2Cold.raw)
+	}
+
+	// Bound pick with undecodable POST /v1/messages body must fail closed (502) instead of
+	// forwarding unrewritten body.
+	if status, _ := rig.send(t, "/v1/messages", "s1", "fork-edge-1", []byte("not-json"), nil); status != http.StatusBadGateway {
+		t.Fatalf("undecodable bound POST /v1/messages body must 502, got %d", status)
+	}
 }

@@ -295,20 +295,17 @@ func (p *Proxy) forward(w http.ResponseWriter, r *http.Request, u *url.URL) {
 		if agent := r.Header.Get(AgentHeader); agent != "" {
 			session := r.Header.Get(SessionHeader)
 			pick, ok := Bound(p.Dir, agent)
-			if !ok && HasPending(p.Dir, session) {
-				// A pick waits for this agent: a body that cannot be read goes
-				// nowhere, rather than to the session's route with the pick unmet.
-				if err := d.read(r); err != nil {
-					p.Logf("agent proxy: %s %s: %v", r.Method, u.Path, err)
-					w.WriteHeader(http.StatusBadGateway)
-					return
-				}
-				pick, ok = Claim(p.Dir, session, agent, d.plain, time.Now())
-			}
 			if !ok {
-				// A parallel first request of this agent may have claimed the pick
-				// between the check above and the claim.
-				pick, ok = Bound(p.Dir, agent)
+				if HasPending(p.Dir, session) {
+					// A pick waits for this agent: read the body outside the
+					// per-agent lock so network I/O never stalls siblings.
+					if err := d.read(r); err != nil {
+						p.Logf("agent proxy: %s %s: %v", r.Method, u.Path, err)
+						w.WriteHeader(http.StatusBadGateway)
+						return
+					}
+				}
+				pick, ok = boundOrClaim(p.Dir, session, agent, d.plain, time.Now())
 			}
 			if !ok && r.Method == http.MethodPost {
 				// Fail closed if an unbound subagent carries an explicit strict pin

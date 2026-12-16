@@ -2,6 +2,7 @@ package adapter
 
 import (
 	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
@@ -242,5 +243,84 @@ func TestStaleFallbackUpgradeFailurePreservesWorkingRow(t *testing.T) {
 	}
 	if got := cachedRows(base, cache1); len(got) != 1 || got[0].Dialect != "chat" {
 		t.Fatalf("cache lost stale chat row after transient re-probe failure: %+v", got)
+	}
+}
+
+func TestStaleFallbackPreservesChatNoReasonCapAndHandles403PlusTransportZero(t *testing.T) {
+	const base = "https://gw.example"
+	t0 := time.Unix(1_800_000_000, 0)
+	swap(t, &nowFn, func() time.Time { return t0 })
+
+	capVal := 4096
+	cache := filepath.Join(t.TempDir(), "cache.json")
+	if err := writeCache(cache, base, []Row{
+		{Model: "m-nr", Dialect: "chat-noreason", Status: 200, Cap: &capVal, ProbedAt: t0.Unix()},
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	// Advance past fallbackTTL.
+	swap(t, &nowFn, func() time.Time { return t0.Add(fallbackTTL) })
+
+	// 1. Metadata declaring only /v1/chat/completions must NOT overwrite chat-noreason or drop Cap
+	// (neither in no-model sweep nor in selected-model --auto).
+	swap(t, &inventoryFn, func(_, _ string, _ *http.Client) ([]any, []string, error) {
+		return []any{map[string]any{
+			"id":                  "m-nr",
+			"supported_endpoints": []any{"/v1/chat/completions"},
+		}}, []string{"m-nr"}, nil
+	})
+	rowsSweep, err := classify(base, "k", cache, "", true)
+	if err != nil || len(rowsSweep) != 1 || rowsSweep[0].Dialect != "chat-noreason" || rowsSweep[0].Cap == nil || *rowsSweep[0].Cap != 4096 {
+		t.Fatalf("no-model sweep clobbered chat-noreason/Cap: rows=%+v err=%v", rowsSweep, err)
+	}
+	rowsSel, err := classify(base, "k", cache, "m-nr", true)
+	if err != nil || len(rowsSel) != 1 || rowsSel[0].Dialect != "chat-noreason" || rowsSel[0].Cap == nil || *rowsSel[0].Cap != 4096 {
+		t.Fatalf("selected-model --auto clobbered chat-noreason/Cap: rows=%+v err=%v", rowsSel, err)
+	}
+
+	// 2. OpenAI-only gateway: /v1/messages returns 403, /v1/responses returns 404,
+	// /v1/chat/completions hits transient transport error (status 0).
+	// dialectOf must return status 0 (not 403) so staleFallback is preserved instead of
+	// aborting launch with a false "API key rejected (HTTP 403)".
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/v1/messages":
+			w.WriteHeader(http.StatusForbidden)
+			_, _ = w.Write([]byte(`{"error":"anthropic endpoint forbidden"}`))
+		case "/v1/responses":
+			w.WriteHeader(http.StatusNotFound)
+		default:
+			if hj, ok := w.(http.Hijacker); ok {
+				if conn, _, err := hj.Hijack(); err == nil {
+					_ = conn.Close()
+					return
+				}
+			}
+			w.WriteHeader(http.StatusBadGateway)
+		}
+	}))
+	defer srv.Close()
+	d, _, st := dialectOf(srv.URL, "k", "m-nr", true)
+	if d != "unusable" || st != 0 {
+		t.Fatalf("expected (unusable, 0) for /v1/messages 403 + /v1/chat/completions transport 0, got (%q, %d)", d, st)
+	}
+
+	// 3. TranslatorVerdict upgrades staleFallback when /v1/models declares /v1/messages,
+	// and CachedRoute returns "" for staleFallback rows.
+	profDir := t.TempDir()
+	cp := cachePath(profDir, base)
+	if err := writeCache(cp, base, []Row{
+		{Model: "m-nr", Dialect: "chat", Status: 200, ProbedAt: t0.Unix()},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if got := CachedRoute(base, profDir, "m-nr"); got != "" {
+		t.Fatalf("CachedRoute must return empty for staleFallback row, got %q", got)
+	}
+	rawModels := `{"data":[{"id":"m-nr","supported_endpoints":["/v1/messages"]}]}`
+	need, known := TranslatorVerdict(base, profDir, "m-nr", rawModels)
+	if !known || need {
+		t.Fatalf("TranslatorVerdict should upgrade staleFallback via declared /v1/messages: need=%v known=%v", need, known)
 	}
 }
