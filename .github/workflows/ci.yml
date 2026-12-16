@@ -382,7 +382,7 @@ jobs:
   test-go-macos:
     name: test (macos-latest, ${{ matrix.group }})
     needs: [plan, build-core-macos]
-    if: ${{ !cancelled() && github.event_name != 'pull_request' && needs.plan.outputs.skip != 'true' && needs.plan.outputs.run_go == 'true' }}
+    if: ${{ !cancelled() && github.event_name != 'pull_request' && needs.plan.outputs.skip != 'true' && needs.plan.outputs.run_go == 'true' && needs.build-core-macos.result == 'success' }}
     strategy:
       fail-fast: false
       matrix:
@@ -488,7 +488,7 @@ jobs:
   test-shell-macos:
     name: test-shell (macos-latest, ${{ matrix.suite }})
     needs: [plan, build-core-macos]
-    if: ${{ !cancelled() && github.event_name != 'pull_request' && needs.plan.outputs.skip != 'true' && needs.plan.outputs.run_shell == 'true' }}
+    if: ${{ !cancelled() && github.event_name != 'pull_request' && needs.plan.outputs.skip != 'true' && needs.plan.outputs.run_shell == 'true' && needs.build-core-macos.result == 'success' }}
     strategy:
       fail-fast: false
       matrix:
@@ -590,7 +590,7 @@ jobs:
   test-python-macos:
     name: test-python (macos-latest, ${{ matrix.shard }}/2)
     needs: [plan, build-core-macos]
-    if: ${{ !cancelled() && github.event_name != 'pull_request' && needs.plan.outputs.skip != 'true' && needs.plan.outputs.run_python == 'true' }}
+    if: ${{ !cancelled() && github.event_name != 'pull_request' && needs.plan.outputs.skip != 'true' && needs.plan.outputs.run_python == 'true' && needs.build-core-macos.result == 'success' }}
     strategy:
       fail-fast: false
       matrix:

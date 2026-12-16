@@ -408,7 +408,7 @@ func (q quotaFallback) RoundTrip(r *http.Request) (resp *http.Response, err erro
 		defer func() {
 			defer es.release()
 			if err == nil && resp != nil && resp.StatusCode >= 200 && resp.StatusCode < 300 && es.served.model != "" {
-				q.proxy.Edge.pins.set(es.pinKey, es.served, time.Now())
+				q.proxy.Edge.pins.set(es.pinKey, es.served, q.proxy.Edge.now())
 			}
 		}()
 	}
@@ -426,7 +426,7 @@ func (q quotaFallback) RoundTrip(r *http.Request) (resp *http.Response, err erro
 			return resp, nil
 		}
 		tried[failed] = true
-		now := time.Now()
+		now := q.proxy.Edge.now()
 		q.proxy.Edge.noteQuotaBackoff(failed, d.edge.served.model, resp.Header.Get("Retry-After"))
 		if !d.edge.decoded {
 			return resp, nil
