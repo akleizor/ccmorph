@@ -18,27 +18,28 @@ type toolDef struct {
 	InputSchema json.RawMessage `json:"input_schema,omitempty"`
 }
 
-// serverToolTypePrefixes lists known Anthropic server-executed tool type
-// prefixes that have no client input_schema. Client-executed typed tools
-// (such as bash_*, text_editor_*, computer_*, memory_*) stay active.
-var serverToolTypePrefixes = []string{
-	"web_search_",
-	"web_fetch_",
-	"code_execution_",
-	"advisor_",
-	"tool_search_tool_",
+// clientTypedToolPrefixes lists Anthropic's built-in client-executed typed
+// tools that omit input_schema because their schema is fixed by type name.
+// Every other non-custom typed tool without input_schema is treated as a
+// server-executed tool and stripped fail-safe so future server tools never
+// leak to agy as hallucinated client tool calls.
+var clientTypedToolPrefixes = []string{
+	"bash_",
+	"text_editor_",
+	"computer_",
+	"memory_",
 }
 
 func isUnsupportedServerTool(t toolDef) bool {
 	if t.Type == "" || t.Type == "custom" || len(bytes.TrimSpace(t.InputSchema)) > 0 {
 		return false
 	}
-	for _, pfx := range serverToolTypePrefixes {
+	for _, pfx := range clientTypedToolPrefixes {
 		if strings.HasPrefix(t.Type, pfx) {
-			return true
+			return false
 		}
 	}
-	return false
+	return true
 }
 
 func toolDefDigest(t toolDef) [32]byte {
