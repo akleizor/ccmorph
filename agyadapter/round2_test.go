@@ -594,3 +594,72 @@ func TestFlattenContentURLMediaAndEmptyTextDocument(t *testing.T) {
 		t.Fatalf("unexpected fallback omission message in:\n%s", got)
 	}
 }
+
+func TestUnknownTypedServerToolStrippedFailSafeWhileClientTypedToolsStayActive(t *testing.T) {
+	tools := []toolDef{
+		{Type: "future_server_tool_20270101", Name: "future_tool"},
+		{Type: "bash_20250124", Name: "bash"},
+		{Type: "text_editor_20250728", Name: "str_replace_based_edit_tool"},
+		{Type: "custom_20270101", Name: "SchemaTool", InputSchema: json.RawMessage(`{"type":"object"}`)},
+	}
+	active, allowed, eff, err := resolveActiveTools(tools, &toolChoice{Type: "tool", Name: "future_tool"})
+	if err != nil {
+		t.Fatalf("resolveActiveTools failed on unknown future server tool: %v", err)
+	}
+	if eff != nil {
+		t.Fatalf("effective choice = %+v, want nil (downgraded to implicit auto)", eff)
+	}
+	if len(active) != 3 || allowed["future_tool"] || !allowed["bash"] || !allowed["str_replace_based_edit_tool"] || !allowed["SchemaTool"] {
+		t.Fatalf("active=%+v allowed=%v", active, allowed)
+	}
+}
+
+func TestACPClientPinsUsageConventionPerModelAcrossAmbiguousTurns(t *testing.T) {
+	c := &acpClient{usageConv: make(map[string]usageConvention)}
+
+	// Turn 1: unambiguous exclusive rawIn (rawIn=600, cached=2000, rawOut=100, thought=50, used=2750 => rawInExclusive + thoughtSeparate)
+	in1, out1, cr1, _, th1 := c.normalizeModelUsage("model-exclusive", acpUsage{
+		InputTokens:      600,
+		OutputTokens:     100,
+		CachedReadTokens: 2000,
+		ThoughtTokens:    50,
+	}, 2750)
+	if in1 != 600 || out1 != 150 || cr1 != 2000 || th1 != 50 {
+		t.Fatalf("turn 1 = (in=%d out=%d cr=%d th=%d), want (600,150,2000,50)", in1, out1, cr1, th1)
+	}
+
+	// Turn 2: ambiguous (usedTokens == 0, rawIn >= cached) — without pinning,
+	// fallback would wrongly subtract cached (1500 - 1000 = 500). Pinned
+	// rawInExclusive preserves rawIn=1500.
+	in2, out2, _, _, _ := c.normalizeModelUsage("model-exclusive", acpUsage{
+		InputTokens:      1500,
+		OutputTokens:     80,
+		CachedReadTokens: 1000,
+		ThoughtTokens:    40,
+	}, 0)
+	if in2 != 1500 || out2 != 120 {
+		t.Fatalf("turn 2 pinned exclusive = (in=%d out=%d), want (1500,120)", in2, out2)
+	}
+
+	// Different model on same worker pins independently as inclusive + thoughtIncluded.
+	in3, out3, _, _, _ := c.normalizeModelUsage("model-inclusive", acpUsage{
+		InputTokens:      3000,
+		OutputTokens:     200,
+		CachedReadTokens: 2200,
+		ThoughtTokens:    50,
+	}, 3200)
+	if in3 != 800 || out3 != 200 {
+		t.Fatalf("model-inclusive turn 1 = (in=%d out=%d), want (800,200)", in3, out3)
+	}
+	// Ambiguous turn (usedTokens == 0, rawOut >= thought): pinned thoughtIncluded
+	// must NOT double-count thought into outputTokens.
+	in4, out4, _, _, _ := c.normalizeModelUsage("model-inclusive", acpUsage{
+		InputTokens:      1000,
+		OutputTokens:     120,
+		CachedReadTokens: 1000,
+		ThoughtTokens:    60,
+	}, 0)
+	if in4 != 0 || out4 != 120 {
+		t.Fatalf("model-inclusive turn 2 pinned = (in=%d out=%d), want (0,120)", in4, out4)
+	}
+}

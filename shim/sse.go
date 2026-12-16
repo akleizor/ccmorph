@@ -39,27 +39,24 @@ func dataPayload(line []byte) (prefix, payload, eol []byte, ok bool) {
 	return stripped[:len(stripped)-len(payload)], payload, eol, true
 }
 
-// thinkingStream is an SSE response minus malformed empty thinking: the streamed
-// form of the JSON-path removal. A thinking block that starts with no text and no
-// signature waits for its next data event. A delta releases it untouched (a
-// healthy block that starts empty). Its own content_block_stop drops both events,
-// and later blocks' indexes shift down so the client still sees 0..n-1. Anything
-// else releases it as is. event:/id:/comment lines wait for their data line, so a
-// dropped event leaves no orphan header; an event with no data payload yet (an
-// event: line, an empty or bare data line) waits for the blank line, which
-// decides whether the whole event is empty and goes with it. Nothing is read
-// past a data line except while one block is held or such an event awaits its
-// blank.
+// thinkingStream is an SSE response minus malformed or trailing empty thinking:
+// the streamed form of the JSON-path removal. Empty thinking blocks are held in
+// a single queue: unsigned empty blocks drop at content_block_stop anywhere in
+// the stream, shifting later block indexes down so the client sees 0..n-1;
+// signed empty blocks release immediately before text, or wait after text until
+// either a following block (such as tool_use) needs the signature or message end
+// drops them as trailing noise. event:/id:/comment lines wait for their data
+// line, and payloadless events wait for their blank line so dropped events leave
+// no orphan headers.
 type thinkingStream struct {
 	r            *bufio.Reader
-	buf          []byte   // the start of a line whose end has not arrived yet
-	cr           bool     // the last read ended on a bare CR whose line already went on
-	out          [][]byte // lines ready for the relay loop
-	pending      [][]byte // lines awaiting the event's data line or decision
-	held         *heldStart
+	buf          []byte          // the start of a line whose end has not arrived yet
+	cr           bool            // the last read ended on a bare CR whose line already went on
+	out          [][]byte        // lines ready for the relay loop
+	pending      [][]byte        // lines awaiting the event's data line or decision
 	seenText     bool            // a text block has started in the current message
-	trailing     []*heldTrailing // empty thinking block(s) started after seenText, awaiting tool_use or end of message
-	trailingTail *heldTrailing   // heldTrailing awaiting the blank line of its last absorbed event
+	held         []*heldThinking // empty thinking block(s) awaiting proof they carry text, a signature before tool_use, or end of message
+	heldTail     *heldThinking   // heldThinking awaiting the blank line of its last absorbed event
 	dropped      []int           // upstream indexes of dropped blocks
 	swallowBlank bool            // the blank line closing a dropped stop
 	hadData      bool            // this event already relayed a data line with a payload
@@ -67,20 +64,12 @@ type thinkingStream struct {
 	err          error
 }
 
-type heldStart struct {
-	head  [][]byte
-	line  []byte
-	obj   *doc
-	tail  [][]byte
-	index int
-}
-
 type heldLine struct {
 	line []byte
 	obj  *doc
 }
 
-type heldTrailing struct {
+type heldThinking struct {
 	index  int
 	signed bool
 	closed bool
@@ -151,10 +140,7 @@ func (t *thinkingStream) readline() ([]byte, error) {
 				t.feed(t.buf)
 				t.buf = nil
 			}
-			t.release()
-			if len(t.trailing) > 0 {
-				t.dropTrailing()
-			}
+			t.finishHeld()
 			if !t.emptyData {
 				// A stream cut mid empty-event dies with it: relaying its
 				// header and empty data line without the deciding blank
@@ -253,16 +239,9 @@ func (t *thinkingStream) feed(line []byte) {
 		case t.swallowBlank:
 			t.swallowBlank = false
 			t.pending = nil
-		case t.held != nil:
-			t.held.tail = append(append(t.held.tail, t.pending...), line)
-			t.pending = nil
-		case t.trailingTail != nil:
-			for _, pl := range t.pending {
-				t.trailingTail.lines = append(t.trailingTail.lines, heldLine{line: pl})
-			}
-			t.trailingTail.lines = append(t.trailingTail.lines, heldLine{line: line})
-			t.trailingTail = nil
-			t.pending = nil
+		case t.heldTail != nil:
+			t.absorbHeld(t.heldTail, line, nil)
+			t.heldTail = nil
 		default:
 			t.out = append(append(t.out, t.pending...), line)
 			t.pending = nil
@@ -301,8 +280,8 @@ func (t *thinkingStream) feed(line []byte) {
 		t.emptyData = true
 		return
 	}
-	if len(payload) == 0 && t.hadData && t.trailingTail != nil {
-		t.trailingTail.lines = append(t.trailingTail.lines, heldLine{line: line})
+	if len(payload) == 0 && t.hadData && t.heldTail != nil {
+		t.heldTail.lines = append(t.heldTail.lines, heldLine{line: line})
 		return
 	}
 	// A payload line makes the event real; an empty line after one is just a
@@ -310,7 +289,7 @@ func (t *thinkingStream) feed(line []byte) {
 	// line below — swallowing either would merge the event into the next.
 	t.hadData, t.emptyData = true, false
 	var obj *doc
-	if t.held != nil || len(t.trailing) > 0 || (len(t.dropped) > 0 && bytes.Contains(payload, []byte(`"index"`))) ||
+	if len(t.held) > 0 || (len(t.dropped) > 0 && bytes.Contains(payload, []byte(`"index"`))) ||
 		bytes.Contains(payload, []byte(`"content_block_start"`)) || bytes.Contains(payload, []byte(`"message_start"`)) {
 		obj = parseDoc(payload)
 	}
@@ -318,21 +297,9 @@ func (t *thinkingStream) feed(line []byte) {
 	if obj != nil {
 		kind, _ = obj.str("type")
 	}
-	if t.held != nil {
-		if obj != nil && kind == "content_block_stop" {
-			if idx, ok := intField(obj, "index"); ok && idx == t.held.index {
-				t.dropped = append(t.dropped, t.held.index)
-				t.held = nil
-				t.pending = nil
-				t.swallowBlank = true
-				return
-			}
-		}
-		t.release()
-	}
-	if len(t.trailing) > 0 {
-		t.trailingTail = nil
-		if t.handleTrailing(kind, line, obj) {
+	if len(t.held) > 0 {
+		t.heldTail = nil
+		if t.handleHeld(kind, line, obj) {
 			return
 		}
 	}
@@ -345,15 +312,14 @@ func (t *thinkingStream) feed(line []byte) {
 				switch {
 				case isTextBlock(obj.b, cb):
 					t.seenText = true
-				case t.seenText && emptyThinking(obj.b, cb):
-					hb := &heldTrailing{index: idx, signed: hasSignature(obj.b, cb)}
-					t.trailing = append(t.trailing, hb)
-					t.absorbTrailing(hb, line, obj)
-					return
-				case malformedThinking(obj.b, cb):
-					t.held = &heldStart{head: t.pending, line: line, obj: obj, index: idx}
-					t.pending = nil
-					return
+				case emptyThinking(obj.b, cb):
+					signed := hasSignature(obj.b, cb)
+					if !signed || t.seenText {
+						hb := &heldThinking{index: idx, signed: signed}
+						t.held = append(t.held, hb)
+						t.absorbHeld(hb, line, obj)
+						return
+					}
 				}
 			}
 		}
@@ -363,16 +329,23 @@ func (t *thinkingStream) feed(line []byte) {
 	t.out = append(t.out, t.reindex(line, obj))
 }
 
-// handleTrailing decides the fate of held trailing empty thinking block(s)
-// started after a text block. Returns true when line was absorbed or relayed.
-func (t *thinkingStream) handleTrailing(kind string, line []byte, obj *doc) bool {
+// handleHeld decides the fate of held empty thinking block(s): unsigned empty
+// blocks drop at content_block_stop anywhere in the stream; signed empty blocks
+// release immediately before seenText, or wait after seenText until either a
+// following block (such as tool_use) needs the signature or message end drops
+// them as trailing noise. Returns true when line was absorbed or relayed.
+func (t *thinkingStream) handleHeld(kind string, line []byte, obj *doc) bool {
 	if obj == nil {
-		t.releaseTrailing()
+		t.releaseHeld()
 		return false
 	}
-	last := t.trailing[len(t.trailing)-1]
+	last := t.held[len(t.held)-1]
 	switch kind {
 	case "ping":
+		if !t.seenText {
+			t.releaseHeld()
+			return false
+		}
 		t.out = append(t.out, t.pending...)
 		t.pending = nil
 		t.out = append(t.out, line)
@@ -387,73 +360,85 @@ func (t *thinkingStream) handleTrailing(kind string, line []byte, obj *doc) bool
 					case "signature_delta":
 						if sig, ok := d.str("signature"); ok && sig != "" {
 							last.signed = true
+							if !t.seenText {
+								t.releaseHeld()
+								return false
+							}
 						}
-						t.absorbTrailing(last, line, obj)
+						t.absorbHeld(last, line, obj)
 						return true
 					case "thinking_delta":
 						if th, ok := d.str("thinking"); !ok || th == "" {
-							t.absorbTrailing(last, line, obj)
+							if !t.seenText {
+								t.releaseHeld()
+								return false
+							}
+							t.absorbHeld(last, line, obj)
 							return true
 						}
 					}
 				}
 			}
 		}
-		t.releaseTrailing()
+		t.releaseHeld()
 		return false
 	case "content_block_stop":
 		if !last.closed {
 			if idx, ok := intField(obj, "index"); ok && idx == last.index {
 				if !last.signed {
 					t.dropped = append(t.dropped, last.index)
-					t.trailing = t.trailing[:len(t.trailing)-1]
+					t.held = t.held[:len(t.held)-1]
 					t.pending = nil
 					t.swallowBlank = true
 					return true
 				}
+				if !t.seenText {
+					t.releaseHeld()
+					return false
+				}
 				last.closed = true
-				t.absorbTrailing(last, line, obj)
+				t.absorbHeld(last, line, obj)
 				return true
 			}
 		}
-		t.releaseTrailing()
+		t.releaseHeld()
 		return false
 	case "message_delta", "message_stop", "error":
-		t.dropTrailing()
+		t.finishHeld()
 		return false
 	case "content_block_start":
-		if last.closed {
+		if last.closed && t.seenText {
 			if idx, ok := intField(obj, "index"); ok {
 				if cb, ok := obj.last("content_block"); ok && emptyThinking(obj.b, cb) {
-					hb := &heldTrailing{index: idx, signed: hasSignature(obj.b, cb)}
-					t.trailing = append(t.trailing, hb)
-					t.absorbTrailing(hb, line, obj)
+					hb := &heldThinking{index: idx, signed: hasSignature(obj.b, cb)}
+					t.held = append(t.held, hb)
+					t.absorbHeld(hb, line, obj)
 					return true
 				}
 			}
 		}
-		t.releaseTrailing()
+		t.releaseHeld()
 		return false
 	default:
-		t.releaseTrailing()
+		t.releaseHeld()
 		return false
 	}
 }
 
-func (t *thinkingStream) absorbTrailing(hb *heldTrailing, line []byte, obj *doc) {
+func (t *thinkingStream) absorbHeld(hb *heldThinking, line []byte, obj *doc) {
 	for _, pl := range t.pending {
 		hb.lines = append(hb.lines, heldLine{line: pl})
 	}
 	t.pending = nil
 	hb.lines = append(hb.lines, heldLine{line: line, obj: obj})
-	t.trailingTail = hb
+	t.heldTail = hb
 }
 
-func (t *thinkingStream) releaseTrailing() {
-	if len(t.trailing) == 0 {
+func (t *thinkingStream) releaseHeld() {
+	if len(t.held) == 0 {
 		return
 	}
-	for _, hb := range t.trailing {
+	for _, hb := range t.held {
 		for _, hl := range hb.lines {
 			if hl.obj != nil {
 				t.out = append(t.out, t.reindex(hl.line, hl.obj))
@@ -462,27 +447,27 @@ func (t *thinkingStream) releaseTrailing() {
 			}
 		}
 	}
-	t.trailing = nil
-	t.trailingTail = nil
+	t.held = nil
+	t.heldTail = nil
 }
 
-func (t *thinkingStream) dropTrailing() {
-	for _, hb := range t.trailing {
-		t.dropped = append(t.dropped, hb.index)
-	}
-	t.trailing = nil
-	t.trailingTail = nil
-}
-
-func (t *thinkingStream) release() {
-	if t.held == nil {
+func (t *thinkingStream) finishHeld() {
+	if len(t.held) == 0 {
 		return
 	}
-	h := t.held
+	if t.seenText {
+		t.dropHeld()
+	} else {
+		t.releaseHeld()
+	}
+}
+
+func (t *thinkingStream) dropHeld() {
+	for _, hb := range t.held {
+		t.dropped = append(t.dropped, hb.index)
+	}
 	t.held = nil
-	t.out = append(t.out, h.head...)
-	t.out = append(t.out, t.reindex(h.line, h.obj))
-	t.out = append(t.out, h.tail...)
+	t.heldTail = nil
 }
 
 func (t *thinkingStream) reindex(line []byte, obj *doc) []byte {

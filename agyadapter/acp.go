@@ -520,6 +520,7 @@ type acpClient struct {
 	loaded       map[string][32]byte
 	effortClamp  map[string]string
 	modelEfforts map[string][]string
+	usageConv    map[string]usageConvention
 	dead         bool
 	termErr      error
 	active       atomic.Int32
@@ -764,6 +765,7 @@ func startACPClient(ctx context.Context, agy, workDir string) (*acpClient, error
 		loaded:       make(map[string][32]byte),
 		effortClamp:  make(map[string]string),
 		modelEfforts: make(map[string][]string),
+		usageConv:    make(map[string]usageConvention),
 		waitDone:     make(chan struct{}),
 		readDone:     make(chan struct{}),
 	}
@@ -2051,12 +2053,124 @@ func (c *acpClient) prepareSession(ctx context.Context, in acpTurnInput, store *
 	}, nil
 }
 
+type rawInConvention uint8
+
+const (
+	rawInUnknown   rawInConvention = iota
+	rawInExclusive                 // InputTokens already excludes cached read/write tokens
+	rawInInclusive                 // InputTokens includes cached read/write tokens
+)
+
+type thoughtConvention uint8
+
+const (
+	thoughtUnknown  thoughtConvention = iota
+	thoughtSeparate                   // OutputTokens excludes ThoughtTokens
+	thoughtIncluded                   // OutputTokens already includes ThoughtTokens
+)
+
+// usageConvention records an upstream model's proven ACP token accounting
+// convention (pinned on the first unambiguous turn, mirroring effortClamp) so
+// later turns with ambiguous counts (such as rawIn == cached or missing
+// usage_update.used) apply the model's real rule instead of guessing.
+type usageConvention struct {
+	rawIn   rawInConvention
+	thought thoughtConvention
+}
+
+func (u usageConvention) merge(next usageConvention) usageConvention {
+	if u.rawIn == rawInUnknown && next.rawIn != rawInUnknown {
+		u.rawIn = next.rawIn
+	}
+	if u.thought == thoughtUnknown && next.thought != thoughtUnknown {
+		u.thought = next.thought
+	}
+	return u
+}
+
+func thoughtAlreadyIncluded(rawIn, rawOut, cached, thought, usedTokens int) bool {
+	return usedTokens > 0 && rawOut >= thought &&
+		(rawIn+rawOut == usedTokens || (cached > 0 && rawIn+cached+rawOut == usedTokens))
+}
+
+func (u usageConvention) complete() bool {
+	return u.rawIn != rawInUnknown && u.thought != thoughtUnknown
+}
+
+// detectUsageConvention infers whichever parts of usageConvention this turn's
+// numbers unambiguously prove; coincidental equalities leave the field unknown.
+func detectUsageConvention(u acpUsage, usedTokens int) usageConvention {
+	var conv usageConvention
+	if usedTokens <= 0 {
+		return conv
+	}
+	cached := max(0, u.CachedReadTokens) + max(0, u.CachedWriteTokens)
+	rawIn := max(0, u.InputTokens)
+	rawOut := max(0, u.OutputTokens)
+	thought := max(0, u.ThoughtTokens)
+
+	if thought > 0 && rawOut >= thought {
+		incMatch := thoughtAlreadyIncluded(rawIn, rawOut, cached, thought, usedTokens)
+		sepMatch := rawIn+rawOut+thought == usedTokens || (cached > 0 && rawIn+cached+rawOut+thought == usedTokens)
+		if incMatch && !sepMatch {
+			conv.thought = thoughtIncluded
+		} else if sepMatch && !incMatch {
+			conv.thought = thoughtSeparate
+		}
+	}
+
+	outTok := rawOut
+	if thought > 0 && conv.thought != thoughtIncluded && !thoughtAlreadyIncluded(rawIn, rawOut, cached, thought, usedTokens) {
+		outTok = rawOut + thought
+	}
+	if cached > 0 && rawIn > 0 && rawIn != cached {
+		var exc, inc bool
+		for _, usedIn := range []int{usedTokens - outTok, usedTokens} {
+			if usedIn < 0 {
+				continue
+			}
+			if rawIn+cached == usedIn {
+				exc = true
+			}
+			if rawIn == usedIn {
+				inc = true
+			}
+		}
+		if exc && !inc {
+			conv.rawIn = rawInExclusive
+		} else if inc && !exc {
+			conv.rawIn = rawInInclusive
+		}
+	}
+	return conv
+}
+
+func (c *acpClient) normalizeModelUsage(model string, u acpUsage, usedTokens int) (int, int, int, int, int) {
+	if model == "" {
+		return normalizeACPUsageWithConv(u, usedTokens, usageConvention{})
+	}
+	c.mu.Lock()
+	conv := c.usageConv[model]
+	if !conv.complete() {
+		if next := conv.merge(detectUsageConvention(u, usedTokens)); next != conv {
+			conv = next
+			c.usageConv[model] = conv
+		}
+	}
+	c.mu.Unlock()
+	return normalizeACPUsageWithConv(u, usedTokens, conv)
+}
+
 // normalizeACPUsage converts agy ACP token counts to Anthropic Messages API
 // semantics: input_tokens is non-cached input only (total_input = input_tokens
 // + cache_read_input_tokens + cache_creation_input_tokens), and output_tokens
 // includes thinking tokens (without double-counting if outputTokens already
 // includes thoughtTokens).
 func normalizeACPUsage(u acpUsage, usedTokens int) (inputTokens, outputTokens, cacheRead, cacheCreate, thought int) {
+	return normalizeACPUsageWithConv(u, usedTokens, usageConvention{})
+}
+
+func normalizeACPUsageWithConv(u acpUsage, usedTokens int, conv usageConvention) (inputTokens, outputTokens, cacheRead, cacheCreate, thought int) {
 	cacheRead = max(0, u.CachedReadTokens)
 	cacheCreate = max(0, u.CachedWriteTokens)
 	thought = max(0, u.ThoughtTokens)
@@ -2066,22 +2180,31 @@ func normalizeACPUsage(u acpUsage, usedTokens int) (inputTokens, outputTokens, c
 
 	outputTokens = rawOut
 	if thought > 0 {
-		alreadyIncluded := usedTokens > 0 && rawOut >= thought &&
-			(rawIn+rawOut == usedTokens || rawIn+cached+rawOut == usedTokens)
-		if !alreadyIncluded {
+		switch conv.thought {
+		case thoughtIncluded:
+		case thoughtSeparate:
 			outputTokens = rawOut + thought
+		default:
+			if !thoughtAlreadyIncluded(rawIn, rawOut, cached, thought, usedTokens) {
+				outputTokens = rawOut + thought
+			}
 		}
 	}
 
-	if usedTokens > 0 {
-		if rawIn == 0 && usedTokens >= outputTokens {
-			inputTokens = max(0, usedTokens-outputTokens-cached)
+	if rawIn == 0 && usedTokens > 0 && usedTokens >= outputTokens {
+		inputTokens = max(0, usedTokens-outputTokens-cached)
+		return
+	}
+	if cached > 0 && rawIn > 0 {
+		switch conv.rawIn {
+		case rawInExclusive:
+			inputTokens = rawIn
+			return
+		case rawInInclusive:
+			inputTokens = max(0, rawIn-cached)
 			return
 		}
-		// Match usedTokens against total (input+output) first, then input-only
-		// (some ACP implementations exclude outputTokens from usage_update.used),
-		// to disambiguate whether rawIn already excludes cached or includes it.
-		if cached > 0 && rawIn > 0 {
+		if usedTokens > 0 {
 			for _, usedIn := range []int{usedTokens - outputTokens, usedTokens} {
 				if usedIn < 0 {
 					continue
@@ -2237,7 +2360,7 @@ func (c *acpClient) runTurn(
 			return acpTurnOutcome{}, fmt.Errorf("agy silently truncated prompt (%s)", marker)
 		}
 	}
-	inTok, outTok, cacheRead, cacheCreate, thoughtTok := normalizeACPUsage(pr.Usage, sink.usedTokens)
+	inTok, outTok, cacheRead, cacheCreate, thoughtTok := c.normalizeModelUsage(in.opts.model, pr.Usage, sink.usedTokens)
 	res := Result{
 		ConversationID: sid,
 		Status:         "SUCCESS",

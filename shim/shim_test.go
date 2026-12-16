@@ -747,6 +747,23 @@ func TestTrailingEmptyThinkingAfterText(t *testing.T) {
 	if got := streamThrough(t, s, up, nil, ""); got != up {
 		t.Fatalf("sse non-empty trailing thinking changed:\n got %q\nwant %q", got, up)
 	}
+
+	// 5. [text("0.6.31"), thinking("", unsigned), thinking("", sig="S")] -> both dropped, no index drift
+	up = textBlock +
+		start(1, `{"type":"thinking","thinking":""}`) + stop(1) +
+		start(2, `{"type":"thinking","thinking":""}`) + sigDelta(2, "S") + stop(2) +
+		msgDelta + msgStop
+	want = textBlock + msgDelta + msgStop
+	if got := streamThrough(t, s, up, nil, ""); got != want {
+		t.Fatalf("sse mixed trailing empty thinking blocks:\n got %q\nwant %q", got, want)
+	}
+
+	// 6. Pre-text unsigned empty thinking receives signature_delta -> released intact
+	up = start(0, `{"type":"thinking","thinking":""}`) + sigDelta(0, "S") + stop(0) +
+		start(1, `{"type":"text","text":""}`) + textDelta(1, "ok") + stop(1) + msgDelta + msgStop
+	if got := streamThrough(t, s, up, nil, ""); got != up {
+		t.Fatalf("sse pre-text signature_delta thinking changed:\n got %q\nwant %q", got, up)
+	}
 }
 
 // SSE reads a line with no colon as a field name with an empty value, so a

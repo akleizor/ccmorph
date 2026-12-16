@@ -816,7 +816,98 @@ func (st *acpSessionStore) bestEntry(rankFn func(*acpSession) (int, bool)) *acpS
 	return best.clone()
 }
 
-// preferredToolTag returns the persisted XML tool tag of the best stored
+type sessionMatchOpts struct {
+	allowContinue  bool
+	allowFork      bool
+	canResume      bool
+	requireToolTag bool
+	isLoaded       func(string) bool
+}
+
+type sessionCandidate struct {
+	kind       leaseKind
+	entry      *acpSession
+	addedTools []toolDef
+	prefixLen  int
+	forkMsgID  string
+}
+
+func (c sessionCandidate) lease(st *acpSessionStore) *sessionLease {
+	if c.entry == nil {
+		return &sessionLease{store: st, kind: leaseFresh}
+	}
+	return &sessionLease{
+		store:      st,
+		kind:       c.kind,
+		session:    c.entry.clone(),
+		addedTools: c.addedTools,
+		prefixLen:  c.prefixLen,
+		forkMsgID:  c.forkMsgID,
+	}
+}
+
+// bestMatchLocked is the single source of truth for selecting an idle stored
+// session matching q. Continuations strictly outrank forks; within each class,
+// longer matched prefixes win and already-loaded sessions break ties.
+func (st *acpSessionStore) bestMatchLocked(q sessionMatchQuery, opts sessionMatchOpts) sessionCandidate {
+	var (
+		best       sessionCandidate
+		bestLoaded bool
+	)
+	for _, e := range st.entries {
+		if st.inUse[e.sessionID] {
+			continue
+		}
+		if opts.requireToolTag && e.cfg.toolTag == "" {
+			continue
+		}
+		if opts.allowContinue {
+			loaded := false
+			loadedChecked := false
+			checkLoaded := func() bool {
+				if !loadedChecked {
+					loaded = opts.isLoaded != nil && opts.isLoaded(e.sessionID)
+					loadedChecked = true
+				}
+				return loaded
+			}
+			if opts.canResume || checkLoaded() {
+				if added, ok := e.matchesContinuation(q); ok {
+					rank := len(e.msgHashes)
+					if best.kind != leaseContinue || rank > best.prefixLen || (rank == best.prefixLen && !bestLoaded && checkLoaded()) {
+						best = sessionCandidate{
+							kind:       leaseContinue,
+							entry:      e,
+							addedTools: added,
+							prefixLen:  rank,
+						}
+						bestLoaded = checkLoaded()
+					}
+					continue
+				}
+			}
+		}
+		if !opts.allowFork || best.kind == leaseContinue {
+			continue
+		}
+		if p, msgID, added, ok := e.matchesFork(q); ok {
+			loaded := opts.isLoaded != nil && opts.isLoaded(e.sessionID)
+			if best.kind != leaseFork || p > best.prefixLen || (p == best.prefixLen && loaded && !bestLoaded) {
+				best = sessionCandidate{
+					kind:       leaseFork,
+					entry:      e,
+					addedTools: added,
+					prefixLen:  p,
+					forkMsgID:  msgID,
+				}
+				bestLoaded = loaded
+			}
+		}
+	}
+	return best
+}
+
+// preferredToolTag returns the persisted XML tool tag of the best idle stored
 // continuation or fork candidate (continuations strictly outranking forks) so a
 // restarted Server reuses the exact tag already baked into agy's history.
 func (st *acpSessionStore) preferredToolTag(q sessionMatchQuery) string {
@@ -825,37 +916,21 @@ func (st *acpSessionStore) preferredToolTag(q sessionMatchQuery) string {
 	st.mu.Lock()
 	defer st.mu.Unlock()
 	st.loadLocked()
-	var (
-		bestTag    string
-		bestIsCont bool
-		bestRank   int
-	)
-	for _, e := range st.entries {
-		if e.cfg.toolTag == "" || st.inUse[e.sessionID] {
-			continue
-		}
-		if _, ok := e.matchesContinuation(q); ok {
-			if !bestIsCont || len(e.msgHashes) > bestRank {
-				bestTag = e.cfg.toolTag
-				bestIsCont = true
-				bestRank = len(e.msgHashes)
-			}
-			continue
-		}
-		if bestIsCont {
-			continue
-		}
-		if p, _, _, ok := e.matchesFork(q); ok && (bestTag == "" || p > bestRank) {
-			bestTag = e.cfg.toolTag
-			bestRank = p
-		}
+	cand := st.bestMatchLocked(q, sessionMatchOpts{
+		allowContinue:  true,
+		allowFork:      true,
+		canResume:      true,
+		requireToolTag: true,
+	})
+	if cand.entry == nil {
+		return ""
 	}
-	return bestTag
+	return cand.entry.cfg.toolTag
 }
 
 // claim atomically selects and leases the best available session for q:
 //  1. longest matching continuation (eligible when canResume or already loaded
-//     in the active ACP process), removed from st.entries until Commit/Abort;
+//     in the active ACP process), marked inUse until Commit/Abort;
 //  2. longest matching fork (when canFork), cloned without removing the parent;
 //  3. a fresh lease when no compatible session exists.
 func (st *acpSessionStore) claim(q sessionMatchQuery, canResume, canFork bool, isLoaded func(string) bool) *sessionLease {
@@ -863,95 +938,29 @@ func (st *acpSessionStore) claim(q sessionMatchQuery, canResume, canFork bool, i
 		return &sessionLease{kind: leaseFresh}
 	}
 	st.mu.Lock()
+	defer st.mu.Unlock()
 	st.loadLocked()
 
-	bestIdx := -1
-	bestRank := 0
-	bestLoaded := false
-	var bestAdded []toolDef
-	for i, e := range st.entries {
-		if st.inUse[e.sessionID] {
-			continue
-		}
-		loaded := isLoaded != nil && isLoaded(e.sessionID)
-		if !canResume && !loaded {
-			continue
-		}
-		added, ok := e.matchesContinuation(q)
-		if !ok {
-			continue
-		}
-		rank := len(e.msgHashes)
-		if bestIdx < 0 || rank > bestRank || (rank == bestRank && loaded && !bestLoaded) {
-			bestIdx = i
-			bestRank = rank
-			bestLoaded = loaded
-			bestAdded = added
-		}
-	}
-	if bestIdx >= 0 {
-		best := st.entries[bestIdx]
+	cand := st.bestMatchLocked(q, sessionMatchOpts{
+		allowContinue: true,
+		allowFork:     canFork,
+		canResume:     canResume,
+		isLoaded:      isLoaded,
+	})
+	if cand.kind == leaseContinue {
 		if st.inUse == nil {
 			st.inUse = make(map[string]bool)
 		}
-		st.inUse[best.sessionID] = true
-		st.mu.Unlock()
-		return &sessionLease{
-			store:      st,
-			kind:       leaseContinue,
-			session:    best.clone(),
-			addedTools: bestAdded,
-			prefixLen:  len(best.msgHashes),
-		}
+		st.inUse[cand.entry.sessionID] = true
 	}
-
-	if canFork {
-		if lease := st.claimForkLocked(q, isLoaded); lease.kind == leaseFork {
-			st.mu.Unlock()
-			return lease
-		}
-	}
-
-	st.mu.Unlock()
-	return &sessionLease{store: st, kind: leaseFresh}
+	return cand.lease(st)
 }
 
 func (st *acpSessionStore) claimForkLocked(q sessionMatchQuery, isLoaded func(string) bool) *sessionLease {
-	var (
-		forkCand   *acpSession
-		forkPrefix int
-		forkMsgID  string
-		forkAdded  []toolDef
-		forkLoaded bool
-	)
-	for _, e := range st.entries {
-		if st.inUse[e.sessionID] {
-			continue
-		}
-		p, msgID, added, ok := e.matchesFork(q)
-		if !ok {
-			continue
-		}
-		loaded := isLoaded != nil && isLoaded(e.sessionID)
-		if forkCand == nil || p > forkPrefix || (p == forkPrefix && loaded && !forkLoaded) {
-			forkCand = e
-			forkPrefix = p
-			forkMsgID = msgID
-			forkAdded = added
-			forkLoaded = loaded
-		}
-	}
-	if forkCand == nil {
-		return &sessionLease{store: st, kind: leaseFresh}
-	}
-	return &sessionLease{
-		store:      st,
-		kind:       leaseFork,
-		session:    forkCand.clone(),
-		addedTools: forkAdded,
-		prefixLen:  forkPrefix,
-		forkMsgID:  forkMsgID,
-	}
+	return st.bestMatchLocked(q, sessionMatchOpts{
+		allowFork: true,
+		isLoaded:  isLoaded,
+	}).lease(st)
 }
 
 // claimFork selects the best fork candidate (used as a fallback if a claimed
