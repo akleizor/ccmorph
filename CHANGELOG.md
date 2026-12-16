@@ -7,6 +7,16 @@
 
 ## Unreleased
 
+## v0.6.36 — 2026-12-16
+
+### Fixed
+
+- `shim`, `adapter`, `agentproxy`: drop Anthropic server tools for non-first-party routes (#1534).
+
+### Changed
+
+- `agyadapter`, `shim`: generalize server-tool detection (fail-safe structural check with `clientTypedToolPrefixes`), unify `preferredToolTag`/`claim`/`claimForkLocked` on a single `bestMatchLocked` + `sessionCandidate.lease` selector with lazy `isLoaded`, pin per-model ACP usage conventions on `acpClient` from the first unambiguous turn, and merge SSE `heldStart` and `heldTrailing` into a single `heldThinking` queue (#1536).
+
 ## v0.6.35 — 2026-12-16
 
 ### Fixed
