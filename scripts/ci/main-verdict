@@ -1,0 +1,94 @@
+#!/usr/bin/env python3
+"""Print the per-job verdict of the newest push run on main, and exit 0 only
+when every launch-blocking job concluded success.
+
+A workflow-level conclusion (what `gh run list --json conclusion` reports) is
+not a launch verdict: `.github/workflows/ci.yml` excludes the macOS lanes from
+PR runs, so a green PR tree can still land a red `test (macos-latest, *)`, and
+one skipped/failed job inside an overall "success" would go unseen. This reads
+the run's jobs and names each required one (#958).
+
+Fetch mode (default) shells to `gh`; evaluation is separable via --jobs-file so
+tests drive it with fixture JSON (fail-closed per GH-1308: a missing or not-yet
+concluded required job is never read as success).
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import subprocess
+import sys
+
+REQUIRED_JOBS = (
+    "ci-gate",
+    "test (macos-latest, core)",
+    "test (macos-latest, env)",
+)
+
+
+def evaluate(jobs, workflow_conclusion=None, out=sys.stdout):
+    """jobs: list of {"name","conclusion","status"}; returns exit code.
+
+    success for every required job -> 0; anything else (failure, cancelled,
+    skipped, still queued/in_progress, absent) -> 1, naming the offender.
+    """
+    by_name = {}
+    for job in jobs:
+        by_name.setdefault(job.get("name"), job)
+    bad = []
+    for name in REQUIRED_JOBS:
+        job = by_name.get(name)
+        if job is None:
+            verdict, why = "MISSING", "no such job in the run"
+        else:
+            conclusion = job.get("conclusion")
+            if conclusion == "success":
+                verdict, why = "success", ""
+            elif conclusion:
+                verdict, why = conclusion, "concluded " + str(conclusion)
+            else:
+                verdict, why = str(job.get("status") or "UNKNOWN"), "no conclusion yet"
+        print(f"{name}: {verdict}" + (f" ({why})" if why else ""), file=out)
+        if verdict != "success":
+            bad.append(name)
+    if workflow_conclusion is not None:
+        print(f"workflow conclusion: {workflow_conclusion} (run-level only; the lines above are the verdict)", file=out)
+    return 1 if bad else 0
+
+
+def fetch(repo):
+    runs = json.loads(subprocess.run(
+        ["gh", "run", "list", "--repo", repo, "--branch", "main",
+         "--limit", "1", "--event", "push",
+         "--json", "databaseId,headSha,conclusion"],
+        check=True, capture_output=True, text=True).stdout)
+    if not runs:
+        print(f"no push run found on {repo} main", file=sys.stderr)
+        raise SystemExit(1)
+    run = runs[0]
+    view = json.loads(subprocess.run(
+        ["gh", "run", "view", str(run["databaseId"]), "--repo", repo,
+         "--json", "headSha,jobs"],
+        check=True, capture_output=True, text=True).stdout)
+    print(f"main run {run['databaseId']} head {view.get('headSha', run.get('headSha'))}")
+    return view.get("jobs") or [], run.get("conclusion")
+
+
+def main(argv=None):
+    ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    ap.add_argument("--repo", default="akleizor/ccmorph")
+    ap.add_argument("--jobs-file", help="evaluate this jobs JSON (file or '-' for stdin) instead of fetching from gh")
+    args = ap.parse_args(argv)
+    if args.jobs_file:
+        raw = sys.stdin.read() if args.jobs_file == "-" else open(args.jobs_file).read()
+        jobs = json.loads(raw)
+        if isinstance(jobs, dict):  # `gh run view --json jobs` shape
+            jobs = jobs.get("jobs") or []
+        return evaluate(jobs)
+    jobs, workflow_conclusion = fetch(args.repo)
+    return evaluate(jobs, workflow_conclusion)
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
