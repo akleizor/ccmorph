@@ -1,9 +1,11 @@
 package cli
 
 import (
+	"fmt"
 	"io"
 	"os"
 	"os/exec"
+	"os/signal"
 	"path/filepath"
 	"strconv"
 	"strings"
@@ -12,6 +14,7 @@ import (
 	"time"
 
 	"github.com/akleizor/ccmorph/agentproxy"
+	"github.com/akleizor/ccmorph/profile"
 	"github.com/akleizor/ccmorph/util"
 )
 
@@ -536,5 +539,292 @@ func TestHopGatewaySendsItsCredentialsOnCurlStdin(t *testing.T) {
 		if strings.Contains(out, leak) {
 			t.Fatal("the DNS failure carried a credential")
 		}
+	}
+}
+
+// claudeAuthStub puts a fake claude first on PATH whose `auth status` runs
+// body, the way doctor's and hop's sign-in check ask Claude Code.
+func claudeAuthStub(t *testing.T, body string) {
+	t.Helper()
+	bin := t.TempDir()
+	if err := os.WriteFile(filepath.Join(bin, "claude"), []byte("#!/bin/sh\n"+body+"\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", bin+string(os.PathListSeparator)+os.Getenv("PATH"))
+}
+
+// TestHopCheckAsksClaudeAuthStatusForAnAccountTarget pins a hop's question of a
+// Claude account destination: doctor's own bounded `claude auth status` check,
+// in doctor's own words. Signed out, no sign-in state and a status that never
+// answers all refuse before anything ends; a live sign-in passes. The timeout
+// keeps doctor's wording (10 seconds) whatever bound the test shortened.
+func TestHopCheckAsksClaudeAuthStatusForAnAccountTarget(t *testing.T) {
+	for _, c := range []struct {
+		name     string
+		body     string
+		timeout  bool
+		wantPass bool
+		want     string
+	}{
+		{
+			name: "signed out refuses",
+			body: `printf '%s\n' '{"loggedIn": false, "authMethod": "none"}'; exit 1`,
+			want: "not switching to 'subacct': credentials: not signed in — sign in again: ccmorph login subacct",
+		},
+		{
+			name:     "signed in passes",
+			body:     `printf '%s\n' '{"loggedIn": true, "authMethod": "claude.ai", "email": "a@example.com"}'`,
+			wantPass: true,
+		},
+		{
+			name:    "status that never answers refuses",
+			body:    "exec sleep 30",
+			timeout: true,
+			want:    "not switching to 'subacct': credentials: cannot tell (claude auth status did not answer within 10 seconds)",
+		},
+		{
+			name: "status with no sign-in state refuses",
+			body: "exit 0",
+			want: "not switching to 'subacct': credentials: cannot tell (claude auth status reported no sign-in state)",
+		},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			t.Setenv("HOME", t.TempDir())
+			hideRouteEnv(t)
+			claudeAuthStub(t, c.body)
+			if c.timeout {
+				old := authStatusDeadline
+				authStatusDeadline = 100 * time.Millisecond
+				t.Cleanup(func() { authStatusDeadline = old })
+			}
+			state, profiles := gatewayProfile(t, "subacct", "type=sub\nemail=a@b.c")
+			l := &launcher{dir: state, profileDirs: profiles, backend: profile.BackendEnv}
+			passed, out := hopGateRun(t, l, "subacct")
+			if passed != c.wantPass {
+				t.Fatalf("hop check passed=%v, want %v:\n%s", passed, c.wantPass, out)
+			}
+			if c.wantPass {
+				if out != "" {
+					t.Fatalf("a passing hop check must say nothing:\n%s", out)
+				}
+				return
+			}
+			for _, want := range []string{c.want, "  This session keeps running."} {
+				if !strings.Contains(out, want) {
+					t.Fatalf("want %q in:\n%s", want, out)
+				}
+			}
+			if strings.Contains(out, "doctor") {
+				t.Fatalf("a credential refusal must name login, not doctor:\n%s", out)
+			}
+			if n := strings.Count(out, "This session keeps running."); n != 1 {
+				t.Fatalf("survival said %d time(s), want once:\n%s", n, out)
+			}
+			if left, _ := filepath.Glob(filepath.Join(state, ".reswitch.*")); len(left) != 0 {
+				t.Fatalf("a refused check queued a switch: %v", left)
+			}
+		})
+	}
+}
+
+// TestHopChild is the hop process the fake Claude below starts: the real hop
+// runs in a child of the stand-in Claude Code, under this test's relay pid, as
+// `! ccmorph hop` runs from Claude's prompt. Run on its own it does nothing.
+func TestHopChild(t *testing.T) {
+	if os.Getenv("CCMORPH_TEST_HOP_CHILD") != "1" {
+		return
+	}
+	if s := os.Getenv("CCMORPH_TEST_HOP_AUTH_DEADLINE"); s != "" {
+		if d, err := time.ParseDuration(s); err == nil {
+			authStatusDeadline = d
+		}
+	}
+	out, err := os.Create(os.Getenv("CCMORPH_TEST_HOP_OUT"))
+	if err != nil {
+		os.Exit(2)
+	}
+	errOut, err := os.Create(os.Getenv("CCMORPH_TEST_HOP_ERR"))
+	if err != nil {
+		os.Exit(2)
+	}
+	os.Stdout, os.Stderr = out, errOut
+	l := &launcher{
+		dir:         os.Getenv("CCMORPH_TEST_HOP_STATE"),
+		profileDirs: os.Getenv("CCMORPH_TEST_HOP_PROFILES"),
+		backend:     profile.BackendEnv,
+	}
+	os.Exit(l.hop(strings.Fields(os.Getenv("CCMORPH_TEST_HOP_ARGS"))))
+}
+
+// TestHopFakeClaude stands in for Claude Code in the full-hop tests: a
+// non-shell process under the test (the relay) that runs hop in a child of its
+// own and reports whether hop ended it with SIGTERM. Run on its own it does
+// nothing.
+func TestHopFakeClaude(t *testing.T) {
+	if os.Getenv("CCMORPH_TEST_HOP_FAKE_CLAUDE") != "1" {
+		return
+	}
+	term := make(chan os.Signal, 1)
+	signal.Notify(term, syscall.SIGTERM)
+	child := exec.Command(os.Args[0], "-test.run=^TestHopChild$")
+	child.Env = append(os.Environ(), "CCMORPH_TEST_HOP_CHILD=1")
+	rc := 0
+	if err := child.Run(); err != nil {
+		ee, ok := err.(*exec.ExitError)
+		if !ok {
+			fmt.Fprintln(os.Stderr, err)
+			os.Exit(2)
+		}
+		rc = ee.ExitCode()
+	}
+	ended := false
+	if rc == 0 {
+		// A hop that succeeded ends Claude Code before it exits; wait for the
+		// signal so its delivery is observed, not raced with the exit. The
+		// guard only ends a hop that returned 0 without signalling.
+		timer := time.NewTimer(30 * time.Second)
+		select {
+		case <-term:
+			ended = true
+		case <-timer.C:
+			fmt.Fprintln(os.Stderr, "hop returned 0 without ending the stand-in Claude")
+			os.Exit(3)
+		}
+		timer.Stop()
+	} else {
+		select {
+		case <-term:
+			ended = true
+		default:
+		}
+	}
+	if ended {
+		_ = os.WriteFile(os.Getenv("CCMORPH_TEST_HOP_ENDED"), []byte("ended"), 0o600)
+	}
+	fmt.Printf("rc=%d ended=%t\n", rc, ended)
+	os.Exit(0)
+}
+
+// hopUnderFakeClaude runs one `ccmorph hop` under a fake Claude Code process
+// under this test (the relay), and reports hop's exit status, its output, and
+// whether hop sent the fake Claude SIGTERM.
+func hopUnderFakeClaude(t *testing.T, state, profiles string, args ...string) (rc int, stdout, stderr string, ended bool) {
+	t.Helper()
+	dir := t.TempDir()
+	outPath, errPath := filepath.Join(dir, "hop.out"), filepath.Join(dir, "hop.err")
+	endedPath := filepath.Join(dir, "ended")
+	t.Setenv("CLAUDE_CODE_SESSION_ID", "hop-session")
+	t.Setenv("CCMORPH_RELAY_ID", strconv.Itoa(os.Getpid())+".0_000000.0")
+	t.Setenv("CCMORPH_PROFILE", "")
+	t.Setenv("CLAUDE_CONFIG_DIR", filepath.Join(t.TempDir(), "cfg"))
+	cmd := exec.Command(os.Args[0], "-test.run=^TestHopFakeClaude$")
+	cmd.Env = append(os.Environ(),
+		"CCMORPH_TEST_HOP_FAKE_CLAUDE=1",
+		"CCMORPH_TEST_HOP_STATE="+state,
+		"CCMORPH_TEST_HOP_PROFILES="+profiles,
+		"CCMORPH_TEST_HOP_ARGS="+strings.Join(args, " "),
+		"CCMORPH_TEST_HOP_OUT="+outPath,
+		"CCMORPH_TEST_HOP_ERR="+errPath,
+		"CCMORPH_TEST_HOP_ENDED="+endedPath,
+	)
+	var receipt strings.Builder
+	cmd.Stdout, cmd.Stderr = &receipt, &receipt
+	if err := cmd.Run(); err != nil {
+		t.Fatalf("fake Claude: %v: %s", err, receipt.String())
+	}
+	line := strings.TrimSpace(receipt.String())
+	if i := strings.LastIndex(line, "rc="); i >= 0 {
+		line = line[i:]
+	}
+	if _, err := fmt.Sscanf(line, "rc=%d ended=%t", &rc, &ended); err != nil {
+		t.Fatalf("fake Claude receipt %q: %v", receipt.String(), err)
+	}
+	b, _ := os.ReadFile(outPath)
+	c, _ := os.ReadFile(errPath)
+	return rc, string(b), string(c), ended
+}
+
+// TestHopClaudeAccountSignInBeforeEndingTheSession drives the whole hop path
+// against a fake Claude Code process under the test's relay: a signed-out
+// account target is refused with doctor's login fix before any relay file is
+// written or the running process signalled, a status that never answers is
+// refused in doctor's cannot-tell words, and a signed-in target still queues
+// the switch and ends the old process.
+func TestHopClaudeAccountSignInBeforeEndingTheSession(t *testing.T) {
+	for _, c := range []struct {
+		name       string
+		body       string
+		timeout    bool
+		wantRC     int
+		wantQueued bool
+		wantEnded  bool
+		wants      []string
+	}{
+		{
+			name:   "signed out refuses",
+			body:   `printf '%s\n' '{"loggedIn": false, "authMethod": "none"}'; exit 1`,
+			wantRC: 1,
+			wants: []string{
+				"not switching to 'subacct': credentials: not signed in — sign in again: ccmorph login subacct",
+				"This session keeps running.",
+			},
+		},
+		{
+			name:       "signed in queues",
+			body:       `printf '%s\n' '{"loggedIn": true, "authMethod": "claude.ai", "email": "a@example.com"}'`,
+			wantRC:     0,
+			wantQueued: true,
+			wantEnded:  true,
+			wants:      []string{"Switching → subacct"},
+		},
+		{
+			name:    "timeout refuses",
+			body:    "exec sleep 30",
+			timeout: true,
+			wantRC:  1,
+			wants: []string{
+				"not switching to 'subacct': credentials: cannot tell (claude auth status did not answer within 10 seconds)",
+				"This session keeps running.",
+			},
+		},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			t.Setenv("HOME", t.TempDir())
+			hideRouteEnv(t)
+			claudeAuthStub(t, c.body)
+			if c.timeout {
+				old := authStatusDeadline
+				authStatusDeadline = 100 * time.Millisecond
+				t.Cleanup(func() { authStatusDeadline = old })
+				t.Setenv("CCMORPH_TEST_HOP_AUTH_DEADLINE", "100ms")
+			}
+			state, profiles := gatewayProfile(t, "subacct", "type=sub\nemail=a@b.c")
+			// The target is not the session's current profile, so the hop must
+			// pass its pre-close check rather than answer "Already on".
+			rc, out, errOut, ended := hopUnderFakeClaude(t, state, profiles, "subacct")
+			if rc != c.wantRC {
+				t.Fatalf("hop rc=%d, want %d\nstdout:\n%s\nstderr:\n%s", rc, c.wantRC, out, errOut)
+			}
+			all := out + errOut
+			for _, want := range c.wants {
+				if !strings.Contains(all, want) {
+					t.Fatalf("want %q in:\n%s", want, all)
+				}
+			}
+			files, _ := filepath.Glob(filepath.Join(state, ".reswitch.*"))
+			if c.wantQueued {
+				if len(files) != 1 {
+					t.Fatalf("queued switches = %v, want one:\n%s", files, all)
+				}
+				if got, _ := os.ReadFile(files[0]); string(got) != "profile=subacct\nsession=hop-session\n" {
+					t.Fatalf("relay file = %q", got)
+				}
+			} else if len(files) != 0 {
+				t.Fatalf("refused hop queued a switch: %v\n%s", files, all)
+			}
+			if ended != c.wantEnded {
+				t.Fatalf("hop ended the old Claude=%v, want %v\n%s", ended, c.wantEnded, all)
+			}
+		})
 	}
 }

@@ -177,9 +177,10 @@ func privateViewProfile(cfg string) string {
 // hopCheck is what a hop owes the session it is about to end (#286): the target
 // must be able to start, or the switch is refused before anything closes and
 // the session keeps running. It mirrors the target's own launch aborts — a key
-// Claude Code was told to refuse, a provider whose bridge cannot start, and the
-// endpoint probe the launch itself makes (a gateway's listing, a native key,
-// #255) — so what hop refuses is what run would fail on. It only reads:
+// Claude Code was told to refuse, a provider whose bridge cannot start, a
+// Claude account whose sign-in is gone (#1554), and the endpoint probe the
+// launch itself makes (a gateway's listing, a native key, #255) — so what hop
+// refuses is what run would fail on. It only reads:
 // recording a key answer is the relay pass's own step, after the setup that
 // makes the write land, and the hint a failed write prints belongs to a session
 // about to start — a hop that ends nothing starts none (#380).
@@ -196,6 +197,16 @@ func (l *launcher) hopCheck(name string, f map[string]string) bool {
 	}
 	if typ == "provider" {
 		if why := l.providerStartRefusal(name); why != "" {
+			l.refuseHop(name, why)
+			return false
+		}
+	} else if typ == "sub" {
+		// Claude Code owns a Claude account's sign-in, so ask it the same
+		// bounded question doctor does and refuse in the same words. A target
+		// whose sign-in is gone would relaunch into the login screen; one whose
+		// state cannot be told is not trusted with the session either.
+		out, answered := l.signInStatus(name)
+		if kind, why, _ := subSignInVerdict(name, out, answered); kind != "OK" {
 			l.refuseHop(name, why)
 			return false
 		}

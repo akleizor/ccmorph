@@ -27,12 +27,22 @@ def env(tmp_path):
     state = tmp_path / 'state'
     state.mkdir()
     (state / 'demo.conf').write_text('type=sub\nemail=demo@example.test\n')
+    bindir = tmp_path / 'bin'
+    bindir.mkdir()
+    # The account profile is signed in: hop asks claude auth status the way
+    # doctor does before it ends the session (GH-1554).
+    claude = bindir / 'claude'
+    claude.write_text('#!/bin/sh\n'
+                      '[ "$1 $2" = "auth status" ] && '
+                      'printf \'{"loggedIn": true, "authMethod": "claude.ai"}\\n\'\n'
+                      'exit 0\n')
+    claude.chmod(0o755)
     return {
         'HOME': str(tmp_path),
         'XDG_CONFIG_HOME': str(tmp_path / '.config'),
         'CCMORPH_STATE_DIR': str(state), 'CCMORPH_LIB_DIR': str(ROOT / "lib"),
         'CCMORPH_HARNESS': str(ROOT / 'tests/harness/ccmorph.sh'),
-        'PATH': f'{ROOT / "bin"}{os.pathsep}{os.environ["PATH"]}',
+        'PATH': f'{bindir}{os.pathsep}{ROOT / "bin"}{os.pathsep}{os.environ["PATH"]}',
         'CLAUDE_CODE_SESSION_ID': 'snapshot-test', 'CCMORPH_RELAY_ID': f'{os.getpid()}.456.789',
     }
 

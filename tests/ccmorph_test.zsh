@@ -307,8 +307,14 @@ setup_home() {
   # of its registry parser. The fixture must install that runtime dependency.
   install_model_window
 
+  # The default fake claude is signed in: doctor's and hop's sign-in probes
+  # (`claude auth status`) read the same JSON a live account prints, without
+  # recording a launch line in CCMORPH_TEST_LOG.
   printf '%s\n' \
     '#!/bin/sh' \
+    'case "$1 $2" in' \
+    '  "auth status") printf '"'"'{"loggedIn": true, "authMethod": "claude.ai"}\n'"'"'; exit 0 ;;' \
+    'esac' \
     '{' \
     '  printf "ARG"' \
     '  for arg do printf "\\t%s" "$arg"; done' \
@@ -4992,6 +4998,44 @@ test_hop_falls_back_when_the_target_cannot_serve_the_model() {
     rc=1
   fi
 
+  rm -rf "$test_home"
+  return $rc
+}
+
+test_hop_refuses_when_the_claude_account_is_signed_out() {
+  # A Claude account target whose sign-in is gone would relaunch into Claude
+  # Code's login screen (GH-1554): hop asks doctor's own sign-in question first,
+  # refuses in the same words, names login, and ends or queues nothing.
+  local test_home relay_id="$$.subsignedout" rc=0 out st
+  test_home=$(mktemp -d)
+  setup_home "$test_home"
+  printf '%s\n' 'type=sub' 'email=a@b.c' > "$HOME/.config/ccmorph/subacct.conf"
+  printf '%s\n' \
+    '#!/bin/sh' \
+    'case "$1 $2" in' \
+    '  "auth status") printf '"'"'{"loggedIn": false, "authMethod": "none"}\n'"'"'; exit 1 ;;' \
+    'esac' \
+    'exit 0' \
+    > "$HOME/bin/claude"
+  chmod +x "$HOME/bin/claude"
+  source "$CCMORPH_SOURCE"
+  export CLAUDE_CODE_SESSION_ID='signedout-session' CCMORPH_RELAY_ID="$relay_id"
+
+  out=$(hop_as_claude subacct 2>&1); st=$?
+  [[ "$st" != 0 ]] || { print -u2 -- "hop must refuse a signed-out Claude account, got 0: ${(qqq)out}"; rc=1 }
+  [[ "$out" == *"not switching to 'subacct': credentials: not signed in — sign in again: ccmorph login subacct"* ]] || {
+    print -u2 -- "hop must give doctor's sign-in refusal: ${(qqq)out}"
+    rc=1
+  }
+  [[ "$out" == *'This session keeps running.'* ]] || {
+    print -u2 -- "hop must say the session survives: ${(qqq)out}"
+    rc=1
+  }
+  [[ "$out" != *'doctor'* ]] || { print -u2 -- "the refusal must name login, not doctor: ${(qqq)out}"; rc=1 }
+  [[ "$out" != *'Switching'* ]] || { print -u2 -- "hop must not announce a switch: ${(qqq)out}"; rc=1 }
+  [[ ! -e "$HOME/claude-ended" ]] || { print -u2 -- 'hop must not end the session'; rc=1 }
+  [[ ! -e "$HOME/.config/ccmorph/.reswitch.$relay_id" ]] || { print -u2 -- 'hop must queue nothing'; rc=1 }
+  unset CLAUDE_CODE_SESSION_ID CCMORPH_RELAY_ID
   rm -rf "$test_home"
   return $rc
 }
@@ -13460,6 +13504,7 @@ run_test test_hop_without_a_profile_names_the_choices_instead_of_restarting
 run_test test_hop_to_the_running_profile_changes_nothing
 run_test test_hop_to_a_wrong_name_inside_claude_answers_in_one_line
 run_test test_hop_falls_back_when_the_target_cannot_serve_the_model
+run_test test_hop_refuses_when_the_claude_account_is_signed_out
 run_test test_hop_asks_the_gateway_which_models_it_serves
 run_test test_relay_resume_preserves_dangerous_permission_mode
 run_test test_the_readiness_filter_drops_only_the_reach_durations_the_probe_emits_issue_891
