@@ -5896,6 +5896,117 @@ def test_a_valid_account_login_still_restarts_a_host_that_lost_its_login(
     assert "while the account login is valid; restarting its host" in capsys.readouterr().out
 
 
+_BAD_LOGINS = [
+    pytest.param({"accessToken": "", "refreshToken": "", "expiresAt": 0},
+                 id="empty-access-token-and-refresh-token"),
+    pytest.param({"accessToken": "tok", "refreshToken": "refresh", "expiresAt": 0},
+                 id="expired-expires-at"),
+]
+
+
+@pytest.mark.parametrize("bad_login", _BAD_LOGINS)
+def test_a_signed_out_or_expired_account_login_never_relaunches_a_host(
+        tmp_path, monkeypatch, capsys, bad_login):
+    """A host that cannot sign in exits rc=1 after a second; the retry loop used
+    to relaunch every folder host every backoff for the whole signed-out episode.
+    While the stored login is signed out or expired no relaunch may happen, the
+    signed-out line is logged once, and the host starts again once login returns."""
+    m = load()
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    cfg = tmp_path / "rc-hosts"
+    cfg.write_text(f"route=gw\n{repo}\n")
+    clock = [1_000_000.0]
+
+    def valid_login():
+        return {"accessToken": "tok", "refreshToken": "refresh",
+                "expiresAt": (clock[0] + 3600) * 1000}
+
+    login = {"value": valid_login()}
+    monkeypatch.setattr(m, "account_login", lambda: dict(login["value"]))
+    monkeypatch.setattr(m, "account_name", lambda: "acct")
+    starts, folder_procs = [], []
+
+    def start(self):
+        if self.edge:
+            self.proc, self.started = FakeProc(), clock[0]
+            return
+        starts.append(clock[0])
+        proc = FakeProc()
+        if not m.login_valid(login["value"], clock[0]):
+            proc.rc = 1                  # a host that cannot sign in exits rc=1 at once
+        folder_procs.append(proc)
+        self.proc, self.started = proc, clock[0]
+
+    steps = {"n": 0, "restored": None}
+
+    def sleep(_):
+        steps["n"] += 1
+        if steps["n"] == 1:              # the host was up, then its login expired and it exited
+            login["value"] = dict(bad_login)
+            folder_procs[-1].rc = 1
+            clock[0] += 1
+        elif steps["n"] <= 5:
+            clock[0] += m.RECOVER_EVERY
+        elif steps["n"] == 6:
+            login["value"] = valid_login()
+            steps["restored"] = clock[0]
+            clock[0] += m.RECOVER_EVERY
+        else:
+            raise SystemExit
+
+    run_main(m, monkeypatch, tmp_path, cfg, start, sleep=sleep, clock=clock)
+    out = capsys.readouterr().out
+    assert len(starts) == 2, starts        # the first start, then none until login returns
+    assert starts[1] >= steps["restored"]
+    assert out.count("account acct is signed out; fix: ccmorph login acct") == 1
+    assert "while the account login is valid; restarting its host" not in out
+
+
+@pytest.mark.parametrize("bad_login", _BAD_LOGINS)
+def test_a_signed_out_or_expired_account_starts_no_host_until_login_is_valid(
+        tmp_path, monkeypatch, capsys, bad_login):
+    """A supervisor started while the account is signed out must not launch hosts
+    that exit rc=1 in a loop: it logs the signed-out line once and starts every
+    configured host normally once the login is valid again."""
+    m = load()
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    cfg = tmp_path / "rc-hosts"
+    cfg.write_text(f"route=gw\n{repo}\n")
+    clock = [1_000_000.0]
+    login = {"value": dict(bad_login)}
+    monkeypatch.setattr(m, "account_login", lambda: dict(login["value"]))
+    monkeypatch.setattr(m, "account_name", lambda: "acct")
+    starts = []
+
+    def start(self):
+        if self.edge:
+            self.proc, self.started = FakeProc(), clock[0]
+            return
+        starts.append(clock[0])
+        self.proc, self.started = FakeProc(), clock[0]
+
+    steps = {"n": 0, "restored": None}
+
+    def sleep(_):
+        steps["n"] += 1
+        if steps["n"] <= 4:
+            clock[0] += m.RECOVER_EVERY
+        elif steps["n"] == 5:
+            login["value"] = {"accessToken": "tok", "refreshToken": "refresh",
+                              "expiresAt": (clock[0] + 3600) * 1000}
+            steps["restored"] = clock[0]
+            clock[0] += m.RECOVER_EVERY
+        else:
+            raise SystemExit
+
+    run_main(m, monkeypatch, tmp_path, cfg, start, sleep=sleep, clock=clock)
+    out = capsys.readouterr().out
+    assert len(starts) == 1 and starts[0] >= steps["restored"]
+    assert out.count("account acct is signed out; fix: ccmorph login acct") == 1
+
+
 @pytest.mark.parametrize("line_after_the_window", [True, False],
                          ids=["a-new-line-arrives", "only-the-line-inside-the-window"])
 def test_a_host_that_loses_its_login_again_is_restarted_at_most_once_per_window(

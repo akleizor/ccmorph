@@ -15,6 +15,8 @@ Config (default $CCMORPH_STATE_DIR/rc-hosts, i.e. ~/.config/ccmorph/rc-hosts):
 Each folder gets `ccmorph-rc <route>` (under a pty: remote-control is a terminal
 program). A host that exits is relaunched with backoff, and ccmorph-rc resumes the
 folder's previous host, so a network drop or 403 costs a restart, not the sessions.
+While the stored account login is signed out or expired, no host start is attempted
+(the signed-out line is logged once) until `ccmorph login` restores a valid login.
 A live edge from a previous run is reused only when it pins the configured tiers
 (the route profile's, from `ccmorph get <route> --json`, overlaid by `tier.` lines);
 otherwise it is stopped and replaced -- and only ever by the pid its own record
@@ -368,6 +370,7 @@ RECOVER_EVERY = 20     # seconds between unarchive checks: one list call
 REWAKE_AFTER = 600     # seconds before the same processless session is handed back again
 REWAKE_TRIES = 3       # answered hand-backs that left it processless before it is parked (#974)
 LOGIN_RESTART_AFTER = 600   # seconds before the same host is restarted for its login again
+LOGIN_RECHECK = 10     # seconds between stored-login checks while a signed-out account holds starts
 LOGIN_REFRESH_BEFORE = 600   # seconds of account token left when Claude Code is asked to refresh it
 LOGIN_REFRESH_RETRY = 120    # seconds between attempts: Claude Code refreshes only inside its own buffer
 LOGIN_REFRESH_DEADLINE = 180  # seconds a refresh turn may run before it is killed and replaced
@@ -1072,6 +1075,9 @@ class Host:
         """Returns True if it launched a host."""
         if self.proc is None:
             if now >= self.next_try and may_start:
+                if not self.edge and not host_login_ready(now):
+                    self.next_try = now + LOGIN_RECHECK
+                    return False
                 try:
                     self.start()
                 except OSError as e:
@@ -1334,6 +1340,7 @@ def rc_module():
 
 
 _ambiguous_accounts: tuple[str, ...] | None = None
+_quiet_login = False     # a host-start login probe does not report account ambiguity itself
 
 
 def account_name() -> str:
@@ -1357,6 +1364,8 @@ def account_name() -> str:
         return accounts[0]
     if not accounts:
         _ambiguous_accounts = None
+        return ""
+    if _quiet_login:
         return ""
     if tuple(accounts) != _ambiguous_accounts:
         log(f"no unique Claude account profile ({', '.join(accounts)}); "
@@ -1413,7 +1422,7 @@ def login_valid(login: dict, now: float) -> bool:
         return False
     try:
         expires = float(login["expiresAt"]) / 1000
-    except (KeyError, TypeError, ValueError):
+    except (KeyError, TypeError, ValueError, OverflowError):
         return False
     return math.isfinite(expires) and expires > now
 
@@ -1432,6 +1441,30 @@ def report_signed_out() -> None:
     log(f"account {profile} is signed out; fix: ccmorph login {profile}" if profile
         else "account is signed out; fix: ccmorph login")
     signed_out_reported = True
+
+
+def host_login_ready(now: float) -> bool:
+    """Whether a host start can sign in with the stored account login at `now`.
+
+    A host started while the keychain holds a signed-out or expired login exits
+    rc=1 after a second, and the retry loop relaunched every host back-to-back
+    for the whole episode. Hold the start until the login has both tokens and a
+    future expiry; `ccmorph login` fixes it, never a restart loop. An unreadable
+    keychain keeps the previous launch behavior.
+    """
+    global signed_out_reported, signed_out_session_reported, _quiet_login
+    _quiet_login = True
+    try:
+        login = account_login()
+    except LOGIN_ERRORS:
+        return True
+    finally:
+        _quiet_login = False
+    if not login_valid(login, now):
+        report_signed_out()
+        return False
+    signed_out_reported = signed_out_session_reported = False
+    return True
 
 
 def keep_login_fresh(clock: "Clock", now: float) -> None:
@@ -1474,7 +1507,8 @@ def keep_login_fresh(clock: "Clock", now: float) -> None:
         if not login.get("refreshToken"):
             report_signed_out()
             return
-        signed_out_reported = signed_out_session_reported = False
+        if login_valid(login, now):
+            signed_out_reported = signed_out_session_reported = False
         left = login["expiresAt"] / 1000 - time.time()
         if left > LOGIN_REFRESH_BEFORE:
             # Fresh: nothing to do until the refresh-before window opens, so the
