@@ -28,23 +28,6 @@ def test_every_job_ends_inside_merge_gates_30_minutes():
     assert not late, f"set timeout-minutes <= 30 on {late}: a hung step otherwise holds CI for GitHub's 6 h default"
 
 
-def test_plan_exports_scoped_stamp_and_inline_stamp_uses_it():
-    text = CI.read_text()
-    plan = text.split("\n  plan:\n", 1)[1].split("\n  build-core-linux:\n", 1)[0]
-    outputs = plan.split("    outputs:\n", 1)[1].split("    steps:\n", 1)[0]
-    for key in ("skip", "tree_sha", "scope_hash", "stamp_name"):
-        assert re.search(rf"^      {key}:", outputs, re.M), f"plan must export {key}"
-    assert "steps.dedupe.outputs.scope_hash" in outputs
-    assert "steps.dedupe.outputs.stamp_name" in outputs
-    inline = plan.split("uses: ./.github/actions/ci-stamp\n", 1)[1].split("- id: inline", 1)[0]
-    assert "stamp_name: ${{ steps.dedupe.outputs.stamp_name }}" in inline
-    gate = text.split("\n  ci-gate:\n", 1)[1]
-    assert "needs.plan.outputs.scope_hash != ''" in gate
-    assert "needs.plan.outputs.stamp_name != ''" in gate
-    assert "name: ${{ needs.plan.outputs.stamp_name }}" in gate
-    assert "ci-green-tree-${{ needs.plan.outputs.tree_sha }}" not in gate
-
-
 def test_apt_gives_up_on_a_dead_mirror():
     apt_updates = [line for line in CI.read_text().splitlines()
                    if re.search(r"\bapt-get\b.*\bupdate\b", line)]

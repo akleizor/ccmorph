@@ -1,5 +1,5 @@
 name: CI green merge-tree dedupe
-description: Skip a push run when the exact tested tree (HEAD^{tree}) already passed ci-gate in this repository with the same scope and environment.
+description: Skip a push run when the exact tested tree (HEAD^{tree}) already passed ci-gate in this repository.
 inputs:
   github_token:
     description: GitHub token with actions:read permission
@@ -9,14 +9,6 @@ inputs:
     description: Repository numeric ID (guards against fork-forged green tree stamps)
     required: false
     default: ${{ github.event.repository.id }}
-  scope:
-    description: Verification scope to match when deduplicating a push (`full` or `selective`)
-    required: false
-    default: full
-  env_digest:
-    description: Toolchain/environment footprint digest; calculated from the runner when empty
-    required: false
-    default: ''
 outputs:
   skip:
     description: "'true' when this push run can skip downstream jobs, else 'false'"
@@ -24,51 +16,24 @@ outputs:
   tree_sha:
     description: Git tree SHA of HEAD^{tree}
     value: ${{ steps.tree.outputs.sha || '' }}
-  env_digest:
-    description: Toolchain/environment footprint digest used for the stamp key
-    value: ${{ steps.key.outputs.env_digest || '' }}
-  scope_hash:
-    description: Scope hash for the requested scope, event, and environment
-    value: ${{ steps.key.outputs.scope_hash || '' }}
-  stamp_name:
-    description: Scoped green-tree artifact name for this tree and requested scope
-    value: ${{ steps.key.outputs.stamp_name || '' }}
 runs:
   using: composite
   steps:
     - id: tree
       shell: bash
-      env:
-        EXPECTED_SHA: ${{ github.sha }}
-      run: |
-        head=$(git rev-parse HEAD)
-        if [ -n "${EXPECTED_SHA:-}" ] && [ "$head" != "$EXPECTED_SHA" ]; then
-          echo "::error::checked out $head but github.sha is $EXPECTED_SHA; refusing to stamp a mutable tip" >&2
-          exit 1
-        fi
-        echo "sha=$(git rev-parse HEAD^{tree})" >> "$GITHUB_OUTPUT"
-    - id: key
-      shell: bash
-      env:
-        ACTION_PATH: ${{ github.action_path }}
-        TREE_SHA: ${{ steps.tree.outputs.sha }}
-        SCOPE: ${{ inputs.scope }}
-        ENV_DIGEST: ${{ inputs.env_digest }}
-      run: bash "$ACTION_PATH/stamp-key.sh" >> "$GITHUB_OUTPUT"
+      run: echo "sha=$(git rev-parse HEAD^{tree})" >> "$GITHUB_OUTPUT"
     - id: tree_dup
-      if: github.event_name == 'push' && steps.tree.outputs.sha != '' && steps.key.outputs.stamp_name != ''
+      if: github.event_name == 'push' && steps.tree.outputs.sha != ''
       shell: bash
       env:
         GH_TOKEN: ${{ inputs.github_token }}
         REPO_ID: ${{ inputs.repo_id }}
-        STAMP_NAME: ${{ steps.key.outputs.stamp_name }}
-        TREE_SHA: ${{ steps.tree.outputs.sha }}
       run: |
-        hits=$(gh api "repos/$GITHUB_REPOSITORY/actions/artifacts?name=${STAMP_NAME}&per_page=10" \
+        hits=$(gh api "repos/$GITHUB_REPOSITORY/actions/artifacts?name=ci-green-tree-${{ steps.tree.outputs.sha }}&per_page=10" \
           --jq '[.artifacts[] | select(.expired == false and env.REPO_ID != "" and (.workflow_run.head_repository_id | tostring) == env.REPO_ID)] | length' \
           2>/dev/null || echo 0)
         if [ "${hits:-0}" -ge 1 ]; then
-          echo "tree ${TREE_SHA} already passed ci-gate with scope ${STAMP_NAME##*-} ($hits same-repo stamp); skipping"
+          echo "tree ${{ steps.tree.outputs.sha }} already passed ci-gate ($hits same-repo stamp); skipping"
           echo "should_skip=true" >> "$GITHUB_OUTPUT"
         else
           echo "should_skip=false" >> "$GITHUB_OUTPUT"

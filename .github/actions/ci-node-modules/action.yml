@@ -49,14 +49,12 @@ runs:
           touch "$tmp_dir/node_modules/.deps-ready"
           find "$tmp_dir/node_modules" -type f -exec chmod a-w {} + 2>/dev/null || true
           if ! python3 -c 'import os, sys; os.rename(sys.argv[1], sys.argv[2])' "$tmp_dir/node_modules" "$cached" 2>/dev/null; then
-            find "$tmp_dir" -type d -exec chmod u+w {} + 2>/dev/null || true
+            chmod -R u+w "$tmp_dir" 2>/dev/null || true
             rm -rf "$tmp_dir"
           else
             rmdir "$tmp_dir" 2>/dev/null || rm -rf "$tmp_dir"
           fi
         fi
-        # Refresh the key's mtime so prune's age GC keeps an actively used cache entry.
-        touch "$cached"
         rm -rf node_modules
         if [ "$(uname -s)" = "Darwin" ]; then
           if ! cp -cRP "$cached" node_modules 2>/dev/null; then
