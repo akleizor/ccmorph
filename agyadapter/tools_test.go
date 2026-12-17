@@ -112,6 +112,25 @@ func TestParseToolResponseVariants(t *testing.T) {
 		}
 	})
 
+	t.Run("unclosed tag with complete payload at end of turn becomes tool_use", func(t *testing.T) {
+		raw := "Let me read.\n<" + tag + `>{"name":"Read","input":{"file_path":"/tmp/a.txt","limit":150}}`
+		prose, calls := parseToolResponse(raw, tag, allowed)
+		if prose != "Let me read." {
+			t.Fatalf("prose = %q, want %q", prose, "Let me read.")
+		}
+		if len(calls) != 1 || calls[0].Name != "Read" || string(calls[0].Input) != `{"file_path":"/tmp/a.txt","limit":150}` {
+			t.Fatalf("calls = %+v", calls)
+		}
+	})
+
+	t.Run("unclosed tag with truncated JSON stays prose", func(t *testing.T) {
+		raw := "Start <" + tag + `>{"name":"Read","input":{"file_path":"/tmp/half`
+		prose, calls := parseToolResponse(raw, tag, allowed)
+		if len(calls) != 0 || prose != raw {
+			t.Fatalf("prose=%q calls=%+v, want untouched prose and 0 calls", prose, calls)
+		}
+	})
+
 	t.Run("unknown tool name is ignored and left as prose", func(t *testing.T) {
 		raw := "<" + tag + `>{"name":"NotDeclared","input":{}}</` + tag + ">"
 		prose, calls := parseToolResponse(raw, tag, allowed)
