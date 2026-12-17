@@ -192,7 +192,15 @@ func TestRunningAdapterReadsPastACallerWidthLimit(t *testing.T) {
 	long := filepath.Join(t.TempDir(), strings.Repeat("d", 70), "ccmorph-core")
 	cmd := holdProc(t, os.Args[0], BridgeFiles(t.TempDir(), "p")[2], long, "adapter", profile)
 	want := fmt.Sprintf("%d\t%d:shim", cmd.Process.Pid, cmd.Process.Pid)
-	if got := runningAdapter(profile); got != want {
+	// The table without runningAdapter's one-second bound: the width read is
+	// under test, not how fast a loaded machine reads its process list (#902).
+	// Under the gate's parallel shards the three ps passes cost past the bound
+	// and runningAdapter answered __UNKNOWN__ — which is the bound firing, not
+	// the truncation this test witnesses; every shard went red that way once
+	// the gate ran the five passes at once. psOutput's -ww and the inherited
+	// COLUMNS=80 are the same production read on both paths.
+	table := processTableWithin(context.Background())
+	if got := adapterSession(table, profile); got != want {
 		t.Fatalf("got %q, want %q", got, want)
 	}
 }
