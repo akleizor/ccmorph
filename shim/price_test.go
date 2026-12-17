@@ -280,6 +280,8 @@ func TestStaleDiskCachePricesFirstLookupWithoutWaitingOnFetch(t *testing.T) {
 	b.load()
 
 	// New book reading the now-stale cache (>24h old) while fetch blocks on release.
+	// Releasing with an error outcome writes no cache entry, so TempDir cleanup
+	// cannot race the stale refresh.
 	b2 := newOwnedPriceBook("")
 	b2.now = func() time.Time { return t0.Add(pricesMaxAge + time.Hour) }
 	started := make(chan struct{})
@@ -287,7 +289,7 @@ func TestStaleDiskCachePricesFirstLookupWithoutWaitingOnFetch(t *testing.T) {
 	b2.fetch = func() ([]byte, error) {
 		close(started)
 		<-release
-		return []byte(ownedDoc), nil
+		return nil, errors.New("offline")
 	}
 	defer close(release)
 
