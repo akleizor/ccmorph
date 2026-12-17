@@ -702,6 +702,14 @@ func startACPClient(ctx context.Context, agy, workDir string) (*acpClient, error
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
+	if workDir != "" {
+		// The bridge's scratch workDir can vanish under a running bridge (the
+		// sweep once reaped a live agy bridge's --tmp dir, #1550): recreate it
+		// so cmd.Dir names a real directory instead of failing fork/exec ENOENT.
+		if err := os.MkdirAll(workDir, 0o700); err != nil {
+			return nil, fmt.Errorf("prepare agy workDir %s: %w", workDir, err)
+		}
+	}
 	geminiDir, err := prepareStrictACPDir()
 	if err != nil {
 		return nil, fmt.Errorf("prepare agy acp settings: %w", err)
@@ -2562,7 +2570,7 @@ func (p *acpPool) acquire(ctx context.Context, agy, workDir string, avoid *acpCl
 			p.mu.Unlock()
 			return nil, false, errACPWorkerGone
 		}
-		if p.client != nil && p.client != avoid && p.client.alive() {
+		if p.client != nil && p.client != avoid && p.client.alive() && (workDir == "" || paths.IsDir(workDir)) {
 			c := p.client
 			c.active.Add(1)
 			if p.idleTimer != nil {

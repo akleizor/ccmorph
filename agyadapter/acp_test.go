@@ -4791,3 +4791,37 @@ func TestACPRequestedVersusServedContextLengthAndTokenCount(t *testing.T) {
 		}
 	})
 }
+
+// GH-1550: agy-serve resolved workDir once at startup. When its scratch dir
+// vanished (the bridge sweep reaped a live agy bridge's --tmp dir), every
+// fresh ACP start failed at fork/exec with cmd.Dir missing and every turn
+// answered 502. The workDir is recreated before starting agy, and a warm ACP
+// worker whose cwd was removed is retired for a fresh one.
+func TestRunRecreatesVanishedWorkDir(t *testing.T) {
+	agy, _ := fakeACPAgy(t)
+	tmp := t.TempDir()
+	workDir := filepath.Join(tmp, "work")
+	s := &Server{Agy: agy, WorkDir: workDir}
+	t.Cleanup(s.Close)
+	turn := func() *httptest.ResponseRecorder {
+		rec := httptest.NewRecorder()
+		s.Handler().ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/v1/messages",
+			strings.NewReader(`{"model":"claude-sonnet-5-5","max_tokens":16,"messages":[{"role":"user","content":"hi"}]}`)))
+		return rec
+	}
+	if rec := turn(); rec.Code != http.StatusOK {
+		t.Fatalf("turn with missing workDir: status %d body %s", rec.Code, rec.Body.String())
+	}
+	if fi, err := os.Stat(workDir); err != nil || !fi.IsDir() {
+		t.Fatalf("workDir was not recreated: stat=%v err=%v", fi, err)
+	}
+	if err := os.RemoveAll(tmp); err != nil {
+		t.Fatal(err)
+	}
+	if rec := turn(); rec.Code != http.StatusOK {
+		t.Fatalf("turn after scratch dir removed: status %d body %s", rec.Code, rec.Body.String())
+	}
+	if fi, err := os.Stat(workDir); err != nil || !fi.IsDir() {
+		t.Fatalf("workDir was not recreated after removal: stat=%v err=%v", fi, err)
+	}
+}

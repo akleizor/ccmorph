@@ -202,7 +202,7 @@ func GCStale(state, profiles, tmp string) {
 	}
 	var live *string
 	unknown := false // the one scan cannot be told apart from no scan: it stalled, or its table was discarded
-	alive := func(needle string) bool {
+	alive := func(match func(string) bool) bool {
 		if unknown {
 			return true
 		}
@@ -231,16 +231,105 @@ func GCStale(state, profiles, tmp string) {
 			}
 			live = &s
 		}
-		return *live != "" && strings.Contains(*live, needle)
+		return *live != "" && match(*live)
 	}
 	for _, f := range overlays {
-		if paths.IsFile(f) && old(f, 12*time.Hour) && !alive(f) {
+		if paths.IsFile(f) && old(f, 12*time.Hour) && !alive(func(s string) bool { return strings.Contains(s, f) }) {
 			_ = os.Remove(f)
 		}
 	}
 	for _, d := range bridges {
-		if paths.IsDir(d) && old(d, 12*time.Hour) && !alive(d+"/config.yaml") {
+		// A cliproxyapi bridge names <d>/config.yaml in argv; the core's agy
+		// bridge names its scratch dir only as `--tmp <d>`, so matching the
+		// config word alone read a live agy bridge as dead and reaped its dir
+		// after 12h (#1550).
+		if paths.IsDir(d) && old(d, 12*time.Hour) && !alive(func(s string) bool { return scanNamesBridge(s, d) }) {
 			_ = os.RemoveAll(d)
 		}
 	}
 }
+
+// scanNamesBridge reports whether any process line in the sweep's ps scan
+// names the bridge scratch dir d: a cliproxyapi bridge carries <d>/config.yaml
+// in argv and an agy-serve bridge carries --tmp <d> (or --tmp=<d>).
+func scanNamesBridge(scan, d string) bool {
+	for _, line := range strings.Split(scan, "\n") {
+		if cmdlineNamesBridge(line, d) {
+			return true
+		}
+	}
+	return false
+}
+
+// cmdlineNamesBridge reports whether one ps command line names scratch dir d:
+// a cliproxyapi bridge carries <d>/config.yaml in argv, and an agy-serve
+// bridge carries --tmp <d> (or --tmp=<d>). Only an agy-serve process owns the
+// --tmp form; another process whose argument happens to name d is not its
+// bridge and does not keep the dir alive.
+func cmdlineNamesBridge(line, d string) bool {
+	if d == "" {
+		return false
+	}
+	if strings.Contains(line, filepath.Join(d, "config.yaml")) {
+		return true
+	}
+	if !isAgyServeCmdline(line) {
+		return false
+	}
+	return hasDirArg(line, "--tmp", d) || hasDirArg(line, "-tmp", d)
+}
+
+// isAgyServeCmdline reports whether a ps command line runs ccmorph-core's
+// agy-serve bridge: the executable is ccmorph-core and its argv[1] is
+// agy-serve, the same subcommand isAgyBridge reads from a pid's argv. ps
+// flattens argv with spaces, so the executable path is the first word and the
+// subcommand the next.
+func isAgyServeCmdline(line string) bool {
+	line = strings.TrimLeft(line, " \t\r")
+	i := strings.IndexAny(line, " \t\r")
+	if i < 0 {
+		return false
+	}
+	exe := line[:i]
+	rest := strings.TrimLeft(line[i+1:], " \t\r")
+	if j := strings.IndexAny(rest, " \t\r"); j >= 0 {
+		rest = rest[:j]
+	}
+	return filepath.Base(exe) == "ccmorph-core" && rest == "agy-serve"
+}
+
+// hasDirArg reports whether line names dir as flag's value, either as the next
+// argument (`flag dir`) or joined with `=`, at whole-argument boundaries.
+func hasDirArg(line, flag, dir string) bool {
+	for off := 0; off < len(line); {
+		i := strings.Index(line[off:], flag)
+		if i < 0 {
+			return false
+		}
+		i += off
+		off = i + len(flag)
+		if i > 0 && !cmdSpace(line[i-1]) {
+			continue
+		}
+		j := i + len(flag)
+		if j < len(line) && !cmdSpace(line[j]) && line[j] != '=' {
+			continue
+		}
+		if j < len(line) && line[j] == '=' {
+			j++
+		} else {
+			for j < len(line) && cmdSpace(line[j]) {
+				j++
+			}
+		}
+		if strings.HasPrefix(line[j:], dir) {
+			end := j + len(dir)
+			if end == len(line) || cmdSpace(line[end]) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func cmdSpace(c byte) bool { return c == ' ' || c == '\t' || c == '\r' }
