@@ -3974,13 +3974,17 @@ done
 }
 
 func TestServeSelfRetiresWhenBridgeHandleSuperseded(t *testing.T) {
-	origGrace, origTick := supersededIdleGrace, supersededTick
-	supersededIdleGrace = 0
+	origTick := supersededTick
 	ticks := make(chan time.Time)
 	supersededTick = ticks
-	t.Cleanup(func() {
-		supersededIdleGrace, supersededTick = origGrace, origTick
-	})
+	t.Cleanup(func() { supersededTick = origTick })
+	// supersededIdleGrace keeps its production 30 s: each driven tick carries
+	// the instant the pass must see, so the test walks the idle interval past
+	// the grace between passes instead of sleeping on it — the old 40 ms grace
+	// against a 15 ms ticker only retired by scheduler luck, and on the macos
+	// lanes it never did (#958). Every expectation below is a fact between two
+	// stamped passes, not a race with a window.
+	base := time.Now()
 
 	root := t.TempDir()
 	ownTmp := filepath.Join(root, "ccmorph-bridge-old")
@@ -4002,19 +4006,20 @@ func TestServeSelfRetiresWhenBridgeHandleSuperseded(t *testing.T) {
 		done <- Serve([]string{"--port", "0", "--tmp", ownTmp, "--agy", agy, "--bridge-state", stateFile})
 	}()
 
-	// drive runs n passes over the state as it is now and proves they all
+	// drive runs n+1 passes stamped at time at and proves the first n all
 	// completed before returning. An unbuffered send completes when the watcher
 	// receives its tick, and the watcher only returns to its receive after the
 	// previous pass finished: so each send is a barrier for every pass before
-	// it, and the n+1-th send is the barrier for the n passes. A 30s backstop
-	// bounds the failure mode only (a wedged Serve); a healthy pass needs no
-	// clock progress at all, and if Serve returns instead of taking a tick
-	// that is the retirement being guarded — a failure.
-	drive := func(n int, why string) {
+	// it, and the last send is the barrier for the n before it (its own pass
+	// sees the same stamp, which is why every drive here uses one stamp). A 30s
+	// backstop bounds the failure mode only (a wedged Serve); a healthy pass
+	// needs no wall-clock progress at all, and if Serve returns instead of
+	// taking a tick that is a retirement being guarded — a failure.
+	drive := func(n int, at time.Time, why string) {
 		t.Helper()
 		for i := 0; i <= n; i++ {
 			select {
-			case ticks <- time.Now():
+			case ticks <- at:
 			case code := <-done:
 				t.Fatalf("%s: code=%d", why, code)
 			case <-time.After(30 * time.Second):
@@ -4023,9 +4028,12 @@ func TestServeSelfRetiresWhenBridgeHandleSuperseded(t *testing.T) {
 		}
 	}
 
-	// Several full passes over the foreign record: never-recorded must never
-	// retire, whatever the machine does around this test.
-	drive(3, "Serve self-retired before its own tmp was ever recorded")
+	// Passes over the foreign record walked past the 30 s grace: a bridge that
+	// was never recorded must never retire, whatever the machine does around
+	// this test — and walked past the grace so that dropping the never-recorded
+	// guard reddens here rather than retiring on scheduler luck.
+	drive(1, base, "Serve self-retired before its own tmp was ever recorded")
+	drive(1, base.Add(31*time.Second), "Serve self-retired before its own tmp was ever recorded, past the idle grace")
 
 	// Now AcquireBridge records ownTmp AND a session holds <ownTmp>/.holders.
 	if err := os.WriteFile(stateFile, []byte("123 4100 k "+ownTmp), 0o600); err != nil {
@@ -4046,22 +4054,54 @@ func TestServeSelfRetiresWhenBridgeHandleSuperseded(t *testing.T) {
 	// past it, seenOwn stayed false forever and the watcher never retired —
 	// exactly the 4/4 macos failures of #958 ("did not self-retire after holder
 	// released lock"). Driving the tick makes the observation a fact, not a race.
-	drive(1, "Serve exited while its own record was being observed")
+	drive(1, base.Add(time.Hour), "Serve exited while its own record was being observed")
 
 	// Overwrite stateFile with a newer bridge's TMPDIR while holderFile is still
-	// held: an idle held session must stay alive past the idle grace — grace is
-	// 0 here, so only the live .holders lock can be what keeps Serve up.
+	// held, then stamp passes past the 30 s grace with the lock still held: an
+	// idle held session must stay alive — only the live .holders lock can be
+	// what keeps Serve up now, so a watcher that lost its holders check would
+	// retire right here, deep past the grace.
 	newTmp := filepath.Join(root, "ccmorph-bridge-new")
 	if err := os.WriteFile(stateFile, []byte("456 4200 k2 "+newTmp), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	drive(3, "superseded Serve exited while per-bridge .holders lock was held")
+	drive(1, base.Add(time.Hour), "superseded Serve exited while per-bridge .holders lock was held")
+	held := base.Add(time.Hour + 31*time.Second)
+	drive(1, held, "superseded Serve exited while per-bridge .holders lock was held, past the idle grace")
 
-	// Once the last holder releases .holders (or crashes), Serve self-retires
-	// cleanly and removes its own scratch dir: the first pass that finds the
-	// lock free retires it. Bounded at 100 passes so a regression that loses
-	// retirement fails the test instead of hanging it.
+	// Once the last holder releases .holders (or crashes), the first free pass
+	// starts the idle interval and the watcher carries that start across later
+	// passes: nothing has elapsed at the latch pass, only 10 s of the
+	// production 30 s grace at the next, and the retirement comes on the first
+	// pass at or past the grace. A watcher that restarted the interval on each
+	// pass would never retire again, so the loop below is bounded at 100
+	// passes: that regression fails with CI's words instead of hanging.
 	holderFile.Close()
+	// A close(2) releases an flock only when the descriptor's final fput runs,
+	// which Linux defers as task work: a probe microseconds later can still see
+	// the lock (even one from the test's own earlier probe, via the same path).
+	// The phase-A/C guards above stay exact because the holder's real lock
+	// outlives Close, never the other way; but the idle interval must start at
+	// a pass the watcher can actually observe as free, so wait (bounded) for the
+	// release to land before stamping the first free pass. This waits on a fact,
+	// not a window a loaded runner can blow through.
+	settled := time.Now().Add(10 * time.Second)
+	for !util.BridgeHoldersFree(ownTmp) {
+		if time.Now().After(settled) {
+			t.Fatal("the .holders lock never released after its holder closed it")
+		}
+		time.Sleep(time.Millisecond)
+	}
+	drive(1, held, "Serve retired before its idle grace elapsed (the first free pass only starts the interval)")
+	drive(1, held.Add(10*time.Second), "Serve retired before its idle grace elapsed (10 s of 30 s, the start carried across passes)")
+	// The retire stamp sits minutes past the grace, not barely past it: Linux
+	// releases an flock when the descriptor's final fput runs (task work), not
+	// when close() returns, so the first pass after the holder's Close can
+	// still find the lock. The latch may legitimately land a pass late; it can
+	// never land within 30 s of this stamp, so retirement is still proof the
+	// interval was carried, and 100 driven passes bound the m2 relatch-every-
+	// pass mutation ("did not self-retire") instead of hanging.
+	retire := held.Add(10 * time.Minute)
 	retired := false
 	for i := 0; i < 100 && !retired; i++ {
 		select {
@@ -4070,13 +4110,19 @@ func TestServeSelfRetiresWhenBridgeHandleSuperseded(t *testing.T) {
 				t.Fatalf("superseded Serve exited with code %d, want 0", code)
 			}
 			retired = true
-		case ticks <- time.Now():
+		case ticks <- retire:
 		case <-time.After(30 * time.Second):
 			t.Fatal("the supersession watcher stopped taking ticks after the holder released the lock")
 		}
 	}
 	if !retired {
-		t.Fatal("superseded Serve did not self-retire after holder released lock")
+		raw, _ := os.ReadFile(stateFile)
+		select {
+		case code := <-done:
+			t.Fatalf("superseded Serve did not self-retire; then exited code=%d", code)
+		default:
+		}
+		t.Fatalf("superseded Serve did not self-retire after holder released lock [state=%q free=%v]", raw, util.BridgeHoldersFree(ownTmp))
 	}
 	if _, err := os.Stat(ownTmp); !os.IsNotExist(err) {
 		t.Fatalf("superseded Serve must remove its own scratch dir %s: err=%v", ownTmp, err)

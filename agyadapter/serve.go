@@ -23,11 +23,14 @@ var (
 	supersededCheckInterval = 5 * time.Second
 	supersededIdleGrace     = 30 * time.Second
 	// supersededTick, when a test sets it, replaces the watcher's ticker: each
-	// value drives exactly one supersession check. The watcher latches
-	// "recorded myself once" from the ticks it sees; if it can miss the moment
-	// its own tmp is in the state file, it never retires again, so a guard for
-	// that behavior must drive the ticks instead of racing a wall-clock window
-	// that a loaded runner blows through (#958: every macos run of the
+	// value drives exactly one supersession check, and the watcher reads its
+	// clock from the value itself — the same contract a real ticker's stamps
+	// satisfy — so a driven pass sees exactly the moment the driver meant.
+	// The watcher latches "recorded myself once" from the ticks it sees, and
+	// the idle grace counts from the first pass that found the bridge
+	// superseded with holders released, carried across later passes; a guard
+	// for that must drive ticks and their times instead of racing wall-clock
+	// windows a loaded runner blows through (#958: every macos run of the
 	// supersession watcher failed exactly this way).
 	supersededTick chan time.Time
 )
@@ -150,7 +153,7 @@ func Serve(args []string) int {
 				select {
 				case <-baseCtx.Done():
 					return
-				case <-tick:
+				case now := <-tick:
 					if util.BridgeRecordsTmp(*bridgeState, *tmp) {
 						seenOwn = true
 						supersededAt = time.Time{}
@@ -169,14 +172,14 @@ func Serve(args []string) int {
 						continue
 					}
 					if supersededAt.IsZero() {
-						supersededAt = time.Now()
+						supersededAt = now
 					}
 					inFlight, lastActive := s.Activity()
 					idleSince := supersededAt
 					if lastActive.After(idleSince) {
 						idleSince = lastActive
 					}
-					if inFlight == 0 && time.Since(idleSince) >= supersededIdleGrace {
+					if inFlight == 0 && now.Sub(idleSince) >= supersededIdleGrace {
 						supersededShutdown.Store(true)
 						// Stop accepting new connections and drain any request that
 						// raced in before cancelling baseCtx (no mid-stream kill).
