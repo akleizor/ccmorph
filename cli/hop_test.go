@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/akleizor/ccmorph/agentproxy"
+	"github.com/akleizor/ccmorph/profile"
 	"github.com/akleizor/ccmorph/util"
 )
 
@@ -536,5 +537,85 @@ func TestHopGatewaySendsItsCredentialsOnCurlStdin(t *testing.T) {
 		if strings.Contains(out, leak) {
 			t.Fatal("the DNS failure carried a credential")
 		}
+	}
+}
+
+// claudeAuthStub puts a fake claude on PATH whose `auth status` body is body.
+func claudeAuthStub(t *testing.T, body string) {
+	t.Helper()
+	bin := t.TempDir()
+	if err := os.WriteFile(filepath.Join(bin, "claude"), []byte("#!/bin/sh\n"+body+"\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", bin+string(os.PathListSeparator)+os.Getenv("PATH"))
+}
+
+// A Claude account target is asked doctor's own sign-in question before the
+// session is ended: signed out, no sign-in state, and a status that never
+// answers all refuse in doctor's words and name login, not doctor; a live
+// sign-in still passes (#1554).
+func TestHopChecksTheClaudeAccountSignIn(t *testing.T) {
+	for _, c := range []struct {
+		name     string
+		body     string
+		timeout  bool
+		wantPass bool
+		want     string // refusal line; empty when the hop passes
+	}{
+		{
+			name: "signed out refuses",
+			body: `printf '%s\n' '{"loggedIn": false, "authMethod": "none"}'; exit 1`,
+			want: "not switching to 'subacct': credentials: not signed in — sign in again: ccmorph login subacct",
+		},
+		{
+			name:     "signed in passes",
+			body:     `printf '%s\n' '{"loggedIn": true, "authMethod": "claude.ai", "email": "a@example.com"}'`,
+			wantPass: true,
+		},
+		{
+			name:    "status that never answers refuses",
+			body:    "exec sleep 30",
+			timeout: true,
+			want:    "not switching to 'subacct': credentials: cannot tell (claude auth status did not answer within 10 seconds)",
+		},
+		{
+			name: "status with no sign-in state refuses",
+			body: "exit 0",
+			want: "not switching to 'subacct': credentials: cannot tell (claude auth status reported no sign-in state)",
+		},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			t.Setenv("HOME", t.TempDir())
+			hideRouteEnv(t)
+			claudeAuthStub(t, c.body)
+			if c.timeout {
+				old := authStatusDeadline
+				authStatusDeadline = 100 * time.Millisecond
+				t.Cleanup(func() { authStatusDeadline = old })
+			}
+			state, profiles := gatewayProfile(t, "subacct", "type=sub\nemail=a@b.c")
+			l := &launcher{dir: state, profileDirs: profiles, backend: profile.BackendEnv}
+			passed, out := hopGateRun(t, l, "subacct")
+			if passed != c.wantPass {
+				t.Fatalf("hop check passed=%v, want %v:\n%s", passed, c.wantPass, out)
+			}
+			if c.wantPass {
+				if out != "" {
+					t.Fatalf("a passing hop check must say nothing:\n%s", out)
+				}
+				return
+			}
+			for _, want := range []string{c.want, "  This session keeps running."} {
+				if !strings.Contains(out, want) {
+					t.Fatalf("want %q in:\n%s", want, out)
+				}
+			}
+			if strings.Contains(out, "doctor") {
+				t.Fatalf("a credential refusal must name login, not doctor:\n%s", out)
+			}
+			if n := strings.Count(out, "This session keeps running."); n != 1 {
+				t.Fatalf("survival said %d time(s), want once:\n%s", n, out)
+			}
+		})
 	}
 }
