@@ -803,6 +803,19 @@ func (p *responseParser) finish(emit func(parsedEvent), dropUnclosedTag bool) {
 			// and drop the incomplete XML fragment instead of leaking it.
 			p.droppedUnclosedTag = true
 			p.buf = p.preTag
+		} else if call, ok := decodeToolCall(strings.TrimSpace(p.buf), p.allowed); ok {
+			// The model sometimes drops the closing tag at the end of a turn
+			// (agy gemini-4-neon-medium): a complete, valid tool-call
+			// payload with no close tag is still that call, not prose.
+			stripped := stripTrailingFenceOpen(p.preTag, p.fences)
+			p.preTag = ""
+			p.buf = ""
+			if stripped != "" {
+				p.emitLiteralWithStops(stripped, emit)
+			}
+			emit(parsedEvent{kind: parsedEventTool, call: call})
+			p.afterTool = true
+			return
 		} else {
 			p.buf = p.preTag + p.openTag + p.buf
 		}
