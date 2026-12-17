@@ -251,6 +251,25 @@ same id must appear on the next Stark refresh; a correct feed with a missing Sta
 row is consumer-side evidence, not a reason to change the feed again. Step 3 is an
 authenticated UI/runtime observation and happens after this change lands.
 
+### Verify signed-out no-restart and normal host startup
+
+`ccmorph-rc-hosts --check-login` is a read-only, bounded witness for the
+account-login restart guard. It classifies the stored login via
+`account_login()` without echoing any token, watches fresh bytes of
+`~/Library/Logs/ccmorph/rc-hosts.log` (or `--log PATH`) across
+`--observe-seconds` (default 30, spanning at least one 20 s recovery cycle), and
+checks the configured hosts in `rc-hosts`.
+
+```sh
+# While the stored keychain entry has empty or expired tokens: confirms no
+# valid-login host restart, no host relaunch and no rc=1 exit loop.
+ccmorph-rc-hosts --check-login --expect-login signed-out --observe-seconds 30
+
+# After `ccmorph login <account>` restores tokens: confirms the stored login is
+# valid, every configured folder host is running, and no nonzero exit occurs.
+ccmorph-rc-hosts --check-login --expect-login valid --observe-seconds 30
+```
+
 A conversation that moves between providers carries thinking blocks the previous one signed; a provider may refuse them.
 
 The proxy takes a handoff within a second, not on the next request for that profile,

@@ -5737,6 +5737,8 @@ def _lost_login_host(tmp_path, monkeypatch):
 
     monkeypatch.setattr(m, "api", api)
     monkeypatch.setattr(m, "account_token", lambda: "tok")
+    monkeypatch.setattr(m, "account_login", lambda: {
+        "accessToken": "tok", "refreshToken": "refresh", "expiresAt": (clock[0] + 3600) * 1000})
     monkeypatch.setattr(m, "time", _ScriptedTime(m.time, clock, m.time.sleep))
     h = m.Host(str(repo), "profile")
     h.proc, h.started = FakeProc(), clock[0] - 10 * m.RECOVER_EVERY
@@ -5832,7 +5834,7 @@ def test_a_lost_login_does_not_restart_a_host_while_the_account_login_is_unreada
     def logged_out():
         raise KeyError("claudeAiOauth")
 
-    monkeypatch.setattr(m, "account_token", logged_out)
+    monkeypatch.setattr(m, "account_login", logged_out)
     (tmp_path / "logs" / f"{h.debugfile.stem}-cse_01B.log").write_text(
         "[Bootstrap] Skipped: no usable OAuth, WIF, or API key\n")
     m.cycle({repo: h}, [repo], clock[0], _recovery_due(m, clock))
@@ -5840,6 +5842,58 @@ def test_a_lost_login_does_not_restart_a_host_while_the_account_login_is_unreada
     out = capsys.readouterr().out
     assert f"{repo}: sessions lost their login" in out
     assert "account login is unreadable" in out
+
+
+@pytest.mark.parametrize("login", [
+    pytest.param({"accessToken": "", "refreshToken": "", "expiresAt": 0},
+                 id="empty-access-token-and-refresh-token"),
+    pytest.param({"accessToken": "", "refreshToken": "refresh", "expiresAt": 9_999_999_999_000},
+                 id="empty-access-token"),
+    pytest.param({"accessToken": "   ", "refreshToken": "refresh", "expiresAt": 9_999_999_999_000},
+                 id="whitespace-access-token"),
+    pytest.param({"accessToken": "tok", "refreshToken": "refresh", "expiresAt": 0},
+                 id="expired-expires-at"),
+    pytest.param({"accessToken": "tok", "refreshToken": "", "expiresAt": 9_999_999_999_000},
+                 id="empty-refresh-token"),
+    pytest.param({"accessToken": "tok", "refreshToken": "refresh"},
+                 id="missing-expires-at"),
+    pytest.param({"accessToken": "tok", "refreshToken": "refresh", "expiresAt": "later"},
+                 id="non-numeric-expires-at"),
+    pytest.param({"accessToken": "tok", "refreshToken": "refresh", "expiresAt": True},
+                 id="bool-expires-at"),
+    pytest.param({"accessToken": "tok", "refreshToken": "refresh", "expiresAt": float("inf")},
+                 id="inf-expires-at"),
+])
+def test_a_signed_out_or_expired_account_login_never_restarts_a_host(
+        tmp_path, monkeypatch, capsys, login):
+    """The keychain can hold a claudeAiOauth entry whose tokens are empty or
+    whose access token has expired. Such a login is signed out: restarting a
+    host cannot fix it, and the loop replaces every host every ten minutes
+    while each relaunch exits rc=1. The signed-out line is logged once and no
+    host is restarted."""
+    m, h, repo, clock, posts, stops = _lost_login_host(tmp_path, monkeypatch)
+    monkeypatch.setattr(m, "account_login", lambda: dict(login))
+    monkeypatch.setattr(m, "account_name", lambda: "acct")
+    h.debugfile.write_text("[bridge:token] No OAuth token available for refresh (failure 1/3)\n")
+    for now in (clock[0], clock[0] + m.RECOVER_EVERY):
+        assert m.restart_logged_out({repo: h}, now) == []
+    assert stops == []
+    assert h.proc is not None
+    out = capsys.readouterr().out
+    assert out.count("account acct is signed out; fix: ccmorph login acct") == 1
+    assert "while the account login is valid; restarting its host" not in out
+
+
+def test_a_valid_account_login_still_restarts_a_host_that_lost_its_login(
+        tmp_path, monkeypatch, capsys):
+    m, h, repo, clock, posts, stops = _lost_login_host(tmp_path, monkeypatch)
+    monkeypatch.setattr(m, "account_login", lambda: {
+        "accessToken": "tok", "refreshToken": "refresh",
+        "expiresAt": (clock[0] + 3600) * 1000})
+    h.debugfile.write_text("[bridge:token] No OAuth token available for refresh (failure 1/3)\n")
+    assert m.restart_logged_out({repo: h}, clock[0]) == [repo]
+    assert stops == [clock[0]]
+    assert "while the account login is valid; restarting its host" in capsys.readouterr().out
 
 
 @pytest.mark.parametrize("line_after_the_window", [True, False],
@@ -8162,6 +8216,245 @@ def test_check_bypass_observe_seconds_is_bounded(tmp_path, value):
     with pytest.raises(SystemExit) as done:
         m.main(["--check-bypass", "--observe-seconds", value])
     assert done.value.code == 2
+
+
+class _LoginCheckClock(_CheckClock):
+    """`time` as `--check-login` sees it: advances on sleep with a fixed wall epoch."""
+
+    def __init__(self, epoch=1_700_000_000.0, on_sleep=None):
+        super().__init__()
+        self.epoch = epoch
+        self.on_sleep = on_sleep
+        self.sleeps = 0
+
+    def time(self):
+        return self.epoch + self.now
+
+    def sleep(self, seconds):
+        super().sleep(seconds)
+        self.sleeps += 1
+        if self.on_sleep is not None:
+            self.on_sleep(self.sleeps)
+
+
+def _login_check_scene(tmp_path, monkeypatch, login, *,
+                       initial_log="2026-12-17 01:40:47 watching rc-hosts\n",
+                       host_pid=4242, host_state="host", on_sleep=None,
+                       cfg_text=None):
+    m = load()
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    cfg = tmp_path / "rc-hosts"
+    cfg.write_text(f"route=gw\n{repo}\n" if cfg_text is None else cfg_text)
+    sup_log = tmp_path / "rc-hosts.log"
+    sup_log.write_text(initial_log)
+    clock = _LoginCheckClock(on_sleep=on_sleep)
+    monkeypatch.setattr(m, "time", clock)
+    if callable(login):
+        monkeypatch.setattr(m, "account_login", login)
+    else:
+        monkeypatch.setattr(m, "account_login", lambda: dict(login))
+    pid_box = {"pid": host_pid}
+    monkeypatch.setattr(m.Host, "live_pointer_pid", lambda self: pid_box["pid"])
+    monkeypatch.setattr(m, "host_at", lambda pid: host_state)
+    return m, repo, cfg, sup_log, pid_box
+
+
+@pytest.mark.parametrize("fresh_line", [
+    pytest.param("", id="quiet-window"),
+    pytest.param("2026-12-17 01:40:47 account alex is signed out; fix: ccmorph login alex\n",
+                 id="single-signed-out-line"),
+])
+def test_check_login_signed_out_passes_without_restart_or_relaunch(
+        tmp_path, monkeypatch, capsys, fresh_line):
+    sup_log_ref = {}
+
+    def on_sleep(n):
+        if n == 1 and fresh_line:
+            with sup_log_ref["path"].open("a") as f:
+                f.write(fresh_line)
+
+    m, _, cfg, sup_log, _ = _login_check_scene(
+        tmp_path, monkeypatch,
+        {"accessToken": "", "refreshToken": "", "expiresAt": 0},
+        on_sleep=on_sleep)
+    sup_log_ref["path"] = sup_log
+    rc = m.main(["--check-login", "--expect-login", "signed-out",
+                 "--config", str(cfg), "--log", str(sup_log), "--observe-seconds", "1"])
+    out = capsys.readouterr()
+    assert rc == 0
+    assert "login: signed-out: PASS" in out.out
+    assert out.err == ""
+
+
+@pytest.mark.parametrize("fresh_line,new_pid,reason", [
+    pytest.param(
+        "2026-12-17 01:52:11 /repo: sessions lost their login (err) while the account login is valid; restarting its host\n",
+        None, "valid-login restart logged", id="valid-login-restart"),
+    pytest.param(
+        "2026-12-17 01:52:14 /repo: started via gw (pid 9999)\n",
+        None, "host relaunched", id="host-started-in-log"),
+    pytest.param(
+        "2026-12-17 01:52:15 /repo: exited rc=1 after 1s; retry in 4s (log: /tmp/x.log)\n",
+        None, "host exited nonzero", id="host-exited-rc1"),
+    pytest.param(
+        "2026-12-17 01:40:47 account alex is signed out; fix: ccmorph login alex\n"
+        "2026-12-17 01:41:07 account alex is signed out; fix: ccmorph login alex\n",
+        None, "signed-out logged repeatedly", id="repeated-signed-out"),
+    pytest.param(
+        "", 9999, "host relaunched", id="pointer-pid-changed"),
+])
+def test_check_login_signed_out_fails_on_restart_relaunch_or_crash(
+        tmp_path, monkeypatch, capsys, fresh_line, new_pid, reason):
+    refs = {}
+
+    def on_sleep(n):
+        if n == 1:
+            if fresh_line:
+                with refs["log"].open("a") as f:
+                    f.write(fresh_line)
+            if new_pid is not None:
+                refs["pid_box"]["pid"] = new_pid
+
+    m, _, cfg, sup_log, pid_box = _login_check_scene(
+        tmp_path, monkeypatch,
+        {"accessToken": "", "refreshToken": "", "expiresAt": 0},
+        on_sleep=on_sleep)
+    refs["log"], refs["pid_box"] = sup_log, pid_box
+    rc = m.main(["--check-login", "--expect-login", "signed-out",
+                 "--config", str(cfg), "--log", str(sup_log), "--observe-seconds", "1"])
+    out = capsys.readouterr()
+    assert rc == 1
+    assert "login: signed-out: FAIL" in out.out
+    assert reason in out.out
+
+
+def test_check_login_valid_passes_when_hosts_run_normally(tmp_path, monkeypatch, capsys):
+    refs = {}
+
+    def on_sleep(n):
+        if n == 1:
+            with refs["log"].open("a") as f:
+                f.write("2026-12-17 03:00:01 /repo: started via gw (pid 4242)\n")
+
+    m, repo, cfg, sup_log, _ = _login_check_scene(
+        tmp_path, monkeypatch,
+        {"accessToken": "SECRET-ACCESS-TOKEN", "refreshToken": "SECRET-REFRESH-TOKEN",
+         "expiresAt": 1_700_003_600_000},
+        on_sleep=on_sleep)
+    refs["log"] = sup_log
+    rc = m.main(["--check-login", "--expect-login", "valid",
+                 "--config", str(cfg), "--log", str(sup_log), "--observe-seconds", "1"])
+    out = capsys.readouterr()
+    assert rc == 0
+    assert f"host {repo}: PASS pid 4242" in out.out
+    assert "login: valid: PASS 1 host(s) running" in out.out
+    assert "SECRET-ACCESS-TOKEN" not in out.out + out.err
+    assert "SECRET-REFRESH-TOKEN" not in out.out + out.err
+
+
+@pytest.mark.parametrize("host_pid,host_state,fresh_line,cfg_text,reason", [
+    pytest.param(None, "gone", "", None, "host not running", id="no-pointer-pid"),
+    pytest.param(4242, "gone", "", None, "host not running", id="reused-non-host-pid"),
+    pytest.param(4242, "unknown", "", None, "host not running", id="unverified-pid"),
+    pytest.param(
+        4242, "host",
+        "2026-12-17 03:00:02 /repo: exited rc=1 after 1s; retry in 4s (log: /tmp/x.log)\n",
+        None, "host exited nonzero", id="host-exited-nonzero"),
+    pytest.param(
+        4242, "host",
+        "2026-12-17 03:00:02 account alex is signed out; fix: ccmorph login alex\n",
+        None, "signed-out logged", id="signed-out-logged"),
+    pytest.param(4242, "host", "", "route=gw\n", "no configured hosts", id="no-configured-hosts"),
+])
+def test_check_login_valid_fails_when_hosts_fail_or_exit(
+        tmp_path, monkeypatch, capsys, host_pid, host_state, fresh_line, cfg_text, reason):
+    refs = {}
+
+    def on_sleep(n):
+        if n == 1 and fresh_line:
+            with refs["log"].open("a") as f:
+                f.write(fresh_line)
+
+    m, _, cfg, sup_log, _ = _login_check_scene(
+        tmp_path, monkeypatch,
+        {"accessToken": "tok", "refreshToken": "ref", "expiresAt": 1_700_003_600_000},
+        host_pid=host_pid, host_state=host_state, on_sleep=on_sleep, cfg_text=cfg_text)
+    refs["log"] = sup_log
+    rc = m.main(["--check-login", "--expect-login", "valid",
+                 "--config", str(cfg), "--log", str(sup_log), "--observe-seconds", "1"])
+    out = capsys.readouterr()
+    assert rc == 1
+    assert reason in out.out + out.err
+
+
+@pytest.mark.parametrize("case,expected_text", [
+    pytest.param("expect-mismatch", "expected valid", id="expect-mismatch"),
+    pytest.param("unreadable-login", "could not be read", id="unreadable-login"),
+    pytest.param("login-changed", "login changed", id="login-changed"),
+    pytest.param("missing-log", "missing or not a regular file", id="missing-log"),
+    pytest.param("symlink-log", "missing or not a regular file", id="symlink-log"),
+    pytest.param("truncated-log", "supervisor log truncated", id="truncated-log"),
+    pytest.param("replaced-log", "supervisor log replaced", id="replaced-log"),
+])
+def test_check_login_fails_closed_on_unexpected_or_damaged_evidence(
+        tmp_path, monkeypatch, capsys, case, expected_text):
+    refs = {"calls": 0}
+    signed_out = {"accessToken": "", "refreshToken": "", "expiresAt": 0}
+    valid = {"accessToken": "tok", "refreshToken": "ref", "expiresAt": 1_700_003_600_000}
+
+    def login_fn():
+        refs["calls"] += 1
+        if case == "unreadable-login":
+            raise KeyError("claudeAiOauth")
+        if case == "login-changed":
+            return signed_out if refs["calls"] == 1 else valid
+        return signed_out
+
+    def on_sleep(n):
+        if n != 1:
+            return
+        if case == "truncated-log":
+            refs["log"].write_text("")
+        elif case == "replaced-log":
+            rep = refs["log"].with_suffix(".rep")
+            rep.write_text("replaced\n")
+            os.replace(rep, refs["log"])
+
+    m, _, cfg, sup_log, _ = _login_check_scene(
+        tmp_path, monkeypatch, login_fn, on_sleep=on_sleep)
+    refs["log"] = sup_log
+    if case == "missing-log":
+        sup_log.unlink()
+    elif case == "symlink-log":
+        target = tmp_path / "real.log"
+        target.write_text("initial\n")
+        sup_log.unlink()
+        sup_log.symlink_to(target)
+
+    argv = ["--check-login", "--config", str(cfg), "--log", str(sup_log), "--observe-seconds", "1"]
+    if case == "expect-mismatch":
+        argv += ["--expect-login", "valid"]
+    rc = m.main(argv)
+    out = capsys.readouterr()
+    assert rc == 1
+    assert expected_text in out.out + out.err
+
+
+@pytest.mark.parametrize("argv,expected_err", [
+    (["--expect-login", "signed-out"], "go with --check-login"),
+    (["--log", "/tmp/rc-hosts.log"], "go with --check-login"),
+    (["--check-bypass", "--check-login"], "cannot be combined"),
+    (["--check-login", "--expect-new"], "go with --check-bypass"),
+    (["--check-bypass", "--expect-login", "valid"], "go with --check-login"),
+    (["--check-login", "--list-sessions"], "cannot be combined"),
+])
+def test_check_login_option_guards(argv, expected_err, capsys):
+    m = load()
+    with pytest.raises(SystemExit) as done:
+        m.main(argv)
+    assert done.value.code == 2
+    assert expected_err in capsys.readouterr().err
 
 
 def test_procargs2_env_reads_the_environment_after_the_named_arguments():

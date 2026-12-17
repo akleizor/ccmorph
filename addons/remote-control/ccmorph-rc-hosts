@@ -100,6 +100,7 @@ import http.client
 import importlib.machinery
 import importlib.util
 import json
+import math
 import os
 import re
 import shutil
@@ -148,6 +149,7 @@ SESSION_WORDS = INFERENCE.parent / "sessions"      # one session's own word: ccm
 # Where a child's own debug log and bridge transcript live: this bridge's logs
 # dir and Claude Code's per-host child logs. `--check-bypass` reads only these.
 CHILD_LOG_DIRS = (LOGS, Path.home() / ".claude" / "child-logs")
+SUPERVISOR_LOG = Path.home() / "Library" / "Logs" / "ccmorph" / "rc-hosts.log"
 CHECK_POLL = 0.5            # seconds between process-table looks
 CHECK_READ_CAP = 8_000_000  # bytes of one child's fresh evidence worth reading
 CHECK_DECISION_MS = 100     # a permission decision at or above this is a prompt in disguise
@@ -1399,8 +1401,37 @@ def account_token() -> str:
     return account_login()["accessToken"]
 
 
+def login_valid(login: dict, now: float) -> bool:
+    """Whether a stored login can serve requests at `now`: both tokens are
+    non-empty strings and the access token's expiry is finite and in the future."""
+    if not isinstance(login, dict):
+        return False
+    access = login.get("accessToken")
+    refresh = login.get("refreshToken")
+    if not (isinstance(access, str) and access.strip()
+            and isinstance(refresh, str) and refresh.strip()):
+        return False
+    try:
+        expires = float(login["expiresAt"]) / 1000
+    except (KeyError, TypeError, ValueError):
+        return False
+    return math.isfinite(expires) and expires > now
+
+
 signed_out_reported = False
 signed_out_session_reported = False
+
+
+def report_signed_out() -> None:
+    """Log the one signed-out line per episode; a logged-out account is fixed by
+    ccmorph login, never by a refresh or restart loop."""
+    global signed_out_reported
+    if signed_out_reported:
+        return
+    profile = account_name()
+    log(f"account {profile} is signed out; fix: ccmorph login {profile}" if profile
+        else "account is signed out; fix: ccmorph login")
+    signed_out_reported = True
 
 
 def keep_login_fresh(clock: "Clock", now: float) -> None:
@@ -1441,11 +1472,7 @@ def keep_login_fresh(clock: "Clock", now: float) -> None:
     try:
         login = account_login()
         if not login.get("refreshToken"):
-            if not signed_out_reported:
-                profile = account_name()
-                log(f"account {profile} is signed out; fix: ccmorph login {profile}" if profile
-                    else "account is signed out; fix: ccmorph login")
-                signed_out_reported = True
+            report_signed_out()
             return
         signed_out_reported = signed_out_session_reported = False
         left = login["expiresAt"] / 1000 - time.time()
@@ -2009,14 +2036,17 @@ def restart_logged_out(hosts: "dict[str, Host]", now: float) -> list[str]:
     folder's sessions back under their own ids.
 
     Only a running host whose current run printed the failure is restarted, and
-    only while the account login itself reads valid: a logged-out account is
-    fixed by ccmorph login, never by a restart loop. One restart per host per
-    LOGIN_RESTART_AFTER, so a host the restart did not fix is retried slowly.
-    Every event is one log line naming the folder. Returns the folders restarted;
+    only while the stored login has both tokens and a future expiry: a
+    signed-out or expired account is fixed by ccmorph login, never by a restart
+    loop; it logs the signed-out line once and restarts nothing. One restart per
+    host per LOGIN_RESTART_AFTER, so a host the restart did not fix is retried
+    slowly. Every restart event is one log line naming the folder. Returns the
+    folders restarted;
     the loop's one-start-per-tick rule spaces their relaunches. A host an
     earlier supervisor left is restarted only once its pid is confirmed gone
     (#297); one that survives keeps its failure, so the next check tries again.
     """
+    global signed_out_reported, signed_out_session_reported
     lost = []
     for h in hosts.values():
         if h.edge:
@@ -2031,13 +2061,17 @@ def restart_logged_out(hosts: "dict[str, Host]", now: float) -> list[str]:
     if not lost:
         return []                  # the keychain is read only after a host lost its login
     try:
-        account_token()
+        login = account_login()
     except LOGIN_ERRORS as e:
         for h, why, _ in lost:
             h.mark_logs()          # the line is not news on the next check either
             log(f"{h.folder}: sessions lost their login ({why}) and the account login is "
                 f"unreadable too ({e}); not restarting")
         return []
+    if not login_valid(login, now):
+        report_signed_out()
+        return []
+    signed_out_reported = signed_out_session_reported = False
     restarted = []
     for h, why, orphan in lost:
         if now - h.login_restarted < LOGIN_RESTART_AFTER:
@@ -2739,6 +2773,178 @@ def check_bypass(expect_new: bool = False, expected=(), seconds: int = 30) -> in
         print("ccmorph-rc-hosts: check-bypass: expected session not observed: "
               + ", ".join(safe_sid(sid) for sid in missing), file=sys.stderr)
         return 1
+    return 0
+
+
+# --- --check-login: bounded, read-only witness of signed-out no-restart / normal startup ---
+
+VALID_LOGIN_RESTART_LINE = "while the account login is valid; restarting its host"
+HOST_STARTED_RE = re.compile(r": started via \S+ \(pid \d+\)")
+HOST_EXITED_NONZERO_RE = re.compile(r": exited rc=(?!0\b)-?\d+ after \d+s;")
+SIGNED_OUT_LOG_RE = re.compile(r"\baccount (?:.+ )?is signed out; fix: ccmorph login\b")
+
+
+def safe_label(text: str) -> str:
+    """One bounded printable label: a verdict never echoes a control character."""
+    return re.sub(r"[\x00-\x1f\x7f]", "?", str(text))[:200] or "-"
+
+
+def login_state(now: float) -> str:
+    """Classify the stored account login without echoing any token:
+    'valid', 'signed-out', or 'unreadable'."""
+    try:
+        login = account_login()
+    except LOGIN_ERRORS:
+        return "unreadable"
+    return "valid" if login_valid(login, now) else "signed-out"
+
+
+def login_log_reasons(state: str, text: str) -> "list[str]":
+    """Fixed-word failure reasons found in fresh supervisor log bytes for `state`."""
+    reasons = []
+    if state == "signed-out":
+        if VALID_LOGIN_RESTART_LINE in text:
+            reasons.append("valid-login restart logged")
+        if HOST_STARTED_RE.search(text):
+            reasons.append("host relaunched")
+        if HOST_EXITED_NONZERO_RE.search(text):
+            reasons.append("host exited nonzero")
+        if len(SIGNED_OUT_LOG_RE.findall(text)) > 1:
+            reasons.append("signed-out logged repeatedly")
+    else:
+        if SIGNED_OUT_LOG_RE.search(text):
+            reasons.append("signed-out logged")
+        if HOST_EXITED_NONZERO_RE.search(text):
+            reasons.append("host exited nonzero")
+    return reasons
+
+
+def check_login(config: Path, log_path: Path, expect_login: "str | None" = None,
+                seconds: int = 30) -> int:
+    """Watch stored login state, `rc-hosts.log` and configured hosts for `seconds`,
+    read-only and bounded.
+
+    In the `signed-out` state, passes only when the fresh supervisor log bytes
+    record no valid-login host restart, no host relaunch, no nonzero host exit
+    and at most one signed-out notice, and no configured host gains a new live
+    pointer pid. In the `valid` state, passes only when at least one host is
+    configured, every configured host has a live `claude remote-control` process
+    at its bridge pointer, and the fresh log records no signed-out notice and no
+    nonzero host exit. Fails closed on unreadable login/config or missing,
+    non-regular, truncated, replaced or runaway supervisor log evidence.
+    """
+    state = login_state(time.time())
+    if state == "unreadable":
+        print("ccmorph-rc-hosts: check-login: stored account login could not be read",
+              file=sys.stderr)
+        return 1
+    if expect_login is not None and state != expect_login:
+        print(f"login: {state}: FAIL expected {expect_login}")
+        return 1
+    try:
+        cfg_text = config.read_text()
+    except (OSError, ValueError):
+        print("ccmorph-rc-hosts: check-login: config could not be read", file=sys.stderr)
+        return 1
+    with redirect_stdout(sys.stderr):
+        configured = parse(cfg_text)
+    if state == "valid" and not configured:
+        print("login: valid: FAIL no configured hosts")
+        return 1
+    offset, ident = file_state(log_path)
+    if offset is None:
+        print("ccmorph-rc-hosts: check-login: supervisor log is missing or not a regular file",
+              file=sys.stderr)
+        return 1
+
+    hosts = {f: Host(f, r, a) for f, (r, a) in configured.items()}
+    probe_failed = False
+
+    def host_pid(h: Host) -> "int | None":
+        nonlocal probe_failed
+        try:
+            return h.live_pointer_pid()
+        except OSError:
+            probe_failed = True
+            return None
+
+    initial_pids = {f: host_pid(h) for f, h in hosts.items()} if state == "signed-out" else {}
+    relaunched = set()
+    fresh_bytes = bytearray()
+    log_problem = None
+
+    def drain() -> None:
+        nonlocal offset, log_problem
+        if log_problem is not None:
+            return
+        data, offset, problem = read_fresh(log_path, offset, ident)
+        if data:
+            if len(fresh_bytes) + len(data) > CHECK_READ_CAP:
+                log_problem = "backlog"
+                return
+            fresh_bytes.extend(data)
+        if problem is not None:
+            log_problem = problem
+
+    deadline = time.monotonic() + seconds
+    while True:
+        drain()
+        if state == "signed-out":
+            for f, h in hosts.items():
+                pid = host_pid(h)
+                if pid is not None and pid != initial_pids.get(f):
+                    relaunched.add(f)
+        now = time.monotonic()
+        if now >= deadline:
+            break
+        time.sleep(min(CHECK_POLL, deadline - now))
+    drain()
+    if state == "signed-out":
+        for f, h in hosts.items():
+            pid = host_pid(h)
+            if pid is not None and pid != initial_pids.get(f):
+                relaunched.add(f)
+
+    reasons: "list[str]" = []
+
+    def fail(reason: str) -> None:
+        if reason not in reasons:
+            reasons.append(reason)
+
+    if log_problem is not None:
+        fail(f"supervisor log {log_problem}")
+    end_state = login_state(time.time())
+    if end_state == "unreadable":
+        fail("login became unreadable")
+    elif end_state != state:
+        fail(f"login changed to {end_state}")
+    for reason in login_log_reasons(state, fresh_bytes.decode("utf-8", "replace")):
+        fail(reason)
+    if state == "signed-out" and relaunched:
+        fail("host relaunched")
+    if state == "valid":
+        for f, h in sorted(hosts.items()):
+            pid = host_pid(h)
+            try:
+                alive = pid is not None and host_at(pid) == "host"
+            except OSError:
+                alive = False
+                fail("host probe unavailable")
+            if alive:
+                print(f"host {safe_label(f)}: PASS pid {pid}")
+            else:
+                print(f"host {safe_label(f)}: FAIL not running")
+                fail("host not running")
+    if probe_failed:
+        fail("host probe unavailable")
+
+    if reasons:
+        print(f"login: {state}: FAIL " + ", ".join(reasons))
+        return 1
+    if state == "signed-out":
+        print("login: signed-out: PASS no valid-login restart, no host relaunch")
+    else:
+        print(f"login: valid: PASS {len(hosts)} host(s) running")
     return 0
 
 
@@ -3722,14 +3928,34 @@ def main(argv: list[str]) -> int:
                     help="with --check-bypass: require a passing child new in this window")
     ap.add_argument("--expect-session", action="append", default=[], metavar="ID",
                     help="with --check-bypass: require this session id to pass")
+    ap.add_argument("--check-login", action="store_true",
+                    help="watch stored login state, supervisor log and hosts for signed-out no-restart or normal startup, then exit")
+    ap.add_argument("--expect-login", choices=("signed-out", "valid"), default=None,
+                    help="with --check-login: require the stored login to be signed-out or valid")
+    ap.add_argument("--log", metavar="PATH", type=config_path, default=None,
+                    help="with --check-login: supervisor log to watch (default: ~/Library/Logs/ccmorph/rc-hosts.log)")
     ap.add_argument("--observe-seconds", type=observe_seconds, default=None, metavar="N",
-                    help="with --check-bypass: the bounded window, 1-120 seconds (default 30)")
+                    help="with --check-bypass or --check-login: the bounded window, 1-120 seconds (default 30)")
     args = ap.parse_args(argv)
+    if sum(bool(x) for x in (args.check_bypass, args.check_login,
+                             args.list_sessions, args.session_titles)) > 1:
+        ap.error("--check-bypass, --check-login, --list-sessions and --session-titles cannot be combined")
     if args.check_bypass:
+        if args.expect_login is not None or args.log is not None:
+            ap.error("--expect-login and --log go with --check-login")
         return check_bypass(args.expect_new, args.expect_session,
                             30 if args.observe_seconds is None else args.observe_seconds)
+    if args.check_login:
+        if args.expect_new or args.expect_session:
+            ap.error("--expect-new and --expect-session go with --check-bypass")
+        config = Path(args.config) if args.config else STATE_ROOT / "rc-hosts"
+        log_path = Path(args.log) if args.log else SUPERVISOR_LOG
+        return check_login(config, log_path, args.expect_login,
+                           30 if args.observe_seconds is None else args.observe_seconds)
     if args.expect_new or args.expect_session or args.observe_seconds is not None:
         ap.error("--expect-new, --expect-session and --observe-seconds go with --check-bypass")
+    if args.expect_login is not None or args.log is not None:
+        ap.error("--expect-login and --log go with --check-login")
     configure_api_opener()
     if args.session_titles:
         with redirect_stdout(sys.stderr):
