@@ -157,9 +157,10 @@ func render(rows []Row, key string, port int, upstream, authdir, proxy, shimPath
 	// every reader can parse -- a password pasted with a space, '/', '?', '#',
 	// '^', '%' or a brace is re-encoded -- and an unusable knob renders no
 	// proxy-url at all, so cliproxyapi keeps the environment's own resolution
-	// instead of a route the probes would never dial (GH-580). The exemptions
-	// come first: a gateway on this machine or under NO_PROXY is dialed
-	// directly, never sent to a remote proxy.
+	// instead of a route the probes would never dial (GH-580). An inherited
+	// NO_PROXY exemption does not bypass this explicit profile route; a gateway
+	// on this machine's loopback is still dialed directly, never sent to a
+	// remote proxy.
 	//
 	// The route is rendered on each credential entry that dials the gateway,
 	// never top-level: a top-level proxy-url is cliproxyapi's global proxy, so
@@ -170,7 +171,7 @@ func render(rows []Row, key string, port int, upstream, authdir, proxy, shimPath
 	// credential's upstream calls, which is the traffic this exists for.
 	entryProxy, keyProxy := "", ""
 	if u := netroute.Parse(proxy); u != nil {
-		if up, err := url.Parse(upstream); err != nil || !netroute.Exempt(up) {
+		if up, err := url.Parse(upstream); err != nil || !netroute.Loopback(up) {
 			entryProxy = "    proxy-url: " + q(u.String()) + "\n"
 			keyProxy = "        proxy-url: " + q(u.String()) + "\n"
 		}

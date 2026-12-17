@@ -310,9 +310,10 @@ func TestRenderUpstreamProxyOnlyWhenSet(t *testing.T) { // test_upstream_proxy_i
 	}
 }
 
-// The knob is the session's route, not a licence to hand this machine's own
-// loopback — or a NO_PROXY-listed gateway — to a remote proxy. The translator
-// reads the same promise the shim and the probes do (GH-580).
+// The knob is the session's explicit route, not a licence to hand this
+// machine's own loopback to a remote proxy; an inherited NO_PROXY exemption
+// does not bypass it. The translator reads the same promise the shim and the
+// probes do (GH-580).
 func TestRenderNeverProxiesAnExemptUpstream(t *testing.T) {
 	t.Setenv("NO_PROXY", "")
 	t.Setenv("no_proxy", "")
@@ -322,10 +323,12 @@ func TestRenderNeverProxiesAnExemptUpstream(t *testing.T) {
 			t.Fatalf("%s rendered proxy-url; a loopback upstream is dialed directly", upstream)
 		}
 	}
-	t.Setenv("NO_PROXY", "gateway.lan")
-	cfg := render([]Row{row("anthropic")}, "k", 1234, "http://gateway.lan:8443", "/unused", "http://bridge.invalid:3128", "", nil, false)
-	if strings.Contains(cfg, "proxy-url") {
-		t.Fatal("a NO_PROXY-listed gateway rendered proxy-url; it is dialed directly")
+	for _, noProxy := range []string{"gateway.lan", "10.0.0.0/8", "*"} {
+		t.Setenv("NO_PROXY", noProxy)
+		cfg := render([]Row{row("anthropic")}, "k", 1234, "http://10.0.0.5:8443", "/unused", "http://bridge.invalid:3128", "", nil, false)
+		if !strings.Contains(cfg, `proxy-url: "http://bridge.invalid:3128"`) {
+			t.Fatalf("NO_PROXY=%q bypassed the profile's proxy in the translator config:\n%s", noProxy, cfg)
+		}
 	}
 }
 

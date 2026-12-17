@@ -115,15 +115,17 @@ func unhex(c byte) byte {
 }
 
 // Proxy is an http.Transport Proxy selector for calls to one profile's
-// upstream. via -- the profile's parsed knob -- decides the route, unless
-// NO_PROXY or the loopback exemption says the call must go direct: a proxy
-// cannot reach this machine's 127.0.0.1. With no usable via the environment
-// resolves the call itself, exactly as net/http does.
+// upstream. via -- the profile's parsed knob -- is the profile's explicit
+// route and decides the call even when the environment's NO_PROXY lists the
+// target: an exemption inherited for ordinary clients must not bypass the
+// bridge the profile names. This machine's loopback still routes direct (a
+// proxy cannot reach 127.0.0.1). With no usable via the environment resolves
+// the call itself, exactly as net/http does, NO_PROXY and loopback included.
 func Proxy(via *url.URL, req *http.Request) (*url.URL, error) {
 	if via == nil {
 		return http.ProxyFromEnvironment(req)
 	}
-	if req == nil || req.URL == nil || Exempt(req.URL) {
+	if req == nil || req.URL == nil || Loopback(req.URL) {
 		return nil, nil
 	}
 	return via, nil
@@ -171,7 +173,19 @@ const exemptConfig = "http://netroute.invalid:1"
 // loopback, a domain entry never matches an IP literal, and "*", CIDR and
 // optional-port entries keep their exact meanings. Only http and https are
 // schemes a proxy takes; anything else is not this resolver's route.
-func Exempt(u *url.URL) bool {
+func Exempt(u *url.URL) bool { return exempt(u, envAny("NO_PROXY", "no_proxy")) }
+
+// Loopback reports whether u addresses this machine's loopback: the one
+// exemption that stays under an explicit profile route, because a proxy
+// cannot reach this machine's 127.0.0.1. Its rule is net/http's own, with no
+// NO_PROXY list: the exact lowercase "localhost" or a loopback IPv4/IPv6
+// address, a scoped ::1 included.
+func Loopback(u *url.URL) bool { return exempt(u, "") }
+
+// exempt asks httpproxy about u with noProxy as the environment's NO_PROXY:
+// either scheme's configured proxy comes back when the call would be proxied,
+// and nil when it would not.
+func exempt(u *url.URL, noProxy string) bool {
 	if u == nil {
 		return false
 	}
@@ -189,7 +203,7 @@ func Exempt(u *url.URL) bool {
 		HTTPSProxy: exemptConfig,
 		// The shipped toolchain's reader (net/http's httpproxy, Go 1.27.4)
 		// takes NO_PROXY before no_proxy: the first non-empty spelling decides.
-		NoProxy: envAny("NO_PROXY", "no_proxy"),
+		NoProxy: noProxy,
 	}
 	proxy, err := cfg.ProxyFunc()(u)
 	return err == nil && proxy == nil

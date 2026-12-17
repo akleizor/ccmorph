@@ -89,3 +89,25 @@ func TestNoUpstreamMeansNoHop(t *testing.T) {
 		t.Fatalf("hop = %v, want nil", got)
 	}
 }
+
+// Upstream is the session's ambient HTTPS_PROXY, not a profile's explicit
+// bridge knob, so NO_PROXY keeps its ordinary client exemption here.
+func TestHopForHonorsAmbientNoProxy(t *testing.T) {
+	route, err := url.Parse("http://127.0.0.1:54340")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("NO_PROXY", "api.anthropic.com")
+	t.Setenv("no_proxy", "")
+	u, err := url.Parse("https://api.anthropic.com/v1/messages")
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, err := hopFor(route, &http.Request{URL: u, Header: http.Header{}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got != nil {
+		t.Fatalf("hop = %v, want direct dial when NO_PROXY lists target", got)
+	}
+}

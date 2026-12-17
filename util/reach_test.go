@@ -884,9 +884,10 @@ func TestProbeAndModelsAnswersNameTheCause(t *testing.T) {
 }
 
 // GH-260: the probe admits a session, so it takes the session's route: the
-// profile's CCMORPH_UPSTREAM_PROXY when it names one (on curl's stdin, since it
-// may carry a password), a direct dial where NO_PROXY exempts the gateway, and
-// the environment's own resolution when the knob is empty or unusable.
+// profile's explicit CCMORPH_UPSTREAM_PROXY when it names one (on curl's stdin,
+// since it may carry a password), even when an inherited NO_PROXY exemption
+// lists the gateway; a loopback gateway always dials direct; empty or unusable,
+// the environment's own resolution stands, NO_PROXY exemptions included.
 func TestReachListingTakesTheProfilesProxyRoute(t *testing.T) {
 	for _, name := range []string{"HTTPS_PROXY", "https_proxy", "HTTP_PROXY", "http_proxy", "ALL_PROXY", "all_proxy", "NO_PROXY", "no_proxy"} {
 		t.Setenv(name, "")
@@ -895,8 +896,12 @@ func TestReachListingTakesTheProfilesProxyRoute(t *testing.T) {
 		name, base, via, noProxy, want, absent string
 	}{
 		{"the profile's proxy", "http://10.0.0.5:8080", "http://bridge:s3cr3t@127.0.0.1:3128", "",
-			`proxy = "http://bridge:s3cr3t@127.0.0.1:3128"`, "noproxy"},
-		{"a gateway NO_PROXY exempts", "http://10.0.0.5:8080", "http://127.0.0.1:3128", "10.0.0.5",
+			"proxy = \"http://bridge:s3cr3t@127.0.0.1:3128\"\nnoproxy = \"\"", `noproxy = "*"`},
+		{"the profile's proxy overrides a NO_PROXY host", "http://10.0.0.5:8080", "http://127.0.0.1:3128", "10.0.0.5",
+			"proxy = \"http://127.0.0.1:3128\"\nnoproxy = \"\"", `noproxy = "*"`},
+		{"the profile's proxy overrides a NO_PROXY CIDR", "http://10.0.0.5:8080", "http://127.0.0.1:3128", "10.0.0.0/8",
+			"proxy = \"http://127.0.0.1:3128\"\nnoproxy = \"\"", `noproxy = "*"`},
+		{"a gateway NO_PROXY exempts without a knob", "http://10.0.0.5:8080", "", "10.0.0.5",
 			`noproxy = "*"`, "\nproxy = "},
 		{"a loopback gateway", "http://127.0.0.1:9", "http://127.0.0.1:3128", "",
 			`noproxy = "*"`, "\nproxy = "},
@@ -1489,6 +1494,12 @@ func TestReachGatewayStatusReadsAResponseInsideTheTunnel(t *testing.T) {
 	if v := ReachGatewayStatus("http://gateway.invalid", "k", proxy.URL, nil, nil); v.Code != 404 {
 		t.Fatalf("verdict %+v, want the tunneled response, not CONNECT's 200", v)
 	}
+	// An inherited NO_PROXY exemption for the upstream must not make real curl
+	// bypass the profile's explicit proxy: noproxy = "" in the config clears it.
+	t.Setenv("NO_PROXY", "gateway.invalid")
+	if v := ReachGatewayStatus("http://gateway.invalid", "k", proxy.URL, nil, nil); v.Code != 404 {
+		t.Fatalf("with NO_PROXY listing the upstream: verdict %+v, want the tunneled response", v)
+	}
 }
 
 func TestReachGatewayStatusStreamsLargeHeaderBlocks(t *testing.T) {
@@ -1598,16 +1609,29 @@ func TestReachGatewayStatusAsksTheDestinationTheLaunchAsks(t *testing.T) {
 			t.Fatalf("the strict question put %q on curl's command line:\n%s", secret, request)
 		}
 	}
-	t.Run("an exempt gateway is dialed direct", func(t *testing.T) {
+	t.Run("an inherited NO_PROXY exemption does not bypass the profile's proxy", func(t *testing.T) {
 		t.Setenv("NO_PROXY", "10.0.0.5")
 		dir := reachCurl(t, "printf 'HTTP/1.1 200 OK\r\n\r\n'")
 		warmCurl(t, dir)
 		if v := ReachGatewayStatus("http://10.0.0.5:8080", "k", "http://127.0.0.1:3128", nil, nil); v != (GatewayVerdict{Code: 200}) {
+			t.Fatalf("verdict %+v, want the proxied answer", v)
+		}
+		b, err := os.ReadFile(filepath.Join(dir, "request"))
+		if err != nil || !strings.Contains(string(b), `proxy = "http://127.0.0.1:3128"`) ||
+			!strings.Contains(string(b), `noproxy = ""`) || strings.Contains(string(b), `noproxy = "*"`) {
+			t.Fatalf("the inherited exemption bypassed the profile's proxy:\n%s %v", b, err)
+		}
+	})
+	t.Run("without a profile proxy an exempt gateway is dialed direct", func(t *testing.T) {
+		t.Setenv("NO_PROXY", "10.0.0.5")
+		dir := reachCurl(t, "printf 'HTTP/1.1 200 OK\r\n\r\n'")
+		warmCurl(t, dir)
+		if v := ReachGatewayStatus("http://10.0.0.5:8080", "k", "", nil, nil); v != (GatewayVerdict{Code: 200}) {
 			t.Fatalf("verdict %+v, want the exempt gateway's own answer", v)
 		}
 		b, err := os.ReadFile(filepath.Join(dir, "request"))
-		if err != nil || !strings.Contains(string(b), `noproxy = "*"`) {
-			t.Fatalf("the exempt gateway was dialed through the proxy:\n%s %v", b, err)
+		if err != nil || !strings.Contains(string(b), `noproxy = "*"`) || strings.Contains(string(b), "\nproxy = ") {
+			t.Fatalf("the exempt gateway was not dialed directly:\n%s %v", b, err)
 		}
 	})
 	t.Run("a stripped edge proxy is not carried", func(t *testing.T) {

@@ -265,7 +265,8 @@ func (s *Server) setClients() {
 	// Loopback target (the translator): no proxy, whatever http_proxy says (same
 	// reason as --noproxy '*' in ccmorph.sh). A remote target and the catalogue
 	// take the profile's upstream route when it names one, the environment's
-	// otherwise; netroute keeps NO_PROXY and the loopback exemption either way.
+	// otherwise; netroute keeps the loopback exemption either way, while an
+	// inherited NO_PROXY exemption never bypasses the profile's explicit route.
 	s.loopback = mk(nil)
 	s.remote = mk(func(r *http.Request) (*url.URL, error) { return netroute.Proxy(s.Upstream, r) })
 }

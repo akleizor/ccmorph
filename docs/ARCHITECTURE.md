@@ -586,6 +586,11 @@ provider-bridge readiness on `127.0.0.1`. Those carry `--noproxy '*'`, because a
 ambient proxy answers `000` for a service that is serving perfectly, and readiness
 would never arrive.
 
+A profile's own `env.CCMORPH_UPSTREAM_PROXY` is an explicit route for that profile's
+session and wins over an inherited `NO_PROXY` exemption for its upstream; loopback
+is still dialed directly. Ordinary clients without that knob keep the ambient
+`NO_PROXY` contract above.
+
 **Why the seam is gone.** Until 2026-10 a profile could declare `transport=<token>`
 and ccmorph called out to a host runner to open the crossing. Every consumer then
 had to be handed the resulting proxy explicitly — and each of those sites spelled

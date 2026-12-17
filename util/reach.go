@@ -355,10 +355,11 @@ type reachProbe struct {
 // reachProgressAfter. Any HTTP answer, an error status included, is an answer:
 // Why is "". via is the profile's CCMORPH_UPSTREAM_PROXY: the probe admits a
 // session, so it takes the session's own route, through netroute's rules
-// (GH-580): the proxy it names, or a direct dial where NO_PROXY or loopback
-// exempts the gateway; empty or unusable, the environment's resolution
-// stands. strip names environment keys the request must not carry (the
-// Remote Control edge's proxy, which a named profile never dials through).
+// (GH-580): the proxy it names even where an inherited NO_PROXY lists the
+// gateway, or a direct dial where the gateway is loopback; empty or unusable,
+// the environment's resolution stands, exemptions included. strip names
+// environment keys the request must not carry (the Remote Control edge's
+// proxy, which a named profile never dials through).
 //
 // One connect timeout inside the bound is not yet the silence a launch ends a
 // turn on (#1021): a route that was down for two seconds and back a second
@@ -389,14 +390,22 @@ func reachRoute(base, key, via string, strip []string, progress func(), now func
 	config, viaProxy := keyedConfig(key), false
 	u, uErr := url.Parse(listing)
 	exempt := uErr == nil && netroute.Exempt(u)
-	if exempt {
+	proxy := netroute.Parse(via)
+	switch {
+	case proxy != nil && (uErr != nil || !netroute.Loopback(u)):
+		// The profile's explicit route wins over an inherited NO_PROXY
+		// exemption for ordinary clients; curl would otherwise bypass the
+		// named proxy, so clear its exemption list for this request. Loopback
+		// still dials direct: a proxy cannot reach this machine's 127.0.0.1.
+		// On curl's stdin, never its argv: the proxy URL may carry a password.
+		config += "proxy = \"" + escCred(proxy.String()) + "\"\n"
+		config += "noproxy = \"\"\n"
+		viaProxy = true
+	case exempt:
+		// No explicit profile route: the environment's own exemption stands.
 		// Bypass any ambient proxy (curl does not exempt numeric loopback from
 		// all_proxy/http_proxy) whether or not the profile names a via proxy (#1290).
 		config += "noproxy = \"*\"\n"
-	} else if proxy := netroute.Parse(via); proxy != nil {
-		// On curl's stdin, never its argv: the proxy URL may carry a password.
-		config += "proxy = \"" + escCred(proxy.String()) + "\"\n"
-		viaProxy = true
 	}
 	var env []string
 	if len(strip) > 0 {

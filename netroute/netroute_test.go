@@ -116,7 +116,12 @@ func TestParseRejectsAnAtOutsideTheAuthority(t *testing.T) {
 	}
 }
 
-func TestProxyTakesTheProfilesRouteUnlessExempt(t *testing.T) {
+// A profile's explicit route wins over an inherited NO_PROXY exemption: the
+// reviewers' managed launch carried NO_PROXY for its upstream and the profile
+// named a bridge, and netroute.Proxy used to dial direct and fail with no
+// route to host. Loopback is the one exemption that stays: a proxy cannot
+// reach this machine's 127.0.0.1.
+func TestProxyTakesTheProfilesRouteUnlessLoopback(t *testing.T) {
 	via := urlOf(t, "http://bridge.test:3128")
 	for _, c := range []struct {
 		name, target, noProxy string
@@ -127,17 +132,17 @@ func TestProxyTakesTheProfilesRouteUnlessExempt(t *testing.T) {
 		{"localhost never takes a proxy", "http://localhost:4000/v1/messages", "", false},
 		{"an IPv6 loopback never takes a proxy", "http://[::1]:4000/v1/messages", "", false},
 		{"a scoped IPv6 loopback never takes a proxy", "http://[::1%25lo0]:4000/v1/messages", "", false},
-		{"NO_PROXY's host goes direct", "http://gateway.lan:8080/v1/models", "gateway.lan", false},
-		{"NO_PROXY's IDN entry exempts the punycode host", "https://xn--bcher-kva.example/v1/models", "bücher.example", false},
-		{"NO_PROXY's punycode entry exempts the IDN host", "https://bücher.example/v1/models", "xn--bcher-kva.example", false},
+		{"NO_PROXY's host does not bypass the profile's proxy", "http://gateway.lan:8080/v1/models", "gateway.lan", true},
+		{"NO_PROXY's IDN entry does not bypass the profile's proxy", "https://xn--bcher-kva.example/v1/models", "bücher.example", true},
+		{"NO_PROXY's punycode entry does not bypass the profile's proxy", "https://bücher.example/v1/models", "xn--bcher-kva.example", true},
 		{"NO_PROXY's domain entry never matches an IP literal", "http://192.168.1.10/v1/models", "10", true},
-		{"NO_PROXY's leading dot matches subdomains only", "https://api.gateway.lan/v1/models", ".lan", false},
-		{"NO_PROXY's bare host matches a subdomain too", "https://api.gateway.lan/v1/models", "gateway.lan", false},
+		{"NO_PROXY's leading dot does not bypass the profile's proxy", "https://api.gateway.lan/v1/models", ".lan", true},
+		{"NO_PROXY's bare host does not bypass the profile's proxy", "https://api.gateway.lan/v1/models", "gateway.lan", true},
 		{"NO_PROXY's other host leaves the route alone", "https://gateway.lan/v1/models", "other.lan", true},
-		{"NO_PROXY's port must match", "https://gateway.lan:8443/v1/models", "gateway.lan:443", true},
-		{"NO_PROXY's port exempts its own port", "https://gateway.lan:8443/v1/models", "gateway.lan:8443", false},
-		{"NO_PROXY's star exempts every host", "https://gateway.lan/v1/models", "*", false},
-		{"NO_PROXY's CIDR exempts its range", "http://10.1.2.3/v1/models", "10.0.0.0/8", false},
+		{"NO_PROXY's port does not bypass the profile's proxy", "https://gateway.lan:8443/v1/models", "gateway.lan:443", true},
+		{"NO_PROXY's own port does not bypass the profile's proxy", "https://gateway.lan:8443/v1/models", "gateway.lan:8443", true},
+		{"NO_PROXY's star does not bypass the profile's proxy", "https://gateway.lan/v1/models", "*", true},
+		{"NO_PROXY's CIDR does not bypass the profile's proxy", "http://10.1.2.3/v1/models", "10.0.0.0/8", true},
 		{"NO_PROXY's CIDR leaves another range alone", "http://192.168.1.9/v1/models", "10.0.0.0/8", true},
 	} {
 		t.Run(c.name, func(t *testing.T) {
@@ -157,6 +162,61 @@ func TestProxyTakesTheProfilesRouteUnlessExempt(t *testing.T) {
 				t.Fatalf("Proxy = %v, want a direct dial", got)
 			}
 		})
+	}
+}
+
+// Ordinary clients without a profile route keep the ambient contract: NO_PROXY
+// still sends a listed host direct, and loopback is always direct. Ambient
+// proxies remain governed by the environment's resolution.
+func TestGenericClientExemptionsStillRouteDirect(t *testing.T) {
+	for _, k := range []string{"HTTP_PROXY", "http_proxy", "ALL_PROXY", "all_proxy"} {
+		t.Setenv(k, "")
+	}
+	t.Setenv("HTTPS_PROXY", "http://ambient.test:3128")
+	t.Setenv("https_proxy", "")
+	t.Setenv("NO_PROXY", "gateway.lan")
+	t.Setenv("no_proxy", "")
+
+	if got, err := Env(urlOf(t, "https://gateway.lan/v1/models")); err != nil || got != nil {
+		t.Fatalf("Env(NO_PROXY-listed host) = (%v, %v), want a direct dial", got, err)
+	}
+	if got, err := Env(urlOf(t, "http://127.0.0.1:4000/v1/models")); err != nil || got != nil {
+		t.Fatalf("Env(loopback) = (%v, %v), want a direct dial", got, err)
+	}
+	if got, err := Env(urlOf(t, "https://other.lan/v1/models")); err != nil || got == nil || got.String() != "http://ambient.test:3128" {
+		t.Fatalf("Env(other host) = (%v, %v), want the ambient proxy", got, err)
+	}
+	if got, err := EnvProxy(reqOf(t, "https://gateway.lan/v1/models")); err != nil || got != nil {
+		t.Fatalf("EnvProxy(NO_PROXY-listed host) = (%v, %v), want a direct dial", got, err)
+	}
+	req := reqOf(t, "https://gateway.lan/v1/models")
+	want, _ := http.ProxyFromEnvironment(req)
+	got, err := Proxy(nil, req)
+	if err != nil || (got == nil) != (want == nil) || (got != nil && got.String() != want.String()) {
+		t.Fatalf("Proxy(nil) = (%v, %v), want http.ProxyFromEnvironment's (%v)", got, err, want)
+	}
+	if !Exempt(urlOf(t, "https://gateway.lan/v1/models")) || !Exempt(urlOf(t, "http://127.0.0.1:4000/v1/models")) {
+		t.Fatal("Exempt lost its ambient meaning (NO_PROXY or loopback)")
+	}
+}
+
+// Loopback answers only the loopback question: an inherited NO_PROXY list,
+// "*" included, never changes it.
+func TestLoopbackIgnoresNoProxy(t *testing.T) {
+	for _, noProxy := range []string{"", "gateway.lan", "*"} {
+		t.Setenv("NO_PROXY", noProxy)
+		t.Setenv("no_proxy", "")
+		for target, want := range map[string]bool{
+			"http://127.0.0.1:4000/v1/models": true,
+			"http://localhost:4000/v1/models": true,
+			"http://[::1]:4000/v1/models":     true,
+			"https://gateway.lan/v1/models":   false,
+			"http://192.168.1.10/v1/models":   false,
+		} {
+			if got := Loopback(urlOf(t, target)); got != want {
+				t.Errorf("NO_PROXY=%q Loopback(%q) = %v, want %v", noProxy, target, got, want)
+			}
+		}
 	}
 }
 

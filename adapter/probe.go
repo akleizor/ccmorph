@@ -86,8 +86,9 @@ var loopback = &http.Client{CheckRedirect: shim.CheckRedirect, Transport: &http.
 
 // probeVia is the profile's CCMORPH_UPSTREAM_PROXY: compatibility probes
 // must take the same route as the serve path, or a LAN gateway the process
-// cannot dial reads every new model as unusable. netroute keeps the
-// exemptions (NO_PROXY, loopback) the environment's own transport had.
+// cannot dial reads every new model as unusable. It is the explicit profile
+// route, so an inherited NO_PROXY exemption does not bypass it; loopback
+// still dials direct.
 var probeVia *url.URL
 
 func probeProxy(r *http.Request) (*url.URL, error) {

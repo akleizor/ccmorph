@@ -331,15 +331,19 @@ func TestIssue260ProfileProxyReachProbe(t *testing.T) {
 	dir := t.TempDir()
 	log := filepath.Join(dir, "requests")
 	launchCurl(t, "case \" $* \" in *' -f '*) { printf 'ARGS %s\\n' \"$*\"; cat; printf '.\\n'; } >> '"+log+"';; esac\nexit 0")
-	for _, c := range []struct{ name, conf, shell, want string }{
+	for _, c := range []struct{ name, conf, shell, noProxy, want string }{
 		{"the profile's proxy", "type=apikey\nbase_url=http://10.0.0.5:8080\napi_key=k\nenv.CCMORPH_UPSTREAM_PROXY=http://127.0.0.1:3128",
-			"", `proxy = "http://127.0.0.1:3128"`},
+			"", "", `proxy = "http://127.0.0.1:3128"`},
 		{"a shell's knob is not the profile's", "type=apikey\nbase_url=http://10.0.0.5:8080\napi_key=k",
-			"http://127.0.0.1:3999", ""},
+			"http://127.0.0.1:3999", "", ""},
+		{"the profile's proxy over inherited NO_PROXY", "type=apikey\nbase_url=http://10.0.0.5:8080\napi_key=k\nenv.CCMORPH_UPSTREAM_PROXY=http://127.0.0.1:3128",
+			"", "10.0.0.0/8", "proxy = \"http://127.0.0.1:3128\"\nnoproxy = \"\""},
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			os.Remove(log)
 			t.Setenv("CCMORPH_UPSTREAM_PROXY", c.shell)
+			t.Setenv("NO_PROXY", c.noProxy)
+			t.Setenv("no_proxy", "")
 			state, profiles := gatewayProfile(t, "gwvia", c.conf)
 			libexec, _ := coreCalls(t)
 			launchAs(t, false, state, profiles, libexec, "gwvia", []string{"--model", "m", "-p", "hi"})

@@ -545,7 +545,9 @@ func isInference(path string) bool {
 // control plane -- registration, worker events, OAuth -- which the adapter does
 // not serve (it answers /v1/code/* with 403 Request not allowed), so it takes
 // the machine's own proxy settings instead: the session's egress, or a direct
-// dial when none is set.
+// dial when none is set. Upstream is the session's ambient HTTPS_PROXY, not a
+// profile's explicit route knob, so NO_PROXY and loopback keep their ordinary
+// client meaning here.
 func hopFor(upstream *url.URL, r *http.Request) (*url.URL, error) {
 	if upstream == nil {
 		return nil, nil
@@ -556,7 +558,10 @@ func hopFor(upstream *url.URL, r *http.Request) (*url.URL, error) {
 		}
 		return nil, nil
 	}
-	return netroute.Proxy(upstream, r)
+	if r == nil || r.URL == nil || netroute.Exempt(r.URL) {
+		return nil, nil
+	}
+	return upstream, nil
 }
 
 // connect answers CONNECT: api.anthropic.com is served here over TLS with the

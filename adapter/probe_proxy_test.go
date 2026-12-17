@@ -111,14 +111,23 @@ func TestProbesNeverSendALoopbackBaseThroughTheProfileProxy(t *testing.T) {
 	onlyDial(t, dials, "127.0.0.1:4000")
 }
 
-// NO_PROXY keeps its meaning under the profile's knob, as it had under the
-// environment's own transport.
-func TestProbesHonourNoProxyUnderTheProfileProxy(t *testing.T) {
-	noAmbientProxy(t)
-	t.Setenv("NO_PROXY", "gateway.lan")
-	dials := recordDials(t, fixedProbeClient(t).Transport.(*http.Transport))
-	swap(t, &probeVia, &url.URL{Scheme: "http", Host: "bridge.invalid:3128"})
+// The profile's explicit route wins over an inherited NO_PROXY exemption: the
+// launch admitting a reviewer whose environment listed its upstream still asks
+// the gateway through the configured bridge.
+func TestProbesTakeTheProfileProxyOverInheritedNoProxy(t *testing.T) {
+	for _, c := range []struct{ name, target, noProxy string }{
+		{"hostname", "https://gateway.lan:18443", "gateway.lan"},
+		{"private range", "https://10.0.0.5:18443", "10.0.0.0/8"},
+		{"star", "https://gateway.lan:18443", "*"},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			noAmbientProxy(t)
+			t.Setenv("NO_PROXY", c.noProxy)
+			dials := recordDials(t, fixedProbeClient(t).Transport.(*http.Transport))
+			swap(t, &probeVia, &url.URL{Scheme: "http", Host: "bridge.invalid:3128"})
 
-	inventoryListing("https://gateway.lan:18443", "k", nil)
-	onlyDial(t, dials, "gateway.lan:18443")
+			inventoryListing(c.target, "k", nil)
+			onlyDial(t, dials, "bridge.invalid:3128")
+		})
+	}
 }
