@@ -22,6 +22,14 @@ import (
 var (
 	supersededCheckInterval = 5 * time.Second
 	supersededIdleGrace     = 30 * time.Second
+	// supersededTick, when a test sets it, replaces the watcher's ticker: each
+	// value drives exactly one supersession check. The watcher latches
+	// "recorded myself once" from the ticks it sees; if it can miss the moment
+	// its own tmp is in the state file, it never retires again, so a guard for
+	// that behavior must drive the ticks instead of racing a wall-clock window
+	// that a loaded runner blows through (#958: every macos run of the
+	// supersession watcher failed exactly this way).
+	supersededTick chan time.Time
 )
 
 // Serve is `ccmorph-core agy-serve --port N --tmp <dir> [--agy path]`: the
@@ -130,15 +138,19 @@ func Serve(args []string) int {
 		bg.Add(1)
 		go func() {
 			defer bg.Done()
-			ticker := time.NewTicker(supersededCheckInterval)
-			defer ticker.Stop()
+			tick := (<-chan time.Time)(supersededTick)
+			if tick == nil {
+				ticker := time.NewTicker(supersededCheckInterval)
+				defer ticker.Stop()
+				tick = ticker.C
+			}
 			var seenOwn bool
 			var supersededAt time.Time
 			for {
 				select {
 				case <-baseCtx.Done():
 					return
-				case <-ticker.C:
+				case <-tick:
 					if util.BridgeRecordsTmp(*bridgeState, *tmp) {
 						seenOwn = true
 						supersededAt = time.Time{}
