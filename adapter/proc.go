@@ -321,13 +321,10 @@ func shimArgv(o shim.Options) []string {
 // it -- the split GH-580 ended, mirrored.
 func shimGetenv(env map[string]string) func(string) string {
 	return func(k string) string {
-		if util.IsTicketBudgetEnv(k) {
-			return ""
-		}
 		if v, ok := env[k]; ok {
 			return v
 		}
-		if k == "CCMORPH_UPSTREAM_PROXY" {
+		if k == "CCMORPH_UPSTREAM_PROXY" || k == util.RemainingBudgetEnv || k == util.MaxAttemptBudgetEnv {
 			return ""
 		}
 		return os.Getenv(k)

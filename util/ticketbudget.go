@@ -3,11 +3,8 @@ package util
 import (
 	"fmt"
 	"math"
-	"slices"
 	"strconv"
 	"strings"
-
-	"github.com/akleizor/ccmorph/profile"
 )
 
 // The caller's ticket-budget knobs (issue #1285). A guarded launch is one the
@@ -24,62 +21,34 @@ import (
 // client sees usage, and cancelling it does not undo a charge. Where no hard
 // bound is guaranteed, the honest answer is to refuse the opt-in, not to guess.
 const (
-	RemainingBudgetEnv          = profile.RemainingBudgetEnv
-	MaxAttemptBudgetEnv         = profile.MaxAttemptBudgetEnv
-	MeteredBudgetEnv            = profile.MeteredBudgetEnv
-	MeteredReserveEnv           = profile.MeteredReserveEnv
-	DefaultMeteredReserve int64 = 250000
+	RemainingBudgetEnv  = "CCMORPH_REMAINING_BUDGET_MICRO_USD"
+	MaxAttemptBudgetEnv = "CCMORPH_MAX_ATTEMPT_MICRO_USD"
 )
 
-// TicketBudget selects exactly one admission policy: a non-refundable maximum
-// or a positive hold reconciled against each completed response.
+// TicketBudget is a validated pair from the caller: micro-USD still available
+// on the ticket, and the guaranteed worst-case charge of one attempt.
 type TicketBudget struct {
 	Remaining  int64
 	MaxAttempt int64
-	Reserve    int64
 }
 
-func (b *TicketBudget) Metered() bool { return b != nil && b.Reserve > 0 }
-
-func (b *TicketBudget) adapterEnv() []string {
-	key, bound, amount := RemainingBudgetEnv, MaxAttemptBudgetEnv, b.MaxAttempt
-	if b.Metered() {
-		key, bound, amount = MeteredBudgetEnv, MeteredReserveEnv, b.Reserve
-	}
-	return []string{key + "=" + strconv.FormatInt(b.Remaining, 10), bound + "=" + strconv.FormatInt(amount, 10)}
-}
-
-// ParseTicketBudget accepts either the static pair or a metered balance with
-// an optional positive reserve. An explicit zero balance is not an unset one.
-// Only the caller's environment may supply these values.
+// ParseTicketBudget reads the public pair through lookup (os.LookupEnv at every
+// real call site). Absent means unset: with neither knob set the answer is
+// (nil, nil) and the launch is ordinary. Exactly one set, or a value that is
+// not an exact nonnegative decimal integer inside the signed-64 range, is a
+// refusal that names the knob — a sign, a decimal point, an exponent,
+// whitespace, an empty value, leading zeroes and overflow all read as
+// refusals, never as a number. An explicit "0" remainder is present and
+// distinct from unset: it guards a launch that may spend nothing. The maximum
+// must be strictly positive: a zero attempt bound admits no attempt at all,
+// which is a launch the caller should not start.
+//
+// The pair is read from the caller's environment only — never from a profile
+// conf, settings, session history or a request header: a profile that could
+// set its own allowance could refill it.
 func ParseTicketBudget(lookup func(string) (string, bool)) (*TicketBudget, error) {
 	rawRemaining, hasRemaining := lookup(RemainingBudgetEnv)
 	rawMax, hasMax := lookup(MaxAttemptBudgetEnv)
-	rawBudget, metered := lookup(MeteredBudgetEnv)
-	rawReserve, override := lookup(MeteredReserveEnv)
-	if metered || override {
-		if hasRemaining || hasMax {
-			return nil, fmt.Errorf("cannot combine %s or %s with %s or %s", MeteredBudgetEnv, MeteredReserveEnv, RemainingBudgetEnv, MaxAttemptBudgetEnv)
-		}
-		if !metered {
-			return nil, fmt.Errorf("%s requires %s", MeteredReserveEnv, MeteredBudgetEnv)
-		}
-		remaining, err := parseMicroUSD(MeteredBudgetEnv, rawBudget)
-		if err != nil {
-			return nil, err
-		}
-		reserve := DefaultMeteredReserve
-		if override {
-			reserve, err = parseMicroUSD(MeteredReserveEnv, rawReserve)
-			if err != nil {
-				return nil, err
-			}
-			if reserve == 0 {
-				return nil, fmt.Errorf("%s must be greater than zero", MeteredReserveEnv)
-			}
-		}
-		return &TicketBudget{Remaining: remaining, Reserve: reserve}, nil
-	}
 	switch {
 	case !hasRemaining && !hasMax:
 		return nil, nil
@@ -149,7 +118,7 @@ func parseMicroUSD(name, raw string) (int64, error) {
 // IsTicketBudgetEnv reports whether an environ entry holds a budget control.
 func IsTicketBudgetEnv(entry string) bool {
 	k, _, _ := strings.Cut(entry, "=")
-	return slices.Contains(profile.TicketBudgetEnv, k)
+	return k == RemainingBudgetEnv || k == MaxAttemptBudgetEnv
 }
 
 // WithoutTicketBudget copies an environment without the caller's controls.

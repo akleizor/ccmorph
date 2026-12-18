@@ -5,8 +5,6 @@ import (
 	"errors"
 	"io"
 	"maps"
-	"net/http"
-	"net/http/httptest"
 	"os"
 	"os/exec"
 	"os/user"
@@ -14,7 +12,6 @@ import (
 	"slices"
 	"strconv"
 	"strings"
-	"sync/atomic"
 	"syscall"
 	"testing"
 	"testing/synctest"
@@ -3090,44 +3087,5 @@ func TestAnEndedSessionReadsARelativeConfiguredStore(t *testing.T) {
 				t.Errorf("%s named %q: hint %q, want %q", c.name, named, out, c.want)
 			}
 		}
-	}
-}
-
-func TestMeteredLaunchRequiresPrivateGateway(t *testing.T) {
-	t.Setenv("CCMORPH_EDGE_ROUTE_ENV", "")
-	t.Setenv("CCMORPH_STATE_DIR", t.TempDir())
-	var hits atomic.Int32
-	up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { hits.Add(1) }))
-	defer up.Close()
-	l := &launcher{dir: t.TempDir(), launcherPID: os.Getpid(), ticket: &util.TicketBudget{Reserve: 1}}
-	defer l.stopHelpers()
-	env := l.agentProxyEnv("gw", []string{"ANTHROPIC_BASE_URL=" + up.URL})
-	base, _ := envGet(env, "ANTHROPIC_BASE_URL")
-	if base == up.URL || !strings.HasPrefix(base, "http://127.0.0.1:") {
-		t.Fatal(base)
-	}
-	resp, err := http.Post(base+"/v1/messages", "application/json", strings.NewReader("{}"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	resp.Body.Close()
-	if resp.StatusCode != 402 || hits.Load() != 0 {
-		t.Fatalf("status=%d hits=%d", resp.StatusCode, hits.Load())
-	}
-	t.Setenv("NO_PROXY", "*")
-	env = l.agentProxyEnv("native", nil)
-	if addr, _ := envGet(env, "HTTPS_PROXY"); !strings.HasPrefix(addr, "http://127.0.0.1:") {
-		t.Fatal("missing native proxy")
-	}
-	if v, ok := envGet(env, "NO_PROXY"); !ok || v == "*" {
-		t.Fatal("native exemption leaked")
-	}
-	l.stopHelpers()
-	l.dir = filepath.Join(t.TempDir(), "file")
-	if err := os.WriteFile(l.dir, nil, 0600); err != nil {
-		t.Fatal(err)
-	}
-	if l.agentProxyEnv("native", []string{"A=1"}) != nil {
-		t.Fatal("proxy failure allowed unguarded session")
 	}
 }

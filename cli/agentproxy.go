@@ -22,7 +22,6 @@ import (
 	"github.com/akleizor/ccmorph/profile"
 	"github.com/akleizor/ccmorph/quota"
 	"github.com/akleizor/ccmorph/router"
-	"github.com/akleizor/ccmorph/shim"
 	"github.com/akleizor/ccmorph/util"
 	"github.com/akleizor/ccmorph/util/modelid"
 	"github.com/akleizor/ccmorph/util/proc"
@@ -118,19 +117,7 @@ func (l *launcher) hasMonthlyBudget(name string) bool {
 // The run before it, if any, has already ended: its proxy is stopped here.
 func (l *launcher) agentProxyEnv(name string, env []string) []string {
 	l.swapAgents(nil).stop()
-	metered := l.ticket.Metered()
-	// A private adapter already meters at the provider connection. Only the
-	// monthly gate, when configured, belongs in front of that adapter.
-	nativeTicket := metered && l.guardedAdapterStop == nil
-	fail := func(err error) []string {
-		if metered {
-			l.err("cannot start the required budget proxy: " + err.Error())
-			return nil
-		}
-		l.log("agent proxy not started: " + err.Error())
-		return env
-	}
-	if !nativeTicket && (inEdge() || (!router.Enabled() && !l.hasMonthlyBudget(name))) {
+	if inEdge() || (!router.Enabled() && !l.hasMonthlyBudget(name)) {
 		return env
 	}
 	get := func(k string) string {
@@ -142,13 +129,10 @@ func (l *launcher) agentProxyEnv(name string, env []string) []string {
 	o := agentproxy.Options{Profile: name, ConfDir: l.dir}
 	base, _ := envGet(env, "ANTHROPIC_BASE_URL")
 	b, native := nativeBase(base)
-	if nativeTicket {
-		o.Ticket = shim.NewLaunchAllowance(l.ticket)
-	}
 	if !native {
 		u, err := url.Parse(b)
 		if err != nil || u.Host == "" {
-			return fail(errors.New("invalid proxy origin"))
+			return env
 		}
 		o.Origin = u
 	}
@@ -156,21 +140,17 @@ func (l *launcher) agentProxyEnv(name string, env []string) []string {
 	extra := get("NODE_EXTRA_CA_CERTS")
 	h, bundle, err := l.startAgentHop(o, extra)
 	if err != nil {
-		return fail(err)
+		l.log("agent proxy not started: " + err.Error())
+		return env
 	}
 	restore, err := h.bashEnv(env, get("CLAUDE_ENV_FILE"))
 	if err != nil {
+		l.log("agent proxy not started: " + err.Error())
 		l.swapAgents(nil).stop()
-		return fail(err)
+		return env
 	}
 	addr := "http://127.0.0.1:" + strconv.Itoa(h.p.Port())
 	if native {
-		if nativeTicket {
-			// Ambient proxy exemptions must not route inference around the guard.
-			for _, key := range profile.ProxyExemptionEnv {
-				env = setEnv(env, key, "localhost,127.0.0.1,::1")
-			}
-		}
 		env = setEnv(env, "HTTPS_PROXY", addr)
 		env = setEnv(env, "https_proxy", addr)
 		env = setEnv(env, "NODE_EXTRA_CA_CERTS", bundle)
@@ -250,7 +230,7 @@ func (h *agentHop) bashEnv(env []string, theirs string) (string, error) {
 	if theirs != "" {
 		fmt.Fprintf(&b, "[ -r %s ] && . %s\n", shellQuote(theirs), shellQuote(theirs))
 	}
-	for _, k := range append(slices.Clone(sessionKeys), profile.ProxyExemptionEnv...) {
+	for _, k := range sessionKeys {
 		if v, ok := envGet(env, k); ok {
 			fmt.Fprintf(&b, "export %s=%s\n", k, shellQuote(v))
 		} else if v, ok := os.LookupEnv(k); ok && k != agentproxy.DirEnv && !slices.Contains(profile.BackendEnv, k) {

@@ -1011,10 +1011,6 @@ func build(profileName string, canonical, layerIn, saved *obj, strip, mapping ma
 		for k := range strip {
 			env.Delete(k)
 		}
-		// Ticket controls belong to the caller, never to a nested launch.
-		for _, k := range profile.TicketBudgetEnv {
-			env.Delete(k)
-		}
 		// Proxy variables belong to the launch environment (local.sh / edge-proxy),
 		// never to a projected settings.json: Claude Code's settings.json env
 		// overrides process env and would hijack ccmorph-rc's loopback edge-proxy.

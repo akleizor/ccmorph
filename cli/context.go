@@ -332,10 +332,6 @@ func (l *launcher) contextEnv(name string, penv []string, explicit, defaultModel
 		rc = l.projectSettings(name, saved, acwArg, penv)
 	}
 	if rc != 0 {
-		if l.ticket.Metered() {
-			l.err("cannot verify settings for a metered launch; correct the settings and retry")
-			return nil, false
-		}
 		if rc == 3 {
 			l.err("'" + name + "' will not start without its settings policy (" + filepath.Join(l.profileDirs, name, "settings.policy.json") + ")")
 			return nil, false
@@ -350,7 +346,7 @@ func (l *launcher) contextEnv(name string, penv []string, explicit, defaultModel
 			}
 		}
 	}
-	if refresh && !l.ticket.Metered() {
+	if refresh {
 		l.probeNudge(name)
 	}
 	return penv, true
@@ -369,11 +365,6 @@ func projectionArgs(opts, penv []string) []string {
 }
 
 func (l *launcher) prepareAndProject(name string, acwArg, penv []string) int {
-	if l.ticket.Metered() {
-		for _, key := range l.backend {
-			acwArg = append(acwArg, "--strip", key)
-		}
-	}
 	argv := l.settingsArgv("materialize", name, projectionArgs(acwArg, penv)...)
 	for _, item := range argv {
 		if strings.Contains(item, "\n") {

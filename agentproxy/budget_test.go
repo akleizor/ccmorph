@@ -14,9 +14,6 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
-
-	"github.com/akleizor/ccmorph/shim"
-	"github.com/akleizor/ccmorph/util"
 )
 
 func TestBudgetGateBlocksOverCapAndReloadsLive(t *testing.T) {
@@ -186,56 +183,4 @@ func TestBudgetGateAccumulatesSSEMidTurnAndReconcilesDiskCatchup(t *testing.T) {
 	}
 	var bodyCheck map[string]any
 	_ = json.Unmarshal([]byte(`{}`), &bodyCheck)
-}
-
-func TestMeteredTicketSettlesAlongsideMonthlyGate(t *testing.T) {
-	root := t.TempDir()
-	t.Setenv("XDG_STATE_HOME", root)
-	dir := filepath.Join(root, "ccmorph")
-	if err := os.Mkdir(dir, 0700); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(filepath.Join(dir, "prices-owned-any.json"), []byte(`{"host":"owned:any","models":{"m":{"input":1,"output":2}}}`), 0600); err != nil {
-		t.Fatal(err)
-	}
-	var hits atomic.Int32
-	up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		hits.Add(1)
-		w.Header().Set("Content-Type", "text/event-stream")
-		io.WriteString(w, `data: {"type":"message_start","message":{"model":"m","usage":{"input_tokens":3}}}
-
-data: {"type":"message_delta","usage":{"output_tokens":1}}
-
-data: {"type":"message_stop"}
-
-`)
-	}))
-	defer up.Close()
-	origin, _ := url.Parse(up.URL)
-	ca, err := LoadCA(t.TempDir())
-	if err != nil {
-		t.Fatal(err)
-	}
-	gate := NewBudgetGate(t.TempDir())
-	gate.ReadLimit = func(string, string) (float64, bool) { return 1, true }
-	gate.ReadSpend = func(string) (float64, error) { return 0, nil }
-	p, err := Start(ca, Options{Dir: t.TempDir(), Origin: origin, Profile: "p", Budget: gate, Ticket: shim.NewLaunchAllowance(&util.TicketBudget{Remaining: 10, Reserve: 10})})
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer p.Close()
-	for _, want := range []int{200, 200, 402} {
-		resp, err := http.Post(fmt.Sprintf("http://127.0.0.1:%d/v1/messages", p.Port()), "application/json", strings.NewReader("{}"))
-		if err != nil {
-			t.Fatal(err)
-		}
-		data, err := io.ReadAll(resp.Body)
-		resp.Body.Close()
-		if err != nil || resp.StatusCode != want || want == 402 && (resp.Header.Get("x-should-retry") != "false" || !bytes.Contains(data, []byte("billing_error"))) {
-			t.Fatalf("status=%d body=%s err=%v", resp.StatusCode, data, err)
-		}
-	}
-	if _, spent, _, err := gate.Check("p"); err != nil || spent != 0.00001 || hits.Load() != 2 {
-		t.Fatalf("spent=%v hits=%d err=%v", spent, hits.Load(), err)
-	}
 }

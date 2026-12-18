@@ -2,6 +2,7 @@ package agentproxy
 
 import (
 	"bytes"
+	"compress/gzip"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -220,4 +221,205 @@ func writeBudgetError(w http.ResponseWriter, name string, spent, limit float64) 
 	}
 	w.WriteHeader(resp.StatusCode)
 	w.Write(b)
+}
+
+// usageTapReader passes every response byte straight through untouched while
+// extracting Anthropic SSE or JSON token usage so BudgetGate tracks spend
+// mid-turn before a Stop hook runs.
+type usageTapReader struct {
+	rc       io.ReadCloser
+	isSSE    bool
+	isGzip   bool
+	onDone   func(model string, in, cacheRead, cacheWrite, out int64)
+	once     sync.Once
+	lineBuf  []byte
+	jsonBuf  bytes.Buffer
+	model    string
+	in       int64
+	cacheR   int64
+	cacheW   int64
+	out      int64
+	overflow bool
+}
+
+const maxJSONCapture = 4 << 20
+
+func newUsageTapReader(rc io.ReadCloser, contentType, contentEncoding string, onDone func(model string, in, cacheRead, cacheWrite, out int64)) io.ReadCloser {
+	ct := strings.ToLower(contentType)
+	return &usageTapReader{
+		rc:     rc,
+		isSSE:  strings.Contains(ct, "text/event-stream"),
+		isGzip: strings.Contains(strings.ToLower(contentEncoding), "gzip"),
+		onDone: onDone,
+	}
+}
+
+func (u *usageTapReader) Read(p []byte) (int, error) {
+	n, err := u.rc.Read(p)
+	if n > 0 {
+		u.observe(p[:n])
+	}
+	if err == io.EOF {
+		u.finish()
+	}
+	return n, err
+}
+
+func (u *usageTapReader) Close() error {
+	u.finish()
+	return u.rc.Close()
+}
+
+func (u *usageTapReader) observe(chunk []byte) {
+	if u.isGzip {
+		if !u.overflow {
+			if u.jsonBuf.Len()+len(chunk) > maxJSONCapture {
+				u.overflow = true
+				u.jsonBuf.Reset()
+				return
+			}
+			u.jsonBuf.Write(chunk)
+		}
+		return
+	}
+	if u.isSSE {
+		u.scanSSE(chunk)
+		return
+	}
+	if !u.overflow {
+		if u.jsonBuf.Len()+len(chunk) > maxJSONCapture {
+			u.overflow = true
+			u.jsonBuf.Reset()
+			return
+		}
+		u.jsonBuf.Write(chunk)
+	}
+}
+
+func (u *usageTapReader) scanSSE(chunk []byte) {
+	u.lineBuf = append(u.lineBuf, chunk...)
+	for {
+		idx := bytes.IndexByte(u.lineBuf, '\n')
+		if idx < 0 {
+			// Guard against pathological unbounded lines without newlines.
+			if len(u.lineBuf) > maxJSONCapture {
+				u.lineBuf = nil
+			}
+			return
+		}
+		line := bytes.TrimRight(u.lineBuf[:idx], "\r")
+		u.lineBuf = u.lineBuf[idx+1:]
+		u.parseSSELine(line)
+	}
+}
+
+func (u *usageTapReader) parseSSELine(line []byte) {
+	if !bytes.HasPrefix(line, []byte("data:")) {
+		return
+	}
+	payload := bytes.TrimSpace(line[5:])
+	if len(payload) == 0 || payload[0] != '{' {
+		return
+	}
+	if !bytes.Contains(payload, []byte(`"message_start"`)) && !bytes.Contains(payload, []byte(`"message_delta"`)) {
+		return
+	}
+	var ev struct {
+		Type    string `json:"type"`
+		Message struct {
+			Model string `json:"model"`
+			Usage struct {
+				Input      int64 `json:"input_tokens"`
+				CacheRead  int64 `json:"cache_read_input_tokens"`
+				CacheWrite int64 `json:"cache_creation_input_tokens"`
+				Output     int64 `json:"output_tokens"`
+			} `json:"usage"`
+		} `json:"message"`
+		Usage struct {
+			Input      int64 `json:"input_tokens"`
+			CacheRead  int64 `json:"cache_read_input_tokens"`
+			CacheWrite int64 `json:"cache_creation_input_tokens"`
+			Output     int64 `json:"output_tokens"`
+		} `json:"usage"`
+	}
+	if json.Unmarshal(payload, &ev) != nil {
+		return
+	}
+	switch ev.Type {
+	case "message_start":
+		if ev.Message.Model != "" {
+			u.model = ev.Message.Model
+		}
+		u.in = ev.Message.Usage.Input
+		u.cacheR = ev.Message.Usage.CacheRead
+		u.cacheW = ev.Message.Usage.CacheWrite
+		if ev.Message.Usage.Output > u.out {
+			u.out = ev.Message.Usage.Output
+		}
+	case "message_delta":
+		if ev.Usage.Input > 0 {
+			u.in = ev.Usage.Input
+		}
+		if ev.Usage.CacheRead > 0 {
+			u.cacheR = ev.Usage.CacheRead
+		}
+		if ev.Usage.CacheWrite > 0 {
+			u.cacheW = ev.Usage.CacheWrite
+		}
+		if ev.Usage.Output > u.out {
+			u.out = ev.Usage.Output
+		}
+	}
+}
+
+func (u *usageTapReader) parseJSONBody(raw []byte) {
+	var resp struct {
+		Model string `json:"model"`
+		Usage struct {
+			Input      int64 `json:"input_tokens"`
+			CacheRead  int64 `json:"cache_read_input_tokens"`
+			CacheWrite int64 `json:"cache_creation_input_tokens"`
+			Output     int64 `json:"output_tokens"`
+		} `json:"usage"`
+	}
+	if json.Unmarshal(raw, &resp) != nil {
+		return
+	}
+	if resp.Model != "" {
+		u.model = resp.Model
+	}
+	u.in = resp.Usage.Input
+	u.cacheR = resp.Usage.CacheRead
+	u.cacheW = resp.Usage.CacheWrite
+	u.out = resp.Usage.Output
+}
+
+func (u *usageTapReader) finish() {
+	u.once.Do(func() {
+		if u.isGzip && !u.overflow && u.jsonBuf.Len() > 0 {
+			if gr, err := gzip.NewReader(&u.jsonBuf); err == nil {
+				raw, err := io.ReadAll(io.LimitReader(gr, maxJSONCapture))
+				gr.Close()
+				if err == nil {
+					if u.isSSE {
+						u.scanSSE(raw)
+						if len(u.lineBuf) > 0 {
+							u.parseSSELine(bytes.TrimRight(u.lineBuf, "\r"))
+						}
+					} else {
+						u.parseJSONBody(raw)
+					}
+				}
+			}
+		} else if u.isSSE {
+			if len(u.lineBuf) > 0 {
+				u.parseSSELine(bytes.TrimRight(u.lineBuf, "\r"))
+			}
+		} else if !u.overflow && u.jsonBuf.Len() > 0 {
+			u.parseJSONBody(u.jsonBuf.Bytes())
+		}
+		if u.onDone != nil && u.model != "" {
+			u.onDone(u.model, u.in, u.cacheR, u.cacheW, u.out)
+		}
+	})
 }

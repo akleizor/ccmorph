@@ -115,9 +115,8 @@ func (l *launcher) launchMain(args []string) int {
 	l.ticket = ticket
 	if ticket != nil {
 		// Only the private adapter child receives the checked pair.
-		for _, k := range profile.TicketBudgetEnv {
-			os.Unsetenv(k)
-		}
+		os.Unsetenv(util.RemainingBudgetEnv)
+		os.Unsetenv(util.MaxAttemptBudgetEnv)
 	}
 	sigs := make(chan os.Signal, 4)
 	signal.Notify(sigs, syscall.SIGINT, syscall.SIGTERM, syscall.SIGHUP, syscall.SIGQUIT)
@@ -127,10 +126,6 @@ func (l *launcher) launchMain(args []string) int {
 	// One stage of the launch, for the zsh entry points and the tests.
 	if len(args) > 0 {
 		if stage, ok := stages[args[0]]; ok {
-			if ticket.Metered() {
-				l.err("a metered launch requires a full session; use ccmorph run <profile>")
-				return 1
-			}
 			if usage, short := stageShort(args); short {
 				fmt.Fprintln(os.Stderr, usage)
 				return 2
@@ -167,7 +162,8 @@ func (l *launcher) launchMain(args []string) int {
 			// this launch's allowance does not guard and its remaining total
 			// does not describe: refuse rather than let the hop end the guard
 			// (#1285). The conversation is intact on the profile it ran on.
-			l.err("a guarded launch cannot hop to another profile. Reconcile spend, then run the target profile with its own ticket allowance.")
+			l.err("a guarded launch cannot hop to another profile. End this session, then run the target profile with its own " +
+				util.RemainingBudgetEnv + " and " + util.MaxAttemptBudgetEnv + ".")
 			return 1
 		}
 		from, relaySession = l.launched, next.session
@@ -852,9 +848,7 @@ func (l *launcher) claudeHelp() string {
 	if v, ok := l.memo["claude --help"]; ok {
 		return v
 	}
-	cmd := exec.Command("claude", "--help")
-	cmd.Env = util.WithoutTicketBudget(cmd.Environ())
-	help, _ := cmd.Output()
+	help, _ := exec.Command("claude", "--help").Output()
 	l.memo["claude --help"] = string(help)
 	return string(help)
 }

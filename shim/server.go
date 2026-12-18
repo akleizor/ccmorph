@@ -384,13 +384,13 @@ type request struct {
 	meter   bool        // a guarded launch has decided this request is potentially billable
 }
 
-// GuardedOperation classifies one request for a guarded launch (#1285). Only a
+// guardedOperation classifies one request for a guarded launch (#1285). Only a
 // known metadata-only method/path pair goes unmetered; the operations this
 // route knows can be billed — the message send and token counting, which an
 // Anthropic-compatible gateway may bill — reserve before they go out; anything
 // else is ambiguous, and an ambiguous request is refused locally rather than
 // sent on the guess that it is free.
-func GuardedOperation(method, path string) (metered, allowed bool) {
+func guardedOperation(method, path string) (metered, allowed bool) {
 	switch method {
 	case "POST":
 		switch path {
@@ -419,9 +419,6 @@ func (rq *request) fail(status int) {
 
 // errorBody ends the exchange with an Anthropic-shaped error Claude Code can read.
 func (rq *request) errorBody(status int, body []byte) {
-	if status == http.StatusPaymentRequired {
-		rq.w.Header().Set("x-should-retry", "false")
-	}
 	h := rq.w.Header()
 	h.Set("Content-Type", "application/json")
 	h.Set("Content-Length", strconv.Itoa(len(body)))
@@ -532,17 +529,12 @@ func (s *Server) relay(rq *request) {
 			rq.fail(401)
 			return
 		}
-		metered, allowed := GuardedOperation(rq.r.Method, rq.path)
+		metered, allowed := guardedOperation(rq.r.Method, rq.path)
 		if !allowed {
 			rq.errorBody(http.StatusPaymentRequired, guardPathRefusedBody(rq.r.Method, rq.path))
 			return
 		}
 		rq.meter = metered
-		// Do not even resolve a catalogue entry for an exhausted ticket.
-		if metered && s.Budget != nil && s.Budget.hold > 0 && s.Budget.left() == 0 {
-			s.Budget.Deny(rq.w)
-			return
-		}
 	}
 	var answerAs string
 	var requested *string
@@ -678,7 +670,7 @@ func (s *Server) relay(rq *request) {
 			// an upstream failure, and no receipt follows. Nothing went out;
 			// the caller's allowance is the only authority here (#1285).
 			if errors.Is(err, errTicketBudget) {
-				s.Budget.Deny(rq.w)
+				rq.errorBody(http.StatusPaymentRequired, budgetDeniedBody(s.Budget))
 				return
 			}
 			if rq.r.Context().Err() != nil {
@@ -789,10 +781,6 @@ func (s *Server) relay(rq *request) {
 		}
 	}
 	if s.Guarded || s.Budget != nil {
-		if status == http.StatusPaymentRequired {
-			h.Set("x-should-retry", "false")
-			sidecar = nil
-		}
 		guardRedirect(status, h)
 	}
 	if restored {
@@ -975,15 +963,10 @@ func (s *Server) open(rq *request, body []byte) (*upstream, error) {
 	// one send reserves once and no retry slips past the guard unmetered
 	// (#1285). A denial is terminal and local: the caller answers 402 without
 	// touching the breaker or writing a receipt.
-	var lease *Lease
-	if s.Budget != nil && rq.meter {
-		var ok bool
-		lease, ok = s.Budget.Acquire()
-		if !ok {
-			stopTimer()
-			cancel(nil)
-			return nil, errTicketBudget
-		}
+	if s.Budget != nil && rq.meter && !s.Budget.reserve() {
+		stopTimer()
+		cancel(nil)
+		return nil, errTicketBudget
 	}
 	resp, err := client.Do(req)
 	if err != nil {
@@ -1000,9 +983,6 @@ func (s *Server) open(rq *request, body []byte) (*upstream, error) {
 		return nil, err
 	}
 	stopTimer()
-	if lease != nil {
-		TapUsage(resp, lease, nil)
-	}
 	up := &upstream{resp: resp, timer: timer, ctx: ctx, cancel: cancel, stall: s.Stall}
 	return up, nil
 }

@@ -2,11 +2,8 @@ package shim
 
 import (
 	"errors"
-	"net/http"
 	"strconv"
 	"sync"
-
-	"github.com/akleizor/ccmorph/util"
 )
 
 // TicketAllowance is a guarded launch's remaining budget: a mutex-protected
@@ -15,7 +12,7 @@ import (
 // same session spends afterwards — so the guard sits at the one point every
 // paid attempt passes: before the upstream request begins.
 //
-// In static mode the bound is a reservation, not a meter: before each potentially billable
+// The bound is a reservation, not a meter: before each potentially billable
 // upstream attempt the guard takes the launch's declared hard maximum charge
 // off the remaining allowance. A stream can be billed before any usage is
 // visible, and cancelling it does not undo a charge, so an estimate could
@@ -31,7 +28,6 @@ type TicketAllowance struct {
 	mu        sync.Mutex
 	remaining int64
 	max       int64
-	hold      int64
 }
 
 // NewTicketAllowance is the guard for one launch, seeded from the caller's
@@ -73,9 +69,6 @@ var errTicketBudget = errors.New("ticket budget: remaining allowance cannot cove
 // so the message says so — and names the reconciliation the caller owns, not
 // a retry the session could make (INTENT 8).
 func budgetDeniedBody(a *TicketAllowance) []byte {
-	if a.hold > 0 {
-		return errorJSON("billing_error", "No metered ticket allowance is available. Nothing was sent to the provider. Reconcile spend before relaunching with "+util.MeteredBudgetEnv+".")
-	}
 	return errorJSON("billing_error",
 		"ccmorph refused this request locally: the ticket's remaining budget ("+
 			strconv.FormatInt(a.left(), 10)+" micro-USD) cannot cover this launch's guaranteed "+
@@ -91,55 +84,7 @@ func budgetDeniedBody(a *TicketAllowance) []byte {
 // client to use — never a silent fallback to unguarded sending.
 func guardPathRefusedBody(method, path string) []byte {
 	return errorJSON("billing_error",
-		"ccmorph refused this request locally: a guarded launch forwards only the "+
+		"ccmorph refused this request locally: a guarded launch (CCMORPH_REMAINING_BUDGET_MICRO_USD) forwards only the "+
 			"operations it can meter (POST /v1/messages, POST /v1/messages/count_tokens, GET /v1/models), and "+method+" "+path+" is not one of them. "+
 			"Nothing was sent to the provider. Run this session without the budget knobs, or send only supported requests.")
-}
-
-// NewLaunchAllowance keeps the static maximum and the metered hold mutually
-// exclusive. The latter is an admission limit, not a provider-side price cap.
-func NewLaunchAllowance(b *util.TicketBudget) *TicketAllowance {
-	if !b.Metered() {
-		return NewTicketAllowance(b.Remaining, b.MaxAttempt)
-	}
-	return &TicketAllowance{remaining: b.Remaining, hold: b.Reserve}
-}
-
-type Lease struct {
-	pool *TicketAllowance
-	hold int64
-	once sync.Once
-}
-
-// Acquire returns a lease only for a refundable hold. A static reservation
-// is final, even if the attempt never returns a response.
-func (a *TicketAllowance) Acquire() (*Lease, bool) {
-	if a.hold == 0 {
-		return nil, a.reserve()
-	}
-	a.mu.Lock()
-	defer a.mu.Unlock()
-	if a.remaining <= 0 {
-		return nil, false
-	}
-	hold := min(a.remaining, a.hold)
-	a.remaining -= hold
-	return &Lease{pool: a, hold: hold}, true
-}
-
-func (l *Lease) settle(cost int64, known bool) {
-	l.once.Do(func() {
-		if !known || cost < 0 {
-			return
-		}
-		a := l.pool
-		a.mu.Lock()
-		defer a.mu.Unlock()
-		// Outstanding holds plus the free balance never exceed the initial balance.
-		a.remaining = max(0, a.remaining+l.hold-cost)
-	})
-}
-
-func (a *TicketAllowance) Deny(w http.ResponseWriter) {
-	(&request{w: w}).errorBody(http.StatusPaymentRequired, budgetDeniedBody(a))
 }

@@ -1,7 +1,6 @@
 package shim
 
 import (
-	"context"
 	"crypto/sha256"
 	"fmt"
 	"net"
@@ -64,15 +63,11 @@ func PaidForwarder(base, key string, via *url.URL, stall time.Duration, budget *
 		TLSClientConfig:       netroute.ExtraCAs(),
 		DisableCompression:    true,
 	}
-	type leaseKey struct{}
 	proxy := &httputil.ReverseProxy{
 		Rewrite: func(r *httputil.ProxyRequest) {
 			r.Out.URL.Scheme, r.Out.URL.Host, r.Out.Host = target.Scheme, target.Host, target.Host
 			r.Out.URL.RawQuery = r.In.URL.RawQuery
 			r.Out.GetBody = nil
-			if budget.hold > 0 {
-				r.Out.Header.Set("Accept-Encoding", "identity")
-			}
 			for k := range r.Out.Header {
 				if strings.HasPrefix(strings.ToLower(k), internalPrefix) {
 					r.Out.Header.Del(k)
@@ -83,9 +78,6 @@ func PaidForwarder(base, key string, via *url.URL, stall time.Duration, budget *
 		FlushInterval: -1,
 		ModifyResponse: func(resp *http.Response) error {
 			guardRedirect(resp.StatusCode, resp.Header)
-			if l, ok := resp.Request.Context().Value(leaseKey{}).(*Lease); ok {
-				TapUsage(resp, l, nil)
-			}
 			return nil
 		},
 		ErrorHandler: func(w http.ResponseWriter, _ *http.Request, _ error) {
@@ -108,13 +100,9 @@ func PaidForwarder(base, key string, via *url.URL, stall time.Duration, budget *
 			rq.errorBody(http.StatusPaymentRequired, guardPathRefusedBody(r.Method, path))
 			return
 		}
-		lease, ok := budget.Acquire()
-		if !ok {
-			budget.Deny(w)
+		if !budget.reserve() {
+			rq.errorBody(http.StatusPaymentRequired, budgetDeniedBody(budget))
 			return
-		}
-		if lease != nil {
-			r = r.WithContext(context.WithValue(r.Context(), leaseKey{}, lease))
 		}
 		proxy.ServeHTTP(w, r)
 	}), nil

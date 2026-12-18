@@ -22,8 +22,7 @@ CLIENT = r'''import concurrent.futures, http.client, json, os, subprocess, sys, 
 if "--help" in sys.argv:
     sys.exit(0)
 base = os.environ["ANTHROPIC_BASE_URL"]
-keys = ["CCMORPH_REMAINING_BUDGET_MICRO_USD", "CCMORPH_MAX_ATTEMPT_MICRO_USD",
-        "CCMORPH_METERED_BUDGET_MICRO_USD", "CCMORPH_METERED_RESERVE_MICRO_USD"]
+keys = ["CCMORPH_REMAINING_BUDGET_MICRO_USD", "CCMORPH_MAX_ATTEMPT_MICRO_USD"]
 assert not set(keys) & os.environ.keys()
 assert not any(k+"=" in subprocess.check_output(["/bin/sh", "-c", "env"], text=True) for k in keys)
 assert os.environ["ANTHROPIC_API_KEY"] not in sys.argv
@@ -386,15 +385,3 @@ def test_ticket_budget_isolated_from_shared_listener(tmp_path, gateway):
     assert [s for s, _ in a["results"]] == [200, 200]
     assert [s for s, _ in b["results"]] == [402, 402]
     assert len(hits) == 2
-
-
-@pytest.mark.parametrize("mode", ["json", "stream"])
-def test_metered_private_gateway(tmp_path, gateway, mode):
-    server, hits = gateway
-    box = setup_box(tmp_path, server, mode)
-    keys = ["CCMORPH_METERED_BUDGET_MICRO_USD", "CCMORPH_METERED_RESERVE_MICRO_USD"]
-    box.env.update({keys[0]: "317000", keys[1]: "1"})
-    result = run(box, None)
-    assert result["base"].startswith("http://127.0.0.1:")
-    assert [r[0] for r in result["results"]] == [200, 402]
-    assert len(hits) == 1

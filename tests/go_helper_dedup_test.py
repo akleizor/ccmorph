@@ -1122,7 +1122,7 @@ TRANSCRIPT_MODEL_OTHER_RULES = {
     "shim/usagerow.go": "it attributes each line's usage to the model that line names; "
                         "every line answers for itself, not the session's one model",
     "quota/export.go": "it writes a ccusage export record; it reads no transcript",
-    "shim/usagetap.go": "it parses an HTTP SSE/JSON response body, not a transcript",
+    "agentproxy/budget.go": "it parses an Anthropic HTTP SSE/JSON response body, not a transcript",
 }
 
 
