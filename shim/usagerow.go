@@ -13,6 +13,7 @@ import (
 	"os/signal"
 	"path/filepath"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -337,6 +338,14 @@ func writeUsageRow(profile, pricing, responseID, model, timestamp, session, turn
 	s := newSidecar(profile, "transcript")
 	if util.ValidTaskTag(session) {
 		s.tags.session = &session
+	}
+	if task := strings.TrimSpace(os.Getenv("CCMORPH_TASK")); util.ValidTaskTag(task) {
+		s.tags.task = &task
+	}
+	if a := strings.TrimSpace(os.Getenv("CCMORPH_ATTEMPT")); util.ValidAttemptTag(a) {
+		if n, _ := strconv.Atoi(a); n > 0 && n < 1000 {
+			s.tags.attempt = n
+		}
 	}
 	// A session whose traffic a ccmorph adapter already relays (a Remote Control
 	// session, or a launch nested inside one) writes its own row for the same
