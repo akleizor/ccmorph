@@ -62,14 +62,21 @@ func (l *launcher) describeProfiles(active string, types []string, accept func(m
 		case "sub":
 			d.detail = f["email"]
 		case "provider":
-			// No saved model yet: the sign-in is the browser login `add`
-			// performed, and that is the detail worth showing.
+			// Name the bridge binary generically via BridgeDriver so any provider
+			// with multiple bridge options (or any future CLI driver) reads clearly
+			// in `list` and every profile picker.
+			driver := util.BridgeDriverFor(f["provider"])
 			d.detail = l.accountModel(n)
 			if d.detail == "" {
-				d.detail = "Browser login"
+				if driver.UsesAuthDir {
+					d.detail = "Browser login"
+				} else {
+					d.detail = "CLI login"
+				}
 			} else {
 				d.detail += ", " + l.modelOrigin(n) // #862
 			}
+			d.detail += " · via " + driver.Binary
 		case "apikey":
 			// Shown through the one masking rule (GH-1038): a password in
 			// the URL never rides the detail every surface prints, and a

@@ -54,6 +54,9 @@ func (l *launcher) inspect(args []string) int {
 		// the trim is inspect's own older style, kept.
 		grid(10, "endpoint", strings.TrimPrefix(shownEndpoint(base), "https://"))
 	}
+	if typ == "provider" {
+		grid(10, "bridge", util.BridgeDriverFor(f["provider"]).Binary)
+	}
 
 	// The conf's own model= line, already read above, is the row's value. The
 	// store is asked only when the conf is silent, because its get reads a

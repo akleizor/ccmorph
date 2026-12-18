@@ -139,20 +139,39 @@ func TestAgyGetJSONEmitsTiersRouteWithoutSettingsFallback(t *testing.T) {
 	}
 	var doc struct {
 		Type       string            `json:"type"`
+		Provider   string            `json:"provider"`
+		Bridge     string            `json:"bridge"`
 		Tiers      map[string]string `json:"tiers"`
 		TiersRoute map[string]string `json:"tiers_route"`
 	}
 	if err := json.Unmarshal([]byte(out), &doc); err != nil {
 		t.Fatalf("unmarshal get --json: %v\n%s", err, out)
 	}
-	if doc.Type != "provider" {
-		t.Fatalf("type = %q, want provider", doc.Type)
+	if doc.Type != "provider" || doc.Provider != "agy" || doc.Bridge != "agy" {
+		t.Fatalf("got type=%q provider=%q bridge=%q, want provider/agy/agy", doc.Type, doc.Provider, doc.Bridge)
 	}
 	if doc.TiersRoute["opus"] != "claude-alpha-high" {
 		t.Fatalf("tiers_route.opus = %q, want claude-alpha-high", doc.TiersRoute["opus"])
 	}
 	if _, leaked := doc.TiersRoute["haiku"]; leaked {
 		t.Fatalf("tiers_route must not include settings.json fallback, got %v", doc.TiersRoute)
+	}
+
+	// Verify inspect and get --json report the bridge generically for cliproxyapi too.
+	if err := os.WriteFile(filepath.Join(dir, "antig.conf"), []byte("type=provider\nprovider=antigravity\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	out2, rc := captureStdout(t, func() int { return l.getSet("get", []string{"antig", "--json"}) })
+	if rc != 0 || !strings.Contains(out2, `"provider":"antigravity"`) || !strings.Contains(out2, `"bridge":"cliproxyapi"`) {
+		t.Fatalf("get antig --json rc=%d out=%q", rc, out2)
+	}
+	inspAgy, rc := captureStdout(t, func() int { return l.inspect([]string{"agy"}) })
+	if rc != 0 || !strings.Contains(inspAgy, "bridge     agy") {
+		t.Fatalf("inspect agy rc=%d out=%q", rc, inspAgy)
+	}
+	inspAntig, rc := captureStdout(t, func() int { return l.inspect([]string{"antig"}) })
+	if rc != 0 || !strings.Contains(inspAntig, "bridge     cliproxyapi") {
+		t.Fatalf("inspect antig rc=%d out=%q", rc, inspAntig)
 	}
 }
 
