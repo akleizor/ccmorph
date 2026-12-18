@@ -301,6 +301,15 @@ func (l *launcher) contextEnv(name string, penv []string, explicit, defaultModel
 	if len(advisories) > 0 {
 		launchEnv = append(launchEnv, [2]string{"CCMORPH_ADVISE", util.Advise("ccmorph: " + strings.Join(advisories, "; "))})
 	}
+	if task := strings.TrimSpace(os.Getenv("CCMORPH_TASK")); util.ValidTaskTag(task) {
+		launchEnv = append(launchEnv, [2]string{"_CCMORPH_USAGE_TASK", task})
+	}
+	if attempt := strings.TrimSpace(os.Getenv("CCMORPH_ATTEMPT")); util.ValidAttemptTag(attempt) {
+		launchEnv = append(launchEnv, [2]string{"_CCMORPH_USAGE_ATTEMPT", attempt})
+	}
+	if parent := strings.TrimSpace(os.Getenv("CLAUDE_CODE_SESSION_ID")); util.ValidTaskTag(parent) {
+		launchEnv = append(launchEnv, [2]string{"_CCMORPH_USAGE_PARENT", parent})
+	}
 	for _, kv := range launchEnv {
 		if !slices.Contains(l.launchEnv, kv[0]) {
 			l.err("undeclared launch key " + kv[0])

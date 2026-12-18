@@ -1917,12 +1917,30 @@ func TestTranscriptRecordHoldsTheCursorWhileTheStoreIsBusy(t *testing.T) {
 
 func TestTranscriptRecordCarriesTaskAndAttemptTagsFromEnv(t *testing.T) {
 	base := stateHome(t)
-	t.Setenv("CCMORPH_TASK", "stark-1849")
-	t.Setenv("CCMORPH_ATTEMPT", "3")
+	t.Setenv("CCMORPH_TASK", "")
+	t.Setenv("CCMORPH_ATTEMPT", "")
+	t.Setenv("_CCMORPH_USAGE_TASK", "stark-1849")
+	t.Setenv("_CCMORPH_USAGE_ATTEMPT", "3")
+	t.Setenv("_CCMORPH_USAGE_PARENT", "parent-sess-1")
 	when := time.Now().UTC().Format(time.RFC3339)
-	path := writeTranscript(t, transcriptLine("u1", "msg_task_tag", "claude-opus-5-5", when, `{"input_tokens":10,"output_tokens":20}`))
+	path := writeTranscript(t, blockLine("u1", "msg_task_tag", "req_1", "thinking", `{"input_tokens":10,"output_tokens":5}`, when))
 	if got := RecordTranscript("agy", "anthropic", path); got != 1 {
 		t.Fatalf("wrote %d rows, want 1", got)
+	}
+	// A later hook pass on the same response without task env (e.g. resumed session) must preserve established attribution.
+	t.Setenv("_CCMORPH_USAGE_TASK", "")
+	t.Setenv("_CCMORPH_USAGE_ATTEMPT", "")
+	t.Setenv("_CCMORPH_USAGE_PARENT", "")
+	f, err := os.OpenFile(path, os.O_APPEND|os.O_WRONLY, 0o600)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.WriteString(blockLine("u2", "msg_task_tag", "req_1", "text", `{"input_tokens":10,"output_tokens":20}`, when)); err != nil {
+		t.Fatal(err)
+	}
+	f.Close()
+	if got := RecordTranscript("agy", "anthropic", path); got != 1 {
+		t.Fatalf("second pass wrote %d rows, want 1", got)
 	}
 	got := rows(t, base)
 	if len(got) != 1 {
@@ -1934,6 +1952,9 @@ func TestTranscriptRecordCarriesTaskAndAttemptTagsFromEnv(t *testing.T) {
 	}
 	if doc["task"] != "stark-1849" {
 		t.Fatalf("row task = %v, want stark-1849", doc["task"])
+	}
+	if doc["parent"] != "parent-sess-1" {
+		t.Fatalf("row parent = %v, want parent-sess-1", doc["parent"])
 	}
 	if doc["attempt"] != float64(3) {
 		t.Fatalf("row attempt = %v, want 3", doc["attempt"])
