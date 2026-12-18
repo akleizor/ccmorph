@@ -464,7 +464,34 @@ var (
 	acpMaxPromptBytes    = 160 * 1024
 	acpBootTimeout       = 60 * time.Second
 	acpTruncatedMarkerRe = regexp.MustCompile(`<truncated\s+\d+\s+bytes>`)
+
+	// acpStartHook, when set by a test, observes each ACP child's process
+	// group id as soon as the adapter starts it, before the child can record
+	// anything itself.
+	acpStartHookMu sync.Mutex
+	acpStartHook   func(pgid int)
 )
+
+func observeACPStart(fn func(pgid int)) func() {
+	acpStartHookMu.Lock()
+	old := acpStartHook
+	acpStartHook = fn
+	acpStartHookMu.Unlock()
+	return func() {
+		acpStartHookMu.Lock()
+		acpStartHook = old
+		acpStartHookMu.Unlock()
+	}
+}
+
+func notifyACPStart(pgid int) {
+	acpStartHookMu.Lock()
+	fn := acpStartHook
+	acpStartHookMu.Unlock()
+	if fn != nil {
+		fn(pgid)
+	}
+}
 
 // acpTurnInput carries both the full stateless fallback payload and the
 // prefix-matching metadata needed to continue, fork, or resume an ACP session.
@@ -777,6 +804,7 @@ func startACPClient(ctx context.Context, agy, workDir string) (*acpClient, error
 		waitDone:     make(chan struct{}),
 		readDone:     make(chan struct{}),
 	}
+	notifyACPStart(c.pgid)
 	go func() {
 		_ = cmd.Wait()
 		close(c.waitDone)

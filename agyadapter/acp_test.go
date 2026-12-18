@@ -13,6 +13,8 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"os/exec"
+	"os/signal"
 	"path/filepath"
 	"reflect"
 	"strconv"
@@ -461,17 +463,23 @@ func TestPrewarmReusesWarmProcessOnFirstTurn(t *testing.T) {
 	}
 }
 
-func TestPrewarmMidFlightAttachesAndHandlesCancellation(t *testing.T) {
-	dir := t.TempDir()
-	entered := filepath.Join(dir, "entered")
-	gate := filepath.Join(dir, "gate")
-	startsPath := filepath.Join(dir, "starts.log")
-	t.Setenv("PREWARM_ENTERED", entered)
-	t.Setenv("PREWARM_GATE", gate)
-	t.Setenv("PREWARM_STARTS", startsPath)
-
-	script := `printf '%s\n' "$$" >> "$PREWARM_STARTS"
-while IFS= read -r line; do
+// prewarmMidFlightScriptTemplate waits for PREWARM_GATE to answer session/new,
+// but exits when stdin closes (the test process ended) or after the scripted
+// number of bounded gate polls, so a killed test cannot leave it spinning
+// forever. The poll count is compiled into the script instead of read from the
+// environment so no caller env can shorten it.
+const prewarmMidFlightScriptTemplate = `printf '%s\n' "$$" >> "$PREWARM_STARTS"
+exec 3<&0
+queue="$PREWARM_ENTERED.queue"
+closed="$PREWARM_ENTERED.closed"
+: > "$queue"
+while :; do
+  if [ -s "$queue" ]; then
+    line=$(sed -n '1p' "$queue")
+    sed '1d' "$queue" > "$queue.next" && mv "$queue.next" "$queue"
+  else
+    IFS= read -r line || break
+  fi
   id=$(printf '%s\n' "$line" | sed -n 's/.*"id":\([0-9][0-9]*\).*/\1/p')
   case "$line" in
     *'"method":"initialize"'*)
@@ -479,7 +487,20 @@ while IFS= read -r line; do
       ;;
     *'"method":"session/new"'*)
       : > "$PREWARM_ENTERED"
-      while [ ! -f "$PREWARM_GATE" ]; do sleep 0.02; done
+      rm -f "$closed"
+      ( while IFS= read -r queued <&3; do printf '%s\n' "$queued" >> "$queue"; done; : > "$closed" ) &
+      watcher=$!
+      i=0
+      tries=__PREWARM_GATE_TRIES__
+      while [ ! -f "$PREWARM_GATE" ] && [ ! -f "$closed" ] && [ "$i" -lt "$tries" ]; do
+        i=$((i + 1))
+        sleep 0.1
+      done
+      kill "$watcher" 2>/dev/null
+      wait "$watcher" 2>/dev/null
+      if [ -f "$closed" ] || [ ! -f "$PREWARM_GATE" ]; then
+        exit 0
+      fi
       printf '{"jsonrpc":"2.0","id":%s,"result":{"sessionId":"sid-warm"}}\n' "$id"
       ;;
     *'"method":"session/set_model"'*|*'"method":"session/set_config_option"'*)
@@ -491,7 +512,370 @@ while IFS= read -r line; do
       ;;
   esac
 done`
-	s := &Server{Agy: fakeAgy(t, script), WorkDir: t.TempDir()}
+
+func prewarmMidFlightScript(tries int) string {
+	return strings.Replace(prewarmMidFlightScriptTemplate, "__PREWARM_GATE_TRIES__", strconv.Itoa(tries), 1)
+}
+
+// startedAgyLogGroups returns the process group ids recorded in startsPath.
+func startedAgyLogGroups(startsPath string) []int {
+	raw, err := os.ReadFile(startsPath)
+	if err != nil {
+		return nil
+	}
+	var groups []int
+	for _, field := range strings.Fields(string(raw)) {
+		pid, err := strconv.Atoi(field)
+		if err == nil && pid > 0 {
+			groups = append(groups, pid)
+		}
+	}
+	return groups
+}
+
+// aliveAgyGroups returns the fake agy process groups still alive, known from
+// the adapter's start hook and the starts.log pid, without reading the process
+// table.
+func aliveAgyGroups(startsPath string, tracked int) []int {
+	candidates := append(startedAgyLogGroups(startsPath), tracked)
+	seen := map[int]bool{}
+	own := syscall.Getpgrp()
+	for _, pgid := range candidates {
+		if pgid <= 0 || pgid == own {
+			continue
+		}
+		if err := syscall.Kill(-pgid, 0); err == nil || errors.Is(err, syscall.EPERM) {
+			seen[pgid] = true
+		}
+	}
+	groups := make([]int, 0, len(seen))
+	for pgid := range seen {
+		groups = append(groups, pgid)
+	}
+	return groups
+}
+
+func killProcessGroupAndWait(pgid int) {
+	if pgid <= 0 || pgid == syscall.Getpgrp() {
+		return
+	}
+	_ = syscall.Kill(-pgid, syscall.SIGKILL)
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		if err := syscall.Kill(-pgid, 0); errors.Is(err, syscall.ESRCH) {
+			return
+		}
+		if !time.Now().Before(deadline) {
+			return
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+}
+
+// killStartedAgyGroup SIGKILLs and waits every fake agy process group known
+// from the adapter start hook or startsPath, so a failed or interrupted test
+// cannot leave one behind.
+func killStartedAgyGroup(startsPath string, tracked int) {
+	for _, pgid := range aliveAgyGroups(startsPath, tracked) {
+		killProcessGroupAndWait(pgid)
+	}
+}
+
+// reapStartedAgyOnInterrupt waits briefly for the adapter's start hook to
+// deliver the process group id if the interrupt beat the child's own writes,
+// then kills and waits it.
+func reapStartedAgyOnInterrupt(startsPath string, tracked *atomic.Int64) {
+	deadline := time.Now().Add(2 * time.Second)
+	for {
+		groups := aliveAgyGroups(startsPath, int(tracked.Load()))
+		if len(groups) > 0 {
+			for _, pgid := range groups {
+				killProcessGroupAndWait(pgid)
+			}
+			for _, pgid := range aliveAgyGroups(startsPath, int(tracked.Load())) {
+				killProcessGroupAndWait(pgid)
+			}
+			return
+		}
+		if !time.Now().Before(deadline) {
+			return
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+}
+
+// cleanupStartedAgyOnInterrupt kills and waits the fake agy process group if
+// the test binary is interrupted (SIGINT/SIGTERM/SIGHUP), since t.Cleanup does
+// not run on those signals.
+func cleanupStartedAgyOnInterrupt(t *testing.T, startsPath string, tracked *atomic.Int64) {
+	t.Helper()
+	sigs := make(chan os.Signal, 1)
+	signal.Notify(sigs, syscall.SIGINT, syscall.SIGTERM, syscall.SIGHUP)
+	done := make(chan struct{})
+	t.Cleanup(func() {
+		signal.Stop(sigs)
+		close(done)
+	})
+	go func() {
+		select {
+		case sig := <-sigs:
+			reapStartedAgyOnInterrupt(startsPath, tracked)
+			os.Exit(128 + int(sig.(syscall.Signal)))
+		case <-done:
+		}
+	}()
+}
+
+// TestPrewarmMidFlightFakeAgyExitsOnClosedStdinOrBoundedGate pins the two
+// self-termination paths of the fake agy used by the prewarm cancellation test:
+// stdin closing while gated and reaching the bounded gate wait.
+func TestPrewarmMidFlightFakeAgyExitsOnClosedStdinOrBoundedGate(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		closeStdin bool
+		tries      int
+	}{
+		{name: "stdin-closes", closeStdin: true, tries: 100},
+		{name: "gate-wait-bounded", closeStdin: false, tries: 2},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			entered := filepath.Join(dir, "entered")
+			gate := filepath.Join(dir, "gate")
+			startsPath := filepath.Join(dir, "starts.log")
+			t.Setenv("PREWARM_ENTERED", entered)
+			t.Setenv("PREWARM_GATE", gate)
+			t.Setenv("PREWARM_STARTS", startsPath)
+			cmd := exec.Command(fakeAgy(t, prewarmMidFlightScript(tc.tries)), "acp", "--stdio")
+			cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+			cmd.Stdout = new(bytes.Buffer)
+			stdin, err := cmd.StdinPipe()
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := cmd.Start(); err != nil {
+				t.Fatal(err)
+			}
+			waitDone := make(chan error, 1)
+			go func() { waitDone <- cmd.Wait() }()
+			exited := false
+			t.Cleanup(func() {
+				if exited {
+					return
+				}
+				_ = stdin.Close()
+				_ = syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL)
+				<-waitDone
+			})
+			if _, err := fmt.Fprintln(stdin, `{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}`); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := fmt.Fprintln(stdin, `{"jsonrpc":"2.0","id":2,"method":"session/new","params":{}}`); err != nil {
+				t.Fatal(err)
+			}
+			waitForFile(t, entered)
+			if tc.closeStdin {
+				if err := stdin.Close(); err != nil {
+					t.Fatal(err)
+				}
+			}
+			select {
+			case err := <-waitDone:
+				exited = true
+				if err != nil {
+					t.Fatalf("fake agy exited with %v, want 0", err)
+				}
+			case <-time.After(5 * time.Second):
+				t.Fatal("fake agy did not exit after its stdin closed or its bounded gate wait")
+			}
+		})
+	}
+}
+
+// TestKilledPrewarmMidFlightLeavesNoAgyChild re-runs the prewarm cancellation
+// test in a child test binary, kills or interrupts that binary while its fake
+// agy is gated, and requires the fake agy process group to be gone.
+func TestKilledPrewarmMidFlightLeavesNoAgyChild(t *testing.T) {
+	for _, tc := range []struct {
+		name          string
+		sig           syscall.Signal
+		clearStarts   string
+		beforeEntered bool
+		atSpawn       bool
+	}{
+		{name: "sigkill", sig: syscall.SIGKILL},
+		{name: "sigterm", sig: syscall.SIGTERM},
+		{name: "sigterm-missing-log", sig: syscall.SIGTERM, clearStarts: "remove"},
+		{name: "sigterm-empty-log", sig: syscall.SIGTERM, clearStarts: "truncate"},
+		{name: "sigterm-before-entered", sig: syscall.SIGTERM, beforeEntered: true},
+		{name: "sigterm-at-spawn", sig: syscall.SIGTERM, atSpawn: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			scratch := t.TempDir()
+			cmd := exec.Command(os.Args[0], "-test.run=^TestPrewarmMidFlightAttachesAndHandlesCancellation$", "-test.count=1")
+			cmd.Env = append(os.Environ(), "TMPDIR="+scratch)
+			var output bytes.Buffer
+			cmd.Stdout = &output
+			cmd.Stderr = &output
+			if err := cmd.Start(); err != nil {
+				t.Fatal(err)
+			}
+			waitDone := make(chan error, 1)
+			go func() { waitDone <- cmd.Wait() }()
+			exited := false
+			var startsPath string
+			var agyPID int
+			t.Cleanup(func() {
+				if !exited {
+					_ = cmd.Process.Kill()
+					<-waitDone
+				}
+				if agyPID > 0 {
+					killProcessGroupAndWait(agyPID)
+				}
+				if startsPath != "" {
+					killStartedAgyGroup(startsPath, agyPID)
+				}
+			})
+			deadline := time.Now().Add(10 * time.Second)
+			var pid int
+			if tc.atSpawn || tc.beforeEntered {
+				marker := "starts.log"
+				if tc.atSpawn {
+					marker = "hookpid"
+				}
+				for pid == 0 {
+					var markPath string
+					_ = filepath.Walk(scratch, func(path string, info os.FileInfo, err error) error {
+						if err == nil && !info.IsDir() && info.Name() == marker && markPath == "" {
+							markPath = path
+						}
+						return nil
+					})
+					if markPath != "" {
+						if raw, err := os.ReadFile(markPath); err == nil {
+							fields := strings.Fields(string(raw))
+							if len(fields) > 0 {
+								if p, err := strconv.Atoi(fields[0]); err == nil && p > 0 {
+									pid = p
+									if marker == "starts.log" {
+										startsPath = markPath
+									}
+									break
+								}
+							}
+						}
+					}
+					select {
+					case err := <-waitDone:
+						exited = true
+						t.Fatalf("prewarm test exited before writing %s: %v\n%s", marker, err, output.String())
+					default:
+					}
+					if time.Now().After(deadline) {
+						t.Fatalf("prewarm test never wrote %s", marker)
+					}
+					time.Sleep(5 * time.Millisecond)
+				}
+				agyPID = pid
+			} else {
+				for startsPath == "" {
+					_ = filepath.Walk(scratch, func(path string, info os.FileInfo, err error) error {
+						if err == nil && !info.IsDir() && info.Name() == "entered" && startsPath == "" {
+							startsPath = filepath.Join(filepath.Dir(path), "starts.log")
+						}
+						return nil
+					})
+					if startsPath != "" {
+						break
+					}
+					select {
+					case err := <-waitDone:
+						exited = true
+						t.Fatalf("prewarm test exited before reaching session/new: %v\n%s", err, output.String())
+					default:
+					}
+					if time.Now().After(deadline) {
+						t.Fatal("prewarm test never reached session/new")
+					}
+					time.Sleep(10 * time.Millisecond)
+				}
+				raw, err := os.ReadFile(startsPath)
+				if err != nil {
+					t.Fatal(err)
+				}
+				pids := strings.Fields(string(raw))
+				if len(pids) == 0 {
+					t.Fatal("fake agy recorded no pid")
+				}
+				pid, err = strconv.Atoi(pids[0])
+				if err != nil || pid <= 0 {
+					t.Fatalf("bad fake agy pid %q: %v", pids[0], err)
+				}
+				agyPID = pid
+				if tc.clearStarts == "remove" {
+					if err := os.Remove(startsPath); err != nil {
+						t.Fatal(err)
+					}
+				} else if tc.clearStarts == "truncate" {
+					if err := os.Truncate(startsPath, 0); err != nil {
+						t.Fatal(err)
+					}
+				}
+			}
+			if err := cmd.Process.Signal(tc.sig); err != nil {
+				t.Fatal(err)
+			}
+			select {
+			case err := <-waitDone:
+				exited = true
+				if tc.sig == syscall.SIGTERM {
+					var ee *exec.ExitError
+					if !errors.As(err, &ee) || ee.ExitCode() != 143 {
+						t.Fatalf("interrupted test binary did not run cleanup and exit 143: %v", err)
+					}
+					if err := syscall.Kill(-pid, 0); !errors.Is(err, syscall.ESRCH) {
+						t.Fatalf("interrupt cleanup returned while fake agy process group %d was still alive (err=%v)", pid, err)
+					}
+				}
+			case <-time.After(5 * time.Second):
+				t.Fatalf("prewarm test binary did not exit after signal %d", int(tc.sig))
+			}
+			deadline = time.Now().Add(5 * time.Second)
+			for {
+				err := syscall.Kill(-pid, 0)
+				if errors.Is(err, syscall.ESRCH) {
+					break
+				}
+				if time.Now().After(deadline) {
+					t.Fatalf("fake agy process group %d still alive after signal %d to the test binary (err=%v)", pid, int(tc.sig), err)
+				}
+				time.Sleep(10 * time.Millisecond)
+			}
+		})
+	}
+}
+
+func TestPrewarmMidFlightAttachesAndHandlesCancellation(t *testing.T) {
+	dir := t.TempDir()
+	entered := filepath.Join(dir, "entered")
+	gate := filepath.Join(dir, "gate")
+	startsPath := filepath.Join(dir, "starts.log")
+	t.Setenv("PREWARM_ENTERED", entered)
+	t.Setenv("PREWARM_GATE", gate)
+	t.Setenv("PREWARM_STARTS", startsPath)
+
+	hookPath := filepath.Join(dir, "hookpid")
+	var tracked atomic.Int64
+	restoreHook := observeACPStart(func(pgid int) {
+		tracked.Store(int64(pgid))
+		_ = os.WriteFile(hookPath, []byte(strconv.Itoa(pgid)), 0o600)
+	})
+	t.Cleanup(restoreHook)
+	agy := fakeAgy(t, prewarmMidFlightScript(100))
+	cleanupStartedAgyOnInterrupt(t, startsPath, &tracked)
+	t.Cleanup(func() { killStartedAgyGroup(startsPath, int(tracked.Load())) })
+	s := &Server{Agy: agy, WorkDir: t.TempDir()}
 	t.Cleanup(s.Close)
 
 	prewarmDone := make(chan struct{})
