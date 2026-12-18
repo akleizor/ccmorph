@@ -59,9 +59,8 @@ type Options struct {
 	// Budget enforces per-profile monthly_budget_usd caps at inference entry.
 	// When nil and Profile, ConfDir, or Edge is set, Start builds one from
 	// ConfDir and quota.MonthSpendUSD.
-	Budget         *BudgetGate
-	Ticket         *shim.TicketAllowance
-	DisableRouting bool
+	Budget *BudgetGate
+	Ticket *shim.TicketAllowance
 }
 
 // Proxy is one session's agent proxy.
@@ -320,7 +319,7 @@ func (p *Proxy) forward(w http.ResponseWriter, r *http.Request, u *url.URL) {
 			d.billedProfile = billingProfile(d.edge.via, p.Profile)
 		}
 	} else if isInference(strings.TrimPrefix(u.Path, originPath(p.Origin))) {
-		if agent := r.Header.Get(AgentHeader); agent != "" && p.Ticket == nil && !p.DisableRouting {
+		if agent := r.Header.Get(AgentHeader); agent != "" && p.Ticket == nil {
 			pick, ok, err := resolveAgentPick(p.Dir, r.Header.Get(SessionHeader), agent, r.Method == http.MethodPost, func() ([]byte, error) { return d.read(r) })
 			if err != nil {
 				p.Logf("agent proxy: %s %s: %v", r.Method, u.Path, err)

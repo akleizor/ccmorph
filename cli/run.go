@@ -310,8 +310,8 @@ func (l *launcher) resolveLaunch(name string, interactive, native bool, argv []s
 	opensSession := !subcommand && !opensNoSession(args, table)
 
 	if l.ticket.Metered() {
-		if !opensSession || name == "" || os.Getenv("CCMORPH_EDGE_ROUTE_ENV") != "" {
-			l.err("a metered ticket needs a named session outside a Remote Control edge")
+		if !opensSession || name == "" || isProvider || router.Enabled() || os.Getenv("CCMORPH_EDGE_ROUTE_ENV") != "" {
+			l.err("a metered ticket needs a named gateway or native session without a shared provider bridge, agent router or Remote Control edge")
 			return nil, 1
 		}
 		for i := 0; i < len(args); {
@@ -319,27 +319,11 @@ func (l *launcher) resolveLaunch(name string, interactive, native bool, argv []s
 			if step.opt == "--" {
 				break
 			}
-			opt, val, hasEq := strings.Cut(args[i], "=")
+			opt, _, _ := strings.Cut(args[i], "=")
 			switch opt {
-			case "--bg", "--background":
-				l.err("a metered session cannot verify its route with " + opt + "; run in the foreground")
+			case "--settings", "--bg", "--background":
+				l.err("a metered session cannot verify its route with " + opt + "; run in the foreground with profile settings")
 				return nil, 1
-			case "--settings":
-				if !hasEq {
-					if i+1 >= len(args) {
-						l.err("a metered session cannot verify --settings without a value")
-						return nil, 1
-					}
-					val = args[i+1]
-				}
-				if err := validateMeteredSettings(val); err != nil {
-					l.err("a metered session refused --settings: " + err.Error())
-					return nil, 1
-				}
-				if !hasEq {
-					i += max(step.wide, 2)
-					continue
-				}
 			}
 			i += step.wide
 		}
@@ -1967,68 +1951,13 @@ func (l *launcher) nestedEdgeEnv(keys ...string) []string {
 // words its own launch would say; "" when the prerequisites are there. hop asks
 // before it ends the session it runs in (#286).
 func (l *launcher) providerStartRefusal(name string) string {
-	if l.ticket != nil && !l.ticket.Metered() {
+	if l.ticket != nil {
 		// The bridge is shared by every session of the profile and is not
 		// guarded by this launch's knobs; joining it would silently drop the
 		// opt-in, so a guarded launch refuses instead (#1285).
 		return "a guarded launch (CCMORPH_REMAINING_BUDGET_MICRO_USD) cannot run on a shared provider bridge: the bridge is not guarded; start this session without the budget knobs"
 	}
 	return bridgeRefusal(l.dir, name)
-}
-
-func validateMeteredSettings(raw string) error {
-	trimmed := strings.TrimSpace(raw)
-	if trimmed == "" {
-		return errors.New("empty settings value")
-	}
-	var data []byte
-	if strings.HasPrefix(trimmed, "{") {
-		data = []byte(trimmed)
-	} else {
-		var err error
-		data, err = os.ReadFile(raw)
-		if err != nil {
-			return fmt.Errorf("cannot read %s: %w", raw, err)
-		}
-	}
-	var doc map[string]any
-	if err := json.Unmarshal(data, &doc); err != nil || doc == nil {
-		return errors.New("settings must be a valid JSON object")
-	}
-	for _, key := range []string{"apiKeyHelper", "awsAuthRefresh", "awsCredentialExport"} {
-		if _, exists := doc[key]; exists {
-			return fmt.Errorf("settings key %q is not allowed on a metered session", key)
-		}
-	}
-	rawEnv, hasEnv := doc["env"]
-	if !hasEnv || rawEnv == nil {
-		return nil
-	}
-	envMap, ok := rawEnv.(map[string]any)
-	if !ok {
-		return errors.New("settings env must be a JSON object")
-	}
-	for k := range envMap {
-		if meteredSettingsForbidsEnv(k) {
-			return fmt.Errorf("settings env key %q cannot override a metered session route", k)
-		}
-	}
-	return nil
-}
-
-func meteredSettingsForbidsEnv(k string) bool {
-	upper := strings.ToUpper(k)
-	if strings.HasPrefix(upper, "CCMORPH_") || strings.HasPrefix(upper, "_CCMORPH_") {
-		return true
-	}
-	switch upper {
-	case "HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "NO_PROXY", "NODE_EXTRA_CA_CERTS":
-		return true
-	}
-	return slices.Contains(profile.BackendEnv, k) ||
-		slices.Contains(profile.BackendEnv, upper) ||
-		slices.Contains(profile.SessionProxyEnv, k) ||
-		slices.Contains(profile.TicketBudgetEnv, k)
 }
 
 func bridgeRefusal(dir, name string) string {
