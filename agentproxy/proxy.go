@@ -333,11 +333,21 @@ func (p *Proxy) forward(w http.ResponseWriter, r *http.Request, u *url.URL) {
 	p.rp.ServeHTTP(w, r.WithContext(ctx))
 }
 
+// mappedFromHeader tells a loopback shim that the edge proxy already applied
+// the profile's single-hop model_map from this key, so chained or swapped maps
+// are never applied a second time. Shim strips all x-ccmorph-* headers before
+// forwarding upstream, and applyDecision only emits it toward loopback targets.
+const mappedFromHeader = "X-CCMorph-Mapped-From"
+
 func applyDecision(out *http.Request, d *decision) {
 	out.URL = d.url
 	out.Host = d.url.Host
+	out.Header.Del(mappedFromHeader)
 	if d.target != nil {
 		d.target.setAuth(out.Header)
+		if d.edge != nil && !d.edge.account && d.edge.served.mappedFrom != "" && netroute.Loopback(d.target.Base) {
+			out.Header.Set(mappedFromHeader, d.edge.served.mappedFrom)
+		}
 	}
 	if d.body != nil {
 		out.Body = io.NopCloser(bytes.NewReader(d.body))

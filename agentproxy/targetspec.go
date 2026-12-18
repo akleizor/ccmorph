@@ -30,20 +30,28 @@ func (t Target) Spec() TargetSpec {
 	return TargetSpec{FirstParty: t.FirstParty(), Tiers: t.Tiers, DefaultModel: t.DefaultModel}
 }
 
-// exactOverride is model_map's answer for a model as pinned, falling back to
-// the normalized tier word. model_map is a separate exact-ID override keyed as
-// its author wrote it (uppercase keys are valid), so the model as pinned is
-// asked first; only a miss on a tier word spelling (OPUS, opus[1m]) retries
-// the lowercased word. A literal ID keeps its case and is never rewritten
-// (GH-1540 review).
+// exactOverrideKey is model_map's matched key and answer for a model as pinned,
+// falling back to the normalized tier word. model_map is a separate exact-ID
+// override keyed as its author wrote it (uppercase keys are valid), so the
+// model as pinned is asked first; only a miss on a tier word spelling (OPUS,
+// opus[1m]) retries the lowercased word. A literal ID keeps its case and is
+// never rewritten (GH-1540 review).
+func (s TargetSpec) exactOverrideKey(model string) (key, target string) {
+	trimmed := modelid.TrimWindowMarker(model)
+	if m := mappedModel(trimmed, s.ModelMap); m != "" {
+		return trimmed, m
+	}
+	if k := tierKey(model); k != model {
+		if m := mappedModel(k, s.ModelMap); m != "" {
+			return k, m
+		}
+	}
+	return "", ""
+}
+
 func (s TargetSpec) exactOverride(model string) string {
-	if m := mappedModel(model, s.ModelMap); m != "" {
-		return m
-	}
-	if key := tierKey(model); key != model {
-		return mappedModel(key, s.ModelMap)
-	}
-	return ""
+	_, target := s.exactOverrideKey(model)
+	return target
 }
 
 // HasTier reports an explicitly configured alias, not an inferred family

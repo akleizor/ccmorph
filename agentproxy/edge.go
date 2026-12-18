@@ -685,8 +685,16 @@ func (e *Edge) resolveProducer(es *edgeState, target, via, pick string) (loopPin
 	if err != nil {
 		return p, true, err
 	}
+	if pick != "" {
+		if k, exact := spec.exactOverrideKey(pick); exact != "" && p.model == exact {
+			p.mappedFrom = k
+		}
+	}
 	if p.model == "" {
 		p.model = rule.served(es.reqModel)
+		if asked := modelid.TrimWindowMarker(es.reqModel); mappedModel(asked, rule.modelMap) != "" {
+			p.mappedFrom = asked
+		}
 		if p.model == "" && es.reqModel != "" {
 			if target == "account" {
 				return p, true, errors.New("the account has no model configured for the requested route tier")

@@ -3,6 +3,7 @@ package agentproxy
 import (
 	"encoding/json"
 	"net"
+	"net/http/httptest"
 	"net/url"
 	"os"
 	"path/filepath"
@@ -588,5 +589,64 @@ func TestHandoffEndpointCarriesModelMap(t *testing.T) {
 	ep, ok = handoffEndpoint(raw)
 	if !ok || ep.modelMap != nil {
 		t.Fatalf("absent model_map: ok=%v modelMap=%v", ok, ep.modelMap)
+	}
+}
+
+func TestEdgeMarksMappedFromOnLoopbackOnly(t *testing.T) {
+	run := func(upstream, body string, prePin bool) (outBody string, mappedHdr string) {
+		t.Helper()
+		up, err := url.Parse(upstream)
+		if err != nil {
+			t.Fatal(err)
+		}
+		e := NewEdge(&Edge{
+			Upstream: up,
+			Key:      "k",
+			Tiers:    map[string]string{"opus": "tier-opus"},
+			ModelMap: map[string]string{"a": "b", "b": "a"},
+		})
+		if prePin {
+			// Seed Turn 1's mapped loop pin to verify mid-loop Turn 2 preserves it.
+			e.pins.set(pinKey("s1", ""), loopPin{
+				producer:   producer{target: "route", model: "b", base: upstream, key: "k"},
+				mappedFrom: "a",
+			}, e.now())
+		}
+		origin, _ := url.Parse("https://api.anthropic.com/v1/messages")
+		req := httptest.NewRequest("POST", origin.String(), strings.NewReader(body))
+		req.Header.Set("x-claude-code-session-id", "s1")
+		req.Header.Set(mappedFromHeader, "spoofed")
+		d := &decision{}
+		if err := e.decide(req, origin, d); err != nil {
+			t.Fatalf("decide: %v", err)
+		}
+		out := req.Clone(req.Context())
+		applyDecision(out, d)
+		return string(d.body), out.Header.Get(mappedFromHeader)
+	}
+
+	// Loopback target (sidecar shim) gets the pre-map key so shim skips a second hop.
+	body, hdr := run("http://127.0.0.1:50000", `{"model":"a","messages":[{"role":"user","content":"hi"}]}`, false)
+	if !strings.Contains(body, `"model":"b"`) || hdr != "a" {
+		t.Fatalf("loopback mapped: body=%s hdr=%q", body, hdr)
+	}
+
+	// Mid-loop Turn 2 (tool_result) preserves mappedFrom from the pinned loopPin.
+	turn2 := `{"model":"a","messages":[{"role":"user","content":[{"type":"tool_result","tool_use_id":"t1","content":"ok"}]}]}`
+	body, hdr = run("http://127.0.0.1:50000", turn2, true)
+	if !strings.Contains(body, `"model":"b"`) || hdr != "a" {
+		t.Fatalf("mid-loop mapped: body=%s hdr=%q", body, hdr)
+	}
+
+	// Tier-only rewrite (no model_map hit) strips any spoofed header and emits none.
+	body, hdr = run("http://127.0.0.1:50000", `{"model":"claude-opus-4-6","messages":[{"role":"user","content":"hi"}]}`, false)
+	if !strings.Contains(body, `"model":"tier-opus"`) || hdr != "" {
+		t.Fatalf("tier rewrite: body=%s hdr=%q", body, hdr)
+	}
+
+	// Non-loopback external gateway never receives the internal header.
+	body, hdr = run("https://gateway.example", `{"model":"a","messages":[{"role":"user","content":"hi"}]}`, false)
+	if !strings.Contains(body, `"model":"b"`) || hdr != "" {
+		t.Fatalf("external target: body=%s hdr=%q", body, hdr)
 	}
 }
