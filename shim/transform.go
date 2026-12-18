@@ -259,14 +259,37 @@ func unwrapGatewayError(body []byte) []byte {
 // value carrying the phrase, say — is not mistaken for it.
 var geminiMissingSignature = regexp.MustCompile(`^(?:Google Vertex bad request: )?Function call is missing a thought_signature in functionCall parts\.`)
 
-// upstreamMessage is the error message of a JSON error body:
-// {"error":{"message":...}} (Vertex, the Gemini API) or
-// {"type":"error","error":{"message":...}} (Anthropic-shaped), else "".
-func upstreamMessage(body []byte) string {
-	d := parseDoc(body)
-	if d == nil {
+// directErrorMessage extracts error.message (or error.error.message) from a
+// JSON error object or a JSON array of error objects (Vertex's raw streaming
+// error shape).
+func directErrorMessage(body []byte) string {
+	if len(body) == 0 || !validJSON(body) {
 		return ""
 	}
+	i := skipWS(body, 0)
+	if i >= len(body) {
+		return ""
+	}
+	if body[i] == '[' {
+		es, _ := Array(body, i)
+		for _, e := range es {
+			if body[e.Start] == '{' {
+				if msg := objectErrorMessage(body, e.Start); msg != "" {
+					return msg
+				}
+			}
+		}
+		return ""
+	}
+	if body[i] == '{' {
+		return objectErrorMessage(body, i)
+	}
+	return ""
+}
+
+func objectErrorMessage(body []byte, start int) string {
+	ms, _ := Object(body, start)
+	d := &doc{b: body, ms: ms}
 	sp, ok := d.last("error")
 	if !ok || body[sp.Start] != '{' {
 		return ""
@@ -278,6 +301,38 @@ func upstreamMessage(body []byte) string {
 	if sp, ok := e.last("error"); ok && body[sp.Start] == '{' {
 		msg, _ := docAt(body, sp).str("message")
 		return msg
+	}
+	return ""
+}
+
+// upstreamMessage is the error message of a JSON error body:
+// {"error":{"message":...}} (Vertex, the Gemini API),
+// {"type":"error","error":{"message":...}} (Anthropic-shaped),
+// [{"error":{"message":...}}] (Vertex's array form), or a gateway wrapper
+// whose "detailMsg" string embeds one of those JSON bodies, else "".
+func upstreamMessage(body []byte) string {
+	if msg := directErrorMessage(body); msg != "" {
+		return msg
+	}
+	d := parseDoc(body)
+	if d == nil {
+		return ""
+	}
+	detail, ok := d.str("detailMsg")
+	if !ok || detail == "" {
+		return ""
+	}
+	raw := []byte(detail)
+	checked := 0
+	for i := 0; i < len(raw) && checked < 64; i++ {
+		if raw[i] != '{' && raw[i] != '[' {
+			continue
+		}
+		checked++
+		end := scanValue(raw, i)
+		if msg := directErrorMessage(raw[i:end]); msg != "" {
+			return msg
+		}
 	}
 	return ""
 }
@@ -294,22 +349,24 @@ func docAt(b []byte, sp Span) *doc {
 // Reading the upstream's words is deliberate here and only here: this is a
 // diagnostic, not a repair, so the structural rule above is untouched. The line
 // names the hop that can drop the signature: behind the translator, a
-// cliproxyapi older than akleizor/CLIProxyAPI v8.0.76-akleizor.4; on a direct
-// route, the gateway, since the shim relays the history unchanged.
+// cliproxyapi older than akleizor/CLIProxyAPI v8.0.76-akleizor.4 (or an
+// upstream gateway that omitted it); on a direct route, the gateway, since the
+// shim relays the history unchanged.
 func thoughtSignatureRefusal(body []byte, translator bool) []byte {
 	if !geminiMissingSignature.MatchString(upstreamMessage(body)) {
 		return body
 	}
 	if translator {
-		fmt.Fprintln(os.Stderr, "shim: upstream refused a tool call for a missing thought_signature; the translator did not send it back")
+		fmt.Fprintln(os.Stderr, "shim: upstream refused a tool call for a missing thought_signature; the translator or upstream gateway did not carry it")
 		return errorJSON("invalid_request_error",
 			"Gemini refused the tool call because its thought_signature was not sent back: the translator sends it back only from "+
-				"cliproxyapi 8.0.76-akleizor.4; if cliproxyapi -h shows an older version, run brew install akleizor/tap/cliproxyapi (macOS arm64)")
+				"cliproxyapi 8.0.76-akleizor.4; if cliproxyapi -h shows an older version, run brew install akleizor/tap/cliproxyapi (macOS arm64); "+
+				"otherwise the upstream gateway dropped it (try /clear to start a fresh turn)")
 	}
 	fmt.Fprintln(os.Stderr, "shim: upstream refused a tool call for a missing thought_signature; this route has no translator")
 	return errorJSON("invalid_request_error",
 		"Gemini refused the tool call because its thought_signature was not sent back: this route has no translator and "+
-			"the shim relays the history unchanged, so the gateway did not carry it")
+			"the shim relays the history unchanged, so the gateway did not carry it (try /clear to start a fresh turn)")
 }
 
 // errorJSON is json.dumps({"type":"error","error":{"type":t,"message":m}}) with
