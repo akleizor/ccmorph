@@ -7,6 +7,12 @@
 
 ## Unreleased
 
+## v0.6.41 — 2026-12-18
+
+### Fixed
+
+- `quirks`: validate base64 `image` blocks in both `messages[*].content[*]` and `tool_result.content[*]` inside `repairRequest`, replacing truncated or undecodable PNG/JPEG/GIF/WebP payloads (such as an image read mid-write) with a concise text placeholder and repairing mismatched `source.media_type` values in place while caching verdicts by SHA-256 and leaving valid matching images untouched (#1585).
+
 ## v0.6.40 — 2026-12-18
 
 ### Fixed
