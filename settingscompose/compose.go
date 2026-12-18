@@ -477,19 +477,28 @@ func UsageHookCommand(corePath, profile, pricing string) string {
 	return shQuote(corePath) + " " + usageHookMark + " --profile " + shQuote(profile) + " --pricing " + shQuote(pricing)
 }
 
-// isUsageCommand is true for that command and no other: its first word, once
-// unquoted, names the ccmorph-core binary.
-func isUsageCommand(command string) bool {
+// UsageCore is the ccmorph-core a command names, exactly as it is written
+// (quotes removed), or "" when the command is not ccmorph's usage hook. A
+// launch reads it to find the durable core a profile's existing hook already
+// names when its own build cannot name one.
+func UsageCore(command string) string {
 	m := usageCommandRE.FindStringSubmatch(command)
 	if m == nil {
-		return false
+		return ""
 	}
 	core := m[1]
 	if strings.HasPrefix(core, "'") {
 		core = strings.ReplaceAll(core[1:len(core)-1], `'\''`, "'")
 	}
-	return filepath.Base(core) == "ccmorph-core"
+	if filepath.Base(core) != "ccmorph-core" {
+		return ""
+	}
+	return core
 }
+
+// isUsageCommand is true for that command and no other: its first word, once
+// unquoted, names the ccmorph-core binary.
+func isUsageCommand(command string) bool { return UsageCore(command) != "" }
 
 // usageHookCommandOf is an entry's usage-writer command, or "" when the entry
 // carries none: the one reading of "this entry is ccmorph's usage hook".

@@ -90,6 +90,77 @@ func TestPluginDirsNeverInheritsTheRouterPlugin(t *testing.T) {
 	}
 }
 
+// Under Homebrew a session's plugin path came from the versioned Cellar keg
+// the launch ran from. A session that outlives the upgrade keeps that path in
+// its own environment, so once the keg is cleaned its plugin hooks run a
+// missing file. The inline plugin registration must name brew's stable
+// opt/ccmorph share instead, the link every upgrade re-points; a Cellar-shaped
+// path with no plugin behind the link keeps its own share.
+func TestPluginDirsUnderACellarPathNameTheStableOptShare(t *testing.T) {
+	tmp, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	cellar := filepath.Join(tmp, "brew", "Cellar", "ccmorph", "0.6.14", "libexec")
+	plugin := filepath.Join(cellar, "share", "claude-plugin")
+	if err := os.MkdirAll(plugin, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	opt := filepath.Join(tmp, "brew", "opt", "ccmorph")
+	if err := os.MkdirAll(filepath.Dir(opt), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(filepath.Join(tmp, "brew", "Cellar", "ccmorph", "0.6.14"), opt); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("CCMORPH_STATE_DIR", t.TempDir())
+	t.Setenv("CLAUDE_CODE_PLUGIN_DIRS", "")
+	t.Setenv(router.WorkerEnv, "")
+	lib := filepath.Join(cellar, "lib")
+	want := filepath.Join(opt, "libexec", "share", "claude-plugin")
+	if got := pluginDirs(lib); got != want {
+		t.Fatalf("hook = %q, want the stable opt plugin %q", got, want)
+	}
+	// No plugin behind the link: a Cellar-shaped path is not a brew install,
+	// and the launch names the plugin that wrote it.
+	if err := os.Remove(opt); err != nil {
+		t.Fatal(err)
+	}
+	if got, want := pluginDirs(lib), plugin; got != want {
+		t.Fatalf("without the opt link, hook = %q, want %q", got, want)
+	}
+}
+
+// A parent session launched before an upgrade hands its child the versioned
+// Cellar spelling of ccmorph's own plugin. The child re-adds the stable opt
+// spelling, so the old one must be dropped rather than loaded as a second,
+// gone copy.
+func TestPluginDirsDropThePreUpgradeCellarSpellingOfItsOwnPlugin(t *testing.T) {
+	tmp, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	cellar := filepath.Join(tmp, "brew", "Cellar", "ccmorph", "0.6.14", "libexec")
+	plugin := filepath.Join(cellar, "share", "claude-plugin")
+	if err := os.MkdirAll(plugin, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	opt := filepath.Join(tmp, "brew", "opt", "ccmorph")
+	if err := os.MkdirAll(filepath.Dir(opt), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(filepath.Join(tmp, "brew", "Cellar", "ccmorph", "0.6.14"), opt); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("CCMORPH_STATE_DIR", t.TempDir())
+	t.Setenv(router.WorkerEnv, "")
+	t.Setenv("CLAUDE_CODE_PLUGIN_DIRS", "/opt/other/plugin:"+plugin)
+	want := "/opt/other/plugin:" + filepath.Join(opt, "libexec", "share", "claude-plugin")
+	if got := pluginDirs(filepath.Join(cellar, "lib")); got != want {
+		t.Fatalf("hook = %q, want the inherited Cellar copy dropped and the opt copy added: %q", got, want)
+	}
+}
+
 func TestStableCoreResolvesHomebrewOptSymlinkWithoutHomebrewPrefix(t *testing.T) {
 	root, err := filepath.EvalSymlinks(t.TempDir())
 	if err != nil {
