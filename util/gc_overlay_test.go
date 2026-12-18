@@ -171,3 +171,35 @@ func TestGCKeepsALiveAgyBridgeScratchDir(t *testing.T) {
 		}
 	}
 }
+
+func TestGCStaleKeepsCandidatesWhenPsErrors(t *testing.T) {
+	orig := gcProcessScan
+	t.Cleanup(func() { gcProcessScan = orig })
+	root := t.TempDir()
+	tmp := filepath.Join(root, "tmp")
+	bridge := filepath.Join(tmp, "ccmorph-bridge-"+strconv.Itoa(os.Getuid())+"-live")
+	overlay := filepath.Join(root, "profiles", "p", "cache", "launch-settings.1")
+	if err := os.MkdirAll(bridge, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Dir(overlay), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(overlay, []byte("{}"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	ancient := time.Now().Add(-24 * time.Hour)
+	_ = os.Chtimes(bridge, ancient, ancient)
+	_ = os.Chtimes(overlay, ancient, ancient)
+
+	gcProcessScan = func(context.Context, []string, ...string) ([]byte, bool, error) {
+		return nil, false, os.ErrPermission
+	}
+	GCStale(filepath.Join(root, "state"), filepath.Join(root, "profiles"), tmp)
+	if _, err := os.Stat(bridge); err != nil {
+		t.Fatalf("bridge scratch dir must survive when ps fails: %v", err)
+	}
+	if _, err := os.Stat(overlay); err != nil {
+		t.Fatalf("launch-settings overlay must survive when ps fails: %v", err)
+	}
+}

@@ -90,17 +90,18 @@ preserves an explicit terminal argument. These are separate decisions from
 how a backend sends a request.
 
 1. **Client surface.** Desktop, Mobile and Remote Control can send a native
-   `claude-*` picker choice without knowing the backend catalogue. `agentproxy`
-   and `edge-proxy` intercept those choices on their respective routes and
-   apply the profile's exact `model_map` or tier routing. The app does not
-   need a backend-specific picker.
+   `claude-*` picker choice without knowing the backend catalogue. `edge-proxy`
+   intercepts those choices on Remote Control routes and applies the profile's
+   `model_map` or tier routing, while local `agentproxy` handles agent-tagged
+   subagent picks without carrying `model_map`. The app does not need a
+   backend-specific picker.
 2. **Pure core.** `profile`, `shim`, `router` and the `cli` launcher share
    profile and routing rules. `ccmorph run <profile> --model X` passes `X`
-   through to Claude Code. The launcher still populates the four
-   `ANTHROPIC_DEFAULT_*_MODEL` tier aliases for internal calls such as
-   subagents, compaction and side queries. Argument pass-through does not
-   disable an explicit profile map: preparation and the shim still resolve
-   the wire ID as described under **Explicit profile model map** below.
+   through to Claude Code, and the launcher exports whatever `env.*` tier
+   aliases (`ANTHROPIC_DEFAULT_*_MODEL`) the profile conf defines for internal
+   calls such as subagents, compaction and side queries. Argument pass-through
+   does not disable an explicit profile map: preparation and the shim still
+   resolve the wire ID as described under **Explicit profile model map** below.
 3. **Backend drivers.** A route uses direct Anthropic HTTP, an HTTP dialect
    translator in `adapter/`, or a managed local bridge. `util.BridgeDriver`
    selects `cliproxyapi` by default or the built-in `agy-serve` daemon.

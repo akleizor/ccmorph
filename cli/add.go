@@ -896,7 +896,7 @@ func addProviders() ([]string, bool) {
 	list, ok := providerList()
 	if ok {
 		for _, p := range list {
-			if p != "claude" && util.BridgeDriverFor(p).VerifyLogin == nil {
+			if p != "claude" && util.BridgeDriverFor(p).UsesAuthDir {
 				out = append(out, p)
 			}
 		}

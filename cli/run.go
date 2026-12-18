@@ -402,7 +402,7 @@ func (l *launcher) resolveLaunch(name string, interactive, native bool, argv []s
 			l.log("send_id derived profile=" + name + " from=" + target + " to=" + send)
 			switch {
 			case userModel:
-				fmt.Fprintf(os.Stderr, "%sccmorph: this route serves %s; --model %s runs at Claude Code's own window for that id%s\n", l.dim, send, explicit, l.reset)
+				fmt.Fprintf(os.Stderr, "%sccmorph: this route serves %s; --model %s runs at Claude Code's own window (pass --model %s for the larger window)%s\n", l.dim, send, explicit, send, l.reset)
 			case explicit != "":
 				explicit, launchModel = send, send
 			default:

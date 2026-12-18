@@ -32,8 +32,9 @@ type BridgeDriver struct {
 	matchesArgv             func([]string) bool
 	ownsArgv                func([]string, string) bool
 	namesDir                func(string, string) bool
-	stale                   func(argv []string, port, tmp, confPath, coreID string, hasCoreID bool) bool
+	stale                   func(argv []string, port, tmp, confPath, coreID string, hasCoreID, held bool) bool
 	replaceBeforeStart      bool
+	UsesAuthDir             bool
 	CoreStamped             bool
 	OwnsPlaceholderThinking bool
 	CheckTimeout            time.Duration
@@ -42,7 +43,10 @@ type BridgeDriver struct {
 	UsesDiscoveredCatalog   bool
 }
 
-func bridgeScratchPrefix() string { return "ccmorph-bridge-" + strconv.Itoa(os.Getuid()) + "-" }
+// BridgeScratchPrefix is the shared base prefix for managed bridge scratch dirs.
+const BridgeScratchPrefix = "ccmorph-bridge-"
+
+func bridgeScratchPrefix() string { return BridgeScratchPrefix + strconv.Itoa(os.Getuid()) + "-" }
 
 const agyServe = "agy-serve"
 
@@ -78,7 +82,7 @@ var bridgeDrivers = []BridgeDriver{
 		missingBinary: func() string { return "cliproxyapi not found — install it: " + ClipInstallStep() },
 		ownsArgv:      func(argv []string, tmp string) bool { return slices.Contains(argv, filepath.Join(tmp, "config.yaml")) },
 		namesDir:      func(line, tmp string) bool { return strings.Contains(line, filepath.Join(tmp, "config.yaml")) },
-		stale:         staleProxy, replaceBeforeStart: true,
+		stale:         staleProxy, replaceBeforeStart: true, UsesAuthDir: true,
 	},
 }
 
@@ -123,7 +127,7 @@ func (d BridgeDriver) LookupBinary() (path, refusal string) {
 
 func (d BridgeDriver) CheckPrereq(dir, name string) (path, refusal string) {
 	bin, why := d.LookupBinary()
-	if why != "" || d.VerifyLogin != nil {
+	if why != "" || !d.UsesAuthDir {
 		return bin, why
 	}
 	root := filepath.Join(dir, "auth")
@@ -166,7 +170,7 @@ func staleDriver(argv []string, argvOK bool, port, tmp, confPath, coreID string,
 		return BridgeDriver{}, false
 	}
 	d := driverForArgv(argv)
-	return d, !(held && d.replaceBeforeStart) && d.ownsArgv(argv, tmp) && d.stale(argv, port, tmp, confPath, coreID, hasCoreID)
+	return d, !(held && d.replaceBeforeStart) && d.ownsArgv(argv, tmp) && d.stale(argv, port, tmp, confPath, coreID, hasCoreID, held)
 }
 
 // probeAgyCore reads a live agy-serve bridge's /health response and binary
@@ -178,7 +182,7 @@ var probeAgyCore = probeHealth
 // model a binary upgrade without replacing the test binary on disk.
 var selfCoreID = CurrentCoreIdentity
 
-func staleCoreBridge(argv []string, port, tmp, _, coreID string, hasCoreID bool) bool {
+func staleCoreBridge(argv []string, port, tmp, _, coreID string, hasCoreID, held bool) bool {
 	want := selfCoreID()
 	if want == "" {
 		return false
@@ -200,16 +204,19 @@ func staleCoreBridge(argv []string, port, tmp, _, coreID string, hasCoreID bool)
 		_, err := os.Stat(argv[0])
 		return os.IsNotExist(err)
 	}
-	// A vanished managed scratch dir cannot hold a new instance lock (#1550).
-	// Never downgrade a newer live build or treat a permissions error as loss.
-	if got == want && strings.HasPrefix(filepath.Base(tmp), bridgeScratchPrefix()) {
+	// An idle bridge whose managed scratch dir vanished cannot hold a new
+	// instance lock (#1550). Never supersede while another session still holds
+	// the live bridge (its missing .holders would let it self-retire under the
+	// active session), never downgrade a newer live build, and never treat a
+	// permissions error as loss.
+	if !held && got == want && strings.HasPrefix(filepath.Base(tmp), bridgeScratchPrefix()) {
 		_, err := os.Stat(tmp)
 		return os.IsNotExist(err)
 	}
 	return false
 }
 
-func staleProxy(_ []string, _, tmp, confPath, _ string, _ bool) bool {
+func staleProxy(_ []string, _, tmp, confPath, _ string, _, _ bool) bool {
 	raw, err := os.ReadFile(filepath.Join(tmp, "config.yaml"))
 	if err != nil {
 		return false

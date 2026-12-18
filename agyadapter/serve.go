@@ -101,7 +101,7 @@ func Serve(args []string) int {
 	// newer ccmorph-core bridge superseded our handle (crash-safe retirement
 	// even if every prior holder crashed or newer holders keep .users locked).
 	defer func() {
-		if supersededShutdown.Load() && *tmp != "" && strings.Contains(filepath.Base(*tmp), "ccmorph-bridge-") {
+		if supersededShutdown.Load() && *tmp != "" && strings.Contains(filepath.Base(*tmp), util.BridgeScratchPrefix) {
 			_ = os.RemoveAll(*tmp)
 		}
 	}()

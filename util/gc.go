@@ -2,7 +2,9 @@ package util
 
 import (
 	"context"
+	"errors"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strconv"
 	"strings"
@@ -200,54 +202,53 @@ func GCStale(state, profiles, tmp string) {
 			_ = os.RemoveAll(d)
 		}
 	}
-	var live *string
-	unknown := false // the one scan cannot be told apart from no scan: it stalled, or its table was discarded
-	alive := func(match func(string) bool) bool {
+	var (
+		live      *string
+		liveLines []string
+	)
+	unknown := false // the one scan cannot be told apart from no scan: it stalled, could not exec, or its table was discarded
+	scanOnce := func() bool {
 		if unknown {
-			return true
+			return false
 		}
 		if live == nil {
-			// A scan whose ps exited non-zero is a failed scan: it names
-			// nothing, so every old candidate is reaped. A scan past
-			// gcScanLimit cannot tell, so it keeps them all for the next
-			// launch: the launch never waits on a stalled ps (#185). A
-			// pass that exits 0 but pays the pipe grace — a grandchild
-			// inherited the pipe, psOutput's own #449 — cannot tell either
-			// (#1064): psOutput hands this scan the flush back with graced,
-			// and the sweep is the one consumer that must not use it — a
-			// stale candidate kept for one more launch costs nothing, a
-			// live session's overlay and bridge dir reaped on an edge-case
-			// scan costs the session.
+			// A scan whose ps exited non-zero (*exec.ExitError) is a failed
+			// scan: it names nothing, so every old candidate is reaped (#1064).
+			// A ps that could not start, timed out past gcScanLimit (#185), or
+			// paid the pipe grace (#449/#1064) cannot tell, so it keeps every
+			// candidate for the next launch rather than reaping live sessions.
 			ctx, cancel := context.WithTimeout(context.Background(), gcScanLimit)
 			raw, graced, err := gcProcessScan(ctx, nil, "-axo", "command")
-			unknown = ctx.Err() != nil || graced
+			var exitErr *exec.ExitError
+			unknown = ctx.Err() != nil || graced || (err != nil && !errors.As(err, &exitErr))
 			cancel()
 			if unknown {
-				return true
+				return false
 			}
 			s := ""
 			if err == nil {
 				s = string(raw)
+				liveLines = strings.Split(s, "\n")
 			}
 			live = &s
 		}
-		return *live != "" && match(*live)
+		return true
 	}
 	for _, f := range overlays {
-		if paths.IsFile(f) && old(f, 12*time.Hour) && !alive(func(s string) bool { return strings.Contains(s, f) }) {
+		if paths.IsFile(f) && old(f, 12*time.Hour) && scanOnce() && !(*live != "" && strings.Contains(*live, f)) {
 			_ = os.Remove(f)
 		}
 	}
 	for _, d := range bridges {
 		// Each driver must recognize its live scratch directory (#1550).
-		if paths.IsDir(d) && old(d, 12*time.Hour) && !alive(func(s string) bool { return scanNamesBridge(s, d) }) {
+		if paths.IsDir(d) && old(d, 12*time.Hour) && scanOnce() && !linesNameBridge(liveLines, d) {
 			_ = os.RemoveAll(d)
 		}
 	}
 }
 
-func scanNamesBridge(scan, d string) bool {
-	for _, line := range strings.Split(scan, "\n") {
+func linesNameBridge(lines []string, d string) bool {
+	for _, line := range lines {
 		if cmdlineNamesBridge(line, d) {
 			return true
 		}

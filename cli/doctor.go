@@ -553,7 +553,7 @@ func (l *launcher) doctor(name string, verbose bool) int {
 		} else {
 			driver := util.BridgeDriverFor(f["provider"])
 			status := "provider bridge: " + driver.Binary + " installed"
-			if driver.VerifyLogin == nil {
+			if driver.UsesAuthDir {
 				status += ", auth directory present"
 			}
 			report("OK", status)
