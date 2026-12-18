@@ -339,11 +339,23 @@ func writeUsageRow(profile, pricing, responseID, model, timestamp, session, turn
 	if util.ValidTaskTag(session) {
 		s.tags.session = &session
 	}
-	if task := strings.TrimSpace(os.Getenv("CCMORPH_TASK")); util.ValidTaskTag(task) {
-		s.tags.task = &task
+	taskEnv := strings.TrimSpace(os.Getenv("_CCMORPH_USAGE_TASK"))
+	if taskEnv == "" {
+		taskEnv = strings.TrimSpace(os.Getenv("CCMORPH_TASK"))
 	}
-	if a := strings.TrimSpace(os.Getenv("CCMORPH_ATTEMPT")); util.ValidAttemptTag(a) {
-		if n, _ := strconv.Atoi(a); n > 0 && n < 1000 {
+	if util.ValidTaskTag(taskEnv) {
+		s.tags.task = &taskEnv
+	}
+	parentEnv := strings.TrimSpace(os.Getenv("_CCMORPH_USAGE_PARENT"))
+	if util.ValidTaskTag(parentEnv) && parentEnv != session {
+		s.tags.parent = &parentEnv
+	}
+	attemptEnv := strings.TrimSpace(os.Getenv("_CCMORPH_USAGE_ATTEMPT"))
+	if attemptEnv == "" {
+		attemptEnv = strings.TrimSpace(os.Getenv("CCMORPH_ATTEMPT"))
+	}
+	if util.ValidAttemptTag(attemptEnv) {
+		if n, _ := strconv.Atoi(attemptEnv); n > 0 && n < 1000 {
 			s.tags.attempt = n
 		}
 	}
@@ -618,6 +630,17 @@ func mergeExisting(s *UsageSidecar, responseID, turnID, timestamp string, usage 
 			}
 			if tid, ok := d.str("turn_id"); !ok || tid != turnID {
 				continue
+			}
+			if prevTask, ok := d.str("task"); ok && util.ValidTaskTag(prevTask) {
+				s.tags.task = &prevTask
+			}
+			if prevParent, ok := d.str("parent"); ok && util.ValidTaskTag(prevParent) {
+				s.tags.parent = &prevParent
+			}
+			if asp, ok := d.last("attempt"); ok {
+				if n, err := strconv.Atoi(strings.TrimSpace(string(d.b[asp.Start:asp.End]))); err == nil && n > 0 && n < 1000 {
+					s.tags.attempt = n
+				}
 			}
 			sp, ok := d.last("usage")
 			if !ok {

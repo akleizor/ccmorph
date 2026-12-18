@@ -2,6 +2,7 @@ package util
 
 import (
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -153,4 +154,52 @@ func TestPrivateViewLinksConfigButNotSessionState(t *testing.T) {
 	if e := end.String(); !strings.Contains(e, "conversation was deleted") || !strings.Contains(e, "private=1") {
 		t.Errorf("end said %q", e)
 	}
+}
+
+func TestClaudeSessionPreservesUsageTagsForThisLaunchAndClearsOnNestedLaunch(t *testing.T) {
+	binDir := t.TempDir()
+	out := filepath.Join(t.TempDir(), "env.out")
+	claude := filepath.Join(binDir, "claude")
+	os.WriteFile(claude, []byte("#!/bin/sh\nprintf 'TASK=<%s> U_TASK=<%s> U_ATT=<%s> U_PAR=<%s>\n' "+
+		"\"${CCMORPH_TASK-unset}\" \"${_CCMORPH_USAGE_TASK-unset}\" \"${_CCMORPH_USAGE_ATTEMPT-unset}\" \"${_CCMORPH_USAGE_PARENT-unset}\" > '"+out+"'\n"), 0o755)
+	t.Setenv("PATH", binDir+":"+os.Getenv("PATH"))
+
+	launchKeys := "ANTHROPIC_MODEL CLAUDE_CODE_AUTO_COMPACT_WINDOW CCMORPH_ADVISE CCMORPH_PROFILE CCMORPH_TASK CCMORPH_ATTEMPT _CCMORPH_USAGE_TASK _CCMORPH_USAGE_ATTEMPT _CCMORPH_USAGE_PARENT"
+	runSession := func(envExtra []string, entries ...string) string {
+		t.Helper()
+		cmd := exec.Command(os.Args[0], "-test.run=^TestClaudeSessionHelperProcess$")
+		cmd.Env = append(os.Environ(), "GO_WANT_SESSION_HELPER=1")
+		cmd.Env = append(cmd.Env, envExtra...)
+		cmd.Env = append(cmd.Env, "SESSION_HELPER_ARGS="+strings.Join(append([]string{"", "", "", launchKeys}, append(entries, "--")...), "\x1f"))
+		if b, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("helper failed: %v\n%s", err, b)
+		}
+		b, err := os.ReadFile(out)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return strings.TrimSpace(string(b))
+	}
+
+	// Launch 1: caller had CCMORPH_TASK; claude-session clears CCMORPH_TASK while delivering _CCMORPH_USAGE_* to hooks.
+	got1 := runSession(
+		[]string{"CCMORPH_TASK=stark-1849", "CCMORPH_ATTEMPT=2"},
+		"_CCMORPH_USAGE_TASK=stark-1849", "_CCMORPH_USAGE_ATTEMPT=2", "_CCMORPH_USAGE_PARENT=parent-1",
+	)
+	if got1 != "TASK=<unset> U_TASK=<stark-1849> U_ATT=<2> U_PAR=<parent-1>" {
+		t.Fatalf("outer session saw %q", got1)
+	}
+	// Launch 2 (nested inside Launch 1): outer _CCMORPH_USAGE_* must be cleared when nested launch carries none.
+	got2 := runSession([]string{"_CCMORPH_USAGE_TASK=stark-1849", "_CCMORPH_USAGE_ATTEMPT=2", "_CCMORPH_USAGE_PARENT=parent-1"})
+	if got2 != "TASK=<unset> U_TASK=<unset> U_ATT=<unset> U_PAR=<unset>" {
+		t.Fatalf("nested session leaked outer tags: %q", got2)
+	}
+}
+
+func TestClaudeSessionHelperProcess(t *testing.T) {
+	if os.Getenv("GO_WANT_SESSION_HELPER") != "1" {
+		return
+	}
+	args := strings.Split(os.Getenv("SESSION_HELPER_ARGS"), "\x1f")
+	os.Exit(claudeSession(args, os.Stdin, os.Stdout, os.Stderr))
 }
