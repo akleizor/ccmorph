@@ -83,6 +83,36 @@ unknown charges conservatively before supplying a fresh remainder to
 `ccmorph run <profile> --resume <session-id>`. Neither a new session header nor a
 client retry refills a running launch.
 
+## Model mapping and terminal pass-through
+
+The client surface decides how to interpret a picker selection. The launcher
+preserves an explicit terminal argument. These are separate decisions from
+how a backend sends a request.
+
+1. **Client surface.** Desktop, Mobile and Remote Control can send a native
+   `claude-*` picker choice without knowing the backend catalogue. `agentproxy`
+   and `edge-proxy` intercept those choices on their respective routes and
+   apply the profile's exact `model_map` or tier routing. The app does not
+   need a backend-specific picker.
+2. **Pure core.** `profile`, `shim`, `router` and the `cli` launcher share
+   profile and routing rules. `ccmorph run <profile> --model X` passes `X`
+   through to Claude Code. The launcher still populates the four
+   `ANTHROPIC_DEFAULT_*_MODEL` tier aliases for internal calls such as
+   subagents, compaction and side queries. Argument pass-through does not
+   disable an explicit profile map: preparation and the shim still resolve
+   the wire ID as described under **Explicit profile model map** below.
+3. **Backend drivers.** A route uses direct Anthropic HTTP, an HTTP dialect
+   translator in `adapter/`, or a managed local bridge. `util.BridgeDriver`
+   selects `cliproxyapi` by default or the built-in `agy-serve` daemon.
+   Register a new local daemon there. The driver describes prerequisites,
+   startup, process identity and replacement policy. The shared lifecycle
+   owns locks and publication. It identifies an existing process by its
+   arguments, not by a profile that may have changed since launch.
+
+Remote Control reads the derived `bridge_core_stamped` field through
+`util rc-conf` to check whether a core upgrade invalidates a cached route.
+Only route resolution starts a bridge, never this check.
+
 ## Code layout
 
 The `ccmorph` command is `ccmorph-core` itself: `bin/ccmorph` is a link to

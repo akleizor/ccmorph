@@ -892,14 +892,11 @@ func (l *launcher) addProvider(name, provider string) int {
 // whether cliproxyapi is installed, so the menu can offer the step that turns
 // on the cliproxyapi browser/device logins (#283).
 func addProviders() ([]string, bool) {
-	var out []string
-	if _, err := exec.LookPath("agy"); err == nil {
-		out = append(out, "agy")
-	}
+	out := util.InstalledCLIProviders()
 	list, ok := providerList()
 	if ok {
 		for _, p := range list {
-			if p != "claude" && p != "agy" {
+			if p != "claude" && util.BridgeDriverFor(p).VerifyLogin == nil {
 				out = append(out, p)
 			}
 		}
@@ -1049,26 +1046,21 @@ func providerSignInNotice(provider string) string {
 // cliproxyapi or auth/ dir). Other providers run cliproxyapi's login into
 // auth/<name>.
 func (l *launcher) providerLogin(name, provider string) bool {
-	if provider == "agy" {
-		bin, err := exec.LookPath("agy")
-		if err != nil {
-			l.err("agy not found on PATH — install the Antigravity CLI")
-			return false
-		}
+	driver := util.BridgeDriverFor(provider)
+	bin, why := driver.LookupBinary()
+	if why != "" {
+		l.err(why)
+		return false
+	}
+	if driver.VerifyLogin != nil {
 		fmt.Println(l.dim + providerSignInNotice(provider) + l.reset)
 		ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 		defer cancel()
-		models, err := util.AgyModels(ctx, bin)
-		if err != nil || len(models) == 0 {
-			l.err("agy is not signed in — run 'agy' to sign in with the Antigravity CLI, then retry")
+		if !driver.VerifyLogin(ctx, bin) {
+			l.err(driver.Binary + " is not signed in — run '" + driver.Binary + "' to sign in with the " + driver.CLIName + ", then retry")
 			return false
 		}
 		return true
-	}
-	bin, err := exec.LookPath("cliproxyapi")
-	if err != nil {
-		l.err("cliproxyapi not found — install it: " + util.ClipInstallStep())
-		return false
 	}
 	root := filepath.Join(l.dir, "auth")
 	auth := filepath.Join(root, name)
@@ -1204,8 +1196,8 @@ func (l *launcher) login(args []string) int {
 	if !l.providerLogin(name, f["provider"]) {
 		return 1
 	}
-	if f["provider"] == "agy" {
-		fmt.Println("Antigravity CLI (agy) is signed in (to switch accounts, run: agy)")
+	if driver := util.BridgeDriverFor(f["provider"]); driver.VerifyLogin != nil {
+		fmt.Println(driver.CLIName + " (" + driver.Binary + ") is signed in (to switch accounts, run: " + driver.Binary + ")")
 	}
 	return 0
 }

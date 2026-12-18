@@ -1343,8 +1343,9 @@ def switch(profile: str, account: str, session: str | None = None, rehand: bool 
         for target in targets:
             current = get_tiers(target)
             current_map = get_model_map(target)
-            is_agy = profile_type(target) == "provider" and profile_fields(target, "provider")["provider"] == "agy"
-            current_core = (core_stamp() or None) if is_agy else None
+            stamped = (profile_type(target) == "provider" and
+                       profile_fields(target, "bridge_core_stamped")["bridge_core_stamped"] == "true")
+            current_core = (core_stamp() or None) if stamped else None
             if not brought_up(target, owner, started, current, current_map, current_core):
                 route_env = resolve_route(target)
                 retire_route_with(owner, route_env.get("CCMORPH_ROUTE_HANDLE", ""))

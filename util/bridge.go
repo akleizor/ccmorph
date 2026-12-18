@@ -40,13 +40,12 @@ func bridgeStart(args []string, _ io.Reader, out, errw io.Writer) int {
 	// <root>/auth/<name> names <root>/<name>.conf, the layout run and login
 	// share: the bridge reads the route kind from that conf.
 	confPath := filepath.Join(filepath.Dir(filepath.Dir(authDir)), profile+".conf")
-	fail := func(msg string) int { fmt.Fprintln(errw, "ccmorph: "+msg); return 1 }
 	raw := make([]byte, 16)
 	if _, err := rand.Read(raw); err != nil {
 		return 1
 	}
 	key := hex.EncodeToString(raw)
-	tmp, err := os.MkdirTemp(os.Getenv("TMPDIR"), "ccmorph-bridge-"+strconv.Itoa(os.Getuid())+"-")
+	tmp, err := os.MkdirTemp(os.Getenv("TMPDIR"), bridgeScratchPrefix())
 	if err != nil {
 		return 1
 	}
@@ -56,10 +55,17 @@ func bridgeStart(args []string, _ io.Reader, out, errw io.Writer) int {
 		os.RemoveAll(tmp)
 		return 1
 	}
-	if ProviderOf(confPath) == "agy" {
-		statePath := BridgeFiles(filepath.Dir(authDir), profile)[0]
-		return startAgyBridge(profile, port, key, tmp, statePath, logPath, out, errw)
-	}
+	d := BridgeDriverForConf(confPath)
+	return d.Start(d, bridgeLaunch{
+		profile: profile, bin: bin, authDir: authDir, confPath: confPath, logPath: logPath,
+		port: port, key: key, tmp: tmp, out: out, errw: errw,
+	})
+}
+
+func startClipBridge(_ BridgeDriver, l bridgeLaunch) int {
+	profile, bin, authDir, confPath, logPath := l.profile, l.bin, l.authDir, l.confPath, l.logPath
+	port, key, tmp, out, errw := l.port, l.key, l.tmp, l.out, l.errw
+	fail := func(msg string) int { fmt.Fprintln(errw, "ccmorph: "+msg); return 1 }
 	// The Antigravity rewrite is gated on the bridge that understands it. Read
 	// the version once, from the binary about to start, before rendering.
 	banner := ClipBanner(bin)
@@ -343,12 +349,18 @@ func ProviderOf(confPath string) string {
 // contract once it lists a model. The process is detached in its own session,
 // like a cliproxyapi bridge, so a hang-up on the launch that started it never
 // reaches sessions that joined it; bridge-stop retires it.
-func startAgyBridge(profile string, port int, key, tmp, statePath, logPath string, out, errw io.Writer) int {
+func startAgyBridge(d BridgeDriver, l bridgeLaunch) int {
+	profile, port, key, tmp, logPath, out, errw := l.profile, l.port, l.key, l.tmp, l.logPath, l.out, l.errw
+	statePath := BridgeFiles(filepath.Dir(l.authDir), profile)[0]
 	fail := func(msg string) int { fmt.Fprintln(errw, "ccmorph: "+msg); return 1 }
-	agyPath, err := exec.LookPath("agy")
-	if err != nil {
-		os.RemoveAll(tmp)
-		return fail("bridge for '" + profile + "': agy not found on PATH; install the Antigravity CLI")
+	agyPath := l.bin
+	if agyPath == "" || filepath.Base(agyPath) != d.Binary {
+		var why string
+		agyPath, why = d.LookupBinary()
+		if why != "" {
+			os.RemoveAll(tmp)
+			return fail("bridge for '" + profile + "': " + why)
+		}
 	}
 	core, err := os.Executable()
 	if err != nil {
@@ -358,10 +370,8 @@ func startAgyBridge(profile string, port int, key, tmp, statePath, logPath strin
 	if real, err := filepath.EvalSymlinks(core); err == nil && real != "" {
 		core = real
 	}
-	args := []string{"agy-serve", "--port", strconv.Itoa(port), "--tmp", tmp, "--agy", agyPath}
-	if statePath != "" {
-		args = append(args, "--bridge-state", statePath)
-	}
+	args := []string{agyServe, "--port", strconv.Itoa(port), "--tmp", tmp, "--agy", agyPath}
+	args = append(args, "--bridge-state", statePath)
 	cmd := exec.Command(core, args...)
 	// The key arrives in the environment, never argv: the process table shows
 	// argv to every local user while the bridge runs.
