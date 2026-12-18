@@ -1914,3 +1914,28 @@ func TestTranscriptRecordHoldsTheCursorWhileTheStoreIsBusy(t *testing.T) {
 		t.Fatalf("the held-back row did not land: %d rows", got)
 	}
 }
+
+func TestTranscriptRecordCarriesTaskAndAttemptTagsFromEnv(t *testing.T) {
+	base := stateHome(t)
+	t.Setenv("CCMORPH_TASK", "stark-1849")
+	t.Setenv("CCMORPH_ATTEMPT", "3")
+	when := time.Now().UTC().Format(time.RFC3339)
+	path := writeTranscript(t, transcriptLine("u1", "msg_task_tag", "claude-opus-5-5", when, `{"input_tokens":10,"output_tokens":20}`))
+	if got := RecordTranscript("agy", "anthropic", path); got != 1 {
+		t.Fatalf("wrote %d rows, want 1", got)
+	}
+	got := rows(t, base)
+	if len(got) != 1 {
+		t.Fatalf("got %d rows, want 1", len(got))
+	}
+	var doc map[string]any
+	if err := json.Unmarshal([]byte(got[0]), &doc); err != nil {
+		t.Fatal(err)
+	}
+	if doc["task"] != "stark-1849" {
+		t.Fatalf("row task = %v, want stark-1849", doc["task"])
+	}
+	if doc["attempt"] != float64(3) {
+		t.Fatalf("row attempt = %v, want 3", doc["attempt"])
+	}
+}
