@@ -7,6 +7,21 @@
 
 ## Unreleased
 
+## v0.6.37 — 2026-12-18
+
+### Fixed
+
+- `cli`, `shim`: carry validated `CCMORPH_TASK` and `CCMORPH_ATTEMPT` usage attribution tags across `claude-session` and onto transcript usage rows (#1565, #1566).
+- `hop`, `rc-hosts`: refuse `ccmorph hop` to a signed-out Claude account target and hold/refuse Remote Control host starts and restarts while the stored account login is signed out or expired (#1543, #1554).
+- `agyadapter`, `util`: recover a complete tool call whose closing tag is missing, keep live agy bridge scratch directories, and recreate vanished `workDir` (#1550, #1552).
+- `netroute`, `util`, `adapter`, `shim`, `agentproxy`: let an explicit profile bridge win over inherited `NO_PROXY` (#1545).
+- `agentproxy`, `router`: normalize tier pins via `modelid.TierWord` in `TargetSpec` and the pin hook (#1540).
+
+### Changed
+
+- `agentproxy`, `router`, `cli`, `adapter`: generalize `TargetSpec`, shared proxy/edge stages, and adapter row provenance; inject Edge clock in fallback tests, guard macOS CI jobs, and keep stale-price test teardown out of cache writes (#1538, #1539, #1561).
+- `router`: document `@ccmorph <profile>[/<model>] [effort=<level>]` native `Agent` pinning in the router plugin `SKILL.md` and scope `ccmorph router dispatch` to standalone headless callers (#1567).
+
 ## v0.6.36 — 2026-12-16
 
 ### Fixed
