@@ -211,7 +211,7 @@ func cachedRows(base, cache string) []Row {
 
 func (r Row) stale(now time.Time) bool {
 	return (dialectRank(r.Dialect) == dialectRank("chat")) &&
-		r.ProbedAt > 0 && now.Unix()-r.ProbedAt >= int64(fallbackTTL.Seconds())
+		(r.ProbedAt <= 0 || now.Unix()-r.ProbedAt >= int64(fallbackTTL.Seconds()))
 }
 
 // unsettled is true of a cached or fresh row whose unusable verdict the gateway
