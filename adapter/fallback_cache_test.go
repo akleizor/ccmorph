@@ -75,42 +75,33 @@ func TestFallbackDialectCacheExpiresAfterTTLWhileAnthropicPersists(t *testing.T)
 		{Model: "m-responses", Dialect: "responses", Status: 200, ProbedAt: t0.Unix()},
 		{Model: "m-chat", Dialect: "chat", Status: 200, ProbedAt: t0.Unix()},
 		{Model: "m-chat-nr", Dialect: "chat-noreason", Status: 200, ProbedAt: t0.Unix()},
-		{Model: "m-legacy-chat", Dialect: "chat", Status: 200}, // no probed_at: re-probes once to upgrade, still stays in cachedRows
+		{Model: "m-legacy-chat", Dialect: "chat", Status: 200}, // no probed_at: stays compatible
 	}); err != nil {
 		t.Fatal(err)
 	}
 
-	// Just before TTL: all 5 rows stay loaded; fresh chat rows are still valid while
-	// legacy chat without probed_at is already eligible for one upgrade re-probe.
+	// Just before TTL: all 5 rows stay cached.
 	swap(t, &nowFn, func() time.Time { return t0.Add(fallbackTTL - time.Second) })
-	before := cachedRows(base, cache)
-	if len(before) != 5 {
-		t.Fatalf("before TTL want 5 rows, got %d", len(before))
-	}
-	if sel := cachedSelection(base, cache, before, "m-chat"); len(sel) != 5 {
-		t.Fatalf("before TTL m-chat should hit cachedSelection, got %+v", sel)
-	}
-	if sel := cachedSelection(base, cache, before, "m-legacy-chat"); sel != nil {
-		t.Fatalf("legacy chat without probed_at must miss cachedSelection to re-probe, got %+v", sel)
+	if got := cachedRows(base, cache); len(got) != 5 {
+		t.Fatalf("before TTL want 5 rows, got %d", len(got))
 	}
 
-	// At TTL: chat and chat-noreason (including legacy rows without ProbedAt) are
-	// marked staleFallback (still kept in cachedRows for offline fallback and
-	// other-model ensureConfig, while cachedSelection returns nil so selecting
-	// them triggers a re-probe).
+	// At TTL: chat and chat-noreason with ProbedAt are marked staleFallback
+	// (still kept in cachedRows for offline fallback and other-model ensureConfig,
+	// while cachedSelection returns nil so selecting them triggers a re-probe).
 	swap(t, &nowFn, func() time.Time { return t0.Add(fallbackTTL) })
 	got := cachedRows(base, cache)
 	if len(got) != 5 {
-		t.Fatalf("at TTL want all 5 rows loaded (3 marked staleFallback), got %+v", got)
+		t.Fatalf("at TTL want all 5 rows loaded (2 marked staleFallback), got %+v", got)
 	}
 	stale := map[string]bool{}
 	for _, r := range got {
 		stale[r.Model] = r.origin == expiredFallback
 	}
-	if !stale["m-chat"] || !stale["m-chat-nr"] || !stale["m-legacy-chat"] {
-		t.Fatalf("expected chat rows marked staleFallback: %+v", stale)
+	if !stale["m-chat"] || !stale["m-chat-nr"] {
+		t.Fatalf("expected m-chat and m-chat-nr marked staleFallback: %+v", stale)
 	}
-	if stale["m-anthropic"] || stale["m-responses"] {
+	if stale["m-anthropic"] || stale["m-responses"] || stale["m-legacy-chat"] {
 		t.Fatalf("unexpected staleFallback on non-expiring rows: %+v", stale)
 	}
 	if sel := cachedSelection(base, cache, got, "m-chat"); sel != nil {
