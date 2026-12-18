@@ -7,6 +7,18 @@
 
 ## Unreleased
 
+## v0.6.39 — 2026-12-18
+
+### Added
+
+- `budget`, `shim`, `adapter`, `agentproxy`, `cli`: add metered per-launch ticket budget enforcement (`CCMORPH_METERED_BUDGET_MICRO_USD` / `CCMORPH_METERED_RESERVE_MICRO_USD`) with pre-request atomic reservation, local HTTP 402 denial when exhausted, and one-shot mid-turn SSE/JSON usage settlement across shim, translated adapter, and `agentproxy` routes (#1576).
+- `cli`: display the active managed provider bridge (`via <driver.Binary>`) generically across `list`, interactive profile pickers, `inspect`, `add`, and `get --json` via `util.BridgeDriverFor`, showing `CLI login` when `!driver.UsesAuthDir` (#1575).
+
+### Fixed
+
+- `adapter`: expire legacy `chat` / `chat-noreason` fallback cache rows without `probed_at` (`ProbedAt <= 0`) so previously cached fallback models re-probe and upgrade back to native Anthropic `/v1/messages` (#1579, #1581).
+- `shim`: unwrap gateway `detailMsg` envelopes and raw Vertex JSON error arrays (`[{"error":{"message":...}}]`) in `upstreamMessage` so missing `thought_signature` 400s emit the concise diagnostic (#1578).
+
 ## v0.6.38 — 2026-12-18
 
 ### Fixed
