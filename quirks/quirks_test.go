@@ -51,7 +51,7 @@ func TestRepairToolReferences(t *testing.T) {
 			"{ \"z\":1 ,\"tools\":[],\n\"messages\":[{\"role\":\"user\",\"content\":[{\"type\":\"tool_result\",\"content\":[ {\"type\":\"text\",\"text\":\"[tool_reference: G]\"} ]}]}] }"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			got, ok := repairToolReferences([]byte(tc.in))
+			got, ok := repairRequest([]byte(tc.in))
 			if tc.want == "" {
 				if ok || got != nil {
 					t.Fatalf("changed: %s", got)

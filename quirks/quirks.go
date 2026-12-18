@@ -12,8 +12,9 @@
 //	CCMORPH_TRANSLATOR_CHAT_MODELS_FILE=<path>  the same ids in a file, reread on each resend
 //	CCMORPH_QUIRKS=off               no hooks at all: the shim passes requests through untouched
 //
-// On by default: dangling tool_reference repair, and one resend without thinking
-// blocks after a 400 on POST /v1/messages.
+// On by default: dangling tool_reference repair, malformed/mismatched base64
+// image repair, and one resend without thinking blocks after a 400 on
+// POST /v1/messages.
 package quirks
 
 import (
@@ -98,7 +99,7 @@ func build(affinity, uaTemplate string) (shim.Hooks, error) {
 	if affinity != "" && !headerName.MatchString(affinity) {
 		return shim.Hooks{}, fmt.Errorf("CCMORPH_AFFINITY_HEADER must be a header name of [A-Za-z0-9-], got %q", affinity)
 	}
-	h := shim.Hooks{RepairRequest: repairToolReferences, ResendBody: resendWithoutThinking}
+	h := shim.Hooks{RepairRequest: repairRequest, ResendBody: resendWithoutThinking}
 	if affinity != "" {
 		h.OutboundHeaders = func(hd http.Header, session string) {
 			if session != "" {
@@ -218,10 +219,35 @@ func declaredToolNames(b []byte, top []shim.Member) map[string]bool {
 	return names
 }
 
-// repairToolReferences turns every tool_reference inside a tool_result whose
-// tool_name this request does not declare into a text block: such a reference
-// earns the whole request a 400. Declared references and every other byte stay.
-func repairToolReferences(body []byte) ([]byte, bool) {
+func blockType(b []byte, ms []shim.Member) (string, bool) {
+	sp, ok := member(ms, "type")
+	if !ok {
+		return "", false
+	}
+	return strOf(b, sp)
+}
+
+func textBlockEdit(sp shim.Span, text string) shim.Edit {
+	return shim.Edit{
+		Start: sp.Start,
+		End:   sp.End,
+		Raw:   append(append([]byte(`{"type":"text","text":`), shim.Quote(text)...), '}'),
+	}
+}
+
+// repairRequest repairs structural request defects in one pass over messages:
+//   - dangling tool_reference blocks inside tool_result whose tool_name is not
+//     declared in tools become text blocks (otherwise the request gets a 400).
+//   - malformed, truncated, or media_type-mismatched base64 image blocks in
+//     messages or tool_result are fixed or replaced with a text placeholder so a
+//     single broken image cannot brick every subsequent turn of a shim-fronted
+//     session.
+//
+// Valid blocks and every other byte stay verbatim (preserving prompt cache).
+func repairRequest(body []byte) ([]byte, bool) {
+	if !bytes.Contains(body, []byte(`"image"`)) && !bytes.Contains(body, []byte(`"tool_reference"`)) {
+		return nil, false
+	}
 	top, ok := topObject(body)
 	if !ok {
 		return nil, false
@@ -230,7 +256,7 @@ func repairToolReferences(body []byte) ([]byte, bool) {
 	if !ok {
 		return nil, false
 	}
-	known := declaredToolNames(body, top)
+	var known map[string]bool
 	var edits []shim.Edit
 	for _, m := range arrayAt(body, msgs) {
 		blocks, ok := member(objectAt(body, m), "content")
@@ -239,29 +265,17 @@ func repairToolReferences(body []byte) ([]byte, bool) {
 		}
 		for _, block := range arrayAt(body, blocks) {
 			ms := objectAt(body, block)
-			if sp, ok := member(ms, "type"); !ok || !isStr(body, sp, "tool_result") {
+			typ, ok := blockType(body, ms)
+			if !ok {
 				continue
 			}
-			content, ok := member(ms, "content")
-			if !ok {
-				continue // string content carries no blocks
-			}
-			for _, inner := range arrayAt(body, content) {
-				ims := objectAt(body, inner)
-				if sp, ok := member(ims, "type"); !ok || !isStr(body, sp, "tool_reference") {
-					continue
+			switch typ {
+			case "image":
+				if e, changed := repairImageBlock(body, block, ms); changed {
+					edits = append(edits, e)
 				}
-				text := "[tool_reference]"
-				if sp, ok := member(ims, "tool_name"); ok {
-					if name, isString := strOf(body, sp); isString {
-						if known[name] {
-							continue
-						}
-						text = "[tool_reference: " + name + "]"
-					}
-				}
-				edits = append(edits, shim.Edit{Start: inner.Start, End: inner.End,
-					Raw: append(append([]byte(`{"type":"text","text":`), shim.Quote(text)...), '}')})
+			case "tool_result":
+				repairToolResult(body, top, ms, &known, &edits)
 			}
 		}
 	}
@@ -269,6 +283,40 @@ func repairToolReferences(body []byte) ([]byte, bool) {
 		return nil, false
 	}
 	return shim.Apply(body, edits), true
+}
+
+func repairToolResult(body []byte, top, ms []shim.Member, known *map[string]bool, edits *[]shim.Edit) {
+	content, ok := member(ms, "content")
+	if !ok {
+		return // string content carries no blocks
+	}
+	for _, inner := range arrayAt(body, content) {
+		ims := objectAt(body, inner)
+		it, ok := blockType(body, ims)
+		if !ok {
+			continue
+		}
+		switch it {
+		case "image":
+			if e, changed := repairImageBlock(body, inner, ims); changed {
+				*edits = append(*edits, e)
+			}
+		case "tool_reference":
+			if *known == nil {
+				*known = declaredToolNames(body, top)
+			}
+			text := "[tool_reference]"
+			if sp, ok := member(ims, "tool_name"); ok {
+				if name, isString := strOf(body, sp); isString {
+					if (*known)[name] {
+						continue
+					}
+					text = "[tool_reference: " + name + "]"
+				}
+			}
+			*edits = append(*edits, textBlockEdit(inner, text))
+		}
+	}
 }
 
 // --- thinking resend ---------------------------------------------------------
