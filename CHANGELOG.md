@@ -7,6 +7,17 @@
 
 ## Unreleased
 
+## v0.6.38 — 2026-12-18
+
+### Fixed
+
+- `agentproxy`, `shim`: keep `model_map` single-hop across Remote Control `edge-proxy` and loopback sidecar `shim` via validated `X-CCMorph-Mapped-From` (preserved across mid-loop tool turns, never emitted to external gateways, and stripped before upstream forwarding) (#1573).
+- `util`, `cli`: guard vanished-scratch `agy-serve` bridge replacement on `!held` so active sessions are never superseded under foot, handle `provider=` bridge driver switches in `AcquireBridge`, treat non-exit `ps` scan errors as unknown in `GCStale`, and clarify the explicit `--model` window notice (#1572).
+
+### Changed
+
+- `util`, `cli`, `rc`: converge managed provider bridges (`cliproxyapi` and `agy-serve`) onto the `util.BridgeDriver` registry with explicit `UsesAuthDir` and `BridgeScratchPrefix`, and document the client-surface / pure-core / backend-driver boundary in `docs/ARCHITECTURE.md` (#1569, #1572).
+
 ## v0.6.37 — 2026-12-18
 
 ### Fixed
