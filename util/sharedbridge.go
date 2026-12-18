@@ -159,6 +159,23 @@ func AcquireBridge(root, name string, start func() (pid, port, key, tmp string, 
 		pid, port, key, tmp, ok := parseHandle(string(raw))
 		if ok {
 			if alive, argv, argvOK, coreID, hasCoreID := probeLiveBridge(pid, port, key, tmp, held); alive {
+				// If the profile was reconfigured to a different bridge daemon
+				// (for example cliproxyapi <-> agy-serve), never silently join
+				// the old daemon: stop it when idle, or refuse while held.
+				if argvOK {
+					if wantProvider := ProviderOf(confPath); wantProvider != "" {
+						liveDriver := driverForArgv(argv)
+						wantDriver := BridgeDriverFor(wantProvider)
+						if liveDriver.Binary != wantDriver.Binary && liveDriver.ownsArgv(argv, tmp) {
+							if held {
+								users.Close()
+								return nil, false, fmt.Errorf("profile '%s' now uses %s, while another session still holds its running %s bridge; quit that session first", name, wantDriver.Binary, liveDriver.Binary)
+							}
+							stopIfOurs(pid, tmp)
+							goto startFresh
+						}
+					}
+				}
 				driver, stale := staleDriver(argv, argvOK, port, tmp, confPath, coreID, hasCoreID, held)
 				// Exclusive refreshers must never overlap (#250). A supersedable
 				// daemon instead stays up until publication succeeds, then drains
@@ -181,6 +198,7 @@ func AcquireBridge(root, name string, start func() (pid, port, key, tmp string, 
 			return nil, false, fmt.Errorf("the bridge record %s cannot be read while another session of '%s' uses it; quit that session, or remove the file once none runs", base, name)
 		}
 	}
+startFresh:
 	pid, port, key, tmp, ok := start()
 	if !ok {
 		users.Close()
@@ -320,14 +338,11 @@ func retirable(pid, tmp string) (n int, ok bool) {
 	return 0, true
 }
 
-// answers is whether the recorded bridge serves. One failed probe proves
-// nothing while the bridge still runs its config and another session holds it:
-// joining a slow bridge keeps one refresher, while killing it and starting a
-// second signs the profile out (#294). Without a holder alive, a bounded retry
-// is what says dead; a table that could not answer for the PID is not death.
 // probeLiveBridge checks whether the recorded bridge serves, returning the
-// already-read process argv and health identity so staleness checks reuse them
-// without repeating the process-table read or /health round-trip.
+// already-read process argv and health identity so staleness checks reuse them.
+// One failed probe proves nothing while the bridge still runs its config and
+// another session holds it (#294); without a holder alive, a bounded retry is
+// what says dead, and an unreadable process table is never read as death.
 func probeLiveBridge(pid, port, key, tmp string, held bool) (alive bool, argv []string, argvOK bool, coreID string, hasCoreID bool) {
 	n, _ := strconv.Atoi(pid)
 	argv, argvOK = argvOfPID(n)
@@ -364,7 +379,7 @@ func stopIfOurs(pid, tmp string) {
 	if yours {
 		bridgeStop(n, tmp, "")
 	} else if known {
-		if _, err := os.Stat(tmp); err == nil && strings.Contains(filepath.Base(tmp), "ccmorph-bridge-") {
+		if _, err := os.Stat(tmp); err == nil && strings.Contains(filepath.Base(tmp), BridgeScratchPrefix) {
 			os.RemoveAll(tmp)
 		}
 	}
