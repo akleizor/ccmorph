@@ -398,3 +398,26 @@ def test_metered_private_gateway(tmp_path, gateway, mode):
     assert result["base"].startswith("http://127.0.0.1:")
     assert [r[0] for r in result["results"]] == [200, 402]
     assert len(hits) == 1
+
+
+def test_metered_gateway_allows_router_enabled_and_safe_settings(tmp_path, gateway):
+    server, hits = gateway
+    box = setup_box(tmp_path, server, "json")
+    (box.state / "router.json").write_text('{"enabled":true}')
+    safe = tmp_path / "safe-settings.json"
+    safe.write_text(json.dumps({
+        "autoCompactWindow": 180000,
+        "env": {"OTEL_TRACES_EXPORTER": "otlp", "CLAUDE_ENV_FILE": "/tmp/env.sh"},
+        "permissions": {"deny": ["Read(~/**/.env)"]},
+    }))
+    box.env.update(CCMORPH_METERED_BUDGET_MICRO_USD="317000", CCMORPH_METERED_RESERVE_MICRO_USD="1")
+    result = run(box, None, "--", "--settings", str(safe))
+    assert result["base"].startswith("http://127.0.0.1:")
+    assert [r[0] for r in result["results"]] == [200, 402]
+    assert len(hits) == 1
+
+    unsafe = tmp_path / "unsafe-settings.json"
+    unsafe.write_text(json.dumps({"env": {"ANTHROPIC_BASE_URL": f"http://127.0.0.1:{server.server_port}"}}))
+    bad = box.run("run", "gw", "--", "--settings", str(unsafe))
+    assert bad.returncode != 0 and "ANTHROPIC_BASE_URL" in bad.stderr, bad.stderr
+    assert len(hits) == 1
