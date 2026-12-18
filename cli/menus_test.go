@@ -76,7 +76,7 @@ func TestTheProfileMenuRowsCarryTheListingsMarksIssue489(t *testing.T) {
 		"work": "work\tClaude account\tdemo@example.com\t",
 		"tok":  "tok\tClaude token\t· private\tdefault",
 		"gw":   "gw\tAPI key\thttps://gw.example → gw-model, saved in this profile\t",
-		"cx":   "cx\tCodex\tBrowser login\t",
+		"cx":   "cx\tCodex\tBrowser login · via cliproxyapi\t",
 	}
 	if len(rows) != len(want) {
 		t.Fatalf("the menu offers rows for %q, want %q", rows, want)
@@ -183,14 +183,21 @@ func TestProfileRowsSayWhereTheModelCameFromIssue862(t *testing.T) {
 		},
 		"no ~/.claude/settings.json": {
 			confs: map[string]string{
+				"agy0":   "type=provider\nprovider=agy\n",
+				"agym":   "type=provider\nprovider=agy\n",
 				"cx":     "type=provider\nprovider=codex\n",
 				"cxm":    "type=provider\nprovider=codex\n",
 				"gwnone": gw,
 			},
-			layers: map[string]string{"cxm": `{"model":"codex-model"}`},
+			layers: map[string]string{
+				"agym": `{"model":"agy-model"}`,
+				"cxm":  `{"model":"codex-model"}`,
+			},
 			want: map[string]string{
-				"cx":     "cx\tCodex\tBrowser login\t",
-				"cxm":    "cxm\tCodex\tcodex-model, saved in this profile\t",
+				"agy0":   "agy0\tAgy\tCLI login · via agy\t",
+				"agym":   "agym\tAgy\tagy-model, saved in this profile · via agy\t",
+				"cx":     "cx\tCodex\tBrowser login · via cliproxyapi\t",
+				"cxm":    "cxm\tCodex\tcodex-model, saved in this profile · via cliproxyapi\t",
 				"gwnone": "gwnone\tAPI key\thttps://gw.example\t",
 			},
 		},

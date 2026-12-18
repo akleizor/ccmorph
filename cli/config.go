@@ -164,6 +164,10 @@ func (l *launcher) getSet(verb string, args []string) int {
 			// a CI log or shell history (#1281). Deliberate reveal is
 			// `get <profile> api_key`, warned on stderr.
 			out := map[string]any{"profile": name, "type": f["type"], "base_url": f["base_url"]}
+			if f["type"] == "provider" {
+				out["provider"] = f["provider"]
+				out["bridge"] = util.BridgeDriverFor(f["provider"]).Binary
+			}
 			out["model"], _ = l.configStoreQ("get", name, "model")
 			out["effort"], _ = l.configStoreQ("get", name, "effort")
 			if b := strings.TrimSpace(f["monthly_budget_usd"]); b != "" {

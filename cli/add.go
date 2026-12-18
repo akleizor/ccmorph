@@ -881,7 +881,7 @@ func (l *launcher) addProvider(name, provider string) int {
 		l.rollback(name)
 		return 1
 	}
-	fmt.Println(l.accent + "Added" + l.reset + " " + name + " (" + providerLabel(provider) + ")")
+	fmt.Println(l.accent + "Added" + l.reset + " " + name + " (" + providerLabel(provider) + " · via " + util.BridgeDriverFor(provider).Binary + ")")
 	fmt.Println(l.dim + "Set a default model:  ccmorph set " + name + " model <model-id>" + l.reset)
 	fmt.Println(l.dim + "Configure defaults: ccmorph config " + name + l.reset)
 	return 0
