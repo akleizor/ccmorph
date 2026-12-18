@@ -74,6 +74,17 @@ type Opener interface {
 	Open(ctx context.Context, req Request, timeout time.Duration) ([]byte, error)
 }
 
+// waitTimer is the part of *time.Timer the per-wait timeout drives; tests
+// substitute a fake clock through afterFunc.
+type waitTimer interface {
+	Reset(time.Duration) bool
+	Stop() bool
+}
+
+// afterFunc arms the per-wait idle timer. Production uses time.AfterFunc;
+// tests replace it with a fake clock so no wait depends on wall time.
+var afterFunc = func(d time.Duration, f func()) waitTimer { return time.AfterFunc(d, f) }
+
 type sameOriginClient struct{ client *http.Client }
 
 func origin(u *url.URL) string { return strings.ToLower(u.Scheme) + "://" + strings.ToLower(u.Host) }
@@ -106,7 +117,7 @@ func BuildOpener() Opener {
 // through ctx and bounds the total.
 type progress struct {
 	io.ReadCloser
-	timer *time.Timer
+	timer waitTimer
 	idle  time.Duration
 }
 
@@ -122,7 +133,7 @@ func (c *sameOriginClient) Open(ctx context.Context, r Request, timeout time.Dur
 	rctx, cancel := context.WithCancel(ctx)
 	defer cancel()
 	var idle atomic.Bool
-	timer := time.AfterFunc(timeout, func() {
+	timer := afterFunc(timeout, func() {
 		idle.Store(true)
 		cancel()
 	})

@@ -11,7 +11,6 @@ import (
 	"math"
 	"net"
 	"net/http"
-	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -1175,6 +1174,186 @@ func (f waitsTransport) RoundTrip(r *http.Request) (*http.Response, error) {
 		Body: &waitsBody{r.Context(), f.first - f.headers, strings.NewReader("{}")}}, nil
 }
 
+// fakeClock replaces time.AfterFunc in the per-wait tests: time moves only when
+// the test calls advance, which runs the armed callback at its deadline.
+type fakeClock struct {
+	mu    sync.Mutex
+	now   time.Duration
+	timer *fakeTimer
+}
+
+type fakeTimer struct {
+	clock    *fakeClock
+	deadline time.Duration
+	idle     time.Duration
+	armed    bool
+	fired    bool
+	resets   int
+	f        func()
+}
+
+func newFakeClock() *fakeClock { return &fakeClock{} }
+
+func (c *fakeClock) afterFunc(d time.Duration, f func()) waitTimer {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	t := &fakeTimer{clock: c, deadline: c.now + d, idle: d, armed: true, f: f}
+	c.timer = t
+	return t
+}
+
+func (c *fakeClock) advance(d time.Duration) bool {
+	c.mu.Lock()
+	c.now += d
+	var fire func()
+	if t := c.timer; t != nil && t.armed && !t.fired && c.now >= t.deadline {
+		t.armed, t.fired = false, true
+		fire = t.f
+	}
+	c.mu.Unlock()
+	if fire == nil {
+		return false
+	}
+	fire()
+	return true
+}
+
+func (t *fakeTimer) Reset(d time.Duration) bool {
+	c := t.clock
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	wasActive := t.armed && !t.fired
+	t.resets++
+	t.idle = d
+	t.deadline = c.now + d
+	t.armed, t.fired = true, false
+	return wasActive
+}
+
+func (t *fakeTimer) Stop() bool {
+	c := t.clock
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	wasActive := t.armed && !t.fired
+	t.armed = false
+	return wasActive
+}
+
+// chunkBody answers each Read from a channel the test feeds, so body chunks
+// arrive only when the test sends them. Read announces itself before blocking;
+// seeing that signal means the previous Read and its timer reset have finished.
+type chunkBody struct {
+	ctx    context.Context
+	chunks chan []byte
+	reads  chan struct{}
+	stop   chan struct{}
+}
+
+func (b *chunkBody) Read(p []byte) (int, error) {
+	select {
+	case b.reads <- struct{}{}:
+	case <-b.ctx.Done():
+		return 0, b.ctx.Err()
+	case <-b.stop:
+		return 0, errors.New("test released body")
+	}
+	select {
+	case chunk, ok := <-b.chunks:
+		if !ok {
+			return 0, io.EOF
+		}
+		return copy(p, chunk), nil
+	case <-b.ctx.Done():
+		return 0, b.ctx.Err()
+	case <-b.stop:
+		return 0, errors.New("test released body")
+	}
+}
+
+func (b *chunkBody) Close() error { return nil }
+
+type chunkTransport struct {
+	chunks chan []byte
+	reads  chan struct{}
+	stop   chan struct{}
+}
+
+func (t chunkTransport) RoundTrip(r *http.Request) (*http.Response, error) {
+	return &http.Response{
+		StatusCode: 200,
+		Header:     http.Header{"Content-Type": []string{"application/json"}},
+		Request:    r,
+		Body:       &chunkBody{r.Context(), t.chunks, t.reads, t.stop},
+	}, nil
+}
+
+type openResult struct {
+	body []byte
+	err  error
+}
+
+// progress resets the idle timer only when bytes arrive: an empty read or EOF
+// must leave the current wait's deadline alone.
+func TestProgressResetsTimerOnlyOnBytes(t *testing.T) {
+	clock := newFakeClock()
+	fired := 0
+	timer := clock.afterFunc(500*time.Millisecond, func() { fired++ }).(*fakeTimer)
+	src := &stepReadCloser{steps: []readStep{{0, nil}, {0, io.EOF}, {1, nil}, {0, io.EOF}}}
+	p := &progress{ReadCloser: src, timer: timer, idle: 500 * time.Millisecond}
+	clock.advance(400 * time.Millisecond)
+	if n, err := p.Read(make([]byte, 8)); n != 0 || err != nil {
+		t.Fatalf("empty read = %d, %v", n, err)
+	}
+	if n, err := p.Read(make([]byte, 8)); n != 0 || !errors.Is(err, io.EOF) {
+		t.Fatalf("eof read = %d, %v", n, err)
+	}
+	if timer.resets != 0 {
+		t.Fatalf("progress.Read reset the timer %d time(s) without bytes", timer.resets)
+	}
+	if !clock.advance(100*time.Millisecond) || fired != 1 {
+		t.Fatalf("an empty read or EOF extended the 500ms wait: fired=%d", fired)
+	}
+	if n, err := p.Read(make([]byte, 8)); n != 1 || err != nil {
+		t.Fatalf("byte read = %d, %v", n, err)
+	}
+	if timer.resets != 1 {
+		t.Fatalf("progress.Read reset the timer %d time(s) after a byte; want 1", timer.resets)
+	}
+	if clock.advance(499 * time.Millisecond) {
+		t.Fatal("timer fired 499ms after a byte reset")
+	}
+	if _, err := p.Read(make([]byte, 8)); !errors.Is(err, io.EOF) {
+		t.Fatalf("eof read = %v", err)
+	}
+	if timer.resets != 1 {
+		t.Fatalf("EOF reset the timer after bytes: %d resets", timer.resets)
+	}
+	if !clock.advance(time.Millisecond) || fired != 2 {
+		t.Fatalf("timer did not fire 500ms after the last byte: fired=%d", fired)
+	}
+}
+
+type readStep struct {
+	n   int
+	err error
+}
+
+type stepReadCloser struct {
+	steps []readStep
+	i     int
+}
+
+func (s *stepReadCloser) Read(p []byte) (int, error) {
+	st := s.steps[s.i]
+	s.i++
+	for j := 0; j < st.n; j++ {
+		p[j] = 'x'
+	}
+	return st.n, st.err
+}
+
+func (s *stepReadCloser) Close() error { return nil }
+
 // A slow link must not cost the launch catalogue. models.dev/api.json is
 // 5.9 MB, fetched under launchCatalogueTimeout (3s) when a launch meets an
 // unsized model; one budget over the whole exchange fails any transfer below
@@ -1183,41 +1362,91 @@ func (f waitsTransport) RoundTrip(r *http.Request) (*http.Response, error) {
 // takes, a stalled one still times out.
 func TestTimeoutBoundsEachWaitNotTheWholeTransfer(t *testing.T) {
 	t.Run("flowing", func(t *testing.T) {
-		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			w.Header().Set("content-type", "application/json")
-			w.WriteHeader(200)
-			w.(http.Flusher).Flush()
-			// Each gap is a tenth of the budget; the whole body takes 1.5x it.
-			for i := 0; i < 15; i++ {
-				w.Write([]byte(" "))
-				w.(http.Flusher).Flush()
-				time.Sleep(50 * time.Millisecond)
+		const budget = 500 * time.Millisecond
+		const gap = 50 * time.Millisecond
+		clock := newFakeClock()
+		restoreAfter := afterFunc
+		afterFunc = clock.afterFunc
+		t.Cleanup(func() { afterFunc = restoreAfter })
+		chunks := make(chan []byte)
+		reads := make(chan struct{})
+		stop := make(chan struct{})
+		t.Cleanup(func() { close(stop) })
+		cl := &sameOriginClient{&http.Client{Transport: chunkTransport{chunks, reads, stop}}}
+		result := make(chan openResult, 1)
+		go func() {
+			body, err := cl.Open(context.Background(), Request{Method: "GET", URL: "http://gw.invalid/v1/models"}, budget)
+			result <- openResult{body, err}
+		}()
+		waitRead := func() {
+			t.Helper()
+			select {
+			case <-reads:
+			case r := <-result:
+				t.Fatalf("a flowing transfer outlived a 500ms whole-exchange budget: body %q err %v", r.body, r.err)
 			}
-			w.Write([]byte("{}"))
-		}))
-		defer srv.Close()
-		body, err := BuildOpener().Open(context.Background(), Request{Method: "GET", URL: srv.URL}, 500*time.Millisecond)
-		if err != nil {
-			t.Fatalf("a flowing transfer outlived a 500ms whole-exchange budget: %v", err)
 		}
-		if string(body) != strings.Repeat(" ", 15)+"{}" {
-			t.Fatalf("body %q", body)
+		send := func(chunk []byte) {
+			t.Helper()
+			select {
+			case chunks <- chunk:
+			case r := <-result:
+				t.Fatalf("a flowing transfer outlived a 500ms whole-exchange budget: body %q err %v", r.body, r.err)
+			}
+		}
+		waitRead() // headers arrived; the first body byte is the next wait
+		// Each gap is a tenth of the budget; the whole body takes 1.5x it.
+		for i := 0; i < 15; i++ {
+			if clock.advance(gap) {
+				t.Fatalf("idle timer fired at fake time %v although chunks stayed within the %v budget", clock.now, budget)
+			}
+			send([]byte(" "))
+			waitRead()
+		}
+		send([]byte("{}"))
+		waitRead()
+		close(chunks)
+		r := <-result
+		if r.err != nil {
+			t.Fatalf("a flowing transfer outlived a 500ms whole-exchange budget: %v", r.err)
+		}
+		if want := strings.Repeat(" ", 15) + "{}"; string(r.body) != want {
+			t.Fatalf("body %q, want %q", r.body, want)
+		}
+		if clock.now <= budget {
+			t.Fatalf("fake elapsed %v did not exceed the %v wait budget", clock.now, budget)
+		}
+		if got := clock.timer.idle; got != budget {
+			t.Fatalf("idle wait budget %v, want %v", got, budget)
 		}
 	})
 	t.Run("stalled", func(t *testing.T) {
-		release := make(chan struct{})
-		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			w.WriteHeader(200)
-			w.(http.Flusher).Flush()
-			select {
-			case <-r.Context().Done():
-			case <-release:
-			}
-		}))
-		defer func() { close(release); srv.Close() }()
-		_, err := BuildOpener().Open(context.Background(), Request{Method: "GET", URL: srv.URL}, 200*time.Millisecond)
-		if !IsTimeout(err) {
-			t.Fatalf("a stalled read must time out: %v", err)
+		const budget = 200 * time.Millisecond
+		clock := newFakeClock()
+		restoreAfter := afterFunc
+		afterFunc = clock.afterFunc
+		t.Cleanup(func() { afterFunc = restoreAfter })
+		chunks := make(chan []byte)
+		reads := make(chan struct{})
+		stop := make(chan struct{})
+		t.Cleanup(func() { close(stop) })
+		cl := &sameOriginClient{&http.Client{Transport: chunkTransport{chunks, reads, stop}}}
+		result := make(chan openResult, 1)
+		go func() {
+			body, err := cl.Open(context.Background(), Request{Method: "GET", URL: "http://gw.invalid/v1/models"}, budget)
+			result <- openResult{body, err}
+		}()
+		select {
+		case <-reads:
+		case r := <-result:
+			t.Fatalf("a stalled read must time out: transfer ended early: body %q err %v", r.body, r.err)
+		}
+		if !clock.advance(budget) {
+			t.Fatal("a stalled read must time out with context.DeadlineExceeded: the idle timer was not armed")
+		}
+		r := <-result
+		if !errors.Is(r.err, context.DeadlineExceeded) || !IsTimeout(r.err) {
+			t.Fatalf("a stalled read must time out with context.DeadlineExceeded: body %q err %v", r.body, r.err)
 		}
 	})
 	// The headers and the first body byte are two waits. 0.9s then 0.4s under a
