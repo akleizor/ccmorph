@@ -114,7 +114,10 @@ var hopByHop = map[string]bool{
 // bigBody is the request size past which the shim returns freed memory to the OS.
 const bigBody = 1 << 20
 
-const internalPrefix = "x-ccmorph-"
+const (
+	internalPrefix   = "x-ccmorph-"
+	mappedFromHeader = "x-ccmorph-mapped-from"
+)
 
 var outcomes = []string{"accepted", "rejected", "escalated", "parked"}
 
@@ -552,9 +555,17 @@ func (s *Server) relay(rq *request) {
 	isPost := rq.r.Method == "POST"
 	isMessagePost := isPost && rq.path == pathMessages
 	isModelPost := isMessagePost
-	if !isModelPost && isPost && rq.path == pathCount && s.Routes != nil && len(s.Routes.modelMap) > 0 {
+	mappedFrom := ""
+	if isPost && (isMessagePost || rq.path == pathCount) && len(body) > 0 && s.Routes != nil && len(s.Routes.modelMap) > 0 {
 		if m, ok := requestedModel(docOf()); ok {
-			_, isModelPost = s.Routes.mappingTarget(m)
+			mappedFrom = s.alreadyMapped(rq.header, m)
+			if !isModelPost {
+				if mappedFrom != "" {
+					isModelPost = true
+				} else {
+					_, isModelPost = s.Routes.mappingTarget(m)
+				}
+			}
 		}
 	}
 	var sidecar *UsageSidecar
@@ -569,14 +580,23 @@ func (s *Server) relay(rq *request) {
 		}
 		// The client's choice, before any explicit map or family resolution.
 		if sidecar != nil || s.Routes.command == nil {
-			if m, ok := requestedModel(docOf()); ok {
+			if mappedFrom != "" {
+				m := mappedFrom
+				requested = &m
+			} else if m, ok := requestedModel(docOf()); ok {
 				requested = &m
 			}
 		}
 		if sidecar != nil {
 			sidecar = sidecar.tagged(tagsOf(rq.header))
 		}
-		body, d, answerAs = s.resolve(body, docOf(), key)
+		if mappedFrom != "" {
+			// Edge proxy already applied this single-hop model_map entry; keep
+			// the mapped wire model and preserve the pre-map picker identity.
+			answerAs = mappedFrom
+		} else {
+			body, d, answerAs = s.resolve(body, docOf(), key)
+		}
 		if sidecar != nil {
 			if m, ok := requestedModel(d); ok {
 				sidecar.served = &m
@@ -965,6 +985,20 @@ func (s *Server) open(rq *request, body []byte) (*upstream, error) {
 	stopTimer()
 	up := &upstream{resp: resp, timer: timer, ctx: ctx, cancel: cancel, stall: s.Stall}
 	return up, nil
+}
+
+// alreadyMapped returns the pre-map model_map key when an upstream edge proxy
+// already applied the single-hop rewrite for this request, verified against
+// this shim's own model_map and the body's current model id.
+func (s *Server) alreadyMapped(h http.Header, bodyModel string) string {
+	from := modelid.TrimWindowMarker(strings.TrimSpace(h.Get(mappedFromHeader)))
+	if from == "" {
+		return ""
+	}
+	if target, ok := s.Routes.mappingTarget(from); ok && modelid.TrimWindowMarker(target) == modelid.TrimWindowMarker(bodyModel) {
+		return from
+	}
+	return ""
 }
 
 // resolve is (body to send, its doc, Anthropic id to answer as). It never

@@ -55,6 +55,7 @@ type producer struct {
 type loopPin struct {
 	producer
 	via          string
+	mappedFrom   string // pre-map model_map key when this pin's model came from model_map
 	seen         time.Time
 	forkCross    bool // true when a claimed fork crossed producers on Turn 1
 	mixedHistory bool // true once this session has switched between different producers

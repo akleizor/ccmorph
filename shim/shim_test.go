@@ -1300,6 +1300,67 @@ func TestInternalHeadersAndHooksNeverReachUpstream(t *testing.T) {
 	}
 }
 
+func TestShimSkipsDoubleModelMapWhenEdgeAlreadyMapped(t *testing.T) {
+	stateHome(t)
+	s := NewServer("http://up.invalid")
+	var gotBody []byte
+	var gotHdr http.Header
+	s.remote = &http.Client{Transport: roundTrip(func(r *http.Request) *http.Response {
+		if r.URL.Path == "/v1/messages" {
+			gotBody, _ = io.ReadAll(r.Body)
+			gotHdr = r.Header.Clone()
+		}
+		body := `{"id":"msg_1","type":"message","model":"upstream-echo","usage":{"input_tokens":1}}`
+		return &http.Response{
+			StatusCode: 200, Status: "200 OK",
+			Header:        http.Header{"Content-Type": []string{"application/json"}},
+			Body:          io.NopCloser(strings.NewReader(body)),
+			ContentLength: int64(len(body)),
+		}
+	})}
+	sum := sha256.Sum256([]byte("k"))
+	spec := `{"profile":"p","identity":"i","upstream":"http://up.invalid","timeout":1,"key_sha256":"` +
+		hex.EncodeToString(sum[:]) + `","model_map":{"a":"b","b":"c","x":"y","y":"x"}}`
+	routes, err := newModelRoutes(spec, s.remote)
+	if err != nil {
+		t.Fatal(err)
+	}
+	routes.usage.prices = nil
+	s.Routes = routes
+
+	for _, tc := range []struct {
+		name       string
+		sentModel  string
+		mappedFrom string
+		wantUp     string
+		wantResp   string
+	}{
+		{"chained map stays single hop", "b", "a", `"model":"b"`, `"model": "a"`},
+		{"swapped map stays single hop", "y", "x", `"model":"y"`, `"model": "x"`},
+		{"mismatched header falls back to normal map", "b", "x", `"model":"c"`, `"model": "b"`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			req := httptest.NewRequest("POST", "/v1/messages", strings.NewReader(`{"model":"`+tc.sentModel+`","messages":[]}`))
+			req.Header.Set("x-api-key", "k")
+			req.Header.Set(mappedFromHeader, tc.mappedFrom)
+			rec := httptest.NewRecorder()
+			s.ServeHTTP(rec, req)
+			if rec.Code != 200 {
+				t.Fatalf("status=%d body=%s", rec.Code, rec.Body.String())
+			}
+			if !strings.Contains(string(gotBody), tc.wantUp) {
+				t.Fatalf("upstream body = %s, want %s", gotBody, tc.wantUp)
+			}
+			if gotHdr.Get(mappedFromHeader) != "" {
+				t.Fatalf("internal %s header leaked upstream: %v", mappedFromHeader, gotHdr)
+			}
+			if !strings.Contains(rec.Body.String(), tc.wantResp) {
+				t.Fatalf("response body = %s, want %s", rec.Body.String(), tc.wantResp)
+			}
+		})
+	}
+}
+
 func TestUnsupportedMethodIsAnsweredByTheShimAlone(t *testing.T) {
 	// The direct route's readiness probe is a HEAD (issue #357): the shim
 	// answers the methods it does not relay itself, so the probe needs no
