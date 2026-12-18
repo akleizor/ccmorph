@@ -236,6 +236,63 @@ func TestAnUnrelatedRefusalQuotingTheWordsIsEchoed(t *testing.T) {
 	}
 }
 
+// Gateways that wrap Vertex's raw error JSON (or array) inside a string
+// detailMsg field get the same one-line diagnostic instead of leaking the raw
+// escaped payload, while unrelated 400s quoting the phrase inside detailMsg
+// stay untouched.
+func TestThoughtSignatureRefusalUnwrapsDetailMsgAndVertexArray(t *testing.T) {
+	vertexArray := `[{"error":{"code":400,"message":"Function call is missing a thought_signature in functionCall parts. Additional data, function call ` + "`default_api:Bash`" + `, position 2.","status":"INVALID_ARGUMENT"}}]`
+	wrapped, err := json.Marshal(map[string]any{
+		"code":          400,
+		"msg":           "client_error",
+		"error_code":    "400",
+		"error_message": "client_error",
+		"detailMsg":     "vertex-gemini 400 client error " + vertexArray,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	prefixed, err := json.Marshal(map[string]any{
+		"code":      400,
+		"detailMsg": `[upstream] {"error":{"code":400,"message":"Function call is missing a thought_signature in functionCall parts. Additional data, function call ` + "`default_api:Bash`" + `, position 2."}}`,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for name, payload := range map[string]string{
+		"vertex_array":     vertexArray,
+		"detailMsg_array":  string(wrapped),
+		"detailMsg_prefix": string(prefixed),
+	} {
+		t.Run(name, func(t *testing.T) {
+			up := refusing(400, payload)
+			defer up.Close()
+			status, got := postMessages(t, NewServer(up.URL))
+			if status != 400 {
+				t.Fatalf("status %d", status)
+			}
+			msg := oneLineError(t, got)
+			if !strings.Contains(msg, "/clear") {
+				t.Fatalf("expected recovery hint in %q", msg)
+			}
+			msgTrans := oneLineError(t, string(thoughtSignatureRefusal([]byte(payload), true)))
+			if !strings.Contains(msgTrans, "upstream gateway dropped it") || !strings.Contains(msgTrans, "/clear") {
+				t.Fatalf("expected gateway fallback hint in %q", msgTrans)
+			}
+		})
+	}
+	quotedInDetail, err := json.Marshal(map[string]any{
+		"code":      400,
+		"detailMsg": `vertex-gemini 400 client error [{"error":{"code":400,"message":"Invalid enum value: [\"Function call is missing a thought_signature in functionCall parts.\"]"}}]`,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := string(thoughtSignatureRefusal(quotedInDetail, false)); got != string(quotedInDetail) {
+		t.Fatalf("rewrote unrelated detailMsg refusal: %s", got)
+	}
+}
+
 // A resend refused with a retryable status is passed through, never replaced by
 // the first 400, and the breaker records the failure it saw.
 func TestAResendRefusedWith429KeepsThe429(t *testing.T) {
