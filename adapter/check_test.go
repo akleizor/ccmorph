@@ -124,7 +124,7 @@ func TestCheckOAuthSendsTheSubscriptionHeaders(t *testing.T) {
 func TestCachedRouteReadsTheClassificationCache(t *testing.T) {
 	dir, base := t.TempDir(), "https://gw.example"
 	cap0 := 0
-	rows := []Row{{Model: "g", Dialect: "chat-noreason", Cap: &cap0}, {Model: "c", Dialect: "anthropic", Cap: &cap0},
+	rows := []Row{{Model: "g", Dialect: "chat-noreason", Cap: &cap0, ProbedAt: nowFn().Unix()}, {Model: "c", Dialect: "anthropic", Cap: &cap0},
 		{Model: "u", Dialect: "unusable", Cap: &cap0}}
 	if err := writeCache(cachePath(dir, base), base, rows); err != nil {
 		t.Fatal(err)
