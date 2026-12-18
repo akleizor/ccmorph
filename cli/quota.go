@@ -303,12 +303,12 @@ func (l *launcher) quotaInput(names []string) string {
 		case "token":
 			row(n, "token", dir, f["token"])
 		case "provider":
-			// An agy route keeps its own sign-in in the CLI and reports its own
-			// plan, so the read needs nothing from the profile but the command.
-			switch f["provider"] {
-			case "agy":
-				row(n, "agy", "agy", "")
-			case "codex", "antigravity":
+			provider := f["provider"]
+			driver := util.BridgeDriverFor(provider)
+			switch {
+			case driver.QuotaCommand != "":
+				row(n, provider, driver.QuotaCommand, "")
+			case provider == "codex" || provider == "antigravity":
 				if auth, ok := l.authDirQuiet(n); ok {
 					row(n, f["provider"], auth, "")
 				} else {

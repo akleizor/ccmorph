@@ -19,7 +19,7 @@ import (
 // already printed its own reason.
 var ErrBridgeNotStarted = errors.New("bridge did not start")
 
-// SharedBridge is a provider profile's one cliproxyapi, used by every session of
+// SharedBridge is a provider profile's shared daemon, used by every session of
 // that profile. OpenAI refresh tokens are single-use and cliproxyapi joins
 // concurrent refreshes only inside one process, so two bridges on one auth
 // directory send the same refresh token and the second gets
@@ -32,7 +32,7 @@ type SharedBridge struct {
 }
 
 // BridgeHoldersPath is the per-bridge shared lock file inside tmp so a
-// superseded agy-serve knows whether any holder still uses this specific bridge
+// superseded daemon knows whether any holder still uses this specific bridge
 // instance even while newer holders keep the profile-wide .users lock held.
 func BridgeHoldersPath(tmp string) string {
 	if tmp == "" {
@@ -88,63 +88,6 @@ func lockFile(path string, how int) (*os.File, error) {
 // that never answers to model a slow bridge.
 var probeBridge = listsModel
 
-// probeAgyCore reads a live agy-serve bridge's /health response and binary
-// identity header; ok is false on any transport error or non-200 status so a
-// transient probe blip never marks a healthy bridge stale.
-var probeAgyCore = probeHealth
-
-// selfCoreID returns this ccmorph-core binary's identity; a test swaps it to
-// model a binary upgrade without replacing the test binary on disk.
-var selfCoreID = CurrentCoreIdentity
-
-// isAgyBridge reports whether pid runs ccmorph-core's built-in agy-serve bridge
-// rather than an external cliproxyapi process.
-func isAgyBridge(pid int) bool {
-	if pid <= 0 {
-		return false
-	}
-	argv, ok := argvOfPID(pid)
-	return ok && len(argv) >= 2 && argv[1] == "agy-serve"
-}
-
-// staleAgyBridge reports whether a live agy-serve bridge was started from a
-// strictly older ccmorph-core binary than the caller (e.g. after a Homebrew
-// upgrade), or from a binary path that has since been removed from disk (e.g.
-// after brew cleanup, reinstall, or downgrade). External cliproxyapi bridges,
-// transient /health probe failures, and live newer bridges are never marked
-// stale here.
-func staleAgyBridge(pid, port, tmp string) bool {
-	n, err := strconv.Atoi(pid)
-	if err != nil || !isAgyBridge(n) {
-		return false
-	}
-	if yours, _ := owns(n, tmp); !yours {
-		return false
-	}
-	want := selfCoreID()
-	if want == "" {
-		return false
-	}
-	got, ok := probeAgyCore(port)
-	if !ok {
-		return false
-	}
-	if IsCoreIdentityOlder(got, want) {
-		return true
-	}
-	// If the live bridge's own binary path was removed from disk (e.g. Cellar
-	// cleanup after reinstall/downgrade) and its identity differs from ours,
-	// replace it even when semver/mtime did not strictly increase.
-	if got != want {
-		if argv, aok := argvOfPID(n); aok && len(argv) > 0 && filepath.IsAbs(argv[0]) {
-			if _, serr := os.Stat(argv[0]); os.IsNotExist(serr) {
-				return true
-			}
-		}
-	}
-	return false
-}
-
 // bridgeProbeTries bounds how often a launch asks a recorded bridge whether it
 // serves before the record counts as dead.
 const bridgeProbeTries = 3
@@ -189,21 +132,6 @@ func othersHold(path string) bool {
 	return syscall.Flock(int(f.Fd()), syscall.LOCK_EX|syscall.LOCK_NB) != nil
 }
 
-// staleClipBridgeProxy reports whether an existing cliproxyapi bridge's
-// rendered config.yaml was written with a different top-level proxy-url than
-// ProviderProxy(confPath) resolves now. Non-cliproxyapi bridges (such as
-// agy-serve) carry no config.yaml and return false.
-func staleClipBridgeProxy(tmp, confPath string) bool {
-	if tmp == "" {
-		return false
-	}
-	raw, err := os.ReadFile(filepath.Join(tmp, "config.yaml"))
-	if err != nil {
-		return false
-	}
-	return parseConfigProxy(string(raw)) != ProviderProxy(confPath)
-}
-
 // AcquireBridge returns the profile's running bridge, or starts one with start.
 // Files <root>/.<name>.bridge{,.lock,.users} hold its handle, the start/stop
 // mutex and the users' shared locks. Ok is false when start failed; err names
@@ -229,29 +157,25 @@ func AcquireBridge(root, name string, start func() (pid, port, key, tmp string, 
 	confPath := filepath.Join(filepath.Dir(root), name+".conf")
 	if raw, err := os.ReadFile(base); err == nil {
 		pid, port, key, tmp, ok := parseHandle(string(raw))
-		if ok && answers(pid, port, key, tmp, held) {
-			if staleAgyBridge(pid, port, tmp) {
-				// An agy-serve started by a strictly older ccmorph-core binary must
-				// not keep serving upgraded launches. Start and record the fresh
-				// bridge FIRST so a failed launch never turns an upgrade check into
-				// an outage. Once recorded: if nobody else held the old bridge, stop
-				// it right away; if another live session still holds it, leave it
-				// for in-flight turns (agy-serve self-retires once superseded + idle).
-				if !held {
+		if ok {
+			if alive, argv, argvOK, coreID, hasCoreID := probeLiveBridge(pid, port, key, tmp, held); alive {
+				driver, stale := staleDriver(argv, argvOK, port, tmp, confPath, coreID, hasCoreID, held)
+				// Exclusive refreshers must never overlap (#250). A supersedable
+				// daemon instead stays up until publication succeeds, then drains
+				// in-flight holders and self-retires even if the launcher dies.
+				if !stale {
+					b.PID, b.Port, b.Key, b.TmpDir = pid, port, key, tmp
+					b.instanceUsers = acquireInstanceHold(tmp)
+					return b, true, nil
+				}
+				if driver.replaceBeforeStart {
+					stopIfOurs(pid, tmp)
+				} else if !held {
 					replacePID, replaceTmp = pid, tmp
 				}
-			} else if !held && staleClipBridgeProxy(tmp, confPath) {
-				// An idle cliproxyapi bridge whose proxy-url no longer matches the
-				// current proxy setting is stopped BEFORE starting its replacement
-				// so two cliproxyapi processes never share the same auth dir (#250).
-				stopIfOurs(pid, tmp)
 			} else {
-				b.PID, b.Port, b.Key, b.TmpDir = pid, port, key, tmp
-				b.instanceUsers = acquireInstanceHold(tmp)
-				return b, true, nil
+				stopIfOurs(pid, tmp) // a stuck bridge would still refresh the token
 			}
-		} else if ok {
-			stopIfOurs(pid, tmp) // a stuck bridge would still refresh the token
 		} else if held {
 			users.Close()
 			return nil, false, fmt.Errorf("the bridge record %s cannot be read while another session of '%s' uses it; quit that session, or remove the file once none runs", base, name)
@@ -273,6 +197,9 @@ func AcquireBridge(root, name string, start func() (pid, port, key, tmp string, 
 		}
 		n, _ := strconv.Atoi(pid)
 		bridgeStop(n, tmp, filepath.Join(root, name))
+		if replacePID != "" {
+			stopIfOurs(replacePID, replaceTmp)
+		}
 		os.Remove(base)
 		users.Close()
 		return nil, false, fmt.Errorf("could not record the bridge for '%s' in %s (%v); stopped it, so no second bridge shares its login", name, base, werr)
@@ -290,8 +217,7 @@ var argvOfPID = argvOf
 
 // owns is whether pid still runs the bridge whose scratch dir is tmp, read from
 // that pid's own argv, never a reused PID: one read of one process, not a walk
-// of every process on the machine. A cliproxyapi bridge carries
-// <tmp>/config.yaml in its argv; the core's agy bridge carries --tmp <tmp>.
+// of every process on the machine. The driver matches its scratch operand.
 // known is false when the read cannot answer for pid: no argv was read while
 // the pid exists, as an unreadable table or a row without arguments gives. A
 // pid that is certainly gone is dead; doubt is read as alive, the way
@@ -302,12 +228,7 @@ func owns(pid int, tmp string) (yours, known bool) {
 	}
 	argv, ok := argvOfPID(pid)
 	if ok {
-		for i := 0; i+1 < len(argv); i++ {
-			if argv[i] == "--tmp" && argv[i+1] == tmp {
-				return true, true
-			}
-		}
-		return strings.Contains(strings.Join(argv, " "), filepath.Join(tmp, "config.yaml")), true
+		return driverForArgv(argv).ownsArgv(argv, tmp), true
 	}
 	if proc.Probe(pid) == proc.Gone {
 		return false, true // the pid is gone: dead, not doubt
@@ -404,38 +325,34 @@ func retirable(pid, tmp string) (n int, ok bool) {
 // joining a slow bridge keeps one refresher, while killing it and starting a
 // second signs the profile out (#294). Without a holder alive, a bounded retry
 // is what says dead; a table that could not answer for the PID is not death.
-func answers(pid, port, key, tmp string, held bool) bool {
+// probeLiveBridge checks whether the recorded bridge serves, returning the
+// already-read process argv and health identity so staleness checks reuse them
+// without repeating the process-table read or /health round-trip.
+func probeLiveBridge(pid, port, key, tmp string, held bool) (alive bool, argv []string, argvOK bool, coreID string, hasCoreID bool) {
 	n, _ := strconv.Atoi(pid)
-	agy := isAgyBridge(n)
+	argv, argvOK = argvOfPID(n)
+	driver := driverForArgv(argv)
 	doubt := false
 	for i := 0; i < bridgeProbeTries; i++ {
-		if agy {
-			// Probe agy-serve via /health so slow `agy models` refreshes (>5s)
-			// never kill a healthy bridge. Fall back to probeBridge only if /health
-			// fails (e.g. an older binary or transient /health blip).
-			if _, ok := probeAgyCore(port); ok {
-				return true
-			}
-		}
-		if probeBridge(port, key) {
-			return true
+		if ok, id, hasID := driver.answers(port, key); ok {
+			return true, argv, argvOK, id, hasID
 		}
 		yours, known := owns(n, tmp)
 		if known && !yours {
-			return false // dead or a reused PID: nothing to wait for
+			return false, nil, false, "", false // dead or a reused PID: nothing to wait for
 		}
 		if held {
-			return true
+			return true, argv, argvOK, "", false
 		}
 		doubt = !known
 	}
 	// Doubt is not death: a table that could not answer never makes a launch
 	// start a second bridge on the same auth dir.
-	return doubt
+	return doubt, argv, argvOK, "", false
 }
 
 // stopIfOurs stops a recorded bridge only while that PID still runs the
-// cliproxyapi whose config lives in tmp, never a reused PID. A read that
+// daemon whose scratch directory is tmp, never a reused PID. A read that
 // cannot answer proves neither death nor ownership, so it stops nothing and
 // leaves the config for the bridge that may still run it.
 func stopIfOurs(pid, tmp string) {

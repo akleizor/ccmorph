@@ -201,7 +201,7 @@ func TestAnswersDoesNotWalkTheWholeProcessTable(t *testing.T) {
 	sysctlTable = func() (map[int]psRow, bool) { walks++; return orig() }
 	t.Cleanup(func() { sysctlTable = orig })
 
-	if answers(strconv.Itoa(cmd.Process.Pid), "4100", "k", tmp, false) {
+	if alive, _, _, _, _ := probeLiveBridge(strconv.Itoa(cmd.Process.Pid), "4100", "k", tmp, false); alive {
 		t.Fatal("a bridge that never answers must not read as serving")
 	}
 	if probes != bridgeProbeTries {
@@ -1673,7 +1673,8 @@ func TestAcquireBridgeReplacesStaleAgyServe(t *testing.T) {
 			}
 			return origArgv(pid)
 		}
-		if !staleAgyBridge(strconv.Itoa(oldCmd.Process.Pid), "54314", oldTmp) {
+		argv, ok := argvOfPID(oldCmd.Process.Pid)
+		if _, stale := staleDriver(argv, ok, "54314", oldTmp, "", "", false, false); !stale {
 			t.Fatal("live agy-serve whose binary path was removed from disk must be marked stale")
 		}
 	})

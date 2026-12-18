@@ -5,7 +5,6 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
-	"time"
 
 	"github.com/akleizor/ccmorph/adapter"
 	"github.com/akleizor/ccmorph/profile"
@@ -74,10 +73,8 @@ func (l *launcher) check(args []string) int {
 			r = adapter.CheckResult{Route: "anthropic", Note: "the provider bridge did not start"}
 		} else {
 			defer l.providerStop()
-			if util.ProviderOf(l.conf(name)) == "agy" {
-				// An agy turn is an agent run, not a dialect probe: give the
-				// check minutes, not a minute.
-				adapter.SetProbeTimeout(5 * time.Minute)
+			if timeout := util.BridgeDriverForConf(l.conf(name)).CheckTimeout; timeout > 0 {
+				adapter.SetProbeTimeout(timeout)
 			}
 			r = adapter.Check("http://127.0.0.1:"+l.providerPort, l.providerKey, wire, "", false, anthropic)
 		}

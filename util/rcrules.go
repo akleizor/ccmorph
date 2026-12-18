@@ -75,7 +75,12 @@ func rcConf(args []string, _ io.Reader, out, errw io.Writer) int {
 		return 1
 	}
 	for _, f := range fields {
-		fmt.Fprintf(out, "%s=%s\n", f, conf[f])
+		value := conf[f]
+		// Derived from the validated profile, never a user-supplied stamp.
+		if f == "bridge_core_stamped" {
+			value = strconv.FormatBool(conf["type"] == "provider" && BridgeDriverFor(conf["provider"]).CoreStamped)
+		}
+		fmt.Fprintf(out, "%s=%s\n", f, value)
 	}
 	return 0
 }

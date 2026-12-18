@@ -1119,7 +1119,7 @@ func (l *launcher) carrySession(id, dst string) bool {
 // name should strip synthetic "agy-thought" thinking signatures: true for every
 // target except provider=agy itself (including other type=provider profiles).
 func (l *launcher) sanitizeForeignThinkingFor(name string, isProvider bool) bool {
-	return !isProvider || util.ProviderOf(l.conf(name)) != "agy"
+	return !isProvider || !util.BridgeDriverForConf(l.conf(name)).OwnsPlaceholderThinking
 }
 
 // carrySessionFor carries session <id> into dst. When sanitizeForeignThinking
@@ -1931,29 +1931,8 @@ func (l *launcher) providerStartRefusal(name string) string {
 }
 
 func bridgeRefusal(dir, name string) string {
-	// An agy route is served by the core's own adapter and keeps its sign-in
-	// in the Antigravity CLI, so it needs neither cliproxyapi nor an auth dir.
-	if util.ProviderOf(filepath.Join(dir, name+".conf")) == "agy" {
-		if _, err := exec.LookPath("agy"); err != nil {
-			return "agy not found on PATH — install the Antigravity CLI"
-		}
-		return ""
-	}
-	if _, err := exec.LookPath("cliproxyapi"); err != nil {
-		return "cliproxyapi not found — install it: " + util.ClipInstallStep()
-	}
-	root := filepath.Join(dir, "auth")
-	if fi, err := os.Lstat(root); err == nil && fi.Mode()&os.ModeSymlink != 0 {
-		return "auth directory root is a symlink, refusing: " + root
-	}
-	auth := filepath.Join(root, name)
-	if fi, err := os.Lstat(auth); err == nil && fi.Mode()&os.ModeSymlink != 0 {
-		return "auth directory for '" + name + "' is a symlink, refusing: " + auth
-	}
-	if fi, err := os.Stat(auth); err != nil || !fi.IsDir() {
-		return "no auth directory for '" + name + "' — run: ccmorph login " + name
-	}
-	return ""
+	_, why := util.BridgeDriverForConf(filepath.Join(dir, name+".conf")).CheckPrereq(dir, name)
+	return why
 }
 
 // acquireBridge starts or joins the profile's shared bridge and holds this
@@ -1961,10 +1940,10 @@ func bridgeRefusal(dir, name string) string {
 // launcher state, so the agent proxy's goroutines may call it; the bridge's own
 // notices go to errw.
 func acquireBridge(dir, libexec, logPath, name string, errw io.Writer) (*util.SharedBridge, error) {
-	if why := bridgeRefusal(dir, name); why != "" {
+	bin, why := util.BridgeDriverForConf(filepath.Join(dir, name+".conf")).CheckPrereq(dir, name)
+	if why != "" {
 		return nil, errors.New(why)
 	}
-	bin, _ := exec.LookPath("cliproxyapi")
 	root := filepath.Join(dir, "auth")
 	auth := filepath.Join(root, name)
 	start := func() (pid, port, key, tmp string, ok bool) {
@@ -2339,7 +2318,7 @@ func (l *launcher) modelKnown(name, want string) int {
 	if !ok || profile.Validate(name, f) != nil {
 		return 2
 	}
-	if f["type"] == "provider" && (f["provider"] == "agy" || f["provider"] == "antigravity") {
+	if f["type"] == "provider" && util.BridgeDriverFor(f["provider"]).UsesDiscoveredCatalog {
 		if ctxwindow.RouteKnown(f, want) {
 			return int(util.ServedYes)
 		}
