@@ -7,6 +7,12 @@
 
 ## Unreleased
 
+## v0.6.40 — 2026-12-18
+
+### Fixed
+
+- `budget`, `agentproxy`, `cli`: allow metered ticket launches (`CCMORPH_METERED_BUDGET_MICRO_USD`) when the global agent router is enabled (suppressing cross-profile router hops via `agentproxy.Options.DisableRouting`), validate `--settings` JSON fail-closed instead of rejecting all `--settings` arguments, and guard shared provider bridge launches (`agy`, `codex`) through a per-launch metered `agentproxy` (#1583).
+
 ## v0.6.39 — 2026-12-18
 
 ### Added
