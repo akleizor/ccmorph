@@ -309,7 +309,28 @@ func (l *launcher) resolveLaunch(name string, interactive, native bool, argv []s
 	// walk (#334) tells both from a flag-shaped option value.
 	opensSession := !subcommand && !opensNoSession(args, table)
 
-	if l.ticket != nil && (!opensSession || !needsAdapter || router.Enabled() || os.Getenv("CCMORPH_EDGE_ROUTE_ENV") != "") {
+	if l.ticket.Metered() {
+		if !opensSession || name == "" || isProvider || router.Enabled() || os.Getenv("CCMORPH_EDGE_ROUTE_ENV") != "" {
+			l.err("a metered ticket needs a named gateway or native session without a shared provider bridge, agent router or Remote Control edge")
+			return nil, 1
+		}
+		for i := 0; i < len(args); {
+			step := stepLaunch(args, table, i)
+			if step.opt == "--" {
+				break
+			}
+			opt, _, _ := strings.Cut(args[i], "=")
+			switch opt {
+			case "--settings", "--bg", "--background":
+				l.err("a metered session cannot verify its route with " + opt + "; run in the foreground with profile settings")
+				return nil, 1
+			}
+			i += step.wide
+		}
+		if l.ticket.Remaining > 0 {
+			refreshOwnedPrices("any")
+		}
+	} else if l.ticket != nil && (!opensSession || !needsAdapter || router.Enabled() || os.Getenv("CCMORPH_EDGE_ROUTE_ENV") != "") {
 		l.err("a guarded launch requires a shim-fronted gateway session without the agent router or Remote Control edge routing; select that route or relaunch without the budget knobs")
 		return nil, 1
 	}
@@ -651,6 +672,12 @@ func (l *launcher) runLaunch(p *launchPlan) (*relayNext, int) {
 			if penv, ok = l.route(penv, "", "", true); !ok {
 				return fail()
 			}
+			if l.ticket.Metered() {
+				if addr, _ := envGet(penv, "ANTHROPIC_BASE_URL"); l.guardedAdapterStop == nil || l.adapterPort == "" || addr != "http://127.0.0.1:"+l.adapterPort {
+					l.err("metered gateway did not select its private listener; session not started")
+					return fail()
+				}
+			}
 		} else if !needsAdapter {
 			l.adapterStop()
 		}
@@ -676,8 +703,11 @@ func (l *launcher) runLaunch(p *launchPlan) (*relayNext, int) {
 				setLayers = append(setLayers, k)
 			}
 		}
-		if opensSession && l.ticket == nil {
+		if opensSession && (l.ticket == nil || l.ticket.Metered()) {
 			penv = l.agentProxyEnv(name, penv)
+			if penv == nil {
+				return fail()
+			}
 		}
 		env := append(append(penv, "CCMORPH_SET_ENV="+strings.Join(setLayers, " ")), common...)
 		// The last line before claude starts: the person's first-run answers are

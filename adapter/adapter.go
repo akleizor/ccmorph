@@ -826,7 +826,7 @@ func Main(argv []string) int {
 	// stale profile fails loudly at launch instead of inside the shim.
 	extras := map[string]string{}
 	for k, v := range env {
-		if strings.HasPrefix(k, "CCMORPH_") && k != util.RemainingBudgetEnv && k != util.MaxAttemptBudgetEnv {
+		if strings.HasPrefix(k, "CCMORPH_") && !util.IsTicketBudgetEnv(k) {
 			extras[k] = v
 		}
 	}

@@ -16,7 +16,7 @@ func startPaidForwarder(base, proxy, key string, env map[string]string, budget *
 		return "", err
 	}
 	handler, err := shim.PaidForwarder(base, key, netroute.Parse(proxy), stall,
-		shim.NewTicketAllowance(budget.Remaining, budget.MaxAttempt))
+		shim.NewLaunchAllowance(budget))
 	if err != nil {
 		return "", err
 	}

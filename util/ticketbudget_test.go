@@ -102,3 +102,44 @@ func TestTicketBudgetParser(t *testing.T) {
 }
 
 func ptr(s string) *string { return &s }
+
+func TestMeteredBudget(t *testing.T) {
+	for _, tc := range []struct {
+		raw     string
+		reserve string
+		want    int64
+		hold    int64
+	}{{"0", "", 0, 250000}, {"9223372036854775807", "1", math.MaxInt64, 1}} {
+		env := map[string]string{MeteredBudgetEnv: tc.raw}
+		if tc.reserve != "" {
+			env[MeteredReserveEnv] = tc.reserve
+		}
+		b, err := ParseTicketBudget(fixedLookup(env))
+		if err != nil || !b.Metered() || b.Remaining != tc.want || b.Reserve != tc.hold || b.MaxAttempt != 0 {
+			t.Fatalf("%+v %v", b, err)
+		}
+		if left := WithoutTicketBudget(append(b.adapterEnv(), "X=1")); len(left) != 1 || left[0] != "X=1" {
+			t.Fatal(left)
+		}
+	}
+	for _, key := range []string{MeteredBudgetEnv, MeteredReserveEnv} {
+		for _, bad := range []string{"", "-1", "+1", "1.0", "0e3", "01", " 9", "1 ", "9223372036854775808"} {
+			env := map[string]string{MeteredBudgetEnv: "1"}
+			env[key] = bad
+			if b, err := ParseTicketBudget(fixedLookup(env)); b != nil || err == nil || !strings.Contains(err.Error(), key) {
+				t.Errorf("accepted %s=%q: %v", key, bad, err)
+			}
+		}
+		for _, other := range []string{MaxAttemptBudgetEnv, RemainingBudgetEnv} {
+			_, err := ParseTicketBudget(fixedLookup(map[string]string{key: "1", other: "1"}))
+			if err == nil || !strings.Contains(err.Error(), key) || !strings.Contains(err.Error(), other) {
+				t.Errorf("mixed: %v", err)
+			}
+		}
+	}
+	for _, env := range []map[string]string{{MeteredReserveEnv: "1"}, {MeteredBudgetEnv: "1", MeteredReserveEnv: "0"}} {
+		if _, err := ParseTicketBudget(fixedLookup(env)); err == nil {
+			t.Errorf("accepted %v", env)
+		}
+	}
+}

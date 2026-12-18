@@ -22,6 +22,7 @@ import (
 
 	"github.com/akleizor/ccmorph/netroute"
 	"github.com/akleizor/ccmorph/ordjson"
+	"github.com/akleizor/ccmorph/shim"
 )
 
 // Options is one session's proxy: fixed for its life, so a session that
@@ -59,6 +60,7 @@ type Options struct {
 	// When nil and Profile, ConfDir, or Edge is set, Start builds one from
 	// ConfDir and quota.MonthSpendUSD.
 	Budget *BudgetGate
+	Ticket *shim.TicketAllowance
 }
 
 // Proxy is one session's agent proxy.
@@ -81,6 +83,7 @@ var firstParty = &url.URL{Scheme: "https", Host: anthropicHost}
 type ctxKey struct{}
 
 type decision struct {
+	lease  *shim.Lease
 	url    *url.URL
 	target *Target
 	pick   Pick
@@ -121,6 +124,9 @@ func dialedAddr(conn net.Conn) string {
 
 // Start listens on a loopback port and serves until Close.
 func Start(ca *CA, o Options) (*Proxy, error) {
+	if o.Ticket != nil && o.Edge != nil {
+		return nil, fmt.Errorf("a shared edge cannot enforce a per-launch ticket")
+	}
 	if o.Logf == nil {
 		o.Logf = func(string, ...any) {}
 	}
@@ -153,6 +159,9 @@ func Start(ca *CA, o Options) (*Proxy, error) {
 	}
 	tr.TLSClientConfig = o.TLS
 	tr.ForceAttemptHTTP2 = true
+	if o.Ticket != nil {
+		tr.DisableKeepAlives = true
+	}
 	dial := tr.DialContext
 	tr.DialContext = func(ctx context.Context, network, addr string) (net.Conn, error) {
 		c, err := dial(ctx, network, addr)
@@ -171,15 +180,22 @@ func Start(ca *CA, o Options) (*Proxy, error) {
 		Rewrite: func(pr *httputil.ProxyRequest) {
 			d := pr.In.Context().Value(ctxKey{}).(*decision)
 			applyDecision(pr.Out, d)
+			if d.lease != nil {
+				pr.Out.Header.Set("Accept-Encoding", "identity")
+			}
 		},
 		ModifyResponse: func(r *http.Response) error {
 			d := r.Request.Context().Value(ctxKey{}).(*decision)
-			if d.trackBudget && p.budget != nil && d.billedProfile != "" && r.StatusCode >= 200 && r.StatusCode < 300 && r.Body != nil {
+			var pending func(string, int64, int64, int64, int64)
+			if d.trackBudget && p.budget != nil && d.billedProfile != "" {
 				prof := d.billedProfile
-				r.Body = newUsageTapReader(r.Body, r.Header.Get("Content-Type"), r.Header.Get("Content-Encoding"),
-					func(model string, in, cacheRead, cacheWrite, out int64) {
-						p.budget.AddPending(prof, model, in, cacheRead, cacheWrite, out)
-					})
+				pending = func(model string, in, cacheRead, cacheWrite, out int64) {
+					p.budget.AddPending(prof, model, in, cacheRead, cacheWrite, out)
+				}
+			}
+			shim.TapUsage(r, d.lease, pending)
+			if p.Ticket != nil && r.StatusCode >= 300 && r.StatusCode < 400 {
+				r.Header.Del("Location")
 			}
 			if d.edge != nil {
 				if d.edge.asked != "" {
@@ -272,6 +288,16 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 // its switch words instead (edge.go).
 func (p *Proxy) forward(w http.ResponseWriter, r *http.Request, u *url.URL) {
 	d := &decision{url: u}
+	billable := false
+	if p.Ticket != nil {
+		path := strings.TrimPrefix(u.Path, originPath(p.Origin))
+		var allowed bool
+		billable, allowed = shim.GuardedOperation(r.Method, path)
+		if !allowed || r.Header.Get("Upgrade") != "" {
+			p.Ticket.Deny(w)
+			return
+		}
+	}
 	if p.Edge != nil {
 		defer func() {
 			if v := recover(); v != nil { // a decision that fails closes the request
@@ -293,7 +319,7 @@ func (p *Proxy) forward(w http.ResponseWriter, r *http.Request, u *url.URL) {
 			d.billedProfile = billingProfile(d.edge.via, p.Profile)
 		}
 	} else if isInference(strings.TrimPrefix(u.Path, originPath(p.Origin))) {
-		if agent := r.Header.Get(AgentHeader); agent != "" {
+		if agent := r.Header.Get(AgentHeader); agent != "" && p.Ticket == nil {
 			pick, ok, err := resolveAgentPick(p.Dir, r.Header.Get(SessionHeader), agent, r.Method == http.MethodPost, func() ([]byte, error) { return d.read(r) })
 			if err != nil {
 				p.Logf("agent proxy: %s %s: %v", r.Method, u.Path, err)
@@ -318,6 +344,14 @@ func (p *Proxy) forward(w http.ResponseWriter, r *http.Request, u *url.URL) {
 		p.Logf("agent proxy: blocked %s %s on %s (monthly budget $%.2f / $%.2f)", r.Method, u.Path, d.billedProfile, spent, limit)
 		writeBudgetError(w, d.billedProfile, spent, limit)
 		return
+	}
+	if billable {
+		var ok bool
+		d.lease, ok = p.Ticket.Acquire()
+		if !ok {
+			p.Ticket.Deny(w)
+			return
+		}
 	}
 	ctx := context.WithValue(r.Context(), ctxKey{}, d)
 	if d.edge != nil {

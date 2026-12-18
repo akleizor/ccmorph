@@ -54,7 +54,7 @@ func Listen(h Hooks, o Options, getenv func(string) string) (*http.Server, net.L
 		}
 	}
 	if b != nil {
-		s.Budget = NewTicketAllowance(b.Remaining, b.MaxAttempt)
+		s.Budget = NewLaunchAllowance(b)
 	}
 	s.Guarded = o.Guarded || b != nil
 	s.setClients()
