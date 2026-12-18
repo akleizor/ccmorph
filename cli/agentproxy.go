@@ -130,7 +130,7 @@ func (l *launcher) agentProxyEnv(name string, env []string) []string {
 		l.log("agent proxy not started: " + err.Error())
 		return env
 	}
-	if !nativeTicket && (inEdge() || (!router.Enabled() && !l.hasMonthlyBudget(name))) {
+	if !nativeTicket && (inEdge() || ((!router.Enabled() || metered) && !l.hasMonthlyBudget(name))) {
 		return env
 	}
 	get := func(k string) string {
@@ -139,7 +139,7 @@ func (l *launcher) agentProxyEnv(name string, env []string) []string {
 		}
 		return os.Getenv(k)
 	}
-	o := agentproxy.Options{Profile: name, ConfDir: l.dir}
+	o := agentproxy.Options{Profile: name, ConfDir: l.dir, DisableRouting: metered}
 	base, _ := envGet(env, "ANTHROPIC_BASE_URL")
 	b, native := nativeBase(base)
 	if nativeTicket {
