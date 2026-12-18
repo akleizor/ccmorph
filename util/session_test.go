@@ -6,6 +6,8 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+
+	"github.com/akleizor/ccmorph/profile"
 )
 
 // A private view that cannot be built must say so and never print the hop's
@@ -202,4 +204,18 @@ func TestClaudeSessionHelperProcess(t *testing.T) {
 	}
 	args := strings.Split(os.Getenv("SESSION_HELPER_ARGS"), "\x1f")
 	os.Exit(claudeSession(args, os.Stdin, os.Stdout, os.Stderr))
+}
+
+func TestMeteredBudgetNeverReachesSession(t *testing.T) {
+	dir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dir, "claude"), []byte("#!/bin/sh\nexec /usr/bin/env\n"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	cmd := exec.Command(os.Args[0], "-test.run=^TestClaudeSessionHelperProcess$")
+	args := []string{"", "", strings.Join(profile.LaunchEnv, " "), "", MeteredReserveEnv + "=2", "--"}
+	cmd.Env = []string{"PATH=" + dir, "GO_WANT_SESSION_HELPER=1", "SESSION_HELPER_ARGS=" + strings.Join(args, "\x1f"), MeteredBudgetEnv + "=1", MeteredReserveEnv + "=1"}
+	out, err := cmd.CombinedOutput()
+	if err != nil || strings.Contains("\n"+string(out), "\nCCMORPH_METERED_") {
+		t.Fatalf("session budget leak or exec failure: %v", err)
+	}
 }

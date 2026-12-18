@@ -87,7 +87,16 @@ var ProxyExemptionEnv = []string{
 // settings.json and never overwritten over a live Remote Control edge session.
 var SessionProxyEnv = append(append([]string{}, ProxyEnv...), ProxyExemptionEnv...)
 
-var LaunchEnv = []string{
+const (
+	RemainingBudgetEnv  = "CCMORPH_REMAINING_BUDGET_MICRO_USD"
+	MaxAttemptBudgetEnv = "CCMORPH_MAX_ATTEMPT_MICRO_USD"
+	MeteredBudgetEnv    = "CCMORPH_METERED_BUDGET_MICRO_USD"
+	MeteredReserveEnv   = "CCMORPH_METERED_RESERVE_MICRO_USD"
+)
+
+var TicketBudgetEnv = []string{RemainingBudgetEnv, MaxAttemptBudgetEnv, MeteredBudgetEnv, MeteredReserveEnv}
+
+var LaunchEnv = append([]string{
 	"ANTHROPIC_MODEL",
 	"CLAUDE_CODE_AUTO_COMPACT_WINDOW",
 	"CCMORPH_ADVISE",
@@ -97,9 +106,7 @@ var LaunchEnv = []string{
 	"_CCMORPH_USAGE_TASK",
 	"_CCMORPH_USAGE_ATTEMPT",
 	"_CCMORPH_USAGE_PARENT",
-	"CCMORPH_REMAINING_BUDGET_MICRO_USD",
-	"CCMORPH_MAX_ATTEMPT_MICRO_USD",
-}
+}, TicketBudgetEnv...)
 
 // ProfileEnv: the keys a conf may set as env.<NAME>; the mapping keys come first.
 var ProfileEnv = append(append([]string{}, MappingEnv...),

@@ -1,0 +1,317 @@
+package shim
+
+import (
+	"bytes"
+	"compress/gzip"
+	"encoding/json"
+	"io"
+	"math/big"
+	"net/http"
+	"strconv"
+	"strings"
+	"sync"
+)
+
+// TapUsage shares one bounded wire observer between the monthly gate and the
+// per-attempt lease. Neither needs a receipt, a response id or a Stop hook.
+func TapUsage(r *http.Response, lease *Lease, pending func(string, int64, int64, int64, int64)) {
+	if r.Body == nil || (lease == nil && pending == nil) {
+		return
+	}
+	success := r.StatusCode >= 200 && r.StatusCode < 300
+	sse := strings.Contains(strings.ToLower(r.Header.Get("Content-Type")), "text/event-stream")
+	// Only a complete, pre-inference refusal with no usage can release a hold.
+	refused := !sse && (r.StatusCode == 400 || r.StatusCode == 401 || r.StatusCode == 403 || r.StatusCode == 404 || r.StatusCode == 429)
+	if !success && (!refused || lease == nil) {
+		return
+	}
+	r.Body = &usageTapReader{ReadCloser: r.Body, lease: lease, pending: pending, sse: sse, refused: refused, gz: strings.EqualFold(r.Header.Get("Content-Encoding"), "gzip"), left: r.ContentLength}
+}
+
+const maxJSONCapture = 4 << 20
+
+type usageTapReader struct {
+	io.ReadCloser
+	lease                           *Lease
+	pending                         func(string, int64, int64, int64, int64)
+	sse, gz, refused, invalid, done bool
+	left                            int64
+	buf                             []byte
+	once                            sync.Once
+	model                           string
+	usage                           wireUsage
+}
+
+type wireUsage struct {
+	Input    *int64 `json:"input_tokens"`
+	Output   *int64 `json:"output_tokens"`
+	Read     int64  `json:"cache_read_input_tokens"`
+	Write    int64  `json:"cache_creation_input_tokens"`
+	Creation struct {
+		Hour int64 `json:"ephemeral_1h_input_tokens"`
+	} `json:"cache_creation"`
+	Prompt        *int64 `json:"prompt_tokens"`
+	Completion    *int64 `json:"completion_tokens"`
+	PromptDetails struct {
+		Cached int64 `json:"cached_tokens"`
+	} `json:"prompt_tokens_details"`
+	InputDetails struct {
+		Cached int64 `json:"cached_tokens"`
+	} `json:"input_tokens_details"`
+	Cost json.RawMessage `json:"cost"`
+}
+
+type wireMessage struct {
+	Model string          `json:"model"`
+	Usage json.RawMessage `json:"usage"`
+	Cost  json.RawMessage `json:"cost"`
+}
+
+func (u *usageTapReader) Read(p []byte) (int, error) {
+	n, err := u.ReadCloser.Read(p)
+	if u.done || u.invalid {
+		return n, err
+	}
+	if err != nil && err != io.EOF {
+		u.invalid = true
+		return n, err
+	}
+	if u.left > 0 {
+		u.left -= int64(n)
+		if err == io.EOF && u.left > 0 {
+			u.invalid = true
+			return n, err
+		}
+	}
+	if u.sse && !u.gz {
+		u.scan(p[:n])
+	} else if len(u.buf)+n <= maxJSONCapture {
+		u.buf = append(u.buf, p[:n]...)
+	} else {
+		u.invalid = true
+	}
+	if err == io.EOF || u.left == 0 {
+		u.finish()
+	}
+	return n, err
+}
+
+func (u *usageTapReader) Close() error {
+	// Partial counters still count against a monthly cap, never as a refund.
+	u.report(false)
+	return u.ReadCloser.Close()
+}
+
+func (u *usageTapReader) scan(chunk []byte) {
+	for len(chunk) > 0 && !u.done && !u.invalid {
+		line, rest, whole := bytes.Cut(chunk, []byte{'\n'})
+		if len(u.buf)+len(line) > maxJSONCapture {
+			u.invalid = true
+			return
+		}
+		if !whole {
+			u.buf = append(u.buf, line...)
+			return
+		}
+		if len(u.buf) > 0 {
+			line = append(u.buf, line...)
+			u.buf = nil
+		}
+		_, payload, _, ok := dataPayload(line)
+		if ok {
+			u.event(bytes.TrimSpace(payload))
+		}
+		chunk = rest
+	}
+}
+
+func (u *usageTapReader) event(data []byte) {
+	if bytes.Equal(data, []byte("[DONE]")) {
+		u.report(true)
+		return
+	}
+	var ev struct {
+		wireMessage
+		Type     string          `json:"type"`
+		Message  wireMessage     `json:"message"`
+		Response wireMessage     `json:"response"`
+		Error    json.RawMessage `json:"error"`
+	}
+	if json.Unmarshal(data, &ev) != nil || ev.Type == "error" || ev.Type == "response.failed" || ev.Type == "response.incomplete" || len(ev.Error) > 0 && string(ev.Error) != "null" {
+		u.invalid = true
+		return
+	}
+	switch ev.Type {
+	case "message_start":
+		u.observe(ev.Message)
+	case "response.completed":
+		u.observe(ev.Response)
+	default:
+		u.observe(ev.wireMessage)
+	}
+	if ev.Type == "message_stop" || ev.Type == "response.completed" {
+		u.report(true)
+	}
+}
+
+func (u *usageTapReader) observe(m wireMessage) {
+	if m.Model != "" {
+		u.model = m.Model
+	}
+	// Decoding into the existing value merges cumulative stream updates.
+	if len(m.Usage) > 0 && string(m.Usage) != "null" {
+		if json.Unmarshal(m.Usage, &u.usage) != nil {
+			u.invalid = true
+		}
+	}
+	if len(m.Cost) > 0 {
+		u.usage.Cost = m.Cost
+	}
+}
+
+func (u *usageTapReader) finish() {
+	if u.invalid || u.done {
+		return
+	}
+	if u.gz {
+		gr, err := gzip.NewReader(bytes.NewReader(u.buf))
+		if err != nil {
+			return
+		}
+		raw, err := io.ReadAll(io.LimitReader(gr, maxJSONCapture+1))
+		gr.Close()
+		if err != nil || len(raw) > maxJSONCapture {
+			return
+		}
+		u.buf = nil
+		if u.sse {
+			u.scan(raw)
+		} else {
+			u.buf = raw
+		}
+	}
+	if u.sse {
+		// A final data line need not end in a newline, but must be terminal.
+		if _, payload, _, ok := dataPayload(u.buf); ok {
+			u.event(bytes.TrimSpace(payload))
+		}
+		return
+	}
+	var m wireMessage
+	if len(u.buf) > 0 && json.Unmarshal(u.buf, &m) != nil {
+		return
+	}
+	if u.refused && len(m.Usage) == 0 && len(m.Cost) == 0 {
+		u.lease.settle(0, true)
+		return
+	}
+	if u.refused {
+		return
+	} // Any reported usage makes an error potentially billable.
+	u.observe(m)
+	u.report(true)
+}
+
+func (u *usageTapReader) report(complete bool) {
+	u.once.Do(func() {
+		u.done = true
+		w := u.usage
+		if w.Prompt != nil {
+			w.Input = w.Prompt
+			w.Output = w.Completion
+		}
+		var in, out int64
+		if w.Input != nil {
+			in = *w.Input
+		}
+		if w.Output != nil {
+			out = *w.Output
+		}
+		if u.pending != nil && !u.refused && u.model != "" {
+			u.pending(u.model, in, w.Read, w.Write, out)
+		}
+		if u.lease == nil || !complete || u.invalid {
+			return
+		}
+		if len(w.Cost) > 0 {
+			u.lease.settle(explicitMicro(w.Cost))
+			return
+		}
+		if w.Input == nil || w.Output == nil || u.model == "" {
+			return
+		}
+		cached := max(w.InputDetails.Cached, w.PromptDetails.Cached)
+		if cached < 0 || cached > in || cached > 0 && w.Read != 0 {
+			return
+		}
+		if cached > 0 {
+			in -= cached
+			w.Read = cached
+		}
+		// A background refresh can populate the cache between turns.
+		p, ok := CachedOwnedPriceBook("").lookup(u.model)
+		if !ok {
+			return
+		}
+		u.lease.settle(p.micro(in, w.Read, w.Write, w.Creation.Hour, out))
+	})
+}
+
+// Round only once, up to a whole micro-USD. Decimal rates per million tokens
+// are already micro-USD per token. No binary floating-point balance or sum.
+func ceilMicro(v *big.Rat) (int64, bool) {
+	if v.Sign() < 0 {
+		return 0, false
+	}
+	n, r := new(big.Int).QuoRem(v.Num(), v.Denom(), new(big.Int))
+	if r.Sign() != 0 {
+		n.Add(n, big.NewInt(1))
+	}
+	return n.Int64(), n.IsInt64()
+}
+
+func explicitMicro(raw []byte) (int64, bool) {
+	if len(raw) > 64 || !json.Valid(raw) || len(raw) == 0 || raw[0] < '0' || raw[0] > '9' {
+		return 0, false
+	}
+	if i := bytes.IndexAny(raw, "Ee"); i >= 0 {
+		if _, err := strconv.ParseInt(string(raw[i+1:]), 10, 16); err != nil {
+			return 0, false
+		}
+	}
+	v, ok := new(big.Rat).SetString(string(raw))
+	if !ok {
+		return 0, false
+	}
+	return ceilMicro(v.Mul(v, big.NewRat(1000000, 1)))
+}
+
+func (p price) micro(in, read, write, hour, out int64) (int64, bool) {
+	if write == 0 {
+		write = hour
+	}
+	if hour < 0 || hour > write || (in == 0 && read == 0 && write == 0 && out == 0) {
+		return 0, false
+	}
+	rate := func(v *float64) float64 {
+		if v == nil {
+			return p.Input
+		}
+		return *v
+	}
+	sum := new(big.Rat)
+	for _, part := range []struct {
+		count int64
+		rate  float64
+	}{{in, p.Input}, {out, p.Output}, {read, rate(p.CacheRead)}, {write - hour, rate(p.CacheWrite)}, {hour, p.write1hRate()}} {
+		if part.count < 0 || part.rate < 0 {
+			return 0, false
+		}
+		v, ok := new(big.Rat).SetString(strconv.FormatFloat(part.rate, 'g', -1, 64))
+		if !ok {
+			return 0, false
+		}
+		sum.Add(sum, v.Mul(v, big.NewRat(part.count, 1)))
+	}
+	return ceilMicro(sum)
+}

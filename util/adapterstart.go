@@ -121,8 +121,7 @@ func spawnAdapterProcess(core, profile, model string, lifetime []string, detach 
 	defer ready.Close()
 	cmd := exec.Command(core, argv...)
 	if budget != nil {
-		cmd.Env = append(WithoutTicketBudget(os.Environ()), RemainingBudgetEnv+"="+strconv.FormatInt(budget.Remaining, 10),
-			MaxAttemptBudgetEnv+"="+strconv.FormatInt(budget.MaxAttempt, 10))
+		cmd.Env = append(WithoutTicketBudget(os.Environ()), budget.adapterEnv()...)
 	}
 	devnull, _ := os.Open(os.DevNull)
 	defer devnull.Close()
