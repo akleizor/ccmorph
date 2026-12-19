@@ -526,3 +526,108 @@ def test_shipped_templates_use_generic_names_issue_1218():
     catalogue = (ROOT / "share/model-catalogue.json").read_text(encoding="utf-8")
     assert "openai/gpt-5.6-sol" in catalogue, (
         "the sweep must preserve real upstream catalogue identifiers")
+
+
+ROUTER_SKILL = ROOT / "share/claude-plugin-router/skills/router/SKILL.md"
+AGENT_PIN_SYNTAX = "@ccmorph <profile>[/<model>] [effort=<level>]"
+AGENT_PIN_KEY_VALUE = "@ccmorph profile=... model=... effort=..."
+ROUTER_DISPATCH_NOTE = (
+    "For standalone headless delegation outside a Claude Code session "
+    "(scripts, services, cron), run `ccmorph router dispatch` from the shell."
+)
+ROUTER_DISPATCH_MCP_NOTE = (
+    "It passes `--strict-mcp-config` to the worker by default so headless "
+    "workers skip global MCP servers; pass `-- --mcp-config <file>` to attach "
+    "specific ones."
+)
+ROUTER_DISPATCH_PARAGRAPH = _flatten(ROUTER_DISPATCH_NOTE + " " + ROUTER_DISPATCH_MCP_NOTE)
+
+
+def _router_skill_violations(text):
+    """What keeps the router skill from teaching the native Agent pin.
+
+    It must name the `@ccmorph` pin and key=value forms on the first line of
+    `prompt`, keep `ccmorph router dispatch` for standalone headless use
+    outside a Claude Code session, and never offer shell dispatch for
+    in-session work or explicit second opinions. Every paragraph that mentions
+    dispatch or the shell must be exactly the standalone-headless note, so no
+    extra in-session offer can ride along with the scoped sentence."""
+    problems = []
+    flat = _flatten(text)
+    if AGENT_PIN_SYNTAX not in text:
+        problems.append(f"missing the native Agent pin syntax `{AGENT_PIN_SYNTAX}`")
+    if AGENT_PIN_KEY_VALUE not in text:
+        problems.append(f"missing the key=value pin form `{AGENT_PIN_KEY_VALUE}`")
+    if "first line of `prompt`" not in flat:
+        problems.append("the @ccmorph directive is not documented on the first line of `prompt`")
+    if "native **Agent**" not in flat and "native `Agent`" not in flat:
+        problems.append("missing the native Agent instruction for subagent work")
+    paragraphs = [_flatten(part).strip() for part in re.split(r"\n\s*\n", text) if part.strip()]
+    if not any("@ccmorph" in part and "second opinion" in part.lower() for part in paragraphs):
+        problems.append("explicit second opinions are not routed to the native @ccmorph pin")
+    if not any("dispatch" in part.lower() for part in paragraphs):
+        problems.append("missing the `ccmorph router dispatch` headless note")
+    for part in paragraphs:
+        if part.startswith("#"):
+            continue
+        lowered = part.lower()
+        if ("dispatch" not in lowered and "ccmorph router" not in lowered
+                and not re.search(r"\bshell\b", part, re.I)):
+            continue
+        if part != ROUTER_DISPATCH_PARAGRAPH:
+            problems.append(
+                "router dispatch not scoped to standalone headless delegation or offered "
+                f"for in-session work: {part}")
+    return problems
+
+
+def test_router_skill_documents_native_agent_pin_issue_1598():
+    """#1598: the router skill omitted the native Agent pin and sent explicit
+    second opinions to shell dispatch, so an agent claimed in-session Agent
+    could not choose profile, model and effort. Pin both sentences."""
+    text = ROUTER_SKILL.read_text(encoding="utf-8")
+    assert _router_skill_violations(text) == []
+
+
+def test_router_skill_guard_rejects_missing_pin_and_in_session_dispatch_issue_1598():
+    text = ROUTER_SKILL.read_text(encoding="utf-8")
+    assert _router_skill_violations(text) == []
+    in_conversation_note = ROUTER_DISPATCH_NOTE.replace(
+        "(scripts, services, cron),",
+        "(scripts, services, cron), or for subagent work in this conversation "
+        "when you need a specific profile,")
+    assert in_conversation_note != ROUTER_DISPATCH_NOTE
+    cases = [
+        (text.replace(AGENT_PIN_SYNTAX, "@ccmorph"), "native Agent pin syntax"),
+        (text.replace(AGENT_PIN_KEY_VALUE, "@ccmorph profile=..."), "key=value pin form"),
+        (text.replace("first line of `prompt`", "in `prompt`"), "first line of `prompt`"),
+        (text.replace("native **Agent**", "**Agent**"), "native Agent"),
+        (text.replace("explicit second opinions, ", ""), "second opinions"),
+        (text.replace(ROUTER_DISPATCH_NOTE, in_conversation_note), "in-session work"),
+        (text.replace(ROUTER_DISPATCH_NOTE,
+                      "For standalone headless delegation outside a Claude Code session "
+                      "(or an explicit CLI second opinion), run `ccmorph router dispatch` "
+                      "from the shell."), "in-session work"),
+        (text.replace(ROUTER_DISPATCH_NOTE,
+                      "For standalone headless delegation outside a Claude Code session "
+                      "(scripts, services, cron), run `ccmorph router dispatch` from the shell."
+                      " Use it here when you need a specific model in this conversation."),
+         "in-session work"),
+        (text.replace(ROUTER_DISPATCH_NOTE,
+                      "For standalone headless delegation, run `ccmorph router dispatch` "
+                      "from the shell."), "not scoped"),
+        (text + "\n\nInside a Claude Code session, run `ccmorph router dispatch` from the shell.\n",
+         "in-session work"),
+        (text + "\n\nFor a quick second look in this chat, shell out to `ccmorph router`.\n",
+         "in-session work"),
+        (text + "\n\nWhen you need another model in this conversation, call `ccmorph router` directly.\n",
+         "in-session work"),
+    ]
+    for mutated, expected in cases:
+        assert mutated != text, expected
+        problems = _router_skill_violations(mutated)
+        assert any(expected in problem for problem in problems), (expected, problems)
+    reflowed = text.replace(ROUTER_DISPATCH_NOTE,
+                            ROUTER_DISPATCH_NOTE.replace(", run ", ",\nrun "))
+    assert reflowed != text
+    assert _router_skill_violations(reflowed) == []
