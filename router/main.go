@@ -40,7 +40,7 @@ router's own notes go to stderr; the exit status is the worker's, 124 past
 the deadline. With --dry-run it prints the pick it would make: no worker
 runs, no route is reserved, and report counts nothing for the preview.
 
-  --kind K      writing, search, x, mechanical, code, design, image_gen or vision; with --tier it skips classification
+  --domain D      writing, search, x, mechanical, code, design, image_gen or vision; with --tier it skips classification
   --lang L      use zh for Chinese writing benchmarks
   --tier T      small, mid or top; the effort follows the tier
   --profile P   route only on profile P, never another
@@ -48,7 +48,7 @@ runs, no route is reserved, and report counts nothing for the preview.
   --family F    restrict the shortlist to models of family F; when none
                 qualifies dispatch fails naming F, --dry-run exits 3; refused
                 when --profile and --model are both named
-  --no-decider  never ask the decider or classifier: kind and tier default to
+  --no-decider  never ask the decider or classifier: domain and tier default to
                 code/mid unless given, unlabeled models take their structural
                 family prefix with a neutral prior. With or without this flag, the
                 finished answer is not scored (the caller judges it)
@@ -309,7 +309,7 @@ func statusWith(stdout, stderr io.Writer, refresh bool) int {
 		}
 	}
 	if len(ps) > 0 {
-		statusDecision(stdout, c, ps, now)
+		statusDecision(stdout, c, ps, now, refresh)
 	}
 	for _, n := range notes {
 		fmt.Fprintln(stdout, "  note: "+n)
@@ -362,26 +362,35 @@ func formatOptionLine(o Option) string {
 // for a stated preview, so the screen that asks a person to judge the toggle
 // says what ON would do instead of teaching vocabulary alone (#1212).
 // It asks no decider and writes nothing: labeler is read-only here.
-func statusDecision(w io.Writer, c Config, ps []Profile, now float64) {
-	task := Task{Kind: "writing", Tier: "mid"}
+func statusDecision(w io.Writer, c Config, ps []Profile, now float64, refresh bool) {
+	task := Task{Domain: "writing"}
 	stats := loadBanditStats(readBanditRows(ledgerPath()))
-	// Prefer the usual writing/mid preview, then any task with a floor.
-	index := loadBenchmarks(c.BenchmarksFile)
+	// Prefer the usual writing preview, then any task with a floor.
+	index := loadBenchmarks(c, refresh)
 	pin := index.taskPin(c, task, Request{})
 	if index != nil && pin.floor == nil {
-	preview:
+		var candidates []Task
+		for _, domain := range Domains {
+			if !IsTiered(domain) {
+				candidates = append(candidates, Task{Domain: domain})
+			}
+		}
 		for _, tier := range []string{"mid", "small", "top"} {
-			for _, kind := range Kinds {
-				candidate := Task{Kind: kind, Tier: tier}
-				if p := index.taskPin(c, candidate, Request{}); p.floor != nil {
-					task, pin = candidate, p
-					break preview
+			for _, domain := range Domains {
+				if IsTiered(domain) {
+					candidates = append(candidates, Task{Domain: domain, Tier: tier})
 				}
+			}
+		}
+		for _, candidate := range candidates {
+			if p := index.taskPin(c, candidate, Request{}); p.floor != nil {
+				task, pin = candidate, p
+				break
 			}
 		}
 	}
 	labels := labeler(c, ps, nil, time.Time{}, true)
-	opts, _, err := Options(task, ps, labels, c.Kinds, now, pin)
+	opts, _, err := Options(task, ps, labels, c.Domains, now, pin)
 	pick := "none — no matching profile"
 	if err == nil {
 		pin.score(c, opts, task, stats)
@@ -394,10 +403,10 @@ func statusDecision(w io.Writer, c Config, ps []Profile, now float64) {
 		word = "first pick if enabled"
 	}
 	if pin.floor != nil {
-		fmt.Fprintf(w, "  %s\n  picks in order: configured model order → quota pace and class → lowest cost → highest score.\n  %s (%s/%s, no decider): %s\n", pin.floor.description(), word, task.Kind, task.Tier, pick)
+		fmt.Fprintf(w, "  %s\n  picks in order: configured model order → quota pace and class → lowest cost → highest score.\n  %s (%s, no decider): %s\n", pin.floor.description(), word, task.Label(), pick)
 		return
 	}
-	fmt.Fprintf(w, "  picks in order: configured model order → lowest expected $/pass = (λ·price·tokens + time_value·(T+cold)) / (r·q); ties within max($0.01, 5%%) go to largest runway R, then family rank, then warm cache.\n  %s (writing/mid, no decider): %s\n", word, pick)
+	fmt.Fprintf(w, "  picks in order: configured model order → lowest expected $/pass = (λ·price·tokens + time_value·(T+cold)) / (r·q); ties within max($0.01, 5%%) go to largest runway R, then family rank, then warm cache.\n  %s (writing, no decider): %s\n", word, pick)
 }
 
 // statusLegend defines the words status's table prints, so the table reads
@@ -428,7 +437,7 @@ func task(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 	asJSON, explain, dryRun, cwd := false, false, false, ""
 	// The flags that take a value. Nothing, or another flag, in the value's
 	// place is refused: --profile --dry-run would otherwise run for real (#784).
-	values := map[string]*string{"--effort": &r.Effort, "--kind": &r.Kind, "--lang": &r.Lang, "--tier": &r.Tier,
+	values := map[string]*string{"--effort": &r.Effort, "--domain": &r.Domain, "--lang": &r.Lang, "--tier": &r.Tier,
 		"--profile": &r.Profile, "--model": &r.Model, "--family": &r.Family, "--cwd": &cwd, "--id": &r.ID}
 	for i := 0; i < len(args); i++ {
 		a := args[i]
@@ -493,8 +502,12 @@ func task(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 		fmt.Fprintln(stderr, "usage: "+Usage)
 		return 2
 	}
-	if r.Kind != "" && !slices.Contains(Kinds, r.Kind) || r.Tier != "" && Efforts[r.Tier] == "" {
-		fmt.Fprintln(stderr, "ccmorph: router: --kind is one of", strings.Join(Kinds, ", "), "and --tier one of", strings.Join(Tiers, ", "))
+	if err := r.validateDomainTier(); err != nil {
+		fmt.Fprintln(stderr, "ccmorph: router:", err)
+		return 2
+	}
+	if r.Domain != "" && !slices.Contains(Domains, r.Domain) || r.Tier != "" && Efforts[r.Tier] == "" {
+		fmt.Fprintln(stderr, "ccmorph: router: --domain is one of", strings.Join(Domains, ", "), "and --tier one of", strings.Join(Tiers, ", "))
 		return 2
 	}
 	if !dryRun {
@@ -545,8 +558,8 @@ func task(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 
 func show(w io.Writer, d Decision, explain bool) {
 	if p := d.Pick; p != nil {
-		fmt.Fprintf(w, "→ %s · %s · effort %s\n  %s / %s · %s · %s\n",
-			p.RouterProfile(), p.Model, p.Effort, d.Task.Kind, d.Task.Tier, p.Class, formatOptionMetrics(*p))
+		fmt.Fprintf(w, "→ %s · %s · effort %s\n  %s · %s · %s\n",
+			p.RouterProfile(), p.Model, p.Effort, d.Task.Label(), p.Class, formatOptionMetrics(*p))
 	} else {
 		fmt.Fprintln(w, "no available profile serves this task's family and tier")
 	}
@@ -762,7 +775,9 @@ func recentRoutes(w io.Writer, rows []Row) {
 		fmt.Fprintln(w, "  none in this window")
 	}
 	for _, r := range sorted[:min(10, len(sorted))] {
-		fmt.Fprintf(w, "  %s  %s/%s  %s/%s  %s\n", routeName(r), r["profile"], r["model"], r["kind"], r["tier"], acceptedWord(r))
+		domain, _ := r["domain"].(string)
+		tier, _ := r["tier"].(string)
+		fmt.Fprintf(w, "  %s  %s/%s  %s  %s\n", routeName(r), r["profile"], r["model"], (Task{Domain: domain, Tier: tier}).Label(), acceptedWord(r))
 	}
 	fmt.Fprintln(w, "ledger: "+ledgerPath())
 }

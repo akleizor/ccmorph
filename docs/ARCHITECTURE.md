@@ -2271,11 +2271,14 @@ a decision error is a 502, and the transport refuses `api.anthropic.com/v1/messa
 unless the account word applies. Event uploads (`/v1/code/sessions/<cse>/worker/events`)
 are slimmed for the phone, and rerouted bodies are made portable. On first start the
 edge adopts the CA the mitmproxy it replaced kept, so running sessions keep trusting it.
+`DomainSpec` divides tasks into tiered domains (`code`, `mechanical`) and flat
+domains (`writing`, `vision`, `design`, `search`, `x`, `image_gen`).
+
 One route, in order:
 
-1. Kind and tier: the caller's, else the configured decider or profile
+1. Domain and tier: the caller's, else the configured decider or profile
    classifier's answer, else the neutral default (`code` / `mid`). Optional
-   `tier_cap` in `router.json` caps configured kinds.
+   `tier_cap` in `router.json` caps configured domains.
 2. Profiles: every ccmorph profile; reserved, disabled and unavailable ones drop.
    Class comes from the profile (Claude, Codex and Google AI plans are
    subscriptions; a `monthly_budget_usd` is a budget; other keys are API) unless
@@ -2291,10 +2294,11 @@ One route, in order:
    `free` has `λ = 0`, `api` has `λ = 1`, behind-pace quota (`R >= 1`) has
    `λ = 0`, ahead-of-pace quota (`R < 1`) approaches list price, and an unread
    subscription/budget has `λ = 0` while losing ties to known readings.
-4. Optional benchmark floor: `router set --benchmarks-file PATH` reads a local
-   snapshot. The newest scored Haiku, Sonnet or Opus sets the small, mid or top
+4. Benchmark floor: the built-in snapshot is fetched automatically, with
+   `share/benchmarks.json` as the offline fallback. `router set --benchmarks-file PATH`
+   selects a local snapshot; `--benchmarks-url URL` selects its refresh source. The newest scored Haiku, Sonnet or Opus sets the small, mid or top
    floor, moving up a tier if the domain score is missing. A request ruler beats
-   `router set --ruler kind:tier=MODEL`, then `tier=MODEL`. Explicit models and
+   `router set --ruler domain:tier=MODEL`, then `tier=MODEL`. Explicit models and
    tier `only` lists bypass floors. Empty paths and empty override values clear
    the corresponding settings.
 
@@ -2305,17 +2309,17 @@ One route, in order:
    behind-pace plans first (largest runway), then free, ahead-of-pace plans
    (lowest λ), unread plans and metered API. Within a group, prefer the lowest
    measured cost per request from three or more settled token samples for the
-   model, kind and tier, otherwise benchmark cost per task, then blended list
+   model, domain and tier, otherwise benchmark cost per task, then blended list
    price. Break ties by score, warm cache, ceiling fit, effort and name.
 5. Without a usable snapshot and ruler, use `order` first, then lowest expected
    cost per passed task in US dollars:
 
        cost = (λ × price × tokens + time_value × (T + cold_min)) / (r × q)
 
-   - `T` is the empirical-Bayes expected wait time per `(kind, tier)` (capped at
+   - `T` is the empirical-Bayes expected wait time per `(domain, tier)` (capped at
      30 min per route, never per model so task difficulty does not distort model
      ranking).
-   - `tokens` is base billable tokens per `(kind, tier)` excluding cache writes;
+   - `tokens` is base billable tokens per `(domain, tier)` excluding cache writes;
      a cold route (another profile, or a model outside the session's last real
      turn / aliases) adds the expected prefix write (`1.25×` list input, priced
      at `λ`) plus `0.25` min latency (`cold_min`), with no double-counting.
@@ -2334,7 +2338,7 @@ One route, in order:
      `R >= 1` (spreading work across expiring subscriptions ahead of
      non-expiring free gateways), family rank, warm cache, exact cost, list
      price, smallest sufficient ceiling fit, then baked effort match.
-   `kinds` supplies a soft Day-0 family-rank prior without hard-dropping
+   `domains` supplies a soft Day-0 family-rank prior without hard-dropping
    unranked families at top tier; `only` limits a tier to named models with no
    fallback.
 

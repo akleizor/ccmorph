@@ -61,7 +61,7 @@ class Box:
         # writes its stub in home/bin, ahead of this PATH.
         hermetic = os.pathsep.join(p for p in (f'{home}/bin', path_without()) if p)
         self.env.update(HOME=str(home), ZDOTDIR=str(home), XDG_CONFIG_HOME=str(home / '.config'),
-                        CCMORPH_STATE_DIR=str(self.state), CCMORPH_LIB_DIR=str(ROOT / "lib"),
+                        CCMORPH_BENCHMARKS_OFF="1", CCMORPH_STATE_DIR=str(self.state), CCMORPH_LIB_DIR=str(ROOT / "lib"),
                         PATH=hermetic, LANG='C.UTF-8', LC_ALL='C.UTF-8', NO_COLOR='1')
         # `add` offers a pasted credential to its endpoint before saving it, and
         # a launch's sizing fetches the models.dev catalogue; point both at a
@@ -2019,7 +2019,7 @@ def _case_only_mid_empty(box):
     _seed_status_fixture(box, {'asub': 'type=sub\n'},
                          [{'profile': 'asub', 'windows': [_window(.2)]}],
                          cfg={'only': {'mid': []}})
-    return 'none — no matching profile'
+    return 'asub'
 
 
 def _case_skipped_profiles(box):
@@ -2078,7 +2078,7 @@ STATUS_PREVIEW_CASES = [
     ('ahead of pace still beats per-call', _case_ahead_of_pace),
     ('unread subscription beats api and budget', _case_unread_subscription),
     ('unread budget ties api, name decides', _case_unread_budget_and_api),
-    ('empty only-mid excludes everything', _case_only_mid_empty),
+    ('empty only-mid leaves flat writing eligible', _case_only_mid_empty),
     ('reserved disabled backed-off model-less lose', _case_skipped_profiles),
     ('opus-only spent window is not a sonnet pick', _case_opus_only_spent),
     ('cheaper api wins on price, later row', _case_two_api_prices),
@@ -2112,7 +2112,7 @@ def _decision_line(out):
 
 def _check_status_page(out, expected, on):
     """#1212: priority + preview pick after every row and before the legend,
-    naming the first pick the selector makes for the stated writing/mid preview;
+    naming the first pick the selector makes for the stated writing preview;
     the legend defines runway R and shadow price λ."""
     lines = out.splitlines()
     at = _decision_indexes(lines)
@@ -2128,9 +2128,9 @@ def _check_status_page(out, expected, on):
     assert at + 1 < legends[0], f'the priority line must precede the legend:\n{out}'
     word = 'first pick now' if on else 'first pick if enabled'
     if expected == 'none — no matching profile':
-        assert f'{word} (writing/mid, no decider): {expected}' in pick_line, pick_line
+        assert f'{word} (writing, no decider): {expected}' in pick_line, pick_line
     else:
-        assert f'{word} (writing/mid, no decider): {expected} ·' in pick_line, pick_line
+        assert f'{word} (writing, no decider): {expected} ·' in pick_line, pick_line
         assert expected in rows, f'the expected pick has no table row:\n{out}'
     if not on:
         assert 'first pick now' not in pick_line, pick_line
@@ -2153,6 +2153,7 @@ def test_router_status_decision_1212(box, case):
     screen; the pick reuses task-aware selection without the write/network
     path a dispatch takes."""
     _, setup = case
+    box.env['CCMORPH_BENCHMARKS_OFF'] = '1'
     box.env['XDG_STATE_HOME'] = str(box.home / '.local/state')
     box.env.pop('MODEL_WINDOW_PROFILE_CONF', None)
     expected = setup(box)
@@ -2204,14 +2205,19 @@ def test_router_status_decision_1212(box, case):
         _check_status_page(result.stdout, expected, on=False)
 
     # The preview is the existing selector, not a second one: the same
-    # writing/mid task through dispatch's dry-run decides the same profile.
+    # writing task through dispatch's dry-run decides the same profile.
     # The dry-run reserves a route and writes labels, so it stays outside the
     # status state-diff windows above.
     if expected != 'none — no matching profile':
         dry = box.run('router', 'dispatch', '--dry-run', '--no-decider', '--json',
-                      '--kind', 'writing', '--tier', 'mid', 'summarize notes')
+                      '--domain', 'writing', 'summarize notes')
         assert dry.returncode == 0, dry.stderr
         assert json.loads(dry.stdout)['pick']['profile'] == expected, dry.stdout
+    if case[0] == 'empty only-mid leaves flat writing eligible':
+        tiered = box.run('router', 'dispatch', '--dry-run', '--no-decider', '--json',
+                         '--domain', 'code', '--tier', 'mid', 'fix a bug')
+        assert tiered.returncode == 3, (tiered.stdout, tiered.stderr)
+        assert json.loads(tiered.stdout)['pick'] is None, tiered.stdout
 
 
 def test_router_status_legend_links_pace_to_priority_1212(box):
@@ -2255,7 +2261,7 @@ def test_router_status_with_no_profiles_keeps_no_decision_or_legend_1212(box):
 def _seed_dryrun_fixture(box):
     """Three API profiles: apiter declares gpt-terra in its sonnet (mid) slot,
     apimini declares gpt-mini in its haiku (small) slot so apiter wins on
-    writing/mid via its ceiling prior, and apioff is disabled so --explain and
+    writing via its ceiling prior, and apioff is disabled so --explain and
     --json exercise both shortlist and dropped entries. A fresh quota snapshot
     means no quota subprocess and no network; a `ccmorph` sentinel on PATH logs
     every worker run."""
@@ -2278,7 +2284,7 @@ def _seed_route_history(box):
     store = _router_state(box)
     store.mkdir(parents=True, exist_ok=True)
     now = time.time()
-    row = {'id': 'route-seeded', 'ts': now, 'kind': 'writing', 'tier': 'mid', 'tier_source': 'heuristic',
+    row = {'id': 'route-seeded', 'ts': now, 'domain': 'writing', 'tier': 'mid', 'tier_source': 'heuristic',
            'profile': 'apiter', 'model': 'gpt-terra', 'family': 'gpt', 'effort': 'medium',
            'brief': 'summarize last quarter', 'outcome': 'completed', 'finished': now,
            'caller_id': 'other-run',
@@ -2346,12 +2352,12 @@ def test_router_dispatch_dry_run_leaves_no_route(box, enabled, history, mode):
             assert set(d) <= {'pick', 'task', 'shortlist', 'dropped', 'notes'}, sorted(d)
             assert d['pick']['profile'] == 'apiter' and d['pick']['model'] == 'gpt-terra', d['pick']
             assert d['pick']['effort'] == 'medium', d['pick']
-            assert d['task']['kind'] == 'code' and d['task']['tier'] == 'mid', d['task']
+            assert d['task']['domain'] == 'code' and d['task']['tier'] == 'mid', d['task']
             assert [o['profile'] for o in d['shortlist']] == ['apiter', 'apimini'], d['shortlist']
             assert 'apioff: disabled' in d['dropped'], d['dropped']
         else:
             assert '→ apiter · gpt-terra · effort medium' in out, out
-            assert 'code / mid · api · λ 1.00 (api)' in out, out
+            assert 'code/mid · api · λ 1.00 (api)' in out, out
         if mode == ('--explain',):
             assert 'dropped: apioff: disabled' in out, out
             assert 'apiter · gpt-terra · λ 1.00 (api)' in out, out

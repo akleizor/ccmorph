@@ -295,6 +295,7 @@ SRC=$REPLY
 EXECUTABLES="install.sh
 share/usage-export"
 DATA_FILES="share/model-catalogue.json
+share/benchmarks.json
 share/window-sources.json
 share/provider-presets.tsv
 share/claude-plugin/.claude-plugin/plugin.json

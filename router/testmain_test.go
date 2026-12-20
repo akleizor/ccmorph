@@ -21,6 +21,7 @@ func TestMain(m *testing.M) {
 	}
 	_ = os.Setenv("CCMORPH_STATE_DIR", cfgDir)
 	_ = os.Setenv("XDG_STATE_HOME", stateDir)
+	_ = os.Setenv("CCMORPH_BENCHMARKS_OFF", "1")
 	_ = os.Unsetenv("MODEL_WINDOW_PROFILE_CONF")
 
 	code := m.Run()

@@ -30,7 +30,7 @@ func TestBudgetCapDropsExhaustedProfile(t *testing.T) {
 	labels := func(_, _ string) (Label, bool) {
 		return Label{Family: "claude", Tier: "top", Price: 15}, true
 	}
-	opts, dropped, err := Options(Task{Kind: "code", Tier: "top"}, profiles, labels, nil, now, Pin{})
+	opts, dropped, err := Options(Task{Domain: "code", Tier: "top"}, profiles, labels, nil, now, Pin{})
 	if err != nil {
 		t.Fatal(err)
 	}

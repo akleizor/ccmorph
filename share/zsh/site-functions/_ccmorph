@@ -39,6 +39,10 @@ case "${words[2]}" in
   router)
     if (( CURRENT == 3 )); then
       compadd -- setup on off set status dispatch report; return
+    elif (( CURRENT == 4 )) && [[ "${words[3]}" == dispatch ]]; then
+      compadd -- --domain --tier --lang --ruler; return
+    elif (( CURRENT == 4 )) && [[ "${words[3]}" == set && "${words[CURRENT]}" == --* ]]; then
+      compadd -- --benchmarks-file --benchmarks-url --ruler; return
     elif (( CURRENT == 4 )) && [[ "${words[3]}" == (on|off|set) ]]; then
       local pools_file="${XDG_STATE_HOME:-$HOME/.local/state}/ccmorph/router/pools.json"
       local -a rprofiles=("${profiles[@]}")

@@ -32,7 +32,10 @@ func TestProfileClassifierClassifiesTaskAndLabelsUnknownModel(t *testing.T) {
 		}
 		_ = json.NewDecoder(r.Body).Decode(&body)
 		gotModel = body.Model
-		reply := `{"kind":"design","tier":"top"}`
+		reply := `{"domain":"design","tier":"top"}`
+		if len(body.Messages) > 0 && body.Messages[0].Content == "write notes" {
+			reply = `{"domain":"writing"}`
+		}
 		if len(body.Messages) > 0 && strings.HasPrefix(body.Messages[0].Content, "Model ID:") {
 			reply = "```json\n{\"family\":\"deepseek\",\"tier\":\"mid\",\"vision\":false,\"image_gen\":false}\n```"
 		}
@@ -49,8 +52,12 @@ func TestProfileClassifierClassifiesTaskAndLabelsUnknownModel(t *testing.T) {
 	}
 	cls := &ClassifierConfig{Profile: "cls"}
 	task, note := classifyTask("redesign our onboarding flow", nil, cls, 3*time.Second)
-	if note != "" || task.Kind != "design" || task.Tier != "top" || task.Source != "classifier" {
-		t.Fatalf("classifyTask = %+v note=%q, want design/top/classifier", task, note)
+	if note != "" || task.Domain != "design" || task.Tier != "" || task.Source != "classifier" {
+		t.Fatalf("classifyTask = %+v note=%q, want flat design/classifier", task, note)
+	}
+	flat, note := classifyTask("write notes", nil, cls, 3*time.Second)
+	if note != "" || flat.Domain != "writing" || flat.Tier != "" || flat.Source != "classifier" {
+		t.Fatalf("classifyTask = %+v note=%q, want flat writing/classifier", flat, note)
 	}
 	if gotKey != "test-cls-key" || gotPath != "/v1/messages" || gotModel != "claude-haiku-4-5" {
 		t.Fatalf("request mismatch: key=%q path=%q model=%q", gotKey, gotPath, gotModel)
@@ -94,7 +101,7 @@ func TestProfileClassifierRefusesRedirectsAndNeverLeaksKey(t *testing.T) {
 	if targetHit {
 		t.Fatal("classifier followed a 3xx redirect with an API key")
 	}
-	if task.Source != "default" || task.Kind != "code" || task.Tier != "mid" || note == "" {
+	if task.Source != "default" || task.Domain != "code" || task.Tier != "mid" || note == "" {
 		t.Fatalf("expected neutral default fallback with note, got task=%+v note=%q", task, note)
 	}
 	if strings.Contains(note, canary) {
@@ -241,7 +248,7 @@ func TestProfileClassifierResolvesKeychainReference(t *testing.T) {
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		gotKey = r.Header.Get("x-api-key")
 		_ = json.NewEncoder(w).Encode(map[string]any{
-			"content": []map[string]string{{"type": "text", "text": `{"kind":"code","tier":"small"}`}},
+			"content": []map[string]string{{"type": "text", "text": `{"domain":"code","tier":"small"}`}},
 		})
 	}))
 	defer srv.Close()
@@ -260,7 +267,7 @@ func TestProfileClassifierResolvesKeychainReference(t *testing.T) {
 		t.Fatal(err)
 	}
 	task, note := classifyTask("rename variable", nil, &ClassifierConfig{Profile: "kcprof"}, 2*time.Second)
-	if note != "" || task.Kind != "code" || task.Tier != "small" {
+	if note != "" || task.Domain != "code" || task.Tier != "small" {
 		t.Fatalf("keychain classifier failed: task=%+v note=%q", task, note)
 	}
 	if gotKey != "resolved-kc-value" {

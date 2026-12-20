@@ -177,13 +177,13 @@ func sweepTargets(c Config, reg map[string]PoolRecord, names []string, includeDi
 	return out
 }
 
-// tryRefreshLock takes a non-blocking exclusive flock on refresh.lock.
+// tryRouterLock takes a non-blocking exclusive flock on routerDir()/name.
 // Closing the returned file releases the lock.
-func tryRefreshLock() (*os.File, bool) {
+func tryRouterLock(name string) (*os.File, bool) {
 	if err := os.MkdirAll(routerDir(), 0o700); err != nil {
 		return nil, false
 	}
-	f, err := os.OpenFile(filepath.Join(routerDir(), "refresh.lock"), os.O_CREATE|os.O_RDWR, 0o600)
+	f, err := os.OpenFile(filepath.Join(routerDir(), name), os.O_CREATE|os.O_RDWR, 0o600)
 	if err != nil {
 		return nil, false
 	}
@@ -193,6 +193,8 @@ func tryRefreshLock() (*os.File, bool) {
 	}
 	return f, true
 }
+
+func tryRefreshLock() (*os.File, bool) { return tryRouterLock("refresh.lock") }
 
 // spawnRefresh launches a detached `ccmorph router _refresh` subprocess via
 // paths.Ccmorph to update quota.json and pools.json without blocking status,

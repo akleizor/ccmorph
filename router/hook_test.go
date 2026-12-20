@@ -99,7 +99,7 @@ func TestAHookFailureWithUnmatchedTextIsLedgeredErrorAndBacksTheModelOff(t *test
 		t.Run(tc.name, func(t *testing.T) {
 			hookEnv(t, true)
 			ledgerAppend(Row{"id": "route-1", "tool_use_id": "tu1", "profile": "here", "model": "sonnet",
-				"brief": "fix the bug", "kind": "code", "tier": "mid", "outcome": nil})
+				"brief": "fix the bug", "domain": "code", "tier": "mid", "outcome": nil})
 			var out bytes.Buffer
 			tc.hook(strings.NewReader(tc.event), &out)
 			rows := readRows(ledgerPath())
@@ -240,7 +240,7 @@ func TestPreToolUseNeverBlocksWhenNoProfileCanTakeTheCall(t *testing.T) {
 		t.Fatalf("an unplaceable call runs as asked, never denied: %s", out.String())
 	}
 	b, err := os.ReadFile(filepath.Join(routerDir(), "outcomes.jsonl"))
-	if err != nil || !strings.Contains(string(b), "tu2") || !strings.Contains(string(b), "no profile serves this agent's kind and tier") {
+	if err != nil || !strings.Contains(string(b), "tu2") || !strings.Contains(string(b), "no profile serves this agent's domain and tier") {
 		t.Fatalf("the session-only agent on an exhausted session is recorded unrouted, never handed to the idle profile: %s %v", b, err)
 	}
 }
@@ -366,7 +366,7 @@ func TestPortableAgentTreatsANameWithNoDefinitionAsBuiltIn(t *testing.T) {
 // The session profile may be reserved (alex is the account this Mac signs in
 // with; the router never routes to it). A built-in agent and a shared harness
 // agent (~/.claude/agents/, whose store util.SetupProfile symlinks into the
-// profile home) must still reach the profile that serves their kind and tier,
+// profile home) must still reach the profile that serves their domain and tier,
 // through the agent proxy, instead of dead-ending on the reserved session (#1365).
 func TestPreToolUseRoutesABuiltInAgentWhoseUndefinedNameIsNotLocal(t *testing.T) {
 	fakeHome := t.TempDir()
@@ -534,12 +534,12 @@ func TestPreToolUseHandsBothRoutesOneBudget(t *testing.T) {
 			Questions map[string]any `json:"questions"`
 		}
 		_ = json.NewDecoder(r.Body).Decode(&body)
-		if _, classify := body.Questions["kind"]; classify && !asked.Swap(true) {
+		if _, classify := body.Questions["domain"]; classify && !asked.Swap(true) {
 			askedAt.Store(time.Now().UnixNano())
 			firstArmed.Store(ledgerDeadline.Load())
 		}
 		_ = json.NewEncoder(w).Encode(map[string]any{"answers": map[string]any{
-			"kind": map[string]string{"choice": "code"}, "tier": map[string]string{"choice": "mid"},
+			"domain": map[string]string{"choice": "code"}, "tier": map[string]string{"choice": "mid"},
 			"family": map[string]string{"choice": "kimi"},
 		}})
 	}))
@@ -895,4 +895,31 @@ func resetTierRefusals() {
 	tierRefusalMu.Lock()
 	defer tierRefusalMu.Unlock()
 	tierRefusalSeen = map[string]bool{}
+}
+
+func TestFlatDomainDeciderAndHookUseDomainWithoutTier(t *testing.T) {
+	hookEnv(t, true)
+	quotaSnapshot(t, map[string]float64{"here": 0.1, "there": 0.9})
+	tier := ""
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_ = json.NewEncoder(w).Encode(map[string]any{"answers": map[string]any{
+			"domain": map[string]string{"choice": "writing"}, "tier": map[string]string{"choice": tier},
+		}})
+	}))
+	defer srv.Close()
+	for _, responseTier := range []string{"", "top"} {
+		tier = responseTier
+		task, note := classifyTask("write notes", &Decider{URL: srv.URL}, nil, time.Second)
+		if note != "" || task.Domain != "writing" || task.Tier != "" || task.Source != "decider" {
+			t.Fatalf("tier %q: task=%+v note=%q", tier, task, note)
+		}
+	}
+	if err := os.WriteFile(ConfigPath(), []byte(fmt.Sprintf(`{"enabled":true,"decider":{"url":%q}}`, srv.URL)), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	var out bytes.Buffer
+	PreToolUse(strings.NewReader(agentCall), &out)
+	if !strings.Contains(out.String(), "router: writing → ") || strings.Contains(out.String(), "router: writing/") {
+		t.Fatalf("flat domain label in hook: %s", out.String())
+	}
 }

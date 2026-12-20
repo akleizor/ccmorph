@@ -2,11 +2,16 @@ package router
 
 import (
 	"bytes"
+	"fmt"
 	"math"
+	"net/http"
+	"net/http/httptest"
+	"os"
 	"path/filepath"
 	"slices"
 	"strings"
 	"testing"
+	"time"
 )
 
 func snapshotConfig(t *testing.T, models ...BenchmarkEntry) Config {
@@ -16,6 +21,107 @@ func snapshotConfig(t *testing.T, models ...BenchmarkEntry) Config {
 		t.Fatal(err)
 	}
 	return Config{BenchmarksFile: path}
+}
+
+func TestBenchmarkRemoteCacheAndFallback(t *testing.T) {
+	t.Setenv("XDG_STATE_HOME", t.TempDir())
+	t.Setenv("CCMORPH_BENCHMARKS_OFF", "")
+	root := t.TempDir()
+	t.Setenv("CCMORPH_LIB_DIR", filepath.Join(root, "lib"))
+	bundle := filepath.Join(root, "share", "benchmarks.json")
+	if err := writeJSON(bundle, BenchmarkSnapshot{FetchedAt: "bundled", Models: []BenchmarkEntry{{ID: "bundled"}}}); err != nil {
+		t.Fatal(err)
+	}
+	requests := make(chan struct{}, 4)
+	fail := make(chan bool, 4)
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		requests <- struct{}{}
+		if <-fail {
+			http.Error(w, "offline", http.StatusInternalServerError)
+			return
+		}
+		fmt.Fprint(w, `{"fetchedAt":"remote","models":[{"id":"remote"}]}`)
+	}))
+	defer server.Close()
+	c := Config{BenchmarksURL: server.URL}
+	fail <- false
+	if b := loadBenchmarks(c, false); b == nil || b.at != "remote" {
+		t.Fatalf("fetch: %+v", b)
+	}
+	<-requests
+	if b := loadBenchmarks(c, false); b == nil || b.at != "remote" {
+		t.Fatalf("cache: %+v", b)
+	}
+	select {
+	case <-requests:
+		t.Fatal("fresh cache made a request")
+	default:
+	}
+	cache := filepath.Join(routerDir(), "benchmarks.json")
+	old := time.Now().Add(-2 * benchmarksTTL)
+	if err := os.Chtimes(cache, old, old); err != nil {
+		t.Fatal(err)
+	}
+	fail <- true
+	if b := loadBenchmarks(c, false); b == nil || b.at != "remote" {
+		t.Fatalf("stale: %+v", b)
+	}
+	<-requests
+	fail <- true
+	if b := loadBenchmarks(c, true); b == nil || b.at != "remote" {
+		t.Fatalf("refresh failure: %+v", b)
+	}
+	<-requests
+	if err := os.Remove(cache); err != nil {
+		t.Fatal(err)
+	}
+	fail <- true
+	if b := loadBenchmarks(c, false); b == nil || b.at != "bundled" {
+		t.Fatalf("bundled: %+v", b)
+	}
+	<-requests
+	if b := loadBenchmarks(Config{BenchmarksURL: "off"}, false); b != nil {
+		t.Fatalf("off: %+v", b)
+	}
+	t.Setenv("CCMORPH_BENCHMARKS_OFF", "1")
+	if b := loadBenchmarks(Config{BenchmarksFile: bundle}, false); b == nil || b.at != "bundled" {
+		t.Fatalf("explicit file: %+v", b)
+	}
+}
+
+func TestBenchmarkDeadlineUsesLocalData(t *testing.T) {
+	t.Setenv("XDG_STATE_HOME", t.TempDir())
+	t.Setenv("CCMORPH_BENCHMARKS_OFF", "")
+	root := t.TempDir()
+	t.Setenv("CCMORPH_LIB_DIR", filepath.Join(root, "lib"))
+	bundle := filepath.Join(root, "share", "benchmarks.json")
+	if err := writeJSON(bundle, BenchmarkSnapshot{FetchedAt: "bundled", Models: []BenchmarkEntry{{ID: "bundle"}}}); err != nil {
+		t.Fatal(err)
+	}
+	started, release := make(chan struct{}), make(chan struct{})
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		close(started)
+		<-release
+		http.Error(w, "offline", http.StatusInternalServerError)
+	}))
+	defer server.Close()
+	defer close(release)
+	c := Config{BenchmarksURL: server.URL}
+	if b := loadBenchmarksForDeadline(c, false, time.Now()); b == nil || b.at != "bundled" {
+		t.Fatalf("deadline without cache: %+v", b)
+	}
+	<-started
+	cache := filepath.Join(routerDir(), "benchmarks.json")
+	if err := writeJSON(cache, BenchmarkSnapshot{FetchedAt: "cached", Models: []BenchmarkEntry{{ID: "cache"}}}); err != nil {
+		t.Fatal(err)
+	}
+	old := time.Now().Add(-2 * benchmarksTTL)
+	if err := os.Chtimes(cache, old, old); err != nil {
+		t.Fatal(err)
+	}
+	if b := loadBenchmarksForDeadline(c, true, time.Now()); b == nil || b.at != "cached" {
+		t.Fatalf("deadline with stale cache: %+v", b)
+	}
 }
 
 func TestBenchmarkIDs(t *testing.T) {
@@ -35,27 +141,29 @@ func TestBenchmarkRulers(t *testing.T) {
 		BenchmarkEntry{ID: "claude-sonnet-9", Eng: new(3.0)},
 		BenchmarkEntry{ID: "claude-sonnet-10", Eng: new(4.0), VisionElo: new(1200.0)},
 		BenchmarkEntry{ID: "claude-opus-9", Eng: new(5.0)},
-		BenchmarkEntry{ID: "claude-opus-10", Eng: new(6.0)},
+		BenchmarkEntry{ID: "claude-opus-10", Eng: new(6.0), SearchElo: new(1300.0)},
 		BenchmarkEntry{ID: "gpt-6.1-terra", Eng: new(7.0), Intel: new(8.0)},
 		BenchmarkEntry{ID: "gpt-6-1-terra", Eng: new(0.0)})
 	t.Setenv("HOME", filepath.Dir(c.BenchmarksFile))
 	c.BenchmarksFile = "~/benchmarks.json"
-	check := func(kind, tier, id string, want float64, r Request) {
+	check := func(domain, tier, id string, want float64, r Request) {
 		t.Helper()
-		b := taskPin(c, Task{Kind: kind, Tier: tier}, r).floor
+		b := taskPin(c, Task{Domain: domain, Tier: tier}, r).floor
 		if b == nil || b.ruler != id || b.value != want {
-			t.Fatalf("%s/%s: got %+v, want %s %g", kind, tier, b, id, want)
+			t.Fatalf("%s/%s: got %+v, want %s %g", domain, tier, b, id, want)
 		}
 	}
 	check("code", "small", "claude-haiku-10", 2, Request{})
 	check("code", "mid", "claude-sonnet-10", 4, Request{})
 	check("code", "top", "claude-opus-10", 6, Request{})
 	check("vision", "small", "claude-sonnet-10", 1200, Request{})
-	c.Rulers = map[string]string{"small": "claude-opus-9", "mechanical:small": "gateway/gpt-6-1-terra"}
+	check("search", "", "claude-opus-10", 1300, Request{})
+	c.Rulers = map[string]string{"small": "claude-opus-9", "mechanical:small": "gateway/gpt-6-1-terra", "vision": "claude-haiku-9"}
+	check("vision", "", "claude-haiku-9", 900, Request{})
 	check("code", "small", "claude-opus-9", 5, Request{})
 	check("mechanical", "small", "gpt-6.1-terra", 8, Request{})
 	check("code", "small", "claude-sonnet-9", 3, Request{Ruler: "claude-sonnet-9"})
-	task := Task{Kind: "code", Tier: "small"}
+	task := Task{Domain: "code", Tier: "small"}
 	for _, r := range []Request{{Ruler: "absent"}, {Model: "fixed"}} {
 		if taskPin(c, task, r).floor != nil {
 			t.Fatalf("unexpected floor for %+v", r)
@@ -70,10 +178,10 @@ func TestBenchmarkRulers(t *testing.T) {
 func TestBenchmarkMetricsAndVariants(t *testing.T) {
 	e := BenchmarkEntry{Eng: new(1.0), Intel: new(2.0), WritingElo: new(3.0), ChineseElo: new(4.0), VisionElo: new(5.0), WebdevElo: new(6.0), SearchElo: new(7.0), CostPerTask: new(8.0)}
 	for _, tc := range []struct {
-		kind, lang, metric string
-		score              float64
+		domain, lang, metric string
+		score                float64
 	}{{"code", "", "eng", 1}, {"mechanical", "", "intel", 2}, {"writing", "en", "writingElo", 3}, {"writing", "zh", "chineseElo", 4}, {"vision", "", "visionElo", 5}, {"design", "", "webdevElo", 6}, {"search", "", "searchElo", 7}, {"x", "", "", 0}, {"image_gen", "", "", 0}} {
-		m := benchmarkMetric(Task{Kind: tc.kind, Lang: tc.lang})
+		m := benchmarkMetric(Task{Domain: tc.domain, Lang: tc.lang})
 		score, _ := e.lookup(m, "high")
 		if m != tc.metric || tc.score == 0 && score != nil || tc.score != 0 && (score == nil || *score != tc.score) {
 			t.Errorf("%+v: %s %v", tc, m, score)
@@ -102,24 +210,24 @@ func TestBenchmarkEligibilityAndMeasuredCost(t *testing.T) {
 		BenchmarkEntry{ID: "model-2", Eng: new(55.0), PriceIn: new(1.0), PriceOut: new(2.0)},
 		BenchmarkEntry{ID: "model-3", Eng: new(49.0)},
 		BenchmarkEntry{ID: "other", Intel: new(99.0)})
-	task := Task{Kind: "code", Tier: "mid"}
+	task := Task{Domain: "code", Tier: "mid"}
 	pin := taskPin(c, task, Request{})
 	ps := []Profile{{Name: "gateway", Class: "api", Enabled: true, Models: []string{"model-1", "model-2", "model-3", "other", "absent"}}}
 	opts, drops, err := Options(task, ps, func(string, string) (Label, bool) { return Label{Family: "test"}, true }, nil, nowSec(), pin)
 	if err != nil || len(opts) != 2 || !slices.Equal(drops, []string{"gateway/model-3: below ruler sonnet (49 < 50 on eng)", "gateway/other: not in benchmark snapshot for eng", "gateway/absent: not in benchmark snapshot for eng"}) {
 		t.Fatalf("%v %v %v", opts, drops, err)
 	}
-	row := Row{"model": "vendor/model.1[1m]", "kind": "code", "tier": "mid", "outcome": "completed", "in_tok": 100, "out_tok": 50, "cache_read": 1000, "cache_write": 1000000}
-	rows := banditRows(t, row, row, Row{"model": "model-1", "kind": "code", "tier": "top", "outcome": "completed", "in_tok": 10000},
-		Row{"model": "model-1", "kind": "code", "tier": "mid", "in_tok": 20000})
+	row := Row{"model": "vendor/model.1[1m]", "domain": "code", "tier": "mid", "outcome": "completed", "in_tok": 100, "out_tok": 50, "cache_read": 1000, "cache_write": 1000000}
+	rows := banditRows(t, row, row, Row{"model": "model-1", "domain": "code", "tier": "top", "outcome": "completed", "in_tok": 10000},
+		Row{"model": "model-1", "domain": "code", "tier": "mid", "in_tok": 20000})
 	stats2 := loadBanditStats(rows)
 	pin.score(c, opts, task, stats2)
-	wantEst2 := 1.25 * stats2.expectedTokens(task.Kind, task.Tier) / 1e6
+	wantEst2 := 1.25 * stats2.expectedTokens(task.Domain, task.Tier) / 1e6
 	if pick := Choose(opts, nil)[0]; pick.Model != "model-2" || math.Abs(pick.orderCost-wantEst2) > 1e-10 {
 		t.Fatalf("two samples: %+v (want est %g)", pick, wantEst2)
 	}
 	// Three heavy runs on expensive model-1 must NOT beat cheap model-2 (same $/request unit).
-	heavy := Row{"model": "model-1", "kind": "code", "tier": "mid", "outcome": "completed", "in_tok": 40000, "out_tok": 10000}
+	heavy := Row{"model": "model-1", "domain": "code", "tier": "mid", "outcome": "completed", "in_tok": 40000, "out_tok": 10000}
 	pin.score(c, opts, task, loadBanditStats(banditRows(t, heavy, heavy, heavy)))
 	if pick := Choose(opts, nil)[0]; pick.Model != "model-2" {
 		t.Fatalf("heavy measured model-1 must lose to cheaper est model-2: %+v", pick)
@@ -169,7 +277,7 @@ func TestBenchmarkEffortChangesEligibilityAndCost(t *testing.T) {
 		BenchmarkEntry{ID: "first", Eng: new(55.0), CostPerTask: new(1.0), Variants: []BenchmarkVariant{{Effort: "high", Eng: new(61.0), CostPerTask: new(.25)}}},
 		BenchmarkEntry{ID: "second", Eng: new(65.0), CostPerTask: new(.5)},
 		BenchmarkEntry{ID: "third", Eng: new(58.0), CostPerTask: new(.75)})
-	task := Task{Kind: "code", Tier: "mid"}
+	task := Task{Domain: "code", Tier: "mid"}
 	ps := []Profile{{Name: "gateway", Class: "free", Enabled: true, Models: []string{"first", "second", "third"}}}
 	for _, tc := range []struct {
 		effort, model string
@@ -192,7 +300,7 @@ func TestBenchmarkCooldownIsPairScoped(t *testing.T) {
 	hookEnv(t, true)
 	c := snapshotConfig(t, BenchmarkEntry{ID: "sonnet", Eng: new(50.0)},
 		BenchmarkEntry{ID: "peer", Eng: new(51.0)})
-	task := Task{Kind: "code", Tier: "mid"}
+	task := Task{Domain: "code", Tier: "mid"}
 	profiles := []Profile{{Name: "gw:a", Conf: "gw", Enabled: true, Models: []string{"sonnet", "peer"}},
 		{Name: "gw:b", Conf: "gw", Enabled: true, Models: []string{"sonnet"}}}
 	for _, hard := range []string{"aborted", "error", "empty", "timeout"} {
@@ -224,11 +332,11 @@ func TestBenchmarkCooldownIsPairScoped(t *testing.T) {
 func TestAuditVerdictsNeverInvertQuality(t *testing.T) {
 	var rows []Row
 	for range 50 {
-		rows = append(rows, Row{"model": "haiku", "kind": "code", "tier": "top", "outcome": "completed", "verdict": "pass", "quality": true},
-			Row{"model": "opus", "kind": "code", "tier": "top", "outcome": "quality_fail", "verdict": "wrong", "quality": false})
+		rows = append(rows, Row{"model": "haiku", "domain": "code", "tier": "top", "outcome": "completed", "verdict": "pass", "quality": true},
+			Row{"model": "opus", "domain": "code", "tier": "top", "outcome": "quality_fail", "verdict": "wrong", "quality": false})
 	}
 	opts := []Option{{Model: "haiku", Rank: 1, Ceiling: "small"}, {Model: "opus", Rank: 1, Ceiling: "top"}}
-	scoreOptions(Config{}, opts, Task{Kind: "code", Tier: "top"}, loadBanditStats(banditRows(t, rows...)))
+	scoreOptions(Config{}, opts, Task{Domain: "code", Tier: "top"}, loadBanditStats(banditRows(t, rows...)))
 	if opts[0].Quality != .25 || opts[1].Quality != .75 || Choose(opts, nil)[0].Model != "opus" {
 		t.Fatalf("audit altered ranking: %+v", opts)
 	}
@@ -236,6 +344,7 @@ func TestAuditVerdictsNeverInvertQuality(t *testing.T) {
 
 func TestBenchmarkCLIAndFallback(t *testing.T) {
 	dispatchEnv(t)
+	t.Setenv("CCMORPH_BENCHMARKS_OFF", "1")
 	run := func(args ...string) string {
 		t.Helper()
 		var out, stderr bytes.Buffer
