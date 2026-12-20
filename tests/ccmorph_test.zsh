@@ -11021,6 +11021,271 @@ test_add_wrong_menu_answer_reasks_instead_of_exiting_issue_727() {
   return $rc
 }
 
+test_add_an_idle_terminal_keeps_waiting_issue_1042() {
+  # keys.next must tell an idle raw terminal's zero-length read (io.EOF) from a
+  # closed terminal: reading an idle tick as the input ending cancelled a
+  # person who paused. A pause longer than several raw read windows must leave
+  # the prompt waiting: a partly typed endpoint keeps its prefix, and an arrow
+  # sequence typed after one still selects the row it points at.
+  local test_home rc=0 out st
+  test_home=$(mktemp -d)
+  setup_home "$test_home"
+  export _CCMORPH_PROFILE_DIRS="$HOME/.config/ccmorph/profiles"
+  source "$CCMORPH_SOURCE"
+  write_curl_mock 'print -- "{\"object\":\"list\",\"data\":[]}"; print -- "__CCMORPH_STATUS__200"'
+  run_under_a_terminal "$HOME/idle-line.log" \
+    --answer 'Sign-in method' '3\n' \
+    --answer 'Provider —' 'custom\n' \
+    --answer 'Endpoint (http://' 'https://api.example.invalid' \
+    --pause 0.5 --write '\n' \
+    --answer 'Paste the complete API key' 'sk-idle-not-real\n' \
+    env TERM=dumb zsh -c 'source "$1"; ccmorph add "$2"' _ "$CCMORPH_SOURCE" idle
+  st=$?
+  (( st == 0 )) || { print -u2 -- "an idle pause must not end the add (status $st)"; rc=1; }
+  out=$(<"$HOME/idle-line.log")
+  assert_contains "$out" 'Added idle (API key → https://api.example.invalid)' \
+    'the endpoint typed around a pause must keep its prefix and submit' || rc=1
+  assert_not_contains "$out" 'Cancelled' 'an idle pause must not cancel the prompt' || rc=1
+  assert_not_contains "$out" 'input ended' 'an idle pause must not claim the input ended' || rc=1
+  run_under_a_terminal "$HOME/idle-arrows.log" \
+    --wait-for 'Sign-in method' --pause 0.5 --write '\x1b[B\x1b[B\r' \
+    --answer 'Provider —' 'custom\n' \
+    --answer 'Endpoint (http://' '\n' \
+    --answer 'Paste the complete API key' 'sk-idle2-not-real\n' \
+    env TERM=xterm zsh -c 'source "$1"; ccmorph add "$2"' _ "$CCMORPH_SOURCE" idle2
+  st=$?
+  (( st == 0 )) || { print -u2 -- "arrow keys after an idle pause must still answer (status $st)"; rc=1; }
+  out=$(<"$HOME/idle-arrows.log")
+  # The ANSI reset sits between "Added" and the name on a colour terminal, so
+  # the receipt is matched from the name on.
+  assert_contains "$out" 'idle2 (API key → api.anthropic.com)' \
+    'a Down-arrow sequence after an idle pause must select the row it points at' || rc=1
+  assert_not_contains "$out" 'Cancelled' 'an arrow sequence after a pause must not cancel' || rc=1
+  rm -rf "$test_home"
+  return $rc
+}
+
+test_add_names_eof_at_a_terminal_prompt_issue_1030() {
+  # A terminal that closed while add waited must answer with config's sentence
+  # beside the picker's own "Cancelled" line, so the person can tell input
+  # ended and nothing was saved. A closed terminal answers with that sentence at
+  # the menu, the name prompt and the endpoint/credential question; a
+  # deliberate Esc and q still get only their own line, and the pipe-only
+  # handling does not change.
+  local test_home rc=0 out st
+  test_home=$(mktemp -d)
+  setup_home "$test_home"
+  export _CCMORPH_PROFILE_DIRS="$HOME/.config/ccmorph/profiles"
+  source "$CCMORPH_SOURCE"
+  write_curl_mock 'print -- "{\"object\":\"list\",\"data\":[]}"; print -- "__CCMORPH_STATUS__200"'
+  # A terminal on both streams, as a person has. The shared pty runner gives
+  # stdin its own pty and stdout/stderr theirs, answers the menus and ends the
+  # input where this test says, so the close is a real terminal close while the
+  # output is still read. TERM=dumb keeps the numbered picker (keys, not
+  # arrows) and keeps fzf out of it.
+  local -a add_terminal=(env TERM=dumb zsh -c 'source "$1"; ccmorph add "$2"' _ "$CCMORPH_SOURCE")
+  # The provider menu: closing the terminal's input is not Esc, and the cause
+  # is named with the sentence add shares with config.
+  run_under_a_terminal "$HOME/eof-menu.log" \
+    --answer 'Sign-in method' '3\n' --end-input-at 'Provider —' \
+    $add_terminal termm
+  st=$?
+  (( st == 1 )) || { print -u2 -- "a closed terminal at the provider menu must end the add (status $st)"; rc=1; }
+  out=$(<"$HOME/eof-menu.log")
+  assert_contains "$out" 'config needs a terminal, or one answer per prompt on stdin; input ended, nothing saved' \
+    'a closed terminal at the provider menu must name the cause' || rc=1
+  assert_contains "$out" 'Cancelled' \
+    'the picker keeps its own line beside the named cause' || rc=1
+  [[ ! -e "$HOME/.config/ccmorph/termm.conf" ]] \
+    || { print -u2 -- 'a closed terminal must save nothing'; rc=1; }
+  # The endpoint question: same cause, same sentence.
+  run_under_a_terminal "$HOME/eof-endpoint.log" \
+    --answer 'Sign-in method' '3\n' --answer 'Provider —' 'custom\n' \
+    --end-input-at 'Endpoint (http://' \
+    $add_terminal terme
+  st=$?
+  (( st == 1 )) || { print -u2 -- "a closed terminal at the endpoint question must end the add (status $st)"; rc=1; }
+  out=$(<"$HOME/eof-endpoint.log")
+  assert_contains "$out" 'input ended, nothing saved' \
+    'a closed terminal at the endpoint question must name the cause' || rc=1
+  [[ ! -e "$HOME/.config/ccmorph/terme.conf" ]] \
+    || { print -u2 -- 'a closed terminal at the endpoint must save nothing'; rc=1; }
+  # A deliberate Esc is not an ended input: its own line and nothing more.
+  run_under_a_terminal "$HOME/esc.log" \
+    --answer 'Sign-in method' '3\n' --answer 'Provider —' '\x1b' \
+    $add_terminal termq
+  st=$?
+  (( st == 1 )) || { print -u2 -- "Esc at the provider menu must still leave (status $st)"; rc=1; }
+  out=$(<"$HOME/esc.log")
+  assert_contains "$out" 'Cancelled' 'a deliberate leave keeps its line' || rc=1
+  assert_not_contains "$out" 'input ended' \
+    'a deliberate Esc must not claim the input ended' || rc=1
+  [[ ! -e "$HOME/.config/ccmorph/termq.conf" ]] \
+    || { print -u2 -- 'a deliberate leave must save nothing'; rc=1; }
+  # The optional name prompt, asked only when no name was given.
+  run_under_a_terminal "$HOME/eof-name.log" \
+    --end-input-at 'New profile name' \
+    env TERM=dumb zsh -c 'source "$1"; ccmorph add' _ "$CCMORPH_SOURCE"
+  st=$?
+  (( st == 1 )) || { print -u2 -- "a closed terminal at the name prompt must end the add (status $st)"; rc=1; }
+  out=$(<"$HOME/eof-name.log")
+  assert_contains "$out" 'input ended, nothing saved' \
+    'a closed terminal at the name prompt must name the cause' || rc=1
+  # The native sign-in menu (a real arrow menu, not the numbered fallback): a
+  # closed terminal inside it is the input ending, while a bare Esc in that
+  # same menu stays the deliberate leave it was.
+  run_under_a_terminal "$HOME/eof-native.log" \
+    --end-input-at 'Sign-in method' \
+    env TERM=xterm zsh -c 'source "$1"; ccmorph add "$2"' _ "$CCMORPH_SOURCE" termn
+  st=$?
+  (( st == 1 )) || { print -u2 -- "a closed terminal at the native menu must end the add (status $st)"; rc=1; }
+  out=$(<"$HOME/eof-native.log")
+  assert_contains "$out" 'input ended, nothing saved' \
+    'a closed terminal at the native menu must name the cause' || rc=1
+  run_under_a_terminal "$HOME/esc-native.log" \
+    --answer 'Sign-in method' '\x1b' \
+    env TERM=xterm zsh -c 'source "$1"; ccmorph add "$2"' _ "$CCMORPH_SOURCE" termne
+  st=$?
+  (( st == 1 )) || { print -u2 -- "Esc at the native menu must still leave (status $st)"; rc=1; }
+  out=$(<"$HOME/esc-native.log")
+  assert_contains "$out" 'Cancelled' 'a native-menu Esc keeps its own line' || rc=1
+  assert_not_contains "$out" 'input ended' 'a native-menu Esc must not claim the input ended' || rc=1
+  # A terminal closing inside an arrow sequence is the input ending, not the
+  # bare Esc an unfinished sequence otherwise looks like.
+  run_under_a_terminal "$HOME/eof-arrow.log" \
+    --answer 'Sign-in method' '\x1b[' --end-input-at 'Sign-in method' \
+    env TERM=xterm zsh -c 'source "$1"; ccmorph add "$2"' _ "$CCMORPH_SOURCE" termna
+  st=$?
+  (( st == 1 )) || { print -u2 -- "a terminal closing mid-arrow must end the add (status $st)"; rc=1; }
+  out=$(<"$HOME/eof-arrow.log")
+  assert_contains "$out" 'input ended, nothing saved' \
+    'a terminal closing inside an arrow sequence must name the cause' || rc=1
+  # Part of a hidden credential typed, then the terminal closes: those bytes
+  # are never probed, printed or saved. The recording mock is what proves no
+  # probe happened, so a real curl on PATH cannot stand in for one.
+  write_curl_mock 'printf "called\n" >> "$HOME/curl.calls"
+exit 1'
+  run_under_a_terminal "$HOME/eof-partial.log" \
+    --answer 'Sign-in method' '3\n' --answer 'Provider —' 'custom\n' \
+    --answer 'Endpoint (http://' '\n' --answer 'Paste the complete API key' 'sk-partial-not-real' \
+    --pause 0.3 --end-input-at 'Paste the complete API key' \
+    env TERM=dumb zsh -c 'source "$1"; ccmorph add "$2"' _ "$CCMORPH_SOURCE" termp
+  st=$?
+  (( st == 1 )) || { print -u2 -- "a closed terminal at the hidden prompt must end the add (status $st)"; rc=1; }
+  out=$(<"$HOME/eof-partial.log")
+  assert_contains "$out" 'input ended, nothing saved' \
+    'a closed terminal with a partial credential must name the cause' || rc=1
+  assert_not_contains "$out" 'sk-partial-not-real' \
+    'a partial credential must never be printed' || rc=1
+  [[ ! -e "$HOME/curl.calls" ]] \
+    || { print -u2 -- 'a partial credential must never be probed'; rc=1; }
+  [[ ! -e "$HOME/.config/ccmorph/termp.conf" ]] \
+    || { print -u2 -- 'a partial credential must save nothing'; rc=1; }
+  # With fzf selected for the provider menu, a closed terminal under it names
+  # the cause; fzf's own Esc is a cancellation only.
+  printf '%s\n' '#!/bin/sh' 'printf "FAKE_FZF_READY" >&2' 'sleep 0.3' \
+    '[ "$FAKE_FZF" = esc ] && exit 130' 'exit 0' > "$HOME/bin/fzf"
+  chmod +x "$HOME/bin/fzf"
+  run_under_a_terminal "$HOME/eof-fzf.log" \
+    --answer 'Sign-in method' '\x1b[B\x1b[B\r' --end-input-at 'FAKE_FZF_READY' \
+    env TERM=xterm FAKE_FZF=close zsh -c 'source "$1"; ccmorph add "$2"' _ "$CCMORPH_SOURCE" termf
+  st=$?
+  (( st == 1 )) || { print -u2 -- "a closed terminal under fzf must end the add (status $st)"; rc=1; }
+  out=$(<"$HOME/eof-fzf.log")
+  assert_contains "$out" 'Cancelled' 'the fzf path keeps its own line' || rc=1
+  assert_contains "$out" 'input ended, nothing saved' \
+    'a closed terminal under fzf must name the cause' || rc=1
+  run_under_a_terminal "$HOME/esc-fzf.log" \
+    --answer 'Sign-in method' '\x1b[B\x1b[B\r' \
+    env TERM=xterm FAKE_FZF=esc zsh -c 'source "$1"; ccmorph add "$2"' _ "$CCMORPH_SOURCE" termfe
+  st=$?
+  (( st == 1 )) || { print -u2 -- "fzf's own Esc must still leave (status $st)"; rc=1; }
+  out=$(<"$HOME/esc-fzf.log")
+  assert_contains "$out" 'Cancelled' 'fzf Esc keeps its cancellation' || rc=1
+  assert_not_contains "$out" 'input ended' 'fzf Esc must not claim the input ended' || rc=1
+  rm -f "$HOME/bin/fzf"
+  # A typed q at the numbered provider menu is still the deliberate leave.
+  run_under_a_terminal "$HOME/q-numbered.log" \
+    --answer 'Sign-in method' '3\n' --answer 'Provider —' 'q' \
+    $add_terminal termqq
+  st=$?
+  (( st == 1 )) || { print -u2 -- "q at the numbered provider menu must still leave (status $st)"; rc=1; }
+  out=$(<"$HOME/q-numbered.log")
+  assert_contains "$out" 'Cancelled' 'a typed q keeps its cancellation' || rc=1
+  assert_not_contains "$out" 'input ended' 'a typed q must not claim the input ended' || rc=1
+  # A hangup carrying SIGHUP while the output is still readable names the cause
+  # too. The core runs directly, so the signal reaches it alone. This runs at
+  # the numbered provider menu and, as a separate control, at Endpoint.
+  run_under_a_terminal "$HOME/hup-provider.log" \
+    --answer 'Sign-in method' '3\n' --wait-for 'Provider —' --signal HUP \
+    env TERM=dumb "$REPO_ROOT/libexec/ccmorph-core" cli main add termhp
+  st=$?
+  (( st == 1 )) || { print -u2 -- "a SIGHUP at the provider menu must end the add (status $st)"; rc=1; }
+  out=$(<"$HOME/hup-provider.log")
+  assert_contains "$out" 'input ended, nothing saved' \
+    'a SIGHUP at the provider menu must name the cause while output is readable' || rc=1
+  [[ ! -e "$HOME/.config/ccmorph/termhp.conf" ]] \
+    || { print -u2 -- 'a provider-menu SIGHUP must save nothing'; rc=1; }
+  run_under_a_terminal "$HOME/hup.log" \
+    --answer 'Sign-in method' '3\n' --answer 'Provider —' 'custom\n' \
+    --wait-for 'Endpoint (http://' --signal HUP \
+    env TERM=dumb "$REPO_ROOT/libexec/ccmorph-core" cli main add termh
+  st=$?
+  (( st == 1 )) || { print -u2 -- "a SIGHUP hangup must end the add (status $st)"; rc=1; }
+  out=$(<"$HOME/hup.log")
+  assert_contains "$out" 'input ended, nothing saved' \
+    'a SIGHUP hangup at Endpoint must name the cause while output is readable' || rc=1
+  [[ ! -e "$HOME/.config/ccmorph/termh.conf" ]] \
+    || { print -u2 -- 'a SIGHUP hangup must save nothing'; rc=1; }
+  # config keeps its own answers: a deliberate terminal Esc cancels without the
+  # shared sentence (its piped EOF sentence is pinned by cli_configure_test).
+  write_apikey_conf cfg1030 'api_key=sk-config-not-real' 'base_url=https://gw.invalid'
+  run_under_a_terminal "$HOME/config-esc.log" \
+    --answer 'Settings —' '\x1b' \
+    env TERM=dumb "$REPO_ROOT/libexec/ccmorph-core" cli main config cfg1030
+  st=$?
+  (( st == 1 )) || { print -u2 -- "Esc at config's menu must still leave (status $st)"; rc=1; }
+  out=$(<"$HOME/config-esc.log")
+  assert_contains "$out" 'Cancelled' 'config keeps its own cancellation line' || rc=1
+  assert_not_contains "$out" 'input ended' 'config Esc must not gain the shared sentence' || rc=1
+  rm -rf "$test_home"
+  return $rc
+}
+
+test_add_terminal_receipt_redacts_endpoint_issue_1612() {
+  # GH-1612: addAsk keeps its shown callback, so an endpoint answered at a
+  # terminal leaves a receipt naming the masked endpoint, never the login the
+  # person typed (INTENT promise 5); the saved endpoint still keeps it.
+  local test_home rc=0 out st clean
+  test_home=$(mktemp -d)
+  setup_home "$test_home"
+  export _CCMORPH_PROFILE_DIRS="$HOME/.config/ccmorph/profiles"
+  source "$CCMORPH_SOURCE"
+  write_curl_mock 'print -- "{\"object\":\"list\",\"data\":[]}"; print -- "__CCMORPH_STATUS__200"'
+  # The provider menu is a search picker; fake fzf answers it so the receipt
+  # assertion is about the endpoint question, whatever fzf the host carries.
+  printf '%s\n' '#!/bin/sh' 'cat >/dev/null' \
+    'printf "custom\tCustom endpoint\tAnthropic or any gateway URL\n"' > "$HOME/bin/fzf"
+  chmod +x "$HOME/bin/fzf"
+  run_under_a_terminal "$HOME/receipt.log" \
+    --answer 'Sign-in method' '\x1b[B\x1b[B\r' \
+    --answer 'Endpoint (http://' 'http://user:secret1612@gw.example.invalid\n' \
+    --answer 'Paste the complete API key' 'sk-receipt-not-real\n' \
+    env TERM=xterm zsh -c 'source "$1"; ccmorph add "$2"' _ "$CCMORPH_SOURCE" receipt
+  st=$?
+  (( st == 0 )) || { print -u2 -- "the terminal add must complete (status $st)"; rc=1; }
+  out=$(<"$HOME/receipt.log")
+  clean=$(python3 -c 'import re, sys; sys.stdout.write(re.sub(r"\x1b\[[0-9;?]*[A-Za-z]", "", sys.stdin.read()))' <<< "$out")
+  assert_contains "$clean" '› http://gw.example.invalid' \
+    'the answered endpoint receipt must name the masked endpoint' || rc=1
+  assert_not_contains "$clean" '› http://user:' \
+    'the answered endpoint receipt must never carry the login' || rc=1
+  [[ "$(<"$HOME/.config/ccmorph/receipt.conf")" == *'base_url=http://user:secret1612@gw.example.invalid'* ]] \
+    || { print -u2 -- 'the saved endpoint must keep the login it was given'; rc=1 }
+  rm -rf "$test_home"
+  return $rc
+}
+
 test_launch_refuses_a_key_claude_code_was_told_to_refuse() {
   # A profile made before #236 (or one whose question was answered No) has its
   # key stored as refused; Claude Code would open its login menu and never use
@@ -13349,6 +13614,9 @@ run_test test_add_cleans_a_pasted_credential_issue_254
 run_test test_add_reports_a_rejected_key_in_the_same_step_issue_254
 run_test test_add_flags_a_malformed_token_and_checks_a_shaped_one_issue_254
 run_test test_add_wrong_menu_answer_reasks_instead_of_exiting_issue_727
+run_test test_add_an_idle_terminal_keeps_waiting_issue_1042
+run_test test_add_names_eof_at_a_terminal_prompt_issue_1030
+run_test test_add_terminal_receipt_redacts_endpoint_issue_1612
 run_test test_launch_refuses_a_key_claude_code_was_told_to_refuse
 run_test test_launch_carries_the_persons_answers_to_the_next_profile
 run_test test_hop_lands_on_the_resumed_conversation_not_the_questions
