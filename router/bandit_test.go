@@ -26,40 +26,6 @@ func banditRows(t *testing.T, rows ...Row) []banditRow {
 	return out
 }
 
-func TestReliabilityAndQualityEvidenceSeparation(t *testing.T) {
-	for _, tc := range []struct {
-		name     string
-		row      Row
-		relPass  bool
-		relOK    bool
-		qualPass bool
-		qualW    float64
-		qualOK   bool
-	}{
-		{"accepted beats wrong verdict", Row{"outcome": "completed", "verdict": "wrong", "accepted": true}, true, true, true, 1.0, true},
-		{"decider pass", Row{"outcome": "completed", "verdict": "pass"}, true, true, true, 0.5, true},
-		{"decider wrong", Row{"outcome": "quality_fail", "verdict": "wrong"}, true, true, false, 0.5, true},
-		{"format verdict is NOT quality evidence", Row{"outcome": "completed", "verdict": "format"}, true, true, false, 0, false},
-		{"unjudged completed counts reliability only", Row{"outcome": "completed"}, true, true, false, 0, false},
-		{"legacy quality bool", Row{"outcome": "completed", "quality": false}, true, true, false, 0.5, true},
-		{"hard timeout fails reliability only", Row{"outcome": "error", "failure": "timeout"}, false, true, false, 0, false},
-		{"quota refusal counts nothing", Row{"outcome": "error", "failure": "quota", "accepted": false}, false, false, false, 0, false},
-		{"auth refusal counts nothing", Row{"outcome": "auth"}, false, false, false, 0, false},
-		{"cancelled counts nothing", Row{"outcome": "error", "failure": "aborted"}, false, false, false, 0, false},
-		{"unsettled counts nothing", Row{"outcome": nil}, false, false, false, 0, false},
-	} {
-		br := banditRows(t, tc.row)[0]
-		rp, rok := br.reliabilityEvidence()
-		qp, qw, qok := br.qualityEvidence()
-		if rp != tc.relPass || rok != tc.relOK {
-			t.Errorf("%s: reliability = (%v, %v), want (%v, %v)", tc.name, rp, rok, tc.relPass, tc.relOK)
-		}
-		if qp != tc.qualPass || qw != tc.qualW || qok != tc.qualOK {
-			t.Errorf("%s: quality = (%v, %v, %v), want (%v, %v, %v)", tc.name, qp, qw, qok, tc.qualPass, tc.qualW, tc.qualOK)
-		}
-	}
-}
-
 func TestRefusedOrCancelledRoutesAreNotTimedAndMinutesAreKindTierNotPerModel(t *testing.T) {
 	rows := []Row{
 		{"profile": "gw", "model": "slow-opus", "kind": "code", "tier": "mid", "ts": 0.0, "finished": 600.0, "outcome": "completed"},
@@ -156,7 +122,7 @@ func TestWorkedScoringCases(t *testing.T) {
 		}
 	})
 
-	t.Run("new route starts at parity with clean incumbent and gateway outage stays isolated", func(t *testing.T) {
+	t.Run("past outages do not penalize active routes", func(t *testing.T) {
 		var rows []Row
 		// Incumbent llmgate/m has 10 clean completions; broken/m fails 5 times.
 		for range 10 {
@@ -173,55 +139,14 @@ func TestWorkedScoringCases(t *testing.T) {
 		}
 		scoreOptions(Config{}, opts, task, s)
 		ranked := Choose(opts, nil)
-		// freshsub starts at r=1.0 parity with clean llmgate and wins via runway; broken is demoted last.
-		if ranked[0].Profile != "freshsub" || ranked[0].TieReason != "tie → runway" {
-			t.Fatalf("untested healthy subscription must not be starved by another route's failures: %+v", ranked)
-		}
-		if ranked[len(ranked)-1].Profile != "broken" {
-			t.Fatalf("broken route must rank last: %+v", ranked)
-		}
-		if opts[2].Reliability != 1.0 {
-			t.Fatalf("freshsub reliability = %.3f, want 1.000 (outage bled in)", opts[2].Reliability)
-		}
-		if opts[1].Reliability >= 0.5 {
-			t.Fatalf("broken route was not demoted: %.3f", opts[1].Reliability)
-		}
-	})
-
-	t.Run("effort-suffixed model IDs share quality history with base model", func(t *testing.T) {
-		topWriting := Task{Kind: "writing", Tier: "top"}
-		var rows []Row
-		// Base model gemini-4-neon earns strong accepted quality on llmgate; agy serves gemini-4-neon-xhigh.
-		for range 6 {
-			rows = append(rows, Row{
-				"profile": "llmgate", "model": "gemini-4-neon", "kind": "writing", "tier": "top",
-				"outcome": "completed", "accepted": true, "ts": 1000.0, "finished": 1900.0,
-			})
-		}
-		s := loadBanditStats(banditRows(t, rows...))
-		opts := []Option{
-			{Profile: "llmgate", Model: "gemini-4-neon", Class: "free", Rank: 1, Lambda: 0, Runway: 0},
-			{Profile: "agy", Pool: "agy:gemini", Model: "gemini-4-neon-xhigh", Class: "subscription", Rank: 1, Lambda: 0, Runway: 1.04, RunwayWindow: "7d"},
-			{Profile: "agy", Pool: "agy:claude", Model: "claude-opus-5-5-high[1m]", Class: "subscription", Rank: 1, Lambda: 0, Runway: 1.00, RunwayWindow: "7d"},
-		}
-		scoreOptions(Config{}, opts, topWriting, s)
-		if opts[0].Quality != opts[1].Quality {
-			t.Fatalf("effort-suffixed model did not share quality with base model: base=%.3f suffixed=%.3f", opts[0].Quality, opts[1].Quality)
-		}
-		if opts[1].Quality <= opts[2].Quality {
-			t.Fatalf("unrelated model wrongly shared quality: gemini=%.3f claude=%.3f", opts[1].Quality, opts[2].Quality)
-		}
-		ranked := Choose(opts, nil)
-		if ranked[0].RouterProfile() != "agy:gemini" || ranked[0].TieReason != "tie → runway" {
-			t.Fatalf("expiring agy:gemini should win tie over free llmgate once quality is shared: %+v", ranked)
+		if ranked[0].Profile != "broken" || ranked[0].Reliability != 1 {
+			t.Fatalf("historical errors penalized active route: %+v", ranked)
 		}
 	})
 
 	t.Run("proportional tie band spreads multi-dollar tasks to behind-pace subscriptions without letting overburn beat free", func(t *testing.T) {
 		longTask := Task{Kind: "writing", Tier: "top"}
 		// 20-minute task → waitCost = $1.00, ExpectedCost ≈ $1.30.
-		// One decider pass (weight 0.5) on m-free gives q = 3.5/4.5 = 0.778 vs prior 0.750 on m-sub:
-		// gap is ~3.7% (~$0.047 on a $1.29 task), outside fixed $0.01 yet inside the 5% tie band.
 		rows := []Row{
 			{"profile": "llmgate", "model": "m-free", "kind": "writing", "tier": "top", "outcome": "completed", "verdict": "pass", "ts": 1000.0, "finished": 2200.0},
 			{"profile": "sub", "model": "m-sub", "kind": "writing", "tier": "top", "outcome": "completed", "ts": 1000.0, "finished": 2200.0},
@@ -291,10 +216,9 @@ func TestWorkedScoringCases(t *testing.T) {
 		}
 	})
 
-	t.Run("ceiling prior penalizes out-of-band tiers and monotone pooling promotes or demotes from real verdicts", func(t *testing.T) {
+	t.Run("ceiling prior penalizes out-of-band tiers without learning from audit rows", func(t *testing.T) {
 		midTask := Task{Kind: "code", Tier: "mid"}
 		topTask := Task{Kind: "code", Tier: "top"}
-		smallTask := Task{Kind: "code", Tier: "small"}
 
 		// Day 0: ceiling=small gets Beta(1, 2)=0.333 at mid and Beta(1, 3)=0.250 at top (no family-rank lift),
 		// while ceiling=mid gets familyPrior(1)=0.750 at mid and small.
@@ -309,28 +233,10 @@ func TestWorkedScoringCases(t *testing.T) {
 			t.Fatalf("gap=2 prior = %.3f, want 0.250", oSmall[0].Quality)
 		}
 
-		// Four accepted mid passes promote ceiling=small from 0.333 to 5/7 ≈ 0.714 at mid,
-		// AND monotone pooling flows those passes downward to lift small as well.
-		var rows []Row
-		for range 4 {
-			rows = append(rows, Row{"profile": "gw", "model": "deepseek-v4.1-flash", "kind": "code", "tier": "mid", "outcome": "completed", "accepted": true})
-		}
-		// One accepted fail at small flows upward to demote mid and top for bad-model.
-		rows = append(rows, Row{"profile": "gw", "model": "bad-model", "kind": "code", "tier": "small", "outcome": "completed", "accepted": false})
-		s := loadBanditStats(banditRows(t, rows...))
-
-		scoreOptions(Config{}, oSmall, midTask, s)
-		if math.Abs(oSmall[0].Quality-5.0/7.0) > 0.01 {
-			t.Fatalf("4 accepted mid passes = %.3f, want ~0.714", oSmall[0].Quality)
-		}
-		scoreOptions(Config{}, oSmall, smallTask, s)
-		if oSmall[0].Quality <= 0.85 { // Beta(3,1) + 4 passes = 7/8 = 0.875
-			t.Fatalf("mid passes must pool downward to small: got %.3f", oSmall[0].Quality)
-		}
-		oBad := []Option{{Profile: "gw", Model: "bad-model", Class: "free", Rank: 1, Ceiling: "top"}}
-		scoreOptions(Config{}, oBad, topTask, s)
-		if math.Abs(oBad[0].Quality-3.0/5.0) > 0.01 { // Beta(3,1) + 1 fail from small = 3/5 = 0.600
-			t.Fatalf("small fail must pool upward to top: got %.3f, want 0.600", oBad[0].Quality)
+		s := loadBanditStats(banditRows(t, Row{"model": oSmall[0].Model, "kind": "code", "tier": "top", "outcome": "completed", "accepted": true}))
+		scoreOptions(Config{}, oSmall, topTask, s)
+		if oSmall[0].Quality != .25 {
+			t.Fatal("audit record changed ceiling prior")
 		}
 	})
 }

@@ -26,72 +26,37 @@ func fakeWorker(t *testing.T, body string) {
 	t.Setenv("PATH", dir+string(os.PathListSeparator)+os.Getenv("PATH"))
 }
 
-// fakeGrader answers every decider question with the same verdict.
-func fakeGrader(t *testing.T, verdict string) *Decider {
-	t.Helper()
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
-		w.Header().Set("content-type", "application/json")
-		fmt.Fprintf(w, `{"answers":{"verdict":{"choice":%q}}}`, verdict)
-	}))
-	t.Cleanup(srv.Close)
-	return &Decider{URL: srv.URL}
-}
-
-// Dispatch has no PostToolUse caller to carry complete()'s hint, so the
-// dispatch answer itself must say the run failed quality; a passing answer
-// stays byte-identical. A format problem is recorded apart from a wrong answer
-// and is not escalated: the model did the work. The caller's --id names the
-// run, and its later acceptance is recorded on that row.
-func TestDispatchRecordsTheVerdictEscalatesOnlyAWrongAnswerAndTakesAcceptance(t *testing.T) {
-	for _, tc := range []struct {
-		name, verdict string
-		escalates     bool
-		quality       any
-		flags         []string
-	}{
-		{"wrong", "wrong", true, false, nil},
-		{"pass", "pass", false, true, nil},
-		{"format", "format", false, nil, nil},
-		{"no decider", "wrong", false, nil, []string{"--no-decider"}}, // the caller judges the outcome itself (harness-doctor)
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			hookEnv(t, true)
-			fakeWorker(t, "printf '%s' 'a decent answer'")
-			if err := writeJSON(ConfigPath(), Config{Enabled: true, Decider: fakeGrader(t, tc.verdict)}); err != nil {
-				t.Fatal(err)
-			}
-			var out, errOut bytes.Buffer
-			args := append(append([]string{"dispatch", "--id", "job-7"}, tc.flags...), "--kind", "code", "--tier", "mid", "fix the bug")
-			if code := Main(args, strings.NewReader(""), &out, &errOut); code != 0 {
-				t.Fatalf("dispatch exit %d: %s", code, errOut.String())
-			}
-			if got := out.String(); got != "a decent answer" {
-				t.Fatalf("the worker's answer changed: %q", got)
-			}
-			if strings.Contains(errOut.String(), "Escalate once") != tc.escalates {
-				t.Fatalf("escalation note on stderr is %q, want it only on a wrong answer", errOut.String())
-			}
-			rows := readRows(ledgerPath())
-			if len(rows) != 1 {
-				t.Fatalf("ledger rows: %v", rows)
-			}
-			row := rows[0]
-			wantVerdict := any(tc.verdict)
-			if tc.flags != nil {
-				wantVerdict = nil
-			}
-			if row["verdict"] != wantVerdict || row["quality"] != tc.quality || row["finished"] == nil || row["exit_code"] != 0.0 {
-				t.Fatalf("settled row %v, want verdict %v quality %v with finish time and exit", row, wantVerdict, tc.quality)
-			}
-			out.Reset()
-			if code := Main([]string{"report", "accept", "job-7", "pass", "--by", "merged"}, strings.NewReader(""), &out, &errOut); code != 0 {
-				t.Fatalf("accept exit %d: %s", code, errOut.String())
-			}
-			row = readRows(ledgerPath())[0]
-			if row["accepted"] != true || row["accepted_by"] != "merged" {
-				t.Fatalf("acceptance not recorded: %v", row)
-			}
-		})
+func TestDispatchLeavesGradingToCallerAndTakesAcceptance(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) { t.Error("unexpected decider call") }))
+	defer srv.Close()
+	hookEnv(t, true)
+	fakeWorker(t, "printf '%s' 'a decent answer'")
+	if err := writeJSON(ConfigPath(), Config{Enabled: true, Decider: &Decider{URL: srv.URL}}); err != nil {
+		t.Fatal(err)
+	}
+	var out, errOut bytes.Buffer
+	args := []string{"dispatch", "--id", "job-7", "--kind", "code", "--tier", "mid", "fix the bug"}
+	if code := Main(args, strings.NewReader(""), &out, &errOut); code != 0 {
+		t.Fatalf("dispatch exit %d: %s", code, errOut.String())
+	}
+	if got := out.String(); got != "a decent answer" {
+		t.Fatalf("the worker's answer changed: %q", got)
+	}
+	rows := readRows(ledgerPath())
+	if len(rows) != 1 {
+		t.Fatalf("ledger rows: %v", rows)
+	}
+	row := rows[0]
+	if row["outcome"] != "completed" || row["verdict"] != nil || row["quality"] != nil || row["finished"] == nil || row["exit_code"] != 0.0 {
+		t.Fatalf("settled row: %v", row)
+	}
+	out.Reset()
+	if code := Main([]string{"report", "accept", "job-7", "pass", "--by", "merged"}, strings.NewReader(""), &out, &errOut); code != 0 {
+		t.Fatalf("accept exit %d: %s", code, errOut.String())
+	}
+	row = readRows(ledgerPath())[0]
+	if row["accepted"] != true || row["accepted_by"] != "merged" {
+		t.Fatalf("acceptance not recorded: %v", row)
 	}
 }
 

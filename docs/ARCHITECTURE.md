@@ -2291,8 +2291,24 @@ One route, in order:
    `free` has `λ = 0`, `api` has `λ = 1`, behind-pace quota (`R >= 1`) has
    `λ = 0`, ahead-of-pace quota (`R < 1`) approaches list price, and an unread
    subscription/budget has `λ = 0` while losing ties to known readings.
-4. Order: the user's `order` list first, then lowest expected cost per passed
-   task in US dollars:
+4. Optional benchmark floor: `router set --benchmarks-file PATH` reads a local
+   snapshot. The newest scored Haiku, Sonnet or Opus sets the small, mid or top
+   floor, moving up a tier if the domain score is missing. A request ruler beats
+   `router set --ruler kind:tier=MODEL`, then `tier=MODEL`. Explicit models and
+   tier `only` lists bypass floors. Empty paths and empty override values clear
+   the corresponding settings.
+
+   Code uses `eng`, mechanical uses `intel` (both prefer the requested effort),
+   writing uses `writingElo` or `chineseElo` (`--lang zh`), vision uses `visionElo`,
+   design uses `webdevElo` and search uses `searchElo`. Only releases with a score
+   at least as high as the ruler on that metric qualify. Within `order`, spend
+   behind-pace plans first (largest runway), then free, ahead-of-pace plans
+   (lowest λ), unread plans and metered API. Within a group, prefer the lowest
+   measured cost per request from three or more settled token samples for the
+   model, kind and tier, otherwise benchmark cost per task, then blended list
+   price. Break ties by score, warm cache, ceiling fit, effort and name.
+5. Without a usable snapshot and ruler, use `order` first, then lowest expected
+   cost per passed task in US dollars:
 
        cost = (λ × price × tokens + time_value × (T + cold_min)) / (r × q)
 
@@ -2303,27 +2319,11 @@ One route, in order:
      a cold route (another profile, or a model outside the session's last real
      turn / aliases) adds the expected prefix write (`1.25×` list input, priced
      at `λ`) plus `0.25` min latency (`cold_min`), with no double-counting.
-   - `r` is route reliability per `(routerProfile, model)` across all kinds
-     (hard failures vs answers, 7-day half-life decay, with an optimistic
-     healthy-route prior `Beta(2, 0)` so untested routes start at parity with
-     clean routes without other providers' outages bleeding in, while failing
-     routes are demoted on the first error).
-   - `q` is model quality per `(canonicalModel, kind, taskTier)` (stripping
-     trailing `[1m]` and effort suffixes via `util.StripAgyEffortSuffix` so
-     provider effort-variant IDs share verdicts with the base model). Hard
-     model-tier filtering is gone: a model's `Label.Tier` is a Day-0 capability
-     ceiling resolved without keyword tables in order — (1) `router.json`
-     `labels` (falling back to the canonical base model), (2) declared profile
-     alias slots (`fable`/`opus`/`sonnet`/`haiku`), (3) judged once by the
-     decider or classifier and cached only on success (`Source` set), else (4)
-     neutral `""` (not cached). Tasks at or below the ceiling use the
-     family-rank Beta prior (`rank 1: Beta(3,1)`, `rank 2: Beta(2,1)`, else
-     `Beta(1,1)`); tasks above it start at `Beta(1, 1 + gap)` with no rank
-     lift. Evidence from `accepted` (weight 1.0) and decider `pass`/`wrong`
-     verdicts (weight 0.5, 7-day decay) pools monotonically across tiers
-     (harder-tier passes count downward; easier-tier fails count upward), so
-     mislabelled models self-correct from real traffic. Format verdicts and
-     unjudged completions do not alter `q`.
+   - `r` is 1 for every available route. `q` is a fixed family-rank prior
+     (3/4, 2/3, otherwise 1/2). Above a known capability ceiling, `q` is
+     `1 / (2 + tier gap)` instead. Configured labels override declared aliases,
+     then cached classifier or decider labels. Completed answers are not graded;
+     historical verdicts and `report accept` remain audit data only.
    - Per profile, models deduplicate by product line (`lineOf`, collapsing
      version spans after stripping effort suffixes so sibling lines such as
      `gemini-4-neon` and `gemini-4-carbon` stay distinct), picking the newest
@@ -2339,8 +2339,9 @@ One route, in order:
    fallback.
 
 A refused subscription quota waits until the spent covering window resets (auth
-refusals back off 15 minutes); any other failure backs off that one model for
-15 minutes. `dispatch` retries once at the same tier. `ccmorph router report`
+refusals back off 15 minutes). Errors, timeouts and empty answers pause only
+that router profile and model for 15 minutes. Cancellation pauses nothing.
+`dispatch` retries once on an account refusal before tool use. `ccmorph router report`
 checks real traffic by pool: reserved profiles take no calls, enabled
 subscriptions with available runway (`R >= 1` or unread) are not starved when
 traffic ran, and at most a fifth of routes fail. Settled ledger rows drop their `brief`; background maintenance

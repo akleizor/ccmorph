@@ -17,14 +17,6 @@ import (
 // time_value replaces it.
 const TimeValue = 0.05
 
-// Quality evidence weights. An accepted outcome (merged, tests passed) counts
-// full weight; the decider only read the answer, so its verdict counts half.
-// Format verdicts and unjudged completions are not quality evidence.
-const (
-	acceptedWeight = 1.0
-	deciderWeight  = 0.5
-)
-
 // tieBandUSD and tieBandRel bound the cost tolerance inside which two options
 // are treated as tied so runway (expiring quota), family rank, and warm cache
 // spread work. Scaling with bucket minimum cost keeps small estimation noise on
@@ -43,10 +35,6 @@ func tieBand(minCost float64) float64 {
 // wait time so an overnight sleep or suspended async agent cannot poison the mean.
 const maxDurationMin = 30.0
 
-// recencyHalfLifeSec decays older ledger evidence (7-day half-life) so a
-// transient provider outage last week does not permanently blacklist a recovered model.
-const recencyHalfLifeSec = 7 * 86400.0
-
 // tokensPerCall prices a paid call when nothing better is known: list prices
 // are per 1M tokens, and a delegated task reads and writes on this order.
 const tokensPerCall = 50_000
@@ -57,16 +45,6 @@ const coldTimeMin = 0.25
 // coldWrite is the 1.25x list input multiplier for a cold prompt-cache prefix write.
 const coldWrite = 1.25
 
-// reliabilityPriorN is the optimistic healthy-route pseudo-count (Beta(N, 0))
-// so untested routes start at parity (r = 1.0) with proven clean routes without
-// other providers' outages bleeding in, while a first failure drops r immediately
-// (e.g. 0 pass, 1 fail → 2/3 ≈ 0.667).
-const reliabilityPriorN = 2.0
-
-// canonicalQualityModel strips any trailing context-window marker ([1m]) and
-// provider effort suffix via util.StripAgyEffortSuffix so effort-variant IDs
-// such as gemini-4-neon-xhigh share quality observations with gemini-4-neon
-// inside the same (kind, tier) bucket.
 func canonicalQualityModel(model string) string {
 	base, _ := util.StripAgyEffortSuffix(modelid.TrimWindowMarker(model))
 	return base
@@ -92,21 +70,18 @@ func configTimeValue(c Config) float64 {
 	return TimeValue
 }
 
-type routeKey struct{ profile, model string }
-type qualityKey struct{ model, kind, tier string }
-type belief struct{ pass, fail float64 }
+type usageKey struct{ model, kind, tier string }
+type usageTotals struct {
+	input, output float64
+	count         int
+}
 type durations struct{ sum, n float64 }
 
 func (d *durations) add(v float64) { d.sum += v; d.n++ }
 
-// banditStats holds the ledger evidence used by scoreOptions:
-//   - reliability per (routerProfile, model) across all kinds, with optimistic healthy prior;
-//   - quality per (canonicalModel, kind, tier) from accepted + decider rows only;
-//   - expected duration per (kind, tier) — never per model;
-//   - base billable tokens (excluding cache writes) and cache-write tokens per (kind, tier).
+// Only measured usage and elapsed time feed routing. Verdicts are audit data.
 type banditStats struct {
-	reliability   map[routeKey]belief
-	quality       map[qualityKey]belief
+	usage         map[usageKey]usageTotals
 	task          map[[2]string]durations // duration in minutes per (kind, tier)
 	allDur        durations
 	tokens        map[[2]string]durations // base tokens (no cache write) per (kind, tier)
@@ -145,84 +120,24 @@ func (s banditStats) expectedCacheWrite(kind, tier string) float64 {
 	return shrunkTokens(s.cacheWrite, s.allCacheWrite, kind, tier)
 }
 
-// routeReliability returns r in (0, 1] for (routerProfile, model) under an
-// optimistic healthy-route prior Beta(reliabilityPriorN, 0) so uncalled routes
-// start at parity (1.0) with proven clean routes and other providers' outages
-// never bleed in, while hard failures demote the route on its first error.
-func (s banditStats) routeReliability(routerProfile, model string) float64 {
-	b := s.reliability[routeKey{routerProfile, model}]
-	return (b.pass + reliabilityPriorN) / (b.pass + b.fail + reliabilityPriorN)
-}
-
-// familyPrior maps a model's 1-indexed family rank for the task's kind to its
-// Beta prior for quality q: rank 1 Beta(3,1), rank 2 Beta(2,1), else Beta(1,1).
-func familyPrior(rank int) belief {
-	switch rank {
+// Without a floor, quality depends only on family rank and capability ceiling.
+func modelQuality(o Option, t Task) float64 {
+	ti, ci := slices.Index(Tiers, t.Tier), slices.Index(Tiers, o.Ceiling)
+	if ci >= 0 && ti > ci {
+		return 1 / float64(2+ti-ci)
+	}
+	switch o.Rank {
 	case 1:
-		return belief{3, 1}
+		return .75
 	case 2:
-		return belief{2, 1}
-	default:
-		return belief{1, 1}
+		return 2.0 / 3
 	}
-}
-
-// qualityPrior returns the Day-0 Beta prior for (rank, ceiling, taskTierIdx).
-// Tasks at or below the model's ceiling (or with no ceiling yet) use the
-// family-rank prior; tasks above the ceiling start penalized at Beta(1, 1+gap)
-// with no family-rank lift so the model must earn promotion via real passes.
-func qualityPrior(rank int, ceiling string, ti int) belief {
-	if ceiling == "" || ti < 0 {
-		return familyPrior(rank)
-	}
-	ci := slices.Index(Tiers, ceiling)
-	if ci < 0 || ti <= ci {
-		return familyPrior(rank)
-	}
-	return belief{1, 1 + float64(ti-ci)}
-}
-
-// pooledQuality aggregates monotone quality evidence for (canonicalModel, kind,
-// ti): passes at harder tiers count downward and fails at easier tiers count
-// upward.
-func (s banditStats) pooledQuality(model, kind string, ti int) belief {
-	if ti < 0 {
-		return belief{}
-	}
-	var out belief
-	m := canonicalQualityModel(model)
-	for i, tier := range Tiers {
-		e := s.quality[qualityKey{m, kind, tier}]
-		if i >= ti {
-			out.pass += e.pass
-		}
-		if i <= ti {
-			out.fail += e.fail
-		}
-	}
-	return out
-}
-
-// modelQuality returns q in (0, 1] for (canonicalModel, kind, taskTier) from
-// qualityPrior plus monotonically pooled accepted and decider verdicts.
-func (s banditStats) modelQuality(o Option, t Task) float64 {
-	ti := slices.Index(Tiers, t.Tier)
-	p := qualityPrior(o.Rank, o.Ceiling, ti)
-	e := s.pooledQuality(o.Model, t.Kind, ti)
-	return (p.pass + e.pass) / (p.pass + p.fail + e.pass + e.fail)
-}
-
-func (s banditStats) observations(o Option, t Task) float64 {
-	r := s.reliability[routeKey{o.RouterProfile(), o.Model}]
-	e := s.pooledQuality(o.Model, t.Kind, slices.Index(Tiers, t.Tier))
-	return r.pass + r.fail + e.pass + e.fail
+	return .5
 }
 
 // banditRow is the part of a ledger row the scorer reads. Decoding only these
 // fields skips any brief on legacy unsettled rows.
 type banditRow struct {
-	Profile    string   `json:"profile"`
-	Pool       string   `json:"pool"`
 	Model      string   `json:"model"`
 	Kind       string   `json:"kind"`
 	Tier       string   `json:"tier"`
@@ -230,9 +145,6 @@ type banditRow struct {
 	Finished   float64  `json:"finished"`
 	Outcome    string   `json:"outcome"`
 	Failure    string   `json:"failure"`
-	Verdict    string   `json:"verdict"`
-	Accepted   *bool    `json:"accepted"`
-	Quality    *bool    `json:"quality"`
 	InTok      int64    `json:"in_tok"`
 	CacheRead  int64    `json:"cache_read"`
 	CacheWrite int64    `json:"cache_write"`
@@ -258,68 +170,17 @@ func readBanditRows(path string) []banditRow {
 	return rows
 }
 
-// notTheModels is a route the account refused or the caller cancelled: it
-// says nothing about the model or route reliability.
 func (r banditRow) notTheModels() bool {
 	return accountRefusal(r.Outcome) || accountRefusal(r.Failure) || r.Outcome == "aborted" || r.Failure == "aborted"
 }
 
-// reliabilityEvidence classifies a settled row for route reliability r:
-// hard failures (timeout, empty, error) fail with unit weight; any settled
-// answer passes with unit weight. Unsettled or account-refused rows count nothing.
-func (r banditRow) reliabilityEvidence() (pass, ok bool) {
-	if r.notTheModels() {
-		return false, false
-	}
-	switch {
-	case r.Outcome == "timeout" || r.Outcome == "empty" || r.Outcome == "error":
-		return false, true
-	case r.Outcome != "" || r.Accepted != nil || r.Verdict != "" || r.Quality != nil:
-		return true, true
-	}
-	return false, false
-}
-
-// qualityEvidence reads quality evidence for q: accepted (weight 1.0) overrides
-// decider pass/wrong (weight 0.5) or legacy quality bool (weight 0.5). Format
-// verdicts, unjudged completions, and hard failures are not quality evidence.
-func (r banditRow) qualityEvidence() (pass bool, weight float64, ok bool) {
-	if r.notTheModels() {
-		return false, 0, false
-	}
-	switch {
-	case r.Accepted != nil:
-		return *r.Accepted, acceptedWeight, true
-	case r.Verdict == "pass":
-		return true, deciderWeight, true
-	case r.Verdict == "wrong":
-		return false, deciderWeight, true
-	case r.Verdict == "format":
-		return false, 0, false
-	case r.Quality != nil:
-		return *r.Quality, deciderWeight, true
-	}
-	return false, 0, false
-}
-
-func decayWeight(ts *float64, now float64) float64 {
-	if ts != nil && *ts > 1e9 && now > *ts {
-		return math.Exp2(-(now - *ts) / recencyHalfLifeSec)
-	}
-	return 1.0
-}
-
 func loadBanditStats(rows []banditRow) banditStats {
 	s := banditStats{
-		reliability: map[routeKey]belief{},
-		quality:     map[qualityKey]belief{},
-		task:        map[[2]string]durations{},
-		tokens:      map[[2]string]durations{},
-		cacheWrite:  map[[2]string]durations{},
+		usage:      make(map[usageKey]usageTotals),
+		task:       map[[2]string]durations{},
+		tokens:     map[[2]string]durations{},
+		cacheWrite: map[[2]string]durations{},
 	}
-	var reg map[string]PoolRecord
-	regLoaded := false
-	now := nowSec()
 	for _, r := range rows {
 		if r.Model == "" || r.Kind == "" || r.Tier == "" || r.notTheModels() {
 			continue
@@ -340,6 +201,14 @@ func loadBanditStats(rows []banditRow) banditStats {
 				t.add(base)
 				s.tokens[k] = t
 				s.allTokens.add(base)
+				if r.Outcome == "completed" || r.Outcome == "quality_fail" {
+					key := usageKey{benchmarkID(r.Model), r.Kind, r.Tier}
+					u := s.usage[key]
+					u.input += float64(r.InTok) + 0.1*float64(r.CacheRead)
+					u.output += float64(r.OutTok)
+					u.count++
+					s.usage[key] = u
+				}
 			}
 			if r.CacheWrite > 0 {
 				cw := s.cacheWrite[k]
@@ -347,39 +216,6 @@ func loadBanditStats(rows []banditRow) banditStats {
 				s.cacheWrite[k] = cw
 				s.allCacheWrite.add(float64(r.CacheWrite))
 			}
-		}
-		decay := decayWeight(r.TS, now)
-		if pass, ok := r.reliabilityEvidence(); ok {
-			rp := r.Pool
-			if rp == "" {
-				if !regLoaded {
-					reg = loadPoolRegistry()
-					regLoaded = true
-				}
-				if resolved := resolvePoolForModelFrom(reg, r.Profile, r.Model); resolved != "" {
-					rp = resolved
-				} else {
-					rp = r.Profile
-				}
-			}
-			rk := routeKey{rp, r.Model}
-			b := s.reliability[rk]
-			if pass {
-				b.pass += decay
-			} else {
-				b.fail += decay
-			}
-			s.reliability[rk] = b
-		}
-		if pass, w, ok := r.qualityEvidence(); ok {
-			qk := qualityKey{canonicalQualityModel(r.Model), r.Kind, r.Tier}
-			b := s.quality[qk]
-			if pass {
-				b.pass += w * decay
-			} else {
-				b.fail += w * decay
-			}
-			s.quality[qk] = b
 		}
 	}
 	return s
@@ -420,19 +256,16 @@ func scoreOptions(c Config, opts []Option, t Task, s banditStats) {
 		}
 		cash := o.Lambda * price * toks / 1e6
 		waitCost := timeValue * waitMin
-		r := s.routeReliability(o.RouterProfile(), o.Model)
-		q := s.modelQuality(o, t)
-		p := max(r*q, 1e-6)
+		p := modelQuality(o, t)
 		expected := (cash + waitCost) / p
 		if math.IsInf(expected, 0) || math.IsNaN(expected) {
 			continue
 		}
 		opts[i].CashCost = math.Round(cash*1e6) / 1e6
 		opts[i].WaitMin = math.Round(waitMin*100) / 100
-		opts[i].Reliability = math.Round(r*1000) / 1000
-		opts[i].Quality = math.Round(q*1000) / 1000
+		opts[i].Reliability = 1
+		opts[i].Quality = math.Round(p*1000) / 1000
 		opts[i].PassRate = math.Round(p*1000) / 1000
 		opts[i].ExpectedCost = math.Round(expected*1e6) / 1e6
-		opts[i].Observations = s.observations(o, t)
 	}
 }

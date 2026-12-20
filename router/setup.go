@@ -13,11 +13,15 @@ import (
 var ValidClasses = []string{"free", "subscription", "budget", "api"}
 
 const SetHelp = `usage: ccmorph router set <profile> [--class free|subscription|budget|api|auto] [--reserved|--no-reserved]
+       ccmorph router set [--benchmarks-file PATH] [--ruler KEY=MODEL ...]
        ccmorph router set --classifier <profile>[:<model>]|off
 
 Configure one profile's routing class or reserved flag, or pick a built-in
 profile-backed task classifier, without editing router.json by hand.
 
+  --benchmarks-file PATH  benchmark snapshot JSON; "" clears it
+  --ruler KEY=MODEL       override a tier or kind:tier floor (mid=MODEL,
+                          code:small=MODEL); KEY= clears an override
   --class C       free, subscription, budget, api, or auto (revert to profile default)
   --reserved      keep this profile for interactive sessions only (skip in router)
   --no-reserved   clear the reserved flag on this profile
@@ -53,6 +57,8 @@ func parseClassifier(spec string, names []string) (*ClassifierConfig, error) {
 }
 
 func routerSet(args []string, stdout, stderr io.Writer) int {
+	var file *string
+	rulers := map[string]string{}
 	var profileName, classVal, classifierVal string
 	var setClass, setReserved, reservedVal, setClassifier bool
 	nextVal := func(i *int, flag string) (string, int) {
@@ -71,6 +77,25 @@ func routerSet(args []string, stdout, stderr io.Writer) int {
 		case "-h", "--help":
 			fmt.Fprint(stdout, SetHelp)
 			return 0
+		case "--benchmarks-file", "--ruler":
+			v, code := nextVal(&i, a)
+			if code != 0 {
+				return code
+			}
+			if a == "--benchmarks-file" {
+				file = &v
+				continue
+			}
+			key, id, ok := strings.Cut(v, "=")
+			kind, tier, domain := strings.Cut(key, ":")
+			if !domain {
+				tier = key
+			}
+			if !ok || domain && !slices.Contains(Kinds, kind) || !slices.Contains(Tiers, tier) || strings.Contains(id, "=") || id != "" && benchmarkID(id) == "" {
+				fmt.Fprintln(stderr, "ccmorph: router: --ruler needs [kind:]tier=MODEL or [kind:]tier=")
+				return 2
+			}
+			rulers[key] = id
 		case "--class":
 			v, code := nextVal(&i, "--class")
 			if code != 0 {
@@ -94,8 +119,20 @@ func routerSet(args []string, stdout, stderr io.Writer) int {
 			profileName = a
 		}
 	}
+	if file != nil || len(rulers) > 0 {
+		if profileName != "" || setClass || setReserved || setClassifier {
+			fmt.Fprint(stderr, SetHelp)
+			return 2
+		}
+		if err := setBenchmarks(file, rulers); err != nil {
+			fmt.Fprintln(stderr, "ccmorph: router:", err)
+			return 1
+		}
+		fmt.Fprintln(stdout, "Benchmark settings updated.")
+		return 0
+	}
 	if !setClass && !setReserved && !setClassifier {
-		fmt.Fprintln(stderr, "ccmorph: router: set needs --class, --reserved/--no-reserved, or --classifier")
+		fmt.Fprintln(stderr, "ccmorph: router: set needs --class, --reserved/--no-reserved, --classifier, --benchmarks-file, or --ruler")
 		fmt.Fprint(stderr, SetHelp)
 		return 2
 	}

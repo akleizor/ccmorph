@@ -19,6 +19,7 @@ import (
 	"strings"
 	"syscall"
 	"time"
+	"unicode"
 	"unicode/utf8"
 
 	"github.com/akleizor/ccmorph/shim"
@@ -36,6 +37,7 @@ const (
 )
 
 type Request struct {
+	Ruler, Lang            string
 	Prompt                 string
 	Kind, Tier             string
 	Profile, Model, Effort string
@@ -52,11 +54,12 @@ type Request struct {
 }
 
 type Decision struct {
-	Pick      *Option  `json:"pick"`
-	Task      Task     `json:"task"`
-	Shortlist []Option `json:"shortlist"`
-	Dropped   []string `json:"dropped"`
-	Notes     []string `json:"notes"`
+	BenchmarksAt string   `json:"benchmarks_at,omitempty"`
+	Pick         *Option  `json:"pick"`
+	Task         Task     `json:"task"`
+	Shortlist    []Option `json:"shortlist"`
+	Dropped      []string `json:"dropped"`
+	Notes        []string `json:"notes"`
 }
 
 // Decide picks where one task runs.
@@ -89,6 +92,10 @@ func Decide(c Config, r Request) (Decision, error) {
 		if r.Tier != "" {
 			d.Task.Tier, d.Task.Source = r.Tier, "given"
 		}
+	}
+	d.Task.Lang = r.Lang
+	if d.Task.Lang == "" && d.Task.Kind == "writing" && hasHan(r.Prompt) {
+		d.Task.Lang = "zh"
 	}
 	if r.Tier == "" {
 		d.Task = Capped(d.Task, c.TierCap)
@@ -135,6 +142,10 @@ func Decide(c Config, r Request) (Decision, error) {
 	d.Notes = append(d.Notes, notes...)
 	stats := loadBanditStats(readBanditRows(ledgerPath()))
 	pin := taskPin(c, d.Task, r)
+	if pin.floor != nil {
+		d.BenchmarksAt = pin.floor.at
+		d.Notes = append(d.Notes, pin.floor.description())
+	}
 	labels := labelerWith(c, profiles, decider, classifier, r.Deadline, false)
 	opts, dropped, err := Options(d.Task, profiles, labels, c.Kinds, nowSec(), pin)
 	if err != nil {
@@ -142,7 +153,7 @@ func Decide(c Config, r Request) (Decision, error) {
 	}
 	opts = slices.DeleteFunc(opts, r.drops)
 	markCold(r.Home, r.HomeModel, opts)
-	scoreOptions(c, opts, d.Task, stats)
+	pin.score(c, opts, d.Task, stats)
 	d.Dropped = dropped
 	d.Shortlist = Choose(opts, c.Order)
 	if len(d.Shortlist) == 0 {
@@ -151,6 +162,15 @@ func Decide(c Config, r Request) (Decision, error) {
 	d.Pick = &d.Shortlist[0]
 	d.Shortlist = d.Shortlist[:min(8, len(d.Shortlist))]
 	return d, nil
+}
+
+func hasHan(s string) bool {
+	for _, r := range s {
+		if unicode.Is(unicode.Han, r) {
+			return true
+		}
+	}
+	return false
 }
 
 // drops is an option the request's family or keep filter rules out.
@@ -164,9 +184,20 @@ func (r Request) drops(o Option) bool {
 // a named model ignores the tier's list. Decide and status's preview both take
 // their pin here, so the screen cannot describe a filter the router does not use.
 func taskPin(c Config, t Task, r Request) Pin {
+	var index *benchmarkIndex
+	if r.Model == "" && benchmarkMetric(t) != "" {
+		index = loadBenchmarks(c.BenchmarksFile)
+	}
+	return index.taskPin(c, t, r)
+}
+
+func (index *benchmarkIndex) taskPin(c Config, t Task, r Request) Pin {
 	pin := Pin{Profile: r.Profile, Model: r.Model, Effort: r.Effort, Order: c.Order}
 	if only, ok := c.Only[t.Tier]; ok && r.Model == "" {
 		pin.Only = append([]string{}, only...)
+	}
+	if pin.Model == "" && pin.Only == nil {
+		pin.floor = index.floor(c, t, r)
 	}
 	return pin
 }
@@ -180,8 +211,7 @@ func newID(prefix string) string {
 	return prefix + "-" + hex.EncodeToString(b)
 }
 
-// maxStoredBrief bounds the brief kept on an open ledger row until it settles
-// (checkResult only inspects clipped text, and settling strips the brief).
+// maxStoredBrief bounds the brief kept on an open ledger row until it settles.
 const maxStoredBrief = 2048
 
 func capBrief(s string) string {
@@ -240,8 +270,9 @@ func Dispatch(ctx context.Context, r Request, cwd string) Outcome {
 	if err != nil {
 		return fail(ConfigPath() + ": " + err.Error())
 	}
-	if r.NoDecider { // no decider call at all, the result check included: a caller that judges the outcome itself asks for this
+	if r.NoDecider {
 		c.Decider = nil
+		c.Classifier = nil
 	}
 	if raw := strings.TrimSpace(os.Getenv("CCMORPH_DEADLINE")); raw != "" {
 		ts, err := strconv.ParseInt(raw, 10, 64)
@@ -338,9 +369,7 @@ func Dispatch(ctx context.Context, r Request, cwd string) Outcome {
 			}
 			continue
 		}
-		if hint := complete(c, job, w.answer, ""); hint != "" {
-			o.Hints = append(o.Hints, hint)
-		}
+		completeWithUsage(c, job, w.answer, "", w.usage)
 		ledgerUpdate(job, Row{"exit_code": w.status})
 		return o
 	}
@@ -446,6 +475,7 @@ func withDefaultCacheTTL(claudeArgs []string, cwd string) []string {
 // workerRun is one attempt: its stdout as the caller asked for it, the final
 // answer within it, its stderr, its exit status, and whether it ran a tool.
 type workerRun struct {
+	usage                turnUsage
 	out, answer, errText string
 	status               int
 	toolRan              bool
@@ -543,21 +573,21 @@ func runWorker(ctx context.Context, pick *Option, prompt, cwd, job string, deadl
 		w.toolRan = true // a format the caller chose hides the tool calls: never assume none ran
 		return w
 	}
-	if stdoutPipe != nil {
-		if sr.ok {
-			w.out, w.answer, w.toolRan = sr.answer, sr.answer, sr.toolRan
+	if stdoutPipe == nil {
+		for line := range strings.SplitSeq(w.out, "\n") {
+			sr.feed(line, nil, time.Time{})
 		}
-		return w
 	}
-	if answer, toolRan, ok := readStream(w.out); ok {
-		w.out, w.answer, w.toolRan = answer, answer, toolRan
+	if sr.ok {
+		w.out, w.answer, w.toolRan, w.usage = sr.answer, sr.answer, sr.toolRan, sr.usage
 	}
 	return w
 }
 
 type streamEvent struct {
-	Type    string `json:"type"`
-	Result  string `json:"result"`
+	Usage   turnUsage `json:"usage"`
+	Type    string    `json:"type"`
+	Result  string    `json:"result"`
 	Message struct {
 		Content []struct {
 			Type string `json:"type"`
@@ -582,6 +612,7 @@ func formatElapsed(d time.Duration) string {
 // the final result and tool activity while optionally printing concise progress
 // lines to stderr.
 type streamReader struct {
+	usage   turnUsage
 	answer  string
 	toolRan bool
 	ok      bool
@@ -626,6 +657,7 @@ func (sr *streamReader) feed(line string, progress io.Writer, start time.Time) {
 			fmt.Fprintf(progress, "ccmorph: router: [%s] turn %d: thinking\n", elapsed, sr.turns)
 		}
 	case "result":
+		sr.usage = ev.Usage
 		sr.answer = ev.Result
 		if progress != nil {
 			unit := "turns"
@@ -635,17 +667,6 @@ func (sr *streamReader) feed(line string, progress io.Writer, start time.Time) {
 			fmt.Fprintf(progress, "ccmorph: router: [%s] done (%d %s)\n", formatElapsed(time.Since(start)), sr.turns, unit)
 		}
 	}
-}
-
-// readStream reads Claude Code's stream-json output: the result event's text,
-// and whether any assistant turn called a tool. ok is false when the output is
-// not a stream (a worker that died before claude started, or another program).
-func readStream(raw string) (answer string, toolRan, ok bool) {
-	var sr streamReader
-	for line := range strings.SplitSeq(raw, "\n") {
-		sr.feed(line, nil, time.Time{})
-	}
-	return sr.answer, sr.toolRan, sr.ok
 }
 
 var (
@@ -693,10 +714,10 @@ func classifyFailure(c Config, text string, isError bool, status string) string 
 
 // turnUsage holds summed token counts captured from a completed subagent run.
 type turnUsage struct {
-	In         int64
-	CacheRead  int64
-	CacheWrite int64
-	Out        int64
+	In         int64 `json:"input_tokens"`
+	CacheRead  int64 `json:"cache_read_input_tokens"`
+	CacheWrite int64 `json:"cache_creation_input_tokens"`
+	Out        int64 `json:"output_tokens"`
 }
 
 func (u turnUsage) total() int64 { return u.In + u.CacheRead + u.CacheWrite + u.Out }
@@ -731,7 +752,7 @@ func complete(c Config, id, text, hard string) string {
 	return completeWithUsage(c, id, text, hard, turnUsage{})
 }
 
-func completeWithUsage(c Config, id, text, hard string, usage turnUsage) string {
+func completeWithUsage(c Config, id, _, hard string, usage turnUsage) string {
 	var row Row
 	for _, r := range readRows(ledgerPath()) {
 		if r.matches(id) {
@@ -760,6 +781,16 @@ func completeWithUsage(c Config, id, text, hard string, usage turnUsage) string 
 		ledgerUpdate(id, dst)
 	}
 	now := nowSec()
+	switch hard {
+	case "":
+		settle(Row{"outcome": "completed", "quality": nil, "finished": now})
+		return ""
+	case "error", "empty", "timeout", "quota", "auth":
+	// Only these failures require a pause.
+	default:
+		settle(Row{"outcome": hard, "finished": now})
+		return ""
+	}
 	pool := rowPoolFrom(loadPoolRegistry(), row)
 	var matched *Profile
 	if accountRefusal(hard) {
@@ -790,50 +821,21 @@ func completeWithUsage(c Config, id, text, hard string, usage turnUsage) string 
 		settle(Row{"outcome": hard, "finished": now})
 		return fmt.Sprintf("router: %s/%s failed after %s; retry the same brief at the same tier.", profile, model, hard)
 	}
-	if hard != "" && !(matched != nil && matched.Class == "subscription") {
-		// One broken model must not pause its siblings; an error is retried, not a verdict.
+	if matched == nil || matched.Class != "subscription" {
+		if pool != "" {
+			profile = pool
+		}
 		markUnavailable(profile+"/"+model, now+modelBackoff)
 		settle(Row{"outcome": hard, "finished": now})
 		return fmt.Sprintf("router: %s/%s backed off after %s; retry the same brief at the same tier.", profile, model, hard)
 	}
-	if hard != "" {
-		until, phrase := quotaResetUntil(*matched, model, now), "unavailable until reset"
-		if hard == "auth" {
-			until, phrase = now+modelBackoff, "backed off"
-		}
-		// Pause only the pool that refused (e.g. "agy:claude"), leaving any
-		// sibling pool on the same provider ("agy:gemini") available.
-		markUnavailable(matched.Name, until)
-		settle(Row{"outcome": hard, "finished": now})
-		return fmt.Sprintf("router: %s %s after %s; retry the same brief at the same tier on the next profile.", matched.Name, phrase, hard)
+	until, phrase := quotaResetUntil(*matched, model, now), "unavailable until reset"
+	if hard == "auth" {
+		until, phrase = now+modelBackoff, "backed off"
 	}
-	verdict := ""
-	if c.Decider != nil {
-		verdict = checkResult(c.Decider, fmt.Sprint(row["brief"]), text)
-	}
-	outcome := "completed"
-	if verdict == "wrong" {
-		outcome = "quality_fail"
-	}
-	settled := Row{"outcome": outcome, "quality": nil, "finished": now}
-	if verdict != "" {
-		settled["verdict"], settled["evidence"] = verdict, "decider"
-		if verdict != "format" { // a format problem says nothing about whether the work was right
-			settled["quality"] = verdict == "pass"
-		}
-	}
-	settle(settled)
-	if outcome == "completed" {
-		return ""
-	}
-	if row["escalated"] == true {
-		return "router: quality failed after the one escalation; return the failure to the main agent."
-	}
-	families := c.Kinds[fmt.Sprint(row["kind"])]
-	if len(families) > 0 {
-		return fmt.Sprintf("router: quality fail. Escalate once: rerun the same %s brief at top tier on family %s. "+
-			"If this was already the escalation, return the failure to the main agent.", row["kind"], families[0])
-	}
-	return fmt.Sprintf("router: quality fail. Escalate once: rerun the same %s brief at top tier. "+
-		"If this was already the escalation, return the failure to the main agent.", row["kind"])
+	// Pause only the pool that refused (e.g. "agy:claude"), leaving any
+	// sibling pool on the same provider ("agy:gemini") available.
+	markUnavailable(matched.Name, until)
+	settle(Row{"outcome": hard, "finished": now})
+	return fmt.Sprintf("router: %s %s after %s; retry the same brief at the same tier on the next profile.", matched.Name, phrase, hard)
 }
