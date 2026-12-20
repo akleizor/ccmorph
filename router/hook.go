@@ -230,7 +230,7 @@ func PreToolUse(in io.Reader, w io.Writer) {
 	d, err := Decide(c, Request{Prompt: str("prompt"), Effort: str("effort"), Only: only, Home: session,
 		HomeModel: sessionModel(ev.TranscriptPath), Deadline: deadline})
 	if err != nil || d.Pick == nil { // the router picks a model; it never blocks the call
-		reason := "no profile serves this agent's kind and tier"
+		reason := "no profile serves this agent's domain and tier"
 		if err != nil {
 			reason = err.Error()
 		}
@@ -252,7 +252,7 @@ func PreToolUse(in io.Reader, w io.Writer) {
 		}
 		input["effort"] = d.Pick.Effort
 		hookOut(w, map[string]any{"hookSpecificOutput": map[string]any{"hookEventName": "PreToolUse", "updatedInput": input,
-			"additionalContext": fmt.Sprintf("router: %s/%s → %s · %s · effort %s%s.", d.Task.Kind, d.Task.Tier, d.Pick.RouterProfile(), d.Pick.Model, d.Pick.Effort, via)}})
+			"additionalContext": fmt.Sprintf("router: %s → %s · %s · effort %s%s.", d.Task.Label(), d.Pick.RouterProfile(), d.Pick.Model, d.Pick.Effort, via)}})
 	}
 	// An edge session's proxy serves any profile it holds: the pick runs as this
 	// session's own subagent, its requests sent to the picked profile. The Agent
@@ -271,7 +271,7 @@ func PreToolUse(in io.Reader, w io.Writer) {
 		}
 	}
 	if alias == "" && session != "" { // decide again among what this session runs natively
-		d2, err := Decide(c, Request{Prompt: str("prompt"), Effort: str("effort"), Kind: d.Task.Kind, Tier: d.Task.Tier, Only: []string{session}, Home: session,
+		d2, err := Decide(c, Request{Prompt: str("prompt"), Effort: str("effort"), Domain: d.Task.Domain, Tier: d.Task.Tier, Only: []string{session}, Home: session,
 			HomeModel: sessionModel(ev.TranscriptPath),
 			Keep:      func(o Option) bool { return aliasFor(session, o.Model) != "" }, Deadline: deadline})
 		if err == nil && d2.Pick != nil {

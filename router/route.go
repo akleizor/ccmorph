@@ -1,6 +1,6 @@
 // Package router is ccmorph's optional subagent router, off by default
 // (`ccmorph router on`). It spreads subagent work across the user's
-// subscription quotas, then matches the task's kind and tier to a served model.
+// subscription quotas, then matches the task's domain and tier to a served model.
 // docs/ARCHITECTURE.md#subagent-router is its rulebook.
 package router
 
@@ -17,7 +17,48 @@ import (
 	"github.com/akleizor/ccmorph/util/modelid"
 )
 
-var Kinds = []string{"writing", "search", "x", "mechanical", "code", "design", "image_gen", "vision"}
+type DomainSpec struct {
+	Name   string
+	Tiered bool
+	Metric string
+}
+
+var domainTable = []DomainSpec{
+	{Name: "writing", Metric: "writingElo"},
+	{Name: "search", Metric: "searchElo"},
+	{Name: "x"},
+	{Name: "mechanical", Tiered: true, Metric: "intel"},
+	{Name: "code", Tiered: true, Metric: "eng"},
+	{Name: "design", Metric: "webdevElo"},
+	{Name: "image_gen"},
+	{Name: "vision", Metric: "visionElo"},
+}
+
+var Domains, DomainSpecs = func() ([]string, map[string]DomainSpec) {
+	names := make([]string, 0, len(domainTable))
+	specs := make(map[string]DomainSpec, len(domainTable))
+	for _, spec := range domainTable {
+		names = append(names, spec.Name)
+		specs[spec.Name] = spec
+	}
+	return names, specs
+}()
+
+func IsTiered(domain string) bool { return DomainSpecs[domain].Tiered }
+
+func (t Task) Label() string {
+	if IsTiered(t.Domain) && t.Tier != "" {
+		return t.Domain + "/" + t.Tier
+	}
+	return t.Domain
+}
+
+func defaultEffort(t Task) string {
+	if IsTiered(t.Domain) {
+		return Efforts[t.Tier]
+	}
+	return "medium"
+}
 
 // Tiers in order, each with the effort it runs at.
 var Tiers = []string{"small", "mid", "top"}
@@ -25,8 +66,8 @@ var Efforts = map[string]string{"small": "low", "mid": "medium", "top": "high"}
 
 type Task struct {
 	Lang   string `json:"lang,omitempty"`
-	Kind   string `json:"kind"`
-	Tier   string `json:"tier"`
+	Domain string `json:"domain"`
+	Tier   string `json:"tier,omitempty"`
 	Source string `json:"source"`
 }
 
@@ -221,10 +262,10 @@ func visionCapable(l Label) bool {
 	return l.Vision == nil || *l.Vision
 }
 
-// Capped stops a kind whose quality does not grow with model size at its tier.
+// Capped stops a domain whose quality does not grow with model size at its tier.
 func Capped(t Task, caps map[string]string) Task {
-	c, ok := caps[t.Kind]
-	if ok && slices.Index(Tiers, c) >= 0 && slices.Index(Tiers, t.Tier) > slices.Index(Tiers, c) {
+	c, ok := caps[t.Domain]
+	if IsTiered(t.Domain) && ok && slices.Index(Tiers, c) >= 0 && slices.Index(Tiers, t.Tier) > slices.Index(Tiers, c) {
 		t.Tier = c
 	}
 	return t
@@ -321,12 +362,12 @@ func betterVariant(m, prev, wantEffort string) bool {
 // Options returns every eligible release under a floor, otherwise the newest
 // best-effort model per line, with reasons for exclusions.
 func Options(t Task, profiles []Profile, labels func(profile, model string) (Label, bool),
-	kinds map[string][]string, now float64, pin Pin) ([]Option, []string, error) {
-	if !slices.Contains(Kinds, t.Kind) || Efforts[t.Tier] == "" {
-		return nil, nil, fmt.Errorf("task needs a valid kind and tier")
+	domains map[string][]string, now float64, pin Pin) ([]Option, []string, error) {
+	if !slices.Contains(Domains, t.Domain) || (IsTiered(t.Domain) && Efforts[t.Tier] == "") || (!IsTiered(t.Domain) && t.Tier != "") {
+		return nil, nil, fmt.Errorf("task needs a valid domain and tier")
 	}
-	order := kinds[t.Kind]
-	wantEffort := Efforts[t.Tier]
+	order := domains[t.Domain]
+	wantEffort := defaultEffort(t)
 	if pin.Effort != "" {
 		wantEffort = pin.Effort
 	}
@@ -366,13 +407,13 @@ func Options(t Task, profiles []Profile, labels func(profile, model string) (Lab
 			switch {
 			case pin.floor == nil && (!ok || l.Family == "" || (l.Tier != "" && Efforts[l.Tier] == "")):
 				reason = "no family label"
-			case (t.Kind == "search" || t.Kind == "x") && !slices.Contains(order, l.Family):
-				reason = "no " + t.Kind + " capability in config"
-			case t.Kind == "image_gen" && !l.ImageGen:
+			case (t.Domain == "search" || t.Domain == "x") && !slices.Contains(order, l.Family):
+				reason = "no " + t.Domain + " capability in config"
+			case t.Domain == "image_gen" && !l.ImageGen:
 				reason = "cannot generate images"
-			case t.Kind != "image_gen" && l.ImageGen:
+			case t.Domain != "image_gen" && l.ImageGen:
 				reason = "image generation model only"
-			case t.Kind == "vision" && pin.floor == nil && !visionCapable(l):
+			case t.Domain == "vision" && pin.floor == nil && !visionCapable(l):
 				reason = "cannot read images"
 			case poolSpent(p, m, now):
 				reason = "its quota pool is used up"

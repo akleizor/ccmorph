@@ -3,6 +3,7 @@ package router
 import (
 	"bufio"
 	"bytes"
+	"context"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -35,7 +36,7 @@ func TestDispatchLeavesGradingToCallerAndTakesAcceptance(t *testing.T) {
 		t.Fatal(err)
 	}
 	var out, errOut bytes.Buffer
-	args := []string{"dispatch", "--id", "job-7", "--kind", "code", "--tier", "mid", "fix the bug"}
+	args := []string{"dispatch", "--id", "job-7", "--domain", "code", "--tier", "mid", "fix the bug"}
 	if code := Main(args, strings.NewReader(""), &out, &errOut); code != 0 {
 		t.Fatalf("dispatch exit %d: %s", code, errOut.String())
 	}
@@ -112,7 +113,7 @@ func TestDispatchCarriesTheBackoffNoteOfARetriedRoute(t *testing.T) {
 if [ -f "$HERE/ran" ]; then printf '%s' 'a decent answer'; exit 0; fi
 : > "$HERE/ran"; printf 'API Error: 429 quota exceeded' ; exit 1`)
 	var out, errOut bytes.Buffer
-	if code := Main([]string{"dispatch", "--kind", "code", "--tier", "mid", "fix the bug"}, strings.NewReader(""), &out, &errOut); code != 0 {
+	if code := Main([]string{"dispatch", "--domain", "code", "--tier", "mid", "fix the bug"}, strings.NewReader(""), &out, &errOut); code != 0 {
 		t.Fatalf("dispatch exit %d: %s", code, errOut.String())
 	}
 	if out.String() != "a decent answer" || !strings.Contains(errOut.String(), "retry the same brief at the same tier") {
@@ -130,7 +131,7 @@ func TestDispatchPassesClaudeFlagsTaskTagAndDeadline(t *testing.T) {
 	t.Setenv("CCMORPH_TASK", "log-triage")
 	t.Setenv("CCMORPH_DEADLINE", fmt.Sprintf("%d", time.Now().Add(60*time.Second).Unix()))
 	var out, errOut bytes.Buffer
-	code := Main([]string{"dispatch", "--kind", "code", "--tier", "small", "brief",
+	code := Main([]string{"dispatch", "--domain", "code", "--tier", "small", "brief",
 		"--", "--tools", "Read", "--max-turns", "1"}, strings.NewReader(""), &out, &errOut)
 	if code != 0 {
 		t.Fatalf("exit %d: %s", code, errOut.String())
@@ -164,7 +165,7 @@ func TestDispatchUnboundedByDefault(t *testing.T) {
 	}
 	fakeWorker(t, `echo "deadline=${CCMORPH_DEADLINE:-unset}"`)
 	var out, errOut bytes.Buffer
-	code := Main([]string{"dispatch", "--kind", "code", "--tier", "small", "brief"}, strings.NewReader(""), &out, &errOut)
+	code := Main([]string{"dispatch", "--domain", "code", "--tier", "small", "brief"}, strings.NewReader(""), &out, &errOut)
 	if code != 0 {
 		t.Fatalf("exit %d: %s", code, errOut.String())
 	}
@@ -180,7 +181,7 @@ func TestDispatchTimeoutKillsTheWorkerAndNeverRetries(t *testing.T) {
 	t.Setenv("CCMORPH_DEADLINE", fmt.Sprintf("%d", time.Now().Add(2*time.Second).Unix()))
 	start := time.Now()
 	var errOut bytes.Buffer
-	code := Main([]string{"dispatch", "--kind", "code", "--tier", "small", "brief"}, strings.NewReader(""), io.Discard, &errOut)
+	code := Main([]string{"dispatch", "--domain", "code", "--tier", "small", "brief"}, strings.NewReader(""), io.Discard, &errOut)
 	if code != 124 || time.Since(start) > 5*time.Second || !strings.Contains(errOut.String(), "timeout (exit 124)") {
 		t.Fatalf("exit %d after %s: %q", code, time.Since(start), errOut.String())
 	}
@@ -189,7 +190,7 @@ func TestDispatchTimeoutKillsTheWorkerAndNeverRetries(t *testing.T) {
 	}
 	t.Setenv("CCMORPH_DEADLINE", "not-a-timestamp")
 	errOut.Reset()
-	if code := Main([]string{"dispatch", "--kind", "code", "--tier", "small", "brief"}, strings.NewReader(""), io.Discard, &errOut); code != 1 || !strings.Contains(errOut.String(), "CCMORPH_DEADLINE") {
+	if code := Main([]string{"dispatch", "--domain", "code", "--tier", "small", "brief"}, strings.NewReader(""), io.Discard, &errOut); code != 1 || !strings.Contains(errOut.String(), "CCMORPH_DEADLINE") {
 		t.Fatalf("invalid CCMORPH_DEADLINE: exit %d %q", code, errOut.String())
 	}
 }
@@ -201,7 +202,7 @@ func TestDispatchRetriesOnlyAnAccountRefusalAndKeepsTheWorkersWords(t *testing.T
 	dir := t.TempDir()
 	fakeWorker(t, `echo run >> `+dir+`/runs; echo '{"is_error":true,"session_id":"s1"}'; exit 1`)
 	var out bytes.Buffer
-	if code := Main([]string{"dispatch", "--kind", "code", "--tier", "small", "brief"}, strings.NewReader(""), &out, io.Discard); code != 1 {
+	if code := Main([]string{"dispatch", "--domain", "code", "--tier", "small", "brief"}, strings.NewReader(""), &out, io.Discard); code != 1 {
 		t.Fatalf("exit %d", code)
 	}
 	if runs, _ := os.ReadFile(filepath.Join(dir, "runs")); strings.Count(string(runs), "run") != 1 {
@@ -221,7 +222,7 @@ func TestDispatchNeverRetriesAWorkerThatRanATool(t *testing.T) {
 echo '{"type":"assistant","message":{"content":[{"type":"tool_use"}]}}'
 echo '{"type":"result","is_error":true,"result":"quota exceeded"}'; exit 1`)
 	var out bytes.Buffer
-	if code := Main([]string{"dispatch", "--kind", "code", "--tier", "small", "brief"}, strings.NewReader(""), &out, io.Discard); code != 1 {
+	if code := Main([]string{"dispatch", "--domain", "code", "--tier", "small", "brief"}, strings.NewReader(""), &out, io.Discard); code != 1 {
 		t.Fatalf("exit %d", code)
 	}
 	if runs, _ := os.ReadFile(filepath.Join(dir, "runs")); strings.Count(string(runs), "run") != 1 {
@@ -266,7 +267,7 @@ func TestDispatchIsolatesMCPByDefault(t *testing.T) {
 	run := func(args ...string) string {
 		t.Helper()
 		var out, errOut bytes.Buffer
-		if code := Main(append([]string{"dispatch", "--kind", "code", "--tier", "small"}, args...), strings.NewReader(""), &out, &errOut); code != 0 {
+		if code := Main(append([]string{"dispatch", "--domain", "code", "--tier", "small"}, args...), strings.NewReader(""), &out, &errOut); code != 0 {
 			t.Fatalf("dispatch %v exit %d: %s", args, code, errOut.String())
 		}
 		b, err := os.ReadFile(filepath.Join(dir, "argv"))
@@ -307,7 +308,7 @@ EOF`)
 	var out bytes.Buffer
 	done := make(chan int, 1)
 	go func() {
-		code := Main([]string{"dispatch", "--kind", "code", "--tier", "small", "brief"}, strings.NewReader(""), &out, pw)
+		code := Main([]string{"dispatch", "--domain", "code", "--tier", "small", "brief"}, strings.NewReader(""), &out, pw)
 		_ = pw.Close()
 		done <- code
 	}()
@@ -351,7 +352,7 @@ func TestDispatchDefaultsCacheTTLTo5mAndRespectsCallerSettings(t *testing.T) {
 	run := func(args ...string) []string {
 		t.Helper()
 		var out, errOut bytes.Buffer
-		if code := Main(append([]string{"dispatch", "--kind", "code", "--tier", "small"}, args...), strings.NewReader(""), &out, &errOut); code != 0 {
+		if code := Main(append([]string{"dispatch", "--domain", "code", "--tier", "small"}, args...), strings.NewReader(""), &out, &errOut); code != 0 {
 			t.Fatalf("dispatch %v exit %d: %s", args, code, errOut.String())
 		}
 		b, err := os.ReadFile(filepath.Join(dir, "argv"))
@@ -434,5 +435,43 @@ func TestRetiredMCPSubcommandIsRefused(t *testing.T) {
 	var errOut bytes.Buffer
 	if code := Main([]string{"mcp"}, strings.NewReader(""), io.Discard, &errOut); code != 2 {
 		t.Fatalf("ccmorph router mcp exit = %d, want 2 (err=%q)", code, errOut.String())
+	}
+}
+
+func TestFlatDomainExplicitRequest(t *testing.T) {
+	oneProfile(t)
+	srv := httptest.NewServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) { t.Error("explicit flat domain must not call classifier") }))
+	defer srv.Close()
+	c := Config{Decider: &Decider{URL: srv.URL}}
+	r := Request{Prompt: "write a note", Domain: "writing", Profile: "here", Model: "model"}
+	d, err := Decide(c, r)
+	if err != nil || d.Task.Domain != "writing" || d.Task.Tier != "" || d.Task.Source != "given" || d.Pick == nil || d.Pick.Effort != "medium" {
+		t.Fatalf("decision=%+v err=%v", d, err)
+	}
+	r.Tier = "mid"
+	want := `domain "writing" is not tiered; omit --tier`
+	if _, err := Decide(c, r); err == nil || err.Error() != want {
+		t.Fatalf("Decide error=%v", err)
+	}
+	if got := Dispatch(context.Background(), r, ""); got.Err != want {
+		t.Fatalf("Dispatch error=%q", got.Err)
+	}
+	for _, dry := range []bool{false, true} {
+		args := []string{"dispatch", "--domain", "writing", "--tier", "mid", "--profile", "here", "--model", "model", "write a note"}
+		if dry {
+			args = append(args, "--dry-run")
+		}
+		var out, errOut bytes.Buffer
+		if code := Main(args, strings.NewReader(""), &out, &errOut); code != 2 || !strings.Contains(errOut.String(), want) {
+			t.Fatalf("dry=%v exit=%d stderr=%q", dry, code, errOut.String())
+		}
+	}
+	flatDecider := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = w.Write([]byte(`{"answers":{"domain":{"choice":"writing"},"tier":{"choice":"mid"}}}`))
+	}))
+	defer flatDecider.Close()
+	d2, err := Decide(Config{Decider: &Decider{URL: flatDecider.URL}}, Request{Prompt: "write a note", Tier: "mid"})
+	if err != nil || d2.Task.Domain != "writing" || d2.Task.Tier != "" || d2.Pick == nil {
+		t.Fatalf("classified flat domain with --tier: decision=%+v err=%v", d2, err)
 	}
 }

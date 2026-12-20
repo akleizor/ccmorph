@@ -13,14 +13,15 @@ import (
 var ValidClasses = []string{"free", "subscription", "budget", "api"}
 
 const SetHelp = `usage: ccmorph router set <profile> [--class free|subscription|budget|api|auto] [--reserved|--no-reserved]
-       ccmorph router set [--benchmarks-file PATH] [--ruler KEY=MODEL ...]
+       ccmorph router set [--benchmarks-file PATH] [--benchmarks-url URL] [--ruler KEY=MODEL ...]
        ccmorph router set --classifier <profile>[:<model>]|off
 
 Configure one profile's routing class or reserved flag, or pick a built-in
 profile-backed task classifier, without editing router.json by hand.
 
   --benchmarks-file PATH  benchmark snapshot JSON; "" clears it
-  --ruler KEY=MODEL       override a tier or kind:tier floor (mid=MODEL,
+  --benchmarks-url URL    benchmark source URL; "" clears it
+  --ruler KEY=MODEL       override a flat domain, tier or domain:tier floor (writing=MODEL, mid=MODEL,
                           code:small=MODEL); KEY= clears an override
   --class C       free, subscription, budget, api, or auto (revert to profile default)
   --reserved      keep this profile for interactive sessions only (skip in router)
@@ -57,7 +58,7 @@ func parseClassifier(spec string, names []string) (*ClassifierConfig, error) {
 }
 
 func routerSet(args []string, stdout, stderr io.Writer) int {
-	var file *string
+	var file, url *string
 	rulers := map[string]string{}
 	var profileName, classVal, classifierVal string
 	var setClass, setReserved, reservedVal, setClassifier bool
@@ -77,7 +78,7 @@ func routerSet(args []string, stdout, stderr io.Writer) int {
 		case "-h", "--help":
 			fmt.Fprint(stdout, SetHelp)
 			return 0
-		case "--benchmarks-file", "--ruler":
+		case "--benchmarks-file", "--benchmarks-url", "--ruler":
 			v, code := nextVal(&i, a)
 			if code != 0 {
 				return code
@@ -86,13 +87,19 @@ func routerSet(args []string, stdout, stderr io.Writer) int {
 				file = &v
 				continue
 			}
-			key, id, ok := strings.Cut(v, "=")
-			kind, tier, domain := strings.Cut(key, ":")
-			if !domain {
-				tier = key
+			if a == "--benchmarks-url" {
+				url = &v
+				continue
 			}
-			if !ok || domain && !slices.Contains(Kinds, kind) || !slices.Contains(Tiers, tier) || strings.Contains(id, "=") || id != "" && benchmarkID(id) == "" {
-				fmt.Fprintln(stderr, "ccmorph: router: --ruler needs [kind:]tier=MODEL or [kind:]tier=")
+			key, id, ok := strings.Cut(v, "=")
+			domain, tier, hasTier := strings.Cut(key, ":")
+			if hasTier && slices.Contains(Domains, domain) && !IsTiered(domain) {
+				fmt.Fprintf(stderr, "ccmorph: router: domain %q is not tiered; use %s=MODEL\n", domain, domain)
+				return 2
+			}
+			valid := hasTier && IsTiered(domain) && slices.Contains(Tiers, tier) || !hasTier && (slices.Contains(Tiers, key) || slices.Contains(Domains, key) && !IsTiered(key))
+			if !ok || !valid || strings.Contains(id, "=") || id != "" && benchmarkID(id) == "" {
+				fmt.Fprintln(stderr, "ccmorph: router: --ruler needs flat-domain=MODEL, tier=MODEL or tiered-domain:tier=MODEL")
 				return 2
 			}
 			rulers[key] = id
@@ -119,12 +126,12 @@ func routerSet(args []string, stdout, stderr io.Writer) int {
 			profileName = a
 		}
 	}
-	if file != nil || len(rulers) > 0 {
+	if file != nil || url != nil || len(rulers) > 0 {
 		if profileName != "" || setClass || setReserved || setClassifier {
 			fmt.Fprint(stderr, SetHelp)
 			return 2
 		}
-		if err := setBenchmarks(file, rulers); err != nil {
+		if err := setBenchmarks(file, url, rulers); err != nil {
 			fmt.Fprintln(stderr, "ccmorph: router:", err)
 			return 1
 		}
@@ -304,7 +311,7 @@ func routerSetup(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 		fmt.Fprintln(stdout, "Task classifier: keeping configured external decider.")
 	} else if len(apiProfiles) > 0 {
 		if interactive {
-			fmt.Fprintln(stdout, "\nOptional task classifier (uses an existing API-key profile for task kind/tier & unknown models):")
+			fmt.Fprintln(stdout, "\nOptional task classifier (uses an existing API-key profile for task domain/tier & unknown models):")
 			fmt.Fprintln(stdout, "  0) keyword rules only (offline, $0)")
 			for i, p := range apiProfiles {
 				fmt.Fprintf(stdout, "  %d) %s\n", i+1, p)

@@ -70,7 +70,7 @@ func configTimeValue(c Config) float64 {
 	return TimeValue
 }
 
-type usageKey struct{ model, kind, tier string }
+type usageKey struct{ model, domain, tier string }
 type usageTotals struct {
 	input, output float64
 	count         int
@@ -82,42 +82,42 @@ func (d *durations) add(v float64) { d.sum += v; d.n++ }
 // Only measured usage and elapsed time feed routing. Verdicts are audit data.
 type banditStats struct {
 	usage         map[usageKey]usageTotals
-	task          map[[2]string]durations // duration in minutes per (kind, tier)
+	task          map[[2]string]durations // duration in minutes per (domain, tier)
 	allDur        durations
-	tokens        map[[2]string]durations // base tokens (no cache write) per (kind, tier)
+	tokens        map[[2]string]durations // base tokens (no cache write) per (domain, tier)
 	allTokens     durations
-	cacheWrite    map[[2]string]durations // cache_creation_input_tokens per (kind, tier)
+	cacheWrite    map[[2]string]durations // cache_creation_input_tokens per (domain, tier)
 	allCacheWrite durations
 }
 
-// taskMinutes returns the expected wait time in minutes for (kind, tier),
+// taskMinutes returns the expected wait time in minutes for (domain, tier),
 // shrunk toward the fleet mean (or 1 min when nothing is timed). Using the
-// kind+tier mean rather than per-model times prevents task difficulty and async
+// domain+tier mean rather than per-model times prevents task difficulty and async
 // lifetimes from distorting model ranking.
-func (s banditStats) taskMinutes(kind, tier string) float64 {
+func (s banditStats) taskMinutes(domain, tier string) float64 {
 	base := 1.0
 	if s.allDur.n > 0 {
 		base = s.allDur.sum / s.allDur.n
 	}
-	d := s.task[[2]string{kind, tier}]
+	d := s.task[[2]string{domain, tier}]
 	return (d.sum + base) / (d.n + 1)
 }
 
-func shrunkTokens(m map[[2]string]durations, all durations, kind, tier string) float64 {
+func shrunkTokens(m map[[2]string]durations, all durations, domain, tier string) float64 {
 	base := float64(tokensPerCall)
 	if all.n > 0 {
 		base = all.sum / all.n
 	}
-	d := m[[2]string{kind, tier}]
+	d := m[[2]string{domain, tier}]
 	return (d.sum + base) / (d.n + 1)
 }
 
-func (s banditStats) expectedTokens(kind, tier string) float64 {
-	return shrunkTokens(s.tokens, s.allTokens, kind, tier)
+func (s banditStats) expectedTokens(domain, tier string) float64 {
+	return shrunkTokens(s.tokens, s.allTokens, domain, tier)
 }
 
-func (s banditStats) expectedCacheWrite(kind, tier string) float64 {
-	return shrunkTokens(s.cacheWrite, s.allCacheWrite, kind, tier)
+func (s banditStats) expectedCacheWrite(domain, tier string) float64 {
+	return shrunkTokens(s.cacheWrite, s.allCacheWrite, domain, tier)
 }
 
 // Without a floor, quality depends only on family rank and capability ceiling.
@@ -139,7 +139,7 @@ func modelQuality(o Option, t Task) float64 {
 // fields skips any brief on legacy unsettled rows.
 type banditRow struct {
 	Model      string   `json:"model"`
-	Kind       string   `json:"kind"`
+	Domain     string   `json:"domain"`
 	Tier       string   `json:"tier"`
 	TS         *float64 `json:"ts"`
 	Finished   float64  `json:"finished"`
@@ -182,10 +182,10 @@ func loadBanditStats(rows []banditRow) banditStats {
 		cacheWrite: map[[2]string]durations{},
 	}
 	for _, r := range rows {
-		if r.Model == "" || r.Kind == "" || r.Tier == "" || r.notTheModels() {
+		if r.Model == "" || r.Domain == "" || r.Tier == "" || r.notTheModels() {
 			continue
 		}
-		k := [2]string{r.Kind, r.Tier}
+		k := [2]string{r.Domain, r.Tier}
 		if r.TS != nil && r.Finished > *r.TS {
 			m := min((r.Finished-*r.TS)/60, maxDurationMin)
 			t := s.task[k]
@@ -202,7 +202,7 @@ func loadBanditStats(rows []banditRow) banditStats {
 				s.tokens[k] = t
 				s.allTokens.add(base)
 				if r.Outcome == "completed" || r.Outcome == "quality_fail" {
-					key := usageKey{benchmarkID(r.Model), r.Kind, r.Tier}
+					key := usageKey{benchmarkID(r.Model), r.Domain, r.Tier}
 					u := s.usage[key]
 					u.input += float64(r.InTok) + 0.1*float64(r.CacheRead)
 					u.output += float64(r.OutTok)
@@ -239,9 +239,9 @@ func unpricedFallbackPrice(opts []Option, tier string) float64 {
 func scoreOptions(c Config, opts []Option, t Task, s banditStats) {
 	timeValue := configTimeValue(c)
 	fallback := unpricedFallbackPrice(opts, t.Tier)
-	expTok := s.expectedTokens(t.Kind, t.Tier)
-	expCW := s.expectedCacheWrite(t.Kind, t.Tier)
-	taskMin := s.taskMinutes(t.Kind, t.Tier)
+	expTok := s.expectedTokens(t.Domain, t.Tier)
+	expCW := s.expectedCacheWrite(t.Domain, t.Tier)
+	taskMin := s.taskMinutes(t.Domain, t.Tier)
 	for i := range opts {
 		o := opts[i]
 		price := o.Price

@@ -28,15 +28,15 @@ func banditRows(t *testing.T, rows ...Row) []banditRow {
 
 func TestRefusedOrCancelledRoutesAreNotTimedAndMinutesAreKindTierNotPerModel(t *testing.T) {
 	rows := []Row{
-		{"profile": "gw", "model": "slow-opus", "kind": "code", "tier": "mid", "ts": 0.0, "finished": 600.0, "outcome": "completed"},
-		{"profile": "gw", "model": "fast-sonnet", "kind": "code", "tier": "mid", "ts": 0.0, "finished": 120.0, "outcome": "completed"},
+		{"profile": "gw", "model": "slow-opus", "domain": "code", "tier": "mid", "ts": 0.0, "finished": 600.0, "outcome": "completed"},
+		{"profile": "gw", "model": "fast-sonnet", "domain": "code", "tier": "mid", "ts": 0.0, "finished": 120.0, "outcome": "completed"},
 	}
 	for range 20 {
-		rows = append(rows, Row{"profile": "gw", "model": "fast-sonnet", "kind": "code", "tier": "mid", "ts": 0.0, "finished": 1.0, "outcome": "error", "failure": "aborted"})
+		rows = append(rows, Row{"profile": "gw", "model": "fast-sonnet", "domain": "code", "tier": "mid", "ts": 0.0, "finished": 1.0, "outcome": "error", "failure": "aborted"})
 	}
 	s := loadBanditStats(banditRows(t, rows...))
-	// Both models share the same (kind, tier) mean — per-model wait time does not distort scoring.
-	task := Task{Kind: "code", Tier: "mid"}
+	// Both models share the same (domain, tier) mean — per-model wait time does not distort scoring.
+	task := Task{Domain: "code", Tier: "mid"}
 	opts := []Option{
 		{Profile: "gw", Model: "slow-opus", Class: "free", Rank: 1},
 		{Profile: "gw", Model: "fast-sonnet", Class: "free", Rank: 1},
@@ -52,7 +52,7 @@ func TestRefusedOrCancelledRoutesAreNotTimedAndMinutesAreKindTierNotPerModel(t *
 
 func TestWorkedScoringCases(t *testing.T) {
 	now := 10_000.0
-	task := Task{Kind: "code", Tier: "mid"}
+	task := Task{Domain: "code", Tier: "mid"}
 
 	t.Run("fresh window costs lambda=0 and beats free in 1c tie band via runway", func(t *testing.T) {
 		p := Profile{Name: "codex", Class: "subscription", Windows: []Window{
@@ -126,10 +126,10 @@ func TestWorkedScoringCases(t *testing.T) {
 		var rows []Row
 		// Incumbent llmgate/m has 10 clean completions; broken/m fails 5 times.
 		for range 10 {
-			rows = append(rows, Row{"profile": "llmgate", "model": "m", "kind": "code", "tier": "mid", "outcome": "completed"})
+			rows = append(rows, Row{"profile": "llmgate", "model": "m", "domain": "code", "tier": "mid", "outcome": "completed"})
 		}
 		for range 5 {
-			rows = append(rows, Row{"profile": "broken", "model": "m", "kind": "code", "tier": "mid", "outcome": "error", "failure": "timeout"})
+			rows = append(rows, Row{"profile": "broken", "model": "m", "domain": "code", "tier": "mid", "outcome": "error", "failure": "timeout"})
 		}
 		s := loadBanditStats(banditRows(t, rows...))
 		opts := []Option{
@@ -145,11 +145,11 @@ func TestWorkedScoringCases(t *testing.T) {
 	})
 
 	t.Run("proportional tie band spreads multi-dollar tasks to behind-pace subscriptions without letting overburn beat free", func(t *testing.T) {
-		longTask := Task{Kind: "writing", Tier: "top"}
+		longTask := Task{Domain: "writing", Tier: "top"}
 		// 20-minute task → waitCost = $1.00, ExpectedCost ≈ $1.30.
 		rows := []Row{
-			{"profile": "llmgate", "model": "m-free", "kind": "writing", "tier": "top", "outcome": "completed", "verdict": "pass", "ts": 1000.0, "finished": 2200.0},
-			{"profile": "sub", "model": "m-sub", "kind": "writing", "tier": "top", "outcome": "completed", "ts": 1000.0, "finished": 2200.0},
+			{"profile": "llmgate", "model": "m-free", "domain": "writing", "tier": "top", "outcome": "completed", "verdict": "pass", "ts": 1000.0, "finished": 2200.0},
+			{"profile": "sub", "model": "m-sub", "domain": "writing", "tier": "top", "outcome": "completed", "ts": 1000.0, "finished": 2200.0},
 		}
 		s := loadBanditStats(banditRows(t, rows...))
 		opts := []Option{
@@ -197,7 +197,7 @@ func TestWorkedScoringCases(t *testing.T) {
 
 	t.Run("cold cache write is never double counted", func(t *testing.T) {
 		rows := []Row{{
-			"profile": "api", "model": "m", "kind": "code", "tier": "mid",
+			"profile": "api", "model": "m", "domain": "code", "tier": "mid",
 			"outcome": "completed", "in_tok": 20000, "out_tok": 10000, "cache_read": 0, "cache_write": 40000,
 		}}
 		s := loadBanditStats(banditRows(t, rows...))
@@ -217,8 +217,8 @@ func TestWorkedScoringCases(t *testing.T) {
 	})
 
 	t.Run("ceiling prior penalizes out-of-band tiers without learning from audit rows", func(t *testing.T) {
-		midTask := Task{Kind: "code", Tier: "mid"}
-		topTask := Task{Kind: "code", Tier: "top"}
+		midTask := Task{Domain: "code", Tier: "mid"}
+		topTask := Task{Domain: "code", Tier: "top"}
 
 		// Day 0: ceiling=small gets Beta(1, 2)=0.333 at mid and Beta(1, 3)=0.250 at top (no family-rank lift),
 		// while ceiling=mid gets familyPrior(1)=0.750 at mid and small.
@@ -233,7 +233,7 @@ func TestWorkedScoringCases(t *testing.T) {
 			t.Fatalf("gap=2 prior = %.3f, want 0.250", oSmall[0].Quality)
 		}
 
-		s := loadBanditStats(banditRows(t, Row{"model": oSmall[0].Model, "kind": "code", "tier": "top", "outcome": "completed", "accepted": true}))
+		s := loadBanditStats(banditRows(t, Row{"model": oSmall[0].Model, "domain": "code", "tier": "top", "outcome": "completed", "accepted": true}))
 		scoreOptions(Config{}, oSmall, topTask, s)
 		if oSmall[0].Quality != .25 {
 			t.Fatal("audit record changed ceiling prior")

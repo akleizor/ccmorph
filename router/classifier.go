@@ -204,8 +204,8 @@ func extractJSONObject(s string) string {
 	return s[start : end+1]
 }
 
-const taskClassifierSystem = `Classify the task into JSON with two keys: "kind" and "tier". Reply with JSON only, no explanation.
-Kinds: writing (write/rewrite/summarize/translate text), search (find live web info), x (posts on X/Twitter), mechanical (read files, rename, format, routine bulk edits), code (implement/debug/review/reason about code), design (product/UI/UX/visual design), image_gen (generate/edit images), vision (inspect images/screenshots/PDFs/video).
+const taskClassifierSystem = `Classify the task into JSON with two keys: "domain" and "tier". Reply with JSON only, no explanation.
+Domains: writing (write/rewrite/summarize/translate text), search (find live web info), x (posts on X/Twitter), mechanical (read files, rename, format, routine bulk edits), code (implement/debug/review/reason about code), design (product/UI/UX/visual design), image_gen (generate/edit images), vision (inspect images/screenshots/PDFs/video).
 Tiers: small (routine/bounded), mid (everyday reasoning/implementation), top (hard/ambiguous/high-stakes architecture/security/concurrency).`
 
 const labelClassifierSystem = `Classify the served LLM model ID into JSON with four keys: "family", "tier", "vision" (boolean), and "image_gen" (boolean). Reply with JSON only, no explanation.
@@ -221,17 +221,20 @@ func normChoice(s string) string { return strings.ToLower(strings.TrimSpace(s)) 
 
 func classifyWithProfile(cfg *ClassifierConfig, prompt string, timeout time.Duration) (Task, error) {
 	var out struct {
-		Kind string `json:"kind"`
-		Tier string `json:"tier"`
+		Domain string `json:"domain"`
+		Tier   string `json:"tier"`
 	}
 	if err := cfg.askJSON(taskClassifierSystem, clipped(prompt), timeout, &out); err != nil {
 		return Task{}, err
 	}
-	kind, tier := normChoice(out.Kind), normChoice(out.Tier)
-	if !slices.Contains(Kinds, kind) || Efforts[tier] == "" {
-		return Task{}, errors.New("classifier returned unknown kind or tier")
+	domain, tier := normChoice(out.Domain), normChoice(out.Tier)
+	if !slices.Contains(Domains, domain) || IsTiered(domain) && Efforts[tier] == "" {
+		return Task{}, errors.New("classifier returned unknown domain or tier")
 	}
-	return Task{Kind: kind, Tier: tier, Source: "classifier"}, nil
+	if !IsTiered(domain) {
+		tier = ""
+	}
+	return Task{Domain: domain, Tier: tier, Source: "classifier"}, nil
 }
 
 func labelWithProfile(cfg *ClassifierConfig, model string, timeout time.Duration) (Label, error) {

@@ -46,7 +46,7 @@ func TestReportCountsEveryOutcomeButCompletedAsFailed(t *testing.T) {
 	for _, outcome := range []string{"timeout", "quota", "auth", "empty", "quality_fail", "error", "completed"} {
 		t.Run(outcome, func(t *testing.T) {
 			oneProfile(t)
-			ledgerAppend(Row{"id": "route-1", "ts": nowSec(), "kind": "code", "tier": "mid",
+			ledgerAppend(Row{"id": "route-1", "ts": nowSec(), "domain": "code", "tier": "mid",
 				"profile": "here", "family": "claude", "outcome": outcome})
 			var out, errOut bytes.Buffer
 			code := report([]string{"--since", "24h"}, &out, &errOut)
@@ -183,7 +183,7 @@ func TestDispatchRefusesAnUnknownFlagBeforeRouting(t *testing.T) {
 		{[]string{"--tier=top", "fix the parser"}, "unknown option '--tier=top'"},
 		{[]string{"--dry-run", "-x", "fix the parser"}, "unknown option '-x'"},
 		{[]string{"fix the parser", "--tier"}, "--tier needs a value"},
-		{[]string{"--kind"}, "--kind needs a value"},
+		{[]string{"--domain"}, "--domain needs a value"},
 		{[]string{"fix the parser", "--cwd"}, "--cwd needs a value"},
 		{[]string{"--profile", "--dry-run", "fix the parser"}, "--profile needs a value, not the option '--dry-run'"},
 		{[]string{"--model", "--", "--tools", "Read"}, "--model needs a value"},
@@ -274,7 +274,7 @@ func TestDispatchWithoutATaskIsRefusedBeforeRouting(t *testing.T) {
 	t.Run("a piped brief still routes", func(t *testing.T) {
 		dispatchEnv(t)
 		var out, errOut bytes.Buffer
-		code := Main([]string{"dispatch", "--dry-run", "--kind", "code", "--tier", "mid"},
+		code := Main([]string{"dispatch", "--dry-run", "--domain", "code", "--tier", "mid"},
 			strings.NewReader("fix the parser"), &out, &errOut)
 		if code != 0 || !strings.HasPrefix(out.String(), "→ ") {
 			t.Fatalf("a piped brief did not route: exit %d out %q err %q", code, out.String(), errOut.String())
@@ -445,7 +445,7 @@ func TestStatusStatesTheRoutingOrderAndThePreviewedPick(t *testing.T) {
 	t.Run("ON states the order and the first pick now", func(t *testing.T) {
 		text, lines := page(t, Config{Enabled: true})
 		at, line, pickLine := decision(t, lines)
-		want := "  first pick now (writing/mid, no decider): zsub ·"
+		want := "  first pick now (writing, no decider): zsub ·"
 		if !strings.HasPrefix(pickLine, want) {
 			t.Fatalf("the preview pick line does not name the pick: %q, want prefix %q", pickLine, want)
 		}
@@ -483,7 +483,7 @@ func TestStatusStatesTheRoutingOrderAndThePreviewedPick(t *testing.T) {
 	t.Run("OFF calls the pick hypothetical", func(t *testing.T) {
 		_, lines := page(t, Config{})
 		_, _, pickLine := decision(t, lines)
-		if !strings.HasPrefix(pickLine, "  first pick if enabled (writing/mid, no decider): zsub ·") {
+		if !strings.HasPrefix(pickLine, "  first pick if enabled (writing, no decider): zsub ·") {
 			t.Fatalf("the OFF priority line is not hypothetical: %q", pickLine)
 		}
 		if strings.Contains(pickLine, "first pick now") {
@@ -491,9 +491,9 @@ func TestStatusStatesTheRoutingOrderAndThePreviewedPick(t *testing.T) {
 		}
 	})
 	t.Run("an only-list that excludes every model prints none", func(t *testing.T) {
-		_, lines := page(t, Config{Enabled: true, Only: map[string][]string{"mid": {}}})
+		_, lines := page(t, Config{Enabled: true, Only: map[string][]string{"": {}}})
 		_, _, pickLine := decision(t, lines)
-		if !strings.HasSuffix(pickLine, "first pick now (writing/mid, no decider): none — no matching profile") {
+		if !strings.HasSuffix(pickLine, "first pick now (writing, no decider): none — no matching profile") {
 			t.Fatalf("the priority line does not say no profile matches: %q", pickLine)
 		}
 	})
@@ -666,7 +666,7 @@ func TestReportLegendDefinesItsColumnsInsteadOfUnknown(t *testing.T) {
 			}
 		}
 		// A window with traffic still holds a subscription to its no-calls promise.
-		ledgerAppend(Row{"id": "route-other", "ts": nowSec(), "kind": "code", "tier": "mid",
+		ledgerAppend(Row{"id": "route-other", "ts": nowSec(), "domain": "code", "tier": "mid",
 			"profile": "other", "model": "m", "outcome": nil})
 		var out bytes.Buffer
 		if code := report([]string{"--since", "24h"}, &out, io.Discard); code != 1 {
@@ -689,7 +689,7 @@ func TestReportListsRouteIdsAndShowsWhatAcceptRecords(t *testing.T) {
 	oneProfile(t)
 	fakeWorker(t, "printf '%s' 'a decent answer'")
 	var out, errOut bytes.Buffer
-	if code := Main([]string{"dispatch", "--kind", "code", "--tier", "mid", "--id", "mine"},
+	if code := Main([]string{"dispatch", "--domain", "code", "--tier", "mid", "--id", "mine"},
 		strings.NewReader("fix the parser"), &out, &errOut); code != 0 {
 		t.Fatalf("real dispatch exit %d; stdout %q stderr %q", code, out.String(), errOut.String())
 	}
@@ -733,7 +733,7 @@ func TestReportListsRouteIdsAndShowsWhatAcceptRecords(t *testing.T) {
 func TestReportRecentRoutesCoverOpenEmptyAndMany(t *testing.T) {
 	apiProfile(t)
 	t.Run("an open route shows its verdict as pending", func(t *testing.T) {
-		ledgerAppend(Row{"id": "route-open", "ts": nowSec(), "kind": "code", "tier": "mid",
+		ledgerAppend(Row{"id": "route-open", "ts": nowSec(), "domain": "code", "tier": "mid",
 			"profile": "here", "model": "sonnet", "outcome": nil})
 		var out bytes.Buffer
 		if code := report([]string{"--since", "24h"}, &out, io.Discard); code != 0 {
@@ -759,7 +759,7 @@ func TestReportRecentRoutesCoverOpenEmptyAndMany(t *testing.T) {
 	t.Run("many routes are bounded and newest first", func(t *testing.T) {
 		now := nowSec()
 		for i := 0; i < 14; i++ {
-			ledgerAppend(Row{"id": fmt.Sprintf("route-%02d", i), "ts": now - float64(14-i), "kind": "code",
+			ledgerAppend(Row{"id": fmt.Sprintf("route-%02d", i), "ts": now - float64(14-i), "domain": "code",
 				"tier": "mid", "profile": "here", "model": "sonnet", "outcome": nil})
 		}
 		var out bytes.Buffer
@@ -883,5 +883,28 @@ func TestEnableDisableTogglesOneProfileAndKeepsTheRest(t *testing.T) {
 		if got := Main(tc.args, strings.NewReader(""), &out, &errOut); got != tc.code || !strings.Contains(errOut.String(), tc.want) {
 			t.Fatalf("%v exit %d stderr=%q, want %d containing %q", tc.args, got, errOut.String(), tc.code, tc.want)
 		}
+	}
+}
+
+func TestSetRulerDomainShapes(t *testing.T) {
+	for _, tc := range []struct {
+		key       string
+		wantCode  int
+		wantError string
+	}{
+		{"writing=model", 0, ""},
+		{"code:mid=model", 0, ""},
+		{"mid=model", 0, ""},
+		{"writing:mid=model", 2, `domain "writing" is not tiered; use writing=MODEL`},
+		{"code=model", 2, "--ruler needs"},
+	} {
+		t.Run(tc.key, func(t *testing.T) {
+			oneProfile(t)
+			var out, errOut bytes.Buffer
+			code := Main([]string{"set", "--ruler", tc.key}, strings.NewReader(""), &out, &errOut)
+			if code != tc.wantCode || !strings.Contains(errOut.String(), tc.wantError) {
+				t.Fatalf("exit=%d stdout=%q stderr=%q", code, out.String(), errOut.String())
+			}
+		})
 	}
 }

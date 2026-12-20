@@ -32,12 +32,13 @@ type ProfileConfig struct {
 // Config is router.json beside the profiles. Missing keys take Defaults.
 type Config struct {
 	BenchmarksFile string                   `json:"benchmarks_file,omitempty"`
+	BenchmarksURL  string                   `json:"benchmarks_url,omitempty"`
 	Rulers         map[string]string        `json:"rulers,omitempty"`
 	Enabled        bool                     `json:"enabled"`
 	Decider        *Decider                 `json:"decider,omitempty"`
 	Classifier     *ClassifierConfig        `json:"classifier,omitempty"`
 	Timeout        float64                  `json:"timeout,omitempty"`
-	Kinds          map[string][]string      `json:"kinds,omitempty"`
+	Domains        map[string][]string      `json:"domains,omitempty"`
 	TierCap        map[string]string        `json:"tier_cap,omitempty"`
 	Profiles       map[string]ProfileConfig `json:"profiles,omitempty"`
 	// AdvisorOnly are name fragments of models never routed, any version.
@@ -216,8 +217,15 @@ func SetClassifier(cfg *ClassifierConfig) error {
 	})
 }
 
-func setBenchmarks(file *string, changes map[string]string) error {
+func setBenchmarks(file, url *string, changes map[string]string) error {
 	return editConfigE(func(raw map[string]any) error {
+		if url != nil {
+			if *url == "" {
+				delete(raw, "benchmarks_url")
+			} else {
+				raw["benchmarks_url"] = *url
+			}
+		}
 		if file != nil {
 			if *file == "" {
 				delete(raw, "benchmarks_file")

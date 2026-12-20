@@ -1,0 +1,44 @@
+name: Refresh benchmarks
+
+on:
+  schedule:
+    - cron: '0 4 * * *'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: benchmarks
+  cancel-in-progress: false
+
+jobs:
+  refresh:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v6
+      - name: Fetch and publish snapshot
+        env:
+          AA_API_KEY: ${{ secrets.AA_API_KEY }}
+        run: |
+          if git fetch origin benchmarks; then
+            git show FETCH_HEAD:benchmarks.json > /tmp/base-benchmarks.json
+            has_branch=1
+          else
+            cp share/benchmarks.json /tmp/base-benchmarks.json
+            has_branch=0
+          fi
+          uv run --with pyarrow python3 scripts/fetch-benchmarks.py --base /tmp/base-benchmarks.json --out /tmp/benchmarks.json
+          git config user.name 'github-actions[bot]'
+          git config user.email 'github-actions[bot]@users.noreply.github.com'
+          if [ "$has_branch" = "1" ]; then
+            git switch -c benchmarks FETCH_HEAD
+          else
+            git switch --orphan benchmarks
+          fi
+          cp /tmp/benchmarks.json benchmarks.json
+          git add benchmarks.json
+          git diff --cached --quiet && exit 0
+          git commit -m 'chore: refresh benchmarks'
+          git push origin HEAD:refs/heads/benchmarks

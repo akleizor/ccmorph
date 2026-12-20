@@ -65,7 +65,7 @@ func TestDispatchHonorsFamilyAndRefresh(t *testing.T) {
 	dispatch := func(args ...string) int {
 		t.Helper()
 		var out, errb bytes.Buffer
-		code := Main(append([]string{"dispatch", "--kind", "code", "--tier", "mid"}, args...), strings.NewReader(""), &out, &errb)
+		code := Main(append([]string{"dispatch", "--domain", "code", "--tier", "mid"}, args...), strings.NewReader(""), &out, &errb)
 		if code == 0 && strings.HasPrefix(out.String(), "Error: ") {
 			t.Fatalf("answer %q while exit said ok", out.String())
 		}
@@ -100,7 +100,7 @@ func TestDispatchHonorsFamilyAndRefresh(t *testing.T) {
 
 	// A family no served model belongs to fails cleanly, and says which.
 	var out, errb bytes.Buffer
-	if code := Main([]string{"dispatch", "--kind", "code", "--tier", "mid", "--family", "gemini", "fix the parser"},
+	if code := Main([]string{"dispatch", "--domain", "code", "--tier", "mid", "--family", "gemini", "fix the parser"},
 		strings.NewReader(""), &out, &errb); code != 1 || !strings.Contains(errb.String(), "gemini") {
 		t.Fatalf("a family none serves must fail by name: exit %d err %q", code, errb.String())
 	}
@@ -142,7 +142,7 @@ func TestDispatchHelpStatesEveryFlag(t *testing.T) {
 	if code := Main([]string{"dispatch", "--help"}, strings.NewReader(""), &out, io.Discard); code != 0 {
 		t.Fatalf("exit %d", code)
 	}
-	for _, want := range []string{"--family", "--no-decider", "--refresh", "--kind", "--tier", "--profile", "--model", "--cwd",
+	for _, want := range []string{"--family", "--no-decider", "--refresh", "--domain", "--tier", "--profile", "--model", "--cwd",
 		"--dry-run", "finished answer is not scored", "when --profile and --model are both named",
 		"--dry-run exits 3", "a named --profile and --model too",
 		"print the pick only", "run nothing, reserve no route",
@@ -163,7 +163,7 @@ func TestDispatchHelpStatesEveryFlag(t *testing.T) {
 // runs as named (#710), so the family is refused by name, never dropped.
 func TestFamilyBesideANamedProfileAndModelIsRefusedByName(t *testing.T) {
 	dispatchEnv(t)
-	args := []string{"--kind", "code", "--tier", "mid", "--profile", "gw", "--model", "gpt-6-terra", "--family", "claude", "fix the parser"}
+	args := []string{"--domain", "code", "--tier", "mid", "--profile", "gw", "--model", "gpt-6-terra", "--family", "claude", "fix the parser"}
 	var out, errb bytes.Buffer
 	if code := Main(append([]string{"dispatch"}, args...), strings.NewReader(""), &out, &errb); code != 1 || !strings.Contains(errb.String(), `family "claude"`) {
 		t.Fatalf("dispatch must refuse the family by name: exit %d err %q", code, errb.String())
@@ -186,7 +186,7 @@ func TestRefreshReadsLiveEvenForANamedProfileAndModel(t *testing.T) {
 	QuotaInput = func(names []string) string { calls++; return "" }
 	t.Cleanup(func() { QuotaInput = nil })
 	var out, errb bytes.Buffer
-	if code := Main([]string{"dispatch", "--kind", "code", "--tier", "mid", "--profile", "gw", "--model", "gpt-6-terra", "--refresh", "fix the parser"},
+	if code := Main([]string{"dispatch", "--domain", "code", "--tier", "mid", "--profile", "gw", "--model", "gpt-6-terra", "--refresh", "fix the parser"},
 		strings.NewReader(""), &out, &errb); code != 0 {
 		t.Fatalf("exit %d out %q", code, out.String())
 	}
@@ -203,7 +203,7 @@ func TestRefreshReadsLiveEvenForANamedProfileAndModel(t *testing.T) {
 func TestDryRunWithAFamilyNoneServesExitsThree(t *testing.T) {
 	dispatchEnv(t)
 	var out, errb bytes.Buffer
-	if code := Main([]string{"dispatch", "--dry-run", "--kind", "code", "--tier", "mid", "--family", "gemini", "fix the parser"},
+	if code := Main([]string{"dispatch", "--dry-run", "--domain", "code", "--tier", "mid", "--family", "gemini", "fix the parser"},
 		strings.NewReader(""), &out, &errb); code != 3 {
 		t.Fatalf("dispatch --dry-run --family gemini: exit %d out %q err %q", code, out.String(), errb.String())
 	}
@@ -219,7 +219,7 @@ func TestDryRunWithAPickReservesNothing(t *testing.T) {
 	dispatchEnv(t)
 	for _, mode := range [][]string{nil, {"--explain"}, {"--json"}} {
 		var out, errb bytes.Buffer
-		args := append([]string{"dispatch", "--dry-run", "--kind", "code", "--tier", "mid"}, mode...)
+		args := append([]string{"dispatch", "--dry-run", "--domain", "code", "--tier", "mid"}, mode...)
 		args = append(args, "--id", "preview-only")
 		if code := Main(append(args, "fix the parser"), strings.NewReader(""), &out, &errb); code != 0 {
 			t.Fatalf("%v: exit %d out %q err %q", mode, code, out.String(), errb.String())

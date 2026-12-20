@@ -39,7 +39,7 @@ const (
 type Request struct {
 	Ruler, Lang            string
 	Prompt                 string
-	Kind, Tier             string
+	Domain, Tier           string
 	Profile, Model, Effort string
 	Family                 string
 	ID                     string // the caller's name for this run (--id), for `router accept`
@@ -51,6 +51,13 @@ type Request struct {
 	HomeModel              string            // the model that session's last turn ran, when known
 	Deadline               time.Time         // the hook's budget: cached quota, no decider past it
 	Progress               io.Writer         // optional stderr stream for live worker turn progress
+}
+
+func (r Request) validateDomainTier() error {
+	if r.Domain != "" && slices.Contains(Domains, r.Domain) && !IsTiered(r.Domain) && r.Tier != "" {
+		return fmt.Errorf("domain %q is not tiered; omit --tier", r.Domain)
+	}
+	return nil
 }
 
 type Decision struct {
@@ -68,14 +75,17 @@ func Decide(c Config, r Request) (Decision, error) {
 	// deadline, else the bounded default.
 	armLock(r.Deadline)
 	var d Decision
+	if err := r.validateDomainTier(); err != nil {
+		return d, err
+	}
 	decider := c.Decider
 	classifier := c.Classifier
 	if r.NoDecider {
 		decider = nil
 		classifier = nil
 	}
-	if r.Kind != "" && r.Tier != "" {
-		d.Task = Task{Kind: r.Kind, Tier: r.Tier, Source: "given"}
+	if r.Domain != "" && (r.Tier != "" || !IsTiered(r.Domain)) {
+		d.Task = Task{Domain: r.Domain, Tier: r.Tier, Source: "given"}
 	} else {
 		timeout := 10 * time.Second
 		if !r.Deadline.IsZero() {
@@ -86,16 +96,19 @@ func Decide(c Config, r Request) (Decision, error) {
 		if note != "" {
 			d.Notes = append(d.Notes, note)
 		}
-		if r.Kind != "" {
-			d.Task.Kind = r.Kind
+		if r.Domain != "" {
+			d.Task.Domain = r.Domain
 		}
 		if r.Tier != "" {
 			d.Task.Tier, d.Task.Source = r.Tier, "given"
 		}
 	}
 	d.Task.Lang = r.Lang
-	if d.Task.Lang == "" && d.Task.Kind == "writing" && hasHan(r.Prompt) {
+	if d.Task.Lang == "" && d.Task.Domain == "writing" && hasHan(r.Prompt) {
 		d.Task.Lang = "zh"
+	}
+	if !IsTiered(d.Task.Domain) {
+		d.Task.Tier = ""
 	}
 	if r.Tier == "" {
 		d.Task = Capped(d.Task, c.TierCap)
@@ -114,7 +127,7 @@ func Decide(c Config, r Request) (Decision, error) {
 		}
 		effort := r.Effort
 		if effort == "" {
-			effort = Efforts[d.Task.Tier]
+			effort = defaultEffort(d.Task)
 		}
 		conf, slug, isPool := splitPoolName(r.Profile)
 		pool := ""
@@ -147,7 +160,7 @@ func Decide(c Config, r Request) (Decision, error) {
 		d.Notes = append(d.Notes, pin.floor.description())
 	}
 	labels := labelerWith(c, profiles, decider, classifier, r.Deadline, false)
-	opts, dropped, err := Options(d.Task, profiles, labels, c.Kinds, nowSec(), pin)
+	opts, dropped, err := Options(d.Task, profiles, labels, c.Domains, nowSec(), pin)
 	if err != nil {
 		return d, err
 	}
@@ -186,7 +199,7 @@ func (r Request) drops(o Option) bool {
 func taskPin(c Config, t Task, r Request) Pin {
 	var index *benchmarkIndex
 	if r.Model == "" && benchmarkMetric(t) != "" {
-		index = loadBenchmarks(c.BenchmarksFile)
+		index = loadBenchmarksForDeadline(c, r.Refresh, r.Deadline)
 	}
 	return index.taskPin(c, t, r)
 }
@@ -227,7 +240,7 @@ func capBrief(s string) string {
 }
 
 func reserve(id string, d Decision, brief string, extra Row) {
-	row := Row{"id": id, "ts": nowSec(), "kind": d.Task.Kind, "tier": d.Task.Tier, "tier_source": d.Task.Source,
+	row := Row{"id": id, "ts": nowSec(), "domain": d.Task.Domain, "tier": d.Task.Tier, "tier_source": d.Task.Source,
 		"profile": d.Pick.Profile, "model": d.Pick.Model, "family": d.Pick.Family, "effort": d.Pick.Effort,
 		"brief": capBrief(brief), "outcome": nil}
 	if d.Pick.Pool != "" {
@@ -251,7 +264,7 @@ type Outcome struct {
 }
 
 // Dispatch runs delegated work through `ccmorph run`. The request carries the
-// caller's whole say — kind, tier, pins, family, decider and refresh included —
+// caller's whole say — domain, tier, pins, family, decider and refresh included —
 // and every one of them routes this dispatch as surely as it routes
 // `dispatch --dry-run`. One deadline bounds routing and every attempt. An
 // account refusal (quota, auth) is retried once at the same tier, and only when
@@ -262,8 +275,11 @@ func Dispatch(ctx context.Context, r Request, cwd string) Outcome {
 	if strings.TrimSpace(r.Prompt) == "" {
 		return fail("the router needs a non-empty prompt")
 	}
-	if r.Kind != "" && !slices.Contains(Kinds, r.Kind) || r.Tier != "" && Efforts[r.Tier] == "" {
-		return fail("the router needs a valid kind and tier")
+	if err := r.validateDomainTier(); err != nil {
+		return fail(err.Error())
+	}
+	if r.Domain != "" && !slices.Contains(Domains, r.Domain) || r.Tier != "" && Efforts[r.Tier] == "" {
+		return fail("the router needs a valid domain and tier")
 	}
 	prompt := r.Prompt
 	c, err := LoadConfig()
@@ -315,7 +331,7 @@ func Dispatch(ctx context.Context, r Request, cwd string) Outcome {
 			o.Status = 1
 			break
 		}
-		r.Kind, r.Tier = d.Task.Kind, d.Task.Tier
+		r.Domain, r.Tier = d.Task.Domain, d.Task.Tier
 		if source == "" {
 			source = d.Task.Source
 		}

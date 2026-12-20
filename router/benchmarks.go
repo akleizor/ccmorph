@@ -2,14 +2,19 @@ package router
 
 import (
 	"cmp"
+	"encoding/json"
 	"fmt"
+	"io"
 	"math"
+	"net/http"
 	"os"
 	"path/filepath"
 	"slices"
 	"strings"
+	"time"
 
 	"github.com/akleizor/ccmorph/shim"
+	"github.com/akleizor/ccmorph/util/paths"
 )
 
 type BenchmarkSnapshot struct {
@@ -51,24 +56,10 @@ func benchmarkID(id string) string {
 }
 
 func benchmarkMetric(t Task) string {
-	switch t.Kind {
-	case "code":
-		return "eng"
-	case "mechanical":
-		return "intel"
-	case "writing":
-		if t.Lang == "zh" {
-			return "chineseElo"
-		}
-		return "writingElo"
-	case "vision":
-		return "visionElo"
-	case "design":
-		return "webdevElo"
-	case "search":
-		return "searchElo"
+	if t.Domain == "writing" && t.Lang == "zh" {
+		return "chineseElo"
 	}
-	return ""
+	return DomainSpecs[t.Domain].Metric
 }
 
 func (e BenchmarkEntry) populated() int {
@@ -137,10 +128,85 @@ type benchmarkIndex struct {
 	models map[string]BenchmarkEntry
 }
 
-func loadBenchmarks(path string) *benchmarkIndex {
-	if path == "" {
+const DefaultBenchmarksURL = "https://raw.githubusercontent.com/akleizor/ccmorph/benchmarks/benchmarks.json"
+const benchmarksTTL = 12 * time.Hour
+
+func loadBenchmarks(c Config, refresh bool) *benchmarkIndex {
+	return loadBenchmarksForDeadline(c, refresh, time.Time{})
+}
+
+func loadBenchmarksForDeadline(c Config, refresh bool, deadline time.Time) *benchmarkIndex {
+	if c.BenchmarksFile != "" {
+		return readBenchmarkIndex(c.BenchmarksFile)
+	}
+	if c.BenchmarksURL == "off" || os.Getenv("CCMORPH_BENCHMARKS_OFF") == "1" {
 		return nil
 	}
+	cache := filepath.Join(routerDir(), "benchmarks.json")
+	if refresh && deadline.IsZero() {
+		if index := fetchBenchmarks(c, cache); index != nil {
+			return index
+		}
+		if cached := readBenchmarkIndex(cache); cached != nil {
+			return cached
+		}
+		return readBenchmarkIndex(bundledBenchmarksPath())
+	}
+	info, err := os.Stat(cache)
+	cached := readBenchmarkIndex(cache)
+	stale := cached == nil || err != nil || time.Since(info.ModTime()) >= benchmarksTTL
+	if !deadline.IsZero() {
+		if refresh || stale {
+			refreshBenchmarksInBackground(c, cache)
+		}
+	} else if cached != nil {
+		if stale {
+			refreshBenchmarksInBackground(c, cache)
+		}
+	} else if index := fetchBenchmarks(c, cache); index != nil {
+		return index
+	}
+	if cached != nil {
+		return cached
+	}
+	return readBenchmarkIndex(bundledBenchmarksPath())
+}
+
+func bundledBenchmarksPath() string {
+	return filepath.Join(filepath.Dir(paths.LibDir()), "share", "benchmarks.json")
+}
+
+func refreshBenchmarksInBackground(c Config, cache string) {
+	if lock, ok := tryRouterLock("benchmarks.lock"); ok {
+		go func() { defer lock.Close(); fetchBenchmarks(c, cache) }()
+	}
+}
+
+func fetchBenchmarks(c Config, cache string) *benchmarkIndex {
+	client := &http.Client{Timeout: 3 * time.Second}
+	resp, err := client.Get(cmp.Or(c.BenchmarksURL, DefaultBenchmarksURL))
+	if err != nil {
+		return nil
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return nil
+	}
+	data, err := io.ReadAll(io.LimitReader(resp.Body, 16<<20))
+	if err != nil {
+		return nil
+	}
+	var snapshot BenchmarkSnapshot
+	if json.Unmarshal(data, &snapshot) != nil || len(snapshot.Models) == 0 {
+		return nil
+	}
+	if paths.AtomicWrite(paths.WriteIn{Path: cache, Temp: ".benchmarks-*", Data: data, Mode: 0o600, Mkdir: 0o700}) != nil {
+		return nil
+	}
+	return indexBenchmarks(snapshot)
+}
+
+func readBenchmarkIndex(path string) *benchmarkIndex {
 	if strings.HasPrefix(path, "~/") {
 		home, err := os.UserHomeDir()
 		if err != nil {
@@ -149,9 +215,13 @@ func loadBenchmarks(path string) *benchmarkIndex {
 		path = filepath.Join(home, path[2:])
 	}
 	var snapshot BenchmarkSnapshot
-	if !readJSON(path, &snapshot) {
+	if !readJSON(path, &snapshot) || len(snapshot.Models) == 0 {
 		return nil
 	}
+	return indexBenchmarks(snapshot)
+}
+
+func indexBenchmarks(snapshot BenchmarkSnapshot) *benchmarkIndex {
 	b := &benchmarkIndex{at: snapshot.FetchedAt, models: make(map[string]BenchmarkEntry, len(snapshot.Models))}
 	for _, e := range snapshot.Models {
 		key := benchmarkID(e.ID)
@@ -170,7 +240,7 @@ func (index *benchmarkIndex) floor(c Config, t Task, r Request) *benchmarkFloor 
 	if index == nil || metric == "" {
 		return nil
 	}
-	b := &benchmarkFloor{benchmarkIndex: index, metric: metric, effort: cmp.Or(r.Effort, Efforts[t.Tier])}
+	b := &benchmarkFloor{benchmarkIndex: index, metric: metric, effort: cmp.Or(r.Effort, defaultEffort(t))}
 	use := func(e BenchmarkEntry) bool {
 		score, _ := e.lookup(metric, b.effort)
 		if score == nil {
@@ -179,7 +249,13 @@ func (index *benchmarkIndex) floor(c Config, t Task, r Request) *benchmarkFloor 
 		b.ruler, b.value = e.ID, *score
 		return true
 	}
-	if id := cmp.Or(r.Ruler, c.Rulers[t.Kind+":"+t.Tier], c.Rulers[t.Tier]); id != "" {
+	id := r.Ruler
+	if IsTiered(t.Domain) {
+		id = cmp.Or(id, c.Rulers[t.Domain+":"+t.Tier], c.Rulers[t.Tier])
+	} else {
+		id = cmp.Or(id, c.Rulers[t.Domain])
+	}
+	if id != "" {
 		if use(b.models[benchmarkID(id)]) {
 			return b
 		}
@@ -187,7 +263,11 @@ func (index *benchmarkIndex) floor(c Config, t Task, r Request) *benchmarkFloor 
 	}
 	// Choose the release before checking the domain: never silently roll back
 	// to an older generation just because the newest lacks a measurement.
-	for i := slices.Index(Tiers, t.Tier); i >= 0 && i < len(Tiers); i++ {
+	start := slices.Index(Tiers, "mid")
+	if IsTiered(t.Domain) {
+		start = slices.Index(Tiers, t.Tier)
+	}
+	for i := start; i >= 0 && i < len(Tiers); i++ {
 		alias := [...]string{"haiku", "sonnet", "opus"}[i]
 		var latest BenchmarkEntry
 		for _, e := range b.models {
@@ -231,13 +311,13 @@ func (p Pin) score(c Config, opts []Option, t Task, s banditStats) {
 		return
 	}
 	book := shim.CachedOwnedPriceBook("")
-	expTok := s.expectedTokens(t.Kind, t.Tier)
+	expTok := s.expectedTokens(t.Domain, t.Tier)
 	for i := range opts {
 		o := &opts[i]
 		key := benchmarkID(o.Model)
 		e := p.floor.models[key]
 		_, cost := e.lookup(o.BenchmarkMetric, o.Effort)
-		u := s.usage[usageKey{key, t.Kind, t.Tier}]
+		u := s.usage[usageKey{key, t.Domain, t.Tier}]
 		o.Observations = float64(u.count)
 		var in, out float64
 		priced := e.PriceIn != nil && e.PriceOut != nil

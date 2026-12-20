@@ -22,7 +22,7 @@ const (
 	judgeTimeout = 3 * time.Second
 )
 
-var kindCriteria = map[string]string{
+var domainCriteria = map[string]string{
 	"writing":    "Write, rewrite, summarize or translate text.",
 	"search":     "Find live information on the web.",
 	"x":          "Find posts on X (Twitter).",
@@ -41,7 +41,7 @@ var tierCriteria = map[string]string{
 
 // Decider is an optional typed-decision endpoint: it takes {state, questions}
 // and answers {answers: {name: {choice|noul: ...}}}. Without one, tasks fall
-// back to the neutral default (code / mid) unless --kind/--tier are passed.
+// back to the neutral default (code / mid) unless --domain/--tier are passed.
 type Decider struct {
 	URL    string `json:"url"`
 	Model  string `json:"model,omitempty"`
@@ -107,16 +107,20 @@ func clipped(s string) string {
 	return s[:maxChars/2] + "\n...\n" + s[len(s)-maxChars/2:]
 }
 
-var defaultTask = Task{Kind: "code", Tier: "mid", Source: "default"}
+var defaultTask = Task{Domain: "code", Tier: "mid", Source: "default"}
 
 func classifyTask(prompt string, d *Decider, cls *ClassifierConfig, timeout time.Duration) (Task, string) {
 	if d.set() {
 		a, err := d.ask(map[string]any{"task": clipped(prompt)}, map[string]any{
-			"kind": choice("What kind of work is this task mainly?", kindCriteria),
-			"tier": choice("Which model tier does this task need?", tierCriteria),
+			"domain": choice("What domain of work is this task mainly?", domainCriteria),
+			"tier":   choice("Which model tier does this task need?", tierCriteria),
 		}, timeout)
-		if err == nil && slices.Contains(Kinds, a["kind"].Choice) && Efforts[a["tier"].Choice] != "" {
-			return Task{Kind: a["kind"].Choice, Tier: a["tier"].Choice, Source: "decider"}, ""
+		domain, tier := a["domain"].Choice, a["tier"].Choice
+		if err == nil && slices.Contains(Domains, domain) && (!IsTiered(domain) || Efforts[tier] != "") {
+			if !IsTiered(domain) {
+				tier = ""
+			}
+			return Task{Domain: domain, Tier: tier, Source: "decider"}, ""
 		}
 		return defaultTask, "decider unavailable; used default code/mid"
 	}

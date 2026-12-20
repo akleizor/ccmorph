@@ -131,13 +131,13 @@ func TestLabelerReadOnlyNeverAsksTheDeciderOrWritesTheCache(t *testing.T) {
 // from an unset one: [] excludes every model, nil allows any.
 func TestTaskPinKeepsAnEmptyOnlyListExcludingEverything(t *testing.T) {
 	c := Config{Only: map[string][]string{"mid": {}}}
-	if pin := taskPin(c, Task{Kind: "writing", Tier: "mid"}, Request{}); pin.Only == nil {
+	if pin := taskPin(c, Task{Domain: "writing", Tier: "mid"}, Request{}); pin.Only == nil {
 		t.Fatal("taskPin turned an explicit empty only-list into nil; [] must exclude every model")
 	}
-	if pin := taskPin(Config{}, Task{Kind: "writing", Tier: "mid"}, Request{}); pin.Only != nil {
+	if pin := taskPin(Config{}, Task{Domain: "writing", Tier: "mid"}, Request{}); pin.Only != nil {
 		t.Fatalf("taskPin invented an only-list for a tier the config does not name: %q", pin.Only)
 	}
-	if pin := taskPin(c, Task{Kind: "writing", Tier: "mid"}, Request{Model: "sonnet"}); pin.Only != nil {
+	if pin := taskPin(c, Task{Domain: "writing", Tier: "mid"}, Request{Model: "sonnet"}); pin.Only != nil {
 		t.Fatalf("taskPin applied a tier's only-list to a named model: %q", pin.Only)
 	}
 }
@@ -197,7 +197,7 @@ func TestMultiPoolProviderSplitsIntoIndependentRouterProfiles(t *testing.T) {
 	}
 	// Claude pool is 100% spent, Gemini pool is healthy: writing/mid picks agy:gemini
 	// while executing against the underlying conf profile "agy".
-	d, err := Decide(Config{}, Request{Prompt: "draft release notes", Kind: "writing", Tier: "mid"})
+	d, err := Decide(Config{}, Request{Prompt: "draft release notes", Domain: "writing"})
 	if err != nil || d.Pick == nil {
 		t.Fatalf("Decide failed: pick=%+v err=%v", d.Pick, err)
 	}
@@ -205,7 +205,7 @@ func TestMultiPoolProviderSplitsIntoIndependentRouterProfiles(t *testing.T) {
 		t.Fatalf("pick = %+v, want profile=agy pool=agy:gemini model=gemini-4-hydrogen-medium", d.Pick)
 	}
 	// --profile agy:claude pins only Claude (which is spent), returning nil pick.
-	dClaude, err := Decide(Config{}, Request{Prompt: "fix bug", Kind: "code", Tier: "mid", Profile: "agy:claude"})
+	dClaude, err := Decide(Config{}, Request{Prompt: "fix bug", Domain: "code", Tier: "mid", Profile: "agy:claude"})
 	if err != nil {
 		t.Fatalf("Decide(agy:claude): %v", err)
 	}
@@ -221,7 +221,7 @@ func TestMultiPoolBackoffAndConfigControlArePerPool(t *testing.T) {
 	// agy:gemini remains available.
 	c := Config{}
 	d := Decision{
-		Task: Task{Kind: "code", Tier: "mid", Source: "given"},
+		Task: Task{Domain: "code", Tier: "mid", Source: "given"},
 		Pick: &Option{Profile: "agy", Pool: "agy:claude", Model: "claude-sonnet-5-5-medium", Family: "claude", Effort: "medium"},
 	}
 	reserve("job-claude", d, "fix auth", nil)
@@ -537,7 +537,7 @@ func TestMultiPoolValidationReportAndBackoffWindows(t *testing.T) {
 
 	// (1) Named pool + mismatched model is rejected by Decide.
 	if _, err := Decide(Config{}, Request{
-		Prompt: "fix", Kind: "code", Tier: "mid", Profile: "agy:claude", Model: "gemini-4-carbon-high",
+		Prompt: "fix", Domain: "code", Tier: "mid", Profile: "agy:claude", Model: "gemini-4-carbon-high",
 	}); err == nil || !strings.Contains(err.Error(), "does not belong to pool") {
 		t.Fatalf("expected pool/model mismatch error, got %v", err)
 	}
@@ -549,13 +549,13 @@ func TestMultiPoolValidationReportAndBackoffWindows(t *testing.T) {
 		t.Fatal(err)
 	}
 	dGemini := Decision{
-		Task: Task{Kind: "writing", Tier: "mid", Source: "given"},
+		Task: Task{Domain: "writing", Tier: "mid", Source: "given"},
 		Pick: &Option{Profile: "agy", Pool: "agy:gemini", Model: "gemini-4-hydrogen-medium", Family: "gemini", Effort: "medium"},
 	}
 	reserve("job-g", dGemini, "draft", nil)
 	// Legacy row with no pool field, matched to reserved agy:claude via pools.json model lookup.
 	dClaudeLegacy := Decision{
-		Task: Task{Kind: "code", Tier: "mid", Source: "given"},
+		Task: Task{Domain: "code", Tier: "mid", Source: "given"},
 		Pick: &Option{Profile: "agy", Model: "claude-sonnet-5-5-medium", Family: "claude", Effort: "medium"},
 	}
 	reserve("job-c", dClaudeLegacy, "fix", nil)
@@ -593,7 +593,7 @@ func TestMultiPoolValidationReportAndBackoffWindows(t *testing.T) {
 	}
 	c := Config{}
 	dAuth := Decision{
-		Task: Task{Kind: "writing", Tier: "mid", Source: "given"},
+		Task: Task{Domain: "writing", Tier: "mid", Source: "given"},
 		Pick: &Option{Profile: "agy", Pool: "agy:gemini", Model: "gemini-4-hydrogen-medium", Family: "gemini", Effort: "medium"},
 	}
 	reserve("job-auth", dAuth, "draft", nil)
@@ -603,7 +603,7 @@ func TestMultiPoolValidationReportAndBackoffWindows(t *testing.T) {
 	}
 
 	dQuota := Decision{
-		Task: Task{Kind: "code", Tier: "mid", Source: "given"},
+		Task: Task{Domain: "code", Tier: "mid", Source: "given"},
 		Pick: &Option{Profile: "agy", Pool: "agy:claude", Model: "claude-sonnet-5-5-medium", Family: "claude", Effort: "medium"},
 	}
 	reserve("job-quota", dQuota, "fix", nil)

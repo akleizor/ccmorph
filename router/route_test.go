@@ -152,7 +152,7 @@ func TestChooseTakesBehindPaceThenFreeThenAheadThenPaid(t *testing.T) {
 		{Profile: "behind-b", Model: "m", Class: "subscription", Runway: 1.8, Lambda: 0, Price: 10, Rank: 1},
 		{Profile: "free", Model: "m", Class: "free", Lambda: 0, Price: math.Inf(1), Rank: 1},
 	}
-	scoreOptions(Config{}, opts, Task{Kind: "code", Tier: "mid"}, loadBanditStats(nil))
+	scoreOptions(Config{}, opts, Task{Domain: "code", Tier: "mid"}, loadBanditStats(nil))
 	var got []string
 	for _, o := range Choose(opts, nil) {
 		got = append(got, o.Profile)
@@ -175,7 +175,7 @@ func TestChooseTakesTheCheapestModelInsideOnePaidProfile(t *testing.T) {
 		{Profile: "gw", Model: "cheap", Class: "api", Lambda: 1, Price: 1, Rank: 2},
 		{Profile: "gw", Model: "unpriced", Class: "api", Lambda: 1, Price: math.Inf(1), Rank: 1},
 	}
-	scoreOptions(Config{}, opts, Task{Kind: "code", Tier: "mid"}, loadBanditStats(nil))
+	scoreOptions(Config{}, opts, Task{Domain: "code", Tier: "mid"}, loadBanditStats(nil))
 	if got := Choose(opts, nil)[0].Model; got != "cheap" {
 		t.Fatalf("got %s", got)
 	}
@@ -208,7 +208,7 @@ func TestOptionsDropReservedProfilesAndKeepUnrankedFamiliesOnTopTier(t *testing.
 		{Name: "gw", Class: "api", Models: []string{"claude-opus-5", "claude-opus-4", "gemini-3-pro", "gpt-6-sol"}, Enabled: true},
 	}
 	kinds := map[string][]string{"code": {"claude", "gpt"}}
-	opts, dropped, err := Options(Task{Kind: "code", Tier: "top"}, ps, labels, kinds, 0, Pin{})
+	opts, dropped, err := Options(Task{Domain: "code", Tier: "top"}, ps, labels, kinds, 0, Pin{})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -233,7 +233,7 @@ func TestOptionsDropReservedProfilesAndKeepUnrankedFamiliesOnTopTier(t *testing.
 	if strings.Contains(joined, "outside the kind's top two families") {
 		t.Fatalf("hard top-two family filter still active:\n%s", joined)
 	}
-	if _, _, err := Options(Task{Kind: "nonsense", Tier: "mid"}, ps, labels, kinds, 0, Pin{}); err == nil {
+	if _, _, err := Options(Task{Domain: "nonsense", Tier: "mid"}, ps, labels, kinds, 0, Pin{}); err == nil {
 		t.Fatal("an unknown kind is refused")
 	}
 }
@@ -241,11 +241,11 @@ func TestOptionsDropReservedProfilesAndKeepUnrankedFamiliesOnTopTier(t *testing.
 func TestOnlyLimitsATierWithNoFallback(t *testing.T) {
 	labels := func(_, m string) (Label, bool) { return HeuristicLabel(m), true }
 	ps := []Profile{{Name: "gw", Class: "api", Models: []string{"claude-haiku-5", "qwen-9-flash"}, Enabled: true}}
-	opts, _, _ := Options(Task{Kind: "code", Tier: "small"}, ps, labels, nil, 0, Pin{Only: []string{"qwen-9-flash"}})
+	opts, _, _ := Options(Task{Domain: "code", Tier: "small"}, ps, labels, nil, 0, Pin{Only: []string{"qwen-9-flash"}})
 	if len(opts) != 1 || opts[0].Model != "qwen-9-flash" {
 		t.Fatalf("got %+v", opts)
 	}
-	opts, _, _ = Options(Task{Kind: "code", Tier: "small"}, ps, labels, nil, 0, Pin{Only: []string{}})
+	opts, _, _ = Options(Task{Domain: "code", Tier: "small"}, ps, labels, nil, 0, Pin{Only: []string{}})
 	if len(opts) != 0 {
 		t.Fatalf("an empty only allows none: %+v", opts)
 	}
@@ -258,7 +258,7 @@ func TestOptionsHonorsExplicitEffortAndOrderBeatsNewer(t *testing.T) {
 	labels := func(_, m string) (Label, bool) { return HeuristicLabel(m), true }
 	ps := []Profile{{Name: "gw", Class: "api", Models: []string{"claude-opus-5", "claude-opus-4", "gpt-6-sol"}, Enabled: true}}
 	kinds := map[string][]string{"code": {"claude", "gpt"}}
-	task := Task{Kind: "code", Tier: "top"}
+	task := Task{Domain: "code", Tier: "top"}
 	base, baseDropped, err := Options(task, ps, labels, kinds, 0, Pin{})
 	if err != nil {
 		t.Fatalf("no effort: %v", err)
@@ -302,7 +302,7 @@ func TestUncoveredModelIsQuotaUnknownAndDefaultFallbackSkipsGatedKinds(t *testin
 		Name: "sub", Class: "subscription", Models: []string{"sonnet"}, Enabled: true,
 		Windows: []Window{{Name: "7d_opus", Used: 0.5, ResetsAt: now + 3600, Length: 7 * 86400, Models: []string{"opus"}}},
 	}}
-	opts, _, err := Options(Task{Kind: "code", Tier: "mid"}, ps, labels, nil, now, Pin{})
+	opts, _, err := Options(Task{Domain: "code", Tier: "mid"}, ps, labels, nil, now, Pin{})
 	if err != nil || len(opts) != 1 {
 		t.Fatalf("Options = %+v, err=%v; want 1 option", opts, err)
 	}
@@ -319,7 +319,7 @@ func TestUncoveredModelIsQuotaUnknownAndDefaultFallbackSkipsGatedKinds(t *testin
 		"寫一篇關於緩存設計嘅短文",
 	} {
 		got, note := classifyTask(prompt, nil, nil, 0)
-		if got.Kind != "code" || got.Tier != "mid" || got.Source != "default" || note != "" {
+		if got.Domain != "code" || got.Tier != "mid" || got.Source != "default" || note != "" {
 			t.Errorf("classifyTask(%q) = %+v note=%q, want code/mid/default", prompt, got, note)
 		}
 	}
@@ -401,7 +401,7 @@ func TestDecideSendsWorkToTheSubscriptionFurthestBehindItsPace(t *testing.T) {
 	}
 	c, _ := LoadConfig()
 	c.Profiles = map[string]ProfileConfig{"main": {Reserved: true}}
-	d, err := Decide(c, Request{Prompt: "x", Kind: "code", Tier: "mid"})
+	d, err := Decide(c, Request{Prompt: "x", Domain: "code", Tier: "mid"})
 	if err != nil || d.Pick == nil {
 		t.Fatalf("no pick: %v %+v", err, d)
 	}
@@ -413,7 +413,7 @@ func TestDecideSendsWorkToTheSubscriptionFurthestBehindItsPace(t *testing.T) {
 	}
 	c.Profiles["gw"] = ProfileConfig{Class: "free"}
 	// Behind-pace expiring subscription (+40% slack) is consumed ahead of free at equal quality.
-	if d, _ = Decide(c, Request{Prompt: "x", Kind: "code", Tier: "mid"}); d.Pick == nil || d.Pick.Profile != "idle" {
+	if d, _ = Decide(c, Request{Prompt: "x", Domain: "code", Tier: "mid"}); d.Pick == nil || d.Pick.Profile != "idle" {
 		t.Fatalf("behind-pace subscription should consume expiring quota first: %+v", d.Pick)
 	}
 	// Once every subscription is ahead of pace, the free gateway takes over.
@@ -421,7 +421,7 @@ func TestDecideSendsWorkToTheSubscriptionFurthestBehindItsPace(t *testing.T) {
 		Entries: []quota.Entry{entry("busy", 0.8), entry("idle", 0.7), entry("main", 0)}}); err != nil {
 		t.Fatal(err)
 	}
-	if d, _ = Decide(c, Request{Prompt: "x", Kind: "code", Tier: "mid"}); d.Pick == nil || d.Pick.Profile != "gw" {
+	if d, _ = Decide(c, Request{Prompt: "x", Domain: "code", Tier: "mid"}); d.Pick == nil || d.Pick.Profile != "gw" {
 		t.Fatalf("free gateway should take over when subscriptions are ahead of pace: %+v", d.Pick)
 	}
 }
@@ -435,26 +435,26 @@ func TestANamedProfileAndModelRunAsNamedPastEveryRoutingFilter(t *testing.T) {
 	}
 	c := Config{Enabled: true, AdvisorOnly: []string{"fable"},
 		Profiles: map[string]ProfileConfig{"boss": {Disabled: true}}}
-	d, err := Decide(c, Request{Prompt: "review", Kind: "design", Tier: "top", Profile: "boss", Model: "claude-fable-5-2"})
+	d, err := Decide(c, Request{Prompt: "review", Domain: "design", Profile: "boss", Model: "claude-fable-5-2"})
 	if err != nil || d.Pick == nil || d.Pick.Profile != "boss" || d.Pick.Model != "claude-fable-5-2" {
 		t.Fatalf("an explicit choice must run as named: %+v %v", d.Pick, err)
 	}
-	if _, err := Decide(c, Request{Prompt: "x", Kind: "code", Tier: "mid", Profile: "nope", Model: "m"}); err == nil {
+	if _, err := Decide(c, Request{Prompt: "x", Domain: "code", Tier: "mid", Profile: "nope", Model: "m"}); err == nil {
 		t.Fatal("an unknown named profile must fail loudly")
 	}
 }
 
 func TestConfigLoadsOnlyDeclaredKindsAndTierCapWithoutHardcodedDefaults(t *testing.T) {
 	t.Setenv("CCMORPH_STATE_DIR", t.TempDir())
-	if err := os.WriteFile(ConfigPath(), []byte(`{"kinds":{"writing":["gpt"]}}`), 0o600); err != nil {
+	if err := os.WriteFile(ConfigPath(), []byte(`{"domains":{"writing":["gpt"]}}`), 0o600); err != nil {
 		t.Fatal(err)
 	}
 	c, err := LoadConfig()
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !slices.Equal(c.Kinds["writing"], []string{"gpt"}) || len(c.Kinds) != 1 {
-		t.Fatalf("unexpected hardcoded kinds merged in: %v", c.Kinds)
+	if !slices.Equal(c.Domains["writing"], []string{"gpt"}) || len(c.Domains) != 1 {
+		t.Fatalf("unexpected hardcoded kinds merged in: %v", c.Domains)
 	}
 	if len(c.TierCap) != 0 {
 		t.Fatalf("unexpected hardcoded tier_cap default: %v", c.TierCap)
@@ -464,7 +464,7 @@ func TestConfigLoadsOnlyDeclaredKindsAndTierCapWithoutHardcodedDefaults(t *testi
 func TestMechanicalTopKeepsAProfileWithoutItsFamilies(t *testing.T) {
 	labels := func(_, m string) (Label, bool) { return HeuristicLabel(m), true }
 	ps := []Profile{{Name: "paid", Class: "api", Models: []string{"claude-opus-5"}, Enabled: true}}
-	opts, dropped, err := Options(Task{Kind: "mechanical", Tier: "top"}, ps, labels, map[string][]string{"mechanical": {"qwen", "deepseek"}}, 0, Pin{})
+	opts, dropped, err := Options(Task{Domain: "mechanical", Tier: "top"}, ps, labels, map[string][]string{"mechanical": {"qwen", "deepseek"}}, 0, Pin{})
 	if err != nil || len(opts) != 1 {
 		t.Fatalf("options %v, dropped %v, err %v: a top pick must not need a qwen or deepseek model", opts, dropped, err)
 	}
@@ -475,7 +475,7 @@ func TestMechanicalTopKeepsAProfileWithoutItsFamilies(t *testing.T) {
 // prefix again (measured: spawn warm rate 70% before the router, 42% after).
 // A cold pick therefore compares at list price plus that write.
 func TestAColdPickPaysItsPrefixWrite(t *testing.T) {
-	task := Task{Kind: "code", Tier: "mid"}
+	task := Task{Domain: "code", Tier: "mid"}
 	score := func(opts []Option) []Option {
 		scoreOptions(Config{}, opts, task, loadBanditStats(nil))
 		return Choose(opts, nil)
@@ -601,7 +601,7 @@ func TestPoolSpentDisqualifiesWholeProfileWindow(t *testing.T) {
 			Windows: []Window{{Name: "5h", Used: 1.0, ResetsAt: now + 3600, Length: 18000}}},
 		{Name: "healthy", Class: "api", Models: []string{"claude-sonnet-5"}, Enabled: true},
 	}
-	opts, dropped, err := Options(Task{Kind: "code", Tier: "mid"}, ps, labels, nil, now, Pin{})
+	opts, dropped, err := Options(Task{Domain: "code", Tier: "mid"}, ps, labels, nil, now, Pin{})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -613,14 +613,14 @@ func TestPoolSpentDisqualifiesWholeProfileWindow(t *testing.T) {
 	}
 	// An expired window no longer disqualifies.
 	ps[0].Windows[0].ResetsAt = now - 10
-	opts, _, err = Options(Task{Kind: "code", Tier: "mid"}, ps, labels, nil, now, Pin{})
+	opts, _, err = Options(Task{Domain: "code", Tier: "mid"}, ps, labels, nil, now, Pin{})
 	if err != nil || len(opts) != 2 {
 		t.Fatalf("expired window wrongly disqualified: opts=%+v err=%v", opts, err)
 	}
 }
 
 func TestWarmCacheIsPreferredOnFreeAndSubscriptionClasses(t *testing.T) {
-	task := Task{Kind: "code", Tier: "mid"}
+	task := Task{Domain: "code", Tier: "mid"}
 	for _, class := range []string{"free", "subscription"} {
 		opts := []Option{
 			{Profile: "other", Model: "claude-sonnet-5", Class: class, Family: "claude", Tier: "mid", Rank: 1, Cold: true},
@@ -653,7 +653,7 @@ func TestTranscriptUsageDeduplicatesStreamingBlocksAndRecordsLedgerUsage(t *test
 		t.Fatalf("transcriptUsage = %+v, want {120 40200 40000 500}", u)
 	}
 	// Settle via PostToolUse without usage, then attach transcript usage in SubagentStop.
-	ledgerAppend(Row{"id": "r1", "tool_use_id": "tu1", "agent_id": "ag1", "profile": "gw", "model": "claude-sonnet-5", "kind": "code", "tier": "mid", "outcome": nil})
+	ledgerAppend(Row{"id": "r1", "tool_use_id": "tu1", "agent_id": "ag1", "profile": "gw", "model": "claude-sonnet-5", "domain": "code", "tier": "mid", "outcome": nil})
 	completeWithUsage(Config{}, "tu1", "done", "", turnUsage{})
 	completeWithUsage(Config{}, "ag1", "done", "", u)
 	rows := readRows(ledgerPath())
@@ -675,7 +675,7 @@ func TestOptionsDedupeByModelLineAndMatchBakedEffortVariant(t *testing.T) {
 	// Sibling lines in one family (gemini-4-neon and gemini-4-carbon) both survive,
 	// versioned releases collapse (claude-opus-5-5 drops 4 and 5), and effort variants
 	// select the exact match for Efforts[task.Tier] rather than ASCII newer().
-	opts, _, err := Options(Task{Kind: "writing", Tier: "top"}, ps, labels, nil, 0, Pin{})
+	opts, _, err := Options(Task{Domain: "code", Tier: "top"}, ps, labels, nil, 0, Pin{})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -692,7 +692,7 @@ func TestOptionsDedupeByModelLineAndMatchBakedEffortVariant(t *testing.T) {
 		t.Fatalf("top options kept wrong variant or older release: %v", models)
 	}
 	// Explicit --effort xhigh selects the -xhigh variant over -high.
-	optsX, _, err := Options(Task{Kind: "writing", Tier: "top"}, ps, labels, nil, 0, Pin{Effort: "xhigh"})
+	optsX, _, err := Options(Task{Domain: "writing"}, ps, labels, nil, 0, Pin{Effort: "xhigh"})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -721,14 +721,14 @@ func TestOptionsDedupeByModelLineAndMatchBakedEffortVariant(t *testing.T) {
 		return l, true
 	}
 	psImg := []Profile{{Name: "codex", Class: "subscription", Enabled: true, Models: []string{"gpt-6.2-sol", "gpt-image-2.6", "gemini-imagen-4"}}}
-	codeOpts, codeDropped, err := Options(Task{Kind: "code", Tier: "top"}, psImg, capLabels, nil, 0, Pin{})
+	codeOpts, codeDropped, err := Options(Task{Domain: "code", Tier: "top"}, psImg, capLabels, nil, 0, Pin{})
 	if err != nil {
 		t.Fatal(err)
 	}
 	if len(codeOpts) != 1 || codeOpts[0].Model != "gpt-6.2-sol" {
 		t.Fatalf("code/top kept image-only model: opts=%+v dropped=%v", codeOpts, codeDropped)
 	}
-	imgOpts, _, err := Options(Task{Kind: "image_gen", Tier: "top"}, psImg, capLabels, nil, 0, Pin{})
+	imgOpts, _, err := Options(Task{Domain: "image_gen"}, psImg, capLabels, nil, 0, Pin{})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -737,7 +737,7 @@ func TestOptionsDedupeByModelLineAndMatchBakedEffortVariant(t *testing.T) {
 	}
 	// Vision drops explicit Vision=false and keeps Vision=true (any family) or unjudged nil.
 	psVis := []Profile{{Name: "gw", Class: "free", Enabled: true, Models: []string{"text-only-v1", "ernie-5.0", "unjudged-v2"}}}
-	visOpts, visDropped, err := Options(Task{Kind: "vision", Tier: "top"}, psVis, capLabels, nil, 0, Pin{})
+	visOpts, visDropped, err := Options(Task{Domain: "vision"}, psVis, capLabels, nil, 0, Pin{})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -746,11 +746,37 @@ func TestOptionsDedupeByModelLineAndMatchBakedEffortVariant(t *testing.T) {
 	}
 	// Kind "x" no longer hardcodes grok when kinds["x"] is unconfigured.
 	psX := []Profile{{Name: "gw", Class: "free", Enabled: true, Models: []string{"grok-4"}}}
-	xOpts, _, err := Options(Task{Kind: "x", Tier: "mid"}, psX, labels, nil, 0, Pin{})
+	xOpts, _, err := Options(Task{Domain: "x"}, psX, labels, nil, 0, Pin{})
 	if err != nil {
 		t.Fatal(err)
 	}
 	if len(xOpts) != 0 {
 		t.Fatalf("empty kinds[\"x\"] still hardcoded grok: opts=%+v", xOpts)
+	}
+}
+
+func TestDomainTierSemantics(t *testing.T) {
+	for _, tc := range []struct {
+		domain, tier, label, effort string
+		valid                       bool
+	}{
+		{"code", "mid", "code/mid", "medium", true},
+		{"mechanical", "small", "mechanical/small", "low", true},
+		{"writing", "", "writing", "medium", true},
+		{"vision", "", "vision", "medium", true},
+		{"writing", "mid", "writing", "medium", false},
+		{"code", "", "code", "", false},
+		{"unknown", "", "unknown", "medium", false},
+	} {
+		t.Run(tc.domain+"/"+tc.tier, func(t *testing.T) {
+			task := Task{Domain: tc.domain, Tier: tc.tier}
+			if task.Label() != tc.label || defaultEffort(task) != tc.effort {
+				t.Fatalf("label=%q effort=%q", task.Label(), defaultEffort(task))
+			}
+			_, _, err := Options(task, nil, nil, nil, 0, Pin{})
+			if (err == nil) != tc.valid {
+				t.Fatalf("valid=%t err=%v", tc.valid, err)
+			}
+		})
 	}
 }
