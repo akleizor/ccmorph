@@ -12,6 +12,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
 	"syscall"
 	"time"
 
@@ -253,9 +254,11 @@ func reachRetryWindow(left, bound time.Duration) time.Duration {
 }
 
 // reachWaitDelay is the grace the probe gives curl to be reaped after it
-// stops it at the bound (cmd.WaitDelay). A loaded scheduler can also delay
-// Start, so the verdict may claim the bound plus this grace, never the
-// scheduler's own delay (#891).
+// stops it at the bound, its own WaitDelay: when Wait is still running at its
+// expiry a surviving process holds curl's pipes, and the verdict is withheld
+// as incomplete evidence instead of reading lost bytes as silence (#1010). A
+// loaded scheduler can also delay Start, so the verdict may claim the bound
+// plus this grace, never the scheduler's own delay (#891).
 const reachWaitDelay = time.Second
 
 func envDuration(name string, def float64) time.Duration {
@@ -496,10 +499,14 @@ func reachDial(p reachProbe, connect, window time.Duration, retryAfter bool, pro
 	}
 	args = append(args, "-H", "anthropic-version: 2023-06-01")
 	cmd := curlCmd(config, args)
-	var complaint strings.Builder
-	got := httpBlocks{keep: p.strict}
-	cmd.Stdout, cmd.Stderr = &got, &complaint
-	cmd.WaitDelay = reachWaitDelay
+	complaint := &complaintBuf{}
+	got := &httpBlocks{keep: p.strict}
+	cmd.Stdout, cmd.Stderr = got, complaint
+	// cmd.WaitDelay stays unset: when it expires os/exec closes curl's pipes
+	// and discards whatever is still unread in them, and a killed or failed
+	// curl returns its *exec.ExitError, which hides exec.ErrWaitDelay. The
+	// probe's own reap grace below withholds the verdict instead, so bytes the
+	// probe never got can never be read as silence (#1010).
 	if p.env != nil {
 		cmd.Env = p.env
 	}
@@ -523,6 +530,7 @@ func reachDial(p reachProbe, connect, window time.Duration, retryAfter bool, pro
 	ticked := reachProgressTick(tick)
 	stop, stopTimer := reachStop(p.stopAt.Sub(p.now()))
 	defer stopTimer()
+	var graceC <-chan time.Time
 	killed, told := false, false
 	var err error
 	for waiting := true; waiting; {
@@ -537,42 +545,82 @@ func reachDial(p reachProbe, connect, window time.Duration, retryAfter bool, pro
 		case <-stop:
 			killed = true
 			cmd.Process.Kill()
+			if graceC == nil {
+				// WaitDelay's grace, owned by the probe: after the stop, Wait
+				// gets reachWaitDelay to finish reaping curl and its I/O.
+				grace := time.NewTimer(reachWaitDelay)
+				defer grace.Stop()
+				graceC = grace.C
+			}
+		case <-graceC:
+			// The reap grace ran out with Wait still waiting on curl's pipes:
+			// a surviving process holds them, and bytes curl wrote may sit
+			// unread behind the copier. That is incomplete evidence, never
+			// silence — keep an answer already in hand (a strict probe's
+			// completed status block), say nothing about anything else, and
+			// let the launch proceed (REVIEW.md kind 24: degrade, never die).
+			if p.strict {
+				if _, code := got.snapshot(); code != 0 {
+					return Reach{}, code, 0
+				}
+			}
+			return Reach{}, 0, 0
 		}
 	}
 	// curl's own exit, never the stop's assumption: a probe the scheduler held
 	// across its stop wakes after curl has answered, and rewriting that answer
 	// as the stop's signal ended a healthy launch on the gateway-down class
-	// (#947). ProcessState carries the exit even when Wait returned
-	// ErrWaitDelay over a pipe a surviving child held.
+	// (#947). ProcessState carries the exit even when Wait returned an I/O
+	// error over a pipe a surviving child held.
 	exit := exitOf(err)
 	if state := cmd.ProcessState; state != nil {
 		exit = state.ExitCode()
 	}
+	// One locked snapshot of each sink feeds every verdict leg below, so a
+	// copier goroutine the reap could not join can never race a read or panic
+	// the complaint builder (REVIEW.md kind 24: a diagnostics path that
+	// degrades, never dies).
+	gotCount, gotCode := got.snapshot()
+	words := complaint.String()
+	// A wait error that is not curl's own exit status means Wait could not
+	// finish its I/O — exec's ErrWaitDelay, or a copy failure — so what curl
+	// wrote may have been cut short. The complaint and count are then
+	// incomplete evidence, never adverse: the positive legs below still win,
+	// and the withhold before the verdict names nothing dead.
+	var exitErr *exec.ExitError
+	incomplete := err != nil && !errors.As(err, &exitErr)
 	// A strict dial's only proof is the endpoint's own word: the status line of
 	// a completed header block, kept however the transfer ended — it wins over
 	// the retry below and over silence. Nothing else answers it: not curl
 	// leaving 0, not the status curl -f complained about with no block in
 	// hand, not a byte of body.
 	if p.strict {
-		if code = got.code; code != 0 {
+		if code = gotCode; code != 0 {
 			return Reach{}, code, 0
 		}
 	} else {
 		if err == nil {
 			return Reach{}, 0, 0
 		}
-		if exit == 22 || refused.MatchString(complaint.String()) {
+		if exit == 22 || refused.MatchString(words) {
 			return Reach{}, 0, 0 // an HTTP status is an answer
 		}
-		if m := bytesReceived.FindStringSubmatch(complaint.String()); m != nil && m[1] != "0" {
+		if m := bytesReceived.FindStringSubmatch(words); m != nil && m[1] != "0" {
 			return Reach{}, 0, 0 // a slow answer is still an answer: the listing's own wait judges it
 		}
-		if got.count > 0 {
+		if gotCount > 0 {
 			// the gateway had begun to answer — its headers are in hand — no matter
 			// whose timeout ended curl: ours, or its own with a count of zero body
 			// bytes (low speed, --max-time just beating the stop).
 			return Reach{}, 0, 0
 		}
+	}
+	// Incomplete I/O is not a verdict (#1010): with bytes curl wrote possibly
+	// lost before the sinks saw them, an empty or short complaint cannot name
+	// silence. Withhold it as the starved-start leg below does and let the
+	// launch proceed.
+	if incomplete {
+		return Reach{}, 0, 0
 	}
 	// A stop that left the request less than half its window never gave it a
 	// fair hearing: the scheduler spent the rest before curl could run, so
@@ -585,7 +633,6 @@ func reachDial(p reachProbe, connect, window time.Duration, retryAfter bool, pro
 	if killed && p.stopAt.Sub(requestStart) < p.stopAt.Sub(dialStart)/2 {
 		return Reach{}, 0, 0
 	}
-	words := complaint.String()
 	if retryAfter && (exit == 28 || exit == -1) {
 		words = "" // the whole probe's wait counts, not one dial's curl count (#1021)
 	}
@@ -599,8 +646,11 @@ func reachDial(p reachProbe, connect, window time.Duration, retryAfter bool, pro
 }
 
 // httpBlocks counts stdout for the launch probe. For a strict probe it
-// also tracks complete header blocks without buffering header values.
+// also tracks complete header blocks without buffering header values. Its
+// mutex orders the copier's Write calls with the snapshot a verdict reads, so
+// a copier still writing after the reap can never race or panic that read.
 type httpBlocks struct {
+	mu    sync.Mutex
 	keep  bool
 	count int64
 	code  int // last completed non-informational status
@@ -613,6 +663,8 @@ type httpBlocks struct {
 }
 
 func (h *httpBlocks) Write(p []byte) (int, error) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
 	n := len(p)
 	h.count += int64(n)
 	if !h.keep {
@@ -641,6 +693,34 @@ func (h *httpBlocks) Write(p []byte) (int, error) {
 		p = rest
 	}
 	return n, nil
+}
+
+// snapshot reads the count and last completed status atomically with the
+// copier's writes.
+func (h *httpBlocks) snapshot() (count int64, code int) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	return h.count, h.code
+}
+
+// complaintBuf is curl's stderr as the pipe copier writes it. Its mutex orders
+// Write with String so a copier still writing after the reap cannot race or
+// panic the verdict's read of the builder.
+type complaintBuf struct {
+	mu sync.Mutex
+	b  strings.Builder
+}
+
+func (c *complaintBuf) Write(p []byte) (int, error) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.b.Write(p)
+}
+
+func (c *complaintBuf) String() string {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.b.String()
 }
 
 func statusLine(line []byte) int {

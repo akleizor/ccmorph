@@ -12,6 +12,7 @@ import (
 	"regexp"
 	"strconv"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"syscall"
 	"testing"
@@ -1332,6 +1333,236 @@ func TestReachListingKeepsAnAnswerThatArrivedBeforeTheStop(t *testing.T) {
 	}
 	if r := ReachListing("http://127.0.0.1:9", "k", "", nil, nil); r != (Reach{}) {
 		t.Fatalf("got %+v, want nothing to say about a command that answered before the stop", r)
+	}
+}
+
+// GH-1010: a stop that kills curl while a copier still holds bytes curl wrote
+// leaves the sinks without them. The probe read those empty sinks as silence
+// and named a healthy gateway dead — the false refusal. The reap grace must
+// treat evidence a copier could not deliver as incomplete and withhold the
+// verdict, as the starved-start leg does. The stalled sink holds every write
+// until past the reap grace and then reports it written without forwarding it,
+// the way os/exec discards unread pipe bytes when the reap closes its pipes;
+// a surviving child also holds the pipes open, so the copier cannot finish on
+// EOF while the grace runs. REVIEW.md kind 24: a diagnostics path degrades
+// instead of dying on evidence it may not have.
+func TestReachListingWithholdsAVerdictForBytesTheReapNeverDelivered(t *testing.T) {
+	for _, c := range []struct {
+		name string
+		body string
+	}{
+		{"an answer the sink never saw", `printf 'HTTP/1.1 200 OK\r\nContent-Length: 10\r\n\r\n'`},
+		{"a refusal complaint the sink never saw", `printf '%s\n' 'curl: (7) Failed to connect to 127.0.0.1 port 9: Connection refused' >&2`},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			answered := filepath.Join(t.TempDir(), "answered")
+			holder := filepath.Join(t.TempDir(), "holder")
+			t.Setenv("REACH_ANSWERED", answered)
+			t.Setenv("REACH_HOLDER", holder)
+			reachCurlScript(t, c.body+`
+				: > "$REACH_ANSWERED"
+				( exec sleep 5 ) &
+				echo $! > "$REACH_HOLDER"
+				exec sleep 30
+			`)
+			t.Setenv("CCMORPH_REACH_PROGRESS", "")
+			t.Setenv("CCMORPH_REACH_BOUND", "")
+			release := make(chan struct{})
+			var once sync.Once
+			letGo := func() { once.Do(func() { close(release) }) }
+			t.Cleanup(func() {
+				letGo()
+				killHolder(holder)
+			})
+			savedStart, savedStop := reachStart, reachStop
+			t.Cleanup(func() { reachStart, reachStop = savedStart, savedStop })
+			reachStart = func(cmd *exec.Cmd) error {
+				cmd.Stdout = &stalledSink{release: release}
+				cmd.Stderr = &stalledSink{release: release}
+				return savedStart(cmd)
+			}
+			reachStop = func(time.Duration) (<-chan time.Time, func() bool) {
+				fire, quit := make(chan time.Time, 1), make(chan struct{})
+				go func() {
+					for giveUp := time.After(20 * time.Second); ; {
+						if _, err := os.Stat(answered); err == nil {
+							fire <- time.Now()
+							// The unfixed probe's Wait blocks in the stalled
+							// copier until it lets go; free it past the reap
+							// grace so that probe reaches its verdict and shows
+							// the false refusal.
+							timer := time.NewTimer(reachWaitDelay + 300*time.Millisecond)
+							defer timer.Stop()
+							select {
+							case <-timer.C:
+								letGo()
+							case <-quit:
+							}
+							return
+						}
+						select {
+						case <-quit:
+							return
+						case <-giveUp:
+							fire <- time.Now()
+							return
+						case <-time.After(5 * time.Millisecond):
+						}
+					}
+				}()
+				return fire, func() bool { close(quit); return true }
+			}
+			r := ReachListing("http://127.0.0.1:9", "k", "", nil, nil)
+			if r != (Reach{}) {
+				t.Fatalf("got %+v, want no verdict: the reaped pipe may have dropped bytes the probe never got", r)
+			}
+		})
+	}
+}
+
+// stalledSink is a copier's destination that holds every write until release
+// closes and then reports the bytes written without forwarding them: what a
+// pipe closed under the reap does to bytes curl wrote that the sink never saw.
+type stalledSink struct {
+	release <-chan struct{}
+}
+
+func (s *stalledSink) Write(p []byte) (int, error) {
+	<-s.release
+	return len(p), nil
+}
+
+// killHolder ends the stub's surviving child once a test is done with it, so
+// the probe's Wait goroutine and the child do not outlive the test.
+func killHolder(holder string) {
+	b, err := os.ReadFile(holder)
+	if err != nil {
+		return
+	}
+	if pid, err := strconv.Atoi(strings.TrimSpace(string(b))); err == nil && pid > 0 {
+		syscall.Kill(pid, syscall.SIGKILL)
+	}
+}
+
+// hammerSink writes one byte into w until the test ends: a copier still
+// writing when the verdict takes its snapshot (REVIEW.md kind 24: a
+// diagnostics path degrades, never dies).
+func hammerSink(t *testing.T, w io.Writer) {
+	t.Helper()
+	stop, done := make(chan struct{}), make(chan struct{})
+	go func() {
+		defer close(done)
+		for {
+			select {
+			case <-stop:
+				return
+			default:
+				w.Write([]byte("x"))
+				time.Sleep(100 * time.Microsecond)
+			}
+		}
+	}()
+	t.Cleanup(func() { close(stop); <-done })
+}
+
+// TestReachSinksOrderCopierWritesWithVerdictReads pins the sinks' locks: a
+// copier still writing when the verdict reads its sink must not race the read
+// or panic the complaint builder (REVIEW.md kind 24). Run under -race: without
+// the mutexes the copier's Write and the verdict's read share no ordering.
+func TestReachSinksOrderCopierWritesWithVerdictReads(t *testing.T) {
+	t.Run("the complaint the verdict reads", func(t *testing.T) {
+		warmCurl(t, reachCurl(t, `printf '%s\n' 'curl: (6) Could not resolve host: 127.0.0.1' >&2; exit 6`))
+		holdReachTimers(t)
+		saved := reachStart
+		t.Cleanup(func() { reachStart = saved })
+		reachStart = func(cmd *exec.Cmd) error {
+			hammerSink(t, cmd.Stderr)
+			return saved(cmd)
+		}
+		r := ReachListing("http://127.0.0.1:9", "k", "", nil, nil)
+		if r.Why != "name not found: 127.0.0.1 port 9" {
+			t.Fatalf("got %+v, want the verdict with the complaint's own words in hand", r)
+		}
+	})
+	t.Run("the status a grace withhold reads", func(t *testing.T) {
+		noProxy(t)
+		answered := filepath.Join(t.TempDir(), "answered")
+		holder := filepath.Join(t.TempDir(), "holder")
+		t.Setenv("REACH_ANSWERED", answered)
+		t.Setenv("REACH_HOLDER", holder)
+		reachCurlScript(t, `printf 'HTTP/1.1 200 OK\r\ncontent-type: application/json\r\n\r\n'`+
+			`; : > "$REACH_ANSWERED"; ( exec sleep 5 ) & echo $! > "$REACH_HOLDER"; exec sleep 30`)
+		t.Cleanup(func() { killHolder(holder) })
+		t.Setenv("CCMORPH_REACH_PROGRESS", "0.2")
+		t.Setenv("CCMORPH_REACH_BOUND", "1")
+		stopWhenAnswered(t, answered)
+		saved := reachStart
+		t.Cleanup(func() { reachStart = saved })
+		reachStart = func(cmd *exec.Cmd) error {
+			sink := cmd.Stdout
+			start, stop, done := make(chan struct{}), make(chan struct{}), make(chan struct{})
+			go func() {
+				defer close(done)
+				select {
+				case <-start:
+					for {
+						select {
+						case <-stop:
+							return
+						default:
+							sink.Write([]byte("HTTP/1.1 200 OK\r\n\r\n"))
+							time.Sleep(100 * time.Microsecond)
+						}
+					}
+				case <-stop:
+				}
+			}()
+			t.Cleanup(func() { close(stop); <-done })
+			var once sync.Once
+			var tail []byte
+			cmd.Stdout = writerFunc(func(p []byte) (int, error) {
+				n, err := sink.Write(p)
+				tail = append(tail, p...)
+				if len(tail) > 4 {
+					tail = tail[len(tail)-4:]
+				}
+				if string(tail) == "\r\n\r\n" {
+					once.Do(func() { close(start) })
+				}
+				return n, err
+			})
+			return saved(cmd)
+		}
+		v := ReachGatewayStatus("http://10.255.255.1:8080", "k", "", nil, nil)
+		if v != (GatewayVerdict{Code: 200}) {
+			t.Fatalf("verdict %+v, want the 200 in hand across the reap grace", v)
+		}
+	})
+}
+
+type writerFunc func([]byte) (int, error)
+
+func (f writerFunc) Write(p []byte) (int, error) { return f(p) }
+
+// A strict probe whose completed status block already reached the sink keeps
+// that status when the reap grace runs out over pipes a surviving child still
+// holds: incomplete I/O withholds an adverse verdict, never an answer already
+// in hand.
+func TestReachGatewayStatusKeepsAStatusTheReapGraceCouldNotUnseat(t *testing.T) {
+	noProxy(t)
+	answered := filepath.Join(t.TempDir(), "answered")
+	holder := filepath.Join(t.TempDir(), "holder")
+	t.Setenv("REACH_ANSWERED", answered)
+	t.Setenv("REACH_HOLDER", holder)
+	reachCurlScript(t, `printf 'HTTP/1.1 200 OK\r\ncontent-type: application/json\r\n\r\n'`+
+		`; : > "$REACH_ANSWERED"; ( exec sleep 5 ) & echo $! > "$REACH_HOLDER"; exec sleep 30`)
+	t.Cleanup(func() { killHolder(holder) })
+	t.Setenv("CCMORPH_REACH_PROGRESS", "0.2")
+	t.Setenv("CCMORPH_REACH_BOUND", "1")
+	stopWhenAnswered(t, answered)
+	v := ReachGatewayStatus("http://10.255.255.1:8080", "k", "", nil, nil)
+	if v != (GatewayVerdict{Code: 200}) {
+		t.Fatalf("verdict %+v, want the 200 whose headers arrived before the reap cut the pipe", v)
 	}
 }
 
