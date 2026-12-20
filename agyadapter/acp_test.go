@@ -463,15 +463,15 @@ func TestPrewarmReusesWarmProcessOnFirstTurn(t *testing.T) {
 	}
 }
 
-// prewarmMidFlightScriptTemplate waits for PREWARM_GATE to answer session/new,
+// prewarmMidFlightScriptTemplate waits for AGY_TEST_PREWARM_GATE to answer session/new,
 // but exits when stdin closes (the test process ended) or after the scripted
 // number of bounded gate polls, so a killed test cannot leave it spinning
 // forever. The poll count is compiled into the script instead of read from the
 // environment so no caller env can shorten it.
-const prewarmMidFlightScriptTemplate = `printf '%s\n' "$$" >> "$PREWARM_STARTS"
+const prewarmMidFlightScriptTemplate = `printf '%s\n' "$$" >> "$AGY_TEST_PREWARM_STARTS"
 exec 3<&0
-queue="$PREWARM_ENTERED.queue"
-closed="$PREWARM_ENTERED.closed"
+queue="$AGY_TEST_PREWARM_ENTERED.queue"
+closed="$AGY_TEST_PREWARM_ENTERED.closed"
 : > "$queue"
 while :; do
   if [ -s "$queue" ]; then
@@ -486,19 +486,19 @@ while :; do
       printf '{"jsonrpc":"2.0","id":%s,"result":{"protocolVersion":1}}\n' "$id"
       ;;
     *'"method":"session/new"'*)
-      : > "$PREWARM_ENTERED"
+      : > "$AGY_TEST_PREWARM_ENTERED"
       rm -f "$closed"
       ( while IFS= read -r queued <&3; do printf '%s\n' "$queued" >> "$queue"; done; : > "$closed" ) &
       watcher=$!
       i=0
       tries=__PREWARM_GATE_TRIES__
-      while [ ! -f "$PREWARM_GATE" ] && [ ! -f "$closed" ] && [ "$i" -lt "$tries" ]; do
+      while [ ! -f "$AGY_TEST_PREWARM_GATE" ] && [ ! -f "$closed" ] && [ "$i" -lt "$tries" ]; do
         i=$((i + 1))
         sleep 0.1
       done
       kill "$watcher" 2>/dev/null
       wait "$watcher" 2>/dev/null
-      if [ -f "$closed" ] || [ ! -f "$PREWARM_GATE" ]; then
+      if [ -f "$closed" ] || [ ! -f "$AGY_TEST_PREWARM_GATE" ]; then
         exit 0
       fi
       printf '{"jsonrpc":"2.0","id":%s,"result":{"sessionId":"sid-warm"}}\n' "$id"
@@ -669,9 +669,9 @@ func TestPrewarmMidFlightFakeAgyExitsOnClosedStdinOrBoundedGate(t *testing.T) {
 			entered := filepath.Join(dir, "entered")
 			gate := filepath.Join(dir, "gate")
 			startsPath := filepath.Join(dir, "starts.log")
-			t.Setenv("PREWARM_ENTERED", entered)
-			t.Setenv("PREWARM_GATE", gate)
-			t.Setenv("PREWARM_STARTS", startsPath)
+			t.Setenv("AGY_TEST_PREWARM_ENTERED", entered)
+			t.Setenv("AGY_TEST_PREWARM_GATE", gate)
+			t.Setenv("AGY_TEST_PREWARM_STARTS", startsPath)
 			cmd := exec.Command(fakeAgy(t, prewarmMidFlightScript(tc.tries)), "acp", "--stdio")
 			cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
 			cmd.Stdout = new(bytes.Buffer)
@@ -749,9 +749,9 @@ func startPrewarmMidFlight(t *testing.T) *prewarmMidFlightHarness {
 		hookPath:    filepath.Join(dir, "hookpid"),
 		prewarmDone: make(chan struct{}),
 	}
-	t.Setenv("PREWARM_ENTERED", h.entered)
-	t.Setenv("PREWARM_GATE", h.gate)
-	t.Setenv("PREWARM_STARTS", h.startsPath)
+	t.Setenv("AGY_TEST_PREWARM_ENTERED", h.entered)
+	t.Setenv("AGY_TEST_PREWARM_GATE", h.gate)
+	t.Setenv("AGY_TEST_PREWARM_STARTS", h.startsPath)
 
 	restoreHook := observeACPStart(func(pgid int) {
 		h.tracked.Store(int64(pgid))
@@ -1152,7 +1152,7 @@ func TestPrewarmMidFlightAttachesAndHandlesCancellation(t *testing.T) {
 func TestStatefulACPSessionReusesSessionIDAcrossToolLoopAndResetsOnDivergence(t *testing.T) {
 	dir := t.TempDir()
 	logPath := filepath.Join(dir, "acp.jsonl")
-	t.Setenv("STATEFUL_LOG", logPath)
+	t.Setenv("AGY_TEST_STATEFUL_LOG", logPath)
 
 	s := &Server{WorkDir: t.TempDir()}
 	finalChunk, _ := json.Marshal(map[string]any{
@@ -1172,7 +1172,7 @@ func TestStatefulACPSessionReusesSessionIDAcrossToolLoopAndResetsOnDivergence(t 
 	script := `sess_n=0
 turn_n=0
 while IFS= read -r line; do
-  printf '%s\n' "$line" >> "$STATEFUL_LOG"
+  printf '%s\n' "$line" >> "$AGY_TEST_STATEFUL_LOG"
   id=$(printf '%s\n' "$line" | sed -n 's/.*"id":\([0-9][0-9]*\).*/\1/p')
   case "$line" in
     *'"method":"initialize"'*)
@@ -1308,13 +1308,13 @@ func fullCapACPAgy(t *testing.T, extraPromptCase string) (agy, logPath, startsPa
 	logPath = filepath.Join(dir, "acp.jsonl")
 	startsPath = filepath.Join(dir, "starts.log")
 	statePath := filepath.Join(dir, "state.count")
-	t.Setenv("FULLCAP_LOG", logPath)
-	t.Setenv("FULLCAP_STARTS", startsPath)
-	t.Setenv("FULLCAP_STATE", statePath)
-	script := `printf '%s\n' "$$" >> "$FULLCAP_STARTS"
+	t.Setenv("AGY_TEST_FULLCAP_LOG", logPath)
+	t.Setenv("AGY_TEST_FULLCAP_STARTS", startsPath)
+	t.Setenv("AGY_TEST_FULLCAP_STATE", statePath)
+	script := `printf '%s\n' "$$" >> "$AGY_TEST_FULLCAP_STARTS"
 sess_n=0
 while IFS= read -r line; do
-  printf '%s\n' "$line" >> "$FULLCAP_LOG"
+  printf '%s\n' "$line" >> "$AGY_TEST_FULLCAP_LOG"
   id=$(printf '%s\n' "$line" | sed -n 's/.*"id":\([0-9][0-9]*\).*/\1/p')
   case "$line" in
     *'"method":"initialize"'*)
@@ -1334,10 +1334,10 @@ while IFS= read -r line; do
     *'"method":"session/prompt"'*)
       sid=$(printf '%s\n' "$line" | sed -n 's/.*"sessionId":"\([^"]*\)".*/\1/p')
       turn_n=1
-      if [ -f "$FULLCAP_STATE" ]; then
-        turn_n=$(( $(cat "$FULLCAP_STATE") + 1 ))
+      if [ -f "$AGY_TEST_FULLCAP_STATE" ]; then
+        turn_n=$(( $(cat "$AGY_TEST_FULLCAP_STATE") + 1 ))
       fi
-      printf '%s' "$turn_n" > "$FULLCAP_STATE"
+      printf '%s' "$turn_n" > "$AGY_TEST_FULLCAP_STATE"
       ` + extraPromptCase + `
       printf '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"%s","update":{"sessionUpdate":"agent_message_chunk","messageId":"msg-turn-%s","content":{"type":"text","text":"reply-%s"}}}}\n' "$sid" "$turn_n" "$turn_n"
       printf '{"jsonrpc":"2.0","id":%s,"result":{"stopReason":"end_turn","usage":{"inputTokens":5000,"outputTokens":200,"cachedReadTokens":20000}}}\n' "$id"
@@ -1982,11 +1982,11 @@ func TestACPTransientResumeAndForkErrorsPreserveStore(t *testing.T) {
 	if err := os.WriteFile(failFlag, []byte("1"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	t.Setenv("TRANSIENT_LOG", logPath)
-	t.Setenv("TRANSIENT_FAIL", failFlag)
+	t.Setenv("AGY_TEST_TRANSIENT_LOG", logPath)
+	t.Setenv("AGY_TEST_TRANSIENT_FAIL", failFlag)
 	script := `sess_n=0
 while IFS= read -r line; do
-  printf '%s\n' "$line" >> "$TRANSIENT_LOG"
+  printf '%s\n' "$line" >> "$AGY_TEST_TRANSIENT_LOG"
   id=$(printf '%s\n' "$line" | sed -n 's/.*"id":\([0-9][0-9]*\).*/\1/p')
   case "$line" in
     *'"method":"initialize"'*)
@@ -1997,8 +1997,8 @@ while IFS= read -r line; do
       printf '{"jsonrpc":"2.0","id":%s,"result":{"sessionId":"sid-%s-%s"}}\n' "$id" "$$" "$sess_n"
       ;;
     *'"method":"session/resume"'*)
-      if [ -f "$TRANSIENT_FAIL" ]; then
-        rm -f "$TRANSIENT_FAIL"
+      if [ -f "$AGY_TEST_TRANSIENT_FAIL" ]; then
+        rm -f "$AGY_TEST_TRANSIENT_FAIL"
         printf '{"jsonrpc":"2.0","id":%s,"error":{"code":-32000,"message":"temporary upstream timeout"}}\n' "$id"
       else
         printf '{"jsonrpc":"2.0","id":%s,"result":{}}\n' "$id"
@@ -2192,10 +2192,10 @@ func TestACPNonStreamToolUseContinuationAndParallelToolResultAttribution(t *test
 func TestACPUsageUpdatePreferredAndUnknownServerRPCReturnsMethodNotFound(t *testing.T) {
 	dir := t.TempDir()
 	logPath := filepath.Join(dir, "acp.jsonl")
-	t.Setenv("RPC_TEST_LOG", logPath)
+	t.Setenv("AGY_TEST_RPC_TEST_LOG", logPath)
 	script := `pending_id=""
 while IFS= read -r line; do
-  printf '%s\n' "$line" >> "$RPC_TEST_LOG"
+  printf '%s\n' "$line" >> "$AGY_TEST_RPC_TEST_LOG"
   id=$(printf '%s\n' "$line" | sed -n 's/.*"id":\([0-9][0-9]*\).*/\1/p')
   case "$line" in
     *'"method":"initialize"'*)
@@ -2288,7 +2288,7 @@ func TestACPRestartResumesToolSessionWithPersistedToolTag(t *testing.T) {
 	// persisted tool_tag across restart and parse it as tool_use.
 	agy, _, _ := fullCapACPAgy(t, `
       if [ "$turn_n" = "2" ]; then
-        printf '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"%s","update":{"sessionUpdate":"agent_message_chunk","messageId":"m-2","content":{"type":"text","text":"<%s>{\\"name\\":\\"Read\\",\\"input\\":{\\"path\\":\\"a.go\\"}}</%s>"}}}}\n' "$sid" "$S1_TAG" "$S1_TAG"
+        printf '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"%s","update":{"sessionUpdate":"agent_message_chunk","messageId":"m-2","content":{"type":"text","text":"<%s>{\\"name\\":\\"Read\\",\\"input\\":{\\"path\\":\\"a.go\\"}}</%s>"}}}}\n' "$sid" "$AGY_TEST_S1_TAG" "$AGY_TEST_S1_TAG"
         printf '{"jsonrpc":"2.0","id":%s,"result":{"stopReason":"end_turn","usage":{"inputTokens":20,"outputTokens":10}}}\n' "$id"
         continue
       fi`)
@@ -2314,7 +2314,7 @@ func TestACPRestartResumesToolSessionWithPersistedToolTag(t *testing.T) {
 		t.Fatalf("expected persisted tool_tag from s1, got err=%v recs=%+v", err, recs1)
 	}
 	s1Tag := recs1[0].ToolTag
-	t.Setenv("S1_TAG", s1Tag)
+	t.Setenv("AGY_TEST_S1_TAG", s1Tag)
 
 	var pathBuf bytes.Buffer
 	s2 := &Server{Agy: agy, WorkDir: t.TempDir(), SessionStorePath: storePath, PathLog: &pathBuf}
@@ -2417,8 +2417,8 @@ func TestACPEffortRevertToDefaultStartsFresh(t *testing.T) {
 func TestACPWarmingPoolWaiterCancelAndSingleBootForConcurrentCallers(t *testing.T) {
 	dir := t.TempDir()
 	startsPath := filepath.Join(dir, "starts.log")
-	t.Setenv("WARM_STARTS", startsPath)
-	script := `printf '%s\n' "$$" >> "$WARM_STARTS"
+	t.Setenv("AGY_TEST_WARM_STARTS", startsPath)
+	script := `printf '%s\n' "$$" >> "$AGY_TEST_WARM_STARTS"
 while IFS= read -r line; do
   id=$(printf '%s\n' "$line" | sed -n 's/.*"id":\([0-9][0-9]*\).*/\1/p')
   case "$line" in
@@ -2470,7 +2470,7 @@ done`
 
 	// 2. Three concurrent acquires during prewarm all share the ONE booting client.
 	starts2 := filepath.Join(dir, "starts2.log")
-	t.Setenv("WARM_STARTS", starts2)
+	t.Setenv("AGY_TEST_WARM_STARTS", starts2)
 	var p2 acpPool
 	defer p2.closeAll()
 	go p2.prewarm(context.Background(), agy, "")
@@ -2814,10 +2814,10 @@ func TestSessionStoreLeaseSingleOwnerUnderConcurrency(t *testing.T) {
 func TestACPMultiplexedConcurrentTurnsInterleaveWithoutCrossContamination(t *testing.T) {
 	dir := t.TempDir()
 	startsPath := filepath.Join(dir, "starts.log")
-	t.Setenv("MUX_STARTS", startsPath)
+	t.Setenv("AGY_TEST_MUX_STARTS", startsPath)
 	// Shell stub holds the first prompt until the second arrives, then emits
 	// interleaved chunks for both sessions before answering both RPC IDs.
-	script := `printf '%s\n' "$$" >> "$MUX_STARTS"
+	script := `printf '%s\n' "$$" >> "$AGY_TEST_MUX_STARTS"
 sess_n=0
 p1_id=""
 p1_sid=""
@@ -2899,15 +2899,15 @@ func TestACPSessionCancelKeepsClientAliveAndPreservesFork(t *testing.T) {
 	logPath := filepath.Join(dir, "acp.jsonl")
 	startsPath := filepath.Join(dir, "starts.log")
 	entered := filepath.Join(dir, "turn2-entered")
-	t.Setenv("CANCEL_LOG", logPath)
-	t.Setenv("CANCEL_STARTS", startsPath)
-	t.Setenv("CANCEL_ENTERED", entered)
-	script := `printf '%s\n' "$$" >> "$CANCEL_STARTS"
+	t.Setenv("AGY_TEST_CANCEL_LOG", logPath)
+	t.Setenv("AGY_TEST_CANCEL_STARTS", startsPath)
+	t.Setenv("AGY_TEST_CANCEL_ENTERED", entered)
+	script := `printf '%s\n' "$$" >> "$AGY_TEST_CANCEL_STARTS"
 sess_n=0
 in_id=""
 in_sid=""
 while IFS= read -r line; do
-  printf '%s\n' "$line" >> "$CANCEL_LOG"
+  printf '%s\n' "$line" >> "$AGY_TEST_CANCEL_LOG"
   id=$(printf '%s\n' "$line" | sed -n 's/.*"id":\([0-9][0-9]*\).*/\1/p')
   case "$line" in
     *'"method":"initialize"'*)
@@ -2930,7 +2930,7 @@ while IFS= read -r line; do
         *HOLD_FOR_CANCEL*)
           in_id="$id"; in_sid="$sid"
           printf '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"%s","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"partial"}}}}\n' "$sid"
-          : > "$CANCEL_ENTERED"
+          : > "$AGY_TEST_CANCEL_ENTERED"
           ;;
         *)
           printf '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"%s","update":{"sessionUpdate":"agent_message_chunk","messageId":"m-ok","content":{"type":"text","text":"reply-ok"}}}}\n' "$sid"
@@ -3012,12 +3012,12 @@ func TestACPStopSequenceSendsUpstreamSessionCancel(t *testing.T) {
 	dir := t.TempDir()
 	logPath := filepath.Join(dir, "acp.jsonl")
 	startsPath := filepath.Join(dir, "starts.log")
-	t.Setenv("STOP_LOG", logPath)
-	t.Setenv("STOP_STARTS", startsPath)
-	script := `printf '%s\n' "$$" >> "$STOP_STARTS"
+	t.Setenv("AGY_TEST_STOP_LOG", logPath)
+	t.Setenv("AGY_TEST_STOP_STARTS", startsPath)
+	script := `printf '%s\n' "$$" >> "$AGY_TEST_STOP_STARTS"
 in_id=""
 while IFS= read -r line; do
-  printf '%s\n' "$line" >> "$STOP_LOG"
+  printf '%s\n' "$line" >> "$AGY_TEST_STOP_LOG"
   id=$(printf '%s\n' "$line" | sed -n 's/.*"id":\([0-9][0-9]*\).*/\1/p')
   case "$line" in
     *'"method":"initialize"'*)
@@ -3069,9 +3069,9 @@ func TestACPCleanRPCErrorKeepsClientAliveAndStderrEOFStillRetries(t *testing.T) 
 	dir := t.TempDir()
 	startsPath := filepath.Join(dir, "starts.log")
 	statePath := filepath.Join(dir, "turn.count")
-	t.Setenv("ERR_STARTS", startsPath)
-	t.Setenv("ERR_STATE", statePath)
-	script := `printf '%s\n' "$$" >> "$ERR_STARTS"
+	t.Setenv("AGY_TEST_ERR_STARTS", startsPath)
+	t.Setenv("AGY_TEST_ERR_STATE", statePath)
+	script := `printf '%s\n' "$$" >> "$AGY_TEST_ERR_STARTS"
 while IFS= read -r line; do
   id=$(printf '%s\n' "$line" | sed -n 's/.*"id":\([0-9][0-9]*\).*/\1/p')
   case "$line" in
@@ -3086,8 +3086,8 @@ while IFS= read -r line; do
       ;;
     *'"method":"session/prompt"'*)
       n=1
-      if [ -f "$ERR_STATE" ]; then n=$(( $(cat "$ERR_STATE") + 1 )); fi
-      printf '%s' "$n" > "$ERR_STATE"
+      if [ -f "$AGY_TEST_ERR_STATE" ]; then n=$(( $(cat "$AGY_TEST_ERR_STATE") + 1 )); fi
+      printf '%s' "$n" > "$AGY_TEST_ERR_STATE"
       case "$n" in
         1)
           printf '{"jsonrpc":"2.0","id":%s,"error":{"code":-32000,"message":"invalid model requested"}}\n' "$id"
@@ -3363,12 +3363,12 @@ func TestACPSetModelFailureDoesNotMarkLoadedAndClosesFresh(t *testing.T) {
 	if err := os.WriteFile(failFlag, []byte("1"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	t.Setenv("SM_LOG", logPath)
-	t.Setenv("SM_FAIL", failFlag)
+	t.Setenv("AGY_TEST_SM_LOG", logPath)
+	t.Setenv("AGY_TEST_SM_FAIL", failFlag)
 
 	script := `sess_n=0
 while IFS= read -r line; do
-  printf '%s\n' "$line" >> "$SM_LOG"
+  printf '%s\n' "$line" >> "$AGY_TEST_SM_LOG"
   id=$(printf '%s\n' "$line" | sed -n 's/.*"id":\([0-9][0-9]*\).*/\1/p')
   case "$line" in
     *'"method":"initialize"'*)
@@ -3379,8 +3379,8 @@ while IFS= read -r line; do
       printf '{"jsonrpc":"2.0","id":%s,"result":{"sessionId":"sid-%s"}}\n' "$id" "$sess_n"
       ;;
     *'"method":"session/set_model"'*)
-      if [ -f "$SM_FAIL" ]; then
-        rm -f "$SM_FAIL"
+      if [ -f "$AGY_TEST_SM_FAIL" ]; then
+        rm -f "$AGY_TEST_SM_FAIL"
         printf '{"jsonrpc":"2.0","id":%s,"error":{"code":-32000,"message":"temporary model switch error"}}\n' "$id"
       else
         printf '{"jsonrpc":"2.0","id":%s,"result":{}}\n' "$id"
@@ -3758,10 +3758,10 @@ func TestACPPreWriteCancelAndDeadlineRacePreserveSharedClient(t *testing.T) {
 func TestACPDynamicEffortClampingAndCaching(t *testing.T) {
 	dir := t.TempDir()
 	logPath := filepath.Join(dir, "acp.jsonl")
-	t.Setenv("EFF_LOG", logPath)
+	t.Setenv("AGY_TEST_EFF_LOG", logPath)
 	script := `sess_n=0
 while IFS= read -r line; do
-  printf '%s\n' "$line" >> "$EFF_LOG"
+  printf '%s\n' "$line" >> "$AGY_TEST_EFF_LOG"
   id=$(printf '%s\n' "$line" | sed -n 's/.*"id":\([0-9][0-9]*\).*/\1/p')
   case "$line" in
     *'"method":"initialize"'*)
@@ -3864,8 +3864,8 @@ func TestACP30ConcurrentSessionsWithGzipCancelAndKeepalive(t *testing.T) {
 
 	dir := t.TempDir()
 	startsPath := filepath.Join(dir, "starts.log")
-	t.Setenv("CONC30_STARTS", startsPath)
-	script := `printf '%s\n' "$$" >> "$CONC30_STARTS"
+	t.Setenv("AGY_TEST_CONC30_STARTS", startsPath)
+	script := `printf '%s\n' "$$" >> "$AGY_TEST_CONC30_STARTS"
 sess_n=0
 while IFS= read -r line; do
   id=$(printf '%s\n' "$line" | sed -n 's/.*"id":\([0-9][0-9]*\).*/\1/p')
@@ -5016,14 +5016,14 @@ func TestACPWarmContinueVerifiesModelFingerprint(t *testing.T) {
 
 // probeAGYScript is a fake `agy acp --stdio` that reproduces agy 1.5.30's
 // silent single-prompt truncation: a session/prompt whose JSON-RPC line exceeds
-// $PROBE_AGY_CAP bytes (the real cap is ~191.5 KB of prompt text) is answered
-// with a "<truncated N bytes>" message and the fixed $PROBE_AGY_TRUNC_TOKENS
+// $AGY_TEST_PROBE_AGY_CAP bytes (the real cap is ~191.5 KB of prompt text) is answered
+// with a "<truncated N bytes>" message and the fixed $AGY_TEST_PROBE_AGY_TRUNC_TOKENS
 // usage agy reports once it truncates. Every other prompt is served whole, and
 // the reported usage is the byte count of everything the fake received for that
 // session (its systemPrompt.append plus every prompt, divided by four), so the
 // test can prove both the served context length and the reported token count
 // cover the whole request.
-const probeAGYScript = `dir="$PROBE_AGY_DIR"
+const probeAGYScript = `dir="$AGY_TEST_PROBE_AGY_DIR"
 n=0
 while IFS= read -r line; do
   printf '%s\n' "$line" >> "$dir/rpc.log"
@@ -5044,10 +5044,10 @@ while IFS= read -r line; do
     *'"method":"session/prompt"'*)
       sid=$(printf '%s' "$line" | sed -n 's/.*"sessionId":"\([^"]*\)".*/\1/p')
       plen=$(printf '%s\n' "$line" | wc -c | tr -d ' ')
-      if [ "$plen" -gt "$PROBE_AGY_CAP" ]; then
+      if [ "$plen" -gt "$AGY_TEST_PROBE_AGY_CAP" ]; then
         printf 'truncated' > "$dir/truncated"
         printf '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"%s","update":{"sessionUpdate":"agent_message_chunk","messageId":"m-%s","content":{"type":"text","text":"reply <truncated %s bytes>"}}}}\n' "$sid" "$sid" "$plen"
-        printf '{"jsonrpc":"2.0","id":%s,"result":{"stopReason":"end_turn","usage":{"inputTokens":%s,"outputTokens":4}}}\n' "$id" "$PROBE_AGY_TRUNC_TOKENS"
+        printf '{"jsonrpc":"2.0","id":%s,"result":{"stopReason":"end_turn","usage":{"inputTokens":%s,"outputTokens":4}}}\n' "$id" "$AGY_TEST_PROBE_AGY_TRUNC_TOKENS"
       else
         total=0
         [ -f "$dir/$sid.bytes" ] && total=$(cat "$dir/$sid.bytes" | tr -d ' ')
@@ -5086,9 +5086,9 @@ func TestACPRequestedVersusServedContextLengthAndTokenCount(t *testing.T) {
 	newProbeServer := func(t *testing.T) (*Server, string) {
 		t.Helper()
 		dir := t.TempDir()
-		t.Setenv("PROBE_AGY_DIR", dir)
-		t.Setenv("PROBE_AGY_CAP", strconv.Itoa(agyPromptCapBytes))
-		t.Setenv("PROBE_AGY_TRUNC_TOKENS", strconv.Itoa(agyTruncatedTokens))
+		t.Setenv("AGY_TEST_PROBE_AGY_DIR", dir)
+		t.Setenv("AGY_TEST_PROBE_AGY_CAP", strconv.Itoa(agyPromptCapBytes))
+		t.Setenv("AGY_TEST_PROBE_AGY_TRUNC_TOKENS", strconv.Itoa(agyTruncatedTokens))
 		s := &Server{Agy: fakeAgy(t, probeAGYScript), WorkDir: t.TempDir()}
 		t.Cleanup(s.Close)
 		return s, dir

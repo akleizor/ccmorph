@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -18,12 +19,37 @@ import (
 	"github.com/akleizor/ccmorph/ctxwindow"
 	"github.com/akleizor/ccmorph/netroute"
 	"github.com/akleizor/ccmorph/ordjson"
+	"github.com/akleizor/ccmorph/profile"
 	"github.com/akleizor/ccmorph/shim"
 )
 
 const (
 	ccMaxTokens = 32000 // what Claude Code sends
 )
+
+var (
+	maxProbeBodyBytes   int64 = 1 << 20  // 1 MiB cap for probe POST replies
+	maxListingBodyBytes int64 = 16 << 20 // 16 MiB cap for /v1/models catalogues
+)
+
+func readBodyBounded(r io.Reader, limit int64) ([]byte, error) {
+	raw, err := io.ReadAll(io.LimitReader(r, limit+1))
+	if err != nil {
+		return nil, err
+	}
+	if int64(len(raw)) > limit {
+		return nil, fmt.Errorf("response body exceeded %d bytes", limit)
+	}
+	return raw, nil
+}
+
+func redactURLErr(err error) error {
+	var ue *url.Error
+	if errors.As(err, &ue) && ue.URL != "" {
+		ue.URL = profile.RedactURL(ue.URL)
+	}
+	return err
+}
 
 // probeTimeout bounds one probe. A package var because a route whose own turns
 // are slower than a dialect probe — every agy turn is an agent run — widens it
@@ -130,7 +156,7 @@ func do(c *http.Client, method, u string, body any, headers map[string]string, t
 	resp, err := c.Do(req)
 	if err != nil {
 		cancel()
-		return nil, err
+		return nil, redactURLErr(err)
 	}
 	resp.Body = &cancelBody{resp.Body, cancel}
 	return resp, nil
@@ -169,13 +195,13 @@ func postImpl(u string, body map[string]any, headers map[string]string) (int, st
 		return 0, err.Error()
 	}
 	defer resp.Body.Close()
-	raw, err := io.ReadAll(resp.Body)
 	if resp.StatusCode < 300 {
-		if err != nil {
+		if _, err := readBodyBounded(resp.Body, maxProbeBodyBytes); err != nil {
 			return 0, err.Error()
 		}
 		return 200, ""
 	}
+	raw, _ := io.ReadAll(io.LimitReader(resp.Body, maxProbeBodyBytes))
 	return resp.StatusCode, strings.ReplaceAll(ordjson.TruncRunes(refusalText(raw), 600), "\n", " ")
 }
 
@@ -211,8 +237,12 @@ func postJSON(u string, body map[string]any, headers map[string]string) map[stri
 	if resp.StatusCode >= 300 {
 		return nil
 	}
+	raw, err := readBodyBounded(resp.Body, maxProbeBodyBytes)
+	if err != nil {
+		return nil
+	}
 	var out map[string]any
-	if json.NewDecoder(resp.Body).Decode(&out) != nil {
+	if json.Unmarshal(raw, &out) != nil {
 		return nil
 	}
 	return out
@@ -266,8 +296,12 @@ func inventoryListing(base, key string, c *http.Client) ([]any, []string, error)
 	if resp.StatusCode >= 300 {
 		return nil, nil, refusingStatus{resp.StatusCode}
 	}
+	raw, err := readBodyBounded(resp.Body, maxListingBodyBytes)
+	if err != nil {
+		return nil, nil, err
+	}
 	var doc map[string]any
-	if err := json.NewDecoder(resp.Body).Decode(&doc); err != nil {
+	if err := json.Unmarshal(raw, &doc); err != nil {
 		return nil, nil, err
 	}
 	data, verdict := ctxwindow.ListingShape(doc)
@@ -407,7 +441,11 @@ func dialectAuto(base, key, model string) (string, string, int) {
 			err = fmt.Errorf("HTTP Error %d", resp.StatusCode)
 			status = resp.StatusCode
 		} else {
-			err = json.NewDecoder(resp.Body).Decode(&doc)
+			var raw []byte
+			raw, err = readBodyBounded(resp.Body, maxListingBodyBytes)
+			if err == nil {
+				err = json.Unmarshal(raw, &doc)
+			}
 		}
 	}
 	if err != nil {

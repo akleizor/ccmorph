@@ -11,6 +11,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/akleizor/ccmorph/profile"
 	"github.com/akleizor/ccmorph/util/proc"
 )
 
@@ -123,5 +124,102 @@ wait
 	}
 	if proc.Probe(childPID) != proc.Gone {
 		t.Fatalf("grandchild pid %d survived AgyOutput cancellation", childPID)
+	}
+}
+
+func TestAgyChildEnvAndServeEnvFilterCredentialsAndClaudeState(t *testing.T) {
+	parent := []string{
+		"PATH=/usr/bin:/bin",
+		"HOME=/tmp/home",
+		"TMPDIR=/tmp/t",
+		"LANG=en_US.UTF-8",
+		"LC_ALL=C.UTF-8",
+		"HTTPS_PROXY=http://127.0.0.1:8888",
+		"NO_PROXY=localhost",
+		"NODE_EXTRA_CA_CERTS=/tmp/ca.pem",
+		"XDG_CONFIG_HOME=/tmp/xdg",
+		"AGY_CUSTOM=1",
+		"ANTIGRAVITY_FLAG=yes",
+		"CCMORPH_STATE_DIR=/tmp/state",
+		"CCMORPH_LIB_DIR=/tmp/lib",
+		"CCMORPH_AGY_SYSTEM_PROMPT=append",
+		"CCMORPH_AGY_KEY=leaked-key",
+		"CCMORPH_OTHER=nope",
+		"CLAUDECODE=1",
+		"CLAUDE_CODE_SIMPLE=1",
+		"AGENT_DISPATCH_JOB=job-1",
+		"STRIPE_TOKEN=sk_live_nope",
+	}
+	for _, k := range profile.BackendEnv {
+		parent = append(parent, k+"=sensitive-"+k)
+	}
+
+	toMap := func(env []string) map[string]string {
+		m := make(map[string]string, len(env))
+		for _, e := range env {
+			k, v, ok := strings.Cut(e, "=")
+			if ok {
+				m[k] = v
+			}
+		}
+		return m
+	}
+
+	child := toMap(AgyChildEnv(parent))
+	for _, want := range []string{
+		"PATH", "HOME", "TMPDIR", "LANG", "LC_ALL",
+		"HTTPS_PROXY", "NO_PROXY", "NODE_EXTRA_CA_CERTS",
+		"XDG_CONFIG_HOME", "AGY_CUSTOM", "ANTIGRAVITY_FLAG",
+	} {
+		if child[want] == "" {
+			t.Errorf("AgyChildEnv dropped required key %s", want)
+		}
+	}
+	for _, banned := range append(
+		[]string{
+			"CCMORPH_STATE_DIR", "CCMORPH_LIB_DIR", "CCMORPH_AGY_SYSTEM_PROMPT",
+			"CCMORPH_AGY_KEY", "CCMORPH_OTHER",
+			"CLAUDECODE", "CLAUDE_CODE_SIMPLE", "AGENT_DISPATCH_JOB", "STRIPE_TOKEN",
+		},
+		profile.BackendEnv...,
+	) {
+		if _, exists := child[banned]; exists {
+			t.Errorf("AgyChildEnv leaked %s", banned)
+		}
+	}
+
+	serve := toMap(AgyServeEnv(parent, "fresh-bridge-key"))
+	if serve["CCMORPH_AGY_KEY"] != "fresh-bridge-key" {
+		t.Errorf("AgyServeEnv CCMORPH_AGY_KEY = %q, want fresh-bridge-key", serve["CCMORPH_AGY_KEY"])
+	}
+	for _, want := range []string{"CCMORPH_STATE_DIR", "CCMORPH_LIB_DIR", "CCMORPH_AGY_SYSTEM_PROMPT", "PATH", "HOME"} {
+		if serve[want] == "" {
+			t.Errorf("AgyServeEnv dropped %s", want)
+		}
+	}
+	for _, banned := range []string{"ANTHROPIC_API_KEY", "CLAUDE_CODE_OAUTH_TOKEN", "AWS_BEARER_TOKEN_BEDROCK", "CLAUDECODE", "CLAUDE_CODE_SIMPLE", "CCMORPH_OTHER", "AGENT_DISPATCH_JOB", "STRIPE_TOKEN"} {
+		if _, exists := serve[banned]; exists {
+			t.Errorf("AgyServeEnv leaked %s", banned)
+		}
+	}
+
+	// Prove AgyOutput passes the filtered environment to the real child process.
+	t.Setenv("ANTHROPIC_API_KEY", "sk-should-not-leak")
+	t.Setenv("CLAUDECODE", "1")
+	t.Setenv("CCMORPH_AGY_KEY", "bridge-key-should-not-leak")
+	dir := t.TempDir()
+	script := filepath.Join(dir, "print-env")
+	if err := os.WriteFile(script, []byte("#!/bin/sh\nenv\n"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	out, err := AgyOutput(context.Background(), script)
+	if err != nil {
+		t.Fatalf("AgyOutput: %v", err)
+	}
+	got := string(out)
+	for _, leaked := range []string{"sk-should-not-leak", "CLAUDECODE=", "bridge-key-should-not-leak"} {
+		if strings.Contains(got, leaked) {
+			t.Errorf("AgyOutput subprocess inherited %q", leaked)
+		}
 	}
 }

@@ -22,6 +22,7 @@ import (
 	"time"
 
 	"github.com/akleizor/ccmorph/profile"
+	"github.com/akleizor/ccmorph/util"
 	"github.com/akleizor/ccmorph/util/paths"
 	"github.com/akleizor/ccmorph/util/proc"
 )
@@ -773,6 +774,7 @@ func startACPClient(ctx context.Context, agy, workDir string) (*acpClient, error
 		"--include-default-customizations=false",
 	}
 	cmd := exec.Command(agy, args...)
+	cmd.Env = util.AgyChildEnv(os.Environ())
 	if workDir != "" {
 		cmd.Dir = workDir
 	}

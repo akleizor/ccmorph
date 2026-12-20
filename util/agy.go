@@ -4,7 +4,9 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"os"
 	"os/exec"
+	"slices"
 	"strings"
 	"syscall"
 	"time"
@@ -12,6 +14,60 @@ import (
 	"github.com/akleizor/ccmorph/profile"
 	"github.com/akleizor/ccmorph/util/proc"
 )
+
+// AgyChildEnv filters a parent environment down to the minimal set of OS,
+// locale, proxy, CA, and Antigravity variables that the third-party `agy`
+// binary needs, dropping caller credentials (profile.BackendEnv), nested Claude
+// session markers, CCMORPH_* variables, and unrelated secrets.
+func AgyChildEnv(env []string) []string {
+	return filterEnv(env, isAgyChildEnvKey)
+}
+
+// AgyServeEnv filters a parent environment for `ccmorph-core agy-serve`,
+// keeping AgyChildEnv plus the explicit ccmorph-core knobs agy-serve reads,
+// and appends CCMORPH_AGY_KEY.
+func AgyServeEnv(env []string, key string) []string {
+	out := filterEnv(env, func(k string) bool {
+		if isAgyChildEnvKey(k) {
+			return true
+		}
+		switch k {
+		case "CCMORPH_STATE_DIR", "CCMORPH_LIB_DIR", "CCMORPH_AGY_SYSTEM_PROMPT", "GOCOVERDIR":
+			return true
+		}
+		return false
+	})
+	return append(out, "CCMORPH_AGY_KEY="+key)
+}
+
+func filterEnv(env []string, keep func(string) bool) []string {
+	out := make([]string, 0, len(env))
+	for _, entry := range env {
+		k, _, ok := strings.Cut(entry, "=")
+		if ok && keep(k) {
+			out = append(out, entry)
+		}
+	}
+	return out
+}
+
+func isAgyChildEnvKey(k string) bool {
+	if slices.Contains(profile.SessionProxyEnv, k) {
+		return true
+	}
+	switch k {
+	case "PATH", "HOME", "USER", "LOGNAME", "SHELL",
+		"TMPDIR", "TEMP", "TMP",
+		"TERM", "COLORTERM", "TZ", "LANG", "LANGUAGE", "SYSTEMROOT",
+		"SSL_CERT_FILE", "SSL_CERT_DIR", "NODE_EXTRA_CA_CERTS",
+		"CURL_CA_BUNDLE", "REQUESTS_CA_BUNDLE":
+		return true
+	}
+	return strings.HasPrefix(k, "LC_") ||
+		strings.HasPrefix(k, "XDG_") ||
+		strings.HasPrefix(k, "AGY_") ||
+		strings.HasPrefix(k, "ANTIGRAVITY_")
+}
 
 // AgyModel is one row of the Antigravity CLI's `agy models`: the id a request
 // names and its display name.
@@ -27,6 +83,7 @@ func AgyOutput(ctx context.Context, agy string, args ...string) ([]byte, error) 
 		return nil, err
 	}
 	cmd := exec.Command(agy, args...)
+	cmd.Env = AgyChildEnv(os.Environ())
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
 	var stdout, stderr bytes.Buffer
 	cmd.Stdout = &stdout

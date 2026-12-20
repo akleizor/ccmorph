@@ -82,9 +82,9 @@ func TestResolveEffortDisabledPrecedenceAndContinuedStepDown(t *testing.T) {
 
 	dir := t.TempDir()
 	logPath := filepath.Join(dir, "acp.jsonl")
-	t.Setenv("STEP_LOG", logPath)
+	t.Setenv("AGY_TEST_STEP_LOG", logPath)
 	script := `while IFS= read -r line; do
-  printf '%s\n' "$line" >> "$STEP_LOG"
+  printf '%s\n' "$line" >> "$AGY_TEST_STEP_LOG"
   id=$(printf '%s\n' "$line" | sed -n 's/.*"id":\([0-9][0-9]*\).*/\1/p')
   case "$line" in
     *'"method":"initialize"'*)
@@ -159,9 +159,9 @@ func TestMaxTokensUnclosedTagTruncationMarksTurnUnrecordable(t *testing.T) {
 	// Streaming end-to-end: truncated unclosed tool tag must not commit the session.
 	dir := t.TempDir()
 	logPath := filepath.Join(dir, "trunc.jsonl")
-	t.Setenv("TRUNC_LOG", logPath)
+	t.Setenv("AGY_TEST_TRUNC_LOG", logPath)
 	script := `while IFS= read -r line; do
-  printf '%s\n' "$line" >> "$TRUNC_LOG"
+  printf '%s\n' "$line" >> "$AGY_TEST_TRUNC_LOG"
   id=$(printf '%s\n' "$line" | sed -n 's/.*"id":\([0-9][0-9]*\).*/\1/p')
   case "$line" in
     *'"method":"initialize"'*)

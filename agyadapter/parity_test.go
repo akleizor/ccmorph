@@ -83,16 +83,16 @@ func TestACPSiblingCancelDoesNotKillConcurrentTurn(t *testing.T) {
 	dir := t.TempDir()
 	startsPath := filepath.Join(dir, "starts")
 	logPath := filepath.Join(dir, "acp.jsonl")
-	t.Setenv("SIB_STARTS", startsPath)
-	t.Setenv("SIB_LOG", logPath)
+	t.Setenv("AGY_TEST_SIB_STARTS", startsPath)
+	t.Setenv("AGY_TEST_SIB_LOG", logPath)
 
 	// Fake agy supports concurrent turns: turn containing "SLOW_CANCEL" waits
 	// past acpCancelGrace (500ms) before replying (simulating a hung cancel),
 	// while "FAST_SIBLING" replies at 0.7s on the same multiplexed process.
-	script := `echo 1 >> "$SIB_STARTS"
+	script := `echo 1 >> "$AGY_TEST_SIB_STARTS"
 sess_n=0
 while IFS= read -r line; do
-  printf '%s\n' "$line" >> "$SIB_LOG"
+  printf '%s\n' "$line" >> "$AGY_TEST_SIB_LOG"
   id=$(printf '%s\n' "$line" | sed -n 's/.*"id":\([0-9][0-9]*\).*/\1/p')
   case "$line" in
     *'"method":"initialize"'*)
@@ -490,11 +490,11 @@ func TestThinkingGatingByRequestAndDisplay(t *testing.T) {
 func TestACPEffortAdvertisementAndGracefulFallback(t *testing.T) {
 	dir := t.TempDir()
 	logPath := filepath.Join(dir, "acp.jsonl")
-	t.Setenv("EFF_LOG", logPath)
+	t.Setenv("AGY_TEST_EFF_LOG", logPath)
 
 	script := `sess_n=0
 while IFS= read -r line; do
-  printf '%s\n' "$line" >> "$EFF_LOG"
+  printf '%s\n' "$line" >> "$AGY_TEST_EFF_LOG"
   id=$(printf '%s\n' "$line" | sed -n 's/.*"id":\([0-9][0-9]*\).*/\1/p')
   case "$line" in
     *'"method":"initialize"'*)

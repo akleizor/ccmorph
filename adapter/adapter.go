@@ -860,7 +860,7 @@ func Main(argv []string) int {
 	stop := func() {}
 	if required != "" || a.auto {
 		stop = abortAfter(selectTimeout, fmt.Sprintf("classifying %s on %s exceeded %ds",
-			shim.PyRepr(required), upstream, int(selectTimeout.Seconds())))
+			shim.PyRepr(required), profile.RedactURL(upstream), int(selectTimeout.Seconds())))
 	}
 	classifyFallback = nil // a stale fallback from an earlier pass never reaches this print
 	rows, err := classifyFn(upstream, key, cacheFile, required, a.auto)

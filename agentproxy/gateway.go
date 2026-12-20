@@ -149,11 +149,13 @@ func (g *Gateway) Close() error {
 func (g *Gateway) serveHTTP(w http.ResponseWriter, r *http.Request) {
 	// The server mounts serveHTTP directly, not on an http.ServeMux, so the
 	// request path arrives raw: "//" and ".." segments are exactly as the
-	// client typed them. Canonicalize (and re-encode) before anything reads
-	// the path, so profile parsing, the allowlist, isInference and the
-	// upstream join all see one cleaned spelling. A traversal that cleans
-	// out of /p/<profile>/ then simply fails parseGatewayPath and is 404, and
-	// an unclean inference path is enforced on like the canonical one.
+	// client typed them. Canonicalize before anything reads the path, so
+	// profile parsing, the allowlist, route enforcement, isInference and the
+	// upstream join all see one cleaned spelling. A traversal that cleans out
+	// of /p/<profile>/ then simply fails parseGatewayPath and is 404, and an
+	// unclean inference path is enforced on like the canonical one.
+	origRawPath := r.URL.RawPath
+	cleanedPath := false
 	if cleaned := path.Clean(r.URL.Path); cleaned != r.URL.Path {
 		// path.Clean also drops the trailing slash that http.ServeMux keeps
 		// for a route path. Restore one the request already carried, so a
@@ -166,6 +168,7 @@ func (g *Gateway) serveHTTP(w http.ResponseWriter, r *http.Request) {
 		if cleaned != r.URL.Path {
 			r.URL.Path = cleaned
 			r.URL.RawPath = ""
+			cleanedPath = true
 		}
 	}
 	if r.URL.Path == "/healthz" {
@@ -197,6 +200,20 @@ func (g *Gateway) serveHTTP(w http.ResponseWriter, r *http.Request) {
 		writeGatewayError(w, http.StatusForbidden, "permission_error", fmt.Sprintf("profile %q is not exposed by this gateway", prof))
 		return
 	}
+	routeStatus, inference := gatewayRoute(r.Method, restPath)
+	if routeStatus != 0 {
+		if routeStatus == http.StatusMethodNotAllowed {
+			writeGatewayError(w, http.StatusMethodNotAllowed, "invalid_request_error", "method not allowed")
+		} else {
+			writeGatewayError(w, http.StatusNotFound, "not_found_error", "unsupported gateway path")
+		}
+		return
+	}
+	restRawPath, sepOK := gatewayRawRestPath(origRawPath, prof, restPath, cleanedPath)
+	if !sepOK {
+		writeGatewayError(w, http.StatusBadRequest, "invalid_request_error", "encoded path separators are not allowed")
+		return
+	}
 
 	var (
 		wire        []byte
@@ -206,7 +223,6 @@ func (g *Gateway) serveHTTP(w http.ResponseWriter, r *http.Request) {
 		askedModel  string
 		trackBudget bool
 	)
-	inference := isInference(restPath)
 	if inference && g.budget != nil {
 		limit, spent, exceeded, err := g.budget.Check(prof)
 		if err != nil {
@@ -256,6 +272,9 @@ func (g *Gateway) serveHTTP(w http.ResponseWriter, r *http.Request) {
 		writeGatewayError(w, http.StatusBadGateway, "api_error", fmt.Sprintf("profile %q unavailable: %v", prof, err))
 		return
 	}
+	if target.Release != nil {
+		defer target.Release()
+	}
 
 	outBody := wire
 	if obj != nil {
@@ -271,7 +290,7 @@ func (g *Gateway) serveHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	outURL := join(target.Base, &url.URL{Path: restPath, RawQuery: r.URL.RawQuery})
+	outURL := join(target.Base, &url.URL{Path: restPath, RawPath: restRawPath, RawQuery: r.URL.RawQuery})
 	d := &gatewayDecision{
 		url:         outURL,
 		target:      target,
@@ -280,6 +299,48 @@ func (g *Gateway) serveHTTP(w http.ResponseWriter, r *http.Request) {
 		trackBudget: trackBudget,
 	}
 	g.rp.ServeHTTP(w, r.WithContext(context.WithValue(r.Context(), gatewayCtxKey{}, d)))
+}
+
+// gatewayRoute restricts forwarding to the Anthropic Messages and Models API
+// surface so arbitrary upstream paths (such as /v1/chat/completions or /v1/responses)
+// cannot bypass BudgetGate and model-tier rewrites with the profile's credential.
+func gatewayRoute(method, restPath string) (status int, inference bool) {
+	if isInference(restPath) {
+		return 0, true
+	}
+	if restPath == "/v1/models" || strings.HasPrefix(restPath, "/v1/models/") {
+		if method == http.MethodGet || method == http.MethodHead {
+			return 0, false
+		}
+		return http.StatusMethodNotAllowed, false
+	}
+	return http.StatusNotFound, false
+}
+
+// gatewayRawRestPath rejects percent-encoded path separators (%2f, %5c) on
+// route segments where they would turn into path separators or disguise routing,
+// while preserving RawPath escaping on /v1/models/<id> lookups (e.g. openai%2Fmodel).
+func gatewayRawRestPath(origRawPath, prof, restPath string, cleanedPath bool) (string, bool) {
+	if origRawPath == "" {
+		return "", true
+	}
+	lower := strings.ToLower(origRawPath)
+	hasEncodedSep := strings.Contains(lower, "%2f") || strings.Contains(lower, "%5c")
+	if !hasEncodedSep {
+		return "", true
+	}
+	if cleanedPath || !strings.HasPrefix(restPath, "/v1/models/") {
+		return "", false
+	}
+	rawPrefix := "/p/" + prof + "/v1/models/"
+	if !strings.HasPrefix(origRawPath, rawPrefix) {
+		return "", false
+	}
+	rawID := origRawPath[len(rawPrefix):]
+	if strings.Contains(strings.ToLower(rawID), "%5c") {
+		return "", false
+	}
+	return "/v1/models/" + rawID, true
 }
 
 func parseGatewayPath(path string) (prof, rest string, ok bool) {

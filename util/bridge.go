@@ -374,8 +374,10 @@ func startAgyBridge(d BridgeDriver, l bridgeLaunch) int {
 	args = append(args, "--bridge-state", statePath)
 	cmd := exec.Command(core, args...)
 	// The key arrives in the environment, never argv: the process table shows
-	// argv to every local user while the bridge runs.
-	cmd.Env = append(os.Environ(), "CCMORPH_AGY_KEY="+key)
+	// argv to every local user while the bridge runs. Filter the inherited env
+	// so agy-serve and the agy children it spawns never receive caller secrets
+	// or nested Claude session variables.
+	cmd.Env = AgyServeEnv(os.Environ(), key)
 	return serveBridge(profile, cmd, port, key, tmp, logPath, 90*time.Second,
 		func() bool { return listening(strconv.Itoa(port)) },
 		func(pid int) { bridgeStop(pid, tmp, "") }, out, errw)
