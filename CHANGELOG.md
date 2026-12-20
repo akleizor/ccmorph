@@ -7,6 +7,16 @@
 
 ## Unreleased
 
+## v0.6.44 — 2026-12-20
+
+### Added
+
+- `router`: add deterministic benchmark-floor routing via optional `benchmarks_file` and `rulers` configuration (`ccmorph router set --benchmarks-file`, `--ruler`, and `dispatch --lang`), mapping each task domain to one authoritative benchmark metric with per-effort variant lookup, automatic Chinese writing detection, economic profile priority, and unified estimated/measured `$/request` ordering (#1620).
+
+### Changed
+
+- `router`: remove decider-driven quality scoring and 7-day decaying reliability penalties; scope hard model failures (`error`, `empty`, `timeout`) to temporary `(profile, model)` cooldown masks (#1620).
+
 ## v0.6.43 — 2026-12-20
 
 ### Added
