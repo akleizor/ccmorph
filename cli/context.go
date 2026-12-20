@@ -205,6 +205,17 @@ func (l *launcher) contextEnv(name string, penv []string, explicit, defaultModel
 	}
 	envACW, _ := envGet(penv, "CLAUDE_CODE_AUTO_COMPACT_WINDOW")
 	userACW := util.EffectiveACW(envACW, saved, "")
+	// The conf pin reaches Claude Code as the budget ccmorph computed from it:
+	// parse and clamp once, so the launched value is the same number the hazard
+	// math uses. A pin the engine cannot parse is left as written and falls
+	// through there as it does in the engine.
+	if canon := util.EffectiveACW(envACW, "", ""); canon != "" && canon != envACW {
+		for i, e := range penv {
+			if strings.HasPrefix(e, "CLAUDE_CODE_AUTO_COMPACT_WINDOW=") {
+				penv[i] = "CLAUDE_CODE_AUTO_COMPACT_WINDOW=" + canon
+			}
+		}
+	}
 	pacw := userACW
 	if pacw == "" {
 		pacw = derived

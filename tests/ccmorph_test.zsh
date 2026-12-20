@@ -12974,7 +12974,8 @@ run_test() {
 
 test_a_conf_env_budget_pin_reaches_the_launch() {
   # The engine arithmetic is unit-tested in Go; this pins the one hop it cannot see:
-  # a conf env.CLAUDE_CODE_AUTO_COMPACT_WINDOW reaching the launched budget.
+  # a conf env.CLAUDE_CODE_AUTO_COMPACT_WINDOW reaching the launched budget, and the
+  # sibling it keeps safe once the pin governs the trigger.
   local test_home
   test_home=$(mktemp -d)
   setup_home "$test_home"
@@ -12996,8 +12997,14 @@ test_a_conf_env_budget_pin_reaches_the_launch() {
     _ccm_launch -a gw prompt >/dev/null 2>&1 || { rm -rf "$test_home"; return 1; }
   local actual="$(<"$CCMORPH_TEST_LOG")"
 
-  assert_not_contains "$actual" 'mid limit' \
-    'an engine-valid exponent pin must govern, leaving the sibling safe' || rc=1
+  assert_contains "$actual" 'AUTO_COMPACT=100000' \
+    'an engine-valid exponent pin must reach the launch as the budget it computes' || rc=1
+  assert_contains "$actual" 'ADVISE=<unset>' \
+    'the pin governs the trigger, so no lower-limit advisory names the sibling' || rc=1
+  local offered
+  offered=$(_ccm_offered_models "$actual")
+  assert_contains "$offered" 'big,mid' \
+    'the generated settings still list the sibling beside the pinned model' || rc=1
   rm -rf "$test_home"
   return $rc
 }
