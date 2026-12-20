@@ -425,7 +425,8 @@ func credentialSpace(s string) bool {
 
 // askCredential reads one credential at prompt, cleaning paste artifacts and
 // refusing what cannot be cleaned at the prompt itself — never after later
-// questions. An empty answer or EOF cancels the whole add.
+// questions. An empty answer is named and asked for again, the way a
+// 401-refused key is; EOF (a nonzero exit) cancels the whole add.
 func (l *launcher) askCredential(prompt, what string) (string, bool) {
 	for {
 		v, rc := uiInput(prompt, true)
@@ -433,8 +434,8 @@ func (l *launcher) askCredential(prompt, what string) (string, bool) {
 			return "", false
 		}
 		if v = cleanCredential(v); v == "" {
-			l.err("empty " + what)
-			return "", false
+			l.err("empty " + what + " — paste it again")
+			continue
 		}
 		if credentialSpace(v) {
 			l.err(what + " contains whitespace — copy it again as one piece")

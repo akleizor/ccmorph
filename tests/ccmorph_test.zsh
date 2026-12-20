@@ -10596,6 +10596,89 @@ PYKEY
   return $rc
 }
 
+test_add_empty_credential_reasks_at_the_prompt_issue_1030() {
+  # A stray Enter at the hidden prompt names the missing credential and asks
+  # again, the way a key the endpoint rejects with 401 is asked for again. A
+  # blank answer is just as correctable; EOF after one still ends the add.
+  local test_home rc=0 out st
+  test_home=$(mktemp -d)
+  setup_home "$test_home"
+  export _CCMORPH_PROFILE_DIRS="$HOME/.config/ccmorph/profiles"
+  source "$CCMORPH_SOURCE"
+  write_curl_mock 'print -- "{\"object\":\"list\",\"data\":[]}"; print -- "__CCMORPH_STATUS__200"'
+  # A blank line and a whitespace-only line are named and re-asked; the key
+  # typed after them is the one that saves.
+  out=$(print -l apikey custom http://gw.invalid '' '   ' sk-good-1030 | ccmorph add emp 2>&1) \
+    || { print -u2 -- 'a stray Enter must not lose the wizard: '"$out"; rc=1; }
+  [[ $(print -r -- "$out" | grep -c 'empty api key') -eq 2 ]] \
+    || { print -u2 -- 'both blank answers must be named and re-asked: '"$out"; rc=1; }
+  assert_contains "$out" 'paste it again' \
+    'the re-ask must name the fix, the way a 401 re-ask does' || rc=1
+  assert_contains "$out" 'Added emp' 'the re-entered key must complete the add' || rc=1
+  [[ "$(<"$HOME/.config/ccmorph/emp.conf")" == *'api_key=sk-good-1030'* ]] \
+    || { print -u2 -- 'the saved key must be the one typed after the blanks'; rc=1; }
+  local saved_key
+  saved_key=$(sed -n 's/^api_key=//p' "$HOME/.config/ccmorph/emp.conf")
+  [[ -n "$saved_key" ]] || { print -u2 -- 'the saved key must be readable for the echo check'; rc=1; }
+  assert_not_contains "$out" "$saved_key" 'the hidden API key must never be echoed' || rc=1
+  # The token prompt shares the answer rule: a stray Enter re-asks there too.
+  out=$(print -l token '' sk-ant-oat01-wrong-not-real-not-real | ccmorph add emptok 2>&1) \
+    || { print -u2 -- 'a stray Enter at the token prompt must not lose the wizard: '"$out"; rc=1; }
+  assert_contains "$out" 'empty token — paste it again' \
+    'the blank token must be named and re-asked' || rc=1
+  assert_contains "$out" 'Added emptok' 'the re-entered token must complete the add' || rc=1
+  local saved_token
+  saved_token=$(sed -n 's/^token=//p' "$HOME/.config/ccmorph/emptok.conf")
+  [[ -n "$saved_token" ]] || { print -u2 -- 'the saved token must be readable for the echo check'; rc=1; }
+  assert_not_contains "$out" "$saved_token" 'the hidden token must never be echoed' || rc=1
+  # A paste of only quotes cleans to nothing, and so does one of spaces inside
+  # quotes: both re-ask as empty and the key after them saves.
+  out=$(print -l apikey custom http://gw.invalid '""' '  ""  ' "''" sk-quoted-not-real \
+    | ccmorph add quoted 2>&1) \
+    || { print -u2 -- 'a quoted-empty paste must not lose the wizard: '"$out"; rc=1; }
+  [[ $(print -r -- "$out" | grep -c 'empty api key') -eq 3 ]] \
+    || { print -u2 -- 'every quoted-empty answer must be named and re-asked: '"$out"; rc=1; }
+  assert_contains "$out" 'Added quoted' 'the key after the quoted blanks must save' || rc=1
+  [[ "$(<"$HOME/.config/ccmorph/quoted.conf")" == *'api_key=sk-quoted-not-real'* ]] \
+    || { print -u2 -- 'the quoted-empty blanks must not be saved as a key'; rc=1; }
+  # A whitespace-only token re-asks too, and a shaped one after it saves.
+  # Quoted-blank token pastes (single or double quotes) also re-ask as empty.
+  out=$(print -l token "''" '""' sk-ant-oat01-0000000000000000000000 | ccmorph add qtok 2>&1) \
+    || { print -u2 -- 'a quoted-empty token must not lose the wizard: '"$out"; rc=1; }
+  [[ $(print -r -- "$out" | grep -c 'empty token') -eq 2 ]] \
+    || { print -u2 -- 'both quoted-empty token answers must be named and re-asked: '"$out"; rc=1; }
+  assert_contains "$out" 'empty token — paste it again' \
+    'the quoted-blank token must be named and re-asked' || rc=1
+  assert_contains "$out" 'Added qtok' 'the token after the quoted blanks must save' || rc=1
+  out=$(print -l token '   ' sk-ant-oat01-0000000000000000000000 | ccmorph add wtok 2>&1) \
+    || { print -u2 -- 'a whitespace-only token must not lose the wizard: '"$out"; rc=1; }
+  assert_contains "$out" 'empty token — paste it again' \
+    'the whitespace-only token must be named and re-asked' || rc=1
+  assert_contains "$out" 'Added wtok' 'the shaped token after it must save' || rc=1
+  # EOF after a blank answer still ends the add saving nothing, keeping the
+  # base behaviour; the slice-3/4 EOF sentence is not introduced here.
+  out=$(print -l apikey custom http://gw.invalid '' | ccmorph add eofblank 2>&1)
+  st=$?
+  (( st != 0 )) || { print -u2 -- 'EOF after a blank key answer must end the add'; rc=1; }
+  assert_contains "$out" 'empty api key — paste it again' \
+    'the blank answer before EOF must still have been named and re-asked' || rc=1
+  assert_not_contains "$out" 'input ended' \
+    'the EOF sentence belongs to slice 3/4 and must not appear here' || rc=1
+  [[ ! -e "$HOME/.config/ccmorph/eofblank.conf" ]] \
+    || { print -u2 -- 'EOF after a blank key answer must save nothing'; rc=1; }
+  out=$(print -l token '' | ccmorph add eoftok 2>&1)
+  st=$?
+  (( st != 0 )) || { print -u2 -- 'EOF after a blank token answer must end the add'; rc=1; }
+  assert_contains "$out" 'empty token — paste it again' \
+    'the blank token answer before EOF must still have been named and re-asked' || rc=1
+  assert_not_contains "$out" 'input ended' \
+    'the EOF sentence belongs to slice 3/4 and must not appear here' || rc=1
+  [[ ! -e "$HOME/.config/ccmorph/eoftok.conf" ]] \
+    || { print -u2 -- 'EOF after a blank token answer must save nothing'; rc=1; }
+  rm -rf "$test_home"
+  return $rc
+}
+
 test_add_cleans_a_pasted_credential_issue_254() {
   # A credential pasted from a password manager or a chat arrives wrapped in
   # quotes or trailing whitespace; the terminal adds nothing a typed secret has.
@@ -13250,6 +13333,7 @@ run_test test_add_gateway_profile_offers_probe
 run_test test_add_native_profile_stays_quiet_about_probe
 run_test test_add_apikey_profile_approves_its_key
 run_test test_add_cleans_a_pasted_credential_issue_254
+run_test test_add_empty_credential_reasks_at_the_prompt_issue_1030
 run_test test_add_reports_a_rejected_key_in_the_same_step_issue_254
 run_test test_add_flags_a_malformed_token_and_checks_a_shaped_one_issue_254
 run_test test_add_wrong_menu_answer_reasks_instead_of_exiting_issue_727
