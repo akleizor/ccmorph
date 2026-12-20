@@ -92,3 +92,7 @@ runs:
           UV_PROJECT_ENVIRONMENT="$VENV_PATH" uv sync --locked $SYNC_ARGS
         fi
         echo "$(cd "$VENV_PATH" && pwd -P)/bin" >> "$GITHUB_PATH"
+        (
+          find "$root/.runs" -mindepth 1 -maxdepth 1 -mmin +60 -exec rm -rf {} + 2>/dev/null || true
+          find "$root" -mindepth 1 -maxdepth 1 ! -name '.runs' ! -name "$key" -mtime +14 -exec rm -rf {} + 2>/dev/null || true
+        ) >/dev/null 2>&1 &

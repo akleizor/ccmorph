@@ -21,6 +21,30 @@ def job_timeouts(text):
     return jobs
 
 
+def job_blocks(text):
+    """{job: block text}; jobs are the two-space keys under `jobs:`."""
+    blocks, job, lines = {}, None, []
+    for line in text.split("jobs:\n", 1)[1].splitlines():
+        if m := re.match(r"  ([\w-]+):\s*$", line):
+            if job:
+                blocks[job] = "\n".join(lines)
+            job, lines = m.group(1), []
+        elif job:
+            lines.append(line)
+    if job:
+        blocks[job] = "\n".join(lines)
+    return blocks
+
+
+def test_every_job_reads_the_dedupe_skip_from_plan():
+    jobs = job_blocks(CI.read_text())
+    assert {"plan", "ci-gate", "build-core-linux"} <= jobs.keys()
+    missing = [j for j, block in jobs.items()
+               if j not in ("plan", "ci-gate") and "needs.plan.outputs.skip" not in block]
+    assert not missing, (f"{missing} run without reading `needs.plan.outputs.skip`: a green-tree "
+                        "dedupe cannot skip them and CI burns runners on an unchanged tree")
+
+
 def test_every_job_ends_inside_merge_gates_30_minutes():
     jobs = job_timeouts(CI.read_text())
     assert {"test", "python-floor", "install-check"} <= jobs.keys()
