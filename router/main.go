@@ -41,6 +41,7 @@ the deadline. With --dry-run it prints the pick it would make: no worker
 runs, no route is reserved, and report counts nothing for the preview.
 
   --kind K      writing, search, x, mechanical, code, design, image_gen or vision; with --tier it skips classification
+  --lang L      use zh for Chinese writing benchmarks
   --tier T      small, mid or top; the effort follows the tier
   --profile P   route only on profile P, never another
   --model M     route only on served model M, never another
@@ -49,7 +50,7 @@ runs, no route is reserved, and report counts nothing for the preview.
                 when --profile and --model are both named
   --no-decider  never ask the decider or classifier: kind and tier default to
                 code/mid unless given, unlabeled models take their structural
-                family prefix with a neutral prior, and the
+                family prefix with a neutral prior. With or without this flag, the
                 finished answer is not scored (the caller judges it)
   --refresh     read quota live now instead of the stored snapshot, which is
                 served up to 5 minutes old; a named --profile and --model too
@@ -334,6 +335,9 @@ func formatOptionMetrics(o Option) string {
 		lamStr = fmt.Sprintf("λ %.2f (unread)", o.Lambda)
 	}
 	line := lamStr
+	if o.BenchmarkMetric != "" {
+		return line + " · " + o.Reason
+	}
 	if o.ExpectedCost > 0 {
 		line += fmt.Sprintf(" · $%.3f + %.1f min · r %.2f × q %.2f · $%.3f/pass",
 			o.CashCost, o.WaitMin, o.Reliability, o.Quality, o.ExpectedCost)
@@ -361,12 +365,26 @@ func formatOptionLine(o Option) string {
 func statusDecision(w io.Writer, c Config, ps []Profile, now float64) {
 	task := Task{Kind: "writing", Tier: "mid"}
 	stats := loadBanditStats(readBanditRows(ledgerPath()))
-	pin := taskPin(c, task, Request{})
+	// Prefer the usual writing/mid preview, then any task with a floor.
+	index := loadBenchmarks(c.BenchmarksFile)
+	pin := index.taskPin(c, task, Request{})
+	if index != nil && pin.floor == nil {
+	preview:
+		for _, tier := range []string{"mid", "small", "top"} {
+			for _, kind := range Kinds {
+				candidate := Task{Kind: kind, Tier: tier}
+				if p := index.taskPin(c, candidate, Request{}); p.floor != nil {
+					task, pin = candidate, p
+					break preview
+				}
+			}
+		}
+	}
 	labels := labeler(c, ps, nil, time.Time{}, true)
 	opts, _, err := Options(task, ps, labels, c.Kinds, now, pin)
 	pick := "none — no matching profile"
 	if err == nil {
-		scoreOptions(c, opts, task, stats)
+		pin.score(c, opts, task, stats)
 		if shortlist := Choose(opts, c.Order); len(shortlist) > 0 {
 			pick = formatOptionLine(shortlist[0])
 		}
@@ -374,6 +392,10 @@ func statusDecision(w io.Writer, c Config, ps []Profile, now float64) {
 	word := "first pick now"
 	if !c.Enabled {
 		word = "first pick if enabled"
+	}
+	if pin.floor != nil {
+		fmt.Fprintf(w, "  %s\n  picks in order: configured model order → quota pace and class → lowest cost → highest score.\n  %s (%s/%s, no decider): %s\n", pin.floor.description(), word, task.Kind, task.Tier, pick)
+		return
 	}
 	fmt.Fprintf(w, "  picks in order: configured model order → lowest expected $/pass = (λ·price·tokens + time_value·(T+cold)) / (r·q); ties within max($0.01, 5%%) go to largest runway R, then family rank, then warm cache.\n  %s (writing/mid, no decider): %s\n", word, pick)
 }
@@ -386,8 +408,8 @@ func statusLegend(w io.Writer, notPacedRow, awaitingRow bool) {
 	fmt.Fprintln(w, "  monthly cap) or api (a key billed per call). Runway R is (1-used)/(1-elapsed)")
 	fmt.Fprintln(w, "  for the tightest active window: R >= 1 means behind pace (λ = 0, free to")
 	fmt.Fprintln(w, "  burn); R < 1 means ahead of pace (λ = clamp(1-R, 0, 1) share of list price).")
-	fmt.Fprintln(w, "  Costs within max($0.01, 5%) tie and pick the largest runway R first,")
-	fmt.Fprintln(w, "  spreading work across expiring subscriptions ahead of free gateways. Actual")
+	fmt.Fprintln(w, "  Without a benchmark floor, costs within max($0.01, 5%) tie and pick")
+	fmt.Fprintln(w, "  the largest runway R first, ahead of free gateways. Actual")
 	fmt.Fprintln(w, "  picks also depend on the task and session.")
 	fmt.Fprintln(w, "  A trailing reserved, disabled or unavailable means the router skips it:")
 	fmt.Fprintln(w, "  reserved keeps it for you alone, disabled is off, unavailable is in a")
@@ -406,7 +428,7 @@ func task(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 	asJSON, explain, dryRun, cwd := false, false, false, ""
 	// The flags that take a value. Nothing, or another flag, in the value's
 	// place is refused: --profile --dry-run would otherwise run for real (#784).
-	values := map[string]*string{"--effort": &r.Effort, "--kind": &r.Kind, "--tier": &r.Tier,
+	values := map[string]*string{"--effort": &r.Effort, "--kind": &r.Kind, "--lang": &r.Lang, "--tier": &r.Tier,
 		"--profile": &r.Profile, "--model": &r.Model, "--family": &r.Family, "--cwd": &cwd, "--id": &r.ID}
 	for i := 0; i < len(args); i++ {
 		a := args[i]
@@ -542,8 +564,7 @@ func show(w io.Writer, d Decision, explain bool) {
 }
 
 // accept records whether a run's result held once its effect is known: a
-// merged PR, a passing test run. That is the strongest evidence a route has,
-// above the decider's read of the answer.
+// merged PR, a passing test run. This is an audit record, not a ranking signal.
 func accept(args []string, stdout, stderr io.Writer) int {
 	by := ""
 	var words []string

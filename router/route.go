@@ -24,6 +24,7 @@ var Tiers = []string{"small", "mid", "top"}
 var Efforts = map[string]string{"small": "low", "mid": "medium", "top": "high"}
 
 type Task struct {
+	Lang   string `json:"lang,omitempty"`
 	Kind   string `json:"kind"`
 	Tier   string `json:"tier"`
 	Source string `json:"source"`
@@ -97,8 +98,14 @@ type Option struct {
 	// profile, or a model its profile does not run as one of Claude Code's
 	// aliases. Its first request writes the whole prefix to a cache that
 	// account and model have never seen.
-	Cold bool `json:"cold,omitempty"`
-	// Unified scoring fields populated by scoreOptions before Choose.
+	Cold            bool    `json:"cold,omitempty"`
+	BenchmarkMetric string  `json:"benchmark_metric,omitempty"`
+	BenchmarkScore  float64 `json:"benchmark_score,omitempty"`
+	RulerModel      string  `json:"ruler_model,omitempty"`
+	RulerFloor      float64 `json:"ruler_floor,omitempty"`
+	Reason          string  `json:"reason,omitempty"`
+	orderCost       float64
+	// Legacy scoring fields populated by scoreOptions before Choose.
 	CashCost     float64 `json:"cash_cost,omitempty"`
 	WaitMin      float64 `json:"wait_min,omitempty"`
 	Reliability  float64 `json:"reliability,omitempty"`
@@ -121,6 +128,7 @@ func (o Option) RouterProfile() string {
 // Pin is what the caller or config fixed: a profile, a model, an allowed set
 // for the tier (Only, nil when unset) and a preferred order.
 type Pin struct {
+	floor                  *benchmarkFloor
 	Profile, Model, Effort string
 	Only                   []string
 	Order                  []string
@@ -310,8 +318,8 @@ func betterVariant(m, prev, wantEffort string) bool {
 	return m > prev
 }
 
-// Options is one newest/best-effort served model per model line on each
-// eligible profile, with the reason every other model was dropped.
+// Options returns every eligible release under a floor, otherwise the newest
+// best-effort model per line, with reasons for exclusions.
 func Options(t Task, profiles []Profile, labels func(profile, model string) (Label, bool),
 	kinds map[string][]string, now float64, pin Pin) ([]Option, []string, error) {
 	if !slices.Contains(Kinds, t.Kind) || Efforts[t.Tier] == "" {
@@ -349,10 +357,14 @@ func Options(t Task, profiles []Profile, labels func(profile, model string) (Lab
 			if pin.Model != "" && m != pin.Model || pin.Only != nil && !slices.Contains(pin.Only, m) {
 				continue
 			}
+			if unavailableUntil(p.Name+"/"+m) > now {
+				dropped = append(dropped, p.Name+"/"+m+": cooling down")
+				continue
+			}
 			l, ok := labels(p.Name, m)
 			reason := ""
 			switch {
-			case !ok || l.Family == "" || (l.Tier != "" && Efforts[l.Tier] == ""):
+			case pin.floor == nil && (!ok || l.Family == "" || (l.Tier != "" && Efforts[l.Tier] == "")):
 				reason = "no family label"
 			case (t.Kind == "search" || t.Kind == "x") && !slices.Contains(order, l.Family):
 				reason = "no " + t.Kind + " capability in config"
@@ -360,7 +372,7 @@ func Options(t Task, profiles []Profile, labels func(profile, model string) (Lab
 				reason = "cannot generate images"
 			case t.Kind != "image_gen" && l.ImageGen:
 				reason = "image generation model only"
-			case t.Kind == "vision" && !visionCapable(l):
+			case t.Kind == "vision" && pin.floor == nil && !visionCapable(l):
 				reason = "cannot read images"
 			case poolSpent(p, m, now):
 				reason = "its quota pool is used up"
@@ -370,6 +382,12 @@ func Options(t Task, profiles []Profile, labels func(profile, model string) (Lab
 				continue
 			}
 			// One model per line, the newest/matching effort (or earliest in pin.Order).
+			// Under a floor every release competes on its own score and cost.
+			if pin.floor != nil {
+				lines = append(lines, m)
+				newest[m] = pick{m, l.Family}
+				continue
+			}
 			key := lineOf(m)
 			prev, seen := newest[key]
 			// The user's order outranks a newer version of the same line:
@@ -406,11 +424,18 @@ func Options(t Task, profiles []Profile, labels func(profile, model string) (Lab
 				pool = p.Name
 			}
 			runway, lambda, winName, unknown := quotaPrice(p, now, m)
-			out = append(out, Option{
+			o := Option{
 				Profile: p.ConfName(), Pool: pool, Model: m, Effort: wantEffort, Class: p.Class,
 				Family: f, Tier: t.Tier, Ceiling: l.Tier, Runway: runway, RunwayWindow: winName,
 				Lambda: lambda, Rank: rank, QuotaUnknown: unknown, Price: price,
-			})
+			}
+			if pin.floor != nil {
+				if reason := pin.floor.qualify(&o); reason != "" {
+					dropped = append(dropped, p.Name+"/"+m+": "+reason)
+					continue
+				}
+			}
+			out = append(out, o)
 		}
 	}
 	return out, dropped, nil
@@ -469,7 +494,19 @@ func quotaResetUntil(p Profile, m string, now float64) float64 {
 	return now + windowLength["5h"]
 }
 
-// Choose ranks options with one transitive comparator:
+func ceilingFit(o Option) int {
+	ti := slices.Index(Tiers, o.Tier)
+	ci := slices.Index(Tiers, o.Ceiling)
+	if ti < 0 || ci < 0 {
+		return len(Tiers)
+	}
+	if ci >= ti {
+		return ci - ti
+	}
+	return len(Tiers) + (ti - ci)
+}
+
+// Choose applies benchmark economics when a ruler is active. Otherwise:
 //  1. Explicit user model order (router.json "order").
 //  2. Expected cost per passed task, with options within tieBand(minCost)
 //     (max($0.01, 5% of bucket minimum)) forming a winning tie band.
@@ -488,6 +525,10 @@ func Choose(opts []Option, order []string) []Option {
 			return i
 		}
 		return len(order)
+	}
+	if out[0].BenchmarkMetric != "" {
+		chooseBenchmark(out, pos)
+		return out
 	}
 	anyScored := false
 	for _, o := range out {
@@ -535,17 +576,6 @@ func Choose(opts []Option, order []string) []Option {
 	// ceilingFit prefers the smallest sufficient capability ceiling on a tie
 	// (e.g. sonnet over opus for a mid task on the same behind-pace plan) so
 	// alphabetical name order never hands mid/small work to an oversized model.
-	ceilingFit := func(o Option) int {
-		ti := slices.Index(Tiers, o.Tier)
-		ci := slices.Index(Tiers, o.Ceiling)
-		if ti < 0 || ci < 0 {
-			return len(Tiers)
-		}
-		if ci >= ti {
-			return ci - ti
-		}
-		return len(Tiers) + (ti - ci)
-	}
 	tieCompare := func(a, b Option) (int, string) {
 		if d := boolDiff(a.QuotaUnknown, b.QuotaUnknown); d != 0 {
 			return d, "tie → known quota"

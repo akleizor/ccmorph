@@ -610,14 +610,13 @@ func siblingPools(name string) []string {
 	return out
 }
 
-// modelRoutable reports whether model m passes disabled, advisor, and backoff
+// modelRoutable reports whether model m passes disabled and advisor
 // checks for a profile (plus an optional split pool override).
-func modelRoutable(c Config, base, ov ProfileConfig, conf, m string, now float64) bool {
+func modelRoutable(c Config, base, ov ProfileConfig, m string) bool {
 	if slices.Contains(c.DisabledModels, m) ||
 		slices.Contains(base.DisabledModels, m) ||
 		slices.Contains(ov.DisabledModels, m) ||
-		advisor(m, c.AdvisorOnly) ||
-		unavailableUntil(conf+"/"+m) > now {
+		advisor(m, c.AdvisorOnly) {
 		return false
 	}
 	return true
@@ -724,7 +723,7 @@ func Profiles(c Config, refresh, cachedOnly bool, only []string) ([]Profile, []s
 					models = lp.models
 				}
 				for _, m := range models {
-					if !ctxwindow.IsExcluded(s.fields, m) && modelRoutable(c, base, ov, n, m, now) {
+					if !ctxwindow.IsExcluded(s.fields, m) && modelRoutable(c, base, ov, m) {
 						p.Models = append(p.Models, m)
 					}
 				}
@@ -793,7 +792,7 @@ func Profiles(c Config, refresh, cachedOnly bool, only []string) ([]Profile, []s
 			}
 		}
 		for _, m := range candidates {
-			if modelRoutable(c, base, ProfileConfig{}, n, m, now) {
+			if modelRoutable(c, base, ProfileConfig{}, m) {
 				p.Models = append(p.Models, m)
 			}
 		}

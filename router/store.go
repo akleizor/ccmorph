@@ -31,13 +31,15 @@ type ProfileConfig struct {
 
 // Config is router.json beside the profiles. Missing keys take Defaults.
 type Config struct {
-	Enabled    bool                     `json:"enabled"`
-	Decider    *Decider                 `json:"decider,omitempty"`
-	Classifier *ClassifierConfig        `json:"classifier,omitempty"`
-	Timeout    float64                  `json:"timeout,omitempty"`
-	Kinds      map[string][]string      `json:"kinds,omitempty"`
-	TierCap    map[string]string        `json:"tier_cap,omitempty"`
-	Profiles   map[string]ProfileConfig `json:"profiles,omitempty"`
+	BenchmarksFile string                   `json:"benchmarks_file,omitempty"`
+	Rulers         map[string]string        `json:"rulers,omitempty"`
+	Enabled        bool                     `json:"enabled"`
+	Decider        *Decider                 `json:"decider,omitempty"`
+	Classifier     *ClassifierConfig        `json:"classifier,omitempty"`
+	Timeout        float64                  `json:"timeout,omitempty"`
+	Kinds          map[string][]string      `json:"kinds,omitempty"`
+	TierCap        map[string]string        `json:"tier_cap,omitempty"`
+	Profiles       map[string]ProfileConfig `json:"profiles,omitempty"`
 	// AdvisorOnly are name fragments of models never routed, any version.
 	AdvisorOnly    []string `json:"advisor_only,omitempty"`
 	DisabledModels []string `json:"disabled_models,omitempty"`
@@ -211,6 +213,41 @@ func SetClassifier(cfg *ClassifierConfig) error {
 			return
 		}
 		raw["classifier"] = cfg
+	})
+}
+
+func setBenchmarks(file *string, changes map[string]string) error {
+	return editConfigE(func(raw map[string]any) error {
+		if file != nil {
+			if *file == "" {
+				delete(raw, "benchmarks_file")
+			} else {
+				raw["benchmarks_file"] = *file
+			}
+		}
+		if len(changes) == 0 {
+			return nil
+		}
+		rulers, ok := raw["rulers"].(map[string]any)
+		if !ok && raw["rulers"] != nil {
+			return errors.New("rulers must be an object")
+		}
+		if rulers == nil {
+			rulers = map[string]any{}
+		}
+		for key, id := range changes {
+			if id == "" {
+				delete(rulers, key)
+			} else {
+				rulers[key] = id
+			}
+		}
+		if len(rulers) == 0 {
+			delete(raw, "rulers")
+		} else {
+			raw["rulers"] = rulers
+		}
+		return nil
 	})
 }
 
