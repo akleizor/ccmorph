@@ -728,13 +728,6 @@ func TestOptionsDedupeByModelLineAndMatchBakedEffortVariant(t *testing.T) {
 	if len(codeOpts) != 1 || codeOpts[0].Model != "gpt-6.2-sol" {
 		t.Fatalf("code/top kept image-only model: opts=%+v dropped=%v", codeOpts, codeDropped)
 	}
-	imgOpts, _, err := Options(Task{Domain: "image_gen"}, psImg, capLabels, nil, 0, Pin{})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if len(imgOpts) != 2 {
-		t.Fatalf("image_gen/top should admit both Label.ImageGen models regardless of family: opts=%+v", imgOpts)
-	}
 	// Vision drops explicit Vision=false and keeps Vision=true (any family) or unjudged nil.
 	psVis := []Profile{{Name: "gw", Class: "free", Enabled: true, Models: []string{"text-only-v1", "ernie-5.0", "unjudged-v2"}}}
 	visOpts, visDropped, err := Options(Task{Domain: "vision"}, psVis, capLabels, nil, 0, Pin{})
@@ -743,15 +736,6 @@ func TestOptionsDedupeByModelLineAndMatchBakedEffortVariant(t *testing.T) {
 	}
 	if len(visOpts) != 2 || !strings.Contains(strings.Join(visDropped, "\n"), "text-only-v1: cannot read images") {
 		t.Fatalf("vision filtering mismatch: opts=%+v dropped=%v", visOpts, visDropped)
-	}
-	// Kind "x" no longer hardcodes grok when kinds["x"] is unconfigured.
-	psX := []Profile{{Name: "gw", Class: "free", Enabled: true, Models: []string{"grok-4"}}}
-	xOpts, _, err := Options(Task{Domain: "x"}, psX, labels, nil, 0, Pin{})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if len(xOpts) != 0 {
-		t.Fatalf("empty kinds[\"x\"] still hardcoded grok: opts=%+v", xOpts)
 	}
 }
 

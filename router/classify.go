@@ -25,11 +25,9 @@ const (
 var domainCriteria = map[string]string{
 	"writing":    "Write, rewrite, summarize or translate text.",
 	"search":     "Find live information on the web.",
-	"x":          "Find posts on X (Twitter).",
 	"mechanical": "Read files, run checks, rename or make routine edits.",
 	"code":       "Implement, debug, review or reason about code.",
 	"design":     "Design a product, interface or visual direction.",
-	"image_gen":  "Generate or edit an image, not just inspect one.",
 	"vision":     "Inspect images, screenshots, scanned PDFs or video.",
 }
 
