@@ -7,6 +7,16 @@
 
 ## Unreleased
 
+## v0.6.47 — 2026-12-21
+
+### Changed
+
+- `router`: restrict `DomainSpecs` to the 6 benchmark-backed domains (`code`, `mechanical`, `writing`, `vision`, `design`, `search`), dropping non-benchmark domains `x` and `image_gen` while preserving `Label.ImageGen` filtering to exclude image-generation-only models (#1635).
+
+### Fixed
+
+- `agentproxy`: canonicalize gateway paths before profile, budget, and upstream checks (#1625).
+
 ## v0.6.46 — 2026-12-21
 
 ### Added
