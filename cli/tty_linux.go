@@ -33,3 +33,23 @@ func winsize(fd int) (int, int) {
 	}
 	return int(ws.Row), int(ws.Col)
 }
+
+// pollHangup reports whether fd, a terminal, has no other end left: poll's
+// POLLHUP or POLLERR with no wait, alongside the EIO Linux answers for a pty
+// whose master has closed.
+func pollHangup(fd int) bool {
+	pfd := pollFd{fd: int32(fd), events: pollIn}
+	var timeout syscall.Timespec
+	for {
+		n, _, e := syscall.Syscall6(syscall.SYS_PPOLL,
+			uintptr(unsafe.Pointer(&pfd)), 1,
+			uintptr(unsafe.Pointer(&timeout)), 0, 0, 0)
+		if e == syscall.EINTR {
+			continue
+		}
+		if e != 0 {
+			return false
+		}
+		return n > 0 && pfd.revents&(pollHup|pollErr) != 0
+	}
+}
