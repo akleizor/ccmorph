@@ -26,11 +26,9 @@ type DomainSpec struct {
 var domainTable = []DomainSpec{
 	{Name: "writing", Metric: "writingElo"},
 	{Name: "search", Metric: "searchElo"},
-	{Name: "x"},
 	{Name: "mechanical", Tiered: true, Metric: "intel"},
 	{Name: "code", Tiered: true, Metric: "eng"},
 	{Name: "design", Metric: "webdevElo"},
-	{Name: "image_gen"},
 	{Name: "vision", Metric: "visionElo"},
 }
 
@@ -407,11 +405,9 @@ func Options(t Task, profiles []Profile, labels func(profile, model string) (Lab
 			switch {
 			case pin.floor == nil && (!ok || l.Family == "" || (l.Tier != "" && Efforts[l.Tier] == "")):
 				reason = "no family label"
-			case (t.Domain == "search" || t.Domain == "x") && !slices.Contains(order, l.Family):
-				reason = "no " + t.Domain + " capability in config"
-			case t.Domain == "image_gen" && !l.ImageGen:
-				reason = "cannot generate images"
-			case t.Domain != "image_gen" && l.ImageGen:
+			case t.Domain == "search" && !slices.Contains(order, l.Family):
+				reason = "no search capability in config"
+			case l.ImageGen:
 				reason = "image generation model only"
 			case t.Domain == "vision" && pin.floor == nil && !visionCapable(l):
 				reason = "cannot read images"

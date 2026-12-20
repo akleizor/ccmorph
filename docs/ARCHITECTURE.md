@@ -2275,7 +2275,7 @@ unless the account word applies. Event uploads (`/v1/code/sessions/<cse>/worker/
 are slimmed for the phone, and rerouted bodies are made portable. On first start the
 edge adopts the CA the mitmproxy it replaced kept, so running sessions keep trusting it.
 `DomainSpec` divides tasks into tiered domains (`code`, `mechanical`) and flat
-domains (`writing`, `vision`, `design`, `search`, `x`, `image_gen`).
+domains (`writing`, `vision`, `design`, `search`), each mapped to one benchmark metric.
 
 One route, in order:
 

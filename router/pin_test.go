@@ -694,9 +694,10 @@ func TestParseAgentDomainAndTierHints(t *testing.T) {
 			{in: "@ccmorph domain=code tier=mid\nFix race", domain: "code", tier: "mid", prompt: "Fix race"},
 			{in: "@ccmorph tier=small\nQuick check", tier: "small", prompt: "Quick check"},
 			{in: "@ccmorph code\nClassify tier", domain: "code", prompt: "Classify tier"},
-			{in: "@ccmorph x\nFind posts", domain: "x", prompt: "Find posts"},
-			// Profile named like a domain paired with a model ID still parses as an explicit pin.
-			{in: "@ccmorph x/grok-4\nExplicit pin", profile: "x", model: "grok-4", prompt: "Explicit pin"},
+			{in: "@ccmorph search\nFind live docs", domain: "search", prompt: "Find live docs"},
+			// Non-domain bare tokens (such as profile "x") and domain-named profiles paired with a model ID still parse as explicit pins.
+			{in: "@ccmorph x\nExplicit profile pin", profile: "x", prompt: "Explicit profile pin"},
+			{in: "@ccmorph search/grok-4\nExplicit pin", profile: "search", model: "grok-4", prompt: "Explicit pin"},
 		}
 		for _, tc := range cases {
 			pin, found, err := parseAgentPin(tc.in)
@@ -719,6 +720,8 @@ func TestParseAgentDomainAndTierHints(t *testing.T) {
 			"@ccmorph writing/mid\nSummarize",
 			"@ccmorph domain=writing tier=mid\nSummarize",
 			"@ccmorph domain=bogus\nWork",
+			"@ccmorph domain=x\nWork",
+			"@ccmorph domain=image_gen\nWork",
 			"@ccmorph tier=huge\nWork",
 			"@ccmorph llmgate/m domain=code\nWork",
 			"@ccmorph code/small profile=llmgate\nWork",
@@ -839,31 +842,31 @@ func TestPreToolUseDomainAndTierHints(t *testing.T) {
 
 	t.Run("bare positional token colliding with a profile name denies until disambiguated", func(t *testing.T) {
 		root := hookEnv(t, true)
-		if err := os.WriteFile(filepath.Join(root, "x.conf"), []byte("type=apikey\nbase_url=https://x.example\napi_key=k\n"), 0o600); err != nil {
+		if err := os.WriteFile(filepath.Join(root, "search.conf"), []byte("type=apikey\nbase_url=https://search.example\napi_key=k\n"), 0o600); err != nil {
 			t.Fatal(err)
 		}
 		t.Setenv(agentproxy.DirEnv, filepath.Join(t.TempDir(), "agents"))
 
 		var out bytes.Buffer
-		PreToolUse(strings.NewReader(`{"session_id":"s1","tool_name":"Agent","tool_use_id":"tu-amb","tool_input":{"prompt":"@ccmorph x\nCheck posts"}}`), &out)
+		PreToolUse(strings.NewReader(`{"session_id":"s1","tool_name":"Agent","tool_use_id":"tu-amb","tool_input":{"prompt":"@ccmorph search\nCheck docs"}}`), &out)
 		hso := decodeHookOutput(t, out.String())
 		if hso["permissionDecision"] != "deny" {
-			t.Fatalf("ambiguous @ccmorph x when profile x exists must deny: %#v", hso)
+			t.Fatalf("ambiguous @ccmorph search when profile search exists must deny: %#v", hso)
 		}
-		if reason, _ := hso["permissionDecisionReason"].(string); !strings.Contains(reason, "profile=x") || !strings.Contains(reason, "domain=x") {
+		if reason, _ := hso["permissionDecisionReason"].(string); !strings.Contains(reason, "profile=search") || !strings.Contains(reason, "domain=search") {
 			t.Fatalf("reason %q must tell caller how to disambiguate", reason)
 		}
 
-		// Explicit profile=x pins profile x; explicit domain=x hints domain x.
+		// Explicit profile=search pins profile search; explicit domain=search hints domain search.
 		out.Reset()
-		PreToolUse(strings.NewReader(`{"session_id":"s1","tool_name":"Agent","tool_use_id":"tu-prof","tool_input":{"prompt":"@ccmorph profile=x\nCheck posts"}}`), &out)
+		PreToolUse(strings.NewReader(`{"session_id":"s1","tool_name":"Agent","tool_use_id":"tu-prof","tool_input":{"prompt":"@ccmorph profile=search\nCheck docs"}}`), &out)
 		if hso := decodeHookOutput(t, out.String()); hso["permissionDecision"] == "deny" {
-			t.Fatalf("explicit profile=x must pin without ambiguity: %#v", hso)
+			t.Fatalf("explicit profile=search must pin without ambiguity: %#v", hso)
 		}
 		out.Reset()
-		PreToolUse(strings.NewReader(`{"session_id":"s1","tool_name":"Agent","tool_use_id":"tu-dom","tool_input":{"prompt":"@ccmorph domain=x\nCheck posts"}}`), &out)
+		PreToolUse(strings.NewReader(`{"session_id":"s1","tool_name":"Agent","tool_use_id":"tu-dom","tool_input":{"prompt":"@ccmorph domain=search\nCheck docs"}}`), &out)
 		if hso := decodeHookOutput(t, out.String()); hso["permissionDecision"] == "deny" {
-			t.Fatalf("explicit domain=x must hint without ambiguity: %#v", hso)
+			t.Fatalf("explicit domain=search must hint without ambiguity: %#v", hso)
 		}
 	})
 }

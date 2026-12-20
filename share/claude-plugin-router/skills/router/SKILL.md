@@ -27,6 +27,6 @@ To tell the automatic router the task's domain (and tier for tiered domains) wit
 <task prompt>
 ```
 
-Key=value forms (`@ccmorph domain=... [tier=...] [effort=...]`) are also accepted. Domains `code` and `mechanical` are tiered (`small|mid|top`); `writing`, `vision`, `design`, `search`, `x` and `image_gen` are flat (no tier). `PreToolUse` strips the directive line and lets the router pick the best qualifying profile and model.
+Key=value forms (`@ccmorph domain=... [tier=...] [effort=...]`) are also accepted. Domains `code` and `mechanical` are tiered (`small|mid|top`); `writing`, `vision`, `design` and `search` are flat (no tier). `PreToolUse` strips the directive line and lets the router pick the best qualifying profile and model.
 
 For standalone headless delegation outside a Claude Code session (scripts, services, cron), run `ccmorph router dispatch` from the shell. It passes `--strict-mcp-config` to the worker by default so headless workers skip global MCP servers; pass `-- --mcp-config <file>` to attach specific ones.

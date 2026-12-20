@@ -40,7 +40,7 @@ router's own notes go to stderr; the exit status is the worker's, 124 past
 the deadline. With --dry-run it prints the pick it would make: no worker
 runs, no route is reserved, and report counts nothing for the preview.
 
-  --domain D      writing, search, x, mechanical, code, design, image_gen or vision; with --tier it skips classification
+  --domain D      writing, search, mechanical, code, design or vision; with --tier it skips classification
   --lang L      use zh for Chinese writing benchmarks
   --tier T      small, mid or top; the effort follows the tier
   --profile P   route only on profile P, never another

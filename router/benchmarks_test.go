@@ -177,10 +177,15 @@ func TestBenchmarkRulers(t *testing.T) {
 
 func TestBenchmarkMetricsAndVariants(t *testing.T) {
 	e := BenchmarkEntry{Eng: new(1.0), Intel: new(2.0), WritingElo: new(3.0), ChineseElo: new(4.0), VisionElo: new(5.0), WebdevElo: new(6.0), SearchElo: new(7.0), CostPerTask: new(8.0)}
+	for _, spec := range DomainSpecs {
+		if spec.Metric == "" {
+			t.Fatalf("every router domain must map to a benchmark metric; %q has none", spec.Name)
+		}
+	}
 	for _, tc := range []struct {
 		domain, lang, metric string
 		score                float64
-	}{{"code", "", "eng", 1}, {"mechanical", "", "intel", 2}, {"writing", "en", "writingElo", 3}, {"writing", "zh", "chineseElo", 4}, {"vision", "", "visionElo", 5}, {"design", "", "webdevElo", 6}, {"search", "", "searchElo", 7}, {"x", "", "", 0}, {"image_gen", "", "", 0}} {
+	}{{"code", "", "eng", 1}, {"mechanical", "", "intel", 2}, {"writing", "en", "writingElo", 3}, {"writing", "zh", "chineseElo", 4}, {"vision", "", "visionElo", 5}, {"design", "", "webdevElo", 6}, {"search", "", "searchElo", 7}, {"unknown", "", "", 0}} {
 		m := benchmarkMetric(Task{Domain: tc.domain, Lang: tc.lang})
 		score, _ := e.lookup(m, "high")
 		if m != tc.metric || tc.score == 0 && score != nil || tc.score != 0 && (score == nil || *score != tc.score) {

@@ -205,7 +205,7 @@ func extractJSONObject(s string) string {
 }
 
 const taskClassifierSystem = `Classify the task into JSON with two keys: "domain" and "tier". Reply with JSON only, no explanation.
-Domains: writing (write/rewrite/summarize/translate text), search (find live web info), x (posts on X/Twitter), mechanical (read files, rename, format, routine bulk edits), code (implement/debug/review/reason about code), design (product/UI/UX/visual design), image_gen (generate/edit images), vision (inspect images/screenshots/PDFs/video).
+Domains: writing (write/rewrite/summarize/translate text), search (find live web info), mechanical (read files, rename, format, routine bulk edits), code (implement/debug/review/reason about code), design (product/UI/UX/visual design), vision (inspect images/screenshots/PDFs/video).
 Tiers: small (routine/bounded), mid (everyday reasoning/implementation), top (hard/ambiguous/high-stakes architecture/security/concurrency).`
 
 const labelClassifierSystem = `Classify the served LLM model ID into JSON with four keys: "family", "tier", "vision" (boolean), and "image_gen" (boolean). Reply with JSON only, no explanation.

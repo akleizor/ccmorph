@@ -932,7 +932,7 @@ the task classifier), put a domain/tier hint on the first line of `prompt`:
 
 Key=value forms (`@ccmorph domain=... [tier=...] [effort=...]`) are also accepted.
 Tiered domains (`code`, `mechanical`) accept `small`, `mid`, or `top`; flat domains
-(`writing`, `vision`, `design`, `search`, `x`, `image_gen`) reject a tier. `PreToolUse`
+(`writing`, `vision`, `design`, `search`) reject a tier. `PreToolUse`
 strips the directive line before the subagent sees the prompt.
 
 ### Prerequisites
