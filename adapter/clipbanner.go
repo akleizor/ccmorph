@@ -1,4 +1,4 @@
-package util
+package adapter
 
 import (
 	"context"
@@ -7,6 +7,8 @@ import (
 	"regexp"
 	"strconv"
 	"time"
+
+	"github.com/akleizor/ccmorph/util"
 )
 
 // bannerVersion is the line `cliproxyapi -h` prints (exit 0 on 7.2.x and 8.0.x
@@ -21,7 +23,7 @@ var bannerVersion = regexp.MustCompile(`CLIProxyAPI Version: v?(\d+)\.(\d+)\.(\d
 // bound: a positive number of seconds that fits a duration; anything else
 // keeps the default. Parsing and the range check are EnvSeconds' (#770).
 func bannerReadLimit() time.Duration {
-	if limit, err := EnvSeconds(os.Getenv, "CCMORPH_BRIDGE_BANNER_TIMEOUT", 5); err == nil {
+	if limit, err := util.EnvSeconds(os.Getenv, "CCMORPH_BRIDGE_BANNER_TIMEOUT", 5); err == nil {
 		return limit
 	}
 	return 5 * time.Second
@@ -33,7 +35,7 @@ func ClipBanner(path string) string {
 	ctx, cancel := context.WithTimeout(context.Background(), bannerReadLimit())
 	defer cancel()
 	cmd := exec.CommandContext(ctx, path, "-h")
-	cmd.Env = WithoutTicketBudget(cmd.Environ())
+	cmd.Env = util.WithoutTicketBudget(cmd.Environ())
 	out, _ := cmd.CombinedOutput()
 	return string(out)
 }

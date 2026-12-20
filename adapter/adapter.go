@@ -1153,7 +1153,7 @@ func serve(a *cliArgs, rows []Row, required, upstream, key, routeIdentity, upstr
 		// a copied profile, where the reader has never heard of the translator.
 		// The step is the machine's own (#369): brew's command, or the project
 		// page where there is no brew.
-		die("translator not found or not executable: %s\nThis endpoint needs cliproxyapi for automatic protocol compatibility.\n  %s\nPut cliproxyapi on PATH and try again.", translator, util.ClipInstallStep())
+		die("translator not found or not executable: %s\nThis endpoint needs cliproxyapi for automatic protocol compatibility.\n  %s\nPut cliproxyapi on PATH and try again.", translator, ClipInstallStep())
 	}
 
 	logPath := filepath.Join(state, "translator.log")

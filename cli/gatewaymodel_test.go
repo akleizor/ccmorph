@@ -8,6 +8,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/akleizor/ccmorph/adapter"
 	"github.com/akleizor/ccmorph/util"
 	"github.com/akleizor/ccmorph/util/paths"
 )
@@ -593,7 +594,7 @@ func TestDoctorExclusionsOutrankTheAdapterRowIssue862(t *testing.T) {
 	conf := filepath.Join(state, "gw862.conf")
 	out, rc := doctorOutput(t, &launcher{dir: state, profileDirs: profiles}, "gw862")
 	exRow := "FAIL model: " + util.ExclusionsRefusal("gw862", conf)
-	adRow := "FAIL adapter: this endpoint needs a translator; cliproxyapi is not installed; install it: " + util.ClipInstallStep()
+	adRow := "FAIL adapter: this endpoint needs a translator; cliproxyapi is not installed; install it: " + adapter.ClipInstallStep()
 	if !strings.Contains(out, exRow+"\n") || !strings.Contains(out, adRow+"\n") {
 		t.Fatalf("doctor lost a row\nwant model row: %s\nwant adapter row: %s\ngot:\n%s", exRow, adRow, out)
 	}

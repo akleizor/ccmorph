@@ -17,6 +17,7 @@ import (
 	"time"
 	"unicode"
 
+	"github.com/akleizor/ccmorph/adapter"
 	"github.com/akleizor/ccmorph/ctxwindow"
 	"github.com/akleizor/ccmorph/profile"
 	"github.com/akleizor/ccmorph/util"
@@ -100,7 +101,7 @@ func (l *launcher) add(args []string) int {
 		rc = l.addAPIKey(name)
 	case "more":
 		fmt.Println("Browser or device sign-in to " + browserLogins + " needs cliproxyapi.")
-		fmt.Println("Install it: " + util.ClipInstallStep() + ", then run: ccmorph add " + name)
+		fmt.Println("Install it: " + adapter.ClipInstallStep() + ", then run: ccmorph add " + name)
 		return 1
 	default:
 		rc = l.addProvider(name, provider)

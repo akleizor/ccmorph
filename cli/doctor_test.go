@@ -9,7 +9,7 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/akleizor/ccmorph/util"
+	"github.com/akleizor/ccmorph/adapter"
 )
 
 // doctorOutput runs doctor for one profile and returns what it printed with its
@@ -132,7 +132,7 @@ func TestDoctorProviderAsksTheLaunchRefusal(t *testing.T) {
 			// the install step or the bridge verdict.
 			t.Setenv("PATH", bin)
 			t.Setenv("HOME", t.TempDir())
-			step := util.ClipInstallStep()
+			step := adapter.ClipInstallStep()
 
 			l := &launcher{dir: state, profileDirs: filepath.Join(t.TempDir(), "profiles")}
 			out, rc := doctorOutput(t, l, "prov")
@@ -242,7 +242,7 @@ func TestDoctorTranslatorVerdictUsesTheModelLaunchClassifies(t *testing.T) {
 					t.Fatalf("doctor did not name the resolved model\nwant row: %s\ngot:\n%s", want, out)
 				}
 			}
-			step := util.ClipInstallStep()
+			step := adapter.ClipInstallStep()
 			want := "FAIL adapter: this endpoint needs a translator; cliproxyapi is not installed; install it: " + step
 			verdict := "FAIL not ready: install the translator: " + step
 			if tc.tierMissing {

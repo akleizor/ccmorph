@@ -15,6 +15,7 @@ import (
 	"strings"
 	"syscall"
 
+	"github.com/akleizor/ccmorph/adapter"
 	"github.com/akleizor/ccmorph/profile"
 )
 
@@ -1022,7 +1023,7 @@ func (l *launcher) usageAt(topic string, width int) int {
 		// disagree (#1210 review).
 		lines := []string{
 			"  More sign-ins: browser and device-code sign-ins use cliproxyapi.",
-			"  Install it: " + util.ClipInstallStep() + ", then run: ccmorph add <profile>.",
+			"  Install it: " + adapter.ClipInstallStep() + ", then run: ccmorph add <profile>.",
 		}
 		if list, _ := addProviders(); len(list) > 0 {
 			for _, group := range providerSignInHelpGroups(list) {

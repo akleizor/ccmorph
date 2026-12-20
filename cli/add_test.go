@@ -11,6 +11,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/akleizor/ccmorph/adapter"
 	"github.com/akleizor/ccmorph/util"
 )
 
@@ -637,5 +638,24 @@ func TestAddAPIKeyReportsTheSavedCredentialLocation(t *testing.T) {
 				t.Fatalf("the sibling conf was rewritten by the add: %q (%v)", got, err)
 			}
 		})
+	}
+}
+
+// The More sign-ins row on a machine without cliproxyapi names the machine's
+// own translator install step, the same one help add and doctor print.
+func TestAddMoreSignInsNamesTheTranslatorInstallStep(t *testing.T) {
+	dir := t.TempDir()
+	t.Setenv("HOME", t.TempDir())
+	t.Setenv("PATH", t.TempDir())
+	t.Setenv("NO_COLOR", "1")
+	pipeAddAnswers(t, "4")
+	l := &launcher{dir: dir, profileDirs: filepath.Join(dir, "profiles")}
+	out, rc := readerOutput(t, func() int { return l.add([]string{"demo"}) })
+	if rc != 1 {
+		t.Fatalf("More sign-ins rc=%d, want 1\n%s", rc, out)
+	}
+	want := "Install it: " + adapter.ClipInstallStep() + ", then run: ccmorph add demo"
+	if !strings.Contains(out, want) {
+		t.Fatalf("add More output %q, want it to contain %q", out, want)
 	}
 }

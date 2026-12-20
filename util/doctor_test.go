@@ -24,7 +24,7 @@ func TestDoctorEmptySubscriptionFromKeychain(t *testing.T) {
 	readSigninKeychain = func(string, string) ([]byte, error) {
 		return []byte(`{"claudeAiOauth":{"accessToken":"","refreshToken":""}}`), nil
 	}
-	rows, failed, _, _ := DoctorRoute("test", "sub", "", "", "", nil, "", t.TempDir(), false)
+	rows, failed, _, _ := DoctorRoute("test", "sub", "", "", "", nil, "", "", t.TempDir(), false)
 	if !failed || len(rows) != 1 || rows[0].Kind != "FAIL" || rows[0].Msg != "credentials: signed out of Claude; sign in again: ccmorph login test" || rows[0].Fix != "sign in again: ccmorph login test" {
 		t.Fatalf("unexpected doctor result: failed=%v rows=%+v", failed, rows)
 	}
@@ -39,7 +39,7 @@ func TestDoctorRefreshOnlySubscriptionFromKeychain(t *testing.T) {
 	readSigninKeychain = func(string, string) ([]byte, error) {
 		return []byte(`{"claudeAiOauth":{"accessToken":"","refreshToken":"refresh"}}`), nil
 	}
-	rows, failed, _, _ := DoctorRoute("test", "sub", "", "", "", nil, "", t.TempDir(), false)
+	rows, failed, _, _ := DoctorRoute("test", "sub", "", "", "", nil, "", "", t.TempDir(), false)
 	if failed || len(rows) != 1 || rows[0].Kind != "WARN" || !strings.Contains(rows[0].Msg, "not checked") {
 		t.Fatalf("unexpected doctor result: failed=%v rows=%+v", failed, rows)
 	}
@@ -65,24 +65,20 @@ func TestDoctorReadsSubscriptionFromKeychain(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Setenv("PATH", dir)
-	rows, failed, _, _ := DoctorRoute("test", "sub", "", "", "", nil, "", home, false)
+	rows, failed, _, _ := DoctorRoute("test", "sub", "", "", "", nil, "", "", home, false)
 	if failed || len(rows) != 1 || rows[0].Kind != "OK" || !strings.Contains(rows[0].Msg, "accepted the stored sign-in") {
 		t.Fatalf("unexpected doctor result: failed=%v rows=%+v", failed, rows)
 	}
 }
 
-// stepPATH points PATH at a directory holding a brew stub, or one holding
-// nothing: the install step the adapter wording names comes from the machine's
-// PATH (#369), so each case chooses the machine it runs on.
-func stepPATH(t *testing.T, brew bool) {
-	t.Helper()
-	dir := t.TempDir()
+// clipInstallStep is the install step the gateway tier supplies for this
+// machine's PATH: brew's command where brew is, else the project page with
+// brew's command beside it (#369, GH-1041).
+func clipInstallStep(brew bool) string {
 	if brew {
-		if err := os.WriteFile(filepath.Join(dir, "brew"), []byte("#!/bin/sh\n"), 0o755); err != nil {
-			t.Fatal(err)
-		}
+		return "brew install cliproxyapi"
 	}
-	t.Setenv("PATH", dir)
+	return "brew install cliproxyapi (or see https://github.com/router-for-me/CLIProxyAPI)"
 }
 
 // The adapter line's wording is the contract GH-272 fixed: it says whether this
@@ -116,9 +112,9 @@ func TestDoctorRouteAdapterLine(t *testing.T) {
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
-			stepPATH(t, c.brew)
+			step := clipInstallStep(c.brew)
 			rows, failed, _, _ := DoctorRoute("doctor-route-verdict", "apikey",
-				"https://example.test", "", "", func(string) TranslatorNeed { return c.need }, "", "", false)
+				"https://example.test", "", "", func(string) TranslatorNeed { return c.need }, step, "", "", false)
 			var line *DoctorRow
 			for i := range rows {
 				if strings.HasPrefix(rows[i].Msg, "adapter:") {
@@ -144,10 +140,6 @@ func TestDoctorRouteAdapterLine(t *testing.T) {
 			}
 			wantFix := ""
 			if c.kind == "FAIL" {
-				step := "brew install cliproxyapi (or see https://github.com/router-for-me/CLIProxyAPI)"
-				if c.brew {
-					step = "brew install cliproxyapi"
-				}
 				wantFix = "install the translator: " + step
 			}
 			if line.Fix != wantFix {
@@ -304,8 +296,7 @@ func TestAdapterLine(t *testing.T) {
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
-			stepPATH(t, c.brew)
-			kind, msg := adapterLine("demo", c.model, c.listing, c.running, c.need)
+			kind, msg := adapterLine("demo", c.model, c.listing, c.running, c.need, clipInstallStep(c.brew))
 			if kind != c.kind || msg != c.msg {
 				t.Fatalf("got %q %q, want %q %q", kind, msg, c.kind, c.msg)
 			}

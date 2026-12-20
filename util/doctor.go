@@ -44,7 +44,7 @@ type TranslatorNeed struct {
 // ports; the default report says only what launch will do, which is what a
 // reader can act on. Nothing is started and nothing is written. listed is the
 // listing body when the gateway answered with one, "" otherwise.
-func DoctorRoute(name, typ, base, model, modelMap string, need func(listing string) TranslatorNeed, key, home string, verbose bool) (rows []DoctorRow, failed, keyRejected bool, listed string) {
+func DoctorRoute(name, typ, base, model, modelMap string, need func(listing string) TranslatorNeed, installStep, key, home string, verbose bool) (rows []DoctorRow, failed, keyRejected bool, listed string) {
 	row := func(kind, msg string, fix ...string) {
 		if kind == "FAIL" {
 			failed = true
@@ -209,10 +209,10 @@ func DoctorRoute(name, typ, base, model, modelMap string, need func(listing stri
 	// check could answer. Pids, listeners and a failed ps are
 	// internal detail: --verbose only.
 	running := runningAdapter(name)
-	if kind, msg := adapterLine(name, model, listing, running, need(listing)); kind != "" {
+	if kind, msg := adapterLine(name, model, listing, running, need(listing), installStep); kind != "" {
 		fix := ""
 		if kind == "FAIL" {
-			fix = "install the translator: " + ClipInstallStep()
+			fix = "install the translator: " + installStep
 		}
 		row(kind, msg, fix)
 	}
@@ -250,7 +250,7 @@ func DoctorRoute(name, typ, base, model, modelMap string, need func(listing stri
 // set and nothing names a protocol, that no translator starts until one is
 // chosen. A saved model nothing has classified is left out: only a billed
 // check could answer it, and doctor sends none.
-func adapterLine(name, model, listing, running string, n TranslatorNeed) (kind, msg string) {
+func adapterLine(name, model, listing, running string, n TranslatorNeed, installStep string) (kind, msg string) {
 	translator := running != "__UNKNOWN__" && strings.Contains(running, ":cliproxyapi")
 	inUse := ""
 	if translator {
@@ -260,7 +260,7 @@ func adapterLine(name, model, listing, running string, n TranslatorNeed) (kind, 
 	case n.Known && n.Needed && n.Installed:
 		return "OK", "adapter: this endpoint needs a translator; cliproxyapi is installed" + inUse
 	case n.Known && n.Needed:
-		return "FAIL", "adapter: this endpoint needs a translator; cliproxyapi is not installed; install it: " + ClipInstallStep() + inUse
+		return "FAIL", "adapter: this endpoint needs a translator; cliproxyapi is not installed; install it: " + installStep + inUse
 	case n.Known:
 		return "OK", "adapter: this endpoint needs no translator"
 	case translator:

@@ -68,7 +68,7 @@ func startClipBridge(_ BridgeDriver, l bridgeLaunch) int {
 	fail := func(msg string) int { fmt.Fprintln(errw, "ccmorph: "+msg); return 1 }
 	// The Antigravity rewrite is gated on the bridge that understands it. Read
 	// the version once, from the binary about to start, before rendering.
-	banner := ClipBanner(bin)
+	banner := gatewayBanner(bin)
 	conf := filepath.Join(tmp, "config.yaml")
 	// 8.0.76-akleizor.7's own embedded catalogue carries 14 Antigravity models
 	// while its translator routes 22, and its remote refresh registers only the
@@ -635,7 +635,7 @@ antigravity-credits: false
 	if catalog != "" {
 		conf += "models:\n  catalog: " + strconv.Quote(catalog) + "\n"
 	}
-	if !BannerBelow(banner, 8, 0, 70) {
+	if !gatewayBelow(banner, 8, 0, 70) {
 		return conf + antigravityRules(), ""
 	}
 	return conf, fmt.Sprintf("ccmorph: bridge for '%s': this cliproxyapi is older than 8.0.70 and cannot rewrite the Claude Code lines Antigravity refuses, so an Antigravity request that carries them answers 429 RESOURCE_EXHAUSTED — upgrade cliproxyapi", profile)
