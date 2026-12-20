@@ -206,6 +206,170 @@ func TestGatewayRoutingAuthCredentialsModelsAndStreaming(t *testing.T) {
 	}
 }
 
+// A bare HandlerFunc (unlike http.ServeMux) receives the raw request path, so
+// "//" and ".." segments must be canonicalized before profile parsing, the
+// allowlist, isInference and the upstream join: unclean inference paths still
+// hit the BudgetGate and tier rewriting, and traversal out of /p/<profile>/
+// reaches no profile's upstream, allowed or not.
+func TestGatewayCanonicalizesUncleanPathsBeforeChecks(t *testing.T) {
+	type capture struct {
+		path, query, body string
+	}
+	var lastGW, lastCapped capture
+	newUp := func(dst *capture) *httptest.Server {
+		s := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			b, _ := io.ReadAll(r.Body)
+			*dst = capture{path: r.URL.Path, query: r.URL.RawQuery, body: string(b)}
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte(`{"id":"msg_1","type":"message"}`))
+		}))
+		t.Cleanup(s.Close)
+		return s
+	}
+	gwBase, err := url.Parse(newUp(&lastGW).URL + "/anthropic")
+	if err != nil {
+		t.Fatal(err)
+	}
+	cappedBase, err := url.Parse(newUp(&lastCapped).URL)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	gate := &BudgetGate{
+		ReadLimit: func(_, name string) (float64, bool) {
+			if name == "capped" {
+				return 1.0, true
+			}
+			return 100.0, true
+		},
+		ReadSpend: func(string) (float64, error) { return 2.0, nil },
+	}
+	gw, err := StartGateway(GatewayOptions{
+		Listen:               "127.0.0.1:0",
+		AllowUnauthenticated: true,
+		AllowedProfiles:      map[string]bool{"capped": true, "gw": true},
+		Budget:               gate,
+		Resolve: func(p Pick) (Target, error) {
+			switch p.Word {
+			case "capped":
+				return Target{Base: cappedBase, Key: "k"}, nil
+			case "gw":
+				return Target{Base: gwBase, Key: "k", Tiers: map[string]string{"sonnet": "provider-sonnet-v2"}}, nil
+			}
+			return Target{}, fmt.Errorf("profile %q: %w", p.Word, os.ErrNotExist)
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer gw.Close()
+	base := "http://" + gw.Addr()
+	post := func(path, body string) int {
+		t.Helper()
+		resp, err := http.Post(base+path, "application/json", strings.NewReader(body))
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, _ = io.Copy(io.Discard, resp.Body)
+		resp.Body.Close()
+		return resp.StatusCode
+	}
+
+	for _, tc := range []struct{ name, path string }{
+		{"empty segment", "/p/capped//v1/messages"},
+		{"dotdot segment", "/p/capped/v1/../v1/messages"},
+		{"dot segment", "/p/capped/v1/./messages"},
+		{"encoded traversal", "/p/capped/v1/%2e%2e/v1/messages"},
+		{"empty segment trailing slash", "/p/capped//v1/messages/"},
+		{"dotdot segment trailing slash", "/p/capped/v1/../v1/messages/"},
+	} {
+		lastCapped = capture{}
+		if code := post(tc.path, `{"model":"m"}`); code != http.StatusTooManyRequests {
+			t.Errorf("over-budget %s (%s): status=%d, want 429", tc.name, tc.path, code)
+		}
+		if lastCapped != (capture{}) {
+			t.Errorf("over-budget %s reached the upstream at %q", tc.name, lastCapped.path)
+		}
+	}
+
+	// ".." cannot reach a profile the allowlist omits: cleaning lands on the
+	// profile the traversal resolves to, so the allowlist rejects it (403),
+	// and a traversal that cleans out of /p/ entirely matches no route (404).
+	for _, tc := range []struct {
+		name, path string
+		want       int
+	}{
+		{"traversal switches profile", "/p/gw/../other/v1/messages", http.StatusForbidden},
+		{"traversal switches profile trailing slash", "/p/gw/../other/v1/messages/", http.StatusForbidden},
+		{"encoded traversal switches profile trailing slash", "/p/gw/%2e%2e/other/v1/messages/", http.StatusForbidden},
+		{"dotdot chain switches profile", "/p/gw/v1/../../other/v1/messages", http.StatusForbidden},
+		{"encoded traversal switches profile", "/p/gw/%2e%2e/other/v1/messages", http.StatusForbidden},
+		{"traversal escapes /p/", "/p/gw/../../other/v1/messages", http.StatusNotFound},
+		{"encoded traversal escapes /p/", "/p/%2e%2e/other/v1/messages", http.StatusNotFound},
+	} {
+		lastGW, lastCapped = capture{}, capture{}
+		if code := post(tc.path, `{"model":"m"}`); code != tc.want {
+			t.Errorf("%s (%s): status=%d, want %d", tc.name, tc.path, code, tc.want)
+		}
+		if lastGW != (capture{}) {
+			t.Errorf("%s (%s) still forwarded %q to the allowed profile's upstream", tc.name, tc.path, lastGW.path)
+		}
+		if lastCapped != (capture{}) {
+			t.Errorf("%s (%s) still forwarded %q to a dialed upstream", tc.name, tc.path, lastCapped.path)
+		}
+	}
+
+	// Canonicalizing must not weaken enforcement on the way in: an unclean
+	// path that cleans back to a tier request still rewrites the model and
+	// joins the canonical path under target.Base.
+	for _, tc := range []struct{ name, path string }{
+		{"empty segment", "/p/gw//v1/messages?beta=true"},
+		{"dotdot segment", "/p/gw/v1/../v1/messages?beta=true"},
+	} {
+		lastGW = capture{}
+		if code := post(tc.path, `{"model":"sonnet","max_tokens":1}`); code != http.StatusOK {
+			t.Errorf("unclean tier request %s (%s): status=%d, want 200", tc.name, tc.path, code)
+		}
+		if lastGW.path != "/anthropic/v1/messages" || lastGW.query != "beta=true" {
+			t.Errorf("%s tier request: upstream URL = %s?%s, want /anthropic/v1/messages?beta=true", tc.name, lastGW.path, lastGW.query)
+		}
+		if !strings.Contains(lastGW.body, `"model":"provider-sonnet-v2"`) {
+			t.Errorf("tier rewrite did not reach the upstream for %s: body=%s", tc.name, lastGW.body)
+		}
+	}
+
+	// Nearest unaffected cases: the canonical route, the same route with its
+	// trailing slash (canonicalization must not move the endpoint http.ServeMux
+	// would keep), and healthz are untouched.
+	if code := post("/p/gw/v1/messages", `{"model":"concrete-model-id"}`); code != http.StatusOK {
+		t.Fatalf("canonical request: status=%d, want 200", code)
+	}
+	if lastGW.path != "/anthropic/v1/messages" || !strings.Contains(lastGW.body, `"model":"concrete-model-id"`) {
+		t.Fatalf("canonical request reached upstream as %s body=%s", lastGW.path, lastGW.body)
+	}
+	if code := post("/p/gw/v1/messages/", `{"model":"concrete-model-id"}`); code != http.StatusOK {
+		t.Fatalf("trailing-slash request: status=%d, want 200", code)
+	}
+	if lastGW.path != "/anthropic/v1/messages/" {
+		t.Fatalf("trailing-slash request moved the endpoint: upstream path = %s, want /anthropic/v1/messages/", lastGW.path)
+	}
+	if code := post("/p/gw/v1/messages", `{"model":"concrete-model-id"}`); code != http.StatusOK {
+		t.Fatalf("canonical request: status=%d, want 200", code)
+	}
+	if lastGW.path != "/anthropic/v1/messages" || !strings.Contains(lastGW.body, `"model":"concrete-model-id"`) {
+		t.Fatalf("canonical request reached upstream as %s body=%s", lastGW.path, lastGW.body)
+	}
+	resp, err := http.Get(base + "/healthz")
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("GET /healthz: status=%d, want 200", resp.StatusCode)
+	}
+}
+
 func TestGatewayMonthlyBudgetGate(t *testing.T) {
 	dir := t.TempDir()
 	if err := os.WriteFile(filepath.Join(dir, "capped.conf"), []byte("type=apikey\nbase_url=http://127.0.0.1:9\napi_key=k\nmonthly_budget_usd=10\n"), 0o600); err != nil {

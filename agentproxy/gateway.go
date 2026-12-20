@@ -14,6 +14,7 @@ import (
 	"net/http/httputil"
 	"net/url"
 	"os"
+	"path"
 	"strconv"
 	"strings"
 	"time"
@@ -146,6 +147,27 @@ func (g *Gateway) Close() error {
 }
 
 func (g *Gateway) serveHTTP(w http.ResponseWriter, r *http.Request) {
+	// The server mounts serveHTTP directly, not on an http.ServeMux, so the
+	// request path arrives raw: "//" and ".." segments are exactly as the
+	// client typed them. Canonicalize (and re-encode) before anything reads
+	// the path, so profile parsing, the allowlist, isInference and the
+	// upstream join all see one cleaned spelling. A traversal that cleans
+	// out of /p/<profile>/ then simply fails parseGatewayPath and is 404, and
+	// an unclean inference path is enforced on like the canonical one.
+	if cleaned := path.Clean(r.URL.Path); cleaned != r.URL.Path {
+		// path.Clean also drops the trailing slash that http.ServeMux keeps
+		// for a route path. Restore one the request already carried, so a
+		// path whose only oddity was its slash is served exactly as typed and
+		// the upstream endpoint never moves; an unclean path is still cleaned
+		// around the kept slash.
+		if cleaned != "/" && strings.HasSuffix(r.URL.Path, "/") {
+			cleaned += "/"
+		}
+		if cleaned != r.URL.Path {
+			r.URL.Path = cleaned
+			r.URL.RawPath = ""
+		}
+	}
 	if r.URL.Path == "/healthz" {
 		if r.Method != http.MethodGet && r.Method != http.MethodHead {
 			writeGatewayError(w, http.StatusMethodNotAllowed, "invalid_request_error", "method not allowed")
