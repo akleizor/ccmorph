@@ -232,7 +232,20 @@ func (l *launcher) startAgentHop(o agentproxy.Options, extra string) (*agentHop,
 		return nil, "", err
 	}
 	o.Dir = filepath.Join(h.run, "agents")
-	o.Resolve = h.resolver(l)
+	resolve := h.resolver(l)
+	o.Resolve = resolve
+	// A session on a provider profile talks to its bridge through this proxy.
+	// Re-resolve that bridge per request so a bridge that died and restarted on
+	// another port (with a new key) is followed instead of 502ing from the
+	// launch-time Origin.
+	if o.Origin != nil && o.Profile != "" {
+		if f, ok := l.readQuiet(o.Profile); ok && f["type"] == "provider" {
+			profile := o.Profile
+			o.ResolveOrigin = func() (agentproxy.Target, error) {
+				return resolve(agentproxy.Pick{Word: profile})
+			}
+		}
+	}
 	o.Logf = func(format string, args ...any) {
 		h.logMu.Lock()
 		defer h.logMu.Unlock()

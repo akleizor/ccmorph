@@ -654,3 +654,174 @@ func TestProxyFailsClosed502WhenStrictPinMarkerHasNoPendingPick(t *testing.T) {
 		t.Fatalf("missing strict marker must 502 without hitting origin: status=%d originHit=%v", resp.StatusCode, originHit)
 	}
 }
+
+type originSeen struct {
+	path, key, auth, cookie, beta string
+}
+
+func newOriginServer(t *testing.T) (*httptest.Server, chan originSeen) {
+	t.Helper()
+	got := make(chan originSeen, 8)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		got <- originSeen{
+			path:   r.URL.Path,
+			key:    r.Header.Get("X-Api-Key"),
+			auth:   r.Header.Get("Authorization"),
+			cookie: r.Header.Get("Cookie"),
+			beta:   r.Header.Get("Anthropic-Beta"),
+		}
+		w.WriteHeader(http.StatusOK)
+		_, _ = io.WriteString(w, "ok")
+	}))
+	t.Cleanup(srv.Close)
+	return srv, got
+}
+
+func TestResolveOriginFollowsMovedBridgeAndChangedKey(t *testing.T) {
+	ca, err := LoadCA(filepath.Join(t.TempDir(), "ca"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	originSrv, originGot := newOriginServer(t)
+	movedSrv, movedGot := newOriginServer(t)
+	originURL, _ := url.Parse(originSrv.URL + "/base")
+	movedURL, _ := url.Parse(movedSrv.URL)
+
+	var (
+		resolved   Target
+		resolveErr error
+	)
+	released := make(chan struct{}, 16)
+	p, err := Start(ca, Options{
+		Dir: filepath.Join(t.TempDir(), "agents"), Origin: originURL, Profile: "gw", Logf: t.Logf,
+		ResolveOrigin: func() (Target, error) {
+			if resolveErr != nil {
+				return Target{}, resolveErr
+			}
+			tgt := resolved
+			if tgt.Base != nil {
+				tgt.Release = func() {
+					select {
+					case released <- struct{}{}:
+					default:
+					}
+				}
+			}
+			return tgt, nil
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer p.Close()
+
+	post := func(headers map[string]string) (int, string) {
+		t.Helper()
+		req, err := http.NewRequest(http.MethodPost, "http://127.0.0.1:"+itoa(p.Port())+"/v1/messages",
+			strings.NewReader(`{"model":"m"}`))
+		if err != nil {
+			t.Fatal(err)
+		}
+		for k, v := range headers {
+			req.Header.Set(k, v)
+		}
+		resp, err := (&http.Client{Transport: &http.Transport{Proxy: nil}}).Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer resp.Body.Close()
+		body, _ := io.ReadAll(resp.Body)
+		return resp.StatusCode, string(body)
+	}
+	waitOrigin := func(ch chan originSeen) originSeen {
+		t.Helper()
+		select {
+		case s := <-ch:
+			return s
+		case <-time.After(2 * time.Second):
+			t.Fatal("origin request was never received")
+			return originSeen{}
+		}
+	}
+	waitRelease := func() {
+		t.Helper()
+		select {
+		case <-released:
+		case <-time.After(2 * time.Second):
+			t.Fatal("resolved target was never released")
+		}
+	}
+
+	// Same bridge and key: the request is left exactly as it came.
+	resolved = Target{Base: originURL, Key: "k1"}
+	code, body := post(map[string]string{
+		"X-Api-Key": "k1", "Authorization": "Bearer k1",
+		"Cookie": "sid=1", "Anthropic-Beta": "oauth-2025-04-20,foo",
+	})
+	if code != http.StatusOK || body != "ok" {
+		t.Fatalf("same-origin status=%d body=%q, want 200 ok", code, body)
+	}
+	s := waitOrigin(originGot)
+	if s.path != "/base/v1/messages" || s.key != "k1" || s.auth != "Bearer k1" ||
+		s.cookie != "sid=1" || s.beta != "oauth-2025-04-20,foo" {
+		t.Fatalf("same-origin request was rewritten: %+v", s)
+	}
+	waitRelease()
+
+	// Same bridge, new key: the request is re-authenticated with the new key.
+	resolved = Target{Base: originURL, Key: "k2"}
+	code, body = post(map[string]string{
+		"X-Api-Key": "k1", "Authorization": "Bearer k1",
+		"Cookie": "sid=1", "Anthropic-Beta": "oauth-2025-04-20,foo",
+	})
+	if code != http.StatusOK || body != "ok" {
+		t.Fatalf("changed-key status=%d body=%q, want 200 ok", code, body)
+	}
+	s = waitOrigin(originGot)
+	if s.path != "/base/v1/messages" || s.key != "k2" || s.auth != "Bearer k2" ||
+		s.cookie != "" || s.beta != "foo" {
+		t.Fatalf("changed-key request was not re-authenticated: %+v", s)
+	}
+	waitRelease()
+
+	// Moved bridge: the request follows the new origin and key.
+	resolved = Target{Base: movedURL, Key: "k3"}
+	code, body = post(map[string]string{"X-Api-Key": "k1", "Authorization": "Bearer k1"})
+	if code != http.StatusOK || body != "ok" {
+		t.Fatalf("moved-origin status=%d body=%q, want 200 ok", code, body)
+	}
+	s = waitOrigin(movedGot)
+	if s.path != "/v1/messages" || s.key != "k3" || s.auth != "Bearer k3" {
+		t.Fatalf("moved-origin request did not follow the bridge: %+v", s)
+	}
+	select {
+	case extra := <-originGot:
+		t.Fatalf("old origin received a moved-bridge request: %+v", extra)
+	default:
+	}
+	waitRelease()
+
+	// Resolution error: keep the configured origin and the session's auth.
+	resolveErr = errors.New("bridge unavailable")
+	code, body = post(map[string]string{"X-Api-Key": "k1", "Authorization": "Bearer k1"})
+	if code != http.StatusOK || body != "ok" {
+		t.Fatalf("resolve-error status=%d body=%q, want 200 ok", code, body)
+	}
+	s = waitOrigin(originGot)
+	if s.path != "/base/v1/messages" || s.key != "k1" || s.auth != "Bearer k1" {
+		t.Fatalf("resolve error changed the session route: %+v", s)
+	}
+	resolveErr = nil
+
+	// No auth header: the resolved key is applied.
+	resolved = Target{Base: originURL, Key: "k1"}
+	code, body = post(nil)
+	if code != http.StatusOK || body != "ok" {
+		t.Fatalf("missing-auth status=%d body=%q, want 200 ok", code, body)
+	}
+	s = waitOrigin(originGot)
+	if s.key != "k1" || s.auth != "Bearer k1" {
+		t.Fatalf("missing auth was not supplied from the resolved target: %+v", s)
+	}
+	waitRelease()
+}

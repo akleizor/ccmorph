@@ -33,6 +33,11 @@ type Options struct {
 	// Resolve is where a pick is served; an error leaves the request on the
 	// session's own route.
 	Resolve func(Pick) (Target, error)
+	// ResolveOrigin, when set, re-resolves the session's own endpoint for a
+	// request that would go to Origin, so a provider bridge that died and
+	// restarted on another port and key is followed instead of the cached dead
+	// one. An error keeps the configured Origin.
+	ResolveOrigin func() (Target, error)
 	// Logf records a routing decision; never a credential.
 	Logf func(format string, args ...any)
 	// Origin is where a request that names no host goes: the session's own
@@ -346,6 +351,26 @@ func (p *Proxy) forward(w http.ResponseWriter, r *http.Request, u *url.URL) {
 			d.billedProfile = p.Profile
 		}
 	}
+	if p.Edge == nil && p.Origin != nil && p.ResolveOrigin != nil && d.target == nil &&
+		u.Scheme == p.Origin.Scheme && u.Host == p.Origin.Host {
+		t, err := p.ResolveOrigin()
+		if err != nil {
+			p.Logf("agent proxy: session route %s: %v", p.Profile, err)
+		} else if t.Base != nil {
+			if sameOriginBase(t.Base, p.Origin) && requestCarriesKey(r.Header, t.Key) {
+				// Same bridge and credential as the launch: leave the request
+				// exactly as it came. Only a moved bridge or changed key takes
+				// the refreshed target and its auth.
+				if t.Release != nil {
+					t.Release()
+				}
+			} else {
+				d.url = join(t.Base, &url.URL{Path: strings.TrimPrefix(u.Path, originPath(p.Origin)), RawQuery: u.RawQuery})
+				d.target = &t
+				d.pick = Pick{Word: p.Profile}
+			}
+		}
+	}
 	if limit, spent, exceeded := p.gateBudget(d, d.billedProfile); exceeded {
 		p.Logf("agent proxy: blocked %s %s on %s (monthly budget $%.2f / $%.2f)", r.Method, u.Path, d.billedProfile, spent, limit)
 		writeBudgetError(w, d.billedProfile, spent, limit)
@@ -591,6 +616,38 @@ func originPath(o *url.URL) string {
 		return ""
 	}
 	return strings.TrimSuffix(o.Path, "/")
+}
+
+// sameOriginBase reports whether a and b name the same scheme, host and base path
+// (a trailing slash aside), the parts a request's URL is joined under.
+func sameOriginBase(a, b *url.URL) bool {
+	return a.Scheme == b.Scheme && a.Host == b.Host &&
+		strings.TrimSuffix(a.Path, "/") == strings.TrimSuffix(b.Path, "/")
+}
+
+// requestCarriesKey reports whether the request already authenticates with key:
+// its x-api-key, when present, and its bearer Authorization, when present, both
+// name key. A request with neither does not qualify, so the resolved target's
+// own auth headers are applied.
+func requestCarriesKey(h http.Header, key string) bool {
+	if key == "" {
+		return false
+	}
+	seen := false
+	if k := h.Get("X-Api-Key"); k != "" {
+		if k != key {
+			return false
+		}
+		seen = true
+	}
+	if a := h.Get("Authorization"); a != "" {
+		scheme, tok, ok := strings.Cut(a, " ")
+		if !ok || !strings.EqualFold(scheme, "Bearer") || tok != key {
+			return false
+		}
+		seen = true
+	}
+	return seen
 }
 
 func isInference(path string) bool {
