@@ -79,7 +79,7 @@ var bridgeDrivers = []BridgeDriver{
 	},
 	{
 		Binary: "cliproxyapi", Start: startClipBridge,
-		missingBinary: func() string { return "cliproxyapi not found — install it: " + ClipInstallStep() },
+		missingBinary: func() string { return "cliproxyapi not found — install it: " + gatewayInstallStep() },
 		ownsArgv:      func(argv []string, tmp string) bool { return slices.Contains(argv, filepath.Join(tmp, "config.yaml")) },
 		namesDir:      func(line, tmp string) bool { return strings.Contains(line, filepath.Join(tmp, "config.yaml")) },
 		stale:         staleProxy, replaceBeforeStart: true, UsesAuthDir: true,

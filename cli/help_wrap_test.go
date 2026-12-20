@@ -10,6 +10,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/akleizor/ccmorph/adapter"
 	"github.com/akleizor/ccmorph/ctxwindow"
 	"github.com/akleizor/ccmorph/router"
 	"github.com/akleizor/ccmorph/util/paths"
@@ -738,4 +739,15 @@ func overviewRowText(t *testing.T, page, label string, width int) string {
 	}
 	t.Fatalf("no %q row on the %d-column overview:\n%s", label, width, page)
 	return ""
+}
+
+// The add help page names the same machine install step the add wizard's More
+// row prints, so the page and the menu cannot disagree.
+func TestHelpAddNamesTheTranslatorInstallStep(t *testing.T) {
+	t.Setenv("PATH", t.TempDir())
+	piped := helpPage(t, "add", 0)
+	want := "  Install it: " + adapter.ClipInstallStep() + ", then run: ccmorph add <profile>."
+	if !strings.Contains(piped, want) {
+		t.Fatalf("help add %q, want it to contain %q", piped, want)
+	}
 }

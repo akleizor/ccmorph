@@ -16,7 +16,6 @@ import (
 	"github.com/akleizor/ccmorph/ordjson"
 	"github.com/akleizor/ccmorph/quirks"
 	"github.com/akleizor/ccmorph/shim"
-	"github.com/akleizor/ccmorph/util"
 )
 
 // q is a value as a YAML double-quoted scalar: Python's json.dumps escaping
@@ -337,9 +336,9 @@ openai-compatibility:
 // 8.0.x alike. A missing or unparseable version counts as new: omitting the block
 // is the safe shape there.
 func cloakNeverFor(path string) bool {
-	return cloakNeverForBanner(util.ClipBanner(path))
+	return cloakNeverForBanner(ClipBanner(path))
 }
 
 func cloakNeverForBanner(out string) bool {
-	return util.BannerBelow(out, 8, 0, 34)
+	return BannerBelow(out, 8, 0, 34)
 }
