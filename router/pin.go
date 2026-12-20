@@ -17,19 +17,25 @@ import (
 	"github.com/akleizor/ccmorph/util/modelid"
 )
 
-// agentPin is an explicit caller-specified route from a leading `@ccmorph`
-// directive line in an Agent/Task tool prompt:
+// agentPin is a leading `@ccmorph` directive line in an Agent/Task tool prompt:
 //
-//	@ccmorph <profile>[/<model>] [effort=<level>]
-//	<task prompt>
+//	@ccmorph <profile>[/<model>] [effort=<level>]   # explicit strict route pin
+//	@ccmorph <domain>[/<tier>] [effort=<level>]     # auto-router domain/tier hint
 //
-// Key=value forms (`profile=...`, `model=...`, `effort=...`) are also accepted.
+// Key=value forms (`profile=...`, `model=...`, `domain=...`, `tier=...`,
+// `effort=...`) are also accepted. Explicit pins and domain/tier hints cannot
+// be combined in one directive.
 type agentPin struct {
-	Profile string
-	Model   string
-	Effort  string
-	Prompt  string // prompt with the directive line and leading blank lines stripped
+	Profile          string
+	Model            string
+	Domain           string
+	Tier             string
+	Effort           string
+	Prompt           string // prompt with the directive line and leading blank lines stripped
+	positionalDomain bool
 }
+
+func (p agentPin) isHint() bool { return p.Domain != "" || p.Tier != "" }
 
 func (p agentPin) label() string {
 	s := p.Profile
@@ -42,11 +48,23 @@ func (p agentPin) label() string {
 	return s
 }
 
-var errPinNoProfile = errors.New("ccmorph: @ccmorph directive requires a profile (usage: @ccmorph <profile>[/<model>] [effort=<level>])")
+var errPinNoProfile = errors.New("ccmorph: @ccmorph directive requires a profile or domain/tier (usage: @ccmorph <profile>[/<model>] [effort=<level>] or @ccmorph <domain>[/<tier>] [effort=<level>])")
 
 func inputString(m map[string]any, k string) string {
 	s, _ := m[k].(string)
 	return s
+}
+
+func cloneToolInput(toolInput map[string]any, prompt, effort string) map[string]any {
+	input := make(map[string]any, len(toolInput)+2)
+	for k, v := range toolInput {
+		input[k] = v
+	}
+	input["prompt"] = prompt
+	if effort != "" {
+		input["effort"] = effort
+	}
+	return input
 }
 
 // parseAgentPin parses a leading `@ccmorph` directive on the first line of
@@ -82,33 +100,60 @@ func parseAgentPin(prompt string) (pin agentPin, found bool, err error) {
 					return agentPin{}, true, errors.New("ccmorph: @ccmorph directive names model more than once")
 				}
 				pin.Model = v
+			case "domain":
+				if pin.Domain != "" {
+					return agentPin{}, true, errors.New("ccmorph: @ccmorph directive names domain more than once")
+				}
+				pin.Domain = v
+			case "tier":
+				if pin.Tier != "" {
+					return agentPin{}, true, errors.New("ccmorph: @ccmorph directive names tier more than once")
+				}
+				pin.Tier = v
 			case "effort":
 				if pin.Effort != "" {
 					return agentPin{}, true, errors.New("ccmorph: @ccmorph directive names effort more than once")
 				}
 				pin.Effort = v
 			default:
-				return agentPin{}, true, fmt.Errorf("ccmorph: @ccmorph directive has unknown option %q (supported: profile, model, effort)", k)
+				return agentPin{}, true, fmt.Errorf("ccmorph: @ccmorph directive has unknown option %q (supported: profile, model, domain, tier, effort)", k)
 			}
 			continue
 		}
-		if pin.Profile != "" {
+		if pin.Profile != "" || pin.Domain != "" {
 			return agentPin{}, true, fmt.Errorf("ccmorph: @ccmorph directive has unexpected argument %q", tok)
 		}
-		p, m, hasSlash := strings.Cut(tok, "/")
-		pin.Profile = p
+		left, right, hasSlash := strings.Cut(tok, "/")
+		if !hasSlash && slices.Contains(Domains, left) {
+			pin.Domain, pin.positionalDomain = left, true
+			continue
+		}
+		if hasSlash && slices.Contains(Domains, left) && slices.Contains(Tiers, right) {
+			if pin.Tier != "" {
+				return agentPin{}, true, errors.New("ccmorph: @ccmorph directive names tier more than once")
+			}
+			pin.Domain, pin.Tier, pin.positionalDomain = left, right, true
+			continue
+		}
+		pin.Profile = left
 		if hasSlash {
-			if m == "" {
+			if right == "" {
 				return agentPin{}, true, errors.New("ccmorph: @ccmorph directive has empty model after '/'")
 			}
 			if pin.Model != "" {
 				return agentPin{}, true, errors.New("ccmorph: @ccmorph directive names model more than once")
 			}
-			pin.Model = m
+			pin.Model = right
 		}
 	}
-	if pin.Profile == "" {
+	if pin.Profile == "" && !pin.isHint() {
 		return agentPin{}, true, errPinNoProfile
+	}
+	if (pin.Profile != "" || pin.Model != "") && pin.isHint() {
+		return agentPin{}, true, errors.New("ccmorph: @ccmorph directive cannot combine profile/model with domain/tier")
+	}
+	if err := (Request{Domain: pin.Domain, Tier: pin.Tier}).validateDomainTier(); err != nil {
+		return agentPin{}, true, fmt.Errorf("ccmorph: @ccmorph directive: %v", err)
 	}
 	if pin.Effort != "" && !slices.Contains(profile.Efforts, pin.Effort) {
 		return agentPin{}, true, fmt.Errorf("ccmorph: @ccmorph directive has invalid effort %q (valid: %s)", pin.Effort, profile.EffortList())
@@ -222,14 +267,7 @@ func routeAgentPin(w io.Writer, sessionID string, toolInput map[string]any, pin 
 		return
 	}
 
-	input := make(map[string]any, len(toolInput)+2)
-	for k, v := range toolInput {
-		input[k] = v
-	}
-	input["prompt"] = pin.Prompt
-	if pin.Effort != "" {
-		input["effort"] = pin.Effort
-	}
+	input := cloneToolInput(toolInput, pin.Prompt, pin.Effort)
 
 	allow := func(alias, via string) {
 		if alias != "" {

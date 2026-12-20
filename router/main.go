@@ -506,10 +506,6 @@ func task(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 		fmt.Fprintln(stderr, "ccmorph: router:", err)
 		return 2
 	}
-	if r.Domain != "" && !slices.Contains(Domains, r.Domain) || r.Tier != "" && Efforts[r.Tier] == "" {
-		fmt.Fprintln(stderr, "ccmorph: router: --domain is one of", strings.Join(Domains, ", "), "and --tier one of", strings.Join(Tiers, ", "))
-		return 2
-	}
 	if !dryRun {
 		ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGTERM, os.Interrupt)
 		defer stop()
