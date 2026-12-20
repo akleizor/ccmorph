@@ -7,6 +7,17 @@
 
 ## Unreleased
 
+## v0.6.45 — 2026-12-21
+
+### Added
+
+- `router`: bundle zero-key daily benchmark snapshots fetched automatically from the `benchmarks` branch (`DefaultBenchmarksURL`, 12h TTL cache + background refresh, offline fallback `share/benchmarks.json`, override or disable via `--benchmarks-url`) with daily GitHub Actions refresh workflow (`scripts/fetch-benchmarks.py`) (#1622).
+- `router`: introduce `DomainSpec` separating tiered domains (`code`, `mechanical` → `small`/`mid`/`top`) from flat domains (`writing`, `vision`, `design`, `search`, `x`, `image_gen` → single floor, no tier); refuse explicit `--tier` or `domain:tier` rulers on flat domains, skip classification when a flat domain is explicitly given, and escalate flat rulers from newest `sonnet` to newest `opus` when a metric lacks a `sonnet` score (#1622).
+
+### Changed
+
+- `router`: rename `kind`/`kinds` to `domain`/`domains` across CLI (`--domain`), `router.json` (`domains`), ledger rows (`domain`), classifier prompts, plugin skill, zsh completions, and docs (#1622).
+
 ## v0.6.44 — 2026-12-20
 
 ### Added
