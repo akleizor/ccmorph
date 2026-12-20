@@ -921,6 +921,20 @@ and fails closed (`deny` / 502) if the requested profile cannot be served — an
 explicit pin never silently falls back to another profile or model, and works even
 when automatic routing is turned off.
 
+To steer the automatic router without pinning a specific profile or model (skipping
+the task classifier), put a domain/tier hint on the first line of `prompt`:
+
+```
+@ccmorph <domain>[/<tier>] [effort=<level>]
+
+<task prompt>
+```
+
+Key=value forms (`@ccmorph domain=... [tier=...] [effort=...]`) are also accepted.
+Tiered domains (`code`, `mechanical`) accept `small`, `mid`, or `top`; flat domains
+(`writing`, `vision`, `design`, `search`, `x`, `image_gen`) reject a tier. `PreToolUse`
+strips the directive line before the subagent sees the prompt.
+
 ### Prerequisites
 
 Add at least two profiles first (for example, a Claude subscription plus a free

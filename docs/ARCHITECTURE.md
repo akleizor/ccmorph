@@ -2179,7 +2179,10 @@ line in `prompt` (`router/pin.go`): `PreToolUse` strips that line from `updatedI
 bypasses auto-router restrictions, stages a `Strict: true` pick when routed through
 edge or `agentproxy` (matching both `messages[0]` and a forked subagent's last
 message in `agentproxy.Claim`), and denies loudly rather than silently falling back
-if the requested target cannot be served.
+if the requested target cannot be served. A caller can instead hint the task's
+domain and tier without pinning a model via `@ccmorph <domain>[/<tier>] [effort=<level>]`
+(or `domain=... tier=... effort=...`): `PreToolUse` strips the line and passes
+the domain/tier into `Decide()`, skipping the classifier when both are known.
 
 For standalone CLI delegation outside Claude Code, `ccmorph router dispatch`
 runs a brief through `ccmorph run <profile> --model <id> -- --effort <e>

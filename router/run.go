@@ -54,7 +54,13 @@ type Request struct {
 }
 
 func (r Request) validateDomainTier() error {
-	if r.Domain != "" && slices.Contains(Domains, r.Domain) && !IsTiered(r.Domain) && r.Tier != "" {
+	if r.Domain != "" && !slices.Contains(Domains, r.Domain) {
+		return fmt.Errorf("unknown domain %q (valid: %s)", r.Domain, strings.Join(Domains, ", "))
+	}
+	if r.Tier != "" && !slices.Contains(Tiers, r.Tier) {
+		return fmt.Errorf("invalid tier %q (valid: %s)", r.Tier, strings.Join(Tiers, ", "))
+	}
+	if r.Domain != "" && !IsTiered(r.Domain) && r.Tier != "" {
 		return fmt.Errorf("domain %q is not tiered; omit --tier", r.Domain)
 	}
 	return nil
@@ -277,9 +283,6 @@ func Dispatch(ctx context.Context, r Request, cwd string) Outcome {
 	}
 	if err := r.validateDomainTier(); err != nil {
 		return fail(err.Error())
-	}
-	if r.Domain != "" && !slices.Contains(Domains, r.Domain) || r.Tier != "" && Efforts[r.Tier] == "" {
-		return fail("the router needs a valid domain and tier")
 	}
 	prompt := r.Prompt
 	c, err := LoadConfig()

@@ -6,6 +6,8 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
@@ -672,4 +674,196 @@ func TestPreToolUseStrictPinEdgeCasesAndHardening(t *testing.T) {
 	if hso := decodeHookOutput(t, out.String()); hso["permissionDecision"] != "deny" {
 		t.Fatalf("edge account fork bare tier without account-tiers.json must deny upfront: %#v", hso)
 	}
+}
+
+func TestParseAgentDomainAndTierHints(t *testing.T) {
+	t.Run("valid domain and tier forms", func(t *testing.T) {
+		cases := []struct {
+			in      string
+			profile string
+			model   string
+			domain  string
+			tier    string
+			effort  string
+			prompt  string
+		}{
+			{in: "@ccmorph writing\n\nSummarize notes", domain: "writing", prompt: "Summarize notes"},
+			{in: "@ccmorph code/small\nRename helper", domain: "code", tier: "small", prompt: "Rename helper"},
+			{in: "@ccmorph mechanical/top effort=high\nBulk edit", domain: "mechanical", tier: "top", effort: "high", prompt: "Bulk edit"},
+			{in: "@ccmorph domain=vision effort=low\nInspect shot", domain: "vision", effort: "low", prompt: "Inspect shot"},
+			{in: "@ccmorph domain=code tier=mid\nFix race", domain: "code", tier: "mid", prompt: "Fix race"},
+			{in: "@ccmorph tier=small\nQuick check", tier: "small", prompt: "Quick check"},
+			{in: "@ccmorph code\nClassify tier", domain: "code", prompt: "Classify tier"},
+			{in: "@ccmorph x\nFind posts", domain: "x", prompt: "Find posts"},
+			// Profile named like a domain paired with a model ID still parses as an explicit pin.
+			{in: "@ccmorph x/grok-4\nExplicit pin", profile: "x", model: "grok-4", prompt: "Explicit pin"},
+		}
+		for _, tc := range cases {
+			pin, found, err := parseAgentPin(tc.in)
+			if !found || err != nil {
+				t.Fatalf("%q: found=%v err=%v", tc.in, found, err)
+			}
+			if pin.Profile != tc.profile || pin.Model != tc.model || pin.Domain != tc.domain ||
+				pin.Tier != tc.tier || pin.Effort != tc.effort || pin.Prompt != tc.prompt {
+				t.Fatalf("%q: got %+v", tc.in, pin)
+			}
+			wantHint := tc.domain != "" || tc.tier != ""
+			if pin.isHint() != wantHint {
+				t.Fatalf("%q: isHint=%v want %v", tc.in, pin.isHint(), wantHint)
+			}
+		}
+	})
+
+	t.Run("invalid domain and tier directives", func(t *testing.T) {
+		for _, bad := range []string{
+			"@ccmorph writing/mid\nSummarize",
+			"@ccmorph domain=writing tier=mid\nSummarize",
+			"@ccmorph domain=bogus\nWork",
+			"@ccmorph tier=huge\nWork",
+			"@ccmorph llmgate/m domain=code\nWork",
+			"@ccmorph code/small profile=llmgate\nWork",
+			"@ccmorph model=m tier=small\nWork",
+			"@ccmorph domain=code domain=writing\nWork",
+			"@ccmorph code/small tier=mid\nWork",
+			"@ccmorph writing",
+			"@ccmorph domain=code\n   \n",
+		} {
+			if _, found, err := parseAgentPin(bad); !found || err == nil {
+				t.Errorf("%q: want found=true err!=nil, got found=%v err=%v", bad, found, err)
+			}
+		}
+	})
+}
+
+func TestPreToolUseDomainAndTierHints(t *testing.T) {
+	t.Run("flat and tiered hints skip classifier, strip directive, and route through Decide", func(t *testing.T) {
+		hookEnv(t, true)
+		t.Setenv(modelid.TierEnvKey("haiku"), "claude-haiku-4-5")
+		t.Setenv(modelid.TierEnvKey("sonnet"), "claude-sonnet-5-5")
+		srv := httptest.NewServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) {
+			t.Error("explicit domain/tier hint must not call decider")
+		}))
+		defer srv.Close()
+		cfg, err := LoadConfig()
+		if err != nil {
+			t.Fatal(err)
+		}
+		cfg.Decider = &Decider{URL: srv.URL}
+		if err := writeJSON(ConfigPath(), cfg); err != nil {
+			t.Fatal(err)
+		}
+
+		// 1. Flat domain hint routes natively, strips prompt, logs domain="writing", tier="".
+		var out bytes.Buffer
+		PreToolUse(strings.NewReader(`{"session_id":"s1","tool_name":"Agent","tool_use_id":"tu-w","tool_input":{"prompt":"@ccmorph writing\n\nSummarize this doc","description":"write"}}`), &out)
+		hso := decodeHookOutput(t, out.String())
+		if hso["permissionDecision"] == "deny" {
+			t.Fatalf("unexpected deny: %#v", hso)
+		}
+		upd, _ := hso["updatedInput"].(map[string]any)
+		if upd["prompt"] != "Summarize this doc" || upd["effort"] != "medium" {
+			t.Fatalf("writing updatedInput = %#v", upd)
+		}
+		if ctx, _ := hso["additionalContext"].(string); !strings.Contains(ctx, "router: writing → ") {
+			t.Fatalf("additionalContext = %q, want flat writing label", ctx)
+		}
+
+		// 2. Tiered domain/tier hint routes natively with effort override and logs domain="code", tier="small".
+		out.Reset()
+		PreToolUse(strings.NewReader(`{"session_id":"s1","tool_name":"Agent","tool_use_id":"tu-cs","tool_input":{"prompt":"@ccmorph code/small effort=low\nRename foo to bar","description":"rename"}}`), &out)
+		hso2 := decodeHookOutput(t, out.String())
+		if hso2["permissionDecision"] == "deny" {
+			t.Fatalf("unexpected deny: %#v", hso2)
+		}
+		upd2, _ := hso2["updatedInput"].(map[string]any)
+		if upd2["prompt"] != "Rename foo to bar" || upd2["effort"] != "low" {
+			t.Fatalf("code/small updatedInput = %#v", upd2)
+		}
+		if ctx, _ := hso2["additionalContext"].(string); !strings.Contains(ctx, "router: code/small → ") {
+			t.Fatalf("additionalContext = %q, want code/small label", ctx)
+		}
+		rows := readRows(ledgerPath())
+		if len(rows) != 2 || rows[0]["domain"] != "writing" || rows[0]["tier"] != "" || rows[1]["domain"] != "code" || rows[1]["tier"] != "small" {
+			t.Fatalf("ledger rows = %#v", rows)
+		}
+	})
+
+	t.Run("cross-profile agentproxy hint stages stripped prompt so Claim matches", func(t *testing.T) {
+		hookEnv(t, true)
+		proxyDir := filepath.Join(t.TempDir(), "agents")
+		t.Setenv(agentproxy.DirEnv, proxyDir)
+		// Force cross-profile pick by giving `there` the free class so it beats `here`.
+		cfg, err := LoadConfig()
+		if err != nil {
+			t.Fatal(err)
+		}
+		cfg.Profiles = map[string]ProfileConfig{"there": {Class: "free"}, "here": {Class: "api"}}
+		if err := writeJSON(ConfigPath(), cfg); err != nil {
+			t.Fatal(err)
+		}
+		var out bytes.Buffer
+		PreToolUse(strings.NewReader(`{"session_id":"s1","tool_name":"Agent","tool_use_id":"tu-p","tool_input":{"prompt":"@ccmorph domain=writing\nDraft release note","description":"draft"}}`), &out)
+		hso := decodeHookOutput(t, out.String())
+		upd, _ := hso["updatedInput"].(map[string]any)
+		if upd["prompt"] != "Draft release note" {
+			t.Fatalf("updatedInput = %#v", upd)
+		}
+		body, _ := json.Marshal(map[string]any{
+			"model":    "claude-sonnet-5-5",
+			"messages": []any{map[string]any{"role": "user", "content": "Draft release note"}},
+		})
+		if pick, ok := agentproxy.Claim(proxyDir, "s1", "a1", body, time.Now()); !ok || pick.Word != "there" {
+			t.Fatalf("claimed pick = %+v ok=%v, want profile there via stripped prompt", pick, ok)
+		}
+	})
+
+	t.Run("invalid flat-tier hint denies loudly; disabled router strips hint without leaking", func(t *testing.T) {
+		hookEnv(t, false)
+		var out bytes.Buffer
+		PreToolUse(strings.NewReader(`{"session_id":"s1","tool_name":"Agent","tool_use_id":"tu-bad","tool_input":{"prompt":"@ccmorph writing/mid\nSummarize"}}`), &out)
+		if hso := decodeHookOutput(t, out.String()); hso["permissionDecision"] != "deny" {
+			t.Fatalf("flat domain with tier must deny loudly: %#v", hso)
+		}
+
+		out.Reset()
+		PreToolUse(strings.NewReader(`{"session_id":"s1","tool_name":"Agent","tool_use_id":"tu-off","tool_input":{"prompt":"@ccmorph code/small effort=low\nRename var"}}`), &out)
+		hsoOff := decodeHookOutput(t, out.String())
+		if hsoOff["permissionDecision"] == "deny" {
+			t.Fatalf("valid hint when router disabled must not deny: %#v", hsoOff)
+		}
+		updOff, _ := hsoOff["updatedInput"].(map[string]any)
+		if updOff["prompt"] != "Rename var" || updOff["effort"] != "low" {
+			t.Fatalf("disabled router must still strip hint line: %#v", updOff)
+		}
+	})
+
+	t.Run("bare positional token colliding with a profile name denies until disambiguated", func(t *testing.T) {
+		root := hookEnv(t, true)
+		if err := os.WriteFile(filepath.Join(root, "x.conf"), []byte("type=apikey\nbase_url=https://x.example\napi_key=k\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		t.Setenv(agentproxy.DirEnv, filepath.Join(t.TempDir(), "agents"))
+
+		var out bytes.Buffer
+		PreToolUse(strings.NewReader(`{"session_id":"s1","tool_name":"Agent","tool_use_id":"tu-amb","tool_input":{"prompt":"@ccmorph x\nCheck posts"}}`), &out)
+		hso := decodeHookOutput(t, out.String())
+		if hso["permissionDecision"] != "deny" {
+			t.Fatalf("ambiguous @ccmorph x when profile x exists must deny: %#v", hso)
+		}
+		if reason, _ := hso["permissionDecisionReason"].(string); !strings.Contains(reason, "profile=x") || !strings.Contains(reason, "domain=x") {
+			t.Fatalf("reason %q must tell caller how to disambiguate", reason)
+		}
+
+		// Explicit profile=x pins profile x; explicit domain=x hints domain x.
+		out.Reset()
+		PreToolUse(strings.NewReader(`{"session_id":"s1","tool_name":"Agent","tool_use_id":"tu-prof","tool_input":{"prompt":"@ccmorph profile=x\nCheck posts"}}`), &out)
+		if hso := decodeHookOutput(t, out.String()); hso["permissionDecision"] == "deny" {
+			t.Fatalf("explicit profile=x must pin without ambiguity: %#v", hso)
+		}
+		out.Reset()
+		PreToolUse(strings.NewReader(`{"session_id":"s1","tool_name":"Agent","tool_use_id":"tu-dom","tool_input":{"prompt":"@ccmorph domain=x\nCheck posts"}}`), &out)
+		if hso := decodeHookOutput(t, out.String()); hso["permissionDecision"] == "deny" {
+			t.Fatalf("explicit domain=x must hint without ambiguity: %#v", hso)
+		}
+	})
 }
