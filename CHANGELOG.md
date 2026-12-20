@@ -7,6 +7,12 @@
 
 ## Unreleased
 
+## v0.6.46 — 2026-12-21
+
+### Added
+
+- `router`: support `@ccmorph <domain>[/<tier>] [effort=<level>]` and `@ccmorph domain=... [tier=...] [effort=...]` auto-router hints on the first line of `Agent`/`Task` prompts — skipping the task classifier when domain and tier are known, rejecting tiers on flat domains, denying ambiguous bare positional tokens that collide with a configured profile name, and stripping the directive line on every exit so it never leaks into the subagent prompt (#1628).
+
 ## v0.6.45 — 2026-12-21
 
 ### Added
