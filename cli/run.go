@@ -888,7 +888,7 @@ func pluginDirs(libDir string) string {
 }
 
 func sessionPluginDirs(libDir string, withRouter bool) string {
-	share := filepath.Join(filepath.Dir(libDir), "share")
+	share := stableShare(libDir)
 	dirs := prefixed(withoutOwn(os.Getenv("CLAUDE_CODE_PLUGIN_DIRS"), share)) + filepath.Join(share, "claude-plugin")
 	if withRouter {
 		dirs += ":" + filepath.Join(share, "claude-plugin-router")
@@ -896,18 +896,53 @@ func sessionPluginDirs(libDir string, withRouter bool) string {
 	return dirs
 }
 
+// stableShare is the share/ directory a session's inline plugin registration
+// names: under Homebrew the stable <prefix>/opt/ccmorph share, the link brew
+// re-points at every upgrade, so a session that outlives the version that
+// launched it still loads its plugin and the core beside it. The opt path is
+// taken only when ccmorph's plugin sits behind it; a Cellar-shaped path
+// without the link is not a brew install, and every other layout keeps its own
+// share. It is the plugin-path half of stableCore's rule: what a session
+// freezes at launch must survive the upgrade that moves the keg.
+func stableShare(libDir string) string {
+	share := filepath.Join(filepath.Dir(libDir), "share")
+	if m := brewCellarRE.FindStringSubmatch(share); m != nil {
+		stable := filepath.Clean(m[1] + "/opt/ccmorph" + m[2])
+		if paths.IsDir(filepath.Join(stable, "claude-plugin")) {
+			return stable
+		}
+	}
+	return share
+}
+
 // withoutOwn drops ccmorph's own plugin entries from an inherited plugin path,
 // keeping every other entry: a nested session re-adds them below, so they are
-// never duplicated, and the router's entry is the guard's alone.
+// never duplicated, and the router's entry is the guard's alone. A parent
+// launched before an upgrade names its plugin under the versioned Cellar dir;
+// that is the same install as the stable share this launch adds, so it is
+// dropped too rather than loaded as a second, gone copy.
 func withoutOwn(value, share string) string {
-	own := map[string]bool{filepath.Join(share, "claude-plugin"): true, filepath.Join(share, "claude-plugin-router"): true}
 	kept := []string{}
 	for _, d := range strings.Split(value, ":") {
-		if d != "" && !own[d] {
+		if d != "" && !ownPlugin(d, share, "claude-plugin") && !ownPlugin(d, share, "claude-plugin-router") {
 			kept = append(kept, d)
 		}
 	}
 	return strings.Join(kept, ":")
+}
+
+// ownPlugin reports whether dir is one of ccmorph's plugins under share's
+// spelling or the versioned Cellar spelling the same brew install carried
+// before an upgrade.
+func ownPlugin(dir, share, name string) bool {
+	dir, want := filepath.Clean(dir), filepath.Join(share, name)
+	if dir == want {
+		return true
+	}
+	if m := brewCellarRE.FindStringSubmatch(dir); m != nil {
+		return filepath.Clean(m[1]+"/opt/ccmorph"+m[2]) == want
+	}
+	return false
 }
 
 func prefixed(s string) string {
@@ -1809,6 +1844,11 @@ func (l *launcher) route(penv []string, port, key string, adapter bool) ([]strin
 // launch from an installed build writes the hook. The command is built by
 // settingscompose's one builder, which also matches it, so the spelling and
 // the recognition cannot drift (#638).
+//
+// A kept hook under brew's versioned Cellar dir is the one record of where
+// the install was. It is re-pointed onto the stable opt link beside that path
+// when the link answers: the version it names is the one an upgrade removed,
+// and the session that still runs must not keep running it.
 func (l *launcher) usageHookFor(name, typ, usageRoute string) string {
 	pricing := usagePricing(typ, usageRoute)
 	if pricing == "" {
@@ -1820,8 +1860,13 @@ func (l *launcher) usageHookFor(name, typ, usageRoute string) string {
 		// outside the install never freezes its location into a live profile
 		// (#987). A profile that already carries a hook keeps that command —
 		// the fold re-lays the same line — and one that carries none gets
-		// none. The next launch from an installed build writes the hook.
-		return l.currentUsageHook(name)
+		// none. The next launch from an installed build writes the hook. A
+		// kept Cellar hook whose stable opt link answers is re-pointed first.
+		current := l.currentUsageHook(name)
+		if stable := stableCellarCore(settingscompose.UsageCore(current)); stable != "" {
+			return settingscompose.UsageHookCommand(stable, name, pricing)
+		}
+		return current
 	}
 	return settingscompose.UsageHookCommand(core, name, pricing)
 }
@@ -1904,6 +1949,24 @@ func stableCore(libexec string) string {
 		return core // this launch runs from the install: its own path is the stable one
 	}
 	return installed
+}
+
+// stableCellarCore is the core behind brew's stable opt link beside a core path
+// under the versioned Cellar dir, or "" when core is not Cellar-shaped or no
+// core sits behind that link (then there is no install there to name). A
+// profile's live usage hook is the one record a launch outside the install has
+// of where its install was, so a hook left naming the version an upgrade
+// removed is re-pointed onto the link that survived it.
+func stableCellarCore(core string) string {
+	m := brewCellarRE.FindStringSubmatch(core)
+	if m == nil {
+		return ""
+	}
+	stable := filepath.Clean(m[1] + "/opt/ccmorph" + m[2])
+	if !paths.IsFile(stable) {
+		return ""
+	}
+	return stable
 }
 
 // usagePricing is the models.dev provider slice a launch's usage rows are priced

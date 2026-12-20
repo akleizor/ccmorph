@@ -386,6 +386,8 @@ def test_a_launch_repoints_a_stale_cellar_hook_onto_the_stable_path(tmp_path):
     stable = str(opt / "libexec/libexec/ccmorph-core") + \
         " usage-row --profile sub --pricing anthropic"
     assert box.hooks() == [stable], (box.hooks(), box.log())
+    assert usage_hooks(box.state) == {("sub", event): stable for event in HOOK_EVENTS}, \
+        usage_hooks(box.state)
     assert len(box.wait_rows(1)) == 1, "the re-pointed hook must run and write the turn's row"
 
 
@@ -438,6 +440,53 @@ def usage_hooks(state):
                     if " usage-row " in h.get("command", ""):
                         found[(profile.name, event)] = h["command"]
     return found
+
+
+def test_a_launch_outside_the_install_heals_a_dead_cellar_hook(tmp_path):
+    """A profile's SessionStart hook outlives the version that wrote it: the
+    upgrade deletes that Cellar keg, while brew's opt link names the new one.
+    A launch from a build outside the install (no $HOMEBREW_PREFIX, no
+    config-dir install) used to keep the dead command verbatim, so the next
+    session's SessionStart hook ran a missing file. It must re-point the hook
+    onto the stable keg its own command names, and that hook must run and
+    record its cursor."""
+    box = Box(tmp_path / "home", install=False)
+    box.conf("sub", "type=sub\nemail=me@example.invalid\n")
+    brew = tmp_path / "brew"
+    keg = brew / "Cellar/ccmorph/0.6.15/libexec"
+    (keg / "libexec").mkdir(parents=True)
+    shutil.copy2(ROOT / "libexec/ccmorph-core", keg / "libexec/ccmorph-core")
+    (keg / "libexec/ccmorph-core").chmod(0o755)
+    opt = brew / "opt/ccmorph"
+    opt.parent.mkdir(parents=True)
+    opt.symlink_to(brew / "Cellar/ccmorph/0.6.15")
+    dead = str(brew / "Cellar/ccmorph/0.6.14/libexec/libexec/ccmorph-core") + \
+        " usage-row --profile sub --pricing anthropic"
+    profile = box.state / "profiles/sub"
+    profile.mkdir(parents=True)
+    (profile / "settings.json").write_text(json.dumps({"hooks": {
+        event: [{"hooks": [{"type": "command", "command": dead}]}]
+        for event in HOOK_EVENTS}}))
+    build = tmp_path / "worktree" / "libexec"
+    build.mkdir(parents=True)
+    (build.parent / "lib").symlink_to(ROOT / "lib")
+    shutil.copy2(ROOT / "libexec/ccmorph-core", build / "ccmorph-core")
+    (build / "ccmorph-core").chmod(0o755)
+    out = box.run("sub", {"CCMORPH_LIB_DIR": str(build.parent / "lib")})
+    assert out.returncode == 0, out.stderr
+    stable = str(opt / "libexec/libexec/ccmorph-core") + \
+        " usage-row --profile sub --pricing anthropic"
+    hooks = usage_hooks(box.state)
+    assert hooks == {("sub", event): stable for event in HOOK_EVENTS}, hooks
+    transcript = tmp_path / "transcript.jsonl"
+    transcript.write_text("")
+    start = json.dumps({"session_id": "s1", "transcript_path": str(transcript),
+                        "hook_event_name": "SessionStart"})
+    ran = subprocess.run(["sh", "-c", hooks[("sub", "SessionStart")]], env=box.env(),
+                         input=start, text=True, capture_output=True, timeout=HANG_TIMEOUT)
+    assert ran.returncode == 0, ran.stderr
+    assert list((box.home / ".local/state/ccmorph/usage-cursors").glob("*.json")), \
+        "the healed SessionStart hook did not record its cursor"
 
 
 def test_every_profiles_hooks_outlive_the_build_that_wrote_them(tmp_path):
