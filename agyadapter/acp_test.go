@@ -555,12 +555,36 @@ func aliveAgyGroups(startsPath string, tracked int) []int {
 	return groups
 }
 
+const (
+	// prewarmInterruptHookWait is how long an interrupted prewarm test waits
+	// for the adapter's start hook to deliver the fake agy process group id if
+	// the signal beat the child's own writes.
+	prewarmInterruptHookWait = 2 * time.Second
+	// prewarmReapKillWait bounds how long one SIGKILLed fake agy process group
+	// may take to disappear while a test reaps it.
+	prewarmReapKillWait = 5 * time.Second
+	// prewarmInterruptReapBudget is reapStartedAgyOnInterrupt's worst case: the
+	// hook wait plus one shared kill deadline across every group it finds.
+	prewarmInterruptReapBudget = prewarmInterruptHookWait + prewarmReapKillWait
+	// prewarmChildExitWait bounds how long TestKilledPrewarmMidFlightLeavesNoAgyChild
+	// waits for its interrupted child binary to run its interrupt cleanup and
+	// exit. It exceeds both the 7s reap budget above and the 12s worst case of
+	// two independent kill waits plus the hook wait, so a slow cleanup fails on
+	// its own assertion instead of a premature parent timeout.
+	prewarmChildExitWait = 20 * time.Second
+)
+
 func killProcessGroupAndWait(pgid int) {
+	killProcessGroupAndWaitUntil(pgid, time.Now().Add(prewarmReapKillWait))
+}
+
+// killProcessGroupAndWaitUntil SIGKILLs pgid's process group and waits for it
+// to disappear, giving up at deadline.
+func killProcessGroupAndWaitUntil(pgid int, deadline time.Time) {
 	if pgid <= 0 || pgid == syscall.Getpgrp() {
 		return
 	}
 	_ = syscall.Kill(-pgid, syscall.SIGKILL)
-	deadline := time.Now().Add(5 * time.Second)
 	for {
 		if err := syscall.Kill(-pgid, 0); errors.Is(err, syscall.ESRCH) {
 			return
@@ -583,21 +607,23 @@ func killStartedAgyGroup(startsPath string, tracked int) {
 
 // reapStartedAgyOnInterrupt waits briefly for the adapter's start hook to
 // deliver the process group id if the interrupt beat the child's own writes,
-// then kills and waits it.
+// then kills and waits every live group within one shared kill deadline so a
+// group that stays visible to kill(0) cannot double the wait.
 func reapStartedAgyOnInterrupt(startsPath string, tracked *atomic.Int64) {
-	deadline := time.Now().Add(2 * time.Second)
+	hookDeadline := time.Now().Add(prewarmInterruptHookWait)
 	for {
 		groups := aliveAgyGroups(startsPath, int(tracked.Load()))
 		if len(groups) > 0 {
+			killDeadline := time.Now().Add(prewarmReapKillWait)
 			for _, pgid := range groups {
-				killProcessGroupAndWait(pgid)
+				killProcessGroupAndWaitUntil(pgid, killDeadline)
 			}
 			for _, pgid := range aliveAgyGroups(startsPath, int(tracked.Load())) {
-				killProcessGroupAndWait(pgid)
+				killProcessGroupAndWaitUntil(pgid, killDeadline)
 			}
 			return
 		}
-		if !time.Now().Before(deadline) {
+		if !time.Now().Before(hookDeadline) {
 			return
 		}
 		time.Sleep(10 * time.Millisecond)
@@ -692,6 +718,213 @@ func TestPrewarmMidFlightFakeAgyExitsOnClosedStdinOrBoundedGate(t *testing.T) {
 	}
 }
 
+// prewarmKilledHelperEnv tells TestPrewarmMidFlightAttachesAndHandlesCancellation
+// that it runs as the child helper process spawned by
+// TestKilledPrewarmMidFlightLeavesNoAgyChild.
+const prewarmKilledHelperEnv = "CCMORPH_TEST_PREWARM_KILL_HELPER"
+
+// prewarmMidFlightHarness is the gated fake-agy prewarm shared by the
+// mid-flight cancellation test and its killed-helper child process.
+type prewarmMidFlightHarness struct {
+	dir         string
+	entered     string
+	gate        string
+	startsPath  string
+	hookPath    string
+	tracked     atomic.Int64
+	server      *Server
+	prewarmDone chan struct{}
+}
+
+func startPrewarmMidFlight(t *testing.T) *prewarmMidFlightHarness {
+	t.Helper()
+	dir := t.TempDir()
+	h := &prewarmMidFlightHarness{
+		dir:         dir,
+		entered:     filepath.Join(dir, "entered"),
+		gate:        filepath.Join(dir, "gate"),
+		startsPath:  filepath.Join(dir, "starts.log"),
+		hookPath:    filepath.Join(dir, "hookpid"),
+		prewarmDone: make(chan struct{}),
+	}
+	t.Setenv("PREWARM_ENTERED", h.entered)
+	t.Setenv("PREWARM_GATE", h.gate)
+	t.Setenv("PREWARM_STARTS", h.startsPath)
+
+	restoreHook := observeACPStart(func(pgid int) {
+		h.tracked.Store(int64(pgid))
+		_ = os.WriteFile(h.hookPath, []byte(strconv.Itoa(pgid)), 0o600)
+	})
+	t.Cleanup(restoreHook)
+	agy := fakeAgy(t, prewarmMidFlightScript(100))
+	cleanupStartedAgyOnInterrupt(t, h.startsPath, &h.tracked)
+	t.Cleanup(func() { killStartedAgyGroup(h.startsPath, int(h.tracked.Load())) })
+	h.server = &Server{Agy: agy, WorkDir: t.TempDir()}
+	t.Cleanup(h.server.Close)
+
+	go func() {
+		defer close(h.prewarmDone)
+		h.server.Prewarm(context.Background())
+	}()
+	return h
+}
+
+// waitEntered waits until Prewarm has entered session/new.
+func (h *prewarmMidFlightHarness) waitEntered(t *testing.T) {
+	t.Helper()
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		if _, err := os.Stat(h.entered); err == nil {
+			return
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("prewarm never reached session/new")
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+}
+
+// testPrewarmKilledMidFlightHelper is the helper half of
+// TestKilledPrewarmMidFlightLeavesNoAgyChild. It writes ready only after the
+// fake agy has recorded its pid and reached session/new, handing ownership of
+// startsPath to the parent test, then parks without reading startsPath or
+// running t.Cleanup until the parent kills or interrupts it.
+func testPrewarmKilledMidFlightHelper(t *testing.T, h *prewarmMidFlightHarness) {
+	if err := os.WriteFile(filepath.Join(h.dir, "ready"), []byte("ready"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case <-time.After(prewarmChildExitWait + 10*time.Second):
+		t.Fatal("parent never signaled the parked prewarm helper")
+	}
+}
+
+// prewarmChild owns one child test binary running the gated prewarm in helper
+// mode, its captured output and its cleanup.
+type prewarmChild struct {
+	t          *testing.T
+	cmd        *exec.Cmd
+	scratch    string
+	output     bytes.Buffer
+	waitDone   chan error
+	exited     bool
+	startsPath string
+	agyPID     int
+}
+
+func startPrewarmChild(t *testing.T) *prewarmChild {
+	t.Helper()
+	scratch := t.TempDir()
+	c := &prewarmChild{t: t, scratch: scratch, waitDone: make(chan error, 1)}
+	c.cmd = exec.Command(os.Args[0], "-test.run=^TestPrewarmMidFlightAttachesAndHandlesCancellation$", "-test.count=1")
+	c.cmd.Env = append(os.Environ(), "TMPDIR="+scratch, prewarmKilledHelperEnv+"=1")
+	c.cmd.Stdout = &c.output
+	c.cmd.Stderr = &c.output
+	if err := c.cmd.Start(); err != nil {
+		t.Fatal(err)
+	}
+	go func() { c.waitDone <- c.cmd.Wait() }()
+	t.Cleanup(c.cleanup)
+	return c
+}
+
+func (c *prewarmChild) cleanup() {
+	if !c.exited {
+		_ = c.cmd.Process.Kill()
+		<-c.waitDone
+		c.exited = true
+	}
+	if c.agyPID > 0 {
+		killProcessGroupAndWait(c.agyPID)
+	}
+	if c.startsPath != "" {
+		killStartedAgyGroup(c.startsPath, c.agyPID)
+	}
+}
+
+// pollExit reports the child's exit error if it has already exited.
+func (c *prewarmChild) pollExit() (error, bool) {
+	select {
+	case err := <-c.waitDone:
+		c.exited = true
+		return err, true
+	default:
+		return nil, false
+	}
+}
+
+// waitPID waits for a scratch file named marker to hold a positive pid as its
+// first field, returning the pid and path, and fails if the child exits first.
+func (c *prewarmChild) waitPID(marker string, deadline time.Time) (int, string) {
+	c.t.Helper()
+	for {
+		var markPath string
+		_ = filepath.Walk(c.scratch, func(path string, info os.FileInfo, err error) error {
+			if err == nil && !info.IsDir() && info.Name() == marker && markPath == "" {
+				markPath = path
+			}
+			return nil
+		})
+		if markPath != "" {
+			if raw, err := os.ReadFile(markPath); err == nil {
+				fields := strings.Fields(string(raw))
+				if len(fields) > 0 {
+					if p, err := strconv.Atoi(fields[0]); err == nil && p > 0 {
+						return p, markPath
+					}
+				}
+			}
+		}
+		if err, ok := c.pollExit(); ok {
+			c.t.Fatalf("prewarm test exited before writing %s: %v\n%s", marker, err, c.output.String())
+		}
+		if time.Now().After(deadline) {
+			c.t.Fatalf("prewarm test never wrote %s", marker)
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+}
+
+// waitFile waits for a scratch file named name to appear, returning its path,
+// and fails if the child exits first. It marks the explicit handoff point: once
+// ready exists the parent owns startsPath.
+func (c *prewarmChild) waitFile(name string, deadline time.Time) string {
+	c.t.Helper()
+	for {
+		var found string
+		_ = filepath.Walk(c.scratch, func(path string, info os.FileInfo, err error) error {
+			if err == nil && !info.IsDir() && info.Name() == name && found == "" {
+				found = path
+			}
+			return nil
+		})
+		if found != "" {
+			return found
+		}
+		if err, ok := c.pollExit(); ok {
+			c.t.Fatalf("prewarm test exited before handing off ownership (%s): %v\n%s", name, err, c.output.String())
+		}
+		if time.Now().After(deadline) {
+			c.t.Fatalf("prewarm test never handed off ownership (%s)", name)
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+}
+
+// waitExit waits up to timeout for the child to exit, returning its error or
+// failing with what.
+func (c *prewarmChild) waitExit(timeout time.Duration, what string) error {
+	c.t.Helper()
+	select {
+	case err := <-c.waitDone:
+		c.exited = true
+		return err
+	case <-time.After(timeout):
+		c.t.Fatal(what)
+		return nil
+	}
+}
+
 // TestKilledPrewarmMidFlightLeavesNoAgyChild re-runs the prewarm cancellation
 // test in a child test binary, kills or interrupts that binary while its fake
 // agy is gated, and requires the fake agy process group to be gone.
@@ -711,32 +944,7 @@ func TestKilledPrewarmMidFlightLeavesNoAgyChild(t *testing.T) {
 		{name: "sigterm-at-spawn", sig: syscall.SIGTERM, atSpawn: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			scratch := t.TempDir()
-			cmd := exec.Command(os.Args[0], "-test.run=^TestPrewarmMidFlightAttachesAndHandlesCancellation$", "-test.count=1")
-			cmd.Env = append(os.Environ(), "TMPDIR="+scratch)
-			var output bytes.Buffer
-			cmd.Stdout = &output
-			cmd.Stderr = &output
-			if err := cmd.Start(); err != nil {
-				t.Fatal(err)
-			}
-			waitDone := make(chan error, 1)
-			go func() { waitDone <- cmd.Wait() }()
-			exited := false
-			var startsPath string
-			var agyPID int
-			t.Cleanup(func() {
-				if !exited {
-					_ = cmd.Process.Kill()
-					<-waitDone
-				}
-				if agyPID > 0 {
-					killProcessGroupAndWait(agyPID)
-				}
-				if startsPath != "" {
-					killStartedAgyGroup(startsPath, agyPID)
-				}
-			})
+			c := startPrewarmChild(t)
 			deadline := time.Now().Add(10 * time.Second)
 			var pid int
 			if tc.atSpawn || tc.beforeEntered {
@@ -744,63 +952,16 @@ func TestKilledPrewarmMidFlightLeavesNoAgyChild(t *testing.T) {
 				if tc.atSpawn {
 					marker = "hookpid"
 				}
-				for pid == 0 {
-					var markPath string
-					_ = filepath.Walk(scratch, func(path string, info os.FileInfo, err error) error {
-						if err == nil && !info.IsDir() && info.Name() == marker && markPath == "" {
-							markPath = path
-						}
-						return nil
-					})
-					if markPath != "" {
-						if raw, err := os.ReadFile(markPath); err == nil {
-							fields := strings.Fields(string(raw))
-							if len(fields) > 0 {
-								if p, err := strconv.Atoi(fields[0]); err == nil && p > 0 {
-									pid = p
-									if marker == "starts.log" {
-										startsPath = markPath
-									}
-									break
-								}
-							}
-						}
-					}
-					select {
-					case err := <-waitDone:
-						exited = true
-						t.Fatalf("prewarm test exited before writing %s: %v\n%s", marker, err, output.String())
-					default:
-					}
-					if time.Now().After(deadline) {
-						t.Fatalf("prewarm test never wrote %s", marker)
-					}
-					time.Sleep(5 * time.Millisecond)
+				var markPath string
+				pid, markPath = c.waitPID(marker, deadline)
+				if marker == "starts.log" {
+					c.startsPath = markPath
 				}
-				agyPID = pid
+				c.agyPID = pid
 			} else {
-				for startsPath == "" {
-					_ = filepath.Walk(scratch, func(path string, info os.FileInfo, err error) error {
-						if err == nil && !info.IsDir() && info.Name() == "entered" && startsPath == "" {
-							startsPath = filepath.Join(filepath.Dir(path), "starts.log")
-						}
-						return nil
-					})
-					if startsPath != "" {
-						break
-					}
-					select {
-					case err := <-waitDone:
-						exited = true
-						t.Fatalf("prewarm test exited before reaching session/new: %v\n%s", err, output.String())
-					default:
-					}
-					if time.Now().After(deadline) {
-						t.Fatal("prewarm test never reached session/new")
-					}
-					time.Sleep(10 * time.Millisecond)
-				}
-				raw, err := os.ReadFile(startsPath)
+				readyPath := c.waitFile("ready", deadline)
+				c.startsPath = filepath.Join(filepath.Dir(readyPath), "starts.log")
+				raw, err := os.ReadFile(c.startsPath)
 				if err != nil {
 					t.Fatal(err)
 				}
@@ -812,36 +973,31 @@ func TestKilledPrewarmMidFlightLeavesNoAgyChild(t *testing.T) {
 				if err != nil || pid <= 0 {
 					t.Fatalf("bad fake agy pid %q: %v", pids[0], err)
 				}
-				agyPID = pid
+				c.agyPID = pid
 				if tc.clearStarts == "remove" {
-					if err := os.Remove(startsPath); err != nil {
+					if err := os.Remove(c.startsPath); err != nil {
 						t.Fatal(err)
 					}
 				} else if tc.clearStarts == "truncate" {
-					if err := os.Truncate(startsPath, 0); err != nil {
+					if err := os.Truncate(c.startsPath, 0); err != nil {
 						t.Fatal(err)
 					}
 				}
 			}
-			if err := cmd.Process.Signal(tc.sig); err != nil {
+			if err := c.cmd.Process.Signal(tc.sig); err != nil {
 				t.Fatal(err)
 			}
-			select {
-			case err := <-waitDone:
-				exited = true
-				if tc.sig == syscall.SIGTERM {
-					var ee *exec.ExitError
-					if !errors.As(err, &ee) || ee.ExitCode() != 143 {
-						t.Fatalf("interrupted test binary did not run cleanup and exit 143: %v", err)
-					}
-					if err := syscall.Kill(-pid, 0); !errors.Is(err, syscall.ESRCH) {
-						t.Fatalf("interrupt cleanup returned while fake agy process group %d was still alive (err=%v)", pid, err)
-					}
+			err := c.waitExit(prewarmChildExitWait, fmt.Sprintf("prewarm test binary did not exit after signal %d", int(tc.sig)))
+			if tc.sig == syscall.SIGTERM {
+				var ee *exec.ExitError
+				if !errors.As(err, &ee) || ee.ExitCode() != 143 {
+					t.Fatalf("interrupted test binary did not run cleanup and exit 143: %v\n%s", err, c.output.String())
 				}
-			case <-time.After(5 * time.Second):
-				t.Fatalf("prewarm test binary did not exit after signal %d", int(tc.sig))
+				if err := syscall.Kill(-pid, 0); !errors.Is(err, syscall.ESRCH) {
+					t.Fatalf("interrupt cleanup returned while fake agy process group %d was still alive (err=%v)", pid, err)
+				}
 			}
-			deadline = time.Now().Add(5 * time.Second)
+			deadline = time.Now().Add(prewarmReapKillWait)
 			for {
 				err := syscall.Kill(-pid, 0)
 				if errors.Is(err, syscall.ESRCH) {
@@ -856,44 +1012,93 @@ func TestKilledPrewarmMidFlightLeavesNoAgyChild(t *testing.T) {
 	}
 }
 
-func TestPrewarmMidFlightAttachesAndHandlesCancellation(t *testing.T) {
-	dir := t.TempDir()
-	entered := filepath.Join(dir, "entered")
-	gate := filepath.Join(dir, "gate")
-	startsPath := filepath.Join(dir, "starts.log")
-	t.Setenv("PREWARM_ENTERED", entered)
-	t.Setenv("PREWARM_GATE", gate)
-	t.Setenv("PREWARM_STARTS", startsPath)
+// TestPrewarmHelperOffersStartsPathBeforeParentTakesOwnership pins the
+// startsPath ownership handoff: the child helper writes ready only after the
+// fake agy wrote its pid and reached session/new, and stays parked, so the
+// parent can remove startsPath and signal it without racing the child's own
+// reads or cleanup.
+func TestPrewarmHelperOffersStartsPathBeforeParentTakesOwnership(t *testing.T) {
+	c := startPrewarmChild(t)
+	readyPath := c.waitFile("ready", time.Now().Add(10*time.Second))
+	if _, err := os.Stat(filepath.Join(filepath.Dir(readyPath), "entered")); err != nil {
+		t.Fatalf("helper offered startsPath before reaching session/new: %v", err)
+	}
+	c.startsPath = filepath.Join(filepath.Dir(readyPath), "starts.log")
+	raw, err := os.ReadFile(c.startsPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	fields := strings.Fields(string(raw))
+	if len(fields) == 0 {
+		t.Fatal("fake agy recorded no pid before handoff")
+	}
+	pid, err := strconv.Atoi(fields[0])
+	if err != nil || pid <= 0 {
+		t.Fatalf("bad fake agy pid %q: %v", fields[0], err)
+	}
+	c.agyPID = pid
+	if err := os.Remove(c.startsPath); err != nil {
+		t.Fatal(err)
+	}
+	if err := c.cmd.Process.Signal(syscall.SIGTERM); err != nil {
+		t.Fatal(err)
+	}
+	err = c.waitExit(prewarmChildExitWait, "helper did not exit after SIGTERM")
+	var ee *exec.ExitError
+	if !errors.As(err, &ee) || ee.ExitCode() != 143 {
+		t.Fatalf("helper did not exit 143 through interrupt cleanup after startsPath removal: %v\n%s", err, c.output.String())
+	}
+	if err := syscall.Kill(-pid, 0); !errors.Is(err, syscall.ESRCH) {
+		t.Fatalf("fake agy process group %d still alive after helper interrupt cleanup (err=%v)", pid, err)
+	}
+}
 
-	hookPath := filepath.Join(dir, "hookpid")
-	var tracked atomic.Int64
-	restoreHook := observeACPStart(func(pgid int) {
-		tracked.Store(int64(pgid))
-		_ = os.WriteFile(hookPath, []byte(strconv.Itoa(pgid)), 0o600)
+// TestPrewarmInterruptReapBudgetCoversChildExitWait pins that the parent's
+// waitDone timeout exceeds reapStartedAgyOnInterrupt's worst case and that a
+// recorded live group is reaped inside that budget.
+func TestPrewarmInterruptReapBudgetCoversChildExitWait(t *testing.T) {
+	if prewarmChildExitWait <= prewarmInterruptReapBudget {
+		t.Fatalf("prewarmChildExitWait %s does not exceed the interrupt reap budget %s", prewarmChildExitWait, prewarmInterruptReapBudget)
+	}
+	if prewarmChildExitWait <= 12*time.Second {
+		t.Fatalf("prewarmChildExitWait %s does not exceed the 12s worst case of two 5s kill waits plus the 2s hook wait", prewarmChildExitWait)
+	}
+	cmd := exec.Command("/bin/sh", "-c", "exec sleep 30")
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+	if err := cmd.Start(); err != nil {
+		t.Fatal(err)
+	}
+	pgid := cmd.Process.Pid
+	waitDone := make(chan error, 1)
+	go func() { waitDone <- cmd.Wait() }()
+	t.Cleanup(func() {
+		_ = syscall.Kill(-pgid, syscall.SIGKILL)
+		select {
+		case <-waitDone:
+		case <-time.After(prewarmReapKillWait):
+		}
 	})
-	t.Cleanup(restoreHook)
-	agy := fakeAgy(t, prewarmMidFlightScript(100))
-	cleanupStartedAgyOnInterrupt(t, startsPath, &tracked)
-	t.Cleanup(func() { killStartedAgyGroup(startsPath, int(tracked.Load())) })
-	s := &Server{Agy: agy, WorkDir: t.TempDir()}
-	t.Cleanup(s.Close)
+	startsPath := filepath.Join(t.TempDir(), "starts.log")
+	if err := os.WriteFile(startsPath, []byte(strconv.Itoa(pgid)), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	var tracked atomic.Int64
+	start := time.Now()
+	reapStartedAgyOnInterrupt(startsPath, &tracked)
+	if elapsed := time.Since(start); elapsed >= prewarmChildExitWait {
+		t.Fatalf("reapStartedAgyOnInterrupt took %s, want under prewarmChildExitWait %s", elapsed, prewarmChildExitWait)
+	}
+	if err := syscall.Kill(-pgid, 0); !errors.Is(err, syscall.ESRCH) {
+		t.Fatalf("recorded process group %d still alive after interrupt reap (err=%v)", pgid, err)
+	}
+}
 
-	prewarmDone := make(chan struct{})
-	go func() {
-		defer close(prewarmDone)
-		s.Prewarm(context.Background())
-	}()
-
-	// Wait until Prewarm has entered session/new.
-	deadline := time.Now().Add(5 * time.Second)
-	for {
-		if _, err := os.Stat(entered); err == nil {
-			break
-		}
-		if time.Now().After(deadline) {
-			t.Fatal("prewarm never reached session/new")
-		}
-		time.Sleep(10 * time.Millisecond)
+func TestPrewarmMidFlightAttachesAndHandlesCancellation(t *testing.T) {
+	h := startPrewarmMidFlight(t)
+	h.waitEntered(t)
+	if os.Getenv(prewarmKilledHelperEnv) == "1" {
+		testPrewarmKilledMidFlightHelper(t, h)
+		return
 	}
 
 	// Fire a turn that attaches to the in-flight prewarm, then cancel it before
@@ -906,7 +1111,7 @@ func TestPrewarmMidFlightAttachesAndHandlesCancellation(t *testing.T) {
 		req := httptest.NewRequest(http.MethodPost, "/v1/messages", strings.NewReader(body)).WithContext(reqCtx)
 		rec := httptest.NewRecorder()
 		close(turn1Entered)
-		s.Handler().ServeHTTP(rec, req)
+		h.server.Handler().ServeHTTP(rec, req)
 		turn1Done <- rec.Code
 	}()
 	<-turn1Entered
@@ -920,19 +1125,19 @@ func TestPrewarmMidFlightAttachesAndHandlesCancellation(t *testing.T) {
 
 	// Release the prewarm gate; because Turn 1 abandoned it, Prewarm must park
 	// the finished warm worker in p.idle for Turn 2 to reuse.
-	if err := os.WriteFile(gate, []byte("go"), 0o600); err != nil {
+	if err := os.WriteFile(h.gate, []byte("go"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	<-prewarmDone
+	<-h.prewarmDone
 
 	body := `{"model":"claude-sonnet-5-5","stream":true,"messages":[{"role":"user","content":"reuse me"}]}`
 	rec := httptest.NewRecorder()
-	s.Handler().ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/v1/messages", strings.NewReader(body)))
+	h.server.Handler().ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/v1/messages", strings.NewReader(body)))
 	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), "warm-ok") {
 		t.Fatalf("turn 2 after cancelled prewarm waiter failed: status=%d body=%s", rec.Code, rec.Body.String())
 	}
 
-	startsRaw, err := os.ReadFile(startsPath)
+	startsRaw, err := os.ReadFile(h.startsPath)
 	if err != nil {
 		t.Fatal(err)
 	}
