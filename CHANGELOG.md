@@ -7,6 +7,17 @@
 
 ## Unreleased
 
+## v0.6.43 — 2026-12-20
+
+### Added
+
+- `cli`, `agentproxy`: add `ccmorph serve` multi-profile Anthropic Messages HTTP gateway (`/p/<profile>/...`) serving all locally configured profile types (`apikey`, `provider`, `proxy`, `sub`, `token`) behind a single bearer/`X-Api-Key` token with live `.conf` reload, SSE pass-through, and monthly budget enforcement (#1618).
+
+### Fixed
+
+- `add`: report ended input cleanly on piped or terminal EOF without saving partial profiles (#1069, #1612).
+- `adapter`, `util`: move `cliproxyapi` banner and install guidance into `adapter` (#1108).
+
 ## v0.6.42 — 2026-12-20
 
 ### Added
