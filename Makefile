@@ -33,7 +33,7 @@ override MAIN_COMMIT := $(call exact_commit,$(MAIN_REF))
 DIST := dist
 TARBALL := $(DIST)/ccmorph-$(TAG).tar.gz
 
-.PHONY: help shim test test-go test-go-vet test-go-default test-go-umask test-go-proxy test-go-session test-go-tier test-file verify gate gate-launch gate-install gate-configure gate-py check-psgrace boundaries deadcode check-version tag-on-main dist release clean
+.PHONY: help shim test test-go test-go-vet test-go-default test-go-umask test-go-proxy test-go-session test-go-tier test-file verify gate check gate-launch gate-install gate-configure gate-py check-psgrace boundaries deadcode check-version tag-on-main dist release clean
 
 help:
 	@echo "ccmorph $(VERSION)"
@@ -97,6 +97,9 @@ shim:
 	rc=$$?; rm -f "$$stage"; if [ -n "$$made" ]; then rm -rf "$$made"; fi; exit $$rc
 
 test: gate
+
+# The Hive repo contract's fast pre-push check: this repo's whole gate is the fast check (~1 minute at once on a quiet host).
+check: gate
 
 # The suite runs a second time under umask 077, which catches mode-vs-umask
 # fixture tests by name: os.WriteFile filters the mode it asks for through the
