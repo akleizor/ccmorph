@@ -1,0 +1,318 @@
+package agentproxy
+
+import (
+	"bytes"
+	"context"
+	"crypto/subtle"
+	"crypto/tls"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"net"
+	"net/http"
+	"net/http/httputil"
+	"net/url"
+	"os"
+	"strconv"
+	"strings"
+	"time"
+
+	"github.com/akleizor/ccmorph/ordjson"
+	"github.com/akleizor/ccmorph/profile"
+	"github.com/akleizor/ccmorph/shim"
+	"github.com/akleizor/ccmorph/util/modelid"
+)
+
+// GatewayOptions configures a multi-profile Anthropic HTTP gateway that serves
+// any locally configured ccmorph profile under /p/<profile>/<path>.
+//
+// Authentication is fail-closed: Token is required unless AllowUnauthenticated
+// is explicitly set on a loopback Listen address.
+type GatewayOptions struct {
+	Listen               string
+	Token                string
+	AllowUnauthenticated bool
+	AllowedProfiles      map[string]bool
+	Resolve              func(Pick) (Target, error)
+	ConfDir              string
+	Budget               *BudgetGate
+	Upstream             *url.URL
+	TLS                  *tls.Config
+	Logf                 func(format string, args ...any)
+}
+
+// Gateway is a running multi-profile HTTP gateway.
+type Gateway struct {
+	opts   GatewayOptions
+	ln     net.Listener
+	srv    *http.Server
+	rp     *httputil.ReverseProxy
+	budget *BudgetGate
+}
+
+type gatewayCtxKey struct{}
+
+type gatewayDecision struct {
+	url         *url.URL
+	target      Target
+	body        []byte
+	profile     string
+	trackBudget bool
+}
+
+// StartGateway binds o.Listen and starts serving /healthz and /p/<profile>/...
+// until Close is called.
+func StartGateway(o GatewayOptions) (*Gateway, error) {
+	if o.Resolve == nil {
+		return nil, errors.New("gateway requires a profile resolver")
+	}
+	if o.Logf == nil {
+		o.Logf = func(string, ...any) {}
+	}
+	listen := strings.TrimSpace(o.Listen)
+	if listen == "" {
+		listen = "127.0.0.1:0"
+	}
+	host, _, err := net.SplitHostPort(listen)
+	if err != nil {
+		return nil, fmt.Errorf("invalid listen address %q: %w", listen, err)
+	}
+	if o.Token == "" {
+		if !o.AllowUnauthenticated {
+			return nil, errors.New("gateway requires a token (--token-file or CCMORPH_SERVE_TOKEN)")
+		}
+		if !isLoopbackListenHost(host) {
+			return nil, fmt.Errorf("gateway refuses --no-auth on non-loopback address %q", listen)
+		}
+	}
+	ln, err := net.Listen("tcp", listen)
+	if err != nil {
+		return nil, err
+	}
+	budget := o.Budget
+	if budget == nil && o.ConfDir != "" {
+		budget = NewBudgetGate(o.ConfDir)
+	}
+	g := &Gateway{opts: o, ln: ln, budget: budget}
+	tr := http.DefaultTransport.(*http.Transport).Clone()
+	tr.Proxy = func(r *http.Request) (*url.URL, error) {
+		return hopFor(o.Upstream, r)
+	}
+	tr.TLSClientConfig = o.TLS
+	tr.ForceAttemptHTTP2 = true
+	g.rp = &httputil.ReverseProxy{
+		Transport:     tr,
+		FlushInterval: -1, // SSE streams through live
+		Rewrite: func(pr *httputil.ProxyRequest) {
+			d := pr.In.Context().Value(gatewayCtxKey{}).(*gatewayDecision)
+			pr.Out.URL = d.url
+			pr.Out.Host = d.url.Host
+			d.target.setAuth(pr.Out.Header)
+			if d.body != nil {
+				pr.Out.Body = io.NopCloser(bytes.NewReader(d.body))
+				pr.Out.ContentLength = int64(len(d.body))
+				pr.Out.Header.Set("Content-Length", strconv.Itoa(len(d.body)))
+			}
+		},
+		ModifyResponse: func(r *http.Response) error {
+			d := r.Request.Context().Value(gatewayCtxKey{}).(*gatewayDecision)
+			if d.trackBudget && g.budget != nil && d.profile != "" {
+				prof := d.profile
+				shim.TapUsage(r, nil, func(model string, in, cacheRead, cacheWrite, out int64) {
+					g.budget.AddPending(prof, model, in, cacheRead, cacheWrite, out)
+				})
+			}
+			return nil
+		},
+		ErrorHandler: func(w http.ResponseWriter, r *http.Request, err error) {
+			g.opts.Logf("gateway: upstream error on %s %s: %v", r.Method, r.URL.Path, err)
+			writeGatewayError(w, http.StatusBadGateway, "api_error", "upstream request failed")
+		},
+	}
+	g.srv = &http.Server{Handler: http.HandlerFunc(g.serveHTTP)}
+	go g.srv.Serve(ln)
+	return g, nil
+}
+
+// Addr is the bound host:port the gateway is listening on.
+func (g *Gateway) Addr() string { return g.ln.Addr().String() }
+
+// Close gracefully stops the gateway server.
+func (g *Gateway) Close() error {
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	return g.srv.Shutdown(ctx)
+}
+
+func (g *Gateway) serveHTTP(w http.ResponseWriter, r *http.Request) {
+	if r.URL.Path == "/healthz" {
+		if r.Method != http.MethodGet && r.Method != http.MethodHead {
+			writeGatewayError(w, http.StatusMethodNotAllowed, "invalid_request_error", "method not allowed")
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusOK)
+		if r.Method == http.MethodGet {
+			_, _ = w.Write([]byte("{\"status\":\"ok\"}\n"))
+		}
+		return
+	}
+	prof, restPath, ok := parseGatewayPath(r.URL.Path)
+	if !ok {
+		writeGatewayError(w, http.StatusNotFound, "not_found_error", "expected /p/<profile>/<path>")
+		return
+	}
+	if g.opts.Token != "" && !authorizedGatewayRequest(r, g.opts.Token) {
+		writeGatewayError(w, http.StatusUnauthorized, "authentication_error", "invalid or missing gateway token")
+		return
+	}
+	if !profile.ValidName(prof) {
+		writeGatewayError(w, http.StatusBadRequest, "invalid_request_error", "invalid profile name")
+		return
+	}
+	if len(g.opts.AllowedProfiles) > 0 && !g.opts.AllowedProfiles[prof] {
+		writeGatewayError(w, http.StatusForbidden, "permission_error", fmt.Sprintf("profile %q is not exposed by this gateway", prof))
+		return
+	}
+
+	var (
+		wire        []byte
+		plain       []byte
+		bodyCoding  coding
+		obj         *ordjson.Obj
+		askedModel  string
+		trackBudget bool
+	)
+	inference := isInference(restPath)
+	if inference && g.budget != nil {
+		limit, spent, exceeded, err := g.budget.Check(prof)
+		if err != nil {
+			g.opts.Logf("gateway: budget read for %s failed: %v", prof, err)
+		}
+		if exceeded {
+			g.opts.Logf("gateway: blocked %s %s on %s (monthly budget $%.2f / $%.2f)", r.Method, restPath, prof, spent, limit)
+			writeBudgetError(w, prof, spent, limit)
+			return
+		}
+		if limit > 0 {
+			trackBudget = true
+		}
+	}
+
+	if inference && r.Body != nil && r.Body != http.NoBody {
+		var whole bool
+		var err error
+		wire, whole, err = readUpTo(r, inferenceMax)
+		if err != nil {
+			writeGatewayError(w, http.StatusBadRequest, "invalid_request_error", "could not read request body")
+			return
+		}
+		if whole && len(wire) > 0 {
+			if p, c, derr := decodeBody(wire, r.Header, inferenceMax); derr == nil {
+				plain, bodyCoding = p, c
+				if v, perr := ordjson.Parse(plain); perr == nil {
+					if o, ok := v.(*ordjson.Obj); ok {
+						obj = o
+						askedModel, _ = str(obj, "model")
+					}
+				}
+			}
+		} else {
+			// Body exceeded inferenceMax; readUpTo restored r.Body so ReverseProxy streams it untouched.
+			wire = nil
+		}
+	}
+
+	target, err := g.opts.Resolve(Pick{Word: prof, Model: askedModel, Strict: true})
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			writeGatewayError(w, http.StatusNotFound, "not_found_error", fmt.Sprintf("profile %q not found", prof))
+			return
+		}
+		g.opts.Logf("gateway: resolve %s (model=%q) failed: %v", prof, askedModel, err)
+		writeGatewayError(w, http.StatusBadGateway, "api_error", fmt.Sprintf("profile %q unavailable: %v", prof, err))
+		return
+	}
+
+	outBody := wire
+	if obj != nil {
+		changed := normalizeWindowMarker(obj)
+		if bare := modelid.TrimWindowMarker(askedModel); modelid.IsTier(modelid.TierWord(bare)) {
+			if mapped := target.Spec().tier(bare); mapped != "" && mapped != bare {
+				obj.Set("model", mapped)
+				changed = true
+			}
+		}
+		if changed {
+			outBody = encodeBody(ordjson.Marshal(obj, false), bodyCoding)
+		}
+	}
+
+	outURL := join(target.Base, &url.URL{Path: restPath, RawQuery: r.URL.RawQuery})
+	d := &gatewayDecision{
+		url:         outURL,
+		target:      target,
+		body:        outBody,
+		profile:     prof,
+		trackBudget: trackBudget,
+	}
+	g.rp.ServeHTTP(w, r.WithContext(context.WithValue(r.Context(), gatewayCtxKey{}, d)))
+}
+
+func parseGatewayPath(path string) (prof, rest string, ok bool) {
+	after, found := strings.CutPrefix(path, "/p/")
+	if !found || after == "" {
+		return "", "", false
+	}
+	if i := strings.IndexByte(after, '/'); i >= 0 {
+		return after[:i], after[i:], after[:i] != ""
+	}
+	return after, "/", true
+}
+
+func authorizedGatewayRequest(r *http.Request, want string) bool {
+	if got := strings.TrimSpace(r.Header.Get("X-Api-Key")); got != "" {
+		if subtle.ConstantTimeCompare([]byte(got), []byte(want)) == 1 {
+			return true
+		}
+	}
+	if auth := strings.TrimSpace(r.Header.Get("Authorization")); len(auth) > 7 && strings.EqualFold(auth[:7], "Bearer ") {
+		got := strings.TrimSpace(auth[7:])
+		if subtle.ConstantTimeCompare([]byte(got), []byte(want)) == 1 {
+			return true
+		}
+	}
+	return false
+}
+
+func isLoopbackListenHost(host string) bool {
+	if host == "" {
+		return false
+	}
+	if strings.EqualFold(host, "localhost") {
+		return true
+	}
+	ip := net.ParseIP(host)
+	return ip != nil && ip.IsLoopback()
+}
+
+func writeGatewayError(w http.ResponseWriter, status int, errType, msg string) {
+	payload, _ := json.Marshal(struct {
+		Type  string `json:"type"`
+		Error struct {
+			Type    string `json:"type"`
+			Message string `json:"message"`
+		} `json:"error"`
+	}{
+		Type: "error",
+		Error: struct {
+			Type    string `json:"type"`
+			Message string `json:"message"`
+		}{Type: errType, Message: msg},
+	})
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(status)
+	_, _ = w.Write(payload)
+	_, _ = w.Write([]byte("\n"))
+}
