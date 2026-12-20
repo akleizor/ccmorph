@@ -862,6 +862,299 @@ func TestSeqTailHandsBackASignalMidSequenceIssue388(t *testing.T) {
 	}
 }
 
+// eofReader answers each read with io.EOF (as a raw terminal's zero-length
+// VTIME read reaches Go), waiting wait first, until it hands out its bytes.
+// A read that waited the window is the idle tick; one that came back at once
+// is the stream ending.
+type eofReader struct {
+	data  []byte
+	eofs  int
+	wait  time.Duration
+	reads int
+}
+
+func (r *eofReader) Read(p []byte) (int, error) {
+	r.reads++
+	if r.eofs > 0 || len(r.data) == 0 {
+		r.eofs--
+		time.Sleep(r.wait)
+		return 0, io.EOF
+	}
+	p[0], r.data = r.data[0], r.data[1:]
+	return 1, nil
+}
+
+// waitsReader answers each read with io.EOF after that read's own wait, then
+// hands out a byte so a regression that ignores every EOF still finishes.
+type waitsReader struct {
+	waits []time.Duration
+	at    int
+}
+
+func (r *waitsReader) Read(p []byte) (int, error) {
+	if r.at >= len(r.waits) {
+		p[0] = 'x'
+		return 1, nil
+	}
+	time.Sleep(r.waits[r.at])
+	r.at++
+	return 0, io.EOF
+}
+
+type errReader struct{ err error }
+
+func (r errReader) Read(p []byte) (int, error) { return 0, r.err }
+
+// slowEIOReader returns EIO only after a delay, and would hand out a key on
+// a second read: a non-EOF error must end the wait no matter how long it took.
+type slowEIOReader struct {
+	wait  time.Duration
+	calls int
+}
+
+func (r *slowEIOReader) Read(p []byte) (int, error) {
+	r.calls++
+	if r.calls == 1 {
+		time.Sleep(r.wait)
+		return 0, syscall.EIO
+	}
+	p[0] = 'x'
+	return 1, nil
+}
+
+func TestKeysNextEndsOnImmediateEOF(t *testing.T) {
+	old := ttyIdleWindow
+	ttyIdleWindow = time.Second
+	t.Cleanup(func() { ttyIdleWindow = old })
+	r := &eofReader{data: []byte("x"), eofs: 10000}
+	k := &keys{in: r}
+	c, s, ok := k.next(0, make(chan os.Signal, 1), nil)
+	if ok || s != nil || c != 0 {
+		t.Fatalf("next on an immediately ended stream = %d, %v, %v; want 0, nil, false", c, s, ok)
+	}
+	if r.reads > 100 {
+		t.Fatalf("an ended stream was read %d times; want the wait to end at once", r.reads)
+	}
+}
+
+func TestKeysNextWaitsThroughIdleEOF(t *testing.T) {
+	r := &eofReader{data: []byte("x"), eofs: 3, wait: 150 * time.Millisecond}
+	k := &keys{in: r}
+	c, s, ok := k.next(0, make(chan os.Signal, 1), nil)
+	if !ok || s != nil || c != 'x' {
+		t.Fatalf("next through idle reads = %d, %v, %v; want 'x', nil, true", c, s, ok)
+	}
+	if r.reads != 4 {
+		t.Fatalf("idle reads = %d, want 4 (three idle ticks and the key)", r.reads)
+	}
+}
+
+func TestKeysNextEndsOnNonEOFError(t *testing.T) {
+	t.Run("immediate EIO", func(t *testing.T) {
+		k := &keys{in: errReader{err: syscall.EIO}}
+		c, s, ok := k.next(0, make(chan os.Signal, 1), nil)
+		if ok || s != nil || c != 0 {
+			t.Fatalf("next on EIO = %d, %v, %v; want 0, nil, false", c, s, ok)
+		}
+	})
+	t.Run("delayed EIO never reads the follow-on byte", func(t *testing.T) {
+		r := &slowEIOReader{wait: 150 * time.Millisecond}
+		k := &keys{in: r}
+		c, s, ok := k.next(0, make(chan os.Signal, 1), nil)
+		if ok || s != nil || c != 0 || r.calls != 1 {
+			t.Fatalf("next on delayed EIO = %d, %v, %v, calls=%d; want 0, nil, false, calls=1", c, s, ok, r.calls)
+		}
+	})
+}
+
+func TestIdleReadsThenACloseEndsTheWait(t *testing.T) {
+	k := &keys{in: &waitsReader{waits: []time.Duration{
+		150 * time.Millisecond, 150 * time.Millisecond, 0,
+	}}}
+	c, s, ok := k.next(0, make(chan os.Signal, 1), nil)
+	if ok || s != nil || c != 0 {
+		t.Fatalf("next through idle reads then a close = %d, %v, %v; want 0, nil, false", c, s, ok)
+	}
+}
+
+func TestAnEscWindowStillEndsAfterIdleReads(t *testing.T) {
+	k := &keys{in: &waitsReader{waits: []time.Duration{150 * time.Millisecond}}}
+	c, s, ok := k.next(80*time.Millisecond, make(chan os.Signal, 1), nil)
+	if ok || s != nil || c != 0 {
+		t.Fatalf("next in an Esc window = %d, %v, %v; want 0, nil, false", c, s, ok)
+	}
+}
+
+// stepReader runs one step per Read: it returns that step's byte, or injects
+// its signal and returns no data so the next wait sees it.
+type stepReader struct {
+	steps []func() (byte, error)
+	at    int
+}
+
+func (r *stepReader) Read(p []byte) (int, error) {
+	if r.at >= len(r.steps) {
+		p[0] = 4
+		return 1, nil
+	}
+	step := r.steps[r.at]
+	r.at++
+	b, err := step()
+	if err != nil {
+		return 0, err
+	}
+	if b == 0 {
+		return 0, nil
+	}
+	p[0] = b
+	return 1, nil
+}
+
+func TestReadKeyLinePreservesHUPSignalWindows(t *testing.T) {
+	type leg struct {
+		name  string
+		steps func(sigs chan os.Signal, sig os.Signal) []func() (byte, error)
+	}
+	legs := []leg{
+		{"Esc lookahead", func(sigs chan os.Signal, sig os.Signal) []func() (byte, error) {
+			return []func() (byte, error){
+				func() (byte, error) { return 'a', nil },
+				func() (byte, error) { return 27, nil },
+				func() (byte, error) { sigs <- sig; return 0, nil },
+			}
+		}},
+		{"Esc tail", func(sigs chan os.Signal, sig os.Signal) []func() (byte, error) {
+			return []func() (byte, error){
+				func() (byte, error) { return 'a', nil },
+				func() (byte, error) { return 27, nil },
+				func() (byte, error) { return '[', nil },
+				func() (byte, error) { sigs <- sig; return 0, nil },
+			}
+		}},
+	}
+	for _, lg := range legs {
+		for _, tc := range []struct {
+			sig  os.Signal
+			want int
+		}{
+			{syscall.SIGHUP, 129},
+			{syscall.SIGTERM, 143},
+		} {
+			t.Run(lg.name+"/"+tc.sig.String(), func(t *testing.T) {
+				sigs := make(chan os.Signal, 1)
+				r := &stepReader{steps: lg.steps(sigs, tc.sig)}
+				w, err := os.OpenFile(os.DevNull, os.O_WRONLY, 0)
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer w.Close()
+				value, rc := readKeyLine(&keys{in: r}, sigs, false, w)
+				if value != "a" || rc != tc.want {
+					t.Fatalf("readKeyLine = %q, %d; want %q, %d", value, rc, "a", tc.want)
+				}
+			})
+		}
+	}
+}
+
+func TestUIInputEndedAndTtyGone(t *testing.T) {
+	if uiInputEnded != 3 {
+		t.Fatalf("uiInputEnded = %d, want 3", uiInputEnded)
+	}
+	if ttyGone(strings.NewReader("x")) {
+		t.Fatal("ttyGone(non-file reader) = true, want false")
+	}
+	r, w, err := os.Pipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer r.Close()
+	defer w.Close()
+	if ttyGone(r) {
+		t.Fatal("ttyGone(pipe) = true, want false (ENOTTY is not a closed terminal)")
+	}
+	f, err := os.OpenFile(os.DevNull, os.O_RDONLY, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	f.Close()
+	if !ttyGone(f) {
+		t.Fatal("ttyGone(closed file) = false, want true")
+	}
+}
+
+func runNumberedKeysWithSteps(t *testing.T, steps func(sigs chan<- os.Signal) []func() (byte, error)) (string, int, bool) {
+	t.Helper()
+	var sigs chan<- os.Signal
+	oldRaw, oldRead, oldNotify := rawTTY, readKeys, notifySignals
+	rawTTY = func(*os.File) (func(), error) { return func() {}, nil }
+	notifySignals = func(c chan<- os.Signal, _ ...os.Signal) { sigs = c }
+	readKeys = func() *keys { return &keys{in: &stepReader{steps: steps(sigs)}} }
+	t.Cleanup(func() { rawTTY, readKeys, notifySignals = oldRaw, oldRead, oldNotify })
+	var value string
+	var rc int
+	var ok bool
+	captureStderr(t, func() {
+		value, rc, ok = themeFor(2).numberedKeys("Provider", []string{"custom"}, "labels", true)
+	})
+	return value, rc, ok
+}
+
+func TestNumberedKeysInputEndedOnSIGHUP(t *testing.T) {
+	legs := []struct {
+		name  string
+		steps func(sigs chan<- os.Signal, sig os.Signal) []func() (byte, error)
+	}{
+		{"initial read", func(sigs chan<- os.Signal, sig os.Signal) []func() (byte, error) {
+			return []func() (byte, error){
+				func() (byte, error) { sigs <- sig; return 0, nil },
+			}
+		}},
+		{"Esc lookahead", func(sigs chan<- os.Signal, sig os.Signal) []func() (byte, error) {
+			return []func() (byte, error){
+				func() (byte, error) { return 27, nil },
+				func() (byte, error) { sigs <- sig; return 0, nil },
+			}
+		}},
+		{"escape tail", func(sigs chan<- os.Signal, sig os.Signal) []func() (byte, error) {
+			return []func() (byte, error){
+				func() (byte, error) { return 27, nil },
+				func() (byte, error) { return '[', nil },
+				func() (byte, error) { sigs <- sig; return 0, nil },
+			}
+		}},
+	}
+	for _, lg := range legs {
+		for _, tc := range []struct {
+			sig  os.Signal
+			want int
+		}{
+			{syscall.SIGHUP, uiInputEnded},
+			{syscall.SIGTERM, 1},
+		} {
+			t.Run(lg.name+"/"+tc.sig.String(), func(t *testing.T) {
+				value, rc, ok := runNumberedKeysWithSteps(t, func(sigs chan<- os.Signal) []func() (byte, error) {
+					return lg.steps(sigs, tc.sig)
+				})
+				if !ok || value != "" || rc != tc.want {
+					t.Fatalf("numberedKeys = %q, %d, %v; want \"\", %d, true", value, rc, ok, tc.want)
+				}
+			})
+		}
+	}
+}
+
+func TestNumberedKeysStillCancelsOnQ(t *testing.T) {
+	value, rc, ok := runNumberedKeysWithSteps(t, func(chan<- os.Signal) []func() (byte, error) {
+		return []func() (byte, error){
+			func() (byte, error) { return 'q', nil },
+		}
+	})
+	if !ok || value != "" || rc != 1 {
+		t.Fatalf("numberedKeys on q = %q, %d, %v; want \"\", 1, true", value, rc, ok)
+	}
+}
+
 // No list of ids makes two rows read alike, however the ids share their
 // parts and however narrow the column (#385). A search for a cut that gave
 // up after a budget cut four ids alike; every cut now parts the ids by
