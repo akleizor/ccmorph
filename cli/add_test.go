@@ -476,6 +476,57 @@ func pipeAddAnswers(t *testing.T, answers ...string) {
 	t.Cleanup(func() { os.Stdin, isTTY = oldIn, oldTTY; in.Close() })
 }
 
+// GH-1612: add names the ended input on the statuses the input layer uses for
+// it — a closed terminal (uiInputEnded) and SIGHUP — while Esc, q, a piped EOF
+// and the other signals keep their existing cancel handling.
+func TestAddInputEnded(t *testing.T) {
+	for _, c := range []struct {
+		name string
+		rc   int
+		want bool
+	}{
+		{"answered", 0, false},
+		{"esc or pipe EOF", 1, false},
+		{"no terminal or invalid", 2, false},
+		{"closed terminal", uiInputEnded, true},
+		{"SIGHUP", sigRC(syscall.SIGHUP), true},
+		{"SIGINT", sigRC(syscall.SIGINT), false},
+		{"SIGTERM", sigRC(syscall.SIGTERM), false},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			if got := addInputEnded(c.rc); got != c.want {
+				t.Errorf("addInputEnded(%d) = %v, want %v", c.rc, got, c.want)
+			}
+		})
+	}
+}
+
+// GH-1612: addAsk keeps its shown callback and still names a piped EOF with the
+// config sentence, once, returning no answer.
+func TestAddAskPipedEOFNamesConfigSentence(t *testing.T) {
+	in, w, err := os.Pipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	w.Close()
+	oldIn, oldTTY := os.Stdin, isTTY
+	os.Stdin, isTTY = in, func(int) bool { return false }
+	t.Cleanup(func() { os.Stdin, isTTY = oldIn, oldTTY; in.Close() })
+	l := &launcher{dir: t.TempDir()}
+	shown := func(v string) string { return "shown:" + v }
+	var ok bool
+	out, _ := readerOutput(t, func() int {
+		_, ok = l.addAsk("Endpoint: ", false, shown)
+		return 0
+	})
+	if ok {
+		t.Fatal("addAsk reported an answer from an ended pipe")
+	}
+	if strings.Count(out, configNeedsTerminal) != 1 {
+		t.Fatalf("addAsk on a piped EOF printed %q, want the config sentence once", out)
+	}
+}
+
 // GH-1085: the Added line names where the key actually rests. A keychain that
 // takes the key leaves a reference in the conf and names the item; one that
 // refuses, or no keychain at all, leaves the mode-0600 conf and names that

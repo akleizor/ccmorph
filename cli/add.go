@@ -35,6 +35,9 @@ func (l *launcher) add(args []string) int {
 	if name == "" && isTTY(0) {
 		v, rc := uiInput("New profile name: ", false)
 		if rc != 0 {
+			if addInputEnded(rc) {
+				l.err(configNeedsTerminal)
+			}
 			return 1
 		}
 		name = v
@@ -167,6 +170,9 @@ func signInInputEnded(name string) string {
 func (l *launcher) menu(mode, title, rows, footer, inputEnded string, match func(string) (string, string, bool)) (string, bool) {
 	if isTTY(0) {
 		v, rc := uiSelect(mode, title, rows, "", footer)
+		if addInputEnded(rc) {
+			l.err(configNeedsTerminal)
+		}
 		return v, rc == 0
 	}
 	t := themeFor(2)
@@ -425,14 +431,27 @@ func credentialSpace(s string) bool {
 	return strings.IndexFunc(s, unicode.IsSpace) >= 0
 }
 
+// addInputEnded reports the statuses that mean the input itself ended rather
+// than a deliberate leave: the closed-terminal result, and SIGHUP — the hangup
+// a terminal sends when it closes while our output still reaches a reader
+// (#1612). SIGINT and SIGTERM stay the deliberate ends they were.
+func addInputEnded(rc int) bool {
+	return rc == uiInputEnded || rc == sigRC(syscall.SIGHUP)
+}
+
 // addAsk is one add-wizard prompt whose answer a stdin that ended cannot give:
 // the ended input is named with the config sentence, never a bare prompt
-// (#1069). A terminal's own cancel keeps its picker's line, because
-// configInputEnded only speaks when no terminal will answer.
+// (#1069, #1612). On a pipe every cancel is an ended stdin; at a terminal only
+// a closed input or SIGHUP is — Esc keeps the picker's own line and nothing
+// more, because configInputEnded only speaks when no terminal will answer.
 func (l *launcher) addAsk(prompt string, secret bool, shown func(string) string) (string, bool) {
 	answer, rc := uiInputShown(prompt, secret, shown)
 	if rc != 0 {
-		l.configInputEnded()
+		if addInputEnded(rc) {
+			l.err(configNeedsTerminal)
+		} else {
+			l.configInputEnded()
+		}
 		return "", false
 	}
 	return answer, true
