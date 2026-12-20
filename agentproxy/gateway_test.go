@@ -1,0 +1,244 @@
+package agentproxy
+
+import (
+	"bytes"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"net/url"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+)
+
+func TestStartGatewayAuthGuards(t *testing.T) {
+	noop := func(Pick) (Target, error) { return Target{}, nil }
+
+	if _, err := StartGateway(GatewayOptions{Listen: "127.0.0.1:0", Resolve: noop}); err == nil {
+		t.Fatal("expected error when no token and AllowUnauthenticated=false")
+	}
+	if _, err := StartGateway(GatewayOptions{Listen: "0.0.0.0:0", AllowUnauthenticated: true, Resolve: noop}); err == nil {
+		t.Fatal("expected error for AllowUnauthenticated on non-loopback address")
+	}
+	gw, err := StartGateway(GatewayOptions{Listen: "127.0.0.1:0", AllowUnauthenticated: true, Resolve: noop})
+	if err != nil {
+		t.Fatalf("loopback AllowUnauthenticated should succeed: %v", err)
+	}
+	defer gw.Close()
+}
+
+func TestGatewayRoutingAuthCredentialsModelsAndStreaming(t *testing.T) {
+	type captured struct {
+		path      string
+		query     string
+		apiKey    string
+		auth      string
+		beta      string
+		body      string
+		pickedMod string
+	}
+	var got captured
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		b, _ := io.ReadAll(r.Body)
+		got = captured{
+			path:   r.URL.Path,
+			query:  r.URL.RawQuery,
+			apiKey: r.Header.Get("X-Api-Key"),
+			auth:   r.Header.Get("Authorization"),
+			beta:   r.Header.Get("Anthropic-Beta"),
+			body:   string(b),
+		}
+		if r.URL.Path == "/v1/messages" && strings.Contains(string(b), `"stream":true`) {
+			w.Header().Set("Content-Type", "text/event-stream")
+			w.WriteHeader(http.StatusOK)
+			fl, _ := w.(http.Flusher)
+			fmt.Fprint(w, "event: message_start\ndata: {\"type\":\"message_start\"}\n\n")
+			if fl != nil {
+				fl.Flush()
+			}
+			fmt.Fprint(w, "event: message_stop\ndata: {\"type\":\"message_stop\"}\n\n")
+			if fl != nil {
+				fl.Flush()
+			}
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte(`{"id":"msg_1","type":"message"}`))
+	}))
+	defer upstream.Close()
+	upURL, _ := url.Parse(upstream.URL)
+	prefixedURL, _ := url.Parse(upstream.URL + "/anthropic")
+
+	var lastPick Pick
+	gw, err := StartGateway(GatewayOptions{
+		Listen:          "127.0.0.1:0",
+		Token:           "gw-secret-token",
+		AllowedProfiles: map[string]bool{"gw": true, "acct": true, "missing": true},
+		Resolve: func(p Pick) (Target, error) {
+			lastPick = p
+			switch p.Word {
+			case "gw":
+				return Target{
+					Base:  prefixedURL,
+					Key:   "real-upstream-key",
+					Tiers: map[string]string{"sonnet": "provider-sonnet-v2"},
+				}, nil
+			case "acct":
+				return Target{Base: upURL, OAuth: "oauth-live-token"}, nil
+			case "missing":
+				return Target{}, fmt.Errorf("profile %q: %w", p.Word, os.ErrNotExist)
+			default:
+				return Target{}, errors.New("unexpected profile")
+			}
+		},
+	})
+	if err != nil {
+		t.Fatalf("StartGateway: %v", err)
+	}
+	defer gw.Close()
+	base := "http://" + gw.Addr()
+
+	// 1. /healthz works without auth; POST /healthz -> 405.
+	resp, err := http.Get(base + "/healthz")
+	if err != nil || resp.StatusCode != http.StatusOK {
+		t.Fatalf("GET /healthz: status=%v err=%v", resp, err)
+	}
+	resp.Body.Close()
+	resp, err = http.Post(base+"/healthz", "application/json", nil)
+	if err != nil || resp.StatusCode != http.StatusMethodNotAllowed {
+		t.Fatalf("POST /healthz: status=%v err=%v", resp, err)
+	}
+	resp.Body.Close()
+
+	// 2. Missing or wrong token -> 401.
+	resp, err = http.Post(base+"/p/gw/v1/messages", "application/json", strings.NewReader(`{"model":"m"}`))
+	if err != nil || resp.StatusCode != http.StatusUnauthorized {
+		t.Fatalf("unauthenticated request: status=%v err=%v", resp, err)
+	}
+	resp.Body.Close()
+
+	// 3. Disallowed profile -> 403; invalid name -> 400; missing -> 404; bad path -> 404.
+	doReq := func(method, path, authHeader, apiKeyHeader, body string) *http.Response {
+		t.Helper()
+		req, err := http.NewRequest(method, base+path, strings.NewReader(body))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if authHeader != "" {
+			req.Header.Set("Authorization", authHeader)
+		}
+		if apiKeyHeader != "" {
+			req.Header.Set("X-Api-Key", apiKeyHeader)
+		}
+		req.Header.Set("Content-Type", "application/json")
+		r, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return r
+	}
+
+	for _, tc := range []struct {
+		name string
+		path string
+		want int
+	}{
+		{"bad root", "/v1/messages", http.StatusNotFound},
+		{"disallowed profile", "/p/other/v1/messages", http.StatusForbidden},
+		{"invalid profile name", "/p/bad..name/v1/messages", http.StatusBadRequest},
+		{"missing profile", "/p/missing/v1/messages", http.StatusNotFound},
+	} {
+		r := doReq(http.MethodPost, tc.path, "Bearer gw-secret-token", "", `{"model":"x"}`)
+		r.Body.Close()
+		if r.StatusCode != tc.want {
+			t.Errorf("%s (%s): status=%d, want %d", tc.name, tc.path, r.StatusCode, tc.want)
+		}
+	}
+
+	// 4. Concrete model passes byte-for-byte untouched; gateway token replaced with upstream key; base path joined.
+	rawConcrete := `{"model":"concrete-model-id","max_tokens":16,"messages":[{"role":"user","content":"hi"}]}`
+	r := doReq(http.MethodPost, "/p/gw/v1/messages?beta=true", "", "gw-secret-token", rawConcrete)
+	r.Body.Close()
+	if r.StatusCode != http.StatusOK {
+		t.Fatalf("gw concrete model: status=%d", r.StatusCode)
+	}
+	if lastPick.Word != "gw" || lastPick.Model != "concrete-model-id" {
+		t.Fatalf("Resolve pick = %+v, want gw/concrete-model-id", lastPick)
+	}
+	if got.path != "/anthropic/v1/messages" || got.query != "beta=true" {
+		t.Fatalf("upstream URL = %s?%s", got.path, got.query)
+	}
+	if got.apiKey != "real-upstream-key" || got.auth != "Bearer real-upstream-key" {
+		t.Fatalf("upstream auth = key:%q auth:%q", got.apiKey, got.auth)
+	}
+	if got.body != rawConcrete {
+		t.Fatalf("concrete body was modified:\ngot:  %s\nwant: %s", got.body, rawConcrete)
+	}
+
+	// 5. Bare tier alias + window marker resolves to profile tier model.
+	r = doReq(http.MethodPost, "/p/gw/v1/messages", "Bearer gw-secret-token", "", `{"model":"sonnet[1m]","max_tokens":1}`)
+	r.Body.Close()
+	if r.StatusCode != http.StatusOK {
+		t.Fatalf("gw tier alias: status=%d", r.StatusCode)
+	}
+	var parsed map[string]any
+	if err := json.Unmarshal([]byte(got.body), &parsed); err != nil || parsed["model"] != "provider-sonnet-v2" {
+		t.Fatalf("tier rewrite got body=%s err=%v", got.body, err)
+	}
+
+	// 6. OAuth account target strips X-Api-Key, sets Bearer OAuth + oauth beta, and streams SSE live.
+	r = doReq(http.MethodPost, "/p/acct/v1/messages", "", "gw-secret-token", `{"model":"claude-sonnet-5-5","stream":true}`)
+	sseBody, _ := io.ReadAll(r.Body)
+	r.Body.Close()
+	if r.StatusCode != http.StatusOK {
+		t.Fatalf("acct SSE: status=%d", r.StatusCode)
+	}
+	if got.apiKey != "" || got.auth != "Bearer oauth-live-token" || !strings.Contains(got.beta, oauthBeta) {
+		t.Fatalf("acct OAuth headers = key:%q auth:%q beta:%q", got.apiKey, got.auth, got.beta)
+	}
+	if !bytes.Contains(sseBody, []byte("message_start")) || !bytes.Contains(sseBody, []byte("message_stop")) {
+		t.Fatalf("SSE stream body = %q", string(sseBody))
+	}
+}
+
+func TestGatewayMonthlyBudgetGate(t *testing.T) {
+	dir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dir, "capped.conf"), []byte("type=apikey\nbase_url=http://127.0.0.1:9\napi_key=k\nmonthly_budget_usd=10\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer up.Close()
+	upURL, _ := url.Parse(up.URL)
+
+	gate := &BudgetGate{
+		ConfDir:   dir,
+		ReadLimit: readConfBudget,
+		ReadSpend: func(string) (float64, error) { return 12.5, nil },
+	}
+	gw, err := StartGateway(GatewayOptions{
+		Listen:               "127.0.0.1:0",
+		AllowUnauthenticated: true,
+		Budget:               gate,
+		Resolve:              func(Pick) (Target, error) { return Target{Base: upURL, Key: "k"}, nil },
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer gw.Close()
+
+	resp, err := http.Post("http://"+gw.Addr()+"/p/capped/v1/messages", "application/json", strings.NewReader(`{"model":"m"}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusTooManyRequests {
+		t.Fatalf("exceeded monthly budget status = %d, want 429", resp.StatusCode)
+	}
+}

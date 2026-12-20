@@ -27,7 +27,7 @@ const retiredVerb = "mea" + "sure"
 var ownVerbs = map[string]bool{"list": true, "inspect": true, "show": true, "add": true, "config": true,
 	"login": true, "default": true, "use": true, "rm": true, "mv": true, "get": true, "set": true,
 	"context": true, "cred": true, "secret": true, "creds": true, "probe": true, "hop": true, "profile": true,
-	"help": true, "version": true, "run": true, "start": true, "price": true, "router": true, "check": true, retiredVerb: true}
+	"help": true, "version": true, "run": true, "start": true, "price": true, "router": true, "serve": true, "check": true, retiredVerb: true}
 
 // helpAsked reports whether any word asks for help.
 func helpAsked(words []string) bool {
@@ -74,7 +74,7 @@ func (l *launcher) extraArg(verb, word string) int {
 // unboundedVerbs are the public verbs verbArity does not count: run's words
 // after the profile are Claude Code's, and doctor, models and router parse
 // their own subcommands and options.
-var unboundedVerbs = []string{"doctor", "models", "router", "run"}
+var unboundedVerbs = []string{"doctor", "models", "router", "run", "serve"}
 
 // retiredVerbs answer only to name the command that replaced them; they stay
 // reserved, never a profile name and never forwarded to Claude Code.
@@ -153,7 +153,7 @@ func (l *launcher) dispatch(args []string) int {
 		if len(rest) > 0 && (rest[0] == "-h" || rest[0] == "--help") {
 			return l.usage("run")
 		}
-	} else if first == "models" || first == "doctor" {
+	} else if first == "models" || first == "doctor" || first == "serve" {
 		// Answer help before secureDirs, so no picker opens and no state is
 		// provisioned. Subcommands (models price|context|probe, doctor check)
 		// carry their own help page in usageTopics.
@@ -250,7 +250,7 @@ func (l *launcher) dispatch(args []string) int {
 	case "_env":
 		return l.envVerb(args[1:])
 	case "list", "use", "inspect", "models", "_models", "rm", "mv", "get", "set",
-		"_menu", "_ui", "config", "add", "login", "hop", "profile", "quota", "router":
+		"_menu", "_ui", "config", "add", "login", "hop", "profile", "quota", "router", "serve":
 		return l.verb(args)
 	}
 	return l.unknown(first, args)
@@ -980,6 +980,7 @@ func (l *launcher) usageAt(topic string, width int) int {
 			head("More commands:")
 			help(usageLine("models"), "List models; subcommands: price, context, probe")
 			help(usageLine("router"), "Spread subagents across profiles; off by default")
+			help(usageLine("serve"), "Serve local profiles over one Anthropic HTTP gateway")
 			help(usageLine("get"), "Read one profile field, or JSON without the stored key or token")
 			help(usageLine("set"), "Save a default; omit value to choose")
 			help(usageLine("login"), "Sign in again: a Claude account in its browser, a provider account in its own, or re-allow a refused API key")
@@ -1129,6 +1130,20 @@ Exit 0 when it answers, 1 when it refuses, 2 for a usage error.
 --json prints {"ok","route","status","ms","note"}; note is the upstream's
 own reason, empty when it answers. No secret is ever printed.`},
 	"list": {"ccmorph list", "List saved profiles. * marks the default used by ccmorph run; private marks one whose history is deleted when the session ends."},
+	"serve": {"ccmorph serve [--listen host:port] [--token-file path] [--profiles list]", `Serve locally configured profiles over one Anthropic Messages HTTP gateway.
+Every profile kind (Claude account, token, API key, proxy, or provider bridge)
+is reachable under /p/<profile>/v1/messages behind a single gateway token, so
+credentials and local provider CLIs stay on this machine.
+
+Options:
+  --listen <host:port>   Bind address (default 127.0.0.1:0).
+  --token-file <path>    File holding the gateway token (or set CCMORPH_SERVE_TOKEN).
+  --no-auth              Disable token auth (loopback --listen only).
+  --profiles <a,b>       Comma-separated allowlist of profiles (default: all).
+  --parent-pid <pid>     Exit when the named process disappears.
+
+GET /healthz returns {"status":"ok"} without authentication. Once listening,
+stdout prints one line: READY pid=<pid> addr=<host:port>.`},
 	"models price": {"ccmorph models price <model>... [--json]", `Read cached model list prices in US dollars per million tokens.
 A missing model in a populated cache is unpriced; --json omits it. The cache is never fetched.
 An empty cache is reported explicitly. Run a provider profile with ccmorph run <profile> to refresh it.`},

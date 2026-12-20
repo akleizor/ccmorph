@@ -91,6 +91,8 @@ func (l *launcher) verb(args []string) int {
 	case "router":
 		router.QuotaInput = l.quotaInput
 		return router.Main(args[1:], os.Stdin, os.Stdout, os.Stderr)
+	case "serve":
+		return l.serve(args[1:])
 	}
 	fmt.Fprintln(os.Stderr, "usage: ccmorph-core cli <verb>")
 	return 2

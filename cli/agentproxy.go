@@ -55,6 +55,11 @@ type agentHop struct {
 	logMu    sync.Mutex
 }
 
+type confStamp struct {
+	mtime int64
+	size  int64
+}
+
 // target is one profile and model's resolution, made once: requests for it
 // wait on the first, and a failure is kept a while so a broken profile is not
 // retried by every request of a busy agent.
@@ -63,6 +68,7 @@ type target struct {
 	t      agentproxy.Target
 	err    error
 	at     time.Time
+	stamp  confStamp           // <profile>.conf mtime+size: edits evict the cached target
 	sub    bool                // a subscription token, which its own sessions refresh in place
 	sa     *util.SharedAdapter // its gateway adapter: a dead one evicts the cached target
 	sb     *util.SharedBridge  // its provider bridge: a dead one evicts the cached target
@@ -288,7 +294,9 @@ func (h *agentHop) stop() {
 	for _, b := range bridges {
 		b.b.Release(b.auth)
 	}
-	os.RemoveAll(h.run)
+	if h.run != "" {
+		os.RemoveAll(h.run)
+	}
 }
 
 // errNotServed: a profile whose sign-in the proxy cannot carry yet.
@@ -398,22 +406,47 @@ func (h *agentHop) resolver(l *launcher) func(agentproxy.Pick) (agentproxy.Targe
 		// A gateway's adapter is started for one model (its translator is the
 		// model's), so a target is one profile and model.
 		id := pick.Word + "\x00" + pick.Model
+		confPath := filepath.Join(dir, pick.Word+".conf")
+		st, statErr := os.Stat(confPath)
 		var (
 			dead       *util.SharedAdapter
 			deadBridge heldBridge
 		)
-		h.mu.Lock()
-		e := h.targets[id]
-		if e == nil || (e.err != nil && time.Since(e.at) > failureKept) || (e.sub && time.Since(e.at) > subTokenKept) || adapterGone(e.sa) || bridgeGone(e.sb) {
-			if e != nil && e.sa != nil { // the dead adapter's use and hold go with it
+		releaseEntry := func(e *target) {
+			if e == nil {
+				return
+			}
+			if e.sa != nil { // the dead or stale adapter's use and hold go with it
 				dead = e.sa
 				h.adapters = slices.DeleteFunc(h.adapters, func(a *util.SharedAdapter) bool { return a == dead })
 			}
-			if e != nil && e.sb != nil {
+			if e.sb != nil {
 				deadBridge = heldBridge{b: e.sb, auth: e.sbAuth}
 				h.bridges = slices.DeleteFunc(h.bridges, func(hb heldBridge) bool { return hb.b == deadBridge.b })
 			}
-			e = &target{}
+		}
+		if statErr != nil {
+			h.mu.Lock()
+			if e := h.targets[id]; e != nil {
+				releaseEntry(e)
+				delete(h.targets, id)
+			}
+			h.mu.Unlock()
+			dead.Release()
+			if deadBridge.b != nil {
+				deadBridge.b.Release(deadBridge.auth)
+			}
+			if errors.Is(statErr, os.ErrNotExist) {
+				return agentproxy.Target{}, fmt.Errorf("profile %q: %w", pick.Word, os.ErrNotExist)
+			}
+			return agentproxy.Target{}, statErr
+		}
+		stamp := confStamp{mtime: st.ModTime().UnixNano(), size: st.Size()}
+		h.mu.Lock()
+		e := h.targets[id]
+		if e == nil || e.stamp != stamp || (e.err != nil && time.Since(e.at) > failureKept) || (e.sub && time.Since(e.at) > subTokenKept) || adapterGone(e.sa) || bridgeGone(e.sb) {
+			releaseEntry(e)
+			e = &target{stamp: stamp}
 			h.targets[id] = e
 		}
 		h.mu.Unlock()
