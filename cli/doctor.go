@@ -24,9 +24,9 @@ import (
 	"github.com/akleizor/ccmorph/util/paths"
 )
 
-// authStatusDeadline bounds doctor's and hop's `claude auth status`: Claude
-// Code owns the sign-in and can wait on a person (a keychain prompt) or wedge,
-// and neither may hang. A variable so the test can shorten it.
+// authStatusDeadline bounds doctor's `claude auth status`: Claude Code owns the
+// sign-in and can wait on a person (a keychain prompt) or wedge, and doctor's
+// promise is a verdict, never a hang. A variable so the test can shorten it.
 var authStatusDeadline = 10 * time.Second
 
 // translatorInstalled is adapter.TranslatorInstalled. A variable so a test can
@@ -51,27 +51,6 @@ func (l *launcher) signInStatus(name string) (out []byte, answered bool) {
 		return nil, false
 	}
 	return out, true
-}
-
-// subSignInVerdict turns `claude auth status` into doctor's credential row for
-// a Claude account profile: kind is "OK", "WARN" (cannot tell) or "FAIL"
-// (signed out), msg is the row's plain words, and fix is the repair a FAIL row
-// names. Hop reads the same verdict so its refusal cannot drift from doctor's.
-func subSignInVerdict(name string, out []byte, answered bool) (kind, msg, fix string) {
-	m := claudeStatusRE.FindSubmatch(out)
-	switch {
-	case !answered:
-		return "WARN", "credentials: cannot tell (claude auth status did not answer within 10 seconds)", ""
-	case m == nil:
-		return "WARN", "credentials: cannot tell (claude auth status reported no sign-in state)", ""
-	case string(m[1]) != "true":
-		return "FAIL", "credentials: not signed in — sign in again: ccmorph login " + name, "sign in again: ccmorph login " + name
-	default:
-		if e := emailRE.FindSubmatch(out); e != nil {
-			return "OK", "credentials: signed in to Claude as " + string(e[1]), ""
-		}
-		return "OK", "credentials: signed in to Claude", ""
-	}
 }
 
 // doctorVerb is `ccmorph doctor [--verbose] [profile|-i]` and
@@ -742,8 +721,22 @@ func (l *launcher) doctor(name string, verbose bool) int {
 			// status still prints its JSON and exits 1, so the answer is read
 			// from the output, not the exit code.
 			out, answered := l.signInStatus(name)
-			kind, msg, fix := subSignInVerdict(name, out, answered)
-			report(kind, msg, fix)
+			m := claudeStatusRE.FindSubmatch(out)
+			switch {
+			case !answered:
+				report("WARN", "credentials: cannot tell (claude auth status did not answer within 10 seconds)")
+			case m == nil:
+				report("WARN", "credentials: cannot tell (claude auth status reported no sign-in state)")
+			case string(m[1]) != "true":
+				report("FAIL", "credentials: not signed in — sign in again: ccmorph login "+name,
+					"sign in again: ccmorph login "+name)
+			default:
+				if e := emailRE.FindSubmatch(out); e != nil {
+					report("OK", "credentials: signed in to Claude as "+string(e[1]))
+				} else {
+					report("OK", "credentials: signed in to Claude")
+				}
+			}
 		case "provider":
 			if driver := util.BridgeDriverFor(f["provider"]); driver.VerifyLogin != nil {
 				report("INFO", "credentials: "+driver.CLIName+" login (check or switch: ccmorph login "+name+")")
