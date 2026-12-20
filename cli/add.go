@@ -178,6 +178,7 @@ func (l *launcher) menu(mode, title, rows, footer, inputEnded string, match func
 	for wrong := 1; ; wrong++ {
 		v, rc := uiInput("> ", false)
 		if rc != 0 {
+			l.configInputEnded()
 			if inputEnded != "" {
 				uiErr(t, inputEnded) // the menu asked; the stream had nothing to answer with
 			}
@@ -423,13 +424,26 @@ func credentialSpace(s string) bool {
 	return strings.IndexFunc(s, unicode.IsSpace) >= 0
 }
 
+// addAsk is one add-wizard prompt whose answer a stdin that ended cannot give:
+// the ended input is named with the config sentence, never a bare prompt
+// (#1069). A terminal's own cancel keeps its picker's line, because
+// configInputEnded only speaks when no terminal will answer.
+func (l *launcher) addAsk(prompt string, secret bool, shown func(string) string) (string, bool) {
+	answer, rc := uiInputShown(prompt, secret, shown)
+	if rc != 0 {
+		l.configInputEnded()
+		return "", false
+	}
+	return answer, true
+}
+
 // askCredential reads one credential at prompt, cleaning paste artifacts and
 // refusing what cannot be cleaned at the prompt itself — never after later
 // questions. An empty answer or EOF cancels the whole add.
 func (l *launcher) askCredential(prompt, what string) (string, bool) {
 	for {
-		v, rc := uiInput(prompt, true)
-		if rc != 0 {
+		v, ok := l.addAsk(prompt, true, nil)
+		if !ok {
 			return "", false
 		}
 		if v = cleanCredential(v); v == "" {
@@ -709,8 +723,8 @@ func (l *launcher) addAPIKey(name string) int {
 		// when the answer is neither blank nor an http(s) URL with a host, so
 		// no key is ever asked for or sent to an address that cannot be one.
 		for {
-			v, rc := uiInputShown(endpointQuestion, false, shownEndpoint)
-			if rc != 0 {
+			v, ok := l.addAsk(endpointQuestion, false, shownEndpoint)
+			if !ok {
 				return 1
 			}
 			url = cleanCredential(v)

@@ -10888,13 +10888,109 @@ test_add_wrong_menu_answer_reasks_instead_of_exiting_issue_727() {
   st=$?
   (( st != 0 )) || { print -u2 -- 'q at the provider menu must cancel'; rc=1; }
   assert_contains "$out" 'cancelled' 'the deliberate cancel still says cancelled' || rc=1
+  assert_not_contains "$out" 'input ended' \
+    'a typed cancel is not an ended stdin and must not claim to be' || rc=1
+  assert_not_contains "$out" 'config needs a terminal' \
+    'a typed cancel must not name a missing terminal' || rc=1
   [[ ! -e "$HOME/.config/ccmorph/quit.conf" ]] \
     || { print -u2 -- 'a cancelled provider menu must save nothing'; rc=1; }
+  # A piped EOF at every prompt of the add wizard names the config sentence
+  # once, exits nonzero and saves nothing.
+  local eof_msg='config needs a terminal, or one answer per prompt on stdin; input ended, nothing saved'
+  out=$(ccmorph add </dev/null 2>&1)
+  st=$?
+  (( st != 0 )) || { print -u2 -- 'add with no name on a pipe must fail'; rc=1; }
+  assert_contains "$out" 'usage: ccmorph add <profile>' \
+    'add with no name must keep its usage line' || rc=1
+  assert_not_contains "$out" "$eof_msg" \
+    'the no-name usage refusal must not name an ended input' || rc=1
   out=$(print -l apikey custom | ccmorph add eof 2>&1)
   st=$?
   (( st != 0 )) || { print -u2 -- 'EOF at the endpoint question must cancel'; rc=1; }
+  assert_contains "$out" "$eof_msg" \
+    'EOF at the endpoint question must name its cause with the config sentence' || rc=1
+  (( $(print -r -- "$out" | command grep -c -F -- "$eof_msg") == 1 )) \
+    || { print -u2 -- "the endpoint EOF sentence must print once: $out"; rc=1 }
   [[ ! -e "$HOME/.config/ccmorph/eof.conf" ]] \
     || { print -u2 -- 'a cancelled add must save nothing'; rc=1; }
+  out=$(print -l apikey | ccmorph add eofp 2>&1)
+  st=$?
+  (( st != 0 )) || { print -u2 -- 'EOF at the provider menu must cancel'; rc=1; }
+  assert_contains "$out" "$eof_msg" \
+    'EOF at the provider menu must name its cause too' || rc=1
+  (( $(print -r -- "$out" | command grep -c -F -- "$eof_msg") == 1 )) \
+    || { print -u2 -- "the provider-menu EOF sentence must print once: $out"; rc=1 }
+  [[ ! -e "$HOME/.config/ccmorph/eofp.conf" ]] \
+    || { print -u2 -- 'an ended provider menu must save nothing'; rc=1; }
+  out=$(print -l apikey custom http://gw.invalid | ccmorph add eofkey 2>&1)
+  st=$?
+  (( st != 0 )) || { print -u2 -- 'EOF at the key question must cancel'; rc=1; }
+  assert_contains "$out" "$eof_msg" \
+    'EOF at the hidden key question must name its cause too' || rc=1
+  (( $(print -r -- "$out" | command grep -c -F -- "$eof_msg") == 1 )) \
+    || { print -u2 -- "the key EOF sentence must print once: $out"; rc=1 }
+  [[ ! -e "$HOME/.config/ccmorph/eofkey.conf" ]] \
+    || { print -u2 -- 'an ended key question must save nothing'; rc=1; }
+  out=$(ccmorph add eofm </dev/null 2>&1)
+  st=$?
+  (( st != 0 )) || { print -u2 -- 'EOF at the sign-in menu must cancel'; rc=1; }
+  assert_contains "$out" "$eof_msg" \
+    'EOF at the very first question must name its cause too' || rc=1
+  (( $(print -r -- "$out" | command grep -c -F -- "$eof_msg") == 1 )) \
+    || { print -u2 -- "the sign-in-menu EOF sentence must print once: $out"; rc=1 }
+  assert_contains "${${(f)out}[-1]}" 'selection needs a terminal; pass the value directly' \
+    'the sign-in menu fallback must stay the last line' || rc=1
+  [[ ! -e "$HOME/.config/ccmorph/eofm.conf" ]] \
+    || { print -u2 -- 'an ended sign-in menu must save nothing'; rc=1; }
+  out=$(print -l token | ccmorph add eoftok 2>&1)
+  st=$?
+  (( st != 0 )) || { print -u2 -- 'EOF at the token question must cancel'; rc=1; }
+  assert_contains "$out" "$eof_msg" \
+    'EOF at the hidden token question must name its cause' || rc=1
+  (( $(print -r -- "$out" | command grep -c -F -- "$eof_msg") == 1 )) \
+    || { print -u2 -- "the token EOF sentence must print once: $out"; rc=1 }
+  [[ ! -e "$HOME/.config/ccmorph/eoftok.conf" ]] \
+    || { print -u2 -- 'an ended token question must save nothing'; rc=1; }
+  # The same cause after a re-ask the wizard already gave: a refused Endpoint
+  # answer, and a key the endpoint rejected.
+  out=$(print -l apikey custom 'not a url' | ccmorph add eofref 2>&1)
+  st=$?
+  (( st != 0 )) || { print -u2 -- 'EOF after a refused endpoint must cancel'; rc=1; }
+  assert_contains "$out" 'endpoint must be an http:// or https:// URL with a host' \
+    'the refusal must still come before the ended input' || rc=1
+  assert_contains "$out" "$eof_msg" \
+    'EOF at the endpoint re-ask must name its cause' || rc=1
+  (( $(print -r -- "$out" | command grep -c -F -- "$eof_msg") == 1 )) \
+    || { print -u2 -- "the endpoint re-ask EOF sentence must print once: $out"; rc=1 }
+  [[ ! -e "$HOME/.config/ccmorph/eofref.conf" ]] \
+    || { print -u2 -- 'an ended endpoint re-ask must save nothing'; rc=1; }
+  write_curl_mock 'print -- "__CCMORPH_STATUS__401"'
+  out=$(print -l apikey custom http://gw.invalid sk-rejected-not-real \
+    | ccmorph add eof401 2>&1)
+  st=$?
+  (( st != 0 )) || { print -u2 -- 'EOF after a rejected key must cancel'; rc=1; }
+  assert_contains "$out" 'rejected the API key (HTTP 401)' \
+    'the 401 must still be named before the ended input' || rc=1
+  assert_contains "$out" "$eof_msg" \
+    'EOF at the key re-ask must name its cause' || rc=1
+  (( $(print -r -- "$out" | command grep -c -F -- "$eof_msg") == 1 )) \
+    || { print -u2 -- "the key re-ask EOF sentence must print once: $out"; rc=1 }
+  [[ ! -e "$HOME/.config/ccmorph/eof401.conf" ]] \
+    || { print -u2 -- 'an ended key re-ask must save nothing'; rc=1; }
+  # A last answer without a trailing newline is still an answer: the stdin
+  # ending right after it is not an unanswered prompt.
+  write_curl_mock 'print -- "__CCMORPH_STATUS__200"'
+  out=$(printf 'apikey\ncustom\nhttp://gw.invalid\nsk-eof-last-not-real' \
+    | ccmorph add eoflast 2>&1)
+  st=$?
+  (( st == 0 )) || { print -u2 -- "a final answer without its newline must complete the add: $out"; rc=1; }
+  assert_contains "$out" 'Added eoflast' \
+    'a final line without a newline must still save the profile' || rc=1
+  assert_not_contains "$out" "$eof_msg" \
+    'a complete piped add must not claim its input ended' || rc=1
+  [[ "$(<"$HOME/.config/ccmorph/eoflast.conf")" == *'api_key=sk-eof-last-not-real'* ]] \
+    || { print -u2 -- 'the final line must be saved as the key'; rc=1 }
+  write_curl_mock 'exit 1'
   # Without the bridge the fourth row is More sign-ins, and choosing it still
   # names the install step and saves nothing — the gate follows the printed
   # row, not the word.
