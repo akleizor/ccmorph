@@ -7,6 +7,16 @@
 
 ## Unreleased
 
+## v0.6.42 — 2026-12-20
+
+### Added
+
+- `Makefile`: add `make check` alias for `gate` (#1601).
+
+### Fixed
+
+- `agyadapter`: recover complete `<ccmorph_tool_call_...>` payloads with missing, stale, or mismatched closing tags (including multiple unclosed calls and trailing prose) at chunk boundaries and EOF while keeping quoted tag text inside JSON strings out of scanner fallback (#1596).
+
 ## v0.6.41 — 2026-12-18
 
 ### Fixed
