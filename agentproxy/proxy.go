@@ -299,6 +299,11 @@ func (p *Proxy) forward(w http.ResponseWriter, r *http.Request, u *url.URL) {
 			return
 		}
 	}
+	defer func() {
+		if d.target != nil && d.target.Release != nil {
+			d.target.Release()
+		}
+	}()
 	if p.Edge != nil {
 		defer func() {
 			if v := recover(); v != nil { // a decision that fails closes the request
@@ -551,6 +556,9 @@ func (p *Proxy) route(r *http.Request, d *decision, agent string, pick Pick) err
 	}
 	out, err := rewriteBodyForPick(d.plain, obj, &pick, t, pick.Word == p.Profile, p.Dir, agent)
 	if err != nil {
+		if t.Release != nil {
+			t.Release()
+		}
 		return err
 	}
 	if !bytes.Equal(out, d.plain) {
@@ -567,7 +575,11 @@ func (p *Proxy) route(r *http.Request, d *decision, agent string, pick Pick) err
 func join(base, req *url.URL) *url.URL {
 	u := *base
 	u.Path = strings.TrimSuffix(base.Path, "/") + req.Path
-	u.RawPath = ""
+	if req.RawPath != "" {
+		u.RawPath = strings.TrimSuffix(base.EscapedPath(), "/") + req.RawPath
+	} else {
+		u.RawPath = ""
+	}
 	u.RawQuery = req.RawQuery
 	return &u
 }

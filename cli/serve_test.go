@@ -12,6 +12,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/akleizor/ccmorph/agentproxy"
 )
 
 func TestServeHelpAnswersWithoutProvisioningState(t *testing.T) {
@@ -130,4 +132,69 @@ func TestServeEndToEndAndConfReload(t *testing.T) {
 	if rc := <-done; rc != 0 {
 		t.Fatalf("serve exit code=%d stderr=%q", rc, stderr.String())
 	}
+}
+
+func TestTargetReloadDefersReleaseWhileRequestInFlight(t *testing.T) {
+	state := t.TempDir()
+	profiles := t.TempDir()
+	confPath := filepath.Join(state, "tokprof.conf")
+	writeConf := func(tok string, offset time.Duration) {
+		t.Helper()
+		if err := os.WriteFile(confPath, []byte("type=token\ntoken="+tok+"\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		ts := time.Now().Add(offset)
+		_ = os.Chtimes(confPath, ts, ts)
+	}
+	writeConf("tok-v1", 0)
+
+	l := &launcher{dir: state, profileDirs: profiles, libexec: t.TempDir()}
+	h := &agentHop{targets: map[string]*target{}}
+	defer h.stop()
+	resolve := h.resolver(l)
+	pick := agentproxy.Pick{Word: "tokprof", Model: "claude-sonnet-5-5", Strict: true}
+
+	t1, err := resolve(pick)
+	if err != nil {
+		t.Fatalf("first resolve: %v", err)
+	}
+	if t1.Release == nil {
+		t.Fatal("expected non-nil Target.Release")
+	}
+
+	// Capture the underlying target entry for v1 before rewriting conf.
+	h.mu.Lock()
+	e1 := h.targets["tokprof\x00claude-sonnet-5-5"]
+	h.mu.Unlock()
+	if e1 == nil || e1.inFlight != 1 {
+		t.Fatalf("e1=%+v, want inFlight=1", e1)
+	}
+
+	// Edit conf and resolve again while request 1 is still in flight.
+	writeConf("tok-v2", 3*time.Second)
+	t2, err := resolve(pick)
+	if err != nil {
+		t.Fatalf("second resolve: %v", err)
+	}
+	if t2.OAuth != "tok-v2" {
+		t.Fatalf("t2.OAuth = %q, want tok-v2", t2.OAuth)
+	}
+
+	// e1 is evicted, but must NOT be released while request 1 is still in flight.
+	h.mu.Lock()
+	evicted, released, inFlight := e1.evicted, e1.released, e1.inFlight
+	h.mu.Unlock()
+	if !evicted || released || inFlight != 1 {
+		t.Fatalf("while request 1 active: evicted=%v released=%v inFlight=%d, want true/false/1", evicted, released, inFlight)
+	}
+
+	// Once request 1 finishes and calls Release, e1's holds detach immediately.
+	t1.Release()
+	h.mu.Lock()
+	released, inFlight = e1.released, e1.inFlight
+	h.mu.Unlock()
+	if !released || inFlight != 0 {
+		t.Fatalf("after request 1 release: released=%v inFlight=%d, want true/0", released, inFlight)
+	}
+	t2.Release()
 }

@@ -25,6 +25,10 @@ type Target struct {
 	// env.ANTHROPIC_MODEL), used on a non-first-party profile-only pin when no
 	// tier entry matches the request's model.
 	DefaultModel string
+	// Release, when non-nil, is invoked once the request using this Target
+	// finishes streaming its response so an evicted shared adapter or bridge
+	// handle is not killed under in-flight requests.
+	Release func()
 }
 
 // FirstParty is whether the target is Anthropic's own API, which takes the

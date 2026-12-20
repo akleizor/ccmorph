@@ -406,3 +406,139 @@ func TestGatewayMonthlyBudgetGate(t *testing.T) {
 		t.Fatalf("exceeded monthly budget status = %d, want 429", resp.StatusCode)
 	}
 }
+
+func TestGatewayRejectsNonAnthropicRoutesAndEncodedSeparators(t *testing.T) {
+	var hits int
+	var lastRawPath, lastPath string
+	up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		hits++
+		lastPath = r.URL.Path
+		lastRawPath = r.URL.EscapedPath()
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte(`{"data":[]}`))
+	}))
+	defer up.Close()
+	upURL, _ := url.Parse(up.URL + "/anthropic")
+
+	gate := &BudgetGate{
+		ReadLimit: func(_, _ string) (float64, bool) { return 1.0, true },
+		ReadSpend: func(string) (float64, error) { return 5.0, nil },
+	}
+	gw, err := StartGateway(GatewayOptions{
+		Listen:               "127.0.0.1:0",
+		AllowUnauthenticated: true,
+		Budget:               gate,
+		Resolve:              func(Pick) (Target, error) { return Target{Base: upURL, Key: "k"}, nil },
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer gw.Close()
+	base := "http://" + gw.Addr()
+
+	// Non-Anthropic inference paths must be rejected before Resolve/upstream,
+	// so they can never bypass BudgetGate or model-tier rewrites.
+	for _, tc := range []struct {
+		method, path string
+		want         int
+	}{
+		{http.MethodPost, "/p/capped/v1/chat/completions", http.StatusNotFound},
+		{http.MethodPost, "/p/capped/v1/responses", http.StatusNotFound},
+		{http.MethodGet, "/p/capped/admin", http.StatusNotFound},
+		{http.MethodPost, "/p/capped/v1/models", http.StatusMethodNotAllowed},
+		{http.MethodPost, "/p/capped/v1%2fmessages", http.StatusBadRequest},
+	} {
+		req, err := http.NewRequest(tc.method, base+tc.path, strings.NewReader(`{"model":"m"}`))
+		if err != nil {
+			t.Fatal(err)
+		}
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		resp.Body.Close()
+		if resp.StatusCode != tc.want {
+			t.Errorf("%s %s: status=%d, want %d", tc.method, tc.path, resp.StatusCode, tc.want)
+		}
+	}
+	if hits != 0 {
+		t.Fatalf("blocked routes still contacted upstream %d time(s)", hits)
+	}
+
+	// Read-only /v1/models works and preserves %2F model-id escaping in RawPath.
+	resp, err := http.Get(base + "/p/capped/v1/models/openai%2Fgpt-4")
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("GET /p/capped/v1/models/openai%%2Fgpt-4: status=%d, want 200", resp.StatusCode)
+	}
+	if lastRawPath != "/anthropic/v1/models/openai%2Fgpt-4" {
+		t.Fatalf("upstream escaped path = %q (path=%q), want /anthropic/v1/models/openai%%2Fgpt-4", lastRawPath, lastPath)
+	}
+}
+
+func TestGatewayCallsTargetReleaseOnlyAfterStreamCompletes(t *testing.T) {
+	started := make(chan struct{})
+	finish := make(chan struct{})
+	released := make(chan struct{}, 1)
+
+	up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "text/event-stream")
+		w.WriteHeader(http.StatusOK)
+		fl, _ := w.(http.Flusher)
+		fmt.Fprint(w, "event: message_start\ndata: {}\n\n")
+		if fl != nil {
+			fl.Flush()
+		}
+		close(started)
+		<-finish
+		fmt.Fprint(w, "event: message_stop\ndata: {}\n\n")
+		if fl != nil {
+			fl.Flush()
+		}
+	}))
+	defer up.Close()
+	upURL, _ := url.Parse(up.URL)
+
+	gw, err := StartGateway(GatewayOptions{
+		Listen:               "127.0.0.1:0",
+		AllowUnauthenticated: true,
+		Resolve: func(Pick) (Target, error) {
+			return Target{
+				Base:    upURL,
+				Key:     "k",
+				Release: func() { released <- struct{}{} },
+			}, nil
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer gw.Close()
+
+	respCh := make(chan *http.Response, 1)
+	go func() {
+		r, err := http.Post("http://"+gw.Addr()+"/p/gw/v1/messages", "application/json", strings.NewReader(`{"model":"m","stream":true}`))
+		if err != nil {
+			return
+		}
+		respCh <- r
+	}()
+
+	<-started
+	select {
+	case <-released:
+		t.Fatal("Target.Release fired while SSE stream was still in flight")
+	default:
+	}
+
+	close(finish)
+	resp := <-respCh
+	_, _ = io.ReadAll(resp.Body)
+	resp.Body.Close()
+
+	<-released
+}

@@ -64,15 +64,18 @@ type confStamp struct {
 // wait on the first, and a failure is kept a while so a broken profile is not
 // retried by every request of a busy agent.
 type target struct {
-	once   sync.Once
-	t      agentproxy.Target
-	err    error
-	at     time.Time
-	stamp  confStamp           // <profile>.conf mtime+size: edits evict the cached target
-	sub    bool                // a subscription token, which its own sessions refresh in place
-	sa     *util.SharedAdapter // its gateway adapter: a dead one evicts the cached target
-	sb     *util.SharedBridge  // its provider bridge: a dead one evicts the cached target
-	sbAuth string              // the provider bridge's auth dir, for Release on eviction
+	once     sync.Once
+	t        agentproxy.Target
+	err      error
+	at       time.Time
+	stamp    confStamp           // <profile>.conf mtime+size: edits evict the cached target
+	sub      bool                // a subscription token, which its own sessions refresh in place
+	sa       *util.SharedAdapter // its gateway adapter: a dead one evicts the cached target
+	sb       *util.SharedBridge  // its provider bridge: a dead one evicts the cached target
+	sbAuth   string              // the provider bridge's auth dir, for Release on eviction
+	inFlight int                 // active requests using this target; holds release once drained
+	evicted  bool                // removed from h.targets; holds release once inFlight == 0
+	released bool                // holds already detached for Release
 }
 
 // adapterGone: the adapter a cached target names has exited, so the target is
@@ -281,6 +284,10 @@ func (h *agentHop) stop() {
 	}
 	h.mu.Lock()
 	p := h.p
+	for _, e := range h.targets {
+		e.evicted = true
+		e.released = true
+	}
 	bridges := h.bridges
 	adapters := h.adapters
 	h.bridges, h.adapters = nil, nil
@@ -296,6 +303,33 @@ func (h *agentHop) stop() {
 	}
 	if h.run != "" {
 		os.RemoveAll(h.run)
+	}
+}
+
+func (h *agentHop) detachHoldsLocked(e *target) (*util.SharedAdapter, heldBridge) {
+	if e == nil || e.released {
+		return nil, heldBridge{}
+	}
+	e.released = true
+	var (
+		dead       *util.SharedAdapter
+		deadBridge heldBridge
+	)
+	if e.sa != nil {
+		dead = e.sa
+		h.adapters = slices.DeleteFunc(h.adapters, func(a *util.SharedAdapter) bool { return a == dead })
+	}
+	if e.sb != nil {
+		deadBridge = heldBridge{b: e.sb, auth: e.sbAuth}
+		h.bridges = slices.DeleteFunc(h.bridges, func(hb heldBridge) bool { return hb.b == deadBridge.b })
+	}
+	return dead, deadBridge
+}
+
+func releaseTargetHolds(dead *util.SharedAdapter, deadBridge heldBridge) {
+	dead.Release()
+	if deadBridge.b != nil {
+		deadBridge.b.Release(deadBridge.auth)
 	}
 }
 
@@ -412,30 +446,23 @@ func (h *agentHop) resolver(l *launcher) func(agentproxy.Pick) (agentproxy.Targe
 			dead       *util.SharedAdapter
 			deadBridge heldBridge
 		)
-		releaseEntry := func(e *target) {
+		evictLocked := func(e *target) {
 			if e == nil {
 				return
 			}
-			if e.sa != nil { // the dead or stale adapter's use and hold go with it
-				dead = e.sa
-				h.adapters = slices.DeleteFunc(h.adapters, func(a *util.SharedAdapter) bool { return a == dead })
-			}
-			if e.sb != nil {
-				deadBridge = heldBridge{b: e.sb, auth: e.sbAuth}
-				h.bridges = slices.DeleteFunc(h.bridges, func(hb heldBridge) bool { return hb.b == deadBridge.b })
+			e.evicted = true
+			if e.inFlight == 0 {
+				dead, deadBridge = h.detachHoldsLocked(e)
 			}
 		}
 		if statErr != nil {
 			h.mu.Lock()
 			if e := h.targets[id]; e != nil {
-				releaseEntry(e)
+				evictLocked(e)
 				delete(h.targets, id)
 			}
 			h.mu.Unlock()
-			dead.Release()
-			if deadBridge.b != nil {
-				deadBridge.b.Release(deadBridge.auth)
-			}
+			releaseTargetHolds(dead, deadBridge)
 			if errors.Is(statErr, os.ErrNotExist) {
 				return agentproxy.Target{}, fmt.Errorf("profile %q: %w", pick.Word, os.ErrNotExist)
 			}
@@ -445,15 +472,31 @@ func (h *agentHop) resolver(l *launcher) func(agentproxy.Pick) (agentproxy.Targe
 		h.mu.Lock()
 		e := h.targets[id]
 		if e == nil || e.stamp != stamp || (e.err != nil && time.Since(e.at) > failureKept) || (e.sub && time.Since(e.at) > subTokenKept) || adapterGone(e.sa) || bridgeGone(e.sb) {
-			releaseEntry(e)
+			evictLocked(e)
 			e = &target{stamp: stamp}
 			h.targets[id] = e
 		}
+		e.inFlight++
 		h.mu.Unlock()
-		dead.Release() // outside h.mu: it takes the adapter's file locks
-		if deadBridge.b != nil {
-			deadBridge.b.Release(deadBridge.auth)
+		releaseTargetHolds(dead, deadBridge) // outside h.mu: it takes the adapter's file locks
+
+		var releaseOnce sync.Once
+		releaseUse := func() {
+			releaseOnce.Do(func() {
+				var (
+					sa *util.SharedAdapter
+					hb heldBridge
+				)
+				h.mu.Lock()
+				e.inFlight--
+				if e.evicted && e.inFlight == 0 {
+					sa, hb = h.detachHoldsLocked(e)
+				}
+				h.mu.Unlock()
+				releaseTargetHolds(sa, hb)
+			})
 		}
+
 		e.once.Do(func() {
 			t, holds, err := resolve(pick)
 			h.mu.Lock()
@@ -463,7 +506,12 @@ func (h *agentHop) resolver(l *launcher) func(agentproxy.Pick) (agentproxy.Targe
 		h.mu.Lock()
 		t, err := e.t, e.err
 		h.mu.Unlock()
-		return t, err
+		if err != nil {
+			releaseUse()
+			return agentproxy.Target{}, err
+		}
+		t.Release = releaseUse
+		return t, nil
 	}
 }
 

@@ -13,6 +13,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/akleizor/ccmorph/profile"
 	"github.com/akleizor/ccmorph/shim"
 )
 
@@ -245,7 +246,7 @@ func cachedSelection(base, cache string, cached []Row, required string) []Row {
 			note = "no usable dialect answered"
 		}
 		die("model %s is cached as unusable on %s (%s); choose another model. Cache: %s",
-			shim.PyRepr(required), base, note, cache)
+			shim.PyRepr(required), profile.RedactURL(base), note, cache)
 	}
 	out := append([]Row(nil), cached...)
 	sortRows(out)
@@ -287,20 +288,20 @@ func classify(base, key, cache, required string, auto bool) ([]Row, error) {
 				}
 				if !found {
 					die("another classification of %s has held the lock for %ds and %s is still not cached; retry after the active check finishes",
-						base, int(lockWait.Seconds()), shim.PyRepr(required))
+						profile.RedactURL(base), int(lockWait.Seconds()), shim.PyRepr(required))
 				}
 			}
 			if len(cached) > 0 {
 				logf("another classification of %s still running after %ds; using %d cached row(s)",
-					base, int(lockWait.Seconds()), len(cached))
+					profile.RedactURL(base), int(lockWait.Seconds()), len(cached))
 				sortRows(cached)
 				return cached, nil
 			}
 			die("another classification of %s has held the lock for %ds and nothing is cached yet; retry after the active check finishes",
-				base, int(lockWait.Seconds()))
+				profile.RedactURL(base), int(lockWait.Seconds()))
 		}
 		if !announced {
-			logf("waiting for an in-flight classification of %s (up to %ds)", base, int(lockWait.Seconds()))
+			logf("waiting for an in-flight classification of %s (up to %ds)", profile.RedactURL(base), int(lockWait.Seconds()))
 			announced = true
 		}
 		time.Sleep(250 * time.Millisecond)
@@ -353,9 +354,10 @@ func classifyLocked(base, key, cache, required string, auto bool) ([]Row, error)
 	var listing []any
 	var models []string
 	fellBackToCache := false
+	shownBase := profile.RedactURL(base)
 	if cur, have := known[required]; required != "" && (!have || (cur.origin == expiredFallback && !guardedLaunch())) {
 		logf("classifying only the requested model %s on %s (%d cached row(s) kept, no inventory scan)",
-			shim.PyRepr(required), base, len(known))
+			shim.PyRepr(required), shownBase, len(known))
 		models = knownNames()
 		if !have {
 			models = append(models, required)
@@ -381,7 +383,7 @@ func classifyLocked(base, key, cache, required string, auto bool) ([]Row, error)
 			// --print-config pass must still know its probes failed (GH-592).
 			classifyFallback = err
 			fellBackToCache = true
-			logf("inventory failed (%v); falling back to %d cached model(s) for %s", err, len(known), base)
+			logf("inventory failed (%v); falling back to %d cached model(s) for %s", redactURLErr(err), len(known), shownBase)
 			models = knownNames()
 		}
 	}
@@ -413,7 +415,7 @@ func classifyLocked(base, key, cache, required string, auto bool) ([]Row, error)
 		fresh = append(fresh, m)
 	}
 	if len(fresh) > 0 {
-		logf("probing %d new model(s) of %d on %s", len(fresh), len(models), base)
+		logf("probing %d new model(s) of %d on %s", len(fresh), len(models), shownBase)
 		if auto {
 			logf("automatic compatibility checks prefer endpoint metadata; only the selected model may need bounded inference")
 		} else {
@@ -487,7 +489,7 @@ func classifyLocked(base, key, cache, required string, auto bool) ([]Row, error)
 			}
 		}
 	} else {
-		logf("%d model(s) known for %s", len(models), base)
+		logf("%d model(s) known for %s", len(models), shownBase)
 	}
 
 	rows := make([]Row, 0, len(models))
@@ -549,7 +551,7 @@ func classifyLocked(base, key, cache, required string, auto bool) ([]Row, error)
 				if note == "" {
 					note = "no usable dialect answered"
 				}
-				die("model %s is unusable on %s (%s)", shim.PyRepr(required), base, note)
+				die("model %s is unusable on %s (%s)", shim.PyRepr(required), shownBase, note)
 			}
 		}
 	}
