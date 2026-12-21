@@ -194,8 +194,8 @@ func TestProfileRowsSayWhereTheModelCameFromIssue862(t *testing.T) {
 				"cxm":  `{"model":"codex-model"}`,
 			},
 			want: map[string]string{
-				"agy0":   "agy0\tAgy\tCLI login · via agy\t",
-				"agym":   "agym\tAgy\tagy-model, saved in this profile · via agy\t",
+				"agy0":   "agy0\tAntigravity CLI\tCLI login · via agy\t",
+				"agym":   "agym\tAntigravity CLI\tagy-model, saved in this profile · via agy\t",
 				"cx":     "cx\tCodex\tBrowser login · via cliproxyapi\t",
 				"cxm":    "cxm\tCodex\tcodex-model, saved in this profile · via cliproxyapi\t",
 				"gwnone": "gwnone\tAPI key\thttps://gw.example\t",

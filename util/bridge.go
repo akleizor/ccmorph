@@ -147,10 +147,12 @@ func serveBridge(profile string, cmd *exec.Cmd, port int, key, tmp, logPath stri
 	return 0
 }
 
-// CoreIdentityHeader carries the running ccmorph-core binary's identity on
-// agy-serve's /health and /v1/models responses so AcquireBridge detects and
-// replaces an agy-serve left behind by an older binary after an upgrade.
+// Stamped drivers publish their binary identity on health and model responses.
+const DriverIdentityHeader = "X-Ccmorph-Driver-Version"
 const CoreIdentityHeader = "X-Ccmorph-Core"
+
+// DevelopmentVersion is used by unversioned builds of the core tooling.
+const DevelopmentVersion = "0.0.0"
 
 var coreVersionVal atomic.Value
 
@@ -164,7 +166,7 @@ func currentCoreVersion() string {
 	if v, ok := coreVersionVal.Load().(string); ok && v != "" {
 		return v
 	}
-	return "0.0.0"
+	return DevelopmentVersion
 }
 
 // BinaryIdentity fingerprints a binary by its version, mtime, and content hash
@@ -258,7 +260,7 @@ func IsCoreIdentityOlder(got, want string) bool {
 		return false
 	}
 	if got == "" {
-		return true // legacy pre-header agy-serve
+		return true // legacy pre-header bridge
 	}
 	wv, wmt, _, wok := parseCoreIdentity(want)
 	if !wok {
@@ -298,7 +300,7 @@ func probeHealthPath(port, path string) (string, bool) {
 	if resp.StatusCode != http.StatusOK {
 		return "", false
 	}
-	for _, header := range []string{CoreIdentityHeader, "X-Ccmorph-Driver-Version", "X-Ccmorph-Core-Id"} {
+	for _, header := range []string{DriverIdentityHeader, CoreIdentityHeader, "X-Ccmorph-Core-Id"} {
 		if id := strings.TrimSpace(resp.Header.Get(header)); id != "" {
 			return id, true
 		}
@@ -326,7 +328,7 @@ func BridgeRecordsTmp(statePath, ownTmp string) bool {
 
 // BridgeSuperseded reports whether statePath exists, parses as a valid bridge
 // handle, and names a different bridge TMPDIR than ownTmp. Used by a superseded
-// agy-serve to self-retire cleanly once its last in-flight turns go idle.
+// driver to self-retire cleanly once its last in-flight turns go idle.
 func BridgeSuperseded(statePath, ownTmp string) bool {
 	if statePath == "" || ownTmp == "" {
 		return false
@@ -339,61 +341,13 @@ func BridgeSuperseded(statePath, ownTmp string) bool {
 	return ok && rtmp != ownTmp
 }
 
-// listening is whether the adapter on port answers /health. The agy bridge is
-// ready once its listener is; a listing is one `agy models` run the caller
-// makes, and its failure comes back to the caller with agy's own words.
-func listening(port string) bool {
-	_, ok := probeHealth(port)
-	return ok
-}
-
-// ProviderOf is a conf's provider key: "agy" routes the profile at this
-// binary's agy adapter, anything else at cliproxyapi's bridge. "" when the
-// conf cannot be read, which keeps the bridge path.
+// ProviderOf returns the selected provider or the empty string for unreadable configs.
 func ProviderOf(confPath string) string {
 	fields, err := readConf(confPath)
 	if err != nil {
 		return ""
 	}
 	return fields["provider"]
-}
-
-// startAgyBridge runs this binary's agy adapter on port and prints the bridge
-// contract once it lists a model. The process is detached in its own session,
-// like a cliproxyapi bridge, so a hang-up on the launch that started it never
-// reaches sessions that joined it; bridge-stop retires it.
-func startAgyBridge(d BridgeDriver, l bridgeLaunch) int {
-	profile, port, key, tmp, logPath, out, errw := l.profile, l.port, l.key, l.tmp, l.logPath, l.out, l.errw
-	statePath := BridgeFiles(filepath.Dir(l.authDir), profile)[0]
-	fail := func(msg string) int { fmt.Fprintln(errw, "ccmorph: "+msg); return 1 }
-	agyPath := l.bin
-	if agyPath == "" || filepath.Base(agyPath) != d.Binary {
-		var why string
-		agyPath, why = d.LookupBinary()
-		if why != "" {
-			os.RemoveAll(tmp)
-			return fail("bridge for '" + profile + "': " + why)
-		}
-	}
-	core, err := os.Executable()
-	if err != nil {
-		os.RemoveAll(tmp)
-		return 1
-	}
-	if real, err := filepath.EvalSymlinks(core); err == nil && real != "" {
-		core = real
-	}
-	args := []string{agyServe, "--port", strconv.Itoa(port), "--tmp", tmp, "--agy", agyPath}
-	args = append(args, "--bridge-state", statePath)
-	cmd := exec.Command(core, args...)
-	// The key arrives in the environment, never argv: the process table shows
-	// argv to every local user while the bridge runs. Filter the inherited env
-	// so agy-serve and the agy children it spawns never receive caller secrets
-	// or nested Claude session variables.
-	cmd.Env = AgyServeEnv(os.Environ(), key)
-	return serveBridge(profile, cmd, port, key, tmp, logPath, 90*time.Second,
-		func() bool { return listening(strconv.Itoa(port)) },
-		func(pid int) { bridgeStop(pid, tmp, "") }, out, errw)
 }
 
 // antigravityCatalogJSON is the Antigravity model catalogue CLIProxyAPI's fixed

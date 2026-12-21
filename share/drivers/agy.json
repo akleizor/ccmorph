@@ -1,0 +1,19 @@
+{
+  "schema_version": 1,
+  "provider": "agy",
+  "name": "Antigravity CLI",
+  "binary": "ccmorph-driver-agy",
+  "requires_binary": "agy",
+  "start_args": ["serve", "--port", "{{port}}", "--tmp", "{{tmp}}", "--bridge-state", "{{bridge_state}}"],
+  "key_env": "CCMORPH_BRIDGE_KEY",
+  "health_path": "/health",
+  "ready_timeout_sec": 90,
+  "check_timeout_sec": 300,
+  "env_prefixes": ["AGY_", "ANTIGRAVITY_"],
+  "verify_login_args": ["verify-login"],
+  "quota_command": "agy",
+  "uses_auth_dir": false,
+  "uses_discovered_catalog": true,
+  "owns_placeholder_thinking": true,
+  "version_stamped": true
+}

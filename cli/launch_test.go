@@ -906,6 +906,12 @@ func TestMain(m *testing.M) {
 	if os.Getenv("CCMORPH_TEST_HOLD_USERS") != "" && len(os.Args) > 1 && os.Args[1] == "util" {
 		os.Exit(util.Main(os.Args[2:], os.Stdin, os.Stdout, io.Discard))
 	}
+	// Resolve bundled manifests exactly as an installed binary does.
+	lib, err := filepath.Abs("../lib")
+	if err != nil {
+		panic(err)
+	}
+	os.Setenv("CCMORPH_LIB_DIR", lib)
 	os.Exit(m.Run())
 }
 

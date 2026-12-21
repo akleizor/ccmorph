@@ -170,7 +170,7 @@ func AcquireBridge(root, name string, start func() (pid, port, key, tmp string, 
 						if (liveDriver.Binary != wantDriver.Binary || liveDriver.provider != wantDriver.provider) && liveDriver.ownsArgv(argv, tmp) {
 							if held {
 								users.Close()
-								return nil, false, fmt.Errorf("profile '%s' now uses %s, while another session still holds its running %s bridge; quit that session first", name, wantDriver.Binary, liveDriver.Binary)
+								return nil, false, fmt.Errorf("profile '%s' now uses %s, while another session still holds its running %s bridge; quit that session first", name, wantDriver.DisplayBinary(), liveDriver.DisplayBinary())
 							}
 							stopIfOurs(stateDir, pid, tmp)
 							goto startFresh

@@ -49,7 +49,10 @@ accept `x-api-key: <key>` or `Authorization: Bearer <key>`.
 Save this example as `~/.config/ccmorph/drivers/demo.json`, or under
 `drivers/` in the selected state directory. Neither the directory nor the
 file can be a symlink. The file must be a single JSON object at most 64 KiB.
-Invalid manifests are ignored. `agy` and `cliproxyapi` are reserved.
+Invalid manifests are ignored. The built-in `cliproxyapi` fallback is reserved.
+Bundled manifests in the installation's `share/drivers/` take precedence over
+user manifests with the same provider. For example, `share/drivers/agy.json`
+selects `libexec/ccmorph-driver-agy` and requires `agy` on `PATH`.
 
 ```json
 {
@@ -65,10 +68,14 @@ Invalid manifests are ignored. `agy` and `cliproxyapi` are reserved.
 
 The first five fields are required. `provider` must be a valid profile name
 matching the filename stem. `name` is the display label. `binary` is an
-executable name on `PATH` or an absolute path without whitespace or NUL.
+bare executable name or an absolute path without whitespace or NUL. The core
+looks for bare names in the installation's `libexec/` first, then on `PATH`.
 
 | Optional field | Default | Meaning |
 | --- | --- | --- |
+| `requires_binary` | unset | Additional CLI name required on `PATH` for discovery, login and launch. Shown as the sign-in command. |
+| `quota_command` | unset | Bare executable name supplied to the quota reader. |
+| `version_stamped` | `false` | Publish `bridge_core_stamped=true` for Remote Control and compare the live identity with the installed driver at acquisition. |
 | `key_env` | `CCMORPH_BRIDGE_KEY` | Uppercase variable name (`[A-Z_][A-Z0-9_]*`); excludes `PATH`, `HOME`, `LD_*`, `DYLD_*`, backend credentials and session markers. |
 | `health_path` | `/health` | Absolute HTTP path without `..`, query or fragment. |
 | `ready_timeout_sec` | `60` | Startup deadline, integer 1 to 600. |
@@ -78,3 +85,14 @@ executable name on `PATH` or an absolute path without whitespace or NUL.
 | `uses_auth_dir` | `false` | Create the profile auth directory at login and require it at launch. |
 | `uses_discovered_catalog` | `true` | Use discovered models and known misses when checking model availability. |
 | `owns_placeholder_thinking` | `false` | Preserve placeholder thinking when resuming onto this driver. |
+
+## 4. Version-stamped drivers
+
+Return `X-Ccmorph-Driver-Version` on the health endpoint (`X-Ccmorph-Core`
+is also accepted). Use the same release version as the core, in the format
+`version|mtime_ns|sha256_16` from `util.BinaryIdentity`: semantic version,
+executable modification time in nanoseconds and the first 16 hex digits of
+its SHA-256. A newer release or a later rebuild supersedes the running
+instance. A removed executable with a different identity also qualifies, as
+does an idle instance with matching identity but missing scratch directory.
+A held instance must drain after the replacement publishes its handle.

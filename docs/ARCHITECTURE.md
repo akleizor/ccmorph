@@ -104,8 +104,10 @@ how a backend sends a request.
    resolve the wire ID as described under **Explicit profile model map** below.
 3. **Backend drivers.** A route uses direct Anthropic HTTP, an HTTP dialect
    translator in `adapter/`, or a managed local bridge. `util.BridgeDriver`
-   selects `cliproxyapi` by default or the built-in `agy-serve` daemon.
-   Register other daemons with an [external bridge manifest](BRIDGE_CONTRACT.md).
+   uses `cliproxyapi` as the fallback. All other daemons use the
+   [external bridge contract](BRIDGE_CONTRACT.md). The bundled
+   `share/drivers/agy.json` selects the standalone `ccmorph-driver-agy`;
+   the core neither links `agyadapter` nor dispatches its commands.
    The driver describes prerequisites,
    startup, process identity and replacement policy. The shared lifecycle
    owns locks and publication. It identifies an existing process by its
@@ -127,7 +129,7 @@ add-on) run it the same way, under that name. No zsh library ships: the tests so
 
 The repository and the installed copy under `~/.config/ccmorph` share one layout:
 `bin/ccmorph` (the command, a link to the core), `libexec/`
-(internal executable: `ccmorph-core`, Go, built by `make shim`, from `cmd/ccmorph-core/`;
+(Go binaries `ccmorph-core` and `ccmorph-driver-agy`, built by `make shim` from `cmd/`);
 `ccmorph-core <cli|launch|adapter|shim|settings-compose|model-window|context-probe|quota|usage-export|util>`
 is the one binary every launch, install and zsh caller runs;
 `model-window` and `context-probe` are one Go package, `ctxwindow/`;
@@ -159,8 +161,10 @@ these tiers. A package imports its own tier and the tiers below it; test files a
 | util | `util` | leaf, domain |
 | engine | `shim`, `quota`, `agentproxy`, `router` | leaf, domain, util |
 | gateway | `quirks`, `adapter` | the tiers above; `adapter` also `quirks` |
-| cli | `cli` | everything but `quirks` |
-| cmd | `cmd/ccmorph-core` | everything |
+| cli | `cli` | leaf, domain, util, engine, adapter |
+| cmd | `cmd/ccmorph-core` | leaf, domain, util, engine, gateway, cli |
+| external adapter | `agyadapter` | leaf, domain, util |
+| external command | `cmd/ccmorph-driver-agy` | util, agyadapter |
 
 The core stays generic: nothing below the gateway tier imports `quirks` or `adapter`, and `shim` takes the quirks as hooks
 that `cmd` hands it. A new package joins a tier in `.go-arch-lint.yml` in the commit that adds it.

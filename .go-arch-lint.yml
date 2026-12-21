@@ -44,13 +44,17 @@ components:
   quirks:
     in: quirks
   adapter:
-    in:
-      - adapter
-      - agyadapter
+    in: adapter
+  agyadapter:
+    in: agyadapter
   cli:
     in: cli
   cmd:
-    in: cmd/**
+    in:
+      - cmd/ccmorph-core
+      - cmd/testdata/**
+  cmd-driver-agy:
+    in: cmd/ccmorph-driver-agy
 deps:
   leaf:
     mayDependOn: [leaf]
@@ -68,3 +72,7 @@ deps:
     mayDependOn: [leaf, domain, util, engine, adapter]
   cmd:
     mayDependOn: [leaf, domain, util, engine, quirks, adapter, cli]
+  agyadapter:
+    mayDependOn: [leaf, domain, util]
+  cmd-driver-agy:
+    mayDependOn: [util, agyadapter]

@@ -47,6 +47,8 @@ func TestExternalDriverManifest(t *testing.T) {
 		{"mismatch", "demo", "other"},
 		{"tmp", "{{tmp}}", "{{port}}"},
 		{"binary", "fake-driver", "./driver"},
+		{"requires", `{`, `{"requires_binary":"../tool",`},
+		{"quota", `{`, `{"quota_command":"tool --arg",`},
 		{"backend", `{`, `{"key_env":"ANTHROPIC_API_KEY",`},
 		{"key", `{`, `{"key_env":"LD_PRELOAD",`},
 		{"prefix", `{`, `{"env_prefixes":["AWS_"],`},
@@ -67,7 +69,7 @@ func TestExternalDriverManifest(t *testing.T) {
 	if err := os.Symlink(drivers, filepath.Join(other, "drivers")); err != nil {
 		t.Fatal(err)
 	}
-	if len(AllBridgeDriversIn(other)) != len(bridgeDrivers) || BridgeDriverForIn(other, "demo").Binary == "fake-driver" {
+	if len(AllBridgeDriversIn(other)) != len(AllBridgeDriversIn("")) || BridgeDriverForIn(other, "demo").Binary == "fake-driver" {
 		t.Fatal("followed drivers symlink")
 	}
 	path := filepath.Join(drivers, "demo.json")
@@ -87,5 +89,55 @@ func TestChildEnvReservedKeys(t *testing.T) {
 	got := ChildEnv(env, []string{"CLAUDECODE"}, []string{"DEMO_", "ANTHROPIC_", "CLAUDE_", "AGENT_"})
 	if !slices.Equal(got, env[:2]) {
 		t.Fatalf("unexpected child environment: %q", got)
+	}
+}
+
+func TestExternalDriverPrerequisitesAndStamp(t *testing.T) {
+	root, bin := t.TempDir(), t.TempDir()
+	t.Setenv("CCMORPH_LIB_DIR", filepath.Join(root, "lib"))
+	t.Setenv("PATH", bin)
+	for _, dir := range []string{"share/drivers", "libexec"} {
+		if err := os.MkdirAll(filepath.Join(root, dir), 0700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	write := func(path, body string) {
+		t.Helper()
+		if err := os.WriteFile(path, []byte(body), 0700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	write(filepath.Join(root, "share/drivers/demo.json"), `{"schema_version":1,"provider":"demo","name":"Demo","binary":"driver","requires_binary":"helper","quota_command":"usage","version_stamped":true,"start_args":["--tmp={{tmp}}"]}`)
+	d := BridgeDriverFor("demo")
+	if !d.CoreStamped || d.QuotaCommand != "usage" || d.DisplayBinary() != "helper" {
+		t.Fatalf("wrong driver capabilities: %+v", d)
+	}
+	if _, why := d.LookupBinary(); !strings.Contains(why, "helper not found") {
+		t.Fatal(why)
+	}
+	write(filepath.Join(bin, "helper"), "helper")
+	if _, why := d.LookupBinary(); !strings.Contains(why, "driver not found") || len(InstalledCLIProviders()) != 0 {
+		t.Fatal(why)
+	}
+	write(filepath.Join(bin, "driver"), "path")
+	driver := filepath.Join(root, "libexec", "driver")
+	write(driver, "bundled")
+	if got, why := d.LookupBinary(); got != driver || why != "" || !slices.Equal(InstalledCLIProviders(), []string{"demo"}) {
+		t.Fatalf("driver=%s: %s", got, why)
+	}
+	tmp := filepath.Join(root, bridgeScratchPrefix()+"gone")
+	argv := []string{driver, "--tmp=" + tmp}
+	id := BinaryIdentity(driver)
+	for _, tc := range []struct {
+		name, live string
+		held, want bool
+	}{
+		{"missing scratch", id, false, true}, {"held", id, true, false}, {"older", "0.0.0|1|old", true, true}, {"newer", "999.0.0|1|new", false, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if _, stale := staleDriver(argv, true, "", tmp, "", tc.live, true, tc.held); stale != tc.want {
+				t.Fatalf("stale=%v", stale)
+			}
+		})
 	}
 }

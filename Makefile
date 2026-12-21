@@ -37,7 +37,7 @@ TARBALL := $(DIST)/ccmorph-$(TAG).tar.gz
 
 help:
 	@echo "ccmorph $(VERSION)"
-	@echo "  make shim           build libexec/ccmorph-core (needs Go)"
+	@echo "  make shim           build the core and bundled driver (needs Go)"
 	@echo "  make test           run every suite"
 	@echo "  make test-file FILES=...  run the named python test files"
 	@echo "  make verify         drive every gate feature of verify-ccmorph"
@@ -80,8 +80,8 @@ shim:
 	if [ "$$(command -v codesign)" = /usr/bin/codesign ] && \
 	   ! security find-identity -v -p codesigning 2>/dev/null | grep -qF "$$ident"; then \
 	  echo "shim: no codesigning identity $$ident on this Mac; leaving the linker's ad-hoc signature" >&2; return 0; fi; \
-	codesign -f -s "$$ident" -i ccmorph-core "$$1"; }; \
-	buildit() { go build -trimpath -o "$$1" ./cmd/ccmorph-core && sign "$$1"; }; \
+	codesign -f -s "$$ident" -i "$${1##*/}" "$$1"; }; \
+	buildit() { go build -trimpath -ldflags "-X main.version=$(VERSION)" -o "$$1" "./cmd/$${1##*/}" && sign "$$1"; }; \
 	dev() { stat -c %d "$$1" 2>/dev/null || stat -f %d "$$1" 2>/dev/null; }; \
 	same() { [ -n "$$(dev "$$1")" ] && [ "$$(dev "$$1")" = "$$(dev libexec)" ]; }; \
 	stage=; made=; \
@@ -93,7 +93,9 @@ shim:
 	if [ -z "$$stage" ]; then \
 	  echo "shim: no staging name on libexec's filesystem can be made; libexec/ccmorph-core is untouched" >&2; exit 1; \
 	fi; \
-	buildit "$$stage" && mv -f "$$stage" libexec/ccmorph-core; \
+	driver="$$made/ccmorph-driver-agy"; \
+	buildit "$$driver" && buildit "$$stage" && \
+	  mv -f "$$driver" libexec/ccmorph-driver-agy && mv -f "$$stage" libexec/ccmorph-core; \
 	rc=$$?; rm -f "$$stage"; if [ -n "$$made" ]; then rm -rf "$$made"; fi; exit $$rc
 
 test: gate
@@ -283,8 +285,9 @@ dist: tag-on-main
 	@mkdir -p $(STAGE)/lib && printf '%s\n' 'ccmorph: this file only tells an older installer that this is a ccmorph tree; nothing installs it.' > $(STAGE)/lib/ccmorph.sh
 	@pids=""; fail=0; for p in $(PLATFORMS); do \
 	  os=$${p%/*}; arch=$${p#*/}; \
-	  (cd $(STAGE) && CGO_ENABLED=0 GOOS=$$os GOARCH=$$arch \
-	    go build -trimpath -o libexec/ccmorph-core-$$os-$$arch ./cmd/ccmorph-core) \
+	  (cd $(STAGE) && for bin in ccmorph-core ccmorph-driver-agy; do \
+	    CGO_ENABLED=0 GOOS=$$os GOARCH=$$arch go build -trimpath -ldflags "-X main.version=$(VERSION)" \
+	      -o libexec/$$bin-$$os-$$arch ./cmd/$$bin || exit 1; done) \
 	    > $(DIST)/build-$$os-$$arch.log 2>&1 & \
 	  pids="$$pids $$!"; \
 	done; \

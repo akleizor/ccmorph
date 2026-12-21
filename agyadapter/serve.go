@@ -24,11 +24,11 @@ var (
 	supersededIdleGrace     = 30 * time.Second
 )
 
-// Serve is `ccmorph-core agy-serve --port N --tmp <dir> [--agy path]`: the
+// Serve is `ccmorph-driver-agy serve --port N --tmp <dir> [--agy path]`: the
 // loopback Anthropic endpoint backed by agy, printing PORT=<n> once it listens
 // and serving until the process is signalled. bridge-start owns the process and
 // reads that line, the same contract a cliproxyapi bridge meets. The inbound key
-// arrives in CCMORPH_AGY_KEY, never argv, where the process table would show it;
+// arrives in CCMORPH_BRIDGE_KEY, never argv, where the process table would show it;
 // --tmp names this bridge's scratch dir in argv so a release can prove the pid
 // still runs this bridge, and an empty work/ subdir inside it isolates agy's
 // working directory from the daemon's own cwd.
@@ -54,9 +54,13 @@ func Serve(args []string) int {
 		return 1
 	}
 	fmt.Printf("PORT=%d\n", ln.Addr().(*net.TCPAddr).Port)
-	key := os.Getenv("CCMORPH_AGY_KEY")
+	key := os.Getenv("CCMORPH_BRIDGE_KEY")
+	if key == "" {
+		key = os.Getenv("CCMORPH_AGY_KEY")
+	}
 	// agy and the tools it runs must not inherit the bridge's key: one holder
 	// is enough, and the child process tree is not one.
+	_ = os.Unsetenv("CCMORPH_BRIDGE_KEY")
 	_ = os.Unsetenv("CCMORPH_AGY_KEY")
 	sigCtx, stop := signal.NotifyContext(context.Background(), syscall.SIGTERM, syscall.SIGINT)
 	defer stop()
@@ -85,7 +89,17 @@ func Serve(args []string) int {
 	var bg sync.WaitGroup
 	// Dot-prefixed so util.SignInFiles (which scans auth/*.json and skips dot
 	// entries like .agy.bridge) never mistakes the session index for a sign-in.
-	sessionStore := filepath.Join(paths.ProfileRoot(), "auth", ".agy-acp-sessions.json")
+	var authRoot string
+	if *bridgeState != "" {
+		authRoot = filepath.Dir(*bridgeState)
+	} else {
+		authRoot = filepath.Join(paths.ProfileRoot(), "auth")
+	}
+	sessionStore := filepath.Join(authRoot, ".agy-acp-sessions.json")
+	prompt, ok := os.LookupEnv("AGY_SYSTEM_PROMPT")
+	if !ok {
+		prompt = os.Getenv("CCMORPH_AGY_SYSTEM_PROMPT")
+	}
 	s := &Server{
 		Agy:                *agy,
 		Key:                key,
@@ -93,7 +107,7 @@ func Serve(args []string) int {
 		SessionStorePath:   sessionStore,
 		PathLog:            os.Stderr,
 		BinaryID:           util.CurrentCoreIdentity(),
-		AppendClientSystem: strings.EqualFold(strings.TrimSpace(os.Getenv("CCMORPH_AGY_SYSTEM_PROMPT")), "append"),
+		AppendClientSystem: strings.EqualFold(strings.TrimSpace(prompt), "append"),
 	}
 	s.touchActivity()
 	var supersededShutdown atomic.Bool
