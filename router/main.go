@@ -60,12 +60,23 @@ runs, no route is reserved, and report counts nothing for the preview.
                 tests passed), ccmorph router report accept ID pass|fail records it.
                 It names real runs: a --dry-run preview reserves no route and
                 ignores --id
+  --budget USD  override CCMORPH_BUDGET_USD (0 disables). Before each launch,
+                compare local task spend (CCMORPH_TASK, otherwise --id) to USD.
+                Requires a valid tag. Sets CCMORPH_BUDGET_REMAINING_USD;
+                does not reserve funds or stop running or concurrent workers.
+  --resume-on-transient  retry network, 429 and 5xx failures on the same route
+                with exponential backoff. Resume a reported session; replay
+                the brief only before tool use. Requires default output and
+                no caller-supplied session flags.
+  --max-retries N  additional transient attempts (default 2 with resume, 0 allowed)
   -- FLAGS      pass FLAGS to the worker's claude; --model, --effort, -p
                 and a second -- belong to the dispatch and are refused there.
                 Workers run with --strict-mcp-config and default both prompt
                 cache TTLs to 5m via --settings; pass -- --mcp-config FILE or
                 explicit TTL env keys in --settings to override
-A failed run is retried once, on the next profile, only when the account
+Exit 20: task budget exhausted (budget_exceeded on stderr). Exit 21: explicit
+policy/model refusal. Exit 22: transient failure with resume enabled.
+By default a failed run is retried once, on the next profile, only when the account
 refused it (quota or auth) before the worker ran any tool. A caller's CCMORPH_TASK tags the worker's spend.
 Dispatches run unbounded by default; an outer scheduler may set CCMORPH_DEADLINE (unix epoch seconds) or router.json's timeout.
   --dry-run     print the pick only: run nothing, reserve no route, and add
@@ -434,15 +445,18 @@ func statusLegend(w io.Writer, notPacedRow, awaitingRow bool) {
 func task(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 	var r Request
 	var words []string
+	retries := "2"
+	var retryFlag bool
 	asJSON, explain, dryRun, cwd := false, false, false, ""
 	// The flags that take a value. Nothing, or another flag, in the value's
 	// place is refused: --profile --dry-run would otherwise run for real (#784).
 	values := map[string]*string{"--effort": &r.Effort, "--domain": &r.Domain, "--lang": &r.Lang, "--tier": &r.Tier,
-		"--profile": &r.Profile, "--model": &r.Model, "--family": &r.Family, "--cwd": &cwd, "--id": &r.ID}
+		"--profile": &r.Profile, "--model": &r.Model, "--family": &r.Family, "--cwd": &cwd, "--id": &r.ID, "--max-retries": &retries, "--budget": &r.BudgetUSD}
 	for i := 0; i < len(args); i++ {
 		a := args[i]
 		if dst, ok := values[a]; ok {
-			if i+1 >= len(args) || args[i+1] == "--" {
+			retryFlag = retryFlag || a == "--max-retries"
+			if i+1 >= len(args) || args[i+1] == "--" || a == "--budget" && args[i+1] == "" {
 				return needsValue(stderr, a)
 			}
 			if strings.HasPrefix(args[i+1], "-") {
@@ -468,6 +482,8 @@ func task(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 		case "-h", "--help":
 			fmt.Fprint(stdout, TaskHelp)
 			return 0
+		case "--resume-on-transient":
+			r.ResumeOnTransient = true
 		case "--dry-run": // pick only, run nothing
 			dryRun = true
 		case "--json":
@@ -484,6 +500,18 @@ func task(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 			}
 			words = append(words, a)
 		}
+	}
+	if retryFlag && !r.ResumeOnTransient {
+		fmt.Fprintln(stderr, "ccmorph: router: --max-retries requires --resume-on-transient")
+		return 2
+	}
+	if r.ResumeOnTransient {
+		n, err := strconv.Atoi(retries)
+		if err != nil || n < 0 {
+			fmt.Fprintln(stderr, "ccmorph: router: --max-retries needs a non-negative integer")
+			return 2
+		}
+		r.MaxRetries = n
 	}
 	// A brief with no words is on stdin — but never on a terminal: reading one
 	// there waits for keys no one was asked to type, so dispatch looked hung
