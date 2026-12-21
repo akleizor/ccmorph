@@ -7,6 +7,12 @@
 
 ## Unreleased
 
+## v0.6.49 — 2026-12-21
+
+### Added
+
+- `util`, `cli`: introduce the declarative External Bridge Driver Contract (`docs/BRIDGE_CONTRACT.md`) — load validated JSON manifests from `<state-dir>/drivers/<provider>.json`, promote child environment allowlisting to `util.ChildEnv`, and resolve external runtime drivers across `add`, `login`, `doctor`, `inspect`, `config`, `check`, `quota`, `run`, `serve`, and GC without modifying `ccmorph-core` (#1641).
+
 ## v0.6.48 — 2026-12-21
 
 ### Security
