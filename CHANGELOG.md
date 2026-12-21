@@ -7,6 +7,18 @@
 
 ## Unreleased
 
+## v0.6.48 — 2026-12-21
+
+### Security
+
+- `agyadapter`, `util`: isolate third-party `agy` and `agy-serve` child subprocess environments via explicit allowlists (`AgyChildEnv`, `AgyServeEnv`), dropping backend credentials, nested Claude Code markers, and unrelated caller environment variables (#1637).
+- `agentproxy`: restrict `/p/<profile>/...` gateway routes to Anthropic `/v1/messages*` and `GET`/`HEAD` `/v1/models*` before profile resolution, reject percent-encoded path separators outside `/v1/models/<id>`, and preserve `RawPath` escaping on model lookups (#1637).
+- `adapter`: bound probe and catalogue response reads (`1 MiB` / `16 MiB` caps) and redact `base_url` userinfo in probe errors, classification logs, and abort messages (#1637).
+
+### Fixed
+
+- `cli`, `agentproxy`: defer releasing evicted cached profile targets (`SharedAdapter` / `SharedBridge` holds) until in-flight HTTP/SSE streams finish via per-request `Target.Release` refcounting (#1637).
+
 ## v0.6.47 — 2026-12-21
 
 ### Changed
