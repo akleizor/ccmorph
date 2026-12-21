@@ -83,7 +83,7 @@ func TestAgyAddProvidersAndLogin(t *testing.T) {
 	writeFakeBin(t, binDir, "agy", "printf 'claude-alpha-high\\tAlpha High\\n'")
 	t.Setenv("PATH", binDir)
 
-	providers, haveBridge := addProviders()
+	providers, haveBridge := addProvidersIn("")
 	if haveBridge {
 		t.Fatal("haveBridge should be false without cliproxyapi")
 	}

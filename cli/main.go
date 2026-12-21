@@ -1026,8 +1026,8 @@ func (l *launcher) usageAt(topic string, width int) int {
 			"  More sign-ins: browser and device-code sign-ins use cliproxyapi.",
 			"  Install it: " + adapter.ClipInstallStep() + ", then run: ccmorph add <profile>.",
 		}
-		if list, _ := addProviders(); len(list) > 0 {
-			for _, group := range providerSignInHelpGroups(list) {
+		if list, _ := addProvidersIn(l.dir); len(list) > 0 {
+			for _, group := range providerSignInHelpGroups(l.dir, list) {
 				lines = append(lines, "  "+group)
 			}
 		}

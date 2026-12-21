@@ -213,7 +213,12 @@ func (l *launcher) modelSource(name string) string {
 // modelOrigin is where the profile's shown model came from, in every screen's words (#862).
 func (l *launcher) modelOrigin(name string) string { return util.ModelOrigin(l.modelSource(name)) }
 
-func providerLabel(p string) string { return profile.ProviderName(p) }
+func providerLabel(dir, p string) string {
+	if driver := util.BridgeDriverForIn(dir, p); driver.DisplayName != "" {
+		return driver.DisplayName
+	}
+	return profile.ProviderName(p)
+}
 
 func (l *launcher) accountsHint() {
 	if names := l.confNames(); len(names) > 0 {

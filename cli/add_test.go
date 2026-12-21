@@ -32,7 +32,7 @@ func TestProviderDetailDisclosesModeAndProduct(t *testing.T) {
 	}
 	seen := map[string]string{}
 	for provider, detail := range want {
-		if got := providerDetail(provider); got != detail {
+		if got := providerDetail("", provider); got != detail {
 			t.Errorf("providerDetail(%q) = %q, want %q", provider, got, detail)
 		}
 		if other, dup := seen[detail]; dup {
@@ -40,7 +40,7 @@ func TestProviderDetailDisclosesModeAndProduct(t *testing.T) {
 		}
 		seen[detail] = provider
 	}
-	if got := providerDetail("future-provider"); got != "Browser/device, may open a browser, cliproxyapi: Future-provider" {
+	if got := providerDetail("", "future-provider"); got != "Browser/device, may open a browser, cliproxyapi: Future-provider" {
 		t.Errorf("an unknown provider must not claim to be an offline paste, got %q", got)
 	}
 	// The shared table is what the login notice reads: a device login warns
@@ -51,7 +51,7 @@ func TestProviderDetailDisclosesModeAndProduct(t *testing.T) {
 		"kimi":            "Starting device sign-in to kimi.com account (may open a browser)",
 		"future-provider": "Starting sign-in to Future-provider (may open a browser)",
 	} {
-		if got := providerSignInNotice(provider); got != want {
+		if got := providerSignInNotice("", provider); got != want {
 			t.Errorf("providerSignInNotice(%q) = %q, want %q", provider, got, want)
 		}
 	}
@@ -64,7 +64,7 @@ func TestProviderDetailDisclosesModeAndProduct(t *testing.T) {
 func TestProviderDetailSurvivesTheEightyColumnRow(t *testing.T) {
 	const detailAt80 = 80 - len(uiMargin) - 24 - uiGap // widest label: Kimi
 	for _, provider := range []string{"kimi-ai", "kimi", "meta", "xai", "future-provider"} {
-		got := fit(providerDetail(provider), detailAt80)
+		got := fit(providerDetail("", provider), detailAt80)
 		for _, want := range []string{"may open a browser", "cliproxyapi"} {
 			if !strings.Contains(strings.ToLower(got), want) {
 				t.Errorf("providerDetail(%q) fitted at 80 columns = %q, loses %q", provider, got, want)
@@ -72,7 +72,7 @@ func TestProviderDetailSurvivesTheEightyColumnRow(t *testing.T) {
 		}
 	}
 	for _, provider := range []string{"antigravity", "codex", "devin"} {
-		if got := fit(providerDetail(provider), detailAt80); !strings.Contains(got, "Browser via cliproxyapi") {
+		if got := fit(providerDetail("", provider), detailAt80); !strings.Contains(got, "Browser via cliproxyapi") {
 			t.Errorf("providerDetail(%q) fitted at 80 columns = %q, loses the browser method", provider, got)
 		}
 	}
@@ -105,10 +105,10 @@ func TestProviderSignInHelpGroupsSplitByMethodAndNameTheBridge(t *testing.T) {
 		"Device-code sign-in through cliproxyapi (may open a browser): Kimi For Coding (global), Kimi For Coding (China), Meta, xAI.",
 		"Browser or device sign-in through cliproxyapi: Future-provider.",
 	}
-	if got := providerSignInHelpGroups(providers); !slices.Equal(got, want) {
+	if got := providerSignInHelpGroups("", providers); !slices.Equal(got, want) {
 		t.Fatalf("providerSignInHelpGroups = %q, want %q", got, want)
 	}
-	for _, group := range providerSignInHelpGroups(providers) {
+	for _, group := range providerSignInHelpGroups("", providers) {
 		if !strings.Contains(group, "cliproxyapi") {
 			t.Errorf("a provider group must name the bridge prerequisite: %q", group)
 		}

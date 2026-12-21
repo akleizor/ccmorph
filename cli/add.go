@@ -66,12 +66,12 @@ func (l *launcher) add(args []string) int {
 		l.err("leftover private state for '" + name + "'; run ccmorph rm " + name + " to review and remove it, or choose another name")
 		return 1
 	}
-	providers, haveBridge := addProviders()
+	providers, haveBridge := addProvidersIn(l.dir)
 	rows := "sub\tClaude account\tBrowser sign-in to your Claude account\n" +
 		"token\tClaude token\tPaste an sk-ant-oat01- token for scripts/CI\n" +
 		"apikey\tAPI key\tPaste an API key from Anthropic or your gateway"
 	for _, p := range providers {
-		rows += "\n" + p + "\t" + providerLabel(p) + "\t" + providerDetail(p)
+		rows += "\n" + p + "\t" + providerLabel(l.dir, p) + "\t" + providerDetail(l.dir, p)
 	}
 	if !haveBridge {
 		// Issue #283: a person without cliproxyapi still learns the browser
@@ -915,22 +915,21 @@ func (l *launcher) addProvider(name, provider string) int {
 		l.rollback(name)
 		return 1
 	}
-	fmt.Println(l.accent + "Added" + l.reset + " " + name + " (" + providerLabel(provider) + " · via " + util.BridgeDriverFor(provider).Binary + ")")
+	fmt.Println(l.accent + "Added" + l.reset + " " + name + " (" + providerLabel(l.dir, provider) + " · via " + util.BridgeDriverForIn(l.dir, provider).Binary + ")")
 	fmt.Println(l.dim + "Set a default model:  ccmorph set " + name + " model <model-id>" + l.reset)
 	fmt.Println(l.dim + "Configure defaults: ccmorph config " + name + l.reset)
 	return 0
 }
 
-// addProviders is the provider logins the add menu offers, other than Claude:
-// agy (when the Antigravity CLI is on PATH) plus cliproxyapi's logins. ok is
+// addProvidersIn lists installed CLI drivers plus cliproxyapi logins. ok is
 // whether cliproxyapi is installed, so the menu can offer the step that turns
 // on the cliproxyapi browser/device logins (#283).
-func addProviders() ([]string, bool) {
-	out := util.InstalledCLIProviders()
+func addProvidersIn(dir string) ([]string, bool) {
+	out := util.InstalledCLIProvidersIn(dir)
 	list, ok := providerList()
 	if ok {
 		for _, p := range list {
-			if p != "claude" && util.BridgeDriverFor(p).UsesAuthDir {
+			if p != "claude" && util.BridgeDriverForIn(dir, p).VerifyLogin == nil {
 				out = append(out, p)
 			}
 		}
@@ -986,14 +985,15 @@ const (
 	signInUnknown
 )
 
-// providerSignInMode names a provider row's method and the product or plan it
+// providerSignInModeIn names a provider row's method and the product or plan it
 // signs in to. It is the one table the picker row, help add and the login
 // notice share, so the three screens cannot disagree about which logins open a
 // browser and which need a device code.
-func providerSignInMode(provider string) (mode signInMode, product string) {
+func providerSignInModeIn(dir, provider string) (mode signInMode, product string) {
+	if driver := util.BridgeDriverForIn(dir, provider); driver.CLIName != "" {
+		return signInCLI, driver.CLIName
+	}
 	switch provider {
-	case "agy":
-		return signInCLI, "Google Antigravity CLI"
 	case "antigravity":
 		return signInBrowser, "Google Antigravity"
 	case "codex":
@@ -1009,7 +1009,7 @@ func providerSignInMode(provider string) (mode signInMode, product string) {
 	case "xai":
 		return signInDevice, "xAI (Grok)"
 	}
-	return signInUnknown, providerLabel(provider)
+	return signInUnknown, providerLabel(dir, provider)
 }
 
 // providerDetail is the sign-in row's second column: the side effect and
@@ -1019,31 +1019,32 @@ func providerSignInMode(provider string) (mode signInMode, product string) {
 // before the choice, and the row's fitter cannot cut the browser warning away
 // (#1210). An unknown discovered provider names both possible methods and owns
 // up that the bridge decides.
-func providerDetail(p string) string {
-	switch mode, product := providerSignInMode(p); mode {
+func providerDetail(dir, p string) string {
+	switch mode, product := providerSignInModeIn(dir, p); mode {
 	case signInBrowser:
 		return "Browser via cliproxyapi: " + product
 	case signInDevice:
 		return "May open a browser: device code via cliproxyapi: " + product
 	case signInCLI:
-		return "CLI sign-in via agy: " + product
+		return "CLI sign-in via " + util.BridgeDriverForIn(dir, p).Binary + ": " + product
 	}
-	return "Browser/device, may open a browser, cliproxyapi: " + providerLabel(p)
+	return "Browser/device, may open a browser, cliproxyapi: " + providerLabel(dir, p)
 }
 
 // providerSignInHelpGroups is help add's provider list, grouped by the method
 // each discovered login uses. Every group names its prerequisite (agy or
 // cliproxyapi); the device group says it can open a browser, the one side
 // effect a scripted reader must know before choosing.
-func providerSignInHelpGroups(providers []string) []string {
+func providerSignInHelpGroups(dir string, providers []string) []string {
+	var out []string
 	groups := map[signInMode][]string{}
 	for _, p := range providers {
-		mode, _ := providerSignInMode(p)
-		groups[mode] = append(groups[mode], providerLabel(p))
-	}
-	var out []string
-	if names := groups[signInCLI]; len(names) > 0 {
-		out = append(out, "CLI sign-in through agy: "+strings.Join(names, ", ")+".")
+		mode, _ := providerSignInModeIn(dir, p)
+		if mode == signInCLI {
+			out = append(out, "CLI sign-in through "+util.BridgeDriverForIn(dir, p).Binary+": "+providerLabel(dir, p)+".")
+			continue
+		}
+		groups[mode] = append(groups[mode], providerLabel(dir, p))
 	}
 	if names := groups[signInBrowser]; len(names) > 0 {
 		out = append(out, "Browser sign-in through cliproxyapi: "+strings.Join(names, ", ")+".")
@@ -1063,31 +1064,49 @@ func providerSignInHelpGroups(providers []string) []string {
 // which method is starting before the side effect lands. A known browser flow
 // opens the browser; a known device flow may do so; an unknown one is named
 // for both.
-func providerSignInNotice(provider string) string {
-	switch mode, product := providerSignInMode(provider); mode {
+func providerSignInNotice(dir, provider string) string {
+	switch mode, product := providerSignInModeIn(dir, provider); mode {
 	case signInBrowser:
 		return "Opening your browser to sign in to " + product
 	case signInDevice:
 		return "Starting device sign-in to " + product + " (may open a browser)"
 	case signInCLI:
-		return "Checking " + product + " (agy) sign-in"
+		return "Checking " + product + " (" + util.BridgeDriverForIn(dir, provider).Binary + ") sign-in"
 	}
-	return "Starting sign-in to " + providerLabel(provider) + " (may open a browser)"
+	return "Starting sign-in to " + providerLabel(dir, provider) + " (may open a browser)"
 }
 
-// providerLogin verifies or completes a provider's sign-in. For agy, the
-// Antigravity CLI owns its own sign-in (verified via `agy models`, no
-// cliproxyapi or auth/ dir). Other providers run cliproxyapi's login into
-// auth/<name>.
+// providerLogin checks CLI-owned sign-in or runs cliproxyapi's login into auth/<name>.
 func (l *launcher) providerLogin(name, provider string) bool {
-	driver := util.BridgeDriverFor(provider)
+	driver := util.BridgeDriverForIn(l.dir, provider)
 	bin, why := driver.LookupBinary()
 	if why != "" {
 		l.err(why)
 		return false
 	}
+	auth := filepath.Join(l.dir, "auth", name)
+	if driver.UsesAuthDir {
+		root := filepath.Join(l.dir, "auth")
+
+		if paths.IsSymlink(root) {
+			l.err("auth directory root is a symlink, refusing: " + root)
+			return false
+		}
+		if paths.IsSymlink(auth) {
+			l.err("auth directory for '" + name + "' is a symlink, refusing: " + auth)
+			return false
+		}
+		if os.MkdirAll(root, 0o700) != nil {
+			return false
+		}
+		os.Chmod(root, 0o700)
+		if os.MkdirAll(auth, 0o700) != nil || os.Chmod(auth, 0o700) != nil {
+			l.err("could not create auth directory")
+			return false
+		}
+	}
 	if driver.VerifyLogin != nil {
-		fmt.Println(l.dim + providerSignInNotice(provider) + l.reset)
+		fmt.Println(l.dim + providerSignInNotice(l.dir, provider) + l.reset)
 		ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 		defer cancel()
 		if !driver.VerifyLogin(ctx, bin) {
@@ -1096,25 +1115,7 @@ func (l *launcher) providerLogin(name, provider string) bool {
 		}
 		return true
 	}
-	root := filepath.Join(l.dir, "auth")
-	auth := filepath.Join(root, name)
-	if paths.IsSymlink(root) {
-		l.err("auth directory root is a symlink, refusing: " + root)
-		return false
-	}
-	if paths.IsSymlink(auth) {
-		l.err("auth directory for '" + name + "' is a symlink, refusing: " + auth)
-		return false
-	}
-	if os.MkdirAll(root, 0o700) != nil {
-		return false
-	}
-	os.Chmod(root, 0o700)
-	if os.MkdirAll(auth, 0o700) != nil || os.Chmod(auth, 0o700) != nil {
-		l.err("could not create auth directory")
-		return false
-	}
-	fmt.Println(l.dim + providerSignInNotice(provider) + " — Ctrl-C to cancel." + l.reset)
+	fmt.Println(l.dim + providerSignInNotice(l.dir, provider) + " — Ctrl-C to cancel." + l.reset)
 	tmp, err := os.MkdirTemp(tmpDir(), fmt.Sprintf("ccmorph-login-%d-", os.Getuid()))
 	if err != nil {
 		return false
@@ -1136,7 +1137,7 @@ func (l *launcher) providerLogin(name, provider string) bool {
 	cmd := exec.Command(bin, "-"+provider+"-login", "-config", conf)
 	cmd.Stdin, cmd.Stdout, cmd.Stderr = os.Stdin, os.Stdout, os.Stderr
 	if cmd.Run() != nil {
-		l.err(providerLabel(provider) + " login failed")
+		l.err(providerLabel(l.dir, provider) + " login failed")
 		return false
 	}
 	for _, f := range util.SignInFiles(auth) {
@@ -1230,7 +1231,7 @@ func (l *launcher) login(args []string) int {
 	if !l.providerLogin(name, f["provider"]) {
 		return 1
 	}
-	if driver := util.BridgeDriverFor(f["provider"]); driver.VerifyLogin != nil {
+	if driver := util.BridgeDriverForIn(l.dir, f["provider"]); driver.VerifyLogin != nil {
 		fmt.Println(driver.CLIName + " (" + driver.Binary + ") is signed in (to switch accounts, run: " + driver.Binary + ")")
 	}
 	return 0

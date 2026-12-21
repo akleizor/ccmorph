@@ -65,10 +65,13 @@ func (l *launcher) describeProfiles(active string, types []string, accept func(m
 			// Name the bridge binary generically via BridgeDriver so any provider
 			// with multiple bridge options (or any future CLI driver) reads clearly
 			// in `list` and every profile picker.
-			driver := util.BridgeDriverFor(f["provider"])
+			driver := util.BridgeDriverForIn(l.dir, f["provider"])
+			if driver.DisplayName != "" {
+				d.kind = driver.DisplayName
+			}
 			d.detail = l.accountModel(n)
 			if d.detail == "" {
-				if driver.UsesAuthDir {
+				if driver.VerifyLogin == nil {
 					d.detail = "Browser login"
 				} else {
 					d.detail = "CLI login"

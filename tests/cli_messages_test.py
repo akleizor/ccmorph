@@ -502,6 +502,20 @@ def _help_add(tmp_path, bridge, providers='claude antigravity codex'):
     return result.stdout + result.stderr
 
 
+def test_add_help_discovers_external_bridge(tmp_path):
+    drivers = tmp_path / 'state' / 'drivers'
+    drivers.mkdir(parents=True)
+    (drivers / 'demo.json').write_text(json.dumps({
+        'schema_version': 1, 'provider': 'demo', 'name': 'Example Harness',
+        'binary': 'fake-driver', 'start_args': ['serve', '{{tmp}}'],
+    }))
+    binary = tmp_path / 'bin' / 'fake-driver'
+    binary.parent.mkdir()
+    binary.write_text('#!/bin/sh\nexit 1\n')
+    binary.chmod(0o755)
+    assert 'CLI sign-in through fake-driver: Example Harness.' in _help_add(tmp_path, bridge=False)
+
+
 def test_add_help_conditions_the_key_check_gh_1085(tmp_path):
     """GH-1085: help add promised the key is "checked with that endpoint before
     the profile is saved", while an endpoint that never answered still saved

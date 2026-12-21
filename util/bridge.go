@@ -277,6 +277,10 @@ func IsCoreIdentityOlder(got, want string) bool {
 }
 
 func probeHealth(port string) (coreID string, ok bool) {
+	return probeHealthPath(port, "/health")
+}
+
+func probeHealthPath(port, path string) (string, bool) {
 	tr := &http.Transport{Proxy: nil, DisableKeepAlives: true}
 	client := &http.Client{
 		Timeout:   2 * time.Second,
@@ -285,16 +289,25 @@ func probeHealth(port string) (coreID string, ok bool) {
 			return http.ErrUseLastResponse
 		},
 	}
-	resp, err := client.Get("http://127.0.0.1:" + port + "/health")
+	resp, err := client.Get("http://127.0.0.1:" + port + path)
 	if err != nil {
 		return "", false
 	}
-	_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
+	body, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
 	resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
 		return "", false
 	}
-	return strings.TrimSpace(resp.Header.Get(CoreIdentityHeader)), true
+	for _, header := range []string{CoreIdentityHeader, "X-Ccmorph-Driver-Version", "X-Ccmorph-Core-Id"} {
+		if id := strings.TrimSpace(resp.Header.Get(header)); id != "" {
+			return id, true
+		}
+	}
+	var info struct {
+		Version string `json:"version"`
+	}
+	_ = json.Unmarshal(body, &info)
+	return info.Version, true
 }
 
 // BridgeRecordsTmp reports whether statePath exists, parses as a valid bridge

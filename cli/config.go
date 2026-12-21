@@ -166,7 +166,7 @@ func (l *launcher) getSet(verb string, args []string) int {
 			out := map[string]any{"profile": name, "type": f["type"], "base_url": f["base_url"]}
 			if f["type"] == "provider" {
 				out["provider"] = f["provider"]
-				out["bridge"] = util.BridgeDriverFor(f["provider"]).Binary
+				out["bridge"] = util.BridgeDriverForIn(l.dir, f["provider"]).Binary
 			}
 			out["model"], _ = l.configStoreQ("get", name, "model")
 			out["effort"], _ = l.configStoreQ("get", name, "effort")

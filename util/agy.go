@@ -15,28 +15,27 @@ import (
 	"github.com/akleizor/ccmorph/util/proc"
 )
 
-// AgyChildEnv filters a parent environment down to the minimal set of OS,
-// locale, proxy, CA, and Antigravity variables that the third-party `agy`
-// binary needs, dropping caller credentials (profile.BackendEnv), nested Claude
-// session markers, CCMORPH_* variables, and unrelated secrets.
-func AgyChildEnv(env []string) []string {
-	return filterEnv(env, isAgyChildEnvKey)
+// ChildEnv passes only OS, locale, proxy, CA and explicitly requested variables.
+// Backend credentials and session markers never cross this boundary.
+func ChildEnv(env, extraKeys, extraPrefixes []string) []string {
+	return filterEnv(env, func(k string) bool {
+		if reservedChildKey(k) {
+			return false
+		}
+		return baseChildKey(k) || slices.Contains(extraKeys, k) || slices.ContainsFunc(extraPrefixes, func(prefix string) bool { return prefix != "" && strings.HasPrefix(k, prefix) })
+	})
 }
 
-// AgyServeEnv filters a parent environment for `ccmorph-core agy-serve`,
-// keeping AgyChildEnv plus the explicit ccmorph-core knobs agy-serve reads,
-// and appends CCMORPH_AGY_KEY.
+func reservedChildKey(k string) bool {
+	return slices.Contains(profile.BackendEnv, k) || k == "CLAUDECODE" || k == "CLAUDE_CODE_SIMPLE" || k == "AGENT_DISPATCH_JOB"
+}
+
+var agyPrefixes = []string{"AGY_", "ANTIGRAVITY_"}
+
+func AgyChildEnv(env []string) []string { return ChildEnv(env, nil, agyPrefixes) }
+
 func AgyServeEnv(env []string, key string) []string {
-	out := filterEnv(env, func(k string) bool {
-		if isAgyChildEnvKey(k) {
-			return true
-		}
-		switch k {
-		case "CCMORPH_STATE_DIR", "CCMORPH_LIB_DIR", "CCMORPH_AGY_SYSTEM_PROMPT", "GOCOVERDIR":
-			return true
-		}
-		return false
-	})
+	out := ChildEnv(env, []string{"CCMORPH_STATE_DIR", "CCMORPH_LIB_DIR", "CCMORPH_AGY_SYSTEM_PROMPT", "GOCOVERDIR"}, agyPrefixes)
 	return append(out, "CCMORPH_AGY_KEY="+key)
 }
 
@@ -51,7 +50,7 @@ func filterEnv(env []string, keep func(string) bool) []string {
 	return out
 }
 
-func isAgyChildEnvKey(k string) bool {
+func baseChildKey(k string) bool {
 	if slices.Contains(profile.SessionProxyEnv, k) {
 		return true
 	}
@@ -64,9 +63,7 @@ func isAgyChildEnvKey(k string) bool {
 		return true
 	}
 	return strings.HasPrefix(k, "LC_") ||
-		strings.HasPrefix(k, "XDG_") ||
-		strings.HasPrefix(k, "AGY_") ||
-		strings.HasPrefix(k, "ANTIGRAVITY_")
+		strings.HasPrefix(k, "XDG_")
 }
 
 // AgyModel is one row of the Antigravity CLI's `agy models`: the id a request

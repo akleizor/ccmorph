@@ -2419,7 +2419,7 @@ func (l *launcher) modelKnown(name, want string) int {
 	if !ok || profile.Validate(name, f) != nil {
 		return 2
 	}
-	if f["type"] == "provider" && util.BridgeDriverFor(f["provider"]).UsesDiscoveredCatalog {
+	if f["type"] == "provider" && util.BridgeDriverForIn(l.dir, f["provider"]).UsesDiscoveredCatalog {
 		if ctxwindow.RouteKnown(f, want) {
 			return int(util.ServedYes)
 		}

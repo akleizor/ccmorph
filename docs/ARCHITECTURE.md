@@ -105,7 +105,8 @@ how a backend sends a request.
 3. **Backend drivers.** A route uses direct Anthropic HTTP, an HTTP dialect
    translator in `adapter/`, or a managed local bridge. `util.BridgeDriver`
    selects `cliproxyapi` by default or the built-in `agy-serve` daemon.
-   Register a new local daemon there. The driver describes prerequisites,
+   Register other daemons with an [external bridge manifest](BRIDGE_CONTRACT.md).
+   The driver describes prerequisites,
    startup, process identity and replacement policy. The shared lifecycle
    owns locks and publication. It identifies an existing process by its
    arguments, not by a profile that may have changed since launch.
