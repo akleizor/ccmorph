@@ -2,7 +2,6 @@ package agentproxy
 
 import (
 	"bytes"
-	"encoding/json"
 	"fmt"
 	"io"
 	"math"
@@ -187,16 +186,25 @@ func readConfBudget(confDir, name string) (float64, bool) {
 	return v, true
 }
 
+// tapUsage sends the wire observer's estimates to the monthly gate and settles
+// a per-attempt lease independently when one was acquired.
+func (g *BudgetGate) tapUsage(r *http.Response, lease *shim.Lease, track bool, profile string) {
+	var pending func(string, int64, int64, int64, int64)
+	if track && g != nil && profile != "" {
+		pending = func(model string, in, cacheRead, cacheWrite, out int64) {
+			g.AddPending(profile, model, in, cacheRead, cacheWrite, out)
+		}
+	}
+	shim.TapUsage(r, lease, pending)
+}
+
 // budgetErrorResponse builds the 429 response for an over-budget inference
 // request in Anthropic's error shape with x-should-retry: false so SDK clients
 // stop immediately instead of retrying a hard spend cap.
 func budgetErrorResponse(r *http.Request, name string, spent, limit float64) (*http.Response, []byte) {
 	msg := fmt.Sprintf("monthly budget cap reached for profile '%s' ($%.2f / $%.2f); raise monthly_budget_usd with 'ccmorph set %s monthly_budget_usd <amount>' to continue",
 		name, spent, limit, name)
-	b, _ := json.Marshal(map[string]any{
-		"type":  "error",
-		"error": map[string]string{"type": "rate_limit_error", "message": msg},
-	})
+	b := compactErrorJSON("rate_limit_error", msg)
 	h := make(http.Header)
 	h.Set("Content-Type", "application/json")
 	h.Set("x-should-retry", "false")

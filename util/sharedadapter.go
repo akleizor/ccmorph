@@ -7,7 +7,6 @@ import (
 	"fmt"
 	"io"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"strconv"
 	"strings"
@@ -33,94 +32,10 @@ type SharedAdapter struct {
 	Native  bool
 	Refused bool   // the adapter's own refusal was the whole message
 	Log     string // the adapter's stable log
-	mutex   string
-	state   string
-	users   *os.File
-	// usersPath is the users file this session holds; hold is the child that
-	// names it in the process table for `ccmorph hop`; role says whether the
-	// hold is the session's own marker or a subagent's, which the hop ignores.
-	usersPath string
-	hold      *sessionHold
-	role      holdRole
-}
-
-// sessionHold is one session's marker on a shared adapter: a route-hold child
-// on the adapter's users file, so the hop names the profile from the launcher's
-// own children. in is the write end of the pipe the launcher keeps for its
-// lifetime: when the launcher dies, the kernel closes it, the hold reads EOF,
-// and no marker outlives the session that started it.
-type sessionHold struct {
-	pid int
-	in  *os.File
-}
-
-// sessionHoldReady is how long a marker may take to land: it takes one shared
-// lock, and no path holds the users file exclusively for longer than a
-// non-blocking test.
-const sessionHoldReady = 10 * time.Second
-
-// startSessionHold spawns `<core> util route-hold <users> --exit-on-stdin-eof`
-// (with --subagent for a pick's hold) and waits for its one readiness byte. The
-// pipe's write end is returned with it: the hold can end only while this
-// process lives, and when it dies the kernel closes that end.
-func startSessionHold(core, users string, role holdRole) (*sessionHold, bool) {
-	inR, inW, err := os.Pipe()
-	if err != nil {
-		return nil, false
-	}
-	readyR, readyW, err := os.Pipe()
-	if err != nil {
-		inR.Close()
-		inW.Close()
-		return nil, false
-	}
-	argv := []string{"util", "route-hold", users, routeHoldExitStdin}
-	if role == holdSubagent {
-		argv = append(argv, routeHoldSubagent)
-	}
-	cmd := exec.Command(core, argv...)
-	cmd.Stdin, cmd.Stdout = inR, readyW
-	// Its own session: a terminal signal to the launch's group must not end a
-	// hold whose launch keeps running.
-	cmd.SysProcAttr = &syscall.SysProcAttr{Setsid: true}
-	if err := cmd.Start(); err != nil {
-		inR.Close()
-		inW.Close()
-		readyR.Close()
-		readyW.Close()
-		return nil, false
-	}
-	inR.Close()
-	readyW.Close()
-	go cmd.Wait() // reap it; the pipe says when it goes
-	readyR.SetReadDeadline(time.Now().Add(sessionHoldReady))
-	one := make([]byte, 1)
-	_, err = io.ReadFull(readyR, one)
-	readyR.Close()
-	if err != nil || one[0] != '1' {
-		inW.Close()
-		cmd.Process.Kill()
-		return nil, false
-	}
-	return &sessionHold{pid: cmd.Process.Pid, in: inW}, true
-}
-
-// endSessionHold ends this session's marker: TERM, then wait briefly for it to
-// be gone. The PID is signalled only while the process table proves it is the
-// core's route-hold on users (holdsRoute), so a number the system reused is
-// never hit (#408). The wait watches the PID alone, not the users file: rm may
-// have taken that path, and opening it would put back what rm removed.
-func endSessionHold(holder int, users string) {
-	if holder <= 0 || !holdsRoute(holder, users) {
-		return
-	}
-	syscall.Kill(holder, syscall.SIGTERM)
-	for range 200 { // ~2s
-		if proc.Probe(holder) != proc.Alive {
-			return
-		}
-		time.Sleep(10 * time.Millisecond)
-	}
+	sharedDaemon
+	// hold names this session's users file in the process table for `ccmorph hop`.
+	hold *sessionHold
+	role holdRole
 }
 
 // holdSession starts this use's marker on the adapter it holds. A session
@@ -129,7 +44,7 @@ func endSessionHold(holder int, users string) {
 // silently losing the #257 guard (#1022). A subagent's marker is the same
 // lifetime, marked --subagent so the hop never reads it as the session's own.
 func (a *SharedAdapter) holdSession(core, name string, errw io.Writer) bool {
-	h, ok := startSessionHold(core, a.usersPath, a.role)
+	h, ok := startSessionHold(core, a.usersPath(), a.role)
 	if !ok {
 		fmt.Fprintf(errw, "ccmorph: could not keep a hold on the shared adapter for '%s'; session not started.\n", name)
 		return false
@@ -143,7 +58,7 @@ func (a *SharedAdapter) endHold() {
 	if a.hold == nil {
 		return
 	}
-	endSessionHold(a.hold.pid, a.usersPath)
+	endSessionHold(a.hold.pid, a.usersPath())
 	a.hold.in.Close()
 	a.hold = nil
 }
@@ -200,21 +115,14 @@ func AdapterKey(name, model, confPath, core string) string {
 // read from that pid's own argv argument by argument. known is false when the
 // read cannot answer for a pid that exists; doubt is read as alive.
 func adapterOwns(pid int, base string) (yours, known bool) {
-	if pid <= 0 {
-		return false, true
-	}
-	if argv, ok := argvOfPID(pid); ok {
+	return ownedDaemon(pid, func(argv []string) bool {
 		for i := 0; i+1 < len(argv); i++ {
 			if argv[i] == "--shared" && argv[i+1] == base {
-				return true, true
+				return true
 			}
 		}
-		return false, true
-	}
-	if proc.Probe(pid) == proc.Gone {
-		return false, true
-	}
-	return false, false
+		return false
+	})
 }
 
 func parseAdapterRecord(raw string) (pid int, port string, ok bool) {
@@ -267,24 +175,21 @@ func AcquireAdapterForSubagent(core, root, name, model, confPath string, errw io
 
 func acquireAdapter(core, root, name, model, confPath string, role holdRole, errw io.Writer) (*SharedAdapter, bool) {
 	base := AdapterBase(root, name, AdapterKey(name, model, confPath, core))
-	a := &SharedAdapter{mutex: base + ".lock", state: base, usersPath: base + ".users", Log: base + ".log", role: role}
+	a := &SharedAdapter{sharedDaemon: sharedDaemon{state: base}, Log: base + ".log", role: role}
 	if os.MkdirAll(root, 0o700) != nil {
 		fmt.Fprintf(errw, "ccmorph: '%s': could not create %s.\n", name, root)
 		return a, false
 	}
-	mu, err := lockFile(base+".lock", syscall.LOCK_EX)
+	mu, users, _, err := a.acquire(false)
+	if mu != nil {
+		defer mu.Close()
+	}
 	if err != nil {
-		fmt.Fprintf(errw, "ccmorph: could not lock %s: %v\n", base+".lock", err)
+		fmt.Fprintf(errw, "ccmorph: %v\n", err)
 		return a, false
 	}
-	defer mu.Close()
-	users, err := lockFile(base+".users", syscall.LOCK_SH)
-	if err != nil {
-		fmt.Fprintf(errw, "ccmorph: could not lock %s: %v\n", base+".users", err)
-		return a, false
-	}
-	if raw, err := os.ReadFile(base); err == nil {
-		if pid, port, ok := parseAdapterRecord(string(raw)); ok {
+	if raw, err := a.readRecord(); err == nil {
+		if pid, port, ok := parseAdapterRecord(raw); ok {
 			if yours, known := adapterOwns(pid, base); yours || !known {
 				a.PID, a.Port, a.users = pid, port, users
 				if !a.holdSession(core, name, errw) {
@@ -323,7 +228,7 @@ func acquireAdapter(core, root, name, model, confPath string, role holdRole, err
 		users.Close()
 		return a, true
 	}
-	if err := os.WriteFile(base, []byte(fmt.Sprintf("%d %s", a.PID, a.Port)), 0o600); err != nil {
+	if err := a.writeRecord(strconv.Itoa(a.PID), a.Port); err != nil {
 		// An adapter nobody recorded would be started again by the next launch.
 		stopProcess(a.PID)
 		users.Close()
@@ -335,11 +240,7 @@ func acquireAdapter(core, root, name, model, confPath string, role holdRole, err
 		// The mutex kept every other session out, so this one is the only user:
 		// the adapter it just started and recorded is nobody's.
 		stopProcess(a.PID)
-		if raw, err := os.ReadFile(base); err == nil {
-			if pid, _, ok := parseAdapterRecord(string(raw)); ok && pid == a.PID {
-				os.Remove(base)
-			}
-		}
+		removeAdapterRecord(a.sharedDaemon, a.PID)
 		users.Close()
 		return a, false
 	}
@@ -356,29 +257,22 @@ func (a *SharedAdapter) Release() {
 	if a == nil || a.users == nil {
 		return
 	}
-	// No O_CREATE: rm takes these files with the profile, and a session that
-	// outlives it must not put them back.
-	if f, err := os.OpenFile(a.mutex, os.O_RDWR, 0); err == nil {
-		syscall.Flock(int(f.Fd()), syscall.LOCK_EX)
-		defer f.Close()
-	}
-	fd := int(a.users.Fd())
-	syscall.Flock(fd, syscall.LOCK_UN)
-	a.endHold()
-	if syscall.Flock(fd, syscall.LOCK_EX|syscall.LOCK_NB) == nil {
+	a.release(a.endHold, func() {
 		if yours, known := adapterOwns(a.PID, a.state); known {
 			if yours {
 				stopProcess(a.PID)
 			}
-			if raw, err := os.ReadFile(a.state); err == nil {
-				if pid, _, ok := parseAdapterRecord(string(raw)); ok && pid == a.PID {
-					os.Remove(a.state)
-				}
-			}
+			removeAdapterRecord(a.sharedDaemon, a.PID)
+		}
+	})
+}
+
+func removeAdapterRecord(d sharedDaemon, pid int) {
+	if raw, err := d.readRecord(); err == nil {
+		if recorded, _, ok := parseAdapterRecord(raw); ok && recorded == pid {
+			os.Remove(d.state)
 		}
 	}
-	a.users.Close()
-	a.users = nil
 }
 
 // SharedAdapterIdle is the shared adapter's own check, run on its poll: true
@@ -389,23 +283,17 @@ func (a *SharedAdapter) Release() {
 // not idle yet. A file it cannot read is held: doubt never ends an adapter. Files that are
 // gone (rm, mv) end it.
 func SharedAdapterIdle(base string, pid int) bool {
-	mu, err := os.OpenFile(base+".lock", os.O_RDWR, 0)
+	d := sharedDaemon{state: base}
+	mu, err := openLockedFile(d.mutexPath(), os.O_RDWR, syscall.LOCK_EX|syscall.LOCK_NB)
 	if err != nil {
 		// rm and mv take the files with the profile: an adapter whose files are
 		// gone has no sessions to wait for. Any other failure is doubt.
 		return os.IsNotExist(err)
 	}
 	defer mu.Close()
-	if syscall.Flock(int(mu.Fd()), syscall.LOCK_EX|syscall.LOCK_NB) != nil {
+	if othersHold(d.usersPath()) {
 		return false
 	}
-	if othersHold(base + ".users") {
-		return false
-	}
-	if raw, err := os.ReadFile(base); err == nil {
-		if rpid, _, ok := parseAdapterRecord(string(raw)); ok && rpid == pid {
-			os.Remove(base)
-		}
-	}
+	removeAdapterRecord(d, pid)
 	return true
 }

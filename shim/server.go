@@ -246,15 +246,7 @@ func NewServer(target string) *Server {
 }
 
 func (s *Server) setClients() {
-	redirect := checkRedirect
-	if s.Guarded || s.Budget != nil {
-		// A guarded launch never replays a paid request at a redirect's word
-		// (#1285): an unfollowed 3xx is handed to the client whole, and if the
-		// client follows it, that follow is a new request back through this
-		// shim's own admission. Following it here would send a second attempt
-		// through the same reservation the first one consumed.
-		redirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
-	}
+	redirect := RedirectPolicy(s.Guarded || s.Budget != nil)
 	mk := func(proxy func(*http.Request) (*url.URL, error)) *http.Client {
 		return &http.Client{
 			CheckRedirect: redirect,
@@ -274,13 +266,20 @@ func (s *Server) setClients() {
 	s.remote = mk(func(r *http.Request) (*url.URL, error) { return netroute.Proxy(s.Upstream, r) })
 }
 
-// checkRedirect never carries the credential to another origin: Go, like urllib,
+// RedirectPolicy keeps guarded attempts from following a redirect upstream:
+// a client following it instead must pass through the local admission again.
+func RedirectPolicy(guarded bool) func(*http.Request, []*http.Request) error {
+	if guarded {
+		return func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
+	}
+	return CheckRedirect
+}
+
+// CheckRedirect never carries the credential to another origin: Go, like urllib,
 // copies request headers (x-api-key/Authorization) onto a redirect target.
 // Same-origin redirects follow where urllib followed; a cross-origin one fails
 // as a transport error; every other 3xx is the response.
-func CheckRedirect(req *http.Request, via []*http.Request) error { return checkRedirect(req, via) }
-
-func checkRedirect(req *http.Request, via []*http.Request) error {
+func CheckRedirect(req *http.Request, via []*http.Request) error {
 	prev := via[len(via)-1]
 	if !strings.EqualFold(req.URL.Scheme, prev.URL.Scheme) || !strings.EqualFold(req.URL.Host, prev.URL.Host) {
 		return fmt.Errorf("cross-origin redirect refused: %s -> %s", prev.URL, req.URL)
@@ -429,8 +428,6 @@ func (rq *request) errorBody(status int, body []byte) {
 	rq.w.WriteHeader(status)
 	rq.w.Write(body)
 }
-
-func apiError(kind, message string) []byte { return errorJSON(kind, message) }
 
 // ServeHTTP relays GET, POST, PUT and DELETE; anything else is unsupported.
 func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
@@ -632,7 +629,7 @@ func (s *Server) relay(rq *request) {
 	if s.mask != nil && len(body) > 0 && isPost && (rq.path == pathMessages || rq.path == pathCount) {
 		out, masked, ok := s.mask.maskRequest(docOf())
 		if !ok {
-			rq.errorBody(503, apiError("api_error", "ccmorph masking could not read this request, so it was not sent"))
+			rq.errorBody(503, errorJSON("api_error", "ccmorph masking could not read this request, so it was not sent"))
 			return
 		}
 		body = out
@@ -654,7 +651,7 @@ func (s *Server) relay(rq *request) {
 	if breaker != nil {
 		// The open breaker's answer is the whole exchange: no call goes out.
 		if held := breaker.wait(); held != nil {
-			rq.errorBody(503, apiError("api_error", breakerMessage(*held)))
+			rq.errorBody(503, errorJSON("api_error", breakerMessage(*held)))
 			return
 		}
 	}
@@ -693,7 +690,7 @@ func (s *Server) relay(rq *request) {
 				breaker.record(false)
 			}
 			if errors.Is(err, errStall) {
-				rq.errorBody(504, apiError("api_error", s.stallMessage()))
+				rq.errorBody(504, errorJSON("api_error", s.stallMessage()))
 			} else {
 				rq.fail(502)
 			}
@@ -714,7 +711,7 @@ func (s *Server) relay(rq *request) {
 					breaker.record(false)
 				}
 				if errors.Is(err, errStall) {
-					rq.errorBody(504, apiError("api_error", s.stallMessage()))
+					rq.errorBody(504, errorJSON("api_error", s.stallMessage()))
 				} else {
 					rq.fail(502)
 				}

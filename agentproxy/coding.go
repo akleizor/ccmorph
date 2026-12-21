@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"strconv"
 	"strings"
 )
 
@@ -132,4 +133,13 @@ func readUpTo(r *http.Request, limit int64) (b []byte, whole bool, err error) {
 		io.Closer
 	}{io.MultiReader(bytes.NewReader(b), r.Body), r.Body}
 	return nil, false, nil
+}
+
+// replaceBody updates both HTTP length representations when a rewrite has a body.
+func replaceBody(r *http.Request, body []byte) {
+	if body != nil {
+		r.Body = io.NopCloser(bytes.NewReader(body))
+		r.ContentLength = int64(len(body))
+		r.Header.Set("Content-Length", strconv.Itoa(len(body)))
+	}
 }
