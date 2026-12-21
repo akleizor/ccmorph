@@ -98,11 +98,7 @@ var probeClient = newProbeClient
 // to another origin (CheckRedirect refuses it, which reads as a transport
 // error and so as indeterminate).
 func newProbeClient() *http.Client {
-	redirect := shim.CheckRedirect
-	if guardedLaunch() {
-		redirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
-	}
-	return &http.Client{CheckRedirect: redirect, Transport: &http.Transport{
+	return &http.Client{CheckRedirect: shim.RedirectPolicy(guardedLaunch()), Transport: &http.Transport{
 		Proxy: probeProxy, DisableKeepAlives: true, TLSClientConfig: netroute.ExtraCAs()}}
 }
 
@@ -288,21 +284,29 @@ func inventoryListing(base, key string, c *http.Client) ([]any, []string, error)
 	if c == nil {
 		c = probeClient()
 	}
-	resp, err := do(c, "GET", ctxwindow.APIURL(base, "/v1/models"), nil, keyHeaders(key), 60*time.Second)
+	data, err := fetchListing(base, key, c, 60*time.Second)
 	if err != nil {
 		return nil, nil, err
+	}
+	return data, listedModels(data, true), nil
+}
+
+func fetchListing(base, key string, c *http.Client, timeout time.Duration) ([]any, error) {
+	resp, err := do(c, "GET", ctxwindow.APIURL(base, "/v1/models"), nil, keyHeaders(key), timeout)
+	if err != nil {
+		return nil, err
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode >= 300 {
-		return nil, nil, refusingStatus{resp.StatusCode}
+		return nil, refusingStatus{resp.StatusCode}
 	}
 	raw, err := readBodyBounded(resp.Body, maxListingBodyBytes)
 	if err != nil {
-		return nil, nil, err
+		return nil, err
 	}
 	var doc map[string]any
 	if err := json.Unmarshal(raw, &doc); err != nil {
-		return nil, nil, err
+		return nil, err
 	}
 	data, verdict := ctxwindow.ListingShape(doc)
 	if verdict == ctxwindow.ListingNotAListing {
@@ -313,9 +317,9 @@ func inventoryListing(base, key string, c *http.Client) ([]any, []string, error)
 		// added to util's reader). Cannot tell, never "serves nothing": only
 		// a real data list, empty or not, is an endpoint's own answer — the
 		// one shape verdict the picker reads too (#747).
-		return nil, nil, ctxwindow.ErrNotAListing
+		return nil, ctxwindow.ErrNotAListing
 	}
-	return data, listedModels(data, true), nil
+	return data, nil
 }
 
 // truthy is Python truthiness for decoded JSON. It is not ordjson.Truthy: this
@@ -432,30 +436,13 @@ const noInference = "cannot determine protocol without inference"
 // a rejected key's 401, so the caller can refuse without inference — and 0
 // only when nothing answered (#374).
 func dialectAuto(base, key, model string) (string, string, int) {
-	resp, err := do(probeClient(), "GET", ctxwindow.APIURL(base, "/v1/models"), nil, keyHeaders(key), probeTimeout)
-	var doc map[string]any
-	status := 0
-	if err == nil {
-		defer resp.Body.Close()
-		if resp.StatusCode >= 300 {
-			err = fmt.Errorf("HTTP Error %d", resp.StatusCode)
-			status = resp.StatusCode
-		} else {
-			var raw []byte
-			raw, err = readBodyBounded(resp.Body, maxListingBodyBytes)
-			if err == nil {
-				err = json.Unmarshal(raw, &doc)
-			}
-		}
-	}
+	data, err := fetchListing(base, key, probeClient(), probeTimeout)
 	if err != nil {
+		status := 0
+		if refused, ok := err.(refusingStatus); ok {
+			status = refused.code
+		}
 		return "unusable", noInference + ": " + err.Error(), status
-	}
-	data, verdict := ctxwindow.ListingShape(doc)
-	if verdict == ctxwindow.ListingNotAListing {
-		// A 200 that is not a listing declares no dialect, and it is not the
-		// endpoint's empty one either: cannot tell, and the note says why (#767).
-		return "unusable", noInference + ": " + ctxwindow.ErrNotAListing.Error(), 0
 	}
 	return declaredVerdict(data, model)
 }

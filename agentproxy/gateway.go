@@ -1,27 +1,23 @@
 package agentproxy
 
 import (
-	"bytes"
 	"context"
 	"crypto/subtle"
 	"crypto/tls"
 	"encoding/json"
 	"errors"
 	"fmt"
-	"io"
 	"net"
 	"net/http"
 	"net/http/httputil"
 	"net/url"
 	"os"
 	"path"
-	"strconv"
 	"strings"
 	"time"
 
 	"github.com/akleizor/ccmorph/ordjson"
 	"github.com/akleizor/ccmorph/profile"
-	"github.com/akleizor/ccmorph/shim"
 	"github.com/akleizor/ccmorph/util/modelid"
 )
 
@@ -96,12 +92,7 @@ func StartGateway(o GatewayOptions) (*Gateway, error) {
 		budget = NewBudgetGate(o.ConfDir)
 	}
 	g := &Gateway{opts: o, ln: ln, budget: budget}
-	tr := http.DefaultTransport.(*http.Transport).Clone()
-	tr.Proxy = func(r *http.Request) (*url.URL, error) {
-		return hopFor(o.Upstream, r)
-	}
-	tr.TLSClientConfig = o.TLS
-	tr.ForceAttemptHTTP2 = true
+	tr := proxyTransport(o.Upstream, o.TLS)
 	g.rp = &httputil.ReverseProxy{
 		Transport:     tr,
 		FlushInterval: -1, // SSE streams through live
@@ -110,20 +101,11 @@ func StartGateway(o GatewayOptions) (*Gateway, error) {
 			pr.Out.URL = d.url
 			pr.Out.Host = d.url.Host
 			d.target.setAuth(pr.Out.Header)
-			if d.body != nil {
-				pr.Out.Body = io.NopCloser(bytes.NewReader(d.body))
-				pr.Out.ContentLength = int64(len(d.body))
-				pr.Out.Header.Set("Content-Length", strconv.Itoa(len(d.body)))
-			}
+			replaceBody(pr.Out, d.body)
 		},
 		ModifyResponse: func(r *http.Response) error {
 			d := r.Request.Context().Value(gatewayCtxKey{}).(*gatewayDecision)
-			if d.trackBudget && g.budget != nil && d.profile != "" {
-				prof := d.profile
-				shim.TapUsage(r, nil, func(model string, in, cacheRead, cacheWrite, out int64) {
-					g.budget.AddPending(prof, model, in, cacheRead, cacheWrite, out)
-				})
-			}
+			g.budget.tapUsage(r, nil, d.trackBudget, d.profile)
 			return nil
 		},
 		ErrorHandler: func(w http.ResponseWriter, r *http.Request, err error) {
@@ -381,21 +363,15 @@ func isLoopbackListenHost(host string) bool {
 }
 
 func writeGatewayError(w http.ResponseWriter, status int, errType, msg string) {
+	// The gateway's existing encoding writes type before error and a newline.
+	type detail struct {
+		Type    string `json:"type"`
+		Message string `json:"message"`
+	}
 	payload, _ := json.Marshal(struct {
 		Type  string `json:"type"`
-		Error struct {
-			Type    string `json:"type"`
-			Message string `json:"message"`
-		} `json:"error"`
-	}{
-		Type: "error",
-		Error: struct {
-			Type    string `json:"type"`
-			Message string `json:"message"`
-		}{Type: errType, Message: msg},
-	})
-	w.Header().Set("Content-Type", "application/json")
-	w.WriteHeader(status)
-	_, _ = w.Write(payload)
+		Error detail `json:"error"`
+	}{"error", detail{errType, msg}})
+	writeJSONError(w, status, payload)
 	_, _ = w.Write([]byte("\n"))
 }

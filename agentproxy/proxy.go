@@ -15,7 +15,6 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
-	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -154,12 +153,7 @@ func Start(ca *CA, o Options) (*Proxy, error) {
 		budget = NewBudgetGate(o.ConfDir)
 	}
 	p := &Proxy{Options: o, ca: ca, leaf: leaf, ln: ln, budget: budget}
-	tr := http.DefaultTransport.(*http.Transport).Clone()
-	tr.Proxy = func(r *http.Request) (*url.URL, error) {
-		return hopFor(o.Upstream, r)
-	}
-	tr.TLSClientConfig = o.TLS
-	tr.ForceAttemptHTTP2 = true
+	tr := proxyTransport(o.Upstream, o.TLS)
 	if o.Ticket != nil {
 		tr.DisableKeepAlives = true
 	}
@@ -187,14 +181,7 @@ func Start(ca *CA, o Options) (*Proxy, error) {
 		},
 		ModifyResponse: func(r *http.Response) error {
 			d := r.Request.Context().Value(ctxKey{}).(*decision)
-			var pending func(string, int64, int64, int64, int64)
-			if d.trackBudget && p.budget != nil && d.billedProfile != "" {
-				prof := d.billedProfile
-				pending = func(model string, in, cacheRead, cacheWrite, out int64) {
-					p.budget.AddPending(prof, model, in, cacheRead, cacheWrite, out)
-				}
-			}
-			shim.TapUsage(r, d.lease, pending)
+			p.budget.tapUsage(r, d.lease, d.trackBudget, d.billedProfile)
 			if p.Ticket != nil && r.StatusCode >= 300 && r.StatusCode < 400 {
 				r.Header.Del("Location")
 			}
@@ -230,10 +217,19 @@ func Start(ca *CA, o Options) (*Proxy, error) {
 // writeAPIError answers in the shape Anthropic's API does, so the client shows
 // the cause instead of a bare status.
 func writeAPIError(w http.ResponseWriter, status int, msg string) {
-	b, _ := json.Marshal(map[string]any{"type": "error", "error": map[string]string{"type": "api_error", "message": msg}})
+	writeJSONError(w, status, compactErrorJSON("api_error", msg))
+}
+
+// compactErrorJSON preserves the proxy and budget error envelope's key order.
+func compactErrorJSON(kind, msg string) []byte {
+	b, _ := json.Marshal(map[string]any{"type": "error", "error": map[string]string{"type": kind, "message": msg}})
+	return b
+}
+
+func writeJSONError(w http.ResponseWriter, status int, payload []byte) {
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(status)
-	w.Write(b)
+	w.Write(payload)
 }
 
 // leafFor is the certificate served for api.anthropic.com: minted on first use
@@ -389,11 +385,7 @@ func applyDecision(out *http.Request, d *decision) {
 			out.Header.Set(mappedFromHeader, d.edge.served.mappedFrom)
 		}
 	}
-	if d.body != nil {
-		out.Body = io.NopCloser(bytes.NewReader(d.body))
-		out.ContentLength = int64(len(d.body))
-		out.Header.Set("Content-Length", strconv.Itoa(len(d.body)))
-	}
+	replaceBody(out, d.body)
 }
 
 func (p *Proxy) gateBudget(d *decision, profile string) (limit, spent float64, exceeded bool) {
@@ -595,6 +587,14 @@ func originPath(o *url.URL) string {
 
 func isInference(path string) bool {
 	return path == "/v1/messages" || strings.HasPrefix(path, "/v1/messages/")
+}
+
+func proxyTransport(upstream *url.URL, tlsConfig *tls.Config) *http.Transport {
+	tr := http.DefaultTransport.(*http.Transport).Clone()
+	tr.Proxy = func(r *http.Request) (*url.URL, error) { return hopFor(upstream, r) }
+	tr.TLSClientConfig = tlsConfig
+	tr.ForceAttemptHTTP2 = true
+	return tr
 }
 
 // hopFor is the proxy hop one intercepted request takes. Model traffic goes to
