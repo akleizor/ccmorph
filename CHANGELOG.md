@@ -7,6 +7,16 @@
 
 ## Unreleased
 
+## v0.6.50 — 2026-12-21
+
+### Added
+
+- `router`, `quota`: add `ccmorph quota spend --task ID [--json]`, `--budget USD` / `CCMORPH_BUDGET_USD` admission control on `ccmorph router dispatch` (exit 20 on cap), and opt-in `--resume-on-transient` / `--max-retries` turn-level retry with typed exit codes (#1643).
+
+### Changed
+
+- `bridge`, `cmd`: extract `agyadapter` out of `ccmorph-core` into a standalone bundled driver binary (`cmd/ccmorph-driver-agy`) configured via `share/drivers/agy.json` under the External Bridge Driver Contract (`requires_binary`, `quota_command`, `version_stamped`), enforce the core/driver import boundary in `.go-arch-lint.yml`, and remove hardcoded `agy` bridge driver plumbing from `ccmorph-core`, `util`, and `cli` (#1644).
+
 ## v0.6.49 — 2026-12-21
 
 ### Added
