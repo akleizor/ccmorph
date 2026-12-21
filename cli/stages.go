@@ -3,7 +3,6 @@ package cli
 import (
 	"fmt"
 	"github.com/akleizor/ccmorph/util"
-	"io"
 	"os"
 	"slices"
 	"strings"
@@ -24,9 +23,8 @@ func pad(a []string, n int) []string {
 	return a
 }
 
-// stages are the launcher's single-stage entry points: --run-claude and
-// --project-picker serve lib/ccmorph-launch.zsh, the rest the zsh and Python tests.
-// Each gets the whole argv, args[0] being the stage's own name.
+// stages are single-stage entry points for the test harness. Each gets the
+// whole argv, args[0] being the stage's own name.
 var stages = map[string]func(l *launcher, args []string) int{
 	"--run-claude": func(l *launcher, args []string) int { // <env...> -- <claude args...>
 		i := slices.Index(args, "--")
@@ -121,9 +119,8 @@ var stages = map[string]func(l *launcher, args []string) int{
 		return rc(ok)
 	},
 	// <word>: rc 0 when the installed claude names it
-	"--model-known":   func(l *launcher, args []string) int { return l.modelKnown(args[1], args[2]) }, // <profile> <model>: 0 served, 1 not, 2 cannot tell
-	"--profile-ok":    func(l *launcher, args []string) int { return rc(util.ProfileOK(l.profileDirs, args[1])) },
-	"--cleanup-stale": func(l *launcher, _ []string) int { util.GCStale(l.dir, l.profileDirs, tmpDir()); return 0 },
+	"--model-known": func(l *launcher, args []string) int { return l.modelKnown(args[1], args[2]) }, // <profile> <model>: 0 served, 1 not, 2 cannot tell
+	"--profile-ok":  func(l *launcher, args []string) int { return rc(util.ProfileOK(l.profileDirs, args[1])) },
 	// <op> <profile> [key]: the store's text; the change and materialize argv come
 	// from _CCM_CONFIG_{MODEL,EFFORT,SNAPSHOT,TYPE,ENDPOINT,CREDENTIAL} and _CCM_MATERIALIZE
 	"--config-store": func(l *launcher, args []string) int {
@@ -137,15 +134,7 @@ var stages = map[string]func(l *launcher, args []string) int{
 		return rc
 	},
 	"--listing-has-unsized": func(l *launcher, args []string) int { return rc(util.ListingHasUnsized(l.conf(args[1]), args[2])) }, // <profile> <listing json>
-	"--gw-models": func(l *launcher, args []string) int { // <profile> <picker|catalogue>, the listing on stdin: its chat models
-		body, _ := io.ReadAll(os.Stdin)
-		rows, ok := util.GwModels(l.conf(args[1]), args[2] == "picker", string(body))
-		if ok {
-			fmt.Println(modelRows(rows))
-		}
-		return rc(ok)
-	},
-	"--claude-subcommand": func(l *launcher, args []string) int { return rc(l.isClaudeSubcommand(args[1])) },
+	"--claude-subcommand":   func(l *launcher, args []string) int { return rc(l.isClaudeSubcommand(args[1])) },
 	"--listing": func(l *launcher, args []string) int { // <base> <key> [<base> <key>...]: one launch's memo
 		for i := 1; i+1 < len(args); i += 2 {
 			body, ok := l.listing(args[i], args[i+1])
@@ -162,11 +151,6 @@ var stages = map[string]func(l *launcher, args []string) int{
 			fmt.Println(m)
 		}
 		return rc(ok)
-	},
-	"--trigger-env": func(l *launcher, args []string) int { // <KEY=VALUE>...: pct, output reserve, 1M switch
-		pct, maxout, no1m := l.triggerEnv(args[1:])
-		fmt.Printf("%s\n%s\n%s\n", pct, maxout, no1m)
-		return 0
 	},
 	"--probe-nudge": func(l *launcher, args []string) int { l.probeNudge(args[1]); return 0 },
 	"--log":         func(l *launcher, args []string) int { l.log(strings.Join(args[1:], " ")); return 0 },
@@ -195,14 +179,11 @@ var stageOperands = map[string]struct {
 	"--models-json":         {1, "<profile> [base] [key]"},
 	"--model-known":         {2, "<profile> <model>"},
 	"--profile-ok":          {1, "<profile>"},
-	"--cleanup-stale":       {0, ""},
 	"--config-store":        {2, "<op> <profile> [key]"},
 	"--listing-has-unsized": {2, "<profile> <listing json>"},
-	"--gw-models":           {2, "<profile> <picker|catalogue>"},
 	"--claude-subcommand":   {1, "<word>"},
 	"--listing":             {0, "[<base> <key>...]"},
 	"--resume-model":        {1, "<session id>"},
-	"--trigger-env":         {0, "[KEY=VALUE...]"},
 	"--probe-nudge":         {1, "<profile>"},
 	"--log":                 {0, "[message...]"},
 }

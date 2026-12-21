@@ -15,27 +15,17 @@ import (
 
 type verb func(args []string, in io.Reader, out, errw io.Writer) int
 
-var verbs map[string]verb
-
-func init() {
-	verbs = map[string]verb{
-		"bridge-start":           bridgeStart,
-		"route-hold":             routeHold,
-		"adapter-start":          adapterStart,
-		"launch-env":             launchEnv,
-		"claude-session":         claudeSession,
-		"profile-read":           profileRead,
-		"profile-env":            profileEnv,
-		"normalize-plugin-index": normalizePluginIndexVerb,
-		"compinit-runs":          compinitRunsVerb,
-		"fpath-bound":            fpathBoundVerb,
-		"rc-conf":                rcConf,
-		"rc-probe":               rcProbe,
-	}
-	// The shapes a v0.4.6 launcher still execs on the on-disk core (#162).
-	for name, v := range v046Verbs {
-		verbs[name] = v
-	}
+var verbs = map[string]verb{
+	"bridge-start":           bridgeStart,
+	"route-hold":             routeHold,
+	"claude-session":         claudeSession,
+	"profile-read":           profileRead,
+	"profile-env":            profileEnv,
+	"normalize-plugin-index": normalizePluginIndexVerb,
+	"compinit-runs":          compinitRunsVerb,
+	"fpath-bound":            fpathBoundVerb,
+	"rc-conf":                rcConf,
+	"rc-probe":               rcProbe,
 }
 
 // Register adds verbs this package cannot reach itself. `util` sits above
@@ -64,8 +54,6 @@ func Main(args []string, in io.Reader, out, errw io.Writer) int {
 
 // jsonOut is the compact JSON a shell caller parses.
 func jsonOut(v any) string { return string(ordjson.Marshal(v, false)) }
-
-func readAll(r io.Reader) []byte { b, _ := io.ReadAll(r); return b }
 
 func asObj(v any) *ordjson.Obj { o, _ := v.(*ordjson.Obj); return o }
 
