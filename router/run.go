@@ -510,9 +510,8 @@ type workerRun struct {
 // runWorker runs one attempt in its own process group, killed whole on timeout,
 // cancel or exit: ccmorph can leave children behind. A caller's CCMORPH_TASK
 // stays the worker's, so its spend lands on the caller's tag; CCMORPH_DEADLINE
-// tells the worker when it is killed, in epoch seconds. Unless the caller chose
-// an output format, the worker streams JSON so the router sees every tool call,
-// and the caller gets the final answer alone, as plain -p prints it.
+// tells the worker when it is killed, in epoch seconds. Default output and transient retries use
+// stream-json to observe tool calls. JSON callers get only the final result line.
 func (p *launchPolicy) runWorker(ctx context.Context, pick *Option, prompt, cwd, job string, deadline time.Time, claudeArgs []string, progress io.Writer) workerRun {
 	argv := []string{"run", pick.Profile, "--model", pick.Model, "--", "--effort", pick.Effort}
 	if !slices.Contains(claudeArgs, "--strict-mcp-config") {
@@ -551,7 +550,7 @@ func (p *launchPolicy) runWorker(ctx context.Context, pick *Option, prompt, cwd,
 	var out, errb strings.Builder
 	cmd.Stderr = &errb
 	var stdoutPipe io.ReadCloser
-	if stream && progress != nil {
+	if stream && (progress != nil || p.jsonResult) {
 		var err error
 		stdoutPipe, err = cmd.StdoutPipe()
 		if err != nil {
@@ -617,6 +616,9 @@ func (p *launchPolicy) runWorker(ctx context.Context, pick *Option, prompt, cwd,
 		w.out, w.answer, w.toolRan, w.usage = sr.answer, sr.answer, sr.toolRan, sr.usage
 		w.session, w.stopReason, w.isError, w.apiError = sr.session, sr.stopReason, sr.isError, sr.apiError
 	}
+	if p.jsonResult {
+		w.out = sr.resultLine
+	}
 	return w
 }
 
@@ -676,7 +678,7 @@ type streamReader struct {
 	session, stopReason, apiError string
 	isError                       bool
 	usage                         turnUsage
-	answer                        string
+	answer, resultLine            string
 	toolRan                       bool
 	ok                            bool
 	turns                         int
@@ -732,7 +734,7 @@ func (sr *streamReader) feed(line string, progress io.Writer, start time.Time) {
 		if code := ev.errorCode(); code != "" {
 			sr.apiError = code
 		}
-		sr.answer = ev.Result
+		sr.answer, sr.resultLine = ev.Result, line
 		if progress != nil {
 			unit := "turns"
 			if sr.turns == 1 {
