@@ -78,13 +78,18 @@ def run_doctor(tmp_path, conf, curl=None, args=(), claude=None, home=True, env_e
     return result, state / f"{profile}.conf", bindir
 
 
-def test_doctor_auth_redaction_and_no_mutation(tmp_path):
-    curl = """#!/bin/sh
+def recording_curl(code, body='{"data":[]}'):
+    script = """#!/bin/sh
 printf '%s\\n' "$@" > "$CURL_ARGS"
 [ "$1" = -K ] && cat >> "$CURL_ARGS"
-printf '%s\\n' '{"data":[{"id":"m-1"}]}'
-printf '%s\\n' '__CCMORPH_STATUS__200'
 """
+    if code is None:
+        return script + "exit 1\n"
+    return script + f"printf '%s\\n' {shlex.quote(body)} '__CCMORPH_STATUS__{code}'\n"
+
+
+def test_doctor_auth_redaction_and_no_mutation(tmp_path):
+    curl = recording_curl(200, '{"data":[{"id":"m-1"}]}')
     conf = "type=apikey\nbase_url=https://user:secret@example.test/api\napi_key=secret-key\n"
     result, path, bindir = run_doctor(tmp_path, conf, curl)
     assert result.returncode == 0, result.stderr
@@ -398,25 +403,20 @@ def test_doctor_says_no_message_was_sent_issue_375(tmp_path):
     assert "ready: start it with ccmorph run demo" in result.stdout
 
 
-def test_doctor_does_not_call_a_listless_gateway_unreachable_issue_357(tmp_path):
-    # #357: a gateway that answers HTTP is not unreachable — it offers no model
-    # list. With no model saved no launch can pick one, so the verdict names
-    # the one step instead of sending the reader to fix a working endpoint.
-    result, _, _ = run_doctor(tmp_path, GW, status_curl(404))
-    assert result.returncode == 1, result.stdout + result.stderr
-    assert "unreachable" not in result.stdout, result.stdout
+@pytest.mark.parametrize("model, code, verdict, absent", [
+    pytest.param("", 1, "FAIL not ready: set a model: ccmorph set demo model <model-id>",
+                 "unreachable", id="no-saved-model-issue-357"),
+    pytest.param("model=glm-4.6\n", 0, "ready: start it with ccmorph run demo",
+                 "not ready", id="saved-model-issue-357"),
+])
+def test_doctor_reports_a_listless_gateway_as_reachable(tmp_path, model, code, verdict, absent):
+    # #357: a 404 is not a dial failure. The profile can still start if
+    # classification has a saved model to probe directly.
+    result, _, _ = run_doctor(tmp_path, GW + model, status_curl(404))
+    assert result.returncode == code, result.stdout + result.stderr
     assert "gateway: reachable (HTTP 404), but offers no model list" in result.stdout
-    assert "FAIL not ready: set a model: ccmorph set demo model <model-id>" in result.stdout
-
-
-def test_doctor_stays_ready_when_a_listless_gateway_has_a_saved_model_issue_357(tmp_path):
-    # A saved model needs no listing: classification probes it directly, so the
-    # profile runs — the report says the list is not offered and stays ready.
-    result, _, _ = run_doctor(tmp_path, GW + "model=glm-4.6\n", status_curl(404))
-    assert result.returncode == 0, result.stdout + result.stderr
-    assert "gateway: reachable (HTTP 404), but offers no model list" in result.stdout
-    assert "ready: start it with ccmorph run demo" in result.stdout
-    assert "not ready" not in result.stdout
+    assert verdict in result.stdout
+    assert absent not in result.stdout
 
 
 def test_doctor_rejects_invalid_profile_settings_json(tmp_path):
@@ -1045,7 +1045,10 @@ printf '%s\\n' '__CCMORPH_STATUS__{code}'
         assert PLAINTEXT_STORAGE_ROW in result.stdout, result.stdout
 
 
-@pytest.mark.parametrize("code", ["401", "200", "none"])
+@pytest.mark.parametrize("code", [
+    pytest.param("401", id="rejected"), pytest.param("200", id="accepted"),
+    pytest.param(None, id="no-answer"),
+])
 def test_doctor_on_a_token_profile_probes_the_token(tmp_path, code):
     """A token profile used to print the neutral sign-in line and a ready
     verdict whatever the token was: the issue's 'abc' was ready until launch
@@ -1053,15 +1056,7 @@ def test_doctor_on_a_token_profile_probes_the_token(tmp_path, code):
     for the token, Bearer-only like the launch that will spend it, and says
     so when it could not check."""
     token = "sk-ant-oat01-example-token-0123456789abcdef"
-    if code == "none":
-        curl = "#!/bin/sh\nprintf '%s\\n' \"$@\" > \"$CURL_ARGS\"\n[ \"$1\" = -K ] && cat >> \"$CURL_ARGS\"\nexit 1\n"
-    else:
-        curl = f"""#!/bin/sh
-printf '%s\\n' "$@" > "$CURL_ARGS"
-[ "$1" = -K ] && cat >> "$CURL_ARGS"
-printf '%s\\n' '{{"data":[]}}'
-printf '%s\\n' '__CCMORPH_STATUS__{code}'
-"""
+    curl = recording_curl(code)
     result, _, bindir = run_doctor(tmp_path, f"type=token\ntoken={token}\n", curl)
     if code == "401":
         assert result.returncode == 1, result.stdout
@@ -1096,7 +1091,10 @@ printf '%s\\n' '__CCMORPH_STATUS__{code}'
 SUB_SIGNIN = "{{API_KEY_jn4wq8v2ytse}}"
 
 
-@pytest.mark.parametrize("code", ["401", "200", "none"])
+@pytest.mark.parametrize("code", [
+    pytest.param("401", id="rejected"), pytest.param("200", id="accepted"),
+    pytest.param(None, id="no-answer"),
+])
 def test_doctor_on_a_sub_profile_probes_the_stored_sign_in(tmp_path, code):
     """A sub profile used to print only the neutral sign-in line and a ready
     verdict whatever the stored sign-in was: where Claude Code keeps the
@@ -1110,15 +1108,7 @@ def test_doctor_on_a_sub_profile_probes_the_stored_sign_in(tmp_path, code):
     (home / ".credentials.json").write_text(
         json.dumps({"claudeAiOauth": {"accessToken": SUB_SIGNIN,
                                       "refreshToken": "r", "expiresAt": "e"}}))
-    if code == "none":
-        curl = "#!/bin/sh\nprintf '%s\\n' \"$@\" > \"$CURL_ARGS\"\n[ \"$1\" = -K ] && cat >> \"$CURL_ARGS\"\nexit 1\n"
-    else:
-        curl = f"""#!/bin/sh
-printf '%s\\n' "$@" > "$CURL_ARGS"
-[ "$1" = -K ] && cat >> "$CURL_ARGS"
-printf '%s\\n' '{{"data":[]}}'
-printf '%s\\n' '__CCMORPH_STATUS__{code}'
-"""
+    curl = recording_curl(code)
     result, _, bindir = run_doctor(tmp_path, "type=sub\nemail=test@example.test\n", curl)
     if code == "401":
         assert ("WARN credentials: Anthropic rejected the stored sign-in (HTTP 401); "
@@ -1150,7 +1140,7 @@ def test_doctor_on_a_sub_profile_without_a_readable_sign_in_does_not_vouch(tmp_p
     keeps its shape with no sign-in to read: no adapter is started on
     Anthropic's own endpoint, no SKIP line appears, and every line carries its
     status word."""
-    curl = "#!/bin/sh\nprintf '%s\\n' \"$@\" > \"$CURL_ARGS\"\n[ \"$1\" = -K ] && cat >> \"$CURL_ARGS\"\nexit 1\n"
+    curl = recording_curl(None)
     result, _, bindir = run_doctor(tmp_path, "type=sub\nemail=test@example.test\n", curl)
     assert ("WARN credentials: the sign-in was not checked (no stored sign-in could be read; "
             "the next session refreshes it if it can)") in result.stdout

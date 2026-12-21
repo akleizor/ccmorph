@@ -135,11 +135,7 @@ def test_a_provider_route_with_no_endpoint_is_refused(monkeypatch):
         rc.provider_endpoint("agy", {})
 
 
-@pytest.mark.parametrize("kind", ["provider", "apikey"])
-def test_a_provider_route_launches_with_the_route_model_map(tmp_path, monkeypatch, kind):
-    """agy serves claude-sonnet-5-5-high, never bare claude-sonnet-5-5: a phone
-    session on a provider route is told the route's own ids without the caller
-    passing --route-models, while a key profile keeps Claude Code's ids."""
+def _launch_fixture(tmp_path, monkeypatch, account_conf, route_conf):
     home, state, cwd = tmp_path / "home", tmp_path / "state", tmp_path / "repo"
     for d in (home, state, cwd):
         d.mkdir()
@@ -147,12 +143,9 @@ def test_a_provider_route_launches_with_the_route_model_map(tmp_path, monkeypatc
     monkeypatch.setenv("XDG_CONFIG_HOME", str(home / ".config"))
     monkeypatch.setenv("CCMORPH_STATE_DIR", str(state))
     monkeypatch.chdir(cwd)
-    monkeypatch.delenv("ANTHROPIC_DEFAULT_SONNET_MODEL", raising=False)
-    account = state / "account.conf"
-    account.write_text("type=sub\nemail=a@example.invalid\n")
-    route = state / "route.conf"
-    route.write_text(f"type={kind}\n"
-                     + ("provider=agy\n" if kind == "provider" else "api_key=test-key\neffort=high\n"))
+    account, route = state / "account.conf", state / "route.conf"
+    account.write_text(account_conf)
+    route.write_text(route_conf)
     os.chmod(account, 0o600)
     os.chmod(route, 0o600)
     rc = _launcher()          # after the env: STATE_ROOT and the core path are import-time
@@ -162,6 +155,18 @@ def test_a_provider_route_launches_with_the_route_model_map(tmp_path, monkeypatc
     monkeypatch.setattr(rc.shutil, "which",
                         lambda name: "/stub/bin/claude" if name == "claude" else real_which(name))
     monkeypatch.setattr(rc, "raise_nofile", lambda: None)
+    return rc
+
+
+@pytest.mark.parametrize("kind", ["provider", "apikey"])
+def test_a_provider_route_launches_with_the_route_model_map(tmp_path, monkeypatch, kind):
+    """agy serves claude-sonnet-5-5-high, never bare claude-sonnet-5-5: a phone
+    session on a provider route is told the route's own ids without the caller
+    passing --route-models, while a key profile keeps Claude Code's ids."""
+    monkeypatch.delenv("ANTHROPIC_DEFAULT_SONNET_MODEL", raising=False)
+    rc = _launch_fixture(tmp_path, monkeypatch, "type=sub\nemail=a@example.invalid\n",
+                         f"type={kind}\n"
+                     + ("provider=agy\n" if kind == "provider" else "api_key=test-key\neffort=high\n"))
     monkeypatch.setattr(rc, "live_edge", lambda r: {
         "port": 12345, "ca": str(tmp_path / "fake-ca"), "upstream": "http://127.0.0.1:1",
         # a live edge publishes the route's model map beside its port (edge_record)
@@ -801,26 +806,9 @@ def test_remote_control_does_not_inject_saved_effort(tmp_path, monkeypatch, tail
     """The launcher execs `claude remote-control` plus exactly what the caller
     typed after `--`: a saved effort=high rides the session env, never the argv,
     and explicit native arguments keep their order."""
-    home, state, cwd = tmp_path / "home", tmp_path / "state", tmp_path / "repo"
-    for d in (home, state, cwd):
-        d.mkdir()
-    monkeypatch.setenv("HOME", str(home))
-    monkeypatch.setenv("XDG_CONFIG_HOME", str(home / ".config"))
-    monkeypatch.setenv("CCMORPH_STATE_DIR", str(state))
-    monkeypatch.chdir(cwd)
-    account = state / "account.conf"
-    account.write_text("type=sub\neffort=high\nemail=a@example.invalid\n")
-    route = state / "route.conf"
-    route.write_text("type=apikey\napi_key=test-key\neffort=high\n")
-    os.chmod(account, 0o600)
-    os.chmod(route, 0o600)
-    rc = _launcher()          # after the env: STATE_ROOT and the core path are import-time
-    if not rc.ADAPTER.exists():
-        pytest.skip(f"{rc.ADAPTER} is not built: run `make shim` first")
-    real_which = rc.shutil.which
-    monkeypatch.setattr(rc.shutil, "which",
-                        lambda name: "/stub/bin/claude" if name == "claude" else real_which(name))
-    monkeypatch.setattr(rc, "raise_nofile", lambda: None)
+    rc = _launch_fixture(tmp_path, monkeypatch,
+                         "type=sub\neffort=high\nemail=a@example.invalid\n",
+                         "type=apikey\napi_key=test-key\neffort=high\n")
     monkeypatch.setattr(rc, "live_edge", lambda r: {
         "port": 12345, "ca": str(tmp_path / "fake-ca"), "upstream": "http://127.0.0.1:1"})
     calls = []

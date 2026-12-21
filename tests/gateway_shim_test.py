@@ -32,6 +32,8 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from unittest import mock
 
+import pytest
+
 from support import HANG_TIMEOUT, SHIM, needs_loopback, needs_shim, wait_until
 
 pytestmark = needs_shim
@@ -85,7 +87,7 @@ def reap_shim(proc):
     proc.stdout.close()
 
 
-def start_shim(case, target, env=None, flags=()):
+def start_shim(case, target, env=None, flags=(), *, cleanup=None):
     """Launch a shim process against `target`; return its port."""
     # --parent-pid: a run killed outright (SIGKILL skips every cleanup) must
     # not leave the shim listening forever.
@@ -93,7 +95,7 @@ def start_shim(case, target, env=None, flags=()):
         [*SHIM, "0", target, *flags, f"--parent-pid={os.getpid()}"],
         stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
         env=(dict(os.environ, **env) if env else None))
-    case.addCleanup(reap_shim, proc)
+    (cleanup or case.addCleanup)(reap_shim, proc)
     banner = proc.stdout.readline().strip()
     return proc, int(banner.split(":")[1].split(" ")[0])
 
@@ -185,10 +187,12 @@ class Upstream(BaseHTTPRequestHandler):
             self.end_headers()
 
 
-def serve(handler):
+def serve(handler, cleanup=None):
     srv = ThreadingHTTPServer(("127.0.0.1", 0), handler)
     srv.daemon_threads = True
     threading.Thread(target=srv.serve_forever, daemon=True).start()
+    if cleanup is not None:
+        cleanup(srv.shutdown)
     return srv
 
 
@@ -196,19 +200,9 @@ def serve(handler):
 class ShimTest(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
-        cls.upstream = serve(Upstream)
-        cls.uport = cls.upstream.server_address[1]
-        cls.proc = subprocess.Popen(
-            [*SHIM, "0", f"http://127.0.0.1:{cls.uport}",
-             f"--parent-pid={os.getpid()}"],
-            stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
-        cls.banner = cls.proc.stdout.readline().strip()
-        cls.port = int(cls.banner.split(":")[1].split(" ")[0])
-
-    @classmethod
-    def tearDownClass(cls):
-        reap_shim(cls.proc)
-        cls.upstream.shutdown()
+        upstream = serve(Upstream, cls.addClassCleanup)
+        cls.target = f"http://127.0.0.1:{upstream.server_address[1]}"
+        _, cls.port = start_shim(cls, cls.target, cleanup=cls.addClassCleanup)
 
     def post(self, path):
         req = urllib.request.Request(
@@ -234,10 +228,8 @@ class ShimTest(unittest.TestCase):
     def test_no_x_forwarded_for_header_is_ever_added(self):
         # The shim injects nothing of its own: Claude Code sends no
         # X-Forwarded-For and none appears on the upstream request either.
-        target = f"http://127.0.0.1:{self.uport}"
-
         Upstream.seen_xff.clear()
-        proc, port = start_shim(self, target)
+        _, port = start_shim(self, self.target)
         urllib.request.urlopen(urllib.request.Request(
             f"http://127.0.0.1:{port}/deep", data=b"{}",
             headers={"content-type": "application/json"}, method="POST"), timeout=HANG_TIMEOUT)
@@ -266,8 +258,7 @@ class ProcessRestartTest(unittest.TestCase):
         return ids
 
     def test_sequential_processes_mint_disjoint_ids(self):
-        upstream = serve(Upstream)
-        self.addCleanup(upstream.shutdown)
+        upstream = serve(Upstream, self.addCleanup)
         uport = upstream.server_address[1]
         first = self._ids_from_one_process(uport)
         second = self._ids_from_one_process(uport)
@@ -328,8 +319,7 @@ class TransportRetryTest(unittest.TestCase):
         BlockedUpstream.failures_left = 0
         BlockedUpstream.bodies = []
         BlockedUpstream.sse = False
-        self.upstream = serve(BlockedUpstream)
-        self.addCleanup(self.upstream.shutdown)
+        self.upstream = serve(BlockedUpstream, self.addCleanup)
 
     def shim(self, target=None, flags=("--retry-transport",)):
         _, port = start_shim(self, target or f"http://127.0.0.1:{self.upstream.server_address[1]}",
@@ -447,8 +437,7 @@ def keepalive_post(case, port, path, body=b"{}"):
 def read_stream(case, upstream_cls):
     """Drive one keep-alive SSE request through a fresh shim; return
     (body, elapsed). Raises TimeoutError if the shim hangs the client."""
-    upstream = serve(upstream_cls)
-    case.addCleanup(upstream.shutdown)
+    upstream = serve(upstream_cls, case.addCleanup)
     _, port = start_shim(case, f"http://127.0.0.1:{upstream.server_address[1]}")
     resp = keepalive_post(case, port, "/sse")
     start = time.monotonic()
@@ -506,8 +495,7 @@ class ShimFlagTest(unittest.TestCase):
                 {"type": "tool_result", "tool_use_id": "t1", "content": [
                     {"type": "tool_reference", "tool_name": tool_name}]}]}],
         }).encode()
-        srv = serve(EchoUpstream)
-        self.addCleanup(srv.shutdown)
+        srv = serve(EchoUpstream, self.addCleanup)
         _, port = start_shim(self, f"http://127.0.0.1:{srv.server_address[1]}")
         req = urllib.request.Request(
             f"http://127.0.0.1:{port}/v1/messages", data=body,
@@ -526,22 +514,9 @@ class ShimFlagTest(unittest.TestCase):
         inner = json.loads(got)["messages"][0]["content"][0]["content"]
         self.assertEqual(inner, [{"type": "text", "text": "[tool_reference: Monitor]"}])
 
-    def test_removed_repair_and_affinity_flags_are_rejected(self):
-        # Issue 438: those rewrites left the core shim, so their flags are now
-        # unknown; a caller still passing one fails loud at startup instead of
-        # silently losing the rewrite.
-        for flag in ("--repair-tool-references", "--affinity-header=X-Header"):
-            with self.subTest(flag=flag):
-                out = subprocess.run([*SHIM, "0", "http://x",
-                                      flag], capture_output=True, text=True,
-                                     timeout=HANG_TIMEOUT)
-                self.assertNotEqual(out.returncode, 0)
-                self.assertIn("usage", out.stdout + out.stderr)
-
     @needs_loopback  # the preserved ids ride a live shim listener: #611
     def test_preserve_tool_ids_stops_response_id_rewriting(self):
-        srv = serve(Upstream)
-        self.addCleanup(srv.shutdown)
+        srv = serve(Upstream, self.addCleanup)
         _, port = start_shim(self, f"http://127.0.0.1:{srv.server_address[1]}",
                              flags=["--preserve-tool-ids"])
         req = urllib.request.Request(
@@ -550,11 +525,18 @@ class ShimFlagTest(unittest.TestCase):
         with urllib.request.urlopen(req, timeout=HANG_TIMEOUT) as r:
             self.assertEqual(r.read(), JSON_BODY)
 
-    def test_unknown_flag_is_rejected(self):
-        proc = subprocess.run([*SHIM, "0", "http://x",
-                               "--nope"], capture_output=True, text=True, timeout=HANG_TIMEOUT)
-        self.assertNotEqual(proc.returncode, 0)
-        self.assertIn("usage", proc.stdout + proc.stderr)
+
+@pytest.mark.parametrize("flag", [
+    pytest.param("--repair-tool-references", id="removed-repair-issue-438"),
+    pytest.param("--affinity-header=X-Header", id="removed-affinity-issue-438"),
+    pytest.param("--nope", id="unknown-flag"),
+])
+def test_unsupported_flag_is_rejected(flag):
+    # Issue #438: callers still using removed flags must fail loudly too.
+    proc = subprocess.run([*SHIM, "0", "http://x", flag], capture_output=True,
+                          text=True, timeout=HANG_TIMEOUT)
+    assert proc.returncode != 0
+    assert "usage" in proc.stdout + proc.stderr
 
 
 # --- usage sidecar ----------------------------------------------------------
@@ -617,8 +599,7 @@ class InboundTokenTest(unittest.TestCase):
 
     def call(self, token):
         RecordingUpstream.seen = []
-        srv = serve(RecordingUpstream)
-        self.addCleanup(srv.shutdown)
+        srv = serve(RecordingUpstream, self.addCleanup)
         env = {"CCMORPH_INBOUND": json.dumps(
             {"sha256": hashlib.sha256(b"tok").hexdigest(), "key": "real"})}
         _, port = start_shim(self, f"http://127.0.0.1:{srv.server_address[1]}", env)
@@ -645,8 +626,7 @@ class IdentifierTest(unittest.TestCase):
 
     def post(self, path, body, headers, flags=()):
         RecordingUpstream.seen = []
-        srv = serve(RecordingUpstream)
-        self.addCleanup(srv.shutdown)
+        srv = serve(RecordingUpstream, self.addCleanup)
         _, port = start_shim(self, f"http://127.0.0.1:{srv.server_address[1]}", flags=flags)
         req = urllib.request.Request(
             f"http://127.0.0.1:{port}{path}", data=body, headers=headers)
@@ -786,8 +766,7 @@ class UsageSidecarTest(unittest.TestCase):
         CaptureUpstream.eof_first = 0
         self.state = Path(tempfile.mkdtemp())
         self.addCleanup(shutil.rmtree, str(self.state), True)
-        self.upstream = serve(CaptureUpstream)
-        self.addCleanup(self.upstream.shutdown)
+        self.upstream = serve(CaptureUpstream, self.addCleanup)
         self.target = f"http://127.0.0.1:{self.upstream.server_address[1]}"
 
     def shim(self, env=None, flags=()):
@@ -1136,8 +1115,7 @@ class GatewayEdgeTest(unittest.TestCase):
 
     def post(self, body, mapping=None, path="/v1/messages"):
         GatewayEdgeUpstream.seen_models.clear()
-        srv = serve(GatewayEdgeUpstream)
-        self.addCleanup(srv.shutdown)
+        srv = serve(GatewayEdgeUpstream, self.addCleanup)
         upstream = f"http://127.0.0.1:{srv.server_address[1]}"
         spec = {"profile": "edge", "identity": "i", "upstream": upstream, "models": [],
                 "model_map": mapping or {},
@@ -1224,8 +1202,7 @@ class StallDeadlineTest(unittest.TestCase):
     never a reply that never comes."""
 
     def post(self):
-        srv = serve(StallUpstream)
-        self.addCleanup(srv.shutdown)
+        srv = serve(StallUpstream, self.addCleanup)
         _, port = start_shim(self, f"http://127.0.0.1:{srv.server_address[1]}",
                              env={"CCMORPH_STALL_TIMEOUT": "1"})
         req = urllib.request.Request(

@@ -843,9 +843,7 @@ test_set_model_interactively_saves_the_chosen_id() {
   local test_home=$(mktemp -d)
   setup_home "$test_home"
   export _CCMORPH_PROFILE_DIRS="$HOME/.config/ccmorph/profiles"
-  fake_gateway
-  fake_fzf
-  write_apikey_conf gw 'api_key=sk_prod_test' 'base_url=https://gateway.invalid'
+  fake_gateway_picker
   source "$CCMORPH_SOURCE"
   local rc=0 out saved
 
@@ -2057,9 +2055,7 @@ test_the_former_pick_name_still_works() {
   local test_home
   test_home=$(mktemp -d)
   setup_home "$test_home"
-  fake_gateway
-  fake_fzf
-  write_apikey_conf gw 'api_key=sk_prod_test' 'base_url=https://gateway.invalid'
+  fake_gateway_picker
   source "$CCMORPH_SOURCE"
 
   local rc=0 picked
@@ -2086,9 +2082,7 @@ test_menu_with_no_account_chains_from_the_account_chooser() {
   local test_home
   test_home=$(mktemp -d)
   setup_home "$test_home"
-  fake_gateway
-  fake_fzf
-  write_apikey_conf gw 'api_key=sk_prod_test' 'base_url=https://gateway.invalid'
+  fake_gateway_picker
   source "$CCMORPH_SOURCE"
 
   local rc=0 picked
@@ -2892,9 +2886,7 @@ test_menu_returns_a_bare_model_id() {
   local test_home
   test_home=$(mktemp -d)
   setup_home "$test_home"
-  fake_gateway
-  fake_fzf
-  write_apikey_conf gw 'api_key=sk_prod_test' 'base_url=https://gateway.invalid'
+  fake_gateway_picker
   source "$CCMORPH_SOURCE"
 
   local picked rc=0
@@ -3207,9 +3199,7 @@ test_launch_interactive_resolves_a_real_model() {
   local test_home
   test_home=$(mktemp -d)
   setup_home "$test_home"
-  fake_gateway
-  fake_fzf
-  write_apikey_conf gw 'api_key=sk_prod_test' 'base_url=https://gateway.invalid'
+  fake_gateway_picker
   source "$CCMORPH_SOURCE"
 
   _ccm_launch -a gw -i prompt || {
@@ -6235,6 +6225,30 @@ test_resume_rejects_flag_picker_and_multitoken_model_values() {
   return $rc
 }
 
+fake_empty_model_listing() {
+  printf '%s\n' '#!/bin/sh' 'cat <<JSON' '{"data":[]}' 'JSON' > "$HOME/bin/curl"
+  chmod +x "$HOME/bin/curl"
+  make_fake_curl_probe_aware
+}
+
+fake_gateway_picker() {
+  fake_gateway
+  fake_fzf
+  write_apikey_conf gw 'api_key=sk_prod_test' 'base_url=https://gateway.invalid'
+}
+
+fake_adapter_profile() {
+  fake_gateway
+  fake_adapter
+  write_apikey_conf gw \
+    'api_key=sk_prod_test' 'base_url=https://gateway.invalid' 'adapter=true'
+}
+
+write_proxy_model_conf() {
+  printf '%s\n' 'type=proxy' 'base_url=http://gw.invalid' 'api_key=test-key' \
+    "model=$2" > "$HOME/.config/ccmorph/$1.conf"
+}
+
 write_apikey_conf() {
   local name="$1"
   shift
@@ -7253,10 +7267,7 @@ test_adapter_is_stopped_when_the_session_ends() {
   local test_home
   test_home=$(mktemp -d)
   setup_home "$test_home"
-  fake_gateway
-  fake_adapter
-  write_apikey_conf gw \
-    'api_key=sk_prod_test' 'base_url=https://gateway.invalid' 'adapter=true'
+  fake_adapter_profile
   source "$CCMORPH_SOURCE"
 
   _ccm_launch -a gw prompt >/dev/null 2>&1
@@ -7359,10 +7370,7 @@ test_adapter_launch_survives_an_unwritable_optional_log() {
   local test_home
   test_home=$(mktemp -d)
   setup_home "$test_home"
-  fake_gateway
-  fake_adapter
-  write_apikey_conf gw \
-    'api_key=sk_prod_test' 'base_url=https://gateway.invalid' 'adapter=true'
+  fake_adapter_profile
   source "$CCMORPH_SOURCE"
 
   : > "$HOME/blocked.log"
@@ -7514,10 +7522,7 @@ test_adapter_launch_withholds_mid_conversation_system_for_claude_models() {
   local test_home
   test_home=$(mktemp -d)
   setup_home "$test_home"
-  fake_gateway
-  fake_adapter
-  write_apikey_conf gw \
-    'api_key=sk_prod_test' 'base_url=https://gateway.invalid' 'adapter=true'
+  fake_adapter_profile
   source "$CCMORPH_SOURCE"
 
   _ccm_launch -a gw prompt >/dev/null 2>&1
@@ -7657,21 +7662,11 @@ test_a_route_scoped_probe_beats_the_endpoint_declaration() {
   test_home=$(mktemp -d)
   setup_home "$test_home"
   fake_gateway_with_windows
-  printf '%s\n' \
-    'type=proxy' \
-    'base_url=http://gw.invalid' \
-    'api_key=test-key' \
-    'model=gpt-5.6-sol' \
-    > "$HOME/.config/ccmorph/derived.conf"
+  write_proxy_model_conf derived gpt-5.6-sol
   write_profile_context derived gpt-5.6-sol=999999
   # A profile with no context data of its own: launch uses live metadata,
   # never another profile's stored window (no cross-profile borrowing).
-  printf '%s\n' \
-    'type=proxy' \
-    'base_url=http://gw.invalid' \
-    'api_key=test-key' \
-    'model=gpt-5.6-sol' \
-    > "$HOME/.config/ccmorph/unscoped.conf"
+  write_proxy_model_conf unscoped gpt-5.6-sol
   write_profile_context unscoped gpt-5.6-sol=888888
   source "$CCMORPH_SOURCE"
 
@@ -7732,12 +7727,7 @@ test_endpoint_publishing_no_window_changes_nothing() {
   test_home=$(mktemp -d)
   setup_home "$test_home"
   fake_gateway   # publishes ids and capabilities, no max_input_tokens
-  printf '%s\n' \
-    'type=proxy' \
-    'base_url=http://gw.invalid' \
-    'api_key=test-key' \
-    'model=alpha-chat' \
-    > "$HOME/.config/ccmorph/silent.conf"
+  write_proxy_model_conf silent alpha-chat
   source "$CCMORPH_SOURCE"
 
   local rc=0
@@ -7764,12 +7754,7 @@ test_registry_supplies_window_when_endpoint_probe_has_none() {
     > "$HOME/bin/curl"
   chmod +x "$HOME/bin/curl"
   warm_curl_stub
-  printf '%s\n' \
-    'type=proxy' \
-    'base_url=http://gw.invalid' \
-    'api_key=test-key' \
-    'model=context-model' \
-    > "$HOME/.config/ccmorph/routed.conf"
+  write_proxy_model_conf routed context-model
   write_profile_context routed context-model=1048576
   source "$CCMORPH_SOURCE"
 
@@ -7791,12 +7776,7 @@ test_registry_supplies_window_when_endpoint_probe_has_none() {
   # A profile with no context data of its own never borrows another profile's
   # stored window (no cross-profile borrowing) -- it falls through to the
   # endpoint probe / default like any other unprobed profile.
-  printf '%s\n' \
-    'type=proxy' \
-    'base_url=http://gw.invalid' \
-    'api_key=test-key' \
-    'model=context-model' \
-    > "$HOME/.config/ccmorph/other.conf"
+  write_proxy_model_conf other context-model
   : > "$CCMORPH_TEST_LOG"
   _ccm_launch -a other prompt >/dev/null 2>&1 || rc=1
   assert_not_contains "$(<"$CCMORPH_TEST_LOG")" 'MAX_CONTEXT=1048576' \
@@ -7824,12 +7804,7 @@ test_launch_reads_its_arrays_under_a_callers_ksh_arrays() {
     > "$HOME/bin/curl"
   chmod +x "$HOME/bin/curl"
   warm_curl_stub
-  printf '%s\n' \
-    'type=proxy' \
-    'base_url=http://gw.invalid' \
-    'api_key=test-key' \
-    'model=context-model' \
-    > "$HOME/.config/ccmorph/routed.conf"
+  write_proxy_model_conf routed context-model
   write_profile_context routed context-model=1048576
   source "$CCMORPH_SOURCE"
 
@@ -7880,12 +7855,7 @@ test_the_window_env_is_the_launched_models_own_window() {
   local test_home
   test_home=$(mktemp -d)
   setup_home "$test_home"
-  printf '%s\n' \
-    'type=proxy' \
-    'base_url=http://gw.invalid' \
-    'api_key=test-key' \
-    'model=small-model' \
-    > "$HOME/.config/ccmorph/gw.conf"
+  write_proxy_model_conf gw small-model
   write_profile_context gw small-model=200000 big-model=900000
   mkdir -p "$HOME/.config/ccmorph/profiles/gw"
   printf '%s\n' '{"availableModels":["big-model","small-model"]}' \
@@ -7909,12 +7879,7 @@ test_the_launched_model_budgets_through_the_native_setting() {
   local test_home
   test_home=$(mktemp -d)
   setup_home "$test_home"
-  printf '%s\n' \
-    'type=proxy' \
-    'base_url=http://gw.invalid' \
-    'api_key=test-key' \
-    'model=small-model' \
-    > "$HOME/.config/ccmorph/gw.conf"
+  write_proxy_model_conf gw small-model
   write_profile_context gw big-model=900000 small-model=300000
   mkdir -p "$HOME/.config/ccmorph/profiles/gw"
   printf '%s\n' '{"availableModels":["big-model","small-model"]}' \
@@ -8020,12 +7985,7 @@ test_a_session_never_offers_a_model_it_cannot_compact() {
   setup_home "$test_home"
   # A route spanning 5x: launching on the largest model puts the trigger at
   # 800,000, far above tiny/small's walls.
-  printf '%s\n' \
-    'type=proxy' \
-    'base_url=http://gw.invalid' \
-    'api_key=test-key' \
-    'model=huge' \
-    > "$HOME/.config/ccmorph/gw.conf"
+  write_proxy_model_conf gw huge
   write_profile_context gw tiny=200000 small=272000 huge=1000000
   mkdir -p "$HOME/.config/ccmorph/profiles/gw"
   printf '%s\n' '{"availableModels":["tiny","small","huge"]}' \
@@ -8068,12 +8028,7 @@ test_a_small_launch_still_offers_the_whole_route() {
   local test_home
   test_home=$(mktemp -d)
   setup_home "$test_home"
-  printf '%s\n' \
-    'type=proxy' \
-    'base_url=http://gw.invalid' \
-    'api_key=test-key' \
-    'model=tiny' \
-    > "$HOME/.config/ccmorph/gw.conf"
+  write_proxy_model_conf gw tiny
   write_profile_context gw tiny=200000 small=272000 huge=1000000
   mkdir -p "$HOME/.config/ccmorph/profiles/gw"
   printf '%s\n' '{"availableModels":["tiny","small","huge"]}' \
@@ -8103,12 +8058,7 @@ test_withholding_never_edits_the_profile() {
   local test_home
   test_home=$(mktemp -d)
   setup_home "$test_home"
-  printf '%s\n' \
-    'type=proxy' \
-    'base_url=http://gw.invalid' \
-    'api_key=test-key' \
-    'model=huge' \
-    > "$HOME/.config/ccmorph/gw.conf"
+  write_proxy_model_conf gw huge
   write_profile_context gw tiny=200000 huge=1000000
   mkdir -p "$HOME/.config/ccmorph/profiles/gw"
   printf '%s\n' '{"availableModels":["tiny","huge"]}' \
@@ -8140,12 +8090,7 @@ test_by_default_every_model_stays_selectable_and_is_named() {
   local test_home
   test_home=$(mktemp -d)
   setup_home "$test_home"
-  printf '%s\n' \
-    'type=proxy' \
-    'base_url=http://gw.invalid' \
-    'api_key=test-key' \
-    'model=huge' \
-    > "$HOME/.config/ccmorph/gw.conf"
+  write_proxy_model_conf gw huge
   write_profile_context gw tiny=200000 small=272000 huge=1000000
   mkdir -p "$HOME/.config/ccmorph/profiles/gw"
   printf '%s\n' '{"availableModels":["tiny","small","huge"]}' \
@@ -8179,12 +8124,7 @@ test_a_users_saved_autocompact_choice_survives_derivation() {
   local test_home
   test_home=$(mktemp -d)
   setup_home "$test_home"
-  printf '%s\n' \
-    'type=proxy' \
-    'base_url=http://gw.invalid' \
-    'api_key=test-key' \
-    'model=small-model' \
-    > "$HOME/.config/ccmorph/gw.conf"
+  write_proxy_model_conf gw small-model
   write_profile_context gw small-model=300000
   mkdir -p "$HOME/.config/ccmorph/profiles/gw"
   printf '%s\n' '{"autoCompactWindow":123456}' \
@@ -8211,12 +8151,7 @@ test_a_policy_tombstone_does_not_hide_a_canonical_budget() {
   local test_home
   test_home=$(mktemp -d)
   setup_home "$test_home"
-  printf '%s\n' \
-    'type=proxy' \
-    'base_url=http://gw.invalid' \
-    'api_key=test-key' \
-    'model=roomy' \
-    > "$HOME/.config/ccmorph/gw.conf"
+  write_proxy_model_conf gw roomy
   write_profile_context gw roomy=1000000
   mkdir -p "$HOME/.config/ccmorph/profiles/gw" "$HOME/.claude"
   printf '%s\n' '{"autoCompactWindow":400000}' > "$HOME/.claude/settings.json"
@@ -8248,12 +8183,7 @@ test_a_claude_default_still_sizes_the_route_for_switches() {
   setup_home "$test_home"
   # The claude id carries its own probed entry: its budget is the model's own
   # 1M, while the route ceiling stays at the largest routed model (500,000).
-  printf '%s\n' \
-    'type=proxy' \
-    'base_url=http://gw.invalid' \
-    'api_key=test-key' \
-    'model=claude-opus-4-6' \
-    > "$HOME/.config/ccmorph/gw.conf"
+  write_proxy_model_conf gw claude-opus-4-6
   write_profile_context gw routed-a=500000 claude-opus-4-6=1000000
   mkdir -p "$HOME/.config/ccmorph/profiles/gw"
   printf '%s\n' '{"availableModels":["routed-a","claude-opus-4-6[1m]"]}' \
@@ -8286,12 +8216,7 @@ test_a_tier_alias_budgets_from_the_model_behind_it() {
   local test_home
   test_home=$(mktemp -d)
   setup_home "$test_home"
-  printf '%s\n' \
-    'type=proxy' \
-    'base_url=http://gw.invalid' \
-    'api_key=test-key' \
-    'model=fable' \
-    > "$HOME/.config/ccmorph/gw.conf"
+  write_proxy_model_conf gw fable
   write_profile_context gw routed-big=700000
   mkdir -p "$HOME/.config/ccmorph/profiles/gw"
   printf '%s\n' \
@@ -8317,12 +8242,7 @@ test_the_budget_never_exceeds_the_launched_models_wall() {
   local test_home
   test_home=$(mktemp -d)
   setup_home "$test_home"
-  printf '%s\n' \
-    'type=proxy' \
-    'base_url=http://gw.invalid' \
-    'api_key=test-key' \
-    'model=small-model' \
-    > "$HOME/.config/ccmorph/gw.conf"
+  write_proxy_model_conf gw small-model
   write_profile_context gw small-model=200000 huge-model=1000000
   mkdir -p "$HOME/.config/ccmorph/profiles/gw"
   printf '%s\n' '{"availableModels":["small-model","huge-model"]}' \
@@ -8438,12 +8358,7 @@ test_a_flat_endpoint_declaration_yields_to_probe_at_launch() {
     ']}' 'JSON' > "$HOME/bin/curl"
   chmod +x "$HOME/bin/curl"
   make_fake_curl_probe_aware
-  printf '%s\n' \
-    'type=proxy' \
-    'base_url=http://gw.invalid' \
-    'api_key=test-key' \
-    'model=routed-xl' \
-    > "$HOME/.config/ccmorph/flatgw.conf"
+  write_proxy_model_conf flatgw routed-xl
   write_profile_context flatgw routed-xl=1048576
   source "$CCMORPH_SOURCE"
 
@@ -8478,12 +8393,7 @@ test_a_genuine_shared_window_is_not_mistaken_for_flat() {
     ']}' 'JSON' > "$HOME/bin/curl"
   chmod +x "$HOME/bin/curl"
   make_fake_curl_probe_aware
-  printf '%s\n' \
-    'type=proxy' \
-    'base_url=http://gw.invalid' \
-    'api_key=test-key' \
-    'model=routed-xl' \
-    > "$HOME/.config/ccmorph/realgw.conf"
+  write_proxy_model_conf realgw routed-xl
   write_profile_context realgw routed-xl=1048576
   source "$CCMORPH_SOURCE"
 
@@ -8536,12 +8446,7 @@ test_a_derived_window_survives_an_endpoint_blip() {
   test_home=$(mktemp -d)
   setup_home "$test_home"
   fake_gateway_with_windows
-  printf '%s\n' \
-    'type=proxy' \
-    'base_url=http://gw.invalid' \
-    'api_key=test-key' \
-    'model=gpt-5.6-sol' \
-    > "$HOME/.config/ccmorph/blip.conf"
+  write_proxy_model_conf blip gpt-5.6-sol
   source "$CCMORPH_SOURCE"
 
   local rc=0
@@ -8576,9 +8481,7 @@ test_launch_warns_when_a_model_refuses_before_compacting() {
   # An endpoint with nothing projectable, so the hand-written allowlist below survives
   # to be checked. A profile the projection does own cannot reach this state: it filters
   # a sub-trigger model out before the check runs.
-  printf '%s\n' '#!/bin/sh' 'cat <<JSON' '{"data":[]}' 'JSON' > "$HOME/bin/curl"
-  chmod +x "$HOME/bin/curl"
-  make_fake_curl_probe_aware
+  fake_empty_model_listing
   mkdir -p "$HOME/.config/ccmorph/profiles/mixed"
   # A cloaked id gets Claude Code's 200,000 window, so its trigger is 153,000. The
   # first model here holds less than that and will refuse mid-session instead of
@@ -8586,12 +8489,7 @@ test_launch_warns_when_a_model_refuses_before_compacting() {
   # difference, because it cannot see a routed model's real ceiling.
   print -r -- '{"availableModels":["claude-fable-5-dd-llams","claude-fable-5-dd-gib"]}' \
     > "$HOME/.config/ccmorph/profiles/mixed/settings.json"
-  printf '%s\n' \
-    'type=proxy' \
-    'base_url=http://gw.invalid' \
-    'api_key=test-key' \
-    'model=gpt-5.6-sol' \
-    > "$HOME/.config/ccmorph/mixed.conf"
+  write_proxy_model_conf mixed gpt-5.6-sol
   # The launched model is sized at 200,000 so its trigger (153,000) is the one under
   # test; an unsized launch would budget conservatively and endanger nothing.
   write_profile_context mixed small=131072 big=262144 gpt-5.6-sol=200000
@@ -8620,9 +8518,7 @@ test_launch_names_switch_targets_the_trigger_would_overrun() {
   local test_home
   test_home=$(mktemp -d)
   setup_home "$test_home"
-  printf '%s\n' '#!/bin/sh' 'cat <<JSON' '{"data":[]}' 'JSON' > "$HOME/bin/curl"
-  chmod +x "$HOME/bin/curl"
-  make_fake_curl_probe_aware
+  fake_empty_model_listing
   # Launch on the 1M model: trigger = 80% of 1000000 = 800000. `narrow` (700k)
   # and `tiny` (262k) sit under it; `wide` does not.
   printf '%s\n' 'roomy=1000000' 'narrow=700000' 'tiny=262144' 'wide=1048576' \
@@ -8731,12 +8627,7 @@ test_an_out_of_schema_saved_budget_does_not_block_derivation() {
   local test_home
   test_home=$(mktemp -d)
   setup_home "$test_home"
-  printf '%s\n' \
-    'type=proxy' \
-    'base_url=http://gw.invalid' \
-    'api_key=test-key' \
-    'model=roomy' \
-    > "$HOME/.config/ccmorph/gw.conf"
+  write_proxy_model_conf gw roomy
   write_profile_context gw roomy=1000000 fourhundred=400000
   mkdir -p "$HOME/.config/ccmorph/profiles/gw" "$HOME/.claude"
   printf '%s\n' '{"availableModels":["roomy","fourhundred"]}' \
@@ -8838,12 +8729,7 @@ test_the_overlay_and_the_advisory_agree_on_the_schema() {
   local test_home
   test_home=$(mktemp -d)
   setup_home "$test_home"
-  printf '%s\n' \
-    'type=proxy' \
-    'base_url=http://gw.invalid' \
-    'api_key=test-key' \
-    'model=roomy' \
-    > "$HOME/.config/ccmorph/gw.conf"
+  write_proxy_model_conf gw roomy
   write_profile_context gw roomy=1000000 fourhundred=400000
   mkdir -p "$HOME/.config/ccmorph/profiles/gw" "$HOME/.claude"
   printf '%s\n' '{"availableModels":["roomy","fourhundred"]}' \
@@ -8883,12 +8769,7 @@ test_a_valid_saved_budget_still_beats_the_derivation() {
   local test_home
   test_home=$(mktemp -d)
   setup_home "$test_home"
-  printf '%s\n' \
-    'type=proxy' \
-    'base_url=http://gw.invalid' \
-    'api_key=test-key' \
-    'model=fourhundred' \
-    > "$HOME/.config/ccmorph/gw.conf"
+  write_proxy_model_conf gw fourhundred
   write_profile_context gw fourhundred=400000
   mkdir -p "$HOME/.config/ccmorph/profiles/gw" "$HOME/.claude"
   printf '%s\n' '{"availableModels":["fourhundred"]}' \
@@ -8941,12 +8822,7 @@ test_the_advisory_and_the_withhold_share_one_budget() {
   local test_home
   test_home=$(mktemp -d)
   setup_home "$test_home"
-  printf '%s\n' \
-    'type=proxy' \
-    'base_url=http://gw.invalid' \
-    'api_key=test-key' \
-    'model=roomy' \
-    > "$HOME/.config/ccmorph/gw.conf"
+  write_proxy_model_conf gw roomy
   write_profile_context gw roomy=1000000 narrow=262144
   mkdir -p "$HOME/.config/ccmorph/profiles/gw" "$HOME/.claude"
   printf '%s\n' '{"availableModels":["roomy","narrow"]}' \
@@ -8984,12 +8860,7 @@ test_a_layer_percentage_sizes_the_hazard_set() {
   local test_home
   test_home=$(mktemp -d)
   setup_home "$test_home"
-  printf '%s\n' \
-    'type=proxy' \
-    'base_url=http://gw.invalid' \
-    'api_key=test-key' \
-    'model=roomy' \
-    > "$HOME/.config/ccmorph/gw.conf"
+  write_proxy_model_conf gw roomy
   write_profile_context gw roomy=1000000 big-model=800000 small-model=500000
   mkdir -p "$HOME/.config/ccmorph/profiles/gw" "$HOME/.claude"
   printf '%s\n' '{"availableModels":["roomy","big-model","small-model"]}' \
@@ -9040,12 +8911,7 @@ test_the_reported_trigger_is_the_engines_own_arithmetic() {
   local test_home
   test_home=$(mktemp -d)
   setup_home "$test_home"
-  printf '%s\n' \
-    'type=proxy' \
-    'base_url=http://gw.invalid' \
-    'api_key=test-key' \
-    'model=small' \
-    > "$HOME/.config/ccmorph/gw.conf"
+  write_proxy_model_conf gw small
   write_profile_context gw small=200000 midsize=150000
   mkdir -p "$HOME/.config/ccmorph/profiles/gw"
   printf '%s\n' '{"availableModels":["small","midsize"]}' \
@@ -9071,9 +8937,7 @@ test_no_launch_advisory_relies_on_pre_exec_stderr() {
   local test_home
   test_home=$(mktemp -d)
   setup_home "$test_home"
-  printf '%s\n' '#!/bin/sh' 'cat <<JSON' '{"data":[]}' 'JSON' > "$HOME/bin/curl"
-  chmod +x "$HOME/bin/curl"
-  make_fake_curl_probe_aware
+  fake_empty_model_listing
   mkdir -p "$HOME/.config/ccmorph/profiles/spread"
   print -r -- '{"availableModels":["roomy","tiny"]}' \
     > "$HOME/.config/ccmorph/profiles/spread/settings.json"
@@ -9106,9 +8970,7 @@ test_the_window_probe_cuts_the_marker_where_the_engine_does() {
   local test_home
   test_home=$(mktemp -d)
   setup_home "$test_home"
-  printf '%s\n' '#!/bin/sh' 'cat <<JSON' '{"data":[]}' 'JSON' > "$HOME/bin/curl"
-  chmod +x "$HOME/bin/curl"
-  make_fake_curl_probe_aware
+  fake_empty_model_listing
   : > "$HOME/registry.conf"
   printf '%s\n' \
     'type=proxy' 'base_url=http://gw.invalid' 'api_key=test-key' 'model=unprobed[1m]-eu' \
@@ -9130,9 +8992,7 @@ test_the_unprobed_model_advisory_persists_in_the_tui() {
   local test_home
   test_home=$(mktemp -d)
   setup_home "$test_home"
-  printf '%s\n' '#!/bin/sh' 'cat <<JSON' '{"data":[]}' 'JSON' > "$HOME/bin/curl"
-  chmod +x "$HOME/bin/curl"
-  make_fake_curl_probe_aware
+  fake_empty_model_listing
   : > "$HOME/registry.conf"
   printf '%s\n' \
     'type=proxy' 'base_url=http://gw.invalid' 'api_key=test-key' 'model=unprobed' \
@@ -9161,9 +9021,7 @@ test_the_switch_warning_caps_the_names_it_lists() {
   local test_home
   test_home=$(mktemp -d)
   setup_home "$test_home"
-  printf '%s\n' '#!/bin/sh' 'cat <<JSON' '{"data":[]}' 'JSON' > "$HOME/bin/curl"
-  chmod +x "$HOME/bin/curl"
-  make_fake_curl_probe_aware
+  fake_empty_model_listing
   printf '%s\n' 'roomy=1000000' 'n1=300000' 'n2=310000' 'n3=320000' 'n4=330000' \
     'n5=340000' > "$HOME/registry.conf"
   mkdir -p "$HOME/.config/ccmorph/profiles/wide"
@@ -9209,9 +9067,7 @@ test_the_launch_hazard_advisory_matches_switch_hazard_warn() {
   local test_home
   test_home=$(mktemp -d)
   setup_home "$test_home"
-  printf '%s\n' '#!/bin/sh' 'cat <<JSON' '{"data":[]}' 'JSON' > "$HOME/bin/curl"
-  chmod +x "$HOME/bin/curl"
-  make_fake_curl_probe_aware
+  fake_empty_model_listing
   mkdir -p "$HOME/.config/ccmorph/profiles/gw"
   print -r -- '{"availableModels":["roomy","kimi-k3"]}' \
     > "$HOME/.config/ccmorph/profiles/gw/settings.json"
@@ -9326,12 +9182,7 @@ test_a_malformed_layer_percentage_leaves_the_injected_one_in_charge() {
   local test_home
   test_home=$(mktemp -d)
   setup_home "$test_home"
-  printf '%s\n' \
-    'type=proxy' \
-    'base_url=http://gw.invalid' \
-    'api_key=test-key' \
-    'model=roomy' \
-    > "$HOME/.config/ccmorph/gw.conf"
+  write_proxy_model_conf gw roomy
   write_profile_context gw roomy=1000000 big-model=800000 small-model=500000
   mkdir -p "$HOME/.config/ccmorph/profiles/gw" "$HOME/.claude"
   printf '%s\n' '{"availableModels":["roomy","big-model","small-model"]}' \
@@ -9373,9 +9224,7 @@ test_no_switch_warning_when_the_whole_route_clears_the_trigger() {
   local test_home
   test_home=$(mktemp -d)
   setup_home "$test_home"
-  printf '%s\n' '#!/bin/sh' 'cat <<JSON' '{"data":[]}' 'JSON' > "$HOME/bin/curl"
-  chmod +x "$HOME/bin/curl"
-  make_fake_curl_probe_aware
+  fake_empty_model_listing
   mkdir -p "$HOME/.config/ccmorph/profiles/safe"
   print -r -- '{"availableModels":["roomy","wide"]}' \
     > "$HOME/.config/ccmorph/profiles/safe/settings.json"

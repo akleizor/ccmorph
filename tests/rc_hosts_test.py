@@ -3273,9 +3273,7 @@ def test_a_session_cut_off_mid_turn_is_handed_back_once(tmp_path, monkeypatch):
     assert len(posts) == 2                  # a new turn, cut off again: handed back again
 
 
-def test_a_repo_host_restart_keeps_its_session_debug_logs(tmp_path, monkeypatch):
-    """A repo host has one .debug-<id>.log per phone session; a relaunch deleted the
-    logs of the sessions that had just failed (2026-10-14). Pinned hosts still sweep."""
+def _repo_host_with_stub_process(tmp_path, monkeypatch):
     m = load()
     logs = tmp_path / "logs"
     logs.mkdir()
@@ -3285,12 +3283,19 @@ def test_a_repo_host_restart_keeps_its_session_debug_logs(tmp_path, monkeypatch)
     repo = tmp_path / "repo"
     repo.mkdir()
     h = m.Host(str(repo), "gw")
+    return m, logs, h
+
+
+def test_a_repo_host_restart_keeps_its_session_debug_logs(tmp_path, monkeypatch):
+    """A repo host has one .debug-<id>.log per phone session; a relaunch deleted the
+    logs of the sessions that had just failed (2026-10-14). Pinned hosts still sweep."""
+    m, logs, h = _repo_host_with_stub_process(tmp_path, monkeypatch)
     crash = logs / f"{h.debugfile.stem}-cse_01CRASH.log"
     crash.write_text("x")
     h.start()
     assert crash.exists()
 
-    pinned = m.Host(str(repo), "gw", ("--session-id", "session_01X"))
+    pinned = m.Host(str(tmp_path / "repo"), "gw", ("--session-id", "session_01X"))
     stale = logs / f"{pinned.debugfile.stem}-cse_01OLD.log"
     stale.write_text("x")
     pinned.start()
@@ -3300,15 +3305,7 @@ def test_a_repo_host_restart_keeps_its_session_debug_logs(tmp_path, monkeypatch)
 def test_a_repo_host_rotates_an_oversized_debug_log_at_start(tmp_path, monkeypatch):
     """`claude --debug-file` appends, so a repo host's <name>.debug.log grew without
     bound; the main log was already rotated at 5 MB (#64)."""
-    m = load()
-    logs = tmp_path / "logs"
-    logs.mkdir()
-    monkeypatch.setattr(m, "LOGS", logs)
-    monkeypatch.setattr(m.Host, "ensure_repo", lambda self: None)
-    monkeypatch.setattr(m, "subprocess", ScriptedPopen(m.subprocess, lambda cmd, **kw: FakeProc()))
-    repo = tmp_path / "repo"
-    repo.mkdir()
-    h = m.Host(str(repo), "gw")
+    m, logs, h = _repo_host_with_stub_process(tmp_path, monkeypatch)
     h.debugfile.write_bytes(b"x" * 5_000_001)
     h.start()
     assert not h.debugfile.exists()
@@ -5554,15 +5551,7 @@ def test_a_lost_login_counts_only_when_this_run_of_the_host_wrote_it(tmp_path, m
     the lines the issue recorded. Only what this run printed counts: the same
     log files survive a restart, and every check re-reading an earlier run's
     failure would restart the host again and again."""
-    m = load()
-    logs = tmp_path / "logs"
-    logs.mkdir()
-    monkeypatch.setattr(m, "LOGS", logs)
-    monkeypatch.setattr(m.Host, "ensure_repo", lambda self: None)
-    monkeypatch.setattr(m, "subprocess", ScriptedPopen(m.subprocess, lambda cmd, **kw: FakeProc()))
-    repo = tmp_path / "repo"
-    repo.mkdir()
-    h = m.Host(str(repo), "gw")
+    m, logs, h = _repo_host_with_stub_process(tmp_path, monkeypatch)
     target = {"log": h.logfile, "debug": h.debugfile,
               "session": logs / f"{h.debugfile.stem}-cse_01A.log"}[where]
     target.write_text(line + "\n")
@@ -5582,15 +5571,7 @@ def test_a_failure_line_is_detected_however_much_output_follows_it(tmp_path, mon
     """GH-296: lost_login() read only the last TAIL bytes past the mark, so a
     verbose host buried its own failure line under tool output and was never
     restarted. The line counts wherever in this run's output it sits."""
-    m = load()
-    logs = tmp_path / "logs"
-    logs.mkdir()
-    monkeypatch.setattr(m, "LOGS", logs)
-    monkeypatch.setattr(m.Host, "ensure_repo", lambda self: None)
-    monkeypatch.setattr(m, "subprocess", ScriptedPopen(m.subprocess, lambda cmd, **kw: FakeProc()))
-    repo = tmp_path / "repo"
-    repo.mkdir()
-    h = m.Host(str(repo), "gw")
+    m, logs, h = _repo_host_with_stub_process(tmp_path, monkeypatch)
     target = {"log": h.logfile, "debug": h.debugfile,
               "session": logs / f"{h.debugfile.stem}-cse_01A.log"}[where]
     target.write_text("an earlier run's output\n")
@@ -5607,15 +5588,7 @@ def test_a_failure_line_the_writer_had_not_finished_is_still_detected(tmp_path, 
     after `session fetch` arrived, must together see the whole line -- the tail
     window re-read the region and did, so the scan may advance only past
     complete lines."""
-    m = load()
-    logs = tmp_path / "logs"
-    logs.mkdir()
-    monkeypatch.setattr(m, "LOGS", logs)
-    monkeypatch.setattr(m.Host, "ensure_repo", lambda self: None)
-    monkeypatch.setattr(m, "subprocess", ScriptedPopen(m.subprocess, lambda cmd, **kw: FakeProc()))
-    repo = tmp_path / "repo"
-    repo.mkdir()
-    h = m.Host(str(repo), "gw")
+    m, logs, h = _repo_host_with_stub_process(tmp_path, monkeypatch)
     h.start()
     with h.logfile.open("a") as fh:
         fh.write("No access token for ")
@@ -5634,15 +5607,7 @@ def test_a_rejected_route_key_is_not_a_lost_account_login(tmp_path, monkeypatch,
     """A 401 from the route and Claude Code's `authentication_failed` say the
     route refused, not that the account login is gone; restarting the host would
     not fix either. Only the login lines the issue recorded count."""
-    m = load()
-    logs = tmp_path / "logs"
-    logs.mkdir()
-    monkeypatch.setattr(m, "LOGS", logs)
-    monkeypatch.setattr(m.Host, "ensure_repo", lambda self: None)
-    monkeypatch.setattr(m, "subprocess", ScriptedPopen(m.subprocess, lambda cmd, **kw: FakeProc()))
-    repo = tmp_path / "repo"
-    repo.mkdir()
-    h = m.Host(str(repo), "gw")
+    m, logs, h = _repo_host_with_stub_process(tmp_path, monkeypatch)
     h.start()
     with h.logfile.open("a") as fh:
         fh.write(line + "\n")
@@ -5653,15 +5618,7 @@ def test_a_debug_log_truncated_after_start_is_read_from_its_start(tmp_path, monk
     """bound_logs() truncates a running host's debug log in place, so the byte
     offset remembered at start can sit past the new end. The whole file is then
     this run's, and a login failure written after the truncation counts."""
-    m = load()
-    logs = tmp_path / "logs"
-    logs.mkdir()
-    monkeypatch.setattr(m, "LOGS", logs)
-    monkeypatch.setattr(m.Host, "ensure_repo", lambda self: None)
-    monkeypatch.setattr(m, "subprocess", ScriptedPopen(m.subprocess, lambda cmd, **kw: FakeProc()))
-    repo = tmp_path / "repo"
-    repo.mkdir()
-    h = m.Host(str(repo), "gw")
+    m, logs, h = _repo_host_with_stub_process(tmp_path, monkeypatch)
     h.debugfile.write_text("x" * 10_000)
     h.start()
     os.truncate(h.debugfile, 0)
