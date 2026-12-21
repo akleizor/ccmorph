@@ -34,11 +34,6 @@ var agyPrefixes = []string{"AGY_", "ANTIGRAVITY_"}
 
 func AgyChildEnv(env []string) []string { return ChildEnv(env, nil, agyPrefixes) }
 
-func AgyServeEnv(env []string, key string) []string {
-	out := ChildEnv(env, []string{"CCMORPH_STATE_DIR", "CCMORPH_LIB_DIR", "CCMORPH_AGY_SYSTEM_PROMPT", "GOCOVERDIR"}, agyPrefixes)
-	return append(out, "CCMORPH_AGY_KEY="+key)
-}
-
 func filterEnv(env []string, keep func(string) bool) []string {
 	out := make([]string, 0, len(env))
 	for _, entry := range env {

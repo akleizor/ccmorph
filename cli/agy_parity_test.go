@@ -3,6 +3,7 @@ package cli
 import (
 	"encoding/json"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -60,6 +61,7 @@ func TestAgyDoctorReportsAgyBridge(t *testing.T) {
 	dir := t.TempDir()
 	binDir := t.TempDir()
 	writeFakeBin(t, binDir, "agy", "exit 0")
+	writeFakeBin(t, binDir, "ccmorph-driver-agy", "exit 1")
 	writeFakeBin(t, binDir, "claude", "exit 0")
 	t.Setenv("PATH", binDir)
 	if err := os.WriteFile(filepath.Join(dir, "agy.conf"), []byte("type=provider\nprovider=agy\n"), 0o600); err != nil {
@@ -80,6 +82,13 @@ func TestAgyDoctorReportsAgyBridge(t *testing.T) {
 
 func TestAgyAddProvidersAndLogin(t *testing.T) {
 	binDir := t.TempDir()
+	// Go-only CI runs from a source checkout without make shim.
+	if _, err := os.Stat("../libexec/ccmorph-driver-agy"); os.IsNotExist(err) {
+		cmd := exec.Command("go", "build", "-o", filepath.Join(binDir, "ccmorph-driver-agy"), "../cmd/ccmorph-driver-agy")
+		if out, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("build driver: %v %s", err, out)
+		}
+	}
 	writeFakeBin(t, binDir, "agy", "printf 'claude-alpha-high\\tAlpha High\\n'")
 	t.Setenv("PATH", binDir)
 

@@ -506,6 +506,12 @@ func TestMain(m *testing.M) {
 	if len(os.Args) > 2 && os.Args[1] == "util" && os.Args[2] == "route-hold" {
 		os.Exit(routeHold(os.Args[3:], os.Stdin, os.Stdout, os.Stderr))
 	}
+	// Resolve bundled manifests exactly as an installed binary does.
+	lib, err := filepath.Abs("../lib")
+	if err != nil {
+		panic(err)
+	}
+	os.Setenv("CCMORPH_LIB_DIR", lib)
 	os.Exit(m.Run())
 }
 
@@ -1296,7 +1302,7 @@ func TestAcquireBridgeReplacesStaleAgyServe(t *testing.T) {
 		selfCoreID = func() string { return idV2 } // older resident caller
 		probeAgyCore = func(string) (string, bool) { return idV3, true }
 		argvOfPID = func(pid int) ([]string, bool) {
-			return []string{os.Args[0], "agy-serve", "--tmp", filepath.Join(root, "tmp-v3")}, true
+			return []string{"ccmorph-core", "agy-serve", "--tmp", filepath.Join(root, "tmp-v3")}, true
 		}
 
 		files := BridgeFiles(root, "agy")
@@ -1607,9 +1613,9 @@ func TestAcquireBridgeReplacesStaleAgyServe(t *testing.T) {
 		argvOfPID = func(pid int) ([]string, bool) {
 			switch pid {
 			case oldCmd.Process.Pid:
-				return []string{os.Args[0], "agy-serve", "--tmp", oldTmp}, true
+				return []string{"ccmorph-core", "agy-serve", "--tmp", oldTmp}, true
 			case newCmd.Process.Pid:
-				return []string{os.Args[0], "agy-serve", "--tmp", newTmp}, true
+				return []string{"ccmorph-core", "agy-serve", "--tmp", newTmp}, true
 			default:
 				return origArgv(pid)
 			}
@@ -1666,7 +1672,7 @@ func TestAcquireBridgeReplacesStaleAgyServe(t *testing.T) {
 		selfCoreID = func() string { return idV2 }
 		// Live bridge reports newer idV3, but its Cellar binary path was deleted.
 		probeAgyCore = func(string) (string, bool) { return idV3, true }
-		deletedBin := filepath.Join(root, "removed-cellar-ccmorph-core")
+		deletedBin := filepath.Join(root, "ccmorph-core")
 		argvOfPID = func(pid int) ([]string, bool) {
 			if pid == oldCmd.Process.Pid {
 				return []string{deletedBin, "agy-serve", "--tmp", oldTmp}, true

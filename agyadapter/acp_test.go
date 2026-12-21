@@ -4370,12 +4370,12 @@ fi
 	s := &Server{Agy: agy, BinaryID: "deadbeef12345678"}
 	recH := httptest.NewRecorder()
 	s.Handler().ServeHTTP(recH, httptest.NewRequest(http.MethodGet, "/health", nil))
-	if recH.Code != http.StatusOK || recH.Header().Get(util.CoreIdentityHeader) != "deadbeef12345678" {
+	if recH.Code != http.StatusOK || recH.Header().Get(util.CoreIdentityHeader) != s.BinaryID || recH.Header().Get(util.DriverIdentityHeader) != s.BinaryID {
 		t.Fatalf("/health status=%d header=%q", recH.Code, recH.Header().Get(util.CoreIdentityHeader))
 	}
 	recM := httptest.NewRecorder()
 	s.Handler().ServeHTTP(recM, httptest.NewRequest(http.MethodGet, "/v1/models", nil))
-	if recM.Code != http.StatusOK || recM.Header().Get(util.CoreIdentityHeader) != "deadbeef12345678" {
+	if recM.Code != http.StatusOK || recM.Header().Get(util.CoreIdentityHeader) != s.BinaryID || recM.Header().Get(util.DriverIdentityHeader) != s.BinaryID {
 		t.Fatalf("/v1/models status=%d header=%q body=%s", recM.Code, recM.Header().Get(util.CoreIdentityHeader), recM.Body.String())
 	}
 }

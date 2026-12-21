@@ -79,7 +79,7 @@ func (l *launcher) describeProfiles(active string, types []string, accept func(m
 			} else {
 				d.detail += ", " + l.modelOrigin(n) // #862
 			}
-			d.detail += " · via " + driver.Binary
+			d.detail += " · via " + driver.DisplayBinary()
 		case "apikey":
 			// Shown through the one masking rule (GH-1038): a password in
 			// the URL never rides the detail every surface prints, and a

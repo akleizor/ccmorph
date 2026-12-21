@@ -13,6 +13,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"syscall"
 	"time"
 	"unicode"
 
@@ -20,12 +21,15 @@ import (
 	"github.com/akleizor/ccmorph/util/paths"
 )
 
-// ExternalDriverSpec is the versioned, user-installed process contract.
+// ExternalDriverSpec is the versioned, external process contract.
 type ExternalDriverSpec struct {
 	SchemaVersion           int      `json:"schema_version"`
 	Provider                string   `json:"provider"`
 	Name                    string   `json:"name"`
 	Binary                  string   `json:"binary"`
+	RequiresBinary          string   `json:"requires_binary"`
+	QuotaCommand            string   `json:"quota_command"`
+	VersionStamped          bool     `json:"version_stamped"`
 	StartArgs               []string `json:"start_args"`
 	KeyEnv                  string   `json:"key_env"`
 	HealthPath              string   `json:"health_path"`
@@ -38,18 +42,32 @@ type ExternalDriverSpec struct {
 	OwnsPlaceholderThinking bool     `json:"owns_placeholder_thinking"`
 }
 
-// AllBridgeDriversIn returns built-ins first, then valid manifests in filename order.
+// Search the installation before the selected state directory, never the ambient home.
+func driverDirs(stateDir string) []string {
+	dirs := []string{filepath.Join(paths.LibDir(), "..", "share", "drivers")}
+	if stateDir != "" {
+		dirs = append(dirs, filepath.Join(stateDir, "drivers"))
+	}
+	return dirs
+}
+
+// AllBridgeDriversIn returns built-ins, bundled manifests, then user manifests.
 func AllBridgeDriversIn(stateDir string) []BridgeDriver {
 	drivers := slices.Clone(bridgeDrivers)
-	dir := filepath.Join(stateDir, "drivers")
-	if stateDir == "" || paths.IsSymlink(dir) {
-		return drivers
-	}
-	files, _ := os.ReadDir(dir)
-	for _, file := range files {
-		if provider, ok := strings.CutSuffix(file.Name(), ".json"); ok {
-			if d, ok := externalDriver(stateDir, provider); ok {
+	seen := map[string]bool{}
+	for _, dir := range driverDirs(stateDir) {
+		if paths.IsSymlink(dir) {
+			continue
+		}
+		files, _ := os.ReadDir(dir)
+		for _, file := range files {
+			provider, ok := strings.CutSuffix(file.Name(), ".json")
+			if !ok || seen[provider] {
+				continue
+			}
+			if d, ok := readDriver(dir, provider); ok {
 				drivers = append(drivers, d)
+				seen[provider] = true
 			}
 		}
 	}
@@ -57,10 +75,18 @@ func AllBridgeDriversIn(stateDir string) []BridgeDriver {
 }
 
 func externalDriver(stateDir, provider string) (BridgeDriver, bool) {
-	if stateDir == "" || !profile.ValidName(provider) || provider == "agy" || provider == "cliproxyapi" {
+	for _, dir := range driverDirs(stateDir) {
+		if d, ok := readDriver(dir, provider); ok {
+			return d, true
+		}
+	}
+	return BridgeDriver{}, false
+}
+
+func readDriver(dir, provider string) (BridgeDriver, bool) {
+	if !profile.ValidName(provider) || provider == "cliproxyapi" {
 		return BridgeDriver{}, false
 	}
-	dir := filepath.Join(stateDir, "drivers")
 	path := filepath.Join(dir, provider+".json")
 	if paths.IsSymlink(dir) || paths.IsSymlink(path) || !paths.IsFile(path) {
 		return BridgeDriver{}, false
@@ -93,12 +119,18 @@ var (
 	placeholders = regexp.MustCompile(`\{\{(port|tmp|profile|auth_dir|bridge_state)\}\}`)
 )
 
+func executableName(name string) bool {
+	return name != "" && name != "." && name != ".." && filepath.Base(name) == name && !strings.ContainsRune(name, 0) && strings.IndexFunc(name, unicode.IsSpace) < 0
+}
+
 func (s ExternalDriverSpec) valid(provider string) bool {
 	if s.SchemaVersion != 1 || s.Provider != provider || strings.TrimSpace(s.Name) == "" || strings.IndexFunc(s.Name, unicode.IsControl) >= 0 {
 		return false
 	}
-	if s.Binary == "" || strings.IndexFunc(s.Binary, unicode.IsSpace) >= 0 || strings.ContainsRune(s.Binary, 0) ||
-		(filepath.Base(s.Binary) != s.Binary && !filepath.IsAbs(s.Binary)) {
+	if (s.RequiresBinary != "" && !executableName(s.RequiresBinary)) || (s.QuotaCommand != "" && !executableName(s.QuotaCommand)) {
+		return false
+	}
+	if !executableName(s.Binary) && (!filepath.IsAbs(s.Binary) || strings.IndexFunc(s.Binary, unicode.IsSpace) >= 0 || strings.ContainsRune(s.Binary, 0)) {
 		return false
 	}
 	if !keyName.MatchString(s.KeyEnv) || s.KeyEnv == "PATH" || s.KeyEnv == "HOME" ||
@@ -135,8 +167,24 @@ func (s *ExternalDriverSpec) driver() BridgeDriver {
 	d := BridgeDriver{
 		provider: s.Provider, Binary: s.Binary, CLIName: s.Name, DisplayName: s.Name, external: s, Start: startExternalBridge,
 		UsesAuthDir: s.UsesAuthDir, UsesDiscoveredCatalog: s.UsesDiscoveredCatalog, OwnsPlaceholderThinking: s.OwnsPlaceholderThinking,
+		QuotaCommand: s.QuotaCommand, CoreStamped: s.VersionStamped,
 		CheckTimeout:  time.Duration(s.CheckTimeoutSec) * time.Second,
 		missingBinary: func() string { return s.Binary + " not found — install " + s.Name },
+	}
+	if s.VersionStamped {
+		d.stale = func(argv []string, port, tmp, _, id string, hasID, held bool) bool {
+			if !hasID {
+				id, hasID = probeHealthPath(port, s.HealthPath)
+			}
+			if !hasID {
+				return false
+			}
+			bin, why := d.LookupBinary()
+			if why != "" {
+				return false
+			}
+			return staleIdentity(argv[len(argv)-len(s.StartArgs)-1], tmp, id, BinaryIdentity(bin), held)
+		}
 	}
 	d.VerifyLogin = func(ctx context.Context, bin string) bool {
 		if len(s.VerifyLoginArgs) == 0 {
@@ -146,6 +194,9 @@ func (s *ExternalDriverSpec) driver() BridgeDriver {
 		ctx, cancel := context.WithTimeout(ctx, time.Duration(s.CheckTimeoutSec)*time.Second)
 		defer cancel()
 		cmd := exec.CommandContext(ctx, bin, s.VerifyLoginArgs...)
+		// Give the driver a chance to reap helpers in separate process groups.
+		cmd.Cancel = func() error { return cmd.Process.Signal(syscall.SIGTERM) }
+		cmd.WaitDelay = 5 * time.Second
 		cmd.Env = ChildEnv(os.Environ(), nil, s.EnvPrefixes)
 		return cmd.Run() == nil
 	}
@@ -217,7 +268,17 @@ func startExternalBridge(d BridgeDriver, l bridgeLaunch) int {
 		args[i] = replace.Replace(arg)
 	}
 	cmd := exec.Command(bin, args...)
-	cmd.Env = append(ChildEnv(os.Environ(), nil, s.EnvPrefixes), s.KeyEnv+"="+l.key)
+	cmd.Env = ChildEnv(os.Environ(), nil, s.EnvPrefixes)
+	// A legacy system-prompt opt-in maps only into a declared driver namespace.
+	for _, prefix := range s.EnvPrefixes {
+		name := prefix + "SYSTEM_PROMPT"
+		if _, set := os.LookupEnv(name); !set {
+			if v, ok := os.LookupEnv("CCMORPH_" + name); ok {
+				cmd.Env = append(cmd.Env, name+"="+v)
+			}
+		}
+	}
+	cmd.Env = append(cmd.Env, s.KeyEnv+"="+l.key)
 	return serveBridge(l.profile, cmd, l.port, l.key, l.tmp, l.logPath, time.Duration(s.ReadyTimeoutSec)*time.Second,
 		func() bool { _, ok := probeHealthPath(port, s.HealthPath); return ok },
 		func(pid int) { bridgeStop(pid, l.tmp, auth) }, l.out, l.errw)

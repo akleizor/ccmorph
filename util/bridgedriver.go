@@ -54,32 +54,6 @@ const agyServe = "agy-serve"
 
 var bridgeDrivers = []BridgeDriver{
 	{
-		provider: "agy", Binary: "agy", CLIName: "Antigravity CLI", Start: startAgyBridge,
-		missingBinary: func() string { return "agy not found on PATH — install the Antigravity CLI" },
-		matchesArgv:   func(argv []string) bool { return len(argv) >= 2 && argv[1] == agyServe },
-		ownsArgv: func(argv []string, tmp string) bool {
-			for i := 0; i+1 < len(argv); i++ {
-				if argv[i] == "--tmp" && argv[i+1] == tmp {
-					return true
-				}
-			}
-			return false
-		},
-		namesDir: func(line, tmp string) bool {
-			if !hasDirArg(line, "--tmp", tmp) && !hasDirArg(line, "-tmp", tmp) {
-				return false
-			}
-			words := strings.Fields(line)
-			return len(words) >= 2 && isLauncherComm(filepath.Base(words[0])) && words[1] == agyServe
-		},
-		stale: staleCoreBridge, CoreStamped: true, OwnsPlaceholderThinking: true,
-		CheckTimeout: 5 * time.Minute, UsesDiscoveredCatalog: true, QuotaCommand: "agy",
-		VerifyLogin: func(ctx context.Context, bin string) bool {
-			models, err := AgyModels(ctx, bin)
-			return err == nil && len(models) > 0
-		},
-	},
-	{
 		Binary: "cliproxyapi", Start: startClipBridge,
 		missingBinary: func() string { return "cliproxyapi not found — install it: " + gatewayInstallStep() },
 		ownsArgv:      func(argv []string, tmp string) bool { return slices.Contains(argv, filepath.Join(tmp, "config.yaml")) },
@@ -126,16 +100,33 @@ func InstalledCLIProvidersIn(stateDir string) []string {
 		if d.VerifyLogin == nil {
 			continue
 		}
-		if _, err := exec.LookPath(d.Binary); err == nil {
+		if _, why := d.LookupBinary(); why == "" {
 			names = append(names, d.provider)
 		}
 	}
 	return names
 }
 
+// DisplayBinary is the command a user installs or runs to sign in.
+func (d BridgeDriver) DisplayBinary() string {
+	if d.external != nil && d.external.RequiresBinary != "" {
+		return d.external.RequiresBinary
+	}
+	return d.Binary
+}
+
 func (d BridgeDriver) LookupBinary() (path, refusal string) {
-	bin, err := exec.LookPath(d.Binary)
-	if err == nil {
+	if d.external != nil && d.external.RequiresBinary != "" {
+		if _, err := exec.LookPath(d.external.RequiresBinary); err != nil {
+			return "", d.external.RequiresBinary + " not found on PATH — install the " + d.CLIName
+		}
+	}
+	if d.external != nil && !filepath.IsAbs(d.Binary) {
+		if bin, err := exec.LookPath(filepath.Join(filepath.Dir(paths.LibDir()), "libexec", d.Binary)); err == nil {
+			return bin, ""
+		}
+	}
+	if bin, err := exec.LookPath(d.Binary); err == nil {
 		return bin, ""
 	}
 	return "", d.missingBinary()
@@ -163,6 +154,22 @@ func (d BridgeDriver) CheckPrereq(dir, name string) (path, refusal string) {
 // A live handle may predate a conf edit or rename. Identify the process
 // from its own argv; never use the current profile to authorize retirement.
 func driverForArgvIn(stateDir string, argv []string) BridgeDriver {
+	// A pre-extraction daemon can still have active holders after an upgrade.
+	if len(argv) >= 2 && argv[1] == agyServe && isLauncherComm(filepath.Base(argv[0])) {
+		d := BridgeDriverFor(strings.TrimSuffix(agyServe, "-serve"))
+		d.external = nil
+		d.CoreStamped = true
+		d.ownsArgv = func(argv []string, tmp string) bool {
+			for i := 2; i+1 < len(argv); i++ {
+				if argv[i] == "--tmp" && argv[i+1] == tmp {
+					return true
+				}
+			}
+			return false
+		}
+		d.stale = staleCoreBridge
+		return d
+	}
 	for _, d := range AllBridgeDriversIn(stateDir) {
 		if d.matchesArgv != nil && d.matchesArgv(argv) {
 			return d
@@ -175,7 +182,7 @@ func (d BridgeDriver) answers(port, key string) (answered bool, coreID string, h
 	// Health avoids slow listings; older daemons may only list.
 	if d.external != nil {
 		id, ok := probeHealthPath(port, d.external.HealthPath)
-		return ok, id, id != ""
+		return ok, id, ok
 	}
 	if d.CoreStamped {
 		if id, ok := probeAgyCore(port); ok {
@@ -214,14 +221,18 @@ func staleCoreBridge(argv []string, port, tmp, _, coreID string, hasCoreID, held
 			return false
 		}
 	}
+	return staleIdentity(argv[0], tmp, got, want, held)
+}
+
+func staleIdentity(executable, tmp, got, want string, held bool) bool {
 	if IsCoreIdentityOlder(got, want) {
 		return true
 	}
 	// If the live bridge's own binary path was removed from disk (e.g. Cellar
 	// cleanup after reinstall/downgrade) and its identity differs from ours,
 	// replace it even when semver/mtime did not strictly increase.
-	if got != want && filepath.IsAbs(argv[0]) {
-		_, err := os.Stat(argv[0])
+	if got != want && filepath.IsAbs(executable) {
+		_, err := os.Stat(executable)
 		return os.IsNotExist(err)
 	}
 	// An idle bridge whose managed scratch dir vanished cannot hold a new

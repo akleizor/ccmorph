@@ -382,7 +382,7 @@ def test_make_shim_publishes_the_core_only_after_signing_it(tmp_path):
     assert r.returncode == 0, r.stdout + r.stderr
     assert (checkout / 'signed').read_text() == 'ccmorph-core unpublished\n'
     assert (checkout / 'libexec/ccmorph-core').read_text() == 'core'
-    assert sorted(p.name for p in (checkout / 'libexec').iterdir()) == ['ccmorph-core']
+    assert sorted(p.name for p in (checkout / 'libexec').iterdir()) == ['ccmorph-core', 'ccmorph-driver-agy']
 
 
 def test_a_failed_make_shim_leaves_the_published_core_as_it_was(tmp_path):

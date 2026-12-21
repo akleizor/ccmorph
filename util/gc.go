@@ -261,6 +261,13 @@ func cmdlineNamesBridge(drivers []BridgeDriver, line, d string) bool {
 	if d == "" {
 		return false
 	}
+	// Protect the scratch space of a legacy core daemon across upgrades.
+	if hasDirArg(line, "--tmp", d) || hasDirArg(line, "-tmp", d) {
+		words := strings.Fields(line)
+		if len(words) >= 2 && isLauncherComm(filepath.Base(words[0])) && words[1] == agyServe {
+			return true
+		}
+	}
 	for _, driver := range drivers {
 		if driver.namesDir(line, d) {
 			return true

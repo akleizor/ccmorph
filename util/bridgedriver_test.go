@@ -15,7 +15,7 @@ func TestBridgeDriverCapabilities(t *testing.T) {
 		provider, binary   string
 		stamped, discovery bool
 	}{
-		{"agy", "agy", true, true},
+		{"agy", "ccmorph-driver-agy", true, true},
 		{"antigravity", "cliproxyapi", false, true},
 		{"other", "cliproxyapi", false, false},
 	} {
@@ -43,7 +43,7 @@ func TestBridgeDriverMissingScratch1550(t *testing.T) {
 	t.Cleanup(func() { probeAgyCore, selfCoreID = oldProbe, oldID })
 	selfCoreID = func() string { return "same" }
 	probeAgyCore = func(string) (string, bool) { return selfCoreID(), true }
-	d := BridgeDriverFor("agy")
+	d := driverForArgvIn("", []string{"ccmorph-core", agyServe})
 	if !d.stale([]string{"ccmorph-core", agyServe, "--tmp", tmp}, "", tmp, "", "", false, false) {
 		t.Fatal("an idle bridge with a vanished scratch directory must trigger replacement")
 	}

@@ -127,7 +127,7 @@ wait
 	}
 }
 
-func TestAgyChildEnvAndServeEnvFilterCredentialsAndClaudeState(t *testing.T) {
+func TestAgyChildEnvFilterCredentialsAndClaudeState(t *testing.T) {
 	parent := []string{
 		"PATH=/usr/bin:/bin",
 		"HOME=/tmp/home",
@@ -185,21 +185,6 @@ func TestAgyChildEnvAndServeEnvFilterCredentialsAndClaudeState(t *testing.T) {
 	) {
 		if _, exists := child[banned]; exists {
 			t.Errorf("AgyChildEnv leaked %s", banned)
-		}
-	}
-
-	serve := toMap(AgyServeEnv(parent, "fresh-bridge-key"))
-	if serve["CCMORPH_AGY_KEY"] != "fresh-bridge-key" {
-		t.Errorf("AgyServeEnv CCMORPH_AGY_KEY = %q, want fresh-bridge-key", serve["CCMORPH_AGY_KEY"])
-	}
-	for _, want := range []string{"CCMORPH_STATE_DIR", "CCMORPH_LIB_DIR", "CCMORPH_AGY_SYSTEM_PROMPT", "PATH", "HOME"} {
-		if serve[want] == "" {
-			t.Errorf("AgyServeEnv dropped %s", want)
-		}
-	}
-	for _, banned := range []string{"ANTHROPIC_API_KEY", "CLAUDE_CODE_OAUTH_TOKEN", "AWS_BEARER_TOKEN_BEDROCK", "CLAUDECODE", "CLAUDE_CODE_SIMPLE", "CCMORPH_OTHER", "AGENT_DISPATCH_JOB", "STRIPE_TOKEN"} {
-		if _, exists := serve[banned]; exists {
-			t.Errorf("AgyServeEnv leaked %s", banned)
 		}
 	}
 

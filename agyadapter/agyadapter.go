@@ -292,6 +292,7 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("/health", func(w http.ResponseWriter, _ *http.Request) {
 		if s.BinaryID != "" {
 			w.Header().Set(util.CoreIdentityHeader, s.BinaryID)
+			w.Header().Set(util.DriverIdentityHeader, s.BinaryID)
 		}
 		w.WriteHeader(http.StatusOK)
 	})
@@ -421,6 +422,7 @@ func (s *Server) models(w http.ResponseWriter, r *http.Request) {
 	}
 	if s.BinaryID != "" {
 		w.Header().Set(util.CoreIdentityHeader, s.BinaryID)
+		w.Header().Set(util.DriverIdentityHeader, s.BinaryID)
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"data": rows, "has_more": false})
 }
@@ -468,6 +470,7 @@ func (s *Server) modelByID(w http.ResponseWriter, r *http.Request) {
 	}
 	if s.BinaryID != "" {
 		w.Header().Set(util.CoreIdentityHeader, s.BinaryID)
+		w.Header().Set(util.DriverIdentityHeader, s.BinaryID)
 	}
 	writeJSON(w, http.StatusOK, matched)
 }

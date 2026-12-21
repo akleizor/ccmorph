@@ -915,7 +915,7 @@ func (l *launcher) addProvider(name, provider string) int {
 		l.rollback(name)
 		return 1
 	}
-	fmt.Println(l.accent + "Added" + l.reset + " " + name + " (" + providerLabel(l.dir, provider) + " · via " + util.BridgeDriverForIn(l.dir, provider).Binary + ")")
+	fmt.Println(l.accent + "Added" + l.reset + " " + name + " (" + providerLabel(l.dir, provider) + " · via " + util.BridgeDriverForIn(l.dir, provider).DisplayBinary() + ")")
 	fmt.Println(l.dim + "Set a default model:  ccmorph set " + name + " model <model-id>" + l.reset)
 	fmt.Println(l.dim + "Configure defaults: ccmorph config " + name + l.reset)
 	return 0
@@ -1026,7 +1026,7 @@ func providerDetail(dir, p string) string {
 	case signInDevice:
 		return "May open a browser: device code via cliproxyapi: " + product
 	case signInCLI:
-		return "CLI sign-in via " + util.BridgeDriverForIn(dir, p).Binary + ": " + product
+		return "CLI sign-in via " + util.BridgeDriverForIn(dir, p).DisplayBinary() + ": " + product
 	}
 	return "Browser/device, may open a browser, cliproxyapi: " + providerLabel(dir, p)
 }
@@ -1041,7 +1041,7 @@ func providerSignInHelpGroups(dir string, providers []string) []string {
 	for _, p := range providers {
 		mode, _ := providerSignInModeIn(dir, p)
 		if mode == signInCLI {
-			out = append(out, "CLI sign-in through "+util.BridgeDriverForIn(dir, p).Binary+": "+providerLabel(dir, p)+".")
+			out = append(out, "CLI sign-in through "+util.BridgeDriverForIn(dir, p).DisplayBinary()+": "+providerLabel(dir, p)+".")
 			continue
 		}
 		groups[mode] = append(groups[mode], providerLabel(dir, p))
@@ -1071,7 +1071,7 @@ func providerSignInNotice(dir, provider string) string {
 	case signInDevice:
 		return "Starting device sign-in to " + product + " (may open a browser)"
 	case signInCLI:
-		return "Checking " + product + " (" + util.BridgeDriverForIn(dir, provider).Binary + ") sign-in"
+		return "Checking " + product + " (" + util.BridgeDriverForIn(dir, provider).DisplayBinary() + ") sign-in"
 	}
 	return "Starting sign-in to " + providerLabel(dir, provider) + " (may open a browser)"
 }
@@ -1110,7 +1110,7 @@ func (l *launcher) providerLogin(name, provider string) bool {
 		ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 		defer cancel()
 		if !driver.VerifyLogin(ctx, bin) {
-			l.err(driver.Binary + " is not signed in — run '" + driver.Binary + "' to sign in with the " + driver.CLIName + ", then retry")
+			l.err(driver.DisplayBinary() + " is not signed in — run '" + driver.DisplayBinary() + "' to sign in with the " + driver.CLIName + ", then retry")
 			return false
 		}
 		return true
@@ -1232,7 +1232,7 @@ func (l *launcher) login(args []string) int {
 		return 1
 	}
 	if driver := util.BridgeDriverForIn(l.dir, f["provider"]); driver.VerifyLogin != nil {
-		fmt.Println(driver.CLIName + " (" + driver.Binary + ") is signed in (to switch accounts, run: " + driver.Binary + ")")
+		fmt.Println(driver.CLIName + " (" + driver.DisplayBinary() + ") is signed in (to switch accounts, run: " + driver.DisplayBinary() + ")")
 	}
 	return 0
 }

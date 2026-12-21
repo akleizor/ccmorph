@@ -295,6 +295,7 @@ SRC=$REPLY
 EXECUTABLES="install.sh
 share/usage-export"
 DATA_FILES="share/model-catalogue.json
+share/drivers/agy.json
 share/benchmarks.json
 share/window-sources.json
 share/provider-presets.tsv
@@ -1377,6 +1378,7 @@ _replace() {
 # If running from inside the target dir, files are already home; otherwise copy.
 if [ "$SRC" != "$CONFIG_REAL" ]; then
   mkdir -p "$CONFIG_DIR/bin" "$CONFIG_DIR/lib" "$CONFIG_DIR/libexec" \
+    "$CONFIG_DIR/share/drivers" \
     "$CONFIG_DIR/share/claude-plugin/.claude-plugin" \
     "$CONFIG_DIR/share/claude-plugin/commands" \
     "$CONFIG_DIR/share/claude-plugin/hooks" \
@@ -1420,6 +1422,16 @@ if [ "$SRC" != "$CONFIG_REAL" ]; then
   _replace "$SRC/share/profile.conf.example" "$CONFIG_DIR/profile.conf.example"
 fi
 for _f in $EXECUTABLES; do chmod +x "$CONFIG_DIR/$_f"; done
+# Older source fixtures may have only the core. Prefer the platform build.
+for _f in "$SRC/libexec/ccmorph-driver-agy-$_shim_os-$_shim_arch" "$SRC/libexec/ccmorph-driver-agy"; do
+  [ -f "$_f" ] && [ -x "$_f" ] || continue
+  _p_A "$_f"
+  if [ "$REPLY" != "$CONFIG_REAL/libexec/ccmorph-driver-agy" ]; then
+    _replace "$_f" "$CONFIG_DIR/libexec/ccmorph-driver-agy"
+  fi
+  chmod +x "$CONFIG_DIR/libexec/ccmorph-driver-agy"
+  break
+done
 # Place the core resolved above, once its directory exists.
 # A rename, never a copy in place: writing over a running-signed Mach-O keeps the
 # kernel's stale code-signature cache for the old bytes, and macOS then kills the

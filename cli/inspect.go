@@ -55,7 +55,7 @@ func (l *launcher) inspect(args []string) int {
 		grid(10, "endpoint", strings.TrimPrefix(shownEndpoint(base), "https://"))
 	}
 	if typ == "provider" {
-		grid(10, "bridge", util.BridgeDriverForIn(l.dir, f["provider"]).Binary)
+		grid(10, "bridge", util.BridgeDriverForIn(l.dir, f["provider"]).DisplayBinary())
 	}
 
 	// The conf's own model= line, already read above, is the row's value. The

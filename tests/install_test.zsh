@@ -9,7 +9,7 @@ REPO="${0:A:h:h}"
 # ccmorph-core is compiled, so a checkout has none until
 # `make shim` builds them; the installer copies those binaries and refuses to run
 # without them. Before the shard fan-out below, so it runs once, not per shard.
-[[ -x "$REPO/libexec/ccmorph-core" ]] || make -C "$REPO" shim >/dev/null 2>&1
+[[ -x "$REPO/libexec/ccmorph-core" && -x "$REPO/libexec/ccmorph-driver-agy" ]] || make -C "$REPO" shim >/dev/null 2>&1
 [[ -x "$REPO/libexec/ccmorph-core" ]] || { print -r -- "FAIL: no libexec/ccmorph-core and 'make shim' did not build it (needs Go)"; exit 1 }
 
 # --- shards -------------------------------------------------------------------
@@ -212,8 +212,8 @@ run_installer "$d"; rc=$?
 # The plugin subtree is pinned one level deeper than the rest of share/:
 # its hooks file is what carries a session's end to the launcher (#285), so
 # an installer that drops it must fail here, not in a user's terminal.
-want=(bin/ccmorph libexec/ccmorph-core share/model-catalogue.json share/benchmarks.json share/window-sources.json share/provider-presets.tsv share/usage-export share/claude-plugin/.claude-plugin/plugin.json share/claude-plugin/commands/hop.md share/claude-plugin/commands/profile.md share/claude-plugin/hooks/hooks.json share/claude-plugin-router/.claude-plugin/plugin.json share/claude-plugin-router/hooks/hooks.json share/claude-plugin-router/skills/router/SKILL.md local.sh.example profile.conf.example install.sh profiles)
-got=(${(f)"$(cd "$d/home/.config/ccmorph" && print -l *(N) {bin,lib,libexec,share}/*(N-.) share/claude-plugin/*/*(ND.) share/claude-plugin-router/*(ND.) share/claude-plugin-router/*/*(ND.) share/claude-plugin-router/skills/*/*(ND.) | grep -vxE 'bin|lib|libexec|share')"})
+want=(bin/ccmorph libexec/ccmorph-core libexec/ccmorph-driver-agy share/drivers/agy.json share/model-catalogue.json share/benchmarks.json share/window-sources.json share/provider-presets.tsv share/usage-export share/claude-plugin/.claude-plugin/plugin.json share/claude-plugin/commands/hop.md share/claude-plugin/commands/profile.md share/claude-plugin/hooks/hooks.json share/claude-plugin-router/.claude-plugin/plugin.json share/claude-plugin-router/hooks/hooks.json share/claude-plugin-router/skills/router/SKILL.md local.sh.example profile.conf.example install.sh profiles)
+got=(${(f)"$(cd "$d/home/.config/ccmorph" && print -l *(N) {bin,lib,libexec,share}/*(N-.) share/drivers/*(N.) share/claude-plugin/*/*(ND.) share/claude-plugin-router/*(ND.) share/claude-plugin-router/*/*(ND.) share/claude-plugin-router/skills/*/*(ND.) | grep -vxE 'bin|lib|libexec|share')"})
 extra=(${got:|want}); missing=(${want:|got})
 (( ${#extra} == 0 && ${#missing} == 0 )) \
   && ok "install places exactly its own manifest" \
@@ -221,6 +221,8 @@ extra=(${got:|want}); missing=(${want:|got})
 # The placed binary runs: it must start, not just exist.
 "$d/home/.config/ccmorph/libexec/ccmorph-core" adapter --help >/dev/null 2>&1 \
   && ok "the installed ccmorph-core starts" || fail "the installed ccmorph-core does not start"
+[[ "ccmorph $("$d/home/.config/ccmorph/libexec/ccmorph-driver-agy" --version)" == "$("$d/home/.config/ccmorph/libexec/ccmorph-core" --version)" ]] \
+  && ok "bundled driver matches the installed core version" || fail "driver and core versions differ"
 bin_got=("$d/home/.local/bin/"*(N:t))
 [[ "${(j:,:)bin_got}" == "ccmorph" ]] \
   && ok "bin dir holds exactly the ccmorph command" || fail "bin dir: ${bin_got[*]}"
@@ -310,7 +312,7 @@ opt_cycle() {  # $1 = case dir: the three runs, in order
   opt_stage "$1" update
   opt_stage "$1" uninstall --uninstall
 }
-opt_layout=(bin lib libexec share/claude-plugin/.claude-plugin share/claude-plugin/commands
+opt_layout=(bin lib libexec share/drivers share/claude-plugin/.claude-plugin share/claude-plugin/commands
   share/claude-plugin/hooks share/claude-plugin-router/.claude-plugin share/claude-plugin-router/hooks
   share/claude-plugin-router/skills/router share/zsh/site-functions)
 # The reference must be whole itself, or two equally broken runs would agree.
