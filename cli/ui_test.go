@@ -1073,6 +1073,91 @@ func TestAnEscWindowStillEndsAfterIdleReads(t *testing.T) {
 	}
 }
 
+// A terminal whose other end closed and a stream that was never a terminal
+// are different answers: a closed pty is gone on every platform (Darwin's
+// TIOCGETA still succeeds on it, so poll must see the hangup), while
+// /dev/null, a pipe and a regular file answer their ioctl with a refusal
+// that says only that they are no terminal at all.
+func TestTTYGoneClosedPTYAndDevNull(t *testing.T) {
+	master, slave, err := openTestPTY()
+	if err != nil {
+		if os.IsPermission(err) {
+			t.Skipf("pty not permitted here: %v", err)
+		}
+		t.Fatalf("open pty: %v", err)
+	}
+	defer slave.Close()
+	if ttyGone(slave) {
+		t.Fatalf("ttyGone(open pty slave) = true, want false")
+	}
+	if err := master.Close(); err != nil {
+		t.Fatalf("close pty master: %v", err)
+	}
+	if !ttyGone(slave) {
+		t.Fatalf("ttyGone(pty slave after its master closed) = false, want true")
+	}
+
+	// The hangup seen from the other end: a master whose slave closed still
+	// answers its termios ioctl, so only poll can see it.
+	otherMaster, otherSlave, err := openTestPTY()
+	if err != nil {
+		t.Fatalf("open second pty: %v", err)
+	}
+	defer otherMaster.Close()
+	if err := otherSlave.Close(); err != nil {
+		t.Fatalf("close second pty slave: %v", err)
+	}
+	if !ttyGone(otherMaster) {
+		t.Fatalf("ttyGone(pty master after its slave closed) = false, want true")
+	}
+
+	devNull, err := os.Open(os.DevNull)
+	if err != nil {
+		t.Fatalf("open %s: %v", os.DevNull, err)
+	}
+	defer devNull.Close()
+	if ttyGone(devNull) {
+		t.Fatalf("ttyGone(%s) = true, want false", os.DevNull)
+	}
+
+	r, w, err := os.Pipe()
+	if err != nil {
+		t.Fatalf("pipe: %v", err)
+	}
+	defer r.Close()
+	if ttyGone(r) {
+		t.Fatalf("ttyGone(pipe with its writer open) = true, want false")
+	}
+	w.Close()
+	if ttyGone(r) {
+		t.Fatalf("ttyGone(pipe with its writer closed) = true, want false")
+	}
+
+	regular, err := os.OpenFile(filepath.Join(t.TempDir(), "input"), os.O_CREATE|os.O_RDWR, 0o600)
+	if err != nil {
+		t.Fatalf("open regular file: %v", err)
+	}
+	defer regular.Close()
+	if ttyGone(regular) {
+		t.Fatalf("ttyGone(regular file) = true, want false")
+	}
+
+	// A character device that is no terminal answers the termios ioctl with
+	// another error: only EIO is a terminal that hung up.
+	urandom, err := os.Open("/dev/urandom")
+	if err != nil {
+		t.Fatalf("open /dev/urandom: %v", err)
+	}
+	defer urandom.Close()
+	if ttyGone(urandom) {
+		t.Fatalf("ttyGone(/dev/urandom) = true, want false")
+	}
+
+	if ttyGone(strings.NewReader("")) {
+		t.Fatalf("ttyGone(non-file reader) = true, want false")
+	}
+}
+
 // No list of ids makes two rows read alike, however the ids share their
 // parts and however narrow the column (#385). A search for a cut that gave
 // up after a budget cut four ids alike; every cut now parts the ids by

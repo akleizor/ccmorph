@@ -839,11 +839,13 @@ func inputEndedStatus(rc int) bool {
 
 // ttyGone reports a terminal whose other end has closed. A pty in that state
 // answers a read with the same zero length an idle raw read does — Go reports
-// either as io.EOF — so the read result cannot say which happened; the
-// terminal's own termios can, because a closed one answers no ioctl (EIO) and
-// an idle one still does (#1030, #1042). A stream that is no terminal at all
-// answers ENOTTY, which says nothing about a terminal closing: tests hand the
-// key reader their own stream, and a pipe feeding fzf is not the closed pty.
+// either as io.EOF — so the read result cannot say which happened. A terminal
+// that hung up does: its termios call fails with EIO (Linux), or still
+// succeeds and poll reports POLLHUP or POLLERR on it (Darwin), while an open
+// one answers both. A stream that is no terminal at all fails its termios
+// call with ENOTTY, ENODEV or another error that says nothing about a
+// terminal closing: tests hand the key reader their own stream, and a pipe
+// feeding fzf is not the closed pty (#1030, #1042, #1612).
 func ttyGone(r io.Reader) bool {
 	f, ok := r.(*os.File)
 	if !ok {
@@ -852,16 +854,13 @@ func ttyGone(r io.Reader) bool {
 	fd := int(f.Fd())
 	for {
 		_, err := ioctlTermios(fd)
-		switch {
-		case err == nil:
-			return false
-		case errors.Is(err, syscall.EINTR):
-			continue
-		case errors.Is(err, syscall.ENOTTY):
-			return false
-		default:
-			return true
+		if err == nil {
+			return pollHangup(fd)
 		}
+		if errors.Is(err, syscall.EINTR) {
+			continue
+		}
+		return errors.Is(err, syscall.EIO)
 	}
 }
 

@@ -33,3 +33,20 @@ func winsize(fd int) (int, int) {
 	}
 	return int(ws.Row), int(ws.Col)
 }
+
+// pollHangup reports whether fd, a terminal, has no other end left: poll's
+// POLLHUP or POLLERR with no wait. Darwin's TIOCGETA still succeeds on a pty
+// whose master has closed, so termios alone cannot see the hangup.
+func pollHangup(fd int) bool {
+	pfd := pollFd{fd: int32(fd), events: pollIn}
+	for {
+		n, _, e := syscall.Syscall(syscall.SYS_POLL, uintptr(unsafe.Pointer(&pfd)), 1, 0)
+		if e == syscall.EINTR {
+			continue
+		}
+		if e != 0 {
+			return false
+		}
+		return n > 0 && pfd.revents&(pollHup|pollErr) != 0
+	}
+}
