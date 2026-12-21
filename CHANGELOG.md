@@ -7,6 +7,12 @@
 
 ## Unreleased
 
+## v0.6.51 — 2026-12-21
+
+### Added
+
+- `router`: support `--output-format json` (with optional `--json-schema`) and a single caller-supplied `--session-id`, `--resume`, or `-r` alongside `--resume-on-transient` on `ccmorph router dispatch` (#1646).
+
 ## v0.6.50 — 2026-12-21
 
 ### Added
