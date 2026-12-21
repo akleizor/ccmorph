@@ -1073,6 +1073,163 @@ func TestAnEscWindowStillEndsAfterIdleReads(t *testing.T) {
 	}
 }
 
+// A terminal whose other end closed and a stream that was never a terminal
+// are different answers: a closed pty is gone on every platform (Darwin's
+// TIOCGETA still succeeds on it, so poll must see the hangup; Linux and
+// FreeBSD answer the termios call with EIO and ENXIO), while a pipe and a
+// regular file answer their ioctl with ENOTTY, meaning no terminal at all.
+// /dev/null keeps the existing per-OS answer: Darwin's ENODEV counts as gone
+// as it always has, while Linux's ENOTTY does not.
+func TestTTYGoneClosedPTYAndDevNull(t *testing.T) {
+	master, slave, err := openTestPTY()
+	if err != nil {
+		if os.IsPermission(err) {
+			t.Skipf("pty not permitted here: %v", err)
+		}
+		t.Fatalf("open pty: %v", err)
+	}
+	defer slave.Close()
+	if ttyGone(slave) {
+		t.Fatalf("ttyGone(open pty slave) = true, want false")
+	}
+	if err := master.Close(); err != nil {
+		t.Fatalf("close pty master: %v", err)
+	}
+	if !ttyGone(slave) {
+		t.Fatalf("ttyGone(pty slave after its master closed) = false, want true")
+	}
+
+	// The hangup seen from the other end: a master whose slave closed still
+	// answers its termios ioctl, so only poll can see it.
+	otherMaster, otherSlave, err := openTestPTY()
+	if err != nil {
+		t.Fatalf("open second pty: %v", err)
+	}
+	defer otherMaster.Close()
+	if err := otherSlave.Close(); err != nil {
+		t.Fatalf("close second pty slave: %v", err)
+	}
+	if !ttyGone(otherMaster) {
+		t.Fatalf("ttyGone(pty master after its slave closed) = false, want true")
+	}
+
+	devNull, err := os.Open(os.DevNull)
+	if err != nil {
+		t.Fatalf("open %s: %v", os.DevNull, err)
+	}
+	defer devNull.Close()
+	_, nullErr := ioctlTermios(int(devNull.Fd()))
+	switch nullErr {
+	case syscall.ENODEV:
+		// Darwin answers /dev/null with ENODEV: the old probe counted that
+		// as gone and the fix keeps it so.
+		if !ttyGone(devNull) {
+			t.Fatalf("ttyGone(%s) with ENODEV = false, want true", os.DevNull)
+		}
+	case syscall.ENOTTY:
+		if ttyGone(devNull) {
+			t.Fatalf("ttyGone(%s) with ENOTTY = true, want false", os.DevNull)
+		}
+	default:
+		t.Fatalf("ioctlTermios(%s) = %v, want ENODEV (Darwin) or ENOTTY", os.DevNull, nullErr)
+	}
+
+	r, w, err := os.Pipe()
+	if err != nil {
+		t.Fatalf("pipe: %v", err)
+	}
+	defer r.Close()
+	if ttyGone(r) {
+		t.Fatalf("ttyGone(pipe with its writer open) = true, want false")
+	}
+	w.Close()
+	if ttyGone(r) {
+		t.Fatalf("ttyGone(pipe with its writer closed) = true, want false")
+	}
+
+	regular, err := os.OpenFile(filepath.Join(t.TempDir(), "input"), os.O_CREATE|os.O_RDWR, 0o600)
+	if err != nil {
+		t.Fatalf("open regular file: %v", err)
+	}
+	defer regular.Close()
+	if ttyGone(regular) {
+		t.Fatalf("ttyGone(regular file) = true, want false")
+	}
+
+	// A character device that is no terminal answers the termios ioctl with
+	// an error that is not a terminal hangup.
+	urandom, err := os.Open("/dev/urandom")
+	if err != nil {
+		t.Fatalf("open /dev/urandom: %v", err)
+	}
+	defer urandom.Close()
+	if ttyGone(urandom) {
+		t.Fatalf("ttyGone(/dev/urandom) = true, want false")
+	}
+
+	if ttyGone(strings.NewReader("")) {
+		t.Fatalf("ttyGone(non-file reader) = true, want false")
+	}
+}
+
+// Each platform answers the termios call on a hung-up terminal its own way,
+// and the verdict must follow the answer, not the host the test runs on. The
+// answers are handed to a real descriptor here so Linux CI exercises the
+// branches only Darwin and FreeBSD reach: Darwin's TIOCGETA succeeds on a pty
+// whose master closed, so only poll's hangup says it is gone; FreeBSD answers
+// ENXIO there; /dev/null answers ENODEV on Darwin, which counts as gone as it
+// always has; ENOTTY is no terminal at all, whatever poll would say of the
+// stream.
+func TestTTYGoneAnswersByPlatformTermiosResult(t *testing.T) {
+	answer := func(err error) func(int) (syscall.Termios, error) {
+		return func(int) (syscall.Termios, error) { return syscall.Termios{}, err }
+	}
+
+	master, slave, err := openTestPTY()
+	if err != nil {
+		if os.IsPermission(err) {
+			t.Skipf("pty not permitted here: %v", err)
+		}
+		t.Fatalf("open pty: %v", err)
+	}
+	defer slave.Close()
+	defer master.Close()
+	if ttyGoneWith(slave, answer(nil)) {
+		t.Fatalf("Darwin answer (termios ok) on an open pty slave = gone, want open")
+	}
+	if err := master.Close(); err != nil {
+		t.Fatalf("close pty master: %v", err)
+	}
+	if !ttyGoneWith(slave, answer(nil)) {
+		t.Fatalf("Darwin answer (termios ok) on a pty slave whose master closed = open, want gone by poll hangup")
+	}
+	if !ttyGoneWith(slave, answer(syscall.ENXIO)) {
+		t.Fatalf("FreeBSD answer (ENXIO) on a pty slave whose master closed = open, want gone")
+	}
+	if !ttyGoneWith(slave, answer(syscall.EIO)) {
+		t.Fatalf("Linux answer (EIO) on a pty slave whose master closed = open, want gone")
+	}
+	if ttyGoneWith(slave, answer(syscall.ENOTTY)) {
+		t.Fatalf("ENOTTY on a pty slave = gone, want open: no terminal says nothing of a hangup")
+	}
+
+	r, w, err := os.Pipe()
+	if err != nil {
+		t.Fatalf("pipe: %v", err)
+	}
+	defer r.Close()
+	if !ttyGoneWith(r, answer(syscall.ENODEV)) {
+		t.Fatalf("/dev/null's Darwin answer (ENODEV) = open, want gone")
+	}
+	w.Close()
+	if ttyGoneWith(r, answer(syscall.ENOTTY)) {
+		t.Fatalf("ENOTTY on a stream poll reports hung up = gone, want open")
+	}
+	if ttyGoneWith(r, answer(syscall.EPERM)) {
+		t.Fatalf("an unrelated refusal (EPERM) = gone, want open")
+	}
+}
+
 // No list of ids makes two rows read alike, however the ids share their
 // parts and however narrow the column (#385). A search for a cut that gave
 // up after a budget cut four ids alike; every cut now parts the ids by

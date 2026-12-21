@@ -839,28 +839,39 @@ func inputEndedStatus(rc int) bool {
 
 // ttyGone reports a terminal whose other end has closed. A pty in that state
 // answers a read with the same zero length an idle raw read does — Go reports
-// either as io.EOF — so the read result cannot say which happened; the
-// terminal's own termios can, because a closed one answers no ioctl (EIO) and
-// an idle one still does (#1030, #1042). A stream that is no terminal at all
-// answers ENOTTY, which says nothing about a terminal closing: tests hand the
-// key reader their own stream, and a pipe feeding fzf is not the closed pty.
-func ttyGone(r io.Reader) bool {
+// either as io.EOF — so the read result cannot say which happened. A terminal
+// that hung up either answers its termios call with the platform's hangup
+// error — EIO on Linux, ENXIO on FreeBSD, ENODEV on Darwin's /dev/null, which
+// the old probe counted as gone — or still answers it and poll reports
+// POLLHUP or POLLERR on it (Darwin), while an open one answers neither.
+// ENOTTY alone says the stream is no terminal at all: tests hand the key
+// reader their own stream, and a pipe feeding fzf is not the closed pty; any
+// other refusal says nothing about a terminal closing (#1030, #1042, #1612).
+func ttyGone(r io.Reader) bool { return ttyGoneWith(r, ioctlTermios) }
+
+// ttyGoneWith is ttyGone with the termios call handed in, so a test on any
+// host can give a real descriptor the answer another platform's kernel gives
+// (Darwin's success on a hung-up pty, FreeBSD's ENXIO) and see the verdict
+// that answer earns.
+func ttyGoneWith(r io.Reader, termios func(fd int) (syscall.Termios, error)) bool {
 	f, ok := r.(*os.File)
 	if !ok {
 		return false
 	}
 	fd := int(f.Fd())
 	for {
-		_, err := ioctlTermios(fd)
+		_, err := termios(fd)
 		switch {
 		case err == nil:
-			return false
+			return pollHangup(fd)
 		case errors.Is(err, syscall.EINTR):
 			continue
-		case errors.Is(err, syscall.ENOTTY):
-			return false
-		default:
+		case errors.Is(err, syscall.EIO),
+			errors.Is(err, syscall.ENXIO),
+			errors.Is(err, syscall.ENODEV):
 			return true
+		default:
+			return false
 		}
 	}
 }
