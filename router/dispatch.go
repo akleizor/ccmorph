@@ -1,0 +1,150 @@
+package router
+
+import (
+	"context"
+	"fmt"
+	"math"
+	"os"
+	"regexp"
+	"slices"
+	"strconv"
+	"strings"
+	"time"
+
+	"github.com/akleizor/ccmorph/quota"
+	"github.com/akleizor/ccmorph/util"
+)
+
+const (
+	ExitBudgetExceeded = 20 // Local task spend reached the launch cap.
+	ExitRefusal        = 21 // Explicit model or policy refusal, never retried.
+	ExitTransient      = 22 // Transient failure, exhausted or unsafe to resume.
+)
+
+type launchPolicy struct {
+	task              string
+	budget, remaining float64
+	explicit          bool
+	retries           int
+}
+
+func dispatchPolicy(r Request) (launchPolicy, error) {
+	p := launchPolicy{task: strings.TrimSpace(os.Getenv("CCMORPH_TASK")), explicit: r.BudgetUSD != ""}
+	if p.task == "" && util.ValidTaskTag(r.ID) {
+		p.task = r.ID
+	}
+	raw := r.BudgetUSD
+	if !p.explicit {
+		raw = strings.TrimSpace(os.Getenv("CCMORPH_BUDGET_USD"))
+	}
+	if raw != "" {
+		usd, err := strconv.ParseFloat(raw, 64)
+		if err != nil || usd < 0 || math.IsNaN(usd) || math.IsInf(usd, 0) {
+			return p, fmt.Errorf("--budget / CCMORPH_BUDGET_USD requires a finite non-negative USD amount")
+		}
+		if usd > 0 && !util.ValidTaskTag(p.task) {
+			return p, fmt.Errorf("a positive budget requires a valid CCMORPH_TASK or --id")
+		}
+		p.budget = usd
+	}
+	if r.ResumeOnTransient {
+		for _, arg := range r.ClaudeArgs {
+			flag, _, _ := strings.Cut(arg, "=")
+			if slices.Contains([]string{"--resume", "-r", "--continue", "-c", "--session-id", "--fork-session", "--no-session-persistence", "--output-format"}, flag) {
+				return p, fmt.Errorf("--resume-on-transient conflicts with %s", flag)
+			}
+		}
+	}
+	return p, nil
+}
+
+func (p *launchPolicy) check() *Outcome {
+	if p.budget == 0 {
+		return nil
+	}
+	spent, err := quota.TaskSpendUSD(p.task)
+	if err != nil {
+		return &Outcome{Status: 1, Err: "task_spend_unavailable: " + err.Error()}
+	}
+	if spent >= p.budget {
+		return &Outcome{Status: ExitBudgetExceeded, Err: fmt.Sprintf("budget_exceeded task=%s spend_usd=%g budget_usd=%g", p.task, spent, p.budget)}
+	}
+	p.remaining = p.budget - spent
+	return nil
+}
+
+// Inspect protocol errors only, never retry because a successful answer discusses an outage.
+var transientError = regexp.MustCompile(`(?i)\b(?:408|429|5[0-9]{2}|rate_limit_error|rate limit exceeded|overloaded_error|network error|fetch failed|timed? out|timeout|ECONNRESET|ECONNREFUSED|ETIMEDOUT|EAI_AGAIN|unexpected EOF|connection reset by peer|connection refused|i/o timeout|deadline exceeded|request timed out|connection error)\b`)
+var refusalError = regexp.MustCompile(`(?i)\b(?:policy_violation|content_policy_violation|content_filter|model_refusal|policy_refusal)\b`)
+
+func workerFailure(c Config, w workerRun, resume bool) string {
+	if w.status == 124 || w.status == 137 {
+		return "timeout"
+	}
+	if w.status == ExitBudgetExceeded {
+		return "budget_exceeded"
+	}
+	if w.status == ExitRefusal || w.apiError == "refusal" || w.stopReason == "refusal" || w.stopReason == "content_filter" {
+		return "refusal"
+	}
+	text := w.answer + "\n" + w.errText
+	failed := w.status != 0 || w.isError || w.apiError != ""
+	if failed || cliErrorPrefix.MatchString(text) {
+		if refusalError.MatchString(text) || refusalError.MatchString(w.apiError) {
+			return "refusal"
+		}
+		if resume && (transientError.MatchString(text) || transientError.MatchString(w.apiError) ||
+			slices.Contains([]string{"rate_limit", "server_error", "overloaded"}, w.apiError)) {
+			return "transient"
+		}
+	}
+	return classifyFailure(c, text, failed, "")
+}
+
+var retryAfter = time.After
+
+// A transient retry is another turn on this route, not an account failover.
+// Once a tool ran, only a continuation can safely replace the failed turn.
+func (p *launchPolicy) run(ctx context.Context, c Config, r Request, pick *Option, cwd, job string, deadline time.Time) (workerRun, string) {
+	args, prompt := r.ClaudeArgs, r.Prompt
+	acted, resuming := false, false
+	for {
+		if ctx.Err() != nil {
+			return workerRun{status: 124}, "timeout"
+		}
+		w := p.runWorker(ctx, pick, prompt, cwd, job, deadline, args, r.Progress)
+		acted = acted || w.toolRan
+		w.toolRan = acted
+		if ctx.Err() != nil {
+			return w, "timeout"
+		}
+		kind := workerFailure(c, w, r.ResumeOnTransient)
+		switch kind {
+		case "refusal":
+			w.status = ExitRefusal
+		case "transient":
+			w.status = ExitTransient
+			if p.retries >= r.MaxRetries {
+				return w, kind
+			}
+			if util.ValidTaskTag(w.session) && !strings.HasPrefix(w.session, "-") {
+				args = append(slices.Clone(r.ClaudeArgs), "--resume", w.session)
+				prompt = "Continue from the interrupted turn without repeating completed work."
+				resuming = true
+			} else if acted && !resuming {
+				return w, kind
+			}
+			select {
+			case <-ctx.Done():
+				return w, "timeout"
+			case <-retryAfter(time.Second << min(p.retries, 5)):
+				p.retries++
+			}
+			if stop := p.check(); stop != nil {
+				return workerRun{status: stop.Status, errText: stop.Err}, "admission"
+			}
+			continue
+		}
+		return w, kind
+	}
+}

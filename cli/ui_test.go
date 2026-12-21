@@ -639,6 +639,17 @@ func TestSearchCancelPrintsTheOneCancelledLineIssue280(t *testing.T) {
 	oldProbe := pickerHasTerminal
 	pickerHasTerminal = func() bool { return true }
 	t.Cleanup(func() { pickerHasTerminal = oldProbe })
+	// Give the hangup probe a known non-terminal. The test runner's stdin
+	// may be a device that rejects termios with an error other than ENOTTY.
+	input, writer, err := os.Pipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer input.Close()
+	defer writer.Close()
+	oldInput := os.Stdin
+	os.Stdin = input
+	t.Cleanup(func() { os.Stdin = oldInput })
 	dir := t.TempDir()
 	fzf := "#!/bin/sh\nexit 130\n"
 	if err := os.WriteFile(filepath.Join(dir, "fzf"), []byte(fzf), 0o755); err != nil {

@@ -1615,6 +1615,24 @@ test_the_skipped_conf_stems_stay_safe_gh_915() {
   return $rc
 }
 
+test_quota_task_spend() {
+  local test_home=$(mktemp -d) rc=0
+  setup_home "$test_home"
+  source "$CCMORPH_SOURCE"
+  export XDG_STATE_HOME="$test_home/state"
+  local store="$XDG_STATE_HOME/ccmorph/usage"
+  [[ $(ccmorph quota spend --task build) == 0 ]] || rc=1
+  mkdir -p "$store/2025-01-01"
+  print -r -- '{"complete":true,"timestamp":"2025-01-01T00:00:00Z","task":"build","response_id":"a","usage":{"cost":0.1,"estimated_cost":9}}' > "$store/one.json"
+  cp "$store/one.json" "$store/2025-01-01/one.json"
+  print -r -- '{"complete":true,"timestamp":"2025-01-01T00:00:01Z","task":"build","usage":{"estimated_cost":0.2}}' > "$store/two.json"
+  print -r -- '{"complete":true,"timestamp":"2025-01-01T00:00:02Z","task":"other","usage":{"cost":9}}' > "$store/other.json"
+  print -r -- '{' > "$store/broken.json"
+  ccmorph quota spend --task build --json | python3 -c 'import json,sys; assert json.load(sys.stdin)=={"task":"build","spend_usd":0.3}' || rc=1
+  rm -rf "$test_home"
+  return $rc
+}
+
 # GH-915: quota silently dropped a conf the reader refuses — the person's own
 # profile vanished from a machine-readable report with exit 0 while inspect,
 # use and rm's error lists advertised it. quota now says the same skip line a
@@ -13880,6 +13898,7 @@ run_test test_effort_command_refuses_a_level_claude_code_would_drop
 run_test test_one_invalid_conf_line_names_the_same_fault_to_every_reader
 run_test test_the_list_hint_removes_the_conf_it_skipped_gh_915
 run_test test_the_skipped_conf_stems_stay_safe_gh_915
+run_test test_quota_task_spend
 run_test test_quota_warns_about_a_conf_it_cannot_read_gh_915
 run_test test_the_witnesses_never_reach_the_ambient_security
 run_test test_set_model_refuses_a_flag_shaped_value

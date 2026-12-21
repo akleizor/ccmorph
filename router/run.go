@@ -37,6 +37,9 @@ const (
 )
 
 type Request struct {
+	BudgetUSD              string // optional decimal override of CCMORPH_BUDGET_USD
+	ResumeOnTransient      bool
+	MaxRetries             int
 	Ruler, Lang            string
 	Prompt                 string
 	Domain, Tier           string
@@ -260,7 +263,7 @@ func reserve(id string, d Decision, brief string, extra Row) {
 
 // Outcome is one dispatch as its caller sees it: the worker's stdout unchanged,
 // the router's own account of a failure, complete()'s notes, and the exit
-// status (the worker's, 124 past the deadline, 1 when no worker ran).
+// status (the worker's unless dispatch reports a typed failure or deadline).
 type Outcome struct {
 	Out     string
 	Err     string // "" on success
@@ -275,7 +278,8 @@ type Outcome struct {
 // `dispatch --dry-run`. One deadline bounds routing and every attempt. An
 // account refusal (quota, auth) is retried once at the same tier, and only when
 // the worker ran no tool: a retry never repeats a side effect. A pinned profile
-// or model is retried as named, never swapped. Cancelling ctx kills the worker.
+// or model is retried as named, never swapped. Opt-in transient retries stay
+// on the selected route. Cancelling ctx kills the worker.
 func Dispatch(ctx context.Context, r Request, cwd string) Outcome {
 	fail := func(msg string) Outcome { return Outcome{Err: msg, Status: 1} }
 	if strings.TrimSpace(r.Prompt) == "" {
@@ -283,6 +287,10 @@ func Dispatch(ctx context.Context, r Request, cwd string) Outcome {
 	}
 	if err := r.validateDomainTier(); err != nil {
 		return fail(err.Error())
+	}
+	policy, err := dispatchPolicy(r)
+	if err != nil {
+		return Outcome{Status: 2, Err: err.Error()}
 	}
 	prompt := r.Prompt
 	c, err := LoadConfig()
@@ -323,6 +331,9 @@ func Dispatch(ctx context.Context, r Request, cwd string) Outcome {
 			attempts = append(attempts, "the deadline passed before a worker could start")
 			break
 		}
+		if stop := policy.check(); stop != nil {
+			return *stop
+		}
 		d, err := decideBy(deadline, c, r)
 		if err == errStopped {
 			o.Status = 124
@@ -356,19 +367,13 @@ func Dispatch(ctx context.Context, r Request, cwd string) Outcome {
 			caller = Row{"caller_id": r.ID} // the caller's name for the run, so `router accept` can settle it later
 		}
 		reserve(job, d, prompt, caller)
-		w := runWorker(ctx, d.Pick, prompt, cwd, job, deadline, r.ClaudeArgs, r.Progress)
+		w, hard := policy.run(ctx, c, r, d.Pick, cwd, job, deadline)
+
 		if ctx.Err() == context.DeadlineExceeded {
-			w.status = 124
+			w.status, hard = 124, "timeout"
 		} else if ctx.Err() != nil {
 			ledgerUpdate(job, Row{"outcome": "error", "failure": "aborted", "finished": nowSec()})
 			return Outcome{Aborted: true, Out: w.out, Status: 130}
-		}
-		hard := ""
-		switch {
-		case w.status == 124 || w.status == 137:
-			hard = "timeout"
-		default:
-			hard = classifyFailure(c, w.answer+"\n"+w.errText, w.status != 0, "")
 		}
 		o.Out, o.Status = w.out, w.status
 		if hard != "" {
@@ -494,10 +499,12 @@ func withDefaultCacheTTL(claudeArgs []string, cwd string) []string {
 // workerRun is one attempt: its stdout as the caller asked for it, the final
 // answer within it, its stderr, its exit status, and whether it ran a tool.
 type workerRun struct {
-	usage                turnUsage
-	out, answer, errText string
-	status               int
-	toolRan              bool
+	usage                         turnUsage
+	out, answer, errText          string
+	status                        int
+	toolRan                       bool
+	session, stopReason, apiError string
+	isError                       bool
 }
 
 // runWorker runs one attempt in its own process group, killed whole on timeout,
@@ -506,7 +513,7 @@ type workerRun struct {
 // tells the worker when it is killed, in epoch seconds. Unless the caller chose
 // an output format, the worker streams JSON so the router sees every tool call,
 // and the caller gets the final answer alone, as plain -p prints it.
-func runWorker(ctx context.Context, pick *Option, prompt, cwd, job string, deadline time.Time, claudeArgs []string, progress io.Writer) workerRun {
+func (p *launchPolicy) runWorker(ctx context.Context, pick *Option, prompt, cwd, job string, deadline time.Time, claudeArgs []string, progress io.Writer) workerRun {
 	argv := []string{"run", pick.Profile, "--model", pick.Model, "--", "--effort", pick.Effort}
 	if !slices.Contains(claudeArgs, "--strict-mcp-config") {
 		argv = append(argv, "--strict-mcp-config")
@@ -519,14 +526,23 @@ func runWorker(ctx context.Context, pick *Option, prompt, cwd, job string, deadl
 	argv = append(append(argv, workerArgs...), "-p", prompt)
 	cmd := exec.Command("ccmorph", argv...)
 	cmd.Dir = cwd
-	task := os.Getenv("CCMORPH_TASK")
+	task := p.task
 	if task == "" {
 		task = job
 	}
 	env := slices.DeleteFunc(os.Environ(), func(kv string) bool {
-		return strings.HasPrefix(kv, "CCMORPH_DEADLINE=")
+		return strings.HasPrefix(kv, "CCMORPH_DEADLINE=") ||
+			strings.HasPrefix(kv, "CCMORPH_TASK=") ||
+			strings.HasPrefix(kv, "CCMORPH_BUDGET_REMAINING_USD=") ||
+			((p.budget > 0 || p.explicit) && strings.HasPrefix(kv, "CCMORPH_BUDGET_USD="))
 	})
 	env = append(env, "CCMORPH_TASK="+task, WorkerEnv+"=1")
+	if p.budget > 0 || p.explicit {
+		env = append(env, "CCMORPH_BUDGET_USD="+strconv.FormatFloat(p.budget, 'f', -1, 64))
+	}
+	if p.budget > 0 {
+		env = append(env, "CCMORPH_BUDGET_REMAINING_USD="+strconv.FormatFloat(p.remaining, 'f', -1, 64))
+	}
 	if !deadline.IsZero() {
 		env = append(env, fmt.Sprintf("CCMORPH_DEADLINE=%d", deadline.Unix()))
 	}
@@ -599,21 +615,47 @@ func runWorker(ctx context.Context, pick *Option, prompt, cwd, job string, deadl
 	}
 	if sr.ok {
 		w.out, w.answer, w.toolRan, w.usage = sr.answer, sr.answer, sr.toolRan, sr.usage
+		w.session, w.stopReason, w.isError, w.apiError = sr.session, sr.stopReason, sr.isError, sr.apiError
 	}
 	return w
 }
 
 type streamEvent struct {
-	Usage   turnUsage `json:"usage"`
-	Type    string    `json:"type"`
-	Result  string    `json:"result"`
-	Message struct {
-		Content []struct {
+	Session    string          `json:"session_id"`
+	IsError    bool            `json:"is_error"`
+	StopReason string          `json:"stop_reason"`
+	Error      json.RawMessage `json:"error"`
+	Usage      turnUsage       `json:"usage"`
+	Type       string          `json:"type"`
+	Result     string          `json:"result"`
+	Message    struct {
+		StopReason string `json:"stop_reason"`
+		Content    []struct {
 			Type string `json:"type"`
 			Name string `json:"name"`
 			Text string `json:"text"`
 		} `json:"content"`
 	} `json:"message"`
+}
+
+// An error may be a worker code or a provider error object. An unfamiliar
+// shape must not discard the event's session, tool calls or final answer.
+func (ev streamEvent) errorCode() string {
+	if len(ev.Error) == 0 {
+		return ""
+	}
+	var code string
+	if json.Unmarshal(ev.Error, &code) == nil {
+		return code
+	}
+	var provider struct {
+		Type string `json:"type"`
+		Code string `json:"code"`
+	}
+	if json.Unmarshal(ev.Error, &provider) == nil {
+		return strings.TrimSpace(provider.Type + " " + provider.Code)
+	}
+	return ""
 }
 
 func formatElapsed(d time.Duration) string {
@@ -631,11 +673,13 @@ func formatElapsed(d time.Duration) string {
 // the final result and tool activity while optionally printing concise progress
 // lines to stderr.
 type streamReader struct {
-	usage   turnUsage
-	answer  string
-	toolRan bool
-	ok      bool
-	turns   int
+	session, stopReason, apiError string
+	isError                       bool
+	usage                         turnUsage
+	answer                        string
+	toolRan                       bool
+	ok                            bool
+	turns                         int
 }
 
 func (sr *streamReader) feed(line string, progress io.Writer, start time.Time) {
@@ -644,9 +688,13 @@ func (sr *streamReader) feed(line string, progress io.Writer, start time.Time) {
 		return
 	}
 	sr.ok = true
+	if ev.Session != "" {
+		sr.session = ev.Session
+	}
 	switch ev.Type {
 	case "assistant":
 		sr.turns++
+		sr.stopReason, sr.apiError = ev.Message.StopReason, ev.errorCode()
 		var tools []string
 		textChars := 0
 		thinking := false
@@ -677,6 +725,13 @@ func (sr *streamReader) feed(line string, progress io.Writer, start time.Time) {
 		}
 	case "result":
 		sr.usage = ev.Usage
+		sr.isError = ev.IsError
+		if ev.StopReason != "" {
+			sr.stopReason = ev.StopReason
+		}
+		if code := ev.errorCode(); code != "" {
+			sr.apiError = code
+		}
 		sr.answer = ev.Result
 		if progress != nil {
 			unit := "turns"

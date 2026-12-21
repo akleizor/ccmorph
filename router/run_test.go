@@ -475,3 +475,75 @@ func TestFlatDomainExplicitRequest(t *testing.T) {
 		t.Fatalf("classified flat domain with --tier: decision=%+v err=%v", d2, err)
 	}
 }
+
+func TestDispatchTaskAdmissionAndResume(t *testing.T) {
+	const receipt = `{"task":"build","complete":true,"timestamp":"2025-01-01T00:00:00Z","usage":{"cost":1}}`
+	old := retryAfter
+	t.Cleanup(func() { retryAfter = old })
+	retryAfter = func(time.Duration) <-chan time.Time { return time.After(0) }
+	for _, tc := range []struct {
+		name, body      string
+		status          int
+		out, diagnostic string
+		launches        int
+	}{
+		{"resume after tool", `if [ -f "$state/started" ]; then
+ case "$*" in *"--resume session-1 -p Continue"*) echo "$CCMORPH_TASK:$CCMORPH_BUDGET_REMAINING_USD"; exit 0;; *) exit 3;; esac
+ fi
+ touch "$state/started"
+ echo '{"type":"assistant","session_id":"session-1","message":{"content":[{"type":"tool_use"}]}}'
+ echo '{"type":"result","is_error":true,"result":"API Error: 503"}'`, 0, "build:1\n", "", 2},
+		{"no replay after tool", `echo '{"type":"assistant","message":{"content":[{"type":"tool_use"}]}}'
+ echo '{"type":"result","is_error":true,"result":"API Error: 503"}'`, ExitTransient, "API Error: 503", "transient", 1},
+		{"refusal", `echo '{"type":"result","stop_reason":"refusal","result":"declined"}'`, ExitRefusal, "declined", "refusal", 1},
+		{"provider refusal", `echo '{"type":"result","is_error":true,"error":{"code":"content_policy_violation"},"result":"declined"}'`, ExitRefusal, "declined", "refusal", 1},
+		{"bounded rate limit", `echo 'API Error: 429'; exit 1`, ExitTransient, "API Error: 429\n", "transient", 2},
+		{"recheck budget", `echo '` + receipt + `' > "$state/second.json"
+ echo 'ECONNRESET' >&2; exit 1`, ExitBudgetExceeded, "", "budget_exceeded", 1},
+		{"successful prose", `echo 'explain 503 and content_filter'`, 0, "explain 503 and content_filter\n", "", 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dispatchEnv(t)
+			t.Setenv("CCMORPH_TASK", "")
+			t.Setenv("CCMORPH_BUDGET_USD", "1")
+			dir := filepath.Join(os.Getenv("XDG_STATE_HOME"), "ccmorph", "usage")
+			if err := os.MkdirAll(dir, 0700); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(filepath.Join(dir, "first.json"), []byte(strings.Replace(receipt, `"cost":1`, `"cost":1,"input_tokens":3`, 1)), 0600); err != nil {
+				t.Fatal(err)
+			}
+			fakeWorker(t, `state="$XDG_STATE_HOME/ccmorph/usage"
+ echo run >> "$state/runs"
+ `+tc.body)
+			var out, diag bytes.Buffer
+			args := []string{"dispatch", "--no-decider", "--id", "build", "--budget", "2", "--resume-on-transient", "--max-retries", "1", "brief"}
+			code := Main(args, nil, &out, &diag)
+			runs, _ := os.ReadFile(filepath.Join(dir, "runs"))
+			if code != tc.status || out.String() != tc.out || !strings.Contains(diag.String(), tc.diagnostic) || strings.Count(string(runs), "run") != tc.launches {
+				t.Fatalf("exit %d runs %q out %q stderr %q", code, runs, out.String(), diag.String())
+			}
+		})
+	}
+}
+
+func TestDispatchBudgetBlocksBeforeLaunch(t *testing.T) {
+	dispatchEnv(t)
+	t.Setenv("CCMORPH_TASK", "build")
+	t.Setenv("CCMORPH_BUDGET_USD", "1")
+	dir := filepath.Join(os.Getenv("XDG_STATE_HOME"), "ccmorph", "usage")
+	if err := os.MkdirAll(dir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	for i := range 10 {
+		data := fmt.Sprintf(`{"task":"build","response_id":"r%d","complete":true,"timestamp":"2025-01-01T00:00:00Z","usage":{"estimated_cost":0.1}}`, i)
+		if err := os.WriteFile(filepath.Join(dir, fmt.Sprintf("%d.json", i)), []byte(data), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	var diag bytes.Buffer
+	code := Main([]string{"dispatch", "--no-decider", "--id", "different", "brief"}, nil, io.Discard, &diag)
+	if code != ExitBudgetExceeded || !strings.Contains(diag.String(), "budget_exceeded task=build spend_usd=1 budget_usd=1") || len(readRows(ledgerPath())) != 0 {
+		t.Fatalf("exit %d: %s", code, diag.String())
+	}
+}

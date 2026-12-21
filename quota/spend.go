@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"io/fs"
 	"math"
+	"math/big"
 	"os"
 	"path/filepath"
 	"sort"
@@ -95,6 +96,45 @@ func priceOf(cost, estimate *float64) (float64, priceKind) {
 		return *estimate, estimated
 	}
 	return 0, unpriced
+}
+
+// TaskSpendUSD sums complete, priced receipts across profiles and all retained
+// days. Read under the same shared lock as export, without refreshing prices.
+func TaskSpendUSD(task string) (float64, error) {
+	if !util.ValidTaskTag(task) {
+		return 0, errors.New("invalid task tag: use 1-64 letters, digits, dots, underscores or hyphens")
+	}
+	var unreadable bool
+	receipts, err := exportReceipts(filepath.Join(paths.StateDir(), "usage"), time.Time{}, shim.ReceiptNotes{
+		Unreadable: func(string, error) { unreadable = true },
+	})
+	if err != nil {
+		return 0, err
+	}
+	if unreadable {
+		return 0, errUsageStoreUnreadable
+	}
+	seen := make(map[string]bool)
+	// Add decimal amounts before rounding once: ten $0.10 turns exhaust $1.
+	var total, amount big.Rat
+	for _, item := range receipts {
+		var tagged struct {
+			receipt
+			Task string `json:"task"`
+		}
+		if json.Unmarshal(paths.NonFiniteToNull(item.Raw), &tagged) != nil || tagged.Task != task {
+			continue
+		}
+		row := tagged.receipt.spendRow()
+		if row == nil || !row.Priced || seen[row.Key] {
+			continue
+		}
+		seen[row.Key] = true
+		amount.SetString(strconv.FormatFloat(row.Cost, 'g', -1, 64))
+		total.Add(&total, &amount)
+	}
+	usd, _ := total.Float64()
+	return usd, nil
 }
 
 // MonthSpendUSD is one profile's billed or estimated spend in the current local
@@ -344,7 +384,14 @@ func decodeRow(raw []byte) *spendRow {
 	// is a real turn: the token reads as null, the row counts unpriced, and
 	// billable still refuses it — the reading report gives the same row
 	// ("unknown spend", never a skip) and the export gives it ("unpriced") (#654).
-	if json.Unmarshal(paths.NonFiniteToNull(raw), &r) != nil || !r.Complete {
+	if json.Unmarshal(paths.NonFiniteToNull(raw), &r) != nil {
+		return nil
+	}
+	return r.spendRow()
+}
+
+func (r *receipt) spendRow() *spendRow {
+	if !r.Complete {
 		return nil
 	}
 	ts, err := time.Parse(time.RFC3339, r.Timestamp)

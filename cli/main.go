@@ -198,6 +198,9 @@ func (l *launcher) dispatch(args []string) int {
 		if helpAsked(own) {
 			return l.usage(first)
 		}
+		if first == "quota" && len(rest) > 1 && rest[0] == "spend" && rest[1] == "--task" {
+			n = 4
+		}
 		if first == "hop" && len(rest) > 0 && rest[0] == hopSlashFlag {
 			n++ // the slash command's marker is not a word the user typed
 		}
@@ -1148,7 +1151,11 @@ stdout prints one line: READY pid=<pid> addr=<host:port>.`},
 A missing model in a populated cache is unpriced; --json omits it. The cache is never fetched.
 An empty cache is reported explicitly. Run a provider profile with ccmorph run <profile> to refresh it.`},
 
-	"quota": {"ccmorph quota [profile] [--json]", `Every profile in one view, grouped by kind: Claude accounts and tokens,
+	"quota": {"ccmorph quota [profile] [--json]", `ccmorph quota spend --task ID [--json] prints local spend in USD across all
+retained receipts for ID, billed first, estimated otherwise. Unpriced turns
+add zero. No network request. JSON fields: task, spend_usd.
+
+Every profile in one view, grouped by kind: Claude accounts and tokens,
 Codex subscriptions, Google AI plans, Antigravity CLI plans, budget accounts,
 and API key or provider profiles. Each
 plan window is a bar with the percent used and when it resets; a plan tier

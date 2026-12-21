@@ -1,6 +1,7 @@
 package cli
 
 import (
+	"encoding/json"
 	"fmt"
 	"os"
 	"os/exec"
@@ -10,6 +11,7 @@ import (
 
 	"github.com/akleizor/ccmorph/ctxwindow"
 	"github.com/akleizor/ccmorph/profile"
+	"github.com/akleizor/ccmorph/quota"
 	"github.com/akleizor/ccmorph/util"
 )
 
@@ -231,6 +233,26 @@ func warnLines(msg string, width int) []string {
 // quota is `ccmorph quota [profile] [--json]`. Each secret reaches the core on
 // stdin, never in argv.
 func (l *launcher) quota(args []string) int {
+	if len(args) >= 2 && args[0] == "spend" && args[1] == "--task" {
+		if len(args) < 3 || len(args) > 4 || !util.ValidTaskTag(args[2]) || strings.HasPrefix(args[2], "--") || (len(args) == 4 && args[3] != "--json") {
+			l.err("usage: ccmorph quota spend --task ID [--json]")
+			return 2
+		}
+		usd, err := quota.TaskSpendUSD(args[2])
+		if err != nil {
+			l.err(err.Error())
+			return 1
+		}
+		if len(args) == 4 {
+			if err := json.NewEncoder(os.Stdout).Encode(map[string]any{"task": args[2], "spend_usd": usd}); err != nil {
+				l.err(err.Error())
+				return 1
+			}
+		} else {
+			fmt.Println(strconv.FormatFloat(usd, 'f', -1, 64))
+		}
+		return 0
+	}
 	asJSON, only := false, ""
 	for _, a := range args {
 		switch {
