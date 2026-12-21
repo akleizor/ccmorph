@@ -44,7 +44,7 @@ func bridgeProc(t *testing.T, tmp string) *exec.Cmd {
 	// answer that means this fake bridge really is not ours (#867).
 	deadline := time.Now().Add(2 * time.Second)
 	for {
-		yours, known := owns(cmd.Process.Pid, tmp)
+		yours, known := owns("", cmd.Process.Pid, tmp)
 		if yours {
 			break
 		}
@@ -92,7 +92,7 @@ func TestBridgeProcWaitsThroughATransientRead(t *testing.T) {
 			if reads < 2 {
 				t.Fatalf("one transient read must be waited out, not obeyed: reads=%d", reads)
 			}
-			if yours, known := owns(cmd.Process.Pid, tmp); !known || !yours {
+			if yours, known := owns("", cmd.Process.Pid, tmp); !known || !yours {
 				t.Fatal("the fake bridge must read as ours once the transient read is retried")
 			}
 		})
@@ -108,10 +108,10 @@ func TestOwnsReadsTheAgyBridgesTmpOperand(t *testing.T) {
 		return []string{"/x/ccmorph-core", "agy-serve", "--port", "4101", "--tmp", tmp, "--agy", "/y/agy"}, true
 	}
 	t.Cleanup(func() { argvOfPID = orig })
-	if yours, known := owns(4242, tmp); !known || !yours {
+	if yours, known := owns("", 4242, tmp); !known || !yours {
 		t.Fatalf("the agy bridge's own --tmp operand must read as ours: yours=%v known=%v", yours, known)
 	}
-	if yours, _ := owns(4242, tmp+"-other"); yours {
+	if yours, _ := owns("", 4242, tmp+"-other"); yours {
 		t.Fatal("another bridge's scratch dir must not read as ours")
 	}
 }
@@ -201,7 +201,7 @@ func TestAnswersDoesNotWalkTheWholeProcessTable(t *testing.T) {
 	sysctlTable = func() (map[int]psRow, bool) { walks++; return orig() }
 	t.Cleanup(func() { sysctlTable = orig })
 
-	if alive, _, _, _, _ := probeLiveBridge(strconv.Itoa(cmd.Process.Pid), "4100", "k", tmp, false); alive {
+	if alive, _, _, _, _ := probeLiveBridge("", strconv.Itoa(cmd.Process.Pid), "4100", "k", tmp, false); alive {
 		t.Fatal("a bridge that never answers must not read as serving")
 	}
 	if probes != bridgeProbeTries {

@@ -551,7 +551,7 @@ func (l *launcher) doctor(name string, verbose bool) int {
 		if why := l.providerStartRefusal(name); why != "" {
 			report("FAIL", "provider bridge: "+why, why)
 		} else {
-			driver := util.BridgeDriverFor(f["provider"])
+			driver := util.BridgeDriverForIn(l.dir, f["provider"])
 			status := "provider bridge: " + driver.Binary + " installed"
 			if driver.UsesAuthDir {
 				status += ", auth directory present"
@@ -745,7 +745,7 @@ func (l *launcher) doctor(name string, verbose bool) int {
 			kind, msg, fix := subSignInVerdict(name, out, answered)
 			report(kind, msg, fix)
 		case "provider":
-			if driver := util.BridgeDriverFor(f["provider"]); driver.VerifyLogin != nil {
+			if driver := util.BridgeDriverForIn(l.dir, f["provider"]); driver.VerifyLogin != nil {
 				report("INFO", "credentials: "+driver.CLIName+" login (check or switch: ccmorph login "+name+")")
 			} else {
 				report("INFO", "credentials: provider login (renew it: ccmorph login "+name+")")

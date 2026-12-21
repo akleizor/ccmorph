@@ -304,7 +304,7 @@ func (l *launcher) quotaInput(names []string) string {
 			row(n, "token", dir, f["token"])
 		case "provider":
 			provider := f["provider"]
-			driver := util.BridgeDriverFor(provider)
+			driver := util.BridgeDriverForIn(l.dir, provider)
 			switch {
 			case driver.QuotaCommand != "":
 				row(n, provider, driver.QuotaCommand, "")

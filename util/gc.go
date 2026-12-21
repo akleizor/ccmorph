@@ -239,28 +239,29 @@ func GCStale(state, profiles, tmp string) {
 			_ = os.Remove(f)
 		}
 	}
+	drivers := AllBridgeDriversIn(state)
 	for _, d := range bridges {
 		// Each driver must recognize its live scratch directory (#1550).
-		if paths.IsDir(d) && old(d, 12*time.Hour) && scanOnce() && !linesNameBridge(liveLines, d) {
+		if paths.IsDir(d) && old(d, 12*time.Hour) && scanOnce() && !linesNameBridge(drivers, liveLines, d) {
 			_ = os.RemoveAll(d)
 		}
 	}
 }
 
-func linesNameBridge(lines []string, d string) bool {
+func linesNameBridge(drivers []BridgeDriver, lines []string, d string) bool {
 	for _, line := range lines {
-		if cmdlineNamesBridge(line, d) {
+		if cmdlineNamesBridge(drivers, line, d) {
 			return true
 		}
 	}
 	return false
 }
 
-func cmdlineNamesBridge(line, d string) bool {
+func cmdlineNamesBridge(drivers []BridgeDriver, line, d string) bool {
 	if d == "" {
 		return false
 	}
-	for _, driver := range bridgeDrivers {
+	for _, driver := range drivers {
 		if driver.namesDir(line, d) {
 			return true
 		}

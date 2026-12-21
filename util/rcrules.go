@@ -78,7 +78,7 @@ func rcConf(args []string, _ io.Reader, out, errw io.Writer) int {
 		value := conf[f]
 		// Derived from the validated profile, never a user-supplied stamp.
 		if f == "bridge_core_stamped" {
-			value = strconv.FormatBool(conf["type"] == "provider" && BridgeDriverFor(conf["provider"]).CoreStamped)
+			value = strconv.FormatBool(conf["type"] == "provider" && BridgeDriverForIn(paths.ProfileRoot(), conf["provider"]).CoreStamped)
 		}
 		fmt.Fprintf(out, "%s=%s\n", f, value)
 	}

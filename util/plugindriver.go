@@ -1,0 +1,224 @@
+package util
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"fmt"
+	"io"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"regexp"
+	"slices"
+	"strconv"
+	"strings"
+	"time"
+	"unicode"
+
+	"github.com/akleizor/ccmorph/profile"
+	"github.com/akleizor/ccmorph/util/paths"
+)
+
+// ExternalDriverSpec is the versioned, user-installed process contract.
+type ExternalDriverSpec struct {
+	SchemaVersion           int      `json:"schema_version"`
+	Provider                string   `json:"provider"`
+	Name                    string   `json:"name"`
+	Binary                  string   `json:"binary"`
+	StartArgs               []string `json:"start_args"`
+	KeyEnv                  string   `json:"key_env"`
+	HealthPath              string   `json:"health_path"`
+	ReadyTimeoutSec         int      `json:"ready_timeout_sec"`
+	CheckTimeoutSec         int      `json:"check_timeout_sec"`
+	EnvPrefixes             []string `json:"env_prefixes"`
+	VerifyLoginArgs         []string `json:"verify_login_args"`
+	UsesAuthDir             bool     `json:"uses_auth_dir"`
+	UsesDiscoveredCatalog   bool     `json:"uses_discovered_catalog"`
+	OwnsPlaceholderThinking bool     `json:"owns_placeholder_thinking"`
+}
+
+// AllBridgeDriversIn returns built-ins first, then valid manifests in filename order.
+func AllBridgeDriversIn(stateDir string) []BridgeDriver {
+	drivers := slices.Clone(bridgeDrivers)
+	dir := filepath.Join(stateDir, "drivers")
+	if stateDir == "" || paths.IsSymlink(dir) {
+		return drivers
+	}
+	files, _ := os.ReadDir(dir)
+	for _, file := range files {
+		if provider, ok := strings.CutSuffix(file.Name(), ".json"); ok {
+			if d, ok := externalDriver(stateDir, provider); ok {
+				drivers = append(drivers, d)
+			}
+		}
+	}
+	return drivers
+}
+
+func externalDriver(stateDir, provider string) (BridgeDriver, bool) {
+	if stateDir == "" || !profile.ValidName(provider) || provider == "agy" || provider == "cliproxyapi" {
+		return BridgeDriver{}, false
+	}
+	dir := filepath.Join(stateDir, "drivers")
+	path := filepath.Join(dir, provider+".json")
+	if paths.IsSymlink(dir) || paths.IsSymlink(path) || !paths.IsFile(path) {
+		return BridgeDriver{}, false
+	}
+	f, err := os.Open(path)
+	if err != nil {
+		return BridgeDriver{}, false
+	}
+	defer f.Close()
+	const limit = 64 << 10
+	raw, err := io.ReadAll(io.LimitReader(f, limit+1))
+	if err != nil || len(raw) > limit {
+		return BridgeDriver{}, false
+	}
+	spec := ExternalDriverSpec{
+		KeyEnv: "CCMORPH_BRIDGE_KEY", HealthPath: "/health",
+		ReadyTimeoutSec: 60, CheckTimeoutSec: 60, UsesDiscoveredCatalog: true,
+	}
+	dec := json.NewDecoder(bytes.NewReader(raw))
+	dec.DisallowUnknownFields()
+	if dec.Decode(&spec) != nil || dec.Decode(new(any)) != io.EOF || !spec.valid(provider) {
+		return BridgeDriver{}, false
+	}
+	return spec.driver(), true
+}
+
+var (
+	keyName      = regexp.MustCompile(`^[A-Z_][A-Z0-9_]*$`)
+	prefixName   = regexp.MustCompile(`^[A-Z][A-Z0-9_]*_$`)
+	placeholders = regexp.MustCompile(`\{\{(port|tmp|profile|auth_dir|bridge_state)\}\}`)
+)
+
+func (s ExternalDriverSpec) valid(provider string) bool {
+	if s.SchemaVersion != 1 || s.Provider != provider || strings.TrimSpace(s.Name) == "" || strings.IndexFunc(s.Name, unicode.IsControl) >= 0 {
+		return false
+	}
+	if s.Binary == "" || strings.IndexFunc(s.Binary, unicode.IsSpace) >= 0 || strings.ContainsRune(s.Binary, 0) ||
+		(filepath.Base(s.Binary) != s.Binary && !filepath.IsAbs(s.Binary)) {
+		return false
+	}
+	if !keyName.MatchString(s.KeyEnv) || s.KeyEnv == "PATH" || s.KeyEnv == "HOME" ||
+		strings.HasPrefix(s.KeyEnv, "LD_") || strings.HasPrefix(s.KeyEnv, "DYLD_") || reservedChildKey(s.KeyEnv) {
+		return false
+	}
+	if !strings.HasPrefix(s.HealthPath, "/") || strings.Contains(s.HealthPath, "..") || strings.ContainsAny(s.HealthPath, "?#\x00\r\n") {
+		return false
+	}
+	if s.ReadyTimeoutSec < 1 || s.ReadyTimeoutSec > 600 || s.CheckTimeoutSec < 1 || s.CheckTimeoutSec > 600 {
+		return false
+	}
+	for _, p := range s.EnvPrefixes {
+		if !prefixName.MatchString(p) {
+			return false
+		}
+		for _, reserved := range []string{"CCMORPH_", "ANTHROPIC_", "CLAUDE_", "AWS_", "OPENAI_", "GOOGLE_", "GEMINI_", "LD_", "DYLD_"} {
+			if strings.HasPrefix(p, reserved) {
+				return false
+			}
+		}
+	}
+	hasTmp := false
+	for _, arg := range s.StartArgs {
+		if strings.ContainsRune(arg, 0) || strings.Contains(placeholders.ReplaceAllString(arg, ""), "{{") {
+			return false
+		}
+		hasTmp = hasTmp || strings.Contains(arg, "{{tmp}}")
+	}
+	return hasTmp
+}
+
+func (s *ExternalDriverSpec) driver() BridgeDriver {
+	d := BridgeDriver{
+		provider: s.Provider, Binary: s.Binary, CLIName: s.Name, DisplayName: s.Name, external: s, Start: startExternalBridge,
+		UsesAuthDir: s.UsesAuthDir, UsesDiscoveredCatalog: s.UsesDiscoveredCatalog, OwnsPlaceholderThinking: s.OwnsPlaceholderThinking,
+		CheckTimeout:  time.Duration(s.CheckTimeoutSec) * time.Second,
+		missingBinary: func() string { return s.Binary + " not found — install " + s.Name },
+	}
+	d.VerifyLogin = func(ctx context.Context, bin string) bool {
+		if len(s.VerifyLoginArgs) == 0 {
+			_, err := exec.LookPath(bin)
+			return err == nil
+		}
+		ctx, cancel := context.WithTimeout(ctx, time.Duration(s.CheckTimeoutSec)*time.Second)
+		defer cancel()
+		cmd := exec.CommandContext(ctx, bin, s.VerifyLoginArgs...)
+		cmd.Env = ChildEnv(os.Environ(), nil, s.EnvPrefixes)
+		return cmd.Run() == nil
+	}
+	// Match the executable and static argv before using the scratch operand as
+	// proof of ownership. Interpreted executables may have a shebang prefix.
+	base := filepath.Base(s.Binary)
+	d.matchesArgv = func(argv []string) bool {
+		i := len(argv) - len(s.StartArgs) - 1
+		if i < 0 || filepath.Base(argv[i]) != base {
+			return false
+		}
+		for j, pattern := range s.StartArgs {
+			value := argv[i+1+j]
+			if at := placeholders.FindStringIndex(pattern); at != nil {
+				if !strings.HasPrefix(value, pattern[:at[0]]) {
+					return false
+				}
+			} else if value != pattern {
+				return false
+			}
+		}
+		return true
+	}
+	d.ownsArgv = func(argv []string, tmp string) bool {
+		if tmp == "" || !d.matchesArgv(argv) {
+			return false
+		}
+		for i, arg := range s.StartArgs {
+			if !strings.Contains(arg, "{{tmp}}") {
+				continue
+			}
+			value := argv[len(argv)-len(s.StartArgs)+i]
+			pattern := strings.ReplaceAll(arg, "{{tmp}}", tmp)
+			if !placeholders.MatchString(pattern) {
+				return value == pattern
+			}
+			return strings.Contains(value, tmp)
+		}
+		return false
+	}
+	d.namesDir = func(line, tmp string) bool {
+		if !strings.Contains(line, tmp) {
+			return false
+		}
+		return slices.ContainsFunc(strings.Fields(line), func(word string) bool { return filepath.Base(word) == base })
+	}
+	return d
+}
+
+func startExternalBridge(d BridgeDriver, l bridgeLaunch) int {
+	bin, why := d.LookupBinary()
+	if why != "" {
+		fmt.Fprintln(l.errw, "ccmorph: "+why)
+		bridgeStop(0, l.tmp, "")
+		return 1
+	}
+	s := d.external
+	port := strconv.Itoa(l.port)
+	auth := ""
+	if d.UsesAuthDir {
+		auth = l.authDir
+	}
+	replace := strings.NewReplacer(
+		"{{port}}", port, "{{tmp}}", l.tmp, "{{profile}}", l.profile,
+		"{{auth_dir}}", l.authDir, "{{bridge_state}}", BridgeFiles(filepath.Dir(l.authDir), l.profile)[0],
+	)
+	args := make([]string, len(s.StartArgs))
+	for i, arg := range s.StartArgs {
+		args[i] = replace.Replace(arg)
+	}
+	cmd := exec.Command(bin, args...)
+	cmd.Env = append(ChildEnv(os.Environ(), nil, s.EnvPrefixes), s.KeyEnv+"="+l.key)
+	return serveBridge(l.profile, cmd, l.port, l.key, l.tmp, l.logPath, time.Duration(s.ReadyTimeoutSec)*time.Second,
+		func() bool { _, ok := probeHealthPath(port, s.HealthPath); return ok },
+		func(pid int) { bridgeStop(pid, l.tmp, auth) }, l.out, l.errw)
+}

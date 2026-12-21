@@ -154,24 +154,25 @@ func AcquireBridge(root, name string, start func() (pid, port, key, tmp string, 
 	}
 	b := &SharedBridge{mutex: base + ".lock", state: base, users: users}
 	var replacePID, replaceTmp string
-	confPath := filepath.Join(filepath.Dir(root), name+".conf")
+	stateDir := filepath.Dir(root)
+	confPath := filepath.Join(stateDir, name+".conf")
 	if raw, err := os.ReadFile(base); err == nil {
 		pid, port, key, tmp, ok := parseHandle(string(raw))
 		if ok {
-			if alive, argv, argvOK, coreID, hasCoreID := probeLiveBridge(pid, port, key, tmp, held); alive {
+			if alive, argv, argvOK, coreID, hasCoreID := probeLiveBridge(stateDir, pid, port, key, tmp, held); alive {
 				// If the profile was reconfigured to a different bridge daemon
 				// (for example cliproxyapi <-> agy-serve), never silently join
 				// the old daemon: stop it when idle, or refuse while held.
 				if argvOK {
 					if wantProvider := ProviderOf(confPath); wantProvider != "" {
-						liveDriver := driverForArgv(argv)
-						wantDriver := BridgeDriverFor(wantProvider)
-						if liveDriver.Binary != wantDriver.Binary && liveDriver.ownsArgv(argv, tmp) {
+						liveDriver := driverForArgvIn(stateDir, argv)
+						wantDriver := BridgeDriverForIn(stateDir, wantProvider)
+						if (liveDriver.Binary != wantDriver.Binary || liveDriver.provider != wantDriver.provider) && liveDriver.ownsArgv(argv, tmp) {
 							if held {
 								users.Close()
 								return nil, false, fmt.Errorf("profile '%s' now uses %s, while another session still holds its running %s bridge; quit that session first", name, wantDriver.Binary, liveDriver.Binary)
 							}
-							stopIfOurs(pid, tmp)
+							stopIfOurs(stateDir, pid, tmp)
 							goto startFresh
 						}
 					}
@@ -186,12 +187,12 @@ func AcquireBridge(root, name string, start func() (pid, port, key, tmp string, 
 					return b, true, nil
 				}
 				if driver.replaceBeforeStart {
-					stopIfOurs(pid, tmp)
+					stopIfOurs(stateDir, pid, tmp)
 				} else if !held {
 					replacePID, replaceTmp = pid, tmp
 				}
 			} else {
-				stopIfOurs(pid, tmp) // a stuck bridge would still refresh the token
+				stopIfOurs(stateDir, pid, tmp) // a stuck bridge would still refresh the token
 			}
 		} else if held {
 			users.Close()
@@ -216,14 +217,14 @@ startFresh:
 		n, _ := strconv.Atoi(pid)
 		bridgeStop(n, tmp, filepath.Join(root, name))
 		if replacePID != "" {
-			stopIfOurs(replacePID, replaceTmp)
+			stopIfOurs(stateDir, replacePID, replaceTmp)
 		}
 		os.Remove(base)
 		users.Close()
 		return nil, false, fmt.Errorf("could not record the bridge for '%s' in %s (%v); stopped it, so no second bridge shares its login", name, base, werr)
 	}
 	if replacePID != "" {
-		stopIfOurs(replacePID, replaceTmp)
+		stopIfOurs(stateDir, replacePID, replaceTmp)
 	}
 	return b, true, nil
 }
@@ -240,13 +241,13 @@ var argvOfPID = argvOf
 // the pid exists, as an unreadable table or a row without arguments gives. A
 // pid that is certainly gone is dead; doubt is read as alive, the way
 // othersHold treats a lock it cannot read.
-func owns(pid int, tmp string) (yours, known bool) {
+func owns(stateDir string, pid int, tmp string) (yours, known bool) {
 	if pid <= 0 || tmp == "" {
 		return false, true
 	}
 	argv, ok := argvOfPID(pid)
 	if ok {
-		return driverForArgv(argv).ownsArgv(argv, tmp), true
+		return driverForArgvIn(stateDir, argv).ownsArgv(argv, tmp), true
 	}
 	if proc.Probe(pid) == proc.Gone {
 		return false, true // the pid is gone: dead, not doubt
@@ -327,9 +328,9 @@ func holdsRoute(pid int, users string) bool {
 // bridge — a PID the system reused, perhaps another session's, or a bridge
 // whose argv the table could not read: nothing of it is the retirement's to
 // touch, and the next acquire probes the record (#408).
-func retirable(pid, tmp string) (n int, ok bool) {
+func retirable(stateDir, pid, tmp string) (n int, ok bool) {
 	n, _ = strconv.Atoi(pid)
-	if yours, _ := owns(n, tmp); yours {
+	if yours, _ := owns(stateDir, n, tmp); yours {
 		return n, true
 	}
 	if n > 0 && proc.Probe(n) != proc.Gone {
@@ -343,16 +344,16 @@ func retirable(pid, tmp string) (n int, ok bool) {
 // One failed probe proves nothing while the bridge still runs its config and
 // another session holds it (#294); without a holder alive, a bounded retry is
 // what says dead, and an unreadable process table is never read as death.
-func probeLiveBridge(pid, port, key, tmp string, held bool) (alive bool, argv []string, argvOK bool, coreID string, hasCoreID bool) {
+func probeLiveBridge(stateDir, pid, port, key, tmp string, held bool) (alive bool, argv []string, argvOK bool, coreID string, hasCoreID bool) {
 	n, _ := strconv.Atoi(pid)
 	argv, argvOK = argvOfPID(n)
-	driver := driverForArgv(argv)
+	driver := driverForArgvIn(stateDir, argv)
 	doubt := false
 	for i := 0; i < bridgeProbeTries; i++ {
 		if ok, id, hasID := driver.answers(port, key); ok {
 			return true, argv, argvOK, id, hasID
 		}
-		yours, known := owns(n, tmp)
+		yours, known := owns(stateDir, n, tmp)
 		if known && !yours {
 			return false, nil, false, "", false // dead or a reused PID: nothing to wait for
 		}
@@ -370,12 +371,12 @@ func probeLiveBridge(pid, port, key, tmp string, held bool) (alive bool, argv []
 // daemon whose scratch directory is tmp, never a reused PID. A read that
 // cannot answer proves neither death nor ownership, so it stops nothing and
 // leaves the config for the bridge that may still run it.
-func stopIfOurs(pid, tmp string) {
+func stopIfOurs(stateDir, pid, tmp string) {
 	n, err := strconv.Atoi(pid)
 	if err != nil || n <= 0 || tmp == "" {
 		return
 	}
-	yours, known := owns(n, tmp)
+	yours, known := owns(stateDir, n, tmp)
 	if yours {
 		bridgeStop(n, tmp, "")
 	} else if known {
@@ -428,7 +429,8 @@ func (b *SharedBridge) Release(authDir string) {
 	syscall.Flock(fd, syscall.LOCK_UN)
 	if syscall.Flock(fd, syscall.LOCK_EX|syscall.LOCK_NB) == nil {
 		pid, _ := strconv.Atoi(b.PID)
-		yours, known := owns(pid, b.TmpDir)
+		stateDir := filepath.Dir(filepath.Dir(b.state))
+		yours, known := owns(stateDir, pid, b.TmpDir)
 		// A read that cannot answer proves nothing: the bridge may still run,
 		// so its record and config stay for the next launch to join or stop.
 		// Reading doubt as death here cleared the PID, skipped the stop and
@@ -453,7 +455,7 @@ func (b *SharedBridge) Release(authDir string) {
 				if raw, err := os.ReadFile(b.state); err == nil {
 					if rpid, _, _, rtmp, ok := parseHandle(string(raw)); ok && rtmp != b.TmpDir && BridgeHoldersFree(rtmp) {
 						rn, _ := strconv.Atoi(rpid)
-						if ryours, rknown := owns(rn, rtmp); rknown {
+						if ryours, rknown := owns(stateDir, rn, rtmp); rknown {
 							if !ryours {
 								rn = 0
 							}
@@ -481,12 +483,13 @@ func (b *SharedBridge) Release(authDir string) {
 func RetireRoute(authDir, pid, tmp, holder string) {
 	if authDir == "" { // a handle without an auth directory names no bridge files
 		EndRouteHold(holder, "")
-		if n, ok := retirable(pid, tmp); ok {
+		if n, ok := retirable("", pid, tmp); ok {
 			bridgeStop(n, tmp, "")
 		}
 		return
 	}
 	root, name := filepath.Dir(authDir), filepath.Base(authDir)
+	stateDir := filepath.Dir(root)
 	files := BridgeFiles(root, name)
 	EndRouteHold(holder, files[2])
 	if mu, err := lockFile(files[1], syscall.LOCK_EX); err == nil {
@@ -502,11 +505,11 @@ func RetireRoute(authDir, pid, tmp, holder string) {
 	// directory (#300). The handle's own leftovers are still its to take.
 	if raw, err := os.ReadFile(files[0]); err == nil {
 		if rpid, _, _, rtmp, ok := parseHandle(string(raw)); ok && (rpid != pid || rtmp != tmp) {
-			stopIfOurs(pid, tmp)
+			stopIfOurs(stateDir, pid, tmp)
 			return
 		}
 	}
-	n, ok := retirable(pid, tmp)
+	n, ok := retirable(stateDir, pid, tmp)
 	if !ok {
 		return
 	}

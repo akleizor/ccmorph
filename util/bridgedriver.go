@@ -24,10 +24,12 @@ type bridgeLaunch struct {
 // BridgeDriver describes a managed daemon, not an HTTP dialect. A blank provider
 // is the fallback for logins discovered from the external bridge's help.
 type BridgeDriver struct {
+	external                *ExternalDriverSpec
 	provider                string
 	missingBinary           func() string
 	Binary                  string
 	CLIName                 string
+	DisplayName             string
 	Start                   func(BridgeDriver, bridgeLaunch) int
 	matchesArgv             func([]string) bool
 	ownsArgv                func([]string, string) bool
@@ -89,6 +91,11 @@ var bridgeDrivers = []BridgeDriver{
 // BridgeDriverFor returns a copy: a provider may use discovery even when
 // other logins served by the same daemon do not.
 func BridgeDriverFor(provider string) BridgeDriver {
+	return BridgeDriverForIn("", provider)
+}
+
+// BridgeDriverForIn consults only the given state directory, never the ambient home.
+func BridgeDriverForIn(stateDir, provider string) BridgeDriver {
 	var fallback BridgeDriver
 	for _, d := range bridgeDrivers {
 		if d.provider == "" {
@@ -97,16 +104,25 @@ func BridgeDriverFor(provider string) BridgeDriver {
 			return d
 		}
 	}
+	if d, ok := externalDriver(stateDir, provider); ok {
+		return d
+	}
 	fallback.UsesDiscoveredCatalog = provider == "antigravity"
 	return fallback
 }
 
-func BridgeDriverForConf(path string) BridgeDriver { return BridgeDriverFor(ProviderOf(path)) }
+func BridgeDriverForConf(path string) BridgeDriver {
+	return BridgeDriverForIn(filepath.Dir(path), ProviderOf(path))
+}
 
 // InstalledCLIProviders excludes browser/device logins, discovered separately.
 func InstalledCLIProviders() []string {
+	return InstalledCLIProvidersIn("")
+}
+
+func InstalledCLIProvidersIn(stateDir string) []string {
 	var names []string
-	for _, d := range bridgeDrivers {
+	for _, d := range AllBridgeDriversIn(stateDir) {
 		if d.VerifyLogin == nil {
 			continue
 		}
@@ -146,8 +162,8 @@ func (d BridgeDriver) CheckPrereq(dir, name string) (path, refusal string) {
 
 // A live handle may predate a conf edit or rename. Identify the process
 // from its own argv; never use the current profile to authorize retirement.
-func driverForArgv(argv []string) BridgeDriver {
-	for _, d := range bridgeDrivers {
+func driverForArgvIn(stateDir string, argv []string) BridgeDriver {
+	for _, d := range AllBridgeDriversIn(stateDir) {
 		if d.matchesArgv != nil && d.matchesArgv(argv) {
 			return d
 		}
@@ -157,6 +173,10 @@ func driverForArgv(argv []string) BridgeDriver {
 
 func (d BridgeDriver) answers(port, key string) (answered bool, coreID string, hasCoreID bool) {
 	// Health avoids slow listings; older daemons may only list.
+	if d.external != nil {
+		id, ok := probeHealthPath(port, d.external.HealthPath)
+		return ok, id, id != ""
+	}
 	if d.CoreStamped {
 		if id, ok := probeAgyCore(port); ok {
 			return true, id, true
@@ -169,8 +189,8 @@ func staleDriver(argv []string, argvOK bool, port, tmp, confPath, coreID string,
 	if !argvOK || tmp == "" {
 		return BridgeDriver{}, false
 	}
-	d := driverForArgv(argv)
-	return d, !(held && d.replaceBeforeStart) && d.ownsArgv(argv, tmp) && d.stale(argv, port, tmp, confPath, coreID, hasCoreID, held)
+	d := driverForArgvIn(filepath.Dir(confPath), argv)
+	return d, d.stale != nil && !(held && d.replaceBeforeStart) && d.ownsArgv(argv, tmp) && d.stale(argv, port, tmp, confPath, coreID, hasCoreID, held)
 }
 
 // probeAgyCore reads a live agy-serve bridge's /health response and binary
