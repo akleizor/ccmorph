@@ -1037,17 +1037,17 @@ def test_run_rejects_the_retired_dash_a_profile_flag(box):
     assert box.log() == ''
 
 
-def test_a_profile_with_a_missing_credential_is_refused_at_launch(box):
-    box.conf('empty', 'type=token\n')
-    box.conf('anon', 'type=sub\n')
-    box.conf('odd', 'type=banana\n')
-    box.conf('keyless', 'type=apikey\n')
-    for name, why in (('empty', 'has no token'), ('anon', 'has no email'),
-                      ('odd', 'invalid or missing type'),
-                      ('keyless', 'has no api_key')):
-        out = box.run('run', name)
-        assert out.returncode != 0 and why in out.stderr, (name, out.stderr)
-    assert box.log() == ''
+@pytest.mark.parametrize("name, kind, why", [
+    pytest.param("empty", "token", "has no token", id="missing-token"),
+    pytest.param("anon", "sub", "has no email", id="missing-email"),
+    pytest.param("odd", "banana", "invalid or missing type", id="invalid-type"),
+    pytest.param("keyless", "apikey", "has no api_key", id="missing-api-key"),
+])
+def test_an_invalid_profile_is_refused_at_launch(box, name, kind, why):
+    box.conf(name, f"type={kind}\n")
+    out = box.run("run", name)
+    assert out.returncode != 0 and why in out.stderr, (name, out.stderr)
+    assert box.log() == ""
 
 
 def test_a_key_foreign_to_the_profile_type_is_rejected(box):

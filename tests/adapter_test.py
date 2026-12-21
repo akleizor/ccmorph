@@ -489,72 +489,26 @@ class AdapterTest(unittest.TestCase):
         f.chmod(mode)
         return f
 
-    def seeded_cache(self, id_recycle: bool) -> Path:
-        """A one-model classification cache. id_recycle decides the serve path
-        a selected-model launch takes: True forces the translator, False
-        leaves the native fast path."""
-        cache = self.cache_file()
+    def seeded_cache(self, id_recycle=False, *, base=None, legacy=False, **row):
+        """Seed one classification; legacy omits the probe metadata."""
+        base = base or self.base
+        cache = self.cache_file(base)
         cache.parent.mkdir(parents=True, exist_ok=True)
-        cache.write_text(json.dumps({
-            "endpoint": self.base, "anthropic_path": "/v1/messages",
-            "thinking_probe": 2,
-            "rows": [{"model": "m-anthropic", "dialect": "anthropic",
-                      "note": "", "status": 200, "cap": None,
-                      "nothink": False, "id_recycle": id_recycle}]}))
+        defaults = dict(model="m-anthropic", dialect="anthropic", note="",
+                        status=200, cap=None, nothink=False, id_recycle=id_recycle)
+        defaults.update(row)
+        data = dict(endpoint=base, rows=[defaults])
+        if not legacy:
+            data.update(anthropic_path="/v1/messages", thinking_probe=2)
+        cache.write_text(json.dumps(data))
         return cache
 
-    def install_serving_stub_translator(self):
-        """A stub translator that really serves /v1/models, so both health
-        checks pass and the adapter reaches the shim."""
-        stub = self.home / "stub-translator"
-        stub.write_text(
-            "#!/usr/bin/env python3\n"
-            "import sys, json, re\n"
-            "from http.server import BaseHTTPRequestHandler, HTTPServer\n" + FAKE_SERVER_NO_DNS +
-            "conf = open(sys.argv[2]).read()\n"
-            "port = int(re.search(r'^port: (\\d+)', conf, re.M).group(1))\n"
-            "class H(BaseHTTPRequestHandler):\n"
-            "    protocol_version = 'HTTP/1.1'\n"
-            "    def log_message(self, *a): pass\n"
-            "    def do_GET(self):\n"
-            "        d = json.dumps({'data': []}).encode()\n"
-            "        self.send_response(200)\n"
-            "        self.send_header('content-type', 'application/json')\n"
-            "        self.send_header('content-length', str(len(d)))\n"
-            "        self.end_headers()\n"
-            "        self.wfile.write(d)\n"
-            "HTTPServer(('127.0.0.1', port), H).serve_forever()\n")
-        stub.chmod(0o755)
-        self._install_fake_translator(stub)
-
-    def install_recording_stub_translator(self, record: Path, strict: bool = False):
-        """A serving stub translator that records every POST body the shim
-        forwards to it, one JSON document per line, and answers a message.
-        With strict it returns the reported aliyun-style HTTP 400 for any tool
-        lacking input_schema."""
-        stub = self.home / "recording-translator"
-        stub.write_text(
-            "#!/usr/bin/env python3\n"
-            "import sys, json, re\n"
-            "from http.server import BaseHTTPRequestHandler, HTTPServer\n" + FAKE_SERVER_NO_DNS +
-            f"record = {str(record)!r}\n"
-            "conf = open(sys.argv[2]).read()\n"
-            "port = int(re.search(r'^port: (\\d+)', conf, re.M).group(1))\n"
-            "class H(BaseHTTPRequestHandler):\n"
-            "    protocol_version = 'HTTP/1.1'\n"
-            "    def log_message(self, *a): pass\n"
-            "    def _json(self, obj, status=200):\n"
-            "        d = json.dumps(obj).encode()\n"
-            "        self.send_response(status)\n"
-            "        self.send_header('content-type', 'application/json')\n"
-            "        self.send_header('content-length', str(len(d)))\n"
-            "        self.end_headers()\n"
-            "        self.wfile.write(d)\n"
-            "    def do_GET(self):\n"
-            "        self._json({'data': []})\n"
+    def install_serving_stub_translator(self, record=None, *, strict=False):
+        """Serve the readiness listing; a recording stub also handles POST."""
+        post = "" if record is None else (
             "    def do_POST(self):\n"
             "        raw = self.rfile.read(int(self.headers.get('content-length') or 0))\n"
-            "        with open(record, 'ab') as fh:\n"
+            "        with open(self.record, 'ab') as fh:\n"
             "            fh.write(raw + b'\\n')\n"
             f"        strict = {strict!r}\n"
             "        if strict:\n"
@@ -572,7 +526,28 @@ class AdapterTest(unittest.TestCase):
             "        self._json({'type': 'message', 'role': 'assistant',\n"
             "                    'model': 'm-anthropic', 'content': [{'type': 'text', 'text': 'clean reply'}],\n"
             "                    'usage': {}})\n"
-            "HTTPServer(('127.0.0.1', port), H).serve_forever()\n")
+        )
+        stub = self.home / ("stub-translator" if record is None else "recording-translator")
+        stub.write_text(
+            "#!/usr/bin/env python3\n"
+            "import sys, json, re\n"
+            "from http.server import BaseHTTPRequestHandler, HTTPServer\n" + FAKE_SERVER_NO_DNS +
+            "conf = open(sys.argv[2]).read()\n"
+            "port = int(re.search(r'^port: (\\d+)', conf, re.M).group(1))\n"
+            "class H(BaseHTTPRequestHandler):\n"
+            "    protocol_version = 'HTTP/1.1'\n"
+            "    def log_message(self, *a): pass\n"
+            "    def _json(self, obj, status=200):\n"
+            "        d = json.dumps(obj).encode()\n"
+            "        self.send_response(status)\n"
+            "        self.send_header('content-type', 'application/json')\n"
+            "        self.send_header('content-length', str(len(d)))\n"
+            "        self.end_headers()\n"
+            "        self.wfile.write(d)\n"
+            "    def do_GET(self):\n"
+            "        self._json({'data': []})\n"
+            + (f"    record = {str(record)!r}\n" + post if record is not None else "")
+            + "HTTPServer(('127.0.0.1', port), H).serve_forever()\n")
         stub.chmod(0o755)
         self._install_fake_translator(stub)
 
@@ -633,14 +608,7 @@ class AdapterTest(unittest.TestCase):
             "}\n")
         # m-anthropic is known from the cache, so --print-config renders without
         # contacting the remote gateway.
-        cache = self.cache_file(base)
-        cache.parent.mkdir(parents=True, exist_ok=True)
-        cache.write_text(json.dumps({
-            "endpoint": base, "anthropic_path": "/v1/messages",
-            "thinking_probe": 2,
-            "rows": [{"model": "m-anthropic", "dialect": "anthropic",
-                      "note": "", "status": 200, "cap": None,
-                      "nothink": False, "id_recycle": False}]}))
+        self.seeded_cache(base=base)
         out = self.run_adapter("--print-config", "--model", "m-anthropic",
                                env={"NO_PROXY": "", "no_proxy": ""})
         self.assertEqual(out.returncode, 0, out.stderr)
@@ -705,13 +673,7 @@ class AdapterTest(unittest.TestCase):
         # A cached row, as after a real first launch: the config now carries
         # the credential entry, so the per-entry route (#585) is rendered and
         # must be redacted here too.
-        cache.parent.mkdir(parents=True, exist_ok=True)
-        cache.write_text(json.dumps({
-            "endpoint": base, "anthropic_path": "/v1/messages",
-            "thinking_probe": 2,
-            "rows": [{"model": "m-anthropic", "dialect": "anthropic",
-                      "note": "", "status": 200, "cap": None,
-                      "nothink": False, "id_recycle": False}]}))
+        self.seeded_cache(base=base)
         out = self.run_adapter("--print-config")
         self.assertEqual(out.returncode, 0, out.stderr)
         self.assertIn('proxy-url: "http://127.0.0.1:1/p"', out.stdout)
@@ -1101,13 +1063,7 @@ class AdapterTest(unittest.TestCase):
         # One tether per adapter now watches every child it starts (#29), so a
         # profile's own hooks build is covered by the same guarantee and the
         # whole session costs one tether process, not one per child.
-        cache = self.cache_file()
-        cache.parent.mkdir(parents=True, exist_ok=True)
-        cache.write_text(json.dumps({
-            "endpoint": self.base,
-            "rows": [{"model": "m-anthropic", "dialect": "anthropic",
-                      "note": "", "cap": 0, "nothink": False,
-                      "id_recycle": True, "status": 200}]}))
+        self.seeded_cache(id_recycle=True, legacy=True, cap=0)
         script = self.home / ".config/ccmorph/lib/ccmorph.sh"
         base_script = script.read_text()
 
@@ -1237,13 +1193,7 @@ class AdapterTest(unittest.TestCase):
             "port = int(re.search(r'^port: (\\d+)', conf, re.M).group(1))\n"
             "HTTPServer(('127.0.0.1', port), H).serve_forever()\n")
         translator.chmod(0o755)
-        cache = self.cache_file()
-        cache.parent.mkdir(parents=True, exist_ok=True)
-        cache.write_text(json.dumps({
-            "endpoint": self.base,
-            "rows": [{"model": "m-anthropic", "dialect": "anthropic",
-                      "note": "", "cap": 0, "nothink": False,
-                      "id_recycle": True, "status": 200}]}))
+        self.seeded_cache(id_recycle=True, legacy=True, cap=0)
         dead_shim = self.home / "dead-shim"
         dead_shim.write_text("#!/bin/sh\nexit 1\n")
         dead_shim.chmod(0o755)
@@ -1293,11 +1243,7 @@ class AdapterTest(unittest.TestCase):
             "HTTPServer(('127.0.0.1', port), H).serve_forever()\n")
         translator.chmod(0o755)
         self._install_fake_translator(translator)
-        cache = self.cache_file()
-        cache.parent.mkdir(parents=True, exist_ok=True)
-        cache.write_text(json.dumps({"endpoint": self.base, "rows": [
-            {"model": "m-anthropic", "dialect": "anthropic", "note": "", "cap": 0,
-             "nothink": False, "id_recycle": True, "status": 200}]}))
+        self.seeded_cache(id_recycle=True, legacy=True, cap=0)
         script = self.home / ".config/ccmorph/lib/ccmorph.sh"
         base = script.read_text()
         for extra in ("", '  print "CCMORPH_RANDOM_DEVICE_ID=1"\n'
@@ -1381,6 +1327,25 @@ class AdapterTest(unittest.TestCase):
             parent.wait(timeout=HANG_TIMEOUT)
             proc.wait(timeout=HANG_TIMEOUT)
 
+    @staticmethod
+    def web_search_request(shim_port, max_tokens, question):
+        import urllib.request
+
+        body = {
+            "model": "m-anthropic", "max_tokens": max_tokens,
+            "tools": [
+                {"name": "Read", "input_schema": {"type": "object"}},
+                {"type": "web_search_20250305", "name": "web_search", "max_uses": 8},
+            ],
+            "messages": [{"role": "user", "content": question}],
+        }
+        return urllib.request.Request(
+            f"http://127.0.0.1:{shim_port}/v1/messages",
+            data=json.dumps(body).encode(),
+            headers={"content-type": "application/json", "x-api-key": "stub-key",
+                     "anthropic-version": "2023-06-01"},
+            method="POST")
+
     def test_web_search_server_tool_is_not_forwarded_on_a_non_first_party_route(self):
         # A WebSearch turn on a translated gateway route: Claude Code declares
         # web_search_20250305 with no input_schema. A non-first-party upstream
@@ -1389,24 +1354,11 @@ class AdapterTest(unittest.TestCase):
         import urllib.request
         self.seeded_cache(id_recycle=True)
         record = self.home / "translator-bodies"
-        self.install_recording_stub_translator(record)
+        self.install_serving_stub_translator(record)
         proc, line = self.start_endpoint("--auto", "--model", "m-anthropic")
         self.assertTrue(line.startswith("PORT="), f"no PORT contract line: {line!r}")
         shim_port = int(line[5:])
-        body = {
-            "model": "m-anthropic", "max_tokens": 32,
-            "tools": [
-                {"name": "Read", "input_schema": {"type": "object"}},
-                {"type": "web_search_20250305", "name": "web_search", "max_uses": 8},
-            ],
-            "messages": [{"role": "user", "content": "q"}],
-        }
-        req = urllib.request.Request(
-            f"http://127.0.0.1:{shim_port}/v1/messages",
-            data=json.dumps(body).encode(),
-            headers={"content-type": "application/json", "x-api-key": "stub-key",
-                     "anthropic-version": "2023-06-01"},
-            method="POST")
+        req = self.web_search_request(shim_port, 32, "q")
         with urllib.request.urlopen(req, timeout=HANG_TIMEOUT) as r:
             self.assertEqual(r.status, 200)
         forwarded = [json.loads(line) for line in record.read_text().splitlines()]
@@ -1425,24 +1377,11 @@ class AdapterTest(unittest.TestCase):
         import urllib.request
         self.seeded_cache(id_recycle=True)
         record = self.home / "strict-translator-bodies"
-        self.install_recording_stub_translator(record, strict=True)
+        self.install_serving_stub_translator(record, strict=True)
         proc, line = self.start_endpoint("--auto", "--model", "m-anthropic")
         self.assertTrue(line.startswith("PORT="), f"no PORT contract line: {line!r}")
         shim_port = int(line[5:])
-        body = {
-            "model": "m-anthropic", "max_tokens": 64,
-            "tools": [
-                {"name": "Read", "input_schema": {"type": "object"}},
-                {"type": "web_search_20250305", "name": "web_search", "max_uses": 8},
-            ],
-            "messages": [{"role": "user", "content": "search today's market news"}],
-        }
-        req = urllib.request.Request(
-            f"http://127.0.0.1:{shim_port}/v1/messages",
-            data=json.dumps(body).encode(),
-            headers={"content-type": "application/json", "x-api-key": "stub-key",
-                     "anthropic-version": "2023-06-01"},
-            method="POST")
+        req = self.web_search_request(shim_port, 64, "search today's market news")
         with urllib.request.urlopen(req, timeout=HANG_TIMEOUT) as r:
             self.assertEqual(r.status, 200)
             reply = json.loads(r.read())
@@ -1683,16 +1622,7 @@ class AdapterTest(unittest.TestCase):
         # must refuse and say the step, not front a session that never picked
         # a model because another profile's launch once classified one.
         self._install_no_list_gateway()
-        cache = self.cache_file()
-        cache.parent.mkdir(parents=True, exist_ok=True)
-        cache.write_text(json.dumps({
-            "endpoint": self.base,
-            "anthropic_path": "/v1/messages",
-            "thinking_probe": 2,
-            "rows": [{"model": "m-anthropic", "dialect": "anthropic",
-                      "note": "", "cap": None, "nothink": False,
-                      "id_recycle": False, "status": 200}],
-        }))
+        self.seeded_cache()
         proc, line = self.start_endpoint("--auto")
         self.assertTrue(line.startswith("EXIT="), line)
         self.assertIn("offers no model list (HTTP 404)", line)
@@ -1758,14 +1688,7 @@ class AdapterTest(unittest.TestCase):
         # note, with status 404, because the refusal's own 402 was
         # overwritten by the later probes. Upgrading must not leave that row
         # between the person and the gateway's fresh answer.
-        cache = self.cache_file()
-        cache.parent.mkdir(parents=True, exist_ok=True)
-        cache.write_text(json.dumps({
-            "endpoint": self.base, "anthropic_path": "/v1/messages",
-            "thinking_probe": 2,
-            "rows": [{"model": "m-anthropic", "dialect": "unusable",
-                      "note": '{"error":"no route"}', "status": 404,
-                      "cap": None, "nothink": False, "id_recycle": False}]}))
+        self.seeded_cache(dialect="unusable", note='{"error":"no route"}', status=404)
         Gateway.message_refusal = (402, {"error": {"message":
             "Insufficient balance: top up your account to continue"}})
         out = self.run_adapter("--auto", "--model", "m-anthropic")

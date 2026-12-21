@@ -2297,13 +2297,17 @@ class PickerTTYTest(unittest.TestCase):
         self.assertEqual(self.field('eps', 'base_url'), 'https://api.deepseek.com/anthropic')
         self.assertIn('Next: ccmorph run eps', out)
 
-    def test_typing_anthropic_ranks_the_anthropic_row_first(self):
+    def real_fzf_env(self):
         real_fzf = shutil.which('fzf')
         if not real_fzf:
             self.skipTest('fzf is not installed; numbered fallback covered separately')
         env = self.env(fzf=True)
         (self.tmp / 'bin/fzf').unlink()
         env['PATH'] = str(Path(real_fzf).parent) + os.pathsep + env['PATH']
+        return env
+
+    def test_typing_anthropic_ranks_the_anthropic_row_first(self):
+        env = self.real_fzf_env()
         rc, out, missed = run_pty('ccmorph add demo', env, [
             (b'Sign-in method', b'\x1b[B' * 2 + b'\r'),
             (b'Provider', b'anthropic\r'),  # filter the list, accept the top match
@@ -2561,12 +2565,7 @@ class PickerTTYTest(unittest.TestCase):
         self.assertNotIn('old-secret', out)
 
     def test_real_keyboard_selects_one_item_and_escape_cancels(self):
-        real_fzf = shutil.which('fzf')
-        if not real_fzf:
-            self.skipTest('fzf is not installed; numbered fallback covered separately')
-        env = self.env(fzf=True)
-        (self.tmp / 'bin/fzf').unlink()
-        env['PATH'] = str(Path(real_fzf).parent) + os.pathsep + env['PATH']
+        env = self.real_fzf_env()
         env['ROWS'] = 'alpha\tFirst option\tFirst explanation\nbeta\tSecond option\tSecond explanation'
         command = 'picked=$(ccm_ui_select search "Keyboard check" "$ROWS") || exit $?; print -r -- "RESULT=$picked"'
         rc, out, missed = run_pty(command, env, [(b'Second option', b'\x1b[B\r')])
