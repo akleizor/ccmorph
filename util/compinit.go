@@ -2,34 +2,23 @@ package util
 
 import (
 	"io"
+	"iter"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"unicode/utf8"
 
 	"github.com/akleizor/ccmorph/util/paths"
 )
 
-// CompinitRuns reports whether the rc starts zsh's completion system: a line
-// that runs compinit, or the Oh My Zsh loader that runs it. A commented-out
-// compinit starts nothing, and naming the Oh My Zsh directory does not load
-// it, so neither counts (#449). The one owner of the rule (#555): doctor's
-// completion row asks it in-process and install.sh's hint asks it through
-// `util compinit-runs`, so the two verdicts cannot drift apart — the
-// installer's own zsh spelling of the scan once disagreed with doctor on an
-// rc whose last line has no trailing newline, on a user's extendedglob, and
-// on a # inside quotes.
-//
-// A \r is an ordinary word character to zsh (#582), so a CRLF rc's
-// `compinit\r` is a command zsh fails to find, and `autoload -Uz compinit\r`
-// marks a function named "compinit\r": a later intact compinit call finds no
-// function then, unless an intact autoload of compinit came first. An autoload
-// operand itself only marks the function for a later call, so it starts
-// nothing.
+// CompinitRuns statically detects compinit or the Oh My Zsh loader for doctor
+// and the installer. Autoload only declares the function. A CR is a word
+// byte in zsh, so a CR-tainted autoload cannot supply a later clean invocation.
 func CompinitRuns(rc []byte) bool {
 	autoloaded, misnamed := false, false
-	for _, code := range strings.Split(zshCode(string(rc)), "\n") {
-		for _, at := range occurrences(code, "compinit") {
+	for code := range strings.SplitSeq(zshCode(string(rc)), "\n") {
+		for at := range occurrences(code, "compinit") {
 			intact := !crTouches(code, at, at+len("compinit"))
 			switch {
 			case autoloadOperand(code, at):
@@ -39,7 +28,7 @@ func CompinitRuns(rc []byte) bool {
 				return true
 			}
 		}
-		for _, at := range occurrences(code, "oh-my-zsh.sh") {
+		for at := range occurrences(code, "oh-my-zsh.sh") {
 			if !crTouches(code, at, at+len("oh-my-zsh.sh")) {
 				return true
 			}
@@ -48,18 +37,16 @@ func CompinitRuns(rc []byte) bool {
 	return false
 }
 
-// occurrences returns every position where code carries word. A word inside a
-// quoted string counts: the parser answers what a line carries, with the loose
-// edge the quoted shapes have always pinned (#555).
-func occurrences(code, word string) []int {
-	var at []int
-	for from := 0; ; {
-		i := strings.Index(code[from:], word)
-		if i < 0 {
-			return at
+// occurrences includes mentions inside quotes (#555).
+func occurrences(code, word string) iter.Seq[int] {
+	return func(yield func(int) bool) {
+		for from := 0; ; {
+			i := strings.Index(code[from:], word)
+			if i < 0 || !yield(from+i) {
+				return
+			}
+			from += i + 1
 		}
-		at = append(at, from+i)
-		from += i + 1
 	}
 }
 
@@ -100,54 +87,46 @@ func autoloadOperand(code string, at int) bool {
 	return len(fields) > 0 && fields[0] == "autoload"
 }
 
-// commandStart returns where the command segment containing at begins: after
-// the last unquoted separator before it. A quoted ; or | is part of a word,
-// not a boundary, so a compinit a quoted string carries keeps the segment its
-// first word gives it.
 func commandStart(code string, at int) int {
-	var quote byte
 	start := 0
-	for i := 0; i < at; i++ {
-		c := code[i]
-		switch {
-		case c == '\\' && quote != '\'':
-			i++ // the next byte is quoted, not syntax
-		case quote != 0:
-			if c == quote {
-				quote = 0
-			}
-		case c == '\'' || c == '"':
-			quote = c
-		case c == ';', c == '&', c == '|', c == '(', c == ')':
+	for i, c := range unquoted(code[:at]) {
+		if strings.ContainsRune(";&|()", rune(c)) {
 			start = i + 1
 		}
 	}
 	return start
 }
 
-// zshCode is rc with each comment cut out where zsh's lexer cuts one (#582)
-// and each backslash-newline removed, as zsh joins the two lines. It reads the
-// whole file, not one line at a time, because zsh does: a quote, a $( ), an
-// array or a case statement opened on one line is still open on the next, so
-// a closing ) there returns to the word it belongs to and a # after it is that
-// word's byte, not a comment.
-//
-// Where zsh reads commands, a # is a comment only where a token begins: at a
-// line's start, after a blank, after an unquoted ; & | or newline, after the )
-// that ends a subshell or an array, and after a ( zsh reads as syntax (a
-// subshell in command position, the ( of an array assignment such as fpath=(
-// or local -a a=( ). A command substitution's own commands ($( ), <( ), >( ),
-// =( ), ` `) take comments too, but its closing ) or ` leaves the word around
-// it going on. Nothing inside a word starts a token: an escaped byte (x\;#,
-// x\ #) is a word byte, and so is everything zsh reads as text, not commands:
-// a quoted string (', ", $'...'), ${...}, a word's own parentheses ((#i), a
-// (#qN) qualifier, $(( )) arithmetic) and a case pattern. Text runs nothing,
-// so a mention of compinit in it is answered as the scan before #582 answered
-// it (#555): a line's text from an unquoted # at the line's start or after a
-// blank is cut, the rest of the text counts. A here-document body is not rc
-// commands at all, so it is cut, all but the $( ) and ` ` an unquoted one
-// expands, which run (heredocBody). A case statement ends at esac or }, as
-// zsh's does, whether it opened with in or {.
+// unquoted applies the historical line-based quote and escape rules used for
+// detecting command separators and comments in text, not for lexing zsh code.
+func unquoted(line string) iter.Seq2[int, byte] {
+	return func(yield func(int, byte) bool) {
+		var quote byte
+		for i := 0; i < len(line); i++ {
+			c := line[i]
+			switch {
+			case c == '\\' && quote != '\'':
+				i++
+			case quote != 0:
+				if c == quote {
+					quote = 0
+				}
+			case c == '\'' || c == '"':
+				quote = c
+			default:
+				if !yield(i, c) {
+					return
+				}
+			}
+		}
+	}
+}
+
+// zshCode removes comments and line continuations without executing the rc.
+// In commands, only a # at a token boundary starts a comment. Quotes, glob
+// groups and substitutions can span lines, and the end of a substitution
+// continues its enclosing word. Text keeps the historical per-line comment
+// rule (#555); here-documents contribute only executable substitutions.
 func zshCode(rc string) string {
 	l := newLexer(rc)
 	l.run()
@@ -855,14 +834,8 @@ func substEnd(src string, from int) int {
 	return -1
 }
 
-// ansiDecode returns the text of a $'...' decoded as zsh decodes it: \a \b
-// \e \E \f \n \r \t \v, an octal \NNN (up to three digits), \xHH (up to two),
-// \uHHHH and \UHHHHHHHH (written as UTF-8), \C-x for a control byte and \M-x
-// for a meta byte (the - is optional; a \M- after a \C- applies first, and
-// both wait past a \u or \U for the next byte), and any other \X is X. An escape with
-// no digits after it (\x, \u) is a NUL byte, as it is to zsh, so a
-// here-document delimiter spelled $'E\x46' or $'\u0045OF' ends where zsh ends
-// it.
+// ansiDecode decodes a zsh $'...' delimiter. Unknown escapes lose their
+// backslash; numeric escapes with no digits become NUL.
 func ansiDecode(s string) string {
 	var b []byte
 	control, meta := false, 0 // meta: 1 applies after control, 2 before it
@@ -871,22 +844,8 @@ func ansiDecode(s string) string {
 		if c == '\\' && k+1 < len(s) {
 			k++
 			switch e := s[k]; e {
-			case 'a':
-				c = '\a'
-			case 'b':
-				c = '\b'
 			case 'e', 'E':
 				c = 0x1b
-			case 'f':
-				c = '\f'
-			case 'n':
-				c = '\n'
-			case 'r':
-				c = '\r'
-			case 't':
-				c = '\t'
-			case 'v':
-				c = '\v'
 			case 'C', 'M':
 				if k+1 < len(s) && s[k+1] == '-' {
 					k++
@@ -905,69 +864,53 @@ func ansiDecode(s string) string {
 				if e == 'U' {
 					digits = 8
 				}
-				var n rune
-				for used := 0; used < digits && k+1 < len(s) && hexDigit(s[k+1]) >= 0; used++ {
-					n = n*16 + rune(hexDigit(s[k+1]))
-					k++
-				}
-				b = utf8.AppendRune(b, n)
+				n, used := ansiNumber(s[k+1:], 16, digits)
+				b = utf8.AppendRune(b, rune(n))
+				k += used
 				continue
 			case 'x':
-				n := 0
-				for used := 0; used < 2 && k+1 < len(s) && hexDigit(s[k+1]) >= 0; used++ {
-					n = n*16 + hexDigit(s[k+1])
-					k++
-				}
-				c = byte(n)
+				n, used := ansiNumber(s[k+1:], 16, 2)
+				c, k = byte(n), k+used
 			case '0', '1', '2', '3', '4', '5', '6', '7':
-				n := int(e - '0')
-				for used := 1; used < 3 && k+1 < len(s) && '0' <= s[k+1] && s[k+1] <= '7'; used++ {
-					n = n*8 + int(s[k+1]-'0')
-					k++
-				}
-				c = byte(n)
+				n, used := ansiNumber(s[k:], 8, 3)
+				c, k = byte(n), k+used-1
 			default:
 				c = e
+				if i := strings.IndexByte("abfnrtv", c); i >= 0 {
+					c = "\a\b\f\n\r\t\v"[i]
+				}
 			}
 		}
+		if meta == 2 {
+			c |= 0x80
+		}
+		if control {
+			if c == '?' {
+				c = 0x7f
+			} else {
+				c &= 0x9f
+			}
+		}
+		if meta == 1 {
+			c |= 0x80
+		}
 		b = append(b, c)
-		b, control, meta = controlMeta(b, control, meta)
+		control, meta = false, 0
 	}
 	return string(b)
 }
 
-// controlMeta applies a pending \C- and \M- to the byte just written, as zsh
-// does: control keeps the low five bits (\C-? is DEL), meta sets the high bit,
-// first when it was asked for after the control.
-func controlMeta(b []byte, control bool, meta int) ([]byte, bool, int) {
-	last := len(b) - 1
-	if meta == 2 {
-		b[last] |= 0x80
+func ansiNumber(s string, base, width int) (uint64, int) {
+	digits := "01234567"
+	if base == 16 {
+		digits = "0123456789abcdefABCDEF"
 	}
-	if control {
-		if b[last] == '?' {
-			b[last] = 0x7f
-		} else {
-			b[last] &= 0x9f
-		}
+	i := 0
+	for i < min(len(s), width) && strings.IndexByte(digits, s[i]) >= 0 {
+		i++
 	}
-	if meta == 1 {
-		b[last] |= 0x80
-	}
-	return b, false, 0
-}
-
-// hexDigit is the value of the hex digit c, or -1 when c is not one.
-func hexDigit(c byte) int {
-	switch {
-	case '0' <= c && c <= '9':
-		return int(c - '0')
-	case 'a' <= c && c <= 'f':
-		return int(c-'a') + 10
-	case 'A' <= c && c <= 'F':
-		return int(c-'A') + 10
-	}
-	return -1
+	n, _ := strconv.ParseUint(s[:i], base, 32)
+	return n, i
 }
 
 // newline reads the bodies of the here-documents queued on the line the
@@ -1027,19 +970,8 @@ func (l *lexer) heredocBody(from, to int, quoted bool) {
 // the line's start or after a blank, reading quotes on that line alone. It is
 // -1 when the line has none.
 func textComment(line string) int {
-	var quote byte
-	for i := 0; i < len(line); i++ {
-		c := line[i]
-		switch {
-		case c == '\\' && quote != '\'':
-			i++
-		case quote != 0:
-			if c == quote {
-				quote = 0
-			}
-		case c == '\'' || c == '"':
-			quote = c
-		case c == '#' && (i == 0 || line[i-1] == ' ' || line[i-1] == '\t'):
+	for i, c := range unquoted(line) {
+		if c == '#' && (i == 0 || line[i-1] == ' ' || line[i-1] == '\t') {
 			return i
 		}
 	}
