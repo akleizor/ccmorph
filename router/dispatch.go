@@ -22,10 +22,13 @@ const (
 )
 
 type launchPolicy struct {
-	task              string
-	budget, remaining float64
-	explicit          bool
-	retries           int
+	task                 string
+	budget, remaining    float64
+	explicit             bool
+	retries              int
+	args                 []string
+	sessionFlag, session string
+	jsonResult           bool
 }
 
 func dispatchPolicy(r Request) (launchPolicy, error) {
@@ -47,15 +50,42 @@ func dispatchPolicy(r Request) (launchPolicy, error) {
 		}
 		p.budget = usd
 	}
-	if r.ResumeOnTransient {
-		for _, arg := range r.ClaudeArgs {
-			flag, _, _ := strings.Cut(arg, "=")
-			if slices.Contains([]string{"--resume", "-r", "--continue", "-c", "--session-id", "--fork-session", "--no-session-persistence", "--output-format"}, flag) {
-				return p, fmt.Errorf("--resume-on-transient conflicts with %s", flag)
+	if !r.ResumeOnTransient {
+		p.args = r.ClaudeArgs
+		return p, nil
+	}
+	// Keep session selection separate so a continuation replaces it, never appends to it.
+	for i := 0; i < len(r.ClaudeArgs); i++ {
+		arg := r.ClaudeArgs[i]
+		flag, value, inline := strings.Cut(arg, "=")
+		switch flag {
+		case "--continue", "-c", "--fork-session", "--no-session-persistence":
+			return p, fmt.Errorf("--resume-on-transient conflicts with %s", flag)
+		case "--output-format", "--resume", "-r", "--session-id":
+			if !inline && i+1 < len(r.ClaudeArgs) {
+				i++
+				value = r.ClaudeArgs[i]
 			}
+			if flag == "--output-format" {
+				if value != "json" {
+					return p, fmt.Errorf("--resume-on-transient only supports --output-format json or default output")
+				}
+				p.jsonResult = true
+			} else {
+				if p.session != "" || !validSessionID(value) {
+					return p, fmt.Errorf("--resume-on-transient requires a single session ID with %s", flag)
+				}
+				p.sessionFlag, p.session = flag, value
+			}
+		default:
+			p.args = append(p.args, arg)
 		}
 	}
 	return p, nil
+}
+
+func validSessionID(id string) bool {
+	return util.ValidTaskTag(id) && !strings.HasPrefix(id, "-")
 }
 
 func (p *launchPolicy) check() *Outcome {
@@ -89,6 +119,9 @@ func workerFailure(c Config, w workerRun, resume bool) string {
 	}
 	text := w.answer + "\n" + w.errText
 	failed := w.status != 0 || w.isError || w.apiError != ""
+	if !failed && w.answer == "" && w.out != "" && strings.TrimSpace(w.errText) == "" {
+		return "" // A structured result can have no plain text.
+	}
 	if failed || cliErrorPrefix.MatchString(text) {
 		if refusalError.MatchString(text) || refusalError.MatchString(w.apiError) {
 			return "refusal"
@@ -106,8 +139,12 @@ var retryAfter = time.After
 // A transient retry is another turn on this route, not an account failover.
 // Once a tool ran, only a continuation can safely replace the failed turn.
 func (p *launchPolicy) run(ctx context.Context, c Config, r Request, pick *Option, cwd, job string, deadline time.Time) (workerRun, string) {
-	args, prompt := r.ClaudeArgs, r.Prompt
-	acted, resuming := false, false
+	args, prompt, session := p.args, r.Prompt, p.session
+	if session != "" {
+		args = append(slices.Clone(p.args), p.sessionFlag, session)
+	}
+	resumable := session != "" && p.sessionFlag != "--session-id"
+	acted := false
 	for {
 		if ctx.Err() != nil {
 			return workerRun{status: 124}, "timeout"
@@ -118,7 +155,11 @@ func (p *launchPolicy) run(ctx context.Context, c Config, r Request, pick *Optio
 		if ctx.Err() != nil {
 			return w, "timeout"
 		}
+		// Classify the decoded text first: JSON metadata can contain numbers like 503.
 		kind := workerFailure(c, w, r.ResumeOnTransient)
+		if p.jsonResult {
+			w.answer = w.out
+		}
 		switch kind {
 		case "refusal":
 			w.status = ExitRefusal
@@ -127,11 +168,16 @@ func (p *launchPolicy) run(ctx context.Context, c Config, r Request, pick *Optio
 			if p.retries >= r.MaxRetries {
 				return w, kind
 			}
-			if util.ValidTaskTag(w.session) && !strings.HasPrefix(w.session, "-") {
-				args = append(slices.Clone(r.ClaudeArgs), "--resume", w.session)
+			if validSessionID(w.session) {
+				session = w.session
+				resumable = true
+			} else if acted && session != "" {
+				resumable = true
+			}
+			if resumable {
+				args = append(slices.Clone(p.args), "--resume", session)
 				prompt = "Continue from the interrupted turn without repeating completed work."
-				resuming = true
-			} else if acted && !resuming {
+			} else if acted {
 				return w, kind
 			}
 			select {

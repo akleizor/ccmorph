@@ -65,9 +65,11 @@ runs, no route is reserved, and report counts nothing for the preview.
                 Requires a valid tag. Sets CCMORPH_BUDGET_REMAINING_USD;
                 does not reserve funds or stop running or concurrent workers.
   --resume-on-transient  retry network, 429 and 5xx failures on the same route
-                with exponential backoff. Resume a reported session; replay
-                the brief only before tool use. Requires default output and
-                no caller-supplied session flags.
+                with exponential backoff. Resume the reported or supplied session;
+                replay the brief only before tool use. Supports default output or
+                --output-format json (optional --json-schema), and one of
+                --session-id ID, --resume ID or -r ID. Incompatible with
+                --continue/-c, --fork-session and --no-session-persistence.
   --max-retries N  additional transient attempts (default 2 with resume, 0 allowed)
   -- FLAGS      pass FLAGS to the worker's claude; --model, --effort, -p
                 and a second -- belong to the dispatch and are refused there.

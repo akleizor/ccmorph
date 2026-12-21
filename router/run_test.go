@@ -527,6 +527,93 @@ func TestDispatchTaskAdmissionAndResume(t *testing.T) {
 	}
 }
 
+func TestDispatchJSONResume(t *testing.T) {
+	const schema = `{"type": "object"}`
+	const success = `{"type":"result", "session_id":"reported","structured_output":{"ok":true},"result":"","is_error":false,"total_cost_usd":0.0100}`
+	const failure = `{"type":"result","is_error":true,"result":"API Error: 503"}`
+	const tool = `{"type":"assistant","message":{"content":[{"type":"tool_use"}]}}` + "\n"
+	const refusal = `{"type":"result","stop_reason":"refusal","result":"declined"}`
+	const resume = "--resume reported -p Continue"
+	old := retryAfter
+	t.Cleanup(func() { retryAfter = old })
+	retryAfter = func(time.Duration) <-chan time.Time { return time.After(0) }
+	for _, tc := range []struct {
+		name, flags, first, retry, out string
+		status                         int
+	}{
+		{"replay brief", "--output-format json", failure, "-p brief", success, 0},
+		{"resume after tool", "--output-format=json", tool + `{"type":"result","session_id":"reported","is_error":true,"result":"503"}`, resume, success, 0},
+		{"replay session id before tool", "--output-format json --session-id initial", failure, "--session-id initial -p brief", success, 0},
+		{"swap session id", "--output-format json --session-id initial", tool + failure, "--resume initial -p Continue", success, 0},
+		{"keep resume", "--output-format json --resume initial", tool + failure, "--resume initial -p Continue", success, 0},
+		{"prefer reported", "--output-format=json -r initial", `{"type":"system","session_id":"reported"}` + "\n" + tool + failure, resume, success, 0},
+		{"refusal", "--output-format json", refusal, "", refusal, ExitRefusal},
+		{"budget", "--output-format=json", failure, "", "", ExitBudgetExceeded},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dispatchEnv(t)
+			t.Setenv("CCMORPH_TASK", "")
+			t.Setenv("FIRST", tc.first)
+			t.Setenv("SUCCESS", success)
+			fakeWorker(t, `state="$XDG_STATE_HOME"
+ printf '%s\n' "$*" >> "$state/runs"
+ if [ -f "$state/started" ]; then
+   printf '%s\n' "$SUCCESS"
+ else
+   touch "$state/started"
+   mkdir -p "$state/ccmorph/usage"
+   echo '{"task":"build","complete":true,"timestamp":"2025-01-01T00:00:00Z","usage":{"cost":1}}' > "$state/ccmorph/usage/first.json"
+   printf '%s\n' "$FIRST"
+ fi`)
+			budget := "2"
+			if tc.status == ExitBudgetExceeded {
+				budget = "1"
+			}
+			args := []string{"dispatch", "--no-decider", "--id", "build", "--budget", budget, "--resume-on-transient", "brief", "--", "--json-schema", schema}
+			var out, diag bytes.Buffer
+			code := Main(append(args, strings.Fields(tc.flags)...), nil, &out, &diag)
+			want := tc.out
+			if want != "" {
+				want += "\n"
+			}
+			if code != tc.status || out.String() != want {
+				t.Fatalf("exit %d out %q stderr %q", code, out.String(), diag.String())
+			}
+			data, err := os.ReadFile(filepath.Join(os.Getenv("XDG_STATE_HOME"), "runs"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			runs := strings.Split(strings.TrimSpace(string(data)), "\n")
+			_, initial, _ := strings.Cut(tc.flags, "json")
+			wantArgs := []string{strings.TrimSpace(initial + " -p brief")}
+			if tc.retry != "" {
+				wantArgs = append(wantArgs, tc.retry)
+			}
+			if len(runs) != len(wantArgs) {
+				t.Fatalf("unexpected launches: %q", runs)
+			}
+			for i, run := range runs {
+				if strings.Count(run, "--output-format") != 1 || !strings.Contains(run, "--output-format stream-json --verbose") ||
+					!strings.Contains(run, "--json-schema "+schema+" "+wantArgs[i]) || strings.Count(run, "--resume ")+strings.Count(run, "--session-id ")+strings.Count(run, " -r ") > 1 {
+					t.Errorf("unexpected worker args: %s", run)
+				}
+			}
+		})
+	}
+}
+
+func TestDispatchResumeConflicts(t *testing.T) {
+	for _, flags := range []string{"--output-format stream-json", "--output-format=text", "--output-format", "--no-session-persistence", "--fork-session", "--continue", "-c", "--resume", "--session-id a -r b"} {
+		t.Run(flags, func(t *testing.T) {
+			args := []string{"dispatch", "--resume-on-transient", "brief", "--"}
+			var diag bytes.Buffer
+			if code := Main(append(args, strings.Fields(flags)...), nil, io.Discard, &diag); code != 2 || !strings.Contains(diag.String(), "--resume-on-transient") {
+				t.Fatalf("exit %d stderr %q", code, diag.String())
+			}
+		})
+	}
+}
+
 func TestDispatchBudgetBlocksBeforeLaunch(t *testing.T) {
 	dispatchEnv(t)
 	t.Setenv("CCMORPH_TASK", "build")
