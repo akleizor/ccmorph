@@ -21,6 +21,11 @@ func dispatchEnv(t *testing.T) {
 	t.Setenv("CCMORPH_STATE_DIR", root)
 	t.Setenv("XDG_STATE_HOME", state)
 	t.Setenv(WorkerEnv, "")
+	// A dispatch started from a budgeted session inherits its task and cap, and
+	// dispatchPolicy rejects a positive budget with no valid task before it reads
+	// any flag: pin both, or the suite only passes from a home that launches unbudgeted.
+	t.Setenv("CCMORPH_TASK", "")
+	t.Setenv("CCMORPH_BUDGET_USD", "")
 	for _, a := range []string{"OPUS", "SONNET", "HAIKU"} {
 		t.Setenv(modelid.TierEnvKey(a), "")
 	}

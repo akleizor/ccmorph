@@ -546,6 +546,11 @@ func TestDispatchJSONResume(t *testing.T) {
 		{"replay session id before tool", "--output-format json --session-id initial", failure, "--session-id initial -p brief", success, 0},
 		{"swap session id", "--output-format json --session-id initial", tool + failure, "--resume initial -p Continue", success, 0},
 		{"keep resume", "--output-format json --resume initial", tool + failure, "--resume initial -p Continue", success, 0},
+		{"resume-pre-tool-keeps-brief", "--output-format json --resume initial", failure, "--resume initial -p brief", success, 0},
+		{"short-r-pre-tool-keeps-brief", "--output-format=json -r initial", failure, "-r initial -p brief", success, 0},
+		{"echoed-session-keeps-brief", "--output-format json --resume initial", `{"type":"result","session_id":"initial","is_error":true,"result":"API Error: 503"}`, "--resume initial -p brief", success, 0},
+		{"session-id-echo-keeps-flag-and-brief", "--output-format json --session-id initial", `{"type":"result","session_id":"initial","is_error":true,"result":"API Error: 503"}`, "--session-id initial -p brief", success, 0},
+		{"reported-pre-tool-resumes-new", "--output-format json --resume initial", `{"type":"result","session_id":"reported","is_error":true,"result":"API Error: 503"}`, "--resume reported -p Continue", success, 0},
 		{"prefer reported", "--output-format=json -r initial", `{"type":"system","session_id":"reported"}` + "\n" + tool + failure, resume, success, 0},
 		{"refusal", "--output-format json", refusal, "", refusal, ExitRefusal},
 		{"budget", "--output-format=json", failure, "", "", ExitBudgetExceeded},
@@ -605,6 +610,10 @@ func TestDispatchJSONResume(t *testing.T) {
 func TestDispatchResumeConflicts(t *testing.T) {
 	for _, flags := range []string{"--output-format stream-json", "--output-format=text", "--output-format", "--no-session-persistence", "--fork-session", "--continue", "-c", "--resume", "--session-id a -r b"} {
 		t.Run(flags, func(t *testing.T) {
+			// The policy reads task and budget from the launch env before it scans for
+			// conflicts; pin them so a session that carries a budget reaches the refusal.
+			t.Setenv("CCMORPH_TASK", "")
+			t.Setenv("CCMORPH_BUDGET_USD", "")
 			args := []string{"dispatch", "--resume-on-transient", "brief", "--"}
 			var diag bytes.Buffer
 			if code := Main(append(args, strings.Fields(flags)...), nil, io.Discard, &diag); code != 2 || !strings.Contains(diag.String(), "--resume-on-transient") {

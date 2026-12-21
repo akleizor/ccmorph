@@ -30,6 +30,9 @@ func hookEnv(t *testing.T, enabled bool) string {
 	t.Setenv("XDG_STATE_HOME", state)
 	t.Setenv(WorkerEnv, "")
 	t.Setenv("CCMORPH_EDGE_ROUTE_ENV", "") // the suite may itself run inside an edge session
+	// or inside a budgeted dispatch: the launch env's task and cap reach dispatchPolicy.
+	t.Setenv("CCMORPH_TASK", "")
+	t.Setenv("CCMORPH_BUDGET_USD", "")
 	t.Setenv("HTTPS_PROXY", "")
 	t.Setenv("https_proxy", "")
 	t.Setenv(agentproxy.DirEnv, "") // or inside a session behind the agent proxy

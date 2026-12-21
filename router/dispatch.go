@@ -143,7 +143,9 @@ func (p *launchPolicy) run(ctx context.Context, c Config, r Request, pick *Optio
 	if session != "" {
 		args = append(slices.Clone(p.args), p.sessionFlag, session)
 	}
-	resumable := session != "" && p.sessionFlag != "--session-id"
+	// A caller's --resume names an existing session; a continuation prompt fits only a turn
+	// this run actually interrupted (a tool ran) or a session id the CLI newly reported.
+	resumable := false
 	acted := false
 	for {
 		if ctx.Err() != nil {
@@ -168,7 +170,7 @@ func (p *launchPolicy) run(ctx context.Context, c Config, r Request, pick *Optio
 			if p.retries >= r.MaxRetries {
 				return w, kind
 			}
-			if validSessionID(w.session) {
+			if validSessionID(w.session) && w.session != session {
 				session = w.session
 				resumable = true
 			} else if acted && session != "" {
