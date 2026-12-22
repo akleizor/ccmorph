@@ -275,12 +275,25 @@ var (
 )
 
 func tetherImpl(exe string, child *proc, state string) {
+	_ = watchChild(exe, child.cmd.Process.Pid, state)
+}
+
+// WatchChild gives a bridge the same parent-death protection as an adapter.
+func WatchChild(pid int) error {
+	exe, err := os.Executable()
+	if err != nil {
+		return err
+	}
+	return watchChild(exe, pid, "")
+}
+
+func watchChild(exe string, pid int, state string) error {
 	tetherMu.Lock()
 	defer tetherMu.Unlock()
 	if tetherIn == nil {
 		r, w, err := os.Pipe()
 		if err != nil {
-			return
+			return err
 		}
 		cmd := exec.Command(exe, "tether", strconv.Itoa(os.Getpid()), state)
 		cmd.Stdin = r
@@ -291,14 +304,15 @@ func tetherImpl(exe string, child *proc, state string) {
 		r.Close()
 		if err != nil {
 			w.Close()
-			return
+			return err
 		}
 		go cmd.Wait()
 		tetherIn = w
 	}
 	// The pipe is close-on-exec, so no child inherits it: it reaches EOF only
 	// when the adapter itself goes.
-	fmt.Fprintf(tetherIn, "%d\n", child.cmd.Process.Pid)
+	_, err := fmt.Fprintf(tetherIn, "%d\n", pid)
+	return err
 }
 
 // shimArgv is the command line of a shim run as its own executable.

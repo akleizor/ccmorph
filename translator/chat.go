@@ -25,7 +25,7 @@ type chatTurn struct {
 	extras  map[*block]object
 }
 
-func (chatCodec) endpoint(c *snapshot) string {
+func (chatCodec) endpoint(c *snapshot, _ ModelRoute, _ bool) string {
 	return c.OpenAIBase + "/chat/completions"
 }
 
@@ -152,7 +152,7 @@ func normalizeGeminiSignatures(calls []object, details []any) {
 		// Copy on write: the cached maps may be in use by concurrent replays.
 		g := object{}
 		maps.Copy(g, google)
-		g["thought_signature"] = "skip_thought_signature_validator"
+		g["thought_signature"] = unsignedGeminiCall
 		x := object{}
 		maps.Copy(x, extra)
 		x["google"] = g

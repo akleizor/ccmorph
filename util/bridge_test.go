@@ -14,6 +14,7 @@ import (
 	"strings"
 	"syscall"
 	"testing"
+	"time"
 )
 
 // requireLoopback skips a test whose subject must bind a loopback port, but only
@@ -61,6 +62,8 @@ class H(http.server.BaseHTTPRequestHandler):
         ok = self.headers.get('Authorization') == 'Bearer ' + key
         seen[0] += 1
         self.send_response(200 if ok else 401)
+        self.send_header('X-Child-Pid', str(os.getpid()))
+        self.send_header('X-Child-Port', str(port))
         if 'AGENT_DISPATCH_JOB' in os.environ:
             self.send_header('X-Job-Tagged', 'yes')
         self.end_headers()
@@ -70,63 +73,91 @@ http.server.HTTPServer(('127.0.0.1', port), H).serve_forever()
 `
 
 func TestBridgeStartsServesAndStops(t *testing.T) {
-	requireLoopback(t) // the fake bridge answers on a bound port
-	if _, err := exec.LookPath("python3"); err != nil {
-		t.Skip("python3 needed for the fake bridge")
-	}
-	dir := t.TempDir()
-	t.Setenv("TMPDIR", dir)
-	t.Setenv("AGENT_DISPATCH_JOB", "starter-job")
-	bin := filepath.Join(dir, "cliproxyapi")
-	os.WriteFile(bin, []byte(fakeBridge), 0o755)
-	auth := filepath.Join(dir, "auth")
-	os.MkdirAll(auth, 0o700)
-	cred := filepath.Join(auth, "c.json")
-	os.WriteFile(cred, []byte("{}"), 0o644)
+	for _, stop := range []string{"terminate supervisor", "child crash"} {
+		t.Run(stop, func(t *testing.T) {
+			requireLoopback(t) // the fake bridge answers on a bound port
+			if _, err := exec.LookPath("python3"); err != nil {
+				t.Skip("python3 needed for the fake bridge")
+			}
+			dir := t.TempDir()
+			t.Setenv("TMPDIR", dir)
+			t.Setenv("AGENT_DISPATCH_JOB", "starter-job")
+			bin := filepath.Join(dir, "cliproxyapi")
+			os.WriteFile(bin, []byte(fakeBridge), 0o755)
+			auth := filepath.Join(dir, "auth")
+			os.MkdirAll(auth, 0o700)
+			cred := filepath.Join(auth, "c.json")
+			os.WriteFile(cred, []byte("{}"), 0o644)
 
-	var out, errw bytes.Buffer
-	if rc := bridgeStart([]string{"p", bin, auth, filepath.Join(dir, "log")}, nil, &out, &errw); rc != 0 {
-		t.Fatalf("rc=%d err=%s", rc, errw.String())
-	}
-	got := map[string]string{}
-	for _, l := range strings.Split(strings.TrimSpace(out.String()), "\n") {
-		k, v, _ := strings.Cut(l, "=")
-		got[k] = v
-	}
-	if len(got["KEY"]) != 32 || got["PORT"] == "" || got["PID"] == "" {
-		t.Fatalf("bad handoff %q", out.String())
-	}
-	req, _ := http.NewRequest("GET", "http://127.0.0.1:"+got["PORT"]+"/v1/models", nil)
-	req.Header.Set("Authorization", "Bearer "+got["KEY"])
-	resp, err := (&http.Client{Transport: &http.Transport{Proxy: nil}}).Do(req)
-	if err != nil {
-		t.Fatal(err)
-	}
-	body, _ := io.ReadAll(resp.Body)
-	resp.Body.Close()
-	if !strings.Contains(string(body), `"id":"m"`) {
-		t.Fatalf("ready before the bridge named a model: %s", body)
-	}
-	if fi, _ := os.Stat(filepath.Join(got["TMPDIR"], "config.yaml")); fi.Mode().Perm() != 0o600 {
-		t.Fatalf("rendered config must be 0600")
-	}
-	pid, _ := strconv.Atoi(got["PID"])
-	pgid, groupErr := syscall.Getpgid(pid)
-	bridgeStop(pid, got["TMPDIR"], auth)
-	if resp.Header.Get("X-Job-Tagged") != "" {
-		t.Error("a shared bridge must not carry the starter's dispatch cleanup tag")
-	}
-	if groupErr != nil || pgid == syscall.Getpgrp() {
-		t.Errorf("shared bridge must survive signals to its starter's process group: bridge group=%d, starter group=%d, err=%v", pgid, syscall.Getpgrp(), groupErr)
-	}
-	if syscall.Kill(pid, 0) == nil {
-		t.Fatal("bridge must be gone after stop")
-	}
-	if _, err := os.Stat(got["TMPDIR"]); err == nil {
-		t.Fatal("rendered config dir must be removed")
-	}
-	if fi, _ := os.Stat(cred); fi.Mode().Perm() != 0o600 {
-		t.Fatal("credentials must be re-tightened to 0600")
+			var out, errw bytes.Buffer
+			if rc := bridgeStart([]string{"p", bin, auth, filepath.Join(dir, "log")}, nil, &out, &errw); rc != 0 {
+				t.Fatalf("rc=%d err=%s", rc, errw.String())
+			}
+			got := map[string]string{}
+			for _, l := range strings.Split(strings.TrimSpace(out.String()), "\n") {
+				k, v, _ := strings.Cut(l, "=")
+				got[k] = v
+			}
+			if len(got["KEY"]) != 32 || got["PORT"] == "" || got["PID"] == "" {
+				t.Fatalf("bad handoff %q", out.String())
+			}
+			pid, _ := strconv.Atoi(got["PID"])
+			defer func() {
+				if pid > 0 {
+					bridgeStop(pid, got["TMPDIR"], auth)
+				}
+			}()
+			req, _ := http.NewRequest("GET", "http://127.0.0.1:"+got["PORT"]+"/v1/models", nil)
+			req.Header.Set("Authorization", "Bearer "+got["KEY"])
+			resp, err := (&http.Client{Transport: &http.Transport{Proxy: nil}}).Do(req)
+			if err != nil {
+				t.Fatal(err)
+			}
+			body, _ := io.ReadAll(resp.Body)
+			resp.Body.Close()
+			if !strings.Contains(string(body), `"id":"m"`) {
+				t.Fatalf("ready before the bridge named a model: %s", body)
+			}
+			if fi, _ := os.Stat(filepath.Join(got["TMPDIR"], "config.yaml")); fi.Mode().Perm() != 0o600 {
+				t.Fatalf("rendered config must be 0600")
+			}
+			child, err := strconv.Atoi(resp.Header.Get("X-Child-Pid"))
+			if err != nil || child <= 0 || child == pid || resp.Header.Get("X-Child-Port") == got["PORT"] {
+				t.Fatalf("expected private provider, got %v", resp.Header)
+			}
+			pgid, groupErr := syscall.Getpgid(pid)
+			if stop == "child crash" {
+				if err := syscall.Kill(child, syscall.SIGKILL); err != nil {
+					t.Fatal(err)
+				}
+				if !waitGone(pid, 5*time.Second) {
+					t.Fatal("supervisor outlived provider")
+				}
+				bridgeStop(0, got["TMPDIR"], auth)
+			} else {
+				bridgeStop(pid, got["TMPDIR"], auth)
+			}
+			if syscall.Kill(child, 0) != syscall.ESRCH {
+				t.Fatal("orphaned provider")
+			}
+
+			if resp.Header.Get("X-Job-Tagged") != "" {
+				t.Error("a shared bridge must not carry the starter's dispatch cleanup tag")
+			}
+			if groupErr != nil || pgid == syscall.Getpgrp() {
+				t.Errorf("shared bridge must survive signals to its starter's process group: bridge group=%d, starter group=%d, err=%v", pgid, syscall.Getpgrp(), groupErr)
+			}
+			if syscall.Kill(pid, 0) == nil {
+				t.Fatal("bridge must be gone after stop")
+			}
+			pid = 0
+			if _, err := os.Stat(got["TMPDIR"]); err == nil {
+				t.Fatal("rendered config dir must be removed")
+			}
+			if fi, _ := os.Stat(cred); fi.Mode().Perm() != 0o600 {
+				t.Fatal("credentials must be re-tightened to 0600")
+			}
+		})
 	}
 }
 

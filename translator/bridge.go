@@ -1,0 +1,182 @@
+package translator
+
+import (
+	"bytes"
+	"context"
+	"fmt"
+	"io"
+	"net"
+	"net/http"
+	"os"
+	"os/exec"
+	"os/signal"
+	"strconv"
+	"strings"
+	"sync/atomic"
+	"syscall"
+	"time"
+
+	"github.com/akleizor/ccmorph/ctxwindow"
+	"github.com/akleizor/ccmorph/shim"
+)
+
+// The published bridge has one immutable connection and a changing catalog.
+// Never reload the child YAML as an adapter config or discard replay metadata.
+type bridgeCatalog struct {
+	provider string
+	routes   atomic.Pointer[map[string]ModelRoute]
+}
+
+func bridgeDialect(id, kind, owner, provider string) string {
+	base := strings.ToLower(id[strings.LastIndexByte(id, '/')+1:])
+	// A single account (notably Antigravity) can list both families.
+	switch {
+	case isGeminiModel(id):
+		return "gemini"
+	case base == "claude" || strings.HasPrefix(base, "claude-"):
+		return "anthropic"
+	case strings.HasPrefix(base, "codex") || strings.HasPrefix(base, "gpt-"):
+		return "responses"
+	}
+	for _, hint := range []string{kind, owner, provider} {
+		switch strings.ToLower(hint) {
+		case "claude", "anthropic":
+			return "anthropic"
+		case "gemini", "google", "gemini-cli", "gemini-vertex", "aistudio", "antigravity":
+			return "gemini"
+		case "codex", "openai":
+			return "responses"
+		case "qwen", "kimi", "kimi-ai", "xai", "meta", "devin", "openai-compatible":
+			return "chat"
+		}
+	}
+	return "chat"
+}
+
+func (b *bridgeCatalog) route(ctx context.Context, c *snapshot, model string) ModelRoute {
+	lookup := func() ModelRoute {
+		if table := b.routes.Load(); table != nil {
+			return (*table)[model]
+		}
+		return ModelRoute{}
+	}
+	if r := lookup(); r.Name != "" {
+		return r
+	}
+	b.list(ctx, c, nil, "")
+	if r := lookup(); r.Name != "" {
+		return r
+	}
+	return ModelRoute{Name: model, Dialect: bridgeDialect(model, "", "", b.provider)}
+}
+
+// Request the unmasked OpenAI listing (no Claude user agent/version). Keep
+// the original bytes for callers, including extension fields and large numbers.
+func (b *bridgeCatalog) list(ctx context.Context, c *snapshot, w http.ResponseWriter, query string) bool {
+	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	req, _ := http.NewRequestWithContext(ctx, "GET", c.OpenAIBase+"/models", nil)
+	req.URL.RawQuery = query
+	req.Header.Set("Authorization", "Bearer "+c.APIKey)
+	resp, err := c.client.Do(req)
+	var raw []byte
+	if err == nil {
+		defer resp.Body.Close()
+		raw, err = io.ReadAll(resp.Body)
+	}
+	if err != nil {
+		if w != nil {
+			sendJSON(w, 502, failure(502, "provider listing unavailable"))
+		}
+		return false
+	}
+	if w != nil {
+		for k, values := range resp.Header {
+			for _, v := range values {
+				w.Header().Add(k, v)
+			}
+		}
+		w.WriteHeader(resp.StatusCode)
+		_, _ = w.Write(raw)
+	}
+	if resp.StatusCode != http.StatusOK {
+		return false
+	}
+	doc, _ := decode(bytes.NewReader(raw))
+	rows, verdict := ctxwindow.ListingShape(doc)
+	if verdict == ctxwindow.ListingNotAListing {
+		return false
+	}
+	routes := make(map[string]ModelRoute, len(rows))
+	for _, v := range rows {
+		row := obj(v)
+		id := str(row["id"])
+		if id != "" {
+			routes[id] = ModelRoute{Name: id, Dialect: bridgeDialect(id, str(row["type"]), str(row["owned_by"]), b.provider)}
+		}
+	}
+	b.routes.Store(&routes)
+	return verdict == ctxwindow.ListingServed
+}
+
+func newBridge(base, key, provider string) *server {
+	s := &server{bridge: &bridgeCatalog{provider: provider}}
+	s.active.Store(&snapshot{Config: Config{APIKey: key, Upstream: base, OpenAIBase: base + "/v1"}, cache: &sidecar{}, client: &http.Client{Transport: &http.Transport{}, CheckRedirect: shim.RedirectPolicy(false)}})
+	return s
+}
+
+func runBridge(port, internal int, provider string, args []string, watch func(int) error) error {
+	if len(args) == 0 || internal <= 0 || internal > 65535 || internal == port {
+		return fmt.Errorf("invalid bridge arguments")
+	}
+	key, err := io.ReadAll(io.LimitReader(os.Stdin, 4096))
+	if err != nil || len(key) == 0 {
+		return fmt.Errorf("missing bridge key")
+	}
+	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGTERM, syscall.SIGINT, syscall.SIGHUP)
+	defer stop()
+	cmd := exec.Command(args[0], args[1:]...)
+	cmd.Stdout, cmd.Stderr = os.Stdout, os.Stderr
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+	if err := cmd.Start(); err != nil {
+		return err
+	}
+	died := make(chan struct{})
+	go func() { _ = cmd.Wait(); close(died) }()
+	defer func() {
+		_ = cmd.Process.Signal(syscall.SIGTERM)
+		select {
+		case <-died:
+		case <-time.After(3 * time.Second):
+			_ = cmd.Process.Kill()
+			<-died
+		}
+	}()
+	if err := watch(cmd.Process.Pid); err != nil {
+		return err
+	}
+	s := newBridge("http://127.0.0.1:"+strconv.Itoa(internal), string(key), provider)
+	srv := &http.Server{Addr: net.JoinHostPort("127.0.0.1", strconv.Itoa(port)), Handler: s, ReadHeaderTimeout: 10 * time.Second}
+	defer srv.Close()
+	result := make(chan error, 1)
+	go func() {
+		ticker := time.NewTicker(100 * time.Millisecond)
+		defer ticker.Stop()
+		for !s.bridge.list(ctx, s.active.Load(), nil, "") {
+			select {
+			case <-ctx.Done():
+				return
+			case <-ticker.C:
+			}
+		}
+		result <- srv.ListenAndServe()
+	}()
+	select {
+	case <-ctx.Done():
+		return nil
+	case <-died:
+		return fmt.Errorf("provider exited: %s", cmd.ProcessState)
+	case err := <-result:
+		return err
+	}
+}
