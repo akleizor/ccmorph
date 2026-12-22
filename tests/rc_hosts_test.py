@@ -5386,6 +5386,16 @@ def is_python_helper(name, text):
     return "python" in shebang or ("uv run --script" in shebang and "# /// script" in text)
 
 
+def is_floor_scanned_python(name, text):
+    """Everything the Python 3.8 floor actually runs: a shipped helper
+    (is_python_helper) plus the pytest suite under tests/, which CI's
+    python-floor job imports and executes on the floor interpreter too. A 3.9+
+    call in a test breaks that job the day the line executes (GH-1666:
+    str.removeprefix became reachable once the translator forwarded
+    Authorization, and a walk stopping at shipped helpers never saw it)."""
+    return is_python_helper(name, text) or (name.startswith("tests/") and name.endswith(".py"))
+
+
 def annotation_nodes(tree):
     """Every annotation expression in the tree: parameters, returns, declared names."""
     import ast
@@ -5401,17 +5411,11 @@ def annotation_nodes(tree):
             yield node.annotation
 
 
-def test_every_shipped_python_helper_uses_nothing_newer_than_the_python_38_floor():
-    """The add-on declares 3.8 (CI python-floor); str.removeprefix/removesuffix, functools.cache
-    and dict | dict are 3.9+ and broke imports there (2026-10). Static, so it fails on any
-    interpreter. One rule set over every shipped Python file: a python shebang,
-    a uv inline script, or any .py under addons/. And on that floor the add-on's
-    PEP 585 builtins and PEP 604 | in an annotation need "from __future__ import
-    annotations" or the import itself evaluates them (a tuple | None
-    raised TypeError on <= 3.9, 2026-11-16)."""
+def python_floor_violations(root):
+    """The 3.8 floor rule over the tracked files at ROOT the rule covers:
+    (covered names, ["name line: API" findings])."""
     import ast
     import subprocess
-    root = SCRIPT.parent.parent.parent
     names = subprocess.run(["git", "ls-files"], cwd=root, capture_output=True, text=True,
                            check=True, timeout=HANG_TIMEOUT).stdout.split()
     bad = []
@@ -5421,7 +5425,7 @@ def test_every_shipped_python_helper_uses_nothing_newer_than_the_python_38_floor
         if not path.is_file() or path.is_symlink():
             continue
         text = path.read_text(errors="replace")
-        if not is_python_helper(name, text):
+        if not is_floor_scanned_python(name, text):
             continue
         seen.add(name)
         tree = ast.parse(text)
@@ -5449,15 +5453,65 @@ def test_every_shipped_python_helper_uses_nothing_newer_than_the_python_38_floor
                         if isinstance(node, ast.BinOp) and isinstance(node.op, ast.BitOr):
                             bad.append(f"{name} line {node.lineno}: PEP 604 | annotation "
                                        f"without the annotations future import")
+    return seen, bad
+
+
+def test_every_shipped_python_helper_uses_nothing_newer_than_the_python_38_floor():
+    """The add-on declares 3.8 (CI python-floor); str.removeprefix/removesuffix, functools.cache
+    and dict | dict are 3.9+ and broke imports there (2026-10). Static, so it fails on any
+    interpreter. One rule set over every Python file that runs on that floor: a
+    shipped helper — a python shebang, a uv inline script, or any .py under
+    addons/ — and the pytest suite under tests/, which the floor job imports too
+    (GH-1666: a str.removeprefix in a test file raised only once the translator
+    forwarded Authorization, invisible to a walk that stopped at shipped
+    helpers). And on that floor the add-on's
+    PEP 585 builtins and PEP 604 | in an annotation need "from __future__ import
+    annotations" or the import itself evaluates them (a tuple | None
+    raised TypeError on <= 3.9, 2026-11-16)."""
+    root = SCRIPT.parent.parent.parent
+    seen, bad = python_floor_violations(root)
     assert len(seen) >= 8, seen
     assert not bad, (
-        "cause: a shipped Python file uses an API newer than the add-on's Python 3.8 floor, so "
-        "the Remote Control launcher or a hosts module raises at import on that floor: "
+        "cause: a Python file that runs on the add-on's Python 3.8 floor — a shipped "
+        "helper or the test suite — uses an API newer than that floor, so the Remote "
+        "Control launcher, a hosts module or a floor CI test raises at import or when "
+        "the line runs: "
         + "; ".join(bad) +
         ". fix: use the 3.8-safe spelling — prefix/suffix checks plus slicing for "
         "str.removeprefix/removesuffix, functools.lru_cache(maxsize=None) for functools.cache, "
         "dict unpacking/update for dict | dict — and for a PEP 585/604 annotation put "
         "`from __future__ import annotations` at the top of the file")
+
+
+def test_the_python_floor_guard_reads_test_code_too(tmp_path):
+    """GH-1666: the floor job died on a str.removeprefix inside a test file the
+    guard's walk never opened — selection stopped at shipped helpers. Over a
+    planted repo the walk must reach tests/ and name the file, line and method,
+    and stay silent on the 3.8-safe spelling of the same assertion."""
+    import subprocess
+
+    def repo_with(name, src):
+        repo = _git_repo(tmp_path / name)
+        (repo / "tests").mkdir()
+        (repo / "tests" / f"{name}_test.py").write_text(src)
+        subprocess.run(["git", "-C", str(repo), "add", "-A"], check=True,
+                       capture_output=True, timeout=HANG_TIMEOUT)
+        return repo
+
+    bad = repo_with("bad", 'def test_key():\n'
+                           '    return "Bearer KEY".removeprefix("Bearer ") == "KEY"\n')
+    seen, found = python_floor_violations(bad)
+    assert seen == {"tests/bad_test.py"}, seen          # test code is in the walk now
+    assert len(found) == 1 and "tests/bad_test.py line 2" in found[0] \
+        and "str.removeprefix" in found[0], found
+
+    good = repo_with("good", 'def test_key():\n'
+                             '    auth = "Bearer KEY"\n'
+                             '    if auth.startswith("Bearer "):\n'
+                             '        auth = auth[len("Bearer "):]\n'
+                             '    return auth == "KEY"\n')
+    seen, found = python_floor_violations(good)
+    assert seen == {"tests/good_test.py"} and found == [], found
 
 
 def test_no_shipped_python_helper_loads_a_module_with_load_module():
