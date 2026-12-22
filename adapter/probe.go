@@ -67,8 +67,8 @@ func SetProbeTimeout(d time.Duration) {
 
 var (
 	outCap = regexp.MustCompile(`(?i)supports at most (\d+) completion tokens`)
-	// Every id rendered into the config is a YAML scalar and a cliproxyapi model
-	// name; ids outside this set are skipped, not escaped-and-hoped.
+	// Every id rendered into the translator config is validated against this
+	// set; ids outside it are skipped.
 	safeModelID = regexp.MustCompile(`^[A-Za-z0-9._:\[\]()@/-]+$`)
 )
 

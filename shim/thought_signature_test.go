@@ -10,84 +10,35 @@ import (
 	"testing"
 )
 
-// #646: the translator (akleizor/CLIProxyAPI from v8.0.76-akleizor.4) carries
-// Gemini's thought signatures to Claude Code as one thinking block whose
-// signature is "cliproxy-reasoning-details:" + base64 of the gateway's
-// reasoning_details, and turns it back into reasoning_details on the next
-// request. These fixtures are that translator's exact output for one Bash call
-// whose reasoning_details were [{"type":"tool","text":"Bash","signature":"SIG-BASH"}].
-const carrierSignature = "cliproxy-reasoning-details:W3sidHlwZSI6InRvb2wiLCJ0ZXh0IjoiQmFzaCIsInNpZ25hdHVyZSI6IlNJRy1CQVNIIn1d"
-
-// The streamed reply: the carrier is the last block, and it starts empty.
-const carrierStream = "event: message_start\n" +
-	`data: {"type":"message_start","message":{"id":"c1","type":"message","role":"assistant","model":"gemini-4-carbon","content":[],"stop_reason":null,"stop_sequence":null,"usage":{"input_tokens":0,"output_tokens":0}}}` + "\n\n" +
-	"event: content_block_start\n" +
-	`data: {"type":"content_block_start","index":0,"content_block":{"type":"thinking","thinking":""}}` + "\n\n" +
-	"event: content_block_delta\n" +
-	`data: {"type":"content_block_delta","index":0,"delta":{"type":"thinking_delta","thinking":"Bash"}}` + "\n\n" +
-	"event: content_block_stop\n" +
-	`data: {"type":"content_block_stop","index":0}` + "\n\n" +
-	"event: content_block_start\n" +
-	`data: {"type":"content_block_start","index":1,"content_block":{"type":"tool_use","id":"call_bash","name":"Bash","input":{}}}` + "\n\n" +
-	"event: content_block_delta\n" +
-	`data: {"type":"content_block_delta","index":1,"delta":{"type":"input_json_delta","partial_json":"{\"command\":\"echo hi\"}"}}` + "\n\n" +
-	"event: content_block_stop\n" +
-	`data: {"type":"content_block_stop","index":1}` + "\n\n" +
-	"event: content_block_start\n" +
-	`data: {"type":"content_block_start","index":2,"content_block":{"type":"thinking","thinking":""}}` + "\n\n" +
-	"event: content_block_delta\n" +
-	`data: {"type":"content_block_delta","index":2,"delta":{"type":"thinking_delta","thinking":"."}}` + "\n\n" +
-	"event: content_block_delta\n" +
-	`data: {"type":"content_block_delta","index":2,"delta":{"type":"signature_delta","signature":"` + carrierSignature + `"}}` + "\n\n" +
-	"event: content_block_stop\n" +
-	`data: {"type":"content_block_stop","index":2}` + "\n\n" +
-	"event: message_delta\n" +
-	`data: {"type":"message_delta","delta":{"stop_reason":"tool_use","stop_sequence":null},"usage":{"input_tokens":5,"output_tokens":5}}` + "\n\n" +
-	"event: message_stop\n" +
-	`data: {"type":"message_stop"}` + "\n\n"
-
-// The same reply, not streamed: the carrier comes first.
-const carrierMessage = `{"id":"c1","type":"message","role":"assistant","model":"gemini-4-carbon","content":[` +
-	`{"type":"thinking","thinking":".","signature":"` + carrierSignature + `"},` +
-	`{"type":"thinking","thinking":"Bash"},` +
-	`{"type":"tool_use","id":"call_bash","name":"Bash","input":{"command":"echo hi"}}],` +
-	`"stop_reason":"tool_use","stop_sequence":null,"usage":{"input_tokens":5,"output_tokens":5}}`
-
-func TestMalformedThinkingSparesTheThoughtSignatureCarrier(t *testing.T) {
-	carrier := []byte(`{"type":"thinking","thinking":".","signature":"` + carrierSignature + `"}`)
-	if malformedThinking(carrier, Span{Start: 0, End: len(carrier)}) {
-		t.Fatal("the signed carrier block counts as malformed")
-	}
-	// Its stream start is empty and unsigned: held until the "." delta releases it.
-	start := []byte(`{"type":"thinking","thinking":""}`)
-	if !malformedThinking(start, Span{Start: 0, End: len(start)}) {
-		t.Fatal("an empty unsigned start is no longer held")
-	}
-}
-
-func TestThinkingStreamRelaysTheThoughtSignatureCarrierUnchanged(t *testing.T) {
-	s := NewServer("")
-	s.PreserveIDs = true
-	if got := streamThrough(t, s, carrierStream, nil, ""); got != carrierStream {
-		t.Fatalf("stream changed:\n%q\nwant\n%q", got, carrierStream)
-	}
-	s.PreserveIDs = false // the id is minted anew; the carrier is not touched
-	if got := streamThrough(t, s, carrierStream, nil, ""); !strings.Contains(got, `"signature":"`+carrierSignature+`"`) ||
-		strings.Count(got, `"type":"thinking"`) != 2 {
-		t.Fatalf("carrier lost: %q", got)
-	}
-}
-
-func TestRewriteKeepsTheThoughtSignatureCarrier(t *testing.T) {
-	s := NewServer("http://x")
-	s.PreserveIDs = true
-	if out, changed := s.rewrite([]byte(carrierMessage), "", false); changed {
-		t.Fatalf("message changed: %s", out)
-	}
-	s.PreserveIDs = false
-	out, _ := s.rewrite([]byte(carrierMessage), "", false)
-	if !strings.Contains(string(out), `{"type":"thinking","thinking":".","signature":"`+carrierSignature+`"}`) {
-		t.Fatalf("carrier lost: %s", out)
+func TestMixedTranslatorPreservesToolIDsOnlyOnTranslatedReplies(t *testing.T) {
+	for _, stream := range []bool{false, true} {
+		for _, translated := range []bool{false, true} {
+			up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if translated {
+					w.Header().Set(PreserveToolIDsHeader, "true")
+				}
+				block := `{"type":"tool_use","id":"call_a","name":"demo","input":{}}`
+				if stream {
+					w.Header().Set("Content-Type", "text/event-stream")
+					io.WriteString(w, `data: {"type":"content_block_start","index":0,"content_block":`+block+"}\n\ndata: {\"type\":\"message_stop\"}\n\n")
+				} else {
+					w.Header().Set("Content-Type", "application/json")
+					io.WriteString(w, `{"type":"message","content":[`+block+`]}`)
+				}
+			}))
+			defer up.Close()
+			srv := NewServer(up.URL)
+			var err error
+			srv.Routes, err = newModelRoutes(`{"key_sha256":"k","timeout":5,"upstream":"https://gateway.invalid","adapter":"/bin/ccmorph-core","config":"config.json","port":4000}`, nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			srv.Routes.keySHA256 = sha256Hex("")
+			status, got := postMessages(t, srv)
+			if status != 200 || strings.Contains(got, "call_a") != translated {
+				t.Fatalf("stream=%v translated=%v: %d %s", stream, translated, status, got)
+			}
+		}
 	}
 }
 
@@ -143,7 +94,7 @@ func oneLineError(t *testing.T, body string) string {
 	return doc.Error.Message
 }
 
-// A shim with no translator behind it names the gateway, never cliproxyapi.
+// A shim with no translator behind it names the gateway, never a translator build.
 func TestThoughtSignatureRefusalBecomesOneLine(t *testing.T) {
 	up := refusing(400, vertexRefusal)
 	defer up.Close()
@@ -157,13 +108,18 @@ func TestThoughtSignatureRefusalBecomesOneLine(t *testing.T) {
 	}
 }
 
-// Behind the translator the line names the cliproxyapi build that sends the
-// signature back, and the command that installs it.
-func TestThoughtSignatureRefusalBehindTheTranslatorNamesTheUpgrade(t *testing.T) {
+// Behind the translator the line says the upstream gateway dropped the
+// signature and tells the user to /clear, naming no translator build.
+func TestThoughtSignatureRefusalBehindTheTranslatorNamesTheGateway(t *testing.T) {
 	msg := oneLineError(t, string(thoughtSignatureRefusal([]byte(vertexRefusal), true)))
-	for _, want := range []string{"cliproxyapi 8.0.76-akleizor.4", "brew install akleizor/tap/cliproxyapi", "cliproxyapi -h"} {
+	for _, want := range []string{"upstream gateway dropped it", "/clear"} {
 		if !strings.Contains(msg, want) {
 			t.Fatalf("the line lacks %q: %s", want, msg)
+		}
+	}
+	for _, banned := range []string{"cliproxyapi", "CLIProxyAPI", "brew install"} {
+		if strings.Contains(msg, banned) {
+			t.Fatalf("the line names a translator build (%q): %s", banned, msg)
 		}
 	}
 }
@@ -202,7 +158,7 @@ func TestBehindTranslatorReadsTheRouteSpec(t *testing.T) {
 		want bool
 	}{
 		{`{"key_sha256":"k","timeout":5,"upstream":"https://gw"}`, false},
-		{`{"key_sha256":"k","timeout":5,"upstream":"https://gw","adapter":"/bin/ccmorph-core","adapter_args":["adapter"],"config":"/tmp/c.yaml","port":4000}`, true},
+		{`{"key_sha256":"k","timeout":5,"upstream":"https://gw","adapter":"/bin/ccmorph-core","adapter_args":["adapter"],"config":"/tmp/config.json","port":4000}`, true},
 	} {
 		r, err := newModelRoutes(tc.spec, nil)
 		if err != nil {

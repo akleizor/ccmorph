@@ -535,7 +535,7 @@ func (s *Server) relayStream(rq *request, t lineSource, sidecar *UsageSidecar, r
 			}
 			continue
 		}
-		if out, changed := s.rewrite(payload, answerAs, false); changed {
+		if out, changed := s.rewrite(payload, answerAs, false, rq.preserveIDs); changed {
 			// Rewrite the data line in place: same "data:" prefix, same
 			// terminator. The blank line that closes the SSE event is a
 			// separate line and still arrives on the next read.

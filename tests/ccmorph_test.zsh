@@ -7511,12 +7511,10 @@ test_an_ambient_proxy_reaches_the_child_and_the_adapter() {
   return $rc
 }
 
-# The adapter's cliproxyapi config hoists every mid-conversation system turn into
-# the top-level system field (rebuild-mid-system-message, set for vLLM upstreams
-# that reject the role). cliproxyapi pools same-type entries round-robin, so that
-# setting cannot be scoped per model, and hoisting rewrites the prompt prefix each
-# turn -- which defeats prompt caching for every Claude model on the route. Told
-# no model may carry the turn, Claude Code folds its reminders into user turns
+# The built-in translator folds every mid-conversation system turn into a user
+# turn (for vLLM upstreams that reject the role). Rewriting earlier system
+# content defeats prompt caching for Claude models on the route, so told no
+# model may carry the turn, Claude Code folds its reminders into user turns
 # instead and the prefix stays append-only. One rule for every model id.
 test_adapter_launch_withholds_mid_conversation_system_for_claude_models() {
   local test_home

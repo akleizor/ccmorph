@@ -156,8 +156,8 @@ const (
 	eofRetryPath   = "/v1/messages"
 	eofRetries     = 1
 	// Transport retry, on only with --retry-transport. The adapter sets it when
-	// the shim fronts a provider directly; behind the translator, cliproxyapi's
-	// own request-retry owns retries, so attempts must not multiply. The shim
+	// the shim fronts a provider directly; behind the translator, its
+	// request_retry owns retries, so attempts must not multiply. The shim
 	// resends the same bytes to the same target, and only before the client has
 	// any bytes. A stall is not retried: it already waited the stall timeout, and
 	// Claude Code retries that itself.
@@ -373,14 +373,17 @@ func (s *Server) retryDelay(retry int) time.Duration {
 
 // --- request handling ---------------------------------------------------------------
 
+const PreserveToolIDsHeader = "X-Ccmorph-Preserve-Tool-Ids"
+
 type request struct {
-	w       http.ResponseWriter
-	r       *http.Request
-	rc      *http.ResponseController
-	path    string // request target without the query
-	session string
-	header  http.Header // the (possibly inbound-swapped) client headers
-	meter   bool        // a guarded launch has decided this request is potentially billable
+	preserveIDs bool // the translator indexes this turn’s metadata by tool id
+	w           http.ResponseWriter
+	r           *http.Request
+	rc          *http.ResponseController
+	path        string // request target without the query
+	session     string
+	header      http.Header // the (possibly inbound-swapped) client headers
+	meter       bool        // a guarded launch has decided this request is potentially billable
 }
 
 // GuardedOperation classifies one request for a guarded launch (#1285). Only a
@@ -778,6 +781,10 @@ func (s *Server) relay(rq *request) {
 	}
 	defer up.close()
 	h := rq.w.Header()
+	// A mixed gateway may recycle native ids while translated tool calls
+	// need their original ids for the next turn's metadata lookup.
+	rq.preserveIDs = s.behindTranslator() && up.resp.Header.Get(PreserveToolIDsHeader) == "true"
+	up.resp.Header.Del(PreserveToolIDsHeader)
 	for k, vs := range up.resp.Header {
 		if !hopByHop[strings.ToLower(k)] {
 			for _, v := range vs {
@@ -808,7 +815,7 @@ func (s *Server) relay(rq *request) {
 			out = unwrapGatewayError(data)
 		}
 		if out == nil {
-			out, _ = s.rewrite(data, answerAs, true)
+			out, _ = s.rewrite(data, answerAs, true, rq.preserveIDs)
 			if s.mask != nil {
 				out = s.mask.restoreBody(out, true)
 			}

@@ -238,8 +238,8 @@ func execIndex(args []string) int {
 
 // runningAdapter is "<pid>\t<holder>:<name>,..." for the profile's running adapter,
 // "" when there is none, and __UNKNOWN__ when the process table cannot be read.
-// The holders are the spawned children worth checking (cliproxyapi; a
-// CCMORPH_SHIM_HOOKS build, any child but ccmorph-core) and, when no hooks child exists,
+// The holders are the spawned children worth checking (`ccmorph-core translator`;
+// a CCMORPH_SHIM_HOOKS build, any other child) and, when no hooks child exists,
 // the adapter process itself as "shim": the stock shim is served in-process, so
 // its listener is the adapter's own.
 func runningAdapter(profile string) string {
@@ -271,21 +271,30 @@ func adapterSession(t map[int]psRow, profile string) string {
 	if pid == 0 {
 		return ""
 	}
+	return adapterChildren(t, pid, argvOf)
+}
+
+func adapterChildren(t map[int]psRow, pid int, readArgv func(int) ([]string, bool)) string {
 	var children []string
 	shimChild := false
 	for _, cpid := range sortedPids(t) {
 		if t[cpid].ppid != pid {
 			continue
 		}
-		argv, ok := argvOf(cpid)
+		argv, ok := readArgv(cpid)
 		if !ok {
 			continue
 		}
 		if ci := execIndex(argv); ci >= 0 {
-			if base := filepath.Base(argv[ci]); !isLauncherComm(base) {
-				children = append(children, fmt.Sprintf("%d:%s", cpid, base))
-				shimChild = shimChild || base != "cliproxyapi"
+			base := filepath.Base(argv[ci])
+			if isLauncherComm(base) {
+				if ci+1 < len(argv) && argv[ci+1] == "translator" {
+					children = append(children, fmt.Sprintf("%d:translator", cpid))
+				}
+				continue
 			}
+			children = append(children, fmt.Sprintf("%d:%s", cpid, base))
+			shimChild = true
 		}
 	}
 	// The stock shim is served inside the adapter process, not spawned (only

@@ -83,7 +83,7 @@ func TestDeepBodyIsRefused(t *testing.T) {
 		t.Fatal("5000-deep body must not be re-encoded")
 	}
 	s := NewServer("http://x")
-	out, changed := s.rewrite([]byte(deep), "", false)
+	out, changed := s.rewrite([]byte(deep), "", false, false)
 	if changed || string(out) != deep {
 		t.Fatal("deep payload must pass through byte-identical")
 	}
@@ -115,7 +115,7 @@ func TestWithModelKeepsKeyOrder(t *testing.T) {
 
 func rewritten(t *testing.T, s *Server, in, answerAs string, spaced bool) string {
 	t.Helper()
-	out, _ := s.rewrite([]byte(in), answerAs, spaced)
+	out, _ := s.rewrite([]byte(in), answerAs, spaced, false)
 	return string(out)
 }
 
@@ -156,7 +156,7 @@ func emptyThinkingRemovedFromJSON(t *testing.T, preserve bool) {
 		"mixed: only the unsigned block goes": {`{"content":[{"type":"thinking","thinking":""},{"type":"thinking","thinking":"","signature":"s","extra":"keep"},{"type":"tool_use","name":"E","input":{"content":[{"type":"thinking","thinking":""}]}}]}`, `{"content":[{"type":"thinking","thinking":"","signature":"s","extra":"keep"},{"type":"tool_use","name":"E","input":{"content":[{"type":"thinking","thinking":""}]}}]}`},
 		"tool input untouched":                {`{"content":[{"type":"tool_use","name":"E","input":{"content":[{"type":"thinking"}]}}]}`, ""},
 	} {
-		out, changed := s.rewrite([]byte(tc.in), "", false)
+		out, changed := s.rewrite([]byte(tc.in), "", false, false)
 		if tc.want == "" {
 			if changed {
 				t.Errorf("%s: changed %s", name, out)
@@ -678,7 +678,7 @@ func TestTrailingEmptyThinkingAfterText(t *testing.T) {
 			"",
 		},
 	} {
-		out, changed := s.rewrite([]byte(tc.in), "", false)
+		out, changed := s.rewrite([]byte(tc.in), "", false, false)
 		if tc.want == "" {
 			if changed {
 				t.Errorf("json %s: unexpectedly changed to %s", name, out)

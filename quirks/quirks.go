@@ -8,8 +8,6 @@
 //
 //	CCMORPH_AFFINITY_HEADER=<name>   header that carries the Claude Code session id
 //	CCMORPH_USER_AGENT=<template>    outbound User-Agent; {version} is the client's claude-cli version
-//	CCMORPH_TRANSLATOR_CHAT_MODELS=<ids>        comma-separated chat-path model ids
-//	CCMORPH_TRANSLATOR_CHAT_MODELS_FILE=<path>  the same ids in a file, reread on each resend
 //	CCMORPH_QUIRKS=off               no hooks at all: the shim passes requests through untouched
 //
 // On by default: dangling tool_reference repair, malformed/mismatched base64
@@ -29,7 +27,6 @@ import (
 	"time"
 
 	"github.com/akleizor/ccmorph/shim"
-	"github.com/akleizor/ccmorph/util/modelid"
 )
 
 var (
@@ -47,50 +44,7 @@ func FromGetenv(getenv func(string) string) (shim.Hooks, error) {
 	if strings.TrimSpace(getenv("CCMORPH_QUIRKS")) == "off" {
 		return shim.Hooks{}, nil
 	}
-	h, err := build(getenv("CCMORPH_AFFINITY_HEADER"), getenv("CCMORPH_USER_AGENT"))
-	if err != nil {
-		return shim.Hooks{}, err
-	}
-	chat := modelSet(getenv("CCMORPH_TRANSLATOR_CHAT_MODELS"))
-	file := strings.TrimSpace(getenv("CCMORPH_TRANSLATOR_CHAT_MODELS_FILE"))
-	if len(chat) > 0 || file != "" {
-		h.ResendBody = func(request, _ []byte) []byte { return stripThinking(request, chatNow(chat, file)) }
-	}
-	return h, nil
-}
-
-// chatNow is the translator's chat-path model set: the launch-time list plus the
-// ids in file, which the adapter rewrites whenever it renders its config or
-// prepares a model mid-session, so a shim that started before that model was
-// classified still keeps its carrier.
-func chatNow(static map[string]bool, file string) map[string]bool {
-	if file == "" {
-		return static
-	}
-	b, err := os.ReadFile(file)
-	if err != nil {
-		return static
-	}
-	set := modelSet(string(b))
-	for m := range static {
-		set[m] = true
-	}
-	return set
-}
-
-// modelSet is a comma-, space- or newline-separated list of model ids as a set,
-// each under the one window-marker strip the request side uses, so a listed id
-// and the id the client sends agree whichever side carries the marker.
-func modelSet(list string) map[string]bool {
-	set := map[string]bool{}
-	for _, m := range strings.FieldsFunc(list, func(r rune) bool {
-		return r == ',' || r == ' ' || r == '\t' || r == '\n' || r == '\r'
-	}) {
-		if m != "" {
-			set[modelid.TrimWindowMarker(m)] = true
-		}
-	}
-	return set
+	return build(getenv("CCMORPH_AFFINITY_HEADER"), getenv("CCMORPH_USER_AGENT"))
 }
 
 func build(affinity, uaTemplate string) (shim.Hooks, error) {
@@ -321,12 +275,6 @@ func repairToolResult(body []byte, top, ms []shim.Member, known *map[string]bool
 
 // --- thinking resend ---------------------------------------------------------
 
-// carrierPrefix starts the signature of the thinking block in which the
-// translator (akleizor/CLIProxyAPI from v8.0.76-akleizor.4) hands Claude Code a
-// chat gateway's reasoning_details, Gemini's thought signatures among them, and
-// reads them back from on the next request (#646).
-const carrierPrefix = "cliproxy-reasoning-details:"
-
 // resendWithoutThinking is the body to send once more after a 400: the request
 // without thinking and redacted_thinking blocks in assistant turns (a gateway
 // that spreads a conversation over backends cannot verify another's signatures).
@@ -336,14 +284,7 @@ const carrierPrefix = "cliproxy-reasoning-details:"
 // costs one speculative request at most; when the resend is refused too, the
 // shim gives the client the first 400 (shim/server.go), so the real error is
 // never replaced by the repair's own refusal.
-func resendWithoutThinking(request, _ []byte) []byte { return stripThinking(request, nil) }
-
-// stripThinking is resendWithoutThinking, except that when the request's model
-// is in chat (the models the translator serves on its chat path, from
-// CCMORPH_TRANSLATOR_CHAT_MODELS) the translator's carrier blocks stay: that
-// route needs them back, and Gemini refuses a tool turn without them. Any other
-// route strips them with the rest: a native Anthropic route rejects them.
-func stripThinking(request []byte, chat map[string]bool) []byte {
+func resendWithoutThinking(request, _ []byte) []byte {
 	top, ok := topObject(request)
 	if !ok {
 		return nil
@@ -351,12 +292,6 @@ func stripThinking(request []byte, chat map[string]bool) []byte {
 	msgs, ok := member(top, "messages")
 	if !ok {
 		return nil
-	}
-	keepCarrier := false
-	if sp, ok := member(top, "model"); ok {
-		if m, isString := strOf(request, sp); isString {
-			keepCarrier = chat[modelid.TrimWindowMarker(m)]
-		}
 	}
 	var edits []shim.Edit
 	for _, m := range arrayAt(request, msgs) {
@@ -374,7 +309,7 @@ func stripThinking(request []byte, chat map[string]bool) []byte {
 			bm := objectAt(request, b)
 			if sp, ok := member(bm, "type"); ok {
 				t, _ := strOf(request, sp)
-				if t == "redacted_thinking" || (t == "thinking" && !(keepCarrier && isCarrier(request, bm))) {
+				if t == "redacted_thinking" || t == "thinking" {
 					continue
 				}
 			}
@@ -394,14 +329,4 @@ func stripThinking(request []byte, chat map[string]bool) []byte {
 	}
 	fmt.Fprintln(os.Stderr, "shim: upstream answered 400; resending once without thinking blocks")
 	return shim.Apply(request, edits)
-}
-
-// isCarrier is a block whose signature is the translator's carrier.
-func isCarrier(b []byte, block []shim.Member) bool {
-	sp, ok := member(block, "signature")
-	if !ok {
-		return false
-	}
-	s, isString := strOf(b, sp)
-	return isString && strings.HasPrefix(s, carrierPrefix)
 }

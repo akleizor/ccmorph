@@ -193,11 +193,11 @@ func falsy(b []byte, sp Span) bool {
 
 // rewrite returns b with the response edits applied, or b itself, byte for byte,
 // when there are none (or b is not JSON, or nests too deeply to be handled).
-func (s *Server) rewrite(b []byte, answerAs string, spaced bool) ([]byte, bool) {
+func (s *Server) rewrite(b []byte, answerAs string, spaced, preserveIDs bool) ([]byte, bool) {
 	if len(b) == 0 || !validJSON(b) {
 		return b, false
 	}
-	w := &walker{b: b, s: s, answerAs: answerAs, keepIDs: s.PreserveIDs, dropEmpty: true}
+	w := &walker{b: b, s: s, answerAs: answerAs, keepIDs: s.PreserveIDs || preserveIDs, dropEmpty: true}
 	w.walk(skipWS(b, 0), 0, false, modeTop, false)
 	if w.tooDeep || len(w.edits) == 0 {
 		return b, false
@@ -348,10 +348,10 @@ func docAt(b []byte, sp Span) *doc {
 // text runs to a paragraph, names a tool position, and says nothing to do.
 // Reading the upstream's words is deliberate here and only here: this is a
 // diagnostic, not a repair, so the structural rule above is untouched. The line
-// names the hop that can drop the signature: behind the translator, a
-// cliproxyapi older than akleizor/CLIProxyAPI v8.0.76-akleizor.4 (or an
-// upstream gateway that omitted it); on a direct route, the gateway, since the
-// shim relays the history unchanged.
+// names the hop that can drop the signature: behind the translator, the
+// upstream gateway (or the translator's forwarding of it); on a direct route,
+// the gateway, since the shim relays the history unchanged. Either way it
+// suggests /clear, which starts a turn without the stale signed history.
 func thoughtSignatureRefusal(body []byte, translator bool) []byte {
 	if !geminiMissingSignature.MatchString(upstreamMessage(body)) {
 		return body
@@ -359,9 +359,7 @@ func thoughtSignatureRefusal(body []byte, translator bool) []byte {
 	if translator {
 		fmt.Fprintln(os.Stderr, "shim: upstream refused a tool call for a missing thought_signature; the translator or upstream gateway did not carry it")
 		return errorJSON("invalid_request_error",
-			"Gemini refused the tool call because its thought_signature was not sent back: the translator sends it back only from "+
-				"cliproxyapi 8.0.76-akleizor.4; if cliproxyapi -h shows an older version, run brew install akleizor/tap/cliproxyapi (macOS arm64); "+
-				"otherwise the upstream gateway dropped it (try /clear to start a fresh turn)")
+			"Gemini refused the tool call because its thought_signature was not sent back: if the upstream gateway dropped it, try /clear to start a fresh turn")
 	}
 	fmt.Fprintln(os.Stderr, "shim: upstream refused a tool call for a missing thought_signature; this route has no translator")
 	return errorJSON("invalid_request_error",

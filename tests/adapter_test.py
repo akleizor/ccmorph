@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
 """Tests for ccmorph-adapter against a stub endpoint.
 
-No network and no real translator: a stdlib HTTP server stands in for the gateway
-and a shell script stands in for cliproxyapi, so the tests assert the adapter's own
-behaviour rather than a vendor's.
+No network: a stdlib HTTP server stands in for the gateway. Most serving tests
+exercise the built-in translator directly; lifecycle and error-path tests install
+a stub via CCMORPH_TRANSLATOR so the tests assert the adapter's own behaviour.
 """
 
 from __future__ import annotations
@@ -49,6 +49,9 @@ class Gateway(BaseHTTPRequestHandler):
     # True when /v1/messages answers 501 while the chat paths still work: a
     # chat-only gateway, for the dialect-fallback half of #375.
     messages_not_implemented = False
+    # True when /v1/messages rejects any tool missing input_schema (matching a
+    # strict non-first-party upstream) and answers valid requests with clean text.
+    strict_tool_schema = False
     # Set when a stalled probe's client goes away.
     # `test_selected_launch_has_its_own_global_deadline` reads it instead of
     # racing the stall with a client timeout.
@@ -169,8 +172,8 @@ class Gateway(BaseHTTPRequestHandler):
             Gateway.stall_released.set()
             return
 
-        # An id carrying YAML metacharacters, answering Anthropic cleanly: without
-        # id validation it would be rendered into the config and reshape it.
+        # An id carrying JSON/YAML metacharacters, answering Anthropic cleanly:
+        # without id validation it would reach the rendered config.
         if model.startswith("m-evil"):
             ok()
             return
@@ -198,6 +201,19 @@ class Gateway(BaseHTTPRequestHandler):
             # m-anthropic recycles tool_use ids (observed on a real gateway):
             # every tools-bearing probe gets the same deterministic id.
             if model == "m-anthropic" and body.get("tools"):
+                if Gateway.strict_tool_schema:
+                    for tool in body.get("tools") or []:
+                        if isinstance(tool, dict) and "input_schema" not in tool:
+                            self._json(400, {"code": 400, "msg": "client_error",
+                                             "detailMsg": "gateway 400 client error",
+                                             "error": {"type": "invalid_request_error",
+                                                       "message": "body.tools.0.input_schema: Field required"}})
+                            return
+                    self._json(200, {"type": "message", "role": "assistant",
+                                     "model": model,
+                                     "content": [{"type": "text", "text": "clean reply"}],
+                                     "usage": {}})
+                    return
                 self._json(200, {"type": "message", "role": "assistant",
                                  "model": model,
                                  "content": [{"type": "tool_use", "id": "Bash_0",
@@ -385,6 +401,7 @@ class AdapterTest(unittest.TestCase):
         Gateway.extra_models = []
         Gateway.message_refusal = None
         Gateway.messages_not_implemented = False
+        Gateway.strict_tool_schema = False
         self.home = Path(tempfile.mkdtemp())
         # The home leaves with its test: before GH-196 every one of them
         # stayed in TMPDIR for good.
@@ -419,12 +436,13 @@ class AdapterTest(unittest.TestCase):
         assert not marker.exists() and not PROBES
 
     def _install_fake_translator(self, source=None):
-        target = self.path_bin / "cliproxyapi"
+        target = self.path_bin / "stub-translator"
         if source is None:
             source = self.home / "stub-translator"
         if Path(source).exists():
             shutil.copy2(source, target)
         target.chmod(0o755)
+        self.adapter_env["CCMORPH_TRANSLATOR"] = str(target)
         return target
 
     def cache_file(self, base=None):
@@ -503,54 +521,6 @@ class AdapterTest(unittest.TestCase):
         cache.write_text(json.dumps(data))
         return cache
 
-    def install_serving_stub_translator(self, record=None, *, strict=False):
-        """Serve the readiness listing; a recording stub also handles POST."""
-        post = "" if record is None else (
-            "    def do_POST(self):\n"
-            "        raw = self.rfile.read(int(self.headers.get('content-length') or 0))\n"
-            "        with open(self.record, 'ab') as fh:\n"
-            "            fh.write(raw + b'\\n')\n"
-            f"        strict = {strict!r}\n"
-            "        if strict:\n"
-            "            try:\n"
-            "                doc = json.loads(raw or b'{}')\n"
-            "            except ValueError:\n"
-            "                doc = {}\n"
-            "            for tool in (doc.get('tools') or []):\n"
-            "                if isinstance(tool, dict) and 'input_schema' not in tool:\n"
-            "                    self._json({'code': 400, 'msg': 'client_error',\n"
-            "                                'detailMsg': 'aliyun-qwen 400 client error',\n"
-            "                                'error': {'type': 'invalid_request_error',\n"
-            "                                          'message': 'body.tools.0.input_schema: Field required'}}, 400)\n"
-            "                    return\n"
-            "        self._json({'type': 'message', 'role': 'assistant',\n"
-            "                    'model': 'm-anthropic', 'content': [{'type': 'text', 'text': 'clean reply'}],\n"
-            "                    'usage': {}})\n"
-        )
-        stub = self.home / ("stub-translator" if record is None else "recording-translator")
-        stub.write_text(
-            "#!/usr/bin/env python3\n"
-            "import sys, json, re\n"
-            "from http.server import BaseHTTPRequestHandler, HTTPServer\n" + FAKE_SERVER_NO_DNS +
-            "conf = open(sys.argv[2]).read()\n"
-            "port = int(re.search(r'^port: (\\d+)', conf, re.M).group(1))\n"
-            "class H(BaseHTTPRequestHandler):\n"
-            "    protocol_version = 'HTTP/1.1'\n"
-            "    def log_message(self, *a): pass\n"
-            "    def _json(self, obj, status=200):\n"
-            "        d = json.dumps(obj).encode()\n"
-            "        self.send_response(status)\n"
-            "        self.send_header('content-type', 'application/json')\n"
-            "        self.send_header('content-length', str(len(d)))\n"
-            "        self.end_headers()\n"
-            "        self.wfile.write(d)\n"
-            "    def do_GET(self):\n"
-            "        self._json({'data': []})\n"
-            + (f"    record = {str(record)!r}\n" + post if record is not None else "")
-            + "HTTPServer(('127.0.0.1', port), H).serve_forever()\n")
-        stub.chmod(0o755)
-        self._install_fake_translator(stub)
-
     def start_endpoint(self, *args, env=None) -> tuple[subprocess.Popen, str]:
         """Run the adapter as a real serving process; return it with its first
         stdout line (the PORT= contract). Cleanup terminates it and drains both
@@ -581,6 +551,20 @@ class AdapterTest(unittest.TestCase):
         self.assertEqual(got["m-responses"], "responses")
         self.assertEqual(got["m-noreason"], "chat-noreason")
         self.assertEqual(got["m-dead"], "unusable")
+        cfg = json.loads(out.stdout)
+        self.assertEqual(cfg["host"], "127.0.0.1")
+        self.assertEqual(cfg["api_key"], "<redacted>")
+        self.assertEqual(cfg["upstream"], self.base)
+        self.assertEqual(cfg["openai_base"], f"{self.base}/v1")
+        self.assertEqual(cfg["request_retry"], 3)
+        self.assertNotIn("proxy_url", cfg)
+        routes = {m["name"]: m for m in cfg["models"]}
+        self.assertEqual(routes["m-anthropic"]["dialect"], "anthropic")
+        self.assertEqual(routes["m-anthropic"]["max_tokens"], 8192)
+        self.assertNotIn("nothink", routes["m-anthropic"])
+        self.assertEqual(routes["m-responses"], {"name": "m-responses", "dialect": "responses"})
+        self.assertEqual(routes["m-noreason"], {"name": "m-noreason", "dialect": "chat-noreason"})
+        self.assertNotIn("m-dead", routes)
 
     def test_no_x_forwarded_for_header_is_ever_added(self):
         # The adapter forwards nothing of its own: no header on probes, no headers
@@ -612,10 +596,11 @@ class AdapterTest(unittest.TestCase):
         out = self.run_adapter("--print-config", "--model", "m-anthropic",
                                env={"NO_PROXY": "", "no_proxy": ""})
         self.assertEqual(out.returncode, 0, out.stderr)
-        for leak in ("s3cretpw", "user:", "token=qq"):
+        for leak in ("s3cretpw", "user:", "token=qq", "stub-key"):
             self.assertNotIn(leak, out.stdout)
-        self.assertIn("proxy-url:", out.stdout)
-        self.assertIn("127.0.0.1:8118/p", out.stdout)
+        cfg = json.loads(out.stdout)
+        self.assertEqual(cfg["api_key"], "<redacted>")
+        self.assertEqual(cfg["proxy_url"], "http://127.0.0.1:8118/p")
 
     def test_print_config_never_renders_the_upstream_proxy_for_a_loopback_gateway(self):
         # The stub gateway is on 127.0.0.1, which no proxy may be asked to
@@ -627,9 +612,11 @@ class AdapterTest(unittest.TestCase):
                         + f"  print 'CCMORPH_UPSTREAM_PROXY={proxy}'\n}}\n")
         out = self.run_adapter("--print-config")
         self.assertEqual(out.returncode, 0, out.stderr)
-        for leak in ("s3cretpw", "user:", "token=qq", "8118"):
+        for leak in ("s3cretpw", "user:", "token=qq", "8118", "stub-key"):
             self.assertNotIn(leak, out.stdout)
-        self.assertNotIn("proxy-url:", out.stdout)
+        cfg = json.loads(out.stdout)
+        self.assertNotIn("proxy_url", cfg)
+        self.assertEqual(cfg["api_key"], "<redacted>")
         # GH-592's promise holds here too: the proxy's credentials stay off
         # stderr as well as stdout, rendered or not.
         password = proxy.split("user:", 1)[1].split("@", 1)[0]
@@ -656,13 +643,14 @@ class AdapterTest(unittest.TestCase):
 
         # Cold cache first: the shipped GH-592 promise -- a fresh profile with
         # a dead proxy still prints its redacted config, names the dial and
-        # exits 0. No credential entry exists to carry the route, so no proxy
-        # may appear; a proxy-url here would be the global one the bridge
-        # refused (#585).
+        # exits 0. The built-in translator config carries the single redacted
+        # proxy_url even with no models yet.
         out = self.run_adapter("--print-config")
         self.assertEqual(out.returncode, 0, out.stderr)
-        self.assertIn("<redacted>", out.stdout)
-        self.assertNotIn("proxy-url", out.stdout)
+        cfg = json.loads(out.stdout)
+        self.assertEqual(cfg["api_key"], "<redacted>")
+        self.assertEqual(cfg["proxy_url"], "http://127.0.0.1:1/p")
+        self.assertEqual(cfg["models"], [])
         self.assertIn("compatibility probes failed", out.stderr)
         self.assertIn("proxyconnect tcp: dial tcp 127.0.0.1:1", out.stderr)
         self.assertIn("0 cached model(s)", out.stderr)
@@ -670,15 +658,14 @@ class AdapterTest(unittest.TestCase):
             self.assertNotIn(leak, out.stdout)
             self.assertNotIn(leak, out.stderr)
 
-        # A cached row, as after a real first launch: the config now carries
-        # the credential entry, so the per-entry route (#585) is rendered and
-        # must be redacted here too.
+        # A cached row, as after a real first launch: proxy_url and api_key
+        # remain redacted.
         self.seeded_cache(base=base)
         out = self.run_adapter("--print-config")
         self.assertEqual(out.returncode, 0, out.stderr)
-        self.assertIn('proxy-url: "http://127.0.0.1:1/p"', out.stdout)
-        self.assertNotIn("\nproxy-url:", out.stdout)
-        self.assertIn("<redacted>", out.stdout)
+        cfg = json.loads(out.stdout)
+        self.assertEqual(cfg["proxy_url"], "http://127.0.0.1:1/p")
+        self.assertEqual(cfg["api_key"], "<redacted>")
         self.assertIn("compatibility probes failed", out.stderr)
         self.assertIn("proxyconnect tcp: dial tcp 127.0.0.1:1", out.stderr)
         for leak in (password, "user:", "token=qq", "stub-key"):
@@ -696,20 +683,14 @@ class AdapterTest(unittest.TestCase):
         # kimi-k3 pathology (2026-08-16): the gateway reasons even when
         # thinking is absent, so CC's effort knob cannot bound it — 36-minute
         # thinking streams and thinking-only empty turns. The adapter must
-        # force "thinking": {"type": "disabled"} for such models; models that
-        # only think when asked keep the knob.
-        cfg = self.run_adapter("--print-config").stdout
-        import re
-        m = re.search(r'- name: "m-reasoner"\n      params:\n((?:        .+\n)+)',
-                      cfg)
-        self.assertIsNotNone(m, "m-reasoner must carry a payload override")
-        self.assertIn('"thinking": {"type": "disabled"}', m.group(1))
-        m2 = re.search(r'- name: "m-anthropic"\n      params:\n((?:        .+\n)+)',
-                       cfg)
-        self.assertNotIn('"thinking"', m2.group(1) if m2 else "")
-        m3 = re.search(r'- name: "m-always-reasoner"\n      params:\n((?:        .+\n)+)',
-                       cfg)
-        self.assertNotIn('"thinking"', m3.group(1) if m3 else "",
+        # set nothink for such models; models that only think when asked keep
+        # the knob (and omit the false zero field).
+        cfg = json.loads(self.run_adapter("--print-config").stdout)
+        by_name = {m["name"]: m for m in cfg["models"]}
+        self.assertTrue(by_name["m-reasoner"].get("nothink"),
+                        "m-reasoner must carry nothink=true")
+        self.assertNotIn("nothink", by_name["m-anthropic"])
+        self.assertNotIn("nothink", by_name["m-always-reasoner"],
                          "a model that rejects disabled must retain native thinking")
 
     def test_legacy_thinking_verdict_is_reprobed_once(self):
@@ -723,11 +704,9 @@ class AdapterTest(unittest.TestCase):
         cache.write_text(json.dumps(blob))
         PROBES.clear()
 
-        cfg = self.run_adapter("--print-config").stdout
-        import re
-        m = re.search(r'- name: "m-always-reasoner"\n      params:\n((?:        .+\n)+)',
-                      cfg)
-        self.assertNotIn('"thinking"', m.group(1) if m else "")
+        cfg = json.loads(self.run_adapter("--print-config").stdout)
+        by_name = {m["name"]: m for m in cfg["models"]}
+        self.assertNotIn("nothink", by_name["m-always-reasoner"])
         probed = {model for _, model in PROBES}
         self.assertEqual(probed,
                          {"m-reasoner", "m-always-reasoner", "m-shaky"},
@@ -841,13 +820,17 @@ class AdapterTest(unittest.TestCase):
         self.assertEqual(out.returncode, 0, out.stderr)
 
         # Classification persists in the shared endpoint-keyed cache; runtime
-        # state (config.yaml, auth) lives only under TMPDIR and never beside it.
+        # state (config.json) lives only under TMPDIR and never beside it.
         persistent = self.cache_file()
         self.assertTrue(persistent.exists())
+        self.assertFalse((persistent.parent / "config.json").exists())
         self.assertFalse((persistent.parent / "config.yaml").exists())
         self.assertFalse((persistent.parent / "auth").exists())
-        self.assertIn(str(runtime_root), out.stdout)
+        self.assertFalse((persistent.parent / "config.json.chat-models").exists())
         self.assertNotIn(str(persistent), out.stdout)
+        cfg = json.loads(out.stdout)
+        self.assertEqual(cfg["host"], "127.0.0.1")
+        self.assertNotIn("auth_dir", cfg)
 
     def test_second_start_probes_only_models_it_has_not_seen(self):
         self.run_adapter("--print-config")
@@ -1005,22 +988,23 @@ class AdapterTest(unittest.TestCase):
 
         self._install_fake_translator(stub)
 
+        tmp = self.home / "tmp-parent-death"
+        tmp.mkdir()
         # A parent that exits immediately: the adapter must notice and clean up.
         parent = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(0.5)"])
         proc = subprocess.Popen(
             [*adapter_cmd(), "p", "--parent-pid", str(parent.pid)],
             stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
-            env=dict(os.environ, HOME=str(self.home),
-                     CCMORPH_LIB_DIR=str(self.home / ".config/ccmorph/lib"),
-                     CCMORPH_STATE_DIR=str(self.home),
-                     PATH=f"{self.path_bin}:{os.environ.get('PATH', '')}"))
+            env=self._launch_env(TMPDIR=str(tmp)))
         parent.wait(timeout=HANG_TIMEOUT)
         try:
             proc.wait(timeout=HANG_TIMEOUT)
         except subprocess.TimeoutExpired:
             proc.kill()
             self.fail("adapter did not exit after its parent died")
-        self.assertFalse((self.profiles / "p/adapter/config.yaml").exists(),
+        self.assertFalse(list(tmp.glob("ccmorph-adapter-*/config.json")),
+                         "rendered config holding the credential was left behind")
+        self.assertFalse((self.profiles / "p/adapter/config.json").exists(),
                          "rendered config holding the credential was left behind")
 
     @staticmethod
@@ -1089,8 +1073,7 @@ class AdapterTest(unittest.TestCase):
                 "HTTPServer(('127.0.0.1', port), H).serve_forever()\n")
             path.chmod(0o755)
 
-        translator_port = ("port = int(re.search(r'^port: (\\d+)', "
-                           "open(sys.argv[2]).read(), re.M).group(1))\n")
+        translator_port = "port = json.load(open(sys.argv[2]))['port']\n"
         for hooks in (False, True):
             with self.subTest(hooks=hooks):
                 tmp = self.home / f"tmp-hooks-{hooks}"
@@ -1110,10 +1093,7 @@ class AdapterTest(unittest.TestCase):
                 with open(out, "w") as log:
                     proc = subprocess.Popen(
                         [*adapter_cmd(), "p"], stdout=log, stderr=subprocess.DEVNULL,
-                        env=dict(os.environ, HOME=str(self.home), TMPDIR=str(tmp),
-                                 CCMORPH_LIB_DIR=str(self.home / ".config/ccmorph/lib"),
-                                 CCMORPH_STATE_DIR=str(self.home),
-                                 PATH=f"{self.path_bin}:{os.environ.get('PATH', '')}"))
+                        env=self._launch_env(TMPDIR=str(tmp)))
                 child_pids, seen = [], set()
                 try:
                     def served():
@@ -1188,9 +1168,7 @@ class AdapterTest(unittest.TestCase):
             "        self.send_header('content-length', str(len(body)))\n"
             "        self.end_headers()\n"
             "        self.wfile.write(body)\n"
-            "conf = open(sys.argv[2]).read()\n"
-            "import re\n"
-            "port = int(re.search(r'^port: (\\d+)', conf, re.M).group(1))\n"
+            "port = json.load(open(sys.argv[2]))['port']\n"
             "HTTPServer(('127.0.0.1', port), H).serve_forever()\n")
         translator.chmod(0o755)
         self.seeded_cache(id_recycle=True, legacy=True, cap=0)
@@ -1204,8 +1182,7 @@ class AdapterTest(unittest.TestCase):
         script = self.home / ".config/ccmorph/lib/ccmorph.sh"
         script.write_text(script.read_text().replace(
             "}\n", f'  print "CCMORPH_SHIM_HOOKS={dead_shim}"\n}}\n'))
-        out = self.run_adapter(env={
-            "PATH": f"{self.path_bin}:{os.environ.get('PATH', '')}"})
+        out = self.run_adapter()
         self.assertNotEqual(out.returncode, 0)
         self.assertTrue(marker.exists())
         pid = int(marker.read_text())
@@ -1224,25 +1201,9 @@ class AdapterTest(unittest.TestCase):
                         "sys.exit(1)\n")
         shim.chmod(0o755)
         # A hooks build is a whole shim: with CCMORPH_SHIM_HOOKS set the adapter
-        # runs that binary in place of the stock one, so the recorder stands in.
+        # runs that binary in place of the stock one, so the recorder stands in
+        # behind the built-in translator.
         hooks = shim
-        translator = self.home / "stub-translator"
-        translator.write_text(
-            "#!/usr/bin/env python3\n"
-            "import json, re, sys\n"
-            "from http.server import BaseHTTPRequestHandler, HTTPServer\n" + FAKE_SERVER_NO_DNS +
-            "class H(BaseHTTPRequestHandler):\n"
-            "    def log_message(self, *a): pass\n"
-            "    def do_GET(self):\n"
-            "        body = json.dumps({'data': [{'id': 'm-anthropic'}]}).encode()\n"
-            "        self.send_response(200)\n"
-            "        self.send_header('content-length', str(len(body)))\n"
-            "        self.end_headers()\n"
-            "        self.wfile.write(body)\n"
-            "port = int(re.search(r'^port: (\\d+)', open(sys.argv[2]).read(), re.M).group(1))\n"
-            "HTTPServer(('127.0.0.1', port), H).serve_forever()\n")
-        translator.chmod(0o755)
-        self._install_fake_translator(translator)
         self.seeded_cache(id_recycle=True, legacy=True, cap=0)
         script = self.home / ".config/ccmorph/lib/ccmorph.sh"
         base = script.read_text()
@@ -1255,8 +1216,7 @@ class AdapterTest(unittest.TestCase):
             env_file.unlink(missing_ok=True)
             if not extra:
                 continue  # the stock shim runs inside the adapter: no process to record
-            self.run_adapter(env={"PATH": f"{self.path_bin}:{os.environ.get('PATH', '')}"},
-                             _shim=shim)
+            self.run_adapter(_shim=shim)
             seen = argv_file.read_text()
             self.assertEqual("--random-device-id" in seen, bool(extra), seen)
             self.assertNotIn("--affinity-header", seen)
@@ -1305,11 +1265,10 @@ class AdapterTest(unittest.TestCase):
         self.assertNotIn("Traceback", out.stderr)
 
     def test_claude_code_faces_the_gateway_shim_not_the_translator(self):
-        # A stub translator that actually serves /v1/models, so both health
-        # checks pass and the adapter starts the shim. Claude Code must be
-        # handed the shim's port, and that port must proxy to the translator.
+        # The built-in translator and shim run together with no stub override.
+        # Claude Code must be handed the shim's port, and that port must serve
+        # the routed models from the translator.
         import urllib.request
-        self.install_serving_stub_translator()
 
         parent = subprocess.Popen([sys.executable, "-c",
                                    "import time; time.sleep(30)"])
@@ -1318,10 +1277,16 @@ class AdapterTest(unittest.TestCase):
             self.assertTrue(line.startswith("PORT="),
                             f"no PORT contract line: {line!r}")
             shim_port = int(line[5:])
-            with urllib.request.urlopen(
-                    f"http://127.0.0.1:{shim_port}/v1/models",
-                    timeout=HANG_TIMEOUT) as r:
-                self.assertEqual(json.loads(r.read()), {"data": []})
+            req = urllib.request.Request(
+                f"http://127.0.0.1:{shim_port}/v1/models",
+                headers={"x-api-key": "stub-key"})
+            with urllib.request.urlopen(req, timeout=HANG_TIMEOUT) as r:
+                listing = json.loads(r.read())
+            ids = {m["id"] for m in listing["data"]}
+            self.assertIn("m-anthropic", ids)
+            self.assertIn("m-responses", ids)
+            self.assertIn("m-noreason", ids)
+            self.assertNotIn("m-dead", ids)
         finally:
             parent.terminate()
             parent.wait(timeout=HANG_TIMEOUT)
@@ -1350,19 +1315,18 @@ class AdapterTest(unittest.TestCase):
         # A WebSearch turn on a translated gateway route: Claude Code declares
         # web_search_20250305 with no input_schema. A non-first-party upstream
         # refuses the whole request for it, so the shim must drop the server
-        # tool before the translator forwards the request.
+        # tool before the built-in translator forwards the request.
         import urllib.request
         self.seeded_cache(id_recycle=True)
-        record = self.home / "translator-bodies"
-        self.install_serving_stub_translator(record)
         proc, line = self.start_endpoint("--auto", "--model", "m-anthropic")
         self.assertTrue(line.startswith("PORT="), f"no PORT contract line: {line!r}")
         shim_port = int(line[5:])
         req = self.web_search_request(shim_port, 32, "q")
         with urllib.request.urlopen(req, timeout=HANG_TIMEOUT) as r:
             self.assertEqual(r.status, 200)
-        forwarded = [json.loads(line) for line in record.read_text().splitlines()]
-        self.assertTrue(forwarded, "the shim never reached the translator")
+        forwarded = [json.loads(raw) for path, _hdrs, raw in UPSTREAM
+                     if path.split("?")[0] == "/v1/messages"]
+        self.assertTrue(forwarded, "the request never reached the upstream gateway")
         tools = forwarded[-1].get("tools", [])
         for tool in tools:
             if "input_schema" not in tool:
@@ -1375,9 +1339,8 @@ class AdapterTest(unittest.TestCase):
         # aliyun-qwen 400 for any tool without input_schema. The shim must drop
         # web_search_20250305 so the turn gets a clean message, never that 400.
         import urllib.request
+        Gateway.strict_tool_schema = True
         self.seeded_cache(id_recycle=True)
-        record = self.home / "strict-translator-bodies"
-        self.install_serving_stub_translator(record, strict=True)
         proc, line = self.start_endpoint("--auto", "--model", "m-anthropic")
         self.assertTrue(line.startswith("PORT="), f"no PORT contract line: {line!r}")
         shim_port = int(line[5:])
@@ -1386,7 +1349,8 @@ class AdapterTest(unittest.TestCase):
             self.assertEqual(r.status, 200)
             reply = json.loads(r.read())
         self.assertEqual(reply.get("content"), [{"type": "text", "text": "clean reply"}])
-        forwarded = [json.loads(line) for line in record.read_text().splitlines()]
+        forwarded = [json.loads(raw) for path, _hdrs, raw in UPSTREAM
+                     if path.split("?")[0] == "/v1/messages"]
         self.assertEqual([t.get("name") for t in forwarded[-1].get("tools", [])], ["Read"])
 
     def test_fixed_port_and_token_file_serve_the_translator_path(self):
@@ -1394,11 +1358,11 @@ class AdapterTest(unittest.TestCase):
         # shim serves on exactly --port, the file's token is the only accepted
         # credential — the profile key itself is refused inbound — and the
         # token is never printed. The cached row carries id_recycle, which is
-        # what forces the translator path; the stub translator serving is what
-        # proves it ran.
+        # what forces the translator path; the built-in translator answering
+        # /v1/models locally with only the routed model (without hitting the
+        # upstream gateway) proves it ran.
         import urllib.error
         import urllib.request
-        self.install_serving_stub_translator()
         self.seeded_cache(id_recycle=True)
         p = port_outside_the_ephemeral_pool()
         token = "h" * 40
@@ -1413,12 +1377,16 @@ class AdapterTest(unittest.TestCase):
                                          headers=headers)
             try:
                 with urllib.request.urlopen(req, timeout=HANG_TIMEOUT) as r:
-                    return r.status
+                    return r.status, json.loads(r.read())
             except urllib.error.HTTPError as e:
-                return e.code
+                return e.code, None
 
-        self.assertEqual(get({"Authorization": f"Bearer {token}"}), 200)
-        self.assertEqual(get({"x-api-key": "stub-key"}), 401)
+        status, body = get({"Authorization": f"Bearer {token}"})
+        self.assertEqual(status, 200)
+        self.assertEqual(body, {"object": "list", "data": [{"id": "m-anthropic", "object": "model"}]})
+        self.assertEqual(XFF_SEEN, [], "translator should serve /v1/models locally")
+        status, _ = get({"x-api-key": "stub-key"})
+        self.assertEqual(status, 401)
         proc.terminate()
         out, err = proc.communicate(timeout=HANG_TIMEOUT)
         self.assertNotIn(token, line)
@@ -1443,11 +1411,12 @@ class AdapterTest(unittest.TestCase):
         p = port_outside_the_ephemeral_pool()
         token = "h" * 40
         f = self.token_file(token)
-        # No translator installed: reaching PORT= at all proves the native
-        # path (front_directly) served this endpoint.
+        # Missing CCMORPH_TRANSLATOR: reaching PORT= at all proves the native
+        # path (front_directly) served this endpoint without spawning a translator.
         proc, line = self.start_endpoint("--auto", "--model", "m-anthropic",
                                          "--port", str(p),
-                                         "--inbound-token-file", str(f))
+                                         "--inbound-token-file", str(f),
+                                         env={"CCMORPH_TRANSLATOR": str(self.home / "no-translator")})
         self.assertEqual(line, f"PORT={p}")
         req = urllib.request.Request(
             f"http://127.0.0.1:{p}{fixture['path']}",
@@ -1482,7 +1451,8 @@ class AdapterTest(unittest.TestCase):
             [*adapter_cmd(), "p", "--port", str(p),
              "--inbound-token-file", str(f)],
             stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
-            env=self._launch_env(XDG_STATE_HOME=str(self.home / ".local/state")))
+            env=self._launch_env(XDG_STATE_HOME=str(self.home / ".local/state"),
+                                 CCMORPH_TRANSLATOR=str(self.home / "no-translator")))
 
         def stop():
             if proc.poll() is None:
@@ -1521,7 +1491,6 @@ class AdapterTest(unittest.TestCase):
         conn.close()   # the server closes first: TIME_WAIT lands on :p
         client.close()
         srv.close()
-        self.install_serving_stub_translator()
         self.seeded_cache(id_recycle=True)
         f = self.token_file()
         proc, line = self.start_endpoint("--auto", "--model", "m-anthropic",
@@ -1773,7 +1742,8 @@ class AdapterTest(unittest.TestCase):
             [*adapter_cmd(), "p", "--port", str(p),
              "--inbound-token-file", str(f)],
             stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
-            env=self._launch_env(XDG_STATE_HOME=str(self.home / ".local/state")))
+            env=self._launch_env(XDG_STATE_HOME=str(self.home / ".local/state"),
+                                 CCMORPH_TRANSLATOR=str(self.home / "no-translator")))
 
         def stop():
             if proc.poll() is None:

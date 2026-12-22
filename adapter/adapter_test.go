@@ -38,7 +38,6 @@ import (
 // never spawn it from a test.
 func TestMain(m *testing.M) {
 	tether = func(string, *proc, string) {}
-	cloakNeverFn = func() bool { return false } // never run the machine's real translator
 	os.Exit(m.Run())
 }
 
@@ -204,9 +203,12 @@ func TestDetectionUsesAnthropicClientsPath(t *testing.T) { // test_detection_use
 	if dialect != "chat" || calls[0] != base+"/v1/messages" {
 		t.Fatalf("dialect %q, first call %q", dialect, calls[0])
 	}
-	cfg := render([]Row{row("anthropic")}, "test-key", 1234, base, "/unused", "", "", nil, false)
-	if !strings.Contains(cfg, `base-url: "`+base+`"`) {
-		t.Fatal("passthrough base-url is not the bare upstream")
+	cfg := decodeRenderedConfig(t, render([]Row{row("anthropic")}, "test-key", 1234, base, "", "", nil))
+	if cfg.Upstream != base {
+		t.Fatalf("passthrough upstream %q, want %q", cfg.Upstream, base)
+	}
+	if cfg.OpenAIBase != base {
+		t.Fatalf("openai_base %q, want %q", cfg.OpenAIBase, base)
 	}
 }
 
@@ -239,74 +241,38 @@ func TestRenderUpstreamProxyOnlyWhenSet(t *testing.T) { // test_upstream_proxy_i
 	// depend on whichever one this machine carries.
 	t.Setenv("NO_PROXY", "")
 	t.Setenv("no_proxy", "")
-	cfg := render([]Row{row("anthropic")}, "k", 1234, "https://gw", "/unused", "http://127.0.0.1:18480", "", nil, false)
-	if !strings.Contains(cfg, "proxy-url: \"http://127.0.0.1:18480\"\n") {
-		t.Fatal("proxy-url missing")
+	raw := render([]Row{row("anthropic")}, "k", 1234, "https://gw", "http://127.0.0.1:18480", "", nil)
+	if cfg := decodeRenderedConfig(t, raw); cfg.ProxyURL != "http://127.0.0.1:18480" {
+		t.Fatalf("proxy_url = %q, want http://127.0.0.1:18480", cfg.ProxyURL)
 	}
-	if strings.Contains(render([]Row{row("anthropic")}, "k", 1234, "https://gw", "/unused", "", "", nil, false), "proxy-url") {
-		t.Fatal("proxy-url rendered without a proxy")
-	}
-	// GH-585: a top-level proxy-url is cliproxyapi's GLOBAL proxy, so the
-	// translator's own update and auth checks (api.github.com, registry.npmjs.org,
-	// cpamc.router-for.me) would dial the bridge too, and its allowlist -- the
-	// gateway host only -- refuses them every cycle, forever. The route belongs on
-	// each credential that dials the gateway: that is the only traffic
-	// env.CCMORPH_UPSTREAM_PROXY exists for (the LAN gateway a launchd session has
-	// no route to without the bridge's Local Network grant).
-	scoped := render([]Row{
-		{Model: "m-anthropic", Dialect: "anthropic", Status: 200},
-		{Model: "m-responses", Dialect: "responses", Status: 200},
-		{Model: "m-chat", Dialect: "chat", Status: 200},
-	}, "k", 1234, "https://gw", "/unused", "http://127.0.0.1:18480", "", nil, false)
-	if strings.Contains(scoped, "\nproxy-url:") {
-		t.Fatal("proxy rendered at top level: the translator's own update traffic joins the bridge (#585)")
-	}
-	for _, want := range []string{
-		"    base-url: \"https://gw\"\n    proxy-url: \"http://127.0.0.1:18480\"\n",
-		"    base-url: \"https://gw/v1\"\n    proxy-url: \"http://127.0.0.1:18480\"\n",
-		"    api-key-entries:\n      - api-key: \"k\"\n        proxy-url: \"http://127.0.0.1:18480\"\n",
-	} {
-		if !strings.Contains(scoped, want) {
-			t.Errorf("proxy-url not scoped into an upstream entry, want:\n%s", want)
-		}
+	if noProxy := render([]Row{row("anthropic")}, "k", 1234, "https://gw", "", "", nil); strings.Contains(noProxy, "proxy_url") {
+		t.Fatalf("proxy_url rendered without a proxy: %s", noProxy)
 	}
 	// An unusable knob names no route: the translator keeps the environment's
-	// resolution, the same decision the probes and the shim take (GH-580
-	// review). Before, cliproxyapi was handed an invalid proxy-url while the
-	// probes had already fallen back.
+	// resolution, the same decision the probes and the shim take (GH-580).
 	for _, knob := range []string{"http://proxy:bad-port", "not a url", "http://[::1"} {
-		if strings.Contains(render([]Row{row("anthropic")}, "k", 1234, "https://gw", "/unused", knob, "", nil, false), "proxy-url") {
-			t.Fatalf("%q rendered proxy-url; the resolver leaves that call to the environment", knob)
+		if got := render([]Row{row("anthropic")}, "k", 1234, "https://gw", knob, "", nil); strings.Contains(got, "proxy_url") {
+			t.Fatalf("%q rendered proxy_url; the resolver leaves that call to the environment: %s", knob, got)
 		}
 	}
 	// A pasted userinfo inside the authority still names the proxy: the
-	// translator is rendered the resolver's spelling -- parseable by
-	// cliproxyapi and the one the probes dial -- not the raw knob, which would
-	// be a different route.
+	// translator is rendered the resolver's canonical spelling.
 	pasted := "http://alice:p^ss@proxy:3128?token=qq"
-	cfg = render([]Row{row("anthropic")}, "k", 1234, "https://gw", "/unused", pasted, "", nil, false)
-	if want := "proxy-url: \""; !strings.Contains(cfg, want) {
-		t.Fatalf("proxy-url missing; a pasted userinfo inside the authority still names the proxy")
+	raw = render([]Row{row("anthropic")}, "k", 1234, "https://gw", pasted, "", nil)
+	cfg := decodeRenderedConfig(t, raw)
+	if cfg.ProxyURL == "" {
+		t.Fatal("proxy_url missing; a pasted userinfo inside the authority still names the proxy")
 	}
-	start := strings.Index(cfg, "proxy-url: \"") + len("proxy-url: \"")
-	end := strings.Index(cfg[start:], "\"")
-	if end < 0 {
-		t.Fatalf("unterminated proxy-url: %q", cfg)
+	if u, err := url.Parse(cfg.ProxyURL); err != nil || u.Host != "proxy:3128" {
+		t.Fatalf("proxy_url %q is not a parseable route to proxy:3128: %v", cfg.ProxyURL, err)
 	}
-	rendered := cfg[start : start+end]
-	if u, err := url.Parse(rendered); err != nil || u.Host != "proxy:3128" {
-		t.Fatalf("proxy-url %q is not a parseable route to proxy:3128: %v", rendered, err)
+	if cfg.ProxyURL == pasted {
+		t.Fatalf("the translator was handed the knob's raw spelling, which Go cannot parse: %q", cfg.ProxyURL)
 	}
-	if strings.Contains(cfg, "\""+pasted+"\"") {
-		t.Fatalf("the translator was handed the knob's raw spelling, which Go cannot parse: %q", cfg)
-	}
-	// An '@' after a path or query is ambiguous -- it may belong to that path
-	// or query value -- and the resolver refuses to guess a host from it, so
-	// the translator gets no proxy-url and keeps the environment's resolution
-	// (GH-580 review).
+	// An '@' after a path or query is ambiguous -- the resolver leaves it to the environment.
 	queryAt := "http://proxy.invalid:bad-port/?tag=" + "someone" + "@" + "other.invalid:3128"
-	if strings.Contains(render([]Row{row("anthropic")}, "k", 1234, "https://gw", "/unused", queryAt, "", nil, false), "proxy-url") {
-		t.Fatalf("%q rendered proxy-url; the resolver leaves an ambiguous '@' to the environment", queryAt)
+	if got := render([]Row{row("anthropic")}, "k", 1234, "https://gw", queryAt, "", nil); strings.Contains(got, "proxy_url") {
+		t.Fatalf("%q rendered proxy_url; the resolver leaves an ambiguous '@' to the environment: %s", queryAt, got)
 	}
 }
 
@@ -318,71 +284,16 @@ func TestRenderNeverProxiesAnExemptUpstream(t *testing.T) {
 	t.Setenv("NO_PROXY", "")
 	t.Setenv("no_proxy", "")
 	for _, upstream := range []string{"http://127.0.0.1:4000", "http://localhost:4000", "http://[::1]:4000"} {
-		cfg := render([]Row{row("anthropic")}, "k", 1234, upstream, "/unused", "http://bridge.invalid:3128", "", nil, false)
-		if strings.Contains(cfg, "proxy-url") {
-			t.Fatalf("%s rendered proxy-url; a loopback upstream is dialed directly", upstream)
+		if raw := render([]Row{row("anthropic")}, "k", 1234, upstream, "http://bridge.invalid:3128", "", nil); strings.Contains(raw, "proxy_url") {
+			t.Fatalf("%s rendered proxy_url; a loopback upstream is dialed directly: %s", upstream, raw)
 		}
 	}
-	for _, noProxy := range []string{"gateway.lan", "10.0.0.0/8", "*"} {
+	for _, noProxy := range []string{"gateway.invalid", "192.0.2.0/24", "*"} {
 		t.Setenv("NO_PROXY", noProxy)
-		cfg := render([]Row{row("anthropic")}, "k", 1234, "http://10.0.0.5:8443", "/unused", "http://bridge.invalid:3128", "", nil, false)
-		if !strings.Contains(cfg, `proxy-url: "http://bridge.invalid:3128"`) {
-			t.Fatalf("NO_PROXY=%q bypassed the profile's proxy in the translator config:\n%s", noProxy, cfg)
+		cfg := decodeRenderedConfig(t, render([]Row{row("anthropic")}, "k", 1234, "http://192.0.2.1", "http://bridge.invalid:3128", "", nil))
+		if cfg.ProxyURL != "http://bridge.invalid:3128" {
+			t.Fatalf("NO_PROXY=%q bypassed the profile's proxy in the translator config: %+v", noProxy, cfg)
 		}
-	}
-}
-
-func TestRenderFiltersBlockBinding(t *testing.T) { // test_passthrough_filters_translator_block_binding
-	payload := strings.SplitN(render([]Row{row("anthropic")}, "k", 1234, "https://gw", "/unused", "", "", nil, false), "\npayload:\n", 2)[1]
-	if !strings.Contains(payload, "  filter:\n") ||
-		!strings.Contains(payload, "protocol: \"claude\"\n      params:\n        - \"thinking.block_binding\"\n") {
-		t.Fatalf("filter missing:\n%s", payload)
-	}
-	if strings.Contains(render([]Row{row("chat")}, "k", 1234, "https://gw", "/unused", "", "", nil, false), "payload:") {
-		t.Fatal("chat-only config carries a payload block")
-	}
-}
-
-func TestRenderCloakNeverOnlyForOldTranslators(t *testing.T) {
-	const never = "    cloak:\n      mode: \"never\"\n"
-	if !strings.Contains(render([]Row{row("anthropic")}, "k", 1234, "https://gw", "/unused", "", "", nil, true), never) {
-		t.Fatal("old translator: cloak never missing")
-	}
-	if strings.Contains(render([]Row{row("anthropic")}, "k", 1234, "https://gw", "/unused", "", "", nil, false), "cloak:") {
-		t.Fatal("new translator: cloak rendered")
-	}
-}
-
-func TestCloakNeverForBanner(t *testing.T) {
-	for banner, want := range map[string]bool{
-		"CLIProxyAPI Version: 7.2.110, Commit: x, BuiltAt: y\n": true,
-		"CLIProxyAPI Version: 8.0.33, Commit: x, BuiltAt: y\n":  true,
-		"CLIProxyAPI Version: 8.0.34, Commit: x, BuiltAt: y\n":  false,
-		"CLIProxyAPI Version: 8.0.45, Commit: Homebrew\nUsage":  false,
-		"CLIProxyAPI Version: v8.1.0, Commit: x\n":              false,
-		"CLIProxyAPI Version: 9.0.0, Commit: x\n":               false,
-		"CLIProxyAPI Version: dev, Commit: x\n":                 false,
-		"":                                                      false,
-	} {
-		if got := cloakNeverForBanner(banner); got != want {
-			t.Errorf("%q: got %v want %v", banner, got, want)
-		}
-	}
-}
-
-func TestCloakNeverForRunsTheBinary(t *testing.T) {
-	// The banner read's bound is the operator's env (CCMORPH_BRIDGE_BANNER_TIMEOUT);
-	// pin it as the bridge gate test does, so an inherited value cannot starve
-	// the stub's -h and report the old translator as new (#895, REVIEW.md: env
-	// is a tool too).
-	t.Setenv("CCMORPH_BRIDGE_BANNER_TIMEOUT", "600")
-	bin := filepath.Join(t.TempDir(), "cliproxyapi")
-	writeFile(t, bin, "#!/bin/sh\n[ \"$1\" = -h ] || exit 2\necho 'CLIProxyAPI Version: 7.2.110, Commit: x'\n", 0o755)
-	if !cloakNeverFor(bin) {
-		t.Fatal("7.2.110 binary not detected as old")
-	}
-	if cloakNeverFor(filepath.Join(t.TempDir(), "missing")) {
-		t.Fatal("missing binary must count as new")
 	}
 }
 
@@ -391,10 +302,9 @@ func TestRenderUserAgentFromTheShimItRuns(t *testing.T) { // test_passthrough_us
 	writeFile(t, shimPath, "#!/bin/sh\n[ \"$1\" = translator-user-agent ] || exit 2\n"+
 		"[ -n \"$CCMORPH_USER_AGENT\" ] && echo \"$CCMORPH_USER_AGENT 9.9.9\"\nexit 0\n", 0o755)
 	env := append(os.Environ(), "CCMORPH_USER_AGENT=hook-ua/")
-	cfg := render([]Row{row("anthropic")}, "k", 1234, "https://gw", "/unused", "", shimPath, env, false)
-	entry := strings.SplitN(cfg, "claude-api-key:", 2)[1]
-	if !strings.Contains(entry, `User-Agent: "hook-ua/ 9.9.9"`) || strings.Contains(entry, "cloak:") { // cloak "never" strips Claude Code's identity on 8.0.34+
-		t.Fatalf("entry:\n%s", entry)
+	cfg := decodeRenderedConfig(t, render([]Row{row("anthropic")}, "k", 1234, "https://gw", "", shimPath, env))
+	if cfg.UserAgent != "hook-ua/ 9.9.9" {
+		t.Fatalf("user_agent = %q, want %q", cfg.UserAgent, "hook-ua/ 9.9.9")
 	}
 	var unset []string
 	for _, e := range env {
@@ -402,11 +312,14 @@ func TestRenderUserAgentFromTheShimItRuns(t *testing.T) { // test_passthrough_us
 			unset = append(unset, e)
 		}
 	}
-	if strings.Contains(render([]Row{row("anthropic")}, "k", 1234, "https://gw", "/unused", "", shimPath, unset, false), "headers:") {
-		t.Fatal("headers rendered without a profile User-Agent")
+	if raw := render([]Row{row("anthropic")}, "k", 1234, "https://gw", "", shimPath, unset); strings.Contains(raw, "user_agent") {
+		t.Fatalf("user_agent rendered without a profile User-Agent: %s", raw)
 	}
-	if strings.Contains(render([]Row{row("anthropic")}, "k", 1234, "https://gw", "/unused", "", "", nil, false), "headers:") {
-		t.Fatal("headers rendered without a shim")
+	if raw := render([]Row{row("anthropic")}, "k", 1234, "https://gw", "", "", nil); strings.Contains(raw, "user_agent") {
+		t.Fatalf("user_agent rendered without a shim: %s", raw)
+	}
+	if raw := render([]Row{row("chat")}, "k", 1234, "https://gw", "", shimPath, env); strings.Contains(raw, "user_agent") {
+		t.Fatalf("user_agent rendered without an anthropic passthrough row: %s", raw)
 	}
 }
 
@@ -1484,9 +1397,7 @@ func TestLaunchShimOwnsTheOrderAndTheEnv(t *testing.T) {
 			opts:   shim.Options{Port: port},
 			route:  map[string]any{"profile": "demo"},
 			extras: map[string]string{"CCMORPH_USER_AGENT": "ua"},
-			routeEnv: map[string]string{
-				"CCMORPH_TRANSLATOR_CHAT_MODELS_FILE": "/conf.chat-models"},
-			key: "k",
+			key:    "k",
 			shutdown: func(status int) {
 				steps = append(steps, "shutdown")
 				exit(status)
@@ -1516,7 +1427,6 @@ func TestLaunchShimOwnsTheOrderAndTheEnv(t *testing.T) {
 	for _, want := range []string{
 		`CCMORPH_MODEL_ROUTE={"profile":"demo"}`,
 		"CCMORPH_USER_AGENT=ua",
-		"CCMORPH_TRANSLATOR_CHAT_MODELS_FILE=/conf.chat-models",
 		"CCMORPH_INBOUND=",
 	} {
 		if !strings.Contains(env, want) {
@@ -1948,7 +1858,7 @@ func TestEnsureConfigPollBypassesAmbientProxy(t *testing.T) { // InventoryLoopba
 	t.Setenv("http_proxy", proxy)
 	t.Setenv("HTTP_PROXY", proxy)
 	translator := inventoryFixture(t)
-	conf := filepath.Join(t.TempDir(), "config.yaml")
+	conf := filepath.Join(t.TempDir(), "config.json")
 	writeFile(t, conf, "old", 0o600)
 	up, key := "http://gateway.invalid", "k"
 	swap(t, &inventoryFn, func(b, k string, c *http.Client) ([]any, []string, error) {
@@ -1964,8 +1874,12 @@ func TestEnsureConfigPollBypassesAmbientProxy(t *testing.T) { // InventoryLoopba
 	if got := ensureConfig(a, "m1", up, key, identity, "", "", "", map[string]string{}); got != 0 {
 		t.Fatalf("ensureConfig = %d", got)
 	}
-	if b, _ := os.ReadFile(conf); string(b) == "old" || !strings.Contains(string(b), "port: "+strconv.Itoa(port)) {
+	b, _ := os.ReadFile(conf)
+	if string(b) == "old" {
 		t.Fatalf("config not replaced: %q", b)
+	}
+	if cfg := decodeRenderedConfig(t, string(b)); cfg.Port != port {
+		t.Fatalf("config port = %d, want %d: %q", cfg.Port, port, b)
 	}
 	if hits() != 0 {
 		t.Fatal("the --ensure-config poll went through the ambient proxy")
@@ -1996,44 +1910,115 @@ func TestLoopbackInventoryRefusesCrossOriginRedirect(t *testing.T) { // Inventor
 	}
 }
 
-func TestFindTranslator(t *testing.T) { // TranslatorDiscoveryTest (4 tests)
-	executableFile := func(path string) {
-		os.MkdirAll(filepath.Dir(path), 0o755)
-		writeFile(t, path, "#!/bin/sh\n", 0o755)
-	}
-	t.Run("on PATH", func(t *testing.T) { // test_a_translator_on_path_is_found
-		dir := t.TempDir()
-		executableFile(filepath.Join(dir, "cliproxyapi"))
-		t.Setenv("PATH", dir)
-		if got := findTranslator(); got != filepath.Join(dir, "cliproxyapi") {
-			t.Errorf("got %s", got)
+func TestTranslatorCommand(t *testing.T) {
+	t.Run("defaults to self translator subcommand", func(t *testing.T) {
+		t.Setenv("CCMORPH_TRANSLATOR", "")
+		bin, args := translatorCommand("/tmp/config.json")
+		if bin != selfPath() {
+			t.Fatalf("bin = %q, want %q", bin, selfPath())
+		}
+		if want := []string{"translator", "-config", "/tmp/config.json"}; !slices.Equal(args, want) {
+			t.Fatalf("args = %v, want %v", args, want)
 		}
 	})
-	t.Run("per-user install honours HOME", func(t *testing.T) { // test_a_non_homebrew_install_location_is_found + test_a_per_user_install_is_a_candidate_at_all
-		dir := t.TempDir()
-		want := filepath.Join(dir, ".local/bin/cliproxyapi")
-		executableFile(want)
-		t.Setenv("PATH", "/nonexistent")
-		t.Setenv("HOME", dir)
-		got := findTranslator()
-		// A host that has a system copy wins over the scratch install; either way
-		// the answer is something executable.
-		if !executable(got) {
-			t.Errorf("not executable: %s", got)
+	t.Run("CCMORPH_TRANSLATOR overrides binary path", func(t *testing.T) {
+		stub := filepath.Join(t.TempDir(), "stub-translator")
+		t.Setenv("CCMORPH_TRANSLATOR", stub)
+		bin, args := translatorCommand("/tmp/config.json")
+		if bin != stub {
+			t.Fatalf("bin = %q, want %q", bin, stub)
 		}
-		if _, err := os.Stat("/opt/homebrew/opt/cliproxyapi/bin/cliproxyapi"); err != nil && got != want {
-			if !executable("/usr/local/opt/cliproxyapi/bin/cliproxyapi") && !executable("/usr/local/bin/cliproxyapi") && !executable("/usr/bin/cliproxyapi") {
-				t.Errorf("per-user install not found: %s", got)
+		if want := []string{"-config", "/tmp/config.json"}; !slices.Equal(args, want) {
+			t.Fatalf("args = %v, want %v", args, want)
+		}
+	})
+}
+
+func TestTranslatorOverrideStartsStubWithConfigJSON(t *testing.T) {
+	dir := t.TempDir()
+	t.Setenv("TMPDIR", dir)
+	seenArgs := filepath.Join(dir, "args")
+	seenConf := filepath.Join(dir, "seen.json")
+	seenDone := filepath.Join(dir, "done")
+	stub := filepath.Join(dir, "stub-translator")
+	writeFile(t, stub, fmt.Sprintf("#!/bin/sh\nprintf '%%s\\n' \"$@\" > %q\ncp \"$2\" %q\n: > %q\nexec sleep 30\n", seenArgs, seenConf, seenDone), 0o755)
+	t.Setenv("CCMORPH_TRANSLATOR", stub)
+	swap(t, &servingFn, func(int, string) bool { return true })
+	ports := 45980
+	swap(t, &freePortFn, func() (int, error) { ports++; return ports, nil })
+	var (
+		gotEnv  []string
+		rawArgs []byte
+		rawConf []byte
+		readErr error
+	)
+	swap(t, &spawnShim, func(c *exec.Cmd) (*proc, error) {
+		gotEnv = c.Env
+		deadline := time.Now().Add(5 * time.Second)
+		for time.Now().Before(deadline) {
+			if _, err := os.Stat(seenDone); err == nil {
+				rawArgs, _ = os.ReadFile(seenArgs)
+				rawConf, readErr = os.ReadFile(seenConf)
+				break
 			}
+			time.Sleep(10 * time.Millisecond)
 		}
+		return nil, fmt.Errorf("abandoned")
 	})
-	t.Run("nothing found is actionable", func(t *testing.T) { // test_nothing_found_yields_an_actionable_path_not_a_crash
-		t.Setenv("PATH", "/nonexistent")
-		t.Setenv("HOME", "/nonexistent")
-		if got := findTranslator(); !strings.HasSuffix(got, "cliproxyapi") {
-			t.Errorf("got %q", got)
+	rows := []Row{
+		{Model: "m-anthropic", Dialect: "anthropic", Status: 200},
+		{Model: "m-chat", Dialect: "chat", Status: 200},
+	}
+	captureStdio(t)
+	exits(t, func() {
+		serve(&cliArgs{profile: "demo", reserved: -1}, rows, "", "https://gateway", "k", "id", "",
+			"/stable/hooks.py", map[string]string{"CCMORPH_SHIM_HOOKS": "/stable/hooks.py"}, map[string]string{}, nil)
+	})
+	var argv []string
+	if s := strings.TrimSpace(string(rawArgs)); s != "" {
+		argv = strings.Split(s, "\n")
+	}
+	if len(argv) != 2 || argv[0] != "-config" || filepath.Base(argv[1]) != "config.json" {
+		t.Fatalf("stub argv = %v, want [-config .../config.json]", argv)
+	}
+	if readErr != nil || len(rawConf) == 0 {
+		t.Fatalf("stub did not capture config.json: %v", readErr)
+	}
+	cfg := decodeRenderedConfig(t, string(rawConf))
+	if cfg.APIKey != "k" || cfg.Upstream != "https://gateway" || len(cfg.Models) != 2 {
+		t.Fatalf("unexpected captured config: %+v", cfg)
+	}
+	if envText := strings.Join(gotEnv, "\n"); strings.Contains(envText, "CCMORPH_TRANSLATOR_CHAT_MODELS") {
+		t.Fatalf("shim env still carries chat models file wiring: %s", envText)
+	}
+}
+
+func TestEnsureConfigRollbackOnFailure(t *testing.T) {
+	conf := filepath.Join(t.TempDir(), "config.json")
+	writeFile(t, conf, `{"port":1}`+"\n", 0o600)
+	writeFile(t, activeRowsFile(conf), `[{"model":"prev","dialect":"chat","status":200}]`, 0o600)
+	swap(t, &inventoryFn, func(base, _ string, _ *http.Client) ([]any, []string, error) {
+		if base != "https://gw" {
+			return nil, nil, fmt.Errorf("translator unreachable")
 		}
+		return nil, []string{"m-chat"}, nil
 	})
+	swap(t, &classifyFn, func(_, _, _, req string, _ bool) ([]Row, error) {
+		return []Row{{Model: req, Dialect: "chat", Status: 200}}, nil
+	})
+	captureStdio(t)
+	if code, did := exits(t, func() {
+		ensureConfig(&cliArgs{ensureConfig: conf, ensurePort: 45999, ensureIdentity: "id"},
+			"m-chat", "https://gw", "k", "id", "", "", "", nil)
+	}); !did || code != 1 {
+		t.Fatalf("ensureConfig exited %d (exited %v), want 1", code, did)
+	}
+	if b, _ := os.ReadFile(conf); string(b) != "{\"port\":1}\n" {
+		t.Fatalf("config %q, want previous config restored", b)
+	}
+	if b, _ := os.ReadFile(activeRowsFile(conf)); string(b) != `[{"model":"prev","dialect":"chat","status":200}]` {
+		t.Fatalf("active rows %q, want previous sidecar restored", b)
+	}
 }
 
 // --- Go-only checks of what the port had to reimplement --------------------------
@@ -2092,9 +2077,11 @@ func TestAutoLaunchWithoutModelIsBoundedBySelectDeadline(t *testing.T) {
 	stubProfile(t, map[string]string{"ANTHROPIC_API_KEY": "k", "ANTHROPIC_BASE_URL": "https://gateway"})
 	swap(t, &profileDirs, t.TempDir())
 	swap(t, &selectTimeout, 50*time.Millisecond)
-	stalled := make(chan struct{}) // never closed: the gateway that never answers
+	stalled := make(chan struct{})
+	done := make(chan struct{})
 	swap(t, &classifyFn, func(_, _, _, _ string, _ bool) ([]Row, error) {
 		<-stalled
+		runtime.Goexit() // a real deadline exits the entire process
 		return nil, nil
 	})
 	output := captureStdio(t)
@@ -2103,7 +2090,8 @@ func TestAutoLaunchWithoutModelIsBoundedBySelectDeadline(t *testing.T) {
 	t.Cleanup(func() { exiting.Store(false) })
 	exiting.Store(false)
 
-	go Main([]string{"demo", "--auto"})
+	go func() { defer close(done); Main([]string{"demo", "--auto"}) }()
+	defer func() { close(stalled); <-done }()
 	select {
 	case got := <-code:
 		if got != 1 {
@@ -2163,13 +2151,16 @@ func TestPrintConfigNeverPrintsTheProxyPassword(t *testing.T) {
 				t.Fatalf("--print-config printed the proxy credentials or its query: %q", text)
 			}
 			if c.rendered {
-				if !strings.Contains(text, `proxy-url: "http://proxy:3128"`) {
-					t.Fatalf("proxy-url not redacted to its host: %q", text)
+				if !strings.Contains(text, `"proxy_url": "http://proxy:3128"`) {
+					t.Fatalf("proxy_url not redacted to its host: %q", text)
+				}
+				if !strings.Contains(text, `"api_key": "<redacted>"`) {
+					t.Fatalf("api_key not redacted: %q", text)
 				}
 				return
 			}
-			if strings.Contains(text, "proxy-url") {
-				t.Fatalf("an ambiguous '@' rendered proxy-url; the resolver leaves that call to the environment: %q", text)
+			if strings.Contains(text, "proxy_url") {
+				t.Fatalf("an ambiguous '@' rendered proxy_url; the resolver leaves that call to the environment: %q", text)
 			}
 		})
 	}
@@ -2199,16 +2190,6 @@ func TestRecyclesToolIDsNonStringIDsAnswerFalse(t *testing.T) {
 	}
 }
 
-func TestRenderPoolsUpstreamConnections(t *testing.T) { // test_upstream_credentials_reuse_connections
-	cfg := render([]Row{row("anthropic"), row("responses")}, "k", 1234, "https://gw", "/unused", "http://127.0.0.1:18480", "", nil, false)
-	for _, entry := range []string{"claude-api-key:", "codex-api-key:"} {
-		block := strings.SplitN(strings.SplitN(cfg, "\n"+entry+"\n", 2)[1], "    models:", 2)[0]
-		if !strings.Contains(block, "    connection-pool: {}\n") {
-			t.Fatalf("%s has no connection-pool, so each request orphans an idle upstream connection:\n%s", entry, block)
-		}
-	}
-}
-
 // --- GH-592: --print-config against an unreachable profile proxy --------------
 
 // deadProxyPW is the dead proxy's password in the GH-592 tests: no output may
@@ -2233,10 +2214,9 @@ func TestPrintConfigPrintsDespiteAProbeFailure(t *testing.T) { // test_print_con
 	})
 	swap(t, &freePortFn, func() (int, error) { return 1234, nil })
 
-	// Cold cache first: a fresh profile is the state GH-592 shipped for, and
-	// the per-entry route (#585) must not cost it. No credential entry exists
-	// to carry a proxy, so none may appear -- a top-level one here is the
-	// global proxy whose update traffic the bridge refused.
+	// Cold cache first: a fresh profile is the state GH-592 shipped for.
+	// The redacted config still prints with proxy_url redacted to its host
+	// and api_key redacted.
 	output := captureStdio(t)
 	var got int
 	code, died := exits(t, func() { got = Main([]string{"demo", "--print-config"}) })
@@ -2244,14 +2224,11 @@ func TestPrintConfigPrintsDespiteAProbeFailure(t *testing.T) { // test_print_con
 	if died || got != 0 {
 		t.Fatalf("the dead proxy preempted the cold print: died=%v code=%d exit=%d, output %q", died, code, got, text)
 	}
-	for _, want := range []string{"<redacted>", "compatibility probes failed",
-		"dial tcp 127.0.0.1:8118: connect: connection refused", "0 cached model(s)"} {
+	for _, want := range []string{`"api_key": "<redacted>"`, `"proxy_url": "http://127.0.0.1:8118"`,
+		"compatibility probes failed", "dial tcp 127.0.0.1:8118: connect: connection refused", "0 cached model(s)"} {
 		if !strings.Contains(text, want) {
 			t.Errorf("cold --print-config output lacks %q: %q", want, text)
 		}
-	}
-	if strings.Contains(text, "proxy-url") {
-		t.Errorf("a cold print rendered a proxy although no credential entry exists: %q", text)
 	}
 	for _, secret := range []string{"alice", deadProxyPW, "abc123"} {
 		if strings.Contains(text, secret) {
@@ -2259,9 +2236,7 @@ func TestPrintConfigPrintsDespiteAProbeFailure(t *testing.T) { // test_print_con
 		}
 	}
 
-	// A cached row, as after a real first launch: now the config carries the
-	// credential entry, and the proxy this test exists to see redacted is
-	// rendered on that entry (#585).
+	// A cached row, as after a real first launch.
 	os.MkdirAll(filepath.Dir(cache), 0o755)
 	writeCacheJSON(t, cache, map[string]any{"endpoint": "https://gateway", "anthropic_path": "/v1/messages",
 		"thinking_probe": thinkingProbeVersion, "rows": []any{rowJSON(row("anthropic"))}})
@@ -2271,14 +2246,11 @@ func TestPrintConfigPrintsDespiteAProbeFailure(t *testing.T) { // test_print_con
 	if died || got != 0 {
 		t.Fatalf("the dead proxy preempted the cached print: died=%v code=%d exit=%d, output %q", died, code, got, text)
 	}
-	for _, want := range []string{`proxy-url: "http://127.0.0.1:8118"`, "<redacted>",
+	for _, want := range []string{`"proxy_url": "http://127.0.0.1:8118"`, `"api_key": "<redacted>"`,
 		"compatibility probes failed", "dial tcp 127.0.0.1:8118: connect: connection refused", "1 cached model(s)"} {
 		if !strings.Contains(text, want) {
 			t.Errorf("cached --print-config output lacks %q: %q", want, text)
 		}
-	}
-	if strings.Contains(text, "\nproxy-url:") {
-		t.Errorf("the proxy was rendered globally, not on the credential entry: %q", text)
 	}
 	for _, secret := range []string{"alice", deadProxyPW, "abc123"} {
 		if strings.Contains(text, secret) {
@@ -2301,9 +2273,8 @@ func TestPrintConfigPrintsThroughADeadProfileProxy(t *testing.T) { // test_print
 	t.Setenv("TMPDIR", t.TempDir())
 	swap(t, &freePortFn, func() (int, error) { return 1234, nil })
 
-	// Cold cache first: the shipped GH-592 promise -- a fresh profile with a
-	// dead proxy still prints its redacted config, names the dial and exits 0.
-	// No credential entry exists to carry the route, so no proxy may appear.
+	// Cold cache first: a fresh profile with a dead proxy still prints its
+	// redacted config, names the dial and exits 0.
 	output := captureStdio(t)
 	var got int
 	code, died := exits(t, func() { got = Main([]string{"demo", "--print-config"}) })
@@ -2311,14 +2282,11 @@ func TestPrintConfigPrintsThroughADeadProfileProxy(t *testing.T) { // test_print
 	if died || got != 0 {
 		t.Fatalf("the dead proxy preempted the cold print: died=%v code=%d exit=%d, output %q", died, code, got, text)
 	}
-	for _, want := range []string{"<redacted>", "compatibility probes failed",
-		"proxyconnect tcp: dial tcp 127.0.0.1:1", "0 cached model(s)"} {
+	for _, want := range []string{`"api_key": "<redacted>"`, `"proxy_url": "http://127.0.0.1:1/p"`,
+		"compatibility probes failed", "proxyconnect tcp: dial tcp 127.0.0.1:1", "0 cached model(s)"} {
 		if !strings.Contains(text, want) {
 			t.Errorf("cold --print-config output lacks %q: %q", want, text)
 		}
-	}
-	if strings.Contains(text, "proxy-url") {
-		t.Errorf("a cold print rendered a proxy although no credential entry exists: %q", text)
 	}
 	for _, secret := range []string{"alice", deadProxyPW, "token=qq", "abc123"} {
 		if strings.Contains(text, secret) {
@@ -2326,9 +2294,7 @@ func TestPrintConfigPrintsThroughADeadProfileProxy(t *testing.T) { // test_print
 		}
 	}
 
-	// With a cached row, as after a real first launch, the config carries the
-	// credential entry the proxy is scoped to (#585); the redaction below now
-	// exercises the entry-level route.
+	// With a cached row, as after a real first launch.
 	os.MkdirAll(filepath.Dir(cache), 0o755)
 	writeCacheJSON(t, cache, map[string]any{"endpoint": "http://gateway.invalid", "anthropic_path": "/v1/messages",
 		"thinking_probe": thinkingProbeVersion, "rows": []any{rowJSON(row("anthropic"))}})
@@ -2338,14 +2304,11 @@ func TestPrintConfigPrintsThroughADeadProfileProxy(t *testing.T) { // test_print
 	if died || got != 0 {
 		t.Fatalf("the dead proxy preempted the cached print: died=%v code=%d exit=%d, output %q", died, code, got, text)
 	}
-	for _, want := range []string{`proxy-url: "http://127.0.0.1:1/p"`, "<redacted>",
+	for _, want := range []string{`"proxy_url": "http://127.0.0.1:1/p"`, `"api_key": "<redacted>"`,
 		"compatibility probes failed", "proxyconnect tcp: dial tcp 127.0.0.1:1"} {
 		if !strings.Contains(text, want) {
 			t.Errorf("cached --print-config output lacks %q: %q", want, text)
 		}
-	}
-	if strings.Contains(text, "\nproxy-url:") {
-		t.Errorf("the proxy was rendered globally, not on the credential entry: %q", text)
 	}
 	for _, secret := range []string{"alice", deadProxyPW, "token=qq", "abc123"} {
 		if strings.Contains(text, secret) {

@@ -23,14 +23,13 @@ func NativeBase(base string) bool {
 }
 
 // TranslatorNeed is doctor's verdict on whether a launch of this profile would
-// start the translator: Needed is meaningful only when Known is true, which says
-// the adapter cache or the endpoint's own model listing decides it. The caller
-// computes it from what a launch itself reads without inference, so doctor
-// reports what launch would actually do, never a guess.
+// start the built-in translator: Needed is meaningful only when Known is true,
+// which says the adapter cache or the endpoint's own model listing decides it.
+// The caller computes it from what a launch itself reads without inference, so
+// doctor reports what launch would actually do, never a guess.
 type TranslatorNeed struct {
-	Known     bool // the cache or the listing's declarations decide the need
-	Needed    bool // at least one usable model needs the translator
-	Installed bool // cliproxyapi can be found and run
+	Known  bool // the cache or the listing's declarations decide the need
+	Needed bool // at least one usable model needs the translator
 }
 
 // DoctorRoute is doctor's read-only endpoint and adapter checks for a profile of
@@ -44,7 +43,7 @@ type TranslatorNeed struct {
 // ports; the default report says only what launch will do, which is what a
 // reader can act on. Nothing is started and nothing is written. listed is the
 // listing body when the gateway answered with one, "" otherwise.
-func DoctorRoute(name, typ, base, model, modelMap string, need func(listing string) TranslatorNeed, installStep, key, home string, verbose bool) (rows []DoctorRow, failed, keyRejected bool, listed string) {
+func DoctorRoute(name, typ, base, model, modelMap string, need func(listing string) TranslatorNeed, key, home string, verbose bool) (rows []DoctorRow, failed, keyRejected bool, listed string) {
 	row := func(kind, msg string, fix ...string) {
 		if kind == "FAIL" {
 			failed = true
@@ -205,16 +204,11 @@ func DoctorRoute(name, typ, base, model, modelMap string, need func(listing stri
 	}
 
 	// One adapter line answers the reader's question — does this profile need a
-	// translator now, and can launch find one — or is left out when only a billed
-	// check could answer. Pids, listeners and a failed ps are
-	// internal detail: --verbose only.
+	// translator now — or is left out when only a billed check could answer.
+	// Pids, listeners and a failed ps are internal detail: --verbose only.
 	running := runningAdapter(name)
-	if kind, msg := adapterLine(name, model, listing, running, need(listing), installStep); kind != "" {
-		fix := ""
-		if kind == "FAIL" {
-			fix = "install the translator: " + installStep
-		}
-		row(kind, msg, fix)
+	if kind, msg := adapterLine(name, model, listing, running, need(listing)); kind != "" {
+		row(kind, msg)
 	}
 	if verbose {
 		switch {
@@ -250,30 +244,23 @@ func DoctorRoute(name, typ, base, model, modelMap string, need func(listing stri
 // set and nothing names a protocol, that no translator starts until one is
 // chosen. A saved model nothing has classified is left out: only a billed
 // check could answer it, and doctor sends none.
-func adapterLine(name, model, listing, running string, n TranslatorNeed, installStep string) (kind, msg string) {
-	translator := running != "__UNKNOWN__" && strings.Contains(running, ":cliproxyapi")
+func adapterLine(name, model, listing, running string, n TranslatorNeed) (kind, msg string) {
+	translator := running != "__UNKNOWN__" && strings.Contains(running, ":translator")
 	inUse := ""
 	if translator {
 		inUse = "; an open session on this profile is using one now"
 	}
 	switch {
-	case n.Known && n.Needed && n.Installed:
-		return "OK", "adapter: this endpoint needs a translator; cliproxyapi is installed" + inUse
 	case n.Known && n.Needed:
-		return "FAIL", "adapter: this endpoint needs a translator; cliproxyapi is not installed; install it: " + installStep + inUse
+		return "OK", "adapter: this endpoint needs a translator; built-in translator available" + inUse
 	case n.Known:
 		return "OK", "adapter: this endpoint needs no translator"
 	case translator:
-		return "OK", "adapter: this profile needs a translator now: an open session on it is running cliproxyapi"
+		return "OK", "adapter: this profile needs a translator now: an open session on it is running the built-in translator"
 	case running != "" && running != "__UNKNOWN__":
 		return "OK", "adapter: this profile needs no translator now: its open session runs without one"
 	case strings.TrimSpace(model) == "" && listing != "":
-		installed := "cliproxyapi is not installed"
-		if n.Installed {
-			installed = "cliproxyapi is installed"
-		}
-		return "INFO", "adapter: this profile needs no translator until a model is chosen (none is set, and the endpoint's model list names no protocol); " +
-			installed + "; choose one: ccmorph set " + name + " model <model-id>"
+		return "INFO", "adapter: this profile needs no translator until a model is chosen (none is set, and the endpoint's model list names no protocol); built-in translator available; choose one: ccmorph set " + name + " model <model-id>"
 	}
 	return "", ""
 }

@@ -97,12 +97,8 @@ func rewriteBodyForPick(body []byte, p *ordjson.Obj, pick *Pick, t Target, sameP
 		p.Set("model", m)
 		changed = true
 	}
-	// Translator carriers survive on a gateway; an account accepts neither foreign signature.
-	filter := stripPlaceholderThinking
-	if t.FirstParty() {
-		filter = stripForeignThinking
-	}
-	changed = applyForkPortability(p, dir, agent, pick, !sameProfile || (m != "" && m != asked), filter) || changed
+	// Neither target can verify a legacy translator signature.
+	changed = applyForkPortability(p, dir, agent, pick, !sameProfile || (m != "" && m != asked), stripForeignThinking) || changed
 	if !t.FirstParty() {
 		changed = makePortable(p, true) || changed
 	}

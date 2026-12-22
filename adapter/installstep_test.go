@@ -28,18 +28,14 @@ func TestClipInstallStep(t *testing.T) {
 	}
 }
 
-// TestClipInstallStepOnTranslatorRefusal: the adapter's own refusal to start a
-// missing translator names the machine's step, the same one the CLI and doctor
-// print.
-func TestClipInstallStepOnTranslatorRefusal(t *testing.T) {
+// TestTranslatorRefusalOnMissingOverride: when CCMORPH_TRANSLATOR points at a
+// missing or non-executable binary, serve fails loudly naming that path without
+// asking for cliproxyapi.
+func TestTranslatorRefusalOnMissingOverride(t *testing.T) {
 	dir := t.TempDir()
 	t.Setenv("TMPDIR", dir)
-	brew := t.TempDir()
-	if err := os.WriteFile(filepath.Join(brew, "brew"), []byte("#!/bin/sh\n"), 0o755); err != nil {
-		t.Fatal(err)
-	}
-	t.Setenv("PATH", brew)
-	swap(t, &translatorBinary, func() string { return filepath.Join(dir, "missing-cliproxyapi") })
+	missing := filepath.Join(dir, "missing-translator")
+	t.Setenv("CCMORPH_TRANSLATOR", missing)
 	swap(t, &freePortFn, func() (int, error) { return 45999, nil })
 	stdout := captureStdio(t)
 	code, did := exits(t, func() {
@@ -49,10 +45,12 @@ func TestClipInstallStepOnTranslatorRefusal(t *testing.T) {
 	if code != 1 || !did {
 		t.Fatalf("missing translator: code=%d didExit=%v", code, did)
 	}
-	want := "translator not found or not executable: " + filepath.Join(dir, "missing-cliproxyapi") +
-		"\nThis endpoint needs cliproxyapi for automatic protocol compatibility.\n  " + ClipInstallStep() +
-		"\nPut cliproxyapi on PATH and try again."
-	if got := stdout(); !strings.Contains(got, want) {
+	want := "translator not found or not executable: " + missing
+	got := stdout()
+	if !strings.Contains(got, want) {
 		t.Fatalf("translator refusal %q, want it to contain %q", got, want)
+	}
+	if strings.Contains(got, "cliproxyapi") {
+		t.Fatalf("translator refusal unexpectedly mentioned cliproxyapi: %q", got)
 	}
 }

@@ -1,11 +1,16 @@
 package quirks
 
 import (
+	"io"
 	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
+
+	"github.com/akleizor/ccmorph/shim"
 )
 
 func tools(names ...string) string {
@@ -70,6 +75,9 @@ func TestResendWithoutThinking(t *testing.T) {
 		{"strips both kinds, keeps the rest",
 			`{"messages":[{"role":"assistant","content":[{"type":"thinking","signature":"s"},{"type":"redacted_thinking","data":"d"},{"type":"text","text":"a"}]}]}`,
 			`{"messages":[{"role":"assistant","content":[{"type":"text","text":"a"}]}]}`},
+		{"a signed thinking block goes too, whatever its signature",
+			`{"messages":[{"role":"assistant","content":[{"type":"thinking","thinking":".","signature":"any-producer:abc"},{"type":"text","text":"a"}]}]}`,
+			`{"messages":[{"role":"assistant","content":[{"type":"text","text":"a"}]}]}`},
 		{"an emptied turn gets a placeholder",
 			`{"messages":[{"role":"assistant","content":[{"type":"thinking"}]}]}`,
 			`{"messages":[{"role":"assistant","content":[{"type":"text","text":"."}]}]}`},
@@ -87,6 +95,84 @@ func TestResendWithoutThinking(t *testing.T) {
 				t.Fatalf("got %s", got)
 			}
 		})
+	}
+}
+
+// signedTurn is an assistant turn carrying a signed thinking block, the shape a
+// gateway that hands signatures back leaves in the history.
+const signedTurn = `{"model":"m","messages":[{"role":"assistant","content":[{"type":"thinking","thinking":".","signature":"sig"}]}]}`
+
+// On a turn the upstream accepts, the stock hooks send the request byte for
+// byte, once: the resend runs only after a 400.
+func TestStockHooksSendTheRequestUntouchedWhenAccepted(t *testing.T) {
+	var mu sync.Mutex
+	var bodies []string
+	up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		b, _ := io.ReadAll(r.Body)
+		mu.Lock()
+		bodies = append(bodies, string(b))
+		mu.Unlock()
+		w.Header().Set("Content-Type", "application/json")
+		w.Write([]byte(`{"id":"msg_ok","type":"message","role":"assistant","content":[{"type":"text","text":"done"}]}`))
+	}))
+	defer up.Close()
+	h, err := build("", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	s := shim.NewServer(up.URL)
+	s.Hooks = h
+	front := httptest.NewServer(s)
+	defer front.Close()
+	resp, err := http.Post(front.URL+"/v1/messages", "application/json", strings.NewReader(signedTurn))
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp.Body.Close()
+	if resp.StatusCode != 200 {
+		t.Fatalf("status %d", resp.StatusCode)
+	}
+	if len(bodies) != 1 || bodies[0] != signedTurn {
+		t.Fatalf("upstream got %d bodies: %q", len(bodies), bodies)
+	}
+}
+
+// Through the real shim: a 400 is resent once with every thinking block gone,
+// signed or not, and the client gets the resend's answer.
+func TestTheResendStripsSignedThinkingThroughTheShim(t *testing.T) {
+	var mu sync.Mutex
+	var bodies []string
+	up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		b, _ := io.ReadAll(r.Body)
+		mu.Lock()
+		n := len(bodies)
+		bodies = append(bodies, string(b))
+		mu.Unlock()
+		w.Header().Set("Content-Type", "application/json")
+		if n == 0 {
+			w.WriteHeader(400)
+			w.Write([]byte(`{"type":"error","error":{"type":"invalid_request_error","message":"nope"}}`))
+			return
+		}
+		w.Write([]byte(`{"id":"msg_ok","type":"message","role":"assistant","content":[{"type":"text","text":"done"}]}`))
+	}))
+	defer up.Close()
+	h, err := build("", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	s := shim.NewServer(up.URL)
+	s.Hooks = h
+	front := httptest.NewServer(s)
+	defer front.Close()
+	resp, err := http.Post(front.URL+"/v1/messages", "application/json", strings.NewReader(signedTurn))
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp.Body.Close()
+	want := `{"model":"m","messages":[{"role":"assistant","content":[{"type":"text","text":"."}]}]}`
+	if resp.StatusCode != 200 || len(bodies) != 2 || bodies[1] != want {
+		t.Fatalf("status %d upstream got %q", resp.StatusCode, bodies)
 	}
 }
 

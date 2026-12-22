@@ -2,21 +2,19 @@
 """Gemini thought-signature round trip through a gateway route (#646) — not auto-run by pytest.
 
 Runs the real Claude Code binary against `ccmorph-core adapter`, which starts the
-real cliproxyapi and the stock shim in front of a fake OpenAI chat-completions
-gateway on loopback (no network, no spend). The fake gateway answers like Gemini
-behind Vertex: the first reply is one Bash tool call whose thought signature
-rides in `delta.reasoning_details`, and any later request whose assistant
-`tool_calls` message does not carry that signature back in `reasoning_details`
-gets Vertex's 400 ("Function call is missing a thought_signature").
+built-in translator (`ccmorph-core translator`) and the stock shim in front of a
+fake OpenAI chat-completions gateway on loopback (no network, no spend). The fake
+gateway answers like Gemini behind Vertex: the first reply is one Bash tool call
+whose thought signature rides in `delta.reasoning_details`, and any later request
+whose assistant `tool_calls` message does not carry that signature back in
+`reasoning_details` gets Vertex's 400 ("Function call is missing a thought_signature").
 
-PASS means every hop keeps the signature: the translator puts it on the Claude
-reply, Claude Code replays it for a model it does not recognize, the shim
-neither drops it (malformedThinking) nor resends without it
-(resendWithoutThinking), and the translator puts it back on the next request.
+PASS means the signature round-trips: the built-in translator records it in its
+sidecar, the shim does not resend without thinking (resendWithoutThinking), and
+the translator replays it on the next request.
 
-Translator resolution: --translator, else `cliproxyapi` on PATH. A translator
-without the fix (upstream cliproxyapi, akleizor fork before
-v8.0.76-akleizor.4) fails with the thought_signature 400.
+Translator resolution: built-in `ccmorph-core translator` by default; pass
+`--translator PATH` to override via `CCMORPH_TRANSLATOR`.
 
 Usage:
     make shim
@@ -33,9 +31,9 @@ from http.server import BaseHTTPRequestHandler
 from pathlib import Path
 
 from native_compaction_smoke import resolve_claude_bin, serve
-from support import CORE
+from support import CORE, stub_core
 
-MODEL = "gemini-4-carbon"
+MODEL = "gemini-2.5-pro"
 SIGNATURE = "SIG-BASH-646"
 MISSING = ("Google Vertex bad request: Function call is missing a thought_signature in "
            "functionCall parts. function call `default_api:Bash`, position 3")
@@ -128,21 +126,21 @@ def run(claude_bin, translator, core, timeout):
                         or k.upper().endswith("_PROXY") or k.startswith("CCMORPH_"))}
         env0.update({"no_proxy": "*", "NO_PROXY": "*"})
 
-        # An isolated home: a stub ccmorph whose _env names the fake gateway, and
-        # the chosen translator first on PATH, as the adapter tests do.
+        # An isolated home: a stub ccmorph whose _env names the fake gateway.
+        # When --translator is set, CCMORPH_TRANSLATOR overrides the built-in one.
         home = tmp / "adapter-home"
         (home / "lib").mkdir(parents=True)
-        (home / "bin").mkdir()
         (home / "lib/ccmorph.sh").write_text(
             "ccmorph() {\n"
             '  [[ "$1" == _env ]] || return 1\n'
             f"  print 'ANTHROPIC_BASE_URL={base}'\n"
             "  print 'ANTHROPIC_API_KEY=smoke-key'\n"
             "}\n")
-        (home / "bin/cliproxyapi").symlink_to(translator)
+        stub_core(home / "lib")
         adapter_env = dict(env0, HOME=str(home), CCMORPH_LIB_DIR=str(home / "lib"),
-                           CCMORPH_STATE_DIR=str(home),
-                           PATH=f"{home / 'bin'}:{env0.get('PATH', '/usr/bin:/bin')}")
+                           CCMORPH_STATE_DIR=str(home))
+        if translator is not None:
+            adapter_env["CCMORPH_TRANSLATOR"] = str(translator)
         adapter_log = tmp / "adapter.log"
         adapter = subprocess.Popen(
             [str(core), "adapter", "p", "--auto", "--model", MODEL, f"--parent-pid={os.getpid()}"],
@@ -204,22 +202,24 @@ def main():
     if not claude_bin or not claude_bin.exists():
         print("LIMIT: no claude binary found (--claude-bin / $CLAUDE_BIN / PATH) — cannot run.")
         return 1
-    translator = args.translator or shutil.which("cliproxyapi")
-    if not translator or not Path(translator).exists():
-        print("LIMIT: no cliproxyapi found (--translator / PATH) — cannot run.")
+    translator = Path(args.translator).resolve() if args.translator else None
+    if translator is not None and not translator.exists():
+        print(f"LIMIT: translator {translator} does not exist — cannot run.")
         return 1
     core = Path(args.core) if args.core else CORE
     if not core.exists():
         print(f"LIMIT: {core} is missing; run make shim first.")
         return 1
-    banner = subprocess.run([translator, "-h"], capture_output=True, text=True).stdout
-    version = next((l for l in banner.splitlines() if "Version" in l), "unknown version")
+    if translator is None:
+        translator_desc = f"built-in translator ({core} translator)"
+    else:
+        translator_desc = f"translator {translator}"
     claude_version = subprocess.run([str(claude_bin), "--version"], capture_output=True,
                                     text=True).stdout.strip()
-    print(f"claude {claude_version}; translator {Path(translator).resolve()} ({version.strip()}); "
+    print(f"claude {claude_version}; {translator_desc}; "
           "fake loopback gateway, no network, no spend")
 
-    r = run(claude_bin, Path(translator).resolve(), core, args.timeout)
+    r = run(claude_bin, translator, core, args.timeout)
     if "error" in r:
         print(f"FAIL setup: {r['error']}")
         print(r["log"][-1500:])

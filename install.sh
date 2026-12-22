@@ -1239,13 +1239,7 @@ if [ "$_miss_claude" = 1 ]; then
   exit 1
 fi
 
-# Optional dependencies are OFFERED, never installed silently. Both are real
-# capability gates that a first run otherwise discovers as a mysterious failure
-# hours later: no translator means most of a multi-vendor gateway is
-# unreachable, and no fzf means the choosers do not exist. Offering keeps the
-# decision with the operator — an installer that pulls a compiled binary onto a
-# managed laptop unannounced is the kind of surprise that gets a tool banned.
-#
+# Offer optional tools without installing anything silently.
 # Non-interactive (no tty) always declines and says so:
 # a piped or CI run must never block on a prompt, and must never install either.
 # NOTE for callers: this returns non-zero on a decline or a failed install, and
@@ -1269,18 +1263,11 @@ _offer() {   # $1.. = command
   return 0
 }
 
-# The dialect translator: a gateway's non-Anthropic models (gpt-*, kimi, glm,
-# qwen) speak OpenAI dialects Claude Code cannot, and the adapter shells out to
-# this to translate; Claude-family models need none of it, which is why this is
-# a note and not a hard requirement. The note itself stays plain and names no
-# profile setting: a first install has no profile yet, so `adapter=true` is a
-# word the reader has never seen — it says what the tool is FOR, and that
-# nothing else needs it (#273).
-# homebrew/core, upstream github.com/router-for-me/CLIProxyAPI, no runtime deps.
+# API-key gateways use the built-in translator. Only provider sign-ins need the bridge.
 if ! command -v cliproxyapi >/dev/null 2>&1; then
   c_y "note: cliproxyapi not found."
-  c_dim "  It is optional — needed only to use non-Anthropic models (gpt, kimi,"
-  c_dim "  glm, qwen) from a gateway with Claude Code. Nothing else needs it."
+  c_dim "  It is optional — needed only for browser or device-code sign-in"
+  c_dim "  through a provider bridge. API-key gateways work without it."
   if command -v brew >/dev/null 2>&1; then
     _offer brew install cliproxyapi || true
   else

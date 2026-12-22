@@ -1,0 +1,234 @@
+package translator
+
+import (
+	"encoding/json"
+	"fmt"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"path/filepath"
+	"strings"
+	"sync/atomic"
+	"testing"
+
+	"github.com/akleizor/ccmorph/shim"
+)
+
+func publish(t *testing.T, s *server, cfg Config) {
+	t.Helper()
+	b, err := json.Marshal(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err = shim.AtomicWrite(s.path, b, 0o600, ".route-"); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func send(t *testing.T, s *server, body string) string {
+	t.Helper()
+	r := httptest.NewRequest("POST", "/v1/messages", strings.NewReader(body))
+	r.Header.Set("Authorization", "Bearer test-key")
+	r.Header.Set("X-Forwarded-For", "client")
+	r.Header.Set("Anthropic-Beta", "feature")
+	w := httptest.NewRecorder()
+	s.ServeHTTP(w, r)
+	if w.Code != 200 {
+		t.Fatalf("HTTP %d: %s", w.Code, w.Body)
+	}
+	return w.Body.String()
+}
+
+func TestNativeReloadAuthAndRetry(t *testing.T) {
+	var attempts atomic.Int32
+	const reply = `{"content":[{"type":"text","text":"ok"}]}`
+	gw := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/v1/messages" || r.Header.Get("X-Forwarded-For") != "" || r.Header.Get("Anthropic-Version") != "2023-06-01" || r.Header.Get("Anthropic-Beta") != "feature" || r.UserAgent() != "test-agent" || r.Header.Get("X-Api-Key") != "test-key" {
+			t.Errorf("unexpected request %s %v", r.URL, r.Header)
+		}
+		in, err := decode(r.Body)
+		if err != nil || num(in["max_tokens"]) != 32 || in["system"] != "preserve" || obj(in["thinking"])["type"] != "disabled" || obj(array(in["messages"])[0])["role"] != "user" {
+			t.Errorf("bad native payload: %v %v", in, err)
+		}
+		switch attempts.Add(1) {
+		case 1:
+			w.WriteHeader(408)
+		case 2:
+			w.WriteHeader(429)
+		case 3:
+			w.WriteHeader(503)
+		default:
+			io.WriteString(w, reply)
+		}
+	}))
+	defer gw.Close()
+	s := &server{path: filepath.Join(t.TempDir(), "config.json")}
+	cfg := Config{Host: "127.0.0.1", APIKey: "test-key", Upstream: gw.URL, UserAgent: "test-agent", Models: []ModelRoute{{Name: "m-chat", Dialect: "chat"}}}
+	publish(t, s, cfg)
+	r := httptest.NewRequest("GET", "/v1/models", nil)
+	w := httptest.NewRecorder()
+	s.ServeHTTP(w, r)
+	if w.Code != 401 || !json.Valid(w.Body.Bytes()) {
+		t.Fatalf("missing key: %v", w)
+	}
+	r.Header.Set("X-Api-Key", cfg.APIKey)
+	w = httptest.NewRecorder()
+	s.ServeHTTP(w, r)
+	if w.Code != 200 || !strings.Contains(w.Body.String(), `"id":"m-chat"`) {
+		t.Fatalf("listing: %v", w)
+	}
+	cfg.Models = append(cfg.Models, ModelRoute{Name: "m-anthropic", Dialect: "anthropic", Nothink: true, MaxTokens: 32})
+	publish(t, s, cfg)
+	if got := send(t, s, `{"model":"m-anthropic","system":"preserve","messages":[{"role":"system","content":"mid"}],"max_tokens":100}`); got != reply || attempts.Load() != 4 {
+		t.Fatalf("reply %q after %d requests", got, attempts.Load())
+	}
+}
+
+func TestToolReplay(t *testing.T) {
+	const first = `{"id":"call_a","index":0,"function":{"name":"a","arguments":"{}"},"extra_content":{"google":{"thought_signature":"real"}}}`
+	const second = `{"id":"call_b","index":0,"function":{"name":"b","arguments":"{}"}}`
+	const details = `[{"type":"tool","signature":"turn-secret"}]`
+	const usage = `{"prompt_tokens":17,"prompt_tokens_details":{"cached_tokens":5},"completion_tokens":4}`
+	const reason = `{"type":"reasoning","id":"r","encrypted_content":"cipher","summary":[{"type":"summary_text","text":"plan"}]}`
+	const fn = `{"type":"function_call","name":"a","call_id":"call_a","arguments":"{}"}`
+	const result = `{"output":[` + reason + `,` + fn + `],"usage":{"input_tokens":17,"input_tokens_details":{"cached_tokens":5},"output_tokens":4}}`
+	for _, tc := range []struct {
+		name, model, dialect, reply, path string
+		stream                            bool
+		want, omit                        []string
+	}{
+		{"chat parallel", "vendor/Gemini-2.5-pro", "chat", `data: {"choices":[{"delta":{"tool_calls":[` + first + `]}}]}
+
+data: {"choices":[{"delta":{"tool_calls":[` + second + `]}}]}
+
+data: {"choices":[{"delta":{"content":"tail"},"finish_reason":"tool_calls"}]}
+
+data: {"choices":[],"usage":` + usage + `}
+
+data: [DONE]
+
+`, "/v1/chat/completions", true, []string{`"thought_signature":"real"`, `"thought_signature":"skip_thought_signature_validator"`, `"reasoning_effort":"high"`, `"stream_options":{"include_usage":true}`}, []string{"reasoning_details"}},
+		{"chat details", "gemini-2.5-pro", "chat-noreason", `{"choices":[{"message":{"tool_calls":[` + first + `,` + second + `],"reasoning_details":` + details + `},"finish_reason":"tool_calls"}],"usage":` + usage + `}`, "/v1/chat/completions", false, []string{`"thought_signature":"real"`, `"signature":"turn-secret"`}, []string{"skip_thought_signature_validator", "reasoning_effort"}},
+		{"responses", "m-responses", "responses", result, "/v1/responses", false, []string{`"encrypted_content":"cipher"`, `"max_output_tokens":16`, `"summary":"auto"`, `"store":false`}, []string{"image_generation", "skip_thought_signature_validator"}},
+		{"responses stream", "m-responses", "responses", `data: {"type":"response.created","response":{"id":"resp"}}
+
+data: {"type":"response.reasoning_summary_text.delta","output_index":0,"delta":"plan"}
+
+data: {"type":"response.output_item.done","output_index":0,"item":` + reason + `}
+
+data: {"type":"response.output_item.added","output_index":1,"item":{"type":"function_call","name":"a","call_id":"call_a"}}
+
+data: {"type":"response.function_call_arguments.delta","output_index":1,"delta":"{}"}
+
+data: {"type":"response.output_item.done","output_index":1,"item":` + fn + `}
+
+data: {"type":"response.completed","response":` + result + `}
+
+`, "/v1/responses", true, []string{`"encrypted_content":"cipher"`, `"type":"function_call_output"`, `"type":"input_image"`}, []string{"image_generation", "skip_thought_signature_validator"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			requests := make(chan string, 2)
+			gw := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.URL.Path != tc.path || r.Header.Get("Authorization") != "Bearer test-key" || r.Header.Get("X-Forwarded-For") != "" {
+					t.Errorf("bad request %s %v", r.URL, r.Header)
+				}
+				body, _ := io.ReadAll(r.Body)
+				requests <- string(body)
+				if tc.stream {
+					w.Header().Set("Content-Type", "text/event-stream")
+				}
+				io.WriteString(w, tc.reply)
+			}))
+			defer gw.Close()
+			s := &server{path: filepath.Join(t.TempDir(), "config.json")}
+			cfg := Config{Host: "127.0.0.1", APIKey: "test-key", Upstream: gw.URL, Models: []ModelRoute{{Name: tc.model, Dialect: tc.dialect, MaxTokens: 16}}}
+			publish(t, s, cfg)
+			prefix := fmt.Sprintf(`{"model":%q,"system":[{"type":"text","text":"rules"}],"stream":%t,"max_tokens":20,"output_config":{"effort":"high"},"tools":[{"name":"a","input_schema":{"type":"object"}}],"tool_choice":{"type":"any"},"messages":`, tc.model, tc.stream)
+			out := send(t, s, prefix+`[{"role":"user","content":"hi"}]}`)
+			<-requests
+			for _, v := range []string{`"input_tokens":12`, `"output_tokens":4`, `"cache_read_input_tokens":5`, `"stop_reason":"tool_use"`, `"id":"call_a"`} {
+				if strings.Count(out, v) != 1 {
+					t.Fatalf("want one %s: %s", v, out)
+				}
+			}
+			if strings.Contains(out, "signature") || strings.Contains(out, "cipher") || strings.Contains(out, "secret") {
+				t.Fatalf("metadata leaked: %s", out)
+			}
+			if tc.dialect == "responses" {
+				if strings.Count(out, "plan") != 1 {
+					t.Fatalf("bad summary %s", out)
+				}
+			} else if !strings.Contains(out, "call_b") || strings.Contains(out, "thinking") || tc.stream && !strings.Contains(out, "tail") {
+				t.Fatalf("bad parallel calls %s", out)
+			}
+			publish(t, s, cfg)
+			send(t, s, prefix+`[{"role":"assistant","content":[{"type":"thinking","thinking":"foreign"},{"type":"tool_use","name":"a","id":"call_a","input":{}},{"type":"tool_use","name":"b","id":"call_b","input":{}}]},{"role":"user","content":[{"type":"text","text":"later"},{"type":"image","source":{"type":"base64","media_type":"image/png","data":"YQ=="}},{"type":"tool_result","tool_use_id":"call_a","content":"ok"}]},{"role":"user","content":[{"type":"tool_result","tool_use_id":"call_b","content":"done"}]}]}`)
+			replay := <-requests
+			for _, v := range append(tc.want, "data:image/png;base64,YQ==", "required", "rules") {
+				if !strings.Contains(replay, v) {
+					t.Fatalf("missing %s: %s", v, replay)
+				}
+			}
+			for _, v := range append(tc.omit, "foreign") {
+				if strings.Contains(replay, v) {
+					t.Fatalf("unexpected %s: %s", v, replay)
+				}
+			}
+			if strings.Index(replay, "done") > strings.Index(replay, "later") {
+				t.Fatalf("tool outputs not contiguous: %s", replay)
+			}
+		})
+	}
+}
+
+func TestStreamTerminalEvents(t *testing.T) {
+	for _, tc := range []struct{ name, dialect, events, want string }{
+		{"chat length", "chat", `data: {"choices":[{"delta":{"reasoning_content":"plan","content":"answer"},"finish_reason":"length"}]}
+
+data: [DONE]`, `"stop_reason":"max_tokens"`},
+		{"responses length", "responses", `data: {"type":"response.output_text.delta","delta":"answer","output_index":0}
+
+data: {"type":"response.incomplete","response":{"incomplete_details":{"reason":"max_output_tokens"}}}`, `"stop_reason":"max_tokens"`},
+		{"responses failure", "responses", `data: {"type":"response.failed","response":{"error":{"message":"busy"}}}`, `"message":"busy"`},
+		{"responses empty reasoning done does not close prior block", "responses", `data: {"type":"response.output_item.added","output_index":0,"item":{"type":"function_call","name":"a","call_id":"call_a"}}
+
+data: {"type":"response.function_call_arguments.delta","output_index":0,"delta":"{\"k\":"}
+
+data: {"type":"response.output_item.done","output_index":1,"item":{"type":"reasoning","id":"r1","encrypted_content":"c","summary":[]}}
+
+data: {"type":"response.function_call_arguments.delta","output_index":0,"delta":"1}"}
+
+data: {"type":"response.output_item.done","output_index":0,"item":{"type":"function_call","name":"a","call_id":"call_a","arguments":"{\"k\":1}"}}
+
+data: {"type":"response.completed","response":{"output":[{"type":"function_call","name":"a","call_id":"call_a","arguments":"{\"k\":1}"}]}}`, `"partial_json":"1}"`},
+		{"chat lost stream", "chat", `data: {"choices":[{"delta":{"content":"answer"}}]}`, `"message":"incomplete gateway response"`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			w := httptest.NewRecorder()
+			newTurn(&sidecar{}, ModelRoute{Name: "m", Dialect: tc.dialect}, w, true).stream(strings.NewReader(tc.events))
+			got := w.Body.String()
+			if !strings.Contains(got, tc.want) || strings.Count(got, "event: message_stop")+strings.Count(got, "event: error") != 1 {
+				t.Fatalf("unexpected terminal event: %s", got)
+			}
+			if strings.Contains(tc.events, "plan") && !strings.Contains(got, `"thinking":"plan"`) {
+				t.Fatalf("lost reasoning: %s", got)
+			}
+			if strings.Contains(tc.name, "empty reasoning") && strings.Count(got, "event: content_block_stop") != 1 {
+				t.Fatalf("premature block close: %s", got)
+			}
+		})
+	}
+}
+
+func TestThinkingDisabledOmitsEffortOnOpenAIDialects(t *testing.T) {
+	sc := &sidecar{}
+	in := object{"model": "m", "thinking": object{"type": "disabled"}, "output_config": object{"effort": "high"}, "messages": []any{object{"role": "user", "content": "hi"}}}
+	respOut := sc.translate(ModelRoute{Name: "m", Dialect: "responses"}, in)
+	if _, has := respOut["reasoning"]; has {
+		t.Fatalf("responses must omit reasoning when thinking is disabled: %v", respOut)
+	}
+	chatOut := sc.translate(ModelRoute{Name: "m", Dialect: "chat"}, in)
+	if _, has := chatOut["reasoning_effort"]; has {
+		t.Fatalf("chat must omit reasoning_effort when thinking is disabled: %v", chatOut)
+	}
+}
