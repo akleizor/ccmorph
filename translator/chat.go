@@ -31,16 +31,17 @@ func (chatCodec) translate(s *sidecar, route ModelRoute, in object) object {
 		out["stream_options"] = object{"include_usage": true}
 	}
 
-	messages := []object{}
+	history := array(in["messages"])
+	messages := make([]object, 0, len(history)+1)
 	if system := textOf(in["system"]); system != "" {
 		messages = append(messages, object{"role": "system", "content": system})
 	}
-	messages = append(messages, collectMessages(
-		array(in["messages"]),
+	out["messages"] = collectMessages(
+		messages,
+		history,
 		func(bs []any) []object { return chatAssistant(s, route, bs) },
 		chatUser,
-	)...)
-	out["messages"] = messages
+	)
 
 	translateTools(in, out, func(fn object) object {
 		return object{"type": "function", "function": fn}

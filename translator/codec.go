@@ -145,11 +145,11 @@ func (s *sidecar) translate(route ModelRoute, in object) object {
 // collectMessages walks Anthropic messages and keeps consecutive user/tool
 // turns contiguous so every tool_result immediately follows its assistant call.
 func collectMessages(
+	out []object,
 	history []any,
 	onAssistant func(bs []any) []object,
 	onUser func(bs []any) (outputs []object, userMsg object),
 ) []object {
-	out := []object{}
 	var pending []object
 	flush := func() {
 		out = append(out, pending...)

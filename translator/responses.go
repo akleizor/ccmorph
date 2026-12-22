@@ -27,8 +27,10 @@ func (responsesCodec) translate(s *sidecar, route ModelRoute, in object) object 
 		out["max_output_tokens"] = n
 	}
 
+	history := array(in["messages"])
 	out["input"] = collectMessages(
-		array(in["messages"]),
+		make([]object, 0, len(history)),
+		history,
 		func(bs []any) []object { return responsesAssistant(s, route, bs) },
 		responsesUser,
 	)
