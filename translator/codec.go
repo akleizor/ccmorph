@@ -15,20 +15,20 @@ import (
 
 // codec translates between Anthropic Messages and one outbound wire format.
 // Adding a new upstream wire format means implementing one codec file and
-// registering it in dialectCodec.
+// registering it in dialectCodec — no shared state or sidecar schema changes.
 type codec interface {
 	endpoint(c *snapshot) string
 	translate(s *sidecar, route ModelRoute, in object) object
 	complete(t *turn, out object)
-	streamEvent(t *turn, event object) (finished, stop bool)
-	streamEOF(t *turn, finished bool)
-	onDoneMarker(t *turn)
+	stream(t *turn, r io.Reader)
 }
 
 func dialectCodec(dialect string) codec {
 	switch dialect {
-	case "chat", "chat-noreason":
-		return chatCodec{}
+	case "chat":
+		return chatCodec{reasoning: true}
+	case "chat-noreason":
+		return chatCodec{reasoning: false}
 	case "responses":
 		return responsesCodec{}
 	default:
@@ -128,16 +128,13 @@ func prepareInbound(route ModelRoute, in object) {
 	}
 }
 
-func (s *sidecar) translate(route ModelRoute, in object) object {
+func translateRequest(cd codec, s *sidecar, route ModelRoute, in object) object {
 	prepareInbound(route, in)
-	if route.Dialect == "anthropic" {
-		if route.Nothink {
-			in["thinking"] = object{"type": "disabled"}
-		}
-		return in
+	if cd != nil {
+		return cd.translate(s, route, in)
 	}
-	if c := dialectCodec(route.Dialect); c != nil {
-		return c.translate(s, route, in)
+	if route.Nothink {
+		in["thinking"] = object{"type": "disabled"}
 	}
 	return in
 }
@@ -208,6 +205,27 @@ func translateTools(in, out object, wrap func(fn object) object) {
 	}
 }
 
+// scanSSE feeds each trimmed non-empty SSE `data:` payload to onData until
+// onData returns true or the reader reaches EOF.
+func scanSSE(r io.Reader, onData func(line []byte) (stop bool)) error {
+	scanner := bufio.NewScanner(r)
+	scanner.Buffer(nil, 64<<20)
+	for scanner.Scan() {
+		line, ok := bytes.CutPrefix(scanner.Bytes(), []byte("data:"))
+		if !ok {
+			continue
+		}
+		line = bytes.TrimSpace(line)
+		if len(line) == 0 {
+			continue
+		}
+		if onData(line) {
+			return nil
+		}
+	}
+	return scanner.Err()
+}
+
 // --- Shared Anthropic Messages response emitter (JSON & SSE) -----------------
 
 // A turn uses one ordered block list for JSON and SSE. Chat may interleave
@@ -215,9 +233,7 @@ func translateTools(in, out object, wrap func(fn object) object) {
 // later blocks until their predecessors are complete.
 type block struct {
 	kind, id, name string
-	extra          object
 	data           strings.Builder
-	sent           int
 }
 
 type turn struct {
@@ -230,24 +246,20 @@ type turn struct {
 	usage                    object
 	blocks                   []*block
 	cursor                   int
-	items                    map[int]*block
-	seen                     map[int]bool
-	reasoning                []object
-	details                  []any
+	calls                    map[int]*block
 }
 
-func newTurn(cache *sidecar, route ModelRoute, w http.ResponseWriter, stream bool) *turn {
+func newTurn(cd codec, cache *sidecar, route ModelRoute, w http.ResponseWriter, stream bool) *turn {
 	w.Header().Set(shim.PreserveToolIDsHeader, "true")
 	return &turn{
 		cache:     cache,
 		route:     route,
-		codec:     dialectCodec(route.Dialect),
+		codec:     cd,
 		w:         w,
 		streaming: stream,
 		stop:      "end_turn",
 		usage:     object{"input_tokens": 0, "output_tokens": 0},
-		items:     make(map[int]*block),
-		seen:      make(map[int]bool),
+		calls:     make(map[int]*block),
 	}
 }
 
@@ -332,7 +344,6 @@ func (t *turn) emit(closeBlock bool) {
 			delta = object{"type": "input_json_delta", "partial_json": piece}
 		}
 		t.event("content_block_delta", object{"index": t.cursor, "delta": delta})
-		b.sent += len(piece)
 		b.data.Reset()
 	}
 	if closeBlock {
@@ -342,6 +353,21 @@ func (t *turn) emit(closeBlock bool) {
 	}
 }
 
+func (t *turn) closeBlock(b *block) {
+	if b != nil && t.cursor < len(t.blocks) && t.blocks[t.cursor] == b {
+		t.emit(true)
+	}
+}
+
+func (t *turn) hasToolUse() bool {
+	for _, b := range t.blocks {
+		if b.kind == "tool_use" {
+			return true
+		}
+	}
+	return false
+}
+
 func (t *turn) add(b *block) {
 	if t.cursor < len(t.blocks) && t.blocks[t.cursor].kind != "tool_use" {
 		t.emit(true)
@@ -349,22 +375,24 @@ func (t *turn) add(b *block) {
 	t.blocks = append(t.blocks, b)
 }
 
-func (t *turn) text(kind, s string) {
+func (t *turn) text(kind, s string) *block {
 	if s == "" {
-		return
+		return nil
 	}
 	if len(t.blocks) == 0 || t.blocks[len(t.blocks)-1].kind != kind || t.cursor == len(t.blocks) {
 		t.add(&block{kind: kind})
 	}
-	t.blocks[len(t.blocks)-1].data.WriteString(s)
+	b := t.blocks[len(t.blocks)-1]
+	b.data.WriteString(s)
 	t.emit(false)
+	return b
 }
 
-func (t *turn) call(index int, id, name, args string, extra object) {
-	b := t.items[index]
+func (t *turn) call(index int, id, name, args string) *block {
+	b := t.calls[index]
 	if b == nil || id != "" && b.id != "" && b.id != id {
 		b = &block{kind: "tool_use"}
-		t.items[index] = b
+		t.calls[index] = b
 		t.add(b)
 	}
 	if id != "" {
@@ -373,11 +401,9 @@ func (t *turn) call(index int, id, name, args string, extra object) {
 	if name != "" {
 		b.name = name
 	}
-	if extra != nil {
-		b.extra = extra
-	}
 	b.data.WriteString(args)
 	t.emit(false)
+	return b
 }
 
 func (t *turn) recordUsage(u object, inputKey, outputKey string) {
@@ -391,7 +417,7 @@ func (t *turn) recordUsage(u object, inputKey, outputKey string) {
 	}
 }
 
-func (t *turn) finish() {
+func (t *turn) finish(metaFor func(b *block) any) {
 	content := []object{}
 	for _, b := range t.blocks {
 		if b.kind == "tool_use" {
@@ -399,14 +425,8 @@ func (t *turn) finish() {
 				t.fail(nil)
 				return
 			}
-			if b.extra != nil || len(t.details) > 0 || len(t.reasoning) > 0 {
-				t.cache.save(metadata{
-					model:     t.route.Name,
-					id:        b.id,
-					extra:     b.extra,
-					details:   t.details,
-					reasoning: t.reasoning,
-				})
+			if metaFor != nil {
+				t.cache.save(t.route.Name, b.id, metaFor(b))
 			}
 		}
 		if !t.streaming {
@@ -445,42 +465,5 @@ func (t *turn) complete(out object) {
 }
 
 func (t *turn) stream(r io.Reader) {
-	scanner := bufio.NewScanner(r)
-	scanner.Buffer(nil, 64<<20)
-	finished := false
-	for scanner.Scan() {
-		line, ok := bytes.CutPrefix(scanner.Bytes(), []byte("data:"))
-		if !ok {
-			continue
-		}
-		line = bytes.TrimSpace(line)
-		if len(line) == 0 {
-			continue
-		}
-		if string(line) == "[DONE]" {
-			t.codec.onDoneMarker(t)
-			return
-		}
-		event, err := decode(bytes.NewReader(line))
-		if err != nil {
-			t.fail(nil)
-			return
-		}
-		if e := obj(event["error"]); e != nil {
-			t.fail(e)
-			return
-		}
-		done, stop := t.codec.streamEvent(t, event)
-		if done {
-			finished = true
-		}
-		if stop {
-			return
-		}
-	}
-	if scanner.Err() != nil {
-		t.fail(nil)
-		return
-	}
-	t.codec.streamEOF(t, finished)
+	t.codec.stream(t, r)
 }

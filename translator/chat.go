@@ -1,7 +1,9 @@
 package translator
 
 import (
+	"bytes"
 	"encoding/json"
+	"io"
 	"maps"
 	"strings"
 )
@@ -9,16 +11,28 @@ import (
 // chatCodec translates Anthropic Messages <-> OpenAI Chat Completions
 // (/v1/chat/completions), including chat-noreason and Gemini thought_signature
 // sidecar round-trips.
-type chatCodec struct{}
+type chatCodec struct {
+	reasoning bool
+}
+
+type chatMeta struct {
+	extra   object
+	details []any
+}
+
+type chatTurn struct {
+	details []any
+	extras  map[*block]object
+}
 
 func (chatCodec) endpoint(c *snapshot) string {
 	return c.OpenAIBase + "/chat/completions"
 }
 
-func (chatCodec) translate(s *sidecar, route ModelRoute, in object) object {
+func (c chatCodec) translate(s *sidecar, route ModelRoute, in object) object {
 	out := object{"model": route.Name}
 	copySharedParams(in, out)
-	if e := effort(in); e != "" && route.Dialect == "chat" {
+	if e := effort(in); e != "" && c.reasoning {
 		out["reasoning_effort"] = e
 	}
 	if n, ok := in["max_tokens"]; ok {
@@ -85,7 +99,7 @@ func chatAssistant(s *sidecar, route ModelRoute, bs []any) []object {
 			continue
 		}
 		id := str(b["id"])
-		meta := s.get(route.Name, id)
+		meta, _ := s.get(route.Name, id).(chatMeta)
 		args, _ := json.Marshal(b["input"])
 		call := object{
 			"id":       id,
@@ -146,32 +160,15 @@ func normalizeGeminiSignatures(calls []object, details []any) {
 	}
 }
 
-func (c chatCodec) complete(t *turn, out object) {
-	if len(array(out["choices"])) == 0 {
-		t.fail(nil)
-		return
+func (ct *chatTurn) metaFor(b *block) any {
+	extra := ct.extras[b]
+	if extra == nil && len(ct.details) == 0 {
+		return nil
 	}
-	c.applyChunk(t, out)
-	t.finish()
+	return chatMeta{extra: extra, details: ct.details}
 }
 
-func (c chatCodec) streamEvent(t *turn, event object) (finished, stop bool) {
-	return c.applyChunk(t, event), false
-}
-
-func (chatCodec) onDoneMarker(t *turn) {
-	t.finish()
-}
-
-func (chatCodec) streamEOF(t *turn, finished bool) {
-	if finished {
-		t.finish()
-	} else {
-		t.fail(nil)
-	}
-}
-
-func (chatCodec) applyChunk(t *turn, chunk object) bool {
+func (ct *chatTurn) applyChunk(t *turn, chunk object) bool {
 	if t.id == "" {
 		t.id = str(chunk["id"])
 	}
@@ -186,7 +183,7 @@ func (chatCodec) applyChunk(t *turn, chunk object) bool {
 	if m == nil {
 		m = obj(choice["message"])
 	}
-	t.details = append(t.details, array(m["reasoning_details"])...)
+	ct.details = append(ct.details, array(m["reasoning_details"])...)
 	thought := str(m["reasoning_content"])
 	if thought == "" {
 		thought = str(m["reasoning"])
@@ -199,7 +196,13 @@ func (chatCodec) applyChunk(t *turn, chunk object) bool {
 		if n, ok := call["index"]; ok {
 			i = num(n)
 		}
-		t.call(i, str(call["id"]), str(fn["name"]), str(fn["arguments"]), obj(call["extra_content"]))
+		b := t.call(i, str(call["id"]), str(fn["name"]), str(fn["arguments"]))
+		if extra := obj(call["extra_content"]); extra != nil {
+			if ct.extras == nil {
+				ct.extras = make(map[*block]object)
+			}
+			ct.extras[b] = extra
+		}
 	}
 	switch choice["finish_reason"] {
 	case "tool_calls":
@@ -208,4 +211,48 @@ func (chatCodec) applyChunk(t *turn, chunk object) bool {
 		t.stop = "max_tokens"
 	}
 	return str(choice["finish_reason"]) != ""
+}
+
+func (chatCodec) complete(t *turn, out object) {
+	if len(array(out["choices"])) == 0 {
+		t.fail(nil)
+		return
+	}
+	ct := &chatTurn{}
+	ct.applyChunk(t, out)
+	t.finish(ct.metaFor)
+}
+
+func (chatCodec) stream(t *turn, r io.Reader) {
+	ct := &chatTurn{}
+	finished := false
+	stopped := false
+	err := scanSSE(r, func(line []byte) bool {
+		if string(line) == "[DONE]" {
+			t.finish(ct.metaFor)
+			stopped = true
+			return true
+		}
+		event, err := decode(bytes.NewReader(line))
+		if err != nil {
+			t.fail(nil)
+			stopped = true
+			return true
+		}
+		if e := obj(event["error"]); e != nil {
+			t.fail(e)
+			stopped = true
+			return true
+		}
+		finished = ct.applyChunk(t, event) || finished
+		return false
+	})
+	if stopped {
+		return
+	}
+	if finished && err == nil {
+		t.finish(ct.metaFor)
+	} else {
+		t.fail(nil)
+	}
 }

@@ -205,7 +205,7 @@ data: {"type":"response.completed","response":{"output":[{"type":"function_call"
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			w := httptest.NewRecorder()
-			newTurn(&sidecar{}, ModelRoute{Name: "m", Dialect: tc.dialect}, w, true).stream(strings.NewReader(tc.events))
+			newTurn(dialectCodec(tc.dialect), &sidecar{}, ModelRoute{Name: "m", Dialect: tc.dialect}, w, true).stream(strings.NewReader(tc.events))
 			got := w.Body.String()
 			if !strings.Contains(got, tc.want) || strings.Count(got, "event: message_stop")+strings.Count(got, "event: error") != 1 {
 				t.Fatalf("unexpected terminal event: %s", got)
@@ -223,11 +223,11 @@ data: {"type":"response.completed","response":{"output":[{"type":"function_call"
 func TestThinkingDisabledOmitsEffortOnOpenAIDialects(t *testing.T) {
 	sc := &sidecar{}
 	in := object{"model": "m", "thinking": object{"type": "disabled"}, "output_config": object{"effort": "high"}, "messages": []any{object{"role": "user", "content": "hi"}}}
-	respOut := sc.translate(ModelRoute{Name: "m", Dialect: "responses"}, in)
+	respOut := translateRequest(dialectCodec("responses"), sc, ModelRoute{Name: "m", Dialect: "responses"}, in)
 	if _, has := respOut["reasoning"]; has {
 		t.Fatalf("responses must omit reasoning when thinking is disabled: %v", respOut)
 	}
-	chatOut := sc.translate(ModelRoute{Name: "m", Dialect: "chat"}, in)
+	chatOut := translateRequest(dialectCodec("chat"), sc, ModelRoute{Name: "m", Dialect: "chat"}, in)
 	if _, has := chatOut["reasoning_effort"]; has {
 		t.Fatalf("chat must omit reasoning_effort when thinking is disabled: %v", chatOut)
 	}
