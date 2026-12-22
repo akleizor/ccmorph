@@ -12,11 +12,12 @@ import (
 )
 
 func TestBridgeNativeEndpoints(t *testing.T) {
-	const listing = `{"data":[{"id":"code","owned_by":"openai","context_length":9007199254740993,"max_completion_tokens":100},{"id":"gemini-pro","owned_by":"antigravity"},{"id":"claude-test","owned_by":"antigravity"},{"id":"other","type":"kimi-ai"}]}`
+	const listing = `{"data":[{"id":"code","owned_by":"openai","context_length":9007199254740993,"max_completion_tokens":100},{"id":"gemini-pro","owned_by":"antigravity"},{"id":"claude-test","owned_by":"antigravity"},{"id":"grok-model","owned_by":"xai"},{"id":"other","type":"kimi-ai"}]}`
 	for _, tc := range []struct{ model, path, field, answer string }{
 		{"code", "/v1/responses", "input", `{"output":[{"type":"message","content":[{"type":"output_text","text":"ok"}]}]}`},
 		{"gemini-pro", "/v1beta/models/gemini-pro:streamGenerateContent?alt=sse", "contents", `{"candidates":[{"content":{"parts":[{"text":"ok"}]},"finishReason":"STOP"}]}`},
 		{"claude-test", "/v1/messages", "messages", `{"content":[{"type":"text","text":"ok"}]}`},
+		{"grok-model", "/v1/responses", "input", `{"output":[{"type":"message","content":[{"type":"output_text","text":"ok"}]}]}`},
 		{"other", "/v1/chat/completions", "messages", `{"choices":[{"message":{"content":"ok"}}]}`},
 		{"unlisted", "/v1/responses", "input", `{"output":[{"type":"message","content":[{"type":"output_text","text":"ok"}]}]}`},
 	} {

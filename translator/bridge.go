@@ -44,9 +44,9 @@ func bridgeDialect(id, kind, owner, provider string) string {
 			return "anthropic"
 		case "gemini", "google", "gemini-cli", "gemini-vertex", "aistudio", "antigravity":
 			return "gemini"
-		case "codex", "openai":
+		case "codex", "openai", "xai", "meta":
 			return "responses"
-		case "qwen", "kimi", "kimi-ai", "xai", "meta", "devin", "openai-compatible":
+		case "qwen", "kimi", "kimi-ai", "devin", "openai-compatible":
 			return "chat"
 		}
 	}
@@ -121,12 +121,19 @@ func (b *bridgeCatalog) list(ctx context.Context, c *snapshot, w http.ResponseWr
 
 func newBridge(base, key, provider string) *server {
 	s := &server{bridge: &bridgeCatalog{provider: provider}}
-	s.active.Store(&snapshot{Config: Config{APIKey: key, Upstream: base, OpenAIBase: base + "/v1"}, cache: &sidecar{}, client: &http.Client{Transport: &http.Transport{}, CheckRedirect: shim.RedirectPolicy(false)}})
+	s.active.Store(&snapshot{
+		Config: Config{APIKey: key, Upstream: base, OpenAIBase: base + "/v1"},
+		cache:  &sidecar{},
+		client: &http.Client{
+			Transport:     &http.Transport{Proxy: nil, MaxIdleConnsPerHost: 16},
+			CheckRedirect: shim.RedirectPolicy(false),
+		},
+	})
 	return s
 }
 
 func runBridge(port, internal int, provider string, args []string, watch func(int) error) error {
-	if len(args) == 0 || internal <= 0 || internal > 65535 || internal == port {
+	if len(args) == 0 || port <= 0 || port > 65535 || internal <= 0 || internal > 65535 || internal == port {
 		return fmt.Errorf("invalid bridge arguments")
 	}
 	key, err := io.ReadAll(io.LimitReader(os.Stdin, 4096))

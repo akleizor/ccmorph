@@ -68,7 +68,7 @@ func TestGeminiRoundTrip(t *testing.T) {
 			if strings.Contains(wire, "$schema") || strings.Contains(wire, "additionalProperties") {
 				t.Fatal(wire)
 			}
-			send(t, s, fmt.Sprintf(`{"model":"team/gemini-pro","stream":%t,"thinking":{"type":"disabled"},"output_config":{"effort":"high"},"messages":[{"role":"assistant","content":[{"type":"tool_use","id":"known","name":"first"},{"type":"tool_use","id":%q,"name":"second"},{"type":"tool_use","id":"old","name":"lost"}]},{"role":"user","content":[{"type":"text","text":"next"},{"type":"tool_result","tool_use_id":%q,"content":"two"}]},{"role":"user","content":[{"type":"tool_result","tool_use_id":"known","content":"one"},{"type":"tool_result","tool_use_id":"old","content":"three"}]}]}`, stream, generated, generated))
+			send(t, s, fmt.Sprintf(`{"model":"team/gemini-pro","stream":%t,"thinking":{"type":"disabled"},"output_config":{"effort":"high"},"messages":[{"role":"assistant","content":[{"type":"tool_use","id":"known","name":"first"},{"type":"tool_use","id":%q,"name":"second"},{"type":"tool_use","id":"old","name":"lost"}]},{"role":"user","content":[{"type":"text","text":"next"},{"type":"tool_result","tool_use_id":%q,"content":"two","is_error":true}]},{"role":"user","content":[{"type":"tool_result","tool_use_id":"known","content":"one"},{"type":"tool_result","tool_use_id":"old","content":"three"}]}]}`, stream, generated, generated))
 			replay := <-requests
 			if obj(replay["generationConfig"])["thinkingConfig"] != nil {
 				t.Fatal(replay)
@@ -92,7 +92,34 @@ func TestGeminiRoundTrip(t *testing.T) {
 					t.Fatal(results)
 				}
 			}
+			if obj(obj(results[0])["functionResponse"])["response"].(object)["error"] != "two" {
+				t.Fatalf("expected is_error tool_result under response.error: %v", results[0])
+			}
 		})
+	}
+}
+
+func TestGeminiThinkingConfigAndEmptySigSkip(t *testing.T) {
+	sc := &sidecar{}
+	in := object{"output_config": object{"effort": "high"}, "messages": []any{object{"role": "user", "content": "hi"}}}
+	out25 := translateRequest(geminiCodec{}, sc, ModelRoute{Name: "gemini-2.5-pro", Dialect: "gemini"}, in)
+	tc25 := obj(obj(out25["generationConfig"])["thinkingConfig"])
+	if tc25["thinkingBudget"] != 16384 || tc25["thinkingLevel"] != nil {
+		t.Fatalf("gemini-2.5 must use thinkingBudget: %v", tc25)
+	}
+	out3 := translateRequest(geminiCodec{}, sc, ModelRoute{Name: "gemini-3-pro", Dialect: "gemini"}, in)
+	tc3 := obj(obj(out3["generationConfig"])["thinkingConfig"])
+	if tc3["thinkingLevel"] != "HIGH" || tc3["thinkingBudget"] != nil {
+		t.Fatalf("gemini-3+ must use thinkingLevel: %v", tc3)
+	}
+	w := httptest.NewRecorder()
+	turn := newTurn(geminiCodec{}, sc, ModelRoute{Name: "gemini-3-pro", Dialect: "gemini"}, w, false)
+	turn.complete(object{"candidates": []any{object{
+		"content":      object{"parts": []any{object{"functionCall": object{"id": "unsigned", "name": "f", "args": object{}}}}},
+		"finishReason": "STOP",
+	}}})
+	if sc.get("gemini-3-pro", "unsigned") != nil {
+		t.Fatalf("empty signature must not be saved to sidecar")
 	}
 }
 

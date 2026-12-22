@@ -87,7 +87,11 @@ func geminiContents(s *sidecar, model string, history []any) []object {
 					}
 					continue
 				}
-				result := object{"id": id, "name": name, "response": object{"result": text}}
+				resp := object{"result": text}
+				if b["is_error"] == true {
+					resp = object{"error": text}
+				}
+				result := object{"id": id, "name": name, "response": resp}
 				var images []object
 				for _, item := range blocks(b["content"]) {
 					if block := obj(item); block["type"] == "image" {
@@ -185,6 +189,8 @@ func (geminiCodec) translate(s *sidecar, route ModelRoute, in object) object {
 		thinking := object{"includeThoughts": true}
 		if budget := num(obj(in["thinking"])["budget_tokens"]); budget > 0 && obj(in["output_config"])["effort"] == nil {
 			thinking["thinkingBudget"] = budget
+		} else if isGemini25Model(route.Name) {
+			thinking["thinkingBudget"] = gemini25Budget(e)
 		} else {
 			level := strings.ToUpper(e)
 			if level == "XHIGH" {
@@ -264,11 +270,32 @@ func (g *geminiTurn) apply(t *turn, out object) {
 	}
 }
 
+func isGemini25Model(name string) bool {
+	base := strings.ToLower(name[strings.LastIndexByte(name, '/')+1:])
+	return strings.HasPrefix(base, "gemini-2.5")
+}
+
+func gemini25Budget(e string) int {
+	switch strings.ToLower(e) {
+	case "low":
+		return 4096
+	case "medium":
+		return 8192
+	default:
+		return 16384
+	}
+}
+
 func (g *geminiTurn) finish(t *turn) {
 	if t.stop != "max_tokens" && t.hasToolUse() {
 		t.stop = "tool_use"
 	}
-	t.finish(func(b *block) any { return g.signatures[b] })
+	t.finish(func(b *block) any {
+		if sig := g.signatures[b]; sig != "" {
+			return sig
+		}
+		return nil
+	})
 }
 
 func (geminiCodec) complete(t *turn, out object) {
