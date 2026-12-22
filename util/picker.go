@@ -422,3 +422,44 @@ func LaunchWindow(profile, model string, sources []string) []string {
 	}
 	return fields
 }
+
+// LaunchModelWindows resolves the per-model autoCompactWindow map (>= 100,000
+// tokens) for every offered non-Claude, non-tier model plus the launched model
+// itself (when non-Claude and sized). Reads the profile through the environment's
+// state dir and MODEL_WINDOW_PROFILE_CONF, as LaunchWindow does.
+func LaunchModelWindows(profile, launched string, sources []string) map[string]int64 {
+	path, err := ctxwindow.ProfilePath(profile)
+	if err != nil {
+		return nil
+	}
+	inputs := ctxwindow.LoadInputs(path)
+	doc := settingscompose.MergedView(sources)
+	out := map[string]int64{}
+	add := func(raw string) {
+		m := modelid.CutWindowMarker(strings.TrimSpace(raw))
+		if m == "" || strings.HasPrefix(m, "claude-") || modelid.IsTier(m) {
+			return
+		}
+		if _, done := out[m]; done {
+			return
+		}
+		rec := inputs.Resolve(m)
+		if !rec.Unprobed && rec.Window >= 100_000 {
+			out[m] = rec.Window
+		}
+	}
+	if launched != "" {
+		add(launched)
+	}
+	if models, ok := getKey(doc, "availableModels").([]any); ok {
+		for _, mv := range models {
+			if s, ok := mv.(string); ok {
+				add(s)
+			}
+		}
+	}
+	if len(out) == 0 {
+		return nil
+	}
+	return out
+}

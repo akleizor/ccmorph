@@ -403,6 +403,29 @@ func TestComposeLayering(t *testing.T) {
 		h.edit(h.p("settings.json"), func(m map[string]any) { m["autoCompactWindow"] = 250000 })
 		same(t, "user's", h.run("--acw", "400000")["autoCompactWindow"], `250000`)
 	})
+	t.Run("derived per-model compact windows respect user caps and overrides", func(t *testing.T) {
+		h := newHome(t)
+		h.put(h.canonical, `{}`)
+		got := h.run("--acw", "200000", "--model-acw", `{"big":1048576,"small":200000}`)
+		same(t, "derived modelSettings", got["modelSettings"], `{"big":{"autoCompactWindow":1048576},"small":{"autoCompactWindow":200000}}`)
+		same(t, "kept without flag", h.run()["modelSettings"], `{"big":{"autoCompactWindow":1048576},"small":{"autoCompactWindow":200000}}`)
+		if _, leaked := h.get(h.p("settings.profile.json"))["modelSettings"]; leaked {
+			t.Fatal("derived per-model autoCompactWindow must not leak into settings.profile.json")
+		}
+		h.edit(h.p("settings.json"), func(m map[string]any) {
+			ms := m["modelSettings"].(map[string]any)
+			ms["big"].(map[string]any)["autoCompactWindow"] = 600000
+			ms["small"].(map[string]any)["autoCompactWindow"] = "auto"
+		})
+		same(t, "user edits preserved", h.run("--acw", "200000", "--model-acw", `{"big":1048576,"small":200000}`)["modelSettings"],
+			`{"big":{"autoCompactWindow":600000},"small":{"autoCompactWindow":"auto"}}`)
+
+		h2 := newHome(t)
+		h2.put(h2.canonical, `{"autoCompactWindow":500000}`)
+		got2 := h2.run("--acw", "200000", "--model-acw", `{"big":1048576,"small":262144}`)
+		same(t, "top-level cap respected for larger models while smaller tightens", got2["modelSettings"],
+			`{"small":{"autoCompactWindow":262144}}`)
+	})
 	t.Run("an unchanged projection is not rewritten and a change is backed up", func(t *testing.T) { // test_an_unchanged_projection_is_not_rewritten_and_a_change_is_backed_up
 		h := newHome(t)
 		h.put(h.canonical, `{"theme":"dark"}`)

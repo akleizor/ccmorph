@@ -1464,6 +1464,20 @@ func (l *launcher) launchWindow(name, model string) []string {
 	return fields
 }
 
+func (l *launcher) launchModelWindows(name, model string) map[string]int64 {
+	if model != "" && !l.migrateState() {
+		model = ""
+	}
+	var out map[string]int64
+	try(l, "launch-model-windows", func() int {
+		withEnv(l.windowEnv(name), []string{"CLAUDE_CODE_MAX_CONTEXT_TOKENS"}, func() {
+			out = util.LaunchModelWindows(name, model, l.settingsSources(name))
+		})
+		return 0
+	})
+	return out
+}
+
 func (l *launcher) tierAlias(name, tier string) (string, bool) {
 	v, rc := l.configStore("get", name, "env."+modelid.TierEnvKey(tier))
 	return v, rc == 0 && v != ""

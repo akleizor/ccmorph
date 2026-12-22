@@ -1,6 +1,7 @@
 package cli
 
 import (
+	"encoding/json"
 	"fmt"
 	"strconv"
 
@@ -104,6 +105,7 @@ func (l *launcher) contextEnv(name string, penv []string, explicit, defaultModel
 	derived, pceil, pmodel := "", "", ""
 	refresh, plwRan := false, false
 	var plw []string
+	var modelACW map[string]int64
 	if !envHas(penv, "CLAUDE_CODE_MAX_CONTEXT_TOKENS") {
 		pbase := ""
 		for _, e := range penv {
@@ -149,20 +151,38 @@ func (l *launcher) contextEnv(name string, penv []string, explicit, defaultModel
 				}
 			}
 		}
+		if needsAdapter || isProvider {
+			modelACW = l.launchModelWindows(name, modelid.CutWindowMarker(pmodel))
+		}
 		pseed := ""
 		if pmodelEnv != "" {
 			pseed = pwin
 		}
-		// A non-claude id gets its ceiling from this env alone, so a sized launch model
-		// carries its own window: the route's largest would let the user's
-		// autoCompactWindow and percentage trigger past a smaller model's wall. A switch
-		// up mid-session then runs capped at this window, which wastes room but never
-		// fails. An unsized model keeps the route ceiling and its conservative budget.
+		// Every non-claude id shares CLAUDE_CODE_MAX_CONTEXT_TOKENS as its ceiling,
+		// while per-model modelSettings.<model>.autoCompactWindow tightens each
+		// model (>= 100,000 tokens) dynamically on mid-session /model switches.
+		// Keep the process ceiling at the route's largest non-claude window so
+		// switching up mid-session is never capped; only a launched model under
+		// Claude Code's 100,000 autoCompactWindow floor clamps the env ceiling.
 		pceil = field(plw, 5)
-		if digits.MatchString(pseed) {
-			pceil = pseed
+		var ceilN int64
+		if n, ok := posInt(pceil); ok {
+			ceilN = n
 		}
-		if _, ok := posInt(pceil); ok {
+		for _, w := range modelACW {
+			if w > ceilN {
+				ceilN = w
+			}
+		}
+		if seedN, ok := posInt(pseed); ok {
+			if seedN < 100_000 {
+				ceilN = seedN
+			} else if seedN > ceilN {
+				ceilN = seedN
+			}
+		}
+		if ceilN > 0 {
+			pceil = strconv.FormatInt(ceilN, 10)
 			penv = append(penv, "CLAUDE_CODE_MAX_CONTEXT_TOKENS="+pceil)
 			l.log("window ceiling profile=" + name + " tokens=" + pceil)
 		}
@@ -229,6 +249,9 @@ func (l *launcher) contextEnv(name string, penv []string, explicit, defaultModel
 	if _, err := os.Stat(l.policy); err != nil {
 		policyPct = "75"
 	}
+	pmodelKey := modelid.CutWindowMarker(pmodel)
+	modelCovered := modelACW != nil && modelACW[pmodelKey] >= 100_000
+	injectEnvACW := (explicit != "" || resumeCarried) && derived != "" && userACW == "" && !modelCovered
 	diag := l.diagnostics(name, pctInEnv, pct, maxout, no1m, pacw, policyPct, hdrKey, true, pceil, routeKeys)
 	pctSet, hazardDone := false, false
 	hazardMsg, userHdrs := "", ""
@@ -294,9 +317,16 @@ func (l *launcher) contextEnv(name string, penv []string, explicit, defaultModel
 	}
 	if explicit != "" || resumeCarried {
 		acwArg = nil
-		if derived != "" && userACW == "" {
+		if injectEnvACW {
 			launchEnv = append(launchEnv, [2]string{"CLAUDE_CODE_AUTO_COMPACT_WINDOW", derived})
 		}
+	}
+	if len(modelACW) > 0 {
+		if raw, err := json.Marshal(modelACW); err == nil {
+			acwArg = append(acwArg, "--model-acw", string(raw))
+		}
+	} else if explicit == "" && !resumeCarried {
+		acwArg = append(acwArg, "--model-acw", "none")
 	}
 	if len(advisories) > 0 {
 		launchEnv = append(launchEnv, [2]string{"CCMORPH_ADVISE", util.Advise("ccmorph: " + strings.Join(advisories, "; "))})
