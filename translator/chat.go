@@ -1,0 +1,210 @@
+package translator
+
+import (
+	"encoding/json"
+	"maps"
+	"strings"
+)
+
+// chatCodec translates Anthropic Messages <-> OpenAI Chat Completions
+// (/v1/chat/completions), including chat-noreason and Gemini thought_signature
+// sidecar round-trips.
+type chatCodec struct{}
+
+func (chatCodec) endpoint(c *snapshot) string {
+	return c.OpenAIBase + "/chat/completions"
+}
+
+func (chatCodec) translate(s *sidecar, route ModelRoute, in object) object {
+	out := object{"model": route.Name}
+	copySharedParams(in, out)
+	if e := effort(in); e != "" && route.Dialect == "chat" {
+		out["reasoning_effort"] = e
+	}
+	if n, ok := in["max_tokens"]; ok {
+		out["max_tokens"] = n
+	}
+	if stops, ok := in["stop_sequences"]; ok {
+		out["stop"] = stops
+	}
+	if in["stream"] == true {
+		out["stream_options"] = object{"include_usage": true}
+	}
+
+	messages := []object{}
+	if system := textOf(in["system"]); system != "" {
+		messages = append(messages, object{"role": "system", "content": system})
+	}
+	messages = append(messages, collectMessages(
+		array(in["messages"]),
+		func(bs []any) []object { return chatAssistant(s, route, bs) },
+		chatUser,
+	)...)
+	out["messages"] = messages
+
+	translateTools(in, out, func(fn object) object {
+		return object{"type": "function", "function": fn}
+	})
+	return out
+}
+
+func chatUser(bs []any) (outputs []object, userMsg object) {
+	var parts []object
+	for _, raw := range bs {
+		b := obj(raw)
+		switch b["type"] {
+		case "tool_result":
+			outputs = append(outputs, object{
+				"role":         "tool",
+				"tool_call_id": b["tool_use_id"],
+				"content":      textOf(b["content"]),
+			})
+		case "text":
+			parts = append(parts, object{"type": "text", "text": b["text"]})
+		case "image":
+			parts = append(parts, object{"type": "image_url", "image_url": object{"url": imageURL(b)}})
+		}
+	}
+	if len(parts) == 0 {
+		return outputs, nil
+	}
+	m := object{"role": "user", "content": parts}
+	if len(parts) == 1 && parts[0]["type"] == "text" {
+		m["content"] = parts[0]["text"]
+	}
+	return outputs, m
+}
+
+func chatAssistant(s *sidecar, route ModelRoute, bs []any) []object {
+	var calls []object
+	var details []any
+	for _, raw := range bs {
+		b := obj(raw)
+		if b["type"] != "tool_use" {
+			continue
+		}
+		id := str(b["id"])
+		meta := s.get(route.Name, id)
+		args, _ := json.Marshal(b["input"])
+		call := object{
+			"id":       id,
+			"type":     "function",
+			"function": object{"name": b["name"], "arguments": string(args)},
+		}
+		if meta.extra != nil {
+			call["extra_content"] = meta.extra
+		}
+		if len(details) == 0 {
+			details = meta.details
+		}
+		calls = append(calls, call)
+	}
+	text := textOf(bs)
+	if text == "" && len(calls) == 0 {
+		return nil
+	}
+	m := object{"role": "assistant", "content": text}
+	if len(details) > 0 {
+		m["reasoning_details"] = details
+	}
+	if len(calls) > 0 {
+		if isGeminiModel(route.Name) {
+			normalizeGeminiSignatures(calls, details)
+		}
+		m["tool_calls"] = calls
+	}
+	return []object{m}
+}
+
+func isGeminiModel(name string) bool {
+	base := strings.ToLower(name[strings.LastIndexByte(name, '/')+1:])
+	return base == "gemini" || strings.HasPrefix(base, "gemini-")
+}
+
+func normalizeGeminiSignatures(calls []object, details []any) {
+	for _, v := range details {
+		d := obj(v)
+		if d["type"] == "tool" && str(d["signature"]) != "" {
+			return
+		}
+	}
+	for _, call := range calls {
+		extra := obj(call["extra_content"])
+		google := obj(extra["google"])
+		if str(google["thought_signature"]) != "" {
+			continue
+		}
+		// Copy on write: the cached maps may be in use by concurrent replays.
+		g := object{}
+		maps.Copy(g, google)
+		g["thought_signature"] = "skip_thought_signature_validator"
+		x := object{}
+		maps.Copy(x, extra)
+		x["google"] = g
+		call["extra_content"] = x
+	}
+}
+
+func (c chatCodec) complete(t *turn, out object) {
+	if len(array(out["choices"])) == 0 {
+		t.fail(nil)
+		return
+	}
+	c.applyChunk(t, out)
+	t.finish()
+}
+
+func (c chatCodec) streamEvent(t *turn, event object) (finished, stop bool) {
+	return c.applyChunk(t, event), false
+}
+
+func (chatCodec) onDoneMarker(t *turn) {
+	t.finish()
+}
+
+func (chatCodec) streamEOF(t *turn, finished bool) {
+	if finished {
+		t.finish()
+	} else {
+		t.fail(nil)
+	}
+}
+
+func (chatCodec) applyChunk(t *turn, chunk object) bool {
+	if t.id == "" {
+		t.id = str(chunk["id"])
+	}
+	t.recordUsage(obj(chunk["usage"]), "prompt_tokens", "completion_tokens")
+	t.start()
+	choices := array(chunk["choices"])
+	if len(choices) == 0 {
+		return false
+	}
+	choice := obj(choices[0])
+	m := obj(choice["delta"])
+	if m == nil {
+		m = obj(choice["message"])
+	}
+	t.details = append(t.details, array(m["reasoning_details"])...)
+	thought := str(m["reasoning_content"])
+	if thought == "" {
+		thought = str(m["reasoning"])
+	}
+	t.text("thinking", thought)
+	t.text("text", str(m["content"]))
+	for i, v := range array(m["tool_calls"]) {
+		call := obj(v)
+		fn := obj(call["function"])
+		if n, ok := call["index"]; ok {
+			i = num(n)
+		}
+		t.call(i, str(call["id"]), str(fn["name"]), str(fn["arguments"]), obj(call["extra_content"]))
+	}
+	switch choice["finish_reason"] {
+	case "tool_calls":
+		t.stop = "tool_use"
+	case "length":
+		t.stop = "max_tokens"
+	}
+	return str(choice["finish_reason"]) != ""
+}
