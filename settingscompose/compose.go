@@ -940,6 +940,30 @@ func ACWValid(v value) bool {
 	return err == nil && f == math.Trunc(f) && f >= 100_000 && f <= 1_000_000
 }
 
+// ModelACWValid reports whether v is a per-model modelSettings.<m>.autoCompactWindow
+// value Claude Code honours: "auto" or an integer of at least 100,000 tokens.
+func ModelACWValid(v value) bool {
+	if s, ok := v.(string); ok {
+		return s == "auto"
+	}
+	_, ok := ModelACWTokens(v)
+	return ok
+}
+
+// ModelACWTokens returns the integer token count of a valid numeric per-model
+// autoCompactWindow (>= 100,000).
+func ModelACWTokens(v value) (int64, bool) {
+	n, ok := v.(json.Number)
+	if !ok {
+		return 0, false
+	}
+	f, err := n.Float64()
+	if err != nil || f != math.Trunc(f) || f < 100_000 || f > 1e10 {
+		return 0, false
+	}
+	return int64(f), true
+}
+
 // machineKeys are settings the shared store makes machine-wide: a profile
 // layer never overrides them (#185).
 var machineKeys = []string{"cleanupPeriodDays"}
@@ -975,7 +999,7 @@ func isProjectedLine(v value) bool {
 	return found && closed && line != nil && ordjson.Equal(o, line)
 }
 
-func build(profileName string, canonical, layerIn, saved *obj, strip, mapping map[string]bool, acw *int64, usageHook string) *obj {
+func build(profileName string, canonical, layerIn, saved *obj, strip, mapping map[string]bool, acw *int64, modelACW map[string]int64, usageHook string) *obj {
 	layer := withoutInheritedHooks(layerIn, canonical)
 	data := merge(canonical, withoutTombstones(layer), nil)
 	applyTombstones(data, layer)
@@ -1025,8 +1049,49 @@ func build(profileName string, canonical, layerIn, saved *obj, strip, mapping ma
 			data.Delete("env")
 		}
 	}
-	if acw != nil && !ACWValid(getObj(data, "autoCompactWindow")) {
+	var userTopACW int64
+	if raw := getObj(data, "autoCompactWindow"); ACWValid(raw) {
+		f, _ := raw.(json.Number).Float64()
+		userTopACW = int64(f)
+	} else if acw != nil {
 		data.Set("autoCompactWindow", json.Number(strconv.FormatInt(*acw, 10)))
+	}
+	if len(modelACW) > 0 {
+		keys := make([]string, 0, len(modelACW))
+		for m := range modelACW {
+			keys = append(keys, m)
+		}
+		sort.Strings(keys)
+		var ms *obj
+		for _, m := range keys {
+			win := modelACW[m]
+			if win < 100_000 {
+				continue
+			}
+			// A user-set top-level autoCompactWindow already caps every model
+			// whose real limit is at or above it; only smaller models need a
+			// per-model entry to tighten compaction below the top-level cap.
+			if userTopACW > 0 && win >= userTopACW {
+				continue
+			}
+			if ms == nil {
+				if existing, ok := getObj(data, "modelSettings").(*obj); ok {
+					ms = existing
+				} else {
+					ms = ordjson.New()
+					data.Set("modelSettings", ms)
+				}
+			}
+			row, ok := getObj(ms, m).(*obj)
+			if ok && ModelACWValid(getObj(row, "autoCompactWindow")) {
+				continue
+			}
+			if !ok {
+				row = ordjson.New()
+				ms.Set(m, row)
+			}
+			row.Set("autoCompactWindow", json.Number(strconv.FormatInt(win, 10)))
+		}
 	}
 	// #275: name the profile in the one surface Claude Code renders on its own,
 	// but only while the profile has no status line of its own — the user's,
@@ -1305,7 +1370,59 @@ func Fold(profileDir, canonicalPath string, mapping map[string]bool, live *os.Fi
 	return nil
 }
 
-func materialize(profileDir, canonicalPath string, saved *obj, strip, mapping map[string]bool, acwArg *string, usageHook string, live *os.File) {
+func prevModelACW(base, current *obj) map[string]int64 {
+	bms, ok := getObj(base, "modelSettings").(*obj)
+	if !ok {
+		return nil
+	}
+	cms, _ := getObj(current, "modelSettings").(*obj)
+	out := map[string]int64{}
+	for _, m := range bms.Keys() {
+		brow, ok := getObj(bms, m).(*obj)
+		if !ok {
+			continue
+		}
+		v, ok := ModelACWTokens(getObj(brow, "autoCompactWindow"))
+		if !ok {
+			continue
+		}
+		// Do not resurrect an entry the user removed from settings.json.
+		if current != nil {
+			crow, ok := getObj(cms, m).(*obj)
+			if !ok || !crow.Has("autoCompactWindow") {
+				continue
+			}
+		}
+		out[m] = v
+	}
+	if len(out) == 0 {
+		return nil
+	}
+	return out
+}
+
+func parseModelACW(raw string) map[string]int64 {
+	v, err := ordjson.Parse([]byte(raw))
+	if err != nil {
+		valueFail("--model-acw: %s", err)
+	}
+	o, ok := v.(*obj)
+	if !ok {
+		valueFail("--model-acw must be a JSON object or none")
+	}
+	out := map[string]int64{}
+	for _, k := range o.Keys() {
+		val, _ := o.Get(k)
+		n, ok := ModelACWTokens(val)
+		if !ok {
+			valueFail("--model-acw: %s must be an integer >= 100000", k)
+		}
+		out[k] = n
+	}
+	return out
+}
+
+func materialize(profileDir, canonicalPath string, saved *obj, strip, mapping map[string]bool, acwArg, modelACWArg *string, usageHook string, live *os.File) {
 	target := join(profileDir, GeneratedFile)
 	basePath, pending := join(profileDir, BaseFile), join(profileDir, pendingFile)
 	refuseSymlinks(profileDir)
@@ -1325,10 +1442,17 @@ func materialize(profileDir, canonicalPath string, saved *obj, strip, mapping ma
 			currentBytes, current := readCurrent(target)
 			canonical := canonicalFor(profileDir, canonicalPath)
 			layer := capture(profileDir, current, canonical, mapping)
+			var baseDoc *obj
+			loadBase := func() *obj {
+				if baseDoc == nil {
+					baseDoc = load(basePath)
+				}
+				return baseDoc
+			}
 			var acw *int64
 			if acwArg == nil {
 				// Keep the budget derived last time; a set one in a layer wins anyway.
-				if prev := getObj(load(basePath), "autoCompactWindow"); ACWValid(prev) {
+				if prev := getObj(loadBase(), "autoCompactWindow"); ACWValid(prev) {
 					f, _ := prev.(json.Number).Float64()
 					v := int64(f)
 					acw = &v
@@ -1337,7 +1461,13 @@ func materialize(profileDir, canonicalPath string, saved *obj, strip, mapping ma
 				n, _ := strconv.ParseInt(*acwArg, 10, 64)
 				acw = &n
 			}
-			doc := build(filepath.Base(profileDir), canonical, layer, saved, strip, mapping, acw, usageHook)
+			var modelACW map[string]int64
+			if modelACWArg == nil {
+				modelACW = prevModelACW(loadBase(), current)
+			} else if *modelACWArg != "none" {
+				modelACW = parseModelACW(*modelACWArg)
+			}
+			doc := build(filepath.Base(profileDir), canonical, layer, saved, strip, mapping, acw, modelACW, usageHook)
 			// Claude Code may be writing the same file; start over rather than
 			// replace an edit that landed while this pass was reading.
 			onDisk := readBytes(target)
@@ -1399,6 +1529,7 @@ type options struct {
 	strip      []string
 	mapping    []string
 	acw        *string
+	modelACW   *string
 	usageHook  string
 }
 
@@ -1418,7 +1549,7 @@ func parseArgs(args []string) (*options, string) {
 	flags := []string{"--canonical", "--mapping", "--usage-hook"}
 	switch o.command {
 	case "materialize":
-		flags = append(flags, "--saved", "--strip", "--acw")
+		flags = append(flags, "--saved", "--strip", "--acw", "--model-acw")
 	case "fold":
 	default:
 		return nil, fmt.Sprintf("argument command: invalid choice: '%s' (choose from 'materialize', 'fold')", o.command)
@@ -1471,6 +1602,9 @@ func parseArgs(args []string) (*options, string) {
 		case "--acw":
 			v := val
 			o.acw = &v
+		case "--model-acw":
+			v := val
+			o.modelACW = &v
 		case "--usage-hook":
 			o.usageHook = val
 		}
@@ -1519,7 +1653,10 @@ func MainWithLive(args []string, stderr io.Writer, live *os.File) int {
 		if o.acw != nil && *o.acw != "none" && !ordjson.IsDigits(*o.acw) {
 			valueFail("--acw must be a token count or none")
 		}
-		materialize(o.profileDir, o.canonical, saved, profile.SetOf(o.strip), profile.SetOf(o.mapping), o.acw, o.usageHook, live)
+		if o.modelACW != nil && *o.modelACW != "none" {
+			_ = parseModelACW(*o.modelACW)
+		}
+		materialize(o.profileDir, o.canonical, saved, profile.SetOf(o.strip), profile.SetOf(o.mapping), o.acw, o.modelACW, o.usageHook, live)
 	})
 	if fail == nil {
 		return 0

@@ -1483,62 +1483,45 @@ truncation nor success.
 
 Hence the rule that makes the invariant maintainable rather than a coincidence:
 
-> **The ceiling is the launched model's window; the budget is the user's.**
+> **The ceiling is the route's largest non-claude window; per-model budgets travel in `modelSettings.<model>.autoCompactWindow`.**
 > `CLAUDE_CODE_MAX_CONTEXT_TOKENS` is fixed at process start and is the only
-> ceiling a non-claude id has, so ccmorph sets it to the LAUNCHED model's sized
-> window. The user's own `autoCompactWindow` and `CLAUDE_AUTOCOMPACT_PCT_OVERRIDE`
-> then apply to that window natively: one cap and one percentage serve every
-> model, because the engine's trigger is `min(ceiling, cap) × pct`. A model with
-> no size keeps the route's largest window and a conservative budget.
+> ceiling a non-claude id has, so ccmorph sets it to the route's largest
+> non-claude window (clamped down to the launched model only when that model
+> sits under Claude Code's 100,000-token `autoCompactWindow` minimum). Beside
+> it, ccmorph projects `modelSettings.<model>.autoCompactWindow` for every
+> offered non-claude model with a known window of at least 100,000 tokens
+> (including values above 1,000,000, such as 1,048,576).
 >
-> The earlier rule set the ceiling to the route's LARGEST window, so a mid-session
-> switch up could use its full window. That made the user's cap the only limit for
-> every non-claude model: on a route with a 1,048,576-token sibling, a 114,000-token
-> model launched directly was told it had 470,000 and never compacted. The trigger
-> is fixed for the session's life, so a switch DOWN is still fatal; a switch UP now
-> runs capped at the launched window, which wastes room but never fails. A switch
-> down is fatal because a model whose wall sits under the trigger can never
-> compact, so it runs into the gateway's over-limit error — and by then the
-> transcript no longer fits in a `/compact` summarization request either, so the
-> session cannot be recovered at all.
+> Verified live on Claude Code 2.1.349 **[wire]**: the engine re-evaluates
+> `modelSettings.<model>.autoCompactWindow` dynamically on mid-session model
+> switches (`set_model` / `/model`), replacing the top-level `autoCompactWindow`
+> for that model. Switching UP from a 200k model to a 1M model unlocks the full
+> 1M window instead of staying capped at the launched model; switching DOWN from
+> 1M to 262k tightens `effectiveWindow` immediately to 242k so compaction fires
+> before the smaller model's wall.
 >
-> **The scalar is a cap, not the window.** `autoCompactWindow` is one integer per
-> session, but the engine never uses it directly: `CL()` returns
-> `min(ceiling(model), scalar)`, and `ceiling(model)` is recomputed **from the
-> model in force on every call** — `[1m]` → 1e6, any other `claude-` id → 200,000,
-> a non-claude id → `CLAUDE_CODE_MAX_CONTEXT_TOKENS` **[src `zE`]**. So one scalar
-> already yields per-model windows. In a session capped at 1,000,000, a switch to
-> `claude-haiku-4-5` self-corrects to a 200,000 window and a 144,000 trigger, and
-> `claude-opus-5[1m]` sits at 1,000,000/784,000 — each at ~78% of its OWN ceiling,
-> natively, with nothing from ccmorph.
+> **Precedence stays native.** A user-set top-level `autoCompactWindow` caps
+> every model whose real limit is at or above it (no per-model entry overrides
+> the user's top-level cap upward), while smaller models still receive their
+> tighter `modelSettings.<model>.autoCompactWindow`. Any per-model choice the
+> user saves via `/autocompact` (numeric `>= 100,000` or `"auto"`) folds into
+> `settings.profile.json` and is never overwritten. Unknown/unprobed models have
+> no per-model entry and fall back to the conservative top-level
+> `autoCompactWindow`. Explicit `--model` launches omit
+> `CLAUDE_CODE_AUTO_COMPACT_WINDOW` from the environment whenever the launched
+> model is already covered by `modelSettings.<model>.autoCompactWindow`, because
+> the env variable shadows `modelSettings` across mid-session `/model` switches;
+> parallel sessions on different models on the same profile read their own key
+> without colliding.
 >
-> The gap is narrower than "one window per session" suggests, and it is entirely
-> in the **non-claude** family: every routed model shares the single env ceiling,
-> so `min()` cannot tell a 700,000-token model from a 1,048,576-token one. There is
-> no general per-model hook to fix that with — `DM()` is hardcoded to
-> `claude-sonnet-4-6`, `modelOverrides` maps only the four tier aliases, and the
-> engine's own per-model map is gated on a first-party connection
-> (`if (k() !== "firstParty") return null`, which is why `~/.claude.json` carries
-> `"autoCompactWindowsCache": null`). Subagents are unaffected either way: each
-> query carries its own window.
->
-> **Therefore the default names, and does not hide.** The exposure is one family
-> and one direction: a switch to a *smaller non-claude* model. Making it safe would
-> mean lowering the scalar to that model's wall, which taxes every large model in
-> the same session — on a 1M-to-200k route that is 640k of headroom surrendered to
-> protect a model the user may never select. Hiding it instead costs them a model
-> they chose on purpose, often a reviewer. Both are worse than telling the truth:
-> the launch advisory names each risky model with the exact token count past which
-> it stops compacting, largest first, because the useful warning is the 700k model
-> that dies at 700k and not the 258k one nobody would take into a long session.
-> Below the trigger every model is safe; the person holding the session is the one
-> who knows whether it will grow past that. `CCMORPH_WITHHOLD_FATAL=1` switches to
-> removal (`_ccm_withhold_fatal_switches`, generated settings only — the layer always
-> keeps every model, and a session launched on a smaller one offers the whole route
-> again).
->
-> The remaining direction is safe: switching to a LARGER model compacts early, and
-> becomes exact when explicitly selected for a future launch.
+> **Remaining hazard surface.** Switching down *before* the conversation crosses
+> a smaller model's wall now compacts safely because its per-model
+> `autoCompactWindow` takes effect immediately. Switching down *after* the
+> launched session has already grown past a smaller sibling's physical wall
+> still cannot fit a `/compact` summarization request into that sibling, so the
+> launch advisory still names every sibling whose wall sits under the launched
+> session's trigger (and withholds them only under the opt-in
+> `CCMORPH_WITHHOLD_FATAL=1`).
 > `CLAUDE_CODE_DISABLE_UNKNOWN_MODEL_WINDOW_ENFORCEMENT=1` stays set because the
 > engine's own enforcement would clamp a routed model to its guessed default
 > rather than the probed one.

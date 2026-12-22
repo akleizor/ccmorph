@@ -7839,16 +7839,21 @@ test_launch_reads_its_arrays_under_a_callers_ksh_arrays() {
   local actual="$(<"$CCMORPH_TEST_LOG")"
   assert_contains "$actual" 'MAX_CONTEXT=1048576' \
     'the stored window must still supply the launch under KSH_ARRAYS' || rc=1
-  assert_contains "$actual" 'AUTO_COMPACT=1000000' \
-    'the auto-compact budget from the stored window must survive KSH_ARRAYS' || rc=1
+  assert_contains "${actual//\"autoCompactWindow\": /\"autoCompactWindow\":}" \
+    '"context-model":{"autoCompactWindow":1048576}' \
+    'the per-model auto-compact budget from the stored window must survive KSH_ARRAYS' || rc=1
+  assert_contains "$actual" 'AUTO_COMPACT=<unset>' \
+    'a model covered by modelSettings.autoCompactWindow must not pin the env var over /model switches' || rc=1
   rm -rf "$test_home"
   return $rc
 }
 
-# CLAUDE_CODE_MAX_CONTEXT_TOKENS is a non-claude model's only ceiling, so a sized
-# launch model carries its OWN window: the route's largest would let the user's
-# autoCompactWindow and percentage trigger past the launched model's wall. A switch
-# up mid-session then runs capped at this window -- wasteful, never fatal.
+# CLAUDE_CODE_MAX_CONTEXT_TOKENS is the shared ceiling for every non-claude
+# model in the session, while modelSettings.<model>.autoCompactWindow tightens
+# each model (>= 100,000 tokens) dynamically on mid-session /model switches.
+# Keeping the env ceiling at the route's largest non-claude window lets a
+# session launched on small-model switch up to big-model without staying capped,
+# while small-model stays bounded by its own per-model autoCompactWindow.
 test_the_window_env_is_the_launched_models_own_window() {
   local test_home
   test_home=$(mktemp -d)
@@ -7863,8 +7868,14 @@ test_the_window_env_is_the_launched_models_own_window() {
   local rc=0
   _ccm_launch -a gw prompt >/dev/null 2>&1 || { rm -rf "$test_home"; return 1; }
   local actual="$(<"$CCMORPH_TEST_LOG")"
-  assert_contains "$actual" 'MAX_CONTEXT=200000' \
-    'the env ceiling must be the launched model'"'"'s own window, not the route'"'"'s largest' || rc=1
+  assert_contains "$actual" 'MAX_CONTEXT=900000' \
+    'the env ceiling must hold the route maximum so mid-session switches up are not capped' || rc=1
+  assert_contains "${actual//\"autoCompactWindow\": /\"autoCompactWindow\":}" \
+    '"small-model":{"autoCompactWindow":200000}' \
+    'the launched small model must carry its own per-model autoCompactWindow' || rc=1
+  assert_contains "${actual//\"autoCompactWindow\": /\"autoCompactWindow\":}" \
+    '"big-model":{"autoCompactWindow":900000}' \
+    'the larger sibling must carry its own per-model autoCompactWindow for switch-ups' || rc=1
   rm -rf "$test_home"
   return $rc
 }
@@ -8250,14 +8261,16 @@ test_the_budget_never_exceeds_the_launched_models_wall() {
   local rc=0
     _ccm_launch -a gw prompt >/dev/null 2>&1 || { rm -rf "$test_home"; return 1; }
   local actual="$(<"$CCMORPH_TEST_LOG")"
-  # The ceiling is the launched model's own wall, never the route's largest...
-  assert_contains "$actual" 'MAX_CONTEXT=200000' \
-    'the env ceiling must be the launched model'"'"'s own window' || rc=1
-  # ...and so is the budget.
-  assert_contains "$actual" '"autoCompactWindow":200000' \
-    'the budget must track the launched model, never the route ceiling' || rc=1
-  assert_not_contains "$actual" '"autoCompactWindow":1000000' \
-    'a budget at the route ceiling is the never-compacts wedge' || rc=1
+  # The env ceiling keeps the route maximum for switch-ups, while BOTH the
+  # top-level budget and small-model's per-model budget stay pinned to small-model's wall.
+  assert_contains "$actual" 'MAX_CONTEXT=1000000' \
+    'the env ceiling must keep the route maximum for mid-session switch-ups' || rc=1
+  assert_contains "${actual//\"autoCompactWindow\": /\"autoCompactWindow\":}" \
+    '"small-model":{"autoCompactWindow":200000}' \
+    'the launched model must keep its own per-model autoCompactWindow' || rc=1
+  assert_contains "${actual//\"autoCompactWindow\": /\"autoCompactWindow\":}" \
+    '"model":"small-model","autoCompactWindow":200000' \
+    'the top-level budget must track the launched model, never the route ceiling' || rc=1
   rm -rf "$test_home"
   return $rc
 }
