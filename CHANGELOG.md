@@ -7,6 +7,17 @@
 
 ## Unreleased
 
+## v0.6.52 — 2026-12-22
+
+### Fixed
+
+- `router`: preserve the caller's original brief across pre-tool transient retries (#1656).
+
+### Changed
+
+- `util`, `shim`, `agentproxy`, `adapter`: consolidate shared bridge/adapter daemon lifecycle into `util/shareddaemon.go`, unify shared redirect/transport/body-rewrite/budget-tap/listing-fetch helpers, retire legacy v0.4.6 shell dispatch shims, and simplify completion scanning (#1649, #1652).
+- `tests`: consolidate redundant Zsh and Python test boilerplate and parametrize repeated cases without dropping coverage (#1651).
+
 ## v0.6.51 — 2026-12-21
 
 ### Added
