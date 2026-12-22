@@ -7,6 +7,12 @@
 
 ## Unreleased
 
+## v0.6.54 — 2026-12-23
+
+### Changed
+
+- `cli`, `settingscompose`, `util`: project per-model `modelSettings.<model>.autoCompactWindow` (>= 100,000 tokens, including >1M windows) for offered non-Claude models and keep `CLAUDE_CODE_MAX_CONTEXT_TOKENS` at the route's largest non-Claude window so mid-session `/model` switches unlock larger models and tighten smaller ones dynamically without overwriting user `/autocompact` or top-level `autoCompactWindow` caps (#1668).
+
 ## v0.6.53 — 2026-12-22
 
 ### Added
