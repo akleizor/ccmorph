@@ -7,6 +7,17 @@
 
 ## Unreleased
 
+## v0.6.53 — 2026-12-22
+
+### Added
+
+- `translator`, `adapter`: ship a built-in HTTP dialect translator inside `ccmorph-core` with zero external dependencies, removing the `cliproxyapi` requirement for API-key gateways and keeping provider replay metadata (`thought_signature`, `reasoning_details`, encrypted reasoning) in an in-process sidecar rather than synthetic `thinking` blocks (#1662).
+- `translator`, `util`: add a native Google Gemini `GenerateContent` / `streamGenerateContent` codec and route built-in OAuth provider bridges single-hop through `ccmorph-core translator -bridge` to each provider's native endpoint (`/v1/responses`, `/v1beta/models/...`, `/v1/messages`, `/v1/chat/completions`) supervised by the parent-death tether (#1664).
+
+### Changed
+
+- `translator`: split wire codecs into per-format modules (`server.go`, `sidecar.go`, `codec.go`, `chat.go`, `responses.go`, `gemini.go`, `bridge.go`) behind a 4-method `codec` interface with opaque sidecar state (#1663, #1664).
+
 ## v0.6.52 — 2026-12-22
 
 ### Fixed
