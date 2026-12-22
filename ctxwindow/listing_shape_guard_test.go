@@ -71,7 +71,7 @@ var dataKeyOwners = map[string]string{
 	"agyadapter/acp.go acpRPCError":              "a JSON-RPC 2.0 error object's error.data field in ACP responses, not a /v1/models listing",
 	"agyadapter/agyadapter.go flattenContent":    "a document content block's text source.data in an Anthropic /v1/messages request, not a /v1/models listing",
 	"agyadapter/agyadapter.go attachBase64Media": "an image or document content block's base64 source.data in an Anthropic /v1/messages request, not a /v1/models listing",
-	"translator/request.go user":                 "base64 source.data of a Messages image block, not a model listing",
+	"translator/codec.go imageURL":               "base64 source.data of a Messages image block, not a model listing",
 	"quirks/image.go repairImageBlock":           "an image content block's base64 source.data in an Anthropic /v1/messages request, not a /v1/models listing",
 	"quota/balance.go balanceReaders":            "Moonshot's and SiliconFlow's balance replies (balanceField paths), not a /v1/models listing",
 	"quota/balance.go openrouterBalance":         "OpenRouter's credits reply, not a /v1/models listing",

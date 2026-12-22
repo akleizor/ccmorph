@@ -197,26 +197,27 @@ func (s *server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		sendJSON(w, 404, failure(404, "unknown model"))
 		return
 	}
+	native := route.Dialect == "anthropic"
+	var cd codec
 	var target string
-	switch route.Dialect {
-	case "anthropic":
+	if native {
 		target = ctxwindow.APIURL(c.Upstream, "/v1/messages")
-	case "responses":
-		target = c.OpenAIBase + "/responses"
-	case "chat", "chat-noreason":
-		target = c.OpenAIBase + "/chat/completions"
-	default:
-		sendJSON(w, 400, failure(400, "unsupported dialect"))
-		return
+	} else {
+		cd = dialectCodec(route.Dialect)
+		if cd == nil {
+			sendJSON(w, 400, failure(400, "unsupported dialect"))
+			return
+		}
+		target = cd.endpoint(c)
 	}
-	payload, _ := json.Marshal(c.cache.translate(route, body))
-	resp, err := c.forward(r, target, route.Dialect == "anthropic", payload)
+	payload, _ := json.Marshal(translateRequest(cd, c.cache, route, body))
+	resp, err := c.forward(r, target, native, payload)
 	if err != nil {
 		sendJSON(w, 502, failure(502, "gateway request failed"))
 		return
 	}
 	defer resp.Body.Close()
-	if route.Dialect == "anthropic" || resp.StatusCode/100 != 2 {
+	if native || resp.StatusCode/100 != 2 {
 		for _, h := range []string{"Content-Type", "Retry-After", "Request-Id", "X-Request-Id", "Cache-Control"} {
 			if v := resp.Header.Get(h); v != "" {
 				w.Header().Set(h, v)
@@ -226,7 +227,7 @@ func (s *server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		io.Copy(flushWriter{w}, resp.Body)
 		return
 	}
-	t := newTurn(c.cache, route, w, body["stream"] == true)
+	t := newTurn(cd, c.cache, route, w, body["stream"] == true)
 	if isSSE(resp) {
 		t.stream(resp.Body)
 	} else {
