@@ -102,7 +102,11 @@ how a backend sends a request.
    resolve the wire ID as described under **Explicit profile model map** below.
 3. **Backend drivers.** A route uses direct Anthropic HTTP, an HTTP dialect
    translator in `translator/` supervised by `adapter/`, or a managed local bridge. `util.BridgeDriver`
-   uses `cliproxyapi` as the fallback. All other daemons use the
+   uses the built-in `ccmorph-core translator` in front of `cliproxyapi` as the fallback.
+   The translator owns the published port and supervises the private loopback
+   OAuth bridge. It passes model listings through and chooses the provider endpoint
+   from the model ID, listing metadata and provider hint. External drivers serve
+   their own traffic directly. All other daemons use the
    [external bridge contract](BRIDGE_CONTRACT.md). The bundled
    `share/drivers/agy.json` selects the standalone `ccmorph-driver-agy`;
    the core neither links `agyadapter` nor dispatches its commands.
@@ -1205,6 +1209,9 @@ snake_case JSON (`host`, `port`, `api_key`, `upstream`, `openai_base`, optional
 `proxy_url`, `user_agent`, `request_retry`, and `models` entries with `name`,
 `dialect`, optional `max_tokens` and `nothink`):
 
+- The four wire formats are `anthropic` (Messages passthrough), `chat` (Chat
+  Completions), `responses` (Responses), and `gemini` (GenerateContent or
+  streaming GenerateContent). A request uses only one codec.
 - `dialect: "chat-noreason"` omits `reasoning_effort` on outbound Chat requests.
 - `max_tokens` clamps each model's cap to its own stated limit, read from that
   model's error text rather than assumed.

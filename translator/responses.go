@@ -25,7 +25,7 @@ func newResponsesTurn() *responsesTurn {
 	}
 }
 
-func (responsesCodec) endpoint(c *snapshot) string {
+func (responsesCodec) endpoint(c *snapshot, _ ModelRoute, _ bool) string {
 	return c.OpenAIBase + "/responses"
 }
 

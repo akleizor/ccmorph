@@ -93,7 +93,7 @@ func renderConfig(rows []Row, key string, port int, upstream, proxy, shimPath st
 			continue
 		}
 		switch r.Dialect {
-		case "anthropic", "responses", "chat", "chat-noreason":
+		case "anthropic", "responses", "chat", "chat-noreason", "gemini":
 		default:
 			continue
 		}

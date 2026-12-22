@@ -12,6 +12,7 @@ import (
 	"github.com/akleizor/ccmorph/ctxwindow"
 	"github.com/akleizor/ccmorph/netroute"
 	"github.com/akleizor/ccmorph/ordjson"
+	"github.com/akleizor/ccmorph/translator"
 )
 
 // CheckResult is one `ccmorph check` answer; its JSON is the --json contract.
@@ -36,7 +37,7 @@ func CachedRoute(base, profileDirs, model string) string {
 			continue
 		}
 		switch r.Dialect {
-		case "anthropic", "responses", "chat":
+		case "anthropic", "responses", "chat", "gemini":
 			return r.Dialect
 		case "chat-noreason":
 			return "chat" // a check sends no reasoning field anyway
@@ -79,6 +80,9 @@ func checkRoute(base, secret, model, route string, oauth bool) CheckResult {
 	path, hdr := "/v1/messages", anthropicHeaders(secret)
 	body := map[string]any{"model": model, "max_tokens": 1, "messages": hi()}
 	switch route {
+	case "gemini":
+		hdr = map[string]string{"X-Goog-Api-Key": secret}
+		body = map[string]any{"contents": []any{map[string]any{"role": "user", "parts": []any{map[string]any{"text": "hi"}}}}, "generationConfig": map[string]any{"maxOutputTokens": 1}}
 	case "responses":
 		path, hdr = "/v1/responses", bearer(secret)
 		body = map[string]any{"model": model, "max_output_tokens": 16, "input": hi()}
@@ -93,7 +97,11 @@ func checkRoute(base, secret, model, route string, oauth bool) CheckResult {
 	}
 	r := CheckResult{Route: route}
 	start := time.Now()
-	resp, err := do(probeClient(), "POST", ctxwindow.APIURL(base, path), body, hdr, probeTimeout)
+	target := ctxwindow.APIURL(base, path)
+	if route == "gemini" {
+		target = translator.GeminiEndpoint(base, model, false)
+	}
+	resp, err := do(probeClient(), "POST", target, body, hdr, probeTimeout)
 	if err != nil {
 		// The URL can carry a base's userinfo: name only the cause.
 		var ue *url.Error

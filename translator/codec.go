@@ -17,7 +17,7 @@ import (
 // Adding a new upstream wire format means implementing one codec file and
 // registering it in dialectCodec — no shared state or sidecar schema changes.
 type codec interface {
-	endpoint(c *snapshot) string
+	endpoint(c *snapshot, _ ModelRoute, _ bool) string
 	translate(s *sidecar, route ModelRoute, in object) object
 	complete(t *turn, out object)
 	stream(t *turn, r io.Reader)
@@ -29,6 +29,8 @@ func dialectCodec(dialect string) codec {
 		return chatCodec{reasoning: true}
 	case "chat-noreason":
 		return chatCodec{reasoning: false}
+	case "gemini":
+		return geminiCodec{}
 	case "responses":
 		return responsesCodec{}
 	default:

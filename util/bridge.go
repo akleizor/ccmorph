@@ -82,7 +82,20 @@ func startClipBridge(_ BridgeDriver, l bridgeLaunch) int {
 			catalog = p
 		}
 	}
-	yaml, notice := bridgeConfig(profile, port, authDir, key, banner, catalog, ProviderProxy(confPath))
+	exe, err := os.Executable()
+	if err != nil {
+		os.RemoveAll(tmp)
+		return fail(err.Error())
+	}
+	internal, err := pickPort()
+	for err == nil && internal == port {
+		internal, err = pickPort()
+	}
+	if err != nil {
+		os.RemoveAll(tmp)
+		return fail(err.Error())
+	}
+	yaml, notice := bridgeConfig(profile, internal, authDir, key, banner, catalog, ProviderProxy(confPath))
 	if notice != "" {
 		fmt.Fprintln(errw, notice)
 	}
@@ -90,7 +103,9 @@ func startClipBridge(_ BridgeDriver, l bridgeLaunch) int {
 		os.RemoveAll(tmp)
 		return fail("bridge for '" + profile + "': cannot write its config " + conf + ": " + err.Error())
 	}
-	cmd := exec.Command(bin, "-config", conf)
+	// Keep the config operand visible to SharedBridge, but never the key.
+	cmd := exec.Command(exe, "translator", "-bridge", strconv.Itoa(port), "-internal", strconv.Itoa(internal), "-provider", ProviderOf(confPath), "--", bin, "-config", conf)
+	cmd.Stdin = strings.NewReader(key)
 	return serveBridge(profile, cmd, port, key, tmp, logPath, 30*time.Second,
 		func() bool { return listsModel(strconv.Itoa(port), key) },
 		func(pid int) { bridgeStop(pid, tmp, authDir) }, out, errw)

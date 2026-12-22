@@ -70,6 +70,19 @@ func TestCheckAsksEachRouteAtMostOnceAndStopsAtTheAnswer(t *testing.T) {
 	}
 }
 
+func TestCheckDeclaredGemini(t *testing.T) {
+	const path = "/v1beta/models/m:generateContent"
+	srv, _, bodies := fakeUpstream(t, map[string][2]string{path: {"200", `{}`}})
+	cfg := renderConfig([]Row{{Model: "m", Dialect: "gemini"}}, "k", 0, srv.URL, "", "", nil)
+	if len(cfg.Models) != 1 {
+		t.Fatal("missing Gemini route")
+	}
+	result := Check(cfg.Upstream, cfg.APIKey, "m", "", false, []string{cfg.Models[0].Dialect})
+	if !result.OK || bodies[path]["contents"] == nil || bodies[path]["generationConfig"] == nil {
+		t.Fatalf("%+v: %v", result, bodies)
+	}
+}
+
 func TestCheckStopsAtARefusalForEveryRoute(t *testing.T) {
 	srv, hits, _ := fakeUpstream(t, map[string][2]string{"/v1/messages": {"429", `{"error":{"message":"slow down"}}`}})
 	r := Check(srv.URL, "sk-test", "m", "", false, Routes)

@@ -28,6 +28,7 @@ import (
 	"github.com/akleizor/ccmorph/ctxwindow"
 	"github.com/akleizor/ccmorph/ordjson"
 	"github.com/akleizor/ccmorph/shim"
+	"github.com/akleizor/ccmorph/translator"
 	"github.com/akleizor/ccmorph/util"
 	"github.com/akleizor/ccmorph/util/paths"
 )
@@ -37,6 +38,10 @@ import (
 // The tether re-executes the running binary, which here is the test binary:
 // never spawn it from a test.
 func TestMain(m *testing.M) {
+	if len(os.Args) > 2 && os.Args[1] == "translator" {
+		translator.Main(os.Args[2:], func(int) error { return nil })
+		os.Exit(0)
+	}
 	tether = func(string, *proc, string) {}
 	os.Exit(m.Run())
 }
@@ -351,6 +356,8 @@ func TestDialectAutoFollowsMetadata(t *testing.T) { // test_protocol_uses_metada
 		endpoints any
 		want      string
 	}{{[]any{"/v1/messages"}, "anthropic"}, {[]any{"/v1/responses"}, "responses"},
+		{[]any{"/v1beta/models/m:generateContent", "/v1/chat/completions"}, "gemini"},
+		{[]any{"/v1beta/models/{model}:generateContent"}, "gemini"},
 		{[]any{"/v1/chat/completions"}, "chat"}, {nil, "unusable"}} {
 		base, methods := modelsServer(t, func() any {
 			return []any{map[string]any{"id": "m", "supported_endpoints": c.endpoints}}

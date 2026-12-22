@@ -367,6 +367,7 @@ type listingRow struct {
 // its dialect: the one needing no translation first.
 var endpointPrecedence = [][2]string{
 	{"/v1/messages", "anthropic"},
+	{"/v1beta/models/{model}:generateContent", "gemini"},
 	{"/v1/responses", "responses"},
 	{"/v1/chat/completions", "chat"},
 }
@@ -473,7 +474,7 @@ func declaredDialect(data []any, model string) string {
 		}
 		for _, p := range endpointPrecedence {
 			for _, e := range r.endpoints {
-				if e == p[0] {
+				if e == p[0] || p[1] == "gemini" && e == strings.Replace(p[0], "{model}", model, 1) {
 					return p[1]
 				}
 			}

@@ -52,15 +52,26 @@ type snapshot struct {
 }
 
 type server struct {
+	bridge *bridgeCatalog
 	path   string
 	active atomic.Pointer[snapshot]
 	mu     sync.Mutex
 }
 
-func Main(args []string) {
+func Main(args []string, watch func(int) error) {
 	flags := flag.NewFlagSet("translator", flag.ExitOnError)
 	path := flags.String("config", "", "adapter configuration")
+	port := flags.Int("bridge", 0, "published bridge port")
+	internal := flags.Int("internal", 0, "private provider port")
+	provider := flags.String("provider", "", "provider hint")
 	flags.Parse(args)
+	if *port != 0 {
+		if err := runBridge(*port, *internal, *provider, flags.Args(), watch); err != nil {
+			fmt.Fprintln(os.Stderr, "translator:", err)
+			os.Exit(1)
+		}
+		return
+	}
 	s := &server{path: *path}
 	cfg, err := s.load()
 	if err == nil {
@@ -83,6 +94,9 @@ func isSSE(resp *http.Response) bool {
 // attached to a snapshot always refers to the bytes we decoded.
 func (s *server) load() (*snapshot, error) {
 	old := s.active.Load()
+	if s.bridge != nil {
+		return old, nil
+	}
 	if old != nil {
 		st, err := os.Stat(s.path)
 		if err != nil {
@@ -176,6 +190,10 @@ func (s *server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if r.Method == "GET" && r.URL.Path == "/v1/models" {
+		if s.bridge != nil {
+			s.bridge.list(r.Context(), c, w, r.URL.RawQuery)
+			return
+		}
 		data := make([]object, 0, len(c.Models))
 		for _, m := range c.Models {
 			data = append(data, object{"id": m.Name, "object": "model"})
@@ -192,7 +210,12 @@ func (s *server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		sendJSON(w, 400, failure(400, "invalid request"))
 		return
 	}
-	route, ok := c.routes[str(body["model"])]
+	model := str(body["model"])
+	route, ok := c.routes[model]
+	if s.bridge != nil && model != "" {
+		route, ok = s.bridge.route(r.Context(), c, model), true
+		w.Header().Set(shim.PreserveToolIDsHeader, "true")
+	}
 	if !ok {
 		sendJSON(w, 404, failure(404, "unknown model"))
 		return
@@ -208,10 +231,10 @@ func (s *server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			sendJSON(w, 400, failure(400, "unsupported dialect"))
 			return
 		}
-		target = cd.endpoint(c)
+		target = cd.endpoint(c, route, body["stream"] == true)
 	}
 	payload, _ := json.Marshal(translateRequest(cd, c.cache, route, body))
-	resp, err := c.forward(r, target, native, payload)
+	resp, err := c.forward(r, target, route.Dialect, payload)
 	if err != nil {
 		sendJSON(w, 502, failure(502, "gateway request failed"))
 		return
@@ -250,14 +273,14 @@ func (w flushWriter) Write(p []byte) (int, error) {
 
 // Peek before committing downstream headers: a connection dropped immediately
 // after the gateway's 200 is still a pre-stream transport failure.
-func (c *snapshot) forward(r *http.Request, target string, native bool, payload []byte) (*http.Response, error) {
+func (c *snapshot) forward(r *http.Request, target, dialect string, payload []byte) (*http.Response, error) {
 	for attempt := 0; ; attempt++ {
 		req, err := http.NewRequestWithContext(r.Context(), "POST", target, bytes.NewReader(payload))
 		if err != nil {
 			return nil, err
 		}
 		req.Header.Set("Content-Type", "application/json")
-		if native {
+		if dialect == "anthropic" {
 			req.Header.Set("X-Api-Key", c.APIKey)
 			v := r.Header.Get("Anthropic-Version")
 			if v == "" {
@@ -272,6 +295,8 @@ func (c *snapshot) forward(r *http.Request, target string, native bool, payload 
 				ua = r.UserAgent()
 			}
 			req.Header.Set("User-Agent", ua)
+		} else if dialect == "gemini" {
+			req.Header.Set("X-Goog-Api-Key", c.APIKey)
 		} else {
 			req.Header.Set("Authorization", "Bearer "+c.APIKey)
 		}
