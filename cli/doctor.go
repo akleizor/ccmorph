@@ -29,12 +29,6 @@ import (
 // and neither may hang. A variable so the test can shorten it.
 var authStatusDeadline = 10 * time.Second
 
-// translatorInstalled is adapter.TranslatorInstalled. A variable so a test can
-// pin the not-installed verdict: a machine with cliproxyapi at one of launch's
-// fixed paths would otherwise decide it, and the row this issue is about is
-// the one that says the translator is missing.
-var translatorInstalled = adapter.TranslatorInstalled
-
 // signInStatus asks Claude Code whether it holds a sign-in for the profile's
 // config dir. answered is false when claude did not finish in time — a hang is
 // "cannot tell", never a guess. The answer is read from the output: a real
@@ -176,7 +170,7 @@ func (l *launcher) doctorEnvironment() int {
 		}
 	}
 	tool("fzf", "numbered menus")
-	tool("cliproxyapi", "Claude-family models only on gateways")
+	tool("cliproxyapi", "provider OAuth profiles")
 	if p, err := exec.LookPath("ccmorph"); err == nil {
 		l.status("OK", "PATH: ccmorph is on PATH ("+filepath.Dir(p)+")")
 	} else {
@@ -721,9 +715,9 @@ func (l *launcher) doctor(name string, verbose bool) int {
 	classified := adapter.LaunchModel(wire, modelMap)
 	need := func(listing string) util.TranslatorNeed {
 		needed, known := adapter.TranslatorVerdict(base, l.profileDirs, classified, listing)
-		return util.TranslatorNeed{Known: known, Needed: needed, Installed: translatorInstalled()}
+		return util.TranslatorNeed{Known: known, Needed: needed}
 	}
-	rows, _, keyRejected, listing := util.DoctorRoute(name, typ, base, model, f["model_map"], need, adapter.ClipInstallStep(), key, home, verbose)
+	rows, _, keyRejected, listing := util.DoctorRoute(name, typ, base, model, f["model_map"], need, key, home, verbose)
 	if key != "" {
 		// The endpoint refused it (a FAIL row below): "present" would call a
 		// rejected credential fine above its FAIL (GH-272). A conf-held
@@ -770,7 +764,7 @@ func (l *launcher) doctor(name string, verbose bool) int {
 	}
 	// Run's model stops, asked of the listing above (#862). They come before
 	// the adapter row because a launch stops at the picker before any adapter
-	// starts: the model repair, not a translator install, is the first stop the
+	// starts: the model repair, not the adapter row, is the first stop the
 	// verdict names. The no-model note promises a terminal picker, so it is
 	// printed only when the listing leaves a row to pick. A listing that leaves
 	// none, with no model saved, stops every terminal launch at the picker, and

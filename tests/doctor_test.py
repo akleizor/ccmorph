@@ -431,13 +431,13 @@ def test_doctor_rejects_invalid_profile_settings_json(tmp_path):
 
 # The process shapes of a live session on today's architecture: the shim is
 # served inside the adapter process (GH-49, PR #40), so the supervisor has no
-# shim child. A translator route adds a cliproxyapi child, and only a profile's
-# own CCMORPH_SHIM_HOOKS build still gets a spawned hooks shim. The /bin/echo
-# process is the decoy a substring match would mistake for the adapter.
+# shim child. A translator route adds a `ccmorph-core translator` child, and
+# only a profile's own CCMORPH_SHIM_HOOKS build still gets a spawned hooks shim.
+# The decoy process is the one a substring match would mistake for the adapter.
 _ADAPTER_SHAPE_CHILDREN = {
-    "translator-route": ("cliproxyapi",),
+    "translator-route": ("translator",),
     "native-route": (),
-    "hooks-build": ("cliproxyapi", "hooks-shim"),
+    "hooks-build": ("translator", "hooks-shim"),
 }
 
 
@@ -465,7 +465,10 @@ def _adapter_tree(tmp_path, profile, shape):
     sleeper = ("import os, time\n"
                "open(os.path.join(os.environ['FAKE_READY_DIR'], str(os.getpid())), 'w').close()\n"
                "time.sleep(600)\n")
-    host = ("import json, os, subprocess, time\n"
+    host = ("import json, os, subprocess, sys, time\n"
+            "if len(sys.argv) > 1 and sys.argv[1] == 'translator':\n"
+            "    open(os.path.join(os.environ['FAKE_READY_DIR'], str(os.getpid())), 'w').close()\n"
+            "    time.sleep(600)\n"
             "kids = {}\n"
             "for name, argv in json.loads(os.environ['FAKE_CHILDREN']):\n"
             "    kids[name] = subprocess.Popen(\n"
@@ -475,12 +478,12 @@ def _adapter_tree(tmp_path, profile, shape):
             "    json.dump(kids, f)\n"
             "os.replace(tmp, os.environ['FAKE_PIDS'])\n"
             "time.sleep(600)\n")
-    for name, body in (("ccmorph-core", host), ("cliproxyapi", sleeper),
+    for name, body in (("ccmorph-core", host),
                        ("hooks-shim", sleeper), ("decoy", sleeper)):
         (fake / name).write_text(f"#!{sys.executable}\n" + body)
         (fake / name).chmod(0o755)
     children = {
-        "cliproxyapi": [str(fake / "cliproxyapi"), "-config", "/tmp/config.yaml"],
+        "translator": [str(fake / "ccmorph-core"), "translator", "-config", "/tmp/config.json"],
         "hooks-shim": [str(fake / "hooks-shim"), "4568", "http://127.0.0.1:4567"],
     }
     wanted = list(_ADAPTER_SHAPE_CHILDREN[shape])
@@ -534,14 +537,14 @@ def _adapter_tree(tmp_path, profile, shape):
         listeners = (("in-process shim", adapter.pid),)
         ports = {str(adapter.pid): ("ccmorph-core", "127.0.0.1:4568")}
     elif shape == "hooks-build":
-        listeners = (("cliproxyapi child", kids["cliproxyapi"]),
+        listeners = (("translator child", kids["translator"]),
                      ("hooks-shim child", kids["hooks-shim"]))
-        ports = {str(kids["cliproxyapi"]): ("cliproxyapi", "127.0.0.1:4567"),
+        ports = {str(kids["translator"]): ("ccmorph-core", "127.0.0.1:4567"),
                  str(kids["hooks-shim"]): ("hooks-shim", "127.0.0.1:4568")}
     else:
-        listeners = (("cliproxyapi child", kids["cliproxyapi"]),
+        listeners = (("translator child", kids["translator"]),
                      ("in-process shim", adapter.pid))
-        ports = {str(kids["cliproxyapi"]): ("cliproxyapi", "127.0.0.1:4567"),
+        ports = {str(kids["translator"]): ("ccmorph-core", "127.0.0.1:4567"),
                  str(adapter.pid): ("ccmorph-core", "127.0.0.1:4568")}
     return decoy.pid, listeners, ports, stop
 
@@ -592,17 +595,17 @@ def assert_adapter_report(out, decoy, listeners):
         assert reported or unknown, out
 
 
-# The adapter line's answers (GH-272). Whether cliproxyapi is installed depends
-# on the machine, so the line that says so is matched, not compared.
+# The adapter line's answers (GH-272). The translator is built into
+# ccmorph-core, so there is no external dependency check on apikey routes.
 TRANSLATOR_NOW = ("OK adapter: this profile needs a translator now: "
-                  "an open session on it is running cliproxyapi")
+                  "an open session on it is running the built-in translator")
 NO_TRANSLATOR_NOW = ("OK adapter: this profile needs no translator now: "
                      "its open session runs without one")
 def _until_a_model(profile):
     return re.compile(
         r"INFO adapter: this profile needs no translator until a model is chosen "
         r"\(none is set, and the endpoint's model list names no protocol\); "
-        r"cliproxyapi is (not )?installed; choose one: ccmorph set "
+        r"built-in translator available; choose one: ccmorph set "
         + profile + " model <model-id>")
 
 
@@ -654,7 +657,7 @@ printf '%s\n' '__CCMORPH_STATUS__200'
         # on. Nothing is classified and no model is set, so the answer is what
         # the open session shows; with no session readable, that none starts
         # until a model is chosen. A running adapter alone is not a
-        # translator: only a cliproxyapi child is.
+        # translator: only a `ccmorph-core translator` child is.
         assert len(adapters) == 1, verbose.stdout
         result, _, _ = run_doctor(tmp_path, conf, curl, profile=profile)
         assert result.returncode == 0, result.stderr
@@ -686,7 +689,7 @@ printf '%s\n' '__CCMORPH_STATUS__200'
 ], ids=["translator-running", "shim-only"])
 def test_doctor_adapter_line_names_a_running_translator_issue_272(tmp_path, shape, suffix):
     """GH-272: with a classification cached, the line states the need, and an
-    open session is added only when a cliproxyapi child is really running."""
+    open session is added only when a translator child is really running."""
     conf = "type=apikey\nbase_url=https://example.test\napi_key=k\n"
     # A profile of this test's own, so the machine's real sessions never match.
     profile = "demo" + str(os.getpid())
@@ -694,13 +697,10 @@ def test_doctor_adapter_line_names_a_running_translator_issue_272(tmp_path, shap
     _adapter_stubs(tmp_path / "bin", "", ports)
     try:
         _seed_adapter_cache(tmp_path, "https://example.test", [("m-openai", "responses")])
-        stub = tmp_path / "bin" / "cliproxyapi"
-        stub.write_text("#!/bin/sh\nexit 0\n")
-        stub.chmod(0o755)
         verbose, adapters, lost, _ = _doctor_until_table_read(
             tmp_path, conf, OK_CURL, profile)
         assert verbose.returncode == 0, verbose.stdout + verbose.stderr
-        need = "OK adapter: this endpoint needs a translator; cliproxyapi is installed"
+        need = "OK adapter: this endpoint needs a translator; built-in translator available"
         # Only a run whose table read was lost may leave the session out.
         assert adapters == [need + suffix] or lost and adapters == [need], verbose.stdout
     finally:
@@ -838,29 +838,21 @@ def test_doctor_names_the_command_not_the_script_path_issue_272(tmp_path):
     assert not any("ccmorph.sh" in l for l in lines), result.stdout
 
 
-@pytest.mark.parametrize("cache_rows,stub,expected", [
-    (None, False, None),
-    ([("m-anthropic", "anthropic")], False,
+@pytest.mark.parametrize("cache_rows,expected", [
+    (None, None),
+    ([("m-anthropic", "anthropic")],
      "OK adapter: this endpoint needs no translator"),
-    ([("m-openai", "responses")], True,
-     "OK adapter: this endpoint needs a translator; cliproxyapi is installed"),
+    ([("m-openai", "responses")],
+     "OK adapter: this endpoint needs a translator; built-in translator available"),
 ], ids=["no-cache-no-model", "native-endpoint", "translator-endpoint"])
-def test_doctor_adapter_line_states_the_need_issue_272(tmp_path, cache_rows, stub, expected):
-    """GH-272: the adapter line said only that launch 'starts a compatibility
-    adapter if this endpoint needs one'. It now answers the question — whether
-    this endpoint needs a translator, and whether cliproxyapi is installed —
-    from the classification cache a launch itself consults; with nothing cached
-    and no model set it says no translator starts until a model is chosen.
-    (The not-installed wording is pinned in util/doctor_test.go: a machine with
-    cliproxyapi installed cannot produce that verdict end to end.)"""
+def test_doctor_adapter_line_states_the_need_issue_272(tmp_path, cache_rows, expected):
+    """GH-272: the adapter line states whether this endpoint needs the built-in
+    translator from the classification cache a launch itself consults; with
+    nothing cached and no model set it says no translator starts until a model
+    is chosen."""
     conf = "type=apikey\nbase_url=https://example.test\napi_key=k\n"
     if cache_rows is not None:
         _seed_adapter_cache(tmp_path, "https://example.test", cache_rows)
-    if stub:
-        s = tmp_path / "bin" / "cliproxyapi"
-        s.parent.mkdir(parents=True, exist_ok=True)
-        s.write_text("#!/bin/sh\nexit 0\n")
-        s.chmod(0o755)
     result, _, _ = run_doctor(tmp_path, conf, OK_CURL)
     assert result.returncode == 0, result.stdout + result.stderr
     adapters = [l for l in result.stdout.splitlines() if "adapter:" in l]
@@ -871,23 +863,18 @@ def test_doctor_adapter_line_states_the_need_issue_272(tmp_path, cache_rows, stu
         assert adapters == [expected], result.stdout
 
 
-@pytest.mark.parametrize("path,stub,expected", [
-    ("/v1/messages", False, "OK adapter: this endpoint needs no translator"),
-    ("/v1/chat/completions", True,
-     "OK adapter: this endpoint needs a translator; cliproxyapi is installed"),
+@pytest.mark.parametrize("path,expected", [
+    ("/v1/messages", "OK adapter: this endpoint needs no translator"),
+    ("/v1/chat/completions",
+     "OK adapter: this endpoint needs a translator; built-in translator available"),
 ], ids=["declared-messages", "declared-chat"])
-def test_doctor_adapter_line_reads_declared_protocols_issue_272(tmp_path, path, stub, expected):
+def test_doctor_adapter_line_reads_declared_protocols_issue_272(tmp_path, path, expected):
     """GH-272: with nothing cached, a model the gateway's own listing declares
     speaks a protocol a launch reads without any request, so doctor says
     whether the translator is needed from that declaration."""
     curl = ("#!/bin/sh\nprintf '%s\\n' '"
             + json.dumps({"data": [{"id": "m-1", "supported_endpoints": [path]}]})
             + "'\nprintf '%s\\n' '__CCMORPH_STATUS__200'\n")
-    if stub:
-        s = tmp_path / "bin" / "cliproxyapi"
-        s.parent.mkdir(parents=True, exist_ok=True)
-        s.write_text("#!/bin/sh\nexit 0\n")
-        s.chmod(0o755)
     result, _, _ = run_doctor(
         tmp_path, "type=apikey\nbase_url=https://example.test\napi_key=k\n", curl)
     assert result.returncode == 0, result.stdout + result.stderr

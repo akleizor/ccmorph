@@ -8,7 +8,6 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/akleizor/ccmorph/adapter"
 	"github.com/akleizor/ccmorph/util"
 	"github.com/akleizor/ccmorph/util/paths"
 )
@@ -60,9 +59,6 @@ func gw862(t *testing.T, extraConf, shared string) (state, profiles, libexec str
 		b, _ := os.ReadFile(log)
 		return string(b)
 	}
-	old := translatorInstalled
-	translatorInstalled = func() bool { return true }
-	t.Cleanup(func() { translatorInstalled = old })
 	return state, profiles, libexec, calls
 }
 
@@ -583,18 +579,14 @@ func TestRunRefusedKeyDoesNotOpenTheAliasPickerIssue862(t *testing.T) {
 }
 
 // GH-862 review: the launch stops at the picker before an adapter starts, so
-// doctor's verdict names the exclusions repair, not a translator install that
-// cannot clear that stop. The adapter row still reports its own fault.
+// doctor's verdict names the exclusions repair ahead of the adapter row.
 func TestDoctorExclusionsOutrankTheAdapterRowIssue862(t *testing.T) {
 	state, profiles, _, _ := gw862(t, "\nexcluded_models=model-a,model-b\n", "")
 	t.Setenv("LISTING", `{"data":[{"id":"model-a","supported_endpoints":["/v1/chat/completions"]},{"id":"model-b","supported_endpoints":["/v1/chat/completions"]}]}`)
-	old := translatorInstalled
-	translatorInstalled = func() bool { return false }
-	t.Cleanup(func() { translatorInstalled = old })
 	conf := filepath.Join(state, "gw862.conf")
 	out, rc := doctorOutput(t, &launcher{dir: state, profileDirs: profiles}, "gw862")
 	exRow := "FAIL model: " + util.ExclusionsRefusal("gw862", conf)
-	adRow := "FAIL adapter: this endpoint needs a translator; cliproxyapi is not installed; install it: " + adapter.ClipInstallStep()
+	adRow := "OK adapter: this endpoint needs a translator; built-in translator available"
 	if !strings.Contains(out, exRow+"\n") || !strings.Contains(out, adRow+"\n") {
 		t.Fatalf("doctor lost a row\nwant model row: %s\nwant adapter row: %s\ngot:\n%s", exRow, adRow, out)
 	}

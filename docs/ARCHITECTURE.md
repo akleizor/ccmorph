@@ -7,14 +7,12 @@ Evidence tags used below: **[wire]** observed in a captured request or response,
 **[src]** read from vendor source, **[test]** pinned by this repo's suite.
 Anything unmarked is a design statement, not a probe.
 
-Most `[src]` citations are against **cliproxyapi 7.2.110** (upgraded from 7.2.70 on
-2026-08-02). The installed version is now **8.0.45**; the translator-config workarounds
-were re-verified on it (table in section 4), the rest were not.
-7.2.113 differs inside the same effort pipeline — `internal/thinking/validate.go`
-adds clamping of the generated fallback level and `apply.go` adds cross-format
-`xhigh`/`max` remapping — so an upgrade can change effort behaviour even though
-the `reasoningEffort` block itself is byte-identical. Re-verify after upgrading;
-do not carry these citations forward unchecked.
+Most `[src]` citations for provider OAuth bridges (`util/bridge.go`) and
+historical effort notes are against **cliproxyapi 7.2.110** (upgraded from
+7.2.70 on 2026-08-02) and **8.0.45**. Non-Anthropic `apikey` gateways no longer
+use `cliproxyapi`; they run the built-in `ccmorph-core translator`
+(`translator/`). Re-verify provider-bridge citations after upgrading
+`cliproxyapi`; do not carry them forward unchecked.
 
 The repo suite: `tests/ccmorph_test.zsh` (112 zsh tests),
 `tests/install_test.zsh` (installer against a throwaway `$HOME`),
@@ -103,7 +101,7 @@ how a backend sends a request.
    does not disable an explicit profile map: preparation and the shim still
    resolve the wire ID as described under **Explicit profile model map** below.
 3. **Backend drivers.** A route uses direct Anthropic HTTP, an HTTP dialect
-   translator in `adapter/`, or a managed local bridge. `util.BridgeDriver`
+   translator in `translator/` supervised by `adapter/`, or a managed local bridge. `util.BridgeDriver`
    uses `cliproxyapi` as the fallback. All other daemons use the
    [external bridge contract](BRIDGE_CONTRACT.md). The bundled
    `share/drivers/agy.json` selects the standalone `ccmorph-driver-agy`;
@@ -130,7 +128,7 @@ add-on) run it the same way, under that name. No zsh library ships: the tests so
 The repository and the installed copy under `~/.config/ccmorph` share one layout:
 `bin/ccmorph` (the command, a link to the core), `libexec/`
 (Go binaries `ccmorph-core` and `ccmorph-driver-agy`, built by `make shim` from `cmd/`);
-`ccmorph-core <cli|launch|adapter|shim|settings-compose|model-window|context-probe|quota|usage-export|util>`
+`ccmorph-core <cli|launch|adapter|translator|shim|settings-compose|model-window|context-probe|quota|usage-export|util>`
 is the one binary every launch, install and zsh caller runs;
 `model-window` and `context-probe` are one Go package, `ctxwindow/`;
 `ccmorph-core shim` is the standalone stock shim, for a script that runs it directly.
@@ -160,13 +158,13 @@ these tiers. A package imports its own tier and the tiers below it; test files a
 | domain | `profile`, `ctxwindow`, `settingscompose` | leaf |
 | util | `util` | leaf, domain |
 | engine | `shim`, `quota`, `agentproxy`, `router` | leaf, domain, util |
-| gateway | `quirks`, `adapter` | the tiers above; `adapter` also `quirks` |
+| gateway | `quirks`, `translator`, `adapter` | the tiers above; `adapter` also imports `quirks` and `translator` |
 | cli | `cli` | leaf, domain, util, engine, adapter |
 | cmd | `cmd/ccmorph-core` | leaf, domain, util, engine, gateway, cli |
 | external adapter | `agyadapter` | leaf, domain, util |
 | external command | `cmd/ccmorph-driver-agy` | util, agyadapter |
 
-The core stays generic: nothing below the gateway tier imports `quirks` or `adapter`, and `shim` takes the quirks as hooks
+The core stays generic: nothing below the gateway tier imports `quirks`, `translator` or `adapter`, and `shim` takes the quirks as hooks
 that `cmd` hands it. A new package joins a tier in `.go-arch-lint.yml` in the commit that adds it.
 
 ## 1. Profile model
@@ -606,7 +604,7 @@ dial is a separate product: it starts a local CONNECT proxy, and the caller runs
 
 ccmorph's whole duty is to pass that ambient value through **unchanged** —
 `HTTPS_PROXY`, `https_proxy` and `NO_PROXY` reach the Claude child, the adapter,
-`ccmorph-core adapter`'s cliproxyapi, model listing, and `ccmorph-core context-probe`
+`ccmorph-core adapter`'s built-in translator, model listing, and `ccmorph-core context-probe`
 exactly as exported; a `settings.json` spelling of any proxy URL or `NO_PROXY`/`no_proxy`
 var is stripped on projection so it never overrides what the launch exported. `HTTPS_PROXY` is deliberately absent from
 `ProfileEnv`, so [the launch sweep](#the-env-lists-and-the-sweep)
@@ -658,8 +656,8 @@ Lifecycle, per adapter (shared by every session of one profile and model):
    the selected model, using the serving client's URL convention. Headless launches
    without usable metadata/cache ask for an explicit model instead of probing the
    whole catalogue. Cache proven results.
-4. Render a `0600` cliproxyapi config under `<profile>/adapter/`.
-5. Supervise cliproxyapi on an ephemeral loopback port; print `PORT=<n>`.
+4. Render a `0600` JSON translator config (`config.json`) inside a private temporary directory.
+5. Supervise `ccmorph-core translator -config config.json` on an ephemeral loopback port; print `PORT=<n>` for the shim in front of it.
 6. Rewrite `ANTHROPIC_BASE_URL` to that port, then launch Claude Code.
 
 Steps 4 and 5 run once per key — profile, bare model id, the conf's content (a
@@ -711,12 +709,13 @@ service is the caller's job, not ccmorph's.
 
 ### Why a credentialled endpoint gets its own instance
 
-cliproxyapi's inbound `api-keys` is instance-wide, so an instance shared across
-credential domains lets one profile spend another's credential. A profile holding a
-credential therefore gets its own instance, with its own key as the inbound key —
-nothing new is minted and no second credential exists on disk beyond the rendered
-config. This is the mechanism behind the boundary rule above; it is not an argument
-for one process per profile.
+The built-in translator's inbound `api_key` is instance-wide (just as
+`cliproxyapi`'s inbound `api-keys` is for provider bridges), so an instance
+shared across credential domains lets one profile spend another's credential. A
+profile holding a credential therefore gets its own instance, with its own key
+as the inbound key — nothing new is minted and no second credential exists on
+disk beyond the rendered config. This is the mechanism behind the boundary rule
+above; it is not an argument for one process per profile.
 
 ### Supervision details that were each a bug once
 
@@ -809,8 +808,8 @@ and a missing or non-executable file fails the launch.
 
 The adapter passes `--retry-transport` to the shim it starts in `front_directly` and never
 to the translator path's shim: with no translator underneath, nobody else retries, while
-behind cliproxyapi a shim retry would multiply its own `request-retry` (which on 8.0.45
-also retries 403 and 429). On a 429, 5xx or
+behind the built-in translator its `request_retry` (default `3`) retries 408, 429, 5xx
+and pre-stream transport failures. On a 429, 5xx or
 refused connection — and only before the client has any byte — the shim resends the same
 body to the same target twice, waiting a random interval each time (full jitter, up to
 0.5 s then 1 s; `CCMORPH_RETRY_BASE` sets the base and the tests set it to a
@@ -1019,7 +1018,7 @@ whose id never reaches the client cannot be attributed: the shim's own
 unexpected-EOF retry consumes an upstream 500 whose body carries no id, so that
 call produces no row at all. Capture is off unless the adapter passed the route
 spec, so a hand-launched shim writes nothing. Every session that runs through
-`ccmorph-core adapter` carries the shim — it is the stable request shim, served inside the adapter's own process (one helper per gateway session; only a translator route adds the `cliproxyapi` child, a profile's `CCMORPH_SHIM_HOOKS` build is still spawned as its own executable, and one tether per adapter watches every child it spawns), interposed
+`ccmorph-core adapter` carries the shim — it is the stable request shim, served inside the adapter's own process (one helper per gateway session; only a translator route adds the `ccmorph-core translator` child, a profile's `CCMORPH_SHIM_HOOKS` build is still spawned as its own executable, and one tether per adapter watches every child it spawns), interposed
 with `--preserve-tool-ids` where the upstream does not recycle ids. A profile
 with a `sub`, `token` or `provider` type writes them through its own usage hook
 instead (below); `usage_route=direct` and an `apikey` profile on Anthropic's own
@@ -1200,88 +1199,68 @@ thinking per model for ids in its own catalogue; forcing it made
 `claude-opus-4-5`, `claude-sonnet-4-5` and `claude-haiku-4-5` report "adaptive
 thinking is not supported" and look unusable when all three work **[wire]**.
 
-Rejecting a parameter is not grounds for dropping a model. Two config mechanisms
-absorb the difference instead:
+Rejecting a parameter is not grounds for dropping a model. The built-in
+translator (`ccmorph-core translator -config config.json`, `translator/`) reads
+snake_case JSON (`host`, `port`, `api_key`, `upstream`, `openai_base`, optional
+`proxy_url`, `user_agent`, `request_retry`, and `models` entries with `name`,
+`dialect`, optional `max_tokens` and `nothink`):
 
-- `payload.filter` strips `reasoning_effort` for `chat-noreason` models.
-- `payload.override` clamps `max_tokens` to each model's own stated cap, read
-  from that model's error text rather than assumed.
+- `dialect: "chat-noreason"` omits `reasoning_effort` on outbound Chat requests.
+- `max_tokens` clamps each model's cap to its own stated limit, read from that
+  model's error text rather than assumed.
+- `nothink: true` sets `thinking: {"type": "disabled"}` on Anthropic-dialect
+  routes only.
+- Mid-conversation `role: "system"` messages are folded to `role: "user"`.
+- No YAML, no `cloak` option, and no `payload.filter`/`payload.override` rules
+  are rendered for `apikey` routes.
 
-`disable-image-generation: "chat"` is required. Without it the Responses provider
-injects an image_generation tool and the upstream rejects the call with
-`imagegen deployment must be provided through header
-x-ms-oai-image-generation-deployment` **[wire]**.
+### Translator config and provider-bridge settings
 
-### Translator config workarounds
+The built-in translator replaces `cliproxyapi` for `apikey` gateways:
 
-Each workaround `adapter/render.go` writes was re-checked against 8.0.45 source and
-a black-box run (real binary, loopback fake upstream) **[src][wire]**. The
-Antigravity rewrite is the one row `util/bridge.go` writes, and it carries its own
-floor:
-
-| Setting | source | Verdict |
+| Setting | Owner | Behaviour |
 |---|---|---|
-| `request-retry: 3` | `sdk/cliproxy/auth/conductor_selection.go` `isCredentialRetryRoundStatus`: 403, 408, 429, 500, 502, 503, 504 plus transport EOF | keep. **429 and 403 are now retried too**, immediately and without backoff; one 502, 429 or EOF then 200 reached the upstream twice, `request-retry: 0` did not retry |
-| `disable-image-generation: "chat"` | `internal/config/disable_image_generation_mode.go` | keep. Without it a Responses call carries `tools:[{"type":"image_generation"}]` upstream |
-| `disable-cooling: true` | `internal/watcher/synthesizer/config.go` (`disable_cooling` metadata) | keep. Without it the call after one 500 returns 503 `auth_unavailable` with no upstream hit |
-| `rebuild-mid-system-message: true` | `internal/runtime/executor/claude_signing.go` `rebuildMidSystemMessageEnabled` | keep. Off: a `role:"system"` message reaches the upstream; on: it is folded into `system` |
-| `cloak: mode never` | `internal/runtime/executor/claude_executor_cloaking.go` `resolveClaudeWirePolicy` (`Uncloak`); 7.2.110 `helps/cloak_utils.go:41` `ShouldCloak` | **version-gated**. On 7.2.110 no block means `auto`, which cloaks any client whose User-Agent is not `claude-cli` (frozen cc_version billing header), so `never` is written for translators < 8.0.34. Since 8.0.34 `never` strips Claude Code's billing header, identity system block, `metadata.user_id` and `diagnostics` and rewrites the User-Agent, while no block forwards the caller verbatim, so it is omitted. The version comes from `cliproxyapi -h` (banner, exit 0); an unparseable version counts as new |
-| `antigravity: sensitive-patterns-replace` | upstream 905e70c48 (2026-11-14), first released in 8.0.70 | **version-gated, floor 8.0.70**. Rewrites the Claude Code system-prompt lines Antigravity answers with 429 RESOURCE_EXHAUSTED (identity, security and pasted-content lines). Below the floor the section does not exist: the bridge's plain `yaml.Unmarshal` (no `KnownFields`) drops it without a word, so the bridge starts, lists models, and every turn answers 429. The bridge reads the same binary's `-h` banner once before rendering; below the floor it writes no section and prints the repair (`upgrade cliproxyapi`). At or above the floor, and on an unparseable banner, the section is written. |
-| `thinking.block_binding` filter | `claude_executor_request.go` `applyClaudePreservedThinkingBinding` runs before `ApplyPayloadConfigWithTrackedPaths` (`claude_executor_execute.go:246-249`) | keep. Sonnet 5.5 with a signed thinking replay: field and `thinking-binding-controls-2026-08-01` beta header present without the filter, absent with it |
-| never put `system` in `payload.override` | payload override | keep. `override: system` replaces the whole field |
-| `display-name` on `oauth-model-alias` | `internal/config/config_types.go` `OAuthModelAlias.DisplayName` | keep. Not written by the adapter; only the root-owned `:<translator-port>` config uses it |
+| `request_retry: 3` | `translator/server.go` | retries 408, 429, 5xx and pre-stream transport EOF/errors |
+| `proxy_url` | `translator/server.go` | explicit upstream proxy (`CCMORPH_UPSTREAM_PROXY`), skipped for loopback upstreams |
+| `user_agent` | `adapter/render.go` | set for Anthropic passthrough entries from the shim's `translator-user-agent` subcommand |
+| `max_tokens` / `nothink` | `translator/request.go` | per-model cap clamp and Anthropic-only thinking disable |
+| `antigravity: sensitive-patterns-replace` | `util/bridge.go` (provider OAuth `cliproxyapi` only) | **version-gated, floor 8.0.70**. Rewrites the Claude Code system-prompt lines Antigravity answers with 429 RESOURCE_EXHAUSTED (identity, security and pasted-content lines). Below the floor the section is omitted and the bridge prints `upgrade cliproxyapi`. |
+| `display-name` on `oauth-model-alias` | provider OAuth `cliproxyapi` only | not written by the adapter |
 
 ### Gemini thought signatures on the chat path (#646)
 
 Gemini 3 and later reject a tool turn unless each `functionCall` comes back with
 the `thought_signature` the model issued for it (Vertex answers `400 ... missing a
 thought_signature in functionCall parts`). Behind a chat-completions gateway the
-signature arrives in `choices[].delta.reasoning_details[]`. Each hop, checked
-for `gemini-4-carbon` (wire capture 2026-11-18, tests 2026-11-20):
+signature arrives in `choices[].delta.reasoning_details[]` or
+`tool_calls[].extra_content.google.thought_signature`.
 
-| Hop | Verdict |
-|---|---|
-| Gateway | carries it, as `{"type":"tool","text":"Bash","signature":"..."}` entries **[wire]** |
-| cliproxyapi up to 8.0.76 (upstream) | **drops it**: the next request's assistant message has `tool_calls` but no `reasoning_details`. It also merges parallel tool calls that share `index: 0` into one call with two JSON objects as arguments **[wire]** |
-| akleizor/CLIProxyAPI from `v8.0.76-akleizor.4` (the carrier landed in `.1`, the final-text fixes around it in `.2` to `.4`) | keeps it: the reply ends with a thinking block whose signature is `cliproxy-reasoning-details:` plus the base64 of the gateway's array, and the next request turns that block back into `reasoning_details`; a new `id` at a used index starts a new tool call. Its tests `TestReasoningDetails_StreamReplayIssue646` and `TestStreaming_ReusedToolIndexIssue646` (package `internal/translator/openai/claude`) fail on `9adde20a47^` and pass on the tag **[test]** |
-| Claude Code, unrecognized model | replays the signed block on the next request **[test]** |
-| ccmorph shim | passes it through: `malformedThinking` (`shim/transform.go`) keeps the block (text `.`, signed); `resendWithoutThinking` (`quirks/quirks.go`) runs only after a 400, and on a model the translator serves on its chat path it drops every other thinking block but keeps the carrier **[test]** |
-
-Install the fork with `brew install akleizor/tap/cliproxyapi` (macOS arm64 only);
-`findTranslator` finds it unchanged. `make shim && python3 tests/native_gemini_signature_smoke.py`
-runs one Bash turn through the real Claude Code, `ccmorph-core adapter`, the
-translator on PATH and a loopback fake of the gateway that answers Vertex's 400
-when the signature is missing. It prints `ASSERTION PASS` on the fork;
-`--translator <path>` with an upstream build fails the turn and prints one line
-that names `thought_signature` and the upgrade, never the raw Vertex paragraph.
+The built-in translator emits thinking blocks only for real reasoning text. Tool-call metadata
+(`extra_content`, `reasoning_details`, and Responses `reasoning` items) is
+retained in a bounded in-process sidecar (`sidecar`, capped at 4096 entries)
+keyed by `(model, tool_id)` inside `translator/request.go` and reattached on
+subsequent turns. On outbound Chat requests to Gemini models (`isGeminiModel`),
+`normalizeSignatures` fills any missing `extra_content.google.thought_signature`
+with `"skip_thought_signature_validator"` when no `reasoning_details` tool
+signature is present.
 
 Only Gemini's own refusal is rewritten to one line, by `thoughtSignatureRefusal`
 (`shim/transform.go`): a 400 whose error message, read from the JSON rather than
 the whole body, starts with `Function call is missing a thought_signature in
 functionCall parts` (Vertex relays it behind `Google Vertex bad request: `). A
 400 that only names the field, a 400 that merely quotes the sentence, and every
-other status pass through unchanged.
-Behind the translator the line names the cliproxyapi build that sends the
-signature back and the command that installs it; on a direct route it names the
-gateway, because there the shim relays the history unchanged.
+other status pass through unchanged. Both behind the translator and on a direct
+route, the line names the dropped signature and suggests `/clear` to start a
+fresh turn.
 
-The 400 resend keeps the carrier where the route needs it. The adapter writes the
-ids of its chat-path rows (`chat` and `chat-noreason`) to a file beside the
-translator config and names it in `CCMORPH_TRANSLATOR_CHAT_MODELS_FILE`; the shim
-rereads that file on each resend, so a model selected mid-session is already on
-the side of the adapter that wrote it. For a request to a listed model the resend
-drops every other thinking block but keeps the carrier, and sends nothing when
-the carrier is all it could drop. Everywhere else (a direct route, and the
-translator's Anthropic passthrough) the carrier goes with the rest, because a
-native Anthropic route rejects that signature: that is what lets a conversation
-continue there after a hop or a `/model` switch. When the resend is refused with
-a non-retryable 4xx too, the client gets the upstream's first 400, never the
-refusal the repair provoked; a retryable 429 is passed through, so the breaker
-counts it. A mid-session prepare that fails, a failed write of the list itself
-included, puts the previous config and list back before it exits, so the running
-translator keeps its route **[test]**. Known limit: `ccmorph add` and doctor still
-name `brew install cliproxyapi`, the upstream build without the fix, because the
-fork's package exists only for macOS arm64.
+`resendWithoutThinking` (`quirks/quirks.go`) drops every `thinking` and
+`redacted_thinking` block on its single 400 resend (no carrier exception is
+needed because metadata never crosses the Messages boundary). When the resend is
+refused with a non-retryable 4xx too, the client gets the upstream's first 400,
+never the refusal the repair provoked; a retryable 429 is passed through, so the
+breaker counts it. A mid-session prepare that fails puts the previous config and
+active rows sidecar back before it exits, so the running translator keeps its
+route **[test]**.
 
 ## 5. Context window
 
@@ -2090,27 +2069,21 @@ Claude Code sends the level as **`output_config.effort`** alongside
 **[wire]**. Every adapter launch sets `CLAUDE_CODE_ALWAYS_ENABLE_EFFORT=1` to
 expose the `/effort` selector; a profile's own `env.` value overrides it.
 
-**Both fields are required.** The translator reads `output_config.effort` only
-inside `case "adaptive","auto"` of `thinking.type` **[src]**. Sent alone it is
-never looked at and effort defaults to `medium`; adaptive thinking with no effort
-is hardcoded to `xhigh`. Vary one field while omitting the other and the
-probe is of a constant.
+The built-in translator reads `output_config.effort` independently of `thinking`.
+`max` maps to `xhigh`. With no explicit effort, adaptive thinking requests `high`
+and enabled thinking uses the token budget. Disabled thinking omits the effort
+field on OpenAI dialects (reasoning models reject `effort: "none"` with a 400).
 
-| Dialect | Effort | How |
-|---|---|---|
-| `responses` | yes | → `reasoning.effort`, seen leaving for the gateway as `{"effort":"low"}` / `{"effort":"max"}` **[wire]** |
-| `anthropic` | yes | passes through untouched |
-| `chat` | sent | → `reasoning_effort` **[src]**; this gateway's two chat models are qwen3.5 and ignore it **[wire]** |
-| `chat-noreason` | **no** | `payload.filter` strips the parameter by design |
-
-One exception on every dialect: when `tool_choice.type` is `any` or `tool`, the
-executor deletes `thinking` and `output_config.effort`, because the Anthropic API
-forbids thinking with a forced tool call **[src]**. Correct behaviour, but your
-effort selection is dropped on those turns.
+| Dialect | Effort field |
+|---|---|
+| `responses` | `reasoning.effort` with `summary: "auto"` |
+| `anthropic` | unchanged, except for the probed `nothink` override |
+| `chat` | `reasoning_effort` |
+| `chat-noreason` | omitted |
 
 ### Effort by model id — the form that survives a model switch
 
-cliproxyapi reads a **parenthesised** suffix on the model id and turns it into
+On provider bridges only, cliproxyapi reads a **parenthesised** suffix on the model id and turns it into
 `reasoning.effort`. Verified end to end with no `thinking` and no `output_config`
 in the request, so the id alone produced the effort **[wire]**:
 
@@ -2380,10 +2353,10 @@ server-side consultation. Restoring advisor requires upstream support for its
 schema, beta, result blocks and accounting, followed by a new route test.
 
 Claude Code can add `thinking.<adaptive|enabled>.block_binding.prefix_mismatch_behavior` to a
-request, and cliproxyapi (8.0.35+) sets it on Claude 5.5 requests whose history replays signed
-thinking. The gateway rejects the field with a 400 (`Extra inputs are not permitted`) and masks the
-path (`thinking.` becomes `***.`), so Claude Code's fallback never matches. The adapter's translator
-config therefore filters `thinking.block_binding` for the Claude passthrough, last in the chain.
+request. (Historically, `cliproxyapi` 8.0.35+ also injected it on Claude 5.5 signed-thinking
+replays, which Bedrock-backed gateways rejected with a 400 and masked as `***.` — the old YAML
+translator config filtered `thinking.block_binding` to work around it.) On the built-in
+translator's Anthropic passthrough, requests are forwarded without injecting `block_binding`.
 
 **Nested launches.** A Remote Control bridge session exports its edge's loopback
 `HTTPS_PROXY`, which carries every api.anthropic.com request to the session's route.

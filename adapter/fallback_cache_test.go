@@ -186,7 +186,7 @@ func TestStaleFallbackSurvivesOtherModelClassifyAndOfflineOutage(t *testing.T) {
 }
 
 func TestMergeActiveRowsPreservesProvisionalModelAcrossEnsureConfig(t *testing.T) {
-	conf := filepath.Join(t.TempDir(), "config.yaml")
+	conf := filepath.Join(t.TempDir(), "config.json")
 	initial := []Row{{Model: "m1-prov", Dialect: "chat", Status: 0, origin: provisionalProbe}}
 	if err := writeActiveRows(conf, initial); err != nil {
 		t.Fatal(err)

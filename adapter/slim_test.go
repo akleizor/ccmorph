@@ -1,15 +1,35 @@
 package adapter
 
 import (
+	"encoding/json"
 	"net"
 	"net/http"
 	"os"
 	"path/filepath"
-	"regexp"
 	"strconv"
 	"strings"
 	"testing"
+
+	"github.com/akleizor/ccmorph/translator"
 )
+
+func decodeRenderedConfig(t *testing.T, text string) translator.Config {
+	t.Helper()
+	var cfg translator.Config
+	if err := json.Unmarshal([]byte(text), &cfg); err != nil {
+		t.Fatalf("rendered config is not valid JSON: %v\n%s", err, text)
+	}
+	return cfg
+}
+
+func routeByName(cfg translator.Config, name string) (translator.ModelRoute, bool) {
+	for _, m := range cfg.Models {
+		if m.Name == name {
+			return m, true
+		}
+	}
+	return translator.ModelRoute{}, false
+}
 
 // Moved from tests/adapter_test.py: the rendering and input-validation rules
 // below were asserted there through a subprocess and a stub gateway.
@@ -17,78 +37,84 @@ import (
 func TestRenderPlacesEachModelInItsDialectBlock(t *testing.T) { // test_config_places_each_model_in_its_dialect_block
 	cap8192 := 8192
 	capped := Row{Model: "m-capped", Dialect: "chat", Status: 200, Cap: &cap8192}
-	cfg := render([]Row{
+	raw := render([]Row{
 		{Model: "m-anthropic", Dialect: "anthropic", Status: 200},
 		{Model: "m-responses", Dialect: "responses", Status: 200},
 		{Model: "m-noreason", Dialect: "chat-noreason", Status: 200},
 		{Model: "m-dead", Dialect: "unusable", Status: 400},
 		capped,
-	}, "stub-key", 1234, "https://gw", "/unused", "", "", nil, false)
-	for _, want := range []string{"claude-api-key:", "codex-api-key:", "openai-compatibility:", `"reasoning_effort"`, `"max_tokens": 8192`, "request-retry: 3"} {
-		if !strings.Contains(cfg, want) {
-			t.Errorf("config lacks %q", want)
+	}, "stub-key", 1234, "https://gw", "", "", nil)
+	cfg := decodeRenderedConfig(t, raw)
+	if cfg.Host != "127.0.0.1" || cfg.Port != 1234 || cfg.APIKey != "stub-key" {
+		t.Fatalf("unexpected server fields: %+v", cfg)
+	}
+	if cfg.Upstream != "https://gw" || cfg.OpenAIBase != "https://gw/v1" || cfg.RequestRetry != 3 {
+		t.Fatalf("unexpected upstream fields: %+v", cfg)
+	}
+	for _, want := range []struct {
+		name      string
+		dialect   string
+		maxTokens int
+	}{
+		{"m-anthropic", "anthropic", 0},
+		{"m-responses", "responses", 0},
+		{"m-noreason", "chat-noreason", 0},
+		{"m-capped", "chat", 8192},
+	} {
+		r, ok := routeByName(cfg, want.name)
+		if !ok {
+			t.Errorf("model %q missing from config: %+v", want.name, cfg.Models)
+			continue
+		}
+		if r.Dialect != want.dialect || r.MaxTokens != want.maxTokens {
+			t.Errorf("model %q = %+v, want dialect=%q max_tokens=%d", want.name, r, want.dialect, want.maxTokens)
 		}
 	}
-	if strings.Contains(cfg, "m-dead") { // a dead model is never offered
+	if _, ok := routeByName(cfg, "m-dead"); ok {
 		t.Error("an unusable model was rendered")
 	}
-}
-
-func overrideParams(cfg, model string) string {
-	m := regexp.MustCompile(`- name: "` + regexp.QuoteMeta(model) + `"\n      params:\n((?:        .+\n)+)`).FindStringSubmatch(cfg)
-	if m == nil {
-		return ""
-	}
-	return m[1]
 }
 
 func TestRenderThinkingOverride(t *testing.T) {
 	// test_reason_by_default_model_gets_thinking_disabled (the rendering half),
 	// test_thinking_override_never_replaces_the_system_prompt,
 	// test_thinking_override_is_only_rendered_for_anthropic_dialect.
-	cfg := render([]Row{
+	raw := render([]Row{
 		{Model: "m-reasoner", Dialect: "anthropic", Status: 200, Nothink: true},
 		{Model: "m-anthropic", Dialect: "anthropic", Status: 200},
 		{Model: "m-responses", Dialect: "responses", Status: 200, Nothink: true},
 		{Model: "m-noreason", Dialect: "chat-noreason", Status: 200, Nothink: true},
-	}, "k", 1234, "https://gw", "/unused", "", "", nil, false)
-	if !strings.Contains(overrideParams(cfg, "m-reasoner"), `"thinking": {"type": "disabled"}`) {
-		t.Error("a reason-by-default model carries no thinking override")
+	}, "k", 1234, "https://gw", "", "", nil)
+	cfg := decodeRenderedConfig(t, raw)
+	if r, ok := routeByName(cfg, "m-reasoner"); !ok || !r.Nothink {
+		t.Errorf("a reason-by-default anthropic model carries no nothink flag: %+v (ok=%v)", r, ok)
 	}
 	for _, m := range []string{"m-anthropic", "m-responses", "m-noreason"} {
-		if strings.Contains(overrideParams(cfg, m), `"thinking"`) {
-			t.Errorf("%s must carry no thinking override", m)
+		if r, ok := routeByName(cfg, m); !ok || r.Nothink {
+			t.Errorf("%s must carry nothink=false: %+v (ok=%v)", m, r, ok)
 		}
 	}
-	// Params lines only: a comment may name the field to warn against it.
-	for _, line := range strings.Split(cfg, "\n") {
-		if strings.HasPrefix(line, `        "`) && strings.Contains(line, `"system"`) {
-			t.Errorf("the override must set no system field: %q", line)
-		}
-	}
-	if strings.Contains(cfg, "Think briefly") {
-		t.Error("a system prompt override leaked back in")
+	if strings.Contains(raw, `"system"`) || strings.Contains(raw, "Think briefly") {
+		t.Errorf("unexpected system prompt field in config: %s", raw)
 	}
 }
 
 func TestRenderQuotesSafeIDsAndSkipsUnsafeOnes(t *testing.T) { // test_model_ids_are_escaped_and_unsafe_ones_skipped
 	rows := []Row{row("anthropic"), {Model: "m-evil\"\nport: 1\n", Dialect: "anthropic", Status: 200},
 		{Model: "m-evil ok:", Dialect: "anthropic", Status: 200}, {Model: "m-evil.safe-1", Dialect: "anthropic", Status: 200}}
-	cfg := render(rows, "k", 1234, "https://gw", "/unused", "", "", nil, false)
-	if !strings.Contains(cfg, `"m-evil.safe-1"`) || strings.Contains(cfg, "m-evil ok:") || strings.Contains(cfg, "port: 1\n") {
-		t.Fatalf("unsafe ids reached the config:\n%s", cfg)
+	raw := render(rows, "k", 1234, "https://gw", "", "", nil)
+	cfg := decodeRenderedConfig(t, raw)
+	if cfg.Port != 1234 {
+		t.Fatalf("port = %d, want 1234", cfg.Port)
 	}
-	ports := 0
-	for _, line := range strings.Split(cfg, "\n") {
-		if strings.HasPrefix(line, "port:") {
-			ports++
-		}
-		if m := regexp.MustCompile(`^\s+(?:- )?(?:name|alias): (.+)$`).FindStringSubmatch(line); m != nil && !(strings.HasPrefix(m[1], `"`) && strings.HasSuffix(m[1], `"`)) {
-			t.Errorf("unquoted scalar: %q", line)
-		}
+	if _, ok := routeByName(cfg, "m-evil.safe-1"); !ok {
+		t.Fatalf("safe model missing from config:\n%s", raw)
 	}
-	if ports != 1 {
-		t.Errorf("%d port lines, want the one the adapter chose", ports)
+	if len(cfg.Models) != 2 {
+		t.Fatalf("unsafe ids reached the config: %+v", cfg.Models)
+	}
+	if strings.Contains(raw, "m-evil ok:") {
+		t.Fatalf("unsafe id reached the raw JSON:\n%s", raw)
 	}
 }
 

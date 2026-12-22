@@ -4,10 +4,9 @@
 // Claude Code speaks exactly one request dialect, Anthropic /v1/messages. A
 // gateway fronting several vendors often does not: models may answer only the
 // OpenAI /responses dialect, or only /v1/chat/completions, and some reject
-// parameters Claude Code always sends. cliproxyapi is the translator. It runs one
-// instance per credential domain because its config has no way to reference a credential
-// (a shared instance would let any profile spend any other profile's key), with
-// its config rendered at launch and removed on exit. Which dialect a model serves
+// parameters Claude Code always sends. The built-in translator (`ccmorph-core
+// translator`) runs one instance per credential domain, with its JSON config
+// rendered at launch and removed on exit. Which dialect a model serves
 // is probed, never written down, and the verdicts are cached per endpoint at
 // <state>/profiles/.adapter-cache/<sha256(base_url)[:16]>.json; delete that file
 // to force re-probing after a gateway changes.
@@ -75,17 +74,15 @@ func timeoutEnv(name string, def float64) time.Duration {
 
 // Seams for the unit tests.
 var (
-	profileEnvFn     = profileEnv
-	classifyFn       = classify
-	frontDirectlyFn  = frontDirectly
-	servingFn        = serving
-	answeredFn       = answered
-	freePortFn       = freePort
-	detachStdin      = true
-	profileDirs      = defaultProfileDirs()
-	translatorBinary = findTranslator
-	spawnShim        = start
-	cloakNeverFn     = func() bool { return cloakNeverFor(translatorBinary()) }
+	profileEnvFn    = profileEnv
+	classifyFn      = classify
+	frontDirectlyFn = frontDirectly
+	servingFn       = serving
+	answeredFn      = answered
+	freePortFn      = freePort
+	detachStdin     = true
+	profileDirs     = defaultProfileDirs()
+	spawnShim       = start
 )
 
 func selfPath() string {
@@ -102,27 +99,14 @@ func defaultProfileDirs() string {
 
 func executable(p string) bool { return syscall.Access(p, 1) == nil }
 
-// findTranslator discovers cliproxyapi from PATH first because a hardcoded path
-// is only correct on one machine shape: /opt/homebrew is Apple-Silicon Homebrew,
-// while Intel Macs and Linux use other locations. $HOME is honored — and with
-// HOME unset the account's own, as every path here is (#138) — so a per-user
-// install is found where the caller says.
-func findTranslator() string {
-	if p, err := exec.LookPath("cliproxyapi"); err == nil {
-		return p
+// translatorCommand returns the executable and arguments for the translator.
+// By default it invokes the built-in `translator` subcommand on selfPath().
+// CCMORPH_TRANSLATOR overrides the binary path for test stubs.
+func translatorCommand(conf string) (string, []string) {
+	if p := strings.TrimSpace(os.Getenv("CCMORPH_TRANSLATOR")); p != "" {
+		return p, []string{"-config", conf}
 	}
-	for _, c := range []string{"/opt/homebrew/opt/cliproxyapi/bin/cliproxyapi",
-		"/usr/local/opt/cliproxyapi/bin/cliproxyapi",
-		"/usr/local/bin/cliproxyapi",
-		"/usr/bin/cliproxyapi",
-		filepath.Join(paths.Home(), ".local/bin/cliproxyapi")} {
-		if executable(c) {
-			return c
-		}
-	}
-	// Nothing found: the conventional path, so the not-executable check produces
-	// one clear, actionable error.
-	return "/opt/homebrew/opt/cliproxyapi/bin/cliproxyapi"
+	return selfPath(), []string{"translator", "-config", conf}
 }
 
 // TranslatorVerdict reports whether a launch against this endpoint would start
@@ -197,10 +181,6 @@ func TranslatorVerdict(base, cacheDir, model, listing string) (needed, known boo
 	}
 	return !native, true
 }
-
-// TranslatorInstalled reports whether the translator can be found and run, by
-// the same discovery a launch uses.
-func TranslatorInstalled() bool { return executable(translatorBinary()) }
 
 // runCommand runs cmd to its end or the timeout: stdout, stderr, exit code.
 var runCommand = func(timeout time.Duration, cmd *exec.Cmd) (string, string, int) {
@@ -441,15 +421,10 @@ func modelNames(usable []Row) []string {
 // token for the endpoint key. The route's own fields stay each path's: the
 // direct route names the gateway's model list, the translator route the
 // adapter the shim calls back for a model selected mid-session.
-func shimEnv(route map[string]any, extras map[string]string, a *cliArgs, key string, routeEnv ...map[string]string) map[string]string {
+func shimEnv(route map[string]any, extras map[string]string, a *cliArgs, key string) map[string]string {
 	env := map[string]string{"CCMORPH_MODEL_ROUTE": mustJSON(route)}
 	for k, v := range extras {
 		env[k] = v
-	}
-	for _, more := range routeEnv {
-		for k, v := range more {
-			env[k] = v
-		}
 	}
 	if a.token != "" {
 		env["CCMORPH_INBOUND"] = mustJSON(map[string]any{"sha256": hashHex(a.token), "key": key})
@@ -529,7 +504,6 @@ type shimLaunch struct {
 	opts       shim.Options
 	route      map[string]any
 	extras     map[string]string
-	routeEnv   map[string]string
 	key        string
 	stdout     *os.File
 	stderr     *os.File
@@ -556,7 +530,7 @@ func launchShim(a *cliArgs, l shimLaunch) {
 		l.before()
 	}
 	a.releasePort()
-	p, err := startShim(l.bin, l.opts, shimEnv(l.route, l.extras, a, l.key, l.routeEnv), l.stdout, l.stderr)
+	p, err := startShim(l.bin, l.opts, shimEnv(l.route, l.extras, a, l.key), l.stdout, l.stderr)
 	if err != nil {
 		logf("cannot start the gateway shim: %v", err)
 		l.shutdown(1)
@@ -583,8 +557,8 @@ func frontDirectly(a *cliArgs, upstream, key, routeIdentity string, usable []Row
 			die("no free port: %v", err)
 		}
 	}
-	// No translator here, so the shim owns transport retries; behind cliproxyapi
-	// its request-retry does, and a second layer would multiply attempts.
+	// No translator here, so the shim owns transport retries; behind the
+	// translator its request_retry does, and a second layer would multiply attempts.
 	hooksBin := strings.TrimSpace(extras["CCMORPH_SHIM_HOOKS"])
 	if modelMap == nil {
 		modelMap = map[string]any{}
@@ -620,37 +594,6 @@ func frontDirectly(a *cliArgs, upstream, key, routeIdentity string, usable []Row
 		serving:    fmt.Sprintf("serving profile %s on :%d -> %s (no translator)", a.profile, port, upstream),
 	})
 	return 0 // launchShim never returns: the loop ends only through shutdown
-}
-
-// translatorChatModels is the ids of the rows the translator serves on its
-// chat-completions path ("chat" and "chat-noreason", as render lists them), in
-// row order: the routes on which the translator hands Claude Code a reasoning
-// carrier and reads it back (#646).
-func translatorChatModels(rows []Row) []string {
-	var ids []string
-	for _, r := range rows {
-		if r.Dialect == "chat" || r.Dialect == "chat-noreason" {
-			ids = append(ids, r.Model)
-		}
-	}
-	return ids
-}
-
-// chatModelsFile is the file beside the rendered translator config that names
-// the models its chat path serves, so the shim can read the list when a 400
-// needs the carrier decision (#646).
-func chatModelsFile(conf string) string { return conf + ".chat-models" }
-
-// writeChatModels records that list beside the config. It is rewritten on every
-// render and every mid-session prepare, so a model selected after the shim
-// started is seen by it.
-func writeChatModels(conf string, rows []Row) error {
-	ids := translatorChatModels(rows)
-	data := []byte(strings.Join(ids, "\n"))
-	if len(data) > 0 {
-		data = append(data, '\n')
-	}
-	return shim.AtomicWrite(chatModelsFile(conf), data, 0o600, ".chat-")
 }
 
 // activeRowsFile is the sidecar beside the rendered translator config holding
@@ -977,38 +920,28 @@ func ensureConfig(a *cliArgs, required, upstream, key, routeIdentity, cacheFile,
 	if err != nil {
 		die("%v", err)
 	}
-	prevChat, chatErr := os.ReadFile(chatModelsFile(conf))
 	prevActive, activeErr := os.ReadFile(activeRowsFile(conf))
 	rows = mergeActiveRows(rows, parseActiveRows(prevActive), required)
-	rendered := render(rows, key, a.ensurePort, upstream, filepath.Join(filepath.Dir(conf), "auth"),
-		upstreamProxy, shimBinary, environWith(extras), cloakNeverFn())
+	rendered := render(rows, key, a.ensurePort, upstream, upstreamProxy, shimBinary, environWith(extras))
 	replace := func(data []byte) error {
 		return shim.AtomicWrite(conf, data, 0o600, ".route-")
 	}
-	// Any failure or timeout from here, the chat model list's own write among
-	// them, restores the previous config and sidecars. It is armed before
-	// either write, so no exit leaves the running translator on the new config
-	// (#646). A sidecar that was absent is removed; one that could not be read
-	// is left alone.
-	restoreSidecar := func(path string, prev []byte, readErr error, temp string) {
-		switch {
-		case readErr == nil:
-			shim.AtomicWrite(path, prev, 0o600, temp)
-		case errors.Is(readErr, os.ErrNotExist):
-			os.Remove(path)
-		}
-	}
+	// Any failure or timeout from here restores the previous config and active
+	// rows sidecar so no exit leaves the running translator on the new config.
+	// A sidecar that was absent is removed; one that could not be read is left
+	// alone.
 	restore := func() {
 		replace(previous)
-		restoreSidecar(chatModelsFile(conf), prevChat, chatErr, ".chat-")
-		restoreSidecar(activeRowsFile(conf), prevActive, activeErr, ".rows-")
+		switch {
+		case activeErr == nil:
+			shim.AtomicWrite(activeRowsFile(conf), prevActive, 0o600, ".rows-")
+		case errors.Is(activeErr, os.ErrNotExist):
+			os.Remove(activeRowsFile(conf))
+		}
 	}
 	atExit(restore)
 	if err := replace([]byte(rendered)); err != nil {
 		die("%v", err)
-	}
-	if err := writeChatModels(conf, rows); err != nil {
-		die("cannot write the translator's chat model list: %v", err)
 	}
 	if err := writeActiveRows(conf, rows); err != nil {
 		die("cannot write the translator's active row list: %v", err)
@@ -1026,8 +959,6 @@ func ensureConfig(a *cliArgs, required, upstream, key, routeIdentity, cacheFile,
 			die("translator has not activated the selected model")
 		}
 		time.Sleep(200 * time.Millisecond)
-		now := time.Now()
-		os.Chtimes(conf, now, now) // Watcher startup can lag HTTP readiness.
 	}
 	exitMu.Lock()
 	cleanups = cleanups[:len(cleanups)-1] // success: keep the new config
@@ -1063,8 +994,8 @@ func serve(a *cliArgs, rows []Row, required, upstream, key, routeIdentity, upstr
 	// Every route goes through the gateway edge (shim): Anthropic model
 	// ids in and out, a moving catalogue, readable errors, stall deadlines. A
 	// gateway that already speaks Anthropic needs no translator.
-	// Native is a hard fast path: do not require cliproxyapi, create temp state,
-	// or probe workaround behavior when every usable row is plain Anthropic.
+	// Native is a hard fast path: do not start the translator or create temp state
+	// when every usable row is plain Anthropic.
 	if a.auto && native && !a.printConfig {
 		return frontDirectlyFn(a, upstream, key, routeIdentity, usable, extras, randomDeviceID, modelMap)
 	}
@@ -1084,12 +1015,7 @@ func serve(a *cliArgs, rows []Row, required, upstream, key, routeIdentity, upstr
 	if err != nil {
 		die("no free port: %v", err)
 	}
-	conf := filepath.Join(state, "config.yaml")
-	authdir := filepath.Join(state, "auth")
-	if err := os.Mkdir(authdir, 0o700); err != nil {
-		die("%v", err)
-	}
-	os.Remove(conf)
+	conf := filepath.Join(state, "config.json")
 
 	syscall.Umask(0o077)
 	renderBase, renderProxy := upstream, upstreamProxy
@@ -1102,58 +1028,25 @@ func serve(a *cliArgs, rows []Row, required, upstream, key, routeIdentity, upstr
 		}
 		renderProxy = ""
 	}
-	text := render(rows, key, port, renderBase, authdir, renderProxy, shimBinary, environWith(extras), cloakNeverFn())
+	cfg := renderConfig(rows, key, port, renderBase, renderProxy, shimBinary, environWith(extras))
+	if a.printConfig {
+		fmt.Print(marshalConfig(redactConfig(cfg)))
+		return 0
+	}
+	text := marshalConfig(cfg)
 	if err := os.WriteFile(conf, []byte(text), 0o600); err != nil {
 		die("%v", err)
 	}
 	os.Chmod(conf, 0o600)
-	if err := writeChatModels(conf, rows); err != nil {
+	if err := writeActiveRows(conf, rows); err != nil {
 		os.Remove(conf)
-		die("cannot write the translator's chat model list: %v", err)
-	}
-	if !a.printConfig {
-		if err := writeActiveRows(conf, rows); err != nil {
-			os.Remove(conf)
-			os.Remove(chatModelsFile(conf))
-			die("cannot write the translator's active row list: %v", err)
-		}
+		die("cannot write the translator's active row list: %v", err)
 	}
 
-	if a.printConfig {
-		// The proxy goes first: its raw spelling can hold a character the key
-		// replace would rewrite (a key of "k" inside "token=qq"), and a spelling
-		// already cut in two no longer matches, leaving the proxy's own secret in
-		// the text. Redact the whole URL while it is still whole.
-		if upstreamProxy != "" {
-			// The translator is rendered the resolver's spelling, not the raw
-			// knob (a pasted password arrives re-encoded), so the whole URL the
-			// file holds is replaced while it is still whole.
-			spelled := upstreamProxy
-			if u := netroute.Parse(upstreamProxy); u != nil {
-				spelled = u.String()
-			}
-			text = strings.ReplaceAll(text, q(spelled), q(profile.RedactURL(spelled)))
-		}
-		// Redact both spellings: the key is on disk as a YAML scalar, so one with a
-		// quote or backslash is in its escaped form and a raw replace alone would
-		// walk straight past it.
-		quoted := q(key)
-		for _, spelling := range []string{quoted[1 : len(quoted)-1], key} {
-			text = strings.ReplaceAll(text, spelling, "<redacted>")
-		}
-		os.Remove(conf)
-		fmt.Println(text)
-		return 0
-	}
-
-	translator := translatorBinary()
+	translator, translatorArgs := translatorCommand(conf)
 	if !executable(translator) {
 		os.Remove(conf)
-		// Name the command, not just the concept: this fires on a first run against
-		// a copied profile, where the reader has never heard of the translator.
-		// The step is the machine's own (#369): brew's command, or the project
-		// page where there is no brew.
-		die("translator not found or not executable: %s\nThis endpoint needs cliproxyapi for automatic protocol compatibility.\n  %s\nPut cliproxyapi on PATH and try again.", translator, ClipInstallStep())
+		die("translator not found or not executable: %s", translator)
 	}
 
 	logPath := filepath.Join(state, "translator.log")
@@ -1165,7 +1058,7 @@ func serve(a *cliArgs, rows []Row, required, upstream, key, routeIdentity, upstr
 	// stdin is /dev/null deliberately: the translator is an HTTP server that never
 	// reads stdin, and it must not inherit (and thus hold open) the controlling
 	// terminal, which would steal keystrokes from Claude Code's TUI.
-	cmd := exec.Command(translator, "-config", conf)
+	cmd := exec.Command(translator, translatorArgs...)
 	if a.budget != nil {
 		cmd.Env = util.WithoutTicketBudget(os.Environ())
 	}
@@ -1238,13 +1131,7 @@ func serve(a *cliArgs, rows []Row, required, upstream, key, routeIdentity, upstr
 			"profile": a.profile, "config": conf, "port": port, "identity": routeIdentity, "upstream": upstream,
 			"models": modelNames(usable), "model_map": modelMap, "timeout": int(selectTimeout.Seconds()),
 			"key_sha256": hashHex(key)},
-		extras: extras,
-		// The 400 resend keeps the translator's reasoning carrier on the models
-		// its chat path serves: their next request needs it back (#646). The
-		// list is a file the adapter rewrites whenever it prepares a model, so
-		// one selected mid-session is seen by this shim too. A direct route
-		// never sets it.
-		routeEnv:   map[string]string{"CCMORPH_TRANSLATOR_CHAT_MODELS_FILE": chatModelsFile(conf)},
+		extras:     extras,
 		key:        key,
 		stdout:     logfile,
 		stderr:     logfile,

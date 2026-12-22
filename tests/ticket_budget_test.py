@@ -277,9 +277,6 @@ def test_ticket_budget_launch_refuses_unguarded_path(tmp_path, gateway, route, r
 
 @pytest.mark.parametrize("dialect", ["chat/completions", "responses", "messages"])
 def test_ticket_budget_real_translator(tmp_path, gateway, dialect):
-    translator = os.environ.get("CCMORPH_TEST_TICKET_TRANSLATOR")
-    if not translator:
-        pytest.skip("set CCMORPH_TEST_TICKET_TRANSLATOR to the real translator binary for replay")
     server, hits = gateway
     server.models = [{"id": "m-wire", "supported_endpoints": ["/v1/" + dialect]}]
     if dialect == "messages":
@@ -289,10 +286,9 @@ def test_ticket_budget_real_translator(tmp_path, gateway, dialect):
     box = setup_box(tmp_path, server, "live")
     if dialect == "messages":
         box.conf("gw", f"type=apikey\napi_key={KEY}\nbase_url=http://127.0.0.1:{server.server_port}/prefix\n")
-    (box.home / "bin/cliproxyapi").symlink_to(translator)
     exact = run(box, 317000)
     assert [s for s, _ in exact["results"]] == [400, 200, 402], exact
-    assert len(hits) == 1 and hits[0][0] == "/prefix/v1/" + dialect + ("?beta=true" if dialect == "messages" else "")
+    assert len(hits) == 1 and hits[0][0] == "/prefix/v1/" + dialect
     assert hits[0][2]["model"] == "m-wire"
     observed_key = hits[0][1].get("x-api-key") or hits[0][1].get("authorization", "").removeprefix("Bearer ")
     assert observed_key == KEY
@@ -306,19 +302,20 @@ def test_ticket_budget_real_translator(tmp_path, gateway, dialect):
     assert len(hits) == 2
 
 
-TRANSLATOR_STUB = r'''import json, os, re, urllib.error, urllib.request
+TRANSLATOR_STUB = r'''import json, os, sys, urllib.error, urllib.request
 from http.server import BaseHTTPRequestHandler, HTTPServer
-if "-h" in __import__("sys").argv:
-    print("CLIProxyAPI Version: 8.0.76")
-    raise SystemExit()
-assert not any(k in os.environ for k in ("CCMORPH_REMAINING_BUDGET_MICRO_USD", "CCMORPH_MAX_ATTEMPT_MICRO_USD"))
 from pathlib import Path
-config = Path(__import__("sys").argv[-1])
+assert not any(k in os.environ for k in ("CCMORPH_REMAINING_BUDGET_MICRO_USD", "CCMORPH_MAX_ATTEMPT_MICRO_USD"))
+assert sys.argv[1] == "-config", sys.argv
+config = Path(sys.argv[2])
 original = config.read_text()
-assert "request-retry: 3" in original
+cfg = json.loads(original)
+assert cfg["request_retry"] == 3, cfg
 assert "317000" not in original
-base = re.search(r'base-url: "([^"]+)"', original)[1]
-port = int(re.search(r'^port: (\d+)', original, re.M)[1])
+assert isinstance(cfg["port"], int) and cfg["api_key"]
+assert cfg["models"] and all("name" in m and "dialect" in m for m in cfg["models"]), cfg["models"]
+base = cfg["openai_base"]
+port = cfg["port"]
 class Handler(BaseHTTPRequestHandler):
     def result(self, code, data):
         self.send_response(code)
@@ -331,6 +328,7 @@ class Handler(BaseHTTPRequestHandler):
         assert config.read_text() == original
         data = self.rfile.read(int(self.headers["Content-Length"]))
         key = self.headers["x-api-key"]
+        assert key == cfg["api_key"]
         auth = {"authorization": "Bearer " + key, "content-type": "application/json",
                 "x-ccmorph-test-private": "not-for-provider"}
         op = urllib.request.build_opener(urllib.request.ProxyHandler({}))
@@ -357,9 +355,10 @@ def test_ticket_budget_translator_retry_and_live_preparation(tmp_path, gateway):
     box = setup_box(tmp_path, server, "live")
     # The advertised model is deliberately cold at startup, then a model the
     # shim did not prepare is requested while the translator is already live.
-    stub = box.home / "bin/cliproxyapi"
+    stub = box.home / "bin/translator-stub"
     stub.write_text(f"#!{sys.executable}\n" + TRANSLATOR_STUB)
     stub.chmod(0o755)
+    box.env["CCMORPH_TRANSLATOR"] = str(stub)
     result = run(box, 317000)
     assert [s for s, _ in result["results"]] == [400, 200, 402], result
     assert "not prepared" in result["results"][0][1]

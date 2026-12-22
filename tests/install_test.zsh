@@ -1819,19 +1819,19 @@ env -i HOME="$d/home" ZDOTDIR="$d/home" PATH="$d/bin:/usr/bin:/bin" \
   sh "$REPO/install.sh" >"$d/out" 2>&1 </dev/null
 rc=$?
 [[ $rc -eq 0 ]] && ok "missing optional deps do not fail the install" || { fail "optional dep aborted install rc=$rc"; cat "$d/out" }
-grep -qF 'cliproxyapi' "$d/out" && ok "absent translator is named" || fail "absent translator not mentioned"
-# The note a person on a FIRST install reads: what the translator is FOR, in
+grep -qF 'cliproxyapi' "$d/out" && ok "absent provider bridge is named" || fail "absent provider bridge not mentioned"
+# The note a person on a FIRST install reads: what the provider bridge is FOR, in
 # plain words, and that nothing else needs it — never `adapter=true`, a setting
 # someone with no profile yet has never seen (#273).
 grep -qxF 'note: cliproxyapi not found.' "$d/out" \
-  && ok "the translator note headline carries no parenthetical label" || { fail "the translator note headline still has a label"; cat "$d/out" }
-grep -qF 'needed only to use non-Anthropic models' "$d/out" && grep -qF 'from a gateway with Claude Code' "$d/out" \
-  && ok "the translator note says what the tool is for" || { fail "the translator note does not say what the tool is for"; cat "$d/out" }
-grep -qF 'Nothing else needs it' "$d/out" \
-  && ok "the translator note says nothing else needs it" || { fail "the note does not say nothing else needs it"; cat "$d/out" }
+  && ok "the provider bridge note headline carries no parenthetical label" || { fail "the provider bridge note headline still has a label"; cat "$d/out" }
+grep -qF 'needed only for browser or device-code sign-in' "$d/out" && grep -qF 'through a provider bridge' "$d/out" \
+  && ok "the provider bridge note says what the tool is for" || { fail "the provider bridge note does not say what the tool is for"; cat "$d/out" }
+grep -qF 'API-key gateways work without it' "$d/out" \
+  && ok "the provider bridge note exempts API-key gateways" || { fail "the note does not exempt API-key gateways"; cat "$d/out" }
 grep -qF 'adapter=true' "$d/out" \
-  && { fail "the translator note still names the adapter=true setting"; cat "$d/out" } \
-  || ok "the translator note names no profile setting"
+  && { fail "the provider bridge note still names the adapter=true setting"; cat "$d/out" } \
+  || ok "the provider bridge note names no profile setting"
 grep -qF 'fzf'         "$d/out" && ok "absent fzf is named"        || fail "absent fzf not mentioned"
 grep -qiF 'non-interactive' "$d/out" && ok "non-interactive offer declines loudly" || { fail "offer did not declare itself skipped"; cat "$d/out" }
 grep -qF 'STUB BREW CALLED' "$d/out" && fail "declined offer still ran brew" || ok "declined offer never ran brew"

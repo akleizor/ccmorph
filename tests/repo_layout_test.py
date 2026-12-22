@@ -22,7 +22,7 @@ LAUNCH_SURFACE = {
     "REVIEW.md",
     "install.sh", "pytest.ini", "pyproject.toml", "go.mod", "go.sum",
     "adapter", "agyadapter", "addons", "ordjson", "profile", "cli", "ctxwindow", "settingscompose", "assets", "bin", "cmd", "docs", "libexec", "scripts",
-    "agentproxy", "netroute", "quirks", "quota", "router", "shim", "share", "tests", "util",
+    "agentproxy", "netroute", "quirks", "quota", "router", "shim", "share", "tests", "translator", "util",
 }
 
 

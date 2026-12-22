@@ -1,0 +1,315 @@
+// Package translator serves the Messages API for one gateway credential.
+package translator
+
+import (
+	"bufio"
+	"bytes"
+	"crypto/subtle"
+	"encoding/json"
+	"flag"
+	"fmt"
+	"io"
+	"net"
+	"net/http"
+	"net/url"
+	"os"
+	"strconv"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"time"
+
+	"github.com/akleizor/ccmorph/ctxwindow"
+	"github.com/akleizor/ccmorph/netroute"
+	"github.com/akleizor/ccmorph/shim"
+)
+
+type Config struct {
+	Host         string       `json:"host"`
+	Port         int          `json:"port"`
+	APIKey       string       `json:"api_key"`
+	Upstream     string       `json:"upstream"`
+	OpenAIBase   string       `json:"openai_base"`
+	ProxyURL     string       `json:"proxy_url,omitempty"`
+	UserAgent    string       `json:"user_agent,omitempty"`
+	RequestRetry int          `json:"request_retry,omitempty"`
+	Models       []ModelRoute `json:"models"`
+}
+
+type ModelRoute struct {
+	Name      string `json:"name"`
+	Dialect   string `json:"dialect"`
+	MaxTokens int    `json:"max_tokens,omitempty"`
+	Nothink   bool   `json:"nothink,omitempty"`
+}
+
+type snapshot struct {
+	Config
+	info   os.FileInfo
+	client *http.Client
+	cache  *sidecar
+	routes map[string]ModelRoute
+}
+
+type server struct {
+	path   string
+	active atomic.Pointer[snapshot]
+	mu     sync.Mutex
+}
+
+func Main(args []string) {
+	flags := flag.NewFlagSet("translator", flag.ExitOnError)
+	path := flags.String("config", "", "adapter configuration")
+	flags.Parse(args)
+	s := &server{path: *path}
+	cfg, err := s.load()
+	if err == nil {
+		srv := http.Server{Addr: net.JoinHostPort(cfg.Host, strconv.Itoa(cfg.Port)), Handler: s, ReadHeaderTimeout: 10 * time.Second}
+		err = srv.ListenAndServe()
+	}
+	fmt.Fprintln(os.Stderr, "translator:", err)
+	os.Exit(1)
+}
+
+func sameFile(a, b os.FileInfo) bool {
+	return os.SameFile(a, b) && a.ModTime().Equal(b.ModTime()) && a.Size() == b.Size()
+}
+
+func isSSE(resp *http.Response) bool {
+	return strings.HasPrefix(resp.Header.Get("Content-Type"), "text/event-stream")
+}
+
+// The adapter publishes by rename. Stat the open descriptor so the identity
+// attached to a snapshot always refers to the bytes we decoded.
+func (s *server) load() (*snapshot, error) {
+	old := s.active.Load()
+	if old != nil {
+		st, err := os.Stat(s.path)
+		if err != nil {
+			return nil, err
+		}
+		if sameFile(old.info, st) {
+			return old, nil
+		}
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	old = s.active.Load()
+	f, err := os.Open(s.path)
+	if err != nil {
+		return nil, err
+	}
+	defer f.Close()
+	c := &snapshot{routes: make(map[string]ModelRoute)}
+	c.info, err = f.Stat()
+	if err != nil {
+		return nil, err
+	}
+	if old != nil && sameFile(old.info, c.info) {
+		return old, nil
+	}
+	raw, err := io.ReadAll(f)
+	if err != nil {
+		return nil, err
+	}
+	if err = json.Unmarshal(raw, &c.Config); err != nil {
+		return nil, err
+	}
+	if c.APIKey == "" || c.Host != "127.0.0.1" {
+		return nil, fmt.Errorf("expected loopback host and a nonempty key")
+	}
+	if c.RequestRetry == 0 {
+		c.RequestRetry = 3
+	}
+	if c.OpenAIBase == "" {
+		c.OpenAIBase = ctxwindow.APIURL(c.Upstream, "/v1")
+	}
+	for _, route := range c.Models {
+		c.routes[route.Name] = route
+	}
+	if old != nil && old.APIKey == c.APIKey && old.Upstream == c.Upstream && old.OpenAIBase == c.OpenAIBase {
+		c.cache = old.cache
+	} else {
+		c.cache = &sidecar{}
+	}
+	if old != nil && old.ProxyURL == c.ProxyURL {
+		c.client = old.client
+	} else {
+		via := netroute.Parse(c.ProxyURL)
+		tr := http.DefaultTransport.(*http.Transport).Clone()
+		tr.MaxIdleConnsPerHost = tr.MaxIdleConns
+		tr.Proxy = func(r *http.Request) (*url.URL, error) { return netroute.Proxy(via, r) }
+		tr.TLSClientConfig = netroute.ExtraCAs()
+		c.client = &http.Client{Transport: tr, CheckRedirect: shim.RedirectPolicy(false)}
+		if old != nil {
+			old.client.CloseIdleConnections()
+		}
+	}
+	s.active.Store(c)
+	return c, nil
+}
+
+func sendJSON(w http.ResponseWriter, status int, v any) {
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(status)
+	json.NewEncoder(w).Encode(v)
+}
+
+func failure(status int, msg string) object {
+	kind := map[int]string{400: "invalid_request_error", 401: "authentication_error", 404: "not_found_error"}[status]
+	if kind == "" {
+		kind = "api_error"
+	}
+	return object{"type": "error", "error": object{"type": kind, "message": msg}}
+}
+
+func (s *server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	c, err := s.load()
+	if err != nil {
+		sendJSON(w, 503, failure(503, "configuration unavailable"))
+		return
+	}
+	matches := func(k string) bool { return subtle.ConstantTimeCompare([]byte(k), []byte(c.APIKey)) == 1 }
+	token, bearer := strings.CutPrefix(r.Header.Get("Authorization"), "Bearer ")
+	if !matches(r.Header.Get("X-Api-Key")) && !(bearer && matches(token)) {
+		sendJSON(w, 401, failure(401, "invalid API key"))
+		return
+	}
+	if r.Method == "GET" && r.URL.Path == "/v1/models" {
+		data := make([]object, 0, len(c.Models))
+		for _, m := range c.Models {
+			data = append(data, object{"id": m.Name, "object": "model"})
+		}
+		sendJSON(w, 200, object{"object": "list", "data": data})
+		return
+	}
+	if r.Method != "POST" || r.URL.Path != "/v1/messages" {
+		sendJSON(w, 404, failure(404, "unknown endpoint"))
+		return
+	}
+	body, err := decode(r.Body)
+	if err != nil {
+		sendJSON(w, 400, failure(400, "invalid request"))
+		return
+	}
+	route, ok := c.routes[str(body["model"])]
+	if !ok {
+		sendJSON(w, 404, failure(404, "unknown model"))
+		return
+	}
+	var target string
+	switch route.Dialect {
+	case "anthropic":
+		target = ctxwindow.APIURL(c.Upstream, "/v1/messages")
+	case "responses":
+		target = c.OpenAIBase + "/responses"
+	case "chat", "chat-noreason":
+		target = c.OpenAIBase + "/chat/completions"
+	default:
+		sendJSON(w, 400, failure(400, "unsupported dialect"))
+		return
+	}
+	payload, _ := json.Marshal(c.cache.translate(route, body))
+	resp, err := c.forward(r, target, route.Dialect == "anthropic", payload)
+	if err != nil {
+		sendJSON(w, 502, failure(502, "gateway request failed"))
+		return
+	}
+	defer resp.Body.Close()
+	if route.Dialect == "anthropic" || resp.StatusCode/100 != 2 {
+		for _, h := range []string{"Content-Type", "Retry-After", "Request-Id", "X-Request-Id", "Cache-Control"} {
+			if v := resp.Header.Get(h); v != "" {
+				w.Header().Set(h, v)
+			}
+		}
+		w.WriteHeader(resp.StatusCode)
+		io.Copy(flushWriter{w}, resp.Body)
+		return
+	}
+	t := newTurn(c.cache, route, w, body["stream"] == true)
+	if isSSE(resp) {
+		t.stream(resp.Body)
+	} else {
+		out, err := decode(resp.Body)
+		if err != nil {
+			t.fail(nil)
+			return
+		}
+		t.complete(out)
+	}
+}
+
+type flushWriter struct{ http.ResponseWriter }
+
+func (w flushWriter) Write(p []byte) (int, error) {
+	n, err := w.ResponseWriter.Write(p)
+	http.NewResponseController(w.ResponseWriter).Flush()
+	return n, err
+}
+
+// Peek before committing downstream headers: a connection dropped immediately
+// after the gateway's 200 is still a pre-stream transport failure.
+func (c *snapshot) forward(r *http.Request, target string, native bool, payload []byte) (*http.Response, error) {
+	for attempt := 0; ; attempt++ {
+		req, err := http.NewRequestWithContext(r.Context(), "POST", target, bytes.NewReader(payload))
+		if err != nil {
+			return nil, err
+		}
+		req.Header.Set("Content-Type", "application/json")
+		if native {
+			req.Header.Set("X-Api-Key", c.APIKey)
+			v := r.Header.Get("Anthropic-Version")
+			if v == "" {
+				v = "2023-06-01"
+			}
+			req.Header.Set("Anthropic-Version", v)
+			for _, b := range r.Header.Values("Anthropic-Beta") {
+				req.Header.Add("Anthropic-Beta", b)
+			}
+			ua := c.UserAgent
+			if ua == "" {
+				ua = r.UserAgent()
+			}
+			req.Header.Set("User-Agent", ua)
+		} else {
+			req.Header.Set("Authorization", "Bearer "+c.APIKey)
+		}
+		resp, err := c.client.Do(req)
+		if err == nil {
+			code := resp.StatusCode
+			if code/100 == 2 {
+				if isSSE(resp) {
+					reader := bufio.NewReader(resp.Body)
+					if _, err = reader.Peek(1); err == nil {
+						resp.Body = struct {
+							io.Reader
+							io.Closer
+						}{reader, resp.Body}
+						return resp, nil
+					}
+					resp.Body.Close()
+				} else {
+					// A truncated JSON body is still retryable: nothing has been sent yet.
+					var data []byte
+					data, err = io.ReadAll(resp.Body)
+					resp.Body.Close()
+					if err == nil {
+						resp.Body = io.NopCloser(bytes.NewReader(data))
+						return resp, nil
+					}
+				}
+			} else if attempt >= c.RequestRetry || (code != 408 && code != 429 && code < 500) {
+				return resp, nil
+			} else {
+				_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 64<<10))
+				resp.Body.Close()
+			}
+		}
+		if r.Context().Err() != nil {
+			return nil, r.Context().Err()
+		}
+		if attempt >= c.RequestRetry {
+			return nil, err
+		}
+	}
+}

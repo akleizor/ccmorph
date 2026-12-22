@@ -137,7 +137,7 @@ func (r modelRule) served(model string) string {
 }
 
 // Known foreign reasoning markers: a signature that names its producer (an
-// adapter's fixed placeholder, a translator's carrier for another backend's
+// adapter's fixed placeholder, a legacy translator's carrier for another backend's
 // thought state) and that no endpoint but that producer can verify.
 const (
 	placeholderSignature = "agy-thought"
@@ -185,20 +185,6 @@ func stripThinkingPrefix(p *ordjson.Obj, prefix int, all bool) bool {
 		default:
 			return false
 		}
-	})
-}
-
-// stripPlaceholderThinking removes only placeholder thinking signatures
-// ("agy-thought") while preserving translator carrier signatures
-// ("cliproxy-reasoning-details:") required on non-first-party gateway routes.
-func stripPlaceholderThinking(p *ordjson.Obj) bool {
-	return filterMessageBlocksPrefix(p, -1, true, func(blk *ordjson.Obj) bool {
-		t, _ := str(blk, "type")
-		if t != "thinking" {
-			return false
-		}
-		sig, _ := str(blk, "signature")
-		return sig == placeholderSignature
 	})
 }
 

@@ -225,13 +225,8 @@ func TestDoctorTranslatorVerdictUsesTheModelLaunchClassifies(t *testing.T) {
 					t.Fatal(err)
 				}
 			}
-			// No brew either, so the install step the row names is the same one
-			// the report computed.
 			t.Setenv("PATH", bin+":/usr/bin:/bin")
 			t.Setenv("HOME", t.TempDir())
-			old := translatorInstalled
-			translatorInstalled = func() bool { return false }
-			t.Cleanup(func() { translatorInstalled = old })
 
 			l := &launcher{dir: state, profileDirs: filepath.Join(t.TempDir(), "profiles")}
 			out, rc := doctorOutput(t, l, "gw412")
@@ -242,12 +237,13 @@ func TestDoctorTranslatorVerdictUsesTheModelLaunchClassifies(t *testing.T) {
 					t.Fatalf("doctor did not name the resolved model\nwant row: %s\ngot:\n%s", want, out)
 				}
 			}
-			step := adapter.ClipInstallStep()
-			want := "FAIL adapter: this endpoint needs a translator; cliproxyapi is not installed; install it: " + step
-			verdict := "FAIL not ready: install the translator: " + step
+			want := "OK adapter: this endpoint needs a translator; built-in translator available"
+			verdict := "OK ready: start it with ccmorph run gw412"
+			wantRC := 0
 			if tc.tierMissing {
 				want = "FAIL model: opus, saved in this profile, is a Claude model alias this gateway does not serve; pick a model this gateway serves: ccmorph set gw412 model -i"
 				verdict = "FAIL not ready: pick a model this gateway serves: ccmorph set gw412 model -i"
+				wantRC = 1
 			}
 			if !strings.Contains(out, want) {
 				t.Fatalf("doctor did not report the verdict for the model launch runs\nwant row: %s\ngot:\n%s", want, out)
@@ -255,8 +251,8 @@ func TestDoctorTranslatorVerdictUsesTheModelLaunchClassifies(t *testing.T) {
 			if !strings.HasSuffix(strings.TrimSpace(out), verdict) {
 				t.Fatalf("doctor's verdict does not name the model launch runs\nwant ending: %s\ngot:\n%s", verdict, out)
 			}
-			if rc == 0 {
-				t.Fatalf("doctor exited 0 with a failing adapter row:\n%s", out)
+			if rc != wantRC {
+				t.Fatalf("doctor exited %d, want %d:\n%s", rc, wantRC, out)
 			}
 		})
 	}

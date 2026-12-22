@@ -39,7 +39,7 @@ func TestRewriteBodyStripsForeignAgyThinkingForFirstPartyTarget(t *testing.T) {
 	}
 }
 
-func TestRewriteBodyPreservesCarrierSignatureOnNonFirstPartyAndStripsBothOnFirstParty(t *testing.T) {
+func TestRewriteBodyStripsLegacySignaturesOnBothTargets(t *testing.T) {
 	body := `{
 		"model": "model-alpha",
 		"thinking": {"type": "adaptive", "display": "updates"},
@@ -62,8 +62,8 @@ func TestRewriteBodyPreservesCarrierSignatureOnNonFirstPartyAndStripsBothOnFirst
 	if strings.Contains(gwOut, "agy-thought") {
 		t.Fatalf("non-first-party target did not strip placeholder agy-thought:\n%s", gwOut)
 	}
-	if !strings.Contains(gwOut, "cliproxy-reasoning-details:opaque-sig") {
-		t.Fatalf("non-first-party target stripped translator carrier signature:\n%s", gwOut)
+	if strings.Contains(gwOut, "cliproxy-reasoning-details:opaque-sig") {
+		t.Fatalf("non-first-party target retained a legacy signature:\n%s", gwOut)
 	}
 	if !strings.Contains(gwOut, `"display":"summarized"`) {
 		t.Fatalf("non-first-party target did not rewrite display=updates to summarized:\n%s", gwOut)
