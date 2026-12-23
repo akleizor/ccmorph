@@ -1515,16 +1515,21 @@ Hence the rule that makes the invariant maintainable rather than a coincidence:
 > without colliding.
 >
 > **Remaining hazard surface.** Switching down *before* the conversation crosses
-> a smaller model's wall now compacts safely because its per-model
-> `autoCompactWindow` takes effect immediately. Switching down *after* the
-> launched session has already grown past a smaller sibling's physical wall
-> still cannot fit a `/compact` summarization request into that sibling. Normal
-> launches stay silent at `SessionStart` so startup feels native; opt-in
-> `CCMORPH_WITHHOLD_FATAL=1` removes sub-trigger siblings from `/model` and
-> emits a concise `SessionStart` notice naming what was hidden.
-> `CLAUDE_CODE_DISABLE_UNKNOWN_MODEL_WINDOW_ENFORCEMENT=1` stays set because the
-> engine's own enforcement would clamp a routed model to its guessed default
-> rather than the probed one.
+> a smaller model's wall compacts safely when that model has an effective
+> per-model `autoCompactWindow` taking effect immediately. Switching down *after*
+> the launched session has already grown past a smaller sibling's physical wall
+> still cannot fit a `/compact` summarization request into that sibling. That
+> applies to every offered model whose effective compact trigger can exceed its
+> wall — below Claude Code's 100,000-token per-model setting floor, pinned by an
+> env budget/ceiling, or unknown/invalid per-model coverage. By default the
+> `SessionStart` advisory names those choices with their limits, the trigger,
+> and the recovery (start a new session on the lower-limit model, or set
+> `CCMORPH_WITHHOLD_FATAL=1`); opt-in withholding removes them from `/model` and
+> emits a concise notice naming what was hidden. Sibling projections never count
+> as protection for an uncovered model, and an env pin shadows per-model
+> coverage. `CLAUDE_CODE_DISABLE_UNKNOWN_MODEL_WINDOW_ENFORCEMENT=1` stays set
+> because the engine's own enforcement would clamp a routed model to its guessed
+> default rather than the probed one.
 
 `CLAUDE_AUTOCOMPACT_PCT_OVERRIDE` is removed from codex. It enters as
 `min(usable − usable×reserve, usable×pct/100, usable − 13000)` **[src]** — a ceiling,
@@ -1554,10 +1559,10 @@ Mid-session, the running engine re-reads nothing from disk — verified live
 `/model` switches and turn starts; only `/autocompact` itself (which patches the
 flag layer in-process) moves the trigger inside a session. So per-model
 exactness is delivered at launch, the ceiling covers every switch target, a
-model the session's budget cannot compact is named by the live advisory (and
-withheld only under the opt-in `CCMORPH_WITHHOLD_FATAL`) rather than hidden by
-default, and a switched-into model becomes exact again when explicitly
-selected for a future launch.
+model whose effective per-model settings cannot protect it is named by the live
+advisory with a recovery (and withheld only under the opt-in
+`CCMORPH_WITHHOLD_FATAL`) rather than hidden by default, and a switched-into
+model becomes exact again when explicitly selected for a future launch.
 
 Context limits are configuration or discovered data, never constants in the
 source. the internal model-window resolver sets or removes an

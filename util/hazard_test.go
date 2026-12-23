@@ -224,3 +224,162 @@ func TestWithholdFatalRemovesADisguisedEntryByItsRealID(t *testing.T) {
 		t.Fatalf("the disguised fatal entry must leave and the launched one stay, got %s", got)
 	}
 }
+
+// Per-model coverage is part of the shared hazard decision: an explicit or
+// derived setting protects only the model it names, "auto" has no numeric
+// threshold and suppresses a derived projection, and an env pin shadows both.
+func TestHazardSetHonoursEffectivePerModelCoverage(t *testing.T) {
+	cases := []struct {
+		name, windows, settings string
+		in                      HazardIn
+		want, notWant           string
+		header                  string
+	}{
+		{
+			name:     "explicit numeric protects only its model",
+			windows:  "big=900000 small=400000 covered=400000",
+			settings: `{"availableModels":["big","small","covered"],"modelSettings":{"covered":{"autoCompactWindow":400000}}}`,
+			in:       HazardIn{Budget: "900000", Ceiling: "900000", PctRaw: "80", PctInEnv: true},
+			want:     "400000\tsmall",
+			notWant:  "covered",
+			header:   "704000",
+		},
+		{
+			name:     "derived projection protects only its model",
+			windows:  "big=900000 small=400000 covered=400000",
+			settings: `{"availableModels":["big","small","covered"]}`,
+			in:       HazardIn{Budget: "900000", Ceiling: "900000", PctRaw: "80", PctInEnv: true, ModelACW: map[string]int64{"covered": 400000}},
+			want:     "400000\tsmall",
+			notWant:  "covered",
+			header:   "704000",
+		},
+		{
+			name:     "explicit auto is unknown and blocks the derived projection",
+			windows:  "big=900000 small=400000",
+			settings: `{"availableModels":["big","small"],"modelSettings":{"small":{"autoCompactWindow":"auto"}}}`,
+			in:       HazardIn{Budget: "900000", Ceiling: "900000", PctRaw: "80", PctInEnv: true, ModelACW: map[string]int64{"small": 400000}},
+			want:     "400000\tsmall",
+			header:   "704000",
+		},
+		{
+			name:     "without the explicit auto the derived projection protects",
+			windows:  "big=900000 small=400000",
+			settings: `{"availableModels":["big","small"]}`,
+			in:       HazardIn{Budget: "900000", Ceiling: "900000", PctRaw: "80", PctInEnv: true, ModelACW: map[string]int64{"small": 400000}},
+		},
+		{
+			name:     "env pin shadows explicit and derived coverage",
+			windows:  "big=900000 small=400000",
+			settings: `{"availableModels":["big","small"],"modelSettings":{"small":{"autoCompactWindow":400000}}}`,
+			in:       HazardIn{Budget: "900000", Ceiling: "900000", PctRaw: "80", PctInEnv: true, ModelACW: map[string]int64{"small": 400000}, EnvACW: true},
+			want:     "400000\tsmall",
+			header:   "704000",
+		},
+		{
+			name:     "without the env pin explicit coverage protects",
+			windows:  "big=900000 small=400000",
+			settings: `{"availableModels":["big","small"],"modelSettings":{"small":{"autoCompactWindow":400000}}}`,
+			in:       HazardIn{Budget: "900000", Ceiling: "900000", PctRaw: "80", PctInEnv: true, ModelACW: map[string]int64{"small": 400000}},
+		},
+		{
+			name:     "a lowered projection still warns when its own threshold exceeds the wall",
+			windows:  "big=900000 small=300000",
+			settings: `{"availableModels":["big","small"],"modelSettings":{"small":{"autoCompactWindow":500000}}}`,
+			in:       HazardIn{Budget: "900000", Ceiling: "900000", PctRaw: "80", PctInEnv: true},
+			want:     "300000\tsmall",
+			header:   "384000",
+		},
+		{
+			name:     "a wall exactly at its projected threshold is safe",
+			windows:  "big=900000 edge=224000",
+			settings: `{"availableModels":["big","edge"],"modelSettings":{"edge":{"autoCompactWindow":300000}}}`,
+			in:       HazardIn{Budget: "900000", Ceiling: "900000", PctRaw: "80", PctInEnv: true},
+		},
+		{
+			name:     "a wall one token under its projected threshold is fatal",
+			windows:  "big=900000 edge=223999",
+			settings: `{"availableModels":["big","edge"],"modelSettings":{"edge":{"autoCompactWindow":300000}}}`,
+			in:       HazardIn{Budget: "900000", Ceiling: "900000", PctRaw: "80", PctInEnv: true},
+			want:     "223999\tedge",
+			header:   "224000",
+		},
+		{
+			name:     "pinned ceiling without coverage warns",
+			windows:  "big=1000000 small=400000",
+			settings: `{"availableModels":["big","small"]}`,
+			in:       HazardIn{Ceiling: "1000000", PctRaw: "80", PctInEnv: true},
+			want:     "400000\tsmall",
+			header:   "784000",
+		},
+		{
+			name:     "pinned ceiling honours explicit per-model coverage",
+			windows:  "big=1000000 small=400000",
+			settings: `{"availableModels":["big","small"],"modelSettings":{"small":{"autoCompactWindow":400000}}}`,
+			in:       HazardIn{Ceiling: "1000000", PctRaw: "80", PctInEnv: true},
+		},
+		{
+			name:     "an invalid explicit value falls through to the derived projection",
+			windows:  "big=900000 small=400000",
+			settings: `{"availableModels":["big","small"],"modelSettings":{"small":{"autoCompactWindow":50000}}}`,
+			in:       HazardIn{Budget: "900000", Ceiling: "900000", PctRaw: "80", PctInEnv: true, ModelACW: map[string]int64{"small": 400000}},
+		},
+		{
+			name:     "an invalid explicit value without a projection falls back to the session trigger",
+			windows:  "big=900000 small=400000",
+			settings: `{"availableModels":["big","small"],"modelSettings":{"small":{"autoCompactWindow":50000}}}`,
+			in:       HazardIn{Budget: "900000", Ceiling: "900000", PctRaw: "80", PctInEnv: true},
+			want:     "400000\tsmall",
+			header:   "704000",
+		},
+		{
+			name:     "a larger per-model value cannot exceed the session budget",
+			windows:  "big=900000 small=400000",
+			settings: `{"availableModels":["big","small"],"modelSettings":{"small":{"autoCompactWindow":2000000}}}`,
+			in:       HazardIn{Budget: "900000", Ceiling: "900000", PctRaw: "80", PctInEnv: true},
+			want:     "400000\tsmall",
+			header:   "704000",
+		},
+	}
+	for _, c := range cases {
+		conf, set := hazardWorld(t, c.windows, c.settings)
+		in := c.in
+		in.Profile, in.Sources, in.Conf = "gw", []string{set}, conf
+		rows, err := HazardSet(in)
+		if err != nil {
+			t.Fatalf("%s: %v", c.name, err)
+		}
+		out := strings.Join(rows, "\n")
+		if c.want == "" {
+			if len(rows) != 0 {
+				t.Errorf("%s: expected no hazard rows, got %q", c.name, out)
+			}
+			continue
+		}
+		if !strings.Contains(out, c.want) {
+			t.Errorf("%s: want row %q in %q", c.name, c.want, out)
+		}
+		if c.notWant != "" && strings.Contains(out, c.notWant) {
+			t.Errorf("%s: %q must not appear in %q", c.name, c.notWant, out)
+		}
+		if c.header != "" && (len(rows) == 0 || rows[0] != c.header) {
+			t.Errorf("%s: header %q, want %q (rows %q)", c.name, rows[0], c.header, out)
+		}
+	}
+}
+
+// The unsafe warning shares the same effective per-model coverage: a family
+// model covered by an explicit numeric modelSettings entry is safe, while an
+// active env pin shadows that coverage again.
+func TestUnsafeWarningHonoursPerModelCoverage(t *testing.T) {
+	plainConf, plain := hazardWorld(t, "claude-edge=130000", `{"availableModels":["claude-edge"]}`)
+	if got := unsafeText(DiagIn{Profile: "gw", ProfileConf: plainConf, Settings: plain, PctInEnv: true, EnvPct: "80", Budget: "200000"}); !strings.Contains(got, "claude-edge limit 130k") {
+		t.Fatalf("control: uncovered claude-edge must warn, got %q", got)
+	}
+	coveredConf, covered := hazardWorld(t, "claude-edge=130000", `{"availableModels":["claude-edge"],"modelSettings":{"claude-edge":{"autoCompactWindow":130000}}}`)
+	if got := unsafeText(DiagIn{Profile: "gw", ProfileConf: coveredConf, Settings: covered, PctInEnv: true, EnvPct: "80", Budget: "200000"}); strings.Contains(got, "claude-edge") {
+		t.Fatalf("an explicit per-model setting must make claude-edge safe, got %q", got)
+	}
+	if got := unsafeText(DiagIn{Profile: "gw", ProfileConf: coveredConf, Settings: covered, PctInEnv: true, EnvPct: "80", Budget: "200000", EnvACW: true}); !strings.Contains(got, "claude-edge limit 130k") {
+		t.Fatalf("an env pin must shadow explicit per-model coverage, got %q", got)
+	}
+}

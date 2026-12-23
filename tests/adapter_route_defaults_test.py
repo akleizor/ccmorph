@@ -409,6 +409,10 @@ def test_a_launch_writes_what_it_wrote_before_gh433(launch, case):
     if case == 'hazard-withheld':
         assert 'hid kimi-k3 (40k) from /model (limit < 135k compact threshold)' in advise, advise
         assert 'kimi-k3' not in got['files']['settings.json'], 'the withhold edits the generated settings'
+    elif case == 'hazard':
+        assert 'compacts at 135k; lower model limits: kimi-k3 limit 40k.' in advise, advise
+        assert 'Start a new session on a lower-limit model' in advise, advise
+        assert 'CCMORPH_WITHHOLD_FATAL=1' in advise, advise
     else:
         assert 'CCMORPH_ADVISE' not in got['env'], advise
 

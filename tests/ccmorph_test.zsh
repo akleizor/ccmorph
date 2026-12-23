@@ -7982,20 +7982,19 @@ print(",".join(m for m in models if isinstance(m, str)))
 # The fix keeps each model's own budget (a big model is NOT dragged down to the
 # route's smallest wall). Removing the unusable models from the picker is the
 # OPT-IN response (CCMORPH_WITHHOLD_FATAL=1): through a gateway there is exactly
-# one auto-compact window per session -- the engine's per-model map is gated on a
-# first-party connection and reads null here -- so making a small model safe costs
-# every large model in the session. Hiding a model the user chose deliberately
-# takes away a reviewer they wanted, so by default they are told the exact token
-# count instead and decide for themselves. Withholding, when asked for, edits the
-# launch OVERLAY only.
+# Models below Claude Code's 100,000-token per-model setting floor have no
+# autoCompactWindow projection, so they inherit the session's larger trigger.
+# Hiding a model the user chose deliberately takes away a reviewer they wanted,
+# so by default they are told the exact token count instead and decide for
+# themselves. Withholding, when asked for, edits the launch OVERLAY only.
 test_a_session_never_offers_a_model_it_cannot_compact() {
   local test_home
   test_home=$(mktemp -d)
   setup_home "$test_home"
-  # A route spanning 5x: launching on the largest model puts the trigger at
-  # 800,000, far above tiny/small's walls.
+  # A route spanning 15x: launching on the largest model puts the trigger far
+  # above tiny/small, both of which sit below the per-model setting floor.
   write_proxy_model_conf gw huge
-  write_profile_context gw tiny=200000 small=272000 huge=1000000
+  write_profile_context gw tiny=64000 small=80000 huge=1000000
   mkdir -p "$HOME/.config/ccmorph/profiles/gw"
   printf '%s\n' '{"availableModels":["tiny","small","huge"]}' \
     > "$HOME/.config/ccmorph/profiles/gw/settings.json"
@@ -8007,7 +8006,7 @@ test_a_session_never_offers_a_model_it_cannot_compact() {
   local actual="$(<"$CCMORPH_TEST_LOG")"
 
   # The launched model keeps its OWN budget -- the whole point of per-model
-  # windows. 1,000,000 * 80% = 800,000.
+  # windows.
   # The overlay is pretty-printed when it is rewritten (withholding rewrites it),
   # so match the value, not one spelling of the separator.
   assert_contains "${actual//\"autoCompactWindow\": /\"autoCompactWindow\":}" \
@@ -8055,8 +8054,10 @@ test_a_small_launch_still_offers_the_whole_route() {
   local _m
   for _m in tiny small huge; do
     assert_contains "$offered" "$_m" \
-      "a 160k trigger clears every wall, so $_m must stay offered" || rc=1
+      "per-model projections keep every wall above its own trigger, so $_m must stay offered" || rc=1
   done
+  assert_contains "$actual" 'ADVISE=<unset>' \
+    'a route whose projected models are all covered must stay advisory-free' || rc=1
   rm -rf "$test_home"
   return $rc
 }
@@ -8068,7 +8069,7 @@ test_withholding_never_edits_the_profile() {
   test_home=$(mktemp -d)
   setup_home "$test_home"
   write_proxy_model_conf gw huge
-  write_profile_context gw tiny=200000 huge=1000000
+  write_profile_context gw tiny=64000 huge=1000000
   mkdir -p "$HOME/.config/ccmorph/profiles/gw"
   printf '%s\n' '{"availableModels":["tiny","huge"]}' \
     > "$HOME/.config/ccmorph/profiles/gw/settings.json"
@@ -8100,7 +8101,7 @@ test_by_default_every_model_stays_selectable_and_is_named() {
   test_home=$(mktemp -d)
   setup_home "$test_home"
   write_proxy_model_conf gw huge
-  write_profile_context gw tiny=200000 small=272000 huge=1000000
+  write_profile_context gw tiny=64000 small=80000 huge=1000000
   mkdir -p "$HOME/.config/ccmorph/profiles/gw"
   printf '%s\n' '{"availableModels":["tiny","small","huge"]}' \
     > "$HOME/.config/ccmorph/profiles/gw/settings.json"
@@ -8118,16 +8119,25 @@ test_by_default_every_model_stays_selectable_and_is_named() {
       "no model may be hidden unless the user asked: $_m must stay offered" || rc=1
   done
 
-  # Normal launches stay silent at SessionStart; opt-in withholding names hidden models.
-  assert_contains "$actual" 'ADVISE=<unset>' \
-    'normal launch must not emit a SessionStart advisory banner' || rc=1
+  # Default launches keep unsafe siblings offered and warn with the limit and a
+  # recovery; opt-in withholding hides them and names only the hidden ones.
+  assert_contains "$actual" 'tiny limit 64k' \
+    'default advisory must name the small model limit' || rc=1
+  assert_contains "$actual" 'small limit 80k' \
+    'every unsafe sibling gets its own limit' || rc=1
+  assert_contains "$actual" 'compacts at 784k' \
+    'advisory must explain the trigger those limits cannot survive' || rc=1
+  assert_contains "$actual" 'Start a new session on a lower-limit model' \
+    'advisory must give a usable recovery' || rc=1
+  assert_contains "$actual" 'CCMORPH_WITHHOLD_FATAL=1' \
+    'advisory must name the opt-in hiding control' || rc=1
 
   : > "$CCMORPH_TEST_LOG"
   CCMORPH_WITHHOLD_FATAL=1 _ccm_launch -a gw prompt >/dev/null 2>&1 || { rm -rf "$test_home"; return 1; }
   actual="$(<"$CCMORPH_TEST_LOG")"
-  assert_contains "$actual" '200k' \
+  assert_contains "$actual" 'tiny (64k)' \
     'withhold advisory must name the token limit of hidden models' || rc=1
-  assert_contains "$actual" '272k' \
+  assert_contains "$actual" 'small (80k)' \
     'every hidden model gets its own limit' || rc=1
   rm -rf "$test_home"
   return $rc
@@ -8536,9 +8546,9 @@ test_launch_names_switch_targets_the_trigger_would_overrun() {
   test_home=$(mktemp -d)
   setup_home "$test_home"
   fake_empty_model_listing
-  # Launch on the 1M model: trigger = 80% of 1000000 = 800000. `narrow` (700k)
-  # and `tiny` (262k) sit under it; `wide` does not.
-  printf '%s\n' 'roomy=1000000' 'narrow=700000' 'tiny=262144' 'wide=1048576' \
+  # Launch on the 1M model: trigger = 784k. `narrow` (64k) and `tiny` (80k)
+  # sit under it and below the per-model setting floor; `wide` does not.
+  printf '%s\n' 'roomy=1000000' 'narrow=64000' 'tiny=80000' 'wide=1048576' \
     > "$HOME/registry.conf"
   mkdir -p "$HOME/.config/ccmorph/profiles/spread"
   print -r -- '{"availableModels":["roomy","narrow","tiny","wide"]}' \
@@ -8546,7 +8556,7 @@ test_launch_names_switch_targets_the_trigger_would_overrun() {
   printf '%s\n' \
     'type=proxy' 'base_url=http://gw.invalid' 'api_key=test-key' 'model=roomy' \
     > "$HOME/.config/ccmorph/spread.conf"
-  write_profile_context spread roomy=1000000 narrow=700000 tiny=262144 wide=1048576
+  write_profile_context spread roomy=1000000 narrow=64000 tiny=80000 wide=1048576
   source "$CCMORPH_SOURCE"
 
   local rc=0
@@ -8591,9 +8601,9 @@ test_the_trigger_follows_a_non_default_percentage() {
     'model=roomy' \
     'env.CLAUDE_AUTOCOMPACT_PCT_OVERRIDE=90junk' \
     > "$HOME/.config/ccmorph/gw.conf"
-  write_profile_context gw roomy=1000000 eighthundred=800000
+  write_profile_context gw roomy=1000000 claude-eighthundred=800000
   mkdir -p "$HOME/.config/ccmorph/profiles/gw"
-  printf '%s\n' '{"availableModels":["roomy","eighthundred"]}' \
+  printf '%s\n' '{"availableModels":["roomy","claude-eighthundred[1m]"]}' \
     > "$HOME/.config/ccmorph/profiles/gw/settings.json"
   source "$CCMORPH_SOURCE"
 
@@ -8619,6 +8629,7 @@ test_the_output_reserve_override_reaches_the_hazard_path() {
     'api_key=test-key' \
     'model=small' \
     'env.CLAUDE_CODE_MAX_OUTPUT_TOKENS=8192' \
+    'env.CLAUDE_CODE_AUTO_COMPACT_WINDOW=200000' \
     > "$HOME/.config/ccmorph/gw.conf"
   write_profile_context gw small=200000 onefifty=150000
   mkdir -p "$HOME/.config/ccmorph/profiles/gw"
@@ -8645,9 +8656,9 @@ test_an_out_of_schema_saved_budget_does_not_block_derivation() {
   test_home=$(mktemp -d)
   setup_home "$test_home"
   write_proxy_model_conf gw roomy
-  write_profile_context gw roomy=1000000 fourhundred=400000
+  write_profile_context gw roomy=1000000 claude-fourhundred=400000
   mkdir -p "$HOME/.config/ccmorph/profiles/gw" "$HOME/.claude"
-  printf '%s\n' '{"availableModels":["roomy","fourhundred"]}' \
+  printf '%s\n' '{"availableModels":["roomy","claude-fourhundred[1m]"]}' \
     > "$HOME/.config/ccmorph/profiles/gw/settings.json"
   # Canon holds a VALID budget; the profile overrides it with one below the schema
   # floor. Ordering matters: the overlay merges canon-then-profile, so the engine sees
@@ -8656,7 +8667,7 @@ test_an_out_of_schema_saved_budget_does_not_block_derivation() {
   # value would compute a 224,000 trigger and miss the fatal sibling entirely, which is
   # exactly the defect this ordering exercises.
   printf '%s\n' '{"autoCompactWindow":300000}' > "$HOME/.claude/settings.json"
-  printf '%s\n' '{"availableModels":["roomy","fourhundred"],"autoCompactWindow":50000}' \
+  printf '%s\n' '{"availableModels":["roomy","claude-fourhundred[1m]"],"autoCompactWindow":50000}' \
     > "$HOME/.config/ccmorph/profiles/gw/settings.json"
   source "$CCMORPH_SOURCE"
 
@@ -8747,9 +8758,9 @@ test_the_overlay_and_the_advisory_agree_on_the_schema() {
   test_home=$(mktemp -d)
   setup_home "$test_home"
   write_proxy_model_conf gw roomy
-  write_profile_context gw roomy=1000000 fourhundred=400000
+  write_profile_context gw roomy=1000000 claude-fourhundred=400000
   mkdir -p "$HOME/.config/ccmorph/profiles/gw" "$HOME/.claude"
-  printf '%s\n' '{"availableModels":["roomy","fourhundred"]}' \
+  printf '%s\n' '{"availableModels":["roomy","claude-fourhundred[1m]"]}' \
     > "$HOME/.config/ccmorph/profiles/gw/settings.json"
   source "$CCMORPH_SOURCE"
 
@@ -8835,6 +8846,222 @@ test_a_conf_pinned_ceiling_still_gets_hazard_analysis() {
   return $rc
 }
 
+# The regression for GH-1685: launching on a 900k model offers a 64k sibling
+# that sits below Claude Code's 100,000-token per-model setting floor. It has no
+# per-model autoCompactWindow projection, so the session's 704k trigger would
+# overrun it after a switch. The default launch must keep the sibling selectable
+# and warn with the actual limit and a usable recovery; opt-in withholding must
+# remove it; a genuinely projected sibling must not be named.
+test_a_large_launch_warns_or_guards_an_unprotected_small_sibling() {
+  local test_home
+  test_home=$(mktemp -d)
+  setup_home "$test_home"
+  write_proxy_model_conf gw big-model
+  write_profile_context gw big-model=900000 small-model=64000 covered-model=300000
+  mkdir -p "$HOME/.config/ccmorph/profiles/gw"
+  printf '%s\n' '{"availableModels":["big-model","small-model","covered-model"]}' \
+    > "$HOME/.config/ccmorph/profiles/gw/settings.json"
+  source "$CCMORPH_SOURCE"
+
+  local rc=0
+  _ccm_launch -a gw prompt >/dev/null 2>&1 || { rm -rf "$test_home"; return 1; }
+  local actual="$(<"$CCMORPH_TEST_LOG")"
+
+  assert_contains "$actual" 'MAX_CONTEXT=900000' \
+    'the shared ceiling stays at the route maximum so switch-ups keep working' || rc=1
+  local offered
+  offered=$(_ccm_offered_models "$actual")
+  local _m
+  for _m in big-model small-model covered-model; do
+    assert_contains "$offered" "$_m" \
+      "the default warning must not hide a selectable model: $_m" || rc=1
+  done
+  assert_contains "${actual//\"autoCompactWindow\": /\"autoCompactWindow\":}" \
+    '"big-model":{"autoCompactWindow":900000}' \
+    'the launched 900k model keeps its own projected budget' || rc=1
+  assert_contains "${actual//\"autoCompactWindow\": /\"autoCompactWindow\":}" \
+    '"covered-model":{"autoCompactWindow":300000}' \
+    'a genuinely covered sibling gets its own per-model projection' || rc=1
+  assert_not_contains "$actual" '"small-model":{"autoCompactWindow"' \
+    'a 64k sibling is below the per-model setting floor and cannot be projected' || rc=1
+
+  local advise
+  advise=$(grep -m1 '^ADVISE=' "$CCMORPH_TEST_LOG" || true)
+  advise=${advise#ADVISE=}
+  assert_not_contains "$advise" '<unset>' \
+    'the default launch must warn about the unprotected 64k switch' || rc=1
+  assert_contains "$advise" 'small-model limit 64k' \
+    'the warning must name the unprotected model and its actual wall' || rc=1
+  assert_contains "$advise" 'compacts at 704k' \
+    'the warning must carry the session trigger the sibling cannot reach' || rc=1
+  assert_contains "$advise" 'Start a new session' \
+    'the warning must give a usable recovery' || rc=1
+  assert_contains "$advise" 'CCMORPH_WITHHOLD_FATAL=1' \
+    'the warning must name the opt-in guard' || rc=1
+  assert_not_contains "$advise" 'covered-model' \
+    'a projected sibling must not be falsely named as unprotected' || rc=1
+  assert_not_contains "$advise" 'big-model' \
+    'the launched model must not be named as a fatal switch target' || rc=1
+
+  : > "$CCMORPH_TEST_LOG"
+  CCMORPH_WITHHOLD_FATAL=1 \
+    _ccm_launch -a gw prompt >/dev/null 2>&1 || { rm -rf "$test_home"; return 1; }
+  actual="$(<"$CCMORPH_TEST_LOG")"
+  offered=$(_ccm_offered_models "$actual")
+  assert_contains "$offered" 'big-model' \
+    'withholding keeps the running model' || rc=1
+  assert_contains "$offered" 'covered-model' \
+    'a protected sibling survives withholding' || rc=1
+  assert_not_contains "$offered" 'small-model' \
+    'withholding removes the unprotected sub-100k sibling' || rc=1
+  assert_contains "$actual" 'hid small-model (64k)' \
+    'withheld choices report the hidden wall' || rc=1
+
+  # Control: a route whose only offered sibling is genuinely covered by its
+  # per-model projection stays quiet on the default launch.
+  write_proxy_model_conf safe big-model
+  write_profile_context safe big-model=900000 covered-model=300000
+  mkdir -p "$HOME/.config/ccmorph/profiles/safe"
+  printf '%s\n' '{"availableModels":["big-model","covered-model"]}' \
+    > "$HOME/.config/ccmorph/profiles/safe/settings.json"
+  : > "$CCMORPH_TEST_LOG"
+  _ccm_launch -a safe prompt >/dev/null 2>&1 || { rm -rf "$test_home"; return 1; }
+  actual="$(<"$CCMORPH_TEST_LOG")"
+  offered=$(_ccm_offered_models "$actual")
+  assert_contains "$offered" 'covered-model' \
+    'control: the covered sibling stays offered' || rc=1
+  assert_contains "${actual//\"autoCompactWindow\": /\"autoCompactWindow\":}" \
+    '"covered-model":{"autoCompactWindow":300000}' \
+    'control: the covered sibling is projected' || rc=1
+  assert_contains "$actual" 'ADVISE=<unset>' \
+    'control: genuinely covered switches must not warn' || rc=1
+
+  rm -rf "$test_home"
+  return $rc
+}
+
+# Pinned CLAUDE_CODE_MAX_CONTEXT_TOKENS skips derivation, so no per-model map is
+# generated. The shared hazard decision must still warn for an uncovered sibling
+# and must honour an explicit source modelSettings projection when it exists.
+test_a_pinned_ceiling_warns_without_coverage_and_honours_explicit_coverage() {
+  local test_home
+  test_home=$(mktemp -d)
+  setup_home "$test_home"
+  printf '%s\n' \
+    'type=proxy' 'base_url=http://gw.invalid' 'api_key=test-key' 'model=big' \
+    'env.CLAUDE_CODE_MAX_CONTEXT_TOKENS=1000000' \
+    > "$HOME/.config/ccmorph/gw.conf"
+  write_profile_context gw big=1000000 small=400000
+  mkdir -p "$HOME/.config/ccmorph/profiles/gw" "$HOME/.claude"
+  printf '%s\n' '{"availableModels":["big","small"]}' \
+    > "$HOME/.config/ccmorph/profiles/gw/settings.json"
+  printf '%s\n' '{"autoCompactWindow":1000000}' > "$HOME/.claude/settings.json"
+  source "$CCMORPH_SOURCE"
+
+  local rc=0
+  _ccm_launch -a gw prompt >/dev/null 2>&1 || { rm -rf "$test_home"; return 1; }
+  local actual="$(<"$CCMORPH_TEST_LOG")"
+  assert_contains "$actual" 'MAX_CONTEXT=1000000' \
+    'the pinned ceiling reaches the launch' || rc=1
+  assert_not_contains "$actual" '"small":{"autoCompactWindow"' \
+    'a pinned ceiling skips derived per-model projection' || rc=1
+  local advise
+  advise=$(grep -m1 '^ADVISE=' "$CCMORPH_TEST_LOG" || true)
+  advise=${advise#ADVISE=}
+  assert_contains "$advise" 'small limit 400k' \
+    'a pinned launch must warn for the unprotected sibling' || rc=1
+  assert_contains "$advise" 'compacts at 784k' \
+    'the pinned launch warns at its actual effective threshold' || rc=1
+  assert_contains "$advise" 'Start a new session' \
+    'the pinned warning includes a recovery' || rc=1
+  assert_contains "$advise" 'CCMORPH_WITHHOLD_FATAL=1' \
+    'the pinned warning names the opt-in guard' || rc=1
+
+  # Explicit source coverage for the offered sibling protects it under the same
+  # pinned ceiling; it must not be named as unprotected.
+  printf '%s\n' \
+    '{"availableModels":["big","small"],"modelSettings":{"small":{"autoCompactWindow":400000}}}' \
+    > "$HOME/.config/ccmorph/profiles/gw/settings.json"
+  : > "$CCMORPH_TEST_LOG"
+  _ccm_launch -a gw prompt >/dev/null 2>&1 || { rm -rf "$test_home"; return 1; }
+  actual="$(<"$CCMORPH_TEST_LOG")"
+  assert_contains "${actual//\"autoCompactWindow\": /\"autoCompactWindow\":}" \
+    '"small":{"autoCompactWindow":400000}' \
+    'an explicit valid per-model setting survives the pinned launch' || rc=1
+  assert_contains "$actual" 'ADVISE=<unset>' \
+    'explicit coverage under a pinned ceiling must not warn' || rc=1
+
+  # A pinned compaction window (CLAUDE_CODE_AUTO_COMPACT_WINDOW) shadows every
+  # per-model setting in the engine, so a derived projection for a sibling is no
+  # protection: the sibling is named even though a projection exists for it.
+  write_proxy_model_conf pin big
+  printf '%s\n' 'env.CLAUDE_CODE_AUTO_COMPACT_WINDOW=900000' >> "$HOME/.config/ccmorph/pin.conf"
+  write_profile_context pin big=900000 mid=300000
+  mkdir -p "$HOME/.config/ccmorph/profiles/pin"
+  printf '%s\n' '{"availableModels":["big","mid"]}' \
+    > "$HOME/.config/ccmorph/profiles/pin/settings.json"
+  : > "$CCMORPH_TEST_LOG"
+  _ccm_launch -a pin prompt >/dev/null 2>&1 || { rm -rf "$test_home"; return 1; }
+  actual="$(<"$CCMORPH_TEST_LOG")"
+  advise=$(grep -m1 '^ADVISE=' "$CCMORPH_TEST_LOG" || true)
+  advise=${advise#ADVISE=}
+  assert_contains "$advise" 'mid limit 300k' \
+    'an env-pinned compaction window shadows per-model coverage, so the sibling is warned' || rc=1
+
+  rm -rf "$test_home"
+  return $rc
+}
+
+# Unknown "auto" coverage is valid schema but has no numeric threshold, and a
+# sibling's projection must never stand in for it. The launch must warn for the
+# unknown model only, preserving the explicit auto entry and the sibling's
+# projection.
+test_unknown_per_model_coverage_never_protects_a_model() {
+  local test_home
+  test_home=$(mktemp -d)
+  setup_home "$test_home"
+  write_proxy_model_conf gw big-model
+  write_profile_context gw big-model=900000 trusted-model=400000 unknown-model=400000
+  mkdir -p "$HOME/.config/ccmorph/profiles/gw"
+  printf '%s\n' '{"availableModels":["big-model","trusted-model","unknown-model"],"modelSettings":{"unknown-model":{"autoCompactWindow":"auto"}}}' \
+    > "$HOME/.config/ccmorph/profiles/gw/settings.json"
+  source "$CCMORPH_SOURCE"
+
+  local rc=0
+  _ccm_launch -a gw prompt >/dev/null 2>&1 || { rm -rf "$test_home"; return 1; }
+  local actual="$(<"$CCMORPH_TEST_LOG")"
+  local offered
+  offered=$(_ccm_offered_models "$actual")
+  assert_contains "$offered" 'unknown-model' \
+    'the default launch leaves the unknown model offered' || rc=1
+  assert_contains "${actual//\"autoCompactWindow\": /\"autoCompactWindow\":}" \
+    '"unknown-model":{"autoCompactWindow":"auto"}' \
+    'a valid "auto" setting is preserved, not replaced by a derived number' || rc=1
+  assert_contains "${actual//\"autoCompactWindow\": /\"autoCompactWindow\":}" \
+    '"trusted-model":{"autoCompactWindow":400000}' \
+    'the genuinely covered sibling keeps its numeric projection' || rc=1
+  local advise
+  advise=$(grep -m1 '^ADVISE=' "$CCMORPH_TEST_LOG" || true)
+  advise=${advise#ADVISE=}
+  assert_contains "$advise" 'unknown-model limit 400k' \
+    'unknown "auto" coverage must be warned as an unprotected limit' || rc=1
+  assert_not_contains "$advise" 'trusted-model' \
+    'a sibling projection must not silence or falsely name another model' || rc=1
+
+  : > "$CCMORPH_TEST_LOG"
+  CCMORPH_WITHHOLD_FATAL=1 \
+    _ccm_launch -a gw prompt >/dev/null 2>&1 || { rm -rf "$test_home"; return 1; }
+  actual="$(<"$CCMORPH_TEST_LOG")"
+  offered=$(_ccm_offered_models "$actual")
+  assert_not_contains "$offered" 'unknown-model' \
+    'withholding removes the unknown-coverage model' || rc=1
+  assert_contains "$offered" 'trusted-model' \
+    'the genuinely projected sibling survives withholding' || rc=1
+
+  rm -rf "$test_home"
+  return $rc
+}
+
 test_the_advisory_and_the_withhold_share_one_budget() {
   local test_home
   test_home=$(mktemp -d)
@@ -8878,7 +9105,7 @@ test_a_layer_percentage_sizes_the_hazard_set() {
   test_home=$(mktemp -d)
   setup_home "$test_home"
   write_proxy_model_conf gw roomy
-  write_profile_context gw roomy=1000000 big-model=800000 small-model=500000
+  write_profile_context gw roomy=1000000 big-model=800000 small-model=64000
   mkdir -p "$HOME/.config/ccmorph/profiles/gw" "$HOME/.claude"
   printf '%s\n' '{"availableModels":["roomy","big-model","small-model"]}' \
     > "$HOME/.config/ccmorph/profiles/gw/settings.json"
@@ -8943,6 +9170,8 @@ test_the_reported_trigger_is_the_engines_own_arithmetic() {
     'a model above the engine trigger must not be called fatal' || rc=1
   assert_not_contains "$actual" 'compacts at 160k' \
     'the trigger must not be computed as a bare percentage of the budget' || rc=1
+  assert_contains "$actual" 'ADVISE=<unset>' \
+    'a covered sibling must not produce a warning' || rc=1
   rm -rf "$test_home"
   return $rc
 }
@@ -8961,7 +9190,7 @@ test_no_launch_advisory_relies_on_pre_exec_stderr() {
   printf '%s\n' \
     'type=proxy' 'base_url=http://gw.invalid' 'api_key=test-key' 'model=roomy' \
     > "$HOME/.config/ccmorph/spread.conf"
-  write_profile_context spread roomy=1000000 tiny=262144
+  write_profile_context spread roomy=1000000 tiny=64000
   # A profile whose model nothing can size, so the other launch-time advisory is
   # held to the same rule.
   printf '%s\n' \
@@ -8973,6 +9202,9 @@ test_no_launch_advisory_relies_on_pre_exec_stderr() {
   err=$(        _ccm_launch -a spread prompt 2>&1 >/dev/null)
   assert_not_contains "$err" 'compacts at' \
     'the switch warning must not go where the TUI paints over it' || rc=1
+  local actual="$(<"$CCMORPH_TEST_LOG")"
+  assert_contains "$actual" 'compacts at 784k' \
+    'the switch warning must travel in the launch advisory instead' || rc=1
 
   err=$(        _ccm_launch -a blank prompt 2>&1 >/dev/null)
   assert_not_contains "$err" 'Context limit unknown' \
@@ -9039,15 +9271,15 @@ test_the_switch_warning_caps_the_names_it_lists() {
   test_home=$(mktemp -d)
   setup_home "$test_home"
   fake_empty_model_listing
-  printf '%s\n' 'roomy=1000000' 'n1=300000' 'n2=310000' 'n3=320000' 'n4=330000' \
-    'n5=340000' > "$HOME/registry.conf"
+  printf '%s\n' 'roomy=1000000' 'n1=60000' 'n2=61000' 'n3=62000' 'n4=63000' \
+    'n5=64000' > "$HOME/registry.conf"
   mkdir -p "$HOME/.config/ccmorph/profiles/wide"
   print -r -- '{"availableModels":["roomy","n1","n2","n3","n4","n5"]}' \
     > "$HOME/.config/ccmorph/profiles/wide/settings.json"
   printf '%s\n' \
     'type=proxy' 'base_url=http://gw.invalid' 'api_key=test-key' 'model=roomy' \
     > "$HOME/.config/ccmorph/wide.conf"
-  write_profile_context wide roomy=1000000 n1=300000 n2=310000 n3=320000 n4=330000 n5=340000
+  write_profile_context wide roomy=1000000 n1=60000 n2=61000 n3=62000 n4=63000 n5=64000
   source "$CCMORPH_SOURCE"
 
   local rc=0
@@ -9100,8 +9332,14 @@ test_the_launch_hazard_advisory_matches_switch_hazard_warn() {
     _ccm_launch -a gw prompt >/dev/null 2>&1 || { rm -rf "$test_home"; return 1 }
   advise_from_record=$(grep -m1 '^ADVISE=' "$CCMORPH_TEST_LOG" || true)
   advise_from_record=${advise_from_record#ADVISE=}
-  assert_contains "$advise_from_record" '<unset>' \
-    'a default launch must stay silent at SessionStart' || rc=1
+  assert_contains "$advise_from_record" 'compacts at 784k' \
+    'a default launch must warn about the unprotected switch target' || rc=1
+  assert_contains "$advise_from_record" 'kimi-k3 limit 40k' \
+    'the folded record must name the uncovered lower model' || rc=1
+  assert_contains "$advise_from_record" 'Start a new session on a lower-limit model' \
+    'the warning must include the recovery' || rc=1
+  assert_contains "$advise_from_record" 'CCMORPH_WITHHOLD_FATAL=1' \
+    'the warning must name the opt-in hiding control' || rc=1
 
   rm -f "$CCMORPH_TEST_LOG"
   CCMORPH_WITHHOLD_FATAL=1 \
@@ -9198,7 +9436,7 @@ test_a_malformed_layer_percentage_leaves_the_injected_one_in_charge() {
   test_home=$(mktemp -d)
   setup_home "$test_home"
   write_proxy_model_conf gw roomy
-  write_profile_context gw roomy=1000000 big-model=800000 small-model=500000
+  write_profile_context gw roomy=1000000 big-model=800000 small-model=64000
   mkdir -p "$HOME/.config/ccmorph/profiles/gw" "$HOME/.claude"
   printf '%s\n' '{"availableModels":["roomy","big-model","small-model"]}' \
     > "$HOME/.config/ccmorph/profiles/gw/settings.json"
@@ -9257,6 +9495,9 @@ test_no_switch_warning_when_the_whole_route_clears_the_trigger() {
 
   assert_not_contains "$err" 'compacts at' \
     'a route whose every model clears the trigger must warn about nothing' || rc=1
+  local actual="$(<"$CCMORPH_TEST_LOG")"
+  assert_contains "$actual" 'ADVISE=<unset>' \
+    'a covered route must not emit a SessionStart advisory' || rc=1
   rm -rf "$test_home"
   return $rc
 }
@@ -13298,6 +13539,8 @@ test_a_conf_env_budget_pin_reaches_the_launch() {
 
   assert_not_contains "$actual" 'mid limit' \
     'an engine-valid exponent pin must govern, leaving the sibling safe' || rc=1
+  assert_contains "$actual" 'ADVISE=<unset>' \
+    'a safe env-pinned route must not emit a warning' || rc=1
   rm -rf "$test_home"
   return $rc
 }
@@ -13510,7 +13753,8 @@ test_the_advisory_is_valid_json() {
   test_home=$(mktemp -d)
   setup_home "$test_home"
   printf '%s\n' 'type=proxy' 'base_url=http://gw.invalid' 'api_key=test-key' 'model=small' \
-    'env.CLAUDE_CODE_MAX_OUTPUT_TOKENS=8192' > "$HOME/.config/ccmorph/gw.conf"
+    'env.CLAUDE_CODE_MAX_OUTPUT_TOKENS=8192' \
+    'env.CLAUDE_CODE_AUTO_COMPACT_WINDOW=200000' > "$HOME/.config/ccmorph/gw.conf"
   write_profile_context gw small=200000 'one"fifty'=150000
   mkdir -p "$HOME/.config/ccmorph/profiles/gw"
   printf '%s\n' '{"availableModels":["small","one\"fifty"]}' \
@@ -13872,6 +14116,9 @@ run_test test_a_non_finite_saved_budget_does_not_abort_the_launch
 run_test test_the_overlay_and_the_advisory_agree_on_the_schema
 run_test test_a_valid_saved_budget_still_beats_the_derivation
 run_test test_a_conf_pinned_ceiling_still_gets_hazard_analysis
+run_test test_a_large_launch_warns_or_guards_an_unprotected_small_sibling
+run_test test_a_pinned_ceiling_warns_without_coverage_and_honours_explicit_coverage
+run_test test_unknown_per_model_coverage_never_protects_a_model
 run_test test_the_trigger_follows_a_non_default_percentage
 run_test test_no_launch_advisory_relies_on_pre_exec_stderr
 run_test test_the_window_probe_cuts_the_marker_where_the_engine_does

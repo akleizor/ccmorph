@@ -62,6 +62,7 @@
       "ANTHROPIC_API_KEY": "k",
       "ANTHROPIC_BASE_URL": "http://127.0.0.1:45999",
       "ANTHROPIC_MODEL": "claude-sonnet-4-5",
+      "CCMORPH_ADVISE": "{\"systemMessage\":\"ccmorph: compacts at 135k; lower model limits: kimi-k3 limit 40k. Start a new session on a lower-limit model to size compaction for it. Set CCMORPH_WITHHOLD_FATAL=1 to hide these choices.\"}",
       "CCMORPH_LIB_DIR": "$HOME/.config/ccmorph/lib",
       "CCMORPH_PROFILE": "gw",
       "CCMORPH_RELAY_ID": "<minted per launch>",

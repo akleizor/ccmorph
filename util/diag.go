@@ -26,7 +26,7 @@ func reverse(s string) string {
 // invariantRecords is the two warning blocks, each keeping its own failure rules.
 // The settings are loaded once, at the top: the model record and the walk read
 // the same file and must agree (#520).
-func invariantRecords(settings, conf, profile, maxOut, budgetRaw string, no1m bool, pct string) (records []record) {
+func invariantRecords(settings, conf, profile, maxOut, budgetRaw string, no1m bool, pct string, envACW bool) (records []record) {
 	v, err := loadJSON(settings)
 	var m any
 	if err == nil {
@@ -64,11 +64,13 @@ func invariantRecords(settings, conf, profile, maxOut, budgetRaw string, no1m bo
 			return records
 		}
 	}
+	perModel, autoModel := parseModelSettings(root)
 	var lines []string
 	{
 		sz := modelSizing{profile: profile, walls: walls(profile, conf),
 			budget: digitsInt(strings.TrimSpace(budgetRaw)), pct: pctPtr(pct),
-			pinned: digitsInt(maxOut), no1m: no1m}
+			pinned: digitsInt(maxOut), no1m: no1m,
+			perModel: perModel, autoModel: autoModel, envACW: envACW}
 		for _, ev := range entries {
 			entry, ok := ev.(string)
 			if !ok {
@@ -102,6 +104,8 @@ type DiagIn struct {
 	EnvPct, MaxOut, Budget, Policy, PolicyPct, HdrKey string
 	Ceiling                                           string
 	PctInEnv, No1m, Hazard, Withheld                  bool
+	ModelACW                                          map[string]int64
+	EnvACW                                            bool
 }
 
 // LaunchDiagnostics answers every read-only question a launch asks of the merged
@@ -168,7 +172,7 @@ func LaunchDiagnostics(in DiagIn) (recs []Record) {
 
 	if runInvariant {
 		for _, r := range invariantRecords(in.Settings, in.ProfileConf, in.Profile,
-			strings.TrimSpace(in.MaxOut), in.Budget, in.No1m, pct) {
+			strings.TrimSpace(in.MaxOut), in.Budget, in.No1m, pct, in.EnvACW) {
 			emit(r.kind, r.text)
 		}
 	}
@@ -192,6 +196,7 @@ func LaunchDiagnostics(in DiagIn) (recs []Record) {
 				Sources: srcs, PctRaw: pct, RawOut: strings.TrimSpace(in.MaxOut),
 				No1m: in.No1m, Conf: conf,
 				PctInEnv: in.PctInEnv || (!pctSet && pct != ""),
+				ModelACW: in.ModelACW, EnvACW: in.EnvACW,
 			})
 			if err == nil {
 				emit("hazard", HazardMessage(rows, in.Withheld))

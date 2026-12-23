@@ -219,13 +219,101 @@ func bareID(modelID string) string {
 // probed walls, the session budget and window, the percentage and output pin in
 // force, and the 1M kill switch.
 type modelSizing struct {
-	profile string
-	walls   map[string]int64
-	budget  int64
-	window  int64
-	pct     *float64
-	pinned  int64
-	no1m    bool
+	profile   string
+	walls     map[string]int64
+	budget    int64
+	window    int64
+	pct       *float64
+	pinned    int64
+	no1m      bool
+	perModel  map[string]int64
+	autoModel map[string]bool
+	derived   map[string]int64
+	envACW    bool
+}
+
+// modelKeys are the spellings a per-model setting or projection may use for
+// entry: the raw id first, then the marker-cut id, then the real bare id.
+func modelKeys(entry string) []string {
+	t := strings.TrimSpace(entry)
+	keys := []string{t}
+	add := func(k string) {
+		if k == "" {
+			return
+		}
+		for _, have := range keys {
+			if have == k {
+				return
+			}
+		}
+		keys = append(keys, k)
+	}
+	add(modelid.CutWindowMarker(t))
+	add(bareID(t))
+	return keys
+}
+
+// modelWindow is the effective per-model autoCompactWindow for entry, if any.
+// An explicit source numeric setting wins over the launch projection; a valid
+// "auto" setting has no numeric threshold and also suppresses the derived
+// projection for that model. An env pin shadows every per-model setting.
+func (sz modelSizing) modelWindow(entry string) (int64, bool) {
+	if sz.envACW {
+		return 0, false
+	}
+	keys := modelKeys(entry)
+	for _, k := range keys {
+		if v, ok := sz.perModel[k]; ok {
+			return v, true
+		}
+		if sz.autoModel[k] {
+			return 0, true
+		}
+	}
+	for _, k := range keys {
+		if v, ok := sz.derived[k]; ok {
+			return v, true
+		}
+	}
+	return 0, false
+}
+
+// parseModelSettings reads valid numeric modelSettings.<m>.autoCompactWindow
+// values and records valid "auto" values separately. Invalid or absent values
+// are not coverage.
+func parseModelSettings(root *ordjson.Obj) (nums map[string]int64, autos map[string]bool) {
+	ms := asObj(getKey(root, "modelSettings"))
+	if ms == nil {
+		return nil, nil
+	}
+	for _, k := range ms.Keys() {
+		entry := asObj(getKey(ms, k))
+		if entry == nil {
+			continue
+		}
+		v, has := entry.Get("autoCompactWindow")
+		if !has {
+			continue
+		}
+		key := strings.TrimSpace(k)
+		if key == "" {
+			continue
+		}
+		if s, ok := v.(string); ok && s == "auto" {
+			if autos == nil {
+				autos = map[string]bool{}
+			}
+			autos[key] = true
+			continue
+		}
+		if n, ok := settingscompose.ModelACWTokens(v); ok {
+			if nums == nil {
+				nums = map[string]int64{}
+			}
+			nums[key] = n
+		}
+	}
+	return nums, autos
 }
 
 // engineModel is the engine's per-model answer for one offered id — the one walk
@@ -262,6 +350,9 @@ func engineModel(sz modelSizing, entry string) (bare string, wall, trigger int64
 	if sz.budget != 0 {
 		ceil = min(ceil, sz.budget)
 	}
+	if w, ok := sz.modelWindow(entry); ok && w > 0 && (ceil == 0 || w < ceil) {
+		ceil = w
+	}
 	usable := ceil - min(ceil, engineReserve(entry, sz.pinned))
 	return bare, wall, engineTrigger(usable, sz.pct), considered
 }
@@ -273,6 +364,8 @@ type HazardIn struct {
 	No1m                     bool
 	Conf                     string
 	PctInEnv                 bool
+	ModelACW                 map[string]int64
+	EnvACW                   bool
 }
 
 // hazardRows is the whole calculation behind the switch advisory: the trigger,
@@ -321,7 +414,9 @@ func hazardRows(in HazardIn) ([]string, error) {
 		return nil, nil
 	}
 	w := walls(in.Profile, in.Conf)
-	sz := modelSizing{profile: in.Profile, walls: w, budget: budget, window: window, pct: pct, pinned: rawOut, no1m: in.No1m}
+	perModel, autoModel := parseModelSettings(doc)
+	sz := modelSizing{profile: in.Profile, walls: w, budget: budget, window: window, pct: pct, pinned: rawOut, no1m: in.No1m,
+		perModel: perModel, autoModel: autoModel, derived: in.ModelACW, envACW: in.EnvACW}
 	// Deduped on (bare, trigger) rather than the ceiling it came from: the wall
 	// is a function of the bare id and the verdict of (wall, trigger), so two
 	// offered variants that agree on both — a bare/[1m] pair whose floors
@@ -334,10 +429,11 @@ func hazardRows(in HazardIn) ([]string, error) {
 	seen := map[seenKey]bool{}
 	named := map[string]bool{}
 	type row struct {
-		wall int64
-		name string
+		wall, trigger int64
+		name          string
 	}
 	var rows []row
+	var header int64
 	for _, mv := range offered {
 		m, ok := mv.(string)
 		if !ok {
@@ -357,7 +453,10 @@ func hazardRows(in HazardIn) ([]string, error) {
 		seen[k] = true
 		if wall < triggerM && !named[bare] {
 			named[bare] = true
-			rows = append(rows, row{wall, bare})
+			rows = append(rows, row{wall, triggerM, bare})
+			if triggerM > header {
+				header = triggerM
+			}
 		}
 	}
 	if len(rows) == 0 {
@@ -369,7 +468,7 @@ func hazardRows(in HazardIn) ([]string, error) {
 		}
 		return rows[i].name > rows[j].name
 	})
-	out := []string{strconv.FormatInt(trigger, 10)}
+	out := []string{strconv.FormatInt(header, 10)}
 	for _, r := range rows {
 		out = append(out, fmt.Sprintf("%d\t%s", r.wall, r.name))
 	}
@@ -387,11 +486,10 @@ func getKey(o *ordjson.Obj, k string) any {
 func kTokens(n int64) string { return fmt.Sprintf("%dk", int64(math.RoundToEven(float64(n)/1000))) }
 
 // HazardMessage words hazard rows (trigger first, largest wall first) for the
-// SessionStart advisory when CCMORPH_WITHHOLD_FATAL=1 actively hid models from
-// /model. Normal launches stay silent: per-model autoCompactWindow handles
-// mid-session switches without an intrusive startup banner.
+// SessionStart advisory: a warning with a recovery by default, or the shorter
+// withheld wording when CCMORPH_WITHHOLD_FATAL=1 hid the models from /model.
 func HazardMessage(rows []string, withheld bool) string {
-	if !withheld || len(rows) < 2 {
+	if len(rows) < 2 {
 		return ""
 	}
 	trigger, err := strconv.ParseInt(strings.TrimSpace(rows[0]), 10, 64)
@@ -416,9 +514,24 @@ func HazardMessage(rows []string, withheld bool) string {
 		if i == 3 {
 			break
 		}
-		shown = append(shown, fmt.Sprintf("%s (%s)", n.name, kTokens(n.wall)))
+		shown = append(shown, fmt.Sprintf("%s limit %s", n.name, kTokens(n.wall)))
 	}
 	more := ""
+	if len(named) > 3 {
+		more = fmt.Sprintf(" +%d smaller", len(named)-3)
+	}
+	list := strings.Join(shown, ", ")
+	if !withheld {
+		return fmt.Sprintf("compacts at %s; lower model limits: %s%s. Start a new session on a lower-limit model to size compaction for it. Set CCMORPH_WITHHOLD_FATAL=1 to hide these choices.", kTokens(trigger), list, more)
+	}
+	shown = nil
+	for i, n := range named {
+		if i == 3 {
+			break
+		}
+		shown = append(shown, fmt.Sprintf("%s (%s)", n.name, kTokens(n.wall)))
+	}
+	more = ""
 	if len(named) > 3 {
 		more = fmt.Sprintf(" +%d more", len(named)-3)
 	}

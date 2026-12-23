@@ -60,17 +60,20 @@ func TestEngineTriggerDividesBeforeMultiplying(t *testing.T) {
 func TestHazardMessage(t *testing.T) {
 	t.Parallel()
 	rows := []string{"135000", "40000\tkimi-k3"}
-	if got := HazardMessage(rows, false); got != "" {
-		t.Fatalf("expected silent default hazard message, got %q", got)
+	if got, want := HazardMessage(rows, false), "compacts at 135k; lower model limits: kimi-k3 limit 40k. Start a new session on a lower-limit model to size compaction for it. Set CCMORPH_WITHHOLD_FATAL=1 to hide these choices."; got != want {
+		t.Fatalf("default advisory = %q, want %q", got, want)
 	}
 	if got := HazardMessage(rows, true); got != "hid kimi-k3 (40k) from /model (limit < 135k compact threshold)" {
 		t.Fatal(got)
 	}
 	many := append([]string{"100000"}, "5000\ta", "4000\tb", "3000\tc", "2000\td", "1000\te")
+	if got, want := HazardMessage(many, false), "compacts at 100k; lower model limits: a limit 5k, b limit 4k, c limit 3k +2 smaller. Start a new session on a lower-limit model to size compaction for it. Set CCMORPH_WITHHOLD_FATAL=1 to hide these choices."; got != want {
+		t.Fatalf("default many = %q, want %q", got, want)
+	}
 	if got := HazardMessage(many, true); got != "hid a (5k), b (4k), c (3k) +2 more from /model (limit < 100k compact threshold)" {
 		t.Fatal(got)
 	}
-	if HazardMessage([]string{"1"}, true) != "" {
+	if HazardMessage([]string{"1"}, true) != "" || HazardMessage([]string{"1"}, false) != "" {
 		t.Fatal("a trigger alone says nothing")
 	}
 }

@@ -69,6 +69,10 @@ func (l *launcher) compactionPercent() (string, bool) {
 }
 
 func (l *launcher) hazardSet(name, budget, ceiling, settings string, penv []string) []string {
+	return l.hazardSetWithCoverage(name, budget, ceiling, settings, penv, nil, false)
+}
+
+func (l *launcher) hazardSetWithCoverage(name, budget, ceiling, settings string, penv []string, modelACW map[string]int64, envACW bool) []string {
 	sources := []string{settings}
 	if settings == "" {
 		sources = l.settingsSources(name)
@@ -83,7 +87,7 @@ func (l *launcher) hazardSet(name, budget, ceiling, settings string, penv []stri
 	pct, maxout, no1m := l.triggerEnv(penv)
 	rows, err := util.HazardSet(util.HazardIn{Profile: name, Budget: budget, Ceiling: ceiling, Sources: sources,
 		PctRaw: pct, RawOut: strings.TrimSpace(maxout), No1m: no1m != "", Conf: l.conf(name),
-		PctInEnv: envHas(penv, "CLAUDE_AUTOCOMPACT_PCT_OVERRIDE")})
+		PctInEnv: envHas(penv, "CLAUDE_AUTOCOMPACT_PCT_OVERRIDE"), ModelACW: modelACW, EnvACW: envACW})
 	if err != nil {
 		fmt.Fprintln(os.Stderr, err)
 		return nil
@@ -252,8 +256,13 @@ func (l *launcher) contextEnv(name string, penv []string, explicit, defaultModel
 	pmodelKey := modelid.CutWindowMarker(pmodel)
 	modelCovered := modelACW != nil && modelACW[pmodelKey] >= 100_000
 	injectEnvACW := (explicit != "" || resumeCarried) && derived != "" && userACW == "" && !modelCovered
+	envACWActive := false
+	if envACW != "" {
+		_, envACWActive = util.EngineInt(envACW)
+	}
+	acwShadow := envACWActive || injectEnvACW
 	withhold := withheld() == "1"
-	diag := l.diagnostics(name, pctInEnv, pct, maxout, no1m, pacw, policyPct, hdrKey, withhold, pceil, routeKeys)
+	diag := l.diagnostics(name, pctInEnv, pct, maxout, no1m, pacw, policyPct, hdrKey, true, pceil, routeKeys, modelACW, acwShadow)
 	pctSet, hazardDone := false, false
 	hazardMsg, userHdrs := "", ""
 	l.chosen = map[string]bool{}
@@ -297,15 +306,13 @@ func (l *launcher) contextEnv(name string, penv []string, explicit, defaultModel
 		}
 	}
 	var advisories []string
-	if withhold {
-		if hazardDone {
-			if hazardMsg != "" {
-				advisories = append(advisories, hazardMsg)
-			}
-		} else if rows := l.hazardSet(name, pacw, pceil, "", penv); len(rows) > 0 {
-			if msg := util.HazardMessage(rows, true); msg != "" {
-				advisories = append(advisories, msg)
-			}
+	if hazardDone {
+		if hazardMsg != "" {
+			advisories = append(advisories, hazardMsg)
+		}
+	} else if rows := l.hazardSetWithCoverage(name, pacw, pceil, "", penv, modelACW, acwShadow); len(rows) > 0 {
+		if msg := util.HazardMessage(rows, withhold); msg != "" {
+			advisories = append(advisories, msg)
 		}
 	}
 	l.reportInvariant(name, invariant)
@@ -378,7 +385,7 @@ func (l *launcher) contextEnv(name string, penv []string, explicit, defaultModel
 	if os.Getenv("CCMORPH_WITHHOLD_FATAL") == "1" {
 		gen := filepath.Join(l.profileDirs, name, settingscompose.GeneratedFile)
 		if paths.IsFile(gen) {
-			if rows := l.hazardSet(name, pacw, pceil, gen, penv); len(rows) > 1 {
+			if rows := l.hazardSetWithCoverage(name, pacw, pceil, gen, penv, modelACW, acwShadow); len(rows) > 1 {
 				util.WithholdFatal(gen, rows[1:], pmodel)
 			}
 		}
@@ -492,7 +499,7 @@ func (l *launcher) awaitProbes() {
 // settings layers and the profile's files in one core call: NUL-framed
 // `<kind>\t<text>` records. The invariant half reads only a regular
 // settings.json beside an existing conf.
-func (l *launcher) diagnostics(name string, pctInEnv bool, pct, maxout, no1m, budget, policyPct, hdrKey string, hazard bool, ceiling string, routeKeys []string) []util.Record {
+func (l *launcher) diagnostics(name string, pctInEnv bool, pct, maxout, no1m, budget, policyPct, hdrKey string, hazard bool, ceiling string, routeKeys []string, modelACW map[string]int64, envACW bool) []util.Record {
 	settings := filepath.Join(l.profileDirs, name, settingscompose.GeneratedFile)
 	if fi, err := os.Lstat(settings); err != nil || !fi.Mode().IsRegular() || !paths.IsFile(l.conf(name)) {
 		settings = ""
@@ -501,7 +508,8 @@ func (l *launcher) diagnostics(name string, pctInEnv bool, pct, maxout, no1m, bu
 		Keys: append(append([]string{}, routeKeys...), l.tuning...), Paths: l.settingsSources(name),
 		Settings: settings, ProfileConf: l.conf(name), Profile: name, EnvPct: pct, MaxOut: maxout, Budget: budget,
 		Policy: l.policy, PolicyPct: policyPct, HdrKey: hdrKey, Ceiling: ceiling,
-		PctInEnv: pctInEnv, No1m: no1m != "", Hazard: hazard, Withheld: withheld() == "1"})
+		PctInEnv: pctInEnv, No1m: no1m != "", Hazard: hazard, Withheld: withheld() == "1",
+		ModelACW: modelACW, EnvACW: envACW})
 }
 
 // reportInvariant prints the disguised-id and refuse-before-compaction warnings,

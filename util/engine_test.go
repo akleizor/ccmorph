@@ -32,9 +32,43 @@ func TestHazardRecordAndTheFallbackAgree(t *testing.T) {
 	if !strings.Contains(fromRecord, "hid kimi-k3 (40k) from /model") {
 		t.Fatal(fromRecord)
 	}
-	// Normal (non-withheld) launches stay silent at SessionStart.
-	if got := HazardMessage(rows, false); got != "" {
-		t.Fatalf("expected silent non-withheld advisory, got %q", got)
+	// The default advisory warns with a recovery and agrees across both surfaces.
+	var defaultRecord string
+	for _, r := range LaunchDiagnostics(DiagIn{Paths: []string{layer}, ProfileConf: conf, Profile: "gw", PolicyPct: "75", Budget: "1000000", Hazard: true}) {
+		if r.Kind == "hazard" {
+			defaultRecord = r.Text
+		}
+	}
+	fromDefault := HazardMessage(rows, false)
+	if fromDefault == "" || defaultRecord != fromDefault {
+		t.Fatalf("default record %q, fallback %q", defaultRecord, fromDefault)
+	}
+	if !strings.Contains(fromDefault, "compacts at 735k; lower model limits: kimi-k3 limit 40k") || !strings.Contains(fromDefault, "Start a new session") {
+		t.Fatal(fromDefault)
+	}
+}
+
+// The fold passes the launch's per-model projections and env-pin shadow through
+// to the shared hazard decision, exactly as the fallback and withhold do.
+func TestHazardRecordHonoursPerModelCoverage(t *testing.T) {
+	conf, layer := hazardWorld(t, "big=900000 small=400000 covered=400000", `{"availableModels":["big","small","covered"]}`)
+	read := func(in DiagIn) string {
+		in.Profile, in.ProfileConf, in.Paths = "gw", conf, []string{layer}
+		in.PolicyPct, in.Budget, in.Ceiling, in.Hazard = "80", "900000", "900000", true
+		for _, r := range LaunchDiagnostics(in) {
+			if r.Kind == "hazard" {
+				return r.Text
+			}
+		}
+		return ""
+	}
+	withCoverage := read(DiagIn{ModelACW: map[string]int64{"covered": 400000}})
+	if strings.Contains(withCoverage, "covered") || !strings.Contains(withCoverage, "small limit 400k") {
+		t.Fatalf("projected model must not be named; got %q", withCoverage)
+	}
+	shadowed := read(DiagIn{ModelACW: map[string]int64{"covered": 400000}, EnvACW: true})
+	if !strings.Contains(shadowed, "covered limit 400k") || !strings.Contains(shadowed, "small limit 400k") {
+		t.Fatalf("an env pin must shadow per-model coverage; got %q", shadowed)
 	}
 }
 

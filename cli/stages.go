@@ -70,7 +70,7 @@ var stages = map[string]func(l *launcher, args []string) int{
 		if a[5] == "" {
 			a[5] = "1"
 		}
-		l.reportInvariant(a[0], l.diagnostics(a[0], a[5] == "1", a[1], a[2], a[3], a[4], "", "", false, "", nil))
+		l.reportInvariant(a[0], l.diagnostics(a[0], a[5] == "1", a[1], a[2], a[3], a[4], "", "", false, "", nil, nil, false))
 		return 0
 	},
 	"--launch-window": func(l *launcher, args []string) int { // <profile> [model]
