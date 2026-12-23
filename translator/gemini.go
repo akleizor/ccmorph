@@ -38,7 +38,7 @@ func geminiImage(b object) object {
 	return nil
 }
 
-func geminiContents(s *sidecar, model string, history []any) []object {
+func geminiContents(s *sidecar, model string, history []any) ([]object, error) {
 	names := map[string]string{}
 	var contents []object
 	var results, parts []object
@@ -79,11 +79,38 @@ func geminiContents(s *sidecar, model string, history []any) []object {
 				parts = append(parts, object{"functionCall": object{"id": id, "name": name, "args": args}, "thoughtSignature": sig})
 			case "tool_result":
 				id := str(b["tool_use_id"])
+				contentParts, err := toolResultParts(id, b["content"])
+				if err != nil {
+					return nil, err
+				}
 				name := names[id]
 				text := textOf(b["content"])
 				if name == "" { // Truncated history: never invent a function name.
-					if text != "" {
-						parts = append(parts, object{"text": text})
+					var images []object
+					for _, p := range contentParts {
+						if p.kind == "image" {
+							if image := geminiImage(p.image); image != nil {
+								images = append(images, image)
+							}
+						}
+					}
+					if len(images) == 0 {
+						if text != "" {
+							parts = append(parts, object{"text": text})
+						}
+						continue
+					}
+					for _, p := range contentParts {
+						switch p.kind {
+						case "text":
+							if p.text != "" {
+								parts = append(parts, object{"text": p.text})
+							}
+						case "image":
+							if image := geminiImage(p.image); image != nil {
+								parts = append(parts, image)
+							}
+						}
 					}
 					continue
 				}
@@ -93,9 +120,9 @@ func geminiContents(s *sidecar, model string, history []any) []object {
 				}
 				result := object{"id": id, "name": name, "response": resp}
 				var images []object
-				for _, item := range blocks(b["content"]) {
-					if block := obj(item); block["type"] == "image" {
-						if image := geminiImage(block); image != nil {
+				for _, p := range contentParts {
+					if p.kind == "image" {
+						if image := geminiImage(p.image); image != nil {
 							images = append(images, image)
 						}
 					}
@@ -112,7 +139,7 @@ func geminiContents(s *sidecar, model string, history []any) []object {
 		}
 	}
 	flush()
-	return contents
+	return contents, nil
 }
 
 // Only filter schema keywords. A user property named e.g. "additionalProperties"
@@ -146,8 +173,12 @@ func geminiSchema(v any) any {
 	return v
 }
 
-func (geminiCodec) translate(s *sidecar, route ModelRoute, in object) object {
-	out := object{"contents": geminiContents(s, route.Name, array(in["messages"]))}
+func (geminiCodec) translate(s *sidecar, route ModelRoute, in object) (object, error) {
+	contents, err := geminiContents(s, route.Name, array(in["messages"]))
+	if err != nil {
+		return nil, err
+	}
+	out := object{"contents": contents}
 	if system := textOf(in["system"]); system != "" {
 		out["systemInstruction"] = object{"parts": []object{{"text": system}}}
 	}
@@ -203,7 +234,7 @@ func (geminiCodec) translate(s *sidecar, route ModelRoute, in object) object {
 	if len(gen) > 0 {
 		out["generationConfig"] = gen
 	}
-	return out
+	return out, nil
 }
 
 type geminiTurn struct {

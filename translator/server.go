@@ -233,7 +233,12 @@ func (s *server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 		target = cd.endpoint(c, route, body["stream"] == true)
 	}
-	payload, _ := json.Marshal(translateRequest(cd, c.cache, route, body))
+	translated, err := translateRequestErr(cd, c.cache, route, body)
+	if err != nil {
+		sendJSON(w, 400, failure(400, err.Error()))
+		return
+	}
+	payload, _ := json.Marshal(translated)
 	resp, err := c.forward(r, target, route.Dialect, payload)
 	if err != nil {
 		sendJSON(w, 502, failure(502, "gateway request failed"))

@@ -73,6 +73,7 @@ var dataKeyOwners = map[string]string{
 	"agyadapter/agyadapter.go attachBase64Media": "an image or document content block's base64 source.data in an Anthropic /v1/messages request, not a /v1/models listing",
 	"translator/gemini.go geminiImage":           "base64 source.data of a Messages image block, not a model listing",
 	"translator/codec.go imageURL":               "base64 source.data of a Messages image block, not a model listing",
+	"translator/codec.go toolResultParts":        "validates base64 source.data inside a Messages tool_result image block, not a model listing",
 	"quirks/image.go repairImageBlock":           "an image content block's base64 source.data in an Anthropic /v1/messages request, not a /v1/models listing",
 	"quota/balance.go balanceReaders":            "Moonshot's and SiliconFlow's balance replies (balanceField paths), not a /v1/models listing",
 	"quota/balance.go openrouterBalance":         "OpenRouter's credits reply, not a /v1/models listing",
