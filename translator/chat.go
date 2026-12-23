@@ -3,6 +3,7 @@ package translator
 import (
 	"bytes"
 	"encoding/json"
+	"fmt"
 	"io"
 	"maps"
 	"strings"
@@ -29,7 +30,7 @@ func (chatCodec) endpoint(c *snapshot, _ ModelRoute, _ bool) string {
 	return c.OpenAIBase + "/chat/completions"
 }
 
-func (c chatCodec) translate(s *sidecar, route ModelRoute, in object) object {
+func (c chatCodec) translate(s *sidecar, route ModelRoute, in object) (object, error) {
 	out := object{"model": route.Name}
 	copySharedParams(in, out)
 	if e := effort(in); e != "" && c.reasoning {
@@ -50,25 +51,40 @@ func (c chatCodec) translate(s *sidecar, route ModelRoute, in object) object {
 	if system := textOf(in["system"]); system != "" {
 		messages = append(messages, object{"role": "system", "content": system})
 	}
-	out["messages"] = collectMessages(
+	messages, err := collectMessages(
 		messages,
 		history,
 		func(bs []any) []object { return chatAssistant(s, route, bs) },
 		chatUser,
 	)
+	if err != nil {
+		return nil, err
+	}
+	out["messages"] = messages
 
 	translateTools(in, out, func(fn object) object {
 		return object{"type": "function", "function": fn}
 	})
-	return out
+	return out, nil
 }
 
-func chatUser(bs []any) (outputs []object, userMsg object) {
+func chatUser(bs []any) ([]object, object, error) {
+	var outputs []object
 	var parts []object
 	for _, raw := range bs {
 		b := obj(raw)
 		switch b["type"] {
 		case "tool_result":
+			id := str(b["tool_use_id"])
+			contentParts, err := toolResultParts(id, b["content"])
+			if err != nil {
+				return nil, nil, err
+			}
+			for _, p := range contentParts {
+				if p.kind == "image" {
+					return nil, nil, fmt.Errorf("tool_result %q contains an image that the chat dialect cannot represent in an OpenAI Chat Completions tool message; use the responses or gemini dialect for this route or send the image as a user image", id)
+				}
+			}
 			outputs = append(outputs, object{
 				"role":         "tool",
 				"tool_call_id": b["tool_use_id"],
@@ -81,13 +97,13 @@ func chatUser(bs []any) (outputs []object, userMsg object) {
 		}
 	}
 	if len(parts) == 0 {
-		return outputs, nil
+		return outputs, nil, nil
 	}
 	m := object{"role": "user", "content": parts}
 	if len(parts) == 1 && parts[0]["type"] == "text" {
 		m["content"] = parts[0]["text"]
 	}
-	return outputs, m
+	return outputs, m, nil
 }
 
 func chatAssistant(s *sidecar, route ModelRoute, bs []any) []object {

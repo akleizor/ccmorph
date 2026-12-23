@@ -29,7 +29,7 @@ func (responsesCodec) endpoint(c *snapshot, _ ModelRoute, _ bool) string {
 	return c.OpenAIBase + "/responses"
 }
 
-func (responsesCodec) translate(s *sidecar, route ModelRoute, in object) object {
+func (responsesCodec) translate(s *sidecar, route ModelRoute, in object) (object, error) {
 	out := object{
 		"model":   route.Name,
 		"store":   false,
@@ -47,30 +47,60 @@ func (responsesCodec) translate(s *sidecar, route ModelRoute, in object) object 
 	}
 
 	history := array(in["messages"])
-	out["input"] = collectMessages(
+	input, err := collectMessages(
 		make([]object, 0, len(history)),
 		history,
 		func(bs []any) []object { return responsesAssistant(s, route, bs) },
 		responsesUser,
 	)
+	if err != nil {
+		return nil, err
+	}
+	out["input"] = input
 
 	translateTools(in, out, func(fn object) object {
 		fn["type"] = "function"
 		return fn
 	})
-	return out
+	return out, nil
 }
 
-func responsesUser(bs []any) (outputs []object, userMsg object) {
+func responsesUser(bs []any) ([]object, object, error) {
+	var outputs []object
 	var parts []object
 	for _, raw := range bs {
 		b := obj(raw)
 		switch b["type"] {
 		case "tool_result":
+			id := str(b["tool_use_id"])
+			contentParts, err := toolResultParts(id, b["content"])
+			if err != nil {
+				return nil, nil, err
+			}
+			hasImage := false
+			for _, p := range contentParts {
+				if p.kind == "image" {
+					hasImage = true
+					break
+				}
+			}
+			var output any = textOf(b["content"])
+			if hasImage {
+				ordered := make([]object, 0, len(contentParts))
+				for _, p := range contentParts {
+					switch p.kind {
+					case "text":
+						ordered = append(ordered, object{"type": "input_text", "text": p.text})
+					case "image":
+						ordered = append(ordered, object{"type": "input_image", "image_url": imageURL(p.image)})
+					}
+				}
+				output = ordered
+			}
 			outputs = append(outputs, object{
 				"type":    "function_call_output",
 				"call_id": b["tool_use_id"],
-				"output":  textOf(b["content"]),
+				"output":  output,
 			})
 		case "text":
 			parts = append(parts, object{"type": "input_text", "text": b["text"]})
@@ -79,9 +109,9 @@ func responsesUser(bs []any) (outputs []object, userMsg object) {
 		}
 	}
 	if len(parts) == 0 {
-		return outputs, nil
+		return outputs, nil, nil
 	}
-	return outputs, object{"type": "message", "role": "user", "content": parts}
+	return outputs, object{"type": "message", "role": "user", "content": parts}, nil
 }
 
 func responsesAssistant(s *sidecar, route ModelRoute, bs []any) []object {

@@ -18,7 +18,7 @@ import (
 // registering it in dialectCodec — no shared state or sidecar schema changes.
 type codec interface {
 	endpoint(c *snapshot, _ ModelRoute, _ bool) string
-	translate(s *sidecar, route ModelRoute, in object) object
+	translate(s *sidecar, route ModelRoute, in object) (object, error)
 	complete(t *turn, out object)
 	stream(t *turn, r io.Reader)
 }
@@ -86,6 +86,42 @@ func imageURL(b object) string {
 	return str(src["url"])
 }
 
+type toolResultPart struct {
+	kind  string
+	text  string
+	image object
+}
+
+// toolResultParts reads Anthropic tool_result content in order. Unlike textOf
+// it keeps images, rejecting sources the outbound dialects cannot encode so a
+// tool result never silently loses one.
+func toolResultParts(id string, content any) ([]toolResultPart, error) {
+	var parts []toolResultPart
+	for _, raw := range blocks(content) {
+		b := obj(raw)
+		switch b["type"] {
+		case "text":
+			parts = append(parts, toolResultPart{kind: "text", text: str(b["text"])})
+		case "image":
+			src := obj(b["source"])
+			switch src["type"] {
+			case "base64":
+				if str(src["media_type"]) == "" || str(src["data"]) == "" {
+					return nil, fmt.Errorf("tool_result %q contains a base64 image missing media_type or data", id)
+				}
+			case "url":
+				if str(src["url"]) == "" {
+					return nil, fmt.Errorf("tool_result %q contains a url image with no url", id)
+				}
+			default:
+				return nil, fmt.Errorf("tool_result %q contains an image with unsupported source type %q; supported tool_result image sources are base64 and url", id, str(src["type"]))
+			}
+			parts = append(parts, toolResultPart{kind: "image", image: b})
+		}
+	}
+	return parts, nil
+}
+
 func effort(in object) string {
 	thinking := obj(in["thinking"])
 	if thinking["type"] == "disabled" {
@@ -130,7 +166,7 @@ func prepareInbound(route ModelRoute, in object) {
 	}
 }
 
-func translateRequest(cd codec, s *sidecar, route ModelRoute, in object) object {
+func translateRequestErr(cd codec, s *sidecar, route ModelRoute, in object) (object, error) {
 	prepareInbound(route, in)
 	if cd != nil {
 		return cd.translate(s, route, in)
@@ -138,7 +174,15 @@ func translateRequest(cd codec, s *sidecar, route ModelRoute, in object) object 
 	if route.Nothink {
 		in["thinking"] = object{"type": "disabled"}
 	}
-	return in
+	return in, nil
+}
+
+// translateRequest keeps the object-only helper used by tests. Request serving
+// uses translateRequestErr so an unrepresentable tool_result is an actionable
+// 400 instead of a silently truncated provider request.
+func translateRequest(cd codec, s *sidecar, route ModelRoute, in object) object {
+	out, _ := translateRequestErr(cd, s, route, in)
+	return out
 }
 
 // collectMessages walks Anthropic messages and keeps consecutive user/tool
@@ -147,8 +191,8 @@ func collectMessages(
 	out []object,
 	history []any,
 	onAssistant func(bs []any) []object,
-	onUser func(bs []any) (outputs []object, userMsg object),
-) []object {
+	onUser func(bs []any) (outputs []object, userMsg object, err error),
+) ([]object, error) {
 	var pending []object
 	flush := func() {
 		out = append(out, pending...)
@@ -162,14 +206,17 @@ func collectMessages(
 			out = append(out, onAssistant(bs)...)
 			continue
 		}
-		outputs, msg := onUser(bs)
+		outputs, msg, err := onUser(bs)
+		if err != nil {
+			return nil, err
+		}
 		out = append(out, outputs...)
 		if msg != nil {
 			pending = append(pending, msg)
 		}
 	}
 	flush()
-	return out
+	return out, nil
 }
 
 func copySharedParams(in, out object) {
