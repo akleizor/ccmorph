@@ -140,10 +140,9 @@ func UnservedMappings(conf, listing string) []UnservedMapping {
 }
 
 // UnservedMappingNote is the launch's one line for such a mapping: what it
-// names, why it fails, and the one place to repair it.
+// names and where to update it.
 func UnservedMappingNote(name, conf string, m UnservedMapping) string {
-	return name + " maps env." + m.Key + "=" + m.Model + ", which this route does not serve; that mapping fails when Claude Code uses it — set a served id on env." +
-		m.Key + " in " + conf + " (ccmorph models " + name + " lists what it serves)"
+	return name + ": env." + m.Key + "=" + m.Model + " is not served — update " + conf
 }
 
 // NoUsableModelFix is the repair when the gateway's model list names no chat

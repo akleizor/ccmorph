@@ -82,7 +82,7 @@ func invariantRecords(settings, conf, profile, maxOut, budgetRaw string, no1m bo
 				continue
 			}
 			if ceiling < trigger {
-				lines = append(lines, fmt.Sprintf("%s holds %d but compaction starts at %d", bare, ceiling, trigger))
+				lines = append(lines, fmt.Sprintf("%s limit %s is below its %s compaction threshold", bare, kTokens(ceiling), kTokens(trigger)))
 			}
 		}
 	}

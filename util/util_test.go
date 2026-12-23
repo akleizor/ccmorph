@@ -56,17 +56,17 @@ func TestEngineTriggerDividesBeforeMultiplying(t *testing.T) {
 
 func TestHazardMessage(t *testing.T) {
 	rows := []string{"135000", "40000\tkimi-k3"}
-	if got := HazardMessage(rows, false); !strings.HasPrefix(got, "compacts at 135k; lower model limits: kimi-k3 limit 40k.") {
-		t.Fatal(got)
+	if got := HazardMessage(rows, false); got != "" {
+		t.Fatalf("expected silent default hazard message, got %q", got)
 	}
-	if got := HazardMessage(rows, true); !strings.Contains(got, "hidden from /model: kimi-k3 limit 40k.") {
+	if got := HazardMessage(rows, true); got != "hid kimi-k3 (40k) from /model (limit < 135k compact threshold)" {
 		t.Fatal(got)
 	}
 	many := append([]string{"100000"}, "5000\ta", "4000\tb", "3000\tc", "2000\td", "1000\te")
-	if got := HazardMessage(many, false); !strings.Contains(got, "a limit 5k, b limit 4k, c limit 3k +2 smaller.") {
+	if got := HazardMessage(many, true); got != "hid a (5k), b (4k), c (3k) +2 more from /model (limit < 100k compact threshold)" {
 		t.Fatal(got)
 	}
-	if HazardMessage([]string{"1"}, false) != "" {
+	if HazardMessage([]string{"1"}, true) != "" {
 		t.Fatal("a trigger alone says nothing")
 	}
 }

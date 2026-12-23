@@ -53,12 +53,26 @@ var reachListing = util.ReachListing
 // same reason.
 var reachGatewayStatus = util.ReachGatewayStatus
 
-// gatewayProgress is the one line a gateway reachability wait says while it is
-// still waiting, shared by the launch's question and a hop's.
-func gatewayProgress(name string) func() {
-	return func() {
-		fmt.Fprintf(os.Stderr, "ccmorph: Checking '%s' gateway (up to %ds); Ctrl-C to cancel.\n", name, util.ReachBoundSeconds())
+// gatewayProgress returns the reachability wait progress callback and its
+// cleanup. On an interactive TTY the line is transient and erased when the
+// probe finishes so a healthy launch leaves no terminal clutter.
+func gatewayProgress(name string) (onProgress func(), clear func()) {
+	shown := false
+	tty := isTTY(2)
+	onProgress = func() {
+		shown = true
+		if tty {
+			fmt.Fprintf(os.Stderr, "\rccmorph: connecting to '%s' (up to %ds, Ctrl-C to cancel)…", name, util.ReachBoundSeconds())
+			return
+		}
+		fmt.Fprintf(os.Stderr, "ccmorph: connecting to '%s' (up to %ds, Ctrl-C to cancel)\n", name, util.ReachBoundSeconds())
 	}
+	clear = func() {
+		if shown && tty {
+			fmt.Fprint(os.Stderr, "\r\033[2K")
+		}
+	}
+	return onProgress, clear
 }
 
 // gatewayStrip names the environment keys a gateway request must not carry:
@@ -250,24 +264,20 @@ func (l *launcher) resolveLaunch(name string, interactive, native bool, argv []s
 				tag = f["provider"]
 			}
 		}
-		// The launch is the last moment to say what the masking setting does
-		// before a session sends its first secret (#293). needsAdapter is the
-		// route the shim fronts, and the shim is what masks — and refuses a
-		// value that is neither on nor off, so the notice names a refused value
-		// instead of reading it as off (#411).
+		// Healthy masking stays silent on stderr (logged to ccmorph.log and
+		// reported by ccmorph doctor). Warn only when CCMORPH_MASK is invalid
+		// or inactive on a route without a shim (#293, #411).
 		if on, bad := util.MaskOn(f["env.CCMORPH_MASK"]); on || bad {
+			v := f["env.CCMORPH_MASK"]
 			switch {
 			case bad && needsAdapter:
-				fmt.Fprintf(os.Stderr, "%sccmorph: env.CCMORPH_MASK=%s is refused (must be 1 or 0) — a launch that starts the shim stops there%s\n",
-					l.dim, f["env.CCMORPH_MASK"], l.reset)
+				l.warn("invalid env.CCMORPH_MASK=" + v + " (expected 1 or 0); shim will refuse launch")
 			case bad:
-				fmt.Fprintf(os.Stderr, "%sccmorph: env.CCMORPH_MASK=%s is not 1 or 0; this route starts no shim, so nothing is masked%s\n",
-					l.dim, f["env.CCMORPH_MASK"], l.reset)
+				l.warn("invalid env.CCMORPH_MASK=" + v + " (expected 1 or 0); masking inactive on this route")
 			case needsAdapter:
-				fmt.Fprintf(os.Stderr, "%sccmorph: masking on — secrets reach the endpoint as placeholders%s\n", l.dim, l.reset)
+				l.log("masking on profile=" + name)
 			default:
-				fmt.Fprintf(os.Stderr, "%sccmorph: env.CCMORPH_MASK=%s is set, but nothing is masked on this route — it reaches its backend without ccmorph's shim%s\n",
-					l.dim, f["env.CCMORPH_MASK"], l.reset)
+				l.warn("env.CCMORPH_MASK=" + v + " is inactive on this route (no shim)")
 			}
 		}
 		var rc int
@@ -382,7 +392,7 @@ func (l *launcher) resolveLaunch(name string, interactive, native bool, argv []s
 	}
 	if interactive && explicit == "" && routed && !keyRefused {
 		if name == "" {
-			l.err("-i needs an profile: name one, or set a default with ccmorph use <profile>")
+			l.err("-i needs a profile: name one, or set a default with ccmorph use <profile>")
 			return nil, 2
 		}
 		// The gateway was just named unreachable and has no list to pick from:
@@ -412,14 +422,14 @@ func (l *launcher) resolveLaunch(name string, interactive, native bool, argv []s
 		// model is not a pick to keep: the note would send a person to save what
 		// is already saved (#377).
 		if picked != defaultModel {
-			fmt.Fprintf(os.Stderr, "%sccmorph: %s runs this session only — keep it with: ccmorph set %s model %s%s\n",
+			fmt.Fprintf(os.Stderr, "%sccmorph: using %s for this session (save: ccmorph set %s model %s)%s\n",
 				l.dim, picked, name, shQuote(picked), l.reset)
 		}
 	}
 	if routed && explicit == "" && resume != "" {
 		if m, ok := l.resumeModel(resume); ok {
 			if l.modelKnown(name, m) == 1 {
-				fmt.Printf("%sccmorph:%s %s%s%s is not served by %s%s%s — resuming on its default model.\n",
+				fmt.Printf("%sccmorph:%s %s%s%s is not served by %s%s%s; using its default model.\n",
 					l.yellow, l.reset, l.bold, m, l.reset, l.bold, name, l.reset)
 			} else {
 				defaultModel, resumeCarried = m, true
@@ -439,7 +449,7 @@ func (l *launcher) resolveLaunch(name string, interactive, native bool, argv []s
 			l.log("send_id derived profile=" + name + " from=" + target + " to=" + send)
 			switch {
 			case userModel:
-				fmt.Fprintf(os.Stderr, "%sccmorph: this route serves %s; --model %s runs at Claude Code's own window (pass --model %s for the larger window)%s\n", l.dim, send, explicit, send, l.reset)
+				fmt.Fprintf(os.Stderr, "%sccmorph: --model %s uses default window — pass --model %s for full window%s\n", l.dim, explicit, send, l.reset)
 			case explicit != "":
 				explicit, launchModel = send, send
 			default:
@@ -1113,7 +1123,7 @@ func (l *launcher) resumeHint(name string) {
 	if transcript != "" && !util.HasConversation(transcript) {
 		return
 	}
-	fmt.Printf("\n%sccmorph:%s resume this session with: %sccmorph run %s --resume %s%s\n",
+	fmt.Printf("\n%sccmorph:%s resume: %sccmorph run %s --resume %s%s\n",
 		l.accent, l.reset, l.bold, name, sid, l.reset)
 }
 
@@ -1544,11 +1554,24 @@ const (
 // recovers in the window, and one that never serves walks the same path as
 // silence to the gateway class (#747).
 func (l *launcher) awaitListing(name, base, key string) bool {
+	tty := isTTY(2)
+	shown := false
+	defer func() {
+		if shown && tty {
+			fmt.Fprint(os.Stderr, "\r\033[2K")
+		}
+	}()
 	for i := 1; i <= gatewayListingRetries; i++ {
 		// What the picker's ask memoized is the body that made the pass
 		// unreached; a retry's own malformed answer would be just as useless.
 		l.forgetListing(base, key)
-		fmt.Fprintf(os.Stderr, "ccmorph: Waiting for '%s' gateway (%ds)…\n", name, int(time.Duration(i)*gatewayListingPause/time.Second))
+		shown = true
+		secs := int(time.Duration(i) * gatewayListingPause / time.Second)
+		if tty {
+			fmt.Fprintf(os.Stderr, "\rccmorph: waiting for '%s' (%ds)…", name, secs)
+		} else {
+			fmt.Fprintf(os.Stderr, "ccmorph: waiting for '%s' (%ds)\n", name, secs)
+		}
 		time.Sleep(gatewayListingPause)
 		if body, ok := l.listing(base, key); ok {
 			if _, verdict := ctxwindow.ListingShapeBody(body); verdict != ctxwindow.ListingNotAListing {
@@ -2238,7 +2261,9 @@ func (l *launcher) reachGateway(name, base, key, via string) (why string, down b
 	if util.KeyResponse(filepath.Join(l.profileDirs, name), key) == util.KeyRefused {
 		return "", false
 	}
-	r := reachListing(base, key, via, l.gatewayStrip(), gatewayProgress(name))
+	onProgress, clear := gatewayProgress(name)
+	r := reachListing(base, key, via, l.gatewayStrip(), onProgress)
+	clear()
 	if r.Why == "" {
 		return "", false
 	}

@@ -212,7 +212,7 @@ export PATH="$HOME/fakebin:$PATH"
 '''
     r = zsh(dead + 'ccmorph run demo -p hi', env)
     assert 'no cached or served picker models remain' not in r.stderr
-    assert "Waiting for 'demo' gateway" in r.stderr
+    assert "waiting for 'demo'" in r.stderr
     assert 'could not reach' in r.stderr
     assert 'ccmorph doctor demo' in r.stderr
     assert r.returncode == 75, r.stderr

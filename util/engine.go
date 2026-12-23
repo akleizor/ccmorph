@@ -386,9 +386,12 @@ func getKey(o *ordjson.Obj, k string) any {
 
 func kTokens(n int64) string { return fmt.Sprintf("%dk", int64(math.RoundToEven(float64(n)/1000))) }
 
-// HazardMessage words hazard rows (trigger first, largest wall first) for the advisory.
+// HazardMessage words hazard rows (trigger first, largest wall first) for the
+// SessionStart advisory when CCMORPH_WITHHOLD_FATAL=1 actively hid models from
+// /model. Normal launches stay silent: per-model autoCompactWindow handles
+// mid-session switches without an intrusive startup banner.
 func HazardMessage(rows []string, withheld bool) string {
-	if len(rows) < 2 {
+	if !withheld || len(rows) < 2 {
 		return ""
 	}
 	trigger, err := strconv.ParseInt(strings.TrimSpace(rows[0]), 10, 64)
@@ -413,17 +416,13 @@ func HazardMessage(rows []string, withheld bool) string {
 		if i == 3 {
 			break
 		}
-		shown = append(shown, fmt.Sprintf("%s limit %s", n.name, kTokens(n.wall)))
+		shown = append(shown, fmt.Sprintf("%s (%s)", n.name, kTokens(n.wall)))
 	}
 	more := ""
 	if len(named) > 3 {
-		more = fmt.Sprintf(" +%d smaller", len(named)-3)
+		more = fmt.Sprintf(" +%d more", len(named)-3)
 	}
-	list := strings.Join(shown, ", ")
-	if withheld {
-		return fmt.Sprintf("compacts at %s; hidden from /model: %s%s. Start a new session to use them, or set CCMORPH_WITHHOLD_FATAL=0 to show them.", kTokens(trigger), list, more)
-	}
-	return fmt.Sprintf("compacts at %s; lower model limits: %s%s. Start a new session on a lower-limit model to size compaction for it. Set CCMORPH_WITHHOLD_FATAL=1 to hide these choices.", kTokens(trigger), list, more)
+	return fmt.Sprintf("hid %s%s from /model (limit < %s compact threshold)", strings.Join(shown, ", "), more, kTokens(trigger))
 }
 
 // PolicyPct is the fleet context policy's autoCompactAtPercent, or ok=false when the

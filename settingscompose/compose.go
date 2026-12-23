@@ -55,10 +55,8 @@ const (
 	adviseCommand = `[ -n "$CCMORPH_ADVISE" ] && printf "%s" "$CCMORPH_ADVISE" || true`
 	// The first release read the advisory from a file; its entry may still sit in a profile's settings.
 	adviseCommandV1 = `f="$CCMORPH_ADVISE_FILE"; [ -n "$f" ] && [ -f "$f" ] && cat "$f" || true`
-	// A static hook for a profile whose status line is the user's own (#275): it
-	// shows the user, once per start and again on every resume (so after a hop),
-	// the profile the session runs on. The name is the launch's CCMORPH_PROFILE,
-	// a valid profile name, so it cannot break the JSON it is printed into.
+	// Legacy profile-notice SessionStart hook; kept only so isAdvise strips it
+	// from existing profiles without folding it into settings.profile.json.
 	noticeCommand = `[ -n "$CCMORPH_PROFILE" ] && printf '{"systemMessage":"ccmorph profile: %s"}' "$CCMORPH_PROFILE" || true`
 )
 
@@ -648,7 +646,7 @@ func isAdvise(entry value) bool {
 	}
 	for _, h := range hooks {
 		if ho, ok := h.(*obj); ok {
-			if c, ok := getObj(ho, "command").(string); ok && (c == adviseCommand || c == adviseCommandV1) {
+			if c, ok := getObj(ho, "command").(string); ok && (c == adviseCommand || c == adviseCommandV1 || c == noticeCommand) {
 				return true
 			}
 		}
@@ -1119,13 +1117,6 @@ func build(profileName string, canonical, layerIn, saved *obj, strip, mapping ma
 			hook.Set("command", adviseCommand)
 			entry := ordjson.New()
 			entry.Set("hooks", []any{hook})
-			if ownLine && statusLineFor(profileName) != nil {
-				// Same entry as the advisory: isAdvise drops both from a fold.
-				notice := ordjson.New()
-				notice.Set("type", "command")
-				notice.Set("command", noticeCommand)
-				entry.Set("hooks", []any{hook, notice})
-			}
 			hooks.Set("SessionStart", append(entries, entry))
 		}
 	}

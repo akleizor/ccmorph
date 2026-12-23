@@ -48,25 +48,25 @@ func TestUnsafeWarningSizesTheTriggerLikeTheEngine(t *testing.T) {
 		no1m                  bool
 		want, notWant         string
 	}{
-		{"3-opus reserves 4096", "claude-3-opus=150000", `["claude-3-opus"]`, "80", "", "", false, "compaction starts at 156723", ""},
-		{"an ordinary id keeps the 20k reserve", "claude-plain=150000", `["claude-plain"]`, "80", "", "", false, "", "claude-plain holds"},
-		{"a pin above the model upper limit is capped to it", "claude-3-opus=150000", `["claude-3-opus"]`, "80", "20000", "", false, "compaction starts at 156723", ""},
-		{"a pin under the limit is used as given", "claude-3-opus=150000", `["claude-3-opus"]`, "80", "2000", "", false, "compaction starts at 158400", ""},
-		{"3-5-haiku reserves 8192", "claude-3-5-haiku=150000", `["claude-3-5-haiku"]`, "80", "", "", false, "compaction starts at 153446", ""},
-		{"a dated id folds to its base", "claude-3-5-haiku-20241022=150000", `["claude-3-5-haiku-20241022"]`, "80", "", "", false, "compaction starts at 153446", ""},
-		{"the budget caps the ceiling", "claude-foo=500000", `["claude-foo[1m]"]`, "80", "", "300000", false, "", "claude-foo holds"},
-		{"no budget leaves the family ceiling", "claude-foo=500000", `["claude-foo[1m]"]`, "80", "", "", false, "claude-foo holds 500000", ""},
-		{"a [1m] entry finds its bare key", "claude-foo=300000", `["claude-foo[1m]"]`, "", "", "", false, "claude-foo holds 300000", ""},
-		{"a profile-scoped ceiling is honoured", "gw:claude-x=160000", `["claude-x"]`, "", "", "", false, "claude-x holds 160000", ""},
-		{"above the trigger stays silent", "claude-x=200000", `["claude-x"]`, "", "", "", false, "", "claude-x holds"},
-		{"a [1m] tag counts anywhere in the id", "claude-x=300000", `["claude-x[1m]-eu"]`, "", "", "", false, "claude-x holds 300000", ""},
-		{"an untagged id keeps the 200k family ceiling", "claude-x=300000 claude-x-eu=300000", `["claude-x-eu"]`, "", "", "", false, "", "holds 300000"},
-		{"the kill switch unset sizes [1m] at 1M", "claude-foo=300000", `["claude-foo[1m]"]`, "80", "", "", false, "claude-foo holds 300000", ""},
-		{"the kill switch set drops the tag", "claude-foo=300000", `["claude-foo[1m]"]`, "80", "", "", true, "", "claude-foo holds"},
-		{"a small output pin raises the trigger", "claude-x=170000", `["claude-x"]`, "", "8000", "", false, "claude-x holds 170000", ""},
-		{"the default reserve keeps the same model safe", "claude-x=170000", `["claude-x"]`, "", "", "", false, "", "claude-x holds"},
-		{"above the engine trigger (144k), not the stale 153k", "claude-small=150000", `["claude-small"]`, "80", "", "", false, "", "claude-small holds"},
-		{"below the engine trigger is named", "claude-small=100000", `["claude-small"]`, "80", "", "", false, "claude-small holds 100000", ""},
+		{"3-opus reserves 4096", "claude-3-opus=150000", `["claude-3-opus"]`, "80", "", "", false, "157k compaction threshold", ""},
+		{"an ordinary id keeps the 20k reserve", "claude-plain=150000", `["claude-plain"]`, "80", "", "", false, "", "claude-plain limit"},
+		{"a pin above the model upper limit is capped to it", "claude-3-opus=150000", `["claude-3-opus"]`, "80", "20000", "", false, "157k compaction threshold", ""},
+		{"a pin under the limit is used as given", "claude-3-opus=150000", `["claude-3-opus"]`, "80", "2000", "", false, "158k compaction threshold", ""},
+		{"3-5-haiku reserves 8192", "claude-3-5-haiku=150000", `["claude-3-5-haiku"]`, "80", "", "", false, "153k compaction threshold", ""},
+		{"a dated id folds to its base", "claude-3-5-haiku-20241022=150000", `["claude-3-5-haiku-20241022"]`, "80", "", "", false, "153k compaction threshold", ""},
+		{"the budget caps the ceiling", "claude-foo=500000", `["claude-foo[1m]"]`, "80", "", "300000", false, "", "claude-foo limit"},
+		{"no budget leaves the family ceiling", "claude-foo=500000", `["claude-foo[1m]"]`, "80", "", "", false, "claude-foo limit 500k", ""},
+		{"a [1m] entry finds its bare key", "claude-foo=300000", `["claude-foo[1m]"]`, "", "", "", false, "claude-foo limit 300k", ""},
+		{"a profile-scoped ceiling is honoured", "gw:claude-x=160000", `["claude-x"]`, "", "", "", false, "claude-x limit 160k", ""},
+		{"above the trigger stays silent", "claude-x=200000", `["claude-x"]`, "", "", "", false, "", "claude-x limit"},
+		{"a [1m] tag counts anywhere in the id", "claude-x=300000", `["claude-x[1m]-eu"]`, "", "", "", false, "claude-x limit 300k", ""},
+		{"an untagged id keeps the 200k family ceiling", "claude-x=300000 claude-x-eu=300000", `["claude-x-eu"]`, "", "", "", false, "", "limit 300k"},
+		{"the kill switch unset sizes [1m] at 1M", "claude-foo=300000", `["claude-foo[1m]"]`, "80", "", "", false, "claude-foo limit 300k", ""},
+		{"the kill switch set drops the tag", "claude-foo=300000", `["claude-foo[1m]"]`, "80", "", "", true, "", "claude-foo limit"},
+		{"a small output pin raises the trigger", "claude-x=170000", `["claude-x"]`, "", "8000", "", false, "claude-x limit 170k", ""},
+		{"the default reserve keeps the same model safe", "claude-x=170000", `["claude-x"]`, "", "", "", false, "", "claude-x limit"},
+		{"above the engine trigger (144k), not the stale 153k", "claude-small=150000", `["claude-small"]`, "80", "", "", false, "", "claude-small limit"},
+		{"below the engine trigger is named", "claude-small=100000", `["claude-small"]`, "80", "", "", false, "claude-small limit 100k", ""},
 	} {
 		conf, set := hazardWorld(t, c.windows, `{"availableModels":`+c.models+`}`)
 		got := unsafeText(DiagIn{Profile: "gw", ProfileConf: conf, Settings: set, PctInEnv: true, EnvPct: c.pct, MaxOut: c.maxOut, Budget: c.budget, No1m: c.no1m})
@@ -86,7 +86,7 @@ func TestUnsafeWarningReadsALayerOnlyPercentage(t *testing.T) {
 		conf, set := hazardWorld(t, windows, `{"availableModels":["claude-small"]}`)
 		layer := filepath.Join(t.TempDir(), "canon.json")
 		os.WriteFile(layer, []byte(`{"env":{"CLAUDE_AUTOCOMPACT_PCT_OVERRIDE":"70"}}`), 0o600)
-		got := strings.Contains(unsafeText(DiagIn{Profile: "gw", ProfileConf: conf, Settings: set, Paths: []string{layer, set}}), "claude-small holds")
+		got := strings.Contains(unsafeText(DiagIn{Profile: "gw", ProfileConf: conf, Settings: set, Paths: []string{layer, set}}), "claude-small limit")
 		if got != want {
 			t.Errorf("%s: named=%v, want %v", windows, got, want)
 		}

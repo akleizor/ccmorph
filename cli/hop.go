@@ -133,7 +133,7 @@ func (l *launcher) hop(args []string) int {
 		if l.modelKnown(name, model) != 1 {
 			signal += "\nmodel=" + model
 		} else {
-			fmt.Printf("%sccmorph:%s %s%s%s is not served by %s%s%s — resuming on its default model.\n",
+			fmt.Printf("%sccmorph:%s %s%s%s is not served by %s%s%s; using its default model.\n",
 				l.yellow, l.reset, l.bold, model, l.reset, l.bold, name, l.reset)
 		}
 		signal += "\neffort=" + effort
@@ -244,7 +244,9 @@ func (l *launcher) hopCheck(name string, f map[string]string) bool {
 // the profile the session runs on, and its knob is not the destination's route
 // instead. Check the stored key refusal before asking the gateway.
 func (l *launcher) hopGateway(name, base, key, via string) bool {
-	v := reachGatewayStatus(base, key, via, l.gatewayStrip(), gatewayProgress(name))
+	onProgress, clear := gatewayProgress(name)
+	v := reachGatewayStatus(base, key, via, l.gatewayStrip(), onProgress)
+	clear()
 	code := strconv.Itoa(v.Code)
 	switch {
 	case v.Code == 0:

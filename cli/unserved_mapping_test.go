@@ -27,9 +27,8 @@ func TestLaunchNamesAStaleTierMappingBeforeClaudeStarts(t *testing.T) {
 	got := captureStderr(t, func() { l.noteUnservedMappings("prov", listing) })
 	for _, want := range []string{
 		"ANTHROPIC_DEFAULT_OPUS_MODEL=claude-opus-4-6-thinking",
-		"does not serve",
+		"is not served",
 		conf,
-		"ccmorph models prov",
 	} {
 		if !strings.Contains(got, want) {
 			t.Fatalf("launch note %q does not name %q", got, want)

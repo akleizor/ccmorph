@@ -290,7 +290,7 @@ func TestResumeHintNeedsAConversationToOffer(t *testing.T) {
 		t.Fatal(err)
 	}
 	fifoWriter(fifo, spoken)
-	hint := "\nccmorph: resume this session with: ccmorph run work --resume sid-359\n"
+	hint := "\nccmorph: resume: ccmorph run work --resume sid-359\n"
 	for _, c := range []struct {
 		name       string
 		transcript string
@@ -428,7 +428,7 @@ func TestAResumeHintFollowsACarriedSessionLink(t *testing.T) {
 	}
 	l.endedTranscript = readEndedTranscript(42, profiles)
 	out, _ := captureStdout(t, func() int { l.resumeHint("work"); return 0 })
-	hint := "\nccmorph: resume this session with: ccmorph run work --resume s1\n"
+	hint := "\nccmorph: resume: ccmorph run work --resume s1\n"
 	if out != hint {
 		t.Fatalf("a carried conversation lost its resume hint: %q", out)
 	}
@@ -453,7 +453,7 @@ func TestAnEndedSessionReadsTheConfiguredStore(t *testing.T) {
 		t.Fatal(err)
 	}
 	spoken := `{"type":"user","sessionId":"s1","uuid":"u1","timestamp":"2026-01-01T00:00:00.000Z","message":{"role":"user","content":"hi"}}` + "\n"
-	hint := "\nccmorph: resume this session with: ccmorph run work --resume s1\n"
+	hint := "\nccmorph: resume: ccmorph run work --resume s1\n"
 	for _, c := range []struct{ name, body, want string }{
 		{"an empty transcript in the configured store", "", ""},
 		{"a spoken transcript in the configured store", spoken, hint},
@@ -2865,7 +2865,7 @@ func TestARunOnAGatewayThatNeverAnswersExitsTheGatewayClass(t *testing.T) {
 		if !strings.Contains(out, "could not reach") || !strings.Contains(out, "ccmorph doctor gw723") {
 			t.Fatalf("the failure must name the unreachable route and its check: %s", out)
 		}
-		if !strings.Contains(out, "Waiting for 'gw723' gateway") {
+		if !strings.Contains(out, "waiting for 'gw723'") {
 			t.Fatalf("the pass must wait on the listing before giving up on it: %s", out)
 		}
 		if b, _ := os.ReadFile(log); adapterStarted(string(b)) || strings.Contains(string(b), "--\n") {
@@ -2923,7 +2923,7 @@ func TestAWrongAnswerIsRetriedInsteadOfReadFromTheListingMemo(t *testing.T) {
 // so the line is kept and the outside file changes nothing (#410).
 func TestASessionEndLinkOutOfTheStoresIsNotRead(t *testing.T) {
 	spoken := `{"type":"user","sessionId":"s1","uuid":"u1","timestamp":"2026-01-01T00:00:00.000Z","message":{"role":"user","content":"hi"}}` + "\n"
-	hint := "\nccmorph: resume this session with: ccmorph run work --resume s1\n"
+	hint := "\nccmorph: resume: ccmorph run work --resume s1\n"
 	setup := func(t *testing.T) (root, store, outside string) {
 		root = realTempDir(t)
 		t.Setenv("TMPDIR", root)
@@ -3016,7 +3016,7 @@ func TestASessionEndLinkOutOfTheStoresIsNotRead(t *testing.T) {
 // never written keep their answers (#410).
 func TestASessionEndStoreSpelledThroughALinkKeepsItsLine(t *testing.T) {
 	spoken := `{"type":"user","sessionId":"s1","uuid":"u1","timestamp":"2026-01-01T00:00:00.000Z","message":{"role":"user","content":"hi"}}` + "\n"
-	hint := "\nccmorph: resume this session with: ccmorph run work --resume s1\n"
+	hint := "\nccmorph: resume: ccmorph run work --resume s1\n"
 	real := realTempDir(t)
 	via := filepath.Join(t.TempDir(), "via")
 	if err := os.Symlink(real, via); err != nil {
@@ -3074,7 +3074,7 @@ func TestAnEndedSessionReadsARelativeConfiguredStore(t *testing.T) {
 		t.Fatal(err)
 	}
 	spoken := `{"type":"user","sessionId":"s1","uuid":"u1","timestamp":"2026-01-01T00:00:00.000Z","message":{"role":"user","content":"hi"}}` + "\n"
-	hint := "\nccmorph: resume this session with: ccmorph run work --resume s1\n"
+	hint := "\nccmorph: resume: ccmorph run work --resume s1\n"
 	for _, named := range []string{transcript, "custom/projects/proj/s1.jsonl"} {
 		script := "#!/bin/sh\nf=\"$TMPDIR/ccmorph-session-end.$$\"\nprintf s1 > \"$f\"\n" +
 			"printf '%s' '{\"session_id\":\"s1\",\"transcript_path\":\"" + named + "\"}' > \"$f.json\"\n"

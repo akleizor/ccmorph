@@ -169,7 +169,7 @@ class ModelSelection(unittest.TestCase):
         with stdin_a_terminal() as tty:
             row = self.launch('cold', '-i', stdin=tty)
         self.assertEqual(row['env']['ANTHROPIC_MODEL'], 'picker-beta')
-        self.assertIn('this session only', row['stderr'])
+        self.assertIn('for this session', row['stderr'])
         self.assertIn('ccmorph set cold model picker-beta', row['stderr'])
         # The pick saved nothing: the next launch would ask again.
         self.assertEqual(self.cli('get', 'cold', 'model').stdout, '')

@@ -10,12 +10,12 @@ import (
 // trusted on the profile claude is about to start: the dialog's highlighted
 // answer ends the session, so pressing Enter out of habit must be an informed
 // choice, not a silent return to the shell (#258).
-const trustQuestionHint = `Claude Code will ask "Is this a project you created or one you trust?": choose Yes, I trust this folder — the highlighted No, exit ends the session.`
+const trustQuestionHint = `Claude Code will ask to trust this folder — choose "Yes" (the default "No" exits).`
 
 // onboardingQuestionHint is what a person is told when the first-run screens —
 // the theme list and the security notes — still have to be answered on the
 // profile claude is about to start.
-const onboardingQuestionHint = `Claude Code will show its first-run theme and security questions before the prompt.`
+const onboardingQuestionHint = `Claude Code will show first-run setup prompts before resuming.`
 
 // personAnswers carries the answers a person gave Claude Code's first-run
 // questions to this profile before claude starts, so a hop or a second profile
@@ -44,9 +44,9 @@ func (l *launcher) personAnswers(name string, warn bool) bool {
 	if warn {
 		switch {
 		case gaps.Trust:
-			l.err(trustQuestionHint)
+			l.warn(trustQuestionHint)
 		case gaps.Onboarding:
-			l.err(onboardingQuestionHint)
+			l.warn(onboardingQuestionHint)
 		}
 	}
 	return true
