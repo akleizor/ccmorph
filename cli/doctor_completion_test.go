@@ -2,6 +2,9 @@ package cli
 
 import (
 	"context"
+	"go/ast"
+	"go/parser"
+	"go/token"
 	"io"
 	"os"
 	"os/exec"
@@ -829,5 +832,108 @@ func TestZshQuoteAgreesWithZshOnPrintableASCIIIssue971(t *testing.T) {
 		if got := zshQuote(in); got != lines[i] {
 			t.Errorf("zshQuote(%q) = %q, zsh says %q", in, got, lines[i])
 		}
+	}
+}
+
+// completionMovedDecls are the ten declarations GH-1695 moved from doctor.go
+// into doctor_completion.go: the zsh quoting and completion-inspection unit.
+// Methods carry their receiver type as a prefix because doctor.go keeps the
+// launcher's other methods; the two vars and the type are named plainly.
+var completionMovedDecls = []string{
+	"zshQuote", "shellWord",
+	"completionProbeDeadline", "completionProbeAnswer",
+	"launcher.completionBound",
+	"zshCompletion", "zshCompletion.fpathWord",
+	"completionSpelling",
+	"launcher.doctorCompletion", "launcher.doctorCompinit",
+}
+
+// fileDecls parses one source file of this package and returns its package
+// clause, every top-level declaration name it holds (methods keyed as
+// "Recv.name"; funcs, vars and types all counted), and its exported top-level
+// names. The error is non-nil when the file cannot be parsed — before the
+// move that is doctor_completion.go not existing.
+func fileDecls(path string) (pkg string, declared map[string]bool, exported []string, err error) {
+	fset := token.NewFileSet()
+	f, err := parser.ParseFile(fset, path, nil, 0)
+	if err != nil {
+		return "", nil, nil, err
+	}
+	declared = map[string]bool{}
+	for _, d := range f.Decls {
+		switch d := d.(type) {
+		case *ast.FuncDecl:
+			name := d.Name.Name
+			if d.Recv != nil && len(d.Recv.List) == 1 {
+				rt := d.Recv.List[0].Type
+				if star, ok := rt.(*ast.StarExpr); ok {
+					rt = star.X
+				}
+				if id, ok := rt.(*ast.Ident); ok {
+					name = id.Name + "." + name
+				}
+			}
+			declared[name] = true
+			if d.Name.IsExported() {
+				exported = append(exported, name)
+			}
+		case *ast.GenDecl:
+			for _, spec := range d.Specs {
+				var names []*ast.Ident
+				switch s := spec.(type) {
+				case *ast.ValueSpec:
+					names = s.Names
+				case *ast.TypeSpec:
+					names = []*ast.Ident{s.Name}
+				}
+				for _, n := range names {
+					declared[n.Name] = true
+					if n.IsExported() {
+						exported = append(exported, n.Name)
+					}
+				}
+			}
+		}
+	}
+	return f.Name.Name, declared, exported, nil
+}
+
+// TestCompletionChecksLiveInDoctorCompletionFile guards the GH-1695 move: the
+// zsh quoting and completion doctor unit is declared in doctor_completion.go,
+// in the same package as doctor.go, and no longer in doctor.go. Before the
+// move the parse of doctor_completion.go fails, so this test fails on the
+// pre-change tree.
+func TestCompletionChecksLiveInDoctorCompletionFile(t *testing.T) {
+	docPkg, docDecls, _, err := fileDecls("doctor.go")
+	if err != nil {
+		t.Fatalf("parse doctor.go: %v", err)
+	}
+	compPkg, compDecls, _, err := fileDecls("doctor_completion.go")
+	if err != nil {
+		t.Fatalf("parse doctor_completion.go: %v", err)
+	}
+	if compPkg != docPkg {
+		t.Errorf("doctor_completion.go is package %s, doctor.go is package %s: the move must keep one package", compPkg, docPkg)
+	}
+	for _, name := range completionMovedDecls {
+		if !compDecls[name] {
+			t.Errorf("%s is not declared in doctor_completion.go", name)
+		}
+		if docDecls[name] {
+			t.Errorf("%s is still declared in doctor.go", name)
+		}
+	}
+}
+
+// TestDoctorCompletionFileDeclaresNoExportedSymbols guards the GH-1695 promise
+// that the extraction adds no exported API: every top-level declaration in
+// doctor_completion.go stays package-private.
+func TestDoctorCompletionFileDeclaresNoExportedSymbols(t *testing.T) {
+	_, _, exported, err := fileDecls("doctor_completion.go")
+	if err != nil {
+		t.Fatalf("parse doctor_completion.go: %v", err)
+	}
+	for _, name := range exported {
+		t.Errorf("doctor_completion.go declares exported symbol %s", name)
 	}
 }
