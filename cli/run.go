@@ -30,7 +30,9 @@ import (
 )
 
 var nativeModelFlags = map[string]bool{
-	"--model": true, "--effort": true, "--dangerously-skip-permissions": true, "-r": true, "--resume": true,
+	"--model": true, "--effort": true,
+	"--dangerously-skip-permissions": true, "--allow-dangerously-skip-permissions": true, "--permission-mode": true,
+	"-r": true, "--resume": true,
 	"-c": true, "--continue": true, "--from-pr": true, "-p": true, "--print": true,
 	"-h": true, "--help": true, "-v": true, "--version": true, "--bg": true, "--background": true,
 }
@@ -293,7 +295,8 @@ func (l *launcher) resolveLaunch(name string, interactive, native bool, argv []s
 			break
 		}
 		if len(a) > 1 && a[0] == '-' && !nativeModelFlags[a] && !strings.HasPrefix(a, "--model=") &&
-			!strings.HasPrefix(a, "--effort=") && !strings.HasPrefix(a, "--resume=") && !strings.HasPrefix(a, "--from-pr=") && !strings.HasPrefix(a, "--print=") {
+			!strings.HasPrefix(a, "--effort=") && !strings.HasPrefix(a, "--permission-mode=") &&
+			!strings.HasPrefix(a, "--resume=") && !strings.HasPrefix(a, "--from-pr=") && !strings.HasPrefix(a, "--print=") {
 			table = l.claudeArity()
 			break
 		}
@@ -771,6 +774,7 @@ func (l *launcher) runLaunch(p *launchPlan) (*relayNext, int) {
 				}
 			}
 		}
+		args, table = l.inheritResumePermission(args, resume, flags, opensSession, table)
 		rcClaude = l.runClaude(env, args)
 		if l.forwardedSig() != 0 {
 			os.Remove(relayFile)
@@ -784,6 +788,7 @@ func (l *launcher) runLaunch(p *launchPlan) (*relayNext, int) {
 		if resume != "" {
 			l.carrySessionFor(resume, filepath.Join(paths.ClaudeHome(), "projects"), true)
 		}
+		args, table = l.inheritResumePermission(args, resume, flags, opensSession, table)
 		rcClaude = l.runClaude(append(edge, common...), args)
 		if l.forwardedSig() != 0 {
 			os.Remove(relayFile)
@@ -817,19 +822,38 @@ func (l *launcher) runLaunch(p *launchPlan) (*relayNext, int) {
 		return nil, 1
 	}
 	next := &relayNext{args: append([]string{}, relayArgs...), profile: to, session: rs.Session}
-	if rs.Model != "" {
-		next.args = append(next.args, "--model", rs.Model)
-	}
-	if rs.Effort != "" {
-		next.args = append(next.args, "--effort", rs.Effort)
-	}
 	// Claude Code cannot resume a session whose transcript holds no conversation
 	// yet: a hop before the first message would hand it an empty id and end at
 	// Claude Code's own "No conversation found" (#288). Start the target on a
 	// new conversation instead.
 	if transcript, ok := l.sessionFile(rs.Session); ok && util.HasConversation(transcript) {
+		// When the session recorded a live permission mode in its transcript
+		// (e.g. after a mid-session Shift+Tab toggle), let the resumed pass
+		// inherit that live mode instead of replaying stale launch-time flags —
+		// provided the installed claude supports the mode flag needed to restore it.
+		if mode, hasMode := util.ResumePermissionMode(transcript); hasMode && len(next.args) > 0 {
+			if table == nil {
+				table = l.claudeArity()
+			}
+			if (mode == "bypassPermissions" && (table["--dangerously-skip-permissions"] == "flag" || table["--permission-mode"] == "value")) ||
+				(mode != "bypassPermissions" && table["--permission-mode"] == "value") {
+				next.args = stripPermissionModeRelay(next.args)
+			}
+		}
+		if rs.Model != "" {
+			next.args = append(next.args, "--model", rs.Model)
+		}
+		if rs.Effort != "" {
+			next.args = append(next.args, "--effort", rs.Effort)
+		}
 		next.args = append(next.args, "--resume", rs.Session)
 	} else {
+		if rs.Model != "" {
+			next.args = append(next.args, "--model", rs.Model)
+		}
+		if rs.Effort != "" {
+			next.args = append(next.args, "--effort", rs.Effort)
+		}
 		next.fresh = true
 	}
 	next.crossed = name == "" || !paths.SameFile(l.conf(name), l.conf(to))
@@ -861,6 +885,71 @@ func insertOption(args []string, opt, value string) []string {
 	out = append(out, args[:at]...)
 	out = append(out, opt, value)
 	return append(out, args[at:]...)
+}
+
+// insertFlag puts a bare flag on claude's argv before `--`, else at the end.
+func insertFlag(args []string, flag string) []string {
+	at := len(args)
+	if i := slices.Index(args, "--"); i >= 0 {
+		at = i
+	}
+	out := make([]string, 0, len(args)+1)
+	out = append(out, args[:at]...)
+	out = append(out, flag)
+	return append(out, args[at:]...)
+}
+
+// stripPermissionModeRelay removes active permission-mode flags from relay args
+// while keeping --allow-dangerously-skip-permissions so a resumed hop can
+// inherit the session's live permissionMode from its transcript.
+func stripPermissionModeRelay(args []string) []string {
+	out := make([]string, 0, len(args))
+	for i := 0; i < len(args); i++ {
+		switch {
+		case args[i] == "--dangerously-skip-permissions":
+			continue
+		case args[i] == "--permission-mode":
+			if i+1 < len(args) {
+				i++
+			}
+			continue
+		case strings.HasPrefix(args[i], "--permission-mode="):
+			continue
+		default:
+			out = append(out, args[i])
+		}
+	}
+	return out
+}
+
+// inheritResumePermission restores the resumed session's last permission mode
+// from its transcript when the caller did not explicitly pass a permission
+// flag on argv. Claude Code records permissionMode in the transcript but does
+// not restore it on --resume, falling back to settings.permissions.defaultMode.
+func (l *launcher) inheritResumePermission(args []string, resume string, flags launchFlags, opensSession bool, table map[string]string) ([]string, map[string]string) {
+	if !opensSession || resume == "" || flags.UserPermission {
+		return args, table
+	}
+	mode, ok := l.resumePermissionMode(resume)
+	if !ok {
+		return args, table
+	}
+	if table == nil {
+		table = l.claudeArity()
+	}
+	if mode == "bypassPermissions" {
+		if table["--dangerously-skip-permissions"] == "flag" {
+			return insertFlag(args, "--dangerously-skip-permissions"), table
+		}
+		if table["--permission-mode"] == "value" {
+			return insertOption(args, "--permission-mode", mode), table
+		}
+		return args, table
+	}
+	if table["--permission-mode"] == "value" {
+		return insertOption(args, "--permission-mode", mode), table
+	}
+	return args, table
 }
 
 func flagAhead(rest []string) bool {
@@ -1163,6 +1252,17 @@ func (l *launcher) resumeModel(id string) (string, bool) {
 		return "", false
 	}
 	return m, true
+}
+
+func (l *launcher) resumePermissionMode(id string) (string, bool) {
+	if strings.ContainsAny(id, "\n\r") {
+		return "", false
+	}
+	transcript, ok := l.sessionFile(id)
+	if !ok {
+		return "", false
+	}
+	return util.ResumePermissionMode(transcript)
 }
 
 // carrySession links session <id> into dst so Claude Code can resume it there;

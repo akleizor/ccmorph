@@ -86,3 +86,69 @@ func TestHasConversationReadsATranscriptOthersMayWrite(t *testing.T) {
 		t.Errorf("ResumeModel = %q, %v; want chosen-model, true", m, ok)
 	}
 }
+
+func TestResumePermissionMode(t *testing.T) {
+	t.Parallel()
+	dir := t.TempDir()
+	write := func(name, body string) string {
+		p := filepath.Join(dir, name)
+		if err := os.WriteFile(p, []byte(body), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		return p
+	}
+	for _, c := range []struct {
+		name   string
+		body   string
+		want   string
+		wantOK bool
+	}{
+		{
+			name:   "no permission mode recorded",
+			body:   `{"type":"user","sessionId":"s1","uuid":"u1","message":{"role":"user","content":"hi"}}` + "\n",
+			want:   "",
+			wantOK: false,
+		},
+		{
+			name:   "user record permissionMode",
+			body:   `{"type":"user","permissionMode":"bypassPermissions","sessionId":"s1","uuid":"u1"}` + "\n",
+			want:   "bypassPermissions",
+			wantOK: true,
+		},
+		{
+			name: "permission-mode record overrides earlier user mode",
+			body: `{"type":"user","permissionMode":"bypassPermissions","sessionId":"s1","uuid":"u1"}` + "\n" +
+				`{"type":"permission-mode","permissionMode":"plan","sessionId":"s1"}` + "\n",
+			want:   "plan",
+			wantOK: true,
+		},
+		{
+			name: "sidechain user record is ignored",
+			body: `{"type":"user","permissionMode":"bypassPermissions","sessionId":"s1","uuid":"u1"}` + "\n" +
+				`{"type":"user","isSidechain":true,"permissionMode":"default","sessionId":"s1","uuid":"u2"}` + "\n",
+			want:   "bypassPermissions",
+			wantOK: true,
+		},
+		{
+			name:   "unknown permission mode is rejected",
+			body:   `{"type":"permission-mode","permissionMode":"--injected","sessionId":"s1"}` + "\n",
+			want:   "",
+			wantOK: false,
+		},
+	} {
+		p := write(c.name+".jsonl", c.body)
+		got, ok := ResumePermissionMode(p)
+		if ok != c.wantOK || got != c.want {
+			t.Errorf("%s: ResumePermissionMode = (%q, %v), want (%q, %v)", c.name, got, ok, c.want, c.wantOK)
+		}
+	}
+
+	// Past the 256 KiB tail fast-path: an earlier record still resolves via full scan.
+	big := write("big-perm.jsonl", `{"type":"user","permissionMode":"acceptEdits","sessionId":"s1","uuid":"u1"}`+"\n")
+	if err := os.Truncate(big, 300<<10); err != nil {
+		t.Fatal(err)
+	}
+	if got, ok := ResumePermissionMode(big); !ok || got != "acceptEdits" {
+		t.Errorf("large transcript ResumePermissionMode = (%q, %v), want (acceptEdits, true)", got, ok)
+	}
+}
