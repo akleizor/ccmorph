@@ -290,7 +290,8 @@ def test_ticket_budget_real_translator(tmp_path, gateway, dialect):
     assert [s for s, _ in exact["results"]] == [400, 200, 402], exact
     assert len(hits) == 1 and hits[0][0] == "/prefix/v1/" + dialect
     assert hits[0][2]["model"] == "m-wire"
-    observed_key = hits[0][1].get("x-api-key") or hits[0][1].get("authorization", "").removeprefix("Bearer ")
+    auth = hits[0][1].get("authorization", "")
+    observed_key = hits[0][1].get("x-api-key") or (auth[len("Bearer "):] if auth.startswith("Bearer ") else auth)
     assert observed_key == KEY
     assert not any(k.startswith("x-ccmorph-") for k in hits[0][1])
     receipts = rows(box)
