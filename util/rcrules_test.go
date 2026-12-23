@@ -165,6 +165,7 @@ func TestRCConfLeavesTheConfAsItFoundIt(t *testing.T) {
 }
 
 func TestRCProbeTellsTheThreeAnswersApart(t *testing.T) {
+	t.Parallel()
 	out, errOut, code := runRCVerb(t, "rc-probe", strconv.Itoa(os.Getpid()))
 	if code != 0 {
 		t.Fatalf("exit %d, stderr %q", code, errOut)
@@ -185,6 +186,7 @@ func TestRCProbeTellsTheThreeAnswersApart(t *testing.T) {
 // A probe is always an answer on a numeric pid: "unknown" is one of the three,
 // not a failure, so a caller never reads an exit status as a liveness verdict.
 func TestRCProbeAlwaysAnswersANumericPid(t *testing.T) {
+	t.Parallel()
 	for _, pid := range []string{"1", "2147483647", "999999"} {
 		out, errOut, code := runRCVerb(t, "rc-probe", pid)
 		if code != 0 {
@@ -199,6 +201,7 @@ func TestRCProbeAlwaysAnswersANumericPid(t *testing.T) {
 }
 
 func TestRCProbeRefusesAWrongCall(t *testing.T) {
+	t.Parallel()
 	for _, tc := range []struct {
 		name string
 		args []string

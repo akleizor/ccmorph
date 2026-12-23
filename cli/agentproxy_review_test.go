@@ -63,6 +63,7 @@ func TestAProxiedSessionTurnsTetherLiveOffAndItsRunDirGoesWithIt(t *testing.T) {
 // A signal that stops the helpers while the proxy is still starting finds the
 // run dir: it is registered as soon as it exists.
 func TestTheRunDirIsRegisteredBeforeTheProxyStarts(t *testing.T) {
+	t.Parallel()
 	state := t.TempDir()
 	l := &launcher{dir: state, launcherPID: 4242}
 	h, _, err := l.startAgentHop(agentproxy.Options{}, "")

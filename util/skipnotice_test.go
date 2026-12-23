@@ -6,6 +6,7 @@ import "testing"
 // readers needed the same sentence; the wording lives here now, and every
 // surface supplies only the repair its reader knows.
 func TestSkipNoticeIsTheOneSkipSentence(t *testing.T) {
+	t.Parallel()
 	if got, want := SkipNotice("broken", "fix broken.conf, or delete it: ccmorph rm broken"),
 		"skipping invalid profile 'broken' — fix broken.conf, or delete it: ccmorph rm broken"; got != want {
 		t.Errorf("SkipNotice = %q, want %q", got, want)

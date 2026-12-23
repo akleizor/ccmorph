@@ -183,6 +183,7 @@ func (h home) breakTheLock() {
 const guard = `{"matcher":"Bash","hooks":[{"type":"command","command":"guard"}]}`
 
 func TestComposeHooks(t *testing.T) {
+	t.Parallel()
 	t.Run("first capture drops inherited hooks but keeps additions", func(t *testing.T) { // test_first_capture_drops_inherited_hooks_but_keeps_additions
 		h := newHome(t)
 		added := `{"matcher":"Bash","hooks":[{"type":"command","command":"profile-extra"}]}`
@@ -278,6 +279,7 @@ func TestComposeHooks(t *testing.T) {
 // Permissions the canonical carries are the person's guard rails, not the
 // profile's: deleting one from settings.json may never delete them (#740).
 func TestComposePermissions(t *testing.T) {
+	t.Parallel()
 	t.Run("deleting the materialized permissions block keeps the canonical deny rules", func(t *testing.T) {
 		h := newHome(t)
 		h.put(h.canonical, `{"permissions":{"deny":["Bash(rm *)"]}}`)
@@ -340,6 +342,7 @@ func TestComposePermissions(t *testing.T) {
 func quote(s string) string { b, _ := json.Marshal(s); return string(b) }
 
 func TestComposeLayering(t *testing.T) {
+	t.Parallel()
 	t.Run("a canonical change reaches the profile", func(t *testing.T) { // test_a_canonical_change_reaches_the_profile
 		h := newHome(t)
 		h.put(h.canonical, `{"theme":"dark"}`)
@@ -483,6 +486,7 @@ func TestComposeLayering(t *testing.T) {
 }
 
 func TestComposeSavedCopy(t *testing.T) {
+	t.Parallel()
 	t.Run("a projection interrupted after writing settings is not folded as an edit", func(t *testing.T) { // test_a_projection_interrupted_after_writing_settings_is_not_folded_as_an_edit
 		h := newHome(t)
 		h.put(h.canonical, `{"theme":"dark"}`)
@@ -575,6 +579,7 @@ func mustCompact(b []byte) []byte {
 }
 
 func TestComposePolicy(t *testing.T) {
+	t.Parallel()
 	t.Run("a linked shared policy reaches settings but never the layer", func(t *testing.T) { // test_a_linked_shared_policy_reaches_settings_but_never_the_layer
 		h := newHome(t)
 		h.put(h.canonical, `{"theme":"dark"}`)
@@ -670,6 +675,7 @@ func (h home) breakTheProjection(broken string) {
 }
 
 func TestComposeAFailedProjection(t *testing.T) {
+	t.Parallel()
 	for _, c := range []struct{ name, broken, policy, named string }{
 		{"lock-unopenable-issue-319", "lock", sandboxPolicy, "is a directory"},
 		{"invalid-canonical-issue-319", "canonical", sandboxPolicy, "invalid JSON"},
@@ -768,6 +774,7 @@ func TestComposeAFailedProjection(t *testing.T) {
 // A lone-surrogate escape in a settings file is the user's text; materialize
 // must not rewrite it to U+FFFD, and a file with invalid UTF-8 is refused.
 func TestComposeKeepsUserTextVerbatim(t *testing.T) {
+	t.Parallel()
 	t.Run("a lone surrogate in the canonical survives materialize", func(t *testing.T) {
 		h := newHome(t)
 		h.put(h.canonical, `{"theme":"a\ud83d b"}`)

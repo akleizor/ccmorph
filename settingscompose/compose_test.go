@@ -119,6 +119,7 @@ func TestPolicyReadFailurePreservesTheGeneratedSandbox(t *testing.T) {
 
 // Python: test_a_policy_sharing_canonicals_deny_list_still_counts_as_carried.
 func TestPolicySharingCanonicalsDenyListCountsAsCarried(t *testing.T) {
+	t.Parallel()
 	f := newFixture(t)
 	write(t, f.canonical, `{"permissions":{"deny":["Bash(shutdown*)"]}}`)
 	f.linkPolicy(t, `{"permissions":{"deny":["Read(~/.ssh/**)"]}}`)
@@ -157,6 +158,7 @@ func TestACrashWhileDecidingTheFallbackRefuses(t *testing.T) {
 }
 
 func TestMalformedTombstonesFailTheProjection(t *testing.T) {
+	t.Parallel()
 	f := newFixture(t)
 	write(t, filepath.Join(f.profile, LayerFile), readFixture(t, "layer-null-tombstones.json"))
 	code, stderr := f.run("materialize")
@@ -166,6 +168,7 @@ func TestMalformedTombstonesFailTheProjection(t *testing.T) {
 }
 
 func TestUsageErrorsExitTwo(t *testing.T) {
+	t.Parallel()
 	for _, tc := range []struct {
 		args []string
 		want string
@@ -193,6 +196,7 @@ func TestUsageErrorsExitTwo(t *testing.T) {
 }
 
 func TestFoldKeepsClaudeEditsInTheLayer(t *testing.T) {
+	t.Parallel()
 	f := newFixture(t)
 	write(t, f.canonical, `{"theme":"dark"}`)
 	if code, stderr := f.run("materialize"); code != 0 {
@@ -215,6 +219,7 @@ func TestFoldKeepsClaudeEditsInTheLayer(t *testing.T) {
 // so a profile layer's old per-profile value must not decide it — the base
 // settings' value (or their silence) wins, as CHANGELOG.md already claims.
 func TestAProfileLayerNeverOverridesTheBaseCleanupPeriod(t *testing.T) {
+	t.Parallel()
 	cases := []struct{ name, canonical, layer, want string }{
 		{"a layer value is ignored", `{"cleanupPeriodDays":30}`, `{"cleanupPeriodDays":5}`, "30"},
 		{"a layer value is dropped with no base value", `{}`, `{"cleanupPeriodDays":5}`, ""},
@@ -285,6 +290,7 @@ func stopCommands(t *testing.T, f fixture) []string {
 }
 
 func TestMaterializeAddsTheUsageHookOnceAfterTheUsers(t *testing.T) {
+	t.Parallel()
 	f := newFixture(t)
 	write(t, f.canonical, `{"hooks":{"Stop":[{"hooks":[{"type":"command","command":"say done"}]}]}}`)
 	f.materialize(t, usageHook)
@@ -315,6 +321,7 @@ func TestMaterializeAddsTheUsageHookOnceAfterTheUsers(t *testing.T) {
 // so a resumed transcript's history is not charged to it. A launch without a
 // hook must remove all three.
 func TestUsageHookCoversSessionEndAndLeavesWithIt(t *testing.T) {
+	t.Parallel()
 	f := newFixture(t)
 	write(t, f.canonical, `{"hooks":{"SessionEnd":[{"hooks":[{"type":"command","command":"say bye"}]}]}}`)
 	f.materialize(t, usageHook)
@@ -334,6 +341,7 @@ func TestUsageHookCoversSessionEndAndLeavesWithIt(t *testing.T) {
 // own command: the first-run capture must not fold it into the user's layer, and
 // a launch with no hook must remove it.
 func TestAQuotedCorePathIsStillTheLaunchsHook(t *testing.T) {
+	t.Parallel()
 	quoted := "'/Users/a b/libexec/ccmorph-core' usage-row --profile 'work' --pricing 'anthropic'"
 	for _, hook := range []string{usageHook, quoted} {
 		t.Run(hook, func(t *testing.T) {
@@ -365,6 +373,7 @@ func TestAQuotedCorePathIsStillTheLaunchsHook(t *testing.T) {
 // user's own command that merely mentions the verb — a wrapper, a redirect, a
 // command plus something after it — is theirs.
 func TestIsUsageCommandMatchesOnlyTheLaunchersCommand(t *testing.T) {
+	t.Parallel()
 	core := func(path string) string {
 		return path + " usage-row --profile work --pricing anthropic"
 	}
@@ -400,6 +409,7 @@ func TestIsUsageCommandMatchesOnlyTheLaunchersCommand(t *testing.T) {
 // pricing value that has to be quoted. A table that edits either spelling alone
 // fails here.
 func TestUsageHookCommandRoundTripsThroughTheMatcher(t *testing.T) {
+	t.Parallel()
 	for _, c := range []struct{ core, profile, pricing string }{
 		{"/opt/cc/libexec/ccmorph-core", "work", "anthropic"},
 		{"/opt/cc/libexec/ccmorph-core", "work", "any"},
@@ -421,6 +431,7 @@ func TestUsageHookCommandRoundTripsThroughTheMatcher(t *testing.T) {
 // command ccmorph wrote, verbatim, or "" — a user's own hook, an empty or
 // unparseable document included, is never handed back as ccmorph's.
 func TestLiveUsageHookReadsBackWhatTheBuilderWrote(t *testing.T) {
+	t.Parallel()
 	command := UsageHookCommand("/opt/ccmorph/libexec/ccmorph-core", "sub", "anthropic")
 	settings := `{"model":"x","hooks":{"Stop":[{"hooks":[{"type":"command",` +
 		`"command":"echo mine"}]},{"hooks":[{"type":"command","command":"` + command + `"}]}]}}`
@@ -443,6 +454,7 @@ func TestLiveUsageHookReadsBackWhatTheBuilderWrote(t *testing.T) {
 // A user's hook that wraps the usage verb is theirs: a launch must keep running
 // it, and a fold must not save it away.
 func TestAUsersHookEmbeddingTheUsageVerbSurvives(t *testing.T) {
+	t.Parallel()
 	f := newFixture(t)
 	const wrapper = `sh -c 'ccmorph-core usage-row --profile work >> ~/usage.log'`
 	write(t, f.canonical, `{}`)
@@ -474,6 +486,7 @@ func TestAUsersHookEmbeddingTheUsageVerbSurvives(t *testing.T) {
 }
 
 func TestMaterializeWithoutAHookRemovesTheOldOneAndKeepsTheUsers(t *testing.T) {
+	t.Parallel()
 	f := newFixture(t)
 	write(t, f.canonical, `{"hooks":{"Stop":[{"hooks":[{"type":"command","command":"say done"}]}]}}`)
 	f.materialize(t, usageHook)
@@ -575,6 +588,7 @@ func editSettings(t *testing.T, f fixture, change func(doc map[string]any)) {
 // and the one surface Claude Code renders on its own is the status line, so a
 // profile without a status line of its own gets one naming it.
 func TestMaterializeNamesTheProfileInTheStatusLine(t *testing.T) {
+	t.Parallel()
 	f := namedFixture(t, "work")
 	f.materialize(t, "")
 	if got := statusLineCommand(t, f); got != "printf 'profile: work'" {
@@ -597,6 +611,7 @@ func TestMaterializeNamesTheProfileInTheStatusLine(t *testing.T) {
 // A user's own status line, wherever they set it, is theirs: the projection
 // never replaces it.
 func TestAUsersOwnStatusLineWins(t *testing.T) {
+	t.Parallel()
 	mine := `{"type":"command","command":"~/.bin/line"}`
 	for _, where := range []string{"canonical", "layer", "saved"} {
 		t.Run(where, func(t *testing.T) {
@@ -625,6 +640,7 @@ func TestAUsersOwnStatusLineWins(t *testing.T) {
 // Deleting the status line opts out: the fold tombstones it, and the next
 // projection leaves the settings without one instead of bringing it back.
 func TestDeletingTheStatusLineSticks(t *testing.T) {
+	t.Parallel()
 	f := namedFixture(t, "work")
 	f.materialize(t, "")
 	editSettings(t, f, func(doc map[string]any) { delete(doc, "statusLine") })
@@ -647,6 +663,7 @@ func TestDeletingTheStatusLineSticks(t *testing.T) {
 // Editing the projected line makes it the user's: the fold saves it into the
 // layer, and the next projection keeps it as written.
 func TestEditingTheProjectedStatusLineMakesItTheUsers(t *testing.T) {
+	t.Parallel()
 	f := namedFixture(t, "work")
 	f.materialize(t, "")
 	editSettings(t, f, func(doc map[string]any) {
@@ -680,6 +697,7 @@ func TestEditingTheProjectedStatusLineMakesItTheUsers(t *testing.T) {
 // Removing one field of an inherited status line sticks: the fold records the
 // removal, and the next projection does not bring the field back from canonical.
 func TestRemovingAFieldOfAnInheritedStatusLineSticks(t *testing.T) {
+	t.Parallel()
 	f := namedFixture(t, "work")
 	write(t, f.canonical, `{"statusLine":{"type":"command","command":"echo context","padding":2}}`)
 	f.materialize(t, "")
@@ -714,6 +732,7 @@ func TestRemovingAFieldOfAnInheritedStatusLineSticks(t *testing.T) {
 // A user's own statusLine is preserved without injecting a noisy SessionStart
 // profile banner, and any legacy noticeCommand hook is stripped on fold.
 func TestAUsersOwnStatusLineHasNoSessionStartNotice(t *testing.T) {
+	t.Parallel()
 	f := namedFixture(t, "work")
 	write(t, f.canonical, `{"statusLine":{"type":"command","command":"~/.bin/line"}}`)
 	f.materialize(t, "")
@@ -748,6 +767,7 @@ func TestAUsersOwnStatusLineHasNoSessionStartNotice(t *testing.T) {
 }
 
 func TestTheProjectedStatusLineNeedsNoNotice(t *testing.T) {
+	t.Parallel()
 	f := namedFixture(t, "work")
 	f.materialize(t, "")
 	if n := len(noticeCommands(t, f)); n != 0 {
@@ -766,6 +786,7 @@ func TestTheProjectedStatusLineNeedsNoNotice(t *testing.T) {
 // The line bakes the directory's name into a single-quoted shell word, so a
 // directory whose name is not a profile name gets no line at all.
 func TestADirectoryThatIsNotAProfileNameGetsNoStatusLine(t *testing.T) {
+	t.Parallel()
 	f := namedFixture(t, "od d; rm -rf")
 	f.materialize(t, "")
 	if got := statusLineCommand(t, f); got != "" {
@@ -778,6 +799,7 @@ func TestADirectoryThatIsNotAProfileNameGetsNoStatusLine(t *testing.T) {
 // unclosed `[` made the joined pattern invalid, the ignored error listed
 // nothing, and old settings.*.json backups accumulated instead of going.
 func TestBackupPruneKeepsExactlyKeepBackupsUnderABracketedProfileDir(t *testing.T) {
+	t.Parallel()
 	root := filepath.Join(t.TempDir(), "prof[ile")
 	folder := join(root, backupsDir)
 	if err := os.MkdirAll(folder, 0o777); err != nil {
@@ -809,6 +831,7 @@ func TestBackupPruneKeepsExactlyKeepBackupsUnderABracketedProfileDir(t *testing.
 }
 
 func TestMaterializeStripsProxyEnvFromCanonicalAndProfile(t *testing.T) {
+	t.Parallel()
 	f := newFixture(t)
 	write(t, f.canonical, `{"env":{"HTTP_PROXY":"http://p.test:3128","http_proxy":"http://p.test:3128","HTTPS_PROXY":"http://p.test:3128","https_proxy":"http://p.test:3128","ALL_PROXY":"socks5://p.test:1080","all_proxy":"socks5://p.test:1080","NO_PROXY":"*","no_proxy":"api.anthropic.com","KEEP_ME":"1"}}`)
 	write(t, filepath.Join(f.profile, LayerFile), `{"env":{"HTTPS_PROXY":"http://stale.example:3128","NO_PROXY":"localhost,127.0.0.1,::1","no_proxy":"localhost"}}`)

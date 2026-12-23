@@ -21,6 +21,7 @@ Commands:
 `
 
 func TestClaudeHelpParsers(t *testing.T) {
+	t.Parallel()
 	if got := strings.Join(claudeVerbs(sampleHelp), " "); got != "mcp m doctor update" {
 		t.Fatalf("verbs %q", got)
 	}

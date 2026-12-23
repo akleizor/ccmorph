@@ -9,6 +9,7 @@ import (
 )
 
 func TestListingFailureNamesTheEndpoint(t *testing.T) {
+	t.Parallel()
 	// Issue #357: HTTP 404 cannot tell a gateway that offers no model list from a
 	// wrong endpoint, so both fixes are named: a model id given by hand, and the
 	// endpoint check the 404 message has always named.

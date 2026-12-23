@@ -9,6 +9,7 @@ import "testing"
 // the opus key and word, so a resolver that builds the wrong key, or hands the
 // alias the model's marker spelling, finds nothing and fails the case.
 func TestATierWordResolvesThroughTheEnvThenTheSavedAlias(t *testing.T) {
+	t.Parallel()
 	for _, tc := range []struct {
 		name       string
 		model      string

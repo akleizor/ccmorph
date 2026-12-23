@@ -426,6 +426,7 @@ func TestAcquireBridgeCreatesMissingRoot(t *testing.T) {
 // someone else, and the record may name a bridge another session still uses
 // (#408).
 func TestRetireRouteNeverSignalsAPidNotRunningTheBridge(t *testing.T) {
+	t.Parallel()
 	root := t.TempDir()
 	auth := filepath.Join(root, "p")
 	tmp := filepath.Join(root, "ccmorph-bridge-1")
@@ -512,7 +513,9 @@ func TestMain(m *testing.M) {
 		panic(err)
 	}
 	os.Setenv("CCMORPH_LIB_DIR", lib)
-	os.Exit(m.Run())
+	code := m.Run()
+	cleanupCurlStub()
+	os.Exit(code)
 }
 
 // coreCopy is this test binary under the name ccmorph-core: a hard link, or a
@@ -611,6 +614,7 @@ func holdProc(t *testing.T, exe, users string, argv ...string) *exec.Cmd {
 // binary's own -timeout has left, Go's default when the run set none, and a
 // verdict at once for an end already passed (#998).
 func TestHoldWaitDeadline(t *testing.T) {
+	t.Parallel()
 	now := time.Date(2026, 11, 27, 12, 0, 0, 0, time.UTC)
 	for _, c := range []struct {
 		name    string
@@ -640,6 +644,7 @@ func TestHoldWaitDeadline(t *testing.T) {
 // wait), a late "1" that is still accepted, EOF when the writer is gone, and
 // a wrong byte that is not an answer (#998).
 func TestAwaitHold(t *testing.T) {
+	t.Parallel()
 	t.Run("a silent holder is ended by the deadline", func(t *testing.T) {
 		pr, pw, err := os.Pipe()
 		if err != nil {
@@ -694,6 +699,7 @@ func TestAwaitHold(t *testing.T) {
 // taken before the release; the assertion is causal — holdProc returned only
 // once the release had happened — never a wall-clock bound (#998).
 func TestHoldProcWaitsOutAHolderThatLocksLate(t *testing.T) {
+	t.Parallel()
 	users := BridgeFiles(t.TempDir(), "p")[2]
 	f, err := lockFile(users, syscall.LOCK_EX)
 	if err != nil {
@@ -718,6 +724,7 @@ func TestHoldProcWaitsOutAHolderThatLocksLate(t *testing.T) {
 // running until it is read (holdProc), because a process that exits on its own
 // arguments has no command line left to read on Linux.
 func TestArgvOfKeepsArgumentBoundaries(t *testing.T) {
+	t.Parallel()
 	users := BridgeFiles(t.TempDir(), "p")[2]
 	p := holdProc(t, os.Args[0], users, "argv0", "60", "a b", "c")
 	argv, ok := argvOf(p.Process.Pid)
@@ -732,8 +739,10 @@ func TestArgvOfKeepsArgumentBoundaries(t *testing.T) {
 // carries the same words, may be another session's process, whose hold — and
 // the bridge that hold keeps alive — would end with it (#408).
 func TestEndRouteHoldSignalsOnlyTheRouteHold(t *testing.T) {
+	t.Parallel()
 	users := BridgeFiles(t.TempDir(), "p")[2]
 	t.Run("a PID the system reused", func(t *testing.T) {
+		t.Parallel()
 		other := exec.Command("sleep", "60")
 		if err := other.Start(); err != nil {
 			t.Fatal(err)
@@ -750,6 +759,7 @@ func TestEndRouteHoldSignalsOnlyTheRouteHold(t *testing.T) {
 	core, self := coreCopy(t), os.Args[0]
 	survives := func(name string, start func(t *testing.T) *exec.Cmd) {
 		t.Run(name, func(t *testing.T) {
+			t.Parallel()
 			p := start(t)
 			EndRouteHold(strconv.Itoa(p.Process.Pid), users)
 			if waitGone(p.Process.Pid, 1e9) {
@@ -780,6 +790,7 @@ func TestEndRouteHoldSignalsOnlyTheRouteHold(t *testing.T) {
 		return holdProc(t, core, other, core, "util", "route-hold", other)
 	})
 	t.Run("the route's own holder", func(t *testing.T) {
+		t.Parallel()
 		h := holdProc(t, core, users, core, "util", "route-hold", users)
 		EndRouteHold(strconv.Itoa(h.Process.Pid), users)
 		if !waitGone(h.Process.Pid, 3e9) {
@@ -794,6 +805,7 @@ func TestEndRouteHoldSignalsOnlyTheRouteHold(t *testing.T) {
 // the unflagged form ignores stdin and still ends on SIGTERM, and a bad or extra
 // operand is a usage error (#1022).
 func TestRouteHoldFlag(t *testing.T) {
+	t.Parallel()
 	core := coreCopy(t)
 	users := AdapterBase(t.TempDir(), "gw", "0123456789abcdef") + ".users"
 
@@ -1028,6 +1040,7 @@ func fdsNaming(t *testing.T, want syscall.Stat_t) int {
 // the fresh record: a bridge left running with no record lets the next launch
 // start a second one on the same auth directory (#250).
 func TestAReleaseQueuedOnARemovedMutexLeavesTheNextBridgesRecord(t *testing.T) {
+	t.Parallel()
 	root := t.TempDir()
 	files := BridgeFiles(root, "p")
 	old, ok, err := AcquireBridge(root, "p", func() (string, string, string, string, bool) {
@@ -1127,6 +1140,7 @@ func TestAReleaseQueuedOnARemovedMutexLeavesTheNextBridgesRecord(t *testing.T) {
 // stays: a bridge left running with no record lets the next launch start a
 // second one on the same auth directory (#250).
 func TestAReleaseAfterAFreshBridgeRecordedKeepsThatRecord(t *testing.T) {
+	t.Parallel()
 	root := t.TempDir()
 	files := BridgeFiles(root, "p")
 	oldTmp, newTmp := filepath.Join(root, "old"), filepath.Join(root, "new")
@@ -1209,6 +1223,7 @@ func TestAReleaseAfterAFreshBridgeRecordedKeepsThatRecord(t *testing.T) {
 // Its own record goes, with or without the newline a hand-written one ends
 // with; another bridge's, a half-written or an unreadable one stays.
 func TestTheLastReleaseRemovesOnlyTheRecordOfItsOwnBridge(t *testing.T) {
+	t.Parallel()
 	for _, tc := range []struct {
 		name   string
 		record func(own string) string

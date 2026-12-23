@@ -83,6 +83,7 @@ const (
 // assigned from it, or an alias): that base is "001" on every run, so anything
 // built from it is a shared system-namespace identity.
 func TestNoTestDerivesAnIdentityFromTheTempDirBase(t *testing.T) {
+	t.Parallel()
 	fset, files, _ := parseRepoTestFiles(t)
 	for _, f := range files {
 		for _, pos := range tempDirBaseFindings(f) {
@@ -95,6 +96,7 @@ func TestNoTestDerivesAnIdentityFromTheTempDirBase(t *testing.T) {
 // constant port. A port is one system namespace per machine, so a test that
 // pins one races every concurrent run and every parallel gate worker.
 func TestNoTestDerivesAnIdentityFromAFixedPort(t *testing.T) {
+	t.Parallel()
 	fset, files, root := parseRepoTestFiles(t)
 	for _, f := range files {
 		drawerTrusted := relTo(root, fset.Position(f.Pos()).Filename) == trustedDrawerFile
@@ -107,6 +109,7 @@ func TestNoTestDerivesAnIdentityFromAFixedPort(t *testing.T) {
 // TestNoTestDerivesAnIdentityFromAFixedPath refuses a test that creates a file
 // or socket at a constant path.
 func TestNoTestDerivesAnIdentityFromAFixedPath(t *testing.T) {
+	t.Parallel()
 	fset, files, _ := parseRepoTestFiles(t)
 	for _, f := range files {
 		for _, pos := range fixedPathFindings(f) {
@@ -120,6 +123,7 @@ func TestNoTestDerivesAnIdentityFromAFixedPath(t *testing.T) {
 // second declaration of stubSecurity, and is red with no stub declaration at
 // all.
 func TestEveryKeychainTestStubsSecurityOnPath(t *testing.T) {
+	t.Parallel()
 	fset, files, root := parseRepoTestFiles(t)
 	trusted := trustedStub(fset, files, root)
 	writers := pathWriterFuncs(files)
@@ -136,6 +140,7 @@ func TestEveryKeychainTestStubsSecurityOnPath(t *testing.T) {
 // TestTheSharedIdentityGuardMessagesNameTheCauseAndFix pins the words every
 // finding carries, so a refusal teaches the reader the cause and the fix.
 func TestTheSharedIdentityGuardMessagesNameTheCauseAndFix(t *testing.T) {
+	t.Parallel()
 	needs := []string{
 		"Go 1.24",
 		`"001"`,
@@ -161,6 +166,7 @@ func TestTheSharedIdentityGuardMessagesNameTheCauseAndFix(t *testing.T) {
 // must report end in "// want", or "// base" / "// stub" / "// first-reach"
 // where the same fixture feeds two detectors.
 func TestTheSharedIdentityGuardSeesEveryOldShape(t *testing.T) {
+	t.Parallel()
 	checkDetector(t, "old_test.go", oldMigrateFixture, "// base", tempDirBaseFindings)
 	checkKeychain(t, "old_test.go", oldMigrateFixture, "// stub", true)
 
@@ -236,6 +242,7 @@ var stubSecurity = func(t *testing.T) string { return "" }
 // the folder does not know does not. Lines end in "// = <literal>",
 // "// const" or "// not".
 func TestTheSharedIdentityGuardFoldsOnlyConstants(t *testing.T) {
+	t.Parallel()
 	fset := token.NewFileSet()
 	f, err := parser.ParseFile(fset, "consts_test.go", constsFixture, 0)
 	if err != nil {

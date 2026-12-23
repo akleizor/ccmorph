@@ -15,6 +15,7 @@ import (
 // nanosecond truncates to the zero this issue removes, so both are judged on
 // the exact decimal.
 func TestEnvSecondsBoundaries(t *testing.T) {
+	t.Parallel()
 	for _, tc := range []struct {
 		raw     string
 		want    time.Duration
@@ -62,6 +63,7 @@ func TestEnvSecondsBoundaries(t *testing.T) {
 }
 
 func TestEnvSecondsUnsetKeepsTheDefault(t *testing.T) {
+	t.Parallel()
 	got, err := EnvSeconds(func(string) string { return "" }, "CCMORPH_TEST_SECONDS", 0.5)
 	if err != nil || got != 500*time.Millisecond {
 		t.Fatalf("unset: %v, %v; want 500ms", got, err)

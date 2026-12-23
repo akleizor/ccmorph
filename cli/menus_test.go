@@ -13,6 +13,7 @@ import (
 // The effort picker and the help name the levels the conf validator accepts, in
 // order: #264 had both stop at xhigh while effort=max loaded fine.
 func TestTheEffortPickerAndHelpNameTheConfLevels(t *testing.T) {
+	t.Parallel()
 	rows := splitRows(effortRows)
 	if len(rows) != len(profile.Efforts) {
 		t.Fatalf("the picker offers %d levels, the conf accepts %d", len(rows), len(profile.Efforts))
@@ -93,6 +94,7 @@ func TestTheProfileMenuRowsCarryTheListingsMarksIssue489(t *testing.T) {
 // catalogue that ignored it, so Enter alone started the alphabetically first
 // model instead of the saved one.
 func TestBothModelMenusMarkTheSavedModelAsTheKeepRowIssue377(t *testing.T) {
+	t.Parallel()
 	rows := "picker-alpha\tfake\npicker-beta\tPicker Beta\n"
 	cases := []struct {
 		name         string

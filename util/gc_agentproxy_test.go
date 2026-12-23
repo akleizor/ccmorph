@@ -13,6 +13,7 @@ import (
 // once its launcher is gone and it is a minute old; a live launcher's and a
 // fresh one's stay.
 func TestGCReapsAnOrphanedAgentProxyRunDir(t *testing.T) {
+	t.Parallel()
 	dead := exec.Command("true")
 	if err := dead.Run(); err != nil {
 		t.Fatal(err)

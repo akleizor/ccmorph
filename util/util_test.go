@@ -14,6 +14,7 @@ import (
 )
 
 func TestEngineInt(t *testing.T) {
+	t.Parallel()
 	for in, want := range map[string]string{
 		"100000": "100000", "1e5": "100000", "2E4": "20000", "100_000": "100000", "100,000": "100000",
 		"100 000": "100000", "100000junk": "100000", "junk100000": "", "0": "", "-5": "", "1e999": "",
@@ -31,6 +32,7 @@ func TestEngineInt(t *testing.T) {
 }
 
 func TestEnginePct(t *testing.T) {
+	t.Parallel()
 	for in, want := range map[string]float64{"80": 80, "90junk": 90, "\xef\xbb\xbf70": 70, "1e1": 10, ".5": 0.5} {
 		if got, ok := enginePct(in); !ok || got != want {
 			t.Errorf("enginePct(%q) = %v %v, want %v", in, got, ok, want)
@@ -44,6 +46,7 @@ func TestEnginePct(t *testing.T) {
 }
 
 func TestEngineTriggerDividesBeforeMultiplying(t *testing.T) {
+	t.Parallel()
 	pct := 70.0
 	// 700,000 * (70/100): multiplying first lands one token high.
 	if got := engineTrigger(680_000, &pct); got != 475_999 && got != 476_000 {
@@ -55,6 +58,7 @@ func TestEngineTriggerDividesBeforeMultiplying(t *testing.T) {
 }
 
 func TestHazardMessage(t *testing.T) {
+	t.Parallel()
 	rows := []string{"135000", "40000\tkimi-k3"}
 	if got := HazardMessage(rows, false); got != "" {
 		t.Fatalf("expected silent default hazard message, got %q", got)
@@ -72,6 +76,7 @@ func TestHazardMessage(t *testing.T) {
 }
 
 func TestUnwireStatuslineKeepsOthers(t *testing.T) {
+	t.Parallel()
 	dir := t.TempDir()
 	path := filepath.Join(dir, "s.json")
 	write := func(command string) {
@@ -119,6 +124,7 @@ func pickerFile(t *testing.T) (profiles, path string) {
 
 // .claude.json is the user's file: a rewrite that changes one key keeps the others where they were.
 func TestPickerRewriteKeepsTheUsersKeyOrder(t *testing.T) {
+	t.Parallel()
 	profiles, path := pickerFile(t)
 	if err := os.WriteFile(path, []byte(`{"zeta": 1.0, "alpha": {"y": 1, "b": 2}}`), 0o600); err != nil {
 		t.Fatal(err)
@@ -255,6 +261,7 @@ func TestLaunchDiagnosticsKeepsTheWarningsWhenALayerCannotBeMerged(t *testing.T)
 // must come back byte-for-byte. An unpaired \ud83d escape used to be decoded
 // to a surrogate and written out as U+FFFD, silently mutating the file.
 func TestPickerRewriteKeepsALoneSurrogateByteForByte(t *testing.T) {
+	t.Parallel()
 	profiles, path := pickerFile(t)
 	want := "{\n  \"history\": [\n    \"a b\\ud83d c\"\n  ]\n}"
 	if err := os.WriteFile(path, []byte(want), 0o600); err != nil {
@@ -273,6 +280,7 @@ func TestPickerRewriteKeepsALoneSurrogateByteForByte(t *testing.T) {
 // A file with raw invalid UTF-8 is refused, never accepted and rewritten with
 // the replacement character.
 func TestPickerRewriteLeavesInvalidUTF8Alone(t *testing.T) {
+	t.Parallel()
 	profiles, path := pickerFile(t)
 	want := "{\"k\":\"l\xe9on\"}"
 	if err := os.WriteFile(path, []byte(want), 0o600); err != nil {
@@ -291,6 +299,7 @@ func TestPickerRewriteLeavesInvalidUTF8Alone(t *testing.T) {
 // An explicit mode 0 is a mode, not "none": the file lands 0000, with or
 // without the fsync, as this write always left it (#521).
 func TestAtomicWriteKeepsAnExplicitZeroMode(t *testing.T) {
+	t.Parallel()
 	for _, sync := range []bool{false, true} {
 		path := filepath.Join(t.TempDir(), "target.json")
 		if err := AtomicWrite(path, ".x.", []byte("body"), 0, sync); err != nil {

@@ -16,6 +16,7 @@ import (
 // never forwarded to Claude Code; retiredVerbs: answer with the successor),
 // so they stay apart; this pins them to the one set of words dispatch answers.
 func TestDispatchAnswersExactlyTheListedVerbs(t *testing.T) {
+	t.Parallel()
 	f, err := parser.ParseFile(token.NewFileSet(), "main.go", nil, 0)
 	if err != nil {
 		t.Fatal(err)

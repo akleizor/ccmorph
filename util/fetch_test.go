@@ -14,6 +14,7 @@ import (
 // what util's listings rely on: a versioned base in either case gets no
 // second /v1, a bare or trailing-slash base gains its first.
 func TestAPIURLAddsV1OnlyToAnUnversionedBase(t *testing.T) {
+	t.Parallel()
 	for base, want := range map[string]string{
 		"https://provider.invalid/api/v4": "https://provider.invalid/api/v4/models",
 		"https://provider.invalid/api/V4": "https://provider.invalid/api/V4/models",
@@ -26,6 +27,7 @@ func TestAPIURLAddsV1OnlyToAnUnversionedBase(t *testing.T) {
 }
 
 func TestListingsAreUndisguisedOnEntry(t *testing.T) {
+	t.Parallel()
 	got := undisguise(`{"data":[{"id":"claude-fable-5-dd-los-6-tpg","display_name":"x"},{"id":"claude-opus-5"}]}`)
 	for _, want := range []string{`"id":"gpt-6-sol"`, `"id":"claude-opus-5"`} {
 		if !strings.Contains(got, want) {
@@ -38,6 +40,7 @@ func TestListingsAreUndisguisedOnEntry(t *testing.T) {
 }
 
 func TestModelServedRulesBeforeAnyRequest(t *testing.T) {
+	t.Parallel()
 	for _, c := range []struct {
 		want, typ, base string
 		rc              Served
@@ -56,6 +59,7 @@ func TestModelServedRulesBeforeAnyRequest(t *testing.T) {
 }
 
 func TestProviderModelServedCoversTiersDiscoveredAndUnprobed(t *testing.T) {
+	t.Parallel()
 	probed := map[string]int64{
 		"claude-alpha-high": 1000000,
 		"gemini-beta-low":   1000000,
@@ -84,6 +88,7 @@ func TestProviderModelServedCoversTiersDiscoveredAndUnprobed(t *testing.T) {
 }
 
 func TestEffectiveACWFollowsTheEnginesOrder(t *testing.T) {
+	t.Parallel()
 	for _, c := range []struct{ env, saved, derived, want string }{
 		{"50000", "300000", "784000", "100000"}, // env is clamped, not dropped
 		{"1e5", "", "", "100000"},

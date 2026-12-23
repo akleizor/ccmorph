@@ -12,6 +12,7 @@ import (
 // translator that lost its remote entries still routes, so it must parse and
 // carry the account families the repair exists for.
 func TestAntigravityCatalogueIsTheRoutableFamily(t *testing.T) {
+	t.Parallel()
 	var cat struct {
 		Antigravity []struct {
 			ID   string `json:"id"`
@@ -39,6 +40,7 @@ func TestAntigravityCatalogueIsTheRoutableFamily(t *testing.T) {
 // field the repair adds, and a bridge without a catalogue must render exactly
 // as before.
 func TestBridgeConfigWritesTheCatalogueOnlyWhenGiven(t *testing.T) {
+	t.Parallel()
 	const banner = "CLIProxyAPI Version: 8.0.76-akleizor.7"
 	plain, _ := bridgeConfig("p", 1234, "/auth/p", "k", banner, "", "")
 	if strings.Contains(plain, "catalog:") {
@@ -61,6 +63,7 @@ func TestBridgeConfigWritesTheCatalogueOnlyWhenGiven(t *testing.T) {
 // quota/refresh.go): *.json and one level of account subdirectories, while
 // kv.db (SQLite) and dot entries beside them are not sign-ins.
 func TestAntigravityOnlyGuardsTheCatalogue(t *testing.T) {
+	t.Parallel()
 	cases := []struct {
 		name string
 		sub  string // auth dir name under the temp root; metacharacters test GlobQuote

@@ -16,6 +16,7 @@ import (
 // the unsetKey constant, so this gate reads every string literal in every test
 // file in the package.
 func TestTombstoneKeyIsOnlySpelledWithTheConstant(t *testing.T) {
+	t.Parallel()
 	// Split, so this file's own source does not trip the check it runs.
 	legacy := "__" + "unset__"
 	paths, err := filepath.Glob("*_test.go")

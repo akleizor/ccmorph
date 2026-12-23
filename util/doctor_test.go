@@ -137,6 +137,7 @@ func TestDoctorRouteAdapterLine(t *testing.T) {
 // begin, the kernel's argv can. The session is reported with the adapter's own
 // pid as the in-process shim (GH-49, PR #40), exactly as a live session reads.
 func TestRunningAdapterMatchesArgvAcrossSpaces(t *testing.T) {
+	t.Parallel()
 	profile := "ra" + strconv.Itoa(os.Getpid())
 	cmd := holdProc(t, os.Args[0], BridgeFiles(t.TempDir(), "p")[2],
 		"/x/my adapter/ccmorph-core", "adapter", profile)

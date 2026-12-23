@@ -21,6 +21,7 @@ import (
 // never share their text, and a discovered provider this build does not know
 // is never assumed to be a paste flow: it names both possible methods.
 func TestProviderDetailDisclosesModeAndProduct(t *testing.T) {
+	t.Parallel()
 	want := map[string]string{
 		"antigravity": "Browser via cliproxyapi: Google Antigravity",
 		"codex":       "Browser via cliproxyapi: ChatGPT (Codex)",
@@ -62,6 +63,7 @@ func TestProviderDetailDisclosesModeAndProduct(t *testing.T) {
 // columns. The browser side effect and the bridge prerequisite must be ahead of
 // anything the fitter can cut, or a device row loses the warning before choice.
 func TestProviderDetailSurvivesTheEightyColumnRow(t *testing.T) {
+	t.Parallel()
 	const detailAt80 = 80 - len(uiMargin) - 24 - uiGap // widest label: Kimi
 	for _, provider := range []string{"kimi-ai", "kimi", "meta", "xai", "future-provider"} {
 		got := fit(providerDetail("", provider), detailAt80)
@@ -82,6 +84,7 @@ func TestProviderDetailSurvivesTheEightyColumnRow(t *testing.T) {
 // column instead of cutting the disclosure away. The half-row case leaves 37
 // detail cells, where the fitter used to hide the bridge and the account.
 func TestProviderRowLinesKeepTheWholeDisclosure(t *testing.T) {
+	t.Parallel()
 	row := "Kimi For Coding (global)\tMay open a browser: device code via cliproxyapi: kimi.ai account"
 	const labelCells = 24
 	for _, detailCells := range []int{50, 37} {
@@ -99,6 +102,7 @@ func TestProviderRowLinesKeepTheWholeDisclosure(t *testing.T) {
 // names, so a reader learns which ones open a browser before choosing. Every
 // group names the bridge prerequisite; the device group warns of the browser.
 func TestProviderSignInHelpGroupsSplitByMethodAndNameTheBridge(t *testing.T) {
+	t.Parallel()
 	providers := []string{"antigravity", "codex", "devin", "kimi-ai", "kimi", "meta", "xai", "future-provider"}
 	want := []string{
 		"Browser sign-in through cliproxyapi: Antigravity, Codex, Devin.",
@@ -120,6 +124,7 @@ func TestProviderSignInHelpGroupsSplitByMethodAndNameTheBridge(t *testing.T) {
 // or wrong scheme, and embedded whitespace are all refused; a blank answer is
 // the default, and a real URL keeps its spelling.
 func TestEndpointUsableRequiresAnHTTPHost(t *testing.T) {
+	t.Parallel()
 	for _, c := range []struct {
 		name     string
 		endpoint string
@@ -179,6 +184,7 @@ func TestProviderListSkipsABridgeFlagThatOnlyLooksLikeALogin(t *testing.T) {
 // would silently write a column under another tier's key; this pins the keys
 // the columns land on. Fable has no column: it is left to `ccmorph config set`.
 func TestAddWizardTierColumnsArePinnedByName(t *testing.T) {
+	t.Parallel()
 	got := tierColumns([]string{"m-opus", "m-sonnet", "m-haiku"})
 	want := []string{
 		"env.ANTHROPIC_DEFAULT_OPUS_MODEL=m-opus",
@@ -268,6 +274,7 @@ func TestHandSignInSignalsReachTheChildNotTheParent(t *testing.T) {
 }
 
 func TestShownEndpointNeverPrintsACredential(t *testing.T) {
+	t.Parallel()
 	const login = "user:" + "canary835"
 	const host = "gateway.invalid"
 	for _, c := range []struct{ name, url, want string }{
@@ -342,6 +349,7 @@ func TestProviderLoginFindsTheCredentialUnderABracketedRoot(t *testing.T) {
 // and an absent or empty field answers nothing. The plaintext value itself is
 // never the answer.
 func TestCredentialLocationReadsTheRawConf(t *testing.T) {
+	t.Parallel()
 	dir := t.TempDir()
 	write := func(name, text string) string {
 		t.Helper()
@@ -380,6 +388,7 @@ func TestCredentialLocationReadsTheRawConf(t *testing.T) {
 // GH-1085: the receipt's storage clause answers from the raw conf and names
 // each of the three outcomes, never the key and never a guess.
 func TestAPIKeyStorageSuffix(t *testing.T) {
+	t.Parallel()
 	dir := t.TempDir()
 	write := func(name, text string) string {
 		t.Helper()

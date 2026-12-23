@@ -23,6 +23,7 @@ func fakeCore(t *testing.T, body string) string {
 }
 
 func TestAdapterStartHandsBackPortAndNeverTheTTY(t *testing.T) {
+	t.Parallel()
 	stdin := filepath.Join(t.TempDir(), "stdin")
 	// The 610137d wedge: the adapter holding the terminal on fd0 froze the TUI.
 	core := fakeCore(t, `if [ -t 0 ]; then echo tty; else echo not-a-tty; fi > '`+stdin+`'; echo PORT=4242; sleep 5`)
@@ -186,6 +187,7 @@ func TestAdapterStartModelScopeHonorsTheEnvBoundAndSaysTheWait(t *testing.T) {
 }
 
 func TestAdapterStartSaysWhyItFailed(t *testing.T) {
+	t.Parallel()
 	// Every failure exits 1, a refusal included: the Refused line on stdout is
 	// what tells the launcher the adapter worded the whole message itself, so
 	// it adds nothing to it, where a bare death still gets the route checks

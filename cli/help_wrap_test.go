@@ -358,6 +358,7 @@ func TestHelpRouterSaysDryRunReservesNothing(t *testing.T) {
 // itself holds no backtick at all, and ends with the settings path alone on
 // its own indented line: nothing follows router.json in the source either.
 func TestHelpRouterTemplateHoldsNoBacktick(t *testing.T) {
+	t.Parallel()
 	body := usageTopics["router"][1]
 	if strings.Contains(body, "`") {
 		t.Errorf("the router page template holds a backtick:\n%s", body)

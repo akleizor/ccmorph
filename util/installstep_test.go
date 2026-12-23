@@ -47,6 +47,7 @@ func TestFzfInstallStep(t *testing.T) {
 // cannot run (#369). So read the shell table itself, in its own probe order,
 // and hold fzfSteps to it.
 func TestFzfStepsMatchInstallerTable(t *testing.T) {
+	t.Parallel()
 	installer, err := os.ReadFile("../install.sh")
 	if err != nil {
 		t.Fatal(err)

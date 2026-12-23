@@ -21,6 +21,7 @@ import (
 // trailing newline still runs, and a # inside quotes is not a comment, so the
 // compinit a quoted string carries still counts.
 func TestCompinitDetectionReadsOnlyLinesThatRun(t *testing.T) {
+	t.Parallel()
 	for _, c := range []struct {
 		rc   string
 		want bool
@@ -250,6 +251,7 @@ func TestCompinitDetectionReadsOnlyLinesThatRun(t *testing.T) {
 // (#qN): zsh stops a sourced file at "no matches found", which would read as
 // compinit not running.
 func TestCompinitDetectionMatchesZshOnWordStartsAndCRs(t *testing.T) {
+	t.Parallel()
 	zsh, err := exec.LookPath("zsh")
 	if err != nil {
 		t.Skip("zsh is not on PATH: no shell to record the verdict from")
@@ -591,6 +593,7 @@ func TestCompinitDetectionMatchesZshOnWordStartsAndCRs(t *testing.T) {
 // parsing, and an rc that cannot be read answers not-running rather than
 // failing the install.
 func TestCompinitRunsVerbAnswersByExitStatus(t *testing.T) {
+	t.Parallel()
 	dir := t.TempDir()
 	runs := filepath.Join(dir, "runs")
 	if err := os.WriteFile(runs, []byte("autoload -Uz compinit && compinit\n"), 0o644); err != nil {
@@ -617,6 +620,7 @@ func TestCompinitRunsVerbAnswersByExitStatus(t *testing.T) {
 // #638: the fpath question is one rule. doctor asks FpathBound in-process and
 // install.sh asks `util fpath-bound`; these are the shapes both answers cover.
 func TestFpathBoundIsDoctorRule(t *testing.T) {
+	t.Parallel()
 	dir := t.TempDir()
 	site := filepath.Join(dir, "site-functions")
 	withFile := filepath.Join(dir, "other")

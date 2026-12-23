@@ -139,6 +139,7 @@ func TestTheFoldAndThePickerKeepBothWrites(t *testing.T) {
 // #939: a fold run in a launch joins the launch's own live lock and hands it
 // back shared, never dropping the coverage or leaving it exclusive.
 func TestAFoldInALaunchHandsTheSharedLockBack(t *testing.T) {
+	t.Parallel()
 	profiles, dir, canonical, layer, _ := foldLockFixture(t)
 	if live, why := HoldLive(profiles, "gw", nil); live == nil {
 		t.Fatal(why)

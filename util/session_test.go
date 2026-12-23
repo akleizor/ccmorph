@@ -31,6 +31,7 @@ func TestPrivateViewFailureSkipsTheNotice(t *testing.T) {
 // The launch env comes from a 0600 file that is removed on read, never from the
 // helper's argument vector (#112).
 func TestSessionEnvComesFromAPrivateFileAndIsRemoved(t *testing.T) {
+	t.Parallel()
 	path := filepath.Join(t.TempDir(), "env")
 	if err := os.WriteFile(path, []byte("A=1\x00B=x\ny\x00"), 0o600); err != nil {
 		t.Fatal(err)

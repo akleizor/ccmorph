@@ -787,6 +787,7 @@ var zshQuoteTable = []struct{ in, out string }{
 
 // GH-971: the table needs no zsh, so a host without one still pins the rule.
 func TestZshQuoteMatchesTheTableIssue971(t *testing.T) {
+	t.Parallel()
 	for _, c := range zshQuoteTable {
 		if got := zshQuote(c.in); got != c.out {
 			t.Errorf("zshQuote(%q) = %q, want %q", c.in, got, c.out)
@@ -798,6 +799,7 @@ func TestZshQuoteMatchesTheTableIssue971(t *testing.T) {
 // quotes with zsh's own ${(q)}: ask the real zsh, once, for every printable
 // ASCII byte first, in the middle and last, and for the table's strings.
 func TestZshQuoteAgreesWithZshOnPrintableASCIIIssue971(t *testing.T) {
+	t.Parallel()
 	zsh, err := exec.LookPath("zsh")
 	if err != nil {
 		t.Skip("no zsh on PATH; the table test above pins the same rule")

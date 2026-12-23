@@ -5,6 +5,7 @@ import (
 )
 
 func TestTokenShaped(t *testing.T) {
+	t.Parallel()
 	const tail20 = "0123456789abcdefghij" // the shortest rest that is still a token
 	cases := []struct {
 		in   string

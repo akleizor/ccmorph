@@ -6,6 +6,7 @@ import "testing"
 // count, its unit, the model it belongs to, and where the number came from —
 // so a line copied out of the terminal is clear on its own.
 func TestContextAnswerNamesTheCountItsUnitAndWhereItCameFromIssue372(t *testing.T) {
+	t.Parallel()
 	cases := []struct {
 		model    string
 		n        int64
@@ -38,6 +39,7 @@ func TestContextAnswerNamesTheCountItsUnitAndWhereItCameFromIssue372(t *testing.
 // and Claude Code parse it (#372): 1e5 and 100,000 are the 100,000 a session
 // runs at, and a value the engine rejects is no ceiling.
 func TestEnvCeilingReadsTheHandSetCapAsLaunchDoesIssue372(t *testing.T) {
+	t.Parallel()
 	const k = "env.CLAUDE_CODE_MAX_CONTEXT_TOKENS"
 	for _, c := range []struct {
 		f    map[string]string

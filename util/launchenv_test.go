@@ -6,6 +6,7 @@ import (
 )
 
 func TestTagValidatorsAreTheOnesTheShimAsks(t *testing.T) {
+	t.Parallel()
 	// The launcher and the gateway shim share these two rules (#638): a tag one
 	// side writes the other must accept, and a tag one side refuses is refused by
 	// both. The boundaries are where the two spellings could drift.

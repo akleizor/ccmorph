@@ -20,6 +20,7 @@ func modelBlockConf(t *testing.T, body string) string {
 }
 
 func TestModelOrigin(t *testing.T) {
+	t.Parallel()
 	if got := ModelOrigin("claude-settings"); got != "from ~/.claude/settings.json" {
 		t.Fatalf("imported: got %q", got)
 	}
@@ -31,6 +32,7 @@ func TestModelOrigin(t *testing.T) {
 }
 
 func TestServedSample(t *testing.T) {
+	t.Parallel()
 	conf := modelBlockConf(t, "type=apikey\napi_key=k\n")
 	if got := ServedSample(conf, `{"data":[{"id":"model-b"},{"id":"model-a"}]}`); strings.Join(got, ",") != "model-a,model-b" {
 		t.Fatalf("two ids: %v", got)
@@ -53,6 +55,7 @@ func TestServedSample(t *testing.T) {
 }
 
 func TestUnservedTier(t *testing.T) {
+	t.Parallel()
 	want := "opus, from ~/.claude/settings.json, is a Claude model alias this gateway does not serve; " +
 		"pick a model this gateway serves: ccmorph set gw862 model -i"
 	if got := UnservedTier("gw862", "opus", "from ~/.claude/settings.json", nil); got != want {
@@ -64,6 +67,7 @@ func TestUnservedTier(t *testing.T) {
 }
 
 func TestNoModelReason(t *testing.T) {
+	t.Parallel()
 	got := NoModelReason("demo")
 	for _, want := range []string{"demo has no saved model", "ccmorph models demo", "ccmorph set demo model <model-id>", "a few short test requests", "may incur a charge"} {
 		if !strings.Contains(got, want) {
@@ -78,6 +82,7 @@ func TestNoModelReason(t *testing.T) {
 }
 
 func TestExclusionsLeaveNone(t *testing.T) {
+	t.Parallel()
 	all := modelBlockConf(t, "type=apikey\napi_key=k\nexcluded_models=model-a,model-b\n")
 	one := modelBlockConf(t, "type=apikey\napi_key=k\nexcluded_models=model-a\n")
 	none := modelBlockConf(t, "type=apikey\napi_key=k\n")
@@ -106,6 +111,7 @@ func TestExclusionsLeaveNone(t *testing.T) {
 }
 
 func TestExclusionsRefusal(t *testing.T) {
+	t.Parallel()
 	got := ExclusionsRefusal("demo", "/state/demo.conf")
 	for _, want := range []string{"no cached or served picker models remain", "/state/demo.conf", "ccmorph models demo"} {
 		if !strings.Contains(got, want) {
@@ -120,6 +126,7 @@ func TestExclusionsRefusal(t *testing.T) {
 }
 
 func TestNoModelToPick(t *testing.T) {
+	t.Parallel()
 	plain := modelBlockConf(t, "type=apikey\nbase_url=http://gw.invalid\napi_key=k\n")
 	excl := modelBlockConf(t, "type=apikey\nbase_url=http://gw.invalid\napi_key=k\nexcluded_models=model-a,model-b\n")
 	gone := filepath.Join(t.TempDir(), "gone.conf")
@@ -144,6 +151,7 @@ func TestNoModelToPick(t *testing.T) {
 }
 
 func TestNoUsableModel(t *testing.T) {
+	t.Parallel()
 	want := "the 'demo' gateway's model list names no chat model to pick; save a model id this gateway serves: ccmorph set demo model <model-id>"
 	if got := NoUsableModel("demo"); got != want {
 		t.Fatalf("NoUsableModel = %q, want %q", got, want)

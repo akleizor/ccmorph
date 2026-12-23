@@ -9,6 +9,7 @@ import (
 
 // #358: the fold erases every row the value line took, and no more.
 func TestValueRowsCountsEveryRowTheValueTook(t *testing.T) {
+	t.Parallel()
 	for _, c := range []struct {
 		value   string
 		columns int
@@ -31,6 +32,7 @@ func TestValueRowsCountsEveryRowTheValueTook(t *testing.T) {
 // #788: --json reads the same before or after the profile. A leading flag moves
 // behind the profile slot; every other shape is left exactly as it came.
 func TestJSONLastMovesTheFlagBehindTheProfile(t *testing.T) {
+	t.Parallel()
 	for _, c := range []struct {
 		args  []string
 		want  []string

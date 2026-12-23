@@ -27,6 +27,7 @@ import (
 )
 
 func TestEnvHelpersReadTheLastValue(t *testing.T) {
+	t.Parallel()
 	env := []string{"A=1", "B=x=y", "A=2"}
 	if v, ok := envGet(env, "A"); !ok || v != "2" {
 		t.Fatalf("A=%q %v", v, ok)
@@ -43,6 +44,7 @@ func TestEnvHelpersReadTheLastValue(t *testing.T) {
 }
 
 func TestProjectionStripsEveryLaunchKey(t *testing.T) {
+	t.Parallel()
 	got := projectionArgs([]string{"--acw", "none"}, []string{"A=1", "junk", "B="})
 	if !slices.Equal(got, []string{"--acw", "none", "--strip", "A", "--strip", "B"}) {
 		t.Fatalf("got %q", got)
@@ -82,6 +84,7 @@ func stubCore(t *testing.T, envVar string) (dir string, argv func() string, env 
 // route points Claude Code at the local bridge with its key, in process: the key
 // is never on any argument vector (#112).
 func TestRoutePointsAtTheBridgeWithItsKey(t *testing.T) {
+	t.Parallel()
 	l := &launcher{}
 	got, ok := l.route([]string{"A=1"}, "9", "bridge-key", false)
 	if !ok {
@@ -95,6 +98,7 @@ func TestRoutePointsAtTheBridgeWithItsKey(t *testing.T) {
 // runClaude hands the launch environment to claude-session through a 0600 file
 // whose path is the only thing on the argument vector (#112).
 func TestRunClaudeKeepsTheLaunchEnvironmentOffTheCommandLine(t *testing.T) {
+	t.Parallel()
 	const key = "sk-ARGV-CANARY-launch-112"
 	dir, argv, _ := stubCore(t, "")
 	l := &launcher{libexec: dir}
@@ -574,6 +578,7 @@ func TestNamedLaunchLeavingEdgeAppliesHostLocalProxy(t *testing.T) {
 // matched nothing and a * or ? swallowed sibling directories; ccm[6], ccm* and
 // ccm? all match the sibling name ccm6.
 func TestConfNamesToleratesGlobMetacharactersInTheStateDir(t *testing.T) {
+	t.Parallel()
 	for _, meta := range []string{"[6]", "*", "?"} {
 		root := t.TempDir()
 		dir := filepath.Join(root, "ccm"+meta)
@@ -825,6 +830,7 @@ func TestSignInStatusStopsWaitingForAClaudeThatNeverAnswers(t *testing.T) {
 }
 
 func TestAPassOffAProviderStopsItsBridge(t *testing.T) {
+	t.Parallel()
 	// The zsh driver stopped every helper after each pass, so a hop off a
 	// provider began with its bridge gone. The Go launcher keeps one process
 	// across passes, so the pass itself must stop a bridge it will not use.
@@ -986,6 +992,7 @@ func holdSession(t *testing.T, users string) *exec.Cmd {
 // shared lock cannot land before the release. The assertion is causal — the hold
 // was taken only after the release — never a wall-clock bound (#998).
 func TestHoldSessionWaitsOutALateLock(t *testing.T) {
+	t.Parallel()
 	users := filepath.Join(t.TempDir(), "users")
 	f, err := os.OpenFile(users, os.O_CREATE|os.O_RDWR, 0o600)
 	if err != nil {
@@ -1403,6 +1410,7 @@ func TestARouteWhoseHoldNeverLandsIsRefused(t *testing.T) {
 // TestARouteEnvsCapturedOutputEndsWhenItExits captures: the test binary re-run
 // into it. Run on its own it does nothing.
 func TestRouteEnvChild(t *testing.T) {
+	t.Parallel()
 	state := os.Getenv("CCMORPH_TEST_ROUTE_ENV_STATE")
 	if state == "" {
 		return
@@ -1512,6 +1520,7 @@ func TestRetiringARouteWhoseHolderPidWasReusedLeavesTheSessionsBridge(t *testing
 // TestEveryStageNamesItsOperands keeps the stage table and its usage lines in step:
 // a stage added without one would still panic on a short argv (#162).
 func TestEveryStageNamesItsOperands(t *testing.T) {
+	t.Parallel()
 	for name := range stages {
 		if _, ok := stageOperands[name]; !ok {
 			t.Errorf("stage %s has no usage line", name)
@@ -1586,6 +1595,7 @@ func TestUsageHookCoversSubTokenAndProvider(t *testing.T) {
 // instead; only a Cellar-shaped path that is not a brew install (no opt link,
 // so no core behind it) keeps naming the binary that wrote it.
 func TestUsageHookUnderACellarPathNamesTheStableOptPath(t *testing.T) {
+	t.Parallel()
 	home := t.TempDir()
 	cellar := filepath.Join(home, "Cellar", "ccmorph", "0.5.7", "libexec", "libexec")
 	if err := os.MkdirAll(cellar, 0o755); err != nil {
@@ -1706,6 +1716,7 @@ func TestUsageHookFromABuildOutsideTheInstall(t *testing.T) {
 }
 
 func TestSettingsArgvCarriesTheHookOnlyWhenOneIsSet(t *testing.T) {
+	t.Parallel()
 	l := &launcher{profileDirs: "/p", mapping: []string{"ANTHROPIC_AUTH_TOKEN"}}
 	if got := l.settingsArgv("materialize", "sub"); slices.Contains(got, "--usage-hook=") {
 		t.Fatalf("a launch without a hook carried one: %v", got)
@@ -2190,7 +2201,8 @@ func TestAGatewayThatRejectsTheKeyRefusesTheLaunchBeforeAnyAdapter(t *testing.T)
 // repairs it — is the whole failure: the launcher must not repeat the cause or
 // name a command that disagrees with it. A bare death still gets the route
 // checks (#286, #374).
-func TestAnAdapterRefusalStandsAlone(t *testing.T) { // issue #374
+func TestAnAdapterRefusalStandsAlone(t *testing.T) {
+	t.Parallel() // issue #374
 	for _, tc := range []struct {
 		name    string
 		body    string
@@ -2377,6 +2389,7 @@ func TestALoneVersionStaysAPromptOffTheRunVerb(t *testing.T) {
 // probe can never answer still reads as no verdict — so the sites that call it
 // cannot drift apart.
 func TestProbeVerdictSortsEveryStatusIntoItsVerdict(t *testing.T) {
+	t.Parallel()
 	for _, tc := range []struct {
 		code string
 		want probeStatus
@@ -2674,6 +2687,7 @@ func TestConfReadsReplayTheirNoticesAndRefusalsIssue561(t *testing.T) {
 // ways because no one place normalized them. A base that is not Anthropic's
 // own comes back untouched, so no message ever rewrites a typed endpoint.
 func TestNativeBaseOwnsTheDefaultAndItsSpellings(t *testing.T) {
+	t.Parallel()
 	for _, tc := range []struct {
 		base   string
 		wantB  string

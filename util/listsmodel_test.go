@@ -11,6 +11,7 @@ import (
 // verdict. Only a served listing is ready; a 200 error envelope, an empty list,
 // or a body whose key is not exactly "data" is not.
 func TestListsModelAnswersFromTheShapeVerdictIssue767(t *testing.T) {
+	t.Parallel()
 	requireLoopback(t)
 	for _, tc := range []struct {
 		name, body string

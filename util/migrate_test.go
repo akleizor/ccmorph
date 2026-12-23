@@ -59,6 +59,7 @@ func consumed(t *testing.T, from string) {
 
 // A relative link migrates to one resolvable absolute target.
 func TestMigrateProjectsRewritesARelativeLink(t *testing.T) {
+	t.Parallel()
 	from, to := migrateRoots(t)
 	mustWrite(t, from+"/defs/agent.md", "agent")
 	mustLink(t, "../defs/agent.md", from+"/links/agent.md")
@@ -73,6 +74,7 @@ func TestMigrateProjectsRewritesARelativeLink(t *testing.T) {
 
 // #399: a relative target whose own name ends in a newline migrates literally.
 func TestMigrateProjectsKeepsALinkTargetEndingInANewline(t *testing.T) {
+	t.Parallel()
 	from, to := migrateRoots(t)
 	mustWrite(t, from+"/notes.md\n", "agent")
 	mustLink(t, "notes.md\n", from+"/alias.md")
@@ -89,6 +91,7 @@ func TestMigrateProjectsKeepsALinkTargetEndingInANewline(t *testing.T) {
 // #167, #267, #376, #404: links whose parents do not resolve keep their textual
 // target and dangle where they always did, never landing on a shared look-alike.
 func TestMigrateProjectsKeepsDanglingLinksDangling(t *testing.T) {
+	t.Parallel()
 	from, to := migrateRoots(t)
 	root := filepath.Dir(filepath.Dir(from))
 	mustWrite(t, from+"/defs/agent.md", "agent")
@@ -188,6 +191,7 @@ func TestMigrateProjectsTreatsANewlineNameAsOneEntry(t *testing.T) {
 // never overwritten and neither is lost. A link the store cannot take is parked
 // as a link with its literal target. A byte-identical duplicate needs no park.
 func TestMigrateProjectsParksADivergentDuplicate(t *testing.T) {
+	t.Parallel()
 	from, to := migrateRoots(t)
 	mustWrite(t, from+"/private", "profile content")
 	mustWrite(t, from+"/same", "shared content")
@@ -229,6 +233,7 @@ func TestMigrateProjectsParksADivergentDuplicate(t *testing.T) {
 // A session carried from profile b into profile a reached the store first as a
 // link; b's real transcript must then replace that link, never stay behind (#173).
 func TestMigrateCarriedLinkGivesWayToTheTranscript(t *testing.T) {
+	t.Parallel()
 	root := t.TempDir()
 	a, b, store := filepath.Join(root, "p/a/projects"), filepath.Join(root, "p/b/projects"), filepath.Join(root, "claude/projects")
 	real := filepath.Join(b, "slug/s1.jsonl")
@@ -254,6 +259,7 @@ func TestMigrateCarriedLinkGivesWayToTheTranscript(t *testing.T) {
 // stays where it was — the profile remains on its own store, whole, with no
 // backup dir created (v0.5.0 renamed the tree aside before touching the store).
 func TestMigrateProjectsLeavesTheTreeWholeWhenTheStoreRefuses(t *testing.T) {
+	t.Parallel()
 	from, to := migrateRoots(t)
 	mustWrite(t, from+"/a", "one")
 	mustWrite(t, from+"/sub/b", "two")
@@ -284,6 +290,7 @@ func TestMigrateProjectsLeavesTheTreeWholeWhenTheStoreRefuses(t *testing.T) {
 // is not linked at a store that lacks it. The report hook fires after the
 // walk, while the tree is being consumed: exactly that window.
 func TestMigrateProjectsKeepsWhatArrivesWhileItMerges(t *testing.T) {
+	t.Parallel()
 	from, to := migrateRoots(t)
 	mustWrite(t, from+"/private", "profile content")
 	mustWrite(t, from+"/walked", "walked content\n")
@@ -319,6 +326,7 @@ func TestMigrateProjectsKeepsWhatArrivesWhileItMerges(t *testing.T) {
 // leaves the file. The link was once written over it, a loop onto itself. Also
 // through another profile's projects link, the shape this machine carries.
 func TestMigrateCarriedLinkAtARealStoreFileKeepsIt(t *testing.T) {
+	t.Parallel()
 	for _, through := range []bool{false, true} {
 		root := t.TempDir()
 		store := filepath.Join(root, "store")
@@ -357,6 +365,7 @@ func TestMigrateCarriedLinkAtARealStoreFileKeepsIt(t *testing.T) {
 
 // #177: a copied transcript keeps its age, or every session looks just modified.
 func TestMigrateKeepsTheModificationTime(t *testing.T) {
+	t.Parallel()
 	root := t.TempDir()
 	own, store := filepath.Join(root, "own"), filepath.Join(root, "store")
 	f := filepath.Join(own, "p", "s.jsonl")
@@ -386,6 +395,7 @@ func TestMigrateKeepsTheModificationTime(t *testing.T) {
 // this fix the parent resolved through the link, os.SameFile answered true, and
 // the removal deleted them from both places.
 func TestMigrateCarriedSidecarDirKeepsItsFiles(t *testing.T) {
+	t.Parallel()
 	root := t.TempDir()
 	from, to := filepath.Join(root, "p/projects"), filepath.Join(root, "claude/projects")
 	mustWrite(t, from+"/slug/S.jsonl", "main\n")
@@ -413,6 +423,7 @@ func TestMigrateCarriedSidecarDirKeepsItsFiles(t *testing.T) {
 // #185: a walk-time stat failure leaves no FileInfo; stillUnchanged must answer
 // false (keep the file) instead of dereferencing nil and killing the core.
 func TestStillUnchangedWithoutAWalkTimeStatKeepsTheFile(t *testing.T) {
+	t.Parallel()
 	p := filepath.Join(t.TempDir(), "s.jsonl")
 	mustWrite(t, p, "x\n")
 	if stillUnchanged(walked{f: p}) {
@@ -424,6 +435,7 @@ func TestStillUnchangedWithoutAWalkTimeStatKeepsTheFile(t *testing.T) {
 // be written to (the target was pruned) was re-created as a link to itself. It
 // is parked beside the profile instead, never published as an ELOOP entry.
 func TestMigrateProjectsParksALinkToItsOwnStorePath(t *testing.T) {
+	t.Parallel()
 	from, to := migrateRoots(t)
 	want := to + "/slug/x.jsonl"
 	mustLink(t, want, from+"/slug/x.jsonl")
@@ -469,6 +481,7 @@ func TestMigrateProjectsWithoutHardLinks(t *testing.T) {
 // measured before the copy, the way the store-copy guard measures it at the
 // walk. The original stays with the line; the parked copy is already safe.
 func TestMigrateDivergentParkKeepsALineAppendedDuringItsCopy(t *testing.T) {
+	t.Parallel()
 	from, to := migrateRoots(t)
 	mustWrite(t, from+"/dup", "profile\n")
 	mustWrite(t, to+"/dup", "shared\n")
@@ -503,6 +516,7 @@ func TestMigrateDivergentParkKeepsALineAppendedDuringItsCopy(t *testing.T) {
 }
 
 func TestMigrateReplacesADanglingStoreLinkAtAParentDir(t *testing.T) {
+	t.Parallel()
 	root := t.TempDir()
 	from, to := filepath.Join(root, "from"), filepath.Join(root, "to")
 	transcript := filepath.Join(from, "proj", "sess", "subagents", "a.jsonl")
@@ -613,6 +627,7 @@ func TestMergeKeepsAStoreLinkItCannotStat(t *testing.T) {
 // #204: a store link that provably names nothing gives way to a parked file the
 // way it does in the profile merge (#184), so the session returns to /resume.
 func TestMergeParksClearsADeadStoreLink(t *testing.T) {
+	t.Parallel()
 	cases := map[string]struct {
 		file, link string
 		target     func(root, link string) string
@@ -652,6 +667,7 @@ func TestMergeParksClearsADeadStoreLink(t *testing.T) {
 // A leaf link gives way to the file it names; a link on a parent keeps the file,
 // and neither is deleted as a duplicate of itself.
 func TestMergeParksKeepsAFileTheStoreReachesThroughALink(t *testing.T) {
+	t.Parallel()
 	t.Run("leaf-issue-204", func(t *testing.T) {
 		dir, park, store := parkRoots(t)
 		mustWrite(t, park+"/proj/s.jsonl", "parked\n")

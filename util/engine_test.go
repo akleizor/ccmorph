@@ -76,6 +76,7 @@ func TestHazardSetReadsAZeroOutputPinAsUnpinned(t *testing.T) {
 
 // The engine's env boolean: ECMAScript trim (U+FEFF included, NEL not), then 1/true/yes/on.
 func TestEngineBoolReadsLikeTheEngine(t *testing.T) {
+	t.Parallel()
 	for _, v := range []string{"1", "true", "yes", "on", "TRUE", "On", " on ", "yes ", "\ufeffon", "\ufeff1"} {
 		if !EngineBool(v) {
 			t.Errorf("%q must read as true", v)
@@ -90,6 +91,7 @@ func TestEngineBoolReadsLikeTheEngine(t *testing.T) {
 
 // #544: a bracket-bearing id is a whole id; only the trailing marker goes.
 func TestBareIDKeepsAnIDsOwnBracketsIssue544(t *testing.T) {
+	t.Parallel()
 	if got := bareID("vendor[beta][1M]"); got != "vendor[beta]" {
 		t.Fatalf("bareID = %q", got)
 	}
