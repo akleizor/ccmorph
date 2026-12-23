@@ -138,6 +138,16 @@ func Decide(c Config, r Request) (Decision, error) {
 		if effort == "" {
 			effort = defaultEffort(d.Task)
 		}
+		allowed := learnedEfforts(r.Model)
+		if fixed, ok := configLabel(c.Labels, r.Model); ok && fixed.Efforts != nil {
+			allowed = constrainEfforts(fixed.Efforts)
+		}
+		if len(allowed) > 0 && !slices.Contains(allowed, effort) {
+			if r.Effort != "" {
+				return d, fmt.Errorf("model %q does not accept effort %q (accepts %s)", r.Model, effort, strings.Join(allowed, ", "))
+			}
+			effort = nearestEffort(effort, allowed)
+		}
 		conf, slug, isPool := splitPoolName(r.Profile)
 		pool := ""
 		if isPool {
@@ -377,6 +387,13 @@ func Dispatch(ctx context.Context, r Request, cwd string) Outcome {
 		}
 		o.Out, o.Status = w.out, w.status
 		if hard != "" {
+			learned := false
+			if hard == "effort" {
+				if allowed, ok := parseEffortRejection(w.answer + "\n" + w.errText); ok {
+					saveLearnedEfforts(d.Pick.Model, allowed)
+					learned = true
+				}
+			}
 			if hint := complete(c, job, "", hard); hint != "" {
 				o.Hints = append(o.Hints, hint)
 			}
@@ -387,6 +404,9 @@ func Dispatch(ctx context.Context, r Request, cwd string) Outcome {
 			}
 			if o.Status == 0 {
 				o.Status = 1
+			}
+			if learned && !w.toolRan {
+				continue // retry the same pick at an effort its model accepts
 			}
 			if !accountRefusal(hard) || w.toolRan {
 				break // the model answered, ran out of time, or acted: a second run would pay twice or repeat it
@@ -781,6 +801,9 @@ func classifyFailure(c Config, text string, isError bool, status string) string 
 	}
 	if !isError {
 		return ""
+	}
+	if _, ok := parseEffortRejection(text); ok {
+		return "effort"
 	}
 	if kind := judgeFailure(c.Decider, c.Classifier, text, judgeTimeout); kind != "" {
 		return kind

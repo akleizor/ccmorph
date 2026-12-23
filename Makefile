@@ -74,6 +74,9 @@ help:
 # the environment) is named and skipped rather than failing the build: Go's
 # darwin linker already gives the core an ad-hoc signature, and a build that
 # cannot run is a worse answer than the grant-less one.
+# If Go cannot initialize its default build cache (for example a cache path
+# occupied by a non-directory in the runner's home), the build is retried once
+# with a private GOCACHE inside the staging directory, which cleanup removes.
 shim:
 	@ident="$(CCMORPH_CODESIGN_IDENTITY)"; \
 	sign() { [ -z "$$ident" ] && return 0; \
@@ -81,7 +84,14 @@ shim:
 	   ! security find-identity -v -p codesigning 2>/dev/null | grep -qF "$$ident"; then \
 	  echo "shim: no codesigning identity $$ident on this Mac; leaving the linker's ad-hoc signature" >&2; return 0; fi; \
 	codesign -f -s "$$ident" -i "$${1##*/}" "$$1"; }; \
-	buildit() { go build -trimpath -ldflags "-X main.version=$(VERSION)" -o "$$1" "./cmd/$${1##*/}" && sign "$$1"; }; \
+	go_build() { go build -trimpath -ldflags "-X main.version=$(VERSION)" -o "$$1" "./cmd/$${1##*/}"; }; \
+	buildit() { log="$$made/go-build.log"; \
+	  if go_build "$$1" >"$$log" 2>&1; then cat "$$log"; \
+	  elif grep -q "failed to initialize build cache" "$$log" 2>/dev/null; then \
+	    cache="$$(cd "$$made" && pwd)/go-cache"; GOCACHE="$$cache"; export GOCACHE; \
+	    if ! go_build "$$1"; then cat "$$log" >&2; return 1; fi; \
+	  else cat "$$log" >&2; return 1; fi; \
+	  sign "$$1"; }; \
 	dev() { stat -c %d "$$1" 2>/dev/null || stat -f %d "$$1" 2>/dev/null; }; \
 	same() { [ -n "$$(dev "$$1")" ] && [ "$$(dev "$$1")" = "$$(dev libexec)" ]; }; \
 	stage=; made=; \

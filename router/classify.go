@@ -14,6 +14,7 @@ import (
 	"time"
 	"unicode"
 
+	"github.com/akleizor/ccmorph/profile"
 	"github.com/akleizor/ccmorph/util/modelid"
 )
 
@@ -170,6 +171,10 @@ var (
 		"yes": "An image-generation model (generates/edits images rather than general chat).",
 		"no":  "Not an image-generation-only model.",
 	}
+	effortCriteria = map[string]string{
+		"yes": "The model accepts this effort level.",
+		"no":  "The model rejects this effort level (for example, a thinking-only model that rejects medium).",
+	}
 	failureCriteria = map[string]string{
 		"quota":   "Rate limit, quota, usage limit, credit or budget exhausted.",
 		"auth":    "Authentication or authorization failure (invalid key, unauthorized, forbidden, login required).",
@@ -199,16 +204,26 @@ func labelModel(model string, d *Decider, cls *ClassifierConfig, timeout time.Du
 	}
 	switch {
 	case d.set():
-		a, err := d.ask(map[string]any{"model": model}, map[string]any{
+		questions := map[string]any{
 			"tier":      choice("Which is the hardest task tier this model does reliably?", tierCriteria),
 			"vision":    choice("Can this model inspect images, screenshots, PDFs or video?", visionCriteria),
 			"image_gen": choice("Is this an image-generation model rather than a general text/chat model?", imageGenCriteria),
-		}, timeout)
+		}
+		for _, e := range profile.Efforts {
+			questions["effort_"+e] = choice("Does this model accept effort "+e+"?", effortCriteria)
+		}
+		a, err := d.ask(map[string]any{"model": model}, questions, timeout)
 		if err == nil && Efforts[a["tier"].Choice] != "" {
 			var vis *bool
 			if vc := a["vision"].Choice; vc == "yes" || vc == "no" {
 				v := vc == "yes"
 				vis = &v
+			}
+			var efforts []string
+			for _, e := range profile.Efforts {
+				if a["effort_"+e].Choice == "yes" {
+					efforts = append(efforts, e)
+				}
 			}
 			l = Label{
 				Family:   l.Family,
@@ -216,6 +231,7 @@ func labelModel(model string, d *Decider, cls *ClassifierConfig, timeout time.Du
 				Source:   "decider",
 				Vision:   vis,
 				ImageGen: a["image_gen"].Choice == "yes",
+				Efforts:  constrainEfforts(efforts),
 			}
 			_ = writeJSON(path, l)
 		}

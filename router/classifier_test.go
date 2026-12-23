@@ -37,7 +37,7 @@ func TestProfileClassifierClassifiesTaskAndLabelsUnknownModel(t *testing.T) {
 			reply = `{"domain":"writing"}`
 		}
 		if len(body.Messages) > 0 && strings.HasPrefix(body.Messages[0].Content, "Model ID:") {
-			reply = "```json\n{\"family\":\"deepseek\",\"tier\":\"mid\",\"vision\":false,\"image_gen\":false}\n```"
+			reply = "```json\n{\"family\":\"deepseek\",\"tier\":\"mid\",\"vision\":false,\"image_gen\":false,\"efforts\":[\"low\",\"high\",\"max\"]}\n```"
 		}
 		_ = json.NewEncoder(w).Encode(map[string]any{
 			"content": []map[string]string{{"type": "text", "text": reply}},
@@ -65,8 +65,8 @@ func TestProfileClassifierClassifiesTaskAndLabelsUnknownModel(t *testing.T) {
 
 	// Unknown model labeling calls the profile classifier once, then serves from disk cache.
 	lbl1 := labelModel("opaque-custom-v9", nil, cls, 3*time.Second, false)
-	if lbl1.Family != "deepseek" || lbl1.Tier != "mid" || lbl1.Vision == nil || *lbl1.Vision || lbl1.ImageGen {
-		t.Fatalf("labelModel = %+v, want deepseek/mid/vision=false/image_gen=false", lbl1)
+	if lbl1.Family != "deepseek" || lbl1.Tier != "mid" || lbl1.Vision == nil || *lbl1.Vision || lbl1.ImageGen || strings.Join(lbl1.Efforts, ",") != "low,high,max" {
+		t.Fatalf("labelModel = %+v, want deepseek/mid/vision=false/image_gen=false/efforts=low,high,max", lbl1)
 	}
 	before := calls
 	lbl2 := labelModel("opaque-custom-v9", nil, cls, 3*time.Second, false)

@@ -297,6 +297,31 @@ func writeJSON(path string, v any) error {
 
 func nowSec() float64 { return float64(time.Now().UnixNano()) / 1e9 }
 
+// learnedEffortsPath stores the effort levels a provider answered it accepts,
+// keyed by canonical model so aliases and pool variants share one answer.
+func learnedEffortsPath(model string) string {
+	sum := sha256.Sum256([]byte(canonicalQualityModel(model)))
+	return filepath.Join(routerDir(), "efforts", hex.EncodeToString(sum[:])+".json")
+}
+
+func saveLearnedEfforts(model string, efforts []string) {
+	allowed := constrainEfforts(efforts)
+	if len(allowed) == 0 {
+		return
+	}
+	withLock(func() {
+		_ = writeJSON(learnedEffortsPath(model), map[string][]string{"efforts": allowed})
+	})
+}
+
+func learnedEfforts(model string) []string {
+	var v struct{ Efforts []string }
+	if readJSON(learnedEffortsPath(model), &v) {
+		return constrainEfforts(v.Efforts)
+	}
+	return nil
+}
+
 // --- availability: a refused account or a broken model waits out its backoff ---
 
 const modelBackoff = 15 * 60

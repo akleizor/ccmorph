@@ -396,6 +396,38 @@ def test_a_failed_make_shim_leaves_the_published_core_as_it_was(tmp_path):
     assert sorted(p.name for p in (checkout / 'libexec').iterdir()) == ['ccmorph-core']
 
 
+def test_make_shim_retries_with_private_cache_when_default_build_cache_cannot_be_initialized(tmp_path):
+    """The landing gate's runner had its default Go cache path occupied by a
+    non-directory, so Go failed cache initialization before compiling. The
+    build retries once with a private GOCACHE inside staging and cleans it up."""
+    log = tmp_path / 'gocache.log'
+    first_done = tmp_path / 'first-done'
+    go_body = (
+        'printf "%s\\n" "$GOCACHE" >> "$CACHE_LOG"\n'
+        'if [ ! -e "$STUB_FIRST_DONE" ]; then\n'
+        '  : > "$STUB_FIRST_DONE"\n'
+        '  echo "failed to initialize build cache at $GOCACHE: mkdir $GOCACHE: file exists" >&2\n'
+        '  exit 1\n'
+        'fi\n'
+        'printf core > "$out"\n'
+    )
+    checkout, env = shim_checkout(tmp_path, go_body, 'exit 0\n')
+    env['CACHE_LOG'] = str(log)
+    env['STUB_FIRST_DONE'] = str(first_done)
+    env['GOCACHE'] = str(tmp_path / 'occupied-cache')
+    r = make_shim(checkout, env)
+    assert r.returncode == 0, r.stdout + r.stderr
+    assert (checkout / 'libexec/ccmorph-core').read_text() == 'core'
+    calls = log.read_text().splitlines()
+    assert len(calls) == 3, calls
+    assert calls[0] == env['GOCACHE'], calls
+    assert calls[1] != calls[0] and Path(calls[1]).name == 'go-cache', calls
+    assert calls[1] == calls[2], calls
+    assert Path(calls[1]).is_absolute(), calls
+    assert not Path(calls[1]).exists(), 'staging cache was left behind'
+    assert sorted(p.name for p in (checkout / 'libexec').iterdir()) == ['ccmorph-core', 'ccmorph-driver-agy']
+
+
 # The landing gate's runner refuses every new name inside the checkout; only
 # the caller's ${TMPDIR} takes one (#840, rounds 5 to 8). The recipe reserves a
 # staging name with `mkdir` alone, so an entry already at that name — a file, a
