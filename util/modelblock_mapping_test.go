@@ -100,8 +100,8 @@ func TestUnservedMappingNoteNamesTheKeyAndTheRepair(t *testing.T) {
 	got := UnservedMappingNote("gultra", "/home/u/.config/ccmorph/gultra.conf", m)
 	for _, want := range []string{
 		"ANTHROPIC_DEFAULT_OPUS_MODEL=claude-opus-4-6-thinking",
+		"is not served",
 		"/home/u/.config/ccmorph/gultra.conf",
-		"ccmorph models gultra",
 	} {
 		if !strings.Contains(got, want) {
 			t.Fatalf("note %q does not name %q", got, want)

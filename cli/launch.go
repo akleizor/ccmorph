@@ -187,7 +187,7 @@ func (l *launcher) launchMain(args []string) int {
 		l.log("relay resume profile=" + next.profile + " session=" + next.session)
 		fmt.Printf("\n%sccmorph:%s resuming as %s%s%s...\n\n", l.accent, l.reset, l.bold, next.profile, l.reset)
 		if next.crossed {
-			l.notice = "Switching accounts or backends may rebuild the conversation cache on your first message and charge for the history again."
+			l.notice = "ccmorph: switched backend — first turn may rebuild prompt cache."
 		}
 	}
 }

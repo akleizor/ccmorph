@@ -115,14 +115,19 @@ func TestRunGivesUpOnASilentGatewayWithAProgressLine(t *testing.T) {
 		if took > 3*time.Second {
 			t.Fatalf("terminal=%v: gave up after %v, want the 0.8s bound", terminal, took)
 		}
-		progress := "ccmorph: Checking 'hole' gateway (up to 1s); Ctrl-C to cancel.\n"
+		var progress string
+		if terminal {
+			progress = "\rccmorph: connecting to 'hole' (up to 1s, Ctrl-C to cancel)…\r\033[2K"
+		} else {
+			progress = "ccmorph: connecting to 'hole' (up to 1s, Ctrl-C to cancel)\n"
+		}
 		if strings.Count(out, progress) != 1 || !strings.HasSuffix(out, want) || strings.Index(out, progress) > strings.Index(out, want) {
 			t.Fatalf("terminal=%v: want one progress line, then the ending\n%s\ngot:\n%s", terminal, want, out)
 		}
 		if adapterStarted(calls()) {
 			t.Fatalf("terminal=%v: the adapter started on a silent gateway:\n%s", terminal, calls())
 		}
-		outs[terminal] = out
+		outs[terminal] = strings.TrimPrefix(out, progress)
 	}
 	if outs[true] != outs[false] {
 		t.Fatalf("the terminal launch ended differently:\n%s\nno terminal:\n%s", outs[true], outs[false])
@@ -206,7 +211,7 @@ func TestRunInteractiveOnAnUnreachableGatewayEndsOnTheRouteCheck(t *testing.T) {
 	state, profiles := gatewayProfile(t, "gwi", "type=apikey\nbase_url=http://10.255.255.1:8080\napi_key=k")
 	libexec, calls := coreCalls(t)
 	rc, out := launchAs(t, true, state, profiles, libexec, "gwi", []string{"-i"})
-	silent := "ccmorph: Checking 'gwi' gateway (up to 1s); Ctrl-C to cancel.\n" +
+	silent := "\rccmorph: connecting to 'gwi' (up to 1s, Ctrl-C to cancel)…\r\033[2K" +
 		"ccmorph: could not reach 'http://10.255.255.1:8080' — no answer from 10.255.255.1 port 8080 after 1 second " +
 		"(if it is an internal endpoint, connect your private network and try again)\n" +
 		"  Check the route: ccmorph doctor gwi\n"

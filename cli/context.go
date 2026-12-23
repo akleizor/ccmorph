@@ -252,7 +252,8 @@ func (l *launcher) contextEnv(name string, penv []string, explicit, defaultModel
 	pmodelKey := modelid.CutWindowMarker(pmodel)
 	modelCovered := modelACW != nil && modelACW[pmodelKey] >= 100_000
 	injectEnvACW := (explicit != "" || resumeCarried) && derived != "" && userACW == "" && !modelCovered
-	diag := l.diagnostics(name, pctInEnv, pct, maxout, no1m, pacw, policyPct, hdrKey, true, pceil, routeKeys)
+	withhold := withheld() == "1"
+	diag := l.diagnostics(name, pctInEnv, pct, maxout, no1m, pacw, policyPct, hdrKey, withhold, pceil, routeKeys)
 	pctSet, hazardDone := false, false
 	hazardMsg, userHdrs := "", ""
 	l.chosen = map[string]bool{}
@@ -296,13 +297,15 @@ func (l *launcher) contextEnv(name string, penv []string, explicit, defaultModel
 		}
 	}
 	var advisories []string
-	if hazardDone {
-		if hazardMsg != "" {
-			advisories = append(advisories, hazardMsg)
-		}
-	} else if rows := l.hazardSet(name, pacw, pceil, "", penv); len(rows) > 0 {
-		if msg := util.HazardMessage(rows, withheld() == "1"); msg != "" {
-			advisories = append(advisories, msg)
+	if withhold {
+		if hazardDone {
+			if hazardMsg != "" {
+				advisories = append(advisories, hazardMsg)
+			}
+		} else if rows := l.hazardSet(name, pacw, pceil, "", penv); len(rows) > 0 {
+			if msg := util.HazardMessage(rows, true); msg != "" {
+				advisories = append(advisories, msg)
+			}
 		}
 	}
 	l.reportInvariant(name, invariant)
@@ -370,7 +373,7 @@ func (l *launcher) contextEnv(name string, penv []string, explicit, defaultModel
 			l.err("'" + name + "' will not start without its settings policy (" + filepath.Join(l.profileDirs, name, "settings.policy.json") + ")")
 			return nil, false
 		}
-		l.err("warning: '" + name + "' starts with its previously generated settings")
+		l.warn("'" + name + "': using previously generated settings")
 	}
 	if os.Getenv("CCMORPH_WITHHOLD_FATAL") == "1" {
 		gen := filepath.Join(l.profileDirs, name, settingscompose.GeneratedFile)
@@ -508,11 +511,11 @@ func (l *launcher) reportInvariant(name string, records []util.Record) {
 		kind, text := rec.Kind, rec.Text
 		switch kind {
 		case "disguised":
-			l.err("warning: '" + name + "' is on a disguised model id, which caps the window at 200,000 — select " + text + " for the full window")
+			l.warn("'" + name + "' uses a disguised model id (capped at 200k) — select " + text)
 		case "unsafe":
 			for _, line := range strings.Split(text, "\n") {
 				if line != "" {
-					l.err("warning: '" + name + "' offers a model that will refuse before it compacts — " + line)
+					l.warn("'" + name + "': " + line)
 				}
 			}
 		}

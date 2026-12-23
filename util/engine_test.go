@@ -17,7 +17,7 @@ func TestHazardRecordAndTheFallbackAgree(t *testing.T) {
 	os.WriteFile(conf, []byte("type=proxy\ncontext_window.roomy=1000000\ncontext_window.kimi-k3=40000"), 0o600)
 	os.WriteFile(layer, []byte(`{"availableModels":["roomy","kimi-k3"]}`), 0o600)
 	var fromRecord string
-	for _, r := range LaunchDiagnostics(DiagIn{Paths: []string{layer}, ProfileConf: conf, Profile: "gw", PolicyPct: "75", Budget: "1000000", Hazard: true}) {
+	for _, r := range LaunchDiagnostics(DiagIn{Paths: []string{layer}, ProfileConf: conf, Profile: "gw", PolicyPct: "75", Budget: "1000000", Hazard: true, Withheld: true}) {
 		if r.Kind == "hazard" {
 			fromRecord = r.Text
 		}
@@ -26,11 +26,15 @@ func TestHazardRecordAndTheFallbackAgree(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if fromFallback := HazardMessage(rows, false); fromRecord == "" || fromRecord != fromFallback {
+	if fromFallback := HazardMessage(rows, true); fromRecord == "" || fromRecord != fromFallback {
 		t.Fatalf("record %q, fallback %q", fromRecord, fromFallback)
 	}
-	if !strings.Contains(fromRecord, "lower model limits: kimi-k3 limit 40k") {
+	if !strings.Contains(fromRecord, "hid kimi-k3 (40k) from /model") {
 		t.Fatal(fromRecord)
+	}
+	// Normal (non-withheld) launches stay silent at SessionStart.
+	if got := HazardMessage(rows, false); got != "" {
+		t.Fatalf("expected silent non-withheld advisory, got %q", got)
 	}
 }
 

@@ -3038,7 +3038,7 @@ test_launch_interactive_opens_on_the_saved_model_issue_377() {
     'Enter alone in the launch picker must keep the saved model' || rc=1
   # Keeping the default is not a pick to keep: the session-only note (#360)
   # would send a person to save what is already saved.
-  assert_not_contains "$launch_err" 'this session only' \
+  assert_not_contains "$launch_err" 'for this session' \
     'keeping the saved model must not be announced as session-only' || rc=1
   local rows=""
   [[ -f "$HOME/fzf.input" ]] && rows="$(<"$HOME/fzf.input")"
@@ -4735,11 +4735,11 @@ test_hop_gh1119_silent_gateway_keeps_source() {
     '[dead] the refusal must say the session survives' || rc=1
   assert_contains "$hopout" 'ccmorph doctor silent' \
     '[dead] the refusal must point at the one command that checks that route' || rc=1
-  assert_contains "$hopout" "Checking 'silent' gateway (up to 3s); Ctrl-C to cancel." \
+  assert_contains "$hopout" "connecting to 'silent' (up to 3s, Ctrl-C to cancel)" \
     '[dead] a slow destination must not leave the wait silent' || rc=1
-  [[ "$hopout" == *'gateway (up to 3s)'*"not switching to 'silent'"* ]] || {
+  [[ "$hopout" == *'(up to 3s, Ctrl-C to cancel)'*"not switching to 'silent'"* ]] || {
     print -u2 -- "[dead] the progress line must come before the refusal: ${(qqq)hopout}"; rc=1; }
-  [[ "$(grep -c 'gateway (up to 3s)' <<< "$hopout")" == 1 ]] || {
+  [[ "$(grep -c '(up to 3s, Ctrl-C to cancel)' <<< "$hopout")" == 1 ]] || {
     print -u2 -- "[dead] the wait is announced once: ${(qqq)hopout}"; rc=1; }
   [[ "$(grep -c 'This session keeps running.' <<< "$hopout")" == 1 ]] || {
     print -u2 -- "[dead] the survival is said once: ${(qqq)hopout}"; rc=1; }
@@ -5241,7 +5241,7 @@ strip_readiness_advisories() {
   local pat_start=$'ccmorph: Starting adapter for \x27*\x27…'
   local pat_wait=$'ccmorph: Waiting for \x27*\x27 adapter \\([0-9]#s\\); Ctrl-C to cancel.'
   # util.ReachBoundSeconds prints 1 through doctor's 5, never another count (#891).
-  local pat_check=$'ccmorph: Checking \x27*\x27 gateway \\(up to [1-5]s\\); Ctrl-C to cancel.'
+  local pat_check=$'ccmorph: connecting to \x27*\x27 \\(up to [1-5]s, Ctrl-C to cancel\\)'
   for line in "${(@f)1}"; do
     if [[ $line == ${~pat_start} || $line == ${~pat_wait} || $line == ${~pat_check} ]]; then
       continue
@@ -5258,7 +5258,7 @@ test_the_readiness_filter_drops_only_the_reach_durations_the_probe_emits_issue_8
   # before the unit, a truncated line) must reach the exact comparison intact
   # (#891).
   local rc=0 n v bad got
-  local base="ccmorph: Checking 'profile (with spaces)' gateway (up to 5s); Ctrl-C to cancel."
+  local base="ccmorph: connecting to 'profile (with spaces)' (up to 5s, Ctrl-C to cancel)"
   for n in 1 2 3 4 5; do
     v=${base/up to 5s/up to ${n}s}
     got=$(strip_readiness_advisories "$v")
@@ -5275,7 +5275,7 @@ test_the_readiness_filter_drops_only_the_reach_durations_the_probe_emits_issue_8
       rc=1
     }
   done
-  v=${base%; Ctrl-C to cancel.}
+  v=${base%, Ctrl-C to cancel)}
   got=$(strip_readiness_advisories "$v")
   [[ "$got" == "$v" ]] || {
     print -u2 -- "a reach line missing its tail must stay: ${(qqq)v}"
@@ -5345,7 +5345,7 @@ test_relay_resume_preserves_dangerous_permission_mode() {
     print -u2 -- 'relay resume must leave the user startup file untouched'
     rc=1
   }
-  local expected_output=$'\nccmorph: resuming as target...\n\nSwitching accounts or backends may rebuild the conversation cache on your first message and charge for the history again.'
+  local expected_output=$'\nccmorph: resuming as target...\n\nccmorph: switched backend — first turn may rebuild prompt cache.'
   [[ "$relay_output" == "$expected_output" ]] || {
     print -u2 -- \
       "relay resume must print only its structured status\n  expected: ${(qqq)expected_output}\n  actual: ${(qqq)relay_output}"
@@ -5408,7 +5408,7 @@ check_relay_cache_notice_absent() {
   if [[ -n "$preflight" ]]; then
     assert_contains "$output" "$expected_output" 'the target must fail its preflight' || rc=1
     [[ "$actual_rc" == "$expected_rc" &&
-       "$output" != *'Switching accounts or backends may rebuild the conversation cache'* &&
+       "$output" != *'first turn may rebuild prompt cache'* &&
        "$(<"$CCMORPH_TEST_LOG")" == STARTED ]] || {
       print -u2 -- "failed $preflight preflight must not start the target or print the cache notice (issue 226)\n  actual: ${(qqq)output}, status $actual_rc"
       rc=1
@@ -8118,11 +8118,17 @@ test_by_default_every_model_stays_selectable_and_is_named() {
       "no model may be hidden unless the user asked: $_m must stay offered" || rc=1
   done
 
-  # And the advisory has to carry the number, or the user is protected by nothing.
-  assert_contains "$actual" 'limit 200k' \
-    'the advisory must name the token count where a risky model stops compacting' || rc=1
-  assert_contains "$actual" 'limit 272k' \
-    'every risky model gets its own number, not one lumped warning' || rc=1
+  # Normal launches stay silent at SessionStart; opt-in withholding names hidden models.
+  assert_contains "$actual" 'ADVISE=<unset>' \
+    'normal launch must not emit a SessionStart advisory banner' || rc=1
+
+  : > "$CCMORPH_TEST_LOG"
+  CCMORPH_WITHHOLD_FATAL=1 _ccm_launch -a gw prompt >/dev/null 2>&1 || { rm -rf "$test_home"; return 1; }
+  actual="$(<"$CCMORPH_TEST_LOG")"
+  assert_contains "$actual" '200k' \
+    'withhold advisory must name the token limit of hidden models' || rc=1
+  assert_contains "$actual" '272k' \
+    'every hidden model gets its own limit' || rc=1
   rm -rf "$test_home"
   return $rc
 }
@@ -8514,7 +8520,7 @@ test_launch_warns_when_a_model_refuses_before_compacting() {
 
   assert_contains "$err" 'small' \
     'a model whose ceiling is under the compaction trigger must be named' || rc=1
-  assert_contains "$err" '131072' \
+  assert_contains "$err" '131k' \
     'the warning must state the ceiling that makes it unsafe' || rc=1
   assert_not_contains "$err" 'big' \
     'a model with headroom must not be reported' || rc=1
@@ -8544,7 +8550,7 @@ test_launch_names_switch_targets_the_trigger_would_overrun() {
   source "$CCMORPH_SOURCE"
 
   local rc=0
-    _ccm_launch -a spread prompt >/dev/null 2>&1 || {
+  CCMORPH_WITHHOLD_FATAL=1 _ccm_launch -a spread prompt >/dev/null 2>&1 || {
     rm -rf "$test_home"
     return 1
   }
@@ -8560,8 +8566,8 @@ test_launch_names_switch_targets_the_trigger_would_overrun() {
   # budget*pct/100 overstates it by a constant 16,000 at every window size, which
   # made this warning name a number the engine never uses -- and falsely flag a
   # model the engine would in fact have compacted.
-  assert_contains "$actual" 'compacts at 784k' \
-    'the warning must lead with the trigger, the number that explains every failure' || rc=1
+  assert_contains "$actual" '784k compact threshold' \
+    'the warning must carry the trigger, the number that explains every failure' || rc=1
   assert_contains "$actual" 'narrow' \
     'a switch target under the trigger must be named' || rc=1
   assert_contains "$actual" 'tiny' \
@@ -8592,12 +8598,12 @@ test_the_trigger_follows_a_non_default_percentage() {
   source "$CCMORPH_SOURCE"
 
   local rc=0
-    _ccm_launch -a gw prompt >/dev/null 2>&1 || { rm -rf "$test_home"; return 1; }
+  CCMORPH_WITHHOLD_FATAL=1 _ccm_launch -a gw prompt >/dev/null 2>&1 || { rm -rf "$test_home"; return 1; }
   local actual="$(<"$CCMORPH_TEST_LOG")"
 
-  assert_contains "$actual" 'compacts at 882k' \
+  assert_contains "$actual" '882k compact threshold' \
     'the trigger must be the percentage of the usable window, not a buffered form' || rc=1
-  assert_contains "$actual" 'eighthundred limit 800k' \
+  assert_contains "$actual" 'eighthundred (800k)' \
     'a model between the two formulas must be named fatal' || rc=1
   rm -rf "$test_home"
   return $rc
@@ -8621,14 +8627,14 @@ test_the_output_reserve_override_reaches_the_hazard_path() {
   source "$CCMORPH_SOURCE"
 
   local rc=0
-    _ccm_launch -a gw prompt >/dev/null 2>&1 || { rm -rf "$test_home"; return 1; }
+  CCMORPH_WITHHOLD_FATAL=1 _ccm_launch -a gw prompt >/dev/null 2>&1 || { rm -rf "$test_home"; return 1; }
   local actual="$(<"$CCMORPH_TEST_LOG")"
 
   # It has to reach the launched process at all...
   assert_contains "$actual" 'MAX_OUTPUT=8192' \
     'the reserve override must be allowed through to the engine' || rc=1
   # ...and it has to move the trigger ccmorph reports.
-  assert_contains "$actual" 'onefifty limit 150k' \
+  assert_contains "$actual" 'onefifty (150k)' \
     'a smaller reserve raises the trigger, making the sibling fatal' || rc=1
   rm -rf "$test_home"
   return $rc
@@ -8655,7 +8661,7 @@ test_an_out_of_schema_saved_budget_does_not_block_derivation() {
   source "$CCMORPH_SOURCE"
 
   local rc=0 launch_out="$test_home/launch.out" launch_rc=0
-  _ccm_launch -a gw prompt >"$launch_out" 2>&1 || launch_rc=$?
+  CCMORPH_WITHHOLD_FATAL=1 _ccm_launch -a gw prompt >"$launch_out" 2>&1 || launch_rc=$?
   # The reach probe's progress line belongs to the loaded host's clock, not to
   # this test: the shared advisory filter drops exactly that line (#891). A
   # failure keeps the launch's own words, never a silent return.
@@ -8675,7 +8681,7 @@ test_an_out_of_schema_saved_budget_does_not_block_derivation() {
   # And the ADVISORY must use the same budget. Asserting only the overlay left this
   # test green when the resolver still honoured the discarded 50,000: the trigger
   # then computed to ~29,600 and the fatal sibling went unnamed.
-  assert_contains "$actual" 'fourhundred limit 400k' \
+  assert_contains "$actual" 'fourhundred (400k)' \
     'the advisory must resolve the same budget the overlay ships' || rc=1
   rm -rf "$test_home"
   return $rc
@@ -8756,19 +8762,19 @@ test_the_overlay_and_the_advisory_agree_on_the_schema() {
     want="${spec##*|}"
     printf '%s\n' "{\"autoCompactWindow\":$saved}" > "$HOME/.claude/settings.json"
     : > "$CCMORPH_TEST_LOG"
-      _ccm_launch -a gw prompt >/dev/null 2>&1 || { rm -rf "$test_home"; return 1; }
+    CCMORPH_WITHHOLD_FATAL=1 _ccm_launch -a gw prompt >/dev/null 2>&1 || { rm -rf "$test_home"; return 1; }
     actual="$(<"$CCMORPH_TEST_LOG")"
     if [[ "$want" == yes ]]; then
       assert_contains "${actual//\"autoCompactWindow\": /\"autoCompactWindow\":}" \
         '"autoCompactWindow":200000' \
         "saved $saved must govern the overlay" || rc=1
-      assert_not_contains "$actual" 'fourhundred limit' \
+      assert_not_contains "$actual" 'fourhundred (400k)' \
         "saved $saved must govern the advisory too" || rc=1
     else
       assert_contains "${actual//\"autoCompactWindow\": /\"autoCompactWindow\":}" \
         '"autoCompactWindow":1000000' \
         "saved $saved must be discarded by the overlay" || rc=1
-      assert_contains "$actual" 'fourhundred limit' \
+      assert_contains "$actual" 'fourhundred (400k)' \
         "saved $saved must be discarded by the advisory too" || rc=1
     fi
   done
@@ -8820,10 +8826,10 @@ test_a_conf_pinned_ceiling_still_gets_hazard_analysis() {
   source "$CCMORPH_SOURCE"
 
   local rc=0
-    _ccm_launch -a gw prompt >/dev/null 2>&1 || { rm -rf "$test_home"; return 1; }
+  CCMORPH_WITHHOLD_FATAL=1 _ccm_launch -a gw prompt >/dev/null 2>&1 || { rm -rf "$test_home"; return 1; }
   local actual="$(<"$CCMORPH_TEST_LOG")"
 
-  assert_contains "$actual" 'small limit 400k' \
+  assert_contains "$actual" 'small (400k)' \
     'a fatal switch must be named even when the conf pins the ceiling' || rc=1
   rm -rf "$test_home"
   return $rc
@@ -8906,7 +8912,7 @@ test_a_layer_percentage_sizes_the_hazard_set() {
   # into the engine's environment and the layer value is all the engine has.
   assert_contains "$actual" 'AUTOCOMPACT_PCT=<unset>' \
     'the launch must not inject a percentage over the layer the user set' || rc=1
-  assert_contains "$actual" 'compacts at 686k' \
+  assert_contains "$actual" '686k compact threshold' \
     'the launch must warn with the layer trigger too' || rc=1
   local offered
   offered=$(_ccm_offered_models "$actual")
@@ -9045,20 +9051,18 @@ test_the_switch_warning_caps_the_names_it_lists() {
   source "$CCMORPH_SOURCE"
 
   local rc=0
-    _ccm_launch -a wide prompt >/dev/null 2>&1 || {
+  CCMORPH_WITHHOLD_FATAL=1 _ccm_launch -a wide prompt >/dev/null 2>&1 || {
     rm -rf "$test_home"
     return 1
   }
 
   local actual="$(<"$CCMORPH_TEST_LOG")"
-  # "smaller", not "more": the list is ordered largest wall first, so the tail is
-  # always the models with less room than the ones named.
-  assert_contains "$actual" '+2 smaller' \
+  assert_contains "$actual" '+2 more' \
     'a wide route must summarise the tail rather than list every model' || rc=1
   # One advisory, not one per model: the systemMessage is a single line in the
   # TUI, so a route with fifty narrow models must still cost one line.
   local occurrences
-  occurrences=$(print -r -- "$actual" | grep -o 'compacts at' | grep -c . || true)
+  occurrences=$(print -r -- "$actual" | grep -o 'compact threshold' | grep -c . || true)
   if (( occurrences != 1 )); then
     print -u2 -- "the switch warning must appear exactly once (got $occurrences)"
     rc=1
@@ -9096,16 +9100,16 @@ test_the_launch_hazard_advisory_matches_switch_hazard_warn() {
     _ccm_launch -a gw prompt >/dev/null 2>&1 || { rm -rf "$test_home"; return 1 }
   advise_from_record=$(grep -m1 '^ADVISE=' "$CCMORPH_TEST_LOG" || true)
   advise_from_record=${advise_from_record#ADVISE=}
-  assert_contains "$advise_from_record" 'lower model limits: kimi-k3 limit 40k' \
-    'a route with a model below the trigger must say so' || rc=1
+  assert_contains "$advise_from_record" '<unset>' \
+    'a default launch must stay silent at SessionStart' || rc=1
 
   rm -f "$CCMORPH_TEST_LOG"
   CCMORPH_WITHHOLD_FATAL=1 \
     _ccm_launch -a gw prompt >/dev/null 2>&1 || { rm -rf "$test_home"; return 1 }
   advise_withheld=$(grep -m1 '^ADVISE=' "$CCMORPH_TEST_LOG" || true)
   advise_withheld=${advise_withheld#ADVISE=}
-  assert_contains "$advise_withheld" 'hidden from /model: kimi-k3 limit 40k' \
-    'withheld choices must be reported in their own wording' || rc=1
+  assert_contains "$advise_withheld" 'hid kimi-k3 (40k) from /model' \
+    'withheld choices must be reported concisely' || rc=1
 
   rm -rf "$test_home"
   return $rc
@@ -9164,15 +9168,15 @@ test_the_hazard_record_sizes_from_the_percentage_the_launch_injects() {
     source "$CCMORPH_SOURCE"
 
     rm -f "$CCMORPH_TEST_LOG"
-    _ccm_launch -a gw prompt >/dev/null 2>&1 || { rm -rf "$test_home"; return 1; }
+    CCMORPH_WITHHOLD_FATAL=1 _ccm_launch -a gw prompt >/dev/null 2>&1 || { rm -rf "$test_home"; return 1; }
     actual=$(<"$CCMORPH_TEST_LOG")
     assert_contains "$actual" "AUTOCOMPACT_PCT=${want_pct[$case]}" \
       "the $case percentage must be the one the engine gets" || rc=1
     advise_from_record=$(grep -m1 '^ADVISE=' "$CCMORPH_TEST_LOG" || true)
     advise_from_record=${advise_from_record#ADVISE=}
-    assert_contains "$advise_from_record" "compacts at ${want_trigger[$case]}" \
+    assert_contains "$advise_from_record" "${want_trigger[$case]} compact threshold" \
       "the folded record must size the $case trigger the launch injects" || rc=1
-    assert_contains "$advise_from_record" 'kimi-k3 limit 40k' \
+    assert_contains "$advise_from_record" 'kimi-k3 (40k)' \
       "the $case advisory must name the model under the trigger" || rc=1
 
     rm -rf "$test_home"
@@ -9215,7 +9219,7 @@ test_a_malformed_layer_percentage_leaves_the_injected_one_in_charge() {
   # the injected fleet percentage and nothing else.
   assert_contains "$actual" 'AUTOCOMPACT_PCT=80' \
     'the launch must inject the fleet percentage over a layer value the engine cannot parse' || rc=1
-  assert_contains "$actual" 'compacts at 784k' \
+  assert_contains "$actual" '784k compact threshold' \
     'the launch must warn with the injected trigger, not the malformed layer it replaced' || rc=1
   local offered
   offered=$(_ccm_offered_models "$actual")
@@ -9925,7 +9929,7 @@ test_launch_warns_about_a_hand_set_disguised_model() {
 
   local rc=0 err
   err=$(_ccm_invariant_warn gw 2>&1)
-  assert_contains "$err" '200,000' \
+  assert_contains "$err" '200k' \
     'a disguised session model must be reported with what it costs' || rc=1
   assert_contains "$err" 'gpt-5.6-sol' \
     'the warning must name the id that gets the full window' || rc=1
@@ -11374,9 +11378,9 @@ test_launch_carries_the_persons_answers_to_the_next_profile() {
   [[ -s "$CCMORPH_TEST_LOG" ]] || { print -u2 -- 'claude must start on the next profile'; rc=1 }
   check_person_answers "$profiles/anth/.claude.json" "$folder" \
     || { print -u2 -- 'the next profile must open with the answers already given'; rc=1; }
-  assert_not_contains "$out" 'Is this a project you created' \
+  assert_not_contains "$out" 'ask to trust this folder' \
     'a profile that received the answers must not warn about the trust question' || rc=1
-  assert_not_contains "$out" 'first-run theme and security questions' \
+  assert_not_contains "$out" 'first-run setup prompts' \
     'a profile that received the answers must not warn about the first-run screens' || rc=1
   [[ "$(<"$profiles/gw/.claude.json")" == "$before" ]] \
     || { print -u2 -- 'the profile holding the answers must stay untouched'; rc=1; }
@@ -11414,9 +11418,9 @@ test_hop_lands_on_the_resumed_conversation_not_the_questions() {
     print -u2 -- "hop must resume the session on the target profile: ${(qqq)out}"
     rc=1
   }
-  assert_not_contains "$out" 'Is this a project you created' \
+  assert_not_contains "$out" 'ask to trust this folder' \
     'a hop whose answers carried over must not warn about the trust question' || rc=1
-  assert_not_contains "$out" 'first-run theme and security questions' \
+  assert_not_contains "$out" 'first-run setup prompts' \
     'a hop whose answers carried over must not warn about the first-run screens' || rc=1
   check_person_answers "$profiles/target/.claude.json" "$folder" \
     || { print -u2 -- 'the hopped-to profile must resume with the answers already given'; rc=1; }
@@ -11477,9 +11481,9 @@ test_launch_names_the_safe_answer_when_a_question_remains() {
   out=$(cd "$HOME/work" && _ccm_launch -a gw prompt 2>&1); st=$?
   [[ "$st" == 0 ]] || { print -u2 -- "the launch must end on the target's own exit, got $st"; rc=1 }
   [[ "$out" == *'resuming as to'* ]] || { print -u2 -- "the hop must resume on the target: ${(qqq)out}"; rc=1 }
-  assert_contains "$out" 'choose Yes, I trust this folder' \
+  assert_contains "$out" 'choose "Yes"' \
     'the relaunch must name the safe answer to the trust question' || rc=1
-  assert_contains "$out" 'No, exit ends the session' \
+  assert_contains "$out" 'default "No" exits' \
     'the warning must say what the highlighted answer does' || rc=1
   local log
   log="$(<"$CCMORPH_TEST_LOG")"
@@ -11502,7 +11506,7 @@ test_launch_names_the_safe_answer_when_a_question_remains() {
     print -u2 -- 'claude must start when only the answers cannot be recorded'
     rc=1
   }
-  assert_contains "$out" 'choose Yes, I trust this folder' \
+  assert_contains "$out" 'choose "Yes"' \
     'the relaunch must name the answer when it cannot record it' || rc=1
   [[ "$(<"$profiles/to/.claude.json")" == *'"projects":"not-an-object"'* ]] \
     || { print -u2 -- 'the relaunch rewrote the projects key it could not safely change'; rc=1 }
@@ -12483,17 +12487,13 @@ test_launch_says_whether_secrets_are_masked() {
   local rc=0 out st
   out=$(_ccm_launch -a gw 2>&1); st=$?
   [[ "$st" == 0 ]] || { print -u2 -- "the gateway launch must succeed, got $st: ${(qqq)out}"; rc=1 }
-  [[ "$out" == *'ccmorph: masking on'* ]] || {
-    print -u2 -- "a masked gateway launch must say so in one line: ${(qqq)out}"
-    rc=1
-  }
-  [[ "$out" == *'secrets reach the endpoint as placeholders'* ]] || {
-    print -u2 -- "the masking line must say what is promised: ${(qqq)out}"
+  [[ "$out" != *'masking'* && "$out" != *'CCMORPH_MASK'* ]] || {
+    print -u2 -- "a healthy masked gateway launch must stay quiet on stderr: ${(qqq)out}"
     rc=1
   }
   out=$(_ccm_launch -a anth 2>&1); st=$?
   [[ "$st" == 0 ]] || { print -u2 -- "the native launch must succeed, got $st: ${(qqq)out}"; rc=1 }
-  [[ "$out" == *'env.CCMORPH_MASK=1 is set, but nothing is masked'* ]] || {
+  [[ "$out" == *'env.CCMORPH_MASK=1 is inactive on this route'* ]] || {
     print -u2 -- "the setting on a route the shim does not front must say nothing is masked: ${(qqq)out}"
     rc=1
   }
@@ -12501,7 +12501,7 @@ test_launch_says_whether_secrets_are_masked() {
   # it instead of staying silent until the shim stops the session.
   out=$(_ccm_launch -a badmask 2>&1); st=$?
   [[ "$st" == 0 ]] || { print -u2 -- "the refused-value launch must still start, got $st: ${(qqq)out}"; rc=1 }
-  [[ "$out" == *'env.CCMORPH_MASK=yes is refused'* ]] || {
+  [[ "$out" == *'invalid env.CCMORPH_MASK=yes'*'shim will refuse'* ]] || {
     print -u2 -- "a mask value the shim refuses must be named in the launch notice: ${(qqq)out}"
     rc=1
   }
@@ -12509,7 +12509,7 @@ test_launch_says_whether_secrets_are_masked() {
   # nothing is masked.
   out=$(_ccm_launch -a anthbad 2>&1); st=$?
   [[ "$st" == 0 ]] || { print -u2 -- "the refused-value native launch must still start, got $st: ${(qqq)out}"; rc=1 }
-  [[ "$out" == *'env.CCMORPH_MASK=yes is not 1 or 0'* ]] || {
+  [[ "$out" == *'invalid env.CCMORPH_MASK=yes'*'masking inactive'* ]] || {
     print -u2 -- "a refused mask value on a route with no shim must still be named: ${(qqq)out}"
     rc=1
   }
@@ -13518,7 +13518,7 @@ test_the_advisory_is_valid_json() {
   source "$CCMORPH_SOURCE"
 
   local rc=0 advise
-  _ccm_launch -a gw prompt >/dev/null 2>&1 || { rm -rf "$test_home"; return 1; }
+  CCMORPH_WITHHOLD_FATAL=1 _ccm_launch -a gw prompt >/dev/null 2>&1 || { rm -rf "$test_home"; return 1; }
   advise=$(grep '^ADVISE=' "$CCMORPH_TEST_LOG")
   advise=${advise#ADVISE=}
   [[ "$advise" != '<unset>' ]] || { print -u2 -- 'FAIL: the fixture must produce an advisory'; rc=1; }

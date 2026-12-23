@@ -533,7 +533,8 @@ class PickerTTYTest(unittest.TestCase):
         # shortened bound would make that line a race against the stop, exactly
         # what this issue removes.
         def last_lines(text):
-            plain = re.sub(r'\x1b\[[0-9;?]*[A-Za-z]', '', text).replace('\r', '')
+            erased = re.sub(r'[^\n]*\r\x1b\[2K', '', text)
+            plain = re.sub(r'\x1b\[[0-9;?]*[A-Za-z]', '', erased).replace('\r', '')
             lines = [line.rstrip() for line in plain.split('\n') if line.strip()][-2:]
             # The probe's capped count is the scheduler's, not the terminal's:
             # compare the sentence, not the number it was free to state.
@@ -585,7 +586,7 @@ class PickerTTYTest(unittest.TestCase):
                     self.assertGreaterEqual(seconds, 1, out)
                     self.assertLessEqual(seconds, claim, out)
                     self.assertEqual(rc, rc_want, out)
-                    self.assertIn("Checking 'demo' gateway", out)  # the promise the wait was given under
+                    self.assertIn("connecting to 'demo'", out)  # the promise the wait was given under
                     self.assertNotIn('did not answer', out)  # not the route refusal's generic fallback (cli/run.go routeRefusal)
                     self.assertNotIn('SELECTED=', out)
                 self.assertFalse((self.tmp / 'fzf.log').exists(), out)  # no picker opened
@@ -674,7 +675,7 @@ class PickerTTYTest(unittest.TestCase):
         self.assertEqual([row.split('\t')[0] for row in rows], ['@keep', 'picker-alpha'])
         # Keeping the default is not a pick to keep: the session-only note (#360)
         # would send a person to save what is already saved.
-        self.assertNotIn('this session only', out)
+        self.assertNotIn('for this session', out)
 
         # The same marking in `set model -i`: the Keep row is the row both share.
         (self.tmp / 'fzf.log').unlink()
@@ -699,7 +700,7 @@ class PickerTTYTest(unittest.TestCase):
         self.assertIn('--prompt Model — demo (none saved)>', args)
         self.assertFalse(any(row.startswith('@keep') for row in rows), rows)
         self.assertEqual([row.split('\t')[0] for row in rows], ['picker-alpha', 'picker-beta'])
-        self.assertIn('this session only', out)  # a real pick is still session-only (#360)
+        self.assertIn('for this session', out)  # a real pick is still session-only (#360)
 
     def test_unexported_prelaunch_in_local_sh_runs_the_hook(self):
         env = self.env(fzf=True)

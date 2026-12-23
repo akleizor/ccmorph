@@ -299,7 +299,7 @@ func TestHopGatewayWaitsForTheDestinationsOwnAnswer(t *testing.T) {
 	t.Setenv("HOME", t.TempDir())
 	t.Setenv("CCMORPH_REACH_BOUND", "1")
 	hideRouteEnv(t)
-	const progress = "ccmorph: Checking 'gwto' gateway (up to 1s); Ctrl-C to cancel.\n"
+	const progress = "ccmorph: connecting to 'gwto' (up to 1s, Ctrl-C to cancel)\n"
 	for _, c := range []struct {
 		name    string
 		answer  util.GatewayVerdict

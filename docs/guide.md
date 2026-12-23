@@ -715,7 +715,7 @@ not the profile the session ran on. ccmorph prints the working one right after
 it, naming the profile's own config:
 
 ```
-ccmorph: resume this session with: ccmorph run work --resume <session-id>
+ccmorph: resume: ccmorph run work --resume <session-id>
 ```
 
 After a hop the line names the profile the session ended on. A `--print` or
@@ -780,14 +780,12 @@ so use `! ccmorph hop` and `! ccmorph profile` there for guaranteed local
 output.
 
 Which profile a session runs on is visible without running anything: every
-launch gives the session a status line reading `profile: <name>`, and a hop
-changes it with the profile it resumes on. A `statusLine` of your own, wherever
-you set it, wins over that line and is never touched; the session then opens
-with one message, `ccmorph profile: <name>`, at every start and resume (so
-after a hop). Deleting the status line opts out of both for good. To ask
-outright, `/ccmorph:profile` in the Claude Code prompt — or `! ccmorph profile`
-— prints the name; in a plain terminal it answers `not inside a ccmorph
-session`.
+launch gives the session a default status line reading `profile: <name>`, and a
+hop changes it with the profile it resumes on. A `statusLine` of your own,
+wherever you set it, wins over that line and is never touched (with no extra
+startup banner). Deleting the status line opts out for good. To ask outright,
+`/ccmorph:profile` in the Claude Code prompt — or `! ccmorph profile` — prints
+the name; in a plain terminal it answers `not inside a ccmorph session`.
 
 
 ### Plan usage and balance before a hop

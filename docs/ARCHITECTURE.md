@@ -1518,10 +1518,10 @@ Hence the rule that makes the invariant maintainable rather than a coincidence:
 > a smaller model's wall now compacts safely because its per-model
 > `autoCompactWindow` takes effect immediately. Switching down *after* the
 > launched session has already grown past a smaller sibling's physical wall
-> still cannot fit a `/compact` summarization request into that sibling, so the
-> launch advisory still names every sibling whose wall sits under the launched
-> session's trigger (and withholds them only under the opt-in
-> `CCMORPH_WITHHOLD_FATAL=1`).
+> still cannot fit a `/compact` summarization request into that sibling. Normal
+> launches stay silent at `SessionStart` so startup feels native; opt-in
+> `CCMORPH_WITHHOLD_FATAL=1` removes sub-trigger siblings from `/model` and
+> emits a concise `SessionStart` notice naming what was hidden.
 > `CLAUDE_CODE_DISABLE_UNKNOWN_MODEL_WINDOW_ENFORCEMENT=1` stays set because the
 > engine's own enforcement would clamp a routed model to its guessed default
 > rather than the probed one.

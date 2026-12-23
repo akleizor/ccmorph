@@ -406,10 +406,8 @@ def test_a_launch_writes_what_it_wrote_before_gh433(launch, case):
     # A golden that recorded "no advisory" as "no advisory" would pass for the
     # wrong reason, so the two cases that must carry one say what it has to say.
     advise = got['env'].get('CCMORPH_ADVISE', '')
-    if case == 'hazard':
-        assert 'compacts at 135k' in advise and 'lower model limits: kimi-k3 limit 40k' in advise, advise
-    elif case == 'hazard-withheld':
-        assert 'hidden from /model: kimi-k3 limit 40k' in advise, advise
+    if case == 'hazard-withheld':
+        assert 'hid kimi-k3 (40k) from /model (limit < 135k compact threshold)' in advise, advise
         assert 'kimi-k3' not in got['files']['settings.json'], 'the withhold edits the generated settings'
     else:
         assert 'CCMORPH_ADVISE' not in got['env'], advise

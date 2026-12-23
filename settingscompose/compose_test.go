@@ -7,7 +7,6 @@ import (
 	"fmt"
 	"io/fs"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"strings"
 	"syscall"
@@ -712,46 +711,39 @@ func TestRemovingAFieldOfAnInheritedStatusLineSticks(t *testing.T) {
 // A profile that keeps its own status line cannot show the profile there, so
 // it gets the profile named once per start (and again on every resume, so after
 // a hop) by a session-start hook; a profile with the projected line or none gets
-// no hook, because the line already names it or the person opted out.
-func TestAUsersOwnStatusLineStillHasTheProfileNamed(t *testing.T) {
+// A user's own statusLine is preserved without injecting a noisy SessionStart
+// profile banner, and any legacy noticeCommand hook is stripped on fold.
+func TestAUsersOwnStatusLineHasNoSessionStartNotice(t *testing.T) {
 	f := namedFixture(t, "work")
 	write(t, f.canonical, `{"statusLine":{"type":"command","command":"~/.bin/line"}}`)
 	f.materialize(t, "")
 	if got := statusLineCommand(t, f); got != "~/.bin/line" {
 		t.Fatalf("statusLine.command = %q", got)
 	}
-	if n := len(noticeCommands(t, f)); n != 1 {
-		t.Fatalf("%d profile notices, want 1", n)
+	if n := len(noticeCommands(t, f)); n != 0 {
+		t.Fatalf("%d profile notices, want 0", n)
 	}
-	// What the hook prints is the JSON Claude Code shows the user, and it names
-	// the launch's profile, not the one projected: a hop relaunches with the new name.
-	for _, name := range []string{"work", "personal"} {
-		cmd := exec.Command("sh", "-c", noticeCommand)
-		cmd.Env = append(os.Environ(), "CCMORPH_PROFILE="+name)
-		out, err := cmd.Output()
-		if err != nil {
-			t.Fatal(err)
+	// Legacy settings.json containing noticeCommand must not fold it into layer.
+	editSettings(t, f, func(doc map[string]any) {
+		hooks, _ := doc["hooks"].(map[string]any)
+		if hooks == nil {
+			hooks = map[string]any{}
+			doc["hooks"] = hooks
 		}
-		var msg struct{ SystemMessage string }
-		if err := json.Unmarshal(out, &msg); err != nil {
-			t.Fatalf("the notice printed %q: %v", out, err)
-		}
-		if want := "ccmorph profile: " + name; msg.SystemMessage != want {
-			t.Fatalf("systemMessage = %q, want %q", msg.SystemMessage, want)
-		}
-	}
-	// Outside a ccmorph launch the hook is silent.
-	cmd := exec.Command("sh", "-c", noticeCommand)
-	cmd.Env = append(os.Environ(), "CCMORPH_PROFILE=")
-	if out, err := cmd.Output(); err != nil || len(out) != 0 {
-		t.Fatalf("the notice printed %q (%v) with no profile", out, err)
-	}
-	// A fold never saves the notice into the layer.
+		ss, _ := hooks["SessionStart"].([]any)
+		hooks["SessionStart"] = append(ss, map[string]any{
+			"hooks": []any{map[string]any{"type": "command", "command": noticeCommand}},
+		})
+	})
 	if code, stderr := f.run("fold"); code != 0 {
 		t.Fatalf("fold: %d %s", code, stderr)
 	}
 	if layer, _ := os.ReadFile(filepath.Join(f.profile, LayerFile)); strings.Contains(string(layer), "systemMessage") {
-		t.Fatalf("a fold saved the notice into the layer: %s", layer)
+		t.Fatalf("a fold saved legacy notice into the layer: %s", layer)
+	}
+	f.materialize(t, "")
+	if n := len(noticeCommands(t, f)); n != 0 {
+		t.Fatalf("%d profile notices after re-materialize, want 0", n)
 	}
 }
 
