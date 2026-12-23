@@ -208,11 +208,12 @@ const taskClassifierSystem = `Classify the task into JSON with two keys: "domain
 Domains: writing (write/rewrite/summarize/translate text), search (find live web info), mechanical (read files, rename, format, routine bulk edits), code (implement/debug/review/reason about code), design (product/UI/UX/visual design), vision (inspect images/screenshots/PDFs/video).
 Tiers: small (routine/bounded), mid (everyday reasoning/implementation), top (hard/ambiguous/high-stakes architecture/security/concurrency).`
 
-const labelClassifierSystem = `Classify the served LLM model ID into JSON with four keys: "family", "tier", "vision" (boolean), and "image_gen" (boolean). Reply with JSON only, no explanation.
+const labelClassifierSystem = `Classify the served LLM model ID into JSON with five keys: "family", "tier", "vision" (boolean), "image_gen" (boolean), and "efforts" (array of accepted effort levels from low, medium, high, xhigh, max). Reply with JSON only, no explanation.
 family: lowercase model vendor/family name.
 tier (hardest task tier this model handles reliably): small (routine, bounded work), mid (everyday reasoning and implementation), top (hard, ambiguous or high-stakes work).
 vision: true if the model can inspect images, screenshots, PDFs or video; false if text-only.
-image_gen: true if this is an image-generation model rather than a general text/chat model; false otherwise.`
+image_gen: true if this is an image-generation model rather than a general text/chat model; false otherwise.
+efforts: the effort levels the model accepts; a thinking-only model may reject medium and accept only low, high or max. List all levels when it accepts every level.`
 
 const failureClassifierSystem = `Classify the failed LLM run's error text into JSON with one key: "kind". Reply with JSON only, no explanation.
 kind: quota (rate limit, usage/credit/quota/budget exhausted), auth (invalid/missing key, unauthorized, forbidden, login required), timeout (request timed out or deadline exceeded), error (any other failure).`
@@ -239,10 +240,11 @@ func classifyWithProfile(cfg *ClassifierConfig, prompt string, timeout time.Dura
 
 func labelWithProfile(cfg *ClassifierConfig, model string, timeout time.Duration) (Label, error) {
 	var out struct {
-		Family   string `json:"family"`
-		Tier     string `json:"tier"`
-		Vision   *bool  `json:"vision"`
-		ImageGen bool   `json:"image_gen"`
+		Family   string   `json:"family"`
+		Tier     string   `json:"tier"`
+		Vision   *bool    `json:"vision"`
+		ImageGen bool     `json:"image_gen"`
+		Efforts  []string `json:"efforts"`
 	}
 	if err := cfg.askJSON(labelClassifierSystem, "Model ID: "+model, timeout, &out); err != nil {
 		return Label{}, err
@@ -251,7 +253,7 @@ func labelWithProfile(cfg *ClassifierConfig, model string, timeout time.Duration
 	if family == "" || Efforts[tier] == "" {
 		return Label{}, errors.New("classifier returned invalid model label")
 	}
-	return Label{Family: family, Tier: tier, Vision: out.Vision, ImageGen: out.ImageGen}, nil
+	return Label{Family: family, Tier: tier, Vision: out.Vision, ImageGen: out.ImageGen, Efforts: constrainEfforts(out.Efforts)}, nil
 }
 
 func classifyFailureWithProfile(cfg *ClassifierConfig, text string, timeout time.Duration) (string, error) {

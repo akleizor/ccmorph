@@ -62,6 +62,80 @@ func defaultEffort(t Task) string {
 var Tiers = []string{"small", "mid", "top"}
 var Efforts = map[string]string{"small": "low", "mid": "medium", "top": "high"}
 
+// constrainEfforts returns a model's accepted effort levels in ladder order, or
+// nil when it accepts every level (or no usable restriction is listed). A
+// thinking-only model, for example, accepts low/high/max but not medium.
+func constrainEfforts(efforts []string) []string {
+	want := make(map[string]bool, len(efforts))
+	for _, e := range efforts {
+		want[strings.ToLower(strings.TrimSpace(e))] = true
+	}
+	var out []string
+	for _, e := range profile.Efforts {
+		if want[e] {
+			out = append(out, e)
+		}
+	}
+	if len(out) == 0 || len(out) == len(profile.Efforts) {
+		return nil
+	}
+	return out
+}
+
+// nearestEffort returns want when it is accepted, otherwise the accepted level
+// nearest want on the effort ladder, using effortRank's tie-break.
+func nearestEffort(want string, efforts []string) string {
+	allowed := constrainEfforts(efforts)
+	if len(allowed) == 0 || slices.Contains(allowed, want) {
+		return want
+	}
+	wi := slices.Index(profile.Efforts, want)
+	if wi < 0 {
+		return allowed[0]
+	}
+	top := slices.Index(profile.Efforts, Efforts["top"])
+	best, bestScore := allowed[0], math.MaxInt
+	for _, e := range allowed {
+		bi := slices.Index(profile.Efforts, e)
+		if bi < 0 {
+			continue
+		}
+		dist := bi - wi
+		if dist < 0 {
+			dist = -dist
+		}
+		tie := 0
+		if wi >= top {
+			if bi < wi {
+				tie = 1
+			}
+		} else if bi > wi {
+			tie = 1
+		}
+		if score := dist*2 + tie; score < bestScore {
+			bestScore, best = score, e
+		}
+	}
+	return best
+}
+
+// effortUse matches a provider naming the effort levels it accepts, e.g.
+// "please use low, high, or max" from a thinking-only model rejection.
+var (
+	effortLevel = `(?:low|medium|high|xhigh|max)`
+	effortUse   = regexp.MustCompile(`(?i)(?:please use|use only|use one of|supported efforts?(?: are)?|allowed efforts?(?: are)?|accepts?)\s*[:=]?\s*(` + effortLevel + `(?:(?:\s*(?:,|/|\bor\b|\band\b))+\s*` + effortLevel + `)*)`)
+	effortWord  = regexp.MustCompile(`(?i)\b(?:low|medium|high|xhigh|max)\b`)
+)
+
+func parseEffortRejection(text string) ([]string, bool) {
+	m := effortUse.FindStringSubmatch(text)
+	if m == nil {
+		return nil, false
+	}
+	allowed := constrainEfforts(effortWord.FindAllString(strings.ToLower(m[1]), -1))
+	return allowed, len(allowed) > 0
+}
+
 type Task struct {
 	Lang   string `json:"lang,omitempty"`
 	Domain string `json:"domain"`
@@ -107,12 +181,13 @@ func (p Profile) ConfName() string {
 // ("config", "alias", "decider", "classifier"); cached labels without Source
 // are treated as misses and re-judged once.
 type Label struct {
-	Family   string  `json:"family"`
-	Tier     string  `json:"tier"`
-	Source   string  `json:"source,omitempty"`
-	Vision   *bool   `json:"vision,omitempty"`
-	ImageGen bool    `json:"image_gen,omitempty"`
-	Price    float64 `json:"-"` // blended $ per 1M tokens; +Inf when unknown
+	Family   string   `json:"family"`
+	Tier     string   `json:"tier"`
+	Source   string   `json:"source,omitempty"`
+	Vision   *bool    `json:"vision,omitempty"`
+	ImageGen bool     `json:"image_gen,omitempty"`
+	Efforts  []string `json:"efforts,omitempty"`
+	Price    float64  `json:"-"` // blended $ per 1M tokens; +Inf when unknown
 }
 
 type Option struct {
@@ -461,8 +536,16 @@ func Options(t Task, profiles []Profile, labels func(profile, model string) (Lab
 				pool = p.Name
 			}
 			runway, lambda, winName, unknown := quotaPrice(p, now, m)
+			effort := wantEffort
+			if allowed := constrainEfforts(l.Efforts); len(allowed) > 0 && !slices.Contains(allowed, wantEffort) {
+				if pin.Effort != "" {
+					dropped = append(dropped, p.Name+"/"+m+": does not accept effort "+wantEffort)
+					continue
+				}
+				effort = nearestEffort(wantEffort, allowed)
+			}
 			o := Option{
-				Profile: p.ConfName(), Pool: pool, Model: m, Effort: wantEffort, Class: p.Class,
+				Profile: p.ConfName(), Pool: pool, Model: m, Effort: effort, Class: p.Class,
 				Family: f, Tier: t.Tier, Ceiling: l.Tier, Runway: runway, RunwayWindow: winName,
 				Lambda: lambda, Rank: rank, QuotaUnknown: unknown, Price: price,
 			}

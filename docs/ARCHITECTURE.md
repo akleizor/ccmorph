@@ -2304,6 +2304,12 @@ One route, in order:
      `gemini-4-neon` and `gemini-4-carbon` stay distinct), picking the newest
      release and the effort-suffixed variant matching `Efforts[task.Tier]`
      (or explicit `--effort`).
+   - A model's accepted effort levels come from configured labels (`efforts`),
+     classifier/decider labels, or a provider rejection naming the levels it
+     accepts (e.g. thinking-only models that reject `medium`). A default pick
+     clamps to the nearest accepted level; an explicit effort the model rejects
+     drops that model (or fails a named model), and a worker effort rejection
+     learns the levels and retries once without backing the model off.
    - Options within `max($0.01, 5%)` of the cheapest cost in their `order`
      bucket form a tie band ordered by known quota, largest behind-pace runway
      `R >= 1` (spreading work across expiring subscriptions ahead of

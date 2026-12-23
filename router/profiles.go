@@ -905,6 +905,9 @@ func applyConfigLabel(l, fixed Label) Label {
 	if fixed.Vision != nil {
 		l.Vision = fixed.Vision
 	}
+	if fixed.Efforts != nil {
+		l.Efforts = constrainEfforts(fixed.Efforts)
+	}
 	l.ImageGen = l.ImageGen || fixed.ImageGen
 	return l
 }
@@ -998,9 +1001,16 @@ func labelerWith(c Config, profiles []Profile, d *Decider, cls *ClassifierConfig
 	}
 	prices := blendedPrices(models)
 	for k, l := range perProfile {
-		if l.Source != "config" {
-			if fixed, ok := configLabel(c.Labels, k.model); ok {
+		explicitEfforts := false
+		if fixed, ok := configLabel(c.Labels, k.model); ok {
+			explicitEfforts = fixed.Efforts != nil
+			if l.Source != "config" {
 				l = applyConfigLabel(l, fixed)
+			}
+		}
+		if !explicitEfforts {
+			if learned := learnedEfforts(k.model); len(learned) > 0 {
+				l.Efforts = learned
 			}
 		}
 		if p, ok := prices[k.model]; ok {
