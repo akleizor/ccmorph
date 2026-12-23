@@ -7,6 +7,12 @@
 
 ## Unreleased
 
+## v0.6.56 — 2026-12-23
+
+### Added
+
+- `cli`, `util`: automatically inherit a session's last recorded `permissionMode` from its transcript on `ccmorph run <profile> --resume <id>` (restoring `--dangerously-skip-permissions` for `bypassPermissions` or `--permission-mode <mode>` for other modes whenever the caller does not pass an explicit permission flag) and carry `--permission-mode` / `--allow-dangerously-skip-permissions` and live transcript mode switches across hops (#1681).
+
 ## v0.6.55 — 2026-12-23
 
 ### Changed
