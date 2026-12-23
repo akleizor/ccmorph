@@ -65,6 +65,8 @@ elif mode == "cancel":
     results = [(200, "cancelled"), send(model)]
 elif mode == "live":
     results = [send("m-new"), send(model), send(model)]
+elif mode == "heartbeat":
+    results = [send(model), send(model, attempt=2), send(model)]
 else:
     results = [send(model, stream=mode in ("stream", "truncated")), send(model, attempt=2)]
 with open(os.environ["FIXTURE_RESULT"], "w") as f:
@@ -136,6 +138,14 @@ def gateway():
                 self.send_header("content-length", str(len(wire) + 10000))
                 self.end_headers()
                 self.wfile.write(wire)
+                return
+            if mode == "heartbeat":
+                msg["usage"]["cost"] = 0.1
+                events = [{"type": "message_start", "message": msg}, {"type": "message_stop"}]
+                wire = ("event: message_start\ndata: " + json.dumps(events[0]) + "\n\n" +
+                        "data:\n\n" +
+                        "event: message_stop\ndata: " + json.dumps(events[1]) + "\n\n").encode()
+                self.reply(200, wire, "text/event-stream")
                 return
             if body.get("stream"):
                 events = [{"type": "message_start", "message": msg}]
@@ -397,6 +407,29 @@ def test_metered_private_gateway(tmp_path, gateway, mode):
     assert result["base"].startswith("http://127.0.0.1:")
     assert [r[0] for r in result["results"]] == [200, 402]
     assert len(hits) == 1
+
+
+@pytest.mark.parametrize("reserve", [None, "250000"])
+def test_metered_private_gateway_denies_budget_below_hold(tmp_path, gateway, reserve):
+    server, hits = gateway
+    box = setup_box(tmp_path, server)
+    box.env["CCMORPH_METERED_BUDGET_MICRO_USD"] = "100000"
+    if reserve is not None:
+        box.env["CCMORPH_METERED_RESERVE_MICRO_USD"] = reserve
+    result = run(box, None)
+    assert [r[0] for r in result["results"]] == [402, 402]
+    assert all("billing_error" in body for _, body in result["results"])
+    assert not hits and not rows(box)
+
+
+def test_metered_private_gateway_settles_heartbeat_before_next_hold(tmp_path, gateway):
+    server, hits = gateway
+    server.mode = "heartbeat"
+    box = setup_box(tmp_path, server, "heartbeat")
+    box.env.update(CCMORPH_METERED_BUDGET_MICRO_USD="500000", CCMORPH_METERED_RESERVE_MICRO_USD="300000")
+    result = run(box, None)
+    assert [r[0] for r in result["results"]] == [200, 200, 200]
+    assert len(hits) == 3
 
 
 def test_metered_gateway_allows_router_enabled_and_safe_settings(tmp_path, gateway):

@@ -27,6 +27,11 @@ import (
 // guard that guessed which failures were free would be guessing about money.
 // That deliberately trades unused credit for a bound that never depends on
 // timely receipts.
+//
+// In metered mode the guard takes a refundable per-attempt hold and settles
+// it from observed usage. The reserve is the caller's per-attempt bound: a
+// remaining balance that cannot cover the full hold is denied rather than
+// admitting an attempt whose worst-case charge the balance cannot bound.
 type TicketAllowance struct {
 	mu        sync.Mutex
 	remaining int64
@@ -74,7 +79,11 @@ var errTicketBudget = errors.New("ticket budget: remaining allowance cannot cove
 // a retry the session could make (INTENT 8).
 func budgetDeniedBody(a *TicketAllowance) []byte {
 	if a.hold > 0 {
-		return errorJSON("billing_error", "No metered ticket allowance is available. Nothing was sent to the provider. Reconcile spend before relaunching with "+util.MeteredBudgetEnv+".")
+		return errorJSON("billing_error",
+			"ccmorph refused this request locally: the ticket's remaining metered allowance ("+
+				strconv.FormatInt(a.left(), 10)+" micro-USD) cannot cover one attempt's hold ("+
+				strconv.FormatInt(a.hold, 10)+" micro-USD). Nothing was sent to the provider. "+
+				"Reconcile spend before relaunching with "+util.MeteredBudgetEnv+".")
 	}
 	return errorJSON("billing_error",
 		"ccmorph refused this request locally: the ticket's remaining budget ("+
@@ -97,7 +106,9 @@ func guardPathRefusedBody(method, path string) []byte {
 }
 
 // NewLaunchAllowance keeps the static maximum and the metered hold mutually
-// exclusive. The latter is an admission limit, not a provider-side price cap.
+// exclusive. In metered mode the hold is the caller's per-attempt bound: an
+// attempt is admitted only when the remaining allowance covers the full hold,
+// and settlement reconciles actual cost against it.
 func NewLaunchAllowance(b *util.TicketBudget) *TicketAllowance {
 	if !b.Metered() {
 		return NewTicketAllowance(b.Remaining, b.MaxAttempt)
@@ -119,12 +130,11 @@ func (a *TicketAllowance) Acquire() (*Lease, bool) {
 	}
 	a.mu.Lock()
 	defer a.mu.Unlock()
-	if a.remaining <= 0 {
+	if a.remaining < a.hold {
 		return nil, false
 	}
-	hold := min(a.remaining, a.hold)
-	a.remaining -= hold
-	return &Lease{pool: a, hold: hold}, true
+	a.remaining -= a.hold
+	return &Lease{pool: a, hold: a.hold}, true
 }
 
 func (l *Lease) settle(cost int64, known bool) {

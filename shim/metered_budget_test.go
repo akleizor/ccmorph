@@ -27,7 +27,7 @@ func TestMeteredGateway(t *testing.T) {
 			ts := newTicketServer(t, srv.URL, nil)
 			defer ts.cleanup()
 			seedOwnedPrices(t, ts.state, "any", map[string]price{"m": {Input: 1, Output: 2}})
-			a := meter(38, 30)
+			a := meter(38, 19)
 			ts.s.Budget = a
 			ts.s.setClients()
 			for i, want := range []int{200, 200, 402} {
@@ -43,16 +43,64 @@ func TestMeteredGateway(t *testing.T) {
 	}
 }
 
+func TestMeteredBoundedAdmission(t *testing.T) {
+	t.Run("direct", func(t *testing.T) {
+		a := meter(4, 5)
+		if _, ok := a.Acquire(); ok || a.left() != 4 {
+			t.Fatalf("admitted below hold: ok=%v left=%d", ok, a.left())
+		}
+		a = meter(5, 5)
+		l, ok := a.Acquire()
+		if !ok || a.left() != 0 {
+			t.Fatalf("exact fit not admitted: ok=%v left=%d", ok, a.left())
+		}
+		l.settle(1, true)
+		if a.left() != 4 {
+			t.Fatalf("settled balance=%d", a.left())
+		}
+		if _, ok := a.Acquire(); ok || a.left() != 4 {
+			t.Fatalf("admitted below hold after settlement: ok=%v left=%d", ok, a.left())
+		}
+	})
+	t.Run("server", func(t *testing.T) {
+		var hits atomic.Int32
+		up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			hits.Add(1)
+			io.WriteString(w, `{"usage":{"cost":0.000001}}`)
+		}))
+		defer up.Close()
+		a := meter(4, 5)
+		s := NewServer(up.URL)
+		s.Budget = a
+		s.setClients()
+		w := httptest.NewRecorder()
+		s.ServeHTTP(w, httptest.NewRequest("POST", pathMessages, strings.NewReader(ticketBody)))
+		if w.Code != 402 || hits.Load() != 0 || a.left() != 4 || !strings.Contains(w.Body.String(), "billing_error") {
+			t.Fatalf("status=%d hits=%d left=%d body=%s", w.Code, hits.Load(), a.left(), w.Body)
+		}
+	})
+}
+
 func TestMeteredZeroConcurrentAndOverage(t *testing.T) {
-	for _, balance := range []int64{0, 1, 5} {
-		t.Run(fmt.Sprint(balance), func(t *testing.T) {
+	for _, tc := range []struct {
+		name          string
+		balance, hold int64
+		hits          int32
+		left          int64
+	}{
+		{"zero", 0, 10, 0, 0},
+		{"below-hold-one", 1, 10, 0, 1},
+		{"below-hold-five", 5, 10, 0, 5},
+		{"exact-hold-overage", 10, 10, 1, 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
 			var hits atomic.Int32
 			up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				hits.Add(1)
-				io.WriteString(w, `{"usage":{"cost":0.000007}}`)
+				io.WriteString(w, `{"usage":{"cost":0.000011}}`)
 			}))
 			defer up.Close()
-			a := meter(balance, 10)
+			a := meter(tc.balance, tc.hold)
 			ts := newTicketServer(t, up.URL, a)
 			defer ts.cleanup()
 			ts.s.RetryTransport = true
@@ -69,8 +117,8 @@ func TestMeteredZeroConcurrentAndOverage(t *testing.T) {
 				})
 			}
 			wg.Wait()
-			if hits.Load() != int32(min(balance, 1)) || a.left() != 0 || len(ts.rowFiles()) != 0 || ts.s.Breaker.wait() != nil {
-				t.Fatalf("hits=%d remaining=%d", hits.Load(), a.left())
+			if hits.Load() != tc.hits || a.left() != tc.left || len(ts.rowFiles()) != 0 || ts.s.Breaker.wait() != nil {
+				t.Fatalf("hits=%d remaining=%d want hits=%d remaining=%d", hits.Load(), a.left(), tc.hits, tc.left)
 			}
 		})
 	}
@@ -89,14 +137,19 @@ func TestMeteredSettlement(t *testing.T) {
 		{"truncated", start, 200, true, 5},
 		{"aborted", start + "data: {\"type\":\"error\"}\n\n", 200, true, 5},
 		{"complete", start + "data: {\"type\":\"message_stop\"}\n\n", 200, true, 9},
+		{"heartbeat", start + "data:\n\ndata:   \n\n" + "data: {\"type\":\"message_stop\"}\n\n", 200, true, 9},
+		{"malformed", start + "data: not-json\n\n" + "data: {\"type\":\"message_stop\"}\n\n", 200, true, 5},
 		{"free", `{"usage":{"cost":0}}`, 200, false, 10},
 		{"invalid", `{"usage":{"cost":-1}}`, 200, false, 5},
+		{"null-cost-tokens", `{"model":"m","usage":{"cost":null,"input_tokens":1,"output_tokens":1}}`, 200, false, 7},
+		{"invalid-cost-tokens", `{"model":"m","usage":{"cost":-1,"input_tokens":1,"output_tokens":1}}`, 200, false, 7},
 		{"overage", `{"usage":{"cost":0.000011}}`, 200, false, 0},
 		{"refused", `{"error":{"type":"invalid_request_error"}}`, 400, false, 10},
 		{"uncertain", `{}`, 503, false, 5},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			stateHome(t)
+			dir := stateHome(t)
+			seedOwnedPrices(t, dir, "any", map[string]price{"m": {Input: 1, Output: 2}})
 			a := meter(10, 5)
 			up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				if tc.sse {
@@ -137,7 +190,7 @@ func TestMeteredPaidForwarder(t *testing.T) {
 		io.WriteString(w, `{"model":"m","usage":{"prompt_tokens":2,"completion_tokens":1}}`)
 	}))
 	defer up.Close()
-	a := meter(8, 7)
+	a := meter(8, 4)
 	h, err := PaidForwarder(up.URL, ticketKey, nil, 0, a)
 	if err != nil {
 		t.Fatal(err)

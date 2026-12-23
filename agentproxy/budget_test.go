@@ -219,7 +219,7 @@ data: {"type":"message_stop"}
 	gate := NewBudgetGate(t.TempDir())
 	gate.ReadLimit = func(string, string) (float64, bool) { return 1, true }
 	gate.ReadSpend = func(string) (float64, error) { return 0, nil }
-	p, err := Start(ca, Options{Dir: t.TempDir(), Origin: origin, Profile: "p", Budget: gate, Ticket: shim.NewLaunchAllowance(&util.TicketBudget{Remaining: 10, Reserve: 10})})
+	p, err := Start(ca, Options{Dir: t.TempDir(), Origin: origin, Profile: "p", Budget: gate, Ticket: shim.NewLaunchAllowance(&util.TicketBudget{Remaining: 10, Reserve: 5})})
 	if err != nil {
 		t.Fatal(err)
 	}

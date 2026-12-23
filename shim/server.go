@@ -539,7 +539,7 @@ func (s *Server) relay(rq *request) {
 		}
 		rq.meter = metered
 		// Do not even resolve a catalogue entry for an exhausted ticket.
-		if metered && s.Budget != nil && s.Budget.hold > 0 && s.Budget.left() == 0 {
+		if metered && s.Budget != nil && s.Budget.hold > 0 && s.Budget.left() < s.Budget.hold {
 			s.Budget.Deny(rq.w)
 			return
 		}

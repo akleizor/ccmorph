@@ -126,6 +126,10 @@ func (u *usageTapReader) scan(chunk []byte) {
 }
 
 func (u *usageTapReader) event(data []byte) {
+	// Empty data lines are provider heartbeats, not JSON events.
+	if len(data) == 0 {
+		return
+	}
 	if bytes.Equal(data, []byte("[DONE]")) {
 		u.report(true)
 		return
@@ -234,8 +238,10 @@ func (u *usageTapReader) report(complete bool) {
 			return
 		}
 		if len(w.Cost) > 0 {
-			u.lease.settle(explicitMicro(w.Cost))
-			return
+			if cost, known := explicitMicro(w.Cost); known {
+				u.lease.settle(cost, true)
+				return
+			}
 		}
 		if w.Input == nil || w.Output == nil || u.model == "" {
 			return
