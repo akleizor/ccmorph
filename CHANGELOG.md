@@ -7,6 +7,12 @@
 
 ## Unreleased
 
+## v0.6.55 — 2026-12-23
+
+### Changed
+
+- `cli`, `settingscompose`, `util`: silence routine startup and `SessionStart` noise on healthy launches (drop default lower-limit `SessionStart` banner, drop `ccmorph profile: <name>` banner for custom `statusLine` setups, silence healthy `masking on` stderr line, and render gateway wait/retry lines transiently on TTYs); tighten remaining warnings and notices into concise, consistent CLI wording (#1676).
+
 ## v0.6.54 — 2026-12-23
 
 ### Changed
