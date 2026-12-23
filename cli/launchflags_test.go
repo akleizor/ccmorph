@@ -1,6 +1,8 @@
 package cli
 
 import (
+	"os"
+	"path/filepath"
 	"reflect"
 	"strings"
 	"testing"
@@ -41,7 +43,11 @@ func TestLaunchFlags(t *testing.T) {
 		{false, []string{"--effort", "--continue"}, launchFlags{Effort: "--continue", UserEffort: true, AskMissingModel: true}},
 		// #334: a value that looks like a flag is the option's value, not a resume.
 		{false, []string{"--system-prompt", "--continue"}, launchFlags{AskMissingModel: true}},
-		{false, []string{"-p", "hi", "--dangerously-skip-permissions"}, launchFlags{Relay: []string{"--dangerously-skip-permissions"}}},
+		{false, []string{"-p", "hi", "--dangerously-skip-permissions"}, launchFlags{UserPermission: true, Relay: []string{"--dangerously-skip-permissions"}}},
+		{false, []string{"--permission-mode", "plan"}, launchFlags{AskMissingModel: true, UserPermission: true, Relay: []string{"--permission-mode", "plan"}}},
+		{false, []string{"--permission-mode=bypassPermissions"}, launchFlags{AskMissingModel: true, UserPermission: true, Relay: []string{"--permission-mode=bypassPermissions"}}},
+		{false, []string{"--allow-dangerously-skip-permissions"}, launchFlags{AskMissingModel: true, Relay: []string{"--allow-dangerously-skip-permissions"}}},
+		{false, []string{"--permission-mode", "--continue"}, launchFlags{AskMissingModel: true, UserPermission: true, Relay: []string{"--permission-mode", "--continue"}}},
 		{true, []string{"x", "--model", "-i"}, launchFlags{AskMissingModel: true, Interactive: true, Drop: []int{2}}},
 		{false, []string{"--", "--model", "m"}, launchFlags{}},
 	} {
@@ -143,5 +149,99 @@ func TestOpensNoSession(t *testing.T) {
 		if got := opensNoSession(c.argv, arity); got != c.want {
 			t.Errorf("opensNoSession(%q) = %v, want %v", c.argv, got, c.want)
 		}
+	}
+}
+
+func TestInheritResumePermission(t *testing.T) {
+	t.Parallel()
+	dir := t.TempDir()
+	profiles := filepath.Join(dir, "profiles")
+	store := filepath.Join(profiles, "work", "projects", "proj")
+	if err := os.MkdirAll(store, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	write := func(sid, body string) {
+		if err := os.WriteFile(filepath.Join(store, sid+".jsonl"), []byte(body), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	write("s-bypass", `{"type":"user","permissionMode":"bypassPermissions","sessionId":"s-bypass","uuid":"u1"}`+"\n")
+	write("s-plan", `{"type":"user","permissionMode":"bypassPermissions","sessionId":"s-plan","uuid":"u1"}`+"\n"+
+		`{"type":"permission-mode","permissionMode":"plan","sessionId":"s-plan"}`+"\n")
+	write("s-none", `{"type":"user","sessionId":"s-none","uuid":"u1"}`+"\n")
+
+	l := &launcher{profileDirs: profiles}
+	fullArity := map[string]string{"--dangerously-skip-permissions": "flag", "--permission-mode": "value"}
+	pmOnlyArity := map[string]string{"--permission-mode": "value"}
+
+	for _, c := range []struct {
+		name         string
+		args         []string
+		resume       string
+		flags        launchFlags
+		opensSession bool
+		arity        map[string]string
+		want         []string
+	}{
+		{
+			name:         "inherits bypassPermissions as --dangerously-skip-permissions before --",
+			args:         []string{"--resume", "s-bypass", "--", "hi"},
+			resume:       "s-bypass",
+			opensSession: true,
+			arity:        fullArity,
+			want:         []string{"--resume", "s-bypass", "--dangerously-skip-permissions", "--", "hi"},
+		},
+		{
+			name:         "falls back to --permission-mode bypassPermissions when skip flag absent",
+			args:         []string{"--resume", "s-bypass"},
+			resume:       "s-bypass",
+			opensSession: true,
+			arity:        pmOnlyArity,
+			want:         []string{"--resume", "s-bypass", "--permission-mode", "bypassPermissions"},
+		},
+		{
+			name:         "inherits latest permission-mode record",
+			args:         []string{"--resume", "s-plan"},
+			resume:       "s-plan",
+			opensSession: true,
+			arity:        fullArity,
+			want:         []string{"--resume", "s-plan", "--permission-mode", "plan"},
+		},
+		{
+			name:         "explicit user permission flag is never overridden",
+			args:         []string{"--resume", "s-bypass", "--permission-mode", "auto"},
+			resume:       "s-bypass",
+			flags:        launchFlags{UserPermission: true},
+			opensSession: true,
+			arity:        fullArity,
+			want:         []string{"--resume", "s-bypass", "--permission-mode", "auto"},
+		},
+		{
+			name:         "transcript without permissionMode adds nothing",
+			args:         []string{"--resume", "s-none"},
+			resume:       "s-none",
+			opensSession: true,
+			arity:        fullArity,
+			want:         []string{"--resume", "s-none"},
+		},
+		{
+			name:         "non-session launch adds nothing",
+			args:         []string{"--resume", "s-bypass", "--version"},
+			resume:       "s-bypass",
+			opensSession: false,
+			arity:        fullArity,
+			want:         []string{"--resume", "s-bypass", "--version"},
+		},
+	} {
+		got, _ := l.inheritResumePermission(c.args, c.resume, c.flags, c.opensSession, c.arity)
+		if !reflect.DeepEqual(got, c.want) {
+			t.Errorf("%s:\n got %q\nwant %q", c.name, got, c.want)
+		}
+	}
+
+	gotRelay := stripPermissionModeRelay([]string{"--dangerously-skip-permissions", "--allow-dangerously-skip-permissions", "--permission-mode", "plan", "--permission-mode=auto"})
+	wantRelay := []string{"--allow-dangerously-skip-permissions"}
+	if !reflect.DeepEqual(gotRelay, wantRelay) {
+		t.Errorf("stripPermissionModeRelay = %q, want %q", gotRelay, wantRelay)
 	}
 }

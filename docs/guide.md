@@ -718,8 +718,11 @@ it, naming the profile's own config:
 ccmorph: resume: ccmorph run work --resume <session-id>
 ```
 
-After a hop the line names the profile the session ended on. A `--print` or
-background run ends without one — captured output stays clean.
+After a hop the line names the profile the session ended on. Resuming by
+session id inherits the session's last recorded permission mode automatically
+unless you pass `--permission-mode` or `--dangerously-skip-permissions`. A
+`--print` or background run ends without a resume line — captured output stays
+clean.
 
 Claude Code's own subcommands work the same way, on the default profile or a named
 one — and going through ccmorph is what points them at the right profile's config

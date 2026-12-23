@@ -682,6 +682,95 @@ func ResumeModel(path string) (model string, ok bool) {
 	return assistantModel, true
 }
 
+// transcriptPermissionModeOf extracts a valid Claude Code permissionMode from a
+// main-session transcript record: either a standalone "permission-mode" record
+// (written on launch and on interactive Shift+Tab mode switches) or a
+// non-sidechain "user" record (written on every turn, including -p sessions).
+// Only known Claude Code permission mode spellings are accepted.
+func transcriptPermissionModeOf(r *ordjson.Obj) (string, bool) {
+	typ, _ := getKey(r, "type").(string)
+	if (typ != "permission-mode" && typ != "user") || !notSidechain(r) {
+		return "", false
+	}
+	m, ok := getKey(r, "permissionMode").(string)
+	if !ok {
+		return "", false
+	}
+	switch m {
+	case "default", "manual", "acceptEdits", "auto", "dontAsk", "plan", "bypassPermissions":
+		return m, true
+	default:
+		return "", false
+	}
+}
+
+// ResumePermissionMode is the permission mode a transcript's session last ran
+// in, read from the last 256 KiB first (matching TranscriptModel's bound) and
+// falling back to the whole transcript only when the tail holds no mode record.
+// Same-owner regular-file rules match transcript() (#410).
+func ResumePermissionMode(path string) (mode string, ok bool) {
+	real, err := filepath.EvalSymlinks(path)
+	if err != nil {
+		return "", false
+	}
+	f, err := os.OpenFile(real, os.O_RDONLY|syscall.O_NONBLOCK|syscall.O_NOFOLLOW, 0)
+	if err != nil {
+		return "", false
+	}
+	fi, err := f.Stat()
+	if err != nil || !fi.Mode().IsRegular() {
+		f.Close()
+		return "", false
+	}
+	st, okSt := fi.Sys().(*syscall.Stat_t)
+	if !okSt || int(st.Uid) != os.Geteuid() {
+		f.Close()
+		return "", false
+	}
+	const tail = 256 << 10
+	off := int64(0)
+	if fi.Size() > tail {
+		off = fi.Size() - tail
+	}
+	if _, err := f.Seek(off, io.SeekStart); err != nil {
+		f.Close()
+		return "", false
+	}
+	b, err := io.ReadAll(f)
+	f.Close()
+	if err != nil {
+		return "", false
+	}
+	if off > 0 {
+		if i := bytes.IndexByte(b, '\n'); i >= 0 {
+			b = b[i+1:]
+		}
+	}
+	for _, line := range slices.Backward(bytes.Split(b, []byte{'\n'})) {
+		v, err := ordjson.Parse(line)
+		r := asObj(v)
+		if err != nil || r == nil {
+			continue
+		}
+		if m, ok := transcriptPermissionModeOf(r); ok {
+			return m, true
+		}
+	}
+	if off == 0 {
+		return "", false
+	}
+	recs, ok := transcript(real)
+	if !ok {
+		return "", false
+	}
+	for _, r := range slices.Backward(recs) {
+		if m, ok := transcriptPermissionModeOf(r); ok {
+			return m, true
+		}
+	}
+	return "", false
+}
+
 // SessionState is the model and effort of the last assistant turn that recorded both.
 func SessionState(path string) (model, effort string, ok bool) {
 	recs, ok := transcript(path)

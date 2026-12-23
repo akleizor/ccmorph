@@ -640,7 +640,7 @@ func (l *launcher) hasClaudeSubcommand(args []string) bool {
 		switch {
 		case a == "--":
 			return false
-		case a == "-i" || a == "--interactive" || a == "--dangerously-skip-permissions":
+		case a == "-i" || a == "--interactive" || a == "--dangerously-skip-permissions" || a == "--allow-dangerously-skip-permissions":
 			continue
 		case a == "-p" || a == "--print" || strings.HasPrefix(a, "--print="):
 			return false

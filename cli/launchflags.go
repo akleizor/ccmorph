@@ -7,14 +7,15 @@ import (
 
 // launchFlags is what the launch needs from Claude Code's own argv: model (an
 // explicit --model), UserModel, SkipModel, AskMissingModel, Resume, Interactive,
-// Relay (--dangerously-skip-permissions, once per occurrence), Effort (an
-// explicit --effort, UserEffort its bare presence), Resuming (any spelling that
-// resumes a conversation instead of starting one) and Drop (the 1-based indexes
-// of `--model -i` pairs to remove, highest first).
+// Relay (permission flags forwarded across hops), Effort (an explicit --effort,
+// UserEffort its bare presence), UserPermission (caller explicitly passed
+// --dangerously-skip-permissions or --permission-mode), Resuming (any spelling
+// that resumes a conversation instead of starting one) and Drop (the 1-based
+// indexes of `--model -i` pairs to remove, highest first).
 type launchFlags struct {
 	Model, Resume, Effort                              string
 	UserModel, SkipModel, AskMissingModel, Interactive bool
-	UserEffort, Resuming                               bool
+	UserEffort, UserPermission, Resuming               bool
 	Relay                                              []string
 	Drop                                               []int
 }
@@ -46,15 +47,15 @@ func stepLaunch(argv []string, arity map[string]string, at int) launchStep {
 	switch {
 	case a == "--":
 		return launchStep{opt: "--", wide: 1}
-	case a == "--model" || a == "--effort":
+	case a == "--model" || a == "--effort" || a == "--permission-mode":
 		// #356: the value is the person's own decision, so anything that is
 		// neither empty nor the separator is the value, flag-shaped or not.
 		if hasNext && next != "" && next != "--" {
 			return launchStep{opt: a, value: next, wide: 2}
 		}
 		return launchStep{opt: a, wide: 1}
-	case strings.HasPrefix(a, "--model=") || strings.HasPrefix(a, "--effort=") || strings.HasPrefix(a, "--resume=") ||
-		strings.HasPrefix(a, "--from-pr=") || strings.HasPrefix(a, "--print="):
+	case strings.HasPrefix(a, "--model=") || strings.HasPrefix(a, "--effort=") || strings.HasPrefix(a, "--permission-mode=") ||
+		strings.HasPrefix(a, "--resume=") || strings.HasPrefix(a, "--from-pr=") || strings.HasPrefix(a, "--print="):
 		opt, value, _ := strings.Cut(a, "=")
 		return launchStep{opt: opt, value: value, inside: true, wide: 1}
 	case a == "-r" || a == "--resume":
@@ -63,7 +64,8 @@ func stepLaunch(argv []string, arity map[string]string, at int) launchStep {
 			return launchStep{opt: a, value: next, wide: 2}
 		}
 		return launchStep{opt: a, wide: 1}
-	case a == "--dangerously-skip-permissions" || a == "-c" || a == "--continue" || a == "--from-pr" ||
+	case a == "--dangerously-skip-permissions" || a == "--allow-dangerously-skip-permissions" ||
+		a == "-c" || a == "--continue" || a == "--from-pr" ||
 		a == "-p" || a == "--print" || a == "-h" || a == "--help" || a == "-v" || a == "--version" ||
 		a == "--bg" || a == "--background":
 		return launchStep{opt: a, wide: 1}
@@ -115,7 +117,17 @@ func parseLaunchFlags(routed bool, argv []string, arity map[string]string) (laun
 			}
 		case s.opt == "--dangerously-skip-permissions":
 			// Process launch state Claude Code does not restore from a resumed transcript.
+			f.UserPermission = true
 			f.Relay = append(f.Relay, s.opt)
+		case s.opt == "--allow-dangerously-skip-permissions":
+			f.Relay = append(f.Relay, s.opt)
+		case s.opt == "--permission-mode":
+			f.UserPermission = true
+			if s.inside {
+				f.Relay = append(f.Relay, s.opt+"="+s.value)
+			} else if s.value != "" {
+				f.Relay = append(f.Relay, s.opt, s.value)
+			}
 		case s.opt == "-r" || s.opt == "--resume":
 			f.AskMissingModel, f.Resuming = false, true
 			// The = spelling carries its value inside the token, empty or not:
