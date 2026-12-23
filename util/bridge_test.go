@@ -179,6 +179,7 @@ func TestBridgeThatDiesIsReported(t *testing.T) {
 // replacements come back out of the emitted YAML, so a key or value typo in the
 // emitter fails here instead of at every turn against a real bridge.
 func TestAntigravityRules(t *testing.T) {
+	t.Parallel()
 	rules := parseAntigravityRules(t, antigravityRules())
 	// One emitted rule per table entry: an extra or dropped pair changes what
 	// cliproxyapi applies even when the block below still comes out right.

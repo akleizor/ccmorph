@@ -845,6 +845,7 @@ func TestALinkAtTheLiveLockPathIsNeverALiveLock(t *testing.T) {
 // TestRemoveLiveHelperProcess is the rm of the GH-837 tests below, run as its
 // own process the way `ccmorph rm` is. It does nothing unless one starts it.
 func TestRemoveLiveHelperProcess(t *testing.T) {
+	t.Parallel()
 	profiles := os.Getenv("GH837_REMOVE_LIVE_PROFILES")
 	if profiles == "" {
 		t.Skip("started only by the GH-837 tests that run an rm in its own process")

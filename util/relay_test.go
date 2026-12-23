@@ -8,6 +8,7 @@ import (
 )
 
 func TestReadRelayConsumesOnlyAWellFormedRequest(t *testing.T) {
+	t.Parallel()
 	dir := t.TempDir()
 	run := func(body string) (Relay, error) {
 		p := filepath.Join(dir, "relay")

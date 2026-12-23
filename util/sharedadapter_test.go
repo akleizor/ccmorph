@@ -47,6 +47,7 @@ func acquire(t *testing.T, core, root, model, conf string) *SharedAdapter {
 }
 
 func TestSessionsWithOneKeyShareOneAdapter(t *testing.T) {
+	t.Parallel()
 	core, root := sharedCore(t), t.TempDir()
 	conf := filepath.Join(t.TempDir(), "gw.conf")
 	os.WriteFile(conf, []byte("base_url=x\n"), 0o600)
@@ -71,6 +72,7 @@ func TestSessionsWithOneKeyShareOneAdapter(t *testing.T) {
 }
 
 func TestTheLastReleaseStopsTheAdapterAndNoLauncherExitKillsOneInUse(t *testing.T) {
+	t.Parallel()
 	core, root := sharedCore(t), t.TempDir()
 	conf := filepath.Join(t.TempDir(), "gw.conf")
 	a := acquire(t, core, root, "m", conf)
@@ -98,6 +100,7 @@ func TestTheLastReleaseStopsTheAdapterAndNoLauncherExitKillsOneInUse(t *testing.
 }
 
 func TestAnAdapterWhoseSessionsAllVanishedEndsByItself(t *testing.T) {
+	t.Parallel()
 	root := t.TempDir()
 	base := AdapterBase(root, "gw", "k")
 	os.WriteFile(base+".lock", nil, 0o600)
@@ -127,6 +130,7 @@ func TestAnAdapterWhoseSessionsAllVanishedEndsByItself(t *testing.T) {
 }
 
 func TestAnAdapterWhoseFilesAreGoneEnds(t *testing.T) {
+	t.Parallel()
 	if !SharedAdapterIdle(filepath.Join(t.TempDir(), ".gone"), 1) {
 		t.Fatal("rm took the files: nothing is left to wait for")
 	}
@@ -136,6 +140,7 @@ func TestAnAdapterWhoseFilesAreGoneEnds(t *testing.T) {
 // the session hold's end watches the hold's pid, never the users file, so a
 // path rm removed is not re-created by the release (#1022).
 func TestReleaseAfterRmLeavesNoAdapterFile(t *testing.T) {
+	t.Parallel()
 	core, root := sharedCore(t), t.TempDir()
 	conf := filepath.Join(t.TempDir(), "gw.conf")
 	a := acquire(t, core, root, "m", conf)
@@ -154,6 +159,7 @@ func TestReleaseAfterRmLeavesNoAdapterFile(t *testing.T) {
 // file back into a profile name: AdapterBase's `.<name>.adapter.<key>` shape
 // and nothing else, so a provider route's users file names no profile.
 func TestAdapterProfileFromUsers(t *testing.T) {
+	t.Parallel()
 	for _, tc := range []struct{ path, want string }{
 		{"/r/.gw.adapter.0123456789abcdef.users", "gw"},
 		{"/r/.gw.adapter.k.users", "gw"},
@@ -178,8 +184,10 @@ func TestAdapterProfileFromUsers(t *testing.T) {
 // only the one process whose executable and exact operands are the session's
 // hold is ended (#1022, #408).
 func TestEndSessionHoldSignalsOnlyTheSessionsHold(t *testing.T) {
+	t.Parallel()
 	users := AdapterBase(t.TempDir(), "gw", "0123456789abcdef") + ".users"
 	t.Run("a PID the system reused", func(t *testing.T) {
+		t.Parallel()
 		other := exec.Command("sleep", "60")
 		if err := other.Start(); err != nil {
 			t.Fatal(err)
@@ -194,6 +202,7 @@ func TestEndSessionHoldSignalsOnlyTheSessionsHold(t *testing.T) {
 	core, self := coreCopy(t), os.Args[0]
 	survives := func(name string, start func(t *testing.T) *exec.Cmd) {
 		t.Run(name, func(t *testing.T) {
+			t.Parallel()
 			p := start(t)
 			endSessionHold(p.Process.Pid, users)
 			if waitGone(p.Process.Pid, 1e9) {
@@ -227,6 +236,7 @@ func TestEndSessionHoldSignalsOnlyTheSessionsHold(t *testing.T) {
 		t.Fatal("endSessionHold with no users file must signal nothing")
 	}
 	t.Run("the session's own hold", func(t *testing.T) {
+		t.Parallel()
 		h := holdProc(t, core, users, core, "util", "route-hold", users, routeHoldExitStdin)
 		endSessionHold(h.Process.Pid, users)
 		if !waitGone(h.Process.Pid, 3e9) {
@@ -234,6 +244,7 @@ func TestEndSessionHoldSignalsOnlyTheSessionsHold(t *testing.T) {
 		}
 	})
 	t.Run("the subagent's own hold", func(t *testing.T) {
+		t.Parallel()
 		// A subagent pick's hold is the same session's to end: it keeps an
 		// adapter alive, and the hop's silence about it is not doubt of its pid.
 		h := holdProc(t, core, users, core, "util", "route-hold", users, routeHoldExitStdin, routeHoldSubagent)
@@ -282,6 +293,7 @@ func TestASubagentAcquisitionMarksItsHold(t *testing.T) {
 // an acquisition whose hold does not land is refused rather than going on
 // without #257 — and the adapter it started is stopped and unrecorded (#1022).
 func TestAHoldThatCannotLandRefusesTheAcquisition(t *testing.T) {
+	t.Parallel()
 	root := t.TempDir()
 	real := coreCopy(t)
 	flag := filepath.Join(t.TempDir(), "nohold")

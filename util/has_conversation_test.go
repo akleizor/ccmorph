@@ -11,6 +11,7 @@ import (
 // with the identity Claude Code resumes by, and --resume on such an id ends the
 // session at Claude Code's own "No conversation found" (#288).
 func TestHasConversationNeedsARecordClaudeCodeCanResume(t *testing.T) {
+	t.Parallel()
 	dir := t.TempDir()
 	write := func(name, body string) string {
 		p := filepath.Join(dir, name)
@@ -44,6 +45,7 @@ func TestHasConversationNeedsARecordClaudeCodeCanResume(t *testing.T) {
 // recovered model. The first cut of #410 capped the read at 256 MiB and did
 // exactly that, so this transcript is deliberately larger.
 func TestHasConversationKeepsALargeTranscript(t *testing.T) {
+	t.Parallel()
 	p := filepath.Join(t.TempDir(), "big.jsonl")
 	spoken := `{"type":"user","sessionId":"s1","uuid":"u1","timestamp":"2026-01-01T00:00:00.000Z","message":{"role":"user","content":"hi"}}` + "\n" +
 		`{"type":"assistant","sessionId":"s1","uuid":"u2","timestamp":"2026-01-01T00:00:01.000Z","message":{"role":"assistant","model":"chosen-model","content":"hello"}}` + "\n"
@@ -68,6 +70,7 @@ func TestHasConversationKeepsALargeTranscript(t *testing.T) {
 // and model recovery must read a valid same-owner transcript exactly as they
 // did before, 0664 included (#410).
 func TestHasConversationReadsATranscriptOthersMayWrite(t *testing.T) {
+	t.Parallel()
 	p := filepath.Join(t.TempDir(), "shared.jsonl")
 	row := `{"type":"assistant","sessionId":"s1","uuid":"u1","timestamp":"2026-01-01T00:00:00.000Z","message":{"role":"assistant","model":"chosen-model","content":"hello"}}`
 	if err := os.WriteFile(p, []byte(row+"\n"), 0o600); err != nil {

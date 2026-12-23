@@ -4,6 +4,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
 )
@@ -11,22 +12,29 @@ import (
 // fakeCurl puts a curl on PATH that records its arguments and stdin config, prints
 // the listing body and exits with rc, so ModelServed meets a catalogue without a
 // network. A complaint, when given, is curl's stderr. It returns the directory the
-// request log lands in.
+// request log lands in. The stub executable is shared by the test binary; each
+// call rewrites only the snippet it sources.
 func fakeCurl(t *testing.T, body string, rc int, complaint ...string) string {
 	t.Helper()
 	dir := t.TempDir()
 	os.WriteFile(filepath.Join(dir, "body"), []byte(body), 0o600)
-	script := "#!/bin/sh\n" +
-		"printf 'PROXY=%s\\n' \"$HTTPS_PROXY\" > '" + dir + "/request'\n" +
+	said := ""
+	if len(complaint) > 0 {
+		said = complaint[0] + "\n"
+	}
+	os.WriteFile(filepath.Join(dir, "complaint"), []byte(said), 0o600)
+	os.WriteFile(filepath.Join(dir, "rc"), []byte(strconv.Itoa(rc)), 0o600)
+	script := "printf 'PROXY=%s\\n' \"$HTTPS_PROXY\" > '" + dir + "/request'\n" +
 		"for a do printf 'ARG=%s\\n' \"$a\"; done >> '" + dir + "/request'\n" +
 		"cat >> '" + dir + "/request'\n" +
-		"cat '" + dir + "/body'\n"
-	if len(complaint) > 0 {
-		script += "printf '%s\\n' '" + strings.ReplaceAll(complaint[0], "'", `'\''`) + "' >&2\n"
+		"cat '" + dir + "/body'\n" +
+		"if [ -s '" + dir + "/complaint' ]; then cat '" + dir + "/complaint' >&2; fi\n" +
+		"exit \"$(cat '" + dir + "/rc')\"\n"
+	if err := os.WriteFile(filepath.Join(dir, "script"), []byte(script), 0o600); err != nil {
+		t.Fatal(err)
 	}
-	script += "exit " + string(rune('0'+rc/10)) + string(rune('0'+rc%10)) + "\n"
-	os.WriteFile(filepath.Join(dir, "curl"), []byte(script), 0o755)
-	t.Setenv("PATH", dir+":"+os.Getenv("PATH"))
+	t.Setenv("CCMORPH_TEST_CURL_BODY", filepath.Join(dir, "script"))
+	t.Setenv("PATH", testCurlStubDir(t)+":"+os.Getenv("PATH"))
 	return dir
 }
 
@@ -281,6 +289,7 @@ func TestModelsListingRequestShape(t *testing.T) {
 // and empty when there is neither — never a lone question mark, which named
 // nothing (#279).
 func TestGwModelsSecondColumnCarriesOwnerOrDisplayName(t *testing.T) {
+	t.Parallel()
 	const body = `{"data":[
 	 {"id":"owned-chat","owned_by":"vendor-a"},
 	 {"id":"named-chat","display_name":"Fake Claude 1"},
@@ -394,6 +403,7 @@ func TestListingReplyKeepsTheStatusOfATruncatedTransfer(t *testing.T) {
 // not shaped like a model id, an unreadable or paged listing -- declines
 // so the caller proceeds exactly as before.
 func TestServedRefusalNamesTheClosestAndServedIds(t *testing.T) {
+	t.Parallel()
 	family := `{"data":[{"id":"glm-4.0"},{"id":"glm-4.5"},{"id":"glm-4.5-air"},{"id":"glm-4.6"},{"id":"embed-only","capabilities":{"chat_completion":false}}]}`
 	for _, c := range []struct {
 		name, body, want, mapJSON string

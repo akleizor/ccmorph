@@ -16,6 +16,7 @@ import (
 )
 
 func TestParseAgyModelsReadsTabRows(t *testing.T) {
+	t.Parallel()
 	out := "Listing models...\ngemini-4-carbon-low\tGemini 4 Carbon (Low)\n\nno separator here\nbad id\tSkipped\nclaude-opus-5-5-high\tClaude Opus 5.5 (High)\n"
 	got := ParseAgyModels([]byte(out))
 	if len(got) != 2 {
@@ -30,6 +31,7 @@ func TestParseAgyModelsReadsTabRows(t *testing.T) {
 }
 
 func TestStripAgyEffortSuffixAndProviderModelServedBare(t *testing.T) {
+	t.Parallel()
 	if base, ok := StripAgyEffortSuffix("gemini-4-neon-xhigh"); !ok || base != "gemini-4-neon" {
 		t.Fatalf("StripAgyEffortSuffix(gemini-4-neon-xhigh) = %q, %v", base, ok)
 	}

@@ -17,6 +17,7 @@ import (
 // cannot be read (or serves nothing) so a transient answer can never be
 // reported as a defect.
 func TestUnservedMappingsNamesOnlyMappingsTheListingDoesNotServe(t *testing.T) {
+	t.Parallel()
 	listing := `{"data":[
 		{"id":"claude-opus-5-5-high","object":"model"},
 		{"id":"claude-sonnet-5-5-high","object":"model"},
@@ -96,6 +97,7 @@ func TestUnservedMappingsNamesOnlyMappingsTheListingDoesNotServe(t *testing.T) {
 // before a session starts, and its words are the only place a person learns
 // which alias will fail and where to fix it.
 func TestUnservedMappingNoteNamesTheKeyAndTheRepair(t *testing.T) {
+	t.Parallel()
 	m := UnservedMapping{Key: "ANTHROPIC_DEFAULT_OPUS_MODEL", Model: "claude-opus-4-6-thinking"}
 	got := UnservedMappingNote("gultra", "/home/u/.config/ccmorph/gultra.conf", m)
 	for _, want := range []string{

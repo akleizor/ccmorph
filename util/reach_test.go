@@ -122,6 +122,7 @@ func TestWhyUnreachableNamesEachCauseInPlainWords(t *testing.T) {
 // claim the promised bound plus the one-second WaitDelay, never the
 // scheduler's own 26 seconds; the clamp is the cause of the wanted sentence.
 func TestWhyUnreachableClampsItsClaimToThePromisedBound(t *testing.T) {
+	t.Parallel()
 	const advice = " (if it is an internal endpoint, connect your private network and try again)"
 	for _, c := range []struct {
 		name, endpoint, complaint string
@@ -179,17 +180,23 @@ func TestWhyUnreachableConnectsOnlyWhenCurlDoesNotSay(t *testing.T) {
 
 // reachCurl puts a curl on PATH that logs its arguments and environment and
 // then runs body.
+func reachCurlBody(t *testing.T, dir, body string) string {
+	t.Helper()
+	path := filepath.Join(dir, "body")
+	if err := os.WriteFile(path, []byte(body), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	return path
+}
+
 func reachCurl(t *testing.T, body string) string {
 	t.Helper()
 	dir := t.TempDir()
-	script := "#!/bin/sh\n" +
-		"printf 'PROXY=%s\\n' \"${HTTPS_PROXY-<unset>}\" >> '" + dir + "/request'\n" +
+	prelude := "printf 'PROXY=%s\\n' \"${HTTPS_PROXY-<unset>}\" >> '" + dir + "/request'\n" +
 		"for a do printf 'ARG=%s\\n' \"$a\"; done >> '" + dir + "/request'\n" +
-		"cat >> '" + dir + "/request'\n" + body + "\n"
-	if err := os.WriteFile(filepath.Join(dir, "curl"), []byte(script), 0o755); err != nil {
-		t.Fatal(err)
-	}
-	t.Setenv("PATH", dir+":"+os.Getenv("PATH"))
+		"cat >> '" + dir + "/request'\n"
+	t.Setenv("CCMORPH_TEST_CURL_BODY", reachCurlBody(t, dir, prelude+body+"\n"))
+	t.Setenv("PATH", testCurlStubDir(t)+":"+os.Getenv("PATH"))
 	return dir
 }
 
@@ -198,10 +205,8 @@ func reachCurl(t *testing.T, body string) string {
 func reachCurlScript(t *testing.T, body string) string {
 	t.Helper()
 	dir := t.TempDir()
-	if err := os.WriteFile(filepath.Join(dir, "curl"), []byte("#!/bin/sh\n"+body+"\n"), 0o755); err != nil {
-		t.Fatal(err)
-	}
-	t.Setenv("PATH", dir+":"+os.Getenv("PATH"))
+	t.Setenv("CCMORPH_TEST_CURL_BODY", reachCurlBody(t, dir, body+"\n"))
+	t.Setenv("PATH", testCurlStubDir(t)+":"+os.Getenv("PATH"))
 	return dir
 }
 
@@ -215,7 +220,8 @@ func reachCurlScript(t *testing.T, body string) string {
 // hold the test here.
 func warmCurl(t *testing.T, dir string) {
 	t.Helper()
-	cmd := exec.Command(filepath.Join(dir, "curl"))
+	stub := filepath.Join(testCurlStubDir(t), "curl")
+	cmd := exec.Command(stub)
 	cmd.Env = append(os.Environ(), "HOME="+t.TempDir())
 	cmd.Stdin = strings.NewReader("")
 	cmd.Stdout, cmd.Stderr = io.Discard, io.Discard
@@ -224,7 +230,7 @@ func warmCurl(t *testing.T, dir string) {
 		// failure is the test's.
 		var exit *exec.ExitError
 		if !errors.As(err, &exit) {
-			t.Fatalf("warm %s: %v", filepath.Join(dir, "curl"), err)
+			t.Fatalf("warm %s: %v", stub, err)
 		}
 	}
 	os.Remove(filepath.Join(dir, "request"))
@@ -419,12 +425,12 @@ func TestReachListingDialsAgainWithinItsBoundAfterOneConnectTimeout(t *testing.T
 func TestReachListingSilentThroughBothDialsSpeaksForTheWholeProbe(t *testing.T) {
 	t.Setenv("CCMORPH_REACH_PROGRESS", "")
 	t.Setenv("CCMORPH_REACH_BOUND", "")
-	dir := reachCurlScript(t, `sleep "${REACH_NAP:-2}"
-printf '%s\n' 'curl: (28) Failed to connect to 127.0.0.1 port 9 after 2003 ms: Timeout was reached' >&2
+	dir := reachCurlScript(t, `sleep "${REACH_NAP:-1}"
+printf '%s\n' 'curl: (28) Failed to connect to 127.0.0.1 port 9 after 1003 ms: Timeout was reached' >&2
 exit 28`)
 	t.Setenv("REACH_NAP", "0")
 	warmCurl(t, dir)
-	t.Setenv("REACH_NAP", "2")
+	t.Setenv("REACH_NAP", "1")
 	saved := reachStart
 	t.Cleanup(func() { reachStart = saved })
 	dials := 0
@@ -439,10 +445,10 @@ exit 28`)
 	if !r.Waited {
 		t.Fatalf("got %+v, want a waited verdict: nothing answered either dial", r)
 	}
-	if !regexp.MustCompile(` after [3-6] seconds`).MatchString(r.Why) {
+	if !regexp.MustCompile(` after [2-3] seconds`).MatchString(r.Why) {
 		t.Fatalf("sentence %q does not count the whole probe's wait", r.Why)
 	}
-	if strings.Contains(r.Why, "after 2 seconds") {
+	if strings.Contains(r.Why, "after 1 second") {
 		t.Fatalf("sentence %q is one dial's count, the gateway-down sentence this issue removes", r.Why)
 	}
 }
@@ -453,6 +459,7 @@ exit 28`)
 // dials again whenever any time is left; a shortened bound — the test knob —
 // keeps today's no-retry under a second.
 func TestReachRetryWindow(t *testing.T) {
+	t.Parallel()
 	for _, c := range []struct {
 		name        string
 		left, bound time.Duration
@@ -511,7 +518,7 @@ func reachDialFlags(t *testing.T, args []string) (connect, total float64) {
 func TestReachListingStartsNoDialPastTheProbesDeadline(t *testing.T) {
 	holdReachTimers(t)
 	t.Setenv("CCMORPH_REACH_PROGRESS", "")
-	t.Setenv("CCMORPH_REACH_BOUND", "")
+	t.Setenv("CCMORPH_REACH_BOUND", "1")
 	dir := reachCurlScript(t, `printf '%s\n' 'curl: (28) Failed to connect to 127.0.0.1 port 9 after 2003 ms: Timeout was reached' >&2; exit 28`)
 	warmCurl(t, dir)
 	saved := reachStart
@@ -524,7 +531,7 @@ func TestReachListingStartsNoDialPastTheProbesDeadline(t *testing.T) {
 		c, m := reachDialFlags(t, cmd.Args)
 		seen = append(seen, bounds{c, m})
 		if dials == 1 {
-			time.Sleep(4900 * time.Millisecond) // the scheduler held the start past the 4.75 s stop
+			time.Sleep(1100 * time.Millisecond) // the scheduler held the start past the 0.95 s stop
 		}
 		return saved(cmd)
 	}
@@ -646,21 +653,21 @@ func TestReachListingCountsCapturedHeadersAsAnAnswerWhicheverTimeoutEndsCurl(t *
 // The arm still has to use the original deadline, and a stub left alive after
 // the stop still exceeds the grace.
 func TestReachListingDoesNotBlameAGatewayForAStarvedStart(t *testing.T) {
-	for _, held := range []time.Duration{700 * time.Millisecond, 1200 * time.Millisecond} {
+	for _, held := range []time.Duration{350 * time.Millisecond, 600 * time.Millisecond} {
 		for _, c := range []struct {
 			name    string
 			preempt time.Duration
 			inject  time.Duration
 		}{
 			{"a start the scheduler held", 0, 0},
-			{"a pre-call preemption", 50 * time.Millisecond, 0},
-			{"a stop whose fire arrived late", 0, 1200 * time.Millisecond},
+			{"a pre-call preemption", 25 * time.Millisecond, 0},
+			{"a stop whose fire arrived late", 0, 600 * time.Millisecond},
 		} {
 			t.Run(held.String()+"/"+c.name, func(t *testing.T) {
 				reachCurl(t, "exec sleep 30")
 				t.Setenv("CCMORPH_REACH_PROGRESS", "0.02")
-				t.Setenv("CCMORPH_REACH_BOUND", "1")
-				stopAt := time.Second - time.Second/20 // the stop: the 1 s bound less its twentieth, from the probe's own start
+				t.Setenv("CCMORPH_REACH_BOUND", "0.5")
+				stopAt := 500*time.Millisecond - 500*time.Millisecond/20 // the stop: the 0.5 s bound less its twentieth, from the probe's own start
 				savedStart, savedStop := reachStart, reachStop
 				t.Cleanup(func() { reachStart, reachStop = savedStart, savedStop })
 				start := time.Now()
@@ -731,11 +738,11 @@ func TestReachListingDoesNotBlameAGatewayForAStarvedStart(t *testing.T) {
 func TestReachListingKeepsTheCallsDeadlineForASilentGatewayBehindASlowStart(t *testing.T) {
 	reachCurl(t, "exec sleep 30")
 	t.Setenv("CCMORPH_REACH_PROGRESS", "0.1")
-	t.Setenv("CCMORPH_REACH_BOUND", "2.5")
-	stopAt := 2500*time.Millisecond - 2500*time.Millisecond/20 // the stop: the 2.5 s bound less its twentieth, from the probe's own start
+	t.Setenv("CCMORPH_REACH_BOUND", "1")
+	stopAt := 1000*time.Millisecond - 1000*time.Millisecond/20 // the stop: the 1 s bound less its twentieth, from the probe's own start
 	saved := reachStart
 	t.Cleanup(func() { reachStart = saved })
-	const held = 2 * time.Second
+	const held = 800 * time.Millisecond
 	start := time.Now()
 	var enteredAt, startedAt time.Duration // the seam's entry and the held start's completion
 	reachStart = func(cmd *exec.Cmd) error {
@@ -940,6 +947,7 @@ func TestReachListingTakesTheProfilesProxyRoute(t *testing.T) {
 // blames a network. 80 (a TLS shutdown that failed) comes after an answer and
 // is left to the caller.
 func TestWhyUnreachableNamesEveryTLSFailureAsSecure(t *testing.T) {
+	t.Parallel()
 	for _, exit := range []int{35, 51, 53, 54, 58, 59, 60, 66, 77, 82, 83, 90, 91, 98} {
 		t.Run(fmt.Sprint(exit), func(t *testing.T) {
 			got := WhyUnreachable("https://gw.example", exit, fmt.Sprintf("curl: (%d) SSL: no alternative certificate subject name matches target hostname", exit), 0)
@@ -1141,11 +1149,11 @@ func TestReachListingReturnsWithinDoctorsBoundWhenCurlIgnoresItsOwn(t *testing.T
 func TestReachListingReturnsBeforeAShortenedBound(t *testing.T) {
 	reachCurl(t, "exec sleep 30")
 	t.Setenv("CCMORPH_REACH_PROGRESS", "0.2")
-	t.Setenv("CCMORPH_REACH_BOUND", "2.5")
+	t.Setenv("CCMORPH_REACH_BOUND", "1")
 	start := time.Now()
 	r := ReachListing("http://10.255.255.1:8080", "k", "", nil, nil)
-	if took, limit := time.Since(start), 2500*time.Millisecond+reachWaitDelay; took > limit || !r.Waited {
-		t.Fatalf("returned after %v with %+v, want a waited verdict within the 2.5 s bound plus the %v wait delay", took, r, reachWaitDelay)
+	if took, limit := time.Since(start), time.Second+reachWaitDelay; took > limit || !r.Waited {
+		t.Fatalf("returned after %v with %+v, want a waited verdict within the 1 s bound plus the %v wait delay", took, r, reachWaitDelay)
 	}
 }
 
@@ -1176,6 +1184,7 @@ func TestReachListingWithRealCurlCountsAnyResponseAsAnAnswer(t *testing.T) {
 		{"a connection that never answers", "", false, false},
 	} {
 		t.Run(c.name, func(t *testing.T) {
+			t.Parallel()
 			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				if c.headers {
 					w.Header().Set("Content-Length", "11")

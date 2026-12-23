@@ -9,6 +9,7 @@ import (
 // A profile's own settings are edited in its layer once it is composed (layer
 // or base present, a dangling link included), else in the generated file.
 func TestProfileLayerFollowsTheComposedState(t *testing.T) {
+	t.Parallel()
 	for _, c := range []struct {
 		name, present, want string
 		link                bool

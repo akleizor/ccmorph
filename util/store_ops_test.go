@@ -94,7 +94,8 @@ func eq(t *testing.T, name string, got, want any) {
 
 func toJSON(v any) string { b, _ := json.Marshal(v); return string(b) }
 
-func TestStoreSetWritesTheConfAndLeavesNativeAlone(t *testing.T) { // test_set_model_..., test_set_effort_...
+func TestStoreSetWritesTheConfAndLeavesNativeAlone(t *testing.T) {
+	t.Parallel() // test_set_model_..., test_set_effort_...
 	s := newStoreEnv(t)
 	native := s.read(s.settings)
 	s.ok("set", "", StoreChange{Model: "new"})
@@ -119,6 +120,7 @@ func TestStoreSetWritesTheConfAndLeavesNativeAlone(t *testing.T) { // test_set_m
 // files: the refusal is one sentence naming the levels, never a failed save or
 // read (#264).
 func TestStoreOffListEffortIsRefusedAsOneSentence(t *testing.T) {
+	t.Parallel()
 	s := newStoreEnv(t)
 	before := s.state()
 	_, errw, rc := s.run("set", "", StoreChange{Effort: "turbo"})
@@ -130,7 +132,8 @@ func TestStoreOffListEffortIsRefusedAsOneSentence(t *testing.T) {
 	}
 }
 
-func TestStoreReadsDoNotWrite(t *testing.T) { // test_first_get_imports_native_value_..., test_model_settings_projection_does_not_write
+func TestStoreReadsDoNotWrite(t *testing.T) {
+	t.Parallel() // test_first_get_imports_native_value_..., test_model_settings_projection_does_not_write
 	s := newStoreEnv(t)
 	before := s.state()
 	if got := s.ok("get", "model", StoreChange{}); got != "old\n" {
@@ -144,7 +147,8 @@ func TestStoreReadsDoNotWrite(t *testing.T) { // test_first_get_imports_native_v
 	}
 }
 
-func TestStoreFirstSeedImportsEffectiveNativeValues(t *testing.T) { // test_first_seed_imports_effective_native_values_and_leaves_settings_alone
+func TestStoreFirstSeedImportsEffectiveNativeValues(t *testing.T) {
+	t.Parallel() // test_first_seed_imports_effective_native_values_and_leaves_settings_alone
 	s := newStoreEnv(t)
 	s.write(s.settings, `{"model":"native-model","effortLevel":"high","modelSettings":{"custom-model":{"effortLevel":"low"}},`+
 		`"env":{"ANTHROPIC_DEFAULT_OPUS_MODEL":"native-opus","UNRELATED":"keep"},"other":true}`)
@@ -164,7 +168,8 @@ func TestStoreFirstSeedImportsEffectiveNativeValues(t *testing.T) { // test_firs
 	}
 }
 
-func TestStoreSeedIsIdempotent(t *testing.T) { // test_seed_is_idempotent
+func TestStoreSeedIsIdempotent(t *testing.T) {
+	t.Parallel() // test_seed_is_idempotent
 	s := newStoreEnv(t)
 	if got := s.ok("seed-model-defaults", "", StoreChange{}); got != "" {
 		t.Fatal(got)
@@ -175,7 +180,8 @@ func TestStoreSeedIsIdempotent(t *testing.T) { // test_seed_is_idempotent
 	}
 }
 
-func TestStoreExplicitConfValuesWinOnFirstSeed(t *testing.T) { // test_explicit_conf_values_win_over_native_on_first_seed
+func TestStoreExplicitConfValuesWinOnFirstSeed(t *testing.T) {
+	t.Parallel() // test_explicit_conf_values_win_over_native_on_first_seed
 	s := newStoreEnv(t)
 	s.write(s.conf, storeConf+"model=conf-model\neffort=low\nenv.ANTHROPIC_DEFAULT_OPUS_MODEL=conf-opus\n")
 	s.write(s.settings, `{"model":"native-model","effortLevel":"high","env":{"ANTHROPIC_DEFAULT_OPUS_MODEL":"native-opus"}}`)
@@ -192,7 +198,8 @@ func TestStoreExplicitConfValuesWinOnFirstSeed(t *testing.T) { // test_explicit_
 	}
 }
 
-func TestStoreMigrateNativeIsAnAliasForSeed(t *testing.T) { // test_migrate_native_is_an_alias_for_seed_model_defaults
+func TestStoreMigrateNativeIsAnAliasForSeed(t *testing.T) {
+	t.Parallel() // test_migrate_native_is_an_alias_for_seed_model_defaults
 	s := newStoreEnv(t)
 	s.write(s.settings, `{"model":"nm","effortLevel":"high"}`)
 	native := s.read(s.settings)
@@ -205,7 +212,8 @@ func TestStoreMigrateNativeIsAnAliasForSeed(t *testing.T) { // test_migrate_nati
 	}
 }
 
-func TestStoreUnsupportedOperationIsRefusedWithoutWriting(t *testing.T) { // test_unsupported_operation_is_refused_without_writing
+func TestStoreUnsupportedOperationIsRefusedWithoutWriting(t *testing.T) {
+	t.Parallel() // test_unsupported_operation_is_refused_without_writing
 	s := newStoreEnv(t)
 	before := s.state()
 	_, errw, rc := s.run("promote-native", "", StoreChange{})
@@ -215,6 +223,7 @@ func TestStoreUnsupportedOperationIsRefusedWithoutWriting(t *testing.T) { // tes
 }
 
 func TestStoreNativeIsNoLongerAnInputAfterTheSeed(t *testing.T) {
+	t.Parallel()
 	// test_inline_native_model_and_effort_are_ignored_after_seed
 	s := newStoreEnv(t)
 	s.write(s.settings, `{"model":"native-model","effortLevel":"high","modelSettings":{"custom-model":{"effortLevel":"low"}}}`)
@@ -231,7 +240,8 @@ func TestStoreNativeIsNoLongerAnInputAfterTheSeed(t *testing.T) {
 		[]any{"native-model", "high", map[string]any{"custom-model": map[string]any{"effortLevel": "low"}}})
 }
 
-func TestStoreAbsentDefaultsDoNotReviveNativeValues(t *testing.T) { // test_absent_defaults_do_not_revive_native_values
+func TestStoreAbsentDefaultsDoNotReviveNativeValues(t *testing.T) {
+	t.Parallel() // test_absent_defaults_do_not_revive_native_values
 	s := newStoreEnv(t)
 	s.write(s.conf, storeConf+"model_defaults=1\n")
 	s.write(s.settings, `{"model":"native-model","effortLevel":"high","modelSettings":{"m":{"effortLevel":"low"}},`+
@@ -247,7 +257,8 @@ func TestStoreAbsentDefaultsDoNotReviveNativeValues(t *testing.T) { // test_abse
 	}
 }
 
-func TestStoreRoleMappingIsReadFromTheConf(t *testing.T) { // test_role_mapping_is_read_from_the_conf
+func TestStoreRoleMappingIsReadFromTheConf(t *testing.T) {
+	t.Parallel() // test_role_mapping_is_read_from_the_conf
 	s := newStoreEnv(t)
 	s.write(s.conf, storeConf+"env.ANTHROPIC_DEFAULT_OPUS_MODEL=profile-opus\nmodel_defaults=1\n")
 	s.write(s.settings, `{"env":{"ANTHROPIC_DEFAULT_OPUS_MODEL":"stale-opus"}}`)
@@ -257,6 +268,7 @@ func TestStoreRoleMappingIsReadFromTheConf(t *testing.T) { // test_role_mapping_
 }
 
 func TestStorePrepareLaunch(t *testing.T) {
+	t.Parallel()
 	t.Run("removes only the owned native keys", func(t *testing.T) { // test_prepare_launch_removes_only_owned_native_keys
 		s := newStoreEnv(t)
 		s.write(s.conf, storeConf+"model_defaults=1\nmodel=configured\neffort=medium\n")
@@ -301,7 +313,8 @@ func TestStorePrepareLaunch(t *testing.T) {
 	})
 }
 
-func TestStoreSharedNativeSettingsSeedUnderTheProfile(t *testing.T) { // test_shared_native_settings_seed_under_the_profile
+func TestStoreSharedNativeSettingsSeedUnderTheProfile(t *testing.T) {
+	t.Parallel() // test_shared_native_settings_seed_under_the_profile
 	s := newStoreEnv(t)
 	s.write(s.shared, `{"effortLevel":"high"}`)
 	if got := s.ok("get", "effort", StoreChange{}); got != "high\n" {
@@ -319,6 +332,7 @@ func TestStoreSharedNativeSettingsSeedUnderTheProfile(t *testing.T) { // test_sh
 }
 
 func TestStoreRefusesWithoutWriting(t *testing.T) {
+	t.Parallel()
 	for _, tc := range []struct {
 		name, message string
 		prepare       func(s *storeEnv)
@@ -351,7 +365,8 @@ func TestStoreRefusesWithoutWriting(t *testing.T) {
 	}
 }
 
-func TestStoreSymlinkedSettingsRefuseTheSave(t *testing.T) { // test_symlinked_settings_refuse_the_save (store half)
+func TestStoreSymlinkedSettingsRefuseTheSave(t *testing.T) {
+	t.Parallel() // test_symlinked_settings_refuse_the_save (store half)
 	s := newStoreEnv(t)
 	real := filepath.Join(filepath.Dir(s.conf), "real-settings.json")
 	s.write(real, `{"model":"native"}`)
@@ -372,7 +387,8 @@ func TestStoreSymlinkedSettingsRefuseTheSave(t *testing.T) { // test_symlinked_s
 	}
 }
 
-func TestStoreExternalChangeAfterSnapshotIsPreserved(t *testing.T) { // test_external_change_after_snapshot_is_preserved
+func TestStoreExternalChangeAfterSnapshotIsPreserved(t *testing.T) {
+	t.Parallel() // test_external_change_after_snapshot_is_preserved
 	s := newStoreEnv(t)
 	snapshot := strings.TrimSpace(s.ok("snapshot", "", StoreChange{}))
 	f, _ := os.OpenFile(s.conf, os.O_APPEND|os.O_WRONLY, 0)
@@ -389,6 +405,7 @@ func TestStoreExternalChangeAfterSnapshotIsPreserved(t *testing.T) { // test_ext
 // The store and ctxwindow must refuse the same model ids: one the store saves
 // and the context reader silently drops is a value lost without a word.
 func TestStoreAndCtxwindowAgreeOnModelIds(t *testing.T) {
+	t.Parallel()
 	for r := rune(0); r <= 0x3000; r++ {
 		if r == '=' {
 			continue
@@ -412,6 +429,7 @@ func TestStoreAndCtxwindowAgreeOnModelIds(t *testing.T) {
 // GH-839: a saved effort the store refuses is named by value and by every
 // level it accepts, and a save that replaces it is the repair.
 func TestStoreNamesAnInvalidSavedEffortAndSetEffortReplacesIt(t *testing.T) {
+	t.Parallel()
 	s := newStoreEnv(t)
 	s.write(s.conf, storeConf+"\neffort=ultra\n")
 	before := s.state()
@@ -475,6 +493,7 @@ func TestStoreConcurrentPrepareLaunchSucceeds(t *testing.T) {
 // The same rule over a value seeded from the native settings layer: the store
 // names it on a read and a save that replaces it goes through.
 func TestStoreNamesAnInvalidNativeEffortAndSetEffortReplacesIt(t *testing.T) {
+	t.Parallel()
 	s := newStoreEnv(t)
 	s.write(s.settings, `{"env":{"CLAUDE_CODE_EFFORT_LEVEL":"ultra"}}`)
 	if _, errw, rc := s.run("get", "effort", StoreChange{}); rc == 0 || !strings.Contains(errw, "invalid effort 'ultra'") {
@@ -492,6 +511,7 @@ func TestStoreNamesAnInvalidNativeEffortAndSetEffortReplacesIt(t *testing.T) {
 // every screen can name where it came from; the mark outlives the shared file,
 // and a read never touches either file.
 func TestStoreSeedRecordsAModelImportedFromClaudeSettingsIssue862(t *testing.T) {
+	t.Parallel()
 	for _, shared := range []string{`{"model":"opus"}`, `{"env":{"ANTHROPIC_MODEL":"opus"}}`} {
 		t.Run(shared, func(t *testing.T) {
 			s := newStoreEnv(t)
@@ -528,6 +548,7 @@ func TestStoreSeedRecordsAModelImportedFromClaudeSettingsIssue862(t *testing.T) 
 // GH-862: saving a model through the store is the person's own choice, so the
 // imported marker goes; an effort-only save keeps it.
 func TestStoreSavingAModelClearsTheImportedSourceIssue862(t *testing.T) {
+	t.Parallel()
 	s := newStoreEnv(t)
 	s.write(s.settings, `{}`)
 	s.write(s.shared, `{"model":"opus"}`)
@@ -551,6 +572,7 @@ func TestStoreSavingAModelClearsTheImportedSourceIssue862(t *testing.T) {
 
 // GH-862: a model the profile owns — its layer or its conf — records no source.
 func TestStoreAProfileOwnedModelRecordsNoSourceIssue862(t *testing.T) {
+	t.Parallel()
 	t.Run("default layer", func(t *testing.T) {
 		s := newStoreEnv(t)
 		s.write(s.shared, `{"model":"opus"}`)

@@ -7,6 +7,7 @@ import (
 )
 
 func TestLaunchFlags(t *testing.T) {
+	t.Parallel()
 	arity := map[string]string{"--system-prompt": "value", "-d": "optional", "--debug": "optional"}
 	for _, c := range []struct {
 		routed bool
@@ -55,6 +56,7 @@ func TestLaunchFlags(t *testing.T) {
 }
 
 func TestLaunchArgvClaimsOnlyRunsOwnFlags(t *testing.T) {
+	t.Parallel()
 	for _, c := range []struct {
 		args        []string
 		profile     string
@@ -85,6 +87,7 @@ func TestLaunchArgvClaimsOnlyRunsOwnFlags(t *testing.T) {
 // A value an option owns is its value whatever it looks like (#334); arity comes
 // from the installed binary's --help, so invented options are proof of discovery.
 func TestOptionStep(t *testing.T) {
+	t.Parallel()
 	arity := map[string]string{"--invented-value": "value", "--invented-flag": "flag", "-z": "optional", "--invented-optional": "optional"}
 	for _, c := range []struct {
 		opt, next string
@@ -110,6 +113,7 @@ func TestOptionStep(t *testing.T) {
 // reads argv with parseLaunchFlags' own walk: an option's flag-shaped value is
 // its value, never a version request (#334).
 func TestOpensNoSession(t *testing.T) {
+	t.Parallel()
 	arity := map[string]string{"--system-prompt": "value", "-z": "optional"}
 	for _, c := range []struct {
 		argv []string

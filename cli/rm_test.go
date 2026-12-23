@@ -323,6 +323,7 @@ func TestRmRefusesACaseTwinOfTheLegacyLength(t *testing.T) {
 // the file it points at. A link to another file, or a real file already there,
 // is not the same file: the history stays and the profile is kept.
 func TestKeepHistoryGivesWayOnlyToALinkToTheSameFile(t *testing.T) {
+	t.Parallel()
 	for _, c := range []struct {
 		name string
 		at   string // what sits at the destination: a link to the same file, to another, to nothing, or a real file

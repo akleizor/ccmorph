@@ -380,6 +380,7 @@ func TestDoctorEffortRowMigratesLegacyCacheIssue556(t *testing.T) {
 // answer for says so. The three states are pinned here so the branch cannot
 // regress to a single blanket row.
 func TestDoctorCredentialStorageRow(t *testing.T) {
+	t.Parallel()
 	dir := t.TempDir()
 	write := func(name, text string) string {
 		t.Helper()

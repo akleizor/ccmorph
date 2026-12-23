@@ -15,6 +15,7 @@ import (
 // open by pathname across the merge (claude appends that way, through the very
 // links setup made) must not lose its line to it.
 func TestMergeHistoryKeepsAConcurrentAppend(t *testing.T) {
+	t.Parallel()
 	root := t.TempDir()
 	shared := filepath.Join(root, "shared/history.jsonl")
 	mustWrite(t, shared, hrec(100, "a"))
@@ -44,6 +45,7 @@ func TestMergeHistoryKeepsAConcurrentAppend(t *testing.T) {
 // when several sessions launch at once — must both land in the shared file;
 // each rewriting what it read would drop the other's whole history.
 func TestMergeHistorySerializesTwoConcurrentMerges(t *testing.T) {
+	t.Parallel()
 	root := t.TempDir()
 	shared := filepath.Join(root, "shared/history.jsonl")
 	mustWrite(t, shared, hrec(100, "base"))
@@ -79,6 +81,7 @@ func TestMergeHistorySerializesTwoConcurrentMerges(t *testing.T) {
 
 // #177: a file with no final newline must not glue two records on one line.
 func TestMergeHistoryKeepsRecordsApartWithoutAFinalNewline(t *testing.T) {
+	t.Parallel()
 	root := t.TempDir()
 	shared, own := filepath.Join(root, "s.jsonl"), filepath.Join(root, "o.jsonl")
 	mustWrite(t, shared, strings.TrimSuffix(hrec(100, "a"), "\n"))

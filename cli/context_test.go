@@ -14,6 +14,7 @@ import (
 // suite's (fake curl, tests/ccmorph_test.zsh); these are the cases decided
 // without a fetch.
 func TestTheUnlistedModelWarningAsksTheRouteThatCannotBeAskedOffline(t *testing.T) {
+	t.Parallel()
 	dir := t.TempDir()
 	write := func(name, body string) {
 		if err := os.WriteFile(filepath.Join(dir, name+".conf"), []byte(body), 0o600); err != nil {
@@ -51,6 +52,7 @@ func TestTheUnlistedModelWarningAsksTheRouteThatCannotBeAskedOffline(t *testing.
 // refuses them too; a provider's listing is read by its probe, not by models.
 // Each sentence names the verb its profile accepts.
 func TestTheNotServedAdviceNamesAVerbTheProfileAccepts(t *testing.T) {
+	t.Parallel()
 	cases := []struct{ typ, want, refused string }{
 		{"apikey", "ccmorph models gw", ""},
 		{"provider", "ccmorph models probe gw", "ccmorph models gw"},
@@ -127,6 +129,7 @@ func TestBothContextFormsSpellOneCoreCallIssue561(t *testing.T) {
 // exactly the single line's words: wrapping re-breaks lines, it never splits or
 // drops a word (#364's rule).
 func TestTheUnlistedModelWarningNeverCutsAWordAtEightyColumns(t *testing.T) {
+	t.Parallel()
 	msg := unlistedWarningText("alpha-sonnet-1", "work", "apikey")
 	single := strings.Join(warnLines(msg, 32767), "\n") // a piped stderr keeps one line
 	if single != "ccmorph: warning: "+msg {
@@ -157,6 +160,7 @@ func TestTheUnlistedModelWarningNeverCutsAWordAtEightyColumns(t *testing.T) {
 // `ccmorph quota` gives that same conf the skip line. The warning now names
 // the refused conf (INTENT 8): the set path tells the truth the drop hid.
 func TestTheUnlistedModelWarningNamesAProfileWhoseConfItCannotRead(t *testing.T) {
+	t.Parallel()
 	dir := t.TempDir()
 	body := "type=provider\nprovider=codex\nbogus_key=x\n" // the save takes it; the validator refuses it
 	if err := os.WriteFile(filepath.Join(dir, "b.conf"), []byte(body), 0o600); err != nil {

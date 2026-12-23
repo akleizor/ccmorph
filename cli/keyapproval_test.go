@@ -38,6 +38,7 @@ func gh299RefusedBody() string {
 // #299: a refusal with no saved approval is the standing refusal — the launch
 // stops and the file is not touched behind the person's back.
 func TestKeyApprovalWithoutASavedApprovalStillRefuses(t *testing.T) {
+	t.Parallel()
 	l, path := keyApprovalLauncher(t, gh299RefusedBody())
 	before, _ := os.ReadFile(path)
 	if l.keyApproval("gw", gh299Key) {
@@ -52,6 +53,7 @@ func TestKeyApprovalWithoutASavedApprovalStillRefuses(t *testing.T) {
 // #299: the answer `ccmorph login` saved while a session was open is recorded
 // here, over the refusal, before Claude Code starts.
 func TestKeyApprovalRecordsASavedApprovalOverARefusal(t *testing.T) {
+	t.Parallel()
 	l, path := keyApprovalLauncher(t, gh299RefusedBody())
 	if err := util.SaveApproval(l.profileDirs, "gw", gh299Key); err != nil {
 		t.Fatal(err)
@@ -79,6 +81,7 @@ func TestKeyApprovalRecordsASavedApprovalOverARefusal(t *testing.T) {
 // #299: once Claude Code holds the answer itself, a marker left behind is
 // dropped — nothing waits that has already landed.
 func TestKeyApprovalDropsASavedApprovalOnceAnswered(t *testing.T) {
+	t.Parallel()
 	body := `{"customApiKeyResponses":{"approved":["` + gh299Key[len(gh299Key)-20:] + `"],"rejected":[]}}`
 	l, _ := keyApprovalLauncher(t, body)
 	if err := util.SaveApproval(l.profileDirs, "gw", gh299Key); err != nil {

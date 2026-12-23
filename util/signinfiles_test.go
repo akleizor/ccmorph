@@ -11,6 +11,7 @@ import (
 // non-JSON records at either level, and stops at one level. The auth dir is
 // user-settable, so a metacharacter in its path stays literal (#852).
 func TestSignInFilesIsTheOneDiscovery(t *testing.T) {
+	t.Parallel()
 	dir := filepath.Join(t.TempDir(), "auth[6")
 	for name, body := range map[string]string{
 		"a.json":         `{"type":"antigravity"}`,

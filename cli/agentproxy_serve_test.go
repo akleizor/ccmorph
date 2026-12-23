@@ -16,6 +16,7 @@ import (
 )
 
 func TestAgentProxyServesProvidersAndAccounts(t *testing.T) {
+	t.Parallel()
 	for typ, want := range map[string]bool{"token": true, "apikey": true, "proxy": true, "provider": true, "sub": true, "bogus": false, "": false} {
 		if got := agentProxyServes(typ); got != want {
 			t.Errorf("agentProxyServes(%q) = %v, want %v", typ, got, want)
@@ -106,6 +107,7 @@ func TestAProviderPickWithoutASignInIsRefusedInTheLaunchsWords(t *testing.T) {
 }
 
 func TestASubPickReadsTheAccountsTokenAndAnExpiredOneIsRenewedByClaudeCode(t *testing.T) {
+	t.Parallel()
 	expired := errors.New("sign-in expired; start a session on it to refresh")
 	tok, renewed := "", 0
 	read := func(string) (string, string, error) {

@@ -230,6 +230,7 @@ func TestRewriteWhileOpenKeepsAWriteMadeBetweenItsReadAndItsRename(t *testing.T)
 }
 
 func TestProjectPickerInALaunchKeepsTheLaunchsSharedLock(t *testing.T) {
+	t.Parallel()
 	in, profiles, _, _ := pickerLockFixture(t)
 	if f, err := HoldLive(profiles, "gw", nil); f == nil {
 		t.Fatal(err)

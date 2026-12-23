@@ -16,6 +16,7 @@ import (
 // apply — assistant type and role, non-sidechain, never "<synthetic>" — and
 // answers from the transcript tail so a hook never reads a whole conversation.
 func TestTranscriptModelCarriesTheOwnerRules(t *testing.T) {
+	t.Parallel()
 	dir := t.TempDir()
 	write := func(name, body string) string {
 		p := filepath.Join(dir, name)

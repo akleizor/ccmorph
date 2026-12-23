@@ -17,6 +17,7 @@ import (
 
 // fit cuts on whole characters (valid UTF-8) and marks the cut with an ellipsis.
 func TestFitCutsWholeCharacters(t *testing.T) {
+	t.Parallel()
 	if got := fit("Sign-in method — demo", 18); got != "Sign-in method — …" {
 		t.Fatalf("fit = %q", got)
 	}
@@ -29,6 +30,7 @@ func TestFitCutsWholeCharacters(t *testing.T) {
 // ends in half a word (#369); the space before the ellipsis stays, and a single
 // long word still hard-cuts, because a narrower lie would be worse.
 func TestFitEndsOnAWholeWord(t *testing.T) {
+	t.Parallel()
 	if got := fit("install cliproxyapi", 12); got != "install …" {
 		t.Fatalf("fit = %q", got)
 	}
@@ -50,6 +52,7 @@ func TestFitEndsOnAWholeWord(t *testing.T) {
 // moreLine names the rows a native menu's window cuts, and keeps its line even
 // when that side cuts nothing, so the menu keeps one shape while it scrolls.
 func TestMoreLineNamesTheCutAndKeepsItsShape(t *testing.T) {
+	t.Parallel()
 	plain := uiTheme{}
 	if got := plain.moreLine("↓", 9); got != "\033[2K"+"  "+"↓ 9 more" {
 		t.Fatalf("moreLine = %q", got)
@@ -62,6 +65,7 @@ func TestMoreLineNamesTheCutAndKeepsItsShape(t *testing.T) {
 // fzfAtLeast gates the scrollbar, the Home/End jump and the adaptive window on
 // the fzf release that added them, and keeps an unreadable version conservative.
 func TestFzfAtLeast(t *testing.T) {
+	t.Parallel()
 	for _, tc := range []struct {
 		version    string
 		at36, at71 bool
@@ -99,6 +103,7 @@ func flagValue(args []string, flag string) string {
 // not. Every version cycles; a newer one gets the scrollbar and the Home/End
 // jump (#278).
 func TestFzfArgsNeverHideRowsSilently(t *testing.T) {
+	t.Parallel()
 	cut := "More rows than fit here:"
 	old := fzfArgs("0.35.1 (homebrew)\n", 19, 45, "Provider", nil)
 	if flagValue(old, "--height") != "24" || !strings.HasPrefix(flagValue(old, "--header"), "↑/↓ Move") {
@@ -148,6 +153,7 @@ func TestFzfArgsNeverHideRowsSilently(t *testing.T) {
 // ellipsizes half of what was picked names less than the picker above it did,
 // and one that drops the question names nothing it answered (#361).
 func TestReceiptNeverCutsTheChoiceIssue361(t *testing.T) {
+	t.Parallel()
 	plain := uiTheme{}
 	long := "https://a-very-long-endpoint.example.com:8443/v1/messages"
 	got := plain.receiptLine("Provider — eps", long, 40)
@@ -231,6 +237,7 @@ func TestSearchReceiptNamesTheLabelNotTheDescriptionIssue361(t *testing.T) {
 // the window is cut, keeping what tells it from the others; every name
 // reaches fzf whole, and fzf never scrolls a row sideways.
 func TestSearchRowsKeepNamesBesideOneLongIDIssue385(t *testing.T) {
+	t.Parallel()
 	plain := uiTheme{}
 	// The gateway of #385: many models whose ids are ~30 cells, one 92.
 	long := "anthropic/model-040-instruct-preview-" + strings.Repeat("x", 55)
@@ -289,6 +296,7 @@ func TestSearchRowsKeepNamesBesideOneLongIDIssue385(t *testing.T) {
 // the same. Each pair below must read differently at 80 and 110 columns, an
 // id that fits must stay whole, and a cut one must show "…".
 func TestCutIDKeepsWhatTellsIDsApartIssue385(t *testing.T) {
+	t.Parallel()
 	head := "gateway/team/" + strings.Repeat("shared-prefix-", 4)
 	mid := "vendor/" + strings.Repeat("x", 30)
 	k, z := strings.Repeat("k", 40), strings.Repeat("z", 40)
@@ -364,6 +372,7 @@ func TestCutIDKeepsWhatTellsIDsApartIssue385(t *testing.T) {
 // cells, so the head and tail are taken in cells, and the places a cut id
 // differs from every other id — the one shown whole too — stay in sight.
 func TestCutIDKeepsWhatTellsItFromAnUncutSiblingIssue385(t *testing.T) {
+	t.Parallel()
 	for _, c := range []struct{ name, sibling, long string }{
 		// The 92-cell model of the report: the marker just past the head the
 		// old rune budget chose.
@@ -510,6 +519,7 @@ func TestSearchReceiptNamesTheIDOnALongPaddedRowIssue385(t *testing.T) {
 // not a wrap — the next character is — so the erase that folds the question
 // counts every line the answer touched (#361).
 func TestTypedLinesCountsTheWrap(t *testing.T) {
+	t.Parallel()
 	for _, tc := range []struct{ echoed, columns, want int }{
 		{0, 100, 1}, {97, 100, 1}, {98, 100, 1}, {99, 100, 2}, {198, 100, 2}, {199, 100, 3},
 		{0, 80, 1}, {78, 80, 1}, {79, 80, 2},
@@ -529,6 +539,7 @@ func TestTypedLinesCountsTheWrap(t *testing.T) {
 // would answer, wait, fail or cancel if it were run, and the marker proves
 // none of them ran — the refusal is the only possible pass.
 func TestSearchPickerWithoutTerminalIssue725(t *testing.T) {
+	t.Parallel()
 	// A version probe answers first: the picker asks fzf for its window size,
 	// and a fixture that slept there would fail for the wrong reason. The
 	// marker is written by any body that reaches the selection itself.
@@ -606,6 +617,7 @@ func runPickerChild(t *testing.T, pathDir, marker string) (string, string, int) 
 // TestSearchPickerWithoutTerminalChildHelper is the helper above's child: one
 // uiSelect, its answer on stdout, its exit status the picker's rc.
 func TestSearchPickerWithoutTerminalChildHelper(t *testing.T) {
+	t.Parallel()
 	if os.Getenv("_CCM725_CHILD") != "1" {
 		t.Skip("helper child: run by TestSearchPickerWithoutTerminalIssue725")
 	}
@@ -619,6 +631,7 @@ func TestSearchPickerWithoutTerminalChildHelper(t *testing.T) {
 // the next draw counts those rows, so a two-row receipt must not be taken for
 // one — the list's heading would survive above the redrawn block (#449).
 func TestReceiptHeightCountsTheFold(t *testing.T) {
+	t.Parallel()
 	plain := uiTheme{}
 	prompt := numberPrompt(2)
 	if got := plain.receiptHeight(prompt, "1", 80); got != 1 {
@@ -687,6 +700,7 @@ func TestSearchCancelPrintsTheOneCancelledLineIssue280(t *testing.T) {
 // has left its message standing under the list, that line counts against the
 // fit too: a list that filled the screen cuts rather than push the title off.
 func TestNumberWindowFitsTheScreenIssue387(t *testing.T) {
+	t.Parallel()
 	for _, tc := range []struct {
 		rows, height int
 		noted        bool
@@ -846,6 +860,7 @@ func (r *tailReader) Read(p []byte) (int, error) {
 }
 
 func TestSeqTailReadsEachHomeEndSpellingIssue388(t *testing.T) {
+	t.Parallel()
 	for _, c := range []struct {
 		in   string
 		done bool
@@ -865,6 +880,7 @@ func TestSeqTailReadsEachHomeEndSpellingIssue388(t *testing.T) {
 }
 
 func TestSeqTailHandsBackASignalMidSequenceIssue388(t *testing.T) {
+	t.Parallel()
 	stop := make(chan os.Signal, 1)
 	k := &keys{in: &tailReader{data: []byte("1"), stop: stop, sig: syscall.SIGTERM}}
 	tail, done, s := k.seqTail(stop)
@@ -1082,6 +1098,7 @@ func TestAnEscWindowStillEndsAfterIdleReads(t *testing.T) {
 // terminal gives, never grows for these few ids: a grown column pushes every
 // name, and the end of a long id, out of sight.
 func TestCutIDsNeverReadAlikeIssue385(t *testing.T) {
+	t.Parallel()
 	parts := []string{"gateway/", "team/", "shared-", "x", "xx", "v1", "v2", "/", "-", "instruct", "reasoning", "a", "日本"}
 	rng := rand.New(rand.NewSource(385))
 	grew := 0
@@ -1154,6 +1171,7 @@ func TestCutIDsNeverReadAlikeIssue385(t *testing.T) {
 // (--no-hscroll), so a column grown past the window put every name out of
 // sight and left two long ids reading alike up to the window's edge.
 func TestSearchRowsShowEveryRowApartIssue385(t *testing.T) {
+	t.Parallel()
 	a, b := strings.Repeat("model-", 20), strings.Repeat("model-", 21)
 	once := []rune(a)
 	once[60] = 'X'
@@ -1199,6 +1217,7 @@ func TestSearchRowsShowEveryRowApartIssue385(t *testing.T) {
 // keeps that X in sight: a head and a tail of its own alone hid it, so the
 // copy differed from its siblings only in where its "…" fell.
 func TestSearchRowsShowManyRepeatedIDsApartIssue385(t *testing.T) {
+	t.Parallel()
 	short := "openai/model-137-instruct"
 	for _, c := range []struct{ last, x int }{
 		{55, -1}, {74, -1}, {44, 60}, {74, 31},
@@ -1253,6 +1272,7 @@ func TestSearchRowsShowManyRepeatedIDsApartIssue385(t *testing.T) {
 // pushed the head that reaches past a difference past the id's own length, so
 // an id listed twice could be cut differently from the id it repeats.
 func TestSearchRowsCountOneIDOnManyRowsOnceIssue385(t *testing.T) {
+	t.Parallel()
 	short := "openai/model-137-instruct"
 	// 日 repeated 40 to 96 times, and one copy of it with an X at index 1
 	// listed once more than the whole distinct family together: the duplicate

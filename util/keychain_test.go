@@ -653,6 +653,7 @@ func securityWords(line string) ([]string, error) {
 // TestSecurityWordsReadsWhatKeychainPutWrites pins the parser keychainPut's
 // script passes through.
 func TestSecurityWordsReadsWhatKeychainPutWrites(t *testing.T) {
+	t.Parallel()
 	got, err := securityWords(`add-generic-password -U -s ccmorph -a "p.api_key" -w "sk-\"quoted\"\\back"`)
 	if err != nil {
 		t.Fatal(err)
@@ -719,6 +720,7 @@ func TestStubSecurityIsTheOnlySecurityOnPath(t *testing.T) {
 // both have put, and each reads back its own. A store shared between them
 // makes one child read the other's secret and fails.
 func TestKeychainRunsInTwoProcessesShareNoItem(t *testing.T) {
+	t.Parallel()
 	barrier := t.TempDir()
 	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
 	defer cancel()

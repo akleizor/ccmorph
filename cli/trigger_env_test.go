@@ -10,6 +10,7 @@ import (
 // The trigger knobs arrive whole (a tab inside a value never bleeds into a
 // neighbour), the kill switch reads like the engine, and a conf may declare it.
 func TestTriggerEnvReadsTheThreeKnobsWhole(t *testing.T) {
+	t.Parallel()
 	l := &launcher{}
 	pct, out, no1m := l.triggerEnv([]string{"CLAUDE_AUTOCOMPACT_PCT_OVERRIDE=8\t0", "CLAUDE_CODE_MAX_OUTPUT_TOKENS=9000"})
 	if pct != "8\t0" || out != "9000" || no1m != "" {

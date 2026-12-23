@@ -18,6 +18,7 @@ const psGraceHelperFile = "util/hop.go"
 const psGraceMsg = "This decides the ps pipe grace (ErrWaitDelay) or names the ps binary outside psOutput in util/hop.go. A consumer that re-reads the split can discard a flushed process table (#1072) or reap live state on an uncertain scan (#1064). Fix: call psOutput and use its graced result to make only the consumer's own decision."
 
 func TestPsGraceIsDecidedOnlyInPsOutput(t *testing.T) {
+	t.Parallel()
 	root := ".." // go test starts in the util package
 	if _, err := os.Stat("go.mod"); err == nil {
 		root = "."
@@ -176,6 +177,7 @@ func psOutput(_ [len("ps")]byte) {} // want
 }
 
 func TestPsGraceGuardScanScope(t *testing.T) {
+	t.Parallel()
 	const forbidden = `package util; var _ = ErrWaitDelay`
 	tree := fstest.MapFS{
 		psGraceHelperFile:     {Data: []byte(`package util; func psOutput() { _ = ErrWaitDelay }`)},
@@ -198,6 +200,7 @@ func TestPsGraceGuardScanScope(t *testing.T) {
 }
 
 func TestPsGraceMessageNamesCauseAndFix(t *testing.T) {
+	t.Parallel()
 	for _, want := range []string{"#1072", "#1064", "Fix: call psOutput"} {
 		if !strings.Contains(psGraceMsg, want) {
 			t.Errorf("guard message does not name %q: %s", want, psGraceMsg)

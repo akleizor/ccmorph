@@ -21,6 +21,7 @@ func writeFakeBin(t *testing.T, dir, name, body string) {
 }
 
 func TestAgyModelKnown(t *testing.T) {
+	t.Parallel()
 	dir := t.TempDir()
 	l := &launcher{dir: dir, profileDirs: filepath.Join(dir, "profiles")}
 

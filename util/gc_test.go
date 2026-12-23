@@ -28,6 +28,7 @@ import (
 // a filesystem's clock read against the kernel's, two clocks nothing keeps in
 // step, so the sweep knows the claude by the mark, never by a clock (#218).
 func TestGCReapsWhatAKilledLaunchLeaves(t *testing.T) {
+	t.Parallel()
 	// The recycled pid is a live same-user process that now holds the dead
 	// claude's number, and its command line names claude: the #189 check
 	// spared every such process, so the stand-in is the one that fooled it —
@@ -191,6 +192,7 @@ func TestGCReapsWhatAKilledLaunchLeaves(t *testing.T) {
 // owner the sweep must still prove gone. What is under a minute old stays:
 // its launcher may still be between its claude's exit and its read.
 func TestGCReapsAStaleSessionEndRecord(t *testing.T) {
+	t.Parallel()
 	// The number the stale record names is held by a live process by now —
 	// the OS recycled the ended claude's pid — so a sweep that asked it would
 	// keep the record forever.

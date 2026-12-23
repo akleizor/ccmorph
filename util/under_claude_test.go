@@ -3,6 +3,7 @@ package util
 import "testing"
 
 func TestUnderClaude(t *testing.T) {
+	t.Parallel()
 	tab := map[int]psRow{
 		10: {ppid: 1, comm: "/Applications/Ghostty.app/Contents/MacOS/ghostty"},
 		11: {ppid: 10, comm: "-/bin/zsh"},

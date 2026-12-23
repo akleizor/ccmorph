@@ -10,6 +10,7 @@ import (
 )
 
 func TestListingHasUnsizedSkipsKnownExcludedAndNonChat(t *testing.T) {
+	t.Parallel()
 	dir := t.TempDir()
 	conf := filepath.Join(dir, "gw.conf")
 	os.WriteFile(conf, []byte("type=apikey\napi_key=k\nbase_url=https://g.invalid\nexcluded_models=hidden-model\ncontext_window.pinned=100000\n"), 0o600)
@@ -34,6 +35,7 @@ func TestListingHasUnsizedSkipsKnownExcludedAndNonChat(t *testing.T) {
 // filtered view read absent data as an empty list and printed it; it now
 // refuses the reply rather than answering a confident nothing.
 func TestModelsFilteredJSONRefusesANonListingIssue767(t *testing.T) {
+	t.Parallel()
 	conf := filepath.Join(t.TempDir(), "gw.conf")
 	if err := os.WriteFile(conf, []byte("type=apikey\napi_key={{SECRET_767filter1}}\n"), 0o600); err != nil {
 		t.Fatal(err)

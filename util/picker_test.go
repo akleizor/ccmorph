@@ -102,6 +102,7 @@ func layerPickerModels(t *testing.T, path string) []string {
 // empty listing, skipped the cache and printed the profile's config message
 // #723 exists to stop printing (#747).
 func TestProjectPickerTreatsA200ThatIsNotAListingAsNoListing(t *testing.T) {
+	t.Parallel()
 	for _, tc := range []struct {
 		name      string
 		models    string
@@ -184,6 +185,7 @@ func TestProjectPickerTreatsA200ThatIsNotAListingAsNoListing(t *testing.T) {
 // GH-862: an excluded_models that removes every served model is the list's
 // fault, not the endpoint's: the refusal names the list and its fix.
 func TestProjectPickerNamesTheExclusionsFixIssue862(t *testing.T) {
+	t.Parallel()
 	root := t.TempDir()
 	home := filepath.Join(root, "home")
 	if err := os.MkdirAll(home, 0o700); err != nil {

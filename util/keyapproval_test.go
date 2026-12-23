@@ -27,6 +27,7 @@ func writeClaudeJSON(t *testing.T, home, body string) string {
 }
 
 func TestApproveKeyRecordsTheTailAndClearsARefusal(t *testing.T) {
+	t.Parallel()
 	const key = "sk-issue-236-test-key"
 	const tail = "k-issue-236-test-key" // 20 characters, as Claude Code stores it
 	if len(key) != 21 || keyTail(key) != tail {
@@ -93,6 +94,7 @@ func TestApproveKeyRecordsTheTailAndClearsARefusal(t *testing.T) {
 }
 
 func TestApproveKeyRefusesWhatItCannotSafelyRewrite(t *testing.T) {
+	t.Parallel()
 	profiles := filepath.Join(t.TempDir(), "profiles")
 	home := filepath.Join(profiles, "p")
 	path := writeClaudeJSON(t, home, `{"customApiKeyResponses":"oops"}`)
@@ -370,6 +372,7 @@ func TestApproveKeyWaitsOutAnExclusiveHolder(t *testing.T) {
 // profile's locks — empty, owner-only, and named by a digest, so it holds no
 // key material — until the next launch records it.
 func TestSavedApprovalIsOwnerOnlyAndNamesNoKey(t *testing.T) {
+	t.Parallel()
 	const key = "sk-issue-299-test-key-0001"
 	profiles := filepath.Join(t.TempDir(), "profiles")
 	if err := os.MkdirAll(filepath.Join(profiles, "p"), 0o700); err != nil {
@@ -432,6 +435,7 @@ func TestSavedApprovalIsOwnerOnlyAndNamesNoKey(t *testing.T) {
 }
 
 func TestKeyResponseReadsClaudeCodesAnswer(t *testing.T) {
+	t.Parallel()
 	const key = "sk-issue-236-test-key"
 	const tail = "k-issue-236-test-key"
 	cases := []struct {

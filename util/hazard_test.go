@@ -212,6 +212,7 @@ func TestHazardSetParsesThePercentageAndBudgetLikeTheEngine(t *testing.T) {
 // a disguised offered entry is removed by the real id its row carries, and the
 // launched model is kept however it is spelled (#483).
 func TestWithholdFatalRemovesADisguisedEntryByItsRealID(t *testing.T) {
+	t.Parallel()
 	gen := filepath.Join(t.TempDir(), "settings.json")
 	os.WriteFile(gen, []byte(`{"availableModels":["claude-fable-5-dd-llams","claude-fable-5-dd-gib"]}`), 0o600)
 	WithholdFatal(gen, []string{"131072\tsmall"}, "claude-fable-5-dd-gib")

@@ -34,6 +34,7 @@ func TestOneHopReadsTheProcessTableOnce(t *testing.T) {
 }
 
 func TestHopTargetIsTheFirstNonShellBelowTheRelay(t *testing.T) {
+	t.Parallel()
 	// relay 100 -> zsh 101 (forwarder) -> claude 102 -> zsh 103 (command shell) -> zsh 104 ($$)
 	tab := map[int]psRow{
 		101: {ppid: 100, comm: "/bin/zsh"},
@@ -54,6 +55,7 @@ func TestHopTargetIsTheFirstNonShellBelowTheRelay(t *testing.T) {
 }
 
 func TestHopTargetSkipsTheCoreLauncher(t *testing.T) {
+	t.Parallel()
 	// The Go launcher runs claude as its child, so the process between the relay
 	// and Claude Code is the core itself: relay 200 -> core 201 -> claude 202 ->
 	// zsh 203 (command shell) -> zsh 204 ($$). Ending the core forwards TERM to
@@ -445,6 +447,7 @@ func sessionHoldOf(t *testing.T, launcher int, users string) int {
 }
 
 func TestAdapterProfileReadsTheArgvItIsGiven(t *testing.T) {
+	t.Parallel()
 	// The shapes an adapter's argv takes: the core's own `ccmorph-core adapter
 	// <profile>`, the older build's `ccmorph-adapter <profile>`, either behind
 	// the python host a wrapped install runs it through — and the lookalikes a

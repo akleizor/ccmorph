@@ -12,6 +12,7 @@ import (
 // worth of it: another account's plant, a file others can rewrite, a FIFO and a
 // link are all refused before their bytes are read (#410).
 func TestReadPrivateRegularTrustsOnlyAnOwnedPrivateFile(t *testing.T) {
+	t.Parallel()
 	dir := t.TempDir()
 	write := func(name string, mode os.FileMode) string {
 		p := filepath.Join(dir, name)
