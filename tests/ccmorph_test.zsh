@@ -3318,13 +3318,17 @@ test_add_never_asks_how_to_reach_the_endpoint() {
   # grep reads the file itself, never `print $block | grep -q`: under pipefail a
   # quiet-exiting grep SIGPIPEs the writer whenever the payload outruns the pipe
   # buffer, which macOS shrinks under load -- a flaky red on a true match (#964).
-  local add_go="$REPO_ROOT/cli/add.go"
-  if grep -qiE 'read .*(tunnel|transport|proxy)|print.*"(transport|tunnel|proxy)\?' "$add_go"; then
+  # GH-1710 moved the subscription and token sign-in unit to add_sub.go, so the
+  # negative scans read the add flow's files as a set: an extraction may spread
+  # the flow across files but cannot narrow what these greps see. The positive
+  # receipt stays pinned to add.go, where the API-key flow still calls probeNudge.
+  local add_go=("$REPO_ROOT/cli/add.go" "$REPO_ROOT/cli/add_sub.go")
+  if grep -qiE 'read .*(tunnel|transport|proxy)|print.*"(transport|tunnel|proxy)\?' "${add_go[@]}"; then
     print -u2 -- 'FAIL: add must not prompt for how to reach the endpoint'
     rc=1
   fi
-  grep -q 'l.probeNudge(' "$add_go" || rc=1
-  if grep -q -- '-X POST' "$add_go"; then
+  grep -q 'l.probeNudge(' "${add_go[1]}" || rc=1
+  if grep -q -- '-X POST' "${add_go[@]}"; then
     print -u2 -- 'add must not send inference probes'
     rc=1
   fi
