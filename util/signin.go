@@ -12,7 +12,7 @@ import (
 
 // ReadSigninKeychain reads the specified Claude Code keychain item.
 func ReadSigninKeychain(service, account string) ([]byte, error) {
-	return exec.Command("/usr/bin/security", "find-generic-password", "-a", account, "-s", service, "-w").Output()
+	return RunCommandOutput(exec.Command("/usr/bin/security", "find-generic-password", "-a", account, "-s", service, "-w"), nil)
 }
 
 // ReadSigninCredentials reads Claude Code's credential storage for a profile.

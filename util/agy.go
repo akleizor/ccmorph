@@ -78,9 +78,8 @@ func AgyOutput(ctx context.Context, agy string, args ...string) ([]byte, error) 
 	cmd.Env = AgyChildEnv(os.Environ())
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
 	var stdout, stderr bytes.Buffer
-	cmd.Stdout = &stdout
-	cmd.Stderr = &stderr
-	if err := cmd.Start(); err != nil {
+	pipes, err := StartCommand(cmd, &stdout, &stderr)
+	if err != nil {
 		return nil, err
 	}
 	pgid := cmd.Process.Pid
@@ -88,16 +87,16 @@ func AgyOutput(ctx context.Context, agy string, args ...string) ([]byte, error) 
 	go func() {
 		waitDone <- cmd.Wait()
 	}()
-	var err error
+	var waitErr error
 	select {
-	case err = <-waitDone:
+	case waitErr = <-waitDone:
 	case <-ctx.Done():
 		_ = syscall.Kill(-pgid, syscall.SIGTERM)
 		select {
-		case err = <-waitDone:
+		case waitErr = <-waitDone:
 		case <-time.After(agyCmdTermGrace):
 			_ = syscall.Kill(-pgid, syscall.SIGKILL)
-			err = <-waitDone
+			waitErr = <-waitDone
 		}
 		if proc.ProbeGroup(pgid) != proc.Gone {
 			_ = syscall.Kill(-pgid, syscall.SIGKILL)
@@ -106,16 +105,18 @@ func AgyOutput(ctx context.Context, agy string, args ...string) ([]byte, error) 
 				time.Sleep(50 * time.Millisecond)
 			}
 		}
+		pipes.Drain(CmdPipeDrainGrace)
 		if ctx.Err() != nil {
 			return nil, ctx.Err()
 		}
 	}
-	if err != nil {
+	pipes.Drain(CmdPipeDrainGrace)
+	if waitErr != nil {
 		var exitErr *exec.ExitError
-		if errors.As(err, &exitErr) {
+		if errors.As(waitErr, &exitErr) {
 			exitErr.Stderr = stderr.Bytes()
 		}
-		return nil, err
+		return nil, waitErr
 	}
 	return stdout.Bytes(), nil
 }

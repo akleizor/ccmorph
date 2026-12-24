@@ -109,8 +109,7 @@ func acquireBridge(dir, libexec, logPath, name string, errw io.Writer) (*util.Sh
 	auth := filepath.Join(root, name)
 	start := func() (pid, port, key, tmp string, ok bool) {
 		cmd := exec.Command(filepath.Join(libexec, "ccmorph-core"), "util", "bridge-start", name, bin, auth, logPath)
-		cmd.Stderr = errw
-		out, err := cmd.Output()
+		out, err := util.RunCommandOutput(cmd, errw)
 		if err != nil {
 			return "", "", "", "", false
 		}

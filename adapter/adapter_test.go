@@ -43,7 +43,17 @@ func TestMain(m *testing.M) {
 		os.Exit(0)
 	}
 	tether = func(string, *proc, string) {}
-	os.Exit(m.Run())
+	// Isolate every adapter test from the user's real state directory so a
+	// test that serves without setting XDG_STATE_HOME cannot write there.
+	stateTmp, err := os.MkdirTemp("", "ccmorph-adapter-test-state-")
+	if err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		os.Exit(1)
+	}
+	os.Setenv("XDG_STATE_HOME", stateTmp)
+	code := m.Run()
+	os.RemoveAll(stateTmp)
+	os.Exit(code)
 }
 
 type exited int
@@ -1257,7 +1267,7 @@ func TestDirectRouteReadinessNeedsNoModelList(t *testing.T) { // issue #357
 	var once sync.Once
 	shut := func() { once.Do(func() { close(done) }) }
 	swap(t, &freePortFn, func() (int, error) { return 45999, nil })
-	swap(t, &spawnShim, func(c *exec.Cmd) (*proc, error) {
+	swap(t, &spawnShim, func(c *exec.Cmd, _ io.Writer, _ io.Writer) (*proc, error) {
 		return &proc{done: done, stop: shut}, nil // a shim that stays up until told
 	})
 	swap(t, &servingFn, func(port int, key string) bool {
@@ -1286,7 +1296,10 @@ func TestDirectRouteReadinessNeedsNoModelList(t *testing.T) { // issue #357
 func spawnedDirect(t *testing.T, extras map[string]string, randomDeviceID bool) *exec.Cmd {
 	t.Helper()
 	var got *exec.Cmd
-	swap(t, &spawnShim, func(c *exec.Cmd) (*proc, error) { got = c; return nil, fmt.Errorf("abandoned") })
+	swap(t, &spawnShim, func(c *exec.Cmd, _ io.Writer, _ io.Writer) (*proc, error) {
+		got = c
+		return nil, fmt.Errorf("abandoned")
+	})
 	swap(t, &freePortFn, func() (int, error) { return 45999, nil })
 	exits(t, func() {
 		frontDirectly(&cliArgs{profile: "demo", reserved: -1}, "https://gateway", "k", "id", []Row{row("anthropic")}, extras, randomDeviceID, nil)
@@ -1391,7 +1404,7 @@ func TestLaunchShimOwnsTheOrderAndTheEnv(t *testing.T) {
 	done := make(chan struct{})
 	shimProc := &proc{done: done}
 	var spawned *exec.Cmd
-	swap(t, &spawnShim, func(c *exec.Cmd) (*proc, error) {
+	swap(t, &spawnShim, func(c *exec.Cmd, _ io.Writer, _ io.Writer) (*proc, error) {
 		steps = append(steps, "start")
 		spawned = c
 		return shimProc, nil
@@ -1959,7 +1972,7 @@ func TestTranslatorOverrideStartsStubWithConfigJSON(t *testing.T) {
 		rawConf []byte
 		readErr error
 	)
-	swap(t, &spawnShim, func(c *exec.Cmd) (*proc, error) {
+	swap(t, &spawnShim, func(c *exec.Cmd, _ io.Writer, _ io.Writer) (*proc, error) {
 		gotEnv = c.Env
 		deadline := time.Now().Add(5 * time.Second)
 		for time.Now().Before(deadline) {

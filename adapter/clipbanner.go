@@ -1,6 +1,7 @@
 package adapter
 
 import (
+	"bytes"
 	"context"
 	"os"
 	"os/exec"
@@ -36,8 +37,12 @@ func ClipBanner(path string) string {
 	defer cancel()
 	cmd := exec.CommandContext(ctx, path, "-h")
 	cmd.Env = util.WithoutTicketBudget(cmd.Environ())
-	out, _ := cmd.CombinedOutput()
-	return string(out)
+	var out bytes.Buffer
+	if pipes, err := util.StartCommandCombined(cmd, &out); err == nil {
+		_ = cmd.Wait()
+		pipes.Drain(util.CmdPipeDrainGrace)
+	}
+	return out.String()
 }
 
 // BannerBelow reports whether out names a cliproxyapi older than

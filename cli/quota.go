@@ -76,8 +76,7 @@ func (l *launcher) context(args []string) int {
 	l.migrateState()
 	read := exec.Command(filepath.Join(l.libexec, "ccmorph-core"), argv...)
 	read.Env = append(envDrop(os.Environ(), "CLAUDE_CODE_MAX_CONTEXT_TOKENS"), l.windowEnv(name)...)
-	read.Stderr = os.Stderr
-	out, err := read.Output()
+	out, err := util.RunCommandOutput(read, os.Stderr)
 	if err != nil {
 		if ee, ok := err.(*exec.ExitError); ok {
 			return ee.ExitCode()

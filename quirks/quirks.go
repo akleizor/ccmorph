@@ -77,7 +77,10 @@ func build(affinity, uaTemplate string) (shim.Hooks, error) {
 		h.TranslatorUserAgent = func() string {
 			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 			defer cancel()
-			out, err := exec.CommandContext(ctx, "claude", "--version").Output()
+			cmd := exec.CommandContext(ctx, "claude", "--version")
+			// A surviving helper must not hold os/exec's output pipe open forever.
+			cmd.WaitDelay = time.Second
+			out, err := cmd.Output()
 			if err != nil {
 				return ""
 			}

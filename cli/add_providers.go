@@ -34,7 +34,7 @@ func providerList() ([]string, bool) {
 	if err != nil {
 		return nil, false
 	}
-	out, _ := exec.Command(bin, "--help").CombinedOutput()
+	out, _ := util.RunCommandOutput(exec.Command(bin, "--help"), nil)
 	var list []string
 	for _, line := range strings.Split(string(out), "\n") {
 		if !strings.Contains(line, "-login") {

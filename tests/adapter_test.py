@@ -20,6 +20,7 @@ import subprocess
 import sys
 import tempfile
 import threading
+import time
 import unittest
 from http.server import BaseHTTPRequestHandler, HTTPServer, ThreadingHTTPServer
 from pathlib import Path
@@ -469,6 +470,7 @@ class AdapterTest(unittest.TestCase):
         caller can still override any of them."""
         env = dict(os.environ, **self.adapter_env)
         env.update(HOME=str(self.home),
+                   XDG_STATE_HOME=str(self.home / ".local/state"),
                    CCMORPH_LIB_DIR=str(self.home / ".config/ccmorph/lib"),
                    CCMORPH_STATE_DIR=str(self.home))
         env.update(extra)
@@ -990,6 +992,8 @@ class AdapterTest(unittest.TestCase):
 
         tmp = self.home / "tmp-parent-death"
         tmp.mkdir()
+        adapters_root = self.home / ".local/state/ccmorph/adapters"
+        before_adapters = set(adapters_root.glob("*")) if adapters_root.exists() else set()
         # A parent that exits immediately: the adapter must notice and clean up.
         parent = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(0.5)"])
         proc = subprocess.Popen(
@@ -1006,6 +1010,9 @@ class AdapterTest(unittest.TestCase):
                          "rendered config holding the credential was left behind")
         self.assertFalse((self.profiles / "p/adapter/config.json").exists(),
                          "rendered config holding the credential was left behind")
+        after_adapters = set(adapters_root.glob("*")) if adapters_root.exists() else set()
+        self.assertEqual(after_adapters - before_adapters, set(),
+                         "per-adapter state and log directory was left behind")
 
     @staticmethod
     def _pid_alive(pid):
@@ -1078,6 +1085,8 @@ class AdapterTest(unittest.TestCase):
             with self.subTest(hooks=hooks):
                 tmp = self.home / f"tmp-hooks-{hooks}"
                 tmp.mkdir()
+                adapters_root = self.home / ".local/state/ccmorph/adapters"
+                before_adapters = set(adapters_root.glob("*")) if adapters_root.exists() else set()
                 tpid = self.home / f"translator-{hooks}.pid"
                 spid = self.home / f"shim-{hooks}.pid"
                 stub(self.home / f"stub-translator-{hooks}", tpid, translator_port)
@@ -1094,15 +1103,24 @@ class AdapterTest(unittest.TestCase):
                     proc = subprocess.Popen(
                         [*adapter_cmd(), "p"], stdout=log, stderr=subprocess.DEVNULL,
                         env=self._launch_env(TMPDIR=str(tmp)))
-                child_pids, seen = [], set()
+                child_pids, seen, seen_logs, seen_configs, seen_log_dirs = [], set(), [], [], []
                 try:
                     def served():
                         # PORT= follows both children's readiness, so every pid
                         # has reached the tether by then.
                         seen.update(self._tethers(proc.pid))
+                        new_dirs = (set(adapters_root.glob("*")) - before_adapters
+                                    if adapters_root.exists() else set())
+                        logs = [d / "translator.log" for d in new_dirs
+                                if (d / "translator.log").exists()]
+                        log_dirs = [p.parent for p in logs]
+                        configs = list(tmp.glob("ccmorph-adapter-*/config.json"))
                         ready = (tpid.exists() and (not hooks or spid.exists())
                                  and "PORT=" in out.read_text())
-                        if ready and seen:
+                        if ready and seen and logs and configs:
+                            seen_logs[:] = logs
+                            seen_log_dirs[:] = log_dirs
+                            seen_configs[:] = configs
                             return True
                         if proc.poll() is not None:
                             self.fail(f"hooks={hooks}: adapter exited "
@@ -1111,6 +1129,32 @@ class AdapterTest(unittest.TestCase):
                     self.assertTrue(wait_until(served, HANG_TIMEOUT),
                                     f"hooks={hooks}: adapter never served: "
                                     f"{out.read_text()}")
+                    self.assertTrue(seen_logs,
+                                    f"hooks={hooks}: adapter did not create its persistent log")
+                    self.assertTrue(seen_configs,
+                                    f"hooks={hooks}: adapter did not create its rendered config")
+                    for p in seen_logs:
+                        self.assertTrue(str(p).startswith(str(adapters_root)),
+                                        f"hooks={hooks}: {p} is not in the persistent log root")
+                        self.assertFalse(str(p).startswith(str(tmp)),
+                                         f"hooks={hooks}: translator.log {p} is under the temp root")
+                        self.assertEqual(p.stat().st_mode & 0o777, 0o600,
+                                         f"hooks={hooks}: {p} mode")
+                        self.assertEqual(p.parent.stat().st_mode & 0o777, 0o700,
+                                         f"hooks={hooks}: {p.parent} mode")
+                        self.assertTrue((p.parent / "ccmorph-owner").exists(),
+                                        f"hooks={hooks}: {p.parent} has no owner record")
+                    for p in seen_configs:
+                        self.assertTrue(str(p).startswith(str(tmp)),
+                                        f"hooks={hooks}: unredacted config {p} escaped the temp root")
+                        self.assertNotIn(p.parent, seen_log_dirs,
+                                         f"hooks={hooks}: config shares the persistent log directory")
+                        self.assertFalse(str(p).startswith(str(adapters_root)),
+                                         f"hooks={hooks}: unredacted config {p} is persistent state")
+                        self.assertEqual(p.stat().st_mode & 0o777, 0o600,
+                                         f"hooks={hooks}: {p} mode")
+                        self.assertEqual(p.parent.stat().st_mode & 0o777, 0o700,
+                                         f"hooks={hooks}: {p.parent} mode")
                     child_pids = [int(tpid.read_text())]
                     if hooks:
                         child_pids.append(int(spid.read_text()))
@@ -1118,18 +1162,21 @@ class AdapterTest(unittest.TestCase):
                                      f"one tether per adapter, saw {sorted(seen)}")
                     proc.kill()
                     proc.wait(timeout=HANG_TIMEOUT)
-                    survivors, tethers, state = [], [], []
+                    survivors, tethers, state, left = [], [], [], []
 
                     def cleaned():
-                        nonlocal survivors, tethers, state
+                        nonlocal survivors, tethers, state, left
                         seen.update(self._tethers(proc.pid))
                         survivors = [p for p in child_pids if self._pid_alive(p)]
                         tethers = [p for p in seen if self._pid_alive(p)]
                         state = list(tmp.glob("ccmorph-adapter-*"))
-                        return not survivors and not tethers and not state
+                        after = set(adapters_root.glob("*")) if adapters_root.exists() else set()
+                        left = sorted(after - before_adapters)
+                        return not survivors and not tethers and not state and not left
                     self.assertTrue(wait_until(cleaned, HANG_TIMEOUT),
                                     f"hooks={hooks}: children alive {survivors}, "
-                                    f"tethers alive {tethers}, state left {state}")
+                                    f"tethers alive {tethers}, temp state left {state}, "
+                                    f"persistent state/log left {left}")
                 finally:
                     if proc.poll() is None:
                         proc.kill()
@@ -1137,6 +1184,98 @@ class AdapterTest(unittest.TestCase):
                     for pid in child_pids + sorted(seen):
                         if self._pid_alive(pid):
                             os.kill(pid, signal.SIGKILL)
+
+    @pytest.mark.timeout(300)
+    def test_power_loss_orphan_log_is_swept_by_next_adapter(self):
+        # Power loss kills both the adapter and its tether, so neither exit nor
+        # tether cleanup runs. The unredacted config is left to OS temp cleanup
+        # under TMPDIR, while the persistent translator log carries an owner
+        # record that the next adapter allocation sweeps once the owner is gone.
+        self.seeded_cache(id_recycle=True, legacy=True, cap=0)
+        translator = self.home / "stub-power-loss"
+        tpid = self.home / "translator-power-loss.pid"
+        translator.write_text(
+            f"#!{sys.executable}\n"
+            "import json, os, sys\n"
+            "if len(sys.argv) > 1 and sys.argv[1] == '-h':\n"
+            "    sys.exit(0)\n"
+            "from http.server import BaseHTTPRequestHandler, HTTPServer\n"
+            + FAKE_SERVER_NO_DNS +
+            f"open({str(tpid)!r}, 'w').write(str(os.getpid()))\n"
+            "port = json.load(open(sys.argv[2]))['port']\n"
+            "class H(BaseHTTPRequestHandler):\n"
+            "    def log_message(self, *a): pass\n"
+            "    def do_GET(self):\n"
+            "        body = json.dumps({'data': [{'id': 'm-anthropic'}]}).encode()\n"
+            "        self.send_response(200)\n"
+            "        self.send_header('content-length', str(len(body)))\n"
+            "        self.end_headers()\n"
+            "        self.wfile.write(body)\n"
+            "HTTPServer(('127.0.0.1', port), H).serve_forever()\n")
+        translator.chmod(0o755)
+        self._install_fake_translator(translator)
+
+        adapters_root = self.home / ".local/state/ccmorph/adapters"
+        before = set(adapters_root.glob("*")) if adapters_root.exists() else set()
+        tmp1 = self.home / "tmp-power-loss-1"
+        tmp1.mkdir()
+        proc, line = self.start_endpoint(env={"TMPDIR": str(tmp1)})
+        self.assertTrue(line.startswith("PORT="), line)
+        seen = {}
+
+        def served():
+            seen.update(tethers=self._tethers(proc.pid))
+            new_dirs = (set(adapters_root.glob("*")) - before
+                        if adapters_root.exists() else set())
+            logs = [d / "translator.log" for d in new_dirs
+                    if (d / "translator.log").exists()]
+            configs = list(tmp1.glob("ccmorph-adapter-*/config.json"))
+            ready = tpid.exists() and logs and configs and seen["tethers"]
+            if ready:
+                seen.update(logs=logs, configs=configs)
+                return True
+            return False
+        self.assertTrue(wait_until(served, HANG_TIMEOUT),
+                        "power-loss adapter never served")
+        orphan_log = seen["logs"][0].parent
+        orphan_config = seen["configs"][0].parent
+        tethers = sorted(seen["tethers"])
+        self.assertEqual(len(tethers), 1, f"want one tether, saw {tethers}")
+        child_pids = [int(tpid.read_text())]
+        # SIGKILL the tether first, then the adapter and translator: no handler
+        # or tether remains to clean up, matching a power loss.
+        for pid in tethers:
+            os.kill(pid, signal.SIGKILL)
+        proc.kill()
+        proc.wait(timeout=HANG_TIMEOUT)
+        for pid in child_pids + tethers:
+            if self._pid_alive(pid):
+                os.kill(pid, signal.SIGKILL)
+        self.assertTrue(wait_until(
+            lambda: not any(self._pid_alive(pid) for pid in child_pids + tethers),
+            HANG_TIMEOUT), "power-loss processes survived SIGKILL")
+        self.assertTrue((orphan_log / "translator.log").exists(),
+                        "persistent log should remain when both adapter and tether are killed")
+        self.assertTrue(orphan_config.exists(),
+                        "ephemeral config should remain for OS temp cleanup after power loss")
+
+        old = 120
+        past = time.time() - old
+        os.utime(orphan_log, (past, past))
+        tmp2 = self.home / "tmp-power-loss-2"
+        tmp2.mkdir()
+        proc2, line2 = self.start_endpoint(env={"TMPDIR": str(tmp2)})
+        self.assertTrue(line2.startswith("PORT="), line2)
+        self.assertFalse(orphan_log.exists(),
+                         "next adapter allocation did not sweep the power-loss orphan log")
+        fresh = [d for d in set(adapters_root.glob("*")) - before
+                 if d != orphan_log and (d / "translator.log").exists()]
+        self.assertEqual(len(fresh), 1,
+                         f"want one fresh log directory, saw {fresh}")
+        self.assertTrue((fresh[0] / "ccmorph-owner").exists(),
+                        "fresh log directory has no owner record")
+        self.assertTrue(list(tmp2.glob("ccmorph-adapter-*/config.json")),
+                        "second adapter did not create its ephemeral config")
 
     def test_ready_timeout_exits_non_zero(self):
         # The contract with ccmorph: anything short of "printed PORT and served"

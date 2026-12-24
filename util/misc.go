@@ -311,7 +311,7 @@ func adapterChildren(t map[int]psRow, pid int, readArgv func(int) ([]string, boo
 func listenerOf(pid string) string {
 	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
 	defer cancel()
-	raw, err := exec.CommandContext(ctx, "lsof", "-nP", "-a", "-p", pid, "-iTCP", "-sTCP:LISTEN").Output()
+	raw, err := RunCommandOutput(exec.CommandContext(ctx, "lsof", "-nP", "-a", "-p", pid, "-iTCP", "-sTCP:LISTEN"), nil)
 	if err != nil {
 		return "__UNKNOWN__"
 	}

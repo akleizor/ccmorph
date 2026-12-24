@@ -18,6 +18,7 @@ import (
 	"github.com/akleizor/ccmorph/quirks"
 	"github.com/akleizor/ccmorph/shim"
 	"github.com/akleizor/ccmorph/translator"
+	"github.com/akleizor/ccmorph/util"
 )
 
 // q is a string encoded as Python's json.dumps ASCII-only scalar. Route
@@ -77,7 +78,7 @@ func shimUserAgent(shimPath string, shimEnv []string) string {
 	defer cancel()
 	cmd := exec.CommandContext(ctx, shimPath, "translator-user-agent")
 	cmd.Env = shimEnv
-	out, err := cmd.Output()
+	out, err := util.RunCommandOutput(cmd, nil)
 	if err != nil {
 		return ""
 	}

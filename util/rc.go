@@ -13,7 +13,7 @@ import (
 func RCInterpreter() (version string, ok bool) {
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
-	raw, err := exec.CommandContext(ctx, "python3", "-c",
-		`import sys; print("%d.%d.%d" % sys.version_info[:3]); sys.exit(0 if sys.version_info >= (3, 8) else 1)`).Output()
+	raw, err := RunCommandOutput(exec.CommandContext(ctx, "python3", "-c",
+		`import sys; print("%d.%d.%d" % sys.version_info[:3]); sys.exit(0 if sys.version_info >= (3, 8) else 1)`), nil)
 	return strings.TrimRight(string(raw), "\n"), err == nil
 }

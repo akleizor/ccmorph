@@ -51,7 +51,7 @@ const gcScanLimit = time.Second
 // cannot keep a candidate the test is not about (#1414).
 var gcProcessScan = psOutput
 
-func GCStale(state, profiles, tmp string) {
+func GCStale(state, profiles, tmp string, ownedRoots ...string) {
 	now := time.Now()
 	old := func(p string, age time.Duration) bool {
 		fi, err := os.Lstat(p)
@@ -245,6 +245,12 @@ func GCStale(state, profiles, tmp string) {
 		if paths.IsDir(d) && old(d, 12*time.Hour) && scanOnce() && !linesNameBridge(drivers, liveLines, d) {
 			_ = os.RemoveAll(d)
 		}
+	}
+	// Persistent state directories that record their owner's pid and kernel
+	// start mark (adapter translator logs) get the same identity-gated sweep:
+	// dead or recycled owners go after a minute; live or cannot-tell owners stay.
+	for _, root := range ownedRoots {
+		SweepOwnedStateDirs(root, time.Minute)
 	}
 }
 

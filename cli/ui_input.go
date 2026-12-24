@@ -14,6 +14,8 @@ import (
 	"time"
 	"unicode"
 	"unicode/utf8"
+
+	"github.com/akleizor/ccmorph/util"
 )
 
 var fzfTheme = "fg:-1,bg:-1,hl:#b1b9f9,fg+:#b1b9f9,bg+:-1,hl+:#b1b9f9,pointer:#b1b9f9,marker:#b1b9f9,prompt:#d77757,header:#999999,info:#999999,border:#888888"
@@ -60,11 +62,18 @@ func fzfArgs(version string, n, lines int, prompt string, theme []string) []stri
 
 // fzfVersion is the installed fzf's --version line, empty when it cannot run.
 func fzfVersion(bin string) string {
-	out, err := exec.Command(bin, "--version").CombinedOutput()
+	cmd := exec.Command(bin, "--version")
+	var out bytes.Buffer
+	pipes, err := util.StartCommandCombined(cmd, &out)
 	if err != nil {
 		return ""
 	}
-	return string(out)
+	err = cmd.Wait()
+	pipes.Drain(util.CmdPipeDrainGrace)
+	if err != nil {
+		return ""
+	}
+	return out.String()
 }
 
 var fzfVersionRE = regexp.MustCompile(`(\d+)\.(\d+)\.(\d+)`)
@@ -187,11 +196,11 @@ func (t uiTheme) search(prompt string, rows []string) (string, int) {
 		// key may take as long as the hand reading the list.
 		cmd.Stderr = os.Stderr
 		var outBuf bytes.Buffer
-		cmd.Stdout = &outBuf
 		sigs := make(chan os.Signal, 1)
 		signal.Notify(sigs, syscall.SIGHUP)
 		defer signal.Stop(sigs)
-		if err := cmd.Start(); err != nil {
+		pipes, err := util.StartCommand(cmd, &outBuf, nil)
+		if err != nil {
 			t.cancelled()
 			if ttyGone(os.Stdin) {
 				return "", uiInputEnded
@@ -202,7 +211,6 @@ func (t uiTheme) search(prompt string, rows []string) (string, int) {
 		go func() { done <- cmd.Wait() }()
 		ticker := time.NewTicker(100 * time.Millisecond)
 		defer ticker.Stop()
-		var err error
 		ended := false
 	waitFZF:
 		for {
@@ -227,6 +235,7 @@ func (t uiTheme) search(prompt string, rows []string) (string, int) {
 				}
 			}
 		}
+		pipes.Drain(util.CmdPipeDrainGrace)
 		if !ended {
 			// A hangup delivered to the process group may end fzf just as it
 			// reaches us; keep the hangup even when the child's exit is seen

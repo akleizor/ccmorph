@@ -1,7 +1,6 @@
 package router
 
 import (
-	"bufio"
 	"context"
 	"crypto/rand"
 	"encoding/hex"
@@ -23,6 +22,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/akleizor/ccmorph/shim"
+	"github.com/akleizor/ccmorph/util"
 	"github.com/akleizor/ccmorph/util/modelid"
 )
 
@@ -548,46 +548,32 @@ func (p *launchPolicy) runWorker(ctx context.Context, pick *Option, prompt, cwd,
 	cmd.Env = env
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
 	var out, errb strings.Builder
-	cmd.Stderr = &errb
-	var stdoutPipe io.ReadCloser
-	if stream && (progress != nil || p.jsonResult) {
-		var err error
-		stdoutPipe, err = cmd.StdoutPipe()
-		if err != nil {
-			return workerRun{errText: err.Error(), status: 1}
-		}
-	} else {
-		cmd.Stdout = &out
-	}
+	var sr streamReader
 	start := time.Now()
-	if err := cmd.Start(); err != nil {
+	var streamOut *workerOutput
+	var pipes *util.CmdPipes
+	var err error
+	if stream && (progress != nil || p.jsonResult) {
+		// StartCommand drains stdout through its own pipe; the gate keeps the
+		// "started" progress line first without os/exec's copy goroutine whose
+		// EOF Wait would wait for a descendant holding the inherited descriptor.
+		streamOut = &workerOutput{gate: make(chan struct{}), out: &out, sr: &sr, progress: progress, start: start}
+		pipes, err = util.StartCommand(cmd, streamOut, &errb)
+	} else {
+		pipes, err = util.StartCommand(cmd, &out, &errb)
+	}
+	if err != nil {
 		return workerRun{errText: err.Error(), status: 1}
 	}
-	// Write the start line before spawning the stdout reader so progress stays single-writer.
 	if progress != nil {
 		fmt.Fprintf(progress, "ccmorph: router: started %s/%s (effort %s, job %s, pid %d)\n",
 			pick.Profile, pick.Model, pick.Effort, job, cmd.Process.Pid)
 	}
-	var sr streamReader
-	done := make(chan error, 1)
-	if stdoutPipe != nil {
-		go func() {
-			rd := bufio.NewReader(stdoutPipe)
-			for {
-				line, err := rd.ReadString('\n')
-				if line != "" {
-					out.WriteString(line)
-					sr.feed(line, progress, start)
-				}
-				if err != nil {
-					break
-				}
-			}
-			done <- cmd.Wait()
-		}()
-	} else {
-		go func() { done <- cmd.Wait() }()
+	if streamOut != nil {
+		close(streamOut.gate)
 	}
+	done := make(chan error, 1)
+	go func() { done <- cmd.Wait() }()
 	w := workerRun{}
 	select {
 	case err := <-done:
@@ -602,12 +588,16 @@ func (p *launchPolicy) runWorker(ctx context.Context, pick *Option, prompt, cwd,
 		w.status = 124
 	}
 	_ = syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL)
+	pipes.Drain(util.CmdPipeDrainGrace)
+	if streamOut != nil {
+		streamOut.finish()
+	}
 	w.out, w.answer, w.errText = out.String(), out.String(), errb.String()
 	if !stream {
 		w.toolRan = true // a format the caller chose hides the tool calls: never assume none ran
 		return w
 	}
-	if stdoutPipe == nil {
+	if streamOut == nil {
 		for line := range strings.SplitSeq(w.out, "\n") {
 			sr.feed(line, nil, time.Time{})
 		}
@@ -674,6 +664,42 @@ func formatElapsed(d time.Duration) string {
 // streamReader parses Claude Code's stream-json lines in a single pass, tracking
 // the final result and tool activity while optionally printing concise progress
 // lines to stderr.
+// workerOutput is the stdout writer for a streamed worker. StartCommand's
+// single drain goroutine calls Write; finish runs after Drain returns, so no
+// other goroutine touches the builder or parser concurrently.
+type workerOutput struct {
+	gate     chan struct{}
+	out      *strings.Builder
+	sr       *streamReader
+	progress io.Writer
+	start    time.Time
+	pending  string
+}
+
+func (w *workerOutput) Write(p []byte) (int, error) {
+	<-w.gate
+	w.out.Write(p)
+	w.pending += string(p)
+	for {
+		i := strings.IndexByte(w.pending, '\n')
+		if i < 0 {
+			break
+		}
+		line := w.pending[:i+1]
+		w.pending = w.pending[i+1:]
+		w.sr.feed(line, w.progress, w.start)
+	}
+	return len(p), nil
+}
+
+func (w *workerOutput) finish() {
+	if w.pending == "" {
+		return
+	}
+	w.sr.feed(w.pending, w.progress, w.start)
+	w.pending = ""
+}
+
 type streamReader struct {
 	session, stopReason, apiError string
 	isError                       bool

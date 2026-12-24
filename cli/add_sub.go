@@ -96,7 +96,7 @@ func (l *launcher) subBrowserLogin(name string) (string, bool) {
 		l.err("login failed")
 		return "", false
 	}
-	out, err := l.claudeAuth(dir, "status").CombinedOutput()
+	out, err := util.RunCommandOutput(l.claudeAuth(dir, "status"), nil)
 	if err != nil {
 		l.err("could not read authentication status")
 		return "", false

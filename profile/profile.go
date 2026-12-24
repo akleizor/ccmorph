@@ -14,6 +14,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"time"
 	"unicode"
 
 	"github.com/akleizor/ccmorph/ordjson"
@@ -489,7 +490,10 @@ func IsLoginKeychainRef(ref string) bool {
 // LoginKeychainPath reads the path printed by security login-keychain. Apple
 // prints the raw path between quotes (not a Go or shell string literal).
 func LoginKeychainPath() (string, error) {
-	out, err := exec.Command("security", "login-keychain").Output()
+	cmd := exec.Command("security", "login-keychain")
+	// A surviving helper must not hold os/exec's output pipe open forever.
+	cmd.WaitDelay = time.Second
+	out, err := cmd.Output()
 	if err != nil {
 		return "", err
 	}
@@ -514,7 +518,9 @@ func KeychainGet(ref string) (string, error) {
 		}
 		args = append(args, path)
 	}
-	b, err := exec.Command("security", args...).Output()
+	cmd := exec.Command("security", args...)
+	cmd.WaitDelay = time.Second
+	b, err := cmd.Output()
 	return strings.TrimSuffix(string(b), "\n"), err
 }
 

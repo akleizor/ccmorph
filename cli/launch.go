@@ -341,23 +341,27 @@ func (l *launcher) core(env []string, stdin string, args ...string) (string, str
 		cmd.Stdin = strings.NewReader(stdin)
 	}
 	var out, errb bytes.Buffer
-	cmd.Stdout, cmd.Stderr = &out, &errb
-	err := cmd.Run()
+	rc := 0
+	if pipes, startErr := util.StartCommand(cmd, &out, &errb); startErr != nil {
+		rc = 127
+	} else {
+		err := cmd.Wait()
+		pipes.Drain(util.CmdPipeDrainGrace)
+		if err != nil {
+			var ee *exec.ExitError
+			if errors.As(err, &ee) {
+				rc = ee.ExitCode()
+				if rc < 0 {
+					rc = 1
+				}
+			} else {
+				rc = 127
+			}
+		}
+	}
 	// A core child can rewrite the store's files (a settings fold, a context
 	// migration, a probe's discoveries), so the memoized reads read them again (#478).
 	l.storeReads = nil
-	rc := 0
-	if err != nil {
-		var ee *exec.ExitError
-		if errors.As(err, &ee) {
-			rc = ee.ExitCode()
-			if rc < 0 {
-				rc = 1
-			}
-		} else {
-			rc = 127
-		}
-	}
 	return strings.TrimRight(out.String(), "\n"), strings.TrimRight(errb.String(), "\n"), rc
 }
 
@@ -579,7 +583,7 @@ func (l *launcher) claudeHelp() string {
 	}
 	cmd := exec.Command("claude", "--help")
 	cmd.Env = util.WithoutTicketBudget(cmd.Environ())
-	help, _ := cmd.Output()
+	help, _ := util.RunCommandOutput(cmd, nil)
 	l.memo["claude --help"] = string(help)
 	return string(help)
 }

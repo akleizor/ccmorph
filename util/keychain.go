@@ -1,6 +1,7 @@
 package util
 
 import (
+	"bytes"
 	"crypto/rand"
 	"errors"
 	"fmt"
@@ -33,7 +34,13 @@ func keychainPut(ref, secret, path string) error {
 		q(strings.TrimPrefix(ref, "keychain:")) + " -w " + q(secret) + " " + q(path)
 	cmd := exec.Command("security", "-i")
 	cmd.Stdin = strings.NewReader(script + "\n")
-	if out, err := cmd.CombinedOutput(); err != nil || len(strings.TrimSpace(string(out))) > 0 {
+	var out bytes.Buffer
+	pipes, err := StartCommandCombined(cmd, &out)
+	if err == nil {
+		err = cmd.Wait()
+		pipes.Drain(CmdPipeDrainGrace)
+	}
+	if err != nil || len(strings.TrimSpace(out.String())) > 0 {
 		// The tool can echo its input, which includes the secret.
 		return errors.New("security add-generic-password failed")
 	}

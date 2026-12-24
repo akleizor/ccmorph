@@ -782,8 +782,8 @@ func startACPClient(ctx context.Context, agy, workDir string) (*acpClient, error
 	cmd.Stdin = stdinR
 	cmd.Stdout = stdoutW
 	stderr := &syncBuffer{}
-	cmd.Stderr = stderr
-	if err := cmd.Start(); err != nil {
+	pipes, err := util.StartCommand(cmd, nil, stderr)
+	if err != nil {
 		return nil, fmt.Errorf("start agy acp: %w", err)
 	}
 	started = true
@@ -809,6 +809,7 @@ func startACPClient(ctx context.Context, agy, workDir string) (*acpClient, error
 	notifyACPStart(c.pgid)
 	go func() {
 		_ = cmd.Wait()
+		pipes.Drain(util.CmdPipeDrainGrace)
 		close(c.waitDone)
 	}()
 	go c.readLoop()

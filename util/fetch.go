@@ -253,8 +253,7 @@ func curlCmd(config string, args []string) *exec.Cmd {
 // net/http when those fixtures become a loopback server.
 func curlFed(config string, args []string, errw io.Writer) (string, error) {
 	cmd := curlCmd(config, args)
-	cmd.Stderr = errw
-	b, err := cmd.Output()
+	b, err := RunCommandOutput(cmd, errw)
 	return string(b), err
 }
 

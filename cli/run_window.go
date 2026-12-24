@@ -115,7 +115,7 @@ func (l *launcher) windowEnv(name string) []string {
 func (l *launcher) coreNoCeiling(env []string, args ...string) string {
 	cmd := exec.Command(filepath.Join(l.libexec, "ccmorph-core"), args...)
 	cmd.Env = append(envDrop(os.Environ(), "CLAUDE_CODE_MAX_CONTEXT_TOKENS"), env...)
-	out, _ := cmd.Output()
+	out, _ := util.RunCommandOutput(cmd, nil)
 	return strings.TrimRight(string(out), "\n")
 }
 

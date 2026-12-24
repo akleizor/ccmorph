@@ -3,6 +3,7 @@ package adapter
 import (
 	"bufio"
 	"fmt"
+	"io"
 	"net"
 	"os"
 	"os/exec"
@@ -184,6 +185,7 @@ type proc struct {
 	cmd  *exec.Cmd
 	done chan struct{}
 	stop func() // in-process only: ends the server
+	out  *util.CmdPipes
 }
 
 func start(cmd *exec.Cmd) (*proc, error) {
@@ -193,6 +195,31 @@ func start(cmd *exec.Cmd) (*proc, error) {
 	p := &proc{cmd: cmd, done: make(chan struct{})}
 	go func() { cmd.Wait(); close(p.done) }()
 	return p, nil
+}
+
+// startWithOutput runs cmd with stdout/stderr through util.StartCommand's own
+// pipes rather than os/exec's copy goroutines. cmd.Wait then returns when the
+// direct child exits, even if a descendant inherited the pipe's write end; the
+// bounded drain that follows never gates p.done.
+func startWithOutput(cmd *exec.Cmd, stdout, stderr io.Writer) (*proc, error) {
+	pipes, err := util.StartCommand(cmd, stdout, stderr)
+	if err != nil {
+		return nil, err
+	}
+	p := &proc{cmd: cmd, done: make(chan struct{}), out: pipes}
+	go func() {
+		cmd.Wait()
+		close(p.done)
+		pipes.Drain(util.CmdPipeDrainGrace)
+	}()
+	return p, nil
+}
+
+// drainOutput waits (bounded) for output drainers to finish after a child exit.
+func (p *proc) drainOutput() {
+	if p != nil {
+		p.out.Drain(util.CmdPipeDrainGrace)
+	}
 }
 
 func (p *proc) exited() bool {
@@ -352,17 +379,11 @@ func shimGetenv(env map[string]string) func(string) string {
 // one helper per session, no child to leak. A profile that names its own hooks
 // build (CCMORPH_SHIM_HOOKS) still gets that executable, spawned. env holds the
 // shim's settings; stdout and stderr are the spawned shim's streams (nil: none).
-func startShim(hooksBin string, o shim.Options, env map[string]string, stdout, stderr *os.File) (*proc, error) {
+func startShim(hooksBin string, o shim.Options, env map[string]string, stdout, stderr io.Writer) (*proc, error) {
 	if hooksBin != "" {
 		cmd := exec.Command(hooksBin, shimArgv(o)...)
 		cmd.Env = environWith(env)
-		if stdout != nil {
-			cmd.Stdout = stdout
-		}
-		if stderr != nil {
-			cmd.Stderr = stderr
-		}
-		p, err := spawnShim(cmd)
+		p, err := spawnShim(cmd, stdout, stderr)
 		if err == nil {
 			tether(selfPath(), p, "")
 		}
@@ -449,7 +470,5 @@ func Tether(args []string) {
 			syscall.Kill(pid, syscall.SIGKILL)
 		}
 	}
-	if state != "" {
-		os.RemoveAll(state)
-	}
+	removeAdapterDirs(state)
 }

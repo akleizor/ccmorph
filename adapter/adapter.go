@@ -33,6 +33,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"os/exec"
 	"os/signal"
@@ -82,7 +83,7 @@ var (
 	freePortFn      = freePort
 	detachStdin     = true
 	profileDirs     = defaultProfileDirs()
-	spawnShim       = start
+	spawnShim       = startWithOutput
 )
 
 func selfPath() string {
@@ -183,19 +184,23 @@ func TranslatorVerdict(base, cacheDir, model, listing string) (needed, known boo
 }
 
 // runCommand runs cmd to its end or the timeout: stdout, stderr, exit code.
+// Output comes through util.StartCommand's own pipes, so a descendant holding
+// an inherited descriptor cannot keep Wait or the timeout kill past its bound.
 var runCommand = func(timeout time.Duration, cmd *exec.Cmd) (string, string, int) {
 	var stdout, stderr strings.Builder
-	cmd.Stdout, cmd.Stderr = &stdout, &stderr
-	if cmd.Start() != nil {
+	pipes, err := util.StartCommand(cmd, &stdout, &stderr)
+	if err != nil {
 		return "", "", -1
 	}
 	done := make(chan error, 1)
 	go func() { done <- cmd.Wait() }()
 	select {
 	case <-done:
+		pipes.Drain(util.CmdPipeDrainGrace)
 	case <-time.After(timeout):
 		cmd.Process.Kill()
 		<-done
+		pipes.Drain(util.CmdPipeDrainGrace)
 		return stdout.String(), "timed out", -1
 	}
 	return stdout.String(), stderr.String(), cmd.ProcessState.ExitCode()
@@ -505,8 +510,8 @@ type shimLaunch struct {
 	route      map[string]any
 	extras     map[string]string
 	key        string
-	stdout     *os.File
-	stderr     *os.File
+	stdout     io.Writer
+	stderr     io.Writer
 	shutdown   func(int)
 	shim       *atomic.Pointer[proc]
 	before     func()
@@ -536,6 +541,7 @@ func launchShim(a *cliArgs, l shimLaunch) {
 		l.shutdown(1)
 	}
 	l.shim.Store(p)
+	atExit(func() { p.drainOutput() })
 	waitReady(a, l.shutdown, p, l.probe, func(exited bool) { l.fail(p, exited) })
 	logf("%s", l.interposed)
 	printContract(a, l.opts.Port)
@@ -1000,29 +1006,16 @@ func serve(a *cliArgs, rows []Row, required, upstream, key, routeIdentity, upstr
 		return frontDirectlyFn(a, upstream, key, routeIdentity, usable, extras, randomDeviceID, modelMap)
 	}
 
-	tmpRoot := os.Getenv("TMPDIR")
-	if tmpRoot == "" {
-		tmpRoot = "/tmp"
-	}
-	state, err := os.MkdirTemp(tmpRoot, fmt.Sprintf("ccmorph-adapter-%d-", os.Getuid()))
-	if err != nil {
-		die("cannot create state directory: %v", err)
-	}
-	os.Chmod(state, 0o700)
-	atExit(func() { os.RemoveAll(state) })
-
 	port, err := freePortFn()
 	if err != nil {
 		die("no free port: %v", err)
 	}
-	conf := filepath.Join(state, "config.json")
 
 	syscall.Umask(0o077)
 	renderBase, renderProxy := upstream, upstreamProxy
 	if a.budget != nil {
 		renderBase, err = startPaidForwarder(upstream, upstreamProxy, key, env, a.budget)
 		if err != nil {
-			_ = os.RemoveAll(state)
 			fmt.Println("EXIT=cannot guard this translated endpoint; use a supported HTTP gateway or relaunch without the budget knobs")
 			return 1
 		}
@@ -1033,6 +1026,12 @@ func serve(a *cliArgs, rows []Row, required, upstream, key, routeIdentity, upstr
 		fmt.Print(marshalConfig(redactConfig(cfg)))
 		return 0
 	}
+	state, err := newAdapterConfigDir()
+	if err != nil {
+		die("cannot create config directory: %v", err)
+	}
+	atExit(func() { removeAdapterDirs(state) })
+	conf := filepath.Join(state, "config.json")
 	text := marshalConfig(cfg)
 	if err := os.WriteFile(conf, []byte(text), 0o600); err != nil {
 		die("%v", err)
@@ -1049,8 +1048,17 @@ func serve(a *cliArgs, rows []Row, required, upstream, key, routeIdentity, upstr
 		die("translator not found or not executable: %s", translator)
 	}
 
-	logPath := filepath.Join(state, "translator.log")
-	logfile, err := os.OpenFile(logPath, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, 0o666)
+	logDir, err := newAdapterLogDir(a.profile)
+	if err != nil {
+		die("cannot create log directory: %v", err)
+	}
+	atExit(func() { os.RemoveAll(logDir) })
+	if err := linkTetherState(state, logDir); err != nil {
+		os.RemoveAll(logDir)
+		die("cannot link log directory for cleanup: %v", err)
+	}
+	logPath := filepath.Join(logDir, "translator.log")
+	logfile, err := openRotatingLog(logPath, translatorLogMaxBytes, translatorLogGenerations)
 	if err != nil {
 		die("%v", err)
 	}
@@ -1062,11 +1070,11 @@ func serve(a *cliArgs, rows []Row, required, upstream, key, routeIdentity, upstr
 	if a.budget != nil {
 		cmd.Env = util.WithoutTicketBudget(os.Environ())
 	}
-	cmd.Stdout, cmd.Stderr = logfile, logfile
-	child, err := start(cmd)
+	child, err := startWithOutput(cmd, logfile, logfile)
 	if err != nil {
 		die("cannot start translator %s: %v", translator, err)
 	}
+	atExit(func() { child.drainOutput() })
 	tether(selfPath(), child, state)
 
 	var shimProc atomic.Pointer[proc]
