@@ -1,8 +1,10 @@
 package cli
 
-// Guard for the GH-1705 extraction: the numbered-selection unit must live in
-// ui_numbered.go, sole-use helpers with it, while the pre-existing cli tests
-// keep exercising its behavior untouched.
+// Guard for the GH-1705 extraction as redrawn by GH-1758: the numbered-menu
+// unit spans ui_numbered.go (the interactive painting and key loops with the
+// sole-use declarations that serve them) and ui_numbered_helpers.go (the pure
+// helpers), each declaration resolving in its named file, while the
+// pre-existing cli tests keep exercising its behavior untouched.
 
 import (
 	"go/ast"
@@ -14,21 +16,17 @@ import (
 	"testing"
 )
 
-// numberedUnitDecls are the declarations the GH-1705 extraction moves out of
-// ui.go into ui_numbered.go: the six numbered-menu helpers the issue names,
-// plus the declarations that serve only them — the numberMode type with its
-// three paint modes (what numberList and numbered branch on), numberMiss
-// (what a failed answer hears, printed by both loops), numberKeysHint (what
-// numberedKeys echoes under its question), inputEndedStatus (what both
-// numbered loops read an ended input as) and the receiptHeight method (what
-// numbered's fold erases a round with, #449). A method is keyed by receiver
-// and name so the guard proves the method, not a same-named free function.
+// numberedUnitDecls are the declarations of the interactive half of the
+// numbered-menu unit: the six declarations #1705 moved out of ui.go that
+// #1758 left in ui_numbered.go — the painting and key loops, the hint
+// numberedKeys echoes, and the receiptHeight method what numbered's fold
+// erases a round with (#449). A method is keyed by receiver and name so the
+// guard proves the method, not a same-named free function. The pure-helper
+// half is pinned to ui_numbered_helpers.go by its sibling guard in
+// ui_numbered_helpers_test.go.
 var numberedUnitDecls = []string{
-	"func numberWindow", "method uiTheme.numberList", "func numberPrompt",
-	"func matchRows", "method uiTheme.numbered", "method uiTheme.numberedKeys",
-	"type numberMode", "const numberPipe", "const numberDumb", "const numberFold",
-	"const numberMiss", "const numberKeysHint", "func inputEndedStatus",
-	"method uiTheme.receiptHeight",
+	"method uiTheme.numberList", "method uiTheme.numbered", "method uiTheme.numberedKeys",
+	"const numberKeysHint", "method uiTheme.receiptHeight",
 }
 
 // numberedParsePackage parses the non-test files of this directory as one
@@ -96,11 +94,12 @@ func numberedDeclNames(d ast.Decl) []string {
 }
 
 // TestUINumberedLayoutLivesInUINumbered is the record of the boundary #1705
-// draws: every declaration of the numbered-selection unit resolves in
-// ui_numbered.go and nowhere else, the file belongs to package cli, and it
-// declares no exported symbol — the extraction stays mechanical and adds no
-// surface. Before the move ui_numbered.go is not part of the package, so
-// this test fails on the pre-change tree.
+// draws and #1758 redraws: every declaration of the interactive half resolves
+// in ui_numbered.go and nowhere else; the pure-helper half is pinned to
+// ui_numbered_helpers.go by its sibling guard. Both files belong to package
+// cli, and neither declares an exported symbol — the extraction stays
+// mechanical and adds no surface. Before either move its file is not part of
+// the package, so this test fails on a tree missing it.
 func TestUINumberedLayoutLivesInUINumbered(t *testing.T) {
 	t.Parallel()
 	_, files, err := numberedParsePackage()
@@ -113,6 +112,10 @@ func TestUINumberedLayoutLivesInUINumbered(t *testing.T) {
 	numbered := files["ui_numbered.go"]
 	if numbered == nil {
 		t.Fatal("ui_numbered.go is not part of package cli")
+	}
+	helpers := files["ui_numbered_helpers.go"]
+	if helpers == nil {
+		t.Fatal("ui_numbered_helpers.go is not part of package cli")
 	}
 	declared := map[string]string{}
 	for file, f := range files {
@@ -127,25 +130,30 @@ func TestUINumberedLayoutLivesInUINumbered(t *testing.T) {
 			t.Errorf("%s is declared in %q, want ui_numbered.go", want, at)
 		}
 	}
-	// The moved unit is not a surface: it declares no exported symbol.
-	for _, d := range numbered.Decls {
-		switch d := d.(type) {
-		case *ast.FuncDecl:
-			if d.Name.IsExported() {
-				t.Errorf("ui_numbered.go declares exported func %s", d.Name.Name)
-			}
-		case *ast.GenDecl:
-			for _, s := range d.Specs {
-				var ids []*ast.Ident
-				switch s := s.(type) {
-				case *ast.TypeSpec:
-					ids = []*ast.Ident{s.Name}
-				case *ast.ValueSpec:
-					ids = s.Names
+	// The moved unit is not a surface: neither file declares an exported symbol.
+	for _, f := range []struct {
+		name string
+		f    *ast.File
+	}{{"ui_numbered.go", numbered}, {"ui_numbered_helpers.go", helpers}} {
+		for _, d := range f.f.Decls {
+			switch d := d.(type) {
+			case *ast.FuncDecl:
+				if d.Name.IsExported() {
+					t.Errorf("%s declares exported func %s", f.name, d.Name.Name)
 				}
-				for _, id := range ids {
-					if id.IsExported() {
-						t.Errorf("ui_numbered.go declares exported %s", id.Name)
+			case *ast.GenDecl:
+				for _, s := range d.Specs {
+					var ids []*ast.Ident
+					switch s := s.(type) {
+					case *ast.TypeSpec:
+						ids = []*ast.Ident{s.Name}
+					case *ast.ValueSpec:
+						ids = s.Names
+					}
+					for _, id := range ids {
+						if id.IsExported() {
+							t.Errorf("%s declares exported %s", f.name, id.Name)
+						}
 					}
 				}
 			}
@@ -154,8 +162,9 @@ func TestUINumberedLayoutLivesInUINumbered(t *testing.T) {
 }
 
 // TestUINumberedUnitKeepsNoSoleUseHelper closes the class the layout list can
-// miss: a private helper that lives outside ui_numbered.go yet is reached only
-// from production code inside it belongs to the unit and must move with it.
+// miss: a private helper that lives outside the unit's files (ui_numbered.go
+// and, since #1758, ui_numbered_helpers.go) yet is reached only from
+// production code inside them belongs to the unit and must move with it.
 // Any unexported top-level declaration elsewhere in package cli with that
 // shape fails here, so an extraction cannot leave one behind the way #1700's
 // first cut left the label method. Reference tracking is syntactic: a method
@@ -262,8 +271,12 @@ func TestUINumberedUnitKeepsNoSoleUseHelper(t *testing.T) {
 			return true
 		})
 	}
+	// The unit's files after #1758: the interactive half and the pure half.
+	// A declaration in neither, reached from production code only in them,
+	// is a straggler of the unit.
+	inUnit := map[string]bool{"ui_numbered.go": true, "ui_numbered_helpers.go": true}
 	for key, at := range candidates {
-		if at == "ui_numbered.go" {
+		if inUnit[at] {
 			continue
 		}
 		var refs map[string]bool
@@ -277,12 +290,12 @@ func TestUINumberedUnitKeepsNoSoleUseHelper(t *testing.T) {
 		}
 		stranded := true
 		for file := range refs {
-			if file != "ui_numbered.go" {
+			if !inUnit[file] {
 				stranded = false
 			}
 		}
 		if stranded {
-			t.Errorf("%s is declared in %s but production code reaches it only from ui_numbered.go: it belongs to the moved unit", key, at)
+			t.Errorf("%s is declared in %s but production code reaches it only from the numbered-menu unit: it belongs to the moved unit", key, at)
 		}
 	}
 }
