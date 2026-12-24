@@ -2314,9 +2314,12 @@ One route, in order:
    fallback.
 
 A refused subscription quota waits until the spent covering window resets (auth
-refusals back off 15 minutes). Errors, timeouts and empty answers pause only
-that router profile and model for 15 minutes. Cancellation pauses nothing.
-`dispatch` retries once on an account refusal before tool use. `ccmorph router report`
+refusals back off 15 minutes). A non-subscription quota refusal that reports an
+exhausted shared balance (such as a 429 "insufficient balance") backs off its
+whole provider for 15 minutes; other gateway refusals, errors, timeouts and
+empty answers pause only that router profile and model for 15 minutes.
+Cancellation pauses nothing. `dispatch` retries once on an account refusal
+before tool use. `ccmorph router report`
 checks real traffic by pool: reserved profiles take no calls, enabled
 subscriptions with available runway (`R >= 1` or unread) are not starved when
 traffic ran, and at most a fifth of routes fail. Settled ledger rows drop their `brief`; background maintenance

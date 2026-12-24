@@ -377,7 +377,7 @@ func Dispatch(ctx context.Context, r Request, cwd string) Outcome {
 		}
 		o.Out, o.Status = w.out, w.status
 		if hard != "" {
-			if hint := complete(c, job, "", hard); hint != "" {
+			if hint := complete(c, job, w.answer+"\n"+w.errText+"\n"+w.apiError, hard); hint != "" {
 				o.Hints = append(o.Hints, hint)
 			}
 			ledgerUpdate(job, Row{"outcome": "error", "failure": hard, "exit_code": w.status})
@@ -755,6 +755,9 @@ var (
 		{"timeout", regexp.MustCompile(`(?i)\b(?:timed?\s*out|timeout|deadline exceeded)\b`)},
 	}
 	cliErrorPrefix = regexp.MustCompile(`(?i)^\s*(?:(?:api )?(?:error|failed)\s*:|monthly budget cap\b)`)
+	// A provider balance is shared: unlike an ordinary rate limit, "insufficient
+	// balance" means no model behind that account can serve anything.
+	balanceExhausted = regexp.MustCompile(`(?i)\binsufficient[\s_-]+(?:balance|funds?)\b|\b(?:no|zero|empty)\s+(?:account\s+)?balance\b|\bout\s+of\s+(?:balance|credits?|funds?)\b|\b(?:account\s+)?balance\b[^.\n]{0,24}\b(?:too\s+low|low|exhausted|depleted|empty|zero)\b|\b(?:credits?|funds?)\s+(?:are\s+|is\s+)?(?:exhausted|depleted|too\s+low|empty|zero)\b|\btop\s+up\s+(?:your\s+)?(?:account|balance|credits?)\b`)
 )
 
 // hardFailure detects structured protocol/transport failures (HTTP 429/401/403,
@@ -828,7 +831,7 @@ func complete(c Config, id, text, hard string) string {
 	return completeWithUsage(c, id, text, hard, turnUsage{})
 }
 
-func completeWithUsage(c Config, id, _, hard string, usage turnUsage) string {
+func completeWithUsage(c Config, id, text, hard string, usage turnUsage) string {
 	var row Row
 	for _, r := range readRows(ledgerPath()) {
 		if r.matches(id) {
@@ -900,6 +903,13 @@ func completeWithUsage(c Config, id, _, hard string, usage turnUsage) string {
 	if matched == nil || matched.Class != "subscription" {
 		if pool != "" {
 			profile = pool
+		}
+		if hard == "quota" && balanceExhausted.MatchString(text) {
+			// One shared balance behind every model on this provider: another
+			// model on the same account cannot answer the retry.
+			markUnavailable(profile, now+modelBackoff)
+			settle(Row{"outcome": hard, "finished": now})
+			return fmt.Sprintf("router: %s backed off after %s; retry the same brief at the same tier on the next profile.", profile, hard)
 		}
 		markUnavailable(profile+"/"+model, now+modelBackoff)
 		settle(Row{"outcome": hard, "finished": now})
