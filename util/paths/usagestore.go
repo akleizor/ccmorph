@@ -354,7 +354,7 @@ func ReadUsageArchive(dayPath string) ([]UsageArchiveRow, error) {
 		// garbage, not a promise. Every first sight of it — reader or compactor,
 		// under the store's locks — heals the day by clearing the garbage. A
 		// folder that is not there is a different damage and stays an error.
-		if info, err := os.Stat(strings.TrimSuffix(dayPath, ".jsonl")); err == nil && info.IsDir() {
+		if IsDir(strings.TrimSuffix(dayPath, ".jsonl")) {
 			_ = os.Remove(dayPath + ".idx")
 			return nil, nil
 		}
