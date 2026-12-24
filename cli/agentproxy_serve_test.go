@@ -6,6 +6,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
 	"syscall"
@@ -35,9 +36,17 @@ func proxyFixture(t *testing.T, confs map[string]string) (*launcher, *agentHop, 
 			t.Fatal(err)
 		}
 	}
+	bridge := exec.Command("sleep", "60")
+	if err := bridge.Start(); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		_ = bridge.Process.Kill()
+		_ = bridge.Wait()
+	})
 	count := filepath.Join(libexec, "starts")
 	core := "#!/bin/sh\n[ \"$2\" = bridge-start ] || exit 1\necho x >> '" + count + "'\n" +
-		"printf 'PID=%s\\nPORT=4242\\nKEY=k-bridge\\nTMPDIR=%s\\n' $$ '" + libexec + "/ccmorph-bridge-x'\n"
+		"printf 'PID=%s\\nPORT=4242\\nKEY=k-bridge\\nTMPDIR=%s\\n' '" + strconv.Itoa(bridge.Process.Pid) + "' '" + libexec + "/ccmorph-bridge-x'\n"
 	if err := os.WriteFile(filepath.Join(libexec, "ccmorph-core"), []byte(core), 0o755); err != nil {
 		t.Fatal(err)
 	}
