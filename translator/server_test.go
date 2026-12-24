@@ -11,7 +11,7 @@ import (
 	"sync/atomic"
 	"testing"
 
-	"github.com/akleizor/ccmorph/shim"
+	"github.com/akleizor/ccmorph/util/paths"
 )
 
 func publish(t *testing.T, s *server, cfg Config) {
@@ -20,7 +20,7 @@ func publish(t *testing.T, s *server, cfg Config) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err = shim.AtomicWrite(s.path, b, 0o600, ".route-"); err != nil {
+	if err = paths.AtomicWrite(paths.WriteIn{Path: s.path, Temp: ".route-", Data: b, Mode: 0o600}); err != nil {
 		t.Fatal(err)
 	}
 }

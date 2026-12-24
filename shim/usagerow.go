@@ -959,7 +959,7 @@ func writeCursor(path string, c cursor) {
 	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
 		return
 	}
-	AtomicWrite(path, data, 0o600, filepath.Base(path)+".*.tmp")
+	paths.AtomicWrite(paths.WriteIn{Path: path, Temp: filepath.Base(path) + ".*.tmp", Data: data, Mode: 0o600})
 }
 
 // startTranscript marks where this launch begins reading path, for a transcript

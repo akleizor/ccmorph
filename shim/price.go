@@ -295,7 +295,7 @@ func (b *priceBook) refresh() {
 	b.set(models)
 	if data, err := jsonv2.Marshal(priceCache{b.host, b.now().Unix(), models}); err == nil {
 		os.MkdirAll(filepath.Dir(b.path), 0o700)
-		AtomicWrite(b.path, data, 0o600, filepath.Base(b.path)+".*.tmp")
+		paths.AtomicWrite(paths.WriteIn{Path: b.path, Temp: filepath.Base(b.path) + ".*.tmp", Data: data, Mode: 0o600})
 	}
 }
 

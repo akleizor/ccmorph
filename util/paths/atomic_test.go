@@ -105,3 +105,22 @@ func TestAtomicWriteGuardRefusalLeavesTheTargetAsItWas(t *testing.T) {
 		t.Fatalf("a refused write left its temp behind: %v", entries)
 	}
 }
+
+// A rename that cannot land leaves the target as it was and no temp behind:
+// the half-written file beside the target is what a truncate-in-place write
+// leaves when it dies midway, the corruption every caller guards against.
+func TestAtomicWriteRemovesItsTempWhenTheRenameFails(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "target.json")
+	// A directory where the file belongs: renaming a file over it always fails.
+	if err := os.Mkdir(path, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := AtomicWrite(WriteIn{Path: path, Temp: ".prefix.", Data: []byte("body"), Mode: 0o600}); err == nil {
+		t.Fatal("renaming a file over a directory must fail")
+	}
+	entries, err := os.ReadDir(dir)
+	if err != nil || len(entries) != 1 || !entries[0].IsDir() {
+		t.Fatalf("a failed write left its temp behind: %v", entries)
+	}
+}

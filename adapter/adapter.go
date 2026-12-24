@@ -607,7 +607,7 @@ func writeActiveRows(conf string, rows []Row) error {
 	if err != nil {
 		return err
 	}
-	return shim.AtomicWrite(activeRowsFile(conf), data, 0o600, ".rows-")
+	return paths.AtomicWrite(paths.WriteIn{Path: activeRowsFile(conf), Temp: ".rows-", Data: data, Mode: 0o600})
 }
 
 func parseActiveRows(data []byte) []Row {
@@ -924,7 +924,7 @@ func ensureConfig(a *cliArgs, required, upstream, key, routeIdentity, cacheFile,
 	rows = mergeActiveRows(rows, parseActiveRows(prevActive), required)
 	rendered := render(rows, key, a.ensurePort, upstream, upstreamProxy, shimBinary, environWith(extras))
 	replace := func(data []byte) error {
-		return shim.AtomicWrite(conf, data, 0o600, ".route-")
+		return paths.AtomicWrite(paths.WriteIn{Path: conf, Temp: ".route-", Data: data, Mode: 0o600})
 	}
 	// Any failure or timeout from here restores the previous config and active
 	// rows sidecar so no exit leaves the running translator on the new config.
@@ -934,7 +934,7 @@ func ensureConfig(a *cliArgs, required, upstream, key, routeIdentity, cacheFile,
 		replace(previous)
 		switch {
 		case activeErr == nil:
-			shim.AtomicWrite(activeRowsFile(conf), prevActive, 0o600, ".rows-")
+			paths.AtomicWrite(paths.WriteIn{Path: activeRowsFile(conf), Temp: ".rows-", Data: prevActive, Mode: 0o600})
 		case errors.Is(activeErr, os.ErrNotExist):
 			os.Remove(activeRowsFile(conf))
 		}

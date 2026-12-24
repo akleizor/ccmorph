@@ -15,6 +15,7 @@ import (
 
 	"github.com/akleizor/ccmorph/profile"
 	"github.com/akleizor/ccmorph/shim"
+	"github.com/akleizor/ccmorph/util/paths"
 )
 
 const (
@@ -573,7 +574,7 @@ func writeCache(cache, base string, rows []Row) error {
 		RefusalVerdicts int    `json:"refusal_verdicts"`
 		Rows            []Row  `json:"rows"`
 	}{base, "/v1/messages", thinkingProbeVersion, refusalVerdicts, rows})
-	return shim.AtomicWrite(cache, bytes.TrimRight(buf.Bytes(), "\n"), 0o600, ".cls.")
+	return paths.AtomicWrite(paths.WriteIn{Path: cache, Temp: ".cls.", Data: bytes.TrimRight(buf.Bytes(), "\n"), Mode: 0o600})
 }
 
 // pyOSError spells an os error the way Python's OSError str does for the cases
