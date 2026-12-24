@@ -127,8 +127,8 @@ func NormalizePluginIndex(homeDir, profileDir string) bool {
 		if err != nil {
 			return err
 		}
-		return AtomicWrite(path, "."+filepath.Base(path)+".",
-			[]byte(string(ordjson.Marshal(data, true))+"\n"), fi.Mode().Perm(), true)
+		return paths.AtomicWrite(paths.WriteIn{Path: path, Temp: "." + filepath.Base(path) + ".*",
+			Data: []byte(string(ordjson.Marshal(data, true)) + "\n"), Mode: fi.Mode().Perm(), Sync: true})
 	}
 	known := filepath.Join(plugins, "known_marketplaces.json")
 	if v, err := loadJSON(known); err == nil {
@@ -499,7 +499,7 @@ func UnwireStatusline(path string, owned ...string) error {
 		return nil
 	}
 	doc.Delete("statusLine")
-	return AtomicWrite(path, ".sl.", []byte(string(ordjson.Marshal(doc, true))+"\n"), 0o600, false)
+	return paths.AtomicWrite(paths.WriteIn{Path: path, Temp: ".sl.*", Data: []byte(string(ordjson.Marshal(doc, true)) + "\n"), Mode: 0o600})
 }
 
 var commandArgs = regexp.MustCompile(`(?s)<command-args>(.*?)</command-args>`)

@@ -453,7 +453,7 @@ func atomicWrite(path, content string) error {
 	if err := os.Chmod(dir, 0o700); err != nil {
 		return err
 	}
-	return util.AtomicWrite(path, ".ccmorph.tmp.", []byte(content), 0o600, false)
+	return paths.AtomicWrite(paths.WriteIn{Path: path, Temp: ".ccmorph.tmp.*", Data: []byte(content), Mode: 0o600})
 }
 
 // modelMenu is `ccmorph _menu [profile]`: the model picker, chained from the

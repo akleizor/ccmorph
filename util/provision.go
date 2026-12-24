@@ -46,7 +46,7 @@ func loadObj(path string, def *ordjson.Obj) (*ordjson.Obj, error) {
 }
 
 func atomicJSON(path string, data *ordjson.Obj) error {
-	return AtomicWrite(path, ".ccmorph.", append(ordjson.Marshal(data, false), '\n'), 0o600, true)
+	return paths.AtomicWrite(paths.WriteIn{Path: path, Temp: ".ccmorph.*", Data: append(ordjson.Marshal(data, false), '\n'), Mode: 0o600, Sync: true})
 }
 
 // baseClaudeJSONs is where the base install keeps its .claude.json: the home

@@ -13,6 +13,7 @@ import (
 
 	"github.com/akleizor/ccmorph/ctxwindow"
 	"github.com/akleizor/ccmorph/profile"
+	"github.com/akleizor/ccmorph/util/paths"
 )
 
 // A credential held in a keychain is written in the conf as "keychain:<account>",
@@ -219,7 +220,7 @@ func keychainMoveFields(conf, name, path, old, text string, before map[string]st
 	if err != nil {
 		return fmt.Errorf("ccmorph: %s: %v", name, err)
 	}
-	if err := AtomicWrite(conf, ".keychain-tmp.", []byte(strings.Join(lines, "\n")), fi.Mode().Perm(), true); err != nil {
+	if err := paths.AtomicWrite(paths.WriteIn{Path: conf, Temp: ".keychain-tmp.*", Data: []byte(strings.Join(lines, "\n")), Mode: fi.Mode().Perm(), Sync: true}); err != nil {
 		return fmt.Errorf("ccmorph: %s: %v", name, err)
 	}
 	committed = true

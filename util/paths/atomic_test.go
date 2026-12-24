@@ -77,6 +77,22 @@ func TestAtomicWriteModePoliciesUnderAUmask(t *testing.T) {
 	}
 }
 
+// An explicit mode 0 is a mode, not "none": the file lands 0000, with or
+// without the fsync, as this write always left it (#521).
+func TestAtomicWriteKeepsAnExplicitZeroMode(t *testing.T) {
+	for _, sync := range []bool{false, true} {
+		path := filepath.Join(t.TempDir(), "target.json")
+		if err := AtomicWrite(WriteIn{Path: path, Temp: ".x.*", Data: []byte("body"), Mode: 0, Sync: sync}); err != nil {
+			t.Fatal(err)
+		}
+		// Not ReadFile: a 0000 file is unreadable unless the runner is root.
+		st, err := os.Stat(path)
+		if err != nil || st.Mode().Perm() != 0 || st.Size() != 4 {
+			t.Fatal(sync, err, st)
+		}
+	}
+}
+
 // A guard that refuses is the conf rewrite's last look at the file it is
 // about to replace: the rename must not happen, the target stays as it was,
 // no temp is left behind, and the refusal is the write's result.

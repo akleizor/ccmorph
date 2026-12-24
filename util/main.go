@@ -10,7 +10,6 @@ import (
 	"os"
 
 	"github.com/akleizor/ccmorph/ordjson"
-	"github.com/akleizor/ccmorph/util/paths"
 )
 
 type verb func(args []string, in io.Reader, out, errw io.Writer) int
@@ -56,14 +55,6 @@ func Main(args []string, in io.Reader, out, errw io.Writer) int {
 func jsonOut(v any) string { return string(ordjson.Marshal(v, false)) }
 
 func asObj(v any) *ordjson.Obj { o, _ := v.(*ordjson.Obj); return o }
-
-// AtomicWrite replaces path through a same-dir temp file, renamed into place:
-// prefix is the temp's name prefix, mode the replaced file's mode, and sync
-// fsyncs the temp before the rename. The dance itself is paths.AtomicWrite's;
-// this is the shape util's callers keep.
-func AtomicWrite(path, prefix string, data []byte, mode os.FileMode, sync bool) error {
-	return paths.AtomicWrite(paths.WriteIn{Path: path, Temp: prefix + "*", Data: data, Mode: mode, Sync: sync})
-}
 
 // loadJSON reads and decodes a file like json.load(open(path)).
 func loadJSON(path string) (any, error) {

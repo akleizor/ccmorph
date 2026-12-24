@@ -253,5 +253,5 @@ func WithholdFatal(path string, rows []string, launched string) {
 	}
 	doc.Set("availableModels", kept)
 	data := string(ordjson.Marshal(doc, true)) + "\n"
-	AtomicWrite(path, ".ovl.", []byte(data), 0o600, false)
+	paths.AtomicWrite(paths.WriteIn{Path: path, Temp: ".ovl.*", Data: []byte(data), Mode: 0o600})
 }

@@ -46,7 +46,7 @@ func rewriteJSON(profiles, name, path string, mutate func(doc *ordjson.Obj) bool
 	return rewriteProfileJSON(profiles, name, path, func(doc *ordjson.Obj) (bool, error) {
 		return mutate(doc), nil
 	}, func(path string, doc *ordjson.Obj) error {
-		return AtomicWrite(path, ".proj.", ordjson.Marshal(doc, true), 0o600, false)
+		return paths.AtomicWrite(paths.WriteIn{Path: path, Temp: ".proj.*", Data: ordjson.Marshal(doc, true), Mode: 0o600})
 	})
 }
 
