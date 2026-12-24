@@ -145,7 +145,7 @@ func (d BridgeDriver) CheckPrereq(dir, name string) (path, refusal string) {
 	if paths.IsSymlink(auth) {
 		return "", "auth directory for '" + name + "' is a symlink, refusing: " + auth
 	}
-	if fi, err := os.Stat(auth); err != nil || !fi.IsDir() {
+	if !paths.IsDir(auth) {
 		return "", "no auth directory for '" + name + "' — run: ccmorph login " + name
 	}
 	return bin, ""

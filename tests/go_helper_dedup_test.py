@@ -1377,3 +1377,179 @@ def test_the_stat_calls_that_keep_their_answer_are_untouched_issue_1767():
                 "the discarded-answer checks; a call that inspects FileInfo or "
                 "distinguishes os.ErrNotExist keeps its os.Stat")
             assert not stat_existence_checks(spelling + "\n"), spelling
+
+
+# GH-1770: the same discarded-answer shape re-spelled "is this a directory" and
+# "is this a regular file" — `if fi, err := os.Stat(p); <gate asking fi only>`
+# — five and one time across cli/context.go, cli/rm.go, cli/doctor.go,
+# cli/main_help.go, util/bridgedriver.go and util/migrate.go, and the pure
+# existence shape two more times in cli/context.go. Each question has one
+# definition: paths.IsDir, paths.IsFile and paths.Exists. A call that keeps an
+# answer — reads FileInfo beyond the predicate (Size, Perm), asks os.Lstat (no
+# symlink follow), or distinguishes an error kind (os.IsNotExist,
+# errors.Is(..., os.ErrNotExist)) — is not that question and keeps its os.Stat;
+# the guard exempts those shapes. The sweep covers the issue's six files: the
+# same inline shapes still stand in router/run.go, shim/sidecar.go,
+# shim/usagerow.go, util/paths/usagestore.go, adapter/adapter.go, cli/launch.go
+# and ctxwindow/migrate.go, and converting them is beyond this issue, so the
+# ban holds the six files GH-1770 consolidated.
+STAT_ISDIR = re.compile(r'\b(\w+)\s*,\s*\w+\s*:?=\s*os\.Stat\([^;{]*\)\s*;\s*([^{}]*)')
+PREDICATE_FILES = ("cli/context.go", "cli/rm.go", "cli/doctor.go",
+                   "cli/main_help.go", "util/bridgedriver.go", "util/migrate.go")
+
+
+def stat_predicates(text):
+    """Line numbers of os.Stat calls whose FileInfo answers only IsDir/IsRegular,
+    comments blanked. A gate that reads the FileInfo beyond the predicate (the
+    size, the mode bits) keeps its os.Stat, so it is not named."""
+    code = GO_COMMENT.sub(lambda m: re.sub(r'[^\n]', ' ', m.group()), text)
+    hits = []
+    for m in STAT_ISDIR.finditer(code):
+        info, gate = m.group(1), m.group(2)
+        asked = [info + ".IsDir()", info + ".Mode().IsRegular()"]
+        if not any(q in gate for q in asked):
+            continue
+        rest = gate
+        for q in asked:
+            rest = rest.replace(q, "")
+        if re.search(r'\b' + re.escape(info) + r'\.', rest):
+            continue
+        hits.append(code.count("\n", 0, m.start()) + 1)
+    return hits
+
+
+def stat_path_predicates(text):
+    """Line numbers of the os.Stat spellings GH-1770 consolidated: the pure
+    existence check and the IsDir/IsFile predicates, both answers discarded."""
+    return sorted(stat_existence_checks(text) + stat_predicates(text))
+
+
+def test_path_predicates_go_through_paths_helpers_issue_1770():
+    offenders = [f"{rel}:{n}" for rel in PREDICATE_FILES
+                 for n in stat_path_predicates((ROOT / rel).read_text())]
+    assert not offenders, (
+        "a path predicate is hand-spelled as a discarded os.Stat again in a "
+        "file GH-1770 consolidated (they are paths.Exists, paths.IsDir and "
+        "paths.IsFile; calls that keep an answer — FileInfo reads, os.Lstat, "
+        "os.IsNotExist / errors.Is(err, os.ErrNotExist) — keep their os.Stat): "
+        + "; ".join(offenders))
+
+
+STAT_PREDICATE_SHAPES = {
+    "the isdir err==nil gate": "if fi, err := os.Stat(auth); err == nil && fi.IsDir() {\n",
+    "the isdir err!=nil gate": "if fi, err := os.Stat(r); err != nil || !fi.IsDir() {\n",
+    "the isdir gate with short names": "if s, e := os.Stat(p); e != nil || !s.IsDir() {\n",
+    "the isdir gate behind another condition": "if fi, err := os.Stat(oldA); ok && err == nil && fi.IsDir() {\n",
+    "the isfile gate": "if fi, err := os.Stat(p); err == nil && fi.Mode().IsRegular() {\n",
+    "the isfile gate negated": "if fi, err := os.Stat(p); err != nil || !fi.Mode().IsRegular() {\n",
+    "the assignment, not declaration": "fi, err = os.Stat(p); err != nil || !fi.IsDir()\n",
+}
+STAT_PREDICATE_EXEMPT = {
+    "a call whose FileInfo also answers for the size":
+        "if fi, err := os.Stat(p); err == nil && fi.IsDir() && fi.Size() > 0 {\n",
+    "a call that reads the mode bits":
+        "if fi, err := os.Stat(bin); err != nil || fi.Mode().Perm()&0o111 == 0 {\n",
+    "an os.Lstat gate, a different question":
+        "if fi, err := os.Lstat(d); err == nil && fi.IsDir() {\n",
+    "a call that distinguishes a missing path":
+        "if _, err := os.Stat(base); errors.Is(err, os.ErrNotExist) {\n",
+    "paths.IsDir's own definition":
+        "func IsDir(path string) bool {\n\tfi, err := os.Stat(path)\n\treturn err == nil && fi.IsDir()\n}\n",
+    "the predicate asked once, through paths": "if paths.IsDir(home) {\n",
+    "a comment quoting the old shape": "// if fi, err := os.Stat(p); err == nil && fi.IsDir() {\n",
+}
+
+
+@pytest.mark.parametrize("shape", sorted(STAT_PREDICATE_SHAPES))
+def test_the_path_predicate_guard_reads_every_shape_issue_1770(shape):
+    assert stat_predicates(STAT_PREDICATE_SHAPES[shape]), f"{shape} is no longer named"
+
+
+@pytest.mark.parametrize("shape", sorted(STAT_PREDICATE_EXEMPT))
+def test_a_stat_call_that_keeps_its_answer_stays_exempt_issue_1770(shape):
+    assert not stat_predicates(STAT_PREDICATE_EXEMPT[shape]), f"{shape} is named"
+
+
+@pytest.mark.parametrize("path, fixed, original", [
+    pytest.param("cli/context.go",
+                 '\tif !paths.Exists(l.policy) {\n\t\treturn "75", true',
+                 '\tif _, err := os.Stat(l.policy); err != nil {\n\t\treturn "75", true',
+                 id="compaction-percent-policy-gate"),
+    pytest.param("cli/context.go",
+                 '\tif !paths.Exists(l.policy) {\n\t\tpolicyPct = "75"',
+                 '\tif _, err := os.Stat(l.policy); err != nil {\n\t\tpolicyPct = "75"',
+                 id="diagnostics-policy-gate"),
+    pytest.param("cli/rm.go",
+                 "\t\tif paths.IsDir(auth) {",
+                 "\t\tif fi, err := os.Stat(auth); err == nil && fi.IsDir() {",
+                 id="rm-auth-dir-removal"),
+    pytest.param("cli/rm.go",
+                 "\tif ok && paths.IsDir(oldA) {",
+                 "\tif fi, err := os.Stat(oldA); ok && err == nil && fi.IsDir() {",
+                 id="mv-auth-dir-rename"),
+    pytest.param("cli/doctor.go",
+                 "\t\t\t\tif !paths.IsDir(p) {",
+                 "\t\t\t\tif s, e := os.Stat(p); e != nil || !s.IsDir() {",
+                 id="doctor-dangling-symlink-home"),
+    pytest.param("cli/main_help.go",
+                 "\t\tif paths.IsFile(p) {",
+                 "\t\tif fi, err := os.Stat(p); err == nil && fi.Mode().IsRegular() {",
+                 id="profile-template-regular-file"),
+    pytest.param("util/bridgedriver.go",
+                 "\tif !paths.IsDir(auth) {",
+                 "\tif fi, err := os.Stat(auth); err != nil || !fi.IsDir() {",
+                 id="check-prereq-auth-dir"),
+    pytest.param("util/migrate.go",
+                 "\tif !paths.IsDir(r) {",
+                 "\tif fi, err := os.Stat(r); err != nil || !fi.IsDir() {",
+                 id="physdir-evaluated-root"),
+])
+def test_the_path_predicate_guard_rejects_a_reversion_issue_1770(tmp_path, path, fixed, original):
+    source = (ROOT / path).read_text()
+    assert source.count(fixed) == 1, f"update the reversion for {path}"
+    candidate = tmp_path / path
+    candidate.parent.mkdir(parents=True)
+    candidate.write_text(source)
+    assert not stat_path_predicates(candidate.read_text()), f"{path} already spells the ban"
+    candidate.write_text(source.replace(fixed, original, 1))
+    assert stat_path_predicates(candidate.read_text()), f"reverting {path} is not named"
+
+
+# The calls GH-1770 deliberately left alone, as the tree holds them today: each
+# keeps an answer paths.IsDir, paths.IsFile or paths.Exists would throw away —
+# a FileInfo read, an os.Lstat answer (no symlink follow) or a distinguished
+# error kind. This fails on a tree that over-applied the sweep: a converted
+# call drops the answer and vanishes from the file.
+PREDICATE_INSPECT_SITES = {
+    "cli/context.go": [
+        "if fi, err := os.Stat(bin); err != nil || fi.Mode().Perm()&0o111 == 0 {",
+        "if fi, err := os.Lstat(settings); err != nil || !fi.Mode().IsRegular() || !paths.IsFile(l.conf(name)) {",
+    ],
+    "cli/rm.go": [
+        "if fi, err := os.Lstat(projects); err == nil && fi.IsDir() && !paths.IsSymlink(p) {",
+        "if fi, err := os.Lstat(d); err == nil && fi.IsDir() {",
+    ],
+    "cli/doctor.go": [
+        "if _, err := os.Lstat(l.profileDirs); err != nil && paths.IsDir(legacy) && !paths.IsSymlink(legacy) {",
+    ],
+    "util/bridgedriver.go": [
+        "_, err := os.Stat(executable)",
+        "return os.IsNotExist(err)",
+    ],
+    "util/migrate.go": [
+        "if fi2, err := os.Stat(name); err != nil || fi2.Size() != fi.Size() {",
+        "if err != nil || !sa.Mode().IsRegular() {",
+        "if err != nil || !sb.Mode().IsRegular() || sa.Size() != sb.Size() {",
+    ],
+}
+
+
+def test_the_stat_calls_that_keep_their_answer_are_untouched_issue_1770():
+    for rel, spellings in PREDICATE_INSPECT_SITES.items():
+        text = (ROOT / rel).read_text()
+        for spelling in spellings:
+            assert spelling in text, (
+                f"{rel} no longer spells `{spelling}`: GH-1770 consolidated only "
+                "the discarded-answer checks; a call that inspects FileInfo, "
+                "asks os.Lstat or distinguishes an error kind keeps its os.Stat")
+            assert not stat_path_predicates(spelling + "\n"), spelling
