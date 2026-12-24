@@ -820,7 +820,7 @@ const legacySpillMarker = ".spill-names-renamed"
 // only the rare held+miss spill scan calls it, so a normal pass never pays.
 func migrateOldSpills(dir string) {
 	marker := filepath.Join(dir, legacySpillMarker)
-	if _, err := os.Stat(marker); err == nil {
+	if paths.Exists(marker) {
 		return
 	}
 	entries, err := os.ReadDir(dir)
@@ -970,7 +970,7 @@ func writeCursor(path string, c cursor) {
 // read position, and moving it would lose the pass that had not written yet.
 func startTranscript(path string, now time.Time) {
 	cursorPath := cursorFile(path)
-	if _, err := os.Stat(cursorPath); err == nil {
+	if paths.Exists(cursorPath) {
 		return
 	}
 	var offset int64

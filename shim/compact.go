@@ -168,7 +168,7 @@ func CompactUsageBackground() {
 }
 
 func compactUsageBackground(base string, now time.Time) {
-	if _, err := os.Stat(base); err != nil {
+	if !paths.Exists(base) {
 		return
 	}
 	lock, err := tryLockFile(filepath.Join(base, ".compact.lock"), true)
@@ -221,7 +221,7 @@ func UsageCompactMain(args []string, stdout, stderr io.Writer) int {
 		return 2
 	}
 	base := usageBase()
-	if _, err := os.Stat(base); err == nil {
+	if paths.Exists(base) {
 		lock, err := tryLockFile(filepath.Join(base, ".compact.lock"), true)
 		if errors.Is(err, syscall.EWOULDBLOCK) || errors.Is(err, syscall.EAGAIN) {
 			fmt.Fprintln(stdout, "compacted 0 usage day(s)")

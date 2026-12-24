@@ -1257,3 +1257,123 @@ def test_a_planted_curl_exec_fails_the_guard_issue_1290(tmp_path, monkeypatch):
     monkeypatch.setattr(sys.modules[__name__], "ROOT", repo)
     with pytest.raises(AssertionError, match=r"util/reach\.go:3"):
         test_curl_is_execd_only_through_curl_cmd_issue_1290()
+
+
+# GH-1767: the pure existence question — can this path be stat'ed at all? — was
+# hand-spelled inline five times across shim/compact.go, shim/usagerow.go and
+# util/sharedbridge.go as `if _, err := os.Stat(p); err == nil` (or err != nil),
+# discarding both the FileInfo and the error. Its one definition is paths.Exists.
+# A call that keeps an answer — reads the FileInfo, or distinguishes
+# os.ErrNotExist — is not that question and keeps its os.Stat; the guard exempts
+# those shapes. The sweep covers the issue's three files: the same inline shape
+# still stands in shim/catalogue.go and the agentproxy, agyadapter, cli and
+# ctxwindow packages, and converting them is beyond this issue, so the ban holds
+# the files GH-1767 consolidated.
+STAT_EXISTS = re.compile(r'\b_,\s*err\s*:?=\s*os\.Stat\([^;]*\)\s*;\s*err\s*(?:==|!=)\s*nil')
+STAT_EXISTS_FILES = ("shim/compact.go", "shim/usagerow.go", "util/sharedbridge.go")
+
+
+def stat_existence_checks(text):
+    """Line numbers of discarded-answer os.Stat existence checks, comments blanked."""
+    code = GO_COMMENT.sub(lambda m: re.sub(r'[^\n]', ' ', m.group()), text)
+    return [code.count("\n", 0, m.start()) + 1 for m in STAT_EXISTS.finditer(code)]
+
+
+def test_pure_existence_checks_go_through_paths_exists_issue_1767():
+    offenders = [f"{rel}:{n}" for rel in STAT_EXISTS_FILES
+                 for n in stat_existence_checks((ROOT / rel).read_text())]
+    assert not offenders, (
+        "a pure existence check is hand-spelled as a discarded os.Stat again in "
+        "a file GH-1767 consolidated (it is paths.Exists; calls that inspect "
+        "FileInfo or distinguish os.ErrNotExist keep their os.Stat): "
+        + "; ".join(offenders))
+
+
+STAT_EXISTS_SHAPES = {
+    "the err != nil gate": "if _, err := os.Stat(base); err != nil {\n",
+    "the err == nil gate": "if _, err := os.Stat(base); err == nil {\n",
+    "a compound tail": "if _, err := os.Stat(tmp); err == nil && strings.Contains(b, p) {\n",
+    "the assignment, not declaration": "_, err = os.Stat(p); err != nil\n",
+}
+STAT_EXISTS_EXEMPT = {
+    "a call whose FileInfo is kept": "if info, err := os.Stat(path); err == nil {\n",
+    "a call that reads the mode before the size":
+        "if st, err := os.Stat(path); err == nil && st.Mode().IsRegular() {\n",
+    "a call that distinguishes os.ErrNotExist":
+        "if _, err := os.Stat(base); errors.Is(err, os.ErrNotExist) {\n",
+    "a call that answers for anything but a missing path":
+        "if _, err := os.Stat(path); !errors.Is(err, os.ErrNotExist) {\n",
+    "paths.Exists's own definition":
+        'func Exists(path string) bool { _, err := os.Stat(path); return err == nil }\n',
+    "a comment quoting the old shape": "// if _, err := os.Stat(p); err == nil {\n",
+}
+
+
+@pytest.mark.parametrize("shape", sorted(STAT_EXISTS_SHAPES))
+def test_the_stat_existence_guard_reads_every_shape_issue_1767(shape):
+    assert stat_existence_checks(STAT_EXISTS_SHAPES[shape]), f"{shape} is no longer named"
+
+
+@pytest.mark.parametrize("shape", sorted(STAT_EXISTS_EXEMPT))
+def test_a_stat_call_that_keeps_its_answer_stays_exempt_issue_1767(shape):
+    assert not stat_existence_checks(STAT_EXISTS_EXEMPT[shape]), f"{shape} is named"
+
+
+@pytest.mark.parametrize("path, fixed, original", [
+    pytest.param("shim/compact.go",
+                 "\tif !paths.Exists(base) {\n\t\treturn\n\t}",
+                 "\tif _, err := os.Stat(base); err != nil {\n\t\treturn\n\t}",
+                 id="compact-background-base-gate"),
+    pytest.param("shim/compact.go",
+                 "\tif paths.Exists(base) {",
+                 "\tif _, err := os.Stat(base); err == nil {",
+                 id="usage-compact-main-base-gate"),
+    pytest.param("shim/usagerow.go",
+                 "\tif paths.Exists(marker) {",
+                 "\tif _, err := os.Stat(marker); err == nil {",
+                 id="migrate-old-spills-marker"),
+    pytest.param("shim/usagerow.go",
+                 "\tif paths.Exists(cursorPath) {",
+                 "\tif _, err := os.Stat(cursorPath); err == nil {",
+                 id="start-transcript-cursor"),
+    pytest.param("util/sharedbridge.go",
+                 "\t\tif paths.Exists(tmp) && strings.Contains(filepath.Base(tmp), BridgeScratchPrefix) {",
+                 "\t\tif _, err := os.Stat(tmp); err == nil && strings.Contains(filepath.Base(tmp), BridgeScratchPrefix) {",
+                 id="stop-if-ours-scratch-removal"),
+])
+def test_the_stat_existence_guard_rejects_a_reversion_issue_1767(tmp_path, path, fixed, original):
+    source = (ROOT / path).read_text()
+    assert source.count(fixed) == 1, f"update the reversion for {path}"
+    candidate = tmp_path / path
+    candidate.parent.mkdir(parents=True)
+    candidate.write_text(source)
+    assert not stat_existence_checks(candidate.read_text()), f"{path} already spells the ban"
+    candidate.write_text(source.replace(fixed, original, 1))
+    assert stat_existence_checks(candidate.read_text()), f"reverting {path} is not named"
+
+
+# The calls GH-1767 deliberately left alone, as the tree holds them today: each
+# keeps an answer paths.Exists would throw away. This fails on a tree that
+# over-applied the sweep — a converted FileInfo or ErrNotExist call both drops
+# the answer and vanishes from the file.
+STAT_INSPECT_SITES = {
+    "shim/compact.go": [
+        "if info, err := os.Stat(path); err == nil {",
+        "if _, err := os.Stat(base); errors.Is(err, os.ErrNotExist) {",
+        "if _, err := os.Stat(path); !errors.Is(err, os.ErrNotExist) {",
+    ],
+    "shim/usagerow.go": [
+        "if st, err := os.Stat(path); err == nil && st.Mode().IsRegular() {",
+    ],
+}
+
+
+def test_the_stat_calls_that_keep_their_answer_are_untouched_issue_1767():
+    for rel, spellings in STAT_INSPECT_SITES.items():
+        text = (ROOT / rel).read_text()
+        for spelling in spellings:
+            assert spelling in text, (
+                f"{rel} no longer spells `{spelling}`: GH-1767 consolidated only "
+                "the discarded-answer checks; a call that inspects FileInfo or "
+                "distinguishes os.ErrNotExist keeps its os.Stat")
+            assert not stat_existence_checks(spelling + "\n"), spelling

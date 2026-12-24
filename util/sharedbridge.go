@@ -9,6 +9,7 @@ import (
 	"strings"
 	"syscall"
 
+	"github.com/akleizor/ccmorph/util/paths"
 	"github.com/akleizor/ccmorph/util/proc"
 )
 
@@ -261,7 +262,7 @@ func stopIfOurs(stateDir, pid, tmp string) {
 	if yours {
 		bridgeStop(n, tmp, "")
 	} else if known {
-		if _, err := os.Stat(tmp); err == nil && strings.Contains(filepath.Base(tmp), BridgeScratchPrefix) {
+		if paths.Exists(tmp) && strings.Contains(filepath.Base(tmp), BridgeScratchPrefix) {
 			os.RemoveAll(tmp)
 		}
 	}
