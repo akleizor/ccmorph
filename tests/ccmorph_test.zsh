@@ -2843,7 +2843,7 @@ test_only_the_current_vocabulary_is_taught() {
     fi
   done
   # And the flag must actually be recognised, not merely documented.
-  if ! grep -q -- 'a == "-i" || a == "--interactive"' "$REPO_ROOT/cli/config.go"; then
+  if ! grep -q -- 'a == "-i" || a == "--interactive"' "$REPO_ROOT/cli/config_helpers.go"; then
     print -u2 -- '-i/--interactive must be accepted wherever a choice is taken'
     rc=1
   fi
@@ -13128,7 +13128,7 @@ test_one_interactive_flag_is_the_only_way_to_ask() {
   local rc=0
 
   # The flag must be accepted at the launch parser.
-  grep -q -- 'a == "-i" || a == "--interactive"' "$REPO_ROOT/cli/config.go" || {
+  grep -q -- 'a == "-i" || a == "--interactive"' "$REPO_ROOT/cli/config_helpers.go" || {
     print -u2 -- 'FAIL: -i/--interactive is not accepted at launch'
     rc=1
   }
