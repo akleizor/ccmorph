@@ -1,0 +1,397 @@
+package cli
+
+// Adapter lifecycle, usage-hook pricing and routing, core-path resolution,
+// and session env file helpers: the adapter a gateway launch starts, joins
+// and leaves go of, the usage hook a launch installs for its own usage rows
+// with the price slice and stable core path it names, the edge markers and
+// what a nested native launch inherits from them, claude as this launcher's
+// child, and the 0600 env file it starts from. Moved verbatim from run.go
+// (GH-1723); behavior unchanged.
+
+import (
+	"fmt"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"regexp"
+	"strings"
+	"syscall"
+
+	"github.com/akleizor/ccmorph/ctxwindow"
+	"github.com/akleizor/ccmorph/profile"
+	"github.com/akleizor/ccmorph/settingscompose"
+	"github.com/akleizor/ccmorph/util"
+	"github.com/akleizor/ccmorph/util/modelid"
+	"github.com/akleizor/ccmorph/util/paths"
+)
+
+func (l *launcher) route(penv []string, port, key string, adapter bool) ([]string, bool) {
+	return util.LaunchEnv(penv, port, key, adapter, l.adapterPort, os.Getenv("CCMORPH_TASK"), os.Getenv("CCMORPH_ATTEMPT"), os.Getenv("CLAUDE_CODE_SESSION_ID")), true
+}
+
+// usageHookFor is the Stop hook a launch installs to record its own usage. A
+// subscription, long-lived token or provider profile never touches its network
+// path: Claude Code records each response's usage in its transcript, and this
+// hook reads the new lines. It is empty for every other profile type and for
+// `usage_route=direct`, which is also how a launch removes a hook an earlier
+// one installed. It only builds the command: the price refresh is the launch's
+// (usagePricing plus refreshOwnedPrices), never a caller's side effect. The
+// command is frozen into the profile's settings for the sessions that outlive
+// this launch, so it names a core whose path outlives this build (stableCore,
+// #287, #987). Where the machine holds no install to name, a profile that
+// already carries a hook keeps that command verbatim — the fold re-lays the
+// same line — and a profile that carries none gets no hook: a build outside
+// the install never freezes its own location into a live profile. The next
+// launch from an installed build writes the hook. The command is built by
+// settingscompose's one builder, which also matches it, so the spelling and
+// the recognition cannot drift (#638).
+func (l *launcher) usageHookFor(name, typ, usageRoute string) string {
+	pricing := usagePricing(typ, usageRoute)
+	if pricing == "" {
+		return ""
+	}
+	core := stableCore(l.libexec)
+	if core == "" {
+		// No install on the machine and no core of its own to name: a build
+		// outside the install never freezes its location into a live profile
+		// (#987). A profile that already carries a hook keeps that command —
+		// the fold re-lays the same line — and one that carries none gets
+		// none. The next launch from an installed build writes the hook.
+		return l.currentUsageHook(name)
+	}
+	return settingscompose.UsageHookCommand(core, name, pricing)
+}
+
+// currentUsageHook is the usage hook a profile's live settings already carry,
+// verbatim, or "" when they carry none. Passing it back as this launch's hook
+// leaves it exactly where it is: settingscompose drops the old entry and re-
+// adds this command unchanged. A settings file that cannot be read or parsed
+// carries no hook to keep.
+func (l *launcher) currentUsageHook(name string) string {
+	b, err := os.ReadFile(filepath.Join(l.profileDirs, name, settingscompose.GeneratedFile))
+	if err != nil {
+		return ""
+	}
+	return settingscompose.LiveUsageHook(b)
+}
+
+// brewCellarRE is Homebrew's versioned install prefix, <prefix>/Cellar/ccmorph/
+// <version>: where the running binary sits under brew. An upgrade moves it and
+// a cleanup deletes it, so a path frozen under it at launch time is stale
+// against the sessions that still run.
+var brewCellarRE = regexp.MustCompile(`^(.+)/Cellar/ccmorph/[^/]+(/.*)?$`)
+
+// installedCore is the ccmorph-core of this machine's install — the tree whose
+// path outlives any one build. Candidates, first core found wins: brew's
+// stable <prefix>/opt/ccmorph keg (its formula layout, libexec/libexec) found
+// through $HOMEBREW_PREFIX, which brew's own shellenv exports in every shell
+// of a brew machine — the prefix is deliberately never hardcoded, so an
+// isolated test home answers for itself and not for some install elsewhere on
+// the host, exactly as the suite isolates HOME and XDG_CONFIG_HOME. Then
+// install.sh's config-dir libexec, under paths.InstallerSpelling — not
+// ProfileRoot, because CCMORPH_STATE_DIR moves profiles but never an install.
+// "" when this machine holds no install at all.
+func installedCore() string {
+	if hp := os.Getenv("HOMEBREW_PREFIX"); hp != "" {
+		core := filepath.Join(hp, "opt", "ccmorph", "libexec", "libexec", "ccmorph-core")
+		if paths.IsFile(core) {
+			return core
+		}
+	}
+	if core := paths.InstallerSpelling("libexec/ccmorph-core"); core != "" && paths.IsFile(core) {
+		return core
+	}
+	return ""
+}
+
+// stableCore is the ccmorph-core a usage hook names, under Homebrew the stable
+// <prefix>/opt/ccmorph path brew re-points at every upgrade, so the hook
+// survives `brew upgrade` and `brew cleanup` (#287); the opt path is taken
+// only when a core sits behind it, since a Cellar-shaped path without brew's
+// link is not a brew install. Anywhere else the launch's own path counts only
+// when it is the install's: a build outside it — a worktree, a scratch
+// `go build` — must never freeze its own location into a live profile,
+// because removing that build leaves every hook in the profile running a
+// missing file (#987). Such a launch names the installed core instead. ""
+// means this machine holds no install for the hook to name, and the caller
+// decides what that leaves (#987, usageHookFor).
+func stableCore(libexec string) string {
+	core := filepath.Join(libexec, "ccmorph-core")
+	if m := brewCellarRE.FindStringSubmatch(libexec); m != nil {
+		stable := filepath.Clean(m[1] + "/opt/ccmorph" + m[2])
+		if !paths.IsFile(filepath.Join(stable, "ccmorph-core")) {
+			return core
+		}
+		return filepath.Join(stable, "ccmorph-core")
+	}
+	if r, err := filepath.EvalSymlinks(libexec); err == nil {
+		if m := brewCellarRE.FindStringSubmatch(r); m != nil {
+			stableCorePath := filepath.Join(filepath.Clean(m[1]+"/opt/ccmorph"+m[2]), "ccmorph-core")
+			if paths.IsFile(stableCorePath) {
+				if paths.SameFile(stableCorePath, core) {
+					return core
+				}
+				return stableCorePath
+			}
+		}
+	}
+	installed := installedCore()
+	if installed != "" && paths.SameFile(installed, core) {
+		return core // this launch runs from the install: its own path is the stable one
+	}
+	return installed
+}
+
+// usagePricing is the models.dev provider slice a launch's usage rows are priced
+// against, or "" when the profile installs no usage hook at all.
+func usagePricing(typ, usageRoute string) string {
+	if usageRoute == "direct" {
+		return ""
+	}
+	switch typ {
+	case "sub", "token":
+		return "anthropic"
+	case "provider":
+		return "any"
+	}
+	return ""
+}
+
+// loopbackHTTPSProxy: HTTPS_PROXY (or https_proxy) is http://127.0.0.1:<port>.
+func loopbackHTTPSProxy() bool {
+	_, ok := util.LoopbackProxyPort()
+	return ok
+}
+
+// inEdge: this process runs inside a Remote Control bridge session, whose add-on
+// sets CCMORPH_EDGE_ROUTE_ENV beside its loopback proxy. A loopback proxy alone may
+// be the user's own, which a launch must keep.
+func inEdge() bool {
+	return os.Getenv("CCMORPH_EDGE_ROUTE_ENV") != "" && loopbackHTTPSProxy()
+}
+
+// nestedEdgeEnv is _ccm_nested_edge_env: inside the Remote Control edge, the
+// route keys it named for a native launch.
+func (l *launcher) nestedEdgeEnv(keys ...string) []string {
+	if !loopbackHTTPSProxy() {
+		return nil
+	}
+	var out []string
+	for _, line := range strings.Split(os.Getenv("CCMORPH_EDGE_ROUTE_ENV"), "\n") {
+		k, _, ok := strings.Cut(line, "=")
+		if ok {
+			for _, want := range keys {
+				if k == want {
+					out = append(out, line)
+				}
+			}
+		}
+	}
+	return out
+}
+
+// adapterModel is the gateway id the adapter serves: the explicit or default
+// model, a tier word resolved by resolveTier — the one spelling of that rule.
+func (l *launcher) adapterModel(name string, penv []string, explicit, defaultModel string) (string, bool) {
+	model := explicit
+	if model == "" {
+		model = defaultModel
+	}
+	resolved, ok := resolveTier(model,
+		func(key string) (string, bool) { return envGet(penv, key) },
+		func(tier string) (string, bool) { return l.tierAlias(name, tier) })
+	if !ok {
+		origin := l.modelOrigin(name)
+		if explicit != "" {
+			origin = "given with --model"
+		}
+		base, _ := envGet(penv, "ANTHROPIC_BASE_URL")
+		l.err(util.UnservedTier(name, modelid.TierWord(model), origin, util.ServedSample(l.conf(name), l.listed(base, authKey(penv)))))
+		return "", false
+	}
+	return resolved, true
+}
+
+func (l *launcher) adapterStart(name, model string) bool {
+	bin := filepath.Join(l.libexec, "ccmorph-core")
+	if fi, err := os.Stat(bin); err != nil || fi.Mode().Perm()&0o111 == 0 {
+		l.err("profile '" + name + "' needs an adapter but " + bin + " is not executable")
+		return false
+	}
+	if l.ticket != nil {
+		// A guarded launch (issue #1285) gets its own adapter, tailed to this
+		// process and registered nowhere: a shared listener serves its profile
+		// without a guard, and two guarded launches of one profile cannot
+		// share one allowance or one listener. The knobs travel to it in the
+		// inherited environment, where its shim parses them.
+		pid, port, stop, ok := util.GuardedAdapter(bin, name, model, l.logOrNull(), l.ticket, os.Stderr)
+		if !ok {
+			return false
+		}
+		l.adapterPID, l.adapterPort, l.adapterProfile, l.guardedAdapterStop = pid, port, name, stop
+		return true
+	}
+	// The adapter is shared by every session of this profile and model: joined
+	// when one runs, started when none does, and held until adapterStop.
+	sa, ok := util.AcquireAdapter(bin, filepath.Join(l.dir, "auth"), name, model, l.conf(name), os.Stderr)
+	if !ok {
+		// A refusal the adapter worded itself — the cause and the one command
+		// that repairs it — is the whole message: the route checks would repeat
+		// the cause and name a command that disagrees with it (#374). A bare
+		// death or a timeout still gets plain words first when the cause is the
+		// route itself (#286), then the one command that diagnoses the route.
+		if !sa.Refused {
+			if why := l.routeRefusal(name); why != "" {
+				fmt.Fprintln(os.Stderr, "  "+why+".")
+			}
+			fmt.Fprintln(os.Stderr, "  Check the route: ccmorph doctor "+name)
+		}
+		if sa.Log != "" && paths.Exists(sa.Log) {
+			fmt.Fprintln(os.Stderr, "  Log: "+sa.Log)
+		}
+		return false
+	}
+	l.adapterProfile = name
+	if sa.Native {
+		l.adapterPort = ""
+		return true
+	}
+	l.sharedAdapter, l.adapterPID, l.adapterPort = sa, sa.PID, sa.Port
+	return true
+}
+
+// adapterStop lets go of this launch's use of the adapter. The adapter itself
+// is never signalled here while another session holds it: the last session out
+// stops it, and one whose holders all died ends by itself.
+func (l *launcher) adapterStop() {
+	if l.guardedAdapterStop != nil {
+		l.guardedAdapterStop()
+		l.guardedAdapterStop = nil
+	}
+	l.sharedAdapter.Release()
+	l.sharedAdapter = nil
+	l.adapterPID, l.adapterProfile, l.adapterPort = 0, "", ""
+}
+
+// runClaude is _ccm_run_claude: Claude Code as this launcher's child, through the
+// core's session setup, its status as a shell would report it.
+func (l *launcher) runClaude(env, args []string) int {
+	envFile, err := l.writeSessionEnv(env)
+	if err != nil {
+		fmt.Fprintln(os.Stderr, "ccmorph: "+err.Error())
+		return 1
+	}
+	defer os.Remove(envFile) // the helper removes it on read; this is the backstop
+	argv := append([]string{"util", "claude-session", strings.Join(l.tuning, " "), strings.Join(l.profileEnv, " "),
+		strings.Join(l.launchEnv, " "), strings.Join(l.backend, " "), envFile}, "--")
+	argv = append(argv, args...)
+	cmd := exec.Command(filepath.Join(l.libexec, "ccmorph-core"), argv...)
+	// The helper's own key names the run/ root the env file above already used; the
+	// private view falls back there when TMPDIR cannot be written (#140). The helper
+	// unsets it, so neither claude nor its children ever see it.
+	cmd.Env = append(os.Environ(), "CCMORPH_NOTICE="+l.notice, "_CCMORPH_RUN_DIR="+filepath.Join(l.dir, "run"))
+	cmd.Stdin, cmd.Stdout, cmd.Stderr = os.Stdin, os.Stdout, os.Stderr
+	l.mu.Lock()
+	l.forwarded = 0
+	if err := cmd.Start(); err != nil {
+		l.mu.Unlock()
+		fmt.Fprintln(os.Stderr, "ccmorph: "+err.Error())
+		return 127
+	}
+	l.ranClaude = true
+	l.child = cmd.Process
+	l.mu.Unlock()
+	err = cmd.Wait()
+	l.mu.Lock()
+	l.child = nil
+	l.mu.Unlock()
+	l.ended = readEndedSession(cmd.Process.Pid)
+	// The child runs in this process's working directory (cmd.Dir is unset), so a
+	// relative CLAUDE_CONFIG_DIR names the store transcriptStore resolves against it.
+	configDir, _ := envGet(env, "CLAUDE_CONFIG_DIR")
+	l.endedTranscript = readEndedTranscript(cmd.Process.Pid, l.profileDirs, configDir)
+	if err == nil {
+		return 0
+	}
+	if ee, ok := err.(*exec.ExitError); ok {
+		if ws, ok := ee.Sys().(syscall.WaitStatus); ok && ws.Signaled() {
+			return 128 + int(ws.Signal())
+		}
+		return ee.ExitCode()
+	}
+	return 1
+}
+
+// writeEnvFile writes the NUL-joined launch env to a fresh 0600 file in dir
+// (dir "" is TMPDIR). A value can span lines (ANTHROPIC_CUSTOM_HEADERS).
+func writeEnvFile(dir string, env []string) (string, error) {
+	f, err := os.CreateTemp(dir, "ccmorph-session-env.")
+	if err != nil {
+		return "", err
+	}
+	for _, e := range env {
+		if _, err = f.WriteString(e + "\x00"); err != nil {
+			break
+		}
+	}
+	if cerr := f.Close(); err == nil {
+		err = cerr
+	}
+	if err != nil {
+		os.Remove(f.Name())
+		return "", err
+	}
+	return f.Name(), nil
+}
+
+// writeSessionEnv writes the launch env to a 0600 file in TMPDIR, or under the
+// state dir's run/ (0700) when TMPDIR cannot be written: a launch must still
+// start, and the env must still stay off the argument vector (#112).
+func (l *launcher) writeSessionEnv(env []string) (string, error) {
+	path, err := writeEnvFile("", env)
+	if err == nil || l.dir == "" {
+		return path, err
+	}
+	run := filepath.Join(l.dir, "run")
+	if mkErr := os.MkdirAll(run, 0o700); mkErr != nil {
+		return "", err
+	}
+	return writeEnvFile(run, env)
+}
+
+func (l *launcher) forwardedSig() int {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.forwarded
+}
+
+// modelKnown is _ccm_model_known: 0 served, 1 not served, 2 cannot tell.
+func (l *launcher) modelKnown(name, want string) int {
+	if name == "" || want == "" {
+		return 2
+	}
+	f, ok := l.readQuiet(name)
+	if !ok || profile.Validate(name, f) != nil {
+		return 2
+	}
+	if f["type"] == "provider" && util.BridgeDriverForIn(l.dir, f["provider"]).UsesDiscoveredCatalog {
+		if ctxwindow.RouteKnown(f, want) {
+			return int(util.ServedYes)
+		}
+		return int(util.ProviderModelServed(want, ctxwindow.DiscoveredValues(f), ctxwindow.DiscoveredMisses(f)))
+	}
+	return int(util.ModelServed(want, f["type"], f["base_url"], f["model_map"], f["api_key"]))
+}
+
+// listingKnown is modelKnown for a read that promises discovery (`ccmorph
+// context`): a key with no Base URL talks to api.anthropic.com, so it asks that
+// listing — the one `ccmorph models` reads — instead of the launch check that
+// calls every claude-* id served there. 0 served, 1 not served, 2 cannot tell.
+func (l *launcher) listingKnown(name, want string) int {
+	f, ok := l.readQuiet(name)
+	if ok && f["type"] == "apikey" && f["base_url"] == "" && profile.Validate(name, f) == nil {
+		base, _ := nativeBase(f["base_url"])
+		return int(util.ModelServed(want, "apikey", base, "", f["api_key"]))
+	}
+	return l.modelKnown(name, want)
+}
