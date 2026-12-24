@@ -14,9 +14,7 @@ import (
 	"os/exec"
 	"os/signal"
 	"path/filepath"
-	"regexp"
 	"runtime/debug"
-	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -210,17 +208,6 @@ func fromEnv() *launcher {
 		l.launcherPID = os.Getpid()
 	}
 	return l
-}
-
-// libexecForExecutable maps a resolved binary path to the install's libexec/
-// directory. When bin/ccmorph is hard-linked to libexec/ccmorph-core, exe sits
-// in <root>/bin; otherwise it sits directly in <root>/libexec.
-func libexecForExecutable(exe string) string {
-	dir := filepath.Dir(exe)
-	if filepath.Base(dir) == "bin" {
-		return filepath.Join(filepath.Dir(dir), "libexec")
-	}
-	return dir
 }
 
 // handoff is the _CCMORPH_* env fromEnv consumed, for a core child that reads it again.
@@ -464,12 +451,6 @@ func (l *launcher) runStore(a util.StoreArgs, errw io.Writer) (string, int) {
 	return strings.TrimRight(r.out, "\n"), r.rc
 }
 
-// storeSaves names the ops that write the store's files: set, configure,
-// seed-model-defaults, prepare-launch and migrate-native (util/store.go).
-func storeSaves(op string) bool {
-	return slices.Contains([]string{"set", "configure", "seed-model-defaults", "prepare-launch", "migrate-native"}, op)
-}
-
 // storeMemo is one profile's store as this command read it: every read answer,
 // or the refusal a broken profile gave, held until a write drops it. The verbs
 // stack three to six reads of one profile; all but the first are answered here (#478).
@@ -543,33 +524,6 @@ func (l *launcher) configStore(verb, name, key string) (string, int) {
 
 func (l *launcher) configStoreQ(verb, name, key string) (string, int) {
 	return l.storeCall(verb, name, key, io.Discard)
-}
-
-var digits = regexp.MustCompile(`^[0-9]+$`)
-
-func posInt(s string) (int64, bool) {
-	if !digits.MatchString(s) {
-		return 0, false
-	}
-	n, err := strconv.ParseInt(s, 10, 64)
-	return n, err == nil && n > 0
-}
-
-// envGet is the last value of key in an env list, as the zsh loops kept it.
-func envGet(env []string, key string) (string, bool) {
-	v, ok := "", false
-	for _, e := range env {
-		if k, val, found := strings.Cut(e, "="); found && k == key {
-			v, ok = val, true
-		}
-	}
-	return v, ok
-}
-
-func envHas(env []string, key string) bool { _, ok := envGet(env, key); return ok }
-
-func envDrop(env []string, key string) []string {
-	return slices.DeleteFunc(slices.Clone(env), func(e string) bool { return strings.HasPrefix(e, key+"=") })
 }
 
 // claudeHelp is the installed claude's --help, read once for the verb and arity tables.
