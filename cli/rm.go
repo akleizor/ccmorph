@@ -205,7 +205,7 @@ func (l *launcher) removeProfileDir(name string) bool {
 		return false
 	}
 	if auth, ok := l.authDirQuiet(name); ok {
-		if fi, err := os.Stat(auth); err == nil && fi.IsDir() {
+		if paths.IsDir(auth) {
 			os.RemoveAll(auth)
 		}
 	} else {
@@ -272,7 +272,7 @@ func (l *launcher) mv(args []string) int {
 	ok := os.Rename(l.conf(from), l.conf(to)) == nil
 	oldA, newA := filepath.Join(l.dir, "auth", from), filepath.Join(l.dir, "auth", to)
 	movedA := false
-	if fi, err := os.Stat(oldA); ok && err == nil && fi.IsDir() {
+	if ok && paths.IsDir(oldA) {
 		if paths.Lexists(newA) {
 			l.err("auth directory for '" + to + "' already exists: " + newA + " — remove it first")
 			ok = false

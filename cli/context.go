@@ -50,7 +50,7 @@ func (l *launcher) triggerEnv(penv []string) (pct, maxout, no1m string) {
 }
 
 func (l *launcher) compactionPercent() (string, bool) {
-	if _, err := os.Stat(l.policy); err != nil {
+	if !paths.Exists(l.policy) {
 		return "75", true
 	}
 	n, ok := util.PolicyPct(l.policy)
@@ -232,7 +232,7 @@ func (l *launcher) contextEnv(name string, penv []string, explicit, defaultModel
 		hdrKey = "ANTHROPIC_CUSTOM_HEADERS"
 	}
 	policyPct := ""
-	if _, err := os.Stat(l.policy); err != nil {
+	if !paths.Exists(l.policy) {
 		policyPct = "75"
 	}
 	pmodelKey := modelid.CutWindowMarker(pmodel)

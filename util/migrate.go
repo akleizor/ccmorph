@@ -479,7 +479,7 @@ func physDir(p string) (string, bool) {
 	if err != nil {
 		return "", false
 	}
-	if fi, err := os.Stat(r); err != nil || !fi.IsDir() {
+	if !paths.IsDir(r) {
 		return "", false
 	}
 	if _, err := os.ReadDir(r); err != nil {
