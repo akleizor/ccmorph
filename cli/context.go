@@ -25,13 +25,6 @@ var routeDefaults = []string{
 	"CLAUDE_CODE_ALWAYS_ENABLE_EFFORT=1",
 }
 
-func engineInt(v string) string {
-	if n, ok := util.EngineInt(v); ok {
-		return strconv.FormatInt(n, 10)
-	}
-	return ""
-}
-
 // triggerEnv is _ccm_trigger_env: the env's compaction percentage, output
 // reserve and 1M kill switch, read as the engine reads them.
 func (l *launcher) triggerEnv(penv []string) (pct, maxout, no1m string) {
@@ -89,13 +82,6 @@ func (l *launcher) hazardSet(name, budget, ceiling, settings string, penv []stri
 		return nil
 	}
 	return rows
-}
-
-func withheld() string {
-	if v := os.Getenv("CCMORPH_WITHHOLD_FATAL"); v != "" {
-		return v
-	}
-	return "0"
 }
 
 // contextEnv is the window, compaction and settings half of a launch: the env
@@ -389,18 +375,6 @@ func (l *launcher) contextEnv(name string, penv []string, explicit, defaultModel
 	return penv, true
 }
 
-// projectionArgs is _ccm_projection_args: the launch's options, then a --strip
-// for every key the launch env sets.
-func projectionArgs(opts, penv []string) []string {
-	out := append([]string{}, opts...)
-	for _, e := range penv {
-		if k, _, ok := strings.Cut(e, "="); ok {
-			out = append(out, "--strip", k)
-		}
-	}
-	return out
-}
-
 func (l *launcher) prepareAndProject(name string, acwArg, penv []string) int {
 	if l.ticket.Metered() {
 		for _, key := range l.backend {
@@ -502,22 +476,4 @@ func (l *launcher) diagnostics(name string, pctInEnv bool, pct, maxout, no1m, bu
 		Settings: settings, ProfileConf: l.conf(name), Profile: name, EnvPct: pct, MaxOut: maxout, Budget: budget,
 		Policy: l.policy, PolicyPct: policyPct, HdrKey: hdrKey, Ceiling: ceiling,
 		PctInEnv: pctInEnv, No1m: no1m != "", Hazard: hazard, Withheld: withheld() == "1"})
-}
-
-// reportInvariant prints the disguised-id and refuse-before-compaction warnings,
-// in the order the diagnostics produced them. A warning, never a refusal.
-func (l *launcher) reportInvariant(name string, records []util.Record) {
-	for _, rec := range records {
-		kind, text := rec.Kind, rec.Text
-		switch kind {
-		case "disguised":
-			l.warn("'" + name + "' uses a disguised model id (capped at 200k) — select " + text)
-		case "unsafe":
-			for _, line := range strings.Split(text, "\n") {
-				if line != "" {
-					l.warn("'" + name + "': " + line)
-				}
-			}
-		}
-	}
 }
