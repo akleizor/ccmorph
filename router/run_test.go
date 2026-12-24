@@ -14,6 +14,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/akleizor/ccmorph/util"
 )
 
 // fakeWorker puts a ccmorph on PATH that runs body, so Dispatch's worker meets
@@ -393,21 +395,21 @@ func TestDispatchDefaultsCacheTTLTo5mAndRespectsCallerSettings(t *testing.T) {
 	// 1. Default dispatch passes 5m for both main and subagent prompt cache TTLs.
 	got := parseJSON(settingsVal(run("brief")))
 	env := got["env"].(map[string]any)
-	if env[promptCacheTTLEnv] != "5m" || env[subagentPromptCacheTTLEnv] != "5m" {
+	if env[util.PromptCacheTTLEnv] != "5m" || env[util.SubagentPromptCacheTTLEnv] != "5m" {
 		t.Fatalf("default settings env = %v, want 5m/5m", env)
 	}
 
 	// 2. Caller inline --settings without TTL keys keeps its keys and receives 5m defaults.
 	got = parseJSON(settingsVal(run("brief", "--", "--settings", `{"disableAllHooks":true}`)))
 	env = got["env"].(map[string]any)
-	if got["disableAllHooks"] != true || env[promptCacheTTLEnv] != "5m" || env[subagentPromptCacheTTLEnv] != "5m" {
+	if got["disableAllHooks"] != true || env[util.PromptCacheTTLEnv] != "5m" || env[util.SubagentPromptCacheTTLEnv] != "5m" {
 		t.Fatalf("merged inline settings = %v", got)
 	}
 
 	// 3. Explicit caller TTL in --settings=VALUE is preserved; missing key still gets 5m.
 	got = parseJSON(settingsVal(run("brief", "--", `--settings={"env":{"CLAUDE_CODE_PROMPT_CACHE_TTL":"1h"}}`)))
 	env = got["env"].(map[string]any)
-	if env[promptCacheTTLEnv] != "1h" || env[subagentPromptCacheTTLEnv] != "5m" {
+	if env[util.PromptCacheTTLEnv] != "1h" || env[util.SubagentPromptCacheTTLEnv] != "5m" {
 		t.Fatalf("explicit caller TTL overwritten: %v", env)
 	}
 
@@ -426,7 +428,7 @@ func TestDispatchDefaultsCacheTTLTo5mAndRespectsCallerSettings(t *testing.T) {
 	}
 	got = parseJSON(settingsVal(run("--cwd", dir, "brief", "--", "--settings", "partial.json")))
 	env = got["env"].(map[string]any)
-	if got["disableAllHooks"] != true || env[promptCacheTTLEnv] != "5m" || env[subagentPromptCacheTTLEnv] != "5m" {
+	if got["disableAllHooks"] != true || env[util.PromptCacheTTLEnv] != "5m" || env[util.SubagentPromptCacheTTLEnv] != "5m" {
 		t.Fatalf("merged relative file settings = %v", got)
 	}
 }

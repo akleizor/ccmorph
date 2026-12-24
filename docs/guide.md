@@ -720,9 +720,10 @@ ccmorph: resume: ccmorph run work --resume <session-id>
 
 After a hop the line names the profile the session ended on. Resuming by
 session id inherits the session's last recorded permission mode automatically
-unless you pass `--permission-mode` or `--dangerously-skip-permissions`. A
-`--print` or background run ends without a resume line — captured output stays
-clean.
+unless you pass `--permission-mode` or `--dangerously-skip-permissions`. A `--print` or background run ends without a resume line — captured output stays
+clean. One-shot `-p`/`--print` launches also default prompt cache TTLs to `5m`
+via `--settings` (leaving `--sdk-url`, `--input-format stream-json`, and
+explicit `--settings` TTL values untouched).
 
 Claude Code's own subcommands work the same way, on the default profile or a named
 one — and going through ccmorph is what points them at the right profile's config

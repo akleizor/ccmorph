@@ -713,6 +713,7 @@ func (l *launcher) runLaunch(p *launchPlan) (*relayNext, int) {
 			}
 		}
 		args, table = l.inheritResumePermission(args, resume, flags, opensSession, table)
+		args, table = l.defaultPrintCacheTTL(args, opensSession, table)
 		rcClaude = l.runClaude(env, args)
 		if l.forwardedSig() != 0 {
 			os.Remove(relayFile)
@@ -727,6 +728,7 @@ func (l *launcher) runLaunch(p *launchPlan) (*relayNext, int) {
 			l.carrySessionFor(resume, filepath.Join(paths.ClaudeHome(), "projects"), true)
 		}
 		args, table = l.inheritResumePermission(args, resume, flags, opensSession, table)
+		args, table = l.defaultPrintCacheTTL(args, opensSession, table)
 		rcClaude = l.runClaude(append(edge, common...), args)
 		if l.forwardedSig() != 0 {
 			os.Remove(relayFile)

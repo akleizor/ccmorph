@@ -162,6 +162,23 @@ func (l *launcher) inheritResumePermission(args []string, resume string, flags l
 	return args, table
 }
 
+// defaultPrintCacheTTL defaults prompt cache TTLs to 5m on one-shot -p/--print
+// launches via --settings when the installed claude supports --settings and the
+// caller did not explicitly set TTLs. Interactive TUI, --sdk-url, and
+// --input-format stream-json sessions pass through untouched.
+func (l *launcher) defaultPrintCacheTTL(args []string, opensSession bool, table map[string]string) ([]string, map[string]string) {
+	if !opensSession || !maybePrint(args) {
+		return args, table
+	}
+	if table == nil {
+		table = l.claudeArity()
+	}
+	if table["--settings"] != "value" || !isOneShotPrint(args, table) {
+		return args, table
+	}
+	return util.WithDefaultCacheTTL(args, ""), table
+}
+
 func flagAhead(rest []string) bool {
 	for _, a := range rest {
 		if a == "--" {

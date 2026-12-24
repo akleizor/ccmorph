@@ -47,7 +47,7 @@ func stepLaunch(argv []string, arity map[string]string, at int) launchStep {
 	switch {
 	case a == "--":
 		return launchStep{opt: "--", wide: 1}
-	case a == "--model" || a == "--effort" || a == "--permission-mode":
+	case a == "--model" || a == "--effort" || a == "--permission-mode" || a == "--input-format" || a == "--sdk-url":
 		// #356: the value is the person's own decision, so anything that is
 		// neither empty nor the separator is the value, flag-shaped or not.
 		if hasNext && next != "" && next != "--" {
@@ -55,6 +55,7 @@ func stepLaunch(argv []string, arity map[string]string, at int) launchStep {
 		}
 		return launchStep{opt: a, wide: 1}
 	case strings.HasPrefix(a, "--model=") || strings.HasPrefix(a, "--effort=") || strings.HasPrefix(a, "--permission-mode=") ||
+		strings.HasPrefix(a, "--input-format=") || strings.HasPrefix(a, "--sdk-url=") ||
 		strings.HasPrefix(a, "--resume=") || strings.HasPrefix(a, "--from-pr=") || strings.HasPrefix(a, "--print="):
 		opt, value, _ := strings.Cut(a, "=")
 		return launchStep{opt: opt, value: value, inside: true, wide: 1}
@@ -176,6 +177,43 @@ func opensNoSession(argv []string, arity map[string]string) bool {
 		i += s.wide - 1
 	}
 	return false
+}
+
+// maybePrint is the fast pre-check before consulting claude --help: true only
+// when argv mentions -p, --print, or --print=... ahead of `--`.
+func maybePrint(argv []string) bool {
+	for _, a := range argv {
+		if a == "--" {
+			return false
+		}
+		if a == "-p" || a == "--print" || strings.HasPrefix(a, "--print=") {
+			return true
+		}
+	}
+	return false
+}
+
+// isOneShotPrint reports whether argv launches Claude Code in one-shot print
+// mode (-p / --print) rather than an interactive TUI, Remote Control / bridge
+// (--sdk-url), or bidirectional SDK session (--input-format stream-json).
+func isOneShotPrint(argv []string, arity map[string]string) bool {
+	hasPrint := false
+	inputFormat := ""
+	for i := 0; i < len(argv); i++ {
+		s := stepLaunch(argv, arity, i)
+		switch s.opt {
+		case "--":
+			return hasPrint && inputFormat != "stream-json"
+		case "-p", "--print":
+			hasPrint = !(s.inside && s.value == "false")
+		case "--sdk-url":
+			return false
+		case "--input-format":
+			inputFormat = s.value
+		}
+		i += s.wide - 1
+	}
+	return hasPrint && inputFormat != "stream-json"
 }
 
 // optionStep is how many tokens a native option owns: 0 unknown, 1 itself, 2 with

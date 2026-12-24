@@ -245,3 +245,109 @@ func TestInheritResumePermission(t *testing.T) {
 		t.Errorf("stripPermissionModeRelay = %q, want %q", gotRelay, wantRelay)
 	}
 }
+
+func TestDefaultPrintCacheTTL(t *testing.T) {
+	t.Parallel()
+	l := &launcher{}
+	withSettings := map[string]string{"--settings": "value", "--system-prompt": "value", "--input-format": "value"}
+	noSettings := map[string]string{"--system-prompt": "value"}
+
+	for _, c := range []struct {
+		name         string
+		args         []string
+		opensSession bool
+		arity        map[string]string
+		wantDefault  bool
+		wantExact    []string
+	}{
+		{
+			name:         "one-shot -p gets 5m default",
+			args:         []string{"-p", "hi"},
+			opensSession: true,
+			arity:        withSettings,
+			wantDefault:  true,
+		},
+		{
+			name:         "one-shot --print with text input-format gets 5m default",
+			args:         []string{"--print", "--input-format", "text", "hi"},
+			opensSession: true,
+			arity:        withSettings,
+			wantDefault:  true,
+		},
+		{
+			name:         "interactive TUI without -p is untouched",
+			args:         []string{"--resume", "s1"},
+			opensSession: true,
+			arity:        withSettings,
+			wantExact:    []string{"--resume", "s1"},
+		},
+		{
+			name:         "bidirectional stream-json SDK session is untouched",
+			args:         []string{"-p", "--input-format", "stream-json", "--output-format", "stream-json"},
+			opensSession: true,
+			arity:        withSettings,
+			wantExact:    []string{"-p", "--input-format", "stream-json", "--output-format", "stream-json"},
+		},
+		{
+			name:         "bidirectional --input-format=stream-json is untouched",
+			args:         []string{"--print", "--input-format=stream-json"},
+			opensSession: true,
+			arity:        withSettings,
+			wantExact:    []string{"--print", "--input-format=stream-json"},
+		},
+		{
+			name:         "Remote Control --sdk-url session is untouched",
+			args:         []string{"-p", "--sdk-url", "wss://example.test/ws"},
+			opensSession: true,
+			arity:        withSettings,
+			wantExact:    []string{"-p", "--sdk-url", "wss://example.test/ws"},
+		},
+		{
+			name:         "flag-shaped -p value under --system-prompt is untouched",
+			args:         []string{"--system-prompt", "-p"},
+			opensSession: true,
+			arity:        withSettings,
+			wantExact:    []string{"--system-prompt", "-p"},
+		},
+		{
+			name:         "positional -p after -- is untouched",
+			args:         []string{"--", "-p", "hi"},
+			opensSession: true,
+			arity:        withSettings,
+			wantExact:    []string{"--", "-p", "hi"},
+		},
+		{
+			name:         "claude without --settings support is untouched",
+			args:         []string{"-p", "hi"},
+			opensSession: true,
+			arity:        noSettings,
+			wantExact:    []string{"-p", "hi"},
+		},
+		{
+			name:         "non-session launch is untouched",
+			args:         []string{"-p", "--version"},
+			opensSession: false,
+			arity:        withSettings,
+			wantExact:    []string{"-p", "--version"},
+		},
+	} {
+		got, _ := l.defaultPrintCacheTTL(c.args, c.opensSession, c.arity)
+		if c.wantExact != nil {
+			if !reflect.DeepEqual(got, c.wantExact) {
+				t.Errorf("%s:\n got %q\nwant %q", c.name, got, c.wantExact)
+			}
+			continue
+		}
+		if c.wantDefault {
+			if len(got) < 2 || got[0] != "--settings" || !strings.Contains(got[1], `"CLAUDE_CODE_PROMPT_CACHE_TTL":"5m"`) {
+				t.Errorf("%s: got %q, want prepended 5m --settings", c.name, got)
+			}
+		}
+	}
+
+	// Explicit caller 1h TTL in --settings is preserved on -p.
+	got, _ := l.defaultPrintCacheTTL([]string{"-p", "hi", "--settings", `{"env":{"CLAUDE_CODE_PROMPT_CACHE_TTL":"1h"}}`}, true, withSettings)
+	if len(got) != 4 || !strings.Contains(got[3], `"CLAUDE_CODE_PROMPT_CACHE_TTL":"1h"`) || !strings.Contains(got[3], `"CLAUDE_CODE_SUBAGENT_PROMPT_CACHE_TTL":"5m"`) {
+		t.Errorf("explicit caller TTL not preserved: %q", got)
+	}
+}
