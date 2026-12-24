@@ -106,7 +106,7 @@ func indexOverNoContent(archivePath, dir string) bool {
 	if _, err := os.Lstat(archivePath); !errors.Is(err, os.ErrNotExist) {
 		return false
 	}
-	if _, err := os.Lstat(archivePath + ".idx"); err != nil {
+	if !paths.Lexists(archivePath + ".idx") {
 		return false
 	}
 	return paths.IsDir(dir)

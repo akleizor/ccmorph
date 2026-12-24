@@ -616,12 +616,12 @@ func (u *UsageSidecar) writeLocked(r *record) error {
 		return err
 	}
 	if err := os.Mkdir(base, 0o700); err != nil {
-		if st, serr := os.Stat(base); !errors.Is(err, fs.ErrExist) || serr != nil || !st.IsDir() {
+		if !errors.Is(err, fs.ErrExist) || !paths.IsDir(base) {
 			return err
 		}
 	}
 	if err := os.Mkdir(dir, 0o700); err != nil {
-		if st, serr := os.Stat(dir); !errors.Is(err, fs.ErrExist) || serr != nil || !st.IsDir() {
+		if !errors.Is(err, fs.ErrExist) || !paths.IsDir(dir) {
 			return err
 		}
 	}

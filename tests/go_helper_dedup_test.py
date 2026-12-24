@@ -117,6 +117,14 @@ those same files that keep an answer — read FileInfo or distinguish
 os.ErrNotExist — ask a different question and keep their os.Lstat/os.Stat.
 The tables below pin the seven replacement sites and the answer-keeping
 sites, so neither a new copy nor an over-applied sweep passes unseen.
+
+Issue #1780: the last five boolean questions in shim/ and util/ —
+indexOverNoContent's index-exists gate, writeLocked's two Mkdir-EEXIST gates,
+migrateProjects' diverge-park symlink gate, and pruneEmpty's tree-gone tail —
+moved to paths.Lexists, paths.IsDir and paths.IsSymlink, each answering false
+exactly where the discarded Lstat/Stat answered an error. Every other
+os.Lstat/os.Stat in those packages keeps a FileInfo read, a mode, or an error
+kind, and stays; the table below pins the five and their replacements.
 """
 import os
 import re
@@ -1593,3 +1601,46 @@ def test_the_untouched_guard_rejects_an_over_applied_sweep_issue_1774(tmp_path, 
 ])
 def test_the_same_target_callers_and_three_sites_stand_issue_1776(path, fixed, original, func_name):
     assert_paths_site(path, func_name, fixed, original, "GH-1776")
+
+
+# GH-1780: the last five boolean questions in shim/ and util/ that spelled
+# existence, directory-ness or symlink-ness out of os.Lstat/os.Stat with both
+# answers discarded: indexOverNoContent's index-exists gate, writeLocked's two
+# Mkdir-EEXIST-then-IsDir gates, migrateProjects' diverge-park symlink gate, and
+# pruneEmpty's did-the-tree-go tail. One definition each: paths.Lexists,
+# paths.IsDir, paths.IsSymlink — every predicate answers false exactly where the
+# discarded Lstat/Stat answered an error, so the boolean each site computes is
+# unchanged. The table is those five sites and nothing wider: each replacement
+# spelling must stand exactly once in its function and the pre-fix line must be
+# gone from it. Calls keeping an answer — usagearchive's ErrNotExist gate,
+# dropRow's two-branch Lstat, compact's FileInfo reads — ask a different
+# question and keep their os.Lstat/os.Stat.
+@pytest.mark.parametrize("path, fixed, original, func_name", [
+    pytest.param("shim/usagearchive.go",
+                 '\tif !paths.Lexists(archivePath + ".idx") {',
+                 '\tif _, err := os.Lstat(archivePath + ".idx"); err != nil {',
+                 "indexOverNoContent",
+                 id="index-over-no-content-idx-gate"),
+    pytest.param("shim/sidecar.go",
+                 '\t\tif !errors.Is(err, fs.ErrExist) || !paths.IsDir(base) {',
+                 '\t\tif st, serr := os.Stat(base); !errors.Is(err, fs.ErrExist) || serr != nil || !st.IsDir() {',
+                 "writeLocked",
+                 id="sidecar-base-mkdir-eexist-gate"),
+    pytest.param("shim/sidecar.go",
+                 '\t\tif !errors.Is(err, fs.ErrExist) || !paths.IsDir(dir) {',
+                 '\t\tif st, serr := os.Stat(dir); !errors.Is(err, fs.ErrExist) || serr != nil || !st.IsDir() {',
+                 "writeLocked",
+                 id="sidecar-dir-mkdir-eexist-gate"),
+    pytest.param("util/migrate.go",
+                 '\t\t\tif paths.IsSymlink(f) {',
+                 '\t\t\tif li, err := os.Lstat(f); err == nil && li.Mode()&fs.ModeSymlink != 0 {',
+                 "migrateProjects",
+                 id="migrate-diverge-park-symlink-gate"),
+    pytest.param("util/migrate.go",
+                 '\treturn !paths.Lexists(root)',
+                 '\t_, err := os.Lstat(root)\n\treturn err != nil',
+                 "pruneEmpty",
+                 id="prune-empty-tree-gone-tail"),
+])
+def test_the_five_lstat_replacements_stand_issue_1780(path, fixed, original, func_name):
+    assert_paths_site(path, func_name, fixed, original, "GH-1780")

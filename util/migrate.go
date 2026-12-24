@@ -197,7 +197,7 @@ func migrateProjects(from, to string, report func(string)) bool {
 		for _, w := range diverge {
 			f := w.f
 			rel := strings.TrimPrefix(f, walk+"/")
-			if li, err := os.Lstat(f); err == nil && li.Mode()&fs.ModeSymlink != 0 {
+			if paths.IsSymlink(f) {
 				// A link is parked as the link it is, its literal target kept;
 				// copyVerified would follow it.
 				lt, err := os.Readlink(f)
@@ -286,8 +286,7 @@ func pruneEmpty(root string) bool {
 	for i := len(dirs) - 1; i >= 0; i-- {
 		_ = os.Remove(dirs[i]) // a non-empty dir refuses, keeping what is inside
 	}
-	_, err := os.Lstat(root)
-	return err != nil
+	return !paths.Lexists(root)
 }
 
 // linkFile publishes a verified temp file; a test seam for the filesystems
