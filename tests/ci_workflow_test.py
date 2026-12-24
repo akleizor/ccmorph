@@ -9,16 +9,25 @@ import pytest
 CI = Path(__file__).resolve().parent.parent / ".github/workflows/ci.yml"
 
 
-def job_timeouts(text):
-    """{job: timeout-minutes or None}; jobs are the two-space keys under `jobs:`."""
+def jobs_by_name(text):
+    """{job: body lines}; jobs are the two-space keys under `jobs:`."""
     jobs, job = {}, None
     for line in text.split("jobs:\n", 1)[1].splitlines():
         if m := re.match(r"  ([\w-]+):\s*$", line):
             job = m.group(1)
-            jobs[job] = None
-        elif job and (m := re.match(r"    timeout-minutes:\s*(\d+)", line)):
-            jobs[job] = int(m.group(1))
+            jobs[job] = []
+        elif job:
+            jobs[job].append(line)
     return jobs
+
+
+def job_timeouts(text):
+    """{job: timeout-minutes or None} for every job under `jobs:`."""
+    out = {}
+    for job, lines in jobs_by_name(text).items():
+        found = next((int(m.group(1)) for l in lines if (m := re.match(r"    timeout-minutes:\s*(\d+)", l))), None)
+        out[job] = found
+    return out
 
 
 def test_every_job_ends_inside_merge_gates_30_minutes():
@@ -71,17 +80,8 @@ def test_ci_gate_accepts_only_success_or_skip(monkeypatch, result, status):
 
 
 def test_macos_ci_runs_on_single_vm():
-    text = CI.read_text().split("jobs:\n", 1)[1]
-    jobs, job = {}, None
-    for line in text.splitlines():
-        if m := re.match(r"  ([\w-]+):\s*$", line):
-            job = m.group(1)
-            jobs[job] = []
-        elif job:
-            jobs[job].append(line)
+    jobs = jobs_by_name(CI.read_text())
     macos_jobs = [name for name, lines in jobs.items() if any("macos-latest" in l for l in lines)]
     assert macos_jobs == ["test-macos"], f"expected single macOS job to avoid Free-tier queue eviction, got {macos_jobs}"
-    body = "\n".join(jobs["test-macos"])
-    assert "matrix:" not in body
+    assert "matrix:" not in "\n".join(jobs["test-macos"])
     assert "test-macos" in "\n".join(jobs["ci-gate"])
-    assert "build-core-macos" not in text

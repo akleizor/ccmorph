@@ -327,6 +327,7 @@ jobs:
       - run: chmod +x libexec/ccmorph-core
       - name: go test variants
         if: needs.plan.outputs.run_go == 'true'
+        timeout-minutes: 15
         env:
           CCMORPH_GO_SHARDS: "4"
           CCMORPH_GO_JOB_SHARD: "1/1"
@@ -345,6 +346,7 @@ jobs:
           make test-go-tier
       - name: zsh suites (launch and install)
         if: needs.plan.outputs.run_shell == 'true'
+        timeout-minutes: 10
         run: |
           for f in tests/harness/ccmorph.sh tests/harness/ccmorph-launch.zsh \
                    tests/ccmorph_test.zsh tests/install_test.zsh; do
@@ -360,43 +362,14 @@ jobs:
           cache-dependency-path: scripts/ci/requirements-test.txt
       - name: python suite
         if: needs.plan.outputs.run_python == 'true'
+        timeout-minutes: 10
         run: |
           python -m pip install -q -r scripts/ci/requirements-test.txt
           CCMORPH_LIB_DIR="$PWD/lib" python -m pytest -n 4 --dist worksteal -q --durations=10 tests/
       - name: macOS install-check
         if: needs.plan.outputs.run_install == 'true'
-        run: |
-          mkdir -p "$HOME/.local/bin"
-          printf '#!/bin/sh\necho "claude 0.0.0-stub"\n' > "$HOME/.local/bin/claude"
-          chmod +x "$HOME/.local/bin/claude"
-          export PATH="$HOME/.local/bin:$PATH"
-          touch "$HOME/.zshrc"
-          ./install.sh </dev/null
-          grep -qF 'ccmorph' "$HOME/.zshrc" && exit 1
-          test -x "$HOME/.config/ccmorph/libexec/ccmorph-core"
-          test -x "$HOME/.local/bin/ccmorph"
-          sleep 5 & parent=$!
-          "$HOME/.config/ccmorph/libexec/ccmorph-core" shim 0 http://127.0.0.1:9 --parent-pid=$parent \
-            | head -1 | tee /dev/stderr | grep -q '^shim :[0-9]'
-          "$HOME/.config/ccmorph/libexec/ccmorph-core" adapter --help | grep -q '^usage: ccmorph-adapter'
-          sh -c 'ccmorph --version'
-          ./install.sh --uninstall
-          rm -rf "$HOME/.config/ccmorph"
-          mkdir -p "$RUNNER_TEMP/stage/ccmorph-main"
-          git archive --format=tar HEAD | tar -x -C "$RUNNER_TEMP/stage/ccmorph-main"
-          os=$(uname -s | tr '[:upper:]' '[:lower:]'); arch=$(uname -m)
-          case "$arch" in x86_64) arch=amd64 ;; aarch64) arch=arm64 ;; esac
-          cp libexec/ccmorph-core "$RUNNER_TEMP/stage/ccmorph-main/libexec/ccmorph-core-$os-$arch"
-          tar -czf "$RUNNER_TEMP/stage/src.tar.gz" -C "$RUNNER_TEMP/stage" ccmorph-main
-          CCMORPH_INSTALL_URL="file://$RUNNER_TEMP/stage/src.tar.gz" sh -c "$(cat install.sh)" </dev/null
-          test -x "$HOME/.config/ccmorph/libexec/ccmorph-core"
-          test -x "$HOME/.local/bin/ccmorph"
-          sh -c 'ccmorph --version'
-          bash ./install.sh
-          sh ./install.sh
-          ./install.sh --uninstall
-          test -e "$HOME/.local/bin/ccmorph" && exit 1
-          test -d "$HOME/.config/ccmorph"
+        timeout-minutes: 5
+        run: sh scripts/ci/install-check
 
   # Go Linux: 10 direct VMs (5 env variants x 2 balanced slices) starting immediately after `plan`
   # with zero serial prebuild hop and zero 130 MB artifact transfer (10 Go + 5 Python + 2 Shell + 2 lint-go = 19 VMs).
@@ -640,12 +613,6 @@ jobs:
             sudo apt-get -o Acquire::Retries=3 -o Acquire::http::Timeout=30 -o Dir::Etc::sourcelist="sources.list.d/ubuntu.sources" -o Dir::Etc::sourceparts="-" update
             sudo apt-get install -y --no-install-recommends python3 curl
           }
-      - name: stub the claude CLI (the installer requires it, npm is not the point here)
-        run: |
-          mkdir -p "$HOME/.local/bin"
-          printf '#!/bin/sh\necho "claude 0.0.0-stub"\n' > "$HOME/.local/bin/claude"
-          chmod +x "$HOME/.local/bin/claude"
-          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
       - name: fetch built libexec/ccmorph-core
         uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
@@ -660,45 +627,8 @@ jobs:
             exit 1
           fi
           echo "no zsh on this machine"
-      - name: install non-interactively, then verify what it placed
-        run: |
-          touch "$HOME/.zshrc"
-          ./install.sh </dev/null
-          grep -qF 'ccmorph' "$HOME/.zshrc" && exit 1
-          test -x "$HOME/.config/ccmorph/libexec/ccmorph-core"
-          test -x "$HOME/.local/bin/ccmorph"
-      - name: the installed ccmorph-core starts
-        run: |
-          sleep 5 & parent=$!
-          "$HOME/.config/ccmorph/libexec/ccmorph-core" shim 0 http://127.0.0.1:9 --parent-pid=$parent \
-            | head -1 | tee /dev/stderr | grep -q '^shim :[0-9]'
-          "$HOME/.config/ccmorph/libexec/ccmorph-core" adapter --help | grep -q '^usage: ccmorph-adapter'
-      - name: the command runs in a shell that sourced nothing
-        run: sh -c 'ccmorph --version'
-      - name: one-line install from a local tarball (remote mode, real curl and tar)
-        run: |
-          ./install.sh --uninstall
-          rm -rf "$HOME/.config/ccmorph"
-          mkdir -p "$RUNNER_TEMP/stage/ccmorph-main"
-          git archive --format=tar HEAD | tar -x -C "$RUNNER_TEMP/stage/ccmorph-main"
-          os=$(uname -s | tr '[:upper:]' '[:lower:]'); arch=$(uname -m)
-          case "$arch" in x86_64) arch=amd64 ;; aarch64) arch=arm64 ;; esac
-          cp libexec/ccmorph-core "$RUNNER_TEMP/stage/ccmorph-main/libexec/ccmorph-core-$os-$arch"
-          tar -czf "$RUNNER_TEMP/stage/src.tar.gz" -C "$RUNNER_TEMP/stage" ccmorph-main
-          CCMORPH_INSTALL_URL="file://$RUNNER_TEMP/stage/src.tar.gz" sh -c "$(cat install.sh)" </dev/null
-          test -x "$HOME/.config/ccmorph/libexec/ccmorph-core"
-          test -x "$HOME/.local/bin/ccmorph"
-          sh -c 'ccmorph --version'
-          test -x "$HOME/.config/ccmorph/libexec/ccmorph-core"
-      - name: bash and sh must not crash on the installer
-        run: |
-          bash ./install.sh
-          sh ./install.sh
-      - name: uninstall leaves profiles alone
-        run: |
-          ./install.sh --uninstall
-          test -e "$HOME/.local/bin/ccmorph" && exit 1
-          test -d "$HOME/.config/ccmorph"
+      - name: verify install, tarball install, and uninstall
+        run: sh scripts/ci/install-check
 
   ci-gate:
     needs: [plan, build-core-linux, build-core-linux-main, lint-go, test, test-shell-linux, test-python-linux, python-floor, install-check, test-macos]

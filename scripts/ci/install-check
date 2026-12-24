@@ -1,0 +1,47 @@
+#!/bin/sh
+# End-to-end installer check run on both Linux and macOS CI after libexec/ccmorph-core is staged.
+set -eu
+
+mkdir -p "$HOME/.local/bin"
+printf '#!/bin/sh\necho "claude 0.0.0-stub"\n' > "$HOME/.local/bin/claude"
+chmod +x "$HOME/.local/bin/claude"
+export PATH="$HOME/.local/bin:$PATH"
+
+touch "$HOME/.zshrc"
+./install.sh </dev/null
+if grep -qF 'ccmorph' "$HOME/.zshrc"; then
+  exit 1
+fi
+test -x "$HOME/.config/ccmorph/libexec/ccmorph-core"
+test -x "$HOME/.local/bin/ccmorph"
+
+sleep 5 &
+parent=$!
+"$HOME/.config/ccmorph/libexec/ccmorph-core" shim 0 http://127.0.0.1:9 --parent-pid="$parent" \
+  | head -1 | tee /dev/stderr | grep -q '^shim :[0-9]'
+"$HOME/.config/ccmorph/libexec/ccmorph-core" adapter --help | grep -q '^usage: ccmorph-adapter'
+sh -c 'ccmorph --version'
+
+./install.sh --uninstall
+rm -rf "$HOME/.config/ccmorph"
+stage="${RUNNER_TEMP:-/tmp}/stage"
+rm -rf "$stage"
+mkdir -p "$stage/ccmorph-main"
+git archive --format=tar HEAD | tar -x -C "$stage/ccmorph-main"
+os=$(uname -s | tr '[:upper:]' '[:lower:]')
+arch=$(uname -m)
+case "$arch" in x86_64) arch=amd64 ;; aarch64) arch=arm64 ;; esac
+cp libexec/ccmorph-core "$stage/ccmorph-main/libexec/ccmorph-core-$os-$arch"
+tar -czf "$stage/src.tar.gz" -C "$stage" ccmorph-main
+CCMORPH_INSTALL_URL="file://$stage/src.tar.gz" sh -c "$(cat install.sh)" </dev/null
+test -x "$HOME/.config/ccmorph/libexec/ccmorph-core"
+test -x "$HOME/.local/bin/ccmorph"
+sh -c 'ccmorph --version'
+
+bash ./install.sh
+sh ./install.sh
+./install.sh --uninstall
+if test -e "$HOME/.local/bin/ccmorph"; then
+  exit 1
+fi
+test -d "$HOME/.config/ccmorph"
