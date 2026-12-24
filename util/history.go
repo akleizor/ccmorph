@@ -30,7 +30,7 @@ var historyReadHook func()
 // history whole. The caller re-points the profile at to once this reports
 // success.
 func mergeHistory(from, to string) bool {
-	if sameTarget(from, to) {
+	if paths.SameFile(from, to) {
 		// The two paths are one file: consuming from would delete the very
 		// records to is meant to hold (#185).
 		return false

@@ -18,6 +18,7 @@ import (
 
 	"github.com/akleizor/ccmorph/ctxwindow"
 	"github.com/akleizor/ccmorph/util/modelid"
+	"github.com/akleizor/ccmorph/util/paths"
 )
 
 // --- model identity -----------------------------------------------------------
@@ -419,7 +420,7 @@ func (r *ModelRoutes) ensure(d *doc, key string, requested *string, path string)
 	// Python adapter that way, #52) turns every later /model into the refusal
 	// below about gateway availability — naming neither the update that caused
 	// it nor the restart that fixes it. Say what actually happened instead.
-	if _, err := os.Stat(r.adapter); err != nil {
+	if !paths.Exists(r.adapter) {
 		return fmt.Sprintf("Model %s could not be prepared: the adapter this session "+
 			"started with (%s) is gone from disk — a ccmorph update replaced the "+
 			"install underneath this session. Restart the session to switch models.",

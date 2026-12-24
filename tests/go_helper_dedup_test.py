@@ -166,6 +166,7 @@ CONSOLIDATED = {
     "findHopTarget": "util.HopTarget",
     "findSessionAdapter": "util.SessionAdapter",
     "procStartToken": "util.ProcStartToken",
+    "sameTarget": "paths.SameFile",  # GH-1776: even a pure forwarder to it is a drifting copy.
 }
 # #422's predicates, and #520's strays beside them: the unexported spelling a
 # new copy would take, mapped to the exported definition that replaced it.
@@ -1277,11 +1278,10 @@ def test_a_planted_curl_exec_fails_the_guard_issue_1290(tmp_path, monkeypatch):
 # A call that keeps an answer — reads the FileInfo, or distinguishes
 # os.ErrNotExist — is not that question and keeps its os.Stat; the guard exempts
 # those shapes. The sweep covers the issue's three files: the same inline shape
-# still stands in shim/catalogue.go and the agentproxy, agyadapter, cli and
-# ctxwindow packages, and converting them is beyond this issue, so the ban holds
-# the files GH-1767 consolidated.
+# still stands in the agentproxy, agyadapter, cli and ctxwindow packages, and
+# converting them is beyond these issues; GH-1776's catalogue gate joins the ban.
 STAT_EXISTS = re.compile(r'\b_,\s*err\s*:?=\s*os\.Stat\([^;]*\)\s*;\s*err\s*(?:==|!=)\s*nil')
-STAT_EXISTS_FILES = ("shim/compact.go", "shim/usagerow.go", "util/sharedbridge.go")
+STAT_EXISTS_FILES = ("shim/compact.go", "shim/usagerow.go", "util/sharedbridge.go", "shim/catalogue.go")
 
 
 def stat_existence_checks(text):
@@ -1398,6 +1398,13 @@ def _go_function_body(source, name):
     return source[head.start():source.index("\n}\n", head.start()) + 3]
 
 
+def assert_paths_site(path, func_name, fixed, original, issue):
+    """The sweep site the issue left: the call stands once in the function, the pre-fix line gone."""
+    body = _go_function_body((ROOT / path).read_text(), func_name)
+    assert body.count(original) == 0, f"{path} {func_name} spells `{original}` again: {issue} replaced this site"
+    assert body.count(fixed) == 1, f"{path} {func_name} no longer spells `{fixed}` exactly once: {issue} left it here"
+
+
 # GH-1770 replaced eight hand-rolled os.Stat checks with paths.Exists,
 # paths.IsDir and paths.IsFile: two policy gates in cli/context.go, two
 # directory answers in cli/rm.go, a dangling-symlink home check in
@@ -1453,13 +1460,7 @@ def _go_function_body(source, name):
                  id="physdir-evaluated-root"),
 ])
 def test_the_eight_stat_replacements_stand_issue_1770(path, fixed, original, func_name):
-    body = _go_function_body((ROOT / path).read_text(), func_name)
-    assert body.count(original) == 0, (
-        f"{path} {func_name} spells `{original}` again: GH-1770 replaced this "
-        "site with a paths.Exists, paths.IsDir or paths.IsFile call")
-    assert body.count(fixed) == 1, (
-        f"{path} {func_name} no longer spells `{fixed}` exactly once: the call "
-        "GH-1770 left at this site must stay in the function the issue named")
+    assert_paths_site(path, func_name, fixed, original, "GH-1770")
 
 
 # GH-1774: these seven sites ask existence or symlink-ness and discard both
@@ -1510,23 +1511,13 @@ def test_the_eight_stat_replacements_stand_issue_1770(path, fixed, original, fun
                  id="index-over-no-content-dir-tail"),
 ])
 def test_the_seven_lstat_replacements_stand_issue_1774(path, fixed, original, func_name):
-    body = _go_function_body((ROOT / path).read_text(), func_name)
-    assert body.count(original) == 0, (
-        f"{path} {func_name} spells `{original}` again: GH-1774 replaced this "
-        "site with a paths.Lexists, paths.IsSymlink or paths.IsDir call")
-    assert body.count(fixed) == 1, (
-        f"{path} {func_name} no longer spells `{fixed}` exactly once: the call "
-        "GH-1774 left at this site must stay in the function the issue named")
+    assert_paths_site(path, func_name, fixed, original, "GH-1774")
 
 
-# The calls GH-1774 deliberately left in the files it touched, as the tree holds
-# them today: each keeps an answer a predicate would throw away — a FileInfo
-# read (secureDirs' symlink read of active, homeBlocker's IsDir read after its
-# fs.ErrNotExist branch) or an os.ErrNotExist distinction (indexOverNoContent's
-# idx gate, usageRowsFor's primary pair). This fails on a tree that
-# over-applied the sweep: a converted call drops its answer and its line with
-# it. Scope is the seven sites the issue named — usagearchive.go:109's plain
-# existence Lstat sits in a touched file and stays untouched.
+# The calls GH-1774 and GH-1776 left standing: each keeps an answer a predicate
+# would throw away — a FileInfo read (secureDirs' symlink, homeBlocker's IsDir,
+# catalogue's executable bit, linkGivesWay's compare) or an os.ErrNotExist
+# distinction; an over-applied sweep drops the answer and the line with it.
 STAT_KEEPERS = {
     "cli/doctor.go": ["fi, err := os.Lstat(p)"],
     "cli/main.go": ["if fi, err := os.Lstat(active); err == nil {"],
@@ -1535,6 +1526,8 @@ STAT_KEEPERS = {
         '_, dataErr := os.Stat(dir + ".jsonl")',
         '_, metaErr := os.Stat(dir + ".jsonl.idx")',
     ],
+    "shim/catalogue.go": ["if st, err := os.Stat(adapter); err == nil && st.Mode()&0o111 != 0 {"],
+    "util/migrate.go": ["o, err := os.Stat(f)"],
 }
 
 
@@ -1547,8 +1540,8 @@ def test_the_answer_keeping_stat_calls_stay_untouched_issue_1774():
     for rel, spellings in STAT_KEEPERS.items():
         missing = missing_spellings((ROOT / rel).read_text(), spellings)
         assert not missing, (
-            f"{rel} no longer spells {missing}: GH-1774 consolidated only the "
-            "seven existence and symlink checks the issue named; a call that "
+            f"{rel} no longer spells {missing}: GH-1774 and GH-1776 consolidated "
+            "only the discarded-answer checks the issues named; a call that "
             "inspects FileInfo or distinguishes os.ErrNotExist keeps its "
             "os.Lstat/os.Stat")
 
@@ -1573,6 +1566,8 @@ def test_the_answer_keeping_stat_calls_stay_untouched_issue_1774():
                  '_, dataErr := os.Stat(dir + ".jsonl")',
                  'dataErr := paths.Exists(dir + ".jsonl")',
                  id="usage-rows-for-primary-pair"),
+    pytest.param("shim/catalogue.go", "if st, err := os.Stat(adapter); err == nil && st.Mode()&0o111 != 0 {", "if paths.Exists(adapter) {", id="catalogue-adapter-executable-read"),
+    pytest.param("util/migrate.go", "o, err := os.Stat(f)", "exists := paths.Exists(f)", id="link-gives-way-fileinfo-compare"),
 ])
 def test_the_untouched_guard_rejects_an_over_applied_sweep_issue_1774(tmp_path, path, kept, over_applied):
     source = (ROOT / path).read_text()
@@ -1583,3 +1578,18 @@ def test_the_untouched_guard_rejects_an_over_applied_sweep_issue_1774(tmp_path, 
     candidate.write_text(source.replace(kept, over_applied, 1))
     assert missing_spellings(candidate.read_text(), STAT_KEEPERS[path]) == [kept], (
         f"over-applying the sweep at {path} is not named")
+
+
+# GH-1776: sameTarget was paths.SameFile spelled out a second time (name now
+# banned in CONSOLIDATED, forwarder included); below, its callers and the strays.
+@pytest.mark.parametrize("path, fixed, original, func_name", [
+    ("util/history.go", '\tif paths.SameFile(from, to) {', '\tif sameTarget(from, to) {', "mergeHistory"),
+    ("util/migrate.go", '\t\t\tcase d.Type()&fs.ModeSymlink != 0 && paths.SameFile(f, dest):', '\t\t\tcase d.Type()&fs.ModeSymlink != 0 && sameTarget(f, dest):', "migrateProjects"),
+    ("util/migrate.go", '\t\t\t\tcase d.Type()&fs.ModeSymlink != 0 && paths.SameFile(f, dest):', '\t\t\t\tcase d.Type()&fs.ModeSymlink != 0 && sameTarget(f, dest):', "mergeParks"),
+    ("util/setup.go", '\t\tcase paths.SameFile(hLink, hSrc):', '\t\tcase sameTarget(hLink, hSrc):', "setupProfile"),
+    ("cli/doctor_completion.go", '\tif paths.SameFile(spelled, dir) {', '\twant, err := os.Stat(dir)\n\tif err != nil {\n\t\treturn ""\n\t}\n\tif same, err := os.Stat(spelled); err == nil && os.SameFile(same, want) {', "completionSpelling"),
+    ("shim/catalogue.go", '\tif !paths.Exists(r.adapter) {', '\tif _, err := os.Stat(r.adapter); err != nil {', "ensure"),
+    ("util/paths/usagestore.go", '\t\tif IsDir(strings.TrimSuffix(dayPath, ".jsonl")) {', '\t\tif info, err := os.Stat(strings.TrimSuffix(dayPath, ".jsonl")); err == nil && info.IsDir() {', "ReadUsageArchive"),
+])
+def test_the_same_target_callers_and_three_sites_stand_issue_1776(path, fixed, original, func_name):
+    assert_paths_site(path, func_name, fixed, original, "GH-1776")

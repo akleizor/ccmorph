@@ -93,7 +93,7 @@ func migrateProjects(from, to string, report func(string)) bool {
 		clearDanglingParents(to, rel)
 		if paths.Lexists(dest) {
 			switch {
-			case d.Type()&fs.ModeSymlink != 0 && sameTarget(f, dest):
+			case d.Type()&fs.ModeSymlink != 0 && paths.SameFile(f, dest):
 				// The profile's link already reaches this very entry in the store:
 				// only the link goes. Writing it at dest would loop onto itself.
 				tgt, _ := os.Readlink(f)
@@ -419,16 +419,6 @@ func linkGivesWay(dest, f string) bool {
 	return err == nil && os.SameFile(t, o)
 }
 
-// sameTarget reports whether both paths resolve to one existing file.
-func sameTarget(a, b string) bool {
-	sa, err := os.Stat(a)
-	if err != nil {
-		return false
-	}
-	sb, err := os.Stat(b)
-	return err == nil && os.SameFile(sa, sb)
-}
-
 // sameContent reports whether two paths hold the same regular content.
 func sameContent(a, b string) bool {
 	sa, err := os.Stat(a)
@@ -571,7 +561,7 @@ func mergeParks(dir, store string, report func(string)) {
 			clearDanglingParents(store, rel)
 			if paths.Lexists(dest) {
 				switch {
-				case d.Type()&fs.ModeSymlink != 0 && sameTarget(f, dest):
+				case d.Type()&fs.ModeSymlink != 0 && paths.SameFile(f, dest):
 					// The parked link already reaches this store entry: only it goes.
 					_ = os.Remove(f)
 					return nil

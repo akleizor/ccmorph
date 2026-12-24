@@ -357,7 +357,7 @@ func setupProfile(profiles, name, kind string, withoutLive bool, log, errf func(
 			if os.Symlink(hSrc, hLink) != nil {
 				return fail("could not share history for '" + name + "'")
 			}
-		case sameTarget(hLink, hSrc):
+		case paths.SameFile(hLink, hSrc):
 			// #185: the shared store links at this profile's own real file.
 			// Merging it would delete the link's target and leave a loop, so
 			// the store path becomes the real file (copied, so another disk is
