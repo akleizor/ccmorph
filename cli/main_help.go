@@ -11,7 +11,6 @@ package cli
 
 import (
 	"fmt"
-	"os"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -143,7 +142,7 @@ func (l *launcher) profileTemplate() string {
 		filepath.Join(root, "profile.conf.example"),
 		filepath.Join(root, "share", "profile.conf.example"),
 	} {
-		if fi, err := os.Stat(p); err == nil && fi.Mode().IsRegular() {
+		if paths.IsFile(p) {
 			return paths.SpelledFromHome(p)
 		}
 	}

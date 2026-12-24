@@ -1377,3 +1377,60 @@ def test_the_stat_calls_that_keep_their_answer_are_untouched_issue_1767():
                 "the discarded-answer checks; a call that inspects FileInfo or "
                 "distinguishes os.ErrNotExist keeps its os.Stat")
             assert not stat_existence_checks(spelling + "\n"), spelling
+
+
+# GH-1770 replaced eight hand-rolled os.Stat checks with paths.Exists,
+# paths.IsDir and paths.IsFile: two policy gates in cli/context.go, two
+# directory answers in cli/rm.go, a dangling-symlink home check in
+# cli/doctor.go, a profile-template check in cli/main_help.go, checkPrereq's
+# auth directory in util/bridgedriver.go and physDir's evaluated root in
+# util/migrate.go. The table below is those eight sites and nothing wider:
+# each replacement spelling must stand exactly once in its file and the
+# pre-fix line must be gone from it. A call that keeps an answer — reads
+# FileInfo, asks os.Lstat or distinguishes an error kind — kept its os.Stat
+# because it asks a different question, but its text is not pinned here: the
+# issue named the eight replacements, not a source policy over the files
+# holding them.
+@pytest.mark.parametrize("path, fixed, original", [
+    pytest.param("cli/context.go",
+                 '\tif !paths.Exists(l.policy) {\n\t\treturn "75", true',
+                 '\tif _, err := os.Stat(l.policy); err != nil {\n\t\treturn "75", true',
+                 id="compaction-percent-policy-gate"),
+    pytest.param("cli/context.go",
+                 '\tif !paths.Exists(l.policy) {\n\t\tpolicyPct = "75"',
+                 '\tif _, err := os.Stat(l.policy); err != nil {\n\t\tpolicyPct = "75"',
+                 id="diagnostics-policy-gate"),
+    pytest.param("cli/rm.go",
+                 "\t\tif paths.IsDir(auth) {",
+                 "\t\tif fi, err := os.Stat(auth); err == nil && fi.IsDir() {",
+                 id="rm-auth-dir-removal"),
+    pytest.param("cli/rm.go",
+                 "\tif ok && paths.IsDir(oldA) {",
+                 "\tif fi, err := os.Stat(oldA); ok && err == nil && fi.IsDir() {",
+                 id="mv-auth-dir-rename"),
+    pytest.param("cli/doctor.go",
+                 "\t\t\t\tif !paths.IsDir(p) {",
+                 "\t\t\t\tif s, e := os.Stat(p); e != nil || !s.IsDir() {",
+                 id="doctor-dangling-symlink-home"),
+    pytest.param("cli/main_help.go",
+                 "\t\tif paths.IsFile(p) {",
+                 "\t\tif fi, err := os.Stat(p); err == nil && fi.Mode().IsRegular() {",
+                 id="profile-template-regular-file"),
+    pytest.param("util/bridgedriver.go",
+                 "\tif !paths.IsDir(auth) {",
+                 "\tif fi, err := os.Stat(auth); err != nil || !fi.IsDir() {",
+                 id="check-prereq-auth-dir"),
+    pytest.param("util/migrate.go",
+                 "\tif !paths.IsDir(r) {",
+                 "\tif fi, err := os.Stat(r); err != nil || !fi.IsDir() {",
+                 id="physdir-evaluated-root"),
+])
+def test_the_eight_stat_replacements_stand_issue_1770(path, fixed, original):
+    source = (ROOT / path).read_text()
+    assert source.count(original) == 0, (
+        f"{path} spells `{original}` again: GH-1770 replaced this site with "
+        "a paths.Exists, paths.IsDir or paths.IsFile call")
+    assert source.count(fixed) == 1, (
+        f"{path} no longer spells `{fixed}` exactly once: the call GH-1770 "
+        "left at this site must stay where the issue put it")
+

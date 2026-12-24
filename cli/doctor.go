@@ -216,7 +216,7 @@ func (l *launcher) doctor(name string, verbose bool) int {
 			case fi.Mode()&os.ModeSymlink != 0:
 				// A symlink to a folder is transparent to the launch; a
 				// dangling one, or one to a file, is what blocks it.
-				if s, e := os.Stat(p); e != nil || !s.IsDir() {
+				if !paths.IsDir(p) {
 					return p + " is a symlink, not a folder",
 						"remove " + p + " so the first launch can create the profile home: ccmorph run " + name
 				}
