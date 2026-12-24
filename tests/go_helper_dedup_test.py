@@ -117,6 +117,16 @@ those same files that keep an answer — read FileInfo or distinguish
 os.ErrNotExist — ask a different question and keep their os.Lstat/os.Stat.
 The tables below pin the seven replacement sites and the answer-keeping
 sites, so neither a new copy nor an over-applied sweep passes unseen.
+
+Issue #1776: the sweeps' last strays. util's `sameTarget` was paths.SameFile
+spelled out a second time, and three call sites still asked a paths
+predicate by hand: completionSpelling's two os.Stat checks plus os.SameFile,
+ModelRoutes.ensure's discarded-answer adapter gate, and ReadUsageArchive's
+Stat-then-IsDir tail. One definition each: paths.SameFile, paths.Exists and
+IsDir. Calls that keep an answer — catalogue's executable-bit read of the
+adapter, linkGivesWay's FileInfo compare — ask a different question and keep
+their os.Stat; the tables below pin the seven replacements and those two
+keepers.
 """
 import os
 import re
@@ -166,6 +176,10 @@ CONSOLIDATED = {
     "findHopTarget": "util.HopTarget",
     "findSessionAdapter": "util.SessionAdapter",
     "procStartToken": "util.ProcStartToken",
+    # One definition of this predicate lives in util/paths: a hand-written
+    # sameTarget, even one that only forwards to paths.SameFile, is a copy
+    # that can drift — banned by name, no pass-through layer (GH-1776).
+    "sameTarget": "paths.SameFile",
 }
 # #422's predicates, and #520's strays beside them: the unexported spelling a
 # new copy would take, mapped to the exported definition that replaced it.
@@ -1277,11 +1291,12 @@ def test_a_planted_curl_exec_fails_the_guard_issue_1290(tmp_path, monkeypatch):
 # A call that keeps an answer — reads the FileInfo, or distinguishes
 # os.ErrNotExist — is not that question and keeps its os.Stat; the guard exempts
 # those shapes. The sweep covers the issue's three files: the same inline shape
-# still stands in shim/catalogue.go and the agentproxy, agyadapter, cli and
-# ctxwindow packages, and converting them is beyond this issue, so the ban holds
-# the files GH-1767 consolidated.
+# still stands in the agentproxy, agyadapter, cli and ctxwindow packages, and
+# converting them is beyond these issues, so the ban holds the files GH-1767
+# consolidated plus shim/catalogue.go, whose gate GH-1776 converted.
 STAT_EXISTS = re.compile(r'\b_,\s*err\s*:?=\s*os\.Stat\([^;]*\)\s*;\s*err\s*(?:==|!=)\s*nil')
-STAT_EXISTS_FILES = ("shim/compact.go", "shim/usagerow.go", "util/sharedbridge.go")
+STAT_EXISTS_FILES = ("shim/compact.go", "shim/usagerow.go", "util/sharedbridge.go",
+                     "shim/catalogue.go")
 
 
 def stat_existence_checks(text):
@@ -1582,4 +1597,100 @@ def test_the_untouched_guard_rejects_an_over_applied_sweep_issue_1774(tmp_path, 
     candidate.parent.mkdir(parents=True)
     candidate.write_text(source.replace(kept, over_applied, 1))
     assert missing_spellings(candidate.read_text(), STAT_KEEPERS[path]) == [kept], (
+        f"over-applying the sweep at {path} is not named")
+
+
+# GH-1776: util's sameTarget was paths.SameFile spelled out a second time, and
+# three sites still asked a paths predicate by hand — completionSpelling's
+# Stat-pair feeding os.SameFile, ensure's discarded-answer adapter gate, and
+# ReadUsageArchive's Stat-then-IsDir tail. One definition each: paths.SameFile
+# (the helper itself deleted, its name banned in CONSOLIDATED), paths.Exists
+# and IsDir. The table is those seven sites and nothing wider: each replacement
+# spelling must stand exactly once in its function and the pre-fix line must be
+# gone from it.
+@pytest.mark.parametrize("path, fixed, original, func_name", [
+    pytest.param("util/history.go",
+                 '\tif paths.SameFile(from, to) {',
+                 '\tif sameTarget(from, to) {',
+                 "mergeHistory",
+                 id="merge-history-one-file"),
+    pytest.param("util/migrate.go",
+                 '\t\t\tcase d.Type()&fs.ModeSymlink != 0 && paths.SameFile(f, dest):',
+                 '\t\t\tcase d.Type()&fs.ModeSymlink != 0 && sameTarget(f, dest):',
+                 "migrateProjects",
+                 id="migrate-projects-link-reaches-entry"),
+    pytest.param("util/migrate.go",
+                 '\t\t\t\tcase d.Type()&fs.ModeSymlink != 0 && paths.SameFile(f, dest):',
+                 '\t\t\t\tcase d.Type()&fs.ModeSymlink != 0 && sameTarget(f, dest):',
+                 "mergeParks",
+                 id="merge-parks-link-reaches-entry"),
+    pytest.param("util/setup.go",
+                 '\t\tcase paths.SameFile(hLink, hSrc):',
+                 '\t\tcase sameTarget(hLink, hSrc):',
+                 "setupProfile",
+                 id="setup-shared-history-links-at-own-file"),
+    pytest.param("cli/doctor_completion.go",
+                 '\tif paths.SameFile(spelled, dir) {',
+                 '\twant, err := os.Stat(dir)\n\tif err != nil {\n\t\treturn ""\n\t}\n'
+                 '\tif same, err := os.Stat(spelled); err == nil && os.SameFile(same, want) {',
+                 "completionSpelling",
+                 id="completion-spelling-installer-dir"),
+    pytest.param("shim/catalogue.go",
+                 '\tif !paths.Exists(r.adapter) {',
+                 '\tif _, err := os.Stat(r.adapter); err != nil {',
+                 "ensure",
+                 id="ensure-adapter-gone-from-disk"),
+    pytest.param("util/paths/usagestore.go",
+                 '\t\tif IsDir(strings.TrimSuffix(dayPath, ".jsonl")) {',
+                 '\t\tif info, err := os.Stat(strings.TrimSuffix(dayPath, ".jsonl")); err == nil && info.IsDir() {',
+                 "ReadUsageArchive",
+                 id="read-usage-archive-heals-index-dir"),
+])
+def test_the_same_target_callers_and_three_sites_stand_issue_1776(path, fixed, original, func_name):
+    body = _go_function_body((ROOT / path).read_text(), func_name)
+    assert body.count(original) == 0, (
+        f"{path} {func_name} spells `{original}` again: GH-1776 replaced this "
+        "site with a paths.SameFile, paths.Exists or IsDir call")
+    assert body.count(fixed) == 1, (
+        f"{path} {func_name} no longer spells `{fixed}` exactly once: the call "
+        "GH-1776 left at this site must stay in the function the issue named")
+
+
+# The calls GH-1774 and GH-1776 deliberately left standing in the files they
+# touched: each keeps an answer a predicate would throw away — catalogue's
+# executable-bit read of the adapter path, linkGivesWay's FileInfo compare.
+# This fails on a tree that over-applied the sweep.
+STAT_KEEPERS_1776 = {
+    "shim/catalogue.go": ["if st, err := os.Stat(adapter); err == nil && st.Mode()&0o111 != 0 {"],
+    "util/migrate.go": ["o, err := os.Stat(f)"],
+}
+
+
+def test_the_answer_keeping_stat_calls_stay_untouched_issue_1776():
+    for rel, spellings in STAT_KEEPERS_1776.items():
+        missing = missing_spellings((ROOT / rel).read_text(), spellings)
+        assert not missing, (
+            f"{rel} no longer spells {missing}: GH-1776 consolidated only the "
+            "discarded-answer checks the issue named; a call that reads "
+            "FileInfo keeps its os.Stat")
+
+
+@pytest.mark.parametrize("path, kept, over_applied", [
+    pytest.param("shim/catalogue.go",
+                 "if st, err := os.Stat(adapter); err == nil && st.Mode()&0o111 != 0 {",
+                 "if paths.Exists(adapter) {",
+                 id="catalogue-adapter-executable-read"),
+    pytest.param("util/migrate.go",
+                 "o, err := os.Stat(f)",
+                 "exists := paths.Exists(f)",
+                 id="link-gives-way-fileinfo-compare"),
+])
+def test_the_untouched_guard_rejects_an_over_applied_sweep_issue_1776(tmp_path, path, kept, over_applied):
+    source = (ROOT / path).read_text()
+    assert source.count(kept) == 1, f"update the mutation for {path}"
+    assert not missing_spellings(source, STAT_KEEPERS_1776[path]), f"{path} already lost a keeper"
+    candidate = tmp_path / path
+    candidate.parent.mkdir(parents=True)
+    candidate.write_text(source.replace(kept, over_applied, 1))
+    assert missing_spellings(candidate.read_text(), STAT_KEEPERS_1776[path]) == [kept], (
         f"over-applying the sweep at {path} is not named")

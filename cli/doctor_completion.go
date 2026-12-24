@@ -163,11 +163,7 @@ func completionSpelling(dir string) string {
 	if spelled == "" {
 		return ""
 	}
-	want, err := os.Stat(dir)
-	if err != nil {
-		return ""
-	}
-	if same, err := os.Stat(spelled); err == nil && os.SameFile(same, want) {
+	if paths.SameFile(spelled, dir) {
 		return spelled
 	}
 	return ""
