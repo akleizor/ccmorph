@@ -78,8 +78,10 @@ runs, no route is reserved, and report counts nothing for the preview.
                 explicit TTL env keys in --settings to override
 Exit 20: task budget exhausted (budget_exceeded on stderr). Exit 21: explicit
 policy/model refusal. Exit 22: transient failure with resume enabled.
-By default a failed run is retried once, on the next profile, only when the account
-refused it (quota or auth) before the worker ran any tool. A caller's CCMORPH_TASK tags the worker's spend.
+By default a failed run is retried once, first on the next profile at the same
+tier and, when that tier has no eligible profile left, on another tier for the
+same domain, only when the account refused it (quota or auth) before the worker
+ran any tool. A caller's CCMORPH_TASK tags the worker's spend.
 Dispatches run unbounded by default; an outer scheduler may set CCMORPH_DEADLINE (unix epoch seconds) or router.json's timeout.
   --dry-run     print the pick only: run nothing, reserve no route, and add
                 no call or recent route to router report

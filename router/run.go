@@ -276,10 +276,11 @@ type Outcome struct {
 // caller's whole say — domain, tier, pins, family, decider and refresh included —
 // and every one of them routes this dispatch as surely as it routes
 // `dispatch --dry-run`. One deadline bounds routing and every attempt. An
-// account refusal (quota, auth) is retried once at the same tier, and only when
-// the worker ran no tool: a retry never repeats a side effect. A pinned profile
-// or model is retried as named, never swapped. Opt-in transient retries stay
-// on the selected route. Cancelling ctx kills the worker.
+// account refusal (quota, auth) is retried once: first at the same tier on an
+// eligible profile, and when that tier has none, at another tier for the same
+// domain; only when the worker ran no tool, so a retry never repeats a side
+// effect. A pinned profile or model is retried as named, never swapped. Opt-in
+// transient retries stay on the selected route. Cancelling ctx kills the worker.
 func Dispatch(ctx context.Context, r Request, cwd string) Outcome {
 	fail := func(msg string) Outcome { return Outcome{Err: msg, Status: 1} }
 	if strings.TrimSpace(r.Prompt) == "" {
@@ -325,7 +326,9 @@ func Dispatch(ctx context.Context, r Request, cwd string) Outcome {
 	var o Outcome
 	var attempts []string
 	source := ""
-	for range 2 {
+	explicitTier := r.Tier != ""
+	var firstTask Task
+	for attempt := range 2 {
 		if ctx.Err() == context.DeadlineExceeded { // checked again before a retry's worker starts
 			o.Status = 124
 			attempts = append(attempts, "the deadline passed before a worker could start")
@@ -334,7 +337,13 @@ func Dispatch(ctx context.Context, r Request, cwd string) Outcome {
 		if stop := policy.check(); stop != nil {
 			return *stop
 		}
-		d, err := decideBy(deadline, c, r)
+		var d Decision
+		var err error
+		if attempt == 0 {
+			d, err = decideBy(deadline, c, r)
+		} else {
+			d, err = decideRetry(deadline, c, r, firstTask, explicitTier)
+		}
 		if err == errStopped {
 			o.Status = 124
 			attempts = append(attempts, "routing ran past the deadline")
@@ -348,12 +357,13 @@ func Dispatch(ctx context.Context, r Request, cwd string) Outcome {
 		r.Domain, r.Tier = d.Task.Domain, d.Task.Tier
 		if source == "" {
 			source = d.Task.Source
+			firstTask = d.Task
 		}
 		d.Task.Source = source // a retry keeps who chose the tier
 		if d.Pick == nil {
-			miss := "no next available profile at the same tier"
+			miss := "no next available profile at the same or another tier"
 			if r.Family != "" {
-				miss = "no next available profile serves family " + r.Family + " at the same tier"
+				miss = "no next available profile serves family " + r.Family + " at the same or another tier"
 			}
 			attempts = append(attempts, miss)
 			if o.Status == 0 {
@@ -377,7 +387,7 @@ func Dispatch(ctx context.Context, r Request, cwd string) Outcome {
 		}
 		o.Out, o.Status = w.out, w.status
 		if hard != "" {
-			if hint := complete(c, job, "", hard); hint != "" {
+			if hint := complete(c, job, w.answer+"\n"+w.errText+"\n"+w.apiError, hard); hint != "" {
 				o.Hints = append(o.Hints, hint)
 			}
 			ledgerUpdate(job, Row{"outcome": "error", "failure": hard, "exit_code": w.status})
@@ -401,6 +411,70 @@ func Dispatch(ctx context.Context, r Request, cwd string) Outcome {
 		o.Err = strings.Join(attempts, "; ")
 	}
 	return o
+}
+
+// decideRetry routes an account-refusal retry. It first keeps the failed
+// task's tier and filters, so a sibling profile can take the brief; only when
+// that tier has no eligible pick does it try the other tiers for the same
+// domain. Every candidate still goes through Decide, so a caller's profile,
+// model, family or only filters are never bypassed.
+func decideRetry(deadline time.Time, c Config, r Request, task Task, explicitTier bool) (Decision, error) {
+	d, err := decideBy(deadline, c, r)
+	if err != nil || d.Pick != nil {
+		return d, err
+	}
+	var altErr error
+	for _, tier := range retryTiers(task, explicitTier, c.TierCap) {
+		alt := r
+		alt.Tier = tier
+		ad, aerr := decideBy(deadline, c, alt)
+		if aerr == errStopped {
+			return Decision{}, aerr
+		}
+		if aerr != nil {
+			if altErr == nil {
+				altErr = aerr
+			}
+			continue
+		}
+		if ad.Pick != nil {
+			return ad, nil
+		}
+	}
+	if altErr != nil {
+		return Decision{}, altErr
+	}
+	return d, nil
+}
+
+// retryTiers returns the other tiers a failover retry may try after task.Tier
+// has no eligible pick, nearest capability first and the lower tier on a tie.
+// A configured tier cap still applies unless the caller named the tier; a
+// candidate that caps back to a tier already tried is dropped.
+func retryTiers(task Task, explicitTier bool, caps map[string]string) []string {
+	start := slices.Index(Tiers, task.Tier)
+	if !IsTiered(task.Domain) || start < 0 {
+		return nil
+	}
+	seen := map[string]bool{task.Tier: true}
+	var out []string
+	for dist := 1; len(out) < len(Tiers)-1 && dist < len(Tiers); dist++ {
+		for _, i := range []int{start - dist, start + dist} {
+			if i < 0 || i >= len(Tiers) {
+				continue
+			}
+			tier := Tiers[i]
+			if !explicitTier {
+				tier = Capped(Task{Domain: task.Domain, Tier: tier}, caps).Tier
+			}
+			if seen[tier] {
+				continue
+			}
+			seen[tier] = true
+			out = append(out, tier)
+		}
+	}
+	return out
 }
 
 var errStopped = errors.New("stopped")
@@ -755,6 +829,9 @@ var (
 		{"timeout", regexp.MustCompile(`(?i)\b(?:timed?\s*out|timeout|deadline exceeded)\b`)},
 	}
 	cliErrorPrefix = regexp.MustCompile(`(?i)^\s*(?:(?:api )?(?:error|failed)\s*:|monthly budget cap\b)`)
+	// A provider balance is shared: unlike an ordinary rate limit, "insufficient
+	// balance" means no model behind that account can serve anything.
+	balanceExhausted = regexp.MustCompile(`(?i)\binsufficient[\s_-]+(?:balance|funds?)\b|\b(?:no|zero|empty)\s+(?:account\s+)?balance\b|\bout\s+of\s+(?:balance|credits?|funds?)\b|\b(?:account\s+)?balance\b[^.\n]{0,24}\b(?:too\s+low|low|exhausted|depleted|empty|zero)\b|\b(?:credits?|funds?)\s+(?:are\s+|is\s+)?(?:exhausted|depleted|too\s+low|empty|zero)\b|\btop\s+up\s+(?:your\s+)?(?:account|balance|credits?)\b`)
 )
 
 // hardFailure detects structured protocol/transport failures (HTTP 429/401/403,
@@ -828,7 +905,7 @@ func complete(c Config, id, text, hard string) string {
 	return completeWithUsage(c, id, text, hard, turnUsage{})
 }
 
-func completeWithUsage(c Config, id, _, hard string, usage turnUsage) string {
+func completeWithUsage(c Config, id, text, hard string, usage turnUsage) string {
 	var row Row
 	for _, r := range readRows(ledgerPath()) {
 		if r.matches(id) {
@@ -895,15 +972,22 @@ func completeWithUsage(c Config, id, _, hard string, usage turnUsage) string {
 	// picked model's and backs it off below.
 	if accountRefusal(hard) && (row["edge"] != nil || row["proxy"] != nil) {
 		settle(Row{"outcome": hard, "finished": now})
-		return fmt.Sprintf("router: %s/%s failed after %s; retry the same brief at the same tier.", profile, model, hard)
+		return fmt.Sprintf("router: %s/%s failed after %s; retry the same brief at the same tier, or another tier if none can serve it.", profile, model, hard)
 	}
 	if matched == nil || matched.Class != "subscription" {
 		if pool != "" {
 			profile = pool
 		}
+		if hard == "quota" && balanceExhausted.MatchString(text) {
+			// One shared balance behind every model on this provider: another
+			// model on the same account cannot answer the retry.
+			markUnavailable(profile, now+modelBackoff)
+			settle(Row{"outcome": hard, "finished": now})
+			return fmt.Sprintf("router: %s backed off after %s; retry the same brief on the next profile or another tier.", profile, hard)
+		}
 		markUnavailable(profile+"/"+model, now+modelBackoff)
 		settle(Row{"outcome": hard, "finished": now})
-		return fmt.Sprintf("router: %s/%s backed off after %s; retry the same brief at the same tier.", profile, model, hard)
+		return fmt.Sprintf("router: %s/%s backed off after %s; retry the same brief at the same tier, or another tier if none can serve it.", profile, model, hard)
 	}
 	until, phrase := quotaResetUntil(*matched, model, now), "unavailable until reset"
 	if hard == "auth" {
@@ -913,5 +997,5 @@ func completeWithUsage(c Config, id, _, hard string, usage turnUsage) string {
 	// sibling pool on the same provider ("agy:gemini") available.
 	markUnavailable(matched.Name, until)
 	settle(Row{"outcome": hard, "finished": now})
-	return fmt.Sprintf("router: %s %s after %s; retry the same brief at the same tier on the next profile.", matched.Name, phrase, hard)
+	return fmt.Sprintf("router: %s %s after %s; retry the same brief at the same tier on the next profile, or another tier if none can serve it.", matched.Name, phrase, hard)
 }

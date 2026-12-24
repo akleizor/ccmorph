@@ -2311,12 +2311,18 @@ One route, in order:
      price, smallest sufficient ceiling fit, then baked effort match.
    `domains` supplies a soft Day-0 family-rank prior without hard-dropping
    unranked families at top tier; `only` limits a tier to named models with no
-   fallback.
+   fallback within that tier (a failover retry that moves to another tier
+   honors that tier's `only` list).
 
 A refused subscription quota waits until the spent covering window resets (auth
-refusals back off 15 minutes). Errors, timeouts and empty answers pause only
-that router profile and model for 15 minutes. Cancellation pauses nothing.
-`dispatch` retries once on an account refusal before tool use. `ccmorph router report`
+refusals back off 15 minutes). A non-subscription quota refusal that reports an
+exhausted shared balance (such as a 429 "insufficient balance") backs off its
+whole provider for 15 minutes; other gateway refusals, errors, timeouts and
+empty answers pause only that router profile and model for 15 minutes.
+Cancellation pauses nothing. `dispatch` retries once on an account refusal
+before tool use, first at the same tier on another eligible profile and then,
+when that tier has none, at another tier for the same domain; caller pins and
+filters still apply to every retry. `ccmorph router report`
 checks real traffic by pool: reserved profiles take no calls, enabled
 subscriptions with available runway (`R >= 1` or unread) are not starved when
 traffic ran, and at most a fifth of routes fail. Settled ledger rows drop their `brief`; background maintenance
