@@ -525,7 +525,7 @@ def test_an_edge_state_name_keeps_a_profile_name_and_cleans_every_other_route(tm
     `route=gw/eu` sent the record and its temp write into a subdirectory that is
     never created, and live_edge read `EDGES/gw/eu.json`, so a bridge of such a
     route could never find the edge that was up. The rule: a valid profile name
-    -- the only route `ccmorph _route_env` accepts (cli/main.go routeEnv ->
+    -- the only route `ccmorph _route_env` accepts (cli/main_env.go routeEnv ->
     profile.ValidName, [A-Za-z0-9_]{1,200}) -- keeps its name WHOLE, because a
     rule that renames `gw_eu` moves the name of a record already on disk,
     blinding a restarted supervisor to its live edge (REVIEW.md; the gate
