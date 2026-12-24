@@ -33,6 +33,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"os/exec"
 	"os/signal"
@@ -505,8 +506,8 @@ type shimLaunch struct {
 	route      map[string]any
 	extras     map[string]string
 	key        string
-	stdout     *os.File
-	stderr     *os.File
+	stdout     io.Writer
+	stderr     io.Writer
 	shutdown   func(int)
 	shim       *atomic.Pointer[proc]
 	before     func()
@@ -1000,15 +1001,10 @@ func serve(a *cliArgs, rows []Row, required, upstream, key, routeIdentity, upstr
 		return frontDirectlyFn(a, upstream, key, routeIdentity, usable, extras, randomDeviceID, modelMap)
 	}
 
-	tmpRoot := os.Getenv("TMPDIR")
-	if tmpRoot == "" {
-		tmpRoot = "/tmp"
-	}
-	state, err := os.MkdirTemp(tmpRoot, fmt.Sprintf("ccmorph-adapter-%d-", os.Getuid()))
+	state, err := newAdapterStateDir(a.profile)
 	if err != nil {
 		die("cannot create state directory: %v", err)
 	}
-	os.Chmod(state, 0o700)
 	atExit(func() { os.RemoveAll(state) })
 
 	port, err := freePortFn()
@@ -1050,7 +1046,7 @@ func serve(a *cliArgs, rows []Row, required, upstream, key, routeIdentity, upstr
 	}
 
 	logPath := filepath.Join(state, "translator.log")
-	logfile, err := os.OpenFile(logPath, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, 0o666)
+	logfile, err := openRotatingLog(logPath, translatorLogMaxBytes, translatorLogGenerations)
 	if err != nil {
 		die("%v", err)
 	}

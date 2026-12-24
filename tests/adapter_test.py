@@ -469,6 +469,7 @@ class AdapterTest(unittest.TestCase):
         caller can still override any of them."""
         env = dict(os.environ, **self.adapter_env)
         env.update(HOME=str(self.home),
+                   XDG_STATE_HOME=str(self.home / ".local/state"),
                    CCMORPH_LIB_DIR=str(self.home / ".config/ccmorph/lib"),
                    CCMORPH_STATE_DIR=str(self.home))
         env.update(extra)
@@ -990,6 +991,8 @@ class AdapterTest(unittest.TestCase):
 
         tmp = self.home / "tmp-parent-death"
         tmp.mkdir()
+        adapters_root = self.home / ".local/state/ccmorph/adapters"
+        before_adapters = set(adapters_root.glob("*")) if adapters_root.exists() else set()
         # A parent that exits immediately: the adapter must notice and clean up.
         parent = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(0.5)"])
         proc = subprocess.Popen(
@@ -1006,6 +1009,9 @@ class AdapterTest(unittest.TestCase):
                          "rendered config holding the credential was left behind")
         self.assertFalse((self.profiles / "p/adapter/config.json").exists(),
                          "rendered config holding the credential was left behind")
+        after_adapters = set(adapters_root.glob("*")) if adapters_root.exists() else set()
+        self.assertEqual(after_adapters - before_adapters, set(),
+                         "per-adapter state and log directory was left behind")
 
     @staticmethod
     def _pid_alive(pid):
@@ -1078,6 +1084,8 @@ class AdapterTest(unittest.TestCase):
             with self.subTest(hooks=hooks):
                 tmp = self.home / f"tmp-hooks-{hooks}"
                 tmp.mkdir()
+                adapters_root = self.home / ".local/state/ccmorph/adapters"
+                before_adapters = set(adapters_root.glob("*")) if adapters_root.exists() else set()
                 tpid = self.home / f"translator-{hooks}.pid"
                 spid = self.home / f"shim-{hooks}.pid"
                 stub(self.home / f"stub-translator-{hooks}", tpid, translator_port)
@@ -1094,15 +1102,23 @@ class AdapterTest(unittest.TestCase):
                     proc = subprocess.Popen(
                         [*adapter_cmd(), "p"], stdout=log, stderr=subprocess.DEVNULL,
                         env=self._launch_env(TMPDIR=str(tmp)))
-                child_pids, seen = [], set()
+                child_pids, seen, seen_logs, seen_configs = [], set(), [], []
                 try:
                     def served():
                         # PORT= follows both children's readiness, so every pid
                         # has reached the tether by then.
                         seen.update(self._tethers(proc.pid))
+                        new_dirs = (set(adapters_root.glob("*")) - before_adapters
+                                    if adapters_root.exists() else set())
+                        logs = [d / "translator.log" for d in new_dirs
+                                if (d / "translator.log").exists()]
+                        configs = [d / "config.json" for d in new_dirs
+                                   if (d / "config.json").exists()]
                         ready = (tpid.exists() and (not hooks or spid.exists())
                                  and "PORT=" in out.read_text())
-                        if ready and seen:
+                        if ready and seen and logs and configs:
+                            seen_logs[:] = logs
+                            seen_configs[:] = configs
                             return True
                         if proc.poll() is not None:
                             self.fail(f"hooks={hooks}: adapter exited "
@@ -1111,6 +1127,17 @@ class AdapterTest(unittest.TestCase):
                     self.assertTrue(wait_until(served, HANG_TIMEOUT),
                                     f"hooks={hooks}: adapter never served: "
                                     f"{out.read_text()}")
+                    self.assertTrue(seen_logs,
+                                    f"hooks={hooks}: adapter did not create its persistent log")
+                    self.assertTrue(seen_configs,
+                                    f"hooks={hooks}: adapter did not create its rendered config")
+                    for p in seen_logs + seen_configs:
+                        self.assertFalse(str(p).startswith(str(tmp)),
+                                         f"hooks={hooks}: {p} is under the temp root")
+                        self.assertEqual(p.stat().st_mode & 0o777, 0o600,
+                                         f"hooks={hooks}: {p} mode")
+                        self.assertEqual(p.parent.stat().st_mode & 0o777, 0o700,
+                                         f"hooks={hooks}: {p.parent} mode")
                     child_pids = [int(tpid.read_text())]
                     if hooks:
                         child_pids.append(int(spid.read_text()))
@@ -1118,18 +1145,21 @@ class AdapterTest(unittest.TestCase):
                                      f"one tether per adapter, saw {sorted(seen)}")
                     proc.kill()
                     proc.wait(timeout=HANG_TIMEOUT)
-                    survivors, tethers, state = [], [], []
+                    survivors, tethers, state, left = [], [], [], []
 
                     def cleaned():
-                        nonlocal survivors, tethers, state
+                        nonlocal survivors, tethers, state, left
                         seen.update(self._tethers(proc.pid))
                         survivors = [p for p in child_pids if self._pid_alive(p)]
                         tethers = [p for p in seen if self._pid_alive(p)]
                         state = list(tmp.glob("ccmorph-adapter-*"))
-                        return not survivors and not tethers and not state
+                        after = set(adapters_root.glob("*")) if adapters_root.exists() else set()
+                        left = sorted(after - before_adapters)
+                        return not survivors and not tethers and not state and not left
                     self.assertTrue(wait_until(cleaned, HANG_TIMEOUT),
                                     f"hooks={hooks}: children alive {survivors}, "
-                                    f"tethers alive {tethers}, state left {state}")
+                                    f"tethers alive {tethers}, temp state left {state}, "
+                                    f"persistent state/log left {left}")
                 finally:
                     if proc.poll() is None:
                         proc.kill()

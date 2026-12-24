@@ -43,7 +43,17 @@ func TestMain(m *testing.M) {
 		os.Exit(0)
 	}
 	tether = func(string, *proc, string) {}
-	os.Exit(m.Run())
+	// Isolate every adapter test from the user's real state directory so a
+	// test that serves without setting XDG_STATE_HOME cannot write there.
+	stateTmp, err := os.MkdirTemp("", "ccmorph-adapter-test-state-")
+	if err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		os.Exit(1)
+	}
+	os.Setenv("XDG_STATE_HOME", stateTmp)
+	code := m.Run()
+	os.RemoveAll(stateTmp)
+	os.Exit(code)
 }
 
 type exited int

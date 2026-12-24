@@ -660,8 +660,8 @@ Lifecycle, per adapter (shared by every session of one profile and model):
    the selected model, using the serving client's URL convention. Headless launches
    without usable metadata/cache ask for an explicit model instead of probing the
    whole catalogue. Cache proven results.
-4. Render a `0600` JSON translator config (`config.json`) inside a private temporary directory.
-5. Supervise `ccmorph-core translator -config config.json` on an ephemeral loopback port; print `PORT=<n>` for the shim in front of it.
+4. Render a `0600` JSON translator config (`config.json`) inside a private per-adapter directory under `${XDG_STATE_HOME:-~/.local/state}/ccmorph/adapters/` (not the OS temp directory); remove the directory on exit.
+5. Supervise `ccmorph-core translator -config config.json` on an ephemeral loopback port, writing `translator.log` beside the config and rotating at 8 MiB per file with one older generation; print `PORT=<n>` for the shim in front of it. The tether removes the per-adapter directory after a SIGKILL.
 6. Rewrite `ANTHROPIC_BASE_URL` to that port, then launch Claude Code.
 
 Steps 4 and 5 run once per key — profile, bare model id, the conf's content (a
