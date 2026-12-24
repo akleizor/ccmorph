@@ -10,6 +10,7 @@ import (
 
 	"github.com/akleizor/ccmorph/profile"
 	"github.com/akleizor/ccmorph/util"
+	"github.com/akleizor/ccmorph/util/paths"
 )
 
 // signInStatus asks Claude Code whether it holds a sign-in for the profile's
@@ -83,7 +84,7 @@ func (l *launcher) doctorClaude() bool {
 func (l *launcher) doctorEnvironment() int {
 	failed := 0
 	l.status("OK", "ccmorph: "+l.version)
-	if _, err := os.Lstat(filepath.Join(l.dir, "rc-hosts")); err == nil {
+	if paths.Lexists(filepath.Join(l.dir, "rc-hosts")) {
 		v, ok := util.RCInterpreter()
 		switch {
 		case ok:

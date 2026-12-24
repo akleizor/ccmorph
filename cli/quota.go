@@ -13,6 +13,7 @@ import (
 	"github.com/akleizor/ccmorph/profile"
 	"github.com/akleizor/ccmorph/quota"
 	"github.com/akleizor/ccmorph/util"
+	"github.com/akleizor/ccmorph/util/paths"
 )
 
 // context is `ccmorph models context <profile> <model> [tokens|auto]`.
@@ -285,7 +286,7 @@ func (l *launcher) authDirQuiet(name string) (string, bool) {
 	root := filepath.Join(l.dir, "auth")
 	dir := filepath.Join(root, name)
 	for _, p := range []string{root, dir} {
-		if fi, err := os.Lstat(p); err == nil && fi.Mode()&os.ModeSymlink != 0 {
+		if paths.IsSymlink(p) {
 			return "", false
 		}
 	}

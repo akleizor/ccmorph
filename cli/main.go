@@ -335,7 +335,7 @@ func (l *launcher) secureDirs(allowInvalidActive bool) bool {
 		}
 	}
 	legacyHome := filepath.Join(paths.Home(), ".claude-profiles")
-	if _, err := os.Lstat(legacyHome); err == nil {
+	if paths.Lexists(legacyHome) {
 		same := paths.IsSymlink(legacyHome) && paths.IsDir(l.profileDirs) && !paths.IsSymlink(l.profileDirs) &&
 			paths.Resolve(legacyHome) == paths.Resolve(l.profileDirs)
 		if !same {

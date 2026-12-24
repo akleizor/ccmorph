@@ -220,7 +220,7 @@ func (l *launcher) runInstaller(verb string, rest []string) int {
 				return 2
 			}
 		}
-		if _, err := os.Lstat(filepath.Join(root, ".git")); err == nil {
+		if paths.Lexists(filepath.Join(root, ".git")) {
 			l.err(root + " is a git checkout; update it with git (git -C " + shQuote(root) + " pull), not with ccmorph update")
 			return 1
 		}

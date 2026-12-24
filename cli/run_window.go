@@ -91,7 +91,7 @@ func (l *launcher) legacyContextState() (legacy []string, plain bool) {
 // migrateContextPaths runs the context migration when any legacy path remains.
 func (l *launcher) migrateContextPaths(legacy []string) bool {
 	for _, p := range legacy {
-		if _, err := os.Lstat(p); err == nil {
+		if paths.Lexists(p) {
 			// A migration that ran is silent; one that failed passes on the
 			// core's reason, the one a person needs to fix it.
 			_, notes, rc := l.core([]string{"CCMORPH_STATE_DIR=" + l.dir}, "", "model-window", "--migrate")

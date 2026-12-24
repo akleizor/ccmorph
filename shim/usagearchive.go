@@ -109,8 +109,7 @@ func indexOverNoContent(archivePath, dir string) bool {
 	if _, err := os.Lstat(archivePath + ".idx"); err != nil {
 		return false
 	}
-	info, err := os.Stat(dir)
-	return err == nil && info.IsDir()
+	return paths.IsDir(dir)
 }
 
 // usageRowsNamed is readUsageDay limited to the given names: under each, the

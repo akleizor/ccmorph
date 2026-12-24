@@ -54,7 +54,7 @@ func (l *launcher) doctorVerb(args []string) int {
 		return l.extraArg("doctor", args[1])
 	}
 	legacy := filepath.Join(paths.Home(), ".claude-profiles")
-	if _, err := os.Lstat(l.profileDirs); err != nil && paths.IsDir(legacy) && !paths.IsSymlink(legacy) {
+	if !paths.Lexists(l.profileDirs) && paths.IsDir(legacy) && !paths.IsSymlink(legacy) {
 		l.profileDirs = legacy
 	}
 	name := ""

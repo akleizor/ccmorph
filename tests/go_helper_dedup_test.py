@@ -106,6 +106,17 @@ ctxwindow's `APIURL` agreed with the adapter's on every base a validated
 profile can take and kept userinfo besides. Its one definition is
 `ctxwindow.APIURL`; util's listings and the adapter's probes call it
 directly, and `versioned` and `versionRE` went out with their spellings.
+
+Issue #1774: seven hand-rolled os.Lstat/os.Stat existence and symlink checks
+were left after #1770's eight: doctor's legacy profile-dirs gate, doctor's
+rc-hosts row, secureDirs' legacy-home migration gate, runInstaller's
+git-checkout gate, authDirQuiet's symlink gate, migrateContextPaths'
+legacy-path gate, and indexOverNoContent's Stat-then-IsDir tail. One
+definition each: paths.Lexists, paths.IsSymlink and paths.IsDir. Calls in
+those same files that keep an answer — read FileInfo or distinguish
+os.ErrNotExist — ask a different question and keep their os.Lstat/os.Stat.
+The tables below pin the seven replacement sites and the answer-keeping
+sites, so neither a new copy nor an over-applied sweep passes unseen.
 """
 import os
 import re
@@ -1449,3 +1460,126 @@ def test_the_eight_stat_replacements_stand_issue_1770(path, fixed, original, fun
     assert body.count(fixed) == 1, (
         f"{path} {func_name} no longer spells `{fixed}` exactly once: the call "
         "GH-1770 left at this site must stay in the function the issue named")
+
+
+# GH-1774: these seven sites ask existence or symlink-ness and discard both
+# answers — doctor's legacy profile-dirs gate (an Lstat compound-gated with
+# two paths predicates on the same line), doctor's rc-hosts row, secureDirs'
+# legacy-home migration gate, runInstaller's git-checkout gate,
+# authDirQuiet's symlink gate (fi.Mode()&os.ModeSymlink spelled inline),
+# migrateContextPaths' legacy-path gate, and indexOverNoContent's two-line
+# Stat-then-IsDir tail. One definition each: paths.Lexists, paths.IsSymlink,
+# paths.IsDir. The table is those seven sites and nothing wider: each
+# replacement spelling must stand exactly once in its function and the
+# pre-fix line must be gone from it.
+@pytest.mark.parametrize("path, fixed, original, func_name", [
+    pytest.param("cli/doctor.go",
+                 '\tif !paths.Lexists(l.profileDirs) && paths.IsDir(legacy) && !paths.IsSymlink(legacy) {',
+                 '\tif _, err := os.Lstat(l.profileDirs); err != nil && paths.IsDir(legacy) && !paths.IsSymlink(legacy) {',
+                 "doctorVerb",
+                 id="doctor-legacy-profiledirs-gate"),
+    pytest.param("cli/doctor_env.go",
+                 '\tif paths.Lexists(filepath.Join(l.dir, "rc-hosts")) {',
+                 '\tif _, err := os.Lstat(filepath.Join(l.dir, "rc-hosts")); err == nil {',
+                 "doctorEnvironment",
+                 id="doctor-env-rc-hosts-gate"),
+    pytest.param("cli/main.go",
+                 '\tif paths.Lexists(legacyHome) {',
+                 '\tif _, err := os.Lstat(legacyHome); err == nil {',
+                 "secureDirs",
+                 id="secure-dirs-legacy-home-gate"),
+    pytest.param("cli/main_env.go",
+                 '\t\tif paths.Lexists(filepath.Join(root, ".git")) {',
+                 '\t\tif _, err := os.Lstat(filepath.Join(root, ".git")); err == nil {',
+                 "runInstaller",
+                 id="installer-git-checkout-gate"),
+    pytest.param("cli/quota.go",
+                 '\t\tif paths.IsSymlink(p) {',
+                 '\t\tif fi, err := os.Lstat(p); err == nil && fi.Mode()&os.ModeSymlink != 0 {',
+                 "authDirQuiet",
+                 id="auth-dir-symlink-gate"),
+    pytest.param("cli/run_window.go",
+                 '\t\tif paths.Lexists(p) {',
+                 '\t\tif _, err := os.Lstat(p); err == nil {',
+                 "migrateContextPaths",
+                 id="migrate-context-legacy-path-gate"),
+    pytest.param("shim/usagearchive.go",
+                 '\treturn paths.IsDir(dir)',
+                 '\tinfo, err := os.Stat(dir)\n\treturn err == nil && info.IsDir()',
+                 "indexOverNoContent",
+                 id="index-over-no-content-dir-tail"),
+])
+def test_the_seven_lstat_replacements_stand_issue_1774(path, fixed, original, func_name):
+    body = _go_function_body((ROOT / path).read_text(), func_name)
+    assert body.count(original) == 0, (
+        f"{path} {func_name} spells `{original}` again: GH-1774 replaced this "
+        "site with a paths.Lexists, paths.IsSymlink or paths.IsDir call")
+    assert body.count(fixed) == 1, (
+        f"{path} {func_name} no longer spells `{fixed}` exactly once: the call "
+        "GH-1774 left at this site must stay in the function the issue named")
+
+
+# The calls GH-1774 deliberately left in the files it touched, as the tree holds
+# them today: each keeps an answer a predicate would throw away — a FileInfo
+# read (secureDirs' symlink read of active, homeBlocker's IsDir read after its
+# fs.ErrNotExist branch) or an os.ErrNotExist distinction (indexOverNoContent's
+# idx gate, usageRowsFor's primary pair). This fails on a tree that
+# over-applied the sweep: a converted call drops its answer and its line with
+# it. Scope is the seven sites the issue named — usagearchive.go:109's plain
+# existence Lstat sits in a touched file and stays untouched.
+STAT_KEEPERS = {
+    "cli/doctor.go": ["fi, err := os.Lstat(p)"],
+    "cli/main.go": ["if fi, err := os.Lstat(active); err == nil {"],
+    "shim/usagearchive.go": [
+        'if _, err := os.Lstat(archivePath); !errors.Is(err, os.ErrNotExist) {',
+        '_, dataErr := os.Stat(dir + ".jsonl")',
+        '_, metaErr := os.Stat(dir + ".jsonl.idx")',
+    ],
+}
+
+
+def missing_spellings(text, spellings):
+    """The pinned lines that are not in `text`, in order."""
+    return [line for line in spellings if line not in text]
+
+
+def test_the_answer_keeping_stat_calls_stay_untouched_issue_1774():
+    for rel, spellings in STAT_KEEPERS.items():
+        missing = missing_spellings((ROOT / rel).read_text(), spellings)
+        assert not missing, (
+            f"{rel} no longer spells {missing}: GH-1774 consolidated only the "
+            "seven existence and symlink checks the issue named; a call that "
+            "inspects FileInfo or distinguishes os.ErrNotExist keeps its "
+            "os.Lstat/os.Stat")
+
+
+# A pinned line replaced by the predicate form it is not (the tabs of its line
+# stay; the mutation replaces the pinned substring itself). `kept` is exactly a
+# STAT_KEEPERS entry, so the guard must name it and only it.
+@pytest.mark.parametrize("path, kept, over_applied", [
+    pytest.param("cli/doctor.go",
+                 "fi, err := os.Lstat(p)",
+                 "exists := paths.Lexists(p)",
+                 id="homeblocker-errnotexist-lstat"),
+    pytest.param("cli/main.go",
+                 "if fi, err := os.Lstat(active); err == nil {",
+                 "if paths.Lexists(active) {",
+                 id="secure-dirs-active-mode-read"),
+    pytest.param("shim/usagearchive.go",
+                 'if _, err := os.Lstat(archivePath); !errors.Is(err, os.ErrNotExist) {',
+                 'if !paths.Lexists(archivePath) {',
+                 id="index-over-no-content-errnotexist-gate"),
+    pytest.param("shim/usagearchive.go",
+                 '_, dataErr := os.Stat(dir + ".jsonl")',
+                 'dataErr := paths.Exists(dir + ".jsonl")',
+                 id="usage-rows-for-primary-pair"),
+])
+def test_the_untouched_guard_rejects_an_over_applied_sweep_issue_1774(tmp_path, path, kept, over_applied):
+    source = (ROOT / path).read_text()
+    assert source.count(kept) == 1, f"update the mutation for {path}"
+    assert not missing_spellings(source, STAT_KEEPERS[path]), f"{path} already lost a keeper"
+    candidate = tmp_path / path
+    candidate.parent.mkdir(parents=True)
+    candidate.write_text(source.replace(kept, over_applied, 1))
+    assert missing_spellings(candidate.read_text(), STAT_KEEPERS[path]) == [kept], (
+        f"over-applying the sweep at {path} is not named")
