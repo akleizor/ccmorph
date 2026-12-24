@@ -753,7 +753,7 @@ NOT_THE_DANCE = {
     "util/store.go": "configure's staged set: temps staged, then committed as one transaction",
     "util/migrate.go": "a streaming copy that verifies its hash before it renames",
     "util/adapterstart.go": "the adapter's readiness file, written by the child process",
-    "cli/run.go": "the session env file: the temp is the file, nothing is replaced",
+    "cli/run_env.go": "the session env file: the temp is the file, nothing is replaced",
     "adapter/adapter_test.go": "a test's own stdio capture",
     # #539: the repair names itself here though the scanners cannot see its
     # write — it spells no CreateTemp and no WriteFile, only copyVerified and
