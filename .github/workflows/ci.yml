@@ -253,16 +253,22 @@ jobs:
               ;;
           esac
 
-  build-core-macos:
-    name: build-core (macos-latest)
+  # macOS: one VM per push:main / workflow_dispatch run. GitHub Free Plan grants
+  # 1 concurrent macOS runner, so fanning out 8 separate macOS jobs caused queued
+  # jobs to hit the 15-minute runner queue timeout without starting. Running all
+  # gated macOS suites sequentially on one warm VM avoids queue eviction and
+  # removes macOS artifact upload/download round-trips.
+  test-macos:
+    name: test (macos-latest)
     needs: plan
     if: ${{ !cancelled() && github.event_name != 'pull_request' && needs.plan.outputs.skip != 'true' && (needs.plan.outputs.run_go == 'true' || needs.plan.outputs.run_shell == 'true' || needs.plan.outputs.run_python == 'true' || needs.plan.outputs.run_install == 'true') }}
-    timeout-minutes: 15
+    timeout-minutes: 30
     runs-on: macos-latest
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           persist-credentials: false
+          fetch-depth: 0
       - name: restore cached ccmorph-core and prebuilt Go tests
         id: core-cache
         uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
@@ -272,9 +278,18 @@ jobs:
             ${{ runner.temp }}/gotest
           key: core-macos-${{ runner.arch }}-${{ hashFiles('**/*.go', 'go.mod', 'go.sum', 'Makefile') }}
       - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5
-        if: steps.core-cache.outputs.cache-hit != 'true'
+        if: steps.core-cache.outputs.cache-hit != 'true' || needs.plan.outputs.run_go == 'true' || needs.plan.outputs.run_shell == 'true'
         with:
           go-version-file: go.mod
+          cache: false
+      - name: cache Go build and module cache
+        if: steps.core-cache.outputs.cache-hit != 'true' || needs.plan.outputs.run_go == 'true' || needs.plan.outputs.run_shell == 'true'
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: |
+            ~/Library/Caches/go-build
+            ~/go/pkg/mod
+          key: go-dist-macos-${{ runner.arch }}-${{ hashFiles('go.mod', 'go.sum') }}
       - name: build ccmorph-core and precompiled Go test binaries
         if: steps.core-cache.outputs.cache-hit != 'true'
         run: |
@@ -309,19 +324,52 @@ jobs:
                       rc = 1
           raise SystemExit(rc)
           PY
-      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
-        with:
-          name: ccmorph-core-macos-latest
-          path: libexec/ccmorph-core
-          retention-days: 1
-          compression-level: 0
-      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+      - run: chmod +x libexec/ccmorph-core
+      - name: go test variants
         if: needs.plan.outputs.run_go == 'true'
+        timeout-minutes: 15
+        env:
+          CCMORPH_GO_SHARDS: "4"
+          CCMORPH_GO_JOB_SHARD: "1/1"
+          CCMORPH_GO_INCLUDE_OTHER: "1"
+        run: |
+          go mod download
+          chmod +x "$RUNNER_TEMP"/gotest/*.test
+          hdiutil create -size 32m -fs HFS+ -volname ccmsecond -attach "$RUNNER_TEMP/second.dmg"
+          trap 'hdiutil detach /Volumes/ccmsecond -force >/dev/null 2>&1 || true' EXIT
+          export CCMORPH_TEST_SECOND_FS=/Volumes/ccmsecond
+          export CCMORPH_GO_PREBUILT_DIR="$RUNNER_TEMP/gotest"
+          make test-go-default
+          make test-go-umask
+          make test-go-proxy
+          make test-go-session
+          make test-go-tier
+      - name: zsh suites (launch and install)
+        if: needs.plan.outputs.run_shell == 'true'
+        timeout-minutes: 10
+        run: |
+          for f in tests/harness/ccmorph.sh tests/harness/ccmorph-launch.zsh \
+                   tests/ccmorph_test.zsh tests/install_test.zsh; do
+            zsh -n "$f"
+          done
+          CCMORPH_TEST_JOBS=8 zsh tests/ccmorph_test.zsh && zsh tests/cli_configure_test.zsh
+          CCMORPH_INSTALL_JOBS=8 zsh tests/install_test.zsh
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
+        if: needs.plan.outputs.run_python == 'true'
         with:
-          name: ccmorph-gotest-macos-latest
-          path: ${{ runner.temp }}/gotest
-          retention-days: 1
-          compression-level: 0
+          python-version: "3.13"
+          cache: pip
+          cache-dependency-path: scripts/ci/requirements-test.txt
+      - name: python suite
+        if: needs.plan.outputs.run_python == 'true'
+        timeout-minutes: 10
+        run: |
+          python -m pip install -q -r scripts/ci/requirements-test.txt
+          CCMORPH_LIB_DIR="$PWD/lib" python -m pytest -n 4 --dist worksteal -q --durations=10 tests/
+      - name: macOS install-check
+        if: needs.plan.outputs.run_install == 'true'
+        timeout-minutes: 5
+        run: sh scripts/ci/install-check
 
   # Go Linux: 10 direct VMs (5 env variants x 2 balanced slices) starting immediately after `plan`
   # with zero serial prebuild hop and zero 130 MB artifact transfer (10 Go + 5 Python + 2 Shell + 2 lint-go = 19 VMs).
@@ -377,49 +425,6 @@ jobs:
         run: |
           go mod download
           make "test-go-${{ matrix.variant }}"
-
-  # Go macOS: runs on push to main and workflow_dispatch (full cross-OS matrix).
-  test-go-macos:
-    name: test (macos-latest, ${{ matrix.group }})
-    needs: [plan, build-core-macos]
-    if: ${{ !cancelled() && github.event_name != 'pull_request' && needs.plan.outputs.skip != 'true' && needs.plan.outputs.run_go == 'true' && needs.build-core-macos.result == 'success' }}
-    strategy:
-      fail-fast: false
-      matrix:
-        group: [core, env]
-    runs-on: macos-latest
-    timeout-minutes: 30
-    env:
-      CCMORPH_GO_SHARDS: "4"
-      CCMORPH_GO_JOB_SHARD: "1/1"
-      CCMORPH_GO_INCLUDE_OTHER: "1"
-    steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
-        with:
-          persist-credentials: false
-      - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5
-        with:
-          go-version-file: go.mod
-      - run: go mod download
-      - name: fetch precompiled Go test binaries
-        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
-        with:
-          name: ccmorph-gotest-macos-latest
-          path: ${{ runner.temp }}/gotest
-      - run: chmod +x "$RUNNER_TEMP"/gotest/*.test
-      - name: go test variants (${{ matrix.group }})
-        run: |
-          hdiutil create -size 32m -fs HFS+ -volname ccmsecond -attach "$RUNNER_TEMP/second.dmg"
-          export CCMORPH_TEST_SECOND_FS=/Volumes/ccmsecond
-          export CCMORPH_GO_PREBUILT_DIR="$RUNNER_TEMP/gotest"
-          if [ "${{ matrix.group }}" = "core" ]; then
-            make test-go-default
-            make test-go-umask
-            make test-go-proxy
-          else
-            make test-go-session
-            make test-go-tier
-          fi
 
   test-shell-linux:
     name: test-shell (ubuntu-24.04, ${{ matrix.suite }})
@@ -485,54 +490,6 @@ jobs:
             install) CCMORPH_INSTALL_JOBS=12 zsh tests/install_test.zsh ;;
           esac
 
-  test-shell-macos:
-    name: test-shell (macos-latest, ${{ matrix.suite }})
-    needs: [plan, build-core-macos]
-    if: ${{ !cancelled() && github.event_name != 'pull_request' && needs.plan.outputs.skip != 'true' && needs.plan.outputs.run_shell == 'true' && needs.build-core-macos.result == 'success' }}
-    strategy:
-      fail-fast: false
-      matrix:
-        suite: [launch, install]
-    runs-on: macos-latest
-    timeout-minutes: 30
-    steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
-        with:
-          persist-credentials: false
-          fetch-depth: 0
-      - name: setup go (install runs make dist)
-        if: matrix.suite == 'install'
-        uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5
-        with:
-          go-version-file: go.mod
-          cache: false
-      - name: cache cross-compiled Go build cache for make dist
-        if: matrix.suite == 'install'
-        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
-        with:
-          path: |
-            ~/Library/Caches/go-build
-            ~/go/pkg/mod
-          key: go-dist-macos-${{ runner.arch }}-${{ hashFiles('go.mod', 'go.sum') }}
-      - name: fetch built libexec/ccmorph-core
-        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
-        with:
-          name: ccmorph-core-macos-latest
-          path: libexec
-      - run: chmod +x libexec/ccmorph-core
-      - name: zsh suite (${{ matrix.suite }})
-        run: |
-          case "${{ matrix.suite }}" in
-            launch)
-              for f in tests/harness/ccmorph.sh tests/harness/ccmorph-launch.zsh \
-                       tests/ccmorph_test.zsh tests/install_test.zsh; do
-                zsh -n "$f"
-              done
-              CCMORPH_TEST_JOBS=8 zsh tests/ccmorph_test.zsh && zsh tests/cli_configure_test.zsh
-              ;;
-            install) CCMORPH_INSTALL_JOBS=8 zsh tests/install_test.zsh ;;
-          esac
-
   test-python-linux:
     name: test-python (ubuntu-24.04, ${{ matrix.shard }}/5)
     needs: [plan, build-core-linux, build-core-linux-main]
@@ -586,38 +543,6 @@ jobs:
           fi
           CCMORPH_LIB_DIR="$PWD/lib" /tmp/ccmorph-py313-venv/bin/python -m pytest -n 8 --dist worksteal -q --durations=10 \
             $(python scripts/ci/shard-tests ${{ matrix.shard }} 5)
-
-  test-python-macos:
-    name: test-python (macos-latest, ${{ matrix.shard }}/2)
-    needs: [plan, build-core-macos]
-    if: ${{ !cancelled() && github.event_name != 'pull_request' && needs.plan.outputs.skip != 'true' && needs.plan.outputs.run_python == 'true' && needs.build-core-macos.result == 'success' }}
-    strategy:
-      fail-fast: false
-      matrix:
-        shard: [1, 2]
-    runs-on: macos-latest
-    timeout-minutes: 30
-    steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
-        with:
-          persist-credentials: false
-          fetch-depth: 0
-      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
-        with:
-          python-version: "3.13"
-          cache: pip
-          cache-dependency-path: scripts/ci/requirements-test.txt
-      - name: fetch built libexec/ccmorph-core
-        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
-        with:
-          name: ccmorph-core-macos-latest
-          path: libexec
-      - run: chmod +x libexec/ccmorph-core
-      - name: python suite, shard ${{ matrix.shard }} of 2
-        run: |
-          python -m pip install -q -r scripts/ci/requirements-test.txt
-          CCMORPH_LIB_DIR="$PWD/lib" python -m pytest -n 4 --dist worksteal -q --durations=10 \
-            $(python scripts/ci/shard-tests ${{ matrix.shard }} 2)
 
   # Python 3.8 + 3.12 floor (runs on push:main & workflow_dispatch; PRs verify Python 3.13).
   python-floor:
@@ -675,38 +600,26 @@ jobs:
           CCMORPH_LIB_DIR="$PWD/lib" "$venv/bin/python" -m pytest -n 8 --dist worksteal -q tests/
 
   install-check:
-    needs: [plan, build-core-linux, build-core-linux-main, build-core-macos]
-    if: ${{ !cancelled() && github.event_name != 'pull_request' && needs.plan.outputs.skip != 'true' && needs.plan.outputs.run_install == 'true' && needs.build-core-linux-main.result == 'success' && needs.build-core-macos.result == 'success' }}
+    needs: [plan, build-core-linux, build-core-linux-main]
+    if: ${{ !cancelled() && github.event_name != 'pull_request' && needs.plan.outputs.skip != 'true' && needs.plan.outputs.run_install == 'true' && needs.build-core-linux-main.result == 'success' }}
     timeout-minutes: 20
-    strategy:
-      fail-fast: false
-      matrix:
-        os: [ubuntu-latest, macos-latest]
-    runs-on: ${{ matrix.os }}
+    runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           persist-credentials: false
-      - if: runner.os == 'Linux'
-        run: |
+      - run: |
           command -v python3 >/dev/null && command -v curl >/dev/null || {
             sudo apt-get -o Acquire::Retries=3 -o Acquire::http::Timeout=30 -o Dir::Etc::sourcelist="sources.list.d/ubuntu.sources" -o Dir::Etc::sourceparts="-" update
             sudo apt-get install -y --no-install-recommends python3 curl
           }
-      - name: stub the claude CLI (the installer requires it, npm is not the point here)
-        run: |
-          mkdir -p "$HOME/.local/bin"
-          printf '#!/bin/sh\necho "claude 0.0.0-stub"\n' > "$HOME/.local/bin/claude"
-          chmod +x "$HOME/.local/bin/claude"
-          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
       - name: fetch built libexec/ccmorph-core
         uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
-          name: ${{ runner.os == 'macOS' && 'ccmorph-core-macos-latest' || 'ccmorph-core-ubuntu-24.04' }}
+          name: ccmorph-core-ubuntu-24.04
           path: libexec
       - run: chmod +x libexec/ccmorph-core
-      - if: runner.os == 'Linux'
-        name: prove the installer needs no zsh, by taking it away
+      - name: prove the installer needs no zsh, by taking it away
         run: |
           sudo apt-get remove -y zsh >/dev/null 2>&1 || true
           if command -v zsh >/dev/null 2>&1; then
@@ -714,48 +627,11 @@ jobs:
             exit 1
           fi
           echo "no zsh on this machine"
-      - name: install non-interactively, then verify what it placed
-        run: |
-          touch "$HOME/.zshrc"
-          ./install.sh </dev/null
-          grep -qF 'ccmorph' "$HOME/.zshrc" && exit 1
-          test -x "$HOME/.config/ccmorph/libexec/ccmorph-core"
-          test -x "$HOME/.local/bin/ccmorph"
-      - name: the installed ccmorph-core starts
-        run: |
-          sleep 5 & parent=$!
-          "$HOME/.config/ccmorph/libexec/ccmorph-core" shim 0 http://127.0.0.1:9 --parent-pid=$parent \
-            | head -1 | tee /dev/stderr | grep -q '^shim :[0-9]'
-          "$HOME/.config/ccmorph/libexec/ccmorph-core" adapter --help | grep -q '^usage: ccmorph-adapter'
-      - name: the command runs in a shell that sourced nothing
-        run: sh -c 'ccmorph --version'
-      - name: one-line install from a local tarball (remote mode, real curl and tar)
-        run: |
-          ./install.sh --uninstall
-          rm -rf "$HOME/.config/ccmorph"
-          mkdir -p "$RUNNER_TEMP/stage/ccmorph-main"
-          git archive --format=tar HEAD | tar -x -C "$RUNNER_TEMP/stage/ccmorph-main"
-          os=$(uname -s | tr '[:upper:]' '[:lower:]'); arch=$(uname -m)
-          case "$arch" in x86_64) arch=amd64 ;; aarch64) arch=arm64 ;; esac
-          cp libexec/ccmorph-core "$RUNNER_TEMP/stage/ccmorph-main/libexec/ccmorph-core-$os-$arch"
-          tar -czf "$RUNNER_TEMP/stage/src.tar.gz" -C "$RUNNER_TEMP/stage" ccmorph-main
-          CCMORPH_INSTALL_URL="file://$RUNNER_TEMP/stage/src.tar.gz" sh -c "$(cat install.sh)" </dev/null
-          test -x "$HOME/.config/ccmorph/libexec/ccmorph-core"
-          test -x "$HOME/.local/bin/ccmorph"
-          sh -c 'ccmorph --version'
-          test -x "$HOME/.config/ccmorph/libexec/ccmorph-core"
-      - name: bash and sh must not crash on the installer
-        run: |
-          bash ./install.sh
-          sh ./install.sh
-      - name: uninstall leaves profiles alone
-        run: |
-          ./install.sh --uninstall
-          test -e "$HOME/.local/bin/ccmorph" && exit 1
-          test -d "$HOME/.config/ccmorph"
+      - name: verify install, tarball install, and uninstall
+        run: sh scripts/ci/install-check
 
   ci-gate:
-    needs: [plan, build-core-linux, build-core-linux-main, lint-go, build-core-macos, test, test-go-macos, test-shell-linux, test-shell-macos, test-python-linux, test-python-macos, python-floor, install-check]
+    needs: [plan, build-core-linux, build-core-linux-main, lint-go, test, test-shell-linux, test-python-linux, python-floor, install-check, test-macos]
     if: always() && needs.plan.outputs.inline_done != 'true' && !(needs.plan.outputs.solo_job != '' && needs[needs.plan.outputs.solo_job].result == 'success' && !failure() && !cancelled())
     runs-on: ubuntu-24.04
     timeout-minutes: 5
