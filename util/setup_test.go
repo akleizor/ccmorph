@@ -57,6 +57,79 @@ func TestSetupProfileLeavesTheNativeClaudeDirModeAlone(t *testing.T) {
 	}
 }
 
+func TestProfileOKReadlinkFastPathAndEdgeCases(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	native := filepath.Join(home, ".claude")
+	if err := os.MkdirAll(native, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(native, "CLAUDE.md"), []byte("base\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	profiles := filepath.Join(home, ".config/ccmorph/profiles")
+	if !SetupProfile(profiles, "demo", "apikey", func(string) {}, func(m string) { t.Fatalf("setup err: %s", m) }) {
+		t.Fatal("SetupProfile failed")
+	}
+	if !ProfileOK(profiles, "demo") {
+		t.Fatal("provisioned profile must pass ProfileOK")
+	}
+
+	// Relative symlink pointing at the same shared dir must still pass via fallback.
+	rulesLink := filepath.Join(profiles, "demo", "rules")
+	rel, err := filepath.Rel(filepath.Dir(rulesLink), filepath.Join(native, "rules"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Remove(rulesLink); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(rel, rulesLink); err != nil {
+		t.Fatal(err)
+	}
+	if !ProfileOK(profiles, "demo") {
+		t.Fatal("relative symlink to shared rules must pass ProfileOK")
+	}
+
+	// Symlink pointing to a wrong dir must fail.
+	otherDir := filepath.Join(home, "other-rules")
+	if err := os.MkdirAll(otherDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Remove(rulesLink); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(otherDir, rulesLink); err != nil {
+		t.Fatal(err)
+	}
+	if ProfileOK(profiles, "demo") {
+		t.Fatal("symlink pointing at another dir must fail ProfileOK")
+	}
+	// Restore rulesLink.
+	_ = os.Remove(rulesLink)
+	_ = os.Symlink(filepath.Join(native, "rules"), rulesLink)
+
+	// Profile-local regular file override for sharedFiles must still pass.
+	claudeMD := filepath.Join(profiles, "demo", "CLAUDE.md")
+	if err := os.Remove(claudeMD); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(claudeMD, []byte("override\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if !ProfileOK(profiles, "demo") {
+		t.Fatal("profile-local CLAUDE.md override must pass ProfileOK")
+	}
+
+	// Missing shared history.jsonl must fail ProfileOK even when symlink target matches.
+	if err := os.Remove(filepath.Join(native, "history.jsonl")); err != nil {
+		t.Fatal(err)
+	}
+	if ProfileOK(profiles, "demo") {
+		t.Fatal("dangling history.jsonl symlink must fail ProfileOK")
+	}
+}
+
 // secondFS returns a fresh directory on a filesystem other than base's, so a
 // test can put the shared store behind a volume boundary the way #177's
 // machine does (~/.claude/projects is a link at another disk). It tries

@@ -72,6 +72,21 @@ func linkTargetIs(p, path string) bool {
 	return filepath.Clean(t) == filepath.Clean(path)
 }
 
+// linkResolvesTo reports whether the symlink at link resolves to the same
+// existing target as src. When src already exists and link literally names src
+// (the standard symlink SetupProfile writes), one os.Readlink suffices instead
+// of walking every path component twice via filepath.EvalSymlinks.
+func linkResolvesTo(link, src string) bool {
+	t, err := os.Readlink(link)
+	if err != nil {
+		return false
+	}
+	if filepath.IsAbs(t) && filepath.Clean(t) == filepath.Clean(src) {
+		return true
+	}
+	return resolved(link) == resolved(src)
+}
+
 // ProfileOK reports whether the profile is fully provisioned (auth files, its
 // history shared, the shared layer linked), so a launch needs no lock and no write.
 func ProfileOK(profiles, name string) bool {
@@ -85,7 +100,7 @@ func ProfileOK(profiles, name string) bool {
 	}
 	for _, item := range sharedDirs {
 		link, src := dir+"/"+item, canonical+"/"+item
-		if !paths.IsDir(src) || !paths.IsSymlink(link) || resolved(link) != resolved(src) {
+		if !paths.IsDir(src) || !linkResolvesTo(link, src) {
 			return false
 		}
 	}
@@ -94,7 +109,11 @@ func ProfileOK(profiles, name string) bool {
 		if !paths.Exists(src) {
 			continue
 		}
-		if !paths.Lexists(link) || (paths.IsSymlink(link) && resolved(link) != resolved(src)) {
+		if t, err := os.Readlink(link); err == nil {
+			if (!filepath.IsAbs(t) || filepath.Clean(t) != filepath.Clean(src)) && resolved(link) != resolved(src) {
+				return false
+			}
+		} else if !paths.Lexists(link) {
 			return false
 		}
 	}
@@ -103,7 +122,7 @@ func ProfileOK(profiles, name string) bool {
 	// shared file passes (#177, #185: a missing shared file is not provisioned
 	// either — setup creates it, and skipping the check left the history
 	// per-profile forever on a home claude only ever runs through ccmorph).
-	if h := canonical + "/history.jsonl"; !paths.IsSymlink(dir+"/history.jsonl") || resolved(dir+"/history.jsonl") != resolved(h) {
+	if h := canonical + "/history.jsonl"; !paths.Exists(h) || !linkResolvesTo(dir+"/history.jsonl", h) {
 		return false
 	}
 	return true
