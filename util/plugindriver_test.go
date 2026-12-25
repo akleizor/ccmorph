@@ -25,7 +25,7 @@ func TestExternalDriverManifest(t *testing.T) {
 	write("demo", manifest)
 	t.Setenv("CCMORPH_STATE_DIR", dir)
 	t.Setenv("PATH", t.TempDir())
-	if BridgeDriverFor("demo").Binary != "cliproxyapi" || len(InstalledCLIProviders()) != 0 {
+	if BridgeDriverFor("demo").Binary != "cliproxyapi" || len(InstalledCLIProvidersIn("")) != 0 {
 		t.Fatal("ambient driver lookup")
 	}
 	d := BridgeDriverForIn(dir, "demo")
@@ -116,13 +116,13 @@ func TestExternalDriverPrerequisitesAndStamp(t *testing.T) {
 		t.Fatal(why)
 	}
 	write(filepath.Join(bin, "helper"), "helper")
-	if _, why := d.LookupBinary(); !strings.Contains(why, "driver not found") || len(InstalledCLIProviders()) != 0 {
+	if _, why := d.LookupBinary(); !strings.Contains(why, "driver not found") || len(InstalledCLIProvidersIn("")) != 0 {
 		t.Fatal(why)
 	}
 	write(filepath.Join(bin, "driver"), "path")
 	driver := filepath.Join(root, "libexec", "driver")
 	write(driver, "bundled")
-	if got, why := d.LookupBinary(); got != driver || why != "" || !slices.Equal(InstalledCLIProviders(), []string{"demo"}) {
+	if got, why := d.LookupBinary(); got != driver || why != "" || !slices.Equal(InstalledCLIProvidersIn(""), []string{"demo"}) {
 		t.Fatalf("driver=%s: %s", got, why)
 	}
 	tmp := filepath.Join(root, bridgeScratchPrefix()+"gone")

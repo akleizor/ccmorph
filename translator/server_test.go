@@ -298,11 +298,17 @@ data: {"type":"response.completed","response":{"output":[{"type":"function_call"
 func TestThinkingDisabledOmitsEffortOnOpenAIDialects(t *testing.T) {
 	sc := &sidecar{}
 	in := object{"model": "m", "thinking": object{"type": "disabled"}, "output_config": object{"effort": "high"}, "messages": []any{object{"role": "user", "content": "hi"}}}
-	respOut := translateRequest(dialectCodec("responses"), sc, ModelRoute{Name: "m", Dialect: "responses"}, in)
+	respOut, err := translateRequestErr(dialectCodec("responses"), sc, ModelRoute{Name: "m", Dialect: "responses"}, in)
+	if err != nil {
+		t.Fatalf("responses translateRequestErr: %v", err)
+	}
 	if _, has := respOut["reasoning"]; has {
 		t.Fatalf("responses must omit reasoning when thinking is disabled: %v", respOut)
 	}
-	chatOut := translateRequest(dialectCodec("chat"), sc, ModelRoute{Name: "m", Dialect: "chat"}, in)
+	chatOut, err := translateRequestErr(dialectCodec("chat"), sc, ModelRoute{Name: "m", Dialect: "chat"}, in)
+	if err != nil {
+		t.Fatalf("chat translateRequestErr: %v", err)
+	}
 	if _, has := chatOut["reasoning_effort"]; has {
 		t.Fatalf("chat must omit reasoning_effort when thinking is disabled: %v", chatOut)
 	}

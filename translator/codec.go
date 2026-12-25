@@ -177,14 +177,6 @@ func translateRequestErr(cd codec, s *sidecar, route ModelRoute, in object) (obj
 	return in, nil
 }
 
-// translateRequest keeps the object-only helper used by tests. Request serving
-// uses translateRequestErr so an unrepresentable tool_result is an actionable
-// 400 instead of a silently truncated provider request.
-func translateRequest(cd codec, s *sidecar, route ModelRoute, in object) object {
-	out, _ := translateRequestErr(cd, s, route, in)
-	return out
-}
-
 // collectMessages walks Anthropic messages and keeps consecutive user/tool
 // turns contiguous so every tool_result immediately follows its assistant call.
 func collectMessages(

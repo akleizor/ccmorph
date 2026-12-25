@@ -98,11 +98,7 @@ func BridgeRefusal(dir, name string) string {
 	return why
 }
 
-// InstalledCLIProviders excludes browser/device logins, discovered separately.
-func InstalledCLIProviders() []string {
-	return InstalledCLIProvidersIn("")
-}
-
+// InstalledCLIProvidersIn excludes browser/device logins, discovered separately.
 func InstalledCLIProvidersIn(stateDir string) []string {
 	var names []string
 	for _, d := range AllBridgeDriversIn(stateDir) {
