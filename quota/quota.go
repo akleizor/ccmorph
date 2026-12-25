@@ -26,6 +26,7 @@ import (
 	"time"
 
 	"github.com/akleizor/ccmorph/ctxwindow"
+	"github.com/akleizor/ccmorph/shim"
 	"github.com/akleizor/ccmorph/util"
 )
 
@@ -216,14 +217,14 @@ const probeWait = 5 * time.Second
 // the way doctor's route check does: the model list a launch reads first, sent
 // with the profile's own key. Checked says whether an answer came at all — any
 // answer, even a permission refusal or a redirect, proves the endpoint is
-// there, and only silence says it is not. A 401 and a 5xx are answers that are
-// not health, though, and each earns the diagnostic that names it and the
-// command that changes the state: a wrong key is the commonest first-run
-// mistake, and a broken gateway should not read as an idle but healthy profile
-// (#1213). 403, 404, 405 and the rest stay answers with no diagnostic: a
-// listing is exactly what those can deny (#835), and treating a listing
-// permission as a dead credential would send a person to replace a key that
-// works. A transport error sets Checked false and carries no diagnostic — the
+// there, and only silence says it is not. A 401, a 402 / balance-exhausted 429,
+// and a 5xx are answers that are not health, though, and each earns the
+// diagnostic that names it and the command that changes the state: a wrong key
+// is the commonest first-run mistake, and a broken or empty gateway should not
+// read as an idle but healthy profile (#1213). 403, 404, 405, transient 429,
+// and redirects stay answers with no diagnostic: a listing is exactly what
+// those can deny (#835), and treating a listing permission as a dead credential
+// would send a person to replace a key that works. A transport error sets Checked false and carries no diagnostic — the
 // unreachable pair says that. nil Checked says the line has no gateway to ask:
 // no endpoint, no key to offer, or Anthropic's own base, where the receipts are
 // the whole answer and doctor's key check is the place a native key gets
@@ -252,26 +253,35 @@ func endpointProbe(client *http.Client, name, base, key string) (*bool, *Gateway
 	req.Header.Set("Authorization", "Bearer "+key)
 	probe := *client
 	probe.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
-	_, status, err := fetch(&probe, req)
+	body, status, err := fetch(&probe, req)
 	if err != nil {
 		checked := false
 		return &checked, nil
 	}
+	no := false
 	switch {
 	case status == 401:
 		// A refused credential: the key is the thing to replace, and the
 		// command that writes a new one names the profile itself.
-		no := false
 		return &no, &GatewayProbeError{
 			Status:   status,
 			Reason:   "sign-in refused",
 			NextStep: "replace it: ccmorph config " + name,
 		}
+	case shim.IsNonRetryableError(status, body):
+		reason := "payment required"
+		if status == 429 {
+			reason = "insufficient balance"
+		}
+		return &no, &GatewayProbeError{
+			Status:   status,
+			Reason:   reason,
+			NextStep: "check billing or balance: ccmorph doctor " + name,
+		}
 	case status >= 500 && status <= 599:
 		// The endpoint answered, and its answer is that it is broken: the
 		// status is kept as it came, and doctor is the command that diagnoses
 		// the route.
-		no := false
 		return &no, &GatewayProbeError{
 			Status:   status,
 			Reason:   fmt.Sprintf("gateway answered %d", status),
