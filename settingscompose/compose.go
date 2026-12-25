@@ -13,6 +13,7 @@ import (
 	"fmt"
 	"io"
 	"io/fs"
+	"maps"
 	"math"
 	"os"
 	"path/filepath"
@@ -220,7 +221,8 @@ func readPolicy(profileDir string) *obj {
 func canonicalFor(profileDir, canonicalPath string) *obj {
 	doc := readPolicyFn(profileDir)
 	base := load(canonicalPath)
-	return merge(base, doc, nil)
+	mergeInto(base, doc, nil)
+	return base
 }
 
 func readBytes(path string) []byte {
@@ -353,28 +355,11 @@ func orDefault(o *obj, k string, d value) value {
 }
 
 func hasPath(paths [][]string, p []string) bool {
-	for _, q := range paths {
-		if pathEq(p, q) {
-			return true
-		}
-	}
-	return false
-}
-
-func pathEq(a, b []string) bool {
-	if len(a) != len(b) {
-		return false
-	}
-	for i := range a {
-		if a[i] != b[i] {
-			return false
-		}
-	}
-	return true
+	return slices.ContainsFunc(paths, func(q []string) bool { return slices.Equal(p, q) })
 }
 
 func hasPrefix(p, prefix []string) bool {
-	return len(p) >= len(prefix) && pathEq(p[:len(prefix)], prefix)
+	return len(p) >= len(prefix) && slices.Equal(p[:len(prefix)], prefix)
 }
 
 // merge is a deep merge with special handling for hook and permission lists:
@@ -590,14 +575,6 @@ func stripHooks(doc *obj, events []string, drop func(value) bool) {
 	}
 }
 
-// withoutUsage drops ccmorph's usage hook, so a fold never writes it into the
-// user's layer and a compose that no longer asks for one removes the old one.
-func withoutUsage(docIn *obj) *obj {
-	doc := ordjson.Clone(docIn).(*obj)
-	stripHooks(doc, usageEvents, isUsageHook)
-	return doc
-}
-
 // withoutManagedHooks drops both ccmorph's advise and usage hooks in one clone.
 func withoutManagedHooks(docIn *obj) *obj {
 	doc := ordjson.Clone(docIn).(*obj)
@@ -606,12 +583,12 @@ func withoutManagedHooks(docIn *obj) *obj {
 	return doc
 }
 
-// addUsage puts the launch's usage hook into each usage event, after any hook the
-// user set. withoutUsage copies, so the caller keeps the returned document.
-func addUsage(doc *obj, command string) *obj {
-	doc = withoutUsage(doc)
+// addUsage replaces any prior usage hook on doc in place, adding command after
+// any user-defined hooks when non-empty.
+func addUsage(doc *obj, command string) {
+	stripHooks(doc, usageEvents, isUsageHook)
 	if command == "" {
-		return doc
+		return
 	}
 	hooks, ok := getObj(doc, "hooks").(*obj)
 	if !ok {
@@ -627,7 +604,6 @@ func addUsage(doc *obj, command string) *obj {
 		entry.Set("hooks", []any{hook})
 		hooks.Set(event, append(entries, entry))
 	}
-	return doc
 }
 
 func owned(path []string, mapping map[string]bool) bool {
@@ -790,7 +766,7 @@ func setTombstones(layer *obj, paths [][]string) {
 	sort.Slice(paths, func(i, j int) bool { return pathLess(paths[i], paths[j]) })
 	var unique [][]string
 	for _, p := range paths {
-		if len(unique) == 0 || !pathEq(unique[len(unique)-1], p) {
+		if len(unique) == 0 || !slices.Equal(unique[len(unique)-1], p) {
 			unique = append(unique, p)
 		}
 	}
@@ -994,7 +970,7 @@ func build(profileName string, canonical, layerIn, saved *obj, strip, mapping ma
 			env.Delete(k)
 		}
 	}
-	data = merge(data, saved, nil)
+	mergeInto(data, saved, nil)
 	// #185: session history is shared, so the value that decides how much of
 	// it is pruned belongs to the machine alone; a profile layer holding the
 	// old per-profile value would prune every profile's history.
@@ -1031,13 +1007,8 @@ func build(profileName string, canonical, layerIn, saved *obj, strip, mapping ma
 		data.Set("autoCompactWindow", json.Number(strconv.FormatInt(*acw, 10)))
 	}
 	if len(modelACW) > 0 {
-		keys := make([]string, 0, len(modelACW))
-		for m := range modelACW {
-			keys = append(keys, m)
-		}
-		sort.Strings(keys)
 		var ms *obj
-		for _, m := range keys {
+		for _, m := range slices.Sorted(maps.Keys(modelACW)) {
 			win := modelACW[m]
 			// A user-set top-level autoCompactWindow already caps every model
 			// whose real limit is at or above it; only smaller models need a
@@ -1093,7 +1064,7 @@ func build(profileName string, canonical, layerIn, saved *obj, strip, mapping ma
 			hooks.Set("SessionStart", append(entries, entry))
 		}
 	}
-	data = addUsage(data, usageHook)
+	addUsage(data, usageHook)
 	return data
 }
 
@@ -1649,7 +1620,7 @@ func MergedView(paths []string) *ordjson.Obj {
 			}) != nil || layer == nil {
 				continue
 			}
-			data = merge(data, withoutTombstones(layer), nil)
+			mergeInto(data, withoutTombstones(layer), nil)
 			if filepath.Base(path) == policyFile {
 				continue
 			}
