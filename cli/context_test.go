@@ -82,47 +82,45 @@ func TestTheNotServedAdviceNamesAVerbTheProfileAccepts(t *testing.T) {
 	}
 }
 
-// GH-561: the save and the read are one `model-window --context <profile>
-// <model>` call to the core — the save appends the value it pins, the read
-// appends nothing — so each form spells that one argument vector and neither
-// runs anything else. A pin of the shape the simplify kept (both forms behaved
-// this way before it): a stub core records every argument vector it is given.
+// GH-561: both the save and the read forms of `models context` run in-process
+// through windowCall without spawning ccmorph-core, pinning
+// MODEL_WINDOW_PROFILE_CONF to the target profile and dropping any ambient
+// CLAUDE_CODE_MAX_CONTEXT_TOKENS ceiling.
 func TestBothContextFormsSpellOneCoreCallIssue561(t *testing.T) {
+	dir := t.TempDir()
+	logPath := filepath.Join(dir, "argv.log")
+	body := "#!/bin/sh\nprintf '%s\\n' \"$@\" >> '" + logPath + "'\nexit 99\n"
+	if err := os.WriteFile(filepath.Join(dir, "ccmorph-core"), []byte(body), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	l := storeTestLauncher(t, "ctx",
+		"type=apikey\nbase_url=https://gw.test\napi_key={{SECRET_p9v3h8dqz2w4}}\n", "")
+	l.libexec = dir
+	decoyConf := filepath.Join(dir, "decoy.conf")
+	t.Setenv("CCMORPH_CONTEXT_LOCKED", "ctx")
+	t.Setenv("CLAUDE_CODE_MAX_CONTEXT_TOKENS", "999999")
+	t.Setenv("MODEL_WINDOW_PROFILE_CONF", decoyConf)
+
 	for _, row := range []struct {
-		what string
 		args []string
 		want string
 	}{
-		{"the save appends the pinned value", []string{"claude-opus-5", "auto"},
-			"model-window\n--context\nctx\nclaude-opus-5\nauto\n"},
-		{"the read appends nothing", []string{"claude-opus-5"},
-			"model-window\n--context\nctx\nclaude-opus-5\n"},
+		{[]string{"ctx", "claude-opus-5", "256000"}, "context set to 256000 tokens"},
+		{[]string{"ctx", "claude-opus-5"}, "256,000 tokens · set by hand"},
+		{[]string{"ctx", "claude-opus-5", "auto"}, "context set to automatic"},
+		{[]string{"ctx", "claude-opus-5"}, "200,000 tokens"},
 	} {
-		t.Run(row.what, func(t *testing.T) {
-			dir := t.TempDir()
-			// The stub answers the read form's record — a window pinned by hand,
-			// whose label asks no listing — and appends every argument vector it
-			// is given, so a second core call in the verb would show here too.
-			body := "#!/bin/sh\n" +
-				"for a do printf '%s\\n' \"$a\"; done >> '" + filepath.Join(dir, "argv.log") + "'\n" +
-				"printf '{\"window\":200000,\"source\":\"conf-manual\"}'\n"
-			if err := os.WriteFile(filepath.Join(dir, "ccmorph-core"), []byte(body), 0o755); err != nil {
-				t.Fatal(err)
-			}
-			l := storeTestLauncher(t, "ctx",
-				"type=apikey\nbase_url=https://gw.test\napi_key={{SECRET_p9v3h8dqz2w4}}", "")
-			l.libexec = dir
-			// The locked child runs no migration, so the core is asked only what
-			// the verb itself asks.
-			t.Setenv("CCMORPH_CONTEXT_LOCKED", "ctx")
-			if rc := l.context(append([]string{"ctx"}, row.args...)); rc != 0 {
-				t.Fatalf("context %v: rc %d", row.args, rc)
-			}
-			got, err := os.ReadFile(filepath.Join(dir, "argv.log"))
-			if err != nil || string(got) != row.want {
-				t.Fatalf("the core was asked %q (%v); want %q", got, err, row.want)
-			}
-		})
+		out, rc := captureStdout(t, func() int { return l.context(row.args) })
+		if rc != 0 || !strings.Contains(out, row.want) || strings.Contains(out, "999,999") {
+			t.Fatalf("context %v: rc=%d out=%q want=%q", row.args, rc, out, row.want)
+		}
+	}
+	if _, err := os.Stat(decoyConf); !os.IsNotExist(err) {
+		t.Fatalf("save form wrote to ambient MODEL_WINDOW_PROFILE_CONF %q", decoyConf)
+	}
+	if _, err := os.Stat(logPath); !os.IsNotExist(err) {
+		got, _ := os.ReadFile(logPath)
+		t.Fatalf("models context spawned ccmorph-core unexpectedly: %q", got)
 	}
 }
 
