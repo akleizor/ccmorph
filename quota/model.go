@@ -10,6 +10,9 @@ type Window struct {
 	Label    string   `json:"label"`
 	Used     *float64 `json:"used"`
 	ResetsAt *int64   `json:"resets_at"`
+	// DurationSeconds is the optional provider-declared window length in seconds.
+	// When zero, callers infer the length from ID (e.g. "5h", "7d", "24h").
+	DurationSeconds float64 `json:"duration_seconds,omitempty"`
 	// Models names the models that draw on this window when the plan keeps
 	// separate pools (Antigravity); empty means every model on the profile.
 	Models []string `json:"models,omitempty"`

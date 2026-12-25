@@ -461,6 +461,42 @@ func attachLocalBudgetSpend(e *quota.Entry) {
 
 var windowLength = map[string]float64{"5h": 5 * 3600, "7d": 7 * 86400}
 
+// parseWindowDuration parses a window duration token like "5h", "24h", "7d",
+// "30m", "1w" (or a prefix before "_" such as "7d_opus") into seconds.
+func parseWindowDuration(id string) float64 {
+	head, _, _ := strings.Cut(strings.ToLower(strings.TrimSpace(id)), "_")
+	if len(head) < 2 {
+		return 0
+	}
+	unit := head[len(head)-1]
+	n, err := strconv.Atoi(head[:len(head)-1])
+	if err != nil || n <= 0 {
+		return 0
+	}
+	switch unit {
+	case 'm':
+		return float64(n) * 60
+	case 'h':
+		return float64(n) * 3600
+	case 'd':
+		return float64(n) * 86400
+	case 'w':
+		return float64(n) * 7 * 86400
+	default:
+		return 0
+	}
+}
+
+func parseWindowLength(w quota.Window) float64 {
+	if w.DurationSeconds > 0 && !math.IsNaN(w.DurationSeconds) && !math.IsInf(w.DurationSeconds, 0) {
+		return w.DurationSeconds
+	}
+	if d := parseWindowDuration(w.ID); d > 0 {
+		return d
+	}
+	return windowLength[w.ID[:min(2, len(w.ID))]]
+}
+
 // windows turns a quota entry into router windows. A window past its reset
 // starts again empty; a budget is one window over the calendar month.
 func windows(e quota.Entry, now float64) []Window {
@@ -580,7 +616,7 @@ func windowsWithAge(e quota.Entry, now, readAt float64, cachedOnly bool) []Windo
 		if w.DisplayOnly {
 			continue
 		}
-		length := windowLength[w.ID[:min(2, len(w.ID))]]
+		length := parseWindowLength(w)
 		// A window with no share is not a reading to pace on: a budget month
 		// whose cost is unknown carries none (#795).
 		if length == 0 || w.ResetsAt == nil || w.Used == nil {
@@ -635,7 +671,7 @@ func sanitizeSlugWord(s string) string {
 // disambiguating pools that share their leading word.
 func poolSlug(label string, models []string) (short, full string) {
 	parts := strings.Fields(label)
-	if len(parts) > 1 && windowLength[parts[0][:min(2, len(parts[0]))]] > 0 {
+	if len(parts) > 1 && parseWindowDuration(parts[0]) > 0 {
 		parts = parts[1:]
 	}
 	var words []string
@@ -728,7 +764,7 @@ func knownRouterProfile(name string) bool {
 // reading so explicit pins on those profiles stay unconstrained.
 func enumeratedProviderModels(conf string) []string {
 	e, ok := readQuota([]string{conf}, false, true)[conf]
-	if !ok || e.Error != "" {
+	if !ok || e.Error != "" || e.Stale {
 		return nil
 	}
 	seen := map[string]bool{}
@@ -866,6 +902,10 @@ func Profiles(c Config, refresh, cachedOnly bool, only []string) ([]Profile, []s
 		e, hasReading := readings[n]
 		readAt := readAts[n]
 		liveBySlug := livePoolsByConf[n]
+		authErr := ""
+		if hasReading {
+			authErr = profileAuthError(e)
+		}
 		// Fail closed: if pools.json or router.json knows split pools for this
 		// conf, ALWAYS return split pool profiles so a cold/stale/errored reading
 		// never collapses back to an unsplit base row and bypasses pool flags.
@@ -878,19 +918,22 @@ func Profiles(c Config, refresh, cachedOnly bool, only []string) ([]Profile, []s
 				}
 				ov := c.Profiles[poolID]
 				cls := poolClassWithOverride(c, n, poolID, baseClass)
+				var pWindows []Window
+				models := rec.Models
+				if lp, ok := liveBySlug[rec.Slug]; ok {
+					pWindows = windowsWithAge(quota.Entry{Windows: lp.raw}, now, readAt, cachedOnly)
+					models = lp.models
+				}
 				p := Profile{
 					Name:             poolID,
 					Conf:             n,
 					Class:            cls,
+					Windows:          pWindows,
 					Reserved:         base.Reserved || ov.Reserved,
 					Enabled:          !base.Disabled && !ov.Disabled,
+					AuthError:        authErr,
 					UnavailableUntil: max(baseUnavail, unavailableUntil(poolID)),
 					QuotaReadAt:      readAt,
-				}
-				models := rec.Models
-				if lp, ok := liveBySlug[rec.Slug]; ok {
-					p.Windows = windowsWithAge(quota.Entry{Windows: lp.raw}, now, readAt, cachedOnly)
-					models = lp.models
 				}
 				for _, m := range models {
 					if !ctxwindow.IsExcluded(s.fields, m) && modelRoutable(c, base, ov, m) {
@@ -905,12 +948,12 @@ func Profiles(c Config, refresh, cachedOnly bool, only []string) ([]Profile, []s
 			continue
 		}
 		p := Profile{
-			Name:             n,
-			Class:            baseClass,
-			Reserved:         base.Reserved,
-			Enabled:          !base.Disabled,
-			UnavailableUntil: unavailableUntil(n),
-			QuotaReadAt:      readAt,
+			Name:        n,
+			Class:       baseClass,
+			Reserved:    base.Reserved,
+			Enabled:     !base.Disabled,
+			AuthError:   authErr,
+			QuotaReadAt: readAt,
 		}
 		candidates := slices.Clone(s.models)
 		if hasReading && (p.Class == "subscription" || p.Class == "budget") {
@@ -931,6 +974,7 @@ func Profiles(c Config, refresh, cachedOnly bool, only []string) ([]Profile, []s
 				}
 			}
 		}
+		p.UnavailableUntil = unavailableUntil(n)
 		// Any enabled profile declaring monthly_budget_usd (including native
 		// token/sub profiles whose quota reading carries no Spend block) gets a
 		// local calendar-month budget window during live sweeps so Options()

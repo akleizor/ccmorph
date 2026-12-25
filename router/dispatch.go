@@ -107,38 +107,11 @@ func (p *launchPolicy) check() *Outcome {
 var transientError = regexp.MustCompile(`(?i)\b(?:408|429|5[0-9]{2}|rate_limit_error|rate limit exceeded|overloaded_error|network error|fetch failed|timed? out|timeout|ECONNRESET|ECONNREFUSED|ETIMEDOUT|EAI_AGAIN|unexpected EOF|connection reset by peer|connection refused|i/o timeout|deadline exceeded|request timed out|connection error)\b`)
 var refusalError = regexp.MustCompile(`(?i)\b(?:policy_violation|content_policy_violation|content_filter|model_refusal|policy_refusal)\b`)
 
-func workerFailure(c Config, w workerRun, resume bool) string {
-	if w.status == 124 || w.status == 137 {
-		return "timeout"
-	}
-	if w.status == ExitBudgetExceeded {
-		return "budget_exceeded"
-	}
-	if w.status == ExitRefusal || w.apiError == "refusal" || w.stopReason == "refusal" || w.stopReason == "content_filter" {
-		return "refusal"
-	}
-	text := w.answer + "\n" + w.errText
-	failed := w.status != 0 || w.isError || w.apiError != ""
-	if !failed && w.answer == "" && w.out != "" && strings.TrimSpace(w.errText) == "" {
-		return "" // A structured result can have no plain text.
-	}
-	if failed || cliErrorPrefix.MatchString(text) {
-		if refusalError.MatchString(text) || refusalError.MatchString(w.apiError) {
-			return "refusal"
-		}
-		if resume && (transientError.MatchString(text) || transientError.MatchString(w.apiError) ||
-			slices.Contains([]string{"rate_limit", "server_error", "overloaded"}, w.apiError)) {
-			return "transient"
-		}
-	}
-	return classifyFailure(c, text, failed, "")
-}
-
 var retryAfter = time.After
 
 // A transient retry is another turn on this route, not an account failover.
 // Once a tool ran, only a continuation can safely replace the failed turn.
-func (p *launchPolicy) run(ctx context.Context, c Config, r Request, pick *Option, cwd, job string, deadline time.Time) (workerRun, string) {
+func (p *launchPolicy) run(ctx context.Context, c Config, r Request, pick *Option, cwd, job string, deadline time.Time) (workerRun, ClassifiedFailure) {
 	args, prompt, session := p.args, r.Prompt, p.session
 	if session != "" {
 		args = append(slices.Clone(p.args), p.sessionFlag, session)
@@ -149,26 +122,26 @@ func (p *launchPolicy) run(ctx context.Context, c Config, r Request, pick *Optio
 	acted := false
 	for {
 		if ctx.Err() != nil {
-			return workerRun{status: 124}, "timeout"
+			return workerRun{status: 124}, ClassifiedFailure{Cause: CauseTimeout, Scope: ScopeModel, Phase: PhaseNotStarted, LegacyKind: "timeout"}
 		}
 		w := p.runWorker(ctx, pick, prompt, cwd, job, deadline, args, r.Progress)
 		acted = acted || w.toolRan
 		w.toolRan = acted
 		if ctx.Err() != nil {
-			return w, "timeout"
+			return w, ClassifiedFailure{Cause: CauseTimeout, Scope: ScopeModel, Phase: workerExecPhase(w, w.answer+"\n"+w.errText), LegacyKind: "timeout"}
 		}
 		// Classify the decoded text first: JSON metadata can contain numbers like 503.
-		kind := workerFailure(c, w, r.ResumeOnTransient)
+		cf := classifyWorkerFailure(c, w, r.ResumeOnTransient)
 		if p.jsonResult {
 			w.answer = w.out
 		}
-		switch kind {
-		case "refusal":
+		switch cf.Cause {
+		case CauseRefusal:
 			w.status = ExitRefusal
-		case "transient":
+		case CauseTransient:
 			w.status = ExitTransient
 			if p.retries >= r.MaxRetries {
-				return w, kind
+				return w, cf
 			}
 			if validSessionID(w.session) && w.session != session {
 				session = w.session
@@ -180,19 +153,19 @@ func (p *launchPolicy) run(ctx context.Context, c Config, r Request, pick *Optio
 				args = append(slices.Clone(p.args), "--resume", session)
 				prompt = "Continue from the interrupted turn without repeating completed work."
 			} else if acted {
-				return w, kind
+				return w, cf
 			}
 			select {
 			case <-ctx.Done():
-				return w, "timeout"
+				return w, ClassifiedFailure{Cause: CauseTimeout, Scope: ScopeModel, Phase: cf.Phase, LegacyKind: "timeout"}
 			case <-retryAfter(time.Second << min(p.retries, 5)):
 				p.retries++
 			}
 			if stop := p.check(); stop != nil {
-				return workerRun{status: stop.Status, errText: stop.Err}, "admission"
+				return workerRun{status: stop.Status, errText: stop.Err}, ClassifiedFailure{Cause: "admission", Scope: ScopeNone, Phase: cf.Phase, LegacyKind: "admission"}
 			}
 			continue
 		}
-		return w, kind
+		return w, cf
 	}
 }

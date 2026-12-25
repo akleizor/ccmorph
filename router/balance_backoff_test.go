@@ -502,8 +502,8 @@ echo '{"type":"result","is_error":false,"result":"fallback-ok","usage":{"input_t
 	if len(lines) != 2 || lines[0] != msProfile+" "+msModelA || lines[1] != msProfile+" "+msModelB {
 		t.Fatalf("expected failover from %s to %s, got: %q", msModelA, msModelB, data)
 	}
-	if unavailableUntil(msProfile+"/"+msModelA) <= nowSec() {
-		t.Fatalf("400-rejected model was not backed off")
+	if capabilityUnsupportedReason(msProfile, msModelA, "", nowSec()) == "" {
+		t.Fatalf("400-rejected unserved model was not recorded in capability store")
 	}
 }
 

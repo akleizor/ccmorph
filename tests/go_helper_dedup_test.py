@@ -1143,6 +1143,8 @@ TRANSCRIPT_MODEL_OTHER_RULES = {
                         "every line answers for itself, not the session's one model",
     "quota/export.go": "it writes a ccusage export record; it reads no transcript",
     "shim/usagetap.go": "it parses an HTTP SSE/JSON response body, not a transcript",
+    "router/run.go": "it parses live claude stream-json stdout events (using util.SyntheticModel) "
+                     "to distinguish pre-inference synthetic turns from real turns, not a transcript",
 }
 
 

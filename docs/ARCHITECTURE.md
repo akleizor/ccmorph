@@ -2314,31 +2314,43 @@ One route, in order:
    fallback within that tier (a failover retry that moves to another tier
    honors that tier's `only` list).
 
+Route health separates permanent capability mismatches from transient
+availability. Capability incompatibilities (`capability/<hash>.json`) are
+scoped to `(profile, model)` for unserved models or `(profile, model, effort)`
+when a model rejects a specific effort level (so rejecting `medium` never blocks
+`low`, and completing at `low` never clears `medium`), and invalidate when the
+profile `.conf` changes or after 7 days. Transient availability
+(`unavailable/<hash>.json`) uses per-cause exponential backoff (15 minutes,
+1 hour, 4 hours, then 24 hours), timestamp-guarded clearing (a completion only
+clears blockers older than its start time), and a short single-probe lease after
+cooldown expiry so concurrent callers do not thundering-herd a recovering route.
 A refused subscription quota waits until the spent covering window resets;
 when no covering window reads spent yet (for example a transient 429 while the
 cached reading lags), it backs off on the escalating schedule instead of
 locking the account until a multi-day weekly reset. A fresh live quota sweep
 confirming every covering window for a subscription profile (or one of its
-split pools) is below 100% clears its stale quota lockout; local budget spend
-and non-subscription balance pauses are not treated as that proof. Auth
-refusals back off with exponential escalation: 15 minutes, 1 hour,
-4 hours, then 24 hours, resetting only after a completed route. A
-non-subscription quota refusal that reports an exhausted shared balance (such as
-a 429 "insufficient balance") or hits a second distinct model while a sibling
-model on the same
-provider is already cooling down from a quota refusal backs off its whole
-provider on the same escalating schedule; other gateway refusals, errors,
-timeouts and empty answers pause only that router profile and model on the same
-escalating schedule. Cancellation pauses nothing. `dispatch` fails over before
-tool use on an account refusal or a zero-token pre-inference HTTP 400/404/422
-route rejection (up to two failover attempts when unpinned, one retry when
-pinned to a profile and model), first at the same tier on another eligible
-profile and then, when that tier has none, at another tier for the same domain;
-caller pins and filters still apply to every retry. `ccmorph router report`
-checks real traffic by pool: reserved profiles take no calls, enabled
-subscriptions with available runway (`R >= 1` or unread) are not starved when
-traffic ran, and at most a fifth of routes fail. Settled ledger rows drop their `brief`; background maintenance
-prunes rows past 8 weeks, orphaned temp files, and expired backoff files (keeping escalating streak records for 24 hours past expiry so repeated probes keep escalating).
+split pools) is below 100% clears its stale quota lockout via compare-and-delete
+on the record's write revision (`rev`); local budget spend and non-subscription
+balance pauses are not treated as that proof. Fresh auth errors from quota
+probes (`401` or `"not signed in"`) drop the profile before launch.
+Non-subscription quota refusals with an exhausted shared balance, `401` invalid
+credentials, or sibling-model `429` back off the whole provider; per-model
+`403`, `429`, errors, timeouts and empty answers pause only that model;
+caller/request-level `400` errors (such as context-length exceeded) neither fail
+over nor poison model health. Cancellation pauses nothing. `dispatch` fails over
+before inference starts (confirmed zero real turns, zero tokens, no tool calls)
+on account refusals or model/effort capability rejections (up to two failover
+attempts when unpinned, one retry when pinned on account refusal), first at the
+same tier on another eligible profile and then, when that tier has none, at
+another tier for the same domain; caller pins and filters still apply to every
+retry. Ledger rows carry `dispatch_id` and `attempt` while preflight rejections
+log to `outcomes.jsonl` (`preflight_rejected`); `ccmorph router report` checks
+real traffic by pool and groups finished attempts by `dispatch_id` so logical
+pass rate stays distinct from attempt retries. Settled ledger rows drop their
+`brief`; background maintenance prunes rows past 8 weeks, orphaned temp files,
+stale capability records, and expired availability files under `ledger.lock`
+(keeping escalating streak records for 24 hours past expiry so repeated probes
+keep escalating).
 
 ## 7. Known gaps
 

@@ -259,12 +259,14 @@ func formatAge(readAt, now float64) string {
 	return " (" + span + ")"
 }
 
-func profileMark(reserved, enabled bool, unavailUntil, now float64) string {
+func profileMark(reserved, enabled bool, authErr string, unavailUntil, now float64) string {
 	switch {
 	case reserved:
 		return " reserved"
 	case !enabled:
 		return " disabled"
+	case authErr != "":
+		return " auth-error"
 	case unavailUntil > now:
 		return " unavailable"
 	}
@@ -302,10 +304,10 @@ func statusWith(stdout, stderr io.Writer, refresh bool) int {
 		if isPoolRow && !printedParent[p.Conf] {
 			printedParent[p.Conf] = true
 			base := c.Profiles[p.Conf]
-			parentMark := profileMark(base.Reserved, !base.Disabled, 0, now)
+			parentMark := profileMark(base.Reserved, !base.Disabled, p.AuthError, 0, now)
 			fmt.Fprintf(stdout, "  %-14s %-12s (%d pools)%s\n", p.Conf, p.Class, poolCount[p.Conf], parentMark)
 		}
-		mark := profileMark(p.Reserved, p.Enabled, p.UnavailableUntil, now)
+		mark := profileMark(p.Reserved, p.Enabled, p.AuthError, p.UnavailableUntil, now)
 		pace := noPace(p)
 		if r, lam, win, known := runwayOf(p, now, ""); known {
 			pace = fmt.Sprintf("R %.2f (%s) · λ %.2f%s", r, win, lam, formatAge(p.QuotaReadAt, now))
@@ -735,11 +737,46 @@ func report(args []string, stdout, stderr io.Writer) int {
 			}
 		}
 	}
-	finished, failed := 0, 0
+	// Group finished attempts by logical dispatch_id (falling back to each row's
+	// own id for legacy rows and hook rows) so failover retries that succeed do
+	// not inflate logical failure rate, while attempt totals remain visible.
+	type dispatchStat struct {
+		finished, completed bool
+		attempts            int
+	}
+	byDispatch := map[string]*dispatchStat{}
+	totalAttempts, failedAttempts := 0, 0
 	for _, r := range rows {
-		if r["outcome"] != nil {
+		if r["outcome"] == nil {
+			continue
+		}
+		totalAttempts++
+		if r["outcome"] != "completed" {
+			failedAttempts++
+		}
+		key, _ := r["dispatch_id"].(string)
+		if key == "" {
+			key, _ = r["id"].(string)
+		}
+		if key == "" {
+			key = fmt.Sprintf("row-%d", totalAttempts)
+		}
+		st := byDispatch[key]
+		if st == nil {
+			st = &dispatchStat{}
+			byDispatch[key] = st
+		}
+		st.finished = true
+		st.attempts++
+		if r["outcome"] == "completed" {
+			st.completed = true
+		}
+	}
+	finished, failed := 0, 0
+	for _, st := range byDispatch {
+		if st.finished {
 			finished++
-			if r["outcome"] != "completed" {
+			if !st.completed {
 				failed++
 			}
 		}
@@ -747,17 +784,28 @@ func report(args []string, stdout, stderr io.Writer) int {
 	if failed*5 > finished {
 		failures = append(failures, fmt.Sprintf("%d/%d finished routes failed (exceeds 20%%)", failed, finished))
 	}
-	seen, bad := 0, 0
+	seen, bad, preflightRejected := 0, 0, 0
 	for _, r := range readRows(filepath.Join(routerDir(), "outcomes.jsonl")) {
-		if ts, _ := r["ts"].(float64); r["event"] == "delegate" && ts >= cut {
+		ts, _ := r["ts"].(float64)
+		if ts < cut {
+			continue
+		}
+		switch r["event"] {
+		case "delegate":
 			seen++
 			if r["result"] != "ok" {
 				bad++
 			}
+		case "preflight_rejected":
+			preflightRejected++
 		}
 	}
 	if bad*5 > seen {
 		failures = append(failures, fmt.Sprintf("%d/%d delegate calls returned an error or were aborted (exceeds 20%%)", bad, seen))
+	}
+	if totalAttempts > finished || preflightRejected > 0 {
+		fmt.Fprintf(stdout, "dispatches: %d finished (%d passed, %d failed); attempts: %d (%d failed); preflight rejected: %d\n",
+			finished, finished-failed, failed, totalAttempts, failedAttempts, preflightRejected)
 	}
 	for _, f := range slices.Compact(failures) {
 		fmt.Fprintln(stdout, "FAIL: "+f)

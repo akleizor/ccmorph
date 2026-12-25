@@ -589,13 +589,17 @@ func notSidechain(r *ordjson.Obj) bool { return getKey(r, "isSidechain") != true
 // real -- never "" and never Claude Code's "<synthetic>", which a turn ending
 // in an error or refusal writes and which matches no route option. ResumeModel,
 // SessionState and TranscriptModel all answer through it.
+// SyntheticModel is Claude Code's placeholder model ID for assistant events
+// synthesized on an error or refusal before real model inference ran.
+const SyntheticModel = "<synthetic>"
+
 func transcriptModelOf(r *ordjson.Obj) (string, bool) {
 	msg := asObj(getKey(r, "message"))
 	if getKey(r, "type") != "assistant" || !notSidechain(r) || msg == nil || getKey(msg, "role") != "assistant" {
 		return "", false
 	}
 	m, ok := getKey(msg, "model").(string)
-	if !ok || m == "" || m == "<synthetic>" {
+	if !ok || m == "" || m == SyntheticModel {
 		return "", false
 	}
 	return m, true
