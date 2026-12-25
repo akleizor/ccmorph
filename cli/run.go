@@ -20,8 +20,9 @@ import (
 )
 
 var nativeModelFlags = map[string]bool{
-	"--model": true, "--effort": true,
+	"--model": true, "--effort": true, "--autocompact": true,
 	"--dangerously-skip-permissions": true, "--allow-dangerously-skip-permissions": true, "--permission-mode": true,
+	"--restricted": true, "--bare": true, "--safe-mode": true,
 	"-r": true, "--resume": true,
 	"-c": true, "--continue": true, "--from-pr": true, "-p": true, "--print": true,
 	"-h": true, "--help": true, "-v": true, "--version": true, "--bg": true, "--background": true,
@@ -234,6 +235,7 @@ func (l *launcher) resolveLaunch(name string, interactive, native bool, argv []s
 		}
 		if len(a) > 1 && a[0] == '-' && !nativeModelFlags[a] && !strings.HasPrefix(a, "--model=") &&
 			!strings.HasPrefix(a, "--effort=") && !strings.HasPrefix(a, "--permission-mode=") &&
+			!strings.HasPrefix(a, "--autocompact=") &&
 			!strings.HasPrefix(a, "--resume=") && !strings.HasPrefix(a, "--from-pr=") && !strings.HasPrefix(a, "--print=") {
 			table = l.claudeArity()
 			break
@@ -421,6 +423,12 @@ func (l *launcher) resolveLaunch(name string, interactive, native bool, argv []s
 	if l.ticket != nil {
 		relayID = ""
 		plugins = sessionPluginDirs(l.libDir, false)
+	}
+	// --bare and --safe-mode explicitly disable customizations and plugins:
+	// strip ccmorph's own plugins and router hooks (even if inherited from a
+	// parent ccmorph session) while keeping any caller-supplied entries.
+	if flags.Minimal {
+		plugins = withoutOwn(os.Getenv("CLAUDE_CODE_PLUGIN_DIRS"), filepath.Join(filepath.Dir(l.libDir), "share"))
 	}
 	common := []string{
 		"CCMORPH_RELAY_ID=" + relayID,
@@ -653,7 +661,7 @@ func (l *launcher) runLaunch(p *launchPlan) (*relayNext, int) {
 			return fail()
 		}
 		var ok2 bool
-		if penv, ok2 = l.contextEnv(name, penv, explicit, defaultModel, launchModel, resumeCarried, needsAdapter, isProvider, subcommand); !ok2 {
+		if penv, ok2 = l.contextEnv(name, penv, explicit, defaultModel, launchModel, resumeCarried, needsAdapter, isProvider, subcommand, flags.UserAutoCompact); !ok2 {
 			return nil, 1
 		}
 		// The route stands up beside the session, so only a launch that opens one
@@ -670,7 +678,7 @@ func (l *launcher) runLaunch(p *launchPlan) (*relayNext, int) {
 				setLayers = append(setLayers, k)
 			}
 		}
-		if opensSession && (l.ticket == nil || l.ticket.Metered()) {
+		if opensSession && (l.ticket == nil || l.ticket.Metered()) && (!flags.Minimal || l.ticket.Metered() || l.hasMonthlyBudget(name)) {
 			penv = l.agentProxyEnv(name, penv)
 			if penv == nil {
 				return fail()

@@ -242,3 +242,82 @@ func TestNativeParityMatrixDocumentClassifications(t *testing.T) {
 		t.Errorf("expected at least 25 classified parity rows in docs/NATIVE_PARITY.md, got %d", rows)
 	}
 }
+
+func TestNativeIsolationAndAutoCompactFlags(t *testing.T) {
+	// 1. --restricted counts as an explicit permission choice and relays across hops,
+	//    so inheritResumePermission never injects bypassPermissions on --resume.
+	f, err := parseLaunchFlags(false, []string{"--resume", "sess-1", "--restricted"}, nil)
+	if err != nil {
+		t.Fatalf("parseLaunchFlags(--restricted): %v", err)
+	}
+	if !f.UserPermission || !f.Resuming {
+		t.Fatalf("expected UserPermission=true and Resuming=true, got %+v", f)
+	}
+	if !slices.Equal(f.Relay, []string{"--restricted"}) {
+		t.Fatalf("Relay = %v, want [--restricted]", f.Relay)
+	}
+	l := &launcher{}
+	args := []string{"--resume", "sess-1", "--restricted"}
+	got, _ := l.inheritResumePermission(args, "sess-1", f, true, map[string]string{
+		"--dangerously-skip-permissions": "flag",
+		"--permission-mode":              "value",
+	})
+	if !slices.Equal(got, args) {
+		t.Fatalf("inheritResumePermission mutated --restricted args: got %v, want %v", got, args)
+	}
+
+	// 2. --bare and --safe-mode both set Minimal=true.
+	for _, flag := range []string{"--bare", "--safe-mode"} {
+		mf, err := parseLaunchFlags(false, []string{flag}, nil)
+		if err != nil {
+			t.Fatalf("parseLaunchFlags(%s): %v", flag, err)
+		}
+		if !mf.Minimal {
+			t.Fatalf("expected Minimal=true for %s", flag)
+		}
+	}
+
+	// 3. --autocompact <val> and --autocompact=<val> set UserAutoCompact=true
+	//    and consume their value so flag-shaped values do not fool opensNoSession.
+	for _, argv := range [][]string{{"--autocompact", "150000"}, {"--autocompact=auto"}} {
+		af, err := parseLaunchFlags(false, argv, nil)
+		if err != nil {
+			t.Fatalf("parseLaunchFlags(%v): %v", argv, err)
+		}
+		if !af.UserAutoCompact {
+			t.Fatalf("expected UserAutoCompact=true for %v", argv)
+		}
+	}
+	if opensNoSession([]string{"--autocompact", "--version"}, nil) {
+		t.Errorf("opensNoSession mistook --autocompact value for --version")
+	}
+}
+
+func TestMinimalModeStripsCcmorphPluginsInResolveLaunch(t *testing.T) {
+	root := t.TempDir()
+	dir := filepath.Join(root, "state")
+	profiles := filepath.Join(dir, "profiles")
+	libDir := filepath.Join(root, "lib")
+	share := filepath.Join(root, "share")
+	if err := os.MkdirAll(filepath.Join(profiles, "tok"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "tok.conf"), []byte("type=token\ntoken=tok-test\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	inherited := filepath.Join(share, "claude-plugin") + ":" + filepath.Join(share, "claude-plugin-router") + ":/custom/plug"
+	t.Setenv("CLAUDE_CODE_PLUGIN_DIRS", inherited)
+
+	l := &launcher{dir: dir, profileDirs: profiles, libDir: libDir, libexec: filepath.Join(root, "libexec")}
+	for _, flag := range []string{"--bare", "--safe-mode"} {
+		plan, rc := l.resolveLaunch("tok", false, false, []string{flag, "-p", "hi"})
+		if rc != 0 || plan == nil {
+			t.Fatalf("resolveLaunch(%s) rc=%d plan=%v", flag, rc, plan)
+		}
+		os.Remove(plan.relayFile)
+		got, ok := envGet(plan.common, "CLAUDE_CODE_PLUGIN_DIRS")
+		if !ok || got != "/custom/plug" {
+			t.Fatalf("%s CLAUDE_CODE_PLUGIN_DIRS = %q (ok=%v), want /custom/plug", flag, got, ok)
+		}
+	}
+}

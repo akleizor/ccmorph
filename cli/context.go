@@ -87,7 +87,7 @@ func (l *launcher) hazardSet(name, budget, ceiling, settings string, penv []stri
 // contextEnv is the window, compaction and settings half of a launch: the env
 // it adds, the projection of the profile's settings, and its advisories.
 func (l *launcher) contextEnv(name string, penv []string, explicit, defaultModel, launchModel string,
-	resumeCarried, needsAdapter, isProvider, subcommand bool) ([]string, bool) {
+	resumeCarried, needsAdapter, isProvider, subcommand, userAutoCompact bool) ([]string, bool) {
 	derived, pceil, pmodel := "", "", ""
 	refresh, plwRan := false, false
 	var plw []string
@@ -237,7 +237,7 @@ func (l *launcher) contextEnv(name string, penv []string, explicit, defaultModel
 	}
 	pmodelKey := modelid.CutWindowMarker(pmodel)
 	modelCovered := modelACW != nil && modelACW[pmodelKey] >= 100_000
-	injectEnvACW := (explicit != "" || resumeCarried) && derived != "" && userACW == "" && !modelCovered
+	injectEnvACW := !userAutoCompact && (explicit != "" || resumeCarried) && derived != "" && userACW == "" && !modelCovered
 	withhold := withheld() == "1"
 	diag := l.diagnostics(name, pctInEnv, pct, maxout, no1m, pacw, policyPct, hdrKey, withhold, pceil, routeKeys)
 	pctSet, hazardDone := false, false
@@ -260,7 +260,7 @@ func (l *launcher) contextEnv(name string, penv []string, explicit, defaultModel
 			invariant = append(invariant, rec)
 		}
 	}
-	if !pctInEnv && !pctSet {
+	if !userAutoCompact && !pctInEnv && !pctSet {
 		if policyPct == "" {
 			var ok bool
 			if policyPct, ok = l.compactionPercent(); !ok {

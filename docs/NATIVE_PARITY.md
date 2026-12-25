@@ -74,7 +74,7 @@ Architectural north star: `ccmorph` is a **thin, low-friction layer over native 
 | `--model <model>` | Explicit session model | Passed through untouched (INTENT promise 2); resolves tier aliases for window probing (`cli/launchflags.go:93-109`, `cli/context.go:115-120`) | `thin-extension` | Preserves user choice while checking served status on routed profiles. |
 | `--effort <level>` | Session effort (`low`, `medium`, `high`, `xhigh`, `max`) | Passed through; injects saved default only on new sessions when user omitted `--effort` and `claude --help` advertises it (`cli/run.go:701-714`) | `thin-extension` | Honors user flag first. |
 | `--fallback-model <model>` | Comma-separated fallback models when main model is busy/unavailable | Passed through raw without `model_map` / tier resolution or served-model checks | `gap` | On routed profiles, unmapped aliases or unserved fallback IDs are not checked or resolved. |
-| `--autocompact <auto\|tokens>` | Native CLI flag setting auto-compact window (`auto` or `>= 100k`) | **Not inspected by `launchflags.go`**: `cli/context.go:175-319` still computes and projects `CLAUDE_CODE_AUTO_COMPACT_WINDOW`, `autoCompactWindow`, `modelSettings.<m>.autoCompactWindow`, and `CLAUDE_AUTOCOMPACT_PCT_OVERRIDE=75` | `gap` | **High-leverage gap**: explicit `--autocompact` on argv should override or suppress conflicting env/settings projection; also audit whether `ctxwindow` + `cli/context.go` projection can be simplified now that native `--autocompact` and `modelSettings.<m>.autoCompactWindow` exist. |
+| `--autocompact <auto\|tokens>` | Native CLI flag setting auto-compact window (`auto` or `>= 100k`) | Parsed by `launchflags.go` (`UserAutoCompact=true`); passes through untouched and suppresses conflicting `CLAUDE_CODE_AUTO_COMPACT_WINDOW` / `CLAUDE_AUTOCOMPACT_PCT_OVERRIDE` injection (`cli/context.go`) | `thin-extension` | Honors explicit native `--autocompact` flag first. |
 | Context window discovery & `modelSettings.<m>.autoCompactWindow` | Native `modelSettings.<model>.autoCompactWindow` + `CLAUDE_CODE_MAX_CONTEXT_TOKENS` | `ctxwindow/` + `cli/context.go` (~360 LOC) + `settingscompose` compute ceiling, per-model ACW, and compaction hazard advisories | `over-engineered` | Necessary for non-Claude gateways, but carries legacy fallback paths (`CLAUDE_CODE_AUTO_COMPACT_WINDOW` env vs `modelSettings` vs `autoCompactWindow` top-level) that can be trimmed as upstream stabilizes. |
 | `--exclude-dynamic-system-prompt-sections`, `--system-prompt-snapshot <on\|off>` | Native prompt-cache optimization flags | Passed through untouched via dynamic arity table | `native-passthrough` | — |
 
@@ -85,8 +85,8 @@ Architectural north star: `ccmorph` is a **thin, low-friction layer over native 
 | Feature | Native Claude Code (`2.1.349`) | `ccmorph` Behavior (`file:line`) | Class | Notes / Next Action |
 |---|---|---|---|---|
 | `--permission-mode <mode>`, `--dangerously-skip-permissions`, `--allow-dangerously-skip-permissions` | Native permission mode flags | Passed through; recorded in `Relay` for hops and restored on `--resume` from transcript when caller omitted them (`cli/launchflags.go:118-130`, `cli/run_args.go:139-163`) | `thin-extension` | Restores mid-session mode across hops/resumes. |
-| `--restricted` | Removes code-running tools, ignores user/project/local settings, **refuses `bypassPermissions`** | Not inspected by `launchflags.go`; on `--resume --restricted`, `inheritResumePermission` (`cli/run_args.go:139-163`) can inject `--dangerously-skip-permissions` or `--permission-mode bypassPermissions` | `gap` | **Quick high-leverage fix**: treat `--restricted` as `UserPermission=true` (never inject bypass/permission-mode on resume). |
-| `--bare` & `--safe-mode` | Minimal/safe startup disabling hooks, plugins, customizations | Not inspected by `launchflags.go`: launcher still injects `CLAUDE_CODE_PLUGIN_DIRS`, `SessionStart` advise hook, and starts `agentproxy` (`HTTPS_PROXY` + `CLAUDE_ENV_FILE`) (`cli/run.go:420-429,673-678`) | `gap` | **High-leverage gap**: when `--bare` or `--safe-mode` is passed, skip `CLAUDE_CODE_PLUGIN_DIRS` injection and `agentproxy` auto-start (unless a budget cap requires it). |
+| `--restricted` | Removes code-running tools, ignores user/project/local settings, **refuses `bypassPermissions`** | Parsed by `launchflags.go` (`UserPermission=true`, relayed across hops); `inheritResumePermission` never injects bypass or permission-mode flags when `--restricted` is present | `thin-extension` | Preserves native restriction cleanly across `--resume` and hops. |
+| `--bare` & `--safe-mode` | Minimal/safe startup disabling hooks, plugins, customizations | Parsed by `launchflags.go` (`Minimal=true`); strips `ccmorph`'s own plugins and router hooks from `CLAUDE_CODE_PLUGIN_DIRS` and skips optional `agentproxy` auto-start (preserving hard budget caps) (`cli/run.go`) | `thin-extension` | Honors native minimal/safe startup without injecting wrappers. |
 | `--permission-prompts <host\|none>` | Controls headless permission prompt handling with `--print` | Passed through untouched | `native-passthrough` | — |
 | `--allowedTools`, `--disallowedTools`, `--tools`, `--add-dir` | Native tool and directory scoping | Passed through untouched | `native-passthrough` | — |
 | `--worktree [name]` (`-w`), `--tmux` | Native git worktree + tmux session creation | Passed through untouched | `native-passthrough` | — |
@@ -110,27 +110,21 @@ Architectural north star: `ccmorph` is a **thin, low-friction layer over native 
 
 | Layer | Current `.go-arch-lint.yml` | Issue / Target | Class |
 |---|---|---|---|
-| `engine` tier (`shim`, `quota`, `agentproxy`, `router`) | Single component where all 4 packages may mutually depend on `engine` | Actual imports are already strictly acyclic (`shim` -> `quota` -> `agentproxy` -> `router`). Splitting into `shim`, `quota`, `agentproxy`, `router` (or core vs extensions) enforces thin-core isolation mechanically via `make boundaries`. | `gap` |
-| `gateway` tier (`quirks`, `translator`, `adapter`) | Strictly above `engine`; nothing below imports gateway | Already well-isolated ("core stays generic"). | `thin-extension` |
+| core engine (`shim`, `quota`) & extensions (`agentproxy`, `router`) | Split into unidirectional components (`shim` -> `quota` -> `agentproxy` -> `router`); gateway (`quirks`, `translator`, `adapter`) imports `shim` only | Enforced mechanically by `make boundaries` (#1800). | `thin-extension` |
+| `gateway` tier (`quirks`, `translator`, `adapter`) | Strictly above `shim`; nothing below imports gateway and gateway cannot import extensions | Already well-isolated ("core stays generic"). | `thin-extension` |
 
 ---
 
 ## Ranked Backlog for Subsequent Cycles
 
-1. **Router completion rate & health gating (Track 1 — highest live impact)**:
-   - Classify pre-launch `ccmorph:` stderr errors (zero turns, unparsed stream) as `PhaseNotStarted` with failover enabled instead of `PhaseUnknown` + `Failover: false` (`router/failure.go:95-103`).
-   - Stop hiding confirmed auth errors on stale quota readings (`router/eligibility.go:14-28`) so signed-out accounts aren't picked repeatedly.
-   - Break down `unrouted: pinned` in `router/hook.go:245` into `pinned:input`, `pinned:fork`, and `pinned:agent` so friction is measurable and fixable.
-2. **Enforce extension isolation in `.go-arch-lint.yml` (Track 3 — thin-core guardrail)**:
-   - Split `engine` into `shim`, `quota`, `agentproxy`, and `router` so core packages can never import extensions (`make boundaries`).
-3. **Fix native isolation flags (`--bare`, `--safe-mode`, `--restricted`) & `--autocompact` (Track 2 — quick, high-leverage gaps)**:
-   - `--restricted`: never inject `--dangerously-skip-permissions` / `--permission-mode` on `--resume`.
-   - `--bare` / `--safe-mode`: suppress `CLAUDE_CODE_PLUGIN_DIRS` injection and optional `agentproxy` startup.
-   - `--autocompact`: honor explicit native `--autocompact` flag over projected `CLAUDE_CODE_AUTO_COMPACT_WINDOW` / `autoCompactWindow`.
-4. **Native Advisor pass-through / capability-aware opt-in (Track 2 — high-leverage gap)**:
+1. **Native Advisor pass-through / capability-aware opt-in (Track 2 — high-leverage gap)**:
    - Replace blanket `CLAUDE_CODE_DISABLE_ADVISOR_TOOL=1` on capable/first-party-passthrough routes (or allow clean router/bridge opt-in) while keeping `shim/servertools.go` as the safety net for non-first-party endpoints.
-5. **Background session (`--bg` / `--background`) helper lifecycle (Track 2 — gap)**:
+2. **Background session (`--bg` / `--background`) helper lifecycle (Track 2 — gap)**:
    - Prevent `stopHelpers()` from killing `agentproxy` / shared adapters underneath a detached `--bg` Claude process, or explicitly detach/refcount helpers against the background session.
-6. **Trim `over-engineered` layers (Track 2 & 3 — net-negative LOC)**:
+3. **Native `--fallback-model` parity on routed profiles (Track 2 — gap)**:
+   - Resolve/validate `--fallback-model` aliases against `model_map` and served listings on routed profiles.
+4. **Trim `over-engineered` layers (Track 2 & 3 — net-negative LOC)**:
    - Simplify legacy `ctxwindow` / `cli/context.go` ACW fallback branches where native `modelSettings.<m>.autoCompactWindow` and `--autocompact` suffice.
    - Reduce `addons/remote-control/` Python wrapper surface where native `--remote-control` + Go `edge-proxy` cover it.
+5. **Router completion rate continuous monitoring (Track 1)**:
+   - Completed in #1802: pre-launch `ccmorph:` failover (`PhaseNotStarted` + `ScopeProvider`), signed-out `CauseAuth` classification, `model: "inherit"` routing, and `pin_source` observability. Next: inspect live `outcomes.jsonl` `pin_source` distribution and post-fix ledger completion rate.
