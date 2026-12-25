@@ -379,12 +379,56 @@ func (b *priceBook) EstimateTokens(model string, in, cacheRead, cacheWrite, out 
 // hook can price a turn. The launcher calls it in the background at launch.
 func RefreshOwnedPrices(only string) { newOwnedPriceBook(only).load() }
 
+type priceMemoEntry struct {
+	stamp paths.FileStamp
+	doc   priceCache
+}
+
+var (
+	priceMemoMu        sync.RWMutex
+	priceMemo          = map[string]priceMemoEntry{}
+	priceCacheReadFile = os.ReadFile
+)
+
 // readCacheDoc is the cache read load and readCache share: this book's slice
-// on disk, or false when it is missing, corrupt or another book's.
+// on disk, or false when it is missing, corrupt or another book's. Unchanged
+// files are served from a bounded stat-identity memo so repeated lookups in
+// Stop hooks and long-lived proxies avoid re-decoding multi-MB price tables.
 func (b *priceBook) readCacheDoc() (priceCache, bool) {
+	info, err := os.Stat(b.path)
+	if err != nil {
+		return priceCache{}, false
+	}
+	stamp, haveStamp := paths.UsageFileStamp(info)
+	if haveStamp {
+		priceMemoMu.RLock()
+		entry, hit := priceMemo[b.path]
+		priceMemoMu.RUnlock()
+		if hit && entry.stamp == stamp {
+			if entry.doc.Host != b.host {
+				return priceCache{}, false
+			}
+			return entry.doc, true
+		}
+	}
 	var c priceCache
-	data, err := os.ReadFile(b.path)
-	if err != nil || jsonv2.Unmarshal(data, &c) != nil || c.Host != b.host {
+	data, err := priceCacheReadFile(b.path)
+	if err != nil || jsonv2.Unmarshal(data, &c) != nil {
+		return priceCache{}, false
+	}
+	if haveStamp {
+		if afterInfo, err := os.Stat(b.path); err == nil {
+			if after, ok := paths.UsageFileStamp(afterInfo); ok && after == stamp {
+				priceMemoMu.Lock()
+				if len(priceMemo) >= 32 {
+					clear(priceMemo)
+				}
+				priceMemo[b.path] = priceMemoEntry{stamp: stamp, doc: c}
+				priceMemoMu.Unlock()
+			}
+		}
+	}
+	if c.Host != b.host {
 		return priceCache{}, false
 	}
 	return c, true
