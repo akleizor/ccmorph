@@ -79,6 +79,24 @@ func (l *launcher) caseTwin(name string) string {
 // each reader's own judgment: readActive refuses the invalid spellings and
 // re-tightens the file to 0600; doctor reads an empty default as no profile
 // selected and never writes.
+func (l *launcher) resolveActiveName(name string) (string, bool) {
+	// An older ccmorph wrote the spelling the person typed; read it as the
+	// profile that is really there. The file is only rewritten by use or mv.
+	// Only a spelling that is itself a name is rescued: case folding maps
+	// invalid ones (the Kelvin sign, U+212A, folds to k) onto valid names, and
+	// each reader refuses an invalid spelling as written.
+	if !profile.ValidName(name) {
+		return name, false
+	}
+	if l.exists(name) {
+		return name, true
+	}
+	if twin := l.caseTwin(name); twin != "" {
+		return twin, true
+	}
+	return name, false
+}
+
 func (l *launcher) readActiveFile() (string, bool) {
 	f := filepath.Join(l.dir, "active")
 	if !paths.IsRegular(f) {
@@ -88,49 +106,41 @@ func (l *launcher) readActiveFile() (string, bool) {
 	if err != nil {
 		return "", false
 	}
-	name := strings.TrimRight(string(b), "\n")
-	// An older ccmorph wrote the spelling the person typed; read it as the
-	// profile that is really there. The file is only rewritten by use or mv.
-	// Only a spelling that is itself a name is rescued: case folding maps
-	// invalid ones (the Kelvin sign, U+212A, folds to k) onto valid names, and
-	// each reader refuses an invalid spelling as written.
-	if profile.ValidName(name) && !l.exists(name) {
-		if twin := l.caseTwin(name); twin != "" {
-			name = twin
-		}
-	}
+	name, _ := l.resolveActiveName(strings.TrimRight(string(b), "\n"))
 	return name, true
 }
 
 // readActiveSpelling is the one validation of the active file's spelling: the
-// name a regular, un-symlinked active file spells, or ("", nil) only when no
+// name a regular, un-symlinked active file spells, whether a live profile
+// already answered to it during that read, or ("", false, nil) only when no
 // active file exists. A file that exists but cannot be read or tightened is
 // invalid, never absent, so no caller launches bare on evidence it could not
 // gather. The name is the spelling alone: resolveDefault is the reader that
-// asks whether a profile answers to it.
-func (l *launcher) readActiveSpelling() (string, error) {
+// requires a live profile to answer to it.
+func (l *launcher) readActiveSpelling() (string, bool, error) {
 	f := filepath.Join(l.dir, "active")
 	fi, err := os.Lstat(f)
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
-			return "", nil
+			return "", false, nil
 		}
-		return "", errors.New("invalid active-profile file")
+		return "", false, errors.New("invalid active-profile file")
 	}
 	if !fi.Mode().IsRegular() {
-		return "", errors.New("invalid active-profile file")
+		return "", false, errors.New("invalid active-profile file")
 	}
 	if os.Chmod(f, 0o600) != nil {
-		return "", errors.New("invalid active-profile file")
+		return "", false, errors.New("invalid active-profile file")
 	}
-	name, read := l.readActiveFile()
-	if !read {
-		return "", errors.New("invalid active-profile file")
+	b, err := os.ReadFile(f)
+	if err != nil {
+		return "", false, errors.New("invalid active-profile file")
 	}
+	name, found := l.resolveActiveName(strings.TrimRight(string(b), "\n"))
 	if !profile.ValidName(name) {
-		return "", errors.New("invalid active profile '" + name + "'")
+		return "", false, errors.New("invalid active profile '" + name + "'")
 	}
-	return name, nil
+	return name, found, nil
 }
 
 // readActive is _ccm_read_active: the default profile, "" when none is set.
@@ -138,7 +148,7 @@ func (l *launcher) readActiveSpelling() (string, error) {
 // conf is still the stored default, as rm and mv need while they clear or move
 // it — and takes no existence requirement, as its diagnostic callers need.
 func (l *launcher) readActive() (string, bool) {
-	name, err := l.readActiveSpelling()
+	name, _, err := l.readActiveSpelling()
 	if err != nil {
 		l.err(err.Error())
 		return "", false
@@ -152,11 +162,11 @@ func (l *launcher) readActive() (string, bool) {
 // a name no profile in this state root answers to. Callers pass the returned
 // name on, so a launch that crosses an exec never reads the pointer again.
 func (l *launcher) resolveDefault() (string, error) {
-	name, err := l.readActiveSpelling()
+	name, found, err := l.readActiveSpelling()
 	if err != nil || name == "" {
 		return "", err
 	}
-	if !l.exists(name) {
+	if !found {
 		return "", errors.New(l.noProfileMsg(name))
 	}
 	return name, nil
