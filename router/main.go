@@ -383,7 +383,7 @@ func formatOptionLine(o Option) string {
 // It asks no decider and writes nothing: labeler is read-only here.
 func statusDecision(w io.Writer, c Config, ps []Profile, now float64, refresh bool) {
 	task := Task{Domain: "writing"}
-	stats := loadBanditStats(readBanditRows(ledgerPath()))
+	stats := banditStatsFor(ledgerPath())
 	// Prefer the usual writing preview, then any task with a floor.
 	index := loadBenchmarks(c, refresh)
 	pin := index.taskPin(c, task, Request{})

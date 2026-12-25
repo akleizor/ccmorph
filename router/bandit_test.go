@@ -5,6 +5,8 @@ import (
 	"math"
 	"os"
 	"path/filepath"
+	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -294,5 +296,58 @@ func TestLedgerMaintenanceStripsBriefPrunesOldAndCleansOrphans(t *testing.T) {
 	}
 	if unavailableUntil("active-prof") <= now {
 		t.Fatal("active backoff file was wrongly removed")
+	}
+}
+
+func TestBanditStatsForMemoizesSkipsUnsettledAndBoundsTail(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "ledger.jsonl")
+	oldRow := `{"id":"old","ts":0,"finished":600,"model":"m","domain":"code","tier":"mid","outcome":"completed","brief":"` + strings.Repeat("x", 400) + `"}`
+	openRow := `{"id":"open","ts":100,"model":"m","domain":"code","tier":"mid","outcome":null}`
+	newRow := `{"id":"new","ts":100,"finished":160,"model":"m","domain":"code","tier":"mid","outcome":"completed","in_tok":10000,"out_tok":2000}`
+	if err := os.WriteFile(path, []byte(oldRow+"\n"+openRow+"\n"+newRow+"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	var reads atomic.Int32
+	origReader := banditStatsReader
+	banditStatsReader = func(p string) []banditRow {
+		reads.Add(1)
+		return origReader(p)
+	}
+	t.Cleanup(func() { banditStatsReader = origReader })
+
+	s1 := banditStatsFor(path)
+	s2 := banditStatsFor(path)
+	if reads.Load() != 1 {
+		t.Fatalf("unchanged ledger read %d times, want 1", reads.Load())
+	}
+	if s1.allDur.n != 2 || s2.allDur.n != 2 {
+		t.Fatalf("expected 2 timed rows (unsettled skipped), got s1=%v s2=%v", s1.allDur, s2.allDur)
+	}
+
+	// Appending a settled row invalidates the memo immediately.
+	f, err := os.OpenFile(path, os.O_APPEND|os.O_WRONLY, 0o600)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, _ = f.WriteString(`{"id":"new2","ts":200,"finished":260,"model":"m","domain":"code","tier":"mid","outcome":"completed"}` + "\n")
+	f.Close()
+
+	s3 := banditStatsFor(path)
+	if reads.Load() != 2 || s3.allDur.n != 3 {
+		t.Fatalf("after append: reads=%d n=%v, want reads=2 n=3", reads.Load(), s3.allDur.n)
+	}
+
+	// A small tail cap skips the oversized old row and snaps cleanly to the next newline.
+	origCap := maxBanditLedgerBytes
+	maxBanditLedgerBytes = int64(len(openRow) + len(newRow) + 160)
+	t.Cleanup(func() { maxBanditLedgerBytes = origCap })
+
+	sTail := banditStatsFor(path)
+	if sTail.allDur.n != 2 {
+		t.Fatalf("tailed read counted %v timed rows, want 2 recent rows", sTail.allDur.n)
+	}
+	if math.Abs(sTail.allDur.sum-2.0) > 1e-9 {
+		t.Fatalf("tailed sum = %v min, want 2.0 (old 10m row should be outside tail)", sTail.allDur.sum)
 	}
 }
