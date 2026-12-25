@@ -9084,3 +9084,317 @@ def test_waiting_for_edge_fast_poll_reverts_to_tick_after_boot_window(tmp_path, 
              edge_ready=lambda route: False, clock=now)
     assert sleeps[0] == 0.1
     assert sleeps[1] == m.TICK
+
+
+def _signed_out_despite_valid_store(now):
+    return {"accessToken": "stored-access-token", "refreshToken": "stored-refresh-token",
+            "expiresAt": (now + 3600) * 1000}
+
+
+def test_signed_out_host_with_valid_looking_store_holds_instead_of_restarting_every_60s(
+        tmp_path, monkeypatch, capsys):
+    """GH-1907: the incident's stored login still has both tokens and a future
+    expiry, so login_valid says True, but every host exits rc=1 printing the
+    terminal auth failure. The supervisor used to relaunch it at the 60s backoff
+    forever; it now states the failure once and holds the host until the stored
+    login changes."""
+    m = load()
+    now = [1_700_000_000.0]
+    login = _signed_out_despite_valid_store(now[0])
+    monkeypatch.setattr(m, "account_login", lambda: dict(login))
+    monkeypatch.setattr(m, "account_name", lambda: "llmgate")
+    m.LOGS.mkdir(parents=True, exist_ok=True)
+    h = m.Host(str(tmp_path / "repo"), "llmgate")
+    starts = []
+
+    def start():
+        starts.append(now[0])
+        h.logfile.write_text(
+            "Error: You must be logged in to use Remote Control\n"
+            "Remote Control auth state: hasOAuthAccessToken=false, "
+            "hasClaudeAIInferenceScope=false\n")
+        h.proc, h.started = FakeProc(1), now[0]
+
+    monkeypatch.setattr(h, "start", start)
+    end = now[0] + 3600
+    while now[0] < end:
+        launched = h.tend(now[0])
+        now[0] += 1 if launched else 10
+    out = capsys.readouterr().out
+    assert starts == [1_700_000_000.0]
+    assert "; retry in " not in out
+    assert out.count("account llmgate is signed out; fix: ccmorph login llmgate") == 1
+    assert out.count("You must be logged in to use Remote Control") == 1
+
+
+def test_held_signed_out_host_relaunches_once_the_stored_login_changes(
+        tmp_path, monkeypatch, capsys):
+    """The hold is for the signed-out login, not forever: when ccmorph login
+    writes a different stored login the held host starts again."""
+    m = load()
+    now = [1_700_000_000.0]
+    login = _signed_out_despite_valid_store(now[0])
+    monkeypatch.setattr(m, "account_login", lambda: dict(login))
+    monkeypatch.setattr(m, "account_name", lambda: "llmgate")
+    m.LOGS.mkdir(parents=True, exist_ok=True)
+    h = m.Host(str(tmp_path / "repo"), "llmgate")
+    starts = []
+
+    def start():
+        starts.append(now[0])
+        h.logfile.write_text("Error: You must be logged in to use Remote Control\n")
+        h.proc, h.started = FakeProc(1), now[0]
+
+    monkeypatch.setattr(h, "start", start)
+    checks = []
+    real_fp = m.login_fingerprint
+    monkeypatch.setattr(m, "login_fingerprint", lambda: checks.append(1) or real_fp())
+    assert h.tend(now[0])                       # first start
+    now[0] += 1
+    h.tend(now[0])                              # it exits with the terminal auth failure
+    held_from = now[0]
+    for step in range(1, 31):                    # held: keychain re-read at LOGIN_RECHECK
+        now[0] = held_from + step
+        assert not h.tend(now[0])
+    assert len(checks) <= 1 + 30 // m.LOGIN_RECHECK
+    now[0] += 60
+    assert not h.tend(now[0])                   # held while the stored login is unchanged
+    login.update(accessToken="new-access-token", refreshToken="new-refresh-token",
+                 expiresAt=(now[0] + 3600) * 1000)
+    now[0] += 60
+    assert h.tend(now[0])                       # a changed stored login releases the hold
+    assert starts == [1_700_000_000.0, now[0]]
+
+
+def test_terminal_auth_failure_does_not_hold_an_ordinary_fast_exit(
+        tmp_path, monkeypatch, capsys):
+    """Only the host's terminal auth line holds the start gate; an ordinary fast
+    exit still retries at the ordinary backoff."""
+    m = load()
+    now = [1_700_000_000.0]
+    monkeypatch.setattr(m, "account_login", lambda: _signed_out_despite_valid_store(now[0]))
+    monkeypatch.setattr(m, "account_name", lambda: "llmgate")
+    m.LOGS.mkdir(parents=True, exist_ok=True)
+    h = m.Host(str(tmp_path / "repo"), "llmgate")
+    starts = []
+
+    def start():
+        starts.append(now[0])
+        h.proc, h.started = FakeProc(1), now[0]
+
+    monkeypatch.setattr(h, "start", start)
+    assert h.tend(now[0])
+    now[0] += 5
+    h.tend(now[0])
+    assert h.proc is None and h.backoff == 2 * m.BACKOFF_MIN
+    now[0] += h.backoff
+    assert h.tend(now[0])
+    assert len(starts) == 2
+
+
+def test_archived_401_check_and_purge_skip_rounds_and_log_at_most_once(
+        tmp_path, monkeypatch, capsys):
+    """GH-1907: with a refreshToken present the active-only signed-out special
+    case never fired, so an account signed out server-side made the archived
+    check and purge log the same HTTP 401 every 10 min. A 401 now skips the
+    round and is stated at most once for the same token."""
+    m = load()
+    now = 1_700_000_000.0
+    login = _signed_out_despite_valid_store(now)
+    monkeypatch.setattr(m, "account_login", lambda: dict(login))
+    monkeypatch.setattr(m, "account_name", lambda: "llmgate")
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    monkeypatch.setattr(m, "host_envs", lambda folders: {"env-1": str(repo)})
+    calls = []
+
+    def unauthorized(method, path, token):
+        calls.append(method)
+        raise urllib.error.HTTPError(path, 401, "Unauthorized", None, None)
+
+    monkeypatch.setattr(m, "api", unauthorized)
+    for _ in range(3):
+        assert m.host_sessions([str(repo)], "archived") == ("", [])
+    for _ in range(3):
+        m.purge_archived([str(repo)], now, 30 * 86400)
+    out = capsys.readouterr().out
+    assert all(method == "GET" for method in calls)     # no DELETE on a 401
+    assert out.count("archived session check failed: HTTP Error 401: Unauthorized") <= 1
+    assert out.count("archived session purge failed: HTTP Error 401: Unauthorized") <= 1
+
+
+def test_archived_401_logs_again_after_a_successful_round_or_new_token(
+        tmp_path, monkeypatch, capsys):
+    """The 401 suppression is for one token's episode: a successful list or a
+    changed account token starts a new episode that names its own 401 once."""
+    m = load()
+    now = 1_700_000_000.0
+    login = _signed_out_despite_valid_store(now)
+    monkeypatch.setattr(m, "account_login", lambda: dict(login))
+    monkeypatch.setattr(m, "account_name", lambda: "llmgate")
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    monkeypatch.setattr(m, "host_envs", lambda folders: {"env-1": str(repo)})
+    answer = {"code": 401}
+
+    def api(method, path, token):
+        if answer["code"] == 401:
+            raise urllib.error.HTTPError(path, 401, "Unauthorized", None, None)
+        return {"data": []}
+
+    monkeypatch.setattr(m, "api", api)
+    for _ in range(2):
+        assert m.host_sessions([str(repo)], "archived") == ("", [])
+    assert capsys.readouterr().out.count(
+        "archived session check failed: HTTP Error 401: Unauthorized") == 1
+    answer["code"] = 200
+    assert m.host_sessions([str(repo)], "archived") == ("stored-access-token", [])
+    assert "archived session check failed" not in capsys.readouterr().out
+    answer["code"] = 401
+    assert m.host_sessions([str(repo)], "archived") == ("", [])
+    assert capsys.readouterr().out.count(
+        "archived session check failed: HTTP Error 401: Unauthorized") == 1
+    login["accessToken"] = "rotated-access-token"
+    assert m.host_sessions([str(repo)], "archived") == ("", [])
+    assert capsys.readouterr().out.count(
+        "archived session check failed: HTTP Error 401: Unauthorized") == 1
+    for _ in range(2):
+        m.purge_archived([str(repo)], now, 30 * 86400)
+    assert capsys.readouterr().out.count(
+        "archived session purge failed: HTTP Error 401: Unauthorized") == 1
+    answer["code"] = 200
+    m.purge_archived([str(repo)], now, 30 * 86400)
+    assert "archived session purge failed" not in capsys.readouterr().out
+    answer["code"] = 401
+    m.purge_archived([str(repo)], now, 30 * 86400)
+    assert capsys.readouterr().out.count(
+        "archived session purge failed: HTTP Error 401: Unauthorized") == 1
+
+
+def test_non_401_archived_failures_still_log_each_round_and_active_401_still_names_login(
+        tmp_path, monkeypatch, capsys):
+    """A non-401 failure is still an ordinary failure named each round, and the
+    existing active signed-out 401 report still names the login fix once."""
+    m = load()
+    now = 1_700_000_000.0
+    login = _signed_out_despite_valid_store(now)
+    monkeypatch.setattr(m, "account_login", lambda: dict(login))
+    monkeypatch.setattr(m, "account_name", lambda: "llmgate")
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    monkeypatch.setattr(m, "host_envs", lambda folders: {"env-1": str(repo)})
+
+    def unavailable(method, path, token):
+        raise urllib.error.HTTPError(path, 503, "Service Unavailable", None, None)
+
+    monkeypatch.setattr(m, "api", unavailable)
+    for _ in range(2):
+        assert m.host_sessions([str(repo)], "archived") == ("", [])
+    for _ in range(2):
+        m.purge_archived([str(repo)], now, 30 * 86400)
+    out = capsys.readouterr().out
+    assert out.count("archived session check failed: HTTP Error 503: Service Unavailable") == 2
+    assert out.count("archived session purge failed: HTTP Error 503: Service Unavailable") == 2
+
+    m2 = load()
+    monkeypatch.setattr(m2, "account_login", lambda: {"expiresAt": 0, "accessToken": "expired"})
+    monkeypatch.setattr(m2, "account_name", lambda: "acct")
+    monkeypatch.setattr(m2, "host_envs", lambda folders: {"env": "repo"})
+
+    def unauthorized(method, path, token):
+        raise urllib.error.HTTPError(path, 401, "Unauthorized", None, None)
+
+    monkeypatch.setattr(m2, "api", unauthorized)
+    for _ in range(2):
+        assert m2.host_sessions(["repo"], "active") == ("", [])
+    out = capsys.readouterr().out
+    assert out.count(
+        "active session check failed: HTTP Error 401: Unauthorized; fix: ccmorph login acct") == 1
+    assert m2.signed_out_session_reported is True
+
+
+def _bring_up_switcher(m, monkeypatch):
+    monkeypatch.setattr(m, "account_name", lambda: "llmgate")
+    monkeypatch.setattr(m, "switch_edge", lambda edges: (1, {"pid": 4242, "started": "s"}))
+    stub = SimpleNamespace(read_inference=lambda p: None,
+                           inference_word=lambda ask, account: ask,
+                           land_word=lambda *a: True,
+                           take_ticket=lambda *a: 0,
+                           chain_targets=lambda w: [w])
+    monkeypatch.setattr(m, "rc_module", lambda: stub)
+    dispatched = []
+
+    def start_switch(target, rehand=False):
+        dispatched.append((target, rehand))
+        return FakeProc(1)
+
+    monkeypatch.setattr(m, "start_switch", start_switch)
+    sw = m.Switcher()
+    sw.ask = "agy"
+    return sw, dispatched
+
+
+def test_bring_up_refusal_parks_a_missing_auth_directory_and_says_it_once(
+        tmp_path, monkeypatch, capsys):
+    """GH-1907: inference=agy's bridge has no auth directory, so its --switch
+    exits rc=1 on a stopped precondition. The bring-up path used to re-dispatch
+    it at the 60s backoff forever; it now asks the same provider_start_refusal
+    the re-hand path uses, parks the word and says why once."""
+    m = load()
+    sw, dispatched = _bring_up_switcher(m, monkeypatch)
+    why = "no auth directory for 'agy' — run: ccmorph login agy"
+    monkeypatch.setattr(m, "provider_start_refusal", lambda word: why)
+    for i in range(360):
+        sw.tend(1_700_000_000.0 + i * 10)
+    out = capsys.readouterr().out
+    assert dispatched == []
+    assert "agy bring-up failed" not in out
+    assert sw.refused == {"agy": why}
+    lines = [line for line in out.splitlines() if "agy" in line and "cannot start" in line]
+    assert len(lines) == 1 and why in lines[0]
+
+
+def test_bring_up_refusal_retries_after_the_refusal_clears(tmp_path, monkeypatch, capsys):
+    """GH-1813's contract for the bring-up path too: while the refusal stands
+    nothing is dispatched, and the tick after it clears (ccmorph login agy)
+    brings the word up."""
+    m = load()
+    sw, dispatched = _bring_up_switcher(m, monkeypatch)
+    why = "no auth directory for 'agy' — run: ccmorph login agy"
+    refusal = {"why": why}
+    monkeypatch.setattr(m, "provider_start_refusal", lambda word: refusal["why"])
+    sw.tend(0)
+    sw.tend(1)
+    assert dispatched == [] and sw.refused == {"agy": why}
+    refusal["why"] = ""
+    sw.tend(2)
+    assert dispatched == [("agy", False)] and sw.refused == {}
+
+
+def test_bring_up_refusal_unavailable_core_does_not_park_an_unknown_word(
+        tmp_path, monkeypatch, capsys):
+    """A core that cannot answer is not a refusal: the ordinary bring-up runs."""
+    m = load()
+    sw, dispatched = _bring_up_switcher(m, monkeypatch)
+    monkeypatch.setattr(m, "provider_start_refusal", lambda word: None)
+    sw.tend(0)
+    assert dispatched == [("agy", False)] and sw.refused == {}
+
+
+def test_bring_up_refusal_unavailable_core_does_not_clear_a_known_park(
+        tmp_path, monkeypatch, capsys):
+    """Once parked, a failed refusal query neither clears the park nor
+    re-dispatches the word; only an answer that it may start does."""
+    m = load()
+    sw, dispatched = _bring_up_switcher(m, monkeypatch)
+    why = "no auth directory for 'agy' — run: ccmorph login agy"
+    refusal = {"why": why}
+    monkeypatch.setattr(m, "provider_start_refusal", lambda word: refusal["why"])
+    sw.tend(0)
+    assert dispatched == [] and sw.refused == {"agy": why}
+    refusal["why"] = None
+    sw.tend(1)
+    assert dispatched == [] and sw.refused == {"agy": why}
+    refusal["why"] = ""
+    sw.tend(2)
+    assert dispatched == [("agy", False)] and sw.refused == {}

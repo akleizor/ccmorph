@@ -388,6 +388,12 @@ LOGIN_LOST = re.compile(
     r"No access token for session fetch|Could not resolve authentication method"
     r"|\[Bootstrap\] Skipped: no usable OAuth|No OAuth token available for refresh"
     r"|Remote Control is only available with claude\.ai subscriptions")
+# The host's own terminal auth failure when the account is signed out server-side
+# while the stored login still looks valid: the host must be held until the
+# stored login changes rather than retrying the same failure on every tick.
+TERMINAL_AUTH = re.compile(
+    r"You must be logged in to use Remote Control"
+    r"|Remote Control auth state: hasOAuthAccessToken=false")
 RECOVER_EVERY = 20     # seconds between unarchive checks: one list call
 REWAKE_AFTER = 600     # seconds before the same processless session is handed back again
 REWAKE_TRIES = 3       # answered hand-backs that left it processless before it is parked (#974)
@@ -826,6 +832,8 @@ class Host:
         self.login_lost: str | None = None     # the failure this run printed, held until acted on
         self.login_restarted = float("-inf")    # when this host was last restarted for its login
         self.start_failure: tuple[str, str] | None = None   # the last start refusal logged
+        self.auth_held = False                 # parked on the host's terminal auth failure
+        self.auth_hold_fp: str | None = None   # stored login when the hold was taken
         name = safe_part(folder.replace(str(Path.home()), "~"))
         self.logfile = LOGS / f"{name}.log"
         self.debugfile = LOGS / f"{name}.debug.log"
@@ -900,6 +908,32 @@ class Host:
             if m:
                 self.login_lost = f"{m.group(0)} in {f.name}"
                 return self.login_lost
+        return None
+
+    def terminal_auth(self) -> str | None:
+        """The host's terminal signed-out line in what this run printed, or None.
+
+        Only bytes past the mark its start left count, like lost_login(): an old
+        run's line must not hold a fresh start. A host whose account is signed out
+        server-side exits rc=1 printing this every time, although the stored login
+        still has both tokens and a future expiry."""
+        for f in (self.logfile, *self.debug_logs()):
+            try:
+                size = f.stat().st_size
+            except OSError:
+                continue
+            mark = self.log_marks.get(f, 0)
+            if mark > size:            # bound_logs() truncated it: the whole file is this run's
+                mark = 0
+            try:
+                with open(f, "rb") as fh:
+                    fh.seek(mark)
+                    data = fh.read()
+            except OSError:
+                continue
+            m = TERMINAL_AUTH.search(data.decode(errors="replace"))
+            if m:
+                return f"{m.group(0)} in {f.name}"
         return None
 
     def ensure_repo(self) -> None:
@@ -1096,6 +1130,14 @@ class Host:
     def tend(self, now: float, may_start: bool = True) -> bool:
         """Returns True if it launched a host."""
         if self.proc is None:
+            if self.auth_held:
+                if now < self.next_try:
+                    return False
+                if login_fingerprint() == self.auth_hold_fp:
+                    self.next_try = now + LOGIN_RECHECK
+                    return False
+                self.auth_held = False
+                self.auth_hold_fp = None
             if now >= self.next_try and may_start:
                 if not self.edge and not host_login_ready(now):
                     self.next_try = now + LOGIN_RECHECK
@@ -1121,10 +1163,22 @@ class Host:
         if rc is None:
             return False
         ran = now - self.started
-        self.backoff = BACKOFF_MIN if ran >= HEALTHY_AFTER else min(self.backoff * 2, BACKOFF_MAX)
-        self.next_try = now + self.backoff
         self.proc = None
         self.exited = rc
+        auth = self.terminal_auth() if rc else None
+        if auth:
+            self.auth_held = True
+            self.auth_hold_fp = login_fingerprint()
+            self.backoff = BACKOFF_MIN
+            self.next_try = now
+            log(f"{self.folder}: exited rc={rc} after {int(ran)}s: {auth}; "
+                f"not retrying until the stored login changes (log: {self.logfile})")
+            report_signed_out()
+            return False
+        self.auth_held = False
+        self.auth_hold_fp = None
+        self.backoff = BACKOFF_MIN if ran >= HEALTHY_AFTER else min(self.backoff * 2, BACKOFF_MAX)
+        self.next_try = now + self.backoff
         log(f"{self.folder}: exited rc={rc} after {int(ran)}s; retry in {self.backoff}s (log: {self.logfile})")
         return False
 
@@ -1447,6 +1501,20 @@ def login_valid(login: dict, now: float) -> bool:
     except (KeyError, TypeError, ValueError, OverflowError):
         return False
     return math.isfinite(expires) and expires > now
+
+
+def login_fingerprint() -> str:
+    """A non-secret digest of the stored login's tokens and expiry, used to know
+    whether ccmorph login changed the login a host was held on."""
+    try:
+        login = account_login()
+    except LOGIN_ERRORS:
+        return "unreadable"
+    if not isinstance(login, dict):
+        return "invalid"
+    fields = {k: login.get(k) for k in ("accessToken", "refreshToken", "expiresAt")}
+    raw = json.dumps(fields, sort_keys=True, default=str)
+    return hashlib.sha256(raw.encode()).hexdigest()
 
 
 signed_out_reported = False
@@ -1929,6 +1997,26 @@ def same_session(record_id: str | None, pin_id: str | None) -> bool:
     return bool(left) and left == right
 
 
+_session_401_tokens: dict[str, str] = {}
+
+
+def note_session_401(stream: str, token: str) -> bool:
+    """True the first time an HTTP 401 on `stream` is seen for this token.
+
+    A signed-out account whose stored login still has a refreshToken answers
+    every archived check and purge with 401; one line per token is enough to
+    name the cause without repeating it every 10 min."""
+    digest = hashlib.sha256((token or "").encode()).hexdigest()
+    if _session_401_tokens.get(stream) == digest:
+        return False
+    _session_401_tokens[stream] = digest
+    return True
+
+
+def clear_session_401(stream: str) -> None:
+    _session_401_tokens.pop(stream, None)
+
+
 def host_sessions(folders: list[str], status: str,
                   envs: "dict[str, str] | None" = None) -> tuple[str, list[tuple[str, dict]]]:
     """(token, [(repo folder, session)]) for the repo hosts' sessions with `status`.
@@ -1943,6 +2031,7 @@ def host_sessions(folders: list[str], status: str,
         envs = host_envs(folders)
     if not envs:
         return "", []
+    token = ""
     try:
         token = account_token()
         found = sessions(token, status)
@@ -1972,10 +2061,15 @@ def host_sessions(folders: list[str], status: str,
                         f"{'HTTP 401' if malformed else e}; {fix}")
                     signed_out_session_reported = True
                 return "", []
+        if code == 401:
+            if not malformed and note_session_401(f"check:{status}", token):
+                log(f"{status} session check failed: {e}")
+            return "", []
         if malformed:
             return "", []          # its one diagnostic is the answer's own line
         log(f"{status} session check failed: {e}")
         return "", []
+    clear_session_401(f"check:{status}")
     return token, [(envs[s["environment_id"]], s) for s in found
                    if s.get("environment_id") in envs]
 
@@ -3380,13 +3474,19 @@ def purge_archived(folders: list[str], now: float, purge: float,
     then ages out like any other.
     """
     envs = host_envs(folders)
+    token = ""
     try:
         token = account_token()
         found = sessions(token, "archived")
     except LOGIN_ERRORS as e:
-        if not isinstance(e, MalformedSessionList):
-            log(f"archived session purge failed: {e}")
+        if isinstance(e, MalformedSessionList):
+            return
+        if isinstance(e, urllib.error.HTTPError) and e.code == 401:
+            if not note_session_401("purge", token):
+                return
+        log(f"archived session purge failed: {e}")
         return
+    clear_session_401("purge")
     for s in found:
         sid = s.get("id", "")
         if s.get("environment_kind") != "bridge":
@@ -3838,6 +3938,24 @@ class Switcher:
             if n != 1:
                 self.say(f"inference: {word} waits for exactly one live shared edge ({n} live)")
                 return
+            why, unknown = "", False
+            for target in rc.chain_targets(word):
+                answer = provider_start_refusal(target)
+                if answer is None:
+                    unknown = True
+                elif answer:
+                    why = why or answer
+            if why:
+                self.refused[word] = why
+                self.say(f"inference: {word} cannot start: {why}; parked, not brought up")
+                self.backoff, self.next_try = BACKOFF_MIN, 0.0
+                self.failure = None
+                return
+            if unknown and word in self.refused:
+                self.say(f"inference: {word} cannot start: {self.refused[word]}; parked, not brought up")
+                self.failure = None
+                return
+            self.refused.pop(word, None)
             self.dispatch(word, applies=True, context=ask)    # --switch itself names any refusal (switch.log)
             self.failure = None
         except OSError as e:
