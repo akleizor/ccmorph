@@ -580,6 +580,42 @@ func knownRouterProfile(name string) bool {
 	return false
 }
 
+// enumeratedProviderModels returns the provider's cached live model list when
+// its non-errored quota reading enumerates Models on every non-display-only
+// window (e.g. agy). Returns nil for profiles with profile-wide windows or no
+// reading so explicit pins on those profiles stay unconstrained.
+func enumeratedProviderModels(conf string) []string {
+	e, ok := readQuota([]string{conf}, false, true)[conf]
+	if !ok || e.Error != "" {
+		return nil
+	}
+	seen := map[string]bool{}
+	windowsFound := 0
+	for _, w := range e.Windows {
+		if w.DisplayOnly || w.ID == "month" {
+			continue
+		}
+		windowsFound++
+		if len(w.Models) == 0 {
+			return nil
+		}
+		for _, m := range w.Models {
+			if m = modelid.TrimWindowMarker(m); m != "" {
+				seen[m] = true
+			}
+		}
+	}
+	if windowsFound == 0 || len(seen) == 0 {
+		return nil
+	}
+	out := make([]string, 0, len(seen))
+	for m := range seen {
+		out = append(out, m)
+	}
+	sort.Strings(out)
+	return out
+}
+
 // siblingPools returns the other pool profile IDs sharing the same base conf as
 // name (e.g. for "agy:gemini", returns ["agy:claude"]), drawing from pools.json
 // (or a cached multi-pool snapshot) and any sibling entries in router.json.

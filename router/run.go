@@ -150,8 +150,13 @@ func Decide(c Config, r Request) (Decision, error) {
 					return d, fmt.Errorf("model %q does not belong to pool %q", r.Model, r.Profile)
 				}
 			}
-		} else if resolved := resolvePoolForModel(conf, r.Model); resolved != "" {
-			pool = resolved
+		} else {
+			if live := enumeratedProviderModels(conf); len(live) > 0 && !slices.Contains(live, modelid.TrimWindowMarker(r.Model)) {
+				return d, fmt.Errorf("model %q is not served by %q", r.Model, r.Profile)
+			}
+			if resolved := resolvePoolForModel(conf, r.Model); resolved != "" {
+				pool = resolved
+			}
 		}
 		d.Pick = &Option{Profile: conf, Pool: pool, Model: r.Model, Effort: effort}
 		d.Shortlist = []Option{*d.Pick}
@@ -327,8 +332,13 @@ func Dispatch(ctx context.Context, r Request, cwd string) Outcome {
 	var attempts []string
 	source := ""
 	explicitTier := r.Tier != ""
+	pinnedPair := r.Profile != "" && r.Model != ""
+	maxAttempts := 3
+	if pinnedPair {
+		maxAttempts = 2
+	}
 	var firstTask Task
-	for attempt := range 2 {
+	for attempt := range maxAttempts {
 		if ctx.Err() == context.DeadlineExceeded { // checked again before a retry's worker starts
 			o.Status = 124
 			attempts = append(attempts, "the deadline passed before a worker could start")
@@ -387,7 +397,8 @@ func Dispatch(ctx context.Context, r Request, cwd string) Outcome {
 		}
 		o.Out, o.Status = w.out, w.status
 		if hard != "" {
-			if hint := complete(c, job, w.answer+"\n"+w.errText+"\n"+w.apiError, hard); hint != "" {
+			failText := w.answer + "\n" + w.errText + "\n" + w.apiError
+			if hint := complete(c, job, failText, hard); hint != "" {
 				o.Hints = append(o.Hints, hint)
 			}
 			ledgerUpdate(job, Row{"outcome": "error", "failure": hard, "exit_code": w.status})
@@ -398,7 +409,8 @@ func Dispatch(ctx context.Context, r Request, cwd string) Outcome {
 			if o.Status == 0 {
 				o.Status = 1
 			}
-			if !accountRefusal(hard) || w.toolRan {
+			preInferenceReject := !pinnedPair && hard == "error" && w.usage.total() == 0 && routeRejectedStatus.MatchString(failText)
+			if (!accountRefusal(hard) && !preInferenceReject) || w.toolRan {
 				break // the model answered, ran out of time, or acted: a second run would pay twice or repeat it
 			}
 			continue
@@ -832,6 +844,9 @@ var (
 	// A provider balance is shared: unlike an ordinary rate limit, "insufficient
 	// balance" means no model behind that account can serve anything.
 	balanceExhausted = regexp.MustCompile(`(?i)\binsufficient[\s_-]+(?:balance|funds?)\b|\b(?:no|zero|empty)\s+(?:account\s+)?balance\b|\bout\s+of\s+(?:balance|credits?|funds?)\b|\b(?:account\s+)?balance\b[^.\n]{0,24}\b(?:too\s+low|low|exhausted|depleted|empty|zero)\b|\b(?:credits?|funds?)\s+(?:are\s+|is\s+)?(?:exhausted|depleted|too\s+low|empty|zero)\b|\btop\s+up\s+(?:your\s+)?(?:account|balance|credits?)\b`)
+	// routeRejectedStatus matches protocol-level HTTP 400/404/422 rejections
+	// (unserved model, unsupported provider/effort) before any tokens ran.
+	routeRejectedStatus = regexp.MustCompile(`(?i)(?:api error:\s*(?:request rejected\s*\()?|\bhttp\s*)(?:400|404|422)\b`)
 )
 
 // hardFailure detects structured protocol/transport failures (HTTP 429/401/403,
@@ -936,6 +951,12 @@ func completeWithUsage(c Config, id, text, hard string, usage turnUsage) string 
 	now := nowSec()
 	switch hard {
 	case "":
+		clearUnavailable(profile)
+		clearUnavailable(profile + "/" + model)
+		if pool, _ := row["pool"].(string); pool != "" {
+			clearUnavailable(pool)
+			clearUnavailable(pool + "/" + model)
+		}
 		settle(Row{"outcome": "completed", "quality": nil, "finished": now})
 		return ""
 	case "error", "empty", "timeout", "quota", "auth":
@@ -978,24 +999,26 @@ func completeWithUsage(c Config, id, text, hard string, usage turnUsage) string 
 		if pool != "" {
 			profile = pool
 		}
-		if hard == "quota" && balanceExhausted.MatchString(text) {
-			// One shared balance behind every model on this provider: another
-			// model on the same account cannot answer the retry.
-			markUnavailable(profile, now+modelBackoff)
+		if hard == "quota" && (balanceExhausted.MatchString(text) || hasActiveSiblingQuotaBackoff(profile, model, now)) {
+			// Either an explicit shared-balance refusal or a second distinct
+			// model hitting 429 while a sibling is already in quota backoff:
+			// pause the whole provider so retries move to another profile.
+			markBackoff(profile, now, "quota")
 			settle(Row{"outcome": hard, "finished": now})
 			return fmt.Sprintf("router: %s backed off after %s; retry the same brief on the next profile or another tier.", profile, hard)
 		}
-		markUnavailable(profile+"/"+model, now+modelBackoff)
+		markBackoff(profile+"/"+model, now, hard)
 		settle(Row{"outcome": hard, "finished": now})
 		return fmt.Sprintf("router: %s/%s backed off after %s; retry the same brief at the same tier, or another tier if none can serve it.", profile, model, hard)
 	}
-	until, phrase := quotaResetUntil(*matched, model, now), "unavailable until reset"
 	if hard == "auth" {
-		until, phrase = now+modelBackoff, "backed off"
+		markBackoff(matched.Name, now, "auth")
+		settle(Row{"outcome": hard, "finished": now})
+		return fmt.Sprintf("router: %s backed off after %s; retry the same brief at the same tier on the next profile, or another tier if none can serve it.", matched.Name, hard)
 	}
 	// Pause only the pool that refused (e.g. "agy:claude"), leaving any
 	// sibling pool on the same provider ("agy:gemini") available.
-	markUnavailable(matched.Name, until)
+	markUnavailable(matched.Name, quotaResetUntil(*matched, model, now))
 	settle(Row{"outcome": hard, "finished": now})
-	return fmt.Sprintf("router: %s %s after %s; retry the same brief at the same tier on the next profile, or another tier if none can serve it.", matched.Name, phrase, hard)
+	return fmt.Sprintf("router: %s unavailable until reset after %s; retry the same brief at the same tier on the next profile, or another tier if none can serve it.", matched.Name, hard)
 }
