@@ -128,10 +128,7 @@ func readUpTo(r *http.Request, limit int64) (b []byte, whole bool, err error) {
 		r.Body.Close()
 		return b, true, nil
 	}
-	r.Body = struct {
-		io.Reader
-		io.Closer
-	}{io.MultiReader(bytes.NewReader(b), r.Body), r.Body}
+	r.Body = bodyReadCloser{io.MultiReader(bytes.NewReader(b), r.Body), r.Body}
 	return nil, false, nil
 }
 

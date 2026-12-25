@@ -145,6 +145,7 @@ type edgeRig struct {
 	strangers map[chan got]*strangerLog // what each capture channel's listener refused
 	log       *syncBuf
 	ca        *CA
+	lastBody  []byte
 }
 
 func newEdgeRig(t *testing.T, mutate func(*Edge, *edgeRig)) *edgeRig {
@@ -220,7 +221,7 @@ func (r *edgeRig) send(t *testing.T, path, session, agent string, body []byte, e
 	if err != nil {
 		t.Fatal(err)
 	}
-	io.Copy(io.Discard, resp.Body)
+	r.lastBody, _ = io.ReadAll(resp.Body)
 	resp.Body.Close()
 	return resp.StatusCode, resp.Header
 }
