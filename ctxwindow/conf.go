@@ -664,13 +664,7 @@ func ProfileWindows(profile string) (map[string]int64, error) {
 	if err != nil {
 		return nil, err
 	}
-	_, fields, err := ReadConf(path)
-	if err != nil { // an unreadable conf has no windows
-		return map[string]int64{}, nil
-	}
-	out := DiscoveredValues(fields)
-	maps.Copy(out, ManualValues(fields))
-	return out, nil
+	return LoadInputs(path).Windows(), nil
 }
 
 // profileLock runs fn holding the profile's lock; a caller that already holds

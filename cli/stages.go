@@ -75,7 +75,8 @@ var stages = map[string]func(l *launcher, args []string) int{
 	},
 	"--launch-window": func(l *launcher, args []string) int { // <profile> [model]
 		a := pad(args[1:], 2)
-		fmt.Println(strings.Join(l.launchWindow(a[0], a[1]), "\t"))
+		fields, _ := l.launchWindow(a[0], a[1], false)
+		fmt.Println(strings.Join(fields, "\t"))
 		return 0
 	},
 	"--fold": func(l *launcher, args []string) int { // <profile>: prints "fold" when one ran

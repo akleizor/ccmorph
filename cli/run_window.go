@@ -144,27 +144,23 @@ func (l *launcher) modelWindowFields(name, model string) []string {
 	return fields
 }
 
-func (l *launcher) launchWindow(name, model string) []string {
-	if model != "" && !l.migrateState() {
-		model = ""
-	}
-	fields, ok := windowCall(l, "launch-window", name, func() []string {
-		return util.LaunchWindow(name, model, l.settingsSources(name))
-	})
-	if !ok {
-		return []string{""}
-	}
-	return fields
+type launchWindowResult struct {
+	fields       []string
+	modelWindows map[string]int64
 }
 
-func (l *launcher) launchModelWindows(name, model string) map[string]int64 {
+func (l *launcher) launchWindow(name, model string, withModelWindows bool) ([]string, map[string]int64) {
 	if model != "" && !l.migrateState() {
 		model = ""
 	}
-	out, _ := windowCall(l, "launch-model-windows", name, func() map[string]int64 {
-		return util.LaunchModelWindows(name, model, l.settingsSources(name))
+	res, ok := windowCall(l, "launch-window", name, func() launchWindowResult {
+		fields, mw := util.LaunchWindow(name, model, l.settingsSources(name), withModelWindows)
+		return launchWindowResult{fields: fields, modelWindows: mw}
 	})
-	return out
+	if !ok {
+		return []string{""}, nil
+	}
+	return res.fields, res.modelWindows
 }
 
 func (l *launcher) tierAlias(name, tier string) (string, bool) {
