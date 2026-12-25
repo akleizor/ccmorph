@@ -312,9 +312,10 @@ func PreToolUse(in io.Reader, w io.Writer) {
 			"additionalContext": fmt.Sprintf("router: %s → %s · %s · effort %s%s.", d.Task.Label(), d.Pick.RouterProfile(), d.Pick.Model, d.Pick.Effort, via)}})
 		return true, false
 	}
+	reqDomain, reqTier, taskSource := hint.Domain, hint.Tier, ""
 	for attempt := range 2 {
 		allowRetry := attempt == 0 && time.Now().Before(deadline)
-		d, err := Decide(c, Request{Prompt: prompt, Domain: hint.Domain, Tier: hint.Tier, Effort: effort, Only: only, Home: session,
+		d, err := Decide(c, Request{Prompt: prompt, Domain: reqDomain, Tier: reqTier, Effort: effort, Only: only, Home: session,
 			HomeModel: homeModel, Deadline: deadline})
 		if err != nil || d.Pick == nil { // the router picks a model; it never blocks the call
 			reason := "no profile serves this agent's domain and tier"
@@ -323,6 +324,11 @@ func PreToolUse(in io.Reader, w io.Writer) {
 			}
 			unrouted(reason)
 			return
+		}
+		if taskSource == "" {
+			reqDomain, reqTier, taskSource = d.Task.Domain, d.Task.Tier, d.Task.Source
+		} else {
+			d.Task.Source = taskSource
 		}
 		alias := ""
 		if d.Pick.Profile == session {
