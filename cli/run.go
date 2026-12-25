@@ -19,15 +19,6 @@ import (
 	"github.com/akleizor/ccmorph/util/paths"
 )
 
-var nativeModelFlags = map[string]bool{
-	"--model": true, "--effort": true, "--autocompact": true, "--fallback-model": true,
-	"--dangerously-skip-permissions": true, "--allow-dangerously-skip-permissions": true, "--permission-mode": true,
-	"--restricted": true, "--bare": true, "--safe-mode": true,
-	"-r": true, "--resume": true,
-	"-c": true, "--continue": true, "--from-pr": true, "-p": true, "--print": true,
-	"-h": true, "--help": true, "-v": true, "--version": true, "--bg": true, "--background": true,
-}
-
 // probeListing is the launch's key pre-flight probe, a package var so a test can
 // answer a listing without a network.
 var probeListing = util.ProbeListing
@@ -229,17 +220,8 @@ func (l *launcher) resolveLaunch(name string, interactive, native bool, argv []s
 
 	subcommand := os.Getenv("CCMORPH_SUBCOMMAND_LAUNCH") == "1"
 	var table map[string]string
-	for _, a := range args {
-		if a == "--" {
-			break
-		}
-		if len(a) > 1 && a[0] == '-' && !nativeModelFlags[a] && !strings.HasPrefix(a, "--model=") &&
-			!strings.HasPrefix(a, "--effort=") && !strings.HasPrefix(a, "--permission-mode=") &&
-			!strings.HasPrefix(a, "--autocompact=") && !strings.HasPrefix(a, "--fallback-model=") &&
-			!strings.HasPrefix(a, "--resume=") && !strings.HasPrefix(a, "--from-pr=") && !strings.HasPrefix(a, "--print=") {
-			table = l.claudeArity()
-			break
-		}
+	if needsClaudeArity(args) {
+		table = l.claudeArity()
 	}
 	flags, err := parseLaunchFlags(routed, args, table)
 	if err != nil {
