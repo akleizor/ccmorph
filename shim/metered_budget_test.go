@@ -176,3 +176,60 @@ func TestMeteredOneShotExact(t *testing.T) {
 		t.Fatalf("fractional rates: %d %v", got, ok)
 	}
 }
+
+func TestTapUsagePendingNormalizesCachedDetailsTokens(t *testing.T) {
+	for _, tc := range []struct {
+		name                      string
+		body                      string
+		wantIn, wantRead, wantOut int64
+	}{
+		{
+			name:     "responses input_tokens_details",
+			body:     `{"model":"m","usage":{"input_tokens":100000,"output_tokens":50,"input_tokens_details":{"cached_tokens":90000}}}`,
+			wantIn:   10000,
+			wantRead: 90000,
+			wantOut:  50,
+		},
+		{
+			name:     "chat prompt_tokens_details",
+			body:     `{"model":"m","usage":{"prompt_tokens":100000,"completion_tokens":40,"prompt_tokens_details":{"cached_tokens":80000}}}`,
+			wantIn:   20000,
+			wantRead: 80000,
+			wantOut:  40,
+		},
+		{
+			name:     "anthropic native cache_read_input_tokens",
+			body:     `{"model":"m","usage":{"input_tokens":10000,"cache_read_input_tokens":90000,"output_tokens":30}}`,
+			wantIn:   10000,
+			wantRead: 90000,
+			wantOut:  30,
+		},
+		{
+			name:     "corrupt cached exceeding input stays conservative",
+			body:     `{"model":"m","usage":{"input_tokens":1000,"output_tokens":10,"input_tokens_details":{"cached_tokens":2000}}}`,
+			wantIn:   1000,
+			wantRead: 0,
+			wantOut:  10,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var gotModel string
+			var gotIn, gotRead, gotWrite, gotOut int64
+			resp := &http.Response{
+				StatusCode:    200,
+				Header:        http.Header{"Content-Type": {"application/json"}},
+				ContentLength: int64(len(tc.body)),
+				Body:          io.NopCloser(strings.NewReader(tc.body)),
+			}
+			TapUsage(resp, nil, func(model string, in, read, write, out int64) {
+				gotModel, gotIn, gotRead, gotWrite, gotOut = model, in, read, write, out
+			})
+			_, _ = io.ReadAll(resp.Body)
+			_ = resp.Body.Close()
+			if gotModel != "m" || gotIn != tc.wantIn || gotRead != tc.wantRead || gotWrite != 0 || gotOut != tc.wantOut {
+				t.Fatalf("pending(%q, in=%d, read=%d, write=%d, out=%d), want (m, in=%d, read=%d, write=0, out=%d)",
+					gotModel, gotIn, gotRead, gotWrite, gotOut, tc.wantIn, tc.wantRead, tc.wantOut)
+			}
+		})
+	}
+}
