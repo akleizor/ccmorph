@@ -39,32 +39,78 @@ func send(t *testing.T, s *server, body string) string {
 	return w.Body.String()
 }
 
-func TestTranslatorHonorsShouldRetryFalse(t *testing.T) {
-	var attempts atomic.Int32
-	gw := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		attempts.Add(1)
-		w.Header().Set("x-should-retry", "false")
-		w.WriteHeader(429)
-		io.WriteString(w, `{"type":"error","error":{"type":"rate_limit_error","message":"exhausted"}}`)
-	}))
-	defer gw.Close()
-	s := &server{path: filepath.Join(t.TempDir(), "config.json")}
-	publish(t, s, Config{
-		Host: "127.0.0.1", APIKey: "test-key", Upstream: gw.URL, RequestRetry: 3,
-		Models: []ModelRoute{{Name: "m-anthropic", Dialect: "anthropic"}},
-	})
-	r := httptest.NewRequest("POST", "/v1/messages", strings.NewReader(`{"model":"m-anthropic","messages":[{"role":"user","content":"hi"}],"max_tokens":16}`))
-	r.Header.Set("X-Api-Key", "test-key")
-	w := httptest.NewRecorder()
-	s.ServeHTTP(w, r)
-	if w.Code != 429 {
-		t.Fatalf("status = %d, want 429", w.Code)
-	}
-	if attempts.Load() != 1 {
-		t.Fatalf("attempts = %d, want 1 (x-should-retry: false must stop retries)", attempts.Load())
-	}
-	if got := w.Header().Get("x-should-retry"); got != "false" {
-		t.Fatalf("x-should-retry = %q, want false", got)
+func TestTranslatorShouldRetryAndBalanceHandling(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		status    int
+		hdr       string
+		body      string
+		wantCalls int32
+		wantHdr   string
+	}{
+		{
+			name:      "429 with x-should-retry false stops retries and forwards header",
+			status:    429,
+			hdr:       "false",
+			body:      `{"type":"error","error":{"type":"rate_limit_error","message":"exhausted"}}`,
+			wantCalls: 1,
+			wantHdr:   "false",
+		},
+		{
+			name:      "429 insufficient balance stops immediately with x-should-retry false",
+			status:    429,
+			body:      `{"type":"error","error":{"type":"rate_limit_error","message":"Insufficient balance: top up your account"}}`,
+			wantCalls: 1,
+			wantHdr:   "false",
+		},
+		{
+			name:      "402 payment required stops immediately with x-should-retry false",
+			status:    402,
+			body:      `{"type":"error","error":{"type":"billing_error","message":"payment required"}}`,
+			wantCalls: 1,
+			wantHdr:   "false",
+		},
+		{
+			name:      "transient 429 still retries and preserves full error body",
+			status:    429,
+			body:      `{"type":"error","error":{"type":"rate_limit_error","message":"too many requests, slow down"}}`,
+			wantCalls: 3, // initial + RequestRetry(2)
+			wantHdr:   "",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var attempts atomic.Int32
+			gw := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				attempts.Add(1)
+				if tc.hdr != "" {
+					w.Header().Set("x-should-retry", tc.hdr)
+				}
+				w.WriteHeader(tc.status)
+				io.WriteString(w, tc.body)
+			}))
+			defer gw.Close()
+			s := &server{path: filepath.Join(t.TempDir(), "config.json")}
+			publish(t, s, Config{
+				Host: "127.0.0.1", APIKey: "test-key", Upstream: gw.URL, RequestRetry: 2,
+				Models: []ModelRoute{{Name: "m-anthropic", Dialect: "anthropic"}},
+			})
+			r := httptest.NewRequest("POST", "/v1/messages", strings.NewReader(`{"model":"m-anthropic","messages":[{"role":"user","content":"hi"}],"max_tokens":16}`))
+			r.Header.Set("X-Api-Key", "test-key")
+			w := httptest.NewRecorder()
+			s.ServeHTTP(w, r)
+			if w.Code != tc.status {
+				t.Fatalf("status = %d, want %d", w.Code, tc.status)
+			}
+			if attempts.Load() != tc.wantCalls {
+				t.Fatalf("attempts = %d, want %d", attempts.Load(), tc.wantCalls)
+			}
+			if got := w.Header().Get("x-should-retry"); got != tc.wantHdr {
+				t.Fatalf("x-should-retry = %q, want %q", got, tc.wantHdr)
+			}
+			if w.Body.String() != tc.body {
+				t.Fatalf("body = %q, want %q", w.Body.String(), tc.body)
+			}
+		})
 	}
 }
 

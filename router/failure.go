@@ -5,6 +5,8 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+
+	"github.com/akleizor/ccmorph/shim"
 )
 
 // FailureCause classifies why a route attempt failed so policy, health updates,
@@ -99,11 +101,11 @@ func parseRetryAfter(text string) float64 {
 	return v
 }
 
-// isUpstreamBalance reports whether a failure text indicates an exhausted
-// upstream account balance (HTTP 402 or explicit balance exhaustion message),
-// excluding ccmorph's own local ticket-budget refusals.
-func isUpstreamBalance(text string) bool {
-	return !localTicketRefusalRE.MatchString(text) && (balanceExhausted.MatchString(text) || http402RE.MatchString(text))
+// matchesBalanceError reports whether a failure text carries an HTTP 402 or
+// explicit account-balance exhaustion signal. Callers exclude local ticket
+// refusals separately via localTicketRefusalRE.
+func matchesBalanceError(text string) bool {
+	return http402RE.MatchString(text) || shim.BalanceExhaustedText(text)
 }
 
 // isUpstreamTransient reports whether the failure text or structured API error
@@ -161,7 +163,7 @@ func classifyWorkerFailure(c Config, w workerRun, resume bool) ClassifiedFailure
 		}
 		// Never treat an explicit balance exhaustion or permanent capability
 		// mismatch as a same-route transient retry under --resume-on-transient.
-		if resume && !isUpstreamBalance(fullText) && !localTicketRefusalRE.MatchString(fullText) &&
+		if resume && !localTicketRefusalRE.MatchString(fullText) && !matchesBalanceError(fullText) &&
 			!effortUnsupportedRE.MatchString(fullText) &&
 			!modelUnsupportedRE.MatchString(fullText) &&
 			isUpstreamTransient(text, w.apiError) {
@@ -197,7 +199,7 @@ func classifyOutcome(text, legacyHard string, phase ExecPhase) ClassifiedFailure
 			Failover: false, LegacyKind: "budget_exceeded",
 		}
 	}
-	if (legacyHard == "quota" || legacyHard == "auth" || legacyHard == "error") && isUpstreamBalance(text) {
+	if (legacyHard == "quota" || legacyHard == "auth" || legacyHard == "error") && matchesBalanceError(text) {
 		return ClassifiedFailure{
 			Cause: CauseBalance, Scope: ScopeProvider, Phase: phase,
 			RetryAfter: retryAfter, Failover: phase != PhaseStarted, LegacyKind: "quota",

@@ -96,6 +96,7 @@ func TestTransportRetryHonorsShouldRetryFalseAnd402(t *testing.T) {
 		{"sse 503 with x-should-retry FALSE", 503, "FALSE", `{"type":"error","error":{"type":"overloaded_error","message":"stop"}}`, true, true, "FALSE"},
 		{"500 unexpected EOF with x-should-retry false skips eof retry", 500, "false", `{"type":"error","error":{"type":"api_error","message":"unexpected EOF"}}`, false, false, "false"},
 		{"upstream 402 marks x-should-retry false", 402, "", `{"type":"error","error":{"type":"billing_error","message":"stop"}}`, false, true, "false"},
+		{"upstream 429 insufficient balance skips retry and marks x-should-retry false", 429, "", `{"type":"error","error":{"type":"rate_limit_error","message":"Insufficient balance: top up your account"}}`, false, true, "false"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			var calls int
