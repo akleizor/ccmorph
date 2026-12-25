@@ -346,16 +346,40 @@ func readUnavailable(key string) unavailableRecord {
 // markUnavailable keeps the later reset: two sessions may block one profile at
 // once, and a shorter block written last must not reopen it early.
 func markUnavailable(key string, until float64) {
+	markUnavailableReason(key, until, "")
+}
+
+// markUnavailableReason writes an unavailable record with reason while keeping
+// the later reset and existing streak. An empty reason preserves the previous
+// record's reason.
+func markUnavailableReason(key string, until float64, reason string) {
 	withLock(func() {
 		prev := readUnavailable(key)
+		if reason == "" {
+			reason = prev.Reason
+		}
 		rec := unavailableRecord{
 			Key:    key,
 			Until:  max(until, prev.Until),
 			Streak: prev.Streak,
-			Reason: prev.Reason,
+			Reason: reason,
 		}
 		_ = writeJSON(unavailablePath(key), rec)
 	})
+}
+
+// clearQuotaLockout removes an active quota pause after a fresh live sweep
+// confirms the account or pool is no longer spent. Auth, error and timeout
+// records stay, as do model-keyed records ("profile/model").
+func clearQuotaLockout(key string, now float64) {
+	if key == "" || strings.Contains(key, "/") {
+		return
+	}
+	rec := readUnavailable(key)
+	if rec.Until <= now || (rec.Reason != "" && rec.Reason != "quota") {
+		return
+	}
+	clearUnavailable(key)
 }
 
 // markBackoff pauses key with exponential backoff (15m -> 1h -> 4h -> 24h)

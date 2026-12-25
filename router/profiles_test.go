@@ -215,10 +215,10 @@ func TestMultiPoolProviderSplitsIntoIndependentRouterProfiles(t *testing.T) {
 }
 
 func TestMultiPoolBackoffAndConfigControlArePerPool(t *testing.T) {
-	claudeReset := seedMultiPoolAgy(t, 0.2, 0.2)
+	claudeReset := seedMultiPoolAgy(t, 1.0, 0.2)
 
-	// A quota refusal on agy:claude pauses ONLY agy:claude until Claude's reset;
-	// agy:gemini remains available.
+	// A quota refusal on agy:claude pauses ONLY agy:claude until Claude's
+	// spent window resets; agy:gemini remains available.
 	c := Config{}
 	d := Decision{
 		Task: Task{Domain: "code", Tier: "mid", Source: "given"},

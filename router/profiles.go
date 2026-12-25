@@ -339,6 +339,7 @@ func readQuotaFor(c Config, reg map[string]PoolRecord, names []string, refresh, 
 				sweepNow := nowSec()
 				sweepUnix := int64(sweepNow)
 				poolUpdates := map[string][]quotaPool{}
+				freshPools := map[string][]quotaPool{}
 				for _, e := range got.Profiles {
 					prev, hadPrev := existing[e.Profile]
 					hasData := len(e.Windows) > 0 || e.Spend != nil
@@ -357,12 +358,18 @@ func readQuotaFor(c Config, reg map[string]PoolRecord, names []string, refresh, 
 					}
 					existing[e.Profile] = e
 					readAts[e.Profile] = float64(*e.ReadAt)
-					if pools, needsWrite := reconcilePoolsInMemory(reg, e.Profile, e); needsWrite {
-						poolUpdates[e.Profile] = pools
+					if pools, needsWrite := reconcilePoolsInMemory(reg, e.Profile, e); len(pools) >= 2 {
+						freshPools[e.Profile] = pools
+						if needsWrite {
+							poolUpdates[e.Profile] = pools
+						}
 					}
 				}
 				if len(poolUpdates) > 0 {
 					reg = persistReconciledPools(poolUpdates)
+				}
+				for _, e := range got.Profiles {
+					clearQuotaLockouts(e, freshPools[e.Profile], sweepNow)
 				}
 				merged := make([]quota.Entry, 0, len(existing))
 				for _, e := range existing {
@@ -422,6 +429,38 @@ var windowLength = map[string]float64{"5h": 5 * 3600, "7d": 7 * 86400}
 // starts again empty; a budget is one window over the calendar month.
 func windows(e quota.Entry, now float64) []Window {
 	return windowsWithAge(e, now, 0, false)
+}
+
+// allWindowsBelowSpent reports whether ws has at least one covering window and
+// none reads spent (Used >= 1).
+func allWindowsBelowSpent(ws []Window) bool {
+	if len(ws) == 0 {
+		return false
+	}
+	for _, w := range ws {
+		if w.Used >= 1 {
+			return false
+		}
+	}
+	return true
+}
+
+// clearQuotaLockouts lifts stale quota pauses after a fresh live sweep proves
+// every active covering window is below 100%. The base profile and each split
+// pool are checked against their own windows; errored readings and readings
+// with no attributable covering window leave lockouts untouched.
+func clearQuotaLockouts(e quota.Entry, pools []quotaPool, now float64) {
+	if e.Error != "" {
+		return
+	}
+	if ws := windows(e, now); allWindowsBelowSpent(ws) {
+		clearQuotaLockout(e.Profile, now)
+	}
+	for _, p := range pools {
+		if ws := windows(quota.Entry{Windows: p.raw}, now); allWindowsBelowSpent(ws) {
+			clearQuotaLockout(e.Profile+":"+p.slug, now)
+		}
+	}
 }
 
 // windowsWithAge converts e into active router windows. On a cached-only read

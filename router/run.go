@@ -1017,8 +1017,16 @@ func completeWithUsage(c Config, id, text, hard string, usage turnUsage) string 
 		return fmt.Sprintf("router: %s backed off after %s; retry the same brief at the same tier on the next profile, or another tier if none can serve it.", matched.Name, hard)
 	}
 	// Pause only the pool that refused (e.g. "agy:claude"), leaving any
-	// sibling pool on the same provider ("agy:gemini") available.
-	markUnavailable(matched.Name, quotaResetUntil(*matched, model, now))
+	// sibling pool on the same provider ("agy:gemini") available. A spent
+	// covering window pins the pause to its reset; with no spent window the
+	// live 429 may have been a transient burst, so it backs off instead of
+	// locking the account until a multi-day weekly reset (#1786).
+	if until, spent := spentQuotaReset(*matched, model, now); spent {
+		markUnavailableReason(matched.Name, until, "quota")
+		settle(Row{"outcome": hard, "finished": now})
+		return fmt.Sprintf("router: %s unavailable until reset after %s; retry the same brief at the same tier on the next profile, or another tier if none can serve it.", matched.Name, hard)
+	}
+	markBackoff(matched.Name, now, "quota")
 	settle(Row{"outcome": hard, "finished": now})
-	return fmt.Sprintf("router: %s unavailable until reset after %s; retry the same brief at the same tier on the next profile, or another tier if none can serve it.", matched.Name, hard)
+	return fmt.Sprintf("router: %s backed off after %s; retry the same brief at the same tier on the next profile, or another tier if none can serve it.", matched.Name, hard)
 }

@@ -2314,11 +2314,16 @@ One route, in order:
    fallback within that tier (a failover retry that moves to another tier
    honors that tier's `only` list).
 
-A refused subscription quota waits until the spent covering window resets (auth
-refusals back off with exponential escalation: 15 minutes, 1 hour, 4 hours, then
-24 hours, resetting only after a completed route). A non-subscription quota
-refusal that reports an exhausted shared balance (such as a 429 "insufficient
-balance") or hits a second distinct model while a sibling model on the same
+A refused subscription quota waits until the spent covering window resets;
+when no covering window reads spent yet (for example a transient 429 while the
+cached reading lags), it backs off on the escalating schedule instead of
+locking the account until a multi-day weekly reset, and a fresh live quota
+sweep confirming every covering window is below 100% clears a stale quota
+lockout. Auth refusals back off with exponential escalation: 15 minutes, 1 hour,
+4 hours, then 24 hours, resetting only after a completed route. A
+non-subscription quota refusal that reports an exhausted shared balance (such as
+a 429 "insufficient balance") or hits a second distinct model while a sibling
+model on the same
 provider is already cooling down from a quota refusal backs off its whole
 provider on the same escalating schedule; other gateway refusals, errors,
 timeouts and empty answers pause only that router profile and model on the same

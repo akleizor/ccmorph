@@ -501,34 +501,44 @@ func poolSpent(p Profile, m string, now float64) bool {
 	return false
 }
 
-// quotaResetUntil picks the backoff deadline for a subscription quota refusal
-// on model m: the latest reset among spent active windows m draws on; if the
-// cached reading lagged behind the live 429 and none reads >= 1 yet, the most-
-// used active window m draws on (tie-broken by soonest reset); else 5h.
+// spentQuotaReset returns the latest reset among active windows m draws on
+// that read spent (Used >= 1), and whether any such window exists.
+func spentQuotaReset(p Profile, m string, now float64) (float64, bool) {
+	found := false
+	var best float64
+	for _, w := range p.Windows {
+		if !drawsOn(w, m) || w.ResetsAt <= now || w.Used < 1 {
+			continue
+		}
+		if !found || w.ResetsAt > best {
+			found, best = true, w.ResetsAt
+		}
+	}
+	return best, found
+}
+
+// quotaResetUntil picks the deadline for a subscription quota refusal on model
+// m: the latest reset among spent active windows m draws on. If the cached
+// reading lagged behind the live 429 and none reads >= 1 yet, it is bounded by
+// the soonest active covering reset and never extends past 5h.
 func quotaResetUntil(p Profile, m string, now float64) float64 {
-	spentFound := false
-	var bestSpent float64
-	bestUsed := -1.0
-	bestUsedReset := math.Inf(1)
+	if until, ok := spentQuotaReset(p, m, now); ok {
+		return until
+	}
+	limit := now + windowLength["5h"]
+	soonest := 0.0
 	for _, w := range p.Windows {
 		if !drawsOn(w, m) || w.ResetsAt <= now {
 			continue
 		}
-		if w.Used >= 1 {
-			if !spentFound || w.ResetsAt > bestSpent {
-				spentFound, bestSpent = true, w.ResetsAt
-			}
-		} else if w.Used > bestUsed || (w.Used == bestUsed && w.ResetsAt < bestUsedReset) {
-			bestUsed, bestUsedReset = w.Used, w.ResetsAt
+		if soonest == 0 || w.ResetsAt < soonest {
+			soonest = w.ResetsAt
 		}
 	}
-	if spentFound {
-		return bestSpent
+	if soonest > 0 && soonest < limit {
+		return soonest
 	}
-	if bestUsed >= 0 {
-		return bestUsedReset
-	}
-	return now + windowLength["5h"]
+	return limit
 }
 
 func ceilingFit(o Option) int {
