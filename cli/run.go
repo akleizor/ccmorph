@@ -513,7 +513,7 @@ func (l *launcher) resolveLaunch(name string, interactive, native bool, argv []s
 							// The listing this pass was about to fetch anyway is
 							// already in hand, so the happy path still asks the
 							// route once.
-							l.memo[base+"\x1f"+k] = strings.TrimRight(body, "\n")
+							l.memo[listingKey(base, k)] = strings.TrimRight(body, "\n")
 						}
 					}
 				}
