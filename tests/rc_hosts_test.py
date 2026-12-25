@@ -8971,6 +8971,312 @@ def test_homebrew_opt_symlink_preserved_by_rc_and_supervisor(tmp_path, monkeypat
         assert exc.value.errno == errno.ELOOP
 
 
+def _installed_supervisor(tmp_path):
+    """A copy of the add-on at a path we can replace while it is running."""
+    import shutil
+    installed = tmp_path / "installed" / "remote-control" / "ccmorph-rc-hosts"
+    installed.parent.mkdir(parents=True)
+    shutil.copy2(SCRIPT, installed)
+    return installed
+
+
+def _empty_config(tmp_path):
+    cfg = tmp_path / "rc-hosts"
+    cfg.write_text("# no folders\n")
+    return cfg
+
+
+def _atomic_rewrite(path, data):
+    tmp = path.with_name(path.name + ".upgrade")
+    tmp.write_bytes(data)
+    os.replace(tmp, path)
+
+
+def test_supervisor_hands_off_to_changed_script_atomic_replace(
+        tmp_path, monkeypatch, capsys):
+    """A running supervisor loaded from a replaced installed script exits 0 so
+    launchd's KeepAlive relaunches it on the new code (GH-1911)."""
+    installed = _installed_supervisor(tmp_path)
+    m = load_script(installed, "rc_hosts_atomic_replace")
+    cfg = _empty_config(tmp_path)
+    ticks = [0]
+
+    def sleep(_):
+        ticks[0] += 1
+        if ticks[0] == 1:
+            _atomic_rewrite(installed, installed.read_bytes() + b"\n# upgraded\n")
+        elif ticks[0] >= 2:
+            raise SystemExit("supervisor outlived its replaced installed script")
+
+    assert run_main(m, monkeypatch, tmp_path, cfg, lambda self: None,
+                    sleep=sleep, exits=False) == 0
+    assert ticks[0] == 1
+    out = capsys.readouterr().out
+    assert "installed script changed" in out
+    assert "Traceback" not in out
+
+
+def test_supervisor_learns_baseline_when_initial_digest_unavailable(
+        tmp_path, monkeypatch, capsys):
+    """If the import-time read could not hash the installed script, the first
+    readable tick establishes the baseline instead of treating it as a change."""
+    installed = _installed_supervisor(tmp_path)
+    m = load_script(installed, "rc_hosts_missing_baseline")
+    monkeypatch.setattr(m, "BOOT_SCRIPT_DIGEST", None)
+    cfg = _empty_config(tmp_path)
+    ticks = [0]
+
+    def sleep(_):
+        ticks[0] += 1
+        if ticks[0] == 1:
+            _atomic_rewrite(installed, installed.read_bytes() + b"\n# upgraded\n")
+        elif ticks[0] >= 2:
+            raise SystemExit("supervisor outlived the real script change")
+
+    assert run_main(m, monkeypatch, tmp_path, cfg, lambda self: None,
+                    sleep=sleep, exits=False) == 0
+    assert ticks[0] == 1
+    out = capsys.readouterr().out
+    assert out.count("installed script changed") == 1
+
+
+def test_supervisor_hands_off_when_script_edited_in_place_preserving_size_and_mtime(
+        tmp_path, monkeypatch, capsys):
+    """Content, not mtime or size, decides: an in-place edit that restores the
+    old mtime and keeps the byte count is still a new installed script."""
+    installed = _installed_supervisor(tmp_path)
+    m = load_script(installed, "rc_hosts_in_place")
+    cfg = _empty_config(tmp_path)
+    original = installed.read_bytes()
+    changed = original.replace(b"ccmorph", b"ccmorpH", 1)
+    assert changed != original and len(changed) == len(original)
+    before = installed.stat()
+    ticks = [0]
+
+    def sleep(_):
+        ticks[0] += 1
+        if ticks[0] == 1:
+            installed.write_bytes(changed)
+            os.utime(installed, ns=(before.st_atime_ns, before.st_mtime_ns))
+            after = installed.stat()
+            assert after.st_size == before.st_size
+            assert after.st_mtime_ns == before.st_mtime_ns
+        elif ticks[0] >= 2:
+            raise SystemExit("supervisor outlived an in-place script edit")
+
+    assert run_main(m, monkeypatch, tmp_path, cfg, lambda self: None,
+                    sleep=sleep, exits=False) == 0
+    assert ticks[0] == 1
+    assert "installed script changed" in capsys.readouterr().out
+
+
+def test_supervisor_hands_off_when_homebrew_opt_symlink_repoints(
+        tmp_path, monkeypatch, capsys):
+    """Homebrew upgrades repoint opt/ccmorph while a supervisor keeps running
+    under that logical path; the new content must hand off to the new process."""
+    import shutil
+    old_root = tmp_path / "Cellar" / "ccmorph" / "0.6.4"
+    old_script = old_root / "libexec" / "addons" / "remote-control" / "ccmorph-rc-hosts"
+    old_script.parent.mkdir(parents=True)
+    shutil.copy2(SCRIPT, old_script)
+    new_root = tmp_path / "Cellar" / "ccmorph" / "0.6.5"
+    new_script = new_root / "libexec" / "addons" / "remote-control" / "ccmorph-rc-hosts"
+    new_script.parent.mkdir(parents=True)
+    new_script.write_bytes(old_script.read_bytes() + b"\n# upgraded\n")
+    opt = tmp_path / "opt" / "ccmorph"
+    opt.parent.mkdir(parents=True)
+    opt.symlink_to(old_root)
+    installed = opt / "libexec" / "addons" / "remote-control" / "ccmorph-rc-hosts"
+    m = load_script(installed, "rc_hosts_opt_repoint")
+    cfg = _empty_config(tmp_path)
+    ticks = [0]
+
+    def sleep(_):
+        ticks[0] += 1
+        if ticks[0] == 1:
+            staged = opt.parent / "ccmorph.next"
+            staged.symlink_to(new_root)
+            os.replace(staged, opt)
+            assert opt.resolve() == new_root.resolve()
+        elif ticks[0] >= 2:
+            raise SystemExit("supervisor outlived its repointed Homebrew opt path")
+
+    assert run_main(m, monkeypatch, tmp_path, cfg, lambda self: None,
+                    sleep=sleep, exits=False) == 0
+    assert ticks[0] == 1
+    assert "installed script changed" in capsys.readouterr().out
+
+
+def test_supervisor_hands_off_when_local_bin_symlink_repoints(
+        tmp_path, monkeypatch, capsys):
+    """An installed ~/.local/bin file symlink retargeted to a new add-on copy is
+    also a change of the script this running process loaded."""
+    import shutil
+    old_target = tmp_path / "old" / "ccmorph-rc-hosts"
+    old_target.parent.mkdir(parents=True)
+    shutil.copy2(SCRIPT, old_target)
+    new_target = tmp_path / "new" / "ccmorph-rc-hosts"
+    new_target.parent.mkdir(parents=True)
+    new_target.write_bytes(old_target.read_bytes() + b"\n# upgraded\n")
+    installed = tmp_path / "home" / ".local" / "bin" / "ccmorph-rc-hosts"
+    installed.parent.mkdir(parents=True)
+    installed.symlink_to(old_target)
+    m = load_script(installed, "rc_hosts_local_bin")
+    cfg = _empty_config(tmp_path)
+    ticks = [0]
+
+    def sleep(_):
+        ticks[0] += 1
+        if ticks[0] == 1:
+            staged = installed.with_name(installed.name + ".next")
+            staged.symlink_to(new_target)
+            os.replace(staged, installed)
+            assert installed.resolve() == new_target.resolve()
+        elif ticks[0] >= 2:
+            raise SystemExit("supervisor outlived its retargeted local bin symlink")
+
+    assert run_main(m, monkeypatch, tmp_path, cfg, lambda self: None,
+                    sleep=sleep, exits=False) == 0
+    assert ticks[0] == 1
+    assert "installed script changed" in capsys.readouterr().out
+
+
+def test_digest_skips_a_script_changing_under_the_read(tmp_path, monkeypatch):
+    """An in-place write that lands while the hash is being read is a transient
+    (None), not a digest to hand off to; the next stable read hashes the new file."""
+    installed = _installed_supervisor(tmp_path)
+    m = load_script(installed, "rc_hosts_digest_race")
+    mutated = [False]
+
+    class MidReadWrite:
+        def __getattr__(self, name):
+            return getattr(os, name)
+
+        def read(self, fd, size):
+            chunk = os.read(fd, size)
+            if not mutated[0]:
+                mutated[0] = True
+                with installed.open("ab") as fh:
+                    fh.write(b"\n# written during the hash read\n")
+            return chunk
+
+    monkeypatch.setattr(m, "os", MidReadWrite())
+    assert m.installed_script_digest(installed) is None
+    monkeypatch.setattr(m, "os", os)
+    assert m.installed_script_digest(installed) is not None
+
+
+def test_supervisor_skips_missing_and_nonregular_script_then_hands_off_when_readable(
+        tmp_path, monkeypatch, capsys):
+    """A mid-upgrade path that is gone, a directory, or a FIFO is skipped without
+    hanging or exiting; once a readable changed script is back it hands off."""
+    installed = _installed_supervisor(tmp_path)
+    m = load_script(installed, "rc_hosts_transient")
+    cfg = _empty_config(tmp_path)
+    original = installed.read_bytes()
+    ticks = [0]
+
+    def sleep(_):
+        ticks[0] += 1
+        if ticks[0] == 1:
+            installed.unlink()
+        elif ticks[0] == 2:
+            installed.mkdir()
+        elif ticks[0] == 3:
+            installed.rmdir()
+            os.mkfifo(installed)
+        elif ticks[0] == 4:
+            installed.unlink()
+            _atomic_rewrite(installed, original + b"\n# upgraded\n")
+        else:
+            raise SystemExit("supervisor outlived the restored upgraded script")
+
+    assert run_main(m, monkeypatch, tmp_path, cfg, lambda self: None,
+                    sleep=sleep, exits=False) == 0
+    assert ticks[0] == 4
+    out = capsys.readouterr().out
+    assert out.count("installed script changed") == 1
+    assert "Traceback" not in out
+
+
+def test_supervisor_ignores_identical_reinstall_then_hands_off_to_real_change(
+        tmp_path, monkeypatch, capsys):
+    """Reinstalling the same bytes with a new inode and mtime is not a change;
+    the next real content change is."""
+    installed = _installed_supervisor(tmp_path)
+    m = load_script(installed, "rc_hosts_identical")
+    cfg = _empty_config(tmp_path)
+    original = installed.read_bytes()
+    before = installed.stat()
+    ticks = [0]
+
+    def sleep(_):
+        ticks[0] += 1
+        if ticks[0] == 1:
+            tmp = installed.with_name(installed.name + ".same")
+            tmp.write_bytes(original)
+            os.utime(tmp, ns=(before.st_atime_ns, before.st_mtime_ns + 1_000_000_000))
+            os.replace(tmp, installed)
+            assert installed.stat().st_mtime_ns != before.st_mtime_ns
+        elif ticks[0] == 2:
+            _atomic_rewrite(installed, original + b"\n# upgraded\n")
+        else:
+            raise SystemExit("supervisor outlived the real script change")
+
+    assert run_main(m, monkeypatch, tmp_path, cfg, lambda self: None,
+                    sleep=sleep, exits=False) == 0
+    assert ticks[0] == 2
+    out = capsys.readouterr().out
+    assert out.count("installed script changed") == 1
+
+
+def test_supervisor_stops_hosts_and_unpublishes_before_handoff_exit(
+        tmp_path, monkeypatch, capsys):
+    """The handoff is the same clean stop as SIGTERM: every host is stopped and
+    the hosted record is removed before main() returns 0 for launchd."""
+    installed = _installed_supervisor(tmp_path)
+    m = load_script(installed, "rc_hosts_handoff_cleanup")
+    folder = tmp_path / "repo"
+    folder.mkdir()
+    cfg = tmp_path / "rc-hosts"
+    cfg.write_text(f"route=gateway\n{folder}\n")
+    started = []
+
+    def start(self):
+        self.proc, self.started = FakeProc(), m.time.time()
+        started.append(self.folder)
+
+    events = []
+    monkeypatch.setattr(m, "stop_hosts",
+                        lambda hosts: events.append(("stop", [h.folder for h in hosts])))
+    real_unpublish = m.unpublish_hosted
+
+    def unpublish():
+        events.append(("unpublish", Path(m.HOSTED).exists()))
+        real_unpublish()
+
+    monkeypatch.setattr(m, "unpublish_hosted", unpublish)
+    ticks = [0]
+
+    def sleep(_):
+        ticks[0] += 1
+        if ticks[0] == 1:
+            assert str(folder) in started
+            assert Path(m.HOSTED).exists()
+            _atomic_rewrite(installed, installed.read_bytes() + b"\n# upgraded\n")
+        elif ticks[0] >= 2:
+            raise SystemExit("supervisor outlived its replaced script with a host running")
+
+    assert run_main(m, monkeypatch, tmp_path, cfg, start,
+                    sleep=sleep, exits=False) == 0
+    assert ticks[0] == 1
+    assert [e[0] for e in events] == ["stop", "unpublish"]
+    assert str(folder) in events[0][1]
+    assert events[1][1] is True
+    assert not Path(m.HOSTED).exists()
+    assert "installed script changed" in capsys.readouterr().out
+
+
 def test_hosts_behind_ready_edge_start_in_parallel_in_one_tick(tmp_path, monkeypatch):
     """Once the shared edge is ready, every folder host behind it launches in the
     same tick in parallel rather than staggering 1 per TICK."""

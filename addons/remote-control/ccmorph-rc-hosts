@@ -133,6 +133,38 @@ def _script_dir(file: str) -> Path:
     raise OSError(errno.ELOOP, "too many levels of symbolic links", str(p))
 
 
+SUPERVISOR_SCRIPT = Path(os.path.abspath(__file__))
+
+
+def installed_script_digest(path: Path) -> str | None:
+    """SHA-256 of the installed supervisor's bytes, or None when it is missing,
+    unreadable, non-regular or changing under the read (mid-upgrade: retry)."""
+    fd = None
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK)
+        before = os.fstat(fd)
+        if not stat.S_ISREG(before.st_mode):
+            return None
+        digest = hashlib.sha256()
+        while True:
+            chunk = os.read(fd, 65536)
+            if not chunk:
+                break
+            digest.update(chunk)
+        after = os.fstat(fd)
+    except OSError:
+        return None
+    finally:
+        if fd is not None:
+            with suppress(OSError):
+                os.close(fd)
+    if ((before.st_size, before.st_mtime_ns, before.st_ctime_ns)
+            != (after.st_size, after.st_mtime_ns, after.st_ctime_ns)):
+        return None
+    return digest.hexdigest()
+
+
+BOOT_SCRIPT_DIGEST = installed_script_digest(SUPERVISOR_SCRIPT)
 HERE = _script_dir(__file__)
 # The core that owns the edge rules, found the way this add-on finds every other
 # installed ccmorph file -- and naming a file must not load the launcher (#845: a
@@ -4075,11 +4107,18 @@ def main(argv: list[str]) -> int:
     stopping = []
     pending = None   # a hosted record not yet written
     edge_boot_until = 0.0   # bounded fast-poll window after launching an edge
+    script_digest = BOOT_SCRIPT_DIGEST
     signal.signal(signal.SIGTERM, lambda *_: stopping.append(1))
     signal.signal(signal.SIGINT, lambda *_: stopping.append(1))
     log(f"watching {config}")
     sweep_logs()   # boot sweep; cycle() repeats it every idle check (#758)
     while not stopping:
+        current_digest = installed_script_digest(SUPERVISOR_SCRIPT)
+        if script_digest is None:
+            script_digest = current_digest
+        elif current_digest is not None and current_digest != script_digest:
+            log(f"installed script changed ({SUPERVISOR_SCRIPT}); stopping so launchd runs the new code")
+            break
         stamp = mtime_of(config)
         profiles = profile_stamps(inference_routes)
         if stamp != seen or profiles != profiles_seen:
