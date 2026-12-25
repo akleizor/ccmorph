@@ -1027,10 +1027,21 @@ func TestPostToolUseFailureSettlesHealthLeasesAndInterrupts(t *testing.T) {
 	if err := json.Unmarshal(rawHooks, &hooksDoc); err != nil {
 		t.Fatalf("parse router hooks.json: %v", err)
 	}
-	failEntries := hooksDoc.Hooks["PostToolUseFailure"]
-	if len(failEntries) == 0 || failEntries[0].Matcher != "Agent|Task" ||
-		len(failEntries[0].Hooks) == 0 || !strings.Contains(failEntries[0].Hooks[0].Command, "router hook post-failure") {
-		t.Fatalf("unexpected PostToolUseFailure registration: %+v", failEntries)
+	wantHooks := []struct {
+		event   string
+		matcher string
+		cmd     string
+	}{
+		{"PostToolUse", "Agent|Task", `"$CLAUDE_PLUGIN_ROOT/../../libexec/ccmorph-core" cli router hook post`},
+		{"PostToolUseFailure", "Agent|Task", `"$CLAUDE_PLUGIN_ROOT/../../libexec/ccmorph-core" cli router hook post-failure`},
+		{"SubagentStop", "", `"$CLAUDE_PLUGIN_ROOT/../../libexec/ccmorph-core" cli router hook stop`},
+	}
+	for _, want := range wantHooks {
+		entries := hooksDoc.Hooks[want.event]
+		if len(entries) == 0 || entries[0].Matcher != want.matcher ||
+			len(entries[0].Hooks) == 0 || entries[0].Hooks[0].Command != want.cmd {
+			t.Fatalf("unexpected %s registration: %+v (want matcher=%q cmd=%q)", want.event, entries, want.matcher, want.cmd)
+		}
 	}
 
 	root := hookEnv(t, true)
