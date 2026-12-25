@@ -9,6 +9,8 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -272,5 +274,76 @@ func TestProfileClassifierResolvesKeychainReference(t *testing.T) {
 	}
 	if gotKey != "resolved-kc-value" {
 		t.Fatalf("sent header %q, want resolved keychain value", gotKey)
+	}
+}
+
+func TestClassifierKeychainLookupMemoizesConcurrentCalls(t *testing.T) {
+	classifierKeyMemo.mu.Lock()
+	classifierKeyMemo.values = nil
+	classifierKeyMemo.mu.Unlock()
+	t.Cleanup(func() {
+		classifierKeyMemo.mu.Lock()
+		classifierKeyMemo.values = nil
+		classifierKeyMemo.mu.Unlock()
+	})
+
+	var calls atomic.Int32
+	gate := make(chan struct{})
+	entered := make(chan struct{}, 1)
+	origKC := keychainGet
+	keychainGet = func(ref string) (string, error) {
+		if calls.Add(1) == 1 {
+			entered <- struct{}{}
+			<-gate
+		}
+		return "secret-from-keychain", nil
+	}
+	t.Cleanup(func() { keychainGet = origKC })
+
+	fields := map[string]string{
+		"type":    "apikey",
+		"api_key": "keychain:memo.api_key",
+		"model":   "haiku",
+	}
+
+	// Dry validation (resolveKey=false) must never touch the keychain.
+	if _, err := classifierTargetFromFields("memo", "", fields, false); err != nil {
+		t.Fatalf("dry validation failed: %v", err)
+	}
+	if calls.Load() != 0 {
+		t.Fatalf("dry validation called keychainGet %d times, want 0", calls.Load())
+	}
+
+	// Eight concurrent lookups share one keychainGet call.
+	var wg sync.WaitGroup
+	errs := make(chan error, 8)
+	for range 8 {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			tgt, err := classifierTargetFromFields("memo", "", fields, true)
+			if err != nil || tgt.headerVal != "secret-from-keychain" {
+				errs <- err
+			}
+		}()
+	}
+	<-entered
+	close(gate)
+	wg.Wait()
+	close(errs)
+	for err := range errs {
+		t.Fatalf("concurrent lookup failed: %v", err)
+	}
+	if calls.Load() != 1 {
+		t.Fatalf("8 concurrent lookups called keychainGet %d times, want 1", calls.Load())
+	}
+
+	// Subsequent lookup hits the process memo.
+	tgt, err := classifierTargetFromFields("memo", "", fields, true)
+	if err != nil || tgt.headerVal != "secret-from-keychain" {
+		t.Fatalf("memoized lookup: tgt=%+v err=%v", tgt, err)
+	}
+	if calls.Load() != 1 {
+		t.Fatalf("subsequent lookup called keychainGet %d times, want 1", calls.Load())
 	}
 }
