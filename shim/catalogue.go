@@ -110,10 +110,11 @@ type Catalogue struct {
 	upstream, modelsURL string
 	client              *http.Client
 
-	mu        sync.Mutex
-	ids       map[string]bool
-	endpoints map[string][]string // nil value: the gateway declared none
-	readAt    time.Time
+	mu         sync.Mutex
+	ids        map[string]bool
+	endpoints  map[string][]string // nil value: the gateway declared none
+	readAt     time.Time
+	refreshing bool
 }
 
 func newCatalogue(upstream, modelsURL string, client *http.Client) *Catalogue {
@@ -215,28 +216,55 @@ func (c *Catalogue) read(key string) (map[string][]string, bool) {
 }
 
 // served is the set of ids the gateway serves, refreshed when stale.
+// Only one caller refreshes at a time and c.mu is never held across the
+// network read, so concurrent requests read the current snapshot immediately
+// instead of stalling behind a slow or trickling /v1/models fetch.
 func (c *Catalogue) served(key, model string) map[string]bool {
 	if c.upstream == "" {
 		return nil
 	}
 	c.mu.Lock()
-	defer c.mu.Unlock()
 	age := time.Duration(1<<62 - 1)
 	if !c.readAt.IsZero() {
 		age = time.Since(c.readAt)
 	}
-	if age > catalogueTTL || (!c.ids[model] && age > catalogueMissTTL) {
-		c.readAt = time.Now()
-		if decl, ok := c.read(key); ok && time.Since(c.readAt) <= catalogueDeadline {
-			c.endpoints, c.ids = decl, map[string]bool{}
-			for id := range decl {
-				c.ids[id] = true
-			}
-		} else {
-			c.ids, c.endpoints = map[string]bool{}, map[string][]string{}
-		}
+	stale := age > catalogueTTL || (!c.ids[model] && age > catalogueMissTTL)
+	if !stale || c.refreshing {
+		ids := c.ids
+		c.mu.Unlock()
+		return ids
 	}
-	return c.ids
+	c.refreshing = true
+	started := time.Now()
+	c.mu.Unlock()
+
+	committed := false
+	defer func() {
+		if !committed {
+			c.mu.Lock()
+			c.refreshing = false
+			c.mu.Unlock()
+		}
+	}()
+
+	var nextIDs map[string]bool
+	var nextEndpoints map[string][]string
+	if decl, ok := c.read(key); ok && time.Since(started) <= catalogueDeadline {
+		nextEndpoints, nextIDs = decl, make(map[string]bool, len(decl))
+		for id := range decl {
+			nextIDs[id] = true
+		}
+	} else {
+		nextIDs, nextEndpoints = map[string]bool{}, map[string][]string{}
+	}
+
+	c.mu.Lock()
+	c.readAt = started
+	c.ids, c.endpoints = nextIDs, nextEndpoints
+	c.refreshing = false
+	committed = true
+	c.mu.Unlock()
+	return nextIDs
 }
 
 func (c *Catalogue) declared(model string) []string {
