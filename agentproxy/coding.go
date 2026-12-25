@@ -74,12 +74,16 @@ func decodeBody(wire []byte, h http.Header, limit int64) ([]byte, coding, error)
 		if err != nil {
 			return nil, c, err
 		}
+		defer zr.Close()
 		r = zr
 	case zlibCoding:
 		zr, err := zlib.NewReader(bytes.NewReader(wire))
 		if err != nil {
-			c, r = rawDeflate, flate.NewReader(bytes.NewReader(wire))
+			fr := flate.NewReader(bytes.NewReader(wire))
+			defer fr.Close()
+			c, r = rawDeflate, fr
 		} else {
+			defer zr.Close()
 			r = zr
 		}
 	}

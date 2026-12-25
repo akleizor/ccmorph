@@ -654,3 +654,103 @@ func TestProxyFailsClosed502WhenStrictPinMarkerHasNoPendingPick(t *testing.T) {
 		t.Fatalf("missing strict marker must 502 without hitting origin: status=%d originHit=%v", resp.StatusCode, originHit)
 	}
 }
+
+func TestProxyStampsNoRetryOnBalanceExhausted(t *testing.T) {
+	cases := []struct {
+		name        string
+		status      int
+		body        string
+		gzipBody    bool
+		upstreamHdr string
+		wantRetry   string
+	}{
+		{
+			name:      "http-402",
+			status:    http.StatusPaymentRequired,
+			body:      `{"type":"error","error":{"type":"billing_error","message":"payment required"}}`,
+			wantRetry: "false",
+		},
+		{
+			name:      "http-429-balance-plain",
+			status:    http.StatusTooManyRequests,
+			body:      `{"type":"error","error":{"type":"rate_limit_error","message":"insufficient balance"}}`,
+			wantRetry: "false",
+		},
+		{
+			name:        "http-429-balance-gzip-overrides-true",
+			status:      http.StatusTooManyRequests,
+			body:        `{"type":"error","error":{"type":"rate_limit_error","message":"Insufficient balance for account"}}`,
+			gzipBody:    true,
+			upstreamHdr: "true",
+			wantRetry:   "false",
+		},
+		{
+			name:      "http-429-transient-quota-preserves-retry",
+			status:    http.StatusTooManyRequests,
+			body:      `{"type":"error","error":{"type":"rate_limit_error","message":"rate limit exceeded, retry shortly"}}`,
+			wantRetry: "",
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				w.Header().Set("Content-Type", "application/json")
+				if tc.upstreamHdr != "" {
+					w.Header().Set("X-Should-Retry", tc.upstreamHdr)
+				}
+				payload := []byte(tc.body)
+				if tc.gzipBody {
+					w.Header().Set("Content-Encoding", "gzip")
+					payload = encodeBody(payload, gzipCoding)
+				}
+				w.WriteHeader(tc.status)
+				w.Write(payload)
+			}))
+			defer upstream.Close()
+
+			ca, err := LoadCA(filepath.Join(t.TempDir(), "ca"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			origin, _ := url.Parse(upstream.URL)
+			p, err := Start(ca, Options{Dir: filepath.Join(t.TempDir(), "agents"), Origin: origin, Logf: t.Logf})
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer p.Close()
+
+			req, _ := http.NewRequest("POST", "http://127.0.0.1:"+itoa(p.Port())+"/v1/messages",
+				strings.NewReader(`{"model":"deepseek-chat","messages":[{"role":"user","content":"hi"}]}`))
+			req.Header.Set("Accept-Encoding", "gzip")
+			// Disable Go's automatic gzip decompression so we verify the wire
+			// body and Content-Encoding pass through intact.
+			client := &http.Client{Transport: &http.Transport{DisableCompression: true}}
+			resp, err := client.Do(req)
+			if err != nil {
+				t.Fatal(err)
+			}
+			raw, err := io.ReadAll(resp.Body)
+			resp.Body.Close()
+			if err != nil {
+				t.Fatal(err)
+			}
+			if resp.StatusCode != tc.status {
+				t.Fatalf("status = %d, want %d", resp.StatusCode, tc.status)
+			}
+			if got := resp.Header.Get("X-Should-Retry"); got != tc.wantRetry {
+				t.Fatalf("X-Should-Retry = %q, want %q", got, tc.wantRetry)
+			}
+			gotBody := raw
+			if tc.gzipBody {
+				plain, _, derr := decodeBody(raw, resp.Header, balancePeekMax)
+				if derr != nil {
+					t.Fatalf("gzip body corrupted: %v", derr)
+				}
+				gotBody = plain
+			}
+			if string(gotBody) != tc.body {
+				t.Fatalf("body = %q, want %q", gotBody, tc.body)
+			}
+		})
+	}
+}

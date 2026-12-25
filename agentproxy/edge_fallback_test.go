@@ -624,9 +624,10 @@ func TestStrictEdgePick429DoesNotFallBackToRoute(t *testing.T) {
 
 func TestEdgeSwitchedProfileBalanceExhaustedFallsBackProfileWide(t *testing.T) {
 	cases := []struct {
-		name   string
-		status int
-		body   string
+		name     string
+		status   int
+		body     string
+		gzipBody bool
 	}{
 		{
 			name:   "http-402",
@@ -637,6 +638,12 @@ func TestEdgeSwitchedProfileBalanceExhaustedFallsBackProfileWide(t *testing.T) {
 			name:   "http-429-insufficient-balance",
 			status: http.StatusTooManyRequests,
 			body:   `{"type":"error","error":{"type":"rate_limit_error","message":"insufficient balance"}}`,
+		},
+		{
+			name:     "http-429-gzip-insufficient-balance",
+			status:   http.StatusTooManyRequests,
+			body:     `{"type":"error","error":{"type":"rate_limit_error","message":"insufficient balance"}}`,
+			gzipBody: true,
 		},
 	}
 	for _, tc := range cases {
@@ -649,8 +656,13 @@ func TestEdgeSwitchedProfileBalanceExhaustedFallsBackProfileWide(t *testing.T) {
 				gwHits.Add(1)
 				w.Header().Set("Content-Type", "application/json")
 				if fail.Load() {
+					payload := []byte(tc.body)
+					if tc.gzipBody {
+						w.Header().Set("Content-Encoding", "gzip")
+						payload = encodeBody(payload, gzipCoding)
+					}
 					w.WriteHeader(tc.status)
-					w.Write([]byte(tc.body))
+					w.Write(payload)
 					return
 				}
 				w.WriteHeader(http.StatusOK)
