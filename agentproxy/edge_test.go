@@ -68,12 +68,12 @@ func none(t *testing.T, dir, pattern string) {
 // test_inference_switch_is_read_live_and_defaults_to_the_route
 func TestTheInferenceSwitchIsReadLive(t *testing.T) {
 	sw := filepath.Join(t.TempDir(), "inference")
-	if inferenceTarget("") != "route" || inferenceTarget(sw) != "route" {
+	if inferenceChain("")[0] != "route" || inferenceChain(sw)[0] != "route" {
 		t.Fatal("no file is the route")
 	}
 	for word, want := range map[string]string{"account\n": "account", "route\n": "route", "oli\n": "oli", "../etc/x\n": "route"} {
 		write(t, sw, []byte(word))
-		if got := inferenceTarget(sw); got != want {
+		if got := inferenceChain(sw)[0]; got != want {
 			t.Errorf("%q: got %s want %s", word, got, want)
 		}
 	}
@@ -84,12 +84,18 @@ func TestASessionWordIsFoundByTheHeaderClaudeCodeSends(t *testing.T) {
 	dir := t.TempDir()
 	write(t, filepath.Join(dir, "cse_1"), []byte("gw\n"))
 	write(t, filepath.Join(dir, "bad"), []byte("not a word!\n"))
+	first := func(chain []string) string {
+		if len(chain) == 0 {
+			return ""
+		}
+		return chain[0]
+	}
 	for sid, want := range map[string]string{"cse_1": "gw", "bad": "", "missing": "", "../sessions/cse_1": "", "a/../cse_1": ""} {
-		if got := sessionTarget(dir, sid); got != want {
+		if got := first(sessionChain(dir, sid)); got != want {
 			t.Errorf("%q: got %q want %q", sid, got, want)
 		}
 	}
-	if sessionTarget("", "cse_1") != "" {
+	if len(sessionChain("", "cse_1")) != 0 {
 		t.Fatal("no dir, a word")
 	}
 	// a real pair: the Start UI host's --sdk-url id and the transcript id its requests carried
@@ -99,7 +105,7 @@ func TestASessionWordIsFoundByTheHeaderClaudeCodeSends(t *testing.T) {
 	write(t, filepath.Join(dir, "cse_01UYCe7WrYRm399JWcJrn7Rd"), []byte("account\n"))
 	write(t, filepath.Join(dir, "cse_other"), []byte("gw\n"))
 	for sid, want := range map[string]string{"c3ca46e6-52e5-57cc-a1c3-6a9e88650085": "account", headerID("cse_other"): "gw", headerID("cse_absent"): ""} {
-		if got := sessionTarget(dir, sid); got != want {
+		if got := first(sessionChain(dir, sid)); got != want {
 			t.Errorf("%s: got %q want %q", sid, got, want)
 		}
 	}
