@@ -61,6 +61,53 @@ func decode(r io.Reader) (object, error) {
 	return m, nil
 }
 
+func decodeTop(raw []byte) (map[string]json.RawMessage, error) {
+	d := json.NewDecoder(bytes.NewReader(raw))
+	var m map[string]json.RawMessage
+	if err := d.Decode(&m); err != nil {
+		return nil, err
+	}
+	if m == nil {
+		return nil, fmt.Errorf("expected one object")
+	}
+	if _, err := d.Token(); err != io.EOF {
+		return nil, fmt.Errorf("expected one object")
+	}
+	return m, nil
+}
+
+// nativePassthroughUnchanged reports whether a native Anthropic request needs
+// no route-level rewrite (Nothink, MaxTokens cap, or mid-conversation system
+// role) so ServeHTTP can forward the original JSON bytes verbatim.
+func nativePassthroughUnchanged(route ModelRoute, top map[string]json.RawMessage) bool {
+	if route.Nothink {
+		return false
+	}
+	if route.MaxTokens > 0 {
+		rawMT := bytes.TrimSpace(top["max_tokens"])
+		if len(rawMT) > 0 && rawMT[0] != '"' {
+			if n, err := json.Number(rawMT).Int64(); err == nil && int(n) > route.MaxTokens {
+				return false
+			}
+		}
+	}
+	rawMsgs := top["messages"]
+	if len(rawMsgs) == 0 || (!bytes.Contains(rawMsgs, []byte(`"system"`)) && !bytes.Contains(rawMsgs, []byte(`\u`))) {
+		return true
+	}
+	var msgs []map[string]json.RawMessage
+	if err := json.Unmarshal(rawMsgs, &msgs); err != nil {
+		return false
+	}
+	for _, m := range msgs {
+		var role string
+		if json.Unmarshal(m["role"], &role) == nil && role == "system" {
+			return false
+		}
+	}
+	return true
+}
+
 func blocks(v any) []any {
 	if text, ok := v.(string); ok {
 		return []any{object{"type": "text", "text": text}}

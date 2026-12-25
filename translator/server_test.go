@@ -215,6 +215,115 @@ func TestForwardRetryHonorsRetryAfterAndStopsOnLongLockout(t *testing.T) {
 	})
 }
 
+func TestNativePassthroughPreservesRawBytesWhenUnchanged(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		route     ModelRoute
+		in        string
+		wantCode  int
+		wantRaw   string
+		wantCheck func(t *testing.T, got string)
+	}{
+		{
+			name:     "unchanged native payload forwarded byte-for-byte with original key order",
+			route:    ModelRoute{Name: "m-anthropic", Dialect: "anthropic", MaxTokens: 64},
+			in:       `{ "z_order": 1, "model": "m-anthropic", "max_tokens": 32, "messages": [{"role":"user","content":"hi"}] }`,
+			wantCode: 200,
+			wantRaw:  `{ "z_order": 1, "model": "m-anthropic", "max_tokens": 32, "messages": [{"role":"user","content":"hi"}] }`,
+		},
+		{
+			name:     "system word inside message text still forwards verbatim",
+			route:    ModelRoute{Name: "m-anthropic", Dialect: "anthropic"},
+			in:       `{"z_order":2,"model":"m-anthropic","messages":[{"role":"user","content":"explain \"system\" prompt"}]}`,
+			wantCode: 200,
+			wantRaw:  `{"z_order":2,"model":"m-anthropic","messages":[{"role":"user","content":"explain \"system\" prompt"}]}`,
+		},
+		{
+			name:     "mid-conversation system role still rewrites to user",
+			route:    ModelRoute{Name: "m-anthropic", Dialect: "anthropic"},
+			in:       `{"model":"m-anthropic","messages":[{"role":"system","content":"note"},{"role":"user","content":"hi"}]}`,
+			wantCode: 200,
+			wantCheck: func(t *testing.T, got string) {
+				in, err := decode(strings.NewReader(got))
+				if err != nil {
+					t.Fatalf("decode forwarded: %v", err)
+				}
+				if obj(array(in["messages"])[0])["role"] != "user" {
+					t.Fatalf("forwarded role = %v, want user", obj(array(in["messages"])[0])["role"])
+				}
+			},
+		},
+		{
+			name:     "escaped system role still rewrites to user",
+			route:    ModelRoute{Name: "m-anthropic", Dialect: "anthropic"},
+			in:       `{"model":"m-anthropic","messages":[{"role":"\u0073ystem","content":"note"}]}`,
+			wantCode: 200,
+			wantCheck: func(t *testing.T, got string) {
+				in, err := decode(strings.NewReader(got))
+				if err != nil {
+					t.Fatalf("decode forwarded: %v", err)
+				}
+				if obj(array(in["messages"])[0])["role"] != "user" {
+					t.Fatalf("forwarded role = %v, want user", obj(array(in["messages"])[0])["role"])
+				}
+			},
+		},
+		{
+			name:     "max_tokens above route cap still rewrites",
+			route:    ModelRoute{Name: "m-anthropic", Dialect: "anthropic", MaxTokens: 16},
+			in:       `{"model":"m-anthropic","max_tokens":64,"messages":[{"role":"user","content":"hi"}]}`,
+			wantCode: 200,
+			wantCheck: func(t *testing.T, got string) {
+				in, err := decode(strings.NewReader(got))
+				if err != nil || num(in["max_tokens"]) != 16 {
+					t.Fatalf("forwarded max_tokens = %v (err %v), want 16", in["max_tokens"], err)
+				}
+			},
+		},
+		{
+			name:     "trailing JSON token still rejected with 400",
+			route:    ModelRoute{Name: "m-anthropic", Dialect: "anthropic"},
+			in:       `{"model":"m-anthropic"}{}`,
+			wantCode: 400,
+		},
+		{
+			name:     "null body still rejected with 400",
+			route:    ModelRoute{Name: "m-anthropic", Dialect: "anthropic"},
+			in:       `null`,
+			wantCode: 400,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var gotBody string
+			gw := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				b, _ := io.ReadAll(r.Body)
+				gotBody = string(b)
+				w.Header().Set("Content-Type", "application/json")
+				io.WriteString(w, `{"content":[{"type":"text","text":"ok"}]}`)
+			}))
+			defer gw.Close()
+			s := &server{path: filepath.Join(t.TempDir(), "config.json")}
+			publish(t, s, Config{
+				Host: "127.0.0.1", APIKey: "test-key", Upstream: gw.URL, RequestRetry: 1,
+				Models: []ModelRoute{tc.route},
+			})
+			r := httptest.NewRequest("POST", "/v1/messages", strings.NewReader(tc.in))
+			r.Header.Set("X-Api-Key", "test-key")
+			w := httptest.NewRecorder()
+			s.ServeHTTP(w, r)
+			if w.Code != tc.wantCode {
+				t.Fatalf("status = %d, want %d (body %s)", w.Code, tc.wantCode, w.Body.String())
+			}
+			if tc.wantRaw != "" && gotBody != tc.wantRaw {
+				t.Fatalf("forwarded = %q, want verbatim %q", gotBody, tc.wantRaw)
+			}
+			if tc.wantCheck != nil {
+				tc.wantCheck(t, gotBody)
+			}
+		})
+	}
+}
+
 func TestNativeReloadAuthAndRetry(t *testing.T) {
 	var attempts atomic.Int32
 	const reply = `{"content":[{"type":"text","text":"ok"}]}`
