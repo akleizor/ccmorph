@@ -903,8 +903,12 @@ func Profiles(c Config, refresh, cachedOnly bool, only []string) ([]Profile, []s
 		readAt := readAts[n]
 		liveBySlug := livePoolsByConf[n]
 		authErr := ""
+		probeErr := ""
 		if hasReading {
+			// Auth refusals stay active until replaced by a non-stale reading;
+			// transient probe health / zero-balance drops fail open past quotaTTL.
 			authErr = profileAuthError(e)
+			probeErr = profileProbeError(e, !isStale(readAt, now))
 		}
 		// Fail closed: if pools.json or router.json knows split pools for this
 		// conf, ALWAYS return split pool profiles so a cold/stale/errored reading
@@ -932,6 +936,7 @@ func Profiles(c Config, refresh, cachedOnly bool, only []string) ([]Profile, []s
 					Reserved:         base.Reserved || ov.Reserved,
 					Enabled:          !base.Disabled && !ov.Disabled,
 					AuthError:        authErr,
+					ProbeError:       probeErr,
 					UnavailableUntil: max(baseUnavail, unavailableUntil(poolID)),
 					QuotaReadAt:      readAt,
 				}
@@ -953,6 +958,7 @@ func Profiles(c Config, refresh, cachedOnly bool, only []string) ([]Profile, []s
 			Reserved:    base.Reserved,
 			Enabled:     !base.Disabled,
 			AuthError:   authErr,
+			ProbeError:  probeErr,
 			QuotaReadAt: readAt,
 		}
 		candidates := slices.Clone(s.models)

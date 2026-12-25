@@ -2377,6 +2377,34 @@ func TestQuotaSpendFiltersMonthFirstReceipts(t *testing.T) {
 	}
 }
 
+func TestBalanceDepleted(t *testing.T) {
+	cases := []struct {
+		in   string
+		want bool
+	}{
+		{"", false},
+		{"$0.00", true},
+		{"¥0.00", true},
+		{"¥-0.12", true},
+		{"$-0.05", true},
+		{"¥0.00 $0.00", true},
+		{"0.00 EUR", true},
+		{"$0.01", false},
+		{"¥40.75", false},
+		{"¥0.00 $5.00", false},
+		{"$NaN", false},
+		{"$-Inf", false},
+		{"unlimited", false},
+		{"EUR", false},
+		{"0.00 credits", false},
+	}
+	for _, tc := range cases {
+		if got := BalanceDepleted(tc.in); got != tc.want {
+			t.Errorf("BalanceDepleted(%q) = %v, want %v", tc.in, got, tc.want)
+		}
+	}
+}
+
 // A new day moves yesterday's folder into the closed set and resets today's
 // counts — on the process that kept yesterday's answer, on a fresh one, and
 // with a row of the new day beside the old ones (#538).

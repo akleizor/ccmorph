@@ -3,6 +3,7 @@ package quota
 import (
 	"encoding/json"
 	"fmt"
+	"math"
 	"net/http"
 	"net/url"
 	"reflect"
@@ -101,6 +102,47 @@ func money(amount float64, currency string) string {
 		return fmt.Sprintf("$%.2f", amount)
 	}
 	return fmt.Sprintf("%.2f %s", amount, currency)
+}
+
+// BalanceDepleted reports whether a formatted balance string from money()
+// (e.g. "$0.00", "¥0.00", "¥0.00 $0.00", "0.00 EUR", "$-0.05") proves every
+// reported wallet is at or below zero. Empty, non-finite, or unrecognised
+// strings return false so routing fails open when balance is unknown.
+func BalanceDepleted(balance string) bool {
+	fields := strings.Fields(balance)
+	if len(fields) == 0 {
+		return false
+	}
+	found := false
+	for _, tok := range fields {
+		v, err := strconv.ParseFloat(strings.TrimLeft(tok, "$¥"), 64)
+		if err != nil {
+			if !isCurrencyCode(tok) {
+				return false
+			}
+			continue
+		}
+		if math.IsNaN(v) || math.IsInf(v, 0) {
+			return false
+		}
+		found = true
+		if v > 0 {
+			return false
+		}
+	}
+	return found
+}
+
+func isCurrencyCode(s string) bool {
+	if len(s) < 2 || len(s) > 4 {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		if s[i] < 'A' || s[i] > 'Z' {
+			return false
+		}
+	}
+	return true
 }
 
 var errUnreadable = fmt.Errorf("unreadable balance reply")
