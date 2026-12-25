@@ -2,6 +2,8 @@ package router
 
 import (
 	"bytes"
+	"errors"
+	"fmt"
 	"io"
 	"os"
 	"path/filepath"
@@ -9,6 +11,7 @@ import (
 	"testing"
 
 	"github.com/akleizor/ccmorph/util/modelid"
+	"github.com/akleizor/ccmorph/util/paths"
 )
 
 // dispatchEnv is an isolated router with two profiles of two families: "sub"
@@ -135,6 +138,54 @@ func TestNoDeciderSkipsTheClassificationCall(t *testing.T) {
 		if strings.Contains(n, "decider") {
 			t.Fatalf("NoDecider must not ask the decider at all: %+v", d.Notes)
 		}
+	}
+}
+
+func TestLaunchPolicyCheckRetriesOnceOnUsageStoreBusy(t *testing.T) {
+	orig := taskSpendUSD
+	t.Cleanup(func() { taskSpendUSD = orig })
+
+	// Transient store-busy on attempt 1 clears on attempt 2 and sets remaining budget.
+	calls := 0
+	taskSpendUSD = func(task string) (float64, error) {
+		calls++
+		if calls == 1 {
+			return 0, fmt.Errorf("usage store busy: %w", paths.ErrUsageStoreBusy)
+		}
+		return 1.25, nil
+	}
+	p := launchPolicy{task: "build", budget: 5.0}
+	if out := p.check(); out != nil {
+		t.Fatalf("transient store busy should recover on retry, got %+v", out)
+	}
+	if calls != 2 || p.remaining != 3.75 {
+		t.Fatalf("calls=%d remaining=%v, want 2 and 3.75", calls, p.remaining)
+	}
+
+	// Persistent store-busy still fails closed after the single retry.
+	calls = 0
+	taskSpendUSD = func(task string) (float64, error) {
+		calls++
+		return 0, fmt.Errorf("usage store busy: %w", paths.ErrUsageStoreBusy)
+	}
+	if out := p.check(); out == nil || out.Status != 1 || !strings.Contains(out.Err, "task_spend_unavailable:") {
+		t.Fatalf("persistent store busy must fail closed, got %+v", out)
+	}
+	if calls != 2 {
+		t.Fatalf("persistent store busy calls=%d, want 2", calls)
+	}
+
+	// Non-busy errors are not retried.
+	calls = 0
+	taskSpendUSD = func(task string) (float64, error) {
+		calls++
+		return 0, errors.New("corrupt receipt")
+	}
+	if out := p.check(); out == nil || out.Status != 1 {
+		t.Fatalf("non-busy error must fail immediately, got %+v", out)
+	}
+	if calls != 1 {
+		t.Fatalf("non-busy error calls=%d, want 1", calls)
 	}
 }
 

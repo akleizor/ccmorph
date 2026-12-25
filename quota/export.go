@@ -69,13 +69,13 @@ const (
 	// its own project folders into — those are never reconciled. ccusage reads
 	// day files only, so a file with another name is invisible to it.
 	exportMarker = ".ccmorph-export"
+)
+
+var (
 	// exportLockWait bounds the wait for the store's shared lock: a compaction
 	// holds the exclusive lock across its whole run, and an export queued
 	// behind it is the hang INTENT 8 forbids.
 	exportLockWait = paths.UsageLockWait
-)
-
-var (
 	// exportUnsafe is what a profile name may not carry into a folder name and
 	// the project label ccusage prints (#383).
 	exportUnsafe = regexp.MustCompile(`[^A-Za-z0-9._-]`)
@@ -87,11 +87,15 @@ var (
 var exportBuckets = [4]string{"input_tokens", "cache_creation_input_tokens", "cache_read_input_tokens", "output_tokens"}
 
 // exportFault is a refusal told as `usage-export: <message>` with exit 1.
-type exportFault struct{ msg string }
+type exportFault struct {
+	msg string
+	err error
+}
 
 func (e *exportFault) Error() string { return e.msg }
+func (e *exportFault) Unwrap() error { return e.err }
 
-func faultf(format string, a ...any) error { return &exportFault{fmt.Sprintf(format, a...)} }
+func faultf(format string, a ...any) error { return &exportFault{msg: fmt.Sprintf(format, a...)} }
 
 // exportStats is what one run counts; the report prints it.
 type exportStats struct {
@@ -332,7 +336,7 @@ func exportErr(err error) error {
 	if errors.As(err, &f) {
 		return err
 	}
-	return &exportFault{exportPlain(err)}
+	return &exportFault{msg: exportPlain(err)}
 }
 
 // exportClaimed is whether a projects/ folder is this exporter's to reconcile:
@@ -392,7 +396,7 @@ func exportReceipts(root string, since time.Time, notes shim.ReceiptNotes) ([]sh
 	lock, err := paths.UsageStoreLockWithin(root, false, exportLockWait)
 	switch {
 	case errors.Is(err, paths.ErrUsageStoreBusy):
-		return nil, faultf("usage store busy; retry after compaction finishes")
+		return nil, &exportFault{msg: "usage store busy; retry after compaction finishes", err: err}
 	case errors.Is(err, fs.ErrNotExist):
 		// Before the first session the store folder itself does not exist
 		// (#647): nothing to read, and a reader leaves no trace.
