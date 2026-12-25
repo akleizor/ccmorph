@@ -14,7 +14,6 @@ import (
 	"os/exec"
 	"os/signal"
 	"path/filepath"
-	"regexp"
 	"runtime/debug"
 	"slices"
 	"strconv"
@@ -23,6 +22,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/akleizor/ccmorph/ordjson"
 	"github.com/akleizor/ccmorph/profile"
 	"github.com/akleizor/ccmorph/util"
 	"github.com/akleizor/ccmorph/util/paths"
@@ -545,10 +545,8 @@ func (l *launcher) configStoreQ(verb, name, key string) (string, int) {
 	return l.storeCall(verb, name, key, io.Discard)
 }
 
-var digits = regexp.MustCompile(`^[0-9]+$`)
-
 func posInt(s string) (int64, bool) {
-	if !digits.MatchString(s) {
+	if !ordjson.IsDigits(s) {
 		return 0, false
 	}
 	n, err := strconv.ParseInt(s, 10, 64)

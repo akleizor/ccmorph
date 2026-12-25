@@ -1063,9 +1063,6 @@ func build(profileName string, canonical, layerIn, saved *obj, strip, mapping ma
 		var ms *obj
 		for _, m := range keys {
 			win := modelACW[m]
-			if win < 100_000 {
-				continue
-			}
 			// A user-set top-level autoCompactWindow already caps every model
 			// whose real limit is at or above it; only smaller models need a
 			// per-model entry to tighten compaction below the top-level cap.

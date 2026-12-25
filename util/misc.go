@@ -363,8 +363,6 @@ func chatModel(m any) (string, bool) {
 	return id, ok && id != ""
 }
 
-func isExcluded(fields map[string]string, id string) bool { return ctxwindow.IsExcluded(fields, id) }
-
 // ModelsFilteredJSON is the listing with only the chat-capable, non-excluded rows
 // left, as JSON; false when the conf or listing cannot be read.
 func ModelsFilteredJSON(conf, body string) (string, bool) {
@@ -382,7 +380,7 @@ func ModelsFilteredJSON(conf, body string) (string, bool) {
 	}
 	allowed := map[string]bool{}
 	for _, m := range entries {
-		if id, ok := chatModel(m); ok && !isExcluded(fields, id) {
+		if id, ok := chatModel(m); ok && !ctxwindow.IsExcluded(fields, id) {
 			allowed[id] = true
 		}
 	}
@@ -857,7 +855,7 @@ func gwModelsDoc(payload any, fields map[string]string) ([]ModelRow, bool) {
 	var rows []ModelRow
 	for _, m := range entries {
 		id, ok := chatModel(m)
-		if !ok || isExcluded(fields, id) {
+		if !ok || ctxwindow.IsExcluded(fields, id) {
 			continue
 		}
 		label := ""
