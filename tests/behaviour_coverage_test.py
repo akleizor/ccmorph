@@ -2402,6 +2402,66 @@ def test_router_dispatch_dry_run_leaves_no_route(box, enabled, history, mode):
     assert 'accepted fail' in page.stdout and 'accepted pass' not in page.stdout, page.stdout
 
 
+def _router_slo_row(index, outcome, dispatch_id=None, attempt=1):
+    row = {'id': f'route-{index}', 'ts': time.time(), 'domain': 'code', 'tier': 'mid',
+           'profile': 'gw', 'model': 'gpt-test', 'family': 'gpt', 'effort': 'medium',
+           'outcome': outcome}
+    if dispatch_id is not None:
+        row['dispatch_id'] = dispatch_id
+        row['attempt'] = attempt
+    if outcome != 'completed':
+        row['failure'] = 'quota'
+    return row
+
+
+def _write_router_ledger(box, rows):
+    store = _router_state(box)
+    store.mkdir(parents=True, exist_ok=True)
+    (store / 'ledger.jsonl').write_text(
+        ''.join(json.dumps(row) + '\n' for row in rows))
+
+
+def test_router_report_slo_fails_collapsed_pass_rate_and_passes_failover_recovery(box):
+    """`router report` must gate a pass-rate collapse at the 20% threshold,
+    pass at or below it, and count failover retries by logical dispatch so a
+    recovered dispatch does not lower the pass rate."""
+    box.env['XDG_STATE_HOME'] = str(box.home / '.local/state')
+    box.env.pop('MODEL_WINDOW_PROFILE_CONF', None)
+    box.conf('gw', _api_conf('gpt-test'))
+
+    collapsed = [_router_slo_row(i, 'completed' if i < 13 else 'error', f'dispatch-{i}')
+                 for i in range(100)]
+    _write_router_ledger(box, collapsed)
+    page = box.run('router', 'report', '--since', '24h')
+    assert page.returncode == 1, (page.stdout, page.stderr)
+    assert 'FAIL: 87/100 finished routes failed (exceeds 20%)' in page.stdout, page.stdout
+
+    at_threshold = [_router_slo_row(i, 'completed' if i < 4 else 'error', f'dispatch-{i}')
+                    for i in range(5)]
+    _write_router_ledger(box, at_threshold)
+    page = box.run('router', 'report', '--since', '24h')
+    assert page.returncode == 0, (page.stdout, page.stderr)
+    assert 'FAIL:' not in page.stdout, page.stdout
+
+    over_threshold = [_router_slo_row(i, 'completed' if i < 3 else 'error', f'dispatch-{i}')
+                      for i in range(5)]
+    _write_router_ledger(box, over_threshold)
+    page = box.run('router', 'report', '--since', '24h')
+    assert page.returncode == 1, (page.stdout, page.stderr)
+    assert 'FAIL: 2/5 finished routes failed (exceeds 20%)' in page.stdout, page.stdout
+
+    recovered = []
+    for i in range(10):
+        recovered.append(_router_slo_row(i * 2, 'error', f'dispatch-{i}', attempt=1))
+        recovered.append(_router_slo_row(i * 2 + 1, 'completed', f'dispatch-{i}', attempt=2))
+    _write_router_ledger(box, recovered)
+    page = box.run('router', 'report', '--since', '24h')
+    assert page.returncode == 0, (page.stdout, page.stderr)
+    assert ('dispatches: 10 finished (10 passed, 0 failed); attempts: 20 (10 failed)'
+            in page.stdout), page.stdout
+    assert 'FAIL:' not in page.stdout, page.stdout
+
+
 def test_list_and_inspect_say_where_the_model_came_from_gh_862(box):
     # GH-862: list and inspect showed a model taken from ~/.claude/settings.json
     # as the profile's own; both now name where it came from, and saving a model
