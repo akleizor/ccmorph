@@ -477,11 +477,10 @@ func TestARemovedRoleKeyIsNotLaidOutWithTheModelKeys(t *testing.T) {
 
 func TestAContextWriteLandsTheFileInCanonicalLayout(t *testing.T) {
 	e := setup(t)
-	conf := filepath.Join(e.root, "p.conf")
+	conf := filepath.Join(e.state, "p.conf")
 	write(t, conf, "model=m\ntype=apikey\napi_key=k\n")
-	v := "5000"
-	if ok, err := ReplaceFields(conf, []Field{{"context_window.m", &v}}, nil); !ok || err != nil {
-		t.Fatal("replace failed")
+	if err := SetContext("p", "m", "5000"); err != nil {
+		t.Fatalf("SetContext failed: %v", err)
 	}
 	if got := read(t, conf); got != "type=apikey\napi_key=k\n\nmodel=m\n\ncontext_window.m=5000\n" {
 		t.Fatalf("got %q", got)

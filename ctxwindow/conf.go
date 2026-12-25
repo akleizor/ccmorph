@@ -834,23 +834,14 @@ type Field struct {
 
 func str(s string) *string { return &s }
 
-// ReplaceFields rewrites path with the given fields and lays it out canonically.
-// With expected, it gives up (false) if the file changed since.
-func ReplaceFields(path string, fields []Field, expected *Identity) (bool, error) {
-	text, err := confText(path)
-	if err != nil {
-		return false, err
-	}
-	return replaceFields(path, text, fields, expected)
-}
-
 // errConfChanged is the sentinel replaceFields' guard returns when the conf
 // changed under the rewrite: the write gives up with no error, and the caller
 // learns the file was not its to replace.
 var errConfChanged = errors.New("conf changed since it was read")
 
-// replaceFields is ReplaceFields over conf text the caller already read; it
-// reads the conf's mode and re-checks its identity, nothing else.
+// replaceFields rewrites path with fields over conf text the caller already
+// read and lays it out canonically; it reads the conf's mode and re-checks its
+// identity, giving up (false) if the file changed since expected.
 func replaceFields(path, text string, fields []Field, expected *Identity) (bool, error) {
 	fi, err := os.Stat(path)
 	if err != nil {
@@ -1069,16 +1060,15 @@ func SetContext(profile, model, value string) error {
 		return errors.New("context tokens must be a positive integer of at most 10 digits, with an optional k or m suffix (for example 100000, 100k or 2m), or auto")
 	}
 	return profileLock(profile, func() error {
-		expected := ProfileIdentity(profile)
 		path, err := ProfilePath(profile)
 		if err != nil {
 			return err
 		}
-		_, fields, err := ReadConf(path)
+		snap, err := snapshotOf(path)
 		if err != nil {
 			return err
 		}
-		switch fields["type"] {
+		switch snap.Fields["type"] {
 		case "apikey", "proxy", "provider":
 		default:
 			return errors.New("context overrides apply to routed profiles")
@@ -1087,7 +1077,7 @@ func SetContext(profile, model, value string) error {
 		if ok {
 			f.Value = str(strconv.FormatInt(parsed, 10))
 		}
-		replaced, err := ReplaceFields(path, []Field{f}, expected)
+		replaced, err := replaceFields(path, snap.Text, []Field{f}, snap.ID)
 		if err == nil && !replaced {
 			err = errors.New("profile changed while setting context; retry")
 		}
