@@ -318,3 +318,38 @@ func TestGatewayRowWithNoBilledCostIsPricedFromTheVendor(t *testing.T) {
 		t.Fatal("a model no provider lists stays unpriced")
 	}
 }
+
+func TestCachedOwnedPriceBookMemoizesUnchangedDiskSlice(t *testing.T) {
+	dir := stateHome(t)
+	seedOwnedPrices(t, dir, "any", map[string]price{"m1": {Input: 3, Output: 15}})
+
+	var reads atomic.Int32
+	orig := priceCacheReadFile
+	priceCacheReadFile = func(name string) ([]byte, error) {
+		reads.Add(1)
+		return orig(name)
+	}
+	t.Cleanup(func() { priceCacheReadFile = orig })
+
+	in, out, ok := CachedOwnedPriceBook("").Lookup("m1")
+	if !ok || in != 3 || out != 15 {
+		t.Fatalf("first lookup = (%v, %v, %v), want (3, 15, true)", in, out, ok)
+	}
+	in, out, ok = CachedOwnedPriceBook("").Lookup("m1")
+	if !ok || in != 3 || out != 15 {
+		t.Fatalf("second lookup = (%v, %v, %v), want (3, 15, true)", in, out, ok)
+	}
+	if got := reads.Load(); got != 1 {
+		t.Fatalf("disk price file read %d times for unchanged file, want 1", got)
+	}
+
+	// An atomic rewrite replaces the file's inode/stamp and invalidates the memo.
+	seedOwnedPrices(t, dir, "any", map[string]price{"m1": {Input: 5, Output: 25}})
+	in, out, ok = CachedOwnedPriceBook("").Lookup("m1")
+	if !ok || in != 5 || out != 25 {
+		t.Fatalf("post-rewrite lookup = (%v, %v, %v), want (5, 25, true)", in, out, ok)
+	}
+	if got := reads.Load(); got != 2 {
+		t.Fatalf("disk price file read %d times after rewrite, want 2", got)
+	}
+}
