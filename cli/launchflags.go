@@ -12,14 +12,16 @@ import (
 // passed --dangerously-skip-permissions, --permission-mode, or --restricted),
 // Minimal (caller explicitly passed --bare or --safe-mode), UserAutoCompact
 // (caller explicitly passed --autocompact), Background (caller explicitly
-// passed --bg or --background), Resuming (any spelling that resumes a
-// conversation instead of starting one) and Drop (the 1-based indexes of
-// `--model -i` pairs to remove, highest first).
+// passed --bg or --background), FallbackModels (comma-separated entries from
+// --fallback-model), Resuming (any spelling that resumes a conversation instead
+// of starting one) and Drop (the 1-based indexes of `--model -i` pairs to
+// remove, highest first).
 type launchFlags struct {
 	Model, Resume, Effort                              string
 	UserModel, SkipModel, AskMissingModel, Interactive bool
 	UserEffort, UserPermission, Resuming               bool
 	Minimal, UserAutoCompact, Background               bool
+	FallbackModels                                     []string
 	Relay                                              []string
 	Drop                                               []int
 }
@@ -51,7 +53,7 @@ func stepLaunch(argv []string, arity map[string]string, at int) launchStep {
 	switch {
 	case a == "--":
 		return launchStep{opt: "--", wide: 1}
-	case a == "--model" || a == "--effort" || a == "--permission-mode" || a == "--autocompact":
+	case a == "--model" || a == "--effort" || a == "--permission-mode" || a == "--autocompact" || a == "--fallback-model":
 		// #356: the value is the person's own decision, so anything that is
 		// neither empty nor the separator is the value, flag-shaped or not.
 		if hasNext && next != "" && next != "--" {
@@ -59,7 +61,7 @@ func stepLaunch(argv []string, arity map[string]string, at int) launchStep {
 		}
 		return launchStep{opt: a, wide: 1}
 	case strings.HasPrefix(a, "--model=") || strings.HasPrefix(a, "--effort=") || strings.HasPrefix(a, "--permission-mode=") ||
-		strings.HasPrefix(a, "--autocompact=") ||
+		strings.HasPrefix(a, "--autocompact=") || strings.HasPrefix(a, "--fallback-model=") ||
 		strings.HasPrefix(a, "--resume=") || strings.HasPrefix(a, "--from-pr=") || strings.HasPrefix(a, "--print="):
 		opt, value, _ := strings.Cut(a, "=")
 		return launchStep{opt: opt, value: value, inside: true, wide: 1}
@@ -139,6 +141,12 @@ func parseLaunchFlags(routed bool, argv []string, arity map[string]string) (laun
 			f.Minimal = true
 		case s.opt == "--autocompact":
 			f.UserAutoCompact = true
+		case s.opt == "--fallback-model":
+			for _, part := range strings.Split(s.value, ",") {
+				if m := strings.TrimSpace(part); m != "" {
+					f.FallbackModels = append(f.FallbackModels, m)
+				}
+			}
 		case s.opt == "-r" || s.opt == "--resume":
 			f.AskMissingModel, f.Resuming = false, true
 			// The = spelling carries its value inside the token, empty or not:
