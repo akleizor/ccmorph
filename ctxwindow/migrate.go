@@ -1,13 +1,14 @@
 package ctxwindow
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"io"
 	"os"
 	"path/filepath"
 	"strings"
-	"syscall"
+	"time"
 
 	"github.com/akleizor/ccmorph/profile"
 	"github.com/akleizor/ccmorph/util/modelid"
@@ -162,8 +163,17 @@ func MigrationPreview() (string, error) {
 	return jsonString(map[string]any{"source": legacy, "profiles": ps, "unattributed_entries": unresolved}), nil
 }
 
+// MigrateTimeout bounds both `model-window --migrate` and the launcher's
+// automatic context-state migration so a held lock cannot stall startup.
+const MigrateTimeout = 30 * time.Second
+
 // Migrate folds the legacy registry and per-profile caches into each profile's conf.
 func Migrate(stderr io.Writer) (int, error) {
+	return MigrateCtx(context.Background(), stderr)
+}
+
+// MigrateCtx is Migrate honouring ctx across lock waits and per-profile writes.
+func MigrateCtx(ctx context.Context, stderr io.Writer) (int, error) {
 	state := StateDir()
 	if !paths.IsDir(state) {
 		return 0, nil
@@ -173,13 +183,21 @@ func Migrate(stderr io.Writer) (int, error) {
 		return 0, err
 	}
 	defer lock.Close()
-	if err := syscall.Flock(int(lock.Fd()), syscall.LOCK_EX); err != nil {
-		return 0, err
+	if err := flockCtx(ctx, lock); err != nil {
+		return 0, wrapMigrateErr(err)
 	}
-	return migrateLocked(state, stderr)
+	code, err := migrateLocked(ctx, state, stderr)
+	return code, wrapMigrateErr(err)
 }
 
-func migrateLocked(state string, stderr io.Writer) (int, error) {
+func wrapMigrateErr(err error) error {
+	if errors.Is(err, context.DeadlineExceeded) {
+		return errors.New("context migration exceeded 30 seconds; retry to finish from retained backups")
+	}
+	return err
+}
+
+func migrateLocked(ctx context.Context, state string, stderr io.Writer) (int, error) {
 	legacy := legacyPath(state)
 	root := cacheRoot()
 	var caches []string
@@ -191,7 +209,7 @@ func migrateLocked(state string, stderr io.Writer) (int, error) {
 			}
 		}
 	}
-	moved, err := moveInlineDiscovered(state, stderr)
+	moved, err := moveInlineDiscovered(ctx, state, stderr)
 	if err != nil {
 		return 0, err
 	}
@@ -234,6 +252,9 @@ func migrateLocked(state string, stderr io.Writer) (int, error) {
 		}
 	}
 	for _, profile := range profiles {
+		if err := ctx.Err(); err != nil {
+			return 0, err
+		}
 		expected := ProfileIdentity(profile)
 		cache := filepath.Join(root, profile, "cache/context-window")
 		values := map[string]int64{}
@@ -257,15 +278,21 @@ func migrateLocked(state string, stderr io.Writer) (int, error) {
 			}
 		}
 		if len(values) > 0 {
-			saved, err := SaveDiscovered(profile, values, expected, false, nil, nil)
+			saved, err := SaveDiscoveredCtx(ctx, profile, values, expected, false, nil, nil)
 			if err != nil {
 				return 0, err
+			}
+			if ctx.Err() != nil {
+				return 0, ctx.Err()
 			}
 			if !saved {
 				fmt.Fprintf(stderr, "Migration paused: profile '%s' changed. Legacy files retained; retry migration.\n", profile)
 				return 1, nil
 			}
 		}
+	}
+	if err := ctx.Err(); err != nil {
+		return 0, err
 	}
 	unresolved := 0
 	for _, e := range entries {
@@ -332,15 +359,18 @@ func RecoverCacheBackups(stderr io.Writer) (int, error) {
 // moveInlineDiscovered moves each conf's inline context_discovered line to its
 // models.json and removes the retired <name>.conf.lock files. It returns how
 // many profiles moved.
-func moveInlineDiscovered(state string, stderr io.Writer) (int, error) {
+func moveInlineDiscovered(ctx context.Context, state string, stderr io.Writer) (int, error) {
 	moved := 0
 	for _, conf := range confScan(state) {
+		if err := ctx.Err(); err != nil {
+			return moved, err
+		}
 		s := stem(conf)
 		if paths.IsSymlink(conf) || !ValidProfileName(s) {
 			continue
 		}
 		os.Remove(conf + ".lock")
-		err := profileLock(s, func() error {
+		_, err := ProfileLockCtx(ctx, s, func() error {
 			// One read inside the lock carries the identity to check, the
 			// fields to move and the text to rewrite: text read before the
 			// lock can be older than a writer that held it meanwhile, and
@@ -371,6 +401,9 @@ func moveInlineDiscovered(state string, stderr io.Writer) (int, error) {
 			return err
 		})
 		if err != nil {
+			return moved, err
+		}
+		if err := ctx.Err(); err != nil {
 			return moved, err
 		}
 	}

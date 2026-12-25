@@ -5,10 +5,13 @@ package cli
 // launch without spawning ccmorph-core.
 
 import (
+	"bytes"
+	"context"
 	"fmt"
 	"io"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 
 	"github.com/akleizor/ccmorph/ctxwindow"
@@ -88,20 +91,35 @@ func (l *launcher) legacyContextState() (legacy []string, plain bool) {
 	return legacy, plain
 }
 
-// migrateContextPaths runs the context migration when any legacy path remains.
+// migrateContextPaths runs the context migration in-process when any legacy path remains.
 func (l *launcher) migrateContextPaths(legacy []string) bool {
-	for _, p := range legacy {
-		if paths.Lexists(p) {
-			// A migration that ran is silent; one that failed passes on the
-			// core's reason, the one a person needs to fix it.
-			_, notes, rc := l.core([]string{"CCMORPH_STATE_DIR=" + l.dir}, "", "model-window", "--migrate")
-			if rc != 0 {
-				io.WriteString(os.Stderr, notes)
-				l.err("context migration incomplete; original data kept for retry")
-				return false
-			}
-			return true
+	if !slices.ContainsFunc(legacy, paths.Lexists) {
+		return true
+	}
+	// A migration that ran is silent; one that failed passes on the
+	// migration's reason, the one a person needs to fix it.
+	var notes bytes.Buffer
+	type migrateResult struct {
+		code int
+		err  error
+	}
+	res, ok := try(l, "model-window", func() migrateResult {
+		ctx, cancel := context.WithTimeout(context.Background(), ctxwindow.MigrateTimeout)
+		defer cancel()
+		var out migrateResult
+		withEnv([]string{"CCMORPH_STATE_DIR=" + l.dir}, []string{"MODEL_WINDOW_PROFILE_CONF"}, func() {
+			out.code, out.err = ctxwindow.MigrateCtx(ctx, &notes)
+		})
+		return out
+	})
+	l.storeReads = nil
+	if !ok || res.err != nil || res.code != 0 {
+		io.WriteString(os.Stderr, notes.String())
+		if res.err != nil {
+			fmt.Fprintf(os.Stderr, "ccmorph: %s\n", res.err)
 		}
+		l.err("context migration incomplete; original data kept for retry")
+		return false
 	}
 	return true
 }
