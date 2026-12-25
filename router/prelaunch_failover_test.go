@@ -743,3 +743,51 @@ echo '{"type":"result","is_error":false,"result":"ok-'$2'","usage":{"input_token
 		}
 	}
 }
+
+func TestPinnedPairDoesNotRetrySameRouteOnAuthOrQuotaRefusal(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		errText  string
+		wantFail string
+	}{
+		{"auth refusal", "ccmorph: sub is not signed in — run 'ccmorph login sub'", "auth"},
+		{"quota refusal", "429 You have reached your usage limit", "quota"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			root := hookEnv(t, true)
+			if err := os.WriteFile(filepath.Join(root, "pinned.conf"),
+				[]byte("type=apikey\nbase_url=https://pinned.example\nmodel=m-pin\napi_key=test-key\n"), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			if err := writeJSON(ConfigPath(), Config{
+				Enabled:  true,
+				Profiles: map[string]ProfileConfig{"pinned": {Class: "subscription", Disabled: true}},
+			}); err != nil {
+				t.Fatal(err)
+			}
+			countFile := filepath.Join(t.TempDir(), "runs")
+			fakeWorker(t, `echo 1 >> '`+countFile+`'
+echo '`+tc.errText+`' >&2
+exit 1`)
+
+			out := Dispatch(context.Background(), Request{
+				Prompt: "pin test", Domain: "code", Tier: "mid",
+				Profile: "pinned", Model: "m-pin", NoDecider: true,
+			}, "")
+			if out.Status == 0 {
+				t.Fatalf("expected non-zero status on %s", tc.name)
+			}
+			raw, err := os.ReadFile(countFile)
+			if err != nil {
+				t.Fatalf("read countFile: %v", err)
+			}
+			if runs := strings.Count(string(raw), "\n"); runs != 1 {
+				t.Fatalf("pinned pair ran %d times on %s, want exactly 1", runs, tc.name)
+			}
+			rows := readRows(ledgerPath())
+			if len(rows) != 1 || rows[0]["failure"] != tc.wantFail {
+				t.Fatalf("ledger rows = %+v, want 1 row with failure=%q", rows, tc.wantFail)
+			}
+		})
+	}
+}
