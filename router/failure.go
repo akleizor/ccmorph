@@ -97,6 +97,14 @@ func parseRetryAfter(text string) float64 {
 	return v
 }
 
+// isUpstreamTransient reports whether the failure text or structured API error
+// indicates an upstream 5xx/overload/transport outage (reused by both
+// --resume-on-transient and pre-start model-scoped failover).
+func isUpstreamTransient(text, apiError string) bool {
+	return transientError.MatchString(text) || transientError.MatchString(apiError) ||
+		slices.Contains([]string{"rate_limit", "server_error", "overloaded"}, apiError)
+}
+
 // isPrelaunchError reports whether ccmorph itself failed before Claude Code
 // produced any output or stream events (dead bridge, unreachable gateway,
 // adapter startup failure).
@@ -147,8 +155,7 @@ func classifyWorkerFailure(c Config, w workerRun, resume bool) ClassifiedFailure
 		if resume && !balanceExhausted.MatchString(fullText) &&
 			!effortUnsupportedRE.MatchString(fullText) &&
 			!modelUnsupportedRE.MatchString(fullText) &&
-			(transientError.MatchString(text) || transientError.MatchString(w.apiError) ||
-				slices.Contains([]string{"rate_limit", "server_error", "overloaded"}, w.apiError)) {
+			isUpstreamTransient(text, w.apiError) {
 			return ClassifiedFailure{Cause: CauseTransient, Scope: ScopeNone, Phase: phase, LegacyKind: "transient"}
 		}
 	}
@@ -162,6 +169,10 @@ func classifyWorkerFailure(c Config, w workerRun, resume bool) ClassifiedFailure
 	// the failing provider and fail over safely.
 	if cf.Cause == CauseError && isPrelaunchError(w) {
 		cf.Scope = ScopeProvider
+		cf.Failover = true
+	} else if cf.Cause == CauseError && cf.Phase == PhaseNotStarted && isUpstreamTransient(text, w.apiError) {
+		// Upstream 5xx/overload/transport failure confirmed before any turn,
+		// token, or tool ran: keep backoff scoped to this model and fail over.
 		cf.Failover = true
 	}
 	return cf

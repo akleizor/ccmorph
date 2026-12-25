@@ -99,8 +99,75 @@ func TestStreamParsedErrorWithProgressStderrStaysModelScoped(t *testing.T) {
 		errText:      "ccmorph: connecting to 'gw' (up to 10s, Ctrl-C to cancel)\n",
 	}
 	cf := classifyWorkerFailure(Config{}, w, false)
-	if cf.Cause != CauseError || cf.Scope != ScopeModel || cf.Failover {
-		t.Fatalf("parsed stream error with launcher progress stderr must stay model-scoped: %+v", cf)
+	if cf.Cause != CauseError || cf.Scope != ScopeModel || !cf.Failover {
+		t.Fatalf("pre-start 500 with launcher progress stderr must stay model-scoped and fail over: %+v", cf)
+	}
+	// Non-transient pre-start 400 stays non-failover and model-scoped.
+	w400 := workerRun{
+		status:       1,
+		streamParsed: true,
+		isError:      true,
+		answer:       "API Error: 400 invalid parameter",
+		errText:      "ccmorph: connecting to 'gw' (up to 10s, Ctrl-C to cancel)\n",
+	}
+	if cf400 := classifyWorkerFailure(Config{}, w400, false); cf400.Scope != ScopeModel || cf400.Failover {
+		t.Fatalf("non-transient 400 must not fail over: %+v", cf400)
+	}
+	// Once inference started (tokens/turn), a 503 must never fail over.
+	wStarted := workerRun{
+		status:       1,
+		streamParsed: true,
+		isError:      true,
+		realTurns:    1,
+		answer:       "API Error: 503 Service Unavailable",
+	}
+	if cfStarted := classifyWorkerFailure(Config{}, wStarted, false); cfStarted.Phase != PhaseStarted || cfStarted.Failover {
+		t.Fatalf("started worker 503 must not fail over: %+v", cfStarted)
+	}
+}
+
+func TestPrestartUpstream503FailsOverAndBacksOffModelOnly(t *testing.T) {
+	root := hookEnv(t, true)
+	for _, tc := range []struct{ name, model string }{{"gw1", "m-503"}, {"gw2", "m-ok"}} {
+		if err := os.WriteFile(filepath.Join(root, tc.name+".conf"),
+			[]byte("type=apikey\nbase_url=https://"+tc.name+".example\nmodel="+tc.model+"\napi_key=test-key\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := writeJSON(ConfigPath(), Config{
+		Enabled: true,
+		Order:   []string{"m-503", "m-ok"},
+		Profiles: map[string]ProfileConfig{
+			"gw1": {Class: "free"},
+			"gw2": {Class: "free"},
+		},
+		Labels: map[string]Label{
+			"m-503": {Family: "glm", Tier: "mid", Source: "config"},
+			"m-ok":  {Family: "gemini", Tier: "mid", Source: "config"},
+		},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	fakeWorker(t, `if [ "$2" = "gw1" ]; then
+  echo '{"type":"result","is_error":true,"result":"API Error: 503 Service Unavailable","usage":{"input_tokens":0,"output_tokens":0}}'
+  exit 1
+fi
+echo '{"type":"assistant","message":{"model":"'$4'","stop_reason":"end_turn","content":[{"type":"text","text":"recovered-after-503"}]}}'
+echo '{"type":"result","is_error":false,"result":"recovered-after-503","usage":{"input_tokens":10,"output_tokens":5}}'`)
+
+	var out, errOut bytes.Buffer
+	if code := Main([]string{"dispatch", "--domain", "code", "--tier", "mid", "--no-decider", "check route"},
+		strings.NewReader(""), &out, &errOut); code != 0 {
+		t.Fatalf("dispatch failed: exit %d err %q", code, errOut.String())
+	}
+	if out.String() != "recovered-after-503" {
+		t.Fatalf("out = %q, want recovered-after-503", out.String())
+	}
+	if !isAvailabilityBlocked("gw1/m-503", nowSec()) {
+		t.Fatalf("expected gw1/m-503 to be backed off")
+	}
+	if isAvailabilityBlocked("gw1", nowSec()) {
+		t.Fatalf("503 on one model must not back off whole provider gw1")
 	}
 }
 
