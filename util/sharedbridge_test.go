@@ -533,11 +533,14 @@ func coreCopy(t *testing.T) string {
 		t.Fatal(err)
 	}
 	defer src.Close()
+	syscall.ForkLock.Lock()
+	defer syscall.ForkLock.Unlock()
 	dst, err := os.OpenFile(core, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o755)
 	if err != nil {
 		t.Fatal(err)
 	}
 	if _, err := io.Copy(dst, src); err != nil {
+		_ = dst.Close()
 		t.Fatal(err)
 	}
 	if err := dst.Close(); err != nil {
