@@ -153,14 +153,15 @@ func Serve(args []string) int {
 				case <-baseCtx.Done():
 					return
 				case <-ticker.C:
-					if util.BridgeRecordsTmp(*bridgeState, *tmp) {
+					recorded, ok := util.BridgeRecordedTmp(*bridgeState)
+					if ok && *tmp != "" && recorded == *tmp {
 						seenOwn = true
 						supersededAt = time.Time{}
 						continue
 					}
 					// Never self-retire before this bridge has been recorded at
 					// least once (e.g. while start() is still finishing).
-					if !seenOwn || !util.BridgeSuperseded(*bridgeState, *tmp) {
+					if !seenOwn || !ok || *tmp == "" {
 						supersededAt = time.Time{}
 						continue
 					}
