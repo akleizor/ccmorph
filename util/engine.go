@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"math"
 	"os"
+	"path/filepath"
 	"regexp"
 	"sort"
 	"strconv"
@@ -187,19 +188,16 @@ func digitsInt(v string) int64 {
 	return n
 }
 
-// walls is the profile's probed windows, read from the conf at path.
+// walls is the profile's probed windows, read from the conf at path without
+// mutating process environment variables.
 func walls(profile, conf string) map[string]int64 {
-	old, had := os.LookupEnv("MODEL_WINDOW_PROFILE_CONF")
-	os.Setenv("MODEL_WINDOW_PROFILE_CONF", conf)
-	defer func() {
-		if had {
-			os.Setenv("MODEL_WINDOW_PROFILE_CONF", old)
-		} else {
-			os.Unsetenv("MODEL_WINDOW_PROFILE_CONF")
-		}
-	}()
-	w, _ := ctxwindow.ProfileWindows(profile)
-	return w
+	if !ctxwindow.ValidProfileName(profile) {
+		return nil
+	}
+	if conf != "" {
+		return ctxwindow.LoadInputs(filepath.Clean(conf)).Windows()
+	}
+	return ctxwindow.LoadInputs(filepath.Join(ctxwindow.StateDir(), profile+".conf")).Windows()
 }
 
 // bareID is the id the window registry knows an offered model by: the disguise
@@ -274,8 +272,14 @@ type HazardIn struct {
 // then one "<wall>\t<name>" row per model that dies before it compacts, largest
 // wall first. Nothing to say is nil.
 func hazardRows(in HazardIn) ([]string, error) {
+	return hazardRowsWith(in, nil, nil)
+}
+
+func hazardRowsWith(in HazardIn, doc *ordjson.Obj, getWalls func() map[string]int64) ([]string, error) {
 	budget, ceiling := digitsInt(in.Budget), digitsInt(in.Ceiling)
-	doc := settingscompose.MergedView(in.Sources)
+	if doc == nil {
+		doc = settingscompose.MergedView(in.Sources)
+	}
 	pctRaw := in.PctRaw
 	if !in.PctInEnv {
 		if env := asObj(getKey(doc, "env")); env != nil {
@@ -315,7 +319,12 @@ func hazardRows(in HazardIn) ([]string, error) {
 	if len(offered) == 0 {
 		return nil, nil
 	}
-	w := walls(in.Profile, in.Conf)
+	var w map[string]int64
+	if getWalls != nil {
+		w = getWalls()
+	} else {
+		w = walls(in.Profile, in.Conf)
+	}
 	sz := modelSizing{profile: in.Profile, walls: w, budget: budget, window: window, pct: pct, pinned: rawOut, no1m: in.No1m}
 	// Deduped on (bare, trigger) rather than the ceiling it came from: the wall
 	// is a function of the bare id and the verdict of (wall, trigger), so two

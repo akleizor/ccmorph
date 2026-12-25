@@ -26,7 +26,7 @@ func reverse(s string) string {
 // invariantRecords is the two warning blocks, each keeping its own failure rules.
 // The settings are loaded once, at the top: the model record and the walk read
 // the same file and must agree (#520).
-func invariantRecords(settings, conf, profile, maxOut, budgetRaw string, no1m bool, pct string) (records []record) {
+func invariantRecords(settings, profile, maxOut, budgetRaw string, no1m bool, pct string, getWalls func() map[string]int64) (records []record) {
 	v, err := loadJSON(settings)
 	var m any
 	if err == nil {
@@ -65,8 +65,8 @@ func invariantRecords(settings, conf, profile, maxOut, budgetRaw string, no1m bo
 		}
 	}
 	var lines []string
-	{
-		sz := modelSizing{profile: profile, walls: walls(profile, conf),
+	if len(entries) > 0 {
+		sz := modelSizing{profile: profile, walls: getWalls(),
 			budget: digitsInt(strings.TrimSpace(budgetRaw)), pct: pctPtr(pct),
 			pinned: digitsInt(maxOut), no1m: no1m}
 		for _, ev := range entries {
@@ -123,7 +123,8 @@ func LaunchDiagnostics(in DiagIn) (recs []Record) {
 
 	// A layer the merge cannot apply answers none of the env questions; the warnings
 	// below read settings.json themselves and still run.
-	merged := asObj(getKey(settingscompose.MergedView(layerPaths), "env"))
+	view := settingscompose.MergedView(layerPaths)
+	merged := asObj(getKey(view, "env"))
 	if merged == nil {
 		merged = ordjson.New()
 	}
@@ -166,9 +167,19 @@ func LaunchDiagnostics(in DiagIn) (recs []Record) {
 		}
 	}
 
+	var cachedWalls map[string]int64
+	haveWalls := false
+	getWalls := func() map[string]int64 {
+		if !haveWalls {
+			haveWalls = true
+			cachedWalls = walls(in.Profile, in.ProfileConf)
+		}
+		return cachedWalls
+	}
+
 	if runInvariant {
-		for _, r := range invariantRecords(in.Settings, in.ProfileConf, in.Profile,
-			strings.TrimSpace(in.MaxOut), in.Budget, in.No1m, pct) {
+		for _, r := range invariantRecords(in.Settings, in.Profile,
+			strings.TrimSpace(in.MaxOut), in.Budget, in.No1m, pct, getWalls) {
 			emit(r.kind, r.text)
 		}
 	}
@@ -176,23 +187,21 @@ func LaunchDiagnostics(in DiagIn) (recs []Record) {
 	if in.Hazard {
 		func() {
 			conf := in.ProfileConf
-			var srcs []string
 			anyFile := false
 			for _, p := range layerPaths {
 				if strings.TrimSpace(p) != "" {
-					srcs = append(srcs, p)
 					anyFile = anyFile || paths.IsFile(p)
 				}
 			}
 			if !anyFile || !paths.IsFile(conf) {
 				return
 			}
-			rows, err := hazardRows(HazardIn{
+			rows, err := hazardRowsWith(HazardIn{
 				Profile: in.Profile, Budget: in.Budget, Ceiling: in.Ceiling,
-				Sources: srcs, PctRaw: pct, RawOut: strings.TrimSpace(in.MaxOut),
+				PctRaw: pct, RawOut: strings.TrimSpace(in.MaxOut),
 				No1m: in.No1m, Conf: conf,
 				PctInEnv: in.PctInEnv || (!pctSet && pct != ""),
-			})
+			}, view, getWalls)
 			if err == nil {
 				emit("hazard", HazardMessage(rows, in.Withheld))
 			}
