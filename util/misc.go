@@ -618,15 +618,30 @@ func transcriptModelOf(r *ordjson.Obj) (string, bool) {
 
 const transcriptTailBytes = 256 << 10
 
+func openTranscript(path string) (f *os.File, real string, size int64, ok bool) {
+	real, err := filepath.EvalSymlinks(path)
+	if err != nil {
+		return nil, "", 0, false
+	}
+	f, size, ok = openOwnedRegular(real, os.Geteuid(), false)
+	if !ok {
+		return nil, "", 0, false
+	}
+	return f, real, size, true
+}
+
+// OpenTranscript resolves symlinks and opens a same-owner regular transcript
+// without blocking on FIFOs (#410).
+func OpenTranscript(path string) (*os.File, bool) {
+	f, _, _, ok := openTranscript(path)
+	return f, ok
+}
+
 // readTranscriptTail resolves symlinks and reads the last 256 KiB of a
 // same-owner regular transcript without blocking on FIFOs (#410). full is true
 // when the read covered the whole file from offset 0.
 func readTranscriptTail(path string) (b []byte, real string, full, ok bool) {
-	real, err := filepath.EvalSymlinks(path)
-	if err != nil {
-		return nil, "", false, false
-	}
-	f, size, ok := openOwnedRegular(real, os.Geteuid(), false)
+	f, real, size, ok := openTranscript(path)
 	if !ok {
 		return nil, "", false, false
 	}
@@ -638,7 +653,7 @@ func readTranscriptTail(path string) (b []byte, real string, full, ok bool) {
 	if _, err := f.Seek(off, io.SeekStart); err != nil {
 		return nil, "", false, false
 	}
-	b, err = io.ReadAll(f)
+	b, err := io.ReadAll(f)
 	if err != nil {
 		return nil, "", false, false
 	}
@@ -648,6 +663,14 @@ func readTranscriptTail(path string) (b []byte, real string, full, ok bool) {
 		}
 	}
 	return b, real, off == 0, true
+}
+
+// ReadTranscriptTail returns the last 256 KiB of a same-owner regular
+// transcript without blocking on FIFOs (#410), dropping any truncated leading
+// line when the file is larger than the tail window.
+func ReadTranscriptTail(path string) ([]byte, bool) {
+	b, _, _, ok := readTranscriptTail(path)
+	return b, ok
 }
 
 func scanTranscriptTail(b []byte, match func(*ordjson.Obj) (string, bool)) (string, bool) {
