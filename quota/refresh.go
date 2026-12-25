@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/akleizor/ccmorph/util"
+	"github.com/akleizor/ccmorph/util/paths"
 )
 
 func refreshConfig(dir string) string {
@@ -68,7 +69,7 @@ func clipAuthFile(dir, kind string) (clipAuth, error) {
 // credential outside the 0700 auth root is not this profile's.
 func findClipAuth(dir, kind string) (clipAuth, error) {
 	for _, p := range util.SignInFiles(dir) {
-		if fi, err := os.Lstat(p); err != nil || !fi.Mode().IsRegular() {
+		if !paths.IsRegular(p) {
 			continue
 		}
 		raw, err := os.ReadFile(p)

@@ -61,6 +61,37 @@ func TestLexistsCountsABrokenSymlink(t *testing.T) { // #520: the Lstat half of 
 	}
 }
 
+func TestIsRegularRefusesSymlinks(t *testing.T) { // GH-1791: IsFile's follow is wrong where a link must not be read; IsRegular reads the name's own file
+	dir := t.TempDir()
+	file := filepath.Join(dir, "file")
+	if err := os.WriteFile(file, []byte("x"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	link := filepath.Join(dir, "link")
+	if err := os.Symlink(file, link); err != nil {
+		t.Fatal(err)
+	}
+	broken := filepath.Join(dir, "broken")
+	if err := os.Symlink(filepath.Join(dir, "gone"), broken); err != nil {
+		t.Fatal(err)
+	}
+	if !IsRegular(file) {
+		t.Error("a regular file is regular")
+	}
+	if IsRegular(link) {
+		t.Error("a symlink to a regular file is not a regular file: IsFile follows the link, IsRegular refuses it")
+	}
+	if IsRegular(broken) {
+		t.Error("a broken symlink is not a regular file")
+	}
+	if IsRegular(dir) {
+		t.Error("a directory is not a regular file")
+	}
+	if IsRegular(filepath.Join(dir, "missing")) {
+		t.Error("a missing path is not a regular file")
+	}
+}
+
 func TestResolve(t *testing.T) { // #520: symlinks followed, a missing tail kept, an unset path unset
 	// The fixture sits on the resolved temp root: a runner may spell TMPDIR
 	// through a symlink (/var → /private/var on macOS) that EvalSymlinks —

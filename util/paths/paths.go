@@ -160,6 +160,16 @@ func IsFile(path string) bool {
 	return err == nil && fi.Mode().IsRegular()
 }
 
+// IsRegular reports whether path itself is a regular file, refusing symlinks
+// where IsFile follows them: IsFile answers for the file a link points at,
+// IsRegular reads the name's own file (os.Lstat), so a linked credential or
+// settings file is refused, not followed (GH-1791, where eight call sites
+// spelled this out inline).
+func IsRegular(path string) bool {
+	fi, err := os.Lstat(path)
+	return err == nil && fi.Mode().IsRegular()
+}
+
 // IsSymlink reports whether path itself is a symbolic link (a link to a
 // directory is a symlink, not a directory).
 func IsSymlink(path string) bool {

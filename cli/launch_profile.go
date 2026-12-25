@@ -81,7 +81,7 @@ func (l *launcher) caseTwin(name string) string {
 // selected and never writes.
 func (l *launcher) readActiveFile() (string, bool) {
 	f := filepath.Join(l.dir, "active")
-	if fi, err := os.Lstat(f); err != nil || !fi.Mode().IsRegular() {
+	if !paths.IsRegular(f) {
 		return "", false
 	}
 	b, err := os.ReadFile(f)

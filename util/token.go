@@ -9,6 +9,7 @@ import (
 	"strings"
 
 	"github.com/akleizor/ccmorph/ctxwindow"
+	"github.com/akleizor/ccmorph/util/paths"
 )
 
 // TokenShaped reports whether s has the shape every Claude OAuth token has:
@@ -40,7 +41,7 @@ func storedSignin(home string) (access, refresh string, known bool) {
 		// Claude Code falls back to the profile home's file where it has no keychain;
 		// anything but a regular file there holds no sign-in to read.
 		path := filepath.Join(home, ".credentials.json")
-		if fi, e := os.Lstat(path); e != nil || !fi.Mode().IsRegular() {
+		if !paths.IsRegular(path) {
 			return "", "", false // never signed in, or kept elsewhere: only an emptied sign-in is known
 		}
 		if raw, err = os.ReadFile(path); err != nil {

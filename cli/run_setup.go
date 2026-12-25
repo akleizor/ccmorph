@@ -122,7 +122,7 @@ func (l *launcher) awaitListing(name, base, key string) bool {
 
 func (l *launcher) projectPicker(name, base, key, own, tag, launch string) pickerOutcome {
 	home := filepath.Join(l.profileDirs, name)
-	if fi, err := os.Lstat(filepath.Join(home, ".claude.json")); err != nil || !fi.Mode().IsRegular() {
+	if !paths.IsRegular(filepath.Join(home, ".claude.json")) {
 		return pickerDone
 	}
 	if base == "" || key == "" {
@@ -234,7 +234,7 @@ func (l *launcher) setupDir(name, typ string, policy livePolicy) bool {
 		return false
 	}
 	if file := l.profileLayer(name); paths.IsFile(file) {
-		if fi, err := os.Lstat(file); err == nil && fi.Mode().IsRegular() {
+		if paths.IsRegular(file) {
 			// The unwire rewrites the layer whole, so it holds the profile's
 			// live lock exclusively across its read and rename; a live session
 			// of the profile leaves the old status line in place (#939).

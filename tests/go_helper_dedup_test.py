@@ -125,6 +125,19 @@ moved to paths.Lexists, paths.IsDir and paths.IsSymlink, each answering false
 exactly where the discarded Lstat/Stat answered an error. Every other
 os.Lstat/os.Stat in those packages keeps a FileInfo read, a mode, or an error
 kind, and stays; the table below pins the five and their replacements.
+
+Issue #1791: the last boolean Lstat question — is the name itself a regular
+file? — was hand-rolled eight times across four packages: diagnostics'
+generated-settings gate, readActiveFile's active-file gate, projectPicker's
+.claude.json gate, setupDir's status-line unwire gate, readConf's profile-conf
+gate, findClipAuth's sign-in gate, ReadRelay's hop-request gate and
+storedSignin's .credentials.json gate. One definition: paths.IsRegular —
+os.Lstat + Mode().IsRegular(), which refuses a symlink where paths.IsFile
+follows it. The table below pins the eight replacement sites: each replacement
+spelling must stand exactly once in its function and the pre-fix line must be
+gone from it. Calls keeping an answer — keyapproval's exists-and-not-regular
+shape, usagerow's Stat FileInfo read, acp.go's ModTime compare — ask a
+different question and keep their os.Lstat/os.Stat.
 """
 import os
 import re
@@ -183,6 +196,7 @@ PREDICATES = {
     "exists": "Exists",
     "isdir": "IsDir",
     "isfile": "IsFile",
+    "isregular": "IsRegular",
     "issymlink": "IsSymlink",
     "islink": "IsSymlink",
     "lexists": "Lexists",
@@ -1753,3 +1767,61 @@ def test_the_untouched_guard_rejects_an_over_applied_sweep_issue_1785(tmp_path, 
     candidate.write_text(source.replace(kept, over_applied, 1))
     assert missing_spellings(candidate.read_text(), STAT_KEEPERS_1785[path]) == [kept], (
         f"over-applying the sweep at {path} is not named")
+
+
+# GH-1791: the eight boolean Lstat questions asking whether a name is itself a
+# regular file — diagnostics' generated-settings gate, readActiveFile's
+# active-file gate, projectPicker's .claude.json gate, setupDir's status-line
+# unwire gate, readConf's profile-conf gate, findClipAuth's sign-in gate,
+# ReadRelay's hop-request gate and storedSignin's .credentials.json gate — now
+# ask paths.IsRegular, which answers false exactly where the discarded Lstat
+# answered an error or a non-regular mode, so each site's boolean is unchanged.
+# The table is those eight sites and nothing wider: each replacement spelling
+# must stand exactly once in its function and the pre-fix line must be gone
+# from it. Calls keeping an answer — keyapproval's exists-and-not-regular
+# gate, usagerow's Stat FileInfo read, acp.go's ModTime compare — ask a
+# different question and keep their os.Lstat/os.Stat.
+@pytest.mark.parametrize("path, fixed, original, func_name", [
+    pytest.param("cli/context.go",
+                 '\tif !paths.IsRegular(settings) || !paths.IsFile(l.conf(name)) {',
+                 '\tif fi, err := os.Lstat(settings); err != nil || !fi.Mode().IsRegular() || !paths.IsFile(l.conf(name)) {',
+                 "diagnostics",
+                 id="diagnostics-generated-settings-gate"),
+    pytest.param("cli/launch_profile.go",
+                 '\tif !paths.IsRegular(f) {',
+                 '\tif fi, err := os.Lstat(f); err != nil || !fi.Mode().IsRegular() {',
+                 "readActiveFile",
+                 id="active-file-gate"),
+    pytest.param("cli/run_setup.go",
+                 '\tif !paths.IsRegular(filepath.Join(home, ".claude.json")) {',
+                 '\tif fi, err := os.Lstat(filepath.Join(home, ".claude.json")); err != nil || !fi.Mode().IsRegular() {',
+                 "projectPicker",
+                 id="project-picker-claude-json-gate"),
+    pytest.param("cli/run_setup.go",
+                 '\t\tif paths.IsRegular(file) {',
+                 '\t\tif fi, err := os.Lstat(file); err == nil && fi.Mode().IsRegular() {',
+                 "setupDir",
+                 id="setup-dir-statusline-unwire-gate"),
+    pytest.param("profile/profile.go",
+                 '\tif !paths.IsRegular(path) {',
+                 '\tif fi, err := os.Lstat(path); err != nil || !fi.Mode().IsRegular() {',
+                 "readConf",
+                 id="read-conf-profile-file-gate"),
+    pytest.param("quota/refresh.go",
+                 '\t\tif !paths.IsRegular(p) {',
+                 '\t\tif fi, err := os.Lstat(p); err != nil || !fi.Mode().IsRegular() {',
+                 "findClipAuth",
+                 id="find-clip-auth-signin-gate"),
+    pytest.param("util/relay.go",
+                 '\tif !paths.IsRegular(path) {',
+                 '\tif fi, err := os.Lstat(path); err != nil || !fi.Mode().IsRegular() {',
+                 "ReadRelay",
+                 id="read-relay-hop-request-gate"),
+    pytest.param("util/token.go",
+                 '\t\tif !paths.IsRegular(path) {',
+                 '\t\tif fi, e := os.Lstat(path); e != nil || !fi.Mode().IsRegular() {',
+                 "storedSignin",
+                 id="stored-signin-credentials-gate"),
+])
+def test_the_eight_lstat_regular_replacements_stand_issue_1791(path, fixed, original, func_name):
+    assert_paths_site(path, func_name, fixed, original, "GH-1791")

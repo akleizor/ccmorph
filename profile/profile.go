@@ -18,6 +18,7 @@ import (
 
 	"github.com/akleizor/ccmorph/ordjson"
 	"github.com/akleizor/ccmorph/util/modelid"
+	"github.com/akleizor/ccmorph/util/paths"
 )
 
 // Lists are the env-key allowlists a conf is checked against; Defaults() builds
@@ -250,7 +251,7 @@ func readConf(state, name string, secure bool, lists Lists, warn func(string), c
 		return nil, fail("invalid profile name")
 	}
 	path := filepath.Join(state, name+".conf")
-	if fi, err := os.Lstat(path); err != nil || !fi.Mode().IsRegular() {
+	if !paths.IsRegular(path) {
 		return nil, fail("invalid profile file for '%s'", name)
 	}
 	if secure {

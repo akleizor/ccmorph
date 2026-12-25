@@ -5,6 +5,8 @@ import (
 	"fmt"
 	"os"
 	"strings"
+
+	"github.com/akleizor/ccmorph/util/paths"
 )
 
 // ErrNoRelay is the normal end of a launch: no hop request was left behind.
@@ -18,7 +20,7 @@ type Relay struct{ Profile, Session, Model, Effort string }
 // reason. The fields are only parsed here: the profile's existence is the
 // caller's check.
 func ReadRelay(path string) (Relay, error) {
-	if fi, err := os.Lstat(path); err != nil || !fi.Mode().IsRegular() {
+	if !paths.IsRegular(path) {
 		os.Remove(path)
 		return Relay{}, ErrNoRelay
 	}

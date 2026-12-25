@@ -468,7 +468,7 @@ func (l *launcher) awaitProbes() {
 // settings.json beside an existing conf.
 func (l *launcher) diagnostics(name string, pctInEnv bool, pct, maxout, no1m, budget, policyPct, hdrKey string, hazard bool, ceiling string, routeKeys []string) []util.Record {
 	settings := filepath.Join(l.profileDirs, name, settingscompose.GeneratedFile)
-	if fi, err := os.Lstat(settings); err != nil || !fi.Mode().IsRegular() || !paths.IsFile(l.conf(name)) {
+	if !paths.IsRegular(settings) || !paths.IsFile(l.conf(name)) {
 		settings = ""
 	}
 	return util.LaunchDiagnostics(util.DiagIn{
