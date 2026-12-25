@@ -179,6 +179,23 @@ func parseLaunchFlags(routed bool, argv []string, arity map[string]string) (laun
 	return f, nil
 }
 
+// needsClaudeArity reports whether argv contains any option outside
+// stepLaunch's built-in grammar, so launch only asks `claude --help` for an
+// option-arity table when an unknown option actually appears.
+func needsClaudeArity(argv []string) bool {
+	for i := 0; i < len(argv); {
+		s := stepLaunch(argv, nil, i)
+		if s.opt == "--" {
+			return false
+		}
+		if s.opt == "" && len(argv[i]) > 1 && argv[i][0] == '-' {
+			return true
+		}
+		i += s.wide
+	}
+	return false
+}
+
 // opensNoSession reports an argv whose own options make Claude Code print and
 // exit — its version or help — instead of opening a session: the exemption the
 // native key check grants a launch with no session to kill (#255). The walk is

@@ -245,3 +245,23 @@ func TestInheritResumePermission(t *testing.T) {
 		t.Errorf("stripPermissionModeRelay = %q, want %q", gotRelay, wantRelay)
 	}
 }
+
+func TestNeedsClaudeArityUsesStepLaunchSSOT(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		name string
+		argv []string
+		want bool
+	}{
+		{"empty", nil, false},
+		{"builtin flags and equals", []string{"--model=sonnet", "--fallback-model", "haiku", "--autocompact=150000", "--restricted", "--bare", "--bg", "-p", "hi"}, false},
+		{"flag-shaped value owned by builtin", []string{"--model", "-i", "--effort", "-x"}, false},
+		{"unknown flag after separator", []string{"--model", "opus", "--", "--unknown-flag"}, false},
+		{"unknown native option", []string{"--system-prompt", "--version"}, true},
+		{"unknown short flag", []string{"-w", "feat"}, true},
+	} {
+		if got := needsClaudeArity(tc.argv); got != tc.want {
+			t.Errorf("%s: needsClaudeArity(%q) = %v, want %v", tc.name, tc.argv, got, tc.want)
+		}
+	}
+}
