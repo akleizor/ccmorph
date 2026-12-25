@@ -829,8 +829,8 @@ func ExportMain(argv []string, stdout, stderr io.Writer) int {
 		// no session has ever run (GH-1033). Only true when the default is
 		// simply not a folder: a file there, or an unsearchable parent, keeps
 		// the named refusal.
-		info, err := os.Stat(source)
-		firstSession = err == nil && !info.IsDir() || errors.Is(err, fs.ErrNotExist) || errors.Is(err, syscall.ENOTDIR)
+		_, err := os.Stat(source)
+		firstSession = errors.Is(err, fs.ErrNotExist)
 	} else {
 		// A source named on the command line that is not a folder is a wrong
 		// path, not an empty store (GH-843).

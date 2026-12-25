@@ -5,7 +5,6 @@ import (
 	"bytes"
 	"errors"
 	"io"
-	"net/http"
 	"strconv"
 )
 
@@ -589,5 +588,3 @@ func containsAny(b []byte, needles [][]byte) bool {
 	}
 	return false
 }
-
-var _ = http.StatusOK
