@@ -10,9 +10,11 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
+	"github.com/akleizor/ccmorph/ctxwindow"
 	"github.com/akleizor/ccmorph/quota"
 )
 
@@ -762,5 +764,69 @@ func TestReadQuotaPreservesFreshGatewayProbeVerdictOverStaleSpend(t *testing.T) 
 	}
 	if got := profileProbeError(e, !isStale(readAts["gw"], nowSec())); got == "" {
 		t.Fatalf("expected profileProbeError to drop 402 gateway after fresh sweep; entry=%+v", e)
+	}
+}
+
+func TestReadProfileConfMemoizesUnchangedFiles(t *testing.T) {
+	root := t.TempDir()
+	t.Setenv("CCMORPH_STATE_DIR", root)
+	confPath := filepath.Join(root, "memo.conf")
+	if err := os.WriteFile(confPath, []byte("type=apikey\nmodel=m1\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	var reads atomic.Int32
+	orig := profileConfRead
+	profileConfRead = func(p string) (string, map[string]string, error) {
+		reads.Add(1)
+		return orig(p)
+	}
+	t.Cleanup(func() { profileConfRead = orig })
+
+	f1, err := readProfileConf("memo")
+	if err != nil || f1["model"] != "m1" {
+		t.Fatalf("first read: %v %v", f1, err)
+	}
+	f2, err := readProfileConf("memo")
+	if err != nil || f2["model"] != "m1" {
+		t.Fatalf("second read: %v %v", f2, err)
+	}
+	if reads.Load() != 1 {
+		t.Fatalf("unchanged conf read disk %d times, want 1", reads.Load())
+	}
+
+	// Adding a sidecar invalidates the memo.
+	discPath := ctxwindow.DiscoveredPath(confPath)
+	if err := os.MkdirAll(filepath.Dir(discPath), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(discPath, []byte(`{"served":["m1","m2"]}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	f3, err := readProfileConf("memo")
+	if err != nil || !strings.Contains(f3["context_discovered"], `"m2"`) {
+		t.Fatalf("sidecar add not seen: %v %v", f3, err)
+	}
+	if reads.Load() != 2 {
+		t.Fatalf("after sidecar add reads = %d, want 2", reads.Load())
+	}
+
+	// Replacing the conf invalidates the memo.
+	if err := os.WriteFile(confPath, []byte("type=apikey\nmodel=m3-longer\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	f4, err := readProfileConf("memo")
+	if err != nil || f4["model"] != "m3-longer" {
+		t.Fatalf("conf edit not seen: %v %v", f4, err)
+	}
+	if reads.Load() != 3 {
+		t.Fatalf("after conf edit reads = %d, want 3", reads.Load())
+	}
+
+	// Deleting the conf returns an error rather than stale cached fields.
+	if err := os.Remove(confPath); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := readProfileConf("memo"); err == nil {
+		t.Fatal("deleted conf unexpectedly returned cached fields")
 	}
 }
