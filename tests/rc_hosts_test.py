@@ -9084,3 +9084,429 @@ def test_waiting_for_edge_fast_poll_reverts_to_tick_after_boot_window(tmp_path, 
              edge_ready=lambda route: False, clock=now)
     assert sleeps[0] == 0.1
     assert sleeps[1] == m.TICK
+
+
+def test_bridge_refusal_apply_parks_bring_up_and_recovers_after_login(tmp_path, monkeypatch, capsys):
+    """GH-1813 follow-up: an `inference=` profile whose bridge the core refuses
+    (no auth directory) is not dispatched every backoff at 60 s. The refusal is
+    said once as a named failure, no child dies for it, and the ask is brought
+    up on the tick after `ccmorph login agy` makes the bridge startable."""
+    m = load()
+    w = _switcher(m, monkeypatch, tmp_path)
+    w.edge("gateway", 500)
+    m.INFERENCE.write_text("route\n")
+    m.WANTED.write_text("\n")
+    why = "no auth directory for 'agy' — run: ccmorph login agy"
+    answer = {"why": why}
+
+    def ask(word):
+        if answer["why"] is None:                     # the core could not be asked this tick
+            return None
+        return answer["why"] if word == "agy" else ""
+
+    monkeypatch.setattr(m, "provider_start_refusal", ask, raising=False)
+    sw = m.Switcher()
+    sw.reload("agy")
+    capsys.readouterr()
+    for t in range(0, 3601, 30):                      # one simulated hour, half-minute ticks
+        sw.tend(t)
+        if w.children and w.children[-1].rc is None:
+            w.finish(w.children[-1], rc_=1)           # a real refused switch fails too
+    out = capsys.readouterr().out
+    assert w.children == []                           # not one doomed --switch at 60 s
+    assert sw.refused == {"agy": why}
+    assert sw.done == "" and m.INFERENCE.read_text() == "route\n"
+    said = [line for line in out.splitlines() if "agy" in line]
+    assert len(said) == 1 and "cannot start" in said[0] and why in said[0]
+    assert "bring-up failed" not in out
+    answer["why"] = None                              # a failed query keeps the parked word parked
+    sw.tend(3601)
+    assert w.children == [] and sw.refused == {"agy": why}
+    assert "agy cannot start" not in capsys.readouterr().out
+    answer["why"] = ""                                # ccmorph login agy
+    sw.tend(3602)
+    assert [c.word for c in w.children] == ["agy"] and not w.children[0].rehand
+    assert sw.refused == {}
+    w.finish(w.children[0])
+    sw.tend(3603)
+    assert sw.done == "agy" and m.WANTED.read_text() == "agy\n"
+
+
+def test_bridge_refusal_apply_parks_a_chain_with_any_refused_target(tmp_path, monkeypatch, capsys):
+    """GH-1813 follow-up: a comma chain's bring-up is parked as a whole when any
+    target's bridge is refused -- the one `--switch agy,codex` child would die on
+    that target's missing prerequisite -- and dispatched once it clears."""
+    m = load()
+    w = _switcher(m, monkeypatch, tmp_path)
+    w.edge("gateway", 500)
+    m.INFERENCE.write_text("route\n")
+    m.WANTED.write_text("\n")
+    why = "no auth directory for 'codex' — run: ccmorph login codex"
+    refusal = {"codex": why}
+    monkeypatch.setattr(m, "provider_start_refusal", lambda word: refusal.get(word, ""), raising=False)
+    sw = m.Switcher()
+    sw.reload("agy,codex")
+    capsys.readouterr()
+    sw.tend(0)
+    assert w.children == [] and sw.refused == {"codex": why}
+    out = capsys.readouterr().out
+    assert out.count("codex cannot start") == 1 and why in out
+    refusal.clear()
+    sw.tend(1)
+    assert [c.word for c in w.children] == ["agy,codex"] and not w.children[0].rehand
+
+
+def test_bridge_refusal_holds_lanes_for_a_live_word_and_recovers_after_login(tmp_path, monkeypatch, capsys):
+    """GH-1813 follow-up: hosted lane bridges are not spawned while the inference
+    route is provably refused (all seven lanes used to die rc=1 a second after
+    start, every minute, for the same missing auth). Edge hosts still start, the
+    refusal is said once, a failed query keeps the word parked, and the lanes
+    start on the tick after the refusal clears -- no restart."""
+    m = load()
+    cfg = tmp_path / "rc-hosts"
+    lane_a, lane_b = tmp_path / "a", tmp_path / "b"
+    lane_a.mkdir()
+    lane_b.mkdir()
+    cfg.write_text(f"route=llmgate\ninference=agy\n{lane_a}\n{lane_b}\n")
+    m.INFERENCE.parent.mkdir(parents=True, exist_ok=True)
+    m.INFERENCE.write_text("agy\n")
+    m.WANTED.write_text("agy\n")                      # the ask is already applied: re-hand upkeep
+    why = "no auth directory for 'agy' — run: ccmorph login agy"
+    answer = {"why": why}
+
+    def ask(word):
+        if answer["why"] is None:
+            return None
+        return answer["why"] if word == "agy" else ""
+
+    monkeypatch.setattr(m, "provider_start_refusal", ask, raising=False)
+    _account(m, monkeypatch, "acct")
+    clock = [1_000_000.0]
+    monkeypatch.setattr(m, "account_login", lambda: {
+        "accessToken": "tok", "refreshToken": "refresh",
+        "expiresAt": (clock[0] + 86400) * 1000})
+    lanes, edges, children = [], [], []
+
+    def start(self):
+        self.proc, self.started = FakeProc(), clock[0]
+        if self.edge:
+            edges.append(self.route)
+            m.EDGES.mkdir(parents=True, exist_ok=True)
+            (m.EDGES / f"{self.route}.json").write_text(json.dumps({"pid": 500, "port": 8080}))
+        else:
+            lanes.append(clock[0])
+
+    def popen(cmd, **kw):
+        child = FakeProc(rc=0)
+        child.cmd = cmd
+        child.when = clock[0]
+        children.append(child)
+        return child
+
+    monkeypatch.setattr(m, "subprocess", ScriptedPopen(m.subprocess, popen))
+    steps = {"n": 0, "restored": None}
+
+    def sleep(_):
+        steps["n"] += 1
+        if steps["n"] <= 3:
+            clock[0] += m.TICK
+        elif steps["n"] == 4:
+            answer["why"] = None                      # core unavailable: a known refusal stays
+            clock[0] += m.TICK
+        elif steps["n"] == 5:
+            answer["why"] = ""                        # ccmorph login agy
+            clock[0] += m.TICK
+            steps["restored"] = clock[0]
+        else:
+            raise SystemExit
+
+    run_main(m, monkeypatch, tmp_path, cfg, start, sleep, clock=clock)
+    out = capsys.readouterr().out
+    assert edges == ["llmgate"]                       # the edge itself still starts
+    assert len(lanes) == 2 and lanes[0] >= steps["restored"]
+    assert children and all(c.when >= steps["restored"] for c in children)
+    assert out.count("agy cannot start") == 1 and why in out
+
+
+def test_bridge_refusal_holds_lanes_for_a_pending_ask_and_applies_after_login(tmp_path, monkeypatch, capsys):
+    """GH-1813 follow-up: while the config's pending `inference=` word is refused
+    the core's answer holds the lanes, and the apply path parks the ask instead of
+    spawning a doomed `--switch` every backoff; both recover on the login tick."""
+    m = load()
+    cfg = tmp_path / "rc-hosts"
+    lane = tmp_path / "a"
+    lane.mkdir()
+    cfg.write_text(f"route=llmgate\ninference=agy\n{lane}\n")
+    m.INFERENCE.parent.mkdir(parents=True, exist_ok=True)
+    m.INFERENCE.write_text("route\n")
+    m.WANTED.write_text("\n")                          # the ask has not been applied yet
+    why = "no auth directory for 'agy' — run: ccmorph login agy"
+    refusal = {"agy": why}
+    monkeypatch.setattr(m, "provider_start_refusal", lambda word: refusal.get(word, ""), raising=False)
+    _account(m, monkeypatch, "acct")
+    clock = [1_000_000.0]
+    monkeypatch.setattr(m, "account_login", lambda: {
+        "accessToken": "tok", "refreshToken": "refresh",
+        "expiresAt": (clock[0] + 86400) * 1000})
+    lanes, children = [], []
+
+    def start(self):
+        self.proc, self.started = FakeProc(), clock[0]
+        if self.edge:
+            m.EDGES.mkdir(parents=True, exist_ok=True)
+            (m.EDGES / f"{self.route}.json").write_text(json.dumps({"pid": 500, "port": 8080}))
+        else:
+            lanes.append(clock[0])
+
+    def popen(cmd, **kw):
+        child = FakeProc(rc=0)
+        child.cmd = cmd
+        children.append(child)
+        return child
+
+    monkeypatch.setattr(m, "subprocess", ScriptedPopen(m.subprocess, popen))
+    steps = {"n": 0, "restored": None}
+
+    def sleep(_):
+        steps["n"] += 1
+        if steps["n"] <= 3:
+            clock[0] += m.TICK
+        elif steps["n"] == 4:
+            refusal.clear()                           # ccmorph login agy
+            clock[0] += m.TICK
+            steps["restored"] = clock[0]
+        else:
+            raise SystemExit
+
+    run_main(m, monkeypatch, tmp_path, cfg, start, sleep, clock=clock)
+    out = capsys.readouterr().out
+    assert len(lanes) == 1 and lanes[0] >= steps["restored"]
+    assert children and children[0].cmd[1] == "agy" and "--rehand" not in children[0].cmd
+    assert out.count("agy cannot start") == 1 and why in out
+
+
+def test_bridge_refusal_lane_exit_backoff_does_not_delay_login_recovery(tmp_path, monkeypatch, capsys):
+    """GH-1813 follow-up: a lane that died behind a refused word has its retry
+    backoff cleared while the refusal holds, so `ccmorph login agy` brings it back
+    on the next tick rather than waiting out the 60 s cap."""
+    m = load()
+    cfg = tmp_path / "rc-hosts"
+    lane = tmp_path / "a"
+    lane.mkdir()
+    cfg.write_text(f"route=llmgate\ninference=agy\n{lane}\n")
+    m.INFERENCE.parent.mkdir(parents=True, exist_ok=True)
+    m.INFERENCE.write_text("agy\n")
+    m.WANTED.write_text("agy\n")
+    why = "no auth directory for 'agy' — run: ccmorph login agy"
+    refusal = {}
+    monkeypatch.setattr(m, "provider_start_refusal", lambda word: refusal.get(word, ""), raising=False)
+    _account(m, monkeypatch, "acct")
+    clock = [1_000_000.0]
+    monkeypatch.setattr(m, "account_login", lambda: {
+        "accessToken": "tok", "refreshToken": "refresh",
+        "expiresAt": (clock[0] + 86400) * 1000})
+    lanes, procs = [], []
+
+    def start(self):
+        proc = FakeProc()
+        self.proc, self.started = proc, clock[0]
+        if self.edge:
+            m.EDGES.mkdir(parents=True, exist_ok=True)
+            (m.EDGES / f"{self.route}.json").write_text(json.dumps({"pid": 500, "port": 8080}))
+        else:
+            lanes.append(clock[0])
+            procs.append(proc)
+
+    monkeypatch.setattr(m, "subprocess", ScriptedPopen(m.subprocess, lambda cmd, **kw: FakeProc(rc=0)))
+    steps = {"n": 0}
+
+    def sleep(_):
+        steps["n"] += 1
+        if steps["n"] == 1:
+            procs[0].rc = 1                           # the lane died one second after start
+            refusal["agy"] = why                      # and the auth directory is gone meanwhile
+            clock[0] += 1
+        elif steps["n"] == 2:
+            refusal.clear()                           # ccmorph login agy
+            clock[0] += 1
+        else:
+            raise SystemExit
+
+    run_main(m, monkeypatch, tmp_path, cfg, start, sleep, clock=clock)
+    out = capsys.readouterr().out
+    assert len(lanes) == 2 and lanes[1] - lanes[0] < m.BACKOFF_MAX
+    assert "exited rc=1 after 1s; retry in 4s" in out
+    assert "cannot start" in out and why in out
+
+
+def test_bridge_refusal_asks_the_real_core_for_apply_and_lanes_and_recovers_after_login(
+        tmp_path, monkeypatch, capsys):
+    """GH-1813 end to end: the supervisor asks the built core's rc-bridge-refusal
+    for the pending `inference=` word, holds the lanes and parks the apply while
+    the provider profile has no auth directory, and brings the word up and the
+    lanes after `ccmorph login agy` creates it -- without a restart."""
+    m = load()
+    if not m.CORE.exists():
+        pytest.skip(f"{m.CORE} is not built: run `make shim` first")
+    state = m.STATE_ROOT
+    state.mkdir(parents=True, exist_ok=True)
+    (state / "agy.conf").write_text("type=provider\nprovider=antigravity\n")
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    cliproxy = bin_dir / "cliproxyapi"
+    cliproxy.write_text("#!/bin/sh\nexit 0\n")
+    cliproxy.chmod(0o755)
+    monkeypatch.setenv("PATH", str(bin_dir))
+    cfg = tmp_path / "rc-hosts"
+    lane = tmp_path / "a"
+    lane.mkdir()
+    cfg.write_text(f"route=llmgate\ninference=agy\n{lane}\n")
+    m.INFERENCE.parent.mkdir(parents=True, exist_ok=True)
+    m.INFERENCE.write_text("route\n")
+    m.WANTED.write_text("\n")
+    _account(m, monkeypatch, "acct")
+    clock = [1_000_000.0]
+    monkeypatch.setattr(m, "account_login", lambda: {
+        "accessToken": "tok", "refreshToken": "refresh",
+        "expiresAt": (clock[0] + 86400) * 1000})
+    lanes, children = [], []
+
+    def start(self):
+        self.proc, self.started = FakeProc(), clock[0]
+        if self.edge:
+            m.EDGES.mkdir(parents=True, exist_ok=True)
+            (m.EDGES / f"{self.route}.json").write_text(json.dumps({"pid": 500, "port": 8080}))
+        else:
+            lanes.append(clock[0])
+
+    def popen(cmd, **kw):
+        child = FakeProc(rc=0)
+        child.cmd = cmd
+        children.append(child)
+        return child
+
+    monkeypatch.setattr(m, "subprocess", ScriptedPopen(m.subprocess, popen))
+    steps = {"n": 0, "restored": None}
+
+    def sleep(_):
+        steps["n"] += 1
+        if steps["n"] <= 2:
+            clock[0] += m.TICK
+        elif steps["n"] == 3:
+            (state / "auth" / "agy").mkdir(parents=True)   # ccmorph login agy
+            clock[0] += m.TICK
+            steps["restored"] = clock[0]
+        else:
+            raise SystemExit
+
+    run_main(m, monkeypatch, tmp_path, cfg, start, sleep, clock=clock)
+    out = capsys.readouterr().out
+    why = "no auth directory for 'agy' — run: ccmorph login agy"
+    assert len(lanes) == 1 and lanes[0] >= steps["restored"]
+    assert children and children[0].cmd[1] == "agy" and "--rehand" not in children[0].cmd
+    assert out.count("cannot start") == 1 and why in out
+
+
+def test_bridge_refusal_lane_gate_drops_superseded_applied_ask(tmp_path, monkeypatch):
+    """GH-1813 gate follow-up: once the configured ask is applied (`ask == done`)
+    and a hand switch moved the live word elsewhere, rehand serves the live word
+    and ignores the superseded ask. Its old refusal must not hold lanes after the
+    live word becomes startable."""
+    m = load()
+    m.INFERENCE.parent.mkdir(parents=True, exist_ok=True)
+    m.INFERENCE.write_text("agy\n")                    # live selected by hand after ask was applied
+    m.WANTED.write_text("codex\n")                     # the ask last applied
+    refusals = {"agy": "no auth directory for 'agy' — run: ccmorph login agy",
+                "codex": "no auth directory for 'codex' — run: ccmorph login codex"}
+    monkeypatch.setattr(m, "provider_start_refusal", lambda word: refusals.get(word, ""), raising=False)
+    sw = m.Switcher()
+    sw.reload("codex")
+    assert sw.ask == sw.done == "codex"
+    assert sw.inference_refusal() != None              # agy is refused while live
+    del refusals["agy"]                                # ccmorph login agy
+    assert sw.inference_refusal() is None              # stale codex refusal does not hold lanes
+
+
+def test_bridge_refusal_lane_gate_drops_pending_ask_superseded_by_hand_switch(tmp_path, monkeypatch):
+    """GH-1813 gate follow-up: a pending ask that a hand switch moved live away
+    from is also superseded (apply declines it and rehand serves live). Its
+    refusal must not hold hosted lanes behind the hand-selected live word."""
+    m = load()
+    m.INFERENCE.parent.mkdir(parents=True, exist_ok=True)
+    m.INFERENCE.write_text("route\n")
+    m.WANTED.write_text("\n")                          # no ask applied before
+    live = ["route"]
+    monkeypatch.setattr(m, "live_word", lambda: live[0])
+    why = "no auth directory for 'codex' — run: ccmorph login codex"
+    monkeypatch.setattr(m, "provider_start_refusal", lambda word: why if word == "codex" else "", raising=False)
+    sw = m.Switcher()
+    sw.reload("codex")
+    assert sw.ask != sw.done and sw.base == "route"
+    live[0] = "agy"                                    # hand switch after the config asked
+    assert sw.inference_refusal() is None
+    live[0] = None                                     # no switch word readable: the ask still applies
+    assert sw.inference_refusal() == ("codex", why)
+
+
+def test_bridge_refusal_superseded_ask_refusal_said_once(tmp_path, monkeypatch, capsys):
+    """GH-1813 gate follow-up: when the live word moves away from a refused ask
+    that is already applied, rehand drops that refusal because nothing names it;
+    the lane gate must not re-ask the superseded word and log the same refusal
+    again on every tick."""
+    m = load()
+    w = _switcher(m, monkeypatch, tmp_path)
+    w.edge("gateway", 500)
+    m.INFERENCE.write_text("agy\n")
+    m.WANTED.write_text("agy\n")
+    why = "no auth directory for 'agy' — run: ccmorph login agy"
+    monkeypatch.setattr(m, "provider_start_refusal", lambda word: why if word == "agy" else "", raising=False)
+    sw = m.Switcher()
+    sw.reload("agy")
+    capsys.readouterr()
+    for t, live in enumerate(["agy", "account", "account", "account"]):
+        m.INFERENCE.write_text(live + "\n")
+        sw.inference_refusal()
+        sw.tend(t)
+    out = capsys.readouterr().out
+    assert out.count("agy cannot start") == 1
+    assert "agy cannot start" in out and why in out
+
+
+def test_bridge_refusal_lanes_start_when_only_superseded_ask_refused(tmp_path, monkeypatch, capsys):
+    """GH-1813 gate follow-up: with the ask already applied and live manually on
+    a startable word, the lane gate sees only the live word; a refused old ask
+    no longer prevents lanes from starting."""
+    m = load()
+    cfg = tmp_path / "rc-hosts"
+    lane = tmp_path / "a"
+    lane.mkdir()
+    cfg.write_text(f"route=llmgate\ninference=codex\n{lane}\n")
+    m.INFERENCE.parent.mkdir(parents=True, exist_ok=True)
+    m.INFERENCE.write_text("agy\n")
+    m.WANTED.write_text("codex\n")
+    why = "no auth directory for 'codex' — run: ccmorph login codex"
+    monkeypatch.setattr(m, "provider_start_refusal", lambda word: why if word == "codex" else "", raising=False)
+    _account(m, monkeypatch, "acct")
+    clock = [1_000_000.0]
+    monkeypatch.setattr(m, "account_login", lambda: {
+        "accessToken": "tok", "refreshToken": "refresh",
+        "expiresAt": (clock[0] + 86400) * 1000})
+    lanes = []
+
+    def start(self):
+        self.proc, self.started = FakeProc(), clock[0]
+        if self.edge:
+            m.EDGES.mkdir(parents=True, exist_ok=True)
+            (m.EDGES / f"{self.route}.json").write_text(json.dumps({"pid": 500, "port": 8080}))
+        else:
+            lanes.append(clock[0])
+
+    monkeypatch.setattr(m, "subprocess", ScriptedPopen(m.subprocess, lambda cmd, **kw: FakeProc(rc=0)))
+
+    def sleep(_):
+        raise SystemExit
+
+    run_main(m, monkeypatch, tmp_path, cfg, start, sleep, clock=clock)
+    out = capsys.readouterr().out
+    assert lanes == [1_000_000.0]
+    assert "cannot start" not in out
