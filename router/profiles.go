@@ -63,16 +63,77 @@ type confOverrideError struct {
 func (e *confOverrideError) Error() string { return e.err.Error() }
 func (e *confOverrideError) Unwrap() error { return e.err }
 
+type confCacheKey struct {
+	path      string
+	confStamp paths.FileStamp
+	hasDisc   bool
+	discStamp paths.FileStamp
+}
+
+var (
+	profileConfRead = ctxwindow.ReadConf
+	profileConfMemo struct {
+		sync.RWMutex
+		entries map[confCacheKey]map[string]string
+	}
+)
+
+func confCacheKeyFor(path string) (confCacheKey, bool) {
+	info, err := os.Lstat(path)
+	if err != nil || info.Mode()&os.ModeSymlink != 0 {
+		return confCacheKey{}, false
+	}
+	confStamp, ok := paths.UsageFileStamp(info)
+	if !ok {
+		return confCacheKey{}, false
+	}
+	key := confCacheKey{path: path, confStamp: confStamp}
+	dinfo, derr := os.Stat(ctxwindow.DiscoveredPath(path))
+	if derr == nil {
+		discStamp, ok := paths.UsageFileStamp(dinfo)
+		if !ok {
+			return confCacheKey{}, false
+		}
+		key.hasDisc = true
+		key.discStamp = discStamp
+	} else if !errors.Is(derr, os.ErrNotExist) {
+		return confCacheKey{}, false
+	}
+	return key, true
+}
+
 func readProfileConf(name string) (map[string]string, error) {
 	path, err := ctxwindow.ProfilePath(name)
 	if err != nil {
 		return nil, err
 	}
-	_, fields, err := ctxwindow.ReadConf(path)
-	if err != nil && path != filepath.Join(paths.ProfileRoot(), name+".conf") {
-		return nil, &confOverrideError{path: path, err: err}
+	key, keyOK := confCacheKeyFor(path)
+	if keyOK {
+		profileConfMemo.RLock()
+		cached := profileConfMemo.entries[key]
+		profileConfMemo.RUnlock()
+		if cached != nil {
+			return cached, nil
+		}
 	}
-	return fields, err
+	_, fields, err := profileConfRead(path)
+	if err != nil {
+		if path != filepath.Join(paths.ProfileRoot(), name+".conf") {
+			return nil, &confOverrideError{path: path, err: err}
+		}
+		return nil, err
+	}
+	if keyOK {
+		if after, ok := confCacheKeyFor(path); ok && after == key {
+			profileConfMemo.Lock()
+			if profileConfMemo.entries == nil || len(profileConfMemo.entries) >= 64 {
+				profileConfMemo.entries = make(map[confCacheKey]map[string]string)
+			}
+			profileConfMemo.entries[key] = fields
+			profileConfMemo.Unlock()
+		}
+	}
+	return fields, nil
 }
 
 func profileRefusalNotice(name string, err error) string {
