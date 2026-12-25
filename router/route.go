@@ -115,6 +115,9 @@ type Label struct {
 	Vision   *bool   `json:"vision,omitempty"`
 	ImageGen bool    `json:"image_gen,omitempty"`
 	Price    float64 `json:"-"` // blended $ per 1M tokens; +Inf when unknown
+
+	// imageGenSet records that router.json explicitly set image_gen, so false overrides.
+	imageGenSet bool
 }
 
 type Option struct {

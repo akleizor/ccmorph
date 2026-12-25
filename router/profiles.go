@@ -1180,7 +1180,9 @@ func applyConfigLabel(l, fixed Label) Label {
 	if fixed.Vision != nil {
 		l.Vision = fixed.Vision
 	}
-	l.ImageGen = l.ImageGen || fixed.ImageGen
+	if fixed.imageGenSet || fixed.ImageGen {
+		l.ImageGen = fixed.ImageGen
+	}
 	return l
 }
 

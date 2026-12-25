@@ -705,6 +705,178 @@ func TestLabelerPrecedenceCanonicalFallbackAndCacheHygiene(t *testing.T) {
 	}
 }
 
+// router.json labels must be able to clear a false-positive decider image_gen
+// (and vision) answer. A model the decider called image_gen-only was
+// permanently dropped from routing because the override merged with OR.
+func TestRouterJSONLabelOverrideClearsFalseDeciderCapabilities(t *testing.T) {
+	t.Setenv("MODEL_WINDOW_PROFILE_CONF", "")
+	writeConfig := func(t *testing.T, body string) Config {
+		t.Helper()
+		if err := os.WriteFile(ConfigPath(), []byte(body), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		cfg, err := LoadConfig()
+		if err != nil {
+			t.Fatal(err)
+		}
+		return cfg
+	}
+	newDecider := func(t *testing.T, answer func(model string) string, calls *atomic.Int32) *Decider {
+		t.Helper()
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			calls.Add(1)
+			var body struct {
+				State map[string]string `json:"state"`
+			}
+			_ = json.NewDecoder(r.Body).Decode(&body)
+			w.Header().Set("content-type", "application/json")
+			_, _ = w.Write([]byte(answer(body.State["model"])))
+		}))
+		t.Cleanup(srv.Close)
+		return &Decider{URL: srv.URL}
+	}
+
+	t.Run("uncached false positive cleared on first label", func(t *testing.T) {
+		t.Setenv("CCMORPH_STATE_DIR", t.TempDir())
+		t.Setenv("XDG_STATE_HOME", t.TempDir())
+		var calls atomic.Int32
+		d := newDecider(t, func(string) string {
+			return `{"answers":{"tier":{"choice":"small"},"vision":{"choice":"yes"},"image_gen":{"choice":"yes"}}}`
+		}, &calls)
+		const model = "local/muse-glimmer-1.5"
+		ps := []Profile{{Name: "gw", Class: "api", Enabled: true, Models: []string{model}}}
+		cfg := writeConfig(t, `{"labels":{"local/muse-glimmer-1.5":{"image_gen":false,"vision":false}}}`)
+
+		labels := labeler(cfg, ps, d, time.Now().Add(5*time.Second), false)
+		got, ok := labels("gw", model)
+		if !ok || got.Source != "decider" || got.ImageGen || got.Vision == nil || *got.Vision {
+			t.Fatalf("uncached router.json override label = %+v, %v; want decider image_gen=false vision=false", got, ok)
+		}
+		if calls.Load() != 1 {
+			t.Fatalf("decider calls = %d, want 1", calls.Load())
+		}
+		opts, dropped, err := Options(Task{Domain: "code", Tier: "small"}, ps, labels, nil, 0, Pin{})
+		if err != nil || len(opts) != 1 || opts[0].Model != model {
+			t.Fatalf("uncached override options = %+v dropped=%v err=%v; want [%s] routed", opts, dropped, err, model)
+		}
+	})
+
+	t.Run("cached false positive cleared and routable", func(t *testing.T) {
+		t.Setenv("CCMORPH_STATE_DIR", t.TempDir())
+		t.Setenv("XDG_STATE_HOME", t.TempDir())
+		var calls atomic.Int32
+		d := newDecider(t, func(string) string {
+			return `{"answers":{"tier":{"choice":"small"},"vision":{"choice":"yes"},"image_gen":{"choice":"yes"}}}`
+		}, &calls)
+		const model = "local/muse-glimmer-1.5"
+		ps := []Profile{{Name: "gw", Class: "api", Enabled: true, Models: []string{model}}}
+
+		labels := labeler(Config{}, ps, d, time.Now().Add(5*time.Second), false)
+		got, ok := labels("gw", model)
+		if !ok || got.Source != "decider" || !got.ImageGen || got.Vision == nil || !*got.Vision {
+			t.Fatalf("decider label = %+v, %v; want decider image_gen=true vision=true", got, ok)
+		}
+		if calls.Load() != 1 {
+			t.Fatalf("decider calls = %d, want 1", calls.Load())
+		}
+		if _, err := os.Stat(labelCachePath(model)); err != nil {
+			t.Fatalf("decider label was not cached: %v", err)
+		}
+		if opts, dropped, err := Options(Task{Domain: "code", Tier: "small"}, ps, labels, nil, 0, Pin{}); err != nil || len(opts) != 0 || !slices.Contains(dropped, "gw/"+model+": image generation model only") {
+			t.Fatalf("pre-override options = %+v dropped=%v err=%v; want model dropped as image generation only", opts, dropped, err)
+		}
+
+		cfg := writeConfig(t, `{"labels":{"local/muse-glimmer-1.5":{"image_gen":false,"vision":false}}}`)
+		labels = labeler(cfg, ps, d, time.Now().Add(5*time.Second), false)
+		got, _ = labels("gw", model)
+		if got.Source != "decider" || got.ImageGen || got.Vision == nil || *got.Vision {
+			t.Fatalf("router.json override label = %+v; want cached decider with image_gen=false vision=false", got)
+		}
+		if calls.Load() != 1 {
+			t.Fatalf("override re-asked the decider: calls=%d want 1", calls.Load())
+		}
+		opts, dropped, err := Options(Task{Domain: "code", Tier: "small"}, ps, labels, nil, 0, Pin{})
+		if err != nil || len(opts) != 1 || opts[0].Model != model {
+			t.Fatalf("post-override options = %+v dropped=%v err=%v; want [%s] routed", opts, dropped, err, model)
+		}
+	})
+
+	t.Run("canonical base override clears effort variant", func(t *testing.T) {
+		t.Setenv("CCMORPH_STATE_DIR", t.TempDir())
+		t.Setenv("XDG_STATE_HOME", t.TempDir())
+		var calls atomic.Int32
+		d := newDecider(t, func(string) string {
+			return `{"answers":{"tier":{"choice":"small"},"vision":{"choice":"no"},"image_gen":{"choice":"yes"}}}`
+		}, &calls)
+		const served = "local/muse-glimmer-1.5-high"
+		ps := []Profile{{Name: "gw", Class: "api", Enabled: true, Models: []string{served}}}
+
+		labels := labeler(Config{}, ps, d, time.Now().Add(5*time.Second), false)
+		if got, _ := labels("gw", served); got.Source != "decider" || !got.ImageGen {
+			t.Fatalf("decider label = %+v; want decider image_gen=true", got)
+		}
+		cfg := writeConfig(t, `{"labels":{"local/muse-glimmer-1.5":{"image_gen":false}}}`)
+		labels = labeler(cfg, ps, d, time.Now().Add(5*time.Second), false)
+		if got, _ := labels("gw", served); got.Source != "decider" || got.ImageGen {
+			t.Fatalf("canonical base override label = %+v; want decider image_gen=false", got)
+		}
+		if calls.Load() != 1 {
+			t.Fatalf("canonical override re-asked the decider: calls=%d want 1", calls.Load())
+		}
+		opts, dropped, err := Options(Task{Domain: "code", Tier: "small"}, ps, labels, nil, 0, Pin{})
+		if err != nil || len(opts) != 1 || opts[0].Model != served {
+			t.Fatalf("canonical override options = %+v dropped=%v err=%v; want [%s] routed", opts, dropped, err, served)
+		}
+	})
+
+	t.Run("unset image_gen preserves judged label and explicit true still filters", func(t *testing.T) {
+		t.Setenv("CCMORPH_STATE_DIR", t.TempDir())
+		t.Setenv("XDG_STATE_HOME", t.TempDir())
+		var calls atomic.Int32
+		d := newDecider(t, func(model string) string {
+			if model == "local/muse-keep" {
+				return `{"answers":{"tier":{"choice":"small"},"vision":{"choice":"yes"},"image_gen":{"choice":"yes"}}}`
+			}
+			return `{"answers":{"tier":{"choice":"small"},"vision":{"choice":"no"},"image_gen":{"choice":"no"}}}`
+		}, &calls)
+		models := []string{"local/muse-keep", "local/muse-mark", "local/muse-vision"}
+		ps := []Profile{{Name: "gw", Class: "api", Enabled: true, Models: models}}
+		cfg := writeConfig(t, `{"labels":{
+			"local/muse-keep":{"family":"muse"},
+			"local/muse-mark":{"image_gen":true},
+			"local/muse-vision":{"vision":true}
+		}}`)
+		labels := labeler(cfg, ps, d, time.Now().Add(5*time.Second), false)
+		if keep, _ := labels("gw", "local/muse-keep"); !keep.ImageGen {
+			t.Fatalf("override omitting image_gen cleared judged image_gen=true: %+v", keep)
+		}
+		if mark, _ := labels("gw", "local/muse-mark"); !mark.ImageGen {
+			t.Fatalf("router.json image_gen=true did not set image_gen: %+v", mark)
+		}
+		progPS := []Profile{{Name: "gw", Class: "api", Enabled: true, Models: []string{"local/muse-programmatic"}}}
+		progCfg := Config{Labels: map[string]Label{"local/muse-programmatic": {ImageGen: true}}}
+		progLabels := labeler(progCfg, progPS, d, time.Now().Add(5*time.Second), false)
+		if got, _ := progLabels("gw", "local/muse-programmatic"); !got.ImageGen {
+			t.Fatalf("programmatic Label{ImageGen:true} did not set image_gen: %+v", got)
+		}
+		if vis, _ := labels("gw", "local/muse-vision"); vis.Vision == nil || !*vis.Vision {
+			t.Fatalf("router.json vision=true did not override judged vision=false: %+v", vis)
+		}
+		opts, dropped, err := Options(Task{Domain: "code", Tier: "small"}, ps, labels, nil, 0, Pin{})
+		if err != nil || len(opts) != 1 || opts[0].Model != "local/muse-vision" {
+			t.Fatalf("options = %+v dropped=%v err=%v; want only local/muse-vision", opts, dropped, err)
+		}
+		for _, want := range []string{
+			"gw/local/muse-keep: image generation model only",
+			"gw/local/muse-mark: image generation model only",
+		} {
+			if !slices.Contains(dropped, want) {
+				t.Fatalf("dropped = %v, missing %q", dropped, want)
+			}
+		}
+	})
+}
+
 func TestReadQuotaPreservesFreshGatewayProbeVerdictOverStaleSpend(t *testing.T) {
 	root := hookEnv(t, true)
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {

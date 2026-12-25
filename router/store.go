@@ -73,6 +73,27 @@ func LoadConfig() (Config, error) {
 	return c, nil
 }
 
+// UnmarshalJSON keeps an explicit image_gen=false distinguishable from an
+// omitted key so router.json can clear a false-positive judged label.
+func (l *Label) UnmarshalJSON(b []byte) error {
+	type plain Label
+	p := plain(*l)
+	var v struct {
+		*plain
+		ImageGen *bool `json:"image_gen"`
+	}
+	v.plain = &p
+	if err := json.Unmarshal(b, &v); err != nil {
+		return err
+	}
+	*l = Label(p)
+	l.imageGenSet = v.ImageGen != nil
+	if v.ImageGen != nil {
+		l.ImageGen = *v.ImageGen
+	}
+	return nil
+}
+
 // Enabled reports whether the router is on, without failing a launch on a bad file.
 func Enabled() bool {
 	c, err := LoadConfig()
