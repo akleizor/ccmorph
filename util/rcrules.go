@@ -20,6 +20,7 @@ import (
 //	rc-conf <profile> <field>...   0: one line per field asked, "<field>=<value>"
 //	                               1: the conf cannot be read as the launch reads it
 //	rc-probe <pid>                 0: "alive", "gone" or "unknown"
+//	rc-bridge-refusal <profile>    0: why a provider profile's bridge cannot start, or nothing
 //
 // rc-conf prints only the fields its caller names, and refuses to print a
 // secret whatever it is asked for: profile.Read resolves `api_key` and `token`
@@ -81,6 +82,29 @@ func rcConf(args []string, _ io.Reader, out, errw io.Writer) int {
 			value = strconv.FormatBool(conf["type"] == "provider" && BridgeDriverForIn(paths.ProfileRoot(), conf["provider"]).CoreStamped)
 		}
 		fmt.Fprintf(out, "%s=%s\n", f, value)
+	}
+	return 0
+}
+
+// rcBridgeRefusal prints why a provider profile's bridge cannot start at all,
+// in the words its own launch would say (cli/run_bridge.go providerStartRefusal
+// through bridgeRefusal), or nothing when it can start. The Remote Control
+// supervisor asks this before re-handing a session word, so a word whose bridge
+// cannot start is parked instead of dispatched again forever (GH-1813). Only a
+// readable provider profile starts a bridge: another type, a missing conf or a
+// conf the launch refuses is no bridge refusal by this rule.
+func rcBridgeRefusal(args []string, _ io.Reader, out, errw io.Writer) int {
+	if len(args) != 1 {
+		fmt.Fprintln(errw, "usage: ccmorph-core util rc-bridge-refusal <profile>")
+		return 2
+	}
+	name := args[0]
+	conf, err := profile.Read(paths.ProfileRoot(), name, false, profile.Defaults(), func(string) {})
+	if err != nil || conf["type"] != "provider" {
+		return 0
+	}
+	if why := BridgeRefusal(paths.ProfileRoot(), name); why != "" {
+		fmt.Fprintln(out, why)
 	}
 	return 0
 }

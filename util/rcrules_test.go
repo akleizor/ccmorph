@@ -225,3 +225,96 @@ func TestRCProbeRefusesAWrongCall(t *testing.T) {
 		})
 	}
 }
+
+// TestRCBridgeRefusalAnswersWhatLaunchWouldRefuse is GH-1813: the Remote Control
+// supervisor asks the core before re-handing a session word, in the same words
+// `ccmorph run` would refuse to start that profile's bridge. Only a readable
+// provider profile has a bridge to ask about; a missing conf, a non-provider
+// profile and an auth directory already there are no refusal.
+func TestRCBridgeRefusalAnswersWhatLaunchWouldRefuse(t *testing.T) {
+	stub := func(t *testing.T) string {
+		t.Helper()
+		bin := t.TempDir()
+		if err := os.WriteFile(filepath.Join(bin, "cliproxyapi"), []byte("#!/bin/sh\nexit 0\n"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		t.Setenv("PATH", bin)
+		return bin
+	}
+	for _, tc := range []struct {
+		name, conf, auth string
+		want             string
+	}{
+		{
+			name: "provider without an auth directory",
+			conf: "type=provider\nprovider=antigravity\n",
+			want: "no auth directory for 'prov' — run: ccmorph login prov\n",
+		},
+		{
+			name: "provider with an auth directory",
+			conf: "type=provider\nprovider=antigravity\n",
+			auth: "dir",
+		},
+		{
+			name: "not a provider profile",
+			conf: "type=apikey\nbase_url=http://gw.invalid\n",
+		},
+		{
+			name: "provider conf the launch refuses",
+			conf: "type=provider\n",
+		},
+		{
+			name: "no profile at all",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			root := confRoot(t, "", "")
+			stub(t)
+			if tc.conf != "" {
+				if err := os.WriteFile(filepath.Join(root, "prov.conf"), []byte(tc.conf), 0o600); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if tc.auth == "dir" {
+				if err := os.MkdirAll(filepath.Join(root, "auth", "prov"), 0o700); err != nil {
+					t.Fatal(err)
+				}
+			}
+			out, errOut, code := runRCVerb(t, "rc-bridge-refusal", "prov")
+			if code != 0 {
+				t.Fatalf("exit %d, stderr %q", code, errOut)
+			}
+			if out != tc.want {
+				t.Fatalf("answered %q, want %q", out, tc.want)
+			}
+		})
+	}
+}
+
+func TestRCBridgeRefusalNamesTheBridgeWhenItsBinaryIsMissing(t *testing.T) {
+	root := confRoot(t, "", "")
+	if err := os.WriteFile(filepath.Join(root, "prov.conf"), []byte("type=provider\nprovider=antigravity\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", t.TempDir()) // no cliproxyapi
+
+	out, errOut, code := runRCVerb(t, "rc-bridge-refusal", "prov")
+	if code != 0 {
+		t.Fatalf("exit %d, stderr %q", code, errOut)
+	}
+	if !strings.Contains(out, "cliproxyapi not found") {
+		t.Fatalf("answered %q, want the launch's missing-binary refusal", out)
+	}
+}
+
+func TestRCBridgeRefusalRefusesAWrongCall(t *testing.T) {
+	for _, args := range [][]string{
+		{"rc-bridge-refusal"},
+		{"rc-bridge-refusal", "one", "two"},
+	} {
+		out, errOut, code := runRCVerb(t, args...)
+		if code != 2 || out != "" || !strings.Contains(errOut, "usage: ccmorph-core util rc-bridge-refusal <profile>") {
+			t.Fatalf("%v: exit %d, stdout %q, stderr %q", args, code, out, errOut)
+		}
+	}
+}

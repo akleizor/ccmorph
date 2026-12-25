@@ -301,6 +301,27 @@ def probe(pid):
 
 
 _unread_edges: set[str] = set()   # routes whose edge read failed and was logged
+_refusal_unread: set[str] = set()  # words whose start-refusal read failed and was logged
+
+
+def provider_start_refusal(profile: str) -> str:
+    """Why the core refuses to start `profile`'s bridge, in the words its own
+    launch would say (cli/run_bridge.go providerStartRefusal through
+    bridgeRefusal, asked as `ccmorph-core util rc-bridge-refusal`), or "" when
+    it may start. Before a re-hand dispatch the supervisor asks this, so a word
+    whose bridge cannot start is parked like not_held instead of re-dispatched
+    into the same failure forever (GH-1813). A core that cannot be asked is no
+    refusal: the ordinary bring-up still runs and names its own failure, rather
+    than parking every word on a damaged install (GH-845)."""
+    try:
+        why = core_line("rc-bridge-refusal", profile, absent="")
+    except CoreUnavailable as e:
+        if profile not in _refusal_unread:
+            _refusal_unread.add(profile)
+            log(f"inference: cannot ask whether {profile} can start ({e}); trying the bring-up")
+        return ""
+    _refusal_unread.discard(profile)
+    return why
 
 
 def edge_ready(route: str) -> dict | None:
@@ -3670,6 +3691,7 @@ class Switcher:
         self.failed = {}                 # word -> sequence number of its last failed re-hand
         self.fails = 0                   # the last number handed out of self.failed
         self.not_held = {}               # word -> (edge identity, word set) at re-hand dispatch
+        self.refused = {}                # word -> the core's start refusal, while parked (GH-1813)
 
     @staticmethod
     def recorded():
@@ -3854,7 +3876,11 @@ class Switcher:
         profile is live, and words that need no endpoint (account, route) are
         never asked about. A word whose re-hand child failed goes behind the
         words that have not, so one broken word cannot keep another session's
-        pick unserved (GH-977)."""
+        pick unserved (GH-977). A word whose bridge the core refuses to start
+        (provider_start_refusal) is parked like not_held and said once, so the
+        same doomed child is not brought up every backoff forever; it is tried
+        again as soon as the refusal clears (a login) or the word changes
+        (GH-1813)."""
         words = list(dict.fromkeys(
             p
             for entry in (live_word(), *self.session_words()) if entry
@@ -3862,6 +3888,7 @@ class Switcher:
             if p not in ("", "account", "route") and SWITCH_WORD.fullmatch(p)
         ))
         self.failed = {w: k for w, k in self.failed.items() if w in words}   # a word nothing names keeps no mark
+        self.refused = {w: why for w, why in self.refused.items() if w in words}
         if not words:
             self.not_held.clear()
             return
@@ -3876,8 +3903,19 @@ class Switcher:
         unheld = [w for w in words if not self.held(w, edge)]
         self.failed = {w: k for w, k in self.failed.items() if w in unheld}
         unheld = [w for w in unheld if w not in self.not_held]
-        if unheld:
-            self.dispatch(min(unheld, key=lambda w: self.failed.get(w, 0)), applies=False, context=context)
+        startable, refused = [], {}
+        for w in unheld:
+            why = provider_start_refusal(w)
+            if why:
+                refused[w] = why
+            else:
+                startable.append(w)
+        for w, why in refused.items():
+            if w not in self.refused:
+                log(f"inference: {w} cannot start: {why}; parked, not re-handed")
+        self.refused = refused
+        if startable:
+            self.dispatch(min(startable, key=lambda w: self.failed.get(w, 0)), applies=False, context=context)
             return
         self.said = None
 
