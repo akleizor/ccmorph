@@ -200,6 +200,7 @@ type Server struct {
 	PreserveIDs    bool
 	RandomDeviceID bool
 	RetryTransport bool
+	KeepAdvisor    bool // CCMORPH_KEEP_ADVISOR: preserve advisor_* server tool on opted-in non-first-party gateways
 	Hooks          Hooks
 	Breaker        *Breaker
 	Stall          time.Duration

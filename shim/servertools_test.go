@@ -258,3 +258,40 @@ func TestStrictNonFirstPartyUpstreamNeverGetsSchemaLessWebSearch(t *testing.T) {
 	}
 	serverToolFree(t, gotBody)
 }
+
+func TestKeepAdvisorOptInPreservesAdvisorAndStillDropsWebSearch(t *testing.T) {
+	body := `{"model":"claude-opus-5-5","tools":[` +
+		`{"name":"Read","input_schema":{"type":"object"}},` +
+		`{"type":"advisor_20260301","name":"advisor","model":"claude-opus-5-5"},` +
+		`{"type":"web_search_20250305","name":"web_search","max_uses":4}],` +
+		`"tool_choice":{"type":"tool","name":"advisor"},` +
+		`"messages":[` +
+		`{"role":"assistant","content":[` +
+		`{"type":"server_tool_use","id":"adv1","name":"advisor","input":{}},` +
+		`{"type":"advisor_tool_result","tool_use_id":"adv1","content":"advice"},` +
+		`{"type":"server_tool_use","id":"ws1","name":"web_search","input":{"query":"q"}},` +
+		`{"type":"web_search_tool_result","tool_use_id":"ws1","content":"hit"}]}]}`
+
+	// Default (KeepAdvisor=false) strips both advisor and web_search.
+	sDefault := NewServer("https://gateway.example")
+	gotDefault := forwardedThrough(t, sDefault, "/v1/messages", body)
+	serverToolFree(t, gotDefault)
+
+	// Opted-in (KeepAdvisor=true) preserves advisor tool, history, and tool_choice
+	// while still stripping non-advisor server tools like web_search.
+	sKeep := NewServer("https://gateway.example")
+	sKeep.KeepAdvisor = true
+	gotKeep := forwardedThrough(t, sKeep, "/v1/messages", body)
+	if !strings.Contains(gotKeep, `"advisor_20260301"`) {
+		t.Fatalf("KeepAdvisor=true dropped advisor_20260301 declaration: %s", gotKeep)
+	}
+	if !strings.Contains(gotKeep, `"advisor_tool_result"`) || !strings.Contains(gotKeep, `"id":"adv1"`) {
+		t.Fatalf("KeepAdvisor=true dropped advisor history blocks: %s", gotKeep)
+	}
+	if !strings.Contains(gotKeep, `"tool_choice":{"type":"tool","name":"advisor"}`) {
+		t.Fatalf("KeepAdvisor=true dropped advisor tool_choice: %s", gotKeep)
+	}
+	if strings.Contains(gotKeep, "web_search") {
+		t.Fatalf("KeepAdvisor=true leaked non-advisor web_search tool/history: %s", gotKeep)
+	}
+}
