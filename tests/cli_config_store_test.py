@@ -406,27 +406,22 @@ class ConfigurationSaveTest(unittest.TestCase):
                 self.assertIn("could not generate settings for 'demo'", pair.stderr)
                 self.assertEqual(tree(one['HOME']), tree(two['HOME']))
 
-    def test_prepare_and_project_newline_argument_uses_two_runs(self):
-        # The folded argv travels in the environment, one element per line, so an
-        # element carrying a newline cannot be expressed: the helper must take the two
-        # runs rather than pass a corrupted argument. A launch value may hold one --
-        # the guard is on the argv, not on the environment.
+    def test_prepare_and_project_preserves_newline_argument(self):
+        # StoreArgs.Materialize carries a typed []string argv in-process, so an
+        # argument carrying a newline survives the folded single call without
+        # splitting or corrupting the argv. A launch value may hold one too.
         headers = ('ANTHROPIC_CUSTOM_HEADERS=accept: application/json\n'
                    'authorization: Bearer x')
         newline, calls = self.projection_env('gh433-newline', name='ho\nme',
                                              count_python=True)
-        # `_CCM_MATERIALIZE` in the launch's own environment is how a parent shell
-        # leaks it: the store turns it into materialize mode, which prints nothing to
-        # read the saved defaults from, and the fallback's own store run must not
-        # inherit it. Before the guard this aborted the launch with the store's
-        # status.
+        # `_CCM_MATERIALIZE` leaked in the launch's own environment must not
+        # interfere with the in-process StoreArgs.Materialize argv.
         newline['_CCM_MATERIALIZE'] = '1'
         result = self.project('one', penv=(headers,), env=newline)
         self.assertEqual(result.returncode, 0, result.stderr)
         # settings-compose is ccmorph-core (Go) now, so only the store's own interpreter counts.
         self.assertFalse(calls.exists(), 'the projection must start no interpreter')
-        # Falling back is a return to the two runs, not a second implementation of
-        # them: the same inputs must write the same bytes as the paired path.
+        # The folded typed call must write the exact same bytes as the paired path.
         pair, _ = self.projection_env('gh433-newline-pair', name='ho\nme')
         result = self.project('pair', penv=(headers,), env=pair)
         self.assertEqual(result.returncode, 0, result.stderr)

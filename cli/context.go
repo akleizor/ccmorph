@@ -362,18 +362,8 @@ func (l *launcher) prepareAndProject(name string, acwArg, penv []string) int {
 			acwArg = append(acwArg, "--strip", key)
 		}
 	}
-	argv := l.settingsArgv("materialize", name, projectionArgs(acwArg, penv)...)
-	for _, item := range argv {
-		if strings.Contains(item, "\n") {
-			saved, rc := l.configStore("prepare-launch", name, "")
-			if rc != 0 {
-				return 10
-			}
-			return l.projectSettings(name, saved, acwArg, penv)
-		}
-	}
 	prepare := l.storeArgs("prepare-launch", name, "")
-	prepare.Materialize = strings.Join(argv, "\n")
+	prepare.Materialize = l.settingsArgv("materialize", name, projectionArgs(acwArg, penv)...)
 	_, rc := l.runStore(prepare, os.Stderr)
 	switch rc {
 	case 0:
