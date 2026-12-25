@@ -521,6 +521,38 @@ func TestResolverInputsServeManyModelsAfterOneLoad(t *testing.T) {
 	}
 }
 
+func TestCatalogueModelsMemoizesAcrossInputsAndInvalidatesOnChange(t *testing.T) {
+	e := setup(t)
+	catalogue := filepath.Join(e.root, "share/model-catalogue.json")
+	write(t, catalogue, `{"models":{"x/fam":{"family":"fam","limit":{"context":1000000}}}}`)
+
+	first := LoadInputs(e.a).catalogueModels()
+	second := LoadInputs(e.a).catalogueModels()
+	if first == nil || second == nil {
+		t.Fatal("expected parsed catalogue models")
+	}
+	if got := LoadInputs(e.a).Resolve("fam"); got.Window != 1000000 || got.Source != "catalogue-bundled" {
+		t.Fatalf("first resolve = %+v, want 1000000", got)
+	}
+
+	// Replace with different size/content via temp+rename (atomic update).
+	tmp := catalogue + ".tmp"
+	write(t, tmp, `{"models":{"x/fam":{"family":"fam","limit":{"context":2000000,"input":2000000}}}}`)
+	if err := os.Rename(tmp, catalogue); err != nil {
+		t.Fatal(err)
+	}
+	if got := LoadInputs(e.a).Resolve("fam"); got.Window != 2000000 || got.Source != "catalogue-bundled" {
+		t.Fatalf("updated resolve = %+v, want 2000000", got)
+	}
+
+	if err := os.Remove(catalogue); err != nil {
+		t.Fatal(err)
+	}
+	if got := LoadInputs(e.a).catalogueModels(); got != nil {
+		t.Fatalf("removed catalogue must return nil, got %v", got)
+	}
+}
+
 // GH-485: after Preload, Resolve parses neither the model map nor the discovered
 // doc again: corrupting the caller's fields leaves every answer intact.
 func TestResolverInputsParseTheMapAndDiscoveredDocOnceIssue485(t *testing.T) {

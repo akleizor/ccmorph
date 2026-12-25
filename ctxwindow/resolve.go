@@ -6,8 +6,10 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync"
 
 	"github.com/akleizor/ccmorph/util/modelid"
+	"github.com/akleizor/ccmorph/util/paths"
 )
 
 // Limit is a context window derived from a models.dev `limit` object.
@@ -256,16 +258,60 @@ func (in *Inputs) endpointWindow(model string) (int64, bool) {
 	return 0, false
 }
 
+type catalogueMemoEntry struct {
+	stamp  paths.FileStamp
+	models obj
+}
+
+const maxCatalogueMemoEntries = 8
+
+var catalogueMemo struct {
+	mu      sync.Mutex
+	entries map[string]catalogueMemoEntry
+}
+
+func readCatalogueModels(path string) obj {
+	info, err := os.Stat(path)
+	if err != nil {
+		return nil
+	}
+	stamp, ok := paths.UsageFileStamp(info)
+	if ok {
+		catalogueMemo.mu.Lock()
+		if e, hit := catalogueMemo.entries[path]; hit && e.stamp == stamp {
+			catalogueMemo.mu.Unlock()
+			return e.models
+		}
+		catalogueMemo.mu.Unlock()
+	}
+	b, err := os.ReadFile(path)
+	if err != nil {
+		return nil
+	}
+	v, err := parseJSON(b)
+	if err != nil {
+		return nil
+	}
+	top := asObj(v)
+	if top == nil {
+		return nil
+	}
+	models := asObj(top["models"])
+	if models != nil && ok {
+		catalogueMemo.mu.Lock()
+		if catalogueMemo.entries == nil || len(catalogueMemo.entries) >= maxCatalogueMemoEntries {
+			catalogueMemo.entries = make(map[string]catalogueMemoEntry, 2)
+		}
+		catalogueMemo.entries[path] = catalogueMemoEntry{stamp: stamp, models: models}
+		catalogueMemo.mu.Unlock()
+	}
+	return models
+}
+
 func (in *Inputs) catalogueModels() obj {
 	if !in.haveCatalogue {
 		in.haveCatalogue = true
-		if b, err := os.ReadFile(filepath.Join(ShareDir(), "model-catalogue.json")); err == nil {
-			if v, err := parseJSON(b); err == nil {
-				if top := asObj(v); top != nil {
-					in.catalogue = asObj(top["models"])
-				}
-			}
-		}
+		in.catalogue = readCatalogueModels(filepath.Join(ShareDir(), "model-catalogue.json"))
 	}
 	return in.catalogue
 }
