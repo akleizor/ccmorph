@@ -207,6 +207,40 @@ func (s *server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		sendJSON(w, 200, object{"object": "list", "data": data})
 		return
 	}
+	if r.Method == "POST" && r.URL.Path == "/v1/messages/count_tokens" {
+		raw, err := io.ReadAll(r.Body)
+		var top map[string]json.RawMessage
+		if err == nil {
+			top, err = decodeTop(raw)
+		}
+		if err != nil {
+			sendJSON(w, 400, failure(400, "invalid request"))
+			return
+		}
+		var model string
+		_ = json.Unmarshal(top["model"], &model)
+		route, ok := c.routes[model]
+		if s.bridge != nil && model != "" {
+			route, ok = s.bridge.route(r.Context(), c, model), true
+		}
+		if !ok {
+			sendJSON(w, 404, failure(404, "unknown model"))
+			return
+		}
+		if route.Dialect != "anthropic" {
+			sendJSON(w, 404, failure(404, "unknown endpoint"))
+			return
+		}
+		target := ctxwindow.APIURL(c.Upstream, "/v1/messages/count_tokens")
+		resp, err := c.forward(r, target, route.Dialect, raw)
+		if err != nil {
+			sendJSON(w, 502, failure(502, "gateway request failed"))
+			return
+		}
+		defer resp.Body.Close()
+		copyUpstreamResponse(w, resp)
+		return
+	}
 	if r.Method != "POST" || r.URL.Path != "/v1/messages" {
 		sendJSON(w, 404, failure(404, "unknown endpoint"))
 		return
@@ -285,13 +319,7 @@ func (s *server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	defer resp.Body.Close()
 	if native || resp.StatusCode/100 != 2 {
-		for _, h := range []string{"Content-Type", "Retry-After", shim.ShouldRetryHeader, "Request-Id", "X-Request-Id", "Cache-Control"} {
-			if v := resp.Header.Get(h); v != "" {
-				w.Header().Set(h, v)
-			}
-		}
-		w.WriteHeader(resp.StatusCode)
-		io.Copy(flushWriter{w}, resp.Body)
+		copyUpstreamResponse(w, resp)
 		return
 	}
 	t := newTurn(cd, c.cache, route, w, body["stream"] == true)
@@ -305,6 +333,16 @@ func (s *server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 		t.complete(out)
 	}
+}
+
+func copyUpstreamResponse(w http.ResponseWriter, resp *http.Response) {
+	for _, h := range []string{"Content-Type", "Retry-After", shim.ShouldRetryHeader, "Request-Id", "X-Request-Id", "Cache-Control"} {
+		if v := resp.Header.Get(h); v != "" {
+			w.Header().Set(h, v)
+		}
+	}
+	w.WriteHeader(resp.StatusCode)
+	io.Copy(flushWriter{w}, resp.Body)
 }
 
 type flushWriter struct{ http.ResponseWriter }
