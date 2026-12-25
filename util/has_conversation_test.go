@@ -31,6 +31,8 @@ func TestHasConversationNeedsARecordClaudeCodeCanResume(t *testing.T) {
 		{"unparsable lines only", write("plain.jsonl", "first\n"), false},
 		{"a record without the session identity", write("sparse.jsonl", `{"type":"user","uuid":"u1","timestamp":"t"}`+"\n"), false},
 		{"a record whose identity is blank", write("blank.jsonl", `{"type":"user","sessionId":"","uuid":"","timestamp":""}`+"\n"), false},
+		{"a non-object JSON line refuses the transcript", write("array.jsonl", "[]\n"+spoken), false},
+		{"unicode-escaped identity key still matches", write("escaped.jsonl", `{"\u0073essionId":"s1","uuid":"u1","timestamp":"2026-01-01T00:00:00.000Z"}`+"\n"), true},
 		{"the record a first message writes", write("spoken.jsonl", spoken), true},
 	} {
 		if got := HasConversation(c.path); got != c.want {
