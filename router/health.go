@@ -8,6 +8,7 @@ import (
 	"math"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"time"
 
@@ -241,11 +242,45 @@ func claimProbeLease(key string, now float64) {
 	})
 }
 
-// clearUnavailableAfter removes key's availability blocker after a completed
-// route ONLY when the completing worker started at or after the blocker was
-// recorded (so an in-flight worker that started before a new outage cannot
-// erase the fresh cooldown).
-func clearUnavailableAfter(key string, startedAt float64) {
+// probeLeaseKeys returns the deduplicated set of availability keys whose probe
+// leases belong to a run on (profile, routerProf, model).
+func probeLeaseKeys(profile, routerProf, model string) []string {
+	var keys []string
+	add := func(k string) {
+		if k != "" && !slices.Contains(keys, k) {
+			keys = append(keys, k)
+		}
+	}
+	add(profile)
+	add(routerProf)
+	if model != "" {
+		if profile != "" {
+			add(profile + "/" + model)
+		}
+		if routerProf != "" {
+			add(routerProf + "/" + model)
+		}
+	}
+	return keys
+}
+
+// claimProbeLeases claims single-probe leases on every key in probeLeaseKeys.
+func claimProbeLeases(profile, routerProf, model string, now float64) {
+	for _, k := range probeLeaseKeys(profile, routerProf, model) {
+		claimProbeLease(k, now)
+	}
+}
+
+// releaseProbeLeases releases any active single-probe leases on probeLeaseKeys.
+func releaseProbeLeases(profile, routerProf, model string, startedAt float64) {
+	for _, k := range probeLeaseKeys(profile, routerProf, model) {
+		releaseProbeLease(k, startedAt)
+	}
+}
+
+// withFreshUnavailable runs fn under the router lock on key's availability
+// record when the file exists and was not rewritten after startedAt.
+func withFreshUnavailable(key string, startedAt float64, fn func(p string, rec unavailableRecord)) {
 	if key == "" {
 		return
 	}
@@ -258,6 +293,29 @@ func clearUnavailableAfter(key string, startedAt float64) {
 		if startedAt > 0 && rec.UpdatedAt > 0 && startedAt < rec.UpdatedAt {
 			return
 		}
+		fn(p, rec)
+	})
+}
+
+// releaseProbeLease clears an active single-probe lease on key without erasing
+// the underlying availability record (e.g. when a probe ends with a
+// non-availability outcome such as caller 400, capability mismatch, or abort).
+func releaseProbeLease(key string, startedAt float64) {
+	withFreshUnavailable(key, startedAt, func(_ string, rec unavailableRecord) {
+		if rec.ProbeLeaseUntil == 0 {
+			return
+		}
+		rec.ProbeLeaseUntil = 0
+		_ = writeUnavailable(rec)
+	})
+}
+
+// clearUnavailableAfter removes key's availability blocker after a completed
+// route ONLY when the completing worker started at or after the blocker was
+// recorded (so an in-flight worker that started before a new outage cannot
+// erase the fresh cooldown).
+func clearUnavailableAfter(key string, startedAt float64) {
+	withFreshUnavailable(key, startedAt, func(p string, _ unavailableRecord) {
 		_ = os.Remove(p)
 	})
 }

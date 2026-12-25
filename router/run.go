@@ -386,11 +386,7 @@ func Dispatch(ctx context.Context, r Request, cwd string) Outcome {
 		}
 		job := newID("delegate")
 		startedAt := nowSec()
-		if d.Pick.Profile != "" && d.Pick.Profile != d.Pick.RouterProfile() {
-			claimProbeLease(d.Pick.Profile, startedAt)
-		}
-		claimProbeLease(d.Pick.RouterProfile(), startedAt)
-		claimProbeLease(d.Pick.RouterProfile()+"/"+d.Pick.Model, startedAt)
+		claimProbeLeases(d.Pick.Profile, d.Pick.RouterProfile(), d.Pick.Model, startedAt)
 		extra := Row{"dispatch_id": dispatchID, "attempt": attempt + 1}
 		if r.ID != "" {
 			extra["caller_id"] = r.ID // the caller's name for the run, so `router accept` can settle it later
@@ -402,6 +398,7 @@ func Dispatch(ctx context.Context, r Request, cwd string) Outcome {
 			w.status = 124
 			cf = ClassifiedFailure{Cause: CauseTimeout, Scope: ScopeModel, Phase: cf.Phase, LegacyKind: "timeout"}
 		} else if ctx.Err() != nil {
+			releaseProbeLeases(d.Pick.Profile, d.Pick.RouterProfile(), d.Pick.Model, startedAt)
 			ledgerUpdate(job, Row{"outcome": "error", "failure": "aborted", "finished": nowSec()})
 			return Outcome{Aborted: true, Out: w.out, Status: 130}
 		}
@@ -979,7 +976,16 @@ func completeClassified(c Config, id, text string, cf ClassifiedFailure, usage t
 		}
 		return ""
 	}
+	pool := rowPoolFrom(loadPoolRegistry(), row)
+	routerProf := profile
+	if pool != "" {
+		routerProf = pool
+	}
 	settle := func(dst Row) {
+		// Always release any leftover single-probe lease on settle: branches that
+		// already wrote a new backoff or cleared the file are fast no-ops, while
+		// non-availability outcomes can never strand a route blocked for 120s.
+		releaseProbeLeases(profile, routerProf, model, startedAt)
 		for k, v := range usage.fields(model) {
 			dst[k] = v
 		}
@@ -988,13 +994,13 @@ func completeClassified(c Config, id, text string, cf ClassifiedFailure, usage t
 	now := nowSec()
 	hard := cf.LegacyKind
 	if cf.Cause == CauseNone || hard == "" {
-		clearUnavailableAfter(profile, startedAt)
-		clearUnavailableAfter(profile+"/"+model, startedAt)
-		clearCapabilityAfter(profile, model, effort, startedAt)
-		if pool, _ := row["pool"].(string); pool != "" {
-			clearUnavailableAfter(pool, startedAt)
-			clearUnavailableAfter(pool+"/"+model, startedAt)
-			clearCapabilityAfter(pool, model, effort, startedAt)
+		for _, p := range []string{profile, pool} {
+			if p == "" {
+				continue
+			}
+			clearUnavailableAfter(p, startedAt)
+			clearUnavailableAfter(p+"/"+model, startedAt)
+			clearCapabilityAfter(p, model, effort, startedAt)
 		}
 		settle(Row{"outcome": "completed", "quality": nil, "finished": now})
 		return ""
@@ -1005,11 +1011,6 @@ func completeClassified(c Config, id, text string, cf ClassifiedFailure, usage t
 	default:
 		settle(Row{"outcome": hard, "finished": now})
 		return ""
-	}
-	pool := rowPoolFrom(loadPoolRegistry(), row)
-	routerProf := profile
-	if pool != "" {
-		routerProf = pool
 	}
 	// Caller/request-level 400s (e.g. context length exceeded) are not a fault
 	// of the selected model: settle without poisoning capability or availability.
