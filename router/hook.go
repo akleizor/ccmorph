@@ -125,10 +125,20 @@ func frontmatterModel(doc string) string {
 // aliases through as real Claude ids.
 func aliasFor(profile, model string) string {
 	want := modelid.TrimWindowMarker(model)
+	var conf map[string]string
+	confRead := false
 	for _, a := range modelid.TierWords {
 		v := os.Getenv(modelid.TierEnvKey(a))
 		if v == "" {
-			v = profileTier(profile, a)
+			if !confRead {
+				confRead = true
+				var err error
+				conf, err = readProfileConf(profile)
+				if err != nil {
+					noteTierRefusal(profile, err)
+				}
+			}
+			v = conf["env."+modelid.TierEnvKey(a)]
 		}
 		if v != "" && modelid.TrimWindowMarker(v) == want || v == "" && want == a {
 			return a
@@ -343,13 +353,19 @@ func PreToolUse(in io.Reader, w io.Writer) {
 				}
 			}
 		}
-		if alias == "" && session != "" { // decide again among what this session runs natively
-			d2, err := Decide(c, Request{Prompt: prompt, Effort: effort, Domain: d.Task.Domain, Tier: d.Task.Tier, Only: []string{session}, Home: session,
-				HomeModel: homeModel,
-				Keep:      func(o Option) bool { return aliasFor(session, o.Model) != "" }, Deadline: deadline})
-			if err == nil && d2.Pick != nil {
-				d2.Task = d.Task
-				d, alias = d2, aliasFor(session, d2.Pick.Model)
+		if alias == "" && session != "" { // pick the best model this session runs natively from the scored pool
+			var native []Option
+			for _, o := range d.ranked {
+				if o.Profile == session && aliasFor(session, o.Model) != "" {
+					native = append(native, o)
+				}
+			}
+			if len(native) > 0 {
+				ranked := Choose(native, c.Order)
+				d.ranked = ranked
+				d.Pick = &ranked[0]
+				d.Shortlist = ranked[:min(8, len(ranked))]
+				alias = aliasFor(session, d.Pick.Model)
 			}
 		}
 		if alias == "" { // never deny the call to force a delegate

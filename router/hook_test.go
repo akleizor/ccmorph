@@ -514,6 +514,34 @@ func TestPreToolUseDecidesAgainAmongNativeAliasesWhenThePickHasNone(t *testing.T
 	}
 }
 
+func TestPreToolUseNativeFallbackFindsSessionOptionPastShortlistCap(t *testing.T) {
+	root := hookEnv(t, true)
+	gateProfile(t, root)
+	// Add 8 higher-priority models on other profiles so gate's native sonnet
+	// sits past Decision.Shortlist's 8-entry display cap.
+	order := make([]string, 0, 9)
+	for i := range 8 {
+		name := fmt.Sprintf("other%d", i)
+		model := fmt.Sprintf("kimi-k%d", i+10)
+		order = append(order, model)
+		if err := os.WriteFile(filepath.Join(root, name+".conf"), []byte("model="+model+"\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	order = append(order, "kimi-k3")
+	orderJSON, _ := json.Marshal(order)
+	if err := os.WriteFile(ConfigPath(), []byte(fmt.Sprintf(`{"enabled":true,"order":%s}`, orderJSON)), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("CLAUDE_CONFIG_DIR", filepath.Join(root, "profiles", "gate"))
+	t.Setenv(modelid.TierEnvKey("sonnet"), "claude-sonnet-5-5")
+	var out bytes.Buffer
+	PreToolUse(strings.NewReader(agentCall), &out)
+	if !strings.Contains(out.String(), `"model":"sonnet"`) {
+		t.Fatalf("session-native sonnet past shortlist cap should still be picked: %q", out.String())
+	}
+}
+
 // The two routes of one PreToolUse share the hook's one budget: hookBudget is
 // documented as an absolute window under the host's 20 s kill, and Decide
 // stores its deadline as the process's ledger-lock budget, so a second Decide
