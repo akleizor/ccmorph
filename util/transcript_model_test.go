@@ -5,6 +5,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"syscall"
 	"testing"
 )
 
@@ -57,5 +58,12 @@ func TestTranscriptModelCarriesTheOwnerRules(t *testing.T) {
 	}
 	if got := TranscriptModel(filepath.Join(dir, "absent.jsonl")); got != "" {
 		t.Errorf("an absent transcript: TranscriptModel = %q, want nothing", got)
+	}
+	fifo := filepath.Join(dir, "fifo.jsonl")
+	if err := syscall.Mkfifo(fifo, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if got := TranscriptModel(fifo); got != "" {
+		t.Errorf("a FIFO transcript: TranscriptModel = %q, want nothing", got)
 	}
 }
