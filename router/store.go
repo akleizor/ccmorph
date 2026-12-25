@@ -397,18 +397,64 @@ func (r Row) matches(id string) bool {
 	return id != "" && (r["id"] == id || r["tool_use_id"] == id || r["agent_id"] == id)
 }
 
+// plainIDNeedle returns id as raw bytes when every byte appears unescaped in
+// JSON strings (including encoding/json's HTML escapes), allowing JSONL scans
+// to skip json.Unmarshal on non-matching lines.
+func plainIDNeedle(id string) []byte {
+	if id == "" {
+		return nil
+	}
+	for i := 0; i < len(id); i++ {
+		c := id[i]
+		if c < 0x20 || c == '"' || c == '\\' || c == '<' || c == '>' || c == '&' || c >= 0x7f {
+			return nil
+		}
+	}
+	return []byte(id)
+}
+
+// findLedgerRow returns the first ledger row matching id without decoding
+// non-matching lines.
+func findLedgerRow(id string) Row {
+	if id == "" {
+		return nil
+	}
+	f, err := os.Open(ledgerPath())
+	if err != nil {
+		return nil
+	}
+	defer f.Close()
+	needle := plainIDNeedle(id)
+	sc := bufio.NewScanner(f)
+	sc.Buffer(make([]byte, 64<<10), 16<<20)
+	for sc.Scan() {
+		line := sc.Bytes()
+		if needle != nil && !bytes.Contains(line, needle) {
+			continue
+		}
+		var r Row
+		if json.Unmarshal(line, &r) == nil && r != nil && r.matches(id) {
+			return r
+		}
+	}
+	return nil
+}
+
 // ledgerUpdate merges fields into the one row the id names, keeping every other line.
 func ledgerUpdate(id string, fields Row) bool {
-	found, _ := ledgerRewrite(func(r Row) bool { return r.matches(id) }, false, fields)
+	found, _ := ledgerRewrite(id, func(r Row) bool { return r.matches(id) }, false, fields)
 	return found
 }
 
 var errLedgerLocked = errors.New("the ledger stayed locked")
 
 // ledgerRewrite merges fields into the first row match accepts (the one
-// complete reads), or the last when newest, keeping every other line. found is whether a row matched; err is a lock, encode or
-// write that failed, so nothing was recorded.
-func ledgerRewrite(match func(Row) bool, newest bool, fields Row) (found bool, err error) {
+// complete reads), or the last when newest, keeping every other line. idHint,
+// when plain ASCII, skips json.Unmarshal on lines that cannot contain it.
+// found is whether a row matched; err is a lock, encode or write that failed,
+// so nothing was recorded.
+func ledgerRewrite(idHint string, match func(Row) bool, newest bool, fields Row) (found bool, err error) {
+	needle := plainIDNeedle(idHint)
 	locked := withLock(func() {
 		var b []byte
 		if b, err = os.ReadFile(ledgerPath()); err != nil {
@@ -422,6 +468,9 @@ func ledgerRewrite(match func(Row) bool, newest bool, fields Row) (found bool, e
 			i := n
 			if newest {
 				i = len(lines) - 1 - n
+			}
+			if needle != nil && !bytes.Contains(lines[i], needle) {
+				continue
 			}
 			var r Row
 			if json.Unmarshal(lines[i], &r) != nil || !match(r) {
