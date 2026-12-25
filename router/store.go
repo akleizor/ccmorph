@@ -323,6 +323,18 @@ func backoffDuration(streak int) float64 {
 	return backoffSteps[streak-1]
 }
 
+// Unavailable record reasons distinguish what a fresh live quota sweep may
+// clear from what it must leave alone. Only subscription spent-window
+// lockouts (and legacy records with no reason or the old shared "quota"
+// reason) are quota lockouts; transient subscription backoff, gateway balance
+// pauses, auth, and generic model refusals keep their streak/records.
+const (
+	quotaLockoutReason   = "quota-lockout"
+	quotaBackoffReason   = "quota-backoff"
+	balanceBackoffReason = "balance"
+	legacyQuotaReason    = "quota" // provider model quota backoff; legacy subscription lockouts
+)
+
 type unavailableRecord struct {
 	Key    string  `json:"key,omitempty"`
 	Until  float64 `json:"until"`
@@ -346,16 +358,61 @@ func readUnavailable(key string) unavailableRecord {
 // markUnavailable keeps the later reset: two sessions may block one profile at
 // once, and a shorter block written last must not reopen it early.
 func markUnavailable(key string, until float64) {
+	markUnavailableReason(key, until, "")
+}
+
+// markUnavailableReason writes an unavailable record with reason while keeping
+// the later reset and existing streak. An empty reason preserves the previous
+// record's reason.
+func markUnavailableReason(key string, until float64, reason string) {
 	withLock(func() {
 		prev := readUnavailable(key)
+		if reason == "" {
+			reason = prev.Reason
+		}
 		rec := unavailableRecord{
 			Key:    key,
 			Until:  max(until, prev.Until),
 			Streak: prev.Streak,
-			Reason: prev.Reason,
+			Reason: reason,
 		}
 		_ = writeJSON(unavailablePath(key), rec)
 	})
+}
+
+// clearQuotaLockout removes an active subscription quota lockout after a
+// fresh live sweep confirms the account or pool is no longer spent. Removal
+// is conditional on the record still being the exact one this sweep checked,
+// re-verified under the ledger lock, so a concurrent auth or newer spent-window
+// record is never deleted. Auth, error, timeout, transient quota backoff and
+// model-keyed records ("profile/model") stay.
+func clearQuotaLockout(key string, now float64) {
+	if key == "" || strings.Contains(key, "/") {
+		return
+	}
+	expected := readUnavailable(key)
+	if expected.Until <= now || !clearableQuotaLockoutReason(expected.Reason) {
+		return
+	}
+	p := unavailablePath(key)
+	withLock(func() {
+		// Remove only the exact record this sweep checked. A concurrent writer
+		// may have replaced it with an auth refusal or a newer spent-window
+		// lockout while this sweep waited for the lock; that record was not
+		// proven stale by this sweep and must stay until its reset.
+		if readUnavailable(key) != expected {
+			return
+		}
+		_ = os.Remove(p)
+	})
+}
+
+func clearableQuotaLockoutReason(reason string) bool {
+	switch reason {
+	case "", quotaLockoutReason, legacyQuotaReason:
+		return true
+	}
+	return false
 }
 
 // markBackoff pauses key with exponential backoff (15m -> 1h -> 4h -> 24h)
@@ -422,7 +479,7 @@ func hasActiveSiblingQuotaBackoff(profile, model string, now float64) bool {
 		if !readJSON(filepath.Join(unavailDir, de.Name()), &v) || math.IsNaN(v.Until) || math.IsInf(v.Until, 0) {
 			continue
 		}
-		if v.Reason == "quota" && v.Until > now && strings.HasPrefix(v.Key, prefix) && v.Key != self {
+		if v.Reason == legacyQuotaReason && v.Until > now && strings.HasPrefix(v.Key, prefix) && v.Key != self {
 			return true
 		}
 	}

@@ -136,6 +136,42 @@ func entryReadAt(snap snapshot, e quota.Entry) float64 {
 	return snap.ReadAt
 }
 
+// classWithOverride applies a base profile's explicit router.json class over
+// the class read from its conf. poolClassWithOverride applies a split pool's own
+// override over that base class.
+func classWithOverride(c Config, conf, servedClass string) string {
+	if cls := c.Profiles[conf].Class; cls != "" {
+		return cls
+	}
+	return servedClass
+}
+
+func poolClassWithOverride(c Config, conf, poolID, baseClass string) string {
+	if cls := c.Profiles[poolID].Class; cls != "" {
+		return cls
+	}
+	return baseClass
+}
+
+// effectiveProfileClass resolves the class Profiles exposes for name, which
+// may be a base conf or a known split pool ID ("<conf>:<slug>").
+func effectiveProfileClass(c Config, name string) string {
+	base, _, isPool := splitPoolName(name)
+	conf := name
+	if isPool {
+		conf = base
+	}
+	servedClass := ""
+	if s, err := readServed(conf); err == nil {
+		servedClass = s.class
+	}
+	baseClass := classWithOverride(c, conf, servedClass)
+	if isPool {
+		return poolClassWithOverride(c, conf, name, baseClass)
+	}
+	return baseClass
+}
+
 // sweepTargets returns the subscription/budget confs to poll for quota.
 // Routine and background sweeps skip disabled confs (and confs whose every
 // known pool is disabled); explicit --refresh passes includeDisabled=true so
@@ -153,7 +189,7 @@ func sweepTargets(c Config, reg map[string]PoolRecord, names []string, includeDi
 			if err != nil {
 				continue
 			}
-			cls = s.class
+			cls = classWithOverride(c, n, s.class)
 		}
 		if cls != "subscription" && cls != "budget" {
 			continue
@@ -339,6 +375,7 @@ func readQuotaFor(c Config, reg map[string]PoolRecord, names []string, refresh, 
 				sweepNow := nowSec()
 				sweepUnix := int64(sweepNow)
 				poolUpdates := map[string][]quotaPool{}
+				freshPools := map[string][]quotaPool{}
 				for _, e := range got.Profiles {
 					prev, hadPrev := existing[e.Profile]
 					hasData := len(e.Windows) > 0 || e.Spend != nil
@@ -357,12 +394,18 @@ func readQuotaFor(c Config, reg map[string]PoolRecord, names []string, refresh, 
 					}
 					existing[e.Profile] = e
 					readAts[e.Profile] = float64(*e.ReadAt)
-					if pools, needsWrite := reconcilePoolsInMemory(reg, e.Profile, e); needsWrite {
-						poolUpdates[e.Profile] = pools
+					if pools, needsWrite := reconcilePoolsInMemory(reg, e.Profile, e); len(pools) >= 2 {
+						freshPools[e.Profile] = pools
+						if needsWrite {
+							poolUpdates[e.Profile] = pools
+						}
 					}
 				}
 				if len(poolUpdates) > 0 {
 					reg = persistReconciledPools(poolUpdates)
+				}
+				for _, e := range got.Profiles {
+					clearQuotaLockouts(c, reg, e, freshPools[e.Profile], sweepNow)
 				}
 				merged := make([]quota.Entry, 0, len(existing))
 				for _, e := range existing {
@@ -422,6 +465,105 @@ var windowLength = map[string]float64{"5h": 5 * 3600, "7d": 7 * 86400}
 // starts again empty; a budget is one window over the calendar month.
 func windows(e quota.Entry, now float64) []Window {
 	return windowsWithAge(e, now, 0, false)
+}
+
+// quotaWindows converts only the quota reading's own windows, never local
+// budget Spend: local budget headroom cannot prove a gateway balance or
+// subscription quota recovered.
+func quotaWindows(e quota.Entry, now float64) []Window {
+	e.Spend = nil
+	return windows(e, now)
+}
+
+// allWindowsBelowSpent reports whether ws has at least one covering window and
+// none reads spent (Used >= 1).
+func allWindowsBelowSpent(ws []Window) bool {
+	if len(ws) == 0 {
+		return false
+	}
+	for _, w := range ws {
+		if w.Used >= 1 {
+			return false
+		}
+	}
+	return true
+}
+
+// windowsCoveringModels returns the live windows that cover models: profile-
+// wide windows cover every pool, a model-scoped window covers a pool when its
+// models overlap the pool's. Display-only windows are unattributed and skipped.
+func windowsCoveringModels(ws []quota.Window, models []string) []quota.Window {
+	want := map[string]bool{}
+	for _, m := range models {
+		if m = modelid.TrimWindowMarker(m); m != "" {
+			want[m] = true
+		}
+	}
+	var out []quota.Window
+	for _, w := range ws {
+		if w.DisplayOnly {
+			continue
+		}
+		if len(w.Models) == 0 {
+			out = append(out, w)
+			continue
+		}
+		for _, raw := range w.Models {
+			if want[modelid.TrimWindowMarker(raw)] {
+				out = append(out, w)
+				break
+			}
+		}
+	}
+	return out
+}
+
+// clearQuotaLockouts lifts stale subscription quota lockouts after a fresh
+// live sweep proves every active covering window is below 100%. Only
+// subscription classes qualify, and only real quota windows (not local budget
+// Spend) are evidence. Split pools are matched against every known pool
+// individually so a partial reply that returns one pool's group still clears
+// that pool's lockout, while a pool with no fresh covering window keeps its.
+func clearQuotaLockouts(c Config, reg map[string]PoolRecord, e quota.Entry, fresh []quotaPool, now float64) {
+	if e.Error != "" {
+		return
+	}
+	baseClass := effectiveProfileClass(c, e.Profile)
+	if baseClass == "subscription" {
+		if ws := quotaWindows(e, now); allWindowsBelowSpent(ws) {
+			clearQuotaLockout(e.Profile, now)
+		}
+	}
+	freshModels := map[string][]string{}
+	for _, p := range fresh {
+		freshModels[p.slug] = p.models
+	}
+	groups := extractModelGroups(e)
+	for _, rec := range knownPoolsFrom(reg, c, e.Profile) {
+		poolID := rec.ID()
+		if poolClassWithOverride(c, e.Profile, poolID, baseClass) != "subscription" {
+			continue
+		}
+		models := rec.Models
+		if live := freshModels[rec.Slug]; len(live) > 0 {
+			models = live
+		} else if len(models) == 0 {
+			for _, g := range groups {
+				short, full := poolSlug(g.label, g.models)
+				if short == rec.Slug || full == rec.Slug {
+					models = g.models
+					break
+				}
+			}
+		}
+		if len(models) == 0 {
+			continue // no model ownership known, so nothing can be attributed to this pool
+		}
+		covering := windowsCoveringModels(e.Windows, models)
+		if allWindowsBelowSpent(quotaWindows(quota.Entry{Windows: covering}, now)) {
+			clearQuotaLockout(poolID, now)
+		}
+	}
 }
 
 // windowsWithAge converts e into active router windows. On a cached-only read
@@ -695,11 +837,7 @@ func Profiles(c Config, refresh, cachedOnly bool, only []string) ([]Profile, []s
 		}
 		servedByConf[n] = s
 		validNames = append(validNames, n)
-		base := c.Profiles[n]
-		baseClass := s.class
-		if base.Class != "" {
-			baseClass = base.Class
-		}
+		baseClass := classWithOverride(c, n, s.class)
 		e, hasReading := readings[n]
 		if hasReading && (baseClass == "subscription" || baseClass == "budget") {
 			if e.Error != "" {
@@ -724,10 +862,7 @@ func Profiles(c Config, refresh, cachedOnly bool, only []string) ([]Profile, []s
 	for _, n := range validNames {
 		s := servedByConf[n]
 		base := c.Profiles[n]
-		baseClass := s.class
-		if base.Class != "" {
-			baseClass = base.Class
-		}
+		baseClass := classWithOverride(c, n, s.class)
 		e, hasReading := readings[n]
 		readAt := readAts[n]
 		liveBySlug := livePoolsByConf[n]
@@ -742,10 +877,7 @@ func Profiles(c Config, refresh, cachedOnly bool, only []string) ([]Profile, []s
 					continue
 				}
 				ov := c.Profiles[poolID]
-				cls := baseClass
-				if ov.Class != "" {
-					cls = ov.Class
-				}
+				cls := poolClassWithOverride(c, n, poolID, baseClass)
 				p := Profile{
 					Name:             poolID,
 					Conf:             n,
