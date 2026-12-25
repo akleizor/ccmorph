@@ -28,7 +28,7 @@ func TestAdapterStartHandsBackPortAndNeverTheTTY(t *testing.T) {
 	// The 610137d wedge: the adapter holding the terminal on fd0 froze the TUI.
 	core := fakeCore(t, `if [ -t 0 ]; then echo tty; else echo not-a-tty; fi > '`+stdin+`'; echo PORT=4242; sleep 5`)
 	var out, errw bytes.Buffer
-	if rc := adapterStart([]string{core, "p", "m", "1", os.DevNull}, nil, &out, &errw); rc != 0 {
+	if rc := spawnAdapter(core, "p", "m", []string{"--parent-pid", "1"}, false, os.DevNull, &out, &errw); rc != 0 {
 		t.Fatalf("rc %d: %s", rc, errw.String())
 	}
 	if !strings.Contains(out.String(), "PORT=4242") || !strings.Contains(out.String(), "PID=") {
@@ -115,7 +115,7 @@ func startVirtualModel(t *testing.T, model string) *virtualStart {
 	}
 	var out bytes.Buffer
 	go func() {
-		v.result <- adapterStart([]string{core, "p", model, "1", os.DevNull}, nil, &out, &v.errw)
+		v.result <- spawnAdapter(core, "p", model, []string{"--parent-pid", "1"}, false, os.DevNull, &out, &v.errw)
 	}()
 	select {
 	case <-started:
@@ -202,7 +202,7 @@ func TestAdapterStartSaysWhyItFailed(t *testing.T) {
 		{"exit 3", "exited before readiness", false},
 	} {
 		var out, errw bytes.Buffer
-		if rc := adapterStart([]string{fakeCore(t, tc.body), "p", "m", "1", os.DevNull}, nil, &out, &errw); rc != 1 || !strings.Contains(errw.String(), tc.want) || tc.refused != strings.Contains(out.String(), Refused) {
+		if rc := spawnAdapter(fakeCore(t, tc.body), "p", "m", []string{"--parent-pid", "1"}, false, os.DevNull, &out, &errw); rc != 1 || !strings.Contains(errw.String(), tc.want) || tc.refused != strings.Contains(out.String(), Refused) {
 			t.Errorf("%q: rc %d, out %q, stderr %q", tc.body, rc, out.String(), errw.String())
 		}
 	}

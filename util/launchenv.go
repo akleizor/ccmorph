@@ -1,9 +1,6 @@
 package util
 
 import (
-	"bufio"
-	"io"
-	"os"
 	"regexp"
 	"strings"
 )
@@ -65,33 +62,4 @@ func LaunchEnv(env []string, bridgePort, bridgeKey string, adapter bool, adapter
 		env = append(env, "ANTHROPIC_CUSTOM_HEADERS="+strings.Join(hdrs, "\n"))
 	}
 	return env
-}
-
-// launchEnv is `util launch-env <bridge port> <adapter 0|1> <adapter port> <task> <attempt>`
-// with the profile's launch env on stdin, one KEY=value per line: LaunchEnv as text,
-// NUL-joined (a header value spans lines), closed by a dot. The bridge key arrives
-// in _CCM_BRIDGE_KEY; a v0.4.3 launcher still running after an update sends it as
-// the second operand instead, and that form is read (#137,
-// tests/old_launcher_contract_test.py).
-func launchEnv(args []string, in io.Reader, out, _ io.Writer) int {
-	bridgeKey := os.Getenv("_CCM_BRIDGE_KEY")
-	if len(args) == 6 {
-		bridgeKey, args = args[1], append([]string{args[0]}, args[2:]...)
-	}
-	if len(args) != 5 {
-		return 2
-	}
-	var env []string
-	sc := bufio.NewScanner(in)
-	sc.Buffer(make([]byte, 1<<20), 1<<20)
-	for sc.Scan() {
-		if sc.Text() != "" {
-			env = append(env, sc.Text())
-		}
-	}
-	for _, e := range LaunchEnv(env, args[0], bridgeKey, args[1] == "1", args[2], args[3], args[4], os.Getenv("CLAUDE_CODE_SESSION_ID")) {
-		io.WriteString(out, e+"\x00")
-	}
-	io.WriteString(out, ".")
-	return 0
 }
