@@ -141,8 +141,8 @@ func TestEdgeFreshHandoffClearsQuotaBackoff(t *testing.T) {
 		ParentStarted: "start-1",
 		Now:           clk.Now,
 	})
-	e.noteQuotaBackoff("agy", "claude-sonnet-5-5-high", "60")
-	e.noteQuotaBackoff("agy", "gemini-4-neon-medium", "60")
+	e.noteBackoff("agy", "claude-sonnet-5-5-high", "60", http.StatusTooManyRequests)
+	e.noteBackoff("agy", "gemini-4-neon-medium", "60", http.StatusTooManyRequests)
 	if !e.isBackedOff("agy", "claude-sonnet-5-5-high", clk.Now()) || !e.isBackedOff("agy", "gemini-4-neon-medium", clk.Now()) {
 		t.Fatal("expected agy models to be backed off")
 	}
@@ -605,13 +605,121 @@ func TestStrictEdgePick429DoesNotFallBackToRoute(t *testing.T) {
 	if err := LeavePick(rig.e.AgentsDir(), "s1", "Explicit carbon check", Pick{Word: "agy", Model: "gemini-4-carbon", Strict: true}); err != nil {
 		t.Fatal(err)
 	}
-	code, _ := rig.post(t, "/v1/messages", "s1", "strict-429-1", "claude-opus-5-5", "Explicit carbon check")
+	code, hdr := rig.post(t, "/v1/messages", "s1", "strict-429-1", "claude-opus-5-5", "Explicit carbon check")
 	if code != http.StatusTooManyRequests {
 		t.Fatalf("strict pick 429: got %d, want 429", code)
+	}
+	if !strings.Contains(string(rig.lastBody), `"message":"quota"`) {
+		t.Fatalf("strict pick 429 body truncated or lost: %q", rig.lastBody)
+	}
+	if hdr.Get("X-Should-Retry") != "" {
+		t.Fatalf("plain quota 429 should not stamp X-Should-Retry, got %q", hdr.Get("X-Should-Retry"))
 	}
 	if agyHits.Load() != 1 {
 		t.Fatalf("expected 1 hit on agy, got %d", agyHits.Load())
 	}
 	rig.quiet(t, rig.route, "strict pick 429 must never fall back to base route")
 	rig.quiet(t, rig.first, "strict pick 429 must never fall back to account")
+}
+
+func TestEdgeSwitchedProfileBalanceExhaustedFallsBackProfileWide(t *testing.T) {
+	cases := []struct {
+		name   string
+		status int
+		body   string
+	}{
+		{
+			name:   "http-402",
+			status: http.StatusPaymentRequired,
+			body:   `{"type":"error","error":{"type":"billing_error","message":"payment required"}}`,
+		},
+		{
+			name:   "http-429-insufficient-balance",
+			status: http.StatusTooManyRequests,
+			body:   `{"type":"error","error":{"type":"rate_limit_error","message":"insufficient balance"}}`,
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			clk := newTestClock()
+			var fail atomic.Bool
+			fail.Store(true)
+			var gwHits atomic.Int32
+			gwSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				gwHits.Add(1)
+				w.Header().Set("Content-Type", "application/json")
+				if fail.Load() {
+					w.WriteHeader(tc.status)
+					w.Write([]byte(tc.body))
+					return
+				}
+				w.WriteHeader(http.StatusOK)
+				w.Write([]byte(`{"id":"gw-ok"}`))
+			}))
+			t.Cleanup(gwSrv.Close)
+
+			rig := newEdgeRig(t, func(e *Edge, _ *edgeRig) {
+				e.Tiers = map[string]string{"opus": "route-opus", "haiku": "route-haiku"}
+				e.Parent = os.Getpid()
+				e.ParentStarted = "test-start"
+				e.Now = clk.Now
+				e.mu.Lock()
+				e.handoff["gw"] = endpoint{
+					upstream: gwSrv.URL,
+					key:      "gw-key",
+					tiers:    map[string]string{"opus": "gw-opus", "haiku": "gw-haiku"},
+				}
+				e.mu.Unlock()
+			})
+			rig.word(t, "gw")
+
+			// Turn 1: opus hits gw -> balance error -> transparently falls back to route.
+			if code, _ := rig.post(t, "/v1/messages", "cse_bal1", "", "claude-opus-5-5", "turn 1"); code != http.StatusOK {
+				t.Fatalf("turn 1: got %d, want 200 via route fallback", code)
+			}
+			if gwHits.Load() != 1 {
+				t.Fatalf("turn 1: gwHits=%d, want 1", gwHits.Load())
+			}
+			rig.expect(t, rig.route, "turn 1 fallback on route")
+
+			// Turn 2: a DIFFERENT tier (haiku) on the same profile must also skip gw
+			// during the profile-wide cooldown instead of slamming the empty account.
+			if code, _ := rig.post(t, "/v1/messages", "cse_bal2", "", "claude-haiku-5-5", "turn 2"); code != http.StatusOK {
+				t.Fatalf("turn 2: got %d, want 200 via route during profile-wide cooldown", code)
+			}
+			if gwHits.Load() != 1 {
+				t.Fatalf("turn 2: haiku should skip profile-wide backed-off gw (gwHits=%d)", gwHits.Load())
+			}
+			rig.expect(t, rig.route, "turn 2 served on route while gw cooled down")
+
+			// Turn 3: after cooldown expires and gw recovers, traffic resumes on gw.
+			fail.Store(false)
+			clk.Advance(fallbackCooldown + time.Second)
+			if code, _ := rig.post(t, "/v1/messages", "cse_bal3", "", "claude-haiku-5-5", "turn 3"); code != http.StatusOK {
+				t.Fatalf("turn 3: got %d, want 200 via recovered gw", code)
+			}
+			if gwHits.Load() != 2 {
+				t.Fatalf("turn 3: gw should resume after cooldown (gwHits=%d)", gwHits.Load())
+			}
+			rig.quiet(t, rig.route, "route untouched after gw recovers")
+
+			// Turn 4: strict pick on balance error never falls back, keeps full body,
+			// and stamps X-Should-Retry: false so the SDK does not retry loops.
+			fail.Store(true)
+			if err := LeavePick(rig.e.AgentsDir(), "cse_strict", "strict balance", Pick{Word: "gw", Model: "gw-opus", Strict: true}); err != nil {
+				t.Fatal(err)
+			}
+			code, hdr := rig.post(t, "/v1/messages", "cse_strict", "strict-bal-1", "claude-opus-5-5", "strict balance")
+			if code != tc.status {
+				t.Fatalf("strict pick: got %d, want %d", code, tc.status)
+			}
+			if string(rig.lastBody) != tc.body {
+				t.Fatalf("strict pick body = %q, want %q", rig.lastBody, tc.body)
+			}
+			if hdr.Get("X-Should-Retry") != "false" {
+				t.Fatalf("strict pick X-Should-Retry = %q, want false", hdr.Get("X-Should-Retry"))
+			}
+			rig.quiet(t, rig.route, "strict pick balance error must never fall back to route")
+		})
+	}
 }

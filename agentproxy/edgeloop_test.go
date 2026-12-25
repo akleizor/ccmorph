@@ -217,7 +217,7 @@ func TestRecoveredPickWaitsForFallbackLoopToFinish(t *testing.T) {
 			}
 			if name == "quota" {
 				hold()
-				r.e.noteQuotaBackoff("picked", "pick-model", "60")
+				r.e.noteBackoff("picked", "pick-model", "60", http.StatusTooManyRequests)
 			}
 			if err := LeavePick(r.e.AgentsDir(), "session", "do work", Pick{Word: "picked", Model: "pick-model"}); err != nil {
 				t.Fatal(err)

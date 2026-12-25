@@ -850,8 +850,9 @@ func (e *Edge) nextFallback(es *edgeState, failed, via string, tried map[string]
 	return loopPin{}, false
 }
 
-// noteQuotaBackoff puts (profile, model) on quota cooldown after a 429.
-func (e *Edge) noteQuotaBackoff(profile, model, retryAfter string) {
+// noteBackoff puts (profile, model) — or the whole profile when model is empty —
+// on cooldown after a fallback-triggering status (429 quota/balance or 402).
+func (e *Edge) noteBackoff(profile, model, retryAfter string, status int) {
 	now := e.now()
 	d := parseRetryAfter(retryAfter, now)
 	e.mu.Lock()
@@ -861,7 +862,7 @@ func (e *Edge) noteQuotaBackoff(profile, model, retryAfter string) {
 	if model != "" {
 		suffix = " (" + model + ")"
 	}
-	e.logf("fallback  %s%s returned 429 (cooldown %s)", profile, suffix, d.Round(time.Second))
+	e.logf("fallback  %s%s returned %d (cooldown %s)", profile, suffix, status, d.Round(time.Second))
 }
 
 // prepareFallback rebuilds a switched-profile inference request from its

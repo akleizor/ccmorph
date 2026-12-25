@@ -434,10 +434,41 @@ func drainResponse(resp *http.Response) {
 	}
 }
 
+func isFallbackStatus(code int) bool {
+	return code == http.StatusTooManyRequests || code == http.StatusPaymentRequired
+}
+
+type bodyReadCloser struct {
+	io.Reader
+	io.Closer
+}
+
+// peekBalanceExhausted reports whether a fallback response signals profile-wide
+// balance exhaustion (HTTP 402, or HTTP 429 carrying a balance-exhausted body),
+// stamping X-Should-Retry: false and restoring resp.Body intact so callers
+// without a fallback still receive the complete body without SDK retries.
+func peekBalanceExhausted(resp *http.Response) bool {
+	if shim.IsNonRetryableError(resp.StatusCode, nil) {
+		resp.Header.Set(shim.ShouldRetryHeader, "false")
+		return true
+	}
+	if resp.StatusCode != http.StatusTooManyRequests || resp.Body == nil {
+		return false
+	}
+	head, _ := io.ReadAll(io.LimitReader(resp.Body, 64<<10))
+	resp.Body = bodyReadCloser{io.MultiReader(bytes.NewReader(head), resp.Body), resp.Body}
+	if shim.IsNonRetryableError(resp.StatusCode, head) {
+		resp.Header.Set(shim.ShouldRetryHeader, "false")
+		return true
+	}
+	return false
+}
+
 // quotaFallback wraps failClosed for edge proxies: when a switched profile
-// answers 429 (quota exhausted), it puts that profile on cooldown and walks
-// the request's fallback chain (other held profiles, ending at the edge's base
-// "route", never Anthropic first-party "account").
+// answers 429 (quota/balance exhausted) or 402 (payment required), it puts
+// that profile (or model) on cooldown and walks the request's fallback chain
+// (other held profiles, ending at the edge's base "route", never Anthropic
+// first-party "account").
 type quotaFallback struct {
 	next  http.RoundTripper
 	proxy *Proxy
@@ -455,7 +486,7 @@ func (q quotaFallback) RoundTrip(r *http.Request) (resp *http.Response, err erro
 		}()
 	}
 	resp, err = q.next.RoundTrip(r)
-	if err != nil || resp == nil || resp.StatusCode != http.StatusTooManyRequests {
+	if err != nil || resp == nil || !isFallbackStatus(resp.StatusCode) {
 		return resp, err
 	}
 	if d == nil || d.edge == nil || !d.edge.inference {
@@ -469,7 +500,11 @@ func (q quotaFallback) RoundTrip(r *http.Request) (resp *http.Response, err erro
 		}
 		tried[failed] = true
 		now := q.proxy.Edge.now()
-		q.proxy.Edge.noteQuotaBackoff(failed, d.edge.served.model, resp.Header.Get("Retry-After"))
+		backoffModel := d.edge.served.model
+		if peekBalanceExhausted(resp) {
+			backoffModel = ""
+		}
+		q.proxy.Edge.noteBackoff(failed, backoffModel, resp.Header.Get("Retry-After"), resp.StatusCode)
 		if !d.edge.decoded {
 			return resp, nil
 		}
@@ -502,7 +537,7 @@ func (q quotaFallback) RoundTrip(r *http.Request) (resp *http.Response, err erro
 			break
 		}
 		resp, err = q.next.RoundTrip(retryReq)
-		if err != nil || resp == nil || resp.StatusCode != http.StatusTooManyRequests {
+		if err != nil || resp == nil || !isFallbackStatus(resp.StatusCode) {
 			return resp, err
 		}
 	}
