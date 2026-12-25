@@ -5,6 +5,8 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+
+	"github.com/akleizor/ccmorph/profile"
 )
 
 // GH-370: the set form's warning trusted the discovered table — empty whenever
@@ -150,6 +152,68 @@ func TestTheUnlistedModelWarningNeverCutsAWordAtEightyColumns(t *testing.T) {
 	}
 	if lines := warnLines("", 80); len(lines) != 0 {
 		t.Errorf("an empty warning prints nothing: %q", lines)
+	}
+}
+
+// TestContextEnvHonoursUserAutoCompactFlag proves that when the caller passes
+// native --autocompact, contextEnv suppresses CLAUDE_CODE_AUTO_COMPACT_WINDOW
+// and CLAUDE_AUTOCOMPACT_PCT_OVERRIDE and leaves settings.json autoCompactWindow
+// untouched (projecting none on a fresh profile while preserving previously
+// derived values on a warm profile for concurrent sessions).
+func TestContextEnvHonoursUserAutoCompactFlag(t *testing.T) {
+	t.Setenv("CCMORPH_CONTEXT_LOCKED", "gw")
+	t.Setenv("CLAUDE_CODE_MAX_CONTEXT_TOKENS", "")
+	t.Setenv("MODEL_WINDOW_PROFILE_CONF", "")
+	t.Setenv("CLAUDE_CODE_SESSION_ID", "")
+	t.Setenv("CCMORPH_TASK", "")
+	t.Setenv("CCMORPH_ATTEMPT", "")
+	l := storeTestLauncher(t, "gw",
+		"type=apikey\nbase_url=https://gw.test\ncontext_window.model-a=131072\n", "")
+	l.launchEnv = profile.LaunchEnv
+	settingsPath := filepath.Join(l.profileDirs, "gw", "settings.json")
+
+	penv := []string{"ANTHROPIC_BASE_URL=https://gw.test", "ANTHROPIC_MODEL=model-a"}
+	outEnv, ok := l.contextEnv("gw", penv, "", "model-a", "", false, true, false, false, true)
+	if !ok {
+		t.Fatal("contextEnv returned false under userAutoCompact=true")
+	}
+	if envHas(outEnv, "CLAUDE_CODE_AUTO_COMPACT_WINDOW") {
+		t.Fatalf("userAutoCompact must not inject CLAUDE_CODE_AUTO_COMPACT_WINDOW: %v", outEnv)
+	}
+	if envHas(outEnv, "CLAUDE_AUTOCOMPACT_PCT_OVERRIDE") {
+		t.Fatalf("userAutoCompact must not inject CLAUDE_AUTOCOMPACT_PCT_OVERRIDE: %v", outEnv)
+	}
+	if gen := mustReadFile(t, settingsPath); strings.Contains(gen, "autoCompactWindow") {
+		t.Fatalf("fresh profile under userAutoCompact must not project autoCompactWindow:\n%s", gen)
+	}
+
+	// Control check: without --autocompact, the same sized model projects autoCompactWindow.
+	outDefault, ok := l.contextEnv("gw", penv, "", "model-a", "", false, true, false, false, false)
+	if !ok {
+		t.Fatal("contextEnv returned false under userAutoCompact=false")
+	}
+	if !envHas(outDefault, "CLAUDE_AUTOCOMPACT_PCT_OVERRIDE") {
+		t.Fatalf("default launch should inject CLAUDE_AUTOCOMPACT_PCT_OVERRIDE: %v", outDefault)
+	}
+	if genDefault := mustReadFile(t, settingsPath); !strings.Contains(genDefault, `"autoCompactWindow": 131072`) {
+		t.Fatalf("default launch should project autoCompactWindow 131072 into settings.json:\n%s", genDefault)
+	}
+
+	// Warm profile: a subsequent --autocompact launch still suppresses both env
+	// vars (including explicit-model CLAUDE_CODE_AUTO_COMPACT_WINDOW) while keeping
+	// the previously derived settings.json intact for concurrent default sessions.
+	outWarm, ok := l.contextEnv("gw", penv, "model-a", "model-a", "", false, true, false, false, true)
+	if !ok {
+		t.Fatal("contextEnv returned false on warm profile under userAutoCompact=true")
+	}
+	if envHas(outWarm, "CLAUDE_CODE_AUTO_COMPACT_WINDOW") {
+		t.Fatalf("warm userAutoCompact must not inject CLAUDE_CODE_AUTO_COMPACT_WINDOW: %v", outWarm)
+	}
+	if envHas(outWarm, "CLAUDE_AUTOCOMPACT_PCT_OVERRIDE") {
+		t.Fatalf("warm userAutoCompact must not inject CLAUDE_AUTOCOMPACT_PCT_OVERRIDE: %v", outWarm)
+	}
+	if genWarm := mustReadFile(t, settingsPath); !strings.Contains(genWarm, `"autoCompactWindow": 131072`) {
+		t.Fatalf("warm userAutoCompact should keep existing derived autoCompactWindow untouched:\n%s", genWarm)
 	}
 }
 
