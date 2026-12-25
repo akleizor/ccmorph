@@ -391,3 +391,60 @@ func TestBackgroundFlagGuardsHelperBoundProfiles(t *testing.T) {
 	}
 	os.Remove(plan.relayFile)
 }
+
+func TestFallbackModelParityAndValidation(t *testing.T) {
+	// 1. parseLaunchFlags splits comma-separated --fallback-model entries across
+	//    both spellings and consumes flag-shaped values for opensNoSession.
+	flags, err := parseLaunchFlags(true, []string{"--fallback-model", "sonnet, haiku", "--fallback-model=model-b", "-p", "hi"}, nil)
+	if err != nil {
+		t.Fatalf("parseLaunchFlags: %v", err)
+	}
+	want := []string{"sonnet", "haiku", "model-b"}
+	if len(flags.FallbackModels) != len(want) {
+		t.Fatalf("FallbackModels = %v, want %v", flags.FallbackModels, want)
+	}
+	for i := range want {
+		if flags.FallbackModels[i] != want[i] {
+			t.Fatalf("FallbackModels[%d] = %q, want %q", i, flags.FallbackModels[i], want[i])
+		}
+	}
+	if opensNoSession([]string{"--fallback-model", "--version"}, nil) {
+		t.Errorf("opensNoSession mistook --fallback-model value for --version")
+	}
+
+	// 2. validateFallbackModels honors tier mappings, model_map, and served listings
+	//    while refusing unmapped tiers and unserved IDs before launch.
+	root := t.TempDir()
+	dir := filepath.Join(root, "state")
+	profiles := filepath.Join(dir, "profiles")
+	if err := os.MkdirAll(filepath.Join(profiles, "gw"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	conf := "type=apikey\nbase_url=https://gw.example\napi_key=test-key\n" +
+		"env.ANTHROPIC_DEFAULT_SONNET_MODEL=model-a\n" +
+		`model_map={"alias-x":"model-b"}` + "\n"
+	if err := os.WriteFile(filepath.Join(dir, "gw.conf"), []byte(conf), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	base, key := "https://gw.example", "test-key"
+	l := &launcher{
+		dir:         dir,
+		profileDirs: profiles,
+		memo:        map[string]string{base + "\x1f" + key: `{"data":[{"id":"model-a"},{"id":"model-b"}]}`},
+	}
+	penv := []string{
+		"ANTHROPIC_BASE_URL=" + base,
+		"ANTHROPIC_API_KEY=" + key,
+		"ANTHROPIC_DEFAULT_SONNET_MODEL=model-a",
+	}
+
+	if !l.validateFallbackModels("gw", penv, []string{"sonnet", "alias-x", "model-b"}, base, key) {
+		t.Fatalf("expected mapped tier, model_map alias, and served model to validate")
+	}
+	if l.validateFallbackModels("gw", penv, []string{"haiku"}, base, key) {
+		t.Fatalf("expected unmapped tier 'haiku' to be refused")
+	}
+	if l.validateFallbackModels("gw", penv, []string{"sonnet", "model-missing"}, base, key) {
+		t.Fatalf("expected unserved model 'model-missing' to be refused")
+	}
+}

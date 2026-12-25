@@ -20,7 +20,7 @@ import (
 )
 
 var nativeModelFlags = map[string]bool{
-	"--model": true, "--effort": true, "--autocompact": true,
+	"--model": true, "--effort": true, "--autocompact": true, "--fallback-model": true,
 	"--dangerously-skip-permissions": true, "--allow-dangerously-skip-permissions": true, "--permission-mode": true,
 	"--restricted": true, "--bare": true, "--safe-mode": true,
 	"-r": true, "--resume": true,
@@ -235,7 +235,7 @@ func (l *launcher) resolveLaunch(name string, interactive, native bool, argv []s
 		}
 		if len(a) > 1 && a[0] == '-' && !nativeModelFlags[a] && !strings.HasPrefix(a, "--model=") &&
 			!strings.HasPrefix(a, "--effort=") && !strings.HasPrefix(a, "--permission-mode=") &&
-			!strings.HasPrefix(a, "--autocompact=") &&
+			!strings.HasPrefix(a, "--autocompact=") && !strings.HasPrefix(a, "--fallback-model=") &&
 			!strings.HasPrefix(a, "--resume=") && !strings.HasPrefix(a, "--from-pr=") && !strings.HasPrefix(a, "--print=") {
 			table = l.claudeArity()
 			break
@@ -597,6 +597,11 @@ func (l *launcher) runLaunch(p *launchPlan) (*relayNext, int) {
 						return fail()
 					}
 				}
+			}
+		}
+		if len(flags.FallbackModels) > 0 && (needsAdapter || isProvider) && opensSession && (resume == "" || native) {
+			if !l.validateFallbackModels(name, penv, flags.FallbackModels, base, key) {
+				return fail()
 			}
 		}
 		// The listing fetch, its unsized probe and the picker all speak to the

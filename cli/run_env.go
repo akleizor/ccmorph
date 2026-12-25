@@ -212,6 +212,35 @@ func (l *launcher) adapterModel(name string, penv []string, explicit, defaultMod
 	return resolved, true
 }
 
+// validateFallbackModels checks every --fallback-model entry on a routed
+// gateway or provider profile using the same tier resolution (resolveTier) and
+// served-listing refusal (util.ServedRefusal) that --model uses, while leaving
+// the caller's --fallback-model flag untouched on claude's argv.
+func (l *launcher) validateFallbackModels(name string, penv, fallbacks []string, base, key string) bool {
+	cf, hasConf := l.readQuiet(name)
+	listing, hasListing := l.listing(base, key)
+	var modelMap string
+	if hasConf {
+		modelMap = cf["model_map"]
+	}
+	for _, fb := range fallbacks {
+		resolved, ok := resolveTier(fb,
+			func(k string) (string, bool) { return envGet(penv, k) },
+			func(tier string) (string, bool) { return l.tierAlias(name, tier) })
+		if !ok {
+			l.err(util.UnservedTier(name, modelid.TierWord(fb), "given with --fallback-model", util.ServedSample(l.conf(name), l.listed(base, key))))
+			return false
+		}
+		if hasListing {
+			if msg, refuse := util.ServedRefusal(listing, resolved, modelMap, name); refuse {
+				l.err(msg)
+				return false
+			}
+		}
+	}
+	return true
+}
+
 func (l *launcher) adapterStart(name, model string) bool {
 	bin := filepath.Join(l.libexec, "ccmorph-core")
 	if !paths.IsExecutable(bin) {

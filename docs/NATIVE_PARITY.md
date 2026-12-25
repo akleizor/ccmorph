@@ -73,7 +73,7 @@ Architectural north star: `ccmorph` is a **thin, low-friction layer over native 
 |---|---|---|---|---|
 | `--model <model>` | Explicit session model | Passed through untouched (INTENT promise 2); resolves tier aliases for window probing (`cli/launchflags.go:93-109`, `cli/context.go:115-120`) | `thin-extension` | Preserves user choice while checking served status on routed profiles. |
 | `--effort <level>` | Session effort (`low`, `medium`, `high`, `xhigh`, `max`) | Passed through; injects saved default only on new sessions when user omitted `--effort` and `claude --help` advertises it (`cli/run.go:701-714`) | `thin-extension` | Honors user flag first. |
-| `--fallback-model <model>` | Comma-separated fallback models when main model is busy/unavailable | Passed through raw without `model_map` / tier resolution or served-model checks | `gap` | On routed profiles, unmapped aliases or unserved fallback IDs are not checked or resolved. |
+| `--fallback-model <model>` | Comma-separated fallback models when main model is busy/unavailable | Parsed by `launchflags.go` (`FallbackModels`); passed through untouched while validating every entry against `resolveTier`, `model_map`, and the route's served listing on gateway/provider profiles (`cli/run_env.go`) | `thin-extension` | Catches unmapped tier aliases and unserved fallback IDs before launch while keeping native fallback passthrough intact. |
 | `--autocompact <auto\|tokens>` | Native CLI flag setting auto-compact window (`auto` or `>= 100k`) | Parsed by `launchflags.go` (`UserAutoCompact=true`); passes through untouched and suppresses conflicting `CLAUDE_CODE_AUTO_COMPACT_WINDOW` / `CLAUDE_AUTOCOMPACT_PCT_OVERRIDE` injection (`cli/context.go`) | `thin-extension` | Honors explicit native `--autocompact` flag first. |
 | Context window discovery & `modelSettings.<m>.autoCompactWindow` | Native `modelSettings.<model>.autoCompactWindow` + `CLAUDE_CODE_MAX_CONTEXT_TOKENS` | `ctxwindow/` + `cli/context.go` (~360 LOC) + `settingscompose` compute ceiling, per-model ACW, and compaction hazard advisories | `over-engineered` | Necessary for non-Claude gateways, but carries legacy fallback paths (`CLAUDE_CODE_AUTO_COMPACT_WINDOW` env vs `modelSettings` vs `autoCompactWindow` top-level) that can be trimmed as upstream stabilizes. |
 | `--exclude-dynamic-system-prompt-sections`, `--system-prompt-snapshot <on\|off>` | Native prompt-cache optimization flags | Passed through untouched via dynamic arity table | `native-passthrough` | — |
@@ -117,14 +117,13 @@ Architectural north star: `ccmorph` is a **thin, low-friction layer over native 
 
 ## Ranked Backlog for Subsequent Cycles
 
-1. **Native Advisor pass-through / capability-aware opt-in (Track 2 — high-leverage gap)**:
-   - Replace blanket `CLAUDE_CODE_DISABLE_ADVISOR_TOOL=1` on capable/first-party-passthrough routes (or allow clean router/bridge opt-in) while keeping `shim/servertools.go` as the safety net for non-first-party endpoints.
-2. **Background session (`--bg` / `--background`) helper lifecycle (Track 2 — gap)**:
-   - Prevent `stopHelpers()` from killing `agentproxy` / shared adapters underneath a detached `--bg` Claude process, or explicitly detach/refcount helpers against the background session.
-3. **Native `--fallback-model` parity on routed profiles (Track 2 — gap)**:
-   - Resolve/validate `--fallback-model` aliases against `model_map` and served listings on routed profiles.
-4. **Trim `over-engineered` layers (Track 2 & 3 — net-negative LOC)**:
+1. **Trim `over-engineered` layers (Track 2 & 3 — net-negative LOC)**:
    - Simplify legacy `ctxwindow` / `cli/context.go` ACW fallback branches where native `modelSettings.<m>.autoCompactWindow` and `--autocompact` suffice.
    - Reduce `addons/remote-control/` Python wrapper surface where native `--remote-control` + Go `edge-proxy` cover it.
-5. **Router completion rate continuous monitoring (Track 1)**:
-   - Completed in #1802: pre-launch `ccmorph:` failover (`PhaseNotStarted` + `ScopeProvider`), signed-out `CauseAuth` classification, `model: "inherit"` routing, and `pin_source` observability. Next: inspect live `outcomes.jsonl` `pin_source` distribution and post-fix ledger completion rate.
+2. **Router completion rate continuous monitoring (Track 1)**:
+   - Completed in #1802: pre-launch `ccmorph:` failover (`PhaseNotStarted` + `ScopeProvider`), signed-out `CauseAuth` classification, `model: "inherit"` routing, and `pin_source` observability. Next: inspect live `outcomes.jsonl` `pin_source` distribution and post-fix ledger completion rate once released.
+3. **Completed Native Parity Gaps**:
+   - `#1803`: `--restricted`, `--bare`, `--safe-mode`, `--autocompact` native passthrough and isolation.
+   - `#1804`: Advisor opt-in wire pass-through (`CCMORPH_KEEP_ADVISOR` + `CLAUDE_CODE_DISABLE_ADVISOR_TOOL=0/false`).
+   - `#1805`: `--bg` / `--background` helper-lifecycle guard and ephemeral `agentproxy` skip.
+   - `--fallback-model` tier/alias/`model_map` and served-listing validation on routed profiles.
