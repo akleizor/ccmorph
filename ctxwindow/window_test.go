@@ -80,7 +80,7 @@ func save(profile string, values map[string]int64) bool {
 }
 
 func migrate() int {
-	code, err := Migrate(discard())
+	code, err := MigrateCtx(context.Background(), discard())
 	if err != nil {
 		panic(err)
 	}
@@ -312,7 +312,7 @@ func TestSymlinkCacheRefusesMigrationWithoutArchivingRegistry(t *testing.T) {
 	cache := filepath.Join(e.root, ".claude-profiles/a/cache/context-window")
 	os.MkdirAll(filepath.Dir(cache), 0o755)
 	os.Symlink(e.b, cache)
-	if _, err := Migrate(discard()); err == nil {
+	if _, err := MigrateCtx(context.Background(), discard()); err == nil {
 		t.Fatal("symlinked cache migrated")
 	}
 	if _, err := os.Stat(legacy); err != nil {
@@ -764,7 +764,7 @@ func TestMigrationKeepsAPinAddedAfterItsReadIssue485(t *testing.T) {
 	}()
 	done := make(chan error, 1)
 	go func() {
-		_, err := Migrate(discard())
+		_, err := MigrateCtx(context.Background(), discard())
 		done <- err
 	}()
 	select {

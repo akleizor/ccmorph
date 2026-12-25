@@ -90,14 +90,7 @@ func (t uiTheme) numberList(prompt string, rows []string, display string, mode n
 			heights[i] = rowHeight(visible(r, display), width, rowWidth)
 			total += heights[i]
 		}
-		fitBudget := height - 5
-		if note != "" {
-			fitBudget = height - 6
-		}
-		budget := fitBudget
-		if total > fitBudget {
-			budget = max(1, height-7)
-		}
+		budget, _ := numberWindow(total, height, note != "")
 		end, used := 0, 0
 		for end < len(rows) && used+heights[end] <= budget {
 			used += heights[end]
