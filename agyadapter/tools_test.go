@@ -582,6 +582,103 @@ func TestStreamTurnMissingCloseTagPreservesNextToolAndTrailingProse(t *testing.T
 	}
 }
 
+func TestResponseParserIncrementalTagScannerParity(t *testing.T) {
+	tag := "ccmorph_tool_call_test"
+	allowed := map[string]bool{"Write": true, "Read": true, "Grep": true}
+
+	// Build a large (~64 KiB) streamed tool call with escaped quotes and
+	// embedded closing-tag text inside the JSON string value.
+	bigBody := strings.Repeat(`line with \"quote\" and </`+tag+`> literal text\n`, 1200)
+	bigCall := "intro <" + tag + ">  \n{\"name\":\"Write\",\"input\":{\"path\":\"big.txt\",\"content\":\"" + bigBody + "\"}}  \n</" + tag + "> outro"
+
+	cases := []struct {
+		name      string
+		raw       string
+		chunkSize int
+		wantTools int
+	}{
+		{
+			name:      "large payload streamed in small chunks",
+			raw:       bigCall,
+			chunkSize: 13,
+			wantTools: 1,
+		},
+		{
+			name:      "raw newline in JSON string falls back without matching quoted tag",
+			raw:       "<" + tag + ">{\"name\":\"Write\",\"input\":{\"content\":\"</" + tag + ">\nstill broken\"}} tail <stray </" + tag + "> after",
+			chunkSize: 3,
+			wantTools: 0,
+		},
+		{
+			name:      "unexpected bytes after top-level brace fall back cleanly",
+			raw:       "<" + tag + ">{\"name\":\"Read\",\"input\":{\"path\":\"a.go\"}}  extra <angle </" + tag + "> after",
+			chunkSize: 3,
+			wantTools: 0,
+		},
+		{
+			name:      "non-object body with stray angle brackets and nested open tag",
+			raw:       "<" + tag + ">not json <x <y <" + tag + ">{\"name\":\"Grep\",\"input\":{\"pattern\":\"ok\"}}</" + tag + ">",
+			chunkSize: 3,
+			wantTools: 1,
+		},
+		{
+			name:      "valid unclosed call before nested open tag resets scanner",
+			raw:       "<" + tag + ">{\"name\":\"Read\",\"input\":{\"path\":\"a.go\"}}  <" + tag + ">{\"name\":\"Grep\",\"input\":{\"pattern\":\"b\"}}</" + tag + ">",
+			chunkSize: 2,
+			wantTools: 2,
+		},
+	}
+
+	collect := func(raw string, chunkSize int) (text string, calls []toolCall) {
+		p := newResponseParser(tag, allowed, nil)
+		var b strings.Builder
+		emit := func(ev parsedEvent) {
+			switch ev.kind {
+			case parsedEventText:
+				b.WriteString(ev.text)
+			case parsedEventTool:
+				calls = append(calls, ev.call)
+			}
+		}
+		if chunkSize <= 0 {
+			p.feed(raw, emit)
+		} else {
+			for i := 0; i < len(raw); i += chunkSize {
+				end := i + chunkSize
+				if end > len(raw) {
+					end = len(raw)
+				}
+				p.feed(raw[i:end], emit)
+			}
+		}
+		p.finish(emit, false)
+		return b.String(), calls
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			batchText, batchCalls := collect(tc.raw, 0)
+			streamText, streamCalls := collect(tc.raw, tc.chunkSize)
+			if streamText != batchText {
+				t.Fatalf("text mismatch:\nstream=%q\nbatch =%q", streamText, batchText)
+			}
+			if len(streamCalls) != tc.wantTools || len(batchCalls) != tc.wantTools {
+				t.Fatalf("tool count stream=%d batch=%d want=%d", len(streamCalls), len(batchCalls), tc.wantTools)
+			}
+			for i := range batchCalls {
+				if streamCalls[i].Name != batchCalls[i].Name {
+					t.Fatalf("call[%d] name stream=%q batch=%q", i, streamCalls[i].Name, batchCalls[i].Name)
+				}
+				sb, _ := json.Marshal(streamCalls[i].Input)
+				bb, _ := json.Marshal(batchCalls[i].Input)
+				if string(sb) != string(bb) {
+					t.Fatalf("call[%d] input mismatch:\nstream=%s\nbatch =%s", i, sb, bb)
+				}
+			}
+		})
+	}
+}
+
 // reassembleSSE parses raw Anthropic SSE output back into content blocks,
 // stop_reason, and stop_sequence the same way Claude Code reconstructs a turn.
 func reassembleSSE(t *testing.T, sse string) (blocks []any, stopReason string, stopSeq any) {
