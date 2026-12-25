@@ -4,10 +4,13 @@ import (
 	"bytes"
 	"encoding/json"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
+
+	"github.com/akleizor/ccmorph/quota"
 )
 
 const (
@@ -352,5 +355,228 @@ func TestGatewayQuotaWithoutBalanceEvidenceCoolsOnlyTheModel(t *testing.T) {
 				t.Fatalf("%s left the gateway's sibling model unroutable: %v", tc.name, midOptions(t))
 			}
 		})
+	}
+}
+
+// Consecutive failed probes escalate 15m -> 1h -> 4h -> 24h (capped), concurrent
+// failures inside one active window share the same step, maintenance keeps
+// recent streaks alive for the next hourly probe, and a completed route resets
+// the streak back to 15m.
+func TestBackoffEscalatesAcrossConsecutiveFailuresAndClearsOnCompletion(t *testing.T) {
+	hookEnv(t, true)
+	key := msProfile + "/" + msModelA
+	t0 := nowSec()
+
+	want := []float64{15 * 60, 60 * 60, 4 * 3600, 24 * 3600, 24 * 3600}
+	cur := t0
+	for i, dur := range want {
+		until := markBackoff(key, cur, "quota")
+		if got := until - cur; got != dur {
+			t.Fatalf("streak %d: backoff = %.0fs, want %.0fs", i+1, got, dur)
+		}
+		// A concurrent failure inside the active cooldown must not escalate the streak.
+		same := markBackoff(key, cur+30, "quota")
+		if rec := readUnavailable(key); rec.Streak != i+1 || same != cur+30+dur {
+			t.Fatalf("streak %d concurrent failure escalated: rec=%+v until=%.0f want %.0f", i+1, rec, same, cur+30+dur)
+		}
+		// Advance just past expiry so the next call models a failed re-probe.
+		cur = same + 1
+	}
+
+	// Maintenance keeps an expired streak within backoffStreakRetention so an
+	// hourly caller still escalates on its next probe, and prunes past 24h.
+	freshNow := nowSec()
+	_ = writeJSON(unavailablePath("keep-streak"), unavailableRecord{
+		Key: "keep-streak", Until: freshNow - 600, Streak: 2, Reason: "error",
+	})
+	_ = writeJSON(unavailablePath("stale-streak"), unavailableRecord{
+		Key: "stale-streak", Until: freshNow - backoffStreakRetention - 60, Streak: 2, Reason: "error",
+	})
+	maintainRouterState()
+	if rec := readUnavailable("keep-streak"); rec.Streak != 2 {
+		t.Fatalf("maintenance dropped a recent streak record: %+v", rec)
+	}
+	if _, err := os.Stat(unavailablePath("stale-streak")); !os.IsNotExist(err) {
+		t.Fatalf("maintenance left a >24h expired streak record: %v", err)
+	}
+
+	// A completed route clears both profile and model streaks so the next
+	// failure starts back at 15m.
+	markBackoff(msProfile, freshNow, "quota")
+	markBackoff(key, freshNow, "quota")
+	ledgerAppend(Row{"id": "ok-1", "profile": msProfile, "model": msModelA, "domain": "code", "tier": "mid", "outcome": nil})
+	completeWithUsage(Config{}, "ok-1", "answer", "", turnUsage{In: 10, Out: 5})
+	if unavailableUntil(msProfile) != 0 || unavailableUntil(key) != 0 {
+		t.Fatalf("completion left backoff active: profile=%v model=%v", unavailableUntil(msProfile), unavailableUntil(key))
+	}
+	afterClear := markBackoff(key, freshNow+10, "quota")
+	if got := afterClear - (freshNow + 10); got != modelBackoff {
+		t.Fatalf("after completion reset, first failure backed off %.0fs, want %.0fs", got, float64(modelBackoff))
+	}
+}
+
+// A bare 429 without balance wording cools only the first model, but a second
+// sibling model hitting 429 while the first is still cooling down proves the
+// provider account is quota-limited, backing off the whole provider so the
+// third attempt fails over to another profile and succeeds.
+func TestSiblingQuotaRefusalEscalatesToWholeProviderBackoff(t *testing.T) {
+	root := hookEnv(t, true)
+	writeMSProvider(t, root)
+	if err := writeJSON(ConfigPath(), Config{
+		Enabled:  true,
+		Order:    []string{msModelA, msModelB},
+		Profiles: map[string]ProfileConfig{msProfile: {Class: "free"}},
+		Labels: map[string]Label{
+			msModelA: {Family: "deepseek", Tier: "mid", Source: "config"},
+			msModelB: {Family: "qwen", Tier: "mid", Source: "config"},
+		},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	quotaSnapshot(t, map[string]float64{"here": 0.9, "there": 0.9})
+	runs := filepath.Join(t.TempDir(), "runs")
+	fakeWorker(t, `echo "$2 $4" >> "`+runs+`"
+if [ "$2" = "`+msProfile+`" ]; then printf 'API Error: Request rejected (429) · {"error":null}'; exit 1; fi
+printf 'delegated-answer'`)
+
+	var out, errOut bytes.Buffer
+	code := Main([]string{"dispatch", "--domain", "code", "--tier", "mid", "fix the bug"},
+		strings.NewReader(""), &out, &errOut)
+	if code != 0 {
+		t.Fatalf("dispatch did not fail over after sibling bare 429s: exit %d err %q", code, errOut.String())
+	}
+	if out.String() != "delegated-answer" {
+		t.Fatalf("answer = %q, want delegated-answer", out.String())
+	}
+	data, err := os.ReadFile(runs)
+	if err != nil {
+		t.Fatal(err)
+	}
+	lines := strings.Split(strings.TrimSpace(string(data)), "\n")
+	if len(lines) != 3 || lines[0] != msProfile+" "+msModelA || lines[1] != msProfile+" "+msModelB {
+		t.Fatalf("expected ms/A -> ms/B -> other profile, got: %q", data)
+	}
+	if strings.HasPrefix(lines[2], msProfile+" ") {
+		t.Fatalf("third attempt stayed on exhausted provider ms: %q", data)
+	}
+	if unavailableUntil(msProfile) <= nowSec() {
+		t.Fatalf("two sibling bare 429s did not pause the whole ms provider")
+	}
+}
+
+// A zero-token pre-inference HTTP 400 (unsupported model/provider or rejected
+// effort) cools the broken model and fails over to the next candidate.
+func TestDispatchFailsOverOnPreInferenceHTTP400Rejection(t *testing.T) {
+	root := hookEnv(t, true)
+	writeMSProvider(t, root)
+	if err := writeJSON(ConfigPath(), Config{
+		Enabled:  true,
+		Order:    []string{msModelA, msModelB},
+		Profiles: map[string]ProfileConfig{msProfile: {Class: "free"}},
+		Labels: map[string]Label{
+			msModelA: {Family: "deepseek", Tier: "mid", Source: "config"},
+			msModelB: {Family: "qwen", Tier: "mid", Source: "config"},
+		},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	runs := filepath.Join(t.TempDir(), "runs")
+	fakeWorker(t, `echo "$2 $4" >> "`+runs+`"
+if [ "$4" = "`+msModelA+`" ]; then
+  echo '{"type":"result","is_error":true,"result":"API Error: 400 Model id : `+msModelA+` , has no provider supported","usage":{"input_tokens":0,"output_tokens":0}}'
+  exit 1
+fi
+echo '{"type":"result","is_error":false,"result":"fallback-ok","usage":{"input_tokens":10,"output_tokens":5}}'`)
+
+	var out, errOut bytes.Buffer
+	code := Main([]string{"dispatch", "--domain", "code", "--tier", "mid", "fix the bug"},
+		strings.NewReader(""), &out, &errOut)
+	if code != 0 {
+		t.Fatalf("dispatch did not fail over on zero-token HTTP 400: exit %d err %q", code, errOut.String())
+	}
+	if out.String() != "fallback-ok" {
+		t.Fatalf("answer = %q, want fallback-ok", out.String())
+	}
+	data, _ := os.ReadFile(runs)
+	lines := strings.Split(strings.TrimSpace(string(data)), "\n")
+	if len(lines) != 2 || lines[0] != msProfile+" "+msModelA || lines[1] != msProfile+" "+msModelB {
+		t.Fatalf("expected failover from %s to %s, got: %q", msModelA, msModelB, data)
+	}
+	if unavailableUntil(msProfile+"/"+msModelA) <= nowSec() {
+		t.Fatalf("400-rejected model was not backed off")
+	}
+}
+
+// An HTTP 400 after tokens were already consumed is not retried: inference
+// already ran and paid for tokens.
+func TestDispatchDoesNotRetryHTTP400AfterTokensRan(t *testing.T) {
+	hookEnv(t, true)
+	runs := filepath.Join(t.TempDir(), "runs")
+	fakeWorker(t, `echo run >> "`+runs+`"
+echo '{"type":"result","is_error":true,"result":"API Error: 400 bad request","usage":{"input_tokens":50,"output_tokens":10}}'
+exit 1`)
+
+	var out bytes.Buffer
+	if code := Main([]string{"dispatch", "--domain", "code", "--tier", "small", "brief"},
+		strings.NewReader(""), &out, io.Discard); code != 1 {
+		t.Fatalf("exit = %d, want 1", code)
+	}
+	data, _ := os.ReadFile(runs)
+	if strings.Count(string(data), "run") != 1 {
+		t.Fatalf("400 after token consumption ran more than once: %q", data)
+	}
+}
+
+// An explicit --profile/--model pin naming a model absent from a provider's
+// enumerated quota window list is refused in Decide before any ledger row or
+// worker spawn.
+func TestDecideRefusesUnservedPinnedModelBeforeLedgering(t *testing.T) {
+	root := hookEnv(t, true)
+	if err := os.WriteFile(filepath.Join(root, "agy.conf"),
+		[]byte("type=provider\nprovider=agy\nmodel=gemini-4-neon\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	at := nowSec()
+	used := 0.14
+	resets := int64(at) + 86400
+	snap := snapshot{
+		ReadAt: at,
+		Entries: []quota.Entry{{
+			Profile: "agy",
+			Kind:    "agy",
+			Windows: []quota.Window{{
+				ID:       "7d",
+				Label:    "7d Gemini Models",
+				Used:     &used,
+				ResetsAt: &resets,
+				Models:   []string{"gemini-4-hydrogen-high", "gemini-helium"},
+			}},
+		}},
+	}
+	if err := writeJSON(filepath.Join(routerDir(), "quota.json"), snap); err != nil {
+		t.Fatal(err)
+	}
+	runs := filepath.Join(t.TempDir(), "runs")
+	fakeWorker(t, `echo ran >> "`+runs+`"; echo ok`)
+
+	var out, errOut bytes.Buffer
+	code := Main([]string{"dispatch", "--domain", "code", "--profile", "agy", "--model", "gemini-4-neon", "--no-decider", "fix it"},
+		strings.NewReader(""), &out, &errOut)
+	if code == 0 || !strings.Contains(errOut.String(), "is not served by") {
+		t.Fatalf("unserved pin should fail before launch: exit=%d err=%q", code, errOut.String())
+	}
+	if _, err := os.Stat(runs); !os.IsNotExist(err) {
+		t.Fatalf("unserved pin still launched a worker")
+	}
+	if rows := readRows(ledgerPath()); len(rows) != 0 {
+		t.Fatalf("unserved pin polluted ledger: %v", rows)
+	}
+
+	// A served model on the same provider still dispatches normally.
+	out.Reset()
+	errOut.Reset()
+	if code := Main([]string{"dispatch", "--domain", "code", "--profile", "agy", "--model", "gemini-4-hydrogen-high", "--no-decider", "fix it"},
+		strings.NewReader(""), &out, &errOut); code != 0 {
+		t.Fatalf("served pin failed: exit=%d err=%q", code, errOut.String())
 	}
 }

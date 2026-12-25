@@ -2315,18 +2315,23 @@ One route, in order:
    honors that tier's `only` list).
 
 A refused subscription quota waits until the spent covering window resets (auth
-refusals back off 15 minutes). A non-subscription quota refusal that reports an
-exhausted shared balance (such as a 429 "insufficient balance") backs off its
-whole provider for 15 minutes; other gateway refusals, errors, timeouts and
-empty answers pause only that router profile and model for 15 minutes.
-Cancellation pauses nothing. `dispatch` retries once on an account refusal
-before tool use, first at the same tier on another eligible profile and then,
-when that tier has none, at another tier for the same domain; caller pins and
-filters still apply to every retry. `ccmorph router report`
+refusals back off with exponential escalation: 15 minutes, 1 hour, 4 hours, then
+24 hours, resetting only after a completed route). A non-subscription quota
+refusal that reports an exhausted shared balance (such as a 429 "insufficient
+balance") or hits a second distinct model while a sibling model on the same
+provider is already cooling down from a quota refusal backs off its whole
+provider on the same escalating schedule; other gateway refusals, errors,
+timeouts and empty answers pause only that router profile and model on the same
+escalating schedule. Cancellation pauses nothing. `dispatch` fails over before
+tool use on an account refusal or a zero-token pre-inference HTTP 400/404/422
+route rejection (up to two failover attempts when unpinned, one retry when
+pinned to a profile and model), first at the same tier on another eligible
+profile and then, when that tier has none, at another tier for the same domain;
+caller pins and filters still apply to every retry. `ccmorph router report`
 checks real traffic by pool: reserved profiles take no calls, enabled
 subscriptions with available runway (`R >= 1` or unread) are not starved when
 traffic ran, and at most a fifth of routes fail. Settled ledger rows drop their `brief`; background maintenance
-prunes rows past 8 weeks, orphaned temp files, and expired backoff files.
+prunes rows past 8 weeks, orphaned temp files, and expired backoff files (keeping escalating streak records for 24 hours past expiry so repeated probes keep escalating).
 
 ## 7. Known gaps
 

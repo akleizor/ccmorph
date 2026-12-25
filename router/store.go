@@ -299,27 +299,138 @@ func nowSec() float64 { return float64(time.Now().UnixNano()) / 1e9 }
 
 // --- availability: a refused account or a broken model waits out its backoff ---
 
-const modelBackoff = 15 * 60
+const (
+	modelBackoff           = 15 * 60
+	backoffStreakRetention = 24 * 3600
+)
+
+// backoffSteps escalates consecutive failures (15m -> 1h -> 4h -> 24h) so
+// hourly callers stop re-hitting an exhausted or broken route every hour.
+var backoffSteps = [...]float64{
+	modelBackoff,
+	4 * modelBackoff,
+	16 * modelBackoff,
+	96 * modelBackoff,
+}
+
+func backoffDuration(streak int) float64 {
+	if streak <= 1 {
+		return backoffSteps[0]
+	}
+	if streak >= len(backoffSteps) {
+		return backoffSteps[len(backoffSteps)-1]
+	}
+	return backoffSteps[streak-1]
+}
+
+type unavailableRecord struct {
+	Key    string  `json:"key,omitempty"`
+	Until  float64 `json:"until"`
+	Streak int     `json:"streak,omitempty"`
+	Reason string  `json:"reason,omitempty"`
+}
 
 func unavailablePath(key string) string {
 	sum := sha256.Sum256([]byte(key))
 	return filepath.Join(routerDir(), "unavailable", hex.EncodeToString(sum[:])+".json")
 }
 
+func readUnavailable(key string) unavailableRecord {
+	var v unavailableRecord
+	if readJSON(unavailablePath(key), &v) && !math.IsNaN(v.Until) && !math.IsInf(v.Until, 0) {
+		return v
+	}
+	return unavailableRecord{}
+}
+
 // markUnavailable keeps the later reset: two sessions may block one profile at
 // once, and a shorter block written last must not reopen it early.
 func markUnavailable(key string, until float64) {
 	withLock(func() {
-		_ = writeJSON(unavailablePath(key), map[string]float64{"until": max(until, unavailableUntil(key))})
+		prev := readUnavailable(key)
+		rec := unavailableRecord{
+			Key:    key,
+			Until:  max(until, prev.Until),
+			Streak: prev.Streak,
+			Reason: prev.Reason,
+		}
+		_ = writeJSON(unavailablePath(key), rec)
 	})
 }
 
-func unavailableUntil(key string) float64 {
-	var v struct{ Until float64 }
-	if readJSON(unavailablePath(key), &v) && !math.IsNaN(v.Until) && !math.IsInf(v.Until, 0) {
-		return v.Until
+// markBackoff pauses key with exponential backoff (15m -> 1h -> 4h -> 24h)
+// across consecutive failed probes. Concurrent failures inside an already-active
+// cooldown share the same streak step; only a failure after cooldown expiry
+// advances the streak, and only a completed route clears it.
+func markBackoff(key string, now float64, reason string) float64 {
+	var until float64
+	withLock(func() {
+		prev := readUnavailable(key)
+		streak := prev.Streak
+		if prev.Until > now {
+			streak = max(1, streak)
+		} else {
+			if prev.Until > 0 && now-prev.Until > backoffStreakRetention {
+				streak = 0
+			}
+			streak++
+		}
+		until = max(prev.Until, now+backoffDuration(streak))
+		_ = writeJSON(unavailablePath(key), unavailableRecord{
+			Key:    key,
+			Until:  until,
+			Streak: streak,
+			Reason: reason,
+		})
+	})
+	return until
+}
+
+// clearUnavailable removes key's backoff and failure streak after a completed route.
+func clearUnavailable(key string) {
+	if key == "" {
+		return
 	}
-	return 0
+	p := unavailablePath(key)
+	if !paths.Exists(p) {
+		return
+	}
+	withLock(func() {
+		_ = os.Remove(p)
+	})
+}
+
+// hasActiveSiblingQuotaBackoff reports whether another model on the same router
+// profile is already in an active quota backoff — empirical evidence that the
+// provider account itself, not a single model, is quota-exhausted.
+func hasActiveSiblingQuotaBackoff(profile, model string, now float64) bool {
+	if profile == "" || model == "" {
+		return false
+	}
+	unavailDir := filepath.Join(routerDir(), "unavailable")
+	entries, err := os.ReadDir(unavailDir)
+	if err != nil {
+		return false
+	}
+	prefix := profile + "/"
+	self := prefix + model
+	for _, de := range entries {
+		if !strings.HasSuffix(de.Name(), ".json") {
+			continue
+		}
+		var v unavailableRecord
+		if !readJSON(filepath.Join(unavailDir, de.Name()), &v) || math.IsNaN(v.Until) || math.IsInf(v.Until, 0) {
+			continue
+		}
+		if v.Reason == "quota" && v.Until > now && strings.HasPrefix(v.Key, prefix) && v.Key != self {
+			return true
+		}
+	}
+	return false
+}
+
+func unavailableUntil(key string) float64 {
+	return readUnavailable(key).Until
 }
 
 // --- ledger: one row per route; outcomes joined later by id, tool_use_id or agent_id ---
@@ -540,7 +651,9 @@ func maintainRouterState() {
 			}
 		}
 	}
-	// Clean expired backoff files.
+	// Clean expired backoff files. Escalating streak records stay for
+	// backoffStreakRetention past Until so the next probe escalates if it
+	// fails again; fixed-deadline records (Streak == 0) are pruned once expired.
 	unavailDir := filepath.Join(routerDir(), "unavailable")
 	if entries, err := os.ReadDir(unavailDir); err == nil {
 		for _, de := range entries {
@@ -548,8 +661,10 @@ func maintainRouterState() {
 				continue
 			}
 			p := filepath.Join(unavailDir, de.Name())
-			var v struct{ Until float64 }
-			if !readJSON(p, &v) || math.IsNaN(v.Until) || math.IsInf(v.Until, 0) || v.Until <= now {
+			var v unavailableRecord
+			expired := !readJSON(p, &v) || math.IsNaN(v.Until) || math.IsInf(v.Until, 0) ||
+				(v.Until <= now && (v.Streak <= 0 || now-v.Until > backoffStreakRetention))
+			if expired {
 				_ = os.Remove(p)
 			}
 		}
