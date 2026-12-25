@@ -293,25 +293,54 @@ func translateTools(in, out object, wrap func(fn object) object) {
 	}
 }
 
-// scanSSE feeds each trimmed non-empty SSE `data:` payload to onData until
-// onData returns true or the reader reaches EOF.
+// scanSSE accumulates the `data:` field values of each SSE event, joins them
+// with "\n", and feeds the payload to onData at an empty-line event boundary
+// (or EOF) until onData returns true. Empty `data:` fields remain part of a
+// multi-line event; a single empty data event preserves the old skip.
 func scanSSE(r io.Reader, onData func(line []byte) (stop bool)) error {
 	scanner := bufio.NewScanner(r)
 	scanner.Buffer(nil, 64<<20)
+	var payload []byte
+	hasData := false
+	flush := func() bool {
+		if !hasData {
+			return false
+		}
+		hasData = false
+		if len(payload) == 0 {
+			payload = payload[:0]
+			return false
+		}
+		if onData(payload) {
+			return true
+		}
+		payload = payload[:0]
+		return false
+	}
 	for scanner.Scan() {
-		line, ok := bytes.CutPrefix(scanner.Bytes(), []byte("data:"))
+		raw := scanner.Bytes()
+		if len(raw) == 0 {
+			if flush() {
+				return nil
+			}
+			continue
+		}
+		line, ok := bytes.CutPrefix(raw, []byte("data:"))
 		if !ok {
 			continue
 		}
 		line = bytes.TrimSpace(line)
-		if len(line) == 0 {
-			continue
+		if hasData {
+			payload = append(payload, '\n')
 		}
-		if onData(line) {
-			return nil
-		}
+		payload = append(payload, line...)
+		hasData = true
 	}
-	return scanner.Err()
+	if err := scanner.Err(); err != nil {
+		return err
+	}
+	flush()
+	return nil
 }
 
 // --- Shared Anthropic Messages response emitter (JSON & SSE) -----------------
