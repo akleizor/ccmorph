@@ -1644,3 +1644,110 @@ def test_the_same_target_callers_and_three_sites_stand_issue_1776(path, fixed, o
 ])
 def test_the_five_lstat_replacements_stand_issue_1780(path, fixed, original, func_name):
     assert_paths_site(path, func_name, fixed, original, "GH-1780")
+
+
+# GH-1785: the six boolean questions in ctxwindow/, router/, settingscompose/
+# and agyadapter/ that still spelled existence, directory-ness or symlink-ness
+# out of os.Stat/os.Lstat with both answers discarded: Migrate's state
+# directory gate, migrateLocked's cache directory scan, Dispatch's cwd gate,
+# hasPoolRegistry's pools.json gate, refuseSymlinks' linked-conf gate and
+# syncExistingStrictAuthSymlinks' isolated-gemini-dir gate. One definition
+# each: paths.IsDir, paths.Lexists, paths.Exists, paths.IsSymlink — every
+# predicate answers false exactly where the discarded Stat/Lstat answered an
+# error, so the boolean each site computes is unchanged. The table is those
+# six sites and nothing wider: each replacement spelling must stand exactly
+# once in its function and the pre-fix line must be gone from it. Calls
+# keeping an answer — readPolicy's ErrNotExist branch, acp.go's ModTime and
+# SameFile reads — ask a different question and keep their os.Stat/os.Lstat.
+@pytest.mark.parametrize("path, fixed, original, func_name", [
+    pytest.param("ctxwindow/migrate.go",
+                 '\tif !paths.IsDir(state) {',
+                 '\tif fi, err := os.Stat(state); err != nil || !fi.IsDir() {',
+                 "Migrate",
+                 id="migrate-state-dir-gate"),
+    pytest.param("ctxwindow/migrate.go",
+                 '\t\t\tif paths.Lexists(c) {',
+                 '\t\t\tif _, err := os.Lstat(c); err == nil {',
+                 "migrateLocked",
+                 id="migrate-locked-cache-dir-scan"),
+    pytest.param("router/run.go",
+                 '\tif !paths.IsDir(cwd) {',
+                 '\tif fi, err := os.Stat(cwd); err != nil || !fi.IsDir() {',
+                 "Dispatch",
+                 id="dispatch-cwd-dir-gate"),
+    pytest.param("router/pools.go",
+                 '\treturn paths.Exists(poolsPath())',
+                 '\t_, err := os.Stat(poolsPath())\n\treturn err == nil',
+                 "hasPoolRegistry",
+                 id="pools-registry-exists-gate"),
+    pytest.param("settingscompose/compose.go",
+                 '\t\tif paths.IsSymlink(join(profileDir, name)) {',
+                 '\t\tif fi, err := os.Lstat(join(profileDir, name)); err == nil && fi.Mode()&os.ModeSymlink != 0 {',
+                 "refuseSymlinks",
+                 id="refuse-symlinks-linked-conf-gate"),
+    pytest.param("agyadapter/acp.go",
+                 '\tif !paths.Exists(geminiDir) {',
+                 '\tif _, err := os.Stat(geminiDir); err != nil {',
+                 "syncExistingStrictAuthSymlinks",
+                 id="acp-isolated-gemini-dir-gate"),
+])
+def test_the_six_stat_replacements_stand_issue_1785(path, fixed, original, func_name):
+    assert_paths_site(path, func_name, fixed, original, "GH-1785")
+
+
+# The calls GH-1785 leaves standing: each keeps an answer a predicate would
+# throw away — readPolicy distinguishes os.ErrNotExist from a replaced link,
+# syncStrictAuthSymlinks reads FileInfo for ModTime and SameFile compares;
+# an over-applied sweep drops the answer and the line with it.
+STAT_KEEPERS_1785 = {
+    "settingscompose/compose.go": [
+        "if _, lerr := os.Lstat(policy); lerr != nil {",
+    ],
+    "agyadapter/acp.go": [
+        "srcInfo, srcErr := os.Stat(src)",
+        "if dstInfo, err := os.Lstat(dst); err == nil && dstInfo.Mode().IsRegular() && dstInfo.ModTime().After(srcInfo.ModTime()) {",
+        "if freshSrc, serr := os.Stat(src); serr == nil && !freshSrc.ModTime().After(srcInfo.ModTime()) && os.SameFile(srcInfo, freshSrc) {",
+    ],
+}
+
+
+def test_the_answer_keeping_stat_calls_stay_untouched_issue_1785():
+    for rel, spellings in STAT_KEEPERS_1785.items():
+        missing = missing_spellings((ROOT / rel).read_text(), spellings)
+        assert not missing, (
+            f"{rel} no longer spells {missing}: GH-1785 consolidated only the "
+            "discarded-answer checks the issue named; a call that inspects "
+            "FileInfo or distinguishes os.ErrNotExist keeps its "
+            "os.Lstat/os.Stat")
+
+
+# A pinned keeper replaced by the predicate form it is not (the tabs of its
+# line stay; the mutation replaces the pinned substring itself). `kept` is
+# exactly a STAT_KEEPERS_1785 entry, so the guard must name it and only it.
+@pytest.mark.parametrize("path, kept, over_applied", [
+    pytest.param("settingscompose/compose.go",
+                 "if _, lerr := os.Lstat(policy); lerr != nil {",
+                 "if !paths.Lexists(policy) {",
+                 id="read-policy-errnotexist-lstat"),
+    pytest.param("agyadapter/acp.go",
+                 "srcInfo, srcErr := os.Stat(src)",
+                 "srcErr := paths.Exists(src)",
+                 id="sync-src-fileinfo-read"),
+    pytest.param("agyadapter/acp.go",
+                 "if dstInfo, err := os.Lstat(dst); err == nil && dstInfo.Mode().IsRegular() && dstInfo.ModTime().After(srcInfo.ModTime()) {",
+                 "if paths.IsFile(dst) {",
+                 id="sync-dst-modtime-read"),
+    pytest.param("agyadapter/acp.go",
+                 "if freshSrc, serr := os.Stat(src); serr == nil && !freshSrc.ModTime().After(srcInfo.ModTime()) && os.SameFile(srcInfo, freshSrc) {",
+                 "if paths.Exists(src) {",
+                 id="sync-fresh-src-samefile-read"),
+])
+def test_the_untouched_guard_rejects_an_over_applied_sweep_issue_1785(tmp_path, path, kept, over_applied):
+    source = (ROOT / path).read_text()
+    assert source.count(kept) == 1, f"update the mutation for {path}"
+    assert not missing_spellings(source, STAT_KEEPERS_1785[path]), f"{path} already lost a keeper"
+    candidate = tmp_path / path
+    candidate.parent.mkdir(parents=True)
+    candidate.write_text(source.replace(kept, over_applied, 1))
+    assert missing_spellings(candidate.read_text(), STAT_KEEPERS_1785[path]) == [kept], (
+        f"over-applying the sweep at {path} is not named")

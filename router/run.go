@@ -24,6 +24,7 @@ import (
 
 	"github.com/akleizor/ccmorph/shim"
 	"github.com/akleizor/ccmorph/util/modelid"
+	"github.com/akleizor/ccmorph/util/paths"
 )
 
 // WorkerEnv marks a delegated worker; the hooks leave its own Agent calls unrouted.
@@ -325,7 +326,7 @@ func Dispatch(ctx context.Context, r Request, cwd string) Outcome {
 	if cwd == "" {
 		cwd, _ = os.Getwd()
 	}
-	if fi, err := os.Stat(cwd); err != nil || !fi.IsDir() {
+	if !paths.IsDir(cwd) {
 		return fail("cwd is not a directory: " + cwd)
 	}
 	var o Outcome

@@ -1313,7 +1313,7 @@ func carriesPolicyUnsafe(profileDir string, policy *obj) bool {
 
 func refuseSymlinks(profileDir string) {
 	for _, name := range []string{GeneratedFile, LayerFile} {
-		if fi, err := os.Lstat(join(profileDir, name)); err == nil && fi.Mode()&os.ModeSymlink != 0 {
+		if paths.IsSymlink(join(profileDir, name)) {
 			valueFail("profile settings must be regular files")
 		}
 	}

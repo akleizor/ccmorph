@@ -629,7 +629,7 @@ func syncExistingStrictAuthSymlinks() {
 		return
 	}
 	geminiDir := filepath.Join(home, ".gemini", acpIsolatedGeminiDirName)
-	if _, err := os.Stat(geminiDir); err != nil {
+	if !paths.Exists(geminiDir) {
 		return
 	}
 	_, _ = syncStrictAuthSymlinks()

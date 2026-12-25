@@ -165,7 +165,7 @@ func MigrationPreview() (string, error) {
 // Migrate folds the legacy registry and per-profile caches into each profile's conf.
 func Migrate(stderr io.Writer) (int, error) {
 	state := StateDir()
-	if fi, err := os.Stat(state); err != nil || !fi.IsDir() {
+	if !paths.IsDir(state) {
 		return 0, nil
 	}
 	lock, err := os.OpenFile(filepath.Join(state, ".context-migration.lock"), os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0o666)
@@ -186,7 +186,7 @@ func migrateLocked(state string, stderr io.Writer) (int, error) {
 	if dirs, err := os.ReadDir(root); err == nil {
 		for _, d := range dirs {
 			c := filepath.Join(root, d.Name(), "cache/context-window")
-			if _, err := os.Lstat(c); err == nil {
+			if paths.Lexists(c) {
 				caches = append(caches, c)
 			}
 		}

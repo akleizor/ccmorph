@@ -2,7 +2,6 @@ package router
 
 import (
 	"encoding/json"
-	"os"
 	"path/filepath"
 	"slices"
 	"sort"
@@ -349,6 +348,5 @@ func reconcilePoolsInMemory(reg map[string]PoolRecord, conf string, e quota.Entr
 
 // hasPoolRegistry reports whether pools.json exists.
 func hasPoolRegistry() bool {
-	_, err := os.Stat(poolsPath())
-	return err == nil
+	return paths.Exists(poolsPath())
 }
