@@ -172,17 +172,20 @@ func retryStatus(code int) bool {
 	return false
 }
 
-// shouldRetryResp honors Anthropic's x-should-retry: false response header so
-// terminal 429/5xx refusals (e.g. budget caps or exhausted accounts) fail fast
-// without wasting transport retries.
+// ShouldRetryHeader is Anthropic's response header telling clients whether an
+// error response is safe to retry.
+const ShouldRetryHeader = "X-Should-Retry"
+
+// RetryForbidden reports whether h explicitly forbids retries via
+// X-Should-Retry: false.
+func RetryForbidden(h http.Header) bool {
+	return strings.EqualFold(h.Get(ShouldRetryHeader), "false")
+}
+
+// shouldRetryResp honors X-Should-Retry: false so terminal 429/5xx refusals
+// (e.g. budget caps or exhausted accounts) fail fast without transport retries.
 func shouldRetryResp(resp *http.Response) bool {
-	if resp == nil {
-		return false
-	}
-	if strings.EqualFold(strings.TrimSpace(resp.Header.Get("x-should-retry")), "false") {
-		return false
-	}
-	return retryStatus(resp.StatusCode)
+	return !RetryForbidden(resp.Header) && retryStatus(resp.StatusCode)
 }
 
 var errStall = errors.New("upstream stalled")
@@ -746,7 +749,7 @@ func (s *Server) relay(rq *request) {
 			if retrying {
 				failed = shouldRetryResp(up.resp)
 			} else {
-				failed = rq.path != "" && strings.HasSuffix(rq.path, eofRetryPath) &&
+				failed = !RetryForbidden(up.resp.Header) && rq.path != "" && strings.HasSuffix(rq.path, eofRetryPath) &&
 					up.resp.StatusCode == 500 && bytes.Contains(data, []byte(eofRetryNeedle))
 			}
 			if failed && retries < limit {
@@ -807,7 +810,7 @@ func (s *Server) relay(rq *request) {
 		}
 	}
 	if status == http.StatusPaymentRequired {
-		h.Set("x-should-retry", "false")
+		h.Set(ShouldRetryHeader, "false")
 	}
 	if s.Guarded || s.Budget != nil {
 		if status == http.StatusPaymentRequired {

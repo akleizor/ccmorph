@@ -87,12 +87,15 @@ func TestTransportRetryHonorsShouldRetryFalseAnd402(t *testing.T) {
 		name    string
 		status  int
 		hdr     string
+		body    string
 		sse     bool
+		retry   bool
 		wantHdr string
 	}{
-		{"json 429 with x-should-retry false", 429, "false", false, "false"},
-		{"sse 503 with x-should-retry FALSE", 503, "FALSE", true, "FALSE"},
-		{"upstream 402 marks x-should-retry false", 402, "", false, "false"},
+		{"json 429 with x-should-retry false", 429, "false", `{"type":"error","error":{"type":"rate_limit_error","message":"stop"}}`, false, true, "false"},
+		{"sse 503 with x-should-retry FALSE", 503, "FALSE", `{"type":"error","error":{"type":"overloaded_error","message":"stop"}}`, true, true, "FALSE"},
+		{"500 unexpected EOF with x-should-retry false skips eof retry", 500, "false", `{"type":"error","error":{"type":"api_error","message":"unexpected EOF"}}`, false, false, "false"},
+		{"upstream 402 marks x-should-retry false", 402, "", `{"type":"error","error":{"type":"billing_error","message":"stop"}}`, false, true, "false"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			var calls int
@@ -102,13 +105,14 @@ func TestTransportRetryHonorsShouldRetryFalseAnd402(t *testing.T) {
 					w.Header().Set("Content-Type", "text/event-stream")
 				}
 				if tc.hdr != "" {
-					w.Header().Set("x-should-retry", tc.hdr)
+					w.Header().Set(ShouldRetryHeader, tc.hdr)
 				}
 				w.WriteHeader(tc.status)
-				w.Write([]byte(`{"type":"error","error":{"type":"rate_limit_error","message":"stop"}}`))
+				w.Write([]byte(tc.body))
 			}))
 			defer up.Close()
 			r := newRetrying(t, up.URL)
+			r.s.RetryTransport = tc.retry
 			resp := post(t, r.url, "/v1/messages", retryBody)
 			defer resp.Body.Close()
 			if resp.StatusCode != tc.status {
@@ -117,7 +121,7 @@ func TestTransportRetryHonorsShouldRetryFalseAnd402(t *testing.T) {
 			if calls != 1 || len(r.delays) != 0 {
 				t.Fatalf("calls = %d sleeps = %d, want 1 and 0", calls, len(r.delays))
 			}
-			if got := resp.Header.Get("x-should-retry"); got != tc.wantHdr {
+			if got := resp.Header.Get(ShouldRetryHeader); got != tc.wantHdr {
 				t.Fatalf("x-should-retry = %q, want %q", got, tc.wantHdr)
 			}
 		})
