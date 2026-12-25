@@ -94,6 +94,36 @@ func TestFreshGatewayProbeErrorAndDepletedBalanceDropProfileBeforeLaunch(t *test
 			wantSub: "gateway unreachable",
 		},
 		{
+			name: "fresh-402-payment-required",
+			entry: quota.Entry{
+				Profile:           "gw402",
+				Checked:           &no,
+				GatewayProbeError: &quota.GatewayProbeError{Status: 402, Reason: "payment required"},
+			},
+			fresh:   true,
+			wantSub: "gateway error: payment required",
+		},
+		{
+			name: "stale-402-fails-open",
+			entry: quota.Entry{
+				Profile:           "gw402",
+				Checked:           &no,
+				GatewayProbeError: &quota.GatewayProbeError{Status: 402, Reason: "payment required"},
+			},
+			fresh:   false,
+			wantSub: "",
+		},
+		{
+			name: "fresh-429-balance-probe-error",
+			entry: quota.Entry{
+				Profile:           "gw429",
+				Checked:           &no,
+				GatewayProbeError: &quota.GatewayProbeError{Status: 429, Reason: "insufficient balance"},
+			},
+			fresh:   true,
+			wantSub: "gateway error: insufficient balance",
+		},
+		{
 			name: "fresh-401-handled-by-auth-error-not-probe-error",
 			entry: quota.Entry{
 				Profile:           "gw401",

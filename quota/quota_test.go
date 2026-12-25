@@ -3360,3 +3360,40 @@ func TestQuotaCacheWriteKeepsTheTempsMode(t *testing.T) {
 		t.Fatalf("the cache must read back what was saved, got %+v, %v", r, ok)
 	}
 }
+
+func TestEndpointProbeFlags402AndBalanceExhausted429(t *testing.T) {
+	cases := []struct {
+		name       string
+		status     int
+		body       string
+		wantCheck  bool
+		wantStatus int
+		wantReason string
+	}{
+		{"402-payment-required", 402, `{"error":{"message":"billing required"}}`, false, 402, "payment required"},
+		{"429-insufficient-balance", 429, `{"error":{"message":"insufficient balance"}}`, false, 429, "insufficient balance"},
+		{"429-transient-rate-limit", 429, `{"error":{"message":"rate limit exceeded, retry after 2s"}}`, true, 0, ""},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			client := &http.Client{
+				Transport: roundTrip(func(*http.Request) (*http.Response, error) {
+					return reply(tc.status, tc.body), nil
+				}),
+			}
+			checked, pe := endpointProbe(client, "gw", "https://gw.example", "sk-test")
+			if checked == nil || *checked != tc.wantCheck {
+				t.Fatalf("checked = %v, want %v", checked, tc.wantCheck)
+			}
+			if tc.wantStatus == 0 {
+				if pe != nil {
+					t.Fatalf("unexpected probe error: %+v", pe)
+				}
+				return
+			}
+			if pe == nil || pe.Status != tc.wantStatus || pe.Reason != tc.wantReason || !strings.Contains(pe.NextStep, "ccmorph doctor gw") {
+				t.Fatalf("probe error = %+v, want status=%d reason=%q", pe, tc.wantStatus, tc.wantReason)
+			}
+		})
+	}
+}
